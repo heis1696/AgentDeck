@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useInteractionLayer } from '../hooks/useInteractionLayer'
 import { isComposingKey } from './interaction-center'
 
@@ -44,6 +44,8 @@ export function Palette({ open, onClose, commands, placeholder }: PaletteProps) 
   const [active, setActive] = useState(0)
   const inputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
+  const keyboardNavRef = useRef(false)
+  const lastPointerRef = useRef<{ x: number; y: number } | null>(null)
   const listId = useId()
   // 统一浮层：Escape 由交互层接管（最上层），打开时聚焦输入框，关闭后焦点归还
   const layerRef = useInteractionLayer<HTMLDivElement>({ open, onClose, kind: 'modal', name: 'palette', trap: true, initialFocusRef: inputRef })
@@ -73,12 +75,14 @@ export function Palette({ open, onClose, commands, placeholder }: PaletteProps) 
     if (open) {
       setQuery('')
       setActive(0)
+      keyboardNavRef.current = false
+      lastPointerRef.current = null
     }
   }, [open])
 
   useEffect(() => setActive(0), [query])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open || activeIndex < 0) return
     const list = listRef.current
     const item = list?.querySelector<HTMLElement>('.palette-item.active')
@@ -102,8 +106,8 @@ export function Palette({ open, onClose, commands, placeholder }: PaletteProps) 
   const onKeyDown = (e: React.KeyboardEvent) => {
     // IME 组合中（isComposing / keyCode 229）：Enter 是上屏、↑↓ 是选候选，一律不抢
     if (isComposingKey(e.nativeEvent)) return
-    if (e.key === 'ArrowDown') { e.preventDefault(); if (results.length) setActive(Math.min(results.length - 1, activeIndex + 1)) }
-    else if (e.key === 'ArrowUp') { e.preventDefault(); if (results.length) setActive(Math.max(0, activeIndex - 1)) }
+    if (e.key === 'ArrowDown') { e.preventDefault(); keyboardNavRef.current = true; if (results.length) setActive(Math.min(results.length - 1, activeIndex + 1)) }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); keyboardNavRef.current = true; if (results.length) setActive(Math.max(0, activeIndex - 1)) }
     else if (e.key === 'Enter') { e.preventDefault(); runAt(activeIndex) }
   }
 
@@ -145,7 +149,14 @@ export function Palette({ open, onClose, commands, placeholder }: PaletteProps) 
                   aria-selected={i === activeIndex}
                   tabIndex={-1}
                   className={`palette-item ${i === activeIndex ? 'active' : ''}`}
-                  onMouseEnter={() => setActive(i)}
+                  onMouseMove={(e) => {
+                    const prev = lastPointerRef.current
+                    if (prev && prev.x === e.clientX && prev.y === e.clientY) return
+                    lastPointerRef.current = { x: e.clientX, y: e.clientY }
+                    if (!prev && keyboardNavRef.current) return
+                    keyboardNavRef.current = false
+                    if (activeIndex !== i) setActive(i)
+                  }}
                   onClick={() => runAt(i)}
                 >
                   <span className="palette-label">{highlight(c.label, query)}</span>

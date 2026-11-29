@@ -31,7 +31,7 @@ html.pet-mode #root {
   touch-action: none;
   -webkit-user-drag: none;
   /* 空气感：落地下沉一点软阴影（不透明窗体上不可见，透明窗上是纯装饰） */
-  filter: drop-shadow(0 4px 6px rgba(0, 0, 0, 0.28));
+  filter: var(--pet-drop-shadow);
 }
 .pet-sprite.dragging {
   cursor: grabbing;

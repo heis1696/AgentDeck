@@ -4,6 +4,7 @@
 //   <round outcome reason/>自评、<review of verdict note/>审核
 // 围栏代码块走内置高亮器（零依赖）+ 语言标签 + 一键复制卡片
 import { isValidElement, memo, useMemo, useState, type ReactNode } from 'react'
+import { Check, Copy, FastForward, MessageSquare, RotateCcw, Search, Zap } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
@@ -50,7 +51,7 @@ export function DelegateCard({ to, reason, prompt, truncated }: { to: string; re
   return (
     <div className="delegate-card">
       <div className="delegate-card-head">
-        <span className="delegate-card-icon">⚡</span>
+        <span className="delegate-card-icon"><Zap size={12} aria-hidden="true" /></span>
         <span className="delegate-card-tag">委派</span>
         <span className="delegate-card-to">{to}</span>
         <span className="delegate-card-arrow">→</span>
@@ -75,7 +76,7 @@ function DelegateFallbackCard({ prompt, truncated }: { prompt: string; truncated
   return (
     <div className="delegate-card">
       <div className="delegate-card-head">
-        <span className="delegate-card-icon">⚡</span>
+        <span className="delegate-card-icon"><Zap size={12} aria-hidden="true" /></span>
         <span className="delegate-card-tag">委派</span>
         <span className="delegate-card-reason">未指明成员</span>
         {truncated ? <span className="delegate-card-reason" title="协议标记未闭合，以下内容按原文展示">{`· ${TRUNCATED_HINT}`}</span> : null}
@@ -99,7 +100,7 @@ export function ContinueCard({ start, brief, truncated }: { start?: string; brie
   return (
     <div className="continue-card">
       <div className="continue-card-head">
-        <span className="continue-card-icon">⏭</span>
+        <span className="continue-card-icon"><FastForward size={12} aria-hidden="true" /></span>
         <span className="continue-card-tag">硬切</span>
         <span className="continue-card-title">阶段接力</span>
         <span className="continue-card-mode">{start === 'parked' ? '等你启动' : '自动开始'}</span>
@@ -136,7 +137,7 @@ export function ReviewChip({ of, verdict, note, inline }: { of?: string; verdict
   const label = pass ? '通过' : verdict === 'fail' ? '退回' : verdict || '—'
   return (
     <div className={`review-chip${inline ? ' inline' : ''} ${pass ? 'rv-pass' : 'rv-fail'}`}>
-      <span className="review-chip-icon" aria-hidden="true">{pass ? '✓' : '↩'}</span>
+      <span className="review-chip-icon" aria-hidden="true">{pass ? <Check size={11} /> : <RotateCcw size={11} />}</span>
       <span className="review-chip-tag">审核</span>
       <b className="review-chip-of">{of || '—'}</b>
       <span className="review-chip-verdict">{label}</span>
@@ -152,7 +153,7 @@ export function ConsultCard({ to, reason, prompt }: { to: string; reason?: strin
   return (
     <div className="delegate-card delegate-card-consult">
       <div className="delegate-card-head">
-        <span className="delegate-card-icon">💬</span>
+        <span className="delegate-card-icon"><MessageSquare size={12} aria-hidden="true" /></span>
         <span className="delegate-card-tag">咨询</span>
         <span className="delegate-card-to">{to}</span>
         <span className="delegate-card-arrow">→</span>
@@ -176,7 +177,7 @@ export function InvestigateCard({ to, reason, prompt }: { to: string; reason?: s
   return (
     <div className="delegate-card delegate-card-investigate">
       <div className="delegate-card-head">
-        <span className="delegate-card-icon">🔍</span>
+        <span className="delegate-card-icon"><Search size={12} aria-hidden="true" /></span>
         <span className="delegate-card-tag">调查</span>
         <span className="delegate-card-to">{to}</span>
         <span className="delegate-card-arrow">→</span>
@@ -211,9 +212,9 @@ export function renderStreamingMarkers(text: string): ReactNode {
         <ReviewChip key={key} inline of={tagAttr(tag, REVIEW_OF_RE)} verdict={tagAttr(tag, REVIEW_VERDICT_RE)} note={tagAttr(tag, REVIEW_NOTE_RE)} />
       )
     } else if (tag.startsWith('<delegate')) {
-      nodes.push(<span key={key} className="stream-tag">⚡ 委派 → {tagAttr(tag, DELEGATE_TO_RE) ?? '…'}</span>)
+      nodes.push(<span key={key} className="stream-tag"><Zap size={11} aria-hidden="true" /> 委派 → {tagAttr(tag, DELEGATE_TO_RE) ?? '…'}</span>)
     } else {
-      nodes.push(<span key={key} className="stream-tag stream-tag-violet">⏭ 阶段接力</span>)
+      nodes.push(<span key={key} className="stream-tag stream-tag-violet"><FastForward size={11} aria-hidden="true" /> 阶段接力</span>)
     }
     last = m.index + tag.length
   }
@@ -405,7 +406,7 @@ function CodeCard({ code, lang }: { code: string; lang?: string }) {
       <div className="md-code-bar">
         <span className="md-code-lang">{lang || 'text'}</span>
         <button type="button" className={copied ? 'md-code-copy ok' : 'md-code-copy'} onClick={copy}>
-          {copied ? '✓ 已复制' : '⧉ 复制'}
+          {copied ? <><Check size={11} aria-hidden="true" /> 已复制</> : <><Copy size={11} aria-hidden="true" /> 复制</>}
         </button>
       </div>
       <pre><code>{body}</code></pre>

@@ -1,4 +1,4 @@
-import { ArrowDown, ChevronDown, Copy, Search, Undo2, X, ChevronUp } from 'lucide-react'
+import { AlertCircle, ArrowDown, Check, ChevronDown, ChevronRight, ChevronUp, Copy, Search, Terminal, Undo2, Wrench, X, Zap } from 'lucide-react'
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react'
 import { ConsultCard, ContinueCard, DelegateCard, InvestigateCard, Markdown, ReviewChip, RoundChip, renderStreamingMarkers } from '../Markdown'
 import { bridge, fmtDuration, fmtTime } from '../../api'
@@ -75,7 +75,7 @@ function UsageBadge({ usage }: { usage: Record<string, unknown> }) {
   if (duration != null) parts.push(fmtDuration(duration))
   if (cost != null) parts.push(`$${cost.toFixed(4)}`)
   if (rounds != null) parts.push(`${rounds} 轮`)
-  return parts.length ? <span className="bubble-usage">⚡ {parts.join(' · ')}</span> : null
+  return parts.length ? <span className="bubble-usage"><Zap size={11} aria-hidden="true" /> {parts.join(' · ')}</span> : null
 }
 
 function firstLine(value: string) {
@@ -199,6 +199,7 @@ function TurnMinimap({ turns, activeNav, onNavigate }: { turns: Turn[]; activeNa
   return (
     <div
       className="chat-minimap"
+      data-count={turns.length}
       ref={railRef}
       onMouseLeave={leave}
       onBlur={(event) => {
@@ -249,11 +250,11 @@ function LogLine({ event }: { event: TaskEvent }) {
   if (event.kind === 'status') return <div className="log-line status"><span className="ts">{time}</span> {event.text}</div>
   if (event.kind === 'tool') {
     const data = (event.data ?? {}) as { phase?: string; args?: string; ok?: boolean; durationMs?: number; preview?: string; edit?: DockEditMetadata }
-    if (data.phase === 'started') return <div className="log-line tool" title={data.args}><span className="ts">{time}</span> 🛠 <b>{event.text}</b> <span className="mono dim">{data.args}</span></div>
-    if (data.phase === 'result') return <div className="log-line tool-result" title={data.preview}><span className="ts">{time}</span> {data.ok === false ? '✗' : '✓'} <b>{event.text}</b><span className="dim">{data.durationMs != null ? ` (${Math.round(data.durationMs)}ms)` : ''}</span>{data.preview ? <span className="mono dim preview"> {firstLine(data.preview)}</span> : null}{data.edit && <EditBadge edit={data.edit} seq={event.seq} />}</div>
-    return <div className="log-line tool"><span className="ts">{time}</span> 🛠 <b>{event.text}</b></div>
+    if (data.phase === 'started') return <div className="log-line tool" title={data.args}><span className="ts">{time}</span> <Terminal size={11} className="log-ico" aria-hidden="true" /> <b>{event.text}</b> <span className="mono dim">{data.args}</span></div>
+    if (data.phase === 'result') return <div className="log-line tool-result" title={data.preview}><span className="ts">{time}</span> {data.ok === false ? <X size={11} className="log-ico err" aria-hidden="true" /> : <Check size={11} className="log-ico ok" aria-hidden="true" />} <b>{event.text}</b><span className="dim">{data.durationMs != null ? ` (${Math.round(data.durationMs)}ms)` : ''}</span>{data.preview ? <span className="mono dim preview"> {firstLine(data.preview)}</span> : null}{data.edit && <EditBadge edit={data.edit} seq={event.seq} />}</div>
+    return <div className="log-line tool"><span className="ts">{time}</span> <Terminal size={11} className="log-ico" aria-hidden="true" /> <b>{event.text}</b></div>
   }
-  if (event.kind === 'error') return <div className="log-line error"><span className="ts">{time}</span> ✗ {event.text}</div>
+  if (event.kind === 'error') return <div className="log-line error"><span className="ts">{time}</span> <AlertCircle size={11} className="log-ico err" aria-hidden="true" /> {event.text}</div>
   if (event.kind === 'raw' && event.text) return <div className="log-line raw"><span className="ts">{time}</span> · {event.text}</div>
   return null
 }
@@ -270,7 +271,12 @@ function WorkLog({ work, autoOpen }: { work: TaskEvent[]; autoOpen: boolean }) {
   const head = capped ? work.slice(0, WORKLOG_HEAD) : []
   const tail = capped ? work.slice(total - WORKLOG_TAIL) : work
   return <details className="worklog" open={autoOpen ? true : undefined}>
-    <summary>🔧 工作过程（{work.filter((event) => event.kind === 'tool').length} 次工具调用）<ToolChips work={work} /></summary>
+    <summary>
+      <ChevronRight size={13} className="worklog-caret" aria-hidden="true" />
+      <Wrench size={12} className="worklog-ico" aria-hidden="true" />
+      <span className="worklog-title">工作过程（{work.filter((event) => event.kind === 'tool').length} 次工具调用）</span>
+      <ToolChips work={work} />
+    </summary>
     <div className="worklog-body">
       {capped ? <>
         {head.map((event) => <LogLine key={event.seq} event={event} />)}
@@ -453,7 +459,7 @@ export function TurnTimeline({ task, turns, activeNav, following, onFollowLatest
               {!snapshotOnly && index > 0 && <button className="turn-rewind-inline" type="button" title="回退到这里（删除本回合及其之后的记录）" onClick={() => onRewind(index)}><Undo2 size={12} aria-hidden="true" /> 回退</button>}
             </div>
             {turn.userText != null && <div className="bubble user"><pre>{turn.userText}</pre><BubbleTools text={turn.userText} label="提问" /></div>}
-            {turn.sysNotes.length > 0 && <div className="sys-strip">{turn.sysNotes.map((note, noteIndex) => <div key={noteIndex} className="sys-note">⚡ {note}</div>)}</div>}
+            {turn.sysNotes.length > 0 && <div className="sys-strip">{turn.sysNotes.map((note, noteIndex) => <div key={noteIndex} className="sys-note"><Zap size={11} aria-hidden="true" /> {note}</div>)}</div>}
             {turn.items.map((item, itemIndex) => {
               if (item.type === 'work') return <WorkLog key={itemIndex} work={item.work} autoOpen={streaming && itemIndex === lastWorkIndex} />
               if (item.type === 'action') return <div className="turn-action" key={`act-${item.seq}-${itemIndex}`}><ProtocolActionCard action={item.action} /></div>

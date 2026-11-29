@@ -19,8 +19,9 @@
 :root {
   /* 原生控件与滚动条跟随主题（否则浅色下 select 弹层/滚动条仍是深色的）*/
   color-scheme: dark;
-  --canvas-grid: rgba(153, 172, 180, 0.07);
-  --canvas-route: rgba(61, 191, 174, 0.12);
+  --canvas-grid: rgba(153, 172, 180, 0.042);
+  --canvas-route: rgba(61, 191, 174, 0.065);
+  --canvas-glow: rgba(61, 191, 174, 0.055);
 
   /* 表面四层：壳 → 画布 → 表面 → 浮起（中性灰，无色偏） */
   --app-shell: #0b0c0e;           /* 最外框，包裹整个应用 */
@@ -94,6 +95,31 @@
 
   /* 气泡顶缘高光（暗色极淡）*/
   --bubble-inset: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+
+  /* 聊天气泡、工作过程、代码块与追问栏语义令牌 */
+  --radius-bubble: 12px;
+  --radius-bubble-tail: 4px;
+  --bubble-user-bg: color-mix(in srgb, var(--bg-raised) 82%, var(--accent) 18%);
+  --bubble-user-border: color-mix(in srgb, var(--accent) 32%, var(--border));
+  --bubble-agent-bg: var(--bg-raised);
+  --bubble-agent-border: var(--border);
+  --bubble-agent-final-border: color-mix(in srgb, var(--accent) 30%, var(--border));
+  --composer-bg: var(--bg-raised);
+  --composer-border: var(--border-strong);
+  --composer-bar-bg: color-mix(in srgb, var(--bg-inset) 65%, transparent);
+  --worklog-bg: color-mix(in srgb, var(--bg-inset) 80%, var(--bg-raised));
+  --worklog-head-bg: color-mix(in srgb, var(--bg-raised) 55%, var(--bg-inset));
+  --code-bg: #0b0c0e;
+  --code-bar-bg: #131519;
+  --avatar-ink: #ffffff;
+  --pet-drop-shadow: drop-shadow(0 4px 6px rgba(0, 0, 0, 0.28));
+  --backend-hue-1: #d97757;
+  --backend-hue-2: #60a5fa;
+  --backend-hue-3: #3dbfae;
+  --backend-hue-4: #a78bfa;
+  --backend-hue-5: #f4b740;
+  --backend-hue-6: #94a3b8;
+  --backend-hue-7: #64748b;
 
   /* 浮层遮罩：深浅主题各一套，浅色下不再压 72% 纯黑 */
   --scrim: rgba(3, 6, 9, 0.72);
@@ -244,8 +270,9 @@
 
 /* ---- 浅色模式（完整令牌重映射，无组件级补丁）---- */
 html.light {
-  --canvas-grid: rgba(75, 95, 105, 0.055);
-  --canvas-route: rgba(13, 125, 112, 0.08);
+  --canvas-grid: rgba(75, 95, 105, 0.036);
+  --canvas-route: rgba(13, 125, 112, 0.05);
+  --canvas-glow: rgba(13, 125, 112, 0.045);
   color-scheme: light;
 
   --app-shell: #ecedee;
@@ -310,6 +337,28 @@ html.light {
   --shadow-panel: 0 12px 30px rgba(35, 38, 42, 0.1), 0 2px 8px rgba(35, 38, 42, 0.06);
 
   --bubble-inset: inset 0 1px 0 rgba(255, 255, 255, 0.75);
+
+  --bubble-user-bg: color-mix(in srgb, var(--bg-raised) 89%, var(--accent) 11%);
+  --bubble-user-border: color-mix(in srgb, var(--accent) 30%, var(--border));
+  --bubble-agent-bg: #ffffff;
+  --bubble-agent-border: var(--border);
+  --bubble-agent-final-border: color-mix(in srgb, var(--accent) 32%, var(--border));
+  --composer-bg: #ffffff;
+  --composer-border: var(--border-strong);
+  --composer-bar-bg: var(--bg-inset);
+  --worklog-bg: #fafafb;
+  --worklog-head-bg: var(--bg-inset);
+  --code-bg: #f6f7f9;
+  --code-bar-bg: #eff1f4;
+  --avatar-ink: #ffffff;
+  --pet-drop-shadow: drop-shadow(0 4px 6px rgba(24, 28, 34, 0.16));
+  --backend-hue-1: #c25e3e;
+  --backend-hue-2: #2563eb;
+  --backend-hue-3: #0d7d70;
+  --backend-hue-4: #7c3aed;
+  --backend-hue-5: #b47808;
+  --backend-hue-6: #64748b;
+  --backend-hue-7: #475569;
 
   /* 浅色遮罩用中性深灰而非纯黑：对话框背后的白面不会被压死 */
   --scrim: rgba(24, 28, 34, 0.36);

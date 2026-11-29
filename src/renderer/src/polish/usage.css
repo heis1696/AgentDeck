@@ -43,7 +43,7 @@
   font-size: 20px; color: var(--text);
   white-space: nowrap;
 }
-.us-stat-lead .us-stat-figure { font-size: 24px; }
+.us-stat-lead .us-stat-figure { font-size: calc(var(--ui-font-size) + 10px); }
 .us-figure-unit { letter-spacing: 0; }
 .us-tokens { color: var(--accent); }
 .us-stat-label { font-size: var(--text-caption); color: var(--text-dim); }
@@ -61,7 +61,7 @@
 .us-ring.is-idle .us-ring-arc { stroke: var(--border); }
 .us-ring.is-idle b { color: var(--text-faint); }
 .us-ring b { position: relative; font-family: var(--font-mono); font-size: var(--text-caption); font-weight: 600; color: var(--text); }
-.us-ring b small { font-size: 10px; font-weight: 600; color: var(--text-faint); margin-left: 1px; }
+.us-ring b small { font-size: var(--text-micro); font-weight: 600; color: var(--text-faint); margin-left: 1px; }
 .us-ok-text { color: var(--status-done); display: inline-flex; align-items: center; gap: 4px; }
 .us-warn-text { color: var(--status-failed); display: inline-flex; align-items: center; gap: 4px; }
 

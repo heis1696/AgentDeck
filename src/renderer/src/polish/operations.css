@@ -17,7 +17,8 @@
   container-type: inline-size;
   container-name: operations-content;
 }
-.automation-content { padding-top: var(--space-6); }
+.automation-content { padding-top: var(--space-5); }
+.automation-content > .hint { margin: 0 0 18px; color: var(--text-dim); line-height: var(--leading-normal); }
 .ext-content { padding-top: 20px; }
 :is(.automation-view, .ext-view, .settings-page, .runtime-page) .section-heading { margin-bottom: 14px; }
 :is(.automation-view, .ext-view, .settings-page, .runtime-page) .section-heading h3 { font-size: var(--text-title-sm); font-weight: var(--weight-semibold); }

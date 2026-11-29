@@ -87,15 +87,32 @@
 .board-card .board-card-time.is-running { color: var(--status-running); font-weight: 600; }
 
 /* ---------- 运行语义着色：红只属于失败，青色属于电弧（平底，以描边表达状态） ---------- */
+.board-card.issue-card {
+  background: var(--bg-raised);
+  color: var(--text);
+  box-shadow: var(--bubble-inset);
+}
 .board-card.issue-card.status-running {
   border-color: color-mix(in srgb, var(--status-running) 36%, transparent);
   background: var(--bg-raised);
 }
+.board-card.issue-card.status-done {
+  border-color: var(--border);
+  background: var(--bg-raised);
+  color: var(--text);
+}
+.board-card.issue-card.status-cancelled {
+  border-color: var(--border);
+  background: var(--bg-raised);
+  color: var(--text);
+}
 .board-card.issue-card.status-queued {
   border-color: color-mix(in srgb, var(--status-queued) 30%, transparent);
+  background: var(--bg-raised);
 }
 .board-card.issue-card.status-failed {
   border-color: color-mix(in srgb, var(--status-failed) 36%, transparent);
+  background: var(--bg-raised);
 }
 
 /* ---------- 列头与列体 ---------- */
@@ -172,7 +189,7 @@
 /* disabled ⇔ 今天已被选中（该按钮唯一的禁用条件）：以实底 accent 呈现选中态，不再灰掉 */
 .board-day-nav-today:disabled { border-color: var(--accent); background: var(--accent); color: var(--accent-ink); cursor: default; }
 /* 实底背景（反馈三轮5）：透明底在 Windows 原生 select 失焦/离开时会闪白 */
-.board-day-nav-select { max-width: 112px; height: 24px; padding: 0 4px; border: 1px solid transparent; border-radius: var(--radius-sm); background: var(--bg-raised); color: var(--text); font-size: 11px; cursor: pointer; }
+.board-day-nav-select { max-width: 112px; height: 24px; padding: 0 4px; border: 1px solid transparent; border-radius: var(--radius-sm); background: var(--bg-raised); color: var(--text); font-size: var(--text-micro); cursor: pointer; }
 .board-day-nav-select:hover, .board-day-nav-select:focus { background: var(--bg-hover); color: var(--text); }
 .board-day-nav-btn:focus-visible, .board-day-nav-today:focus-visible, .board-day-nav-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 

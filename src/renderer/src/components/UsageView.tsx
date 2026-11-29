@@ -6,7 +6,15 @@ import { EmptyState } from '../ui/EmptyState'
 import type { AnalyticsSummary } from '../../../shared/types'
 
 /** 运行时分布的固定色板（按占比顺序取色，与状态色无冲突） */
-const BACKEND_HUES = ['#4bc0c8', '#e3a84b', '#8f7ff0', '#58c58a', '#5b9dff', '#ef7168', '#d8739e']
+const BACKEND_HUES = [
+  'var(--backend-hue-1)',
+  'var(--backend-hue-2)',
+  'var(--backend-hue-3)',
+  'var(--backend-hue-4)',
+  'var(--backend-hue-5)',
+  'var(--backend-hue-6)',
+  'var(--backend-hue-7)'
+]
 
 type Range = '7d' | '30d' | 'all'
 

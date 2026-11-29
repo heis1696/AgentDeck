@@ -51,6 +51,7 @@
   border: 1px solid var(--border);
   border-radius: var(--radius-pill);
   background: var(--bg-raised);
+  box-shadow: var(--bubble-inset);
   color: var(--text);
   font-size: var(--text-caption);
   transition: border-color var(--duration-base) var(--ease-in-out), background var(--duration-base) var(--ease-in-out);

@@ -290,7 +290,7 @@ export function MeetingDetail({ meeting, tasks, onDeleted }: {
             const roleLabel = turn.speaker ? [MEETING_ROLE_LABEL[turn.speaker.role] ?? turn.speaker.role, turn.speaker.platform].filter(Boolean).join(' · ') : ''
             const selected = dockOpen && selection?.turnId === turn.id
             const canInspect = turn.purpose !== 'chair' && turn.purpose !== 'minutes'
-            return <article key={turn.id} className={`mtd-turn${selected ? ' is-selected' : ''}`} data-turn-id={turn.id} data-status={turn.status}>
+            return <article key={turn.id} className={`mtd-turn${selected ? ' is-selected' : ''}`} data-turn-id={turn.id} data-purpose={turn.purpose} data-status={turn.status}>
               <span className="mtd-avatar" aria-hidden="true">{name.slice(0, 1)}</span>
               <div className="mtd-turn-main">
                 <div className="mtd-speaker">

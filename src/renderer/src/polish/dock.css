@@ -156,7 +156,7 @@ html.light .code-token { color: var(--shiki-light); font-style: var(--shiki-ligh
 .code-viewer.is-diff .code-line-number { flex: 0 0 42px; width: 42px; padding: 0 6px 0 2px; }
 .code-viewer.is-diff .code-line-number-old { border-right: 1px solid var(--border); color: var(--text-faint); }
 .code-line.is-hunk { background: var(--bg-inset); color: var(--text-dim); }
-.code-line.is-hunk > code { font-size: 11px; }
+.code-line.is-hunk > code { font-size: var(--text-micro); }
 
 /* ============================================================
    0.22.0 SideDock / CodeViewer / WorkerPane 升级 Wave
@@ -171,7 +171,7 @@ html.light .code-token { color: var(--shiki-light); font-style: var(--shiki-ligh
   flex: 0 0 auto;
   align-items: center;
   gap: 7px;
-  min-height: 26px;
+  min-height: 30px;
   padding: 0 var(--space-2);
   border-bottom: 1px solid var(--border);
   background: var(--bg-inset);
@@ -283,7 +283,7 @@ html.light .code-token { color: var(--shiki-light); font-style: var(--shiki-ligh
 .code-scroll:focus-visible { outline-offset: var(--focus-ring-inset); }
 
 /* ---------- D. Worker 面板：运行反馈与密度 ---------- */
-.worker-pane-header { position: relative; padding: 10px 12px; }
+.worker-pane-header { position: relative; padding: 10px 14px; border-bottom: 1px solid var(--border-subtle); background: var(--bg-raised); }
 .worker-pane-title button { display: inline-flex; align-items: center; gap: 4px; padding: 4px 8px; font-size: var(--text-micro); }
 .worker-pane-open-text { white-space: nowrap; }
 .worker-pane-meta { gap: 6px; margin-top: 7px; }
@@ -298,11 +298,11 @@ html.light .code-token { color: var(--shiki-light); font-style: var(--shiki-ligh
   font: 600 var(--text-micro) var(--font-ui);
 }
 .worker-pane-meta .status-chip .dot { width: 6px; height: 6px; }
-.worker-pane-meta .status-chip.status-running { background: var(--status-running-bg); border-color: color-mix(in srgb, var(--status-running) 34%, transparent); color: var(--status-running); }
-.worker-pane-meta .status-chip.status-queued { background: var(--status-queued-bg); border-color: color-mix(in srgb, var(--status-queued) 34%, transparent); color: var(--status-queued); }
-.worker-pane-meta .status-chip.status-done { background: var(--status-done-bg); border-color: color-mix(in srgb, var(--status-done) 34%, transparent); color: var(--status-done); }
-.worker-pane-meta .status-chip.status-failed { background: var(--status-failed-bg); border-color: color-mix(in srgb, var(--status-failed) 34%, transparent); color: var(--status-failed); }
-.worker-pane-meta .status-chip.status-cancelled { background: var(--status-cancelled-bg); border-color: color-mix(in srgb, var(--status-cancelled) 34%, transparent); color: var(--status-cancelled); }
+.worker-pane-meta .status-chip.status-running { background: var(--status-running-bg); border-color: color-mix(in srgb, var(--status-running) 34%, transparent); color: var(--status-running-fg); }
+.worker-pane-meta .status-chip.status-queued { background: var(--status-queued-bg); border-color: color-mix(in srgb, var(--status-queued) 34%, transparent); color: var(--status-queued-fg); }
+.worker-pane-meta .status-chip.status-done { background: var(--status-done-bg); border-color: color-mix(in srgb, var(--status-done) 34%, transparent); color: var(--status-done-fg); }
+.worker-pane-meta .status-chip.status-failed { background: var(--status-failed-bg); border-color: color-mix(in srgb, var(--status-failed) 34%, transparent); color: var(--status-failed-fg); }
+.worker-pane-meta .status-chip.status-cancelled { background: var(--status-cancelled-bg); border-color: color-mix(in srgb, var(--status-cancelled) 34%, transparent); color: var(--status-cancelled-fg); }
 .worker-pane-item { color: var(--text-dim); white-space: nowrap; }
 .worker-pane-progress { display: block; height: 2px; margin: 9px -12px -10px; background: var(--status-running); opacity: 0.5; animation: pulse 1.2s infinite; }
 

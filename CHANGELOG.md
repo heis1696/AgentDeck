@@ -6,6 +6,7 @@
 
 ### 变更
 
+- **设计令牌体系化 + 全站图标组件化（令牌债还清至 2 条）**：tokens.css 新增语义令牌族——聊天气泡（bubble-user/agent + radius-bubble）、工作过程区（worklog）、代码块（code-bg/code-bar）、追问栏（composer）、后端色板（backend-hue-1..7）、桌宠投影（pet-drop-shadow），画布网格/路由线降透明减干扰；状态色从硬编码 hex 切换为语义令牌（Palette 的 draft/active/failed 等七态全接 `--status-*`/`--type-*`）；polish 全域消费新令牌。时间线/Markdown 的 emoji 图标（⚡⏭✓↩💬🔍⧉）全量替换为 lucide 组件（尺寸统一 aria-hidden）；命令面板键盘导航修复——keyboardNavRef + useLayoutEffect 区分键鼠来源，鼠标滑过不再抢走键盘选中项；设计令牌基线台账从 39 条还清至 2 条。
 - **分诊师超时可调 + TriageBar 改版**：快通路 12s / 兜底通路 15s 的硬预算改为 settings.triageTimeoutMs 统一可调（默认 5 分钟，前端随时可点跳过立即中止）——真实模型分诊常超 12s 被腰斩；TriageBar UI 同步改版（超时进度与跳过入口强化）；`triage:assess` IPC 透传 timeoutMs。
 
 - **动态思考强度（分诊师 Agent 全链路）**：同时防两头——简单任务不再顶着高思考又慢又贵，复杂任务不再忘了切高思考导致返工。内置分诊师 `ag_triage`（引擎 `thinking-triage.ts`，双通路：绑定 API 预设走零依赖 HTTP 快通路 ~0.5-1.5s，未绑预设回退 backend 单回合兜底；fail-open 契约超时/网络失败一律降级 medium 绝不阻断）；领队 `<delegate thinking>` 完全指派权；回合级热切（RouteThinkingNode）；安全网自动升档；UI 两道 2s 悬浮确认框（`ui/TriageBar.tsx` + `triage-bar.css`，不偷跑）。施工方案见 [docs/plan/dynamic-thinking.md](docs/plan/dynamic-thinking.md)。新增 `smoke:dynamic-thinking` / `smoke:ui-triage`。

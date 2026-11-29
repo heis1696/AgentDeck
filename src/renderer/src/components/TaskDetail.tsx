@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  ChevronDown, Copy, FileText, FolderOpen, FolderTree, History, Info, ListChecks,
+  ArrowUp, ChevronDown, Copy, FileText, FolderOpen, FolderTree, History, Info, ListChecks,
   Pencil, Play, RefreshCw, Square, Trash2, Users, Waypoints
 } from 'lucide-react'
 import { bridge, fmtDuration, fmtTime, fmtTokens, type AgentInfo } from '../api'
@@ -639,8 +639,9 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
           setFollowUp(picked.value)
           requestAnimationFrame(() => { const el = followRef.current; if (el) { el.focus(); el.selectionStart = el.selectionEnd = picked.caret; autoGrow(el) } })
         }} />}
-        <div className="followup-row">
-        <textarea ref={followRef} value={followUp} placeholder="追问 / 继续这个会话…（Enter 发送，Shift+Enter 换行，↑↓ 翻历史，/ 命令与技能，@ 引用工作区文件）" rows={1} aria-label="追问内容"
+        <div className="followup-row followup-shell">
+        <div className="followup-input-wrap">
+        <textarea ref={followRef} value={followUp} placeholder="追问或继续此会话…（/ 命令与技能，@ 引用工作区文件）" rows={1} aria-label="追问内容"
           aria-describedby="followup-hint"
           /* WAI-ARIA 1.2 组合框（审查项 5）：焦点始终留在 textarea，选项只通过 aria-activedescendant 指认；
              / 命令与 @ 文件两个 listbox 文本上互斥，expanded/controls 取当前活跃的那个 */
@@ -699,16 +700,21 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
             if (event.key === 'Escape' && history.index >= 0) { event.preventDefault(); setFollowUp(history.navigate(1) ?? ''); return }
             if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); void sendFollowUp(); setSkillMenuOpen(false) }
           }} />
-        <button className="btn" disabled={busy || !!task.parentTaskId || (task.status !== 'done' && task.status !== 'failed')} title={task.parentTaskId ? '委派子任务不参与阶段接力' : '让本执行交出下一阶段简报，并在同一 Issue 上硬切新会话'} onClick={() => void sendFollowUp('执行下一阶段', { relay: true })}><Waypoints size={13} aria-hidden="true" /><span className="btn-text">接力下一阶段</span></button>
-        <button className="btn primary" disabled={busy || turnActive || !followUp.trim()} onClick={() => { void sendFollowUp(); setSkillMenuOpen(false) }}>发送</button>
         </div>
+        <div className="followup-bar">
         <div className="followup-hint" id="followup-hint">
-          <span><b>Enter</b> 发送</span><span><b>Shift+Enter</b> 换行</span><span><b>↑↓</b> 历史</span><span><b>/</b> 命令与技能</span>
+          <span><b>Enter</b> 发送</span><span><b>Shift+Enter</b> 换行</span><span><b>↑↓</b> 历史</span><span><b>/</b> 命令</span><span><b>@</b> 文件</span>
           {!!task.parentTaskId && <span className="is-warn">子任务不参与阶段接力</span>}
           {turnActive && <span className="is-warn">任务执行中，停止或完成后可发送</span>}
           {busy && <span className="is-live">正在发送…</span>}
           {skillMenuOpen && menuItems.length === 0 && <span className="is-warn">没有匹配的命令或技能</span>}
           {skillMenuOpen && menuItems.length > 0 && <span className="is-live">{menuItems.length} 项可选<ChevronDown size={11} aria-hidden="true" /></span>}
+        </div>
+        <div className="followup-actions">
+        <button className="btn" disabled={busy || !!task.parentTaskId || (task.status !== 'done' && task.status !== 'failed')} title={task.parentTaskId ? '委派子任务不参与阶段接力' : '让本执行交出下一阶段简报，并在同一 Issue 上硬切新会话'} onClick={() => void sendFollowUp('执行下一阶段', { relay: true })}><Waypoints size={13} aria-hidden="true" /><span className="btn-text">接力下一阶段</span></button>
+        <button className="btn primary followup-send" disabled={busy || turnActive || !followUp.trim()} onClick={() => { void sendFollowUp(); setSkillMenuOpen(false) }}><ArrowUp size={13} aria-hidden="true" /><span>发送</span></button>
+        </div>
+        </div>
         </div>
       </footer>}
     </div>

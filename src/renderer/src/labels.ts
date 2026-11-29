@@ -21,6 +21,11 @@ export const GOAL_STATUS_LABELS: Record<GoalStatus, string> = {
 
 /** 目标状态配色（GoalPanel 共用）：进行中蓝、等待琥珀、完成绿、其余灰/红 */
 export const GOAL_STATUS_COLORS: Record<GoalStatus, string> = {
-  draft: '#8b95a5', active: '#4f8cff', waiting_user: '#e8a13c',
-  completed: '#3cb96e', blocked: '#e8a13c', cancelled: '#8b95a5', failed: '#e05252'
+  draft: 'var(--status-cancelled)',
+  active: 'var(--type-meeting)',
+  waiting_user: 'var(--status-queued)',
+  completed: 'var(--status-done)',
+  blocked: 'var(--status-queued)',
+  cancelled: 'var(--status-cancelled)',
+  failed: 'var(--status-failed)'
 }
