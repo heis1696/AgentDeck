@@ -174,7 +174,10 @@ ok(countMarker('<delegate to="zcode"') === 1, 'restated delegate marker is strip
 ok(countMarker('<delegate to="dsh"') === 1, 'fresh delegate marker in a later turn is preserved')
 ok(restated[1].items.some((item) => item.type === 'final' && item.text.includes('评估：单已交付')), 'surrounding prose of a restated marker survives')
 
-// MCP 协议动作事件（type='agentdeck.action'）：独立渲染为 action 项、不把同一工具调用的 started/result 撕裂成两段 worklog、且终态收敛后不丢失
+// MCP 协议动作事件（type='agentdeck.action'）：
+// 1. 同一在途工具调用的 started/result 不被动作卡片撕裂成两段 worklog；
+// 2. 派单动作闭合之后再发起的新工具调用必须留在派单卡下方开启新 worklog（真正隔断对话流）；
+// 3. 终态收敛时动作卡片完整保留。
 const actionEvent = (seq, action, text = '') => ({ seq, ts: seq, kind: 'status', type: 'agentdeck.action', text, data: { action } })
 const mcpTurns = buildTurns([
   event(1, 'user', '拆任务并行做'),
@@ -190,9 +193,69 @@ const mcpTurns = buildTurns([
   event(11, 'final', '我把任务派给两位队员。\n已派发并记录本轮状态。')
 ], 'x')
 ok(mcpTurns.length === 1, 'mcp action turn stays in one turn')
-ok(mcpTurns[0].items.filter((item) => item.type === 'work').length === 1, 'mcp protocol action between tool started and result does not fragment worklog')
+const mcpWorks = mcpTurns[0].items.filter((item) => item.type === 'work')
+ok(mcpWorks.length === 2, 'subsequent tool after delegate card starts a new worklog instead of merging back above the card')
+ok(
+  mcpWorks[0].work.some((e) => e.kind === 'tool' && e.data?.phase === 'started')
+  && mcpWorks[0].work.some((e) => e.kind === 'tool' && e.data?.phase === 'result'),
+  'dispatch started and result stay paired in the pre-card worklog'
+)
 ok(mcpTurns[0].items.filter((item) => item.type === 'action').length === 2, 'mcp protocol action cards survive final convergence')
 ok(mcpTurns[0].items.some((item) => item.type === 'action' && item.action.kind === 'delegate' && item.action.to === 'Claude' && item.action.prompt === '完成模块 A 实现并补齐单测'), 'delegate action retains full untruncated prompt')
 ok(mcpTurns[0].items.some((item) => item.type === 'action' && item.action.kind === 'round' && item.action.outcome === 'action'), 'round action is extracted cleanly')
+
+// 跨轮回执隔断回归（真实反馈：派单后子单完成回灌，不能继续塞回上一轮已折叠的 worklog）：
+// 场景 A：首轮有 final，随后第 1 轮回灌先跑 MCP 工具再出正文
+const mcpRoundTrip = buildTurns([
+  event(1, 'user', '重构模块并补测'),
+  event(2, 'tool', 'mcp__agentdeck__agentdeck_dispatch_worker', { phase: 'started' }),
+  actionEvent(3, { kind: 'delegate', to: 'Codex', reason: '实现', prompt: '实现模块 A' }, '⚡ 委派 → Codex'),
+  event(4, 'tool', 'mcp__agentdeck__agentdeck_dispatch_worker', { phase: 'result', ok: true }),
+  event(5, 'text', '已派给 Codex，等待回报。'),
+  event(6, 'final', '已派给 Codex，等待回报。'),
+  event(7, 'status', '第 1 轮：1 个子任务已在流式中提前接单'),
+  event(8, 'status', '单 #1 worktree 已提前归池（下一轮派单秒级换基线复用）'),
+  event(9, 'status', '第 1 轮结果已回灌，等待领队继续'),
+  event(10, 'status', 'claude claude-sonnet-4-6'),
+  event(11, 'tool', 'mcp__agentdeck__agentdeck_read_report', { phase: 'started' }),
+  event(12, 'tool', 'mcp__agentdeck__agentdeck_read_report', { phase: 'result', ok: true }),
+  event(13, 'tool', 'mcp__agentdeck__agentdeck_submit_review', { phase: 'started' }),
+  actionEvent(14, { kind: 'review', of: '#1', verdict: 'pass', note: '验收通过' }, '单 #1 审核通过'),
+  event(15, 'tool', 'mcp__agentdeck__agentdeck_submit_review', { phase: 'result', ok: true }),
+  event(16, 'text', '审核通过，已汇总完成。'),
+  event(17, 'final', '审核通过，已汇总完成。')
+], 'x')
+ok(mcpRoundTrip.length === 2, 'worker feedback opens a dedicated second turn')
+ok(mcpRoundTrip[0].done === true && mcpRoundTrip[0].items.filter((i) => i.type === 'work').length === 1 && mcpRoundTrip[0].items.filter((i) => i.type === 'action').length === 1, 'round 1 keeps only its own worklog and delegate card')
+ok(mcpRoundTrip[1].sysNotes.some((n) => n.includes('第 1 轮结果已回灌')), 'round 2 carries the feedback banner at its head')
+ok(mcpRoundTrip[1].items.filter((i) => i.type === 'work').length === 1 && mcpRoundTrip[1].items.some((i) => i.type === 'action' && i.action.kind === 'review'), 'round 2 receipt tools and review chip live in turn 2 (never merged into turn 1 worklog)')
+
+// 场景 B：首轮纯派单无正文（codex/agy 常见：不发 final），回灌状态仍必须收口首轮并切出第 2 回合
+const mcpSilentRound1 = buildTurns([
+  event(1, 'user', '派给 Claude 改一下'),
+  event(2, 'tool', 'mcp_agentdeck_agentdeck_dispatch_worker', { phase: 'started' }),
+  actionEvent(3, { kind: 'delegate', to: 'Claude', prompt: '修改 A' }, '⚡ 委派 → Claude'),
+  event(4, 'tool', 'mcp_agentdeck_agentdeck_dispatch_worker', { phase: 'result', ok: true }),
+  event(5, 'usage', undefined, { inputTokens: 100, outputTokens: 20 }),
+  event(6, 'status', '第 1 轮结果已回灌，等待领队继续'),
+  event(7, 'tool', 'mcp_agentdeck_agentdeck_submit_review', { phase: 'started' }),
+  actionEvent(8, { kind: 'review', of: '#1', verdict: 'pass' }, '单 #1 审核通过'),
+  event(9, 'tool', 'mcp_agentdeck_agentdeck_submit_review', { phase: 'result', ok: true }),
+  event(10, 'final', '已验收完成。')
+], 'x')
+ok(mcpSilentRound1.length === 2 && mcpSilentRound1[0].done === true, 'feedback banner closes silent round 1 (no final) and opens turn 2')
+ok(mcpSilentRound1[0].items.filter((i) => i.type === 'work').length === 1 && mcpSilentRound1[1].items.filter((i) => i.type === 'work').length === 1, 'silent round 1 and round 2 have separate worklogs')
+
+// 场景 C：无回灌横幅时，turn.done 后直接出现新一轮工具调用同样立即切新回合
+const mcpDoneThenTool = buildTurns([
+  event(1, 'user', '先查再答'),
+  event(2, 'final', '首轮完毕'),
+  event(3, 'usage', undefined, { inputTokens: 50, outputTokens: 10 }),
+  event(4, 'tool', 'mcp__agentdeck__agentdeck_read_report', { phase: 'started' }),
+  event(5, 'tool', 'mcp__agentdeck__agentdeck_read_report', { phase: 'result', ok: true }),
+  event(6, 'final', '第二轮完毕')
+], 'x')
+ok(mcpDoneThenTool.length === 2 && mcpDoneThenTool[0].usage?.inputTokens === 50, 'trailing usage stays on turn 1 while post-done tool opens turn 2')
+ok(mcpDoneThenTool[1].items.some((i) => i.type === 'work') && mcpDoneThenTool[1].items.some((i) => i.type === 'final' && i.text === '第二轮完毕'), 'turn 2 owns its own tool worklog and final bubble')
 
 if (!process.exitCode) console.log('\n✅ TURN MODEL SMOKE PASSED')

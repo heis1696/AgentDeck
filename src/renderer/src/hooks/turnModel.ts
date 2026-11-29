@@ -17,8 +17,35 @@ export interface Turn {
   streamed: string
 }
 
-const SYS_NOTE_RE = /(第\s*\d+\s*轮|拒绝派给|未找到可驱使|自动重试|不再下派|回灌|集成)/
+const SYS_NOTE_RE = /(第\s*\d+\s*轮|拒绝派给|未找到可驱使|自动重试|不再下派|回灌|集成|提前归池)/
+// 编排层把子单/拒单/调查/咨询结果回灌给领队开启新一轮时的边界状态：
+// 即使上一轮（例如 MCP 纯派单无多余正文）未发 final，也必须在此收口旧回合、另起新回合，
+// 避免回灌后的工具与审核回执续进上一轮已折叠的工作记录。
+const FEEDBACK_TURN_RE = /(结果已回灌|回灌最后一轮结果|原因回灌给领队改派|调查结果已回灌|咨询回复已回灌)/
+const CLI_TURN_INIT_RE = /^(?:claude|codex|agy|zcode|opencode|dsh)\s+/i
 const squashText = (value: string) => value.replace(/\s+/g, ' ').trim()
+
+/** 统计单个 work 块内尚未收到 result 的在途工具数（started > result）。 */
+function openToolCount(work: readonly TaskEvent[]): number {
+  let open = 0
+  for (const event of work) {
+    if (event.kind !== 'tool') continue
+    const phase = (event.data as { phase?: string } | undefined)?.phase
+    if (phase === 'started') open++
+    else if (phase === 'result' && open > 0) open--
+  }
+  return open
+}
+
+/** 仅用于把「紧邻 action 卡片弹出前仍在途的那个 MCP 工具调用」闭合回前一块 worklog：
+ *  只放行对应的 tool(result) 与并发派单的 ⚡ 已接单状态；任何新工具或后续状态一律落在卡片下方。 */
+function isClosingWorkEvent(event: TaskEvent): boolean {
+  if (event.kind === 'tool') {
+    const phase = (event.data as { phase?: string } | undefined)?.phase
+    return phase === 'result'
+  }
+  return event.kind === 'status' && /^⚡\s*已接单/.test(event.text ?? '')
+}
 
 // 与 delegate.ts / Markdown.tsx 同规则的真实派单标记（开标签须带 to 才匹配）
 const DELEGATE_BLOCK_RE = /<delegate\b(?=[^>]*\bto\s*=)([^>]*)>([\s\S]*?)<\/delegate>/g
@@ -90,22 +117,55 @@ export function buildTurns(events: TaskEvent[], prompt = ''): Turn[] {
   }
   const pushWork = (turn: Turn, event: TaskEvent) => {
     closeText(turn)
-    // MCP 协议动作卡片会在 tool(started) 与 tool(result) 之间到达：回溯跳过末尾连续的
-    // action 项，把同批 tool/status 收进同一个 work 块，避免单个工具调用被拆成两段 worklog。
-    let workIdx = turn.items.length - 1
-    while (workIdx >= 0 && turn.items[workIdx].type === 'action') workIdx--
-    const target = workIdx >= 0 ? turn.items[workIdx] : undefined
-    if (target?.type === 'work') target.work.push(event)
-    else turn.items.push({ type: 'work', work: [event] })
+    const last = turn.items[turn.items.length - 1]
+    if (last?.type === 'work') {
+      last.work.push(event)
+      return
+    }
+    // MCP 协议动作卡片会在 tool(started) 与 tool(result) 之间到达：
+    // 只有前面那块 work 仍有在途工具未闭合（openToolCount > 0）且当前事件正是闭合它的
+    // tool(result) / 并发已接单状态时，才归入前一块 worklog；其余任何后续工具或状态必须
+    // 留在动作卡片下方开启新块，确保派单/接力/审核卡片真正隔断对话流。
+    if (last?.type === 'action' && isClosingWorkEvent(event)) {
+      let workIdx = turn.items.length - 1
+      while (workIdx >= 0 && turn.items[workIdx].type === 'action') workIdx--
+      const target = workIdx >= 0 ? turn.items[workIdx] : undefined
+      if (target?.type === 'work' && openToolCount(target.work) > 0) {
+        target.work.push(event)
+        return
+      }
+    }
+    turn.items.push({ type: 'work', work: [event] })
   }
   for (const event of events) {
     if (event.kind === 'user') {
       open(event.text ?? '', event.seq)
       continue
     }
-    let turn = current ?? open(null, event.seq)
-    if ((event.kind === 'text' || event.kind === 'final') && turn.done) turn = open(null, event.seq)
     const protocolAction = extractProtocolAction(event)
+    if (event.kind === 'status' && !protocolAction && FEEDBACK_TURN_RE.test(event.text ?? '')) {
+      if (current && (current.items.length > 0 || current.done)) {
+        closeText(current)
+        current.done = true
+        current = open(null, event.seq)
+      }
+      const nextTurn = current ?? open(null, event.seq)
+      nextTurn.sysNotes.push(event.text ?? '')
+      continue
+    }
+    let turn = current ?? open(null, event.seq)
+    if (
+      turn.done
+      && (
+        event.kind === 'text'
+        || event.kind === 'final'
+        || event.kind === 'tool'
+        || protocolAction !== null
+        || (event.kind === 'status' && CLI_TURN_INIT_RE.test(event.text ?? ''))
+      )
+    ) {
+      turn = open(null, event.seq)
+    }
     if (protocolAction) {
       closeText(turn)
       turn.items.push({ type: 'action', action: protocolAction, seq: event.seq, ts: event.ts })

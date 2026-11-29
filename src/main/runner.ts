@@ -1289,6 +1289,7 @@ export class TaskRunner {
       if (report?.trim()) reports.push({ to: call.to, text: report.trim() })
     }
     if (!reports.length) return { finalText: isMcp ? finalText : stripInvestigates(finalText), scanTexts }
+    this.note(taskId, '调查结果已回灌，等待继续', expected)
     const turn = await this.sendTurn(taskId, session, investigationFeedback(reports), claim)
     if (!this.isCurrentRun(claim)) return { finalText, scanTexts }
     if (!turn.ok) throw new Error(turn.error || '调查结果回灌回合失败')
@@ -1349,6 +1350,7 @@ export class TaskRunner {
         if (answer?.trim()) answers.push({ from: call.to, text: answer.trim() })
       }
       if (!answers.length) return { finalText: isMcp ? finalText : stripConsults(finalText), scanTexts }
+      this.note(taskId, '咨询回复已回灌，等待继续', expected)
       const turn = await this.sendTurn(taskId, session, consultReplyFeedback(answers), claim)
       if (!this.isCurrentRun(claim)) return { finalText, scanTexts }
       if (!turn.ok) throw new Error(turn.error || '咨询回灌回合失败')
