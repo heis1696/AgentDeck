@@ -304,7 +304,7 @@ console.log('--- meeting guard regression: stop, delete-intent, revival and natu
   check(registryRefused, 'registry follow-up on a stopped meeting is refused')
   const zombie = service.createTask({
     title: 'Beta·会议成员', prompt: 'session bootstrap', backend: backend.id, agentId: 'beta',
-    trigger: 'meeting', suppressIssue: true, titleAuto: false, officeAgentId: 'beta',
+    trigger: 'meeting', suppressIssue: true, officeAgentId: 'beta',
     meetingId: meeting.id, meetingTaskRole: 'member'
   })
   runner.enqueue(store.get(zombie.id))

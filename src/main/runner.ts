@@ -7,7 +7,7 @@ import { type TaskExpectation, type TaskStore } from './store'
 import { createExecutionOwner } from './persistence'
 import type { AgentBackend, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnStamp, DelegationTransport, PermissionRequest, BackendTurnResult, SystemPromptMode } from './backends/types'
 import { runDelegationLoop, parseContinueMerged, stripContinue, parseDelegates, stripDelegates, stripRoundNotes, stripReviews, parseConsultsMerged, stripConsults, parseInvestigatesMerged, stripInvestigates, ancestorBudget, escapeProtocolLiterals, findUnmatchedConsultOpens, findUnmatchedInvestigateOpens, unmatchedConsultOpenReason, unmatchedInvestigateOpenReason, MAX_DEPTH, MAX_TOTAL_ROUNDS, type AgentLike, type DelegateCall, type ConsultCall, type InvestigateCall, type IssueCommentLike } from './delegate'
-import { buildAgentPrompt, buildDelegationBlock, buildHostFraming, buildMcpDelegationBlock, buildTurnAnchor, isCaptainLike, handoffNoteBlock, delegateRecoveryNotice, consultReplyFeedback, investigationFeedback, CONTINUE_BLOCK, MCP_CONTINUE_BLOCK, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, RETITLE_PROMPT, type HostRoleKind, type HostWorkspaceKind } from './prompts'
+import { buildAgentPrompt, buildDelegationBlock, buildHostFraming, buildMcpDelegationBlock, buildTurnAnchor, isCaptainLike, handoffNoteBlock, delegateRecoveryNotice, consultReplyFeedback, investigationFeedback, CONTINUE_BLOCK, MCP_CONTINUE_BLOCK, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type HostRoleKind, type HostWorkspaceKind } from './prompts'
 import { McpDelegationServer, isAgentDeckMcpToolName, type McpRunBinding } from './mcp-delegation-server'
 import { isOfficeTask } from './agent-sessions'
 import { findHandoffSuccessor, prepareManualTaskStart, repeatsHandoffPhase } from './handoff'
@@ -99,16 +99,6 @@ export interface RunnerPorts {
 // 九个模块级 helper 随 makeTurnEvents 整体搬迁；runner 按 §5.2 正向 import
 // createTurnEvents/RunnerEvent，execution/turn-events 严禁反向 import runner。
 
-/**
- * 标题回合硬预算：改标题是装饰性收尾，且在 titleMode 下事件不落日志——它一挂，
- * 用户看到的就是"结果早出来了，任务却一直运行中"（实测 zcode 终态丢失时拖满
- * 30 分钟回合上限）。到点放弃标题、护栏当回合、按原结果立即收尾。
- * AGENTDECK_RETITLE_MS 可覆盖（测试加速用）。
- */
-const RETITLE_TURN_BUDGET_MS = Number(process.env.AGENTDECK_RETITLE_MS) > 0
-  ? Number(process.env.AGENTDECK_RETITLE_MS)
-  : 90_000
-const RETITLE_BUDGET_EXCEEDED = 'retitle-budget-exceeded'
 /**
  * 总结轮硬预算：委派协议 summary 层（派单标 summary 且结果超回灌界）对子单会话追加的
  * 一轮压缩总结，预期 ≤1000 字快速返回；到点放弃并把回灌按入口指引回退，绝不无限等。
@@ -252,8 +242,6 @@ export class TaskRunner {
       isCurrentRun: (claim) => this.kernel.isCurrentRun(claim),
       claimOf: (taskId) => this.kernel.claimOf(taskId),
       touchWatchdog: (taskId) => this.kernel.touchWatchdog(taskId),
-      lastTerminalResponse: (taskId) => this.kernel.lastTerminalResponse(taskId),
-      rememberTerminalResponse: (taskId, response) => this.kernel.rememberTerminalResponse(taskId, response),
       // runner 编排回调（业务裁决留在 runner）
       sniffDelegates: (taskId, delta) => this.delegateLedger.sniffDelegates(taskId, delta),
       observeToolCall: (taskId, event, claim) => this.doomWindows.observeToolCall(taskId, event, claim),
@@ -575,7 +563,7 @@ export class TaskRunner {
     this.kernel.sweepTaskExecutionState(taskId, {
       watchdog: 'disarm', retry: true, claim: true, launch: true, session: 'drop',
       workflow: { permissions: true, delegationLedger: true, workerIndex: true },
-      terminal: true, lifecycle: 'disposeDrop'
+      lifecycle: 'disposeDrop'
     })
     // 管线侧同步销账：任务移除后无人能再触发 settle，在途与流水账随行清除
     this.pipeline.drop(taskId)
@@ -638,7 +626,7 @@ export class TaskRunner {
     // terminatedRunId 同时落盘：失败由本运行器亲眼观察（进程退出/spawn 即败），
     // 它就是该 run 的退出证明——不落的话，会议停止的「历史执行退出未确认」守卫
     // 会对这张已终态任务永久拒停（spawn ENAMETOOLONG 实战：会议无法停止也无法删除）。
-    const usage = aggregateUsage(this.store.readEvents(taskId))
+    const usage = aggregateUsage(this.store.readEvents(taskId, 0, Number.MAX_SAFE_INTEGER), this.store.get(taskId)?.backend)
     if (!this.store.updateIf(taskId, expected, {
       status: 'failed', endedAt: Date.now(), error, failure: classifyFailure({ error }),
       ...(usage ? { usage } : {}),
@@ -1448,51 +1436,6 @@ export class TaskRunner {
   }
 
   /**
-   * 隐藏回合：让 agent 根据执行内容重起一个简短标题。
-   * 调用方需先把事件管道切到静默（titleMode），失败静默返回 false，不影响任务本体。
-   * 硬预算：标题是装饰性收尾，绝不许把已完成的回合拖在 running。
-   */
-  private async retitleByAgent(taskId: string, session: BackendSession, claim: RunClaim): Promise<boolean> {
-    const expected = runCondition(claim)
-    let budgetTimer: NodeJS.Timeout | undefined
-    try {
-      const r = await Promise.race([
-        // 隐藏重命名回合强制最低思考档，避免结果已产出却白烧高思考起标题
-        this.sendTurn(taskId, session, RETITLE_PROMPT, claim, { thinking: 'off' }),
-        new Promise<BackendTurnResult>((resolve) => {
-          budgetTimer = setTimeout(() => resolve({ ok: false, response: '', error: RETITLE_BUDGET_EXCEEDED }), RETITLE_TURN_BUDGET_MS)
-        })
-      ])
-      if (!this.store.matches(taskId, expected)) return false
-      if (!r.ok) {
-        if (r.error === RETITLE_BUDGET_EXCEEDED) {
-          // 预算耗尽：作废标题回合的代数（迟到的终态/回调一律拒绝）、停掉服务端
-          // 仍在跑的标题回合，任务按原标题立即收尾
-          this.bumpTurnGen(taskId)
-          this.disarmWatchdog(taskId)
-          void Promise.resolve(session.stop()).catch(() => {})
-          this.note(taskId, `标题生成超时（${Math.round(RETITLE_TURN_BUDGET_MS / 1000)}s 无响应），保留原标题收尾`, expected)
-        } else {
-          this.note(taskId, `标题生成失败（${r.error || '未知原因'}），保留原标题收尾`, expected)
-        }
-        return false
-      }
-      const line = r.response
-        .split(/\r?\n/)
-        .map((s) => s.replace(/^[#>*\-\s]+/, '').replace(/["'「」《》`*]/g, '').trim())
-        .find((s) => s.length > 0)
-      if (!line) return false
-      // A decorative title belongs to the Run that produced it; a stale title
-      // turn must not rename a newer Run's Task.
-      return !!this.store.updateIf(taskId, expected, { title: line.slice(0, 60), titleAuto: false })
-    } catch {
-      return false
-    } finally {
-      if (budgetTimer) clearTimeout(budgetTimer)
-    }
-  }
-
-  /**
    * Send one follow-up and return the exact turn payload, including prior messages.
    * 等待全程由空转看门狗护送：有事件就续命；真超时时先停回合再返回错误，
    * 后端不会留一个还在跑的僵尸回合跟下一次操作抢会话。
@@ -1967,14 +1910,6 @@ export class TaskRunner {
         const session = state.session as BackendSession
         const r = state.result as BackendTurnResult
         if (r.ok) {
-          // 自动派生标题的任务：让 agent 总结重起标题（隐藏回合；worker/dsh 除外——前者会与回灌争用会话，后者不支持续聊）
-          if (task.titleAuto && !task.parentTaskId && task.backend !== 'dsh') {
-            this.lifecycle(taskId).setTitleMode(true)
-            const titled = await this.retitleByAgent(taskId, session, claim)
-            if (!this.isCurrentRun(claim)) return
-            this.lifecycle(taskId).setTitleMode(false)
-            if (titled) this.pushTask(taskId)
-          }
           // 领队：进入委派循环（截获 <delegate> 标记 → 并行子任务 → 回灌 → 继续）
           // 0.7.0 起 worker 也可以是子领队（带 subordinates 即生效；delegate 内有防环与层级/预算闸）
           const finalText = await this.completeTurn(taskId, session, r, claim)
@@ -2000,8 +1935,6 @@ export class TaskRunner {
         this.store.flushEvents(taskId)
         if (this.store.matches(taskId, runIdentity(claim))) {
           this.kernel.dropLaunchHandle(taskId)
-          // Session-level seenKeys are intentionally retained for follow-up turns.
-          this.kernel.forgetTerminalResponse(taskId)
         }
         this.pushTask(taskId)
       }
@@ -2486,7 +2419,7 @@ export class TaskRunner {
     // Cancel the execution this call observed. The condition is captured before
     // any teardown, so a Run that replaced the observed one keeps running.
     const observed: TaskExpectation = { status: task.status, runId: task.runId, executionOwner: task.executionOwner }
-    const cancelObserved = (usage = aggregateUsage(this.store.readEvents(taskId))) =>
+    const cancelObserved = (usage = aggregateUsage(this.store.readEvents(taskId, 0, Number.MAX_SAFE_INTEGER), this.store.get(taskId)?.backend)) =>
       this.store.updateIf(taskId, observed, { status: 'cancelled', endedAt: Date.now(), ...(usage ? { usage } : {}), ...(interrupt ? { error: interrupt } : {}) })
     const retryPending = this.kernel.hasRetryTimer(taskId)
     if (task.status === 'failed' && retryPending) {
@@ -2519,7 +2452,7 @@ export class TaskRunner {
       const sessionWorkdir = this.kernel.workdirOf(taskId) ?? task.workdir
       const claim = this.kernel.claimOf(taskId)
       if (!claim || !this.isCurrentRun(claim)) return { ok: false, error: '执行归属不在当前运行器，未取消任务' }
-      const usage = aggregateUsage(this.store.readEvents(taskId))
+      const usage = aggregateUsage(this.store.readEvents(taskId, 0, Number.MAX_SAFE_INTEGER), this.store.get(taskId)?.backend)
       const cancelled = this.store.updateIf(taskId, runCondition(claim), { status: 'cancelled', endedAt: Date.now(), ...(usage ? { usage } : {}), ...(interrupt || persistenceWarning ? { error: [interrupt, persistenceWarning].filter(Boolean).join('；') } : {}) })
       if (!cancelled) return { ok: false, error: '任务状态已变化，取消未生效' }
       if (interrupt) this.note(taskId, interrupt, runIdentity(claim, { status: 'cancelled' }))
@@ -2532,7 +2465,7 @@ export class TaskRunner {
       // already be using this taskId when stop/close eventually settles.
       this.kernel.sweepTaskExecutionState(taskId, {
         launch: true, session: 'drop', workflow: { permissions: true, delegationLedger: true },
-        watchdog: 'disarm', lifecycle: 'dispose', terminal: true
+        watchdog: 'disarm', lifecycle: 'dispose'
       })
       this.pushTask(taskId)
       if (!session) {

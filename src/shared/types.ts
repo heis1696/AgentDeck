@@ -294,6 +294,8 @@ export interface RuntimeSnapshot {
 }
 
 export interface UsageAggregate {
+  tasksWithTokens?: number
+  tasksWithCost?: number
   runs: number
   completed: number
   failed: number
@@ -373,6 +375,14 @@ export interface WorktreeInfo {
 
 /** 任务累计用量（finalize 时从 events 聚合） */
 export interface TaskUsage {
+  /** Explicit presence: a missing provider estimate is different from a reported $0. */
+  costReported?: boolean
+  tokensReported?: boolean
+  cacheReadTokens?: number
+  cacheWriteTokens?: number
+  reasoningTokens?: number
+  source?: 'events' | 'native'
+
   inputTokens: number
   outputTokens: number
   totalTokens: number
@@ -486,8 +496,6 @@ export interface Task {
   manualStartConfirmedAt?: number
   /** Background work is still running; Goal evaluation must defer. */
   backgroundRunning?: boolean
-  /** 标题由 prompt 首行自动派生（非用户拟定）：首轮完成后由 agent 总结重起，重命名后失效 */
-  titleAuto?: boolean
   /** zcode 会话 id，用于续聊 */
   sessionId?: string
   /** Stable snapshot of task content used to invalidate stale approvals. */

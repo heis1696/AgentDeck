@@ -131,12 +131,15 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
           textShown = text
         } else if (j.type === 'step_finish' || j.type === 'step-finish') {
           const tokens = jsonObject(part.tokens)
+          const cache = jsonObject(tokens.cache)
+          const cacheRead = jsonNumber(cache.read) ?? 0
+          const cacheWrite = jsonNumber(cache.write) ?? 0
           const input = jsonNumber(tokens.input) ?? jsonNumber(part.inputTokens)
           const output = jsonNumber(tokens.output) ?? jsonNumber(part.outputTokens)
           const reasoning = jsonNumber(tokens.reasoning) ?? jsonNumber(part.reasoningTokens)
           const total = jsonNumber(tokens.total) ?? jsonNumber(part.totalTokens)
             ?? (input !== undefined || output !== undefined || reasoning !== undefined
-              ? (input ?? 0) + (output ?? 0) + (reasoning ?? 0)
+              ? (input ?? 0) + (output ?? 0) + (reasoning ?? 0) + cacheRead + cacheWrite
               : undefined)
           const cost = jsonNumber(part.cost) ?? jsonNumber(part.costUsd)
           const time = jsonObject(part.time)
@@ -147,7 +150,7 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
             emit({
               kind: 'usage',
               data: {
-                ...(input !== undefined ? { inputTokens: input } : {}),
+                ...(input !== undefined ? { cacheReadTokens: cacheRead, cacheWriteTokens: cacheWrite, inputTokens: input === undefined ? undefined : input + cacheRead + cacheWrite } : {}),
                 ...(output !== undefined ? { outputTokens: output } : {}),
                 ...(reasoning !== undefined ? { reasoningTokens: reasoning } : {}),
                 ...(total !== undefined ? { totalTokens: total } : {}),

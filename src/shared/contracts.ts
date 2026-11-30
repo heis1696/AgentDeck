@@ -120,7 +120,6 @@ export interface IssueCreateInput {
   handoff?: string
   startNow?: boolean
   trigger?: RunTrigger
-  titleAuto?: boolean
   requestId?: string
   idempotencyKey?: string
 }

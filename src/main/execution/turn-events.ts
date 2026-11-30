@@ -69,8 +69,7 @@ function eventSize(event: RunnerEvent): number {
 /**
  * 回合事件工厂端口（§6.3 3b 端口清单）：每个端口都是单个动作，不暴露任何 Map。
  * 命名对应：store 的 stagePendingEvents/appendEvents/clearPendingEvents；kernel 的
- * isCurrentRun/lifecycle/touchWatchdog（外加 claimOf/lastTerminalResponse/
- * rememberTerminalResponse 三个回合工厂实际触达的内核原语）；runner 的
+ * isCurrentRun/lifecycle/touchWatchdog 和 claimOf；runner 的
  * sniffDelegates/observeToolCall/pushEvent（外加 onTaskEvent/pushTask/askPermission
  * 与 taskOf/updateIf 两个 onSessionId 绑定必需的 store 探针）；isCancelling(taskId)/
  * isShuttingDown() 只读探针；批次 3a EventPump 的登记窄面 register/revoke。
@@ -89,8 +88,6 @@ export interface TurnEventsPorts {
   isCurrentRun(claim: RunClaim | undefined): boolean
   claimOf(taskId: string): RunClaim | undefined
   touchWatchdog(taskId: string): void
-  lastTerminalResponse(taskId: string): string | undefined
-  rememberTerminalResponse(taskId: string, response: string): void
   // ── runner 编排回调（业务裁决留在 runner，经端口回调）
   sniffDelegates(taskId: string, delta?: string): void
   observeToolCall(taskId: string, event: RunnerEvent, claim: RunClaim): void
@@ -222,11 +219,7 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
         // durable by contract. Explicit provider live markers stay live, but
         // ordinary text is merged without changing its persistence semantics.
         let e = { ...incoming, ...(meetingExecution ? { execution: meetingExecution } : {}) }
-        if (!active(e.kind)) {
-          // 标题回合的普通事件被静默，但线级进展照样给看门狗续命
-          if (life.gate.state.titleMode && life.accepts(token)) deps.touchWatchdog(taskId)
-          return
-        }
+        if (!active(e.kind)) return
         if (e.kind === 'tool') {
           // The runner owns the live PermissionBroker decision in production.
           // Mark the forwarded event so GoalController does not run a second
@@ -249,8 +242,6 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
       onHeartbeat: () => { if (durableActive(undefined, false, 1_000)) deps.touchWatchdog(taskId) },
       onTurnEnd: (r: BackendTurnResult) => {
         if (terminalStarted) return
-        const response = typeof r.response === 'string' ? r.response.trim() : ''
-        if (life.gate.state.titleMode && deps.lastTerminalResponse(taskId) === response) return
         terminalStarted = true
         if (!durableActive('final', true)) {
           deps.revoke(batcher)
@@ -260,8 +251,8 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
         }
         // ── I2.1 终态四步（注释锚点，施工禁止重排）────────────────────────
         // ① 持久提交：batcher.close 等待已接受事件全部落盘（未提交分支与终态同构，I2.4）
-        // ② 门禁收口：重复终态先按内容去重，再 router.closeTurn——先收口本回合再投递
-        // ③ 投递：onTurnEnd 回调（投递可能同步开启下一回合：标题/回灌）
+        // ② 门禁收口：router.closeTurn 先关闭本回合，再投递
+        // ③ 投递：onTurnEnd 回调（投递可能同步开启下一回合：委派回灌）
         // ④ waiter 完成：life.resolveResume（TurnLifecycle 持一次性 waiter 与换代核对）
         void batcher.close(5_000).then((committed) => {
           // 批已 close（提交完成或失败已 dispose）：此处只摘台账登记，不重复 dispose——对齐 3a 的 forget 语义
@@ -280,11 +271,7 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
             router.abandonTurn(stamp.id)
             return
           }
-          // 同一回合的重复终态按内容去重（标题回合不可被复述的旧终态顶掉）。回合保持
-          // 开启，真正属于它的终态仍能落地。回合身份明确的适配器不需要这条，退回复用
-          // 连接的老后端仍然依赖它。
-          deps.rememberTerminalResponse(taskId, response)
-          // 先收口本回合再投递：投递可能同步开启下一回合（标题/回灌）。
+          // 先收口本回合再投递：投递可能同步开启下一回合（委派回灌）。
           router.closeTurn(stamp.id)
           onTurnEnd?.(r)
           // TurnLifecycle owns the one-shot waiter and generation check. This

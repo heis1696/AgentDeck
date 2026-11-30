@@ -95,8 +95,6 @@ export interface TaskSweepOptions {
   session?: 'drop' | 'retireOnly'
   /** 工作流态清扫（经端口回调 runner 单点实现） */
   workflow?: { permissions?: boolean; delegationLedger?: boolean; workerIndex?: boolean }
-  /** 摘末轮终态去重缓存 */
-  terminal?: boolean
   /** 生命周期门处置：dispose=作废并保留 Map 项（cancel/retireExecutionState 原语义，
    *  含「不存在则惰性创建再作废」）；disposeDrop=作废并摘除（forget/shutdown 原语义） */
   lifecycle?: 'dispose' | 'disposeDrop'
@@ -123,9 +121,6 @@ export class ExecutionKernel {
   readonly launchHandles = new Map<string, { stop: () => void | Promise<unknown> }>()
   /** Delayed provider retries must be cancellable and must not outlive shutdown. */
   readonly retryTimers = new Map<string, NodeJS.Timeout>()
-  /** Last accepted terminal payload, used to quarantine duplicate callbacks
-   * from the preceding turn while an internal title turn is in flight. */
-  readonly lastTerminalResponses = new Map<string, string>()
   /** 回合空转看门狗：等待终态期间任务有新事件即续命，长时间无进展才判超时 */
   readonly turnWatchdogs = new Map<string, { timer: NodeJS.Timeout; expire: () => void; budgetMs: number }>()
   /** Lifecycle gate: prevents abandoned-turn callbacks from resolving a newer waiter. */
@@ -200,18 +195,6 @@ export class ExecutionKernel {
 
   dropLaunchHandle(taskId: string) {
     this.launchHandles.delete(taskId)
-  }
-
-  lastTerminalResponse(taskId: string): string | undefined {
-    return this.lastTerminalResponses.get(taskId)
-  }
-
-  rememberTerminalResponse(taskId: string, response: string) {
-    this.lastTerminalResponses.set(taskId, response)
-  }
-
-  forgetTerminalResponse(taskId: string) {
-    this.lastTerminalResponses.delete(taskId)
   }
 
   registerTurnStartObserver(runId: string, observer: (identity: { taskId: string; runId: string; turnId: string }) => void) {
@@ -384,7 +367,6 @@ export class ExecutionKernel {
       if (session) this.retireSession(session)
     }
     if (o.workflow) this.ports.purgeTaskWorkflowState(taskId, o.workflow)
-    if (o.terminal) this.lastTerminalResponses.delete(taskId)
     if (o.lifecycle === 'dispose') this.lifecycle(taskId).dispose()
     else if (o.lifecycle === 'disposeDrop') {
       this.turnLifecycles.get(taskId)?.dispose()
@@ -501,7 +483,7 @@ export class ExecutionKernel {
     if (this.sessions.get(taskId) !== s) return
     const latestClaim = this.claims.get(taskId) ?? (s && this.sessionTurns.get(s)?.lastClaim)
     if (expected && (!latestClaim || latestClaim.runId !== expected.runId || !sameExecutionOwner(latestClaim.owner, expected.executionOwner))) return
-    this.sweepTaskExecutionState(taskId, { invalidateTurns: true, retry: true, workflow: { delegationLedger: true }, terminal: true })
+    this.sweepTaskExecutionState(taskId, { invalidateTurns: true, retry: true, workflow: { delegationLedger: true } })
     if (!s) return
     if (preserveProviderSession && s.detach) {
       this.ports.retainRetiredSession(`${taskId}:${s.sessionId ?? claim?.runId}`, { taskId, session: s, closed: false })
@@ -616,7 +598,6 @@ export class ExecutionKernel {
     // 留着旧 taskId→workdir 就是悬空脏数据，下个生命周期读到的是上个生命周期的 cwd（I1.5）
     this.sessionWorkdirs.clear()
     this.claims.clear()
-    this.lastTerminalResponses.clear()
     for (const lifecycle of this.turnLifecycles.values()) lifecycle.dispose()
     this.turnLifecycles.clear()
   }

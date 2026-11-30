@@ -1,5 +1,6 @@
 import { defineConfig, externalizeDepsPlugin } from 'electron-vite'
 import react from '@vitejs/plugin-react'
+import { readFileSync } from 'node:fs'
 import { resolve } from 'path'
 
 export default defineConfig({
@@ -8,6 +9,11 @@ export default defineConfig({
     build: {
       outDir: 'out/main',
       rollupOptions: {
+        plugins: [{ name: 'native-billing-reader', generateBundle() {
+          const file = resolve(__dirname, 'src/main/billing-native.cjs')
+          this.addWatchFile(file)
+          this.emitFile({ type: 'asset', fileName: 'billing-native.cjs', source: readFileSync(file) })
+        } }],
         input: {
           index: resolve(__dirname, 'src/main/index.ts'),
           bootstrap: resolve(__dirname, 'src/main/bootstrap.ts'),

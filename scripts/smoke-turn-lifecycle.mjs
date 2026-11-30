@@ -22,7 +22,7 @@ const check = (name, condition, detail = '') => {
   if (!condition) failed++
 }
 
-console.log('[1] EventGate generation, owner, status and title mode')
+console.log('[1] EventGate generation, owner and status')
 const gate = new EventGate({ status: 'queued' })
 const queued = gate.token()
 check('queued callbacks are rejected', !gate.accept(queued))
@@ -33,11 +33,6 @@ gate.setSessionOwner('session-a')
 check('ownerless callbacks stay accepted after owner claim', gate.accept(first))
 const ownerA = Object.freeze({ generation: first.generation, sessionOwner: 'session-a' })
 check('current session owner is accepted', gate.accept(ownerA))
-gate.setTitleMode(true)
-check('title mode drops text events', !gate.accept(ownerA, { kind: 'text' }))
-check('title mode keeps errors', gate.accept(ownerA, { kind: 'error' }))
-check('title mode keeps usage events', gate.accept(ownerA, { kind: 'usage' }))
-gate.setTitleMode(false)
 gate.setStatus('done')
 check('terminal task rejects old terminal event', !gate.accept(ownerA, { terminal: true }))
 

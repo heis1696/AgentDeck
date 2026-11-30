@@ -58,13 +58,12 @@ function makeFakeBackend() {
     turnScoped: true,
     async send(content, turn) {
       activeTurn = turn
-      const isTitleTurn = content.includes('重起一个简短标题')
       emitter.onEvent({ ts: Date.now(), kind: 'text', text: `[followup:${content}]` }, activeTurn)
       behavior.followupCount++
       setTimeout(() => {
         emitter.onEvent({ ts: Date.now(), kind: 'usage', data: { tokenCount: 600, durationMs: 1500 } }, activeTurn)
-        emitter.onEvent({ ts: Date.now(), kind: 'final', text: isTitleTurn ? '修复登录超时问题' : '追问回复' }, activeTurn)
-        emitter.onTurnEnd({ response: isTitleTurn ? '修复登录超时问题' : '追问回复', ok: true }, activeTurn)
+        emitter.onEvent({ ts: Date.now(), kind: 'final', text: '追问回复' }, activeTurn)
+        emitter.onTurnEnd({ response: '追问回复', ok: true }, activeTurn)
       }, 30)
       await new Promise((r) => setTimeout(r, 60))
     },
@@ -141,19 +140,6 @@ releaseSnapshot({ diff: 'old diff', stat: 'old stat' })
 await staleFinalize
 cur = store.get(staleSnapshotTask.id)
 assert(cur.status === 'running' && cur.runId === 'run_new' && cur.phaseIndex === 1 && !cur.gitDiff && !cur.result, '旧视图回收后不收尾到新 Run')
-
-// 1b. 自动标题：titleAuto 任务首轮完成后由 agent 重起标题（隐藏回合，不进对话流）
-const t1b = store.create({ title: '把这个问题修复一下把这个问题修复一下把这个问题', prompt: '把这个问题修复一下', workdir: '', backend: 'fake', titleAuto: true })
-runner.enqueue(t1b)
-await wait(400)
-cur = store.get(t1b.id)
-assert(cur.status === 'done', `标题任务 done (got ${cur.status})`)
-assert(cur.title === '修复登录超时问题', `自动重起标题 (got ${cur.title})`)
-assert(!cur.titleAuto, '重起后 titleAuto 失效')
-const evs1b = store.readEvents(t1b.id)
-assert(!evs1b.some((e) => e.kind === 'text' && (e.text ?? '').includes('重起一个简短标题')), '标题回合的指令不进对话流')
-assert(!evs1b.some((e) => e.kind === 'final' && e.text === '修复登录超时问题'), '标题回合的回复不进对话流')
-assert(evs1b.some((e) => e.kind === 'final' && e.text === 'done:把这个问题修复一下'), '首个 final 保留')
 
 // 2. 续聊
 const fu = await runner.followUp(t1.id, '再看看')
@@ -402,46 +388,6 @@ await wait(250)
 assert(store.get(t11.id).status === 'cancelled', 'concurrent task A remains cancelled')
 assert(store.get(t12.id).status === 'done' && store.get(t12.id).result === 'done:keep-running', 'cancelling A does not stop concurrent task B')
 assert(isolated.stopped.includes('cancel-me') && !isolated.stopped.includes('keep-running'), 'stop handle is scoped to its own session')
-
-// A provider may deliver the previous turn's terminal callback after a new
-// internal title turn has started. The duplicate must not settle the title.
-const staleTitleBackend = {
-  id: 'stale-title',
-  label: 'Stale title',
-  async probe() { return { ok: true, detail: '' } },
-  async start({ events, turn }) {
-    const session = {
-      sessionId: 'sess_stale_title',
-      turnScoped: true,
-      async send(_content, titleTurn) {
-        setTimeout(() => {
-          events.onEvent({ ts: Date.now(), kind: 'final', text: 'initial response' }, turn)
-          events.onTurnEnd({ response: 'initial response', ok: true }, turn)
-        }, 15)
-        setTimeout(() => {
-          events.onEvent({ ts: Date.now(), kind: 'final', text: 'generated title' }, titleTurn)
-          events.onTurnEnd({ response: 'generated title', ok: true }, titleTurn)
-        }, 45)
-        await wait(60)
-      },
-      async stop() {},
-      async close() {}
-    }
-    setTimeout(() => {
-      events.onEvent({ ts: Date.now(), kind: 'final', text: 'initial response' }, turn)
-      events.onTurnEnd({ response: 'initial response', ok: true }, turn)
-    }, 10)
-    return session
-  }
-}
-const runner5 = new TaskRunner(store, new Map([['stale-title', staleTitleBackend]]), () => ({ concurrency: 1, mode: 'yolo', notify: false }))
-const staleTitleTask = store.create({ title: 'title me', prompt: 'title race', workdir: '', backend: 'stale-title', titleAuto: true })
-runner5.enqueue(staleTitleTask)
-await wait(180)
-assert(store.get(staleTitleTask.id).status === 'done', 'stale title task completes')
-assert(store.get(staleTitleTask.id).title === 'generated title', 'late previous terminal does not steal title turn')
-assert(store.readEvents(staleTitleTask.id).filter((e) => e.kind === 'final').length === 1, 'title turn finals stay hidden')
-await runner5.shutdown()
 
 collected = await runner.followUp(t1.id, 'collect final', { collectFinal: true })
 /*

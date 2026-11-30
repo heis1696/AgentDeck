@@ -28,6 +28,7 @@
     "smoke:permission": "node scripts/smoke-permission.mjs && node scripts/smoke-permission-routing.mjs",
     "smoke:execution-services": "node scripts/smoke-execution-services.mjs",
     "smoke:ipc-validation": "node scripts/smoke-ipc-validation.mjs",
+    "smoke:billing": "node scripts/smoke-billing.mjs",
     "smoke:zcode": "node scripts/smoke-zcode.mjs",
     "smoke:zcode-protocol": "node scripts/smoke-zcode-protocol.mjs",
     "smoke:retitle-cap": "node scripts/smoke-retitle-cap.mjs",

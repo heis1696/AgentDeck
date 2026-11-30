@@ -5,7 +5,7 @@
 //   3. 分诊师技能落盘/用户编辑保护、回复解析、HTTP 快通路 / CLI 兜底 / TriageBroker 取消 / Fail-open 兜底
 //   4. 追问迟滞防抖（升档立即、1 档降保缓存、≥2 档降采纳）
 //   5. TaskRunner：RouteThinkingNode 静默分诊、skipTriage 短路、领队 thinking 无条件覆写固定档队员、
-//      隐藏辅助回合强制降档（retitle=off / summary=low）、followUp 热切/静默分诊/skipTriage 保原档、isIdle() 归零
+//      隐藏辅助回合强制降档（summary=low）、followUp 热切/静默分诊/skipTriage 保原档、isIdle() 归零
 //   6. 确定性升档安全网：瞬态失败二次重试升档、Goal 停滞升档、Doom Loop 放行升档、failed 子单思考注记
 import fs from 'node:fs'
 import os from 'node:os'
@@ -282,14 +282,14 @@ try {
       return { ok: true, decision: { level: 'low', reason: '简单修改', source: 'triage', via: 'preset-http', durationMs: 5 } }
     })
 
-    // 4a. auto 任务走 RouteThinkingNode 静默分诊 + titleAuto 隐藏回合强制 thinking='off'
-    const tAuto = taskService.createTask({ title: 'auto-1', titleAuto: true, prompt: '帮我改个变量名', workdir: '', agentId: 'ag_auto', backend: 'perturn-fake' })
+    // 4a. auto 任务走 RouteThinkingNode 静默分诊
+    const tAuto = taskService.createTask({ title: 'auto-1', prompt: '帮我改个变量名', workdir: '', agentId: 'ag_auto', backend: 'perturn-fake' })
     runner.enqueue(tAuto)
     ok(await until(() => store.get(tAuto.id)?.status === 'done'), 'auto 任务走 RouteThinkingNode 正常完成')
     const savedAuto = store.get(tAuto.id)
     ok(savedAuto.thinking === 'low' && savedAuto.thinkingSource === 'triage', 'RouteThinkingNode 落盘分诊结果')
     ok(starts[0].thinking === 'low', 'backend.start 收到分诊后的 low 而非 auto')
-    ok(sends.some((s) => s.content.includes('简短标题') && s.thinking === 'off'), 'retitleByAgent 隐藏回合强制 thinking="off"')
+    ok(sends.length === 0, '完成首轮任务无需额外发送')
     ok(runner.isIdle(), 'RouteThinkingNode 执行完毕后 runner.isIdle() 归零')
 
     // 4b. skipTriage: true 严守用户跳过（零分诊调用）

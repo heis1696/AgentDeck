@@ -219,8 +219,6 @@ export function WorkspaceView({ onCreated, workspaceDir, onPickWorkspace }: { on
       // goal/meeting 的容器 Issue 一律不自动启动：执行由 goal 循环 / 会议调度接管，避免双跑
       const issue = await bridge.issues.create({
         title: deriveTitle(prompt),
-        // deriveTitle 已在本地生成简短标题；不再默认开启 titleAuto，避免首回合结束后对整条长会话额外发起一次 --resume 改标题并打断 Prompt Cache
-        titleAuto: false,
         description: prompt.trim(),
         workdir,
         agentId,

@@ -542,7 +542,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
             const split = io > 0
               ? `输入 ${u.inputTokens.toLocaleString()} · 输出 ${u.outputTokens.toLocaleString()}${total > io ? ` · 总计 ${total.toLocaleString()}` : ''}`
               : `总计 ${total.toLocaleString()}`
-            const detailText = `${split} · 回合 ${u.turns}${u.costUsd > 0 ? ` · 成本 $${u.costUsd.toFixed(4)}` : ''}`
+            const detailText = `${split}${u.turns ? ` · ${u.turns} 条用量记录` : ''}${u.costUsd > 0 ? ` · CLI 估算 $${u.costUsd.toFixed(4)}` : ''}`
             return <span className="meta-chip" title={detailText}>{fmtTokens(total)} tokens{u.costUsd > 0 ? ` · $${u.costUsd.toFixed(4)}` : ''}</span>
           })()}{integration?.branch && <span className="meta-chip mono" title={`集成分支 ${integration.branch}`}>⎇ {integration.branch.replace('agentdeck/task-', '#')}</span>}{!!task.attempt && <span className="meta-chip is-warn" title={`自动重试 ${task.attempt}/2`}>⟳ 重试 {task.attempt}/2</span>}</span>
           <div className="meta-info-wrap" ref={infoRef}>
@@ -583,7 +583,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
               const split = io > 0
                 ? `输入 ${u.inputTokens.toLocaleString()} · 输出 ${u.outputTokens.toLocaleString()}${total > io ? ` · 总计 ${total.toLocaleString()}` : ''}`
                 : `总计 ${total.toLocaleString()}`
-              return <div className="meta-info-sec"><span className="meta-info-label">用量明细</span><p>{split} · 回合 {u.turns}{u.costUsd > 0 ? ` · 成本 $${u.costUsd.toFixed(4)}` : ''}</p></div>
+              return <div className="meta-info-sec"><span className="meta-info-label">用量明细</span><p>{split}{u.cacheReadTokens ? ` · 缓存读取 ${u.cacheReadTokens.toLocaleString()}` : ''}{u.turns ? ` · ${u.turns} 条用量记录` : ''}{u.costUsd > 0 ? ` · CLI 估算 $${u.costUsd.toFixed(4)}` : ''}</p></div>
             })()}
             {task.sessionId && <div className="meta-info-sec"><span className="meta-info-label">会话 ID</span><code className="meta-info-mono">{task.sessionId}</code></div>}
             {isRelay && <div className="meta-info-sec"><span className="meta-info-label"><Waypoints size={12} /> 阶段接力 · 第 {relayStage} 阶段</span>{relayPred && <p><a className="mini link" role="button" tabIndex={0} title={relayPred.title} onClick={() => onSelect(relayPred.id)} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(relayPred.id) } }}>接力自：{relayPred.title}</a></p>}{relaySucc && <p><a className="mini link" role="button" tabIndex={0} title={relaySucc.title} onClick={() => onSelect(relaySucc.id)} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(relaySucc.id) } }}>{relaySucc.status === 'queued' && relaySucc.parked ? '⏸ ' : '已接力 → '}{relaySucc.title.replace(/^▶ /, '')}</a></p>}{!relayPred && <p>触发：上一阶段接力（同 Issue 新会话）</p>}</div>}

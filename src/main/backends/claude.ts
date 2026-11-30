@@ -83,6 +83,7 @@ export function createClaudeBackend(): AgentBackend {
       ...(resumeSessionId ? ['--resume', resumeSessionId] : [])
     ]
     let sessionId = resumeSessionId ?? ''
+    let cliVersion = ''
     const turnStartedAt = Date.now()
     let sessionIdResolve: (sid: string) => void = () => {}
     const sessionIdReady = new Promise<string>((r) => (sessionIdResolve = r))
@@ -117,6 +118,7 @@ export function createClaudeBackend(): AgentBackend {
         const j = obj
         events.onHeartbeat?.() // 进程有任何输出即进展（含未映射成事件的行）：看门狗续命
         if (j.type === 'system' && j.subtype === 'init') {
+          cliVersion = jsonString(j.claude_code_version)
           sessionId = jsonString(j.session_id, sessionId)
           if (sessionId) events.onSessionId?.(sessionId)
           sessionIdResolve(sessionId)
@@ -163,7 +165,8 @@ export function createClaudeBackend(): AgentBackend {
               costUsd: jsonNumber(j.total_cost_usd),
               numTurns: jsonNumber(j.num_turns),
               durationMs: jsonNumber(j.duration_ms) ?? Math.max(0, Date.now() - turnStartedAt),
-              ...jsonObject(j.usage)
+              ...jsonObject(j.usage),
+              usageSessionId: sessionId, claudeVersion: cliVersion, modelUsage: j.modelUsage
             }
           })
           emit({ kind: 'final', text: response })

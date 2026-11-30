@@ -175,6 +175,7 @@ export function parseIssueCreate(value: unknown): IssueCreateInput {
     requestId: input.requestId,
     idempotencyKey: input.idempotencyKey
   })
+  // Accept the retired flag from older clients without forwarding it.
   if (input.titleAuto !== undefined && typeof input.titleAuto !== 'boolean') throw new Error('titleAuto 必须是布尔值')
   return {
     title: task.title,
@@ -189,7 +190,6 @@ export function parseIssueCreate(value: unknown): IssueCreateInput {
     handoff: task.handoff,
     startNow: task.startNow,
     trigger: task.trigger,
-    titleAuto: input.titleAuto as boolean | undefined,
     requestId: task.requestId,
     idempotencyKey: task.idempotencyKey
   }

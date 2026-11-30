@@ -40,7 +40,7 @@ export class TaskFinalizer {
     // result/snapshot fields when the Run is still ours but no longer running.
     const { status: _running, ...identity } = running
     let result = directResult
-    const events = this.store.readEvents(taskId)
+    const events = this.store.readEvents(taskId, 0, Number.MAX_SAFE_INTEGER)
     if (result === undefined) {
       const finals = events.filter((event) => event.kind === 'final')
       result = finals[finals.length - 1]?.text ?? ''
@@ -86,7 +86,7 @@ export class TaskFinalizer {
             runId: current.runId, phaseIndex: current.phaseIndex, startedAt: current.startedAt
           }
         }
-    const derived = { result, ...gitFields, usage: aggregateUsage(events) }
+    const derived = { result, ...gitFields, usage: aggregateUsage(events, task.backend) }
     if (!canTransition(current.status, 'done', 'runner')) {
       // Same Run, already terminal (for example cancelled while git ran):
       // retain the derived fields without resurrecting it into done.

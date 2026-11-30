@@ -42,8 +42,8 @@ interface TrendBucket {
 const pad2 = (n: number) => `${n}`.padStart(2, '0')
 const dayKeyOf = (d: Date) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
 const resolvedTokens = (u: Pick<UsageAggregate, 'inputTokens' | 'outputTokens' | 'totalTokens'>): number =>
-  Math.max(u.totalTokens || 0, (u.inputTokens || 0) + (u.outputTokens || 0))
-const fmtCost = (usd: number): string => (usd <= 0 ? '—' : usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`)
+  u.totalTokens || (u.inputTokens || 0) + (u.outputTokens || 0)
+const fmtCost = (usd: number, known: boolean): string => (!known ? '未知' : usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`)
 
 /** 把每日序列装进图表桶：7/30 天按自然日补零；「全部」跨度 >60 天时真正按月聚合并成月桶。
  *  右边界取快照自己的 until，而不是渲染时刻的 now。 */
@@ -356,8 +356,6 @@ export function UsageView() {
   const failureRateText = total.runs === 0 ? '0' : (hasFailures && rawFailureRate < 1 ? '<1' : String(Math.round(rawFailureRate)))
   const avgDuration = total.runs ? total.durationMs / total.runs : 0
   const avgDurationText = avgDuration >= 500 ? fmtDuration(avgDuration) : ''
-  const billedTokens = summary.byBackend.reduce((sum, row) => sum + (row.costUsd > 0 ? resolvedTokens(row) : 0), 0) || tokens
-  const costPerMTok = billedTokens && total.costUsd ? total.costUsd / (billedTokens / 1_000_000) : 0
   // runs 覆盖该范围内所有运行记录：完成/失败/取消之外的都是仍在进行（或排队）的
   const pending = Math.max(0, total.runs - total.completed - total.failed - total.cancelled)
   const trendPeak = Math.max(0, ...trend.map((b) => b.totalTokens))
@@ -392,17 +390,17 @@ export function UsageView() {
         <div className="us-stats">
           <div className="us-stat us-stat-lead">
             <span className="us-stat-icon"><Coins size={15} /></span>
-            <div className="us-stat-figure us-tokens">{fmtTokens(tokens)}</div>
-            <span className="us-stat-label">Tokens 总消耗</span>
+            <div className="us-stat-figure us-tokens">{total.tasksWithTokens || !total.runs ? fmtTokens(tokens) : '未知'}</div>
+            <span className="us-stat-label">已记录 Tokens</span>
             <span className="us-stat-sub">{ioTokens > 0
               ? `输入 ${fmtTokens(total.inputTokens)} · 输出 ${fmtTokens(total.outputTokens)}${tokens > ioTokens ? ' · 含未拆分' : ''}`
-              : tokens > 0 ? `总计 ${fmtTokens(tokens)}（仅上报总量）` : '输入 0 · 输出 0'}</span>
+              : tokens > 0 ? `总计 ${fmtTokens(tokens)}（仅上报总量）` : '暂无用量报告'}</span>
           </div>
           <div className="us-stat">
             <span className="us-stat-icon"><Wallet size={15} /></span>
-            <div className="us-stat-figure">{total.costUsd > 0 ? <>$<span className="us-figure-unit">{total.costUsd < 0.01 ? total.costUsd.toFixed(4) : total.costUsd.toFixed(2)}</span></> : '—'}</div>
-            <span className="us-stat-label">预估成本</span>
-            <span className="us-stat-sub">{billedTokens && total.costUsd ? `$${costPerMTok.toFixed(3)} / 1M tok` : '暂无计费数据'}</span>
+            <div className="us-stat-figure">{total.tasksWithCost ? <>$<span className="us-figure-unit">{total.costUsd < 0.01 ? total.costUsd.toFixed(4) : total.costUsd.toFixed(2)}</span></> : '未知'}</div>
+            <span className="us-stat-label">CLI 上报估算</span>
+            <span className="us-stat-sub">{total.tasksWithCost ?? 0} / {total.runs} 项有金额 · 实扣以服务商账单为准</span>
           </div>
           <div className="us-stat">
             <span className="us-stat-icon"><Activity size={15} /></span>
@@ -477,8 +475,8 @@ export function UsageView() {
                 <span className="us-back-name"><i />{row.label}</span>
                 <span className="us-back-meta">{row.runs} 次</span>
                 <span className="us-back-track">{amount > 0 ? <i style={{ width: `${Math.max(share, 2)}%` }} /> : null}</span>
-                <b className="us-back-share">{shareText}%</b>
-                <span className="us-back-tokens">{fmtTokens(amount)}</span>
+                <b className="us-back-share">{row.tasksWithTokens ? `${shareText}%` : '—'}</b>
+                <span className="us-back-tokens">{row.tasksWithTokens ? fmtTokens(amount) : '未知'}</span>
               </div>
             })}
           </div> : <div className="us-blank"><Gauge size={20} /><span>「{RANGE_LABEL[scope]}」没有运行时活动。</span></div>}
@@ -500,11 +498,11 @@ export function UsageView() {
                 <td className="us-num">{row.failed ? <span className="us-chip us-chip-fail">{row.failed}</span> : <span className="us-num-dim">0</span>}</td>
                 <td>
                   <div className="us-token-cell">
-                    <span>{fmtTokens(amount)}</span>
+                    <span>{row.tasksWithTokens ? fmtTokens(amount) : '未知'}</span>
                     {amount ? <i style={{ width: `${Math.max(4, amount / agentTokenMax * 100)}%` }} /> : null}
                   </div>
                 </td>
-                <td className="us-num">{fmtCost(row.costUsd)}</td>
+                <td className="us-num">{fmtCost(row.costUsd, !!row.tasksWithCost)}</td>
                 <td className="us-num">{row.durationMs ? fmtDuration(row.durationMs) : '—'}</td>
               </tr>
             })}
@@ -512,7 +510,7 @@ export function UsageView() {
         </table></div> : <div className="us-blank"><Users size={20} /><span>「{RANGE_LABEL[scope]}」没有队员活动。</span></div>}
       </section>
       <footer className="us-foot" data-usage-scope={scope}>
-        统计范围：{RANGE_LABEL[scope]} · 统计生成于 {fmtTime(summary.generatedAt)}{scopeSwitching ? ` · 正在加载「${RANGE_LABEL[range]}」` : ''}
+        有用量记录的任务 {total.tasksWithTokens ?? 0} / {total.runs} 项 · 统计范围：{RANGE_LABEL[scope]} · 统计生成于 {fmtTime(summary.generatedAt)}{scopeSwitching ? ` · 正在加载「${RANGE_LABEL[range]}」` : ''}
       </footer>
     </div>
     <SubscriptionModals state={subscriptionMonitor} />

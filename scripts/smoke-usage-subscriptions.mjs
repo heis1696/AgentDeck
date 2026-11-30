@@ -114,8 +114,6 @@ try {
       isCurrentRun: () => true,
       claimOf: () => claim,
       touchWatchdog: noop,
-      lastTerminalResponse: () => undefined,
-      rememberTerminalResponse: noop,
       sniffDelegates: noop,
       observeToolCall: noop,
       pushEvent: noop,

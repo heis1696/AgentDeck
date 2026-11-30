@@ -55,7 +55,7 @@ function runnerFor(store, backends) {
   return runner
 }
 async function isolatedTask(store, directory, backend) {
-  const task = store.create({ title: backend, titleAuto: false, prompt: 'fixture', backend, workdir: directory })
+  const task = store.create({ title: backend, prompt: 'fixture', backend, workdir: directory })
   const worktree = await createWorktree(directory, `${task.id}_c1`, 'main', task.id)
   assert(worktree)
   return { task: store.update(task.id, { workdir: worktree.path, worktree: worktree.metadata }), worktree }
@@ -279,7 +279,7 @@ try {
     { id: 'leader-agent', name: 'Leader', backend: 'leader', role: '队长', subordinates: ['worker-agent'] },
     { id: 'worker-agent', name: 'Worker', backend: 'worker', role: '工程师' }
   ])
-  const leaderTask = delegateStore.create({ title: 'delegation', titleAuto: false, prompt: 'fixture', workdir: delegateDirectory, backend: 'leader', agentId: 'leader-agent' })
+  const leaderTask = delegateStore.create({ title: 'delegation', prompt: 'fixture', workdir: delegateDirectory, backend: 'leader', agentId: 'leader-agent' })
   delegateRunner.enqueue(leaderTask)
   await until(() => ['done', 'failed'].includes(delegateStore.get(leaderTask.id)?.status), 30_000)
   assert.equal(delegateStore.get(leaderTask.id).status, 'done', delegateStore.get(leaderTask.id).error)

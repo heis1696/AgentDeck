@@ -11,6 +11,8 @@ const expectReject = (fn, label) => {
   throw new Error(`${label} was accepted`)
 }
 
+const legacyIssue = validation.parseIssueCreate({ title: 'Keep', description: 'work', workdir: '', titleAuto: true })
+if (legacyIssue.title !== 'Keep' || 'titleAuto' in legacyIssue) throw new Error('legacy title flag reached task creation')
 const task = validation.parseTaskCreate({ title: 'x', prompt: 'p', workdir: '' })
 if (task.title !== 'x' || task.prompt !== 'p') throw new Error('valid task was rejected')
 const replayable = validation.parseTaskCreate({ title: 'x', prompt: 'p', workdir: '', requestId: ' req-1 ', idempotencyKey: 'idem-1' })

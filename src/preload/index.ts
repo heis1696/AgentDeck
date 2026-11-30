@@ -107,7 +107,7 @@ const api: AgentDeckApi = {
   issues: {
     list: (): Promise<Issue[]> => invoke('issues:list'),
     get: (id: string): Promise<Issue | null> => invoke('issues:get', id),
-    create: (input: { title: string; description: string; workdir: string; agentId?: string; backend?: string; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean; handoff?: string; startNow?: boolean; trigger?: RunTrigger; titleAuto?: boolean }): Promise<Issue> => invoke('issues:create', input),
+    create: (input: { title: string; description: string; workdir: string; agentId?: string; backend?: string; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean; handoff?: string; startNow?: boolean; trigger?: RunTrigger }): Promise<Issue> => invoke('issues:create', input),
     runs: (id: string): Promise<Run[]> => invoke('issues:runs', id),
     comments: (id: string): Promise<Comment[]> => invoke('issues:comments', id),
     update: (id: string, patch: { priority?: IssuePriority; labels?: string[]; dueDate?: number; status?: IssueStatus }): Promise<Issue | null> => invoke('issues:update', id, patch),

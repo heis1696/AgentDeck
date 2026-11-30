@@ -422,8 +422,7 @@ export class ChildSpawner {
         // Standalone runner smoke harnesses predate TaskService. Production
         // always attaches the creator above, so this preserves that legacy API.
         ...childInput,
-        ...(task.meetingId ? { meetingId: task.meetingId, meetingTaskRole: 'investigation' as const, suppressIssue: true } : {}),
-        titleAuto: false
+        ...(task.meetingId ? { meetingId: task.meetingId, meetingTaskRole: 'investigation' as const, suppressIssue: true } : {})
       })
     if (worktree) {
       // 归属交接三步（原建单路径，与恢复路径同一修法）：①登记（已成立，含 holding）

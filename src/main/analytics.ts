@@ -1,7 +1,7 @@
 import type { Agent } from './agents'
 import type { AnalyticsSummary, ErrorAggregate, FailureInfo, Task, UsageAggregate } from '../shared/types'
 
-const empty = (): UsageAggregate => ({ runs: 0, completed: 0, failed: 0, cancelled: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, durationMs: 0 })
+const empty = (): UsageAggregate => ({ tasksWithTokens: 0, tasksWithCost: 0, runs: 0, completed: 0, failed: 0, cancelled: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, durationMs: 0 })
 
 function add(target: UsageAggregate, task: Task) {
   target.runs++
@@ -12,9 +12,11 @@ function add(target: UsageAggregate, task: Task) {
   if (usage) {
     const inp = usage.inputTokens || 0
     const out = usage.outputTokens || 0
+    if (usage.tokensReported ?? !!(usage.totalTokens || inp || out)) target.tasksWithTokens = (target.tasksWithTokens ?? 0) + 1
+    if (usage.costReported ?? usage.costUsd > 0) target.tasksWithCost = (target.tasksWithCost ?? 0) + 1
     target.inputTokens += inp
     target.outputTokens += out
-    target.totalTokens += Math.max(usage.totalTokens || 0, inp + out)
+    target.totalTokens += (usage.totalTokens || inp + out)
     target.costUsd += usage.costUsd || 0
     const usageDur = usage.durationMs || 0
     if (usageDur > 0) target.durationMs += usageDur

@@ -26,7 +26,6 @@ export interface TaskCreateInput {
   backgroundRunning?: boolean
   suppressIssue?: boolean
   issueId?: string
-  titleAuto?: boolean
   continuesFrom?: string
   goalId?: string
   phaseIndex?: number
@@ -225,7 +224,6 @@ export class TaskService {
         ...(input.officeAgentId ? { officeAgentId: input.officeAgentId } : {}),
         ...(input.meetingId ? { meetingId: input.meetingId } : {}),
         ...(input.meetingTaskRole ? { meetingTaskRole: input.meetingTaskRole } : {}),
-        ...(input.titleAuto ? { titleAuto: true } : {}),
         ...(dedupeKey ? { dedupeKey } : {}),
         ...(delegateSourceRunId ? { delegateSourceRunId } : {})
       })
@@ -255,8 +253,7 @@ export class TaskService {
       worktree: input.worktree,
       dispatchHold: input.dispatchHold,
       suppressIssue: parent?.meetingId ? true : input.suppressIssue,
-      ...(parent?.meetingId ? { meetingId: parent.meetingId, meetingTaskRole: 'investigation' as const } : {}),
-      titleAuto: true
+      ...(parent?.meetingId ? { meetingId: parent.meetingId, meetingTaskRole: 'investigation' as const } : {})
     }, input.trigger ?? 'assignment', input.delegateSourceRunId)
   }
 

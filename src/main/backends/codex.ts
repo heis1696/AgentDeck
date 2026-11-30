@@ -122,7 +122,7 @@ export function createCodexBackend(): AgentBackend {
             )
           }
         } else if (j.type === 'turn.completed') {
-          if (isJsonObject(j.usage)) emit({ kind: 'usage', data: { ...j.usage, durationMs: Math.max(0, Date.now() - turnStartedAt) } })
+          if (isJsonObject(j.usage)) emit({ kind: 'usage', data: { ...j.usage, usageScope: 'session', usageSessionId: sessionId, durationMs: Math.max(0, Date.now() - turnStartedAt) } })
           finish(true, finalText)
         } else if (j.type === 'turn.failed') {
           finish(false, finalText, jsonString(jsonObject(j.error).message, 'codex 回合失败'))

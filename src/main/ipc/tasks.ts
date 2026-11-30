@@ -191,9 +191,9 @@ export function registerTaskIpc(ctx: IpcContext) {
     const captured = taskIdentity(task)
     // 截断与结果回写都按捕获身份条件提交：期间被替换成新运行就不再回退
     if (!ctx.store.truncateEvents(taskId, parseNonNegativeInteger(toSeq, 'toSeq'), captured)) return { ok: false, error: '回退失败' }
-    const events = ctx.store.readEvents(taskId)
+    const events = ctx.store.readEvents(taskId, 0, Number.MAX_SAFE_INTEGER)
     const finalEvent = [...events].reverse().find((event) => event.kind === 'final' && event.text)
-    if (!ctx.store.updateIf(taskId, captured, { result: finalEvent?.text, usage: aggregateUsage(events) })) return { ok: false, error: '回退失败' }
+    if (!ctx.store.updateIf(taskId, captured, { result: finalEvent?.text, usage: aggregateUsage(events, task.backend) })) return { ok: false, error: '回退失败' }
     ctx.runner.pushTask(taskId)
     BrowserWindow.getAllWindows().forEach((window) => window.webContents.send('task:events-invalidated', { taskId }))
     return { ok: true }
@@ -202,7 +202,7 @@ export function registerTaskIpc(ctx: IpcContext) {
     const taskId = parseId(id)
     const current = ctx.store.get(taskId)
     if (!current) return null
-    const task = ctx.store.updateIf(taskId, taskIdentity(current), { title: parseContent(title, '标题').slice(0, 120), titleAuto: false })
+    const task = ctx.store.updateIf(taskId, taskIdentity(current), { title: parseContent(title, '标题').slice(0, 120) })
     if (task) ctx.runner.pushTask(taskId)
     return task ?? null
   })

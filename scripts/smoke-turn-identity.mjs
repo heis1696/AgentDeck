@@ -2,7 +2,7 @@
 //
 // 覆盖：普通 follow-up 开始之后，上一回合的迟到终态（成功/失败两种）、普通事件、
 // sessionId、权限请求、心跳，以及未知回合 id，都不得裁决 / 污染 / 续命新回合；
-// 标题回合与委派回灌回合同样受保护；声明了回合身份的连接可以继续复用，没有可靠
+// 任务收尾与委派回灌回合同样受保护；声明了回合身份的连接可以继续复用，没有可靠
 // 标识的连接在归属不可信时改为关连接、按 sessionId 重建（隔离 + 恢复）。
 import { build } from 'esbuild'
 import { pathToFileURL } from 'node:url'
@@ -13,8 +13,6 @@ import os from 'node:os'
 // 空转看门狗预算必须早于 runner 产物导入（模块初始化时读取）。
 // 400ms 足够覆盖正常断言的往返，又能在心跳场景里快速证伪“旧回合心跳续命”。
 process.env.AGENTDECK_TURN_IDLE_MS = '400'
-// 标题回合硬预算：用它制造“回合没收终态就被放弃”的隔离场景
-process.env.AGENTDECK_RETITLE_MS = '150'
 
 const root = path.resolve(import.meta.dirname, '..')
 
@@ -204,30 +202,22 @@ console.log('\n[B] 旧回合心跳不续命新回合')
 }
 
 // =====================================================================================
-// C. 标题回合：旧回合迟到且内容不同的终态也不能顶掉标题
+// C. 任务收尾后：迟到的终态仍然被拒绝
 // =====================================================================================
-console.log('\n[C] 标题回合不被旧回合迟到终态顶掉')
+console.log('\n[C] 任务收尾后的旧回调被拒绝')
 {
-  const fx = makeFixtureBackend('scoped-title')
+  const fx = makeFixtureBackend('scoped-finished')
   const store = newStore('c')
   const runner = new TaskRunner(store, new Map([[fx.backend.id, fx.backend]]), () => ({ concurrency: 1, mode: 'yolo', notify: false }))
-  const task = store.create({ title: '原始标题', prompt: '帮我看看', backend: fx.backend.id, titleAuto: true })
+  const task = store.create({ title: '原始标题', prompt: '帮我看看', backend: fx.backend.id })
   runner.enqueue(task)
-  const titleSend = await fx.waitForSend(0)
+  await until(() => store.get(task.id)?.status === 'done', '任务首轮完成')
   const session = fx.state.sessions[0]
-  const stale = fx.state.starts[0].turn
-  assert(titleSend.content.includes('标题'), '隐藏标题回合已开始')
-
-  // 内容与首回合终态不同 → 内容去重挡不住，只能靠回合身份
-  session.endAs(stale, { ok: true, response: 'STALE-OLD-TURN' })
+  session.emitAs(session.firstTurn, { kind: 'final', text: 'STALE' })
+  session.endAs(session.firstTurn, { ok: true, response: 'STALE' })
   await wait(30)
-  assert(store.get(task.id).title === '原始标题', '旧回合迟到终态不改标题')
-
-  session.endAs(titleSend.turn, { ok: true, response: '清晰标题' })
-  await until(() => store.get(task.id)?.status === 'done', '标题任务完成')
-  assert(store.get(task.id).title === '清晰标题', `标题由本回合终态决定 (got ${store.get(task.id).title})`)
-  const logged = store.readEvents(task.id).map((e) => e.text ?? '').join('\n')
-  assert(!logged.includes('STALE') && !logged.includes('清晰标题'), '标题回合与旧回合的事件都保持静默')
+  assert(fx.state.sends.length === 0 && store.get(task.id).result === 'first-answer', '收尾后迟到的终态不能触发新回合或改写结果')
+  assert(!store.readEvents(task.id).some(e => e.text === 'STALE'), '收尾后的旧事件不落盘')
   await runner.shutdown()
 }
 
@@ -307,32 +297,33 @@ console.log('\n[E] 无回合标识：首回合兼容，后续隔离重建')
   // E2 归属不可信（回合没有终态就被放弃）→ 关连接、按 sessionId 重建
   const legacy2 = makeFixtureBackend('legacy2', {
     scoped: false,
-    // 首回合完成；隔离重建的标题回合故意不收尾，追问回合由测试显式裁决。
+    // 首回合完成；第一次追问故意不收尾，第二次追问由测试显式裁决。
     onStart: (session, entry) => {
-      if (!entry.prompt.includes('重起一个简短标题') && !entry.prompt.includes('重建后再问')) {
+      if (!entry.resumeSessionId) {
         setTimeout(() => session.endAs(undefined, { ok: true, response: 'legacy2 first' }), 20)
       }
     }
   })
   const store2 = newStore('e2')
   const runner2 = new TaskRunner(store2, new Map([['legacy2', legacy2.backend]]), () => ({ concurrency: 1, mode: 'yolo', notify: false }))
-  const task2 = store2.create({ title: '原始终端标题', prompt: '第一回合', backend: 'legacy2', titleAuto: true })
+  const task2 = store2.create({ title: '原始终端标题', prompt: '第一回合', backend: 'legacy2' })
   runner2.enqueue(task2)
-  await until(() => store2.get(task2.id)?.status === 'done', '标题预算耗尽后任务仍收尾')
+  await until(() => store2.get(task2.id)?.status === 'done', '首回合完成')
   const firstLegacySession = legacy2.state.sessions[0]
+  const timedOut = await runner2.followUp(task2.id, '等待超时的追问')
+  assert(!timedOut.ok && store2.get(task2.id).status === 'failed', '追问丢失终态后由空转预算收尾')
   const staleSession = legacy2.state.sessions[1]
-  assert(store2.get(task2.id).title === '原始终端标题', '超时的标题回合不改标题')
-  assert(firstLegacySession.closed === true, '标题回合先隔离关闭首连接')
+  assert(firstLegacySession.closed, '无回合身份的首连接已在隔离重建前关闭')
 
   // 迟到回调落在被放弃的回合上：不再被采纳
   staleSession.emitAs(undefined, { kind: 'final', text: 'ABANDONED-TURN-EVENT' })
   staleSession.endAs(undefined, { ok: true, response: 'ABANDONED-TURN-END' })
   await wait(20)
-  assert(store2.get(task2.id).status === 'done' && !store2.readEvents(task2.id).some((e) => (e.text ?? '').includes('ABANDONED-TURN')), '被放弃回合的迟到回调不被采纳')
+  assert(store2.get(task2.id).status === 'failed' && !store2.readEvents(task2.id).some((e) => (e.text ?? '').includes('ABANDONED-TURN')), '被放弃回合的迟到回调不被采纳')
 
-  // 旧连接上只剩"被放弃的标题回合"那一次 send；接下来的追问不得再往它发东西
+  // 接下来的追问也必须重建，不能复用被放弃的连接。
   const sendsBeforeRebuild = legacy2.state.sends.length
-  assert(sendsBeforeRebuild === 0, '无身份连接不承载标题续回合')
+  assert(sendsBeforeRebuild === 0, '无身份连接不承载追问续回合')
   const rebuild = runner2.followUp(task2.id, '重建后再问', { collectFinal: true })
   await until(() => legacy2.state.starts.length === 3, '追问触发隔离重建（新连接）', 4000)
   const rebuilt = legacy2.state.starts[2]

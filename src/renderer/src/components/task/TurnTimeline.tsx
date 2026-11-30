@@ -79,13 +79,13 @@ function UsageBadge({ usage }: { usage: Record<string, unknown> }) {
   const duration = num('durationMs', 'duration_ms', 'elapsedMs')
   const cost = num('costUsd', 'cost_usd', 'costUSD', 'total_cost_usd')
   const rounds = num('numTurns', 'num_turns')
-  const effectiveTotal = Math.max(tokens ?? 0, (input ?? 0) + (output ?? 0))
+  const effectiveTotal = tokens ?? ((input ?? 0) + (output ?? 0))
   const parts: string[] = []
-  if (effectiveTotal > 0) parts.push(`${effectiveTotal.toLocaleString()} tokens`)
+  if (effectiveTotal > 0) parts.push(`${usage.usageScope === 'session' || 'cached_input_tokens' in usage ? '会话累计 ' : ''}${effectiveTotal.toLocaleString()} tokens`)
   if (input != null && output != null && (input > 0 || output > 0)) parts.push(`in ${input.toLocaleString()} / out ${output.toLocaleString()}`)
   const durText = duration != null && duration > 0 ? fmtDuration(duration) : ''
   if (durText) parts.push(durText)
-  if (cost != null && cost > 0) parts.push(`$${cost < 0.01 ? cost.toFixed(4) : cost.toFixed(4)}`)
+  if (cost != null && cost > 0) parts.push(`CLI 费用快照 $${cost.toFixed(4)}`)
   if (rounds != null && rounds > 0) parts.push(`${rounds} 轮`)
   return parts.length ? <span className="bubble-usage"><Zap size={11} aria-hidden="true" /> {parts.join(' · ')}</span> : null
 }

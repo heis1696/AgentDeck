@@ -231,14 +231,17 @@ function permissionRequest(payload: RecordValue): PermissionRequest | null {
 }
 function usageData(payload: RecordValue): { total?: number; data: RecordValue } {
   const tokens = jsonObject(payload.tokens)
+  const cache = jsonObject(tokens.cache)
+  const cacheRead = numberValue(cache.read) ?? 0
+  const cacheWrite = numberValue(cache.write) ?? 0
   const input = numberValue(tokens.input) ?? numberValue(payload.inputTokens)
   const output = numberValue(tokens.output) ?? numberValue(payload.outputTokens)
   const reasoning = numberValue(tokens.reasoning) ?? numberValue(payload.reasoningTokens)
-  const total = numberValue(tokens.total) ?? numberValue(payload.totalTokens) ?? (input !== undefined || output !== undefined || reasoning !== undefined ? (input ?? 0) + (output ?? 0) + (reasoning ?? 0) : undefined)
+  const total = numberValue(tokens.total) ?? numberValue(payload.totalTokens) ?? (input !== undefined || output !== undefined || reasoning !== undefined ? (input ?? 0) + (output ?? 0) + (reasoning ?? 0) + cacheRead + cacheWrite : undefined)
   const cost = numberValue(payload.cost) ?? numberValue(payload.costUsd)
   const time = jsonObject(payload.time)
   const durationMs = numberValue(payload.durationMs) ?? (numberValue(time.end) !== undefined && numberValue(time.start) !== undefined ? (numberValue(time.end)! - numberValue(time.start)!) : undefined)
-  return { total, data: { ...payload, ...(input !== undefined || output !== undefined || reasoning !== undefined || total !== undefined ? { inputTokens: input, outputTokens: output, reasoningTokens: reasoning, totalTokens: total } : {}), ...(cost !== undefined ? { costUsd: cost } : {}), ...(durationMs !== undefined ? { durationMs } : {}) } }
+  return { total, data: { ...payload, ...(input !== undefined || output !== undefined || reasoning !== undefined || total !== undefined ? { cacheReadTokens: cacheRead, cacheWriteTokens: cacheWrite, inputTokens: input === undefined ? undefined : input + cacheRead + cacheWrite, outputTokens: output, reasoningTokens: reasoning, totalTokens: total } : {}), ...(cost !== undefined ? { costUsd: cost } : {}), ...(durationMs !== undefined ? { durationMs } : {}) } }
 }
 
 export interface OpencodeServerBackendOptions extends OpencodeServerClientOptions { required?: boolean }
@@ -275,6 +278,7 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
       let cursor = 0
       let active: { startedAt: number; text: Map<string, string>; reasoning: Map<string, string>; tokens?: number; resolve: (r: { ok: boolean; response: string; error?: string; tokenCount?: number; durationMs?: number }) => void; ended: boolean } | undefined
       const seen = new Set<string>()
+      const accountedSteps = new Set<string>()
       const emit = (event: Omit<TaskEvent, 'seq' | 'ts'>) => turnEvents?.onEvent({ ...event, ts: Date.now() })
       const finish = (ok: boolean, error?: string, responseOverride?: string) => {
         const turn = active
@@ -340,6 +344,9 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
             if (status === 'pending' || status === 'running') emit({ kind: 'tool', type: 'tool.started', text: name, data: { phase: 'started', args: state.input ?? part.input, ...(edit ? { edit } : {}) } })
             else if (status === 'completed' || status === 'error') emit({ kind: 'tool', type: status === 'error' ? 'tool.error' : 'tool.result', durability: 'durable', durable: true, text: name, data: { phase: 'result', ok: status !== 'error', output: state.output ?? state.error, ...(edit ? { edit } : {}) } })
           } else if (partType === 'step-finish' || partType === 'step_finish') {
+            const stepId = stringValue(part.id)
+            if (stepId && accountedSteps.has(stepId)) return
+            if (stepId) accountedSteps.add(stepId)
             const usage = usageData(part); if (usage.total !== undefined && active) active.tokens = usage.total; emit({ kind: 'usage', type: 'step-finish', durability: 'durable', durable: true, data: usage.data })
           } else if (partType === 'subtask' || partType === 'agent') emit({ kind: 'status', type: 'agent.fork', durability: 'durable', durable: true, text: stringValue(part.agent ?? part.name), data: part })
           return
@@ -347,7 +354,10 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
         if (type === 'session.next.reasoning.delta') { emit({ kind: 'text', type: 'reasoning.delta', durability: 'live', durable: false, text: stringValue(payload.delta), data: payload }); return }
         if (type === 'session.next.text.delta') { const delta = stringValue(payload.delta); if (delta) { if (active) active.text.set('__stream', (active.text.get('__stream') ?? '') + delta); emit({ kind: 'text', type: 'text.delta', durability: 'live', durable: false, text: delta, data: payload }) }; return }
         if (type === 'session.next.tool.input.delta' || type === 'session.next.compaction.delta') { emit({ kind: 'text', type: type.endsWith('compaction.delta') ? 'compaction.delta' : 'tool.input.delta', durability: 'live', durable: false, text: stringValue(payload.delta ?? payload.text), data: payload }); return }
-        if (type === 'session.next.step.ended' || type === 'step-finish' || type === 'step_finish') { const usage = usageData(payload); if (usage.total !== undefined && active) active.tokens = usage.total; emit({ kind: 'usage', type, durability: 'durable', durable: true, data: usage.data }); return }
+        if (type === 'session.next.step.ended' || type === 'step-finish' || type === 'step_finish') { const stepId = stringValue(payload.partID ?? payload.partId ?? payload.stepId)
+          if (stepId && accountedSteps.has(stepId)) return
+          if (stepId) accountedSteps.add(stepId)
+          const usage = usageData(payload); if (usage.total !== undefined && active) active.tokens = usage.total; emit({ kind: 'usage', type, durability: 'durable', durable: true, data: usage.data }); return }
         if (type === 'session.error' || type === 'error' || type === 'session.next.step.failed') {
           const errorObject = jsonObject(payload.error); const errorData = jsonObject(errorObject.data)
           const message = stringValue(payload.message ?? errorObject.message ?? errorData.message ?? errorData.error ?? payload.error, 'OpenCode session error')

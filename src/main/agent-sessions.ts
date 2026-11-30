@@ -215,7 +215,6 @@ export class AgentSessionRegistry {
           workdir: options?.workdir ?? '',
           trigger: 'meeting' as RunTrigger,
           suppressIssue: true,
-          titleAuto: false,
           officeAgentId: agent.id,
           meetingId,
           meetingTaskRole: 'member',
@@ -261,7 +260,6 @@ export class AgentSessionRegistry {
           workdir: options?.workdir ?? '',
           trigger: 'meeting' as RunTrigger,
           suppressIssue: true,
-          titleAuto: false,
           officeAgentId: agent.id,
           dedupeKey: key
         }

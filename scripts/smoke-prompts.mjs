@@ -174,9 +174,8 @@ check(p.CONTINUE_BLOCK.includes('先主动检查是否还有后续阶段') &&
 check(p.CONTINUE_BLOCK.indexOf('先主动检查是否还有后续阶段') > -1 &&
   p.CONTINUE_BLOCK.indexOf('先主动检查是否还有后续阶段') < p.CONTINUE_BLOCK.indexOf('阶段进行中、拿不准要不要切会话'),
   '接力协议：主动性检查位于「什么时候用」列表开头（保守默认句之前）')
-check(p.RETITLE_PROMPT.includes('重起一个简短标题') && p.RETITLE_PROMPT.includes('60 个字符') && p.RETITLE_PROMPT.includes('语言跟随'), '标题回合：中英文上限与语言')
 check(p.HANDOFF_RECEIVE_CUE.includes('【系统·接力接收】') && p.HANDOFF_START_CONFIRMED_CUE.includes('【系统·手动启动确认】'), '接手/启动确认标题')
-rendered.push(p.CONTINUE_BLOCK, p.HANDOFF_CUE, p.HANDOFF_RECEIVE_CUE, p.HANDOFF_START_CONFIRMED_CUE, p.RETITLE_PROMPT)
+rendered.push(p.CONTINUE_BLOCK, p.HANDOFF_CUE, p.HANDOFF_RECEIVE_CUE, p.HANDOFF_START_CONFIRMED_CUE)
 
 // ================= 会议 =================
 console.log('会议：')

@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **真实用量对账（billing 对账器 + 原生读取器）**：任务用量不再只靠事件流估算——`src/main/billing.ts` 派系统 node 跑只读辅助进程（`billing-native.cjs`：Electron 33 内嵌 Node 无 SQLite/zstd），直读各 CLI 本地用量库（`node:sqlite` + zstd 解压）取权威数字；按 backend 语义合并（Claude 流式占位 output 用事件流定值校正、旧版 CLI 取 result.usage），来源标记 `source:'native'` 与 tokens/cost 上报位进用量投影；资格判定（终态/单归属会话/无重试链）防复用线程误归属，条件事务（stamp 比对）防对账覆盖并发更新，TTL 缓存控制读取频率，原生源暂缺时保留既有 native 快照。`aggregateUsage` 升级按 backend 语义解析并拒负值；`scripts/reconcile-billing.mjs` 提供存量档案 preview/apply 对账工具；`smoke:billing` 覆盖合并/校正/兜底链。
+
 ### 修复
 
 - **MCP 委派提示词去重（native 人设下双份注入浪费首轮 token）**：`systemPromptMode='native'` 后端已通过原生系统提示拿到完整 Host Framing 与人设，MCP `initialize.instructions` 只留一句索引指针（压缩后可调 `agentdeck_context` 取回实时状态）；`mcp` transport 会话同样收窄注入面。

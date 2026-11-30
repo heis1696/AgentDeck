@@ -51,7 +51,7 @@ preload 以 `contextBridge` 暴露，全部经 `ipcRenderer.invoke/on` 与主进
 | `retry` | `(id) => Promise<IpcResult>` | 清空结果/会话/attempt 重置为 queued 重跑 |
 | `move` | `(id, status) => Promise<IpcResult>` | 看板拖动的状态流转；`validateMove`（shared/taskflow）校验合法性，→ running 仅限 queued 且解除 parked |
 | `rewind` | `(id, toSeq) => Promise<IpcResult>` | 截断 toSeq 之后的事件（truncateEvents），重算 result/usage，重新入队执行；广播 `task:events-invalidated` |
-| `rename` | `(id, title) => Promise<Task \| null>` | 重命名（≤120 字符，titleAuto 失效） |
+| `rename` | `(id, title) => Promise<Task \| null>` | 重命名（≤120 字符） |
 | `pendingPermissions` | `(taskId) => Promise<PermissionRequest[]>` | 只读待审批快照；旧 preload 可无此方法，渲染层能力检测后使用 |
 | `respondPermission` | `(requestId, optionId, decision: 'allow'\|'deny', requestToken?) => Promise<IpcResult>` | 应答确切权限选项；token 防止旧请求回复命中新请求；超时按设置自动 deny |
 
@@ -91,7 +91,7 @@ preload 以 `contextBridge` 暴露，全部经 `ipcRenderer.invoke/on` 与主进
 
 | 方法 | 签名 | 说明 |
 |---|---|---|
-| `create` | `(input: IssueCreateInput) => Promise<Issue>` | `{ title, description, workdir, agentId?, backend?, handoff?, startNow?, trigger?, titleAuto? }`；按 `startNow` 创建首个 assignment Run（`titleAuto` 表示标题由 agent 派生） |
+| `create` | `(input: IssueCreateInput) => Promise<Issue>` | `{ title, description, workdir, agentId?, backend?, handoff?, startNow?, trigger? }`；按 `startNow` 创建首个 assignment Run。旧客户端传入的 `titleAuto` 会被忽略 |
 | `list` / `get` | | 读取 Issue 工作队列 |
 | `runs` / `comments` | `(issueId) => Promise<Run[] \| Comment[]>` | 读取执行历史与 Issue 时间线 |
 | `update` | `(id, patch: { priority?, labels?, dueDate?, status? }) => Promise<Issue \| null>` | 更新工作流状态、优先级、标签或截止日期 |
@@ -217,7 +217,6 @@ interface Task {
   handoff?: string              // 交接备注（创建时填写，注入 prompt）
   continuesFrom?: string        // <continue> 接力来源任务（同 Issue 串行链）
   parked?: boolean              // 暂不启动：停在队列外等手动开始
-  titleAuto?: boolean           // 标题由 prompt 首行派生（agent 总结后重起）
   status: 'queued'|'running'|'done'|'failed'|'cancelled'
   createdAt; startedAt?; endedAt?
   result?: string               // 最终回复（委派任务已剥除 delegate 标记）

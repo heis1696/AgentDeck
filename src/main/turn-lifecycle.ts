@@ -15,7 +15,6 @@ export interface EventGateState {
   status: TaskStatus
   generation: number
   sessionOwner?: string
-  titleMode: boolean
   pendingResume: boolean
 }
 
@@ -33,7 +32,6 @@ export interface EventGateAcceptOptions {
   sessionOwner?: string
 }
 
-const TITLE_SAFE_EVENTS = new Set(['error', 'usage'])
 
 function awaitCleanup(action: () => Promise<unknown> | void, timeoutMs = 2_000): Promise<void> {
   return new Promise((resolve) => {
@@ -58,7 +56,6 @@ export class EventGate {
       status: initial.status ?? 'queued',
       generation: initial.generation ?? 0,
       sessionOwner: initial.sessionOwner,
-      titleMode: initial.titleMode ?? false,
       pendingResume: initial.pendingResume ?? false
     }
   }
@@ -72,20 +69,19 @@ export class EventGate {
   }
 
   /** Start a new turn and return an immutable token for its callbacks. */
-  begin(options: Partial<Pick<EventGateState, 'sessionOwner' | 'titleMode' | 'pendingResume'>> = {}): EventGateToken {
+  begin(options: Partial<Pick<EventGateState, 'sessionOwner' | 'pendingResume'>> = {}): EventGateToken {
     this.stateValue = {
       ...this.stateValue,
       generation: this.stateValue.generation + 1,
       status: 'running',
       sessionOwner: options.sessionOwner,
-      titleMode: options.titleMode ?? false,
       pendingResume: options.pendingResume ?? false
     }
     return this.token()
   }
 
   /** Alias useful to code that calls a turn an execution attempt. */
-  beginTurn(options: Partial<Pick<EventGateState, 'sessionOwner' | 'titleMode' | 'pendingResume'>> = {}) {
+  beginTurn(options: Partial<Pick<EventGateState, 'sessionOwner' | 'pendingResume'>> = {}) {
     return this.begin(options)
   }
 
@@ -114,10 +110,6 @@ export class EventGate {
     this.stateValue = { ...this.stateValue, sessionOwner }
   }
 
-  setTitleMode(titleMode: boolean) {
-    this.stateValue = { ...this.stateValue, titleMode }
-  }
-
   setPendingResume(pendingResume: boolean) {
     this.stateValue = { ...this.stateValue, pendingResume }
   }
@@ -135,10 +127,6 @@ export class EventGate {
     // A token without an owner is allowed during synchronous startup, before
     // the provider has announced its session id. Generation still fences old
     // turns, while an explicit owner fences replaced sessions.
-    // Title-mode events are hidden from the durable transcript by the runner,
-    // but the terminal callback must still be admitted so the title request
-    // can settle. Only ordinary event persistence is filtered here.
-    if (state.titleMode && !options.terminal && options.kind && !TITLE_SAFE_EVENTS.has(options.kind)) return false
     // `pendingResume` is a state marker, not a requirement for initial turns;
     // callers use terminal=true to make the marker explicit when needed.
     if (options.terminal && state.pendingResume && !token) return false
@@ -219,7 +207,7 @@ export class TurnLifecycle {
     return this.gate.state.pendingResume
   }
 
-  begin(options: Partial<Pick<EventGateState, 'sessionOwner' | 'titleMode' | 'pendingResume'>> = {}): TurnHandle {
+  begin(options: Partial<Pick<EventGateState, 'sessionOwner' | 'pendingResume'>> = {}): TurnHandle {
     // A task owns one in-flight turn. Invalidate any abandoned waiter before
     // opening the next generation so it cannot be resolved by a late event.
     for (const resolve of this.pending.values()) resolve(undefined)
@@ -232,20 +220,16 @@ export class TurnLifecycle {
     }
   }
 
-  beginTurn(options: Partial<Pick<EventGateState, 'sessionOwner' | 'titleMode' | 'pendingResume'>> = {}) {
+  beginTurn(options: Partial<Pick<EventGateState, 'sessionOwner' | 'pendingResume'>> = {}) {
     return this.begin(options)
   }
 
-  start(options: Partial<Pick<EventGateState, 'sessionOwner' | 'titleMode' | 'pendingResume'>> = {}) {
+  start(options: Partial<Pick<EventGateState, 'sessionOwner' | 'pendingResume'>> = {}) {
     return this.begin(options)
   }
 
   setStatus(status: TaskStatus) {
     this.gate.setStatus(status)
-  }
-
-  setTitleMode(enabled: boolean) {
-    this.gate.setTitleMode(enabled)
   }
 
   setPendingResume(enabled: boolean) {

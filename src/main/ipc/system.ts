@@ -1,5 +1,6 @@
 import { BrowserWindow, dialog, ipcMain, Notification } from 'electron'
 import fs from 'node:fs'
+import { createBillingReconciler } from '../billing'
 import { buildAnalytics } from '../analytics'
 import { parseAnalyticsRange, parseContent, parseNotification, parseSettingsPatch } from '../ipc-validation'
 import { probeRuntimes } from '../runtime'
@@ -61,8 +62,10 @@ export function registerSystemIpc(ctx: IpcContext) {
     }
   })
   ipcMain.handle('runtime:snapshot', async () => probeRuntimes(ctx.backends.values(), ctx.store.list()))
-  ipcMain.handle('analytics:summary', (_e, input: unknown) => {
+  const reconcileUsage = createBillingReconciler(ctx.store)
+  ipcMain.handle('analytics:summary', async (_e, input: unknown) => {
     const range = parseAnalyticsRange(input)
+    await reconcileUsage()
     return buildAnalytics(ctx.store.list(), ctx.agents, range.since, range.until)
   })
   ipcMain.handle('settings:get', () => ctx.settings)

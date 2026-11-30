@@ -107,7 +107,7 @@ export class TerminationCoordinator {
     this.ports.sweepTaskExecutionState(taskId, {
       watchdog: 'expire', invalidateTurns: true, retry: true, claim: true, launch: true,
       session: 'retireOnly', workflow: { permissions: true, delegationLedger: true },
-      terminal: true, lifecycle: 'dispose'
+      lifecycle: 'dispose'
     })
   }
 
