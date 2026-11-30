@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-11-30
+
 ### 新增
 
 - **工作区避坑记忆（Workspace Memory，规划见 docs/plan/workspace-memory-and-team-evolution.md）**：面向工作区的跨任务长期记忆层——只沉淀「代码与 Git 读不出来的隐性知识」（踩坑与反模式/历史约束与设计红线/个人验收偏好），严禁抄录函数签名与目录树（与 CodeGraph、git log 分权：代码「是什么」永远以源码为准）。主进程纯 Node 存储（`workspace-memory.ts`，sharedDir/workdir 注入、严禁 import electron），条目带双锚点鲜度计算——锚定文件内容 hash + 提交戳，pull/rebase 后外部改动使记忆显式标记 stale 而非静默腐烂反向误导；分类上限/条目标题/引用路径全部契约校验。UI 抽屉 `WorkspaceMemoryDrawer`；`smoke:workspace-memory`。
