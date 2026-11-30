@@ -300,6 +300,23 @@ const realSettingsGet = api.settings.get
   assert(card(1).querySelector('[data-feed-error]').textContent.includes('feed store blocked'), 'feed 保存失败就地回显')
   assert.equal(feedInput.value, 'https://feed.example/broken', 'feed 草稿保留')
   await unmount()
+
+  // 重启后复核完成提示 + 忙态暂存提示 + 不出现禁词
+  api.updates.getState = async () => ({ ...baseState, currentVersion: '0.23.0', justAppliedVersion: '0.23.0', postUpdateStatus: 'complete', available: {} })
+  await mount(UpdatePanel)
+  assert(host.querySelector('[data-update-just-applied]').textContent.includes('当前全部更新均已完成'), '重启复核完成态在面板清晰展示')
+  assert.equal(host.textContent.includes('已是最新'), false, '完成态文案同样不使用禁词')
+  await unmount()
+
+  api.updates.getState = async () => ({ ...baseState, phase: 'staged', channel: 'payload', stagedVersion: '0.23.0', available: {} })
+  await mount(UpdatePanel)
+  assert(host.querySelector('[data-update-payload-staged]').textContent.includes('0.23.0'), '载荷忙态暂存提示可见')
+  const stagedApplyBtn = button('开始更新')
+  assert.equal(stagedApplyBtn.disabled, false, '载荷已暂存时「开始更新」仍可点')
+  const toastBeforeStaged = toasts.length
+  await click(stagedApplyBtn, '忙态下点击应用')
+  assert.equal(toasts.slice(toastBeforeStaged).some((item) => item.kind === 'info' && item.text.includes('当前有任务在运行')), true, '忙态应用后给出排队提示而非误报已触发重启')
+  await unmount()
   console.log('PASS UpdatePanel：检查前保存、应用门控、连点去重、无更新结论、失败保留草稿')
 
   /* ------------------------------------- 4. AutomationView：增删启停反馈 */

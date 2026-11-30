@@ -92,6 +92,55 @@ export function workspaceMemoryOpenDir(dir: string): Promise<import('../../share
     : Promise.resolve({ ok: false, error: MEMORY_UNSUPPORTED_ERROR })
 }
 
+/** 工作区开发规则（用户唯一可编辑 · 全局 + 工作区双层叠加）：均兼容旧版 preload */
+export type {
+  EffectiveWorkspaceRule,
+  RuleScope,
+  RuleTarget,
+  WorkspaceRuleEntry,
+  WorkspaceRulePreset,
+  WorkspaceRuleUpsertInput,
+  WorkspaceRulesListResult,
+  WorkspaceRulesMutationResult
+} from '../../shared/contracts'
+const RULES_UNSUPPORTED_ERROR = '当前运行环境暂不支持开发规则（请重启以加载新版 preload）'
+export function workspaceRulesList(dir?: string): Promise<import('../../shared/contracts').WorkspaceRulesListResult> {
+  const fn = bridge?.workspace?.rulesList
+  return typeof fn === 'function'
+    ? fn(dir)
+    : Promise.resolve({ ok: false, code: 'read-failed', error: RULES_UNSUPPORTED_ERROR, globalRules: [], workspaceRules: [], mutedGlobalIds: [] })
+}
+export function workspaceRulesUpsert(dir: string, input: import('../../shared/contracts').WorkspaceRuleUpsertInput): Promise<import('../../shared/contracts').WorkspaceRulesMutationResult> {
+  const fn = bridge?.workspace?.rulesUpsert
+  return typeof fn === 'function'
+    ? fn(dir, input)
+    : Promise.resolve({ ok: false, code: 'io-failed', error: RULES_UNSUPPORTED_ERROR })
+}
+export function workspaceRulesDelete(dir: string, scope: import('../../shared/contracts').RuleScope, id: string): Promise<import('../../shared/contracts').WorkspaceRulesMutationResult> {
+  const fn = bridge?.workspace?.rulesDelete
+  return typeof fn === 'function'
+    ? fn(dir, scope, id)
+    : Promise.resolve({ ok: false, code: 'io-failed', error: RULES_UNSUPPORTED_ERROR })
+}
+export function workspaceRulesSetEnabled(dir: string, scope: import('../../shared/contracts').RuleScope, id: string, enabled: boolean): Promise<import('../../shared/contracts').WorkspaceRulesMutationResult> {
+  const fn = bridge?.workspace?.rulesSetEnabled
+  return typeof fn === 'function'
+    ? fn(dir, scope, id, enabled)
+    : Promise.resolve({ ok: false, code: 'io-failed', error: RULES_UNSUPPORTED_ERROR })
+}
+export function workspaceRulesSetGlobalMuted(dir: string, globalRuleId: string, muted: boolean): Promise<{ ok: boolean; error?: string }> {
+  const fn = bridge?.workspace?.rulesSetGlobalMuted
+  return typeof fn === 'function'
+    ? fn(dir, globalRuleId, muted)
+    : Promise.resolve({ ok: false, error: RULES_UNSUPPORTED_ERROR })
+}
+export function workspaceRulesOpenDir(dir?: string, scope?: import('../../shared/contracts').RuleScope): Promise<import('../../shared/contracts').IpcResult> {
+  const fn = bridge?.workspace?.rulesOpenDir
+  return typeof fn === 'function'
+    ? fn(dir, scope)
+    : Promise.resolve({ ok: false, error: RULES_UNSUPPORTED_ERROR })
+}
+
 /** 团队自进化（审核战绩 / 修订快照 / 锁定 / 原型启停）：均兼容旧版 preload */
 export type {
   AgentRevisionRecord,

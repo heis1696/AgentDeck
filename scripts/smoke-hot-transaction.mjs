@@ -124,6 +124,37 @@ function publish(channel, release, options = {}) {
   fs.writeFileSync(path.join(channelDir, payload.artifact.name), zip)
 }
 
+function publishShell(release, options = {}) {
+  const exeName = path.basename(process.execPath)
+  const tree = writeTree('shell', release, {
+    [exeName]: Buffer.from(`mock-exe ${release}\n`),
+    'resources/app.asar': Buffer.from(`mock-asar ${release}\n`)
+  })
+  const entries = treeEntries(tree)
+  const zip = Buffer.from(createZipStore(entries))
+  const manifestFiles = entries.map((entry) => ({ path: entry.path, sha256: sha256(entry.data), size: entry.data.length }))
+  const payload = {
+    schemaVersion: 1,
+    channel: 'shell',
+    version: release,
+    minMainVersion: options.minMainVersion ?? '0.18.2',
+    minShellVersion: options.minShellVersion ?? '0.18.2',
+    releaseDate: new Date().toISOString(),
+    keyId,
+    artifact: { name: `shell-${release}.zip`, sha256: sha256(zip), size: zip.length },
+    files: manifestFiles
+  }
+  const manifest = JSON.stringify({
+    payload,
+    signature: crypto.sign(null, Buffer.from(canonicalJson(payload), 'utf8'), privateKey).toString('base64')
+  })
+  const channelDir = path.join(feedDir, 'shell')
+  fs.rmSync(channelDir, { recursive: true, force: true })
+  fs.mkdirSync(channelDir, { recursive: true })
+  fs.writeFileSync(path.join(channelDir, 'manifest.json'), manifest)
+  fs.writeFileSync(path.join(channelDir, payload.artifact.name), zip)
+}
+
 function setUserData(name) {
   const userData = path.join(userRoot, name)
   fs.rmSync(userData, { recursive: true, force: true })
@@ -135,18 +166,20 @@ function countArtifacts(channel) {
   return artifactRequests.get(channel) ?? 0
 }
 
-function makeUpdater(userData, idle = true) {
+function makeUpdater(userData, idle = true, opts = {}) {
   let currentIdle = idle
-  const calls = { relaunch: [], loadFile: [] }
+  const calls = { relaunch: [], quit: [], swaps: [], loadFile: [] }
   const states = []
   const updater = new HotUpdater({
     getWindow: () => ({ loadFile: (file) => calls.loadFile.push(file), webContents: { send: () => {} } }),
     isMainIdle: () => typeof currentIdle === 'function' ? currentIdle() : currentIdle,
     relaunchForUpdate: (release) => calls.relaunch.push(release),
-    settings: () => ({ updateFeedUrl: feedBase }),
+    quitForShellUpdate: () => calls.quit.push('quit'),
+    performShellSwap: opts.performShellSwap ?? ((params) => calls.swaps.push(params)),
+    settings: () => ({ updateFeedUrl: opts.feedBase ?? feedBase }),
     getUserDataDir: () => userData,
-    getShellVersion: () => shell,
-    getAppDir: () => null
+    getShellVersion: () => opts.shellVersion ?? shell,
+    getAppDir: () => opts.appDir ?? null
   })
   updater.onState((snapshot) => states.push(snapshot))
   return { updater, calls, states, setIdle: (value) => { currentIdle = value } }
@@ -563,6 +596,161 @@ async function scenarioPointerChangesDuringDownload() {
   }
 }
 
+const bumpMinor = (v) => {
+  const [maj, min] = v.split('.').map(Number)
+  return `${maj}.${min + 1}.0`
+}
+const nextBase = bumpMinor(shell)
+
+function makeMockAppDir(name) {
+  const appDir = path.join(work, 'apps', name, 'AgentDeck')
+  fs.rmSync(path.dirname(appDir), { recursive: true, force: true })
+  fs.mkdirSync(appDir, { recursive: true })
+  fs.writeFileSync(path.join(appDir, path.basename(process.execPath)), 'old-exe\n')
+  return appDir
+}
+
+async function scenarioShellBaseOneClick() {
+  console.log('\n[scenario] base shell release updates in one click and one restart without phantom -hot')
+  const userData = setUserData('shell-base-one-click')
+  const appDir = makeMockAppDir('base-one-click')
+  publish('payload', version(10))
+  const seed = makeUpdater(userData, true, { appDir })
+  equal((await seed.updater.apply('payload')).ok, true, 'seed old hotfix payload')
+
+  publishShell(nextBase)
+  publish('payload', nextBase, { minMainVersion: '0.18.2', minShellVersion: '0.18.2' })
+  publish('renderer', nextBase, { minMainVersion: nextBase, minShellVersion: '0.18.2' })
+
+  const beforePayload = countArtifacts('payload')
+  const beforeRenderer = countArtifacts('renderer')
+  const context = makeUpdater(userData, true, { appDir })
+  const checked = await context.updater.check()
+  equal(checked.available?.shell, nextBase, 'check surfaces shell base update')
+  const applied = await context.updater.applyAll()
+  equal(applied.ok, true, `one-click shell applyAll succeeds: ${applied.error}`)
+  equal(context.calls.swaps.length, 1, 'shell swap helper runs immediately in one click when idle')
+  equal(context.calls.quit.length, 1, 'shell update quits once for swap helper')
+  equal(context.calls.relaunch.length, 0, 'no separate L1 relaunch precedes shell swap')
+  equal(countArtifacts('payload'), beforePayload, 'base shell does not redundantly download equal payload')
+  equal(countArtifacts('renderer'), beforeRenderer, 'base shell does not redundantly download equal renderer')
+  equal(pointerVersion(userData, 'payload'), null, 'stale old-hot payload pointer is cleared')
+
+  const after = makeUpdater(userData, true, { appDir, shellVersion: nextBase })
+  after.updater.notifyApplied(nextBase)
+  const postCheck = await after.updater.check()
+  equal(Object.keys(postCheck.available ?? {}).length, 0, 'no phantom update remains after base shell restart')
+  equal(postCheck.justAppliedVersion, nextBase, 'post-update snapshot tracks applied version')
+  equal(postCheck.postUpdateStatus, 'complete', 'post-update verification reports complete')
+}
+
+async function scenarioShellPlusHotfixOneClick() {
+  console.log('\n[scenario] shell + newer hotfix bundle updates in one click and one restart')
+  const userData = setUserData('shell-plus-hotfix')
+  const appDir = makeMockAppDir('plus-hotfix')
+  publish('payload', version(10))
+  equal((await makeUpdater(userData, true, { appDir }).updater.apply('payload')).ok, true, 'seed old hotfix payload')
+
+  const hotL1 = `${nextBase}-hot.3`
+  const hotL2 = `${nextBase}-hot.4`
+  publishShell(nextBase)
+  publish('payload', hotL1, { minMainVersion: '0.18.2', minShellVersion: nextBase })
+  publish('renderer', hotL2, { minMainVersion: hotL1, minShellVersion: nextBase })
+
+  const context = makeUpdater(userData, true, { appDir })
+  await context.updater.check()
+  const applied = await context.updater.applyAll()
+  equal(applied.ok, true, `shell+hotfix applyAll succeeds: ${applied.error}`)
+  equal(context.calls.swaps.length, 1, 'shell swap runs once')
+  equal(context.calls.swaps[0]?.version, hotL2, 'swap helper receives final target version')
+  equal(context.calls.quit.length, 1, 'quits once for swap helper')
+  equal(context.calls.relaunch.length, 0, 'does not double-restart via L1 relaunch')
+  equal(pointerVersion(userData, 'payload'), hotL1, 'L1 hotfix pointer is staged & committed with shell')
+  equal(pointerVersion(userData, 'renderer'), hotL2, 'L2 hotfix pointer is staged & committed with shell')
+
+  const resolved = resolveHotState(userData, nextBase)
+  equal(resolved.payload?.version, hotL1, 'new shell boots directly into bundled L1 hotfix')
+  equal(resolved.rendererVersion, hotL2, 'new shell boots directly into bundled L2 hotfix')
+
+  const after = makeUpdater(userData, true, { appDir, shellVersion: nextBase })
+  after.updater.notifyApplied(hotL2)
+  const postCheck = await after.updater.check()
+  equal(Object.keys(postCheck.available ?? {}).length, 0, 'all channels settled after single restart')
+  equal(postCheck.postUpdateStatus, 'complete', 'post-update verification reports complete')
+}
+
+async function scenarioShellPreservesNewerHotfix() {
+  console.log('\n[scenario] catching up shell preserves an already-installed newer hotfix')
+  const userData = setUserData('shell-preserve-newer')
+  const appDir = makeMockAppDir('preserve-newer')
+  const newerHot = `${nextBase}-hot.10`
+  publish('payload', newerHot, { minMainVersion: '0.18.2', minShellVersion: shell })
+  equal((await makeUpdater(userData, true, { appDir }).updater.apply('payload')).ok, true, 'seed newer hotfix')
+
+  publishShell(nextBase)
+  publish('payload', newerHot, { minMainVersion: '0.18.2', minShellVersion: shell })
+  publish('renderer', newerHot, { minMainVersion: newerHot, minShellVersion: shell })
+
+  const beforePayload = countArtifacts('payload')
+  const context = makeUpdater(userData, true, { appDir })
+  await context.updater.check()
+  const applied = await context.updater.applyAll()
+  equal(applied.ok, true, `shell catch-up succeeds: ${applied.error}`)
+  equal(countArtifacts('payload'), beforePayload, 'existing newer payload is not re-downloaded')
+  equal(context.calls.swaps.length, 1, 'shell swap runs once')
+  equal(pointerVersion(userData, 'payload'), newerHot, 'existing newer L1 pointer is preserved instead of downgraded')
+  const resolved = resolveHotState(userData, nextBase)
+  equal(resolved.payload?.version, newerHot, 'new shell keeps using newer L1')
+}
+
+async function scenarioShellBusyStagesAndCommits() {
+  console.log('\n[scenario] busy shell applyAll stages safely without flipping pointers until idle confirmation')
+  const userData = setUserData('shell-busy-stage')
+  const appDir = makeMockAppDir('busy-stage')
+  const hotL1 = `${nextBase}-hot.3`
+  publishShell(nextBase)
+  publish('payload', hotL1, { minMainVersion: '0.18.2', minShellVersion: nextBase })
+  publish('renderer', hotL1, { minMainVersion: hotL1, minShellVersion: nextBase })
+
+  const context = makeUpdater(userData, false, { appDir })
+  await context.updater.check()
+  const staged = await context.updater.applyAll()
+  equal(staged.ok, true, 'busy applyAll stages shell without failing')
+  equal(context.calls.swaps.length, 0, 'busy applyAll does not swap shell')
+  equal(context.calls.quit.length, 0, 'busy applyAll does not quit')
+  equal(pointerVersion(userData, 'payload'), null, 'busy applyAll does not flip L1 pointer prematurely')
+  const snap = context.updater.getState()
+  equal(snap.phase, 'staged', 'state is staged')
+  equal(snap.channel, 'shell', 'staged channel is shell')
+  equal(snap.stagedVersion, hotL1, 'stagedVersion reflects final bundled target')
+  const checkedBusy = await context.updater.check()
+  equal(checkedBusy.phase, 'staged', 'check preserves staged shell phase')
+  equal(checkedBusy.stagedVersion, hotL1, 'check preserves final stagedVersion')
+
+  context.setIdle(true)
+  const committed = await context.updater.apply('shell')
+  equal(committed.ok, true, 'idle confirmation commits staged shell and bundled L1')
+  equal(context.calls.swaps.length, 1, 'swap runs once on idle confirmation')
+  equal(context.calls.quit.length, 1, 'quit runs once on idle confirmation')
+  equal(pointerVersion(userData, 'payload'), hotL1, 'L1 pointer flips on idle confirmation')
+}
+
+async function scenarioRejectsStalePayloadOnNewerShell() {
+  console.log('\n[scenario] resolveHotState rejects payload <= shellVersion and offline check marks unverified')
+  const userData = setUserData('stale-payload-on-newer-shell')
+  publish('payload', version(10))
+  equal((await makeUpdater(userData).updater.apply('payload')).ok, true, 'seed old payload')
+  const resolvedOld = resolveHotState(userData, nextBase)
+  equal(resolvedOld.payload, null, 'newer shell ignores older L1 pointer')
+  equal(resolvedOld.reason, 'payload-rejected:payload-version-not-newer', 'diagnoses payload-version-not-newer')
+
+  const offline = makeUpdater(userData, true, { feedBase: 'http://127.0.0.1:1', shellVersion: nextBase })
+  offline.updater.notifyApplied(nextBase)
+  const offlineChecked = await offline.updater.check()
+  equal(offlineChecked.justAppliedVersion, nextBase, 'offline post-check keeps justAppliedVersion')
+  equal(offlineChecked.postUpdateStatus, 'unverified', 'offline post-check marks unverified instead of complete')
+}
+
 try {
   await scenarioSameRoundUnlocksL2()
   await scenarioDelayedL2()
@@ -571,6 +759,11 @@ try {
   await scenarioDirectOldVersion()
   await scenarioPointerChangesDuringDownload()
   await scenarioCompletedSessionCanUpdate()
+  await scenarioShellBaseOneClick()
+  await scenarioShellPlusHotfixOneClick()
+  await scenarioShellPreservesNewerHotfix()
+  await scenarioShellBusyStagesAndCommits()
+  await scenarioRejectsStalePayloadOnNewerShell()
   await scenarioElectronRestart()
 } finally {
   await new Promise((resolve) => server?.close(resolve))

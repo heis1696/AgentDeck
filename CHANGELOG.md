@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **工作区开发规则（Workspace Rules）**：用户自定义开发边界规则——「全局默认 + 当前工作区专属」双层叠加，工作区级可屏蔽单条全局规则；100% 仅用户可编辑（不向 Agent 暴露写/删工具，与避坑记忆的 Agent 可写层互补）。规则全量直注 Host Framing 系统提示最高优先级层，跨角色（领队/队员/单兵/脑内会议/办公室）强制生效且免疫上下文压缩；文案经协议字面量转义防提示注入、长度封顶防膨胀。工作区页新增规则管理界面（`WorkspacesView`/`WorkspaceContextPanel`）；新增 `smoke:workspace-rules`。
+
+### 变更
+
+- **热更换壳事务化**：壳切换时随同新壳预先落盘 L1/L2 待激活版本（StagedShellState 一并 staging），重启后 justAppliedVersion 自动复核生效结论；resolve 侧新增 payload 版本必须严格新于壳版本的门禁（`payload-version-not-newer` 拒绝），杜绝换壳后旧载荷回灌。
+- **一键发布流水线 `npm run ship` 固化**：构建→签名→原子部署→git 提交推送一条命令；签名密钥自动发现（取 `~/.agentdeck/hot-keys/` 最新 pem，keyId 即文件名）、自动序号（扫 versions/ 取下一空位，杜绝不可变守卫碰撞）、按基座 shell 是否已发自动选三通道基座同版或 hot 双通道。
+
 ## [0.25.0] - 2026-11-30
 
 ### 新增

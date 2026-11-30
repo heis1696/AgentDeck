@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowUpRight, BookMarked, ChevronDown, ChevronRight, Clock3, FolderOpen, ListTodo, LoaderCircle, MessagesSquare, RefreshCw, Target, Zap } from 'lucide-react'
-import { bridge, getTaskWhenReady, workspaceMemoryList, type AgentInfo } from '../api'
+import { ArrowUpRight, BookMarked, ChevronDown, ChevronRight, Clock3, ListTodo, LoaderCircle, MessagesSquare, RefreshCw, ShieldCheck, Target, Zap } from 'lucide-react'
+import { bridge, getTaskWhenReady, workspaceMemoryList, workspaceRulesList, type AgentInfo } from '../api'
 import { isComposingKey, ui } from '../ui/interaction-center'
 import { useInteractionSelector } from '../hooks/useInteraction'
 import { captains } from './meeting/captains'
 import { AgentPicker } from './AgentPicker'
 import { WorkspaceGitCard } from './WorkspaceGitCard'
-import { WorkspaceMemoryDrawer } from './WorkspaceMemoryDrawer'
+import { WorkspaceSwitcher } from './WorkspaceSwitcher'
+import { resolveEffectiveRules } from '../../../shared/workspace-rules'
 import { WorkspaceFileMenu, FILE_MENU_LISTBOX_ID, fileMenuOptionId } from './WorkspaceFileMenu'
 import { useFileReferenceMenu } from '../hooks/useFileReferenceMenu'
 import type { Task } from '../../../shared/types'
@@ -72,7 +73,23 @@ const KINDS: Array<{ key: IssueKind; label: string; icon: typeof ListTodo }> = [
   { key: 'meeting', label: '团队会议', icon: MessagesSquare }
 ]
 
-export function WorkspaceView({ onCreated, workspaceDir, onPickWorkspace }: { onCreated: (t: Task) => void; workspaceDir: string; onPickWorkspace: () => void }) {
+export function WorkspaceView({
+  onCreated,
+  workspaceDir,
+  recentWorkspaces = [],
+  contextTick = 0,
+  onPickWorkspace,
+  onChooseWorkspace,
+  onOpenWorkspaces
+}: {
+  onCreated: (t: Task) => void
+  workspaceDir: string
+  recentWorkspaces?: string[]
+  contextTick?: number
+  onPickWorkspace: () => void
+  onChooseWorkspace?: (dir: string) => void
+  onOpenWorkspaces?: (tab?: 'rules' | 'memory') => void
+}) {
   const [kind, setKind] = useState<IssueKind>(draft.kind)
   const [prompt, setPrompt] = useState(draft.prompt)
   const [workdir, setWorkdir] = useState(workspaceDir || draft.workdir)
@@ -90,9 +107,8 @@ export function WorkspaceView({ onCreated, workspaceDir, onPickWorkspace }: { on
   const [agentsLoading, setAgentsLoading] = useState(true)
   const [agentsError, setAgentsError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
-  const [memoryOpen, setMemoryOpen] = useState(false)
-  const [memoryTick, setMemoryTick] = useState(0)
   const [memorySummary, setMemorySummary] = useState<{ total: number; stale: number } | null>(null)
+  const [rulesSummary, setRulesSummary] = useState<{ active: number } | null>(null)
   const promptRef = useRef<HTMLTextAreaElement>(null)
   const agentRequestRef = useRef(0)
   // @ 文件引用补全（吸收 ZCode 输入壳 mention 面板）：状态机抽在 useFileReferenceMenu，与追问框共用
@@ -154,8 +170,19 @@ export function WorkspaceView({ onCreated, workspaceDir, onPickWorkspace }: { on
   useEffect(() => { if (workspaceDir && workspaceDir !== workdir) setWorkdir(workspaceDir) }, [workspaceDir])
   useEffect(() => {
     const dir = workdir.trim()
-    if (!dir) { setMemorySummary(null); return }
     let alive = true
+    workspaceRulesList(dir || undefined)
+      .then((res) => {
+        if (!alive) return
+        if (!res.ok) { setRulesSummary(null); return }
+        const active = resolveEffectiveRules(res.globalRules, res.workspaceRules, res.mutedGlobalIds).length
+        setRulesSummary({ active })
+      })
+      .catch(() => { if (alive) setRulesSummary(null) })
+    if (!dir) {
+      setMemorySummary(null)
+      return () => { alive = false }
+    }
     workspaceMemoryList(dir)
       .then((res) => {
         if (!alive) return
@@ -165,7 +192,7 @@ export function WorkspaceView({ onCreated, workspaceDir, onPickWorkspace }: { on
       })
       .catch(() => { if (alive) setMemorySummary(null) })
     return () => { alive = false }
-  }, [workdir, memoryTick])
+  }, [workdir, contextTick])
   useEffect(() => { draft.agentId = agentId }, [agentId])
   useEffect(() => { draft.handoff = handoff }, [handoff])
   useEffect(() => { draft.completion = completion }, [completion])
@@ -457,14 +484,31 @@ export function WorkspaceView({ onCreated, workspaceDir, onPickWorkspace }: { on
           {fileMenuOpen && fileMenuItems.length === 0 && <div className="file-menu-empty hint" aria-hidden="true">工作区没有匹配的条目</div>}
         </div>
         <div className="workspace-context">
-          <div><span className="context-label">当前工作区</span><strong title={workdir}>{workdir ? workdir.split(/[\\/]/).pop() : '尚未选择'}</strong></div>
+          <WorkspaceSwitcher
+            dir={workdir}
+            recent={recentWorkspaces}
+            onChoose={(d) => {
+              setWorkdir(d)
+              onChooseWorkspace?.(d)
+            }}
+            onPick={onPickWorkspace}
+          />
           <div className="workspace-context-actions">
+            <button
+              type="button"
+              className="btn workspace-memory-btn"
+              onClick={() => onOpenWorkspaces?.('rules')}
+              title="前往左侧「工作区」页管理开发规则（防发散硬约束，仅用户可编辑）"
+            >
+              <ShieldCheck size={14} aria-hidden="true" />
+              <span>规则{rulesSummary ? ` (${rulesSummary.active})` : ''}</span>
+            </button>
             {workdir.trim() && (
               <button
                 type="button"
                 className="btn workspace-memory-btn"
-                onClick={() => setMemoryOpen(true)}
-                title="查看或维护当前工作区的避坑记忆（跨任务、跨后端共享）"
+                onClick={() => onOpenWorkspaces?.('memory')}
+                title="前往左侧「工作区」页查看或维护项目避坑记忆"
               >
                 <BookMarked size={14} aria-hidden="true" />
                 <span>记忆{memorySummary ? ` (${memorySummary.total})` : ''}</span>
@@ -473,7 +517,6 @@ export function WorkspaceView({ onCreated, workspaceDir, onPickWorkspace }: { on
                 )}
               </button>
             )}
-            <button className="btn" onClick={onPickWorkspace} title="选择工作区"><FolderOpen size={14} aria-hidden="true" /> 更换</button>
           </div>
         </div>
         {/* 工作区做实：选定目录即显示 git 真实状态（分支/未提交/最近提交），派单前看清目录现状 */}
@@ -518,12 +561,6 @@ export function WorkspaceView({ onCreated, workspaceDir, onPickWorkspace }: { on
           Enter 发送 · Shift+Enter 换行 · 权限模式跟随设置
         </p>
       </div>
-      <WorkspaceMemoryDrawer
-        open={memoryOpen}
-        dir={workdir.trim()}
-        onClose={() => setMemoryOpen(false)}
-        onChanged={() => setMemoryTick((tick) => tick + 1)}
-      />
     </div>
   )
 }

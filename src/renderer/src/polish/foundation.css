@@ -554,6 +554,217 @@ html:root .field select[aria-invalid='true'] {
   font-size: var(--text-micro);
   color: var(--text-faint);
 }
+.wm-tabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 18px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-raised);
+}
+.wm-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: var(--text-label);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+}
+.wm-tab:hover { color: var(--text); background: var(--bg-inset); }
+.wm-tab.is-active {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--border-focus);
+}
+.wm-tab-count {
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+  background: var(--bg-inset);
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+}
+.wm-tab.is-active .wm-tab-count { color: var(--accent); background: var(--bg-overlay); }
+.wm-rules-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 18px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.wm-budget { font-size: var(--text-caption); color: var(--text-dim); }
+.wm-budget.is-warn { color: var(--warn); font-weight: var(--weight-medium); }
+.wm-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-inset);
+}
+.wm-preset-chip {
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--bg-raised);
+  color: var(--text);
+  font-size: var(--text-caption);
+  cursor: pointer;
+}
+.wm-preset-chip:hover { border-color: var(--border-focus); color: var(--accent); }
+.wm-sections { display: flex; flex-direction: column; gap: 16px; }
+.wm-section { display: flex; flex-direction: column; gap: 8px; }
+.wm-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: var(--text-caption);
+  color: var(--text-dim);
+}
+.wm-empty.is-compact { padding: 14px 12px; }
+.wm-card.is-disabled,
+.wm-card.is-muted { opacity: 0.62; }
+.wm-badge.is-global { background: var(--tint-indigo-bg); color: var(--tint-indigo-fg); }
+.wm-badge.is-workspace { background: var(--tint-teal-bg); color: var(--tint-teal-fg); }
+.wm-badge.is-target { background: var(--bg-inset); color: var(--text-dim); }
+.wm-badge.is-muted { background: var(--status-queued-bg); color: var(--status-queued-fg); }
+
+/* ---------- 工作区中心侧栏 Tab 页（目录 + Git + 规则 + 记忆统一视图） ---------- */
+.workspaces-page .page-content.ws-hub {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+  gap: var(--space-4);
+  align-items: start;
+}
+.ws-hub-rail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+}
+.ws-hub-rail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 4px 6px;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: var(--text-caption);
+  color: var(--text-dim);
+}
+.ws-hub-empty {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: 12px 4px;
+  font-size: var(--text-caption);
+  color: var(--text-faint);
+}
+.ws-hub-empty p { margin: 0; }
+.ws-hub-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.ws-hub-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  padding-right: 4px;
+}
+.ws-hub-item:hover { background: var(--bg-hover); }
+.ws-hub-item.is-active {
+  background: var(--nav-active-bg);
+  border-color: var(--nav-active-border);
+}
+.ws-hub-item-btn {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+.ws-hub-item-btn > svg { flex: 0 0 auto; color: var(--text-dim); }
+.ws-hub-item.is-active .ws-hub-item-btn > svg { color: var(--accent); }
+.ws-hub-item-text { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+.ws-hub-item-text b {
+  font-size: var(--text-label);
+  font-weight: var(--weight-semibold);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ws-hub-item-text small {
+  font-size: var(--text-micro);
+  font-family: var(--font-mono);
+  color: var(--text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ws-hub-default-tag {
+  flex: 0 0 auto;
+  font-size: var(--text-micro);
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.ws-hub-remove { opacity: 0.65; }
+.ws-hub-remove:hover { opacity: 1; }
+.ws-hub-main { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
+.ws-hub-repo {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: 12px 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+}
+.ws-hub-repo-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
+.ws-hub-repo-title { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.ws-hub-repo-title > svg { flex: 0 0 auto; color: var(--accent); }
+.ws-hub-repo-title > div { display: flex; flex-direction: column; min-width: 0; }
+.ws-hub-repo-title strong { font-size: var(--text-body); color: var(--text); }
+.ws-hub-repo-title span {
+  font-size: var(--text-micro);
+  font-family: var(--font-mono);
+  color: var(--text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wm-panel {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-overlay);
+  overflow: hidden;
+}
+.wm-tabs-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+@media (max-width: 860px) {
+  .workspaces-page .page-content.ws-hub { grid-template-columns: 1fr; }
+}
 
 /* ---------- 团队自进化（派生/锁定/审核战绩/修订回滚） ---------- */
 .tm-act.is-locked { color: var(--accent); }

@@ -25,7 +25,7 @@ import type {
   SkillsFromUrlResult,
   SkillsShEntry
 } from '../shared/extensions'
-import type { AgentDeckApi, AgentInfo, AgentModelCatalog, AgentRevisionRecord, FileDiffResult, GoalCheckpointInput, GoalCreateInput, IpcResult, MeetingCreateInput, PermissionRequest, PresetInfo, SidecarSnapshot, TaskCreateInput, UpdateChannel, UpdateStateSnapshot, WorkerReviewRecord, WorkerReviewSummary, WorkspaceEntriesResult, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput } from '../shared/contracts'
+import type { AgentDeckApi, AgentInfo, AgentModelCatalog, AgentRevisionRecord, FileDiffResult, GoalCheckpointInput, GoalCreateInput, IpcResult, MeetingCreateInput, PermissionRequest, PresetInfo, RuleScope, SidecarSnapshot, TaskCreateInput, UpdateChannel, UpdateStateSnapshot, WorkerReviewRecord, WorkerReviewSummary, WorkspaceEntriesResult, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult } from '../shared/contracts'
 import type { OAuthStartResult, OAuthStatusResult, PresetProbeResult, SubscriptionAccountView, SubscriptionProvider } from '../shared/subscriptions'
 import type { PackAssets, PetDragPosition, PetGenDone, PetGenProgress, PetGenStartInput, PetSayPayload, PetStateSnapshot, PetThrowVelocity, PetWindowEvent } from '../shared/pet'
 
@@ -216,7 +216,13 @@ const api: AgentDeckApi = {
     memoryUpsert: (dir: string, input: WorkspaceMemoryUpsertInput): Promise<WorkspaceMemoryMutationResult> => invoke('workspace:memoryUpsert', dir, input),
     memoryDelete: (dir: string, id: string): Promise<WorkspaceMemoryMutationResult> => invoke('workspace:memoryDelete', dir, id),
     memorySetPinned: (dir: string, id: string, pinned: boolean): Promise<WorkspaceMemoryMutationResult> => invoke('workspace:memorySetPinned', dir, id, pinned),
-    memoryOpenDir: (dir: string): Promise<IpcResult> => invoke('workspace:memoryOpenDir', dir)
+    memoryOpenDir: (dir: string): Promise<IpcResult> => invoke('workspace:memoryOpenDir', dir),
+    rulesList: (dir?: string): Promise<WorkspaceRulesListResult> => invoke('workspace:rulesList', dir),
+    rulesUpsert: (dir: string, input: WorkspaceRuleUpsertInput): Promise<WorkspaceRulesMutationResult> => invoke('workspace:rulesUpsert', dir, input),
+    rulesDelete: (dir: string, scope: RuleScope, id: string): Promise<WorkspaceRulesMutationResult> => invoke('workspace:rulesDelete', dir, scope, id),
+    rulesSetEnabled: (dir: string, scope: RuleScope, id: string, enabled: boolean): Promise<WorkspaceRulesMutationResult> => invoke('workspace:rulesSetEnabled', dir, scope, id, enabled),
+    rulesSetGlobalMuted: (dir: string, globalRuleId: string, muted: boolean): Promise<{ ok: boolean; error?: string }> => invoke('workspace:rulesSetGlobalMuted', dir, globalRuleId, muted),
+    rulesOpenDir: (dir?: string, scope?: RuleScope): Promise<IpcResult> => invoke('workspace:rulesOpenDir', dir, scope)
   },
   notify: (title: string, body: string): void => ipcRenderer.send('notify', { title, body }),
   agents: {

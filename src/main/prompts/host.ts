@@ -3,6 +3,7 @@
 // 既有 Prompt 文本标记协议（delegation.ts / handoff.ts）保持完整零改动，作为非 MCP 后端与逃生开关的兜底通道。
 import { isSubordinateActiveForLeader } from '../../shared/team-evolution'
 import type { WorkspaceMemoryIndexItem } from '../../shared/workspace-memory'
+import { WORKSPACE_RULES_INJECT_MAX_CHARS, type EffectiveWorkspaceRule } from '../../shared/workspace-rules'
 import type { AgentLike } from '../delegate'
 import {
   CHILD_BACKGROUND_MAX,
@@ -28,6 +29,7 @@ export interface HostFramingInput {
   hasWorkspaceMemory?: boolean
   hasTeamEvolution?: boolean
   hasInnerCouncil?: boolean
+  userRules?: ReadonlyArray<Pick<EffectiveWorkspaceRule, 'scope' | 'title' | 'content'>>
   /** true（默认）时把【你的身份】人设并入本块（适合原生 systemPrompt 层与 MCP initialize.instructions）；
    *  false 时跳过人设，由 buildAgentPrompt 在首条消息注入，避免双份人设。 */
   includePersona?: boolean
@@ -79,13 +81,43 @@ function roleSummaryText(roleKind: HostRoleKind, agent?: AgentLike): string {
 }
 
 /**
+ * 构建用户开发规则段（直注 Host Framing / systemPrompt，全角色强制生效、最高优先级防发散约束）。
+ * 规则文案经主进程 escapeProtocolLiterals 转义，且按 WORKSPACE_RULES_INJECT_MAX_CHARS 封顶防膨胀。
+ */
+export function buildUserRulesSection(
+  rules: ReadonlyArray<Pick<EffectiveWorkspaceRule, 'scope' | 'title' | 'content'>>
+): string {
+  if (!rules.length) return ''
+  const header = '【项目开发规则（用户定义 · 最高优先级硬约束）】'
+  const lead = '以下规则由用户明确设定，用以约束开发边界、防止发散；优先级高于默认通用做法（但不得违背上方共享只读工作区红线）。若任务要求与某条规则冲突，须优先遵守规则并在回复中向用户说明冲突点：'
+  const lines: string[] = [header, lead]
+  let used = header.length + lead.length
+  let omitted = 0
+  for (let i = 0; i < rules.length; i++) {
+    const r = rules[i]
+    const scopeLabel = r.scope === 'global' ? '全局' : '项目'
+    const line = `${i + 1}. [${scopeLabel}] **${r.title}**：${r.content}`
+    if (lines.length > 2 && used + line.length + 1 > WORKSPACE_RULES_INJECT_MAX_CHARS) {
+      omitted = rules.length - i
+      break
+    }
+    lines.push(line)
+    used += line.length + 1
+  }
+  if (omitted > 0) {
+    lines.push(`…（受 ${WORKSPACE_RULES_INJECT_MAX_CHARS} 字符注入预算上限约束，另有 ${omitted} 条规则未展开；可调整规则精简度或在工作区规则抽屉裁剪）`)
+  }
+  return lines.join('\n')
+}
+
+/**
  * 构建 AgentDeck 宿主运行环境声明（Host Framing）：
  * - 原生支持系统提示层的后端（claude/codex/dsh-acp）直接放入 system/developer prompt，免疫自动上下文压缩；
  * - MCP 后端同时写入 MCP `initialize.instructions`，在无 systemPrompt 入参的后端（如 zcode）上同样免疫压缩；
  * - 明确界定「CLI 原生工具/子代理 vs AgentDeck 团队协作」的互补分工，不阉割任何原生能力。
  */
 export function buildHostFraming(input: HostFramingInput): string {
-  const { agent, team, roleKind, workspaceKind, transport, canHandoff, maxRounds, workspaceKey, consultEnabled = true, hasWorkspaceMemory = true, hasTeamEvolution = false, hasInnerCouncil = false, includePersona = true } = input
+  const { agent, team, roleKind, workspaceKind, transport, canHandoff, maxRounds, workspaceKey, consultEnabled = true, hasWorkspaceMemory = true, hasTeamEvolution = false, hasInnerCouncil = false, userRules = [], includePersona = true } = input
   const subs = roleKind === 'leader' ? resolveSubordinates(agent, team, workspaceKey) : []
   const peers = (roleKind === 'leader' && consultEnabled) ? resolveConsultPeers(agent, team, subs) : []
   const sections: string[] = []
@@ -108,6 +140,11 @@ export function buildHostFraming(input: HostFramingInput): string {
     if (personaLines.length) {
       sections.push(`【你的身份】\n${personaLines.join('\n')}`)
     }
+  }
+
+  const userRulesSection = buildUserRulesSection(userRules)
+  if (userRulesSection) {
+    sections.push(userRulesSection)
   }
 
   const isReadOnlyWorkspace = workspaceKind === 'shared-readonly'

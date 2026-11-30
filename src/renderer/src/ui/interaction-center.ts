@@ -15,8 +15,8 @@ import { interactionLayers, type LayerStack } from './interaction-layer'
 import type { ThinkingLevel } from '../../../shared/types'
 import { createTriageFlow, IDLE_TRIAGE_STATE, type TriageFlowOutcome, type TriageFlowStartInput, type TriageFlowState } from './triage-flow'
 
-export type UiView = 'issues' | 'detail' | 'usage' | 'settings' | 'automation' | 'skills' | 'board' | 'agents'
-export const UI_VIEWS: readonly UiView[] = ['issues', 'detail', 'usage', 'settings', 'automation', 'skills', 'board', 'agents']
+export type UiView = 'issues' | 'detail' | 'usage' | 'settings' | 'automation' | 'skills' | 'board' | 'agents' | 'workspaces'
+export const UI_VIEWS: readonly UiView[] = ['issues', 'detail', 'usage', 'settings', 'automation', 'skills', 'board', 'agents', 'workspaces']
 /** 顶部页签上限（超出后淘汰最旧） */
 export const MAX_OPEN_TABS = 8
 /** toast 存活时长与同屏上限（与旧 Toasts.tsx 行为一致） */
@@ -155,6 +155,7 @@ export interface InteractionSnapshot {
   tabs: readonly string[]
   paletteOpen: boolean
   settingsSection: string
+  workspacesTab: 'rules' | 'memory'
   /** 单调递增的「聚焦输入框」请求号：宿主挂载后对比已处理值即可消费，跨挂载不丢 */
   composerTick: number
   /** rootTaskId → 分页桶（按根任务隔离，跨挂载保留） */
@@ -174,6 +175,7 @@ export const EMPTY_SNAPSHOT: InteractionSnapshot = Object.freeze({
   tabs: Object.freeze([]) as readonly string[],
   paletteOpen: false,
   settingsSection: 'general',
+  workspacesTab: 'rules',
   composerTick: 0,
   docks: Object.freeze({}) as Readonly<Record<string, DockBucket>>,
   toasts: Object.freeze([]) as readonly ToastRecord[],
@@ -285,6 +287,7 @@ export interface InteractionCenter {
   closeTab(id: string): void
   cycleTab(step: number): string | null
   openSettings(section?: string): void
+  openWorkspaces(tab?: 'rules' | 'memory'): void
   focusComposer(): void
   palette: { open(): void; close(): void; toggle(): void; set(open: boolean): void }
   toast: { info(text: string): number; success(text: string): number; error(text: string): number; dismiss(id: number): void; attach(): void; detach(): void; clear(): void }
@@ -599,6 +602,7 @@ export function createInteractionCenter(options: InteractionCenterOptions = {}):
     closeTab,
     cycleTab,
     openSettings: (section) => emit(section ? { view: 'settings', settingsSection: section } : { view: 'settings' }),
+    openWorkspaces: (tab) => emit(tab ? { view: 'workspaces', workspacesTab: tab } : { view: 'workspaces' }),
     focusComposer: () => emit({ view: 'issues', composerTick: state.composerTick + 1 }),
     palette: {
       open: () => emit({ paletteOpen: true }),

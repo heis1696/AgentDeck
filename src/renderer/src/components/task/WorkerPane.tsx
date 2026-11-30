@@ -10,7 +10,7 @@
  * 执行中显示不定量进度檐与实时用时；回合数/tokens/最近事件时间一次看全。
  */
 import { useEffect, useRef, useState } from 'react'
-import { ExternalLink, RefreshCw, Square } from 'lucide-react'
+import { Clock, ExternalLink, RefreshCw, Square } from 'lucide-react'
 import type { Task } from '../../../../shared/types'
 import { fmtDuration, fmtTime, fmtTokens } from '../../api'
 import { ui } from '../../ui/interaction-center'
@@ -157,7 +157,7 @@ function WorkerDetail({ task, onOpen, readOnly, dockRootId, execution }: { task:
         <span className={`status-chip status-${status ?? 'unknown'}`}><span className={`dot dot-${status ?? 'unknown'}`} aria-hidden="true" />{state}</span>
         {readOnly && executionView?.locatable && <span className="worker-pane-item" title={execution!.turnId ? `Run ${execution!.runId} · Turn ${execution!.turnId}` : `Run ${execution!.runId}`}>{execution!.turnId ? `Run ${execution!.runId} · Turn ${execution!.turnId}` : `Run ${execution!.runId}`}</span>}
         <span className="worker-pane-backend">{task.backend}</span>
-        <span className="worker-pane-item" title={timeTitle}>⏱ {duration ? fmtDuration(duration) : '—'}</span>
+        <span className="worker-pane-item" title={timeTitle}><Clock size={11} aria-hidden="true" /> {duration ? fmtDuration(duration) : '—'}</span>
         <span className="worker-pane-item">{turns.length} 回合</span>
         {!readOnly && task.usage && (() => {
           const io = (task.usage.inputTokens || 0) + (task.usage.outputTokens || 0)

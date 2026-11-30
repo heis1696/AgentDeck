@@ -4,6 +4,7 @@ import { isThinkingLevel, PROTOCOL_ACTION_EVENT_TYPE, type ExecutionOwner, type 
 import { nextEscalatedThinkingLevel, type TriageAssessInput, type TriageAssessResult } from '../shared/triage'
 import { deriveWorkspaceKeySync, isSubordinateActiveForLeader } from '../shared/team-evolution'
 import { DEFAULT_MAX_COUNCILS_PER_TASK } from '../shared/inner-council'
+import { ruleMatchesRole, type EffectiveWorkspaceRule } from '../shared/workspace-rules'
 import { createHash } from 'node:crypto'
 import { type TaskExpectation, type TaskStore } from './store'
 import { createExecutionOwner } from './persistence'
@@ -12,6 +13,7 @@ import { runDelegationLoop, parseContinueMerged, stripContinue, parseDelegates, 
 import { buildAgentPrompt, buildDelegationBlock, buildHostFraming, buildMcpDelegationBlock, buildTurnAnchor, buildWorkspaceMemoryIndexBlock, isCaptainLike, handoffNoteBlock, delegateRecoveryNotice, consultReplyFeedback, investigationFeedback, CONTINUE_BLOCK, MCP_CONTINUE_BLOCK, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type HostRoleKind, type HostWorkspaceKind } from './prompts'
 import { McpDelegationServer, isAgentDeckMcpToolName, type McpRunBinding } from './mcp-delegation-server'
 import { deleteWorkspaceMemory, getWorkspaceMemoryIndex, readWorkspaceMemories, resolveWorkspaceMemoryLocation, searchWorkspaceMemories, upsertWorkspaceMemory } from './workspace-memory'
+import { getActiveWorkspaceRules } from './workspace-rules'
 import type { TeamEvolutionService } from './team-evolution'
 import type { InnerCouncilService } from './inner-council'
 import { isOfficeTask } from './agent-sessions'
@@ -181,6 +183,8 @@ export class TaskRunner {
   private readonly activeMeetingTurns = new Map<string, boolean>()
   /** 缓存任务解析后的主工作区等价键（用于工作区专属分身过滤与战绩归档） */
   private readonly taskWorkspaceKeys = new Map<string, string>()
+  /** 缓存任务生效中的用户开发规则（全局 + 工作区，启动/续聊时加载，供 Host Framing 与 MCP 上下文读取） */
+  private readonly taskWorkspaceRules = new Map<string, EffectiveWorkspaceRule[]>()
   private readonly onTaskChanged?: (task: Task) => void
   constructor(
     store: TaskStore,
@@ -893,6 +897,24 @@ export class TaskRunner {
     return backend.systemPromptMode ?? 'fallback'
   }
 
+  /** 解析当前任务的共享工作区键与用户开发规则（仅在挂载 sharedDir 时执行，无挂载时调用方零 await 让出） */
+  private async refreshTaskWorkspaceContext(taskId: string, workdir: string): Promise<void> {
+    if (!this.getSharedDir) return
+    const sharedDir = this.getSharedDir()
+    if (!sharedDir) return
+    const trimmed = workdir.trim()
+    if (trimmed) {
+      try {
+        const loc = await resolveWorkspaceMemoryLocation(sharedDir, trimmed)
+        if (loc?.workspaceKey) this.taskWorkspaceKeys.set(taskId, loc.workspaceKey)
+      } catch {}
+    }
+    try {
+      const rules = await getActiveWorkspaceRules(sharedDir, trimmed)
+      this.taskWorkspaceRules.set(taskId, rules)
+    } catch {}
+  }
+
   /** 计算任务的 AgentDeck 平台认知上下文（角色、工作区契约、可派名单、咨询对象与协议通道） */
   private resolveHostContext(task: Task, backend: AgentBackend) {
     const team = this.getTeam?.() ?? []
@@ -946,7 +968,8 @@ export class TaskRunner {
     const maxTotalRounds = this.opts().delegateMaxTotalRounds ?? MAX_TOTAL_ROUNDS
     const maxDepth = this.opts().delegateMaxDepth ?? MAX_DEPTH
     const canConveneCouncil = !!this.innerCouncil && (roleKind === 'leader' || roleKind === 'solo') && task.backend !== 'dsh' && (this.opts().maxCouncilsPerTask ?? DEFAULT_MAX_COUNCILS_PER_TASK) > 0
-    return { me, framingAgent, team, isCouncil, office, isWorker, isInvestigation, isLeader, roleKind, workspaceKind, workspaceKey, consultEnabled, canConveneCouncil, transport, sysMode, subs, peers, canHandoff, maxRounds, maxTotalRounds, maxDepth }
+    const activeRules = (this.taskWorkspaceRules.get(task.id) ?? []).filter((r) => ruleMatchesRole(r.target, roleKind))
+    return { me, framingAgent, team, isCouncil, office, isWorker, isInvestigation, isLeader, roleKind, workspaceKind, workspaceKey, consultEnabled, canConveneCouncil, activeRules, transport, sysMode, subs, peers, canHandoff, maxRounds, maxTotalRounds, maxDepth }
   }
 
   private buildNativeSystemPrompt(task: Task, backend: AgentBackend): string | undefined {
@@ -965,6 +988,7 @@ export class TaskRunner {
       hasWorkspaceMemory: !!this.getSharedDir && !!task.workdir.trim(),
       hasTeamEvolution: !!this.teamEvolution,
       hasInnerCouncil: ctx.canConveneCouncil,
+      userRules: ctx.activeRules,
       includePersona: true
     })
   }
@@ -1002,6 +1026,7 @@ export class TaskRunner {
           hasWorkspaceMemory: !!this.getSharedDir && !!live.task.workdir.trim(),
           hasTeamEvolution: !!this.teamEvolution,
           hasInnerCouncil: live.host.canConveneCouncil,
+          userRules: live.host.activeRules,
           includePersona: true
         })
       },
@@ -1063,6 +1088,14 @@ export class TaskRunner {
           hasInvestigateTool: !!this.onInvestigate && !host.isCouncil && host.subs.length > 0,
           canHandoff: host.canHandoff,
           canConveneCouncil: host.canConveneCouncil,
+          ...(host.activeRules.length ? {
+            userRules: host.activeRules.map((r) => ({
+              id: r.id,
+              scope: r.scope,
+              title: r.title,
+              content: r.content
+            }))
+          } : {}),
           ...((host.roleKind === 'leader' || host.roleKind === 'solo') && this.innerCouncil ? {
             innerCouncilBudget: {
               used: councilUsed,
@@ -1794,6 +1827,7 @@ export class TaskRunner {
     const state: IsolatedState = {}
     const ports: ExecutionPorts<IsolatedState> = {
       start: async () => {
+        if (this.getSharedDir) await this.refreshTaskWorkspaceContext(taskId, task.workdir)
         const systemPrompt = this.buildNativeSystemPrompt(task, backend)
         // 非 MCP 后端绝不引入额外 microtask yield，保持 claimRun → backend.start 同 tick 同步启动时序
         const mcpEndpoint = this.resolveDelegationTransport(backend) === 'mcp'
@@ -2032,11 +2066,8 @@ export class TaskRunner {
     // - delegationTransport='mcp'（claude/codex/zcode）：MCP initialize.instructions 携带 Host Framing，
     //   首条消息改用瘦身版 MCP 约定（无 XML 语法墙），且不武装正文 XML 嗅探；
     // - 其余后端走 Prompt 兜底，Host Framing 前置在【任务】之前以兼容既有解析契约。
-    if (this.getSharedDir && task.workdir.trim()) {
-      try {
-        const loc = await resolveWorkspaceMemoryLocation(this.getSharedDir(), task.workdir)
-        if (loc?.workspaceKey) this.taskWorkspaceKeys.set(taskId, loc.workspaceKey)
-      } catch {}
+    if (this.getSharedDir) {
+      await this.refreshTaskWorkspaceContext(taskId, task.workdir)
     }
     const hostCtx = this.resolveHostContext(task, backend)
     const { me, team, office, isLeader } = hostCtx
@@ -2058,6 +2089,7 @@ export class TaskRunner {
         hasWorkspaceMemory: !!this.getSharedDir && !!task.workdir.trim(),
         hasTeamEvolution: !!this.teamEvolution,
         hasInnerCouncil: hostCtx.canConveneCouncil,
+        userRules: hostCtx.activeRules,
         includePersona: false
       })
       prompt = hostCtx.framingAgent
@@ -2541,6 +2573,7 @@ export class TaskRunner {
         resolvedFollowUpThinking = resolveStaticThinking(this.store.get(taskId) ?? task, me)
       }
       // 1) 内存会话健在：直接续聊
+      if (this.getSharedDir) await this.refreshTaskWorkspaceContext(taskId, task.workdir)
       let liveSession = this.kernel.sessionOf(taskId)
       // M2 会话绑定工作目录：内存会话跑在安装时的 cwd 上。集成后续链换基线
       // （task.workdir 指向集成分支的托管 worktree）后，直续会把追问跑回旧目录、
@@ -2867,6 +2900,7 @@ export class TaskRunner {
     this.runRoundCounters.clear()
     this.activeMeetingTurns.clear()
     this.taskWorkspaceKeys.clear()
+    this.taskWorkspaceRules.clear()
     await this.mcpServer.close()
     await this.executor.shutdown()
   }

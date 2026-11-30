@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { bridge, useIssues, useSettings, useTasks, waitForTaskListed } from './api'
+import type { UpdateStateSnapshot } from '../../shared/contracts'
 import { TASK_STATUS_LABELS, isParkedQueued, PARKED_QUEUED_LABEL } from './labels'
 import { TaskDetail } from './components/TaskDetail'
 import { SettingsView } from './components/SettingsView'
@@ -11,8 +12,8 @@ import { AutomationView } from './components/AutomationView'
 import { ExtensionsView } from './components/ExtensionsView'
 import { IssuesView } from './components/IssuesView'
 import { AgentsView } from './components/AgentsView'
-import { WorkspaceSwitcher } from './components/WorkspaceSwitcher'
-import { ListTodo, Kanban, Gauge, Settings, Search, Plus, Command, AlarmClock, Layers, Users } from 'lucide-react'
+import { WorkspacesView } from './components/WorkspacesView'
+import { ListTodo, Kanban, Gauge, Settings, Search, Plus, Command, AlarmClock, Layers, Users, FolderKanban } from 'lucide-react'
 import { ToastHost } from './ui/Toasts'
 import { ConfirmHost } from './ui/Confirm'
 import { TriageBar } from './ui/TriageBar'
@@ -23,7 +24,7 @@ import { useInteractionSelector } from './hooks/useInteraction'
 import { PetStage } from './pet/PetStage'
 import { PetSettingsPage } from './pet/PetSettingsPage'
 import type { Task } from '../../shared/types'
-import { extendRecentWorkspaces, pushRecentWorkspace } from '../../shared/path-key'
+import { extendRecentWorkspaces, pushRecentWorkspace, sharedPathKey } from '../../shared/path-key'
 import { publicTasksOf } from '../../shared/task-visibility'
 import { dismissSplash } from './splash'
 import { useMeetings } from './hooks/useMeetings'
@@ -64,6 +65,8 @@ export function App() {
   const catalog = useMemo(() => meetingNavigationCatalog(navigationTasks.filter((task) => !meetings.some((meeting) => task.id === meetingRootId(meeting.id))), meetings, issues), [navigationTasks, meetings, issues])
   const paletteOpen = useInteractionSelector((state) => state.paletteOpen)
   const settingsSection = useInteractionSelector((state) => state.settingsSection)
+  const workspacesTab = useInteractionSelector((state) => state.workspacesTab)
+  const [contextTick, setContextTick] = useState(0)
   const [workspaceDir, setWorkspaceDir] = useState(() => localStorage.getItem('agentdeck:workspace-dir') ?? '')
   const [recentWorkspaces, setRecentWorkspaces] = useState<string[]>(() => {
     // 持久化列表读入即按路径键去重：历史版本可能存过同一目录的别名写法（大小写差异），
@@ -151,6 +154,17 @@ export function App() {
     })
   }
   const pickWorkspace = async () => { const dir = await bridge.pickDir(); if (dir) chooseWorkspace(dir) }
+  const removeRecentWorkspace = (target: string) => {
+    const targetKey = sharedPathKey(target)
+    const nextList = recentWorkspaces.filter((item) => sharedPathKey(item) !== targetKey)
+    setRecentWorkspaces(nextList)
+    localStorage.setItem('agentdeck:recent-workspaces', JSON.stringify(nextList))
+    if (workspaceDir && sharedPathKey(workspaceDir) === targetKey) {
+      const fallback = nextList[0] ?? ''
+      setWorkspaceDir(fallback)
+      localStorage.setItem('agentdeck:workspace-dir', fallback)
+    }
+  }
   // 任务里出现过的工作目录自动进最近列表（新装/清缓存后不用手动重选）；别名写法不重复并入
   useEffect(() => {
     const dirs = tasks.map((task) => task.workdir.trim()).filter(Boolean)
@@ -164,6 +178,27 @@ export function App() {
   }, [tasks])
   useEffect(() => bridge.tasks.onDeleted((id) => ui.closeTab(id)), [])
   useEffect(() => bridge.tasks.onFocusTask((id) => ui.openTask(id)), [])
+  const postUpdateToastKey = useRef<string | null>(null)
+  useEffect(() => {
+    let mounted = true
+    const notify = (snapshot: UpdateStateSnapshot | null | undefined) => {
+      if (!mounted || !snapshot?.justAppliedVersion || !snapshot.postUpdateStatus || snapshot.postUpdateStatus === 'checking') return
+      const key = `${snapshot.justAppliedVersion}:${snapshot.postUpdateStatus}`
+      if (postUpdateToastKey.current === key) return
+      postUpdateToastKey.current = key
+      const ver = snapshot.activeRendererVersion ?? snapshot.currentVersion
+      if (snapshot.postUpdateStatus === 'complete') {
+        ui.toast.success(`已更新到 v${ver}，所有更新已全部完成`)
+      } else if (snapshot.postUpdateStatus === 'has-more') {
+        ui.toast.info(`已更新到 v${ver}，检测到还有新版本可更新，请前往「设置 → 更新」`)
+      } else {
+        ui.toast.info(`已更新到 v${ver}（未能连接更新源复核是否还有后续更新）`)
+      }
+    }
+    bridge.updates?.getState?.().then(notify).catch(() => {})
+    const off = bridge.updates?.onState?.(notify)
+    return () => { mounted = false; off?.() }
+  }, [])
   // 全局快捷键：解析与执行都在交互中心（输入法组合中/可编辑元素/浮层打开时让路）
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
@@ -188,7 +223,7 @@ export function App() {
   const openSettings = (section?: string) => { ui.openSettings(section) }
 
   const commands: PaletteCommand[] = useMemo(() => [
-    ...[['Issue', navIssues], ['看板', () => nav('board')], ['Agent 管理', () => nav('agents')], ['自动化', () => nav('automation')], ['扩展', () => nav('skills')], ['用量', () => nav('usage')], ['设置', () => openSettings('general')], ['设置 · 运行时', () => openSettings('runtime')]].map(([label, run]) => ({ id: String(label), group: '跳转', label: String(label), run: run as () => void })),
+    ...[['Issue', navIssues], ['看板', () => nav('board')], ['工作区', () => ui.openWorkspaces()], ['Agent 管理', () => nav('agents')], ['自动化', () => nav('automation')], ['扩展', () => nav('skills')], ['用量', () => nav('usage')], ['设置', () => openSettings('general')], ['设置 · 运行时', () => openSettings('runtime')]].map(([label, run]) => ({ id: String(label), group: '跳转', label: String(label), run: run as () => void })),
     { id: 'new', group: '操作', label: '新建任务', hint: 'Ctrl+N', run: goWorkspace },
     { id: 'theme', group: '操作', label: '切换深浅主题', run: () => void update({ theme: (settings?.theme ?? 'light') === 'dark' ? 'light' : 'dark' }) },
     ...publicTasksOf(navigationEntries).map((task) => {
@@ -227,12 +262,12 @@ export function App() {
     <ToastHost /><ConfirmHost /><TriageBar /><Palette open={paletteOpen} onClose={() => ui.palette.close()} commands={commands} />
     <aside className="sidebar">
       <div className="brand" aria-label="AgentDeck"><span className="brand-mark">A</span><span className="brand-name">AgentDeck</span><span className="brand-status" aria-hidden="true" title="本地工作区已连接" /></div>
-      <WorkspaceSwitcher dir={workspaceDir} recent={recentWorkspaces} onChoose={chooseWorkspace} onPick={pickWorkspace} />
       <button className="new-task-btn" type="button" onClick={goWorkspace} title="新建任务（Ctrl+N）"><Plus size={15} /> 新建任务 <kbd>Ctrl+N</kbd></button>
       {/* title 兼作图标轨（≤560px）下的悬浮说明：窄侧栏里 .nav-label 视觉隐藏但仍在可访问树中 */}
       <nav className="nav" aria-label="主导航">
         <button className={view === 'issues' || view === 'detail' ? 'active' : ''} aria-current={view === 'issues' || view === 'detail' ? 'page' : undefined} onClick={navIssues} title="新建及已打开的 Issue"><ListTodo /><span className="nav-label">Issue</span></button>
         <button className={view === 'board' ? 'active' : ''} aria-current={view === 'board' ? 'page' : undefined} onClick={() => nav('board')} title="看板"><Kanban /><span className="nav-label">看板</span></button>
+        <button className={view === 'workspaces' ? 'active' : ''} aria-current={view === 'workspaces' ? 'page' : undefined} onClick={() => ui.openWorkspaces()} title="工作区、开发规则与避坑记忆"><FolderKanban /><span className="nav-label">工作区</span></button>
         <button className={view === 'agents' ? 'active' : ''} aria-current={view === 'agents' ? 'page' : undefined} onClick={() => nav('agents')} title="Agent 管理"><Users /><span className="nav-label">Agent</span></button>
         <button className={view === 'automation' ? 'active' : ''} aria-current={view === 'automation' ? 'page' : undefined} onClick={() => nav('automation')} title="自动化"><AlarmClock /><span className="nav-label">自动化</span></button>
         <button className={view === 'skills' ? 'active' : ''} aria-current={view === 'skills' ? 'page' : undefined} onClick={() => nav('skills')} title="扩展"><Layers /><span className="nav-label">扩展</span></button>
@@ -243,7 +278,7 @@ export function App() {
     </aside>
     <main className="main">
       {meetingsError && <div className="data-state-banner" role="status"><span>会议目录读取失败，普通任务仍可使用：{meetingsError}</span><button type="button" className="btn" data-meetings-retry onClick={() => void refreshMeetings()}>重试会议目录</button></div>}
-      {view === 'agents' ? <AgentsView /> : view === 'automation' ? <AutomationView /> : view === 'skills' ? <ExtensionsView /> : view === 'settings' ? <SettingsView section={settingsSection} onSection={(section) => ui.openSettings(section)} /> : view === 'usage' ? <UsageView /> : view === 'board' ? <div className="tasks-column"><PageHeader title="看板" icon={<Kanban size={16} />} actions={<button className="command-trigger" type="button" onClick={() => ui.palette.open()} title="搜索任务（Ctrl+K）" aria-label="搜索任务" aria-keyshortcuts="Control+K Meta+K"><Search size={14} /> 搜索任务 <kbd><Command size={10} /> K</kbd></button>} /><BoardView tasks={tasks} onOpen={openTask} /></div> : view === 'detail' && (selected || selectedMeeting || activeId?.startsWith('meeting:')) ? <div className="tasks-column detail-page"><Chrome title={selected?.title ?? selectedMeeting?.topic ?? '会议'} onBack={() => ui.navigate('issues')} />{rootTabs.length > 0 && <TabBar tabs={rootTabs} tasks={navigationTasks} activeId={activeId} onSelect={openTask} onClose={(id) => ui.closeTab(id)} />}{detailContent}</div> : <IssuesView tasks={navigationEntries} tabs={tabs} onOpen={openTask} onClose={(id) => ui.closeTab(id)} onBrowseAll={() => ui.navigate('board')}><WorkspaceView onCreated={(task) => openCreatedTask(task.id)} workspaceDir={workspaceDir} onPickWorkspace={pickWorkspace} /></IssuesView>}
+      {view === 'workspaces' ? <WorkspacesView dir={workspaceDir} recent={recentWorkspaces} tab={workspacesTab} onTab={(tab) => ui.openWorkspaces(tab)} onChoose={chooseWorkspace} onPick={pickWorkspace} onRemoveRecent={removeRecentWorkspace} onChanged={() => setContextTick((t) => t + 1)} /> : view === 'agents' ? <AgentsView /> : view === 'automation' ? <AutomationView /> : view === 'skills' ? <ExtensionsView /> : view === 'settings' ? <SettingsView section={settingsSection} onSection={(section) => ui.openSettings(section)} /> : view === 'usage' ? <UsageView /> : view === 'board' ? <div className="tasks-column"><PageHeader title="看板" icon={<Kanban size={16} />} actions={<button className="command-trigger" type="button" onClick={() => ui.palette.open()} title="搜索任务（Ctrl+K）" aria-label="搜索任务" aria-keyshortcuts="Control+K Meta+K"><Search size={14} /> 搜索任务 <kbd><Command size={10} /> K</kbd></button>} /><BoardView tasks={tasks} onOpen={openTask} /></div> : view === 'detail' && (selected || selectedMeeting || activeId?.startsWith('meeting:')) ? <div className="tasks-column detail-page"><Chrome title={selected?.title ?? selectedMeeting?.topic ?? '会议'} onBack={() => ui.navigate('issues')} />{rootTabs.length > 0 && <TabBar tabs={rootTabs} tasks={navigationTasks} activeId={activeId} onSelect={openTask} onClose={(id) => ui.closeTab(id)} />}{detailContent}</div> : <IssuesView tasks={navigationEntries} tabs={tabs} onOpen={openTask} onClose={(id) => ui.closeTab(id)} onBrowseAll={() => ui.navigate('board')}><WorkspaceView onCreated={(task) => openCreatedTask(task.id)} workspaceDir={workspaceDir} recentWorkspaces={recentWorkspaces} contextTick={contextTick} onPickWorkspace={pickWorkspace} onChooseWorkspace={chooseWorkspace} onOpenWorkspaces={(tab) => ui.openWorkspaces(tab)} /></IssuesView>}
     </main>
   </div>
 }

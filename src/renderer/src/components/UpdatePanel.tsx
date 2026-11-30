@@ -124,7 +124,11 @@ export function UpdatePanel() {
   // 当前快照对应的地址：本次会话查过就用查过的地址，否则视为与已落盘地址一致
   const snapshotFeed = checkedFeed ?? savedFeed
   const conclusionCurrent = snapshotFeed === feedDraft.trim()
-  const canApply = !failure && !checkError && (available.length > 0 ? conclusionCurrent : state?.phase === 'staged' && state?.channel === 'shell')
+  const canApply = !failure && !checkError && (
+    available.length > 0
+      ? conclusionCurrent
+      : state?.phase === 'staged' && (state?.channel === 'shell' || state?.channel === 'payload')
+  )
   const staleConclusion = checkedFeed !== null && !conclusionCurrent
 
   /** 所有更新操作的共同闸门：ref 与 state 同置，连点只放行第一次 */
@@ -182,6 +186,23 @@ export function UpdatePanel() {
     })
   }
 
+  const applyNow = async () => {
+    await guard(async () => {
+      const r = await bridge.updates.applyAll()
+      if (!r.ok) {
+        ui.toast.error(r.error ?? '操作失败')
+        return
+      }
+      const next = await bridge.updates.getState().catch(() => null)
+      if (next) setState(next)
+      if (next?.phase === 'staged') {
+        ui.toast.info(`新版本${next.stagedVersion ? ` v${next.stagedVersion}` : ''}已下载就绪，当前有任务在运行，空闲后可立即应用`)
+      } else if (!(next?.justAppliedVersion && next.postUpdateStatus === 'complete')) {
+        ui.toast.success('更新已触发，应用即将重启完成生效')
+      }
+    })
+  }
+
   const checkNow = async () => {
     await guard(async () => {
       // 检查必须用点击那一刻的地址：先落盘，保存失败就不发起检查
@@ -229,7 +250,10 @@ export function UpdatePanel() {
         </div>
         <div className="field">
           <span>当前版本</span>
-          <span className="mono">{state ? state.currentVersion : '…'}</span>
+          <span className="mono">
+            {state ? state.currentVersion : '…'}
+            {state?.shellVersion && state.shellVersion !== state.currentVersion ? `（壳 v${state.shellVersion}）` : ''}
+          </span>
         </div>
         <div className="field">
           <span>L2 渲染层版本（诊断）</span>
@@ -269,8 +293,22 @@ export function UpdatePanel() {
         {checkedFeed !== null && conclusionCurrent && available.length === 0 && state?.phase === 'idle' && !failure && !checkError && (
           <p className="hint" data-update-none>本次检查未发现可应用的更新；单个通道的检查失败会被跳过且不在此上报，所以这不等于已确认最新。</p>
         )}
+        {state?.justAppliedVersion && !failure && !checkError && (
+          <p className={state.postUpdateStatus === 'complete' ? 'hint probe-ok' : 'hint'} data-update-just-applied>
+            {state.postUpdateStatus === 'checking'
+              ? `已重启进入 v${state.activeRendererVersion ?? state.currentVersion}，正在复核是否还有待更新项…`
+              : state.postUpdateStatus === 'complete'
+                ? `已更新到 v${state.activeRendererVersion ?? state.currentVersion}，当前全部更新均已完成。`
+                : state.postUpdateStatus === 'has-more'
+                  ? `已更新到 v${state.activeRendererVersion ?? state.currentVersion}，检测到仍有新版本可更新。`
+                  : `已更新到 v${state.activeRendererVersion ?? state.currentVersion}（暂未能连接更新源复核）。`}
+          </p>
+        )}
+        {state?.channel === 'payload' && state?.phase === 'staged' && state.stagedVersion && (
+          <p className="hint" data-update-payload-staged>新版本 v{state.stagedVersion} 已下载并校验就绪，因当前有任务正在执行暂未重启；任务结束后点「开始更新」立即应用，或空闲退出时自动生效。</p>
+        )}
         {state?.channel === 'shell' && state?.phase === 'staged' && state.stagedVersion && (
-          <p className="hint">壳更新 v{state.stagedVersion} 已下载并校验就绪。点击下方按钮确认替换应用本体并重启（任务运行中不可执行）。</p>
+          <p className="hint">应用更新 v{state.stagedVersion} 已下载并校验就绪，因当前有任务正在执行未自动重启；任务结束后点下方按钮即可完成替换并重启。</p>
         )}
         <div className="row">
           <button className="btn" disabled={disableOps} onClick={() => void checkNow()}>
@@ -285,7 +323,7 @@ export function UpdatePanel() {
               className="btn"
               disabled={disableOps || !canApply}
               title={canApply ? undefined : staleConclusion ? '地址已改动：重新检查更新后此按钮才可用。' : '先点「检查更新」，确认有可应用的更新后此按钮才可用。'}
-              onClick={() => void run(() => bridge.updates.applyAll(), '已开始更新')}
+              onClick={() => void applyNow()}
             >
               <Download size={14} /> 开始更新
             </button>
@@ -294,7 +332,7 @@ export function UpdatePanel() {
             <RotateCcw size={14} /> 回退上一版
           </button>
         </div>
-        <p className="hint">「开始更新」自动编排：界面改动即时生效；功能逻辑应用后按空闲自动重启（有任务在跑则退出时应用）；应用本体更新需再点一次确认。</p>
+        <p className="hint">「开始更新」一键完成全部待更新项：仅界面改动即时生效；涉及主程序或应用本体更新时，空闲态一次点击直接完成替换并重启（有任务在跑时先下载暂存，空闲后再确认重启）。</p>
       </section>
 
       <section className="settings-card">

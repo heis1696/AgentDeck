@@ -904,10 +904,12 @@ const initMain = async (): Promise<void> => {
   })
   app.once('before-quit', stopRetention)
 
-  // 热更：启动静默检查（延迟 10s）+ 6h 定时（§1.2）；relaunch 回带参数 → 推"已更新"状态（§7.2 步 11）
-  hotUpdater.startPeriodicCheck(10_000, 6 * 60 * 60 * 1000)
+  // 热更：relaunch 回带参数 → 记录刚应用版本并在 1.5s 内提前复核（常态 10s + 6h 定时），
+  // 让用户第一时间看到「已全部更新完成」的明确结论（§1.2 / §7.2 步 11）
   const appliedIndex = process.argv.indexOf('--agentdeck-hot-applied')
-  if (appliedIndex >= 0 && process.argv[appliedIndex + 1]) hotUpdater.notifyApplied(process.argv[appliedIndex + 1])
+  const appliedVersion = appliedIndex >= 0 ? process.argv[appliedIndex + 1] : undefined
+  if (appliedVersion) hotUpdater.notifyApplied(appliedVersion)
+  hotUpdater.startPeriodicCheck(appliedVersion ? 1_500 : 10_000, 6 * 60 * 60 * 1000)
   // 壳替换残留清扫（§5.4）：后台延迟执行，被占用的 .old-<ts> 留待下次启动
   if (app.isPackaged) {
     const appDir = path.dirname(process.execPath)

@@ -160,6 +160,7 @@ export interface McpRunBinding {
     innerCouncilBudget?: { used: number; limit: number; remaining: number }
     availableBackends?: string[]
     availableAgentRuntimes?: Array<{ name: string; backend: string; model?: string; role?: string }>
+    userRules?: Array<{ id: string; scope: 'global' | 'workspace'; title: string; content: string }>
   }
   /** 异步派发子任务：内部复用 ChildSpawner，同步返回接单或具名拒因 */
   dispatchWorker(call: DelegateCall): Promise<
@@ -685,6 +686,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
             fullChars: r.fullText.length
           })),
           canHandoff: snap.canHandoff,
+          ...(snap.userRules?.length ? { userRules: snap.userRules } : {}),
           ...((snap.roleKind === 'leader' || snap.roleKind === 'solo') && entry.binding.innerCouncil ? {
             innerCouncil: {
               enabled: !!snap.canConveneCouncil,

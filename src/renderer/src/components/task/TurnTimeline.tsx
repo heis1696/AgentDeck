@@ -55,9 +55,22 @@ function ToolChips({ work }: { work: TaskEvent[] }) {
     if (data?.phase === 'result') { if (typeof data.durationMs === 'number') elapsed += data.durationMs; continue }
     counts[classifyTool(event.text || '')]++
   }
-  const parts = Object.entries(counts).filter(([, count]) => count).map(([kind, count]) => `${kind === 'reads' ? '读取' : kind === 'commands' ? '命令' : kind === 'edits' ? '编辑' : '其他'} ${count}`)
-  const summary = parts.length ? parts.join(' · ') : ''
-  return <span className="tool-chips">{summary}{elapsed > 0 && <>{summary ? ' · ' : ''}{fmtDuration(elapsed)}</>}</span>
+  const parts = Object.entries(counts)
+    .filter(([, count]) => count > 0)
+    .map(([kind, count]) => ({
+      key: kind,
+      label: `${kind === 'reads' ? '读取' : kind === 'commands' ? '命令' : kind === 'edits' ? '编辑' : '调用'} ${count}`
+    }))
+  const durationLabel = elapsed > 0
+    ? (elapsed < 1000 ? `${Math.max(1, Math.round(elapsed))}ms` : fmtDuration(elapsed))
+    : ''
+  if (!parts.length && !durationLabel) return null
+  return (
+    <span className="tool-chips">
+      {parts.map((part) => <span key={part.key} className={`tool-chip is-${part.key}`}>{part.label}</span>)}
+      {durationLabel && <span className="tool-chip is-time">{durationLabel}</span>}
+    </span>
+  )
 }
 
 function UsageBadge({ usage }: { usage: Record<string, unknown> }) {
@@ -149,7 +162,7 @@ function BubbleTools({ text, label }: { text: string; label: string }) {
   return <div className="bubble-tools">
     <button
       type="button"
-      className="bubble-tool"
+      className={`bubble-tool${copied ? ' is-copied' : ''}`}
       title={`复制${label}`}
       aria-label={`复制${label}`}
       onClick={() => {
@@ -161,7 +174,8 @@ function BubbleTools({ text, label }: { text: string; label: string }) {
         }).catch(() => ui.toast.error('复制失败'))
       }}
     >
-      <Copy size={12} aria-hidden="true" />{copied && <span className="bubble-tool-flag">已复制</span>}
+      {copied ? <Check size={12} className="bubble-tool-flag" aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
+      {copied && <span className="bubble-tool-flag">已复制</span>}
     </button>
   </div>
 }
@@ -278,15 +292,35 @@ function TurnMinimap({ turns, activeNav, onNavigate }: { turns: Turn[]; activeNa
 
 function LogLine({ event }: { event: TaskEvent }) {
   const time = new Date(event.ts).toISOString().slice(11, 19)
-  if (event.kind === 'status') return <div className="log-line status"><span className="ts">{time}</span> {event.text}</div>
+  if (event.kind === 'status') return <div className="log-line status"><span className="ts">{time}</span><span className="log-status-dot" aria-hidden="true" /><span className="log-text">{event.text}</span></div>
   if (event.kind === 'tool') {
     const data = (event.data ?? {}) as { phase?: string; args?: string; ok?: boolean; durationMs?: number; preview?: string; edit?: DockEditMetadata }
-    if (data.phase === 'started') return <div className="log-line tool" title={data.args}><span className="ts">{time}</span> <Terminal size={11} className="log-ico" aria-hidden="true" /> <b>{event.text}</b> <span className="mono dim">{data.args}</span></div>
-    if (data.phase === 'result') return <div className="log-line tool-result" title={data.preview}><span className="ts">{time}</span> {data.ok === false ? <X size={11} className="log-ico err" aria-hidden="true" /> : <Check size={11} className="log-ico ok" aria-hidden="true" />} <b>{event.text}</b><span className="dim">{data.durationMs != null ? ` (${Math.round(data.durationMs)}ms)` : ''}</span>{data.preview ? <span className="mono dim preview"> {firstLine(data.preview)}</span> : null}{data.edit && <EditBadge edit={data.edit} seq={event.seq} />}</div>
-    return <div className="log-line tool"><span className="ts">{time}</span> <Terminal size={11} className="log-ico" aria-hidden="true" /> <b>{event.text}</b></div>
+    if (data.phase === 'started') {
+      return (
+        <div className="log-line tool" title={data.args}>
+          <span className="ts">{time}</span>
+          <Terminal size={11} className="log-ico is-start" aria-hidden="true" />
+          <b className="log-name">{event.text}</b>
+          {data.args ? <span className="mono dim log-arg">{firstLine(data.args)}</span> : null}
+        </div>
+      )
+    }
+    if (data.phase === 'result') {
+      return (
+        <div className={`log-line tool-result${data.ok === false ? ' is-fail' : ''}`} title={data.preview}>
+          <span className="ts">{time}</span>
+          {data.ok === false ? <X size={11} className="log-ico err" aria-hidden="true" /> : <Check size={11} className="log-ico ok" aria-hidden="true" />}
+          <b className="log-name">{event.text}</b>
+          {data.durationMs != null && <span className="log-dur">{Math.round(data.durationMs)}ms</span>}
+          {data.preview ? <span className="mono dim preview">{firstLine(data.preview)}</span> : null}
+          {data.edit && <EditBadge edit={data.edit} seq={event.seq} />}
+        </div>
+      )
+    }
+    return <div className="log-line tool"><span className="ts">{time}</span><Terminal size={11} className="log-ico is-start" aria-hidden="true" /><b className="log-name">{event.text}</b></div>
   }
-  if (event.kind === 'error') return <div className="log-line error"><span className="ts">{time}</span> <AlertCircle size={11} className="log-ico err" aria-hidden="true" /> {event.text}</div>
-  if (event.kind === 'raw' && event.text) return <div className="log-line raw"><span className="ts">{time}</span> · {event.text}</div>
+  if (event.kind === 'error') return <div className="log-line error"><span className="ts">{time}</span><AlertCircle size={11} className="log-ico err" aria-hidden="true" /><span className="log-text">{event.text}</span></div>
+  if (event.kind === 'raw' && event.text) return <div className="log-line raw"><span className="ts">{time}</span><span className="log-text">· {event.text}</span></div>
   return null
 }
 
@@ -301,11 +335,14 @@ function WorkLog({ work, autoOpen }: { work: TaskEvent[]; autoOpen: boolean }) {
   const omitted = capped ? total - WORKLOG_HEAD - WORKLOG_TAIL : 0
   const head = capped ? work.slice(0, WORKLOG_HEAD) : []
   const tail = capped ? work.slice(total - WORKLOG_TAIL) : work
+  const startedTools = work.filter((event) => event.kind === 'tool' && (event.data as { phase?: string } | undefined)?.phase !== 'result').length
+  const toolCallCount = startedTools || work.filter((event) => event.kind === 'tool').length
   return <details className="worklog" open={autoOpen ? true : undefined}>
     <summary>
       <ChevronRight size={13} className="worklog-caret" aria-hidden="true" />
-      <Wrench size={12} className="worklog-ico" aria-hidden="true" />
-      <span className="worklog-title">工作过程（{work.filter((event) => event.kind === 'tool').length} 次工具调用）</span>
+      <span className="worklog-ico-wrap" aria-hidden="true"><Wrench size={11} className="worklog-ico" /></span>
+      <span className="worklog-title">工作过程</span>
+      {toolCallCount > 0 && <span className="worklog-count">{toolCallCount} 次工具调用</span>}
       <ToolChips work={work} />
     </summary>
     <div className="worklog-body">
@@ -448,7 +485,9 @@ export function TurnTimeline({ task, turns, activeNav, following, onFollowLatest
         {/* 页内搜索：吸顶不随内容滚动；命中按回合计数，↑↓/Enter 循环跳转（数据层匹配，含未渲染回合） */}
         <div className="chat-search">
           {searchOpen && <div className="chat-search-bar" role="search">
+            <Search size={12} className="chat-search-icon" aria-hidden="true" />
             <input
+              autoFocus
               value={searchQuery}
               placeholder="在执行记录中查找…"
               aria-label="在执行记录中查找"
@@ -470,6 +509,8 @@ export function TurnTimeline({ task, turns, activeNav, following, onFollowLatest
           const index = firstVisible + offset
           const streaming = index === turns.length - 1 && active
           const pending = !snapshotOnly && index === turns.length - 1 && task.status === 'queued'
+          const isSearchHit = searchMatches.includes(index)
+          const isSearchCurrent = searchPos >= 0 && searchMatches[searchPos] === index
           const lastItem = turn.items[turn.items.length - 1]
           const endsWithOpenText = lastItem?.type === 'text' && !lastItem.closed
           const finalIndex = turn.items.findIndex((item) => item.type === 'final')
@@ -482,13 +523,14 @@ export function TurnTimeline({ task, turns, activeNav, following, onFollowLatest
           })
           // key 带任务身份：切任务时回合子树整体重挂，worklog「显示全部」等本地状态
           // 不跨任务继承（否则 A 展开的第 70 回合会把 B 的第 70 回合也顶成全量渲染）
-          return <div className="turn" id={`turn-${index}`} data-turn-idx={index} key={`${task.id}:${index}`}>
+          return <div className={`turn${isSearchHit ? ' is-search-hit' : ''}${isSearchCurrent ? ' is-search-current' : ''}`} id={`turn-${index}`} data-turn-idx={index} key={`${task.id}:${index}`}>
             <div className="turn-head">
               <span className="turn-index">{snapshotOnly && contextLabel ? contextLabel : `#${index + 1}`}</span>
               {startedAt > 0 && <time className="turn-time" title={fmtTime(startedAt)}>{fmtTime(startedAt)}</time>}
               <span className={`turn-state${turn.done ? ' is-done' : streaming || pending ? ' is-live' : ''}`}>
                 {turn.done ? '已完成' : streaming ? '回复中' : pending ? (task.parked ? PARKED_QUEUED_LABEL : '排队中') : '—'}
               </span>
+              <span className="turn-rule" aria-hidden="true" />
               {!snapshotOnly && index > 0 && <button className="turn-rewind-inline" type="button" title="回退到这里（删除本回合及其之后的记录）" onClick={() => onRewind(index)}><Undo2 size={12} aria-hidden="true" /> 回退</button>}
             </div>
             {turn.userText != null && <div className="bubble user"><pre>{turn.userText}</pre><BubbleTools text={turn.userText} label="提问" /></div>}

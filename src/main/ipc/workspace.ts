@@ -11,7 +11,27 @@ import {
   setWorkspaceMemoryPinned,
   upsertWorkspaceMemory
 } from '../workspace-memory'
-import type { IpcResult, WorkspaceEntriesResult, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput } from '../../shared/contracts'
+import {
+  deleteWorkspaceRule,
+  ensureWorkspaceRulesDir,
+  listWorkspaceRules,
+  setGlobalRuleMuted,
+  setWorkspaceRuleEnabled,
+  upsertWorkspaceRule
+} from '../workspace-rules'
+import type {
+  IpcResult,
+  RuleScope,
+  WorkspaceEntriesResult,
+  WorkspaceFileRead,
+  WorkspaceGitSummary,
+  WorkspaceMemoryListResult,
+  WorkspaceMemoryMutationResult,
+  WorkspaceMemoryUpsertInput,
+  WorkspaceRuleUpsertInput,
+  WorkspaceRulesListResult,
+  WorkspaceRulesMutationResult
+} from '../../shared/contracts'
 import type { IpcContext } from './context'
 
 function badDir(dir: unknown, reason: string): WorkspaceGitSummary {
@@ -98,6 +118,87 @@ export function registerWorkspaceIpc(ctx: Pick<IpcContext, 'sharedDir'>) {
     if (!base.ok) return { ok: false, error: `工作目录不可用：${base.reason}` }
     const storageDir = await ensureWorkspaceMemoryDir(ctx.sharedDir, base.value)
     if (!storageDir) return { ok: false, error: '无法解析工作区记忆存储目录' }
+    const err = await shell.openPath(storageDir)
+    return err ? { ok: false, error: err } : { ok: true }
+  })
+
+  ipcMain.handle('workspace:rulesList', (_e, dir?: unknown): Promise<WorkspaceRulesListResult> => {
+    const trimmed = typeof dir === 'string' ? dir.trim() : ''
+    if (!trimmed) return listWorkspaceRules(ctx.sharedDir)
+    const base = validBaseDir(trimmed)
+    if (!base.ok) {
+      return Promise.resolve({
+        ok: false,
+        code: 'bad-dir',
+        error: `工作目录不可用：${base.reason}`,
+        globalRules: [],
+        workspaceRules: [],
+        mutedGlobalIds: []
+      })
+    }
+    return listWorkspaceRules(ctx.sharedDir, base.value)
+  })
+
+  ipcMain.handle('workspace:rulesUpsert', (_e, dir: unknown, input: unknown): Promise<WorkspaceRulesMutationResult> => {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      return Promise.resolve({ ok: false, code: 'invalid-input', error: '规则输入参数无效' })
+    }
+    const candidate = input as WorkspaceRuleUpsertInput
+    if (candidate.scope === 'workspace') {
+      const base = validBaseDir(dir)
+      if (!base.ok) return Promise.resolve({ ok: false, code: 'bad-dir', error: `工作目录不可用：${base.reason}` })
+      return upsertWorkspaceRule(ctx.sharedDir, base.value, candidate)
+    }
+    return upsertWorkspaceRule(ctx.sharedDir, '', candidate)
+  })
+
+  ipcMain.handle('workspace:rulesDelete', (_e, dir: unknown, scope: unknown, id: unknown): Promise<WorkspaceRulesMutationResult> => {
+    if (scope !== 'global' && scope !== 'workspace') {
+      return Promise.resolve({ ok: false, code: 'invalid-input', error: '规则作用域非法' })
+    }
+    if (typeof id !== 'string') return Promise.resolve({ ok: false, code: 'invalid-input', error: '规则 ID 非法' })
+    if (scope === 'workspace') {
+      const base = validBaseDir(dir)
+      if (!base.ok) return Promise.resolve({ ok: false, code: 'bad-dir', error: `工作目录不可用：${base.reason}` })
+      return deleteWorkspaceRule(ctx.sharedDir, base.value, scope, id)
+    }
+    return deleteWorkspaceRule(ctx.sharedDir, '', scope, id)
+  })
+
+  ipcMain.handle('workspace:rulesSetEnabled', (_e, dir: unknown, scope: unknown, id: unknown, enabled: unknown): Promise<WorkspaceRulesMutationResult> => {
+    if (scope !== 'global' && scope !== 'workspace') {
+      return Promise.resolve({ ok: false, code: 'invalid-input', error: '规则作用域非法' })
+    }
+    if (typeof id !== 'string' || typeof enabled !== 'boolean') {
+      return Promise.resolve({ ok: false, code: 'invalid-input', error: '规则开关参数非法' })
+    }
+    if (scope === 'workspace') {
+      const base = validBaseDir(dir)
+      if (!base.ok) return Promise.resolve({ ok: false, code: 'bad-dir', error: `工作目录不可用：${base.reason}` })
+      return setWorkspaceRuleEnabled(ctx.sharedDir, base.value, scope, id, enabled)
+    }
+    return setWorkspaceRuleEnabled(ctx.sharedDir, '', scope, id, enabled)
+  })
+
+  ipcMain.handle('workspace:rulesSetGlobalMuted', (_e, dir: unknown, globalRuleId: unknown, muted: unknown): Promise<{ ok: boolean; error?: string }> => {
+    const base = validBaseDir(dir)
+    if (!base.ok) return Promise.resolve({ ok: false, error: `工作目录不可用：${base.reason}` })
+    if (typeof globalRuleId !== 'string' || typeof muted !== 'boolean') {
+      return Promise.resolve({ ok: false, error: '全局规则屏蔽参数非法' })
+    }
+    return setGlobalRuleMuted(ctx.sharedDir, base.value, globalRuleId, muted)
+  })
+
+  ipcMain.handle('workspace:rulesOpenDir', async (_e, dir?: unknown, scope?: unknown): Promise<IpcResult> => {
+    const resolvedScope: RuleScope | undefined = scope === 'global' || scope === 'workspace' ? scope : undefined
+    let targetDir = ''
+    if (resolvedScope !== 'global' && typeof dir === 'string' && dir.trim()) {
+      const base = validBaseDir(dir)
+      if (!base.ok) return { ok: false, error: `工作目录不可用：${base.reason}` }
+      targetDir = base.value
+    }
+    const storageDir = await ensureWorkspaceRulesDir(ctx.sharedDir, targetDir, resolvedScope)
+    if (!storageDir) return { ok: false, error: '无法解析规则存储目录' }
     const err = await shell.openPath(storageDir)
     return err ? { ok: false, error: err } : { ok: true }
   })

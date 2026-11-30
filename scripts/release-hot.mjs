@@ -18,8 +18,8 @@
  *   - src/main/hot/trust.ts:     信任锚支持 env AGENTDECK_HOT_TRUST_HEX="<keyId>:<pubHex>[,<keyId>:<pubHex>…]" 注入（自检用）
  *
  * 用法：
- *   node scripts/release-hot.mjs [--channel renderer|payload|both] [--seq N] [--key-id ID] [--skip-build]
- *   默认 --channel both --seq 1 --key-id ad-<YYYY-MM>（§9.5 keyId 历法）
+ *   node scripts/release-hot.mjs [--channel renderer|payload|shell|hot|both] [--seq N] [--key-id ID] [--skip-build]
+ *   默认 --channel both（含三层）；hot = renderer+payload 双通道；--seq 0 表示基座同版（不带 -hot 后缀）
  *   私钥二选一（都没有 → 明确报错并给出 node:crypto 生成方式）：
  *     env HOT_SIGNING_KEY      = PKCS#8 PEM 私钥全文（CI secret）
  *     env HOT_SIGNING_KEY_PATH = PEM 私钥文件路径
@@ -46,7 +46,7 @@ function fail(msg) {
 
 // ---------- 参数 ----------
 function parseArgs(argv) {
-  const args = { channel: 'both', seq: 1, keyId: null, skipBuild: false }
+  const args = { channel: 'both', seq: null, keyId: null, skipBuild: false }
   const take = (name, i) => {
     if (argv[i].startsWith(`${name}=`)) return [argv[i].slice(name.length + 1), i]
     const v = argv[i + 1]
@@ -59,10 +59,10 @@ function parseArgs(argv) {
       console.log(`release-hot.mjs — 热更发布产物生成器（docs/HOT-UPDATE-IMPL-DESIGN.md §6.2）
 
 用法: node scripts/release-hot.mjs [选项]
-  --channel <renderer|payload|both>   通道（默认 both；renderer 只取 out/renderer/**，payload 取 §6.1 全清单）
-  --seq <N>                           热更序号 n → version = <package.json 版本>-hot.<n>（默认 1）
-  --key-id <ID>                       manifest keyId（默认 ad-<YYYY-MM>，§9.5）
-  --skip-build                        跳过 npm run build（out/ 已是最新时）
+  --channel <renderer|payload|shell|hot|both>   通道（默认 both=三通道；hot=renderer+payload）
+  --seq <N>                                     热更序号 n → version = <pkg>-hot.<n>；0 表示基座同版 <pkg>（both/shell 默认 0，其余默认 1）
+  --key-id <ID>                                 manifest keyId（默认 ad-<YYYY-MM>，§9.5）
+  --skip-build                                  跳过 npm run build（out/ 已是最新时）
 
 私钥来源（二选一，均无 → 报错并给出 node:crypto generateKeyPairSync('ed25519') 生成方式）：
   env HOT_SIGNING_KEY      = PKCS#8 PEM 私钥全文（CI secret）
@@ -77,12 +77,12 @@ function parseArgs(argv) {
     else if (a === '--skip-build') args.skipBuild = true
     else fail(`未知参数: ${a}（--help 查看用法）`)
   }
-  if (!['renderer', 'payload', 'shell', 'both'].includes(args.channel)) {
-    fail(`--channel 只能是 renderer|payload|shell|both，收到: ${args.channel}`)
+  if (!['renderer', 'payload', 'shell', 'hot', 'both'].includes(args.channel)) {
+    fail(`--channel 只能是 renderer|payload|shell|hot|both，收到: ${args.channel}`)
   }
-  const seq = Number(args.seq)
-  if (!Number.isInteger(seq) || seq < 1) fail(`--seq 必须是 ≥1 的整数，收到: ${args.seq}`)
-  args.seq = seq
+  const rawSeq = args.seq === null ? (args.channel === 'both' || args.channel === 'shell' ? 0 : 1) : Number(args.seq)
+  if (!Number.isInteger(rawSeq) || rawSeq < 0) fail(`--seq 必须是 ≥0 的整数，收到: ${args.seq}`)
+  args.seq = rawSeq
   if (args.keyId !== null && !String(args.keyId).trim()) fail('--key-id 不能为空')
   return args
 }
@@ -269,9 +269,9 @@ function verifyStoreZip(buf, files) {
 // ---------- 单通道流水线 ----------
 async function buildChannel(channel, ctx) {
   const { pkg, keyId, privKey, pubHex, seq } = ctx
-  // 壳通道版本 = 基座版本（不带 -hot 后缀）：壳更新就是新基座；带 -hot 会造成「内容相同但
-  // 版本串不同」的假更新（客户端与 feed 各执一词，反复诱导 314MB 空下载）。发壳前必须 bump package.json。
-  const version = channel === 'shell' ? pkg.version : `${pkg.version}-hot.${seq}`
+  // 壳通道与 seq=0 的基座同步发布同用 pkg.version（不带 -hot 后缀），避免同代码刚换壳就弹出
+  // "-hot.1 高于基座"的假更新；后续纯热更传 --seq >= 1。
+  const version = channel === 'shell' || seq === 0 ? pkg.version : `${pkg.version}-hot.${seq}`
   const files = collectChannelFiles(channel)
   console.log(`[step] ${channel}: 组装 ${files.length} 个文件（§6.1 清单）`)
   const entries = files.map((f) => ({ path: f.zipPath, data: fs.readFileSync(f.src) }))
@@ -419,10 +419,12 @@ function writeReleaseNotes(results) {
     lines.push(`- 路径: \`stable/${r.channel}/manifest.json\`、\`versions/${r.channel}/${r.version}/\``)
     lines.push('')
   }
-  lines.push('## shell')
-  lines.push('')
-  lines.push('`stable/shell/` 与 `versions/shell/` 为 L0 壳更新占位空目录（阶段 4 前产物为空，§9.3）。')
-  lines.push('')
+  if (!results.some((r) => r.channel === 'shell')) {
+    lines.push('## shell')
+    lines.push('')
+    lines.push('`stable/shell/` 与 `versions/shell/` 为 L0 壳更新占位空目录（阶段 4 前产物为空，§9.3）。')
+    lines.push('')
+  }
   fs.writeFileSync(path.join(FEED_ROOT, 'RELEASE-NOTES.md'), lines.join('\n'))
 }
 
@@ -460,7 +462,11 @@ async function main() {
     canonical: canonicalMod,
     verifier: verifierMod
   }
-  const channels = args.channel === 'both' ? ['renderer', 'payload', 'shell'] : [args.channel]
+  const channels = args.channel === 'both'
+    ? ['renderer', 'payload', 'shell']
+    : args.channel === 'hot'
+      ? ['renderer', 'payload']
+      : [args.channel]
   const results = []
   for (const ch of channels) results.push(await buildChannel(ch, ctx))
   // 壳 zip 同时是免安装分发渠道产物（§9.2 zip 渠道）：复制一份独立命名到 dist/ 根

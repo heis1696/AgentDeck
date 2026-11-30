@@ -4,7 +4,7 @@
 //   <round outcome reason/>自评、<review of verdict note/>审核
 // 围栏代码块走内置高亮器（零依赖）+ 语言标签 + 一键复制卡片
 import { isValidElement, memo, useMemo, useState, type ReactNode } from 'react'
-import { BrainCircuit, Check, Copy, FastForward, MessageSquare, RotateCcw, Search, Zap } from 'lucide-react'
+import { BrainCircuit, Check, ChevronRight, Copy, FastForward, MessageSquare, RotateCcw, Search, Zap } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
@@ -60,6 +60,7 @@ export function DelegateCard({ to, reason, prompt, truncated }: { to: string; re
       </div>
       <details className="delegate-card-body" open={truncated ? true : undefined}>
         <summary>
+          <ChevronRight size={12} className="protocol-card-caret" aria-hidden="true" />
           <span className="delegate-card-summary-label">子任务指令</span>
           {excerpt ? <span className="delegate-card-excerpt">{excerpt}</span> : null}
         </summary>
@@ -83,6 +84,7 @@ function DelegateFallbackCard({ prompt, truncated }: { prompt: string; truncated
       </div>
       <details className="delegate-card-body" open={truncated ? true : undefined}>
         <summary>
+          <ChevronRight size={12} className="protocol-card-caret" aria-hidden="true" />
           <span className="delegate-card-summary-label">子任务指令</span>
           {excerpt ? <span className="delegate-card-excerpt">{excerpt}</span> : null}
         </summary>
@@ -108,6 +110,7 @@ export function ContinueCard({ start, brief, truncated }: { start?: string; brie
       </div>
       <details className="continue-card-body" open={truncated ? true : undefined}>
         <summary>
+          <ChevronRight size={12} className="protocol-card-caret" aria-hidden="true" />
           <span className="continue-card-summary-label">交接简报</span>
           {excerpt ? <span className="continue-card-excerpt">{excerpt}</span> : null}
         </summary>
@@ -161,6 +164,7 @@ export function ConsultCard({ to, reason, prompt }: { to: string; reason?: strin
       </div>
       <details className="delegate-card-body">
         <summary>
+          <ChevronRight size={12} className="protocol-card-caret" aria-hidden="true" />
           <span className="delegate-card-summary-label">咨询问题</span>
           {excerpt ? <span className="delegate-card-excerpt">{excerpt}</span> : null}
         </summary>
@@ -185,6 +189,7 @@ export function InvestigateCard({ to, reason, prompt }: { to: string; reason?: s
       </div>
       <details className="delegate-card-body">
         <summary>
+          <ChevronRight size={12} className="protocol-card-caret" aria-hidden="true" />
           <span className="delegate-card-summary-label">调查指令</span>
           {excerpt ? <span className="delegate-card-excerpt">{excerpt}</span> : null}
         </summary>
@@ -229,6 +234,7 @@ export function CouncilCard({
       </div>
       <details className="delegate-card-body">
         <summary>
+          <ChevronRight size={12} className="protocol-card-caret" aria-hidden="true" />
           <span className="delegate-card-summary-label">领队设计的参会角色提示词</span>
           <span className="delegate-card-excerpt">{members.map((m) => m.name).join('、')}</span>
         </summary>
@@ -445,10 +451,11 @@ function highlighted(code: string, lang?: string): ReactNode {
   )
 }
 
-// 代码卡片：头部语言标签 + 一键复制，正文高亮
+// 代码卡片：头部语言标签 + 行数 + 一键复制，正文高亮
 function CodeCard({ code, lang }: { code: string; lang?: string }) {
   const [copied, setCopied] = useState(false)
   const body = useMemo(() => highlighted(code, lang), [code, lang])
+  const lineCount = useMemo(() => (code ? code.split('\n').length : 0), [code])
   const copy = () => {
     void navigator.clipboard.writeText(code).then(() => {
       setCopied(true)
@@ -458,7 +465,10 @@ function CodeCard({ code, lang }: { code: string; lang?: string }) {
   return (
     <div className="md-code">
       <div className="md-code-bar">
-        <span className="md-code-lang">{lang || 'text'}</span>
+        <span className="md-code-meta">
+          <span className="md-code-lang">{lang || 'text'}</span>
+          {lineCount > 1 && <span className="md-code-lines">{lineCount} 行</span>}
+        </span>
         <button type="button" className={copied ? 'md-code-copy ok' : 'md-code-copy'} onClick={copy}>
           {copied ? <><Check size={11} aria-hidden="true" /> 已复制</> : <><Copy size={11} aria-hidden="true" /> 复制</>}
         </button>

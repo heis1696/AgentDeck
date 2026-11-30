@@ -47,6 +47,9 @@ export function resolveHotState(userDataDir: string, shellVersion: string, opts?
   try {
     const found = resolveChannel(userDataDir, 'payload', gate)
     if (found) {
+      if (typeof found.manifest.version !== 'string' || compareSemver(found.manifest.version, shellVersion) !== 1) {
+        throw new PayloadRejected('payload-version-not-newer')
+      }
       const entry = path.join(found.versionDir, 'out', 'main', 'index.js')
       if (!fs.existsSync(entry)) throw new PayloadRejected('entry-missing')
       const rendererIndexHtml = path.join(found.versionDir, 'out', 'renderer', 'index.html')

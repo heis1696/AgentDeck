@@ -243,6 +243,10 @@ main.main { background: var(--bg); }
 .ws-menu-item.current svg { color: var(--accent); }
 .ws-menu-sep { height: 1px; margin: var(--space-1); background: var(--border-subtle); }
 
+/* 个人工作区选择已迁出侧栏，Issue 页内联工作区条复用 .ws-switch / .ws-menu */
+.workspace-context .ws-switch { margin: 0; flex: 1; min-width: 0; max-width: 420px; }
+.workspace-context .ws-menu { min-width: 280px; }
+
 /* ---- 主 CTA 位置（配色归 foundation.css，这里只管壳层几何）---- */
 .new-task-btn {
   display: flex;
@@ -251,7 +255,7 @@ main.main { background: var(--bg); }
   gap: 7px;
   flex: 0 0 auto;
   min-height: var(--control-lg);
-  margin: 0 var(--sidebar-gutter) var(--space-3);
+  margin: var(--space-3) var(--sidebar-gutter) var(--space-3);
   padding: 0 var(--space-3);
   border: 1px solid transparent;
   border-radius: var(--radius-md);
@@ -543,7 +547,7 @@ main.main { background: var(--bg); }
 @media (max-width: 560px) {
   :root { --sidebar-w: var(--sidebar-w-rail); --sidebar-gutter: 8px; --nav-item-h: var(--nav-item-h-compact); }
   .brand { justify-content: center; padding: 0; }
-  .brand-name, .brand-status, .ws-switch, .sidebar-footer { display: none; }
+  .brand-name, .brand-status, .sidebar .ws-switch, .sidebar-footer { display: none; }
   .new-task-btn {
     width: var(--control-lg);
     min-height: var(--control-lg);

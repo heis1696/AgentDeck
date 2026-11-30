@@ -152,3 +152,21 @@ AgentDeck 长期向「本地外包团队矩阵」演进：每位队长即独立�
 3. **实时可视化界面**：
    - 任务时间线落盘 `agentdeck.action`（`kind: 'council'`），渲染为 `CouncilCard`（展示议题、参会者、折叠的领队设计提示词与「打开会议窗口」按钮）；
    - 任务详情页头与运行檐展示实时「脑内会议」芯片，点击打开 `SideDock` 内的 `CouncilPane`：支持在多个会议间切换、随时「停止会议」、浏览「会议纪要与提示词」或切换「成员实况日志」直接挂载 `WorkerPane` 实时围观每位参会者的代码检索与工具调用全过程。
+
+---
+
+## 5. 第四批：用户开发规则（Workspace Rules · 已完工）
+
+> 面向用户的「防发散硬约束」机制，在数据权限、注入层级与作用域上与项目避坑记忆彻底解耦。
+
+1. **为什么独立于项目记忆**：
+   - **纯用户可编辑**：不暴露任何 MCP 写入/删除工具给 Agent，Agent 绝对只读；
+   - **直注高优先级系统层**：通过 `buildUserRulesSection` 直接写入 `Host Framing`（原生 `systemPrompt` / MCP `initialize.instructions` / Fallback 前缀），不赌 Agent 主动去调工具查阅，且免疫长对话自动压缩；
+   - **全角色生效**：按 `target`（`all` / `leader` / `worker` / `solo` / `council`）精准过滤注入给领队、子单队员、单兵与脑内会议参会者（同时经 `escapeProtocolLiterals` 转义防协议字面量误触）。
+2. **双层存储与单项目屏蔽**：
+   - 全局默认规则落盘 `sharedDir/rules/global-rules.json`（上限 20 条）；工作区专属规则与单仓屏蔽列表 `mutedGlobalIds` 落盘托管目录 `sharedDir/memories/<repo>-<hash8>/rules.json`（上限 20 条，复用 `resolveWorkspaceMemoryLocation` 把隔离 git worktree 自动归一到主仓库根，绝不污染目标仓库）；
+   - 单仓可单独屏蔽某条全局默认规则而不影响其他项目；注入上限 `WORKSPACE_RULES_INJECT_MAX_CHARS = 4000` 字，超限截断并具名提示剩余未展开条数。
+3. **侧栏「工作区」中心 Tab 与双页签界面**：
+   - 将原左上角侧栏工作区切换器移除，合并开发规则（Rules）、避坑记忆（Memory）、工作区目录列表与 Git 状态为左侧主导航独立 Tab 页「工作区」（[WorkspacesView](../../src/renderer/src/components/WorkspacesView.tsx)）；
+   - Issue 新建区保留内联 `<WorkspaceSwitcher />` 与 `规则 (N)` / `记忆 (M)` 快捷跳转按钮，可直达「工作区」页对应标签（未选工作区时也能直接管理全局规则）；
+   - `WorkspaceContextPanel` 抽屉与页面共享同一套双页签实现，内置 6 条一键填入的「防发散预设模板」（`minimal-diff`、`no-new-deps`、`verify-before-done`、`no-breaking-api`、`ask-on-ambiguity`、`respect-boundaries`），支持单条启停、目标角色限定与预算实时估算。

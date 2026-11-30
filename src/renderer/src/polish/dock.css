@@ -121,10 +121,16 @@ html.light .code-token { color: var(--shiki-light); font-style: var(--shiki-ligh
 .worker-pane-timeline { display: flex; flex: 1 1 0; min-height: 100px; overflow: hidden; }
 .worker-pane .chat-wrap { display: flex; flex: 1; min-width: 0; min-height: 0; padding: 0; gap: 0; overflow: hidden; }
 .worker-pane .chat-minimap { display: none; }
-.worker-pane .log.chat { flex: 1; min-width: 0; min-height: 0; max-width: none; overflow: auto; padding: 12px; overscroll-behavior: contain; }
+.worker-pane .log.chat { flex: 1; min-width: 0; min-height: 0; max-width: none; overflow: auto; padding: 12px 14px 20px; overscroll-behavior: contain; }
+.worker-pane .log.chat > :is(.turn, .log-more, .chat-search, .list-empty) { max-width: none; }
 .worker-pane .turn-rewind { display: none !important; }
 .worker-pane .bubble { max-width: 100%; font-size: var(--text-caption); overflow-wrap: anywhere; }
+.worker-pane .log.chat .bubble.agent { min-width: 0; max-width: 100%; padding: 11px 14px; font-size: var(--text-caption); }
+.worker-pane .log.chat .bubble.user { max-width: 92%; padding: 8px 12px; font-size: var(--text-caption); }
+.worker-pane .log.chat .bubble.user pre { font-size: var(--text-caption); }
 .worker-pane .bubble pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.worker-pane .log.chat .worklog,
+.worker-pane .log.chat .turn-action { max-width: 100%; }
 .worker-pane .worklog { max-width: 100%; }
 .worker-pane .turn-action { max-width: 100%; }
 .worker-pane .worklog-body { overflow-wrap: anywhere; }
@@ -303,7 +309,7 @@ html.light .code-token { color: var(--shiki-light); font-style: var(--shiki-ligh
 .worker-pane-meta .status-chip.status-done { background: var(--status-done-bg); border-color: color-mix(in srgb, var(--status-done) 34%, transparent); color: var(--status-done-fg); }
 .worker-pane-meta .status-chip.status-failed { background: var(--status-failed-bg); border-color: color-mix(in srgb, var(--status-failed) 34%, transparent); color: var(--status-failed-fg); }
 .worker-pane-meta .status-chip.status-cancelled { background: var(--status-cancelled-bg); border-color: color-mix(in srgb, var(--status-cancelled) 34%, transparent); color: var(--status-cancelled-fg); }
-.worker-pane-item { color: var(--text-dim); white-space: nowrap; }
+.worker-pane-item { display: inline-flex; align-items: center; gap: 4px; color: var(--text-dim); white-space: nowrap; }
 .worker-pane-progress { display: block; height: 2px; margin: 9px -12px -10px; background: var(--status-running); opacity: 0.5; animation: pulse 1.2s infinite; }
 
 /* 打断队员单（唯一运行操作）：标题行危险停止按钮——危险配色由全局 .btn.danger 提供，

@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowUp, BrainCircuit, ChevronDown, Copy, FileText, FolderOpen, FolderTree, History, Info, ListChecks,
-  Pencil, Play, RefreshCw, Square, Trash2, Users, Waypoints
+  AlertTriangle, ArrowUp, BrainCircuit, ChevronDown, Clock, Copy, FileText, FolderOpen, FolderTree,
+  GitBranch, GitMerge, History, Info, ListChecks, MessagesSquare, Pencil, Play, RefreshCw, RotateCw,
+  Square, Target, Trash2, Users, Waypoints, Wrench
 } from 'lucide-react'
 import { bridge, fmtDuration, fmtTime, fmtTokens, type AgentInfo, type InnerCouncilRecord } from '../api'
 import { shouldPromptTriage } from '../ui/triage-flow'
@@ -216,9 +217,9 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
       const target = (data.phase === 'started' ? data.args : data.preview) ?? ''
       const targetLine = target.split('\n')[0]?.trim() ?? ''
       const label = data.phase === 'started'
-        ? `🛠 ${event.text}${targetLine ? ` · ${targetLine}` : ''}`
+        ? `${event.text}${targetLine ? ` · ${targetLine}` : ''}`
         : `${event.text} ✓${data.durationMs != null ? ` ${Math.round(data.durationMs)}ms` : ''}`
-      return { label: label.length > 72 ? label.slice(0, 72) + '…' : label, title: label }
+      return { started: data.phase === 'started', label: label.length > 72 ? label.slice(0, 72) + '…' : label, title: label }
     }
     return null
   }, [events])
@@ -550,7 +551,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
         <div className="meta-line">
           <span className="meta-group meta-identity"><span className="detail-eyebrow">{parent ? '队员任务' : '工作任务'}</span>{parent && <a className="mini link" role="button" tabIndex={0} onClick={() => onSelect(parent.id)} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(parent.id) } }}>↩ 领队任务: {parent.title}</a>}</span>
           {workers.length > 0 && <button type="button" className="meta-chip meta-chip-action worker-overview-trigger" aria-haspopup="dialog" aria-expanded={float === 'workers'} aria-controls={float === 'workers' ? 'worker-overview' : undefined} title={`队员概览：${workerStateSummary || '全部已结束'}`} onClick={() => setFloat((current) => current === 'workers' ? null : 'workers')}><Users size={12} aria-hidden="true" /> 队员 {workers.length}<span className="worker-overview-count">{workers.length - activeWorkers.length} 已结束</span></button>}
-          {latestCouncil && <button type="button" className={`meta-chip meta-chip-action float-chip is-council${runningCouncil ? ' is-running' : ''}`} title={`查看脑内会议：${latestCouncil.topic}`} onClick={() => openCouncilPane(latestCouncil)}><BrainCircuit size={12} aria-hidden="true" /> 🧠 脑内会议 {councils.length}{runningCouncil ? ` · 第 ${runningCouncil.currentRound}/${runningCouncil.plannedRounds} 轮` : ''}</button>}
+          {latestCouncil && <button type="button" className={`meta-chip meta-chip-action float-chip is-council${runningCouncil ? ' is-running' : ''}`} title={`查看脑内会议：${latestCouncil.topic}`} onClick={() => openCouncilPane(latestCouncil)}><BrainCircuit size={12} aria-hidden="true" /> 脑内会议 {councils.length}{runningCouncil ? ` · 第 ${runningCouncil.currentRound}/${runningCouncil.plannedRounds} 轮` : ''}</button>}
           <IssueIdChip id={issueId} />
           {issue && <IssueFlowRail status={issue.status} />}
           {issue && issue.labels.filter((label) => label !== '委派').length > 0 && <span className="meta-labels-summary">
@@ -570,7 +571,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
           </select>}
           <span className="meta-group meta-status"><span className={`status-chip status-${task.status}`}>{stateLabel}</span>{turnActive && <span className="active-duration" aria-hidden="true">工作中 · {fmtDuration(elapsed)}</span>}</span>
           <span className="meta-divider" aria-hidden="true" />
-          <span className="meta-group meta-source"><span className="meta-chip mono" title={`执行后端 ${task.backend}`}>{task.backend}</span>{task.thinking && <span className="meta-chip" title={formatThinkingTooltip(task)}>思考·{THINKING_LEVEL_LABELS[task.thinking]}</span>}{workdir && <button className="meta-chip meta-chip-action workspace-chip" type="button" title={workdir} onClick={() => void bridge.openPath(workdir)}><FolderOpen size={12} aria-hidden="true" /><span>{workdir.split(/[\\/]/).filter(Boolean).pop()}</span></button>}<span className="meta-chip" title={`${task.startedAt ? fmtTime(task.startedAt) : '未开始'} → ${task.endedAt ? fmtTime(task.endedAt) : turnActive ? '进行中' : '—'}`}>⏱ {elapsed > 0 ? fmtDuration(elapsed) : '—'}</span>{task.usage && (() => {
+          <span className="meta-group meta-source"><span className="meta-chip mono" title={`执行后端 ${task.backend}`}>{task.backend}</span>{task.thinking && <span className="meta-chip" title={formatThinkingTooltip(task)}>思考·{THINKING_LEVEL_LABELS[task.thinking]}</span>}{workdir && <button className="meta-chip meta-chip-action workspace-chip" type="button" title={workdir} onClick={() => void bridge.openPath(workdir)}><FolderOpen size={12} aria-hidden="true" /><span>{workdir.split(/[\\/]/).filter(Boolean).pop()}</span></button>}<span className="meta-chip" title={`${task.startedAt ? fmtTime(task.startedAt) : '未开始'} → ${task.endedAt ? fmtTime(task.endedAt) : turnActive ? '进行中' : '—'}`}><Clock size={11} aria-hidden="true" /> {elapsed > 0 ? fmtDuration(elapsed) : '—'}</span>{task.usage && (() => {
             const u = task.usage
             const io = (u.inputTokens || 0) + (u.outputTokens || 0)
             const total = Math.max(u.totalTokens || 0, io)
@@ -580,7 +581,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
               : `总计 ${total.toLocaleString()}`
             const detailText = `${split}${u.turns ? ` · ${u.turns} 条用量记录` : ''}${u.costUsd > 0 ? ` · CLI 估算 $${u.costUsd.toFixed(4)}` : ''}`
             return <span className="meta-chip" title={detailText}>{fmtTokens(total)} tokens{u.costUsd > 0 ? ` · $${u.costUsd.toFixed(4)}` : ''}</span>
-          })()}{integration?.branch && <span className="meta-chip mono" title={`集成分支 ${integration.branch}`}>⎇ {integration.branch.replace('agentdeck/task-', '#')}</span>}{!!task.attempt && <span className="meta-chip is-warn" title={`自动重试 ${task.attempt}/2`}>⟳ 重试 {task.attempt}/2</span>}</span>
+          })()}{integration?.branch && <span className="meta-chip mono" title={`集成分支 ${integration.branch}`}><GitBranch size={11} aria-hidden="true" /> {integration.branch.replace('agentdeck/task-', '#')}</span>}{!!task.attempt && <span className="meta-chip is-warn" title={`自动重试 ${task.attempt}/2`}><RotateCw size={11} aria-hidden="true" /> 重试 {task.attempt}/2</span>}</span>
           <div className="meta-info-wrap" ref={infoRef}>
             <button type="button" className={`meta-chip meta-chip-action meta-info-btn ${infoOpen ? 'open' : ''}`} title="原始指令、交接备注与详细信息" aria-expanded={infoOpen} onClick={() => setInfoOpen((value) => !value)}><Info size={12} aria-hidden="true" /></button>
           {infoOpen && <div className="meta-info-pop" ref={infoPopRef}>
@@ -628,13 +629,13 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
         </div>
         </div>
       </div>}
-      actions={<>{goalActive && <button type="button" className="meta-chip float-chip is-goal" title={`${goal!.text}\n点击打开目标模式浮窗`} onClick={() => setFloat((cur) => (cur === 'goal' ? null : 'goal'))}>🎯 {goalChipSummary}</button>}{meeting && <button type="button" className="meta-chip float-chip is-meeting" title={`${meeting.topic}\n点击打开会议浮窗`} onClick={() => setFloat((cur) => (cur === 'meeting' ? null : 'meeting'))}>💬 {MEETING_STATUS_LABEL[meeting.status]}{meeting.round ? ` · 第 ${meeting.round}/${meeting.maxRounds} 轮` : ''}</button>}{task.status === 'queued' && <button className="btn primary" disabled={busy} onClick={() => void doStart()}><Play size={13} aria-hidden="true" /> 开始执行</button>}{turnActive && <button className="btn danger" disabled={busy} onClick={() => void doCancel()}><Square size={12} aria-hidden="true" /> 停止</button>}{(task.status === 'failed' || task.status === 'cancelled' || task.status === 'done') && <><button className="btn detail-btn-emphasis" disabled={busy} onClick={() => void doRetry()}><RefreshCw size={13} aria-hidden="true" /> 重新运行</button>{task.status === 'done' && <button className="btn detail-btn-ghost" title="复制结果为 Markdown" disabled={busy || !task.result} onClick={() => void copyResult()}><Copy size={13} aria-hidden="true" /> 复制结果</button>}</>}<ActionMenu items={actionItems} label="更多操作" /></>}
+      actions={<>{goalActive && <button type="button" className="meta-chip float-chip is-goal" title={`${goal!.text}\n点击打开目标模式浮窗`} onClick={() => setFloat((cur) => (cur === 'goal' ? null : 'goal'))}><Target size={12} aria-hidden="true" /> {goalChipSummary}</button>}{meeting && <button type="button" className="meta-chip float-chip is-meeting" title={`${meeting.topic}\n点击打开会议浮窗`} onClick={() => setFloat((cur) => (cur === 'meeting' ? null : 'meeting'))}><MessagesSquare size={12} aria-hidden="true" /> {MEETING_STATUS_LABEL[meeting.status]}{meeting.round ? ` · 第 ${meeting.round}/${meeting.maxRounds} 轮` : ''}</button>}{task.status === 'queued' && <button className="btn primary" disabled={busy} onClick={() => void doStart()}><Play size={13} aria-hidden="true" /> 开始执行</button>}{turnActive && <button className="btn danger" disabled={busy} onClick={() => void doCancel()}><Square size={12} aria-hidden="true" /> 停止</button>}{(task.status === 'failed' || task.status === 'cancelled' || task.status === 'done') && <><button className="btn detail-btn-emphasis" disabled={busy} onClick={() => void doRetry()}><RefreshCw size={13} aria-hidden="true" /> 重新运行</button>{task.status === 'done' && <button className="btn detail-btn-ghost" title="复制结果为 Markdown" disabled={busy || !task.result} onClick={() => void copyResult()}><Copy size={13} aria-hidden="true" /> 复制结果</button>}</>}<ActionMenu items={actionItems} label="更多操作" /></>}
     />
     {(turnActive || task.status === 'queued') && <div className={`run-rail status-${task.status}${turnActive ? ' is-live' : ''}`} role="status" aria-live="polite">
       <span className="run-rail-pulse" aria-hidden="true" />
       <strong className="run-rail-state">{stateLabel}</strong>
       {/* 当前活动（吸收 ZCode 状态面板）：最近一次工具调用的名字与目标，不切页就知道 agent 在干嘛 */}
-      {currentActivity && <><span className="run-rail-sep" aria-hidden="true">·</span><span className="run-rail-item is-activity" aria-hidden="true" title={currentActivity.title}>{currentActivity.label}</span></>}
+      {currentActivity && <><span className="run-rail-sep" aria-hidden="true">·</span><span className="run-rail-item is-activity" aria-hidden="true" title={currentActivity.title}>{currentActivity.started && <Wrench size={11} aria-hidden="true" />}{currentActivity.label}</span></>}
       {/* 每秒刷新的计时对读屏是噪音：视觉可见、不进无障碍树 */}
       <span className="run-rail-item" aria-hidden="true">{turnActive ? `已用 ${fmtDuration(elapsed)}` : isParkedQueued(task) ? '等你启动' : '等待调度'}</span>
       <span className="run-rail-sep" aria-hidden="true">·</span>
@@ -646,8 +647,8 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     </div>}
 
     <div className="detail-columns"><div className="detail-main" onScroll={onLogScroll}>
-      {task.status === 'failed' && task.error && <div className="error-banner"><div className="error-head"><span className="error-icon" aria-hidden="true">⚠</span><span className="error-title">{task.failure?.title ?? '执行失败'}</span>{task.failure?.code && <span className="failure-code">{task.failure.code}</span>}{task.failure?.retryable && <span className="failure-retryable">可重试</span>}<button type="button" className="error-copy" onClick={() => { void navigator.clipboard.writeText(task.error ?? ''); ui.toast.success('错误原文已复制') }}>复制错误</button></div>{task.failure?.hint && <div className="error-hint">{task.failure.hint}</div>}<details className="failure-raw"><summary>错误原文</summary><pre>{task.error}</pre></details></div>}
-      {integration?.note && <div className={`integration-banner ${integration.note.includes('未完成') ? 'warn' : ''}`}>🔀 {integration.note}{integration.branch && workdir && <a className="mini link" role="button" tabIndex={0} onClick={() => void bridge.openPath(workdir)} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); void bridge.openPath(workdir) } }}>打开仓库</a>}</div>}
+      {task.status === 'failed' && task.error && <div className="error-banner"><div className="error-head"><AlertTriangle size={14} className="error-icon" aria-hidden="true" /><span className="error-title">{task.failure?.title ?? '执行失败'}</span>{task.failure?.code && <span className="failure-code">{task.failure.code}</span>}{task.failure?.retryable && <span className="failure-retryable">可重试</span>}<button type="button" className="error-copy" onClick={() => { void navigator.clipboard.writeText(task.error ?? ''); ui.toast.success('错误原文已复制') }}>复制错误</button></div>{task.failure?.hint && <div className="error-hint">{task.failure.hint}</div>}<details className="failure-raw"><summary>错误原文</summary><pre>{task.error}</pre></details></div>}
+      {integration?.note && <div className={`integration-banner ${integration.note.includes('未完成') ? 'warn' : ''}`}><GitMerge size={13} aria-hidden="true" /> {integration.note}{integration.branch && workdir && <a className="mini link" role="button" tabIndex={0} onClick={() => void bridge.openPath(workdir)} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); void bridge.openPath(workdir) } }}>打开仓库</a>}</div>}
       {permission && <PermissionPrompt key={permission.requestToken ?? permission.requestId} permission={permission} busy={permissionBusy} onAnswer={(choice) => void answerPermission(choice)} />}
       {permissionError && <div className="data-state-banner" role="alert"><span>{permissionError}</span><button type="button" className="btn" onClick={() => void refreshPermissions()}><RefreshCw size={13} /> 刷新审批</button></div>}
       {permissionNotice && <div className="data-state-banner" role="status">{permissionNotice}</div>}

@@ -7,9 +7,20 @@ import type { PackAssets, PetGenDone, PetGenProgress, PetGenStartInput } from '.
 import type { PetDragPosition, PetSayPayload, PetStateSnapshot, PetThrowVelocity, PetWindowEvent } from './pet'
 import type { OAuthStartResult, OAuthStatusResult, PresetProbeResult, SubscriptionAccountView, SubscriptionProvider } from './subscriptions'
 import type { WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput } from './workspace-memory'
+import type { RuleScope, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult } from './workspace-rules'
 import type { AgentRevisionRecord, WorkerReviewRecord, WorkerReviewSummary } from './team-evolution'
 import type { InnerCouncilRecord } from './inner-council'
 export type { MeetingCreateInput } from './meeting'
+export type {
+  EffectiveWorkspaceRule,
+  RuleScope,
+  RuleTarget,
+  WorkspaceRuleEntry,
+  WorkspaceRulePreset,
+  WorkspaceRuleUpsertInput,
+  WorkspaceRulesListResult,
+  WorkspaceRulesMutationResult
+} from './workspace-rules'
 export type {
   InnerCouncilMemberInput,
   InnerCouncilMemberRecord,
@@ -421,6 +432,13 @@ export interface AgentDeckApi {
     memorySetPinned?: (dir: string, id: string, pinned: boolean) => Promise<WorkspaceMemoryMutationResult>
     /** 打开工作区记忆在共享目录的落盘文件夹 */
     memoryOpenDir?: (dir: string) => Promise<IpcResult>
+    /** 工作区开发规则（用户唯一可编辑 · 全局 + 工作区双层叠加） */
+    rulesList?: (dir?: string) => Promise<WorkspaceRulesListResult>
+    rulesUpsert?: (dir: string, input: WorkspaceRuleUpsertInput) => Promise<WorkspaceRulesMutationResult>
+    rulesDelete?: (dir: string, scope: RuleScope, id: string) => Promise<WorkspaceRulesMutationResult>
+    rulesSetEnabled?: (dir: string, scope: RuleScope, id: string, enabled: boolean) => Promise<WorkspaceRulesMutationResult>
+    rulesSetGlobalMuted?: (dir: string, globalRuleId: string, muted: boolean) => Promise<{ ok: boolean; error?: string }>
+    rulesOpenDir?: (dir?: string, scope?: RuleScope) => Promise<IpcResult>
   }
   notify: (title: string, body: string) => void
   /** 主进程平台（preload 白名单注入的只读字面量）：渲染层据此选 sharedPathKey 的
@@ -595,9 +613,9 @@ export interface AgentDeckApi {
   }
   updates: {
     getState: () => Promise<UpdateStateSnapshot>
-    check: () => Promise<UpdateStateSnapshot>            // 手动检查（两通道，串行）
+    check: () => Promise<UpdateStateSnapshot>            // 手动检查（三通道，串行）
     apply: (channel: UpdateChannel) => Promise<IpcResult>
-    /** 一键更新：按 renderer→payload→shell 顺序编排（壳只 staging，确认仍走 apply('shell')） */
+    /** 一键更新：空闲态一次点击完成 shell/payload/renderer 全部待更新项（最多一次重启）；有任务在跑时仅下载暂存 */
     applyAll: () => Promise<IpcResult>
     rollback: (channel: UpdateChannel) => Promise<IpcResult>  // 指针回退上一保留版本
     onState: (cb: (snapshot: UpdateStateSnapshot) => void) => () => void
@@ -606,15 +624,21 @@ export interface AgentDeckApi {
 
 export type UpdateChannel = 'renderer' | 'payload' | 'shell'
 export type UpdatePhase = 'idle' | 'checking' | 'downloading' | 'verifying' | 'staged' | 'applying' | 'failed'
+export type PostUpdateStatus = 'checking' | 'complete' | 'has-more' | 'unverified'
 
 export interface UpdateStateSnapshot {
   phase: UpdatePhase
   channel: UpdateChannel | null
   progress?: { receivedBytes: number; totalBytes: number }
   currentVersion: string          // 生效版本（载荷优先，否则壳版本）
+  shellVersion?: string           // 当前运行壳版本（app.getVersion）
   stagedVersion?: string          // 已就绪待应用（空闲门控挂起时）
   activeRendererVersion?: string  // L2 指针生效中的版本（诊断用）
   /** 各通道可更新到的 feed 版本（check 后填充；无则不出现）*/
   available?: { renderer?: string; payload?: string; shell?: string }
+  /** 刚通过热更重启/重载生效的目标版本 */
+  justAppliedVersion?: string
+  /** 重启/重载后的线上复核结论（checking=复核中 / complete=全部完成 / has-more=仍有可更新 / unverified=未能联网复核） */
+  postUpdateStatus?: PostUpdateStatus
   error?: string
 }

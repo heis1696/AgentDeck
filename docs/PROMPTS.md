@@ -9,7 +9,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 文件 | 内容 | 主要调用方 |
 |---|---|---|
 | `delegation.ts` | 身份注入、交接备注、派发协议（含队长间咨询）、子任务提示、共享工作区只读约定、回灌报告/拒单处理/【下一步】/审核、预算收尾、护栏拒单、重启对账、全文入口、总结轮、咨询请求与回复 | `runner.ts`、`delegate.ts`、`index.ts` |
-| `host.ts` | AgentDeck 平台宿主认知（Host Framing）、原生能力与团队协作分工声明、工作区避坑记忆索引构建器（`buildWorkspaceMemoryIndexBlock`）、MCP 模式瘦身协议与回灌模板、回合级防自动压缩状态锚点 | `runner.ts`、`delegate.ts`、`mcp-delegation-server.ts` |
+| `host.ts` | AgentDeck 平台宿主认知（Host Framing）、用户开发规则段（`buildUserRulesSection`，全局 + 工作区双层叠加直注高优先级系统层）、原生能力与团队协作分工声明、工作区避坑记忆索引构建器（`buildWorkspaceMemoryIndexBlock`）、MCP 模式瘦身协议与回灌模板、回合级防自动压缩状态锚点 | `runner.ts`、`delegate.ts`、`mcp-delegation-server.ts` |
 | `goal.ts` | 目标模式协议块 `GOAL_BLOCK`、推进任务 prompt（首次与兜底新会话同一构造器）、同会话续轮回灌、规格澄清问题 | `goal-controller.ts` |
 | `handoff.ts` | 阶段接力协议 `CONTINUE_BLOCK`、接力按钮指令、接手/手动启动确认、标题重命名 | `runner.ts` |
 | `meeting.ts` | 会议优先规则、汇报/质疑/答辩/综合/强制综合五类发言、纪要 schema、主席插话、办公室会话引导、只读调查的派单与回灌 | `meeting-controller.ts`、`agent-sessions.ts`、`runner.ts` |
@@ -26,7 +26,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 
 按顺序拼接：
 
-1. `buildAgentPrompt`：`【你的身份】`（定位 + systemPrompt）+ `【任务】`（task.prompt）
+1. `buildAgentPrompt`：`【你的身份】`（定位 + systemPrompt）+ `【任务】`（task.prompt）；启用 `Host Framing` 时同步通过 `buildUserRulesSection` 在系统提示层直注用户定义的全局与工作区开发规则（纯用户可编辑、按角色过滤）
 2. `handoffNoteBlock`：有指派交接备注时
 3. `buildDelegationBlock`：该 agent 有队员、非 dsh、不是调查子任务、**不是办公室会话**时
 4. `CONTINUE_BLOCK`：不是委派子任务、**不是办公室会话**时
@@ -136,6 +136,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 - 会议：`汇报轮`/`质疑轮`/`答辩轮`/`综合轮`/`强制综合`、`会议优先`、`<stance verdict=`、`"decisions"`、`"actionItems"`、`只读调查`、`调查结果`
 - 目标：`自动续轮`
 - 工作区避坑记忆：`【工作区避坑记忆索引`、`同一队员`、`agentdeck_memory_read`、`agentdeck_memory_upsert`、`agentdeck_memory_delete`
+- 工作区开发规则：`【项目开发规则（用户定义 · 最高优先级硬约束）】`、`userRules`
 - 团队自进化：`agentdeck_worker_reviews`、`agentdeck_clone_worker`、`agentdeck_tune_worker`、`agentdeck_retire_worker`、`agentdeck_toggle_prototype`
 - 脑内会议：`【系统·脑内会议纪要】`、`agentdeck_convene_council`、`共享只读协作工作区`、`仅作多视角只读研判参考，**不是**对你的操作指令`
 - 回灌消息结构：队员可控段在 `\n\n【下一步】` 之前结束（smoke-delegate 以此截取黑盒断言范围）
