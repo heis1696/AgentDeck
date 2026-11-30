@@ -1,6 +1,6 @@
 // 渲染层 API 封装：window.agentdeck 的类型 + 常用 hooks
 import { useEffect, useState, useCallback, useRef, useMemo } from 'react'
-import type { AgentDeckApi, AgentInfo, AgentModelCatalog, FileDiffResult, PresetInfo, PermissionRequest } from '../../shared/contracts'
+import type { AgentDeckApi, AgentInfo, AgentModelCatalog, FileDiffResult, InnerCouncilRecord, PresetInfo, PermissionRequest } from '../../shared/contracts'
 import type { Task, TaskEvent, AppSettings, Issue, Run, Comment, Automation, RuntimeSnapshot, AnalyticsSummary, IssuePriority, IssueStatus, RunTrigger } from '../../shared/types'
 import type { PackAssets, PetSayPayload, PetStateSnapshot } from '../../shared/pet'
 import { createDeltaList } from './data-store'
@@ -8,7 +8,7 @@ import type { DeltaList } from './data-store'
 import { useDeltaCatalog, type DeltaCatalogSources } from './hooks/useDeltaCatalog'
 
 /** 队员（agent 身份）——与主进程 agents.ts 的 Agent 对齐 */
-export type { AgentInfo, AgentModelCatalog }
+export type { AgentInfo, AgentModelCatalog, InnerCouncilRecord }
 
 /** 锻造师（agent 生成器）草稿契约——与 src/shared/forge.ts 对齐 */
 export type { AgentDraft, DraftResult, ImproveOutcome, ImproveResult, ImportResult, ExportResult, EvaluateVerdict, EvaluateOutcome, EvaluateResult } from '../../shared/forge'
@@ -50,6 +50,78 @@ export function workspaceListEntries(dir: string, subdir: string): Promise<impor
 export type { WorkspaceFileRead } from '../../shared/contracts'
 export function workspaceReadFile(dir: string, file: string): Promise<import('../../shared/contracts').WorkspaceFileRead> {
   return bridge.workspace.readFile(dir, file)
+}
+
+/** 工作区避坑记忆（workspace:memory*）：列表、增改、删除、锁定、打开落盘目录 */
+export type {
+  MemoryCategory,
+  WorkspaceMemoryEntryView,
+  WorkspaceMemoryListResult,
+  WorkspaceMemoryMutationResult,
+  WorkspaceMemoryUpsertInput
+} from '../../shared/contracts'
+const MEMORY_UNSUPPORTED_ERROR = '当前运行环境暂不支持工作区记忆（请重启以加载新版 preload）'
+export function workspaceMemoryList(dir: string): Promise<import('../../shared/contracts').WorkspaceMemoryListResult> {
+  const fn = bridge?.workspace?.memoryList
+  return typeof fn === 'function'
+    ? fn(dir)
+    : Promise.resolve({ ok: false, code: 'read-failed', error: MEMORY_UNSUPPORTED_ERROR, entries: [] })
+}
+export function workspaceMemoryUpsert(dir: string, input: import('../../shared/contracts').WorkspaceMemoryUpsertInput): Promise<import('../../shared/contracts').WorkspaceMemoryMutationResult> {
+  const fn = bridge?.workspace?.memoryUpsert
+  return typeof fn === 'function'
+    ? fn(dir, input)
+    : Promise.resolve({ ok: false, code: 'io-failed', error: MEMORY_UNSUPPORTED_ERROR })
+}
+export function workspaceMemoryDelete(dir: string, id: string): Promise<import('../../shared/contracts').WorkspaceMemoryMutationResult> {
+  const fn = bridge?.workspace?.memoryDelete
+  return typeof fn === 'function'
+    ? fn(dir, id)
+    : Promise.resolve({ ok: false, code: 'io-failed', error: MEMORY_UNSUPPORTED_ERROR })
+}
+export function workspaceMemorySetPinned(dir: string, id: string, pinned: boolean): Promise<import('../../shared/contracts').WorkspaceMemoryMutationResult> {
+  const fn = bridge?.workspace?.memorySetPinned
+  return typeof fn === 'function'
+    ? fn(dir, id, pinned)
+    : Promise.resolve({ ok: false, code: 'io-failed', error: MEMORY_UNSUPPORTED_ERROR })
+}
+export function workspaceMemoryOpenDir(dir: string): Promise<import('../../shared/contracts').IpcResult> {
+  const fn = bridge?.workspace?.memoryOpenDir
+  return typeof fn === 'function'
+    ? fn(dir)
+    : Promise.resolve({ ok: false, error: MEMORY_UNSUPPORTED_ERROR })
+}
+
+/** 团队自进化（审核战绩 / 修订快照 / 锁定 / 原型启停）：均兼容旧版 preload */
+export type {
+  AgentRevisionRecord,
+  WorkerReviewRecord,
+  WorkerReviewSummary
+} from '../../shared/contracts'
+
+export function subscribeAgentsUpdated(cb: (agents: AgentInfo[]) => void): () => void {
+  const fn = bridge?.agents?.onUpdated
+  return typeof fn === 'function' ? fn(cb) : () => {}
+}
+export function fetchAgentReviews(opts?: { workerId?: string; workspaceDir?: string }): Promise<{ ok: boolean; summaries: Record<string, import('../../shared/contracts').WorkerReviewSummary>; records?: import('../../shared/contracts').WorkerReviewRecord[]; error?: string }> {
+  const fn = bridge?.agents?.reviews
+  return typeof fn === 'function' ? fn(opts) : Promise.resolve({ ok: true, summaries: {} })
+}
+export function fetchAgentRevisions(agentId: string): Promise<{ ok: boolean; revisions: import('../../shared/contracts').AgentRevisionRecord[]; error?: string }> {
+  const fn = bridge?.agents?.revisions
+  return typeof fn === 'function' ? fn(agentId) : Promise.resolve({ ok: true, revisions: [] })
+}
+export function rollbackAgentRevision(agentId: string, revisionId: string): Promise<{ ok: boolean; agents?: AgentInfo[]; error?: string }> {
+  const fn = bridge?.agents?.rollback
+  return typeof fn === 'function' ? fn(agentId, revisionId) : Promise.resolve({ ok: false, error: '当前运行环境暂不支持回滚（请重启以加载新版 preload）' })
+}
+export function toggleAgentLock(agentId: string, locked: boolean): Promise<{ ok: boolean; agents?: AgentInfo[]; error?: string }> {
+  const fn = bridge?.agents?.toggleLock
+  return typeof fn === 'function' ? fn(agentId, locked) : Promise.resolve({ ok: false, error: '当前运行环境暂不支持锁定（请重启以加载新版 preload）' })
+}
+export function toggleLeaderPrototype(leaderId: string, prototypeId: string, active: boolean): Promise<{ ok: boolean; agents?: AgentInfo[]; error?: string }> {
+  const fn = bridge?.agents?.togglePrototype
+  return typeof fn === 'function' ? fn(leaderId, prototypeId, active) : Promise.resolve({ ok: false, error: '当前运行环境暂不支持原型开关（请重启以加载新版 preload）' })
 }
 
 /** 数据面实例序号：useTasks 每个实例一个稳定 source，与 version 合成目录提交戳 */

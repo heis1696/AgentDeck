@@ -329,6 +329,32 @@ function AdvancedSection() {
           hint="领队→子领队→队员的最大委派深度"
           onCommit={(v) => save({ delegateMaxDepth: v })}
         />
+        <TuningNumber
+          label="单领队全局专职分身上限" min={0} max={30}
+          value={num(settings.maxGlobalClonesPerLeader, 6)}
+          hint="领队可基于通用原型 Copy 派生的全局专职分身数量上限（默认 6）"
+          onCommit={(v) => save({ maxGlobalClonesPerLeader: v })}
+        />
+        <TuningNumber
+          label="单领队工作区专属分身上限" min={0} max={20}
+          value={num(settings.maxWorkspaceClonesPerLeader, 4)}
+          hint="领队在单个工作区内可 Copy 派生的工作区专属分身数量上限（默认 4）"
+          onCommit={(v) => save({ maxWorkspaceClonesPerLeader: v })}
+        />
+        <TuningNumber
+          label="单任务脑内会议次数上限" min={0} max={10}
+          value={num(settings.maxCouncilsPerTask, 3)}
+          hint="单个任务内领队最多可发起几场可见脑内会议（0 = 禁用，默认 3）"
+          onCommit={(v) => save({ maxCouncilsPerTask: v })}
+        />
+        <label className="field row-field toggle-field">
+          <input
+            type="checkbox"
+            checked={Boolean(settings.consultEnabled)}
+            onChange={(e) => save({ consultEnabled: e.target.checked })}
+          />
+          <span>启用旧版跨队长静默咨询（默认关闭；已被可见脑内会议替代）</span>
+        </label>
       </section>
 
       <section className="settings-card">

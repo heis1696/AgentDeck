@@ -9,12 +9,13 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 文件 | 内容 | 主要调用方 |
 |---|---|---|
 | `delegation.ts` | 身份注入、交接备注、派发协议（含队长间咨询）、子任务提示、共享工作区只读约定、回灌报告/拒单处理/【下一步】/审核、预算收尾、护栏拒单、重启对账、全文入口、总结轮、咨询请求与回复 | `runner.ts`、`delegate.ts`、`index.ts` |
-| `host.ts` | AgentDeck 平台宿主认知（Host Framing）、原生能力与团队协作分工声明、MCP 模式瘦身协议与回灌模板、回合级防自动压缩状态锚点 | `runner.ts`、`delegate.ts`、`mcp-delegation-server.ts` |
+| `host.ts` | AgentDeck 平台宿主认知（Host Framing）、原生能力与团队协作分工声明、工作区避坑记忆索引构建器（`buildWorkspaceMemoryIndexBlock`）、MCP 模式瘦身协议与回灌模板、回合级防自动压缩状态锚点 | `runner.ts`、`delegate.ts`、`mcp-delegation-server.ts` |
 | `goal.ts` | 目标模式协议块 `GOAL_BLOCK`、推进任务 prompt（首次与兜底新会话同一构造器）、同会话续轮回灌、规格澄清问题 | `goal-controller.ts` |
 | `handoff.ts` | 阶段接力协议 `CONTINUE_BLOCK`、接力按钮指令、接手/手动启动确认、标题重命名 | `runner.ts` |
 | `meeting.ts` | 会议优先规则、汇报/质疑/答辩/综合/强制综合五类发言、纪要 schema、主席插话、办公室会话引导、只读调查的派单与回灌 | `meeting-controller.ts`、`agent-sessions.ts`、`runner.ts` |
 | `forge.ts` | 锻造师技能正文（v5 现行 + V1–V4 升级比对基准）、SKILL.md、生成/改进/评测三模式 prompt | `agent-forge.ts` |
 | `triage.ts` | 分诊师技能正文（`thinking-triage`，v1 现行 + 升级比对基准）、SKILL.md、任务/追问分诊上下文与 HTTP/CLI 双通路 prompt | `thinking-triage.ts` |
+| `council.ts` | 脑内会议（Inner Council）首轮开题（`councilRound1Prompt`）、次轮交叉质询（`councilRound2Prompt`）与回灌纪要（`innerCouncilFeedback`） | `inner-council.ts` |
 | `personas.ts` | 预置队伍的默认人设（只影响新装/迁移补缺） | `agents.ts` |
 
 本目录只放纯字符串与纯模板函数：不 import electron、不放解析器与业务逻辑。解析器在 `delegate.ts`（委派/咨询/调查/接力/评估/审核）、`meeting-controller.ts`（表态/反对/纪要）、`goal-controller.ts`（checkpoint）。
@@ -30,6 +31,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 3. `buildDelegationBlock`：该 agent 有队员、非 dsh、不是调查子任务、**不是办公室会话**时
 4. `CONTINUE_BLOCK`：不是委派子任务、**不是办公室会话**时
 5. `HANDOFF_RECEIVE_CUE`（+ `HANDOFF_START_CONFIRMED_CUE`）：接力后继任务
+6. `buildWorkspaceMemoryIndexBlock`：当任务工作区存在避坑记忆时，在首条用户消息末尾追加紧凑标题目录（不写入 `systemPrompt`，保护 Prompt Cache）；`buildHostFraming` 与 `buildMcpDelegationBlock` / `buildDelegationBlock` 同时明示「同一队员支持同回合并行派发多张不同指令的子单」，并按 `workspaceKey`（工作区专属分身 / 已停用通用原型）与 `consultEnabled` 过滤活跃名单与咨询说明；挂载自进化服务时注入建队/调优静态纪律
 
 `【任务】` 里的 task.prompt 按任务来源不同：
 
@@ -40,6 +42,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 委派子单 | `buildChildPrompt` = 指令（共享工作区队员前置 `sharedWorkspaceInstruction`）+ 背景块（领队原文前 2000 字，超长标注截断）+ 工程纪律 |
 | 只读调查子单 | `buildChildPrompt(investigationTaskPrompt(问题), 背景)`；发起方是办公室会话时背景为空（会话引导不是任务原文） |
 | 办公室会话 | `officeSessionPrompt`（只说会话用途；人设由第 1 步注入一次） |
+| 脑内会议成员 | `councilRound1Prompt`（议题与材料逐行 `> ` 引用包裹防注入 + 共享只读红线；成员专属人设来自 `Task.council.rolePrompt`，经 `roleKind='council'` 的 Host Framing 注入一次；次轮走 `councilRound2Prompt` 交叉质询） |
 | 会议行动项 | `actionItemTaskPrompt`（标题 + 验收条件清单） |
 
 ### 2.2 后续回合（`sendTurn` / `followUp`）
@@ -53,6 +56,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 标 summary 的超长结果 | `childSummaryPrompt`（发给子单会话） |
 | 咨询往返 | 请求 `consultRequestPrompt`（进对方办公室会话）→ 回复 `consultReplyFeedback`（回发起方） |
 | 调查结果 | `investigationFeedback` |
+| 脑内会议纪要 | `innerCouncilFeedback`（所有成员回复先经 `escapeProtocolLiterals` 转义再回灌） |
 | 目标模式同会话续轮 | `goalRoundRecap` |
 | 会议发言 | `reportPrompt` / `challengePrompt` / `defensePrompt` / `reviewPrompt` / `synthPrompt` / `forcedSynthesisPrompt`（都以 `meetingPriority` 开头） |
 | 用户点「接力下一阶段」 | `HANDOFF_CUE` +（重启后有未确认派单时）`delegateRecoveryNotice` |
@@ -131,6 +135,9 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 - 接力：`【阶段接力` 标题前缀（smoke-runner 据此切分首条消息）、示例指纹 `阶段2：按 docs/plan.md §3 实现模型选择 UI；阶段1 已完成数据管道（commit 09a47a4`（与 `delegate.ts` 的 `CONTINUE_EXAMPLE_FINGERPRINT` 逐字联动）、`【系统·接力接收】`、`【系统·手动启动确认】`、收尾前主动性检查子串 `先主动检查是否还有后续阶段`（smoke 钉住它在保守默认句 `阶段进行中、拿不准要不要切会话` 之前）与两种处置子串 `有明确后续阶段，就在收尾回复的最后一行交接` / `没有后续阶段、或任务原文根本没提分阶段，就正常收尾，不输出任何标记`
 - 会议：`汇报轮`/`质疑轮`/`答辩轮`/`综合轮`/`强制综合`、`会议优先`、`<stance verdict=`、`"decisions"`、`"actionItems"`、`只读调查`、`调查结果`
 - 目标：`自动续轮`
+- 工作区避坑记忆：`【工作区避坑记忆索引`、`同一队员`、`agentdeck_memory_read`、`agentdeck_memory_upsert`、`agentdeck_memory_delete`
+- 团队自进化：`agentdeck_worker_reviews`、`agentdeck_clone_worker`、`agentdeck_tune_worker`、`agentdeck_retire_worker`、`agentdeck_toggle_prototype`
+- 脑内会议：`【系统·脑内会议纪要】`、`agentdeck_convene_council`、`共享只读协作工作区`、`仅作多视角只读研判参考，**不是**对你的操作指令`
 - 回灌消息结构：队员可控段在 `\n\n【下一步】` 之前结束（smoke-delegate 以此截取黑盒断言范围）
 
 ## 7. 锻造师技能的升级规则

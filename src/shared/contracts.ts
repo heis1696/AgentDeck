@@ -6,7 +6,42 @@ import type { Meeting, MeetingCreateInput, MeetingTurnDetail, MeetingTurnReadQue
 import type { PackAssets, PetGenDone, PetGenProgress, PetGenStartInput } from './pet'
 import type { PetDragPosition, PetSayPayload, PetStateSnapshot, PetThrowVelocity, PetWindowEvent } from './pet'
 import type { OAuthStartResult, OAuthStatusResult, PresetProbeResult, SubscriptionAccountView, SubscriptionProvider } from './subscriptions'
+import type { WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput } from './workspace-memory'
+import type { AgentRevisionRecord, WorkerReviewRecord, WorkerReviewSummary } from './team-evolution'
+import type { InnerCouncilRecord } from './inner-council'
 export type { MeetingCreateInput } from './meeting'
+export type {
+  InnerCouncilMemberInput,
+  InnerCouncilMemberRecord,
+  InnerCouncilMemberStatus,
+  InnerCouncilRecord,
+  InnerCouncilRequest,
+  InnerCouncilRoundEntry,
+  InnerCouncilStatus,
+  TaskCouncilMeta
+} from './inner-council'
+export type {
+  AgentRevisionRecord,
+  AgentRevisionSnapshot,
+  CloneWorkerInput,
+  TeamEvolutionLimits,
+  TuneWorkerInput,
+  WorkerReviewRecord,
+  WorkerReviewSummary
+} from './team-evolution'
+export type {
+  MemoryActor,
+  MemoryCategory,
+  MemoryFreshnessState,
+  MemoryRefAnchor,
+  WorkspaceMemoryEntry,
+  WorkspaceMemoryEntryView,
+  WorkspaceMemoryFreshness,
+  WorkspaceMemoryIndexItem,
+  WorkspaceMemoryListResult,
+  WorkspaceMemoryMutationResult,
+  WorkspaceMemoryUpsertInput
+} from './workspace-memory'
 import type {
   CatalogEntry,
   DiscoveredAsset,
@@ -67,6 +102,16 @@ export interface AgentInfo {
   role?: string
   systemPrompt?: string
   subordinates?: string[]
+  /** 源通用原型 ID（非空表示由领队 Copy 派生的专职队员） */
+  derivedFrom?: string
+  /** 派生此队员的领队 ID */
+  ownerLeaderId?: string
+  /** 工作区作用域键列表（空/缺省 = 全局专职；非空 = 仅匹配工作区可见） */
+  workspaceKeys?: string[]
+  /** 用户锁定标记（true 时领队不可再自动改写或退役） */
+  locked?: boolean
+  /** 领队已停用的通用原型 ID 列表（需存在全局替代者才允许停用） */
+  mutedPrototypes?: string[]
 }
 
 export interface AgentModelCatalog {
@@ -337,6 +382,13 @@ export interface AgentDeckApi {
     onUpdated: (cb: (meeting: Meeting) => void) => () => void
     onDeleted: (cb: (meetingId: string) => void) => () => void
   }
+  councils?: {
+    list: (parentTaskId?: string) => Promise<InnerCouncilRecord[]>
+    get: (councilId: string) => Promise<InnerCouncilRecord | null>
+    cancel: (councilId: string) => Promise<IpcResult>
+    onUpdated: (cb: (council: InnerCouncilRecord) => void) => () => void
+    onDeleted: (cb: (councilId: string) => void) => () => void
+  }
   automations: {
     list: () => Promise<Automation[]>
     create: (input: Omit<Automation, 'id' | 'createdAt' | 'lastRunAt' | 'nextRunAt'>) => Promise<Automation>
@@ -359,6 +411,16 @@ export interface AgentDeckApi {
     listEntries: (dir: string, subdir: string) => Promise<WorkspaceEntriesResult>
     /** 读文件（文件浏览 tab）：相对路径、realpath 防越界、512KB 上限、二进制拒绝 */
     readFile: (dir: string, path: string) => Promise<WorkspaceFileRead>
+    /** 工作区避坑记忆：列表（含实时鲜度） */
+    memoryList?: (dir: string) => Promise<WorkspaceMemoryListResult>
+    /** 工作区避坑记忆：新建或更新 */
+    memoryUpsert?: (dir: string, input: WorkspaceMemoryUpsertInput) => Promise<WorkspaceMemoryMutationResult>
+    /** 工作区避坑记忆：删除 */
+    memoryDelete?: (dir: string, id: string) => Promise<WorkspaceMemoryMutationResult>
+    /** 工作区避坑记忆：锁定/解锁（用户保护） */
+    memorySetPinned?: (dir: string, id: string, pinned: boolean) => Promise<WorkspaceMemoryMutationResult>
+    /** 打开工作区记忆在共享目录的落盘文件夹 */
+    memoryOpenDir?: (dir: string) => Promise<IpcResult>
   }
   notify: (title: string, body: string) => void
   /** 主进程平台（preload 白名单注入的只读字面量）：渲染层据此选 sharedPathKey 的
@@ -379,6 +441,18 @@ export interface AgentDeckApi {
     importMd: () => Promise<ImportResult>
     /** 导出 agent 为 .md（Claude subagent 格式，另存对话框） */
     exportMd: (agentId: string) => Promise<ExportResult>
+    /** 订阅主进程队员名册变更（如领队后台派生/调优后实时刷新 UI） */
+    onUpdated?: (cb: (agents: AgentInfo[]) => void) => () => void
+    /** 查询队员审核战绩汇总与明细 */
+    reviews?: (opts?: { workerId?: string; workspaceDir?: string }) => Promise<{ ok: boolean; summaries: Record<string, WorkerReviewSummary>; records?: WorkerReviewRecord[]; error?: string }>
+    /** 查询指定队员的修订历史快照 */
+    revisions?: (agentId: string) => Promise<{ ok: boolean; revisions: AgentRevisionRecord[]; error?: string }>
+    /** 回滚指定队员到某个历史修订快照 */
+    rollback?: (agentId: string, revisionId: string) => Promise<{ ok: boolean; agents?: AgentInfo[]; error?: string }>
+    /** 锁定或解锁队员（防止领队自动修改/退役） */
+    toggleLock?: (agentId: string, locked: boolean) => Promise<{ ok: boolean; agents?: AgentInfo[]; error?: string }>
+    /** 恢复或停用领队名下的通用原型 */
+    togglePrototype?: (leaderId: string, prototypeId: string, active: boolean) => Promise<{ ok: boolean; agents?: AgentInfo[]; error?: string }>
   }
   triage?: {
     assess: (input: TriageAssessInput) => Promise<TriageAssessResult>

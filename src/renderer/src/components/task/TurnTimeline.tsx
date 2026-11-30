@@ -1,6 +1,6 @@
 import { AlertCircle, ArrowDown, Check, ChevronDown, ChevronRight, ChevronUp, Copy, Search, Terminal, Undo2, Wrench, X, Zap } from 'lucide-react'
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react'
-import { ConsultCard, ContinueCard, DelegateCard, InvestigateCard, Markdown, ReviewChip, RoundChip, renderStreamingMarkers } from '../Markdown'
+import { ConsultCard, ContinueCard, CouncilCard, DelegateCard, InvestigateCard, Markdown, ReviewChip, RoundChip, renderStreamingMarkers } from '../Markdown'
 import { bridge, fmtDuration, fmtTime } from '../../api'
 import { PARKED_QUEUED_LABEL } from '../../labels'
 import type { ProtocolActionData, Task, TaskEvent } from '../../../../shared/types'
@@ -106,6 +106,7 @@ function turnTime(turn: Turn): number {
 
 /** MCP 结构化协作动作渲染（与 Markdown XML 通道共用同一套特殊卡片/芯片视觉） */
 function ProtocolActionCard({ action }: { action: ProtocolActionData }) {
+  const { taskId, dockRootId } = useContext(TimelineOptionsContext)
   switch (action.kind) {
     case 'delegate':
       return <DelegateCard to={action.to} reason={action.reason} prompt={action.prompt} />
@@ -119,6 +120,24 @@ function ProtocolActionCard({ action }: { action: ProtocolActionData }) {
       return <ConsultCard to={action.to} reason={action.reason} prompt={action.prompt} />
     case 'investigate':
       return <InvestigateCard to={action.to} reason={action.reason} prompt={action.prompt} />
+    case 'council':
+      return (
+        <CouncilCard
+          topic={action.topic}
+          rounds={action.rounds}
+          members={action.members}
+          onOpen={() => {
+            const item = {
+              id: `council:${action.councilId}`,
+              kind: 'council' as const,
+              title: `脑内会议 · ${action.topic.slice(0, 18)}`,
+              payload: { taskId, councilId: action.councilId }
+            }
+            if (dockRootId) ui.dock.open(item, { rootId: dockRootId })
+            else ui.dock.open(item)
+          }}
+        />
+      )
   }
 }
 
@@ -319,6 +338,8 @@ function turnSearchText(turn: Turn): string {
         parts.push(a.outcome, a.reason ?? '')
       } else if (a.kind === 'review') {
         parts.push(a.of, a.verdict, a.note ?? '')
+      } else if (a.kind === 'council') {
+        parts.push(a.topic, ...a.members.flatMap((m) => [m.name, m.backend, m.rolePrompt]))
       }
     } else for (const event of item.work) if (event.text) parts.push(event.text)
   }

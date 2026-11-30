@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowUpRight, ChevronDown, ChevronRight, Clock3, FolderOpen, ListTodo, LoaderCircle, MessagesSquare, RefreshCw, Target, Zap } from 'lucide-react'
-import { bridge, getTaskWhenReady, type AgentInfo } from '../api'
+import { ArrowUpRight, BookMarked, ChevronDown, ChevronRight, Clock3, FolderOpen, ListTodo, LoaderCircle, MessagesSquare, RefreshCw, Target, Zap } from 'lucide-react'
+import { bridge, getTaskWhenReady, workspaceMemoryList, type AgentInfo } from '../api'
 import { isComposingKey, ui } from '../ui/interaction-center'
 import { useInteractionSelector } from '../hooks/useInteraction'
 import { captains } from './meeting/captains'
 import { AgentPicker } from './AgentPicker'
 import { WorkspaceGitCard } from './WorkspaceGitCard'
+import { WorkspaceMemoryDrawer } from './WorkspaceMemoryDrawer'
 import { WorkspaceFileMenu, FILE_MENU_LISTBOX_ID, fileMenuOptionId } from './WorkspaceFileMenu'
 import { useFileReferenceMenu } from '../hooks/useFileReferenceMenu'
 import type { Task } from '../../../shared/types'
@@ -89,6 +90,9 @@ export function WorkspaceView({ onCreated, workspaceDir, onPickWorkspace }: { on
   const [agentsLoading, setAgentsLoading] = useState(true)
   const [agentsError, setAgentsError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [memoryOpen, setMemoryOpen] = useState(false)
+  const [memoryTick, setMemoryTick] = useState(0)
+  const [memorySummary, setMemorySummary] = useState<{ total: number; stale: number } | null>(null)
   const promptRef = useRef<HTMLTextAreaElement>(null)
   const agentRequestRef = useRef(0)
   // @ 文件引用补全（吸收 ZCode 输入壳 mention 面板）：状态机抽在 useFileReferenceMenu，与追问框共用
@@ -148,6 +152,20 @@ export function WorkspaceView({ onCreated, workspaceDir, onPickWorkspace }: { on
   useEffect(() => { draft.prompt = prompt }, [prompt])
   useEffect(() => { draft.workdir = workdir }, [workdir])
   useEffect(() => { if (workspaceDir && workspaceDir !== workdir) setWorkdir(workspaceDir) }, [workspaceDir])
+  useEffect(() => {
+    const dir = workdir.trim()
+    if (!dir) { setMemorySummary(null); return }
+    let alive = true
+    workspaceMemoryList(dir)
+      .then((res) => {
+        if (!alive) return
+        if (!res.ok) { setMemorySummary(null); return }
+        const stale = res.entries.filter((entry) => entry.freshness.state !== 'fresh').length
+        setMemorySummary({ total: res.entries.length, stale })
+      })
+      .catch(() => { if (alive) setMemorySummary(null) })
+    return () => { alive = false }
+  }, [workdir, memoryTick])
   useEffect(() => { draft.agentId = agentId }, [agentId])
   useEffect(() => { draft.handoff = handoff }, [handoff])
   useEffect(() => { draft.completion = completion }, [completion])
@@ -440,7 +458,23 @@ export function WorkspaceView({ onCreated, workspaceDir, onPickWorkspace }: { on
         </div>
         <div className="workspace-context">
           <div><span className="context-label">当前工作区</span><strong title={workdir}>{workdir ? workdir.split(/[\\/]/).pop() : '尚未选择'}</strong></div>
-          <button className="btn" onClick={onPickWorkspace} title="选择工作区"><FolderOpen size={14} aria-hidden="true" /> 更换</button>
+          <div className="workspace-context-actions">
+            {workdir.trim() && (
+              <button
+                type="button"
+                className="btn workspace-memory-btn"
+                onClick={() => setMemoryOpen(true)}
+                title="查看或维护当前工作区的避坑记忆（跨任务、跨后端共享）"
+              >
+                <BookMarked size={14} aria-hidden="true" />
+                <span>记忆{memorySummary ? ` (${memorySummary.total})` : ''}</span>
+                {memorySummary && memorySummary.stale > 0 && (
+                  <span className="workspace-memory-alert" title={`${memorySummary.stale} 条记忆关联文件已变化或缺失`} />
+                )}
+              </button>
+            )}
+            <button className="btn" onClick={onPickWorkspace} title="选择工作区"><FolderOpen size={14} aria-hidden="true" /> 更换</button>
+          </div>
         </div>
         {/* 工作区做实：选定目录即显示 git 真实状态（分支/未提交/最近提交），派单前看清目录现状 */}
         <WorkspaceGitCard dir={workdir.trim()} />
@@ -484,6 +518,12 @@ export function WorkspaceView({ onCreated, workspaceDir, onPickWorkspace }: { on
           Enter 发送 · Shift+Enter 换行 · 权限模式跟随设置
         </p>
       </div>
+      <WorkspaceMemoryDrawer
+        open={memoryOpen}
+        dir={workdir.trim()}
+        onClose={() => setMemoryOpen(false)}
+        onChanged={() => setMemoryTick((tick) => tick + 1)}
+      />
     </div>
   )
 }

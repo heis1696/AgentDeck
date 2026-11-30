@@ -15,7 +15,7 @@ import { jsonObject } from './backends/cli-common'
 type JsonRecord = Record<string, unknown>
 /** 外部建单入口不接受内部身份字段：`officeAgentId` 是「这是办公室会话」的唯一运行期判据，
  *  建单侧拿到它就能让一张普通任务跳过派发/咨询/接力协议。与桌面 IPC 的 parseTaskCreate 白名单同一口径。 */
-const INTERNAL_TASK_FIELDS = ['officeAgentId'] as const
+const INTERNAL_TASK_FIELDS = ['officeAgentId', 'council'] as const
 function assertNoInternalIdentity(input: JsonRecord): void {
   const found = INTERNAL_TASK_FIELDS.filter((field) => input[field] !== undefined)
   if (found.length) throw new Error(`任务参数不接受内部字段：${found.join('、')}`)

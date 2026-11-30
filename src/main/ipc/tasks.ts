@@ -137,6 +137,7 @@ export function registerTaskIpc(ctx: IpcContext) {
       return observed.map((item) => item.id)
     })
     if (!deleted) return { ok: false, error: '任务状态已变化，请重试' }
+    ctx.innerCouncil?.deleteForTasks(deleted)
     for (const childId of deleted) await Promise.resolve(ctx.runner.forget?.(childId))
     // 回收该任务（含子任务）的委派 worktree，防累积；失败不阻塞删除，留待启动清扫兜底
     for (const item of worktrees) void removeWorktree(item.worktreePath, item.ownerTaskId, (workdir) => ctx.runner.releaseWorktreeSessions(workdir)).catch(() => {})

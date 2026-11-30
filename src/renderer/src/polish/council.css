@@ -1,0 +1,419 @@
+/* ============================================================
+   脑内会议 / Inner Council 卡片与侧栏分栏样式
+   严格遵循 tokens.css 令牌，零硬编码色值 / 零非令牌 px 字号
+   ============================================================ */
+
+.delegate-card-council {
+  border-left: 3px solid var(--accent);
+}
+
+.council-card-open {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 2px var(--space-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--text-micro);
+  cursor: pointer;
+}
+.council-card-open:hover {
+  background: var(--bg-hover);
+  border-color: var(--accent);
+}
+
+.council-card-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 0 var(--space-2) var(--space-2);
+}
+
+.council-card-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-inset);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+}
+
+.council-card-member-list {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-2);
+}
+
+.council-card-member-item {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 6px 8px;
+  background: var(--bg-inset);
+}
+
+.council-card-member-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+  font-size: var(--text-caption);
+  color: var(--text);
+}
+
+.council-card-member-backend {
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+}
+
+.council-pane {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+.council-pane-empty {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-3);
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+  text-align: center;
+}
+
+.council-switcher {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-raised);
+}
+
+.council-switch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 180px;
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  cursor: pointer;
+}
+.council-switch-pill span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.council-switch-pill.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.council-head {
+  flex-shrink: 0;
+  padding: 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-raised);
+}
+
+.council-title-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.council-title-icon {
+  margin-top: 2px;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.council-title-row h2 {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  color: var(--text);
+  font-size: var(--text-label);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.council-stop-btn {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  font-size: var(--text-micro);
+}
+
+.council-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  margin-top: 8px;
+  font-size: var(--text-micro);
+  color: var(--text-dim);
+}
+
+.council-meta-readonly {
+  margin-left: auto;
+  color: var(--text-faint);
+}
+
+.council-subtabs {
+  display: flex;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.council-subtab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+  cursor: pointer;
+}
+.council-subtab:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.council-subtab.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.council-error {
+  flex-shrink: 0;
+  padding: 8px 12px;
+  background: var(--status-failed-bg);
+  color: var(--status-failed-fg);
+  font-size: var(--text-caption);
+}
+
+.council-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 12px;
+  display: grid;
+  align-content: start;
+  gap: 12px;
+}
+
+.council-context {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  padding: 7px 10px;
+  font-size: var(--text-caption);
+}
+.council-context summary {
+  cursor: pointer;
+  color: var(--text-dim);
+}
+.council-context pre {
+  margin: 6px 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text);
+  font-size: var(--text-micro);
+}
+
+.council-section-title {
+  font-size: var(--text-micro);
+  font-weight: 600;
+  color: var(--text-dim);
+}
+
+.council-roster {
+  display: grid;
+  gap: 8px;
+}
+
+.council-member-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--card-bg);
+  padding: 8px 10px;
+}
+
+.council-member-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-caption);
+}
+
+.council-backend-badge {
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  color: var(--text-dim);
+}
+
+.council-source-tag,
+.council-member-state,
+.council-speech-state {
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+}
+
+.council-live-link {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--bg);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  cursor: pointer;
+}
+.council-live-link:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.council-prompt-box {
+  margin-top: 6px;
+  font-size: var(--text-micro);
+  color: var(--text-dim);
+}
+.council-prompt-box summary {
+  cursor: pointer;
+}
+.council-prompt-box pre {
+  margin: 5px 0 0;
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-inset);
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--text-micro);
+}
+
+.council-round-section {
+  display: grid;
+  gap: 8px;
+}
+
+.council-speeches {
+  display: grid;
+  gap: 10px;
+}
+
+.council-speech {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--card-bg);
+  padding: 10px 12px;
+}
+
+.council-speech-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  font-size: var(--text-caption);
+}
+
+.council-speech-md {
+  font-size: var(--text-caption);
+  line-height: var(--leading-relaxed);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.council-speech-live,
+.council-speech-note,
+.council-muted {
+  font-size: var(--text-caption);
+  color: var(--text-dim);
+}
+
+.council-live-wrap {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.council-live-members {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-raised);
+}
+
+.council-live-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  cursor: pointer;
+}
+.council-live-tab:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.council-live-tab.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.council-live-tab-backend {
+  font-family: var(--font-mono);
+  color: var(--text-faint);
+}
+
+.council-live-pane {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.float-chip.is-council.is-running {
+  border-color: var(--status-running);
+  color: var(--status-running-fg);
+  background: var(--status-running-bg);
+}

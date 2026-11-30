@@ -12,6 +12,7 @@
 import type { Task, ThinkingLevel, ThinkingSource, WorktreeInfo } from '../../shared/types'
 import type { TaskExpectation, TaskStore } from '../store'
 import { parseSparseAttr, sanitizeChildPrompt, MAX_DEPTH, MAX_TOTAL_ROUNDS, type AgentLike, type DelegateCall, type InvestigateCall } from '../delegate'
+import { deriveWorkspaceKeySync, isSubordinateActiveForLeader } from '../../shared/team-evolution'
 import { buildChildPrompt, sharedWorkspaceInstruction, investigationTaskPrompt } from '../prompts'
 import { isOfficeTask } from '../agent-sessions'
 import { probeCurrentBranch, createWorktree, setWorktreeOwner, reclaimWorktree, replayLeaderBaseline, type WorktreeSparseOutcome } from '../git'
@@ -159,7 +160,10 @@ export class ChildSpawner {
     const guardedNote = (text: string) => this.note(taskId, text, expected)
     const team = this.getTeam?.() ?? []
     const me = team.find((a) => a.id === task.agentId)
-    const subs = (me?.subordinates ?? []).map((id) => team.find((a) => a.id === id)).filter(Boolean) as AgentLike[]
+    const workspaceKey = deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir)
+    const subs = (me?.subordinates ?? [])
+      .map((id) => team.find((a) => a.id === id))
+      .filter((a): a is AgentLike => !!a && isSubordinateActiveForLeader(me, a, workspaceKey))
     const target =
       subs.find((a) => a.name.toLowerCase() === call.to.toLowerCase()) ??
       subs.find((a) => a.backend.toLowerCase() === call.to.toLowerCase())

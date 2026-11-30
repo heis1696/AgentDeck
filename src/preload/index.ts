@@ -25,7 +25,7 @@ import type {
   SkillsFromUrlResult,
   SkillsShEntry
 } from '../shared/extensions'
-import type { AgentDeckApi, AgentInfo, AgentModelCatalog, FileDiffResult, GoalCheckpointInput, GoalCreateInput, MeetingCreateInput, PermissionRequest, PresetInfo, SidecarSnapshot, TaskCreateInput, UpdateChannel, UpdateStateSnapshot, WorkspaceEntriesResult, WorkspaceFileRead, WorkspaceGitSummary } from '../shared/contracts'
+import type { AgentDeckApi, AgentInfo, AgentModelCatalog, AgentRevisionRecord, FileDiffResult, GoalCheckpointInput, GoalCreateInput, IpcResult, MeetingCreateInput, PermissionRequest, PresetInfo, SidecarSnapshot, TaskCreateInput, UpdateChannel, UpdateStateSnapshot, WorkerReviewRecord, WorkerReviewSummary, WorkspaceEntriesResult, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput } from '../shared/contracts'
 import type { OAuthStartResult, OAuthStatusResult, PresetProbeResult, SubscriptionAccountView, SubscriptionProvider } from '../shared/subscriptions'
 import type { PackAssets, PetDragPosition, PetGenDone, PetGenProgress, PetGenStartInput, PetSayPayload, PetStateSnapshot, PetThrowVelocity, PetWindowEvent } from '../shared/pet'
 
@@ -174,6 +174,21 @@ const api: AgentDeckApi = {
       return () => ipcRenderer.removeListener('meetings:deleted', h)
     }
   },
+  councils: {
+    list: (parentTaskId?: string): Promise<import('../shared/inner-council').InnerCouncilRecord[]> => invoke('councils:list', parentTaskId),
+    get: (councilId: string): Promise<import('../shared/inner-council').InnerCouncilRecord | null> => invoke('councils:get', councilId),
+    cancel: (councilId: string) => invoke('councils:cancel', councilId) as Promise<IpcResult>,
+    onUpdated: (cb: (council: import('../shared/inner-council').InnerCouncilRecord) => void) => {
+      const h = (_e: unknown, council: import('../shared/inner-council').InnerCouncilRecord) => cb(council)
+      ipcRenderer.on('councils:updated', h)
+      return () => ipcRenderer.removeListener('councils:updated', h)
+    },
+    onDeleted: (cb: (councilId: string) => void) => {
+      const h = (_e: unknown, councilId: string) => cb(councilId)
+      ipcRenderer.on('councils:deleted', h)
+      return () => ipcRenderer.removeListener('councils:deleted', h)
+    }
+  },
   automations: {
     list: (): Promise<Automation[]> => invoke('automations:list'),
     create: (input: Omit<Automation, 'id' | 'createdAt' | 'lastRunAt' | 'nextRunAt'>): Promise<Automation> => invoke('automations:create', input),
@@ -196,7 +211,12 @@ const api: AgentDeckApi = {
   workspace: {
     gitSummary: (dir: string): Promise<WorkspaceGitSummary> => invoke('workspace:gitSummary', dir),
     listEntries: (dir: string, subdir: string): Promise<WorkspaceEntriesResult> => invoke('workspace:listEntries', dir, subdir),
-    readFile: (dir: string, file: string): Promise<WorkspaceFileRead> => invoke('workspace:readFile', dir, file)
+    readFile: (dir: string, file: string): Promise<WorkspaceFileRead> => invoke('workspace:readFile', dir, file),
+    memoryList: (dir: string): Promise<WorkspaceMemoryListResult> => invoke('workspace:memoryList', dir),
+    memoryUpsert: (dir: string, input: WorkspaceMemoryUpsertInput): Promise<WorkspaceMemoryMutationResult> => invoke('workspace:memoryUpsert', dir, input),
+    memoryDelete: (dir: string, id: string): Promise<WorkspaceMemoryMutationResult> => invoke('workspace:memoryDelete', dir, id),
+    memorySetPinned: (dir: string, id: string, pinned: boolean): Promise<WorkspaceMemoryMutationResult> => invoke('workspace:memorySetPinned', dir, id, pinned),
+    memoryOpenDir: (dir: string): Promise<IpcResult> => invoke('workspace:memoryOpenDir', dir)
   },
   notify: (title: string, body: string): void => ipcRenderer.send('notify', { title, body }),
   agents: {
@@ -210,7 +230,22 @@ const api: AgentDeckApi = {
     improve: (agentId: string, feedback: string): Promise<ImproveResult> => invoke('agents:improve', agentId, feedback),
     evaluate: (draft: AgentDraft): Promise<EvaluateResult> => invoke('agents:evaluate', draft),
     importMd: (): Promise<ImportResult> => invoke('agents:import-md'),
-    exportMd: (agentId: string): Promise<ExportResult> => invoke('agents:export-md', agentId)
+    exportMd: (agentId: string): Promise<ExportResult> => invoke('agents:export-md', agentId),
+    onUpdated: (cb: (agents: AgentInfo[]) => void): (() => void) => {
+      const listener = (_e: unknown, list: AgentInfo[]) => cb(list)
+      ipcRenderer.on('agents:updated', listener)
+      return () => ipcRenderer.removeListener('agents:updated', listener)
+    },
+    reviews: (opts?: { workerId?: string; workspaceDir?: string }): Promise<{ ok: boolean; summaries: Record<string, WorkerReviewSummary>; records?: WorkerReviewRecord[]; error?: string }> =>
+      invoke('agents:reviews', opts),
+    revisions: (agentId: string): Promise<{ ok: boolean; revisions: AgentRevisionRecord[]; error?: string }> =>
+      invoke('agents:revisions', agentId),
+    rollback: (agentId: string, revisionId: string): Promise<{ ok: boolean; agents?: AgentInfo[]; error?: string }> =>
+      invoke('agents:rollback', agentId, revisionId),
+    toggleLock: (agentId: string, locked: boolean): Promise<{ ok: boolean; agents?: AgentInfo[]; error?: string }> =>
+      invoke('agents:toggle-lock', agentId, locked),
+    togglePrototype: (leaderId: string, prototypeId: string, active: boolean): Promise<{ ok: boolean; agents?: AgentInfo[]; error?: string }> =>
+      invoke('agents:toggle-prototype', leaderId, prototypeId, active)
   },
   triage: {
     assess: (input: TriageAssessInput): Promise<TriageAssessResult> => invoke('triage:assess', input),

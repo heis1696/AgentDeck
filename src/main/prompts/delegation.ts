@@ -3,6 +3,7 @@
 // AgentLike 是委派域核心类型（定义在 delegate.ts），type-only 引入：编译期擦除，不构成运行时环依赖。
 // 措辞约定（术语表、单一发射点、规则放在决策处）与注入地图见 docs/PROMPTS.md。
 import type { AgentLike } from '../delegate'
+import { isSubordinateActiveForLeader } from '../../shared/team-evolution'
 
 /** 回灌界：队员结果原文 ≤ 此界才整段进回灌正文。派发协议的 summary 规则与回灌组装（delegate.ts）共用这一处定义。
  *  计量口径：按**码点**算（delegate.ts 的 countCodepoints，与面向人的「字数」在 emoji/代理对上有差异）。
@@ -49,18 +50,22 @@ export function isCaptainLike(agent: AgentLike): boolean {
 }
 
 /** 领队的委派能力说明（拼在身份之后）：队员名单 + 派发协议 +（有可咨询队长时）咨询协议 */
-export function buildDelegationBlock(agent: AgentLike, team: AgentLike[]): string {
+export function buildDelegationBlock(
+  agent: AgentLike,
+  team: AgentLike[],
+  opts: { workspaceKey?: string; consultEnabled?: boolean } = {}
+): string {
   const subs = (agent.subordinates ?? [])
     .map((id) => team.find((a) => a.id === id))
-    .filter((a): a is AgentLike => !!a)
+    .filter((a): a is AgentLike => !!a && isSubordinateActiveForLeader(agent, a, opts.workspaceKey))
   if (!subs.length) return ''
   // 名单标注只读协作队员：这类队员在领队自己的目录里只读干活、不改文件，
   // 不标注的话领队会把「改文件」的活派给它，只换回一份只读报告（丢活）
   const roster = subs
     .map((a) => `- ${a.name}（${a.backend}${a.role ? '，' + a.role : ''}${a.sharedWorkspace ? '，只读协作：只检查汇报，不改动文件' : ''}${a.note ? '，' + a.note : '，专长未说明'}）`)
     .join('\n')
-  const subordinateIds = new Set(subs.map((a) => a.id))
-  const peers = team.filter((a) => {
+  const subordinateIds = new Set([...(agent.subordinates ?? []), ...subs.map((a) => a.id)])
+  const peers = opts.consultEnabled === false ? [] : team.filter((a) => {
     // 排除自己、dsh（无跨重启续聊）与自己的直属队员：队员即便顶着队长头衔也只能派活，不能当咨询对象，
     // 否则咨询名单与「不是你的队员」规则自相矛盾，领队会把该派的工作改走咨询
     if (a.id === agent.id || a.backend.toLowerCase() === 'dsh' || subordinateIds.has(a.id)) return false
@@ -91,7 +96,7 @@ ${roster}
 - 与子代理的取舍：需要同一份上下文里的临时代劳，自己做；需要并行、专长或独立可查的交付，才值得派单。
 
 写派单：
-- to 写上面名单里的名字；reason 建议写，会显示在执行日志里，方便人理解你的调度。
+- to 写上面名单里的名字（同一队员也可在同回合并行派发多张不同指令的子单，各自拥有独立会话与隔离 worktree，互不阻塞）；reason 建议写，会显示在执行日志里，方便人理解你的调度。
 - 指令只写增量：队员会自动收到你接到的任务原文作为背景（只附前 ${CHILD_BACKGROUND_MAX} 字），所以只写目标、专属约束和验收要点，两三句通常足够；任务原文超过 ${CHILD_BACKGROUND_MAX} 字时，把与这张单相关的关键约束写进指令。
 - 文件一律写仓库相对路径（如 src/app.ts）：队员在仓库的隔离副本里工作，绝对路径会改到错误的地方。
 - 回灌规则：结果原文不超过 ${REPORT_INLINE_MAX} 字（回灌界）时整段回灌给你；超过时正文只放 git 改动摘录和全文入口。预计结果会很长、而你需要直接读到结论时，在开标签里加布尔属性 summary（与 to、reason 并列）：写法就是在开标签里再加一个裸属性 summary，不要写成 summary="true"；示例见下文语法行只示范 to 与 reason，两者同一形态

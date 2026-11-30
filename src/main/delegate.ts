@@ -492,6 +492,11 @@ export interface AgentLike {
   /** 只读协作标记：true 时派单直接共享领队工作区、不建隔离 worktree（审码/咨询类零建树开销） */
   sharedWorkspace?: boolean
   note?: string
+  derivedFrom?: string
+  ownerLeaderId?: string
+  workspaceKeys?: string[]
+  locked?: boolean
+  mutedPrototypes?: string[]
 }
 
 /** 把子任务指令里的主仓库绝对路径改写成相对路径（队员在隔离副本工作，绝对路径会改错地方） */
@@ -588,6 +593,8 @@ export interface DelegationContext {
   buildTurnAnchor?: (input: { remainingRounds: number; activeReportSeqs?: number[] }) => string
   /** 轮次推进回调（供 MCP Run 上下文实时反映剩余委派预算） */
   onRoundChange?: (round: number) => void
+  /** 本轮领队未发起新派单但存在脑内会议请求时：等会议完成后回灌纪要并继续下一回合 */
+  resolvePendingCouncils?: () => Promise<{ handled: boolean; response?: string; delegationText?: string }>
 }
 
 export interface DelegationOutcome {
@@ -1217,6 +1224,13 @@ export async function runDelegationLoop(
     if (!fresh.length && !early.entries.length) {
       // 全部派单已在流式阶段处理且无一建单：把拒单原因回灌，让领队当场改派
       if (await feedbackRejections()) continue
+      const councilTurn = await ctx.resolvePendingCouncils?.()
+      if (councilTurn?.handled) {
+        if (!active()) return abandoned()
+        scanTexts = [councilTurn.delegationText ?? '', councilTurn.response ?? '']
+        finalResponse = councilTurn.response ?? finalResponse
+        continue
+      }
       break
     }
     const nextRound = round + 1

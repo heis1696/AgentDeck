@@ -1,4 +1,5 @@
 // 共享类型：主进程与渲染层之间的数据契约
+import type { TaskCouncilMeta } from './inner-council'
 
 export type TaskStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled'
 
@@ -492,6 +493,8 @@ export interface Task {
    *  不能用 dedupeKey 前缀代替判断——公开建单入口的 requestId/idempotencyKey 会变成 dedupeKey，
    *  用户任务因此可能自称 office_*，被误当办公室会话跳过派发协议、忽略派单 */
   officeAgentId?: string
+  /** 脑内会议（Inner Council）参会者只读元数据：由 InnerCouncilService 写入（不走公开建单入口） */
+  council?: TaskCouncilMeta
   /** Set only by an explicit start action; scoped to this task, not tool permissions. */
   manualStartConfirmedAt?: number
   /** Background work is still running; Goal evaluation must defer. */
@@ -622,6 +625,13 @@ export type ProtocolActionData =
       prompt: string
       thinking?: ThinkingLevel
     }
+  | {
+      kind: 'council'
+      councilId: string
+      topic: string
+      rounds: 1 | 2
+      members: Array<{ name: string; backend: string; rolePrompt: string; taskId?: string }>
+    }
 
 /** 从任务事件中安全提取结构化 MCP 协议动作；普通状态事件返回 null */
 export function extractProtocolAction(event: Pick<TaskEvent, 'type' | 'data'>): ProtocolActionData | null {
@@ -689,6 +699,28 @@ export function extractProtocolAction(event: Pick<TaskEvent, 'type' | 'data'>): 
         prompt: a.prompt,
         ...(optStr(a.reason) ? { reason: optStr(a.reason) } : {}),
         ...(optThinking(a.thinking) ? { thinking: optThinking(a.thinking) } : {})
+      }
+    }
+    case 'council': {
+      if (typeof a.councilId !== 'string' || !a.councilId || typeof a.topic !== 'string' || !a.topic) return null
+      const rounds = a.rounds === 2 ? 2 : a.rounds === 1 ? 1 : null
+      if (!rounds || !Array.isArray(a.members)) return null
+      const members = a.members
+        .filter((m): m is Record<string, unknown> => !!m && typeof m === 'object' && !Array.isArray(m))
+        .filter((m) => typeof m.name === 'string' && !!m.name && typeof m.backend === 'string' && typeof m.rolePrompt === 'string')
+        .map((m) => ({
+          name: m.name as string,
+          backend: m.backend as string,
+          rolePrompt: m.rolePrompt as string,
+          ...(typeof m.taskId === 'string' && m.taskId ? { taskId: m.taskId } : {})
+        }))
+      if (!members.length) return null
+      return {
+        kind: 'council',
+        councilId: a.councilId,
+        topic: a.topic,
+        rounds,
+        members
       }
     }
     default:
@@ -778,6 +810,14 @@ export interface AppSettings {
   delegateMaxDepth: number // 委派层级上限（领队→子领队→队员）
   doomLoopThreshold: number // 同名同参工具连续调用 N 次触发人工确认
   worktreeMaxAgeDays: number // 委派 worktree 回收年龄（天），手动清理时超过即回收
+  /** 是否启用旧版跨队长静默咨询（agentdeck_consult_captain / <consult>）；默认 false（待第三批脑内会议替代） */
+  consultEnabled?: boolean
+  /** 单领队允许 Copy 派生的全局专职分身上限（默认 6） */
+  maxGlobalClonesPerLeader?: number
+  /** 单领队单工作区允许 Copy 派生的工作区专属分身上限（默认 4） */
+  maxWorkspaceClonesPerLeader?: number
+  /** 单任务允许发起脑内会议次数上限（0 = 禁用，默认 3） */
+  maxCouncilsPerTask?: number
   updateFeedUrl?: string // 热更 feed 基址；空 = 内置 DEFAULT_FEED_BASE
 }
 
@@ -802,5 +842,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   delegateMaxTotalRounds: 8,
   delegateMaxDepth: 3,
   doomLoopThreshold: 3,
-  worktreeMaxAgeDays: 30
+  worktreeMaxAgeDays: 30,
+  consultEnabled: false,
+  maxGlobalClonesPerLeader: 6,
+  maxWorkspaceClonesPerLeader: 4,
+  maxCouncilsPerTask: 3
 }

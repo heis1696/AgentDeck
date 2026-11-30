@@ -15,6 +15,8 @@ import type { HotUpdater } from '../hot/updater'
 import type { PetController } from '../pet'
 import type { TriageBroker } from '../thinking-triage'
 import type { SubscriptionManager } from '../subscriptions'
+import type { AgentRevisionStore, TeamEvolutionService, WorkerReviewStore } from '../team-evolution'
+import type { InnerCouncilService } from '../inner-council'
 
 export type { CreateTaskInput } from '../task-service'
 
@@ -40,6 +42,13 @@ export interface IpcContext {
   readonly triageBroker?: TriageBroker
   /** Optional subscription/OAuth credential manager (usage quota & API preset probe). */
   readonly subscriptions?: SubscriptionManager
+  /** Optional team-evolution stores & service (worker reviews, agent revisions, clone/tune/rollback). */
+  readonly workerReviewStore?: WorkerReviewStore
+  readonly agentRevisionStore?: AgentRevisionStore
+  readonly teamEvolution?: TeamEvolutionService
+  readonly broadcastAgents?: (agents: Agent[]) => void
+  /** Optional inner-council orchestrator (transparent read-only multi-voice sessions). */
+  readonly innerCouncil?: InnerCouncilService
   /** 免安装热更（updates:* IPC 背后的状态机） */
   readonly updates: HotUpdater
   get agents(): Agent[]

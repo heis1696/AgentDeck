@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { isTaskEventDurable, isTaskStatus, isThinkingLevel, isThinkingSource, type Task, type TaskEvent, type IntegrationInfo, type ExecutionOwner, type TaskStatus, type TaskGitOperation } from '../shared/types'
+import { isTaskCouncilMeta } from '../shared/inner-council'
 import { executionRecordFromTask } from '../shared/taskflow'
 import { worktreePathKey } from './git'
 import { EventLog } from './event-log'
@@ -33,7 +34,7 @@ const TASK_INDEX_FIELDS = [
   'createdAt', 'startedAt', 'endedAt', 'result', 'error', 'failure', 'attempt',
   'roundsUsed', 'handoff', 'continuesFrom', 'parked', 'dispatchHold', 'manualStartConfirmedAt', 'backgroundRunning', 'sessionId',
   'gitDiff', 'gitStat', 'gitSnapshot', 'usage', 'eventCount', 'unavailableReason', 'worktree', 'workVersion', 'dedupeKey',
-  'delegateSourceRunId', 'delegateDeliveredAt', 'delegateRejections', 'officeAgentId', 'meetingId', 'meetingTaskRole', 'terminatedRunId'
+  'delegateSourceRunId', 'delegateDeliveredAt', 'delegateRejections', 'officeAgentId', 'meetingId', 'meetingTaskRole', 'council', 'terminatedRunId'
 ] as const
 
 /**
@@ -112,6 +113,7 @@ export function migrateTaskRecord(raw: unknown, sourceVersion = 0, now = Date.no
         ...(typeof entry.key === 'string' && entry.key ? { key: entry.key } : {}),
         ...(typeof entry.deliveredAt === 'number' && Number.isFinite(entry.deliveredAt) && entry.deliveredAt > 0 ? { deliveredAt: entry.deliveredAt } : {}) }))
   } else delete out.delegateRejections
+  if (out.council !== undefined && !isTaskCouncilMeta(out.council)) delete out.council
 
   // 办公室会话标记迁移（一次性）：officeAgentId 是本仓库新增字段，旧办公室单没有它。
   // 运行期判据只认该字段（键形可被用户冒用），所以这里给真正的旧办公室单补上。
@@ -204,7 +206,7 @@ export type TaskCreateRecord = Pick<Task, 'title' | 'prompt' | 'workdir' | 'back
   'parentTaskId' | 'workerIndex' | 'integration' | 'agentId' | 'thinking' | 'thinkingSource' | 'thinkingReason' | 'skipTriage' | 'handoff' | 'continuesFrom' | 'parked' |
   'backgroundRunning' | 'suppressIssue' | 'trigger' | 'issueId' | 'goalId' | 'phaseIndex' |
   'unavailableReason' | 'worktree' | 'workVersion' | 'dedupeKey' | 'delegateSourceRunId' | 'dispatchHold' | 'officeAgentId' |
-  'meetingId' | 'meetingTaskRole'>>
+  'meetingId' | 'meetingTaskRole' | 'council'>>
 
 export interface TaskExpectation {
   status?: TaskStatus | readonly TaskStatus[]
@@ -520,7 +522,7 @@ export class TaskStore {
           const fields = ['parentTaskId', 'workerIndex', 'integration', 'agentId', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'handoff', 'continuesFrom', 'parked',
             'backgroundRunning', 'suppressIssue', 'trigger', 'issueId', 'goalId', 'phaseIndex',
             'unavailableReason', 'worktree', 'workVersion', 'dedupeKey', 'delegateSourceRunId', 'dispatchHold',
-            'officeAgentId', 'meetingId', 'meetingTaskRole'] as const
+            'officeAgentId', 'meetingId', 'meetingTaskRole', 'council'] as const
           for (const field of fields) {
             const value = input[field]
             if (value || typeof value === 'number') Object.assign(task, { [field]: value })

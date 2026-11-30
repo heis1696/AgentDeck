@@ -2,13 +2,18 @@
 // 状态机：queued → running → done | failed | cancelled
 import { isThinkingLevel, PROTOCOL_ACTION_EVENT_TYPE, type ExecutionOwner, type ProtocolActionData, type Task, type TaskEvent, type ThinkingLevel, type ThinkingSource } from '../shared/types'
 import { nextEscalatedThinkingLevel, type TriageAssessInput, type TriageAssessResult } from '../shared/triage'
+import { deriveWorkspaceKeySync, isSubordinateActiveForLeader } from '../shared/team-evolution'
+import { DEFAULT_MAX_COUNCILS_PER_TASK } from '../shared/inner-council'
 import { createHash } from 'node:crypto'
 import { type TaskExpectation, type TaskStore } from './store'
 import { createExecutionOwner } from './persistence'
 import type { AgentBackend, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnStamp, DelegationTransport, PermissionRequest, BackendTurnResult, SystemPromptMode } from './backends/types'
 import { runDelegationLoop, parseContinueMerged, stripContinue, parseDelegates, stripDelegates, stripRoundNotes, stripReviews, parseConsultsMerged, stripConsults, parseInvestigatesMerged, stripInvestigates, ancestorBudget, escapeProtocolLiterals, findUnmatchedConsultOpens, findUnmatchedInvestigateOpens, unmatchedConsultOpenReason, unmatchedInvestigateOpenReason, MAX_DEPTH, MAX_TOTAL_ROUNDS, type AgentLike, type DelegateCall, type ConsultCall, type InvestigateCall, type IssueCommentLike } from './delegate'
-import { buildAgentPrompt, buildDelegationBlock, buildHostFraming, buildMcpDelegationBlock, buildTurnAnchor, isCaptainLike, handoffNoteBlock, delegateRecoveryNotice, consultReplyFeedback, investigationFeedback, CONTINUE_BLOCK, MCP_CONTINUE_BLOCK, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type HostRoleKind, type HostWorkspaceKind } from './prompts'
+import { buildAgentPrompt, buildDelegationBlock, buildHostFraming, buildMcpDelegationBlock, buildTurnAnchor, buildWorkspaceMemoryIndexBlock, isCaptainLike, handoffNoteBlock, delegateRecoveryNotice, consultReplyFeedback, investigationFeedback, CONTINUE_BLOCK, MCP_CONTINUE_BLOCK, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type HostRoleKind, type HostWorkspaceKind } from './prompts'
 import { McpDelegationServer, isAgentDeckMcpToolName, type McpRunBinding } from './mcp-delegation-server'
+import { deleteWorkspaceMemory, getWorkspaceMemoryIndex, readWorkspaceMemories, resolveWorkspaceMemoryLocation, searchWorkspaceMemories, upsertWorkspaceMemory } from './workspace-memory'
+import type { TeamEvolutionService } from './team-evolution'
+import type { InnerCouncilService } from './inner-council'
 import { isOfficeTask } from './agent-sessions'
 import { findHandoffSuccessor, prepareManualTaskStart, repeatsHandoffPhase } from './handoff'
 import { sameWorktreePath, type GitRepositoryProbeResult } from './git'
@@ -117,6 +122,10 @@ export class TaskRunner {
     delegateMaxRounds?: number; delegateMaxTotalRounds?: number; delegateMaxDepth?: number
     doomLoopThreshold?: number
     terminationTimeoutMs?: number
+    consultEnabled?: boolean
+    maxGlobalClonesPerLeader?: number
+    maxWorkspaceClonesPerLeader?: number
+    maxCouncilsPerTask?: number
   }
   /** 执行内核（批次 2）：会话/回合身份/句柄/失效/退出确认原语的状态唯一所有者，
    *  在构造函数最前装配（端口回调引用 runner 编排面，惰性生效）。 */
@@ -170,6 +179,8 @@ export class TaskRunner {
   private readonly runRoundCounters = new Map<string, number>()
   /** 当前活跃回合是否属于会议发言回合（办公室会话按回合放行 agentdeck_investigate） */
   private readonly activeMeetingTurns = new Map<string, boolean>()
+  /** 缓存任务解析后的主工作区等价键（用于工作区专属分身过滤与战绩归档） */
+  private readonly taskWorkspaceKeys = new Map<string, string>()
   private readonly onTaskChanged?: (task: Task) => void
   constructor(
     store: TaskStore,
@@ -600,6 +611,7 @@ export class TaskRunner {
       this.mcpServer.unregisterTask(taskId)
       this.runRoundCounters.delete(taskId)
       this.activeMeetingTurns.delete(taskId)
+      this.taskWorkspaceKeys.delete(taskId)
     }
     this.delegateLedger.purge(taskId, scope)
   }
@@ -660,6 +672,24 @@ export class TaskRunner {
   /** 队伍提供者（agent 身份与委派名单） */
   attachTeam(getTeam: () => AgentLike[]) {
     this.getTeam = getTeam
+  }
+
+  private getSharedDir: (() => string) | null = null
+  /** 共享目录提供者（供工作区避坑记忆读写与首轮索引注入） */
+  attachSharedDir(getSharedDir: () => string) {
+    this.getSharedDir = getSharedDir
+  }
+
+  private teamEvolution: TeamEvolutionService | null = null
+  /** 团队自进化服务（供领队自主查看战绩、Copy 派生、调优、退役与通用原型停用） */
+  attachTeamEvolution(service: TeamEvolutionService) {
+    this.teamEvolution = service
+  }
+
+  private innerCouncil: InnerCouncilService | null = null
+  /** 脑内会议协调服务（供根任务发起多视角只读会诊） */
+  attachInnerCouncil(service: InnerCouncilService) {
+    this.innerCouncil = service
   }
 
   private getPresets: (() => PresetLike[]) | null = null
@@ -836,7 +866,11 @@ export class TaskRunner {
   }
 
   /** agent 引用的 API 预设 → 会话连接覆盖（预设 + 模型须同时具备） */
-  private resolveConnection(agentId?: string) {
+  private resolveConnection(agentId?: string, override?: { model?: string; presetId?: string }) {
+    if (override?.model && override?.presetId) {
+      const preset = this.getPresets?.().find((p) => p.id === override.presetId)
+      return preset ? { name: preset.name, baseURL: preset.baseURL, apiKey: preset.apiKey, protocol: preset.protocol } : undefined
+    }
     const me = (this.getTeam?.() ?? []).find((a) => a.id === agentId)
     const preset = me?.presetId ? this.getPresets?.().find((p) => p.id === me.presetId) : undefined
     return me?.model && preset ? { name: preset.name, baseURL: preset.baseURL, apiKey: preset.apiKey, protocol: preset.protocol } : undefined
@@ -863,52 +897,74 @@ export class TaskRunner {
   private resolveHostContext(task: Task, backend: AgentBackend) {
     const team = this.getTeam?.() ?? []
     const me = team.find((a) => a.id === task.agentId)
-    const office = isOfficeTask(task)
+    const isCouncil = !!task.council
+    const office = !isCouncil && isOfficeTask(task)
     const isWorker = !!task.parentTaskId
-    const isInvestigation = !!task.suppressIssue && !!task.parentTaskId
-    const subs = (me?.subordinates ?? [])
-      .map((id) => team.find((a) => a.id === id))
-      .filter((a): a is AgentLike => !!a)
-    const subIds = new Set(subs.map((s) => s.id))
-    const peers = me
+    const isInvestigation = !isCouncil && !!task.suppressIssue && !!task.parentTaskId
+    const workspaceKey = this.taskWorkspaceKeys.get(task.id) ?? deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir)
+    const subs = isCouncil
+      ? []
+      : (me?.subordinates ?? [])
+        .map((id) => team.find((a) => a.id === id))
+        .filter((a): a is AgentLike => !!a && isSubordinateActiveForLeader(me, a, workspaceKey))
+    const subIds = new Set([...(me?.subordinates ?? []), ...subs.map((s) => s.id)])
+    const consultEnabled = !isCouncil && this.opts().consultEnabled !== false
+    const peers = (me && consultEnabled)
       ? team.filter((a) => a.id !== me.id && a.backend.toLowerCase() !== 'dsh' && !subIds.has(a.id) && isCaptainLike(a))
       : []
-    const isLeader = !office && !isInvestigation && task.backend !== 'dsh'
+    const isLeader = !isCouncil && !office && !isInvestigation && task.backend !== 'dsh'
       && (subs.length > 0 || (!!task.agentId && (!me || (!!me.role && /队长|领队|captain|leader/i.test(me.role)))))
-    const roleKind: HostRoleKind = office
-      ? 'office'
-      : (subs.length > 0 && !isInvestigation && task.backend !== 'dsh')
-        ? 'leader'
-        : isWorker
-          ? 'worker'
-          : 'solo'
-    const workspaceKind: HostWorkspaceKind = (me?.sharedWorkspace || isInvestigation)
+    const roleKind: HostRoleKind = isCouncil
+      ? 'council'
+      : office
+        ? 'office'
+        : (subs.length > 0 && !isInvestigation && task.backend !== 'dsh')
+          ? 'leader'
+          : isWorker
+            ? 'worker'
+            : 'solo'
+    const workspaceKind: HostWorkspaceKind = (isCouncil || me?.sharedWorkspace || isInvestigation)
       ? 'shared-readonly'
       : task.worktree
         ? 'isolated-worktree'
         : task.unavailableReason?.includes('not a Git')
           ? 'non-git'
           : 'main-workspace'
+    const framingAgent: AgentLike | undefined = isCouncil
+      ? {
+          id: task.council!.memberId,
+          name: task.council!.memberName,
+          backend: task.backend,
+          systemPrompt: task.council!.rolePrompt,
+          sharedWorkspace: true
+        }
+      : me
     const transport = this.resolveDelegationTransport(backend)
     const sysMode = this.resolveSystemPromptMode(backend)
-    const canHandoff = !isWorker && !office && !!task.issueId
+    const canHandoff = !isCouncil && !isWorker && !office && !!task.issueId
     const maxRounds = this.opts().delegateMaxRounds ?? 6
     const maxTotalRounds = this.opts().delegateMaxTotalRounds ?? MAX_TOTAL_ROUNDS
     const maxDepth = this.opts().delegateMaxDepth ?? MAX_DEPTH
-    return { me, team, office, isWorker, isInvestigation, isLeader, roleKind, workspaceKind, transport, sysMode, subs, peers, canHandoff, maxRounds, maxTotalRounds, maxDepth }
+    const canConveneCouncil = !!this.innerCouncil && (roleKind === 'leader' || roleKind === 'solo') && task.backend !== 'dsh' && (this.opts().maxCouncilsPerTask ?? DEFAULT_MAX_COUNCILS_PER_TASK) > 0
+    return { me, framingAgent, team, isCouncil, office, isWorker, isInvestigation, isLeader, roleKind, workspaceKind, workspaceKey, consultEnabled, canConveneCouncil, transport, sysMode, subs, peers, canHandoff, maxRounds, maxTotalRounds, maxDepth }
   }
 
   private buildNativeSystemPrompt(task: Task, backend: AgentBackend): string | undefined {
     const ctx = this.resolveHostContext(task, backend)
     if (ctx.sysMode !== 'native') return undefined
     return buildHostFraming({
-      agent: ctx.me,
+      agent: ctx.framingAgent,
       team: ctx.team,
       roleKind: ctx.roleKind,
       workspaceKind: ctx.workspaceKind,
       transport: ctx.transport,
       canHandoff: ctx.canHandoff,
       maxRounds: ctx.maxRounds,
+      workspaceKey: ctx.workspaceKey,
+      consultEnabled: ctx.consultEnabled,
+      hasWorkspaceMemory: !!this.getSharedDir && !!task.workdir.trim(),
+      hasTeamEvolution: !!this.teamEvolution,
+      hasInnerCouncil: ctx.canConveneCouncil,
       includePersona: true
     })
   }
@@ -934,13 +990,18 @@ export class TaskRunner {
           return 'AgentDeck MCP 协作工具通道：完整平台角色、人设与工作区契约已通过原生系统提示注入；上下文压缩后可调用 agentdeck_context 取回实时权威状态。'
         }
         return buildHostFraming({
-          agent: live.host.me,
+          agent: live.host.framingAgent,
           team: live.host.team,
           roleKind: live.host.roleKind,
           workspaceKind: live.host.workspaceKind,
           transport: 'mcp',
           canHandoff: live.host.canHandoff,
           maxRounds: live.host.maxRounds,
+          workspaceKey: live.host.workspaceKey,
+          consultEnabled: live.host.consultEnabled,
+          hasWorkspaceMemory: !!this.getSharedDir && !!live.task.workdir.trim(),
+          hasTeamEvolution: !!this.teamEvolution,
+          hasInnerCouncil: live.host.canConveneCouncil,
           includePersona: true
         })
       },
@@ -972,17 +1033,21 @@ export class TaskRunner {
         const remainingRounds = depth >= host.maxDepth ? 0 : Math.max(0, budget - usedThisRun)
         const meetingTurn = this.activeMeetingTurns.get(taskId) === true
         const investigateAllowed = !host.office || meetingTurn
+        const councilLimit = Math.max(0, this.opts().maxCouncilsPerTask ?? DEFAULT_MAX_COUNCILS_PER_TASK)
+        const councilUsed = (host.roleKind === 'leader' || host.roleKind === 'solo') && this.innerCouncil
+          ? this.innerCouncil.list(taskId).length
+          : 0
         return {
           taskId,
           title: current.title,
           roleKind: host.roleKind,
-          ...(host.me ? {
+          ...(host.framingAgent ? {
             agent: {
-              id: host.me.id,
-              name: host.me.name,
-              backend: host.me.backend,
-              ...(host.me.role ? { role: host.me.role } : {}),
-              ...(host.me.systemPrompt ? { systemPrompt: host.me.systemPrompt } : {})
+              id: host.framingAgent.id,
+              name: host.framingAgent.name,
+              backend: host.framingAgent.backend,
+              ...(host.framingAgent.role ? { role: host.framingAgent.role } : {}),
+              ...(host.framingAgent.systemPrompt ? { systemPrompt: host.framingAgent.systemPrompt } : {})
             }
           } : {}),
           workspaceKind: host.workspaceKind,
@@ -993,10 +1058,27 @@ export class TaskRunner {
           currentDepth: depth,
           maxDepth: host.maxDepth,
           spawnsSuspended: this.delegateLedger.isSpawnsSuspended(taskId),
-          canConsult: !!this.onConsult && !host.office && host.peers.length > 0,
-          canInvestigate: !!this.onInvestigate && investigateAllowed && host.subs.length > 0,
-          hasInvestigateTool: !!this.onInvestigate && host.subs.length > 0,
-          canHandoff: host.canHandoff
+          canConsult: !!this.onConsult && !host.office && !host.isCouncil && host.peers.length > 0,
+          canInvestigate: !!this.onInvestigate && !host.isCouncil && investigateAllowed && host.subs.length > 0,
+          hasInvestigateTool: !!this.onInvestigate && !host.isCouncil && host.subs.length > 0,
+          canHandoff: host.canHandoff,
+          canConveneCouncil: host.canConveneCouncil,
+          ...((host.roleKind === 'leader' || host.roleKind === 'solo') && this.innerCouncil ? {
+            innerCouncilBudget: {
+              used: councilUsed,
+              limit: councilLimit,
+              remaining: Math.max(0, councilLimit - councilUsed)
+            },
+            availableBackends: [...this.backends.keys()].filter((b) => b.toLowerCase() !== 'dsh'),
+            availableAgentRuntimes: host.team
+              .filter((a) => a.backend.toLowerCase() !== 'dsh' && this.backends.has(a.backend))
+              .map((a) => ({
+                name: a.name,
+                backend: a.backend,
+                ...(a.model ? { model: a.model } : {}),
+                ...(a.role ? { role: a.role } : {})
+              }))
+          } : {})
         }
       },
       dispatchWorker: async (call) => {
@@ -1051,7 +1133,23 @@ export class TaskRunner {
           `单 #${seq} 审核${verdict === 'pass' ? '通过' : '退回'}${note ? `：${note}` : ''}`,
           expected
         )
-        return { ok: true }
+        let workerReview: { total: number; failed: number; highFailureAlert: boolean } | undefined
+        if (verdict === 'fail' && this.teamEvolution && child.agentId) {
+          const live = getLiveContext()
+          const leaderId = live?.host.me?.id
+          if (leaderId) {
+            const reviews = this.teamEvolution.getReviews(leaderId, child.agentId, live.host.workspaceKey || undefined)
+            const matched = reviews.ok ? reviews.workers?.find((w) => w.id === child.agentId) : undefined
+            if (matched) {
+              workerReview = {
+                total: matched.summary.total,
+                failed: matched.summary.failed,
+                highFailureAlert: matched.summary.highFailureAlert
+              }
+            }
+          }
+        }
+        return { ok: true, ...(workerReview ? { workerReview } : {}) }
       },
       recordRound: (roundNote) => {
         if (!this.isCurrentRun(claim)) return
@@ -1130,7 +1228,154 @@ export class TaskRunner {
           `只读调查 → ${call.to}${call.reason ? `（${call.reason}）` : ''}：${call.prompt.slice(0, 80).replace(/\n/g, ' ')}`,
           expected
         )
-      }
+      },
+      ...(this.getSharedDir ? {
+        workspaceMemory: {
+          getIndex: async () => {
+            const live = getLiveContext()
+            const sharedDir = this.getSharedDir?.() ?? ''
+            const workdir = live?.task.workdir?.trim() ?? ''
+            if (!sharedDir || !workdir) return []
+            return getWorkspaceMemoryIndex(sharedDir, workdir)
+          },
+          read: async (ids) => {
+            const live = getLiveContext()
+            const sharedDir = this.getSharedDir?.() ?? ''
+            const workdir = live?.task.workdir?.trim() ?? ''
+            if (!sharedDir || !workdir) return { ok: false, error: '当前任务未绑定工作区目录', entries: [], missingIds: [] }
+            return readWorkspaceMemories(sharedDir, workdir, ids)
+          },
+          search: async (input) => {
+            const live = getLiveContext()
+            const sharedDir = this.getSharedDir?.() ?? ''
+            const workdir = live?.task.workdir?.trim() ?? ''
+            if (!sharedDir || !workdir) return { ok: false, error: '当前任务未绑定工作区目录', entries: [] }
+            return searchWorkspaceMemories(sharedDir, workdir, input)
+          },
+          upsert: async (input) => {
+            if (!this.isCurrentRun(claim)) return { ok: false, code: 'io-failed', error: '当前运行已失效' }
+            const live = getLiveContext()
+            const sharedDir = this.getSharedDir?.() ?? ''
+            const workdir = live?.task.workdir?.trim() ?? ''
+            if (!sharedDir || !workdir) return { ok: false, code: 'bad-dir', error: '当前任务未绑定工作区目录' }
+            const actorLabel = live?.host.me?.name ?? live?.task.backend ?? 'Agent'
+            const res = await upsertWorkspaceMemory(sharedDir, workdir, input, { kind: 'agent', label: actorLabel, taskId })
+            if (res.ok && res.entry) {
+              this.note(taskId, `📝 记录工作区记忆：${res.entry.title}（${res.entry.id}）`, expected)
+            }
+            return res
+          },
+          delete: async (id, reason) => {
+            if (!this.isCurrentRun(claim)) return { ok: false, code: 'io-failed', error: '当前运行已失效' }
+            const live = getLiveContext()
+            const sharedDir = this.getSharedDir?.() ?? ''
+            const workdir = live?.task.workdir?.trim() ?? ''
+            if (!sharedDir || !workdir) return { ok: false, code: 'bad-dir', error: '当前任务未绑定工作区目录' }
+            const actorLabel = live?.host.me?.name ?? live?.task.backend ?? 'Agent'
+            const res = await deleteWorkspaceMemory(sharedDir, workdir, id, { kind: 'agent', label: actorLabel, taskId })
+            if (res.ok) {
+              this.note(taskId, `🗑️ 删除工作区记忆：${id}${reason ? `（${reason}）` : ''}`, expected)
+            }
+            return res
+          }
+        }
+      } : {}),
+      ...(this.teamEvolution ? {
+        teamEvolution: {
+          getReviews: (workerQuery, scope) => {
+            const live = getLiveContext()
+            const leaderId = live?.host.me?.id
+            if (!leaderId) return { ok: false, error: '当前任务未绑定注册领队，无法查询队员战绩' }
+            const wsKey = scope === 'all' ? undefined : (live?.host.workspaceKey || undefined)
+            return this.teamEvolution!.getReviews(leaderId, workerQuery, wsKey)
+          },
+          cloneWorker: async (input) => {
+            if (!this.isCurrentRun(claim)) return { ok: false, error: '当前运行已失效' }
+            const live = getLiveContext()
+            const leaderId = live?.host.me?.id
+            if (!leaderId) return { ok: false, error: '当前任务未绑定注册领队' }
+            const res = await this.teamEvolution!.cloneWorker(leaderId, input, {
+              workspaceKey: live?.host.workspaceKey || undefined,
+              taskId,
+              limits: {
+                ...(this.opts().maxGlobalClonesPerLeader !== undefined ? { maxGlobalClonesPerLeader: this.opts().maxGlobalClonesPerLeader } : {}),
+                ...(this.opts().maxWorkspaceClonesPerLeader !== undefined ? { maxWorkspaceClonesPerLeader: this.opts().maxWorkspaceClonesPerLeader } : {})
+              }
+            })
+            if (res.ok) {
+              this.note(taskId, `🧬 Copy 派生专职队员：${res.worker.name}（${input.scope === 'workspace' ? '当前工作区专属' : '全局专职'} · 源自 ${input.from}）`, expected)
+            }
+            return res
+          },
+          tuneWorker: async (input) => {
+            if (!this.isCurrentRun(claim)) return { ok: false, error: '当前运行已失效' }
+            const live = getLiveContext()
+            const leaderId = live?.host.me?.id
+            if (!leaderId) return { ok: false, error: '当前任务未绑定注册领队' }
+            const res = await this.teamEvolution!.tuneWorker(leaderId, input, { taskId })
+            if (res.ok) {
+              this.note(taskId, `🛠️ 调优派生队员：${res.worker.name}${input.reason ? `（${input.reason}）` : ''}`, expected)
+            }
+            return res
+          },
+          retireWorker: async (workerQuery, reason) => {
+            if (!this.isCurrentRun(claim)) return { ok: false, error: '当前运行已失效' }
+            const live = getLiveContext()
+            const leaderId = live?.host.me?.id
+            if (!leaderId) return { ok: false, error: '当前任务未绑定注册领队' }
+            const res = await this.teamEvolution!.retireWorker(leaderId, workerQuery, { reason, taskId })
+            if (res.ok) {
+              this.note(taskId, `👋 退役派生队员：${res.retiredName}${res.restoredPrototypes.length ? '（已自动恢复对应通用原型）' : ''}`, expected)
+            }
+            return res
+          },
+          togglePrototype: async (prototypeQuery, active) => {
+            if (!this.isCurrentRun(claim)) return { ok: false, error: '当前运行已失效' }
+            const live = getLiveContext()
+            const leaderId = live?.host.me?.id
+            if (!leaderId) return { ok: false, error: '当前任务未绑定注册领队' }
+            const res = await this.teamEvolution!.togglePrototype(leaderId, prototypeQuery, active)
+            if (res.ok) {
+              this.note(taskId, `${active ? '✅ 恢复启用' : '⏸️ 停用'}通用原型：${res.prototypeName}`, expected)
+            }
+            return res
+          }
+        }
+      } : {}),
+      ...(this.innerCouncil ? {
+        innerCouncil: {
+          convene: async (request) => {
+            if (!this.isCurrentRun(claim)) return { ok: false, error: '当前运行已失效' }
+            const res = this.innerCouncil!.startCouncil({
+              parentTaskId: taskId,
+              parentRunId: claim.runId,
+              request,
+              maxCouncilsPerTask: this.opts().maxCouncilsPerTask
+            })
+            if (res.ok) {
+              const c = res.council
+              this.emitProtocolAction(
+                taskId,
+                {
+                  kind: 'council',
+                  councilId: c.id,
+                  topic: c.topic,
+                  rounds: c.plannedRounds,
+                  members: c.members.map((m) => ({
+                    name: m.name,
+                    backend: m.backend,
+                    rolePrompt: m.rolePrompt,
+                    taskId: m.taskId
+                  }))
+                },
+                `🧠 发起脑内会议（${c.plannedRounds} 轮）：${c.topic} — 成员：${c.members.map((m) => m.name).join('、')}`,
+                expected
+              )
+            }
+            return res
+          }
+        }
+      } : {})
     }
   }
 
@@ -1153,19 +1398,18 @@ export class TaskRunner {
       let finalText = r.response
       /** <continue> 与 delegate 同源解析：领队用委派循环的全部回合文本，普通任务用首回合两源 */
       let scanTexts: string[] = [r.delegationText ?? '', r.response]
-      if (isOfficeTask(task)) {
-        // 办公室会话不受理派单与咨询（会议优先规则已禁用这些日常协议标记，首条消息也不注入派发协议）：
+      if (isOfficeTask(task) || task.council) {
+        // 办公室会话与脑内会议参会会话不受理派单与咨询：
         // 越界输出的派单/评估/审核/咨询/接力标记一律只剥离展示并留痕，绝不建单、绝不发起咨询或接力。
-        // 会议允许的 investigate 不在此列，走下方 completeInvestigates。
         if (!isMcp) {
           const texts = [r.delegationText ?? '', r.response]
           const ignoredDelegates = texts.reduce((max, text) => Math.max(max, parseDelegates(text).length), 0)
           const ignoredConsults = texts.reduce((max, text) => Math.max(max, parseConsultsMerged(text).length), 0)
           if (ignoredDelegates || ignoredConsults) {
             const parts = [ignoredDelegates ? `派单 ${ignoredDelegates} 个` : '', ignoredConsults ? `咨询 ${ignoredConsults} 个` : ''].filter(Boolean)
-            this.note(taskId, `⚠ 办公室会话不受理${ignoredDelegates ? '派单' : ''}${ignoredDelegates && ignoredConsults ? '与' : ''}${ignoredConsults ? '咨询' : ''}标记（已忽略 ${parts.join('、')}）`, runCondition(claim))
+            const label = task.council ? '脑内会议参会会话' : '办公室会话'
+            this.note(taskId, `⚠ ${label}不受理${ignoredDelegates ? '派单' : ''}${ignoredDelegates && ignoredConsults ? '与' : ''}${ignoredConsults ? '咨询' : ''}标记（已忽略 ${parts.join('、')}）`, runCondition(claim))
           }
-          // 接力标记一并剥掉（办公室任务没有 Issue，handleContinue 会原样返回标记、污染展示结果）
           finalText = stripContinue(stripConsults(stripReviews(stripRoundNotes(stripDelegates(finalText)))))
         }
       } else if ((me?.subordinates?.length || this.delegateLedger.seenKeyCount(taskId) || (!isMcp && task.agentId && (!me || (me.role && /队长|领队|captain|leader/i.test(me.role)))
@@ -1194,17 +1438,27 @@ export class TaskRunner {
           transport: isMcp ? 'mcp' : 'prompt',
           ...(isMcp ? {
             setMcpActiveReports: (reports) => this.mcpServer.setActiveReports(taskId, claim.runId, reports),
-            drainMcpRoundActions: () => this.mcpServer.drainRoundFeedbackActions(taskId, claim.runId)
+            drainMcpRoundActions: () => this.mcpServer.drainRoundFeedbackActions(taskId, claim.runId),
+            ...(this.innerCouncil ? { resolvePendingCouncils: () => this.resolvePendingCouncilsTurn(taskId, session, claim) } : {})
           } : {}),
           onRoundChange: (round) => { this.runRoundCounters.set(taskId, round) },
-          buildTurnAnchor: ({ remainingRounds, activeReportSeqs }) => buildTurnAnchor({
-            agentName: me?.name,
-            roleLabel: me?.role || '领队',
-            transport: isMcp ? 'mcp' : 'prompt',
-            remainingRounds,
-            subordinates: subs,
-            activeReportSeqs
-          })
+          buildTurnAnchor: ({ remainingRounds, activeReportSeqs }) => {
+            const latestTask = this.store.get(taskId) ?? task
+            const liveTeam = this.getTeam?.() ?? []
+            const liveMe = liveTeam.find((a) => a.id === latestTask.agentId)
+            const liveWsKey = this.taskWorkspaceKeys.get(taskId) ?? deriveWorkspaceKeySync(latestTask.workdir, latestTask.worktree?.repoDir)
+            const liveSubs = (liveMe?.subordinates ?? [])
+              .map((id) => liveTeam.find((a) => a.id === id))
+              .filter((a): a is AgentLike => !!a && isSubordinateActiveForLeader(liveMe, a, liveWsKey))
+            return buildTurnAnchor({
+              agentName: liveMe?.name ?? me?.name,
+              roleLabel: liveMe?.role || me?.role || '领队',
+              transport: isMcp ? 'mcp' : 'prompt',
+              remainingRounds,
+              subordinates: liveSubs,
+              activeReportSeqs
+            })
+          }
         })
         finalText = outcome.finalText || r.response
         scanTexts = outcome.scanTexts
@@ -1214,7 +1468,17 @@ export class TaskRunner {
       // meeting-controller 的 speak）——办公室身份同时承载「会议发言」与「咨询应答」，
       // 拿身份当放行条件会让顾问把咨询当会议、真的发出调查。普通领队任务照旧（会议外的
       // 调查是既有能力，有独立 smoke 与预算记账），不受此闸约束。
-      const investigateAllowed = !isOfficeTask(task) || meetingTurn
+      if (this.isCurrentRun(claim) && isMcp && this.innerCouncil && !isOfficeTask(task) && !task.council && !task.parentTaskId) {
+        const councilLoopCap = Math.max(1, (this.opts().maxCouncilsPerTask ?? DEFAULT_MAX_COUNCILS_PER_TASK) + 1)
+        for (let ci = 0; ci < councilLoopCap; ci++) {
+          const councilTurn = await this.resolvePendingCouncilsTurn(taskId, session, claim)
+          if (!councilTurn.handled || !this.isCurrentRun(claim)) break
+          finalText = councilTurn.response || finalText
+          scanTexts = [councilTurn.delegationText ?? '', councilTurn.response ?? '']
+        }
+      }
+      if (!this.isCurrentRun(claim)) return finalText
+      const investigateAllowed = !task.council && (!isOfficeTask(task) || meetingTurn)
       if (this.onInvestigate && investigateAllowed) {
         const investigation = await this.completeInvestigates(taskId, session, finalText, scanTexts, task.parentTaskId ? 1 : 0, claim)
         finalText = investigation.finalText
@@ -1234,8 +1498,8 @@ export class TaskRunner {
         }
       }
       if (!this.isCurrentRun(claim)) return finalText
-      // 办公室会话不发起咨询（会议优先只在提示词层禁用；运行时闸门同上，避免会议中途拉进另一条办公室会话）
-      if (this.onConsult && !isOfficeTask(task)) {
+      // 办公室会话与脑内会议参会会话不发起咨询
+      if (this.onConsult && !isOfficeTask(task) && !task.council) {
         const consultation = await this.completeConsults(taskId, session, finalText, scanTexts, consultDepth, claim)
         finalText = consultation.finalText
         scanTexts = consultation.scanTexts
@@ -1244,6 +1508,51 @@ export class TaskRunner {
       finalText = this.handleContinue(taskId, task, scanTexts, finalText, claim)
       await this.finalizeDone(taskId, finalText, claim)
     return finalText
+  }
+
+  private async resolvePendingCouncilsTurn(
+    taskId: string,
+    session: BackendSession,
+    claim: RunClaim
+  ): Promise<{ handled: boolean; response?: string; delegationText?: string }> {
+    if (!this.innerCouncil || !this.mcpServer.hasRun(taskId, claim.runId)) {
+      return { handled: false }
+    }
+    const councilIds = this.mcpServer.drainCouncils(taskId, claim.runId)
+    if (!councilIds.length) return { handled: false }
+    const expected = runCondition(claim)
+    this.note(taskId, `🧠 等待 ${councilIds.length} 场脑内会议完成…`, expected)
+    const feedbacks: string[] = []
+    for (const cid of councilIds) {
+      const settled = await this.innerCouncil.awaitCouncil(cid, () => this.isCurrentRun(claim))
+      if (!this.isCurrentRun(claim)) return { handled: false }
+      if (settled?.summaryText?.trim()) {
+        feedbacks.push(settled.summaryText.trim())
+      }
+    }
+    if (!feedbacks.length) return { handled: false }
+    const task = this.store.get(taskId)
+    const liveBackend = task ? this.backends.get(task.backend) : undefined
+    const host = task && liveBackend ? this.resolveHostContext(task, liveBackend) : null
+    this.note(taskId, host?.roleKind === 'leader' ? '脑内会议纪要已回灌，等待领队继续' : '脑内会议纪要已回灌，等待继续', expected)
+    const anchor = host ? buildTurnAnchor({
+      agentName: host.me?.name,
+      roleLabel: host.me?.role || (host.roleKind === 'leader' ? '领队' : '独立执行者'),
+      transport: host.transport,
+      ...(host.roleKind === 'leader' ? {
+        remainingRounds: Math.max(0, host.maxRounds - (this.runRoundCounters.get(taskId) ?? 0)),
+        subordinates: host.subs
+      } : {})
+    }) : ''
+    const feedbackPrompt = anchor ? `${feedbacks.join('\n\n')}\n\n${anchor}` : feedbacks.join('\n\n')
+    const turn = await this.sendTurn(taskId, session, feedbackPrompt, claim)
+    if (!this.isCurrentRun(claim)) return { handled: false }
+    if (!turn.ok) throw new Error(turn.error || '脑内会议纪要回灌回合失败')
+    return {
+      handled: true,
+      response: turn.response,
+      delegationText: turn.delegationText ?? ''
+    }
   }
 
   private async completeInvestigates(
@@ -1338,6 +1647,10 @@ export class TaskRunner {
         return true
       })
       if (!calls.length) return { finalText: isMcp ? finalText : stripConsults(finalText), scanTexts }
+      if (this.opts().consultEnabled === false) {
+        this.note(taskId, '⚠ 跨队长静默咨询已在设置中禁用', expected)
+        return { finalText: isMcp ? finalText : stripConsults(finalText), scanTexts }
+      }
       if (rounds >= MAX_CONSULT_ROUNDS) return { finalText: isMcp ? finalText : stripConsults(finalText), scanTexts }
       rounds++
       const answers: Array<{ from: string; text: string }> = []
@@ -1491,9 +1804,9 @@ export class TaskRunner {
             prompt: content,
             workdir: task.workdir,
             mode: this.opts().mode,
-            model: me?.model,
+            model: task.council?.model ?? me?.model,
             thinking: effectiveThinking,
-            connection: this.resolveConnection(task.agentId),
+            connection: this.resolveConnection(task.agentId, task.council ? { model: task.council.model, presetId: task.council.presetId } : undefined),
             ...(systemPrompt ? { systemPrompt } : {}),
             ...(mcpEndpoint ? { mcpEndpoint } : {}),
             taskId,
@@ -1719,6 +2032,12 @@ export class TaskRunner {
     // - delegationTransport='mcp'（claude/codex/zcode）：MCP initialize.instructions 携带 Host Framing，
     //   首条消息改用瘦身版 MCP 约定（无 XML 语法墙），且不武装正文 XML 嗅探；
     // - 其余后端走 Prompt 兜底，Host Framing 前置在【任务】之前以兼容既有解析契约。
+    if (this.getSharedDir && task.workdir.trim()) {
+      try {
+        const loc = await resolveWorkspaceMemoryLocation(this.getSharedDir(), task.workdir)
+        if (loc?.workspaceKey) this.taskWorkspaceKeys.set(taskId, loc.workspaceKey)
+      } catch {}
+    }
     const hostCtx = this.resolveHostContext(task, backend)
     const { me, team, office, isLeader } = hostCtx
     const nativeSystemPrompt = this.buildNativeSystemPrompt(task, backend)
@@ -1727,22 +2046,29 @@ export class TaskRunner {
       prompt = `【任务】\n${task.prompt}`
     } else {
       const fallbackFraming = buildHostFraming({
-        agent: me,
+        agent: hostCtx.framingAgent,
         team,
         roleKind: hostCtx.roleKind,
         workspaceKind: hostCtx.workspaceKind,
         transport: 'prompt',
         canHandoff: hostCtx.canHandoff,
         maxRounds: hostCtx.maxRounds,
+        workspaceKey: hostCtx.workspaceKey,
+        consultEnabled: hostCtx.consultEnabled,
+        hasWorkspaceMemory: !!this.getSharedDir && !!task.workdir.trim(),
+        hasTeamEvolution: !!this.teamEvolution,
+        hasInnerCouncil: hostCtx.canConveneCouncil,
         includePersona: false
       })
-      prompt = me
-        ? `${fallbackFraming}\n\n${buildAgentPrompt(me, task.prompt, team)}`
+      prompt = hostCtx.framingAgent
+        ? `${fallbackFraming}\n\n${buildAgentPrompt(hostCtx.framingAgent, task.prompt, team)}`
         : `${fallbackFraming}\n\n【任务】\n${task.prompt}`
     }
     if (task.handoff) prompt = `${prompt}\n\n${handoffNoteBlock(task.handoff)}`
     if (!office && me?.subordinates?.length && task.backend !== 'dsh' && !(task.suppressIssue && task.parentTaskId)) {
-      const block = hostCtx.transport === 'mcp' ? buildMcpDelegationBlock(me, team) : buildDelegationBlock(me, team)
+      const block = hostCtx.transport === 'mcp'
+        ? buildMcpDelegationBlock(me, team, { workspaceKey: hostCtx.workspaceKey, consultEnabled: hostCtx.consultEnabled })
+        : buildDelegationBlock(me, team, { workspaceKey: hostCtx.workspaceKey, consultEnabled: hostCtx.consultEnabled })
       if (block) prompt = `${prompt}\n\n${block}`
     }
     // 阶段接力协议（仅支持接力的任务注入，即非子单、非办公室且关联了 Issue）
@@ -1752,6 +2078,17 @@ export class TaskRunner {
     if (!isWorker && task.continuesFrom) {
       prompt = `${prompt}\n\n${HANDOFF_RECEIVE_CUE}`
       if (task.manualStartConfirmedAt && Number.isFinite(task.manualStartConfirmedAt)) prompt = `${prompt}\n\n${HANDOFF_START_CONFIRMED_CUE}`
+    }
+    if (this.getSharedDir && task.workdir.trim()) {
+      try {
+        const memoryItems = await getWorkspaceMemoryIndex(this.getSharedDir(), task.workdir)
+        const memoryBlock = buildWorkspaceMemoryIndexBlock(memoryItems, hostCtx.transport, {
+          readOnly: hostCtx.roleKind === 'worker' || hostCtx.roleKind === 'council'
+        })
+        if (memoryBlock) prompt = `${prompt}\n\n${memoryBlock}`
+      } catch (err) {
+        console.warn('[TaskRunner] Failed to load workspace memory index', err)
+      }
     }
     // 领队会话武装台账：Prompt 模式启用流式正文 XML 嗅探，MCP 模式仅初始化台账、不扫正文 XML
     if (isLeader) this.armDelegateSniffer(taskId, { sniffText: hostCtx.transport !== 'mcp' })
@@ -1769,6 +2106,7 @@ export class TaskRunner {
     const state: RunState = {}
     const needsTriage = !(task.thinking && isThinkingLevel(task.thinking))
       && !task.skipTriage
+      && !task.council
       && !office
       && me?.thinking === 'auto'
       && !!backend.thinkingSwitchMode
@@ -1850,9 +2188,9 @@ export class TaskRunner {
             prompt: launchPrompt,
             workdir: task.workdir,
             mode: this.opts().mode,
-            model: me?.model,
+            model: task.council?.model ?? me?.model,
             thinking: effectiveThinking,
-            connection: this.resolveConnection(task.agentId),
+            connection: this.resolveConnection(task.agentId, task.council ? { model: task.council.model, presetId: task.council.presetId } : undefined),
             ...(nativeSystemPrompt ? { systemPrompt: nativeSystemPrompt } : {}),
             ...(mcpEndpoint ? { mcpEndpoint } : {}),
             taskId,
@@ -2164,7 +2502,7 @@ export class TaskRunner {
         this.note(taskId, `思考强度：${THINKING_LABEL[resolvedFollowUpThinking]}${opts?.thinkingReason ? `（${opts.thinkingReason}）` : ''}`, runCondition(claim))
       } else if (this.doomEscalatedTasks.delete(taskId)) {
         resolvedFollowUpThinking = resolveStaticThinking(this.store.get(taskId) ?? task, me)
-      } else if (!opts?.skipTriage && !opts?.meetingTurn && !isOfficeTask(task) && me?.thinking === 'auto' && backend.thinkingSwitchMode === 'per-turn' && this.triageAssessor) {
+      } else if (!opts?.skipTriage && !opts?.meetingTurn && !isOfficeTask(task) && !task.council && me?.thinking === 'auto' && backend.thinkingSwitchMode === 'per-turn' && this.triageAssessor) {
         const latest = this.store.get(taskId) ?? task
         let res: TriageAssessResult
         try {
@@ -2309,9 +2647,9 @@ export class TaskRunner {
               prompt: turnContent,
               workdir: task.workdir,
               mode: this.opts().mode,
-              model: me?.model,
+              model: task.council?.model ?? me?.model,
               thinking: resolvedFollowUpThinking,
-              connection: this.resolveConnection(task.agentId),
+              connection: this.resolveConnection(task.agentId, task.council ? { model: task.council.model, presetId: task.council.presetId } : undefined),
               ...(resumeSystemPrompt ? { systemPrompt: resumeSystemPrompt } : {}),
               ...(resumeMcpEndpoint ? { mcpEndpoint: resumeMcpEndpoint } : {}),
               taskId,
@@ -2528,6 +2866,7 @@ export class TaskRunner {
     this.doomEscalatedTasks.clear()
     this.runRoundCounters.clear()
     this.activeMeetingTurns.clear()
+    this.taskWorkspaceKeys.clear()
     await this.mcpServer.close()
     await this.executor.shutdown()
   }

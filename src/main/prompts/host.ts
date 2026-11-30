@@ -1,6 +1,8 @@
 // AgentDeck 平台认知层（Host Framing）、MCP 模式瘦身协议文案与防自动压缩状态锚点。
 // 全部为纯字符串/纯函数（不 import electron、不放解析器与业务逻辑）。
 // 既有 Prompt 文本标记协议（delegation.ts / handoff.ts）保持完整零改动，作为非 MCP 后端与逃生开关的兜底通道。
+import { isSubordinateActiveForLeader } from '../../shared/team-evolution'
+import type { WorkspaceMemoryIndexItem } from '../../shared/workspace-memory'
 import type { AgentLike } from '../delegate'
 import {
   CHILD_BACKGROUND_MAX,
@@ -10,7 +12,7 @@ import {
   rejectHandlingGuide
 } from './delegation'
 
-export type HostRoleKind = 'leader' | 'worker' | 'solo' | 'office'
+export type HostRoleKind = 'leader' | 'worker' | 'solo' | 'office' | 'council'
 export type HostWorkspaceKind = 'isolated-worktree' | 'shared-readonly' | 'main-workspace' | 'non-git'
 
 export interface HostFramingInput {
@@ -21,21 +23,26 @@ export interface HostFramingInput {
   transport: 'mcp' | 'prompt'
   canHandoff?: boolean
   maxRounds?: number
+  workspaceKey?: string
+  consultEnabled?: boolean
+  hasWorkspaceMemory?: boolean
+  hasTeamEvolution?: boolean
+  hasInnerCouncil?: boolean
   /** true（默认）时把【你的身份】人设并入本块（适合原生 systemPrompt 层与 MCP initialize.instructions）；
    *  false 时跳过人设，由 buildAgentPrompt 在首条消息注入，避免双份人设。 */
   includePersona?: boolean
 }
 
-function resolveSubordinates(agent: AgentLike | undefined, team: AgentLike[] | undefined): AgentLike[] {
+function resolveSubordinates(agent: AgentLike | undefined, team: AgentLike[] | undefined, workspaceKey?: string): AgentLike[] {
   if (!agent?.subordinates?.length || !team?.length) return []
   return agent.subordinates
     .map((id) => team.find((candidate) => candidate.id === id))
-    .filter((candidate): candidate is AgentLike => !!candidate)
+    .filter((candidate): candidate is AgentLike => !!candidate && isSubordinateActiveForLeader(agent, candidate, workspaceKey))
 }
 
 function resolveConsultPeers(agent: AgentLike | undefined, team: AgentLike[] | undefined, subs: AgentLike[]): AgentLike[] {
   if (!agent || !team?.length) return []
-  const subIds = new Set(subs.map((sub) => sub.id))
+  const subIds = new Set([...(agent.subordinates ?? []), ...subs.map((sub) => sub.id)])
   return team.filter((candidate) => {
     if (candidate.id === agent.id || candidate.backend.toLowerCase() === 'dsh' || subIds.has(candidate.id)) return false
     return isCaptainLike(candidate)
@@ -64,6 +71,8 @@ function roleSummaryText(roleKind: HostRoleKind, agent?: AgentLike): string {
       return `你是 AgentDeck 领队派发出的独立执行队员${name}：专注完成分配给你的子任务并在本轮交付结果；执行中无人应答追问，遇到合理歧义请自行决策并在报告里写明假设。`
     case 'office':
       return `你正运行在队长${name}的 AgentDeck 办公室长期会话中：专门承接团队会议讨论与跨队长咨询；不执行日常派单或阶段接力。`
+    case 'council':
+      return `你是 AgentDeck 脑内会议（专题会诊）中的独立参会者${name}：仅在共享只读工作区内结合自身专长给出批判性研判与建议，绝不修改文件、不派发子单、也不再发起会议。`
     case 'solo':
       return `你是 AgentDeck 托管任务中的独立执行者${name}：端到端完成任务并将清晰结果交付回看板与 Issue 时间线。`
   }
@@ -76,9 +85,9 @@ function roleSummaryText(roleKind: HostRoleKind, agent?: AgentLike): string {
  * - 明确界定「CLI 原生工具/子代理 vs AgentDeck 团队协作」的互补分工，不阉割任何原生能力。
  */
 export function buildHostFraming(input: HostFramingInput): string {
-  const { agent, team, roleKind, workspaceKind, transport, canHandoff, maxRounds, includePersona = true } = input
-  const subs = roleKind === 'leader' ? resolveSubordinates(agent, team) : []
-  const peers = roleKind === 'leader' ? resolveConsultPeers(agent, team, subs) : []
+  const { agent, team, roleKind, workspaceKind, transport, canHandoff, maxRounds, workspaceKey, consultEnabled = true, hasWorkspaceMemory = true, hasTeamEvolution = false, hasInnerCouncil = false, includePersona = true } = input
+  const subs = roleKind === 'leader' ? resolveSubordinates(agent, team, workspaceKey) : []
+  const peers = (roleKind === 'leader' && consultEnabled) ? resolveConsultPeers(agent, team, subs) : []
   const sections: string[] = []
 
   const envLines = [
@@ -101,10 +110,15 @@ export function buildHostFraming(input: HostFramingInput): string {
     }
   }
 
+  const isReadOnlyWorkspace = workspaceKind === 'shared-readonly'
   const boundaryLines = [
     '【原生能力与 AgentDeck 协作的分工】',
-    '- 你所属 CLI 自带的全部原生工具与内置子代理（本地文件读写、终端命令、检索工具、内置 subagent/Agent/Task 等）照常全力使用：适合在你自己的工作区内做代码探索、资料分析与单兵深挖。',
-    '- 涉及调用 AgentDeck 团队里的其他成员（不同模型/不同 CLI 后端、各自独立隔离 worktree、结果落入看板并经审核合入集成分支）时，使用 AgentDeck 协作通道，不要用内置子代理替代团队派单。'
+    isReadOnlyWorkspace
+      ? '- 你所属 CLI 的只读类原生工具（读文件、代码搜索、只读 git 查询等）可全力用于检索与核实事实；严禁调用写文件、改配置或变更 Git 状态的命令/工具。'
+      : '- 你所属 CLI 自带的全部原生工具与内置子代理（本地文件读写、终端命令、检索工具、内置 subagent/Agent/Task 等）照常全力使用：适合在你自己的工作区内做代码探索、资料分析与单兵深挖。',
+    ...(roleKind === 'leader'
+      ? ['- 涉及调用 AgentDeck 团队里的其他成员（不同模型/不同 CLI 后端、各自独立隔离 worktree、结果落入看板并经审核合入集成分支）时，使用 AgentDeck 协作通道，不要用内置子代理替代团队派单。']
+      : [])
   ]
   sections.push(boundaryLines.join('\n'))
 
@@ -118,15 +132,28 @@ export function buildHostFraming(input: HostFramingInput): string {
       const rosterBrief = subs
         .map((sub) => `${sub.name}（${sub.backend}${sub.role ? '，' + sub.role : ''}${sub.sharedWorkspace ? '，只读共享' : ''}${sub.note ? '，' + sub.note : ''}）`)
         .join('；')
-      toolLines.push(`- 可驱使队员：${rosterBrief}${maxRounds ? `（单领队轮数上限 ${maxRounds} 轮）` : ''}`)
-      toolLines.push('- 派单请调用 `agentdeck_dispatch_worker`：工具会当场校验名单/防环/预算并异步建单入队；校验失败会立刻返回报错与有效名单供本回合直接改派。提交完本批所有派单后请直接结束当前回复，不要轮询等待，AgentDeck 会在全部子单终态后自动发起下一轮汇总回灌。')
-      toolLines.push('- 收到队员结果回灌后：用 `agentdeck_submit_review` 审核 done 子单，用 `agentdeck_read_report` 按需翻阅超长报告全文，可选用 `agentdeck_record_round` 记录本轮评估。')
+      toolLines.push(`- 初始可驱使队员：${rosterBrief}${maxRounds ? `（单领队轮数上限 ${maxRounds} 轮；动态调整编制后以首条消息、状态锚点与 \`agentdeck_context\` 为准）` : '（动态调整编制后以首条消息、状态锚点与 `agentdeck_context` 为准）'}`)
+      toolLines.push('- 派单请调用 `agentdeck_dispatch_worker`：支持对同一队员在同回合并行派发多张不同指令的子单（各自独立会话与隔离 worktree）；校验结果同步返回、可当场改派。派发细节见下方派发约定；全部派完后直接结束回复，系统会在子单全部终态后自动回灌。')
+      toolLines.push('- 收到队员结果回灌后：用 `agentdeck_submit_review` 审核 done 子单，用 `agentdeck_read_report` 翻阅超长报告全文，可选用 `agentdeck_record_round` 记录本轮评估。')
       if (peers.length > 0) {
         toolLines.push(`- 跨队长咨询（只要意见不派活）：可调用 \`agentdeck_consult_captain\`，对象：${peers.map((p) => `${p.name}（${p.backend}）`).join('、')}。`)
       }
     }
-    if (canHandoff && roleKind !== 'worker' && roleKind !== 'office') {
+    if (canHandoff && roleKind !== 'worker' && roleKind !== 'office' && roleKind !== 'council') {
       toolLines.push('- 分阶段长任务到达明确阶段边界、需要硬切新会话推进下一阶段时，调用 `agentdeck_handoff_phase` 登记自包含简报。')
+    }
+    if (hasWorkspaceMemory) {
+      toolLines.push('- 工作区避坑记忆（跨会话共享）：可用 `agentdeck_memory_read` / `agentdeck_memory_search` 查阅当前项目的避坑经验与隐性约束；任务首轮附带的记忆目录只列标题，需要细看请按 id 读取。')
+      if (roleKind !== 'worker' && roleKind !== 'council') {
+        toolLines.push('- 记忆写入时机与纪律（仅队长/单兵/办公室可写，队员只读）：在排查出棘手坑点后、收到用户明确纠正后、或任务收尾前检视有跨任务复用的避坑经验/隐藏约束时，调用 `agentdeck_memory_upsert` / `agentdeck_memory_delete` 沉淀或清理；只记跨任务复用且代码里看不出的踩坑、隐藏约束与用户纠正，禁止抄录代码结构或单次改动流水；遇到 drifted/broken 条目请先读最新代码核实后更新或删除。')
+      }
+    }
+    if ((roleKind === 'leader' || roleKind === 'solo') && hasInnerCouncil) {
+      toolLines.push('- 脑内会议 / 临时会诊（透明多视角只读研判）：仅在遇到高不确定性方案选型、并发/架构隐患或需要红队挑刺时使用（明确常规改动直接推进，不要为简单问题开会空烧多会话成本）。调用 `agentdeck_convene_council` 可现场组建 1–4 位正交视角参会者并由你亲自设计提示词（可经 `agentdeck_context` 查询可用后端、Agent 模型配置与剩余会诊预算）；**参会者在全新独立只读会话运行、看不到你的上下文与任务原文**，因此必须把关键背景与文件路径写进 `topic` / `context`。召集会议的回合不要同时派发执行队员，调用后直接结束当前回复等待纪要回灌。')
+    }
+    if (roleKind === 'leader' && hasTeamEvolution) {
+      toolLines.push('- 团队建设与调优纪律：通用原型队员（非派生）是用户指派的基础员工，不可直接修改或退役；需要专职化或按审核反馈迭代时，可调用 `agentdeck_clone_worker` Copy 派生全局专职（scope="global"）或当前工作区专属（scope="workspace"）分身（派生完同回合即可直接派单），再用 `agentdeck_tune_worker` / `agentdeck_retire_worker` 持续打磨或退役自己名下未锁定分身；需要复盘战绩或遇到连续退回预警时调 `agentdeck_worker_reviews`。')
+      toolLines.push('- 通用原型停用守则：仅当你名下已拥有某通用原型的全局专职派生队员时，才可用 `agentdeck_toggle_prototype` 停用该通用原型；仅靠工作区专属临时分身不能停用通用原型。项目专属踩坑优先记入工作区记忆，不要写进队员全局人设。')
     }
     sections.push(toolLines.join('\n'))
   }
@@ -134,14 +161,54 @@ export function buildHostFraming(input: HostFramingInput): string {
   return sections.join('\n\n')
 }
 
+function memoryFreshnessLabel(item: WorkspaceMemoryIndexItem): string {
+  switch (item.freshness.state) {
+    case 'fresh':
+      return 'fresh'
+    case 'drifted':
+      return item.freshness.driftCommits ? `drifted (+${item.freshness.driftCommits} commits)` : 'drifted (changed)'
+    case 'broken':
+      return 'broken'
+  }
+}
+
+/**
+ * 构建首轮工作区避坑记忆紧凑目录（仅当记忆库非空时追加于首条用户消息末尾，绝不写入 systemPrompt 以免破坏 Prompt Cache）。
+ */
+export function buildWorkspaceMemoryIndexBlock(
+  items: ReadonlyArray<WorkspaceMemoryIndexItem>,
+  transport: 'mcp' | 'prompt',
+  opts: { readOnly?: boolean } = {}
+): string {
+  if (!items.length) return ''
+  const hasStale = items.some((item) => item.freshness.state !== 'fresh')
+  const header = transport === 'mcp'
+    ? !hasStale
+      ? `【工作区避坑记忆索引（共 ${items.length} 条；需要细看正文请调 agentdeck_memory_read）】`
+      : opts.readOnly
+        ? `【工作区避坑记忆索引（共 ${items.length} 条；需要细看正文请调 agentdeck_memory_read，遇到 drifted/broken 请先以当前源码为准核实并在交付中提醒领队更新）】`
+        : `【工作区避坑记忆索引（共 ${items.length} 条；需要细看正文请调 agentdeck_memory_read，遇到 drifted/broken 请先读对应代码核实再更新或删除）】`
+    : `【工作区避坑记忆索引（共 ${items.length} 条）】`
+  const lines = items.map((item) => {
+    const refsPart = item.refs.length ? ` [${item.refs.join(', ')}]` : ''
+    const pinPart = item.pinned ? ' | pinned' : ''
+    return `- ${item.id} | ${item.category} | ${memoryFreshnessLabel(item)}${pinPart} | ${item.title}${refsPart}`
+  })
+  return `${header}\n${lines.join('\n')}`
+}
+
 /** MCP 模式下的领队协作摘要（替代大段 XML 标记语法墙，仅讲业务边界与工具用法） */
-export function buildMcpDelegationBlock(agent: AgentLike, team: AgentLike[]): string {
-  const subs = resolveSubordinates(agent, team)
+export function buildMcpDelegationBlock(
+  agent: AgentLike,
+  team: AgentLike[],
+  opts: { workspaceKey?: string; consultEnabled?: boolean } = {}
+): string {
+  const subs = resolveSubordinates(agent, team, opts.workspaceKey)
   if (!subs.length) return ''
   const roster = subs
     .map((a) => `- ${a.name}（${a.backend}${a.role ? '，' + a.role : ''}${a.sharedWorkspace ? '，只读协作：只检查汇报，不改动文件' : ''}${a.note ? '，' + a.note : '，专长未说明'}）`)
     .join('\n')
-  const peers = resolveConsultPeers(agent, team, subs)
+  const peers = opts.consultEnabled === false ? [] : resolveConsultPeers(agent, team, subs)
   const consultSection = peers.length
     ? `\n\n【队长间咨询（MCP 工具：agentdeck_consult_captain）】\n需要其他队长（不是你的队员）提供专业意见或复核时调用 \`agentdeck_consult_captain\`，只拿意见不派活；提交后结束本回合等待意见回灌。\n可咨询的队长：\n${peers.map((a) => `- ${a.name}（${a.backend}${a.role ? '，' + a.role : ''}）`).join('\n')}`
     : ''
@@ -150,13 +217,12 @@ export function buildMcpDelegationBlock(agent: AgentLike, team: AgentLike[]): st
 ${roster}
 
 【AgentDeck MCP 派发约定】
-需要队员并行协作或借助其他后端专长时，直接调用 \`agentdeck_dispatch_worker\` 工具（可同回合多次调用实现真并行，无需输出任何 XML 标签）：
-- 派单创建的是独立持久任务：队员在独立隔离 worktree（只读协作队员共享你的工作区）中执行，改动经集成分支合入；通信单向一次性，已派出的单无法中途补话。
+调用 \`agentdeck_dispatch_worker\` 派发子任务（可同回合多次调用并行推进，也支持对同一队员同回合并行派发多张不同指令的子单）：
+- 任务属性：每张子单拥有独立会话与隔离 worktree（只读协作队员共享你的工作区），改动终态经集成分支合入；通信单向一次性，已派出无法中途补话。
 - 指令只写增量与仓库相对路径：系统会自动附带你的任务原文前 ${CHILD_BACKGROUND_MAX} 字作为背景，超长时把本单关键约束写进 \`prompt\`。
 - 回灌规则：子单结果不超过 ${REPORT_INLINE_MAX} 字时整段回灌；超过时回灌 git 改动摘录，需要读完整报告时调用 \`agentdeck_read_report\`，预计结果很长且只需压缩结论时传 \`summary: true\`。
 - 可选参数：大仓只触达明确目录时可传 \`sparse: ["目录1", "目录2"]\`；复杂任务可传 \`thinking\` 覆盖队员思考强度。
-- 即时校验：工具会当场返回接单结果或具体拒因；若被拒单，可在本回合直接按提示改派或自己完成。
-- 派完收尾：提交完本批所有派单后直接结束当前回复，不要轮询等待；全部子单终态后系统会自动开启下一轮回灌结果。
+- 即时校验与收尾：工具会同步返回接单状态或拒因；提交完本批派单后直接结束回复，系统会在全部子单终态后自动发起下一轮回灌。
 - 你的身份设定优先于本约定：琐碎小事自己做，身份设定排除的派发动作不做。${consultSection}`
 }
 

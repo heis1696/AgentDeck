@@ -17,8 +17,11 @@ import { EventLog } from './event-log'
 import { startIssueRetention } from './retention'
 import { AutomationStore } from './automation-store'
 import { loadSettings, saveSettings } from './settings'
-import { loadAgents, type Agent } from './agents'
+import { loadAgents, newAgentId, saveAgents, type Agent } from './agents'
 import { loadPresets, type ApiPreset } from './presets'
+import { deriveWorkspaceKeySync } from '../shared/team-evolution'
+import { AgentRevisionStore, TeamEvolutionService, WorkerReviewStore } from './team-evolution'
+import { InnerCouncilService, InnerCouncilStore } from './inner-council'
 import { createZcodeBackend } from './backends/zcode'
 import { createClaudeBackend } from './backends/claude'
 import { createCodexBackend } from './backends/codex'
@@ -60,6 +63,7 @@ let automationStore: AutomationStore
 let taskService: TaskService
 let agentSessions!: AgentSessionRegistry
 let meetingController!: MeetingController
+let innerCouncil: InnerCouncilService | null = null
 let sidecarManager: SidecarManager
 let petController: PetController | null = null
 let triageBroker: TriageBroker | null = null
@@ -386,7 +390,11 @@ const initMain = async (): Promise<void> => {
       delegateMaxRounds: settings.delegateMaxRounds,
       delegateMaxTotalRounds: settings.delegateMaxTotalRounds,
       delegateMaxDepth: settings.delegateMaxDepth,
-      doomLoopThreshold: settings.doomLoopThreshold
+      doomLoopThreshold: settings.doomLoopThreshold,
+      consultEnabled: settings.consultEnabled,
+      maxGlobalClonesPerLeader: settings.maxGlobalClonesPerLeader,
+      maxWorkspaceClonesPerLeader: settings.maxWorkspaceClonesPerLeader,
+      maxCouncilsPerTask: settings.maxCouncilsPerTask
     }), (task) => notifyTaskChanged(task), {
       send: (channel, payload) => mainWindow?.webContents.send(channel, payload),
       onTaskEvent: (taskId, event) => goalController?.onTaskEvent(taskId, event),
@@ -403,8 +411,60 @@ const initMain = async (): Promise<void> => {
         } catch {}
       }
     })
+    const broadcastAgents = (list: Agent[]) => {
+      mainWindow?.webContents.send('agents:updated', list)
+    }
+    const workerReviewStore = new WorkerReviewStore(app.getPath('userData'))
+    const agentRevisionStore = new AgentRevisionStore(app.getPath('userData'))
+    const teamEvolution = new TeamEvolutionService({
+      getAgents: () => agents,
+      commitAgents: (next) => {
+        agents = saveAgents(next.filter((agent) => backends.has(agent.backend)))
+        broadcastAgents(agents)
+        return agents
+      },
+      reviewStore: workerReviewStore,
+      revisionStore: agentRevisionStore,
+      newId: newAgentId
+    })
+
     runner.attachTeam(() => agents)
+    runner.attachSharedDir(() => resolveSharedDir())
+    runner.attachTeamEvolution(teamEvolution)
     runner.attachTaskService(taskService)
+    const innerCouncilStore = new InnerCouncilStore(app.getPath('userData'))
+    innerCouncil = new InnerCouncilService({
+      store: innerCouncilStore,
+      taskStore: store,
+      getAgents: () => agents,
+      listBackends: () => [...backends.keys()],
+      createCouncilMemberTask: (input) => taskService.createTask({
+        title: input.title,
+        prompt: input.prompt,
+        workdir: input.workdir,
+        backend: input.backend,
+        ...(input.thinking ? { thinking: input.thinking } : {}),
+        ...(input.thinkingSource ? { thinkingSource: input.thinkingSource } : {}),
+        ...(input.thinkingReason ? { thinkingReason: input.thinkingReason } : {}),
+        parentTaskId: input.parentTaskId,
+        suppressIssue: input.suppressIssue,
+        trigger: input.trigger,
+        unavailableReason: input.unavailableReason,
+        council: input.council
+      }, 'meeting'),
+      enqueueTask: (task) => runner.enqueue(task),
+      followUpTask: (taskId, content, opts) => runner.followUp(taskId, content, opts),
+      cancelTask: (taskId) => runner.cancel(taskId),
+      supportsResume: (backendId) => backends.get(backendId)?.supportsResume === true,
+      supportsMemoryTools: (backendId, workdir) => backends.get(backendId)?.delegationTransport === 'mcp'
+        && process.env.AGENTDECK_DELEGATION_TRANSPORT?.trim().toLowerCase() !== 'prompt'
+        && !!resolveSharedDir()
+        && !!workdir.trim(),
+      onUpdated: (council) => mainWindow?.webContents.send('councils:updated', council),
+      onDeleted: (councilId) => mainWindow?.webContents.send('councils:deleted', councilId)
+    })
+    innerCouncil.recover()
+    runner.attachInnerCouncil(innerCouncil)
     agentSessions = new AgentSessionRegistry({ store, taskService, runner, getAgents: () => agents })
     runner.attachConsult(async ({ sourceTaskId, call, depth }) => {
       const source = store.get(sourceTaskId)
@@ -553,7 +613,25 @@ const initMain = async (): Promise<void> => {
     runner.attachIssueOps({
       reviewStatus: (childId, verdict, note) => {
         const child = store.get(childId)
-        if (!child?.issueId) return
+        if (!child) return
+        if (child.agentId) {
+          const parent = child.parentTaskId ? store.get(child.parentTaskId) : undefined
+          const workerAgent = agents.find((a) => a.id === child.agentId)
+          const wsKey = deriveWorkspaceKeySync(parent?.workdir || child.workdir, child.worktree?.repoDir)
+          workerReviewStore.record({
+            leaderId: parent?.agentId ?? '',
+            workerId: child.agentId,
+            workerName: workerAgent?.name ?? child.backend,
+            childTaskId: child.id,
+            childTitle: child.title,
+            ...(wsKey ? { workspaceKey: wsKey } : {}),
+            verdict,
+            ...(note ? { note } : {}),
+            ...(child.thinking ? { thinking: child.thinking } : {}),
+            ...(child.worktree ? { isolatedWorktree: true } : {})
+          })
+        }
+        if (!child.issueId) return
         // 机器收口通道：审核裁决直达终态/受阻，不走人工流转矩阵
         issueStore.settleWorkflow(child.issueId, verdict === 'pass' ? 'done' : 'blocked')
         if (note) {
@@ -792,6 +870,11 @@ const initMain = async (): Promise<void> => {
       pet: petController ?? undefined,
       triageBroker: triageBroker ?? undefined,
       subscriptions: subscriptionManager ?? undefined,
+      workerReviewStore,
+      agentRevisionStore,
+      teamEvolution,
+      broadcastAgents,
+      innerCouncil: innerCouncil ?? undefined,
       get agents() { return agents },
       set agents(value) { agents = value },
       get presets() { return presets },
@@ -814,7 +897,10 @@ const initMain = async (): Promise<void> => {
     activeMeetingIssueIds: () => new Set(meetingController.list().filter((meeting) => meeting.status === 'active' || meeting.status === 'waiting_user').map((meeting) => meeting.issueId)),
     forget: (id) => runner.forget(id),
     eventLog: new EventLog(path.join(app.getPath('userData'), 'issues', 'retention.jsonl')),
-    onTaskDeleted: (id) => mainWindow?.webContents.send('task:deleted', id)
+    onTaskDeleted: (id) => {
+      innerCouncil?.deleteForTasks([id])
+      mainWindow?.webContents.send('task:deleted', id)
+    }
   })
   app.once('before-quit', stopRetention)
 

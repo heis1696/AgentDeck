@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowUp, ChevronDown, Copy, FileText, FolderOpen, FolderTree, History, Info, ListChecks,
+  ArrowUp, BrainCircuit, ChevronDown, Copy, FileText, FolderOpen, FolderTree, History, Info, ListChecks,
   Pencil, Play, RefreshCw, Square, Trash2, Users, Waypoints
 } from 'lucide-react'
-import { bridge, fmtDuration, fmtTime, fmtTokens, type AgentInfo } from '../api'
+import { bridge, fmtDuration, fmtTime, fmtTokens, type AgentInfo, type InnerCouncilRecord } from '../api'
 import { shouldPromptTriage } from '../ui/triage-flow'
 import { taskService } from '../task-service'
 import { GOAL_STATUS_LABELS, PARKED_QUEUED_LABEL, TASK_STATUS_LABELS, isParkedQueued } from '../labels'
@@ -152,7 +152,42 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   }, [skillMenuOpen])
   const issueId = task.issueId ?? `iss_${task.id}`
   const { issue, comments, runs, loading: issueLoading, error: issueError, refreshIssue, updateWorkflow } = useIssueDetails(issueId, `${task.status}:${task.result ?? ''}:${task.eventCount}`)
-  const workers = useMemo(() => tasks.filter((item) => item.parentTaskId === task.id), [tasks, task.id])
+  const workers = useMemo(() => tasks.filter((item) => item.parentTaskId === task.id && !item.council), [tasks, task.id])
+  const allChildCount = useMemo(() => tasks.filter((item) => item.parentTaskId === task.id).length, [tasks, task.id])
+  const [councils, setCouncils] = useState<InnerCouncilRecord[]>([])
+  useEffect(() => {
+    const api = bridge.councils
+    if (!api || task.parentTaskId || task.council) {
+      setCouncils([])
+      return
+    }
+    let alive = true
+    void api.list(task.id).then((list) => { if (alive) setCouncils(list) }).catch(() => {})
+    const offUpdate = api.onUpdated((next) => {
+      if (!alive || next.parentTaskId !== task.id) return
+      setCouncils((prev) => {
+        const exists = prev.some((c) => c.id === next.id)
+        const merged = exists ? prev.map((c) => (c.id === next.id ? next : c)) : [next, ...prev]
+        return [...merged].sort((a, b) => b.createdAt - a.createdAt)
+      })
+    })
+    const offDelete = api.onDeleted((deletedId) => {
+      if (!alive) return
+      setCouncils((prev) => prev.filter((c) => c.id !== deletedId))
+    })
+    return () => { alive = false; offUpdate(); offDelete() }
+  }, [task.id, task.parentTaskId, task.council])
+  const runningCouncil = councils.find((c) => c.status === 'running') ?? null
+  const latestCouncil = runningCouncil ?? councils[0] ?? null
+  const openCouncilPane = (target = latestCouncil) => {
+    if (!target) return
+    ui.dock.open({
+      id: `council:${target.id}`,
+      kind: 'council',
+      title: `脑内会议 · ${target.topic.slice(0, 18)}`,
+      payload: { taskId: task.id, councilId: target.id }
+    }, { rootId: ui.rootTaskId(task.id) })
+  }
   const activeWorkers = workers.filter((item) => item.status === 'running' || item.status === 'queued')
   const hasRunningWorkers = workers.some((item) => item.status === 'running')
   const workerRounds = useMemo(() => buildWorkerRounds(workers, turns, events), [workers, turns, events])
@@ -333,7 +368,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
         title: '将删除',
         items: [
           { label: '任务与执行记录', description: `「${task.title}」及其本地日志、消息记录与结果将被删除。` },
-          { label: '直属子任务', description: workers.length ? `将一并删除 ${workers.length} 个子任务及其执行记录。` : '没有直属子任务需要删除。' },
+          { label: '直属子任务', description: allChildCount ? `将一并删除 ${allChildCount} 个子任务（含队员与脑内会议记录）及其执行记录。` : '没有直属子任务需要删除。' },
           { label: '工作区产物', description: '如存在，受管 worktree 与任务报告副本会一并清理。' }
         ]
       },
@@ -515,6 +550,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
         <div className="meta-line">
           <span className="meta-group meta-identity"><span className="detail-eyebrow">{parent ? '队员任务' : '工作任务'}</span>{parent && <a className="mini link" role="button" tabIndex={0} onClick={() => onSelect(parent.id)} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(parent.id) } }}>↩ 领队任务: {parent.title}</a>}</span>
           {workers.length > 0 && <button type="button" className="meta-chip meta-chip-action worker-overview-trigger" aria-haspopup="dialog" aria-expanded={float === 'workers'} aria-controls={float === 'workers' ? 'worker-overview' : undefined} title={`队员概览：${workerStateSummary || '全部已结束'}`} onClick={() => setFloat((current) => current === 'workers' ? null : 'workers')}><Users size={12} aria-hidden="true" /> 队员 {workers.length}<span className="worker-overview-count">{workers.length - activeWorkers.length} 已结束</span></button>}
+          {latestCouncil && <button type="button" className={`meta-chip meta-chip-action float-chip is-council${runningCouncil ? ' is-running' : ''}`} title={`查看脑内会议：${latestCouncil.topic}`} onClick={() => openCouncilPane(latestCouncil)}><BrainCircuit size={12} aria-hidden="true" /> 🧠 脑内会议 {councils.length}{runningCouncil ? ` · 第 ${runningCouncil.currentRound}/${runningCouncil.plannedRounds} 轮` : ''}</button>}
           <IssueIdChip id={issueId} />
           {issue && <IssueFlowRail status={issue.status} />}
           {issue && issue.labels.filter((label) => label !== '委派').length > 0 && <span className="meta-labels-summary">
@@ -605,6 +641,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
       <span className="run-rail-item">{turns.length} 回合</span>
       {lastEventAt > 0 && <><span className="run-rail-sep" aria-hidden="true">·</span><span className="run-rail-item" aria-hidden="true">最近事件 {fmtTime(lastEventAt)}</span></>}
       {activeWorkers.length > 0 && <><span className="run-rail-sep" aria-hidden="true">·</span><span className="run-rail-item is-squad" aria-hidden="true"><Users size={11} aria-hidden="true" /> 队员 {workerStateSummary}</span></>}
+      {runningCouncil && <><span className="run-rail-sep" aria-hidden="true">·</span><button type="button" className="run-rail-item is-squad" onClick={() => openCouncilPane(runningCouncil)} title={`打开脑内会议：${runningCouncil.topic}`}><BrainCircuit size={11} aria-hidden="true" /> 脑内会议第 {runningCouncil.currentRound}/{runningCouncil.plannedRounds} 轮</button></>}
       <span className="run-rail-bar" aria-hidden="true"><i /></span>
     </div>}
 

@@ -1,4 +1,5 @@
 import type { Task, RunTrigger, WorktreeInfo, ThinkingLevel, ThinkingSource } from '../shared/types'
+import type { TaskCouncilMeta } from '../shared/inner-council'
 import { sameExecutionOwner, type TaskStore } from './store'
 import type { IssueStore } from './issue-store'
 import { findHandoffSuccessor, repeatsHandoffPhase } from './handoff'
@@ -39,6 +40,7 @@ export interface TaskCreateInput {
   officeAgentId?: string
   meetingId?: string
   meetingTaskRole?: Task['meetingTaskRole']
+  council?: TaskCouncilMeta
   /** Durable idempotency key for replayed creation requests. */
   dedupeKey?: string
   /** Public request id accepted by the Task IPC boundary. */
@@ -67,6 +69,7 @@ export interface ChildTaskCreateInput {
   worktree?: WorktreeInfo
   dispatchHold?: boolean
   suppressIssue?: boolean
+  council?: TaskCouncilMeta
   trigger?: RunTrigger
 }
 
@@ -224,6 +227,7 @@ export class TaskService {
         ...(input.officeAgentId ? { officeAgentId: input.officeAgentId } : {}),
         ...(input.meetingId ? { meetingId: input.meetingId } : {}),
         ...(input.meetingTaskRole ? { meetingTaskRole: input.meetingTaskRole } : {}),
+        ...(input.council ? { council: input.council } : {}),
         ...(dedupeKey ? { dedupeKey } : {}),
         ...(delegateSourceRunId ? { delegateSourceRunId } : {})
       })
@@ -253,6 +257,7 @@ export class TaskService {
       worktree: input.worktree,
       dispatchHold: input.dispatchHold,
       suppressIssue: parent?.meetingId ? true : input.suppressIssue,
+      ...(input.council ? { council: input.council } : {}),
       ...(parent?.meetingId ? { meetingId: parent.meetingId, meetingTaskRole: 'investigation' as const } : {})
     }, input.trigger ?? 'assignment', input.delegateSourceRunId)
   }

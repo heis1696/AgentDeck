@@ -6,6 +6,10 @@
 
 ### 新增
 
+- **工作区避坑记忆（Workspace Memory，规划见 docs/plan/workspace-memory-and-team-evolution.md）**：面向工作区的跨任务长期记忆层——只沉淀「代码与 Git 读不出来的隐性知识」（踩坑与反模式/历史约束与设计红线/个人验收偏好），严禁抄录函数签名与目录树（与 CodeGraph、git log 分权：代码「是什么」永远以源码为准）。主进程纯 Node 存储（`workspace-memory.ts`，sharedDir/workdir 注入、严禁 import electron），条目带双锚点鲜度计算——锚定文件内容 hash + 提交戳，pull/rebase 后外部改动使记忆显式标记 stale 而非静默腐烂反向误导；分类上限/条目标题/引用路径全部契约校验。UI 抽屉 `WorkspaceMemoryDrawer`；`smoke:workspace-memory`。
+- **团队自进化（Team Evolution）**：让队员在实战里变强——`WorkerReviewStore` 按队员环形沉淀 submitReview 审核战绩与高退回预警；`AgentRevisionStore` 调优/改写前自动保存最多 5 版定义快照、一键回滚；`TeamEvolutionService` 领队免审批 Copy 派生全局/工作区专属专职分身（容量上限可调）、迭代调优、退役与通用原型停用/恢复。`smoke:team-evolution`。
+- **脑内会议 / 临时会诊（Inner Council）**：单个任务内的多视角会诊——成员可继承领队或借用任意 Agent 的异构模型/预设，创建隔离只读会话任务，确定性编排 1–2 轮并发讨论与交叉质询，转义后回灌纪要进任务时间线；持久化 `councils.json`（原子写，上限 200 条）。详情页 `CouncilPane`；`smoke:inner-council`。
+
 - **真实用量对账（billing 对账器 + 原生读取器）**：任务用量不再只靠事件流估算——`src/main/billing.ts` 派系统 node 跑只读辅助进程（`billing-native.cjs`：Electron 33 内嵌 Node 无 SQLite/zstd），直读各 CLI 本地用量库（`node:sqlite` + zstd 解压）取权威数字；按 backend 语义合并（Claude 流式占位 output 用事件流定值校正、旧版 CLI 取 result.usage），来源标记 `source:'native'` 与 tokens/cost 上报位进用量投影；资格判定（终态/单归属会话/无重试链）防复用线程误归属，条件事务（stamp 比对）防对账覆盖并发更新，TTL 缓存控制读取频率，原生源暂缺时保留既有 native 快照。`aggregateUsage` 升级按 backend 语义解析并拒负值；`scripts/reconcile-billing.mjs` 提供存量档案 preview/apply 对账工具；`smoke:billing` 覆盖合并/校正/兜底链。
 
 ### 修复

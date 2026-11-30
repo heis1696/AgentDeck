@@ -6,6 +6,7 @@ import { newAgentId, saveAgents } from '../agents'
 import { draftAgent, improveAgent, evaluateDraft } from '../agent-forge'
 import { parseAgentMarkdown, serializeAgentMarkdown } from '../agent-exchange'
 import type { AgentDraft } from '../../shared/forge'
+import { deriveWorkspaceKeySync } from '../../shared/team-evolution'
 import { isSystemAgent } from '../../shared/triage'
 import { TriageBroker } from '../thinking-triage'
 import { fetchPresetModels, newPresetId, savePresets } from '../presets'
@@ -24,8 +25,54 @@ export function registerCatalogIpc(ctx: IpcContext) {
 
   ipcMain.handle('agents:list', () => ctx.agents)
   ipcMain.handle('agents:save', (_e, list: unknown) => {
-    ctx.agents = saveAgents(parseAgents(list).filter((agent) => ctx.backends.has(agent.backend)))
+    const parsed = parseAgents(list).filter((agent) => ctx.backends.has(agent.backend))
+    if (ctx.agentRevisionStore) {
+      const prevById = new Map(ctx.agents.map((a) => [a.id, a]))
+      for (const nextAgent of parsed) {
+        const prev = prevById.get(nextAgent.id)
+        if (!prev) continue
+        const changed = prev.name !== nextAgent.name
+          || (prev.role ?? '') !== (nextAgent.role ?? '')
+          || (prev.systemPrompt ?? '') !== (nextAgent.systemPrompt ?? '')
+          || (prev.note ?? '') !== (nextAgent.note ?? '')
+          || (prev.thinking ?? '') !== (nextAgent.thinking ?? '')
+          || Boolean(prev.sharedWorkspace) !== Boolean(nextAgent.sharedWorkspace)
+        if (changed) {
+          ctx.agentRevisionStore.record(prev, { kind: 'user', label: '用户' }, '用户手动编辑保存')
+        }
+      }
+    }
+    ctx.agents = saveAgents(parsed)
+    ctx.broadcastAgents?.(ctx.agents)
     return ctx.agents
+  })
+  ipcMain.handle('agents:reviews', (_e, rawOpts: unknown) => {
+    if (!ctx.workerReviewStore) return { ok: true, summaries: {}, records: [] }
+    const opts = rawOpts && typeof rawOpts === 'object' && !Array.isArray(rawOpts) ? (rawOpts as Record<string, unknown>) : {}
+    const workerId = typeof opts.workerId === 'string' && opts.workerId.trim() ? opts.workerId.trim() : undefined
+    const workspaceDir = typeof opts.workspaceDir === 'string' && opts.workspaceDir.trim() ? opts.workspaceDir.trim() : undefined
+    const workspaceKey = workspaceDir ? deriveWorkspaceKeySync(workspaceDir) : undefined
+    const summaries = ctx.workerReviewStore.summarizeAll(ctx.agents.map((a) => a.id), workspaceKey || undefined)
+    const records = workerId ? ctx.workerReviewStore.listRecent(workerId, workspaceKey || undefined, 20) : undefined
+    return { ok: true, summaries, ...(records ? { records } : {}) }
+  })
+  ipcMain.handle('agents:revisions', (_e, agentId: unknown) => {
+    const id = parseId(agentId, 'agentId')
+    return { ok: true, revisions: ctx.agentRevisionStore?.list(id) ?? [] }
+  })
+  ipcMain.handle('agents:rollback', (_e, agentId: unknown, revisionId: unknown) => {
+    if (!ctx.teamEvolution) return { ok: false, error: '团队自进化服务未初始化' }
+    return ctx.teamEvolution.rollbackAgent(parseId(agentId, 'agentId'), parseId(revisionId, 'revisionId'))
+  })
+  ipcMain.handle('agents:toggle-lock', (_e, agentId: unknown, locked: unknown) => {
+    if (!ctx.teamEvolution) return { ok: false, error: '团队自进化服务未初始化' }
+    if (typeof locked !== 'boolean') return { ok: false, error: 'locked 必须是布尔值' }
+    return ctx.teamEvolution.toggleLock(parseId(agentId, 'agentId'), locked)
+  })
+  ipcMain.handle('agents:toggle-prototype', (_e, leaderId: unknown, prototypeId: unknown, active: unknown) => {
+    if (!ctx.teamEvolution) return { ok: false, error: '团队自进化服务未初始化' }
+    if (typeof active !== 'boolean') return { ok: false, error: 'active 必须是布尔值' }
+    return ctx.teamEvolution.togglePrototype(parseId(leaderId, 'leaderId'), parseId(prototypeId, 'prototypeId'), active)
   })
   ipcMain.handle('agents:new-id', () => newAgentId())
   ipcMain.handle('agents:models', async (_e, backendId: unknown) => {

@@ -10,7 +10,41 @@
 // - 所有工具均为短平快同步返回（派单只校验+异步入队，严禁在 MCP tool call 内阻塞等子任务）。
 import http from 'node:http'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { isThinkingLevel, type ThinkingLevel } from '../shared/types'
+import { AGENT_THINKING_VALUES, THINKING_LEVELS, isThinkingLevel, type AgentThinking, type ThinkingLevel } from '../shared/types'
+import {
+  EVOLUTION_NAME_MAX_CHARS,
+  EVOLUTION_NOTE_MAX_CHARS,
+  EVOLUTION_PROMPT_MAX_CHARS,
+  EVOLUTION_ROLE_MAX_CHARS,
+  type CloneWorkerInput,
+  type TuneWorkerInput,
+  type WorkerReviewRecord,
+  type WorkerReviewSummary
+} from '../shared/team-evolution'
+import {
+  MEMORY_CATEGORIES,
+  WORKSPACE_MEMORY_MAX_CONTENT_CHARS,
+  WORKSPACE_MEMORY_MAX_REFS,
+  WORKSPACE_MEMORY_MAX_TITLE_CHARS,
+  isMemoryCategory,
+  type MemoryCategory,
+  type WorkspaceMemoryEntryView,
+  type WorkspaceMemoryIndexItem,
+  type WorkspaceMemoryMutationResult,
+  type WorkspaceMemoryUpsertInput
+} from '../shared/workspace-memory'
+import {
+  INNER_COUNCIL_CONTEXT_MAX_CHARS,
+  INNER_COUNCIL_MAX_MEMBERS,
+  INNER_COUNCIL_MAX_ROUNDS,
+  INNER_COUNCIL_MEMBER_NAME_MAX_CHARS,
+  INNER_COUNCIL_MEMBER_PROMPT_MAX_CHARS,
+  INNER_COUNCIL_MIN_MEMBERS,
+  INNER_COUNCIL_TOPIC_MAX_CHARS,
+  type InnerCouncilMemberInput,
+  type InnerCouncilRecord,
+  type InnerCouncilRequest
+} from '../shared/inner-council'
 import type { AgentLike, ConsultCall, ContinueCall, DelegateCall, InvestigateCall, ReviewCall, RoundNote } from './delegate'
 import type { HostRoleKind, HostWorkspaceKind } from './prompts/host'
 
@@ -29,7 +63,17 @@ export const AGENTDECK_MCP_TOOLS = {
   recordRound: 'agentdeck_record_round',
   consultCaptain: 'agentdeck_consult_captain',
   investigate: 'agentdeck_investigate',
-  handoffPhase: 'agentdeck_handoff_phase'
+  handoffPhase: 'agentdeck_handoff_phase',
+  memoryRead: 'agentdeck_memory_read',
+  memorySearch: 'agentdeck_memory_search',
+  memoryUpsert: 'agentdeck_memory_upsert',
+  memoryDelete: 'agentdeck_memory_delete',
+  workerReviews: 'agentdeck_worker_reviews',
+  cloneWorker: 'agentdeck_clone_worker',
+  tuneWorker: 'agentdeck_tune_worker',
+  retireWorker: 'agentdeck_retire_worker',
+  togglePrototype: 'agentdeck_toggle_prototype',
+  conveneCouncil: 'agentdeck_convene_council'
 } as const
 
 const INTERNAL_TOOL_NAMES = new Set<string>(Object.values(AGENTDECK_MCP_TOOLS))
@@ -112,6 +156,10 @@ export interface McpRunBinding {
     /** 会话级静态工具开关：供 tools/list 保持前缀稳定，避免按回合增删工具破坏 Prompt Cache */
     hasInvestigateTool?: boolean
     canHandoff: boolean
+    canConveneCouncil?: boolean
+    innerCouncilBudget?: { used: number; limit: number; remaining: number }
+    availableBackends?: string[]
+    availableAgentRuntimes?: Array<{ name: string; backend: string; model?: string; role?: string }>
   }
   /** 异步派发子任务：内部复用 ChildSpawner，同步返回接单或具名拒因 */
   dispatchWorker(call: DelegateCall): Promise<
@@ -119,7 +167,9 @@ export interface McpRunBinding {
     | { ok: false; error: string }
   >
   /** 审核已完成子单：立刻落看板状态 */
-  submitReview(input: { childId: string; seq: number; verdict: 'pass' | 'fail'; note?: string }): { ok: true } | { ok: false; error: string }
+  submitReview(input: { childId: string; seq: number; verdict: 'pass' | 'fail'; note?: string }):
+    | { ok: true; workerReview?: { total: number; failed: number; highFailureAlert: boolean } }
+    | { ok: false; error: string }
   /** 记录领队本轮评估 */
   recordRound(note: RoundNote): void
   /** 校验阶段接力是否允许（防重复阶段或超接力链上限） */
@@ -130,6 +180,33 @@ export interface McpRunBinding {
   onConsult?(call: ConsultCall): void
   /** 只读调查登记后的即时留痕钩子（供渲染层输出调查卡片） */
   onInvestigate?(call: InvestigateCall): void
+  /** 工作区避坑记忆读写端口（全员可读；仅 leader/solo/office 可写删） */
+  workspaceMemory?: {
+    getIndex(): Promise<WorkspaceMemoryIndexItem[]>
+    read(ids: string[]): Promise<{ ok: boolean; error?: string; entries: WorkspaceMemoryEntryView[]; missingIds: string[] }>
+    search(input: { query?: string; category?: MemoryCategory }): Promise<{ ok: boolean; error?: string; entries: WorkspaceMemoryEntryView[] }>
+    upsert(input: WorkspaceMemoryUpsertInput): Promise<WorkspaceMemoryMutationResult>
+    delete(id: string, reason?: string): Promise<WorkspaceMemoryMutationResult>
+  }
+  /** 领队自主建队与评价调优端口（仅 leader 可见） */
+  teamEvolution?: {
+    getReviews(workerQuery?: string, scope?: 'workspace' | 'all'): {
+      ok: boolean
+      error?: string
+      workers?: Array<{ id: string; name: string; isPrototype: boolean; scope: 'prototype' | 'global' | 'workspace'; locked: boolean; summary: WorkerReviewSummary; recentRecords: WorkerReviewRecord[] }>
+    }
+    cloneWorker(input: CloneWorkerInput): Promise<{ ok: true; worker: AgentLike } | { ok: false; error: string }>
+    tuneWorker(input: TuneWorkerInput): Promise<{ ok: true; worker: AgentLike; revisionId: string } | { ok: false; error: string }>
+    retireWorker(workerQuery: string, reason?: string): Promise<{ ok: true; retiredId: string; retiredName: string; restoredPrototypes: string[] } | { ok: false; error: string }>
+    togglePrototype(prototypeQuery: string, active: boolean): Promise<{ ok: true; prototypeId: string; prototypeName: string; active: boolean } | { ok: false; error: string }>
+  }
+  /** 脑内会议（Inner Council）端口（仅根任务 leader / solo 可用，参数列表保持静态） */
+  innerCouncil?: {
+    convene(request: InnerCouncilRequest): Promise<
+      | { ok: true; council: InnerCouncilRecord }
+      | { ok: false; error: string; validAgents?: string[]; validBackends?: string[] }
+    >
+  }
 }
 
 interface ActiveRunEntry {
@@ -146,6 +223,7 @@ interface ActiveRunEntry {
   turnConsults: ConsultCall[]
   turnInvestigates: InvestigateCall[]
   turnHandoff: ContinueCall | null
+  turnCouncils: string[]
 }
 
 interface JsonRpcRequest {
@@ -185,16 +263,21 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
     const rosterDesc = snap.subordinates
       .map((s) => `${s.name}（${s.backend}${s.role ? '，' + s.role : ''}${s.sharedWorkspace ? '，只读共享不改文件' : ''}${s.note ? '，' + s.note : ''}）`)
       .join('；')
+    const dynamicRoster = !!entry.binding.teamEvolution
     tools.push({
       name: AGENTDECK_MCP_TOOLS.dispatchWorker,
-      description: `向 AgentDeck 名下队员异步派发独立子任务（同回合可多次调用实现真并行，写代码队员在独立隔离 worktree 执行）。可派队员：${rosterDesc}。当场校验并返回接单结果或具体拒因；提交完本批所有派单后请直接结束当前回复，不要轮询等待，系统会在全部子任务结束后自动开启下一轮汇总回灌。`,
+      description: dynamicRoster
+        ? '向 AgentDeck 名下队员异步派发独立子任务（同回合可多次调用实现真并行，也支持对同一队员同回合并行派发多张不同指令的子单；写代码队员各自拥有独立会话与独立隔离 worktree，互不阻塞也不踩文件）。最新可派名单见首轮提示或调用 agentdeck_context 查询。当场校验并返回接单结果或具体拒因；提交完本批所有派单后请直接结束当前回复，不要轮询等待，系统会在全部子任务结束后自动开启下一轮汇总回灌。'
+        : `向 AgentDeck 名下队员异步派发独立子任务（同回合可多次调用实现真并行，也支持对同一队员同回合并行派发多张不同指令的子单；写代码队员各自拥有独立会话与独立隔离 worktree，互不阻塞也不踩文件）。可派队员：${rosterDesc}。当场校验并返回接单结果或具体拒因；提交完本批所有派单后请直接结束当前回复，不要轮询等待，系统会在全部子任务结束后自动开启下一轮汇总回灌。`,
       inputSchema: {
         type: 'object',
         properties: {
           to: {
             type: 'string',
-            enum: workerNames,
-            description: `目标队员名称，必须从以下名单中选择：${rosterDesc}`
+            ...(dynamicRoster ? {} : { enum: workerNames }),
+            description: dynamicRoster
+              ? '目标队员名称（从当前可用名单中选择；若刚调用 agentdeck_clone_worker 派生新分身，可直接填新队员名，或调用 agentdeck_context 查询最新名单）'
+              : `目标队员名称，必须从以下名单中选择：${rosterDesc}`
           },
           prompt: {
             type: 'string',
@@ -328,6 +411,201 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
     })
   }
 
+  if (entry.binding.workspaceMemory) {
+    tools.push({
+      name: AGENTDECK_MCP_TOOLS.memoryRead,
+      description: '按条目 id 批量读取当前工作区的避坑记忆正文与实时鲜度（fresh/drifted/broken 及变动文件清单）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          ids: {
+            type: 'array',
+            items: { type: 'string' },
+            minItems: 1,
+            maxItems: 20,
+            description: '要读取的记忆条目 id 列表'
+          }
+        },
+        required: ['ids'],
+        additionalProperties: false
+      }
+    })
+    tools.push({
+      name: AGENTDECK_MCP_TOOLS.memorySearch,
+      description: '按关键词或分类检索当前工作区的避坑记忆条目（包含正文与实时鲜度）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '可选：空格分隔关键词（同时匹配 id/标题/正文/关联路径）' },
+          category: { type: 'string', enum: [...MEMORY_CATEGORIES], description: '可选：按分类过滤（pitfall/decision/preference/context）' }
+        },
+        additionalProperties: false
+      }
+    })
+    if (snap.roleKind !== 'worker' && snap.roleKind !== 'council') {
+      tools.push({
+        name: AGENTDECK_MCP_TOOLS.memoryUpsert,
+        description: `新建或更新当前工作区的避坑记忆（仅队长/单兵/办公室可写；建议在排障踩坑后、收到用户纠正后或任务收尾前检视沉淀）。只记跨任务复用且代码里看不出的踩坑、隐藏约束与用户纠正；禁止抄录代码结构或单次改动流水；用户 pinned 条目不可覆盖。`,
+        inputSchema: {
+          type: 'object',
+          properties: {
+            id: { type: 'string', description: '可选：更新既有条目时填原 id；新建时可省略由系统生成 slug，或指定小写字母/数字/._- 组成的稳定 id' },
+            category: { type: 'string', enum: [...MEMORY_CATEGORIES], description: '记忆分类：pitfall=踩坑反模式，decision=隐性约束，preference=用户偏好，context=当前局部背景' },
+            title: { type: 'string', description: `一句话索引标题（不超过 ${WORKSPACE_MEMORY_MAX_TITLE_CHARS} 字）` },
+            content: { type: 'string', description: `正文：触发条件、原因与正确做法（不超过 ${WORKSPACE_MEMORY_MAX_CONTENT_CHARS} 字）` },
+            refs: {
+              type: 'array',
+              items: { type: 'string' },
+              maxItems: WORKSPACE_MEMORY_MAX_REFS,
+              description: `可选：最多 ${WORKSPACE_MEMORY_MAX_REFS} 个仓库相对路径，用于自动锚定与检测代码漂移`
+            }
+          },
+          required: ['category', 'title', 'content'],
+          additionalProperties: false
+        }
+      })
+      tools.push({
+        name: AGENTDECK_MCP_TOOLS.memoryDelete,
+        description: '删除当前工作区中已作废或确认过时的记忆条目（用户 pinned 条目不可删除）。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            id: { type: 'string', description: '要删除的记忆条目 id' },
+            reason: { type: 'string', description: '可选：一句话说明删除原因（用于任务时间线留痕）' }
+          },
+          required: ['id'],
+          additionalProperties: false
+        }
+      })
+    }
+  }
+
+  if (snap.roleKind === 'leader' && entry.binding.teamEvolution) {
+    tools.push({
+      name: AGENTDECK_MCP_TOOLS.workerReviews,
+      description: '查询名下队员的近期审核通过率与退回评语（支持按当前工作区或全部工作区过滤），辅助选人与调优决策。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          worker: { type: 'string', description: '可选：按队员名或 id 筛选；省略返回名下全部队员战绩' },
+          scope: { type: 'string', enum: ['workspace', 'all'], description: '可选：workspace=仅看当前工作区（默认），all=全部历史' }
+        },
+        additionalProperties: false
+      }
+    })
+    tools.push({
+      name: AGENTDECK_MCP_TOOLS.cloneWorker,
+      description: `从你名下现有队员（如通用原型）Copy 派生一个专职分身（继承其 backend/model/预设，派生后同回合即可直接派单）。通用原型不可直接修改，请通过派生创建你的专用队员。`,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          from: { type: 'string', description: '源队员名称或 id（必须在你的可驱使名单里）' },
+          name: { type: 'string', description: `新专职队员名称（不超过 ${EVOLUTION_NAME_MAX_CHARS} 字）` },
+          role: { type: 'string', description: `可选：定位头衔（不超过 ${EVOLUTION_ROLE_MAX_CHARS} 字，如 测试专家 / 前端重构）` },
+          systemPrompt: { type: 'string', description: `新队员的专属人设、工作规范与约束（不超过 ${EVOLUTION_PROMPT_MAX_CHARS} 字）` },
+          note: { type: 'string', description: `可选：给领队自己看的用人备注（不超过 ${EVOLUTION_NOTE_MAX_CHARS} 字）` },
+          scope: { type: 'string', enum: ['global', 'workspace'], description: 'global=全局专职（所有项目可用）；workspace=仅当前工作区专属' },
+          sharedWorkspace: { type: 'boolean', description: '可选：true 表示只读共享协作，不建隔离 worktree' },
+          thinking: { type: 'string', enum: [...AGENT_THINKING_VALUES], description: '可选：默认思考强度（off/low/medium/high/max/auto）' },
+          reason: { type: 'string', description: '可选：一句话说明为何派生此专职队员（用于时间线留痕）' }
+        },
+        required: ['from', 'name', 'systemPrompt', 'scope'],
+        additionalProperties: false
+      }
+    })
+    tools.push({
+      name: AGENTDECK_MCP_TOOLS.tuneWorker,
+      description: '迭代调优自己名下未锁定的派生队员（改前自动存历史快照可回滚）。通用原型队员受保护不可改。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          worker: { type: 'string', description: '要调优的派生队员名称或 id' },
+          name: { type: 'string', description: '可选：新名称' },
+          role: { type: 'string', description: '可选：新定位头衔' },
+          systemPrompt: { type: 'string', description: '可选：修订后的系统提示词' },
+          note: { type: 'string', description: '可选：修订后的备注' },
+          sharedWorkspace: { type: 'boolean', description: '可选：是否改为只读共享工作区' },
+          thinking: { type: 'string', enum: [...AGENT_THINKING_VALUES], description: '可选：调整默认思考强度' },
+          reason: { type: 'string', description: '可选：一句话说明本次调优依据（如针对近期审核退回问题）' }
+        },
+        required: ['worker'],
+        additionalProperties: false
+      }
+    })
+    tools.push({
+      name: AGENTDECK_MCP_TOOLS.retireWorker,
+      description: '退役（删除）自己名下不再需要且未锁定的派生分身以腾出名额；若删掉的是某通用原型的最后一个全局替代者，该通用原型将自动恢复启用。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          worker: { type: 'string', description: '要退役的派生队员名称或 id' },
+          reason: { type: 'string', description: '可选：退役原因' }
+        },
+        required: ['worker'],
+        additionalProperties: false
+      }
+    })
+    tools.push({
+      name: AGENTDECK_MCP_TOOLS.togglePrototype,
+      description: '在本队名下停用（弃用）或恢复某个通用原型队员。停用限制：必须已拥有至少 1 个基于它派生的全局专职队员（scope="global"），仅工作区专属临时分身不可停用通用原型。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          prototype: { type: 'string', description: '通用原型队员名称或 id' },
+          active: { type: 'boolean', description: 'false=停用（隐藏），true=恢复启用' }
+        },
+        required: ['prototype', 'active'],
+        additionalProperties: false
+      }
+    })
+  }
+
+  if ((snap.roleKind === 'leader' || snap.roleKind === 'solo') && snap.canConveneCouncil && entry.binding.innerCouncil) {
+    tools.push({
+      name: AGENTDECK_MCP_TOOLS.conveneCouncil,
+      description: '召集一次公开透明、仅只读讨论的「脑内会议」（Inner Council）：适合高不确定性方案选型、并发/架构隐患研判或红队挑刺（常规确定改动请直接执行，避免空烧多会话成本）。由你现场组建 1–4 位正交视角成员并撰写各自提示词（可继承自身模型，或指定 backend / from 借用 Agent 模型）；参会者会在全新独立只读会话运行、看不到你的上下文与任务原文，故 topic/context 必须自包含关键约束与文件路径。召集回合请勿同时调用 agentdeck_dispatch_worker，提交后直接结束当前回复等待纪要回灌。可用 backend、Agent 与剩余次数可通过 agentdeck_context 查询。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          topic: {
+            type: 'string',
+            description: `脑内会议的核心议题与待决问题（不超过 ${INNER_COUNCIL_TOPIC_MAX_CHARS} 字）`
+          },
+          context: {
+            type: 'string',
+            description: `可选：供全员研判的背景材料、约束与关键文件路径（不超过 ${INNER_COUNCIL_CONTEXT_MAX_CHARS} 字）`
+          },
+          rounds: {
+            type: 'integer',
+            minimum: 1,
+            maximum: INNER_COUNCIL_MAX_ROUNDS,
+            description: '讨论轮数：1=各自独立研判一轮（默认）；2=第1轮独立表态 + 第2轮看到彼此观点后交叉质询收敛（至少2人时生效）'
+          },
+          members: {
+            type: 'array',
+            minItems: INNER_COUNCIL_MIN_MEMBERS,
+            maxItems: INNER_COUNCIL_MAX_MEMBERS,
+            description: `参会成员列表（${INNER_COUNCIL_MIN_MEMBERS}–${INNER_COUNCIL_MAX_MEMBERS} 位）；每位成员的 name 不可重复`,
+            items: {
+              type: 'object',
+              properties: {
+                name: { type: 'string', description: `会内角色名称（不超过 ${INNER_COUNCIL_MEMBER_NAME_MAX_CHARS} 字，如「严格红队」「架构审查」）` },
+                prompt: { type: 'string', description: `你为该成员设计的专属提示词（角色立场、审视维度、挑刺重点；不超过 ${INNER_COUNCIL_MEMBER_PROMPT_MAX_CHARS} 字）` },
+                from: { type: 'string', description: '可选：借用团队里某个 Agent 的 backend/model/preset（传名称或 id）；只借模型配置，不继承其人设与派单权' },
+                backend: { type: 'string', description: '可选：直接指定执行后端 id（如 claude / codex / zcode / agy）' },
+                thinking: { type: 'string', enum: [...THINKING_LEVELS], description: '可选：覆盖思考强度（off/low/medium/high/max）' }
+              },
+              required: ['name', 'prompt'],
+              additionalProperties: false
+            }
+          }
+        },
+        required: ['topic', 'members'],
+        additionalProperties: false
+      }
+    })
+  }
+
   return tools
 }
 
@@ -358,6 +636,9 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
 
   switch (name) {
     case AGENTDECK_MCP_TOOLS.context: {
+      const memoryIndex = entry.binding.workspaceMemory
+        ? await entry.binding.workspaceMemory.getIndex().catch(() => [])
+        : null
       return {
         isError: false,
         payload: {
@@ -367,6 +648,16 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
           roleKind: snap.roleKind,
           agent: snap.agent ?? null,
           workspace: { kind: snap.workspaceKind, workdir: snap.workdir },
+          ...(memoryIndex !== null ? {
+            workspaceMemory: memoryIndex.map((m) => ({
+              id: m.id,
+              category: m.category,
+              title: m.title,
+              refs: m.refs,
+              pinned: m.pinned,
+              freshness: m.freshness
+            }))
+          } : {}),
           delegation: snap.roleKind === 'leader' ? {
             remainingRounds: snap.remainingRounds,
             currentDepth: snap.currentDepth,
@@ -393,7 +684,19 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
             reviewable: r.reviewable,
             fullChars: r.fullText.length
           })),
-          canHandoff: snap.canHandoff
+          canHandoff: snap.canHandoff,
+          ...((snap.roleKind === 'leader' || snap.roleKind === 'solo') && entry.binding.innerCouncil ? {
+            innerCouncil: {
+              enabled: !!snap.canConveneCouncil,
+              ...(snap.innerCouncilBudget ? {
+                usedCouncils: snap.innerCouncilBudget.used,
+                maxCouncilsPerTask: snap.innerCouncilBudget.limit,
+                remainingCouncils: snap.innerCouncilBudget.remaining
+              } : {}),
+              availableBackends: snap.availableBackends ?? [],
+              availableAgentRuntimes: snap.availableAgentRuntimes ?? []
+            }
+          } : {})
         }
       }
     }
@@ -474,7 +777,22 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       if (!res.ok) return { isError: true, payload: { ok: false, error: res.error } }
       entry.turnReviews = entry.turnReviews.filter((r) => r.childId !== target.childId)
       entry.turnReviews.push({ of: `#${seq}`, seq, childId: target.childId, verdict, ...(note ? { note } : {}) })
-      return { isError: false, payload: { ok: true, seq, childId: target.childId, worker: target.worker, verdict, ...(note ? { note } : {}) } }
+      const highFailureHint = verdict === 'fail' && res.workerReview?.highFailureAlert
+        ? `队员「${target.worker}」近期退回率偏高（总计 ${res.workerReview.total} 单，退回 ${res.workerReview.failed} 单）：可调用 agentdeck_worker_reviews 查看历史退回明细，并考虑用 agentdeck_clone_worker / agentdeck_tune_worker 专职化或调优该队员。`
+        : undefined
+      return {
+        isError: false,
+        payload: {
+          ok: true,
+          seq,
+          childId: target.childId,
+          worker: target.worker,
+          verdict,
+          ...(note ? { note } : {}),
+          ...(res.workerReview ? { workerReview: res.workerReview } : {}),
+          ...(highFailureHint ? { hint: highFailureHint } : {})
+        }
+      }
     }
 
     case AGENTDECK_MCP_TOOLS.readReport: {
@@ -642,6 +960,313 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       }
     }
 
+    case AGENTDECK_MCP_TOOLS.memoryRead: {
+      if (!entry.binding.workspaceMemory) {
+        return { isError: true, payload: { ok: false, error: '当前任务未挂载工作区记忆端口。' } }
+      }
+      const rawIds = Array.isArray(args.ids)
+        ? args.ids.filter((item): item is string => typeof item === 'string' && item.trim().length > 0).map((item) => item.trim())
+        : []
+      if (!rawIds.length) {
+        return { isError: true, payload: { ok: false, error: '参数缺失：ids 必须是非空字符串数组。' } }
+      }
+      const res = await entry.binding.workspaceMemory.read(rawIds)
+      if (!res.ok) {
+        return { isError: true, payload: { ok: false, error: res.error ?? '读取工作区记忆失败。' } }
+      }
+      return { isError: false, payload: { ok: true, entries: res.entries, missingIds: res.missingIds } }
+    }
+
+    case AGENTDECK_MCP_TOOLS.memorySearch: {
+      if (!entry.binding.workspaceMemory) {
+        return { isError: true, payload: { ok: false, error: '当前任务未挂载工作区记忆端口。' } }
+      }
+      const query = typeof args.query === 'string' ? args.query.trim() : undefined
+      let category: MemoryCategory | undefined
+      if (args.category !== undefined) {
+        if (!isMemoryCategory(args.category)) {
+          return { isError: true, payload: { ok: false, error: `category 非法，允许值：${MEMORY_CATEGORIES.join(' / ')}` } }
+        }
+        category = args.category
+      }
+      const res = await entry.binding.workspaceMemory.search({ query, category })
+      if (!res.ok) {
+        return { isError: true, payload: { ok: false, error: res.error ?? '检索工作区记忆失败。' } }
+      }
+      return { isError: false, payload: { ok: true, total: res.entries.length, entries: res.entries } }
+    }
+
+    case AGENTDECK_MCP_TOOLS.memoryUpsert: {
+      if (!entry.binding.workspaceMemory) {
+        return { isError: true, payload: { ok: false, error: '当前任务未挂载工作区记忆端口。' } }
+      }
+      if (snap.roleKind === 'worker' || snap.roleKind === 'council') {
+        return { isError: true, payload: { ok: false, error: '只读协作角色（队员/脑内会议参会者）对工作区记忆仅拥有只读权限；请把建议写入交付意见，由领队决定是否录入。' } }
+      }
+      if (!isMemoryCategory(args.category)) {
+        return { isError: true, payload: { ok: false, error: `category 非法，允许值：${MEMORY_CATEGORIES.join(' / ')}` } }
+      }
+      const title = typeof args.title === 'string' ? args.title.trim() : ''
+      const content = typeof args.content === 'string' ? args.content.trim() : ''
+      if (!title || !content) {
+        return { isError: true, payload: { ok: false, error: 'title 与 content 均必须为非空字符串。' } }
+      }
+      const id = typeof args.id === 'string' && args.id.trim() ? args.id.trim() : undefined
+      const refs = Array.isArray(args.refs)
+        ? args.refs.filter((item): item is string => typeof item === 'string' && item.trim().length > 0).map((item) => item.trim())
+        : undefined
+      if (args.refs !== undefined && !Array.isArray(args.refs)) {
+        return { isError: true, payload: { ok: false, error: 'refs 必须是字符串数组。' } }
+      }
+      const res = await entry.binding.workspaceMemory.upsert({ id, category: args.category, title, content, refs })
+      if (!res.ok) {
+        return { isError: true, payload: { ok: false, code: res.code, error: res.error ?? '写入工作区记忆失败。' } }
+      }
+      return {
+        isError: false,
+        payload: {
+          ok: true,
+          ...(res.warning ? { warning: res.warning } : {}),
+          entry: res.entry
+        }
+      }
+    }
+
+    case AGENTDECK_MCP_TOOLS.memoryDelete: {
+      if (!entry.binding.workspaceMemory) {
+        return { isError: true, payload: { ok: false, error: '当前任务未挂载工作区记忆端口。' } }
+      }
+      if (snap.roleKind === 'worker' || snap.roleKind === 'council') {
+        return { isError: true, payload: { ok: false, error: '只读协作角色（队员/脑内会议参会者）对工作区记忆仅拥有只读权限，不能删除工作区记忆。' } }
+      }
+      const id = typeof args.id === 'string' ? args.id.trim() : ''
+      if (!id) {
+        return { isError: true, payload: { ok: false, error: '参数缺失：id 必须为非空字符串。' } }
+      }
+      const reason = typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : undefined
+      const res = await entry.binding.workspaceMemory.delete(id, reason)
+      if (!res.ok) {
+        return { isError: true, payload: { ok: false, code: res.code, error: res.error ?? '删除工作区记忆失败。' } }
+      }
+      return { isError: false, payload: { ok: true, deletedId: id } }
+    }
+
+    case AGENTDECK_MCP_TOOLS.workerReviews: {
+      if (snap.roleKind !== 'leader' || !entry.binding.teamEvolution) {
+        return { isError: true, payload: { ok: false, error: '当前任务角色未启用队员战绩查询通道。' } }
+      }
+      const worker = typeof args.worker === 'string' && args.worker.trim() ? args.worker.trim() : undefined
+      const scope = args.scope === 'all' ? 'all' : 'workspace'
+      const res = entry.binding.teamEvolution.getReviews(worker, scope)
+      if (!res.ok) return { isError: true, payload: { ok: false, error: res.error ?? '查询队员战绩失败。' } }
+      return { isError: false, payload: { ok: true, scope, workers: res.workers } }
+    }
+
+    case AGENTDECK_MCP_TOOLS.cloneWorker: {
+      if (snap.roleKind !== 'leader' || !entry.binding.teamEvolution) {
+        return { isError: true, payload: { ok: false, error: '仅领队任务可 Copy 派生专职队员。' } }
+      }
+      const from = typeof args.from === 'string' ? args.from.trim() : ''
+      const name = typeof args.name === 'string' ? args.name.trim() : ''
+      const systemPrompt = typeof args.systemPrompt === 'string' ? args.systemPrompt.trim() : ''
+      const scope = args.scope === 'global' || args.scope === 'workspace' ? args.scope : null
+      if (!from || !name || !systemPrompt || !scope) {
+        return { isError: true, payload: { ok: false, error: 'from、name、systemPrompt 与 scope（"global" | "workspace"）均为必填。' } }
+      }
+      const thinking = typeof args.thinking === 'string' && (AGENT_THINKING_VALUES as readonly string[]).includes(args.thinking)
+        ? (args.thinking as AgentThinking)
+        : undefined
+      if (args.thinking !== undefined && !thinking) {
+        return { isError: true, payload: { ok: false, error: `thinking 无效：${String(args.thinking)}` } }
+      }
+      const res = await entry.binding.teamEvolution.cloneWorker({
+        from,
+        name,
+        systemPrompt,
+        scope,
+        ...(typeof args.role === 'string' ? { role: args.role } : {}),
+        ...(typeof args.note === 'string' ? { note: args.note } : {}),
+        ...(typeof args.sharedWorkspace === 'boolean' ? { sharedWorkspace: args.sharedWorkspace } : {}),
+        ...(thinking ? { thinking } : {}),
+        ...(typeof args.reason === 'string' ? { reason: args.reason } : {})
+      })
+      if (!res.ok) return { isError: true, payload: { ok: false, error: res.error } }
+      return {
+        isError: false,
+        payload: {
+          ok: true,
+          worker: {
+            id: res.worker.id,
+            name: res.worker.name,
+            backend: res.worker.backend,
+            role: res.worker.role ?? '',
+            sharedWorkspace: !!res.worker.sharedWorkspace,
+            scope
+          },
+          note: `已派生并立即入编「${res.worker.name}」，本回合可直接调用 agentdeck_dispatch_worker({ to: "${res.worker.name}", ... }) 派单。`
+        }
+      }
+    }
+
+    case AGENTDECK_MCP_TOOLS.tuneWorker: {
+      if (snap.roleKind !== 'leader' || !entry.binding.teamEvolution) {
+        return { isError: true, payload: { ok: false, error: '仅领队任务可调优派生队员。' } }
+      }
+      const worker = typeof args.worker === 'string' ? args.worker.trim() : ''
+      if (!worker) return { isError: true, payload: { ok: false, error: 'worker 参数不能为空。' } }
+      const thinking = typeof args.thinking === 'string' && (AGENT_THINKING_VALUES as readonly string[]).includes(args.thinking)
+        ? (args.thinking as AgentThinking)
+        : undefined
+      if (args.thinking !== undefined && !thinking) {
+        return { isError: true, payload: { ok: false, error: `thinking 无效：${String(args.thinking)}` } }
+      }
+      const res = await entry.binding.teamEvolution.tuneWorker({
+        worker,
+        ...(typeof args.name === 'string' ? { name: args.name } : {}),
+        ...(typeof args.role === 'string' ? { role: args.role } : {}),
+        ...(typeof args.systemPrompt === 'string' ? { systemPrompt: args.systemPrompt } : {}),
+        ...(typeof args.note === 'string' ? { note: args.note } : {}),
+        ...(typeof args.sharedWorkspace === 'boolean' ? { sharedWorkspace: args.sharedWorkspace } : {}),
+        ...(thinking ? { thinking } : {}),
+        ...(typeof args.reason === 'string' ? { reason: args.reason } : {})
+      })
+      if (!res.ok) return { isError: true, payload: { ok: false, error: res.error } }
+      return {
+        isError: false,
+        payload: {
+          ok: true,
+          revisionId: res.revisionId,
+          worker: {
+            id: res.worker.id,
+            name: res.worker.name,
+            role: res.worker.role ?? '',
+            sharedWorkspace: !!res.worker.sharedWorkspace
+          }
+        }
+      }
+    }
+
+    case AGENTDECK_MCP_TOOLS.retireWorker: {
+      if (snap.roleKind !== 'leader' || !entry.binding.teamEvolution) {
+        return { isError: true, payload: { ok: false, error: '仅领队任务可退役派生队员。' } }
+      }
+      const worker = typeof args.worker === 'string' ? args.worker.trim() : ''
+      if (!worker) return { isError: true, payload: { ok: false, error: 'worker 参数不能为空。' } }
+      const reason = typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : undefined
+      const res = await entry.binding.teamEvolution.retireWorker(worker, reason)
+      if (!res.ok) return { isError: true, payload: { ok: false, error: res.error } }
+      return {
+        isError: false,
+        payload: {
+          ok: true,
+          retiredId: res.retiredId,
+          retiredName: res.retiredName,
+          restoredPrototypes: res.restoredPrototypes
+        }
+      }
+    }
+
+    case AGENTDECK_MCP_TOOLS.togglePrototype: {
+      if (snap.roleKind !== 'leader' || !entry.binding.teamEvolution) {
+        return { isError: true, payload: { ok: false, error: '仅领队任务可停用或恢复通用原型。' } }
+      }
+      const prototype = typeof args.prototype === 'string' ? args.prototype.trim() : ''
+      if (!prototype || typeof args.active !== 'boolean') {
+        return { isError: true, payload: { ok: false, error: 'prototype（非空字符串）与 active（布尔值）均为必填。' } }
+      }
+      const res = await entry.binding.teamEvolution.togglePrototype(prototype, args.active)
+      if (!res.ok) return { isError: true, payload: { ok: false, error: res.error } }
+      return {
+        isError: false,
+        payload: {
+          ok: true,
+          prototypeId: res.prototypeId,
+          prototypeName: res.prototypeName,
+          active: res.active
+        }
+      }
+    }
+
+    case AGENTDECK_MCP_TOOLS.conveneCouncil: {
+      if ((snap.roleKind !== 'leader' && snap.roleKind !== 'solo') || !snap.canConveneCouncil || !entry.binding.innerCouncil) {
+        return { isError: true, payload: { accepted: false, error: '当前任务角色未启用脑内会议通道（子任务、办公室会话与参会成员不可再发起会议）。' } }
+      }
+      const topic = typeof args.topic === 'string' ? args.topic.trim() : ''
+      if (!topic) {
+        return { isError: true, payload: { accepted: false, error: 'topic（会议议题）必须为非空字符串。' } }
+      }
+      if (!Array.isArray(args.members) || args.members.length === 0) {
+        return { isError: true, payload: { accepted: false, error: 'members（参会成员列表）必须为非空数组（1–4 位）。' } }
+      }
+      const members: InnerCouncilMemberInput[] = []
+      for (let i = 0; i < args.members.length; i++) {
+        const raw = asRecord(args.members[i])
+        if (!raw) {
+          return { isError: true, payload: { accepted: false, error: `members[${i}] 必须是对象。` } }
+        }
+        const mName = typeof raw.name === 'string' ? raw.name.trim() : ''
+        const mPrompt = typeof raw.prompt === 'string' ? raw.prompt.trim() : ''
+        if (!mName || !mPrompt) {
+          return { isError: true, payload: { accepted: false, error: `members[${i}] 的 name 与 prompt 均必须为非空字符串。` } }
+        }
+        let mThinking: ThinkingLevel | undefined
+        if (raw.thinking !== undefined) {
+          const parsed = parseThinkingArg(raw.thinking)
+          if (!parsed.thinking) {
+            return { isError: true, payload: { accepted: false, error: `成员「${mName}」的 thinking 无效：${parsed.invalidThinking ?? String(raw.thinking)}` } }
+          }
+          mThinking = parsed.thinking
+        }
+        members.push({
+          name: mName,
+          prompt: mPrompt,
+          ...(typeof raw.from === 'string' && raw.from.trim() ? { from: raw.from.trim() } : {}),
+          ...(typeof raw.backend === 'string' && raw.backend.trim() ? { backend: raw.backend.trim() } : {}),
+          ...(mThinking ? { thinking: mThinking } : {})
+        })
+      }
+      if (args.rounds !== undefined && (typeof args.rounds !== 'number' || !Number.isInteger(args.rounds) || args.rounds < 1 || args.rounds > INNER_COUNCIL_MAX_ROUNDS)) {
+        return { isError: true, payload: { accepted: false, error: `rounds 必须为 1 或 ${INNER_COUNCIL_MAX_ROUNDS}。` } }
+      }
+      const req: InnerCouncilRequest = {
+        topic,
+        ...(typeof args.context === 'string' && args.context.trim() ? { context: args.context.trim() } : {}),
+        ...(typeof args.rounds === 'number' ? { rounds: args.rounds } : {}),
+        members
+      }
+      const res = await entry.binding.innerCouncil.convene(req)
+      if (!res.ok) {
+        return {
+          isError: true,
+          payload: {
+            accepted: false,
+            error: res.error,
+            ...(res.validAgents ? { validAgents: res.validAgents } : {}),
+            ...(res.validBackends ? { validBackends: res.validBackends } : {})
+          }
+        }
+      }
+      entry.turnCouncils.push(res.council.id)
+      return {
+        isError: false,
+        payload: {
+          accepted: true,
+          councilId: res.council.id,
+          topic: res.council.topic,
+          plannedRounds: res.council.plannedRounds,
+          members: res.council.members.map((m) => ({
+            id: m.id,
+            name: m.name,
+            backend: m.backend,
+            ...(m.model ? { model: m.model } : {}),
+            ...(m.sourceAgentName ? { sourceAgentName: m.sourceAgentName } : {}),
+            taskId: m.taskId
+          })),
+          nextStep: '脑内会议已建立并开始并发只读研判。请勿在本回合同时调用 agentdeck_dispatch_worker 派单，也不要轮询等待；请直接结束当前回复，系统会在全部讨论轮次完成后自动把会诊纪要回灌给你。'
+        }
+      }
+    }
+
     default:
       return { isError: true, payload: { ok: false, error: `未知工具：${name}` } }
   }
@@ -709,7 +1334,8 @@ export class McpDelegationServer {
       turnRoundNotes: [],
       turnConsults: [],
       turnInvestigates: [],
-      turnHandoff: null
+      turnHandoff: null,
+      turnCouncils: []
     }
     this.runsByToken.set(token, entry)
     this.tokenByTaskId.set(binding.taskId, token)
@@ -731,6 +1357,7 @@ export class McpDelegationServer {
       existing.turnConsults = []
       existing.turnInvestigates = []
       existing.turnHandoff = null
+      existing.turnCouncils = []
       return { serverName: AGENTDECK_MCP_SERVER_NAME, url: this.baseUrl, token: existing.token, toolNames: buildToolDefinitions(existing).map((t) => t.name) }
     }
     return this.registerRun(binding)
@@ -834,6 +1461,15 @@ export class McpDelegationServer {
     if (!entry) return null
     const out = entry.turnHandoff
     entry.turnHandoff = null
+    return out
+  }
+
+  /** 只取出并清空本回合发起的脑内会议 ID 列表 */
+  drainCouncils(taskId: string, runId?: string): string[] {
+    const entry = this.getEntry(taskId, runId)
+    if (!entry) return []
+    const out = [...entry.turnCouncils]
+    entry.turnCouncils = []
     return out
   }
 

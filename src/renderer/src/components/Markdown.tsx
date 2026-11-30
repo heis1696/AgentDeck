@@ -4,7 +4,7 @@
 //   <round outcome reason/>自评、<review of verdict note/>审核
 // 围栏代码块走内置高亮器（零依赖）+ 语言标签 + 一键复制卡片
 import { isValidElement, memo, useMemo, useState, type ReactNode } from 'react'
-import { Check, Copy, FastForward, MessageSquare, RotateCcw, Search, Zap } from 'lucide-react'
+import { BrainCircuit, Check, Copy, FastForward, MessageSquare, RotateCcw, Search, Zap } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
@@ -189,6 +189,60 @@ export function InvestigateCard({ to, reason, prompt }: { to: string; reason?: s
           {excerpt ? <span className="delegate-card-excerpt">{excerpt}</span> : null}
         </summary>
         <pre>{body || '（无内容）'}</pre>
+      </details>
+    </div>
+  )
+}
+
+// 脑内会议卡片：MCP agentdeck_convene_council 登记时展示议题、参会者提示词与打开会议窗入口
+export function CouncilCard({
+  topic,
+  rounds,
+  members,
+  onOpen
+}: {
+  topic: string
+  rounds: 1 | 2
+  members: Array<{ name: string; backend: string; rolePrompt: string; taskId?: string }>
+  onOpen?: () => void
+}) {
+  return (
+    <div className="delegate-card delegate-card-council">
+      <div className="delegate-card-head">
+        <span className="delegate-card-icon"><BrainCircuit size={12} aria-hidden="true" /></span>
+        <span className="delegate-card-tag">脑内会议</span>
+        <span className="delegate-card-to">{topic}</span>
+        <span className="delegate-card-reason">· {rounds} 轮 · {members.length} 人</span>
+        {onOpen && (
+          <button type="button" className="council-card-open" onClick={onOpen}>
+            打开会议窗口
+          </button>
+        )}
+      </div>
+      <div className="council-card-pills">
+        {members.map((m) => (
+          <span key={m.name} className="council-card-pill">
+            <span>{m.name}</span>
+            <span className="council-card-member-backend">{m.backend}</span>
+          </span>
+        ))}
+      </div>
+      <details className="delegate-card-body">
+        <summary>
+          <span className="delegate-card-summary-label">领队设计的参会角色提示词</span>
+          <span className="delegate-card-excerpt">{members.map((m) => m.name).join('、')}</span>
+        </summary>
+        <div className="council-card-member-list">
+          {members.map((m) => (
+            <div key={m.name} className="council-card-member-item">
+              <div className="council-card-member-title">
+                <strong>{m.name}</strong>
+                <span className="council-card-member-backend">{m.backend}</span>
+              </div>
+              <pre>{m.rolePrompt}</pre>
+            </div>
+          ))}
+        </div>
       </details>
     </div>
   )

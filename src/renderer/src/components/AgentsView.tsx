@@ -1,6 +1,23 @@
 import { useEffect, useRef, useState } from 'react'
-import { bridge, type AgentInfo as Agent, type AgentModelCatalog, type ApiPresetInfo as Preset, type AgentDraft, type ImproveOutcome, type EvaluateOutcome } from '../api'
-import { Users, KeyRound, Sparkles, X, RefreshCw, Network, Download, Upload, Search } from 'lucide-react'
+import {
+  bridge,
+  fetchAgentReviews,
+  fetchAgentRevisions,
+  rollbackAgentRevision,
+  subscribeAgentsUpdated,
+  toggleAgentLock,
+  toggleLeaderPrototype,
+  workspaceMemoryUpsert,
+  type AgentInfo as Agent,
+  type AgentModelCatalog,
+  type AgentRevisionRecord,
+  type ApiPresetInfo as Preset,
+  type AgentDraft,
+  type ImproveOutcome,
+  type EvaluateOutcome,
+  type WorkerReviewSummary
+} from '../api'
+import { Users, KeyRound, Sparkles, X, RefreshCw, Network, Download, Upload, Search, Lock, Unlock, History, RotateCcw } from 'lucide-react'
 import { useInteractionLayer } from '../hooks/useInteractionLayer'
 import { ui, isComposingKey } from '../ui/interaction-center'
 import { Menu } from '../ui/Menu'
@@ -85,12 +102,27 @@ export function AgentsView() {
   const [improving, setImproving] = useState(false)
   const [improveOutcome, setImproveOutcome] = useState<ImproveOutcome | null>(null)
   const [improvePicked, setImprovePicked] = useState<Record<string, boolean>>({})
+  // —— 团队自进化：审核战绩汇总 + 修订历史回滚弹窗 ——
+  const [reviewSummaries, setReviewSummaries] = useState<Record<string, WorkerReviewSummary>>({})
+  const [revisionsOpen, setRevisionsOpen] = useState(false)
+  const [revisionsTarget, setRevisionsTarget] = useState<Agent | null>(null)
+  const [revisionsList, setRevisionsList] = useState<AgentRevisionRecord[]>([])
+  const [revisionsLoading, setRevisionsLoading] = useState(false)
+  const [rollingBackId, setRollingBackId] = useState<string | null>(null)
 
-  // 统一浮层：四个页面内模态共用「最上层 Escape + Tab 焦点陷阱 + 关闭后焦点归还」
+  // 统一浮层：模态共用「最上层 Escape + Tab 焦点陷阱 + 关闭后焦点归还」
   const presetLayerRef = useInteractionLayer<HTMLDivElement>({ open: editingPreset !== null, onClose: () => setEditingPreset(null), kind: 'modal', name: 'preset-editor', trap: true })
   const draftLayerRef = useInteractionLayer<HTMLDivElement>({ open: draftOpen, onClose: () => { if (!drafting) setDraftOpen(false) }, kind: 'modal', name: 'agent-draft', trap: true })
   const improveLayerRef = useInteractionLayer<HTMLDivElement>({ open: improveOpen, onClose: () => { if (!improving) setImproveOpen(false) }, kind: 'modal', name: 'agent-improve', trap: true })
+  const revisionsLayerRef = useInteractionLayer<HTMLDivElement>({ open: revisionsOpen, onClose: () => { if (!rollingBackId) setRevisionsOpen(false) }, kind: 'modal', name: 'agent-revisions', trap: true })
   const editingLayerRef = useInteractionLayer<HTMLDivElement>({ open: editing !== null, onClose: () => setEditing(null), kind: 'modal', name: 'agent-editor', trap: true })
+
+  const loadReviews = async () => {
+    try {
+      const res = await fetchAgentReviews()
+      if (res.ok && res.summaries) setReviewSummaries(res.summaries)
+    } catch {}
+  }
 
   const loadAgents = async () => {
     const request = ++agentsRequestRef.current
@@ -103,6 +135,7 @@ export function AgentsView() {
       agentsSnapshotRef.current = next
       setAgents(next)
       setAgentsLoadState('ready')
+      void loadReviews()
     } catch (cause) {
       if (request !== agentsRequestRef.current) return
       setAgentsLoadState(agentsSnapshotRef.current === null ? 'error' : 'ready')
@@ -135,9 +168,17 @@ export function AgentsView() {
   useEffect(() => {
     void loadAgents()
     void loadPresets()
+    const unsub = subscribeAgentsUpdated((next) => {
+      agentsSnapshotRef.current = next
+      setAgents(next)
+      setAgentsLoadState('ready')
+      setAgentsError(null)
+      void loadReviews()
+    })
     return () => {
       agentsRequestRef.current++
       presetsRequestRef.current++
+      unsub()
     }
   }, [])
 
@@ -321,6 +362,85 @@ export function AgentsView() {
     setImproveText('')
     setImproveOutcome(null)
     setImproveOpen(true)
+  }
+  const openRevisions = async (a: Agent) => {
+    setRevisionsTarget(a)
+    setRevisionsList([])
+    setRevisionsOpen(true)
+    setRevisionsLoading(true)
+    try {
+      const res = await fetchAgentRevisions(a.id)
+      if (res.ok) setRevisionsList(res.revisions)
+      else ui.toast.error(res.error ?? '读取修订历史失败')
+    } finally {
+      setRevisionsLoading(false)
+    }
+  }
+  const handleToggleLock = async (a: Agent) => {
+    const res = await toggleAgentLock(a.id, !a.locked)
+    if (!res.ok) {
+      ui.toast.error(res.error ?? '切换锁定失败')
+      return
+    }
+    if (res.agents) {
+      agentsSnapshotRef.current = res.agents
+      setAgents(res.agents)
+    }
+    ui.toast.success(!a.locked ? `已锁定「${a.name}」` : `已解锁「${a.name}」`)
+  }
+  const handleRestorePrototype = async (leaderId: string, protoId: string) => {
+    const res = await toggleLeaderPrototype(leaderId, protoId, true)
+    if (!res.ok) {
+      ui.toast.error(res.error ?? '恢复原型失败')
+      return
+    }
+    if (res.agents) {
+      agentsSnapshotRef.current = res.agents
+      setAgents(res.agents)
+    }
+    ui.toast.success('已恢复启用通用原型')
+  }
+  const handleRollback = async (revisionId: string) => {
+    if (!revisionsTarget || rollingBackId) return
+    setRollingBackId(revisionId)
+    try {
+      const res = await rollbackAgentRevision(revisionsTarget.id, revisionId)
+      if (!res.ok) {
+        ui.toast.error(res.error ?? '回滚失败')
+        return
+      }
+      if (res.agents) {
+        agentsSnapshotRef.current = res.agents
+        setAgents(res.agents)
+      }
+      ui.toast.success(`已回滚「${revisionsTarget.name}」`)
+      setRevisionsOpen(false)
+    } finally {
+      setRollingBackId(null)
+    }
+  }
+  const activeWorkspaceDir = (() => {
+    try {
+      return localStorage.getItem('agentdeck:workspace-dir')?.trim() ?? ''
+    } catch {
+      return ''
+    }
+  })()
+  const convertFailureToMemory = async (workerName: string, note: string, childTitle: string) => {
+    if (!activeWorkspaceDir) {
+      ui.toast.error('当前未选定工作区，无法写入工作区记忆')
+      return
+    }
+    const res = await workspaceMemoryUpsert(activeWorkspaceDir, {
+      category: 'pitfall',
+      title: `${workerName} 常见踩坑：${note.slice(0, 48)}`,
+      content: `来自审核退回记录（任务：${childTitle}）：\n${note}`
+    })
+    if (!res.ok) {
+      ui.toast.error(res.error ?? '写入工作区记忆失败')
+      return
+    }
+    ui.toast.success('已转为当前工作区避坑记忆')
   }
   const runImprove = async () => {
     if (!improveTarget || !improveText.trim() || improving) return
@@ -544,6 +664,8 @@ export function AgentsView() {
           {agentsError && agentsSnapshotRef.current !== null && <div className="data-state-banner data-state-stale" role="status"><RefreshCw size={13} /><span>Agent 列表显示上次成功快照：{agentsError}</span><button className="btn" type="button" onClick={() => void loadAgents()} disabled={agentsRefreshing}><RefreshCw size={12} className={agentsRefreshing ? 'spin' : ''} /> 重试</button></div>}
           {filteredAgents.map((a) => {
             const preset = presets.find((p) => p.id === a.presetId)
+            const proto = a.derivedFrom ? agents.find((p) => p.id === a.derivedFrom) : undefined
+            const review = reviewSummaries[a.id]
             return (
               <div key={a.id} className="tm-card" role="button" aria-disabled={!canWriteAgents} tabIndex={canWriteAgents ? 0 : -1} onClick={() => { if (canWriteAgents) setEditing(a) }} onKeyDown={(e) => { if (isComposingKey(e.nativeEvent) || !canWriteAgents) return; if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setEditing(a) } }}>
                 <div className="tm-card-top">
@@ -553,6 +675,17 @@ export function AgentsView() {
                     <span className="tm-role">{a.role || (isForgeAgent(a) ? '锻造师' : isTriageAgent(a) ? '分诊师' : '') || '\u00A0'}</span>
                   </div>
                   <div className="tm-acts">
+                    {!isSystemAgent(a) && a.derivedFrom && (
+                      <button
+                        className={a.locked ? 'tm-act is-locked' : 'tm-act'}
+                        title={a.locked ? '已锁定（点此解锁允许领队调优）' : '点击锁定（防止领队自动修改或退役）'}
+                        disabled={!canWriteAgents}
+                        onClick={(e) => { e.stopPropagation(); void handleToggleLock(a) }}
+                      >
+                        {a.locked ? <Lock size={13} /> : <Unlock size={13} />}
+                      </button>
+                    )}
+                    {!isSystemAgent(a) && <button className="tm-act" title="修订历史与回滚" onClick={(e) => { e.stopPropagation(); void openRevisions(a) }}><History size={13} /></button>}
                     {!isSystemAgent(a) && <button className="tm-act" title="导出为 .md（Claude subagent 格式）" onClick={(e) => { e.stopPropagation(); void exportMd(a) }}><Download size={13} /></button>}
                     {!isSystemAgent(a) && <button className="tm-act" title="用锻造师改进提示词" disabled={!canWriteAgents} onClick={(e) => { e.stopPropagation(); openImprove(a) }}><Sparkles size={13} /></button>}
                     <button className="tm-act tm-act-danger" title="删除" disabled={!canWriteAgents || deletingAgentRef.current.has(a.id)} onClick={(e) => { e.stopPropagation(); void remove(a.id) }}><X size={13} /></button>
@@ -565,6 +698,20 @@ export function AgentsView() {
                   {isForgeAgent(a) ? <span className="tm-badge tm-badge-forge">✦ 锻造师</span> : null}
                   {isTriageAgent(a) ? <span className="tm-badge tm-badge-triage">✦ 分诊师</span> : null}
                   {a.subordinates?.length ? <span className="tm-badge tm-badge-lead">⚡ 领队 · 可驱使 {a.subordinates.length}</span> : null}
+                  {!isSystemAgent(a) && !a.subordinates?.length && !a.derivedFrom ? <span className="tm-badge tm-badge-proto">通用原型</span> : null}
+                  {a.derivedFrom ? (
+                    <span className="tm-badge tm-badge-derived" title={a.workspaceKeys?.length ? `工作区专属（${a.workspaceKeys.length} 个工作区）` : '全局专职分身'}>
+                      {a.workspaceKeys?.length ? '工作区专属' : '全局专职'}
+                      {proto ? ` · 源自 ${proto.name}` : ''}
+                    </span>
+                  ) : null}
+                  {a.locked ? <span className="tm-badge tm-badge-locked">已锁定</span> : null}
+                  {review && review.total > 0 ? (
+                    <span className={review.highFailureAlert ? 'tm-badge tm-badge-alert' : 'tm-badge tm-badge-review'} title={`近 ${review.total} 单通过 ${review.passed} / 退回 ${review.failed}`}>
+                      近 {review.total} 单 · {Math.round((review.passRate ?? 0) * 100)}%
+                      {review.highFailureAlert ? ' · 建议调优' : ''}
+                    </span>
+                  ) : null}
                   {preset ? <span className="tm-badge tm-badge-preset" title={`连接：${preset.name} · ${preset.baseURL}`}>预设：{preset.name}</span> : null}
                 </div>
                 <p className="tm-note">
@@ -572,6 +719,25 @@ export function AgentsView() {
                     ? `可驱使：${(a.subordinates ?? []).map((sid) => agents.find((x) => x.id === sid)?.name ?? '?').join('、')}（对话中自行派发）`
                     : a.note || '（平台默认连接）'}
                 </p>
+                {a.mutedPrototypes?.length ? (
+                  <div className="tm-muted-protos" onClick={(e) => e.stopPropagation()}>
+                    <span>已停用原型：</span>
+                    {a.mutedPrototypes.map((pid) => {
+                      const mp = agents.find((x) => x.id === pid)
+                      return (
+                        <button
+                          key={pid}
+                          type="button"
+                          className="tm-muted-chip"
+                          title="点击恢复启用该通用原型"
+                          onClick={() => void handleRestorePrototype(a.id, pid)}
+                        >
+                          {mp?.name ?? pid} · 恢复
+                        </button>
+                      )
+                    })}
+                  </div>
+                ) : null}
               </div>
             )
           })}
@@ -722,6 +888,43 @@ export function AgentsView() {
             {!improveOutcome ? (
               <>
                 <h2>改进「{improveTarget.name}」的提示词</h2>
+                {(() => {
+                  const targetFailures = reviewSummaries[improveTarget.id]?.recentFailures ?? []
+                  if (!targetFailures.length) return null
+                  return (
+                    <div className="tm-review-box">
+                      <div className="tm-review-box-head">
+                        <span>近期退回记录（{targetFailures.length} 条）</span>
+                        <button
+                          type="button"
+                          className="link"
+                          onClick={() => setImproveText(
+                            `请针对以下近期审核退回问题优化提示词：\n${targetFailures.map((f, i) => `${i + 1}. [${f.childTitle}] ${f.note}`).join('\n')}`
+                          )}
+                        >
+                          一键填入反馈
+                        </button>
+                      </div>
+                      <ul className="tm-review-list">
+                        {targetFailures.slice(0, 3).map((f, i) => (
+                          <li key={`${f.ts}-${i}`}>
+                            <span className="tm-review-note">{f.note}</span>
+                            {activeWorkspaceDir && (
+                              <button
+                                type="button"
+                                className="link"
+                                onClick={() => void convertFailureToMemory(improveTarget.name, f.note, f.childTitle)}
+                                title="若是特定仓库规矩而非队员通用问题，可转为当前工作区避坑记忆"
+                              >
+                                转为工作区记忆
+                              </button>
+                            )}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )
+                })()}
                 <label className="field">
                   <span>想改什么（如：更严格些 / 加上 git 提交规范 / 汇报改用英文）</span>
                   <textarea
@@ -914,6 +1117,47 @@ export function AgentsView() {
             <div className="dialog-footer">
               <span className="hint">重名会自动加后缀（委派按名字匹配）；预设须搭配模型使用</span>
               <button className="btn primary" onClick={commit} disabled={!canWriteAgents || !editing.name.trim()}>保存</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {revisionsOpen && revisionsTarget && (
+        <div className="overlay" ref={revisionsLayerRef} onClick={(e) => { if (!rollingBackId && e.target === e.currentTarget) setRevisionsOpen(false) }}>
+          <div className="dialog">
+            <h2>修订历史——{revisionsTarget.name}</h2>
+            {revisionsLoading ? (
+              <p className="hint">正在加载修订快照…</p>
+            ) : revisionsList.length === 0 ? (
+              <p className="hint">暂无历史修订快照（每次保存或领队调优前会自动留存最多 5 版）。</p>
+            ) : (
+              <div className="tm-rev-list">
+                {revisionsList.map((rev) => (
+                  <div key={rev.id} className="tm-rev-item">
+                    <div className="tm-rev-head">
+                      <strong>{rev.actor.kind === 'user' ? '用户编辑' : `领队 ${rev.actor.label}`}</strong>
+                      <span className="hint">{new Date(rev.ts).toLocaleString('zh-CN')}</span>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={!canWriteAgents || rollingBackId !== null}
+                        onClick={() => void handleRollback(rev.id)}
+                      >
+                        <RotateCcw size={12} /> {rollingBackId === rev.id ? '回滚中…' : '回滚至此版'}
+                      </button>
+                    </div>
+                    {rev.reason && <p className="hint">原因：{rev.reason}</p>}
+                    <p className="tm-rev-snap">
+                      名称：{rev.before.name} · 定位：{rev.before.role || '（空）'}
+                      {'\n'}
+                      提示词摘录：{(rev.before.systemPrompt ?? '（空）').slice(0, 140)}{(rev.before.systemPrompt?.length ?? 0) > 140 ? '…' : ''}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="dialog-footer">
+              <button className="btn" onClick={() => setRevisionsOpen(false)} disabled={rollingBackId !== null}>关闭</button>
             </div>
           </div>
         </div>

@@ -5,6 +5,8 @@ import path from 'node:path'
 import { app } from 'electron'
 import { AGENT_THINKING_VALUES, BACKEND_IDS, type AgentThinking, type BackendId } from '../shared/types'
 import { FORGE_AGENT_ID } from '../shared/forge'
+import { sharedPathKey } from '../shared/path-key'
+import { hasGlobalReplacement } from '../shared/team-evolution'
 import { isSystemAgent, TRIAGE_AGENT_ID } from '../shared/triage'
 import { LEAD_PERSONA, CLAUDE_PERSONA, CODEX_PERSONA, OPENCODE_PERSONA, DSH_PERSONA, AGY_PERSONA } from './prompts/personas'
 
@@ -30,6 +32,16 @@ export interface Agent {
   note?: string
   /** 主题色（UI 头像） */
   color: string
+  /** 源通用原型 ID（非空表示由领队 Copy 派生的专职队员） */
+  derivedFrom?: string
+  /** 派生此队员的领队 ID */
+  ownerLeaderId?: string
+  /** 工作区作用域键列表（空/缺省 = 全局专职；非空 = 仅匹配工作区可见） */
+  workspaceKeys?: string[]
+  /** 用户锁定标记（true 时领队不可再自动改写或退役） */
+  locked?: boolean
+  /** 领队已停用的通用原型 ID 列表（需存在全局替代者才允许停用） */
+  mutedPrototypes?: string[]
 }
 
 const BACKEND_SET = new Set<string>(BACKEND_IDS)
@@ -44,7 +56,19 @@ export function normalizeAgent(value: unknown, fallback?: Agent): Agent | null {
   const backend = typeof raw.backend === 'string' ? raw.backend.trim().toLowerCase() : ''
   if (!id || !name || !BACKEND_SET.has(backend)) return fallback ?? null
   const subordinates = Array.isArray(raw.subordinates)
-    ? [...new Set(raw.subordinates.filter((id): id is string => typeof id === 'string' && Boolean(id.trim()) && id !== raw.id).map((id) => id.trim()))]
+    ? [...new Set(raw.subordinates.filter((item): item is string => typeof item === 'string' && Boolean(item.trim()) && item.trim() !== id).map((item) => item.trim()))]
+    : undefined
+  const workspaceKeys = Array.isArray(raw.workspaceKeys)
+    ? [...new Set(raw.workspaceKeys.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())).map((item) => sharedPathKey(item.trim())).filter(Boolean))]
+    : undefined
+  const mutedPrototypes = Array.isArray(raw.mutedPrototypes)
+    ? [...new Set(raw.mutedPrototypes.filter((item): item is string => typeof item === 'string' && Boolean(item.trim()) && item.trim() !== id).map((item) => item.trim()))]
+    : undefined
+  const derivedFrom = typeof raw.derivedFrom === 'string' && raw.derivedFrom.trim() && raw.derivedFrom.trim() !== id
+    ? raw.derivedFrom.trim()
+    : undefined
+  const ownerLeaderId = typeof raw.ownerLeaderId === 'string' && raw.ownerLeaderId.trim() && raw.ownerLeaderId.trim() !== id
+    ? raw.ownerLeaderId.trim()
     : undefined
   return {
     id,
@@ -58,7 +82,12 @@ export function normalizeAgent(value: unknown, fallback?: Agent): Agent | null {
     ...(typeof raw.thinking === 'string' && THINKING_SET.has(raw.thinking) ? { thinking: raw.thinking as AgentThinking } : {}),
     ...(typeof raw.sharedWorkspace === 'boolean' ? { sharedWorkspace: raw.sharedWorkspace } : {}),
     ...(typeof raw.note === 'string' && raw.note.trim() ? { note: raw.note.trim() } : {}),
-    color: typeof raw.color === 'string' && raw.color.trim() ? raw.color.trim() : (fallback?.color ?? '#64748b')
+    color: typeof raw.color === 'string' && raw.color.trim() ? raw.color.trim() : (fallback?.color ?? '#64748b'),
+    ...(derivedFrom ? { derivedFrom } : {}),
+    ...(ownerLeaderId ? { ownerLeaderId } : {}),
+    ...(workspaceKeys?.length ? { workspaceKeys } : {}),
+    ...(raw.locked === true ? { locked: true } : {}),
+    ...(mutedPrototypes?.length ? { mutedPrototypes } : {})
   }
 }
 
@@ -72,14 +101,63 @@ export function normalizeAgents(values: unknown): Agent[] {
     ids.add(agent.id)
     out.push(agent)
   }
-  // Remove subordinate references to deleted agents, system agents, and self references.
+  // Remove subordinate/lineage references to deleted agents, system agents, and self references.
   const systemIds = new Set(out.filter(isSystemAgent).map((agent) => agent.id))
-  return out.map((agent) => ({
-    ...agent,
-    ...(agent.subordinates
-      ? { subordinates: agent.subordinates.filter((id) => id !== agent.id && ids.has(id) && !systemIds.has(id)) }
-      : {})
-  }))
+  const byId = new Map(out.map((agent) => [agent.id, agent]))
+  const resolveRootPrototype = (startId: string | undefined, selfId: string): string | undefined => {
+    if (!startId || startId === selfId || !ids.has(startId) || systemIds.has(startId)) return undefined
+    let cursor: string | undefined = startId
+    const visited = new Set<string>([selfId])
+    while (cursor && !visited.has(cursor)) {
+      visited.add(cursor)
+      const node = byId.get(cursor)
+      if (!node || systemIds.has(node.id)) return undefined
+      if (!node.derivedFrom || node.derivedFrom === cursor || !ids.has(node.derivedFrom) || systemIds.has(node.derivedFrom)) {
+        return node.id
+      }
+      cursor = node.derivedFrom
+    }
+    return undefined
+  }
+
+  const normalized = out.map((agent) => {
+    const subs = agent.subordinates?.filter((id) => id !== agent.id && ids.has(id) && !systemIds.has(id))
+    const derivedFrom = isSystemAgent(agent) ? undefined : resolveRootPrototype(agent.derivedFrom, agent.id)
+    const ownerLeaderId = derivedFrom && agent.ownerLeaderId && agent.ownerLeaderId !== agent.id && ids.has(agent.ownerLeaderId) && !systemIds.has(agent.ownerLeaderId)
+      ? agent.ownerLeaderId
+      : undefined
+    const next: Agent = { ...agent }
+    if (subs?.length) next.subordinates = subs
+    else delete next.subordinates
+    if (derivedFrom) next.derivedFrom = derivedFrom
+    else delete next.derivedFrom
+    if (ownerLeaderId) next.ownerLeaderId = ownerLeaderId
+    else delete next.ownerLeaderId
+    if (!derivedFrom) {
+      delete next.workspaceKeys
+      delete next.locked
+    }
+    return next
+  })
+
+  // 自动恢复不变量：停用的通用原型必须仍属于该领队下属，且领队名下至少存在 1 个全局替代者；
+  // 否则自动取消停用，防止领队删除最后一个全局替代者后失去底座。
+  return normalized.map((agent) => {
+    if (!agent.mutedPrototypes?.length) return agent
+    const subSet = new Set(agent.subordinates ?? [])
+    const validMuted = agent.mutedPrototypes.filter(
+      (protoId) =>
+        subSet.has(protoId)
+        && ids.has(protoId)
+        && !systemIds.has(protoId)
+        && hasGlobalReplacement(agent.id, protoId, normalized)
+    )
+    if (validMuted.length === agent.mutedPrototypes.length) return agent
+    const next: Agent = { ...agent }
+    if (validMuted.length) next.mutedPrototypes = validMuted
+    else delete next.mutedPrototypes
+    return next
+  })
 }
 
 const file = () => path.join(app.getPath('userData'), 'agents.json')

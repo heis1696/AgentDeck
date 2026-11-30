@@ -17,11 +17,11 @@ export interface Turn {
   streamed: string
 }
 
-const SYS_NOTE_RE = /(第\s*\d+\s*轮|拒绝派给|未找到可驱使|自动重试|不再下派|回灌|集成|提前归池)/
+const SYS_NOTE_RE = /(第\s*\d+\s*轮|拒绝派给|未找到可驱使|自动重试|不再下派|回灌|集成|提前归池|脑内会议)/
 // 编排层把子单/拒单/调查/咨询结果回灌给领队开启新一轮时的边界状态：
 // 即使上一轮（例如 MCP 纯派单无多余正文）未发 final，也必须在此收口旧回合、另起新回合，
 // 避免回灌后的工具与审核回执续进上一轮已折叠的工作记录。
-const FEEDBACK_TURN_RE = /(结果已回灌|回灌最后一轮结果|原因回灌给领队改派|调查结果已回灌|咨询回复已回灌)/
+const FEEDBACK_TURN_RE = /(结果已回灌|回灌最后一轮结果|原因回灌给领队改派|调查结果已回灌|咨询回复已回灌|脑内会议纪要已回灌)/
 const CLI_TURN_INIT_RE = /^(?:claude|codex|agy|zcode|opencode|dsh)\s+/i
 const squashText = (value: string) => value.replace(/\s+/g, ' ').trim()
 

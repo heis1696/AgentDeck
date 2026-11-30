@@ -3,6 +3,7 @@ import { registerCatalogIpc } from './catalog'
 import { registerExtensionsIpc } from './extensions'
 import { registerGoalIpc } from './goals'
 import { registerMeetingIpc } from './meetings'
+import { registerCouncilIpc } from './councils'
 import { registerIssueIpc } from './issues'
 import { registerPetIpc } from './pet'
 import { registerSkillsIpc } from './skills'
@@ -17,6 +18,7 @@ export type { CreateTaskInput } from './context'
 export function registerIpcHandlers(ctx: IpcContext) {
   registerGoalIpc(ctx)
   registerMeetingIpc(ctx)
+  registerCouncilIpc(ctx)
   registerTaskIpc(ctx)
   registerIssueIpc(ctx)
   registerCatalogIpc(ctx)
@@ -26,5 +28,5 @@ export function registerIpcHandlers(ctx: IpcContext) {
   registerSubscriptionsIpc(ctx)
   registerSystemIpc(ctx)
   registerUpdatesIpc(ctx)
-  registerWorkspaceIpc()
+  registerWorkspaceIpc(ctx)
 }
