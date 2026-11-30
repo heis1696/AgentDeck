@@ -854,20 +854,25 @@ export class GoalController {
       if (criterion.status === 'passed') return { ...criterion }
       if (verification) {
         const evidence = verification.get(criterion.id)
-        if (!evidence) return { ...criterion }
-        if (evidence.passed) {
+        if (evidence) {
+          if (evidence.passed) {
+            return {
+              ...criterion,
+              status: 'passed' as const,
+              passedAt: Date.now(),
+              ...(evidence.evidence ? { evidence: evidence.evidence } : {})
+            }
+          }
           return {
             ...criterion,
-            status: 'passed' as const,
-            passedAt: Date.now(),
+            status: 'failed' as const,
             ...(evidence.evidence ? { evidence: evidence.evidence } : {})
           }
         }
-        return {
-          ...criterion,
-          status: 'failed' as const,
-          ...(evidence.evidence ? { evidence: evidence.evidence } : {})
-        }
+        // Fail closed when the verifier threw or returned zero valid entries;
+        // when it verified other machine-rule criteria and omitted this
+        // natural-language one, fall through to checkpoint matching.
+        if (verification.size === 0) return { ...criterion }
       }
       const matched = completedEvidence.some((item) => item === normalize(criterion.id) || item === normalize(criterion.text) || mentions(item, criterion.text))
       return matched ? { ...criterion, status: 'passed' as const, passedAt: Date.now(), evidence: parsed.summary } : { ...criterion }
@@ -882,7 +887,8 @@ export class GoalController {
     const nextProgressKey = progressKeyForOutput(output)
     const nextNoProgress = goal.progressKey === nextProgressKey ? (goal.noProgress ?? 0) + 1 : 0
     this.goals.update(goal.id, { progressKey: nextProgressKey, noProgress: nextNoProgress })
-    const decision = this.decide(goal, task, parsed, !!verification)
+    const latestGoal = this.goals.get(goal.id) ?? goal
+    const decision = this.decide(latestGoal, task, parsed, !!verification)
     // v2：完成时调用 finalizeIssue（归档 Issue）；非重试失败自动续轮（failures 上限 2）
     if (decision.complete && decision.status === 'completed') {
       this.options.finalizeIssue?.(goal.issueId)
@@ -935,6 +941,7 @@ export class GoalController {
     if (!verifier) return null
     try {
       const result = verifier(goal, task, checkpoint)
+      if (result === null || result === undefined) return null
       const verified = new Map<string, GoalAcceptanceEvidence>()
       const entries: Array<[string, unknown]> = Array.isArray(result)
         ? result.map((item) => [typeof item?.criterionId === 'string' ? item.criterionId : '', item] as [string, unknown])

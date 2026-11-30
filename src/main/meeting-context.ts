@@ -17,7 +17,13 @@ export function chairTurnIds(store: MeetingStore, meetingId: string): string[] {
   return store.turns(meetingId).filter((turn) => turn.purpose === 'chair' && turn.status === 'done').map((turn) => turn.id).sort()
 }
 
-export function assembleMeetingContext(store: MeetingStore, meeting: Meeting, objections: MeetingObjection[], draft?: { version: string; envelope: unknown }): { text: string; delivery: MeetingTurnDelivery } {
+export function assembleMeetingContext(
+  store: MeetingStore,
+  meeting: Meeting,
+  objections: MeetingObjection[],
+  draft?: { version: string; envelope: unknown },
+  options?: { deliveredTurnIds?: ReadonlySet<string> }
+): { text: string; delivery: MeetingTurnDelivery } {
   const allTurns = store.turns(meeting.id)
   const turns = allTurns
     .filter((turn) => turn.status === 'done')
@@ -34,7 +40,12 @@ export function assembleMeetingContext(store: MeetingStore, meeting: Meeting, ob
     if (objection.sourceTurnId) protectedIds.add(objection.sourceTurnId)
     if (objection.replyTurnId) protectedIds.add(objection.replyTurnId)
   }
-  const history = turns.map((turn) => ({
+  const delivered = options?.deliveredTurnIds
+  const turnsToSerialize = delivered && delivered.size > 0
+    ? turns.filter((turn) => !delivered.has(turn.id))
+    : turns
+  const priorDeliveredCount = turns.length - turnsToSerialize.length
+  const history = turnsToSerialize.map((turn) => ({
     id: turn.id, sequence: turn.sequence, publicVersion: turn.publicVersion,
     round: turn.round, phase: turn.phase, purpose: turn.purpose,
     agentId: turn.agentId, speaker: turn.speaker,
@@ -45,8 +56,22 @@ export function assembleMeetingContext(store: MeetingStore, meeting: Meeting, ob
   const version = allTurns.reduce((maximum, turn) => Math.max(maximum, turn.publicVersion ?? 0), 0)
   const chairs = allTurns.filter((turn) => turn.purpose === 'chair' && turn.status === 'done').map((turn) => turn.id).sort()
   const delivery: MeetingTurnDelivery = { publicVersion: version, sourceTurnIds: turns.map((turn) => turn.id), chairTurnIds: chairs, compressions: [], protectedTurnIds: [...protectedIds], omittedTurnIds: [] }
-  const packet = { schemaVersion: 1, meetingId: meeting.id, topic: meeting.topic, round: meeting.round, publicVersion: version, history, objections, draft, previousMinutes: meeting.minutes.at(-1), compression: delivery.compressions }
-  const text = `【系统·版本化公共上下文 v${version}】\n${meetingData(JSON.stringify(packet))}\n`
+  const packet = {
+    schemaVersion: 1,
+    meetingId: meeting.id,
+    topic: meeting.topic,
+    round: meeting.round,
+    publicVersion: version,
+    ...(priorDeliveredCount > 0 ? { deliveryMode: 'incremental' as const, previouslyDeliveredTurnCount: priorDeliveredCount } : {}),
+    history,
+    objections,
+    draft,
+    previousMinutes: meeting.minutes.at(-1),
+    compression: delivery.compressions
+  }
+  const text = priorDeliveredCount > 0
+    ? `【系统·版本化公共上下文 v${version}（增量：仅含你上次发言后的新增公开记录，此前 ${priorDeliveredCount} 条已在本会话上文）】\n${meetingData(JSON.stringify(packet))}\n`
+    : `【系统·版本化公共上下文 v${version}】\n${meetingData(JSON.stringify(packet))}\n`
   delivery.compression = { source: 'public-history', originalLength: text.length, keptLength: text.length }
   return { text, delivery }
 }

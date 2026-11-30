@@ -5,7 +5,8 @@
 // - 只监听 127.0.0.1:0（OS 临时回环端口），绝不对外网卡暴露；
 // - 每个 Run 签发 32 字节随机 Bearer Token，以 SHA-256 + timingSafeEqual 校验；
 // - Run 结束、取消或换手后立即吊销 Token，拒绝迟到/越权调用；
-// - tools/list 按任务角色、会议回合、预算与暂停态动态生成，绝不越权暴露工具；
+// - tools/list 按任务角色与基础能力在会话内保持静态稳定，不在回合间增删工具或改写描述，
+//   以最大化保护 Prompt Cache；越权/预算/实时可审核单号在 tools/call 与 agentdeck_context 运行时校验；
 // - 所有工具均为短平快同步返回（派单只校验+异步入队，严禁在 MCP tool call 内阻塞等子任务）。
 import http from 'node:http'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
@@ -108,6 +109,8 @@ export interface McpRunBinding {
     spawnsSuspended: boolean
     canConsult: boolean
     canInvestigate: boolean
+    /** 会话级静态工具开关：供 tools/list 保持前缀稳定，避免按回合增删工具破坏 Prompt Cache */
+    hasInvestigateTool?: boolean
     canHandoff: boolean
   }
   /** 异步派发子任务：内部复用 ChildSpawner，同步返回接单或具名拒因 */
@@ -177,7 +180,7 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
     }
   ]
 
-  if (snap.roleKind === 'leader' && snap.subordinates.length > 0 && !snap.spawnsSuspended && snap.remainingRounds > 0) {
+  if (snap.roleKind === 'leader' && snap.subordinates.length > 0) {
     const workerNames = snap.subordinates.map((s) => s.name)
     const rosterDesc = snap.subordinates
       .map((s) => `${s.name}（${s.backend}${s.role ? '，' + s.role : ''}${s.sharedWorkspace ? '，只读共享不改文件' : ''}${s.note ? '，' + s.note : ''}）`)
@@ -220,17 +223,16 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
         additionalProperties: false
       }
     })
-  }
 
-  const reviewableSeqs = [...entry.activeReports.values()].filter((r) => r.reviewable).map((r) => r.seq)
-  if (reviewableSeqs.length > 0) {
+    // submit_review 与 read_report 保持会话内静态暴露（schema 不嵌动态单号），避免跨轮改写前缀破坏 Prompt Cache；
+    // 未产生报告前或单号无效时由 executeToolCall 返回明确 isError 说明。
     tools.push({
       name: AGENTDECK_MCP_TOOLS.submitReview,
-      description: `对本轮已完成的委派子任务提交审核结论（maker/checker：pass 归档已完成，fail 标记受阻）。当前可审核单号：${reviewableSeqs.map((s) => `#${s}`).join('、')}。`,
+      description: '对本轮已完成的委派子任务提交审核结论（maker/checker：pass 归档已完成，fail 标记受阻）。具体可审核单号见回灌消息或调用 agentdeck_context 查询。',
       inputSchema: {
         type: 'object',
         properties: {
-          seq: { type: 'integer', minimum: 1, description: `子单号数字（例如单号 #1 传 1；可选：${reviewableSeqs.join(', ')}）` },
+          seq: { type: 'integer', minimum: 1, description: '子单号数字（例如单号 #1 传 1；见回灌消息或 agentdeck_context）' },
           verdict: { type: 'string', enum: ['pass', 'fail'], description: '审核结论：pass 或 fail' },
           note: { type: 'string', description: '可选：一句话说明通过理由或退回原因' }
         },
@@ -238,17 +240,14 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
         additionalProperties: false
       }
     })
-  }
 
-  if (entry.activeReports.size > 0) {
-    const readableSeqs = [...entry.activeReports.keys()].sort((a, b) => a - b)
     tools.push({
       name: AGENTDECK_MCP_TOOLS.readReport,
-      description: `按单号分页读取队员报告的完整原文（用于结果超过回灌界未内联全文时按需翻阅）。当前可查阅单号：${readableSeqs.map((s) => `#${s}`).join('、')}。`,
+      description: '按单号分页读取队员报告的完整原文（用于结果超过回灌界未内联全文时按需翻阅）。具体可查阅单号见回灌消息或调用 agentdeck_context 查询。',
       inputSchema: {
         type: 'object',
         properties: {
-          seq: { type: 'integer', minimum: 1, description: `子单号数字（可选：${readableSeqs.join(', ')}）` },
+          seq: { type: 'integer', minimum: 1, description: '子单号数字（见回灌消息或 agentdeck_context）' },
           offset: { type: 'integer', minimum: 0, description: '可选：起始字符偏移，默认 0' },
           limit: { type: 'integer', minimum: 200, maximum: MAX_REPORT_CHUNK_CHARS, description: `可选：本次读取字符数，默认 ${DEFAULT_REPORT_CHUNK_CHARS}，上限 ${MAX_REPORT_CHUNK_CHARS}` }
         },
@@ -293,11 +292,11 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
     })
   }
 
-  if (snap.canInvestigate && snap.subordinates.length > 0) {
+  if ((snap.hasInvestigateTool ?? snap.canInvestigate) && snap.subordinates.length > 0) {
     const workerNames = snap.subordinates.map((s) => s.name)
     tools.push({
       name: AGENTDECK_MCP_TOOLS.investigate,
-      description: '派发只读调查任务给名下队员（共享工作区只读检查，不修改文件，提交后结束回复等待调查结果回灌）。',
+      description: '派发只读调查任务给名下队员（共享工作区只读检查，不修改文件；办公室会话仅在会议发言回合可用，非会议咨询回合调用将被拒绝；提交后结束回复等待调查结果回灌）。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -694,7 +693,7 @@ export class McpDelegationServer {
   }
 
   /** 为任务注册新 Run 的专属 MCP 端点（每次调用签发新 Token 并吊销该任务旧 Token） */
-  async registerRun(binding: McpRunBinding): Promise<{ serverName: typeof AGENTDECK_MCP_SERVER_NAME; url: string; token: string }> {
+  async registerRun(binding: McpRunBinding): Promise<{ serverName: typeof AGENTDECK_MCP_SERVER_NAME; url: string; token: string; toolNames: string[] }> {
     const url = await this.ensureStarted()
     this.unregisterTask(binding.taskId)
     const token = randomBytes(32).toString('hex')
@@ -714,14 +713,14 @@ export class McpDelegationServer {
     }
     this.runsByToken.set(token, entry)
     this.tokenByTaskId.set(binding.taskId, token)
-    return { serverName: AGENTDECK_MCP_SERVER_NAME, url, token }
+    return { serverName: AGENTDECK_MCP_SERVER_NAME, url, token, toolNames: buildToolDefinitions(entry).map((t) => t.name) }
   }
 
   /**
    * 复用既有常驻会话 Token 并重绑新 Run（如 zcode 常驻连接上的 followUp）：
    * 保持原 Bearer Token 不变，清空上回合残留台账并激活新 Run 归属；若尚无登记则自动新注册。
    */
-  async rebindOrRegisterRun(binding: McpRunBinding): Promise<{ serverName: typeof AGENTDECK_MCP_SERVER_NAME; url: string; token: string }> {
+  async rebindOrRegisterRun(binding: McpRunBinding): Promise<{ serverName: typeof AGENTDECK_MCP_SERVER_NAME; url: string; token: string; toolNames: string[] }> {
     const existingToken = this.tokenByTaskId.get(binding.taskId)
     const existing = existingToken ? this.runsByToken.get(existingToken) : undefined
     if (existing && this.baseUrl) {
@@ -732,7 +731,7 @@ export class McpDelegationServer {
       existing.turnConsults = []
       existing.turnInvestigates = []
       existing.turnHandoff = null
-      return { serverName: AGENTDECK_MCP_SERVER_NAME, url: this.baseUrl, token: existing.token }
+      return { serverName: AGENTDECK_MCP_SERVER_NAME, url: this.baseUrl, token: existing.token, toolNames: buildToolDefinitions(existing).map((t) => t.name) }
     }
     return this.registerRun(binding)
   }

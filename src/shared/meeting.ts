@@ -89,6 +89,8 @@ export interface MeetingTurnDelivery {
   compressions?: MeetingTurnDeliveryCompression[]
   protectedTurnIds?: string[]
   omittedTurnIds?: string[]
+  /** 接收并完成本轮投递的底层 provider sessionId（用于判断同会话增量上下文边界） */
+  providerSessionId?: string
   attempts?: Array<{ taskId: string; runId: string; turnId: string; dispatchedAt: number }>
 }
 

@@ -536,6 +536,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
 
       const session: BackendSession = {
         sessionId,
+        turnScoped: true,
         async send(content: string, turnStamp?: BackendTurnStamp, opts?: { thinking?: ThinkingLevel }) {
           // 新回合先立新通道：旧通道连同它的身份一起作废，旧回合的迟到消息带不回新回合
           setTurn(turnStamp)

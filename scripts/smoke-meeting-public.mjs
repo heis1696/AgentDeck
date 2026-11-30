@@ -503,6 +503,110 @@ try {
     await reconnectRunner.shutdown()
   }
 
+  // ---------- 场景 J：同会话增量历史投递（避免 O(T^3) 重复）与会话重建自动回退全量 ----------
+  scenario('session-aware incremental history avoids O(T^3) duplication and falls back on rebuild')
+  {
+    const incDir = path.join(temporary, 'j-incremental')
+    fs.mkdirSync(incDir, { recursive: true })
+    const incStore = new MeetingStore(incDir)
+    const incAgents = [
+      { id: 'alpha', name: 'Alpha', backend: 'fake', role: '队长·汇报' },
+      { id: 'beta', name: 'Beta', backend: 'fake', role: '队长·质疑' },
+      { id: 'gamma', name: 'Gamma', backend: 'fake', role: '队长·设计' }
+    ]
+    const sessionIds = new Map([['alpha', 'sess_alpha_1'], ['beta', 'sess_beta_1'], ['gamma', 'sess_gamma_1']])
+    const incDelivered = []
+    let interjectedAfterAlphaReport = false
+    const incController = new MeetingController({
+      store: incStore,
+      getAgents: () => incAgents,
+      issueExists: () => true,
+      cancelTask: async () => ({ ok: true }),
+      offices: {
+        get: (agentId, meetingId) => ({ id: `office_${meetingId}_${agentId}`, sessionId: sessionIds.get(agentId), meetingId, meetingTaskRole: 'member' }),
+        followUp: async (agentId, content, opts) => {
+          const parsed = classify(content)
+          incDelivered.push({ agentId, ...parsed, content })
+          opts.onExecution?.({ taskId: `office_${opts.meetingId}_${agentId}`, runId: `run_${incDelivered.length}`, turnId: `turn_${incDelivered.length}` })
+          if (agentId === 'alpha' && parsed.phase === 'report' && !interjectedAfterAlphaReport) {
+            // Simulate an in-flight chair note arriving while alpha's first turn is executing
+            interjectedAfterAlphaReport = true
+            incController.interject(opts.meetingId, 'IN_FLIGHT_CHAIR_NOTE_UNIQUE')
+            return { ok: true, finalText: `${'LONG_ALPHA_REPORT_BODY_'.repeat(180)}\n${agree('report ready')}` }
+          }
+          if (parsed.phase === 'synthesis') return { ok: true, finalText: `${env({ decisions: ['ship J'] })}\n${agree('accepted')}` }
+          if (parsed.phase === 'confirm' && agentId === 'alpha') {
+            return { ok: true, finalText: agree('alpha confirms') }
+          }
+          return { ok: true, finalText: agree() }
+        }
+      }
+    })
+    const incMeeting = incController.create({
+      issueId: 'iss_inc', topic: 'incremental delivery', maxRounds: 1,
+      participants: [{ agentId: 'alpha', role: 'reporter' }, { agentId: 'beta', role: 'critic' }, { agentId: 'gamma', role: 'designer' }]
+    })
+    const incRes = await incController.start(incMeeting.id)
+    check(incRes.ok && incRes.meeting?.status === 'concluded', 'incremental delivery still converges cleanly to concluded')
+    const alphaCalls = incDelivered.filter((c) => c.agentId === 'alpha')
+    const betaCalls = incDelivered.filter((c) => c.agentId === 'beta')
+    check(alphaCalls.length === 2 && !alphaCalls[0].content.includes('previouslyDeliveredTurnCount'), 'alpha turn 1 receives standard full snapshot')
+    check(
+      alphaCalls[1].content.includes('"deliveryMode":"incremental"')
+      && !alphaCalls[1].content.includes('LONG_ALPHA_REPORT_BODY_')
+      && alphaCalls[1].content.includes('IN_FLIGHT_CHAIR_NOTE_UNIQUE')
+      && alphaCalls[1].content.includes('"decisions":["ship J"]'),
+      'alpha turn 2 on same sessionId omits its prior delivered body, delivers in-flight chair note delta, and retains full draft'
+    )
+    check(
+      betaCalls.length === 2 && betaCalls[0].content.includes('LONG_ALPHA_REPORT_BODY_') && !betaCalls[1].content.includes('LONG_ALPHA_REPORT_BODY_'),
+      'beta receives alpha report on turn 1 and skips repeating it on turn 2'
+    )
+    const doneAlphaTurns = incController.store.turns(incMeeting.id).filter((t) => t.agentId === 'alpha' && t.status === 'done')
+    check(doneAlphaTurns.every((t) => incStore.getTurn(incMeeting.id, t.id)?.delivery?.providerSessionId === 'sess_alpha_1'), 'completed turns record exact providerSessionId')
+
+    // End-to-end rebuild fallback when provider sessionId rotates between round 1 and round 2
+    const rebSessions = new Map([['alpha', 'sess_reb_a1'], ['beta', 'sess_reb_b1'], ['gamma', 'sess_reb_g1']])
+    const rebDelivered = []
+    const rebController = new MeetingController({
+      store: incStore,
+      getAgents: () => incAgents,
+      issueExists: () => true,
+      cancelTask: async () => ({ ok: true }),
+      offices: {
+        get: (agentId, meetingId) => ({ id: `office_${meetingId}_${agentId}`, sessionId: rebSessions.get(agentId), meetingId, meetingTaskRole: 'member' }),
+        followUp: async (agentId, content, opts) => {
+          const parsed = classify(content)
+          rebDelivered.push({ agentId, ...parsed, content })
+          opts.onExecution?.({ taskId: `office_${opts.meetingId}_${agentId}`, runId: `reb_run_${rebDelivered.length}`, turnId: `reb_turn_${rebDelivered.length}` })
+          if (agentId === 'alpha' && parsed.phase === 'report' && parsed.round === 1) {
+            return { ok: true, finalText: `ROUND1_UNIQUE_BODY_TEXT\n${agree('r1')}` }
+          }
+          if (agentId === 'beta' && parsed.round === 1 && (parsed.phase === 'challenge' || parsed.phase === 'recheck')) {
+            if (parsed.phase === 'recheck') rebSessions.set('alpha', 'sess_reb_a2')
+            return { ok: true, finalText: `${objTag('', 'spec:1', 'need more detail')}\n${disagree('not ready')}` }
+          }
+          if (parsed.phase === 'defense') return { ok: true, finalText: `${env({ objections: [{ id: stableIdOf(content), text: 'need more detail', ref: 'spec:1', resolved: true, resolution: 'addressed' }] })}\n${agree('fixed')}` }
+          if (parsed.phase === 'synthesis') return { ok: true, finalText: `${env({ decisions: ['ship rebuild'] })}\n${agree('accepted')}` }
+          return { ok: true, finalText: agree() }
+        }
+      }
+    })
+    const rebMeeting = rebController.create({
+      issueId: 'iss_reb', topic: 'rebuild fallback', maxRounds: 2, maxInnerTurns: 1,
+      participants: [{ agentId: 'alpha', role: 'reporter' }, { agentId: 'beta', role: 'critic' }, { agentId: 'gamma', role: 'designer' }]
+    })
+    const rebRes = await rebController.start(rebMeeting.id)
+    const alphaR2Report = rebDelivered.find((c) => c.agentId === 'alpha' && c.round === 2 && c.phase === 'report')
+    check(
+      rebRes.ok && rebRes.meeting?.status === 'concluded'
+      && !!alphaR2Report
+      && alphaR2Report.content.includes('ROUND1_UNIQUE_BODY_TEXT')
+      && !alphaR2Report.content.includes('"deliveryMode":"incremental"'),
+      'when provider sessionId changes across turns, MeetingController automatically falls back to full public history'
+    )
+  }
+
   if (process.exitCode) {
     console.log(`\nFAILED meeting public smoke: ${failures.length}/${total} checks failed`)
     for (const failure of failures) console.log(`  - ${failure}`)

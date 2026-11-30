@@ -42,6 +42,9 @@ console.log('[1] turn.terminal 事实形状（0.16.x，无 response/usage 字段
   process.env.FAKE_SCENARIO = 'terminal-new-shape'
   const backend = createZcodeBackend(() => ({ nodePath: process.execPath, zcodePath: fixture }))
   const events = []
+  const turnStamps = []
+  const t1 = { seq: 1, id: 'zcode-turn-1' }
+  const t2 = { seq: 2, id: 'zcode-turn-2' }
   let session
   const turnEnd = new Promise((resolve) => {
     let done = false
@@ -49,9 +52,13 @@ console.log('[1] turn.terminal 事实形状（0.16.x，无 response/usage 字段
       prompt: 'hi',
       workdir,
       mode: 'yolo',
+      turn: t1,
       events: {
         onEvent: (e) => events.push(e),
-        onTurnEnd: (r) => { if (!done) { done = true; resolve(r) } }
+        onTurnEnd: (r, turn) => {
+          turnStamps.push(turn?.id ?? null)
+          if (!done) { done = true; resolve(r) }
+        }
       }
     }).then((s) => { session = s }).catch((e) => { if (!done) { done = true; resolve({ ok: false, error: String(e) }) } })
   })
@@ -59,9 +66,9 @@ console.log('[1] turn.terminal 事实形状（0.16.x，无 response/usage 字段
   assert(r.ok, `首回合以新形状收尾 (got ${JSON.stringify(r).slice(0, 120)})`)
   assert((r.response ?? '').includes('仿真回复文本'), '终态 response 取流式累计文本')
   assert(events.some((e) => e.kind === 'usage' && e.data?.tokenCount === 42), 'usage 从 tokenCount 派生')
-  assert(typeof session?.send === 'function', '会话已建立')
-  await session.send('第二轮')
-  assert(true, '第二回合（同形状）正常返回，不再挂到回合上限')
+  assert(typeof session?.send === 'function' && session.turnScoped === true, '会话已建立且声明 turnScoped=true（支持同连接安全续聊）')
+  await session.send('第二轮', t2)
+  assert(turnStamps[0] === t1.id && turnStamps[1] === t2.id, '两轮终态各自携带对应不可变 turn stamp')
   await session.close()
 }
 

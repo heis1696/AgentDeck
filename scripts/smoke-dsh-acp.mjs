@@ -169,7 +169,7 @@ assert(JSON.stringify(permLog) === JSON.stringify([{ outcome: { outcome: 'select
 // ---- 7.5) 组合模板参数化：llm-deepseek 思考档位经 !!js 读 AGENTDECK_DSH_* env ----
 const composition = fs.readFileSync(compositionPath, 'utf8')
 assert(composition.includes(`thinking: !!js "process.env.AGENTDECK_DSH_THINKING ?? 'enabled'"`), '组合模板 thinking 行参数化（默认 enabled）')
-assert(composition.includes(`reasoningEffort: !!js "process.env.AGENTDECK_DSH_EFFORT ?? 'max'"`), '组合模板 reasoningEffort 行参数化（默认 max）')
+assert(composition.includes(`reasoningEffort: !!js "process.env.AGENTDECK_DSH_EFFORT ?? 'medium'"`), '组合模板 reasoningEffort 行参数化（默认 medium）')
 
 // ---- 7.6) 思考强度 → AGENTDECK_DSH_* env 注入（fake server 在 initialize 落盘所见 env） ----
 const bootWithThinking = async (thinking) => {
@@ -183,7 +183,7 @@ const bootWithThinking = async (thinking) => {
   return seen
 }
 const seenDefault = JSON.stringify({ thinking: null, effort: null, apiKey: null })
-assert(JSON.stringify(await bootWithThinking(undefined)) === seenDefault, 'thinking 未设：不注入 env（模板默认 enabled/max）')
+assert(JSON.stringify(await bootWithThinking(undefined)) === seenDefault, 'thinking 未设：不注入 env（模板默认 enabled/medium）')
 assert(JSON.stringify(await bootWithThinking('off')) === JSON.stringify({ thinking: 'disabled', effort: null, apiKey: null }), 'thinking=off：AGENTDECK_DSH_THINKING=disabled（不注 effort）')
 assert(JSON.stringify(await bootWithThinking('low')) === JSON.stringify({ thinking: 'enabled', effort: 'low', apiKey: null }), 'thinking=low：enabled + AGENTDECK_DSH_EFFORT=low')
 

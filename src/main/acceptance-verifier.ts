@@ -18,8 +18,11 @@ export function isInsidePathKey(target: string, root: string): boolean {
 
 /**
  * Conservative host-side acceptance checks. Criteria opt in with an explicit
- * machine prefix; natural-language criteria return null and retain the legacy
- * compatibility path until a verifier is supplied for them.
+ * machine prefix (`file exists:`, `path exists:`, `git diff contains:`);
+ * natural-language criteria have no deterministic host rule and are omitted.
+ * When a goal contains zero machine-prefixed criteria, `verifyAcceptance`
+ * returns `null` so GoalController falls back to checkpoint matching instead
+ * of failing closed forever and burning all rounds.
  *
  * `git diff contains:` trusts only a snapshot whose provenance matches the
  * execution being verified and whose state is `available`. A diff left behind
@@ -53,9 +56,6 @@ export function verifyAcceptance(goal: Goal, task: Task): GoalAcceptanceVerifier
       })
       continue
     }
-    // Natural-language criteria are not safe to infer from model prose.
-    // Keep them explicitly failed until a host verifier rule is supplied.
-    evidence.push({ criterionId: criterion.id, passed: false, evidence: 'no deterministic host verifier rule' })
   }
-  return evidence
+  return evidence.length > 0 ? evidence : null
 }

@@ -804,7 +804,14 @@ export class MeetingController {
     this.save(meeting.id, { currentTurn: { agentId: participant.agentId, role: participant.role, phase, startedAt: turn.startedAt! } })
     this.notifyTurns(meeting.id)
     try {
-      const context = assembleMeetingContext(this.store, meeting, opts?.objections ?? meeting.objections ?? [], opts?.draft)
+      const deliveredTurnIds = this.priorDeliveredTurnIds(meeting.id, participant)
+      const context = assembleMeetingContext(
+        this.store,
+        meeting,
+        opts?.objections ?? meeting.objections ?? [],
+        opts?.draft,
+        deliveredTurnIds ? { deliveredTurnIds } : undefined
+      )
       this.store.updateTurn(meeting.id, turn.id, { contextVersion: context.delivery.publicVersion, delivery: context.delivery, deliveryState: 'prepared' })
       this.notifyTurns(meeting.id)
       this.assertActive(meeting.id, epoch)
@@ -826,7 +833,20 @@ export class MeetingController {
       if (!result.ok) throw new Error(result.error || `${participant.agentId} 发言失败`)
       const text = result.finalText?.trim() ?? ''
       if (!text) throw new Error(`${participant.agentId} 发言为空，不能算同意`)
-      const updated = this.store.updateTurn(meeting.id, turn.id, { status: 'done', sessionTaskId: participant.sessionTaskId, endedAt: this.now(), summary: stripMeetingTags(text).slice(0, 500), publicVersion: publicVersion(this.store, meeting.id) + 1, deliveryState: 'accepted', deliveredAt: this.store.getTurn(meeting.id, turn.id)?.deliveredAt ?? this.now() }, text)!
+      const currentDetail = this.store.getTurn(meeting.id, turn.id)
+      const acceptedDelivery = currentDetail?.delivery
+        ? { ...currentDetail.delivery, ...(session?.sessionId ? { providerSessionId: session.sessionId } : {}) }
+        : undefined
+      const updated = this.store.updateTurn(meeting.id, turn.id, {
+        status: 'done',
+        sessionTaskId: participant.sessionTaskId,
+        endedAt: this.now(),
+        summary: stripMeetingTags(text).slice(0, 500),
+        publicVersion: publicVersion(this.store, meeting.id) + 1,
+        deliveryState: 'accepted',
+        deliveredAt: currentDetail?.deliveredAt ?? this.now(),
+        ...(acceptedDelivery ? { delivery: acceptedDelivery } : {})
+      }, text)!
       Object.assign(turn, updated)
       this.assertActive(meeting.id, epoch)
       this.mirrorTurn(meeting, turn.id)
@@ -841,6 +861,21 @@ export class MeetingController {
       }
       throw error
     }
+  }
+
+  /** 同会话增量上下文：只排除已在同一个 provider sessionId 内成功投递过的公开记录（会话重建或变更自动回退全量）。 */
+  private priorDeliveredTurnIds(meetingId: string, participant: MeetingParticipant): Set<string> | undefined {
+    const sessionTask = this.offices.get(participant.agentId, meetingId)
+    if (!sessionTask?.id || !sessionTask.sessionId) return undefined
+    const acceptedTurns = this.store.turns(meetingId)
+      .filter((t) => t.status === 'done' && t.agentId === participant.agentId && t.sessionTaskId === sessionTask.id && t.deliveryState === 'accepted')
+      .sort((a, b) => (b.sequence ?? 0) - (a.sequence ?? 0))
+    for (const candidate of acceptedTurns) {
+      const detail = this.store.getTurn(meetingId, candidate.id)
+      if (!detail || detail.delivery?.providerSessionId !== sessionTask.sessionId) continue
+      return new Set<string>([...(detail.delivery.sourceTurnIds ?? []), detail.id])
+    }
+    return undefined
   }
 
   private chairNotes(meeting: Meeting): string {

@@ -31,7 +31,7 @@ const ACP_COMPOSITION = `# AgentDeck 的 dsh ACP 组合：基于 deepseek-harnes
   name: '@deepseek-ai/dsh-llm-deepseek'
   config:
     thinking: !!js "process.env.AGENTDECK_DSH_THINKING ?? 'enabled'"
-    reasoningEffort: !!js "process.env.AGENTDECK_DSH_EFFORT ?? 'max'"
+    reasoningEffort: !!js "process.env.AGENTDECK_DSH_EFFORT ?? 'medium'"
     models:
       - id: deepseek-v4-flash
       - id: deepseek-v4-pro

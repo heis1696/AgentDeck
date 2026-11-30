@@ -666,13 +666,18 @@ const initMain = async (): Promise<void> => {
     // 1) workdir 为空/失效时 zcode 后端兜底到 os.tmpdir()，Agent 在空目录里空跑（表单却标注"可选"）
     // 2) output='run_only' 带 suppressIssue，渲染层无任何界面展示这类任务，结果不可见
     // 3) Automation 只存 lastRunAt/nextRunAt，无运行历史、无上次成功/失败状态，运行记录与自动化脱钩
-    // 4) 无重叠保护：间隔 < 执行时长时任务会逐轮堆积；update 改间隔不重算 nextRunAt
-    // 修复方向：workdir 必填校验、run_only 结果回写自动化、task 加 automationId 归组历史、tick 跳过在跑的
+    // 4) update 改间隔不重算 nextRunAt（tick 已加单自动化重叠保护，跳过仍在排队/运行中的轮次）
+    // 修复方向：workdir 必填校验、run_only 结果回写自动化、task 加 automationId 归组历史
+    const activeAutomationTasks = new Map<string, string>()
     const runAutomation = (id: string) => {
       const automation = automationStore.get(id)
       if (!automation || !automation.enabled || !automation.prompt.trim()) return null
+      const prevTaskId = activeAutomationTasks.get(id)
+      const prevTask = prevTaskId ? store.get(prevTaskId) : undefined
+      if (prevTask && (prevTask.status === 'queued' || prevTask.status === 'running')) return null
       const agent = agents.find((item) => item.id === automation.agentId)
       const task = createTask({ title: automation.name, prompt: automation.prompt, workdir: automation.workdir, backend: agent?.backend, ...(agent ? { agentId: agent.id } : {}), ...(automation.output === 'run_only' ? { suppressIssue: true } : {}) }, 'autopilot')
+      activeAutomationTasks.set(id, task.id)
       automationStore.markRun(id)
       runner.enqueue(store.get(task.id)!)
       return store.get(task.id) ?? null

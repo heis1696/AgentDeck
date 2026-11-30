@@ -264,12 +264,25 @@ try {
   )
   ok(
     !!mcpLog2?.addDir
-    && mcpLog2.addDir !== mcpLog1.addDir
+    && mcpLog2.addDir === mcpLog1.addDir
     && srv2?.serverUrl === 'http://127.0.0.1:43210/mcp'
     && typeof mcpLog2?.hostRule === 'string' && mcpLog2.hostRule.includes('trigger: always_on'),
-    '续聊 --resume 回合同样注入独立 overlay（MCP 配置 + always_on 规则）'
+    '续聊 --resume 回合复用同一稳定 overlay 路径（保护 Prompt Cache，MCP 配置 + always_on 规则完整）'
   )
-  ok(!fs.existsSync(mcpLog1.addDir) && !fs.existsSync(mcpLog2.addDir), '回合退出后自动清理临时 overlay 目录，零残留')
+  ok(!fs.existsSync(mcpLog1.addDir) && !fs.existsSync(mcpLog2.addDir), '会话 close() 后自动清理临时 overlay 目录，零残留')
+
+  const scopedSession = await backend.start({
+    prompt: 'scoped mcp tools',
+    workdir: tmpRoot,
+    mode: 'yolo',
+    taskId: 'task_agy_scoped_1',
+    mcpEndpoint: { serverName: 'agentdeck', url: 'http://127.0.0.1:43210/mcp', token: 'tok_scoped', toolNames: ['agentdeck_context'] },
+    events: { onEvent: () => {}, onTurnEnd: () => {} }
+  })
+  await scopedSession.close()
+  const scopedLog = readLogs().at(-1)
+  const scopedTools = Object.keys(scopedLog?.mcpConfig?.mcpServers?.agentdeck?.tools ?? {})
+  ok(scopedTools.length === 1 && scopedTools[0] === 'agentdeck_context' && !fs.existsSync(scopedLog.addDir), '按需只将本会话暴露的 MCP 工具设为 eager 并随 close() 清理')
 
   console.log('自带档位后缀模型冲突规避 + 错误与中止：')
   const conflictSession = await backend.start({

@@ -177,7 +177,15 @@ console.log('3. 端到端 MCP 委派闭环：')
         params: { protocolVersion: '2026-07-28', capabilities: {}, clientInfo: { name: 'smoke', version: '1.0' } }
       })
       check(initRes.status === 200 && initRes.json.result.protocolVersion === '2026-07-28', 'initialize 协商返回 protocolVersion=2026-07-28')
-      check(initRes.json.result.instructions.includes('AgentDeck') && initRes.json.result.instructions.includes('你是技术领队'), 'initialize.instructions 携带平台认知与人设')
+      const nativeInstructions = initRes.json.result.instructions ?? ''
+      check(
+        nativeInstructions.includes('AgentDeck')
+        && nativeInstructions.includes('agentdeck_context')
+        && nativeInstructions.length < 200
+        && !nativeInstructions.includes('你是技术领队')
+        && !nativeInstructions.includes('【运行环境：'),
+        '原生 systemPrompt 后端的 initialize.instructions 只传精简索引（不双份注入人设与 Host Framing）'
+      )
 
       const notifRes = await mcpPost(mcpEndpoint, { jsonrpc: '2.0', method: 'notifications/initialized' })
       check(notifRes.status === 202, 'notifications/initialized 返回 202 Accepted')
@@ -189,9 +197,19 @@ console.log('3. 端到端 MCP 委派闭环：')
       const list1 = await mcpPost(mcpEndpoint, { jsonrpc: '2.0', id: 2, method: 'tools/list' })
       const names1 = list1.json.result.tools.map((t) => t.name)
       const dispatchSchema = list1.json.result.tools.find((t) => t.name === 'agentdeck_dispatch_worker')?.inputSchema
-      check(names1.includes('agentdeck_dispatch_worker') && names1.includes('agentdeck_context') && names1.includes('agentdeck_handoff_phase'), '首回合领队 tools/list 含派单/上下文/接力工具')
-      check(!names1.includes('agentdeck_submit_review') && !names1.includes('agentdeck_read_report'), '首回合无子单报告时不暴露审核与读报告工具')
+      check(
+        names1.includes('agentdeck_dispatch_worker')
+        && names1.includes('agentdeck_context')
+        && names1.includes('agentdeck_submit_review')
+        && names1.includes('agentdeck_read_report')
+        && names1.includes('agentdeck_handoff_phase'),
+        '首回合领队 tools/list 静态稳定暴露全部领队工具（含审核与读报告，保护 Prompt Cache 前缀）'
+      )
       check(JSON.stringify(dispatchSchema?.properties?.to?.enum) === JSON.stringify(['Worker1', 'Worker2']), 'dispatch_worker.to 动态生成精确队员 enum')
+      const prematureReview = await mcpCall(mcpEndpoint, 'agentdeck_submit_review', { seq: 1, verdict: 'pass' }, 201)
+      const prematureRead = await mcpCall(mcpEndpoint, 'agentdeck_read_report', { seq: 1 }, 202)
+      check(prematureReview.isError && prematureRead.isError, '无子单报告前调 submit_review / read_report 由运行时明确拒绝')
+      captured.toolsListRound1Json = JSON.stringify(list1.json.result.tools)
 
       // 同步拒单与回合内当场自纠
       const badDispatch = await mcpCall(mcpEndpoint, 'agentdeck_dispatch_worker', { to: 'Ghost', prompt: '干活' }, 3)
@@ -239,8 +257,9 @@ console.log('3. 端到端 MCP 委派闭环：')
 
             const list2 = await mcpPost(mcpEndpoint, { jsonrpc: '2.0', id: 21, method: 'tools/list' })
             const names2 = list2.json.result.tools.map((t) => t.name)
-            check(names2.includes('agentdeck_submit_review') && names2.includes('agentdeck_read_report'),
-              '回灌回合动态暴露 agentdeck_submit_review 与 agentdeck_read_report')
+            const toolsListRound2Json = JSON.stringify(list2.json.result.tools)
+            check(names2.includes('agentdeck_submit_review') && names2.includes('agentdeck_read_report') && toolsListRound2Json === captured.toolsListRound1Json,
+              '回灌回合 tools/list 与首回合逐字节一致（Prompt Cache 前缀零破坏）')
 
             // 分页读取超长子单报告全文
             const page1 = await mcpCall(mcpEndpoint, 'agentdeck_read_report', { seq: 1, offset: 0, limit: 500 }, 22)
@@ -363,8 +382,9 @@ console.log('3. 端到端 MCP 委派闭环：')
   // ================= 4. 办公室会话边界 + 预算耗尽撤工具 + 逃生开关 =================
   console.log('4. 办公室边界、预算耗尽与逃生开关：')
 
-  // 4a. 办公室会话（普通咨询 vs 会议发言回合动态放行 agentdeck_investigate）
+  // 4a. 办公室会话（tools/list 会话内静态不变，非会议咨询回合由运行时拒绝 agentdeck_investigate）
   let officeEndpoint = null
+  let officeToolsList1Json = ''
   const officeBackend = {
     id: 'mcpoffice',
     label: 'McpOffice',
@@ -376,7 +396,8 @@ console.log('3. 端到端 MCP 委派闭环：')
       officeEndpoint = mcpEndpoint
       const list = await mcpPost(mcpEndpoint, { jsonrpc: '2.0', id: 1, method: 'tools/list' })
       const names = list.json.result.tools.map((t) => t.name)
-      check(names.length === 1 && names[0] === 'agentdeck_context', `办公室首回合仅暴露 agentdeck_context（实际：${names.join(',')}）`)
+      officeToolsList1Json = JSON.stringify(list.json.result.tools)
+      check(names.includes('agentdeck_context') && !names.includes('agentdeck_dispatch_worker'), `办公室 tools/list 静态含 context 且绝不暴露 dispatch_worker（实际：${names.join(',')}）`)
       const badDisp = await mcpCall(mcpEndpoint, 'agentdeck_dispatch_worker', { to: 'Worker1', prompt: '越界' }, 2)
       check(badDisp.isError, '办公室会话直接调 agentdeck_dispatch_worker 被拒')
       queueMicrotask(() => {
@@ -388,10 +409,13 @@ console.log('3. 端到端 MCP 委派闭环：')
         turnScoped: true,
         async send(_c, nextTurn) {
           const l = await mcpPost(mcpEndpoint, { jsonrpc: '2.0', id: 3, method: 'tools/list' })
-          const ns = l.json.result.tools.map((t) => t.name)
+          const sameTools = JSON.stringify(l.json.result.tools) === officeToolsList1Json
+          const invProbe = await mcpCall(mcpEndpoint, 'agentdeck_investigate', { to: 'Worker1', prompt: '' }, 4)
+          const gateState = String(invProbe.payload?.error ?? '').includes('当前回合不允许') ? 'denied' : 'allowed'
+          const reply = `sameTools=${sameTools};investigateGate=${gateState}`
           queueMicrotask(() => {
-            events.onEvent({ ts: Date.now(), kind: 'final', text: ns.join(',') }, nextTurn)
-            events.onTurnEnd({ ok: true, response: ns.join(',') }, nextTurn)
+            events.onEvent({ ts: Date.now(), kind: 'final', text: reply }, nextTurn)
+            events.onTurnEnd({ ok: true, response: reply }, nextTurn)
           })
         },
         async stop() {},
@@ -418,11 +442,51 @@ console.log('3. 端到端 MCP 委派闭环：')
   officeRunner.enqueue(officeTask)
   await waitForStatus(store, officeTask.id, ['done', 'failed'])
   const meetingFu = await officeRunner.followUp(officeTask.id, '会议汇报', { collectFinal: true, meetingTurn: true })
-  check(meetingFu.ok && (meetingFu.finalText ?? '').includes('agentdeck_investigate') && !(meetingFu.finalText ?? '').includes('agentdeck_dispatch_worker'),
-    '办公室会议回合动态暴露 agentdeck_investigate 且绝不暴露 dispatch_worker')
+  check(meetingFu.ok && meetingFu.finalText === 'sameTools=true;investigateGate=allowed',
+    '办公室会议回合：tools/list 逐字节不变，且运行时闸门放行 agentdeck_investigate')
   const consultFu = await officeRunner.followUp(officeTask.id, '咨询请求', { collectFinal: true, meetingTurn: false })
-  check(consultFu.ok && !(consultFu.finalText ?? '').includes('agentdeck_investigate'),
-    '办公室非会议（咨询）回合自动隐去 agentdeck_investigate')
+  check(consultFu.ok && consultFu.finalText === 'sameTools=true;investigateGate=denied',
+    '办公室非会议（咨询）回合：tools/list 逐字节不变，且运行时闸门拒绝 agentdeck_investigate')
+
+  // 4a-bis. fallback+mcp（如 zcode）：instructions 带完整人设 + Host Framing，且首条消息不重复注入人设
+  let fallbackInstructions = ''
+  let fallbackUserPrompt = ''
+  const fallbackMcpBackend = {
+    id: 'fallbackmcp',
+    label: 'FallbackMcp',
+    supportsResume: true,
+    systemPromptMode: 'fallback',
+    delegationTransport: 'mcp',
+    async probe() { return { ok: true, detail: 'fallbackmcp' } },
+    async start({ prompt, mcpEndpoint, events, turn }) {
+      fallbackUserPrompt = prompt
+      const init = await mcpPost(mcpEndpoint, {
+        jsonrpc: '2.0', id: 1, method: 'initialize',
+        params: { protocolVersion: '2026-07-28', capabilities: {}, clientInfo: { name: 'smoke', version: '1.0' } }
+      })
+      fallbackInstructions = init.json?.result?.instructions ?? ''
+      queueMicrotask(() => {
+        events.onEvent({ ts: Date.now(), kind: 'final', text: 'ok' }, turn)
+        events.onTurnEnd({ ok: true, response: 'ok' }, turn)
+      })
+      return { sessionId: 'sess_fb_mcp', turnScoped: true, async send() {}, async stop() {}, async close() {} }
+    }
+  }
+  const fbRunner = new TaskRunner(
+    store,
+    new Map([['fallbackmcp', fallbackMcpBackend]]),
+    () => ({ concurrency: 2, mode: 'yolo', notify: false })
+  )
+  fbRunner.attachTeam(() => [{ ...leadAgent, backend: 'fallbackmcp' }, w1Agent])
+  const fbTask = store.create({ title: 'fallback mcp', prompt: '执行任务', workdir: '', backend: 'fallbackmcp', agentId: 'ag_lead' })
+  fbRunner.enqueue(fbTask)
+  await waitForStatus(store, fbTask.id, ['done', 'failed'])
+  await fbRunner.shutdown()
+  check(
+    fallbackInstructions.includes('你是技术领队') && fallbackInstructions.includes('【运行环境：')
+    && !fallbackUserPrompt.includes('【你的身份】') && !fallbackUserPrompt.includes('【阶段接力'),
+    'fallback+mcp 后端：instructions 承载完整人设与 Framing，首条消息不重复人设且无 issueId 不注接力块'
+  )
 
   // 4b. 逃生开关 AGENTDECK_DELEGATION_TRANSPORT=prompt
   let escapeSawMcp = true

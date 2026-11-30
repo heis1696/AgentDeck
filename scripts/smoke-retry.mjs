@@ -32,19 +32,23 @@ async function waitFor(store, id, ms = 15000) {
 }
 
 /** 可编程假后端：按脚本依次决定每轮 start 的命运 */
-function makeBackend(id, script) {
+function makeBackend(id, script, { supportsResume = true } = {}) {
   let i = 0
   const resumes = []
+  const prompts = []
   return {
     id,
     label: id,
+    supportsResume,
     probe: async () => ({ ok: true, detail: '' }),
-    start: ({ events, resumeSessionId }) =>
+    start: ({ prompt, events, resumeSessionId }) =>
       new Promise((resolve, reject) => {
         resumes.push(resumeSessionId)
+        prompts.push(prompt)
         const step = script[Math.min(i++, script.length - 1)]
         setTimeout(() => {
           events.onSessionId?.(`s_${id}`)
+          if (step.emitProgress) events.onEvent({ ts: Date.now(), kind: 'text', text: step.emitProgress })
           if (step.fail) return reject(new Error(step.fail))
           events.onEvent({ ts: Date.now(), kind: 'final', text: step.ok })
           events.onTurnEnd({ response: step.ok, ok: true })
@@ -56,7 +60,8 @@ function makeBackend(id, script) {
           })
         }, 30)
       }),
-    getResumes: () => resumes
+    getResumes: () => resumes,
+    getPrompts: () => prompts
   }
 }
 
@@ -76,6 +81,7 @@ ok(f1.status === 'done', `429 后自动重试至 done（got ${f1.status}）`)
 ok(f1.attempt === 1, `attempt = 1（got ${f1.attempt}）`)
 ok(f1.result === '第二次成了', '结果来自第二轮')
 ok(flaky.getResumes()[1] === 's_flaky', '首次 429 后使用失败前持久化的 session id 续跑')
+ok(flaky.getPrompts()[1].includes('p'), '零进展即失败时第 2 轮仍保留原始任务 prompt')
 ok(store.readEvents(t1.id).some((e) => e.kind === 'status' && e.text.includes('自动重试 1/2') && e.text.includes('续会话')), '事件流留有重试记录（失败前取得 session → 续会话）')
 
 // 用例 2：401（不可重试）→ 直接 failed
@@ -111,6 +117,23 @@ ok(c4.ok && store.get(t4.id).status === 'cancelled', '退避中的自动重试�
 ok(cancellable.getResumes().length === 1, '取消后退避定时器未再次启动 provider')
 
 await Promise.all([r1.shutdown(), r2.shutdown(), r3.shutdown(), r4.shutdown()])
+
+// 用例 5：已有模型输出进展的瞬态失败在带 sessionId 续跑时只发精简续跑指令，不重复塞完整首轮 prompt
+process.env.AGENTDECK_RETRY_DELAY_MS = '0'
+const resumeProg = makeBackend('resumeprog', [
+  { emitProgress: '已读取前两份文件', fail: 'Error: 429 Too Many Requests' },
+  { ok: '从已有进度续跑完成' }
+])
+const r5 = new TaskRunner(store, new Map([[resumeProg.id, resumeProg]]), () => ({ concurrency: 1, mode: 'yolo', notify: false }))
+const t5 = store.create({ title: '有进展重试', prompt: 'ORIGINAL_LONG_TASK_PROMPT', workdir: '', backend: 'resumeprog' })
+r5.enqueue(t5)
+const f5 = await waitFor(store, t5.id)
+await r5.shutdown()
+ok(f5.status === 'done' && resumeProg.getResumes()[1] === 's_resumeprog', '有进展 429 重试正常完成并带原 sessionId 续跑')
+ok(
+  resumeProg.getPrompts()[1].includes('自动重试续跑') && !resumeProg.getPrompts()[1].includes('ORIGINAL_LONG_TASK_PROMPT'),
+  '有进展续跑回合改发精简续跑指令，不重复注入首轮长 prompt'
+)
 
 if (failed) { console.error(`\n❌ RETRY SMOKE FAILED (${failed})`); process.exit(1) }
 console.log('\n✅ RETRY SMOKE PASSED')

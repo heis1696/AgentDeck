@@ -24,7 +24,8 @@ const ok = (condition, label) => {
 }
 const verifierFixtureGoal = { workdir: root, acceptanceCriteria: [{ id: 'file', text: 'file exists: package.json', status: 'pending' }, { id: 'natural', text: 'release is excellent', status: 'pending' }] }
 const verifierEvidence = verifyAcceptance(verifierFixtureGoal, { workdir: root, gitDiff: '' })
-ok(verifierEvidence?.find((item) => item.criterionId === 'file')?.passed === true && verifierEvidence?.find((item) => item.criterionId === 'natural')?.passed === false, 'host verifier checks explicit machine rules and fails closed for natural language')
+ok(verifierEvidence?.find((item) => item.criterionId === 'file')?.passed === true && verifierEvidence?.find((item) => item.criterionId === 'natural') === undefined, 'host verifier checks explicit machine rules and leaves natural language unverified instead of force-failing')
+ok(verifyAcceptance({ workdir: root, acceptanceCriteria: [{ id: 'natural', text: 'release is excellent', status: 'pending' }] }, { workdir: root, gitDiff: '' }) === null, 'host verifier returns null when all criteria are natural language')
 
 // 根目录归属按别名折叠判定（与 git.ts 路径键同源）：判据里的绝对路径按另一套别名
 // 写法（大小写差异）指向仓库内文件时仍算界内；目录边界照旧——折叠后共享前缀但
@@ -261,6 +262,54 @@ verifierTask.result = JSON.stringify({ summary: 'model claims success', complete
 verifierController.onTaskChanged(verifierTask)
 const verifierConflict = verifierController.get(verifierGoal.id)
 ok(verifierConflict?.status !== 'completed' && verifierConflict?.acceptanceCriteria?.[0].status !== 'passed', 'deterministic verifier rejects conflicting model self-report (fail-closed)')
+
+// Natural-language goals wired with production verifyAcceptance must complete via checkpoint (no infinite blockCap loop),
+// while mixed goals keep machine-prefixed rules strictly fail-closed.
+{
+  const e2eTasks = []
+  const e2eDir = fs.mkdtempSync(path.join(outDir, 'goal-e2e-verify-'))
+  const e2eController = new GoalController(new GoalStore(path.join(outDir, 'goal-e2e-data')), {
+    createTask: (input) => {
+      const task = { id: `e2e_task_${e2eTasks.length + 1}`, ...input, status: 'queued', createdAt: Date.now(), eventCount: 0 }
+      e2eTasks.push(task)
+      return task
+    },
+    listTasks: () => e2eTasks,
+    verifyAcceptance
+  })
+  const nlGoal = e2eController.create({
+    text: 'NL goal', issueId: 'issue_e2e_nl', completionConditions: ['测试覆盖率达到 80%'],
+    stopConditions: [], maxRuns: 5, maxDurationMs: 60_000, workdir: e2eDir, startNow: false
+  })
+  const nlTask = e2eTasks.at(-1)
+  nlTask.status = 'done'
+  nlTask.runId = 'run_nl_1'
+  nlTask.startedAt = nlTask.createdAt
+  nlTask.endedAt = nlTask.createdAt + 10
+  nlTask.result = JSON.stringify({ summary: 'done', completedConditions: ['测试覆盖率达到 80%'], incompleteConditions: [], nextPlan: '', blockers: [] })
+  e2eController.onTaskChanged(nlTask)
+  ok(e2eController.get(nlGoal.id)?.status === 'completed', 'natural-language goal with verifyAcceptance completes in 1 run without looping to blockCap')
+
+  const mixedGoal = e2eController.create({
+    text: 'Mixed goal', issueId: 'issue_e2e_mixed',
+    completionConditions: ['file exists: out.txt', '文档已补充'],
+    stopConditions: [], maxRuns: 5, maxDurationMs: 60_000, workdir: e2eDir, startNow: false
+  })
+  const mixedTask = e2eTasks.at(-1)
+  mixedTask.status = 'done'
+  mixedTask.runId = 'run_mixed_1'
+  mixedTask.phaseIndex = 0
+  mixedTask.startedAt = mixedTask.createdAt
+  mixedTask.endedAt = mixedTask.createdAt + 10
+  mixedTask.result = JSON.stringify({ summary: 'claimed all', completedConditions: ['file exists: out.txt', '文档已补充'], incompleteConditions: [], nextPlan: '', blockers: [] })
+  e2eController.onTaskChanged(mixedTask)
+  ok(e2eController.get(mixedGoal.id)?.status !== 'completed' && e2eController.get(mixedGoal.id)?.acceptanceCriteria?.[0].status === 'failed', 'mixed goal fails closed while machine file rule is unmet')
+  fs.writeFileSync(path.join(e2eDir, 'out.txt'), 'ok\n')
+  mixedTask.runId = 'run_mixed_2'
+  mixedTask.phaseIndex = 1
+  e2eController.onTaskChanged(mixedTask)
+  ok(e2eController.get(mixedGoal.id)?.status === 'completed', 'mixed goal completes once machine file rule is satisfied alongside checkpoint')
+}
 
 // 持久化：同目录重开 store，快照与回滚后的规格均还在
 const reopened = new GoalStore(userData)

@@ -7,6 +7,7 @@
 // 续聊：--resume <conversationId>（与 --conversation 等价）
 // 用量：result.usage 是整段会话累计值，续聊时会重复算前轮；本轮真实用量由各 DONE step_update.usage 汇总。
 import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -33,56 +34,62 @@ function trimUtf8Bytes(text: string, maxBytes: number): string {
 }
 
 /**
- * 为单回合 agy 进程构造独立临时 overlay 目录（经 `--add-dir` 挂载，零污染用户工作区）：
+ * 为 agy 会话构造稳定、独立的 overlay 目录（经 `--add-dir` 挂载，零污染用户工作区）：
  * - `.agents/mcp_config.json`：按会话注入 AgentDeck Streamable HTTP MCP 端点与 Bearer Token，
- *   全部 AgentDeck 内部工具设 `eager: true`，免去懒加载额外读盘回合；
- * - `.agents/rules/agentdeck-host.md`：`trigger: always_on` 规则，随每轮系统规则层注入，免疫自动压缩。
+ *   只把本会话实际暴露给该角色的工具设 `eager: true`（免去额外按需加载，同时避免 solo/worker 过度暴露）；
+ * - `.agents/rules/agentdeck-host.md`：`trigger: always_on` 规则，随系统规则层注入；
+ * - 同一会话（及携带相同 taskId/resumeSessionId 的续聊/恢复）复用同一确定性目录路径，
+ *   避免 `<RULE[...agentdeck-host.md]>` 路径每轮变化破坏 Prompt Cache；仅在 session.close()/启动失败时清理。
  */
-function createAgyOverlayDir(systemPrompt?: string, mcpEndpoint?: BackendMcpEndpoint): string | undefined {
+function resolveAgyOverlayDir(stableKey?: string): string {
+  const trimmed = stableKey?.trim()
+  if (trimmed) {
+    const hash = createHash('sha256').update(trimmed, 'utf8').digest('hex').slice(0, 16)
+    return path.join(os.tmpdir(), `agentdeck-agy-ctx-${hash}`)
+  }
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-agy-ctx-'))
+}
+
+function syncAgyOverlayDir(dir: string, systemPrompt?: string, mcpEndpoint?: BackendMcpEndpoint): void {
   const hasPrompt = !!systemPrompt?.trim()
-  if (!hasPrompt && !mcpEndpoint) return undefined
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-agy-ctx-'))
-  try {
-    const agentsDir = path.join(dir, '.agents')
-    fs.mkdirSync(agentsDir, { recursive: true })
-    if (mcpEndpoint) {
-      const eagerTools: Record<string, { eager: true }> = {}
-      for (const toolName of Object.values(AGENTDECK_MCP_TOOLS)) {
-        eagerTools[toolName] = { eager: true }
-      }
-      fs.writeFileSync(
-        path.join(agentsDir, 'mcp_config.json'),
-        JSON.stringify({
-          mcpServers: {
-            [mcpEndpoint.serverName]: {
-              serverUrl: mcpEndpoint.url,
-              headers: { Authorization: `Bearer ${mcpEndpoint.token}` },
-              tools: eagerTools
-            }
+  const agentsDir = path.join(dir, '.agents')
+  fs.mkdirSync(agentsDir, { recursive: true })
+  if (mcpEndpoint) {
+    const eagerTools: Record<string, { eager: true }> = {}
+    const exposedTools = mcpEndpoint.toolNames?.length
+      ? mcpEndpoint.toolNames
+      : Object.values(AGENTDECK_MCP_TOOLS)
+    for (const toolName of exposedTools) {
+      eagerTools[toolName] = { eager: true }
+    }
+    fs.writeFileSync(
+      path.join(agentsDir, 'mcp_config.json'),
+      JSON.stringify({
+        mcpServers: {
+          [mcpEndpoint.serverName]: {
+            serverUrl: mcpEndpoint.url,
+            headers: { Authorization: `Bearer ${mcpEndpoint.token}` },
+            tools: eagerTools
           }
-        }, null, 2),
-        'utf8'
-      )
-    }
-    if (hasPrompt) {
-      const rulesDir = path.join(agentsDir, 'rules')
-      fs.mkdirSync(rulesDir, { recursive: true })
-      const body = trimUtf8Bytes(systemPrompt!.trim(), AGY_RULE_BODY_MAX_BYTES)
-      const content = [
-        '---',
-        'trigger: always_on',
-        'description: "AgentDeck host platform framing, role boundaries, and collaboration contract"',
-        '---',
-        '',
-        body,
-        ''
-      ].join('\n')
-      fs.writeFileSync(path.join(rulesDir, 'agentdeck-host.md'), content, 'utf8')
-    }
-    return dir
-  } catch (err) {
-    try { fs.rmSync(dir, { recursive: true, force: true }) } catch {}
-    throw err
+        }
+      }, null, 2),
+      'utf8'
+    )
+  }
+  if (hasPrompt) {
+    const rulesDir = path.join(agentsDir, 'rules')
+    fs.mkdirSync(rulesDir, { recursive: true })
+    const body = trimUtf8Bytes(systemPrompt!.trim(), AGY_RULE_BODY_MAX_BYTES)
+    const content = [
+      '---',
+      'trigger: always_on',
+      'description: "AgentDeck host platform framing, role boundaries, and collaboration contract"',
+      '---',
+      '',
+      body,
+      ''
+    ].join('\n')
+    fs.writeFileSync(path.join(rulesDir, 'agentdeck-host.md'), content, 'utf8')
   }
 }
 
@@ -182,23 +189,18 @@ export function createAgyBackend(): AgentBackend {
     /** 本会话当前进程句柄落点：stop/close 只杀自己会话的进程，多任务并发不再串杀/漏杀 */
     onSpawn?: (runner: Pick<CliJsonlRunner, 'kill'>) => void,
     systemPrompt?: string,
-    mcpEndpoint?: BackendMcpEndpoint
+    mcpEndpoint?: BackendMcpEndpoint,
+    overlayDir?: string
   ): Promise<{ sessionId: string } & BackendTurnResult> => {
     const emit = (e: Omit<TaskEvent, 'seq' | 'ts'>) => events.onEvent({ ...e, ts: Date.now() })
     const resolved = resolveAgy()
     if (!resolved) return Promise.reject(new Error('PATH 或默认安装路径上找不到 agy'))
-    let overlayDir: string | undefined
-    const cleanupOverlay = () => {
-      if (!overlayDir) return
-      const target = overlayDir
-      overlayDir = undefined
-      try { fs.rmSync(target, { recursive: true, force: true }) } catch {}
-    }
-    try {
-      overlayDir = createAgyOverlayDir(systemPrompt, mcpEndpoint)
-    } catch (err) {
-      cleanupOverlay()
-      return Promise.reject(err instanceof Error ? err : new Error(String(err)))
+    if (overlayDir) {
+      try {
+        syncAgyOverlayDir(overlayDir, systemPrompt, mcpEndpoint)
+      } catch (err) {
+        return Promise.reject(err instanceof Error ? err : new Error(String(err)))
+      }
     }
     const trimmedModel = model?.trim() || ''
     const effort = thinking && (!trimmedModel || !hasExplicitEffort(trimmedModel)) ? EFFORT_LEVEL[thinking] : undefined
@@ -373,7 +375,6 @@ export function createAgyBackend(): AgentBackend {
     events.onLaunch?.({ stop: () => runner.kill() })
 
     void runner.exited.then((exitInfo) => {
-      cleanupOverlay()
       if (!settled) {
         const streamedSteps = [...agentStepTexts.values()].map((s) => s.trim()).filter(Boolean)
         const fallbackText = streamedSteps.length ? streamedSteps[streamedSteps.length - 1] : ''
@@ -413,14 +414,32 @@ export function createAgyBackend(): AgentBackend {
         })
       })
     },
-    async start({ prompt, workdir, events: rawEvents, resumeSessionId, model, thinking, systemPrompt, mcpEndpoint, turn }) {
+    async start({ prompt, workdir, events: rawEvents, resumeSessionId, model, thinking, systemPrompt, mcpEndpoint, taskId, turn }) {
       const dir = workdir || process.cwd()
+      const hasOverlay = !!systemPrompt?.trim() || !!mcpEndpoint
+      let overlayDir = hasOverlay ? resolveAgyOverlayDir(taskId || resumeSessionId) : undefined
+      const cleanupOverlay = () => {
+        if (!overlayDir) return
+        const target = overlayDir
+        overlayDir = undefined
+        try { fs.rmSync(target, { recursive: true, force: true }) } catch {}
+      }
       let own: Pick<CliJsonlRunner, 'kill'> | null = null
-      // 一次性 CLI：每个回合一个进程；回合身份随进程绑定，被杀旧进程的迟到回调带旧身份。
+      // 一次性 CLI：每个回合一个进程；回合身份随进程绑定，被杀旧进程的迟到回调带旧身份；
+      // 但同一个会话（含 --resume 续聊）复用同一个 overlayDir，保证系统规则路径稳定、不打断 Prompt Cache。
       const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, turnThinking?: ThinkingLevel) =>
-        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, turnThinking ?? thinking, (r) => { own = r }, systemPrompt, mcpEndpoint)
-      const r = await runTurn(prompt, resumeSessionId, turn)
-      if (!r.ok && r.error) throw new Error(r.error)
+        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, turnThinking ?? thinking, (r) => { own = r }, systemPrompt, mcpEndpoint, overlayDir)
+      let r: { sessionId: string } & BackendTurnResult
+      try {
+        r = await runTurn(prompt, resumeSessionId, turn)
+      } catch (err) {
+        cleanupOverlay()
+        throw err
+      }
+      if (!r.ok && r.error) {
+        cleanupOverlay()
+        throw new Error(r.error)
+      }
       const sid = r.sessionId
       const session: BackendSession = {
         sessionId: sid,
@@ -433,8 +452,12 @@ export function createAgyBackend(): AgentBackend {
           await Promise.resolve(own?.kill())
         },
         async close() {
-          const result = await own?.kill()
-          if (result && !result.ok) throw new Error(result.error || 'Antigravity process cleanup failed')
+          try {
+            const result = await own?.kill()
+            if (result && !result.ok) throw new Error(result.error || 'Antigravity process cleanup failed')
+          } finally {
+            cleanupOverlay()
+          }
         }
       }
       return session

@@ -940,6 +940,11 @@ export class TaskRunner {
       getInstructions: () => {
         const live = getLiveContext()
         if (!live) return ''
+        // systemPromptMode='native' 后端已通过原生系统提示拿到完整 Host Framing 与人设，
+        // MCP initialize.instructions 只留一句索引指针，避免双份注入浪费首轮输入 token。
+        if (live.host.sysMode === 'native') {
+          return 'AgentDeck MCP 协作工具通道：完整平台角色、人设与工作区契约已通过原生系统提示注入；上下文压缩后可调用 agentdeck_context 取回实时权威状态。'
+        }
         return buildHostFraming({
           agent: live.host.me,
           team: live.host.team,
@@ -968,6 +973,7 @@ export class TaskRunner {
             spawnsSuspended: true,
             canConsult: false,
             canInvestigate: false,
+            hasInvestigateTool: false,
             canHandoff: false
           }
         }
@@ -1001,6 +1007,7 @@ export class TaskRunner {
           spawnsSuspended: this.delegateLedger.isSpawnsSuspended(taskId),
           canConsult: !!this.onConsult && !host.office && host.peers.length > 0,
           canInvestigate: !!this.onInvestigate && investigateAllowed && host.subs.length > 0,
+          hasInvestigateTool: !!this.onInvestigate && host.subs.length > 0,
           canHandoff: host.canHandoff
         }
       },
@@ -1546,6 +1553,7 @@ export class TaskRunner {
             connection: this.resolveConnection(task.agentId),
             ...(systemPrompt ? { systemPrompt } : {}),
             ...(mcpEndpoint ? { mcpEndpoint } : {}),
+            taskId,
             resumeSessionId,
             turn: turn.stamp,
             events: channel
@@ -1772,10 +1780,8 @@ export class TaskRunner {
     const { me, team, office, isLeader } = hostCtx
     const nativeSystemPrompt = this.buildNativeSystemPrompt(task, backend)
     let prompt: string
-    if (hostCtx.sysMode === 'native') {
+    if (hostCtx.sysMode === 'native' || hostCtx.transport === 'mcp') {
       prompt = `【任务】\n${task.prompt}`
-    } else if (hostCtx.transport === 'mcp') {
-      prompt = buildAgentPrompt(me, task.prompt, team)
     } else {
       const fallbackFraming = buildHostFraming({
         agent: me,
@@ -1796,8 +1802,8 @@ export class TaskRunner {
       const block = hostCtx.transport === 'mcp' ? buildMcpDelegationBlock(me, team) : buildDelegationBlock(me, team)
       if (block) prompt = `${prompt}\n\n${block}`
     }
-    // 阶段接力协议（非委派子任务：worker 的生命周期归委派循环管）
-    if (!isWorker && !office) {
+    // 阶段接力协议（仅支持接力的任务注入，即非子单、非办公室且关联了 Issue）
+    if (hostCtx.canHandoff) {
       prompt = `${prompt}\n\n${hostCtx.transport === 'mcp' ? MCP_CONTINUE_BLOCK : CONTINUE_BLOCK}`
     }
     if (!isWorker && task.continuesFrom) {
@@ -1888,9 +1894,17 @@ export class TaskRunner {
         const mcpEndpoint = hostCtx.transport === 'mcp'
           ? await this.prepareMcpEndpoint(taskId, claim, backend, 'new')
           : undefined
+        // 带 sessionId 的自动重试：仅当上一轮已有真实模型输出/工具进展时才改发精简续跑指令，
+        // 若零进展即失败（如首调即 429）仍发完整 prompt 确保任务指令不丢失。
+        const isResumingRetry = !!task.sessionId && (task.attempt ?? 0) >= 1 && backend.supportsResume
+        const hasPriorProgress = isResumingRetry
+          && this.store.readEvents(taskId).some((e) => e.kind === 'text' || e.kind === 'tool' || e.kind === 'final')
+        const launchPrompt = hasPriorProgress
+          ? '【系统·自动重试续跑】上一回合因瞬态错误中断，请基于当前会话已有进度继续完成原任务，不要从头重复已完成步骤。'
+          : prompt
         const session = await this.executor.start(
           () => backend.start({
-            prompt,
+            prompt: launchPrompt,
             workdir: task.workdir,
             mode: this.opts().mode,
             model: me?.model,
@@ -1898,6 +1912,7 @@ export class TaskRunner {
             connection: this.resolveConnection(task.agentId),
             ...(nativeSystemPrompt ? { systemPrompt: nativeSystemPrompt } : {}),
             ...(mcpEndpoint ? { mcpEndpoint } : {}),
+            taskId,
             // 自动重试第 1 次带会话续跑（maybeAutoRetry 故意保留 sessionId）：从失败处接着干，
             // 不再整任务从头重来；手动"重新运行"会清 sessionId，恒新会话不受影响
             resumeSessionId: task.sessionId || undefined,
@@ -2366,6 +2381,7 @@ export class TaskRunner {
               connection: this.resolveConnection(task.agentId),
               ...(resumeSystemPrompt ? { systemPrompt: resumeSystemPrompt } : {}),
               ...(resumeMcpEndpoint ? { mcpEndpoint: resumeMcpEndpoint } : {}),
+              taskId,
               resumeSessionId: task.sessionId,
               turn: turnRecord.stamp,
               events: channel

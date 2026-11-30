@@ -4,6 +4,19 @@
 
 ## [Unreleased]
 
+### 修复
+
+- **MCP 委派提示词去重（native 人设下双份注入浪费首轮 token）**：`systemPromptMode='native'` 后端已通过原生系统提示拿到完整 Host Framing 与人设，MCP `initialize.instructions` 只留一句索引指针（压缩后可调 `agentdeck_context` 取回实时状态）；`mcp` transport 会话同样收窄注入面。
+- **会议发言送达去重**：续轮上下文序列化按 `deliveredTurnIds` 过滤——重试/续跑时已送达的发言不再整段重发污染上下文（`meeting-context.assembleMeetingContext` 新增过滤入口，delivery 记录补 providerSessionId；`smoke-meeting-public` 新增 +104 行覆盖）。
+- **agy overlay 目录确定性（Prompt Cache 命中）**：overlay 路径由 taskId/resumeSessionId 派生 sha256 确定性生成（同会话及续聊/恢复复用同一路径），`<RULE[...]>` 注入路径不再每轮变化打断缓存；eager 工具按角色实际暴露面收敛（solo/worker 不过度暴露）；仅 session.close()/启动失败时清理。
+- **自动重试精简续跑**：带 sessionId 的自动重试仅在上一轮有真实模型输出/工具进展时改发精简续跑指令；零进展失败（如首调即 429）仍发完整 prompt，任务指令不丢失。
+- **阶段接力协议注入收窄**：按 `canHandoff` 判定（非子单、非办公室且关联 Issue）才注入接力协议，其余任务不再白拿协议文本。
+- **deriveTitle 后不再默认 titleAuto**：本地已生成简短标题，关掉默认的整条长会话 `--resume` 改标题（打断 Prompt Cache 的额外一回合）。
+
+### 变更
+
+- **验收证据归属判定重构**（`acceptance-verifier.ts`）：路径键界内判定抽取复用与 win32 别名折叠同一套实现，目标/根判定简化。
+
 ### 新增
 
 - **订阅与 OAuth 凭证监控（CLIProxyAPI 同源契约，零外部 npm 依赖）**：`src/main/subscriptions.ts` + `subscriptions:*` IPC + 用量页 `SubscriptionPanel`——本地 CLI/CLIProxyAPI 凭证只读发现（`~/.claude/.credentials.json`、`~/.codex/auth.json`、`~/.cli-proxy-api/*.json`）；OAuth PKCE 登录（Claude 授权码流 / Codex localhost:1455 回调 + 手动回退）与 token 刷新；实时配额解析拉取（Claude / Codex / Antigravity / Kimi）+ API 预设延迟/模型/余额探测；token 按可选 safeStorage 加密落盘，对外投影严格脱敏（`SubscriptionAccountView` 不含凭证原文）。用量页仪表盘同步接入订阅面板与配额视图（usage.css 扩展、tokens 语义令牌复用）。`smoke:usage-subscriptions` 已入 `smoke:all`。

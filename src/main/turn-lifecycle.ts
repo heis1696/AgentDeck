@@ -33,7 +33,7 @@ export interface EventGateAcceptOptions {
   sessionOwner?: string
 }
 
-const TITLE_SAFE_EVENTS = new Set(['error'])
+const TITLE_SAFE_EVENTS = new Set(['error', 'usage'])
 
 function awaitCleanup(action: () => Promise<unknown> | void, timeoutMs = 2_000): Promise<void> {
   return new Promise((resolve) => {

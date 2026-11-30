@@ -422,6 +422,7 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
       })()
       const runTurn = async (content: string, stamp?: BackendTurnStamp) => {
         if (closed) throw new Error('OpenCode session is closed')
+        if (active && !active.ended) finish(false, 'OpenCode turn superseded')
         // 新回合先立新通道：旧通道连同身份作废，旧回合的迟到事件带不回新回合
         setTurn(stamp)
         const result = new Promise<{ ok: boolean; response: string; error?: string; tokenCount?: number; durationMs?: number }>((resolve) => { active = { startedAt: Date.now(), text: new Map(), reasoning: new Map(), resolve, ended: false } })
@@ -444,6 +445,7 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
       }
       const session: BackendSession = {
         sessionId,
+        turnScoped: true,
         async send(content, stamp) { const result = await runTurn(content, stamp); if (!result.ok) throw new Error(result.error || 'OpenCode server turn failed') },
         async stop() { try { await client.interrupt(sessionId, directory) } finally { finish(false, 'OpenCode session interrupted') } },
         detach: disconnect,

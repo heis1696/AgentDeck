@@ -62,7 +62,7 @@ const session = await backend.start({
     onTurnEnd: (result) => { ended = result }
   }
 })
-if (session.sessionId !== 'ses-smoke' || !ended?.ok || ended.response !== 'server-ok') throw new Error('server turn did not complete')
+if (session.sessionId !== 'ses-smoke' || session.turnScoped !== true || !ended?.ok || ended.response !== 'server-ok') throw new Error('server turn did not complete')
 if (!events.some((event) => event.type === 'reasoning.delta' && event.durability === 'live')) throw new Error('reasoning event mapping failed')
 if (!events.some((event) => event.kind === 'usage' && event.data?.totalTokens === 9 && event.data?.costUsd === 0.25)) throw new Error('usage event mapping failed')
 if (!events.some((event) => event.type === 'session.compacted')) throw new Error('compaction event mapping failed')

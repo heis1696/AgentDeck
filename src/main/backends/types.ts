@@ -77,6 +77,8 @@ export interface BackendMcpEndpoint {
   serverName: 'agentdeck'
   url: string
   token: string
+  /** 本会话实际暴露给模型的 MCP 工具名清单（供支持 tool eager 配置的后端精确按需标注，避免 solo/worker 过度挂载） */
+  toolNames?: string[]
 }
 
 export interface BackendTurnOptions {
@@ -124,6 +126,8 @@ export interface AgentBackend {
     systemPrompt?: string
     /** 按会话隔离注入的 AgentDeck MCP 端点：仅 delegationTransport='mcp' 的后端挂入本会话 */
     mcpEndpoint?: BackendMcpEndpoint
+    /** 宿主任务标识：供 CLI overlay 等需要跨回合/跨恢复保持确定性目录路径的后端生成稳定前缀 */
+    taskId?: string
     resumeSessionId?: string
     /** 首回合身份：适配器必须把它回传给该回合产生的每个回调 */
     turn?: BackendTurnStamp
