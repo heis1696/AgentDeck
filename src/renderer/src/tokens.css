@@ -15,123 +15,163 @@
      这里取值，polish/*.css 不再写字面量。
    ============================================================ */
 
-/* ---- 暗色模式（默认）---- */
+/* ---- 暗色模式（默认：Aurora Midnight 极光夜舱）---- */
 :root {
-  /* 原生控件与滚动条跟随主题（否则浅色下 select 弹层/滚动条仍是深色的）*/
+  /* 原生控件与滚动条跟随主题 */
   color-scheme: dark;
-  --canvas-grid: rgba(153, 172, 180, 0.042);
-  --canvas-route: rgba(61, 191, 174, 0.065);
-  --canvas-glow: rgba(61, 191, 174, 0.055);
 
-  /* 表面四层：壳 → 画布 → 表面 → 浮起（中性灰，无色偏） */
-  --app-shell: #0b0c0e;           /* 最外框，包裹整个应用 */
-  --bg: #101113;                  /* 页面画布（内容生活的地方）*/
-  --bg-raised: #17181b;           /* 表面（卡片/输入框/侧栏）*/
-  --bg-hover: #1f2023;            /* 表面悬停 */
-  --bg-inset: #0d0e10;            /* 凹陷输入（文本框内部）*/
-  --bg-input-focus: color-mix(in srgb, var(--bg-inset) 86%, var(--accent) 14%); /* 输入聚焦背景：凹陷底上极轻的品牌色 */
-  --bg-selected: #26292d;         /* 选中态背景 */
-  --bg-overlay: #1b1c20;          /* 浮层表面（菜单/下拉，比表面再亮一档）*/
+  /* 多光源极光画布 + 24px 精密制图微点 */
+  --canvas-aurora-a: rgba(108, 124, 255, 0.16);
+  --canvas-aurora-b: rgba(45, 212, 191, 0.095);
+  --canvas-aurora-c: rgba(167, 139, 250, 0.075);
+  --canvas-dot: rgba(148, 168, 232, 0.11);
+  --sidebar-glow: rgba(108, 124, 255, 0.18);
+  --header-bg: linear-gradient(180deg, rgba(22, 27, 44, 0.94) 0%, rgba(15, 19, 31, 0.92) 100%);
+  --surface-glass: rgba(15, 19, 31, 0.92);
+  --lane-bg: linear-gradient(180deg, rgba(15, 19, 32, 0.72) 0%, rgba(11, 14, 24, 0.56) 100%);
+  --nav-active-bg: linear-gradient(90deg, rgba(128, 152, 255, 0.2) 0%, rgba(167, 139, 250, 0.09) 100%);
+  --nav-active-border: rgba(128, 152, 255, 0.28);
+  --nav-pill-glow: 0 0 10px rgba(128, 152, 255, 0.65);
 
-  /* 边框 */
-  --border: #27292d;              /* 默认边框 */
-  --border-strong: #35383d;       /* 强调边框（浮层/对话框）*/
-  --border-subtle: color-mix(in srgb, var(--border) 62%, transparent); /* 内部分隔线 */
-  --border-focus: color-mix(in srgb, var(--accent) 55%, var(--border)); /* 聚焦边框（输入框 focus 三态之一）*/
+  /* 深邃午夜靛灰四层表面 */
+  --app-shell: #080a11;
+  --bg: #0d1019;
+  --bg-raised: #141927;
+  --bg-hover: #1c2235;
+  --bg-inset: #090c14;
+  --bg-input-focus: color-mix(in srgb, var(--bg-inset) 84%, var(--accent) 16%);
+  --bg-selected: #212840;
+  --bg-overlay: #181e30;
+
+  /* 冷静通透的极光微框线 */
+  --border: rgba(148, 168, 232, 0.14);
+  --border-strong: rgba(168, 188, 255, 0.25);
+  --border-subtle: rgba(148, 168, 232, 0.08);
+  --border-focus: color-mix(in srgb, var(--accent) 68%, var(--border));
 
   /* 文字 */
-  --text: #e9eaec;                /* 主文字 */
-  --text-dim: #9ba0a8;            /* 次要文字 */
-  --text-faint: #90969e;          /* 辅助文字，在常规表面上保持可读对比度 */
+  --text: #f2f4fa;
+  --text-dim: #a0a9bd;
+  --text-faint: #828ca3;
 
-  /* 品牌色：唯一的电弧光（克制的青绿） */
-  --accent: #3dbfae;                            /* 主强调色（链接/按钮/焦点/激活）*/
-  --accent-ink: #062522;                        /* accent 之上的墨色文字（暗主题用深墨）*/
-  --accent-soft: rgba(61, 191, 174, 0.13);      /* 柔和背景 */
-  --accent-glow: rgba(61, 191, 174, 0.24);      /* 光晕效果 */
-  --accent-hover: color-mix(in srgb, var(--accent) 88%, #ffffff); /* 悬停提亮（不靠 filter）*/
-  --accent-active: color-mix(in srgb, var(--accent) 88%, #000000); /* 按下压暗 */
+  /* 品牌色与棱镜强调 */
+  --accent: #8098ff;
+  --accent-ink: #070b1d;
+  --accent-soft: rgba(128, 152, 255, 0.16);
+  --accent-glow: rgba(128, 152, 255, 0.3);
+  --accent-hover: #96aaff;
+  --accent-active: #627df6;
+  --accent-gradient-text: linear-gradient(120deg, #93a8ff 0%, #5eead4 100%);
+  --accent-line-gradient: linear-gradient(90deg, #7c8cff 0%, #2dd4bf 100%);
 
-  /* 状态色：运行态光环的核心。-fg 为配对前景（状态淡底上的文字色）：
-     暗色提亮一档、浅色压深一档，双双过对比 */
-  --status-running: #3dbfae;      /* 运行中=青绿电弧（唯一发光态）*/
-  --status-running-bg: rgba(61, 191, 174, 0.13);
-  --status-running-glow: rgba(61, 191, 174, 0.28);
-  --status-running-fg: color-mix(in srgb, var(--status-running) 72%, #ffffff);
+  /* 主 CTA 极光蓝紫棱镜渐变 */
+  --cta-bg: linear-gradient(135deg, #6b7cff 0%, #5865f2 52%, #7c5cff 100%);
+  --cta-hover: linear-gradient(135deg, #7989ff 0%, #6673f8 52%, #8b6cff 100%);
+  --cta-active: linear-gradient(135deg, #5a6cf0 0%, #4856e0 52%, #6c4df0 100%);
+  --cta-ink: #ffffff;
+  --cta-border: rgba(255, 255, 255, 0.2);
+  --cta-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 3px 14px rgba(99, 102, 241, 0.36);
 
-  --status-queued: #d9a24a;       /* 排队=琥珀 */
-  --status-queued-bg: rgba(217, 162, 74, 0.13);
-  --status-queued-glow: rgba(217, 162, 74, 0.24);
-  --status-queued-fg: color-mix(in srgb, var(--status-queued) 72%, #ffffff);
+  /* 状态色 */
+  --status-running: #2dd4bf;
+  --status-running-bg: rgba(45, 212, 191, 0.14);
+  --status-running-glow: rgba(45, 212, 191, 0.28);
+  --status-running-fg: #5eead4;
 
-  --status-done: #4cba78;         /* 成功=翠绿（不发光）*/
-  --status-done-bg: rgba(76, 186, 120, 0.13);
-  --status-done-fg: color-mix(in srgb, var(--status-done) 72%, #ffffff);
+  --status-queued: #f59e0b;
+  --status-queued-bg: rgba(245, 158, 11, 0.14);
+  --status-queued-glow: rgba(245, 158, 11, 0.24);
+  --status-queued-fg: #fcd34d;
 
-  --status-failed: #e5655c;       /* 失败=红（不发光）*/
-  --status-failed-bg: rgba(229, 101, 92, 0.13);
-  --status-failed-fg: color-mix(in srgb, var(--status-failed) 72%, #ffffff);
+  --status-done: #34d399;
+  --status-done-bg: rgba(52, 211, 153, 0.13);
+  --status-done-fg: #6ee7b7;
 
-  --status-cancelled: #7d838b;    /* 已取消=灰（不发光）*/
-  --status-cancelled-bg: rgba(125, 131, 139, 0.13);
-  --status-cancelled-fg: color-mix(in srgb, var(--status-cancelled) 72%, #ffffff);
+  --status-failed: #f87171;
+  --status-failed-bg: rgba(248, 113, 113, 0.15);
+  --status-failed-fg: #fca5a5;
 
-  /* 功能色（向后兼容既有 --ok/--warn/--err）*/
-  --ok: #4cba78;
-  --warn: #d9a24a;
-  --err: #e5655c;
+  --status-cancelled: #8b93a5;
+  --status-cancelled-bg: rgba(139, 147, 165, 0.13);
+  --status-cancelled-fg: #b4bccb;
 
-  /* 类型语义色（非状态：阶段接力紫 / 会议蓝，看板与协议卡共用）*/
+  /* 功能色 */
+  --ok: var(--status-done);
+  --warn: var(--status-queued);
+  --err: var(--status-failed);
+
+  /* 类型语义色 */
   --violet: #a78bfa;
-  --violet-soft: rgba(167, 139, 250, 0.13);
-  --violet-line: rgba(167, 139, 250, 0.4);
-  --violet-ink: #1b1430;
-  --type-meeting: #6a9fea;
+  --violet-soft: rgba(167, 139, 250, 0.15);
+  --violet-line: rgba(167, 139, 250, 0.36);
+  --violet-ink: #170f2b;
+  --type-meeting: #38bdf8;
 
-  /* 阴影：双阴影系统（menu 轻 / pop 重）+ 面板中阴影 */
-  --menu-shadow: 0 18px 44px rgba(0, 0, 0, 0.42), 0 3px 12px rgba(0, 0, 0, 0.25);
-  --shadow-pop: 0 28px 64px rgba(0, 0, 0, 0.5), 0 6px 18px rgba(0, 0, 0, 0.28);
-  --shadow-panel: 0 12px 30px rgba(0, 0, 0, 0.24), 0 2px 8px rgba(0, 0, 0, 0.16);
+  /* 玻璃斜面卡片、奖章焦点与阴影体系 */
+  --card-bg: linear-gradient(180deg, rgba(25, 31, 49, 0.96) 0%, rgba(18, 22, 36, 0.96) 100%);
+  --hero-card-bg: radial-gradient(ellipse 60% 100% at 8% 0%, rgba(128, 152, 255, 0.14), transparent 65%), linear-gradient(180deg, rgba(26, 32, 50, 0.98) 0%, rgba(18, 22, 36, 0.98) 100%);
+  --leader-card-bg: radial-gradient(ellipse 65% 90% at 0% 0%, rgba(128, 152, 255, 0.16), transparent 68%), linear-gradient(180deg, rgba(25, 31, 49, 0.96) 0%, rgba(18, 22, 36, 0.96) 100%);
+  --card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.085), 0 4px 16px rgba(2, 5, 16, 0.36);
+  --card-shadow-hover: inset 0 1px 0 rgba(255, 255, 255, 0.13), 0 8px 24px rgba(2, 5, 16, 0.46), 0 0 0 1px rgba(128, 152, 255, 0.24);
+  --btn-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 1px 3px rgba(2, 5, 16, 0.28);
+  --seg-active-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 2px 6px rgba(2, 5, 16, 0.36);
+  --menu-shadow: 0 20px 48px rgba(0, 0, 0, 0.56), 0 4px 12px rgba(0, 0, 0, 0.34);
+  --shadow-pop: 0 28px 68px rgba(0, 0, 0, 0.62), 0 6px 18px rgba(0, 0, 0, 0.38);
+  --shadow-panel: 0 14px 34px rgba(0, 0, 0, 0.46), 0 3px 10px rgba(0, 0, 0, 0.28);
 
-  /* 气泡顶缘高光（暗色极淡）*/
-  --bubble-inset: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  /* 宝石徽章焦点与多色奖章 */
+  --medallion-bg: linear-gradient(135deg, rgba(128, 152, 255, 0.22) 0%, rgba(45, 212, 191, 0.14) 100%);
+  --medallion-border: rgba(128, 152, 255, 0.3);
+  --medallion-glow: 0 4px 16px rgba(99, 102, 241, 0.22);
+  --tint-indigo-bg: rgba(128, 152, 255, 0.18);
+  --tint-indigo-fg: #9bb0ff;
+  --tint-amber-bg: rgba(245, 158, 11, 0.18);
+  --tint-amber-fg: #fcd34d;
+  --tint-teal-bg: rgba(45, 212, 191, 0.18);
+  --tint-teal-fg: #5eead4;
+  --tint-violet-bg: rgba(167, 139, 250, 0.18);
+  --tint-violet-fg: #c4b5fd;
+
+  /* 气泡顶缘高光 */
+  --bubble-inset: inset 0 1px 0 rgba(255, 255, 255, 0.06);
 
   /* 聊天气泡、工作过程、代码块与追问栏语义令牌 */
-  --radius-bubble: 12px;
+  --radius-bubble: 14px;
   --radius-bubble-tail: 4px;
-  --bubble-user-bg: color-mix(in srgb, var(--bg-raised) 82%, var(--accent) 18%);
-  --bubble-user-border: color-mix(in srgb, var(--accent) 32%, var(--border));
-  --bubble-agent-bg: var(--bg-raised);
-  --bubble-agent-border: var(--border);
-  --bubble-agent-final-border: color-mix(in srgb, var(--accent) 30%, var(--border));
+  --bubble-user-bg: linear-gradient(135deg, rgba(99, 118, 255, 0.28) 0%, rgba(139, 92, 246, 0.2) 100%);
+  --bubble-user-border: rgba(138, 158, 255, 0.38);
+  --bubble-agent-bg: linear-gradient(180deg, rgba(24, 30, 48, 0.95) 0%, rgba(18, 22, 36, 0.95) 100%);
+  --bubble-agent-border: rgba(148, 168, 232, 0.14);
+  --bubble-agent-final-bg: radial-gradient(ellipse 65% 80% at 0% 0%, rgba(128, 152, 255, 0.12), transparent 65%), linear-gradient(180deg, rgba(26, 32, 52, 0.97) 0%, rgba(19, 24, 39, 0.97) 100%);
+  --bubble-agent-final-border: rgba(128, 152, 255, 0.34);
   --composer-bg: var(--bg-raised);
   --composer-border: var(--border-strong);
-  --composer-bar-bg: color-mix(in srgb, var(--bg-inset) 65%, transparent);
-  --worklog-bg: color-mix(in srgb, var(--bg-inset) 80%, var(--bg-raised));
-  --worklog-head-bg: color-mix(in srgb, var(--bg-raised) 55%, var(--bg-inset));
-  --code-bg: #0b0c0e;
-  --code-bar-bg: #131519;
+  --composer-bar-bg: rgba(10, 13, 22, 0.78);
+  --worklog-bg: #0f1320;
+  --worklog-head-bg: #161c2e;
+  --code-bg: #090c15;
+  --code-bar-bg: #121728;
   --avatar-ink: #ffffff;
-  --pet-drop-shadow: drop-shadow(0 4px 6px rgba(0, 0, 0, 0.28));
-  --backend-hue-1: #d97757;
-  --backend-hue-2: #60a5fa;
-  --backend-hue-3: #3dbfae;
+  --pet-drop-shadow: drop-shadow(0 4px 6px rgba(0, 0, 0, 0.36));
+  --backend-hue-1: #7894ff;
+  --backend-hue-2: #2dd4bf;
+  --backend-hue-3: #f59e0b;
   --backend-hue-4: #a78bfa;
-  --backend-hue-5: #f4b740;
-  --backend-hue-6: #94a3b8;
-  --backend-hue-7: #64748b;
+  --backend-hue-5: #fb7185;
+  --backend-hue-6: #38bdf8;
+  --backend-hue-7: #94a3b8;
 
-  /* 浮层遮罩：深浅主题各一套，浅色下不再压 72% 纯黑 */
-  --scrim: rgba(3, 6, 9, 0.72);
-  --scrim-blur: 8px;
+  /* 浮层遮罩 */
+  --scrim: rgba(4, 6, 14, 0.72);
+  --scrim-blur: 10px;
 
-  /* 圆角：控件 6px，卡片/对话框最多 8px；胶囊仅用于状态芯片 */
-  --radius-xs: 4px;     /* 徽标、kbd、内联代码等最小构件 */
-  --radius-sm: 6px;     /* 小按钮、菜单项、徽标 */
-  --radius-md: 8px;     /* 输入框、卡片、对话框 */
-  --radius-lg: 8px;     /* 浮层面板（统一收敛到 8px）*/
-  --radius-pill: 999px; /* 胶囊状态芯片 */
-  --radius: 8px;        /* 向后兼容 */
+  /* 圆角 */
+  --radius-xs: 5px;
+  --radius-sm: 7px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --radius-pill: 999px;
+  --radius: 10px;
 
   /* 间距（4px 基准网格：4/8/12/16/20/24/32）*/
   --space-1: 4px;
@@ -268,118 +308,154 @@
   --tok-attr: #d19a66;  /* HTML 属性：橙 */
 }
 
-/* ---- 浅色模式（完整令牌重映射，无组件级补丁）---- */
+/* ---- 浅色模式（Luminous Mist Porcelain 晨光釉瓷）---- */
 html.light {
-  --canvas-grid: rgba(75, 95, 105, 0.036);
-  --canvas-route: rgba(13, 125, 112, 0.05);
-  --canvas-glow: rgba(13, 125, 112, 0.045);
   color-scheme: light;
 
-  --app-shell: #ecedee;
-  --bg: #f7f7f8;
+  --canvas-aurora-a: rgba(79, 99, 246, 0.095);
+  --canvas-aurora-b: rgba(14, 165, 233, 0.075);
+  --canvas-aurora-c: rgba(139, 92, 246, 0.055);
+  --canvas-dot: rgba(68, 92, 224, 0.085);
+  --sidebar-glow: rgba(79, 99, 246, 0.11);
+  --header-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.96) 0%, rgba(248, 250, 255, 0.94) 100%);
+  --surface-glass: rgba(248, 250, 255, 0.92);
+  --lane-bg: linear-gradient(180deg, rgba(232, 238, 249, 0.72) 0%, rgba(238, 242, 250, 0.52) 100%);
+  --nav-active-bg: linear-gradient(90deg, rgba(67, 85, 232, 0.13) 0%, rgba(124, 58, 237, 0.06) 100%);
+  --nav-active-border: rgba(67, 85, 232, 0.22);
+  --nav-pill-glow: 0 0 8px rgba(67, 85, 232, 0.45);
+
+  --app-shell: #eaeef7;
+  --bg: #f3f6fc;
   --bg-raised: #ffffff;
-  --bg-hover: #efeff0;
-  --bg-inset: #f2f2f3;
-  --bg-input-focus: #ffffff;      /* 浅色聚焦输入回到纯白，靠边框色表达聚焦 */
-  --bg-selected: #e3e5e6;         /* 中性化：去掉残留的青偏 */
+  --bg-hover: #edf1fa;
+  --bg-inset: #e9eef7;
+  --bg-input-focus: #ffffff;
+  --bg-selected: #e0e7fa;
   --bg-overlay: #ffffff;
 
-  --border: #dee0e3;              /* 比旧值略深：白底上的细线需要能分辨控件边界 */
-  --border-strong: #c4c8ce;
+  --border: rgba(30, 41, 88, 0.11);
+  --border-strong: rgba(30, 41, 88, 0.2);
+  --border-subtle: rgba(30, 41, 88, 0.065);
   --border-focus: color-mix(in srgb, var(--accent) 55%, var(--border));
 
-  --text: #1b1c1e;
-  --text-dim: #5f6368;
-  --text-faint: #61666c;
+  --text: #121624;
+  --text-dim: #4c556a;
+  --text-faint: #626b80;
 
-  /* accent 压深到 5.0:1（白底正文/按钮文字双双过 AA；旧值 #0e8577 仅 4.5:1 贴线）*/
-  --accent: #0d7d70;
-  --accent-ink: #ffffff;                          /* 浅主题 accent 更深，用白墨 */
-  --accent-soft: rgba(13, 125, 112, 0.1);
-  --accent-glow: rgba(13, 125, 112, 0.18);
-  --accent-hover: color-mix(in srgb, var(--accent) 90%, #000000);
-  --accent-active: color-mix(in srgb, var(--accent) 84%, #000000);
+  /* 品牌色与棱镜渐变 */
+  --accent: #4355e8;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(67, 85, 232, 0.11);
+  --accent-glow: rgba(67, 85, 232, 0.22);
+  --accent-hover: #3547db;
+  --accent-active: #2b3bc7;
+  --accent-gradient-text: linear-gradient(120deg, #4355e8 0%, #0d9488 100%);
+  --accent-line-gradient: linear-gradient(90deg, #4f63f6 0%, #0d9488 100%);
 
-  --status-running: #0d7d70;
-  --status-running-bg: rgba(13, 125, 112, 0.1);
-  --status-running-glow: rgba(13, 125, 112, 0.18);
-  --status-running-fg: color-mix(in srgb, var(--status-running) 86%, #000000);
+  --cta-bg: linear-gradient(135deg, #4f63f6 0%, #434ee8 52%, #6d4aff 100%);
+  --cta-hover: linear-gradient(135deg, #4458eb 0%, #3843db 52%, #603ef2 100%);
+  --cta-active: linear-gradient(135deg, #3a4dd8 0%, #2f3ac8 52%, #5333de 100%);
+  --cta-ink: #ffffff;
+  --cta-border: rgba(45, 58, 160, 0.2);
+  --cta-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 3px 12px rgba(67, 85, 232, 0.26);
 
-  --status-queued: #9a6610;
-  --status-queued-bg: rgba(154, 102, 16, 0.1);
-  --status-queued-glow: rgba(154, 102, 16, 0.16);
-  --status-queued-fg: color-mix(in srgb, var(--status-queued) 86%, #000000);
+  --status-running: #0d9488;
+  --status-running-bg: rgba(13, 148, 136, 0.11);
+  --status-running-glow: rgba(13, 148, 136, 0.2);
+  --status-running-fg: #0f766e;
 
-  --status-done: #1a7c48;
-  --status-done-bg: rgba(26, 124, 72, 0.1);
-  --status-done-fg: color-mix(in srgb, var(--status-done) 86%, #000000);
+  --status-queued: #b45309;
+  --status-queued-bg: rgba(180, 83, 9, 0.1);
+  --status-queued-glow: rgba(180, 83, 9, 0.18);
+  --status-queued-fg: #92400e;
 
-  --status-failed: #c03f37;
-  --status-failed-bg: rgba(192, 63, 55, 0.1);
-  --status-failed-fg: color-mix(in srgb, var(--status-failed) 86%, #000000);
+  --status-done: #15803d;
+  --status-done-bg: rgba(21, 128, 61, 0.1);
+  --status-done-fg: #166534;
 
-  --status-cancelled: #6f747c;
-  --status-cancelled-bg: rgba(111, 116, 124, 0.1);
-  --status-cancelled-fg: color-mix(in srgb, var(--status-cancelled) 86%, #000000);
+  --status-failed: #dc2626;
+  --status-failed-bg: rgba(220, 38, 38, 0.1);
+  --status-failed-fg: #b91c1c;
 
-  --ok: #1a7c48;
-  --warn: #9a6610;
-  --err: #c03f37;
+  --status-cancelled: #64748b;
+  --status-cancelled-bg: rgba(100, 116, 139, 0.1);
+  --status-cancelled-fg: #475569;
 
-  --violet: #8250df;
-  --violet-soft: rgba(130, 80, 223, 0.09);
-  --violet-line: rgba(130, 80, 223, 0.32);
+  --ok: var(--status-done);
+  --warn: var(--status-queued);
+  --err: var(--status-failed);
+
+  --violet: #7c3aed;
+  --violet-soft: rgba(124, 58, 237, 0.1);
+  --violet-line: rgba(124, 58, 237, 0.32);
   --violet-ink: #ffffff;
-  --type-meeting: #326dc2;
+  --type-meeting: #0284c7;
 
-  --menu-shadow: 0 18px 44px rgba(35, 38, 42, 0.14), 0 3px 12px rgba(35, 38, 42, 0.08);
-  --shadow-pop: 0 28px 64px rgba(35, 38, 42, 0.16), 0 6px 18px rgba(35, 38, 42, 0.09);
-  --shadow-panel: 0 12px 30px rgba(35, 38, 42, 0.1), 0 2px 8px rgba(35, 38, 42, 0.06);
+  --card-bg: linear-gradient(180deg, #ffffff 0%, #fbfcff 100%);
+  --hero-card-bg: radial-gradient(ellipse 60% 100% at 8% 0%, rgba(79, 99, 246, 0.08), transparent 65%), linear-gradient(180deg, #ffffff 0%, #fafbff 100%);
+  --leader-card-bg: radial-gradient(ellipse 65% 90% at 0% 0%, rgba(79, 99, 246, 0.095), transparent 68%), linear-gradient(180deg, #ffffff 0%, #fafbff 100%);
+  --card-shadow: 0 2px 8px rgba(24, 36, 78, 0.055), 0 1px 2px rgba(24, 36, 78, 0.04);
+  --card-shadow-hover: 0 8px 22px rgba(24, 36, 78, 0.09), 0 0 0 1px rgba(67, 85, 232, 0.18);
+  --btn-shadow: 0 1px 2px rgba(24, 36, 78, 0.05);
+  --seg-active-shadow: 0 2px 6px rgba(24, 36, 78, 0.09);
+  --menu-shadow: 0 18px 44px rgba(24, 36, 78, 0.14), 0 3px 12px rgba(24, 36, 78, 0.07);
+  --shadow-pop: 0 28px 64px rgba(24, 36, 78, 0.17), 0 6px 18px rgba(24, 36, 78, 0.09);
+  --shadow-panel: 0 12px 30px rgba(24, 36, 78, 0.1), 0 2px 8px rgba(24, 36, 78, 0.06);
 
-  --bubble-inset: inset 0 1px 0 rgba(255, 255, 255, 0.75);
+  --medallion-bg: linear-gradient(135deg, rgba(79, 99, 246, 0.14) 0%, rgba(13, 148, 136, 0.1) 100%);
+  --medallion-border: rgba(67, 85, 232, 0.22);
+  --medallion-glow: 0 4px 14px rgba(67, 85, 232, 0.14);
+  --tint-indigo-bg: rgba(67, 85, 232, 0.12);
+  --tint-indigo-fg: #3b4cd6;
+  --tint-amber-bg: rgba(217, 119, 6, 0.12);
+  --tint-amber-fg: #b45309;
+  --tint-teal-bg: rgba(13, 148, 136, 0.12);
+  --tint-teal-fg: #0f766e;
+  --tint-violet-bg: rgba(124, 58, 237, 0.12);
+  --tint-violet-fg: #6d28d9;
 
-  --bubble-user-bg: color-mix(in srgb, var(--bg-raised) 89%, var(--accent) 11%);
-  --bubble-user-border: color-mix(in srgb, var(--accent) 30%, var(--border));
-  --bubble-agent-bg: #ffffff;
+  --bubble-inset: inset 0 1px 0 rgba(255, 255, 255, 0.85);
+
+  --bubble-user-bg: linear-gradient(135deg, rgba(79, 99, 246, 0.12) 0%, rgba(124, 58, 237, 0.08) 100%);
+  --bubble-user-border: rgba(67, 85, 232, 0.28);
+  --bubble-agent-bg: linear-gradient(180deg, #ffffff 0%, #fcfdff 100%);
   --bubble-agent-border: var(--border);
-  --bubble-agent-final-border: color-mix(in srgb, var(--accent) 32%, var(--border));
+  --bubble-agent-final-bg: radial-gradient(ellipse 65% 80% at 0% 0%, rgba(79, 99, 246, 0.065), transparent 65%), linear-gradient(180deg, #ffffff 0%, #fbfcff 100%);
+  --bubble-agent-final-border: rgba(67, 85, 232, 0.28);
   --composer-bg: #ffffff;
   --composer-border: var(--border-strong);
   --composer-bar-bg: var(--bg-inset);
-  --worklog-bg: #fafafb;
-  --worklog-head-bg: var(--bg-inset);
-  --code-bg: #f6f7f9;
-  --code-bar-bg: #eff1f4;
+  --worklog-bg: #f8faff;
+  --worklog-head-bg: #eff3fb;
+  --code-bg: #f4f6fb;
+  --code-bar-bg: #eaeef8;
   --avatar-ink: #ffffff;
-  --pet-drop-shadow: drop-shadow(0 4px 6px rgba(24, 28, 34, 0.16));
-  --backend-hue-1: #c25e3e;
-  --backend-hue-2: #2563eb;
-  --backend-hue-3: #0d7d70;
+  --pet-drop-shadow: drop-shadow(0 4px 6px rgba(24, 36, 78, 0.16));
+  --backend-hue-1: #4355e8;
+  --backend-hue-2: #0d9488;
+  --backend-hue-3: #d97706;
   --backend-hue-4: #7c3aed;
-  --backend-hue-5: #b47808;
-  --backend-hue-6: #64748b;
-  --backend-hue-7: #475569;
+  --backend-hue-5: #e11d48;
+  --backend-hue-6: #0284c7;
+  --backend-hue-7: #64748b;
 
-  /* 浅色遮罩用中性深灰而非纯黑：对话框背后的白面不会被压死 */
-  --scrim: rgba(24, 28, 34, 0.36);
+  --scrim: rgba(20, 24, 38, 0.34);
 
-  /* 浅色滚动条：白底上需要更实的灰才看得见 */
-  --scrollbar-thumb: #c9ccd0;
-  --scrollbar-thumb-hover: #a8adb3;
+  --scrollbar-thumb: #c8cfe0;
+  --scrollbar-thumb-hover: #a5aec6;
 
-  /* 历史别名（浅色侧重映射 color-mix 比例）*/
-  --teal-line: color-mix(in srgb, var(--accent) 36%, transparent);
+  --teal-line: color-mix(in srgb, var(--accent) 34%, transparent);
 
   /* 代码语法高亮（浅色）*/
-  --tok-kw: #8250df;
-  --tok-str: #1a7f37;
-  --tok-num: #b3540b;
-  --tok-com: #8a949b;
+  --tok-kw: #7c3aed;
+  --tok-str: #15803d;
+  --tok-num: #b45309;
+  --tok-com: #7d8594;
   --tok-fn: var(--accent);
   --tok-type: #9a6700;
-  --tok-prop: #0550ae;
-  --tok-tag: #cf222e;
-  --tok-attr: #953800;
+  --tok-prop: #0369a1;
+  --tok-tag: #dc2626;
+  --tok-attr: #9a3412;
 }
 
 /* ---- 辅助功能：降低动画强度 ---- */

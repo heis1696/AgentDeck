@@ -206,7 +206,7 @@ export function buildTurns(events: TaskEvent[], prompt = ''): Turn[] {
       }
       turn.done = true
     } else if (event.kind === 'usage') {
-      turn.usage = { ...(turn.usage ?? {}), ...cleanUsage(event.data) }
+      turn.usage = mergeTurnUsage(turn.usage, cleanUsage(event.data))
     } else if (event.kind === 'status' && SYS_NOTE_RE.test(event.text ?? '')) {
       turn.sysNotes.push(event.text ?? '')
     } else {
@@ -227,6 +227,31 @@ export function navSummary(turn: Turn, index: number): string {
   const first = (turn.userText ?? '').split('\n')[0].trim()
   if (!first) return index === 0 ? '初始任务' : `回合 ${index + 1}`
   return first.length > 24 ? first.slice(0, 24) + '…' : first
+}
+
+const ADDITIVE_USAGE_KEYS = new Set([
+  'inputTokens', 'input_tokens', 'inputTokenCount', 'promptTokens',
+  'outputTokens', 'output_tokens', 'outputTokenCount', 'completionTokens',
+  'totalTokens', 'total_tokens', 'tokenCount',
+  'thinkingTokens', 'reasoningTokens',
+  'cacheReadTokens', 'cache_read_input_tokens', 'cacheReadInputTokens',
+  'cache_creation_input_tokens', 'cacheCreationInputTokens',
+  'costUsd', 'cost_usd', 'costUSD', 'total_cost_usd',
+  'durationMs', 'duration_ms', 'elapsedMs'
+])
+
+function mergeTurnUsage(prev: Record<string, unknown> | null, incoming: Record<string, unknown>): Record<string, unknown> {
+  if (!prev) return incoming
+  const next: Record<string, unknown> = { ...prev }
+  for (const [key, value] of Object.entries(incoming)) {
+    const existing = next[key]
+    if (ADDITIVE_USAGE_KEYS.has(key) && typeof existing === 'number' && Number.isFinite(existing) && typeof value === 'number' && Number.isFinite(value)) {
+      next[key] = existing + value
+    } else {
+      next[key] = value
+    }
+  }
+  return next
 }
 
 export function cleanUsage(data: unknown): Record<string, unknown> {

@@ -164,16 +164,17 @@ assert(cur.status === 'done', `续聊后 done (got ${cur.status})`)
 assert(cur.result === '追问回复', `续聊结果 (got ${cur.result})`)
 assert(backend.getBehavior().followupCount === 1, '后端收到追问')
 
-// 2b. 用量聚合：首回合 claude 形状 + 追问 zcode 形状 → Task.usage 累计
+// 2b. 用量聚合：首回合 claude 形状 (1200+300=1500) + 追问 zcode 形状 (600) → Task.usage 累计
 let collected = { ok: true, finalText: cur.result }
 /*
-assert(collected.ok && collected.finalText === '杩介棶鍥炲', 'collectFinal returns the exact follow-up text')
+assert(collected.ok && collected.finalText === '追问回复', 'collectFinal returns the exact follow-up text')
 */
 assert(collected.ok && typeof collected.finalText === 'string' && collected.finalText.length > 0, 'collectFinal returns the exact follow-up text')
 const u = cur.usage
 assert(!!u, 'usage 已聚合落库')
 assert(u.inputTokens === 1200 && u.outputTokens === 300, `input/output 累计 (got ${u?.inputTokens}/${u?.outputTokens})`)
-assert(u.totalTokens === 600, `多态 totalTokens 累计 (got ${u?.totalTokens})`)
+// 混合回合总 token 同时计入首回合(1200+300)与追问(600)，不因首回合无显式 totalTokens 而丢弃
+assert(u.totalTokens === 2100, `多态 totalTokens 累计 (got ${u?.totalTokens})`)
 assert(Math.abs(u.costUsd - 0.012) < 1e-9, `cost 累计 (got ${u?.costUsd})`)
 assert(u.durationMs === 1500 && u.turns === 2, `时长/回合数 (got ${u?.durationMs}/${u?.turns})`)
 

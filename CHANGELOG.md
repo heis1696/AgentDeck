@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **订阅与 OAuth 凭证监控（CLIProxyAPI 同源契约，零外部 npm 依赖）**：`src/main/subscriptions.ts` + `subscriptions:*` IPC + 用量页 `SubscriptionPanel`——本地 CLI/CLIProxyAPI 凭证只读发现（`~/.claude/.credentials.json`、`~/.codex/auth.json`、`~/.cli-proxy-api/*.json`）；OAuth PKCE 登录（Claude 授权码流 / Codex localhost:1455 回调 + 手动回退）与 token 刷新；实时配额解析拉取（Claude / Codex / Antigravity / Kimi）+ API 预设延迟/模型/余额探测；token 按可选 safeStorage 加密落盘，对外投影严格脱敏（`SubscriptionAccountView` 不含凭证原文）。用量页仪表盘同步接入订阅面板与配额视图（usage.css 扩展、tokens 语义令牌复用）。`smoke:usage-subscriptions` 已入 `smoke:all`。
+
 ### 变更
 
 - **设计令牌体系化 + 全站图标组件化（令牌债还清至 2 条）**：tokens.css 新增语义令牌族——聊天气泡（bubble-user/agent + radius-bubble）、工作过程区（worklog）、代码块（code-bg/code-bar）、追问栏（composer）、后端色板（backend-hue-1..7）、桌宠投影（pet-drop-shadow），画布网格/路由线降透明减干扰；状态色从硬编码 hex 切换为语义令牌（Palette 的 draft/active/failed 等七态全接 `--status-*`/`--type-*`）；polish 全域消费新令牌。时间线/Markdown 的 emoji 图标（⚡⏭✓↩💬🔍⧉）全量替换为 lucide 组件（尺寸统一 aria-hidden）；命令面板键盘导航修复——keyboardNavRef + useLayoutEffect 区分键鼠来源，鼠标滑过不再抢走键盘选中项；设计令牌基线台账从 39 条还清至 2 条。

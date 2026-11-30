@@ -37,10 +37,72 @@ api.tasks.events = async (id) => [
 const aggregate = { runs: 32, completed: 29, failed: 2, cancelled: 1, inputTokens: 186000, outputTokens: 64000, totalTokens: 250000, costUsd: 3.82, durationMs: 1524000 }
 api.analytics.summary = async () => ({
   until: now, generatedAt: now, totals: aggregate,
-  byDay: Array.from({ length: 7 }, (_, i) => ({ ...aggregate, date: new Date(now - (6 - i) * 86400000).toLocaleDateString('en-CA'), runs: 3 + i, inputTokens: 9000 + i * 4200, outputTokens: 2400 + i * 1300, failed: i === 3 ? 1 : 0 })),
-  byBackend: ['zcode', 'codex', 'claude'].map((backend, i) => ({ ...aggregate, key: backend, label: backend, runs: 12 - i * 3, inputTokens: 70000 - i * 14000, outputTokens: 22000 - i * 5000 })),
+  byDay: Array.from({ length: 7 }, (_, i) => ({ ...aggregate, date: new Date(now - (6 - i) * 86400000).toLocaleDateString('en-CA'), runs: 3 + i, inputTokens: 9000 + i * 4200, outputTokens: 2400 + i * 1300, totalTokens: 11400 + i * 5500, failed: i === 3 ? 1 : 0 })),
+  byBackend: ['zcode', 'codex', 'claude'].map((backend, i) => ({ ...aggregate, key: backend, label: backend, runs: 12 - i * 3, inputTokens: 70000 - i * 14000, outputTokens: 22000 - i * 5000, totalTokens: 92000 - i * 19000 })),
   byAgent: mock.store.agents.map((agent, i) => ({ ...aggregate, key: agent.id, label: agent.name, runs: 10 - i * 2 })),
-  errors: []
+  errors: [
+    { code: 'rate_limit', title: '上游触发速率限制 (429)', count: 1, retryable: true, lastSeenAt: now - 3_600_000 },
+    { code: 'timeout', title: '子任务响应超时', count: 1, retryable: false, lastSeenAt: now - 7_200_000 }
+  ]
 })
+const mockSubAccounts = [
+  {
+    id: 'sub_claude_demo',
+    provider: 'claude' as const,
+    source: 'oauth' as const,
+    label: 'Claude (alex@example.com)',
+    email: 'alex@example.com',
+    plan: 'Max 5x',
+    status: 'ok' as const,
+    lastCheckedAt: now - 60_000,
+    canRefreshToken: true,
+    quota: {
+      checkedAt: now - 60_000,
+      plan: 'Max 5x',
+      windows: [
+        { id: 'five-hour', label: '5 小时限额', usedPercent: 34, remainingPercent: 66, resetAt: now + 9_000_000, resetLabel: '2h 30m 后重置' },
+        { id: 'seven-day', label: '周限额', usedPercent: 62, remainingPercent: 38, resetAt: now + 345_600_000, resetLabel: '4d 0h 后重置' }
+      ],
+      credits: { label: '额外用量', remaining: '$18.40', detail: '已花费 $1.60 / $20.00' }
+    }
+  },
+  {
+    id: 'sub_codex_demo',
+    provider: 'codex' as const,
+    source: 'local-cli' as const,
+    sourcePath: 'C:\\Users\\demo\\.codex\\auth.json',
+    label: 'Codex (alex@example.com)',
+    email: 'alex@example.com',
+    plan: 'Plus',
+    status: 'ok' as const,
+    lastCheckedAt: now - 90_000,
+    canRefreshToken: true,
+    quota: {
+      checkedAt: now - 90_000,
+      plan: 'Plus',
+      windows: [
+        { id: 'codex-5h', label: '5 小时限额', usedPercent: 18, remainingPercent: 82, resetAt: now + 14_400_000, resetLabel: '4h 后重置' },
+        { id: 'codex-weekly', label: '周限额', usedPercent: 81, remainingPercent: 19, resetAt: now + 216_000_000, resetLabel: '2d 12h 后重置' }
+      ],
+      credits: { label: 'Credit 余额', remaining: '$12.50' }
+    }
+  }
+]
+mock.store.presets = [
+  { id: 'pst_openrouter', name: 'OpenRouter 主力池', baseURL: 'https://openrouter.ai/api/v1', apiKey: 'sk-or-v1-preview-key-8899', protocol: 'openai', createdAt: now - 86_400_000 }
+]
+api.subscriptions = {
+  list: async () => mockSubAccounts,
+  scanLocal: async () => ({ accounts: mockSubAccounts, discoveredCount: 2 }),
+  refreshQuota: async () => mockSubAccounts,
+  startOAuth: async (provider) => ({ ok: true, sessionId: `vis_${provider}`, provider, authUrl: 'https://example.invalid/oauth', mode: 'manual-code' }),
+  oauthStatus: async () => ({ status: 'pending' }),
+  submitOAuthCallback: async () => ({ ok: true, account: mockSubAccounts[0] }),
+  cancelOAuth: async () => ({ ok: true }),
+  importAuthFile: async () => ({ ok: true, account: mockSubAccounts[0] }),
+  addManualToken: async () => ({ ok: true, account: mockSubAccounts[0] }),
+  remove: async () => ({ ok: true }),
+  probePreset: async (presetId) => ({ presetId, ok: true, latencyMs: 118, modelCount: 42, balance: '剩余 $24.80（已用 $5.20）', checkedAt: now })
+}
 api.automations.list = async () => [{ id: 'daily', name: '每日提交摘要', prompt: '整理最近提交中的重要变更与待处理事项。', workdir: 'C:\\Projects\\AgentDeck', scheduleMinutes: 1440, enabled: false, output: 'issue', createdAt: now, updatedAt: now }]
 api.skills.list = async () => ({ root: 'C:\\Workspace\\Shared', skills: [] })

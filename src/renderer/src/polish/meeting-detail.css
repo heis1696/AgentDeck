@@ -15,10 +15,11 @@
   align-items: baseline;
   margin: 10px 28px 0;
   padding: 10px 14px;
-  background: var(--bg-raised);
+  background: var(--card-bg);
   border: 1px solid var(--border);
   border-left-width: 3px;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--card-shadow);
   font-size: var(--text-caption);
 }
 .meeting-detail .mtd-banner strong { color: var(--text); white-space: nowrap; font-weight: 500; }
@@ -43,9 +44,11 @@
   gap: var(--space-2);
   padding: 7px 10px;
   min-height: 32px;
+  background: var(--card-bg);
+  box-shadow: var(--card-shadow);
   text-align: left;
 }
-.meeting-detail .mtd-member[aria-pressed='true'] { border-color: var(--accent); background: var(--accent-soft); }
+.meeting-detail .mtd-member[aria-pressed='true'] { border-color: var(--accent); background: var(--nav-active-bg); box-shadow: var(--medallion-glow); }
 .meeting-detail .mtd-avatar {
   display: grid;
   place-items: center;
@@ -110,12 +113,12 @@
   background: var(--bubble-agent-bg);
   border-radius: var(--radius-bubble) var(--radius-bubble) var(--radius-bubble) var(--radius-bubble-tail);
   padding: 12px 15px;
-  box-shadow: var(--bubble-inset);
+  box-shadow: var(--card-shadow);
 }
 .meeting-detail .mtd-turn[data-purpose='chair'] .mtd-bubble {
   border-color: var(--bubble-agent-final-border);
   border-left: 3px solid var(--accent);
-  background: color-mix(in srgb, var(--bubble-agent-bg) 96%, var(--accent) 4%);
+  background: var(--bubble-agent-final-bg);
 }
 .meeting-detail .mtd-turn.is-selected .mtd-bubble { border-color: var(--accent); }
 .meeting-detail .mtd-turn[data-status='speaking'] .mtd-bubble { border-color: var(--status-running); }
@@ -178,8 +181,9 @@
 /* ---------- 4. 最新纪要：实际版本 + 真实同版本票数 ---------- */
 .meeting-detail .mtd-minutes {
   border: 1px solid var(--border);
-  background: var(--bg-raised);
-  border-radius: var(--radius-md);
+  background: var(--card-bg);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--card-shadow);
   padding: 14px;
   margin-left: 40px;
 }
@@ -206,14 +210,13 @@
 .meeting-detail .mtd-composer {
   padding: 12px 28px 14px;
   border-top: 1px solid var(--border-subtle);
-  background: color-mix(in srgb, var(--bg) 90%, transparent);
-  backdrop-filter: blur(8px);
+  background: color-mix(in srgb, var(--bg) 95%, var(--app-shell));
 }
 .meeting-detail .mtd-composer-box {
   border: 1px solid var(--composer-border);
-  border-radius: var(--radius-md);
-  background: var(--composer-bg);
-  box-shadow: var(--bubble-inset);
+  border-radius: var(--radius-lg);
+  background: var(--card-bg);
+  box-shadow: var(--card-shadow);
   padding: 10px 12px;
   transition: border-color var(--duration-quick) var(--ease-in-out), box-shadow var(--duration-quick) var(--ease-in-out);
 }
@@ -242,7 +245,7 @@
   font-size: var(--text-micro);
   flex-wrap: wrap;
 }
-.meeting-detail .mtd-composer-foot .btn { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+.meeting-detail .mtd-composer-foot .btn { background: var(--cta-bg); color: var(--cta-ink); border-color: var(--cta-border); box-shadow: var(--cta-shadow); }
 .meeting-detail .mtd-delivery { min-height: 18px; margin-top: var(--space-2); color: var(--text-dim); font-size: var(--text-micro); }
 .meeting-detail .mtd-delivery[data-tone='error'] { color: var(--status-failed); }
 .meeting-detail .mtd-delivery[data-tone='live'] { color: var(--accent); }

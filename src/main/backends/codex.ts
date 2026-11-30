@@ -57,6 +57,7 @@ export function createCodexBackend(): AgentBackend {
     // Codex can emit multiple agent_message items in one turn. Keep all of
     // them for protocol parsing while retaining the last one as the display
     // response.
+    const turnStartedAt = Date.now()
     const messageTexts: string[] = []
     let settled = false
     let settle!: (v: { sessionId: string } & BackendTurnResult) => void
@@ -121,7 +122,7 @@ export function createCodexBackend(): AgentBackend {
             )
           }
         } else if (j.type === 'turn.completed') {
-          if (isJsonObject(j.usage)) emit({ kind: 'usage', data: j.usage })
+          if (isJsonObject(j.usage)) emit({ kind: 'usage', data: { ...j.usage, durationMs: Math.max(0, Date.now() - turnStartedAt) } })
           finish(true, finalText)
         } else if (j.type === 'turn.failed') {
           finish(false, finalText, jsonString(jsonObject(j.error).message, 'codex 回合失败'))

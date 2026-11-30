@@ -197,56 +197,61 @@ html:root ::placeholder { color: var(--text-faint); opacity: 1; }
 /* 浮层遮罩：深浅两套（浅色不再用 72% 纯黑压死白面）*/
 .overlay { background: var(--scrim); backdrop-filter: blur(var(--scrim-blur)); }
 
-/* ---- 7. 主 CTA（新建任务）：唯一的 accent 电弧光 ---- */
+/* ---- 7. 主 CTA（新建任务）：微渐变质感品牌按钮 ---- */
 .new-task-btn,
 html.light .new-task-btn {
-  border: 1px solid transparent;
-  background: var(--accent);
-  color: var(--accent-ink);
+  border: 1px solid var(--cta-border);
+  background: var(--cta-bg);
+  color: var(--cta-ink);
   font-weight: var(--weight-semibold);
-  box-shadow: none;
+  box-shadow: var(--cta-shadow);
 }
 .new-task-btn:hover {
-  background: var(--accent-hover);
-  color: var(--accent-ink);
+  background: var(--cta-hover);
+  color: var(--cta-ink);
   filter: none;
-  box-shadow: none;
+  box-shadow: var(--cta-shadow);
 }
-.new-task-btn:active { background: var(--accent-active); filter: none; }
+.new-task-btn:active { background: var(--cta-active); filter: none; }
 .new-task-btn kbd {
   margin-left: auto;
   border: none;
-  background: color-mix(in srgb, var(--accent-ink) 13%, transparent);
-  color: var(--accent-ink);
+  background: color-mix(in srgb, var(--cta-ink) 18%, transparent);
+  color: var(--cta-ink);
 }
 
 /* ---- 8. 主要按钮：与 CTA 同一强调系统 ---- */
 .btn.primary,
 html.light .btn.primary {
-  border-color: transparent;
-  background: var(--accent);
-  color: var(--accent-ink);
+  border: 1px solid var(--cta-border);
+  background: var(--cta-bg);
+  color: var(--cta-ink);
   font-weight: var(--weight-semibold);
-  box-shadow: none;
+  box-shadow: var(--cta-shadow);
 }
 .btn.primary:hover {
-  background: var(--accent-hover);
-  border-color: transparent;
-  color: var(--accent-ink);
+  background: var(--cta-hover);
+  border-color: var(--cta-border);
+  color: var(--cta-ink);
   filter: none;
 }
-.btn.primary:active { background: var(--accent-active); filter: none; }
+.btn.primary:active { background: var(--cta-active); filter: none; }
 .btn.primary:disabled { opacity: var(--disabled-opacity); filter: none; }
 
-/* ---- 9. 品牌徽标：accent 底 + 墨字，移除过期的硬编码版本角标 ---- */
+/* ---- 8b. 非设置页次要按钮轻触感阴影（不干扰 settings-stack 契约）---- */
+:is(.view-header-actions, .page-actions, .board-toolbar, .followup-actions, .issue-home) .btn:not(.primary):not(.pill):not(.ghost) {
+  box-shadow: var(--btn-shadow);
+}
+
+/* ---- 9. 品牌徽标：brand gradient + 白墨字 ---- */
 .brand-mark,
 html.light .brand-mark {
-  background: var(--accent);
-  color: var(--accent-ink);
+  background: var(--cta-bg);
+  color: var(--cta-ink);
   font-weight: var(--weight-bold);
-  box-shadow: none;
+  box-shadow: var(--cta-shadow);
 }
-.workspace-title .brand-mark { background: var(--accent); color: var(--accent-ink); }
+.workspace-title .brand-mark { background: var(--cta-bg); color: var(--cta-ink); }
 .brand::after { display: none; }
 
 /* ---- 10. 辅助功能：降低动画强度（令牌之外再兜一层）----

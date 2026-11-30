@@ -61,20 +61,32 @@ function ToolChips({ work }: { work: TaskEvent[] }) {
 }
 
 function UsageBadge({ usage }: { usage: Record<string, unknown> }) {
-  const num = (value: unknown) => typeof value === 'number' ? value : undefined
-  const tokens = num(usage.totalTokens) ?? num(usage.tokenCount)
-  const input = num(usage.inputTokens) ?? num(usage.input_tokens)
-  const output = num(usage.outputTokens) ?? num(usage.output_tokens)
-  const duration = num(usage.durationMs)
-  const cost = num(usage.costUsd)
-  const rounds = num(usage.numTurns)
+  const num = (...keys: string[]) => {
+    for (const k of keys) {
+      const value = usage[k]
+      if (typeof value === 'number' && Number.isFinite(value)) return value
+    }
+    return undefined
+  }
+  const tokens = num('totalTokens', 'total_tokens', 'tokenCount')
+  const rawInput = num('inputTokens', 'input_tokens', 'inputTokenCount', 'promptTokens')
+  const cacheRead = num('cache_read_input_tokens', 'cacheReadInputTokens')
+  const cacheCreate = num('cache_creation_input_tokens', 'cacheCreationInputTokens')
+  const input = rawInput !== undefined || cacheRead !== undefined || cacheCreate !== undefined
+    ? (rawInput ?? 0) + (cacheRead ?? 0) + (cacheCreate ?? 0)
+    : undefined
+  const output = num('outputTokens', 'output_tokens', 'outputTokenCount', 'completionTokens')
+  const duration = num('durationMs', 'duration_ms', 'elapsedMs')
+  const cost = num('costUsd', 'cost_usd', 'costUSD', 'total_cost_usd')
+  const rounds = num('numTurns', 'num_turns')
+  const effectiveTotal = Math.max(tokens ?? 0, (input ?? 0) + (output ?? 0))
   const parts: string[] = []
-  if (tokens) parts.push(`${tokens.toLocaleString()} tokens`)
-  else if (input != null || output != null) parts.push(`${(input ?? 0).toLocaleString()} / ${(output ?? 0).toLocaleString()} tokens`)
-  if (tokens && input != null && output != null) parts.push(`in ${input.toLocaleString()} / out ${output.toLocaleString()}`)
-  if (duration != null) parts.push(fmtDuration(duration))
-  if (cost != null) parts.push(`$${cost.toFixed(4)}`)
-  if (rounds != null) parts.push(`${rounds} 轮`)
+  if (effectiveTotal > 0) parts.push(`${effectiveTotal.toLocaleString()} tokens`)
+  if (input != null && output != null && (input > 0 || output > 0)) parts.push(`in ${input.toLocaleString()} / out ${output.toLocaleString()}`)
+  const durText = duration != null && duration > 0 ? fmtDuration(duration) : ''
+  if (durText) parts.push(durText)
+  if (cost != null && cost > 0) parts.push(`$${cost < 0.01 ? cost.toFixed(4) : cost.toFixed(4)}`)
+  if (rounds != null && rounds > 0) parts.push(`${rounds} 轮`)
   return parts.length ? <span className="bubble-usage"><Zap size={11} aria-hidden="true" /> {parts.join(' · ')}</span> : null
 }
 

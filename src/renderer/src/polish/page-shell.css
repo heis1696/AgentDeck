@@ -38,12 +38,12 @@ main.main { background: var(--bg); }
 .main > :is(.page-surface, .psh-page, .tasks-column, .settings-page) {
   background-color: var(--bg);
   background-image:
-    radial-gradient(64% 340px at 50% 0%, var(--canvas-glow), transparent 72%),
-    linear-gradient(var(--bg), transparent 80%, var(--bg)),
-    linear-gradient(to right, var(--canvas-grid) 1px, transparent 1px),
-    linear-gradient(to bottom, var(--canvas-grid) 1px, transparent 1px),
-    linear-gradient(135deg, transparent 49.7%, var(--canvas-route) 49.7% 50%, transparent 50%);
-  background-size: 100% 380px, 100% 460px, 32px 32px, 32px 32px, 256px 256px;
+    radial-gradient(ellipse 62% 48% at 18% -8%, var(--canvas-aurora-a), transparent 66%),
+    radial-gradient(ellipse 52% 42% at 88% -4%, var(--canvas-aurora-b), transparent 62%),
+    radial-gradient(ellipse 70% 35% at 50% 108%, var(--canvas-aurora-c), transparent 68%),
+    radial-gradient(circle, var(--canvas-dot) 1px, transparent 1px);
+  background-repeat: no-repeat, no-repeat, no-repeat, repeat;
+  background-size: 100% 100%, 100% 100%, 100% 100%, 24px 24px;
 }
 .main .page-content,
 .main .psh-body,
@@ -73,7 +73,9 @@ main.main { background: var(--bg); }
   display: flex;
   flex-direction: column;
   min-height: 0;
-  background: var(--bg-raised);
+  background-color: var(--app-shell);
+  background-image: radial-gradient(ellipse 140% 220px at 50% -40px, var(--sidebar-glow), transparent 72%);
+  background-repeat: no-repeat;
   border-right: 1px solid var(--border);
   color: var(--text);
 }
@@ -89,7 +91,7 @@ main.main { background: var(--bg); }
   border-bottom: 1px solid var(--border-subtle);
   font-size: var(--text-body);
   font-weight: var(--weight-bold);
-  letter-spacing: 0;
+  letter-spacing: -0.02em;
 }
 .brand-mark {
   display: grid;
@@ -98,9 +100,9 @@ main.main { background: var(--bg); }
   width: 26px;
   height: 26px;
   border-radius: var(--radius-sm);
-  background: var(--accent);
-  color: var(--accent-ink);
-  box-shadow: var(--bubble-inset);
+  background: var(--cta-bg);
+  color: var(--cta-ink);
+  box-shadow: var(--cta-shadow);
   font-size: var(--text-label);
   font-weight: var(--weight-bold);
 }
@@ -112,7 +114,7 @@ main.main { background: var(--bg); }
   color: var(--text);
   font-size: var(--text-body);
   font-weight: var(--weight-bold);
-  letter-spacing: 0;
+  letter-spacing: -0.02em;
 }
 /* 状态点只用颜色 + 光晕表达「已连接」，文本说明在侧栏页脚 */
 .brand-status {
@@ -137,7 +139,8 @@ main.main { background: var(--bg); }
   padding: 7px 10px;
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
-  background: var(--bg-inset);
+  background: var(--card-bg);
+  box-shadow: var(--card-shadow);
   color: var(--text);
   text-align: left;
   cursor: pointer;
@@ -170,8 +173,9 @@ main.main { background: var(--bg); }
   flex: 0 0 auto;
   width: 26px;
   height: 26px;
+  border: 1px solid var(--medallion-border);
   border-radius: var(--radius-sm);
-  background: var(--accent-soft);
+  background: var(--medallion-bg);
   color: var(--accent);
   font: var(--weight-bold) var(--text-micro) var(--font-mono);
 }
@@ -268,6 +272,7 @@ main.main { background: var(--bg); }
   border-bottom: 1px solid var(--border-subtle);
 }
 .nav button {
+  position: relative;
   display: flex;
   flex: 0 0 auto;
   flex-direction: row;
@@ -275,25 +280,38 @@ main.main { background: var(--bg); }
   justify-content: flex-start;
   gap: 10px;
   min-height: var(--nav-item-h);
-  padding: 0 10px;
-  border: 0;
-  border-radius: var(--radius-sm);
+  padding: 0 11px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
   background: transparent;
   color: var(--text-dim);
   font-size: var(--text-label);
   font-weight: var(--weight-medium);
   text-align: left;
   cursor: pointer;
-  transition: background var(--duration-base) var(--ease-in-out), color var(--duration-base) var(--ease-in-out);
+  transition: background var(--duration-base) var(--ease-in-out), border-color var(--duration-base) var(--ease-in-out), color var(--duration-base) var(--ease-in-out);
 }
 .nav button:hover { background: var(--bg-hover); color: var(--text); }
-/* 激活态：底色 + 左缘条 + 字重 + 图标染色（四重信号，不只靠颜色）*/
+/* 激活态：清透渐变底色 + 微描边 + 发光胶囊指示竖条 + 字重 + 图标染色 */
 .nav button.active,
 .nav button[aria-current='page'] {
-  background: var(--accent-soft);
+  border-color: var(--nav-active-border);
+  background: var(--nav-active-bg);
   color: var(--text);
   font-weight: var(--weight-semibold);
-  box-shadow: inset 2px 0 0 var(--accent);
+  box-shadow: var(--card-shadow);
+}
+.nav button.active::before,
+.nav button[aria-current='page']::before {
+  content: '';
+  position: absolute;
+  left: -1px;
+  top: 7px;
+  bottom: 7px;
+  width: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+  box-shadow: var(--nav-pill-glow);
 }
 .nav button.active svg,
 .nav button[aria-current='page'] svg { color: var(--accent); }
@@ -334,8 +352,8 @@ main.main { background: var(--bg); }
   flex: 0 0 auto;
   min-height: var(--topbar-h);
   padding: 0 var(--page-gutter);
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-raised);
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--header-bg);
 }
 .detail-page .workspace-topbar {
   min-height: 44px;
@@ -414,8 +432,8 @@ main.main { background: var(--bg); }
   height: auto;
   min-height: var(--topbar-h);
   padding: 0 var(--page-gutter);
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-raised);
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--header-bg);
 }
 .page-title-row { display: flex; align-items: center; gap: var(--space-2); min-width: 0; }
 .page-title {
@@ -466,8 +484,8 @@ main.main { background: var(--bg); }
   flex-shrink: 0; z-index: 2;
   min-height: var(--topbar-h);
   padding: 0 var(--page-gutter);
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-raised);
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--header-bg);
 }
 .psh-header .page-title-row { flex: 1 1 0; min-width: 0; }
 .psh-header .page-title { flex: none; }

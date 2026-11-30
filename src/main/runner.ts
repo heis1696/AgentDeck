@@ -18,6 +18,7 @@ import { SessionTurnRouter } from './execution/session-turn-router'
 import { awaitCleanup } from './execution/cleanup'
 import { gitRepositoryProbe } from './execution/git-probe-cache'
 import { ExecutionKernel, turnTimeoutError } from './execution/execution-kernel'
+import { aggregateUsage } from './usage'
 import { EventPump } from './execution/event-pump'
 import { DelegateLedger } from './execution/delegate-ledger'
 import { ChildSpawner, type TaskCreator } from './execution/child-spawner'
@@ -637,8 +638,10 @@ export class TaskRunner {
     // terminatedRunId 同时落盘：失败由本运行器亲眼观察（进程退出/spawn 即败），
     // 它就是该 run 的退出证明——不落的话，会议停止的「历史执行退出未确认」守卫
     // 会对这张已终态任务永久拒停（spawn ENAMETOOLONG 实战：会议无法停止也无法删除）。
+    const usage = aggregateUsage(this.store.readEvents(taskId))
     if (!this.store.updateIf(taskId, expected, {
       status: 'failed', endedAt: Date.now(), error, failure: classifyFailure({ error }),
+      ...(usage ? { usage } : {}),
       ...(claim ? { terminatedRunId: claim.runId } : {})
     })) return false
     this.abandonEarlySpawns(taskId)
@@ -2467,7 +2470,8 @@ export class TaskRunner {
     // Cancel the execution this call observed. The condition is captured before
     // any teardown, so a Run that replaced the observed one keeps running.
     const observed: TaskExpectation = { status: task.status, runId: task.runId, executionOwner: task.executionOwner }
-    const cancelObserved = () => this.store.updateIf(taskId, observed, { status: 'cancelled', endedAt: Date.now(), ...(interrupt ? { error: interrupt } : {}) })
+    const cancelObserved = (usage = aggregateUsage(this.store.readEvents(taskId))) =>
+      this.store.updateIf(taskId, observed, { status: 'cancelled', endedAt: Date.now(), ...(usage ? { usage } : {}), ...(interrupt ? { error: interrupt } : {}) })
     const retryPending = this.kernel.hasRetryTimer(taskId)
     if (task.status === 'failed' && retryPending) {
       if (!cancelObserved()) return { ok: false, error: '任务状态已变化，取消未生效' }
@@ -2480,7 +2484,7 @@ export class TaskRunner {
       return { ok: true }
     }
     if (task.status === 'queued') {
-      if (!cancelObserved()) return { ok: false, error: '任务状态已变化，取消未生效' }
+      if (!cancelObserved(undefined)) return { ok: false, error: '任务状态已变化，取消未生效' }
       if (interrupt) this.note(taskId, interrupt, { ...observed, status: 'cancelled' })
       this.kernel.sweepTaskExecutionState(taskId, { retry: true, invalidateTurns: true, claim: true, lifecycle: 'dispose' })
       this.pushTask(taskId)
@@ -2499,7 +2503,8 @@ export class TaskRunner {
       const sessionWorkdir = this.kernel.workdirOf(taskId) ?? task.workdir
       const claim = this.kernel.claimOf(taskId)
       if (!claim || !this.isCurrentRun(claim)) return { ok: false, error: '执行归属不在当前运行器，未取消任务' }
-      const cancelled = this.store.updateIf(taskId, runCondition(claim), { status: 'cancelled', endedAt: Date.now(), ...(interrupt || persistenceWarning ? { error: [interrupt, persistenceWarning].filter(Boolean).join('；') } : {}) })
+      const usage = aggregateUsage(this.store.readEvents(taskId))
+      const cancelled = this.store.updateIf(taskId, runCondition(claim), { status: 'cancelled', endedAt: Date.now(), ...(usage ? { usage } : {}), ...(interrupt || persistenceWarning ? { error: [interrupt, persistenceWarning].filter(Boolean).join('；') } : {}) })
       if (!cancelled) return { ok: false, error: '任务状态已变化，取消未生效' }
       if (interrupt) this.note(taskId, interrupt, runIdentity(claim, { status: 'cancelled' }))
       // Resolve start/send races immediately. Waiting for the idle timeout would

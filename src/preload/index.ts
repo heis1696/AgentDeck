@@ -26,6 +26,7 @@ import type {
   SkillsShEntry
 } from '../shared/extensions'
 import type { AgentDeckApi, AgentInfo, AgentModelCatalog, FileDiffResult, GoalCheckpointInput, GoalCreateInput, MeetingCreateInput, PermissionRequest, PresetInfo, SidecarSnapshot, TaskCreateInput, UpdateChannel, UpdateStateSnapshot, WorkspaceEntriesResult, WorkspaceFileRead, WorkspaceGitSummary } from '../shared/contracts'
+import type { OAuthStartResult, OAuthStatusResult, PresetProbeResult, SubscriptionAccountView, SubscriptionProvider } from '../shared/subscriptions'
 import type { PackAssets, PetDragPosition, PetGenDone, PetGenProgress, PetGenStartInput, PetSayPayload, PetStateSnapshot, PetThrowVelocity, PetWindowEvent } from '../shared/pet'
 
 // 就绪屏障（启动契约，与主进程 initMain 的 app:ready 对应）：窗口先出、壳先画，
@@ -226,6 +227,21 @@ const api: AgentDeckApi = {
   },
   analytics: {
     summary: (input?: { since?: number; until?: number }): Promise<AnalyticsSummary> => invoke('analytics:summary', input)
+  },
+  subscriptions: {
+    list: (): Promise<SubscriptionAccountView[]> => invoke('subscriptions:list'),
+    scanLocal: (): Promise<{ accounts: SubscriptionAccountView[]; discoveredCount: number }> => invoke('subscriptions:scan-local'),
+    refreshQuota: (accountId?: string): Promise<SubscriptionAccountView[]> => invoke('subscriptions:refresh-quota', accountId),
+    startOAuth: (provider: 'claude' | 'codex'): Promise<OAuthStartResult> => invoke('subscriptions:oauth-start', provider),
+    oauthStatus: (sessionId: string): Promise<OAuthStatusResult> => invoke('subscriptions:oauth-status', sessionId),
+    submitOAuthCallback: (sessionId: string, callbackOrCode: string): Promise<{ ok: boolean; account?: SubscriptionAccountView; error?: string }> =>
+      invoke('subscriptions:oauth-callback', sessionId, callbackOrCode),
+    cancelOAuth: (sessionId: string): Promise<{ ok: boolean }> => invoke('subscriptions:oauth-cancel', sessionId),
+    importAuthFile: (): Promise<{ ok: boolean; account?: SubscriptionAccountView; error?: string }> => invoke('subscriptions:import-file'),
+    addManualToken: (input: { provider: SubscriptionProvider; label: string; token: string; accountId?: string }): Promise<{ ok: boolean; account?: SubscriptionAccountView; error?: string }> =>
+      invoke('subscriptions:add-manual', input),
+    remove: (accountId: string): Promise<{ ok: boolean; error?: string }> => invoke('subscriptions:remove', accountId),
+    probePreset: (presetId: string): Promise<PresetProbeResult> => invoke('subscriptions:probe-preset', presetId)
   },
   sidecar: {
     status: (): Promise<SidecarSnapshot | null> => invoke('sidecar:status'),

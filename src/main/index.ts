@@ -42,6 +42,8 @@ import { clearPointer, readPointer } from './hot/pointer'
 import { HotUpdater } from './hot/updater'
 import { sweepOldShellDirs } from './hot/shell'
 import { assessTaskThinking, TriageBroker } from './thinking-triage'
+import { createElectronSubscriptionManager } from './ipc/subscriptions'
+import type { SubscriptionManager } from './subscriptions'
 
 let mainWindow: BrowserWindow | null = null
 let tray: Tray | null = null
@@ -61,6 +63,7 @@ let meetingController!: MeetingController
 let sidecarManager: SidecarManager
 let petController: PetController | null = null
 let triageBroker: TriageBroker | null = null
+let subscriptionManager: SubscriptionManager | null = null
 let automationTimer: NodeJS.Timeout | undefined
 let hotUpdater: HotUpdater
 /** 当前窗口加载的热更渲染层版本目录（null = 内置）；did-fail-load 溯源用（§4.3） */
@@ -764,6 +767,8 @@ const initMain = async (): Promise<void> => {
       host: petHost
     })
 
+    subscriptionManager = createElectronSubscriptionManager()
+
     registerIpcHandlers({
       getWindow: () => mainWindow,
       get settings() { return settings },
@@ -781,6 +786,7 @@ const initMain = async (): Promise<void> => {
       updates: hotUpdater,
       pet: petController ?? undefined,
       triageBroker: triageBroker ?? undefined,
+      subscriptions: subscriptionManager ?? undefined,
       get agents() { return agents },
       set agents(value) { agents = value },
       get presets() { return presets },
@@ -846,6 +852,8 @@ app.on('before-quit', (event) => {
     await runner?.shutdown()
     triageBroker?.shutdown()
     triageBroker = null
+    subscriptionManager?.dispose()
+    subscriptionManager = null
     await sidecarManager?.stop()
     petController?.dispose()
     petController = null

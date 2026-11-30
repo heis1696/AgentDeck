@@ -5,6 +5,7 @@ import type { TriageAssessInput, TriageAssessResult } from './triage'
 import type { Meeting, MeetingCreateInput, MeetingTurnDetail, MeetingTurnReadQuery, MeetingTurnPage, MeetingMemberExecutions } from './meeting'
 import type { PackAssets, PetGenDone, PetGenProgress, PetGenStartInput } from './pet'
 import type { PetDragPosition, PetSayPayload, PetStateSnapshot, PetThrowVelocity, PetWindowEvent } from './pet'
+import type { OAuthStartResult, OAuthStatusResult, PresetProbeResult, SubscriptionAccountView, SubscriptionProvider } from './subscriptions'
 export type { MeetingCreateInput } from './meeting'
 import type {
   CatalogEntry,
@@ -392,6 +393,19 @@ export interface AgentDeckApi {
   }
   runtimes: { snapshot: () => Promise<RuntimeSnapshot[]> }
   analytics: { summary: (input?: { since?: number; until?: number }) => Promise<AnalyticsSummary> }
+  subscriptions?: {
+    list: () => Promise<SubscriptionAccountView[]>
+    scanLocal: () => Promise<{ accounts: SubscriptionAccountView[]; discoveredCount: number }>
+    refreshQuota: (accountId?: string) => Promise<SubscriptionAccountView[]>
+    startOAuth: (provider: 'claude' | 'codex') => Promise<OAuthStartResult>
+    oauthStatus: (sessionId: string) => Promise<OAuthStatusResult>
+    submitOAuthCallback: (sessionId: string, callbackOrCode: string) => Promise<{ ok: boolean; account?: SubscriptionAccountView; error?: string }>
+    cancelOAuth: (sessionId: string) => Promise<{ ok: boolean }>
+    importAuthFile: () => Promise<{ ok: boolean; account?: SubscriptionAccountView; error?: string }>
+    addManualToken: (input: { provider: SubscriptionProvider; label: string; token: string; accountId?: string }) => Promise<{ ok: boolean; account?: SubscriptionAccountView; error?: string }>
+    remove: (accountId: string) => Promise<{ ok: boolean; error?: string }>
+    probePreset: (presetId: string) => Promise<PresetProbeResult>
+  }
   sidecar: {
     status: () => Promise<SidecarSnapshot | null>
     sync: () => Promise<unknown>

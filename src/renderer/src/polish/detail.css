@@ -177,7 +177,7 @@
 .detail-page .detail-main > .tabs button.active {
   color: var(--text);
   border-bottom-color: var(--accent);
-  background: color-mix(in srgb, var(--accent-soft) 55%, transparent);
+  background: linear-gradient(180deg, transparent 0%, var(--accent-soft) 100%);
   box-shadow: none;
   font-weight: var(--weight-semibold);
 }
@@ -189,21 +189,22 @@
 }
 .detail-page .detail-main > .tabs button:disabled:hover { background: transparent; color: var(--text-faint); }
 
-/* 顶部任务标签条（TabBar）：去掉深色内阴影胶囊，改浅底 + accent 底线 */
+/* 顶部任务标签条（TabBar）：浮起卡感 + 顶部轻强调 */
 .detail-page .tab-bar .tab {
   border-color: transparent;
   border-bottom: 0;
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text-dim);
   transition: color var(--duration-base) var(--ease-in-out), background var(--duration-base) var(--ease-in-out), box-shadow var(--duration-base) var(--ease-in-out);
 }
 .detail-page .tab-bar .tab:hover { color: var(--text); background: var(--bg-hover); }
 .detail-page .tab-bar .tab.active {
-  border-color: transparent;
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-weight: 600;
-  box-shadow: inset 0 -2px 0 var(--accent);
+  border-color: var(--border);
+  background: var(--card-bg);
+  color: var(--text);
+  font-weight: var(--weight-semibold);
+  box-shadow: inset 0 2px 0 var(--accent), var(--card-shadow);
 }
 .detail-page .tab-bar .tab.active .dot { box-shadow: 0 0 0 3px var(--accent-soft); }
 
@@ -644,17 +645,16 @@ body.float-dragging .float-window-head { cursor: grabbing; }
   width: 100%;
   padding: 10px var(--page-gutter) 12px;
   border-top: 1px solid var(--border-subtle);
-  background: color-mix(in srgb, var(--bg) 90%, transparent);
-  backdrop-filter: blur(8px);
+  background: color-mix(in srgb, var(--bg) 95%, var(--app-shell));
 }
 .detail-page .detail-main > .followup .followup-shell {
   display: flex;
   flex-direction: column;
   width: 100%;
   border: 1px solid var(--composer-border);
-  border-radius: var(--radius-md);
-  background: var(--composer-bg);
-  box-shadow: var(--bubble-inset);
+  border-radius: var(--radius-lg);
+  background: var(--card-bg);
+  box-shadow: var(--card-shadow);
   transition: border-color var(--duration-quick) var(--ease-in-out), box-shadow var(--duration-quick) var(--ease-in-out);
 }
 .detail-page .detail-main > .followup .followup-shell:focus-within {
@@ -720,17 +720,17 @@ body.float-dragging .float-window-head { cursor: grabbing; }
   font-weight: var(--weight-semibold);
 }
 
-/* ---------- 任务标签条：历史代际的 --surface-1 无亮色映射，收敛为画布令牌 ---------- */
+/* ---------- 任务标签条：与主壳层同色调 ---------- */
 .tab-bar,
 html.light .tab-bar {
-  background: var(--bg);
+  background: var(--app-shell);
   border-bottom-color: var(--border);
 }
 .tab.active,
 html.light .tab.active {
-  background: var(--bg-raised);
-  border-color: var(--border-strong);
-  box-shadow: inset 0 2px 0 var(--accent);
+  background: var(--card-bg);
+  border-color: var(--border);
+  box-shadow: inset 0 2px 0 var(--accent), var(--card-shadow);
 }
 .tab-close:hover { background: var(--bg-hover); }
 /* Structured meeting panel: a compact status rail for repeated Issue review. */
@@ -896,8 +896,8 @@ html.light .tab.active {
   min-height: 30px;
   padding: 0 var(--page-gutter);
   overflow: hidden;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-raised);
+  border-bottom: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-raised) 88%, var(--bg));
   color: var(--text-dim);
   font-size: var(--text-micro);
   font-variant-numeric: tabular-nums;
@@ -1406,13 +1406,13 @@ html:root :is(.detail-body, .result, .git-pane, .issue-timeline, .float-window)
   background: var(--bubble-agent-bg);
   border: 1px solid var(--bubble-agent-border);
   border-radius: var(--radius-bubble) var(--radius-bubble) var(--radius-bubble) var(--radius-bubble-tail);
-  box-shadow: var(--bubble-inset);
+  box-shadow: var(--card-shadow);
   padding: 13px 16px;
 }
 .log.chat .bubble.agent.is-final {
   border-color: var(--bubble-agent-final-border);
-  background: color-mix(in srgb, var(--bubble-agent-bg) 96%, var(--accent) 4%);
-  box-shadow: inset 3px 0 0 var(--accent), var(--bubble-inset);
+  background: var(--bubble-agent-final-bg);
+  box-shadow: inset 3px 0 0 var(--accent), var(--card-shadow);
 }
 .log.chat .bubble-usage {
   display: inline-flex;

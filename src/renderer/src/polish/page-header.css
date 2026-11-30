@@ -6,8 +6,8 @@ header.view-header[data-page-header] {
   flex: 0 0 auto;
   min-height: 72px;
   padding: var(--space-4) 24px;
-  border-bottom: 1px solid var(--border);
-  background-color: var(--bg-raised);
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--header-bg);
   color: var(--text);
   position: relative;
 }
@@ -32,6 +32,8 @@ header.view-header[data-page-header] .view-header-icon {
   flex: 0 0 auto;
   width: 20px;
   height: 20px;
+  border-radius: var(--radius-xs);
+  background: var(--accent-soft);
   color: var(--accent);
 }
 header.view-header[data-page-header] .view-header-icon svg { width: 16px; height: 16px; }
@@ -44,16 +46,21 @@ header.view-header[data-page-header] .view-header-title {
   font-size: var(--text-page-title);
   font-weight: var(--weight-semibold);
   line-height: var(--leading-page-title);
-  letter-spacing: 0;
+  letter-spacing: -0.02em;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 header.view-header[data-page-header] .view-header-count {
   flex: 0 0 auto;
-  min-width: 20px;
+  min-width: 22px;
+  padding: 2px 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-raised);
   color: var(--text-dim);
-  font: var(--weight-medium) var(--text-caption)/var(--leading-tight) var(--font-mono);
+  font: var(--weight-medium) var(--text-micro)/var(--leading-tight) var(--font-mono);
   font-variant-numeric: tabular-nums;
+  text-align: center;
 }
 header.view-header[data-page-header] .view-header-meta {
   flex: 1 1 auto;

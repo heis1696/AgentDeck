@@ -159,7 +159,15 @@ function WorkerDetail({ task, onOpen, readOnly, dockRootId, execution }: { task:
         <span className="worker-pane-backend">{task.backend}</span>
         <span className="worker-pane-item" title={timeTitle}>⏱ {duration ? fmtDuration(duration) : '—'}</span>
         <span className="worker-pane-item">{turns.length} 回合</span>
-        {!readOnly && task.usage && <span className="worker-pane-item" title={`输入 ${task.usage.inputTokens.toLocaleString()} · 输出 ${task.usage.outputTokens.toLocaleString()}`}>{fmtTokens(task.usage.inputTokens + task.usage.outputTokens)} tokens</span>}
+        {!readOnly && task.usage && (() => {
+          const io = (task.usage.inputTokens || 0) + (task.usage.outputTokens || 0)
+          const total = Math.max(task.usage.totalTokens || 0, io)
+          if (total <= 0) return null
+          const tip = io > 0
+            ? `输入 ${task.usage.inputTokens.toLocaleString()} · 输出 ${task.usage.outputTokens.toLocaleString()}${total > io ? ` · 总计 ${total.toLocaleString()}` : ''}`
+            : `总计 ${total.toLocaleString()} tokens`
+          return <span className="worker-pane-item" title={tip}>{fmtTokens(total)} tokens</span>
+        })()}
         {lastEventAt > 0 && <span className="worker-pane-item">最近 {fmtTime(lastEventAt)}</span>}
         <span className="worker-pane-readonly">{readOnly ? '历史只读' : permission ? '等待审批' : '只读'}</span>
       </div>

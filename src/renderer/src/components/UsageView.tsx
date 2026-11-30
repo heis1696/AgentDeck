@@ -3,7 +3,8 @@ import { Activity, AlertTriangle, CheckCircle2, CircleAlert, Coins, Gauge, Refre
 import { bridge, fmtDuration, fmtTime, fmtTokens } from '../api'
 import { PageHeader } from '../ui/PageHeader'
 import { EmptyState } from '../ui/EmptyState'
-import type { AnalyticsSummary } from '../../../shared/types'
+import { SubscriptionModals, SubscriptionPanel, useSubscriptionMonitor } from './usage/SubscriptionPanel'
+import type { AnalyticsSummary, UsageAggregate } from '../../../shared/types'
 
 /** 运行时分布的固定色板（按占比顺序取色，与状态色无冲突） */
 const BACKEND_HUES = [
@@ -35,44 +36,63 @@ interface TrendBucket {
   failed: number
   inputTokens: number
   outputTokens: number
+  totalTokens: number
 }
 
 const pad2 = (n: number) => `${n}`.padStart(2, '0')
 const dayKeyOf = (d: Date) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
+const resolvedTokens = (u: Pick<UsageAggregate, 'inputTokens' | 'outputTokens' | 'totalTokens'>): number =>
+  Math.max(u.totalTokens || 0, (u.inputTokens || 0) + (u.outputTokens || 0))
+const fmtCost = (usd: number): string => (usd <= 0 ? '—' : usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`)
 
-/** 把每日序列装进图表桶：7/30 天按天补零；「全部」跨度 >60 天时并成月桶。
- *  右边界取快照自己的 until，而不是渲染时刻的 now：陈旧快照按今天的日期补零，
- *  会把「它只统计到那天」伪装成「这些天确实没有消耗」，也会随重渲染漂移。 */
+/** 把每日序列装进图表桶：7/30 天按自然日补零；「全部」跨度 >60 天时真正按月聚合并成月桶。
+ *  右边界取快照自己的 until，而不是渲染时刻的 now。 */
 function buildTrend(summary: AnalyticsSummary | null, range: Range, end: number): TrendBucket[] {
   const byDay = summary?.byDay ?? []
   if (!byDay.length) return []
-  const byKey = new Map(byDay.map((d) => [d.date, d]))
   const last = new Date(end)
   const first = new Date(`${byDay[0].date}T00:00:00`)
-  const spanDays = Math.round((last.getTime() - first.getTime()) / 86_400_000)
+  const endDay = new Date(last.getFullYear(), last.getMonth(), last.getDate())
+  const spanDays = Math.round((endDay.getTime() - first.getTime()) / 86_400_000)
   const monthMode = range === 'all' && spanDays > 60
   const buckets: TrendBucket[] = []
   if (monthMode) {
+    const byMonth = new Map<string, { runs: number; failed: number; inputTokens: number; outputTokens: number; totalTokens: number }>()
+    for (const d of byDay) {
+      const monthKey = d.date.slice(0, 7)
+      const prev = byMonth.get(monthKey) ?? { runs: 0, failed: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0 }
+      prev.runs += d.runs
+      prev.failed += d.failed
+      prev.inputTokens += d.inputTokens
+      prev.outputTokens += d.outputTokens
+      prev.totalTokens += resolvedTokens(d)
+      byMonth.set(monthKey, prev)
+    }
     const start = new Date(first.getFullYear(), first.getMonth(), 1)
-    const stop = new Date(last.getFullYear(), last.getMonth(), 1)
-    for (const cursor = new Date(start); cursor <= stop; cursor.setMonth(cursor.getMonth() + 1)) {
+    const stop = new Date(endDay.getFullYear(), endDay.getMonth(), 1)
+    const multiYear = start.getFullYear() !== stop.getFullYear()
+    for (let cursor = new Date(start); cursor <= stop; cursor = new Date(cursor.getFullYear(), cursor.getMonth() + 1, 1)) {
       const key = `${cursor.getFullYear()}-${pad2(cursor.getMonth() + 1)}`
-      const row = byKey.get(key)
+      const row = byMonth.get(key)
       buckets.push({
         key,
-        label: `${cursor.getMonth() + 1}月`,
+        label: multiYear ? `${String(cursor.getFullYear()).slice(2)}/${pad2(cursor.getMonth() + 1)}` : `${cursor.getMonth() + 1}月`,
         full: key,
         runs: row?.runs ?? 0,
         failed: row?.failed ?? 0,
         inputTokens: row?.inputTokens ?? 0,
-        outputTokens: row?.outputTokens ?? 0
+        outputTokens: row?.outputTokens ?? 0,
+        totalTokens: row?.totalTokens ?? 0
       })
     }
   } else {
-    const start = range === '7d' ? new Date(last.getTime() - 6 * 86_400_000)
-      : range === '30d' ? new Date(last.getTime() - 29 * 86_400_000)
-      : new Date(`${byDay[0].date}T00:00:00`)
-    for (const cursor = new Date(start); cursor <= last; cursor.setDate(cursor.getDate() + 1)) {
+    const byKey = new Map(byDay.map((d) => [d.date, d]))
+    const startDay = range === '7d'
+      ? new Date(endDay.getFullYear(), endDay.getMonth(), endDay.getDate() - 6)
+      : range === '30d'
+        ? new Date(endDay.getFullYear(), endDay.getMonth(), endDay.getDate() - 29)
+        : new Date(first.getFullYear(), first.getMonth(), first.getDate())
+    for (let cursor = new Date(startDay); cursor <= endDay; cursor = new Date(cursor.getFullYear(), cursor.getMonth(), cursor.getDate() + 1)) {
       const key = dayKeyOf(cursor)
       const row = byKey.get(key)
       buckets.push({
@@ -82,52 +102,114 @@ function buildTrend(summary: AnalyticsSummary | null, range: Range, end: number)
         runs: row?.runs ?? 0,
         failed: row?.failed ?? 0,
         inputTokens: row?.inputTokens ?? 0,
-        outputTokens: row?.outputTokens ?? 0
+        outputTokens: row?.outputTokens ?? 0,
+        totalTokens: row ? resolvedTokens(row) : 0
       })
     }
   }
   return buckets
 }
 
-/** Catmull-Rom → 三次贝塞尔，产出平滑曲线 path */
-function smoothPath(pts: Array<[number, number]>): string {
-  if (!pts.length) return ''
-  if (pts.length === 1) return `M ${pts[0][0]},${pts[0][1]}`
-  let d = `M ${pts[0][0]},${pts[0][1]}`
-  for (let i = 0; i < pts.length - 1; i++) {
-    const p0 = pts[Math.max(0, i - 1)]
-    const p1 = pts[i]
-    const p2 = pts[i + 1]
-    const p3 = pts[Math.min(pts.length - 1, i + 2)]
-    const c1x = p1[0] + (p2[0] - p0[0]) / 6
-    const c1y = p1[1] + (p2[1] - p0[1]) / 6
-    const c2x = p2[0] - (p3[0] - p1[0]) / 6
-    const c2y = p2[1] - (p3[1] - p1[1]) / 6
-    d += ` C ${c1x.toFixed(2)},${c1y.toFixed(2)} ${c2x.toFixed(2)},${c2y.toFixed(2)} ${p2[0].toFixed(2)},${p2[1].toFixed(2)}`
+/** Fritsch-Carlson 单调三次样条：平滑且保证在谷底与尖峰处绝不越界下穿基线 */
+function smoothPath(pts: Array<[number, number]>, minY: number, maxY: number): { line: string; startX: number; endX: number } {
+  if (!pts.length) return { line: '', startX: 0, endX: 0 }
+  if (pts.length === 1) {
+    const [x, y] = pts[0]
+    const x1 = Math.max(0, x - 220)
+    const x2 = Math.min(CHART_W, x + 220)
+    return {
+      line: `M ${x1.toFixed(2)},${y.toFixed(2)} L ${x2.toFixed(2)},${y.toFixed(2)}`,
+      startX: x1,
+      endX: x2
+    }
   }
-  return d
+  const n = pts.length
+  const dx: number[] = []
+  const delta: number[] = []
+  for (let i = 0; i < n - 1; i++) {
+    const d = Math.max(1e-6, pts[i + 1][0] - pts[i][0])
+    dx.push(d)
+    delta.push((pts[i + 1][1] - pts[i][1]) / d)
+  }
+  const m = new Array<number>(n).fill(0)
+  m[0] = delta[0]
+  m[n - 1] = delta[n - 2]
+  for (let i = 1; i < n - 1; i++) {
+    if (delta[i - 1] === 0 || delta[i] === 0 || Math.sign(delta[i - 1]) !== Math.sign(delta[i])) {
+      m[i] = 0
+    } else {
+      m[i] = (delta[i - 1] + delta[i]) / 2
+    }
+  }
+  for (let i = 0; i < n - 1; i++) {
+    if (delta[i] === 0) {
+      m[i] = 0
+      m[i + 1] = 0
+      continue
+    }
+    const a = m[i] / delta[i]
+    const b = m[i + 1] / delta[i]
+    const h = Math.hypot(a, b)
+    if (h > 3) {
+      const t = 3 / h
+      m[i] = t * a * delta[i]
+      m[i + 1] = t * b * delta[i]
+    }
+  }
+  const clampY = (y: number) => Math.min(maxY, Math.max(minY, y))
+  let d = `M ${pts[0][0].toFixed(2)},${pts[0][1].toFixed(2)}`
+  for (let i = 0; i < n - 1; i++) {
+    const step = dx[i] / 3
+    const c1x = pts[i][0] + step
+    const c1y = clampY(pts[i][1] + m[i] * step)
+    const c2x = pts[i + 1][0] - step
+    const c2y = clampY(pts[i + 1][1] - m[i + 1] * step)
+    d += ` C ${c1x.toFixed(2)},${c1y.toFixed(2)} ${c2x.toFixed(2)},${c2y.toFixed(2)} ${pts[i + 1][0].toFixed(2)},${pts[i + 1][1].toFixed(2)}`
+  }
+  return { line: d, startX: pts[0][0], endX: pts[n - 1][0] }
 }
 
 const CHART_W = 1000
 const CHART_H = 230
-const PAD_TOP = 18
-const PAD_BOTTOM = 12
+const PAD_TOP = 20
+const PAD_BOTTOM = 14
 
-/** SVG 面积趋势图：平滑曲线 + 渐变填充 + 峰值光点 + 失败日红刻度；HTML 覆盖层负责交互 */
+/** SVG 面积趋势图：单调平滑曲线 + 渐变填充 + 输出对比线 + 峰值光点 + 失败日红刻度；HTML 覆盖层负责点位与悬停提示 */
 function TrendChart({ buckets, peak }: { buckets: TrendBucket[]; peak: number }) {
+  const [hoveredIdx, setHoveredIdx] = useState<number | null>(null)
+  const scalePeak = Math.max(1, peak)
+  const baselineY = CHART_H - PAD_BOTTOM
+  const plotH = CHART_H - PAD_TOP - PAD_BOTTOM
   const points = buckets.map((b, i) => {
-    const x = (i + 0.5) / buckets.length * CHART_W
-    const v = b.inputTokens + b.outputTokens
-    const y = CHART_H - PAD_BOTTOM - (v / peak) * (CHART_H - PAD_TOP - PAD_BOTTOM)
+    const x = ((i + 0.5) / buckets.length) * CHART_W
+    const v = b.totalTokens
+    const y = baselineY - (v / scalePeak) * plotH
     return { x, y, v }
   })
-  const line = smoothPath(points.map((p) => [p.x, p.y]))
-  const area = `${line} L ${points[points.length - 1].x.toFixed(2)},${CHART_H - PAD_BOTTOM} L ${points[0].x.toFixed(2)},${CHART_H - PAD_BOTTOM} Z`
+  const hasOutputSeries = buckets.some((b) => b.outputTokens > 0)
+  const outPoints = hasOutputSeries
+    ? buckets.map((b, i) => ({
+        x: ((i + 0.5) / buckets.length) * CHART_W,
+        y: baselineY - (b.outputTokens / scalePeak) * plotH
+      }))
+    : []
+  const primary = smoothPath(points.map((p) => [p.x, p.y]), PAD_TOP, baselineY)
+  const outLine = hasOutputSeries ? smoothPath(outPoints.map((p) => [p.x, p.y]), PAD_TOP, baselineY).line : ''
+  const area = primary.line
+    ? `${primary.line} L ${primary.endX.toFixed(2)},${baselineY} L ${primary.startX.toFixed(2)},${baselineY} Z`
+    : ''
   const peakIndex = peak > 0 ? points.findIndex((p) => p.v === peak) : -1
   const labelStep = Math.max(1, Math.ceil(buckets.length / 8))
-  return <div className="us-chart">
+  const hovered = hoveredIdx !== null ? buckets[hoveredIdx] : null
+  const hoveredPt = hoveredIdx !== null ? points[hoveredIdx] : null
+
+  return <div className="us-chart" onMouseLeave={() => setHoveredIdx(null)}>
     <div className="us-chart-head">
-      <span className="us-legend"><i className="us-dot us-dot-in" />输入<i className="us-dot us-dot-out" />输出<i className="us-dot us-dot-fail" />失败日</span>
+      <span className="us-legend">
+        <i className="us-dot us-dot-total" />总消耗
+        {hasOutputSeries ? <><i className="us-dot us-dot-out" />输出</> : null}
+        <i className="us-dot us-dot-fail" />失败日
+      </span>
       <span className="us-chart-max">峰值 {fmtTokens(peak)}</span>
     </div>
     <div className="us-chart-plot">
@@ -139,22 +221,53 @@ function TrendChart({ buckets, peak }: { buckets: TrendBucket[]; peak: number })
           </linearGradient>
         </defs>
         {[0.25, 0.5, 0.75].map((f) => {
-          const y = PAD_TOP + f * (CHART_H - PAD_TOP - PAD_BOTTOM)
+          const y = PAD_TOP + f * plotH
           return <line key={f} className="us-gridline" x1="0" x2={CHART_W} y1={y} y2={y} />
         })}
-        <path className="us-area" d={area} fill="url(#us-area-fill)" />
-        {line ? <path className="us-line" d={line} pathLength={1} /> : null}
+        {area ? <path className="us-area" d={area} fill="url(#us-area-fill)" /> : null}
+        {outLine ? <path className="us-line-out" d={outLine} pathLength={1} /> : null}
+        {primary.line ? <path className="us-line" d={primary.line} pathLength={1} /> : null}
       </svg>
       <div className="us-chart-overlay" aria-hidden>
-        {points.map((p, i) => <span key={buckets[i].key} className="us-pline" style={{ left: `${p.x / CHART_W * 100}%`, bottom: `${(CHART_H - p.y) / CHART_H * 100}%` }} />)}
-        {peakIndex >= 0 ? <span className="us-peak-pin" style={{ left: `${points[peakIndex].x / CHART_W * 100}%`, bottom: `${(CHART_H - points[peakIndex].y) / CHART_H * 100}%` }} /> : null}
-        {buckets.map((b, i) => b.failed ? <span key={`f-${b.key}`} className="us-fail-pin" style={{ left: `${(i + 0.5) / buckets.length * 100}%` }} /> : null)}
+        {points.map((p, i) => (
+          <span
+            key={buckets[i].key}
+            className="us-pline"
+            style={{ left: `${(p.x / CHART_W) * 100}%`, top: `${(p.y / CHART_H) * 100}%` }}
+          />
+        ))}
+        {peakIndex >= 0 ? (
+          <span
+            className="us-peak-pin"
+            style={{ left: `${(points[peakIndex].x / CHART_W) * 100}%`, top: `${(points[peakIndex].y / CHART_H) * 100}%` }}
+          />
+        ) : null}
+        {buckets.map((b, i) => b.failed ? (
+          <span key={`f-${b.key}`} className="us-fail-pin" style={{ left: `${((i + 0.5) / buckets.length) * 100}%` }} />
+        ) : null)}
+        {hovered && hoveredPt ? (
+          <div
+            className={`us-chart-tip ${hoveredPt.x > CHART_W * 0.65 ? 'is-left' : ''}`}
+            style={{ left: `${(hoveredPt.x / CHART_W) * 100}%` }}
+          >
+            <strong>{hovered.full}</strong>
+            <span>总计 {fmtTokens(hovered.totalTokens)} tokens</span>
+            {(hovered.inputTokens > 0 || hovered.outputTokens > 0) ? (
+              <span>入 {fmtTokens(hovered.inputTokens)} · 出 {fmtTokens(hovered.outputTokens)}</span>
+            ) : null}
+            <span>{hovered.runs} 次运行{hovered.failed ? ` · 失败 ${hovered.failed}` : ''}</span>
+          </div>
+        ) : null}
       </div>
       <div className="us-chart-cols">
-        {buckets.map((b, i) => {
-          const amount = b.inputTokens + b.outputTokens
-          return <div key={b.key} className="us-chart-col" title={`${b.full} · ${fmtTokens(amount)} tokens · ${b.runs} 次运行${b.failed ? ` · 失败 ${b.failed}` : ''}`} />
-        })}
+        {buckets.map((b, i) => (
+          <div
+            key={b.key}
+            className="us-chart-col"
+            onMouseEnter={() => setHoveredIdx(i)}
+            title={`${b.full} · ${fmtTokens(b.totalTokens)} tokens · ${b.runs} 次运行${b.failed ? ` · 失败 ${b.failed}` : ''}`}
+          />
+        ))}
       </div>
     </div>
     <div className="us-chart-x">
@@ -171,11 +284,14 @@ export function UsageView() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const requestSeq = useRef(0)
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (opts?: { silent?: boolean }) => {
     const request = ++requestSeq.current
     const requested = range
-    const since = range === 'all' ? undefined : Date.now() - (range === '7d' ? 7 : 30) * 86_400_000
-    setLoading(true)
+    const now = new Date()
+    const since = range === 'all'
+      ? undefined
+      : new Date(now.getFullYear(), now.getMonth(), now.getDate() - (range === '7d' ? 6 : 29)).getTime()
+    if (!opts?.silent) setLoading(true)
     try {
       const next = await bridge.analytics.summary({ since })
       if (request !== requestSeq.current) return
@@ -184,18 +300,27 @@ export function UsageView() {
     } catch (cause) {
       if (request === requestSeq.current) setError(cause instanceof Error ? cause.message : String(cause))
     } finally {
-      if (request === requestSeq.current) setLoading(false)
+      if (request === requestSeq.current && !opts?.silent) setLoading(false)
     }
   }, [range])
   useEffect(() => {
     void refresh()
-    const off = bridge.tasks.onUpdated(() => { void refresh() })
+    let debounceTimer: ReturnType<typeof setTimeout> | undefined
+    const scheduleSilentRefresh = () => {
+      if (debounceTimer) clearTimeout(debounceTimer)
+      debounceTimer = setTimeout(() => { void refresh({ silent: true }) }, 400)
+    }
+    const offUpdated = bridge.tasks.onUpdated(scheduleSilentRefresh)
+    const offDeleted = bridge.tasks.onDeleted?.(scheduleSilentRefresh)
     return () => {
       requestSeq.current++
-      off()
+      if (debounceTimer) clearTimeout(debounceTimer)
+      offUpdated()
+      offDeleted?.()
     }
   }, [refresh])
 
+  const subscriptionMonitor = useSubscriptionMonitor()
   // 图表桶用快照自己的范围与 until（不是当前选中范围、也不是渲染时刻）：
   // 它必须在早退分支之前求值——React 要求每次渲染的 hooks 数量一致
   const trendSummary = snapshot?.summary ?? null
@@ -224,17 +349,20 @@ export function UsageView() {
   const scope = snapshot.range
   const scopeSwitching = scope !== range
   const total = summary.totals
-  // 区间快照会因切换范围、删除任务或统计重算而合法下降；不适用 Math.max(prev, next) 锁定。
-  // 若增加同范围、无重置语义的实时累计值，可用 display = Math.max(prev, next)，显式重置时须清空 prev。
-  const tokens = total.inputTokens + total.outputTokens
-  const failureRate = total.runs ? Math.round(total.failed / total.runs * 100) : 0
+  const tokens = resolvedTokens(total)
+  const ioTokens = (total.inputTokens || 0) + (total.outputTokens || 0)
+  const hasFailures = total.failed > 0
+  const rawFailureRate = total.runs ? (total.failed / total.runs) * 100 : 0
+  const failureRateText = total.runs === 0 ? '0' : (hasFailures && rawFailureRate < 1 ? '<1' : String(Math.round(rawFailureRate)))
   const avgDuration = total.runs ? total.durationMs / total.runs : 0
-  const costPerMTok = tokens ? total.costUsd / (tokens / 1_000_000) : 0
+  const avgDurationText = avgDuration >= 500 ? fmtDuration(avgDuration) : ''
+  const billedTokens = summary.byBackend.reduce((sum, row) => sum + (row.costUsd > 0 ? resolvedTokens(row) : 0), 0) || tokens
+  const costPerMTok = billedTokens && total.costUsd ? total.costUsd / (billedTokens / 1_000_000) : 0
   // runs 覆盖该范围内所有运行记录：完成/失败/取消之外的都是仍在进行（或排队）的
   const pending = Math.max(0, total.runs - total.completed - total.failed - total.cancelled)
-  const trendPeak = Math.max(1, ...trend.map((b) => b.inputTokens + b.outputTokens))
-  const backendTotal = Math.max(1, summary.byBackend.reduce((sum, row) => sum + row.inputTokens + row.outputTokens, 0))
-  const agentTokenMax = Math.max(1, ...summary.byAgent.map((row) => row.inputTokens + row.outputTokens))
+  const trendPeak = Math.max(0, ...trend.map((b) => b.totalTokens))
+  const backendTotal = Math.max(1, summary.byBackend.reduce((sum, row) => sum + resolvedTokens(row), 0))
+  const agentTokenMax = Math.max(1, ...summary.byAgent.map((row) => resolvedTokens(row)))
 
   return <div className="psh-page">
     {/* 唯一主标题：KPI 数值走 us-stat-figure，不会被页题排版接管 */}
@@ -266,32 +394,37 @@ export function UsageView() {
             <span className="us-stat-icon"><Coins size={15} /></span>
             <div className="us-stat-figure us-tokens">{fmtTokens(tokens)}</div>
             <span className="us-stat-label">Tokens 总消耗</span>
-            <span className="us-stat-sub">输入 {fmtTokens(total.inputTokens)} · 输出 {fmtTokens(total.outputTokens)}</span>
+            <span className="us-stat-sub">{ioTokens > 0
+              ? `输入 ${fmtTokens(total.inputTokens)} · 输出 ${fmtTokens(total.outputTokens)}${tokens > ioTokens ? ' · 含未拆分' : ''}`
+              : tokens > 0 ? `总计 ${fmtTokens(tokens)}（仅上报总量）` : '输入 0 · 输出 0'}</span>
           </div>
           <div className="us-stat">
             <span className="us-stat-icon"><Wallet size={15} /></span>
-            <div className="us-stat-figure">{total.costUsd ? <>$<span className="us-figure-unit">{total.costUsd.toFixed(2)}</span></> : '—'}</div>
+            <div className="us-stat-figure">{total.costUsd > 0 ? <>$<span className="us-figure-unit">{total.costUsd < 0.01 ? total.costUsd.toFixed(4) : total.costUsd.toFixed(2)}</span></> : '—'}</div>
             <span className="us-stat-label">预估成本</span>
-            <span className="us-stat-sub">{tokens && total.costUsd ? `$${costPerMTok.toFixed(3)} / 1M tok` : '暂无计费数据'}</span>
+            <span className="us-stat-sub">{billedTokens && total.costUsd ? `$${costPerMTok.toFixed(3)} / 1M tok` : '暂无计费数据'}</span>
           </div>
           <div className="us-stat">
             <span className="us-stat-icon"><Activity size={15} /></span>
             <div className="us-stat-figure">{total.runs}</div>
             <span className="us-stat-label">运行次数</span>
             <span className="us-stat-sub">{total.runs
-              ? <>成功 {total.completed} · 失败 {total.failed}{total.cancelled ? <> · 取消 {total.cancelled}</> : null}{pending ? <> · 进行中 {pending}</> : null} · 均次 {fmtDuration(avgDuration)}</>
+              ? <>成功 {total.completed} · 失败 {total.failed}{total.cancelled ? <> · 取消 {total.cancelled}</> : null}{pending ? <> · 进行中 {pending}</> : null}{avgDurationText ? <> · 均次 {avgDurationText}</> : null}</>
               : '该时段没有运行'}</span>
           </div>
           <div className="us-stat us-stat-ring">
-            <span className={`us-ring ${total.runs === 0 ? 'is-idle' : failureRate > 0 ? 'is-bad' : 'is-ok'}`}>
+            <span className={`us-ring ${total.runs === 0 ? 'is-idle' : hasFailures ? 'is-bad' : 'is-ok'}`}>
               <svg viewBox="0 0 48 48" width="54" height="54">
                 <circle className="us-ring-bg" cx="24" cy="24" r="20" fill="none" strokeWidth="4.5" />
-                <circle
-                  className="us-ring-arc" cx="24" cy="24" r="20" fill="none" strokeWidth="4.5" strokeLinecap="round"
-                  strokeDasharray={`${125.66 * failureRate / 100} 125.66`} transform="rotate(-90 24 24)"
-                />
+                {total.runs > 0 ? (
+                  <circle
+                    className="us-ring-arc" cx="24" cy="24" r="20" fill="none" strokeWidth="4.5" strokeLinecap="round"
+                    strokeDasharray={!hasFailures ? '125.66 125.66' : `${Math.max(4, (125.66 * rawFailureRate) / 100)} 125.66`}
+                    transform="rotate(-90 24 24)"
+                  />
+                ) : null}
               </svg>
-              <b>{failureRate}<small>%</small></b>
+              <b>{failureRateText}<small>%</small></b>
             </span>
             <span className="us-ring-side">
               <span className="us-stat-label">失败率</span>
@@ -312,6 +445,8 @@ export function UsageView() {
           : <div className="us-trend-empty">「{RANGE_LABEL[scope]}」没有消耗记录{scope === 'all' ? '。' : '，切到更大范围看看。'}</div>}
       </section>
 
+      <SubscriptionPanel state={subscriptionMonitor} />
+
       <div className="us-grid">
         <section className="us-panel">
           <div className="us-panel-head"><h3><AlertTriangle size={13} className="us-hicon us-hicon-err" />失败构成</h3><span className="us-subtle">{summary.errors.length ? `${summary.errors.length} 类错误` : total.runs ? '没有失败记录' : '没有运行记录'}</span></div>
@@ -322,7 +457,7 @@ export function UsageView() {
                 <span className="us-mix-rank">{index + 1}</span>
                 <span className="us-mix-info">
                   <b>{error.title}</b>
-                  <small><i className={error.retryable ? 'us-chip us-chip-retry' : 'us-chip'}>{error.retryable ? '可重试' : error.code}</i></small>
+                  <small><i className={error.retryable ? 'us-chip us-chip-retry' : 'us-chip'}>{error.retryable ? '可重试' : (error.code === 'unknown' ? '未知错误' : error.code)}</i></small>
                 </span>
                 <span className="us-mix-track"><i style={{ width: `${Math.max(6, error.count / max * 100)}%` }} /></span>
                 <b className="us-mix-count">{error.count}</b>
@@ -334,14 +469,14 @@ export function UsageView() {
           <div className="us-panel-head"><h3><Server size={13} className="us-hicon" />按运行时</h3><span className="us-subtle">运行次数与 token 占比</span></div>
           {summary.byBackend.length ? <div className="us-back">
             {summary.byBackend.map((row, index) => {
-              const amount = row.inputTokens + row.outputTokens
+              const amount = resolvedTokens(row)
               const share = amount / backendTotal * 100
               const shareText = share > 0 && share < 1 ? '<1' : Math.round(share)
               const hue = BACKEND_HUES[index % BACKEND_HUES.length]
               return <div className="us-back-row" key={row.key} style={{ '--d': `${index * 50}ms`, '--hue': hue } as React.CSSProperties}>
                 <span className="us-back-name"><i />{row.label}</span>
                 <span className="us-back-meta">{row.runs} 次</span>
-                <span className="us-back-track"><i style={{ width: `${Math.max(share, 2)}%` }} /></span>
+                <span className="us-back-track">{amount > 0 ? <i style={{ width: `${Math.max(share, 2)}%` }} /> : null}</span>
                 <b className="us-back-share">{shareText}%</b>
                 <span className="us-back-tokens">{fmtTokens(amount)}</span>
               </div>
@@ -356,12 +491,12 @@ export function UsageView() {
           <thead><tr><th className="us-num">#</th><th>队员</th><th className="us-num">运行</th><th className="us-num">成功</th><th className="us-num">失败</th><th>Tokens</th><th className="us-num">成本</th><th className="us-num">用时</th></tr></thead>
           <tbody>
             {summary.byAgent.map((row, index) => {
-              const amount = row.inputTokens + row.outputTokens
+              const amount = resolvedTokens(row)
               return <tr key={row.key}>
                 <td className="us-num us-rank">{pad2(index + 1)}</td>
                 <td className="us-agent">{row.label}</td>
                 <td className="us-num">{row.runs}</td>
-                <td className="us-num us-ok-text">{row.completed}</td>
+                <td className="us-num us-ok-cell">{row.completed}</td>
                 <td className="us-num">{row.failed ? <span className="us-chip us-chip-fail">{row.failed}</span> : <span className="us-num-dim">0</span>}</td>
                 <td>
                   <div className="us-token-cell">
@@ -369,7 +504,7 @@ export function UsageView() {
                     {amount ? <i style={{ width: `${Math.max(4, amount / agentTokenMax * 100)}%` }} /> : null}
                   </div>
                 </td>
-                <td className="us-num">{row.costUsd ? `$${row.costUsd.toFixed(2)}` : '—'}</td>
+                <td className="us-num">{fmtCost(row.costUsd)}</td>
                 <td className="us-num">{row.durationMs ? fmtDuration(row.durationMs) : '—'}</td>
               </tr>
             })}
@@ -380,5 +515,6 @@ export function UsageView() {
         统计范围：{RANGE_LABEL[scope]} · 统计生成于 {fmtTime(summary.generatedAt)}{scopeSwitching ? ` · 正在加载「${RANGE_LABEL[range]}」` : ''}
       </footer>
     </div>
+    <SubscriptionModals state={subscriptionMonitor} />
   </div>
 }

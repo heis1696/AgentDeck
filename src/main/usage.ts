@@ -19,16 +19,25 @@ export function aggregateUsage(events: TaskEvent[]): TaskUsage | undefined {
   for (const e of events) {
     if (e.kind !== 'usage' || !e.data || typeof e.data !== 'object') continue
     const d = e.data as Record<string, unknown>
-    const inp = pick(d, ['inputTokens', 'input_tokens', 'inputTokenCount', 'promptTokens', 'input_tokens_details'])
+    const inp = pick(d, ['inputTokens', 'input_tokens', 'inputTokenCount', 'promptTokens'])
+    // Anthropic input_tokens excludes cache_read / cache_creation; fold them in so billed input matches total consumption.
+    const cacheRead = pick(d, ['cache_read_input_tokens', 'cacheReadInputTokens'])
+    const cacheCreate = pick(d, ['cache_creation_input_tokens', 'cacheCreationInputTokens'])
+    const effInp = inp !== undefined || cacheRead !== undefined || cacheCreate !== undefined
+      ? (inp ?? 0) + (cacheRead ?? 0) + (cacheCreate ?? 0)
+      : undefined
     const outp = pick(d, ['outputTokens', 'output_tokens', 'outputTokenCount', 'completionTokens'])
     const tot = pick(d, ['totalTokens', 'total_tokens', 'tokenCount'])
     const cost = pick(d, ['costUsd', 'cost_usd', 'costUSD', 'total_cost_usd'])
     const dur = pick(d, ['durationMs', 'duration_ms', 'elapsedMs'])
-    if (inp === undefined && outp === undefined && tot === undefined && cost === undefined && dur === undefined) continue
+    if (effInp === undefined && outp === undefined && tot === undefined && cost === undefined && dur === undefined) continue
     any = true
-    if (inp !== undefined) out.inputTokens += inp
+    const eventTotal = tot !== undefined
+      ? tot
+      : (effInp !== undefined || outp !== undefined ? (effInp ?? 0) + (outp ?? 0) : undefined)
+    if (effInp !== undefined) out.inputTokens += effInp
     if (outp !== undefined) out.outputTokens += outp
-    if (tot !== undefined) out.totalTokens += tot
+    if (eventTotal !== undefined) out.totalTokens += eventTotal
     if (cost !== undefined) out.costUsd += cost
     if (dur !== undefined) out.durationMs += dur
     out.turns++

@@ -534,7 +534,17 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
           </select>}
           <span className="meta-group meta-status"><span className={`status-chip status-${task.status}`}>{stateLabel}</span>{turnActive && <span className="active-duration" aria-hidden="true">工作中 · {fmtDuration(elapsed)}</span>}</span>
           <span className="meta-divider" aria-hidden="true" />
-          <span className="meta-group meta-source"><span className="meta-chip mono" title={`执行后端 ${task.backend}`}>{task.backend}</span>{task.thinking && <span className="meta-chip" title={formatThinkingTooltip(task)}>思考·{THINKING_LEVEL_LABELS[task.thinking]}</span>}{workdir && <button className="meta-chip meta-chip-action workspace-chip" type="button" title={workdir} onClick={() => void bridge.openPath(workdir)}><FolderOpen size={12} aria-hidden="true" /><span>{workdir.split(/[\\/]/).filter(Boolean).pop()}</span></button>}<span className="meta-chip" title={`${task.startedAt ? fmtTime(task.startedAt) : '未开始'} → ${task.endedAt ? fmtTime(task.endedAt) : turnActive ? '进行中' : '—'}`}>⏱ {elapsed > 0 ? fmtDuration(elapsed) : '—'}</span>{task.usage && <span className="meta-chip" title={`输入 ${task.usage.inputTokens.toLocaleString()} · 输出 ${task.usage.outputTokens.toLocaleString()} · 回合 ${task.usage.turns}${task.usage.costUsd > 0 ? ` · 成本 $${task.usage.costUsd.toFixed(4)}` : ''}`}>{fmtTokens(task.usage.inputTokens + task.usage.outputTokens)} tokens{task.usage.costUsd > 0 ? ` · $${task.usage.costUsd.toFixed(4)}` : ''}</span>}{integration?.branch && <span className="meta-chip mono" title={`集成分支 ${integration.branch}`}>⎇ {integration.branch.replace('agentdeck/task-', '#')}</span>}{!!task.attempt && <span className="meta-chip is-warn" title={`自动重试 ${task.attempt}/2`}>⟳ 重试 {task.attempt}/2</span>}</span>
+          <span className="meta-group meta-source"><span className="meta-chip mono" title={`执行后端 ${task.backend}`}>{task.backend}</span>{task.thinking && <span className="meta-chip" title={formatThinkingTooltip(task)}>思考·{THINKING_LEVEL_LABELS[task.thinking]}</span>}{workdir && <button className="meta-chip meta-chip-action workspace-chip" type="button" title={workdir} onClick={() => void bridge.openPath(workdir)}><FolderOpen size={12} aria-hidden="true" /><span>{workdir.split(/[\\/]/).filter(Boolean).pop()}</span></button>}<span className="meta-chip" title={`${task.startedAt ? fmtTime(task.startedAt) : '未开始'} → ${task.endedAt ? fmtTime(task.endedAt) : turnActive ? '进行中' : '—'}`}>⏱ {elapsed > 0 ? fmtDuration(elapsed) : '—'}</span>{task.usage && (() => {
+            const u = task.usage
+            const io = (u.inputTokens || 0) + (u.outputTokens || 0)
+            const total = Math.max(u.totalTokens || 0, io)
+            if (total <= 0 && u.costUsd <= 0) return null
+            const split = io > 0
+              ? `输入 ${u.inputTokens.toLocaleString()} · 输出 ${u.outputTokens.toLocaleString()}${total > io ? ` · 总计 ${total.toLocaleString()}` : ''}`
+              : `总计 ${total.toLocaleString()}`
+            const detailText = `${split} · 回合 ${u.turns}${u.costUsd > 0 ? ` · 成本 $${u.costUsd.toFixed(4)}` : ''}`
+            return <span className="meta-chip" title={detailText}>{fmtTokens(total)} tokens{u.costUsd > 0 ? ` · $${u.costUsd.toFixed(4)}` : ''}</span>
+          })()}{integration?.branch && <span className="meta-chip mono" title={`集成分支 ${integration.branch}`}>⎇ {integration.branch.replace('agentdeck/task-', '#')}</span>}{!!task.attempt && <span className="meta-chip is-warn" title={`自动重试 ${task.attempt}/2`}>⟳ 重试 {task.attempt}/2</span>}</span>
           <div className="meta-info-wrap" ref={infoRef}>
             <button type="button" className={`meta-chip meta-chip-action meta-info-btn ${infoOpen ? 'open' : ''}`} title="原始指令、交接备注与详细信息" aria-expanded={infoOpen} onClick={() => setInfoOpen((value) => !value)}><Info size={12} aria-hidden="true" /></button>
           {infoOpen && <div className="meta-info-pop" ref={infoPopRef}>
@@ -565,7 +575,16 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
                 />
               </div>
             </div>}
-            {task.usage && <div className="meta-info-sec"><span className="meta-info-label">用量明细</span><p>输入 {task.usage.inputTokens.toLocaleString()} · 输出 {task.usage.outputTokens.toLocaleString()} · 回合 {task.usage.turns}{task.usage.costUsd > 0 ? ` · 成本 $${task.usage.costUsd.toFixed(4)}` : ''}</p></div>}
+            {task.usage && (() => {
+              const u = task.usage
+              const io = (u.inputTokens || 0) + (u.outputTokens || 0)
+              const total = Math.max(u.totalTokens || 0, io)
+              if (total <= 0 && u.costUsd <= 0) return null
+              const split = io > 0
+                ? `输入 ${u.inputTokens.toLocaleString()} · 输出 ${u.outputTokens.toLocaleString()}${total > io ? ` · 总计 ${total.toLocaleString()}` : ''}`
+                : `总计 ${total.toLocaleString()}`
+              return <div className="meta-info-sec"><span className="meta-info-label">用量明细</span><p>{split} · 回合 {u.turns}{u.costUsd > 0 ? ` · 成本 $${u.costUsd.toFixed(4)}` : ''}</p></div>
+            })()}
             {task.sessionId && <div className="meta-info-sec"><span className="meta-info-label">会话 ID</span><code className="meta-info-mono">{task.sessionId}</code></div>}
             {isRelay && <div className="meta-info-sec"><span className="meta-info-label"><Waypoints size={12} /> 阶段接力 · 第 {relayStage} 阶段</span>{relayPred && <p><a className="mini link" role="button" tabIndex={0} title={relayPred.title} onClick={() => onSelect(relayPred.id)} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(relayPred.id) } }}>接力自：{relayPred.title}</a></p>}{relaySucc && <p><a className="mini link" role="button" tabIndex={0} title={relaySucc.title} onClick={() => onSelect(relaySucc.id)} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(relaySucc.id) } }}>{relaySucc.status === 'queued' && relaySucc.parked ? '⏸ ' : '已接力 → '}{relaySucc.title.replace(/^▶ /, '')}</a></p>}{!relayPred && <p>触发：上一阶段接力（同 Issue 新会话）</p>}</div>}
             {!workdir && <div className="meta-info-sec"><span className="meta-info-label">工作目录</span><p className="dim">未绑定</p></div>}

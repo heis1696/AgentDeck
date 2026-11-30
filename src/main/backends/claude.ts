@@ -83,6 +83,7 @@ export function createClaudeBackend(): AgentBackend {
       ...(resumeSessionId ? ['--resume', resumeSessionId] : [])
     ]
     let sessionId = resumeSessionId ?? ''
+    const turnStartedAt = Date.now()
     let sessionIdResolve: (sid: string) => void = () => {}
     const sessionIdReady = new Promise<string>((r) => (sessionIdResolve = r))
     let settled = false
@@ -158,7 +159,12 @@ export function createClaudeBackend(): AgentBackend {
           const response = jsonString(j.result)
           emit({
             kind: 'usage',
-            data: { costUsd: jsonNumber(j.total_cost_usd), numTurns: jsonNumber(j.num_turns), ...jsonObject(j.usage) }
+            data: {
+              costUsd: jsonNumber(j.total_cost_usd),
+              numTurns: jsonNumber(j.num_turns),
+              durationMs: jsonNumber(j.duration_ms) ?? Math.max(0, Date.now() - turnStartedAt),
+              ...jsonObject(j.usage)
+            }
           })
           emit({ kind: 'final', text: response })
           finish(!j.is_error, response, j.is_error ? response : undefined)

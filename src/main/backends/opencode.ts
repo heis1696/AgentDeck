@@ -7,7 +7,7 @@
 import type { AgentBackend, BackendSession, BackendSessionEvents, BackendTurnStamp } from './types'
 import { bindTurn } from './types'
 import type { TaskEvent, ToolEditMeta } from '../../shared/types'
-import { isJsonObject, jsonObject, jsonString, runCliJsonl, toolEvent, killProcessTree, type CliJsonlRunner } from './cli-common'
+import { isJsonObject, jsonNumber, jsonObject, jsonString, runCliJsonl, toolEvent, killProcessTree, type CliJsonlRunner } from './cli-common'
 import { parseEditMeta, stringifyToolArgs } from './edit-meta'
 import { resolveCli, probeCli, type ResolvedCli } from './cli-locator'
 import { createOpencodeServerBackend, OpencodeServerClient, OpencodeServerVersionError, OpencodeServerUnavailableError, type FetchLike } from './opencode-server'
@@ -129,6 +129,33 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
             textPartId = pid
           }
           textShown = text
+        } else if (j.type === 'step_finish' || j.type === 'step-finish') {
+          const tokens = jsonObject(part.tokens)
+          const input = jsonNumber(tokens.input) ?? jsonNumber(part.inputTokens)
+          const output = jsonNumber(tokens.output) ?? jsonNumber(part.outputTokens)
+          const reasoning = jsonNumber(tokens.reasoning) ?? jsonNumber(part.reasoningTokens)
+          const total = jsonNumber(tokens.total) ?? jsonNumber(part.totalTokens)
+            ?? (input !== undefined || output !== undefined || reasoning !== undefined
+              ? (input ?? 0) + (output ?? 0) + (reasoning ?? 0)
+              : undefined)
+          const cost = jsonNumber(part.cost) ?? jsonNumber(part.costUsd)
+          const time = jsonObject(part.time)
+          const tStart = jsonNumber(time.start)
+          const tEnd = jsonNumber(time.end)
+          const durationMs = jsonNumber(part.durationMs) ?? (tStart !== undefined && tEnd !== undefined ? Math.max(0, tEnd - tStart) : undefined)
+          if (input !== undefined || output !== undefined || total !== undefined || cost !== undefined || durationMs !== undefined) {
+            emit({
+              kind: 'usage',
+              data: {
+                ...(input !== undefined ? { inputTokens: input } : {}),
+                ...(output !== undefined ? { outputTokens: output } : {}),
+                ...(reasoning !== undefined ? { reasoningTokens: reasoning } : {}),
+                ...(total !== undefined ? { totalTokens: total } : {}),
+                ...(cost !== undefined ? { costUsd: cost } : {}),
+                ...(durationMs !== undefined ? { durationMs } : {})
+              }
+            })
+          }
         }
       }
     })

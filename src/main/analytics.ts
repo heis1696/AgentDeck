@@ -10,11 +10,15 @@ function add(target: UsageAggregate, task: Task) {
   if (task.status === 'cancelled') target.cancelled++
   const usage = task.usage
   if (usage) {
-    target.inputTokens += usage.inputTokens || 0
-    target.outputTokens += usage.outputTokens || 0
-    target.totalTokens += usage.totalTokens || (usage.inputTokens || 0) + (usage.outputTokens || 0)
+    const inp = usage.inputTokens || 0
+    const out = usage.outputTokens || 0
+    target.inputTokens += inp
+    target.outputTokens += out
+    target.totalTokens += Math.max(usage.totalTokens || 0, inp + out)
     target.costUsd += usage.costUsd || 0
-    target.durationMs += usage.durationMs || 0
+    const usageDur = usage.durationMs || 0
+    if (usageDur > 0) target.durationMs += usageDur
+    else if (task.startedAt && task.endedAt) target.durationMs += Math.max(0, task.endedAt - task.startedAt)
   } else if (task.startedAt && task.endedAt) {
     target.durationMs += Math.max(0, task.endedAt - task.startedAt)
   }
@@ -31,6 +35,7 @@ function dayKey(timestamp: number): string {
 /** Build a stable usage/error report from durable task snapshots. */
 export function buildAnalytics(tasks: Task[], agents: Agent[] = [], since?: number, until = Date.now()): AnalyticsSummary {
   const selected = tasks.filter((task) => {
+    if (task.meetingTaskRole === 'container') return false
     const timestamp = task.endedAt ?? task.startedAt ?? task.createdAt
     return timestamp <= until && (since === undefined || timestamp >= since)
   })
@@ -38,7 +43,8 @@ export function buildAnalytics(tasks: Task[], agents: Agent[] = [], since?: numb
   const backend = new Map<string, UsageAggregate>()
   const agent = new Map<string, UsageAggregate>()
   const days = new Map<string, UsageAggregate>()
-  const agentNames = new Map(agents.map((item) => [item.id, item.name]))
+  const agentNames = new Map<string, string>(agents.map((item) => [item.id, item.name]))
+  agentNames.set('__unassigned', '未指派')
   const errors = new Map<string, ErrorAggregate>()
   for (const task of selected) {
     add(totals, task)

@@ -133,7 +133,7 @@
 
 /* ---------- 执行 Agent：紧凑选中值 + 有界搜索菜单 ---------- */
 .agent-picker-root { position: relative; min-width: 0; }
-.agent-picker-trigger { display: flex; align-items: center; width: min(100%, 620px); min-height: 40px; gap: 8px; padding: 5px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-raised); color: var(--text); text-align: left; cursor: pointer; }
+.agent-picker-trigger { display: flex; align-items: center; width: min(100%, 620px); min-height: 40px; gap: 8px; padding: 5px 10px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--card-bg); box-shadow: var(--card-shadow); color: var(--text); text-align: left; cursor: pointer; }
 .agent-picker-trigger:hover, .agent-picker-trigger[aria-expanded='true'] { border-color: var(--accent); background: var(--bg-hover); }
 .agent-picker-trigger > svg { flex: 0 0 auto; margin-left: auto; color: var(--text-faint); }
 .agent-picker-selected { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
@@ -160,18 +160,21 @@
 }
 .issue-home .workspace-card { width: min(920px, 100%); padding-bottom: 10px; }
 .issue-home .workspace-lead { max-width: 620px; margin-bottom: 0; }
-.issue-home .workspace-types { margin-bottom: 12px; }
+.issue-home .workspace-types { margin-bottom: 12px; padding: 3px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-inset); }
+.issue-home .workspace-types button { border-radius: var(--radius-sm); transition: background var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out), box-shadow var(--duration-quick) var(--ease-in-out); }
+.issue-home .workspace-types button.active { background: var(--bg-raised); color: var(--text); box-shadow: var(--seg-active-shadow); }
 .issue-home .suggest-row { margin-bottom: 22px; }
-.issue-home .suggest-chip { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.issue-home .suggest-chip { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border-radius: var(--radius-pill); border-color: var(--border); background: var(--bg-raised); box-shadow: var(--btn-shadow); }
+.issue-home .suggest-chip:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); background: var(--accent-soft); color: var(--text); }
 .issue-home .workspace-agent-loading { display: flex; align-items: center; gap: 7px; min-height: 40px; margin-bottom: 14px; color: var(--text-faint); font-size: var(--text-micro); }
 .issue-home .workspace-card > .field, .issue-home .workspace-mode-fields { margin-top: 14px; }
 .issue-home .workspace-mode-fields { padding-top: 14px; border-top: 1px solid color-mix(in srgb, var(--border) 72%, transparent); }
 .issue-home .workspace-composer { margin-top: 20px; padding-top: 16px; border-top: 1px solid color-mix(in srgb, var(--border) 72%, transparent); }
-.issue-home .workspace-prompt { min-height: 150px; }
+.issue-home .workspace-prompt { min-height: 150px; border-radius: var(--radius-lg); border-color: var(--border); background: var(--card-bg); box-shadow: var(--card-shadow); }
 .issue-home .workspace-context { margin-top: 12px; }
 .issue-home .workspace-actions { justify-content: flex-end; }
 .issue-home .workspace-actions .btn { min-width: 104px; }
-.issue-home .trigger-preview { display: flex; align-items: flex-start; gap: 6px; margin-top: 12px; }
+.issue-home .trigger-preview { display: flex; align-items: flex-start; gap: 6px; margin-top: 12px; padding: 10px 12px; border: 1px solid var(--nav-active-border); border-left: 3px solid var(--accent); border-radius: var(--radius-md); background: var(--nav-active-bg); }
 .issue-home .handoff-toggle { display: inline-flex; align-items: center; gap: 4px; }
 
 /* The Issue composer is a reading surface, not a nested card. */

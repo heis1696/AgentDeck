@@ -360,16 +360,17 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
             // scheduled 阶段静默
           } else if (payload.response !== undefined && payload.usage !== undefined) {
             // 回合终态：payload 带 response + usage。
+            // usage 必须在 handleTurnEnd（同步触发 batcher.close 关门）之前发射，否则会被 batcher 静默丢弃；
             // telemetry 的 turn.terminal 可能先到并已发过 usage/final，此时跳过，避免每回合双份用量
             const alreadyEnded = lastTurnEnd !== null
+            if (payload.usage && !alreadyEnded && !swallowingStaleTurnEnd) {
+              emit({ kind: 'usage', data: payload.usage })
+            }
             handleTurnEnd({
               response: String(payload.response ?? ''),
               ok: payload.resultType !== 'error',
               error: payload.resultType === 'error' ? String(payload.response ?? '') : undefined
             })
-            if (payload.usage && !alreadyEnded) {
-              emit({ kind: 'usage', data: payload.usage })
-            }
           } else if (type === 'turn.completed' || type === 'turn.failed' || asString(payload.kind) === 'turn.terminal') {
             // 0.16.x 服务端的回合终态事实：kind:"turn.terminal" + status/resultType +
             // tokenCount/durationMs/toolCallCount，payload 里没有 response/usage 字段
@@ -378,6 +379,9 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
             const status = asString(payload.status)
             const failed = type === 'turn.failed' || status === 'failed'
             const interrupted = status === 'interrupted'
+            if (!alreadyEnded && !swallowingStaleTurnEnd && (payload.tokenCount !== undefined || payload.durationMs !== undefined)) {
+              emit({ kind: 'usage', data: { tokenCount: payload.tokenCount, durationMs: payload.durationMs, toolCallCount: payload.toolCallCount } })
+            }
             handleTurnEnd({
               response: currentText,
               ok: !failed && !interrupted,
@@ -387,9 +391,6 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
                   ? `turn interrupted: ${asString(payload.resultType) || 'user stopped'}`
                   : undefined
             })
-            if (!alreadyEnded && (payload.tokenCount !== undefined || payload.durationMs !== undefined)) {
-              emit({ kind: 'usage', data: { tokenCount: payload.tokenCount, durationMs: payload.durationMs, toolCallCount: payload.toolCallCount } })
-            }
           } else if (type === 'checkpoint.created') {
             emit({ kind: 'status', text: 'checkpoint' })
           } else if (type === 'model.request.status') {
@@ -411,16 +412,16 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
             // CONFIGURATION_ERROR "Select a model before continuing"）只走 telemetry
             // 且 errorMessage 只在这里——必须透出，否则只剩 "turn ended: failed"
             if (!lastTurnEnd) {
+              // 只有在走备用路径时才补 usage（且须先于 handleTurnEnd 关闭 batcher）
+              const u = telemetry
+              if (u && !swallowingStaleTurnEnd && (u.tokenCount || u.durationMs)) {
+                emit({ kind: 'usage', data: { tokenCount: u.tokenCount, durationMs: u.durationMs, toolCallCount: u.toolCallCount } })
+              }
               handleTurnEnd({
                 response: currentText,
                 ok: telemetry.status === 'success',
                 error: telemetry.status === 'success' ? undefined : (asString(telemetry.errorMessage) || asString(telemetry.errorCode) || lastTurnError || `turn ended: ${telemetry.status}`)
               })
-              // 只有在走备用路径时才补 usage（正常路径已由 session/event 发过）
-              const u = telemetry
-              if (u && (u.tokenCount || u.durationMs)) {
-                emit({ kind: 'usage', data: { tokenCount: u.tokenCount, durationMs: u.durationMs, toolCallCount: u.toolCallCount } })
-              }
             }
           }
           // telemetry 的 model.request.status 与 session/event 重复，静默

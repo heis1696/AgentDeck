@@ -14,6 +14,7 @@ import type { SidecarManager } from '../sidecar'
 import type { HotUpdater } from '../hot/updater'
 import type { PetController } from '../pet'
 import type { TriageBroker } from '../thinking-triage'
+import type { SubscriptionManager } from '../subscriptions'
 
 export type { CreateTaskInput } from '../task-service'
 
@@ -37,6 +38,8 @@ export interface IpcContext {
   readonly pet?: PetController
   /** Optional triage broker for dynamic thinking assessment cancellation on shutdown. */
   readonly triageBroker?: TriageBroker
+  /** Optional subscription/OAuth credential manager (usage quota & API preset probe). */
+  readonly subscriptions?: SubscriptionManager
   /** 免安装热更（updates:* IPC 背后的状态机） */
   readonly updates: HotUpdater
   get agents(): Agent[]

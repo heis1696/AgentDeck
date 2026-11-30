@@ -11,8 +11,8 @@
    反馈 = 边框变色 + 1px 上浮。右键菜单渲染在卡片外部，transform 不影响其定位。 */
 .board-col.is-illegal-target { opacity: .55; }
 .board-col.is-illegal-target .board-drop-hint { display: none; }
-.board-card { transition: border-color var(--duration-base) var(--ease-in-out), transform var(--duration-base) var(--ease-in-out); }
-.board-card:hover { border-color: var(--border-strong); transform: translateY(-1px); }
+.board-card { transition: border-color var(--duration-base) var(--ease-in-out), box-shadow var(--duration-base) var(--ease-in-out), transform var(--duration-base) var(--ease-in-out); }
+.board-card:hover { border-color: var(--border-strong); box-shadow: var(--card-shadow-hover); transform: translateY(-1px); }
 .board-card[draggable='true']:active { cursor: grab; }
 .board-card.is-dragging { opacity: .48; border-style: dashed; }
 
@@ -88,35 +88,47 @@
 
 /* ---------- 运行语义着色：红只属于失败，青色属于电弧（平底，以描边表达状态） ---------- */
 .board-card.issue-card {
-  background: var(--bg-raised);
+  border-radius: var(--radius-md);
+  background: var(--card-bg);
   color: var(--text);
-  box-shadow: var(--bubble-inset);
+  box-shadow: var(--card-shadow);
 }
 .board-card.issue-card.status-running {
   border-color: color-mix(in srgb, var(--status-running) 36%, transparent);
-  background: var(--bg-raised);
+  background: var(--card-bg);
 }
 .board-card.issue-card.status-done {
   border-color: var(--border);
-  background: var(--bg-raised);
+  background: var(--card-bg);
   color: var(--text);
 }
 .board-card.issue-card.status-cancelled {
   border-color: var(--border);
-  background: var(--bg-raised);
+  background: var(--card-bg);
   color: var(--text);
 }
 .board-card.issue-card.status-queued {
   border-color: color-mix(in srgb, var(--status-queued) 30%, transparent);
-  background: var(--bg-raised);
+  background: var(--card-bg);
 }
 .board-card.issue-card.status-failed {
   border-color: color-mix(in srgb, var(--status-failed) 36%, transparent);
-  background: var(--bg-raised);
+  background: var(--card-bg);
 }
 
 /* ---------- 列头与列体 ---------- */
-.board-col { transition: border-color var(--duration-base) var(--ease-in-out), background var(--duration-base) var(--ease-in-out); }
+.board-col {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--lane-bg);
+  box-shadow: var(--card-shadow);
+  transition: border-color var(--duration-base) var(--ease-in-out), background var(--duration-base) var(--ease-in-out);
+}
+.board-col-head:has(.board-col-dot-todo),
+.board-col-head:has(.board-col-dot-in_review) { background: linear-gradient(90deg, var(--status-queued-bg) 0%, transparent 72%); }
+.board-col-head:has(.board-col-dot-in_progress) { background: linear-gradient(90deg, var(--status-running-bg) 0%, transparent 72%); }
+.board-col-head:has(.board-col-dot-done) { background: linear-gradient(90deg, var(--status-done-bg) 0%, transparent 72%); }
+.board-col-head:has(.board-col-dot-blocked) { background: linear-gradient(90deg, var(--status-failed-bg) 0%, transparent 72%); }
 .board-col.is-drag-target { border-color: var(--accent); background: var(--accent-soft); }
 .board-col.is-drag-target .board-col-head { color: var(--accent); border-bottom-color: color-mix(in srgb, var(--accent) 42%, var(--border)); }
 .board-col-head .board-col-count {
@@ -200,7 +212,7 @@
 .board-day-head .board-expiring-badge { padding: 1px 7px; border: 1px solid var(--border); border-radius: var(--radius-pill); color: var(--warn); font-size: var(--text-micro); cursor: help; }
 
 .board-card.issue-card { --card-accent: var(--text-faint); }
-.board-page .board-card.issue-card { border-left: 4px solid var(--card-accent); }
+.board-page .board-card.issue-card { border-left: 3px solid var(--card-accent); }
 .board-card.kind-delegate { --card-accent: var(--violet); }
 .board-card.kind-handoff { --card-accent: var(--accent); }
 .board-card.kind-goal { --card-accent: var(--status-queued); }
