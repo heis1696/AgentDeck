@@ -1,12 +1,39 @@
 import { BrowserWindow, dialog, ipcMain, Notification } from 'electron'
 import fs from 'node:fs'
+import path from 'node:path'
 import { createBillingReconciler } from '../billing'
 import { buildAnalytics } from '../analytics'
 import { parseAnalyticsRange, parseContent, parseNotification, parseSettingsPatch } from '../ipc-validation'
 import { probeRuntimes } from '../runtime'
 import { zcodeDefaultPaths } from '../backends/zcode-config'
-import { listWorktreeMetadata, pruneWorktrees, sameWorktreePath, shouldKeepTaskWorktree, uniquePathsByKey } from '../git'
+import { drainWorktreePool, inspectWorktrees, listWorktreeMetadata, pruneWorktrees, sameWorktreePath, shouldKeepTaskWorktree, uniquePathsByKey, worktreePathKey } from '../git'
+import type { WorktreeInspectKind, WorktreeInspectReport, WorktreePruneOptions } from '../../shared/contracts'
 import type { IpcContext } from './context'
+
+function collectWorktreeRepoDirs(ctx: IpcContext): string[] {
+  const candidates: Array<string | undefined> = ctx.store.list().map((task) => task.worktree?.repoDir || task.workdir)
+  try {
+    for (const goal of ctx.goalController?.list?.() ?? []) candidates.push(goal.workdir)
+  } catch {}
+  try {
+    for (const auto of ctx.automationStore?.list?.() ?? []) candidates.push(auto.workdir)
+  } catch {}
+  return uniquePathsByKey(candidates)
+}
+
+function makeWorktreeLease(ctx: IpcContext, repoDir: string, owner: string, merge: boolean) {
+  const claim = ctx.store.claimWorktreeCleanup(repoDir, owner, merge)
+  if (claim) return { release: () => { try { ctx.store.releaseGitOperation(claim) } catch {} } }
+  if (!merge) return undefined
+  const rootKey = worktreePathKey(repoDir)
+  const rootPrefix = rootKey.endsWith(path.sep) ? rootKey : `${rootKey}${path.sep}`
+  const hasRepoTask = ctx.store.list().some((t) => [t.worktree?.repoDir, t.workdir].some((candidate) => {
+    if (!candidate) return false
+    const key = worktreePathKey(candidate)
+    return key === rootKey || key.startsWith(rootPrefix)
+  }))
+  return hasRepoTask ? undefined : { release: () => {} }
+}
 
 export function registerSystemIpc(ctx: IpcContext) {
   ipcMain.handle('sidecar:status', () => {
@@ -27,29 +54,76 @@ export function registerSystemIpc(ctx: IpcContext) {
     const { token: _token, ...publicSnapshot } = snapshot
     return publicSnapshot
   })
-  ipcMain.handle('worktrees:prune', async () => {
+  ipcMain.handle('worktrees:inspect', async (): Promise<WorktreeInspectReport> => {
+    const dirs = collectWorktreeRepoDirs(ctx)
+    const maxAgeMs = ctx.settings.worktreeMaxAgeDays * 24 * 60 * 60 * 1000
+    const tasks = ctx.store.list()
+    const countsByKind: Record<WorktreeInspectKind, number> = {
+      active: 0, pooled: 0, integrated: 0, retained: 0, corpse: 0, failed: 0, orphan: 0
+    }
+    const items = []
+    for (const repoDir of dirs) {
+      const repoItems = await inspectWorktrees(repoDir, tasks, { maxAgeMs })
+      items.push(...repoItems)
+    }
+    let totalBytes = 0
+    let sizeEstimated = false
+    for (const item of items) {
+      countsByKind[item.kind]++
+      totalBytes += item.sizeBytes
+      if (item.sizeEstimated) sizeEstimated = true
+    }
+    return {
+      scannedAt: Date.now(),
+      repoCount: dirs.length,
+      totalCount: items.length,
+      totalBytes,
+      sizeEstimated,
+      countsByKind,
+      items
+    }
+  })
+  ipcMain.handle('worktrees:prune', async (_e, rawOptions?: WorktreePruneOptions) => {
+    const options: WorktreePruneOptions = rawOptions && typeof rawOptions === 'object' ? rawOptions : {}
     // 手动清扫目录集合与启动清扫同源折叠去重（uniquePathsByKey）：同一仓库的别名写法
     // 只扫一次，不并发重扫同一现场；保留首个写法做真实文件系统调用
-    const dirs = uniquePathsByKey(ctx.store.list().map((task) => task.worktree?.repoDir || task.workdir))
-    const maxAgeMs = ctx.settings.worktreeMaxAgeDays * 24 * 60 * 60 * 1000
-    const results = []
+    const dirs = collectWorktreeRepoDirs(ctx)
+    const maxAgeMs = options.forceNow ? 0 : ctx.settings.worktreeMaxAgeDays * 24 * 60 * 60 * 1000
+    const keepOptions = options.includeIntegrated ? { maxIntegratedIdleMs: 0 } : undefined
+    const results: Array<{ scanned: number; removed: string[]; retained: Array<{ name: string; reason: string }>; failed: Array<{ name: string; reason: string }> }> = []
     for (const repoDir of dirs) {
-      const report = await pruneWorktrees(repoDir, (owner, worktree) => shouldKeepTaskWorktree(ctx.store.list(), repoDir, owner, worktree), {
+      let drainedCount = 0
+      const drainedRemoved: string[] = []
+      const drainedFailed: Array<{ name: string; reason: string }> = []
+      if (options.includePool) {
+        const drained = await drainWorktreePool(repoDir)
+        for (const p of drained.evicted) {
+          drainedCount++
+          drainedRemoved.push(path.basename(p))
+        }
+        for (const p of drained.failed) {
+          drainedCount++
+          drainedFailed.push({ name: path.basename(p), reason: 'failed to evict pooled worktree' })
+        }
+      }
+      const report = await pruneWorktrees(repoDir, (owner, worktree) => shouldKeepTaskWorktree(ctx.store.list(), repoDir, owner, worktree, keepOptions), {
         maxAgeMs,
         beforeReclaim: (workdir) => ctx.runner.releaseWorktreeSessions(workdir),
-        claimWorktree: (owner, merge) => {
-          const claim = ctx.store.claimWorktreeCleanup(repoDir, owner, merge)
-          return claim ? { release: () => { try { ctx.store.releaseGitOperation(claim) } catch {} } } : undefined
-        }
+        claimWorktree: (owner, merge) => makeWorktreeLease(ctx, repoDir, owner, merge)
       })
-      results.push(report)
+      results.push({
+        scanned: report.scanned + drainedCount,
+        removed: [...drainedRemoved, ...report.removed],
+        retained: report.retained,
+        failed: [...drainedFailed, ...report.failed]
+      })
       // 清扫失败不再静默：owner 任务在册 → 时间线事件（目录名+原因），连续多轮失败可见
       for (const failure of report.failed) ctx.store.noteWorktreeCleanupFailure(repoDir, failure)
       for (const metadata of listWorktreeMetadata(repoDir)) {
         // 任务-元数据配对按别名折叠判定（与 git.ts 路径键同源）：任务登记与 sidecar
         // 落盘写法不同（大小写/盘符别名）时，字面量 === 配不上对，清扫状态同步漏更新
         const task = ctx.store.list().find((item) => !!item.worktree && sameWorktreePath(item.worktree.path, metadata.path))
-        if (task && task.worktree && task.worktree.cleanupStatus !== metadata.cleanupStatus) {
+        if (task && task.worktree && (metadata.ownerTaskId === task.id || metadata.cleanupStatus !== 'pooled') && task.worktree.cleanupStatus !== metadata.cleanupStatus) {
           ctx.store.update(task.id, { worktree: metadata })
         }
       }

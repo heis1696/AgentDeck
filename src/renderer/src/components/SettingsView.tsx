@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import type { AppSettings } from '../../../shared/types'
-import { bridge, usePetState, useSettings } from '../api'
+import { bridge, usePetState, useSettings, worktreesInspect, worktreesPrune, type WorktreeInspectReport } from '../api'
 import { FolderCog, FolderOpen, LoaderCircle, PlugZap, RefreshCw, Save, Settings, Settings2 } from 'lucide-react'
 import { Menu, type MenuItem } from '../ui/Menu'
 import { PageHeader } from '../ui/PageHeader'
@@ -260,11 +260,49 @@ function TuningNumber({ label, value, min, max, unit, hint, onCommit }: {
   )
 }
 
+function formatWorktreeBytes(bytes: number): string {
+  if (bytes >= 1024 ** 3) return `${(bytes / (1024 ** 3)).toFixed(2)} GB`
+  if (bytes >= 1024 ** 2) return `${(bytes / (1024 ** 2)).toFixed(1)} MB`
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`
+  return `${bytes} B`
+}
+
 /** 调优：把散在主进程的运行参数暴露出来；保持默认 = 出厂行为，改小/改大用于调试 */
 function AdvancedSection() {
   const { settings, update, refresh, error } = useSettings()
+  const [wtReport, setWtReport] = useState<WorktreeInspectReport | null>(null)
+  const [wtScanning, setWtScanning] = useState(false)
+  const [wtPruning, setWtPruning] = useState<'normal' | 'deep' | null>(null)
   if (!settings && error) return <SettingsState loading={false} error={error} onRetry={() => { void refresh() }} />
   if (!settings) return <EmptyState title="设置加载中" />
+  const scanWorktrees = async () => {
+    setWtScanning(true)
+    try {
+      const report = await worktreesInspect()
+      setWtReport(report)
+    } catch (e) {
+      ui.toast.error(`扫描 worktree 失败：${describe(e)}`)
+    } finally {
+      setWtScanning(false)
+    }
+  }
+  const cleanWorktrees = async (mode: 'normal' | 'deep') => {
+    setWtPruning(mode)
+    try {
+      const res = await worktreesPrune(
+        mode === 'deep'
+          ? { forceNow: true, includePool: true, includeIntegrated: true }
+          : { forceNow: true }
+      )
+      ui.toast.info(`worktree 清理完成：已回收 ${res.removed.length} 个，保留 ${res.retained.length} 个${res.failed.length ? `，失败 ${res.failed.length} 个` : ''}`)
+      const fresh = await worktreesInspect().catch(() => null)
+      if (fresh) setWtReport(fresh)
+    } catch (e) {
+      ui.toast.error(`清理 worktree 失败：${describe(e)}`)
+    } finally {
+      setWtPruning(null)
+    }
+  }
   const num = (v: number | undefined, d: number) => v ?? d
   const save = (patch: Partial<AppSettings>) => {
     update(patch).catch((e) => ui.toast.error(e instanceof Error ? e.message : String(e)))
@@ -374,9 +412,32 @@ function AdvancedSection() {
         <TuningNumber
           label="委派 worktree 回收年龄（天）" min={1} max={365}
           value={num(settings.worktreeMaxAgeDays, 30)}
-          hint="手动清理 worktree 时，超过该年龄的委派工作树会被回收"
+          hint="定期维护与手动清理时，超过该年龄的未合并/异常残留委派工作树会被回收"
           onCommit={(v) => save({ worktreeMaxAgeDays: v })}
         />
+        <div className="field">
+          <span className="field-label">worktree 存储占用与清理</span>
+          <div className="row">
+            <button className="btn" type="button" onClick={() => void scanWorktrees()} disabled={wtScanning || wtPruning !== null}>
+              {wtScanning ? '扫描中…' : '扫描占用'}
+            </button>
+            <button className="btn" type="button" onClick={() => void cleanWorktrees('normal')} disabled={wtScanning || wtPruning !== null}>
+              {wtPruning === 'normal' ? '清理中…' : '立即回收过期与残尸'}
+            </button>
+            <button className="btn" type="button" onClick={() => void cleanWorktrees('deep')} disabled={wtScanning || wtPruning !== null}>
+              {wtPruning === 'deep' ? '清理中…' : '深度清理（含复用池与已完成集成目录）'}
+            </button>
+          </div>
+          {wtReport ? (
+            <span className="hint">
+              已扫描 {wtReport.repoCount} 个仓库，共 {wtReport.totalCount} 个 worktree（{wtReport.sizeEstimated ? '约 ' : ''}{formatWorktreeBytes(wtReport.totalBytes)}）：
+              运行中 {wtReport.countsByKind.active}、复用池 {wtReport.countsByKind.pooled}、已完成集成 {wtReport.countsByKind.integrated}、
+              残尸 {wtReport.countsByKind.corpse}、保留 {wtReport.countsByKind.retained}、失败 {wtReport.countsByKind.failed}、孤立 {wtReport.countsByKind.orphan}
+            </span>
+          ) : (
+            <span className="hint">应用启动后及每 30 分钟会自动维护清理；深度清理只删除工作树目录，集成分支与成果代码仍保留在分支上。</span>
+          )}
+        </div>
       </section>
     </div>
   )

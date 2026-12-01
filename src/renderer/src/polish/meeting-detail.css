@@ -101,14 +101,21 @@
   margin-inline: auto;
 }
 .meeting-detail .mtd-turns[aria-busy='true'] { opacity: 0.6; }
-.meeting-detail .mtd-turn { display: flex; gap: var(--space-3); margin-bottom: 20px; }
+.meeting-detail .mtd-turn {
+  display: flex;
+  gap: var(--space-3);
+  margin-bottom: 18px;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.meeting-detail .mtd-turn:last-child { border-bottom: 0; }
 .meeting-detail .mtd-turn-main { flex: 1; min-width: 0; }
 .meeting-detail .mtd-speaker {
   display: flex;
   align-items: center;
   gap: var(--space-2);
   flex-wrap: wrap;
-  margin-bottom: 7px;
+  margin-bottom: 6px;
   font-size: var(--text-micro);
   color: var(--text-dim);
 }
@@ -116,43 +123,39 @@
 .meeting-detail .mtd-speaker time { margin-left: auto; font-size: var(--text-micro); font-variant-numeric: tabular-nums; }
 .meeting-detail .mtd-bubble {
   position: relative;
-  border: 1px solid var(--bubble-agent-border);
-  background: var(--bubble-agent-bg);
-  border-radius: var(--radius-bubble) var(--radius-bubble) var(--radius-bubble) var(--radius-bubble-tail);
-  padding: 13px 16px;
-  box-shadow: var(--bubble-agent-shadow);
+  border: 0;
+  background: transparent;
+  border-radius: 0;
+  padding: 2px 0;
+  box-shadow: none;
 }
 .meeting-detail .mtd-turn[data-purpose='chair'] .mtd-bubble {
-  border-color: var(--bubble-agent-final-border);
-  background: var(--bubble-agent-final-bg);
+  padding-left: 12px;
+  border-left: 2px solid var(--accent);
 }
 .meeting-detail .mtd-turn[data-purpose='chair'] .mtd-bubble::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: 12px;
-  bottom: 12px;
-  width: 3px;
-  border-radius: 0 3px 3px 0;
-  background: var(--accent-line-gradient);
-  pointer-events: none;
+  content: none;
+  display: none;
 }
-.meeting-detail .mtd-turn.is-selected .mtd-bubble { border-color: var(--accent); }
-.meeting-detail .mtd-turn[data-status='speaking'] .mtd-bubble { border-color: var(--status-running); }
-.meeting-detail .mtd-turn[data-status='pending'] .mtd-bubble { border-color: var(--status-queued); }
+.meeting-detail .mtd-turn.is-selected .mtd-bubble {
+  padding-left: 12px;
+  border-left: 2px solid var(--accent);
+}
+.meeting-detail .mtd-turn[data-status='speaking'] .mtd-bubble {
+  padding-left: 12px;
+  border-left: 2px solid var(--status-running);
+}
+.meeting-detail .mtd-turn[data-status='pending'] .mtd-bubble {
+  padding-left: 12px;
+  border-left: 2px solid var(--status-queued);
+}
 .meeting-detail .mtd-turn[data-status='failed'] .mtd-bubble {
-  border-color: color-mix(in srgb, var(--status-failed) 36%, var(--border));
+  padding-left: 12px;
+  border-left: 2px solid var(--status-failed);
 }
 .meeting-detail .mtd-turn[data-status='failed'] .mtd-bubble::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: 12px;
-  bottom: 12px;
-  width: 3px;
-  border-radius: 0 3px 3px 0;
-  background: var(--status-failed);
-  pointer-events: none;
+  content: none;
+  display: none;
 }
 .meeting-detail .mtd-turn[data-status='cancelled'] .mtd-bubble,
 .meeting-detail .mtd-turn[data-status='skipped'] .mtd-bubble { opacity: 0.75; }
@@ -237,12 +240,12 @@
 .meeting-detail .mtd-action-copy strong { font-weight: 500; overflow-wrap: anywhere; }
 .meeting-detail .mtd-action-copy span { color: var(--text-dim); }
 
-/* ---------- 5. 插话输入区（底部）：草稿保护 + 送达状态 ---------- */
+/* ---------- 5. 插话输入区（底部）：一体化极简悬浮卡片 ---------- */
 .meeting-detail .mtd-composer {
-  padding: 12px 28px 14px;
-  border-top: 1px solid var(--border-subtle);
-  background: linear-gradient(180deg, color-mix(in srgb, var(--bg) 82%, transparent) 0%, color-mix(in srgb, var(--bg) 96%, var(--app-shell)) 100%);
-  backdrop-filter: blur(8px);
+  padding: 8px 28px 18px;
+  border-top: 0;
+  background: linear-gradient(180deg, transparent 0%, color-mix(in srgb, var(--bg) 90%, transparent) 32%, var(--bg) 100%);
+  backdrop-filter: none;
 }
 .meeting-detail .mtd-composer-box {
   max-width: var(--chat-reading-max);
@@ -255,8 +258,8 @@
   transition: border-color var(--duration-base) var(--ease-in-out), box-shadow var(--duration-base) var(--ease-in-out);
 }
 .meeting-detail .mtd-composer-box:focus-within {
-  border-color: var(--accent);
-  box-shadow: var(--focus-halo);
+  border-color: var(--border-focus);
+  box-shadow: var(--composer-shadow);
 }
 .meeting-detail .mtd-composer label { display: block; color: var(--text-dim); font-size: var(--text-micro); margin-bottom: 6px; }
 .meeting-detail .mtd-composer textarea {
@@ -279,7 +282,17 @@
   font-size: var(--text-micro);
   flex-wrap: wrap;
 }
-.meeting-detail .mtd-composer-foot .btn { background: var(--cta-bg); color: var(--cta-ink); border-color: var(--cta-border); box-shadow: var(--cta-shadow); }
+.meeting-detail .mtd-composer-foot .btn {
+  border-radius: var(--radius-pill);
+  background: var(--send-btn-bg);
+  color: var(--send-btn-ink);
+  border-color: transparent;
+  box-shadow: none;
+}
+.meeting-detail .mtd-composer-foot .btn:hover:not(:disabled) {
+  background: var(--send-btn-hover);
+  color: var(--send-btn-ink);
+}
 .meeting-detail .mtd-delivery { max-width: var(--chat-reading-max); margin: var(--space-2) auto 0; min-height: 18px; color: var(--text-dim); font-size: var(--text-micro); }
 .meeting-detail .mtd-delivery[data-tone='error'] { color: var(--status-failed); }
 .meeting-detail .mtd-delivery[data-tone='live'] { color: var(--accent); }

@@ -760,7 +760,9 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
         </div>
         <div className="followup-bar">
         <div className="followup-hint" id="followup-hint">
-          <span><b>Enter</b> 发送</span><span><b>Shift+Enter</b> 换行</span><span><b>↑↓</b> 历史</span><span><b>/</b> 命令</span><span><b>@</b> 文件</span>
+          {!turnActive && !busy && !skillMenuOpen && !task.parentTaskId && (
+            <span className="followup-keys"><b>/</b> 命令 · <b>@</b> 文件 · <b>Enter</b> 发送</span>
+          )}
           {!!task.parentTaskId && <span className="is-warn">子任务不参与阶段接力</span>}
           {turnActive && <span className="is-warn">任务执行中，停止或完成后可发送</span>}
           {busy && <span className="is-live">正在发送…</span>}

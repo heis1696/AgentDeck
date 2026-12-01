@@ -141,7 +141,38 @@ try {
       content: 'core.ts 的导出名被外部脚本直连消费',
       refs: ['./src\\core.ts']
     }, { kind: 'agent', label: 'Lead', taskId: 't_1' })
-    check(created.ok && created.entry?.refs[0] === 'src/core.ts' && created.entry?.freshness.state === 'fresh', '写入成功并自动规范化 ref 与采集双锚点')
+    check(created.ok && created.created === true && created.entry?.refs[0] === 'src/core.ts' && created.entry?.freshness.state === 'fresh', '写入成功并自动规范化 ref 与采集双锚点')
+
+    const agentCtx = await memMod.upsertWorkspaceMemory(sharedDir, repoDir, {
+      id: 'agent-bg',
+      category: 'context',
+      title: 'Agent 尝试写背景',
+      content: '模块架构总结'
+    }, { kind: 'agent', label: 'Lead', taskId: 't_1' })
+    check(!agentCtx.ok && agentCtx.code === 'category-restricted', '拒绝 Agent 写入 context（背景）分类')
+
+    const userCtx = await memMod.upsertWorkspaceMemory(sharedDir, repoDir, {
+      id: 'user-ctx',
+      category: 'context',
+      title: '用户手动背景',
+      content: '当前正在重构认证层',
+      pinned: false
+    }, { kind: 'user', label: '用户' })
+    check(userCtx.ok && userCtx.created === true, '用户可手动创建 context（背景）条目')
+
+    const agentEditCtx = await memMod.upsertWorkspaceMemory(sharedDir, repoDir, {
+      id: 'user-ctx',
+      category: 'decision',
+      title: 'Agent 尝试改写用户背景',
+      content: '应被拒绝'
+    }, { kind: 'agent', label: 'Lead' })
+    check(!agentEditCtx.ok && agentEditCtx.code === 'category-restricted', '拒绝 Agent 修改用户维护的 context 条目（即使未 pinned）')
+
+    const agentDelCtx = await memMod.deleteWorkspaceMemory(sharedDir, repoDir, 'user-ctx', { kind: 'agent', label: 'Lead' })
+    check(!agentDelCtx.ok && agentDelCtx.code === 'category-restricted', '拒绝 Agent 删除用户维护的 context 条目')
+
+    const userDelCtx = await memMod.deleteWorkspaceMemory(sharedDir, repoDir, 'user-ctx', { kind: 'user', label: '用户' })
+    check(userDelCtx.ok, '用户可正常删除 context 条目')
 
     const fromWt = await memMod.listWorkspaceMemories(sharedDir, wtDir)
     check(fromWt.ok && fromWt.entries.length === 1 && fromWt.entries[0].id === 'core-pitfall', '从隔离 worktree 可立刻读到主工作区刚写入的记忆')
@@ -246,31 +277,72 @@ try {
       async probe() { return { ok: true, detail: 'mcpmem' } },
       async start({ prompt, systemPrompt, mcpEndpoint, events, turn, taskId }) {
         const listRes = await mcpPost(mcpEndpoint, { jsonrpc: '2.0', id: 1, method: 'tools/list' })
-        const toolNames = listRes.json.result.tools.map((t) => t.name)
+        const tools = listRes.json.result.tools
+        const toolNames = tools.map((t) => t.name)
         const ctxRes = await mcpCall(mcpEndpoint, 'agentdeck_context', {}, 2)
         const roleTag = roleByTaskId.get(taskId) ?? ctxRes.payload?.title ?? taskId
         const rec = {
           systemPrompt: systemPrompt ?? '',
           userPrompt: prompt,
+          tools,
           toolNames,
-          toolsListJson1: JSON.stringify(listRes.json.result.tools),
+          toolsListJson1: JSON.stringify(tools),
           ctxPayload: ctxRes.payload
         }
 
         if (roleTag === 'lead') {
           const rRead = await mcpCall(mcpEndpoint, 'agentdeck_memory_read', { ids: ['core-pitfall'] }, 3)
           const rSearch = await mcpCall(mcpEndpoint, 'agentdeck_memory_search', { query: 'v=3' }, 4)
+          const rCtx = await mcpCall(mcpEndpoint, 'agentdeck_memory_upsert', {
+            id: 'lead-ctx',
+            category: 'context',
+            title: '领队尝试写背景',
+            content: '不应写入的架构背景总结'
+          }, 5)
           const rUpsert = await mcpCall(mcpEndpoint, 'agentdeck_memory_upsert', {
             id: 'lead-added',
             category: 'decision',
             title: '领队新增隐性约束',
             content: '热更链路禁止新增运行时 npm 依赖',
             refs: ['src/core.ts']
-          }, 5)
-          const listRes2 = await mcpPost(mcpEndpoint, { jsonrpc: '2.0', id: 6, method: 'tools/list' })
+          }, 6)
+          // 已有 1 条新建额度，并发发起第 2 与第 3 条新建：写锁内必须恰好 1 条成功、1 条触发单次任务限流
+          const [rRaceA, rRaceB] = await Promise.all([
+            mcpCall(mcpEndpoint, 'agentdeck_memory_upsert', {
+              id: 'lead-added-2',
+              category: 'pitfall',
+              title: '领队第 2 条避坑',
+              content: '并发额度测试 A'
+            }, 7),
+            mcpCall(mcpEndpoint, 'agentdeck_memory_upsert', {
+              id: 'lead-added-3',
+              category: 'pitfall',
+              title: '领队第 3 条避坑',
+              content: '并发额度测试 B'
+            }, 8)
+          ])
+          // 达到新建上限后，传已有 id 更新不占新建额度，必须仍允许
+          const rUpdateExisting = await mcpCall(mcpEndpoint, 'agentdeck_memory_upsert', {
+            id: 'lead-added',
+            category: 'decision',
+            title: '领队更新隐性约束',
+            content: '热更链路禁止新增运行时 npm 依赖（已合并补充）',
+            refs: ['src/core.ts']
+          }, 9)
+          const listRes2 = await mcpPost(mcpEndpoint, { jsonrpc: '2.0', id: 10, method: 'tools/list' })
+          const upsertSchema = tools.find((t) => t.name === 'agentdeck_memory_upsert')?.inputSchema?.properties?.category?.enum ?? []
+          const searchSchema = tools.find((t) => t.name === 'agentdeck_memory_search')?.inputSchema?.properties?.category?.enum ?? []
+          const raceResults = [rRaceA, rRaceB]
+          const raceCreated = raceResults.filter((r) => !r.isError && r.payload.created === true)
+          const raceLimited = raceResults.filter((r) => r.isError && r.payload.code === 'run-limit-reached')
           rec.readOk = !rRead.isError && rRead.payload.entries?.length === 1
           rec.searchOk = !rSearch.isError && rSearch.payload.entries?.some((e) => e.id === 'core-pitfall')
-          rec.upsertOk = !rUpsert.isError && rUpsert.payload.entry?.id === 'lead-added'
+          rec.ctxRejected = rCtx.isError && rCtx.payload.code === 'category-restricted'
+          rec.upsertOk = !rUpsert.isError && rUpsert.payload.created === true && rUpsert.payload.entry?.id === 'lead-added'
+          rec.runLimitAtomicOk = raceCreated.length === 1 && raceLimited.length === 1
+          rec.raceWinnerId = raceCreated[0]?.payload?.entry?.id ?? ''
+          rec.updateAfterCapOk = !rUpdateExisting.isError && rUpdateExisting.payload.created === false && rUpdateExisting.payload.entry?.title === '领队更新隐性约束'
+          rec.schemaRestrictedOk = JSON.stringify(upsertSchema) === JSON.stringify(sharedMemMod.AGENT_WRITABLE_MEMORY_CATEGORIES) && searchSchema.includes('context')
           rec.toolsListStable = JSON.stringify(listRes2.json.result.tools) === rec.toolsListJson1
         } else if (roleTag === 'worker') {
           const wRead = await mcpCall(mcpEndpoint, 'agentdeck_memory_read', { ids: ['lead-added'] }, 3)
@@ -327,13 +399,23 @@ try {
       && !leadObs.systemPrompt.includes('core-pitfall'),
       '非空全 fresh 记忆库仅在首条用户消息末尾附紧凑索引、不含无效漂移提示且绝不注入 systemPrompt'
     )
-    check(leadObs.systemPrompt.includes('同一队员') && leadObs.systemPrompt.includes('agentdeck_memory_read'), 'Host Framing 含同队员并行派多单说明与记忆纪律')
     check(
-      ['agentdeck_memory_read', 'agentdeck_memory_search', 'agentdeck_memory_upsert', 'agentdeck_memory_delete'].every((n) => leadObs.toolNames.includes(n)),
-      '领队 tools/list 暴露全部 4 个工作区记忆工具'
+      leadObs.systemPrompt.includes('同一队员')
+      && leadObs.systemPrompt.includes('agentdeck_memory_read')
+      && leadObs.systemPrompt.includes('默认不写')
+      && !leadObs.systemPrompt.includes('任务收尾前检视沉淀'),
+      'Host Framing 含同队员并行派多单说明与保守记忆纪律（默认不写、去除收尾催写）'
+    )
+    check(
+      ['agentdeck_memory_read', 'agentdeck_memory_search', 'agentdeck_memory_upsert', 'agentdeck_memory_delete'].every((n) => leadObs.toolNames.includes(n))
+      && leadObs.schemaRestrictedOk,
+      '领队 tools/list 暴露全部 4 个工作区记忆工具且 upsert schema 仅开放三类（保留 context 只读检索）'
     )
     check(Array.isArray(leadObs.ctxPayload.workspaceMemory) && leadObs.ctxPayload.workspaceMemory.length === 1, 'agentdeck_context 返回工作区记忆目录')
-    check(leadObs.readOk && leadObs.searchOk && leadObs.upsertOk && leadObs.toolsListStable, '领队读写检索正常且写入后 tools/list 逐字节不变')
+    check(
+      leadObs.readOk && leadObs.searchOk && leadObs.ctxRejected && leadObs.upsertOk && leadObs.runLimitAtomicOk && leadObs.updateAfterCapOk && leadObs.toolsListStable,
+      `领队读写检索、context 拒写、并发单次新建上限（${sharedMemMod.WORKSPACE_MEMORY_MAX_CREATES_PER_RUN} 条）与触顶后更新已有条目均正常且 tools/list 稳定`
+    )
     const leadEvents = store.readEvents(leadTask.id)
     check(leadEvents.some((e) => e.kind === 'status' && String(e.text ?? '').includes('记录工作区记忆')), '领队写入记忆在任务时间线落留痕事件')
 

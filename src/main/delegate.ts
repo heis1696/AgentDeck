@@ -40,7 +40,9 @@ import {
   createWorktreeAtBranch,
   currentBranch,
   deleteBranch,
+  isBranchAncestor,
   isGitRepo,
+  isLargeRepo,
   markWorktreeCleanup,
   mergeBranchInto,
   mergeIntoManagedWorktree,
@@ -1140,6 +1142,44 @@ export async function runDelegationLoop(
       allChildren.push(id)
     }
     if (!tailEntries.length) return
+    // 与主循环同款：预算收尾回灌前先把已终态（done/failed）子单的干净 worktree 提前归池
+    let repoolIdx = 0
+    for (const id of tailChildren.keys()) {
+      repoolIdx++
+      const c = reportedChildren.get(id)
+      if (!c?.worktree || !c.workdir || (c.status !== 'done' && c.status !== 'failed')) continue
+      const capturedChild: TaskExpectation = {
+        status: c.status, runId: c.runId, executionOwner: c.executionOwner,
+        attempt: c.attempt, startedAt: c.startedAt, phaseIndex: c.phaseIndex,
+        workdir: c.workdir, workVersion: c.workVersion
+      }
+      const operation = store.claimGitOperation([{ id, expected: capturedChild }])
+      if (!operation) continue
+      try {
+        const reclaimed = await reclaimWorktree(c.workdir, {
+          repool: true,
+          expectedOwnerTaskId: c.id,
+          beforeReclaim: runner.releaseWorktreeSessions ? (workdir) => runner.releaseWorktreeSessions(workdir) : undefined,
+          ...(c.worktree?.generationId ? { expectedGenerationId: c.worktree.generationId } : {})
+        })
+        if (!active()) return
+        store.updateIf(id, { ...capturedChild, gitOperationToken: operation.token }, {
+          worktree: {
+            ...c.worktree,
+            cleanupStatus: reclaimed.status,
+            ...(reclaimed.reason ? { cleanupReason: reclaimed.reason } : {}),
+            ...(reclaimed.ok ? { cleanedAt: Date.now() } : {})
+          }
+        })
+        if (reclaimed.ok && reclaimed.status === 'pooled') {
+          note(`收尾单 #${repoolIdx} worktree 已提前归池（下一轮派单可秒级复用）`)
+        }
+      } finally {
+        store.releaseGitOperation(operation)
+      }
+      const current = store.get(id)
+      if (current && store.matches(id, capturedChild)) reportedChildren.set(id, current)
+    }
     pushTask(taskId)
     // 最后一轮回灌：拒单随报告捎带；指令明确「预算已尽、新派单不再受理」
     const rideAlong = pendingRejections()
@@ -1591,8 +1631,10 @@ export async function runDelegationLoop(
     })
     const candidates = [...reportedChildren.values()].filter((child) => !!child.workdir)
     const terminal = candidates.every((child) => ['done', 'failed', 'cancelled'].includes(child.status))
+    const latestLeader = store.get(taskId)
+    const leaderWorkVersion = latestLeader && sameWorktreePath(latestLeader.workdir, task.workdir) ? latestLeader.workVersion : task.workVersion
     const operation = terminal ? store.claimGitOperation([
-      { id: taskId, expected: { ...expected, workdir: task.workdir, workVersion: task.workVersion } },
+      { id: taskId, expected: { ...expected, workdir: task.workdir, workVersion: leaderWorkVersion } },
       ...candidates.map((child) => ({ id: child.id, expected: childIdentity(child) }))
     ]) : undefined
     if (!operation) {
@@ -1707,6 +1749,13 @@ export async function runDelegationLoop(
           let childOk = !deliveryLost
           let childAdvanced = false
           for (const b of deliveryLost ? [] : [ownBranch, subIntegration].filter(Boolean)) {
+            const existingIntegrationHead = await branchHead(task.workdir, integrationBranch)
+            if (!active()) return abandoned()
+            const compareRef = existingIntegrationHead ?? (c.worktree?.baseSha || baseBranch)
+            if (compareRef && (await isBranchAncestor(task.workdir, b!, compareRef))) {
+              continue
+            }
+            if (!active()) return abandoned()
             // M3：merge 对 Already-up-to-date 的分支返回成功但不产生新提交——
             // 只有集成分支 HEAD 真实前进才计入 mergedCount，否则空 diff 会清掉既有证据
             const headBefore = await branchHead(task.workdir, integrationBranch)
@@ -1822,8 +1871,11 @@ export async function runDelegationLoop(
               gitStat = `${gitStat}\n${prior.stat}`.slice(0, 10_000)
               note(`领队原目录的未提交改动已收编进本轮证据（切换后原目录不再属于快照口径）`)
             }
-            const wt = await createWorktreeAtBranch(task.workdir, `task-${taskId}-integrated`, integrationBranch, taskId)
-            if (!wt) {
+            const deferredLarge = await isLargeRepo(task.workdir)
+            if (!active()) return abandoned()
+            if (deferredLarge) note(`大仓按需延迟检出：集成结果已保存在分支 ${integrationBranch}，后续追问时将自动按需检出（并优先复用工作树池）`)
+            const wt = deferredLarge ? null : await createWorktreeAtBranch(task.workdir, `task-${taskId}-integrated`, integrationBranch, taskId)
+            if (!deferredLarge && !wt) {
               note(`⚠ 续链基线切换失败：集成分支 ${integrationBranch} 已可用，但领队工作目录保持原位`)
             } else {
               // M1 拆两步：目录建好后只在此挂起，落盘挪到 git operation 释放后的第一条语句

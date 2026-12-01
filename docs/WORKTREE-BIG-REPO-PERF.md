@@ -78,7 +78,17 @@
 - 二期：池化稀疏范围匹配。
 - 验收：nxii 上声明 `client/Assets/GameMain,excel-tool` 的派单建树 < 1 分钟（对照全量 4-6 分钟）；不声明 sparse 的单子全量行为零变化（既有 smoke 不动全绿）。
 
-## 7. 提示词部分的具体建议（给开发机侧提示词优化直接取用）
+## 7. 已落地的全链路大仓优化（续）
+
+除第 4、6 节的规模自适应超时、`checkout.workers` 与 cone `sparse` 派单外，现已进一步补齐以下大仓减负与自动回收闭环：
+
+1. **大仓自动侦测与提示注入**：首次估算追踪文件数 ≥ 10,000（`WORKTREE_LARGE_REPO_FILE_THRESHOLD`）即判定为大仓，`inspectLargeRepoHint()` 按追踪路径聚合主要顶层/二级目录与文件数，自动注入领队 Host Framing 与 `agentdeck_context`，引导优先使用 `sparse` 稀疏检出。
+2. **稀疏索引加速**：`sparse-checkout set --cone --sparse-index` 默认启用 `--sparse-index`（不支持时自动降级兼容），并与只读环境变量 `GIT_OPTIONAL_LOCKS=0`、Windows `core.fscache=true` / `core.longpaths=true` / `core.preloadindex=true` 配合消除 `index.lock` 争用。
+3. **重型冷检出串行门与规模自适应删除/合并超时**：`withRepoCheckoutGate` 串行化同仓库的重型冷检出与建树，避免多路并发 checkout 互相打架或触发 `index.lock`；`gitOpTimeoutFor` 按每 1 万文件放大 `status`（30s+15s/10k）、`merge`（60s+30s/10k）、`remove`（60s+45s/10k）超时，并对 Windows 文件句柄滞后做退避重试。
+4. **对象库零检出合并 + 大仓延迟集成检出**：`mergeBranchInto` 与 `mergeIntoManagedWorktreeDetached` 优先使用 `git merge-tree --write-tree --messages` 完成零检出合并；大仓首次集成后不再立刻创建全量 `task-<id>-integrated` 目录，而是先保存 `agentdeck/task-<id>` 分支，仅在追问 `followUp` 时按需检出并优先复用空闲复用池。
+5. **周期回收与残尸/池容量止血**：稀疏 misses 不再驱逐全量热池树；大仓复用池空闲超 1 小时自动逐出、集成工作树空闲超 24 小时自动释放目录、启动对账后及每 30 分钟定期巡检强解锁清理 `locked=initializing` 崩溃残尸（始终保留工作/集成分支）。
+
+## 8. 提示词部分的具体建议（给开发机侧提示词优化直接取用）
 
 ### 7.1 领队系统提示词增补段（草稿，可改写）
 

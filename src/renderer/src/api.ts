@@ -22,6 +22,28 @@ export type ApiPresetInfo = PresetInfo
 /** 模型目录（agents:models 返回）：zcode 有本地 catalog，其余平台 freeform */
 export const bridge: AgentDeckApi = (window as unknown as { agentdeck: AgentDeckApi }).agentdeck
 
+export type { WorktreeInspectItem, WorktreeInspectKind, WorktreeInspectReport, WorktreePruneOptions } from '../../shared/contracts'
+
+export function worktreesInspect(): Promise<import('../../shared/contracts').WorktreeInspectReport> {
+  const fn = bridge?.worktrees?.inspect
+  if (typeof fn === 'function') return fn()
+  return Promise.resolve({
+    scannedAt: Date.now(),
+    repoCount: 0,
+    totalCount: 0,
+    totalBytes: 0,
+    sizeEstimated: false,
+    countsByKind: { active: 0, pooled: 0, integrated: 0, retained: 0, corpse: 0, failed: 0, orphan: 0 },
+    items: []
+  })
+}
+
+export function worktreesPrune(options?: import('../../shared/contracts').WorktreePruneOptions): Promise<{ scanned: number; removed: string[]; retained: Array<{ name: string; reason: string }>; failed: Array<{ name: string; reason: string }> }> {
+  const fn = bridge?.worktrees?.prune
+  if (typeof fn === 'function') return fn(options)
+  return Promise.resolve({ scanned: 0, removed: [], retained: [], failed: [] })
+}
+
 export const meetingPublicApi = {
   readTurns: (id: string, query?: import('../../shared/meeting').MeetingTurnReadQuery) => bridge.meetings.readTurns(id, query),
   getTurn: (id: string, turnId: string) => bridge.meetings.getTurn(id, turnId),

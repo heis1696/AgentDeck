@@ -22,6 +22,7 @@ import {
 import {
   MEMORY_CATEGORIES,
   WORKSPACE_MEMORY_MAX_CONTENT_CHARS,
+  WORKSPACE_MEMORY_MAX_CREATES_PER_RUN,
   WORKSPACE_MEMORY_MAX_ENTRIES,
   WORKSPACE_MEMORY_MAX_REFS,
   WORKSPACE_MEMORY_MAX_TITLE_CHARS
@@ -776,7 +777,9 @@ export function WorkspaceContextPanel({
                     onChange={(e) => setMemDraft({ ...memDraft, category: e.target.value as MemoryCategory })}
                   >
                     {MEMORY_CATEGORIES.map((cat) => (
-                      <option key={cat} value={cat}>{CATEGORY_LABEL[cat]}（{cat}）</option>
+                      <option key={cat} value={cat}>
+                        {cat === 'context' ? `${CATEGORY_LABEL[cat]}（${cat} · 仅用户手动维护）` : `${CATEGORY_LABEL[cat]}（${cat}）`}
+                      </option>
                     ))}
                   </select>
                 </label>
@@ -846,7 +849,7 @@ export function WorkspaceContextPanel({
             ) : filtered.length === 0 ? (
               <div className="wm-empty">
                 {entries.length === 0
-                  ? '当前工作区还没有记忆。队长或单兵任务执行时会自动沉淀踩坑经验，也可以点上方「新建记忆」手动录入；若要添加长期硬约束，建议切换到「开发规则」标签页。'
+                  ? `当前工作区还没有记忆。队长或单兵仅在真实踩坑、发现隐性约束或收到纠正时按需沉淀（单次任务最多新建 ${WORKSPACE_MEMORY_MAX_CREATES_PER_RUN} 条，背景类仅用户手动维护），也可以点上方「新建记忆」手动录入；若要添加长期硬约束，建议切换到「开发规则」标签页。`
                   : '当前分类下没有条目。'}
               </div>
             ) : (

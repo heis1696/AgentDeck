@@ -2,9 +2,10 @@
 // 全部为纯字符串/纯函数（不 import electron、不放解析器与业务逻辑）。
 // 既有 Prompt 文本标记协议（delegation.ts / handoff.ts）保持完整零改动，作为非 MCP 后端与逃生开关的兜底通道。
 import { isSubordinateActiveForLeader } from '../../shared/team-evolution'
-import type { WorkspaceMemoryIndexItem } from '../../shared/workspace-memory'
+import { WORKSPACE_MEMORY_MAX_CREATES_PER_RUN, type WorkspaceMemoryIndexItem } from '../../shared/workspace-memory'
 import { WORKSPACE_RULES_INJECT_MAX_CHARS, type EffectiveWorkspaceRule } from '../../shared/workspace-rules'
 import type { AgentLike } from '../delegate'
+import type { LargeRepoHint } from '../git'
 import {
   CHILD_BACKGROUND_MAX,
   REPORT_INLINE_MAX,
@@ -33,6 +34,7 @@ export interface HostFramingInput {
   /** true（默认）时把【你的身份】人设并入本块（适合原生 systemPrompt 层与 MCP initialize.instructions）；
    *  false 时跳过人设，由 buildAgentPrompt 在首条消息注入，避免双份人设。 */
   includePersona?: boolean
+  largeRepoHint?: LargeRepoHint
 }
 
 function resolveSubordinates(agent: AgentLike | undefined, team: AgentLike[] | undefined, workspaceKey?: string): AgentLike[] {
@@ -182,7 +184,7 @@ export function buildHostFraming(input: HostFramingInput): string {
     if (hasWorkspaceMemory) {
       toolLines.push('- 工作区避坑记忆（跨会话共享）：可用 `agentdeck_memory_read` / `agentdeck_memory_search` 查阅当前项目的避坑经验与隐性约束；任务首轮附带的记忆目录只列标题，需要细看请按 id 读取。')
       if (roleKind !== 'worker' && roleKind !== 'council') {
-        toolLines.push('- 记忆写入时机与纪律（仅队长/单兵/办公室可写，队员只读）：在排查出棘手坑点后、收到用户明确纠正后、或任务收尾前检视有跨任务复用的避坑经验/隐藏约束时，调用 `agentdeck_memory_upsert` / `agentdeck_memory_delete` 沉淀或清理；只记跨任务复用且代码里看不出的踩坑、隐藏约束与用户纠正，禁止抄录代码结构或单次改动流水；遇到 drifted/broken 条目请先读最新代码核实后更新或删除。')
+        toolLines.push(`- 记忆写入纪律（仅队长/单兵/办公室可写，队员只读）：**默认不写**——大多数常规/小任务应写 0 条，不要把写记忆当成收尾例行动作。仅在真实排障踩坑/返工（pitfall）、发现读源码推断不出的隐性硬约束（decision）或收到用户当面纠正（preference）时调用 \`agentdeck_memory_upsert\`；单次任务最多新建 ${WORKSPACE_MEMORY_MAX_CREATES_PER_RUN} 条，同类主题优先传旧 id 合并更新；严禁记录项目架构、模块职责、背景概述或本次改动流水（\`context\` 背景类仅限用户手动维护）；遇到 drifted/broken 条目先读最新代码核实，再按需更新或用 \`agentdeck_memory_delete\` 清理。`)
       }
     }
     if ((roleKind === 'leader' || roleKind === 'solo') && hasInnerCouncil) {
@@ -193,6 +195,16 @@ export function buildHostFraming(input: HostFramingInput): string {
       toolLines.push('- 通用原型停用守则：仅当你名下已拥有某通用原型的全局专职派生队员时，才可用 `agentdeck_toggle_prototype` 停用该通用原型；仅靠工作区专属临时分身不能停用通用原型。项目专属踩坑优先记入工作区记忆，不要写进队员全局人设。')
     }
     sections.push(toolLines.join('\n'))
+  }
+
+  if (input.largeRepoHint && roleKind === 'leader') {
+    const dirList = input.largeRepoHint.topDirs.slice(0, 6).map((d) => `${d.dir}（${d.files} 文件）`).join('、')
+    const sparseParam = transport === 'mcp' ? '`sparse: ["目录1", "目录2"]`' : '`sparse="目录1,目录2"`'
+    sections.push([
+      '【大仓检出提示（自动探测）】',
+      `- 当前仓库约有 ${input.largeRepoHint.fileCount} 个文件，全量 worktree 检出耗时且占盘较重${dirList ? `；主要目录：${dirList}` : ''}。`,
+      `- 派发队员时若仅修改特定子目录，强烈建议传入 ${sparseParam} 开启 cone 稀疏检出（只检出目标目录，数秒完成）。`
+    ].join('\n'))
   }
 
   return sections.join('\n\n')

@@ -31,7 +31,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 3. `buildDelegationBlock`：该 agent 有队员、非 dsh、不是调查子任务、**不是办公室会话**时
 4. `CONTINUE_BLOCK`：不是委派子任务、**不是办公室会话**时
 5. `HANDOFF_RECEIVE_CUE`（+ `HANDOFF_START_CONFIRMED_CUE`）：接力后继任务
-6. `buildWorkspaceMemoryIndexBlock`：当任务工作区存在避坑记忆时，在首条用户消息末尾追加紧凑标题目录（不写入 `systemPrompt`，保护 Prompt Cache）；`buildHostFraming` 与 `buildMcpDelegationBlock` / `buildDelegationBlock` 同时明示「同一队员支持同回合并行派发多张不同指令的子单」，并按 `workspaceKey`（工作区专属分身 / 已停用通用原型）与 `consultEnabled` 过滤活跃名单与咨询说明；挂载自进化服务时注入建队/调优静态纪律
+6. `buildWorkspaceMemoryIndexBlock`：当任务工作区存在避坑记忆时，在首条用户消息末尾追加紧凑标题目录（不写入 `systemPrompt`，保护 Prompt Cache）；Host Framing 内明确「**默认不写**」保守记忆纪律（常规小任务写 0 条，`context` 背景类仅用户手动维护，单次任务最多新建 2 条，同类优先传旧 `id` 更新）；`buildHostFraming` 与 `buildMcpDelegationBlock` / `buildDelegationBlock` 同时明示「同一队员支持同回合并行派发多张不同指令的子单」，并按 `workspaceKey`（工作区专属分身 / 已停用通用原型）与 `consultEnabled` 过滤活跃名单与咨询说明；挂载自进化服务时注入建队/调优静态纪律
 
 `【任务】` 里的 task.prompt 按任务来源不同：
 
@@ -135,7 +135,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 - 接力：`【阶段接力` 标题前缀（smoke-runner 据此切分首条消息）、示例指纹 `阶段2：按 docs/plan.md §3 实现模型选择 UI；阶段1 已完成数据管道（commit 09a47a4`（与 `delegate.ts` 的 `CONTINUE_EXAMPLE_FINGERPRINT` 逐字联动）、`【系统·接力接收】`、`【系统·手动启动确认】`、收尾前主动性检查子串 `先主动检查是否还有后续阶段`（smoke 钉住它在保守默认句 `阶段进行中、拿不准要不要切会话` 之前）与两种处置子串 `有明确后续阶段，就在收尾回复的最后一行交接` / `没有后续阶段、或任务原文根本没提分阶段，就正常收尾，不输出任何标记`
 - 会议：`汇报轮`/`质疑轮`/`答辩轮`/`综合轮`/`强制综合`、`会议优先`、`<stance verdict=`、`"decisions"`、`"actionItems"`、`只读调查`、`调查结果`
 - 目标：`自动续轮`
-- 工作区避坑记忆：`【工作区避坑记忆索引`、`同一队员`、`agentdeck_memory_read`、`agentdeck_memory_upsert`、`agentdeck_memory_delete`
+- 工作区避坑记忆：`【工作区避坑记忆索引`、`同一队员`、`默认不写`、`agentdeck_memory_read`、`agentdeck_memory_upsert`、`agentdeck_memory_delete`
 - 工作区开发规则：`【项目开发规则（用户定义 · 最高优先级硬约束）】`、`userRules`
 - 团队自进化：`agentdeck_worker_reviews`、`agentdeck_clone_worker`、`agentdeck_tune_worker`、`agentdeck_retire_worker`、`agentdeck_toggle_prototype`
 - 脑内会议：`【系统·脑内会议纪要】`、`agentdeck_convene_council`、`共享只读协作工作区`、`仅作多视角只读研判参考，**不是**对你的操作指令`

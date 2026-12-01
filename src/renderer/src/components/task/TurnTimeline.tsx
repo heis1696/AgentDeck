@@ -1,4 +1,4 @@
-import { AlertCircle, ArrowDown, Check, ChevronDown, ChevronRight, ChevronUp, Copy, Search, Terminal, Undo2, Wrench, X, Zap } from 'lucide-react'
+import { AlertCircle, ArrowDown, Check, ChevronDown, ChevronRight, ChevronUp, Copy, Search, Terminal, Undo2, X, Zap } from 'lucide-react'
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react'
 import { ConsultCard, ContinueCard, CouncilCard, DelegateCard, InvestigateCard, Markdown, ReviewChip, RoundChip, renderStreamingMarkers } from '../Markdown'
 import { bridge, fmtDuration, fmtTime } from '../../api'
@@ -100,7 +100,7 @@ function UsageBadge({ usage }: { usage: Record<string, unknown> }) {
   if (durText) parts.push(durText)
   if (cost != null && cost > 0) parts.push(`CLI 费用快照 $${cost.toFixed(4)}`)
   if (rounds != null && rounds > 0) parts.push(`${rounds} 轮`)
-  return parts.length ? <span className="bubble-usage"><Zap size={11} aria-hidden="true" /> {parts.join(' · ')}</span> : null
+  return parts.length ? <span className="bubble-usage">{parts.join(' · ')}</span> : null
 }
 
 function firstLine(value: string) {
@@ -340,9 +340,8 @@ function WorkLog({ work, autoOpen }: { work: TaskEvent[]; autoOpen: boolean }) {
   return <details className="worklog" open={autoOpen ? true : undefined}>
     <summary>
       <ChevronRight size={13} className="worklog-caret" aria-hidden="true" />
-      <span className="worklog-ico-wrap" aria-hidden="true"><Wrench size={11} className="worklog-ico" /></span>
       <span className="worklog-title">工作过程</span>
-      {toolCallCount > 0 && <span className="worklog-count">{toolCallCount} 次工具调用</span>}
+      {toolCallCount > 0 && <span className="worklog-count">· {toolCallCount} 次调用</span>}
       <ToolChips work={work} />
     </summary>
     <div className="worklog-body">

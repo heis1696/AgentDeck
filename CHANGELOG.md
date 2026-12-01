@@ -6,6 +6,11 @@
 
 ### 新增
 
+- **Worktree 优化全链路（大仓派单第二阶段）**：① 对象库零检出合并（`mergeIntoManagedWorktreeDetached`）——集成期不再开临时目录，干净前进零文件重写、冲突失败不损分支、零提交祖先分支跳过；② 常见构建生成物排除（`__pycache__`/`*.pyc`/`node_modules`/`dist`/`build`）——不误阻归池与就地合并，真实未跟踪源码仍 fail-closed 拦截；③ `locked=initializing` 崩溃残尸清理（宽限期保留/租约拒绝保留/活 owner 保留/有效租约强解锁回收且不删分支）；④ 已完成集成工作树按空闲 TTL 回收 + 保留集成分支 + 按需 `allowPoolReuse` 秒级重建；⑤ 大仓工程化：超时规模档位、盘点目录聚合、稀疏 misses 保全量池树、池逐出 TTL；⑥ 保留清扫联动（retention 级联删单后触发 worktree 回收）。新增 `smoke:worktree-optimization` 六大块断言并入 `smoke:worktrees` 链；`WORKTREE-BIG-REPO-PERF.md` 同步。
+- **工作区记忆写入收口（防记忆腐化）**：Agent 可写类别白名单化（仅 `pitfall`/`decision`/`preference` 三类，其余类别拒绝并具名 `category-restricted`）；单回合创建限额 2 条（`run-limit-reached`）；错误码细化 + `created` 标志；设置页与上下文面板同步。`smoke:workspace-memory` 扩写。
+
+### 新增（既有）
+
 - **工作区开发规则（Workspace Rules）**：用户自定义开发边界规则——「全局默认 + 当前工作区专属」双层叠加，工作区级可屏蔽单条全局规则；100% 仅用户可编辑（不向 Agent 暴露写/删工具，与避坑记忆的 Agent 可写层互补）。规则全量直注 Host Framing 系统提示最高优先级层，跨角色（领队/队员/单兵/脑内会议/办公室）强制生效且免疫上下文压缩；文案经协议字面量转义防提示注入、长度封顶防膨胀。工作区页新增规则管理界面（`WorkspacesView`/`WorkspaceContextPanel`）；新增 `smoke:workspace-rules`。
 
 ### 变更

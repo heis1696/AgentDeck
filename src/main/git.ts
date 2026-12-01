@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import type { FileDiffErrorCode, FileDiffResult, WorkspaceGitSummary } from '../shared/contracts'
+import type { FileDiffErrorCode, FileDiffResult, WorkspaceGitSummary, WorktreeInspectItem, WorktreeInspectKind } from '../shared/contracts'
 import type { Task, TaskGitSnapshot, WorktreeCleanupStatus, WorktreeInfo } from '../shared/types'
 import { currentProcessIdentity, processOwnerState } from './persistence'
 
@@ -65,6 +65,15 @@ const DEFAULT_WORKTREE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
 const WORKTREE_METADATA_DIR = '.metadata'
 const MANAGED_BRANCH_PREFIX = 'agentdeck/'
 const AGENT_GIT_IDENTITY = ['-c', 'user.email=agentdeck@local', '-c', 'user.name=AgentDeck Worker'] as const
+
+/** 大仓阈值（HEAD 追踪+未跟踪文件总数 ≥ 此值）：启用延迟检出集成树、重检出串行门与更短空闲池 TTL */
+export const WORKTREE_LARGE_REPO_FILE_THRESHOLD = 10_000
+/** 普通仓进程内复用池空闲逐出阈值（4 小时） */
+export const WORKTREE_POOL_IDLE_TTL_MS = 4 * 60 * 60 * 1000
+/** 大仓进程内复用池空闲逐出阈值（60 分钟，避免 68 GiB 热树长期占盘） */
+export const WORKTREE_POOL_LARGE_REPO_IDLE_TTL_MS = 60 * 60 * 1000
+/** 建树超时残尸（locked=initializing 且无代际/侧车）最小静默年龄（5 分钟）：防误清仍在启动中的建树 */
+export const WORKTREE_INITIALIZING_CORPSE_MIN_AGE_MS = 5 * 60 * 1000
 
 /** 运行时系统目录：领队/子单工作区里的委派 sidecar，回放与 status 视角都不该看见它们。
  *  统一走 info/exclude 忽略（不改 tracked 文件，零污染），代码里再做一层路径过滤兜底。 */
@@ -212,9 +221,20 @@ export function runGit(workdir: string, args: string[], timeout = 15000, env?: N
   })
 }
 
-async function git(workdir: string, args: string[], timeout = 15000): Promise<string> {
-  const result = await runGit(workdir, args, timeout)
+async function git(workdir: string, args: string[], timeout = 15000, env?: NodeJS.ProcessEnv): Promise<string> {
+  const result = await runGit(workdir, args, timeout, env)
   return result.ok ? result.stdout : ''
+}
+
+function readOnlyGitEnv(env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return { ...repoProbeEnv(env), GIT_OPTIONAL_LOCKS: '0' }
+}
+
+function gitPerfArgs(): string[] {
+  return [
+    '-c', 'core.preloadindex=true',
+    ...(process.platform === 'win32' ? ['-c', 'core.fscache=true', '-c', 'core.longpaths=true'] : [])
+  ]
 }
 
 function gitError(result: GitCommandResult): string {
@@ -227,11 +247,13 @@ function gitError(result: GitCommandResult): string {
  *  非仓库、git 失败一律 ok:false 带码，绝不抛：UI 显示灰态而不是报错。
  *  porcelain v1 双字符 XY 解析：'??' 未跟踪；X 非 = 暂存改动；Y 非 = 未暂存改动。 */
 export async function workspaceGitSummary(workdir: string): Promise<WorkspaceGitSummary> {
-  const inside = await runGit(workdir, ['rev-parse', '--is-inside-work-tree'], 10_000)
+  const roEnv = readOnlyGitEnv()
+  const inside = await runGit(workdir, ['rev-parse', '--is-inside-work-tree'], 10_000, roEnv)
   if (!inside.ok || inside.stdout.trim() !== 'true') {
     return { ok: false, code: 'not-a-repo', error: '该目录不是 git 仓库' }
   }
-  const status = await runGit(workdir, ['status', '--porcelain=v1', '-b', '--untracked-files=normal'], 15_000)
+  const statusTimeout = await planGitOpTimeout(workdir, 'status')
+  const status = await runGit(workdir, [...gitPerfArgs(), 'status', '--porcelain=v1', '-b', '--untracked-files=normal'], statusTimeout, roEnv)
   if (!status.ok) return { ok: false, code: 'git-failed', error: gitError(status) }
   let branch: string | undefined
   let ahead: number | undefined
@@ -431,7 +453,7 @@ export async function probeCurrentBranch(workdir: string): Promise<{ ok: true; b
   if (!workdir) return { ok: false, reason: 'workspace not configured' }
   let result: GitCommandResult
   try {
-    result = await runGit(workdir, ['rev-parse', '--abbrev-ref', 'HEAD'], 15000, repoProbeEnv())
+    result = await runGit(workdir, ['rev-parse', '--abbrev-ref', 'HEAD'], 15000, readOnlyGitEnv())
   } catch (error) {
     return { ok: false, reason: error instanceof Error ? error.message : String(error) }
   }
@@ -443,13 +465,20 @@ export async function probeCurrentBranch(workdir: string): Promise<{ ok: true; b
 export async function branchExists(workdir: string, name: string): Promise<boolean> {
   if (!workdir || !name) return false
   // rev-parse --verify --quiet：存在 → 输出哈希；不存在 → 空输出
-  return (await git(workdir, ['rev-parse', '--verify', '--quiet', name])).trim() !== ''
+  return (await git(workdir, ['rev-parse', '--verify', '--quiet', name], 15000, readOnlyGitEnv())).trim() !== ''
 }
 
 /** 解析 ref（分支名/sha）到完整 sha；不存在返回空串（续链二次集成的本轮起点基线用） */
 export async function branchHead(workdir: string, ref: string): Promise<string> {
   if (!workdir || !ref) return ''
-  return (await git(workdir, ['rev-parse', '--verify', '--quiet', ref])).trim()
+  return (await git(workdir, ['rev-parse', '--verify', '--quiet', ref], 15000, readOnlyGitEnv())).trim()
+}
+
+/** 判定 ancestorRef 是否已是 descendantRef 的祖先提交（已合过/零净新增分支跳过冗余合并） */
+export async function isBranchAncestor(workdir: string, ancestorRef: string, descendantRef: string): Promise<boolean> {
+  if (!workdir || !ancestorRef || !descendantRef) return false
+  const result = await runGit(workdir, ['merge-base', '--is-ancestor', ancestorRef, descendantRef], 15000, readOnlyGitEnv())
+  return result.ok && result.code === 0
 }
 
 export interface GitSnapshotResult {
@@ -470,7 +499,8 @@ export function shouldKeepTaskWorktree(
   tasks: readonly Task[],
   repoDir: string,
   ownerTaskId: string,
-  worktree?: Pick<WorktreeInfo, 'path' | 'branch'>
+  worktree?: Pick<WorktreeInfo, 'path' | 'branch'>,
+  options?: { maxIntegratedIdleMs?: number; now?: number }
 ): boolean {
   const byId = new Map(tasks.map((task) => [task.id, task]))
   const owner = tasks.find((task) => task.id === ownerTaskId)
@@ -485,7 +515,12 @@ export function shouldKeepTaskWorktree(
   // 清扫若连分支一起收走，「保留现场」就只活到下次重启——回收统一走删任务的显式路径
   //（tasks:delete → removeWorktree 连目录带分支），清扫不得代替它。
   if (owner?.status === 'cancelled') return true
-  if (owner && worktree && owner.integration?.branch && owner.integration.branch === worktree.branch) return true
+  if (owner && worktree && owner.integration?.branch && owner.integration.branch === worktree.branch) {
+    if (options?.maxIntegratedIdleMs === undefined) return true
+    const idleBase = owner.endedAt ?? owner.createdAt
+    const now = options.now ?? Date.now()
+    return Number.isFinite(idleBase) ? now - idleBase < Math.max(0, options.maxIntegratedIdleMs) : true
+  }
   if (!ownerTaskId.startsWith('.agentdeck-merge-')) return false
   const root = path.resolve(repoDir)
   return tasks.some((task) => (task.status === 'queued' || task.status === 'running' || task.gitOperation !== undefined) && [task.worktree?.repoDir, task.workdir].some((candidate) => {
@@ -516,21 +551,22 @@ export async function snapshotGitAfter(workdir: string): Promise<GitSnapshotResu
   if (!workdir) return snapshotFailure('workspace', 'unavailable', '此任务未绑定工作目录。')
   // Let Git resolve worktrees, ceilings and filesystem boundaries itself.
   // Fix only this probe's diagnostic language; do not change the host locale.
-  const repo = await runGit(workdir, ['rev-parse', '--is-inside-work-tree'], 15000,
-    { ...process.env, LC_ALL: 'C', LANG: 'C', LANGUAGE: 'C' })
+  const probeEnv: NodeJS.ProcessEnv = { ...process.env, LC_ALL: 'C', LANG: 'C', LANGUAGE: 'C', GIT_OPTIONAL_LOCKS: '0' }
+  const repo = await runGit(workdir, ['rev-parse', '--is-inside-work-tree'], 15000, probeEnv)
   if (!repo.ok) {
     return repo.code === 128 && /^fatal: not a git repository \(or any\b/m.test(repo.stderr)
       ? snapshotFailure('workspace', 'unavailable', '工作目录不是 Git 仓库。')
       : snapshotFailure('workspace', 'error', gitError(repo))
   }
   if (repo.stdout.trim() !== 'true') return snapshotFailure('workspace', 'unavailable', '工作目录不是 Git 工作区。')
+  const statusTimeout = await planGitOpTimeout(workdir, 'status')
   // Include both index and working-tree changes, including an unborn HEAD.
   const [diff, stat, stagedDiff, stagedStat, untracked] = await Promise.all([
-    runGit(workdir, ['diff', '--no-ext-diff', '--no-textconv']),
-    runGit(workdir, ['diff', '--no-ext-diff', '--no-textconv', '--stat']),
-    runGit(workdir, ['diff', '--cached', '--no-ext-diff', '--no-textconv']),
-    runGit(workdir, ['diff', '--cached', '--no-ext-diff', '--no-textconv', '--stat']),
-    runGit(workdir, ['ls-files', '--others', '--exclude-standard', '-z'])
+    runGit(workdir, [...gitPerfArgs(), 'diff', '--no-ext-diff', '--no-textconv'], statusTimeout, probeEnv, true),
+    runGit(workdir, [...gitPerfArgs(), 'diff', '--no-ext-diff', '--no-textconv', '--stat'], statusTimeout, probeEnv, true),
+    runGit(workdir, [...gitPerfArgs(), 'diff', '--cached', '--no-ext-diff', '--no-textconv'], statusTimeout, probeEnv, true),
+    runGit(workdir, [...gitPerfArgs(), 'diff', '--cached', '--no-ext-diff', '--no-textconv', '--stat'], statusTimeout, probeEnv, true),
+    runGit(workdir, ['ls-files', '--others', '--exclude-standard', '-z'], statusTimeout, probeEnv, true)
   ])
   const failed = [diff, stat, stagedDiff, stagedStat, untracked].find((result) => !result.ok)
   if (failed) return snapshotFailure('workspace', 'error', gitError(failed))
@@ -741,6 +777,9 @@ interface RegisteredWorktree {
   registrationPath: string
   head?: string
   branch?: string
+  locked?: boolean
+  lockedReason?: string
+  lockedMtimeMs?: number
 }
 
 function listManagedWorktreeRegistrations(repoDir: string, gitDir: string): Map<string, RegisteredWorktree> {
@@ -759,7 +798,23 @@ function listManagedWorktreeRegistrations(repoDir: string, gitDir: string): Map<
       let head: string | undefined
       try { head = fs.readFileSync(path.join(registrationPath, 'HEAD'), 'utf8').trim() } catch {}
       const branch = head ? /^ref: refs\/heads\/(.+)$/.exec(head)?.[1] : undefined
-      result.set(path.basename(worktreePath), { path: worktreePath, registrationPath, ...(head !== undefined ? { head } : {}), ...(branch ? { branch } : {}) })
+      let locked = false
+      let lockedReason: string | undefined
+      let lockedMtimeMs: number | undefined
+      const lockedFile = path.join(registrationPath, 'locked')
+      try {
+        const lstat = fs.statSync(lockedFile)
+        locked = true
+        lockedMtimeMs = lstat.mtimeMs
+        lockedReason = fs.readFileSync(lockedFile, 'utf8').trim()
+      } catch {}
+      result.set(path.basename(worktreePath), {
+        path: worktreePath,
+        registrationPath,
+        ...(head !== undefined ? { head } : {}),
+        ...(branch ? { branch } : {}),
+        ...(locked ? { locked: true, lockedReason, lockedMtimeMs } : {})
+      })
     } catch {}
   }
   return result
@@ -1007,11 +1062,81 @@ export function checkoutWorkersArgs(cpus = os.cpus().length, env: NodeJS.Process
   return Number.isFinite(workers) && workers > 1 ? ['-c', `checkout.workers=${workers}`] : []
 }
 
-const worktreeFileCountCache = new Map<string, { count: number; at: number }>()
+export interface LargeRepoHint {
+  repoDir: string
+  fileCount: number
+  topDirs: Array<{ dir: string; files: number }>
+}
+
+export function gitOpTimeoutFor(fileCount: number, kind: 'status' | 'merge' | 'remove'): number {
+  const tiers = Math.floor(Math.max(0, fileCount) / 10_000)
+  if (kind === 'status') return Math.min(30_000 + tiers * 15_000, 5 * 60_000)
+  if (kind === 'merge') return Math.min(60_000 + tiers * 30_000, 10 * 60_000)
+  return Math.min(60_000 + tiers * 45_000, 15 * 60_000)
+}
+
+const worktreeFileCountCache = new Map<string, { count: number; at: number; topDirs?: Array<{ dir: string; files: number }> }>()
 
 /** 测试/故障排查出口：清空每仓计数缓存 */
 export function clearWorktreeFileCountCache(): void {
   worktreeFileCountCache.clear()
+}
+
+function computeTopDirsFromTracked(trackedStdout: string, totalTracked: number): Array<{ dir: string; files: number }> {
+  if (!totalTracked) return []
+  const prefixCounts = new Map<string, number>()
+  const childrenByParent = new Map<string, Set<string>>()
+  for (const rel of trackedStdout.split('\0')) {
+    if (!rel) continue
+    const parts = rel.split('/')
+    if (parts.length < 2) continue
+    let prefix = ''
+    const maxDepth = Math.min(3, parts.length - 1)
+    for (let depth = 0; depth < maxDepth; depth++) {
+      const next = prefix ? `${prefix}/${parts[depth]}` : parts[depth]
+      prefixCounts.set(next, (prefixCounts.get(next) ?? 0) + 1)
+      let children = childrenByParent.get(prefix)
+      if (!children) {
+        children = new Set<string>()
+        childrenByParent.set(prefix, children)
+      }
+      children.add(next)
+      prefix = next
+    }
+  }
+  const drillThreshold = Math.max(2_000, Math.floor(totalTracked * 0.35))
+  const collected: Array<{ dir: string; files: number }> = []
+  const visit = (parent: string, depth: number) => {
+    const children = childrenByParent.get(parent)
+    if (!children) return
+    for (const child of children) {
+      const files = prefixCounts.get(child) ?? 0
+      const grandChildren = childrenByParent.get(child)
+      if (depth < 3 && files >= drillThreshold && grandChildren && grandChildren.size > 1) {
+        visit(child, depth + 1)
+      } else {
+        collected.push({ dir: child, files })
+      }
+    }
+  }
+  visit('', 1)
+  return collected.sort((a, b) => b.files - a.files).slice(0, 8)
+}
+
+async function estimateWorktreeFileCountDetailed(workdir: string): Promise<{ count: number; topDirs: Array<{ dir: string; files: number }> } | null> {
+  const root = (await repositoryRoot(workdir)) ?? workdir
+  const roEnv = readOnlyGitEnv()
+  const [tracked, untracked] = await Promise.all([
+    runGitWithLockRetry(root, ['ls-files', '-z'], 30_000, roEnv, true),
+    runGitWithLockRetry(root, ['ls-files', '--others', '--exclude-standard', '-z'], 30_000, roEnv, true)
+  ])
+  if (!tracked.ok) return null
+  const trackedCount = tracked.stdout.split('\0').filter(Boolean).length
+  const untrackedCount = untracked.ok ? untracked.stdout.split('\0').filter(Boolean).length : 0
+  return {
+    count: trackedCount + untrackedCount,
+    topDirs: computeTopDirsFromTracked(tracked.stdout, trackedCount)
+  }
 }
 
 /** 建树体量估计：ls-files 计数（已跟踪 + 可回放未跟踪，即 ignore 掉的依赖目录不计）。
@@ -1020,14 +1145,8 @@ export function clearWorktreeFileCountCache(): void {
  *  必须同值）。走树杀通道：execFile 默认 1MB maxBuffer 装不下大仓全量 ls-files 输出。
  *  计数全失败返回 null（调用方回落 60s 基线，不缓存失败值）；仅未跟踪盘点失败按已跟踪计。 */
 export async function estimateWorktreeFileCount(workdir: string): Promise<number | null> {
-  const root = (await repositoryRoot(workdir)) ?? workdir
-  const [tracked, untracked] = await Promise.all([
-    runGitWithLockRetry(root, ['ls-files', '-z'], 30_000, undefined, true),
-    runGitWithLockRetry(root, ['ls-files', '--others', '--exclude-standard', '-z'], 30_000, undefined, true)
-  ])
-  if (!tracked.ok) return null
-  const count = (result: GitCommandResult) => result.stdout.split('\0').filter(Boolean).length
-  return count(tracked) + (untracked.ok ? count(untracked) : 0)
+  const detailed = await estimateWorktreeFileCountDetailed(workdir)
+  return detailed ? detailed.count : null
 }
 
 /** 解析 worktree add 超时：TTL 内吃缓存，否则计数并缓存（注入的估计器同样走缓存，供 smoke 断言）。
@@ -1040,10 +1159,66 @@ async function planWorktreeAddTimeout(repoRoot: string, countFrom: string, injec
   const now = Date.now()
   const hit = worktreeFileCountCache.get(key)
   if (hit && now - hit.at < WORKTREE_FILE_COUNT_TTL_MS) return { timeoutMs: worktreeAddTimeoutFor(hit.count), fileCount: hit.count }
-  const count = injected ? await injected(path.resolve(root)) : await estimateWorktreeFileCount(root)
-  if (count === null) return { timeoutMs: worktreeAddTimeoutFor(0) }
-  worktreeFileCountCache.set(key, { count, at: now })
-  return { timeoutMs: worktreeAddTimeoutFor(count), fileCount: count }
+  if (injected) {
+    const count = await injected(path.resolve(root))
+    if (count === null) return { timeoutMs: worktreeAddTimeoutFor(0) }
+    worktreeFileCountCache.set(key, { count, at: now })
+    return { timeoutMs: worktreeAddTimeoutFor(count), fileCount: count }
+  }
+  const detailed = await estimateWorktreeFileCountDetailed(root)
+  if (!detailed) return { timeoutMs: worktreeAddTimeoutFor(0) }
+  worktreeFileCountCache.set(key, { count: detailed.count, at: now, topDirs: detailed.topDirs })
+  return { timeoutMs: worktreeAddTimeoutFor(detailed.count), fileCount: detailed.count }
+}
+
+async function planGitOpTimeout(workdir: string, kind: 'status' | 'merge' | 'remove'): Promise<number> {
+  const root = await repositoryRoot(workdir)
+  if (!root) return gitOpTimeoutFor(0, kind)
+  const key = worktreePathKey(root)
+  const now = Date.now()
+  const hit = worktreeFileCountCache.get(key)
+  if (hit && now - hit.at < WORKTREE_FILE_COUNT_TTL_MS) return gitOpTimeoutFor(hit.count, kind)
+  const detailed = await estimateWorktreeFileCountDetailed(root)
+  if (!detailed) return gitOpTimeoutFor(0, kind)
+  worktreeFileCountCache.set(key, { count: detailed.count, at: now, topDirs: detailed.topDirs })
+  return gitOpTimeoutFor(detailed.count, kind)
+}
+
+export async function isLargeRepo(workdir: string): Promise<boolean> {
+  if (!workdir) return false
+  const root = await repositoryRoot(workdir)
+  if (!root) return false
+  const key = worktreePathKey(root)
+  const now = Date.now()
+  const hit = worktreeFileCountCache.get(key)
+  if (hit && now - hit.at < WORKTREE_FILE_COUNT_TTL_MS) {
+    return hit.count >= WORKTREE_LARGE_REPO_FILE_THRESHOLD
+  }
+  const detailed = await estimateWorktreeFileCountDetailed(root)
+  if (!detailed) return false
+  worktreeFileCountCache.set(key, { count: detailed.count, at: now, topDirs: detailed.topDirs })
+  return detailed.count >= WORKTREE_LARGE_REPO_FILE_THRESHOLD
+}
+
+export async function inspectLargeRepoHint(workdir: string): Promise<LargeRepoHint | null> {
+  if (!workdir) return null
+  const root = await repositoryRoot(workdir)
+  if (!root) return null
+  const key = worktreePathKey(root)
+  const now = Date.now()
+  let hit = worktreeFileCountCache.get(key)
+  if (!hit || now - hit.at >= WORKTREE_FILE_COUNT_TTL_MS) {
+    const detailed = await estimateWorktreeFileCountDetailed(root)
+    if (!detailed) return null
+    hit = { count: detailed.count, at: now, topDirs: detailed.topDirs }
+    worktreeFileCountCache.set(key, hit)
+  } else if (hit.count >= WORKTREE_LARGE_REPO_FILE_THRESHOLD && hit.topDirs === undefined) {
+    const detailed = await estimateWorktreeFileCountDetailed(root)
+    hit = { ...hit, topDirs: detailed?.topDirs ?? [] }
+    worktreeFileCountCache.set(key, hit)
+  }
+  if (hit.count < WORKTREE_LARGE_REPO_FILE_THRESHOLD) return null
+  return { repoDir: root, fileCount: hit.count, topDirs: hit.topDirs ?? [] }
 }
 
 export interface WorktreeCreateOptions {
@@ -1112,10 +1287,15 @@ export const WORKTREE_POOL_MAX_PER_REPO = 2
 /** 池条目的 owner 标记（非真实任务 id）：元数据/清扫据此识别池资产 */
 export const WORKTREE_POOL_OWNER = '.agentdeck-pool'
 
-/** 进程内池：仓库规范键 → (树路径规范键 → 树真实路径)。会话级资产——重启即空，
+interface WorktreePoolEntry {
+  path: string
+  pooledAt: number
+}
+
+/** 进程内池：仓库规范键 → (树路径规范键 → { 树真实路径, 入池时间戳 })。会话级资产——重启即空，
  *  留盘池条目由启动清扫按 WORKTREE_POOL_OWNER 归属回收，不依赖任务册记录。
  *  双层键与 worktreePathKey 同源规范化：别名写法读写同一份登记。 */
-const worktreePoolByRepo = new Map<string, Map<string, string>>()
+const worktreePoolByRepo = new Map<string, Map<string, WorktreePoolEntry>>()
 const worktreePathLocks = new Map<string, Promise<void>>()
 
 /** 测试出口：路径锁计数探针（并发夹具证明别名路径写法串行化的观测面）。
@@ -1162,11 +1342,28 @@ async function withRepoRepoolLock<T>(repoRoot: string, operation: () => Promise<
   }
 }
 
-function poolFor(repoRoot: string): Map<string, string> {
+const repoCheckoutGates = new Map<string, Promise<void>>()
+
+async function withRepoCheckoutGate<T>(repoRoot: string, isHeavy: boolean, operation: () => Promise<T>): Promise<T> {
+  if (!isHeavy) return operation()
+  const key = worktreePathKey(repoRoot)
+  const previous = repoCheckoutGates.get(key)
+  let release!: () => void
+  const current = new Promise<void>((resolve) => { release = resolve })
+  repoCheckoutGates.set(key, current)
+  if (previous) await previous
+  try { return await operation() }
+  finally {
+    release()
+    if (repoCheckoutGates.get(key) === current) repoCheckoutGates.delete(key)
+  }
+}
+
+function poolFor(repoRoot: string): Map<string, WorktreePoolEntry> {
   const key = worktreePathKey(repoRoot)
   let pool = worktreePoolByRepo.get(key)
   if (!pool) {
-    pool = new Map<string, string>()
+    pool = new Map<string, WorktreePoolEntry>()
     worktreePoolByRepo.set(key, pool)
   }
   return pool
@@ -1181,7 +1378,7 @@ export function clearWorktreePool(): void {
  *  仓库参数按规范化键查找：别名写法命中的是同一个池。 */
 export function worktreePoolEntriesForTest(repoDir: string): string[] {
   const pool = worktreePoolByRepo.get(worktreePathKey(repoDir))
-  return pool ? [...pool.values()] : []
+  return pool ? [...pool.values()].map((entry) => entry.path) : []
 }
 
 /** 树当前是否为活跃池条目（进程内池登记为准，路径键折叠别名）：delegate 集成段判断
@@ -1222,8 +1419,9 @@ async function releaseWorktreeToPool(repoDir: string, wtDir: string, branch: str
     if (sparse && !metadata?.sparseDirs?.length) return false
     const pool = poolFor(root)
     if (pool.size >= WORKTREE_POOL_MAX_PER_REPO || pool.has(worktreePathKey(wtDir)) || !metadata?.generationId) return false
-    const detached = await runGit(wtDir, ['switch', '--detach'], 30000)
+    const detached = await runGitWithLockRetry(wtDir, ['switch', '--detach'], 30000)
     if (!detached.ok) return false
+    const now = Date.now()
     try {
       writeMetadata({
         ownerTaskId: WORKTREE_POOL_OWNER,
@@ -1233,14 +1431,14 @@ async function releaseWorktreeToPool(repoDir: string, wtDir: string, branch: str
         path: wtDir,
         branch,
         baseSha: metadata?.baseSha ?? '',
-        createdAt: Date.now(),
+        createdAt: now,
         cleanupStatus: 'pooled',
         cleanupReason: 'idle in worktree pool awaiting reuse',
         // 稀疏生效范围随条目入池（复用侧范围匹配的唯一依据）
         ...(sparse && metadata.sparseDirs?.length ? { sparseDirs: metadata.sparseDirs } : {})
       })
     } catch { return false }
-    pool.set(worktreePathKey(wtDir), wtDir)
+    pool.set(worktreePathKey(wtDir), { path: wtDir, pooledAt: now })
     return true
   })
 }
@@ -1279,9 +1477,17 @@ function sameSparseDirs(a: readonly string[], b: readonly string[]): boolean {
 /** 池条目当前 cone 清单（`sparse-checkout list`，cone 模式逐目录一行）；读取失败返回 null
  *  ——调用方按「实际 cone 未知」处理（重设到请求范围）。 */
 async function sparseCheckoutList(wtPath: string): Promise<string[] | null> {
-  const list = await runGit(wtPath, ['sparse-checkout', 'list'], 15000)
+  const list = await runGit(wtPath, ['sparse-checkout', 'list'], 15000, readOnlyGitEnv())
   if (!list.ok) return null
   return list.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+}
+
+async function runSparseSetCone(wtPath: string, dirs: readonly string[], timeoutMs: number): Promise<GitCommandResult> {
+  const withSparseIndex = await runGit(wtPath, [...gitPerfArgs(), 'sparse-checkout', 'set', '--cone', '--sparse-index', '--', ...dirs], timeoutMs, undefined, true)
+  if (withSparseIndex.ok || withSparseIndex.timedOut) return withSparseIndex
+  const detail = `${withSparseIndex.stderr}\n${withSparseIndex.stdout}`
+  if (!/unknown option|sparse-index/i.test(detail)) return withSparseIndex
+  return runGit(wtPath, [...gitPerfArgs(), 'sparse-checkout', 'set', '--cone', '--', ...dirs], timeoutMs, undefined, true)
 }
 
 /** 从池里取一棵复用：clean -ffdx（保留系统目录）→ switch -c <新分支> <基线>（只重写差异文件）
@@ -1313,19 +1519,24 @@ async function acquirePooledWorktree(
     return null
   }
   const misses: string[] = []
-  for (const wtPath of [...pool.values()]) {
+  const removeTimeout = await planGitOpTimeout(root, 'remove')
+  const statusTimeout = await planGitOpTimeout(root, 'status')
+  for (const poolEntry of [...pool.values()]) {
+    const wtPath = poolEntry.path
+    const entryKey = worktreePathKey(wtPath)
     const reused = await withWorktreePathLock(wtPath, async () => {
-      if (!pool.has(worktreePathKey(wtPath))) return null
-      pool.delete(worktreePathKey(wtPath))
+      if (!pool.has(entryKey)) return null
       const poolMetadata = readMetadataFile(metadataFile(root, path.basename(wtPath)))
       const generationId = poolMetadata?.generationId
       if (!generationId) {
+        pool.delete(entryKey)
         await retainUnverifiablePoolEntry(root, wtPath, poolMetadata ?? null, '池条目元数据缺世代标记', ownerTaskId, notifyUnverifiable)
         misses.push(`${path.basename(wtPath)} 元数据缺世代标记`)
         return null
       }
       const generationProblem = await verifyWorktreeGeneration(root, wtPath, generationId)
       if (generationProblem) {
+        pool.delete(entryKey)
         await retainUnverifiablePoolEntry(root, wtPath, poolMetadata ?? null, generationProblem, ownerTaskId, notifyUnverifiable)
         misses.push(`${path.basename(wtPath)} 代际校验失败`)
         return null
@@ -1340,25 +1551,30 @@ async function acquirePooledWorktree(
         await reclaimWorktreeUnlocked(wtPath, { force: true, expectedGenerationId: generationId }).catch(() => {})
         if (deleteRequestedBranch) await deleteBranchWithRetry(root, branch)
       }
-      if (!(await isGitRepo(wtPath))) { await evict(); misses.push(`${path.basename(wtPath)} 非 Git 仓库`); return null }
-      // 稀疏感知匹配：稀疏↔全量永不混用（一期双侧护栏保留为兜底——范围未知的稀疏条目
-      // 无论请求形态都逐出，绝不沿用未知范围物化）
+      if (!(await isGitRepo(wtPath))) { pool.delete(entryKey); await evict(); misses.push(`${path.basename(wtPath)} 非 Git 仓库`); return null }
+      // 稀疏感知匹配：稀疏↔全量不混用；但稀疏请求遇到全量热树时保留该全量热树在池内，
+      // 不把 68 GiB 全量热树白白删掉；全量请求遇到稀疏树或范围未知稀疏树照旧逐出。
       const entrySparse = await isSparseWorktree(wtPath)
       const entryDirs = poolMetadata?.sparseDirs?.length ? poolMetadata.sparseDirs : undefined
+      if (sparseRequest && !entrySparse) {
+        misses.push(`${path.basename(wtPath)} 为全量树，本单声明稀疏（保留全量热树）`)
+        return null
+      }
+      pool.delete(entryKey)
       if (!sparseRequest) {
         if (entrySparse) {
           await evict()
           misses.push(`${path.basename(wtPath)} 带稀疏配置（${entryDirs ? `范围 ${entryDirs.join('、')}` : '范围未知'}，本单全量——稀疏↔全量不混用）`)
           return null
         }
-      } else if (!entrySparse || !entryDirs) {
+      } else if (!entryDirs) {
         await evict()
-        misses.push(`${path.basename(wtPath)} ${entrySparse ? '稀疏范围未记录' : '为全量树'}，本单声明稀疏（稀疏↔全量不混用）`)
+        misses.push(`${path.basename(wtPath)} 稀疏范围未记录，本单声明稀疏（稀疏↔全量不混用）`)
         return null
       }
       // 项5：清理豁免只保托管资产（managedAssetPathspecExcludes）——上一任务的
       // .agentdeck-reports 内容随 clean -x 离场，不随树泄入新子单
-      const cleaned = await runGit(wtPath, ['clean', '-ffd', '-x', '--', ...managedAssetPathspecExcludes()], 60000)
+      const cleaned = await runGit(wtPath, [...gitPerfArgs(), 'clean', '-ffd', '-x', '--', ...managedAssetPathspecExcludes()], removeTimeout, undefined, true)
       if (!cleaned.ok) { await evict(); misses.push(`${path.basename(wtPath)} 清理失败`); return null }
       // 报告目录本身清后重建保约定（目录在、内容空）；清建失败不阻塞复用——报告
       // 写入侧按需建目录，路径上的旧内容已由 clean 带走
@@ -1366,21 +1582,21 @@ async function acquirePooledWorktree(
         fs.rmSync(path.join(wtPath, REPORTS_DIR_NAME), { recursive: true, force: true })
         fs.mkdirSync(path.join(wtPath, REPORTS_DIR_NAME), { recursive: true })
       } catch { /* 非阻塞：clean 已兜底带走旧内容 */ }
-      const switched = await runGit(wtPath, [...checkoutWorkersArgs(), 'switch', '-c', branch, baseSha], timeoutMs, undefined, true)
+      const switched = await runGit(wtPath, [...gitPerfArgs(), ...checkoutWorkersArgs(), 'switch', '-c', branch, baseSha], timeoutMs, undefined, true)
       if (!switched.ok) { await evict(); misses.push(`${path.basename(wtPath)} 换基线失败`); return null }
       // 稀疏条目：换基线后 cone 对表请求范围——异范围复用/范围外漂移都在此重设
       // （sparse-checkout set 语义是整体替换+增量物化：只写新增目录、只删移除目录）
       if (sparseRequest) {
         const current = await sparseCheckoutList(wtPath)
         if (!current || !sameSparseDirs(current, requestedSparseDirs!)) {
-          const set = await runGit(wtPath, ['sparse-checkout', 'set', '--cone', '--', ...requestedSparseDirs!], 60000)
+          const set = await runSparseSetCone(wtPath, requestedSparseDirs!, removeTimeout)
           if (!set.ok) { await evict(); misses.push(`${path.basename(wtPath)} 稀疏范围重设失败`); return null }
         }
       }
-      let settled = await runGit(wtPath, ['status', '--porcelain'], 30000)
+      let settled = await runGit(wtPath, [...gitPerfArgs(), 'status', '--porcelain'], statusTimeout, readOnlyGitEnv())
       if (!settled.ok || settled.stdout.trim()) {
-        await runGit(wtPath, [...checkoutWorkersArgs(), 'reset', '--hard', baseSha], timeoutMs, undefined, true)
-        settled = await runGit(wtPath, ['status', '--porcelain'], 30000)
+        await runGit(wtPath, [...gitPerfArgs(), ...checkoutWorkersArgs(), 'reset', '--hard', baseSha], timeoutMs, undefined, true)
+        settled = await runGit(wtPath, [...gitPerfArgs(), 'status', '--porcelain'], statusTimeout, readOnlyGitEnv())
         if (!settled.ok || settled.stdout.trim()) { await evict(true); misses.push(`${path.basename(wtPath)} 换基线后状态不自洽`); return null }
       }
       const metadata: WorktreeInfo = {
@@ -1410,6 +1626,130 @@ async function acquirePooledWorktree(
   return null
 }
 
+/** 逐出超过空闲 TTL 的进程内池条目：释放磁盘而不删上一任务待集成分支 */
+export async function evictIdlePoolEntries(
+  normalMaxIdleMs = WORKTREE_POOL_IDLE_TTL_MS,
+  largeRepoMaxIdleMs = WORKTREE_POOL_LARGE_REPO_IDLE_TTL_MS,
+  now = Date.now()
+): Promise<{ evicted: string[]; failed: string[] }> {
+  const evicted: string[] = []
+  const failed: string[] = []
+  for (const [, pool] of [...worktreePoolByRepo.entries()]) {
+    for (const [entryKey, entry] of [...pool.entries()]) {
+      const wtPath = entry.path
+      const outcome = await withWorktreePathLock(wtPath, async () => {
+        const current = pool.get(entryKey)
+        if (!current) return 'skip' as const
+        const resolved = await resolveManagedWorktree(wtPath)
+        const repoDir = resolved?.repoDir
+        const large = repoDir ? await isLargeRepo(repoDir) : false
+        const ttl = large ? largeRepoMaxIdleMs : normalMaxIdleMs
+        if (ttl > 0 && now - current.pooledAt < ttl) return 'skip' as const
+        pool.delete(entryKey)
+        const meta = resolved?.metadata
+        if (!meta?.generationId) return 'skip' as const
+        const reclaimed = await reclaimWorktreeUnlocked(wtPath, {
+          force: true,
+          expectedOwnerTaskId: WORKTREE_POOL_OWNER,
+          expectedGenerationId: meta.generationId
+        })
+        return reclaimed.ok ? 'evicted' as const : 'failed' as const
+      })
+      if (outcome === 'evicted') evicted.push(wtPath)
+      else if (outcome === 'failed') failed.push(wtPath)
+    }
+  }
+  return { evicted, failed }
+}
+
+/** 清空全部（或指定仓库的）进程内空闲池并回收目录（绝不删上一任务成果分支） */
+export async function drainWorktreePool(repoDir?: string): Promise<{ evicted: string[]; failed: string[] }> {
+  if (!repoDir) return evictIdlePoolEntries(0, 0)
+  const root = (await repositoryRoot(repoDir)) ?? path.resolve(repoDir)
+  const pool = worktreePoolByRepo.get(worktreePathKey(root))
+  if (!pool || !pool.size) return { evicted: [], failed: [] }
+  const evicted: string[] = []
+  const failed: string[] = []
+  for (const [entryKey, entry] of [...pool.entries()]) {
+    const wtPath = entry.path
+    const outcome = await withWorktreePathLock(wtPath, async () => {
+      if (!pool.has(entryKey)) return 'skip' as const
+      pool.delete(entryKey)
+      const resolved = await resolveManagedWorktree(wtPath)
+      const meta = resolved?.metadata
+      if (!meta?.generationId) return 'skip' as const
+      const reclaimed = await reclaimWorktreeUnlocked(wtPath, {
+        force: true,
+        expectedOwnerTaskId: WORKTREE_POOL_OWNER,
+        expectedGenerationId: meta.generationId
+      })
+      return reclaimed.ok ? 'evicted' as const : 'failed' as const
+    })
+    if (outcome === 'evicted') evicted.push(wtPath)
+    else if (outcome === 'failed') failed.push(wtPath)
+  }
+  return { evicted, failed }
+}
+
+async function acquirePooledTreeForBranch(
+  root: string,
+  branch: string,
+  baseSha: string,
+  ownerTaskId: string,
+  timeoutMs: number
+): Promise<WorktreeCreateResult | null> {
+  const pool = worktreePoolByRepo.get(worktreePathKey(root))
+  if (!pool || !pool.size) return null
+  const removeTimeout = await planGitOpTimeout(root, 'remove')
+  const statusTimeout = await planGitOpTimeout(root, 'status')
+  for (const entry of [...pool.values()]) {
+    const wtPath = entry.path
+    const entryKey = worktreePathKey(wtPath)
+    const reused = await withWorktreePathLock(wtPath, async () => {
+      if (!pool.has(entryKey)) return null
+      const poolMetadata = readMetadataFile(metadataFile(root, path.basename(wtPath)))
+      const generationId = poolMetadata?.generationId
+      if (!generationId) return null
+      const generationProblem = await verifyWorktreeGeneration(root, wtPath, generationId)
+      if (generationProblem) return null
+      if (!(await isGitRepo(wtPath))) return null
+      if (await isSparseWorktree(wtPath)) return null
+      pool.delete(entryKey)
+      const evict = async () => {
+        await reclaimWorktreeUnlocked(wtPath, { force: true, expectedGenerationId: generationId }).catch(() => {})
+      }
+      const cleaned = await runGit(wtPath, [...gitPerfArgs(), 'clean', '-ffd', '-x', '--', ...managedAssetPathspecExcludes()], removeTimeout, undefined, true)
+      if (!cleaned.ok) { await evict(); return null }
+      try {
+        fs.rmSync(path.join(wtPath, REPORTS_DIR_NAME), { recursive: true, force: true })
+        fs.mkdirSync(path.join(wtPath, REPORTS_DIR_NAME), { recursive: true })
+      } catch {}
+      const switched = await runGit(wtPath, [...gitPerfArgs(), ...checkoutWorkersArgs(), 'switch', branch], timeoutMs, undefined, true)
+      if (!switched.ok) { await evict(); return null }
+      let settled = await runGit(wtPath, [...gitPerfArgs(), 'status', '--porcelain'], statusTimeout, readOnlyGitEnv())
+      if (!settled.ok || settled.stdout.trim()) {
+        await runGit(wtPath, [...gitPerfArgs(), ...checkoutWorkersArgs(), 'reset', '--hard', baseSha], timeoutMs, undefined, true)
+        settled = await runGit(wtPath, [...gitPerfArgs(), 'status', '--porcelain'], statusTimeout, readOnlyGitEnv())
+        if (!settled.ok || settled.stdout.trim()) { await evict(); return null }
+      }
+      const metadata: WorktreeInfo = {
+        ownerTaskId,
+        generationId,
+        repoDir: root,
+        path: wtPath,
+        branch,
+        baseSha,
+        createdAt: Date.now(),
+        cleanupStatus: 'active'
+      }
+      try { writeMetadata(metadata) } catch { await evict(); return null }
+      return { path: wtPath, branch, metadata, pooled: true }
+    })
+    if (reused) return reused
+  }
+  return null
+}
+
 // ---- worktree 稀疏检出（大仓建树提速：范围交队长界定，§6.2 三步） ----
 
 /** 稀疏目录存在性校验：cone 模式对不存在的目录**静默接受**（实测 exit 0），圈错目录会被
@@ -1417,8 +1757,9 @@ async function acquirePooledWorktree(
  *  指到文件同样拒。任一目录不存在 → 整单回落全量（§6.1），由调用方落注记，绝不拒单。 */
 async function validateSparseDirs(repoDir: string, baseSha: string, dirs: string[]): Promise<{ ok: true; dirs: string[] } | { ok: false; reason: string }> {
   const rejected: string[] = []
+  const roEnv = readOnlyGitEnv()
   for (const dir of dirs) {
-    const probe = await runGit(repoDir, ['cat-file', '-t', `${baseSha}:${dir}`], 30000)
+    const probe = await runGit(repoDir, ['cat-file', '-t', `${baseSha}:${dir}`], 30000, roEnv)
     if (!probe.ok || probe.stdout.trim() !== 'tree') rejected.push(dir)
   }
   if (!rejected.length) return { ok: true, dirs }
@@ -1429,7 +1770,7 @@ async function validateSparseDirs(repoDir: string, baseSha: string, dirs: string
  *  config 读取即探测、不碰 index。池化复用的安全闸——稀疏树换基线（switch/reset）会沿用
  *  旧稀疏配置物化出新基线的子集，交给全量单=缺文件、交给异范围稀疏单=错误范围。 */
 async function isSparseWorktree(wtPath: string): Promise<boolean> {
-  const probe = await runGit(wtPath, ['config', '--bool', 'core.sparseCheckout'], 15000)
+  const probe = await runGit(wtPath, ['config', '--bool', 'core.sparseCheckout'], 15000, readOnlyGitEnv())
   return probe.ok && probe.stdout.trim() === 'true'
 }
 
@@ -1437,17 +1778,17 @@ async function isSparseWorktree(wtPath: string): Promise<boolean> {
  *  任一步失败 → 回落全量：sparse-checkout disable 恢复全目录物化，reset --hard 兜底；
  *  回落也失败时 recovered=false，调用方按建树失败清残肢。 */
 async function runSparseCheckoutSteps(wtPath: string, dirs: string[], checkoutTimeoutMs: number): Promise<{ ok: true } | { ok: false; recovered: boolean; reason: string }> {
-  const set = await runGit(wtPath, ['sparse-checkout', 'set', '--cone', '--', ...dirs], 60000)
+  const set = await runSparseSetCone(wtPath, dirs, checkoutTimeoutMs)
   let checkout: GitCommandResult | null = null
   if (set.ok) {
-    checkout = await runGit(wtPath, [...checkoutWorkersArgs(), 'checkout'], checkoutTimeoutMs, undefined, true)
+    checkout = await runGit(wtPath, [...gitPerfArgs(), ...checkoutWorkersArgs(), 'checkout'], checkoutTimeoutMs, undefined, true)
     if (!checkout.timedOut && checkout.ok) return { ok: true }
   }
   const reason = !set.ok
     ? `git sparse-checkout set 失败：${(set.stderr || set.stdout).trim().slice(0, 300) || `exit ${set.code}`}`
     : `稀疏检出${checkout!.timedOut ? `超时（${Math.round(checkoutTimeoutMs / 1000)}s）` : '失败'}：${(checkout!.stderr || checkout!.stdout).trim().slice(0, 300) || `exit ${checkout!.code}`}`
-  await runGit(wtPath, ['sparse-checkout', 'disable'], 60000)
-  const recoveredRun = await runGit(wtPath, [...checkoutWorkersArgs(), 'reset', '--hard'], checkoutTimeoutMs, undefined, true)
+  await runGit(wtPath, [...gitPerfArgs(), 'sparse-checkout', 'disable'], checkoutTimeoutMs, undefined, true)
+  const recoveredRun = await runGit(wtPath, [...gitPerfArgs(), ...checkoutWorkersArgs(), 'reset', '--hard'], checkoutTimeoutMs, undefined, true)
   return { ok: false, recovered: !recoveredRun.timedOut && recoveredRun.ok, reason }
 }
 
@@ -1501,7 +1842,7 @@ async function createWorktreeUnlocked(
     const generationId = writeWorktreeGeneration(wtPath, gitDir)
     if (!generationId) {
       fail('worktree Git 注册代际标记写入失败')
-      await runGit(root, ['worktree', 'remove', '--force', wtPath], 30000)
+      await removeWorktreeDir(root, wtPath, { force: true })
       await deleteBranch(root, branch)
       return null
     }
@@ -1522,7 +1863,7 @@ async function createWorktreeUnlocked(
       // could not be persisted. Best-effort rollback prevents an untracked
       // managed branch from leaking into the repository.
       fail(`worktree 元数据写入失败: ${e instanceof Error ? e.message : String(e)}`)
-      await runGit(root, ['worktree', 'remove', '--force', wtPath], 30000)
+      await removeWorktreeDir(root, wtPath, { force: true })
       await deleteBranch(root, branch)
       return null
     }
@@ -1584,8 +1925,9 @@ async function createWorktreeUnlocked(
   const pooled = await acquirePooledWorktree(root, name, branch, baseSha, ownerTaskId, planned.timeoutMs, options.onCleanupResidue, options.onPoolMiss)
   if (pooled) return sparseOutcome ? { ...pooled, sparse: sparseOutcome } : pooled
   if (rejectOccupiedTarget(await branchExists(repoDir, branch), pathEntryExists(wtPath))) return null
-  const runAdd = () => runGit(repoDir, [...checkoutWorkersArgs(), 'worktree', 'add', '-b', branch, wtPath, ...(baseBranch ? [baseBranch] : [])], planned.timeoutMs, undefined, true)
-  const out = options.runAddForTest ? await options.runAddForTest(runAdd) : await runAdd()
+  const heavyFullCheckout = (planned.fileCount ?? 0) >= WORKTREE_LARGE_REPO_FILE_THRESHOLD
+  const runAdd = () => runGit(repoDir, [...gitPerfArgs(), ...checkoutWorkersArgs(), 'worktree', 'add', '-b', branch, wtPath, ...(baseBranch ? [baseBranch] : [])], planned.timeoutMs, undefined, true)
+  const out = await withRepoCheckoutGate(root, heavyFullCheckout, () => options.runAddForTest ? options.runAddForTest(runAdd) : runAdd())
   if (out.timedOut) {
     // 超时绝不当成功：树杀前的 checkout 可能写了一半，孤儿残留的 index.lock 会卡死后续
     // 回放。超时意味着本方已进入托管路径施工，按残肢清理以避免重派撞 already exists。
@@ -1642,7 +1984,8 @@ export async function createWorktreeAtBranch(
   repoDir: string,
   name: string,
   branch: string,
-  ownerTaskId = ''
+  ownerTaskId = '',
+  options: { allowPoolReuse?: boolean } = {}
 ): Promise<WorktreeCreateResult | null> {
   if (!(await isGitRepo(repoDir)) || !validWorktreeName(name) || !branch) return null
   const gcd = (await git(repoDir, ['rev-parse', '--git-common-dir'])).trim()
@@ -1651,13 +1994,20 @@ export async function createWorktreeAtBranch(
   const worktreeDir = managedRoot(root)
   const wtPath = path.join(worktreeDir, name)
   if (!isWithin(worktreeDir, wtPath)) return null
-  const baseSha = (await git(root, ['rev-parse', '--verify', '--quiet', branch])).trim()
+  const baseSha = (await git(root, ['rev-parse', '--verify', '--quiet', branch], 15000, readOnlyGitEnv())).trim()
   if (!baseSha) return null
   fs.mkdirSync(worktreeDir, { recursive: true })
   // 集成建树与 worker 建树同一规模档位：8 万文件仓 60s 固定超时必被检出击穿（残尸现场
   // 见 locked=initializing + index.lock），小仓维持 60s 基线不变
   const planned = await planWorktreeAddTimeout(root, root)
-  const added = await runGit(root, [...checkoutWorkersArgs(), 'worktree', 'add', wtPath, branch], planned.timeoutMs, undefined, true)
+  if (options.allowPoolReuse) {
+    const pooled = await acquirePooledTreeForBranch(root, branch, baseSha, ownerTaskId, planned.timeoutMs)
+    if (pooled) return pooled
+  }
+  const heavyCheckout = (planned.fileCount ?? 0) >= WORKTREE_LARGE_REPO_FILE_THRESHOLD
+  const added = await withRepoCheckoutGate(root, heavyCheckout, () =>
+    runGit(root, [...gitPerfArgs(), ...checkoutWorkersArgs(), 'worktree', 'add', wtPath, branch], planned.timeoutMs, undefined, true)
+  )
   if (added.timedOut) {
     // 与 createWorktree 同一吞错封死：超时绝不当成功；集成分支绝不删（集成结果都在分支上）。
     // 清理部分失败留 console 现场（此路径无时间线出口），不静默。
@@ -1674,7 +2024,7 @@ export async function createWorktreeAtBranch(
   appendGitExcludes(gitDir, SYSTEM_SIDECAR_DIRS)
   const generationId = writeWorktreeGeneration(wtPath, gitDir)
   if (!generationId) {
-    await runGit(root, ['worktree', 'remove', '--force', wtPath], 30000)
+    await removeWorktreeDir(root, wtPath, { force: true })
     return null
   }
   const metadata: WorktreeInfo = {
@@ -1688,7 +2038,7 @@ export async function createWorktreeAtBranch(
     cleanupStatus: 'active'
   }
   try { writeMetadata(metadata) } catch {
-    await runGit(root, ['worktree', 'remove', '--force', wtPath], 30000)
+    await removeWorktreeDir(root, wtPath, { force: true })
     return null
   }
   return { path: wtPath, branch, metadata }
@@ -1741,11 +2091,14 @@ export async function worktreeChangeDigest(
   })
   if (!wtDir) return empty('no workdir')
   const baseRef = meta?.baseSha || 'HEAD'
+  const statusTimeout = await planGitOpTimeout(wtDir, 'status')
+  const roEnv = readOnlyGitEnv()
+  const perf = gitPerfArgs()
   const [stat, diff, nameStatus, untracked] = await Promise.all([
-    runGit(wtDir, ['diff', '--no-ext-diff', '--no-textconv', '--stat', baseRef]),
-    runGit(wtDir, ['diff', '--no-ext-diff', '--no-textconv', baseRef]),
-    runGit(wtDir, ['diff', '--no-ext-diff', '--no-textconv', '--name-status', baseRef]),
-    runGit(wtDir, ['ls-files', '--others', '--exclude-standard', '-z'])
+    runGit(wtDir, [...perf, 'diff', '--no-ext-diff', '--no-textconv', '--stat', baseRef], statusTimeout, roEnv, true),
+    runGit(wtDir, [...perf, 'diff', '--no-ext-diff', '--no-textconv', baseRef], statusTimeout, roEnv, true),
+    runGit(wtDir, [...perf, 'diff', '--no-ext-diff', '--no-textconv', '--name-status', baseRef], statusTimeout, roEnv, true),
+    runGit(wtDir, [...perf, 'ls-files', '--others', '--exclude-standard', '-z'], statusTimeout, roEnv, true)
   ])
   if (!stat.ok || !diff.ok || !nameStatus.ok) return empty(gitError(!stat.ok ? stat : !diff.ok ? diff : nameStatus))
   const untrackedPaths = untracked.ok ? untracked.stdout.split('\0').filter(Boolean) : []
@@ -1806,20 +2159,27 @@ export interface CommitAllResult {
  *  （sparse-checkout list 复验不变）。非稀疏树不加旗标，行为与旧版逐字节一致。 */
 export async function commitAllDetailed(workdir: string, message: string): Promise<CommitAllResult> {
   if (!(await isGitRepo(workdir))) return { committed: false, failed: true, reason: 'not a git repository' }
+  const statusTimeout = await planGitOpTimeout(workdir, 'status')
+  const perf = gitPerfArgs()
   // 三态彻底化：status 盘点走可检查退出状态的结果通道——git() 失败返空串在旧写法里
   // 与「无改动」不可区分（索引锁竞争/磁盘故障被静默当成零改动跳过提交=成果滞留现场），
   // 盘点失败一律归入 failed 三态带原因上报，绝不冒充「无可提交改动」
-  const statusProbe = await runGit(workdir, ['status', '--porcelain'])
+  const statusProbe = await runGitWithLockRetry(workdir, [...perf, 'status', '--porcelain'], statusTimeout, readOnlyGitEnv(), true)
   if (!statusProbe.ok) return { committed: false, failed: true, reason: gitError(statusProbe) }
   if (!statusProbe.stdout.trim()) return { committed: false, failed: false, reason: '' }
   const sparse = await isSparseWorktree(workdir)
   // 排除常见生成物（worker 运行时产生的缓存/构建产物）；此 git 不支持 :! 简写，用长格式
-  const added = await runGit(workdir, ['add', '-A', ...(sparse ? ['--sparse'] : []), '--', '.', ':(exclude)__pycache__', ':(exclude)*.pyc', ':(exclude)node_modules', ':(exclude)dist', ':(exclude)build'])
-  if (!added.ok) return { committed: false, failed: true, reason: gitError(added) }
-  const staged = await runGit(workdir, ['diff', '--cached', '--name-only'])
+  const added = await runGit(workdir, ['add', '-A', ...(sparse ? ['--sparse'] : []), '--', '.', ':(exclude)__pycache__', ':(exclude)*.pyc', ':(exclude)node_modules', ':(exclude)dist', ':(exclude)build'], statusTimeout, undefined, true)
+  let addedFinal = added
+  if (!addedFinal.ok && isGitLockError(addedFinal)) {
+    addedFinal = await runGitWithLockRetry(workdir, ['add', '-A', ...(sparse ? ['--sparse'] : []), '--', '.', ':(exclude)__pycache__', ':(exclude)*.pyc', ':(exclude)node_modules', ':(exclude)dist', ':(exclude)build'], statusTimeout, undefined, true)
+  }
+  if (!addedFinal.ok) return { committed: false, failed: true, reason: gitError(addedFinal) }
+  const staged = await runGitWithLockRetry(workdir, [...perf, 'diff', '--cached', '--name-only'], statusTimeout, readOnlyGitEnv(), true)
   if (!staged.ok) return { committed: false, failed: true, reason: gitError(staged) }
   if (!staged.stdout.trim()) return { committed: false, failed: false, reason: '' }
-  const committed = await runGit(workdir, [...AGENT_GIT_IDENTITY, 'commit', '-m', message], 30000)
+  const commitTimeout = await planGitOpTimeout(workdir, 'merge')
+  const committed = await runGitWithLockRetry(workdir, [...AGENT_GIT_IDENTITY, 'commit', '-m', message], commitTimeout, undefined, true)
   if (!committed.ok) return { committed: false, failed: true, reason: gitError(committed) }
   return { committed: true, failed: false, reason: '' }
 }
@@ -2302,9 +2662,12 @@ export async function branchDiffSummary(
   baseBranch: string,
   integrationBranch: string
 ): Promise<GitSnapshotResult> {
+  const statusTimeout = await planGitOpTimeout(repoDir, 'status')
+  const roEnv = readOnlyGitEnv()
+  const perf = gitPerfArgs()
   const [stat, diff, head] = await Promise.all([
-    runGit(repoDir, ['diff', '--no-ext-diff', '--no-textconv', '--stat', `${baseBranch}...${integrationBranch}`]),
-    runGit(repoDir, ['diff', '--no-ext-diff', '--no-textconv', `${baseBranch}...${integrationBranch}`]),
+    runGit(repoDir, [...perf, 'diff', '--no-ext-diff', '--no-textconv', '--stat', `${baseBranch}...${integrationBranch}`], statusTimeout, roEnv, true),
+    runGit(repoDir, [...perf, 'diff', '--no-ext-diff', '--no-textconv', `${baseBranch}...${integrationBranch}`], statusTimeout, roEnv, true),
     branchHead(repoDir, integrationBranch)
   ])
   const failed = [stat, diff].find((result) => !result.ok)
@@ -2342,11 +2705,64 @@ async function resolveManagedWorktree(wtDir: string): Promise<{ repoDir: string;
   return { repoDir, name, metadata }
 }
 
-async function worktreeDirty(wtDir: string) {
-  if (!fs.existsSync(wtDir)) return { ok: true, dirty: false }
-  const result = await runGit(wtDir, ['status', '--porcelain', '--untracked-files=all'], 15000)
-  if (!result.ok) return { ok: false, dirty: false }
-  return { ok: true, dirty: !!result.stdout.trim() }
+const IGNORED_ARTIFACT_SEGMENTS = new Set(['__pycache__', 'node_modules', 'dist', 'build'])
+
+function isExcludedUntrackedArtifact(relPath: string): boolean {
+  const normalized = relPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+  if (!normalized) return false
+  if (normalized.endsWith('.pyc')) return true
+  return normalized.split('/').some((part) => IGNORED_ARTIFACT_SEGMENTS.has(part))
+}
+
+async function worktreeDirty(wtDir: string): Promise<{ ok: boolean; dirty: boolean; artifactsOnly: boolean }> {
+  if (!fs.existsSync(wtDir)) return { ok: true, dirty: false, artifactsOnly: false }
+  const statusTimeout = await planGitOpTimeout(wtDir, 'status')
+  const perf = gitPerfArgs()
+  const result = await runGitWithLockRetry(
+    wtDir,
+    [...perf, 'status', '--porcelain', '--untracked-files=all', '-z'],
+    statusTimeout,
+    readOnlyGitEnv(),
+    true
+  )
+  if (!result.ok) return { ok: false, dirty: false, artifactsOnly: false }
+  if (!result.stdout) return { ok: true, dirty: false, artifactsOnly: false }
+  const tokens = result.stdout.split('\0')
+  let sawArtifact = false
+  for (let i = 0; i < tokens.length; i++) {
+    const entry = tokens[i]
+    if (!entry) continue
+    const x = entry[0] ?? ' '
+    const y = entry[1] ?? ' '
+    if (x === '?' && y === '?') {
+      const rel = entry.slice(3)
+      if (isExcludedUntrackedArtifact(rel)) {
+        sawArtifact = true
+        continue
+      }
+      return { ok: true, dirty: true, artifactsOnly: false }
+    }
+    return { ok: true, dirty: true, artifactsOnly: false }
+  }
+  return { ok: true, dirty: false, artifactsOnly: sawArtifact }
+}
+
+async function removeWorktreeDir(
+  repoDir: string,
+  wtDir: string,
+  options: { force?: boolean; unlockLocked?: boolean } = {}
+): Promise<GitCommandResult> {
+  const timeout = await planGitOpTimeout(repoDir, 'remove')
+  const forceFlags = options.unlockLocked ? ['--force', '--force'] : options.force ? ['--force'] : []
+  const args = ['worktree', 'remove', ...forceFlags, wtDir]
+  let result = await runGitWithLockRetry(repoDir, args, timeout, undefined, true)
+  if (result.ok) return result
+  for (const delay of [500, 1500]) {
+    await new Promise((resolve) => setTimeout(resolve, delay))
+    result = await runGitWithLockRetry(repoDir, args, timeout, undefined, true)
+    if (result.ok) return result
+  }
+  return result
 }
 
 /** 回收原子性（fix4）：失败步骤重试一次——Windows 句柄滞后/瞬时 EBUSY 的窗口期常是秒级，
@@ -2364,14 +2780,14 @@ async function deleteBranchWithRetry(workdir: string, name: string): Promise<boo
  *  目录与 git 注册保留、子分支删除、元数据挂池标记，下一次派单换基线秒级复用。 */
 export async function reclaimWorktree(
   wtDir: string,
-  options: { force?: boolean; deleteBranch?: boolean; repool?: boolean; expectedOwnerTaskId?: string; expectedGenerationId?: string; beforeReclaim?: (wtDir: string) => Promise<boolean> } = {}
+  options: { force?: boolean; deleteBranch?: boolean; repool?: boolean; unlockLocked?: boolean; expectedOwnerTaskId?: string; expectedGenerationId?: string; beforeReclaim?: (wtDir: string) => Promise<boolean> } = {}
 ): Promise<WorktreeCleanupResult> {
   return withWorktreePathLock(wtDir, () => reclaimWorktreeUnlocked(wtDir, options))
 }
 
 async function reclaimWorktreeUnlocked(
   wtDir: string,
-  options: { force?: boolean; deleteBranch?: boolean; repool?: boolean; expectedOwnerTaskId?: string; expectedGenerationId?: string; beforeReclaim?: (wtDir: string) => Promise<boolean> } = {},
+  options: { force?: boolean; deleteBranch?: boolean; repool?: boolean; unlockLocked?: boolean; expectedOwnerTaskId?: string; expectedGenerationId?: string; beforeReclaim?: (wtDir: string) => Promise<boolean> } = {},
   allowVerifiedMergeScaffold = false
 ): Promise<WorktreeCleanupResult> {
   const resolved = await resolveManagedWorktree(wtDir)
@@ -2442,6 +2858,7 @@ async function reclaimWorktreeUnlocked(
       return { ok: false, status: 'failed', path: wtDir, branch, reason: `current Git worktree registration could not be found${branch ? `; branch ${branch} retained` : ''}` }
     }
   }
+  let forceRemove = !!options.force
   if (fs.existsSync(wtDir)) {
     const cleanliness = await worktreeDirty(wtDir)
     if (!options.force && !cleanliness.ok) {
@@ -2452,6 +2869,7 @@ async function reclaimWorktreeUnlocked(
       try { if (metadata) updateMetadata(metadata, { cleanupStatus: 'retained', cleanupReason: 'uncommitted changes' }) } catch {}
       return { ok: false, status: 'retained', path: wtDir, branch, reason: 'uncommitted changes' }
     }
+    if (cleanliness.artifactsOnly) forceRemove = true
     // 归池优先（仅限非 force 且干净的管理分支 worktree）：detach + 删分支 + 挂池标记，
     // 目录与注册留给下一次派单换基线复用；归还失败回落常规移除路径，回收语义不变
     if (options.repool && !options.force && cleanliness.ok && !cleanliness.dirty && branch.startsWith(MANAGED_BRANCH_PREFIX)) {
@@ -2463,19 +2881,14 @@ async function reclaimWorktreeUnlocked(
   if (!fs.existsSync(wtDir)) {
     // 目录已被外力清掉（崩溃竞态/手工删除）：prune 从顺手一带变为受检步骤——
     // 失败即 .git/worktrees/<name> 注册残留，重试一次仍败进残留清单
-    let pruned = await runGit(repoDir, ['worktree', 'prune'], 15000)
+    let pruned = await runGitWithLockRetry(repoDir, ['worktree', 'prune'], 30000, undefined, true)
     if (!pruned.ok) {
       await new Promise((resolve) => setTimeout(resolve, CLEANUP_RETRY_DELAY_MS))
-      pruned = await runGit(repoDir, ['worktree', 'prune'], 15000)
+      pruned = await runGitWithLockRetry(repoDir, ['worktree', 'prune'], 30000, undefined, true)
     }
     if (!pruned.ok) residue.push(`git 注册 ${path.join(repoDir, '.git', 'worktrees', name)}`)
   } else {
-    const removeArgs = ['worktree', 'remove', ...(options.force ? ['--force'] : []), wtDir]
-    let removed = await runGit(repoDir, removeArgs, 30000)
-    if (!removed.ok) {
-      await new Promise((resolve) => setTimeout(resolve, CLEANUP_RETRY_DELAY_MS))
-      removed = await runGit(repoDir, removeArgs, 30000)
-    }
+    const removed = await removeWorktreeDir(repoDir, wtDir, { force: forceRemove, unlockLocked: options.unlockLocked })
     if (!removed.ok) {
       const reason = gitError(removed)
       if (metadata) updateMetadata(metadata, { cleanupStatus: 'failed', cleanupReason: reason })
@@ -2600,7 +3013,13 @@ export async function deleteBranch(workdir: string, name: string): Promise<boole
 export async function pruneWorktrees(
   repoDir: string,
   keepTask: (taskId: string, worktree?: WorktreeInfo) => boolean = () => false,
-  options: { maxAgeMs?: number; now?: number; claimWorktree?: (taskId: string, mergeWorktree: boolean) => WorktreePruneLease | undefined; beforeReclaim?: (wtDir: string) => Promise<boolean> } = {}
+  options: {
+    maxAgeMs?: number
+    initializingCorpseMinAgeMs?: number
+    now?: number
+    claimWorktree?: (taskId: string, mergeWorktree: boolean) => WorktreePruneLease | undefined
+    beforeReclaim?: (wtDir: string) => Promise<boolean>
+  } = {}
 ): Promise<WorktreePruneResult> {
   const root = await repositoryRoot(repoDir)
   const result: WorktreePruneResult = { repoDir: root ?? repoDir, scanned: 0, removed: [], retained: [], failed: [] }
@@ -2616,6 +3035,7 @@ export async function pruneWorktrees(
   for (const name of registrations.keys()) names.add(name)
   const now = options.now ?? Date.now()
   const maxAgeMs = Math.max(0, options.maxAgeMs ?? DEFAULT_WORKTREE_MAX_AGE_MS)
+  const initializingCorpseMinAgeMs = Math.max(0, options.initializingCorpseMinAgeMs ?? WORKTREE_INITIALIZING_CORPSE_MIN_AGE_MS)
   // 遍历按路径键去重：磁盘目录（真实写法）与 sidecar/Git 注册表记录的别名写法是同一棵树，
   // 折叠后重复计数会把同一现场扫两遍（第二遍因第一遍已收场误报「元数据缺失」）
   const scannedKeys = new Set<string>()
@@ -2657,6 +3077,67 @@ export async function pruneWorktrees(
       && sameWorktreePath(metadata.path, wtPath)
       && !!metadata.ownerTaskId.trim()
     if (!metadata || !reliableMetadata) {
+      const isInitializingCorpse = !metadata
+        && !fs.existsSync(sidecarPath)
+        && !!registration?.locked
+        && registration.lockedReason === 'initializing'
+      if (isInitializingCorpse) {
+        const inPool = worktreePoolByRepo.get(worktreePathKey(root))?.has(worktreePathKey(wtPath)) ?? false
+        const dirStat = (() => { try { return fs.statSync(wtPath) } catch { return null } })()
+        const corpseStamp = registration.lockedMtimeMs ?? dirStat?.mtimeMs ?? dirStat?.birthtimeMs ?? now
+        if (inPool) {
+          result.retained.push({ name, reason: 'worktree is active in the reuse pool' })
+          continue
+        }
+        if (initializingCorpseMinAgeMs > 0 && now - corpseStamp < initializingCorpseMinAgeMs) {
+          result.retained.push({ name, reason: 'initializing worktree is within grace window' })
+          continue
+        }
+        if (keepTask(name, {
+          ownerTaskId: name,
+          generationId: '',
+          repoDir: root,
+          path: wtPath,
+          branch: registration.branch ?? '',
+          baseSha: '',
+          createdAt: corpseStamp,
+          cleanupStatus: 'active'
+        })) {
+          result.retained.push({ name, reason: 'initializing worktree belongs to active task' })
+          continue
+        }
+        const lease = options.claimWorktree?.(name, true)
+        if (!lease) {
+          result.retained.push({ name, reason: 'cleanup ownership could not be established' })
+          continue
+        }
+        try {
+          const outcome = await withWorktreePathLock(wtPath, async () => {
+            if (readMetadataFile(sidecarPath)) return { status: 'retained' as const, reason: 'owner metadata appeared concurrently' }
+            if (worktreePoolByRepo.get(worktreePathKey(root))?.has(worktreePathKey(wtPath))) {
+              return { status: 'retained' as const, reason: 'worktree entered reuse pool concurrently' }
+            }
+            if (options.beforeReclaim && !(await options.beforeReclaim(wtPath))) {
+              return { status: 'retained' as const, reason: 'worktree session release was aborted before cleanup' }
+            }
+            if (fs.existsSync(wtPath)) {
+              const removed = await removeWorktreeDir(root, wtPath, { force: true, unlockLocked: true })
+              if (!removed.ok) return { status: 'failed' as const, reason: gitError(removed) }
+              return { status: 'removed' as const }
+            }
+            try { fs.rmSync(path.join(registration.registrationPath, 'locked'), { force: true }) } catch {}
+            const pruned = await runGitWithLockRetry(root, ['worktree', 'prune'], 30000, undefined, true)
+            if (!pruned.ok) return { status: 'failed' as const, reason: gitError(pruned) }
+            return { status: 'removed' as const }
+          })
+          if (outcome.status === 'removed') result.removed.push(name)
+          else if (outcome.status === 'retained') result.retained.push({ name, reason: outcome.reason ?? 'retained' })
+          else result.failed.push({ name, reason: outcome.reason ?? 'cleanup failed' })
+          continue
+        } finally {
+          lease.release()
+        }
+      }
       // 项8：无主空树残骸回收——三方归属证据全空（无 sidecar 元数据、无 Git 注册）
       // 且目录本身为空：识别为建树中断残骸回收。rmdir 只接受空目录，天然不误删
       // 有内容的树；有任何证据（注册/分支/元数据错位）的现场仍走下方 failed 清单
@@ -2805,7 +3286,13 @@ export async function pruneWorktrees(
 export async function sweepWorktrees(
   repoDir: string,
   keepTask: (taskId: string, worktree?: WorktreeInfo) => boolean,
-  options: { maxAgeMs?: number; now?: number; claimWorktree?: (taskId: string, mergeWorktree: boolean) => WorktreePruneLease | undefined; beforeReclaim?: (wtDir: string) => Promise<boolean> } = {}
+  options: {
+    maxAgeMs?: number
+    initializingCorpseMinAgeMs?: number
+    now?: number
+    claimWorktree?: (taskId: string, mergeWorktree: boolean) => WorktreePruneLease | undefined
+    beforeReclaim?: (wtDir: string) => Promise<boolean>
+  } = {}
 ): Promise<WorktreePruneResult> {
   // Ownerless worktrees remain fail-closed even when clean; callers receive them in failed.
   return pruneWorktrees(repoDir, keepTask, {
@@ -2814,7 +3301,316 @@ export async function sweepWorktrees(
   })
 }
 
-/** Structured merge implementation. The legacy helper above remains private for compatibility during migration. */
+const DIR_SIZE_MAX_DEPTH = 32
+const DIR_SIZE_TIME_BUDGET_MS = 1500
+
+async function measureDirSizeBytes(dir: string, deadlineMs: number, depth = 0): Promise<{ bytes: number; truncated: boolean }> {
+  if (!fs.existsSync(dir)) return { bytes: 0, truncated: false }
+  if (depth > DIR_SIZE_MAX_DEPTH || Date.now() > deadlineMs) return { bytes: 0, truncated: true }
+  let bytes = 0
+  let truncated = false
+  let entries: fs.Dirent[]
+  try {
+    entries = await fs.promises.readdir(dir, { withFileTypes: true })
+  } catch {
+    return { bytes: 0, truncated: true }
+  }
+  for (const entry of entries) {
+    if (Date.now() > deadlineMs) {
+      truncated = true
+      break
+    }
+    const full = path.join(dir, entry.name)
+    if (entry.isSymbolicLink()) continue
+    if (entry.isDirectory()) {
+      const sub = await measureDirSizeBytes(full, deadlineMs, depth + 1)
+      bytes += sub.bytes
+      if (sub.truncated) truncated = true
+    } else if (entry.isFile()) {
+      try {
+        const st = await fs.promises.stat(full)
+        bytes += st.size
+      } catch {}
+    }
+  }
+  return { bytes, truncated }
+}
+
+/** 盘点指定仓库下 `.agentdeck-worktrees` 的占盘与状态分类（只读扫描，不触发清理或解锁）。 */
+export async function inspectWorktrees(
+  repoDir: string,
+  tasks: readonly Task[],
+  options: {
+    maxAgeMs?: number
+    maxIntegratedIdleMs?: number
+    initializingCorpseMinAgeMs?: number
+    now?: number
+  } = {}
+): Promise<WorktreeInspectItem[]> {
+  const root = await repositoryRoot(repoDir)
+  if (!root) return []
+  const worktreeDir = managedRoot(root)
+  let entries: fs.Dirent[] = []
+  try { entries = fs.readdirSync(worktreeDir, { withFileTypes: true }) } catch {}
+  const names = new Set(entries.filter((entry) => entry.isDirectory() && entry.name !== WORKTREE_METADATA_DIR).map((entry) => entry.name))
+  for (const metadata of listWorktreeMetadata(root)) names.add(path.basename(metadata.path))
+  const common = await runGit(root, ['rev-parse', '--git-common-dir'], 15000, readOnlyGitEnv())
+  const gitDir = common.ok && common.stdout.trim() ? commonGitDir(root, common.stdout.trim()) : ''
+  const registrations = gitDir ? listManagedWorktreeRegistrations(root, gitDir) : new Map<string, RegisteredWorktree>()
+  for (const name of registrations.keys()) names.add(name)
+
+  const now = options.now ?? Date.now()
+  const maxAgeMs = Math.max(0, options.maxAgeMs ?? DEFAULT_WORKTREE_MAX_AGE_MS)
+  const initializingCorpseMinAgeMs = Math.max(0, options.initializingCorpseMinAgeMs ?? WORKTREE_INITIALIZING_CORPSE_MIN_AGE_MS)
+  const pool = worktreePoolByRepo.get(worktreePathKey(root))
+  const scannedKeys = new Set<string>()
+  const items: WorktreeInspectItem[] = []
+
+  for (const name of names) {
+    const wtPath = path.join(worktreeDir, name)
+    const scanKey = worktreePathKey(wtPath)
+    if (scannedKeys.has(scanKey)) continue
+    scannedKeys.add(scanKey)
+
+    const sidecarPath = metadataFile(root, name)
+    let metadata = readMetadataFile(sidecarPath)
+    const registration = registeredWorktreeForPath(registrations, wtPath)
+    const existsOnDisk = fs.existsSync(wtPath)
+    let isMergeScaffold = false
+    if (!metadata && !fs.existsSync(sidecarPath) && hasMergeScaffoldMarker(name, MERGE_SCAFFOLD_MARKER)) {
+      isMergeScaffold = true
+      const generationId = await currentWorktreeGeneration(root, wtPath)
+      if (generationId && !await verifyWorktreeGeneration(root, wtPath, generationId, registration?.branch)) {
+        const stat = (() => { try { return fs.statSync(wtPath) } catch { return null } })()
+        metadata = {
+          ownerTaskId: name,
+          generationId,
+          repoDir: root,
+          path: wtPath,
+          branch: registration?.branch ?? '',
+          baseSha: '',
+          createdAt: stat?.birthtimeMs ?? stat?.mtimeMs ?? now,
+          cleanupStatus: 'active'
+        }
+      }
+    }
+
+    const reliableMetadata = metadata
+      && sameWorktreePath(metadata.repoDir, root)
+      && sameWorktreePath(metadata.path, wtPath)
+      && !!metadata.ownerTaskId.trim()
+
+    if (!existsOnDisk && !registration && reliableMetadata && metadata?.cleanupStatus === 'removed') {
+      const hasLiveBranch = metadata.branch
+        && !isIntegrationBranch(metadata.branch)
+        && metadata.branch.startsWith(MANAGED_BRANCH_PREFIX)
+        && await branchExists(root, metadata.branch)
+      if (!hasLiveBranch) continue
+    }
+
+    const size = existsOnDisk ? await measureDirSizeBytes(wtPath, Date.now() + DIR_SIZE_TIME_BUDGET_MS) : { bytes: 0, truncated: false }
+    const stat = existsOnDisk ? (() => { try { return fs.statSync(wtPath) } catch { return null } })() : null
+
+    if (!metadata || !reliableMetadata) {
+      const isInitCorpse = !metadata && !fs.existsSync(sidecarPath) && !!registration?.locked && registration.lockedReason === 'initializing'
+      if (isInitCorpse) {
+        const corpseStamp = registration.lockedMtimeMs ?? stat?.mtimeMs ?? stat?.birthtimeMs ?? now
+        const ageMs = Math.max(0, now - corpseStamp)
+        const inGrace = initializingCorpseMinAgeMs > 0 && ageMs < initializingCorpseMinAgeMs
+        items.push({
+          repoDir: root,
+          name,
+          path: wtPath,
+          ...(registration.branch ? { branch: registration.branch } : {}),
+          kind: inGrace ? 'retained' : 'corpse',
+          createdAt: corpseStamp,
+          ageMs,
+          sizeBytes: size.bytes,
+          sizeEstimated: size.truncated,
+          reclaimable: !inGrace && !(pool?.has(scanKey) ?? false),
+          reason: inGrace ? 'initializing worktree is within grace window' : 'locked initializing corpse'
+        })
+        continue
+      }
+      const ownerlessEmpty = !metadata && !registration && (() => {
+        try { return existsOnDisk && fs.readdirSync(wtPath).length === 0 } catch { return false }
+      })()
+      if (isMergeScaffold || ownerlessEmpty) {
+        const stamp = stat?.birthtimeMs ?? stat?.mtimeMs
+        items.push({
+          repoDir: root,
+          name,
+          path: wtPath,
+          ...(registration?.branch ? { branch: registration.branch } : {}),
+          kind: 'corpse',
+          ...(stamp !== undefined ? { createdAt: stamp, ageMs: Math.max(0, now - stamp) } : {}),
+          sizeBytes: size.bytes,
+          sizeEstimated: size.truncated,
+          reclaimable: true,
+          reason: ownerlessEmpty ? 'empty orphan directory' : 'merge scaffold leftover'
+        })
+        continue
+      }
+      const stamp = stat?.birthtimeMs ?? stat?.mtimeMs
+      items.push({
+        repoDir: root,
+        name,
+        path: wtPath,
+        ...(registration?.branch ? { branch: registration.branch } : {}),
+        kind: 'orphan',
+        ...(stamp !== undefined ? { createdAt: stamp, ageMs: Math.max(0, now - stamp) } : {}),
+        sizeBytes: size.bytes,
+        sizeEstimated: size.truncated,
+        reclaimable: false,
+        reason: 'owner metadata missing or invalid'
+      })
+      continue
+    }
+
+    const owner = tasks.find((t) => t.id === metadata.ownerTaskId)
+    const branch = metadata.branch || registration?.branch
+    const createdAt = metadata.createdAt ?? stat?.birthtimeMs ?? stat?.mtimeMs
+    const ageMs = createdAt !== undefined ? Math.max(0, now - createdAt) : undefined
+    const pooledEntry = metadata.ownerTaskId === WORKTREE_POOL_OWNER
+    const crashLeftover = isMergeScaffold || hasMergeScaffoldMarker(name, MERGE_SCAFFOLD_MARKER)
+
+    let kind: WorktreeInspectKind
+    let reclaimable = false
+    let reason = ''
+    if (crashLeftover) {
+      const kept = shouldKeepTaskWorktree(tasks, root, metadata.ownerTaskId, metadata, { now })
+      kind = 'corpse'
+      reclaimable = !kept
+      reason = kept ? 'active merge scaffold' : 'merge scaffold leftover'
+    } else if (pooledEntry) {
+      const inLivePool = pool?.has(scanKey) ?? false
+      const deadProc = processOwnerState(metadata.poolProcess) === 'dead'
+      kind = 'pooled'
+      reclaimable = !inLivePool && deadProc
+      reason = inLivePool
+        ? 'active in reuse pool (drainable via deep clean)'
+        : deadProc
+          ? 'stale pool entry from dead process'
+          : 'pool owner process is live or cannot be verified dead'
+    } else if (metadata.cleanupStatus === 'failed') {
+      kind = 'failed'
+      reclaimable = !shouldKeepTaskWorktree(tasks, root, metadata.ownerTaskId, metadata, { maxIntegratedIdleMs: options.maxIntegratedIdleMs, now }) && (maxAgeMs === 0 || (ageMs !== undefined && ageMs >= maxAgeMs))
+      reason = metadata.cleanupReason ?? 'previous cleanup failed'
+    } else if (owner && owner.integration?.branch && owner.integration.branch === metadata.branch && owner.status !== 'cancelled') {
+      const kept = shouldKeepTaskWorktree(tasks, root, metadata.ownerTaskId, metadata, { maxIntegratedIdleMs: options.maxIntegratedIdleMs, now })
+      kind = owner.status === 'done' || owner.status === 'failed' ? 'integrated' : 'active'
+      reclaimable = !kept
+      reason = kept
+        ? (kind === 'integrated' ? 'integrated branch checkout (reclaimable via deep clean)' : 'owner task is active')
+        : 'idle integrated worktree directory'
+    } else if (shouldKeepTaskWorktree(tasks, root, metadata.ownerTaskId, metadata, { maxIntegratedIdleMs: options.maxIntegratedIdleMs, now })) {
+      kind = owner?.status === 'cancelled' || metadata.manualKeep ? 'retained' : 'active'
+      reclaimable = false
+      reason = owner?.status === 'cancelled' ? 'cancelled task preserved' : 'owner task or Git operation is still active'
+    } else if (metadata.manualKeep) {
+      kind = 'retained'
+      reclaimable = false
+      reason = 'manual keep requested'
+    } else if (maxAgeMs > 0 && ageMs !== undefined && ageMs < maxAgeMs) {
+      kind = 'retained'
+      reclaimable = false
+      reason = 'within retention window'
+    } else {
+      kind = 'retained'
+      reclaimable = true
+      reason = 'expired terminal worktree'
+    }
+
+    items.push({
+      repoDir: root,
+      name,
+      path: wtPath,
+      ...(branch ? { branch } : {}),
+      kind,
+      ...(metadata.ownerTaskId !== WORKTREE_POOL_OWNER ? { ownerTaskId: metadata.ownerTaskId } : {}),
+      ...(createdAt !== undefined ? { createdAt } : {}),
+      ...(ageMs !== undefined ? { ageMs } : {}),
+      sizeBytes: size.bytes,
+      sizeEstimated: size.truncated,
+      reclaimable,
+      reason
+    })
+  }
+  return items
+}
+
+async function isBranchCheckedOut(repoDir: string, branch: string): Promise<{ ok: boolean; checkedOut: boolean }> {
+  const probe = await runGitWithLockRetry(repoDir, ['worktree', 'list', '--porcelain'], 30000, readOnlyGitEnv(), true)
+  if (!probe.ok) return { ok: false, checkedOut: true }
+  const needle = `branch refs/heads/${branch}`
+  for (const line of probe.stdout.split(/\r?\n/)) {
+    if (line.trim() === needle) return { ok: true, checkedOut: true }
+  }
+  return { ok: true, checkedOut: false }
+}
+
+async function mergeBranchesObjectDb(
+  repoDir: string,
+  targetBranch: string,
+  sourceBranch: string,
+  message: string
+): Promise<{ ok: boolean; conflict: boolean; unsupported: boolean; advanced: boolean; head?: string; message: string }> {
+  const targetHead = await branchHead(repoDir, targetBranch)
+  const sourceHead = await branchHead(repoDir, sourceBranch)
+  if (!targetHead || !sourceHead) {
+    return {
+      ok: false,
+      conflict: false,
+      unsupported: false,
+      advanced: false,
+      message: `cannot resolve branch heads (${targetBranch}=${targetHead || 'missing'}, ${sourceBranch}=${sourceHead || 'missing'})`
+    }
+  }
+  if (await isBranchAncestor(repoDir, sourceHead, targetHead)) {
+    return { ok: true, conflict: false, unsupported: false, advanced: false, head: targetHead, message: '' }
+  }
+  const mergeTimeout = await planGitOpTimeout(repoDir, 'merge')
+  const mt = await runGitWithLockRetry(repoDir, ['merge-tree', '--write-tree', '--messages', targetHead, sourceHead], mergeTimeout, undefined, true)
+  const combinedErr = `${mt.stderr}\n${mt.stdout}`
+  if (!mt.ok && mt.code !== 1 && /unknown option|usage: git merge-tree/i.test(combinedErr)) {
+    return { ok: false, conflict: false, unsupported: true, advanced: false, message: gitError(mt) }
+  }
+  if (mt.code === 1) {
+    const lines = mt.stdout.split(/\r?\n/).filter((l) => l.trim())
+    const rest = lines.length > 1 && /^[0-9a-f]{40,64}$/i.test(lines[0].trim()) ? lines.slice(1).join('\n') : mt.stdout
+    const detail = `${mt.stderr}\n${rest}`.trim()
+    return { ok: false, conflict: true, unsupported: false, advanced: false, message: `merge conflict: ${detail.slice(0, 400)}` }
+  }
+  if (!mt.ok) {
+    return { ok: false, conflict: false, unsupported: false, advanced: false, message: gitError(mt) }
+  }
+  const treeOid = (mt.stdout.split(/\r?\n/)[0] ?? '').trim()
+  if (!/^[0-9a-f]{40,64}$/i.test(treeOid)) {
+    return { ok: false, conflict: false, unsupported: false, advanced: false, message: `unexpected merge-tree output: ${mt.stdout.slice(0, 200)}` }
+  }
+  const committed = await runGitWithLockRetry(
+    repoDir,
+    [...AGENT_GIT_IDENTITY, 'commit-tree', treeOid, '-p', targetHead, '-p', sourceHead, '-m', message],
+    30000,
+    undefined,
+    true
+  )
+  if (!committed.ok) {
+    return { ok: false, conflict: false, unsupported: false, advanced: false, message: `commit-tree failed: ${gitError(committed)}` }
+  }
+  const newCommitOid = committed.stdout.trim()
+  if (!/^[0-9a-f]{40,64}$/i.test(newCommitOid)) {
+    return { ok: false, conflict: false, unsupported: false, advanced: false, message: `unexpected commit-tree output: ${committed.stdout.slice(0, 200)}` }
+  }
+  const moved = await runGitWithLockRetry(repoDir, ['update-ref', `refs/heads/${targetBranch}`, newCommitOid, targetHead], 15000, undefined, true)
+  if (!moved.ok) {
+    return { ok: false, conflict: false, unsupported: false, advanced: false, message: `update-ref failed: ${gitError(moved)}` }
+  }
+  return { ok: true, conflict: false, unsupported: false, advanced: true, head: newCommitOid, message: '' }
+}
+
+/** Structured merge implementation. 优先在对象库（git merge-tree --write-tree）零检出合并，
+ *  不创建临时 worktree；仅目标分支已在别处检出或旧版 Git 不支持 --write-tree 时回落临时 worktree。 */
 export async function mergeBranchInto(
   repoDir: string,
   targetBranch: string,
@@ -2822,21 +3618,31 @@ export async function mergeBranchInto(
 ): Promise<{ ok: boolean; conflict: boolean; message: string; cleanupWarning?: string }> {
   const root = await repositoryRoot(repoDir)
   if (!root) return { ok: false, conflict: false, message: 'cannot resolve merge repository root' }
-  const exists = await runGit(root, ['rev-parse', '--verify', targetBranch])
+  const exists = await runGitWithLockRetry(root, ['rev-parse', '--verify', targetBranch], 15000, readOnlyGitEnv())
   if (!exists.ok || !exists.stdout.trim()) {
-    const created = await runGit(root, ['branch', targetBranch], 30000)
+    const created = await runGitWithLockRetry(root, ['branch', targetBranch], 30000, undefined, true)
     if (!created.ok) return { ok: false, conflict: false, message: `cannot create integration branch ${targetBranch}: ${gitError(created)}` }
+  }
+  const checkedOut = await isBranchCheckedOut(root, targetBranch)
+  if (checkedOut.ok && !checkedOut.checkedOut) {
+    const objRes = await mergeBranchesObjectDb(root, targetBranch, sourceBranch, `merge ${sourceBranch} into ${targetBranch}`)
+    if (!objRes.unsupported) {
+      return { ok: objRes.ok, conflict: objRes.conflict, message: objRes.message }
+    }
   }
   const tmpName = `.agentdeck-merge-${Date.now().toString(36)}`
   const wtPath = path.join(managedRoot(root), tmpName)
   fs.mkdirSync(managedRoot(root), { recursive: true })
   // 合并建树与 worker 建树同一规模档位（60s 固定超时在大仓必被检出击穿）
   const planned = await planWorktreeAddTimeout(root, repoDir)
-  const added = await runGit(root, [...checkoutWorkersArgs(), 'worktree', 'add', wtPath, targetBranch], planned.timeoutMs, undefined, true)
+  const heavyCheckout = (planned.fileCount ?? 0) >= WORKTREE_LARGE_REPO_FILE_THRESHOLD
+  const added = await withRepoCheckoutGate(root, heavyCheckout, () =>
+    runGit(root, [...gitPerfArgs(), ...checkoutWorkersArgs(), 'worktree', 'add', wtPath, targetBranch], planned.timeoutMs, undefined, true)
+  )
   if (!added.ok) return { ok: false, conflict: false, message: `cannot create merge worktree: ${gitError(added)}` }
   const generationId = await registerWorktreeGeneration(root, wtPath)
   if (!generationId) {
-    await runGit(root, ['worktree', 'remove', '--force', wtPath], 30000)
+    await removeWorktreeDir(root, wtPath, { force: true, unlockLocked: true })
     return { ok: false, conflict: false, message: 'cannot mark merge worktree generation' }
   }
   try {
@@ -2851,7 +3657,7 @@ export async function mergeBranchInto(
       cleanupStatus: 'active'
     })
   } catch (error) {
-    const removed = await runGit(root, ['worktree', 'remove', '--force', wtPath], 30000)
+    const removed = await removeWorktreeDir(root, wtPath, { force: true, unlockLocked: true })
     const message = `cannot persist merge worktree ownership metadata: ${error instanceof Error ? error.message : String(error)}`
     return { ok: false, conflict: false, message, ...(!removed.ok ? { cleanupWarning: `${tmpName}: ${gitError(removed)}` } : {}) }
   }
@@ -2861,12 +3667,13 @@ export async function mergeBranchInto(
   const withWarning = <T extends { ok: boolean; conflict: boolean; message: string }>(result: T): T =>
     cleanupWarning ? { ...result, cleanupWarning } : result
   let outcome = { ok: false, conflict: false, message: 'merge did not complete' }
+  const mergeTimeout = await planGitOpTimeout(root, 'merge')
   try {
-    const merged = await runGit(wtPath, [...AGENT_GIT_IDENTITY, 'merge', '--no-ff', '-m', `merge ${sourceBranch} into ${targetBranch}`, sourceBranch], 60000)
+    const merged = await runGitWithLockRetry(wtPath, [...gitPerfArgs(), ...AGENT_GIT_IDENTITY, 'merge', '--no-ff', '-m', `merge ${sourceBranch} into ${targetBranch}`, sourceBranch], mergeTimeout, undefined, true)
     const detail = `${merged.stderr}\n${merged.stdout}`.trim()
     const conflict = /conflict|automatic merge failed/i.test(detail)
     if (conflict) {
-      await runGit(wtPath, ['merge', '--abort'], 30000)
+      await runGitWithLockRetry(wtPath, ['merge', '--abort'], mergeTimeout, undefined, true)
       outcome = { ok: false, conflict: true, message: `merge conflict: ${detail.slice(0, 400)}` }
     } else if (!merged.ok) {
       outcome = { ok: false, conflict: false, message: detail.slice(0, 400) || `git exit ${merged.code ?? 'unknown'}` }
@@ -2874,7 +3681,7 @@ export async function mergeBranchInto(
       outcome = { ok: true, conflict: false, message: '' }
     }
   } finally {
-    const removed = await runGit(root, ['worktree', 'remove', '--force', wtPath], 30000)
+    const removed = await removeWorktreeDir(root, wtPath, { force: true, unlockLocked: true })
     if (removed.ok) removeMetadata(root, tmpName)
     if (!removed.ok && fs.existsSync(wtPath)) {
       cleanupWarning = `${tmpName}: ${gitError(removed)}`
@@ -2919,11 +3726,15 @@ export async function mergeIntoManagedWorktree(
   if (cleanliness.dirty) {
     return refuse('refusing in-place merge: managed worktree has uncommitted changes (commit or clean first); scene preserved')
   }
-  const merged = await runGit(wtDir, [...AGENT_GIT_IDENTITY, 'merge', '--no-ff', '-m', `merge ${sourceBranch} (chain continuation)`, sourceBranch], 60000)
+  if (await isBranchAncestor(wtDir, sourceBranch, 'HEAD')) {
+    return { ok: true, conflict: false, message: '' }
+  }
+  const mergeTimeout = await planGitOpTimeout(repoDir, 'merge')
+  const merged = await runGitWithLockRetry(wtDir, [...gitPerfArgs(), ...AGENT_GIT_IDENTITY, 'merge', '--no-ff', '-m', `merge ${sourceBranch} (chain continuation)`, sourceBranch], mergeTimeout, undefined, true)
   const detail = `${merged.stderr}\n${merged.stdout}`.trim()
   const conflict = /conflict|automatic merge failed/i.test(detail)
   if (conflict) {
-    await runGit(wtDir, ['merge', '--abort'], 30000)
+    await runGitWithLockRetry(wtDir, ['merge', '--abort'], mergeTimeout, undefined, true)
     return { ok: false, conflict: true, message: `merge conflict: ${detail.slice(0, 400)}` }
   }
   if (!merged.ok) return { ok: false, conflict: false, message: detail.slice(0, 400) || `git exit ${merged.code ?? 'unknown'}` }
@@ -2931,14 +3742,21 @@ export async function mergeIntoManagedWorktree(
 }
 
 /** porcelain 脏列分类：?? 或工作副本列（第二列）有改动 = 真脏；仅暂存列（第一列）= index 陈旧形态 */
-function classifyPorcelainDirt(stdout: string): { stagedOnly: boolean; realDirty: boolean } {
+function classifyPorcelainDirt(stdout: string, nulSeparated = false): { stagedOnly: boolean; realDirty: boolean } {
   let stagedOnly = false
   let realDirty = false
-  for (const line of stdout.split('\n')) {
+  const lines = nulSeparated ? stdout.split('\0') : stdout.split('\n')
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
     if (!line.trim()) continue
     const x = line[0]
     const y = line[1]
-    if (x === '?' && y === '?') { realDirty = true; continue }
+    if (x === '?' && y === '?') {
+      if (nulSeparated && isExcludedUntrackedArtifact(line.slice(3))) continue
+      realDirty = true
+      continue
+    }
+    if (nulSeparated && (x === 'R' || x === 'C' || y === 'R' || y === 'C')) i++
     if (y && y !== ' ') { realDirty = true; continue }
     if (x && x !== ' ') stagedOnly = true
   }
@@ -2954,31 +3772,38 @@ function classifyPorcelainDirt(stdout: string): { stagedOnly: boolean; realDirty
  */
 export async function realignCleanWorktreeToHead(wtDir: string): Promise<{ ok: boolean; reason?: string }> {
   if (!wtDir || !fs.existsSync(wtDir)) return { ok: false, reason: 'worktree directory missing' }
-  const statusOnce = async () => runGit(wtDir, ['status', '--porcelain', '--untracked-files=all'], 15000)
+  const statusTimeout = await planGitOpTimeout(wtDir, 'status')
+  const roEnv = readOnlyGitEnv()
+  const perf = gitPerfArgs()
+  const statusOnce = async () => runGitWithLockRetry(wtDir, [...perf, 'status', '--porcelain', '--untracked-files=all', '-z'], statusTimeout, roEnv, true)
   let status = await statusOnce()
   if (!status.ok) return { ok: false, reason: 'could not determine worktree status' }
-  if (!status.stdout.trim()) return { ok: true }
+  const firstPass = classifyPorcelainDirt(status.stdout, true)
+  if (!firstPass.stagedOnly && !firstPass.realDirty) return { ok: true }
   // 幻影暂存守卫：先刷新 index 的 stat 缓存再重判，stat 陈旧造成的幻影暂存就地消解
-  const refreshed = await runGitWithLockRetry(wtDir, ['update-index', '--refresh'], 15000)
+  const refreshed = await runGitWithLockRetry(wtDir, [...perf, 'update-index', '--refresh'], statusTimeout, undefined, true)
   if (!refreshed.ok) return { ok: false, reason: `index refresh failed: ${gitError(refreshed)}` }
   status = await statusOnce()
   if (!status.ok) return { ok: false, reason: 'could not re-determine worktree status' }
-  if (!status.stdout.trim()) return { ok: true }
-  const { stagedOnly, realDirty } = classifyPorcelainDirt(status.stdout)
+  const { stagedOnly, realDirty } = classifyPorcelainDirt(status.stdout, true)
+  if (!stagedOnly && !realDirty) return { ok: true }
   if (realDirty || !stagedOnly) {
     return { ok: false, reason: 'worktree has real uncommitted changes (fail-closed); scene preserved' }
   }
-  const reset = await runGitWithLockRetry(wtDir, ['reset', '--hard', 'HEAD'], 30000)
+  const mergeTimeout = await planGitOpTimeout(wtDir, 'merge')
+  const reset = await runGitWithLockRetry(wtDir, [...perf, 'reset', '--hard', 'HEAD'], mergeTimeout, undefined, true)
   if (!reset.ok) return { ok: false, reason: `reset failed: ${gitError(reset)}` }
   const verify = await statusOnce()
-  if (!verify.ok || verify.stdout.trim()) return { ok: false, reason: 'worktree not clean after realignment' }
+  if (!verify.ok) return { ok: false, reason: 'worktree not clean after realignment' }
+  const after = classifyPorcelainDirt(verify.stdout, true)
+  if (after.stagedOnly || after.realDirty) return { ok: false, reason: 'worktree not clean after realignment' }
   return { ok: true }
 }
 
 /**
  * 临时 worktree 通道（同分支双检出）：托管 worktree 已检出集成分支、就地合并又被拒
- * （非冲突）时的退路——临时 worktree 以 `--detach` 检出分支当前提交（绕开 git 的
- * 同分支单检出限制），merge 后 `update-ref` 把分支指回合并结果，最后按幻影暂存守卫
+ * （非冲突）时的退路——优先在对象库 `git merge-tree --write-tree` 合并后 `update-ref`
+ * 回指，仅在不支持时退回 `--detach` 临时 worktree，最后按幻影暂存守卫
  * （realignCleanWorktreeToHead）把托管副本对齐到新 HEAD。
  * 归属校验与 mergeIntoManagedWorktree 同源；冲突即 abort；合并已落在分支上但对齐失败时
  * 返回 ok:false 并说明（分支结果保留，现场 fail-closed 留给排查）。
@@ -3000,15 +3825,29 @@ export async function mergeIntoManagedWorktreeDetached(
   if (!branch) return refuse('refusing detached merge: no branch in owner metadata')
   const head = await branchHead(repoDir, branch)
   if (!head) return refuse(`refusing detached merge: branch ${branch} has no head`)
+
+  const objRes = await mergeBranchesObjectDb(repoDir, branch, sourceBranch, `merge ${sourceBranch} into ${branch} (detached)`)
+  if (!objRes.unsupported) {
+    if (!objRes.ok) return { ok: false, conflict: objRes.conflict, message: objRes.message }
+    const realigned = await realignCleanWorktreeToHead(wtDir)
+    if (!realigned.ok) {
+      return { ok: false, conflict: false, message: `merged into ${branch} via detached worktree, but managed copy realignment failed: ${realigned.reason ?? 'unknown'}` }
+    }
+    return { ok: true, conflict: false, message: '' }
+  }
+
   const tmpName = `.agentdeck-merge-detach-${Date.now().toString(36)}`
   const wtPath = path.join(managedRoot(repoDir), tmpName)
   // 合并建树与 worker 建树同一规模档位（60s 固定超时在大仓必被检出击穿）
   const planned = await planWorktreeAddTimeout(repoDir, repoDir)
-  const added = await runGit(repoDir, [...checkoutWorkersArgs(), 'worktree', 'add', '--detach', wtPath, head], planned.timeoutMs, undefined, true)
+  const heavyCheckout = (planned.fileCount ?? 0) >= WORKTREE_LARGE_REPO_FILE_THRESHOLD
+  const added = await withRepoCheckoutGate(repoDir, heavyCheckout, () =>
+    runGit(repoDir, [...gitPerfArgs(), ...checkoutWorkersArgs(), 'worktree', 'add', '--detach', wtPath, head], planned.timeoutMs, undefined, true)
+  )
   if (!added.ok) return refuse(`cannot create detached merge worktree: ${gitError(added)}`)
   const generationId = await registerWorktreeGeneration(repoDir, wtPath)
   if (!generationId) {
-    const removed = await runGit(repoDir, ['worktree', 'remove', '--force', wtPath], 30000)
+    const removed = await removeWorktreeDir(repoDir, wtPath, { force: true, unlockLocked: true })
     return { ...refuse('cannot mark detached merge worktree generation'), ...(!removed.ok ? { cleanupWarning: `${tmpName}: ${gitError(removed)}` } : {}) }
   }
   try {
@@ -3023,7 +3862,7 @@ export async function mergeIntoManagedWorktreeDetached(
       cleanupStatus: 'active'
     })
   } catch (error) {
-    const removed = await runGit(repoDir, ['worktree', 'remove', '--force', wtPath], 30000)
+    const removed = await removeWorktreeDir(repoDir, wtPath, { force: true, unlockLocked: true })
     const message = `cannot persist detached merge worktree ownership metadata: ${error instanceof Error ? error.message : String(error)}`
     return { ...refuse(message), ...(!removed.ok ? { cleanupWarning: `${tmpName}: ${gitError(removed)}` } : {}) }
   }
@@ -3034,12 +3873,13 @@ export async function mergeIntoManagedWorktreeDetached(
     cleanupWarning ? { ...result, cleanupWarning } : result
   let outcome = { ok: false, conflict: false, message: 'merge did not complete' }
   let mergedOk = false
+  const mergeTimeout = await planGitOpTimeout(repoDir, 'merge')
   try {
-    const merged = await runGit(wtPath, [...AGENT_GIT_IDENTITY, 'merge', '--no-ff', '-m', `merge ${sourceBranch} into ${branch} (detached)`, sourceBranch], 60000)
+    const merged = await runGitWithLockRetry(wtPath, [...gitPerfArgs(), ...AGENT_GIT_IDENTITY, 'merge', '--no-ff', '-m', `merge ${sourceBranch} into ${branch} (detached)`, sourceBranch], mergeTimeout, undefined, true)
     const detail = `${merged.stderr}\n${merged.stdout}`.trim()
     const conflict = /conflict|automatic merge failed/i.test(detail)
     if (conflict) {
-      await runGit(wtPath, ['merge', '--abort'], 30000)
+      await runGitWithLockRetry(wtPath, ['merge', '--abort'], mergeTimeout, undefined, true)
       outcome = { ok: false, conflict: true, message: `merge conflict: ${detail.slice(0, 400)}` }
     } else if (!merged.ok) {
       outcome = { ok: false, conflict: false, message: detail.slice(0, 400) || `git exit ${merged.code ?? 'unknown'}` }
@@ -3048,13 +3888,13 @@ export async function mergeIntoManagedWorktreeDetached(
       if (!mergedHead) {
         outcome = { ok: false, conflict: false, message: 'detached merge produced no head' }
       } else {
-        const moved = await runGit(repoDir, ['update-ref', `refs/heads/${branch}`, mergedHead], 15000)
+        const moved = await runGitWithLockRetry(repoDir, ['update-ref', `refs/heads/${branch}`, mergedHead], 15000, undefined, true)
         if (!moved.ok) outcome = { ok: false, conflict: false, message: `update-ref failed: ${gitError(moved)}` }
         else mergedOk = true
       }
     }
   } finally {
-    const removed = await runGit(repoDir, ['worktree', 'remove', '--force', wtPath], 30000)
+    const removed = await removeWorktreeDir(repoDir, wtPath, { force: true, unlockLocked: true })
     if (removed.ok) removeMetadata(repoDir, tmpName)
     if (!removed.ok && fs.existsSync(wtPath)) {
       cleanupWarning = `${tmpName}: ${gitError(removed)}`

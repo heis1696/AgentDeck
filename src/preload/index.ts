@@ -25,7 +25,7 @@ import type {
   SkillsFromUrlResult,
   SkillsShEntry
 } from '../shared/extensions'
-import type { AgentDeckApi, AgentInfo, AgentModelCatalog, AgentRevisionRecord, FileDiffResult, GoalCheckpointInput, GoalCreateInput, IpcResult, MeetingCreateInput, PermissionRequest, PresetInfo, RuleScope, SidecarSnapshot, TaskCreateInput, UpdateChannel, UpdateStateSnapshot, WorkerReviewRecord, WorkerReviewSummary, WorkspaceEntriesResult, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult } from '../shared/contracts'
+import type { AgentDeckApi, AgentInfo, AgentModelCatalog, AgentRevisionRecord, FileDiffResult, GoalCheckpointInput, GoalCreateInput, IpcResult, MeetingCreateInput, PermissionRequest, PresetInfo, RuleScope, SidecarSnapshot, TaskCreateInput, UpdateChannel, UpdateStateSnapshot, WorkerReviewRecord, WorkerReviewSummary, WorktreePruneOptions, WorkspaceEntriesResult, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult } from '../shared/contracts'
 import type { OAuthStartResult, OAuthStatusResult, PresetProbeResult, SubscriptionAccountView, SubscriptionProvider } from '../shared/subscriptions'
 import type { PackAssets, PetDragPosition, PetGenDone, PetGenProgress, PetGenStartInput, PetSayPayload, PetStateSnapshot, PetThrowVelocity, PetWindowEvent } from '../shared/pet'
 
@@ -48,7 +48,8 @@ const api: AgentDeckApi = {
   // （sharedPathKey 的 win32 折叠/posix 精确分支）据此选择，渲染页里没有 process
   platform: process.platform,
   worktrees: {
-    prune: () => invoke('worktrees:prune')
+    prune: (options?: WorktreePruneOptions) => invoke('worktrees:prune', options),
+    inspect: () => invoke('worktrees:inspect')
   },
   tasks: {
     list: (): Promise<Task[]> => invoke('tasks:list'),

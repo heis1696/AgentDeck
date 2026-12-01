@@ -5,10 +5,13 @@
 
 export const MEMORY_CATEGORIES = ['pitfall', 'decision', 'preference', 'context'] as const
 export type MemoryCategory = (typeof MEMORY_CATEGORIES)[number]
+export const AGENT_WRITABLE_MEMORY_CATEGORIES = ['pitfall', 'decision', 'preference'] as const
+export type AgentWritableMemoryCategory = (typeof AGENT_WRITABLE_MEMORY_CATEGORIES)[number]
 export type MemoryFreshnessState = 'fresh' | 'drifted' | 'broken'
 
 export const WORKSPACE_MEMORY_MAX_ENTRIES = 30
 export const WORKSPACE_MEMORY_MAX_CONTEXT_ENTRIES = 5
+export const WORKSPACE_MEMORY_MAX_CREATES_PER_RUN = 2
 export const WORKSPACE_MEMORY_MAX_TITLE_CHARS = 120
 export const WORKSPACE_MEMORY_MAX_CONTENT_CHARS = 1500
 export const WORKSPACE_MEMORY_MAX_REFS = 5
@@ -82,16 +85,22 @@ export interface WorkspaceMemoryListResult {
 
 export interface WorkspaceMemoryMutationResult {
   ok: boolean
-  code?: 'bad-dir' | 'invalid-input' | 'pinned' | 'limit-reached' | 'not-found' | 'io-failed'
+  code?: 'bad-dir' | 'invalid-input' | 'category-restricted' | 'pinned' | 'limit-reached' | 'run-limit-reached' | 'not-found' | 'io-failed'
   error?: string
   warning?: string
+  created?: boolean
   entry?: WorkspaceMemoryEntryView
 }
 
 const CATEGORY_SET = new Set<string>(MEMORY_CATEGORIES)
+const AGENT_WRITABLE_CATEGORY_SET = new Set<string>(AGENT_WRITABLE_MEMORY_CATEGORIES)
 
 export function isMemoryCategory(value: unknown): value is MemoryCategory {
   return typeof value === 'string' && CATEGORY_SET.has(value)
+}
+
+export function isAgentWritableMemoryCategory(value: unknown): value is AgentWritableMemoryCategory {
+  return typeof value === 'string' && AGENT_WRITABLE_CATEGORY_SET.has(value)
 }
 
 /** 校验并规范化记忆条目 id：小写 trim 后匹配 ^[a-z0-9][a-z0-9._-]{0,63}$ */

@@ -32,7 +32,8 @@ import { createAgyBackend } from './backends/agy'
 import type { AgentBackend } from './backends/types'
 import type { AppSettings, Task, RunTrigger } from '../shared/types'
 import { ensureSharedDir } from './skills'
-import { deleteReportCopies, reclaimWorktree, resolveRepositoryRoot, shouldKeepTaskWorktree, setWorktreeOwner, sweepReportCopies, sweepWorktrees, uniquePathsByKey } from './git'
+import { deleteReportCopies, evictIdlePoolEntries, listWorktreeMetadata, reclaimWorktree, removeWorktree, resolveRepositoryRoot, sameWorktreePath, shouldKeepTaskWorktree, setWorktreeOwner, sweepReportCopies, sweepWorktrees, uniquePathsByKey, worktreePathKey } from './git'
+import { collectWorktreeReclaims } from './ipc/tasks'
 import { relayIssueCommentOrEvent, type IssueRelayChannels } from './issue-relay'
 import { registerIpcHandlers, type CreateTaskInput } from './ipc/register'
 import { SidecarManager } from './sidecar'
@@ -69,6 +70,7 @@ let petController: PetController | null = null
 let triageBroker: TriageBroker | null = null
 let subscriptionManager: SubscriptionManager | null = null
 let automationTimer: NodeJS.Timeout | undefined
+let worktreeMaintenanceTimer: NodeJS.Timeout | undefined
 let hotUpdater: HotUpdater
 /** 当前窗口加载的热更渲染层版本目录（null = 内置）；did-fail-load 溯源用（§4.3） */
 let hotRendererVersionDir: string | null = null
@@ -339,22 +341,6 @@ const initMain = async (): Promise<void> => {
       noteTaskIndexWritten: () => store.noteIndexWrittenExternally()
     })
     issueStore.syncEventually(store.list())
-    // 启动清扫：回收上次会话遗留的委派 worktree（合并临时目录 + 已删任务的目录），后台执行不阻塞启动。
-    // 目录集合按 uniquePathsByKey 折叠去重：同一仓库的别名写法（大小写/盘符差异）不再
-    // 重复清扫、并发重扫同一现场；去重后保留首个写法做真实文件系统调用
-    for (const dir of uniquePathsByKey(store.list().map((t) => t.worktree?.repoDir || t.workdir))) {
-      void sweepWorktrees(dir, (owner, worktree) => shouldKeepTaskWorktree(store.list(), dir, owner, worktree), {
-        claimWorktree: (owner, merge) => {
-          const claim = store.claimWorktreeCleanup(dir, owner, merge)
-          return claim ? { release: () => { try { store.releaseGitOperation(claim) } catch {} } } : undefined
-        }
-      }).then((report) => {
-        // 清扫失败不再静默：连续多轮失败时用户能从时间线发现「有删不掉的 worktree」线索
-        for (const failure of report.failed) store.noteWorktreeCleanupFailure(dir, failure)
-      }).catch(() => {})
-      // 报告副本 GC 挂线三（启动清扫）：孤儿副本（任务已不在册）删除，在册副本保留
-      void sweepReportCopies(dir, (id) => !!store.get(id)).catch(() => {})
-    }
     goalStore = new GoalStore(app.getPath('userData'))
     automationStore = new AutomationStore(app.getPath('userData'))
 
@@ -598,6 +584,62 @@ const initMain = async (): Promise<void> => {
     } catch (error) {
       console.error('[startup] 启动对账失败（应用继续启动，遗留任务保留可手动处理）', error)
     }
+    const collectKnownWorktreeRepos = () => uniquePathsByKey([
+      ...store.list().map((t) => t.worktree?.repoDir || t.workdir),
+      ...goalStore.list().map((g) => g.workdir),
+      ...automationStore.list().map((a) => a.workdir)
+    ])
+    const repoHasNoTasks = (repoDir: string) => {
+      const rootKey = worktreePathKey(repoDir)
+      const rootPrefix = rootKey.endsWith(path.sep) ? rootKey : `${rootKey}${path.sep}`
+      return !store.list().some((t) => [t.worktree?.repoDir, t.workdir].some((candidate) => {
+        if (!candidate) return false
+        const key = worktreePathKey(candidate)
+        return key === rootKey || key.startsWith(rootPrefix)
+      }))
+    }
+    const makeWorktreeLease = (repoDir: string, owner: string, merge: boolean) => {
+      const claim = store.claimWorktreeCleanup(repoDir, owner, merge)
+      if (claim) return { release: () => { try { store.releaseGitOperation(claim) } catch {} } }
+      if (merge && repoHasNoTasks(repoDir)) return { release: () => {} }
+      return undefined
+    }
+    let worktreeMaintenanceBusy = false
+    const INTEGRATED_WORKTREE_IDLE_TTL_MS = 24 * 60 * 60 * 1000
+    const runWorktreeMaintenancePass = async ({ startup }: { startup: boolean }) => {
+      if (quitting || worktreeMaintenanceBusy) return
+      worktreeMaintenanceBusy = true
+      try {
+        if (!startup) {
+          await evictIdlePoolEntries().catch(() => {})
+        }
+        for (const dir of collectKnownWorktreeRepos()) {
+          if (quitting) break
+          try {
+            const report = await sweepWorktrees(dir, (owner, worktree) => shouldKeepTaskWorktree(store.list(), dir, owner, worktree, { maxIntegratedIdleMs: INTEGRATED_WORKTREE_IDLE_TTL_MS }), {
+              beforeReclaim: (wtDir) => runner.releaseWorktreeSessions(wtDir),
+              claimWorktree: (owner, merge) => makeWorktreeLease(dir, owner, merge)
+            })
+            for (const failure of report.failed) store.noteWorktreeCleanupFailure(dir, failure)
+            for (const metadata of listWorktreeMetadata(dir)) {
+              const task = store.list().find((item) => !!item.worktree && sameWorktreePath(item.worktree.path, metadata.path))
+              if (task && task.worktree && (metadata.ownerTaskId === task.id || metadata.cleanupStatus !== 'pooled') && task.worktree.cleanupStatus !== metadata.cleanupStatus) {
+                store.update(task.id, { worktree: metadata })
+              }
+            }
+          } catch {}
+          if (startup) {
+            void sweepReportCopies(dir, (id) => !!store.get(id)).catch(() => {})
+          }
+        }
+      } finally {
+        worktreeMaintenanceBusy = false
+      }
+    }
+    // 启动对账完成后再后台清扫遗留 worktree（避免早于启动对账误触孤儿状态）
+    void runWorktreeMaintenancePass({ startup: true })
+    worktreeMaintenanceTimer = setInterval(() => void runWorktreeMaintenancePass({ startup: false }), 30 * 60 * 1000)
+    worktreeMaintenanceTimer.unref?.()
     presets = loadPresets()
     runner.attachPresets(() => presets)
     triageBroker = new TriageBroker()
@@ -896,6 +938,11 @@ const initMain = async (): Promise<void> => {
     activeGoalIssueIds: () => new Set(goalStore.list().filter((goal) => !['completed', 'cancelled'].includes(goal.status)).map((goal) => goal.issueId)),
     activeMeetingIssueIds: () => new Set(meetingController.list().filter((meeting) => meeting.status === 'active' || meeting.status === 'waiting_user').map((meeting) => meeting.issueId)),
     forget: (id) => runner.forget(id),
+    reclaimWorktrees: async (tasks) => {
+      for (const item of collectWorktreeReclaims(tasks)) {
+        await removeWorktree(item.worktreePath, item.ownerTaskId, (w) => runner.releaseWorktreeSessions(w)).catch(() => false)
+      }
+    },
     eventLog: new EventLog(path.join(app.getPath('userData'), 'issues', 'retention.jsonl')),
     onTaskDeleted: (id) => {
       innerCouncil?.deleteForTasks([id])
@@ -938,6 +985,7 @@ app.on('before-quit', (event) => {
   if (quitInProgress) return
   quitInProgress = true
   if (automationTimer) clearInterval(automationTimer)
+  if (worktreeMaintenanceTimer) clearInterval(worktreeMaintenanceTimer)
   hotUpdater?.stop()
   void (async () => {
     // 空闲门控挂起的载荷在退出时补应用（§5.1 autoInstallOnAppQuit 语义；翻转指针 + relaunch 已排程）

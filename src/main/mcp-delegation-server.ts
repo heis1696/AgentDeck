@@ -22,10 +22,13 @@ import {
   type WorkerReviewSummary
 } from '../shared/team-evolution'
 import {
+  AGENT_WRITABLE_MEMORY_CATEGORIES,
   MEMORY_CATEGORIES,
   WORKSPACE_MEMORY_MAX_CONTENT_CHARS,
+  WORKSPACE_MEMORY_MAX_CREATES_PER_RUN,
   WORKSPACE_MEMORY_MAX_REFS,
   WORKSPACE_MEMORY_MAX_TITLE_CHARS,
+  isAgentWritableMemoryCategory,
   isMemoryCategory,
   type MemoryCategory,
   type WorkspaceMemoryEntryView,
@@ -46,6 +49,7 @@ import {
   type InnerCouncilRequest
 } from '../shared/inner-council'
 import type { AgentLike, ConsultCall, ContinueCall, DelegateCall, InvestigateCall, ReviewCall, RoundNote } from './delegate'
+import type { LargeRepoHint } from './git'
 import type { HostRoleKind, HostWorkspaceKind } from './prompts/host'
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024
@@ -161,6 +165,7 @@ export interface McpRunBinding {
     availableBackends?: string[]
     availableAgentRuntimes?: Array<{ name: string; backend: string; model?: string; role?: string }>
     userRules?: Array<{ id: string; scope: 'global' | 'workspace'; title: string; content: string }>
+    largeRepoHint?: LargeRepoHint
   }
   /** 异步派发子任务：内部复用 ChildSpawner，同步返回接单或具名拒因 */
   dispatchWorker(call: DelegateCall): Promise<
@@ -446,19 +451,19 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
     if (snap.roleKind !== 'worker' && snap.roleKind !== 'council') {
       tools.push({
         name: AGENTDECK_MCP_TOOLS.memoryUpsert,
-        description: `新建或更新当前工作区的避坑记忆（仅队长/单兵/办公室可写；建议在排障踩坑后、收到用户纠正后或任务收尾前检视沉淀）。只记跨任务复用且代码里看不出的踩坑、隐藏约束与用户纠正；禁止抄录代码结构或单次改动流水；用户 pinned 条目不可覆盖。`,
+        description: `新建或更新当前工作区的避坑记忆（仅队长/单兵/办公室可写）。默认不写：大多数常规小任务应写 0 条，禁止把它当成收尾总结；单次任务最多新建 ${WORKSPACE_MEMORY_MAX_CREATES_PER_RUN} 条（传入已有 id 更新不占额度）。仅在真实排查出棘手踩坑/返工、发现代码里推断不出的隐性约束、或收到用户明确纠正时写入；严禁写项目架构、模块职责、背景概述或本次改动流水；同类主题优先传旧 id 合并更新；用户 pinned 条目不可覆盖。`,
         inputSchema: {
           type: 'object',
           properties: {
             id: { type: 'string', description: '可选：更新既有条目时填原 id；新建时可省略由系统生成 slug，或指定小写字母/数字/._- 组成的稳定 id' },
-            category: { type: 'string', enum: [...MEMORY_CATEGORIES], description: '记忆分类：pitfall=踩坑反模式，decision=隐性约束，preference=用户偏好，context=当前局部背景' },
+            category: { type: 'string', enum: [...AGENT_WRITABLE_MEMORY_CATEGORIES], description: '记忆分类（context 背景类仅限用户手动维护，Agent 不可写）：pitfall=实战踩坑与反模式（须写清触发场景、报错/故障现象与正确做法）；decision=源码里推断不出的隐性约束或保留原因（含外部环境/联调硬限制）；preference=用户本次会话明确指出的工作流/验收偏好（禁止自行臆测）' },
             title: { type: 'string', description: `一句话索引标题（不超过 ${WORKSPACE_MEMORY_MAX_TITLE_CHARS} 字）` },
-            content: { type: 'string', description: `正文：触发条件、原因与正确做法（不超过 ${WORKSPACE_MEMORY_MAX_CONTENT_CHARS} 字）` },
+            content: { type: 'string', description: `精简正文（建议 200–400 字，上限 ${WORKSPACE_MEMORY_MAX_CONTENT_CHARS} 字）：直写触发条件、根因/约束与正确做法，不写背景小作文` },
             refs: {
               type: 'array',
               items: { type: 'string' },
               maxItems: WORKSPACE_MEMORY_MAX_REFS,
-              description: `可选：最多 ${WORKSPACE_MEMORY_MAX_REFS} 个仓库相对路径，用于自动锚定与检测代码漂移`
+              description: `推荐：最多 ${WORKSPACE_MEMORY_MAX_REFS} 个仓库相对路径（涉及具体源码文件时尽量填，用于自动锚定与检测代码漂移）`
             }
           },
           required: ['category', 'title', 'content'],
@@ -686,6 +691,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
             fullChars: r.fullText.length
           })),
           canHandoff: snap.canHandoff,
+          ...(snap.largeRepoHint ? { largeRepoHint: snap.largeRepoHint } : {}),
           ...(snap.userRules?.length ? { userRules: snap.userRules } : {}),
           ...((snap.roleKind === 'leader' || snap.roleKind === 'solo') && entry.binding.innerCouncil ? {
             innerCouncil: {
@@ -1005,8 +1011,11 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       if (snap.roleKind === 'worker' || snap.roleKind === 'council') {
         return { isError: true, payload: { ok: false, error: '只读协作角色（队员/脑内会议参会者）对工作区记忆仅拥有只读权限；请把建议写入交付意见，由领队决定是否录入。' } }
       }
-      if (!isMemoryCategory(args.category)) {
-        return { isError: true, payload: { ok: false, error: `category 非法，允许值：${MEMORY_CATEGORIES.join(' / ')}` } }
+      if (args.category === 'context') {
+        return { isError: true, payload: { ok: false, code: 'category-restricted', error: 'context（背景）分类仅限用户手动维护，Agent 不可写入。若为跨任务复用的外部环境坑点或隐性限制，请改用 pitfall 或 decision；若为项目背景/代码结构说明，请勿写入记忆。' } }
+      }
+      if (!isAgentWritableMemoryCategory(args.category)) {
+        return { isError: true, payload: { ok: false, code: 'invalid-input', error: `category 非法，Agent 可写值：${AGENT_WRITABLE_MEMORY_CATEGORIES.join(' / ')}` } }
       }
       const title = typeof args.title === 'string' ? args.title.trim() : ''
       const content = typeof args.content === 'string' ? args.content.trim() : ''
@@ -1028,6 +1037,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
         isError: false,
         payload: {
           ok: true,
+          ...(res.created !== undefined ? { created: res.created } : {}),
           ...(res.warning ? { warning: res.warning } : {}),
           entry: res.entry
         }

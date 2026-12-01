@@ -312,9 +312,46 @@ export interface SidecarSnapshot {
   orphanRuns: string[]
 }
 
+export interface WorktreePruneOptions {
+  /** true = 忽略 worktreeMaxAgeDays 保留窗口，按 age=0 立即清扫 */
+  forceNow?: boolean
+  /** true = 先逐仓释放当前进程内空闲复用池条目后再清扫 */
+  includePool?: boolean
+  /** true = 同步回收已完成任务遗留的干净集成工作树目录（集成分支始终保留） */
+  includeIntegrated?: boolean
+}
+
+export type WorktreeInspectKind = 'active' | 'pooled' | 'integrated' | 'retained' | 'corpse' | 'failed' | 'orphan'
+
+export interface WorktreeInspectItem {
+  repoDir: string
+  name: string
+  path: string
+  branch?: string
+  kind: WorktreeInspectKind
+  ownerTaskId?: string
+  createdAt?: number
+  ageMs?: number
+  sizeBytes: number
+  sizeEstimated: boolean
+  reclaimable: boolean
+  reason: string
+}
+
+export interface WorktreeInspectReport {
+  scannedAt: number
+  repoCount: number
+  totalCount: number
+  totalBytes: number
+  sizeEstimated: boolean
+  countsByKind: Record<WorktreeInspectKind, number>
+  items: WorktreeInspectItem[]
+}
+
 export interface AgentDeckApi {
   worktrees: {
-    prune: () => Promise<{ scanned: number; removed: string[]; retained: Array<{ name: string; reason: string }>; failed: Array<{ name: string; reason: string }> }>
+    prune: (options?: WorktreePruneOptions) => Promise<{ scanned: number; removed: string[]; retained: Array<{ name: string; reason: string }>; failed: Array<{ name: string; reason: string }> }>
+    inspect?: () => Promise<WorktreeInspectReport>
   }
   tasks: {
     list: () => Promise<Task[]>

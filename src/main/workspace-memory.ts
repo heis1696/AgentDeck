@@ -9,6 +9,7 @@ import {
   WORKSPACE_MEMORY_MAX_ENTRIES,
   WORKSPACE_MEMORY_MAX_REFS,
   WORKSPACE_MEMORY_MAX_TITLE_CHARS,
+  isAgentWritableMemoryCategory,
   isMemoryCategory,
   normalizeMemoryId,
   normalizeMemoryRefPath,
@@ -391,17 +392,34 @@ export async function searchWorkspaceMemories(
   return { ok: true, entries: filtered }
 }
 
+export interface UpsertWorkspaceMemoryOptions {
+  /** 单次运行期新建条数限流（仅对新建条目生效，更新已有条目不占额度；在写锁内原子校验，免疫并发 tool calls 竞态） */
+  createBudget?: {
+    limit: number
+    used: () => number
+    onCreate?: () => void
+  }
+}
+
 export async function upsertWorkspaceMemory(
   sharedDir: string,
   workdir: string,
   input: WorkspaceMemoryUpsertInput,
-  actor: MemoryActor
+  actor: MemoryActor,
+  opts?: UpsertWorkspaceMemoryOptions
 ): Promise<WorkspaceMemoryMutationResult> {
   const loc = await resolveWorkspaceMemoryLocation(sharedDir, workdir)
   if (!loc) return { ok: false, code: 'bad-dir', error: '工作区目录不可用或未配置共享目录' }
   if (!input || typeof input !== 'object') return { ok: false, code: 'invalid-input', error: '记忆参数无效' }
   if (!isMemoryCategory(input.category)) {
     return { ok: false, code: 'invalid-input', error: 'category 必须是 pitfall | decision | preference | context 之一' }
+  }
+  if (actor.kind === 'agent' && !isAgentWritableMemoryCategory(input.category)) {
+    return {
+      ok: false,
+      code: 'category-restricted',
+      error: 'context（背景）分类仅限用户手动维护，Agent 不可写入。若为跨任务复用的外部环境坑点或隐性限制，请改用 pitfall 或 decision；若为项目背景/代码结构说明，请勿写入记忆。'
+    }
   }
   const title = typeof input.title === 'string' ? input.title.trim() : ''
   const content = typeof input.content === 'string' ? input.content.trim() : ''
@@ -430,8 +448,18 @@ export async function upsertWorkspaceMemory(
     const targetId = explicitId ?? deriveMemoryId(title, existingIds)
     const idx = entries.findIndex((e) => e.id === targetId)
     const existing = idx >= 0 ? entries[idx] : undefined
+    if (actor.kind === 'agent' && existing?.category === 'context') {
+      return { ok: false, code: 'category-restricted', error: `记忆条目 "${targetId}" 为用户维护的 context（背景）条目，Agent 不可修改。` }
+    }
     if (existing?.pinned && actor.kind === 'agent') {
       return { ok: false, code: 'pinned', error: `记忆条目 "${targetId}" 已被用户锁定（pinned），Agent 不可修改。` }
+    }
+    if (!existing && opts?.createBudget && opts.createBudget.used() >= opts.createBudget.limit) {
+      return {
+        ok: false,
+        code: 'run-limit-reached',
+        error: `本任务已新建 ${opts.createBudget.limit} 条工作区记忆（单次任务新建上限 ${opts.createBudget.limit} 条）。请只保留最高价值的避坑经验，或传入已有条目 id 合并更新。`
+      }
     }
     if (!existing && entries.length >= WORKSPACE_MEMORY_MAX_ENTRIES) {
       return {
@@ -478,12 +506,14 @@ export async function upsertWorkspaceMemory(
     } catch (err) {
       return { ok: false, code: 'io-failed', error: err instanceof Error ? err.message : '写入记忆文件失败' }
     }
+    if (!existing) opts?.createBudget?.onCreate?.()
     const contextCount = entries.filter((e) => e.category === 'context').length
     const warning = input.category === 'context' && contextCount > WORKSPACE_MEMORY_MAX_CONTEXT_ENTRIES
       ? `context 类记忆当前已达 ${contextCount} 条（建议不超过 ${WORKSPACE_MEMORY_MAX_CONTEXT_ENTRIES} 条），可适时清理过期上下文。`
       : undefined
     return {
       ok: true,
+      created: !existing,
       ...(warning ? { warning } : {}),
       entry: {
         ...nextEntry,
@@ -510,6 +540,9 @@ export async function deleteWorkspaceMemory(
     const idx = read.entries.findIndex((e) => e.id === normId)
     if (idx === -1) return { ok: false, code: 'not-found', error: `未找到记忆条目 "${normId}"` }
     const existing = read.entries[idx]
+    if (actor.kind === 'agent' && existing.category === 'context') {
+      return { ok: false, code: 'category-restricted', error: `记忆条目 "${normId}" 为用户维护的 context（背景）条目，Agent 不可删除。` }
+    }
     if (existing.pinned && actor.kind === 'agent') {
       return { ok: false, code: 'pinned', error: `记忆条目 "${normId}" 已被用户锁定（pinned），Agent 不可删除。` }
     }

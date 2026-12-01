@@ -49,10 +49,11 @@
 - **分类枚举（固定 4 类）**：
   - `pitfall`：踩坑与反模式（如平台兼容坑、构建陷阱、容易改坏的边界）
   - `decision`：代码里看不出的隐藏约束 / 为何保留特定实现
-  - `preference`：个人在该仓库的工作流/验收偏好
-  - `context`：局部外部依赖或当前阶段背景（软上限 5 条）
+  - `preference`：用户本次会话明确指出的工作流/验收偏好（禁止自行臆测）
+  - `context`：局部外部依赖或当前阶段背景（**仅限用户手动维护，Agent 不可写删改**；软上限 5 条）
 - **硬性护栏**：
   - 单工作区上限 `30` 条；
+  - 单次任务运行期最多新建 `2` 条（更新已有 `id` 不占额度，防小任务收尾顺手灌水）；
   - 标题 `≤ 120` 字符，正文 `≤ 1500` 字符，关联文件 `refs ≤ 5` 个（均为工作区内相对路径，防逃逸）；
   - 用户锁 `pinned: boolean`：人工锁定的条目，Agent 不可修改或删除。
 
@@ -73,8 +74,8 @@
 | :--- | :--- | :--- |
 | `agentdeck_memory_read` | **全员**（`leader` / `worker` / `solo` / `office`） | 按 `ids` 批量读取条目正文与实时鲜度详情 |
 | `agentdeck_memory_search` | **全员** | 按关键词 / `category` 检索工作区记忆 |
-| `agentdeck_memory_upsert` | **`leader` / `solo` / `office`**（`worker` 不可见且运行时拒绝） | 新建或更新条目（自动重算双锚点；`pinned` 条目拒绝修改） |
-| `agentdeck_memory_delete` | **`leader` / `solo` / `office`** | 删除过时/失效条目（`pinned` 条目拒绝删除） |
+| `agentdeck_memory_upsert` | **`leader` / `solo` / `office`**（`worker`/`council` 不可见且运行时拒绝） | 新建或更新条目（仅开放 `pitfall`/`decision`/`preference`，拒写 `context`；单次运行最多新建 2 条；自动重算双锚点；`pinned` 与用户 `context` 条目拒绝修改） |
+| `agentdeck_memory_delete` | **`leader` / `solo` / `office`** | 删除过时/失效条目（`pinned` 与用户 `context` 条目拒绝删除） |
 
 - `agentdeck_context` 返回值同步附带紧凑的 `workspaceMemory` 标题目录。
 - `tools/list` 按会话角色静态稳定返回（不因条目变化增删工具），保护 Prompt Cache。

@@ -16,6 +16,7 @@ export interface RetentionDeps {
   forget(id: string): unknown
   eventLog: Pick<EventLog, 'append'>
   onTaskDeleted?(id: string): void
+  reclaimWorktrees?(tasks: readonly Task[]): void | Promise<void>
   now?(): number
 }
 export interface RetentionReport { deletedIssues: number; deletedTasks: number; deletedComments: number; deletedRuns: number }
@@ -117,6 +118,14 @@ export async function sweepExpiredIssues(deps: RetentionDeps, maxAgeDays = 30): 
         if (issueStore.deleteIssue(item.id)) report.deletedIssues++
       }
       deleteReportCopies([...copyRoots], deleted)
+      if (deps.reclaimWorktrees) {
+        const deletedSet = new Set(deleted)
+        const reclaimedTasks = plan.tasks.filter((task) => deletedSet.has(task.id))
+        if (reclaimedTasks.length) {
+          try { await deps.reclaimWorktrees(reclaimedTasks) }
+          catch (error) { console.warn('[retention] Failed to reclaim expired worktrees', error) }
+        }
+      }
       report.deletedTasks += deleted.length
       for (const id of deleted) deps.onTaskDeleted?.(id)
     }

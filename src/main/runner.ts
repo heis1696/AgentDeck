@@ -4,8 +4,10 @@ import { isThinkingLevel, PROTOCOL_ACTION_EVENT_TYPE, type ExecutionOwner, type 
 import { nextEscalatedThinkingLevel, type TriageAssessInput, type TriageAssessResult } from '../shared/triage'
 import { deriveWorkspaceKeySync, isSubordinateActiveForLeader } from '../shared/team-evolution'
 import { DEFAULT_MAX_COUNCILS_PER_TASK } from '../shared/inner-council'
+import { WORKSPACE_MEMORY_MAX_CREATES_PER_RUN } from '../shared/workspace-memory'
 import { ruleMatchesRole, type EffectiveWorkspaceRule } from '../shared/workspace-rules'
 import { createHash } from 'node:crypto'
+import fs from 'node:fs'
 import { type TaskExpectation, type TaskStore } from './store'
 import { createExecutionOwner } from './persistence'
 import type { AgentBackend, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnStamp, DelegationTransport, PermissionRequest, BackendTurnResult, SystemPromptMode } from './backends/types'
@@ -18,7 +20,7 @@ import type { TeamEvolutionService } from './team-evolution'
 import type { InnerCouncilService } from './inner-council'
 import { isOfficeTask } from './agent-sessions'
 import { findHandoffSuccessor, prepareManualTaskStart, repeatsHandoffPhase } from './handoff'
-import { sameWorktreePath, type GitRepositoryProbeResult } from './git'
+import { branchExists, createWorktreeAtBranch, inspectLargeRepoHint, reclaimWorktree, resolveRepositoryRoot, sameWorktreePath, type GitRepositoryProbeResult, type LargeRepoHint } from './git'
 import { runCondition, runIdentity, TURN_ISOLATION_REQUIRED, RESUME_UNSUPPORTED_MESSAGE } from './execution/identity'
 import type { RunClaim, TurnRecord } from './execution/identity'
 import { SessionTurnRouter } from './execution/session-turn-router'
@@ -179,12 +181,16 @@ export class TaskRunner {
   private readonly mcpServer = new McpDelegationServer()
   /** 运行中领队任务的当前委派轮数（供 MCP 上下文实时反映剩余轮数预算） */
   private readonly runRoundCounters = new Map<string, number>()
+  /** 单次运行期新建工作区记忆计数（按 taskId + claim.runId 绑定，防一次任务顺手刷多条，更新已有条目不占额度） */
+  private readonly runMemoryCreates = new Map<string, { runId: string; count: number }>()
   /** 当前活跃回合是否属于会议发言回合（办公室会话按回合放行 agentdeck_investigate） */
   private readonly activeMeetingTurns = new Map<string, boolean>()
   /** 缓存任务解析后的主工作区等价键（用于工作区专属分身过滤与战绩归档） */
   private readonly taskWorkspaceKeys = new Map<string, string>()
   /** 缓存任务生效中的用户开发规则（全局 + 工作区，启动/续聊时加载，供 Host Framing 与 MCP 上下文读取） */
   private readonly taskWorkspaceRules = new Map<string, EffectiveWorkspaceRule[]>()
+  /** 缓存大仓引导信息（主工作区 fileCount 与主要目录，供 Host Framing 与 agentdeck_context 推荐 sparse 派单） */
+  private readonly taskLargeRepoHints = new Map<string, LargeRepoHint>()
   private readonly onTaskChanged?: (task: Task) => void
   constructor(
     store: TaskStore,
@@ -614,8 +620,10 @@ export class TaskRunner {
     if (scope.delegationLedger) {
       this.mcpServer.unregisterTask(taskId)
       this.runRoundCounters.delete(taskId)
+      this.runMemoryCreates.delete(taskId)
       this.activeMeetingTurns.delete(taskId)
       this.taskWorkspaceKeys.delete(taskId)
+      this.taskLargeRepoHints.delete(taskId)
     }
     this.delegateLedger.purge(taskId, scope)
   }
@@ -915,6 +923,22 @@ export class TaskRunner {
     } catch {}
   }
 
+  /** 探测领队任务的主工作区是否为大仓并缓存提示（仅主领队且未锁定 sparseDirs 时探测；失败/小仓清空） */
+  private async refreshTaskLargeRepoHint(task: Task): Promise<void> {
+    const workdir = (task.workdir ?? '').trim()
+    if (!workdir || task.parentTaskId || task.council || isOfficeTask(task) || task.worktree?.sparseDirs?.length) {
+      this.taskLargeRepoHints.delete(task.id)
+      return
+    }
+    try {
+      const hint = await inspectLargeRepoHint(workdir)
+      if (hint) this.taskLargeRepoHints.set(task.id, hint)
+      else this.taskLargeRepoHints.delete(task.id)
+    } catch {
+      this.taskLargeRepoHints.delete(task.id)
+    }
+  }
+
   /** 计算任务的 AgentDeck 平台认知上下文（角色、工作区契约、可派名单、咨询对象与协议通道） */
   private resolveHostContext(task: Task, backend: AgentBackend) {
     const team = this.getTeam?.() ?? []
@@ -989,7 +1013,8 @@ export class TaskRunner {
       hasTeamEvolution: !!this.teamEvolution,
       hasInnerCouncil: ctx.canConveneCouncil,
       userRules: ctx.activeRules,
-      includePersona: true
+      includePersona: true,
+      largeRepoHint: this.taskLargeRepoHints.get(task.id)
     })
   }
 
@@ -1027,7 +1052,8 @@ export class TaskRunner {
           hasTeamEvolution: !!this.teamEvolution,
           hasInnerCouncil: live.host.canConveneCouncil,
           userRules: live.host.activeRules,
-          includePersona: true
+          includePersona: true,
+          largeRepoHint: this.taskLargeRepoHints.get(taskId)
         })
       },
       getContextSnapshot: () => {
@@ -1088,6 +1114,7 @@ export class TaskRunner {
           hasInvestigateTool: !!this.onInvestigate && !host.isCouncil && host.subs.length > 0,
           canHandoff: host.canHandoff,
           canConveneCouncil: host.canConveneCouncil,
+          ...(this.taskLargeRepoHints.get(taskId) ? { largeRepoHint: this.taskLargeRepoHints.get(taskId) } : {}),
           ...(host.activeRules.length ? {
             userRules: host.activeRules.map((r) => ({
               id: r.id,
@@ -1292,9 +1319,27 @@ export class TaskRunner {
             const workdir = live?.task.workdir?.trim() ?? ''
             if (!sharedDir || !workdir) return { ok: false, code: 'bad-dir', error: '当前任务未绑定工作区目录' }
             const actorLabel = live?.host.me?.name ?? live?.task.backend ?? 'Agent'
-            const res = await upsertWorkspaceMemory(sharedDir, workdir, input, { kind: 'agent', label: actorLabel, taskId })
+            const getRunCreateCount = () => {
+              const rec = this.runMemoryCreates.get(taskId)
+              return rec && rec.runId === claim.runId ? rec.count : 0
+            }
+            const res = await upsertWorkspaceMemory(
+              sharedDir,
+              workdir,
+              input,
+              { kind: 'agent', label: actorLabel, taskId },
+              {
+                createBudget: {
+                  limit: WORKSPACE_MEMORY_MAX_CREATES_PER_RUN,
+                  used: getRunCreateCount,
+                  onCreate: () => {
+                    this.runMemoryCreates.set(taskId, { runId: claim.runId, count: getRunCreateCount() + 1 })
+                  }
+                }
+              }
+            )
             if (res.ok && res.entry) {
-              this.note(taskId, `📝 记录工作区记忆：${res.entry.title}（${res.entry.id}）`, expected)
+              this.note(taskId, `📝 ${res.created === false ? '更新' : '记录'}工作区记忆：${res.entry.title}（${res.entry.id}）`, expected)
             }
             return res
           },
@@ -1828,6 +1873,11 @@ export class TaskRunner {
     const ports: ExecutionPorts<IsolatedState> = {
       start: async () => {
         if (this.getSharedDir) await this.refreshTaskWorkspaceContext(taskId, task.workdir)
+        if ((task.workdir ?? '').trim() && !task.parentTaskId && !task.council && !isOfficeTask(task) && !task.worktree?.sparseDirs?.length) {
+          await this.refreshTaskLargeRepoHint(task)
+        } else {
+          this.taskLargeRepoHints.delete(taskId)
+        }
         const systemPrompt = this.buildNativeSystemPrompt(task, backend)
         // 非 MCP 后端绝不引入额外 microtask yield，保持 claimRun → backend.start 同 tick 同步启动时序
         const mcpEndpoint = this.resolveDelegationTransport(backend) === 'mcp'
@@ -2069,6 +2119,11 @@ export class TaskRunner {
     if (this.getSharedDir) {
       await this.refreshTaskWorkspaceContext(taskId, task.workdir)
     }
+    if ((task.workdir ?? '').trim() && !task.parentTaskId && !task.council && !isOfficeTask(task) && !task.worktree?.sparseDirs?.length) {
+      await this.refreshTaskLargeRepoHint(task)
+    } else {
+      this.taskLargeRepoHints.delete(taskId)
+    }
     const hostCtx = this.resolveHostContext(task, backend)
     const { me, team, office, isLeader } = hostCtx
     const nativeSystemPrompt = this.buildNativeSystemPrompt(task, backend)
@@ -2090,7 +2145,8 @@ export class TaskRunner {
         hasTeamEvolution: !!this.teamEvolution,
         hasInnerCouncil: hostCtx.canConveneCouncil,
         userRules: hostCtx.activeRules,
-        includePersona: false
+        includePersona: false,
+        largeRepoHint: this.taskLargeRepoHints.get(taskId)
       })
       prompt = hostCtx.framingAgent
         ? `${fallbackFraming}\n\n${buildAgentPrompt(hostCtx.framingAgent, task.prompt, team)}`
@@ -2572,8 +2628,51 @@ export class TaskRunner {
       } else {
         resolvedFollowUpThinking = resolveStaticThinking(this.store.get(taskId) ?? task, me)
       }
-      // 1) 内存会话健在：直接续聊
-      if (this.getSharedDir) await this.refreshTaskWorkspaceContext(taskId, task.workdir)
+      // 1) 内存会话健在：直接续聊（若为大仓延迟检出的集成分支，先按需物化/复用 worktree）
+      let activeTask = this.store.get(taskId) ?? task
+      let materializedIntegrationTree = false
+      const integrationBranch = activeTask.integration?.branch
+      if (
+        integrationBranch
+        && !activeTask.council
+        && !isOfficeTask(activeTask)
+        && (!activeTask.worktree
+          || activeTask.worktree.branch !== integrationBranch
+          || !fs.existsSync(activeTask.worktree.path)
+          || !sameWorktreePath(activeTask.workdir, activeTask.worktree.path))
+      ) {
+        const repoDir = activeTask.worktree?.repoDir || (await resolveRepositoryRoot(activeTask.workdir))
+        if (!this.isCurrentRun(claim)) return { ok: false, error: '回合已失效' }
+        if (repoDir && (await branchExists(repoDir, integrationBranch))) {
+          if (!this.isCurrentRun(claim)) return { ok: false, error: '回合已失效' }
+          const wt = await createWorktreeAtBranch(repoDir, `task-${taskId}-integrated`, integrationBranch, taskId, { allowPoolReuse: true })
+          if (wt) {
+            if (!this.isCurrentRun(claim)) {
+              await reclaimWorktree(wt.path, { expectedOwnerTaskId: taskId, expectedGenerationId: wt.metadata.generationId }).catch(() => {})
+              return { ok: false, error: '回合已失效' }
+            }
+            const persisted = this.store.updateIf(taskId, runCondition(claim), {
+              workdir: wt.path,
+              worktree: wt.metadata
+            })
+            if (persisted) {
+              activeTask = persisted
+              materializedIntegrationTree = true
+              this.pushTask(taskId)
+              this.note(taskId, `按需检出集成 worktree：领队工作区 → ${wt.path}（检出 ${integrationBranch}${wt.pooled ? '，复用池命中' : ''}）`, runCondition(claim))
+            } else {
+              await reclaimWorktree(wt.path, { expectedOwnerTaskId: taskId, expectedGenerationId: wt.metadata.generationId }).catch(() => {})
+              activeTask = this.store.get(taskId) ?? activeTask
+            }
+          }
+        }
+      }
+      if (this.getSharedDir) await this.refreshTaskWorkspaceContext(taskId, activeTask.workdir)
+      if ((activeTask.workdir ?? '').trim() && !activeTask.parentTaskId && !activeTask.council && !isOfficeTask(activeTask) && !activeTask.worktree?.sparseDirs?.length) {
+        await this.refreshTaskLargeRepoHint(activeTask)
+      } else {
+        this.taskLargeRepoHints.delete(taskId)
+      }
       let liveSession = this.kernel.sessionOf(taskId)
       // M2 会话绑定工作目录：内存会话跑在安装时的 cwd 上。集成后续链换基线
       // （task.workdir 指向集成分支的托管 worktree）后，直续会把追问跑回旧目录、
@@ -2582,7 +2681,7 @@ export class TaskRunner {
       const liveWorkdir = this.kernel.workdirOf(taskId)
       // 换基线判定按别名折叠等价（与 git.ts 路径键同源）：同一目录的大小写/盘符别名写法
       // 不是换基线，误判会每次追问都丢弃内存会话走 resume 重建（白丢会话上下文）
-      if (liveSession && task.workdir && liveWorkdir && !sameWorktreePath(liveWorkdir, task.workdir)) {
+      if (liveSession && (materializedIntegrationTree || (activeTask.workdir && liveWorkdir && !sameWorktreePath(liveWorkdir, activeTask.workdir)))) {
         await this.closeSession(taskId, runIdentity(claim), true)
         liveSession = undefined
       }
@@ -2671,14 +2770,14 @@ export class TaskRunner {
           state.generation = gen
           this.runRoundCounters.set(taskId, 0)
           this.activeMeetingTurns.set(taskId, opts?.meetingTurn === true)
-          const resumeSystemPrompt = this.buildNativeSystemPrompt(task, backend)
+          const resumeSystemPrompt = this.buildNativeSystemPrompt(activeTask, backend)
           const resumeMcpEndpoint = hostCtx.transport === 'mcp'
             ? await this.prepareMcpEndpoint(taskId, claim, backend, 'new')
             : undefined
           const resumeSession = await this.executor.start(
             () => backend.start({
               prompt: turnContent,
-              workdir: task.workdir,
+              workdir: activeTask.workdir,
               mode: this.opts().mode,
               model: task.council?.model ?? me?.model,
               thinking: resolvedFollowUpThinking,
@@ -2715,7 +2814,7 @@ export class TaskRunner {
             throw new Error('会话绑定失败：执行归属已变化')
           }
           // 会话安装唯一入口（六步序列；I1.1：持久绑定成功后才允许进内存表）
-          this.kernel.installSession({ taskId, session: resumeSession, router, generation: gen, workdir: task.workdir })
+          this.kernel.installSession({ taskId, session: resumeSession, router, generation: gen, workdir: activeTask.workdir })
           state.session = resumeSession
         },
         runTurn: async (ctx) => {
@@ -2901,6 +3000,7 @@ export class TaskRunner {
     this.activeMeetingTurns.clear()
     this.taskWorkspaceKeys.clear()
     this.taskWorkspaceRules.clear()
+    this.taskLargeRepoHints.clear()
     await this.mcpServer.close()
     await this.executor.shutdown()
   }
