@@ -5,6 +5,7 @@
 export * from './delegation'
 export * from './host'
 export * from './handoff'
+export * from './fork'
 export * from './meeting'
 export * from './goal'
 export * from './forge'

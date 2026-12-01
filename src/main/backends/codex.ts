@@ -29,7 +29,8 @@ export function createCodexBackend(): AgentBackend {
     /** 本会话当前进程句柄落点：stop/close 只杀自己会话的进程，多任务并发不再串杀/漏杀 */
     onSpawn?: (runner: Pick<CliJsonlRunner, 'kill'>) => void,
     systemPrompt?: string,
-    mcpEndpoint?: BackendMcpEndpoint
+    mcpEndpoint?: BackendMcpEndpoint,
+    forkFromSessionId?: string
   ): Promise<{ sessionId: string } & BackendTurnResult> => {
     const emit = (e: Omit<TaskEvent, 'seq' | 'ts'>) => events.onEvent({ ...e, ts: Date.now() })
     const resolved = resolveCli('codex')
@@ -51,7 +52,9 @@ export function createCodexBackend(): AgentBackend {
     const configArgs = [...modelArgs, ...effortArgs, ...systemArgs, ...mcpArgs]
     const args = resumeSessionId
       ? ['exec', 'resume', resumeSessionId, ...configArgs, ...common, '-']
-      : ['exec', ...configArgs, ...common, '-']
+      : forkFromSessionId
+        ? ['exec', 'fork', forkFromSessionId, ...configArgs, ...common, '-']
+        : ['exec', ...configArgs, ...common, '-']
     let sessionId = resumeSessionId ?? ''
     let finalText = ''
     // Codex can emit multiple agent_message items in one turn. Keep all of
@@ -65,6 +68,14 @@ export function createCodexBackend(): AgentBackend {
     const finish = (ok: boolean, response: string, error?: string) => {
       if (settled) return
       settled = true
+      if (!resumeSessionId && forkFromSessionId && ok && (!sessionId || sessionId === forkFromSessionId)) {
+        sessionId = ''
+        const forkErr = 'codex exec fork 未返回新会话 ID'
+        const delegationText = messageTexts.join('\n')
+        events.onTurnEnd({ response, ok: false, error: forkErr, delegationText })
+        settle({ sessionId: '', response, ok: false, error: forkErr, delegationText })
+        return
+      }
       // final 只在回合终态发一次：每条 agent_message 一个会把回合在 UI 里拆成多个假回合
       if (response) emit({ kind: 'final', text: response })
       const delegationText = messageTexts.join('\n')
@@ -153,17 +164,19 @@ export function createCodexBackend(): AgentBackend {
     delegationTransport: 'mcp',
     // resumeSessionId 走 `codex exec resume <id>`：每回合独立进程恢复 provider 会话
     supportsResume: true,
+    // forkFromSessionId 走 `codex exec fork <id>`：生成全新 thread_id，不改变源会话
+    supportsFork: true,
     async probe() {
       const p = await probeCli('codex')
       return p.ok ? { ok: true, detail: `codex ${p.version}` } : { ok: false, detail: p.error ?? '未安装' }
     },
-    async start({ prompt, workdir, events: rawEvents, resumeSessionId, model, thinking, systemPrompt, mcpEndpoint, turn }) {
+    async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, thinking, systemPrompt, mcpEndpoint, turn }) {
       const dir = workdir || process.cwd()
       let own: Pick<CliJsonlRunner, 'kill'> | null = null
       // 一次性 CLI：每个回合一个进程。回合身份随进程绑定，被杀旧进程的迟到回调带旧身份。
-      const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, turnThinking?: ThinkingLevel) =>
-        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, turnThinking ?? thinking, (r) => { own = r }, systemPrompt, mcpEndpoint)
-      const r = await runTurn(prompt, resumeSessionId, turn)
+      const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, turnThinking?: ThinkingLevel, forkId?: string) =>
+        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, turnThinking ?? thinking, (r) => { own = r }, systemPrompt, mcpEndpoint, forkId)
+      const r = await runTurn(prompt, resumeSessionId, turn, undefined, !resumeSessionId ? forkFromSessionId : undefined)
       if (!r.ok && r.error) throw new Error(r.error)
       const sid = r.sessionId
       return {

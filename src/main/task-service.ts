@@ -1,4 +1,4 @@
-import type { Task, RunTrigger, WorktreeInfo, ThinkingLevel, ThinkingSource } from '../shared/types'
+import type { Task, RunTrigger, WorktreeInfo, ThinkingLevel, ThinkingSource, TaskForkMode } from '../shared/types'
 import type { TaskCouncilMeta } from '../shared/inner-council'
 import { sameExecutionOwner, type TaskStore } from './store'
 import type { IssueStore } from './issue-store'
@@ -28,6 +28,10 @@ export interface TaskCreateInput {
   suppressIssue?: boolean
   issueId?: string
   continuesFrom?: string
+  forkedFromTaskId?: string
+  forkedFromIssueId?: string
+  forkFromSessionId?: string
+  forkMode?: TaskForkMode
   goalId?: string
   phaseIndex?: number
   parentTaskId?: string
@@ -217,6 +221,10 @@ export class TaskService {
         ...(input.suppressIssue ? { suppressIssue: true } : {}),
         ...(input.issueId?.trim() ? { issueId: input.issueId.trim() } : {}),
         ...(input.continuesFrom ? { continuesFrom: input.continuesFrom } : {}),
+        ...(input.forkedFromTaskId ? { forkedFromTaskId: input.forkedFromTaskId } : {}),
+        ...(input.forkedFromIssueId ? { forkedFromIssueId: input.forkedFromIssueId } : {}),
+        ...(input.forkFromSessionId ? { forkFromSessionId: input.forkFromSessionId } : {}),
+        ...(input.forkMode ? { forkMode: input.forkMode } : {}),
         ...(input.goalId ? { goalId: input.goalId } : {}),
         ...(input.phaseIndex !== undefined ? { phaseIndex: input.phaseIndex } : {}),
         ...(input.parentTaskId ? { parentTaskId: input.parentTaskId } : {}),

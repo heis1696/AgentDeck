@@ -105,6 +105,8 @@ export interface AgentBackend {
    * opencode-server=会话 id 复用；dsh=false（ACP 固定 session/new，headless 无续聊）。
    */
   supportsResume: boolean
+  /** 声明本后端支持无损原会话的原生分叉（start 接收 forkFromSessionId，产出全新 sessionId）。 */
+  supportsFork?: boolean
   /** 探测本机是否可用（找二进制/配置） */
   probe: () => Promise<{ ok: boolean; detail: string }>
   /**
@@ -129,6 +131,8 @@ export interface AgentBackend {
     /** 宿主任务标识：供 CLI overlay 等需要跨回合/跨恢复保持确定性目录路径的后端生成稳定前缀 */
     taskId?: string
     resumeSessionId?: string
+    /** 从既有会话分叉创建独立新会话（仅新建任务首回合且无自身 sessionId 时传入，与 resumeSessionId 互斥） */
+    forkFromSessionId?: string
     /** 首回合身份：适配器必须把它回传给该回合产生的每个回调 */
     turn?: BackendTurnStamp
     events: BackendSessionEvents

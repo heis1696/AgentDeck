@@ -1,7 +1,9 @@
 import { ipcMain } from 'electron'
 import { isSystemAgent } from '../../shared/triage'
+import type { IssueForkResult } from '../../shared/contracts'
 import type { Task } from '../../shared/types'
-import { parseContent, parseId, parseIssueCreate, parseIssuePatch } from '../ipc-validation'
+import { deriveForkTitle, resolveForkMode } from '../fork'
+import { parseContent, parseId, parseIssueCreate, parseIssueFork, parseIssuePatch } from '../ipc-validation'
 import type { IpcContext } from './context'
 
 export function registerIssueIpc(ctx: IpcContext) {
@@ -31,6 +33,60 @@ export function registerIssueIpc(ctx: IpcContext) {
     const issue = ctx.issueStore.update(issueId, parsed)
     if (issue) sendUpdate(issue.taskId, issue.id, issue, ctx.issueStore.runForTask(issue.taskId) ?? null)
     return issue
+  })
+  ipcMain.handle('issues:fork', (_e, input: unknown): IssueForkResult => {
+    const parsed = parseIssueFork(input)
+    const sourceTask = ctx.store.get(parsed.sourceTaskId)
+    if (!sourceTask) return { ok: false, error: '原任务不存在或已被清理' }
+    if (sourceTask.status === 'running') return { ok: false, error: '原任务仍在运行中，请等待本回合结束或先停止后再 Fork' }
+    if (sourceTask.officeAgentId || sourceTask.council || sourceTask.meetingId) {
+      return { ok: false, error: '内部会话（办公室 / 会议 / 脑内会议）不支持直接 Fork 为独立 Issue' }
+    }
+    const sourceIssue = sourceTask.issueId
+      ? ctx.issueStore.get(sourceTask.issueId) ?? ctx.issueStore.list().find((item) => item.taskId === sourceTask.id)
+      : ctx.issueStore.list().find((item) => item.taskId === sourceTask.id)
+    const chosenAgent = parsed.agentId
+      ? ctx.agents.find((item) => item.id === parsed.agentId && !isSystemAgent(item))
+      : sourceTask.agentId
+        ? ctx.agents.find((item) => item.id === sourceTask.agentId && !isSystemAgent(item))
+        : undefined
+    const targetBackend = parsed.backend ?? chosenAgent?.backend ?? sourceTask.backend
+    const forkMode = resolveForkMode(sourceTask, targetBackend, ctx.backends.get(targetBackend))
+    let updatedSourceIssue: ReturnType<typeof ctx.issueStore.update> | undefined
+    if (parsed.pinSource && sourceIssue) {
+      updatedSourceIssue = ctx.issueStore.update(sourceIssue.id, {
+        pinned: true,
+        ...(parsed.pinNote !== undefined ? { pinNote: parsed.pinNote } : {})
+      })
+      if (updatedSourceIssue) {
+        sendUpdate(updatedSourceIssue.taskId, updatedSourceIssue.id, updatedSourceIssue, ctx.issueStore.runForTask(updatedSourceIssue.taskId) ?? null)
+      }
+    }
+    const created = ctx.createTask({
+      title: parsed.title || deriveForkTitle(parsed.prompt, sourceIssue?.title ?? sourceTask.title),
+      prompt: parsed.prompt,
+      workdir: sourceTask.workdir,
+      backend: targetBackend,
+      ...(chosenAgent ? { agentId: chosenAgent.id } : {}),
+      ...(parsed.thinking ? { thinking: parsed.thinking } : {}),
+      ...(parsed.thinkingSource ? { thinkingSource: parsed.thinkingSource } : {}),
+      ...(parsed.thinkingReason ? { thinkingReason: parsed.thinkingReason } : {}),
+      ...(parsed.skipTriage ? { skipTriage: true } : {}),
+      forkedFromTaskId: sourceTask.id,
+      ...(sourceIssue ? { forkedFromIssueId: sourceIssue.id } : {}),
+      ...(forkMode === 'native' && sourceTask.sessionId ? { forkFromSessionId: sourceTask.sessionId } : {}),
+      forkMode,
+      startNow: parsed.startNow
+    }, 'assignment')
+    ctx.publishIssueUpdate(created)
+    if (parsed.startNow !== false) ctx.runner.enqueue(created)
+    return {
+      ok: true,
+      issue: ctx.issueStore.issueForTask(created),
+      taskId: created.id,
+      forkMode,
+      ...(updatedSourceIssue !== undefined ? { sourceIssue: updatedSourceIssue } : {})
+    }
   })
   ipcMain.handle('issues:add-comment', (_e, id: unknown, content: unknown) => {
     const issue = ctx.issueStore.get(parseId(id, 'issueId'))

@@ -1,4 +1,4 @@
-import type { AcceptanceCriterion, AgentThinking, Automation, AppSettings, AnalyticsSummary, Comment, Goal, GoalApprovalSnapshot, GoalCheckpoint, GoalEvolutionPatch, GoalSpecDecision, GoalSpecSnapshot, GoalRun, Issue, IssuePriority, IssueStatus, Run, RunTrigger, RuntimeSnapshot, Task, TaskEvent, ThinkingLevel, ThinkingSource } from './types'
+import type { AcceptanceCriterion, AgentThinking, Automation, AppSettings, AnalyticsSummary, Comment, Goal, GoalApprovalSnapshot, GoalCheckpoint, GoalEvolutionPatch, GoalSpecDecision, GoalSpecSnapshot, GoalRun, Issue, IssuePriority, IssueStatus, Run, RunTrigger, RuntimeSnapshot, Task, TaskEvent, TaskForkMode, ThinkingLevel, ThinkingSource } from './types'
 import type { SkillDetail, SkillMeta, SkillTarget, SyncState } from './skills'
 import type { AgentDraft, DraftResult, ExportResult, ImproveResult, ImportResult, EvaluateResult } from './forge'
 import type { TriageAssessInput, TriageAssessResult } from './triage'
@@ -180,11 +180,39 @@ export interface IssueCreateInput {
   idempotencyKey?: string
 }
 
+export type { TaskForkMode }
+
 export interface IssueUpdatePatch {
   priority?: IssuePriority
   labels?: string[]
   dueDate?: number
   status?: IssueStatus
+  pinned?: boolean
+  pinNote?: string
+}
+
+export interface IssueForkInput {
+  sourceTaskId: string
+  prompt: string
+  title?: string
+  agentId?: string
+  backend?: string
+  thinking?: ThinkingLevel
+  thinkingSource?: ThinkingSource
+  thinkingReason?: string
+  skipTriage?: boolean
+  startNow?: boolean
+  pinSource?: boolean
+  pinNote?: string
+}
+
+export interface IssueForkResult {
+  ok: boolean
+  error?: string
+  issue?: Issue
+  taskId?: string
+  forkMode?: TaskForkMode
+  sourceIssue?: Issue | null
 }
 
 export interface GoalCreateInput {
@@ -387,6 +415,7 @@ export interface AgentDeckApi {
     runs: (id: string) => Promise<Run[]>
     comments: (id: string) => Promise<Comment[]>
     update: (id: string, patch: IssueUpdatePatch) => Promise<Issue | null>
+    fork?: (input: IssueForkInput) => Promise<IssueForkResult>
     addComment: (id: string, content: string) => Promise<Comment | null>
     onUpdated: (cb: (payload: { taskId: string; issueId: string; issue: Issue | null; run: Run | null }) => void) => () => void
   }

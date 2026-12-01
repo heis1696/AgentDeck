@@ -1,5 +1,5 @@
 import { AGENT_THINKING_VALUES, BACKEND_IDS, THINKING_LEVELS, THINKING_SOURCES, type AgentThinking, type AppSettings, type Automation, type GoalAcceptancePatch, type GoalEvolutionPatch, type GoalPatchProvenance, type IssuePriority, type IssueStatus, type RunTrigger, type TaskStatus, type ThinkingLevel, type ThinkingSource } from '../shared/types'
-import type { GoalCheckpointInput, GoalCreateInput, GoalEvolveInput, IssueCreateInput, IssueUpdatePatch, TaskCreateInput } from '../shared/contracts'
+import type { GoalCheckpointInput, GoalCreateInput, GoalEvolveInput, IssueCreateInput, IssueForkInput, IssueUpdatePatch, TaskCreateInput } from '../shared/contracts'
 import type { Agent } from './agents'
 import type { ApiPreset } from './presets'
 
@@ -200,16 +200,52 @@ export function parseIssueCreate(value: unknown): IssueCreateInput {
 
 export function parseIssuePatch(value: unknown): IssueUpdatePatch {
   const input = record(value, 'Issue 更新')
-  assertKeys(input, ['priority', 'status', 'labels', 'dueDate'], 'Issue 更新')
+  assertKeys(input, ['priority', 'status', 'labels', 'dueDate', 'pinned', 'pinNote'], 'Issue 更新')
   if (input.priority !== undefined && (typeof input.priority !== 'string' || !issuePriorities.has(input.priority as IssuePriority))) throw new Error('priority 无效')
   if (input.status !== undefined && (typeof input.status !== 'string' || !issueStatuses.has(input.status as IssueStatus))) throw new Error('status 无效')
   if (input.labels !== undefined && (!Array.isArray(input.labels) || input.labels.some((label) => typeof label !== 'string'))) throw new Error('labels 必须是字符串数组')
   if (input.dueDate !== undefined && (typeof input.dueDate !== 'number' || !Number.isFinite(input.dueDate))) throw new Error('dueDate 必须是数字')
+  if (input.pinned !== undefined && typeof input.pinned !== 'boolean') throw new Error('pinned 必须是布尔值')
+  if (input.pinNote !== undefined && typeof input.pinNote !== 'string') throw new Error('pinNote 必须是字符串')
   return {
     priority: input.priority as IssuePriority | undefined,
     status: input.status as IssueStatus | undefined,
     labels: input.labels as string[] | undefined,
-    dueDate: input.dueDate as number | undefined
+    dueDate: input.dueDate as number | undefined,
+    pinned: input.pinned as boolean | undefined,
+    ...(input.pinNote !== undefined ? { pinNote: input.pinNote.trim().slice(0, 120) } : {})
+  }
+}
+
+export function parseIssueFork(value: unknown): IssueForkInput {
+  const input = record(value, 'Fork 参数')
+  assertKeys(input, ['sourceTaskId', 'prompt', 'title', 'agentId', 'backend', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'startNow', 'pinSource', 'pinNote'], 'Fork 参数')
+  const sourceTaskId = stringValue(input.sourceTaskId, 'sourceTaskId')!
+  const prompt = stringValue(input.prompt, 'prompt')!
+  const title = optionalString(input.title, 'title')?.slice(0, 120)
+  const agentId = optionalString(input.agentId, 'agentId')
+  const backend = optionalString(input.backend, 'backend')
+  if (backend !== undefined && !backendIds.has(backend)) throw new Error(`不支持的后端：${backend}`)
+  if (input.startNow !== undefined && typeof input.startNow !== 'boolean') throw new Error('startNow 必须是布尔值')
+  if (input.skipTriage !== undefined && typeof input.skipTriage !== 'boolean') throw new Error('skipTriage 必须是布尔值')
+  if (input.pinSource !== undefined && typeof input.pinSource !== 'boolean') throw new Error('pinSource 必须是布尔值')
+  if (input.pinNote !== undefined && typeof input.pinNote !== 'string') throw new Error('pinNote 必须是字符串')
+  const thinking = optionalThinking(input.thinking, 'thinking')
+  const thinkingSource = optionalThinkingSource(input.thinkingSource, 'thinkingSource')
+  const thinkingReason = optionalString(input.thinkingReason, 'thinkingReason')?.slice(0, 120)
+  return {
+    sourceTaskId,
+    prompt,
+    ...(title ? { title } : {}),
+    ...(agentId ? { agentId } : {}),
+    ...(backend ? { backend } : {}),
+    ...(thinking ? { thinking } : {}),
+    ...(thinkingSource ? { thinkingSource } : {}),
+    ...(thinkingReason ? { thinkingReason } : {}),
+    ...(input.skipTriage === true ? { skipTriage: true } : {}),
+    ...(input.startNow !== undefined ? { startNow: input.startNow } : {}),
+    ...(input.pinSource !== undefined ? { pinSource: input.pinSource } : {}),
+    ...(input.pinNote !== undefined ? { pinNote: input.pinNote.trim().slice(0, 120) } : {})
   }
 }
 

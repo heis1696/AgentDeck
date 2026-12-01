@@ -149,6 +149,8 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
     // resumeSessionId 走 session/resume（startDshAcpSession 同名参数表之外唯一的服务器端
     // 恢复入口）：对全新 app-server 连接请求恢复既有会话，跨进程生效
     supportsResume: true,
+    // forkFromSessionId 走 session/resume → session/fork → session/close → session/resume(mcpServers)
+    supportsFork: true,
     async probe() {
       const { zcodePath, nodePath } = getPaths()
       const bundle = findBundle(zcodePath || undefined)
@@ -164,7 +166,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
       if (!cfg.ok) return { ok: false, detail: `${cfg.detail} · ${nodeNote}` }
       return { ok: node.source !== 'fallback-electron', detail: `${bundle} · ${provider.detail} · ${cfg.detail} · ${nodeNote}` }
     },
-    async start({ prompt, workdir, mode, model, thinking, connection, mcpEndpoint, events: rawEvents, resumeSessionId, turn }) {
+    async start({ prompt, workdir, mode, model, thinking, connection, mcpEndpoint, events: rawEvents, resumeSessionId, forkFromSessionId, turn }) {
       const { nodePath, zcodePath } = getPaths()
       const bundle = findBundle(zcodePath || undefined)
       if (!bundle) throw new Error('找不到 zcode.cjs')
@@ -491,48 +493,75 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
             alwaysLoad: true
           }]
         : undefined
-      let sessionId: string
-      if (resumeSessionId) {
-        const resumed = await conn.request<JsonObject>('session/resume', {
-          sessionId: resumeSessionId,
-          workspace: { workspaceKey: cwd, workspacePath: cwd },
-          ...(mcpServers ? { mcpServers } : {})
-        })
-        sessionId = String(zcodeRecord(resumed.session).sessionId ?? resumeSessionId)
-      } else {
-        const created = await conn.request<JsonObject>('session/create', {
-          workspace: { workspaceKey: cwd, workspacePath: cwd },
-          mode: mode || 'yolo',
-          ...(mcpServers ? { mcpServers } : {})
-        })
-        sessionId = String(zcodeRecord(created.session).sessionId ?? '')
-      }
-      // 新协议：模型一律经 session/setModel 设置（create 的 model 参数执行期带不住
-      // options，reasoning 模型会报 "Reasoning level is required"；setModel 是
-      // 官方 schema 里唯一带 options 的入口）。resume 无条件设置（钉选或目录默认）：
-      // 旧协议会话的历史模型（内联注册表时代的 zai/*）在新注册表里不可解析，resume
-      // 后会话无可用模型，回合在 model_creation 阶段报 CONFIGURATION_ERROR
-      // "Select a model before continuing"——等价于旧 runtimeModel 每次 resume 重传。
-      // create 不带模型时服务端自选默认（实测可用），仅钉选时设置
-      const selection = resumeSessionId ? (modelSelection ?? buildModelSelection(undefined, undefined, undefined, bundle)) : modelSelection
+      let sessionId = ''
+      let selection: ZcodeModelSelection | null = null
       let appliedThinking: ThinkingLevel | undefined = thinking
-      if (selection) {
-        const level = await setModelWithLevelFallback(conn, sessionId, selection, thinking)
-        emit({ kind: 'status', text: `模型已设置: ${selection.providerId}/${selection.modelId}` })
-        const adjustment = modelLevelAdjustment(selection, thinking, level)
-        if (adjustment) emit({ kind: 'status', text: adjustment })
+      try {
+        if (resumeSessionId) {
+          const resumed = await conn.request<JsonObject>('session/resume', {
+            sessionId: resumeSessionId,
+            workspace: { workspaceKey: cwd, workspacePath: cwd },
+            ...(mcpServers ? { mcpServers } : {})
+          })
+          sessionId = String(zcodeRecord(resumed.session).sessionId ?? resumeSessionId)
+        } else if (forkFromSessionId) {
+          await conn.request<JsonObject>('session/resume', {
+            sessionId: forkFromSessionId,
+            workspace: { workspaceKey: cwd, workspacePath: cwd }
+          })
+          const forked = await conn.request<JsonObject>('session/fork', {
+            sessionId: forkFromSessionId
+          })
+          const forkedId = asString(forked.forkedSessionId)
+          if (!forkedId || forkedId === forkFromSessionId) {
+            throw new Error('zcode session/fork 未返回新会话 ID')
+          }
+          // zcode.cjs 内部 fork 运行时不继承调用方 mcpServers：先关闭内存句柄，再以本单独立 mcpServers 重新 resume 挂载
+          try { await conn.request('session/close', { sessionId: forkFromSessionId }) } catch {}
+          try { await conn.request('session/close', { sessionId: forkedId }) } catch {}
+          const mounted = await conn.request<JsonObject>('session/resume', {
+            sessionId: forkedId,
+            workspace: { workspaceKey: cwd, workspacePath: cwd },
+            ...(mcpServers ? { mcpServers } : {})
+          })
+          sessionId = String(zcodeRecord(mounted.session).sessionId ?? forkedId)
+        } else {
+          const created = await conn.request<JsonObject>('session/create', {
+            workspace: { workspaceKey: cwd, workspacePath: cwd },
+            mode: mode || 'yolo',
+            ...(mcpServers ? { mcpServers } : {})
+          })
+          sessionId = String(zcodeRecord(created.session).sessionId ?? '')
+        }
+        // 新协议：模型一律经 session/setModel 设置（create 的 model 参数执行期带不住
+        // options，reasoning 模型会报 "Reasoning level is required"；setModel 是
+        // 官方 schema 里唯一带 options 的入口）。resume 无条件设置（钉选或目录默认）：
+        // 旧协议会话的历史模型（内联注册表时代的 zai/*）在新注册表里不可解析，resume
+        // 后会话无可用模型，回合在 model_creation 阶段报 CONFIGURATION_ERROR
+        // "Select a model before continuing"——等价于旧 runtimeModel 每次 resume 重传。
+        // create 不带模型时服务端自选默认（实测可用），仅钉选时设置
+        selection = (resumeSessionId || forkFromSessionId) ? (modelSelection ?? buildModelSelection(undefined, undefined, undefined, bundle)) : modelSelection
+        if (selection) {
+          const level = await setModelWithLevelFallback(conn, sessionId, selection, thinking)
+          emit({ kind: 'status', text: `模型已设置: ${selection.providerId}/${selection.modelId}` })
+          const adjustment = modelLevelAdjustment(selection, thinking, level)
+          if (adjustment) emit({ kind: 'status', text: adjustment })
+        }
+        if (!sessionId) throw new Error('会话创建/resume 未返回 sessionId')
+        sessionIdHolder.value = sessionId
+        channel()?.onSessionId?.(sessionId)
+        await conn.request('session/subscribe', { sessionId, deliveryKind: 'desktop-continuous' })
+        currentText = ''
+        lastSegment = ''
+        lastTurnEnd = null
+        lastTurnError = ''
+        textOverflowed = false
+        turnActive = true
+        await conn.request('session/send', { sessionId, content: prompt })
+      } catch (error) {
+        await conn.kill().catch(() => {})
+        throw error
       }
-      if (!sessionId) throw new Error('会话创建/resume 未返回 sessionId')
-      sessionIdHolder.value = sessionId
-      channel()?.onSessionId?.(sessionId)
-      await conn.request('session/subscribe', { sessionId, deliveryKind: 'desktop-continuous' })
-      currentText = ''
-      lastSegment = ''
-      lastTurnEnd = null
-      lastTurnError = ''
-      textOverflowed = false
-      turnActive = true
-      await conn.request('session/send', { sessionId, content: prompt })
 
       const session: BackendSession = {
         sessionId,

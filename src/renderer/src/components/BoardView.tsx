@@ -13,14 +13,16 @@ import { ui } from '../ui/interaction-center'
 import { useInteractionLayer } from '../hooks/useInteractionLayer'
 import { IssueIdChip } from '../ui/IssueIdChip'
 import { EmptyState } from '../ui/EmptyState'
-import { Ban, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, CircleDot, Clock3, Eye, ListTodo, LoaderCircle, RefreshCw, Search, X } from 'lucide-react'
+import { ForkIssueModal } from './ForkIssueModal'
+import { Ban, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, CircleDot, Clock3, Eye, GitFork, ListTodo, LoaderCircle, Pin, PinOff, RefreshCw, Search, X } from 'lucide-react'
 import { currentGitChanges } from '../../../shared/git-snapshot'
 
 type Scope = 'all' | 'mine' | 'agents'
-type CardKind = 'normal' | 'delegate' | 'handoff' | 'goal' | 'meeting'
+type CardKind = 'normal' | 'delegate' | 'handoff' | 'fork' | 'goal' | 'meeting'
 export type BoardNode = { task: Task; issue?: Issue; children: BoardNode[] }
 const PRIORITY_LABELS: Record<Issue['priority'], string> = { urgent: '紧急', high: '高', medium: '中', low: '低', none: '无' }
-const KIND_LABELS: Record<CardKind, string> = { normal: '普通', delegate: '委派', handoff: '接力', goal: '目标', meeting: '会议' }
+const KIND_LABELS: Record<CardKind, string> = { normal: '普通', delegate: '委派', handoff: '接力', fork: 'Fork', goal: '目标', meeting: '会议' }
+const SIDE_COLUMNS = new Set<IssueStatus>(['backlog', 'blocked', 'cancelled'])
 const DAY = 86_400_000
 const EXPIRING_TITLE = '超过 30 天且全部执行终结的 Issue 会被自动清理；未完成工作始终保留'
 /** 选中日期没有任何卡片时，列空态的统一提示 */
@@ -101,6 +103,7 @@ export function boardCardKind(task: Task, issue: Issue | undefined, goalIssues: 
   if (issue && meetingIssues.has(issue.id)) return 'meeting'
   if (task.goalId || (issue && goalIssues.has(issue.id))) return 'goal'
   if (task.trigger === 'handoff') return 'handoff'
+  if (task.forkedFromTaskId || issue?.forkedFromIssueId) return 'fork'
   if (task.parentTaskId || issue?.createdBy === 'agent') return 'delegate'
   return 'normal'
 }
@@ -181,6 +184,7 @@ export function BoardView({ tasks, onOpen }: { tasks: Task[]; onOpen: (id: strin
   const [dropTarget, setDropTarget] = useState<IssueStatus | null>(null)
   const [draggingTask, setDraggingTask] = useState<string | null>(null)
   const [starting, setStarting] = useState<string | null>(null)
+  const [forkTarget, setForkTarget] = useState<{ task: Task; issue?: Issue } | null>(null)
   const menuRef = useRef<HTMLDivElement>(null)
   const issuesRequestRef = useRef(0)
   // Issue 数据面收敛到 useDeltaCatalog（与 useIssues / useMeetings 共用同一编排）：
@@ -263,6 +267,27 @@ export function BoardView({ tasks, onOpen }: { tasks: Task[]; onOpen: (id: strin
     return own || node.children.some(matches)
   }
   const visibleCount = useMemo(() => [...dayRoots, ...dayOrphans].filter(matches).length, [dayRoots, dayOrphans, query, scope, status])
+  /** 置顶 / 挂起的 Issue 跨日期常驻看板顶部（不受 selectedDay 单日过滤影响） */
+  const pinnedNodes = useMemo(
+    () => [...tree.roots, ...tree.orphans]
+      .filter((node) => node.issue?.pinned === true && matches(node))
+      .sort((a, b) => (b.issue?.pinnedAt ?? updatedAt(b)) - (a.issue?.pinnedAt ?? updatedAt(a))),
+    [tree, query, scope, status]
+  )
+  const togglePin = async (issue: Issue) => {
+    setMenu(null)
+    const nextPinned = !issue.pinned
+    try {
+      const result = await bridge.issues.update(issue.id, { pinned: nextPinned })
+      if (!result) ui.toast.error('更新置顶状态失败')
+      else {
+        upsertIssue(result)
+        ui.toast.success(nextPinned ? `已置顶「${result.identifier}」到看板顶部` : `已取消「${result.identifier}」的置顶`)
+      }
+    } catch (cause) {
+      ui.toast.error(cause instanceof Error ? cause.message : '更新置顶状态失败')
+    }
+  }
   const move = async (taskId: string, next: IssueStatus) => {
     setMenu(null)
     const issue = byTask.get(taskId)
@@ -339,16 +364,18 @@ export function BoardView({ tasks, onOpen }: { tasks: Task[]; onOpen: (id: strin
     const navigationOnly = task.id.startsWith('meeting:')
     const meeting = navigationOnly ? meetings.find((item) => meetingRootId(item.id) === task.id) : undefined
     const parked = !navigationOnly && isParkedQueued(task)
+    const isPinned = !!issue?.pinned
     const kind = boardCardKind(task, issue, goalIssues, meetingIssues)
     const workers = descendants(node)
     const done = workers.filter((child) => child.task.status === 'done').length
     const open = filtering || expanded.has(task.id)
-    return <article key={task.id} className={`board-card issue-card kind-${kind} status-${task.status}${parked ? ' is-parked' : ''}${draggingTask === task.id ? ' is-dragging' : ''}`} data-card-kind={kind} data-task-id={task.id}
+    return <article key={task.id} className={`board-card issue-card kind-${kind} status-${task.status}${parked ? ' is-parked' : ''}${isPinned ? ' is-pinned' : ''}${draggingTask === task.id ? ' is-dragging' : ''}`} data-card-kind={kind} data-task-id={task.id}
       onClick={(event) => { if (!(event.target as HTMLElement).closest('button, a, input, select')) onOpen(task.id) }}
-      onContextMenu={(event) => { if (!issue || navigationOnly) return; event.preventDefault(); event.stopPropagation(); setMenu({ id: task.id, x: Math.min(event.clientX, window.innerWidth - 190), y: Math.min(event.clientY, window.innerHeight - 310) }) }}
+      onContextMenu={(event) => { if (!issue || navigationOnly) return; event.preventDefault(); event.stopPropagation(); setMenu({ id: task.id, x: Math.min(event.clientX, window.innerWidth - 196), y: Math.min(event.clientY, window.innerHeight - 360) }) }}
       draggable={!!issue && !navigationOnly} onDragStart={(event) => { if (navigationOnly) { event.preventDefault(); return }; setDraggingTask(task.id); event.dataTransfer.setData('text/task-id', task.id); event.dataTransfer.effectAllowed = 'move' }} onDragEnd={() => { setDraggingTask(null); setDropTarget(null) }}>
-      <div className="board-card-head"><span className="issue-identifier">{issue?.identifier ?? task.id}</span>{issue && <IssueIdChip id={issue.id} />}{issue && issue.priority !== 'none' && <span className={`badge board-priority priority-${issue.priority}`}>{PRIORITY_LABELS[issue.priority]}</span>}</div>
+      <div className="board-card-head"><span className="issue-identifier">{issue?.identifier ?? task.id}</span>{issue && <IssueIdChip id={issue.id} />}{isPinned && <span className="badge board-pin-badge" title={issue?.pinNote || '已置顶 / 挂起'}><Pin size={10} aria-hidden="true" /> 置顶</span>}{issue && issue.priority !== 'none' && <span className={`badge board-priority priority-${issue.priority}`}>{PRIORITY_LABELS[issue.priority]}</span>}</div>
       <button className="board-card-open" onClick={() => onOpen(task.id)} title={task.prompt.slice(0, 120)}><span className="board-card-title">{issue?.title ?? task.title}</span></button>
+      {isPinned && issue?.pinNote && <p className="board-card-pin-note" title={issue.pinNote}><Pin size={11} aria-hidden="true" /><span>{issue.pinNote}</span></p>}
       <div className="board-card-tags"><span className="board-kind-badge">{KIND_LABELS[kind]}</span>{meeting && <span className="badge badge-meta" title={meetingPresentation(meeting).detail}>{meetingPresentation(meeting).label}</span>}{parked && <span className="badge badge-parked">{PARKED_QUEUED_LABEL}</span>}{!meeting && task.status === 'running' && <span className="board-running-label">运行中</span>}{issue?.labels.filter((label) => label !== '委派').slice(0, 2).map((label) => <span className="badge badge-meta" key={label}>{label}</span>)}</div>
       <div className="board-card-meta"><span className="badge board-backend">{task.backend}</span><span className="board-elapsed" title="执行耗时">{elapsed(task, now)}</span><time className="board-updated" dateTime={new Date(updatedAt(node)).toISOString()} title={new Date(updatedAt(node)).toLocaleString()}>{relativeBoardTime(updatedAt(node), now)}</time></div>
       {parked && <button className="btn board-card-start" disabled={starting === task.id} onClick={() => void startTask(task.id)}>▶ 启动</button>}
@@ -359,8 +386,13 @@ export function BoardView({ tasks, onOpen }: { tasks: Task[]; onOpen: (id: strin
       </section>}
     </article>
   }
-  const menuIssue = menu ? byTask.get(menu.id) : undefined
+  const menuNode = menu ? [...tree.roots, ...tree.orphans].find((node) => node.task.id === menu.id) : undefined
+  const menuIssue = menuNode?.issue ?? (menu ? byTask.get(menu.id) : undefined)
+  const menuTask = menuNode?.task ?? (menu ? tasks.find((t) => t.id === menu.id) : undefined)
+  const canForkMenuTask = !!menuTask && menuTask.status !== 'running' && !menuTask.officeAgentId && !menuTask.council && !menuTask.meetingId
   const clearFilters = () => { setQuery(''); setScope('all'); setStatus('all'); setSelectedDay(null) }
+  const compareBoardNodes = (a: BoardNode, b: BoardNode) =>
+    (Number(!!b.issue?.pinned) - Number(!!a.issue?.pinned)) || (updatedAt(b) - updatedAt(a))
   return <div className="board-page">
     <div className="issues-toolbar board-toolbar">
       <div className="board-toolbar-heading"><strong>工作流</strong><span>{loading ? '正在同步…' : `${visibleCount} / ${dayTotal} 个 Issue`}</span></div>
@@ -390,16 +422,83 @@ export function BoardView({ tasks, onOpen }: { tasks: Task[]; onOpen: (id: strin
       <span className="board-day-head-count">{loading ? '正在读取最新状态…' : dayTotal > 0 ? `共 ${dayTotal} 个 Issue` : selectedDay == null ? BOARD_EMPTY_ALL_HINT : BOARD_EMPTY_DAY_HINT}</span>
       {overAgeDay && <span className="board-expiring-badge" title={EXPIRING_TITLE}>将自动清理</span>}
     </div>
+    {pinnedNodes.length > 0 && (
+      <section className="board-pinned-strip" aria-label="置顶与挂起的 Issue">
+        <div className="board-pinned-head">
+          <Pin size={13} aria-hidden="true" />
+          <strong>置顶 / 挂起</strong>
+          <span className="board-pinned-count">{pinnedNodes.length}</span>
+          <span className="board-pinned-hint">跨日期常驻顶部并豁免 30 天清理</span>
+        </div>
+        <div className="board-pinned-list" role="list">
+          {pinnedNodes.map((node) => {
+            const { task, issue } = node
+            if (!issue) return null
+            const statusKey = nodeStatus(node)
+            const forkable = task.status !== 'running' && !task.officeAgentId && !task.council && !task.meetingId
+            return (
+              <div key={issue.id} className="board-pin-item" role="listitem">
+                <div className="board-pin-item-main">
+                  <span className={`dot board-col-dot-${statusKey}`} aria-hidden="true" />
+                  <span className="board-pin-id">{issue.identifier}</span>
+                  <span className="badge board-pin-status">{ISSUE_STATUS_LABELS[statusKey]}</span>
+                  <button type="button" className="board-pin-open" onClick={() => onOpen(task.id)} title={issue.title}>
+                    {issue.title}
+                  </button>
+                </div>
+                {issue.pinNote && (
+                  <p className="board-pin-note" title={issue.pinNote}>等：{issue.pinNote}</p>
+                )}
+                <div className="board-pin-actions">
+                  {forkable && (
+                    <button
+                      type="button"
+                      className="board-pin-btn"
+                      onClick={() => setForkTarget({ task, issue })}
+                      title="基于当前上下文 Fork 新 Issue"
+                    >
+                      <GitFork size={11} aria-hidden="true" /> Fork
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="board-pin-btn"
+                    onClick={() => void togglePin(issue)}
+                    title="取消置顶"
+                    aria-label={`取消置顶 ${issue.identifier}`}
+                  >
+                    <PinOff size={11} aria-hidden="true" /> 取消置顶
+                  </button>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      </section>
+    )}
     <div className="board issue-board">{COLUMNS.map((column) => {
-      const items = dayRoots.filter((node) => nodeStatus(node) === column.key && matches(node)).sort((a, b) => updatedAt(b) - updatedAt(a))
-      const orphans = dayOrphans.filter((node) => nodeStatus(node) === column.key && matches(node)).sort((a, b) => updatedAt(b) - updatedAt(a))
+      const items = dayRoots.filter((node) => nodeStatus(node) === column.key && matches(node)).sort(compareBoardNodes)
+      const orphans = dayOrphans.filter((node) => nodeStatus(node) === column.key && matches(node)).sort(compareBoardNodes)
       const illegal = illegalDropFor(column.key)
-      return <section key={column.key} className={`board-col ${dropTarget === column.key && !illegal ? 'is-drag-target' : ''}${illegal ? ' is-illegal-target' : ''}`} aria-label={column.label} onDragEnter={() => setDropTarget(column.key)} onDragOver={(event) => { if (illegal) { event.dataTransfer.dropEffect = 'none'; return } event.preventDefault(); event.dataTransfer.dropEffect = 'move' }} onDragLeave={(event) => { if (event.currentTarget === event.target) setDropTarget(null) }} onDrop={(event) => { event.preventDefault(); const id = event.dataTransfer.getData('text/task-id'); if (id) void move(id, column.key); setDropTarget(null) }}>
+      const isEmptySide = SIDE_COLUMNS.has(column.key) && items.length === 0 && orphans.length === 0 && !draggingTask
+      return <section key={column.key} className={`board-col ${isEmptySide ? 'is-empty-side ' : ''}${dropTarget === column.key && !illegal ? 'is-drag-target' : ''}${illegal ? ' is-illegal-target' : ''}`} aria-label={column.label} onDragEnter={() => setDropTarget(column.key)} onDragOver={(event) => { if (illegal) { event.dataTransfer.dropEffect = 'none'; return } event.preventDefault(); event.dataTransfer.dropEffect = 'move' }} onDragLeave={(event) => { if (event.currentTarget === event.target) setDropTarget(null) }} onDrop={(event) => { event.preventDefault(); const id = event.dataTransfer.getData('text/task-id'); if (id) void move(id, column.key); setDropTarget(null) }}>
         <div className="board-col-head"><span className={`dot board-col-dot board-col-dot-${column.key}`} /><column.icon size={14} aria-hidden="true" /><span className="board-col-title">{column.label}</span><span className="board-col-count">{items.length + orphans.length}</span></div>
         <div className="board-col-body">{loading && !issues.length ? <div className="board-loading-state" aria-live="polite"><LoaderCircle size={17} className="spin" /><span>正在加载</span></div> : <>{items.map(renderCard)}{orphans.length > 0 && <section className="board-orphans"><h3 className="board-orphans-head">（无领队）<span>{orphans.length}</span></h3>{orphans.map(renderCard)}</section>}{!items.length && !orphans.length && <EmptyState compact title={!dayHasCards ? (selectedDay == null ? BOARD_EMPTY_ALL_HINT : BOARD_EMPTY_DAY_HINT) : filtering ? '没有匹配的 Issue' : '空'} />}</>}</div>
         {draggingTask && dropTarget === column.key && <div className="board-drop-hint"><span>放置到</span><strong>{column.label}</strong></div>}
       </section>
     })}</div>
-    {menu && menuIssue && <div className="board-context-menu" ref={menuRef} role="menu" style={{ left: menu.x, top: menu.y }} onClick={(event) => event.stopPropagation()}><button role="menuitem" onClick={() => { setMenu(null); onOpen(menu.id) }}>打开 Issue</button><div className="board-context-separator" />{COLUMNS.filter((column) => column.key !== menuIssue.status && canTransitionIssue(menuIssue.status, column.key)).map((column) => <button key={column.key} role="menuitem" onClick={() => void move(menu.id, column.key)}>移到「{column.label}」</button>)}</div>}
+    {menu && menuIssue && <div className="board-context-menu" ref={menuRef} role="menu" style={{ left: menu.x, top: menu.y }} onClick={(event) => event.stopPropagation()}><button role="menuitem" onClick={() => { setMenu(null); onOpen(menu.id) }}>打开 Issue</button><button role="menuitem" onClick={() => void togglePin(menuIssue)}>{menuIssue.pinned ? '取消置顶 / 取消挂起' : '置顶 / 挂起到看板顶部'}</button>{menuTask && <button role="menuitem" disabled={!canForkMenuTask} onClick={() => { const t = menuTask; const i = menuIssue; setMenu(null); if (canForkMenuTask) setForkTarget({ task: t, issue: i }) }}>Fork 为新 Issue…</button>}<div className="board-context-separator" />{COLUMNS.filter((column) => column.key !== menuIssue.status && canTransitionIssue(menuIssue.status, column.key)).map((column) => <button key={column.key} role="menuitem" onClick={() => void move(menu.id, column.key)}>移到「{column.label}」</button>)}</div>}
+    <ForkIssueModal
+      open={forkTarget !== null}
+      sourceTask={forkTarget?.task ?? null}
+      sourceIssue={forkTarget?.issue ?? null}
+      onClose={() => setForkTarget(null)}
+      onCreated={(res) => {
+        setForkTarget(null)
+        if (res.sourceIssue) upsertIssue(res.sourceIssue)
+        if (res.issue) upsertIssue(res.issue)
+        if (res.taskId) onOpen(res.taskId)
+      }}
+    />
   </div>
 }

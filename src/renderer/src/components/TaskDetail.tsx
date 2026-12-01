@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle, ArrowUp, BrainCircuit, ChevronDown, Clock, Copy, FileText, FolderOpen, FolderTree,
-  GitBranch, GitMerge, History, Info, ListChecks, MessagesSquare, Pencil, Play, RefreshCw, RotateCw,
+  GitBranch, GitFork, GitMerge, History, Info, ListChecks, MessagesSquare, Pencil, Pin, PinOff, Play, RefreshCw, RotateCw,
   Square, Target, Trash2, Users, Waypoints, Wrench
 } from 'lucide-react'
 import { bridge, fmtDuration, fmtTime, fmtTokens, type AgentInfo, type InnerCouncilRecord } from '../api'
@@ -34,6 +34,7 @@ import { FloatWindow } from '../ui/FloatWindow'
 import { GoalPanel } from './goal/GoalPanel'
 import { MeetingPanel } from './meeting/MeetingPanel'
 import { MEETING_STATUS_LABEL } from './meeting/MeetingCard'
+import { ForkIssueModal } from './ForkIssueModal'
 import type { Goal, IssuePriority, IssueStatus, Task, ThinkingLevel, ThinkingSource } from '../../../shared/types'
 import { issueTransitionTargets } from '../../../shared/taskflow'
 import type { Meeting } from '../../../shared/meeting'
@@ -202,7 +203,13 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const relaySucc = tasks.find((item) => item.continuesFrom === task.id)
   const relayStage = relayNumber(task, tasks)
   const isRelay = task.trigger === 'handoff' || !!relayPred || !!relaySucc
+  const forkParent = task.forkedFromTaskId ? tasks.find((item) => item.id === task.forkedFromTaskId) : null
+  const forkedChildren = useMemo(() => tasks.filter((item) => item.forkedFromTaskId === task.id), [tasks, task.id])
+  const [forkOpen, setForkOpen] = useTaskScopedState(task.id, false)
+  const [pinNoteEditing, setPinNoteEditing] = useTaskScopedState(task.id, false)
+  const [pinNoteDraft, setPinNoteDraft] = useTaskScopedState(task.id, '')
   const turnActive = task.status === 'running'
+  const canFork = !turnActive && !task.officeAgentId && !task.council && !task.meetingId
   const goalActive = !!goal && !['completed', 'cancelled'].includes(goal.status)
   const goalChipSummary = goal ? `${goal.runCount}/${goal.maxRuns} 轮 · ${GOAL_STATUS_LABELS[goal.status]}${goal.currentRunId ? ' · 执行中' : ''}` : ''
   const stateLabel = isParkedQueued(task) ? PARKED_QUEUED_LABEL : TASK_STATUS_LABELS[task.status]
@@ -415,6 +422,39 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
       ui.toast.error(cause instanceof Error ? cause.message : '标签更新失败')
     }
   }
+  const toggleIssuePinned = async () => {
+    if (!issue) return
+    const nextPinned = !issue.pinned
+    try {
+      const next = await bridge.issues.update(issueId, { pinned: nextPinned })
+      if (!next) ui.toast.error('置顶状态未更新：Issue 不存在')
+      else {
+        if (!nextPinned) setPinNoteEditing(false)
+        void refreshIssue()
+        ui.toast.success(nextPinned ? '已置顶 / 挂起到看板顶部（豁免 30 天清理）' : '已取消置顶')
+      }
+    } catch (cause) {
+      ui.toast.error(cause instanceof Error ? cause.message : '置顶更新失败')
+    }
+  }
+  const beginPinNoteEdit = () => {
+    setPinNoteDraft(issue?.pinNote ?? '')
+    setPinNoteEditing(true)
+  }
+  const savePinNote = async () => {
+    if (!issue || !pinNoteEditing) return
+    setPinNoteEditing(false)
+    try {
+      const next = await bridge.issues.update(issueId, { pinned: true, pinNote: pinNoteDraft.trim() })
+      if (!next) ui.toast.error('挂起备注未更新：Issue 不存在')
+      else {
+        void refreshIssue()
+        ui.toast.success(next.pinNote ? '挂起等待备注已保存' : '已清除挂起备注')
+      }
+    } catch (cause) {
+      ui.toast.error(cause instanceof Error ? cause.message : '挂起备注更新失败')
+    }
+  }
   const beginTitleEdit = () => { titleSessionRef.current = task.id; setTitleEdit({ draft: task.title }) }
   const cancelTitleEdit = () => { titleSessionRef.current = null; setTitleEdit(null) }
   // 就地重命名也是「浮层」：Escape 由统一交互层消费（最上层），关闭后焦点回到重命名按钮。
@@ -524,6 +564,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     { key: 'copy-result', label: '复制结果', hint: 'Markdown', icon: <Copy size={13} aria-hidden="true" />, disabled: busy || !task.result, run: () => void copyResult() },
     { key: 'copy-pr', label: '复制 PR 描述', hint: '标题 + 摘要 + 改动', icon: <Copy size={13} aria-hidden="true" />, disabled: busy || !task.result, run: () => void copyPrBody() },
     { key: 'copy-prompt', label: '复制原始指令', icon: <Copy size={13} aria-hidden="true" />, run: () => void copyPrompt() },
+    { key: 'fork', label: 'Fork 为新 Issue…', hint: task.sessionId ? '不污染当前对话' : '按上下文快照派生', icon: <GitFork size={13} aria-hidden="true" />, disabled: busy || !canFork, run: () => setForkOpen(true) },
     { key: 'duplicate', label: '复制为新任务', icon: <ListChecks size={13} aria-hidden="true" />, disabled: busy, run: () => void doDuplicate() },
     ...(workdir ? [
       { key: 'browse-files', label: '浏览工作区文件', hint: '文件树 · 侧栏分页', icon: <FolderTree size={13} aria-hidden="true" />, run: () => openFilesPane() },
@@ -549,11 +590,51 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
       metadata={<div className="detail-meta">
         {/* 第一线「身份与流转」：这是什么单、走到哪、谁在做——只读事实，按语义聚组换行 */}
         <div className="meta-line">
-          <span className="meta-group meta-identity"><span className="detail-eyebrow">{parent ? '队员任务' : '工作任务'}</span>{parent && <a className="mini link" role="button" tabIndex={0} onClick={() => onSelect(parent.id)} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(parent.id) } }}>↩ 领队任务: {parent.title}</a>}</span>
+          <span className="meta-group meta-identity"><span className="detail-eyebrow">{parent ? '队员任务' : '工作任务'}</span>{parent && <a className="mini link" role="button" tabIndex={0} onClick={() => onSelect(parent.id)} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(parent.id) } }}>↩ 领队任务: {parent.title}</a>}{forkParent && <a className="mini link" role="button" tabIndex={0} title={`横向 Fork 自 ${forkParent.title}（${task.forkMode === 'native' ? '原生会话分叉' : '上下文快照派生'}）`} onClick={() => onSelect(forkParent.id)} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(forkParent.id) } }}>🔀 Fork 自: {forkParent.title}</a>}</span>
           {workers.length > 0 && <button type="button" className="meta-chip meta-chip-action worker-overview-trigger" aria-haspopup="dialog" aria-expanded={float === 'workers'} aria-controls={float === 'workers' ? 'worker-overview' : undefined} title={`队员概览：${workerStateSummary || '全部已结束'}`} onClick={() => setFloat((current) => current === 'workers' ? null : 'workers')}><Users size={12} aria-hidden="true" /> 队员 {workers.length}<span className="worker-overview-count">{workers.length - activeWorkers.length} 已结束</span></button>}
           {latestCouncil && <button type="button" className={`meta-chip meta-chip-action float-chip is-council${runningCouncil ? ' is-running' : ''}`} title={`查看脑内会议：${latestCouncil.topic}`} onClick={() => openCouncilPane(latestCouncil)}><BrainCircuit size={12} aria-hidden="true" /> 脑内会议 {councils.length}{runningCouncil ? ` · 第 ${runningCouncil.currentRound}/${runningCouncil.plannedRounds} 轮` : ''}</button>}
           <IssueIdChip id={issueId} />
           {issue && <IssueFlowRail status={issue.status} />}
+          {issue && (
+            <button
+              type="button"
+              className={`meta-chip meta-chip-action detail-pin-btn${issue.pinned ? ' is-pinned' : ''}`}
+              aria-pressed={!!issue.pinned}
+              title={issue.pinned ? '已置顶 / 挂起：跨日期常驻看板顶部并豁免 30 天清理（点击取消）' : '置顶 / 挂起：跨日期常驻看板顶部并豁免 30 天清理'}
+              onClick={() => void toggleIssuePinned()}
+            >
+              {issue.pinned ? <PinOff size={11} aria-hidden="true" /> : <Pin size={11} aria-hidden="true" />}
+              <span>{issue.pinned ? '已挂起' : '挂起'}</span>
+            </button>
+          )}
+          {issue?.pinned && (
+            pinNoteEditing ? (
+              <input
+                className="detail-pin-note-input"
+                autoFocus
+                maxLength={120}
+                value={pinNoteDraft}
+                placeholder="填写等待原因，回车保存…"
+                aria-label="编辑挂起等待备注"
+                onChange={(event) => setPinNoteDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (isComposingKey(event.nativeEvent)) return
+                  if (event.key === 'Enter') { event.preventDefault(); void savePinNote() }
+                  else if (event.key === 'Escape') { event.preventDefault(); setPinNoteEditing(false) }
+                }}
+                onBlur={() => void savePinNote()}
+              />
+            ) : (
+              <button
+                type="button"
+                className="meta-chip meta-chip-action detail-pin-note-chip"
+                title={issue.pinNote ? `等待备注：${issue.pinNote}（点击编辑）` : '点击添加一句话等待备注（如：等后端给字段）'}
+                onClick={beginPinNoteEdit}
+              >
+                <span>{issue.pinNote ? `等：${issue.pinNote}` : '+ 等什么…'}</span>
+              </button>
+            )
+          )}
           {issue && issue.labels.filter((label) => label !== '委派').length > 0 && <span className="meta-labels-summary">
             {issue.labels.filter((label) => label !== '委派').slice(0, 2).map((label) => <span className="meta-chip meta-label-summary" key={label} title={label}>{label}</span>)}
           </span>}
@@ -624,6 +705,19 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
             })()}
             {task.sessionId && <div className="meta-info-sec"><span className="meta-info-label">会话 ID</span><code className="meta-info-mono">{task.sessionId}</code></div>}
             {isRelay && <div className="meta-info-sec"><span className="meta-info-label"><Waypoints size={12} /> 阶段接力 · 第 {relayStage} 阶段</span>{relayPred && <p><a className="mini link" role="button" tabIndex={0} title={relayPred.title} onClick={() => onSelect(relayPred.id)} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(relayPred.id) } }}>接力自：{relayPred.title}</a></p>}{relaySucc && <p><a className="mini link" role="button" tabIndex={0} title={relaySucc.title} onClick={() => onSelect(relaySucc.id)} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); onSelect(relaySucc.id) } }}>{relaySucc.status === 'queued' && relaySucc.parked ? '⏸ ' : '已接力 → '}{relaySucc.title.replace(/^▶ /, '')}</a></p>}{!relayPred && <p>触发：上一阶段接力（同 Issue 新会话）</p>}</div>}
+            {(forkParent || task.forkedFromTaskId || forkedChildren.length > 0) && (
+              <div className="meta-info-sec">
+                <span className="meta-info-label"><GitFork size={12} /> 会话分叉（Fork）{task.forkMode ? ` · ${task.forkMode === 'native' ? '原生分叉' : '快照派生'}` : ''}</span>
+                {forkParent ? (
+                  <p><a className="mini link" role="button" tabIndex={0} title={forkParent.title} onClick={() => { setInfoOpen(false); onSelect(forkParent.id) }} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setInfoOpen(false); onSelect(forkParent.id) } }}>Fork 自：{forkParent.title}</a></p>
+                ) : task.forkedFromTaskId ? (
+                  <p className="dim">Fork 自：{task.forkedFromIssueId ?? task.forkedFromTaskId}（原任务已清理）</p>
+                ) : null}
+                {forkedChildren.map((child) => (
+                  <p key={child.id}><a className="mini link" role="button" tabIndex={0} title={child.title} onClick={() => { setInfoOpen(false); onSelect(child.id) }} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setInfoOpen(false); onSelect(child.id) } }}>已分叉 → {child.title}</a></p>
+                ))}
+              </div>
+            )}
             {!workdir && <div className="meta-info-sec"><span className="meta-info-label">工作目录</span><p className="dim">未绑定</p></div>}
           </div>}
         </div>
@@ -770,6 +864,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
           {skillMenuOpen && menuItems.length > 0 && <span className="is-live">{menuItems.length} 项可选<ChevronDown size={11} aria-hidden="true" /></span>}
         </div>
         <div className="followup-actions">
+        <button className="btn" disabled={busy || !canFork} title="基于当前对话上下文横向派生独立新 Issue（不污染原会话）" onClick={() => setForkOpen(true)}><GitFork size={13} aria-hidden="true" /><span className="btn-text">Fork 新 Issue</span></button>
         <button className="btn" disabled={busy || !!task.parentTaskId || (task.status !== 'done' && task.status !== 'failed')} title={task.parentTaskId ? '委派子任务不参与阶段接力' : '让本执行交出下一阶段简报，并在同一 Issue 上硬切新会话'} onClick={() => void sendFollowUp('执行下一阶段', { relay: true })}><Waypoints size={13} aria-hidden="true" /><span className="btn-text">接力下一阶段</span></button>
         <button className="btn primary followup-send" disabled={busy || turnActive || !followUp.trim()} onClick={() => { void sendFollowUp(); setSkillMenuOpen(false) }}><ArrowUp size={13} aria-hidden="true" /><span>发送</span></button>
         </div>
@@ -792,6 +887,17 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
       <GoalPanel key={`goal:${issueId}`} task={task} issueId={issueId} open={float === 'goal'} onToggle={(next) => setFloat((cur) => (next ? 'goal' : cur === 'goal' ? null : cur))} onGoal={setGoal} />
       <MeetingPanel key={`meeting:${issueId}`} issueId={issueId} open={float === 'meeting'} onToggle={(next) => setFloat((cur) => (next ? 'meeting' : cur === 'meeting' ? null : cur))} onMeeting={setMeeting} />
     </>}
+    <ForkIssueModal
+      open={forkOpen}
+      sourceTask={task}
+      sourceIssue={issue}
+      onClose={() => setForkOpen(false)}
+      onCreated={(res) => {
+        setForkOpen(false)
+        void refreshIssue()
+        if (res.taskId) onSelect(res.taskId)
+      }}
+    />
   </div>
 }
 

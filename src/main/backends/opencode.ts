@@ -50,7 +50,8 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
     events: BackendSessionEvents,
     model?: string,
     /** 本会话当前进程句柄落点：stop/close 只杀自己会话的进程，多任务并发不再串杀/漏杀 */
-    onSpawn?: (runner: Pick<CliJsonlRunner, 'kill'>) => void
+    onSpawn?: (runner: Pick<CliJsonlRunner, 'kill'>) => void,
+    forkSession?: boolean
   ): Promise<{ sessionId: string; response: string; ok: boolean; error?: string }> => {
     const emit = (e: Omit<TaskEvent, 'seq' | 'ts'>) => events.onEvent({ ...e, ts: Date.now() })
     const resolved = resolveCli('opencode')
@@ -61,9 +62,9 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
       '--dangerously-skip-permissions',
       ...(model ? ['--model', model] : []),
       ...(workdir ? ['--dir', workdir] : []),
-      ...(resumeSessionId ? ['-s', resumeSessionId] : [])
+      ...(resumeSessionId ? ['-s', resumeSessionId, ...(forkSession ? ['--fork'] : [])] : [])
     ]
-    let sessionId = resumeSessionId ?? ''
+    let sessionId = forkSession ? '' : (resumeSessionId ?? '')
     let finalText = ''
     /** text part 快照去重：同一 part 的更新只补发增长增量，跨 part 全量发 */
     let textPartId = ''
@@ -76,6 +77,13 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
     const finish = (ok: boolean, response: string, error?: string) => {
       if (settled) return
       settled = true
+      if (forkSession && ok && (!sessionId || sessionId === resumeSessionId)) {
+        sessionId = ''
+        const forkErr = 'opencode --fork 未返回新会话 ID'
+        events.onTurnEnd({ response, ok: false, error: forkErr })
+        settle({ sessionId: '', response, ok: false, error: forkErr })
+        return
+      }
       // final 只在回合终态发一次；中间文本走 text 事件流式展示
       if (response) emit({ kind: 'final', text: response })
       events.onTurnEnd({ response, ok, error })
@@ -184,16 +192,19 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
     thinkingSwitchMode: 'none',
     // resumeSessionId 走 `opencode run -s <id>`：每回合独立进程续接 provider 落盘的会话
     supportsResume: true,
+    // forkFromSessionId 走 `opencode run -s <id> --fork`（或 server API /session/{id}/fork）
+    supportsFork: true,
     async probe() {
       const p = await probeCli('opencode')
       return p.ok ? { ok: true, detail: `opencode ${p.version}` } : { ok: false, detail: p.error ?? '未安装' }
     },
-    async start({ prompt, workdir, events: rawEvents, resumeSessionId, model, turn }) {
+    async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, turn }) {
       let own: Pick<CliJsonlRunner, 'kill'> | null = null
       // 一次性 CLI：每回合一个进程；回合身份随进程绑定
-      const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp) =>
-        runOnce(turnPrompt, workdir, resumeId, bindTurn(rawEvents, turnStamp), model, (r) => { own = r })
-      const r = await runTurn(prompt, resumeSessionId, turn)
+      const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, forkSession = false) =>
+        runOnce(turnPrompt, workdir, resumeId, bindTurn(rawEvents, turnStamp), model, (r) => { own = r }, forkSession)
+      const isForkStart = !resumeSessionId && !!forkFromSessionId
+      const r = await runTurn(prompt, isForkStart ? forkFromSessionId : resumeSessionId, turn, isForkStart)
       if (!r.ok && r.error) throw new Error(r.error)
       const sid = r.sessionId
       return {

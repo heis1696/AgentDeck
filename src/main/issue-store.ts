@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import type { Comment, Issue, IssuePriority, IssueStatus, Run, Task } from '../shared/types'
+import type { Comment, Issue, IssuePriority, IssueStatus, Run, Task, TaskForkMode } from '../shared/types'
 import { executionRecordFromTask, taskStatusToIssueStatus, validateIssueMove } from '../shared/taskflow'
 import { atomicWriteJson, isJsonObject, readJsonFile, withStorageTransaction } from './persistence'
 import { migrateTaskIndex, type TaskIndexDocument } from './store'
@@ -395,6 +395,9 @@ export class IssueStore {
           priority: 'none',
           labels: isDelegated ? ['委派'] : [],
           position: task.createdAt,
+          ...(task.forkedFromIssueId ? { forkedFromIssueId: task.forkedFromIssueId } : {}),
+          ...(task.forkedFromTaskId ? { forkedFromTaskId: task.forkedFromTaskId } : {}),
+          ...(task.forkMode ? { forkMode: task.forkMode } : {}),
           createdBy: isDelegated ? 'agent' : 'user',
           createdAt: task.createdAt,
           updatedAt: task.endedAt ?? task.createdAt,
@@ -410,6 +413,9 @@ export class IssueStore {
         if (isLatest && existing.description !== task.prompt) patch.description = task.prompt
         if (isLatest && existing.status !== status) patch.status = status
         if (isLatest && task.agentId && existing.assignee?.id !== task.agentId) patch.assignee = { type: 'agent', id: task.agentId }
+        if (isLatest && task.forkedFromIssueId && existing.forkedFromIssueId !== task.forkedFromIssueId) patch.forkedFromIssueId = task.forkedFromIssueId
+        if (isLatest && task.forkedFromTaskId && existing.forkedFromTaskId !== task.forkedFromTaskId) patch.forkedFromTaskId = task.forkedFromTaskId
+        if (isLatest && task.forkMode && existing.forkMode !== task.forkMode) patch.forkMode = task.forkMode
         if (isDelegated && existing.createdBy !== 'agent') patch.createdBy = 'agent'
         if (isDelegated && !existing.labels.includes('委派')) patch.labels = [...existing.labels, '委派']
         if (Object.keys(patch).length) {
@@ -572,7 +578,7 @@ export class IssueStore {
     })
   }
 
-  updateMetadata(id: string, patch: { priority?: IssuePriority; labels?: string[]; dueDate?: number }) {
+  updateMetadata(id: string, patch: { priority?: IssuePriority; labels?: string[]; dueDate?: number; pinned?: boolean; pinNote?: string }) {
     return this.updateIssue(id, patch)
   }
 
@@ -589,11 +595,11 @@ export class IssueStore {
   }
 
   /** Combined IPC update retained for callers that change workflow and metadata together. */
-  update(id: string, patch: { priority?: IssuePriority; labels?: string[]; dueDate?: number; status?: IssueStatus }) {
+  update(id: string, patch: { priority?: IssuePriority; labels?: string[]; dueDate?: number; status?: IssueStatus; pinned?: boolean; pinNote?: string }) {
     return this.updateIssue(id, patch)
   }
 
-  private updateIssue(id: string, patch: { priority?: IssuePriority; labels?: string[]; dueDate?: number; status?: IssueStatus; settle?: boolean }) {
+  private updateIssue(id: string, patch: { priority?: IssuePriority; labels?: string[]; dueDate?: number; status?: IssueStatus; pinned?: boolean; pinNote?: string; settle?: boolean }) {
     return withStorageTransaction(this.userDataDir, () => {
       const current = this.readDataLocked()
       const issue = this.findIssue(current, id)
@@ -622,10 +628,22 @@ export class IssueStore {
     })
   }
 
-  private applyMetadata(issue: Issue, patch: { priority?: IssuePriority; labels?: string[]; dueDate?: number }) {
+  private applyMetadata(issue: Issue, patch: { priority?: IssuePriority; labels?: string[]; dueDate?: number; pinned?: boolean; pinNote?: string }) {
     if (patch.priority) issue.priority = priorityForIssue(patch.priority)
     if (patch.labels) issue.labels = [...new Set(patch.labels.map((label) => label.trim()).filter(Boolean))].slice(0, 20)
     if (patch.dueDate !== undefined) issue.dueDate = patch.dueDate > 0 ? patch.dueDate : undefined
+    if (patch.pinned === true) {
+      issue.pinned = true
+      if (!issue.pinnedAt) issue.pinnedAt = Date.now()
+    } else if (patch.pinned === false) {
+      issue.pinned = undefined
+      issue.pinnedAt = undefined
+      if (patch.pinNote === undefined) issue.pinNote = undefined
+    }
+    if (patch.pinNote !== undefined) {
+      const trimmed = patch.pinNote.trim().slice(0, 120)
+      issue.pinNote = trimmed || undefined
+    }
   }
 
   deleteMeetingComments(meetingId: string): void {

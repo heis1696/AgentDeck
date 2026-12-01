@@ -6,6 +6,11 @@ export type TaskStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled'
 /** Backends shipped by the main process. Keep string compatibility at IPC boundaries. */
 export type BackendId = 'zcode' | 'claude' | 'codex' | 'opencode' | 'dsh' | 'agy'
 export const BACKEND_IDS: readonly BackendId[] = ['zcode', 'claude', 'codex', 'opencode', 'dsh', 'agy']
+export const NATIVE_FORK_BACKENDS: readonly BackendId[] = ['claude', 'codex', 'zcode', 'opencode']
+export function backendSupportsNativeFork(backend: string | undefined): boolean {
+  return typeof backend === 'string' && (NATIVE_FORK_BACKENDS as readonly string[]).includes(backend)
+}
+export type TaskForkMode = 'native' | 'snapshot'
 
 /** Agent 执行期思考强度档位（真实下发给后端；zcode/claude/codex/dsh/agy 支持；opencode 走其配置 variants） */
 export type ThinkingLevel = 'off' | 'low' | 'medium' | 'high' | 'max'
@@ -181,6 +186,15 @@ export interface Issue {
   labels: string[]
   dueDate?: number
   position: number
+  /** 置顶 / 挂起标记：跨日期常驻看板顶部且豁免 30 天自动清理 */
+  pinned?: boolean
+  pinnedAt?: number
+  /** 可选的一句话等待/挂起说明（如：等后端给验签字段，最多 120 字） */
+  pinNote?: string
+  /** 横向会话分叉来源（独立新 Issue，与阶段接力 continuesFrom 隔离） */
+  forkedFromIssueId?: string
+  forkedFromTaskId?: string
+  forkMode?: TaskForkMode
   createdBy: string
   createdAt: number
   updatedAt: number
@@ -485,6 +499,12 @@ export interface Task {
   handoff?: string
   /** 阶段接力来源（<continue> 后继指向其前一阶段执行；同 issue 串行链） */
   continuesFrom?: string
+  /** 会话分叉来源（横向派生独立新 Issue，与阶段接力 continuesFrom / 委派 parentTaskId 隔离） */
+  forkedFromTaskId?: string
+  forkedFromIssueId?: string
+  /** 首回合原生会话 Fork 源会话 ID（仅在尚无自身 sessionId 时消费一次，之后按普通 sessionId 续聊） */
+  forkFromSessionId?: string
+  forkMode?: TaskForkMode
   /** 暂不启动：创建后停放在队列外，等用户手动开始 */
   parked?: boolean
   /** 委派子单建单门禁：true = 归属绑定+登记核实未完成，调度器不可领取（三步全过翻面后才入队） */

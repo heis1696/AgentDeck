@@ -74,6 +74,14 @@ export function workspaceReadFile(dir: string, file: string): Promise<import('..
   return bridge.workspace.readFile(dir, file)
 }
 
+export type { IssueForkInput, IssueForkResult, TaskForkMode } from '../../shared/contracts'
+export function issueFork(input: import('../../shared/contracts').IssueForkInput): Promise<import('../../shared/contracts').IssueForkResult> {
+  const fn = bridge?.issues?.fork
+  return typeof fn === 'function'
+    ? fn(input)
+    : Promise.resolve({ ok: false, error: '当前运行环境暂不支持会话 Fork（请重启以加载新版 preload）' })
+}
+
 /** 工作区避坑记忆（workspace:memory*）：列表、增改、删除、锁定、打开落盘目录 */
 export type {
   MemoryCategory,

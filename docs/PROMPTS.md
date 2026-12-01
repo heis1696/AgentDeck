@@ -12,6 +12,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | `host.ts` | AgentDeck 平台宿主认知（Host Framing）、用户开发规则段（`buildUserRulesSection`，全局 + 工作区双层叠加直注高优先级系统层）、原生能力与团队协作分工声明、工作区避坑记忆索引构建器（`buildWorkspaceMemoryIndexBlock`）、MCP 模式瘦身协议与回灌模板、回合级防自动压缩状态锚点 | `runner.ts`、`delegate.ts`、`mcp-delegation-server.ts` |
 | `goal.ts` | 目标模式协议块 `GOAL_BLOCK`、推进任务 prompt（首次与兜底新会话同一构造器）、同会话续轮回灌、规格澄清问题 | `goal-controller.ts` |
 | `handoff.ts` | 阶段接力协议 `CONTINUE_BLOCK`、接力按钮指令、接手/手动启动确认、标题重命名 | `runner.ts` |
+| `fork.ts` | 会话分叉（Fork）首轮边界提示词：`buildForkNativePrompt`（防继续推进原任务未完事项）与 `buildForkSnapshotPrompt`（逐行引用参考摘要） | `runner.ts` |
 | `meeting.ts` | 会议优先规则、汇报/质疑/答辩/综合/强制综合五类发言、纪要 schema、主席插话、办公室会话引导、只读调查的派单与回灌 | `meeting-controller.ts`、`agent-sessions.ts`、`runner.ts` |
 | `forge.ts` | 锻造师技能正文（v5 现行 + V1–V4 升级比对基准）、SKILL.md、生成/改进/评测三模式 prompt | `agent-forge.ts` |
 | `triage.ts` | 分诊师技能正文（`thinking-triage`，v1 现行 + 升级比对基准）、SKILL.md、任务/追问分诊上下文与 HTTP/CLI 双通路 prompt | `thinking-triage.ts` |
@@ -38,6 +39,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 任务 | task.prompt |
 |---|---|
 | 普通任务 | 用户原文 |
+| 会话分叉（Fork） | 原生分叉走 `buildForkNativePrompt`（声明独立新 Issue、禁续跑原任务）；快照派生/异常回退走 `buildForkSnapshotPrompt`（从原任务持久日志提取的只读摘要，逐行 `> ` 引用） |
 | 目标推进（首次与兜底新会话） | `goalLaunchPrompt` = 目标 +（兜底时）`【接续进度】` + 完成/停止条件 + `GOAL_BLOCK` |
 | 委派子单 | `buildChildPrompt` = 指令（共享工作区队员前置 `sharedWorkspaceInstruction`）+ 背景块（领队原文前 2000 字，超长标注截断）+ 工程纪律 |
 | 只读调查子单 | `buildChildPrompt(investigationTaskPrompt(问题), 背景)`；发起方是办公室会话时背景为空（会话引导不是任务原文） |

@@ -72,7 +72,7 @@ export async function sweepExpiredIssues(deps: RetentionDeps, maxAgeDays = 30): 
     const ownedIds = new Set(tasks.filter((task) => group.some((issue) => belongs(task, issue))).map((task) => task.id))
     const linkedIds = new Set(taskService.taskCascade([...ownedIds]).map((task) => task.id))
     const safe = group.length > 0
-      && group.every((issue) => Number.isFinite(issue.updatedAt) && issue.updatedAt < cutoff && !protectedIssues.has(issue.id))
+      && group.every((issue) => Number.isFinite(issue.updatedAt) && issue.updatedAt < cutoff && !issue.pinned && !protectedIssues.has(issue.id))
       && selected.every((task) => TERMINAL.has(task.status))
       // Explicitly linked: the group owns it, or it descends from an owned task
       // by parentTaskId. Also pins the plan to a cascade-closed set, so the
@@ -87,7 +87,7 @@ export async function sweepExpiredIssues(deps: RetentionDeps, maxAgeDays = 30): 
 
   try {
     for (const issue of issueStore.list()) {
-      if (!issueStore.get(issue.id) || !Number.isFinite(issue.updatedAt) || issue.updatedAt >= cutoff || protectedIds().has(issue.id)) continue
+      if (!issueStore.get(issue.id) || issue.pinned || !Number.isFinite(issue.updatedAt) || issue.updatedAt >= cutoff || protectedIds().has(issue.id)) continue
       const plan = planFor(issue.id)
       if (!plan.safe) continue
       const ids = new Set(plan.tasks.map((task) => task.id))

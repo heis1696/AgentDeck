@@ -119,6 +119,15 @@ export class OpencodeServerClient {
     if (!id) throw new Error('OpenCode server returned no session id')
     return id
   }
+  async forkSession(sourceSessionId: string, directory = this.directory || process.cwd()): Promise<string> {
+    const value = jsonObject(await this.json(this.query(`/session/${encodeURIComponent(sourceSessionId)}/fork`, directory), 'POST', {}))
+    const data = jsonObject(value.data)
+    const session = jsonObject(value.session)
+    const result = jsonObject(value.result)
+    const id = stringValue(value.id ?? value.sessionID ?? value.sessionId ?? data.id ?? data.sessionID ?? data.sessionId ?? session.id ?? session.sessionID ?? session.sessionId ?? result.id ?? result.sessionID ?? result.sessionId)
+    if (!id || id === sourceSessionId) throw new Error('OpenCode server fork returned no new session id')
+    return id
+  }
   async prompt(sessionId: string, directoryOrText: string, textOrModel?: string, model?: string): Promise<void> {
     // Keep the original client shape `(sessionId, text, model?)` available to
     // callers while the backend uses `(sessionId, directory, text, model)`.
@@ -252,20 +261,22 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
     // resumeSessionId 直接复用 server 侧既有会话（resumeSessionId || createSession），
     // 后续 prompt 全部投给该会话 id：不悄悄新建
     supportsResume: true,
+    // forkFromSessionId 走 POST /session/{id}/fork
+    supportsFork: true,
     async probe() {
       try {
         const result = await new OpencodeServerClient(options).version()
         return result.ok ? { ok: true, detail: `OpenCode server ${result.version}` } : { ok: false, detail: result.error }
       } catch (error) { return { ok: false, detail: error instanceof Error ? error.message : String(error) } }
     },
-    async start({ prompt, workdir, mode, events: rawEvents, resumeSessionId, model, turn }) {
+    async start({ prompt, workdir, mode, events: rawEvents, resumeSessionId, forkFromSessionId, model, turn }) {
       const directory = workdir || options.directory || process.cwd()
       const client = new OpencodeServerClient({ ...options, directory, requestTimeoutMs: options.requestTimeoutMs ?? 5_000 })
       if (!options.skipVersionProbe) {
         const result = await client.version()
         if (!result.ok) throw new OpencodeServerUnavailableError(result.error)
       }
-      const sessionId = resumeSessionId || await client.createSession(directory, model)
+      const sessionId = resumeSessionId || (forkFromSessionId ? await client.forkSession(forkFromSessionId, directory) : await client.createSession(directory, model))
       /**
        * 常驻 server 连接上"在飞回合"的发射通道：每回合一个不可变通道（bindTurn 固定身份），
        * 换回合只换指针；没有回合身份时退回会话级通道（老调用方零变化）。

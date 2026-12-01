@@ -12,8 +12,9 @@ import { type TaskExpectation, type TaskStore } from './store'
 import { createExecutionOwner } from './persistence'
 import type { AgentBackend, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnStamp, DelegationTransport, PermissionRequest, BackendTurnResult, SystemPromptMode } from './backends/types'
 import { runDelegationLoop, parseContinueMerged, stripContinue, parseDelegates, stripDelegates, stripRoundNotes, stripReviews, parseConsultsMerged, stripConsults, parseInvestigatesMerged, stripInvestigates, ancestorBudget, escapeProtocolLiterals, findUnmatchedConsultOpens, findUnmatchedInvestigateOpens, unmatchedConsultOpenReason, unmatchedInvestigateOpenReason, MAX_DEPTH, MAX_TOTAL_ROUNDS, type AgentLike, type DelegateCall, type ConsultCall, type InvestigateCall, type IssueCommentLike } from './delegate'
-import { buildAgentPrompt, buildDelegationBlock, buildHostFraming, buildMcpDelegationBlock, buildTurnAnchor, buildWorkspaceMemoryIndexBlock, isCaptainLike, handoffNoteBlock, delegateRecoveryNotice, consultReplyFeedback, investigationFeedback, CONTINUE_BLOCK, MCP_CONTINUE_BLOCK, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type HostRoleKind, type HostWorkspaceKind } from './prompts'
+import { buildAgentPrompt, buildDelegationBlock, buildForkNativePrompt, buildForkSnapshotPrompt, buildHostFraming, buildMcpDelegationBlock, buildTurnAnchor, buildWorkspaceMemoryIndexBlock, isCaptainLike, handoffNoteBlock, delegateRecoveryNotice, consultReplyFeedback, investigationFeedback, CONTINUE_BLOCK, MCP_CONTINUE_BLOCK, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type HostRoleKind, type HostWorkspaceKind } from './prompts'
 import { McpDelegationServer, isAgentDeckMcpToolName, type McpRunBinding } from './mcp-delegation-server'
+import { buildForkSnapshotContext } from './fork'
 import { deleteWorkspaceMemory, getWorkspaceMemoryIndex, readWorkspaceMemories, resolveWorkspaceMemoryLocation, searchWorkspaceMemories, upsertWorkspaceMemory } from './workspace-memory'
 import { getActiveWorkspaceRules } from './workspace-rules'
 import type { TeamEvolutionService } from './team-evolution'
@@ -2104,12 +2105,16 @@ export class TaskRunner {
     const router = new SessionTurnRouter()
     const channel = this.sessionChannel(router)
 
-    // 首回合完成信号
-    let firstTurnDone: ((v: BackendTurnResult) => void) | null = null
-    const firstTurnPromise = new Promise<BackendTurnResult>((resolve) => {
-      firstTurnDone = resolve
-    })
-    const firstTurn = this.openTurn(taskId, router, claim, runGen, undefined, (r) => firstTurnDone?.(r))
+    // 首回合完成信号（封装为可重建工厂：原生 Fork 失败自动回退快照时可安全切换为全新回合身份）
+    const openFirstTurn = () => {
+      let resolveTurn!: (v: BackendTurnResult) => void
+      const turnPromise = new Promise<BackendTurnResult>((resolve) => {
+        resolveTurn = resolve
+      })
+      const turnRecord = this.openTurn(taskId, router, claim, runGen, undefined, (r) => resolveTurn(r))
+      return { turnRecord, turnPromise }
+    }
+    let firstTurnState = openFirstTurn()
 
     // agent 身份注入与平台认知分层：
     // - systemPromptMode='native'（claude/codex）：Host Framing + 人设走原生系统/开发者提示层，免疫自动压缩；
@@ -2127,56 +2132,78 @@ export class TaskRunner {
     const hostCtx = this.resolveHostContext(task, backend)
     const { me, team, office, isLeader } = hostCtx
     const nativeSystemPrompt = this.buildNativeSystemPrompt(task, backend)
-    let prompt: string
-    if (hostCtx.sysMode === 'native' || hostCtx.transport === 'mcp') {
-      prompt = `【任务】\n${task.prompt}`
-    } else {
-      const fallbackFraming = buildHostFraming({
-        agent: hostCtx.framingAgent,
-        team,
-        roleKind: hostCtx.roleKind,
-        workspaceKind: hostCtx.workspaceKind,
-        transport: 'prompt',
-        canHandoff: hostCtx.canHandoff,
-        maxRounds: hostCtx.maxRounds,
-        workspaceKey: hostCtx.workspaceKey,
-        consultEnabled: hostCtx.consultEnabled,
-        hasWorkspaceMemory: !!this.getSharedDir && !!task.workdir.trim(),
-        hasTeamEvolution: !!this.teamEvolution,
-        hasInnerCouncil: hostCtx.canConveneCouncil,
-        userRules: hostCtx.activeRules,
-        includePersona: false,
-        largeRepoHint: this.taskLargeRepoHints.get(taskId)
-      })
-      prompt = hostCtx.framingAgent
-        ? `${fallbackFraming}\n\n${buildAgentPrompt(hostCtx.framingAgent, task.prompt, team)}`
-        : `${fallbackFraming}\n\n【任务】\n${task.prompt}`
-    }
-    if (task.handoff) prompt = `${prompt}\n\n${handoffNoteBlock(task.handoff)}`
-    if (!office && me?.subordinates?.length && task.backend !== 'dsh' && !(task.suppressIssue && task.parentTaskId)) {
-      const block = hostCtx.transport === 'mcp'
-        ? buildMcpDelegationBlock(me, team, { workspaceKey: hostCtx.workspaceKey, consultEnabled: hostCtx.consultEnabled })
-        : buildDelegationBlock(me, team, { workspaceKey: hostCtx.workspaceKey, consultEnabled: hostCtx.consultEnabled })
-      if (block) prompt = `${prompt}\n\n${block}`
-    }
-    // 阶段接力协议（仅支持接力的任务注入，即非子单、非办公室且关联了 Issue）
-    if (hostCtx.canHandoff) {
-      prompt = `${prompt}\n\n${hostCtx.transport === 'mcp' ? MCP_CONTINUE_BLOCK : CONTINUE_BLOCK}`
-    }
-    if (!isWorker && task.continuesFrom) {
-      prompt = `${prompt}\n\n${HANDOFF_RECEIVE_CUE}`
-      if (task.manualStartConfirmedAt && Number.isFinite(task.manualStartConfirmedAt)) prompt = `${prompt}\n\n${HANDOFF_START_CONFIRMED_CUE}`
-    }
+    let memoryBlock = ''
     if (this.getSharedDir && task.workdir.trim()) {
       try {
         const memoryItems = await getWorkspaceMemoryIndex(this.getSharedDir(), task.workdir)
-        const memoryBlock = buildWorkspaceMemoryIndexBlock(memoryItems, hostCtx.transport, {
+        memoryBlock = buildWorkspaceMemoryIndexBlock(memoryItems, hostCtx.transport, {
           readOnly: hostCtx.roleKind === 'worker' || hostCtx.roleKind === 'council'
         })
-        if (memoryBlock) prompt = `${prompt}\n\n${memoryBlock}`
       } catch (err) {
         console.warn('[TaskRunner] Failed to load workspace memory index', err)
       }
+    }
+    const assembleStandardPrompt = (bodyText: string) => {
+      let assembled: string
+      if (hostCtx.sysMode === 'native' || hostCtx.transport === 'mcp') {
+        assembled = `【任务】\n${bodyText}`
+      } else {
+        const fallbackFraming = buildHostFraming({
+          agent: hostCtx.framingAgent,
+          team,
+          roleKind: hostCtx.roleKind,
+          workspaceKind: hostCtx.workspaceKind,
+          transport: 'prompt',
+          canHandoff: hostCtx.canHandoff,
+          maxRounds: hostCtx.maxRounds,
+          workspaceKey: hostCtx.workspaceKey,
+          consultEnabled: hostCtx.consultEnabled,
+          hasWorkspaceMemory: !!this.getSharedDir && !!task.workdir.trim(),
+          hasTeamEvolution: !!this.teamEvolution,
+          hasInnerCouncil: hostCtx.canConveneCouncil,
+          userRules: hostCtx.activeRules,
+          includePersona: false,
+          largeRepoHint: this.taskLargeRepoHints.get(taskId)
+        })
+        assembled = hostCtx.framingAgent
+          ? `${fallbackFraming}\n\n${buildAgentPrompt(hostCtx.framingAgent, bodyText, team)}`
+          : `${fallbackFraming}\n\n【任务】\n${bodyText}`
+      }
+      if (task.handoff) assembled = `${assembled}\n\n${handoffNoteBlock(task.handoff)}`
+      if (!office && me?.subordinates?.length && task.backend !== 'dsh' && !(task.suppressIssue && task.parentTaskId)) {
+        const block = hostCtx.transport === 'mcp'
+          ? buildMcpDelegationBlock(me, team, { workspaceKey: hostCtx.workspaceKey, consultEnabled: hostCtx.consultEnabled })
+          : buildDelegationBlock(me, team, { workspaceKey: hostCtx.workspaceKey, consultEnabled: hostCtx.consultEnabled })
+        if (block) assembled = `${assembled}\n\n${block}`
+      }
+      // 阶段接力协议（仅支持接力的任务注入，即非子单、非办公室且关联了 Issue）
+      if (hostCtx.canHandoff) {
+        assembled = `${assembled}\n\n${hostCtx.transport === 'mcp' ? MCP_CONTINUE_BLOCK : CONTINUE_BLOCK}`
+      }
+      if (!isWorker && task.continuesFrom) {
+        assembled = `${assembled}\n\n${HANDOFF_RECEIVE_CUE}`
+        if (task.manualStartConfirmedAt && Number.isFinite(task.manualStartConfirmedAt)) assembled = `${assembled}\n\n${HANDOFF_START_CONFIRMED_CUE}`
+      }
+      if (memoryBlock) assembled = `${assembled}\n\n${memoryBlock}`
+      return assembled
+    }
+    const sourceTask = task.forkedFromTaskId ? this.store.get(task.forkedFromTaskId) : undefined
+    const sourceLabel = sourceTask?.title || task.forkedFromIssueId || task.forkedFromTaskId || '原任务'
+    const isFreshForkLaunch = !!task.forkedFromTaskId && !task.sessionId
+    const wantNativeFork = isFreshForkLaunch && !!task.forkFromSessionId && backend.supportsFork === true
+    const buildSnapshotTaskPrompt = () => {
+      const sourceEvents = task.forkedFromTaskId ? this.store.readEvents(task.forkedFromTaskId) : []
+      const snapshotSummary = buildForkSnapshotContext(sourceTask, undefined, sourceEvents)
+      return assembleStandardPrompt(buildForkSnapshotPrompt(snapshotSummary, task.prompt, sourceLabel))
+    }
+    let prompt: string
+    if (wantNativeFork) {
+      prompt = assembleStandardPrompt(buildForkNativePrompt(task.prompt, sourceLabel))
+    } else if (isFreshForkLaunch) {
+      prompt = buildSnapshotTaskPrompt()
+      this.note(taskId, `🔀 上下文快照派生模式（Fork 自「${sourceLabel}」，原会话未受影响）`, runCondition(claim))
+    } else {
+      prompt = assembleStandardPrompt(task.prompt)
     }
     // 领队会话武装台账：Prompt 模式启用流式正文 XML 嗅探，MCP 模式仅初始化台账、不扫正文 XML
     if (isLeader) this.armDelegateSniffer(taskId, { sniffText: hostCtx.transport !== 'mcp' })
@@ -2190,8 +2217,8 @@ export class TaskRunner {
     // 节点在途账接管线账本（`${taskId}:node:*`）；原 try/catch/finally 语义逐条映射——
     // 良性早退（绑定换手/回合失效）用协作中断表达，真错误走流错误路径（关会话+落败
     // +自动重试），外层 finally 映射到流级 onFlowEnd 端口。
-    type RunState = FlowState & { session?: BackendSession; result?: BackendTurnResult; benign?: boolean; resolvedThinking?: ThinkingLevel }
-    const state: RunState = {}
+    type RunState = FlowState & { session?: BackendSession; result?: BackendTurnResult; benign?: boolean; resolvedThinking?: ThinkingLevel; firstTurnPromise: Promise<BackendTurnResult> }
+    const state: RunState = { firstTurnPromise: firstTurnState.turnPromise }
     const needsTriage = !(task.thinking && isThinkingLevel(task.thinking))
       && !task.skipTriage
       && !task.council
@@ -2271,31 +2298,64 @@ export class TaskRunner {
         const launchPrompt = hasPriorProgress
           ? '【系统·自动重试续跑】上一回合因瞬态错误中断，请基于当前会话已有进度继续完成原任务，不要从头重复已完成步骤。'
           : prompt
-        const session = await this.executor.start(
-          () => backend.start({
-            prompt: launchPrompt,
-            workdir: task.workdir,
-            mode: this.opts().mode,
-            model: task.council?.model ?? me?.model,
-            thinking: effectiveThinking,
-            connection: this.resolveConnection(task.agentId, task.council ? { model: task.council.model, presetId: task.council.presetId } : undefined),
-            ...(nativeSystemPrompt ? { systemPrompt: nativeSystemPrompt } : {}),
-            ...(mcpEndpoint ? { mcpEndpoint } : {}),
-            taskId,
-            // 自动重试第 1 次带会话续跑（maybeAutoRetry 故意保留 sessionId）：从失败处接着干，
-            // 不再整任务从头重来；手动"重新运行"会清 sessionId，恒新会话不受影响
-            resumeSessionId: task.sessionId || undefined,
-            turn: firstTurn.stamp,
-            events: channel
-          }),
-          sentinel.timeout,
-          // The accept check captures this Run's claim: a start that resolves
-          // after an external replacement (another instance, explicit cancel)
-          // must be rejected, not installed under the newer Run.
-          () => this.isCurrentRun(claim)
-            && this.lifecycle(taskId).accepts(firstTurn.token) && this.meetingGuardAllows(task),
-          `${taskId}:${claim.runId}`
-        )
+        let nativeProducedOutput = false
+        let usedNativeFork = wantNativeFork
+        const attemptEvents: BackendSessionEvents = usedNativeFork
+          ? {
+              ...channel,
+              onEvent: (event, turn) => {
+                if (event.kind === 'text' || event.kind === 'tool' || (event.kind === 'final' && !!event.text?.trim())) {
+                  nativeProducedOutput = true
+                }
+                channel.onEvent(event, turn)
+              }
+            }
+          : channel
+        const startSession = (promptText: string, forkSid: string | undefined, turnRecord: TurnRecord, events: BackendSessionEvents) =>
+          this.executor.start(
+            () => backend.start({
+              prompt: promptText,
+              workdir: task.workdir,
+              mode: this.opts().mode,
+              model: task.council?.model ?? me?.model,
+              thinking: effectiveThinking,
+              connection: this.resolveConnection(task.agentId, task.council ? { model: task.council.model, presetId: task.council.presetId } : undefined),
+              ...(nativeSystemPrompt ? { systemPrompt: nativeSystemPrompt } : {}),
+              ...(mcpEndpoint ? { mcpEndpoint } : {}),
+              taskId,
+              // 自动重试第 1 次带会话续跑（maybeAutoRetry 故意保留 sessionId）：从失败处接着干，
+              // 不再整任务从头重来；新建分叉任务首回合走 forkFromSessionId（与 resumeSessionId 互斥）
+              resumeSessionId: task.sessionId || undefined,
+              ...(forkSid ? { forkFromSessionId: forkSid } : {}),
+              turn: turnRecord.stamp,
+              events
+            }),
+            sentinel.timeout,
+            // The accept check captures this Run's claim: a start that resolves
+            // after an external replacement (another instance, explicit cancel)
+            // must be rejected, not installed under the newer Run.
+            () => this.isCurrentRun(claim)
+              && this.lifecycle(taskId).accepts(turnRecord.token) && this.meetingGuardAllows(task),
+            `${taskId}:${claim.runId}`
+          )
+        let session: BackendSession
+        try {
+          session = await startSession(launchPrompt, usedNativeFork ? task.forkFromSessionId : undefined, firstTurnState.turnRecord, attemptEvents)
+        } catch (err) {
+          if (!usedNativeFork || nativeProducedOutput || !this.isCurrentRun(claim)) throw err
+          usedNativeFork = false
+          const reason = err instanceof Error ? err.message : String(err)
+          this.note(taskId, `⚠ 原生会话 Fork 失败（${reason.slice(0, 160)}），已自动回退为上下文快照模式启动`, runCondition(claim))
+          this.store.updateIf(taskId, runCondition(claim), { forkMode: 'snapshot', forkFromSessionId: undefined })
+          this.pushTask(taskId)
+          firstTurnState = openFirstTurn()
+          state.firstTurnPromise = firstTurnState.turnPromise
+          const fallbackPrompt = buildSnapshotTaskPrompt()
+          session = await startSession(fallbackPrompt, undefined, firstTurnState.turnRecord, channel)
+        }
+        if (usedNativeFork && session.sessionId) {
+          this.note(taskId, `🔀 已从「${sourceLabel}」原生 Fork 新会话（原会话未受影响）`, runCondition(claim))
+        }
         // The durable session binding is the commit point. Only a session whose
         // conditional write succeeded may be installed in memory: a start whose
         // Run was replaced while it was pending is closed as-is and never keeps
@@ -2323,7 +2383,7 @@ export class TaskRunner {
       runTurn: async (ctx) => {
         // 首回合由同一哨兵继续护送：长时间无任何进展先停回合再判失败，不再无限等待
         try {
-          state.result = await Promise.race([firstTurnPromise, sentinel.timeout])
+          state.result = await Promise.race([state.firstTurnPromise, sentinel.timeout])
         } finally {
           sentinel.cancel()
         }

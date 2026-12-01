@@ -31,7 +31,8 @@ export function createClaudeBackend(): AgentBackend {
     /** 本会话当前进程句柄落点：stop/close 只杀自己会话的进程，多任务并发不再串杀/漏杀 */
     onSpawn?: (runner: Pick<CliJsonlRunner, 'kill'>) => void,
     systemPrompt?: string,
-    mcpEndpoint?: BackendMcpEndpoint
+    mcpEndpoint?: BackendMcpEndpoint,
+    forkSession?: boolean
   ): Promise<{ sessionId: string; response: string; ok: boolean; error?: string }> => {
     const emit = (e: Omit<TaskEvent, 'seq' | 'ts'>) => events.onEvent({ ...e, ts: Date.now() })
     /** tool_result 里没有入参：started 时按 tool_use id 存好编辑元数据，result 时补挂上 */
@@ -80,9 +81,9 @@ export function createClaudeBackend(): AgentBackend {
       ...(sysPromptFile ? ['--append-system-prompt-file', sysPromptFile] : []),
       ...(mcpConfigFile ? ['--mcp-config', mcpConfigFile] : []),
       ...(model ? ['--model', model] : []),
-      ...(resumeSessionId ? ['--resume', resumeSessionId] : [])
+      ...(resumeSessionId ? ['--resume', resumeSessionId, ...(forkSession ? ['--fork-session'] : [])] : [])
     ]
-    let sessionId = resumeSessionId ?? ''
+    let sessionId = forkSession ? '' : (resumeSessionId ?? '')
     let cliVersion = ''
     const turnStartedAt = Date.now()
     let sessionIdResolve: (sid: string) => void = () => {}
@@ -93,6 +94,14 @@ export function createClaudeBackend(): AgentBackend {
     const finish = (ok: boolean, response: string, error?: string) => {
       if (settled) return
       settled = true
+      if (forkSession && ok && (!sessionId || sessionId === resumeSessionId)) {
+        sessionId = ''
+        sessionIdResolve('')
+        const forkErr = 'claude --fork-session 未返回新会话 ID'
+        events.onTurnEnd({ response, ok: false, error: forkErr })
+        settle({ sessionId: '', response, ok: false, error: forkErr })
+        return
+      }
       events.onTurnEnd({ response, ok, error })
       settle({ sessionId, response, ok, error })
     }
@@ -180,6 +189,7 @@ export function createClaudeBackend(): AgentBackend {
     void runner.exited.then((exitInfo) => {
       cleanupTempFiles()
       if (!settled) {
+        if (forkSession && !sessionId) sessionIdResolve('')
         finish(
           exitInfo.code === 0,
           '',
@@ -187,9 +197,9 @@ export function createClaudeBackend(): AgentBackend {
         )
       }
     })
-    // init 30 秒没到也给个占位（后续 resume 用真实 id 或退化为新会话）
-    setTimeout(() => sessionIdResolve(sessionId || `unknown_${Date.now()}`), 30000)
-    return done.then(async (r) => ({ ...r, sessionId: (await sessionIdReady) || r.sessionId }))
+    // init 30 秒没到也给个占位（后续 resume 用真实 id 或退化为新会话；fork 失败时留空不占位）
+    setTimeout(() => sessionIdResolve(sessionId || (forkSession ? '' : `unknown_${Date.now()}`)), 30000)
+    return done.then(async (r) => ({ ...r, sessionId: r.ok ? ((await sessionIdReady) || r.sessionId) : '' }))
   }
 
   return {
@@ -200,18 +210,21 @@ export function createClaudeBackend(): AgentBackend {
     delegationTransport: 'mcp',
     // resumeSessionId 走 `claude --resume <id>`：每回合独立进程按 provider 落盘的会话恢复
     supportsResume: true,
+    // forkFromSessionId 走 `claude --resume <id> --fork-session`：克隆会话并生成新 sessionId
+    supportsFork: true,
     async probe() {
       const p = await probeCli('claude')
       return p.ok ? { ok: true, detail: `claude ${p.version}` } : { ok: false, detail: p.error ?? '未安装' }
     },
-    async start({ prompt, workdir, events: rawEvents, resumeSessionId, model, connection, thinking, systemPrompt, mcpEndpoint, turn }) {
+    async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, connection, thinking, systemPrompt, mcpEndpoint, turn }) {
       const dir = workdir || process.cwd()
       let own: Pick<CliJsonlRunner, 'kill'> | null = null
       // 每个回合都是独立进程：把它自己的回合身份绑到该进程的所有回调上，
       // 被杀掉的旧进程再吐终态也只会带着旧身份，被运行器丢弃。
-      const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, turnThinking?: ThinkingLevel) =>
-        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, connection, turnThinking ?? thinking, (r) => { own = r }, systemPrompt, mcpEndpoint)
-      const first = runTurn(prompt, resumeSessionId, turn)
+      const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, turnThinking?: ThinkingLevel, forkSession = false) =>
+        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, connection, turnThinking ?? thinking, (r) => { own = r }, systemPrompt, mcpEndpoint, forkSession)
+      const isForkStart = !resumeSessionId && !!forkFromSessionId
+      const first = runTurn(prompt, isForkStart ? forkFromSessionId : resumeSessionId, turn, undefined, isForkStart)
       const sidPromise = first.then((r) => r.sessionId).catch(() => '')
       // start() 在回合结束后才 resolve 与 zcode 语义不同——但接口允许：
       // session.send 的续聊发生在 start resolve 之后，天然串行。
