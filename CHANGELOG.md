@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-07
+
 ### 新增
 
 - **Studio Art Direction 工作台重构（renderer 全量）**：56px 左侧图标栏（rail-sidebar）+ `QuickCreateModal` 快速新建 + 三区工作台——任务详情改为 **MissionTree 统一任务树**（任务/脑内会议/会议三类节点收编一树，`missionTreeModel.ts` 归一建模）+ `RightDrawer` 右抽屉（状态流转/分叉/钉住/时长/Token 内联操作）+ `GoalStage` 目标舞台；脑内会议独立 `CouncilPane` 分栏（council.css）。视觉 100% 走 tokens.css 变量（零裸色/裸字号），动效尊重 prefers-reduced-motion；interaction-center 扩展交互面。三个 UI smoke（ui-focus/ui-task-state/ui-workflow-batch-a）同步改写。
