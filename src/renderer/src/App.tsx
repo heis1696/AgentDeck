@@ -85,10 +85,15 @@ export function App() {
   // parentTaskId 一刀切过滤——那会把它们从页签条上藏掉，只剩一个看不见的激活项。
   const rootTabs = useMemo(() => rootTabsOf(catalog, tabs), [catalog, tabs])
 
+  const [systemLight, setSystemLight] = useState(() => window.matchMedia('(prefers-color-scheme: light)').matches)
+
   useEffect(() => {
     const theme = settings?.theme ?? 'light'
     const mq = window.matchMedia('(prefers-color-scheme: light)')
-    const apply = () => document.documentElement.classList.toggle('light', theme === 'light' || (theme === 'system' && mq.matches))
+    const apply = () => {
+      setSystemLight(mq.matches)
+      document.documentElement.classList.toggle('light', theme === 'light' || (theme === 'system' && mq.matches))
+    }
     apply()
     if (theme === 'system') { mq.addEventListener('change', apply); return () => mq.removeEventListener('change', apply) }
   }, [settings?.theme])
@@ -271,7 +276,11 @@ export function App() {
   const publicList = useMemo(() => publicTasksOf(navigationEntries), [navigationEntries])
   const anyRunning = publicList.some((item) => item.status === 'running')
   const attentionCount = publicList.filter((item) => item.status === 'failed' || isParkedQueued(item)).length
-  const effectiveTheme = (settings?.theme ?? 'light') === 'dark' ? 'dark' : 'light'
+  const themePref = settings?.theme ?? 'light'
+  const effectiveTheme = themePref === 'dark' ? 'dark' : themePref === 'light' ? 'light' : (systemLight ? 'light' : 'dark')
+  const platform = bridge?.platform ?? ''
+  const isDetailView = view === 'detail' && Boolean(selected || selectedMeeting || activeId?.startsWith('meeting:'))
+  const showTitlebarTabs = isDetailView && rootTabs.length > 0
 
   const detailContent = selectedMeeting
     ? <MeetingDetail key={selectedMeeting.id} meeting={selectedMeeting} tasks={tasks} onDeleted={(id) => ui.closeTab(meetingRootId(id))} />
@@ -279,7 +288,7 @@ export function App() {
       ? <div className="data-state-banner" role="status"><span>{meetingsError ? `会议目录读取失败：${meetingsError}` : meetingsReady ? '会议记录不存在，不能替换为普通任务详情。' : '正在读取会议目录…'}</span><button className="btn" onClick={() => void refreshMeetings()}>重试</button></div>
       : selected ? <TaskDetail task={selected} tasks={tasks} onSelect={openTask} /> : null
 
-  return <div className="app" data-view={view}>
+  return <div className="app" data-view={view} data-platform={platform}>
     <ToastHost /><ConfirmHost /><TriageBar /><Palette open={paletteOpen} onClose={() => ui.palette.close()} commands={commands} />
     <QuickCreateModal
       open={quickCreateOpen}
@@ -298,44 +307,70 @@ export function App() {
         ui.openWorkspaces(tab)
       }}
     />
-    <aside className="sidebar rail-sidebar" aria-label="主导航">
-      <div className="brand" aria-label="AgentDeck"><span className="brand-mark">A</span></div>
-      <button className="new-task-btn rail-create-btn" type="button" onClick={goWorkspace} title="新建任务（Ctrl+N）" aria-label="新建任务"><Plus size={16} aria-hidden="true" /></button>
-      <nav className="nav" aria-label="主导航">
-        <button className={view === 'issues' || view === 'detail' ? 'active' : ''} aria-current={view === 'issues' || view === 'detail' ? 'page' : undefined} onClick={navWorkbench} title={rootTabs.length ? '工作台（恢复当前打开的 Issue）' : '工作台 · 新建任务'} aria-label="工作台">
-          <ListTodo size={18} aria-hidden="true" />
-          {anyRunning && <span className="rail-live-dot" aria-hidden="true" />}
-          <span className="nav-label">工作台</span>
-        </button>
-        <button className={view === 'board' ? 'active' : ''} aria-current={view === 'board' ? 'page' : undefined} onClick={() => nav('board')} title="看板" aria-label="看板">
-          <Kanban size={18} aria-hidden="true" />
-          {attentionCount > 0 && <span className="rail-badge" aria-hidden="true">{attentionCount > 99 ? '99+' : attentionCount}</span>}
-          <span className="nav-label">看板</span>
-        </button>
-        <div className="rail-divider" aria-hidden="true" />
-        <button className={view === 'workspaces' ? 'active' : ''} aria-current={view === 'workspaces' ? 'page' : undefined} onClick={() => ui.openWorkspaces()} title="工作区、开发规则与避坑记忆" aria-label="工作区"><FolderKanban size={17} aria-hidden="true" /><span className="nav-label">工作区</span></button>
-        <button className={view === 'agents' ? 'active' : ''} aria-current={view === 'agents' ? 'page' : undefined} onClick={() => nav('agents')} title="Agent 管理" aria-label="Agent"><Users size={17} aria-hidden="true" /><span className="nav-label">Agent</span></button>
-        <button className={view === 'automation' ? 'active' : ''} aria-current={view === 'automation' ? 'page' : undefined} onClick={() => nav('automation')} title="自动化" aria-label="自动化"><AlarmClock size={17} aria-hidden="true" /><span className="nav-label">自动化</span></button>
-        <button className={view === 'skills' ? 'active' : ''} aria-current={view === 'skills' ? 'page' : undefined} onClick={() => nav('skills')} title="扩展" aria-label="扩展"><Layers size={17} aria-hidden="true" /><span className="nav-label">扩展</span></button>
-        <button className={view === 'usage' ? 'active' : ''} aria-current={view === 'usage' ? 'page' : undefined} onClick={() => nav('usage')} title="用量" aria-label="用量"><Gauge size={17} aria-hidden="true" /><span className="nav-label">用量</span></button>
-        <button className={view === 'settings' ? 'active' : ''} aria-current={view === 'settings' ? 'page' : undefined} onClick={() => openSettings()} title="设置" aria-label="设置"><Settings size={17} aria-hidden="true" /><span className="nav-label">设置</span></button>
-      </nav>
-      <div className="rail-bottom">
-        <button
-          type="button"
-          className="rail-theme-btn"
-          onClick={() => void update({ theme: effectiveTheme === 'dark' ? 'light' : 'dark' })}
-          title={effectiveTheme === 'dark' ? '切换到浅色主题' : '切换到深色主题'}
-          aria-label="切换深浅主题"
-        >
-          {effectiveTheme === 'dark' ? <Sun size={16} aria-hidden="true" /> : <Moon size={16} aria-hidden="true" />}
-        </button>
-        <div className="sidebar-footer" title="本地引擎就绪"><span className="connection-dot" aria-hidden="true" /><span className="nav-label">本地引擎就绪</span></div>
+    <header className="app-titlebar" aria-label="窗口标题栏">
+      <div className={`app-titlebar-brand brand${showTitlebarTabs ? ' is-compact' : ''}`} aria-label="AgentDeck">
+        <span className="brand-mark">A</span>
+        {!showTitlebarTabs && <span className="app-titlebar-name">AgentDeck</span>}
       </div>
-    </aside>
-    <main className="main">
-      {meetingsError && <div className="data-state-banner" role="status"><span>会议目录读取失败，普通任务仍可使用：{meetingsError}</span><button type="button" className="btn" data-meetings-retry onClick={() => void refreshMeetings()}>重试会议目录</button></div>}
-      {view === 'workspaces' ? <WorkspacesView dir={workspaceDir} recent={recentWorkspaces} tab={workspacesTab} onTab={(tab) => ui.openWorkspaces(tab)} onChoose={chooseWorkspace} onPick={pickWorkspace} onRemoveRecent={removeRecentWorkspace} onChanged={() => setContextTick((t) => t + 1)} /> : view === 'agents' ? <AgentsView /> : view === 'automation' ? <AutomationView /> : view === 'skills' ? <ExtensionsView /> : view === 'settings' ? <SettingsView section={settingsSection} onSection={(section) => ui.openSettings(section)} /> : view === 'usage' ? <UsageView /> : view === 'board' ? <div className="tasks-column"><PageHeader title="看板" icon={<Kanban size={16} />} actions={<button className="command-trigger" type="button" onClick={() => ui.palette.open()} title="搜索任务（Ctrl+K）" aria-label="搜索任务" aria-keyshortcuts="Control+K Meta+K"><Search size={14} /> 搜索任务 <kbd><Command size={10} /> K</kbd></button>} /><BoardView tasks={tasks} onOpen={openInWorkbenchStage} onCreate={() => ui.quickCreate.open()} /></div> : view === 'detail' && (selected || selectedMeeting || activeId?.startsWith('meeting:')) ? <div className="tasks-column detail-page">{rootTabs.length > 0 && <TabBar tabs={rootTabs} tasks={navigationTasks} activeId={activeId} onSelect={openTask} onClose={(id) => ui.closeTab(id)} onCreate={() => ui.quickCreate.open()} />}{detailContent}</div> : <IssuesView tasks={navigationEntries} tabs={tabs} onOpen={openTask} onClose={(id) => ui.closeTab(id)} onBrowseAll={() => ui.navigate('board')}><WorkspaceView onCreated={(task) => openCreatedTask(task.id)} workspaceDir={workspaceDir} recentWorkspaces={recentWorkspaces} contextTick={contextTick} onPickWorkspace={pickWorkspace} onChooseWorkspace={chooseWorkspace} onOpenWorkspaces={(tab) => ui.openWorkspaces(tab)} /></IssuesView>}
-    </main>
+      <div className="app-titlebar-center">
+        {showTitlebarTabs ? (
+          <TabBar tabs={rootTabs} tasks={navigationTasks} activeId={activeId} onSelect={openTask} onClose={(id) => ui.closeTab(id)} onCreate={() => ui.quickCreate.open()} />
+        ) : (
+          <button
+            type="button"
+            className="app-titlebar-cmd"
+            onClick={() => ui.palette.open()}
+            title="搜索任务或跳转（Ctrl+K）"
+            aria-label="搜索任务或跳转"
+            aria-keyshortcuts="Control+K Meta+K"
+          >
+            <Search size={12} aria-hidden="true" />
+            <span>搜索任务、Issue 或命令…</span>
+            <kbd><Command size={10} aria-hidden="true" /> K</kbd>
+          </button>
+        )}
+      </div>
+      <div className="app-titlebar-drag" aria-hidden="true" />
+    </header>
+    <div className="app-body">
+      <aside className="sidebar rail-sidebar" aria-label="主导航">
+        <button className="new-task-btn rail-create-btn" type="button" onClick={goWorkspace} title="新建任务（Ctrl+N）" aria-label="新建任务"><Plus size={16} aria-hidden="true" /></button>
+        <nav className="nav" aria-label="主导航">
+          <button className={view === 'issues' || view === 'detail' ? 'active' : ''} aria-current={view === 'issues' || view === 'detail' ? 'page' : undefined} onClick={navWorkbench} title={rootTabs.length ? '工作台（恢复当前打开的 Issue）' : '工作台 · 新建任务'} aria-label="工作台">
+            <ListTodo size={18} aria-hidden="true" />
+            {anyRunning && <span className="rail-live-dot" aria-hidden="true" />}
+            <span className="nav-label">工作台</span>
+          </button>
+          <button className={view === 'board' ? 'active' : ''} aria-current={view === 'board' ? 'page' : undefined} onClick={() => nav('board')} title="看板" aria-label="看板">
+            <Kanban size={18} aria-hidden="true" />
+            {attentionCount > 0 && <span className="rail-badge" aria-hidden="true">{attentionCount > 99 ? '99+' : attentionCount}</span>}
+            <span className="nav-label">看板</span>
+          </button>
+          <div className="rail-divider" aria-hidden="true" />
+          <button className={view === 'workspaces' ? 'active' : ''} aria-current={view === 'workspaces' ? 'page' : undefined} onClick={() => ui.openWorkspaces()} title="工作区、开发规则与避坑记忆" aria-label="工作区"><FolderKanban size={17} aria-hidden="true" /><span className="nav-label">工作区</span></button>
+          <button className={view === 'agents' ? 'active' : ''} aria-current={view === 'agents' ? 'page' : undefined} onClick={() => nav('agents')} title="Agent 管理" aria-label="Agent"><Users size={17} aria-hidden="true" /><span className="nav-label">Agent</span></button>
+          <button className={view === 'automation' ? 'active' : ''} aria-current={view === 'automation' ? 'page' : undefined} onClick={() => nav('automation')} title="自动化" aria-label="自动化"><AlarmClock size={17} aria-hidden="true" /><span className="nav-label">自动化</span></button>
+          <button className={view === 'skills' ? 'active' : ''} aria-current={view === 'skills' ? 'page' : undefined} onClick={() => nav('skills')} title="扩展" aria-label="扩展"><Layers size={17} aria-hidden="true" /><span className="nav-label">扩展</span></button>
+          <button className={view === 'usage' ? 'active' : ''} aria-current={view === 'usage' ? 'page' : undefined} onClick={() => nav('usage')} title="用量" aria-label="用量"><Gauge size={17} aria-hidden="true" /><span className="nav-label">用量</span></button>
+          <button className={view === 'settings' ? 'active' : ''} aria-current={view === 'settings' ? 'page' : undefined} onClick={() => openSettings()} title="设置" aria-label="设置"><Settings size={17} aria-hidden="true" /><span className="nav-label">设置</span></button>
+        </nav>
+        <div className="rail-bottom">
+          <button
+            type="button"
+            className="rail-theme-btn"
+            onClick={() => void update({ theme: effectiveTheme === 'dark' ? 'light' : 'dark' })}
+            title={effectiveTheme === 'dark' ? '切换到浅色主题' : '切换到深色主题'}
+            aria-label="切换深浅主题"
+          >
+            {effectiveTheme === 'dark' ? <Sun size={16} aria-hidden="true" /> : <Moon size={16} aria-hidden="true" />}
+          </button>
+          <div className="sidebar-footer" title="本地引擎就绪"><span className="connection-dot" aria-hidden="true" /><span className="nav-label">本地引擎就绪</span></div>
+        </div>
+      </aside>
+      <main className="main">
+        {meetingsError && <div className="data-state-banner" role="status"><span>会议目录读取失败，普通任务仍可使用：{meetingsError}</span><button type="button" className="btn" data-meetings-retry onClick={() => void refreshMeetings()}>重试会议目录</button></div>}
+        {view === 'workspaces' ? <WorkspacesView dir={workspaceDir} recent={recentWorkspaces} tab={workspacesTab} onTab={(tab) => ui.openWorkspaces(tab)} onChoose={chooseWorkspace} onPick={pickWorkspace} onRemoveRecent={removeRecentWorkspace} onChanged={() => setContextTick((t) => t + 1)} /> : view === 'agents' ? <AgentsView /> : view === 'automation' ? <AutomationView /> : view === 'skills' ? <ExtensionsView /> : view === 'settings' ? <SettingsView section={settingsSection} onSection={(section) => ui.openSettings(section)} /> : view === 'usage' ? <UsageView /> : view === 'board' ? <div className="tasks-column"><PageHeader title="看板" icon={<Kanban size={16} />} actions={<button className="command-trigger" type="button" onClick={() => ui.palette.open()} title="搜索任务（Ctrl+K）" aria-label="搜索任务" aria-keyshortcuts="Control+K Meta+K"><Search size={14} /> 搜索任务 <kbd><Command size={10} /> K</kbd></button>} /><BoardView tasks={tasks} onOpen={openInWorkbenchStage} onCreate={() => ui.quickCreate.open()} /></div> : isDetailView ? <div className="tasks-column detail-page">{detailContent}</div> : <IssuesView tasks={navigationEntries} tabs={tabs} onOpen={openTask} onClose={(id) => ui.closeTab(id)} onBrowseAll={() => ui.navigate('board')}><WorkspaceView onCreated={(task) => openCreatedTask(task.id)} workspaceDir={workspaceDir} recentWorkspaces={recentWorkspaces} contextTick={contextTick} onPickWorkspace={pickWorkspace} onChooseWorkspace={chooseWorkspace} onOpenWorkspaces={(tab) => ui.openWorkspaces(tab)} /></IssuesView>}
+      </main>
+    </div>
   </div>
 }

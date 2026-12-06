@@ -1,5 +1,5 @@
 // AgentDeck 主进程入口
-import { app, BrowserWindow, Menu, Notification, Tray, ipcMain } from 'electron'
+import { app, BrowserWindow, Menu, Notification, Tray, ipcMain, nativeTheme } from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
 import { TaskStore } from './store'
@@ -175,7 +175,44 @@ function notifyTaskChanged(task: Task | null) {
   petController?.host.emitTaskChanged(task)
 }
 
+/** 集成标题栏总高 38px；Windows 原生控制按钮叠加层占 37px，让底部 1px 分割发丝线贯通左右不被遮断 */
+const TITLEBAR_OVERLAY_HEIGHT = 37
+
+function resolveWindowTheme(theme: AppSettings['theme'] | undefined): 'dark' | 'light' {
+  if (theme === 'dark') return 'dark'
+  if (theme === 'light') return 'light'
+  return nativeTheme.shouldUseDarkColors ? 'dark' : 'light'
+}
+
+function windowChromePalette(mode: 'dark' | 'light'): { backgroundColor: string; symbolColor: string } {
+  return mode === 'dark'
+    ? { backgroundColor: '#070709', symbolColor: '#9ca3b3' }
+    : { backgroundColor: '#efefe9', symbolColor: '#52535e' }
+}
+
+function applyWindowChrome(win: BrowserWindow | null, theme: AppSettings['theme'] | undefined): void {
+  const source: 'dark' | 'light' | 'system' = theme === 'dark' || theme === 'light' ? theme : 'system'
+  if (nativeTheme.themeSource !== source) nativeTheme.themeSource = source
+  if (!win || win.isDestroyed()) return
+  const palette = windowChromePalette(resolveWindowTheme(source))
+  try { win.setBackgroundColor(palette.backgroundColor) } catch { /* ignore */ }
+  if (process.platform === 'win32') {
+    try {
+      win.setTitleBarOverlay({
+        color: palette.backgroundColor,
+        symbolColor: palette.symbolColor,
+        height: TITLEBAR_OVERLAY_HEIGHT
+      })
+    } catch { /* ignore */ }
+  }
+}
+
 function createWindow() {
+  const themeSource: 'dark' | 'light' | 'system' =
+    settings?.theme === 'dark' || settings?.theme === 'light' ? settings.theme : 'system'
+  if (nativeTheme.themeSource !== themeSource) nativeTheme.themeSource = themeSource
+  const chrome = windowChromePalette(resolveWindowTheme(themeSource))
+
   mainWindow = new BrowserWindow({
     width: 1180,
     height: 760,
@@ -184,7 +221,19 @@ function createWindow() {
     minWidth: 980,
     minHeight: 560,
     autoHideMenuBar: true,
-    backgroundColor: '#0f1115',
+    backgroundColor: chrome.backgroundColor,
+    ...(process.platform === 'win32'
+      ? {
+          titleBarStyle: 'hidden' as const,
+          titleBarOverlay: {
+            color: chrome.backgroundColor,
+            symbolColor: chrome.symbolColor,
+            height: TITLEBAR_OVERLAY_HEIGHT
+          }
+        }
+      : process.platform === 'darwin'
+        ? { titleBarStyle: 'hiddenInset' as const }
+        : {}),
     icon: path.join(__dirname, '../../build/icon.png'),
     webPreferences: {
       preload: path.join(__dirname, '../preload/index.js'),
@@ -319,6 +368,9 @@ const initMain = async (): Promise<void> => {
   const storesReady = new Promise<void>((resolve) => { resolveStoresReady = resolve })
   ipcMain.handle('app:ready', () => storesReady)
   createWindow()
+  nativeTheme.on('updated', () => {
+    if (settings?.theme === 'system') applyWindowChrome(mainWindow, 'system')
+  })
   createTray()
   try {
     // Claim raw orphan runs before TaskStore performs restart migration. The
@@ -897,7 +949,10 @@ const initMain = async (): Promise<void> => {
     registerIpcHandlers({
       getWindow: () => mainWindow,
       get settings() { return settings },
-      setSettings: (next) => { settings = saveSettings(next) },
+      setSettings: (next) => {
+        settings = saveSettings(next)
+        applyWindowChrome(mainWindow, settings.theme)
+      },
       get sharedDir() { return resolveSharedDir() },
       store,
       runner,

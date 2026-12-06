@@ -15,15 +15,130 @@
   to { opacity: 1; transform: translateY(0) scale(1); }
 }
 
-/* ---- 1. Left Icon Rail (.app > .sidebar.rail-sidebar) ---- */
-.app > .sidebar.rail-sidebar {
+/* ---- 0. Custom Studio Titlebar (.app-titlebar) ---- */
+.app-titlebar {
+  position: relative;
+  z-index: 40;
+  flex: 0 0 38px;
+  height: 38px;
+  display: flex;
+  align-items: stretch;
+  background: var(--app-shell);
+  border-bottom: 1px solid var(--border);
+  user-select: none;
+  -webkit-app-region: drag;
+}
+
+.app[data-platform='win32'] .app-titlebar {
+  padding-right: 142px;
+}
+
+.app[data-platform='darwin'] .app-titlebar {
+  padding-left: 78px;
+}
+
+.app-titlebar-brand {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 0;
+  margin: 0;
+  padding: 0 14px;
+  border-bottom: 0;
+}
+
+.app-titlebar-brand.is-compact {
+  width: 56px;
+  padding: 0;
+  justify-content: center;
+  border-right: 1px solid var(--border-subtle);
+}
+
+.app-titlebar-brand .brand-mark {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-sm);
+  font-size: var(--text-caption);
+  letter-spacing: -0.02em;
+}
+
+.app-titlebar-name {
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-semibold);
+}
+
+.app-titlebar-center {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+
+.app-titlebar-drag {
+  flex: 0 1 28px;
+  min-width: 16px;
+  -webkit-app-region: drag;
+}
+
+.app-titlebar-cmd {
+  -webkit-app-region: no-drag;
+  margin-inline: auto;
+  width: min(360px, 100%);
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  transition:
+    border-color var(--duration-quick) var(--ease-in-out),
+    background var(--duration-quick) var(--ease-in-out),
+    color var(--duration-quick) var(--ease-in-out);
+}
+
+.app-titlebar-cmd:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+  color: var(--text-dim);
+}
+
+.app-titlebar-cmd > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.app-titlebar-cmd kbd {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--bg-inset);
+  color: var(--text-faint);
+  font-family: var(--mono);
+  font-size: var(--text-micro);
+}
+
+/* ---- 1. Left Icon Rail (.app-body > .sidebar.rail-sidebar) ---- */
+.app-body > .sidebar.rail-sidebar {
   position: relative;
   z-index: 30;
   width: 56px;
   min-width: 56px;
   max-width: 56px;
   flex: 0 0 56px;
-  padding: 10px 6px;
+  padding: 12px 6px 10px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -34,30 +149,13 @@
   overflow: visible;
 }
 
-.rail-sidebar .brand {
-  justify-content: center;
-  min-height: 40px;
-  padding: 2px 0 6px;
-  margin: 0;
-  width: 100%;
-  border-bottom: 0;
-}
-
-.rail-sidebar .brand-mark {
-  width: 32px;
-  height: 32px;
-  border-radius: var(--radius-md);
-  font-size: var(--text-body);
-  letter-spacing: -0.02em;
-}
-
 .rail-sidebar .rail-create-btn {
   width: 38px;
   height: 38px;
   min-width: 38px;
   min-height: 38px;
   padding: 0;
-  margin: 2px 0 6px;
+  margin: 0 0 6px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -247,12 +345,15 @@
 }
 
 @media (max-width: 640px) {
-  .app > .sidebar.rail-sidebar {
+  .app-body > .sidebar.rail-sidebar {
     width: 48px;
     min-width: 48px;
     max-width: 48px;
     flex: 0 0 48px;
     padding: 8px 4px;
+  }
+  .app-titlebar-brand.is-compact {
+    width: 48px;
   }
   .rail-sidebar .nav > button,
   .rail-sidebar .rail-create-btn {
@@ -263,21 +364,38 @@
   }
 }
 
-/* ---- 2. Top TabBar + Quick-Create Trigger ---- */
-.detail-page .tab-bar {
+/* ---- 2. Top TabBar + Quick-Create Trigger (Integrated in Titlebar) ---- */
+:is(.detail-page, .app-titlebar) .tab-bar {
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   gap: 4px;
-  min-height: 40px;
-  padding: 5px 12px 0;
+  flex: 1 1 0;
+  min-width: 0;
+  height: 100%;
+  min-height: 38px;
+  padding: 5px 10px 0;
   background: var(--app-shell);
   border-bottom: 1px solid var(--border);
 }
 
-.detail-page .tab-bar .tab {
+.app-titlebar .tab-bar {
+  padding: 5px 8px 0;
+  background: transparent;
+  border-bottom: 0;
+  -webkit-app-region: drag;
+}
+
+.app-titlebar .tab-bar .tab,
+.app-titlebar .tab-bar .tab-create-btn,
+.app-titlebar button {
+  -webkit-app-region: no-drag;
+}
+
+:is(.detail-page, .app-titlebar) .tab-bar .tab {
   position: relative;
-  max-width: 210px;
-  padding: 6px 10px;
+  max-width: 215px;
+  height: 32px;
+  padding: 0 10px;
   border: 1px solid transparent;
   border-bottom: 0;
   border-radius: var(--radius-sm) var(--radius-sm) 0 0;
@@ -290,17 +408,24 @@
     border-color var(--duration-quick) var(--ease-in-out);
 }
 
-.detail-page .tab-bar .tab:hover {
+:is(.detail-page, .app-titlebar) .tab-bar .tab:hover {
   background: var(--bg-hover);
   color: var(--text);
 }
 
-.detail-page .tab-bar .tab.active {
+:is(.detail-page, .app-titlebar) .tab-bar .tab.active {
+  height: 33px;
+  margin-bottom: -1px;
+  padding-bottom: 1px;
   border-color: var(--border);
-  background: var(--bg-raised);
+  background: var(--bg);
   color: var(--text);
   font-weight: var(--weight-semibold);
   box-shadow: inset 0 2px 0 var(--accent);
+}
+
+.app-titlebar .tab-create-btn {
+  margin: auto 2px auto 6px;
 }
 
 .tab-create-btn {
