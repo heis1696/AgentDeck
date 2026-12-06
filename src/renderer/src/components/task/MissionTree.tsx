@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { BrainCircuit, ChevronDown, ChevronRight, GitFork, MessagesSquare, PanelRight, Target, Waypoints, Zap } from 'lucide-react'
+import { BrainCircuit, ChevronDown, ChevronRight, FileCode2, GitFork, MessagesSquare, PanelRight, Target, Waypoints, Zap } from 'lucide-react'
 import type { Goal, Task } from '../../../../shared/types'
 import { GOAL_STATUS_LABELS, isParkedQueued, PARKED_QUEUED_LABEL, TASK_STATUS_LABELS } from '../../labels'
 import { countDescendantStats, type MissionTreeNode, type RelayChainEntry } from './missionTreeModel'
@@ -14,10 +14,17 @@ export interface MissionTreeProps {
   forkParent?: Task | null
   forkedChildren: Task[]
   goal: Goal | null
+  diffCount?: number
+  turnCount?: number
+  elapsedText?: string
+  tokenText?: string
   onSelectTask: (taskId: string) => void
   onFocusNode: (nodeId: string) => void
   onPinSplit: (node: MissionTreeNode) => void
   onOpenGoalCreate?: () => void
+  onOpenFiles?: () => void
+  onOpenMeeting?: () => void
+  onOpenFork?: () => void
 }
 
 function nodeStatusDot(status: string): string {
@@ -38,10 +45,17 @@ export function MissionTree({
   forkParent,
   forkedChildren,
   goal,
+  diffCount = 0,
+  turnCount,
+  elapsedText,
+  tokenText,
   onSelectTask,
   onFocusNode,
   onPinSplit,
-  onOpenGoalCreate
+  onOpenGoalCreate,
+  onOpenFiles,
+  onOpenMeeting,
+  onOpenFork
 }: MissionTreeProps) {
   // 谱系默认折叠，避免窄左树常态占用过多纵向空间
   const [lineageOpen, setLineageOpen] = useState(false)
@@ -103,16 +117,7 @@ export function MissionTree({
       ? (node.subtitle.includes(PARKED_QUEUED_LABEL) ? PARKED_QUEUED_LABEL : TASK_STATUS_LABELS[node.status as Task['status']])
       : ''
 
-    const descendantStats = countDescendantStats(tree)
-  const parkedChildrenCount = tree.children.filter((n) => n.kind === 'task' && n.subtitle.includes('等你启动')).length
-  const queuedNormalCount = Math.max(0, descendantStats.queued - parkedChildrenCount)
-  const workerSummaryTitle = [
-    descendantStats.running > 0 ? `${descendantStats.running} 执行中` : '',
-    queuedNormalCount > 0 ? `${queuedNormalCount} 排队` : '',
-    parkedChildrenCount > 0 ? `${parkedChildrenCount} 等待启动` : ''
-  ].filter(Boolean).join(' · ')
-
-  return (
+    return (
       <div key={node.id} className="wb-topo-branch">
         <div
           role="button"
@@ -185,8 +190,25 @@ export function MissionTree({
     parkedChildrenCount > 0 ? `${parkedChildrenCount} 等待启动` : ''
   ].filter(Boolean).join(' · ')
 
+  const isSingleNode = descendantStats.total === 0 && !hasLineage && !goal
+
   return (
     <aside className={`wb-mission-tree${collapsed ? ' is-collapsed' : ''}`} aria-label="任务执行导航树">
+      <div className="wb-tree-head">
+        <span className="wb-tree-head-title">
+          <Waypoints size={13} aria-hidden="true" />
+          <span>{isSingleNode ? '任务概览' : '执行拓扑'}</span>
+        </span>
+        {descendantStats.total > 0 ? (
+          <span className="wb-topo-stats" title={workerSummaryTitle || `${descendantStats.total} 节点`}>
+            {descendantStats.running > 0 ? `${descendantStats.running} 跑 / ` : ''}
+            {descendantStats.total} 子节点
+          </span>
+        ) : (
+          <span className="wb-topo-stats">单节点</span>
+        )}
+      </div>
+
       <div className="wb-tree-scroll">
         {hasLineage && (
           <div className="wb-lineage-wrap">
@@ -207,11 +229,11 @@ export function MissionTree({
               <div className="wb-lineage-box">
                 {relays.length > 1 && (
                   <div className="wb-relay-rail" aria-label="阶段接力">
-                    {relays.map((entry, idx) => (
+                    {relays.map((entry) => (
                       <button
                         key={entry.task.id}
                         type="button"
-                        className={`wb-relay-step${entry.task.id === rootTask.id ? ' is-active' : ''}`}
+                        className={`wb-relay-step${entry.task.id === rootTask.id ? ' is-current' : ''}`}
                         title={`第 ${entry.stage} 棒：${entry.task.title}${isParkedQueued(entry.task) ? `（${PARKED_QUEUED_LABEL}）` : ''}`}
                         onClick={() => onSelectTask(entry.task.id)}
                       >
@@ -239,19 +261,78 @@ export function MissionTree({
         )}
 
         <div className="wb-topo-section">
-          <div className="wb-tree-section-head">
-            <span>执行拓扑</span>
-            {descendantStats.total > 0 && (
-              <span className="wb-topo-stats" title={workerSummaryTitle || `${descendantStats.total} 节点`}>
-                {descendantStats.running > 0 ? `${descendantStats.running} 跑/` : ''}
-                {descendantStats.total} 子单
-              </span>
-            )}
-          </div>
           <div className="wb-topo-list">
             {renderNode(tree)}
           </div>
         </div>
+
+        {isSingleNode && (
+          <>
+            <div className="wb-single-summary">
+              <div className="wb-single-summary-row">
+                <span>执行后端</span>
+                <strong className="mono">{rootTask.backend}</strong>
+              </div>
+              {rootTask.thinking && (
+                <div className="wb-single-summary-row">
+                  <span>思考强度</span>
+                  <strong>{rootTask.thinking}</strong>
+                </div>
+              )}
+              {typeof turnCount === 'number' && (
+                <div className="wb-single-summary-row">
+                  <span>对话回合</span>
+                  <strong className="mono">{turnCount} 轮</strong>
+                </div>
+              )}
+              {elapsedText && (
+                <div className="wb-single-summary-row">
+                  <span>运行时长</span>
+                  <strong className="mono">{elapsedText}</strong>
+                </div>
+              )}
+              {tokenText && (
+                <div className="wb-single-summary-row">
+                  <span>累计用量</span>
+                  <strong className="mono">{tokenText}</strong>
+                </div>
+              )}
+              {diffCount > 0 && onOpenFiles && (
+                <button type="button" className="wb-single-summary-btn" onClick={onOpenFiles}>
+                  <FileCode2 size={12} aria-hidden="true" />
+                  <span>工作区改动 {diffCount} 个文件</span>
+                  <span>查看 →</span>
+                </button>
+              )}
+            </div>
+
+            <div className="wb-single-starters">
+              <div className="wb-single-starters-label">协作扩展</div>
+              {onOpenGoalCreate && !rootTask.parentTaskId && (
+                <button type="button" className="wb-single-starter-btn" onClick={onOpenGoalCreate}>
+                  <Target size={13} aria-hidden="true" />
+                  <span>开启目标模式</span>
+                  <span className="mono">/goal</span>
+                </button>
+              )}
+              {onOpenMeeting && (
+                <button type="button" className="wb-single-starter-btn" onClick={onOpenMeeting}>
+                  <MessagesSquare size={13} aria-hidden="true" />
+                  <span>召集团队会议</span>
+                  <span className="mono">/meeting</span>
+                </button>
+              )}
+              {onOpenFork && (
+                <button type="button" className="wb-single-starter-btn" onClick={onOpenFork}>
+                  <GitFork size={13} aria-hidden="true" />
+                  <span>横向派生新 Issue</span>
+                  <span className="mono">Fork</span>
+                </button>
+              )}
+              <p className="wb-single-note">派单、脑内会议或会议触发后将在此自动展开拓扑树。</p>
+            </div>
+          </>
+        )}
       </div>
 
       {goal ? (
@@ -274,18 +355,28 @@ export function MissionTree({
             <span className="wb-goal-dock-count">{goal.runCount}/{goal.maxRuns} 轮</span>
           </div>
           <div className="wb-goal-dock-bar">
-            <i style={{ width: `${Math.min(100, Math.round((goal.runCount / Math.max(1, goal.maxRuns)) * 100))}%` }} />
+            <span style={{ width: `${Math.min(100, Math.round((goal.runCount / Math.max(1, goal.maxRuns)) * 100))}%` }} />
           </div>
           <div className="wb-goal-dock-meta">
             <span>{GOAL_STATUS_LABELS[goal.status]}</span>
             <span>{goal.currentRunId ? '推进中' : '查看详情 →'}</span>
           </div>
         </div>
-      ) : onOpenGoalCreate && !rootTask.parentTaskId ? (
-        <button type="button" className="wb-goal-start-hint" onClick={onOpenGoalCreate}>
-          <Target size={13} aria-hidden="true" />
-          <span>开启目标模式（/goal）</span>
-        </button>
+      ) : (!isSingleNode && (onOpenGoalCreate || onOpenMeeting)) ? (
+        <div className="wb-tree-footer-actions">
+          {onOpenGoalCreate && !rootTask.parentTaskId && (
+            <button type="button" className="wb-tree-footer-btn" onClick={onOpenGoalCreate} title="开启目标模式 (/goal)">
+              <Target size={12} aria-hidden="true" />
+              <span>目标</span>
+            </button>
+          )}
+          {onOpenMeeting && (
+            <button type="button" className="wb-tree-footer-btn" onClick={onOpenMeeting} title="召集团队会议 (/meeting)">
+              <MessagesSquare size={12} aria-hidden="true" />
+              <span>会议</span>
+            </button>
+          )}
+        </div>
       ) : null}
     </aside>
   )

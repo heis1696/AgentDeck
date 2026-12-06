@@ -321,34 +321,40 @@ export function RightDrawer({
         <div id="wb-drawer-tabpanel" className="wb-drawer-body" role="tabpanel" aria-labelledby={`wb-drawer-tab-${tab}`}>
           {tab === 'files' && (
             <div className="wb-drawer-files">
-              <div className="wb-subseg" role="tablist">
-                <button type="button" role="tab" aria-selected={fileSubTab === 'changes'} className={`wb-subseg-btn${fileSubTab === 'changes' ? ' is-active' : ''}`} onClick={() => setFileSubTab('changes')}>
-                  <GitBranch size={12} aria-hidden="true" /> Git 改动
-                </button>
-                <button type="button" role="tab" aria-selected={fileSubTab === 'tree'} className={`wb-subseg-btn${fileSubTab === 'tree' ? ' is-active' : ''}`} onClick={() => setFileSubTab('tree')}>
-                  <FolderTree size={12} aria-hidden="true" /> 工作区文件
-                </button>
-                {activeFileEntry && (
-                  <button type="button" role="tab" aria-selected={fileSubTab === 'preview'} className={`wb-subseg-btn${fileSubTab === 'preview' ? ' is-active' : ''}`} onClick={() => setFileSubTab('preview')}>
-                    <FileCode2 size={12} aria-hidden="true" /> 代码预览
+              <div className="wb-drawer-subbar">
+                <div className="wb-subseg" role="tablist">
+                  <button type="button" role="tab" aria-selected={fileSubTab === 'changes'} className={`wb-subseg-btn${fileSubTab === 'changes' ? ' is-active' : ''}`} onClick={() => setFileSubTab('changes')}>
+                    <GitBranch size={12} aria-hidden="true" /> Git 改动
                   </button>
+                  <button type="button" role="tab" aria-selected={fileSubTab === 'tree'} className={`wb-subseg-btn${fileSubTab === 'tree' ? ' is-active' : ''}`} onClick={() => setFileSubTab('tree')}>
+                    <FolderTree size={12} aria-hidden="true" /> 工作区文件
+                  </button>
+                  {activeFileEntry && (
+                    <button type="button" role="tab" aria-selected={fileSubTab === 'preview'} className={`wb-subseg-btn${fileSubTab === 'preview' ? ' is-active' : ''}`} onClick={() => setFileSubTab('preview')}>
+                      <FileCode2 size={12} aria-hidden="true" /> 代码预览
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div className="wb-drawer-files-body">
+                {fileSubTab === 'preview' && activeFileEntry?.kind === 'file' ? (
+                  <div className="wb-drawer-code-wrap">
+                    <div className="wb-drawer-code-bar">
+                      <span className="mono">{activeFileEntry.payload.file}</span>
+                      <button type="button" className="btn ghost" onClick={() => { ui.dock.close(activeFileEntry.id, { rootId }); setFileSubTab('changes') }}>
+                        关闭预览
+                      </button>
+                    </div>
+                    <CodeViewer key={activeFileEntry.id} {...activeFileEntry.payload} />
+                  </div>
+                ) : fileSubTab === 'tree' && workdir ? (
+                  <div className="wb-drawer-scroll">
+                    <FilesPane taskId={focusedTask.id} workdir={workdir} />
+                  </div>
+                ) : (
+                  <GitSummary task={focusedTask} />
                 )}
               </div>
-              {fileSubTab === 'preview' && activeFileEntry?.kind === 'file' ? (
-                <div className="wb-drawer-code-wrap">
-                  <div className="wb-drawer-code-bar">
-                    <span className="mono">{activeFileEntry.payload.file}</span>
-                    <button type="button" className="btn ghost" onClick={() => { ui.dock.close(activeFileEntry.id, { rootId }); setFileSubTab('changes') }}>
-                      关闭预览
-                    </button>
-                  </div>
-                  <CodeViewer key={activeFileEntry.id} {...activeFileEntry.payload} />
-                </div>
-              ) : fileSubTab === 'tree' && workdir ? (
-                <FilesPane taskId={focusedTask.id} workdir={workdir} />
-              ) : (
-                <GitSummary task={focusedTask} />
-              )}
             </div>
           )}
 
@@ -392,19 +398,22 @@ export function RightDrawer({
 
           {tab === 'props' && (
             <div className="wb-drawer-props">
-              <div className="wb-subseg" role="tablist">
-                <button type="button" role="tab" aria-selected={propsSubTab === 'meta'} className={`wb-subseg-btn${propsSubTab === 'meta' ? ' is-active' : ''}`} onClick={() => setPropsSubTab('meta')}>
-                  属性与元数据
-                </button>
-                <button type="button" role="tab" aria-selected={propsSubTab === 'activity'} className={`wb-subseg-btn${propsSubTab === 'activity' ? ' is-active' : ''}`} onClick={() => setPropsSubTab('activity')}>
-                  动态 ({runs.length + comments.filter((c) => c.author.type === 'agent').length})
-                </button>
-                <button type="button" role="tab" aria-selected={propsSubTab === 'result'} className={`wb-subseg-btn${propsSubTab === 'result' ? ' is-active' : ''}`} onClick={() => setPropsSubTab('result')}>
-                  最终结果{focusedTask.result ? ' ●' : ''}
-                </button>
+              <div className="wb-drawer-subbar">
+                <div className="wb-subseg" role="tablist">
+                  <button type="button" role="tab" aria-selected={propsSubTab === 'meta'} className={`wb-subseg-btn${propsSubTab === 'meta' ? ' is-active' : ''}`} onClick={() => setPropsSubTab('meta')}>
+                    属性与元数据
+                  </button>
+                  <button type="button" role="tab" aria-selected={propsSubTab === 'activity'} className={`wb-subseg-btn${propsSubTab === 'activity' ? ' is-active' : ''}`} onClick={() => setPropsSubTab('activity')}>
+                    动态 ({runs.length + comments.filter((c) => c.author.type === 'agent').length})
+                  </button>
+                  <button type="button" role="tab" aria-selected={propsSubTab === 'result'} className={`wb-subseg-btn${propsSubTab === 'result' ? ' is-active' : ''}`} onClick={() => setPropsSubTab('result')}>
+                    最终结果{focusedTask.result ? ' ●' : ''}
+                  </button>
+                </div>
               </div>
 
-              {propsSubTab === 'meta' && (
+              <div className="wb-drawer-scroll">
+                {propsSubTab === 'meta' && (
                 <div className="wb-props-sections">
                   <section className="wb-prop-card">
                     <div className="wb-prop-head">
@@ -570,11 +579,12 @@ export function RightDrawer({
                 />
               )}
 
-              {propsSubTab === 'result' && (
-                <div className="result wb-drawer-result">
-                  {focusedTask.result ? <Markdown text={focusedTask.result} /> : <div className="list-empty">暂无最终结果</div>}
-                </div>
-              )}
+                {propsSubTab === 'result' && (
+                  <div className="result wb-drawer-result">
+                    {focusedTask.result ? <Markdown text={focusedTask.result} /> : <div className="list-empty">暂无最终结果</div>}
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </div>

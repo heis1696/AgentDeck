@@ -113,9 +113,17 @@ html:root :is(
   border-color: var(--focus-ring-color);
   box-shadow: var(--focus-halo);
 }
-/* detail.css 的 composer 选择器更深，单独配平（外框 .followup-shell 承担统一聚焦光晕，textarea 自身保持清爽）*/
-html:root .detail-page .detail-main > .followup textarea:focus { box-shadow: none; }
-html:root .detail-page .detail-main > .followup .followup-shell:focus-within { box-shadow: var(--focus-halo); }
+/* detail / workbench composer：光晕只画在外框卡片上，内部 textarea 保持清爽无内环 */
+html:root .detail-page .detail-main > .followup textarea:focus,
+html:root .wb-stage-compose .followup textarea:focus {
+  border-color: transparent;
+  box-shadow: none;
+}
+html:root .detail-page .detail-main > .followup .followup-shell:focus-within,
+html:root .wb-stage-compose .followup .followup-row:focus-within {
+  border-color: var(--border-focus);
+  box-shadow: var(--composer-shadow), var(--focus-halo);
+}
 
 /* 复合搜索框：光环画在外框上，内部 input 无边框，避免内外双环 */
 html:root :is(.issues-search, .market-search):focus-within {

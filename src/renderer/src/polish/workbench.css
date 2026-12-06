@@ -408,9 +408,9 @@
 
 /* ---- Zone 1: Left Mission Tree ---- */
 .wb-mission-tree {
-  flex: 0 0 236px;
-  width: 236px;
-  min-width: 236px;
+  flex: 0 0 248px;
+  width: 248px;
+  min-width: 248px;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -429,14 +429,34 @@
   border-right-width: 0;
 }
 
+.wb-tree-head {
+  flex: 0 0 44px;
+  height: 44px;
+  padding: 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.wb-tree-head-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-semibold);
+}
+
 .wb-tree-scroll {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-height: 0;
   overflow-y: auto;
-  padding: 12px 10px;
+  padding: 10px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 
 /* Collapsed-by-default Lineage Card */
@@ -818,11 +838,151 @@
 }
 
 .wb-goal-dock-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
   color: var(--text-faint);
   font-size: var(--text-micro);
+}
+
+.wb-goal-dock-meta > span {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Single-node non-empty summary & starters inside manually opened sidebar */
+.wb-single-summary {
+  padding: 10px 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wb-single-summary-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--text-micro);
+  color: var(--text-dim);
+}
+
+.wb-single-summary-row strong {
+  color: var(--text);
+  font-weight: var(--weight-semibold);
+}
+
+.wb-single-summary-btn {
+  margin-top: 2px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-raised);
+  color: var(--text);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: border-color var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out);
+}
+
+.wb-single-summary-btn > span:last-child {
+  margin-left: auto;
+  color: var(--accent);
+}
+
+.wb-single-summary-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.wb-single-starters {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.wb-single-starters-label {
+  padding: 2px 4px 0;
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+}
+
+.wb-single-starter-btn {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color var(--duration-quick) var(--ease-in-out), background var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out);
+}
+
+.wb-single-starter-btn:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.wb-single-starter-btn .mono {
+  margin-left: auto;
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+}
+
+.wb-single-note {
+  margin: 4px 4px 0;
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+  line-height: var(--leading-tight);
+}
+
+.wb-tree-footer-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.wb-tree-footer-btn {
+  flex: 1 1 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  cursor: pointer;
+  transition: border-color var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out), background var(--duration-quick) var(--ease-in-out);
+}
+
+.wb-tree-footer-btn:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+  color: var(--text);
 }
 
 .wb-goal-start-hint {
@@ -863,16 +1023,15 @@
 }
 
 .wb-stage-head {
-  flex: 0 0 auto;
+  flex: 0 0 48px;
   min-height: 48px;
-  padding: 7px 16px;
+  padding: 6px 18px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   border-bottom: 1px solid var(--border);
-  background: var(--header-bg);
-  backdrop-filter: blur(12px);
+  background: var(--bg);
 }
 
 .wb-stage-crumb-bar {
@@ -886,7 +1045,38 @@
 .wb-tree-toggle {
   flex: 0 0 auto;
   min-height: 28px;
-  padding: 0 7px;
+  padding: 0 8px;
+  gap: 5px;
+}
+
+.wb-tree-toggle.is-on {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--nav-active-border);
+}
+
+.wb-tree-count {
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+  font-family: var(--mono);
+  font-size: var(--text-micro);
+  font-variant-numeric: tabular-nums;
+}
+
+.wb-meta-inline {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-raised);
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+  white-space: nowrap;
 }
 
 .wb-stage-title {
@@ -1092,10 +1282,43 @@
   color: var(--accent);
 }
 
+.wb-run-rail {
+  padding: 0 32px 0 46px;
+  background: var(--bg-raised);
+}
+
+.wb-run-rail-inner {
+  width: 100%;
+  max-width: var(--chat-reading-max);
+  margin-inline: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.wb-stage-banners {
+  flex: 0 0 auto;
+  width: 100%;
+  max-width: calc(var(--chat-reading-max) + 78px);
+  margin-inline: auto;
+  padding: 10px 32px 2px 46px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wb-stage-banners .error-banner,
+.wb-stage-banners .integration-banner {
+  margin: 0;
+}
+
 .wb-approval-strip {
   flex: 0 0 auto;
-  padding: 8px 16px;
-  border-bottom: 1px solid color-mix(in srgb, var(--warn) 36%, var(--border));
+  padding: 9px 14px;
+  border: 1px solid color-mix(in srgb, var(--warn) 36%, var(--border));
+  border-left: 3px solid var(--warn);
+  border-radius: var(--radius-md);
   background: color-mix(in srgb, var(--warn) 8%, var(--bg-raised));
 }
 
@@ -1120,9 +1343,9 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  max-width: calc(var(--chat-reading-max) + 64px);
+  max-width: calc(var(--chat-reading-max) + 78px);
   margin-inline: auto;
-  padding: 6px 28px 6px 46px;
+  padding: 6px 32px 6px 46px;
   cursor: pointer;
   list-style: none;
   font-size: var(--text-caption);
@@ -1176,11 +1399,11 @@
 }
 
 .wb-handoff-body {
-  max-width: calc(var(--chat-reading-max) + 64px);
+  max-width: calc(var(--chat-reading-max) + 78px);
   max-height: 220px;
   overflow-y: auto;
   margin-inline: auto;
-  padding: 10px 28px 14px 46px;
+  padding: 10px 32px 14px 46px;
   border-top: 1px solid var(--border-subtle);
   font-size: var(--text-body);
 }
@@ -1230,8 +1453,8 @@
 /* ---- Floating Editorial Follow-up Composer (.wb-stage-compose) ---- */
 .wb-stage-compose {
   flex: 0 0 auto;
-  padding: 6px 28px 18px 46px;
-  background: linear-gradient(180deg, transparent 0%, color-mix(in srgb, var(--bg) 90%, transparent) 34%, var(--bg) 100%);
+  padding: 6px 32px 18px 46px;
+  background: linear-gradient(180deg, transparent 0%, color-mix(in srgb, var(--bg) 92%, transparent) 34%, var(--bg) 100%);
 }
 
 .wb-stage-compose .followup {
@@ -1686,9 +1909,82 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+  padding: 0;
+  gap: 0;
+}
+
+.wb-drawer-subbar {
+  flex: 0 0 auto;
+  padding: 9px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--bg-raised);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.wb-drawer-files-body {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.wb-drawer-scroll {
+  flex: 1 1 0;
+  min-height: 0;
   overflow-y: auto;
-  padding: 12px 14px;
+  padding: 12px 14px 18px;
+  display: flex;
+  flex-direction: column;
   gap: 12px;
+}
+
+/* Pin Git header & summary flush under drawer subbar — single scroll container below, zero sticky gap */
+.wb-drawer-files-body > .git-pane {
+  flex: 1 1 0;
+  min-height: 0;
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.git-pane-pinned {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px;
+  background: var(--bg-raised);
+  border-bottom: 1px solid var(--border);
+}
+
+.git-pane-pinned .git-pane-live {
+  margin: 0;
+}
+
+.git-pane-pinned .git-summary {
+  position: static;
+  padding: 2px 0 0;
+  border-bottom: 0;
+  background: transparent;
+}
+
+.git-pane-scroll {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 14px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 .wb-drawer-split {
@@ -1737,16 +2033,22 @@
 }
 
 .wb-drawer-code-wrap {
+  flex: 1 1 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  overflow: hidden;
 }
 
 .wb-drawer-code-bar {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-raised);
   font-size: var(--text-micro);
   color: var(--text-dim);
 }
@@ -1873,11 +2175,13 @@
 
 @media (max-width: 1040px) {
   .wb-mission-tree {
-    flex: 0 0 212px;
-    width: 212px;
-    min-width: 212px;
+    flex: 0 0 220px;
+    width: 220px;
+    min-width: 220px;
   }
   .wb-stage-compose,
+  .wb-stage-banners,
+  .wb-run-rail,
   .wb-handoff-summary,
   .wb-handoff-body {
     padding-left: 24px;
@@ -1900,7 +2204,12 @@
     flex-wrap: wrap;
     padding: 7px 10px;
   }
+  .wb-meta-inline {
+    display: none;
+  }
   .wb-stage-compose,
+  .wb-stage-banners,
+  .wb-run-rail,
   .wb-handoff-summary,
   .wb-handoff-body {
     padding-left: 14px;

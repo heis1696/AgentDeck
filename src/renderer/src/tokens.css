@@ -20,39 +20,39 @@
   /* 原生控件与滚动条跟随主题 */
   color-scheme: dark;
 
-  /* 克制双光源环境晕影（移除杂乱微点栅格） */
-  --canvas-aurora-a: rgba(110, 142, 255, 0.08);
-  --canvas-aurora-b: rgba(45, 212, 191, 0.045);
-  --canvas-aurora-c: rgba(167, 139, 250, 0.03);
+  /* 克制双光源环境晕影（极简哑光曜石，不泛蓝紫雾霾） */
+  --canvas-aurora-a: rgba(116, 143, 252, 0.025);
+  --canvas-aurora-b: rgba(45, 212, 191, 0.015);
+  --canvas-aurora-c: transparent;
   --canvas-dot: transparent;
-  --sidebar-glow: rgba(110, 142, 255, 0.12);
-  --header-bg: linear-gradient(180deg, rgba(20, 24, 34, 0.92) 0%, rgba(14, 17, 24, 0.88) 100%);
-  --surface-glass: rgba(16, 20, 29, 0.92);
-  --lane-bg: linear-gradient(180deg, rgba(18, 22, 31, 0.72) 0%, rgba(13, 16, 23, 0.56) 100%);
-  --nav-active-bg: linear-gradient(90deg, rgba(116, 143, 252, 0.18) 0%, rgba(116, 143, 252, 0.06) 100%);
+  --sidebar-glow: rgba(116, 143, 252, 0.04);
+  --header-bg: var(--bg);
+  --surface-glass: rgba(17, 17, 21, 0.94);
+  --lane-bg: linear-gradient(180deg, rgba(17, 17, 21, 0.84) 0%, rgba(11, 11, 14, 0.64) 100%);
+  --nav-active-bg: rgba(116, 143, 252, 0.12);
   --nav-active-border: rgba(116, 143, 252, 0.28);
-  --nav-pill-glow: 0 0 10px rgba(116, 143, 252, 0.55);
+  --nav-pill-glow: 0 0 10px rgba(116, 143, 252, 0.45);
 
-  /* Obsidian Craft 精密曜石四层表面 */
-  --app-shell: #080a0f;
-  --bg: #0d1016;
-  --bg-raised: #131720;
-  --bg-hover: #1a202c;
-  --bg-inset: #0a0d12;
-  --bg-input-focus: color-mix(in srgb, var(--bg-inset) 84%, var(--accent) 16%);
-  --bg-selected: #1c2436;
-  --bg-overlay: #161b26;
+  /* Obsidian Studio 中性曜石四层表面 */
+  --app-shell: #070709;
+  --bg: #0b0b0e;
+  --bg-raised: #111115;
+  --bg-hover: #1b1b22;
+  --bg-inset: #09090c;
+  --bg-input-focus: color-mix(in srgb, var(--bg-inset) 86%, var(--accent) 14%);
+  --bg-selected: #1d2030;
+  --bg-overlay: #16161b;
 
   /* 精密发丝边界与对比文字 */
-  --border: rgba(206, 218, 245, 0.11);
-  --border-strong: rgba(206, 218, 245, 0.21);
-  --border-subtle: rgba(206, 218, 245, 0.065);
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.155);
+  --border-subtle: rgba(255, 255, 255, 0.048);
   --border-focus: color-mix(in srgb, var(--accent) 68%, var(--border));
 
   /* 文字 */
-  --text: #eef2f8;
-  --text-dim: #9ba6ba;
-  --text-faint: #737e94;
+  --text: #f3f4f7;
+  --text-dim: #9ca3b3;
+  --text-faint: #6b7282;
 
   /* 品牌色：冷静饱满钴靛 */
   --accent: #748ffc;
@@ -108,9 +108,9 @@
   --type-meeting: #38bdf8;
 
   /* 玻璃斜面卡片、奖章焦点与阴影体系 */
-  --card-bg: linear-gradient(180deg, rgba(23, 28, 40, 0.96) 0%, rgba(18, 22, 32, 0.96) 100%);
-  --hero-card-bg: radial-gradient(ellipse 60% 100% at 8% 0%, rgba(116, 143, 252, 0.12), transparent 65%), linear-gradient(180deg, rgba(24, 29, 42, 0.98) 0%, rgba(17, 21, 30, 0.98) 100%);
-  --leader-card-bg: radial-gradient(ellipse 65% 90% at 0% 0%, rgba(116, 143, 252, 0.14), transparent 68%), linear-gradient(180deg, rgba(23, 28, 40, 0.96) 0%, rgba(18, 22, 32, 0.96) 100%);
+  --card-bg: linear-gradient(180deg, rgba(22, 22, 27, 0.98) 0%, rgba(17, 17, 21, 0.98) 100%);
+  --hero-card-bg: radial-gradient(ellipse 60% 100% at 8% 0%, rgba(116, 143, 252, 0.08), transparent 65%), linear-gradient(180deg, #16161b 0%, #111115 100%);
+  --leader-card-bg: radial-gradient(ellipse 65% 90% at 0% 0%, rgba(116, 143, 252, 0.09), transparent 68%), linear-gradient(180deg, #16161b 0%, #111115 100%);
   --card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 2px 10px rgba(0, 0, 0, 0.28);
   --card-shadow-hover: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 8px 22px rgba(0, 0, 0, 0.38), 0 0 0 1px rgba(116, 143, 252, 0.22);
   --btn-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 1px 3px rgba(2, 5, 16, 0.28);
@@ -137,11 +137,11 @@
   /* 气泡顶缘高光 */
   --bubble-inset: inset 0 1px 0 rgba(255, 255, 255, 0.06);
 
-  /* 编辑感极简画布：仅用户消息保留克制气泡，AI 输出直接落在画布上 */
-  --chat-reading-max: 780px;
+  /* 编辑感极简画布：居中 880px 统一轴线，仅用户消息保留克制气泡，AI 输出直接落在画布上 */
+  --chat-reading-max: 880px;
   --radius-bubble: 18px;
   --radius-bubble-tail: 6px;
-  --bubble-user-bg: rgba(255, 255, 255, 0.065);
+  --bubble-user-bg: rgba(255, 255, 255, 0.055);
   --bubble-user-border: rgba(255, 255, 255, 0.09);
   --bubble-user-shadow: none;
   --bubble-agent-bg: transparent;
@@ -151,17 +151,17 @@
   --bubble-agent-shadow: none;
   --chat-card-bg: rgba(255, 255, 255, 0.028);
   --chat-card-hover-bg: rgba(255, 255, 255, 0.048);
-  --composer-bg: #131823;
-  --composer-border: rgba(206, 218, 245, 0.13);
+  --composer-bg: #131318;
+  --composer-border: rgba(255, 255, 255, 0.11);
   --composer-bar-bg: transparent;
-  --composer-shadow: 0 12px 34px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.055);
-  --send-btn-bg: #f1f4fa;
+  --composer-shadow: 0 14px 36px rgba(0, 0, 0, 0.46), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --send-btn-bg: #f3f4f7;
   --send-btn-hover: #ffffff;
-  --send-btn-ink: #0f131c;
+  --send-btn-ink: #0b0b0e;
   --worklog-bg: transparent;
   --worklog-head-bg: transparent;
   --worklog-chip-bg: rgba(255, 255, 255, 0.055);
-  --code-bg: #0c0f17;
+  --code-bg: #0c0c10;
   --code-bar-bg: transparent;
   --code-inline-bg: rgba(255, 255, 255, 0.07);
   --avatar-ink: #ffffff;
@@ -245,8 +245,8 @@
   /* 滚动条（Chromium 覆盖式细滚动条：滑轨透明、滑块悬浮胶囊）*/
   --scrollbar-size: 10px;
   --scrollbar-size-thin: 8px;
-  --scrollbar-thumb: #3a3e45;
-  --scrollbar-thumb-hover: #4b5058;
+  --scrollbar-thumb: rgba(138, 144, 160, 0.28);
+  --scrollbar-thumb-hover: rgba(138, 144, 160, 0.48);
   --scrollbar-track: transparent;
 
   /* 控件高度（命中区统一：sm=顶栏/工具条，md=页头动作，lg=主 CTA）*/
@@ -325,38 +325,39 @@
 html.light {
   color-scheme: light;
 
-  --canvas-aurora-a: rgba(67, 83, 229, 0.055);
-  --canvas-aurora-b: rgba(13, 148, 136, 0.04);
+  --canvas-aurora-a: rgba(76, 98, 232, 0.025);
+  --canvas-aurora-b: rgba(13, 148, 136, 0.02);
   --canvas-aurora-c: transparent;
   --canvas-dot: transparent;
-  --sidebar-glow: rgba(67, 83, 229, 0.07);
-  --header-bg: linear-gradient(180deg, rgba(255, 255, 255, 0.96) 0%, rgba(248, 250, 253, 0.92) 100%);
-  --surface-glass: rgba(248, 250, 253, 0.92);
-  --lane-bg: linear-gradient(180deg, rgba(235, 239, 247, 0.72) 0%, rgba(241, 244, 250, 0.48) 100%);
-  --nav-active-bg: linear-gradient(90deg, rgba(67, 83, 229, 0.12) 0%, rgba(67, 83, 229, 0.04) 100%);
-  --nav-active-border: rgba(67, 83, 229, 0.22);
-  --nav-pill-glow: 0 0 8px rgba(67, 83, 229, 0.4);
+  --sidebar-glow: rgba(76, 98, 232, 0.035);
+  --header-bg: var(--bg);
+  --surface-glass: rgba(250, 250, 247, 0.94);
+  --lane-bg: linear-gradient(180deg, rgba(242, 242, 237, 0.78) 0%, rgba(247, 247, 243, 0.56) 100%);
+  --nav-active-bg: rgba(76, 98, 232, 0.09);
+  --nav-active-border: rgba(76, 98, 232, 0.24);
+  --nav-pill-glow: 0 0 8px rgba(76, 98, 232, 0.35);
 
-  --app-shell: #eceff5;
-  --bg: #f6f8fb;
+  /* Warm Alabaster 暖釉瓷白四层表面 */
+  --app-shell: #efefe9;
+  --bg: #fafaf7;
   --bg-raised: #ffffff;
-  --bg-hover: #eef2f8;
-  --bg-inset: #edf1f7;
+  --bg-hover: #f0f0ea;
+  --bg-inset: #f2f2ed;
   --bg-input-focus: #ffffff;
-  --bg-selected: #e3e9fa;
+  --bg-selected: #ebeef9;
   --bg-overlay: #ffffff;
 
-  --border: rgba(15, 23, 42, 0.09);
-  --border-strong: rgba(15, 23, 42, 0.17);
-  --border-subtle: rgba(15, 23, 42, 0.055);
+  --border: rgba(22, 22, 26, 0.085);
+  --border-strong: rgba(22, 22, 26, 0.17);
+  --border-subtle: rgba(22, 22, 26, 0.05);
   --border-focus: color-mix(in srgb, var(--accent) 55%, var(--border));
 
-  --text: #111827;
-  --text-dim: #475467;
-  --text-faint: #667085;
+  --text: #16161a;
+  --text-dim: #52535e;
+  --text-faint: #7d7f8b;
 
   /* 品牌色与缎面渐变 */
-  --accent: #4353e5;
+  --accent: #4c62e8;
   --accent-ink: #ffffff;
   --accent-soft: rgba(67, 83, 229, 0.1);
   --accent-glow: rgba(67, 83, 229, 0.2);
@@ -404,9 +405,9 @@ html.light {
   --violet-ink: #ffffff;
   --type-meeting: #0284c7;
 
-  --card-bg: linear-gradient(180deg, #ffffff 0%, #fcfdff 100%);
-  --hero-card-bg: radial-gradient(ellipse 60% 100% at 8% 0%, rgba(67, 83, 229, 0.065), transparent 65%), linear-gradient(180deg, #ffffff 0%, #fafbfe 100%);
-  --leader-card-bg: radial-gradient(ellipse 65% 90% at 0% 0%, rgba(67, 83, 229, 0.08), transparent 68%), linear-gradient(180deg, #ffffff 0%, #fafbfe 100%);
+  --card-bg: linear-gradient(180deg, #ffffff 0%, #fcfcfa 100%);
+  --hero-card-bg: linear-gradient(180deg, #ffffff 0%, #f7f7f3 100%);
+  --leader-card-bg: linear-gradient(180deg, #ffffff 0%, #f7f7f3 100%);
   --card-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 3px 10px rgba(15, 23, 42, 0.035);
   --card-shadow-hover: 0 8px 20px rgba(15, 23, 42, 0.08), 0 0 0 1px rgba(67, 83, 229, 0.16);
   --btn-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
@@ -429,27 +430,27 @@ html.light {
 
   --bubble-inset: inset 0 1px 0 rgba(255, 255, 255, 0.85);
 
-  --bubble-user-bg: rgba(15, 23, 42, 0.055);
-  --bubble-user-border: rgba(15, 23, 42, 0.085);
+  --bubble-user-bg: #f1f1ec;
+  --bubble-user-border: rgba(22, 22, 26, 0.08);
   --bubble-user-shadow: none;
   --bubble-agent-bg: transparent;
   --bubble-agent-border: transparent;
   --bubble-agent-final-bg: transparent;
   --bubble-agent-final-border: transparent;
   --bubble-agent-shadow: none;
-  --chat-card-bg: rgba(15, 23, 42, 0.026);
-  --chat-card-hover-bg: rgba(15, 23, 42, 0.045);
+  --chat-card-bg: rgba(22, 22, 26, 0.025);
+  --chat-card-hover-bg: rgba(22, 22, 26, 0.045);
   --composer-bg: #ffffff;
-  --composer-border: rgba(15, 23, 42, 0.12);
+  --composer-border: rgba(22, 22, 26, 0.12);
   --composer-bar-bg: transparent;
-  --composer-shadow: 0 8px 28px rgba(15, 23, 42, 0.07), 0 1px 3px rgba(15, 23, 42, 0.04);
-  --send-btn-bg: #111827;
-  --send-btn-hover: #1f2937;
+  --composer-shadow: 0 10px 28px rgba(22, 22, 26, 0.07), 0 1px 3px rgba(22, 22, 26, 0.04);
+  --send-btn-bg: #16161a;
+  --send-btn-hover: #27272e;
   --send-btn-ink: #ffffff;
   --worklog-bg: transparent;
   --worklog-head-bg: transparent;
-  --worklog-chip-bg: rgba(15, 23, 42, 0.055);
-  --code-bg: #f6f8fb;
+  --worklog-chip-bg: rgba(22, 22, 26, 0.055);
+  --code-bg: #f4f4ef;
   --code-bar-bg: transparent;
   --code-inline-bg: rgba(15, 23, 42, 0.06);
   --avatar-ink: #ffffff;
@@ -464,8 +465,8 @@ html.light {
 
   --scrim: rgba(20, 24, 38, 0.34);
 
-  --scrollbar-thumb: #c8cfe0;
-  --scrollbar-thumb-hover: #a5aec6;
+  --scrollbar-thumb: rgba(22, 22, 26, 0.18);
+  --scrollbar-thumb-hover: rgba(22, 22, 26, 0.34);
 
   --teal-line: color-mix(in srgb, var(--accent) 34%, transparent);
 

@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from 'react'
 import {
+  AlertTriangle,
+  BrainCircuit,
   ChevronDown,
   ChevronRight,
   Copy,
   FileCode2,
   FolderOpen,
   GitFork,
+  GitMerge,
   Info,
   MessagesSquare,
   PanelLeft,
@@ -17,6 +20,8 @@ import {
   Square,
   Target,
   Trash2,
+  Users,
+  Wrench,
   X
 } from 'lucide-react'
 import type { Goal, Task } from '../../../shared/types'
@@ -25,7 +30,7 @@ import type { Meeting } from '../../../shared/meeting'
 import type { InnerCouncilRecord } from '../../../shared/inner-council'
 import { currentGitChanges, currentGitSnapshot } from '../../../shared/git-snapshot'
 import type { SkillMeta } from '../../../shared/skills'
-import { bridge } from '../api'
+import { bridge, fmtDuration, fmtTime, fmtTokens } from '../api'
 import { isParkedQueued, PARKED_QUEUED_LABEL, TASK_STATUS_LABELS } from '../labels'
 import { taskService } from '../task-service'
 import { isComposingKey, ui } from '../ui/interaction-center'
@@ -61,7 +66,7 @@ import {
   wrapSkillDirective,
   type LocalCommandKey
 } from './task/SkillMenu'
-import { TurnTimeline } from './task/TurnTimeline'
+import { FOLLOW_EPSILON, TurnTimeline } from './task/TurnTimeline'
 import { buildMissionTree, buildRelayChain, findBreadcrumb, flattenMissionNodes, type MissionTreeNode } from './task/missionTreeModel'
 
 function walkToRootTask(task: Task, tasks: readonly Task[]): Task {
@@ -97,7 +102,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const [agents, setAgents] = useState<AgentInfo[]>([])
   const [skills, setSkills] = useState<SkillMeta[]>([])
 
-  const [treeCollapsed, setTreeCollapsed] = useState(false)
+  const [manualTreeOverride, setManualTreeOverride] = useState<boolean | null>(null)
   const [drawerTab, setDrawerTab] = useState<DrawerTab | null>(null)
   const [propsFocus, setPropsFocus] = useState<'meta' | 'activity' | 'result'>('meta')
   const [drawerFocusSeq, setDrawerFocusSeq] = useState(0)
@@ -106,6 +111,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const propsTriggerRef = useRef<HTMLButtonElement>(null)
   const lastDrawerTriggerRef = useRef<HTMLElement | null>(null)
   const [viewportWidth, setViewportWidth] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : 1280))
+  const [nowTick, setNowTick] = useState(() => Date.now())
 
   const [renaming, setRenaming] = useState(false)
   const [renameDraft, setRenameDraft] = useState('')
@@ -119,7 +125,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const [interruptOpen, setInterruptOpen] = useState(false)
   const [interruptBusy, setInterruptBusy] = useState(false)
 
-  // 切根任务时抽屉默认回归关闭，避免跨单继承上一个任务的浮层
+  // 切根任务时抽屉默认回归关闭，避免跨单继承上一个任务的浮层；拓扑恢复自适应
   const prevRootRef = useRef(rootId)
   const reportedMeetingRef = useRef<string | null>(null)
   const meetingOpenRef = useRef(false)
@@ -127,6 +133,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   if (prevRootRef.current !== rootId) {
     prevRootRef.current = rootId
     reportedMeetingRef.current = null
+    if (manualTreeOverride !== null) setManualTreeOverride(null)
     if (drawerTab !== null) setDrawerTab(null)
     if (renaming) setRenaming(false)
   }
@@ -271,6 +278,8 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     [attachedMeetings, councils, rootTask, tasks]
   )
   const treeNodes = useMemo(() => flattenMissionNodes(tree), [tree])
+  const hasTopology = tree.children.length > 0 || relays.length > 1 || !!forkParent || forkedChildren.length > 0 || !!activeGoal
+  const treeCollapsed = manualTreeOverride !== null ? !manualTreeOverride : !hasTopology
 
   const storedFocus = useInteractionSelector((state) => state.stageFocusByRoot[rootId])
   const defaultFocus = task.id !== rootId ? task.id : rootId
@@ -312,7 +321,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     if (dockCount > 0 && dockSig !== lastDockSigRef.current) {
       lastDockSigRef.current = dockSig
       setDrawerTab('split')
-      if (viewportWidth <= 960) setTreeCollapsed(true)
+      if (viewportWidth <= 960) setManualTreeOverride(false)
     } else if (dockCount === 0) {
       lastDockSigRef.current = dockSig
     }
@@ -328,27 +337,28 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     if (next === 'props' && focusProps) setPropsFocus(focusProps)
     setDrawerTab((prev) => {
       const target = prev === next && !focusProps ? null : next
-      if (target && viewportWidth <= 960) setTreeCollapsed(true)
+      if (target && viewportWidth <= 960) setManualTreeOverride(false)
       return target
     })
   }, [viewportWidth])
 
   const switchDrawerFromInside = useCallback((next: DrawerTab) => {
     setDrawerTab(next)
-    if (viewportWidth <= 960) setTreeCollapsed(true)
+    if (viewportWidth <= 960) setManualTreeOverride(false)
   }, [viewportWidth])
 
   const handleToggleTree = useCallback(() => {
-    setTreeCollapsed((prev) => {
-      const next = !prev
-      if (!next && viewportWidth <= 960) setDrawerTab(null)
-      return next
+    setManualTreeOverride((prev) => {
+      const currentlyOpen = prev !== null ? prev : hasTopology
+      const nextOpen = !currentlyOpen
+      if (nextOpen && viewportWidth <= 960) setDrawerTab(null)
+      return nextOpen
     })
-  }, [viewportWidth])
+  }, [hasTopology, viewportWidth])
 
   const handleFocusNode = useCallback((nodeId: string) => {
     ui.focusStageNode(rootId, nodeId)
-    if (viewportWidth <= 700) setTreeCollapsed(true)
+    if (viewportWidth <= 700) setManualTreeOverride(false)
   }, [rootId, viewportWidth])
 
   const handleMeetingReport = useCallback((meeting: Meeting | null) => {
@@ -377,7 +387,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
       )
     }
     setDrawerTab('split')
-    if (viewportWidth <= 960) setTreeCollapsed(true)
+    if (viewportWidth <= 960) setManualTreeOverride(false)
   }, [dockRootId, rootId, viewportWidth])
 
   const pinWorkerSplit = useCallback((workerTaskId: string, title: string) => {
@@ -386,7 +396,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
       { rootId: dockRootId }
     )
     setDrawerTab('split')
-    if (viewportWidth <= 960) setTreeCollapsed(true)
+    if (viewportWidth <= 960) setManualTreeOverride(false)
   }, [dockRootId, viewportWidth])
 
   // Ctrl+1..4 快捷打开/切换右侧抽屉并将焦点移入抽屉页签（与键盘契约一致）
@@ -401,7 +411,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
       if (next === 'props' && focusProps) setPropsFocus(focusProps)
       setDrawerTab(next)
       setDrawerFocusSeq((seq) => seq + 1)
-      if (viewportWidth <= 960) setTreeCollapsed(true)
+      if (viewportWidth <= 960) setManualTreeOverride(false)
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (isComposingKey(event)) return
@@ -415,12 +425,47 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [viewportWidth])
 
+  useEffect(() => {
+    if (focusedTask.status !== 'running' && rootTask.status !== 'running') return
+    const timer = window.setInterval(() => setNowTick(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [focusedTask.status, rootTask.status])
+
   // 时间线滚动与跟随
   const logRef = useRef<HTMLDivElement>(null!)
+  const navFrameRef = useRef(0)
   const [following, setFollowing] = useState(true)
   const [activeNav, setActiveNav] = useState(0)
   const followingRef = useRef(true)
   followingRef.current = following
+
+  useEffect(() => () => {
+    if (navFrameRef.current) cancelAnimationFrame(navFrameRef.current)
+  }, [])
+
+  const updateActiveNav = useCallback(() => {
+    const el = logRef.current
+    if (!el) return
+    const nodes = Array.from(el.querySelectorAll<HTMLElement>('.turn[data-turn-idx]'))
+    if (!nodes.length) {
+      setActiveNav(0)
+      return
+    }
+    if (el.scrollHeight - el.scrollTop - el.clientHeight < FOLLOW_EPSILON) {
+      setActiveNav(Number(nodes[nodes.length - 1].dataset.turnIdx ?? '0'))
+      return
+    }
+    const threshold = el.getBoundingClientRect().top + Math.max(48, el.clientHeight * 0.28)
+    let activeIdx = Number(nodes[0].dataset.turnIdx ?? '0')
+    for (const node of nodes) {
+      if (node.getBoundingClientRect().top <= threshold) {
+        activeIdx = Number(node.dataset.turnIdx ?? '0')
+      } else {
+        break
+      }
+    }
+    setActiveNav(activeIdx)
+  }, [])
 
   useEffect(() => {
     setFollowing(true)
@@ -431,21 +476,29 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     if (!followingRef.current) return
     const el = logRef.current
     if (el) el.scrollTop = el.scrollHeight
-  }, [turns.length, events.length, focusedTask.id])
+    updateActiveNav()
+  }, [turns.length, events.length, focusedTask.id, updateActiveNav])
 
   const handleLogScroll = useCallback(() => {
     const el = logRef.current
     if (!el) return
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < FOLLOW_EPSILON
     setFollowing(nearBottom)
-  }, [])
+    if (!navFrameRef.current) {
+      navFrameRef.current = requestAnimationFrame(() => {
+        navFrameRef.current = 0
+        updateActiveNav()
+      })
+    }
+  }, [updateActiveNav])
 
   const followLatest = useCallback(() => {
     setFollowing(true)
     const el = logRef.current
     if (!el) return
     scrollElementTo(el, el.scrollHeight)
-  }, [])
+    if (turns.length) setActiveNav(turns.length - 1)
+  }, [turns.length])
 
   const navigateToTurn = useCallback((index: number) => {
     setActiveNav(index)
@@ -774,7 +827,53 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const compactOverlayOpen = (drawerTab !== null && viewportWidth <= 1160) || (!treeCollapsed && viewportWidth <= 700)
   const isChildView = focusedNode?.kind === 'task' && focusedTask.id !== rootId
   const isMemberView = focusedNode?.kind === 'council_member'
-  const showFollowUpComposer = focusedNodeId !== 'goal' && !activeCouncil && !activeMeeting && !isChildView && !isMemberView
+  const showTaskContext = focusedNodeId !== 'goal' && !activeCouncil && !activeMeeting
+  const showFollowUpComposer = showTaskContext && !isChildView && !isMemberView
+
+  useEffect(() => {
+    const el = composerRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(el.scrollHeight, 180)}px`
+  }, [prompt, rootId, showFollowUpComposer])
+
+  const focusedElapsed = focusedTask.startedAt ? Math.max(0, (focusedTask.endedAt ?? nowTick) - focusedTask.startedAt) : 0
+  const rootElapsed = rootTask.startedAt ? Math.max(0, (rootTask.endedAt ?? nowTick) - rootTask.startedAt) : 0
+  const rootElapsedText = rootElapsed > 0 ? fmtDuration(rootElapsed) : undefined
+  const rootTokenText = useMemo(() => {
+    const u = rootTask.usage
+    if (!u) return undefined
+    const total = Math.max(u.totalTokens || 0, (u.inputTokens || 0) + (u.outputTokens || 0))
+    return total > 0 ? `${fmtTokens(total)} tokens` : undefined
+  }, [rootTask.usage])
+
+  const currentActivity = useMemo(() => {
+    for (let i = events.length - 1; i >= 0; i--) {
+      const ev = events[i]
+      if (ev.kind !== 'tool' || !ev.text) continue
+      const data = ev.data as { phase?: string; args?: string } | undefined
+      const firstArg = data?.args ? data.args.split('\n')[0].trim().slice(0, 64) : ''
+      return {
+        started: data?.phase === 'started',
+        label: firstArg ? `${ev.text} · ${firstArg}` : ev.text,
+        title: data?.args ? `${ev.text}: ${data.args}` : ev.text
+      }
+    }
+    return null
+  }, [events])
+  const lastEventAt = events.length ? events[events.length - 1].ts : 0
+  const runningWorkersCount = useMemo(
+    () => tasks.filter((item) => item.parentTaskId === rootId && item.status === 'running').length,
+    [rootId, tasks]
+  )
+  const runningCouncil = useMemo(
+    () => councils.find((item) => item.status === 'running') ?? null,
+    [councils]
+  )
+  const showRunRail = showTaskContext && (focusedTask.status === 'running' || focusedTask.status === 'queued')
+  const showErrorBanner = showTaskContext && focusedTask.status === 'failed' && Boolean(focusedTask.error)
+  const showIntegrationBanner = showTaskContext && Boolean(currentIntegration?.note)
+  const showHandoffBrief = showTaskContext && (isChildView || isMemberView || Boolean(focusedTask.handoff) || turns.length > 2)
 
   return (
     <div className="detail detail-page wb-shell">
@@ -788,10 +887,17 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
         forkParent={forkParent}
         forkedChildren={forkedChildren}
         goal={activeGoal}
+        diffCount={diffTotal}
+        turnCount={turns.length}
+        elapsedText={rootElapsedText}
+        tokenText={rootTokenText}
         onSelectTask={(id: string) => onSelect(id)}
         onFocusNode={handleFocusNode}
         onPinSplit={handlePinSplit}
         onOpenGoalCreate={() => setGoalCreateOpen(true)}
+        onOpenFiles={() => openDrawer('files')}
+        onOpenMeeting={() => setMeetingOpen(true)}
+        onOpenFork={() => setForkOpen(true)}
       />
 
       <div className="wb-stage">
@@ -799,12 +905,13 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
           <div className="wb-stage-crumb-bar">
             <button
               type="button"
-              className="btn mini ghost wb-tree-toggle"
+              className={`btn mini ghost wb-tree-toggle${!treeCollapsed ? ' is-on' : ''}`}
               onClick={handleToggleTree}
-              title={treeCollapsed ? '展开任务树' : '收起任务树'}
-              aria-label={treeCollapsed ? '展开任务树' : '收起任务树'}
+              title={treeCollapsed ? (hasTopology ? '展开执行拓扑' : '展开任务概览与协作扩展') : '收起侧栏'}
+              aria-label={treeCollapsed ? '展开执行拓扑' : '收起执行拓扑'}
             >
               {treeCollapsed ? <PanelLeft size={14} aria-hidden="true" /> : <PanelLeftClose size={14} aria-hidden="true" />}
+              {treeCollapsed && hasTopology && treeNodes.length > 1 && <span className="wb-tree-count">{treeNodes.length}</span>}
             </button>
 
             {focusedNodeId === rootId ? (
@@ -858,6 +965,12 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
                   ))
                 )}
               </nav>
+            )}
+
+            {showTaskContext && (
+              <span className="wb-meta-inline mono" title={`执行后端 ${focusedTask.backend}`}>
+                {focusedTask.backend}{focusedTask.thinking ? ` · 思考:${focusedTask.thinking}` : ''}
+              </span>
             )}
 
             <span className={`wb-status-pill is-${statusTone}`}>
@@ -937,18 +1050,117 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
           </div>
         </header>
 
-        {permission && (
-          <div className="wb-approval-strip">
-            <PermissionPrompt permission={permission} onAnswer={answerPermission} busy={permissionBusy} />
-            {permissionError && <div className="wb-approval-msg is-err">{permissionError}</div>}
-            {permissionNotice && <div className="wb-approval-msg">{permissionNotice}</div>}
+        {showRunRail && (
+          <div className={`run-rail wb-run-rail status-${focusedTask.status}${focusedTask.status === 'running' ? ' is-live' : ''}`} role="status" aria-live="polite">
+            <div className="wb-run-rail-inner">
+              <span className="run-rail-pulse" aria-hidden="true" />
+              <strong className="run-rail-state">{statusLabel}</strong>
+              {currentActivity && (
+                <>
+                  <span className="run-rail-sep" aria-hidden="true">·</span>
+                  <span className="run-rail-item is-activity" aria-hidden="true" title={currentActivity.title}>
+                    {currentActivity.started && <Wrench size={11} aria-hidden="true" />}
+                    {currentActivity.label}
+                  </span>
+                </>
+              )}
+              <span className="run-rail-item" aria-hidden="true">
+                {focusedTask.status === 'running'
+                  ? `已用 ${fmtDuration(focusedElapsed)}`
+                  : isParkedQueued(focusedTask) ? '等你启动' : '等待调度'}
+              </span>
+              <span className="run-rail-sep" aria-hidden="true">·</span>
+              <span className="run-rail-item">{turns.length} 回合</span>
+              {lastEventAt > 0 && (
+                <>
+                  <span className="run-rail-sep" aria-hidden="true">·</span>
+                  <span className="run-rail-item" aria-hidden="true">最近事件 {fmtTime(lastEventAt)}</span>
+                </>
+              )}
+              {runningWorkersCount > 0 && (
+                <>
+                  <span className="run-rail-sep" aria-hidden="true">·</span>
+                  <span className="run-rail-item is-squad" aria-hidden="true">
+                    <Users size={11} aria-hidden="true" /> {runningWorkersCount} 队员运行中
+                  </span>
+                </>
+              )}
+              {runningCouncil && (
+                <>
+                  <span className="run-rail-sep" aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    className="run-rail-item is-squad"
+                    onClick={() => handleFocusNode(`council:${runningCouncil.id}`)}
+                    title={`打开脑内会议：${runningCouncil.topic}`}
+                  >
+                    <BrainCircuit size={11} aria-hidden="true" /> 脑内会议 {runningCouncil.currentRound}/{runningCouncil.plannedRounds}
+                  </button>
+                </>
+              )}
+            </div>
+            <span className="run-rail-bar" aria-hidden="true"><i /></span>
           </div>
         )}
 
-        {focusedNodeId !== 'goal' && !activeCouncil && !activeMeeting && (
+        {(permission || showErrorBanner || showIntegrationBanner) && (
+          <div className="wb-stage-banners">
+            {permission && (
+              <div className="wb-approval-strip">
+                <PermissionPrompt permission={permission} onAnswer={answerPermission} busy={permissionBusy} />
+                {permissionError && <div className="wb-approval-msg is-err">{permissionError}</div>}
+                {permissionNotice && <div className="wb-approval-msg">{permissionNotice}</div>}
+              </div>
+            )}
+
+            {showErrorBanner && (
+              <div className="error-banner">
+                <div className="error-head">
+                  <AlertTriangle size={14} className="error-icon" aria-hidden="true" />
+                  <span className="error-title">{focusedTask.failure?.title ?? '执行失败'}</span>
+                  {focusedTask.failure?.code && <span className="failure-code">{focusedTask.failure.code}</span>}
+                  {focusedTask.failure?.retryable && <span className="failure-retryable">可重试</span>}
+                  <button
+                    type="button"
+                    className="error-copy"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(focusedTask.error ?? '')
+                      ui.toast.success('错误原文已复制')
+                    }}
+                  >
+                    复制错误
+                  </button>
+                </div>
+                {focusedTask.failure?.hint && <div className="error-hint">{focusedTask.failure.hint}</div>}
+                <details className="failure-raw">
+                  <summary>错误原文</summary>
+                  <pre>{focusedTask.error}</pre>
+                </details>
+              </div>
+            )}
+
+            {showIntegrationBanner && currentIntegration?.note && (
+              <div className={`integration-banner${currentIntegration.note.includes('未完成') ? ' warn' : ''}`}>
+                <GitMerge size={13} aria-hidden="true" />
+                <span>{currentIntegration.note}</span>
+                {currentIntegration.branch && (focusedTask.worktree?.path || rootTask.workdir) && (
+                  <button
+                    type="button"
+                    className="mini link"
+                    onClick={() => void bridge.openPath(focusedTask.worktree?.path || rootTask.workdir)}
+                  >
+                    打开仓库
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {showHandoffBrief && (
           <details className="wb-handoff-brief">
             <summary className="wb-handoff-summary">
-              <span className="wb-handoff-tag">交接摘要</span>
+              <span className="wb-handoff-tag">{isChildView ? '派单指令' : '交接摘要'}</span>
               <span className="wb-handoff-meta">{focusedTask.backend}{focusedTask.thinking ? ` · 思考:${focusedTask.thinking}` : ''}</span>
               <span className="wb-handoff-preview">{focusedTask.prompt.replace(/\s+/g, ' ').slice(0, 120)}</span>
               <ChevronDown size={12} className="wb-handoff-caret" aria-hidden="true" />
@@ -1137,7 +1349,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
           aria-hidden="true"
           onClick={() => {
             setDrawerTab(null)
-            if (viewportWidth <= 700) setTreeCollapsed(true)
+            if (viewportWidth <= 700) setManualTreeOverride(false)
           }}
         />
       )}

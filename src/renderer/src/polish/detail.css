@@ -1442,7 +1442,9 @@ html:root :is(.detail-body, .result, .git-pane, .issue-timeline, .float-window)
   max-width: none;
   margin-inline: 0;
 }
-.detail-page .detail-main > .detail-body > :is(.log.chat, .result, .git-pane) { width: 100%; max-width: none; }
+.detail-page .detail-main > .detail-body > :is(.log.chat, .result, .git-pane),
+.detail-page .wb-stage-body > .chat-wrap > .log.chat,
+.detail-page .wb-drawer-files-body > .git-pane { width: 100%; max-width: none; }
 .detail-page .detail-main > :is(.permission-banner, .error-banner, .integration-banner, .issue-blocked-banner, .worker-banner) {
   width: auto;
   max-width: calc(100% - var(--page-gutter) * 2);
@@ -1526,9 +1528,9 @@ html:root :is(.detail-body, .result, .git-pane, .issue-timeline, .float-window)
 /* 运行檐当前活动摘要：省略号截断，悬停看全文 */
 .run-rail-item.is-activity { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-dim); }
 
-/* ---------- 编辑感极简画布：居中 780px 阅读轴、仅用户气泡、无框 AI 输出 ---------- */
+/* ---------- 编辑感极简画布：居中 880px 阅读轴、仅用户气泡、无框 AI 输出 ---------- */
 .log.chat {
-  padding: 20px 28px 36px 46px;
+  padding: 20px 32px 36px 46px;
 }
 .log.chat > :is(.turn, .log-more, .chat-search, .list-empty) {
   width: 100%;
