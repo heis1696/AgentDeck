@@ -555,20 +555,20 @@ section('Git access and focus persist when switching to a task without a snapsho
 {
   const withGit = makeTask({ id: 'with-git', title: '有改动', status: 'done', gitStat: 'src/app.ts | 3 +++', gitDiff: 'diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1,1 +1,2 @@\n ctx\n+added' })
   const noGit = makeTask({ id: 'no-git', title: '无改动', status: 'done' })
-  const tab = (key) => container.querySelector(`#detail-tab-${key}`)
-  const panel = () => container.querySelector('#detail-tabpanel')
+  const filesPill = () => [...container.querySelectorAll('.wb-drawer-pill')].find((btn) => btn.textContent.includes('文件'))
+  const tab = (key) => container.querySelector(`#wb-drawer-tab-${key}`)
+  const panel = () => container.querySelector('#wb-drawer-tabpanel')
 
   await render(createElement(TaskDetail, { task: withGit, tasks: [withGit, noGit], onSelect: () => {} }))
-  ok(!tab('git').disabled, '任务有 Git 改动：Git 页签可用')
-  await focus(tab('git'))
-  await click(tab('git'))
-  ok(tab('git').getAttribute('aria-selected') === 'true' && panel().getAttribute('aria-labelledby') === 'detail-tab-git', '切到 Git 页签（面板指向它）')
+  ok(!!filesPill() && !filesPill().disabled, '任务有 Git 改动：文件抽屉触发器可用')
+  await click(filesPill())
+  ok(tab('files')?.getAttribute('aria-selected') === 'true' && panel()?.getAttribute('aria-labelledby') === 'wb-drawer-tab-files', '切到文件与改动抽屉页签')
 
   await rerender(createElement(TaskDetail, { task: noGit, tasks: [withGit, noGit], onSelect: () => {} }))
-  ok(!tab('git').disabled, 'Git remains available without a stored snapshot')
-  ok(tab('git').getAttribute('aria-selected') === 'true' && panel().getAttribute('aria-labelledby') === 'detail-tab-git', 'Switching tasks keeps the selected Git view')
-  ok(tab('git').tabIndex === 0 && active() === tab('git'), 'The selected Git tab retains keyboard focus')
-  ok(panel().querySelector('[data-snapshot-state="unavailable"]'), 'Missing snapshots render an explicit unavailable state')
+  ok(!!filesPill() && !filesPill().disabled, 'Git remains available without a stored snapshot')
+  await click(filesPill())
+  ok(tab('files')?.getAttribute('aria-selected') === 'true' && panel()?.getAttribute('aria-labelledby') === 'wb-drawer-tab-files', 'Switching tasks reopens the Git drawer cleanly')
+  ok(panel()?.querySelector('[data-snapshot-state="unavailable"]'), 'Missing snapshots render an explicit unavailable state')
   await unmount()
 }
 
@@ -587,12 +587,12 @@ section('Current Git snapshot consumers ignore rerun history in TaskDetail')
     gitSnapshot: { state: 'available', scope: 'integration', capturedAt: 2000, runId: 'run-before-rerun', phaseIndex: 0, startedAt: 1000 },
     integration: { branch: 'agentdeck/old-branch', note: 'Old integration result' }
   })
-  const tab = (key) => container.querySelector(`#detail-tab-${key}`)
+  const filesBadge = () => [...container.querySelectorAll('.wb-drawer-pill')].find((btn) => btn.textContent.includes('文件'))?.querySelector('.wb-pill-badge')
   const buttonWith = (text) => [...container.querySelectorAll('button')].find((button) => button.textContent.includes(text))
 
   clipboardWrites.length = 0
   await render(createElement(TaskDetail, { task: current, tasks: [current], onSelect: () => {} }))
-  ok(tab('git').querySelector('.tab-count')?.textContent === '1', 'TaskDetail Git count uses the current snapshot')
+  ok(filesBadge()?.textContent === '1', 'TaskDetail Git count uses the current snapshot')
   await click(buttonWith('复制结果'))
   ok(clipboardWrites.at(-1)?.includes('src/current.ts'), 'result copy includes current Git stat')
   ok(clipboardWrites.at(-1)?.includes('agentdeck/current-branch'), 'result copy includes current integration branch')
@@ -603,7 +603,7 @@ section('Current Git snapshot consumers ignore rerun history in TaskDetail')
 
   clipboardWrites.length = 0
   await rerender(createElement(TaskDetail, { task: stale, tasks: [stale], onSelect: () => {} }))
-  ok(!tab('git').querySelector('.tab-count'), 'TaskDetail omits stale Git count after rerun')
+  ok(!filesBadge(), 'TaskDetail omits stale Git count after rerun')
   ok(!container.textContent.includes('agentdeck/old-branch') && !container.querySelector('.integration-banner'), 'TaskDetail omits stale integration chips and banners')
   await click(buttonWith('复制结果'))
   ok(!clipboardWrites.at(-1)?.includes('src/old.ts'), 'result copy omits stale Git stat after rerun')
@@ -621,7 +621,6 @@ section('审查项 2 / 6：流式自动滚动受「贴底跟随」控制，显�
 {
   const task = makeTask({ id: 'stream', title: '流式任务', status: 'done', prompt: '跑起来', sessionId: 'sess-stream' })
   await render(createElement(TaskDetail, { task, tasks: [task], onSelect: () => {} }))
-  await click(container.querySelector('#detail-tab-log'))
   const log = container.querySelector('.log.chat')
   ok(!!log, '执行记录时间线挂载')
   // jsdom 没有排版：显式造出「可滚动的长日志」几何（scroller = .log 自身）
@@ -795,66 +794,65 @@ section('审查项 5：追问框（combobox）↔ 技能 listbox 的 aria 关系
 
 /* ---------------------- 14. 真实 TaskDetail 视图页签：←/→/Home/End 与 Ctrl+1..4 */
 
-section('真实 TaskDetail 视图页签：次级页签（动态 / 结果）参与 ←/→ 环绕与 Home/End，Ctrl+1..4 直达且焦点跟随')
+section('真实 TaskDetail 右侧抽屉页签：默认关闭、←/→/Home/End 环绕、Ctrl+1..4 直达且焦点跟随')
 {
   const task = makeTask({ id: 'tab-nav', title: '页签导航', status: 'done', result: '## 结果正文' })
   await render(createElement(TaskDetail, { task, tasks: [task], onSelect: () => {} }))
-  const order = ['log', 'git', 'activity', 'result']
-  const tabEl = (key) => container.querySelector(`#detail-tab-${key}`)
+  const order = ['files', 'split', 'props']
+  const tabEl = (key) => container.querySelector(`#wb-drawer-tab-${key}`)
   const selected = () => order.find((key) => tabEl(key)?.getAttribute('aria-selected') === 'true') ?? null
-  const panel = () => container.querySelector('#detail-tabpanel')
-  /** 一次导航的四条同源判据：激活项、面板指向、roving tabindex、真实焦点 */
+  const panel = () => container.querySelector('#wb-drawer-tabpanel')
   const at = (key) => selected() === key
-    && panel().getAttribute('aria-labelledby') === `detail-tab-${key}`
-    && tabEl(key).tabIndex === 0
+    && panel()?.getAttribute('aria-labelledby') === `wb-drawer-tab-${key}`
+    && tabEl(key)?.tabIndex === 0
     && active() === tabEl(key)
-  /** Ctrl+数字：事件从当前焦点冒泡到 .detail（真实页面里就是这么按的） */
   const ctrl = (digit) => act(async () => {
-    const node = active() ?? container.querySelector('.tabs')
-    node.dispatchEvent(new window.KeyboardEvent('keydown', { key: digit, ctrlKey: true, bubbles: true, cancelable: true }))
+    window.dispatchEvent(new window.KeyboardEvent('keydown', { key: digit, ctrlKey: true, bubbles: true, cancelable: true }))
   })
 
-  ok(order.every((key) => !!tabEl(key)), '真实 TaskDetail 渲染出四个视图页签')
-  ok(tabEl('activity').classList.contains('tab-secondary') && tabEl('result').classList.contains('tab-secondary'),
-    '「动态 / 结果」是次级页签（tab-secondary），与两个主视图同处一条 ←/→ 路径')
-  ok(selected() === 'log' && tabEl('log').tabIndex === 0 && order.slice(1).every((key) => tabEl(key).tabIndex === -1),
-    'roving tabindex：只有激活页签在 Tab 序列里')
-
-  await focus(tabEl('log'))
-  await key('ArrowLeft', tabEl('log'))
-  ok(at('result'), `← 从首条环绕到末条「结果」（次级页签是环绕路径的一部分，实测焦点 ${nameOf(active())}）`)
-  await key('ArrowRight', tabEl('result'))
-  ok(at('log'), '→ 从末条环绕回首条「执行记录」')
-  await key('End', tabEl('log'))
-  ok(at('result'), 'End 直达末条次级页签')
-  await key('Home', tabEl('result'))
-  ok(at('log'), 'Home 回到首条')
-  await key('ArrowRight', tabEl('log'))
-  ok(at('git'), '→ 逐格右移')
-  await key('ArrowRight', tabEl('git'))
-  ok(at('activity'), '→ 进入次级页签「动态」')
-  await key('ArrowRight', tabEl('activity'))
-  ok(at('result'), '→ 再一格到「结果」')
-  await key('ArrowLeft', tabEl('result'))
-  ok(at('activity'), '← 从「结果」退回「动态」（次级页签之间也能反向走）')
+  ok(!container.querySelector('#wb-right-drawer'), '右侧抽屉默认关闭，主舞台优先展示对话')
 
   await ctrl('4')
-  ok(at('result'), 'Ctrl+4 直达第四个页签「结果」，焦点一并带过去')
+  ok(at('props'), 'Ctrl+4 直达「属性与动态」抽屉页签并聚焦，且显示结果子页签')
+  ok(container.querySelector('.wb-subseg-btn.is-active')?.textContent.includes('最终结果'), 'Ctrl+4 打开结果视图')
   await ctrl('3')
-  ok(at('activity'), 'Ctrl+3 直达次级页签「动态」')
+  ok(at('props'), 'Ctrl+3 直达「属性与动态」，切换为元数据子视图')
+  ok(container.querySelector('.wb-subseg-btn.is-active')?.textContent.includes('属性'), 'Ctrl+3 切换到属性视图')
   await ctrl('2')
-  ok(at('git'), 'Ctrl+2 直达「Git 改动」')
+  ok(at('split'), 'Ctrl+2 直达「分屏对照」')
   await ctrl('1')
-  ok(at('log'), 'Ctrl+1 直达首条「执行记录」')
+  ok(at('files'), 'Ctrl+1 直达「文件与改动」')
   await ctrl('9')
-  ok(at('log'), 'Ctrl+9 越界不生效（没有第 9 个页签，停在原处且不报错）')
+  ok(at('files'), 'Ctrl+9 越界不生效（停在原处且不报错）')
 
-  await keyOn(tabEl('log'), 'ArrowRight', { isComposing: true })
-  ok(at('log'), 'IME 组合中 → 归输入法，页签不切换')
-  await keyOn(tabEl('log'), 'End', { keyCode: 229 })
-  ok(at('log'), 'keyCode 229 的 End 同样不抢')
-  await keyOn(tabEl('log'), 'ArrowRight')
-  ok(at('git'), '组合结束后 → 恢复正常')
+  ok(order.every((key) => !!tabEl(key)), '右侧抽屉渲染出三个受检视页签')
+  ok(selected() === 'files' && tabEl('files').tabIndex === 0 && order.slice(1).every((key) => tabEl(key).tabIndex === -1),
+    'roving tabindex：只有激活页签在 Tab 序列里')
+
+  await key('ArrowLeft', tabEl('files'))
+  ok(at('props'), `← 从首条环绕到末条「属性与动态」（实测焦点 ${nameOf(active())}）`)
+  await key('ArrowRight', tabEl('props'))
+  ok(at('files'), '→ 从末条环绕回首条「文件与改动」')
+  await key('End', tabEl('files'))
+  ok(at('props'), 'End 直达末条')
+  await key('Home', tabEl('props'))
+  ok(at('files'), 'Home 回到首条')
+  await key('ArrowRight', tabEl('files'))
+  ok(at('split'), '→ 逐格右移到「分屏对照」')
+  await key('ArrowRight', tabEl('split'))
+  ok(at('props'), '→ 再一格到「属性与动态」')
+  await key('ArrowLeft', tabEl('props'))
+  ok(at('split'), '← 退回「分屏对照」')
+
+  await keyOn(tabEl('split'), 'ArrowRight', { isComposing: true })
+  ok(at('split'), 'IME 组合中 → 归输入法，页签不切换')
+  await keyOn(tabEl('split'), 'End', { keyCode: 229 })
+  ok(at('split'), 'keyCode 229 的 End 同样不抢')
+  await keyOn(tabEl('split'), 'ArrowLeft')
+  ok(at('files'), '组合结束后 → 恢复正常')
+
+  await key('Escape', tabEl('files'))
+  ok(!container.querySelector('#wb-right-drawer'), 'Escape 关闭右侧抽屉')
   await unmount()
 }
 

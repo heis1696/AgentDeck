@@ -12,6 +12,9 @@ interface TimelineOptions {
   taskId: string
   dockRootId?: string
   snapshotOnly: boolean
+  childTasks?: readonly Task[]
+  onFocusNode?: (nodeId: string) => void
+  onPinSplit?: (taskId: string, title: string) => void
 }
 
 const TimelineOptionsContext = createContext<TimelineOptions>({ taskId: '', snapshotOnly: false })
@@ -117,22 +120,69 @@ function turnTime(turn: Turn): number {
   return 0
 }
 
+function matchChildForAction(childTasks: readonly Task[] | undefined, prompt: string, to: string): Task | undefined {
+  if (!childTasks?.length) return undefined
+  const needle = prompt.trim().slice(0, 60)
+  if (needle) {
+    const byPrompt = childTasks.find((item) => item.prompt.includes(needle) || needle.includes(item.prompt.trim().slice(0, 60)))
+    if (byPrompt) return byPrompt
+  }
+  const target = to.trim().toLowerCase()
+  if (target) {
+    return childTasks.find((item) => item.backend.toLowerCase() === target || item.title.toLowerCase().includes(target))
+  }
+  return undefined
+}
+
 /** MCP 结构化协作动作渲染（与 Markdown XML 通道共用同一套特殊卡片/芯片视觉） */
 function ProtocolActionCard({ action }: { action: ProtocolActionData }) {
-  const { taskId, dockRootId } = useContext(TimelineOptionsContext)
+  const { taskId, dockRootId, childTasks, onFocusNode, onPinSplit } = useContext(TimelineOptionsContext)
   switch (action.kind) {
-    case 'delegate':
-      return <DelegateCard to={action.to} reason={action.reason} prompt={action.prompt} />
+    case 'delegate': {
+      const child = matchChildForAction(childTasks, action.prompt, action.to)
+      return (
+        <DelegateCard
+          to={action.to}
+          reason={action.reason}
+          prompt={action.prompt}
+          status={child?.status}
+          onEnter={child && onFocusNode ? () => onFocusNode(child.id) : undefined}
+          onSplit={child && onPinSplit ? () => onPinSplit(child.id, child.title) : undefined}
+        />
+      )
+    }
     case 'continue':
       return <ContinueCard start={action.start} brief={action.brief} />
     case 'round':
       return <RoundChip outcome={action.outcome} reason={action.reason} />
     case 'review':
       return <ReviewChip of={action.of} verdict={action.verdict} note={action.note} />
-    case 'consult':
-      return <ConsultCard to={action.to} reason={action.reason} prompt={action.prompt} />
-    case 'investigate':
-      return <InvestigateCard to={action.to} reason={action.reason} prompt={action.prompt} />
+    case 'consult': {
+      const child = matchChildForAction(childTasks, action.prompt, action.to)
+      return (
+        <ConsultCard
+          to={action.to}
+          reason={action.reason}
+          prompt={action.prompt}
+          status={child?.status}
+          onEnter={child && onFocusNode ? () => onFocusNode(child.id) : undefined}
+          onSplit={child && onPinSplit ? () => onPinSplit(child.id, child.title) : undefined}
+        />
+      )
+    }
+    case 'investigate': {
+      const child = matchChildForAction(childTasks, action.prompt, action.to)
+      return (
+        <InvestigateCard
+          to={action.to}
+          reason={action.reason}
+          prompt={action.prompt}
+          status={child?.status}
+          onEnter={child && onFocusNode ? () => onFocusNode(child.id) : undefined}
+          onSplit={child && onPinSplit ? () => onPinSplit(child.id, child.title) : undefined}
+        />
+      )
+    }
     case 'council':
       return (
         <CouncilCard
@@ -140,6 +190,10 @@ function ProtocolActionCard({ action }: { action: ProtocolActionData }) {
           rounds={action.rounds}
           members={action.members}
           onOpen={() => {
+            if (onFocusNode) {
+              onFocusNode(`council:${action.councilId}`)
+              return
+            }
             const item = {
               id: `council:${action.councilId}`,
               kind: 'council' as const,
@@ -392,7 +446,7 @@ function turnSearchText(turn: Turn): string {
  * - 回合窗口化：只渲染最近 WINDOW_STEP 个回合；.turn 带 data-turn-idx（全局索引），
  *   宿主 activeNav 判定以它为准；跳到未渲染回合先扩窗再走宿主 onNavigate。
  */
-export function TurnTimeline({ task, turns, activeNav, following, onFollowLatest, onNavigate, onRewind, logRef, onScroll, dockRootId, snapshotOnly = false, contextLabel }: { task: Task; turns: Turn[]; activeNav: number; following: boolean; onFollowLatest: () => void; onNavigate: (index: number) => void; onRewind: (index: number) => void; logRef: RefObject<HTMLDivElement>; onScroll: () => void; dockRootId?: string; snapshotOnly?: boolean; contextLabel?: string }) {
+export function TurnTimeline({ task, turns, activeNav, following, onFollowLatest, onNavigate, onRewind, logRef, onScroll, dockRootId, snapshotOnly = false, contextLabel, childTasks, onFocusNode, onPinSplit }: { task: Task; turns: Turn[]; activeNav: number; following: boolean; onFollowLatest: () => void; onNavigate: (index: number) => void; onRewind: (index: number) => void; logRef: RefObject<HTMLDivElement>; onScroll: () => void; dockRootId?: string; snapshotOnly?: boolean; contextLabel?: string; childTasks?: readonly Task[]; onFocusNode?: (nodeId: string) => void; onPinSplit?: (taskId: string, title: string) => void }) {
   const active = !snapshotOnly && task.status === 'running'
   const [visibleCount, setVisibleCount] = useState(WINDOW_STEP)
   // 切任务/换会话重置窗口：新会话从最近回合起步
@@ -469,7 +523,7 @@ export function TurnTimeline({ task, turns, activeNav, following, onFollowLatest
   }
 
   return (
-    <TimelineOptionsContext.Provider value={{ taskId: task.id, dockRootId, snapshotOnly }}><div className={`chat-wrap${following ? ' is-following' : ' is-reading'}`}>
+    <TimelineOptionsContext.Provider value={{ taskId: task.id, dockRootId, snapshotOnly, childTasks, onFocusNode, onPinSplit }}><div className={`chat-wrap${following ? ' is-following' : ' is-reading'}`}>
       <TurnMinimap turns={turns} activeNav={activeNav} onNavigate={navigateTo} />
       <div
         className="log chat"

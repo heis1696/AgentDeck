@@ -45,7 +45,15 @@ function excerptOf(prompt: string): string {
 
 // 委派卡片：头部展示目标队员与理由，指令体折叠展示（不跑 Markdown，保留换行）。
 // truncated：标记未闭合（流式被截断）时展开正文并提示，避免被吞进来的内容藏在折叠区里看不到。
-export function DelegateCard({ to, reason, prompt, truncated }: { to: string; reason?: string; prompt: string; truncated?: boolean }) {
+export function DelegateCard({ to, reason, prompt, truncated, status, onEnter, onSplit }: {
+  to: string
+  reason?: string
+  prompt: string
+  truncated?: boolean
+  status?: string
+  onEnter?: () => void
+  onSplit?: () => void
+}) {
   const body = prompt.trim()
   const excerpt = excerptOf(body)
   return (
@@ -57,6 +65,13 @@ export function DelegateCard({ to, reason, prompt, truncated }: { to: string; re
         <span className="delegate-card-arrow">→</span>
         {reason ? <span className="delegate-card-reason">· {reason}</span> : null}
         {truncated ? <span className="delegate-card-reason" title="协议标记未闭合，以下内容按原文展示">{`· ${TRUNCATED_HINT}`}</span> : null}
+        {status && <span className={`proto-live-status status-${status}`}>{status === 'running' ? '执行中' : status === 'done' ? '已完成' : status === 'failed' ? '失败' : status === 'cancelled' ? '已取消' : '排队中'}</span>}
+        {(onEnter || onSplit) && (
+          <span className="proto-live-actions">
+            {onEnter && <button type="button" className="council-card-open" onClick={onEnter}>进入查看</button>}
+            {onSplit && <button type="button" className="council-card-open" onClick={onSplit}>分屏</button>}
+          </span>
+        )}
       </div>
       <details className="delegate-card-body" open={truncated ? true : undefined}>
         <summary>
@@ -150,7 +165,14 @@ export function ReviewChip({ of, verdict, note, inline }: { of?: string; verdict
 }
 
 // 跨队长咨询卡片：MCP agentdeck_consult_captain 登记时展示
-export function ConsultCard({ to, reason, prompt }: { to: string; reason?: string; prompt: string }) {
+export function ConsultCard({ to, reason, prompt, status, onEnter, onSplit }: {
+  to: string
+  reason?: string
+  prompt: string
+  status?: string
+  onEnter?: () => void
+  onSplit?: () => void
+}) {
   const body = prompt.trim()
   const excerpt = excerptOf(body)
   return (
@@ -161,6 +183,13 @@ export function ConsultCard({ to, reason, prompt }: { to: string; reason?: strin
         <span className="delegate-card-to">{to}</span>
         <span className="delegate-card-arrow">→</span>
         {reason ? <span className="delegate-card-reason">· {reason}</span> : null}
+        {status && <span className={`proto-live-status status-${status}`}>{status === 'running' ? '咨询中' : status === 'done' ? '已回复' : status === 'failed' ? '失败' : '排队中'}</span>}
+        {(onEnter || onSplit) && (
+          <span className="proto-live-actions">
+            {onEnter && <button type="button" className="council-card-open" onClick={onEnter}>进入</button>}
+            {onSplit && <button type="button" className="council-card-open" onClick={onSplit}>分屏</button>}
+          </span>
+        )}
       </div>
       <details className="delegate-card-body">
         <summary>
@@ -175,7 +204,14 @@ export function ConsultCard({ to, reason, prompt }: { to: string; reason?: strin
 }
 
 // 只读调查卡片：MCP agentdeck_investigate 登记时展示
-export function InvestigateCard({ to, reason, prompt }: { to: string; reason?: string; prompt: string }) {
+export function InvestigateCard({ to, reason, prompt, status, onEnter, onSplit }: {
+  to: string
+  reason?: string
+  prompt: string
+  status?: string
+  onEnter?: () => void
+  onSplit?: () => void
+}) {
   const body = prompt.trim()
   const excerpt = excerptOf(body)
   return (
@@ -186,6 +222,13 @@ export function InvestigateCard({ to, reason, prompt }: { to: string; reason?: s
         <span className="delegate-card-to">{to}</span>
         <span className="delegate-card-arrow">→</span>
         {reason ? <span className="delegate-card-reason">· {reason}</span> : null}
+        {status && <span className={`proto-live-status status-${status}`}>{status === 'running' ? '调查中' : status === 'done' ? '已完成' : status === 'failed' ? '失败' : '排队中'}</span>}
+        {(onEnter || onSplit) && (
+          <span className="proto-live-actions">
+            {onEnter && <button type="button" className="council-card-open" onClick={onEnter}>进入</button>}
+            {onSplit && <button type="button" className="council-card-open" onClick={onSplit}>分屏</button>}
+          </span>
+        )}
       </div>
       <details className="delegate-card-body">
         <summary>

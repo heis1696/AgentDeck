@@ -154,10 +154,13 @@ export interface InteractionSnapshot {
   activeId: string | null
   tabs: readonly string[]
   paletteOpen: boolean
+  quickCreateOpen: boolean
   settingsSection: string
   workspacesTab: 'rules' | 'memory'
   /** 单调递增的「聚焦输入框」请求号：宿主挂载后对比已处理值即可消费，跨挂载不丢 */
   composerTick: number
+  /** rootTaskId → 主舞台聚焦节点 id（左树点击/看板子单直达，切页签与切看板不丢） */
+  stageFocusByRoot: Readonly<Record<string, string>>
   /** rootTaskId → 分页桶（按根任务隔离，跨挂载保留） */
   docks: Readonly<Record<string, DockBucket>>
   toasts: readonly ToastRecord[]
@@ -174,9 +177,11 @@ export const EMPTY_SNAPSHOT: InteractionSnapshot = Object.freeze({
   activeId: null,
   tabs: Object.freeze([]) as readonly string[],
   paletteOpen: false,
+  quickCreateOpen: false,
   settingsSection: 'general',
   workspacesTab: 'rules',
   composerTick: 0,
+  stageFocusByRoot: Object.freeze({}) as Readonly<Record<string, string>>,
   docks: Object.freeze({}) as Readonly<Record<string, DockBucket>>,
   toasts: Object.freeze([]) as readonly ToastRecord[],
   confirm: null,
@@ -284,11 +289,15 @@ export interface InteractionCenter {
   activeRootId(): string | null
   navigate(view: UiView): void
   openTask(id: string): OpenTaskRoute
+  /** 在工作台主舞台直接聚焦任务或嵌套子单（不强开右侧分栏） */
+  openInStage(id: string): OpenTaskRoute
+  focusStageNode(rootId: string, nodeId: string | null): void
   closeTab(id: string): void
   cycleTab(step: number): string | null
   openSettings(section?: string): void
   openWorkspaces(tab?: 'rules' | 'memory'): void
   focusComposer(): void
+  quickCreate: { open(): void; close(): void; toggle(): void }
   palette: { open(): void; close(): void; toggle(): void; set(open: boolean): void }
   toast: { info(text: string): number; success(text: string): number; error(text: string): number; dismiss(id: number): void; attach(): void; detach(): void; clear(): void }
   confirm(options: ConfirmOptions): Promise<boolean>
@@ -446,6 +455,41 @@ export function createInteractionCenter(options: InteractionCenterOptions = {}):
     return 'tab'
   }
 
+  const focusStageNode = (rootId: string, nodeId: string | null): void => {
+    if (!rootId) return
+    const next = { ...state.stageFocusByRoot }
+    if (!nodeId || nodeId === rootId) delete next[rootId]
+    else next[rootId] = nodeId
+    emit({ stageFocusByRoot: next })
+  }
+
+  const openInStage = (id: string): OpenTaskRoute => {
+    if (!id) return 'ignored'
+    const task = catalog.get(id)
+    if (task?.hidden) return 'ignored'
+    if (task?.viewRootId && catalog.has(task.viewRootId)) {
+      pendingOpens.delete(id)
+      activateTab(task.viewRootId)
+      focusStageNode(task.viewRootId, id === task.viewRootId ? null : id)
+      emit({ view: 'detail' })
+      return 'tab'
+    }
+    const routeRootId = dockRouteRootId(id)
+    if (routeRootId) {
+      pendingOpens.delete(id)
+      activateTab(routeRootId)
+      focusStageNode(routeRootId, id)
+      emit({ view: 'detail' })
+      return 'tab'
+    }
+    activateTab(id)
+    focusStageNode(id, null)
+    emit({ view: 'detail' })
+    if (catalog.has(id)) pendingOpens.delete(id)
+    else pendingOpens.add(id)
+    return 'tab'
+  }
+
   const closeTab = (id: string): void => {
     if (!state.tabs.includes(id)) return
     // 用户关掉的待决页签先除名：目录到达后不得借重定向复活（与 dock 项「关闭不复活」同纪律）
@@ -576,11 +620,18 @@ export function createInteractionCenter(options: InteractionCenterOptions = {}):
         docks[rootId] = bucket
       }
     }
+    let stageFocusChanged = false
+    const stageFocusByRoot: Record<string, string> = {}
+    for (const [rootId, nodeId] of Object.entries(state.stageFocusByRoot)) {
+      if (catalog.has(rootId)) stageFocusByRoot[rootId] = nodeId
+      else stageFocusChanged = true
+    }
     const patch: Partial<InteractionSnapshot> = {}
     if (tabs.length !== state.tabs.length || tabs.some((id, index) => state.tabs[index] !== id)) patch.tabs = tabs
     if (activeId !== state.activeId) patch.activeId = activeId
     if (state.view === 'detail' && !activeId) patch.view = 'issues'
     if (docksChanged) patch.docks = docks
+    if (stageFocusChanged) patch.stageFocusByRoot = stageFocusByRoot
     if (Object.keys(patch).length) emit(patch)
   }
 
@@ -599,11 +650,18 @@ export function createInteractionCenter(options: InteractionCenterOptions = {}):
     activeRootId: () => (state.activeId ? resolveRoot(state.activeId).rootId : null),
     navigate: (view) => { if (UI_VIEWS.includes(view)) emit({ view }) },
     openTask,
+    openInStage,
+    focusStageNode,
     closeTab,
     cycleTab,
     openSettings: (section) => emit(section ? { view: 'settings', settingsSection: section } : { view: 'settings' }),
     openWorkspaces: (tab) => emit(tab ? { view: 'workspaces', workspacesTab: tab } : { view: 'workspaces' }),
-    focusComposer: () => emit({ view: 'issues', composerTick: state.composerTick + 1 }),
+    focusComposer: () => emit({ view: 'issues', composerTick: state.composerTick + 1, quickCreateOpen: false }),
+    quickCreate: {
+      open: () => emit({ quickCreateOpen: true, composerTick: state.composerTick + 1 }),
+      close: () => emit({ quickCreateOpen: false }),
+      toggle: () => emit(state.quickCreateOpen ? { quickCreateOpen: false } : { quickCreateOpen: true, composerTick: state.composerTick + 1 })
+    },
     palette: {
       open: () => emit({ paletteOpen: true }),
       close: () => emit({ paletteOpen: false }),
@@ -747,6 +805,9 @@ export function createInteractionCenter(options: InteractionCenterOptions = {}):
       switch (action) {
         case 'palette-toggle': api.palette.toggle(); return action
         case 'new-task':
+          if (state.view === 'issues') api.focusComposer()
+          else api.quickCreate.open()
+          return action
         case 'focus-composer': api.focusComposer(); return action
         case 'close-tab': {
           const active = state.activeId

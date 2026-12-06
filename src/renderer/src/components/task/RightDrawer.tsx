@@ -1,0 +1,584 @@
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from 'react'
+import { ArrowLeftRight, Clock, Copy, FileCode2, FolderTree, GitBranch, Pin, PinOff, X } from 'lucide-react'
+import type { Comment, Issue, IssuePriority, IssueStatus, Run, Task, ThinkingLevel, ThinkingSource } from '../../../../shared/types'
+import { issueTransitionTargets } from '../../../../shared/taskflow'
+import { currentGitChanges, currentGitSnapshot } from '../../../../shared/git-snapshot'
+import { bridge, fmtDuration, fmtTime, fmtTokens } from '../../api'
+import { PARKED_QUEUED_LABEL, TASK_STATUS_LABELS, isParkedQueued } from '../../labels'
+import { isComposingKey, ui } from '../../ui/interaction-center'
+import { useInteractionSelector } from '../../hooks/useInteraction'
+import { useInteractionLayer } from '../../hooks/useInteractionLayer'
+import { SideDock } from '../../ui/SideDock'
+import { CodeViewer } from '../../ui/CodeViewer'
+import { IssueIdChip } from '../../ui/IssueIdChip'
+import { Markdown } from '../Markdown'
+import { GitSummary } from './GitSummary'
+import { FilesPane } from './FilesPane'
+import { ActivityTimeline } from './ActivityTimeline'
+import type { MissionTreeNode } from './missionTreeModel'
+
+export type DrawerTab = 'files' | 'split' | 'props'
+
+const DRAWER_WIDTH_KEY = 'agentdeck:drawer-width'
+const DRAWER_MIN = 320
+const DRAWER_MAX = 640
+const DRAWER_DEFAULT = 400
+
+const WORKFLOW_OPTIONS: Array<{ value: IssueStatus; label: string }> = [
+  { value: 'backlog', label: '待梳理' }, { value: 'todo', label: '待办' }, { value: 'in_progress', label: '进行中' },
+  { value: 'in_review', label: '审查中' }, { value: 'done', label: '已完成' }, { value: 'blocked', label: '受阻' },
+  { value: 'cancelled', label: '已取消' }
+]
+const WORKFLOW_LABELS: Record<IssueStatus, string> = Object.fromEntries(WORKFLOW_OPTIONS.map((o) => [o.value, o.label])) as Record<IssueStatus, string>
+const FLOW_STATIONS: ReadonlyArray<IssueStatus> = ['backlog', 'todo', 'in_progress', 'in_review', 'done']
+const PRIORITY_OPTIONS: Array<{ value: IssuePriority; label: string }> = [
+  { value: 'none', label: '无优先级' }, { value: 'urgent', label: '紧急' }, { value: 'high', label: '高' }, { value: 'medium', label: '中' }, { value: 'low', label: '低' }
+]
+const THINKING_LEVEL_LABELS: Record<ThinkingLevel, string> = { off: '关', low: '低', medium: '中', high: '高', max: '极致' }
+const THINKING_SOURCE_LABELS: Record<ThinkingSource, string> = { agent: 'Agent 固定', triage: '分诊师', user: '用户指定', leader: '领队指派', escalation: '自动升档', fallback: '降级兜底', system: '系统辅助' }
+
+export interface RightDrawerProps {
+  tab: DrawerTab
+  rootTask: Task
+  focusedTask: Task
+  tasks: Task[]
+  treeNodes: MissionTreeNode[]
+  issue: Issue | undefined
+  issueId: string
+  runs: Run[]
+  comments: Comment[]
+  issueLoading: boolean
+  issueError: string | null
+  initialPropsFocus?: 'meta' | 'activity' | 'result'
+  restoreFocusRef?: RefObject<HTMLElement | null>
+  focusTabSeq?: number
+  onTabChange: (tab: DrawerTab) => void
+  onClose: () => void
+  onOpenTask: (id: string) => void
+  onFocusStageNode: (nodeId: string) => void
+  onPinSplit: (node: MissionTreeNode) => void
+  onRefreshIssue: () => void
+  onUpdateWorkflow: (status: IssueStatus) => Promise<boolean>
+}
+
+function IssueFlowRail({ status }: { status: IssueStatus }) {
+  const onMain = FLOW_STATIONS.indexOf(status)
+  return (
+    <span className="issue-flow" role="img" aria-label={`工作流：${WORKFLOW_LABELS[status]}`}>
+      {FLOW_STATIONS.map((station, index) => (
+        <span key={station} className={`issue-flow-seg${index < onMain ? ' passed' : ''}${station === status ? ' current' : ''}`}>
+          <i className="issue-flow-dot" title={WORKFLOW_LABELS[station]} />
+        </span>
+      ))}
+      {status === 'blocked' && <span className="issue-flow-side is-blocked" title="受阻">⛔</span>}
+      {status === 'cancelled' && <span className="issue-flow-side is-cancelled" title="已取消">✕</span>}
+    </span>
+  )
+}
+
+/**
+ * 右侧按需检视抽屉（默认关闭，不常驻抢占聊天阅读面）：
+ * 三页签聚合「文件与改动（Git Diff / 工作区文件树 / 代码预览）」、「分屏对照（SideDock）」、「属性与动态」。
+ */
+const DRAWER_TAB_ORDER: readonly DrawerTab[] = ['files', 'split', 'props']
+
+export function RightDrawer({
+  tab,
+  rootTask,
+  focusedTask,
+  tasks,
+  treeNodes,
+  issue,
+  issueId,
+  runs,
+  comments,
+  issueLoading,
+  issueError,
+  initialPropsFocus = 'meta',
+  restoreFocusRef,
+  focusTabSeq = 0,
+  onTabChange,
+  onClose,
+  onOpenTask,
+  onFocusStageNode,
+  onPinSplit,
+  onRefreshIssue,
+  onUpdateWorkflow
+}: RightDrawerProps) {
+  const rootId = ui.rootTaskId(rootTask.id)
+  const bucket = useInteractionSelector((state) => state.docks[rootId])
+  const dockItems = bucket?.items ?? []
+  const activeDock = dockItems.find((item) => item.id === bucket?.activeId) ?? dockItems[0] ?? null
+  const activeFileEntry = activeDock?.kind === 'file' ? activeDock : dockItems.find((item) => item.kind === 'file') ?? null
+
+  const [width, setWidth] = useState(() => {
+    const saved = Number(localStorage.getItem(DRAWER_WIDTH_KEY))
+    return Number.isFinite(saved) && saved >= DRAWER_MIN && saved <= DRAWER_MAX ? saved : DRAWER_DEFAULT
+  })
+  const [fileSubTab, setFileSubTab] = useState<'changes' | 'tree' | 'preview'>(() => (activeFileEntry ? 'preview' : 'changes'))
+  const [propsSubTab, setPropsSubTab] = useState<'meta' | 'activity' | 'result'>(initialPropsFocus)
+  const [labelDraft, setLabelDraft] = useState('')
+  const [pinNoteEditing, setPinNoteEditing] = useState(false)
+  const [pinNoteDraft, setPinNoteDraft] = useState('')
+  const dragRef = useRef<{ startX: number; startWidth: number } | null>(null)
+  const splitterRef = useRef<HTMLDivElement>(null)
+  const tabRefs = useRef<Record<DrawerTab, HTMLButtonElement | null>>({ files: null, split: null, props: null })
+  const pendingKeyFocusRef = useRef(false)
+  const lastFocusSeqRef = useRef(0)
+
+  const layerRef = useInteractionLayer<HTMLElement>({
+    open: true,
+    onClose,
+    kind: 'popover',
+    name: 'right-drawer',
+    closeOnOutside: false,
+    autoFocus: false,
+    restoreFocusRef
+  })
+
+  useEffect(() => {
+    setPropsSubTab(initialPropsFocus)
+  }, [initialPropsFocus])
+
+  useEffect(() => {
+    const seqChanged = focusTabSeq > 0 && focusTabSeq !== lastFocusSeqRef.current
+    if (seqChanged) lastFocusSeqRef.current = focusTabSeq
+    if (seqChanged || pendingKeyFocusRef.current) {
+      pendingKeyFocusRef.current = false
+      tabRefs.current[tab]?.focus()
+    }
+  }, [focusTabSeq, tab])
+
+  const onTabKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (isComposingKey(event.nativeEvent)) return
+    const currentIndex = DRAWER_TAB_ORDER.indexOf(tab)
+    if (currentIndex < 0) return
+    let nextIndex: number | null = null
+    if (event.key === 'ArrowRight') nextIndex = (currentIndex + 1) % DRAWER_TAB_ORDER.length
+    else if (event.key === 'ArrowLeft') nextIndex = (currentIndex - 1 + DRAWER_TAB_ORDER.length) % DRAWER_TAB_ORDER.length
+    else if (event.key === 'Home') nextIndex = 0
+    else if (event.key === 'End') nextIndex = DRAWER_TAB_ORDER.length - 1
+    if (nextIndex === null) return
+    event.preventDefault()
+    pendingKeyFocusRef.current = true
+    const nextTab = DRAWER_TAB_ORDER[nextIndex]
+    if (nextTab === tab) {
+      pendingKeyFocusRef.current = false
+      tabRefs.current[nextTab]?.focus()
+    } else {
+      onTabChange(nextTab)
+    }
+  }
+
+  const onSplitterDown = useCallback((event: React.PointerEvent) => {
+    event.preventDefault()
+    dragRef.current = { startX: event.clientX, startWidth: width }
+    splitterRef.current?.setPointerCapture(event.pointerId)
+  }, [width])
+
+  const onSplitterMove = useCallback((event: React.PointerEvent) => {
+    const drag = dragRef.current
+    if (!drag) return
+    const next = Math.min(DRAWER_MAX, Math.max(DRAWER_MIN, drag.startWidth - (event.clientX - drag.startX)))
+    setWidth(next)
+    localStorage.setItem(DRAWER_WIDTH_KEY, String(next))
+  }, [])
+
+  const onSplitterUp = useCallback((event: React.PointerEvent) => {
+    dragRef.current = null
+    splitterRef.current?.releasePointerCapture(event.pointerId)
+  }, [])
+
+  const workdir = focusedTask.worktree?.path?.trim() || focusedTask.workdir || rootTask.workdir
+  const gitChanges = currentGitChanges(focusedTask)
+  const integration = currentGitSnapshot(focusedTask)?.scope === 'integration' ? focusedTask.integration : undefined
+  const elapsed = focusedTask.startedAt ? Math.max(0, (focusedTask.endedAt ?? Date.now()) - focusedTask.startedAt) : 0
+  const stateLabel = isParkedQueued(focusedTask) ? PARKED_QUEUED_LABEL : TASK_STATUS_LABELS[focusedTask.status]
+  const workflowOptions = [issue?.status ?? 'todo', ...issueTransitionTargets(issue?.status ?? 'todo')].map((value) => ({
+    value,
+    label: WORKFLOW_LABELS[value]
+  }))
+
+  const setIssuePriority = async (priority: IssuePriority) => {
+    try {
+      const next = await bridge.issues.update(issueId, { priority })
+      if (!next) ui.toast.error('优先级未更新：Issue 不存在')
+      else onRefreshIssue()
+    } catch (cause) {
+      ui.toast.error(cause instanceof Error ? cause.message : '优先级更新失败')
+    }
+  }
+
+  const setIssueLabels = async (labels: string[]) => {
+    try {
+      const next = await bridge.issues.update(issueId, { labels })
+      if (!next) ui.toast.error('标签未更新：Issue 不存在')
+      else onRefreshIssue()
+    } catch (cause) {
+      ui.toast.error(cause instanceof Error ? cause.message : '标签更新失败')
+    }
+  }
+
+  const togglePinned = async () => {
+    if (!issue) return
+    try {
+      const next = await bridge.issues.update(issueId, { pinned: !issue.pinned })
+      if (!next) ui.toast.error('置顶状态未更新')
+      else {
+        if (!next.pinned) setPinNoteEditing(false)
+        onRefreshIssue()
+        ui.toast.success(next.pinned ? '已置顶 / 挂起到看板顶部' : '已取消置顶')
+      }
+    } catch (cause) {
+      ui.toast.error(cause instanceof Error ? cause.message : '置顶更新失败')
+    }
+  }
+
+  const savePinNote = async () => {
+    if (!issue || !pinNoteEditing) return
+    setPinNoteEditing(false)
+    try {
+      const next = await bridge.issues.update(issueId, { pinned: true, pinNote: pinNoteDraft.trim() })
+      if (next) {
+        onRefreshIssue()
+        ui.toast.success(next.pinNote ? '挂起备注已保存' : '已清除挂起备注')
+      }
+    } catch (cause) {
+      ui.toast.error(cause instanceof Error ? cause.message : '挂起备注更新失败')
+    }
+  }
+
+  const splitSwapNodeId = activeDock?.kind === 'task'
+    ? activeDock.payload.taskId
+    : activeDock?.kind === 'council'
+      ? `council:${activeDock.payload.councilId}`
+      : null
+
+  return (
+    <aside id="wb-right-drawer" ref={layerRef} className="wb-right-drawer" style={{ width }} aria-label="上下文检视区">
+      <div
+        ref={splitterRef}
+        className="wb-drawer-splitter"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="拖动调整右侧抽屉宽度"
+        onPointerDown={onSplitterDown}
+        onPointerMove={onSplitterMove}
+        onPointerUp={onSplitterUp}
+        onPointerCancel={onSplitterUp}
+      />
+      <div className="wb-drawer-inner">
+        <header className="wb-drawer-head">
+          <div className="wb-drawer-tabs" role="tablist" aria-label="右侧检视页签">
+            <button
+              ref={(el) => { tabRefs.current.files = el }}
+              id="wb-drawer-tab-files"
+              type="button"
+              role="tab"
+              tabIndex={tab === 'files' ? 0 : -1}
+              aria-selected={tab === 'files'}
+              aria-controls="wb-drawer-tabpanel"
+              className={`wb-drawer-tab${tab === 'files' ? ' is-active' : ''}`}
+              onClick={() => onTabChange('files')}
+              onKeyDown={onTabKeyDown}
+            >
+              文件与改动
+            </button>
+            <button
+              ref={(el) => { tabRefs.current.split = el }}
+              id="wb-drawer-tab-split"
+              type="button"
+              role="tab"
+              tabIndex={tab === 'split' ? 0 : -1}
+              aria-selected={tab === 'split'}
+              aria-controls="wb-drawer-tabpanel"
+              className={`wb-drawer-tab${tab === 'split' ? ' is-active' : ''}`}
+              onClick={() => onTabChange('split')}
+              onKeyDown={onTabKeyDown}
+            >
+              分屏对照{dockItems.length > 0 ? ` (${dockItems.length})` : ''}
+            </button>
+            <button
+              ref={(el) => { tabRefs.current.props = el }}
+              id="wb-drawer-tab-props"
+              type="button"
+              role="tab"
+              tabIndex={tab === 'props' ? 0 : -1}
+              aria-selected={tab === 'props'}
+              aria-controls="wb-drawer-tabpanel"
+              className={`wb-drawer-tab${tab === 'props' ? ' is-active' : ''}`}
+              onClick={() => onTabChange('props')}
+              onKeyDown={onTabKeyDown}
+            >
+              属性与动态
+            </button>
+          </div>
+          <button type="button" className="icon-btn wb-drawer-close" onClick={onClose} title="收起右侧抽屉（Esc）" aria-label="收起右侧抽屉">
+            <X size={15} aria-hidden="true" />
+          </button>
+        </header>
+
+        <div id="wb-drawer-tabpanel" className="wb-drawer-body" role="tabpanel" aria-labelledby={`wb-drawer-tab-${tab}`}>
+          {tab === 'files' && (
+            <div className="wb-drawer-files">
+              <div className="wb-subseg" role="tablist">
+                <button type="button" role="tab" aria-selected={fileSubTab === 'changes'} className={`wb-subseg-btn${fileSubTab === 'changes' ? ' is-active' : ''}`} onClick={() => setFileSubTab('changes')}>
+                  <GitBranch size={12} aria-hidden="true" /> Git 改动
+                </button>
+                <button type="button" role="tab" aria-selected={fileSubTab === 'tree'} className={`wb-subseg-btn${fileSubTab === 'tree' ? ' is-active' : ''}`} onClick={() => setFileSubTab('tree')}>
+                  <FolderTree size={12} aria-hidden="true" /> 工作区文件
+                </button>
+                {activeFileEntry && (
+                  <button type="button" role="tab" aria-selected={fileSubTab === 'preview'} className={`wb-subseg-btn${fileSubTab === 'preview' ? ' is-active' : ''}`} onClick={() => setFileSubTab('preview')}>
+                    <FileCode2 size={12} aria-hidden="true" /> 代码预览
+                  </button>
+                )}
+              </div>
+              {fileSubTab === 'preview' && activeFileEntry?.kind === 'file' ? (
+                <div className="wb-drawer-code-wrap">
+                  <div className="wb-drawer-code-bar">
+                    <span className="mono">{activeFileEntry.payload.file}</span>
+                    <button type="button" className="btn ghost" onClick={() => { ui.dock.close(activeFileEntry.id, { rootId }); setFileSubTab('changes') }}>
+                      关闭预览
+                    </button>
+                  </div>
+                  <CodeViewer key={activeFileEntry.id} {...activeFileEntry.payload} />
+                </div>
+              ) : fileSubTab === 'tree' && workdir ? (
+                <FilesPane taskId={focusedTask.id} workdir={workdir} />
+              ) : (
+                <GitSummary task={focusedTask} />
+              )}
+            </div>
+          )}
+
+          {tab === 'split' && (
+            <div className="wb-drawer-split">
+              <div className="wb-split-toolbar">
+                <select
+                  className="wb-split-picker"
+                  aria-label="选择右侧分屏对照节点"
+                  value=""
+                  onChange={(event) => {
+                    const node = treeNodes.find((n) => n.id === event.target.value)
+                    if (node) onPinSplit(node)
+                  }}
+                >
+                  <option value="">选择节点钉到右侧分屏…</option>
+                  {treeNodes.filter((n) => n.id !== focusedTask.id && (n.kind === 'task' || n.kind === 'council' || n.kind === 'council_member')).map((n) => (
+                    <option key={n.id} value={n.id}>{n.title}</option>
+                  ))}
+                </select>
+                {splitSwapNodeId && (
+                  <button
+                    type="button"
+                    className="btn"
+                    title="把右侧正在对照的节点切换到主舞台全宽显示"
+                    onClick={() => onFocusStageNode(splitSwapNodeId)}
+                  >
+                    <ArrowLeftRight size={12} aria-hidden="true" /> 换到主舞台
+                  </button>
+                )}
+              </div>
+              {dockItems.length > 0 ? (
+                <div className="wb-split-dock-host">
+                  <SideDock key={rootTask.id} taskId={rootTask.id} tasks={tasks} onOpen={onOpenTask} />
+                </div>
+              ) : (
+                <div className="list-empty">在左侧执行树悬停任意节点点击「分屏」，或从上方下拉框选择节点，即可在这里并排对照。</div>
+              )}
+            </div>
+          )}
+
+          {tab === 'props' && (
+            <div className="wb-drawer-props">
+              <div className="wb-subseg" role="tablist">
+                <button type="button" role="tab" aria-selected={propsSubTab === 'meta'} className={`wb-subseg-btn${propsSubTab === 'meta' ? ' is-active' : ''}`} onClick={() => setPropsSubTab('meta')}>
+                  属性与元数据
+                </button>
+                <button type="button" role="tab" aria-selected={propsSubTab === 'activity'} className={`wb-subseg-btn${propsSubTab === 'activity' ? ' is-active' : ''}`} onClick={() => setPropsSubTab('activity')}>
+                  动态 ({runs.length + comments.filter((c) => c.author.type === 'agent').length})
+                </button>
+                <button type="button" role="tab" aria-selected={propsSubTab === 'result'} className={`wb-subseg-btn${propsSubTab === 'result' ? ' is-active' : ''}`} onClick={() => setPropsSubTab('result')}>
+                  最终结果{focusedTask.result ? ' ●' : ''}
+                </button>
+              </div>
+
+              {propsSubTab === 'meta' && (
+                <div className="wb-props-sections">
+                  <section className="wb-prop-card">
+                    <div className="wb-prop-head">
+                      <strong>工作流与优先级</strong>
+                      <IssueIdChip id={issueId} />
+                    </div>
+                    {issue && <IssueFlowRail status={issue.status} />}
+                    <div className="wb-prop-row">
+                      <span>工作流状态</span>
+                      <select
+                        className="meta-workflow"
+                        aria-label="工作流"
+                        value={issue?.status ?? 'todo'}
+                        onChange={(event) => {
+                          void onUpdateWorkflow(event.target.value as IssueStatus).then((ok) => {
+                            if (!ok) ui.toast.error('状态未更新：流转不合法或 Issue 不存在')
+                          })
+                        }}
+                      >
+                        {workflowOptions.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+                      </select>
+                    </div>
+                    {issue && (
+                      <div className="wb-prop-row">
+                        <span>优先级</span>
+                        <select className="meta-priority" aria-label="优先级" value={issue.priority ?? 'none'} onChange={(event) => void setIssuePriority(event.target.value as IssuePriority)}>
+                          {PRIORITY_OPTIONS.map((opt) => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+                        </select>
+                      </div>
+                    )}
+                    {issue && (
+                      <div className="wb-prop-row">
+                        <span>看板置顶 / 挂起</span>
+                        <button type="button" className={`btn${issue.pinned ? ' primary' : ''}`} onClick={() => void togglePinned()}>
+                          {issue.pinned ? <PinOff size={12} aria-hidden="true" /> : <Pin size={12} aria-hidden="true" />}
+                          <span>{issue.pinned ? '取消挂起' : '挂起置顶'}</span>
+                        </button>
+                      </div>
+                    )}
+                    {issue?.pinned && (
+                      pinNoteEditing ? (
+                        <input
+                          className="detail-pin-note-input"
+                          autoFocus
+                          maxLength={120}
+                          value={pinNoteDraft}
+                          placeholder="填写等待原因，回车保存…"
+                          aria-label="编辑挂起等待备注"
+                          onChange={(event) => setPinNoteDraft(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (isComposingKey(event.nativeEvent)) return
+                            if (event.key === 'Enter') { event.preventDefault(); void savePinNote() }
+                            else if (event.key === 'Escape') { event.preventDefault(); setPinNoteEditing(false) }
+                          }}
+                          onBlur={() => void savePinNote()}
+                        />
+                      ) : (
+                        <button
+                          type="button"
+                          className="wb-pin-note-btn"
+                          onClick={() => { setPinNoteDraft(issue.pinNote ?? ''); setPinNoteEditing(true) }}
+                        >
+                          {issue.pinNote ? `等待备注：${issue.pinNote}` : '+ 添加一句等待备注…'}
+                        </button>
+                      )
+                    )}
+                  </section>
+
+                  {issue && (
+                    <section className="wb-prop-card">
+                      <strong>标签</strong>
+                      <div className="meta-labels">
+                        {issue.labels.filter((l) => l !== '委派').map((label) => (
+                          <span className="meta-label-chip" key={label}>
+                            {label}
+                            <button type="button" className="meta-label-remove" aria-label={`移除标签 ${label}`} onClick={() => void setIssueLabels(issue.labels.filter((i) => i !== label))}>×</button>
+                          </span>
+                        ))}
+                        <input
+                          className="meta-label-input"
+                          value={labelDraft}
+                          placeholder={issue.labels.length ? '添加…' : '回车添加标签'}
+                          aria-label="添加标签"
+                          onChange={(event) => setLabelDraft(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (isComposingKey(event.nativeEvent)) return
+                            if (event.key !== 'Enter' && event.key !== ' ') return
+                            const value = labelDraft.trim().slice(0, 24)
+                            if (!value) return
+                            event.preventDefault()
+                            setLabelDraft('')
+                            if (!issue.labels.includes(value)) void setIssueLabels([...issue.labels, value])
+                          }}
+                        />
+                      </div>
+                    </section>
+                  )}
+
+                  <section className="wb-prop-card">
+                    <strong>执行环境与用量</strong>
+                    <div className="wb-prop-row"><span>状态</span><span className={`status-chip status-${focusedTask.status}`}>{stateLabel}</span></div>
+                    <div className="wb-prop-row"><span>后端</span><span className="mono">{focusedTask.backend}</span></div>
+                    {focusedTask.thinking && (
+                      <div className="wb-prop-row">
+                        <span>思考强度</span>
+                        <span>{THINKING_LEVEL_LABELS[focusedTask.thinking]}{focusedTask.thinkingSource ? ` · ${THINKING_SOURCE_LABELS[focusedTask.thinkingSource]}` : ''}</span>
+                      </div>
+                    )}
+                    <div className="wb-prop-row">
+                      <span>耗时</span>
+                      <span className="mono"><Clock size={11} aria-hidden="true" /> {elapsed > 0 ? fmtDuration(elapsed) : '—'}</span>
+                    </div>
+                    {focusedTask.usage && (() => {
+                      const u = focusedTask.usage
+                      const io = (u.inputTokens || 0) + (u.outputTokens || 0)
+                      const total = Math.max(u.totalTokens || 0, io)
+                      if (total <= 0 && u.costUsd <= 0) return null
+                      return (
+                        <div className="wb-prop-row">
+                          <span>用量</span>
+                          <span className="mono">{fmtTokens(total)} tokens{u.costUsd > 0 ? ` · $${u.costUsd.toFixed(4)}` : ''}</span>
+                        </div>
+                      )
+                    })()}
+                    {integration?.branch && (
+                      <div className="wb-prop-row"><span>集成分支</span><span className="mono">{integration.branch}</span></div>
+                    )}
+                    {workdir && (
+                      <div className="wb-prop-row">
+                        <span>工作目录</span>
+                        <button type="button" className="mini link mono" onClick={() => void bridge.openPath(workdir)}>{workdir}</button>
+                      </div>
+                    )}
+                    {focusedTask.sessionId && (
+                      <div className="wb-prop-row"><span>会话 ID</span><code className="mono">{focusedTask.sessionId.slice(0, 18)}…</code></div>
+                    )}
+                    {gitChanges?.stat && <div className="wb-prop-row"><span>Git 快照</span><span>已记录改动</span></div>}
+                  </section>
+
+                  <section className="wb-prop-card">
+                    <div className="wb-prop-head">
+                      <strong>原始指令</strong>
+                      <button type="button" className="btn ghost" onClick={() => { void navigator.clipboard.writeText(focusedTask.prompt); ui.toast.success('原始指令已复制') }}>
+                        <Copy size={12} aria-hidden="true" /> 复制
+                      </button>
+                    </div>
+                    <pre className="meta-info-prompt">{focusedTask.prompt}</pre>
+                    {focusedTask.handoff && <p className="dim">交接备注：{focusedTask.handoff}</p>}
+                  </section>
+                </div>
+              )}
+
+              {propsSubTab === 'activity' && (
+                <ActivityTimeline
+                  task={focusedTask}
+                  issueIdentifier={issue?.identifier}
+                  runs={runs}
+                  comments={comments}
+                  loading={issueLoading}
+                  error={issueError}
+                  onRetry={onRefreshIssue}
+                  onShowLog={() => onClose()}
+                />
+              )}
+
+              {propsSubTab === 'result' && (
+                <div className="result wb-drawer-result">
+                  {focusedTask.result ? <Markdown text={focusedTask.result} /> : <div className="list-empty">暂无最终结果</div>}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </aside>
+  )
+}

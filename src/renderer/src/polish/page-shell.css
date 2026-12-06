@@ -38,12 +38,10 @@ main.main { background: var(--bg); }
 .main > :is(.page-surface, .psh-page, .tasks-column, .settings-page) {
   background-color: var(--bg);
   background-image:
-    radial-gradient(ellipse 62% 48% at 18% -8%, var(--canvas-aurora-a), transparent 66%),
-    radial-gradient(ellipse 52% 42% at 88% -4%, var(--canvas-aurora-b), transparent 62%),
-    radial-gradient(ellipse 70% 35% at 50% 108%, var(--canvas-aurora-c), transparent 68%),
-    radial-gradient(circle, var(--canvas-dot) 1px, transparent 1px);
-  background-repeat: no-repeat, no-repeat, no-repeat, repeat;
-  background-size: 100% 100%, 100% 100%, 100% 100%, 24px 24px;
+    radial-gradient(ellipse 64% 46% at 16% -10%, var(--canvas-aurora-a), transparent 68%),
+    radial-gradient(ellipse 52% 40% at 86% -6%, var(--canvas-aurora-b), transparent 64%);
+  background-repeat: no-repeat, no-repeat;
+  background-size: 100% 100%, 100% 100%;
 }
 .main .page-content,
 .main .psh-body,

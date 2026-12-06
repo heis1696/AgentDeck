@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import { X } from 'lucide-react'
+import { Plus, X } from 'lucide-react'
 import type { Task } from '../../../shared/types'
 import { PARKED_QUEUED_LABEL, TASK_STATUS_LABELS, isParkedQueued } from '../labels'
 import { isComposingKey } from '../ui/interaction-center'
@@ -20,13 +20,15 @@ export function TabBar({
   tasks,
   activeId,
   onSelect,
-  onClose
+  onClose,
+  onCreate
 }: {
   tabs: readonly string[]
   tasks: Task[]
   activeId: string | null
   onSelect: (id: string) => void
   onClose: (id: string) => void
+  onCreate?: () => void
 }) {
   const tabRefs = useRef(new Map<string, HTMLDivElement>())
   const barRef = useRef<HTMLDivElement>(null)
@@ -145,6 +147,18 @@ export function TabBar({
           </div>
         )
       })}
+      {onCreate && (
+        <button
+          type="button"
+          className="tab-create-btn"
+          onClick={onCreate}
+          title="快捷新建任务（Ctrl+N）"
+          aria-label="快捷新建任务"
+        >
+          <Plus size={13} aria-hidden="true" />
+          <span>新建</span>
+        </button>
+      )}
     </div>
   )
 }

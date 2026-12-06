@@ -109,18 +109,23 @@ assert.equal(active(), pickerTrigger, 'Agent picker returns focus to its trigger
 assert.match(pickerTrigger.textContent, /Long named execution Agent 19/)
 
 await act(async () => { ui.navigate('board'); await sleep(80) })
-// BoardView 自 86a29d7 起默认选中「今天」（selectedDay 初始 boardDayFloor(Date.now())），null 只是可切回的全部档；
-// 这里对齐该已定产品行为，产品代码不动。
-const todayFloor = new Date().setHours(0, 0, 0, 0)
-assert.match(query('.board-day-head-date').textContent, /最后更新：今天·/, 'board opens on today by default')
-assert.equal(query('.board-day-nav-select').value, String(todayFloor), 'board day nav starts on today instead of all')
-assert.equal(all('.board-day-nav-select option').length, 26, 'date choices cover the retained catalog (today is among them, no extra option inserted)')
+// 新版看板默认「活跃优先」（所有未终态 + 近 7 天终态），彻底消除过去默认仅当日导致的冷清
+assert.equal(query('.board-day-nav-select').value, 'active', 'board starts on active-first scope instead of cold today-only')
+assert.equal(all('.board-day-nav-select option').length, 29, 'date choices cover 4 scopes + 25 retained days')
+assert.equal(all('.board-type-pill').length, 7, 'board renders 6 task-type filter pills + all')
+assert.ok(query('.board-related-toggle'), 'board exposes related-lineage hover highlight toggle')
+assert.equal(all('.board-card').length, 25, 'active scope keeps non-terminal + recent 7d cards visible')
+
 const boardSearch = query('.issues-search input')
 await input(boardSearch, 'does-not-exist')
 assert.ok(query('.board-filter-reset'), 'filtered empty state exposes one-action recovery')
 await click(query('.board-filter-reset'))
 assert.equal(query('.issues-search input').value, '', 'reset clears search scope')
-assert.equal(all('.board-card').length, 25, 'reset restores the complete board catalog without duplicate Issue executions')
+
+const allScopeTab = all('.issues-scopes button').find((btn) => btn.textContent.trim() === '全部')
+assert.ok(allScopeTab, 'all-scope tab exists')
+await click(allScopeTab)
+assert.equal(all('.board-card').length, 25, 'all scope restores the complete 25 Issue catalog without duplicate executions')
 
 await act(async () => { ui.navigate('agents'); await sleep(60) })
 const agentFilter = query('.tm-filter input')

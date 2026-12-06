@@ -55,10 +55,11 @@ function meetingTurnBody(turn: MeetingTurnDetail): { markdown?: string; text: st
   return { text: '本次已取消，没有发布正式发言。', kind: 'state' }
 }
 
-export function MeetingDetail({ meeting, tasks, onDeleted }: {
+export function MeetingDetail({ meeting, tasks, onDeleted, embedded = false }: {
   meeting: Meeting
   tasks: Task[]
   onDeleted?: (meetingId: string) => void
+  embedded?: boolean
 }) {
   const meetingId = meeting.id
   const rootId = meetingRootId(meetingId)
@@ -220,7 +221,7 @@ export function MeetingDetail({ meeting, tasks, onDeleted }: {
 
   const speakerOf = (agentId: string) => [...turns].reverse().find((turn) => turn.agentId === agentId && turn.speaker)?.speaker ?? null
 
-  return <div className="detail meeting-detail" data-meeting-detail={meeting.id}>
+  return <div className={`detail meeting-detail${embedded ? ' is-embedded' : ''}`} data-meeting-detail={meeting.id}>
     <div className="detail-left">
       <PageHeader
         title={<span className="task-title-text" title={meeting.topic}>{meeting.topic}</span>}

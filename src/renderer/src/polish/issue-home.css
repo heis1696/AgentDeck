@@ -177,20 +177,24 @@
 .issue-home .trigger-preview { display: flex; align-items: flex-start; gap: 6px; margin-top: 12px; padding: 10px 12px; border: 1px solid var(--nav-active-border); border-left: 3px solid var(--accent); border-radius: var(--radius-md); background: var(--nav-active-bg); }
 .issue-home .handoff-toggle { display: inline-flex; align-items: center; gap: 4px; }
 
-/* The Issue composer is a reading surface, not a nested card. */
+/* The Issue composer is a studio reading surface, centered cleanly at balanced column width. */
 .main .issue-home .workspace {
   min-width: 0;
-  padding: 24px 24px 48px;
+  padding: 28px 24px 40px;
   background: transparent;
 }
 .main .issue-home .workspace-card {
-  width: min(920px, 100%);
-  margin: 0;
-  padding: 0 0 48px;
+  width: min(880px, 100%);
+  margin: 0 auto;
+  padding: 0 0 28px;
   border: 0;
   border-radius: 0;
   background: transparent;
   box-shadow: none;
+}
+.main .issue-home .issue-recent {
+  width: min(880px, calc(100% - 48px));
+  margin: 8px auto 36px;
 }
 .main .issue-home .workspace-card > .section-heading { margin-bottom: var(--space-4); }
 .main .issue-home .workspace-card > .section-heading h3 { font-size: var(--text-section-title); }

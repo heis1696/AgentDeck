@@ -6,6 +6,7 @@
 
 ### 新增
 
+- **Studio Art Direction 工作台重构（renderer 全量）**：56px 左侧图标栏（rail-sidebar）+ `QuickCreateModal` 快速新建 + 三区工作台——任务详情改为 **MissionTree 统一任务树**（任务/脑内会议/会议三类节点收编一树，`missionTreeModel.ts` 归一建模）+ `RightDrawer` 右抽屉（状态流转/分叉/钉住/时长/Token 内联操作）+ `GoalStage` 目标舞台；脑内会议独立 `CouncilPane` 分栏（council.css）。视觉 100% 走 tokens.css 变量（零裸色/裸字号），动效尊重 prefers-reduced-motion；interaction-center 扩展交互面。三个 UI smoke（ui-focus/ui-task-state/ui-workflow-batch-a）同步改写。
 - **会话分叉（Fork）+ 源 Issue 钉住**：从既有 Issue 派生新单续开——后端支持原生会话 Fork 的（五后端能力探测 `backendSupportsNativeFork`）直连原会话历史；跨后端/降级走**只读上下文快照**模式（摘要 + 近轮回复 + 触达文件清单，55KB 封顶截断），首轮注入「会话分叉」边界提示词区分两路语义（`prompts/fork.ts`）。分叉标题 AI 派生（`fork.ts` 纯 Node 辅助模块，runner/IPC/冒烟共用）；源 Issue 可选同时钉住（`pinned`/`pinNote`，看板置顶防清理误删）。UI：看板/详情入口 + `ForkIssueModal`（模式选择/标题编辑）；新增 `smoke:fork-and-pin`。
 - **Worktree 优化全链路（大仓派单第二阶段）**：① 对象库零检出合并（`mergeIntoManagedWorktreeDetached`）——集成期不再开临时目录，干净前进零文件重写、冲突失败不损分支、零提交祖先分支跳过；② 常见构建生成物排除（`__pycache__`/`*.pyc`/`node_modules`/`dist`/`build`）——不误阻归池与就地合并，真实未跟踪源码仍 fail-closed 拦截；③ `locked=initializing` 崩溃残尸清理（宽限期保留/租约拒绝保留/活 owner 保留/有效租约强解锁回收且不删分支）；④ 已完成集成工作树按空闲 TTL 回收 + 保留集成分支 + 按需 `allowPoolReuse` 秒级重建；⑤ 大仓工程化：超时规模档位、盘点目录聚合、稀疏 misses 保全量池树、池逐出 TTL；⑥ 保留清扫联动（retention 级联删单后触发 worktree 回收）。新增 `smoke:worktree-optimization` 六大块断言并入 `smoke:worktrees` 链；`WORKTREE-BIG-REPO-PERF.md` 同步。
 - **工作区记忆写入收口（防记忆腐化）**：Agent 可写类别白名单化（仅 `pitfall`/`decision`/`preference` 三类，其余类别拒绝并具名 `category-restricted`）；单回合创建限额 2 条（`run-limit-reached`）；错误码细化 + `created` 标志；设置页与上下文面板同步。`smoke:workspace-memory` 扩写。

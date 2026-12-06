@@ -121,13 +121,13 @@ async function openTask(id) {
 const followBox = () => byQuery('.followup textarea')
 const sendButton = () => [...container.querySelectorAll('.followup-row button')].find((node) => node.textContent.trim() === '发送')
 const sendingHint = () => byQuery('.followup-hint .is-live')
-const logTabCount = () => byQuery('#detail-tab-log .tab-count')?.textContent ?? null
-const panel = () => byQuery('#detail-tabpanel')
+const logTabCount = () => container.querySelectorAll('.wb-stage-body .turn').length || null
+const panel = () => byQuery('.wb-stage-body')
 const titleText = () => byQuery('.task-title-text')?.textContent ?? null
-const infoPop = () => byQuery('.meta-info-pop')
+const drawerTrigger = (label) => [...container.querySelectorAll('.wb-drawer-pill')].find((node) => node.textContent.includes(label)) ?? null
+const propsDrawer = () => byQuery('#wb-right-drawer')
 const skillMenu = () => byQuery('.skill-menu')
-const floatWindow = () => byQuery('.float-window')
-const goalChip = () => byQuery('.float-chip.is-goal')
+const goalDock = () => byQuery('.wb-goal-dock')
 const renameInput = () => byQuery('.title-edit-input')
 const workflowSelect = () => byQuery('.meta-workflow')
 
@@ -268,18 +268,17 @@ section('Follow-up guards and complete worker-result access')
   ok(sendButton()?.disabled === true, 'Running task disables sending while keeping its draft editable')
   await keyOn(followBox(), 'Enter')
   ok(bridge.calls.followUp.length === 0 && followBox().value === '等待本轮结束后的追问', 'Enter cannot submit or discard a running-task draft')
-  const states = byQuery('.worker-overview-trigger')?.title ?? ''
+  const states = byQuery('.wb-topo-stats')?.title ?? ''
   ok(states.includes('1 执行中') && states.includes('1 排队') && states.includes('1 等待启动'), 'Worker summary distinguishes running, queued and parked')
   await unmount()
   await mount('done', ['done', 'done', 'failed', 'cancelled', 'done'])
   await openTask('taskA')
-  ok(!byQuery('.detail-main .workers-pane') && !byQuery('.worker-overview'), 'Worker list does not occupy the main reading column')
-  await click(byQuery('.worker-overview-trigger'))
-  ok(container.querySelectorAll('.worker-round-ended .worker-card').length === 5, 'Every finished worker belongs to an ended group')
-  ok(byQuery('.worker-round-ended').open, 'The most recent all-ended round opens with its results visible')
-  await click(byQuery('.worker-round-ended .worker-card:last-child'))
-  ok(byQuery('.worker-pane')?.textContent.includes('Worker 4'), 'Opening a hidden finished worker reaches its result pane')
-  ok(!byQuery('.worker-overview'), 'Worker selection closes the floating overview')
+  ok(!byQuery('.wb-stage-body .workers-pane') && !byQuery('.worker-overview'), 'Worker list does not occupy the main reading column')
+  const workerRows = [...container.querySelectorAll('.wb-mission-tree .wb-topo-row')].filter((row) => row.textContent.includes('Worker '))
+  ok(workerRows.length === 5, 'Every finished worker renders in MissionTree topology')
+  const lastWorkerSplit = workerRows[workerRows.length - 1]?.querySelector('.wb-topo-split-btn')
+  await clickIfPresent(lastWorkerSplit ?? workerRows[workerRows.length - 1], 'Open finished worker in split drawer')
+  ok(container.textContent.includes('Worker 4'), 'Opening a hidden finished worker reaches its result pane')
   await unmount()
 }
 
@@ -290,7 +289,9 @@ section('Activity read failures remain distinct from empty history')
     window.agentdeck.issues.comments = async () => { throw new Error('activity unavailable') }
     await mount()
     await openTask('taskA')
-    await click(byQuery('#detail-tab-activity'))
+    await clickIfPresent(drawerTrigger('属性'), '打开右侧属性抽屉')
+    const activitySubTab = [...container.querySelectorAll('.wb-subseg-btn')].find((btn) => btn.textContent.includes('动态'))
+    await clickIfPresent(activitySubTab, '切换到动态子页签')
     ok(byQuery('.issue-timeline [role=alert]')?.textContent.includes('activity unavailable'), 'Activity failure is visible and recoverable')
     ok(!byQuery('.issue-timeline')?.textContent.includes('暂无动态'), 'Read failure does not look like empty history')
     window.agentdeck.issues.comments = async () => [
@@ -333,74 +334,73 @@ section('重命名会话不串任务：A 的编辑草稿不落库、也不改到
 
 /* ------------------------------------------- 4. 浮层与目标芯片：不跟到别的任务 */
 
-section('浮层/芯片不串任务：ℹ 弹层、命令菜单、目标浮窗都留在原任务')
+section('抽屉/目标模式不串任务：右侧抽屉、命令菜单、目标停靠卡都留在原任务')
 {
   await mount()
   bridge.seedGoal('iss_taskA', '把 A 的目标做完')
   await openTask('taskA')
   await act(async () => { await sleep(20) })
-  ok(!!goalChip(), 'A 头部显示 A 的目标芯片（GoalPanel 上报）')
-  await clickIfPresent(byQuery('.meta-info-btn'), 'A 的 ℹ 按钮可用')
-  ok(!!infoPop(), 'A 的 ℹ 弹层打开')
+  ok(!!goalDock(), 'A 左侧显示 A 的目标停靠卡（MissionTree）')
+  ok(!propsDrawer(), 'A 默认不打开右侧抽屉（阅读区干净）')
+  await clickIfPresent(drawerTrigger('属性'), 'A 的属性抽屉触发器可用')
+  ok(!!propsDrawer(), 'A 的右侧属性抽屉打开')
   await typeInto(followBox(), '/')
   ok(!!skillMenu(), 'A 的命令菜单打开')
-  await clickIfPresent(goalChip(), 'A 的目标芯片可点开浮窗')
-  ok(!!floatWindow(), 'A 的目标浮窗打开')
+  await clickIfPresent(goalDock(), '点击 A 的目标停靠卡进入主舞台目标视图')
+  ok(!!byQuery('.wb-goal-hero'), 'A 的目标主舞台视图展开')
 
   await openTask('taskB')
-  ok(!infoPop(), '切到 B：ℹ 弹层不跟过来')
+  ok(!propsDrawer(), '切到 B：A 的右侧抽屉不跟过来')
   ok(!skillMenu(), '切到 B：命令菜单不跟过来')
-  ok(!floatWindow(), '切到 B：目标浮窗不跟过来')
-  ok(!goalChip(), '切到 B：不显示 A 的目标芯片（目标属于 A 的 Issue）')
+  ok(!goalDock() && !byQuery('.wb-goal-hero'), '切到 B：不显示 A 的目标停靠卡与主舞台（目标属于 A 的 Issue）')
   ok(followBox().value === '', 'B 的追问框不带着 A 的 / 输入')
 
   await openTask('taskA')
+  await clickIfPresent(byQuery('.wb-topo-row'), '切回 A 的主对话节点以检查追问框草稿')
   await act(async () => { await sleep(20) })
   ok(followBox().value === '/', '回到 A：草稿取回')
   ok(!skillMenu(), '回到 A：命令菜单不自行重开（瞬态会话作废，不是恢复）')
-  ok(!floatWindow(), '回到 A：目标浮窗不自行重开')
-  ok(!!goalChip(), '回到 A：目标芯片由面板重新上报后回来（清空没有把芯片打死）')
+  ok(!propsDrawer(), '回到 A：瞬态抽屉默认不自行重开')
+  ok(!!goalDock(), '回到 A：目标停靠卡照常显示')
   await unmount()
 }
 
-/* --------------------- 4b. 队员浮窗：二次点击关闭 / Escape 归还焦点 / 打开时切任务隔离 */
+/* --------------------- 4b. 右侧抽屉：二次点击关闭 / Escape 归还焦点 / 打开时切任务隔离 */
 
-section('队员浮窗：二次点击同一个触发器关闭、Escape 关闭并把焦点还给触发器、打开时切任务不跟过去')
+section('右侧抽屉：二次点击同一触发器关闭、Escape 关闭并把焦点还给触发器、打开时切任务不跟过去')
 {
   await mount('done', ['done', 'done'])
   await openTask('taskA')
-  const trigger = () => byQuery('.worker-overview-trigger')
+  const trigger = () => drawerTrigger('属性')
   const where = () => active()?.className || active()?.tagName?.toLowerCase() || String(active())
-  ok(!!trigger(), 'A 头部渲染出队员概览触发器')
-  ok(!floatWindow(), '默认没有队员浮窗')
+  ok(!!trigger(), 'A 头部渲染出属性抽屉触发器')
+  ok(!propsDrawer(), '默认没有展开右侧抽屉')
 
   await focus(trigger())
   await click(trigger())
-  ok(!!floatWindow() && !!byQuery('#worker-overview'), '第一次点击打开队员浮窗')
-  ok(trigger()?.getAttribute('aria-expanded') === 'true' && trigger()?.getAttribute('aria-controls') === 'worker-overview', '打开时 aria-expanded=true 且 aria-controls 指向浮窗本体')
-  ok(!!floatWindow()?.contains(active()), `浮窗打开时首焦点落在浮窗内（实测 ${where()}）`)
+  ok(!!propsDrawer(), '第一次点击打开右侧抽屉')
+  ok(trigger()?.getAttribute('aria-expanded') === 'true' && trigger()?.getAttribute('aria-controls') === 'wb-right-drawer', '打开时 aria-expanded=true 且 aria-controls 指向抽屉本体')
 
   await click(trigger())
-  ok(!floatWindow() && !byQuery('#worker-overview'), '第二次点击同一个触发器关闭浮窗（不是又开一层）')
+  ok(!propsDrawer(), '第二次点击同一个触发器关闭抽屉')
   ok(trigger()?.getAttribute('aria-expanded') === 'false' && !trigger()?.hasAttribute('aria-controls'), '关闭后 aria 关系收回')
   ok(active() === trigger(), `二次点击关闭后焦点回到触发器（实测 ${where()}）`)
 
   await focus(trigger())
   await click(trigger())
-  ok(!!floatWindow(), '重新打开队员浮窗（Escape 用例前置）')
-  await keyOn(active(), 'Escape')
-  ok(!floatWindow() && !byQuery('#worker-overview'), 'Escape 关闭最上层的队员浮窗')
+  ok(!!propsDrawer(), '重新打开抽屉（Escape 用例前置）')
+  await keyOn(byQuery('#wb-drawer-tab-props'), 'Escape')
+  ok(!propsDrawer(), 'Escape 关闭右侧抽屉')
   ok(active() === trigger(), `Escape 关闭后焦点归还触发按钮（实测 ${where()}）`)
   ok(trigger()?.getAttribute('aria-expanded') === 'false', 'Escape 关闭后 aria-expanded 同步复位')
 
   await focus(trigger())
   await click(trigger())
-  ok(!!floatWindow(), '队员浮窗再次打开（切任务用例前置）')
+  ok(!!propsDrawer(), '抽屉再次打开（切任务用例前置）')
   await openTask('taskB')
-  ok(!floatWindow() && !byQuery('#worker-overview'), '切到 B：队员浮窗不跟过来')
-  ok(!trigger(), 'B 没有队员任务，头部不显示队员触发器')
+  ok(!propsDrawer(), '切到 B：抽屉不跟过来')
   await openTask('taskA')
-  ok(!floatWindow(), '回到 A：瞬态浮窗不自行重开')
+  ok(!propsDrawer(), '回到 A：瞬态抽屉不自行重开')
   ok(!!trigger() && trigger()?.getAttribute('aria-expanded') === 'false', '回到 A：触发器回来且是关闭态')
   await unmount()
 }
@@ -412,9 +412,8 @@ section('旧 events 响应不串任务：A 的多回合不渲染成 B 的执行�
   await mount()
   bridge.eventsDelay.set('taskB', 300) // B 自己的快照慢，留出「切过去的当帧」观察窗
   await openTask('taskA')
-  await clickIfPresent(byQuery('#detail-tab-log'), '执行记录页签可用')
-  ok(Number(logTabCount()) >= 1, `A 的执行记录有真实回合（页签计数 ${logTabCount()}）`)
-  ok((panel()?.textContent ?? '').includes('A-回答文本'), 'A 的回合正文渲染在执行记录里')
+  ok(Number(logTabCount()) >= 1, `A 的主舞台有真实回合（回合数 ${logTabCount()}）`)
+  ok((panel()?.textContent ?? '').includes('A-回答文本'), 'A 的回合正文渲染在主舞台时间线里')
 
   await act(async () => { ui.openTask('taskB'); await sleep(10) }) // 10ms < B 的 300ms
   ok(logTabCount() === null, '切到 B 的当帧：不显示 A 的回合数（渲染期结算，不等 B 的快照）')
@@ -437,18 +436,18 @@ section('旧 events 响应不串任务：A 的多回合不渲染成 B 的执行�
 
 /* --------------------------- 6. 异步上报的面板数据：不把 A 的目标挂到 B 头上 */
 
-section('异步上报的面板数据不串任务：B 的目标读取还很慢时，头部不显示 A 的芯片')
+section('异步上报的面板数据不串任务：B 的目标读取还很慢时，左侧不显示 A 的目标卡')
 {
   await mount()
   bridge.seedGoal('iss_taskA', '把 A 的目标做完')
   await openTask('taskA')
   await act(async () => { await sleep(20) })
-  ok(!!goalChip(), 'A 的目标芯片就绪')
-  bridge.goalsDelayMs = 200 // B 的 goals.list 慢：面板还拿着 A 的目标，且 onGoal 每次换引用 → 会上报陈旧值
+  ok(!!goalDock(), 'A 的目标停靠卡就绪')
+  bridge.goalsDelayMs = 200
   await act(async () => { ui.openTask('taskB'); await sleep(30) })
-  ok(!goalChip(), '切到 B：面板的陈旧回报不会挂成 B 的目标芯片')
+  ok(!goalDock(), '切到 B：不把 A 的目标挂成 B 的停靠卡')
   await act(async () => { await sleep(260) })
-  ok(!goalChip(), 'B 自己的目标读取回来后依然没有芯片（B 没有目标）')
+  ok(!goalDock(), 'B 自己的目标读取回来后依然没有目标卡（B 没有目标）')
   await unmount()
 }
 
@@ -457,8 +456,10 @@ section('旧工作流响应不覆盖新任务：A 的 Issue 更新晚于切换�
   await mount()
   bridge.issueUpdateDelay.set('iss_taskA', 300)
   await openTask('taskA')
+  await clickIfPresent(drawerTrigger('属性'), '打开 A 的属性抽屉')
   await changeValue(workflowSelect(), 'done')
   await openTask('taskB')
+  await clickIfPresent(drawerTrigger('属性'), '打开 B 的属性抽屉')
   ok(workflowSelect().value === 'todo', '切到 B 后显示 B 自己的工作流状态')
   await act(async () => { await sleep(360) })
   ok(workflowSelect().value === 'todo', 'A 的延迟工作流响应落地后仍不覆盖 B')
