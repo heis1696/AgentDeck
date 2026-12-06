@@ -22,3 +22,15 @@ npm run smoke:stage6     # 类型 + 事件日志/任务流/回合模型/迁移/i
 ## 铁律：smoke 测试面不是死代码
 
 凡 `scripts/smoke-*.mjs`（约 40 个）经 esbuild `entryPoints` **直连消费**的 `src/**` 导出——函数、常量、类型——是**被测试固化的公共 API**，不是死代码。这类符号在 `src/` 内部零引用属正常状态，删除或降级前必须先查 `scripts/` 里的 esbuild 直连清单与 `docs/graph/INVENTORY.md` **附录 A**（smoke → src 逐条映射）。
+
+## 版本号与发版规则
+
+- **唯一版本号真相源：`package.json` 的 `version`（`MAJOR.MINOR.PATCH`）**：
+  - `MAJOR`（`X.0.0`）：架构代际重构、不兼容数据格式变更或里程碑正式大版（如 `1.0.0`）。
+  - `MINOR`（`0.Y.0`）：任何用户可见新功能、大块 UI/美术重构、新 CLI 后端或核心能力上线 → 必须升 `MINOR` 且 `PATCH` 归零（不再把大功能长期堆在 `-hot.N` 后缀里）。
+  - `PATCH`（`0.Y.Z`）：Bug 修复、视觉/交互细节打磨、性能优化、提示词与稳定性修复 → 升 `PATCH`。
+  - `-hot.N`：仅作同版号紧急兜底（显式 `--seq N`）；日常发版直接升 `PATCH` / `MINOR`（`seq=0`）。
+- **「发版本」与「换壳（Shell）」解耦**：
+  - 热更引擎（`payload` + `renderer`）支持跨 `MINOR`/`PATCH` 升级（只要客户端壳 `>= 0.18.2` 且新版本号严格大于当前版本），每次更新仅 ~15MB。
+  - 日常功能/修复发版：`npm run ship -- --bump patch --note "..."` 或 `npm run ship -- --bump minor --note "..."`（默认 `channel=hot`，直接发布干净 SemVer 版本，不重打 331MB 壳包）。
+  - **仅当改动触及以下范围时才加 `--with-shell` 重发三通道基座**：Electron / Node / Chromium 版本升级、原生依赖变更、`src/main/bootstrap.ts` / `src/main/hot/resolve.ts` / `src/main/hot/trust.ts`（壳内不可热更的启动/信任链），或每隔若干个 `MINOR` 版本需同步刷新 GitHub Release 安装包基座时。
