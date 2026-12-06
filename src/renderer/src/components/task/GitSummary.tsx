@@ -15,7 +15,7 @@ function snapshotState(task: Task, snapshot: ReturnType<typeof currentGitSnapsho
 }
 
 /** Git view keeps access available and distinguishes absent snapshots from a recorded clean result. */
-export function GitSummary({ task }: { task: Task }) {
+export function GitSummary({ task, onBrowseFiles }: { task: Task; onBrowseFiles?: () => void }) {
   const snapshot = currentGitSnapshot(task)
   const changes = currentGitChanges(task)
   const historicalDiff = changes || task.gitSnapshot ? '' : (task.gitDiff ?? '')
@@ -50,7 +50,11 @@ export function GitSummary({ task }: { task: Task }) {
             <div className="git-pane-live">
               <span className="git-pane-live-label">当前工作区</span>
               <WorkspaceGitCard dir={task.worktree?.path?.trim() || task.workdir} />
-              <button type="button" className="btn detail-btn-ghost git-pane-browse" title="在侧栏分页里浏览工作区文件树（任务产物不出应用）" onClick={() => {
+              <button type="button" className="btn detail-btn-ghost git-pane-browse" title={onBrowseFiles ? '切换到工作区文件树' : '在侧栏分页里浏览工作区文件树（任务产物不出应用）'} onClick={() => {
+                if (onBrowseFiles) {
+                  onBrowseFiles()
+                  return
+                }
                 const dir = task.worktree?.path?.trim() || task.workdir
                 const name = dir.split(/[\\/]/).filter(Boolean).pop() ?? dir
                 ui.dock.open({ id: `files:${task.id}`, kind: 'files', title: `文件 · ${name}`, payload: { taskId: task.id, workdir: dir } })

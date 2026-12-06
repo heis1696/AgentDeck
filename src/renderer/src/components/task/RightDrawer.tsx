@@ -24,6 +24,10 @@ const DRAWER_MIN = 320
 const DRAWER_MAX = 640
 const DRAWER_DEFAULT = 400
 
+function maxDrawerWidth(): number {
+  return Math.max(DRAWER_MIN, Math.min(DRAWER_MAX, Math.floor(window.innerWidth * 0.5)))
+}
+
 const WORKFLOW_OPTIONS: Array<{ value: IssueStatus; label: string }> = [
   { value: 'backlog', label: '待梳理' }, { value: 'todo', label: '待办' }, { value: 'in_progress', label: '进行中' },
   { value: 'in_review', label: '审查中' }, { value: 'done', label: '已完成' }, { value: 'blocked', label: '受阻' },
@@ -172,14 +176,14 @@ export function RightDrawer({
 
   const onSplitterDown = useCallback((event: React.PointerEvent) => {
     event.preventDefault()
-    dragRef.current = { startX: event.clientX, startWidth: width }
+    dragRef.current = { startX: event.clientX, startWidth: Math.min(width, maxDrawerWidth()) }
     splitterRef.current?.setPointerCapture(event.pointerId)
   }, [width])
 
   const onSplitterMove = useCallback((event: React.PointerEvent) => {
     const drag = dragRef.current
     if (!drag) return
-    const next = Math.min(DRAWER_MAX, Math.max(DRAWER_MIN, drag.startWidth - (event.clientX - drag.startX)))
+    const next = Math.min(maxDrawerWidth(), Math.max(DRAWER_MIN, drag.startWidth - (event.clientX - drag.startX)))
     setWidth(next)
     localStorage.setItem(DRAWER_WIDTH_KEY, String(next))
   }, [])
@@ -352,7 +356,7 @@ export function RightDrawer({
                     <FilesPane taskId={focusedTask.id} workdir={workdir} />
                   </div>
                 ) : (
-                  <GitSummary task={focusedTask} />
+                  <GitSummary task={focusedTask} onBrowseFiles={() => setFileSubTab('tree')} />
                 )}
               </div>
             </div>

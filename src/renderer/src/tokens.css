@@ -260,6 +260,7 @@
   --sidebar-w-rail: 64px;          /* 图标轨（≤560px）*/
   --sidebar-gutter: 14px;          /* 侧栏左右内边距 */
   --brand-h: 58px;                 /* 侧栏页头（与顶栏同高，形成一条檐）*/
+  --titlebar-h: 38px;              /* 自定义窗口标题栏总高（与主进程 TITLEBAR_OVERLAY_HEIGHT=37 对齐）*/
   --topbar-h: 58px;                /* 主区顶栏 */
   --topbar-h-compact: 48px;        /* 窄视口顶栏 */
   --toolbar-h: 52px;               /* 顶栏下的次级工具条 */

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { ArrowUpRight, BookMarked, ChevronDown, ChevronRight, Clock3, ListTodo, LoaderCircle, MessagesSquare, RefreshCw, ShieldCheck, Target, X, Zap } from 'lucide-react'
 import { bridge, getTaskWhenReady, workspaceMemoryList, workspaceRulesList, type AgentInfo } from '../api'
 import { isComposingKey, ui } from '../ui/interaction-center'
@@ -120,6 +120,43 @@ export function WorkspaceView({
   const fileMenuOpen = fileRef.open
   const fileMenuItems = fileRef.items
   const fileMenuExpanded = fileMenuOpen && fileMenuItems.length > 0
+  const [modalFileMenuStyle, setModalFileMenuStyle] = useState<CSSProperties | undefined>(undefined)
+
+  useLayoutEffect(() => {
+    if (variant !== 'modal' || !fileMenuExpanded) {
+      setModalFileMenuStyle(undefined)
+      return
+    }
+    const updateLayout = () => {
+      const rect = promptRef.current?.getBoundingClientRect()
+      if (!rect || (rect.width === 0 && rect.height === 0)) {
+        setModalFileMenuStyle(undefined)
+        return
+      }
+      const edge = 12
+      const below = window.innerHeight - rect.bottom - edge
+      const above = rect.top - edge
+      const flipAbove = below < 180 && above > below
+      setModalFileMenuStyle({
+        position: 'fixed',
+        left: rect.left,
+        right: 'auto',
+        width: rect.width,
+        maxWidth: 'none',
+        ...(flipAbove
+          ? { bottom: window.innerHeight - rect.top + 6, top: 'auto' }
+          : { top: rect.bottom + 6, bottom: 'auto' }),
+        zIndex: 120
+      })
+    }
+    updateLayout()
+    window.addEventListener('resize', updateLayout)
+    document.addEventListener('scroll', updateLayout, true)
+    return () => {
+      window.removeEventListener('resize', updateLayout)
+      document.removeEventListener('scroll', updateLayout, true)
+    }
+  }, [variant, fileMenuExpanded, prompt])
 
   const loadAgents = useCallback(async () => {
     const request = ++agentRequestRef.current
@@ -455,6 +492,7 @@ export function WorkspaceView({
                 items={fileMenuItems}
                 activeIndex={fileRef.active}
                 onHover={fileRef.setActive}
+                style={modalFileMenuStyle}
                 onPick={(item) => {
                   const result = fileRef.pick(item, prompt)
                   if (!result) return

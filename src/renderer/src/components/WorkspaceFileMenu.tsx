@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, type CSSProperties } from 'react'
 import { FileText, Folder } from 'lucide-react'
 import type { WorkspaceEntry } from '../../../shared/contracts'
 
@@ -41,11 +41,12 @@ export function filterEntries(entries: WorkspaceEntry[], filter: string, subdir:
   return base.slice(0, FILE_MENU_LIMIT).map((entry) => ({ ...entry, path: prefix + entry.name }))
 }
 
-export function WorkspaceFileMenu({ items, activeIndex, onHover, onPick }: {
+export function WorkspaceFileMenu({ items, activeIndex, onHover, onPick, style }: {
   items: FileMenuItem[]
   activeIndex: number
   onHover: (index: number) => void
   onPick: (item: FileMenuItem) => void
+  style?: CSSProperties
 }) {
   const listRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -53,7 +54,7 @@ export function WorkspaceFileMenu({ items, activeIndex, onHover, onPick }: {
   }, [activeIndex])
   if (!items.length) return null
   return (
-    <div className="skill-menu file-menu">
+    <div className="skill-menu file-menu" style={style}>
       <div className="skill-menu-head file-menu-head">工作区文件（目录可继续下钻）</div>
       <div id={FILE_MENU_LISTBOX_ID} className="skill-menu-list" role="listbox" aria-label="文件引用候选" ref={listRef}>
         {items.map((item, index) => (

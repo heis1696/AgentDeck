@@ -35,7 +35,6 @@ import { isParkedQueued, PARKED_QUEUED_LABEL, TASK_STATUS_LABELS } from '../labe
 import { taskService } from '../task-service'
 import { isComposingKey, ui } from '../ui/interaction-center'
 import { scrollBehavior, scrollElementTo } from '../ui/motion'
-import { TriageBar } from '../ui/TriageBar'
 import { shouldPromptTriage } from '../ui/triage-flow'
 import { useInteractionSelector } from '../hooks/useInteraction'
 import { useTaskEvents } from '../hooks/useTaskEvents'
@@ -1243,7 +1242,6 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
 
         {showFollowUpComposer && (
           <footer className="wb-stage-compose">
-            <TriageBar />
             <div className="followup">
               {skillOpen && (
                 <SkillMenu

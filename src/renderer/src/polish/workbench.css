@@ -19,8 +19,8 @@
 .app-titlebar {
   position: relative;
   z-index: 40;
-  flex: 0 0 38px;
-  height: 38px;
+  flex: 0 0 var(--titlebar-h);
+  height: var(--titlebar-h);
   display: flex;
   align-items: stretch;
   background: var(--app-shell);
@@ -74,6 +74,11 @@
   min-width: 0;
   display: flex;
   align-items: center;
+}
+
+.app-titlebar-center.has-tabs {
+  align-items: stretch;
+  margin-bottom: -1px;
 }
 
 .app-titlebar-drag {
@@ -379,7 +384,11 @@
 }
 
 .app-titlebar .tab-bar {
+  height: var(--titlebar-h);
+  min-height: var(--titlebar-h);
   padding: 5px 8px 0;
+  overflow-x: auto;
+  overflow-y: hidden;
   background: transparent;
   border-bottom: 0;
   -webkit-app-region: drag;
@@ -395,6 +404,7 @@
   position: relative;
   max-width: 215px;
   height: 32px;
+  margin-bottom: 1px;
   padding: 0 10px;
   border: 1px solid transparent;
   border-bottom: 0;
@@ -415,9 +425,10 @@
 
 :is(.detail-page, .app-titlebar) .tab-bar .tab.active {
   height: 33px;
-  margin-bottom: -1px;
+  margin-bottom: 0;
   padding-bottom: 1px;
   border-color: var(--border);
+  border-bottom: 0;
   background: var(--bg);
   color: var(--text);
   font-weight: var(--weight-semibold);
@@ -459,7 +470,7 @@
 .qc-overlay {
   position: fixed;
   inset: 0;
-  z-index: 92;
+  z-index: 70;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -663,11 +674,14 @@
   position: relative;
   width: 100%;
   min-width: 0;
+  margin: 0;
 }
 
 .qc-dialog .workspace-switcher {
+  display: flex;
   width: 100%;
   min-height: 38px;
+  margin: 0;
   border-radius: var(--radius-md);
   background: var(--bg-raised);
 }
@@ -676,6 +690,19 @@
   left: 0;
   right: 0;
   z-index: 120;
+}
+
+.qc-composer .file-menu {
+  top: calc(100% + 6px);
+  bottom: auto;
+  left: 0;
+  right: 0;
+  max-width: none;
+  z-index: 120;
+}
+
+.qc-composer .file-menu .skill-menu-list {
+  max-height: 220px;
 }
 
 /* Fix popover menu stacking inside .qc-overlay (z-index 92 > legacy 20) */
@@ -851,6 +878,8 @@ html:root .agent-picker-menu {
   width: 0;
   min-width: 0;
   border-right-width: 0;
+  visibility: hidden;
+  pointer-events: none;
 }
 
 .wb-tree-head {
@@ -2217,7 +2246,7 @@ html:root .agent-picker-menu {
 .wb-right-drawer {
   position: relative;
   flex: 0 0 auto;
-  max-width: min(540px, 45%);
+  max-width: min(640px, 50%);
   min-width: 310px;
   height: 100%;
   min-height: 0;

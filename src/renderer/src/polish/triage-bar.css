@@ -6,7 +6,7 @@
 
 .triage-bar {
   position: fixed;
-  top: var(--space-3);
+  top: calc(var(--titlebar-h) + var(--space-3));
   right: var(--space-4);
   z-index: 70;
   width: min(440px, calc(100vw - var(--space-8)));

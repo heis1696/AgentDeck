@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Sparkles, X, LoaderCircle, Check, FastForward } from 'lucide-react'
 import type { ThinkingLevel } from '../../../shared/types'
 import { ui } from './interaction-center'
-import { interactionLayers } from './interaction-layer'
+import { useInteractionLayer } from '../hooks/useInteractionLayer'
 import { useInteractionSelector } from '../hooks/useInteraction'
 
 const LEVELS: ReadonlyArray<{ value: ThinkingLevel; short: string; label: string }> = [
@@ -31,6 +31,16 @@ export function TriageBar() {
   const counting = (triage.stage === 'confirm-triage' || triage.stage === 'confirm-level') && !triage.hovered && triage.deadlineAt !== null
   const assessing = triage.stage === 'assessing'
 
+  const layerRef = useInteractionLayer<HTMLDivElement>({
+    open,
+    onClose: () => ui.triage.cancel(),
+    kind: 'popover',
+    name: 'triage-bar',
+    autoFocus: false,
+    closeOnOutside: false,
+    restoreFocus: false
+  })
+
   useEffect(() => {
     if (!assessing) {
       setAssessStartAt(null)
@@ -50,18 +60,6 @@ export function TriageBar() {
     return () => window.clearInterval(id)
   }, [counting, triage.deadlineAt])
 
-  useEffect(() => {
-    if (!open) return
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape') return
-      if (interactionLayers.topModal()) return
-      event.preventDefault()
-      ui.triage.cancel()
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [open])
-
   if (!open) return null
 
   const remainingMs = triage.deadlineAt !== null
@@ -76,6 +74,7 @@ export function TriageBar() {
 
   return (
     <div
+      ref={layerRef}
       className={`triage-bar triage-stage-${triage.stage}`}
       role="status"
       aria-live="polite"

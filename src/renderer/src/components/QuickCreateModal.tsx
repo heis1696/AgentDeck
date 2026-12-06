@@ -1,5 +1,7 @@
+import { useRef } from 'react'
 import type { Task } from '../../../shared/types'
 import { useInteractionLayer } from '../hooks/useInteractionLayer'
+import { interactionLayers } from '../ui/interaction-layer'
 import { WorkspaceView } from './WorkspaceView'
 
 export interface QuickCreateModalProps {
@@ -30,27 +32,32 @@ export function QuickCreateModal({
   onChooseWorkspace,
   onOpenWorkspaces
 }: QuickCreateModalProps) {
+  const backdropPressRef = useRef(false)
   const layerRef = useInteractionLayer<HTMLDivElement>({
     open,
     onClose,
     kind: 'modal',
     name: 'quick-create',
-    trap: true,
-    closeOnOutside: true
+    trap: true
   })
 
   if (!open) return null
 
   return (
     <div
+      ref={layerRef}
       className="qc-overlay"
       role="presentation"
+      onMouseDown={(event) => {
+        // 仅当起手按在空白遮罩且当前处于最上层（没有嵌套下拉/TriageBar 展开）时才允许本次点击关窗
+        backdropPressRef.current = event.target === event.currentTarget && interactionLayers.topName() === 'quick-create'
+      }}
       onClick={(event) => {
-        if (event.target === event.currentTarget) onClose()
+        if (event.target === event.currentTarget && backdropPressRef.current) onClose()
+        backdropPressRef.current = false
       }}
     >
       <div
-        ref={layerRef}
         className="qc-dialog"
         role="dialog"
         aria-modal="true"

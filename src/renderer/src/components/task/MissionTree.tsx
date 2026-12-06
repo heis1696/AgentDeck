@@ -193,7 +193,11 @@ export function MissionTree({
   const isSingleNode = descendantStats.total === 0 && !hasLineage && !goal
 
   return (
-    <aside className={`wb-mission-tree${collapsed ? ' is-collapsed' : ''}`} aria-label="任务执行导航树">
+    <aside
+      className={`wb-mission-tree${collapsed ? ' is-collapsed' : ''}`}
+      aria-label="任务执行导航树"
+      aria-hidden={collapsed || undefined}
+    >
       <div className="wb-tree-head">
         <span className="wb-tree-head-title">
           <Waypoints size={13} aria-hidden="true" />

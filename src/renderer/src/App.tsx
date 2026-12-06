@@ -312,7 +312,7 @@ export function App() {
         <span className="brand-mark">A</span>
         {!showTitlebarTabs && <span className="app-titlebar-name">AgentDeck</span>}
       </div>
-      <div className="app-titlebar-center">
+      <div className={`app-titlebar-center${showTitlebarTabs ? ' has-tabs' : ''}`}>
         {showTitlebarTabs ? (
           <TabBar tabs={rootTabs} tasks={navigationTasks} activeId={activeId} onSelect={openTask} onClose={(id) => ui.closeTab(id)} onCreate={() => ui.quickCreate.open()} />
         ) : (
