@@ -11,8 +11,8 @@
 }
 
 @keyframes qc-in {
-  from { opacity: 0; transform: translateY(6px) scale(0.985); }
-  to { opacity: 1; transform: translateY(0) scale(1); }
+  from { opacity: 0; transform: translateY(6px) scale(0.988); }
+  to { opacity: 1; transform: none; }
 }
 
 /* ---- 0. Custom Studio Titlebar (.app-titlebar) ---- */
@@ -455,7 +455,7 @@
   border-color: var(--accent);
 }
 
-/* ---- 3. Global Quick Create Modal ---- */
+/* ---- 3. Global Quick Create Modal (Single-Surface Zero-Waste Studio Modal) ---- */
 .qc-overlay {
   position: fixed;
   inset: 0;
@@ -469,46 +469,345 @@
 }
 
 .qc-dialog {
-  width: min(840px, 94vw);
-  max-height: min(86vh, 780px);
+  width: min(660px, 92vw);
+  max-height: min(86vh, 720px);
   display: flex;
   flex-direction: column;
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg);
-  background: var(--bg-raised);
+  background: var(--bg-overlay);
   box-shadow: var(--shadow-pop);
   overflow: hidden;
   animation: qc-in var(--duration-base) var(--ease-out) both;
 }
 
-.qc-dialog-head {
+.qc-modal-form {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.qc-head {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 12px 18px;
-  border-bottom: 1px solid var(--border);
-  background: var(--header-bg);
+  padding: 10px 14px 10px 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-raised);
 }
 
-.qc-dialog-title {
+.qc-head .workspace-types {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin: 0;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+}
+
+.qc-head .workspace-types button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  transition:
+    background var(--duration-quick) var(--ease-in-out),
+    color var(--duration-quick) var(--ease-in-out),
+    box-shadow var(--duration-quick) var(--ease-in-out);
+}
+
+.qc-head .workspace-types button:hover {
+  color: var(--text);
+  background: var(--bg-hover);
+}
+
+.qc-head .workspace-types button.active {
+  background: var(--bg-overlay);
+  color: var(--text);
+  font-weight: var(--weight-semibold);
+  box-shadow: var(--seg-active-shadow);
+}
+
+.qc-head-right {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  color: var(--text-faint);
+}
+
+.qc-close-btn {
+  color: var(--text-dim);
+  border-radius: var(--radius-sm);
+}
+
+.qc-body {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 18px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.qc-composer {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.qc-composer .workspace-prompt {
+  width: 100%;
+  min-height: 112px;
+  max-height: 240px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
   color: var(--text);
-  font-size: var(--text-title-sm);
+  font: var(--text-body)/var(--leading-normal) var(--font-ui);
+  resize: none;
+  transition: border-color var(--duration-quick) var(--ease-in-out), box-shadow var(--duration-quick) var(--ease-in-out);
+}
+
+.qc-composer .workspace-prompt:focus {
+  border-color: var(--border-focus);
+  box-shadow: var(--focus-halo);
+  outline: none;
+}
+
+.qc-suggest-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+}
+
+.qc-suggest-row .suggest-chip {
+  max-width: 100%;
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-raised);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color var(--duration-quick) var(--ease-in-out), background var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out);
+}
+
+.qc-suggest-row .suggest-chip:hover {
+  border-color: var(--nav-active-border);
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.qc-config-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.qc-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.qc-field-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+}
+
+.qc-leader-pill {
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--text-micro);
   font-weight: var(--weight-semibold);
 }
 
-.qc-dialog-close {
-  color: var(--text-dim);
+.qc-dialog .agent-picker-trigger {
+  width: 100%;
+  max-width: none;
+  min-height: 38px;
+  padding: 5px 10px;
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+  box-shadow: none;
 }
 
-.qc-dialog-body {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 16px 20px 22px;
+.qc-dialog .ws-switch {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+}
+
+.qc-dialog .workspace-switcher {
+  width: 100%;
+  min-height: 38px;
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+}
+
+.qc-dialog .ws-menu {
+  left: 0;
+  right: 0;
+  z-index: 120;
+}
+
+/* Fix popover menu stacking inside .qc-overlay (z-index 92 > legacy 20) */
+html:root .agent-picker-menu {
+  z-index: 120;
+}
+
+.qc-mode-panel {
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.qc-context-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.qc-context-pills {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.qc-mini-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-raised);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  cursor: pointer;
+  transition: border-color var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out), background var(--duration-quick) var(--ease-in-out);
+}
+
+.qc-mini-pill:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.qc-trigger-line {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+}
+
+.qc-trigger-line svg {
+  flex: 0 0 auto;
+  color: var(--accent);
+}
+
+.qc-trigger-line b {
+  color: var(--text-dim);
+  font-weight: var(--weight-semibold);
+}
+
+.qc-foot {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 18px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-raised);
+}
+
+.qc-foot-hint {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+}
+
+.qc-actions {
+  margin: 0;
+  gap: 8px;
+}
+
+.qc-actions .btn {
+  height: 30px;
+  min-height: 30px;
+  padding: 0 12px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-caption);
+  box-shadow: none;
+}
+
+.qc-actions .qc-submit-btn:not(:disabled) {
+  background: var(--send-btn-bg);
+  border: 1px solid transparent;
+  color: var(--send-btn-ink);
+  font-weight: var(--weight-semibold);
+}
+
+.qc-actions .qc-submit-btn:hover:not(:disabled) {
+  background: var(--send-btn-hover);
+  color: var(--send-btn-ink);
+}
+
+@media (max-width: 600px) {
+  .qc-config-grid {
+    grid-template-columns: 1fr;
+  }
+  .qc-foot {
+    flex-wrap: wrap;
+  }
+  .qc-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
 }
 
 /* ---- 4. Three-Zone Workbench Shell (.wb-shell) ---- */

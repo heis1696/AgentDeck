@@ -34,7 +34,7 @@ export function AgentPicker({ agents, value, onChange }: {
       const trigger = triggerRef.current?.getBoundingClientRect()
       if (!trigger) return
       const edge = 12
-      const width = Math.min(620, Math.max(240, window.innerWidth - edge * 2))
+      const width = Math.min(460, Math.max(trigger.width, 280), window.innerWidth - edge * 2)
       const left = Math.min(Math.max(edge, trigger.left), Math.max(edge, window.innerWidth - width - edge))
       const below = window.innerHeight - trigger.bottom - edge
       const above = trigger.top - edge

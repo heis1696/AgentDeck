@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ArrowUpRight, BookMarked, ChevronDown, ChevronRight, Clock3, ListTodo, LoaderCircle, MessagesSquare, RefreshCw, ShieldCheck, Target, Zap } from 'lucide-react'
+import { ArrowUpRight, BookMarked, ChevronDown, ChevronRight, Clock3, ListTodo, LoaderCircle, MessagesSquare, RefreshCw, ShieldCheck, Target, X, Zap } from 'lucide-react'
 import { bridge, getTaskWhenReady, workspaceMemoryList, workspaceRulesList, type AgentInfo } from '../api'
 import { isComposingKey, ui } from '../ui/interaction-center'
 import { useInteractionSelector } from '../hooks/useInteraction'
@@ -80,7 +80,9 @@ export function WorkspaceView({
   contextTick = 0,
   onPickWorkspace,
   onChooseWorkspace,
-  onOpenWorkspaces
+  onOpenWorkspaces,
+  variant = 'page',
+  onClose
 }: {
   onCreated: (t: Task) => void
   workspaceDir: string
@@ -89,6 +91,8 @@ export function WorkspaceView({
   onPickWorkspace: () => void
   onChooseWorkspace?: (dir: string) => void
   onOpenWorkspaces?: (tab?: 'rules' | 'memory') => void
+  variant?: 'page' | 'modal'
+  onClose?: () => void
 }) {
   const [kind, setKind] = useState<IssueKind>(draft.kind)
   const [prompt, setPrompt] = useState(draft.prompt)
@@ -202,11 +206,6 @@ export function WorkspaceView({
   useEffect(() => { draft.reporter = reporter }, [reporter])
   useEffect(() => { draft.critic = critic }, [critic])
   useEffect(() => { draft.designer = designer }, [designer])
-
-  const pick = async () => {
-    const dir = await bridge.pickDir()
-    if (dir) setWorkdir(dir)
-  }
 
   const completionConditions = lines(completion)
   const captainIds = [reporter, critic, designer]
@@ -344,6 +343,281 @@ export function WorkspaceView({
   /** 队长下拉排除另外两个角色已选的人，从源头杜绝重复 */
   const captainOptions = (self: string) => eligibleCaptains.filter((a) => a.id !== reporter && a.id !== critic && a.id !== designer || a.id === self)
 
+  const agentFieldBlock = kind !== 'meeting' ? (
+    agentsLoading ? (
+      <div className="workspace-agent-loading" aria-live="polite"><LoaderCircle size={14} className="spin" /> 正在加载 Agent…</div>
+    ) : agentsError ? (
+      <div className="workspace-agent-loading workspace-agent-error" role="alert">
+        <span>Agent 加载失败：{agentsError}</span>
+        <button className="btn" type="button" onClick={() => void loadAgents()}><RefreshCw size={13} /> 重试</button>
+      </div>
+    ) : availableAgents.length > 0 ? (
+      <AgentPicker agents={availableAgents} value={agentId} onChange={setAgentId} />
+    ) : (
+      <p className="hint">未配置可执行 Agent，默认用 zcode 执行；可在左侧「Agent」页添加。</p>
+    )
+  ) : null
+
+  const goalFieldsBlock = kind === 'goal' ? (
+    <div className={`workspace-mode-fields${variant === 'modal' ? ' qc-mode-panel' : ''}`}>
+      <label className="field">
+        <span>完成条件 *（每行一条，逐条可验证）</span>
+        <textarea
+          value={completion}
+          aria-invalid={completionInvalid ? 'true' : undefined}
+          aria-describedby={completionInvalid ? 'goal-completion-error' : undefined}
+          rows={3}
+          placeholder={'每条一行，如：\n所有示例可编译\n接口签名与 src 一致'}
+          onChange={(e) => setCompletion(e.target.value)}
+        />
+        {completionInvalid && <span id="goal-completion-error" className="field-error" role="alert">至少填写一条完成条件，每行一条。</span>}
+      </label>
+      <label className="field">
+        <span>停止条件（每行一条，命中即暂停等你决策）</span>
+        <textarea
+          value={stop}
+          rows={2}
+          placeholder={'如：\n需要删除用户数据\n需要付费 API 密钥'}
+          onChange={(e) => setStop(e.target.value)}
+        />
+      </label>
+      <div className="workspace-metric-row">
+        <label className="field"><span>最大轮数</span><input type="number" min={1} value={maxRuns} onChange={(e) => setMaxRuns(Number(e.target.value))} /></label>
+        <label className="field"><span>最长总时长（小时）</span><input type="number" min={0.5} step={0.5} value={hours} onChange={(e) => setHours(Number(e.target.value))} /></label>
+      </div>
+      <p className="hint workspace-mode-hint">开启后 agent 在此 Issue 内逐轮自评推进，直到完成条件全部达成或触发护栏。</p>
+    </div>
+  ) : null
+
+  const meetingFieldsBlock = kind === 'meeting' ? (
+    <>
+      {agentsLoading && (
+        <div className="workspace-agent-loading" aria-live="polite"><LoaderCircle size={14} className="spin" /> 正在加载队长列表…</div>
+      )}
+      {agentsError && (
+        <div className="workspace-agent-loading workspace-agent-error" role="alert">
+          <span>队长列表加载失败：{agentsError}</span>
+          <button className="btn" type="button" onClick={() => void loadAgents()}><RefreshCw size={13} /> 重试</button>
+        </div>
+      )}
+      <div className={`workspace-mode-fields${variant === 'modal' ? ' qc-mode-panel' : ''}`}>
+        <div className="field">
+          <span>三队长（汇报 / 质疑 / 答辩，不得重复）</span>
+          <div className="meeting-selects">
+            {captainsInvalid && <span id="meeting-captains-error" className="field-error" role="alert">{eligibleCaptains.length < 3 ? '至少需要三位可用队长。' : '请选择三位不同的队长。'}</span>}
+            <label>汇报
+              <select value={reporter} aria-invalid={captainsInvalid ? 'true' : undefined} aria-describedby={captainsInvalid ? 'meeting-captains-error' : undefined} onChange={(e) => setReporter(e.target.value)}>
+                {captainOptions(reporter).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+              </select>
+            </label>
+            <label>质疑
+              <select value={critic} aria-invalid={captainsInvalid ? 'true' : undefined} aria-describedby={captainsInvalid ? 'meeting-captains-error' : undefined} onChange={(e) => setCritic(e.target.value)}>
+                {captainOptions(critic).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+              </select>
+            </label>
+            <label>答辩
+              <select value={designer} aria-invalid={captainsInvalid ? 'true' : undefined} aria-describedby={captainsInvalid ? 'meeting-captains-error' : undefined} onChange={(e) => setDesigner(e.target.value)}>
+                {captainOptions(designer).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+              </select>
+            </label>
+          </div>
+          <p className="hint workspace-mode-hint">会议不设单一执行者：三位队长按轮次「汇报 → 质疑 → 答辩」收敛结论；{eligibleCaptains.length < 3 ? '合格队长不足三位，先去「Agent」页配置。' : '创建后可暂停 / 继续 / 插话。'}</p>
+        </div>
+      </div>
+    </>
+  ) : null
+
+  if (variant === 'modal') {
+    return (
+      <div className="qc-modal-form">
+        <div className="qc-head">
+          <div className="workspace-types" role="tablist" aria-label="Issue 类型">
+            {KINDS.map(({ key, label, icon: Icon }) => (
+              <button key={key} role="tab" aria-selected={kind === key} className={kind === key ? 'active' : ''} onClick={() => setKind(key)}>
+                <Icon size={13} aria-hidden="true" /> {label}
+              </button>
+            ))}
+          </div>
+          <div className="qc-head-right">
+            <kbd>Esc</kbd>
+            {onClose && (
+              <button type="button" className="icon-btn qc-close-btn" onClick={onClose} title="关闭（Esc）" aria-label="关闭新建弹窗">
+                <X size={15} aria-hidden="true" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="qc-body">
+          <div className="workspace-composer qc-composer">
+            {fileMenuExpanded && (
+              <WorkspaceFileMenu
+                items={fileMenuItems}
+                activeIndex={fileRef.active}
+                onHover={fileRef.setActive}
+                onPick={(item) => {
+                  const result = fileRef.pick(item, prompt)
+                  if (!result) return
+                  setPrompt(result.value)
+                  requestAnimationFrame(() => { const el = promptRef.current; if (el) { el.focus(); el.selectionStart = el.selectionEnd = result.caret } })
+                }}
+              />
+            )}
+            <textarea
+              ref={promptRef}
+              className="workspace-prompt"
+              value={prompt}
+              rows={4}
+              placeholder={PROMPT_PLACEHOLDER[kind]}
+              role="combobox"
+              aria-autocomplete="list"
+              aria-haspopup="listbox"
+              aria-expanded={fileMenuExpanded}
+              aria-controls={fileMenuExpanded ? FILE_MENU_LISTBOX_ID : undefined}
+              aria-activedescendant={fileMenuExpanded ? fileMenuOptionId(Math.min(fileRef.active, fileMenuItems.length - 1)) : undefined}
+              onChange={(e) => {
+                setPrompt(e.target.value)
+                const el = e.target
+                el.style.height = 'auto'
+                el.style.height = `${Math.min(el.scrollHeight, window.innerHeight * 0.35)}px`
+                fileRef.onTextChange(el.value, el.selectionStart ?? el.value.length)
+              }}
+              onKeyDown={onKeyDown}
+            />
+            {fileMenuOpen && fileMenuItems.length === 0 && <div className="file-menu-empty hint" aria-hidden="true">工作区没有匹配的条目</div>}
+            {!prompt.trim() && (
+              <div className="suggest-row qc-suggest-row">
+                {SUGGESTIONS[kind].map((sg) => (
+                  <button key={sg} type="button" className="suggest-chip" onClick={() => { setPrompt(sg); promptRef.current?.focus() }}>
+                    {sg}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {kind === 'meeting' ? (
+            <div className="qc-field">
+              <span className="qc-field-label">工作区目录</span>
+              <WorkspaceSwitcher
+                dir={workdir}
+                recent={recentWorkspaces}
+                onChoose={(d) => {
+                  setWorkdir(d)
+                  onChooseWorkspace?.(d)
+                }}
+                onPick={onPickWorkspace}
+              />
+            </div>
+          ) : (
+            <div className="qc-config-grid">
+              <div className="qc-field">
+                <span className="qc-field-label">
+                  <span>执行 Agent</span>
+                  {isLeader && <span className="qc-leader-pill">领队可派工</span>}
+                </span>
+                {agentFieldBlock}
+              </div>
+              <div className="qc-field">
+                <span className="qc-field-label">工作区目录</span>
+                <WorkspaceSwitcher
+                  dir={workdir}
+                  recent={recentWorkspaces}
+                  onChoose={(d) => {
+                    setWorkdir(d)
+                    onChooseWorkspace?.(d)
+                  }}
+                  onPick={onPickWorkspace}
+                />
+              </div>
+            </div>
+          )}
+
+          {goalFieldsBlock}
+          {meetingFieldsBlock}
+
+          <div className="qc-context-strip">
+            <WorkspaceGitCard dir={workdir.trim()} />
+            <div className="qc-context-pills">
+              <button
+                type="button"
+                className="qc-mini-pill"
+                onClick={() => onOpenWorkspaces?.('rules')}
+                title="前往左侧「工作区」页管理开发规则"
+              >
+                <ShieldCheck size={12} aria-hidden="true" />
+                <span>规则{rulesSummary ? ` ${rulesSummary.active}` : ''}</span>
+              </button>
+              {workdir.trim() && (
+                <button
+                  type="button"
+                  className="qc-mini-pill"
+                  onClick={() => onOpenWorkspaces?.('memory')}
+                  title="前往左侧「工作区」页查看或维护项目避坑记忆"
+                >
+                  <BookMarked size={12} aria-hidden="true" />
+                  <span>记忆{memorySummary ? ` ${memorySummary.total}` : ''}</span>
+                  {memorySummary && memorySummary.stale > 0 && (
+                    <span className="workspace-memory-alert" title={`${memorySummary.stale} 条记忆关联文件已变化或缺失`} />
+                  )}
+                </button>
+              )}
+              <button type="button" className="qc-mini-pill" onClick={() => setHandoffOpen((o) => !o)}>
+                {handoffOpen ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
+                <span>交接备注{handoff.trim() ? ' · 已填' : ''}</span>
+              </button>
+            </div>
+          </div>
+
+          {handoffOpen && (
+            <textarea
+              className="handoff-input"
+              value={handoff}
+              rows={2}
+              placeholder="本次执行的范围、顺序或重点（只对这一轮生效）…"
+              onChange={(e) => setHandoff(e.target.value)}
+            />
+          )}
+
+          {submitHint && <p className="hint workspace-mode-hint">{submitHint}</p>}
+          {kind !== 'meeting' && selectedAgent && (
+            <p className="qc-trigger-line" title="触发预览">
+              <Zap size={12} aria-hidden="true" />
+              <span>
+                将唤醒 <b>{selectedAgent.name}</b>（{selectedAgent.role || selectedAgent.backend}
+                {isLeader ? ` · 可派工 ${selectedAgent.subordinates?.length} 名队员` : ''}
+                {selectedAgent.thinking === 'auto' && selectedAgent.backend !== 'opencode' ? ' · 动态思考' : ''}
+                {handoff.trim() ? ' · 含交接备注' : ''}）
+              </span>
+            </p>
+          )}
+        </div>
+
+        <div className="qc-foot">
+          <div className="qc-foot-hint">
+            <kbd>Enter</kbd><span>发送</span>
+            <kbd>Shift+Enter</kbd><span>换行</span>
+            <kbd>@</kbd><span>文件</span>
+          </div>
+          <div className="workspace-row workspace-actions qc-actions">
+            <button
+              type="button"
+              className="btn"
+              disabled={!canSubmit}
+              title="创建任务但暂不启动；之后在任务详情点「开始执行」"
+              onClick={() => void submit(false)}
+            >
+              <Clock3 size={13} aria-hidden="true" /> 稍后执行
+            </button>
+            <button type="button" className="btn primary qc-submit-btn" disabled={!canSubmit} onClick={() => void submit(true)} title="创建并立即开始执行">
+              {busy ? <><LoaderCircle size={13} className="spin" aria-hidden="true" /> 创建中…</> : <><ArrowUpRight size={13} aria-hidden="true" /> 创建并开始执行</>}
+            </button>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div className="workspace">
       <div className="workspace-card">
@@ -363,86 +637,16 @@ export function WorkspaceView({
             </button>
           ))}
         </div>
-        {kind !== 'meeting' && (agentsLoading ? (
-          <div className="workspace-agent-loading" aria-live="polite"><LoaderCircle size={14} className="spin" /> 正在加载 Agent…</div>
-        ) : agentsError ? (
-          <div className="workspace-agent-loading workspace-agent-error" role="alert">
-            <span>Agent 加载失败：{agentsError}</span>
-            <button className="btn" type="button" onClick={() => void loadAgents()}><RefreshCw size={13} /> 重试</button>
-          </div>
-        ) : availableAgents.length > 0 ? (
-          <div className="field">
-            <span>执行 Agent{isLeader ? '（领队可按需拆分任务）' : ''}</span>
-            <AgentPicker agents={availableAgents} value={agentId} onChange={setAgentId} />
-          </div>
-        ) : (
-          <p className="hint hint">未配置可执行 Agent，默认用 zcode 执行；可在左侧「Agent」页添加。</p>
-        ))}
-        {kind === 'goal' && (
-          <div className="workspace-mode-fields">
-            <label className="field">
-              <span>完成条件 *（每行一条，逐条可验证）</span>
-              <textarea
-                value={completion}
-                aria-invalid={completionInvalid ? 'true' : undefined}
-                aria-describedby={completionInvalid ? 'goal-completion-error' : undefined}
-                rows={3}
-                placeholder={'每条一行，如：\n所有示例可编译\n接口签名与 src 一致'}
-                onChange={(e) => setCompletion(e.target.value)}
-              />
-              {completionInvalid && <span id="goal-completion-error" className="field-error" role="alert">至少填写一条完成条件，每行一条。</span>}
-            </label>
-            <label className="field">
-              <span>停止条件（每行一条，命中即暂停等你决策）</span>
-              <textarea
-                value={stop}
-                rows={2}
-                placeholder={'如：\n需要删除用户数据\n需要付费 API 密钥'}
-                onChange={(e) => setStop(e.target.value)}
-              />
-            </label>
-            <div className="workspace-metric-row">
-              <label className="field"><span>最大轮数</span><input type="number" min={1} value={maxRuns} onChange={(e) => setMaxRuns(Number(e.target.value))} /></label>
-              <label className="field"><span>最长总时长（小时）</span><input type="number" min={0.5} step={0.5} value={hours} onChange={(e) => setHours(Number(e.target.value))} /></label>
-            </div>
-            <p className="hint workspace-mode-hint">开启后 agent 在此 Issue 内逐轮自评推进，直到完成条件全部达成或触发护栏。</p>
-          </div>
-        )}
-        {kind === 'meeting' && agentsLoading && (
-          <div className="workspace-agent-loading" aria-live="polite"><LoaderCircle size={14} className="spin" /> 正在加载队长列表…</div>
-        )}
-        {kind === 'meeting' && agentsError && (
-          <div className="workspace-agent-loading workspace-agent-error" role="alert">
-            <span>队长列表加载失败：{agentsError}</span>
-            <button className="btn" type="button" onClick={() => void loadAgents()}><RefreshCw size={13} /> 重试</button>
-          </div>
-        )}
-        {kind === 'meeting' && (
-          <div className="workspace-mode-fields">
+        {kind !== 'meeting' && (
+          agentsLoading || agentsError || availableAgents.length === 0 ? agentFieldBlock : (
             <div className="field">
-              <span>三队长（汇报 / 质疑 / 答辩，不得重复）</span>
-              <div className="meeting-selects">
-                {captainsInvalid && <span id="meeting-captains-error" className="field-error" role="alert">{eligibleCaptains.length < 3 ? '至少需要三位可用队长。' : '请选择三位不同的队长。'}</span>}
-                <label>汇报
-                  <select value={reporter} aria-invalid={captainsInvalid ? 'true' : undefined} aria-describedby={captainsInvalid ? 'meeting-captains-error' : undefined} onChange={(e) => setReporter(e.target.value)}>
-                    {captainOptions(reporter).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
-                  </select>
-                </label>
-                <label>质疑
-                  <select value={critic} aria-invalid={captainsInvalid ? 'true' : undefined} aria-describedby={captainsInvalid ? 'meeting-captains-error' : undefined} onChange={(e) => setCritic(e.target.value)}>
-                    {captainOptions(critic).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
-                  </select>
-                </label>
-                <label>答辩
-                  <select value={designer} aria-invalid={captainsInvalid ? 'true' : undefined} aria-describedby={captainsInvalid ? 'meeting-captains-error' : undefined} onChange={(e) => setDesigner(e.target.value)}>
-                    {captainOptions(designer).map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
-                  </select>
-                </label>
-              </div>
-              <p className="hint workspace-mode-hint">会议不设单一执行者：三位队长按轮次「汇报 → 质疑 → 答辩」收敛结论；{eligibleCaptains.length < 3 ? '合格队长不足三位，先去「Agent」页配置。' : '创建后可暂停 / 继续 / 插话。'}</p>
+              <span>执行 Agent{isLeader ? '（领队可按需拆分任务）' : ''}</span>
+              {agentFieldBlock}
             </div>
-          </div>
+          )
         )}
+        {goalFieldsBlock}
+        {meetingFieldsBlock}
         <div className="workspace-composer">
           <div className="composer-label">{COMPOSER_LABEL[kind]}</div>
           {fileMenuExpanded && (
@@ -537,7 +741,7 @@ export function WorkspaceView({
         {submitHint && <p className="hint workspace-mode-hint">{submitHint}</p>}
         {kind !== 'meeting' && selectedAgent && (
           <p className="trigger-preview" title="触发预览">
-             <Zap size={13} aria-hidden="true" /> 将唤醒：<b>{selectedAgent.name}</b>（{selectedAgent.role || selectedAgent.backend}
+            <Zap size={13} aria-hidden="true" /> 将唤醒：<b>{selectedAgent.name}</b>（{selectedAgent.role || selectedAgent.backend}
             {isLeader ? ` · 领队，可自行派工给 ${selectedAgent.subordinates?.length} 名队员` : ''}
             {selectedAgent.thinking === 'auto' && selectedAgent.backend !== 'opencode' ? ' · 动态思考' : ''}
             {handoff.trim() ? ' · 含交接备注' : ''}）

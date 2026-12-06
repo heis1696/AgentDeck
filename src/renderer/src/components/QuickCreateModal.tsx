@@ -1,4 +1,3 @@
-import { Plus, X } from 'lucide-react'
 import type { Task } from '../../../shared/types'
 import { useInteractionLayer } from '../hooks/useInteractionLayer'
 import { WorkspaceView } from './WorkspaceView'
@@ -57,29 +56,20 @@ export function QuickCreateModal({
         aria-modal="true"
         aria-label="快捷新建任务"
       >
-        <div className="qc-dialog-head">
-          <span className="qc-dialog-title">
-            <Plus size={15} aria-hidden="true" />
-            <strong>新建任务 / 目标 / 会议</strong>
-          </span>
-          <button type="button" className="icon-btn qc-dialog-close" onClick={onClose} title="关闭（Esc）" aria-label="关闭新建弹窗">
-            <X size={15} aria-hidden="true" />
-          </button>
-        </div>
-        <div className="qc-dialog-body">
-          <WorkspaceView
-            onCreated={(task) => {
-              onClose()
-              onCreated(task)
-            }}
-            workspaceDir={workspaceDir}
-            recentWorkspaces={recentWorkspaces}
-            contextTick={contextTick}
-            onPickWorkspace={onPickWorkspace}
-            onChooseWorkspace={onChooseWorkspace}
-            onOpenWorkspaces={onOpenWorkspaces}
-          />
-        </div>
+        <WorkspaceView
+          variant="modal"
+          onClose={onClose}
+          onCreated={(task) => {
+            onClose()
+            onCreated(task)
+          }}
+          workspaceDir={workspaceDir}
+          recentWorkspaces={recentWorkspaces}
+          contextTick={contextTick}
+          onPickWorkspace={onPickWorkspace}
+          onChooseWorkspace={onChooseWorkspace}
+          onOpenWorkspaces={onOpenWorkspaces}
+        />
       </div>
     </div>
   )
