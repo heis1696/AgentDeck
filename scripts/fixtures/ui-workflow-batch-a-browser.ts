@@ -16,6 +16,7 @@ for (let i = 0; i < 8; i++) {
   Object.assign(task, { createdAt: now - i * 86_400_000, startedAt: i % 3 === 0 ? now - i * 86_400_000 : undefined, endedAt: i % 3 === 0 ? now - i * 86_400_000 + 1_000 : undefined })
 }
 localStorage.setItem('agentdeck:workspace-dir', 'C:\\Projects\\AgentDeck')
+localStorage.setItem('agentdeck:recent-workspaces', JSON.stringify(['C:\\Projects\\AgentDeck', 'C:\\Projects\\Docs']))
 
 import '../../src/renderer/src/main'
 import { ui } from '../../src/renderer/src/ui/interaction-center'

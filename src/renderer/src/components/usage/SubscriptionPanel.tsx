@@ -26,6 +26,18 @@ function maskSecret(secret: string): string {
   return `${s.slice(0, 6)}•••${s.slice(-4)}`
 }
 
+/** 去掉与左侧厂商徽标重复的前缀（如 "Claude (xxx)" -> "xxx"） */
+function formatAccountHeading(acc: SubscriptionAccountView, providerLabel: string): string {
+  const raw = acc.label.trim()
+  const escaped = providerLabel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const parenMatch = new RegExp(`^${escaped}\\s*\\((.+)\\)$`, 'i').exec(raw)
+  if (parenMatch) return parenMatch[1].trim()
+  const sepMatch = new RegExp(`^${escaped}\\s*[·:\\-/]\\s*(.+)$`, 'i').exec(raw)
+  if (sepMatch) return sepMatch[1].trim()
+  if (raw.toLowerCase() === providerLabel.toLowerCase()) return acc.email?.trim() ?? ''
+  return raw
+}
+
 export interface SubscriptionMonitorState {
   available: boolean
   tab: 'quotas' | 'presets'
@@ -457,6 +469,7 @@ export function SubscriptionPanel({ state }: { state: SubscriptionMonitorState }
           <div className="us-sub-cards">
             {accounts.map((acc) => {
               const meta = PROVIDER_META[acc.provider]
+              const heading = formatAccountHeading(acc, meta.label)
               const busy = state.busyAccountId === acc.id
               return (
                 <article
@@ -467,7 +480,7 @@ export function SubscriptionPanel({ state }: { state: SubscriptionMonitorState }
                   <header className="us-sub-card-head">
                     <div className="us-sub-card-id">
                       <span className="us-sub-provider"><i />{meta.label}</span>
-                      <strong title={acc.sourcePath ?? acc.label}>{acc.label}</strong>
+                      {heading ? <strong title={acc.sourcePath ?? acc.label}>{heading}</strong> : null}
                       {acc.plan ? <span className="us-chip">{acc.plan}</span> : null}
                       <span className="us-chip">{SOURCE_LABELS[acc.source]}</span>
                     </div>

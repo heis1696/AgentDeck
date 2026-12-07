@@ -304,7 +304,16 @@ const api = {
   },
   pickDir: () => settle(''),
   openPath: () => settle(undefined),
-  workspace: { gitSummary: () => settle({ ok: false, code: 'not-a-repo', error: 'fixture 仓库未模拟' }) },
+  workspace: {
+    gitSummary: () => settle({ ok: false, code: 'not-a-repo', error: 'fixture 仓库未模拟' }),
+    listEntries: () => settle({
+      ok: true,
+      entries: [
+        { name: 'src', kind: 'dir' as const },
+        { name: 'README.md', kind: 'file' as const }
+      ]
+    })
+  },
   notify: () => undefined,
   agents: {
     list: () => settle(store.agents.map((agent) => ({ ...agent }))),

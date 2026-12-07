@@ -7,6 +7,7 @@ import { bridge } from '../../api'
 import { taskService } from '../../task-service'
 import { isComposingKey, ui } from '../../ui/interaction-center'
 import { shouldPromptTriage } from '../../ui/triage-flow'
+import { useInteractionLayer } from '../../hooks/useInteractionLayer'
 import { useFileReferenceMenu } from '../../hooks/useFileReferenceMenu'
 import { usePromptHistory } from '../../hooks/usePromptHistory'
 import { taskDraftSlot, useTaskDraftField } from '../../hooks/taskDrafts'
@@ -53,8 +54,9 @@ export const TaskComposer = memo(function TaskComposer({
   const [prompt, setPrompt] = useTaskDraftField(rootId, 'prompt')
   const [busy, setBusy] = useTaskDraftField(rootId, 'busy')
   const composerRef = useRef<HTMLTextAreaElement>(null)
+  const followupRef = useRef<HTMLDivElement>(null)
   const promptHistory = usePromptHistory(rootId)
-  const fileMenu = useFileReferenceMenu({ workdir: rootWorkdir, textareaRef: composerRef })
+  const fileMenu = useFileReferenceMenu({ workdir: rootWorkdir, textareaRef: composerRef, containerRef: followupRef })
 
   const [skillAllowed, setSkillAllowed] = useState(false)
   const slashMatch = skillAllowed && prompt.startsWith('/') && !prompt.includes('\n') && !/\s/.test(prompt.slice(1))
@@ -67,6 +69,16 @@ export const TaskComposer = memo(function TaskComposer({
   const [skillActive, setSkillActive] = useState(0)
   useEffect(() => { setSkillActive(0) }, [slashQuery])
   useEffect(() => { setSkillAllowed(false) }, [rootId])
+  useInteractionLayer<HTMLDivElement>({
+    open: skillOpen,
+    onClose: () => { setSkillAllowed(false); setPrompt('') },
+    kind: 'popover',
+    name: 'skill-menu',
+    closeOnOutside: true,
+    autoFocus: false,
+    restoreFocus: false,
+    layerRef: followupRef
+  })
 
   useEffect(() => {
     const el = composerRef.current
@@ -84,7 +96,8 @@ export const TaskComposer = memo(function TaskComposer({
     const agent = agents.find((a) => a.id === rootAgentId) ?? null
     setBusy(true)
     try {
-      let opts: { relay?: boolean; thinking?: Task['thinking']; thinkingSource?: Task['thinkingSource']; thinkingReason?: string; skipTriage?: boolean } = { relay }
+      // wait:false：IPC 在回合开跑即返回，发送后立即清空输入框且 busy 不锁整轮追问
+      let opts: { relay?: boolean; wait?: boolean; thinking?: Task['thinking']; thinkingSource?: Task['thinkingSource']; thinkingReason?: string; skipTriage?: boolean } = { relay, wait: false }
       if (!relay && bridge.triage && shouldPromptTriage({ agent, kind: 'followup' })) {
         const outcome = await ui.triage.start({
           kind: 'followup',
@@ -181,7 +194,7 @@ export const TaskComposer = memo(function TaskComposer({
 
   return (
     <footer className="wb-stage-compose">
-      <div className="followup">
+      <div className="followup" ref={followupRef}>
         {skillOpen && (
           <SkillMenu
             items={menuItems}
@@ -237,8 +250,8 @@ export const TaskComposer = memo(function TaskComposer({
           />
           <div className="wb-compose-bar">
             <div className="followup-hint">
-              {busy ? (
-                <span className="is-live">正在发送…</span>
+              {rootStatus === 'running' || busy ? (
+                <span className="is-live">执行中</span>
               ) : (
                 <span>
                   <kbd>Enter</kbd> 发送 · <kbd>Shift+Enter</kbd> 换行 · <kbd>/</kbd> 技能 · <kbd>@</kbd> 文件

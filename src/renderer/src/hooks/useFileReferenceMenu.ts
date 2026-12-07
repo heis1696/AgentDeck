@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type RefO
 import { workspaceListEntries } from '../api'
 import { detectFileToken, splitToken, filterEntries, type FileMenuItem } from '../components/WorkspaceFileMenu'
 import type { WorkspaceEntry } from '../../../shared/contracts'
+import { useInteractionLayer } from './useInteractionLayer'
 
 /**
  * @ 文件引用补全（吸收 ZCode 输入壳 mention 面板）：派单框与追问框共用的状态机。
@@ -9,8 +10,12 @@ import type { WorkspaceEntry } from '../../../shared/contracts'
  * 渲染 WorkspaceFileMenu（items/activeIndex/onHover/onPick）。
  * 键盘契约与 SkillMenu 同款：IME 组合中一律让路（宿主需先用 isComposingKey 短路）。
  */
-export function useFileReferenceMenu(options: { workdir: string; textareaRef: RefObject<HTMLTextAreaElement | null> }) {
-  const { workdir, textareaRef } = options
+export function useFileReferenceMenu(options: {
+  workdir: string
+  textareaRef: RefObject<HTMLTextAreaElement | null>
+  containerRef?: RefObject<HTMLElement | null>
+}) {
+  const { workdir, textareaRef, containerRef } = options
   const [items, setItems] = useState<FileMenuItem[]>([])
   const [open, setOpen] = useState(false)
   const [active, setActive] = useState(0)
@@ -45,6 +50,17 @@ export function useFileReferenceMenu(options: { workdir: string; textareaRef: Re
 
   const clear = useCallback(() => { setOpen(false); setItems([]) }, [])
 
+  useInteractionLayer<HTMLElement>({
+    open: open && items.length > 0,
+    onClose: clear,
+    kind: 'popover',
+    name: 'workspace-file-menu',
+    closeOnOutside: Boolean(containerRef),
+    autoFocus: false,
+    restoreFocus: false,
+    layerRef: containerRef as RefObject<HTMLElement> | undefined
+  })
+
   /** 选中条目：替换光标处 @ 片段；目录带 / 继续下钻，文件落完整相对路径后收起。
    *  返回新的输入值（受控组件由宿主落 state）。 */
   const pick = useCallback((item: FileMenuItem, value: string): { value: string; caret: number } | null => {
@@ -70,7 +86,7 @@ export function useFileReferenceMenu(options: { workdir: string; textareaRef: Re
       if (result) onPicked(result)
       return true
     }
-    if (event.key === 'Escape') { event.preventDefault(); clear(); return true }
+    if (event.key === 'Escape' && items.length) { event.preventDefault(); clear(); return true }
     return false
   }, [open, items, active, pick, clear])
 

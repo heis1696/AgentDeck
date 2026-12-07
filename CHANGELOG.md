@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+
+### 变更
+
+- **交互层统一收口 + 工作台打磨批次**：标题重命名/钉住备注编辑等浮层统一接入 interaction-center（popover 类、外点关闭/焦点恢复逐项声明），工作台编辑器接入文件引用菜单（`useFileReferenceMenu`），WorkspaceView 编辑器容器化；detail/foundation/workbench 密度与层级细调；ui-draft-bridge/ui-workflow-batch-a 冒烟夹具同步。
+
 ## [0.26.0] - 2026-12-07
 
 ### 新增

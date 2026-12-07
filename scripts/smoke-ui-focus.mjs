@@ -851,8 +851,14 @@ section('真实 TaskDetail 右侧抽屉页签：默认关闭、←/→/Home/End 
   await keyOn(tabEl('split'), 'ArrowLeft')
   ok(at('files'), '组合结束后 → 恢复正常')
 
+  const composer = container.querySelector('.followup textarea')
+  await setValue(composer, '/')
+  ok(!!container.querySelector('.skill-menu'), '抽屉打开时输入 / 呼出技能菜单')
+  await keyOn(composer, 'Escape')
+  ok(!container.querySelector('.skill-menu') && !!container.querySelector('#wb-right-drawer'), '抽屉打开时按 Escape 先关技能菜单，不直接关抽屉')
+
   await key('Escape', tabEl('files'))
-  ok(!container.querySelector('#wb-right-drawer'), 'Escape 关闭右侧抽屉')
+  ok(!container.querySelector('#wb-right-drawer'), '再按 Escape 才关闭右侧抽屉')
   await unmount()
 }
 

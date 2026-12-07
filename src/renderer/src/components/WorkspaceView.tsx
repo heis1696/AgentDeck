@@ -114,9 +114,10 @@ export function WorkspaceView({
   const [memorySummary, setMemorySummary] = useState<{ total: number; stale: number } | null>(null)
   const [rulesSummary, setRulesSummary] = useState<{ active: number } | null>(null)
   const promptRef = useRef<HTMLTextAreaElement>(null)
+  const composerRef = useRef<HTMLDivElement>(null)
   const agentRequestRef = useRef(0)
   // @ 文件引用补全（吸收 ZCode 输入壳 mention 面板）：状态机抽在 useFileReferenceMenu，与追问框共用
-  const fileRef = useFileReferenceMenu({ workdir, textareaRef: promptRef })
+  const fileRef = useFileReferenceMenu({ workdir, textareaRef: promptRef, containerRef: composerRef })
   const fileMenuOpen = fileRef.open
   const fileMenuItems = fileRef.items
   const fileMenuExpanded = fileMenuOpen && fileMenuItems.length > 0
@@ -486,7 +487,7 @@ export function WorkspaceView({
         </div>
 
         <div className="qc-body">
-          <div className="workspace-composer qc-composer">
+          <div className="workspace-composer qc-composer" ref={composerRef}>
             {fileMenuExpanded && (
               <WorkspaceFileMenu
                 items={fileMenuItems}
@@ -685,7 +686,7 @@ export function WorkspaceView({
         )}
         {goalFieldsBlock}
         {meetingFieldsBlock}
-        <div className="workspace-composer">
+        <div className="workspace-composer" ref={composerRef}>
           <div className="composer-label">{COMPOSER_LABEL[kind]}</div>
           {fileMenuExpanded && (
             <WorkspaceFileMenu

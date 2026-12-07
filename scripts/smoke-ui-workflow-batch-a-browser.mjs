@@ -84,8 +84,195 @@ try {
   assert.ok(narrow.left >= 0 && narrow.right <= narrow.width && narrow.top >= 0 && narrow.bottom <= narrow.height, `picker stays inside narrow viewport: ${JSON.stringify(narrow)}`)
   await page.screenshot({ path: path.join(screenshots, '360-dark-agent-picker.png') })
   await page.keyboard.press('Escape')
+
+  await page.setViewportSize({ width: 1200, height: 800 })
+  await page.emulateMedia({ reducedMotion: 'no-preference' })
+  await page.evaluate(() => window.__workflow.ui.quickCreate.open())
+  await page.locator('.qc-dialog').waitFor()
+  await page.waitForTimeout(260)
+  const qcTransform = await page.evaluate(() => getComputedStyle(document.querySelector('.qc-dialog')).transform)
+  assert.strictEqual(qcTransform, 'none', `QuickCreateModal dialog has no lingering transform: ${qcTransform}`)
+
+  const assertAnchoredMenu = async ({ triggerSelector, menuSelector, itemSelector, gap, label }) => {
+    const info = await page.evaluate(({ triggerSelector, menuSelector, itemSelector }) => {
+      const triggerEl = document.querySelector(triggerSelector)
+      const menuEl = document.querySelector(menuSelector)
+      const itemEl = menuEl?.querySelector(itemSelector)
+      if (!triggerEl || !menuEl || !itemEl) return null
+      const trigger = triggerEl.getBoundingClientRect()
+      const menu = menuEl.getBoundingClientRect()
+      const item = itemEl.getBoundingClientRect()
+      const hitX = Math.round(item.left + item.width / 2)
+      const hitY = Math.round(item.top + item.height / 2)
+      const hit = document.elementFromPoint(hitX, hitY)
+      return {
+        trigger: { left: trigger.left, top: trigger.top, bottom: trigger.bottom },
+        menu: { left: menu.left, right: menu.right, top: menu.top, bottom: menu.bottom },
+        viewport: { width: innerWidth, height: innerHeight },
+        hitMatched: !!hit?.closest(itemSelector),
+        hitTag: hit ? `${hit.tagName}.${String(hit.className)}` : null
+      }
+    }, { triggerSelector, menuSelector, itemSelector })
+    assert.ok(info, `${label}: trigger/menu/item must exist`)
+    assert.ok(
+      info.menu.left >= 0 && info.menu.right <= info.viewport.width && info.menu.top >= 0 && info.menu.bottom <= info.viewport.height,
+      `${label}: menu fits inside viewport: ${JSON.stringify(info)}`
+    )
+    assert.ok(Math.abs(info.menu.left - info.trigger.left) <= 2, `${label}: menu left aligns with trigger: ${JSON.stringify(info)}`)
+    const anchoredBelow = Math.abs(info.menu.top - (info.trigger.bottom + gap)) <= 2
+    const anchoredAbove = Math.abs(info.menu.bottom - (info.trigger.top - gap)) <= 2
+    assert.ok(anchoredBelow || anchoredAbove, `${label}: menu vertical edge anchors to trigger (gap=${gap}): ${JSON.stringify(info)}`)
+    assert.ok(info.hitMatched, `${label}: first item is visible and hittable via elementFromPoint: ${JSON.stringify(info)}`)
+  }
+
+  // Task mode (default)
+  await page.locator('.qc-dialog .agent-picker-trigger').click()
+  await page.locator('.qc-dialog .agent-picker-menu').waitFor()
+  await assertAnchoredMenu({
+    triggerSelector: '.qc-dialog .agent-picker-trigger',
+    menuSelector: '.qc-dialog .agent-picker-menu',
+    itemSelector: '.agent-picker-option.active',
+    gap: 5,
+    label: 'QuickCreate task AgentPicker'
+  })
+  await page.locator('.qc-dialog .agent-picker-option.active').click()
+  assert.equal(await page.locator('.qc-dialog .agent-picker-menu').count(), 0, 'QuickCreate AgentPicker closes after selection')
+  assert.equal(await page.locator('.qc-dialog').count(), 1, 'QuickCreateModal stays open after Agent selection')
+
+  await page.locator('.qc-dialog .workspace-switcher').click()
+  await page.locator('.qc-dialog .ws-menu').waitFor()
+  await assertAnchoredMenu({
+    triggerSelector: '.qc-dialog .workspace-switcher',
+    menuSelector: '.qc-dialog .ws-menu',
+    itemSelector: '.ws-menu-item',
+    gap: 6,
+    label: 'QuickCreate task WorkspaceSwitcher'
+  })
+  await page.keyboard.press('Escape')
+  assert.equal(await page.locator('.qc-dialog .ws-menu').count(), 0, 'QuickCreate WorkspaceSwitcher closes on Escape')
+  assert.equal(await page.locator('.qc-dialog').count(), 1, 'QuickCreateModal stays open after WorkspaceSwitcher Escape')
+
+  await page.locator('.qc-dialog .workspace-prompt').focus()
+  await page.locator('.qc-dialog .workspace-prompt').fill('@')
+  await page.locator('.qc-dialog .file-menu').waitFor()
+  await page.waitForTimeout(180)
+  await assertAnchoredMenu({
+    triggerSelector: '.qc-dialog .workspace-prompt',
+    menuSelector: '.qc-dialog .file-menu',
+    itemSelector: '.file-menu-item',
+    gap: 6,
+    label: 'QuickCreate task WorkspaceFileMenu'
+  })
+  await page.keyboard.press('Escape')
+  assert.equal(await page.locator('.qc-dialog .file-menu').count(), 0, 'QuickCreate WorkspaceFileMenu closes on Escape')
+  assert.equal(await page.locator('.qc-dialog').count(), 1, 'QuickCreateModal stays open after WorkspaceFileMenu Escape')
+  await page.locator('.qc-dialog .workspace-prompt').fill('')
+  assert.equal(await page.locator('.qc-dialog .file-menu').count(), 0, 'QuickCreate WorkspaceFileMenu closes when @ token cleared')
+
+  // Goal mode (目标模式)
+  await page.locator('.qc-dialog [role="tab"]', { hasText: '目标模式' }).click()
+  await page.locator('.qc-dialog .agent-picker-trigger').click()
+  await page.locator('.qc-dialog .agent-picker-menu').waitFor()
+  await assertAnchoredMenu({
+    triggerSelector: '.qc-dialog .agent-picker-trigger',
+    menuSelector: '.qc-dialog .agent-picker-menu',
+    itemSelector: '.agent-picker-option.active',
+    gap: 5,
+    label: 'QuickCreate goal AgentPicker'
+  })
+  await page.keyboard.press('Escape')
+
+  await page.locator('.qc-dialog .workspace-switcher').click()
+  await page.locator('.qc-dialog .ws-menu').waitFor()
+  await assertAnchoredMenu({
+    triggerSelector: '.qc-dialog .workspace-switcher',
+    menuSelector: '.qc-dialog .ws-menu',
+    itemSelector: '.ws-menu-item',
+    gap: 6,
+    label: 'QuickCreate goal WorkspaceSwitcher'
+  })
+  await page.keyboard.press('Escape')
+  await page.keyboard.press('Escape')
+  assert.equal(await page.locator('.qc-dialog').count(), 0, 'QuickCreateModal closes on Escape')
+
+  // Workbench stage polish checks: running dot ring, header icon alignment, composer scrollbar clip, user->agent divider, running hint
+  await page.evaluate(() => {
+    const t = window.__workflow.mock.store.tasks[0]
+    t.status = 'running'
+    window.__workflow.mock.fireTaskUpdated(t.id)
+    window.__workflow.ui.openTask(t.id)
+  })
+  await page.locator('.wb-stage-head').waitFor()
+  await page.locator('.rail-live-dot').waitFor()
+  await page.locator('.wb-stage-compose .followup textarea').fill(Array.from({ length: 18 }, (_, i) => `line ${i + 1}`).join('\n'))
+  await page.waitForTimeout(80)
+
+  const stageCheck = await page.evaluate(() => {
+    const dot = document.querySelector('.rail-live-dot')
+    const dotRect = dot.getBoundingClientRect()
+    const ringStyle = getComputedStyle(dot, '::after')
+
+    const pills = [...document.querySelectorAll('.wb-drawer-pill')].map((pill) => {
+      const svg = pill.querySelector('svg')?.getBoundingClientRect()
+      const label = pill.querySelector('span:not(.wb-pill-badge)')?.getBoundingClientRect()
+      const pillRect = pill.getBoundingClientRect()
+      return {
+        text: pill.textContent?.trim(),
+        svgOffset: svg && label ? Math.abs((svg.top + svg.height / 2) - (label.top + label.height / 2)) : 99,
+        btnOffset: svg ? Math.abs((svg.top + svg.height / 2) - (pillRect.top + pillRect.height / 2)) : 99
+      }
+    })
+    const moreBtn = document.querySelector('.wb-stage-actions .action-menu-trigger')
+    const moreRect = moreBtn?.getBoundingClientRect()
+    const moreSvg = moreBtn?.querySelector('svg')?.getBoundingClientRect()
+    const moreOffset = moreRect && moreSvg ? Math.abs((moreSvg.top + moreSvg.height / 2) - (moreRect.top + moreRect.height / 2)) : 99
+
+    const row = document.querySelector('.wb-stage-compose .followup .followup-row')
+    const textarea = document.querySelector('.wb-stage-compose .followup textarea')
+    const rowStyle = getComputedStyle(row)
+    const rowRect = row.getBoundingClientRect()
+    const taRect = textarea.getBoundingClientRect()
+    const liveHint = document.querySelector('.followup-hint .is-live')?.textContent?.trim() ?? null
+
+    const userBubble = document.querySelector('.log.chat .turn > .bubble.user')
+    const afterUser = userBubble?.nextElementSibling
+    const userRect = userBubble?.getBoundingClientRect()
+    const afterRect = afterUser?.getBoundingClientRect()
+    const afterStyle = afterUser ? getComputedStyle(afterUser) : null
+
+    return {
+      dot: { w: dotRect.width, h: dotRect.height },
+      ring: { top: ringStyle.top, left: ringStyle.left, right: ringStyle.right, bottom: ringStyle.bottom, boxSizing: ringStyle.boxSizing },
+      pills,
+      moreOffset,
+      composer: {
+        overflow: rowStyle.overflow,
+        hasScroll: textarea.scrollHeight > textarea.clientHeight,
+        topInset: taRect.top - rowRect.top,
+        rightInset: rowRect.right - taRect.right
+      },
+      liveHint,
+      divider: afterStyle && userRect && afterRect ? {
+        borderTopWidth: afterStyle.borderTopWidth,
+        gapFromUser: afterRect.top - userRect.bottom,
+        paddingTop: parseFloat(afterStyle.paddingTop)
+      } : null
+    }
+  })
+
+  assert.ok(Math.round(stageCheck.dot.w) === 8 && Math.round(stageCheck.dot.h) === 8, `rail-live-dot is even 8x8: ${JSON.stringify(stageCheck.dot)}`)
+  assert.deepEqual(stageCheck.ring, { top: '0px', left: '0px', right: '0px', bottom: '0px', boxSizing: 'border-box' }, `rail-live-dot::after is concentric: ${JSON.stringify(stageCheck.ring)}`)
+  for (const pill of stageCheck.pills) {
+    assert.ok(pill.svgOffset <= 1.5 && pill.btnOffset <= 1.5, `drawer pill ${pill.text} icon centered: ${JSON.stringify(pill)}`)
+  }
+  assert.ok(stageCheck.moreOffset <= 1.5, `action-menu-trigger icon centered: ${stageCheck.moreOffset}`)
+  assert.strictEqual(stageCheck.composer.overflow, 'hidden', 'followup-row clips corners with overflow:hidden')
+  assert.ok(stageCheck.composer.hasScroll && stageCheck.composer.topInset > 6 && stageCheck.composer.rightInset > 3, `textarea scrollbar stays inside rounded frame: ${JSON.stringify(stageCheck.composer)}`)
+  assert.strictEqual(stageCheck.liveHint, '执行中', `running task composer hint shows 执行中: ${stageCheck.liveHint}`)
+  assert.ok(stageCheck.divider && stageCheck.divider.borderTopWidth === '1px' && stageCheck.divider.gapFromUser + stageCheck.divider.paddingTop > 20, `user bubble has divider & breathing space before next block: ${JSON.stringify(stageCheck.divider)}`)
+
   assert.deepEqual(errors, [], `browser renderer has no exceptions: ${JSON.stringify(errors)}`)
-  console.log(JSON.stringify({ screenshots, checks: 9, errors }, null, 2))
+  console.log(JSON.stringify({ screenshots, checks: 23, errors }, null, 2))
 } finally {
   await browser.close()
   await new Promise((resolve) => server.close(resolve))

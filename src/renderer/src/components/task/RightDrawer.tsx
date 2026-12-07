@@ -145,6 +145,16 @@ export function RightDrawer({
     restoreFocusRef
   })
 
+  useInteractionLayer({
+    open: pinNoteEditing,
+    onClose: () => setPinNoteEditing(false),
+    kind: 'popover',
+    name: 'pin-note-edit',
+    closeOnOutside: false,
+    autoFocus: false,
+    restoreFocus: false
+  })
+
   useEffect(() => {
     setPropsSubTab(initialPropsFocus)
   }, [initialPropsFocus])
@@ -581,7 +591,7 @@ export function RightDrawer({
                     {workdir && (
                       <div className="wb-prop-row">
                         <span>工作目录</span>
-                        <button type="button" className="mini link mono" onClick={() => void bridge.openPath(workdir)}>{workdir}</button>
+                        <button type="button" className="mini link mono" title={workdir} onClick={() => void bridge.openPath(workdir)}>{workdir}</button>
                       </div>
                     )}
                     {focusedTask.sessionId && (

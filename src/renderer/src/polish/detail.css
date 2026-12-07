@@ -41,6 +41,15 @@
   white-space: normal;
   overflow: visible;
 }
+/* 用户消息与后续工作过程/回复之间留出明确呼吸间距与浅分隔线 */
+.log.chat .turn > .bubble.user + :is(.sys-strip, .worklog, .turn-action, .bubble.agent) {
+  margin-top: 10px;
+  padding-top: 14px;
+  border-top: 1px solid color-mix(in srgb, var(--border-subtle) 85%, transparent);
+}
+.log.chat .turn > .bubble.user + .bubble.agent > .bubble-tools {
+  top: 12px;
+}
 .task-title-text { min-width: 0; overflow-wrap: anywhere; }
 .detail-left > header.view-header[data-page-header] .title-edit { flex: 0 0 24px; margin-top: 2px; opacity: 1; }
 .detail-left > header.view-header[data-page-header] .title-edit-input { width: 100%; min-width: 0; font: inherit; }
@@ -888,6 +897,14 @@ html.light .tab.active {
 
 /* 更多操作（低频/破坏性动作收进浮层，主行动独占视线） */
 .action-menu-root { position: relative; display: inline-flex; }
+.action-menu-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  line-height: 1;
+}
+.action-menu-trigger svg { display: block; flex: 0 0 auto; }
 .action-menu-trigger.is-open { color: var(--text); border-color: var(--border-strong); background: var(--bg-hover); }
 .action-menu-panel {
   position: absolute;
@@ -1618,6 +1635,15 @@ html:root :is(.detail-body, .result, .git-pane, .issue-timeline, .float-window)
   box-shadow: none;
   overflow: visible;
 }
+/* 用户消息与后续工作过程/回复之间留出明确呼吸间距与浅分隔线 */
+.log.chat .turn > .bubble.user + :is(.sys-strip, .worklog, .turn-action, .bubble.agent) {
+  margin-top: 10px;
+  padding-top: 14px;
+  border-top: 1px solid color-mix(in srgb, var(--border-subtle) 85%, transparent);
+}
+.log.chat .turn > .bubble.user + .bubble.agent > .bubble-tools {
+  top: 12px;
+}
 .log.chat .worklog > summary {
   display: flex;
   flex-wrap: wrap;
@@ -1765,6 +1791,7 @@ html:root :is(.detail-body, .result, .git-pane, .issue-timeline, .float-window)
   padding-left: 8px;
 }
 .log.chat .sys-strip {
+  width: 100%;
   max-width: 100%;
   gap: 4px;
 }

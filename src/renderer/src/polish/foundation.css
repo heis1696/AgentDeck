@@ -63,6 +63,18 @@ button, input, textarea, select, optgroup {
   letter-spacing: 0;
 }
 
+:where(button.link) {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  cursor: pointer;
+  text-align: left;
+}
+:where(button.link):hover {
+  text-decoration: underline;
+}
+
 /* 数字类信息（时间戳、计数、ID）用等宽 + 表格数字，避免跳动 */
 .mono, kbd, .badge, .nav-count, time, .toolbar-count, .issue-identifier, .ws-menu-path {
   font-variant-numeric: tabular-nums;
@@ -226,6 +238,17 @@ html.light .new-task-btn {
   border: none;
   background: color-mix(in srgb, var(--cta-ink) 18%, transparent);
   color: var(--cta-ink);
+}
+
+/* ---- 8a. 通用按钮基线：统一 inline-flex 居中，消除 flex 容器内块级化导致的图标偏上 ---- */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.btn > svg {
+  flex-shrink: 0;
 }
 
 /* ---- 8. 主要按钮：与 CTA 同一强调系统 ---- */

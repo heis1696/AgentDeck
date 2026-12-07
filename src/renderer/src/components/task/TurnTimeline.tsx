@@ -7,6 +7,7 @@ import type { ProtocolActionData, Task, TaskEvent } from '../../../../shared/typ
 import type { Turn } from '../../hooks/turnModel'
 import { classifyTool, navSummary } from '../../hooks/turnModel'
 import { isComposingKey, ui, type DockEditMetadata } from '../../ui/interaction-center'
+import { useInteractionLayer } from '../../hooks/useInteractionLayer'
 
 interface TimelineOptions {
   taskId: string
@@ -572,6 +573,15 @@ export const TurnTimeline = memo(function TurnTimeline({ task, turns, activeNav,
 
   // 页内搜索（吸收 ZCode find 模式，回合级 MVP）：数据层匹配（不受窗口化影响），命中跳转走 navigateTo
   const [searchOpen, setSearchOpen] = useState(false)
+  useInteractionLayer({
+    open: searchOpen,
+    onClose: () => setSearchOpen(false),
+    kind: 'popover',
+    name: 'chat-search',
+    closeOnOutside: false,
+    autoFocus: false,
+    restoreFocus: false
+  })
   const [searchQuery, setSearchQuery] = useState('')
   const [searchPos, setSearchPos] = useState(-1)
   const searchMatches = useMemo(() => {

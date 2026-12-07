@@ -36,6 +36,7 @@ import { ElapsedTime } from '../ui/ElapsedTime'
 import { isComposingKey, ui } from '../ui/interaction-center'
 import { scrollBehavior, scrollElementTo } from '../ui/motion'
 import { useInteractionSelector } from '../hooks/useInteraction'
+import { useInteractionLayer } from '../hooks/useInteractionLayer'
 import { useTaskEvents } from '../hooks/useTaskEvents'
 import { useTurnModel } from '../hooks/turnModel'
 import { useIssueDetails } from '../hooks/useIssueDetails'
@@ -541,6 +542,16 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     restoreRenameFocusRef.current = true
     setRenaming(false)
   }
+
+  useInteractionLayer({
+    open: renaming,
+    onClose: cancelRename,
+    kind: 'popover',
+    name: 'title-rename',
+    closeOnOutside: false,
+    autoFocus: false,
+    restoreFocus: false
+  })
 
   // 顶部主按钮 & 更多菜单
   const handleStartTask = async (target: Task) => {
