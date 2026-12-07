@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Activity, AlertTriangle, CheckCircle2, CircleAlert, Coins, Gauge, RefreshCw, Server, Timer, Users, Wallet } from 'lucide-react'
 import { bridge, fmtDuration, fmtTime, fmtTokens } from '../api'
 import { PageHeader } from '../ui/PageHeader'
@@ -175,31 +175,34 @@ const PAD_TOP = 20
 const PAD_BOTTOM = 14
 
 /** SVG 面积趋势图：单调平滑曲线 + 渐变填充 + 输出对比线 + 峰值光点 + 失败日红刻度；HTML 覆盖层负责点位与悬停提示 */
-function TrendChart({ buckets, peak }: { buckets: TrendBucket[]; peak: number }) {
+const TrendChart = memo(function TrendChart({ buckets, peak }: { buckets: TrendBucket[]; peak: number }) {
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null)
   const scalePeak = Math.max(1, peak)
   const baselineY = CHART_H - PAD_BOTTOM
   const plotH = CHART_H - PAD_TOP - PAD_BOTTOM
-  const points = buckets.map((b, i) => {
-    const x = ((i + 0.5) / buckets.length) * CHART_W
-    const v = b.totalTokens
-    const y = baselineY - (v / scalePeak) * plotH
-    return { x, y, v }
-  })
-  const hasOutputSeries = buckets.some((b) => b.outputTokens > 0)
-  const outPoints = hasOutputSeries
-    ? buckets.map((b, i) => ({
-        x: ((i + 0.5) / buckets.length) * CHART_W,
-        y: baselineY - (b.outputTokens / scalePeak) * plotH
-      }))
-    : []
-  const primary = smoothPath(points.map((p) => [p.x, p.y]), PAD_TOP, baselineY)
-  const outLine = hasOutputSeries ? smoothPath(outPoints.map((p) => [p.x, p.y]), PAD_TOP, baselineY).line : ''
-  const area = primary.line
-    ? `${primary.line} L ${primary.endX.toFixed(2)},${baselineY} L ${primary.startX.toFixed(2)},${baselineY} Z`
-    : ''
-  const peakIndex = peak > 0 ? points.findIndex((p) => p.v === peak) : -1
-  const labelStep = Math.max(1, Math.ceil(buckets.length / 8))
+  const { points, hasOutputSeries, primary, outLine, area, peakIndex, labelStep } = useMemo(() => {
+    const pts = buckets.map((b, i) => {
+      const x = ((i + 0.5) / buckets.length) * CHART_W
+      const v = b.totalTokens
+      const y = baselineY - (v / scalePeak) * plotH
+      return { x, y, v }
+    })
+    const hasOut = buckets.some((b) => b.outputTokens > 0)
+    const outPts = hasOut
+      ? buckets.map((b, i) => ({
+          x: ((i + 0.5) / buckets.length) * CHART_W,
+          y: baselineY - (b.outputTokens / scalePeak) * plotH
+        }))
+      : []
+    const pri = smoothPath(pts.map((p) => [p.x, p.y]), PAD_TOP, baselineY)
+    const outL = hasOut ? smoothPath(outPts.map((p) => [p.x, p.y]), PAD_TOP, baselineY).line : ''
+    const ar = pri.line
+      ? `${pri.line} L ${pri.endX.toFixed(2)},${baselineY} L ${pri.startX.toFixed(2)},${baselineY} Z`
+      : ''
+    const pIdx = peak > 0 ? pts.findIndex((p) => p.v === peak) : -1
+    const lStep = Math.max(1, Math.ceil(buckets.length / 8))
+    return { points: pts, hasOutputSeries: hasOut, primary: pri, outLine: outL, area: ar, peakIndex: pIdx, labelStep: lStep }
+  }, [buckets, peak, scalePeak, baselineY, plotH])
   const hovered = hoveredIdx !== null ? buckets[hoveredIdx] : null
   const hoveredPt = hoveredIdx !== null ? points[hoveredIdx] : null
 
@@ -274,7 +277,7 @@ function TrendChart({ buckets, peak }: { buckets: TrendBucket[]; peak: number })
       {buckets.map((b, i) => <span key={b.key}>{buckets.length <= 10 || (i % labelStep === 0 && buckets.length - 1 - i >= labelStep) || i === buckets.length - 1 ? b.label : ''}</span>)}
     </div>
   </div>
-}
+})
 
 export function UsageView() {
   const [range, setRange] = useState<Range>('7d')

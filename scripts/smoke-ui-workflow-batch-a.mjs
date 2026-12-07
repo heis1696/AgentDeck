@@ -21,7 +21,6 @@ globalThis.ResizeObserver = ResizeObserverStub
 
 const outfile = path.join(root, 'out', 'smoke-ui-workflow-batch-a.cjs')
 const shikiStub = path.join(root, 'scripts', 'fixtures', 'shiki-stub.ts')
-const petStub = path.join(root, 'scripts', 'fixtures', 'pet-stub.tsx')
 await build({
   entryPoints: [path.join(root, 'scripts', 'fixtures', 'ui-batch-a-harness.tsx')],
   outfile,
@@ -32,8 +31,7 @@ await build({
   jsx: 'automatic',
   external: ['react', 'react/jsx-runtime', 'react-dom', 'react-dom/client'],
   plugins: [
-    { name: 'stub-shiki', setup(build) { build.onResolve({ filter: /^shiki(\/|$)/ }, () => ({ path: shikiStub })) } },
-    { name: 'stub-pet', setup(build) { build.onResolve({ filter: /pet\/Pet(Stage|SettingsPage)$/ }, () => ({ path: petStub })) } }
+    { name: 'stub-shiki', setup(build) { build.onResolve({ filter: /^shiki(\/|$)/ }, () => ({ path: shikiStub })) } }
   ],
   logLevel: 'silent'
 })

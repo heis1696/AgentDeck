@@ -247,6 +247,7 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
   const byTask = useMemo(() => new Map(issues.map((issue) => [issue.taskId, issue])), [issues])
   const goalIssues = useMemo(() => new Set(goals.map((g) => g.issueId)), [goals])
   const meetingIssues = useMemo(() => new Set(meetings.filter((meeting) => meeting.ownsIssue !== false).map((meeting) => meeting.issueId)), [meetings])
+  const meetingByRootId = useMemo(() => new Map(meetings.map((item) => [meetingRootId(item.id), item])), [meetings])
   const tree = useMemo(() => buildMeetingBoardTree(tasks, issues, meetings), [tasks, issues, meetings])
   const todayFloor = boardDayFloor(now)
 
@@ -391,7 +392,7 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
     const { node } = entry
     const { task, issue } = node
     const navigationOnly = task.id.startsWith('meeting:')
-    const meeting = navigationOnly ? meetings.find((item) => meetingRootId(item.id) === task.id) : undefined
+    const meeting = navigationOnly ? meetingByRootId.get(task.id) : undefined
     const parked = !navigationOnly && isParkedQueued(task)
     const isPinned = !!issue?.pinned
     const kind = cardKindOf(entry)

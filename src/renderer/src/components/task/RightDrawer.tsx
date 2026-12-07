@@ -3,7 +3,8 @@ import { ArrowLeftRight, Clock, Copy, FileCode2, FolderTree, GitBranch, Pin, Pin
 import type { Comment, Issue, IssuePriority, IssueStatus, Run, Task, ThinkingLevel, ThinkingSource } from '../../../../shared/types'
 import { issueTransitionTargets } from '../../../../shared/taskflow'
 import { currentGitChanges, currentGitSnapshot } from '../../../../shared/git-snapshot'
-import { bridge, fmtDuration, fmtTime, fmtTokens } from '../../api'
+import { bridge, fmtTime, fmtTokens } from '../../api'
+import { ElapsedTime } from '../../ui/ElapsedTime'
 import { PARKED_QUEUED_LABEL, TASK_STATUS_LABELS, isParkedQueued } from '../../labels'
 import { isComposingKey, ui } from '../../ui/interaction-center'
 import { useInteractionSelector } from '../../hooks/useInteraction'
@@ -125,6 +126,10 @@ export function RightDrawer({
   const [pinNoteEditing, setPinNoteEditing] = useState(false)
   const [pinNoteDraft, setPinNoteDraft] = useState('')
   const dragRef = useRef<{ startX: number; startWidth: number } | null>(null)
+  const widthRef = useRef(width)
+  widthRef.current = width
+  const pendingWidthRef = useRef<number | null>(null)
+  const dragFrameRef = useRef(0)
   const splitterRef = useRef<HTMLDivElement>(null)
   const tabRefs = useRef<Record<DrawerTab, HTMLButtonElement | null>>({ files: null, split: null, props: null })
   const pendingKeyFocusRef = useRef(false)
@@ -176,27 +181,55 @@ export function RightDrawer({
 
   const onSplitterDown = useCallback((event: React.PointerEvent) => {
     event.preventDefault()
-    dragRef.current = { startX: event.clientX, startWidth: Math.min(width, maxDrawerWidth()) }
+    dragRef.current = { startX: event.clientX, startWidth: Math.min(widthRef.current, maxDrawerWidth()) }
     splitterRef.current?.setPointerCapture(event.pointerId)
-  }, [width])
+  }, [])
 
   const onSplitterMove = useCallback((event: React.PointerEvent) => {
     const drag = dragRef.current
     if (!drag) return
     const next = Math.min(maxDrawerWidth(), Math.max(DRAWER_MIN, drag.startWidth - (event.clientX - drag.startX)))
-    setWidth(next)
-    localStorage.setItem(DRAWER_WIDTH_KEY, String(next))
+    pendingWidthRef.current = next
+    if (dragFrameRef.current) return
+    dragFrameRef.current = requestAnimationFrame(() => {
+      dragFrameRef.current = 0
+      const pending = pendingWidthRef.current
+      if (pending !== null) {
+        pendingWidthRef.current = null
+        widthRef.current = pending
+        setWidth(pending)
+      }
+    })
   }, [])
 
   const onSplitterUp = useCallback((event: React.PointerEvent) => {
+    if (!dragRef.current) return
     dragRef.current = null
-    splitterRef.current?.releasePointerCapture(event.pointerId)
+    if (dragFrameRef.current) {
+      cancelAnimationFrame(dragFrameRef.current)
+      dragFrameRef.current = 0
+    }
+    if (pendingWidthRef.current !== null) {
+      widthRef.current = pendingWidthRef.current
+      pendingWidthRef.current = null
+      setWidth(widthRef.current)
+    }
+    localStorage.setItem(DRAWER_WIDTH_KEY, String(widthRef.current))
+    if (splitterRef.current?.hasPointerCapture?.(event.pointerId)) {
+      splitterRef.current.releasePointerCapture(event.pointerId)
+    }
+  }, [])
+
+  useEffect(() => () => {
+    if (dragFrameRef.current) {
+      cancelAnimationFrame(dragFrameRef.current)
+      dragFrameRef.current = 0
+    }
   }, [])
 
   const workdir = focusedTask.worktree?.path?.trim() || focusedTask.workdir || rootTask.workdir
   const gitChanges = currentGitChanges(focusedTask)
   const integration = currentGitSnapshot(focusedTask)?.scope === 'integration' ? focusedTask.integration : undefined
-  const elapsed = focusedTask.startedAt ? Math.max(0, (focusedTask.endedAt ?? Date.now()) - focusedTask.startedAt) : 0
   const stateLabel = isParkedQueued(focusedTask) ? PARKED_QUEUED_LABEL : TASK_STATUS_LABELS[focusedTask.status]
   const workflowOptions = [issue?.status ?? 'todo', ...issueTransitionTargets(issue?.status ?? 'todo')].map((value) => ({
     value,
@@ -528,7 +561,7 @@ export function RightDrawer({
                     )}
                     <div className="wb-prop-row">
                       <span>耗时</span>
-                      <span className="mono"><Clock size={11} aria-hidden="true" /> {elapsed > 0 ? fmtDuration(elapsed) : '—'}</span>
+                      <span className="mono"><Clock size={11} aria-hidden="true" /> <ElapsedTime startedAt={focusedTask.startedAt} endedAt={focusedTask.endedAt} running={focusedTask.status === 'running'} /></span>
                     </div>
                     {focusedTask.usage && (() => {
                       const u = focusedTask.usage

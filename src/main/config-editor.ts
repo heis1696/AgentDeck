@@ -296,15 +296,12 @@ function splitTomlKeyValue(line: string): [string, unknown] | null {
   return [name ? JSON.parse(name[0]) : key, parseTomlValue(match[2])]
 }
 
-/** 把 codex 的 [mcp_servers.<name>] 块解析回同形对象（含 env 子表；意外子表记为 foreign → 永远 outdated）；无块返回 null */
-export function readCodexMcpBlock(home: string, name: string): Record<string, unknown> | null {
-  const file = codexConfigFile(home)
-  if (!fs.existsSync(file)) return null
+function parseCodexMcpBlockLines(lines: readonly string[], name: string): Record<string, unknown> | null {
   const prefix = codexTablePrefix(name)
   const parsed: Record<string, unknown> = {}
   let section: 'main' | 'env' | 'foreign' | null = null
   let found = false
-  for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+  for (const line of lines) {
     const trimmed = line.trim()
     if (trimmed.startsWith('[')) {
       section = null
@@ -330,6 +327,13 @@ export function readCodexMcpBlock(home: string, name: string): Record<string, un
   return found ? parsed : null
 }
 
+/** 把 codex 的 [mcp_servers.<name>] 块解析回同形对象（含 env 子表；意外子表记为 foreign → 永远 outdated）；无块返回 null */
+export function readCodexMcpBlock(home: string, name: string): Record<string, unknown> | null {
+  const file = codexConfigFile(home)
+  if (!fs.existsSync(file)) return null
+  return parseCodexMcpBlockLines(fs.readFileSync(file, 'utf8').split('\n'), name)
+}
+
 // === MCP：统一状态判定 ===
 
 /** 未知 targetId 抛错；codex 把 TOML 块解析回同形对象再比较 */
@@ -342,6 +346,47 @@ export function mcpState(home: string, targetId: string, name: string, transport
     return deepEqual(stripUndefined(installed), codexMcpValue(transport)) ? 'in-sync' : 'outdated'
   }
   throw new Error(`未知 MCP 安装目标: ${targetId}`)
+}
+
+/** 批量判定全部 MCP 在各目标下的状态（每个目标配置文件只读一次，避免 M×T 重复读盘） */
+export function batchMcpStates(
+  home: string,
+  targetIds: readonly string[],
+  servers: readonly { name: string; transport: McpTransport }[]
+): Record<string, Record<string, SyncState>> {
+  const readContainer = (file: string, getter: (config: Record<string, unknown>) => unknown): Record<string, unknown> | undefined => {
+    if (!fs.existsSync(file)) return undefined
+    return asRecord(getter(readJsonSafe(file)))
+  }
+  const hasClaude = targetIds.includes('claude')
+  const hasZcode = targetIds.includes('zcode')
+  const hasCodex = targetIds.includes('codex')
+  const claudeContainer = hasClaude ? readContainer(claudeConfigFile(home), claudeMcpContainer) : undefined
+  const zcodeContainer = hasZcode ? readContainer(zcodeConfigFile(home), zcodeMcpContainer) : undefined
+  const codexLines = hasCodex && fs.existsSync(codexConfigFile(home))
+    ? fs.readFileSync(codexConfigFile(home), 'utf8').split('\n')
+    : null
+  for (const id of targetIds) {
+    if (id !== 'claude' && id !== 'zcode' && id !== 'codex') throw new Error(`未知 MCP 安装目标: ${id}`)
+  }
+  const states: Record<string, Record<string, SyncState>> = {}
+  for (const server of servers) {
+    const row: Record<string, SyncState> = {}
+    for (const targetId of targetIds) {
+      if (targetId === 'claude') {
+        const installed = claudeContainer?.[server.name]
+        row.claude = installed === undefined ? 'missing' : deepEqual(stripUndefined(installed), stripUndefined(claudeMcpValue(server.transport))) ? 'in-sync' : 'outdated'
+      } else if (targetId === 'zcode') {
+        const installed = zcodeContainer?.[server.name]
+        row.zcode = installed === undefined ? 'missing' : deepEqual(stripUndefined(installed), stripUndefined(zcodeMcpValue(server.transport))) ? 'in-sync' : 'outdated'
+      } else {
+        const installed = codexLines ? parseCodexMcpBlockLines(codexLines, server.name) : null
+        row.codex = !installed ? 'missing' : deepEqual(stripUndefined(installed), codexMcpValue(server.transport)) ? 'in-sync' : 'outdated'
+      }
+    }
+    states[server.name] = row
+  }
+  return states
 }
 
 // === Hooks：claude settings.json / zcode config.json（结构同形） ===
@@ -446,13 +491,7 @@ export function uninstallHookFromZcode(home: string, name: string, events: Recor
   return true
 }
 
-/** Hook 状态判定：每个事件在目标配置里存在 command 集合完全一致的组；全有=in-sync、全无=missing、部分=outdated */
-export function hookState(home: string, targetId: string, events: Record<string, HookGroup[]>): SyncState {
-  const file = hookTargetFile(home, targetId)
-  if (!fs.existsSync(file)) return 'missing'
-  const config = readJsonSafe(file)
-  const hooks = asRecord(config.hooks)
-  const eventsContainer = hooks ? hookEventContainer(hooks, targetId === 'zcode') : undefined
+function hookStateFromContainer(eventsContainer: Record<string, unknown> | undefined, events: Record<string, HookGroup[]>): SyncState {
   const eventNames = Object.keys(events)
   const matched = eventNames.filter((event) => {
     const existing = eventsContainer?.[event]
@@ -462,6 +501,45 @@ export function hookState(home: string, targetId: string, events: Record<string,
   }).length
   if (matched === 0) return 'missing'
   return matched === eventNames.length ? 'in-sync' : 'outdated'
+}
+
+/** Hook 状态判定：每个事件在目标配置里存在 command 集合完全一致的组；全有=in-sync、全无=missing、部分=outdated */
+export function hookState(home: string, targetId: string, events: Record<string, HookGroup[]>): SyncState {
+  const file = hookTargetFile(home, targetId)
+  if (!fs.existsSync(file)) return 'missing'
+  const config = readJsonSafe(file)
+  const hooks = asRecord(config.hooks)
+  const eventsContainer = hooks ? hookEventContainer(hooks, targetId === 'zcode') : undefined
+  return hookStateFromContainer(eventsContainer, events)
+}
+
+/** 批量判定全部 Hook 在各目标下的状态（每个目标配置文件只读一次，避免 H×T 重复读盘） */
+export function batchHookStates(
+  home: string,
+  targetIds: readonly string[],
+  hooksList: readonly { name: string; events: Record<string, HookGroup[]> }[]
+): Record<string, Record<string, SyncState>> {
+  const containers = new Map<string, Record<string, unknown> | undefined>()
+  for (const targetId of targetIds) {
+    const file = hookTargetFile(home, targetId)
+    if (!fs.existsSync(file)) {
+      containers.set(targetId, undefined)
+      continue
+    }
+    const config = readJsonSafe(file)
+    const hooks = asRecord(config.hooks)
+    containers.set(targetId, hooks ? hookEventContainer(hooks, targetId === 'zcode') : undefined)
+  }
+  const states: Record<string, Record<string, SyncState>> = {}
+  for (const hook of hooksList) {
+    const row: Record<string, SyncState> = {}
+    for (const targetId of targetIds) {
+      const container = containers.get(targetId)
+      row[targetId] = container ? hookStateFromContainer(container, hook.events) : 'missing'
+    }
+    states[hook.name] = row
+  }
+  return states
 }
 
 // === 插件启停（claude settings.json） ===

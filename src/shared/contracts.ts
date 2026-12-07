@@ -3,8 +3,6 @@ import type { SkillDetail, SkillMeta, SkillTarget, SyncState } from './skills'
 import type { AgentDraft, DraftResult, ExportResult, ImproveResult, ImportResult, EvaluateResult } from './forge'
 import type { TriageAssessInput, TriageAssessResult } from './triage'
 import type { Meeting, MeetingCreateInput, MeetingTurnDetail, MeetingTurnReadQuery, MeetingTurnPage, MeetingMemberExecutions } from './meeting'
-import type { PackAssets, PetGenDone, PetGenProgress, PetGenStartInput } from './pet'
-import type { PetDragPosition, PetSayPayload, PetStateSnapshot, PetThrowVelocity, PetWindowEvent } from './pet'
 import type { OAuthStartResult, OAuthStatusResult, PresetProbeResult, SubscriptionAccountView, SubscriptionProvider } from './subscriptions'
 import type { WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput } from './workspace-memory'
 import type { RuleScope, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult } from './workspace-rules'
@@ -568,48 +566,6 @@ export interface AgentDeckApi {
     sync: () => Promise<unknown>
     reconnect: () => Promise<SidecarSnapshot | null>
     onStatus: (cb: (snapshot: SidecarSnapshot) => void) => () => void
-  }
-  pet: {
-    getState: () => Promise<PetStateSnapshot | null>
-    setEnabled: (on: boolean) => Promise<PetStateSnapshot | null>
-    setPack: (packId: string) => Promise<PetStateSnapshot | null>
-    /** 用户素材包帧内容（data URL）；内置包由渲染层 vite 管线自带，不走这里 */
-    getPackAssets: (packId: string) => Promise<PackAssets | null>
-    /** 聊天 → 宠物脑（B 期接线；A 期渲染层用本地占位台词，不调用） */
-    sendChat: (text: string) => Promise<PetSayPayload | null>
-    setPersona: (text: string) => Promise<PetStateSnapshot | null>
-    setAutonomy: (sec: number) => Promise<PetStateSnapshot | null>
-    setPreset: (presetId: string, model?: string) => Promise<PetStateSnapshot | null>
-    /** 缩放档切换（1/1.5/2）：主进程改窗体尺寸并广播快照 */
-    setZoom: (zoom: number) => Promise<PetStateSnapshot | null>
-    /** 投喂：好感/心情落 pet.json，返回新快照（吃动画由渲染层自播） */
-    feed: (foodId: string) => Promise<PetStateSnapshot | null>
-    /** 打开/聚焦独立小助理设置窗（右键菜单「设置」与主程序设置页按钮共用） */
-    openSettingsWindow: () => Promise<void>
-    /** 应用内生成素材包：入参校验后异步跑管线，进度/完成/失败走推送 */
-    genStart: (input: PetGenStartInput) => Promise<{ ok: boolean; error?: string }>
-    /** 取消进行中的生成（当前帧完成后停下） */
-    genCancel: () => Promise<{ ok: boolean }>
-    /** 渲染层 → 主进程：窗体移动/拖拽/聊天与菜单开合/精灵悬停/交互上报（fire-and-forget） */
-    windowEvent: (event: PetWindowEvent) => void
-    /** 主进程 → 渲染层：脑台词推送（自主发言/聊天回复的气泡播报） */
-    onSay: (cb: (say: PetSayPayload) => void) => () => void
-    /** 主进程 → 渲染层：快照广播（设置卡片与宠物窗同步） */
-    onState: (cb: (snapshot: PetStateSnapshot) => void) => () => void
-    /** 主进程 → 渲染层：拖拽期间窗体权威位置 */
-    onDrag: (cb: (position: PetDragPosition) => void) => () => void
-    /** 主进程 → 渲染层：松手抛掷初速（差分光标末速） */
-    onThrown: (cb: (velocity: PetThrowVelocity) => void) => () => void
-    /** 主进程 → 渲染层：素材包已切换，重载帧资源 */
-    onPackChanged: (cb: () => void) => () => void
-    /** 主进程 → 渲染层：window blur 触发的菜单自动关闭（窗外点击/Alt-Tab） */
-    onMenuClosed: (cb: () => void) => () => void
-    /** 主进程 → 渲染层：素材包生成进度 */
-    onGenProgress: (cb: (progress: PetGenProgress) => void) => () => void
-    /** 主进程 → 渲染层：素材包生成完成（素材包下拉即见） */
-    onGenDone: (cb: (result: PetGenDone) => void) => () => void
-    /** 主进程 → 渲染层：素材包生成失败（reason 不含 apiKey） */
-    onGenError: (cb: (result: { packId: string; reason: string }) => void) => () => void
   }
   skills: {
     list: () => Promise<{ root: string; skills: SkillMeta[] }>

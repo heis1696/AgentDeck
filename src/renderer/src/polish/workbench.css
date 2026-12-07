@@ -5,9 +5,9 @@
 
 /* ---- Animations (disabled under prefers-reduced-motion) ---- */
 @keyframes wb-pulse-ring {
-  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--status-running) 48%, transparent); }
-  70% { box-shadow: 0 0 0 6px transparent; }
-  100% { box-shadow: 0 0 0 0 transparent; }
+  0% { transform: scale(0.8); opacity: 0.7; }
+  70% { transform: scale(2.1); opacity: 0; }
+  100% { transform: scale(2.1); opacity: 0; }
 }
 
 @keyframes qc-in {
@@ -276,6 +276,16 @@
   border-radius: 50%;
   background: var(--status-running);
   box-shadow: 0 0 0 2px var(--app-shell);
+}
+
+.rail-live-dot::after,
+.wb-status-pill.is-running .wb-dot::after {
+  content: '';
+  position: absolute;
+  inset: -2px;
+  border-radius: 50%;
+  border: 2px solid var(--status-running);
+  pointer-events: none;
   animation: wb-pulse-ring var(--duration-pulse) infinite;
 }
 
@@ -476,7 +486,6 @@
   justify-content: center;
   padding: 20px;
   background: var(--scrim);
-  backdrop-filter: blur(var(--scrim-blur));
 }
 
 .qc-dialog {
@@ -1671,14 +1680,11 @@ html:root .agent-picker-menu {
 }
 
 .wb-dot {
+  position: relative;
   width: 6px;
   height: 6px;
   border-radius: 50%;
   background: currentColor;
-}
-
-.wb-status-pill.is-running .wb-dot {
-  animation: wb-pulse-ring var(--duration-pulse) infinite;
 }
 
 .wb-stage-actions {
@@ -2726,7 +2732,9 @@ html:root .agent-picker-menu {
 
 @media (prefers-reduced-motion: reduce) {
   .rail-live-dot,
-  .wb-status-pill.is-running .wb-dot {
+  .rail-live-dot::after,
+  .wb-status-pill.is-running .wb-dot,
+  .wb-status-pill.is-running .wb-dot::after {
     animation: none;
   }
   .qc-dialog {

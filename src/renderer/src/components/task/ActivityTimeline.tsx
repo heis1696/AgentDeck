@@ -1,4 +1,4 @@
-import { Fragment, useState } from 'react'
+import { Fragment, memo, useMemo, useState } from 'react'
 import { ChevronDown, ChevronRight, RefreshCw, ScrollText } from 'lucide-react'
 import { Markdown } from '../Markdown'
 import { fmtDuration, fmtTime, fmtTokens } from '../../api'
@@ -20,15 +20,20 @@ const RUN_STATE: Record<Run['status'], { label: string; dot: string }> = {
   cancelled: { label: 'Run 已取消', dot: 'cancelled' }
 }
 
+function getDayBounds(): { todayStart: number; yesterdayStart: number } {
+  const now = new Date()
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+  const yesterdayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).getTime()
+  return { todayStart, yesterdayStart }
+}
+
 /** 天分组：今天 / 昨天 / M 月 D 日（跨天长会话里给动态分节拍） */
-function dayKey(at: number): string {
+function dayKey(at: number, todayStart: number, yesterdayStart: number): string {
   if (at <= 0) return '时间未知'
   const date = new Date(at)
-  const today = new Date()
-  const start = (value: Date) => new Date(value.getFullYear(), value.getMonth(), value.getDate()).getTime()
-  const days = Math.round((start(today) - start(date)) / 86_400_000)
-  if (days === 0) return '今天'
-  if (days === 1) return '昨天'
+  const dayStart = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime()
+  if (dayStart >= todayStart) return '今天'
+  if (dayStart >= yesterdayStart) return '昨天'
   return `${date.getMonth() + 1} 月 ${date.getDate()} 日`
 }
 
@@ -38,15 +43,29 @@ function dayKey(at: number): string {
  * 默认单行截断，点击展开全文。用户评论入口已下线，仅 agent 评论可见。
  * 本轮升级：按天分节、状态图标化、展开态箭头与 aria-expanded、窄窗自动换行。
  */
-export function ActivityTimeline({ task, issueIdentifier, runs, comments, onShowLog, loading = false, error, onRetry }: { task: Task; issueIdentifier?: string; runs: Run[]; comments: Comment[]; onShowLog: () => void; loading?: boolean; error?: string | null; onRetry?: () => void }) {
-  const agentComments = comments.filter((comment) => comment.author.type === 'agent')
+export const ActivityTimeline = memo(function ActivityTimeline({ task, issueIdentifier, runs, comments, onShowLog, loading = false, error, onRetry }: { task: Task; issueIdentifier?: string; runs: Run[]; comments: Comment[]; onShowLog: () => void; loading?: boolean; error?: string | null; onRetry?: () => void }) {
   const [expandedId, setExpandedId] = useState<string | null>(null)
-  const items = [
-    ...runs.map((run) => ({ kind: 'run' as const, at: run.startedAt ?? 0, run })),
-    ...agentComments.map((comment) => ({ kind: 'comment' as const, at: comment.createdAt, comment }))
-  ].sort((a, b) => b.at - a.at)
+  const { agentComments, items, runningRuns } = useMemo(() => {
+    const filteredComments = comments.filter((comment) => comment.author.type === 'agent')
+    const merged = [
+      ...runs.map((run) => ({ kind: 'run' as const, at: run.startedAt ?? 0, run })),
+      ...filteredComments.map((comment) => ({ kind: 'comment' as const, at: comment.createdAt, comment }))
+    ].sort((a, b) => b.at - a.at)
+    const { todayStart, yesterdayStart } = getDayBounds()
+    let prevDay = ''
+    const grouped = merged.map((entry, index) => {
+      const day = dayKey(entry.at, todayStart, yesterdayStart)
+      const showDay = index === 0 || day !== prevDay
+      prevDay = day
+      return { ...entry, day, showDay }
+    })
+    return {
+      agentComments: filteredComments,
+      items: grouped,
+      runningRuns: runs.filter((run) => run.status === 'running').length
+    }
+  }, [runs, comments])
   const toggle = (id: string) => setExpandedId((current) => (current === id ? null : id))
-  const runningRuns = runs.filter((run) => run.status === 'running').length
 
   return (
     <div className="issue-timeline">
@@ -57,11 +76,9 @@ export function ActivityTimeline({ task, issueIdentifier, runs, comments, onShow
       </div>
       {error && <div className="data-state-banner" role="alert"><span>{items.length ? '显示上次读取的动态：' : '动态加载失败：'}{error}</span>{onRetry && <button className="btn" type="button" disabled={loading} onClick={onRetry}><RefreshCw size={13} /> 重试</button>}</div>}
       {items.length === 0 && !error && <div className="list-empty" role="status">{loading ? '动态加载中…' : '暂无动态'}</div>}
-      {items.map((item, index) => {
-        const day = dayKey(item.at)
-        const showDay = index === 0 || dayKey(items[index - 1].at) !== day
-        return <Fragment key={item.kind === 'run' ? `run-${item.run.id}` : `comment-${item.comment.id}`}>
-          {showDay && <div className="timeline-day" role="separator">{day}</div>}
+      {items.map((item) => (
+        <Fragment key={item.kind === 'run' ? `run-${item.run.id}` : `comment-${item.comment.id}`}>
+          {item.showDay && <div className="timeline-day" role="separator">{item.day}</div>}
           {item.kind === 'run' ? (
             <article className="timeline-item timeline-run">
               <span className={`timeline-marker dot-${RUN_STATE[item.run.status].dot}`} aria-hidden="true" />
@@ -94,7 +111,7 @@ export function ActivityTimeline({ task, issueIdentifier, runs, comments, onShow
             </article>
           )}
         </Fragment>
-      })}
+      ))}
     </div>
   )
-}
+})

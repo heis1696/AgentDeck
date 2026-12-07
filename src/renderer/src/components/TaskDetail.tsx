@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import {
   AlertTriangle,
   BrainCircuit,
@@ -15,7 +15,6 @@ import {
   PanelLeftClose,
   Play,
   RotateCcw,
-  Send,
   SplitSquareHorizontal,
   Square,
   Target,
@@ -30,22 +29,18 @@ import type { Meeting } from '../../../shared/meeting'
 import type { InnerCouncilRecord } from '../../../shared/inner-council'
 import { currentGitChanges, currentGitSnapshot } from '../../../shared/git-snapshot'
 import type { SkillMeta } from '../../../shared/skills'
-import { bridge, fmtDuration, fmtTime, fmtTokens } from '../api'
+import { bridge, fmtTime, fmtTokens } from '../api'
 import { isParkedQueued, PARKED_QUEUED_LABEL, TASK_STATUS_LABELS } from '../labels'
 import { taskService } from '../task-service'
+import { ElapsedTime } from '../ui/ElapsedTime'
 import { isComposingKey, ui } from '../ui/interaction-center'
 import { scrollBehavior, scrollElementTo } from '../ui/motion'
-import { shouldPromptTriage } from '../ui/triage-flow'
 import { useInteractionSelector } from '../hooks/useInteraction'
 import { useTaskEvents } from '../hooks/useTaskEvents'
 import { useTurnModel } from '../hooks/turnModel'
 import { useIssueDetails } from '../hooks/useIssueDetails'
-import { useFileReferenceMenu } from '../hooks/useFileReferenceMenu'
-import { usePromptHistory } from '../hooks/usePromptHistory'
-import { patchTaskDraft, taskDraftSlot, useTaskDraftField } from '../hooks/taskDrafts'
 import { Markdown } from './Markdown'
 import { ForkIssueModal } from './ForkIssueModal'
-import { FILE_MENU_LISTBOX_ID, WorkspaceFileMenu, fileMenuOptionId } from './WorkspaceFileMenu'
 import { GoalCreateDialog } from './goal/GoalCreateDialog'
 import { MeetingDetail } from './meeting/MeetingDetail'
 import { MeetingPanel } from './meeting/MeetingPanel'
@@ -56,15 +51,7 @@ import { InterruptDialog } from './task/InterruptDialog'
 import { MissionTree } from './task/MissionTree'
 import { PermissionPrompt } from './task/PermissionPrompt'
 import { RightDrawer, type DrawerTab } from './task/RightDrawer'
-import {
-  SKILL_MENU_LISTBOX_ID,
-  SkillMenu,
-  buildMenuItems,
-  parseSkillDirective,
-  skillMenuOptionId,
-  wrapSkillDirective,
-  type LocalCommandKey
-} from './task/SkillMenu'
+import { TaskComposer } from './task/TaskComposer'
 import { FOLLOW_EPSILON, TurnTimeline } from './task/TurnTimeline'
 import { buildMissionTree, buildRelayChain, findBreadcrumb, flattenMissionNodes, type MissionTreeNode } from './task/missionTreeModel'
 
@@ -110,7 +97,6 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const propsTriggerRef = useRef<HTMLButtonElement>(null)
   const lastDrawerTriggerRef = useRef<HTMLElement | null>(null)
   const [viewportWidth, setViewportWidth] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : 1280))
-  const [nowTick, setNowTick] = useState(() => Date.now())
 
   const [renaming, setRenaming] = useState(false)
   const [renameDraft, setRenameDraft] = useState('')
@@ -306,7 +292,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
 
   const { events, refreshEvents, permission, permissionBusy, permissionError, permissionNotice, answerPermission } = useTaskEvents(focusedTask.id)
   const turns = useTurnModel(events, focusedTask.prompt)
-  const issueRefreshKey = `${rootTask.status}:${rootTask.endedAt ?? ''}:${rootTask.result?.length ?? 0}:${events.length}`
+  const issueRefreshKey = `${rootTask.status}:${rootTask.endedAt ?? ''}:${rootTask.result?.length ?? 0}`
   const { issue, comments, runs, loading: issueLoading, error: issueError, refreshIssue, updateWorkflow } = useIssueDetails(issueId, issueRefreshKey)
 
   const dockBucket = useInteractionSelector((state) => state.docks[dockRootId])
@@ -424,12 +410,6 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [viewportWidth])
 
-  useEffect(() => {
-    if (focusedTask.status !== 'running' && rootTask.status !== 'running') return
-    const timer = window.setInterval(() => setNowTick(Date.now()), 1000)
-    return () => window.clearInterval(timer)
-  }, [focusedTask.status, rootTask.status])
-
   // 时间线滚动与跟随
   const logRef = useRef<HTMLDivElement>(null!)
   const navFrameRef = useRef(0)
@@ -466,6 +446,14 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     setActiveNav(activeIdx)
   }, [])
 
+  const scheduleUpdateActiveNav = useCallback(() => {
+    if (navFrameRef.current) return
+    navFrameRef.current = requestAnimationFrame(() => {
+      navFrameRef.current = 0
+      updateActiveNav()
+    })
+  }, [updateActiveNav])
+
   useEffect(() => {
     setFollowing(true)
     setActiveNav(Math.max(0, turns.length - 1))
@@ -475,21 +463,16 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     if (!followingRef.current) return
     const el = logRef.current
     if (el) el.scrollTop = el.scrollHeight
-    updateActiveNav()
-  }, [turns.length, events.length, focusedTask.id, updateActiveNav])
+    scheduleUpdateActiveNav()
+  }, [turns.length, events.length, focusedTask.id, scheduleUpdateActiveNav])
 
   const handleLogScroll = useCallback(() => {
     const el = logRef.current
     if (!el) return
     const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < FOLLOW_EPSILON
     setFollowing(nearBottom)
-    if (!navFrameRef.current) {
-      navFrameRef.current = requestAnimationFrame(() => {
-        navFrameRef.current = 0
-        updateActiveNav()
-      })
-    }
-  }, [updateActiveNav])
+    scheduleUpdateActiveNav()
+  }, [scheduleUpdateActiveNav])
 
   const followLatest = useCallback(() => {
     setFollowing(true)
@@ -526,128 +509,12 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     }
   }, [focusedTask.id, focusedTask.status, refreshEvents, turns])
 
-  // 追问草稿 + 技能菜单 + @文件菜单 + 上下条历史（按 rootTask.id 隔离）
-  const [prompt, setPrompt] = useTaskDraftField(rootId, 'prompt')
-  const [busy, setBusy] = useTaskDraftField(rootId, 'busy')
-  const composerRef = useRef<HTMLTextAreaElement>(null)
-  const promptHistory = usePromptHistory(rootId)
-  const fileMenu = useFileReferenceMenu({ workdir: rootTask.workdir, textareaRef: composerRef })
-
-  const [skillAllowed, setSkillAllowed] = useState(false)
-  const slashMatch = skillAllowed && prompt.startsWith('/') && !prompt.includes('\n') && !/\s/.test(prompt.slice(1))
-  const slashQuery = slashMatch ? prompt.slice(1) : ''
-  const menuItems = useMemo(
-    () => (slashMatch ? buildMenuItems(skills, slashQuery, true) : []),
-    [skills, slashMatch, slashQuery]
-  )
-  const skillOpen = slashMatch && menuItems.length > 0
-  const [skillActive, setSkillActive] = useState(0)
-  useEffect(() => { setSkillActive(0) }, [slashQuery])
-  useEffect(() => { setSkillAllowed(false) }, [rootId])
-
-  const sendFollowUp = useCallback(async (relay = false) => {
-    const raw = prompt.trim()
-    if (!raw || busy || rootTask.status === 'running') return
-    const submittedRevision = taskDraftSlot(rootId).promptRevision
-    const parsed = parseSkillDirective(raw, skills)
-    const content = parsed ? wrapSkillDirective(parsed.skill, parsed.rest) : raw
-    const agent = agents.find((a) => a.id === rootTask.agentId) ?? null
-    setBusy(true)
-    try {
-      let opts: { relay?: boolean; thinking?: Task['thinking']; thinkingSource?: Task['thinkingSource']; thinkingReason?: string; skipTriage?: boolean } = { relay }
-      if (!relay && bridge.triage && shouldPromptTriage({ agent, kind: 'followup' })) {
-        const outcome = await ui.triage.start({
-          kind: 'followup',
-          prompt: content,
-          agentId: agent?.id,
-          agentName: agent?.name,
-          workdir: rootTask.workdir,
-          currentThinking: rootTask.thinking,
-          assess: bridge.triage.assess,
-          cancel: bridge.triage.cancel,
-          onFallbackToast: (msg) => ui.toast.info(msg)
-        })
-        if (outcome.action !== 'proceed') {
-          setBusy(false)
-          return
-        }
-        opts = {
-          ...opts,
-          thinking: outcome.thinking,
-          thinkingSource: outcome.thinkingSource,
-          thinkingReason: outcome.thinkingReason,
-          skipTriage: outcome.skipTriage
-        }
-      }
-      const res = await taskService.followUp(rootId, content, opts)
-      if (res.ok) {
-        promptHistory.push(raw)
-        if (taskDraftSlot(rootId).promptRevision === submittedRevision) {
-          setPrompt('')
-          promptHistory.exitBrowse()
-        }
-        fileMenu.clear()
-        setFollowing(true)
-        if (relay) ui.toast.success('已发起下一阶段接力')
-        void refreshEvents()
-      } else {
-        ui.toast.error(`发送失败：${res.error ?? '未知错误'}`)
-      }
-    } finally {
-      setBusy(false)
-    }
-  }, [agents, busy, fileMenu, prompt, promptHistory, refreshEvents, rootId, rootTask.agentId, rootTask.status, rootTask.thinking, rootTask.workdir, setBusy, setPrompt, skills])
-
-  const onPickCommand = useCallback((key: LocalCommandKey) => {
-    setSkillAllowed(false)
-    setPrompt('')
-    if (key === 'goal') setGoalCreateOpen(true)
-    else if (key === 'meeting') setMeetingOpen(true)
-  }, [setPrompt])
-
-  const onPickSkill = useCallback((skill: SkillMeta) => {
-    setSkillAllowed(false)
-    setPrompt(`/${skill.name} `)
-    requestAnimationFrame(() => composerRef.current?.focus())
-  }, [setPrompt])
-
-  const onComposerKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-    if (isComposingKey(event.nativeEvent)) return
-    if (skillOpen) {
-      if (event.key === 'ArrowDown') { event.preventDefault(); setSkillActive((i) => Math.min(menuItems.length - 1, i + 1)); return }
-      if (event.key === 'ArrowUp') { event.preventDefault(); setSkillActive((i) => Math.max(0, i - 1)); return }
-      if (event.key === 'Enter' || event.key === 'Tab') {
-        event.preventDefault()
-        const picked = menuItems[Math.min(skillActive, menuItems.length - 1)]
-        if (picked?.kind === 'command') onPickCommand(picked.key)
-        else if (picked?.kind === 'skill') onPickSkill(picked.skill)
-        return
-      }
-      if (event.key === 'Escape') { event.preventDefault(); setSkillAllowed(false); setPrompt(''); return }
-    }
-    if (fileMenu.handleKeyDown(event, prompt, (next) => {
-      setPrompt(next.value)
-      requestAnimationFrame(() => {
-        const el = composerRef.current
-        if (el) { el.focus(); el.setSelectionRange(next.caret, next.caret) }
-      })
-    })) return
-
-    if (event.key === 'ArrowUp' && (event.currentTarget.selectionStart ?? 0) === 0 && !prompt.includes('\n')) {
-      const prevVal = promptHistory.navigate(-1)
-      if (prevVal !== null) { event.preventDefault(); setPrompt(prevVal) }
-      return
-    }
-    if (event.key === 'ArrowDown' && promptHistory.index >= 0 && !prompt.includes('\n')) {
-      const nextVal = promptHistory.navigate(1)
-      if (nextVal !== null) { event.preventDefault(); setPrompt(nextVal) }
-      return
-    }
-    if (event.key === 'Enter' && !event.shiftKey) {
-      event.preventDefault()
-      void sendFollowUp(false)
-    }
-  }
+  const onSentFollowUp = useCallback(() => setFollowing(true), [])
+  const onSelectRootTask = useCallback((id: string) => onSelect(id), [onSelect])
+  const onOpenGoalCreate = useCallback(() => setGoalCreateOpen(true), [])
+  const onOpenFilesDrawer = useCallback(() => openDrawer('files'), [openDrawer])
+  const onOpenMeetingModal = useCallback(() => setMeetingOpen(true), [])
+  const onOpenForkModal = useCallback(() => setForkOpen(true), [])
 
   // 重命名逻辑（保留 .title-edit / .title-edit-input 契约与 IME 防护 + autoFocus + 焦点归还）
   useEffect(() => {
@@ -829,16 +696,12 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const showTaskContext = focusedNodeId !== 'goal' && !activeCouncil && !activeMeeting
   const showFollowUpComposer = showTaskContext && !isChildView && !isMemberView
 
-  useEffect(() => {
-    const el = composerRef.current
-    if (!el) return
-    el.style.height = 'auto'
-    el.style.height = `${Math.min(el.scrollHeight, 180)}px`
-  }, [prompt, rootId, showFollowUpComposer])
-
-  const focusedElapsed = focusedTask.startedAt ? Math.max(0, (focusedTask.endedAt ?? nowTick) - focusedTask.startedAt) : 0
-  const rootElapsed = rootTask.startedAt ? Math.max(0, (rootTask.endedAt ?? nowTick) - rootTask.startedAt) : 0
-  const rootElapsedText = rootElapsed > 0 ? fmtDuration(rootElapsed) : undefined
+  const rootElapsedNode = useMemo(
+    () => (rootTask.startedAt
+      ? <ElapsedTime startedAt={rootTask.startedAt} endedAt={rootTask.endedAt} running={rootTask.status === 'running'} />
+      : undefined),
+    [rootTask.startedAt, rootTask.endedAt, rootTask.status]
+  )
   const rootTokenText = useMemo(() => {
     const u = rootTask.usage
     if (!u) return undefined
@@ -888,15 +751,15 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
         goal={activeGoal}
         diffCount={diffTotal}
         turnCount={turns.length}
-        elapsedText={rootElapsedText}
+        elapsedText={rootElapsedNode}
         tokenText={rootTokenText}
-        onSelectTask={(id: string) => onSelect(id)}
+        onSelectTask={onSelectRootTask}
         onFocusNode={handleFocusNode}
         onPinSplit={handlePinSplit}
-        onOpenGoalCreate={() => setGoalCreateOpen(true)}
-        onOpenFiles={() => openDrawer('files')}
-        onOpenMeeting={() => setMeetingOpen(true)}
-        onOpenFork={() => setForkOpen(true)}
+        onOpenGoalCreate={onOpenGoalCreate}
+        onOpenFiles={onOpenFilesDrawer}
+        onOpenMeeting={onOpenMeetingModal}
+        onOpenFork={onOpenForkModal}
       />
 
       <div className="wb-stage">
@@ -1065,7 +928,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
               )}
               <span className="run-rail-item" aria-hidden="true">
                 {focusedTask.status === 'running'
-                  ? `已用 ${fmtDuration(focusedElapsed)}`
+                  ? <ElapsedTime startedAt={focusedTask.startedAt} endedAt={focusedTask.endedAt} running prefix="已用 " fallback="已用 0s" />
                   : isParkedQueued(focusedTask) ? '等你启动' : '等待调度'}
               </span>
               <span className="run-rail-sep" aria-hidden="true">·</span>
@@ -1241,103 +1104,20 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
         )}
 
         {showFollowUpComposer && (
-          <footer className="wb-stage-compose">
-            <div className="followup">
-              {skillOpen && (
-                <SkillMenu
-                  items={menuItems}
-                  activeIndex={Math.min(skillActive, menuItems.length - 1)}
-                  onHover={setSkillActive}
-                  onPickCommand={onPickCommand}
-                  onPickSkill={onPickSkill}
-                />
-              )}
-              {fileMenu.open && (
-                <WorkspaceFileMenu
-                  items={fileMenu.items}
-                  activeIndex={fileMenu.active}
-                  onHover={fileMenu.setActive}
-                  onPick={(item) => {
-                    const res = fileMenu.pick(item, prompt)
-                    if (res) {
-                      setPrompt(res.value)
-                      requestAnimationFrame(() => {
-                        const el = composerRef.current
-                        if (el) { el.focus(); el.setSelectionRange(res.caret, res.caret) }
-                      })
-                    }
-                  }}
-                />
-              )}
-              <div className="followup-row">
-                <textarea
-                  ref={composerRef}
-                  rows={2}
-                  value={prompt}
-                  placeholder="继续追问领队…（Enter 发送 · Shift+Enter 换行 · / 调用技能或命令 · @ 引用文件）"
-                  role="combobox"
-                  aria-haspopup="listbox"
-                  aria-autocomplete="list"
-                  aria-expanded={skillOpen || fileMenu.open}
-                  aria-controls={skillOpen ? SKILL_MENU_LISTBOX_ID : fileMenu.open ? FILE_MENU_LISTBOX_ID : undefined}
-                  aria-activedescendant={
-                    skillOpen
-                      ? skillMenuOptionId(Math.min(skillActive, menuItems.length - 1))
-                      : fileMenu.open && fileMenu.items.length
-                        ? fileMenuOptionId(Math.min(fileMenu.active, fileMenu.items.length - 1))
-                        : undefined
-                  }
-                  onChange={(e) => {
-                    const val = e.target.value
-                    setSkillAllowed(val.startsWith('/'))
-                    setPrompt(val)
-                    promptHistory.exitBrowse()
-                    fileMenu.onTextChange(val, e.target.selectionStart ?? val.length)
-                  }}
-                  onKeyDown={onComposerKeyDown}
-                />
-                <div className="wb-compose-bar">
-                  <div className="followup-hint">
-                    {busy ? (
-                      <span className="is-live">正在发送…</span>
-                    ) : (
-                      <span>
-                        <kbd>Enter</kbd> 发送 · <kbd>Shift+Enter</kbd> 换行 · <kbd>/</kbd> 技能 · <kbd>@</kbd> 文件
-                      </span>
-                    )}
-                  </div>
-                  <div className="followup-actions">
-                    <button
-                      type="button"
-                      className="btn ghost"
-                      onClick={() => setForkOpen(true)}
-                      title="从当前会话横向分叉出一个独立的新 Issue"
-                    >
-                      <GitFork size={13} aria-hidden="true" /> Fork
-                    </button>
-                    <button
-                      type="button"
-                      className="btn"
-                      disabled={busy || !prompt.trim() || rootTask.status === 'running'}
-                      onClick={() => { void sendFollowUp(true) }}
-                      title="带上下文接力到新阶段任务"
-                    >
-                      接力下一阶段
-                    </button>
-                    <button
-                      type="button"
-                      className="btn primary followup-send"
-                      disabled={busy || !prompt.trim() || rootTask.status === 'running'}
-                      onClick={() => { void sendFollowUp(false) }}
-                    >
-                      <Send size={13} aria-hidden="true" />
-                      <span>发送</span>
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </footer>
+          <TaskComposer
+            rootId={rootId}
+            rootWorkdir={rootTask.workdir}
+            rootStatus={rootTask.status}
+            rootAgentId={rootTask.agentId}
+            rootThinking={rootTask.thinking}
+            agents={agents}
+            skills={skills}
+            onSentFollowUp={onSentFollowUp}
+            onRefreshEvents={refreshEvents}
+            onOpenGoalCreate={onOpenGoalCreate}
+            onOpenMeeting={onOpenMeetingModal}
+            onOpenFork={onOpenForkModal}
+          />
         )}
       </div>
 

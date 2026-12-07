@@ -1,6 +1,6 @@
 // 扩展源仓库：<root>/sources/sources.json 注册表 + <root>/sources/<id>/ git clone（local 源不落目录）
 // 浏览发现可导入资产（SKILL.md / marketplace.json / 根 README）；纯 Node，git 走 spawnSync（Windows shell:true + 手工引号），不联网才能测——smoke 用本地 fixture 仓库
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { DiscoveredAsset, ExtSourceMeta, MarketplacePluginInfo, MarketplaceRegisterResult, SkillDiscoveryGroup, SkillsFromUrlResult, SourceKind } from '../shared/extensions'
@@ -56,13 +56,48 @@ function getSource(root: string, id: string): ExtSourceMeta {
   return source
 }
 
+const GIT_TIMEOUT_MS = 60_000
+
 /** Windows 下经 shell 调 git（PATH 垫片场景），含空格等特殊字符的参数手工加引号 */
 function runGit(args: string[]): void {
   const windows = process.platform === 'win32'
   const finalArgs = windows ? args.map((arg) => (/^[\w.@:/\\-]+$/.test(arg) ? arg : `"${arg}"`)) : args
-  const result = spawnSync('git', finalArgs, { shell: windows, encoding: 'utf8' })
+  const result = spawnSync('git', finalArgs, { shell: windows, encoding: 'utf8', timeout: GIT_TIMEOUT_MS })
   if (result.error) throw new Error(`git 执行失败: ${result.error.message}`)
   if (result.status !== 0) throw new Error(`git ${args.join(' ')} 失败: ${(result.stderr || result.stdout || '').trim()}`)
+}
+
+async function runGitAsync(args: string[]): Promise<void> {
+  const windows = process.platform === 'win32'
+  const finalArgs = windows ? args.map((arg) => (/^[\w.@:/\\-]+$/.test(arg) ? arg : `"${arg}"`)) : args
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn('git', finalArgs, { shell: windows, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    let stdout = ''
+    let stderr = ''
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      try { child.kill() } catch {}
+      reject(new Error(`git ${args.join(' ')} 超时`))
+    }, GIT_TIMEOUT_MS)
+    timer.unref?.()
+    child.stdout?.on('data', (chunk: Buffer) => { stdout = (stdout + chunk.toString('utf8')).slice(-4096) })
+    child.stderr?.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString('utf8')).slice(-4096) })
+    child.once('error', (error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      reject(new Error(`git 执行失败: ${error.message}`))
+    })
+    child.once('close', (code) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (code !== 0) reject(new Error(`git ${args.join(' ')} 失败: ${(stderr || stdout || '').trim()}`))
+      else resolve()
+    })
+  })
 }
 
 function isGitRef(ref: string): boolean {
@@ -111,6 +146,41 @@ export function addSource(root: string, ref: string, name?: string): ExtSourceMe
   return source
 }
 
+export async function addSourceAsync(root: string, ref: string, name?: string): Promise<ExtSourceMeta> {
+  if (typeof ref !== 'string' || !ref.trim()) throw new Error('源 ref 不能为空')
+  let kind: SourceKind
+  if (isGitRef(ref)) kind = 'git'
+  else if (fs.existsSync(ref) && fs.statSync(ref).isDirectory()) kind = 'local'
+  else throw new Error(`源 ref 必须是 git URL 或存在的本地目录: ${ref}`)
+  const display = (name ?? '').trim() || deriveName(ref)
+  const sources = readRegistry(root)
+  const baseId = sanitizeSourceId(display)
+  let id = baseId
+  for (let n = 2; sources.some((source) => source.id === id); n++) id = `${baseId}-${n}`
+  if (kind === 'git') {
+    const dir = sourceDir(root, id)
+    fs.mkdirSync(sourcesDir(root), { recursive: true })
+    try {
+      await runGitAsync(['clone', '--depth', '1', ref, dir])
+    } catch (error) {
+      fs.rmSync(dir, { recursive: true, force: true })
+      throw error
+    }
+  }
+  const source: ExtSourceMeta = {
+    id,
+    name: display,
+    kind,
+    ref,
+    category: 'custom',
+    description: '',
+    addedAt: Date.now(),
+    lastSyncedAt: kind === 'git' ? Date.now() : null
+  }
+  writeRegistry(root, [...sources, source])
+  return source
+}
+
 export function listSources(root: string): ExtSourceMeta[] {
   return readRegistry(root)
 }
@@ -122,6 +192,18 @@ export function syncSource(root: string, id: string): ExtSourceMeta {
     const dir = sourceDir(root, id)
     if (!fs.existsSync(dir)) throw new Error(`源目录缺失，请移除后重新添加: ${id}`)
     runGit(['-C', dir, 'pull', '--ff-only'])
+  }
+  source.lastSyncedAt = Date.now()
+  writeRegistry(root, readRegistry(root).map((item) => (item.id === source.id ? source : item)))
+  return source
+}
+
+export async function syncSourceAsync(root: string, id: string): Promise<ExtSourceMeta> {
+  const source = getSource(root, id)
+  if (source.kind === 'git') {
+    const dir = sourceDir(root, id)
+    if (!fs.existsSync(dir)) throw new Error(`源目录缺失，请移除后重新添加: ${id}`)
+    await runGitAsync(['-C', dir, 'pull', '--ff-only'])
   }
   source.lastSyncedAt = Date.now()
   writeRegistry(root, readRegistry(root).map((item) => (item.id === source.id ? source : item)))
@@ -243,6 +325,11 @@ export function quickAddSource(root: string, ref: string, name?: string): { sour
   return { source, assets: browseSource(root, source.id) }
 }
 
+export async function quickAddSourceAsync(root: string, ref: string, name?: string): Promise<{ source: ExtSourceMeta; assets: DiscoveredAsset[] }> {
+  const source = await addSourceAsync(root, ref, name)
+  return { source, assets: browseSource(root, source.id) }
+}
+
 /** 从源导入技能：relPath 必须落在源根内且目录含 SKILL.md；复用 importSkill（自动 -2 去重） */
 export function importSkillFromSource(root: string, id: string, relPath: string): { name: string } {
   const base = sourceRoot(root, getSource(root, id))
@@ -259,6 +346,16 @@ export function importSkillFromSource(root: string, id: string, relPath: string)
  *  非法 ref / clone 失败按既有错误上抛（失败不落注册表语义同 quickAdd） */
 export function installSkillsFromUrl(root: string, ref: string): SkillsFromUrlResult {
   const { source, assets } = quickAddSource(root, ref)
+  const skills: string[] = []
+  for (const asset of assets) {
+    if (asset.kind !== 'skill' || asset.importedAs) continue
+    skills.push(importSkillFromSource(root, source.id, asset.path).name)
+  }
+  return { skills, sourceName: source.name, sourceId: source.id }
+}
+
+export async function installSkillsFromUrlAsync(root: string, ref: string): Promise<SkillsFromUrlResult> {
+  const { source, assets } = await quickAddSourceAsync(root, ref)
   const skills: string[] = []
   for (const asset of assets) {
     if (asset.kind !== 'skill' || asset.importedAs) continue

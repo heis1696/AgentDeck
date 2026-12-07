@@ -37,9 +37,6 @@ import { collectWorktreeReclaims } from './ipc/tasks'
 import { relayIssueCommentOrEvent, type IssueRelayChannels } from './issue-relay'
 import { registerIpcHandlers, type CreateTaskInput } from './ipc/register'
 import { SidecarManager } from './sidecar'
-import { PetController } from './pet'
-import { PetHost, toPetHostDraftCreateInput } from './pet/host'
-import { DEFAULT_PET_HOST_SWITCHES } from '../shared/pet'
 import { verifyAcceptance } from './acceptance-verifier'
 import { resolveHotState } from './hot/resolve'
 import { clearPointer, readPointer } from './hot/pointer'
@@ -66,7 +63,6 @@ let agentSessions!: AgentSessionRegistry
 let meetingController!: MeetingController
 let innerCouncil: InnerCouncilService | null = null
 let sidecarManager: SidecarManager
-let petController: PetController | null = null
 let triageBroker: TriageBroker | null = null
 let subscriptionManager: SubscriptionManager | null = null
 let automationTimer: NodeJS.Timeout | undefined
@@ -170,9 +166,6 @@ function notifyTaskChanged(task: Task | null) {
   if (!task) return
   publishIssueUpdate(task)
   goalController?.onTaskChanged(task)
-  // 桌宠事件联动（阶段 1 改道）：直调 onTaskChanged → 契约事件流——开关位闸门在 host 边界，
-  // 反应与好感/心情联动改由 pet 域的合并窗批处理收口；其他扇出目标不动
-  petController?.host.emitTaskChanged(task)
 }
 
 /** 集成标题栏总高 38px；Windows 原生控制按钮叠加层占 37px，让底部 1px 分割发丝线贯通左右不被遮断 */
@@ -668,13 +661,18 @@ const initMain = async (): Promise<void> => {
         for (const dir of collectKnownWorktreeRepos()) {
           if (quitting) break
           try {
-            const report = await sweepWorktrees(dir, (owner, worktree) => shouldKeepTaskWorktree(store.list(), dir, owner, worktree, { maxIntegratedIdleMs: INTEGRATED_WORKTREE_IDLE_TTL_MS }), {
+            const allTasks = store.list()
+            const report = await sweepWorktrees(dir, (owner, worktree) => shouldKeepTaskWorktree(allTasks, dir, owner, worktree, { maxIntegratedIdleMs: INTEGRATED_WORKTREE_IDLE_TTL_MS }), {
               beforeReclaim: (wtDir) => runner.releaseWorktreeSessions(wtDir),
               claimWorktree: (owner, merge) => makeWorktreeLease(dir, owner, merge)
             })
             for (const failure of report.failed) store.noteWorktreeCleanupFailure(dir, failure)
+            const taskByWtKey = new Map<string, Task>()
+            for (const item of allTasks) {
+              if (item.worktree) taskByWtKey.set(worktreePathKey(item.worktree.path), item)
+            }
             for (const metadata of listWorktreeMetadata(dir)) {
-              const task = store.list().find((item) => !!item.worktree && sameWorktreePath(item.worktree.path, metadata.path))
+              const task = taskByWtKey.get(worktreePathKey(metadata.path))
               if (task && task.worktree && (metadata.ownerTaskId === task.id || metadata.cleanupStatus !== 'pooled') && task.worktree.cleanupStatus !== metadata.cleanupStatus) {
                 store.update(task.id, { worktree: metadata })
               }
@@ -901,49 +899,6 @@ const initMain = async (): Promise<void> => {
       }
     })
 
-    // 桌宠：配置存储 + 透明窗 + AI 脑；enabled 时启动即亮窗
-    // TODO: {board_summary} 挂点——目前是 store 粗统计（状态计数 + 活跃 goal 数），
-    // 后续接 Issue 标题/Goal 阶段进度后替换成更细的看板摘要
-    const buildBoardSummary = (): string => {
-      const tasks = store.list()
-      if (!tasks.length) return '暂无任务摘要'
-      const count = (status: Task['status']) => tasks.filter((task) => task.status === status).length
-      const parts = [
-        `共 ${tasks.length} 个任务`,
-        `进行中 ${count('running')}`,
-        `排队 ${count('queued')}`,
-        `已完成 ${count('done')}`
-      ]
-      const failed = count('failed')
-      if (failed) parts.push(`失败 ${failed}`)
-      const activeGoals = goalStore.list().filter((goal) => goal.status === 'active').length
-      if (activeGoals) parts.push(`活跃目标 ${activeGoals} 个`)
-      return parts.join('、')
-    }
-    // 桌宠宿主（阶段 1）：契约事件通道 + deck.* 工具；开关位持久化在 pet.json（经 petController.store 读，
-    // 构造前闭包不触发，无空引用窗口）。deck.createTask 经 toPetHostDraftCreateInput 钉死 startNow:false
-    // = parked 草稿（taskService 语义：绝不 enqueue，等用户手动启动）；deck.annotateTask 直连
-    // issueStore.addComment 的独立通道，不走解析 @mention 的 issues:add-comment 路径。
-    const petHost = new PetHost({
-      getSwitches: () => petController?.store.get().hostSwitches ?? DEFAULT_PET_HOST_SWITCHES,
-      buildBoardSummary,
-      queryBoard: () => store.list(),
-      createDraftTask: (input) => {
-        const task = createTask(toPetHostDraftCreateInput(input), 'assignment')
-        return { id: task.id, title: task.title, status: task.status }
-      },
-      annotateIssue: (issueId, text) => { issueStore.addComment(issueId, text, { type: 'agent', id: 'pet' }) },
-      resolveTask: (taskId) => store.get(taskId)
-    })
-    // 桌宠：配置存储 + 透明窗 + AI 脑；enabled 时启动即亮窗。{board_summary} 宏改走快照通道
-    //（host 缓存 board.snapshot 捕获的摘要，宏注入行为保持），buildBoardSummary 作为快照构建源
-    petController = new PetController({
-      userDataDir: app.getPath('userData'),
-      getPresets: () => presets,
-      getMainWindow: () => mainWindow,
-      host: petHost
-    })
-
     subscriptionManager = createElectronSubscriptionManager()
 
     registerIpcHandlers({
@@ -964,7 +919,6 @@ const initMain = async (): Promise<void> => {
       zcode,
       sidecar: sidecarManager,
       updates: hotUpdater,
-      pet: petController ?? undefined,
       triageBroker: triageBroker ?? undefined,
       subscriptions: subscriptionManager ?? undefined,
       workerReviewStore,
@@ -980,8 +934,6 @@ const initMain = async (): Promise<void> => {
       runAutomation,
       publishIssueUpdate
     })
-
-    petController?.start()
   } finally {
     // 数据面终态（含中途失败）必放行就绪屏障：初始化抛错时渲染层立即拿到真实的
     // 「handler 未注册」错误，而不是假死到 preload 的 30s 超时兜底
@@ -1051,8 +1003,6 @@ app.on('before-quit', (event) => {
     subscriptionManager?.dispose()
     subscriptionManager = null
     await sidecarManager?.stop()
-    petController?.dispose()
-    petController = null
     store?.flush()
   })().finally(() => {
     quitReady = true

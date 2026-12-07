@@ -222,9 +222,11 @@
 }
 
 .triage-bar-progress-fill {
+  width: 100%;
   height: 100%;
   background: var(--accent);
-  transition: width 50ms linear;
+  transform-origin: left center;
+  transition: transform 100ms linear;
 }
 
 @keyframes triage-bar-in {

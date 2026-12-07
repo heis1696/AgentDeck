@@ -42,8 +42,9 @@ export function meetingForNavigation(id: string, tasks: readonly Task[], meeting
 }
 
 export function meetingNavigationTasks(tasks: readonly Task[], meetings: readonly Meeting[], issues: readonly Issue[]): Task[] {
+  const issueById = new Map(issues.map((item) => [item.id, item]))
   return [...tasks, ...meetings.map((meeting): Task => {
-    const issue = issues.find((item) => item.id === meeting.issueId)
+    const issue = issueById.get(meeting.issueId)
     return {
       id: meetingRootId(meeting.id), title: issue?.title ?? meeting.topic, prompt: issue?.description ?? meeting.topic,
       workdir: meeting.workdir ?? '', backend: 'meeting', issueId: meeting.issueId, meetingId: meeting.id,
@@ -54,15 +55,17 @@ export function meetingNavigationTasks(tasks: readonly Task[], meetings: readonl
 }
 
 export function meetingNavigationCatalog(tasks: readonly Task[], meetings: readonly Meeting[], issues: readonly Issue[]) {
+  const meetingById = new Map(meetings.map((item) => [item.id, item]))
+  const issueById = new Map(issues.map((item) => [item.id, item]))
   const catalog = meetingNavigationTasks(tasks, meetings, issues).map((task) => {
     const internal = isMeetingInternalTask(task)
-    const meeting = task.meetingId ? meetings.find((item) => item.id === task.meetingId) : meetingForNavigation(task.id, tasks, meetings)
+    const meeting = task.meetingId ? meetingById.get(task.meetingId) ?? null : meetingForNavigation(task.id, tasks, meetings)
     const root = meeting ? meetingRootId(meeting.id) : undefined
     return { id: task.id, title: task.title, parentTaskId: task.parentTaskId, ...(root && root !== task.id ? { viewRootId: root } : {}), ...(internal ? { hidden: true } : {}) }
   })
   const ids = new Set(catalog.map((item) => item.id))
   for (const meeting of meetings) {
-    const title = issues.find((issue) => issue.id === meeting.issueId)?.title ?? meeting.topic
+    const title = issueById.get(meeting.issueId)?.title ?? meeting.topic
     for (const id of [meeting.id, meeting.containerTaskId, ...(meeting.ownsIssue !== false ? [meeting.issueId] : [])]) {
       if (!id || ids.has(id)) continue
       catalog.push({ id, title, parentTaskId: undefined, viewRootId: meetingRootId(meeting.id) })

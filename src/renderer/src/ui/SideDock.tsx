@@ -64,31 +64,69 @@ export function SideDock({ taskId, tasks, onOpen, renderTask }: { taskId: string
   //   ←/→/Home/End 只换激活项、焦点原地不动，Delete 关页签还会把焦点掉到 body。）
   const tabRefs = useRef(new Map<string, HTMLButtonElement>())
   const dragRef = useRef<{ startX: number; startWidth: number } | null>(null)
+  const widthRef = useRef(width)
+  widthRef.current = width
+  const pendingWidthRef = useRef<number | null>(null)
+  const dragFrameRef = useRef(0)
+  const [resizeCommit, setResizeCommit] = useState(0)
   const prefix = useId()
+
+  useEffect(() => () => {
+    if (dragFrameRef.current) {
+      cancelAnimationFrame(dragFrameRef.current)
+      dragFrameRef.current = 0
+    }
+  }, [])
 
   const applyWidth = useCallback((next: number) => {
     const clamped = Math.min(DOCK_MAX, Math.max(DOCK_MIN, Math.round(next)))
+    widthRef.current = clamped
     setWidth(clamped)
     localStorage.setItem(DOCK_WIDTH_KEY, String(clamped))
+    setResizeCommit((c) => c + 1)
   }, [])
 
   // 分割线只重新分配本行内宽度：向左拖=分栏变宽（主内容让空白），向右拖=分栏收窄
   const onSplitterDown = useCallback((event: React.PointerEvent) => {
     event.preventDefault()
-    dragRef.current = { startX: event.clientX, startWidth: width }
+    dragRef.current = { startX: event.clientX, startWidth: widthRef.current }
     stripRef.current?.setPointerCapture(event.pointerId)
-  }, [width])
+  }, [])
   const onSplitterMove = useCallback((event: React.PointerEvent) => {
     const drag = dragRef.current
     if (!drag) return
     const next = Math.min(DOCK_MAX, Math.max(DOCK_MIN, drag.startWidth - (event.clientX - drag.startX)))
-    if (next === width) return
-    setWidth(next)
-    localStorage.setItem(DOCK_WIDTH_KEY, String(next))
-  }, [width])
+    pendingWidthRef.current = next
+    if (dragFrameRef.current) return
+    dragFrameRef.current = requestAnimationFrame(() => {
+      dragFrameRef.current = 0
+      const pending = pendingWidthRef.current
+      if (pending !== null) {
+        pendingWidthRef.current = null
+        if (pending !== widthRef.current) {
+          widthRef.current = pending
+          setWidth(pending)
+        }
+      }
+    })
+  }, [])
   const onSplitterUp = useCallback((event: React.PointerEvent) => {
+    if (!dragRef.current) return
     dragRef.current = null
-    stripRef.current?.releasePointerCapture(event.pointerId)
+    if (dragFrameRef.current) {
+      cancelAnimationFrame(dragFrameRef.current)
+      dragFrameRef.current = 0
+    }
+    if (pendingWidthRef.current !== null) {
+      widthRef.current = pendingWidthRef.current
+      pendingWidthRef.current = null
+      setWidth(widthRef.current)
+    }
+    localStorage.setItem(DOCK_WIDTH_KEY, String(widthRef.current))
+    setResizeCommit((c) => c + 1)
+    if (stripRef.current?.hasPointerCapture?.(event.pointerId)) {
+      stripRef.current.releasePointerCapture(event.pointerId)
+    }
   }, [])
 
   const active = items.find((item) => item.id === activeId)
@@ -129,7 +167,7 @@ export function SideDock({ taskId, tasks, onOpen, renderTask }: { taskId: string
     const viewRight = bounds.right - (parseFloat(style.paddingRight) || 0)
     if (item.left < viewLeft) strip.scrollLeft += item.left - viewLeft
     else if (item.right > viewRight) strip.scrollLeft += item.right - viewRight
-  }, [activeId, items.length, width])
+  }, [activeId, items.length, resizeCommit])
 
   if (!active) return null
   const taskOf = (id: string) => tasks.find((item) => item.id === id)

@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { createHash } from 'node:crypto'
 import type { Comment, Issue, IssuePriority, IssueStatus, Run, Task, TaskForkMode } from '../shared/types'
 import { executionRecordFromTask, taskStatusToIssueStatus, validateIssueMove } from '../shared/taskflow'
 import { atomicWriteJson, isJsonObject, readJsonFile, withStorageTransaction } from './persistence'
@@ -40,13 +41,107 @@ function persistedFrom(raw: unknown): Persisted {
 }
 
 function clonePersisted(value: Persisted): Persisted {
-  return JSON.parse(JSON.stringify(value)) as Persisted
+  return structuredClone(value)
+}
+
+function stableUsageJson(usage: Task['usage'] | undefined): string {
+  if (!usage) return ''
+  const rec = usage as unknown as Record<string, unknown>
+  const keys = Object.keys(usage).sort()
+  let out = '{'
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]
+    const val = rec[key]
+    if (val === undefined) continue
+    if (out.length > 1) out += ','
+    out += JSON.stringify(key) + ':' + JSON.stringify(val)
+  }
+  return out + '}'
+}
+
+function sameUsage(a: Run['usage'] | undefined, b: Run['usage'] | undefined): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  const recA = a as unknown as Record<string, unknown>
+  const recB = b as unknown as Record<string, unknown>
+  const keysA = Object.keys(a)
+  const keysB = Object.keys(b)
+  let countA = 0
+  for (let i = 0; i < keysA.length; i++) {
+    const key = keysA[i]
+    const valA = recA[key]
+    if (valA === undefined) continue
+    countA++
+    if (recB[key] !== valA) return false
+  }
+  let countB = 0
+  for (let i = 0; i < keysB.length; i++) {
+    if (recB[keysB[i]] !== undefined) countB++
+  }
+  return countA === countB
+}
+
+function sameRun(a: Run, b: Run): boolean {
+  return a.id === b.id
+    && a.issueId === b.issueId
+    && a.taskId === b.taskId
+    && a.agentId === b.agentId
+    && a.trigger === b.trigger
+    && a.prompt === b.prompt
+    && a.status === b.status
+    && a.startedAt === b.startedAt
+    && a.finishedAt === b.finishedAt
+    && a.durationMs === b.durationMs
+    && a.transcriptEventCount === b.transcriptEventCount
+    && a.goalId === b.goalId
+    && a.phaseIndex === b.phaseIndex
+    && sameUsage(a.usage, b.usage)
+}
+
+function updateHashField(hash: ReturnType<typeof createHash>, value: string) {
+  hash.update(String(value.length))
+  hash.update(':')
+  hash.update(value)
 }
 
 function taskFingerprint(tasks: Task[]): string {
-  return JSON.stringify(tasks, (_key, value: unknown) => isJsonObject(value)
-    ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]]))
-    : value)
+  const hash = createHash('sha256')
+  hash.update(String(tasks.length))
+  for (let i = 0; i < tasks.length; i++) {
+    const task = tasks[i]
+    hash.update(';')
+    updateHashField(hash, task.id)
+    hash.update(task.suppressIssue ? '1' : '0')
+    if (task.suppressIssue) continue
+    const fields = [
+      task.issueId ?? '',
+      String(task.createdAt),
+      task.parentTaskId ?? '',
+      task.status,
+      task.title,
+      task.prompt,
+      task.forkedFromIssueId ?? '',
+      task.forkedFromTaskId ?? '',
+      task.forkMode ?? '',
+      task.endedAt !== undefined ? String(task.endedAt) : '',
+      task.agentId ?? '',
+      task.runId ?? '',
+      task.result ?? '',
+      task.error ?? '',
+      task.backend,
+      task.attempt !== undefined ? String(task.attempt) : '',
+      task.trigger ?? '',
+      task.startedAt !== undefined ? String(task.startedAt) : '',
+      String(task.eventCount),
+      task.goalId ?? '',
+      task.phaseIndex !== undefined ? String(task.phaseIndex) : '',
+      stableUsageJson(task.usage)
+    ]
+    for (let j = 0; j < fields.length; j++) {
+      updateHashField(hash, fields[j])
+    }
+  }
+  return hash.digest('hex')
 }
 
 /** Durable issue/run projection over the existing task execution store. */
@@ -62,6 +157,15 @@ export class IssueStore {
   private projectionCache: { identity: string; document: TaskIndexDocument } | undefined
   /** issues/index.json 磁盘身份：与 this.data 配对，他进程写盘（或本进程落盘）即失效 */
   private dataIdentity: string | undefined
+  private readIndexes: {
+    identity: string | undefined
+    dataRef: Persisted
+    byId: Map<string, Issue>
+    byIdentifier: Map<string, Issue>
+    runsByIssue: Map<string, Run[]>
+    runsByTask: Map<string, Run>
+    commentsByIssue: Map<string, Comment[]>
+  } | undefined
   private latestTasks = new Map<string, Task>()
   private pendingProjection = new Map<string, Task>()
   private projectionTimer: NodeJS.Timeout | undefined
@@ -108,9 +212,46 @@ export class IssueStore {
 
   /** 统一落盘口：写后同步换新身份，紧随其后的读取不再重读 6.4MB。 */
   private writeDataLocked(next: Persisted): void {
-    atomicWriteJson(this.file, next)
+    atomicWriteJson(this.file, next, { compact: true })
     this.data = next
     this.dataIdentity = this.fileIdentity(this.file)
+    this.readIndexes = undefined
+  }
+
+  private getReadIndexes() {
+    this.data = this.readDataLocked()
+    if (this.readIndexes && this.readIndexes.dataRef === this.data && this.readIndexes.identity === this.dataIdentity) {
+      return this.readIndexes
+    }
+    const byId = new Map<string, Issue>()
+    const byIdentifier = new Map<string, Issue>()
+    for (const issue of this.data.issues) {
+      if (!byId.has(issue.id)) byId.set(issue.id, issue)
+      if (issue.identifier && !byIdentifier.has(issue.identifier)) byIdentifier.set(issue.identifier, issue)
+    }
+    const runsByIssue = new Map<string, Run[]>()
+    const runsByTask = new Map<string, Run>()
+    for (const run of this.data.runs) {
+      let bucket = runsByIssue.get(run.issueId)
+      if (!bucket) { bucket = []; runsByIssue.set(run.issueId, bucket) }
+      bucket.push(run)
+      const prev = runsByTask.get(run.taskId)
+      if (!prev || (run.startedAt ?? 0) > (prev.startedAt ?? 0)) runsByTask.set(run.taskId, run)
+    }
+    for (const bucket of runsByIssue.values()) {
+      if (bucket.length > 1) bucket.sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0))
+    }
+    const commentsByIssue = new Map<string, Comment[]>()
+    for (const comment of this.data.comments) {
+      let bucket = commentsByIssue.get(comment.issueId)
+      if (!bucket) { bucket = []; commentsByIssue.set(comment.issueId, bucket) }
+      bucket.push(comment)
+    }
+    for (const bucket of commentsByIssue.values()) {
+      if (bucket.length > 1) bucket.sort((a, b) => a.createdAt - b.createdAt)
+    }
+    this.readIndexes = { identity: this.dataIdentity, dataRef: this.data, byId, byIdentifier, runsByIssue, runsByTask, commentsByIssue }
+    return this.readIndexes
   }
 
   /** 投影输入读取：优先进程内 TaskStore 权威文档（零读盘），否则按文件身份复用
@@ -118,26 +259,33 @@ export class IssueStore {
    *  tasks.json 缺失时投影输入只能是调用方传入的 fallback 数组——没有磁盘身份可锚定，
    *  identity 返回 undefined，指纹门对其失效（每次现算，等同旧行为）。 */
   private readProjectionTasksLocked(fallback: Task[]): { tasks: Task[]; document?: TaskIndexDocument; identity?: string; fromProvider: boolean } {
+    const combinePending = (document: TaskIndexDocument): Task[] => {
+      const pending = document.pendingIssueProjections
+      if (!pending || !pending.length) return document.tasks
+      const currentIds = new Set<string>()
+      for (let i = 0; i < document.tasks.length; i++) currentIds.add(document.tasks[i].id)
+      const out: Task[] = []
+      for (let i = 0; i < pending.length; i++) {
+        if (currentIds.has(pending[i].id)) out.push(pending[i])
+      }
+      for (let i = 0; i < document.tasks.length; i++) out.push(document.tasks[i])
+      return out
+    }
     const provided = this.taskDocumentProvider?.()
     if (provided && provided.identity) {
       const document = provided.document
-      const currentIds = new Set(document.tasks.map((task) => task.id))
-      const tasks = [...(document.pendingIssueProjections ?? []).filter((task) => currentIds.has(task.id)), ...document.tasks]
-      return { tasks, document, identity: provided.identity, fromProvider: true }
+      return { tasks: combinePending(document), document, identity: provided.identity, fromProvider: true }
     }
     const identity = this.fileIdentity(this.taskIndexFile)
     if (identity && this.projectionCache?.identity === identity) {
       const document = this.projectionCache.document
-      const currentIds = new Set(document.tasks.map((task) => task.id))
-      const tasks = [...(document.pendingIssueProjections ?? []).filter((task) => currentIds.has(task.id)), ...document.tasks]
-      return { tasks, document, identity, fromProvider: false }
+      return { tasks: combinePending(document), document, identity, fromProvider: false }
     }
     const raw = readJsonFile<unknown>(this.taskIndexFile, undefined)
     if (raw === undefined) return { tasks: fallback, fromProvider: false }
     const document = migrateTaskIndex(raw, Date.now(), { recoverRunning: false })
-    const currentIds = new Set(document.tasks.map((task) => task.id))
     if (identity) this.projectionCache = { identity, document }
-    return { document, tasks: [...(document.pendingIssueProjections ?? []).filter((task) => currentIds.has(task.id)), ...document.tasks], identity, fromProvider: false }
+    return { document, tasks: combinePending(document), identity, fromProvider: false }
   }
 
   private backfillIssueIds(data: Persisted): boolean {
@@ -187,15 +335,15 @@ export class IssueStore {
       }
 
       const next = clonePersisted(current)
-      this.projectTasks(next, committedTasks)
-      if (JSON.stringify(next) !== JSON.stringify(current)) this.writeDataLocked(next)
+      const mutated = this.projectTasks(next, committedTasks)
+      if (mutated) this.writeDataLocked(next)
       // Acknowledgement follows the Issue commit. Replaying after an ack write
       // failure finds the same run/report identities and cannot duplicate them.
       if (document?.pendingIssueProjections?.length) {
         const acknowledged = document.pendingIssueProjections
         delete document.pendingIssueProjections
         try {
-          atomicWriteJson(this.taskIndexFile, document)
+          atomicWriteJson(this.taskIndexFile, document, { compact: true })
         } catch (error) {
           // 回执写失败回滚内存字段：provider 路径下 document 是 TaskStore 的共享缓存
           // 文档，提前删除会让下一次 sync 误判「无待回执」而永久丢失回执队列
@@ -213,7 +361,7 @@ export class IssueStore {
 
       // A failed write leaves both the old fingerprint and the old in-memory
       // snapshot intact, so the next sync retries the same projection.
-      this.data = next
+      this.data = mutated ? next : current
       this.lastTaskFingerprint = fingerprint
       this.fingerprintIdentity = identity
       this.rebuildLatestTasks(committedTasks)
@@ -289,7 +437,8 @@ export class IssueStore {
     this.projectionTimer = undefined
   }
 
-  private projectTasks(data: Persisted, tasks: Task[]) {
+  private projectTasks(data: Persisted, tasks: Task[]): boolean {
+    let mutated = false
     const deleted = new Set(data.deletedIssueIds ?? [])
     const deletedTasks = new Set(data.deletedTaskIds ?? [])
     const latestByIssue = new Map<string, Task>()
@@ -406,6 +555,7 @@ export class IssueStore {
         if (task.agentId) issue.assignee = { type: 'agent', id: task.agentId }
         addIssueIndex(issue, data.issues.length)
         data.issues.push(issue)
+        mutated = true
       } else {
         const patch: Partial<Issue> = {}
         if (isLatest && existing.taskId !== task.id) patch.taskId = task.id
@@ -422,6 +572,7 @@ export class IssueStore {
           const previousTaskId = existing.taskId
           Object.assign(existing, patch, { updatedAt: Date.now() })
           if (previousTaskId !== existing.taskId && existingEntry) pushTaskIdCandidate(existingEntry)
+          mutated = true
         }
       }
 
@@ -431,10 +582,15 @@ export class IssueStore {
       const execution = executionRecordFromTask(task)
       const run: Run = { ...execution, issueId: issue.id }
       const currentRun = runsById.get(run.id)
-      if (currentRun) Object.assign(currentRun, run)
-      else {
+      if (currentRun) {
+        if (!sameRun(currentRun, run)) {
+          Object.assign(currentRun, run)
+          mutated = true
+        }
+      } else {
         data.runs.push(run)
         runsById.set(run.id, run)
+        mutated = true
       }
 
       if (task.status !== 'done' && task.status !== 'failed') continue
@@ -455,13 +611,17 @@ export class IssueStore {
       const legacyReports = legacyKey ? legacyReportsByMatch.get(legacyKey) ?? [] : []
       const legacyReport = legacyReports.length === 1 ? legacyReports[0] : undefined
       if (report) {
-        if (reportContent !== report.content) report.content = reportContent ?? ''
+        if (reportContent !== report.content) {
+          report.content = reportContent ?? ''
+          mutated = true
+        }
       } else if (legacyReport) {
         // A legacy report can only be claimed by this one execution. Once it
         // has a runId, an identical later run receives its own report.
         legacyReport.runId = run.id
         legacyReportsByMatch.delete(legacyKey!)
         reportsByRun.set(runReportKey, legacyReport)
+        mutated = true
       } else if ((task.status === 'done' || task.status === 'failed') && reportContent) {
         const comment: Comment = {
           id: this.id('com'),
@@ -474,6 +634,7 @@ export class IssueStore {
         }
         data.comments.push(comment)
         reportsByRun.set(runReportKey, comment)
+        mutated = true
       }
     }
 
@@ -487,8 +648,10 @@ export class IssueStore {
       if (child && parentIssue && child.parentIssueId !== parentIssue.id) {
         child.parentIssueId = parentIssue.id
         child.updatedAt = Date.now()
+        mutated = true
       }
     }
+    return mutated
   }
 
   /** Apply one task change without rebuilding unrelated Issues. */
@@ -532,26 +695,21 @@ export class IssueStore {
   }
 
   get(id: string) {
-    this.data = this.readDataLocked()
-    return this.findIssue(this.data, id)
+    const idx = this.getReadIndexes()
+    return idx.byId.get(id) ?? idx.byIdentifier.get(id)
   }
 
   runs(issueId: string) {
-    this.data = this.readDataLocked()
-    return this.data.runs.filter((run) => run.issueId === issueId).sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0))
+    return (this.getReadIndexes().runsByIssue.get(issueId) ?? []).slice()
   }
 
   /** Return the most recent projected run for a compatibility task. */
   runForTask(taskId: string) {
-    this.data = this.readDataLocked()
-    return this.data.runs
-      .filter((run) => run.taskId === taskId)
-      .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0))[0]
+    return this.getReadIndexes().runsByTask.get(taskId)
   }
 
   comments(issueId: string) {
-    this.data = this.readDataLocked()
-    return this.data.comments.filter((comment) => comment.issueId === issueId).sort((a, b) => a.createdAt - b.createdAt)
+    return (this.getReadIndexes().commentsByIssue.get(issueId) ?? []).slice()
   }
 
   addComment(issueId: string, content: string, author: { type: 'agent' | 'user'; id: string } = { type: 'user', id: 'user' }, source?: { meetingId?: string; sourceTurnId?: string }): Comment | null {

@@ -30,8 +30,7 @@ await build({
   outfile, bundle: true, platform: 'node', format: 'cjs', target: 'node18', jsx: 'automatic',
   external: ['react', 'react/jsx-runtime', 'react-dom', 'react-dom/client'],
   plugins: [
-    { name: 'stub-shiki', setup(builder) { builder.onResolve({ filter: /^shiki(\/|$)/ }, () => ({ path: path.join(root, 'scripts/fixtures/shiki-stub.ts') })) } },
-    { name: 'stub-pet', setup(builder) { builder.onResolve({ filter: /pet\/Pet(Stage|SettingsPage)$/ }, () => ({ path: path.join(root, 'scripts/fixtures/pet-stub.tsx') })) } }
+    { name: 'stub-shiki', setup(builder) { builder.onResolve({ filter: /^shiki(\/|$)/ }, () => ({ path: path.join(root, 'scripts/fixtures/shiki-stub.ts') })) } }
   ], logLevel: 'silent'
 })
 const { act, createElement, createRoot, App, ui, getDraftBridge, createInteractionCenter, rootTabsOf, meetingNavigationCatalog, meetingNavigationEntries, buildMeetingBoardTree } = await import(pathToFileURL(outfile).href)

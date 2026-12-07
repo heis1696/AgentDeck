@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { memo, useMemo, useState, type ReactNode } from 'react'
 import { BrainCircuit, ChevronDown, ChevronRight, FileCode2, GitFork, MessagesSquare, PanelRight, Target, Waypoints, Zap } from 'lucide-react'
 import type { Goal, Task } from '../../../../shared/types'
 import { GOAL_STATUS_LABELS, isParkedQueued, PARKED_QUEUED_LABEL, TASK_STATUS_LABELS } from '../../labels'
@@ -16,7 +16,7 @@ export interface MissionTreeProps {
   goal: Goal | null
   diffCount?: number
   turnCount?: number
-  elapsedText?: string
+  elapsedText?: ReactNode
   tokenText?: string
   onSelectTask: (taskId: string) => void
   onFocusNode: (nodeId: string) => void
@@ -35,7 +35,7 @@ function nodeStatusDot(status: string): string {
   return 'queued'
 }
 
-export function MissionTree({
+export const MissionTree = memo(function MissionTree({
   rootTask,
   tree,
   focusedNodeId,
@@ -181,7 +181,7 @@ export function MissionTree({
     )
   }
 
-  const descendantStats = countDescendantStats(tree)
+  const descendantStats = useMemo(() => countDescendantStats(tree), [tree])
   const parkedChildrenCount = tree.children.filter((n) => n.kind === 'task' && n.subtitle.includes('等你启动')).length
   const queuedNormalCount = Math.max(0, descendantStats.queued - parkedChildrenCount)
   const workerSummaryTitle = [
@@ -384,4 +384,4 @@ export function MissionTree({
       ) : null}
     </aside>
   )
-}
+})

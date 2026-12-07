@@ -1,6 +1,6 @@
 // 分诊师引擎（动态思考强度评估）：不 import electron，纯 Node + 依赖注入，供主进程 IPC、runner RouteThinkingNode 与 smoke 共用。
 // 双通路执行：
-//   1. 快通路（优先，~0.5–1.5s）：分诊师绑定了 API 预设（presetId + model）→ 复用 pet-llm.ts 零依赖 HTTP fetch 直连；
+//   1. 快通路（优先，~0.5–1.5s）：分诊师绑定了 API 预设（presetId + model）→ 复用 llm-client.ts 零依赖 HTTP fetch 直连；
 //   2. 兜底通路（零额外配置）：未绑预设 → 回退 backend.start 单回合（权限全 deny，硬超时 15s）。
 // Fail-open 契约：超时/网络失败/非 JSON 一律降级返回 { ok: false, fallback: 'medium' }，绝不抛异常阻断任务执行。
 import fs from 'node:fs'
@@ -26,7 +26,7 @@ import {
   type TriagePromptContext
 } from './prompts/triage'
 import { parseFrontmatter, skillsDir } from './skills'
-import { chatCompletion as defaultChatCompletion } from './pet/pet-llm'
+import { chatCompletion as defaultChatCompletion } from './llm-client'
 import type { ApiPreset } from './presets'
 import type { AgentBackend, BackendSession, BackendTurnResult } from './backends/types'
 
@@ -58,7 +58,7 @@ export interface TriageDeps {
   sharedDir: string
   /** CLI 回退通路的工作目录（默认 os.homedir()，避免误入用户项目目录） */
   homedir?: string
-  /** 测试桩注入（生产默认 pet-llm.ts 的 chatCompletion） */
+  /** 测试桩注入（生产默认 llm-client.ts 的 chatCompletion） */
   chatCompletion?: typeof defaultChatCompletion
   /** 统一分诊超时上限（来自 settings.triageTimeoutMs，默认 5 分钟） */
   timeoutMs?: number

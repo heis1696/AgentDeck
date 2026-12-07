@@ -203,7 +203,7 @@ html:root :is(input, textarea, select):disabled {
 html:root ::placeholder { color: var(--text-faint); opacity: 1; }
 
 /* 浮层遮罩：深浅两套（浅色不再用 72% 纯黑压死白面）*/
-.overlay { background: var(--scrim); backdrop-filter: blur(var(--scrim-blur)); }
+.overlay { background: var(--scrim); }
 
 /* ---- 7. 主 CTA（新建任务）：微渐变质感品牌按钮 ---- */
 .new-task-btn,

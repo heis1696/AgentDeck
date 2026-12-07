@@ -10,7 +10,15 @@ export function dismissSplash(): void {
   const el = document.getElementById(SPLASH_ID)
   if (!el || el.dataset[DISMISSED_FLAG]) return
   el.dataset[DISMISSED_FLAG] = '1'
+  const video = el.querySelector('video')
+  if (video) video.pause()
   el.classList.add(DISMISSED_CLASS)
-  // 过渡 600ms（index.html 内联样式），留一拍再摘除节点
-  window.setTimeout(() => el.remove(), 700)
+  // 过渡 600ms（index.html 内联样式），留一拍再摘除节点并释放视频解码器
+  window.setTimeout(() => {
+    if (video) {
+      video.removeAttribute('src')
+      video.load()
+    }
+    el.remove()
+  }, 700)
 }

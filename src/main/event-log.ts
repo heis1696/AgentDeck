@@ -137,6 +137,8 @@ export class EventLog {
    * fragment without its newline). Re-checked before any append, because
    * writing after it would concatenate onto the fragment. */
   private pendingTail = false
+  private endsWithNewline = false
+  private keysMonotonic = true
   private sequenceDivergence?: ReplayDivergence
 
   constructor(private readonly file: string) {}
@@ -167,6 +169,8 @@ export class EventLog {
     this.eventsByIdentity.clear()
     this.maxSeq = 0
     this.pendingTail = false
+    this.endsWithNewline = false
+    this.keysMonotonic = true
     this.sequenceDivergence = undefined
     this.indexedFileIdentity = undefined
     let bytes: Buffer
@@ -192,9 +196,12 @@ export class EventLog {
         this.indexEvent(migrateTaskEvent(JSON.parse(bytes.subarray(this.indexedSize).toString('utf8'))))
         this.indexedSize = bytes.length
         this.pendingTail = false
+        this.endsWithNewline = bytes.length > 0 && bytes[bytes.length - 1] === 0x0a
       } catch (error) {
         if (error instanceof UnsupportedTaskEventVersionError) throw error
       }
+    } else {
+      this.endsWithNewline = bytes.length > 0 && bytes[bytes.length - 1] === 0x0a
     }
     this.indexed = true
   }
@@ -239,6 +246,9 @@ export class EventLog {
       return
     }
     this.indexedSize = start + this.consumeLines(bytes, 0)
+    if (bytes.length > 0) {
+      this.endsWithNewline = !this.pendingTail && bytes[bytes.length - 1] === 0x0a
+    }
   }
 
   private indexLine(line: Buffer) {
@@ -265,6 +275,7 @@ export class EventLog {
         const seq = this.maxSeq + 1
         event = { ...event, seq, durable: { ...(typeof event.durable === 'object' ? event.durable : { aggregate: 'task' as const, version: TASK_EVENT_SCHEMA_VERSION }), seq } }
       }
+      if (event.seq < this.maxSeq) this.keysMonotonic = false
       this.events.set(event.seq, event)
       if (event.seq > this.maxSeq) this.maxSeq = event.seq
     }
@@ -304,12 +315,14 @@ export class EventLog {
     try {
       this.indexEvent(migrateTaskEvent(JSON.parse(bytes.toString('utf8'))))
       this.indexedSize = size
+      this.endsWithNewline = bytes.length > 0 && bytes[bytes.length - 1] === 0x0a
     } catch (error) {
       if (error instanceof UnsupportedTaskEventVersionError) throw error
       try {
         const fd = fs.openSync(this.file, 'r+')
         try { fs.ftruncateSync(fd, this.indexedSize) } finally { fs.closeSync(fd) }
       } catch {}
+      this.endsWithNewline = false
     }
     this.pendingTail = false
   }
@@ -318,14 +331,16 @@ export class EventLog {
     if (lines.length === 0) return
     fs.mkdirSync(path.dirname(this.file), { recursive: true })
     let payload = lines.join('')
-    const size = this.fileSize()
-    if (size > 0) {
-      // The file may legitimately end without a newline (a consumed legacy
-      // tail); separate the new line instead of concatenating onto it.
-      const last = Buffer.alloc(1)
-      const probe = fs.openSync(this.file, 'r')
-      try { fs.readSync(probe, last, 0, 1, size - 1) } finally { fs.closeSync(probe) }
-      if (last[0] !== 0x0a) payload = '\n' + payload
+    if (this.indexedSize > 0 && !this.endsWithNewline) {
+      const size = this.fileSize()
+      if (size > 0) {
+        // The file may legitimately end without a newline (a consumed legacy
+        // tail); separate the new line instead of concatenating onto it.
+        const last = Buffer.alloc(1)
+        const probe = fs.openSync(this.file, 'r')
+        try { fs.readSync(probe, last, 0, 1, size - 1) } finally { fs.closeSync(probe) }
+        if (last[0] !== 0x0a) payload = '\n' + payload
+      }
     }
     const fd = fs.openSync(this.file, 'a')
     try {
@@ -339,6 +354,10 @@ export class EventLog {
       // append() is the durable boundary; a successful return means bytes are
       // handed to the filesystem, not merely retained in a process buffer.
       fs.fsyncSync(fd)
+      const stat = fs.fstatSync(fd, { bigint: true })
+      this.indexedFileIdentity = `${stat.dev}:${stat.ino}`
+      this.indexedSize = Number(stat.size)
+      this.endsWithNewline = true
     } finally {
       fs.closeSync(fd)
     }
@@ -390,10 +409,10 @@ export class EventLog {
       this.writeLines([JSON.stringify(fullInput) + '\n'])
     } catch {
       this.indexed = false
+      this.endsWithNewline = false
       return null
     }
     this.indexEvent(fullInput)
-    this.indexedSize = this.fileSize()
     return fullInput
   }
 
@@ -450,10 +469,10 @@ export class EventLog {
       this.writeLines(lines)
     } catch {
       this.indexed = false
+      this.endsWithNewline = false
       return []
     }
     for (const event of durable) this.indexEvent(event)
-    this.indexedSize = this.fileSize()
     return result
   }
 
@@ -504,6 +523,14 @@ export class EventLog {
     const out: TaskEvent[] = []
     this.ensureFresh()
     if (!Number.isFinite(limit) || limit <= 0) return out
+    if (this.keysMonotonic) {
+      for (const event of this.events.values()) {
+        if (event.seq <= afterSeq) continue
+        out.push(event)
+        if (out.length >= limit) break
+      }
+      return out
+    }
     const seqs = [...this.events.keys()].sort((a, b) => a - b)
     for (const seq of seqs) {
       if (seq <= afterSeq) continue

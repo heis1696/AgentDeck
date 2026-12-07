@@ -361,9 +361,9 @@ try {
     })
     assert.equal(harness.calls.issueList, 2)
     assert.ok(!container.querySelector('.board-loading-state'))
-    const settledHeading = container.querySelector('.board-toolbar-heading').textContent
+    const settledHeading = container.querySelector('.board-toolbar-count').textContent
     await harness.act(async () => { await sleep(80) })
-    assert.equal(container.querySelector('.board-toolbar-heading').textContent, settledHeading)
+    assert.equal(container.querySelector('.board-toolbar-count').textContent, settledHeading)
     await unmountProbe()
   }
 

@@ -6,8 +6,9 @@ import { buildAnalytics } from '../analytics'
 import { parseAnalyticsRange, parseContent, parseNotification, parseSettingsPatch } from '../ipc-validation'
 import { probeRuntimes } from '../runtime'
 import { zcodeDefaultPaths } from '../backends/zcode-config'
-import { drainWorktreePool, inspectWorktrees, listWorktreeMetadata, pruneWorktrees, sameWorktreePath, shouldKeepTaskWorktree, uniquePathsByKey, worktreePathKey } from '../git'
+import { drainWorktreePool, inspectWorktrees, listWorktreeMetadata, pruneWorktrees, shouldKeepTaskWorktree, uniquePathsByKey, worktreePathKey } from '../git'
 import type { WorktreeInspectKind, WorktreeInspectReport, WorktreePruneOptions } from '../../shared/contracts'
+import type { RuntimeSnapshot, Task } from '../../shared/types'
 import type { IpcContext } from './context'
 
 function collectWorktreeRepoDirs(ctx: IpcContext): string[] {
@@ -106,7 +107,8 @@ export function registerSystemIpc(ctx: IpcContext) {
           drainedFailed.push({ name: path.basename(p), reason: 'failed to evict pooled worktree' })
         }
       }
-      const report = await pruneWorktrees(repoDir, (owner, worktree) => shouldKeepTaskWorktree(ctx.store.list(), repoDir, owner, worktree, keepOptions), {
+      const allTasks = ctx.store.list()
+      const report = await pruneWorktrees(repoDir, (owner, worktree) => shouldKeepTaskWorktree(allTasks, repoDir, owner, worktree, keepOptions), {
         maxAgeMs,
         beforeReclaim: (workdir) => ctx.runner.releaseWorktreeSessions(workdir),
         claimWorktree: (owner, merge) => makeWorktreeLease(ctx, repoDir, owner, merge)
@@ -119,10 +121,14 @@ export function registerSystemIpc(ctx: IpcContext) {
       })
       // 清扫失败不再静默：owner 任务在册 → 时间线事件（目录名+原因），连续多轮失败可见
       for (const failure of report.failed) ctx.store.noteWorktreeCleanupFailure(repoDir, failure)
+      const taskByWtKey = new Map<string, Task>()
+      for (const item of allTasks) {
+        if (item.worktree) taskByWtKey.set(worktreePathKey(item.worktree.path), item)
+      }
       for (const metadata of listWorktreeMetadata(repoDir)) {
         // 任务-元数据配对按别名折叠判定（与 git.ts 路径键同源）：任务登记与 sidecar
         // 落盘写法不同（大小写/盘符别名）时，字面量 === 配不上对，清扫状态同步漏更新
-        const task = ctx.store.list().find((item) => !!item.worktree && sameWorktreePath(item.worktree.path, metadata.path))
+        const task = taskByWtKey.get(worktreePathKey(metadata.path))
         if (task && task.worktree && (metadata.ownerTaskId === task.id || metadata.cleanupStatus !== 'pooled') && task.worktree.cleanupStatus !== metadata.cleanupStatus) {
           ctx.store.update(task.id, { worktree: metadata })
         }
@@ -135,7 +141,27 @@ export function registerSystemIpc(ctx: IpcContext) {
       failed: results.flatMap((item) => item.failed)
     }
   })
-  ipcMain.handle('runtime:snapshot', async () => probeRuntimes(ctx.backends.values(), ctx.store.list()))
+  let runtimeSnapshotCache: { snapshots: RuntimeSnapshot[]; at: number } | null = null
+  let runtimeSnapshotInFlight: Promise<RuntimeSnapshot[]> | null = null
+  const RUNTIME_SNAPSHOT_TTL_MS = 15_000
+  ipcMain.handle('runtime:snapshot', async () => {
+    const tasks = ctx.store.list()
+    const now = Date.now()
+    if (runtimeSnapshotCache && now - runtimeSnapshotCache.at < RUNTIME_SNAPSHOT_TTL_MS) {
+      const active = new Map<string, number>()
+      for (const task of tasks) if (task.status === 'running') active.set(task.backend, (active.get(task.backend) ?? 0) + 1)
+      return runtimeSnapshotCache.snapshots.map((snap) => ({ ...snap, activeTaskCount: active.get(snap.backend) ?? 0 }))
+    }
+    if (!runtimeSnapshotInFlight) {
+      runtimeSnapshotInFlight = probeRuntimes(ctx.backends.values(), tasks)
+        .then((snapshots) => {
+          runtimeSnapshotCache = { snapshots, at: Date.now() }
+          return snapshots
+        })
+        .finally(() => { runtimeSnapshotInFlight = null })
+    }
+    return runtimeSnapshotInFlight
+  })
   const reconcileUsage = createBillingReconciler(ctx.store)
   ipcMain.handle('analytics:summary', async (_e, input: unknown) => {
     const range = parseAnalyticsRange(input)

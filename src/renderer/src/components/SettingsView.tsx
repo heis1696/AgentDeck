@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import type { AppSettings } from '../../../shared/types'
-import { bridge, usePetState, useSettings, worktreesInspect, worktreesPrune, type WorktreeInspectReport } from '../api'
-import { FolderCog, FolderOpen, LoaderCircle, PlugZap, RefreshCw, Save, Settings, Settings2 } from 'lucide-react'
+import { bridge, useSettings, worktreesInspect, worktreesPrune, type WorktreeInspectReport } from '../api'
+import { FolderCog, FolderOpen, LoaderCircle, PlugZap, RefreshCw, Save, Settings } from 'lucide-react'
 import { Menu, type MenuItem } from '../ui/Menu'
 import { PageHeader } from '../ui/PageHeader'
 import { EmptyState } from '../ui/EmptyState'
@@ -202,8 +202,6 @@ function GeneralSection() {
           <span>任务完成/失败时弹系统通知</span>
         </label>
       </section>
-
-      <PetCard />
     </div>
   )
 }
@@ -672,27 +670,5 @@ function StorageSection() {
         </p>
       </section>
     </div>
-  )
-}
-
-/** 小助理：开关 + 打开独立设置窗（全量设置已迁到 #/pet-settings 独立窗，见 pet/PetSettingsPage） */
-function PetCard() {
-  const { state } = usePetState()
-  if (!state) return null
-  const setEnabled = (on: boolean) => {
-    bridge.pet.setEnabled(on).catch((cause) => ui.toast.error(`小助理开关保存失败：${describe(cause)}`))
-  }
-  return (
-    <section className="settings-card">
-      <h3>小助理</h3>
-      <label className="field row-field toggle-field">
-        <input type="checkbox" checked={state.enabled} onChange={(e) => setEnabled(e.target.checked)} />
-        <span>启用小助理（透明置顶小窗，可拖拽、可聊天）</span>
-      </label>
-      <div className="row">
-        <button className="btn" type="button" onClick={() => { bridge.pet.openSettingsWindow().catch((cause) => ui.toast.error(`打开小助理设置失败：${describe(cause)}`)) }}><Settings2 size={14} /> 打开小助理设置…</button>
-        <span className="hint">素材包、人设、模型与生成素材包都在小助理设置窗里</span>
-      </div>
-    </section>
   )
 }

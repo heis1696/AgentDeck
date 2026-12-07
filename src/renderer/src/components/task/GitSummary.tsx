@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { memo, useMemo } from 'react'
 import { Copy, FolderTree } from 'lucide-react'
 import { DiffView, parseDiff } from '../DiffView'
 import { ui } from '../../ui/interaction-center'
@@ -15,7 +15,7 @@ function snapshotState(task: Task, snapshot: ReturnType<typeof currentGitSnapsho
 }
 
 /** Git view keeps access available and distinguishes absent snapshots from a recorded clean result. */
-export function GitSummary({ task, onBrowseFiles }: { task: Task; onBrowseFiles?: () => void }) {
+export const GitSummary = memo(function GitSummary({ task, onBrowseFiles }: { task: Task; onBrowseFiles?: () => void }) {
   const snapshot = currentGitSnapshot(task)
   const changes = currentGitChanges(task)
   const historicalDiff = changes || task.gitSnapshot ? '' : (task.gitDiff ?? '')
@@ -26,10 +26,18 @@ export function GitSummary({ task, onBrowseFiles }: { task: Task; onBrowseFiles?
   const displayStat = changes?.stat ?? historicalStat
   const historical = !changes && hasHistorical
   const files = useMemo(() => displayDiff ? parseDiff(displayDiff) : [], [displayDiff])
-  const adds = files.reduce((sum, file) => sum + file.adds, 0)
-  const dels = files.reduce((sum, file) => sum + file.dels, 0)
-  const binaries = files.filter((file) => file.binary).length
-  const statFiles = displayStat.split('\n').filter((line) => line.includes('|')).length
+  const { adds, dels, binaries } = useMemo(() => {
+    let totalAdds = 0
+    let totalDels = 0
+    let totalBinaries = 0
+    for (const file of files) {
+      totalAdds += file.adds
+      totalDels += file.dels
+      if (file.binary) totalBinaries++
+    }
+    return { adds: totalAdds, dels: totalDels, binaries: totalBinaries }
+  }, [files])
+  const statFiles = useMemo(() => displayStat.split('\n').filter((line) => line.includes('|')).length, [displayStat])
   const fileCount = files.length || statFiles
   const copyDiff = async () => {
     if (!changes?.diff.trim()) return
@@ -81,8 +89,8 @@ export function GitSummary({ task, onBrowseFiles }: { task: Task; onBrowseFiles?
         {historical && !task.gitSnapshot && <div className="mini dim" role="status">历史记录未保存所属执行，无法确认是否来自本轮。</div>}
         {snapshot?.truncated && <div className="git-snapshot-state" role="status">快照超过保存上限，当前仅显示部分内容。</div>}
         {hasSummary && displayStat.trim() && <details className="git-stat-wrap" open><summary>git stat</summary><pre className="git-stat">{displayStat}</pre></details>}
-        {hasSummary && (displayDiff.trim() ? <DiffView diff={displayDiff} /> : <div className="list-empty">已记录 Git 变更，但没有可展开的 diff</div>)}
+        {hasSummary && (displayDiff.trim() ? <DiffView diff={displayDiff} parsedFiles={files} /> : <div className="list-empty">已记录 Git 变更，但没有可展开的 diff</div>)}
       </div>
     </div>
   )
-}
+})

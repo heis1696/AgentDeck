@@ -165,7 +165,6 @@
   --code-bar-bg: transparent;
   --code-inline-bg: rgba(255, 255, 255, 0.07);
   --avatar-ink: #ffffff;
-  --pet-drop-shadow: drop-shadow(0 4px 6px rgba(0, 0, 0, 0.36));
   --backend-hue-1: #7894ff;
   --backend-hue-2: #2dd4bf;
   --backend-hue-3: #f59e0b;
@@ -455,7 +454,6 @@ html.light {
   --code-bar-bg: transparent;
   --code-inline-bg: rgba(15, 23, 42, 0.06);
   --avatar-ink: #ffffff;
-  --pet-drop-shadow: drop-shadow(0 4px 6px rgba(24, 36, 78, 0.16));
   --backend-hue-1: #4355e8;
   --backend-hue-2: #0d9488;
   --backend-hue-3: #d97706;

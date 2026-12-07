@@ -1,18 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { bridge, useIssues, useSettings, useTasks, waitForTaskListed } from './api'
 import type { UpdateStateSnapshot } from '../../shared/contracts'
 import { TASK_STATUS_LABELS, isParkedQueued, PARKED_QUEUED_LABEL } from './labels'
 import { TaskDetail } from './components/TaskDetail'
-import { SettingsView } from './components/SettingsView'
-import { UsageView } from './components/UsageView'
 import { WorkspaceView } from './components/WorkspaceView'
 import { TabBar } from './components/TabBar'
 import { BoardView } from './components/BoardView'
-import { AutomationView } from './components/AutomationView'
-import { ExtensionsView } from './components/ExtensionsView'
 import { IssuesView } from './components/IssuesView'
-import { AgentsView } from './components/AgentsView'
-import { WorkspacesView } from './components/WorkspacesView'
 import { QuickCreateModal } from './components/QuickCreateModal'
 import { ListTodo, Kanban, Gauge, Settings, Search, Plus, Command, AlarmClock, Layers, Users, FolderKanban, Sun, Moon } from 'lucide-react'
 import { ToastHost } from './ui/Toasts'
@@ -22,9 +16,8 @@ import { Palette, type PaletteCommand } from './ui/Palette'
 import { PageHeader } from './ui/PageHeader'
 import { ui, rootTabsOf, type UiView } from './ui/interaction-center'
 import { useInteractionSelector } from './hooks/useInteraction'
-import { PetStage } from './pet/PetStage'
-import { PetSettingsPage } from './pet/PetSettingsPage'
-import type { Task } from '../../shared/types'
+import { clearTaskDraft } from './hooks/taskDrafts'
+import type { Issue, Task } from '../../shared/types'
 import { extendRecentWorkspaces, pushRecentWorkspace, sharedPathKey } from '../../shared/path-key'
 import { publicTasksOf } from '../../shared/task-visibility'
 import { dismissSplash } from './splash'
@@ -32,16 +25,18 @@ import { useMeetings } from './hooks/useMeetings'
 import { MeetingDetail } from './components/meeting/MeetingDetail'
 import { isMeetingInternalTask, meetingForNavigation, meetingNavigationCatalog, meetingNavigationEntries, meetingNavigationTasks, meetingRootId } from './components/meeting/meetingViewState'
 
+const SettingsView = lazy(() => import('./components/SettingsView').then((m) => ({ default: m.SettingsView })))
+const UsageView = lazy(() => import('./components/UsageView').then((m) => ({ default: m.UsageView })))
+const AutomationView = lazy(() => import('./components/AutomationView').then((m) => ({ default: m.AutomationView })))
+const ExtensionsView = lazy(() => import('./components/ExtensionsView').then((m) => ({ default: m.ExtensionsView })))
+const AgentsView = lazy(() => import('./components/AgentsView').then((m) => ({ default: m.AgentsView })))
+const WorkspacesView = lazy(() => import('./components/WorkspacesView').then((m) => ({ default: m.WorkspacesView })))
+
 type View = UiView
 /** 最近工作区列表的上限（切换器下拉里展示） */
 const MAX_RECENT_WORKSPACES = 8
 
 export function App() {
-  // 小助理（桌宠）复用同一 renderer 入口的两个 hash 路由：#/pet 透明舞台、#/pet-settings 独立设置窗。
-  //（hash 每窗固定，早退在所有 hook 之前，不违反 hooks 规则）
-  // 兼容 #/pet（dev 拼接与新版 loadFile '/pet'）与 #pet（旧主进程 loadFile 'pet'——热更错峰期防主 UI 误入宠物窗）
-  if (/^#\/?pet$/.test(window.location.hash)) return <PetStage />
-  if (/^#\/?pet-settings$/.test(window.location.hash)) return <PetSettingsPage />
   const { tasks, refresh, ready, error: tasksError, version: tasksVersion, source: tasksSource, latestVersion: tasksLatestVersion } = useTasks()
   const { settings, update } = useSettings()
   const { issues } = useIssues()
@@ -63,7 +58,17 @@ export function App() {
       meetingId: id.slice('meeting:'.length), meetingTaskRole: 'container'
     }))]
   }, [tasks, meetings, issues, meetingsReady, unresolvedMeetingTabs])
-  const catalog = useMemo(() => meetingNavigationCatalog(navigationTasks.filter((task) => !meetings.some((meeting) => task.id === meetingRootId(meeting.id))), meetings, issues), [navigationTasks, meetings, issues])
+  const meetingRootIds = useMemo(() => new Set(meetings.map((meeting) => meetingRootId(meeting.id))), [meetings])
+  const catalog = useMemo(() => meetingNavigationCatalog(navigationTasks.filter((task) => !meetingRootIds.has(task.id)), meetings, issues), [navigationTasks, meetingRootIds, meetings, issues])
+  const issueLookup = useMemo(() => {
+    const byTask = new Map<string, Issue>()
+    const byId = new Map<string, Issue>()
+    for (const item of issues) {
+      byId.set(item.id, item)
+      if (item.taskId) byTask.set(item.taskId, item)
+    }
+    return { byTask, byId }
+  }, [issues])
   const paletteOpen = useInteractionSelector((state) => state.paletteOpen)
   const quickCreateOpen = useInteractionSelector((state) => state.quickCreateOpen)
   const settingsSection = useInteractionSelector((state) => state.settingsSection)
@@ -191,7 +196,7 @@ export function App() {
       return next
     })
   }, [tasks])
-  useEffect(() => bridge.tasks.onDeleted((id) => ui.closeTab(id)), [])
+  useEffect(() => bridge.tasks.onDeleted((id) => { clearTaskDraft(id); ui.closeTab(id) }), [])
   useEffect(() => bridge.tasks.onFocusTask((id) => ui.openTask(id)), [])
   const postUpdateToastKey = useRef<string | null>(null)
   useEffect(() => {
@@ -243,35 +248,38 @@ export function App() {
   }
   const openSettings = (section?: string) => { ui.openSettings(section) }
 
-  const commands: PaletteCommand[] = useMemo(() => [
-    ...[['Issue', navIssues], ['看板', () => nav('board')], ['工作区', () => ui.openWorkspaces()], ['Agent 管理', () => nav('agents')], ['自动化', () => nav('automation')], ['扩展', () => nav('skills')], ['用量', () => nav('usage')], ['设置', () => openSettings('general')], ['设置 · 运行时', () => openSettings('runtime')]].map(([label, run]) => ({ id: String(label), group: '跳转', label: String(label), run: run as () => void })),
-    { id: 'new', group: '操作', label: '新建任务', hint: 'Ctrl+N', run: goWorkspace },
-    { id: 'theme', group: '操作', label: '切换深浅主题', run: () => void update({ theme: (settings?.theme ?? 'light') === 'dark' ? 'light' : 'dark' }) },
-    ...publicTasksOf(navigationEntries).map((task) => {
-      const parked = isParkedQueued(task)
-      const issue = issues.find((item) => item.taskId === task.id || item.id === task.issueId)
-      return {
-        id: task.id,
-        group: '任务',
-        label: task.title,
-        hint: parked ? `${PARKED_QUEUED_LABEL} · 打开详情` : TASK_STATUS_LABELS[task.status],
-        keywords: [
-          task.id,
-          task.issueId,
-          issue?.id,
-          issue?.identifier,
-          task.prompt,
-          task.backend,
-          task.workdir,
-          task.status,
-          TASK_STATUS_LABELS[task.status],
-          issue?.status,
-          ...(issue?.labels ?? [])
-        ].filter(Boolean).join(' '),
-        run: () => openTask(task.id)
-      }
-    })
-  ], [issues, navigationEntries, settings?.theme])
+  const commands: PaletteCommand[] = useMemo(() => {
+    if (!paletteOpen) return []
+    return [
+      ...[['Issue', navIssues], ['看板', () => nav('board')], ['工作区', () => ui.openWorkspaces()], ['Agent 管理', () => nav('agents')], ['自动化', () => nav('automation')], ['扩展', () => nav('skills')], ['用量', () => nav('usage')], ['设置', () => openSettings('general')], ['设置 · 运行时', () => openSettings('runtime')]].map(([label, run]) => ({ id: String(label), group: '跳转', label: String(label), run: run as () => void })),
+      { id: 'new', group: '操作', label: '新建任务', hint: 'Ctrl+N', run: goWorkspace },
+      { id: 'theme', group: '操作', label: '切换深浅主题', run: () => void update({ theme: (settings?.theme ?? 'light') === 'dark' ? 'light' : 'dark' }) },
+      ...publicTasksOf(navigationEntries).map((task) => {
+        const parked = isParkedQueued(task)
+        const issue = issueLookup.byTask.get(task.id) ?? (task.issueId ? issueLookup.byId.get(task.issueId) : undefined)
+        return {
+          id: task.id,
+          group: '任务',
+          label: task.title,
+          hint: parked ? `${PARKED_QUEUED_LABEL} · 打开详情` : TASK_STATUS_LABELS[task.status],
+          keywords: [
+            task.id,
+            task.issueId,
+            issue?.id,
+            issue?.identifier,
+            task.prompt,
+            task.backend,
+            task.workdir,
+            task.status,
+            TASK_STATUS_LABELS[task.status],
+            issue?.status,
+            ...(issue?.labels ?? [])
+          ].filter(Boolean).join(' '),
+          run: () => openTask(task.id)
+        }
+      })
+    ]
+  }, [issueLookup, navigationEntries, paletteOpen, settings?.theme])
 
   const publicList = useMemo(() => publicTasksOf(navigationEntries), [navigationEntries])
   const anyRunning = publicList.some((item) => item.status === 'running')
@@ -369,7 +377,7 @@ export function App() {
       </aside>
       <main className="main">
         {meetingsError && <div className="data-state-banner" role="status"><span>会议目录读取失败，普通任务仍可使用：{meetingsError}</span><button type="button" className="btn" data-meetings-retry onClick={() => void refreshMeetings()}>重试会议目录</button></div>}
-        {view === 'workspaces' ? <WorkspacesView dir={workspaceDir} recent={recentWorkspaces} tab={workspacesTab} onTab={(tab) => ui.openWorkspaces(tab)} onChoose={chooseWorkspace} onPick={pickWorkspace} onRemoveRecent={removeRecentWorkspace} onChanged={() => setContextTick((t) => t + 1)} /> : view === 'agents' ? <AgentsView /> : view === 'automation' ? <AutomationView /> : view === 'skills' ? <ExtensionsView /> : view === 'settings' ? <SettingsView section={settingsSection} onSection={(section) => ui.openSettings(section)} /> : view === 'usage' ? <UsageView /> : view === 'board' ? <div className="tasks-column"><PageHeader title="看板" icon={<Kanban size={16} />} actions={<button className="command-trigger" type="button" onClick={() => ui.palette.open()} title="搜索任务（Ctrl+K）" aria-label="搜索任务" aria-keyshortcuts="Control+K Meta+K"><Search size={14} /> 搜索任务 <kbd><Command size={10} /> K</kbd></button>} /><BoardView tasks={tasks} onOpen={openInWorkbenchStage} onCreate={() => ui.quickCreate.open()} /></div> : isDetailView ? <div className="tasks-column detail-page">{detailContent}</div> : <IssuesView tasks={navigationEntries} tabs={tabs} onOpen={openTask} onClose={(id) => ui.closeTab(id)} onBrowseAll={() => ui.navigate('board')}><WorkspaceView onCreated={(task) => openCreatedTask(task.id)} workspaceDir={workspaceDir} recentWorkspaces={recentWorkspaces} contextTick={contextTick} onPickWorkspace={pickWorkspace} onChooseWorkspace={chooseWorkspace} onOpenWorkspaces={(tab) => ui.openWorkspaces(tab)} /></IssuesView>}
+        <Suspense fallback={null}>{view === 'workspaces' ? <WorkspacesView dir={workspaceDir} recent={recentWorkspaces} tab={workspacesTab} onTab={(tab) => ui.openWorkspaces(tab)} onChoose={chooseWorkspace} onPick={pickWorkspace} onRemoveRecent={removeRecentWorkspace} onChanged={() => setContextTick((t) => t + 1)} /> : view === 'agents' ? <AgentsView /> : view === 'automation' ? <AutomationView /> : view === 'skills' ? <ExtensionsView /> : view === 'settings' ? <SettingsView section={settingsSection} onSection={(section) => ui.openSettings(section)} /> : view === 'usage' ? <UsageView /> : view === 'board' ? <div className="tasks-column"><PageHeader title="看板" icon={<Kanban size={16} />} actions={<button className="command-trigger" type="button" onClick={() => ui.palette.open()} title="搜索任务（Ctrl+K）" aria-label="搜索任务" aria-keyshortcuts="Control+K Meta+K"><Search size={14} /> 搜索任务 <kbd><Command size={10} /> K</kbd></button>} /><BoardView tasks={tasks} onOpen={openInWorkbenchStage} onCreate={() => ui.quickCreate.open()} /></div> : isDetailView ? <div className="tasks-column detail-page">{detailContent}</div> : <IssuesView tasks={navigationEntries} tabs={tabs} onOpen={openTask} onClose={(id) => ui.closeTab(id)} onBrowseAll={() => ui.navigate('board')}><WorkspaceView onCreated={(task) => openCreatedTask(task.id)} workspaceDir={workspaceDir} recentWorkspaces={recentWorkspaces} contextTick={contextTick} onPickWorkspace={pickWorkspace} onChooseWorkspace={chooseWorkspace} onOpenWorkspaces={(tab) => ui.openWorkspaces(tab)} /></IssuesView>}</Suspense>
       </main>
     </div>
   </div>

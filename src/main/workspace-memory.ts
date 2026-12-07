@@ -352,9 +352,12 @@ export async function readWorkspaceMemories(
   workdir: string,
   ids: string[]
 ): Promise<{ ok: boolean; error?: string; entries: WorkspaceMemoryEntryView[]; missingIds: string[] }> {
-  const listed = await listWorkspaceMemories(sharedDir, workdir)
-  if (!listed.ok) return { ok: false, error: listed.error, entries: [], missingIds: [] }
-  const byId = new Map(listed.entries.map((e) => [e.id, e]))
+  const loc = await resolveWorkspaceMemoryLocation(sharedDir, workdir)
+  if (!loc) return { ok: false, error: '工作区目录不可用或未配置共享目录', entries: [], missingIds: [] }
+  const read = readPersistedEntries(loc.storeFile)
+  if (!read.ok) return { ok: false, error: read.error, entries: [], missingIds: [] }
+  const byId = new Map(read.entries.map((e) => [e.id, e]))
+  const freshnessWorkdir = path.resolve(workdir)
   const entries: WorkspaceMemoryEntryView[] = []
   const missingIds: string[] = []
   const seen = new Set<string>()
@@ -367,8 +370,11 @@ export async function readWorkspaceMemories(
     if (seen.has(id)) continue
     seen.add(id)
     const hit = byId.get(id)
-    if (hit) entries.push(hit)
-    else missingIds.push(id)
+    if (hit) {
+      entries.push({ ...hit, freshness: await evaluateEntryFreshness(freshnessWorkdir, hit) })
+    } else {
+      missingIds.push(id)
+    }
   }
   return { ok: true, entries, missingIds }
 }

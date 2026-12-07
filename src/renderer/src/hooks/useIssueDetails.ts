@@ -28,9 +28,9 @@ export function useIssueDetails(issueId: string, refreshKey: string) {
     ++requestRef.current
   }
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (silent = false) => {
     const request = ++requestRef.current
-    setLoading(true)
+    if (!silent) setLoading(true)
     try {
       const [nextIssue, nextComments, nextRuns] = await Promise.all([bridge.issues.get(issueId), bridge.issues.comments(issueId), bridge.issues.runs(issueId)])
       if (!mountedRef.current || request !== requestRef.current) return nextIssue
@@ -49,16 +49,23 @@ export function useIssueDetails(issueId: string, refreshKey: string) {
 
   useEffect(() => {
     mountedRef.current = true
-    void refresh()
+    void refresh(false)
     const off = bridge.issues.onUpdated((payload) => {
-      if (payload.issueId === issueId) void refresh()
+      if (payload.issueId === issueId) void refresh(true)
     })
     return () => {
       mountedRef.current = false
       ++requestRef.current
       off()
     }
-  }, [issueId, refresh, refreshKey])
+  }, [issueId, refresh])
+
+  const prevRefreshKeyRef = useRef(refreshKey)
+  useEffect(() => {
+    if (Object.is(prevRefreshKeyRef.current, refreshKey)) return
+    prevRefreshKeyRef.current = refreshKey
+    void refresh(true)
+  }, [refreshKey, refresh])
 
   const updateWorkflow = useCallback((status: IssueStatus) => {
     const request = ++requestRef.current

@@ -9,10 +9,11 @@
  * 本轮升级（密度 / 运行反馈 / 长内容阅读）：页头收成两行（标题 + 只读元信息行），
  * 执行中显示不定量进度檐与实时用时；回合数/tokens/最近事件时间一次看全。
  */
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Clock, ExternalLink, RefreshCw, Square } from 'lucide-react'
 import type { Task } from '../../../../shared/types'
-import { fmtDuration, fmtTime, fmtTokens } from '../../api'
+import { fmtTime, fmtTokens } from '../../api'
+import { ElapsedTime } from '../../ui/ElapsedTime'
 import { ui } from '../../ui/interaction-center'
 import { taskService } from '../../task-service'
 import { PARKED_QUEUED_LABEL, TASK_STATUS_LABELS, isParkedQueued } from '../../labels'
@@ -45,14 +46,14 @@ export function WorkerPane({ taskId, tasks, onOpen, readOnly = false, dockRootId
 
 function WorkerDetail({ task, onOpen, readOnly, dockRootId, execution }: { task: Task; onOpen: (id: string) => void; readOnly: boolean; dockRootId?: string; execution?: WorkerExecution }) {
   const { events: taskEvents, permission, permissionBusy, permissionError, permissionNotice, refreshPermissions, answerPermission } = useTaskEvents(task.id)
-  const executionView = readOnly ? resolveWorkerExecution(taskEvents, execution) : null
+  const executionView = useMemo(() => (readOnly ? resolveWorkerExecution(taskEvents, execution) : null), [readOnly, taskEvents, execution])
   const events = readOnly ? executionView!.events : taskEvents
   const turns = useTurnModel(events, readOnly ? '' : task.prompt)
   const logRef = useRef<HTMLDivElement>(null)
   const followRef = useRef(true)
+  const navFrameRef = useRef(0)
   const [following, setFollowing] = useState(true)
   const [activeNav, setActiveNav] = useState(0)
-  const [now, setNow] = useState(Date.now)
   // 打断（唯一运行操作）：回执对话框 + 提交 busy；失败走既有 toast 通道
   const [interrupting, setInterrupting] = useState(false)
   const [stopBusy, setStopBusy] = useState(false)
@@ -80,13 +81,12 @@ function WorkerDetail({ task, onOpen, readOnly, dockRootId, execution }: { task:
       setInterrupting(false)
     }
   }
-  useEffect(() => {
-    const status = readOnly ? executionView?.status : task.status
-    if (status !== 'running') return
-    setNow(Date.now())
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
-  }, [readOnly, executionView?.status, task.status])
+  useEffect(() => () => {
+    if (navFrameRef.current) {
+      cancelAnimationFrame(navFrameRef.current)
+      navFrameRef.current = 0
+    }
+  }, [])
   // 贴底跟随是宿主状态：只有用户在底部时才自动滚到流式末尾（审查项 2）
   const syncFollowing = () => {
     const log = logRef.current
@@ -103,12 +103,22 @@ function WorkerDetail({ task, onOpen, readOnly, dockRootId, execution }: { task:
     const log = logRef.current
     if (!log) return
     syncFollowing()
-    // 窗口化后 .turn 只含最近 N 个回合：高亮索引取 data-turn-idx（全局回合号），不数 DOM 序
-    const nodes = log.querySelectorAll<HTMLElement>('.turn')
-    let active = nodes.length ? Number(nodes[0].dataset.turnIdx ?? '0') : 0
-    const top = log.getBoundingClientRect().top
-    nodes.forEach((node) => { if (node.getBoundingClientRect().top - top <= 70) active = Number(node.dataset.turnIdx ?? '0') })
-    setActiveNav(followRef.current ? Math.max(0, turns.length - 1) : active)
+    if (navFrameRef.current) return
+    navFrameRef.current = requestAnimationFrame(() => {
+      navFrameRef.current = 0
+      const currentLog = logRef.current
+      if (!currentLog) return
+      if (followRef.current) {
+        setActiveNav(Math.max(0, turns.length - 1))
+        return
+      }
+      // 窗口化后 .turn 只含最近 N 个回合：高亮索引取 data-turn-idx（全局回合号），不数 DOM 序
+      const nodes = currentLog.querySelectorAll<HTMLElement>('.turn')
+      let active = nodes.length ? Number(nodes[0].dataset.turnIdx ?? '0') : 0
+      const top = currentLog.getBoundingClientRect().top
+      nodes.forEach((node) => { if (node.getBoundingClientRect().top - top <= 70) active = Number(node.dataset.turnIdx ?? '0') })
+      setActiveNav(active)
+    })
   }
   /** 「回到最新」：滚到末尾并把跟随状态重新打开（滚动本身尊重 prefers-reduced-motion） */
   const followLatest = () => {
@@ -134,9 +144,9 @@ function WorkerDetail({ task, onOpen, readOnly, dockRootId, execution }: { task:
   const endedAt = readOnly ? executionView?.endedAt : task.endedAt
   const lastEventAt = readOnly ? executionView?.lastEventAt ?? 0 : events.length ? events[events.length - 1].ts : 0
   const running = status === 'running'
-  const duration = readOnly
-    ? startedAt ? Math.max(0, ((status === 'running' ? now : endedAt ?? lastEventAt) ?? startedAt) - startedAt) : 0
-    : task.startedAt ? Math.max(0, (task.endedAt ?? now) - task.startedAt) : 0
+  const effectiveEndedAt = readOnly
+    ? (running ? undefined : (endedAt ?? lastEventAt ?? startedAt))
+    : task.endedAt
   const timeTitle = readOnly
     ? startedAt ? `${fmtTime(startedAt)} → ${endedAt ? fmtTime(endedAt) : status === 'running' ? '进行中' : lastEventAt ? fmtTime(lastEventAt) : '—'}` : '未开始'
     : task.startedAt ? `${fmtTime(task.startedAt)} → ${task.endedAt ? fmtTime(task.endedAt) : running ? '进行中' : '—'}` : '未开始'
@@ -157,7 +167,7 @@ function WorkerDetail({ task, onOpen, readOnly, dockRootId, execution }: { task:
         <span className={`status-chip status-${status ?? 'unknown'}`}><span className={`dot dot-${status ?? 'unknown'}`} aria-hidden="true" />{state}</span>
         {readOnly && executionView?.locatable && <span className="worker-pane-item" title={execution!.turnId ? `Run ${execution!.runId} · Turn ${execution!.turnId}` : `Run ${execution!.runId}`}>{execution!.turnId ? `Run ${execution!.runId} · Turn ${execution!.turnId}` : `Run ${execution!.runId}`}</span>}
         <span className="worker-pane-backend">{task.backend}</span>
-        <span className="worker-pane-item" title={timeTitle}><Clock size={11} aria-hidden="true" /> {duration ? fmtDuration(duration) : '—'}</span>
+        <span className="worker-pane-item" title={timeTitle}><Clock size={11} aria-hidden="true" /> <ElapsedTime startedAt={startedAt} endedAt={effectiveEndedAt} running={running} /></span>
         <span className="worker-pane-item">{turns.length} 回合</span>
         {!readOnly && task.usage && (() => {
           const io = (task.usage.inputTokens || 0) + (task.usage.outputTokens || 0)

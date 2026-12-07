@@ -17,7 +17,7 @@
  *
  * WorkerPane 只读日志按所选 Task/Run/Turn 过滤，不回退成员会话的全部历史。
  */
-import { useEffect, useRef, useState, type ChangeEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
 import { FolderSearch, Play, RefreshCw } from 'lucide-react'
 import type { Meeting, MeetingMemberExecutions, MeetingTurn, MeetingTurnDetail } from '../../../../shared/meeting'
 import type { Task, TaskStatus } from '../../../../shared/types'
@@ -84,8 +84,12 @@ export function MeetingMemberPane({ meeting, tasks, turns }: MemberPaneProps) {
   const [turnState, setTurnState] = useState<{ meetingId: string; turnId: string; turn: MeetingTurnDetail | null } | null>(null)
   const [turnError, setTurnError] = useState<string | null>(null)
   const [fetchedTask, setFetchedTask] = useState<{ meetingId: string; taskId: string; task: Task | null } | null>(null)
-  const executionRevision = tasks.filter((task) => task.meetingId === meetingId && task.meetingTaskRole !== 'container')
-    .map((task) => `${task.id}:${task.runId ?? ''}:${task.status}`).sort().join('|')
+  const [controlBusy, setControlBusy] = useState(false)
+  const executionRevision = useMemo(
+    () => tasks.filter((task) => task.meetingId === meetingId && task.meetingTaskRole !== 'container')
+      .map((task) => `${task.id}:${task.runId ?? ''}:${task.status}`).sort().join('|'),
+    [tasks, meetingId]
+  )
 
   useEffect(() => {
     const token = ++execRequestRef.current
@@ -145,7 +149,26 @@ export function MeetingMemberPane({ meeting, tasks, turns }: MemberPaneProps) {
   const taskMissing = !!associatedTaskId && (!!directoryTask || fetchedTaskResolved) && !resolvedTask
 
   const memberName = meetingMemberDisplayName(turns, agentId)
-  const speakerSnapshot = [...turns].reverse().find((turn) => turn.agentId === agentId && turn.speaker)?.speaker
+  const speakerSnapshot = useMemo(() => {
+    for (let i = turns.length - 1; i >= 0; i--) {
+      const turn = turns[i]
+      if (turn.agentId === agentId && turn.speaker) return turn.speaker
+    }
+    return undefined
+  }, [turns, agentId])
+  const workerTasks = useMemo(() => (resolvedTask ? [resolvedTask] : []), [resolvedTask])
+  const workerExecution = useMemo(() => {
+    if (!selectedTurn?.runId || !selectedTurn?.executionTurnId) return undefined
+    return {
+      runId: selectedTurn.runId,
+      turnId: selectedTurn.executionTurnId,
+      contextLabel: meetingTurnContextLabel(selectedTurn),
+      status: ({ pending: 'queued', speaking: 'running', done: 'done', failed: 'failed', cancelled: 'cancelled', skipped: 'cancelled' } as Record<string, TaskStatus>)[selectedTurn.status],
+      startedAt: selectedTurn.startedAt,
+      endedAt: selectedTurn.endedAt,
+      error: selectedTurn.error
+    }
+  }, [selectedTurn])
   const roleText = [speakerSnapshot?.platform, MEETING_ROLE_LABEL[participant?.role ?? ''] ?? participant?.role].filter(Boolean).join(' · ')
   const memberSessionTaskId = participant?.sessionTaskId ?? participant?.officeTaskId ?? executionsData?.sessionTaskId ?? null
   const investigations = executionsData?.investigations ?? []
@@ -173,7 +196,6 @@ export function MeetingMemberPane({ meeting, tasks, turns }: MemberPaneProps) {
 
   // 成员执行不可独立重跑（由会议驱动）：失败/暂停的会议在分栏里就地给会议级控制，
   // 否则用户盯着挂掉的成员执行找不到任何重试入口（zcode 输出超限实战）
-  const [controlBusy, setControlBusy] = useState(false)
   const runMeetingControl = async (action: () => Promise<{ ok: boolean; error?: string }>, failure: string) => {
     setControlBusy(true)
     try {
@@ -239,12 +261,7 @@ export function MeetingMemberPane({ meeting, tasks, turns }: MemberPaneProps) {
         {turnError && <>读取失败：{turnError}</>}
       </div>
       </details>
-      {executionExact && resolvedTask && selectedTurn && <WorkerPane key={`${resolvedTask.id}:${selectedTurn.runId}:${selectedTurn.executionTurnId}`} taskId={resolvedTask.id} tasks={[resolvedTask]} onOpen={() => {}} readOnly dockRootId={rootId} execution={{
-        runId: selectedTurn.runId!, turnId: selectedTurn.executionTurnId!,
-        contextLabel: meetingTurnContextLabel(selectedTurn),
-        status: ({ pending: 'queued', speaking: 'running', done: 'done', failed: 'failed', cancelled: 'cancelled', skipped: 'cancelled' } as Record<string, TaskStatus>)[selectedTurn.status],
-        startedAt: selectedTurn.startedAt, endedAt: selectedTurn.endedAt, error: selectedTurn.error
-      }} />}
+      {executionExact && resolvedTask && workerExecution && <WorkerPane key={`${resolvedTask.id}:${workerExecution.runId}:${workerExecution.turnId}`} taskId={resolvedTask.id} tasks={workerTasks} onOpen={() => {}} readOnly dockRootId={rootId} execution={workerExecution} />}
       {!selectedTurn && !turnError && <div className="mtd-pane-label">该发言尚未建立可定位的执行。</div>}
     </div>}
     <details className="mtd-pane-section" data-investigations-section>
@@ -283,6 +300,14 @@ export function MeetingInvestigationPane({ meeting, tasks, taskId, runId }: { me
   }, [taskId, directoryTask])
   const task = directoryTask ?? (fetched === undefined ? null : fetched)
   const resolved = directoryTask ? 'directory' : fetched === undefined ? 'loading' : task ? 'fetched' : 'missing'
+  const investigationTasks = useMemo(() => (task ? [task] : []), [task])
+  const investigationExecution = useMemo(() => {
+    if (!task || !runId) return undefined
+    return {
+      runId,
+      ...(task.runId === runId ? { status: task.status, startedAt: task.startedAt, endedAt: task.endedAt, error: task.error } : {})
+    }
+  }, [task, runId])
   return <div className="mtd-pane" data-investigation-pane={taskId} data-investigation-state={resolved}>
     <div className="mtd-pane-person">
       <span className="mtd-avatar" aria-hidden="true">调</span>
@@ -300,8 +325,6 @@ export function MeetingInvestigationPane({ meeting, tasks, taskId, runId }: { me
         : resolved === 'missing' ? '任务目录中找不到这条调查记录（可能已随会议清理），按缺失显示，不伪造内容。'
         : '正在读取调查记录…'}
     </div>
-    {task && runId && <WorkerPane key={`${task.id}:${runId}`} taskId={task.id} tasks={[task]} onOpen={() => {}} readOnly dockRootId={meetingRootId(meeting.id)} execution={{
-      runId, ...(task.runId === runId ? { status: task.status, startedAt: task.startedAt, endedAt: task.endedAt, error: task.error } : {})
-    }} />}
+    {task && runId && investigationExecution && <WorkerPane key={`${task.id}:${runId}`} taskId={task.id} tasks={investigationTasks} onOpen={() => {}} readOnly dockRootId={meetingRootId(meeting.id)} execution={investigationExecution} />}
   </div>
 }

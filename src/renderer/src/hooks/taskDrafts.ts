@@ -121,6 +121,15 @@ export function resetTaskDrafts(): void {
   slots.clear()
 }
 
+/** 任务删除时清理追问槽与本地历史，防止长会话后 slots Map 泄漏 */
+export function clearTaskDraft(taskId: string): void {
+  const existed = slots.delete(taskId)
+  try { localStorage.removeItem(historyKey(taskId)) } catch { /* 静默 */ }
+  if (existed) {
+    for (const listener of listeners) listener()
+  }
+}
+
 /** 读取当前任务的追问槽：槽变更时重渲染 */
 export function useTaskDraftSlot(taskId: string): TaskDraftSlot {
   const getSnapshot = useCallback(() => taskDraftSlot(taskId), [taskId])

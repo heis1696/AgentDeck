@@ -468,6 +468,17 @@ export async function branchExists(workdir: string, name: string): Promise<boole
   return (await git(workdir, ['rev-parse', '--verify', '--quiet', name], 15000, readOnlyGitEnv())).trim() !== ''
 }
 
+async function listLocalBranches(root: string): Promise<Set<string> | null> {
+  const res = await runGit(root, ['for-each-ref', '--format=%(refname:short)', 'refs/heads/'], 15000, readOnlyGitEnv())
+  if (!res.ok) return null
+  const branches = new Set<string>()
+  for (const line of res.stdout.split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (trimmed) branches.add(trimmed)
+  }
+  return branches
+}
+
 /** 解析 ref（分支名/sha）到完整 sha；不存在返回空串（续链二次集成的本轮起点基线用） */
 export async function branchHead(workdir: string, ref: string): Promise<string> {
   if (!workdir || !ref) return ''
@@ -736,19 +747,45 @@ async function repositoryRoot(repoDir: string): Promise<string | null> {
   return path.dirname(commonGitDir(repoDir, gcd))
 }
 
+type WorktreeAvailabilityResult = { available: boolean; repoDir?: string; reason?: string }
+const WORKTREE_AVAILABILITY_TTL_MS = 5_000
+const WORKTREE_AVAILABILITY_MAX_ENTRIES = 64
+const worktreeAvailabilityCache = new Map<string, { value: WorktreeAvailabilityResult; at: number }>()
+const worktreeAvailabilityInFlight = new Map<string, Promise<WorktreeAvailabilityResult>>()
+
 /** Capability probe used by callers that need an explicit non-Git downgrade. */
-export async function worktreeAvailability(workdir: string): Promise<{ available: boolean; repoDir?: string; reason?: string }> {
+export async function worktreeAvailability(workdir: string): Promise<WorktreeAvailabilityResult> {
   if (!workdir) return { available: false, reason: 'No workspace configured; using the shared process workspace' }
-  const probe = await probeGitRepository(workdir)
-  if (probe.status === 'error') {
-    return { available: false, reason: `Could not verify Git workspace isolation; refusing shared-workspace dispatch: ${probe.reason}` }
+  const key = worktreePathKey(workdir)
+  const now = Date.now()
+  const hit = worktreeAvailabilityCache.get(key)
+  if (hit && now - hit.at < WORKTREE_AVAILABILITY_TTL_MS) {
+    return hit.value
   }
-  if (probe.status === 'not-repo') return { available: false, reason: 'Workspace is not a Git worktree; using the shared workspace' }
-  const common = await runGit(workdir, ['rev-parse', '--git-common-dir'])
-  if (!common.ok || !common.stdout.trim()) {
-    return { available: false, reason: `Could not resolve Git workspace root; refusing shared-workspace dispatch: ${gitError(common)}` }
-  }
-  return { available: true, repoDir: path.dirname(commonGitDir(workdir, common.stdout.trim())) }
+  const existingFlight = worktreeAvailabilityInFlight.get(key)
+  if (existingFlight) return existingFlight
+  const promise = (async (): Promise<WorktreeAvailabilityResult> => {
+    const probe = await probeGitRepository(workdir)
+    if (probe.status === 'error') {
+      return { available: false, reason: `Could not verify Git workspace isolation; refusing shared-workspace dispatch: ${probe.reason}` }
+    }
+    if (probe.status === 'not-repo') return { available: false, reason: 'Workspace is not a Git worktree; using the shared workspace' }
+    const common = await runGit(workdir, ['rev-parse', '--git-common-dir'])
+    if (!common.ok || !common.stdout.trim()) {
+      return { available: false, reason: `Could not resolve Git workspace root; refusing shared-workspace dispatch: ${gitError(common)}` }
+    }
+    const result: WorktreeAvailabilityResult = { available: true, repoDir: path.dirname(commonGitDir(workdir, common.stdout.trim())) }
+    if (worktreeAvailabilityCache.size >= WORKTREE_AVAILABILITY_MAX_ENTRIES) {
+      const oldest = worktreeAvailabilityCache.keys().next().value
+      if (oldest !== undefined) worktreeAvailabilityCache.delete(oldest)
+    }
+    worktreeAvailabilityCache.set(key, { value: result, at: Date.now() })
+    return result
+  })().finally(() => {
+    worktreeAvailabilityInFlight.delete(key)
+  })
+  worktreeAvailabilityInFlight.set(key, promise)
+  return promise
 }
 
 function managedRoot(repoDir: string) {
@@ -1076,10 +1113,12 @@ export function gitOpTimeoutFor(fileCount: number, kind: 'status' | 'merge' | 'r
 }
 
 const worktreeFileCountCache = new Map<string, { count: number; at: number; topDirs?: Array<{ dir: string; files: number }> }>()
+const worktreeFileCountInFlight = new Map<string, Promise<{ count: number; topDirs: Array<{ dir: string; files: number }> } | null>>()
 
 /** 测试/故障排查出口：清空每仓计数缓存 */
 export function clearWorktreeFileCountCache(): void {
   worktreeFileCountCache.clear()
+  worktreeFileCountInFlight.clear()
 }
 
 function computeTopDirsFromTracked(trackedStdout: string, totalTracked: number): Array<{ dir: string; files: number }> {
@@ -1125,18 +1164,27 @@ function computeTopDirsFromTracked(trackedStdout: string, totalTracked: number):
 
 async function estimateWorktreeFileCountDetailed(workdir: string): Promise<{ count: number; topDirs: Array<{ dir: string; files: number }> } | null> {
   const root = (await repositoryRoot(workdir)) ?? workdir
-  const roEnv = readOnlyGitEnv()
-  const [tracked, untracked] = await Promise.all([
-    runGitWithLockRetry(root, ['ls-files', '-z'], 30_000, roEnv, true),
-    runGitWithLockRetry(root, ['ls-files', '--others', '--exclude-standard', '-z'], 30_000, roEnv, true)
-  ])
-  if (!tracked.ok) return null
-  const trackedCount = tracked.stdout.split('\0').filter(Boolean).length
-  const untrackedCount = untracked.ok ? untracked.stdout.split('\0').filter(Boolean).length : 0
-  return {
-    count: trackedCount + untrackedCount,
-    topDirs: computeTopDirsFromTracked(tracked.stdout, trackedCount)
-  }
+  const key = worktreePathKey(root)
+  const inflight = worktreeFileCountInFlight.get(key)
+  if (inflight) return inflight
+  const promise = (async () => {
+    const roEnv = readOnlyGitEnv()
+    const [tracked, untracked] = await Promise.all([
+      runGitWithLockRetry(root, ['ls-files', '-z'], 30_000, roEnv, true),
+      runGitWithLockRetry(root, ['ls-files', '--others', '--exclude-standard', '-z'], 30_000, roEnv, true)
+    ])
+    if (!tracked.ok) return null
+    const trackedCount = tracked.stdout.split('\0').filter(Boolean).length
+    const untrackedCount = untracked.ok ? untracked.stdout.split('\0').filter(Boolean).length : 0
+    return {
+      count: trackedCount + untrackedCount,
+      topDirs: computeTopDirsFromTracked(tracked.stdout, trackedCount)
+    }
+  })().finally(() => {
+    worktreeFileCountInFlight.delete(key)
+  })
+  worktreeFileCountInFlight.set(key, promise)
+  return promise
 }
 
 /** 建树体量估计：ls-files 计数（已跟踪 + 可回放未跟踪，即 ignore 掉的依赖目录不计）。
@@ -3033,6 +3081,8 @@ export async function pruneWorktrees(
   const gitDir = common.ok && common.stdout.trim() ? commonGitDir(root, common.stdout.trim()) : ''
   const registrations = gitDir ? listManagedWorktreeRegistrations(root, gitDir) : new Map<string, RegisteredWorktree>()
   for (const name of registrations.keys()) names.add(name)
+  const localBranches = await listLocalBranches(root)
+  const hasBranch = async (branch: string) => localBranches ? localBranches.has(branch) : await branchExists(root, branch)
   const now = options.now ?? Date.now()
   const maxAgeMs = Math.max(0, options.maxAgeMs ?? DEFAULT_WORKTREE_MAX_AGE_MS)
   const initializingCorpseMinAgeMs = Math.max(0, options.initializingCorpseMinAgeMs ?? WORKTREE_INITIALIZING_CORPSE_MIN_AGE_MS)
@@ -3148,7 +3198,7 @@ export async function pruneWorktrees(
       if (ownerlessEmpty) {
         try { fs.rmdirSync(wtPath); result.removed.push(name); continue } catch { /* rmdir 失败（竞态占用等）落回 failed 清单 */ }
       }
-      const registeredBranchExists = registration?.branch ? await branchExists(root, registration.branch) : false
+      const registeredBranchExists = registration?.branch ? await hasBranch(registration.branch) : false
       const evidence = [
         fs.existsSync(wtPath) ? `目录 ${wtPath}` : '',
         registration ? `git 注册 ${registration.registrationPath}${registration.head ? '' : ' (missing HEAD)'}` : '',
@@ -3180,7 +3230,7 @@ export async function pruneWorktrees(
       continue
     }
     if (metadata?.cleanupStatus === 'removed' && !fs.existsSync(wtPath)
-      && metadata.branch.startsWith(MANAGED_BRANCH_PREFIX) && !(await branchExists(root, metadata.branch))) {
+      && metadata.branch.startsWith(MANAGED_BRANCH_PREFIX) && !(await hasBranch(metadata.branch))) {
       if (registration) {
         result.failed.push({ name, reason: `worktree directory and branch are gone but Git registration remains: ${registration.registrationPath}`, ...(owner && owner !== name ? { ownerTaskId: owner } : {}) })
       }
@@ -3217,7 +3267,7 @@ export async function pruneWorktrees(
         continue
       }
       try {
-        if (metadata.branch.startsWith(MANAGED_BRANCH_PREFIX) && !(await branchExists(root, metadata.branch))) {
+        if (metadata.branch.startsWith(MANAGED_BRANCH_PREFIX) && !(await hasBranch(metadata.branch))) {
           // Already fully reclaimed; retain the sidecar as an audit record.
           continue
         }
@@ -3226,6 +3276,7 @@ export async function pruneWorktrees(
           // 显式回收路径可以带走它（分支还在，侧车记录也随之保留作审计凭据）。
           result.retained.push({ name, reason: 'integration branch is only deletable via explicit task deletion' })
         } else if (metadata.branch.startsWith(MANAGED_BRANCH_PREFIX) && await deleteBranchWithRetry(root, metadata.branch)) {
+          localBranches?.delete(metadata.branch)
           result.removed.push(name)
         } else {
           result.retained.push({ name, reason: 'worktree already removed; managed branch retained' })
@@ -3358,6 +3409,7 @@ export async function inspectWorktrees(
   const gitDir = common.ok && common.stdout.trim() ? commonGitDir(root, common.stdout.trim()) : ''
   const registrations = gitDir ? listManagedWorktreeRegistrations(root, gitDir) : new Map<string, RegisteredWorktree>()
   for (const name of registrations.keys()) names.add(name)
+  const localBranches = await listLocalBranches(root)
 
   const now = options.now ?? Date.now()
   const maxAgeMs = Math.max(0, options.maxAgeMs ?? DEFAULT_WORKTREE_MAX_AGE_MS)
@@ -3404,7 +3456,7 @@ export async function inspectWorktrees(
       const hasLiveBranch = metadata.branch
         && !isIntegrationBranch(metadata.branch)
         && metadata.branch.startsWith(MANAGED_BRANCH_PREFIX)
-        && await branchExists(root, metadata.branch)
+        && (localBranches ? localBranches.has(metadata.branch) : await branchExists(root, metadata.branch))
       if (!hasLiveBranch) continue
     }
 

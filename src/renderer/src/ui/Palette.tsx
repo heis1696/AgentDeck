@@ -51,6 +51,7 @@ export function Palette({ open, onClose, commands, placeholder }: PaletteProps) 
   const layerRef = useInteractionLayer<HTMLDivElement>({ open, onClose, kind: 'modal', name: 'palette', trap: true, initialFocusRef: inputRef })
 
   const results = useMemo(() => {
+    if (!open) return []
     const scored = commands
       .map((c) => {
         const scores = [fuzzyScore(query, c.label), c.keywords ? fuzzyScore(query, c.keywords) : -1].filter((score) => score >= 0)
@@ -68,7 +69,7 @@ export function Palette({ open, onClose, commands, placeholder }: PaletteProps) 
       groups.set(c.group, group)
     }
     return [...groups.values()].flat()
-  }, [commands, query])
+  }, [commands, open, query])
   const activeIndex = results.length ? Math.max(0, Math.min(active, results.length - 1)) : -1
 
   useEffect(() => {

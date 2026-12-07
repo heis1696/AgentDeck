@@ -10,7 +10,7 @@
  * v3（审查项 4）：diff 模式「跳转」按**新/旧文件绝对行号**定位（不再拿行下标充当行号），
  * 行号选择器切换新文件 / 旧文件；显式滚动统一走 motion.ts（尊重 prefers-reduced-motion）。
  */
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import type { HighlighterCore, ThemedToken } from 'shiki'
 import { isComposingKey } from './interaction-center'
 import { scrollElementTo } from './motion'
@@ -126,11 +126,35 @@ export function findDiffRowIndex(rows: CodeRow[], line: number, side: DiffSide):
   return rows.findIndex((row) => (side === 'old' ? row.oldNumber : row.newNumber) === line)
 }
 
-export function CodeViewer(props: CodeViewerProps) {
+export const CodeViewer = memo(function CodeViewer(props: CodeViewerProps) {
   // 快照更新必须重置分页/查找，不能把旧快照的高亮结果套到新文本上。
-  const identity = JSON.stringify([props.file, props.content, props.oldString, props.newString, props.diff])
-  return <CodeSnapshot key={identity} {...props} />
-}
+  const snapshotRef = useRef<{
+    file: string
+    content?: string
+    oldString?: string
+    newString?: string
+    diff?: string
+    revision: number
+  } | null>(null)
+  const prev = snapshotRef.current
+  const revision = prev
+    && Object.is(prev.file, props.file)
+    && Object.is(prev.content, props.content)
+    && Object.is(prev.oldString, props.oldString)
+    && Object.is(prev.newString, props.newString)
+    && Object.is(prev.diff, props.diff)
+    ? prev.revision
+    : (prev ? prev.revision + 1 : 0)
+  snapshotRef.current = {
+    file: props.file,
+    content: props.content,
+    oldString: props.oldString,
+    newString: props.newString,
+    diff: props.diff,
+    revision
+  }
+  return <CodeSnapshot key={revision} {...props} />
+})
 
 function CodeSnapshot({ file, content, oldString, newString, truncated, additions, deletions, diff, diffNote, binary }: CodeViewerProps) {
   const [wrap, setWrap] = useState(false)
@@ -172,7 +196,9 @@ function CodeSnapshot({ file, content, oldString, newString, truncated, addition
     let cancelled = false
     setHighlightError(false)
     void getHighlighter().then(async (highlighter) => {
-      if (language !== 'plaintext') await highlighter.loadLanguage((await languages[language]()).default)
+      if (language !== 'plaintext' && !highlighter.getLoadedLanguages().includes(language)) {
+        await highlighter.loadLanguage((await languages[language]()).default)
+      }
       if (cancelled) return
       const tokenize = (block: CodeRow[]) => block.length ? highlighter.codeToTokens(block.map((row) => row.text).join('\n'), {
         lang: language, themes: { light: 'github-light', dark: 'github-dark' }, defaultColor: false
@@ -296,18 +322,43 @@ function CodeSnapshot({ file, content, oldString, newString, truncated, addition
     {!isContent && !isDiff && !missing && <div className="code-diff-note">替换片段 · 删除 / 新增行号分别从 1 开始，非文件绝对行号</div>}
     {highlightError && <div className="code-warning" role="status">语法高亮加载失败，已回退为纯文本。</div>}
     <div ref={scrollRef} className="code-scroll" tabIndex={0} aria-label="代码内容（/ 查找，n/N 跳匹配，w 换行，c 复制，g/G 首尾）" onScroll={() => setAtTop((scrollRef.current?.scrollTop ?? 0) < 24)}>
-      {missing || binary ? <div className="code-empty">{binary ? '二进制文件：只有行数统计，没有可渲染文本。' : '此事件只有编辑统计，未提供代码快照。'}</div> : !rows.length ? <div className="code-empty">空替换片段</div> : !ready && !highlightError ? <div className="code-skeleton" role="status" aria-label="正在加载语法高亮">{[72, 48, 85, 60, 38, 76].map((width, index) => <i key={index} style={{ width: `${width}%` }} />)}</div> : <div className="code-lines">
-        {visibleRows.map((row, index) => <div key={index} data-code-line={index} className={`code-line is-${row.kind}${matchSet.has(index) ? ' is-match' : ''}${selectedLine === index ? ' is-current-match' : ''}${jumpLine === index ? ' is-jump' : ''}`}>
-          {isDiff
-            ? <><span className="code-line-number code-line-number-old" aria-hidden="true">{row.kind === 'added' || row.kind === 'hunk' ? '' : row.oldNumber ?? row.number}</span><span className="code-line-number" aria-hidden="true">{row.kind === 'deleted' || row.kind === 'hunk' ? '' : row.number}</span></>
-            : <span className="code-line-number" aria-hidden="true">{row.number}</span>}
-          <span className="code-line-sign" aria-hidden="true">{row.kind === 'deleted' ? '-' : row.kind === 'added' ? '+' : ' '}</span>
-          <code>{ready && !highlightError ? highlight.tokens[index]?.map((token, tokenIndex) => <span key={tokenIndex} className="code-token" style={token.htmlStyle as CSSProperties}>{token.content}</span>) : row.text}{!row.text && '\u200b'}</code>
-        </div>)}
-      </div>}
+      {missing || binary ? <div className="code-empty">{binary ? '二进制文件：只有行数统计，没有可渲染文本。' : '此事件只有编辑统计，未提供代码快照。'}</div> : !rows.length ? <div className="code-empty">空替换片段</div> : !highlight && !highlightError ? <div className="code-skeleton" role="status" aria-label="正在加载语法高亮">{[72, 48, 85, 60, 38, 76].map((width, index) => <i key={index} style={{ width: `${width}%` }} />)}</div> : <CodeLines rows={visibleRows} isDiff={isDiff} matchSet={matchSet} selectedLine={selectedLine} jumpLine={jumpLine} highlight={!highlightError ? highlight : null} />}
       {rows.length > limit && <button className="code-load-more" type="button" onClick={() => setLimit((value) => value + PAGE_SIZE)}>加载更多（剩余 {rows.length - limit} 行）</button>}
       {!atTop && <button type="button" className="code-to-top" title="回到顶部（g）" aria-label="回到顶部" onClick={() => scrollElementTo(scrollRef.current, 0)}>↑</button>}
     </div>
     <footer className="code-status" title={file}><span>{file}</span><span>{isDiff ? 'git diff' : isContent ? '文件快照' : '编辑片段'} · {Math.min(limit, rows.length)}/{rows.length} 行{changeTotal > 0 ? ` · +${totalAdds}/-${totalDels}` : ''}</span></footer>
   </section>
 }
+
+const CodeLines = memo(function CodeLines({
+  rows,
+  isDiff,
+  matchSet,
+  selectedLine,
+  jumpLine,
+  highlight
+}: {
+  rows: CodeRow[]
+  isDiff: boolean
+  matchSet: Set<number>
+  selectedLine: number
+  jumpLine: number
+  highlight: { count: number; tokens: ThemedToken[][] } | null
+}) {
+  return (
+    <div className="code-lines">
+      {rows.map((row, index) => {
+        const lineTokens = highlight && index < highlight.tokens.length ? highlight.tokens[index] : undefined
+        return (
+          <div key={index} data-code-line={index} className={`code-line is-${row.kind}${matchSet.has(index) ? ' is-match' : ''}${selectedLine === index ? ' is-current-match' : ''}${jumpLine === index ? ' is-jump' : ''}`}>
+            {isDiff
+              ? <><span className="code-line-number code-line-number-old" aria-hidden="true">{row.kind === 'added' || row.kind === 'hunk' ? '' : row.oldNumber ?? row.number}</span><span className="code-line-number" aria-hidden="true">{row.kind === 'deleted' || row.kind === 'hunk' ? '' : row.number}</span></>
+              : <span className="code-line-number" aria-hidden="true">{row.number}</span>}
+            <span className="code-line-sign" aria-hidden="true">{row.kind === 'deleted' ? '-' : row.kind === 'added' ? '+' : ' '}</span>
+            <code>{lineTokens ? lineTokens.map((token, tokenIndex) => <span key={tokenIndex} className="code-token" style={token.htmlStyle as CSSProperties}>{token.content}</span>) : row.text}{!row.text && '\u200b'}</code>
+          </div>
+        )
+      })}
+    </div>
+  )
+})

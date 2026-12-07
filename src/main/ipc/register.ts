@@ -5,7 +5,6 @@ import { registerGoalIpc } from './goals'
 import { registerMeetingIpc } from './meetings'
 import { registerCouncilIpc } from './councils'
 import { registerIssueIpc } from './issues'
-import { registerPetIpc } from './pet'
 import { registerSkillsIpc } from './skills'
 import { registerSubscriptionsIpc } from './subscriptions'
 import { registerSystemIpc } from './system'
@@ -24,7 +23,6 @@ export function registerIpcHandlers(ctx: IpcContext) {
   registerCatalogIpc(ctx)
   registerSkillsIpc(ctx)
   registerExtensionsIpc(ctx)
-  registerPetIpc(ctx)
   registerSubscriptionsIpc(ctx)
   registerSystemIpc(ctx)
   registerUpdatesIpc(ctx)

@@ -133,6 +133,8 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
     let eventSequence = 0
     let terminalStarted = false
     let persistenceProblem = ''
+    let stagedClean = false
+    let stagedProtected = false
     const turnOpenedAt = Date.now()
     const meetingExecution = deps.taskOf(taskId)?.meetingId ? { runId: claim.runId, turnId: stamp.id } : undefined
     const stagePending = (events: readonly RunnerEvent[]) => {
@@ -156,7 +158,12 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
       maxItems: 64,
       maxBytes: 128 * 1024,
       maxPendingBytes: 1024 * 1024,
-      onPending: stagePending,
+      onPending: (events) => {
+        const ok = stagePending(events)
+        stagedClean = ok
+        stagedProtected = ok
+        return ok
+      },
       sizeOf: eventSize,
       // 接受即恢复边界会给合并组领导暂存批身份（接受时同步写恢复副本需要稳定身份，
       // 崩溃重放与重试幂等都靠它）——这类暂存身份不算稳定身份：合并链照常延续，
@@ -167,28 +174,37 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
         && !hasStableEventIdentity(next)
         && streamType(previous) === streamType(next)
         && streamPersistence(previous) === streamPersistence(next),
-      merge: mergeStreamEvents,
+      merge: (previous, next) => {
+        stagedClean = false
+        return mergeStreamEvents(previous, next)
+      },
       onFlush: (events) => {
         // Local lifecycle checks stay memory-only on the per-delta hot path.
         // The conditional batch append below is the durable ownership gate.
         if (!events.length) return true
         if (!active(events[0].kind)) return true
-        const protectedEvents = stagePending(events)
+        const protectedEvents = stagedClean ? stagedProtected : stagePending(events)
         let full: TaskEvent[]
         try {
           full = deps.appendEvents(taskId, events, runCondition(claim))
         } catch (error) {
+          stagedClean = false
+          stagedProtected = false
           persistenceProblem = protectedEvents ? '事件日志写入失败，事件已保存在本地恢复副本' : '事件日志与恢复副本均写入失败，本轮记录可能丢失'
           console.error('[TaskRunner] Event log write failed', taskId, error)
           return false
         }
         if (full.length !== events.length) {
+          stagedClean = false
+          stagedProtected = false
           // A replaced Run must discard its stale batch. A still-current Run
           // retains the same identified events and retries with backoff.
           if (!durableActive(events[0].kind)) return true
           persistenceProblem = protectedEvents ? '事件日志未完整写入，事件已保存在本地恢复副本' : '事件日志与恢复副本均写入失败，本轮记录可能丢失'
           return false
         }
+        stagedClean = false
+        stagedProtected = false
         persistenceProblem = ''
         try { deps.clearPendingEvents(taskId, stamp.id) }
         catch (error) { console.error('[TaskRunner] Pending event cleanup failed', taskId, error) }

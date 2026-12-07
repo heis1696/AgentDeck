@@ -1,5 +1,5 @@
 import { AlertCircle, ArrowDown, Check, ChevronDown, ChevronRight, ChevronUp, Copy, Search, Terminal, Undo2, X, Zap } from 'lucide-react'
-import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react'
+import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react'
 import { ConsultCard, ContinueCard, CouncilCard, DelegateCard, InvestigateCard, Markdown, ReviewChip, RoundChip, renderStreamingMarkers } from '../Markdown'
 import { bridge, fmtDuration, fmtTime } from '../../api'
 import { PARKED_QUEUED_LABEL } from '../../labels'
@@ -49,7 +49,7 @@ function EditBadge({ edit, seq }: { edit: DockEditMetadata; seq: number }) {
 }
 
 /** 工作过程摘要：调用种类分布 + 工具总耗时（长回合的「这段时间花在哪」一目了然） */
-function ToolChips({ work }: { work: TaskEvent[] }) {
+const ToolChips = memo(function ToolChips({ work }: { work: TaskEvent[] }) {
   const counts = { reads: 0, commands: 0, edits: 0, other: 0 }
   let elapsed = 0
   for (const event of work) {
@@ -74,9 +74,9 @@ function ToolChips({ work }: { work: TaskEvent[] }) {
       {durationLabel && <span className="tool-chip is-time">{durationLabel}</span>}
     </span>
   )
-}
+})
 
-function UsageBadge({ usage }: { usage: Record<string, unknown> }) {
+const UsageBadge = memo(function UsageBadge({ usage }: { usage: Record<string, unknown> }) {
   const num = (...keys: string[]) => {
     for (const k of keys) {
       const value = usage[k]
@@ -104,7 +104,7 @@ function UsageBadge({ usage }: { usage: Record<string, unknown> }) {
   if (cost != null && cost > 0) parts.push(`CLI 费用快照 $${cost.toFixed(4)}`)
   if (rounds != null && rounds > 0) parts.push(`${rounds} 轮`)
   return parts.length ? <span className="bubble-usage">{parts.join(' · ')}</span> : null
-}
+})
 
 function firstLine(value: string) {
   const line = value.split('\n')[0] ?? ''
@@ -135,7 +135,7 @@ function matchChildForAction(childTasks: readonly Task[] | undefined, prompt: st
 }
 
 /** MCP 结构化协作动作渲染（与 Markdown XML 通道共用同一套特殊卡片/芯片视觉） */
-function ProtocolActionCard({ action }: { action: ProtocolActionData }) {
+const ProtocolActionCard = memo(function ProtocolActionCard({ action }: { action: ProtocolActionData }) {
   const { taskId, dockRootId, childTasks, onFocusNode, onPinSplit } = useContext(TimelineOptionsContext)
   switch (action.kind) {
     case 'delegate': {
@@ -206,7 +206,7 @@ function ProtocolActionCard({ action }: { action: ProtocolActionData }) {
         />
       )
   }
-}
+})
 
 /** 一个气泡右上角的悬浮动作（复制原文）：只在 hover / 键盘聚焦时出现，不占版面 */
 function BubbleTools({ text, label }: { text: string; label: string }) {
@@ -252,12 +252,13 @@ function turnPreview(turn: Turn): { title: string; body: string } {
 // ZCode 式回合索引线：固定不随滚动，线组在左缘垂直居中、等距排列；
 // 线宽编码回合内容量占比；静默态淡灰、悬停加长提亮（带动画）、当前回合青色高亮；
 // 悬停弹出该回合预览，点击跳转；键盘 ↑↓/Home/End 在索引线上同样可走。
-function TurnMinimap({ turns, activeNav, onNavigate }: { turns: Turn[]; activeNav: number; onNavigate: (index: number) => void }) {
+const TurnMinimap = memo(function TurnMinimap({ turns, activeNav, onNavigate }: { turns: Turn[]; activeNav: number; onNavigate: (index: number) => void }) {
   const railRef = useRef<HTMLDivElement>(null)
   const popRef = useRef<HTMLDivElement>(null)
   const hoveredRef = useRef(-1)
   const [railH, setRailH] = useState(0)
   const [hovered, setHovered] = useState(-1)
+  const hasTurns = turns.length > 0
 
   useEffect(() => {
     const rail = railRef.current
@@ -268,7 +269,7 @@ function TurnMinimap({ turns, activeNav, onNavigate }: { turns: Turn[]; activeNa
     observer.observe(rail)
     return () => observer.disconnect()
     // 首回合为空时轨道未挂载，回合出现后需重新挂上测量
-  }, [turns.length])
+  }, [hasTurns])
 
   const enter = (index: number) => {
     hoveredRef.current = index
@@ -342,9 +343,9 @@ function TurnMinimap({ turns, activeNav, onNavigate }: { turns: Turn[]; activeNa
       )}
     </div>
   )
-}
+})
 
-function LogLine({ event }: { event: TaskEvent }) {
+function LogLineComponent({ event }: { event: TaskEvent }) {
   const time = new Date(event.ts).toISOString().slice(11, 19)
   if (event.kind === 'status') return <div className="log-line status"><span className="ts">{time}</span><span className="log-status-dot" aria-hidden="true" /><span className="log-text">{event.text}</span></div>
   if (event.kind === 'tool') {
@@ -378,11 +379,13 @@ function LogLine({ event }: { event: TaskEvent }) {
   return null
 }
 
+const LogLine = memo(LogLineComponent)
+
 /** worklog 行上限：头尾留窗 + 中段折叠。运行中展开的也是「尾部活动区」，
  *  完成后自动收起（details 本身）；「显示全部」是用户的否决权，点开后不再折叠。 */
 const WORKLOG_HEAD = 12
 const WORKLOG_TAIL = 40
-function WorkLog({ work, autoOpen }: { work: TaskEvent[]; autoOpen: boolean }) {
+const WorkLog = memo(function WorkLog({ work, autoOpen }: { work: TaskEvent[]; autoOpen: boolean }) {
   const [showAll, setShowAll] = useState(false)
   const total = work.length
   const capped = !showAll && total > WORKLOG_HEAD + WORKLOG_TAIL + 12
@@ -406,7 +409,68 @@ function WorkLog({ work, autoOpen }: { work: TaskEvent[]; autoOpen: boolean }) {
       </> : work.map((event) => <LogLine key={event.seq} event={event} />)}
     </div>
   </details>
-}
+})
+
+const TurnRow = memo(function TurnRow({
+  taskId,
+  turn,
+  index,
+  streaming,
+  pending,
+  parked,
+  snapshotOnly,
+  contextLabel,
+  isSearchHit,
+  isSearchCurrent,
+  onRewind
+}: {
+  taskId: string
+  turn: Turn
+  index: number
+  streaming: boolean
+  pending: boolean
+  parked: boolean
+  snapshotOnly: boolean
+  contextLabel?: string
+  isSearchHit: boolean
+  isSearchCurrent: boolean
+  onRewind: (index: number) => void
+}) {
+  const lastItem = turn.items[turn.items.length - 1]
+  const endsWithOpenText = lastItem?.type === 'text' && !lastItem.closed
+  const finalIndex = turn.items.findIndex((item) => item.type === 'final')
+  const startedAt = turnTime(turn)
+  let lastBubbleIndex = -1
+  let lastWorkIndex = -1
+  turn.items.forEach((item, itemIndex) => {
+    if (item.type === 'work') lastWorkIndex = itemIndex
+    else if (item.type === 'text' || item.type === 'final') lastBubbleIndex = itemIndex
+  })
+  return (
+    <div className={`turn${isSearchHit ? ' is-search-hit' : ''}${isSearchCurrent ? ' is-search-current' : ''}`} id={`turn-${index}`} data-turn-idx={index}>
+      <div className="turn-head">
+        <span className="turn-index">{snapshotOnly && contextLabel ? contextLabel : `#${index + 1}`}</span>
+        {startedAt > 0 && <time className="turn-time" title={fmtTime(startedAt)}>{fmtTime(startedAt)}</time>}
+        <span className={`turn-state${turn.done ? ' is-done' : streaming || pending ? ' is-live' : ''}`}>
+          {turn.done ? '已完成' : streaming ? '回复中' : pending ? (parked ? PARKED_QUEUED_LABEL : '排队中') : '—'}
+        </span>
+        <span className="turn-rule" aria-hidden="true" />
+        {!snapshotOnly && index > 0 && <button className="turn-rewind-inline" type="button" title="回退到这里（删除本回合及其之后的记录）" onClick={() => onRewind(index)}><Undo2 size={12} aria-hidden="true" /> 回退</button>}
+      </div>
+      {turn.userText != null && <div className="bubble user"><pre>{turn.userText}</pre><BubbleTools text={turn.userText} label="提问" /></div>}
+      {turn.sysNotes.length > 0 && <div className="sys-strip">{turn.sysNotes.map((note, noteIndex) => <div key={noteIndex} className="sys-note"><Zap size={11} aria-hidden="true" /> {note}</div>)}</div>}
+      {turn.items.map((item, itemIndex) => {
+        if (item.type === 'work') return <WorkLog key={itemIndex} work={item.work} autoOpen={streaming && itemIndex === lastWorkIndex} />
+        if (item.type === 'action') return <div className="turn-action" key={`act-${item.seq}-${itemIndex}`}><ProtocolActionCard action={item.action} /></div>
+        if (item.type === 'final') return <div className="bubble agent is-final" key={itemIndex}><BubbleTools text={item.text} label="回复" /><Markdown text={item.text} />{turn.usage && <UsageBadge usage={turn.usage} />}</div>
+        return <div className="bubble agent" key={itemIndex}>{item.closed && <BubbleTools text={item.text} label="回复" />}{item.closed ? <Markdown text={item.text} /> : <pre className="streaming">{renderStreamingMarkers(item.text)}</pre>}{streaming && !item.closed && <div className="log-running"><span className="dots"><i /><i /><i /></span>回复中…</div>}{turn.usage && finalIndex < 0 && itemIndex === lastBubbleIndex && <UsageBadge usage={turn.usage} />}</div>
+      })}
+      {turn.usage && finalIndex < 0 && lastBubbleIndex < 0 && <UsageBadge usage={turn.usage} />}
+      {streaming && !endsWithOpenText && finalIndex < 0 && <div className="bubble agent"><div className="log-running"><span className="dots"><i /><i /><i /></span>回复中…</div></div>}
+      {pending && <div className="bubble agent"><div className="log-running">{parked ? PARKED_QUEUED_LABEL : <><span className="dots"><i /><i /><i /></span>排队等待执行…</>}</div></div>}
+    </div>
+  )
+})
 
 /** 回合窗口：默认只渲染最近 WINDOW_STEP 个回合，向上渐进加载（长会话万级事件不再全量渲染）。
  *  「历史/实时分离」：运行中回合永远在窗口内（窗口从末尾数起），流式追加不触碰未渲染的旧回合。 */
@@ -446,7 +510,7 @@ function turnSearchText(turn: Turn): string {
  * - 回合窗口化：只渲染最近 WINDOW_STEP 个回合；.turn 带 data-turn-idx（全局索引），
  *   宿主 activeNav 判定以它为准；跳到未渲染回合先扩窗再走宿主 onNavigate。
  */
-export function TurnTimeline({ task, turns, activeNav, following, onFollowLatest, onNavigate, onRewind, logRef, onScroll, dockRootId, snapshotOnly = false, contextLabel, childTasks, onFocusNode, onPinSplit }: { task: Task; turns: Turn[]; activeNav: number; following: boolean; onFollowLatest: () => void; onNavigate: (index: number) => void; onRewind: (index: number) => void; logRef: RefObject<HTMLDivElement>; onScroll: () => void; dockRootId?: string; snapshotOnly?: boolean; contextLabel?: string; childTasks?: readonly Task[]; onFocusNode?: (nodeId: string) => void; onPinSplit?: (taskId: string, title: string) => void }) {
+export const TurnTimeline = memo(function TurnTimeline({ task, turns, activeNav, following, onFollowLatest, onNavigate, onRewind, logRef, onScroll, dockRootId, snapshotOnly = false, contextLabel, childTasks, onFocusNode, onPinSplit }: { task: Task; turns: Turn[]; activeNav: number; following: boolean; onFollowLatest: () => void; onNavigate: (index: number) => void; onRewind: (index: number) => void; logRef: RefObject<HTMLDivElement>; onScroll: () => void; dockRootId?: string; snapshotOnly?: boolean; contextLabel?: string; childTasks?: readonly Task[]; onFocusNode?: (nodeId: string) => void; onPinSplit?: (taskId: string, title: string) => void }) {
   const active = !snapshotOnly && task.status === 'running'
   const [visibleCount, setVisibleCount] = useState(WINDOW_STEP)
   // 切任务/换会话重置窗口：新会话从最近回合起步
@@ -466,14 +530,14 @@ export function TurnTimeline({ task, turns, activeNav, following, onFollowLatest
       onNavigateRef.current(index)
     }
   }, [visibleCount, turns.length])
-  const navigateTo = (index: number) => {
+  const navigateTo = useCallback((index: number) => {
     if (index < firstVisible) {
       pendingNavRef.current = index
       setVisibleCount(turns.length - index + 4) // 目标回合上下各留余量
       return // 滚动交给上面的 layout effect（DOM 就位后）
     }
-    onNavigate(index)
-  }
+    onNavigateRef.current(index)
+  }, [firstVisible, turns.length])
   // 接近顶部自动扩窗（IntersectionObserver 不可用的环境退化为只按按钮）
   useEffect(() => {
     if (hiddenBefore <= 0 || typeof IntersectionObserver === 'undefined') return
@@ -515,6 +579,11 @@ export function TurnTimeline({ task, turns, activeNav, following, onFollowLatest
     if (!q) return [] as number[]
     return turns.reduce<number[]>((acc, turn, index) => (turnSearchText(turn).toLowerCase().includes(q) ? (acc.push(index), acc) : acc), [])
   }, [turns, searchQuery])
+  const searchMatchSet = useMemo(() => new Set(searchMatches), [searchMatches])
+  const contextOptions = useMemo<TimelineOptions>(
+    () => ({ taskId: task.id, dockRootId, snapshotOnly, childTasks, onFocusNode, onPinSplit }),
+    [task.id, dockRootId, snapshotOnly, childTasks, onFocusNode, onPinSplit]
+  )
   const gotoMatch = (delta: number) => {
     if (!searchMatches.length) return
     const next = searchPos < 0 ? (delta > 0 ? 0 : searchMatches.length - 1) : (searchPos + delta + searchMatches.length) % searchMatches.length
@@ -523,7 +592,7 @@ export function TurnTimeline({ task, turns, activeNav, following, onFollowLatest
   }
 
   return (
-    <TimelineOptionsContext.Provider value={{ taskId: task.id, dockRootId, snapshotOnly, childTasks, onFocusNode, onPinSplit }}><div className={`chat-wrap${following ? ' is-following' : ' is-reading'}`}>
+    <TimelineOptionsContext.Provider value={contextOptions}><div className={`chat-wrap${following ? ' is-following' : ' is-reading'}`}>
       <TurnMinimap turns={turns} activeNav={activeNav} onNavigate={navigateTo} />
       <div
         className="log chat"
@@ -562,42 +631,26 @@ export function TurnTimeline({ task, turns, activeNav, following, onFollowLatest
           const index = firstVisible + offset
           const streaming = index === turns.length - 1 && active
           const pending = !snapshotOnly && index === turns.length - 1 && task.status === 'queued'
-          const isSearchHit = searchMatches.includes(index)
+          const isSearchHit = searchMatchSet.has(index)
           const isSearchCurrent = searchPos >= 0 && searchMatches[searchPos] === index
-          const lastItem = turn.items[turn.items.length - 1]
-          const endsWithOpenText = lastItem?.type === 'text' && !lastItem.closed
-          const finalIndex = turn.items.findIndex((item) => item.type === 'final')
-          const startedAt = turnTime(turn)
-          let lastBubbleIndex = -1
-          let lastWorkIndex = -1
-          turn.items.forEach((item, itemIndex) => {
-            if (item.type === 'work') lastWorkIndex = itemIndex
-            else if (item.type === 'text' || item.type === 'final') lastBubbleIndex = itemIndex
-          })
           // key 带任务身份：切任务时回合子树整体重挂，worklog「显示全部」等本地状态
           // 不跨任务继承（否则 A 展开的第 70 回合会把 B 的第 70 回合也顶成全量渲染）
-          return <div className={`turn${isSearchHit ? ' is-search-hit' : ''}${isSearchCurrent ? ' is-search-current' : ''}`} id={`turn-${index}`} data-turn-idx={index} key={`${task.id}:${index}`}>
-            <div className="turn-head">
-              <span className="turn-index">{snapshotOnly && contextLabel ? contextLabel : `#${index + 1}`}</span>
-              {startedAt > 0 && <time className="turn-time" title={fmtTime(startedAt)}>{fmtTime(startedAt)}</time>}
-              <span className={`turn-state${turn.done ? ' is-done' : streaming || pending ? ' is-live' : ''}`}>
-                {turn.done ? '已完成' : streaming ? '回复中' : pending ? (task.parked ? PARKED_QUEUED_LABEL : '排队中') : '—'}
-              </span>
-              <span className="turn-rule" aria-hidden="true" />
-              {!snapshotOnly && index > 0 && <button className="turn-rewind-inline" type="button" title="回退到这里（删除本回合及其之后的记录）" onClick={() => onRewind(index)}><Undo2 size={12} aria-hidden="true" /> 回退</button>}
-            </div>
-            {turn.userText != null && <div className="bubble user"><pre>{turn.userText}</pre><BubbleTools text={turn.userText} label="提问" /></div>}
-            {turn.sysNotes.length > 0 && <div className="sys-strip">{turn.sysNotes.map((note, noteIndex) => <div key={noteIndex} className="sys-note"><Zap size={11} aria-hidden="true" /> {note}</div>)}</div>}
-            {turn.items.map((item, itemIndex) => {
-              if (item.type === 'work') return <WorkLog key={itemIndex} work={item.work} autoOpen={streaming && itemIndex === lastWorkIndex} />
-              if (item.type === 'action') return <div className="turn-action" key={`act-${item.seq}-${itemIndex}`}><ProtocolActionCard action={item.action} /></div>
-              if (item.type === 'final') return <div className="bubble agent is-final" key={itemIndex}><BubbleTools text={item.text} label="回复" /><Markdown text={item.text} />{turn.usage && <UsageBadge usage={turn.usage} />}</div>
-              return <div className="bubble agent" key={itemIndex}>{item.closed && <BubbleTools text={item.text} label="回复" />}{item.closed ? <Markdown text={item.text} /> : <pre className="streaming">{renderStreamingMarkers(item.text)}</pre>}{streaming && !item.closed && <div className="log-running"><span className="dots"><i /><i /><i /></span>回复中…</div>}{turn.usage && finalIndex < 0 && itemIndex === lastBubbleIndex && <UsageBadge usage={turn.usage} />}</div>
-            })}
-            {turn.usage && finalIndex < 0 && lastBubbleIndex < 0 && <UsageBadge usage={turn.usage} />}
-            {streaming && !endsWithOpenText && finalIndex < 0 && <div className="bubble agent"><div className="log-running"><span className="dots"><i /><i /><i /></span>回复中…</div></div>}
-            {pending && <div className="bubble agent"><div className="log-running">{task.parked ? PARKED_QUEUED_LABEL : <><span className="dots"><i /><i /><i /></span>排队等待执行…</>}</div></div>}
-          </div>
+          return (
+            <TurnRow
+              key={`${task.id}:${index}`}
+              taskId={task.id}
+              turn={turn}
+              index={index}
+              streaming={streaming}
+              pending={pending}
+              parked={Boolean(task.parked)}
+              snapshotOnly={snapshotOnly}
+              contextLabel={contextLabel}
+              isSearchHit={isSearchHit}
+              isSearchCurrent={isSearchCurrent}
+              onRewind={onRewind}
+            />
+          )
         })}
         {turns.length === 0 && <div className="list-empty">（无对话内容）</div>}
       </div>
@@ -607,4 +660,4 @@ export function TurnTimeline({ task, turns, activeNav, following, onFollowLatest
       </button>}
     </div></TimelineOptionsContext.Provider>
   )
-}
+})

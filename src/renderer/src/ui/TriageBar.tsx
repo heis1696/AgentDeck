@@ -56,7 +56,7 @@ export function TriageBar() {
   useEffect(() => {
     if (!counting) return
     setTickNow(Date.now())
-    const id = window.setInterval(() => setTickNow(Date.now()), 50)
+    const id = window.setInterval(() => setTickNow(Date.now()), 100)
     return () => window.clearInterval(id)
   }, [counting, triage.deadlineAt])
 
@@ -180,7 +180,7 @@ export function TriageBar() {
 
       {(triage.stage === 'confirm-triage' || triage.stage === 'confirm-level') && (
         <div className="triage-bar-progress" aria-hidden="true">
-          <div className="triage-bar-progress-fill" style={{ width: `${progressPct}%` }} />
+          <div className="triage-bar-progress-fill" style={{ transform: `scaleX(${progressPct / 100})` }} />
         </div>
       )}
     </div>

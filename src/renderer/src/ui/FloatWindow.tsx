@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react'
 import { ChevronDown, X } from 'lucide-react'
 import { useInteractionLayer } from '../hooks/useInteractionLayer'
 import { isComposingKey } from './interaction-center'
@@ -23,7 +23,12 @@ export function FloatWindow({ title, icon, onClose, width = 360, children }: {
   children: ReactNode
 }) {
   const boxRef = useRef<HTMLDivElement>(null)
-  const dragRef = useRef<{ startX: number; startY: number; baseX: number; baseY: number } | null>(null)
+  const dragRef = useRef<{ startX: number; startY: number; baseX: number; baseY: number; maxX: number; maxY: number } | null>(null)
+  const dragFrameRef = useRef(0)
+  const pendingPosRef = useRef<{ x: number; y: number } | null>(null)
+  useEffect(() => () => {
+    if (dragFrameRef.current) cancelAnimationFrame(dragFrameRef.current)
+  }, [])
   // 统一浮层：最上层 Escape 收起浮窗，关闭后焦点归还（浮窗不抢页面交互，故不设焦点陷阱）
   useInteractionLayer<HTMLDivElement>({ open: true, onClose, kind: 'window', name: 'float-window', layerRef: boxRef })
   // null = 尚未拖过，走 CSS 默认贴右上；拖动后改用 left/top
@@ -82,7 +87,9 @@ export function FloatWindow({ title, icon, onClose, width = 360, children }: {
     const parent = box?.offsetParent as HTMLElement | null
     if (!box || !parent) return
     const base = currentPos()
-    dragRef.current = { startX: event.clientX, startY: event.clientY, baseX: base.x, baseY: base.y }
+    const maxX = Math.max(8, parent.clientWidth - box.offsetWidth - 8)
+    const maxY = Math.max(8, parent.clientHeight - box.offsetHeight - 8)
+    dragRef.current = { startX: event.clientX, startY: event.clientY, baseX: base.x, baseY: base.y, maxX, maxY }
     if (!pos) setPos(base)
     event.preventDefault()
     document.body.classList.add('float-dragging')
@@ -90,10 +97,31 @@ export function FloatWindow({ title, icon, onClose, width = 360, children }: {
   const onPointerMove = (event: ReactPointerEvent<HTMLElement>) => {
     const drag = dragRef.current
     if (!drag) return
-    setPos(clamp(drag.baseX + event.clientX - drag.startX, drag.baseY + event.clientY - drag.startY))
+    pendingPosRef.current = {
+      x: Math.min(Math.max(8, drag.baseX + event.clientX - drag.startX), drag.maxX),
+      y: Math.min(Math.max(8, drag.baseY + event.clientY - drag.startY), drag.maxY)
+    }
+    if (dragFrameRef.current) return
+    dragFrameRef.current = requestAnimationFrame(() => {
+      dragFrameRef.current = 0
+      const pending = pendingPosRef.current
+      if (pending) {
+        pendingPosRef.current = null
+        setPos(pending)
+      }
+    })
   }
   const endDrag = () => {
+    if (!dragRef.current) return
     dragRef.current = null
+    if (dragFrameRef.current) {
+      cancelAnimationFrame(dragFrameRef.current)
+      dragFrameRef.current = 0
+    }
+    if (pendingPosRef.current) {
+      setPos(pendingPosRef.current)
+      pendingPosRef.current = null
+    }
     document.body.classList.remove('float-dragging')
   }
   const nudge = (dx: number, dy: number) => {
@@ -129,6 +157,7 @@ export function FloatWindow({ title, icon, onClose, width = 360, children }: {
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={endDrag}
+        onPointerCancel={endDrag}
         onPointerLeave={endDrag}
         onDoubleClick={() => setPos(null)}
         onKeyDown={onHeadKeyDown}

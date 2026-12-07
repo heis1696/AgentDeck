@@ -16,7 +16,7 @@ npm run smoke:stage6     # 类型 + 事件日志/任务流/回合模型/迁移/i
 
 ## 代码地图
 
-- **入口：`docs/graph/README.md`** —— CodeGraph 语义索引 + `npm run graph:index` 刷新（tree-sitter 语义图：函数/类/导入/调用链；`ARCHITECTURE-GRAPH.md` 人读主图 6 张与 `INVENTORY.md` 原始盘点仍在同目录）。改动 `src/` 结构后跑 `npm run graph:index` 刷新索引。
+- **入口：`docs/graph/ARCHITECTURE-GRAPH.md`** —— 人读架构主图 6 张；完整模块与 smoke 直连盘点见 `docs/graph/INVENTORY.md`。
 - 设计决策与领域概念看 `docs/ARCHITECTURE.md`；IPC API 面参考看 `docs/API.md`。
 
 ## 铁律：smoke 测试面不是死代码

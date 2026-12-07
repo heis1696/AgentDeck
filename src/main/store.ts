@@ -273,6 +273,7 @@ export class TaskStore {
    *  副本，半途抛错不污染缓存——与此前「每次全量重读即回滚」语义等价。 */
   private cachedDocument: TaskIndexDocument | undefined
   private cachedIndexIdentity: string | undefined
+  private cachedById = new Map<string, Task>()
 
   constructor(userDataDir: string, options: { recoverRunning?: boolean } = {}) {
     this.userDataDir = userDataDir
@@ -293,10 +294,21 @@ export class TaskStore {
 
   private eventLog(id: string) {
     let log = this.logs.get(id)
-    if (!log) {
-      log = new EventLog(path.join(this.taskDir(id), 'events.jsonl'))
+    if (log) {
+      this.logs.delete(id)
       this.logs.set(id, log)
+      return log
     }
+    if (this.logs.size >= 32) {
+      for (const candidate of this.logs.keys()) {
+        if (!this.pendingSnapshots.has(candidate)) {
+          this.logs.delete(candidate)
+          break
+        }
+      }
+    }
+    log = new EventLog(path.join(this.taskDir(id), 'events.jsonl'))
+    this.logs.set(id, log)
     return log
   }
 
@@ -308,12 +320,13 @@ export class TaskStore {
   stagePendingEvents(id: string, turnId: string, runId: string, events: readonly Omit<TaskEvent, 'seq'>[], expected: TaskExpectation, openedAt = Date.now()): boolean {
     const durable = events.filter(isTaskEventDurable)
     if (!durable.length) return true
-    return this.transactionWithCountScope((tx) => {
-      const task = tx.get(id)
+    return withStorageTransaction(this.userDataDir, () => {
+      this.readDocument(false)
+      const task = this.cachedById.get(id)
       if (!task || !matchesTask(task, expected)) return false
-      atomicWriteJson(this.pendingEventFile(id, turnId), { version: 1, taskId: id, runId, turnId, openedAt, events: durable })
+      atomicWriteJson(this.pendingEventFile(id, turnId), { version: 1, taskId: id, runId, turnId, openedAt, events: durable }, { compact: true })
       return true
-    }, false)
+    })
   }
 
   clearPendingEvents(id: string, turnId: string): void {
@@ -387,7 +400,7 @@ export class TaskStore {
       // 单任务读（get）保留逐任务对账：外部进程可能只追加了 JSONL 而索引尚在延迟写，
       // 一次 stat 的代价换回单任务新鲜度；全量 sweep 只留给真正的重载路径。
       if (typeof deriveCounts === 'string') {
-        const task = this.cachedDocument.tasks.find((item) => item.id === deriveCounts)
+        const task = this.cachedById.get(deriveCounts)
         if (task) {
           const count = this.eventLog(task.id).count()
           if (task.eventCount !== count) {
@@ -415,22 +428,29 @@ export class TaskStore {
       }
     }
     this.cachedDocument = document
+    this.cachedById = new Map(document.tasks.map((task) => [task.id, task]))
     this.cachedIndexIdentity = identity
     return document
   }
 
-  /** 变更路径专用：缓存命中返回私有深拷贝——事务在中途抛错时丢弃的是副本，
-   *  缓存与磁盘保持一致（等价于此前每次全量重读的回滚语义）。注：structuredClone
-   *  保留 own undefined 键（事务补丁可产生），重载路径 JSON 序列化会丢同键——
-   *  现网全部 has() 判断均配值比较，两路径在该差异下等价。 */
-  private readDocumentForWrite(deriveCounts: boolean | string = true): TaskIndexDocument {
-    return structuredClone(this.readDocument(deriveCounts))
+  /** 变更路径专用：缓存命中返回浅工作副本，单条任务按需写时拷贝（COW）——事务在中途抛错时
+   *  丢弃的是副本，缓存与磁盘保持一致（等价于此前全量深拷贝的回滚语义）。 */
+  private copyDocumentShallow(base: TaskIndexDocument): TaskIndexDocument {
+    return {
+      schemaVersion: base.schemaVersion,
+      tasks: base.tasks.slice(),
+      ...(base.deletedDedupeKeys ? { deletedDedupeKeys: base.deletedDedupeKeys.slice() } : {}),
+      ...(base.pendingIssueProjections ? { pendingIssueProjections: base.pendingIssueProjections.slice() } : {}),
+      ...(base.pendingTaskSnapshots ? { pendingTaskSnapshots: base.pendingTaskSnapshots.slice() } : {}),
+      ...(base.pendingTaskDeletes ? { pendingTaskDeletes: base.pendingTaskDeletes.slice() } : {})
+    }
   }
 
   private saveIndex(document: TaskIndexDocument) {
     document.tasks.sort((a, b) => b.createdAt - a.createdAt)
-    atomicWriteJson(this.indexFile(), document)
+    atomicWriteJson(this.indexFile(), document, { compact: true })
     this.cachedDocument = document
+    this.cachedById = new Map(document.tasks.map((task) => [task.id, task]))
     this.cachedIndexIdentity = this.indexIdentity()
   }
 
@@ -467,7 +487,7 @@ export class TaskStore {
     }
     for (const id of this.pendingSnapshots) {
       const task = tasks.get(id)
-      if (task) atomicWriteJson(path.join(this.taskDir(id), 'task.json'), task)
+      if (task) atomicWriteJson(path.join(this.taskDir(id), 'task.json'), task, { compact: true })
       this.pendingSnapshots.delete(id)
     }
     if (needsAcknowledgement) {
@@ -495,8 +515,18 @@ export class TaskStore {
   private transactionWithCountScope<T>(action: SynchronousAction<T, TaskTransaction>, deriveCounts: boolean | string): T {
     assertSynchronousAction(action)
     const work = ((token: TransactionToken) => {
-      const document = this.readDocumentForWrite(deriveCounts)
+      const document = this.copyDocumentShallow(this.readDocument(deriveCounts))
       const tasks = new Map(document.tasks.map((task) => [task.id, task]))
+      const cloned = new Set<string>()
+      const mutableTask = (id: string): Task | undefined => {
+        const existing = tasks.get(id)
+        if (!existing) return undefined
+        if (cloned.has(id)) return existing
+        const copy = structuredClone(existing)
+        tasks.set(id, copy)
+        cloned.add(id)
+        return copy
+      }
       const touched = new Set<string>()
       const removed = new Set<string>()
       const deletedKeys = new Set(document.deletedDedupeKeys ?? [])
@@ -528,40 +558,42 @@ export class TaskStore {
             if (value || typeof value === 'number') Object.assign(task, { [field]: value })
           }
           tasks.set(task.id, task)
+          cloned.add(task.id)
           touched.add(task.id)
           changed = true
           return task
         },
         update: (id, patch, expected = {}) => {
           active()
-          const task = tasks.get(id)
-          if (!task || !matchesTask(task, expected)) return undefined
+          const current = tasks.get(id)
+          if (!current || !matchesTask(current, expected)) return undefined
           if (patch.id !== undefined && patch.id !== id) throw new Error('Task identity is immutable')
           const contentFields: Array<keyof Task> = ['title', 'prompt', 'workdir', 'backend', 'agentId', 'handoff']
-          const contentChanged = contentFields.some((field) => Object.prototype.hasOwnProperty.call(patch, field) && patch[field] !== task[field])
+          const contentChanged = contentFields.some((field) => Object.prototype.hasOwnProperty.call(patch, field) && patch[field] !== current[field])
           if (contentChanged && !Object.prototype.hasOwnProperty.call(patch, 'workVersion')) {
-            const current = Number.parseInt(task.workVersion ?? '0', 10)
-            patch = { ...patch, workVersion: Number.isFinite(current) ? String(current + 1) : '1' }
+            const currentVer = Number.parseInt(current.workVersion ?? '0', 10)
+            patch = { ...patch, workVersion: Number.isFinite(currentVer) ? String(currentVer + 1) : '1' }
           }
-          if (task.gitOperation !== undefined) {
-            const ownsOperation = typeof expected.gitOperationToken === 'string' && expected.gitOperationToken === task.gitOperation?.token
+          if (current.gitOperation !== undefined) {
+            const ownsOperation = typeof expected.gitOperationToken === 'string' && expected.gitOperationToken === current.gitOperation?.token
             const has = (key: keyof Task) => Object.prototype.hasOwnProperty.call(patch, key)
             if (has('gitOperation') && !ownsOperation) return undefined
             if (contentChanged && !ownsOperation) return undefined
             if ((has('workdir') || has('worktree')) && !ownsOperation) return undefined
-            if (['runId', 'attempt', 'startedAt', 'phaseIndex', 'workVersion'].some((key) => has(key as keyof Task) && patch[key as keyof Task] !== task[key as keyof Task])) return undefined
-            if (has('executionOwner') && !sameExecutionOwner(task.executionOwner, patch.executionOwner)) return undefined
-            if (has('status') && patch.status !== task.status
-              && !(task.status === 'running' && (patch.status === 'cancelled' || patch.status === 'failed'))) return undefined
+            if (['runId', 'attempt', 'startedAt', 'phaseIndex', 'workVersion'].some((key) => has(key as keyof Task) && patch[key as keyof Task] !== current[key as keyof Task])) return undefined
+            if (has('executionOwner') && !sameExecutionOwner(current.executionOwner, patch.executionOwner)) return undefined
+            if (has('status') && patch.status !== current.status
+              && !(current.status === 'running' && (patch.status === 'cancelled' || patch.status === 'failed'))) return undefined
           }
           // 全库不变式：建单门禁（dispatchHold）只在建单时落一次（create 路径），此后任何
           // 更新都不得把 queued+dispatchHold 组合「生产」出来——重跑/移动类补丁漏清门禁
           // 造出的正是调度器永不可见、手动入口也领不动的僵尸。更新可以从该组合原样穿过
           //（不触碰门禁的补丁），合成结果新出现该组合一律落空拒绝（与 updateIf 落空同规）。
           const hasKey = (key: keyof Task) => Object.prototype.hasOwnProperty.call(patch, key)
-          const nextStatus = hasKey('status') ? patch.status : task.status
-          const nextHold = hasKey('dispatchHold') ? patch.dispatchHold : task.dispatchHold
-          if (nextStatus === 'queued' && nextHold === true && !(task.status === 'queued' && task.dispatchHold === true)) return undefined
+          const nextStatus = hasKey('status') ? patch.status : current.status
+          const nextHold = hasKey('dispatchHold') ? patch.dispatchHold : current.dispatchHold
+          if (nextStatus === 'queued' && nextHold === true && !(current.status === 'queued' && current.dispatchHold === true)) return undefined
+          const task = mutableTask(id)!
           Object.assign(task, patch)
           if (['done', 'failed', 'cancelled'].includes(task.status)) projections.set(projectionKey(task), structuredClone(task))
           touched.add(id)
@@ -575,6 +607,7 @@ export class TaskStore {
           if (task.gitOperation !== undefined) return false
           if (task.dedupeKey) deletedKeys.add(task.dedupeKey)
           tasks.delete(id)
+          cloned.delete(id)
           touched.delete(id)
           removed.add(id)
           changed = true
@@ -582,11 +615,12 @@ export class TaskStore {
         },
         appendEvent: (id, event, expected = {}) => {
           active()
-          const task = tasks.get(id)
-          if (!task || !matchesTask(task, expected)) return null
+          const current = tasks.get(id)
+          if (!current || !matchesTask(current, expected)) return null
           const log = this.eventLog(id)
           const full = log.append(event)
           if (full && isTaskEventDurable(full)) {
+            const task = mutableTask(id)!
             task.eventCount = log.count()
             this.pendingSnapshots.add(id)
             this.indexDirty = true
@@ -596,11 +630,12 @@ export class TaskStore {
         },
         appendEvents: (id, events, expected = {}) => {
           active()
-          const task = tasks.get(id)
-          if (!task || !matchesTask(task, expected) || events.length === 0) return []
+          const current = tasks.get(id)
+          if (!current || !matchesTask(current, expected) || events.length === 0) return []
           const log = this.eventLog(id)
           const full = log.appendBatch(events)
           if (full.some(isTaskEventDurable)) {
+            const task = mutableTask(id)!
             task.eventCount = log.count()
             this.pendingSnapshots.add(id)
             this.indexDirty = true
@@ -631,13 +666,13 @@ export class TaskStore {
         // already committed index, but remains queued for explicit/background retry.
         try { this.flushSnapshotsLocked(document) }
         catch (error) { console.error('[TaskStore] Snapshot flush pending', error); this.scheduleFlush() }
-      } else if (this.cachedDocument) {
+      } else if (this.cachedDocument && cloned.size > 0) {
         // 纯事件追加不落索引（延迟到后台 flush）：磁盘 tasks.json 落后于 JSONL 权威时，
         // 缓存必须立即吸收计数真值——旧行为靠每次全量重读+派生自动修复，缓存化后此为唯一通道。
-        const byId = new Map(this.cachedDocument.tasks.map((task) => [task.id, task]))
-        for (const task of tasks.values()) {
-          const cached = byId.get(task.id)
-          if (cached && cached.eventCount !== task.eventCount) cached.eventCount = task.eventCount
+        for (const id of cloned) {
+          const task = tasks.get(id)
+          const cached = this.cachedById.get(id)
+          if (task && cached && cached.eventCount !== task.eventCount) cached.eventCount = task.eventCount
         }
       }
       return result
@@ -650,7 +685,10 @@ export class TaskStore {
   /** 单任务读取。返回对象与内存权威文档共享（缓存命中路径）：调用方**只读**，
    *  任何改动必须走事务（update/appendEvent…）——原地改返回对象会驻留缓存直到
    *  下一次磁盘身份变化，且可能随事务落盘（静默数据腐坏，现行调用面已审计为零）。 */
-  get(id: string): Task | undefined { return this.readDocument(id).tasks.find((task) => task.id === id) }
+  get(id: string): Task | undefined {
+    this.readDocument(id)
+    return this.cachedById.get(id)
+  }
 
   /** 进程内投影消费口（IssueStore 注入用）：权威文档 + 磁盘身份。缓存命中零读盘；
    *  他进程写盘（sidecar）在下次调用时自动重载一次并换新身份。文档为共享缓存对象，
@@ -809,11 +847,38 @@ export class TaskStore {
   deleteIf(id: string, expected: TaskExpectation): boolean { return this.transaction((tx) => tx.delete(id, expected)) }
 
   appendEvent(id: string, event: Omit<TaskEvent, 'seq'>, expected: TaskExpectation = {}): TaskEvent | null {
-    return this.transactionWithCountScope((tx) => tx.appendEvent(id, event, expected), id)
+    return withStorageTransaction(this.userDataDir, () => {
+      this.readDocument(id)
+      const task = this.cachedById.get(id)
+      if (!task || !matchesTask(task, expected)) return null
+      const log = this.eventLog(id)
+      const full = log.append(event)
+      if (full && isTaskEventDurable(full)) {
+        task.eventCount = log.count()
+        this.pendingSnapshots.add(id)
+        this.indexDirty = true
+        this.scheduleFlush(1000)
+      }
+      return full
+    })
   }
 
   appendEvents(id: string, events: readonly Omit<TaskEvent, 'seq'>[], expected: TaskExpectation = {}): TaskEvent[] {
-    return this.transactionWithCountScope((tx) => tx.appendEvents(id, events, expected), id)
+    if (events.length === 0) return []
+    return withStorageTransaction(this.userDataDir, () => {
+      this.readDocument(id)
+      const task = this.cachedById.get(id)
+      if (!task || !matchesTask(task, expected)) return []
+      const log = this.eventLog(id)
+      const full = log.appendBatch(events)
+      if (full.some(isTaskEventDurable)) {
+        task.eventCount = log.count()
+        this.pendingSnapshots.add(id)
+        this.indexDirty = true
+        this.scheduleFlush(1000)
+      }
+      return full
+    })
   }
 
   flush() {
@@ -828,16 +893,23 @@ export class TaskStore {
           && !cached.pendingTaskSnapshots?.length && !cached.pendingTaskDeletes?.length) return
       }
       withStorageTransaction(this.userDataDir, () => {
-        const document = this.readDocumentForWrite(false)
+        const document = this.copyDocumentShallow(this.readDocument(false))
         let dirty = this.indexDirty
-        for (const task of document.tasks) {
-          const count = this.eventLog(task.id).count()
-          if (count !== task.eventCount) {
-            task.eventCount = count
-            this.pendingSnapshots.add(task.id)
+        const byId = new Map(document.tasks.map((task) => [task.id, task]))
+        const candidateIds = new Set<string>([...this.pendingSnapshots, ...this.logs.keys()])
+        for (const id of candidateIds) {
+          const current = byId.get(id)
+          if (!current) continue
+          const count = this.eventLog(id).count()
+          if (count !== current.eventCount) {
+            const copy = structuredClone(current)
+            copy.eventCount = count
+            byId.set(id, copy)
+            this.pendingSnapshots.add(id)
             dirty = true
           }
         }
+        if (dirty) document.tasks = [...byId.values()]
         this.retainSnapshotWork(document)
         if (dirty || document.pendingTaskSnapshots?.length || document.pendingTaskDeletes?.length) this.saveIndex(document)
         this.indexDirty = false
@@ -857,6 +929,7 @@ export class TaskStore {
 
   reload() {
     this.logs.clear()
+    this.cachedById.clear()
     this.cachedDocument = undefined
     this.cachedIndexIdentity = undefined
     this.readDocument()
@@ -894,12 +967,15 @@ export class TaskStore {
 
   truncateEvents(id: string, keepThroughSeq: number, expected: TaskExpectation = {}): boolean {
     return withStorageTransaction(this.userDataDir, () => {
-      const document = this.readDocumentForWrite()
-      const task = document.tasks.find((item) => item.id === id)
-      if (!task || !matchesTask(task, expected)) return false
+      const document = this.copyDocumentShallow(this.readDocument())
+      const index = document.tasks.findIndex((item) => item.id === id)
+      const current = index >= 0 ? document.tasks[index] : undefined
+      if (!current || !matchesTask(current, expected)) return false
       const kept = this.eventLog(id).truncate(keepThroughSeq)
       if (!kept) return false
+      const task = structuredClone(current)
       task.eventCount = kept.length
+      document.tasks[index] = task
       this.pendingSnapshots.add(id)
       this.indexDirty = true
       this.scheduleFlush()
@@ -911,7 +987,8 @@ export class TaskStore {
   }
 
   readEvents(id: string, afterSeq = 0, limit = 5000): TaskEvent[] {
-    if (!this.readDocument(false).tasks.some((task) => task.id === id)) return []
+    this.readDocument(false)
+    if (!this.cachedById.has(id)) return []
     return this.eventLog(id).read(afterSeq, limit)
   }
 }

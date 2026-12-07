@@ -27,7 +27,6 @@ import type {
 } from '../shared/extensions'
 import type { AgentDeckApi, AgentInfo, AgentModelCatalog, AgentRevisionRecord, FileDiffResult, GoalCheckpointInput, GoalCreateInput, IpcResult, IssueForkInput, IssueForkResult, MeetingCreateInput, PermissionRequest, PresetInfo, RuleScope, SidecarSnapshot, TaskCreateInput, UpdateChannel, UpdateStateSnapshot, WorkerReviewRecord, WorkerReviewSummary, WorktreePruneOptions, WorkspaceEntriesResult, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult } from '../shared/contracts'
 import type { OAuthStartResult, OAuthStatusResult, PresetProbeResult, SubscriptionAccountView, SubscriptionProvider } from '../shared/subscriptions'
-import type { PackAssets, PetDragPosition, PetGenDone, PetGenProgress, PetGenStartInput, PetSayPayload, PetStateSnapshot, PetThrowVelocity, PetWindowEvent } from '../shared/pet'
 
 // 就绪屏障（启动契约，与主进程 initMain 的 app:ready 对应）：窗口先出、壳先画，
 // 数据面（sidecar 握手、store 水合、启动对账、IPC 注册）完成前，所有 invoke 在此
@@ -294,67 +293,6 @@ const api: AgentDeckApi = {
       const h = (_e: unknown, snapshot: SidecarSnapshot) => cb(snapshot)
       ipcRenderer.on('sidecar:status', h)
       return () => ipcRenderer.removeListener('sidecar:status', h)
-    }
-  },
-  pet: {
-    getState: (): Promise<PetStateSnapshot | null> => invoke('pet:get-state'),
-    setEnabled: (on: boolean): Promise<PetStateSnapshot | null> => invoke('pet:set-enabled', on),
-    setPack: (packId: string): Promise<PetStateSnapshot | null> => invoke('pet:set-pack', packId),
-    getPackAssets: (packId: string): Promise<PackAssets | null> => invoke('pet:get-pack-assets', packId),
-    sendChat: (text: string): Promise<PetSayPayload | null> => invoke('pet:send-chat', text),
-    setPersona: (text: string): Promise<PetStateSnapshot | null> => invoke('pet:set-persona', text),
-    setAutonomy: (sec: number): Promise<PetStateSnapshot | null> => invoke('pet:set-autonomy', sec),
-    setPreset: (presetId: string, model?: string): Promise<PetStateSnapshot | null> => invoke('pet:set-preset', presetId, model),
-    setZoom: (zoom: number): Promise<PetStateSnapshot | null> => invoke('pet:set-zoom', zoom),
-    feed: (foodId: string): Promise<PetStateSnapshot | null> => invoke('pet:feed', foodId),
-    openSettingsWindow: (): Promise<void> => invoke('pet:open-settings-window'),
-    genStart: (input: PetGenStartInput): Promise<{ ok: boolean; error?: string }> => invoke('pet:gen-start', input),
-    genCancel: (): Promise<{ ok: boolean }> => invoke('pet:gen-cancel'),
-    windowEvent: (event: PetWindowEvent): void => ipcRenderer.send('pet:window-event', event),
-    onSay: (cb: (say: PetSayPayload) => void) => {
-      const h = (_e: unknown, say: PetSayPayload) => cb(say)
-      ipcRenderer.on('pet:say', h)
-      return () => ipcRenderer.removeListener('pet:say', h)
-    },
-    onState: (cb: (snapshot: PetStateSnapshot) => void) => {
-      const h = (_e: unknown, snapshot: PetStateSnapshot) => cb(snapshot)
-      ipcRenderer.on('pet:state', h)
-      return () => ipcRenderer.removeListener('pet:state', h)
-    },
-    onDrag: (cb: (position: PetDragPosition) => void) => {
-      const h = (_e: unknown, position: PetDragPosition) => cb(position)
-      ipcRenderer.on('pet:drag', h)
-      return () => ipcRenderer.removeListener('pet:drag', h)
-    },
-    onThrown: (cb: (velocity: PetThrowVelocity) => void) => {
-      const h = (_e: unknown, velocity: PetThrowVelocity) => cb(velocity)
-      ipcRenderer.on('pet:thrown', h)
-      return () => ipcRenderer.removeListener('pet:thrown', h)
-    },
-    onPackChanged: (cb: () => void) => {
-      const h = () => cb()
-      ipcRenderer.on('pet:pack-changed', h)
-      return () => ipcRenderer.removeListener('pet:pack-changed', h)
-    },
-    onMenuClosed: (cb: () => void) => {
-      const h = () => cb()
-      ipcRenderer.on('pet:menu-closed', h)
-      return () => ipcRenderer.removeListener('pet:menu-closed', h)
-    },
-    onGenProgress: (cb: (progress: PetGenProgress) => void) => {
-      const h = (_e: unknown, progress: PetGenProgress) => cb(progress)
-      ipcRenderer.on('pet:gen-progress', h)
-      return () => ipcRenderer.removeListener('pet:gen-progress', h)
-    },
-    onGenDone: (cb: (result: PetGenDone) => void) => {
-      const h = (_e: unknown, result: PetGenDone) => cb(result)
-      ipcRenderer.on('pet:gen-done', h)
-      return () => ipcRenderer.removeListener('pet:gen-done', h)
-    },
-    onGenError: (cb: (result: { packId: string; reason: string }) => void) => {
-      const h = (_e: unknown, result: { packId: string; reason: string }) => cb(result)
-      ipcRenderer.on('pet:gen-error', h)
-      return () => ipcRenderer.removeListener('pet:gen-error', h)
     }
   },
   updates: {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown, ChevronRight, FileText, FolderOpen, Folder, RefreshCw } from 'lucide-react'
 import { ui } from '../../ui/interaction-center'
 import { workspaceListEntries, workspaceReadFile } from '../../api'
@@ -10,24 +10,34 @@ import type { WorkspaceEntry } from '../../../../shared/contracts'
  * （workspace:readFile，realpath 防逃逸 + 512KB 上限 + 二进制嗅探）并以 file 页签
  * 打开（CodeViewer 语法高亮）。刷新按钮清缓存重拉（agent 执行后想看新产物）。
  */
-export function FilesPane({ taskId, workdir }: { taskId: string; workdir: string }) {
+export const FilesPane = memo(function FilesPane({ taskId, workdir }: { taskId: string; workdir: string }) {
   const [cache, setCache] = useState(new Map<string, WorkspaceEntry[]>())
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [loading, setLoading] = useState<string | null>(null)
   const [opening, setOpening] = useState<string | null>(null)
+  const mountedRef = useRef(true)
+  const inFlightRef = useRef(new Set<string>())
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
   const rootName = useMemo(() => workdir.split(/[\\/]/).filter(Boolean).pop() ?? workdir, [workdir])
 
   const load = useCallback(async (subdir: string) => {
+    if (inFlightRef.current.has(subdir)) return false
+    inFlightRef.current.add(subdir)
     setLoading(subdir)
     try {
       const result = await workspaceListEntries(workdir, subdir)
+      if (!mountedRef.current) return false
       setCache((current) => new Map(current).set(subdir, result.ok ? result.entries : []))
       return result.ok
     } catch {
-      setCache((current) => new Map(current).set(subdir, []))
+      if (mountedRef.current) setCache((current) => new Map(current).set(subdir, []))
       return false
     } finally {
-      setLoading(null)
+      inFlightRef.current.delete(subdir)
+      if (mountedRef.current) setLoading((current) => (current === subdir ? null : current))
     }
   }, [workdir])
 
@@ -100,4 +110,4 @@ export function FilesPane({ taskId, workdir }: { taskId: string; workdir: string
       {renderDir('', 0)}
     </div>
   </div>
-}
+})

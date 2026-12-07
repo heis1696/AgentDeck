@@ -91,6 +91,7 @@ interface OAuthSession {
   state: string
   redirectUri: string
   status: 'pending' | 'completed' | 'failed' | 'cancelled'
+  finishedAt?: number
   account?: SubscriptionAccountView
   error?: string
   server?: http.Server
@@ -760,7 +761,26 @@ export class SubscriptionManager {
 
   // ---- OAuth PKCE ----
 
+  private pruneSessions(): void {
+    if (this.sessions.size <= 10) return
+    const cutoff = this.now() - 5 * 60_000
+    for (const [id, session] of this.sessions) {
+      if (session.status !== 'pending' && (session.finishedAt ?? 0) <= cutoff) {
+        this.sessions.delete(id)
+      }
+    }
+    if (this.sessions.size > 30) {
+      for (const [id, session] of this.sessions) {
+        if (session.status !== 'pending') {
+          this.sessions.delete(id)
+          if (this.sessions.size <= 20) break
+        }
+      }
+    }
+  }
+
   async startOAuth(provider: 'claude' | 'codex'): Promise<OAuthStartResult> {
+    this.pruneSessions()
     if (provider !== 'claude' && provider !== 'codex') {
       return { ok: false, error: `暂不支持 ${provider} 一键 OAuth，请使用文件或 Token 导入` }
     }
@@ -794,6 +814,7 @@ export class SubscriptionManager {
       session.timer = setTimeout(() => {
         if (session.status === 'pending') {
           session.status = 'failed'
+          session.finishedAt = this.now()
           session.error = 'OAuth 登录会话已超时'
         }
       }, 10 * 60_000)
@@ -838,6 +859,7 @@ export class SubscriptionManager {
         const cbState = reqUrl.searchParams.get('state')
         if (errParam) {
           session.status = 'failed'
+          session.finishedAt = this.now()
           session.error = errParam
           res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' })
           res.end('<!doctype html><html><body style="font-family:sans-serif;padding:40px"><h2>授权失败</h2><p>可以关闭此页面并返回 AgentDeck 查看详情。</p></body></html>')
@@ -867,6 +889,7 @@ export class SubscriptionManager {
     session.timer = setTimeout(() => {
       if (session.status === 'pending') {
         session.status = 'failed'
+        session.finishedAt = this.now()
         session.error = 'OAuth 等待回调超时'
         this.cleanupSessionTransport(session)
       }
@@ -877,6 +900,7 @@ export class SubscriptionManager {
   }
 
   oauthStatus(sessionId: string): OAuthStatusResult {
+    this.pruneSessions()
     const session = this.sessions.get(sessionId)
     if (!session) return { status: 'not_found', error: 'OAuth 会话不存在' }
     return {
@@ -918,7 +942,10 @@ export class SubscriptionManager {
   cancelOAuth(sessionId: string): { ok: boolean } {
     const session = this.sessions.get(sessionId)
     if (!session) return { ok: true }
-    if (session.status === 'pending') session.status = 'cancelled'
+    if (session.status === 'pending') {
+      session.status = 'cancelled'
+      session.finishedAt = this.now()
+    }
     this.cleanupSessionTransport(session)
     return { ok: true }
   }
@@ -944,11 +971,13 @@ export class SubscriptionManager {
       await this.refreshOne(account)
       const view = toPublicView(account)
       session.status = 'completed'
+      session.finishedAt = this.now()
       session.account = view
       return { ok: true, account: view }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       session.status = 'failed'
+      session.finishedAt = this.now()
       session.error = msg
       return { ok: false, error: msg }
     }

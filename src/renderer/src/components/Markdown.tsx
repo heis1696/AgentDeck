@@ -3,10 +3,14 @@
 //   <delegate to reason>派单</delegate>、<continue start>硬切简报</continue>、
 //   <round outcome reason/>自评、<review of verdict note/>审核
 // 围栏代码块走内置高亮器（零依赖）+ 语言标签 + 一键复制卡片
-import { isValidElement, memo, useMemo, useState, type ReactNode } from 'react'
+import { isValidElement, memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { BrainCircuit, Check, ChevronRight, Copy, FastForward, MessageSquare, RotateCcw, Search, Zap } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+
+const REMARK_PLUGINS = [remarkGfm]
+const MAX_HIGHLIGHT_CHARS = 48_000
+const MAX_HIGHLIGHT_LINES = 1500
 
 // 协议标签统一识别（宽容版）：delegate / continue 成对，round / review 自闭合（漏写斜杠也认）。
 // 只要文本里出现协议标签，就一定在进入 ReactMarkdown 前被消费成卡片/芯片——本项目未启用
@@ -486,9 +490,10 @@ function tokenize(code: string, lang: string): [TokType | 'plain', string][] {
   return out
 }
 
-function highlighted(code: string, lang?: string): ReactNode {
+function highlighted(code: string, lang?: string, lineCount?: number): ReactNode {
   const canonical = lang ? LANG_ALIAS[lang] : undefined
   if (!canonical) return code
+  if (code.length > MAX_HIGHLIGHT_CHARS || (lineCount ?? 0) > MAX_HIGHLIGHT_LINES) return code
   return tokenize(code, canonical).map(([type, text], index) =>
     type === 'plain' ? text : <span key={index} className={`tok-${type}`}>{text}</span>
   )
@@ -497,12 +502,20 @@ function highlighted(code: string, lang?: string): ReactNode {
 // 代码卡片：头部语言标签 + 行数 + 一键复制，正文高亮
 function CodeCard({ code, lang }: { code: string; lang?: string }) {
   const [copied, setCopied] = useState(false)
-  const body = useMemo(() => highlighted(code, lang), [code, lang])
+  const copyTimerRef = useRef<number | undefined>(undefined)
+  useEffect(() => () => {
+    if (copyTimerRef.current !== undefined) window.clearTimeout(copyTimerRef.current)
+  }, [])
   const lineCount = useMemo(() => (code ? code.split('\n').length : 0), [code])
+  const body = useMemo(() => highlighted(code, lang, lineCount), [code, lang, lineCount])
   const copy = () => {
     void navigator.clipboard.writeText(code).then(() => {
       setCopied(true)
-      window.setTimeout(() => setCopied(false), 1400)
+      if (copyTimerRef.current !== undefined) window.clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = undefined
+        setCopied(false)
+      }, 1400)
     })
   }
   return (
@@ -655,7 +668,7 @@ function pushMarkdown(mdText: string, nodes: ReactNode[]) {
 function pushRawMarkdown(mdText: string, nodes: ReactNode[]) {
   if (!mdText) return
   nodes.push(
-    <ReactMarkdown key={nodes.length} remarkPlugins={[remarkGfm]} components={MD_COMPONENTS}>
+    <ReactMarkdown key={nodes.length} remarkPlugins={REMARK_PLUGINS} components={MD_COMPONENTS}>
       {mdText}
     </ReactMarkdown>
   )

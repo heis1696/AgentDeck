@@ -83,7 +83,10 @@ export class MeetingTurnsController {
           cursors.add(cursor)
         } while (true)
         if (latestVersion === undefined || previousVersion !== null && latestVersion < previousVersion) throw new Error('会议发言水位不能回退')
-        this.emit({ turns: mergeMeetingTurns(this.snapshot.turns, incoming), latestVersion, initialized: true, loading: false, error: null })
+        const turns = incoming.length === 0 && this.snapshot.initialized && latestVersion === previousVersion && this.snapshot.error === null
+          ? this.snapshot.turns
+          : mergeMeetingTurns(this.snapshot.turns, incoming)
+        this.emit({ turns, latestVersion, initialized: true, loading: false, error: null })
       } catch (cause) {
         this.emit({ loading: false, error: cause instanceof Error ? cause.message : String(cause) })
       }

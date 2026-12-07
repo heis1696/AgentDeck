@@ -624,6 +624,7 @@ export class TaskRunner {
       this.runMemoryCreates.delete(taskId)
       this.activeMeetingTurns.delete(taskId)
       this.taskWorkspaceKeys.delete(taskId)
+      this.taskWorkspaceRules.delete(taskId)
       this.taskLargeRepoHints.delete(taskId)
     }
     this.delegateLedger.purge(taskId, scope)

@@ -916,6 +916,10 @@ export class GoalController {
         goalSnapshot: { ...currentGoal, acceptanceCriteria: currentGoal.acceptanceCriteria?.map((criterion) => ({ ...criterion })) }
       })
     }
+    if (decision.status === 'completed' || decision.status === 'failed' || decision.status === 'cancelled') {
+      this.toolWindows.delete(goal.id)
+      this.doomLoopNotified.delete(goal.id)
+    }
     // v2：续轮引擎（首选同会话续聊 continueTask，兜底 launchNext 新任务）
     if (decision.shouldContinue && decision.status === 'active') {
       const next = this.goals.get(goal.id)

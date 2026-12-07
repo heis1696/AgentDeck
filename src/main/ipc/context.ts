@@ -12,7 +12,6 @@ import type { AgentBackend } from '../backends/types'
 import type { AppSettings, RunTrigger, Task } from '../../shared/types'
 import type { SidecarManager } from '../sidecar'
 import type { HotUpdater } from '../hot/updater'
-import type { PetController } from '../pet'
 import type { TriageBroker } from '../thinking-triage'
 import type { SubscriptionManager } from '../subscriptions'
 import type { AgentRevisionStore, TeamEvolutionService, WorkerReviewStore } from '../team-evolution'
@@ -36,8 +35,6 @@ export interface IpcContext {
   readonly zcode: AgentBackend
   /** Optional business-brain sidecar. Legacy/test contexts may omit it. */
   readonly sidecar?: SidecarManager
-  /** Optional desktop-pet controller. Legacy/test contexts may omit it. */
-  readonly pet?: PetController
   /** Optional triage broker for dynamic thinking assessment cancellation on shutdown. */
   readonly triageBroker?: TriageBroker
   /** Optional subscription/OAuth credential manager (usage quota & API preset probe). */

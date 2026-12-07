@@ -227,12 +227,14 @@ export function readJsonFile<T>(file: string, fallback: T): T {
 }
 
 /** The destination remains valid when write, fsync or rename fails.
- *  - `mode`：tmp 写入与改盘后的权限位；给了就 rename 后再 chmod 兜底（对抗 umask 抠位），不给则保持既有的 0600 默认、不做 chmod。 */
-export function atomicWriteJson(file: string, value: unknown, options: { mode?: number } = {}): void {
+ *  - `mode`：tmp 写入与改盘后的权限位；给了就 rename 后再 chmod 兜底（对抗 umask 抠位），不给则保持既有的 0600 默认、不做 chmod。
+ *  - `compact`：大型索引文件使用紧凑 JSON 序列化，跳过缩进排版开销。 */
+export function atomicWriteJson(file: string, value: unknown, options: { mode?: number; compact?: boolean } = {}): void {
   fs.mkdirSync(path.dirname(file), { recursive: true })
   const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`
+  const serialized = options.compact ? JSON.stringify(value) : JSON.stringify(value, null, 2)
   try {
-    fs.writeFileSync(temporary, JSON.stringify(value, null, 2), { encoding: 'utf8', flag: 'wx', mode: options.mode ?? 0o600 })
+    fs.writeFileSync(temporary, serialized, { encoding: 'utf8', flag: 'wx', mode: options.mode ?? 0o600 })
     const fd = fs.openSync(temporary, 'r+')
     try { fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
     fs.renameSync(temporary, file)

@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { memo, useMemo } from 'react'
 
 /** unified diff 的一行 */
 interface DiffLine {
@@ -6,7 +6,7 @@ interface DiffLine {
   text: string
 }
 
-interface DiffFile {
+export interface DiffFile {
   name: string
   lines: DiffLine[]
   adds: number
@@ -54,20 +54,23 @@ export function parseDiff(diff: string): DiffFile[] {
 }
 
 /** git diff 按行染色渲染（零依赖） */
-export function DiffView({ diff }: { diff: string }) {
-  const files = useMemo(() => parseDiff(diff), [diff])
-  let total = 0
-  let truncated = false
-  const shown: DiffFile[] = []
-  for (const file of files) {
-    const remaining = MAX_RENDER_LINES - total
-    if (remaining === 0) { truncated = true; break }
-    const lines = file.lines.slice(0, remaining)
-    // Preserve full-file counts even when only part of its contents is visible.
-    shown.push({ ...file, lines })
-    total += lines.length
-    if (lines.length < file.lines.length) { truncated = true; break }
-  }
+export const DiffView = memo(function DiffView({ diff, parsedFiles }: { diff: string; parsedFiles?: DiffFile[] }) {
+  const files = useMemo(() => parsedFiles ?? parseDiff(diff), [parsedFiles, diff])
+  const { shown, truncated } = useMemo(() => {
+    let total = 0
+    let isTruncated = false
+    const list: DiffFile[] = []
+    for (const file of files) {
+      const remaining = MAX_RENDER_LINES - total
+      if (remaining === 0) { isTruncated = true; break }
+      const lines = file.lines.slice(0, remaining)
+      // Preserve full-file counts even when only part of its contents is visible.
+      list.push({ ...file, lines })
+      total += lines.length
+      if (lines.length < file.lines.length) { isTruncated = true; break }
+    }
+    return { shown: list, truncated: isTruncated }
+  }, [files])
 
   if (!shown.length) return <div className="list-empty">无改动</div>
   return (
@@ -95,4 +98,4 @@ export function DiffView({ diff }: { diff: string }) {
       {truncated && <div className="list-empty">diff 过长，仅渲染前 {MAX_RENDER_LINES} 行（完整内容见仓库）</div>}
     </div>
   )
-}
+})

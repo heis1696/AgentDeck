@@ -2,7 +2,8 @@ import { useEffect, useMemo, useState } from 'react'
 import { BrainCircuit, Eye, FileText, Square, Terminal } from 'lucide-react'
 import type { InnerCouncilMemberRecord, InnerCouncilMemberStatus, InnerCouncilRecord, InnerCouncilStatus } from '../../../../shared/inner-council'
 import type { Task } from '../../../../shared/types'
-import { bridge, fmtDuration } from '../../api'
+import { bridge } from '../../api'
+import { ElapsedTime } from '../../ui/ElapsedTime'
 import { ui } from '../../ui/interaction-center'
 import { Markdown } from '../Markdown'
 import { WorkerPane } from './WorkerPane'
@@ -43,7 +44,6 @@ export function CouncilPane({ councilId, taskId, tasks, onOpen, dockRootId, vari
   const [stageRound, setStageRound] = useState<1 | 2 | 'summary'>(1)
   const [selectedMemberId, setSelectedMemberId] = useState<string | null>(null)
   const [cancelling, setCancelling] = useState(false)
-  const [now, setNow] = useState(() => Date.now())
 
   useEffect(() => {
     setActiveCouncilId(councilId)
@@ -92,13 +92,6 @@ export function CouncilPane({ councilId, taskId, tasks, onOpen, dockRootId, vari
     }
   }, [activeCouncilId, taskId])
 
-  useEffect(() => {
-    if (council?.status !== 'running') return
-    setNow(Date.now())
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
-  }, [council?.status])
-
   const selectedMember: InnerCouncilMemberRecord | null = useMemo(() => {
     if (!council?.members.length) return null
     return council.members.find((m) => m.id === selectedMemberId) ?? council.members[0]
@@ -134,7 +127,6 @@ export function CouncilPane({ councilId, taskId, tasks, onOpen, dockRootId, vari
     return <div className="council-pane council-pane-empty" role="status">未找到该脑内会议记录，可能已随任务清理。</div>
   }
 
-  const elapsed = Math.max(0, (council.endedAt ?? now) - council.createdAt)
   const roundIndices: Array<1 | 2> = council.plannedRounds === 2 && (council.currentRound === 2 || council.members.some((m) => m.rounds.length > 1))
     ? [1, 2]
     : [1]
@@ -184,7 +176,7 @@ export function CouncilPane({ councilId, taskId, tasks, onOpen, dockRootId, vari
             {council.status === 'running' ? ` · 第 ${council.currentRound}/${council.plannedRounds} 轮` : ` · ${council.plannedRounds} 轮`}
           </span>
           <span className="council-meta-item">{council.members.length} 位成员</span>
-          <span className="council-meta-item">⏱ {fmtDuration(elapsed)}</span>
+          <span className="council-meta-item">⏱ <ElapsedTime startedAt={council.createdAt} endedAt={council.endedAt} running={council.status === 'running'} fallback="0s" /></span>
           <span className="council-meta-readonly">只读会诊 · 零文件改动</span>
         </div>
         <div className="council-subtabs" role="tablist" aria-label="脑内会议视图">

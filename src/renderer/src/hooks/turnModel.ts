@@ -1,4 +1,4 @@
-import { useMemo } from 'react'
+import { useMemo, useRef } from 'react'
 import { extractProtocolAction, type ProtocolActionData, type Task, type TaskEvent } from '../../../shared/types'
 
 export type TurnItem =
@@ -88,8 +88,7 @@ function absorbFinalFragments(turn: Turn, finalText: string, compact: (value: st
  * 展示层若把每次复述都卡片化，看起来就像派了多单。按同款 key 跨回合去重：
  * 首次出现保留卡片，之后重复的整段剥掉、只留周围正文，展示与执行语义对齐。
  */
-function dedupeDelegateCards(turns: Turn[]) {
-  const seen = new Set<string>()
+function dedupeDelegateCards(turns: Turn[], seen = new Set<string>()) {
   for (const turn of turns) {
     for (const item of turn.items) {
       if ((item.type !== 'text' && item.type !== 'final') || !item.text.includes('<delegate')) continue
@@ -103,12 +102,18 @@ function dedupeDelegateCards(turns: Turn[]) {
   }
 }
 
-export function buildTurns(events: TaskEvent[], prompt = ''): Turn[] {
+function buildTurnsIndexed(
+  events: readonly TaskEvent[],
+  prompt = '',
+  seenDelegates?: Set<string>
+): { turns: Turn[]; starts: number[] } {
   const list: Turn[] = []
+  const starts: number[] = []
   let current: Turn | null = null
-  const open = (userText: string | null, firstSeq: number) => {
+  const open = (userText: string | null, firstSeq: number, eventIndex: number) => {
     current = { userText, firstSeq, items: [], sysNotes: [], usage: null, done: false, streamed: '' }
     list.push(current)
+    starts.push(eventIndex)
     return current
   }
   const closeText = (turn: Turn) => {
@@ -137,9 +142,10 @@ export function buildTurns(events: TaskEvent[], prompt = ''): Turn[] {
     }
     turn.items.push({ type: 'work', work: [event] })
   }
-  for (const event of events) {
+  for (let eventIndex = 0; eventIndex < events.length; eventIndex++) {
+    const event = events[eventIndex]
     if (event.kind === 'user') {
-      open(event.text ?? '', event.seq)
+      open(event.text ?? '', event.seq, eventIndex)
       continue
     }
     const protocolAction = extractProtocolAction(event)
@@ -147,13 +153,13 @@ export function buildTurns(events: TaskEvent[], prompt = ''): Turn[] {
       if (current && (current.items.length > 0 || current.done)) {
         closeText(current)
         current.done = true
-        current = open(null, event.seq)
+        current = open(null, event.seq, eventIndex)
       }
-      const nextTurn = current ?? open(null, event.seq)
+      const nextTurn = current ?? open(null, event.seq, eventIndex)
       nextTurn.sysNotes.push(event.text ?? '')
       continue
     }
-    let turn = current ?? open(null, event.seq)
+    let turn = current ?? open(null, event.seq, eventIndex)
     if (
       turn.done
       && (
@@ -164,7 +170,7 @@ export function buildTurns(events: TaskEvent[], prompt = ''): Turn[] {
         || (event.kind === 'status' && CLI_TURN_INIT_RE.test(event.text ?? ''))
       )
     ) {
-      turn = open(null, event.seq)
+      turn = open(null, event.seq, eventIndex)
     }
     if (protocolAction) {
       closeText(turn)
@@ -213,14 +219,99 @@ export function buildTurns(events: TaskEvent[], prompt = ''): Turn[] {
       pushWork(turn, event)
     }
   }
-  dedupeDelegateCards(list)
+  dedupeDelegateCards(list, seenDelegates)
   if (list.length && list[0].userText == null) list[0].userText = prompt || null
-  if (!list.length && prompt) list.push({ userText: prompt, firstSeq: 0, items: [], sysNotes: [], usage: null, done: false, streamed: '' })
-  return list
+  if (!list.length && prompt) {
+    list.push({ userText: prompt, firstSeq: 0, items: [], sysNotes: [], usage: null, done: false, streamed: '' })
+    starts.push(0)
+  }
+  return { turns: list, starts }
+}
+
+export function buildTurns(events: TaskEvent[], prompt = ''): Turn[] {
+  return buildTurnsIndexed(events, prompt).turns
+}
+
+function collectSeenDelegates(turns: readonly Turn[]): Set<string> {
+  const seen = new Set<string>()
+  for (const turn of turns) {
+    for (const item of turn.items) {
+      if ((item.type !== 'text' && item.type !== 'final') || !item.text.includes('<delegate')) continue
+      DELEGATE_BLOCK_RE.lastIndex = 0
+      let match: RegExpExecArray | null
+      while ((match = DELEGATE_BLOCK_RE.exec(item.text)) !== null) {
+        const key = `${match[1].match(DELEGATE_TO_ATTR_RE)?.[1] ?? ''}\n${match[2].trim()}`
+        seen.add(key)
+      }
+    }
+  }
+  return seen
 }
 
 export function useTurnModel(events: TaskEvent[], prompt: string) {
-  return useMemo(() => buildTurns(events, prompt), [events, prompt])
+  const cacheRef = useRef<{
+    events: TaskEvent[]
+    firstEvent: TaskEvent | undefined
+    lastEvent: TaskEvent | undefined
+    eventLength: number
+    prompt: string
+    turns: Turn[]
+    starts: number[]
+  } | null>(null)
+
+  return useMemo(() => {
+    const prev = cacheRef.current
+    if (
+      prev
+      && prev.prompt === prompt
+      && prev.eventLength > 0
+      && events.length >= prev.eventLength
+      && events[0] === prev.firstEvent
+      && events[prev.eventLength - 1] === prev.lastEvent
+    ) {
+      if (events.length === prev.eventLength && events === prev.events) {
+        return prev.turns
+      }
+      if (events.length === prev.eventLength) {
+        return prev.turns
+      }
+      const prefixEnd = Math.max(0, prev.turns.length - 2)
+      const tailEventStart = prev.starts[prefixEnd] ?? 0
+      const prefix = prefixEnd > 0 ? prev.turns.slice(0, prefixEnd) : []
+      const seenDelegates = prefix.length > 0 ? collectSeenDelegates(prefix) : undefined
+      const { turns: tailTurns, starts: tailStarts } = buildTurnsIndexed(
+        events.slice(tailEventStart),
+        prefixEnd === 0 ? prompt : '',
+        seenDelegates
+      )
+      const mergedTurns = prefix.length > 0 ? [...prefix, ...tailTurns] : tailTurns
+      const mergedStarts = prefixEnd > 0
+        ? [...prev.starts.slice(0, prefixEnd), ...tailStarts.map((idx) => idx + tailEventStart)]
+        : tailStarts
+      cacheRef.current = {
+        events,
+        firstEvent: events[0],
+        lastEvent: events[events.length - 1],
+        eventLength: events.length,
+        prompt,
+        turns: mergedTurns,
+        starts: mergedStarts
+      }
+      return mergedTurns
+    }
+
+    const built = buildTurnsIndexed(events, prompt)
+    cacheRef.current = {
+      events,
+      firstEvent: events[0],
+      lastEvent: events[events.length - 1],
+      eventLength: events.length,
+      prompt,
+      turns: built.turns,
+      starts: built.starts
+    }
+    return built.turns
+  }, [events, prompt])
 }
 
 export function navSummary(turn: Turn, index: number): string {

@@ -4,15 +4,15 @@ import { ipcMain } from 'electron'
 import os from 'node:os'
 import path from 'node:path'
 import {
+  batchHookStates,
+  batchMcpStates,
   claudeConfigFile,
   claudeMcpContainer,
-  hookState,
   installHookToClaude,
   installHookToZcode,
   installMcpToClaude,
   installMcpToCodex,
   installMcpToZcode,
-  mcpState,
   setClaudePluginEnabled,
   uninstallHookFromClaude,
   uninstallHookFromZcode,
@@ -26,7 +26,7 @@ import { assertHookEvents, deleteHook, listHooks, readHook, saveHook } from '../
 import { marketplaceStatus, pluginInventory, registeredMarketplaces } from '../plugin-inventory'
 import { installClaudePlugin, uninstallClaudePlugin } from '../plugin-cli'
 import { EXTENSION_CATALOG } from '../extension-catalog'
-import { addSource, browseSource, importSkillFromSource, installSkillsFromUrl, listMarketplacePlugins, listSkillGroups, listSources, quickAddSource, registerMarketplaceAsset, removeSource, syncSource } from '../sources'
+import { addSourceAsync, browseSource, importSkillFromSource, installSkillsFromUrlAsync, listMarketplacePlugins, listSkillGroups, listSources, quickAddSourceAsync, registerMarketplaceAsset, removeSource, syncSourceAsync } from '../sources'
 import { ensureSharedDir } from '../skills'
 import { assertKeys, optionalRawString, parseContent, parseId, record } from '../ipc-validation'
 import type { HookTarget, McpTarget } from '../../shared/extensions'
@@ -87,10 +87,7 @@ export function registerExtensionsIpc(ctx: IpcContext) {
   ipcMain.handle('mcp:targets', () => {
     ensureSharedDir(ctx.sharedDir)
     const targets = MCP_TARGET_IDS.map((id) => mcpTargetById(id))
-    const states: Record<string, Record<string, string>> = {}
-    for (const server of listMcp(ctx.sharedDir)) {
-      states[server.name] = Object.fromEntries(targets.map((target) => [target.id, mcpState(home(), target.id, server.name, server.transport)]))
-    }
+    const states = batchMcpStates(home(), MCP_TARGET_IDS, listMcp(ctx.sharedDir))
     return { targets, states }
   })
   ipcMain.handle('mcp:install', (_e, name: unknown, targetId: unknown) => {
@@ -148,10 +145,7 @@ export function registerExtensionsIpc(ctx: IpcContext) {
   ipcMain.handle('hooks:targets', () => {
     ensureSharedDir(ctx.sharedDir)
     const targets = HOOK_TARGET_IDS.map((id) => hookTargetById(id))
-    const states: Record<string, Record<string, string>> = {}
-    for (const hook of listHooks(ctx.sharedDir)) {
-      states[hook.name] = Object.fromEntries(targets.map((target) => [target.id, hookState(home(), target.id, hook.events)]))
-    }
+    const states = batchHookStates(home(), HOOK_TARGET_IDS, listHooks(ctx.sharedDir))
     return { targets, states }
   })
   ipcMain.handle('hooks:install', (_e, name: unknown, targetId: unknown) => {
@@ -223,18 +217,18 @@ export function registerExtensionsIpc(ctx: IpcContext) {
     return { groups: listSkillGroups(ctx.sharedDir) }
   })
   ipcMain.handle('sources:add', (_e, ref: unknown, name: unknown) => {
-    return addSource(ctx.sharedDir, parseContent(ref, 'ref'), optionalRawString(name, 'name'))
+    return addSourceAsync(ctx.sharedDir, parseContent(ref, 'ref'), optionalRawString(name, 'name'))
   })
   ipcMain.handle('sources:quick-add', (_e, ref: unknown, name: unknown) => {
-    return quickAddSource(ctx.sharedDir, parseContent(ref, 'ref'), optionalRawString(name, 'name'))
+    return quickAddSourceAsync(ctx.sharedDir, parseContent(ref, 'ref'), optionalRawString(name, 'name'))
   })
   // §8.6 从 URL 一键装技能（校验同 sources:add 的 ref）
-  ipcMain.handle('skills:install-from-url', (_e, ref: unknown) => installSkillsFromUrl(ctx.sharedDir, parseContent(ref, 'ref')))
+  ipcMain.handle('skills:install-from-url', (_e, ref: unknown) => installSkillsFromUrlAsync(ctx.sharedDir, parseContent(ref, 'ref')))
   ipcMain.handle('sources:remove', (_e, id: unknown) => {
     removeSource(ctx.sharedDir, parseId(id, 'id'))
     return { ok: true }
   })
-  ipcMain.handle('sources:sync', (_e, id: unknown) => syncSource(ctx.sharedDir, parseId(id, 'id')))
+  ipcMain.handle('sources:sync', (_e, id: unknown) => syncSourceAsync(ctx.sharedDir, parseId(id, 'id')))
   ipcMain.handle('sources:browse', (_e, id: unknown) => ({ assets: browseSource(ctx.sharedDir, parseId(id, 'id')) }))
   ipcMain.handle('sources:import-skill', (_e, id: unknown, relPath: unknown) => {
     return importSkillFromSource(ctx.sharedDir, parseId(id, 'id'), parseContent(relPath, 'relPath'))

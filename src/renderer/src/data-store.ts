@@ -33,6 +33,7 @@ export interface DeltaList<T> {
 
 export function createDeltaList<T>(idOf: (item: T) => string, compare?: DeltaComparator<T>): DeltaList<T> {
   let items: T[] = []
+  let indexById = new Map<string, number>()
   const listeners = new Set<DeltaListener<T>>()
   let readSeq = 0
   // 只有「最新读」会落地快照：active 记录它的序号，在途期间增量进缓冲等重放；
@@ -40,35 +41,64 @@ export function createDeltaList<T>(idOf: (item: T) => string, compare?: DeltaCom
   let active: number | null = null
   let buffered: DeltaOp<T>[] = []
 
+  const rebuildIndex = () => {
+    const next = new Map<string, number>()
+    for (let i = 0; i < items.length; i++) next.set(idOf(items[i]), i)
+    indexById = next
+  }
+
   const emit = () => { for (const listener of listeners) listener(items) }
   /** 有序模式下的插入位：第一个排在新条目前面的位置（相等的排在既有等值条目之后，近似稳定序） */
   const positionFor = (item: T): number => {
     if (!compare) return items.length
-    let index = 0
-    while (index < items.length && compare(item, items[index]) >= 0) index++
-    return index
+    let lo = 0
+    let hi = items.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (compare(item, items[mid]) >= 0) lo = mid + 1
+      else hi = mid
+    }
+    return lo
   }
   const insertAt = (item: T, at: number) => { items = [...items.slice(0, at), item, ...items.slice(at)] }
   const apply = (op: DeltaOp<T>, notify = true) => {
     if (op.kind === 'remove') {
-      const next = items.filter((item) => idOf(item) !== op.id)
-      if (next.length === items.length) return
-      items = next
+      const idx = indexById.get(op.id)
+      if (idx === undefined) return
+      items = [...items.slice(0, idx), ...items.slice(idx + 1)]
+      rebuildIndex()
     } else {
       const key = idOf(op.item)
-      const index = items.findIndex((item) => idOf(item) === key)
+      const index = indexById.get(key) ?? -1
       if (index >= 0) {
-        if (!compare || compare(items[index], op.item) === 0) {
-          items = items.map((item, itemIndex) => (itemIndex === index ? op.item : item))
+        if (!compare) {
+          const next = items.slice()
+          next[index] = op.item
+          items = next
         } else {
-          // 有序模式：更新可能改排序键（createdAt/updatedAt），摘除后按序插回
-          items = items.filter((_item, itemIndex) => itemIndex !== index)
-          insertAt(op.item, positionFor(op.item))
+          const prev = items[index]
+          const cmp = compare(prev, op.item)
+          const fitsNeighbors = cmp === 0 || (
+            (index === 0 || compare(op.item, items[index - 1]) >= 0)
+            && (index === items.length - 1 || compare(op.item, items[index + 1]) <= 0)
+          )
+          if (fitsNeighbors) {
+            const next = items.slice()
+            next[index] = op.item
+            items = next
+          } else {
+            // 有序模式：更新可能改排序键（createdAt/updatedAt），摘除后按序插回
+            items = [...items.slice(0, index), ...items.slice(index + 1)]
+            insertAt(op.item, positionFor(op.item))
+            rebuildIndex()
+          }
         }
       } else if (!compare) {
+        indexById.set(key, items.length)
         items = [...items, op.item]
       } else {
         insertAt(op.item, positionFor(op.item))
+        rebuildIndex()
       }
     }
     if (notify) emit()
@@ -81,6 +111,7 @@ export function createDeltaList<T>(idOf: (item: T) => string, compare?: DeltaCom
       const replay = buffered
       buffered = []
       items = [...snapshot]
+      rebuildIndex()
       for (const op of replay) apply(op, false)
       emit()
       return items
@@ -107,7 +138,7 @@ export function createDeltaList<T>(idOf: (item: T) => string, compare?: DeltaCom
       listeners.add(listener)
       return () => { listeners.delete(listener) }
     },
-    has: (id) => items.some((item) => idOf(item) === id),
+    has: (id) => indexById.has(id),
     get reading() { return active !== null },
     upsert: (item) => {
       const op: DeltaOp<T> = { kind: 'upsert', item }

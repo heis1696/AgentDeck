@@ -413,7 +413,7 @@ section('兼容转发：旧导出仍是同一个中心')
 
 /* --------------------------------------------------------- 结构回归（源码） */
 
-section('结构回归：导入环 / DOM 事件 / pet 路由')
+section('结构回归：导入环 / DOM 事件 / 路由')
 {
   const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8')
   const app = read('src/renderer/src/App.tsx')
@@ -423,12 +423,9 @@ section('结构回归：导入环 / DOM 事件 / pet 路由')
 
   ok(!/new CustomEvent|dispatchEvent|addEventListener\('agentdeck:dock'/.test(sideDock) && /ui\.dock\.open/.test(sideDock), 'SideDock 不再派发/监听 DOM 自定义事件（改走中心订阅）')
   ok(/export function openDockItem\(item: DockItem\): DockHandle \{\s*return ui\.dock\.open\(item\)/.test(sideDock) && /export function closeDockItem\(id: string\): boolean \{\s*return ui\.dock\.close\(id\)/.test(sideDock), 'openDockItem/closeDockItem 为纯转发（转发到中心）')
-  const petSettings = read('src/renderer/src/pet/PetSettingsPage.tsx')
-  ok(/from '\.\.\/ui\/Toasts'/.test(petSettings) && /toast\.success\(/.test(petSettings), 'pet/ 未改动：仍走 ui/Toasts 兼容导出（证明转发是必需的）')
   ok(!/new KeyboardEvent|dispatchEvent/.test(app), 'App 已移除模拟键盘与自定义事件派发')
   ok(!/setTimeout\(/.test(app), 'App 已移除 60ms 延时补派发')
   ok(/ui\.handleKey\(/.test(app) && /useInteractionSelector/.test(app), 'App 快捷键走交互中心，界面状态改为订阅读取')
-  ok(/\^#\\\/\?pet\$/.test(app) && /\^#\\\/\?pet-settings\$/.test(app), 'App 保留 #/pet 与 #/pet-settings 两个小助理路由')
   ok(!/from '\.\.\/ui\/SideDock'|from '\.\.\/\.\.\/ui\/SideDock'/.test(turnTimeline) && /ui\.dock\.update/.test(turnTimeline), 'TurnTimeline 不再 import SideDock（导入环已断），异步 diff 走 token 回写')
   ok(!/addEventListener\(FOCUS_WORKSPACE/.test(workspaceView) && /composerTick/.test(workspaceView), 'WorkspaceView 不再监听 DOM 事件，改用中心 composer 请求')
 

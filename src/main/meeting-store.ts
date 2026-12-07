@@ -382,13 +382,16 @@ export class MeetingStore {
     return { ...merged, body: nextBody, delivery: nextDelivery }
   }
 
-  getTurn(meetingId: string, turnId: string): MeetingTurnDetail | null {
-    const turn = this.findTurn(meetingId, turnId)
-    if (!turn) return null
+  private hydrateTurn(turn: MeetingTurn): MeetingTurnDetail {
     let detail: TurnBodyDocument | undefined
     let bodyError: string | undefined
-    try { detail = this.readDetail(meetingId, turnId) } catch (error) { bodyError = error instanceof Error ? error.message : String(error) }
-    return JSON.parse(JSON.stringify({ ...turn, body: detail?.body, bodyError, delivery: detail?.delivery ?? turn.delivery })) as MeetingTurnDetail
+    try { detail = this.readDetail(turn.meetingId, turn.id, turn.bodyVersion) } catch (error) { bodyError = error instanceof Error ? error.message : String(error) }
+    return structuredClone({ ...turn, body: detail?.body, bodyError, delivery: detail?.delivery ?? turn.delivery }) as MeetingTurnDetail
+  }
+
+  getTurn(meetingId: string, turnId: string): MeetingTurnDetail | null {
+    const turn = this.findTurn(meetingId, turnId)
+    return turn ? this.hydrateTurn(turn) : null
   }
 
   /**
@@ -415,7 +418,7 @@ export class MeetingStore {
     const page = rows.slice(0, limit)
     const last = page.at(-1)
     const hasMore = rows.length > page.length
-    return { meetingId, turns: page.map((turn) => this.getTurn(meetingId, turn.id)!), latestVersion, hasMore, nextCursor: hasMore && last ? Buffer.from(JSON.stringify({ v: MEETING_TURN_CURSOR_VERSION, meetingId, latestVersion, afterVersion, afterSequence: last.sequence ?? 0, round: last.round, turnId: last.id }), 'utf8').toString('base64url') : undefined }
+    return { meetingId, turns: page.map((turn) => this.hydrateTurn(turn)), latestVersion, hasMore, nextCursor: hasMore && last ? Buffer.from(JSON.stringify({ v: MEETING_TURN_CURSOR_VERSION, meetingId, latestVersion, afterVersion, afterSequence: last.sequence ?? 0, round: last.round, turnId: last.id }), 'utf8').toString('base64url') : undefined }
   }
 
   private decodeCursor(cursor: string): { meetingId: string; latestVersion: number; afterVersion?: number; afterSequence: number; round: number; turnId: string } {
@@ -432,13 +435,13 @@ export class MeetingStore {
     return path.join(this.bodiesRoot, meetingId, `${turnId}.json`)
   }
 
-  private readDetail(meetingId: string, turnId: string): TurnBodyDocument | undefined {
+  private readDetail(meetingId: string, turnId: string, expectedBodyVersion?: number): TurnBodyDocument | undefined {
     const file = this.bodyFile(meetingId, turnId)
     if (!file) return undefined
     try {
       const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as TurnBodyDocument
       if (parsed.schemaVersion !== MEETING_TURN_BODY_SCHEMA_VERSION || parsed.meetingId !== meetingId || parsed.turnId !== turnId || parsed.body !== undefined && typeof parsed.body !== 'string') throw new Error('Invalid meeting body')
-      const expected = this.findTurn(meetingId, turnId)?.bodyVersion
+      const expected = expectedBodyVersion !== undefined ? expectedBodyVersion : this.findTurn(meetingId, turnId)?.bodyVersion
       if ((expected !== undefined || parsed.bodyVersion !== undefined) && parsed.bodyVersion !== expected) throw new Error('Meeting body/index transaction mismatch')
       return parsed
     } catch (error) {
