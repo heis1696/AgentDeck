@@ -398,6 +398,7 @@ export interface AgentDeckApi {
     inspect?: () => Promise<WorktreeInspectReport>
   }
   tasks: {
+    answerQuestion: (taskId: string, input: import('./user-question').UserQuestionSubmitInput) => Promise<{ ok: boolean; error?: string }>
     list: () => Promise<Task[]>
     get: (id: string) => Promise<Task | null>
     events: (id: string, afterSeq?: number) => Promise<TaskEvent[]>
