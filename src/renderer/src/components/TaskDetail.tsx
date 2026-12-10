@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import {
   AlertTriangle,
+  ArrowLeft,
   BrainCircuit,
   ChevronDown,
   ChevronRight,
@@ -21,7 +22,8 @@ import {
   Trash2,
   Users,
   Wrench,
-  X
+  X,
+  Zap
 } from 'lucide-react'
 import type { Goal, Task } from '../../../shared/types'
 import type { AgentInfo } from '../../../shared/contracts'
@@ -562,6 +564,19 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     const res = await taskService.retry(target.id)
     if (!res.ok) ui.toast.error(`重试失败：${res.error ?? '未知错误'}`)
   }
+  const stopRootTask = async () => {
+    if (interruptBusy) return
+    setInterruptBusy(true)
+    try {
+      const res = await taskService.cancel(focusedTask.id)
+      if (res.ok) ui.toast.success('任务已停止')
+      else ui.toast.error(`停止失败：${res.error ?? '未知错误'}`)
+    } catch (error) {
+      ui.toast.error(`停止失败：${error instanceof Error ? error.message : String(error)}`)
+    } finally {
+      setInterruptBusy(false)
+    }
+  }
   const confirmInterrupt = async (reason: string) => {
     setInterruptBusy(true)
     try {
@@ -787,6 +802,17 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
               {treeCollapsed && hasTopology && treeNodes.length > 1 && <span className="wb-tree-count">{treeNodes.length}</span>}
             </button>
 
+            {focusedNodeId !== rootId && (
+              <button type="button" className="wb-return-root" onClick={() => handleFocusNode(rootId)}>
+                <ArrowLeft size={14} aria-hidden="true" /> 返回母单
+              </button>
+            )}
+            {isMemberView ? (
+              <span className="wb-stage-kind"><BrainCircuit size={13} aria-hidden="true" /> 会诊成员</span>
+            ) : isChildView ? (
+              <span className="wb-stage-kind"><Zap size={13} aria-hidden="true" /> 派单{focusedTask.workerIndex != null ? ` #${focusedTask.workerIndex}` : ''}</span>
+            ) : null}
+
             {focusedNodeId === rootId ? (
               renaming ? (
                 <input
@@ -861,8 +887,8 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
                   </button>
                 )}
                 {focusedTask.status === 'running' && (
-                  <button type="button" className="btn mini danger" onClick={() => setInterruptOpen(true)}>
-                    <Square size={12} aria-hidden="true" /> 停止
+                  <button type="button" className="btn mini danger" disabled={interruptBusy} onClick={() => focusedTask.parentTaskId ? setInterruptOpen(true) : void stopRootTask()}>
+                    <Square size={12} aria-hidden="true" /> {interruptBusy ? '停止中…' : '停止'}
                   </button>
                 )}
                 {(focusedTask.status === 'failed' || focusedTask.status === 'cancelled') && (

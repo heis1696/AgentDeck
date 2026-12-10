@@ -47,7 +47,7 @@ export function closeDockItem(id: string): boolean {
   return ui.dock.close(id)
 }
 
-export function SideDock({ taskId, tasks, onOpen, renderTask }: { taskId: string; tasks: Task[]; onOpen: (id: string) => void; renderTask?: (entry: Extract<DockEntry, { kind: 'task' }>) => ReactNode }) {
+export function SideDock({ taskId, tasks, onOpen, renderTask, embedded = false }: { taskId: string; tasks: Task[]; onOpen: (id: string) => void; embedded?: boolean; renderTask?: (entry: Extract<DockEntry, { kind: 'task' }>) => ReactNode }) {
   // 分页桶按根任务隔离：子任务详情页与其领队共享同一桶，切走再回来不丢
   const rootId = ui.rootTaskId(taskId)
   const bucket = useInteractionSelector((state) => state.docks[rootId])
@@ -171,8 +171,8 @@ export function SideDock({ taskId, tasks, onOpen, renderTask }: { taskId: string
 
   if (!active) return null
   const taskOf = (id: string) => tasks.find((item) => item.id === id)
-  return <aside className="side-dock" aria-label="子任务与文件预览" style={{ width }}>
-    <div
+  return <aside className={`side-dock${embedded ? ' is-embedded' : ''}`} aria-label="子任务与文件预览" style={embedded ? undefined : { width }}>
+    {!embedded && <div
       ref={stripRef}
       className="dock-splitter"
       role="separator"
@@ -197,7 +197,7 @@ export function SideDock({ taskId, tasks, onOpen, renderTask }: { taskId: string
         else if (event.key === 'End') { event.preventDefault(); applyWidth(DOCK_MIN) }
         else if (event.key === 'Enter') { event.preventDefault(); applyWidth(DOCK_DEFAULT) }
       }}
-    />
+    />}
     <div className="dock-body">
       <div className="dock-head">
         <span className="dock-head-title">右侧分页</span>
