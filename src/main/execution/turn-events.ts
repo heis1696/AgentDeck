@@ -88,6 +88,7 @@ export interface TurnEventsPorts {
   isCurrentRun(claim: RunClaim | undefined): boolean
   claimOf(taskId: string): RunClaim | undefined
   touchWatchdog(taskId: string): void
+  observeWatchdogTool?(taskId: string, data: Record<string, unknown>): void
   // ── runner 编排回调（业务裁决留在 runner，经端口回调）
   sniffDelegates(taskId: string, delta?: string): void
   observeToolCall(taskId: string, event: RunnerEvent, claim: RunClaim): void
@@ -241,6 +242,7 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
           // Mark the forwarded event so GoalController does not run a second
           // doom-loop state machine for the same tool invocation.
           const data = e.data && typeof e.data === 'object' ? e.data as Record<string, unknown> : {}
+          deps.observeWatchdogTool?.(taskId, data)
           e = { ...e, data: { ...data, runnerDoomHandled: true } }
         }
         // The append, side effects, and renderer broadcast happen once per

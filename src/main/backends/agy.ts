@@ -190,7 +190,8 @@ export function createAgyBackend(): AgentBackend {
     onSpawn?: (runner: Pick<CliJsonlRunner, 'kill'>) => void,
     systemPrompt?: string,
     mcpEndpoint?: BackendMcpEndpoint,
-    overlayDir?: string
+    overlayDir?: string,
+    idleTimeoutMs?: number
   ): Promise<{ sessionId: string } & BackendTurnResult> => {
     const emit = (e: Omit<TaskEvent, 'seq' | 'ts'>) => events.onEvent({ ...e, ts: Date.now() })
     const resolved = resolveAgy()
@@ -257,6 +258,8 @@ export function createAgyBackend(): AgentBackend {
     }
 
     const runner = runCliJsonl({
+      idleTimeoutMs,
+      onStderr: () => events.onHeartbeat?.(),
       command: resolved.command,
       prefixArgs: resolved.prefixArgs,
       args,
@@ -307,7 +310,7 @@ export function createAgyBackend(): AgentBackend {
               const rawArgs = stringifyToolArgs(rawParams)
               const edit = parseEditMeta(name, rawArgs)
               if (stepIndex !== undefined) startedTools.set(stepIndex, { name, edit })
-              emit(toolEvent('started', name, { args: rawArgs.slice(0, 200) }, edit))
+              emit(toolEvent('started', name, { args: rawArgs.slice(0, 200), toolId: stepIndex === undefined ? '' : String(stepIndex) }, edit))
             }
 
             if (isTerminal && (stepIndex === undefined || !completedTools.has(stepIndex))) {
@@ -322,7 +325,7 @@ export function createAgyBackend(): AgentBackend {
               emit(toolEvent(
                 'result',
                 prev?.name || name,
-                { ok, preview, ...(durationSec !== undefined ? { durationMs: Math.round(durationSec * 1000) } : {}) },
+                { ok, preview, toolId: stepIndex === undefined ? '' : String(stepIndex), ...(durationSec !== undefined ? { durationMs: Math.round(durationSec * 1000) } : {}) },
                 edit
               ))
             }
@@ -414,7 +417,7 @@ export function createAgyBackend(): AgentBackend {
         })
       })
     },
-    async start({ prompt, workdir, events: rawEvents, resumeSessionId, model, thinking, systemPrompt, mcpEndpoint, taskId, turn }) {
+    async start({ prompt, workdir, events: rawEvents, resumeSessionId, model, thinking, systemPrompt, mcpEndpoint, taskId, turn, idleTimeoutMs }) {
       const dir = workdir || process.cwd()
       const hasOverlay = !!systemPrompt?.trim() || !!mcpEndpoint
       let overlayDir = hasOverlay ? resolveAgyOverlayDir(taskId || resumeSessionId) : undefined
@@ -427,8 +430,8 @@ export function createAgyBackend(): AgentBackend {
       let own: Pick<CliJsonlRunner, 'kill'> | null = null
       // 一次性 CLI：每个回合一个进程；回合身份随进程绑定，被杀旧进程的迟到回调带旧身份；
       // 但同一个会话（含 --resume 续聊）复用同一个 overlayDir，保证系统规则路径稳定、不打断 Prompt Cache。
-      const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, turnThinking?: ThinkingLevel) =>
-        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, turnThinking ?? thinking, (r) => { own = r }, systemPrompt, mcpEndpoint, overlayDir)
+      const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, turnThinking?: ThinkingLevel, turnIdleTimeoutMs = idleTimeoutMs) =>
+        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, turnThinking ?? thinking, (r) => { own = r }, systemPrompt, mcpEndpoint, overlayDir, turnIdleTimeoutMs)
       let r: { sessionId: string } & BackendTurnResult
       try {
         r = await runTurn(prompt, resumeSessionId, turn)
@@ -445,7 +448,7 @@ export function createAgyBackend(): AgentBackend {
         sessionId: sid,
         turnScoped: true,
         async send(content, turnStamp, opts) {
-          const res = await runTurn(content, sid, turnStamp, opts?.thinking)
+          const res = await runTurn(content, sid, turnStamp, opts?.thinking, opts?.idleTimeoutMs)
           if (!res.ok) throw new Error(res.error || '回合失败')
         },
         async stop() {

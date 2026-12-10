@@ -48,6 +48,20 @@ const turnTimeoutError = (budgetMs: number): BackendTurnResult =>
   ({ ok: false, response: '', error: `回合超时（${Math.round(budgetMs / 60000)} 分钟无进展，已停止本回合）` })
 export { turnTimeoutError }
 
+export const toolIdleBudgetMs = (budgetMs: number): number =>
+  budgetMs < 60_000 ? budgetMs * 3 : Math.max(budgetMs * 3, 30 * 60_000)
+
+interface WatchdogRecord {
+  timer: NodeJS.Timeout
+  expire: () => void
+  budgetMs: number
+  lastActivity: number
+  pausedAt?: number
+  tools: Set<string>
+  anonymousTools: number
+  extended: boolean
+}
+
 /**
  * 内核端口：每个端口都是单个动作，不暴露任何 Map（窄端口注入，非「Context 袋」，§4.2）。
  * execution/* → runner.ts 反向 import 严禁；需要回调一律经此注入（§5.2）。
@@ -60,6 +74,8 @@ export interface ExecutionKernelPorts {
   taskSnapshot(taskId: string): Pick<Task, 'status' | 'runId' | 'executionOwner'> | undefined
   /** 回合预算（runner：测试 env > 设置；dsh 固定总预算） */
   turnBudgetMs(taskId: string): number
+  toolGraceEnabled?(taskId: string): boolean
+  onToolGrace?(taskId: string, budgetMs: number): void
   /** 会话安装/回收后的广播（runner：pushTask） */
   onSessionInstalled(taskId: string): void
   /** 工作流态清扫（runner 单点实现：权限在飞/doom 窗/嗅探与拒单账/worker 编号预留）；
@@ -122,7 +138,7 @@ export class ExecutionKernel {
   /** Delayed provider retries must be cancellable and must not outlive shutdown. */
   readonly retryTimers = new Map<string, NodeJS.Timeout>()
   /** 回合空转看门狗：等待终态期间任务有新事件即续命，长时间无进展才判超时 */
-  readonly turnWatchdogs = new Map<string, { timer: NodeJS.Timeout; expire: () => void; budgetMs: number }>()
+  readonly turnWatchdogs = new Map<string, WatchdogRecord>()
   /** Lifecycle gate: prevents abandoned-turn callbacks from resolving a newer waiter. */
   /** One gate/lifecycle per task. The Task remains the durable compatibility
    * record; these objects only own in-memory callback admission state. */
@@ -382,19 +398,23 @@ export class ExecutionKernel {
    * 在 backend.start 之前就可武装：会话尚未建立时用启动句柄硬杀，握手挂死同样
    * 判败——否则任务会永久卡在 running 并占住并发槽，只能重启应用。
    */
-  idleSentinel(taskId: string, onFire?: () => void): { timeout: Promise<BackendTurnResult>; cancel: () => void } {
+  idleSentinel(taskId: string, onFire?: (budgetMs: number) => void): { timeout: Promise<BackendTurnResult>; cancel: () => void } {
     this.disarmWatchdog(taskId)
     const budgetMs = this.ports.turnBudgetMs(taskId)
-    let fire: () => void = () => {}
+    let fire: (effectiveBudget: number) => void = () => {}
     const timeout = new Promise<BackendTurnResult>((resolve) => {
-      fire = () => resolve(turnTimeoutError(budgetMs))
+      fire = (effectiveBudget) => resolve(turnTimeoutError(effectiveBudget))
     })
     // 哨兵只裁决自己武装的那一回合：零延迟自动重试会在上一回合收尾（finally cancel）
     // 之前就用同一 taskId 换上新看门狗，过期/取消必须先核对记录身份，
     // 否则会误删后继回合的定时器——后继回合从此无人看护，永久卡在 running。（I3.1）
-    const record: { timer: NodeJS.Timeout; expire: () => void; budgetMs: number } = {
+    const record: WatchdogRecord = {
       timer: undefined as unknown as NodeJS.Timeout,
       budgetMs,
+      lastActivity: Date.now(),
+      tools: new Set(),
+      anonymousTools: 0,
+      extended: false,
       expire: () => {
         if (this.turnWatchdogs.get(taskId) !== record) return
         clearTimeout(record.timer)
@@ -402,18 +422,19 @@ export class ExecutionKernel {
         // Invalidate callbacks from the abandoned turn before stopping it. A
         // late terminal event must never settle a later retry or follow-up.
         this.bumpTurnGen(taskId)
-        onFire?.()
+        const effectiveBudget = record.tools.size || record.anonymousTools ? toolIdleBudgetMs(budgetMs) : budgetMs
+        onFire?.(effectiveBudget)
         const session = this.sessions.get(taskId)
         if (session) {
           void Promise.resolve(session.stop()).catch(() => {})
         } else {
           void Promise.resolve(this.launchHandles.get(taskId)?.stop()).catch(() => {})
         }
-        fire()
+        fire(effectiveBudget)
       }
     }
-    record.timer = setTimeout(record.expire, budgetMs)
     this.turnWatchdogs.set(taskId, record)
+    this.scheduleWatchdog(taskId, record)
     return {
       timeout,
       cancel: () => {
@@ -425,11 +446,61 @@ export class ExecutionKernel {
   }
 
   /** 任务有新事件（任何种类）即视为有进展：看门狗重新计时（I3.1：只重置当前记录） */
+  private scheduleWatchdog(taskId: string, w: WatchdogRecord) {
+    clearTimeout(w.timer)
+    if (w.pausedAt !== undefined) return
+    const elapsed = Date.now() - w.lastActivity
+    const hasTools = (w.tools.size > 0 || w.anonymousTools > 0) && this.ports.toolGraceEnabled?.(taskId) !== false
+    const effective = hasTools ? toolIdleBudgetMs(w.budgetMs) : w.budgetMs
+    const next = hasTools && !w.extended && elapsed < w.budgetMs ? w.budgetMs : effective
+    w.timer = setTimeout(() => {
+      if (this.turnWatchdogs.get(taskId) !== w || w.pausedAt !== undefined) return
+      const waited = Date.now() - w.lastActivity
+      const active = (w.tools.size > 0 || w.anonymousTools > 0) && this.ports.toolGraceEnabled?.(taskId) !== false
+      const limit = active ? toolIdleBudgetMs(w.budgetMs) : w.budgetMs
+      if (active && waited >= w.budgetMs && waited < limit && !w.extended) {
+        w.extended = true
+        try { this.ports.onToolGrace?.(taskId, limit) } catch (error) { console.error('[ExecutionKernel] Tool grace notification failed', error) }
+      }
+      if (waited >= limit) w.expire()
+      else this.scheduleWatchdog(taskId, w)
+    }, Math.max(1, next - elapsed))
+  }
+
   touchWatchdog(taskId: string) {
     const w = this.turnWatchdogs.get(taskId)
     if (!w) return
+    w.lastActivity = w.pausedAt ?? Date.now()
+    this.scheduleWatchdog(taskId, w)
+  }
+
+  observeWatchdogTool(taskId: string, data: Record<string, unknown>) {
+    const w = this.turnWatchdogs.get(taskId)
+    if (!w || this.ports.toolGraceEnabled?.(taskId) === false) return
+    const id = typeof data.toolId === 'string' && data.toolId ? data.toolId : undefined
+    if (data.phase === 'started') {
+      if (id) w.tools.add(id)
+      else w.anonymousTools++
+    } else if (data.phase === 'result' || data.phase === 'completed' || data.phase === 'failed') {
+      if (id) w.tools.delete(id)
+      else w.anonymousTools = Math.max(0, w.anonymousTools - 1)
+    } else return
+    this.touchWatchdog(taskId)
+  }
+
+  pauseWatchdog(taskId: string) {
+    const w = this.turnWatchdogs.get(taskId)
+    if (!w || w.pausedAt !== undefined) return
+    w.pausedAt = Date.now()
     clearTimeout(w.timer)
-    w.timer = setTimeout(w.expire, w.budgetMs)
+  }
+
+  resumeWatchdog(taskId: string) {
+    const w = this.turnWatchdogs.get(taskId)
+    if (!w || w.pausedAt === undefined) return
+    w.lastActivity += Date.now() - w.pausedAt
+    w.pausedAt = undefined
+    this.scheduleWatchdog(taskId, w)
   }
 
   clearRetry(taskId: string) {

@@ -82,6 +82,7 @@ export interface BackendMcpEndpoint {
 }
 
 export interface BackendTurnOptions {
+  idleTimeoutMs?: number
   /** 本回合覆盖的思考强度（缺省沿用会话建立时的档位） */
   thinking?: ThinkingLevel
 }
@@ -116,6 +117,7 @@ export interface AgentBackend {
    */
   start: (opts: {
     prompt: string
+    idleTimeoutMs?: number
     workdir: string
     mode: string
     /** agent 钉死的模型覆盖（形如 glm-5.2 或 providerId/modelId）；空 = 平台默认 */

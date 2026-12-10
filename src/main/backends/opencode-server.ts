@@ -269,7 +269,7 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
         return result.ok ? { ok: true, detail: `OpenCode server ${result.version}` } : { ok: false, detail: result.error }
       } catch (error) { return { ok: false, detail: error instanceof Error ? error.message : String(error) } }
     },
-    async start({ prompt, workdir, mode, events: rawEvents, resumeSessionId, forkFromSessionId, model, turn }) {
+    async start({ prompt, workdir, mode, events: rawEvents, resumeSessionId, forkFromSessionId, model, turn, idleTimeoutMs }) {
       const directory = workdir || options.directory || process.cwd()
       const client = new OpencodeServerClient({ ...options, directory, requestTimeoutMs: options.requestTimeoutMs ?? 5_000 })
       if (!options.skipVersionProbe) {
@@ -286,11 +286,39 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
       turnEvents.onSessionId?.(sessionId)
       const abort = new AbortController()
       let closed = false
+      let idleTimer: ReturnType<typeof setTimeout> | undefined
+      let turnIdleTimeout: number | undefined
+      let turnGeneration = 0
+      const activeTools = new Set<string>()
+      let anonymousTools = 0
+      const armIdleTimer = () => {
+        if (idleTimer) clearTimeout(idleTimer)
+        if (!active) return
+        const base = turnIdleTimeout ?? 10 * 60 * 1000
+        // The runner also enforces its own (usually shorter) tool budget.
+        const budget = activeTools.size || anonymousTools
+          ? (base < 60_000 ? base * 3 : Math.max(base * 3, 30 * 60 * 1000)) : base
+        idleTimer = setTimeout(() => {
+          finish(false, 'OpenCode session prompt timed out')
+          void client.interrupt(sessionId, directory).catch(() => {})
+        }, budget)
+      }
       let cursor = 0
       let active: { startedAt: number; text: Map<string, string>; reasoning: Map<string, string>; tokens?: number; resolve: (r: { ok: boolean; response: string; error?: string; tokenCount?: number; durationMs?: number }) => void; ended: boolean } | undefined
       const seen = new Set<string>()
       const accountedSteps = new Set<string>()
-      const emit = (event: Omit<TaskEvent, 'seq' | 'ts'>) => turnEvents?.onEvent({ ...event, ts: Date.now() })
+      const emit = (event: Omit<TaskEvent, 'seq' | 'ts'>) => {
+        if (event.kind === 'tool' && event.data && typeof event.data === 'object') {
+          const data = event.data as Record<string, unknown>
+          const id = typeof data.toolId === 'string' && data.toolId ? data.toolId : undefined
+          if (data.phase === 'started') { if (id) activeTools.add(id); else anonymousTools++ }
+          else if (data.phase === 'result' || data.phase === 'completed' || data.phase === 'failed') {
+            if (id) activeTools.delete(id); else anonymousTools = Math.max(0, anonymousTools - 1)
+          }
+          armIdleTimer()
+        }
+        turnEvents?.onEvent({ ...event, ts: Date.now() })
+      }
       const finish = (ok: boolean, error?: string, responseOverride?: string) => {
         const turn = active
         if (!turn || turn.ended) return
@@ -309,10 +337,11 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
         const seq = eventSequence(raw, payload)
         cursor = Math.max(cursor, seq ?? cursor + 1)
         if (sid && sid !== sessionId) return
-        turnEvents?.onHeartbeat?.()
         const id = stringValue(raw.id ?? payload.eventId)
         if (id) { if (seen.has(id)) return; seen.add(id); if (seen.size > 5000) seen.delete(seen.values().next().value as string) }
         if (type === 'server.connected') return
+        if (active) armIdleTimer()
+        turnEvents?.onHeartbeat?.()
         if (type === 'permission.asked' || type === 'permission.ask') {
           const request = permissionRequest(payload); if (!request) return
           const choice = mode === 'yolo'
@@ -352,8 +381,8 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
             const state = jsonObject(part.state); const status = stringValue(state.status ?? part.status); const name = stringValue(part.tool ?? part.name, 'tool')
             // 编辑元数据用**未截断**的原始入参算（完成态的 state 通常仍带 input）
             const edit = parseEditMeta(name, stringifyToolArgs(state.input ?? part.input))
-            if (status === 'pending' || status === 'running') emit({ kind: 'tool', type: 'tool.started', text: name, data: { phase: 'started', args: state.input ?? part.input, ...(edit ? { edit } : {}) } })
-            else if (status === 'completed' || status === 'error') emit({ kind: 'tool', type: status === 'error' ? 'tool.error' : 'tool.result', durability: 'durable', durable: true, text: name, data: { phase: 'result', ok: status !== 'error', output: state.output ?? state.error, ...(edit ? { edit } : {}) } })
+            if (status === 'pending' || status === 'running') emit({ kind: 'tool', type: 'tool.started', text: name, data: { phase: 'started', toolId: stringValue(part.callID ?? part.id), args: state.input ?? part.input, ...(edit ? { edit } : {}) } })
+            else if (status === 'completed' || status === 'error') emit({ kind: 'tool', type: status === 'error' ? 'tool.error' : 'tool.result', durability: 'durable', durable: true, text: name, data: { phase: 'result', toolId: stringValue(part.callID ?? part.id), ok: status !== 'error', output: state.output ?? state.error, ...(edit ? { edit } : {}) } })
           } else if (partType === 'step-finish' || partType === 'step_finish') {
             const stepId = stringValue(part.id)
             if (stepId && accountedSteps.has(stepId)) return
@@ -441,17 +470,32 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
           await new Promise((resolve) => setTimeout(resolve, 250))
         }
       })()
-      const runTurn = async (content: string, stamp?: BackendTurnStamp) => {
+      const runTurn = async (content: string, stamp?: BackendTurnStamp, turnIdleTimeoutMs = idleTimeoutMs) => {
         if (closed) throw new Error('OpenCode session is closed')
         if (active && !active.ended) finish(false, 'OpenCode turn superseded')
         // 新回合先立新通道：旧通道连同身份作废，旧回合的迟到事件带不回新回合
+        const generation = ++turnGeneration
+        if (idleTimer) clearTimeout(idleTimer)
+        idleTimer = undefined
         setTurn(stamp)
+        turnIdleTimeout = turnIdleTimeoutMs
+        activeTools.clear()
+        anonymousTools = 0
         const result = new Promise<{ ok: boolean; response: string; error?: string; tokenCount?: number; durationMs?: number }>((resolve) => { active = { startedAt: Date.now(), text: new Map(), reasoning: new Map(), resolve, ended: false } })
         try { await client.prompt(sessionId, directory, content, model) }
-        catch (error) { active?.resolve({ ok: false, response: '', error: error instanceof Error ? error.message : String(error) }); active = undefined; return result }
-        let timer: ReturnType<typeof setTimeout> | undefined
-        const timeout = new Promise<{ ok: boolean; response: string; error: string }>((resolve) => { timer = setTimeout(() => { finish(false, 'OpenCode session prompt timed out'); resolve({ ok: false, response: '', error: 'OpenCode session prompt timed out' }) }, 10 * 60 * 1000) })
-        try { return await Promise.race([result, timeout]) } finally { if (timer) clearTimeout(timer) }
+        catch (error) {
+          if (turnGeneration === generation) {
+            if (idleTimer) clearTimeout(idleTimer)
+            idleTimer = undefined
+            active?.resolve({ ok: false, response: '', error: error instanceof Error ? error.message : String(error) })
+            active = undefined
+          }
+          return result
+        }
+        if (turnGeneration === generation) armIdleTimer()
+        try { return await result } finally {
+          if (turnGeneration === generation) { if (idleTimer) clearTimeout(idleTimer); idleTimer = undefined }
+        }
       }
       rawEvents.onLaunch?.({ stop: () => client.interrupt(sessionId, directory) })
       const first = await runTurn(prompt, turn)
@@ -467,7 +511,7 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
       const session: BackendSession = {
         sessionId,
         turnScoped: true,
-        async send(content, stamp) { const result = await runTurn(content, stamp); if (!result.ok) throw new Error(result.error || 'OpenCode server turn failed') },
+        async send(content, stamp, opts) { const result = await runTurn(content, stamp, opts?.idleTimeoutMs); if (!result.ok) throw new Error(result.error || 'OpenCode server turn failed') },
         async stop() { try { await client.interrupt(sessionId, directory) } finally { finish(false, 'OpenCode session interrupted') } },
         detach: disconnect,
         async close() { await disconnect(); if (!deleted) { await client.close(sessionId, directory); deleted = true } }

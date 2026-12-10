@@ -27,7 +27,7 @@ import type { RunClaim, TurnRecord } from './execution/identity'
 import { SessionTurnRouter } from './execution/session-turn-router'
 import { awaitCleanup } from './execution/cleanup'
 import { gitRepositoryProbe } from './execution/git-probe-cache'
-import { ExecutionKernel, turnTimeoutError } from './execution/execution-kernel'
+import { ExecutionKernel, turnTimeoutError, toolIdleBudgetMs } from './execution/execution-kernel'
 import { aggregateUsage } from './usage'
 import { EventPump } from './execution/event-pump'
 import { DelegateLedger } from './execution/delegate-ledger'
@@ -264,6 +264,7 @@ export class TaskRunner {
       isCurrentRun: (claim) => this.kernel.isCurrentRun(claim),
       claimOf: (taskId) => this.kernel.claimOf(taskId),
       touchWatchdog: (taskId) => this.kernel.touchWatchdog(taskId),
+      observeWatchdogTool: (taskId, data) => this.kernel.observeWatchdogTool(taskId, data),
       // runner 编排回调（业务裁决留在 runner）
       sniffDelegates: (taskId, delta) => this.delegateLedger.sniffDelegates(taskId, delta),
       observeToolCall: (taskId, event, claim) => this.doomWindows.observeToolCall(taskId, event, claim),
@@ -288,6 +289,8 @@ export class TaskRunner {
         return task ? { status: task.status, runId: task.runId, executionOwner: task.executionOwner } : undefined
       },
       turnBudgetMs: (taskId) => this.turnBudgetMs(taskId),
+      toolGraceEnabled: (taskId) => this.store.get(taskId)?.backend !== 'dsh',
+      onToolGrace: (taskId, budget) => this.note(taskId, `工具仍在执行，空闲等待已延长至 ${Math.round(budget / 60000)} 分钟`),
       onSessionInstalled: (taskId) => this.pushTask(taskId),
       purgeTaskWorkflowState: (taskId, scope) => this.purgeTaskWorkflowState(taskId, scope),
       drainEvents: (taskId, timeoutMs) => this.eventPump.close(taskId, timeoutMs),
@@ -529,7 +532,7 @@ export class TaskRunner {
   }
 
   /** facade：空转哨兵已迁内核（在 backend.start 之前就可武装，启动挂死同样判败） */
-  private idleSentinel(taskId: string, onFire?: () => void): { timeout: Promise<BackendTurnResult>; cancel: () => void } {
+  private idleSentinel(taskId: string, onFire?: (budgetMs: number) => void): { timeout: Promise<BackendTurnResult>; cancel: () => void } {
     return this.kernel.idleSentinel(taskId, onFire)
   }
   /** facade：看门狗续命已迁内核（I3.1：只重置当前记录） */
@@ -546,6 +549,11 @@ export class TaskRunner {
     return this.store.get(taskId)?.backend === 'dsh' ? DSH_TURN_BUDGET_MS : this.turnIdleBudgetMs()
   }
   /** 空转预算来源：测试 env > 设置（默认 10 分钟） */
+  private backendIdleBudgetMs(taskId: string): number {
+    const budget = this.turnBudgetMs(taskId)
+    const toolBudget = this.store.get(taskId)?.backend === 'dsh' ? budget : toolIdleBudgetMs(budget)
+    return toolBudget + (budget < 60_000 ? Math.max(1, budget) : 60_000)
+  }
   private turnIdleBudgetMs(): number {
     const env = Number(process.env.AGENTDECK_TURN_IDLE_MS)
     if (env > 0) return env
@@ -1887,6 +1895,7 @@ export class TaskRunner {
           : undefined
         const session = await this.executor.start(
           () => backend.start({
+            idleTimeoutMs: this.backendIdleBudgetMs(taskId),
             prompt: content,
             workdir: task.workdir,
             mode: this.opts().mode,
@@ -1966,15 +1975,15 @@ export class TaskRunner {
       settleTurn = resolve
       unregisterResume = life.registerResume(turn.token, (v) => resolve(v as BackendTurnResult))
     })
-    let idleFired = false
-    const { timeout, cancel } = this.idleSentinel(taskId, () => { idleFired = true })
+    let idleFired: number | undefined
+    const { timeout, cancel } = this.idleSentinel(taskId, (budget) => { idleFired = budget })
     try {
       // send 不阻塞裁决：立即失败（连接已死等）要马上浮出，不能干等空转上限；
       // 看门狗触发的 stop 会让 send 以 reject 收尾，统一按超时语义上报
-      void session.send(content, turn.stamp, effectiveTurnOpts).catch((e) => {
+      void session.send(content, turn.stamp, { ...effectiveTurnOpts, idleTimeoutMs: this.backendIdleBudgetMs(taskId) }).catch((e) => {
         // 只有这一回合自己的失败才作废它；迟到的 reject 不得连累后继回合
         router.abandonTurn(turn.stamp.id)
-        settleTurn(idleFired ? turnTimeoutError(this.turnBudgetMs(taskId)) : { ok: false, response: '', error: e instanceof Error ? e.message : String(e) })
+        settleTurn(idleFired !== undefined ? turnTimeoutError(idleFired) : { ok: false, response: '', error: e instanceof Error ? e.message : String(e) })
       })
       const result = await Promise.race([settled, timeout])
       return result ?? { ok: false, response: '', error: '回合已失效' }
@@ -2315,6 +2324,7 @@ export class TaskRunner {
         const startSession = (promptText: string, forkSid: string | undefined, turnRecord: TurnRecord, events: BackendSessionEvents) =>
           this.executor.start(
             () => backend.start({
+              idleTimeoutMs: this.backendIdleBudgetMs(taskId),
               prompt: promptText,
               workdir: task.workdir,
               mode: this.opts().mode,
@@ -2837,6 +2847,7 @@ export class TaskRunner {
             : undefined
           const resumeSession = await this.executor.start(
             () => backend.start({
+              idleTimeoutMs: this.backendIdleBudgetMs(taskId),
               prompt: turnContent,
               workdir: activeTask.workdir,
               mode: this.opts().mode,

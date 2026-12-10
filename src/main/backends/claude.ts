@@ -32,7 +32,8 @@ export function createClaudeBackend(): AgentBackend {
     onSpawn?: (runner: Pick<CliJsonlRunner, 'kill'>) => void,
     systemPrompt?: string,
     mcpEndpoint?: BackendMcpEndpoint,
-    forkSession?: boolean
+    forkSession?: boolean,
+    idleTimeoutMs?: number
   ): Promise<{ sessionId: string; response: string; ok: boolean; error?: string }> => {
     const emit = (e: Omit<TaskEvent, 'seq' | 'ts'>) => events.onEvent({ ...e, ts: Date.now() })
     /** tool_result 里没有入参：started 时按 tool_use id 存好编辑元数据，result 时补挂上 */
@@ -107,6 +108,8 @@ export function createClaudeBackend(): AgentBackend {
     }
 
     const runner = runCliJsonl({
+      idleTimeoutMs,
+      onStderr: () => events.onHeartbeat?.(),
       command: resolved.command,
       prefixArgs: resolved.prefixArgs,
       args,
@@ -148,7 +151,7 @@ export function createClaudeBackend(): AgentBackend {
               try {
                 toolArgs = JSON.stringify(part.input).slice(0, 200)
               } catch {}
-              emit(toolEvent('started', name, { args: toolArgs }, edit))
+              emit(toolEvent('started', name, { args: toolArgs, toolId: toolUseId }, edit))
             }
           }
         } else if (j.type === 'user' && Array.isArray(jsonObject(j.message).content)) {
@@ -163,7 +166,7 @@ export function createClaudeBackend(): AgentBackend {
               const toolUseId = jsonString(part.tool_use_id)
               const edit = toolUseId ? pendingEdits.get(toolUseId) ?? null : null
               if (toolUseId) pendingEdits.delete(toolUseId)
-              emit(toolEvent('result', '', { ok: !part.is_error, preview }, edit))
+              emit(toolEvent('result', '', { ok: !part.is_error, preview, toolId: toolUseId }, edit))
             }
           }
         } else if (j.type === 'result') {
@@ -216,13 +219,13 @@ export function createClaudeBackend(): AgentBackend {
       const p = await probeCli('claude')
       return p.ok ? { ok: true, detail: `claude ${p.version}` } : { ok: false, detail: p.error ?? '未安装' }
     },
-    async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, connection, thinking, systemPrompt, mcpEndpoint, turn }) {
+    async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, connection, thinking, systemPrompt, mcpEndpoint, turn, idleTimeoutMs }) {
       const dir = workdir || process.cwd()
       let own: Pick<CliJsonlRunner, 'kill'> | null = null
       // 每个回合都是独立进程：把它自己的回合身份绑到该进程的所有回调上，
       // 被杀掉的旧进程再吐终态也只会带着旧身份，被运行器丢弃。
-      const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, turnThinking?: ThinkingLevel, forkSession = false) =>
-        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, connection, turnThinking ?? thinking, (r) => { own = r }, systemPrompt, mcpEndpoint, forkSession)
+      const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, turnThinking?: ThinkingLevel, forkSession = false, turnIdleTimeoutMs = idleTimeoutMs) =>
+        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, connection, turnThinking ?? thinking, (r) => { own = r }, systemPrompt, mcpEndpoint, forkSession, turnIdleTimeoutMs)
       const isForkStart = !resumeSessionId && !!forkFromSessionId
       const first = runTurn(prompt, isForkStart ? forkFromSessionId : resumeSessionId, turn, undefined, isForkStart)
       const sidPromise = first.then((r) => r.sessionId).catch(() => '')
@@ -235,7 +238,7 @@ export function createClaudeBackend(): AgentBackend {
         sessionId: sid,
         turnScoped: true,
         async send(content, turnStamp, opts) {
-          const res = await runTurn(content, sid, turnStamp, opts?.thinking)
+          const res = await runTurn(content, sid, turnStamp, opts?.thinking, false, opts?.idleTimeoutMs)
           if (!res.ok) throw new Error(res.error || '回合失败')
         },
         async stop() {
