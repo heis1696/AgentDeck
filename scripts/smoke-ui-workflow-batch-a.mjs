@@ -107,23 +107,31 @@ assert.equal(active(), pickerTrigger, 'Agent picker returns focus to its trigger
 assert.match(pickerTrigger.textContent, /Long named execution Agent 19/)
 
 await act(async () => { ui.navigate('board'); await sleep(80) })
-// 新版看板默认「活跃优先」（所有未终态 + 近 7 天终态），彻底消除过去默认仅当日导致的冷清
-assert.equal(query('.board-day-nav-select').value, 'active', 'board starts on active-first scope instead of cold today-only')
+assert.equal(query('.board-day-nav-select').value, 'today', 'board starts on today scope')
 assert.equal(all('.board-day-nav-select option').length, 29, 'date choices cover 4 scopes + 25 retained days')
 assert.equal(all('.board-type-pill').length, 7, 'board renders 6 task-type filter pills + all')
 assert.ok(query('.board-related-toggle'), 'board exposes related-lineage hover highlight toggle')
+await act(async () => { const select = query('.board-day-nav-select'); select.value = 'active'; select.dispatchEvent(new window.Event('change', { bubbles: true })); await sleep(20) })
 assert.equal(all('.board-card').length, 25, 'active scope keeps non-terminal + recent 7d cards visible')
 
 const boardSearch = query('.issues-search input')
 await input(boardSearch, 'does-not-exist')
+assert.equal(all('.board-card').length, 0, 'search with no matches hides all cards')
 assert.ok(query('.board-filter-reset'), 'filtered empty state exposes one-action recovery')
 await click(query('.board-filter-reset'))
 assert.equal(query('.issues-search input').value, '', 'reset clears search scope')
+assert.equal(query('.board-day-nav-select').value, 'today', 'reset restores today scope')
+
+await act(async () => { const select = query('.board-day-nav-select'); select.value = 'all'; select.dispatchEvent(new window.Event('change', { bubbles: true })); await sleep(20) })
 
 const allScopeTab = all('.issues-scopes button').find((btn) => btn.textContent.trim() === '全部')
 assert.ok(allScopeTab, 'all-scope tab exists')
 await click(allScopeTab)
 assert.equal(all('.board-card').length, 25, 'all scope restores the complete 25 Issue catalog without duplicate executions')
+
+await act(async () => { ui.navigate('agents'); await sleep(60) })
+await act(async () => { ui.navigate('board'); await sleep(80) })
+assert.equal(query('.board-day-nav-select').value, 'all', 'board remembers date scope across navigation')
 
 await act(async () => { ui.navigate('agents'); await sleep(60) })
 const agentFilter = query('.tm-filter input')
@@ -143,7 +151,9 @@ await click(agentCard.querySelector('.tm-act-danger'))
 await click(query('.confirm-dialog .btn.danger'))
 assert.equal(bridge.calls.agentSave, 1, 'confirmed Agent deletion writes once')
 
-const presetCard = all('.tm-section')[1].querySelector('.tm-card')
+const presetSection = all('.tm-section').find((section) => section.querySelector('h3')?.textContent.includes('API'))
+assert.ok(presetSection, 'API preset section is visible')
+const presetCard = presetSection.querySelector('.tm-card')
 assert.ok(presetCard, 'preset fixture is visible')
 await click(presetCard.querySelector('.tm-act-danger'))
 assert.match(query('.confirm-dialog').textContent, /1 个 Agent/, 'preset deletion names affected Agent count')
