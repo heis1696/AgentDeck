@@ -606,9 +606,11 @@ export function AgentsView() {
     return !query || [agent.name, agent.role, agent.backend].filter(Boolean).join(' ').toLowerCase().includes(query)
   })
 
+  const executionAgents = filteredAgents.filter((a) => !isSystemAgent(a))
+  const systemAgents = filteredAgents.filter((a) => isSystemAgent(a))
+
   const actions = (
     <>
-      <button className="btn" onClick={() => void addPreset()} disabled={!canWritePresets || creatingPreset}><KeyRound size={14} /> {creatingPreset ? '准备中…' : '新建 API 预设'}</button>
       <button className="btn" onClick={() => void importMd()} disabled={!canWriteAgents}><Upload size={14} /> 导入 .md</button>
       <button className="btn" onClick={openDraft} disabled={!canWriteAgents}>✦ 从描述生成</button>
       <button className="btn primary" onClick={add} disabled={!canWriteAgents}>＋ 新建 Agent</button>
@@ -620,6 +622,7 @@ export function AgentsView() {
       <div className="tm-section-head">
         <h3><KeyRound size={13} className="tm-hicon" />API 预设</h3>
         <span className="tm-section-desc">全局连接档案（baseURL / 密钥），不绑定平台；Agent 选取后在它的会话里生效，不改全局配置。zcode / claude 支持注入执行。</span>
+        <button className="btn" onClick={() => void addPreset()} disabled={!canWritePresets || creatingPreset}><KeyRound size={14} /> {creatingPreset ? '准备中…' : '新建 API 预设'}</button>
       </div>
       <div className="tm-grid">
         {presetsLoadState === 'loading' && <EmptyState compact icon={KeyRound} title="预设加载中" description="正在读取 API 预设。" />}
@@ -651,109 +654,120 @@ export function AgentsView() {
     </section>
   )
 
+  const renderAgentCard = (a: Agent) => {
+  const preset = presets.find((p) => p.id === a.presetId)
+  const proto = a.derivedFrom ? agents.find((p) => p.id === a.derivedFrom) : undefined
+  const review = reviewSummaries[a.id]
+  return (
+    <div key={a.id} className="tm-card" role="button" aria-disabled={!canWriteAgents} tabIndex={canWriteAgents ? 0 : -1} onClick={() => { if (canWriteAgents) setEditing(a) }} onKeyDown={(e) => { if (isComposingKey(e.nativeEvent) || !canWriteAgents) return; if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setEditing(a) } }}>
+      <div className="tm-card-top">
+        <div className="agent-avatar" style={{ background: a.color }}>{a.name.slice(0, 1)}</div>
+        <div className="tm-id">
+          <span className="tm-name">{a.name}</span>
+          <span className="tm-role">{a.role || (isForgeAgent(a) ? '锻造师' : isTriageAgent(a) ? '分诊师' : '') || '\u00A0'}</span>
+        </div>
+        <div className="tm-acts">
+          {!isSystemAgent(a) && a.derivedFrom && (
+            <button
+              className={a.locked ? 'tm-act is-locked' : 'tm-act'}
+              title={a.locked ? '已锁定（点此解锁允许领队调优）' : '点击锁定（防止领队自动修改或退役）'}
+              disabled={!canWriteAgents}
+              onClick={(e) => { e.stopPropagation(); void handleToggleLock(a) }}
+            >
+              {a.locked ? <Lock size={13} /> : <Unlock size={13} />}
+            </button>
+          )}
+          {!isSystemAgent(a) && <button className="tm-act" title="修订历史与回滚" onClick={(e) => { e.stopPropagation(); void openRevisions(a) }}><History size={13} /></button>}
+          {!isSystemAgent(a) && <button className="tm-act" title="导出为 .md（Claude subagent 格式）" onClick={(e) => { e.stopPropagation(); void exportMd(a) }}><Download size={13} /></button>}
+          {!isSystemAgent(a) && <button className="tm-act" title="用锻造师改进提示词" disabled={!canWriteAgents} onClick={(e) => { e.stopPropagation(); openImprove(a) }}><Sparkles size={13} /></button>}
+          {!isSystemAgent(a) && <button className="tm-act tm-act-danger" title="删除" disabled={!canWriteAgents || deletingAgentRef.current.has(a.id)} onClick={(e) => { e.stopPropagation(); void remove(a.id) }}><X size={13} /></button>}
+        </div>
+      </div>
+      <div className="tm-badges">
+        <span className="tm-badge"><Network size={10} />{a.backend}</span>
+        {a.model ? <span className="tm-badge tm-badge-mono">{a.model}</span> : null}
+        {a.thinking ? <span className="tm-badge" title="思考强度">思考·{THINKING_LABELS[a.thinking] ?? a.thinking}</span> : null}
+        {isForgeAgent(a) ? <span className="tm-badge tm-badge-forge">✦ 锻造师</span> : null}
+        {isTriageAgent(a) ? <span className="tm-badge tm-badge-triage">✦ 分诊师</span> : null}
+        {a.subordinates?.length ? <span className="tm-badge tm-badge-lead">⚡ 领队 · 可驱使 {a.subordinates.length}</span> : null}
+        {!isSystemAgent(a) && !a.subordinates?.length && !a.derivedFrom ? <span className="tm-badge tm-badge-proto">通用原型</span> : null}
+        {a.derivedFrom ? (
+          <span className="tm-badge tm-badge-derived" title={a.workspaceKeys?.length ? `工作区专属（${a.workspaceKeys.length} 个工作区）` : '全局专职分身'}>
+            {a.workspaceKeys?.length ? '工作区专属' : '全局专职'}
+            {proto ? ` · 源自 ${proto.name}` : ''}
+          </span>
+        ) : null}
+        {a.locked ? <span className="tm-badge tm-badge-locked">已锁定</span> : null}
+        {review && review.total > 0 ? (
+          <span className={review.highFailureAlert ? 'tm-badge tm-badge-alert' : 'tm-badge tm-badge-review'} title={`近 ${review.total} 单通过 ${review.passed} / 退回 ${review.failed}`}>
+            近 {review.total} 单 · {Math.round((review.passRate ?? 0) * 100)}%
+            {review.highFailureAlert ? ' · 建议调优' : ''}
+          </span>
+        ) : null}
+        {preset ? <span className="tm-badge tm-badge-preset" title={`连接：${preset.name} · ${preset.baseURL}`}>预设：{preset.name}</span> : null}
+      </div>
+      <p className="tm-note">
+        {a.subordinates?.length
+          ? `可驱使：${(a.subordinates ?? []).map((sid) => agents.find((x) => x.id === sid)?.name ?? '?').join('、')}（对话中自行派发）`
+          : a.note || '（平台默认连接）'}
+      </p>
+      {a.mutedPrototypes?.length ? (
+        <div className="tm-muted-protos" onClick={(e) => e.stopPropagation()}>
+          <span>已停用原型：</span>
+          {a.mutedPrototypes.map((pid) => {
+            const mp = agents.find((x) => x.id === pid)
+            return (
+              <button
+                key={pid}
+                type="button"
+                className="tm-muted-chip"
+                title="点击恢复启用该通用原型"
+                onClick={() => void handleRestorePrototype(a.id, pid)}
+              >
+                {mp?.name ?? pid} · 恢复
+              </button>
+            )
+          })}
+        </div>
+      ) : null}
+    </div>
+  )
+  }
+
   const sections = (
     <>
       <section className="tm-section">
         <div className="tm-section-head">
-          <div className="tm-section-title"><h3><Users size={13} className="tm-hicon tm-hicon-accent" />队员</h3><span className="tm-section-desc">勾选「可驱使」的 Agent 成为领队：对话中可自行派发子任务，最多三层。</span></div>
-          <label className="tm-filter"><Search size={13} aria-hidden="true" /><input aria-label="筛选 Agent" value={agentQuery} onChange={(event) => setAgentQuery(event.target.value)} placeholder="筛选名称、角色、后端" /></label>
+          <div className="tm-section-title"><h3><Users size={13} className="tm-hicon tm-hicon-accent" />执行 Agent</h3><span className="tm-section-desc">勾选「可驱使」的 Agent 成为领队：对话中可自行派发子任务，最多三层。</span></div>
+          <div className="tm-section-actions">{actions}<label className="tm-filter"><Search size={13} aria-hidden="true" /><input aria-label="筛选 Agent" value={agentQuery} onChange={(event) => setAgentQuery(event.target.value)} placeholder="筛选名称、角色、后端" /></label></div>
         </div>
         <div className="tm-grid">
           {agentsLoadState === 'loading' && <EmptyState compact icon={Users} title="Agent 加载中" description="正在读取队伍列表。" />}
           {agentsLoadState === 'error' && agentsSnapshotRef.current === null && <EmptyState compact icon={Users} title="Agent 加载失败" description={agentsError ?? '无法读取 Agent 列表。'} action={<button className="btn" type="button" onClick={() => void loadAgents()}><RefreshCw size={13} /> 重试</button>} />}
           {agentsError && agentsSnapshotRef.current !== null && <div className="data-state-banner data-state-stale" role="status"><RefreshCw size={13} /><span>Agent 列表显示上次成功快照：{agentsError}</span><button className="btn" type="button" onClick={() => void loadAgents()} disabled={agentsRefreshing}><RefreshCw size={12} className={agentsRefreshing ? 'spin' : ''} /> 重试</button></div>}
-          {filteredAgents.map((a) => {
-            const preset = presets.find((p) => p.id === a.presetId)
-            const proto = a.derivedFrom ? agents.find((p) => p.id === a.derivedFrom) : undefined
-            const review = reviewSummaries[a.id]
-            return (
-              <div key={a.id} className="tm-card" role="button" aria-disabled={!canWriteAgents} tabIndex={canWriteAgents ? 0 : -1} onClick={() => { if (canWriteAgents) setEditing(a) }} onKeyDown={(e) => { if (isComposingKey(e.nativeEvent) || !canWriteAgents) return; if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setEditing(a) } }}>
-                <div className="tm-card-top">
-                  <div className="agent-avatar" style={{ background: a.color }}>{a.name.slice(0, 1)}</div>
-                  <div className="tm-id">
-                    <span className="tm-name">{a.name}</span>
-                    <span className="tm-role">{a.role || (isForgeAgent(a) ? '锻造师' : isTriageAgent(a) ? '分诊师' : '') || '\u00A0'}</span>
-                  </div>
-                  <div className="tm-acts">
-                    {!isSystemAgent(a) && a.derivedFrom && (
-                      <button
-                        className={a.locked ? 'tm-act is-locked' : 'tm-act'}
-                        title={a.locked ? '已锁定（点此解锁允许领队调优）' : '点击锁定（防止领队自动修改或退役）'}
-                        disabled={!canWriteAgents}
-                        onClick={(e) => { e.stopPropagation(); void handleToggleLock(a) }}
-                      >
-                        {a.locked ? <Lock size={13} /> : <Unlock size={13} />}
-                      </button>
-                    )}
-                    {!isSystemAgent(a) && <button className="tm-act" title="修订历史与回滚" onClick={(e) => { e.stopPropagation(); void openRevisions(a) }}><History size={13} /></button>}
-                    {!isSystemAgent(a) && <button className="tm-act" title="导出为 .md（Claude subagent 格式）" onClick={(e) => { e.stopPropagation(); void exportMd(a) }}><Download size={13} /></button>}
-                    {!isSystemAgent(a) && <button className="tm-act" title="用锻造师改进提示词" disabled={!canWriteAgents} onClick={(e) => { e.stopPropagation(); openImprove(a) }}><Sparkles size={13} /></button>}
-                    <button className="tm-act tm-act-danger" title="删除" disabled={!canWriteAgents || deletingAgentRef.current.has(a.id)} onClick={(e) => { e.stopPropagation(); void remove(a.id) }}><X size={13} /></button>
-                  </div>
-                </div>
-                <div className="tm-badges">
-                  <span className="tm-badge"><Network size={10} />{a.backend}</span>
-                  {a.model ? <span className="tm-badge tm-badge-mono">{a.model}</span> : null}
-                  {a.thinking ? <span className="tm-badge" title="思考强度">思考·{THINKING_LABELS[a.thinking] ?? a.thinking}</span> : null}
-                  {isForgeAgent(a) ? <span className="tm-badge tm-badge-forge">✦ 锻造师</span> : null}
-                  {isTriageAgent(a) ? <span className="tm-badge tm-badge-triage">✦ 分诊师</span> : null}
-                  {a.subordinates?.length ? <span className="tm-badge tm-badge-lead">⚡ 领队 · 可驱使 {a.subordinates.length}</span> : null}
-                  {!isSystemAgent(a) && !a.subordinates?.length && !a.derivedFrom ? <span className="tm-badge tm-badge-proto">通用原型</span> : null}
-                  {a.derivedFrom ? (
-                    <span className="tm-badge tm-badge-derived" title={a.workspaceKeys?.length ? `工作区专属（${a.workspaceKeys.length} 个工作区）` : '全局专职分身'}>
-                      {a.workspaceKeys?.length ? '工作区专属' : '全局专职'}
-                      {proto ? ` · 源自 ${proto.name}` : ''}
-                    </span>
-                  ) : null}
-                  {a.locked ? <span className="tm-badge tm-badge-locked">已锁定</span> : null}
-                  {review && review.total > 0 ? (
-                    <span className={review.highFailureAlert ? 'tm-badge tm-badge-alert' : 'tm-badge tm-badge-review'} title={`近 ${review.total} 单通过 ${review.passed} / 退回 ${review.failed}`}>
-                      近 {review.total} 单 · {Math.round((review.passRate ?? 0) * 100)}%
-                      {review.highFailureAlert ? ' · 建议调优' : ''}
-                    </span>
-                  ) : null}
-                  {preset ? <span className="tm-badge tm-badge-preset" title={`连接：${preset.name} · ${preset.baseURL}`}>预设：{preset.name}</span> : null}
-                </div>
-                <p className="tm-note">
-                  {a.subordinates?.length
-                    ? `可驱使：${(a.subordinates ?? []).map((sid) => agents.find((x) => x.id === sid)?.name ?? '?').join('、')}（对话中自行派发）`
-                    : a.note || '（平台默认连接）'}
-                </p>
-                {a.mutedPrototypes?.length ? (
-                  <div className="tm-muted-protos" onClick={(e) => e.stopPropagation()}>
-                    <span>已停用原型：</span>
-                    {a.mutedPrototypes.map((pid) => {
-                      const mp = agents.find((x) => x.id === pid)
-                      return (
-                        <button
-                          key={pid}
-                          type="button"
-                          className="tm-muted-chip"
-                          title="点击恢复启用该通用原型"
-                          onClick={() => void handleRestorePrototype(a.id, pid)}
-                        >
-                          {mp?.name ?? pid} · 恢复
-                        </button>
-                      )
-                    })}
-                  </div>
-                ) : null}
-              </div>
-            )
-          })}
-          {agentsLoadState === 'ready' && agents.length > 0 && filteredAgents.length === 0 && (
+          {executionAgents.map(renderAgentCard)}
+          {agentsLoadState === 'ready' && agentQuery.trim() && executionAgents.length === 0 && (
             <div className="tm-empty tm-empty-filtered">
               <Users size={20} />
-              <span>没有匹配的 Agent。</span>
+              <span>没有匹配的执行 Agent。</span>
               <button className="btn" type="button" onClick={() => setAgentQuery('')}>清除筛选</button>
             </div>
           )}
-          {agentsLoadState === 'ready' && agents.length === 0 && (
+          {agentsLoadState === 'ready' && !agentQuery.trim() && executionAgents.length === 0 && (
             <div className="tm-empty">
               <Users size={20} />
               <span>还没有 Agent——从描述生成一个，或手动新建。</span>
             </div>
           )}
+        </div>
+      </section>
+      <section className="tm-section tm-system-section">
+        <div className="tm-section-head">
+          <div className="tm-section-title"><h3>系统内置 Agent</h3><span className="tm-section-desc">平台内置辅助角色，负责 Agent 锻造与任务思考定档，不参与日常任务派发</span></div>
+        </div>
+        <div className="tm-grid">
+          {systemAgents.map(renderAgentCard)}
+          {agentsLoadState === 'ready' && systemAgents.length === 0 && <div className="tm-empty">{agentQuery.trim() ? '没有匹配的系统内置 Agent。' : '暂无系统内置 Agent。'}</div>}
         </div>
       </section>
       {presetSection}
@@ -1167,7 +1181,7 @@ export function AgentsView() {
 
   return (
     <div className="psh-page">
-      <PageHeader title="Agent" icon={<Users size={16} />} count={agentsLoadState === 'ready' ? agents.length : undefined} actions={actions} />
+      <PageHeader title="Agent" icon={<Users size={16} />} metadata={<span className="page-desc">执行 Agent {agents.filter((a) => !isSystemAgent(a)).length} · 系统内置 {agents.filter(isSystemAgent).length} · API 预设 {presets.length}</span>} />
       <div className="psh-body">
         {sections}
       </div>
