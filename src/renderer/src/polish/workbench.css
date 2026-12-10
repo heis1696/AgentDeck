@@ -880,9 +880,10 @@ html:root .agent-picker-menu {
 
 /* ---- Zone 1: Left Mission Tree ---- */
 .wb-mission-tree {
-  flex: 0 0 248px;
-  width: 248px;
-  min-width: 248px;
+  position: relative;
+  flex: 0 0 auto;
+  min-width: 210px;
+  max-width: 540px;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -902,6 +903,50 @@ html:root .agent-picker-menu {
   visibility: hidden;
   pointer-events: none;
 }
+
+@media (min-width: 701px) and (max-width: 1040px) {
+  .wb-mission-tree:not(.is-collapsed) {
+    flex: 0 0 auto;
+    min-width: 210px;
+  }
+}
+
+.wb-mission-tree.is-resizing {
+  transition: none;
+  user-select: none;
+}
+
+.wb-tree-splitter {
+  position: absolute;
+  z-index: 2;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.wb-tree-splitter:hover,
+.wb-tree-splitter:focus-visible,
+.wb-mission-tree.is-resizing .wb-tree-splitter {
+  background: var(--accent);
+}
+
+.wb-tree-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: auto;
+  padding: 4px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  color: var(--text-dim);
+  background: transparent;
+  cursor: pointer;
+}
+
+.wb-tree-action:hover { color: var(--text); background: var(--bg-hover); }
 
 .wb-tree-head {
   flex: 0 0 44px;
@@ -1109,6 +1154,7 @@ html:root .agent-picker-menu {
 }
 
 .wb-topo-branch {
+  position: relative;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -1117,10 +1163,29 @@ html:root .agent-picker-menu {
 .wb-topo-children {
   margin-left: 11px;
   padding-left: 8px;
-  border-left: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+.wb-topo-children > .wb-topo-branch::before {
+  content: '';
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  left: -8px;
+  width: 8px;
+  border-left: 1px solid var(--border-strong);
+}
+
+.wb-topo-children > .wb-topo-branch:last-child::before { bottom: auto; height: 20px; }
+.wb-topo-children > .wb-topo-branch > .wb-topo-row::before {
+  content: '';
+  position: absolute;
+  top: 17px;
+  left: -9px;
+  width: 8px;
+  border-top: 1px solid var(--border-strong);
 }
 
 .wb-topo-row {
@@ -1214,6 +1279,38 @@ html:root .agent-picker-menu {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.wb-topo-row.is-round { background: var(--bg-inset); }
+.wb-topo-worker {
+  display: inline-block;
+  margin-right: 5px;
+  padding: 0 4px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-inset);
+  color: var(--text-dim);
+  font-family: var(--mono);
+  font-size: var(--text-micro);
+}
+.wb-topo-round-stats {
+  flex: 0 0 auto;
+  padding: 1px 5px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-raised);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  white-space: nowrap;
+}
+.wb-topo-round-stats.status-running { color: var(--status-running); }
+.wb-topo-round-stats.status-done { color: var(--status-done); }
+.wb-topo-round-stats.status-failed { color: var(--status-failed); }
+.wb-topo-progress {
+  display: block;
+  height: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--border);
+  overflow: hidden;
+}
+.wb-topo-progress > span { display: block; height: 100%; background: var(--status-done); }
 
 .wb-topo-split-btn {
   flex: 0 0 auto;
