@@ -128,7 +128,7 @@ try {
   // 零运行：不冒充「运行全部成功」，失败率不适用
   bridge.setDefaultSummary(usageSummary({ runs: 0, completed: 0, days: 0, until: now }))
   await click(button('刷新'), '零运行快照')
-  assert(host.textContent.includes('「近 7 天」没有用量记录'), '零用量给范围明确的空态横幅')
+  assert(host.textContent.includes('「今天」没有用量记录'), '零用量给范围明确的空态横幅')
   assert(host.textContent.includes('该时段没有运行'))
   assert(host.textContent.includes('没有运行，失败率不适用'), '零运行不得说「运行全部成功」')
   assert.ok(Boolean(host.querySelector('.us-ring.is-idle')), '零运行圆环保持中性')
@@ -162,6 +162,8 @@ try {
   resetApi()
   bridge.setDefaultSummary(sevenDay)
   await mount(UsageView)
+  assert.equal(usageScope(), 'today', 'initial scope is today')
+  await click(usageTab('近 7 天'), 'switch to 7 days')
   assert.equal(figures()[2], '12')
   assert.equal(host.querySelectorAll('.us-chart-col').length, 7, '近 7 天 = 7 个日桶')
   assert.equal(usageScope(), '7d')

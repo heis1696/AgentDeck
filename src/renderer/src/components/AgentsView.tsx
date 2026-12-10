@@ -739,7 +739,7 @@ export function AgentsView() {
       <section className="tm-section">
         <div className="tm-section-head">
           <div className="tm-section-title"><h3><Users size={13} className="tm-hicon tm-hicon-accent" />执行 Agent</h3><span className="tm-section-desc">勾选「可驱使」的 Agent 成为领队：对话中可自行派发子任务，最多三层。</span></div>
-          <div className="tm-section-actions">{actions}<label className="tm-filter"><Search size={13} aria-hidden="true" /><input aria-label="筛选 Agent" value={agentQuery} onChange={(event) => setAgentQuery(event.target.value)} placeholder="筛选名称、角色、后端" /></label></div>
+          <div className="tm-section-actions"><label className="tm-filter"><Search size={13} aria-hidden="true" /><input aria-label="筛选 Agent" value={agentQuery} onChange={(event) => setAgentQuery(event.target.value)} placeholder="筛选名称、角色、后端" /></label></div>
         </div>
         <div className="tm-grid">
           {agentsLoadState === 'loading' && <EmptyState compact icon={Users} title="Agent 加载中" description="正在读取队伍列表。" />}
@@ -1181,7 +1181,7 @@ export function AgentsView() {
 
   return (
     <div className="psh-page">
-      <PageHeader title="Agent" icon={<Users size={16} />} metadata={<span className="page-desc">执行 Agent {agents.filter((a) => !isSystemAgent(a)).length} · 系统内置 {agents.filter(isSystemAgent).length} · API 预设 {presets.length}</span>} />
+      <PageHeader title="Agent" icon={<Users size={16} />} count={agentsLoadState === 'ready' ? agents.length : undefined} actions={actions} metadata={<span className="page-desc">执行 Agent {agents.filter((a) => !isSystemAgent(a)).length} · 系统内置 {agents.filter(isSystemAgent).length} · API 预设 {presets.length}</span>} />
       <div className="psh-body">
         {sections}
       </div>
