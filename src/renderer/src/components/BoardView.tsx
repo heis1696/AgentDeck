@@ -168,6 +168,39 @@ function elapsed(task: Task, now: number) { return task.startedAt ? fmtDuration(
 function descendants(node: BoardNode): BoardNode[] { return node.children.flatMap((child) => [child, ...descendants(child)]) }
 
 type TimeScope = 'active' | 'today' | '7d' | 'all' | 'day'
+const BOARD_FILTERS_KEY = 'agentdeck:board-filters:v1'
+
+function readBoardFilters() {
+  const defaults = {
+    timeScope: 'today' as TimeScope, selectedDay: boardDayFloor(Date.now()),
+    scope: 'all' as Scope, status: 'all' as IssueStatus | 'all',
+    kindFilter: 'all' as CardKind | 'all', query: '', highlightRelated: true,
+    expandedSideCols: new Set<IssueStatus>()
+  }
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(BOARD_FILTERS_KEY) ?? 'null')
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return defaults
+    const saved = value as Record<string, unknown>
+    const timeScope = (['active', 'today', '7d', 'all', 'day'] as unknown[]).includes(saved.timeScope)
+      ? saved.timeScope as TimeScope : defaults.timeScope
+    const selectedDay = typeof saved.selectedDay === 'number' && Number.isFinite(saved.selectedDay)
+      && Number.isFinite(new Date(saved.selectedDay).getTime())
+      ? boardDayFloor(saved.selectedDay) : defaults.selectedDay
+    return {
+      timeScope,
+      selectedDay: timeScope === 'today' ? defaults.selectedDay : selectedDay,
+      scope: (['all', 'mine', 'agents'] as unknown[]).includes(saved.scope) ? saved.scope as Scope : defaults.scope,
+      status: (['all', ...COLUMNS.map((column) => column.key)] as unknown[]).includes(saved.status) ? saved.status as IssueStatus | 'all' : defaults.status,
+      kindFilter: (['all', 'normal', 'delegate', 'handoff', 'fork', 'goal', 'meeting'] as unknown[]).includes(saved.kindFilter) ? saved.kindFilter as CardKind | 'all' : defaults.kindFilter,
+      query: typeof saved.query === 'string' ? saved.query : defaults.query,
+      highlightRelated: typeof saved.highlightRelated === 'boolean' ? saved.highlightRelated : defaults.highlightRelated,
+      expandedSideCols: new Set<IssueStatus>(Array.isArray(saved.expandedSideCols)
+        ? saved.expandedSideCols.filter((item): item is IssueStatus => SIDE_COLUMNS.has(item as IssueStatus)) : [])
+    }
+  } catch {
+    return defaults
+  }
+}
 interface FlatBoardCard {
   node: BoardNode
   rootId: string
@@ -182,19 +215,20 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
   const [loading, setLoading] = useState(true)
   const [issuesLoaded, setIssuesLoaded] = useState(false)
   const [issuesError, setIssuesError] = useState<string | null>(null)
-  const [query, setQuery] = useState('')
-  const [scope, setScope] = useState<Scope>('all')
-  const [status, setStatus] = useState<IssueStatus | 'all'>('all')
-  const [kindFilter, setKindFilter] = useState<CardKind | 'all'>('all')
-  const [highlightRelated, setHighlightRelated] = useState(true)
+  const [savedFilters] = useState(readBoardFilters)
+  const [query, setQuery] = useState(savedFilters.query)
+  const [scope, setScope] = useState<Scope>(savedFilters.scope)
+  const [status, setStatus] = useState<IssueStatus | 'all'>(savedFilters.status)
+  const [kindFilter, setKindFilter] = useState<CardKind | 'all'>(savedFilters.kindFilter)
+  const [highlightRelated, setHighlightRelated] = useState(savedFilters.highlightRelated)
   const [hoveredRootId, setHoveredRootId] = useState<string | null>(null)
-  const [expandedSideCols, setExpandedSideCols] = useState<Set<IssueStatus>>(() => new Set())
+  const [expandedSideCols, setExpandedSideCols] = useState<Set<IssueStatus>>(() => savedFilters.expandedSideCols)
   const [goals, setGoals] = useState<Goal[]>([])
   const { meetings, error: meetingsError, refresh: refreshMeetings } = useMeetings()
   const [now, setNow] = useState(Date.now)
   // 默认落在「活跃优先」（所有未终态 + 近 7 天终态），不再冷清地只剩今天
-  const [timeScope, setTimeScope] = useState<TimeScope>('active')
-  const [selectedDay, setSelectedDay] = useState<number | null>(() => boardDayFloor(Date.now()))
+  const [timeScope, setTimeScope] = useState<TimeScope>(savedFilters.timeScope)
+  const [selectedDay, setSelectedDay] = useState<number | null>(savedFilters.selectedDay)
   const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null)
   const [dropTarget, setDropTarget] = useState<IssueStatus | null>(null)
   const [draggingTask, setDraggingTask] = useState<string | null>(null)
@@ -250,6 +284,17 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
   const meetingByRootId = useMemo(() => new Map(meetings.map((item) => [meetingRootId(item.id), item])), [meetings])
   const tree = useMemo(() => buildMeetingBoardTree(tasks, issues, meetings), [tasks, issues, meetings])
   const todayFloor = boardDayFloor(now)
+  useEffect(() => {
+    if (timeScope === 'today') setSelectedDay(todayFloor)
+  }, [timeScope, todayFloor])
+  useEffect(() => {
+    try {
+      localStorage.setItem(BOARD_FILTERS_KEY, JSON.stringify({
+        timeScope, selectedDay: timeScope === 'today' ? todayFloor : selectedDay,
+        scope, status, kindFilter, query, highlightRelated, expandedSideCols: [...expandedSideCols]
+      }))
+    } catch { /* Storage may be unavailable. */ }
+  }, [timeScope, selectedDay, todayFloor, scope, status, kindFilter, query, highlightRelated, expandedSideCols])
 
   // 将委派子单/嵌套子单拆成独立类型卡片平铺上板，保留 rootId/depth/血缘来源供类型筛选与同源高亮
   const flatCards = useMemo<FlatBoardCard[]>(() => {
@@ -477,7 +522,7 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
   const menuIssue = menuEntry?.node.issue ?? (menu ? byTask.get(menu.id) : undefined)
   const menuTask = menuEntry?.node.task ?? (menu ? tasks.find((t) => t.id === menu.id) : undefined)
   const canForkMenuTask = !!menuTask && menuTask.status !== 'running' && !menuTask.officeAgentId && !menuTask.council && !menuTask.meetingId
-  const clearFilters = () => { setQuery(''); setScope('all'); setStatus('all'); setKindFilter('all'); setTimeScope('all') }
+  const clearFilters = () => { setQuery(''); setScope('all'); setStatus('all'); setKindFilter('all'); setTimeScope('today'); setSelectedDay(todayFloor) }
   const compareCards = (a: FlatBoardCard, b: FlatBoardCard) =>
     (Number(!!b.node.issue?.pinned) - Number(!!a.node.issue?.pinned)) || (updatedAt(b.node) - updatedAt(a.node))
 
@@ -603,8 +648,8 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
             </div>
           )}
 
-          {(filtering || timeScope !== 'active') && (
-            <button type="button" className="board-filter-reset" aria-label="重置看板筛选" onClick={() => { clearFilters(); setTimeScope('active') }}>
+          {(filtering || timeScope !== 'today') && (
+            <button type="button" className="board-filter-reset" aria-label="重置看板筛选" onClick={clearFilters}>
               <X size={13} /> 重置
             </button>
           )}

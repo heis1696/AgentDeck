@@ -45,6 +45,7 @@ export function buildAnalytics(tasks: Task[], agents: Agent[] = [], since?: numb
   const backend = new Map<string, UsageAggregate>()
   const agent = new Map<string, UsageAggregate>()
   const days = new Map<string, UsageAggregate>()
+  const hours = new Map<string, UsageAggregate>()
   const agentNames = new Map<string, string>(agents.map((item) => [item.id, item.name]))
   agentNames.set('__unassigned', '未指派')
   const errors = new Map<string, ErrorAggregate>()
@@ -54,6 +55,9 @@ export function buildAnalytics(tasks: Task[], agents: Agent[] = [], since?: numb
     const day = dayKey(timestamp)
     if (!days.has(day)) days.set(day, empty())
     add(days.get(day)!, task)
+    const hour = `${day} ${String(new Date(timestamp).getHours()).padStart(2, '0')}`
+    if (!hours.has(hour)) hours.set(hour, empty())
+    add(hours.get(hour)!, task)
     if (!backend.has(task.backend)) backend.set(task.backend, empty())
     add(backend.get(task.backend)!, task)
     const agentKey = task.agentId ?? '__unassigned'
@@ -83,6 +87,7 @@ export function buildAnalytics(tasks: Task[], agents: Agent[] = [], since?: numb
     byBackend: toRows(backend, new Map([...backend.keys()].map((key) => [key, key]))),
     byAgent: toRows(agent, agentNames),
     byDay: [...days.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([date, value]) => ({ date, ...value })),
+    byHour: [...hours.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([hour, value]) => ({ hour, ...value })),
     errors: [...errors.values()].sort((a, b) => b.count - a.count || (b.lastSeenAt ?? 0) - (a.lastSeenAt ?? 0))
   }
 }

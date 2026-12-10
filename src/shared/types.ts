@@ -340,6 +340,7 @@ export interface AnalyticsSummary {
   errors: ErrorAggregate[]
   /** 每日聚合（本地时区按天分桶，升序；零消耗日不产出） */
   byDay: Array<UsageAggregate & { date: string }>
+  byHour?: Array<{ hour: string } & UsageAggregate>
 }
 
 /** 失败分类（main/failure.ts 产出；code 稳定，文案可变） */
