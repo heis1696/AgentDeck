@@ -1,5 +1,6 @@
 // 共享类型：主进程与渲染层之间的数据契约
 import type { TaskCouncilMeta } from './inner-council'
+import type { PendingUserQuestion } from './user-question'
 
 export type TaskStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled'
 
@@ -538,6 +539,7 @@ export interface Task {
   usage?: TaskUsage
   /** 事件条数（详情按需加载） */
   eventCount: number
+  pendingQuestion?: PendingUserQuestion
 }
 
 /** 执行日志条目（落盘 events.jsonl，UI 逐条渲染） */
