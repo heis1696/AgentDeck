@@ -111,6 +111,7 @@ export interface CliJsonlRunner {
     code: number | null
     signal?: NodeJS.Signals | null
     stderrTail: string
+    timedOut?: boolean
     stdoutBytes: number
     lineCount: number
     parseErrors: number
@@ -135,6 +136,7 @@ export function runCliJsonl(opts: {
   cwd: string
   onLine: (obj: unknown, raw: string) => void
   onRaw?: (line: string) => void
+  onStderr?: (chunk: string) => void
   /** 无输出超时（默认 10 分钟） */
   idleTimeoutMs?: number
   /** 总输出上限（默认 5MB，防退化循环） */
@@ -184,6 +186,8 @@ export function runCliJsonl(opts: {
   let total = 0
   let buffer = ''
   let killed = false
+  let timedOut = false
+  let lastStderrHeartbeat = 0
   let lineCount = 0
   let parseErrors = 0
   let killPromise: Promise<KillProcessResult> | undefined
@@ -201,6 +205,7 @@ export function runCliJsonl(opts: {
     return killPromise
   }
   const idleTimer = setTimeout(() => {
+    timedOut = true
     killTree()
   }, opts.idleTimeoutMs ?? 10 * 60 * 1000)
 
@@ -232,7 +237,15 @@ export function runCliJsonl(opts: {
     }
   })
   child.stderr!.on('data', (c: Buffer) => {
-    stderrTail = (stderrTail + c.toString()).slice(-1500)
+    if (!killed) idleTimer.refresh()
+    const chunk = c.toString()
+    stderrTail = (stderrTail + chunk).slice(-1500)
+    const now = Date.now()
+    const heartbeatInterval = Math.min(1000, (opts.idleTimeoutMs ?? 600_000) / 10)
+    if (now - lastStderrHeartbeat >= heartbeatInterval) {
+      lastStderrHeartbeat = now
+      opts.onStderr?.(chunk)
+    }
   })
 
   const exited = new Promise<CliJsonlRunner['exited'] extends Promise<infer T> ? T : never>((resolve) => {
@@ -248,7 +261,7 @@ export function runCliJsonl(opts: {
           opts.onRaw?.(trailing)
         }
       }
-      resolve({ code, signal, stderrTail: stderrTail.trim(), stdoutBytes: total, lineCount, parseErrors })
+      resolve({ code, signal, stderrTail: timedOut ? `CLI idle timeout (${opts.idleTimeoutMs ?? 600000}ms)${stderrTail.trim() ? ': ' + stderrTail.trim() : ''}` : stderrTail.trim(), timedOut, stdoutBytes: total, lineCount, parseErrors })
     })
     child.on('error', (err) => {
       clearTimeout(idleTimer)

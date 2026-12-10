@@ -30,7 +30,8 @@ export function createCodexBackend(): AgentBackend {
     onSpawn?: (runner: Pick<CliJsonlRunner, 'kill'>) => void,
     systemPrompt?: string,
     mcpEndpoint?: BackendMcpEndpoint,
-    forkFromSessionId?: string
+    forkFromSessionId?: string,
+    idleTimeoutMs?: number
   ): Promise<{ sessionId: string } & BackendTurnResult> => {
     const emit = (e: Omit<TaskEvent, 'seq' | 'ts'>) => events.onEvent({ ...e, ts: Date.now() })
     const resolved = resolveCli('codex')
@@ -87,6 +88,8 @@ export function createCodexBackend(): AgentBackend {
     const itemEdits = new Map<string, ToolEditMeta>()
 
     const runner = runCliJsonl({
+      idleTimeoutMs,
+      onStderr: () => events.onHeartbeat?.(),
       command: resolved.command,
       prefixArgs: resolved.prefixArgs,
       args,
@@ -112,7 +115,7 @@ export function createCodexBackend(): AgentBackend {
             const edit = parseEditMeta(name, rawArgs)
             if (edit && itemId) itemEdits.set(itemId, edit)
             const args = rawArgs.slice(0, 200)
-            emit(toolEvent('started', name, { args }, edit))
+            emit(toolEvent('started', name, { args, toolId: itemId }, edit))
           }
         } else if (j.type === 'item.completed') {
           const it = jsonObject(j.item)
@@ -127,6 +130,7 @@ export function createCodexBackend(): AgentBackend {
             if (itemId) itemEdits.delete(itemId)
             emit(
               toolEvent('result', name, {
+                toolId: itemId,
                 ok: it.status !== 'failed' && it.exit_code !== -1,
                 preview: jsonString(it.aggregated_output, jsonString(it.output)).slice(0, 300)
               }, edit)
@@ -170,12 +174,12 @@ export function createCodexBackend(): AgentBackend {
       const p = await probeCli('codex')
       return p.ok ? { ok: true, detail: `codex ${p.version}` } : { ok: false, detail: p.error ?? '未安装' }
     },
-    async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, thinking, systemPrompt, mcpEndpoint, turn }) {
+    async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, thinking, systemPrompt, mcpEndpoint, turn, idleTimeoutMs }) {
       const dir = workdir || process.cwd()
       let own: Pick<CliJsonlRunner, 'kill'> | null = null
       // 一次性 CLI：每个回合一个进程。回合身份随进程绑定，被杀旧进程的迟到回调带旧身份。
-      const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, turnThinking?: ThinkingLevel, forkId?: string) =>
-        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, turnThinking ?? thinking, (r) => { own = r }, systemPrompt, mcpEndpoint, forkId)
+      const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, turnThinking?: ThinkingLevel, forkId?: string, turnIdleTimeoutMs = idleTimeoutMs) =>
+        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, turnThinking ?? thinking, (r) => { own = r }, systemPrompt, mcpEndpoint, forkId, turnIdleTimeoutMs)
       const r = await runTurn(prompt, resumeSessionId, turn, undefined, !resumeSessionId ? forkFromSessionId : undefined)
       if (!r.ok && r.error) throw new Error(r.error)
       const sid = r.sessionId
@@ -183,7 +187,7 @@ export function createCodexBackend(): AgentBackend {
         sessionId: sid,
         turnScoped: true,
         async send(content, turnStamp, opts) {
-          const res = await runTurn(content, sid, turnStamp, opts?.thinking)
+          const res = await runTurn(content, sid, turnStamp, opts?.thinking, undefined, opts?.idleTimeoutMs)
           if (!res.ok) throw new Error(res.error || '回合失败')
         },
         async stop() {

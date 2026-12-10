@@ -51,7 +51,8 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
     model?: string,
     /** 本会话当前进程句柄落点：stop/close 只杀自己会话的进程，多任务并发不再串杀/漏杀 */
     onSpawn?: (runner: Pick<CliJsonlRunner, 'kill'>) => void,
-    forkSession?: boolean
+    forkSession?: boolean,
+    idleTimeoutMs?: number
   ): Promise<{ sessionId: string; response: string; ok: boolean; error?: string }> => {
     const emit = (e: Omit<TaskEvent, 'seq' | 'ts'>) => events.onEvent({ ...e, ts: Date.now() })
     const resolved = resolveCli('opencode')
@@ -91,6 +92,8 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
     }
 
     const runner = runCliJsonl({
+      idleTimeoutMs,
+      onStderr: () => events.onHeartbeat?.(),
       command: resolved.command,
       prefixArgs: resolved.prefixArgs,
       args,
@@ -117,10 +120,10 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
             ?? (callId ? editByCall.get(callId) ?? null : null)
           if (state === 'running' || state === 'pending') {
             if (edit && callId) editByCall.set(callId, edit)
-            emit(toolEvent('started', name, { args: jsonString(part.title).slice(0, 200) }, edit))
+            emit(toolEvent('started', name, { args: jsonString(part.title).slice(0, 200), toolId: callId }, edit))
           } else {
             if (callId) editByCall.delete(callId)
-            emit(toolEvent('result', name, { ok: state !== 'error', preview: jsonString(stateObject.output, jsonString(part.title)).slice(0, 300) }, edit))
+            emit(toolEvent('result', name, { toolId: callId, ok: state !== 'error', preview: jsonString(stateObject.output, jsonString(part.title)).slice(0, 300) }, edit))
           }
         } else if (j.type === 'text' && part.text) {
           // 最后一条 text 即最终回复；中间 text 走 text 事件流式展示
@@ -198,11 +201,11 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
       const p = await probeCli('opencode')
       return p.ok ? { ok: true, detail: `opencode ${p.version}` } : { ok: false, detail: p.error ?? '未安装' }
     },
-    async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, turn }) {
+    async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, turn, idleTimeoutMs }) {
       let own: Pick<CliJsonlRunner, 'kill'> | null = null
       // 一次性 CLI：每回合一个进程；回合身份随进程绑定
-      const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, forkSession = false) =>
-        runOnce(turnPrompt, workdir, resumeId, bindTurn(rawEvents, turnStamp), model, (r) => { own = r }, forkSession)
+      const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, forkSession = false, turnIdleTimeoutMs = idleTimeoutMs) =>
+        runOnce(turnPrompt, workdir, resumeId, bindTurn(rawEvents, turnStamp), model, (r) => { own = r }, forkSession, turnIdleTimeoutMs)
       const isForkStart = !resumeSessionId && !!forkFromSessionId
       const r = await runTurn(prompt, isForkStart ? forkFromSessionId : resumeSessionId, turn, isForkStart)
       if (!r.ok && r.error) throw new Error(r.error)
@@ -210,8 +213,8 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
       return {
         sessionId: sid,
         turnScoped: true,
-        async send(content, turnStamp) {
-          const res = await runTurn(content, sid, turnStamp)
+        async send(content, turnStamp, opts) {
+          const res = await runTurn(content, sid, turnStamp, false, opts?.idleTimeoutMs)
           if (!res.ok) throw new Error(res.error || '回合失败')
         },
         async stop() {
