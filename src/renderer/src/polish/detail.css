@@ -2111,3 +2111,28 @@ details[open] > summary .protocol-card-caret {
 .chat-minimap[data-count='1']:focus-within {
   opacity: 1;
 }
+
+
+.uq-card, .uq-history { background: var(--bg-raised); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: var(--space-4); color: var(--text); }
+.uq-card { margin: var(--space-3) var(--space-4); max-height: 50vh; overflow-y: auto; }
+.uq-header { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.uq-header p, .uq-history p { flex-basis: 100%; margin: 0; color: var(--text-dim); font-size: var(--text-caption); white-space: pre-wrap; }
+.uq-badge, .uq-mode, .uq-recommended { border-radius: var(--radius-pill); padding: var(--space-1) var(--space-2); font-size: var(--text-caption); }
+.uq-badge, .uq-recommended { background: var(--accent-soft); color: var(--accent); }
+.uq-mode { color: var(--text-dim); background: var(--bg-hover); }
+.uq-question { border: 0; padding: 0; margin: var(--space-4) 0 0; min-width: 0; }
+.uq-question legend { font-size: var(--text-label); font-weight: 600; margin-bottom: var(--space-2); }
+.uq-options { display: grid; gap: var(--space-2); }
+.uq-option { display: flex; flex-direction: column; gap: var(--space-1); text-align: left; background: var(--bg-inset); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius-md); padding: var(--space-2) var(--space-3); cursor: pointer; font-size: var(--text-label); }
+.uq-option.is-selected { border-color: var(--accent); background: var(--accent-soft); }
+.uq-option:focus-visible, .uq-custom textarea:focus-visible { outline: 2px solid var(--border-focus); outline-offset: 2px; }
+.uq-option:disabled { cursor: default; opacity: .6; }
+.uq-option-description { color: var(--text-dim); font-size: var(--text-caption); }
+.uq-custom { display: grid; gap: var(--space-1); margin-top: var(--space-2); color: var(--text-dim); font-size: var(--text-caption); }
+.uq-custom textarea { width: 100%; resize: vertical; background: var(--bg-inset); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: var(--space-2); font: inherit; }
+.uq-error { margin-top: var(--space-2); color: var(--err); font-size: var(--text-caption); }
+.uq-actions { display: flex; justify-content: flex-end; gap: var(--space-2); margin-top: var(--space-4); }
+.uq-history { font-size: var(--text-label); }
+.uq-history-question { margin-top: var(--space-2); }
+.uq-history-options { display: flex; flex-wrap: wrap; gap: var(--space-1); margin-top: var(--space-1); }
+.uq-history-options span { background: var(--bg-hover); color: var(--text-dim); border-radius: var(--radius-pill); padding: var(--space-1) var(--space-2); font-size: var(--text-caption); }

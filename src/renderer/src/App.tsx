@@ -283,7 +283,7 @@ export function App() {
 
   const publicList = useMemo(() => publicTasksOf(navigationEntries), [navigationEntries])
   const anyRunning = publicList.some((item) => item.status === 'running')
-  const attentionCount = publicList.filter((item) => item.status === 'failed' || isParkedQueued(item)).length
+  const attentionCount = publicList.filter((item) => item.status === 'failed' || isParkedQueued(item) || item.pendingQuestion?.status === 'pending').length
   const themePref = settings?.theme ?? 'light'
   const effectiveTheme = themePref === 'dark' ? 'dark' : themePref === 'light' ? 'light' : (systemLight ? 'light' : 'dark')
   const platform = bridge?.platform ?? ''
