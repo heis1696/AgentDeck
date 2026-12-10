@@ -297,6 +297,9 @@
 }
 
 .rail-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   position: absolute;
   top: 3px;
   right: 3px;
@@ -308,7 +311,7 @@
   color: var(--cta-ink);
   font-size: var(--text-micro);
   font-weight: var(--weight-bold);
-  line-height: 16px;
+  line-height: var(--leading-none);
   text-align: center;
   font-variant-numeric: tabular-nums;
   box-shadow: 0 0 0 2px var(--app-shell);
@@ -1516,6 +1519,24 @@ html:root .agent-picker-menu {
   gap: 8px;
 }
 
+.wb-return-root, .wb-stage-kind {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 8px;
+  border: 1px solid var(--nav-active-border);
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-bold);
+  white-space: nowrap;
+}
+.wb-return-root { cursor: pointer; }
+.wb-return-root:hover { border-color: var(--accent); background: var(--bg-hover); }
+.wb-stage-kind { border-radius: var(--radius-pill); }
+
 .wb-tree-toggle {
   display: inline-flex;
   align-items: center;
@@ -2025,10 +2046,11 @@ html:root .agent-picker-menu {
 
 .wb-stage-compose .followup textarea {
   width: auto;
-  min-height: 36px;
-  max-height: 180px;
+  min-height: 44px;
+  max-height: min(240px, 34vh);
   margin: 10px 6px 0 0;
-  padding: 3px 10px 4px 16px;
+  padding: 8px 12px 8px 16px;
+  overscroll-behavior: contain;
   border: 0;
   border-radius: 0;
   background: transparent;
@@ -2333,7 +2355,7 @@ html:root .agent-picker-menu {
 .wb-right-drawer {
   position: relative;
   flex: 0 0 auto;
-  max-width: min(640px, 50%);
+  max-width: calc(100% - 360px);
   min-width: 310px;
   height: 100%;
   min-height: 0;
@@ -2719,7 +2741,7 @@ html:root .agent-picker-menu {
     top: 0;
     right: 0;
     bottom: 0;
-    max-width: min(460px, 86vw);
+    max-width: min(560px, 88vw);
     box-shadow: var(--shadow-pop);
   }
 }

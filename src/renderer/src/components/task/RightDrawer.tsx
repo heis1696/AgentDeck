@@ -22,11 +22,10 @@ export type DrawerTab = 'files' | 'split' | 'props'
 
 const DRAWER_WIDTH_KEY = 'agentdeck:drawer-width'
 const DRAWER_MIN = 320
-const DRAWER_MAX = 640
 const DRAWER_DEFAULT = 400
 
 function maxDrawerWidth(): number {
-  return Math.max(DRAWER_MIN, Math.min(DRAWER_MAX, Math.floor(window.innerWidth * 0.5)))
+  return Math.max(DRAWER_MIN, Math.min(1400, Math.floor(window.innerWidth * 0.72), window.innerWidth - 420))
 }
 
 const WORKFLOW_OPTIONS: Array<{ value: IssueStatus; label: string }> = [
@@ -118,7 +117,7 @@ export function RightDrawer({
 
   const [width, setWidth] = useState(() => {
     const saved = Number(localStorage.getItem(DRAWER_WIDTH_KEY))
-    return Number.isFinite(saved) && saved >= DRAWER_MIN && saved <= DRAWER_MAX ? saved : DRAWER_DEFAULT
+    return Math.min(maxDrawerWidth(), Number.isFinite(saved) && saved >= DRAWER_MIN ? saved : DRAWER_DEFAULT)
   })
   const [fileSubTab, setFileSubTab] = useState<'changes' | 'tree' | 'preview'>(() => (activeFileEntry ? 'preview' : 'changes'))
   const [propsSubTab, setPropsSubTab] = useState<'meta' | 'activity' | 'result'>(initialPropsFocus)
@@ -128,6 +127,22 @@ export function RightDrawer({
   const dragRef = useRef<{ startX: number; startWidth: number } | null>(null)
   const widthRef = useRef(width)
   widthRef.current = width
+  useEffect(() => {
+    let prevWinWidth = window.innerWidth
+    const onResize = () => {
+      const nextWinWidth = window.innerWidth
+      const desktop = nextWinWidth > 1160
+      const stayedDesktop = desktop && prevWinWidth > 1160
+      const limit = desktop ? maxDrawerWidth() : Math.max(DRAWER_MIN, Math.min(560, Math.floor(nextWinWidth * 0.88)))
+      const next = Math.max(DRAWER_MIN, Math.min(limit, widthRef.current + (stayedDesktop ? nextWinWidth - prevWinWidth : 0)))
+      prevWinWidth = nextWinWidth
+      widthRef.current = next
+      setWidth(next)
+    }
+    onResize()
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
   const pendingWidthRef = useRef<number | null>(null)
   const dragFrameRef = useRef(0)
   const splitterRef = useRef<HTMLDivElement>(null)
@@ -435,7 +450,7 @@ export function RightDrawer({
               </div>
               {dockItems.length > 0 ? (
                 <div className="wb-split-dock-host">
-                  <SideDock key={rootTask.id} taskId={rootTask.id} tasks={tasks} onOpen={onOpenTask} />
+                  <SideDock embedded key={rootTask.id} taskId={rootTask.id} tasks={tasks} onOpen={onOpenTask} />
                 </div>
               ) : (
                 <div className="list-empty">在左侧执行树悬停任意节点点击「分屏」，或从上方下拉框选择节点，即可在这里并排对照。</div>

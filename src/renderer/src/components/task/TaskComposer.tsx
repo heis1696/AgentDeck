@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { GitFork, Send } from 'lucide-react'
 import type { Task } from '../../../../shared/types'
 import type { AgentInfo } from '../../../../shared/contracts'
@@ -7,6 +7,7 @@ import { bridge } from '../../api'
 import { taskService } from '../../task-service'
 import { isComposingKey, ui } from '../../ui/interaction-center'
 import { shouldPromptTriage } from '../../ui/triage-flow'
+import { textareaWheelDelta } from '../../ui/textareaScroll'
 import { useInteractionLayer } from '../../hooks/useInteractionLayer'
 import { useFileReferenceMenu } from '../../hooks/useFileReferenceMenu'
 import { usePromptHistory } from '../../hooks/usePromptHistory'
@@ -80,12 +81,25 @@ export const TaskComposer = memo(function TaskComposer({
     layerRef: followupRef
   })
 
+  useLayoutEffect(() => {
+    const el = composerRef.current
+    if (!el) return
+    const scrollTop = el.scrollTop
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(el.scrollHeight, 240)}px`
+    el.scrollTop = scrollTop
+  }, [prompt, rootId])
+
   useEffect(() => {
     const el = composerRef.current
     if (!el) return
-    el.style.height = 'auto'
-    el.style.height = `${Math.min(el.scrollHeight, 180)}px`
-  }, [prompt, rootId])
+    // React's delegated wheel listener is passive, so cancel the native scroll here.
+    const preventNativeScroll = (event: WheelEvent) => {
+      if (textareaWheelDelta(el, event)) event.preventDefault()
+    }
+    el.addEventListener('wheel', preventNativeScroll, { passive: false })
+    return () => el.removeEventListener('wheel', preventNativeScroll)
+  }, [])
 
   const sendFollowUp = useCallback(async (relay = false) => {
     const raw = prompt.trim()
@@ -245,6 +259,11 @@ export const TaskComposer = memo(function TaskComposer({
               setPrompt(val)
               promptHistory.exitBrowse()
               fileMenu.onTextChange(val, e.target.selectionStart ?? val.length)
+            }}
+            onWheel={(event) => {
+              if (event.nativeEvent.defaultPrevented) {
+                event.currentTarget.scrollTop += textareaWheelDelta(event.currentTarget, event.nativeEvent)
+              }
             }}
             onKeyDown={onComposerKeyDown}
           />
