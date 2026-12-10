@@ -1,5 +1,6 @@
 // 共享类型：主进程与渲染层之间的数据契约
 import type { TaskCouncilMeta } from './inner-council'
+import type { PendingUserQuestion } from './user-question'
 
 export type TaskStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled'
 
@@ -537,6 +538,7 @@ export interface Task {
   usage?: TaskUsage
   /** 事件条数（详情按需加载） */
   eventCount: number
+  pendingQuestion?: PendingUserQuestion
 }
 
 /** 执行日志条目（落盘 events.jsonl，UI 逐条渲染） */
@@ -605,6 +607,7 @@ export const PROTOCOL_ACTION_EVENT_TYPE = 'agentdeck.action' as const
 
 /** MCP 结构化协作动作快照：主进程落盘于 `event.data.action`，渲染层按与 XML 相同的特殊卡片/芯片渲染 */
 export type ProtocolActionData =
+  | { kind: 'ask_user'; questionId: string; title?: string; description?: string; questions: Array<{ question: string; options: string[]; multiSelect?: boolean; allowCustom?: boolean }> }
   | {
       kind: 'delegate'
       to: string
@@ -663,6 +666,19 @@ export function extractProtocolAction(event: Pick<TaskEvent, 'type' | 'data'>): 
   const optStr = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined)
   const optThinking = (v: unknown): ThinkingLevel | undefined => (isThinkingLevel(v) ? v : undefined)
   switch (a.kind) {
+    case 'ask_user': {
+      if (typeof a.questionId !== 'string' || !a.questionId || !Array.isArray(a.questions)) return null
+      const questions: Array<{ question: string; options: string[]; multiSelect?: boolean; allowCustom?: boolean }> = []
+      for (const rawQuestion of a.questions) {
+        if (!rawQuestion || typeof rawQuestion !== 'object' || Array.isArray(rawQuestion)) return null
+        const q = rawQuestion as Record<string, unknown>
+        if (typeof q.question !== 'string' || !Array.isArray(q.options) || !q.options.every((v: unknown) => typeof v === 'string')) return null
+        if (q.multiSelect !== undefined && typeof q.multiSelect !== 'boolean') return null
+        if (q.allowCustom !== undefined && typeof q.allowCustom !== 'boolean') return null
+        questions.push({ question: q.question, options: q.options as string[], ...(q.multiSelect !== undefined ? { multiSelect: q.multiSelect } : {}), ...(q.allowCustom !== undefined ? { allowCustom: q.allowCustom } : {}) })
+      }
+      return { kind: 'ask_user', questionId: a.questionId, ...(optStr(a.title) ? { title: optStr(a.title) } : {}), ...(optStr(a.description) ? { description: optStr(a.description) } : {}), questions }
+    }
     case 'delegate': {
       if (typeof a.to !== 'string' || !a.to || typeof a.prompt !== 'string') return null
       return {

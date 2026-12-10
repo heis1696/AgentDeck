@@ -51,6 +51,7 @@ const api: AgentDeckApi = {
     inspect: () => invoke('worktrees:inspect')
   },
   tasks: {
+    answerQuestion: (taskId: string, input: import('../shared/user-question').UserQuestionSubmitInput) => invoke('tasks:answer-question', taskId, input) as Promise<{ ok: boolean; error?: string }>,
     list: (): Promise<Task[]> => invoke('tasks:list'),
     get: (id: string): Promise<Task | null> => invoke('tasks:get', id),
     events: (id: string, afterSeq = 0): Promise<TaskEvent[]> => invoke('tasks:events', id, afterSeq),

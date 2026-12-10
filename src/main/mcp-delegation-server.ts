@@ -8,6 +8,7 @@
 // - tools/list 按任务角色与基础能力在会话内保持静态稳定，不在回合间增删工具或改写描述，
 //   以最大化保护 Prompt Cache；越权/预算/实时可审核单号在 tools/call 与 agentdeck_context 运行时校验；
 // - 所有工具均为短平快同步返回（派单只校验+异步入队，严禁在 MCP tool call 内阻塞等子任务）。
+import { normalizeUserQuestionRequest, type UserQuestionRequest } from '../shared/user-question'
 import http from 'node:http'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { AGENT_THINKING_VALUES, THINKING_LEVELS, isThinkingLevel, type AgentThinking, type ThinkingLevel } from '../shared/types'
@@ -60,6 +61,7 @@ const DEFAULT_REPORT_CHUNK_CHARS = 8_000
 /** 内部 MCP 工具名常量（单源定义，供 MCP Server、权限自动放行与冒烟测试共用） */
 export const AGENTDECK_MCP_SERVER_NAME = 'agentdeck' as const
 export const AGENTDECK_MCP_TOOLS = {
+  askUser: 'agentdeck_ask_user',
   context: 'agentdeck_context',
   dispatchWorker: 'agentdeck_dispatch_worker',
   submitReview: 'agentdeck_submit_review',
@@ -159,6 +161,7 @@ export interface McpRunBinding {
     canInvestigate: boolean
     /** 会话级静态工具开关：供 tools/list 保持前缀稳定，避免按回合增删工具破坏 Prompt Cache */
     hasInvestigateTool?: boolean
+    canAskUser?: boolean
     canHandoff: boolean
     canConveneCouncil?: boolean
     innerCouncilBudget?: { used: number; limit: number; remaining: number }
@@ -168,6 +171,7 @@ export interface McpRunBinding {
     largeRepoHint?: LargeRepoHint
   }
   /** 异步派发子任务：内部复用 ChildSpawner，同步返回接单或具名拒因 */
+  askUser?(req: UserQuestionRequest): { ok: true; questionId: string } | { ok: false; error: string }
   dispatchWorker(call: DelegateCall): Promise<
     | { ok: true; childId: string; worker: string; status: string; isolatedWorktree: boolean; deduplicated?: boolean }
     | { ok: false; error: string }
@@ -263,6 +267,17 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
       inputSchema: { type: 'object', properties: {}, additionalProperties: false }
     }
   ]
+  if (snap.canAskUser && entry.binding.askUser) tools.push({
+    name: AGENTDECK_MCP_TOOLS.askUser,
+    description: '向用户弹出 AgentDeck 可视化选项栏并立即返回；提交后必须立即结束当前回复，不要继续猜测执行或重复提问，用户选择提交后系统会自动将答案回灌本会话续跑；严禁在无头模式下调用 CLI 原生交互式提问工具（如 AskUserQuestion / request_user_input）。',
+    inputSchema: { type: 'object', properties: {
+      title: { type: 'string', maxLength: 200 }, description: { type: 'string', maxLength: 2000 },
+      questions: { type: 'array', minItems: 1, maxItems: 4, items: { type: 'object', properties: {
+        question: { type: 'string', minLength: 1, maxLength: 200 }, options: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'object', properties: { label: { type: 'string', minLength: 1, maxLength: 200 }, description: { type: 'string', maxLength: 2000 }, recommended: { type: 'boolean' } }, required: ['label'], additionalProperties: false } },
+        multiSelect: { type: 'boolean' }, allowCustom: { type: 'boolean' }
+      }, required: ['question', 'options'], additionalProperties: false } }
+    }, required: ['questions'], additionalProperties: false }
+  })
 
   if (snap.roleKind === 'leader' && snap.subordinates.length > 0) {
     const workerNames = snap.subordinates.map((s) => s.name)
@@ -641,6 +656,14 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
   const snap = entry.binding.getContextSnapshot()
 
   switch (name) {
+    case AGENTDECK_MCP_TOOLS.askUser: {
+      if (!snap.canAskUser || !entry.binding.askUser) return { isError: true, payload: { ok: false, error: '当前任务不能向用户提问' } }
+      try {
+        const result = entry.binding.askUser(normalizeUserQuestionRequest(rawArgs))
+        if (!result.ok) return { isError: true, payload: result }
+        return { isError: false, payload: { ok: true, questionId: result.questionId, status: 'waiting_user', nextStep: '选项栏已推送给用户展示。请立即结束本回合回复（不要继续猜测执行或重复提问），用户提交选择后系统会自动将答案回灌到本会话继续执行。' } }
+      } catch (error) { return { isError: true, payload: { ok: false, error: error instanceof Error ? error.message : String(error) } } }
+    }
     case AGENTDECK_MCP_TOOLS.context: {
       const memoryIndex = entry.binding.workspaceMemory
         ? await entry.binding.workspaceMemory.getIndex().catch(() => [])

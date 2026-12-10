@@ -2,7 +2,7 @@ import { BrowserWindow, ipcMain } from 'electron'
 import { validateMove } from '../../shared/taskflow'
 import { aggregateUsage } from '../usage'
 import { deleteReportCopies, fileDiff, fileDiffFailure, removeWorktree, resolveRepositoryRoot, worktreePathKey } from '../git'
-import { parseCancelReason, parseContent, parseFollowUpOptions, parseId, parseNonNegativeInteger, parsePermissionDecision, parseRepoRelativePath, parseTaskCreate, parseTaskStatus } from '../ipc-validation'
+import { parseUserQuestionSubmit, parseCancelReason, parseContent, parseFollowUpOptions, parseId, parseNonNegativeInteger, parsePermissionDecision, parseRepoRelativePath, parseTaskCreate, parseTaskStatus } from '../ipc-validation'
 import type { IpcContext } from './context'
 import type { Task } from '../../shared/types'
 import { sameExecutionOwner } from '../store'
@@ -45,6 +45,11 @@ export function registerTaskIpc(ctx: IpcContext) {
     send('task:updated', task)
   }
 
+  ipcMain.handle('tasks:answer-question', async (_e, taskId: unknown, input: unknown) => {
+    const result = await ctx.runner.answerUserQuestion(parseId(taskId), parseUserQuestionSubmit(input))
+    projectTasks()
+    return result
+  })
   ipcMain.handle('tasks:list', () => ctx.store.list())
   ipcMain.handle('tasks:get', (_e, id: unknown) => ctx.store.get(parseId(id)) ?? null)
   ipcMain.handle('tasks:events', async (_e, id: unknown, afterSeq: unknown) => {

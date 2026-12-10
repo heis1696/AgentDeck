@@ -29,6 +29,7 @@ export interface HostFramingInput {
   consultEnabled?: boolean
   hasWorkspaceMemory?: boolean
   hasTeamEvolution?: boolean
+  hasAskUser?: boolean
   hasInnerCouncil?: boolean
   userRules?: ReadonlyArray<Pick<EffectiveWorkspaceRule, 'scope' | 'title' | 'content'>>
   /** true（默认）时把【你的身份】人设并入本块（适合原生 systemPrompt 层与 MCP initialize.instructions）；
@@ -167,6 +168,7 @@ export function buildHostFraming(input: HostFramingInput): string {
       '- 本会话已挂载 AgentDeck 专属 MCP 工具（`agentdeck_*`），工具定义与权限按你的当前角色动态注入。',
       '- 若长对话触发自动压缩导致对当前身份、任务目标、队员分工或剩余预算拿不准，随时调用 `agentdeck_context` 取回权威上下文。'
     ]
+    if (input.hasAskUser) toolLines.push('- 向用户提供选项确认（可视化选项栏）：需要用户拍板、做多选/单选或澄清需求时，调用 `agentdeck_ask_user` 提交结构化选项并立即结束当前回复，用户选择后系统会自动将结果回灌本会话继续执行；不要调用 CLI 自带的交互式提问工具（如 AskUserQuestion / request_user_input），无头托管下用户看不到且易超时中断。')
     if (roleKind === 'leader' && subs.length > 0) {
       const rosterBrief = subs
         .map((sub) => `${sub.name}（${sub.backend}${sub.role ? '，' + sub.role : ''}${sub.sharedWorkspace ? '，只读共享' : ''}${sub.note ? '，' + sub.note : ''}）`)

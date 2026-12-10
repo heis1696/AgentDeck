@@ -582,3 +582,19 @@ export function parseNotification(value: unknown): { title: string; body: string
   assertKeys(input, ['title', 'body'], '通知参数')
   return { title: stringValue(input.title, 'title')!, body: stringValue(input.body, 'body', false) ?? '' }
 }
+
+export function parseUserQuestionSubmit(value: unknown): import('../shared/user-question').UserQuestionSubmitInput {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('选项提交格式无效')
+  const input = value as Record<string, unknown>
+  const questionId = parseId(input.questionId, 'questionId')
+  if (input.action !== 'submit' && input.action !== 'cancel') throw new Error('选项操作无效')
+  if (input.answers !== undefined && (!Array.isArray(input.answers) || input.answers.length > 4)) throw new Error('答案格式无效')
+  const answers = (input.answers as unknown[] | undefined)?.map((v) => {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) throw new Error('答案格式无效')
+    const answer = v as Record<string, unknown>
+    if (!Array.isArray(answer.selected) || answer.selected.length > 8 || !answer.selected.every(x => typeof x === 'string' && x.length <= 200)) throw new Error('所选选项无效')
+    if (answer.custom !== undefined && (typeof answer.custom !== 'string' || answer.custom.length > 2000)) throw new Error('自定义答案无效')
+    return { selected: answer.selected as string[], ...(answer.custom !== undefined ? { custom: answer.custom as string } : {}) }
+  })
+  return { questionId, action: input.action, ...(answers !== undefined ? { answers } : {}) }
+}

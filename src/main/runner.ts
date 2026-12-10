@@ -35,6 +35,9 @@ import { ChildSpawner, type TaskCreator } from './execution/child-spawner'
 import { TerminationCoordinator } from './execution/termination'
 import { DoomWindow } from './execution/doom-window'
 
+import { randomBytes } from 'node:crypto'
+import { formatUserQuestionAnswer, type UserQuestionSubmitInput } from '../shared/user-question'
+
 // 冻结面：以下符号的 smoke 直连消费以 `./runner` 为准（AGENTS.md 铁律），实现已在批次 1
 // 迁入 src/main/execution/*，这里按原名 re-export——调用方与 smoke 零改动。
 export { TURN_ISOLATION_REQUIRED, RESUME_UNSUPPORTED_MESSAGE } from './execution/identity'
@@ -1013,6 +1016,7 @@ export class TaskRunner {
       consultEnabled: ctx.consultEnabled,
       hasWorkspaceMemory: !!this.getSharedDir && !!task.workdir.trim(),
       hasTeamEvolution: !!this.teamEvolution,
+      hasAskUser: ctx.transport === 'mcp' && backend.supportsResume && (ctx.roleKind === 'leader' || ctx.roleKind === 'solo') && !task.parentTaskId && !isOfficeTask(task) && !task.council,
       hasInnerCouncil: ctx.canConveneCouncil,
       userRules: ctx.activeRules,
       includePersona: true,
@@ -1032,6 +1036,17 @@ export class TaskRunner {
       runId: claim.runId,
       isActive: () => this.isCurrentRun(claim),
       onActivity: () => this.touchWatchdog(taskId),
+      askUser: (req) => {
+        if (!this.isCurrentRun(claim)) return { ok: false, error: '当前运行已结束' }
+        const questionId = 'uq_' + randomBytes(6).toString('hex')
+        const pendingQuestion = { questionId, status: 'pending' as const, ...req, createdAt: Date.now() }
+        if (!this.store.updateIf(taskId, expected, { pendingQuestion })) return { ok: false, error: '当前运行已结束' }
+        this.emitProtocolAction(taskId, { kind: 'ask_user', questionId, title: req.title, description: req.description, questions: req.questions.map(q => ({ question: q.question, options: q.options.map(o => o.label), multiSelect: q.multiSelect, allowCustom: q.allowCustom })) }, req.title || req.questions[0].question, expected)
+        this.pushTask(taskId)
+        const latestTask = this.store.get(taskId)
+        if (latestTask) this.ports.notify?.(latestTask, '等待你的选择', req.title || req.questions[0].question)
+        return { ok: true, questionId }
+      },
       getInstructions: () => {
         const live = getLiveContext()
         if (!live) return ''
@@ -1052,6 +1067,7 @@ export class TaskRunner {
           consultEnabled: live.host.consultEnabled,
           hasWorkspaceMemory: !!this.getSharedDir && !!live.task.workdir.trim(),
           hasTeamEvolution: !!this.teamEvolution,
+          hasAskUser: live.host.transport === 'mcp' && backend.supportsResume && (live.host.roleKind === 'leader' || live.host.roleKind === 'solo') && !live.task.parentTaskId && !isOfficeTask(live.task) && !live.task.council,
           hasInnerCouncil: live.host.canConveneCouncil,
           userRules: live.host.activeRules,
           includePersona: true,
@@ -1114,6 +1130,7 @@ export class TaskRunner {
           canConsult: !!this.onConsult && !host.office && !host.isCouncil && host.peers.length > 0,
           canInvestigate: !!this.onInvestigate && !host.isCouncil && investigateAllowed && host.subs.length > 0,
           hasInvestigateTool: !!this.onInvestigate && !host.isCouncil && host.subs.length > 0,
+          canAskUser: host.transport === 'mcp' && backend.supportsResume && (host.roleKind === 'leader' || host.roleKind === 'solo') && !current.parentTaskId && !isOfficeTask(current) && !current.council,
           canHandoff: host.canHandoff,
           canConveneCouncil: host.canConveneCouncil,
           ...(this.taskLargeRepoHints.get(taskId) ? { largeRepoHint: this.taskLargeRepoHints.get(taskId) } : {}),
@@ -1585,7 +1602,11 @@ export class TaskRunner {
         scanTexts = consultation.scanTexts
       }
       if (!this.isCurrentRun(claim)) return finalText
-      finalText = this.handleContinue(taskId, task, scanTexts, finalText, claim)
+      if (this.store.get(taskId)?.pendingQuestion?.status === 'pending') {
+        this.note(taskId, '📋 已向用户展示选项栏，等待选择提交后继续', runCondition(claim))
+      } else {
+        finalText = this.handleContinue(taskId, task, scanTexts, finalText, claim)
+      }
       await this.finalizeDone(taskId, finalText, claim)
     return finalText
   }
@@ -2536,6 +2557,10 @@ export class TaskRunner {
     if (task.status === 'running') return { ok: false, error: '任务正在运行（长时间无输出时可先「停止」再「重新运行」）' }
     // cancelled 也放行：目标模式停止/用户取消后的任务仍可追问续聊，别把 Issue 卡死在"任务尚未完成"
     if (task.status !== 'done' && task.status !== 'failed' && task.status !== 'cancelled') return { ok: false, error: '任务尚未完成' }
+    if (task.pendingQuestion?.status === 'pending') {
+      this.store.updateIf(taskId, { status: task.status, runId: task.runId, executionOwner: task.executionOwner }, { pendingQuestion: { ...task.pendingQuestion, status: 'cancelled', answeredAt: Date.now() } })
+      this.pushTask(taskId)
+    }
     // 显式接力入口（按钮）：把人工意图翻译成协议标记指令（recordUser 仍记原话）；
     // 追问正文里出现"下一阶段"等字样不会被再当成接力信号
     const wantsHandoff = !task.parentTaskId && opts?.relay === true
@@ -2946,6 +2971,10 @@ export class TaskRunner {
   async cancel(taskId: string, note?: { reason?: string }): Promise<{ ok: boolean; error?: string; warning?: string }> {
     const task = this.store.get(taskId)
     if (!task) return { ok: false, error: '任务不存在' }
+    if (task.pendingQuestion?.status === 'pending') {
+      this.store.updateIf(taskId, { status: task.status, runId: task.runId, executionOwner: task.executionOwner }, { pendingQuestion: { ...task.pendingQuestion, status: 'cancelled', answeredAt: Date.now() } })
+      this.pushTask(taskId)
+    }
     const interrupt = this.interruptText(note)
     // Cancel the execution this call observed. The condition is captured before
     // any teardown, so a Run that replaced the observed one keeps running.
@@ -3064,6 +3093,35 @@ export class TaskRunner {
     this.taskLargeRepoHints.clear()
     await this.mcpServer.close()
     await this.executor.shutdown()
+  }
+
+  async answerUserQuestion(taskId: string, input: UserQuestionSubmitInput): Promise<{ ok: boolean; error?: string }> {
+    const task = this.store.get(taskId)
+    if (!task) return { ok: false, error: '任务不存在' }
+    if (task.status === 'running') return { ok: false, error: '任务正在执行中，暂不可提交选项' }
+    const pq = task.pendingQuestion
+    if (!pq || pq.status !== 'pending' || pq.questionId !== input.questionId) return { ok: false, error: '选项栏不存在或已失效' }
+    const expected = { status: task.status, runId: task.runId, executionOwner: task.executionOwner }
+    if (input.action === 'cancel') {
+      if (!this.store.updateIf(taskId, expected, { pendingQuestion: { ...pq, status: 'cancelled', answeredAt: Date.now() } })) return { ok: false, error: '任务状态已变化' }
+      this.note(taskId, '已跳过选项栏')
+      this.pushTask(taskId)
+      return { ok: true }
+    }
+    let formatted: string
+    try { formatted = formatUserQuestionAnswer(pq, input.answers ?? []) } catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) } }
+    if (!this.store.updateIf(taskId, expected, { pendingQuestion: { ...pq, status: 'answered', answeredAt: Date.now(), answers: input.answers } })) return { ok: false, error: '任务状态已变化' }
+    this.pushTask(taskId)
+    let result: { ok: boolean; error?: string }
+    try { result = await this.followUp(taskId, formatted, { wait: false, skipTriage: true }) } catch (error) { result = { ok: false, error: error instanceof Error ? error.message : String(error) } }
+    if (!result.ok) {
+      const current = this.store.get(taskId)
+      if (current?.pendingQuestion?.questionId === pq.questionId && current.pendingQuestion.status === 'answered') {
+        this.store.updateIf(taskId, { status: current.status, runId: current.runId, executionOwner: current.executionOwner }, { pendingQuestion: pq })
+        this.pushTask(taskId)
+      }
+    }
+    return result
   }
 
   sessionCount() {
