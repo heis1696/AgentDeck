@@ -51,6 +51,7 @@ import { GoalStage } from './task/GoalStage'
 import { InterruptDialog } from './task/InterruptDialog'
 import { MissionTree } from './task/MissionTree'
 import { PermissionPrompt } from './task/PermissionPrompt'
+import { UserQuestionCard } from './task/UserQuestionCard'
 import { RightDrawer, type DrawerTab } from './task/RightDrawer'
 import { TaskComposer } from './task/TaskComposer'
 import { FOLLOW_EPSILON, TurnTimeline } from './task/TurnTimeline'
@@ -1114,6 +1115,9 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
           </footer>
         )}
 
+        {showFollowUpComposer && rootTask.pendingQuestion?.status === 'pending' && (
+          <UserQuestionCard taskId={rootId} question={rootTask.pendingQuestion} disabled={rootTask.status === 'running'} onSubmitted={() => { void refreshEvents() }} />
+        )}
         {showFollowUpComposer && (
           <TaskComposer
             rootId={rootId}

@@ -430,3 +430,8 @@ export function fmtTokens(n?: number): string {
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`
   return String(n)
 }
+
+export function answerUserQuestion(taskId: string, input: import('../../shared/user-question').UserQuestionSubmitInput): Promise<{ ok: boolean; error?: string }> {
+  const fn = bridge?.tasks?.answerQuestion
+  return typeof fn === 'function' ? fn(taskId, input) : Promise.resolve({ ok: false, error: '当前运行环境暂不支持提交选项，请重启应用以加载新版组件' })
+}

@@ -139,6 +139,15 @@ function matchChildForAction(childTasks: readonly Task[] | undefined, prompt: st
 const ProtocolActionCard = memo(function ProtocolActionCard({ action }: { action: ProtocolActionData }) {
   const { taskId, dockRootId, childTasks, onFocusNode, onPinSplit } = useContext(TimelineOptionsContext)
   switch (action.kind) {
+    case 'ask_user':
+      return <div className="uq-history">
+        <strong>选项询问{action.title ? ` · ${action.title}` : ''}</strong>
+        {action.description && <p>{action.description}</p>}
+        {action.questions.map((item, index) => <div className="uq-history-question" key={index}>
+          <div>{index + 1}. {item.question}</div>
+          <div className="uq-history-options">{item.options.map((option, optionIndex) => <span key={optionIndex}>{option}</span>)}</div>
+        </div>)}
+      </div>
     case 'delegate': {
       const child = matchChildForAction(childTasks, action.prompt, action.to)
       return (

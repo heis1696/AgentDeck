@@ -1,8 +1,10 @@
 import type { Task, ThinkingLevel, ThinkingSource } from '../../shared/types'
-import { bridge } from './api'
+import type { UserQuestionSubmitInput } from '../../shared/user-question'
+import { answerUserQuestion, bridge } from './api'
 
 /** Renderer task commands. Components pass domain values, not IPC payloads. */
 export const taskService = {
+  answerQuestion: (taskId: string, input: UserQuestionSubmitInput) => answerUserQuestion(taskId, input),
   start: (taskId: string) => bridge.tasks.start(taskId),
   /** 取消任务：reason 契约见 shared/contracts.ts —— undefined = 系统取消不打标；
    *  string（含空串）= 用户主动打断，回执落时间线并随委派报告回灌领队 */
