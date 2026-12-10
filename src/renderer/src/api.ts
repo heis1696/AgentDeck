@@ -21,6 +21,20 @@ export type ApiPresetInfo = PresetInfo
 /** 模型目录（agents:models 返回）：zcode 有本地 catalog，其余平台 freeform */
 export const bridge: AgentDeckApi = (window as unknown as { agentdeck: AgentDeckApi }).agentdeck
 
+export function runtimeSnapshot(options?: { force?: boolean }): Promise<RuntimeSnapshot[]> {
+  const fn = bridge?.runtimes?.snapshot
+  return typeof fn === 'function' ? fn(options) : Promise.reject(new Error('当前运行环境不支持运行时检测'))
+}
+export function runtimeInstallSpecs(): Promise<import('../../shared/contracts').RuntimeInstallSpecInfo[]> {
+  const fn = bridge?.runtimes?.installSpecs
+  return typeof fn === 'function' ? fn() : Promise.resolve([])
+}
+export function runtimeInstall(backend: import('../../shared/types').BackendId): Promise<import('../../shared/contracts').RuntimeInstallResult> {
+  const fn = bridge?.runtimes?.install
+  return typeof fn === 'function' ? fn(backend) : Promise.resolve({ ok: false, backend, mode: 'command', output: '', error: '当前运行环境暂不支持快捷安装，请重启应用以加载新版组件' })
+}
+
+
 export type { WorktreeInspectItem, WorktreeInspectKind, WorktreeInspectReport, WorktreePruneOptions } from '../../shared/contracts'
 
 export function worktreesInspect(): Promise<import('../../shared/contracts').WorktreeInspectReport> {

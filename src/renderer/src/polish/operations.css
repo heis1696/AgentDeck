@@ -576,3 +576,10 @@
   .automation-view .automation-card,
   .runtime-page .runtime-card { transition: none; transform: none; }
 }
+
+.runtime-install { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border-subtle); }
+.runtime-install-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.runtime-install-command { display: block; width: 100%; margin-top: 8px; padding: 6px 8px; overflow: hidden; text-align: left; text-overflow: ellipsis; white-space: nowrap; color: var(--text-dim); background: var(--card-bg); border: 1px solid var(--border); border-radius: var(--radius-sm); cursor: pointer; }
+.runtime-install-note { display: block; margin-top: 6px; color: var(--text-dim); }
+.runtime-install-error { margin-top: 8px; color: var(--text-dim); overflow-wrap: anywhere; }
+.runtime-install-error pre { max-height: 120px; overflow: auto; white-space: pre-wrap; }
