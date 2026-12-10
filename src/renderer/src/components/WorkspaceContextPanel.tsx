@@ -126,7 +126,10 @@ export function WorkspaceContextPanel({
   onTabChange,
   onChanged,
   onClose,
-  mode = 'page'
+  mode = 'page',
+  scopeMode = 'both',
+  onManageGlobal,
+  onGlobalCountChange
 }: {
   dir: string
   tab: WorkspaceContextTab
@@ -134,6 +137,9 @@ export function WorkspaceContextPanel({
   onChanged?: () => void
   onClose?: () => void
   mode?: 'page' | 'drawer'
+  scopeMode?: 'global' | 'workspace' | 'both'
+  onManageGlobal?: () => void
+  onGlobalCountChange?: (count: number) => void
 }) {
   const hasDir = Boolean(dir.trim())
   const [loading, setLoading] = useState(false)
@@ -153,6 +159,8 @@ export function WorkspaceContextPanel({
   const [mutedGlobalIds, setMutedGlobalIds] = useState<string[]>([])
   const [ruleDraft, setRuleDraft] = useState<RuleDraft | null>(null)
   const [presetsOpen, setPresetsOpen] = useState(false)
+  const activeTab = scopeMode === 'global' ? 'rules' : tab
+
 
   const loadAll = useCallback(async () => {
     setLoading(true)
@@ -171,6 +179,7 @@ export function WorkspaceContextPanel({
       } else {
         if (rulesRes.workspaceRoot) setWorkspaceRoot(rulesRes.workspaceRoot)
         setGlobalRules(rulesRes.globalRules)
+        onGlobalCountChange?.(rulesRes.globalRules.filter((rule) => rule.enabled).length)
         setWorkspaceRules(rulesRes.workspaceRules)
         setMutedGlobalIds(rulesRes.mutedGlobalIds)
       }
@@ -192,7 +201,7 @@ export function WorkspaceContextPanel({
     } finally {
       setLoading(false)
     }
-  }, [dir, hasDir])
+  }, [dir, hasDir, onGlobalCountChange])
 
   useEffect(() => {
     setMemDraft(null)
@@ -350,6 +359,27 @@ export function WorkspaceContextPanel({
     }
   }
 
+  const addGlobalPreset = async (preset: WorkspaceRulePreset) => {
+    if (busy || globalRules.some((rule) => rule.id === preset.id)) return
+    setBusy(true)
+    try {
+      const res = await workspaceRulesUpsert('', {
+        scope: 'global', id: preset.id, title: preset.title,
+        content: preset.content, target: preset.target, enabled: true
+      })
+      if (!res.ok) {
+        ui.toast.error(res.error ?? '添加全局规则失败')
+        return
+      }
+      ui.toast.success('已添加全局默认规则')
+      setPresetsOpen(false)
+      await loadAll()
+      onChanged?.()
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const toggleRuleEnabled = async (scope: RuleScope, rule: WorkspaceRuleEntry) => {
     if (busy) return
     setBusy(true)
@@ -412,7 +442,7 @@ export function WorkspaceContextPanel({
   }
 
   const openStorageDir = async () => {
-    if (tab === 'rules') {
+    if (activeTab === 'rules') {
       const res = await workspaceRulesOpenDir(hasDir ? dir : undefined, hasDir ? undefined : 'global')
       if (!res.ok) ui.toast.error(res.error ?? '无法打开规则目录')
       return
@@ -454,6 +484,7 @@ export function WorkspaceContextPanel({
                 <EyeOff size={13} aria-hidden="true" />
               </button>
             )}
+            {(scopeMode !== 'workspace' || scope !== 'global') && <>
             <button
               type="button"
               className={rule.enabled ? 'icon-btn is-pinned' : 'icon-btn'}
@@ -492,6 +523,7 @@ export function WorkspaceContextPanel({
             >
               <Trash2 size={13} aria-hidden="true" />
             </button>
+            </>}
           </div>
         </div>
         <p className="wm-card-content">{rule.content}</p>
@@ -518,7 +550,7 @@ export function WorkspaceContextPanel({
             </div>
           </div>
           <div className="wm-head-actions">
-            {tab === 'rules' ? (
+            {activeTab === 'rules' ? (
               <button type="button" className="btn primary" onClick={() => setRuleDraft(emptyRuleDraft(hasDir))} disabled={busy}>
                 <Plus size={13} aria-hidden="true" /> 新建规则
               </button>
@@ -534,9 +566,9 @@ export function WorkspaceContextPanel({
               type="button"
               className="icon-btn"
               onClick={() => void openStorageDir()}
-              title={tab === 'rules' ? '打开规则托管存储目录' : '打开记忆托管存储目录'}
-              aria-label="打开托管存储目录"
-              disabled={tab === 'memory' && !hasDir}
+              title={activeTab === 'rules' ? (scopeMode === 'global' ? '打开全局规则目录' : '打开规则托管存储目录') : '打开记忆托管存储目录'}
+              aria-label={scopeMode === 'global' ? '打开全局规则目录' : '打开托管存储目录'}
+              disabled={activeTab === 'memory' && !hasDir}
             >
               <FolderOpen size={14} aria-hidden="true" />
             </button>
@@ -549,7 +581,8 @@ export function WorkspaceContextPanel({
         </header>
       )}
 
-      <div className="wm-tabs" role="tablist" aria-label="工作区规则与记忆切换">
+      <div className="wm-tabs" role={scopeMode === 'global' ? undefined : 'tablist'} aria-label={scopeMode === 'global' ? undefined : '工作区规则与记忆切换'}>
+        {scopeMode === 'global' ? <strong>全局默认规则</strong> : <>
         <button
           type="button"
           role="tab"
@@ -573,9 +606,10 @@ export function WorkspaceContextPanel({
           <span className="wm-tab-count">{entries.length}</span>
           {staleCount > 0 && <span className="workspace-memory-alert" title={`${staleCount} 条记忆待核实`} />}
         </button>
+        </>}
         {mode === 'page' && (
           <div className="wm-tabs-actions">
-            {tab === 'rules' ? (
+            {activeTab === 'rules' ? (
               <button type="button" className="btn primary" onClick={() => setRuleDraft(emptyRuleDraft(hasDir))} disabled={busy}>
                 <Plus size={13} aria-hidden="true" /> 新建规则
               </button>
@@ -591,9 +625,9 @@ export function WorkspaceContextPanel({
               type="button"
               className="icon-btn"
               onClick={() => void openStorageDir()}
-              title={tab === 'rules' ? '打开规则托管存储目录' : '打开记忆托管存储目录'}
-              aria-label="打开托管存储目录"
-              disabled={tab === 'memory' && !hasDir}
+              title={activeTab === 'rules' ? (scopeMode === 'global' ? '打开全局规则目录' : '打开规则托管存储目录') : '打开记忆托管存储目录'}
+              aria-label={scopeMode === 'global' ? '打开全局规则目录' : '打开托管存储目录'}
+              disabled={activeTab === 'memory' && !hasDir}
             >
               <FolderOpen size={14} aria-hidden="true" />
             </button>
@@ -601,7 +635,7 @@ export function WorkspaceContextPanel({
         )}
       </div>
 
-      {tab === 'rules' ? (
+      {activeTab === 'rules' ? (
         <>
           <div className="wm-rules-bar">
             <span className={estimatedRuleChars > WORKSPACE_RULES_INJECT_MAX_CHARS ? 'wm-budget is-warn' : 'wm-budget'}>
@@ -623,8 +657,13 @@ export function WorkspaceContextPanel({
                   key={preset.id}
                   type="button"
                   className="wm-preset-chip"
-                  title={preset.content}
+                  title={scopeMode === 'global' && globalRules.some((rule) => rule.id === preset.id) ? '已添加此模板' : preset.content}
+                  disabled={busy || (scopeMode === 'global' && globalRules.some((rule) => rule.id === preset.id))}
                   onClick={() => {
+                    if (scopeMode === 'global') {
+                      void addGlobalPreset(preset)
+                      return
+                    }
                     setRuleDraft(emptyRuleDraft(hasDir, preset))
                     setPresetsOpen(false)
                   }}
@@ -642,7 +681,7 @@ export function WorkspaceContextPanel({
                   <span>作用域</span>
                   <select
                     value={ruleDraft.scope}
-                    disabled={ruleDraft.mode === 'edit'}
+                    disabled={ruleDraft.mode === 'edit' || scopeMode !== 'both'}
                     onChange={(e) => setRuleDraft({ ...ruleDraft, scope: e.target.value as RuleScope })}
                   >
                     <option value="workspace" disabled={!hasDir}>当前工作区专属{!hasDir ? '（需先选工作区）' : ''}</option>
@@ -715,7 +754,7 @@ export function WorkspaceContextPanel({
               <div className="wm-empty is-error">{rulesError}</div>
             ) : (
               <div className="wm-sections">
-                {hasDir ? (
+                {hasDir && scopeMode !== 'global' ? (
                   <section className="wm-section">
                     <div className="wm-section-head">
                       <strong>当前工作区专属规则</strong>
@@ -727,11 +766,17 @@ export function WorkspaceContextPanel({
                       <ul className="wm-list">{workspaceRules.map((r) => renderRuleCard('workspace', r))}</ul>
                     )}
                   </section>
-                ) : (
+                ) : scopeMode === 'both' ? (
                   <div className="wm-empty is-compact">当前未选择工作区：以下「全局默认规则」对所有项目生效；在左侧添加并选中工作区后，可维护项目专属规则或屏蔽单条全局规则。</div>
-                )}
+                ) : null}
 
-                <section className="wm-section">
+                {scopeMode === 'workspace' ? (
+                  <details className="wm-section ws-inherited-rules">
+                    <summary>继承的全局规则（{globalRules.length} 条）</summary>
+                    <button type="button" className="btn" onClick={onManageGlobal}>管理全局默认规则 →</button>
+                    {globalRules.length === 0 ? <div className="wm-empty is-compact">暂无全局默认规则</div> : <ul className="wm-list">{globalRules.map((r) => renderRuleCard('global', r))}</ul>}
+                  </details>
+                ) : <section className="wm-section">
                   <div className="wm-section-head">
                     <strong>全局默认规则（跨项目生效）</strong>
                     <span>{globalRules.length}/{WORKSPACE_RULES_MAX_GLOBAL} 条</span>
@@ -741,7 +786,7 @@ export function WorkspaceContextPanel({
                   ) : (
                     <ul className="wm-list">{globalRules.map((r) => renderRuleCard('global', r))}</ul>
                   )}
-                </section>
+                </section>}
               </div>
             )}
           </div>

@@ -1,5 +1,5 @@
-import { useMemo } from 'react'
-import { ExternalLink, FolderKanban, FolderOpen, Plus, X } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { ExternalLink, Globe, FolderKanban, FolderOpen, Plus, X } from 'lucide-react'
 import { bridge } from '../api'
 import { extendRecentWorkspaces, sharedPathKey } from '../../../shared/path-key'
 import { PageHeader } from '../ui/PageHeader'
@@ -34,6 +34,13 @@ export function WorkspacesView({
   onChanged?: () => void
 }) {
   const activeDir = dir.trim()
+  const [selection, setSelection] = useState<'global' | 'workspace'>(() => dir.trim() ? 'workspace' : 'global')
+  const [globalCount, setGlobalCount] = useState<number | null>(null)
+  const updateGlobalCount = useCallback((count: number) => setGlobalCount(count), [])
+  useEffect(() => {
+    if (activeDir) setSelection('workspace')
+  }, [activeDir])
+  const globalMode = selection === 'global' || !activeDir
   const items = useMemo(
     () => extendRecentWorkspaces(recent, activeDir ? [activeDir] : [], 16),
     [recent, activeDir]
@@ -54,6 +61,13 @@ export function WorkspacesView({
       />
       <div className="page-content ws-hub">
         <aside className="ws-hub-rail" aria-label="工作区目录列表">
+          <div className={globalMode ? 'ws-hub-item is-active ws-hub-global' : 'ws-hub-item ws-hub-global'}>
+            <button type="button" className="ws-hub-item-btn" aria-current={globalMode ? 'page' : undefined} onClick={() => setSelection('global')}>
+              <Globe size={15} aria-hidden="true" />
+              <span className="ws-hub-item-text"><b>全局默认规则</b><small>跨项目默认生效</small></span>
+              {globalCount !== null && <span className="ws-hub-default-tag" aria-label={`${globalCount} 条启用的全局规则`}>{globalCount}</span>}
+            </button>
+          </div>
           <div className="ws-hub-rail-head">
             <strong>工作区目录</strong>
             <span>{items.length} 个</span>
@@ -68,7 +82,7 @@ export function WorkspacesView({
           ) : (
             <ul className="ws-hub-list">
               {items.map((item) => {
-                const active = isCurrent(item)
+                const active = !globalMode && isCurrent(item)
                 return (
                   <li key={item} className={active ? 'ws-hub-item is-active' : 'ws-hub-item'}>
                     <button
@@ -76,7 +90,7 @@ export function WorkspacesView({
                       className="ws-hub-item-btn"
                       aria-current={active ? 'true' : undefined}
                       title={item}
-                      onClick={() => onChoose(item)}
+                      onClick={() => { setSelection('workspace'); onChoose(item) }}
                     >
                       <FolderOpen size={14} aria-hidden="true" />
                       <span className="ws-hub-item-text">
@@ -102,7 +116,7 @@ export function WorkspacesView({
         </aside>
 
         <div className="ws-hub-main">
-          {activeDir && (
+          {!globalMode && activeDir && (
             <div className="ws-hub-repo">
               <div className="ws-hub-repo-head">
                 <div className="ws-hub-repo-title">
@@ -126,11 +140,15 @@ export function WorkspacesView({
           )}
 
           <WorkspaceContextPanel
-            dir={activeDir}
-            tab={tab}
+            key={globalMode ? 'global' : activeDir}
+            dir={globalMode ? '' : activeDir}
+            tab={globalMode ? 'rules' : tab}
             onTabChange={onTab}
             onChanged={onChanged}
             mode="page"
+            scopeMode={globalMode ? 'global' : 'workspace'}
+            onManageGlobal={() => setSelection('global')}
+            onGlobalCountChange={updateGlobalCount}
           />
         </div>
       </div>
