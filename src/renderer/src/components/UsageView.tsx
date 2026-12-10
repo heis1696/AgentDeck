@@ -17,10 +17,10 @@ const BACKEND_HUES = [
   'var(--backend-hue-7)'
 ]
 
-type Range = '7d' | '30d' | 'all'
+type Range = 'today' | '7d' | '30d' | 'all'
 
-const RANGE_ITEMS: ReadonlyArray<Readonly<[Range, string]>> = [['7d', '近 7 天'], ['30d', '近 30 天'], ['all', '全部']]
-const RANGE_LABEL: Record<Range, string> = { '7d': '近 7 天', '30d': '近 30 天', all: '全部' }
+const RANGE_ITEMS: ReadonlyArray<Readonly<[Range, string]>> = [['today', '今天'], ['7d', '近 7 天'], ['30d', '近 30 天'], ['all', '全部']]
+const RANGE_LABEL: Record<Range, string> = { today: '今天', '7d': '近 7 天', '30d': '近 30 天', all: '全部' }
 
 /** 一份成功快照连同它自己的范围——范围是快照的属性，不是页面的当前选择 */
 interface UsageSnapshot {
@@ -49,6 +49,25 @@ const fmtCost = (usd: number, known: boolean): string => (!known ? '未知' : us
  *  右边界取快照自己的 until，而不是渲染时刻的 now。 */
 function buildTrend(summary: AnalyticsSummary | null, range: Range, end: number): TrendBucket[] {
   const byDay = summary?.byDay ?? []
+  if (range === 'today' && summary) {
+    const last = new Date(end)
+    const day = dayKeyOf(last)
+    if (summary.byHour) {
+      const byHour = new Map(summary.byHour.map((row) => [row.hour, row]))
+      return Array.from({ length: last.getHours() + 1 }, (_, hour) => {
+        const label = `${pad2(hour)}:00`
+        const key = `${day} ${pad2(hour)}`
+        const row = byHour.get(key)
+        return { key, label, full: `${day} ${label}`, runs: row?.runs ?? 0, failed: row?.failed ?? 0,
+          inputTokens: row?.inputTokens ?? 0, outputTokens: row?.outputTokens ?? 0,
+          totalTokens: row ? resolvedTokens(row) : 0 }
+      })
+    }
+    const row = byDay.find((item) => item.date === day)
+    return row ? [{ key: day, label: `${last.getMonth() + 1}/${last.getDate()}`, full: day,
+      runs: row.runs, failed: row.failed, inputTokens: row.inputTokens, outputTokens: row.outputTokens,
+      totalTokens: resolvedTokens(row) }] : []
+  }
   if (!byDay.length) return []
   const last = new Date(end)
   const first = new Date(`${byDay[0].date}T00:00:00`)
@@ -280,7 +299,7 @@ const TrendChart = memo(function TrendChart({ buckets, peak }: { buckets: TrendB
 })
 
 export function UsageView() {
-  const [range, setRange] = useState<Range>('7d')
+  const [range, setRange] = useState<Range>('today')
   // 数值与图表一律从这份快照读，范围也随它一起存：切范围时旧快照仍按旧范围展示，
   // 不会被当前选中的范围重新贴标签或重新分桶。
   const [snapshot, setSnapshot] = useState<UsageSnapshot | null>(null)
@@ -293,7 +312,7 @@ export function UsageView() {
     const now = new Date()
     const since = range === 'all'
       ? undefined
-      : new Date(now.getFullYear(), now.getMonth(), now.getDate() - (range === '7d' ? 6 : 29)).getTime()
+      : new Date(now.getFullYear(), now.getMonth(), now.getDate() - (range === 'today' ? 0 : range === '7d' ? 6 : 29)).getTime()
     if (!opts?.silent) setLoading(true)
     try {
       const next = await bridge.analytics.summary({ since })
