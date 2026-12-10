@@ -170,3 +170,7 @@
 @media (prefers-reduced-motion: reduce) {
   .tm-card { transition: none; }
 }
+
+.tm-section-actions { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
+.tm-system-section { border-top: 1px solid var(--border); padding-top: var(--space-4); }
+.tm-system-section .tm-section-desc { display: inline; }

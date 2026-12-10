@@ -883,3 +883,8 @@ html:root .field select[aria-invalid='true'] {
   color: var(--text-dim);
   line-height: var(--leading-normal);
 }
+
+.ws-hub-global { margin-bottom: var(--space-3); }
+.ws-hub-rail-head { border-top: 1px solid var(--border); padding-top: var(--space-3); }
+.ws-inherited-rules summary { cursor: pointer; color: var(--text); }
+.ws-inherited-rules > .btn, .ws-inherited-rules > .wm-list { margin-top: var(--space-3); }
