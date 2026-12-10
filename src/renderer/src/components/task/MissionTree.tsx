@@ -1,8 +1,8 @@
-import { memo, useMemo, useState, type ReactNode } from 'react'
-import { BrainCircuit, ChevronDown, ChevronRight, FileCode2, GitFork, MessagesSquare, PanelRight, Target, Waypoints, Zap } from 'lucide-react'
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { BrainCircuit, ChevronDown, ChevronRight, FileCode2, GitFork, MessagesSquare, PanelRight, Target, Waypoints, ChevronsDownUp, ChevronsUpDown } from 'lucide-react'
 import type { Goal, Task } from '../../../../shared/types'
 import { GOAL_STATUS_LABELS, isParkedQueued, PARKED_QUEUED_LABEL, TASK_STATUS_LABELS } from '../../labels'
-import { countDescendantStats, type MissionTreeNode, type RelayChainEntry } from './missionTreeModel'
+import { countDescendantStats, flattenMissionNodes, type MissionTreeNode, type RelayChainEntry } from './missionTreeModel'
 
 export interface MissionTreeProps {
   rootTask: Task
@@ -35,6 +35,15 @@ function nodeStatusDot(status: string): string {
   return 'queued'
 }
 
+const TREE_WIDTH_KEY = 'agentdeck:mission-tree-width'
+const MIN_WIDTH = 210
+const DEFAULT_WIDTH = 264
+const maxTreeWidth = () => Math.max(240, Math.min(540, Math.floor(window.innerWidth * 0.42)))
+const clampTreeWidth = (value: number) => Math.max(MIN_WIDTH, Math.min(maxTreeWidth(), value))
+function saveTreeWidth(value: number) {
+  try { localStorage.setItem(TREE_WIDTH_KEY, String(value)) } catch { /* storage may be unavailable */ }
+}
+
 export const MissionTree = memo(function MissionTree({
   rootTask,
   tree,
@@ -59,16 +68,58 @@ export const MissionTree = memo(function MissionTree({
 }: MissionTreeProps) {
   // 谱系默认折叠，避免窄左树常态占用过多纵向空间
   const [lineageOpen, setLineageOpen] = useState(false)
-  const [expanded, setExpanded] = useState<Set<string>>(() => new Set([tree.id]))
-
-  const toggleExpand = (id: string) => {
-    setExpanded((prev) => {
-      const next = new Set(prev)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
-      return next
-    })
-  }
+  const [expanded, setExpanded] = useState<Map<string, boolean>>(() => new Map())
+  const [width, setWidth] = useState(() => {
+    try {
+      const saved = localStorage.getItem(TREE_WIDTH_KEY)
+      const value = saved === null ? DEFAULT_WIDTH : Number(saved)
+      return clampTreeWidth(Number.isFinite(value) ? value : DEFAULT_WIDTH)
+    } catch { return clampTreeWidth(DEFAULT_WIDTH) }
+  })
+  const [resizing, setResizing] = useState(false)
+  const drag = useRef<{ pointerId: number; startX: number; startWidth: number; nextWidth: number; frame: number | null } | null>(null)
+  useEffect(() => {
+    const onResize = () => setWidth((value) => clampTreeWidth(value))
+    window.addEventListener('resize', onResize)
+    return () => {
+      window.removeEventListener('resize', onResize)
+      if (drag.current?.frame != null) cancelAnimationFrame(drag.current.frame)
+    }
+  }, [])
+  const nodes = useMemo(() => flattenMissionNodes(tree), [tree])
+  const focusAncestors = useMemo(() => {
+    const path = new Set<string>()
+    const visit = (node: MissionTreeNode): boolean => {
+      if (node.id === focusedNodeId) return true
+      if (node.children.some(visit)) { path.add(node.id); return true }
+      return false
+    }
+    visit(tree)
+    return path
+  }, [tree, focusedNodeId])
+  const historicalRounds = useMemo(() => {
+    const ids = new Set<string>()
+    for (const parent of nodes) {
+      const rounds = parent.children.filter((node) => node.kind === 'round')
+      for (const round of rounds.slice(0, -1)) if (round.roundStats?.allSettled) ids.add(round.id)
+    }
+    return ids
+  }, [nodes])
+  const isNodeExpanded = (node: MissionTreeNode) => focusAncestors.has(node.id) ||
+    (expanded.get(node.id) ?? (node.kind === 'round' ? !historicalRounds.has(node.id) : node.kind === 'task' || node.depth === 0))
+  const toggleExpand = (node: MissionTreeNode) => setExpanded((prev) => new Map(prev).set(node.id, !isNodeExpanded(node)))
+  const collapsible = nodes.filter((node) => node.children.length > 0)
+  const settledRounds = nodes.filter((node) => node.kind === 'round' && node.roundStats?.allSettled)
+  const canCollapseSettled = settledRounds.some((node) => isNodeExpanded(node) && !focusAncestors.has(node.id))
+  const toggleAll = () => setExpanded((prev) => {
+    const next = new Map(prev)
+    if (canCollapseSettled) {
+      for (const node of settledRounds) if (!focusAncestors.has(node.id)) next.set(node.id, false)
+    } else {
+      for (const node of collapsible) next.set(node.id, true)
+    }
+    return next
+  })
 
   const hasLineage = relays.length > 1 || !!forkParent || forkedChildren.length > 0
   const activeRelayIndex = Math.max(0, relays.findIndex((entry) => entry.task.id === rootTask.id))
@@ -80,38 +131,22 @@ export const MissionTree = memo(function MissionTree({
 
   const renderNode = (node: MissionTreeNode): React.ReactNode => {
     const hasChildren = node.children.length > 0
-    // 根与一级派单默认展开（用户可手动收起）
-    const isExpanded = expanded.has(node.id) || (node.depth === 0 && !expanded.has(`closed:${node.id}`))
+    const isExpanded = isNodeExpanded(node)
     const isActive = focusedNodeId === node.id
     const isPinned = pinnedSplitId === node.id || (node.taskId != null && pinnedSplitId === `task:${node.taskId}`) || (node.councilId != null && pinnedSplitId === `council:${node.councilId}`)
     const canSplit = node.kind === 'task' || node.kind === 'council_member' || node.kind === 'council'
-
-    const onCaretClick = (event: React.MouseEvent) => {
-      event.stopPropagation()
-      if (node.depth === 0) {
-        setExpanded((prev) => {
-          const next = new Set(prev)
-          if (isExpanded) {
-            next.delete(node.id)
-            next.add(`closed:${node.id}`)
-          } else {
-            next.delete(`closed:${node.id}`)
-            next.add(node.id)
-          }
-          return next
-        })
-      } else {
-        toggleExpand(node.id)
-      }
-    }
-
-    const icon = node.kind === 'council'
-      ? <BrainCircuit size={13} aria-hidden="true" />
-      : node.kind === 'meeting'
-        ? <MessagesSquare size={13} aria-hidden="true" />
-        : node.depth > 0
-          ? <Zap size={12} aria-hidden="true" />
-          : <span className={`dot dot-${nodeStatusDot(node.status)}`} aria-hidden="true" />
+    const onCaretClick = (event: React.MouseEvent) => { event.stopPropagation(); toggleExpand(node) }
+    const icon = node.kind === 'council' ? <BrainCircuit size={13} aria-hidden="true" />
+      : node.kind === 'meeting' ? <MessagesSquare size={13} aria-hidden="true" />
+        : <span className={`dot dot-${nodeStatusDot(node.status)}`} aria-hidden="true" />
+    const stats = node.roundStats
+    const roundLabel = stats ? stats.running ? `${stats.running} 跑 · ${stats.done}/${stats.total}`
+      : stats.failed ? `${stats.failed} 失败 · ${stats.total}`
+        : stats.queued ? `${stats.queued} 排队 · ${stats.done}/${stats.total}`
+          : `${stats.done}/${stats.total} 完成` : ''
+    const directRounds = node.children.filter((child) => child.kind === 'round')
+    const childTotal = directRounds.reduce((sum, round) => sum + (round.roundStats?.total ?? 0), 0)
+    const childDone = directRounds.reduce((sum, round) => sum + (round.roundStats?.done ?? 0), 0)
 
     const statusText = node.kind === 'task' && node.status in TASK_STATUS_LABELS
       ? (node.subtitle.includes(PARKED_QUEUED_LABEL) ? PARKED_QUEUED_LABEL : TASK_STATUS_LABELS[node.status as Task['status']])
@@ -122,9 +157,10 @@ export const MissionTree = memo(function MissionTree({
         <div
           role="button"
           tabIndex={0}
-          className={`wb-topo-row${isActive ? ' is-active' : ''}${isPinned ? ' is-pinned' : ''}${node.status === 'failed' ? ' is-failed' : ''}`}
+          className={`wb-topo-row${node.kind === 'round' ? ' is-round' : ''}${isActive ? ' is-active' : ''}${isPinned ? ' is-pinned' : ''}${node.status === 'failed' ? ' is-failed' : ''}`}
           data-node-id={node.id}
           onClick={(event) => {
+            if (node.kind === 'round') { toggleExpand(node); return }
             if (event.shiftKey && canSplit) {
               event.preventDefault()
               onPinSplit(node)
@@ -136,10 +172,12 @@ export const MissionTree = memo(function MissionTree({
             if (event.target !== event.currentTarget) return
             if (event.key === 'Enter' || event.key === ' ') {
               event.preventDefault()
-              onFocusNode(node.id)
+              if (node.kind === 'round') toggleExpand(node)
+              else onFocusNode(node.id)
             }
           }}
-          title={`${node.title}\n点击在主舞台打开 · Shift+点击在右侧分屏对照`}
+          aria-expanded={hasChildren ? isExpanded : undefined}
+          title={node.kind === 'round' ? node.title : `${node.title}\n点击在主舞台打开 · Shift+点击在右侧分屏对照`}
         >
           <button
             type="button"
@@ -150,13 +188,16 @@ export const MissionTree = memo(function MissionTree({
           >
             {isExpanded ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
           </button>
-          <span className={`wb-topo-icon status-${nodeStatusDot(node.status)}`}>{icon}</span>
+          {node.kind !== 'round' && <span className={`wb-topo-icon status-${nodeStatusDot(node.status)}`}>{icon}</span>}
           <span className="wb-topo-main">
-            <span className="wb-topo-title">{node.title}</span>
-            <span className="wb-topo-sub">
-              {node.subtitle}{statusText && !node.subtitle.includes(statusText) ? ` · ${statusText}` : ''}
-            </span>
+            <span className="wb-topo-title">{node.workerIndex != null && <span className="wb-topo-worker">#{node.workerIndex}</span>}{node.title}</span>
+            {node.kind === 'round' && stats ? (
+              <span className="wb-topo-progress"><span style={{ width: `${stats.done / Math.max(1, stats.total) * 100}%` }} /></span>
+            ) : (
+              <span className="wb-topo-sub">{node.subtitle}{statusText && !node.subtitle.includes(statusText) ? ` · ${statusText}` : ''}{childTotal ? ` · ${childDone}/${childTotal} 完成` : ''}</span>
+            )}
           </span>
+          {stats && <span className={`wb-topo-round-stats status-${nodeStatusDot(node.status)}`}>{roundLabel}</span>}
           {canSplit && (
             <button
               type="button"
@@ -182,7 +223,7 @@ export const MissionTree = memo(function MissionTree({
   }
 
   const descendantStats = useMemo(() => countDescendantStats(tree), [tree])
-  const parkedChildrenCount = tree.children.filter((n) => n.kind === 'task' && n.subtitle.includes('等你启动')).length
+  const parkedChildrenCount = nodes.filter((n) => n.id !== tree.id && n.kind === 'task' && n.subtitle.includes('等你启动')).length
   const queuedNormalCount = Math.max(0, descendantStats.queued - parkedChildrenCount)
   const workerSummaryTitle = [
     descendantStats.running > 0 ? `${descendantStats.running} 执行中` : '',
@@ -194,7 +235,8 @@ export const MissionTree = memo(function MissionTree({
 
   return (
     <aside
-      className={`wb-mission-tree${collapsed ? ' is-collapsed' : ''}`}
+      className={`wb-mission-tree${collapsed ? ' is-collapsed' : ''}${resizing ? ' is-resizing' : ''}`}
+      style={collapsed ? undefined : { width }}
       aria-label="任务执行导航树"
       aria-hidden={collapsed || undefined}
     >
@@ -203,6 +245,12 @@ export const MissionTree = memo(function MissionTree({
           <Waypoints size={13} aria-hidden="true" />
           <span>{isSingleNode ? '任务概览' : '执行拓扑'}</span>
         </span>
+        {collapsible.length > 0 && (
+          <button type="button" className="wb-tree-action" onClick={toggleAll}
+            title={canCollapseSettled ? '折叠已完成' : '全部展开'} aria-label={canCollapseSettled ? '折叠已完成' : '全部展开'}>
+            {canCollapseSettled ? <ChevronsDownUp size={14} /> : <ChevronsUpDown size={14} />}
+          </button>
+        )}
         {descendantStats.total > 0 ? (
           <span className="wb-topo-stats" title={workerSummaryTitle || `${descendantStats.total} 节点`}>
             {descendantStats.running > 0 ? `${descendantStats.running} 跑 / ` : ''}
@@ -382,6 +430,46 @@ export const MissionTree = memo(function MissionTree({
           )}
         </div>
       ) : null}
+      {!collapsed && <div className="wb-tree-splitter" role="separator" tabIndex={0}
+        aria-orientation="vertical" aria-label="拖动调整执行拓扑宽度"
+        aria-valuemin={MIN_WIDTH} aria-valuemax={maxTreeWidth()} aria-valuenow={width}
+        onPointerDown={(event) => {
+          if (event.button !== 0) return
+          event.currentTarget.setPointerCapture(event.pointerId)
+          drag.current = { pointerId: event.pointerId, startX: event.clientX, startWidth: width, nextWidth: width, frame: null }
+          setResizing(true)
+        }}
+        onPointerMove={(event) => {
+          const current = drag.current
+          if (!current || current.pointerId !== event.pointerId) return
+          current.nextWidth = clampTreeWidth(current.startWidth + event.clientX - current.startX)
+          if (current.frame === null) current.frame = requestAnimationFrame(() => {
+            current.frame = null
+            setWidth(current.nextWidth)
+          })
+        }}
+        onPointerUp={(event) => {
+          const current = drag.current
+          if (!current || current.pointerId !== event.pointerId) return
+          if (current.frame !== null) cancelAnimationFrame(current.frame)
+          setWidth(current.nextWidth); saveTreeWidth(current.nextWidth)
+          drag.current = null; setResizing(false)
+        }}
+        onLostPointerCapture={() => {
+          const current = drag.current
+          if (!current) return
+          if (current.frame !== null) cancelAnimationFrame(current.frame)
+          setWidth(current.nextWidth); saveTreeWidth(current.nextWidth)
+          drag.current = null; setResizing(false)
+        }}
+        onKeyDown={(event) => {
+          if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+          event.preventDefault()
+          const next = clampTreeWidth(width + (event.key === 'ArrowLeft' ? -10 : 10))
+          setWidth(next); saveTreeWidth(next)
+        }}
+        onDoubleClick={() => { const next = clampTreeWidth(DEFAULT_WIDTH); setWidth(next); saveTreeWidth(next) }}
+      />}
     </aside>
   )
 })

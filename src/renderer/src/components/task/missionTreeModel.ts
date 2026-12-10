@@ -2,7 +2,7 @@ import type { InnerCouncilRecord } from '../../../../shared/inner-council'
 import type { Meeting } from '../../../../shared/meeting'
 import type { Task } from '../../../../shared/types'
 
-export type MissionNodeKind = 'task' | 'council' | 'council_member' | 'meeting'
+export type MissionNodeKind = 'task' | 'round' | 'council' | 'council_member' | 'meeting'
 
 export interface MissionTreeNode {
   id: string
@@ -18,6 +18,10 @@ export interface MissionTreeNode {
   parentId: string | null
   workerIndex?: number
   backend?: string
+  roundIndex?: number
+  roundStats?: { total: number; done: number; running: number; failed: number; cancelled: number; queued: number; allSettled: boolean }
+  startedAt?: number
+  endedAt?: number
 }
 
 export interface RelayChainEntry {
@@ -118,9 +122,41 @@ export function buildMissionTree(
     }
 
     const childTasks = (byParent.get(task.id) ?? []).slice().sort(taskSortOrder)
+    const rounds: Task[][] = []
     for (const child of childTasks) {
       if (visited.has(child.id)) continue
-      children.push(buildTaskNode(child, depth + 1, task.id))
+      const current = rounds[rounds.length - 1]
+      const hasDifferentRun = current && child.delegateSourceRunId && current.some(
+        (entry) => entry.delegateSourceRunId && entry.delegateSourceRunId !== child.delegateSourceRunId
+      )
+      const previousSettled = current && current.every((entry) =>
+        entry.status !== 'running' && entry.status !== 'queued' &&
+        typeof entry.endedAt === 'number' && Number.isFinite(entry.endedAt) && entry.endedAt > 0
+      )
+      const afterPrevious = previousSettled && child.createdAt > Math.max(...current.map((entry) => entry.endedAt!))
+      if (!current || hasDifferentRun || afterPrevious) rounds.push([child])
+      else current.push(child)
+    }
+    for (const [index, round] of rounds.entries()) {
+      const roundIndex = index + 1
+      const id = `round:${task.id}:${roundIndex}`
+      const count = (status: Task['status']) => round.filter((entry) => entry.status === status).length
+      const done = count('done')
+      const running = count('running')
+      const failed = count('failed')
+      const cancelled = count('cancelled')
+      const queued = count('queued')
+      const starts = round.map((entry) => entry.startedAt).filter((value): value is number => typeof value === 'number' && Number.isFinite(value))
+      const ends = round.map((entry) => entry.endedAt).filter((value): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0)
+      children.push({
+        id, kind: 'round', title: `第 ${roundIndex} 轮派单`, subtitle: '',
+        status: running ? 'running' : failed ? 'failed' : queued ? 'queued' : done ? 'done' : 'cancelled',
+        depth: depth + 1, parentId: task.id, roundIndex,
+        roundStats: { total: round.length, done, running, failed, cancelled, queued, allSettled: running === 0 && queued === 0 },
+        startedAt: starts.length ? Math.min(...starts) : undefined,
+        endedAt: ends.length === round.length ? Math.max(...ends) : undefined,
+        children: round.filter((child) => !visited.has(child.id)).map((child) => buildTaskNode(child, depth + 2, id))
+      })
     }
 
     if (depth === 0) {
@@ -156,7 +192,9 @@ export function buildMissionTree(
       children,
       parentId,
       workerIndex: task.workerIndex,
-      backend: task.backend
+      backend: task.backend,
+      startedAt: task.startedAt,
+      endedAt: task.endedAt
     }
   }
 
@@ -179,7 +217,7 @@ function searchBreadcrumb(node: MissionTreeNode, targetId: string): MissionTreeN
 }
 
 export function findBreadcrumb(root: MissionTreeNode, targetId: string): MissionTreeNode[] {
-  return searchBreadcrumb(root, targetId) ?? [root]
+  return (searchBreadcrumb(root, targetId) ?? [root]).filter((node) => node.kind !== 'round')
 }
 
 export function countDescendantStats(root: MissionTreeNode): { total: number; running: number; failed: number; queued: number } {
