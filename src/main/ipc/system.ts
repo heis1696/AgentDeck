@@ -3,8 +3,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { createBillingReconciler } from '../billing'
 import { buildAnalytics } from '../analytics'
-import { parseAnalyticsRange, parseContent, parseNotification, parseSettingsPatch } from '../ipc-validation'
-import { probeRuntimes } from '../runtime'
+import { parseAnalyticsRange, parseRuntimeSnapshotOpts, parseRuntimeInstallBackend, parseContent, parseNotification, parseSettingsPatch } from '../ipc-validation'
+import { probeRuntimes, installRuntimeBackend, RUNTIME_INSTALL_SPECS } from '../runtime'
 import { zcodeDefaultPaths } from '../backends/zcode-config'
 import { drainWorktreePool, inspectWorktrees, listWorktreeMetadata, pruneWorktrees, shouldKeepTaskWorktree, uniquePathsByKey, worktreePathKey } from '../git'
 import type { WorktreeInspectKind, WorktreeInspectReport, WorktreePruneOptions } from '../../shared/contracts'
@@ -144,7 +144,10 @@ export function registerSystemIpc(ctx: IpcContext) {
   let runtimeSnapshotCache: { snapshots: RuntimeSnapshot[]; at: number } | null = null
   let runtimeSnapshotInFlight: Promise<RuntimeSnapshot[]> | null = null
   const RUNTIME_SNAPSHOT_TTL_MS = 15_000
-  ipcMain.handle('runtime:snapshot', async () => {
+  let runtimeGeneration = 0
+  ipcMain.handle('runtime:snapshot', async (_e, input: unknown) => {
+    const { force } = parseRuntimeSnapshotOpts(input)
+    if (force) { runtimeGeneration++; runtimeSnapshotCache = null; runtimeSnapshotInFlight = null }
     const tasks = ctx.store.list()
     const now = Date.now()
     if (runtimeSnapshotCache && now - runtimeSnapshotCache.at < RUNTIME_SNAPSHOT_TTL_MS) {
@@ -153,14 +156,22 @@ export function registerSystemIpc(ctx: IpcContext) {
       return runtimeSnapshotCache.snapshots.map((snap) => ({ ...snap, activeTaskCount: active.get(snap.backend) ?? 0 }))
     }
     if (!runtimeSnapshotInFlight) {
-      runtimeSnapshotInFlight = probeRuntimes(ctx.backends.values(), tasks)
+      const generation = runtimeGeneration
+      const flight = probeRuntimes(ctx.backends.values(), tasks)
         .then((snapshots) => {
-          runtimeSnapshotCache = { snapshots, at: Date.now() }
+          if (generation === runtimeGeneration) runtimeSnapshotCache = { snapshots, at: Date.now() }
           return snapshots
         })
-        .finally(() => { runtimeSnapshotInFlight = null })
+        .finally(() => { if (runtimeSnapshotInFlight === flight) runtimeSnapshotInFlight = null })
+      runtimeSnapshotInFlight = flight
     }
     return runtimeSnapshotInFlight
+  })
+  ipcMain.handle('runtime:install-specs', () => Object.values(RUNTIME_INSTALL_SPECS))
+  ipcMain.handle('runtime:install', async (_e, input: unknown) => {
+    const backend = parseRuntimeInstallBackend(input)
+    try { return await installRuntimeBackend(backend, ctx.backends.values(), ctx.store.list()) }
+    finally { runtimeGeneration++; runtimeSnapshotCache = null; runtimeSnapshotInFlight = null }
   })
   const reconcileUsage = createBillingReconciler(ctx.store)
   ipcMain.handle('analytics:summary', async (_e, input: unknown) => {

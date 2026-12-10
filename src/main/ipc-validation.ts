@@ -565,6 +565,18 @@ export function parseBackendId(value: unknown): string {
   return id
 }
 
+export function parseRuntimeSnapshotOpts(value: unknown): { force?: boolean } {
+  if (value === undefined) return {}
+  const input = record(value, 'runtime snapshot')
+  assertKeys(input, ['force'], 'runtime snapshot')
+  if (input.force !== undefined && typeof input.force !== 'boolean') throw new Error('force 必须是布尔值')
+  return input.force === undefined ? {} : { force: input.force }
+}
+
+export function parseRuntimeInstallBackend(value: unknown): import('../shared/types').BackendId {
+  return parseBackendId(value) as import('../shared/types').BackendId
+}
+
 export function parseAnalyticsRange(value: unknown): { since?: number; until?: number } {
   if (value === undefined) return {}
   const input = record(value, 'analytics range')

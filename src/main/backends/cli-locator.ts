@@ -8,7 +8,16 @@ import { execFile } from 'node:child_process'
 export function findOnPath(name: string): string | null {
   const exts = process.platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : ['']
   const dirs = (process.env.PATH ?? '').split(process.platform === 'win32' ? ';' : ':')
-  for (const dir of dirs) {
+  const home = process.env.USERPROFILE || process.env.HOME
+  const fallback = process.platform === 'win32'
+    ? [process.env.APPDATA && path.join(process.env.APPDATA, 'npm'), home && path.join(home, '.local', 'bin'), process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'agy', 'bin'), process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs'), process.env.ProgramFiles && path.join(process.env.ProgramFiles, 'nodejs')]
+    : [home && path.join(home, '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin', home && path.join(home, '.npm-global', 'bin')]
+  const seen = new Set<string>()
+  for (const dir of [...dirs, ...fallback]) {
+    if (!dir) continue
+    const key = process.platform === 'win32' ? path.resolve(dir).toLowerCase() : path.resolve(dir)
+    if (seen.has(key)) continue
+    seen.add(key)
     if (!dir) continue
     for (const ext of exts) {
       const full = path.join(dir, name + ext)

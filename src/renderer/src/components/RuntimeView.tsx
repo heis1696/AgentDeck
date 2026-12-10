@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Activity, CheckCircle2, Cpu, LoaderCircle, RefreshCw, Server, XCircle } from 'lucide-react'
-import { bridge, type AgentInfo } from '../api'
+import { Activity, CheckCircle2, Cpu, Download, LoaderCircle, RefreshCw, Server, XCircle } from 'lucide-react'
+import { bridge, runtimeInstall, runtimeInstallSpecs, runtimeSnapshot, type AgentInfo } from '../api'
+import { ui } from '../ui/interaction-center'
+import type { RuntimeInstallResult, RuntimeInstallSpecInfo } from '../../../shared/contracts'
+import type { BackendId } from '../../../shared/types'
 import { PageHeader } from '../ui/PageHeader'
 import { EmptyState } from '../ui/EmptyState'
 import type { RuntimeSnapshot } from '../../../shared/types'
@@ -39,13 +42,16 @@ export function RuntimeView({ embedded = false }: { embedded?: boolean }) {
   const [agentsError, setAgentsError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [probedAt, setProbedAt] = useState<number | null>(null)
+  const [specs, setSpecs] = useState<RuntimeInstallSpecInfo[]>([])
+  const [installing, setInstalling] = useState<Partial<Record<BackendId, boolean>>>({})
+  const [installResults, setInstallResults] = useState<Partial<Record<BackendId, RuntimeInstallResult>>>({})
   const requestRef = useRef(0)
 
-  const refresh = async () => {
+  const refresh = async (options?: { force?: boolean }) => {
     const request = ++requestRef.current
     setBusy(true)
     // 两个读取各自结算：Agent 目录失败不该抹掉已经拿到的后端快照，反之亦然
-    const [agentsResult, snapshotResult] = await Promise.allSettled([bridge.agents.list(), bridge.runtimes.snapshot()])
+    const [agentsResult, snapshotResult] = await Promise.allSettled([bridge.agents.list(), runtimeSnapshot(options)])
     if (request !== requestRef.current) return
     if (agentsResult.status === 'fulfilled') {
       setAgents(agentsResult.value)
@@ -65,15 +71,31 @@ export function RuntimeView({ embedded = false }: { embedded?: boolean }) {
   }
   useEffect(() => {
     void refresh()
+    void runtimeInstallSpecs().then(setSpecs).catch(() => setSpecs([]))
     return () => { requestRef.current++ }
   }, [])
+
+  const install = async (backend: BackendId) => {
+    setInstalling((current) => ({ ...current, [backend]: true }))
+    setInstallResults((current) => { const next = { ...current }; delete next[backend]; return next })
+    try {
+      const result = await runtimeInstall(backend)
+      setInstallResults((current) => ({ ...current, [backend]: result }))
+      if (result.ok) { ui.toast.success('安装完成，正在重新检测'); await refresh({ force: true }) }
+    } catch (error) {
+      setInstallResults((current) => ({ ...current, [backend]: { ok: false, backend, mode: 'command', output: '', error: message(error) } }))
+    } finally { setInstalling((current) => ({ ...current, [backend]: false })) }
+  }
+  const copyCommand = (command: string) => {
+    void navigator.clipboard.writeText(command).then(() => ui.toast.success('安装命令已复制')).catch((error) => ui.toast.error(`复制失败：${message(error)}`))
+  }
 
   const known = snapshots !== null
   const healthy = useMemo(() => (snapshots ?? []).filter((snapshot) => snapshot.health === 'online').length, [snapshots])
   const stale = known && snapshotError !== null
   const count = snapshots ? `${healthy}/${snapshots.length}` : undefined
   const checkButton = (
-    <button className="btn" disabled={busy} onClick={() => void refresh()}>
+    <button className="btn" disabled={busy} onClick={() => void refresh({ force: true })}>
       <RefreshCw size={14} className={busy ? 'spin' : ''} /> {busy ? '检测中…' : '检测可用性'}
     </button>
   )
@@ -82,7 +104,7 @@ export function RuntimeView({ embedded = false }: { embedded?: boolean }) {
     <div className="data-state-banner data-state-stale" role="status" data-runtime-stale>
       <RefreshCw size={13} />
       <span>显示上次成功的运行时快照（{probedAt ? fmtProbedAt(probedAt) : UNKNOWN}）：{snapshotError}</span>
-      <button className="btn" type="button" onClick={() => void refresh()} disabled={busy}>
+      <button className="btn" type="button" onClick={() => void refresh({ force: true })} disabled={busy}>
         <RefreshCw size={12} className={busy ? 'spin' : ''} /> 重试
       </button>
     </div>
@@ -124,7 +146,14 @@ export function RuntimeView({ embedded = false }: { embedded?: boolean }) {
           <div className="runtime-summary"><div><span className="runtime-kpi">{healthy}</span><small>健康后端</small></div><div><span className="runtime-kpi">{snapshots.length - healthy}</span><small>需要关注</small></div><div><span className="runtime-kpi">{agentsKnown ? agents.length : UNKNOWN}</span><small>已配置 Agent</small></div></div>
           {probedNote}
           {agentsError && <p className="hint probe-fail" role="status">Agent 目录读取失败：{agentsError}（后端健康数据不受影响）</p>}
-          <section className="runtime-section"><div className="section-heading"><h3>后端健康</h3><span>探测只在本地进行，可随时重复。</span></div><div className="runtime-grid">{snapshots.map((snapshot) => { const backendAgents = agents.filter((item) => item.backend === snapshot.backend); const online = snapshot.health === 'online'; return <article className="runtime-card" key={snapshot.id}><div className="runtime-card-head"><div className="avatar-stack" title={backendAgents.map((a) => `${a.name}${a.model ? ' · ' + a.model : ''}`).join('、') || '无 Agent'}>{backendAgents.length > 0 ? backendAgents.slice(0, 3).map((a) => (<span key={a.id} className="agent-avatar sm" style={{ background: a.color }}>{a.name.slice(0, 1)}</span>)) : (<span className="agent-avatar sm" style={{ background: 'var(--status-cancelled)' }}>{snapshot.label.slice(0, 1)}</span>)}{backendAgents.length > 3 && <span className="mini">+{backendAgents.length - 3}</span>}</div><div><strong>{snapshot.label}</strong><small>{snapshot.backend}{backendAgents.length > 0 ? ` · ${backendAgents.length} Agent` : ''}{snapshot.version ? ` · v${snapshot.version}` : ''}</small></div>{online ? <CheckCircle2 className="runtime-ok" size={17} /> : <XCircle className="runtime-fail" size={17} />}</div><p>{snapshot.detail || '暂无详情。'}</p><div className="runtime-card-foot"><span className={`runtime-status ${online ? 'ok' : 'fail'}`}>{online ? '就绪' : snapshot.health === 'offline' ? '不可用' : snapshot.health}</span><span className="mini">{Number.isFinite(snapshot.activeTaskCount) ? `${snapshot.activeTaskCount} 个进行中任务` : '进行中任务数未知'}</span></div></article> })}</div></section>
+          <section className="runtime-section"><div className="section-heading"><h3>后端健康</h3><span>探测只在本地进行，可随时重复。</span></div><div className="runtime-grid">{snapshots.map((snapshot) => { const backendAgents = agents.filter((item) => item.backend === snapshot.backend); const online = snapshot.health === 'online'; const spec = specs.find((item) => item.backend === snapshot.backend); const result = spec && installResults[spec.backend]; const isInstalling = spec && installing[spec.backend]; return <article className="runtime-card" key={snapshot.id}><div className="runtime-card-head"><div className="avatar-stack" title={backendAgents.map((a) => `${a.name}${a.model ? ' · ' + a.model : ''}`).join('、') || '无 Agent'}>{backendAgents.length > 0 ? backendAgents.slice(0, 3).map((a) => (<span key={a.id} className="agent-avatar sm" style={{ background: a.color }}>{a.name.slice(0, 1)}</span>)) : (<span className="agent-avatar sm" style={{ background: 'var(--status-cancelled)' }}>{snapshot.label.slice(0, 1)}</span>)}{backendAgents.length > 3 && <span className="mini">+{backendAgents.length - 3}</span>}</div><div><strong>{snapshot.label}</strong><small>{snapshot.backend}{backendAgents.length > 0 ? ` · ${backendAgents.length} Agent` : ''}{snapshot.version ? ` · v${snapshot.version}` : ''}</small></div>{online ? <CheckCircle2 className="runtime-ok" size={17} /> : <XCircle className="runtime-fail" size={17} />}</div><p>{snapshot.detail || '暂无详情。'}</p><div className="runtime-card-foot"><span className={`runtime-status ${online ? 'ok' : 'fail'}`}>{online ? '就绪' : snapshot.health === 'offline' ? '不可用' : snapshot.health}</span><span className="mini">{Number.isFinite(snapshot.activeTaskCount) ? `${snapshot.activeTaskCount} 个进行中任务` : '进行中任务数未知'}</span></div>{snapshot.health === 'offline' && spec && <div className="runtime-install">
+            <div className="runtime-install-actions">
+              {spec.mode === 'command' ? <><button type="button" className="btn primary" disabled={isInstalling} onClick={() => void install(spec.backend)}>{isInstalling ? <LoaderCircle size={14} className="spin" /> : <Download size={14} />}{isInstalling ? '安装中…' : '快捷安装'}</button><button type="button" className="btn" disabled={isInstalling} onClick={() => spec.command && copyCommand(spec.command)}>复制命令</button><button type="button" className="btn ghost" disabled={isInstalling} onClick={() => void bridge.openPath(spec.docsUrl)}>官网</button></> : <button type="button" className="btn primary" onClick={() => void bridge.openPath(spec.docsUrl)}>前往官网下载</button>}
+            </div>
+            {spec.command && <button type="button" className="runtime-install-command" title="点击复制命令" disabled={isInstalling} onClick={() => copyCommand(spec.command!)}><code>{spec.command}</code></button>}
+            <small className="runtime-install-note">{spec.note}</small>
+            {result && !result.ok && <details className="runtime-install-error" open><summary>安装失败：{result.error || '未知错误'}</summary>{result.output && <pre>{result.output}</pre>}<div className="runtime-install-actions"><button type="button" className="btn" disabled={isInstalling} onClick={() => void install(spec.backend)}>重试</button>{spec.command && <button type="button" className="btn" disabled={isInstalling} onClick={() => copyCommand(spec.command!)}>复制命令</button>}</div></details>}
+          </div>}</article> })}</div></section>
           <section className="runtime-section runtime-note"><Cpu size={16} /><span>后端凭据与 CLI 路径只保存在本机；探测失败不会改动任务状态。</span></section>
       </div>
     )

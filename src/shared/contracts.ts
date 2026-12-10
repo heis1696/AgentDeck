@@ -374,6 +374,24 @@ export interface WorktreeInspectReport {
   items: WorktreeInspectItem[]
 }
 
+
+export interface RuntimeInstallSpecInfo {
+  backend: import('./types').BackendId
+  mode: 'command' | 'manual'
+  command?: string
+  docsUrl: string
+  note: string
+}
+export interface RuntimeInstallResult {
+  ok: boolean
+  backend: import('./types').BackendId
+  mode: 'command' | 'manual'
+  command?: string
+  output: string
+  error?: string
+  snapshot?: RuntimeSnapshot
+}
+
 export interface AgentDeckApi {
   worktrees: {
     prune: (options?: WorktreePruneOptions) => Promise<{ scanned: number; removed: string[]; retained: Array<{ name: string; reason: string }>; failed: Array<{ name: string; reason: string }> }>
@@ -546,7 +564,7 @@ export interface AgentDeckApi {
     newId: () => Promise<string>
     models: (presetId: string) => Promise<AgentModelCatalog>
   }
-  runtimes: { snapshot: () => Promise<RuntimeSnapshot[]> }
+  runtimes: { snapshot: (options?: { force?: boolean }) => Promise<RuntimeSnapshot[]>; install: (backend: import('./types').BackendId) => Promise<RuntimeInstallResult>; installSpecs: () => Promise<RuntimeInstallSpecInfo[]> }
   analytics: { summary: (input?: { since?: number; until?: number }) => Promise<AnalyticsSummary> }
   subscriptions?: {
     list: () => Promise<SubscriptionAccountView[]>
