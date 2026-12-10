@@ -4,6 +4,7 @@ import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { isTaskEventDurable, isTaskStatus, isThinkingLevel, isThinkingSource, type Task, type TaskEvent, type IntegrationInfo, type ExecutionOwner, type TaskStatus, type TaskGitOperation } from '../shared/types'
 import { isTaskCouncilMeta } from '../shared/inner-council'
+import { normalizeUserQuestionRequest } from '../shared/user-question'
 import { executionRecordFromTask } from '../shared/taskflow'
 import { worktreePathKey } from './git'
 import { EventLog } from './event-log'
@@ -34,7 +35,7 @@ const TASK_INDEX_FIELDS = [
   'createdAt', 'startedAt', 'endedAt', 'result', 'error', 'failure', 'attempt',
   'roundsUsed', 'handoff', 'continuesFrom', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked', 'dispatchHold', 'manualStartConfirmedAt', 'backgroundRunning', 'sessionId',
   'gitDiff', 'gitStat', 'gitSnapshot', 'usage', 'eventCount', 'unavailableReason', 'worktree', 'workVersion', 'dedupeKey',
-  'delegateSourceRunId', 'delegateDeliveredAt', 'delegateRejections', 'officeAgentId', 'meetingId', 'meetingTaskRole', 'council', 'terminatedRunId'
+  'delegateSourceRunId', 'delegateDeliveredAt', 'delegateRejections', 'officeAgentId', 'meetingId', 'meetingTaskRole', 'council', 'terminatedRunId', 'pendingQuestion'
 ] as const
 
 /**
@@ -114,6 +115,21 @@ export function migrateTaskRecord(raw: unknown, sourceVersion = 0, now = Date.no
         ...(typeof entry.deliveredAt === 'number' && Number.isFinite(entry.deliveredAt) && entry.deliveredAt > 0 ? { deliveredAt: entry.deliveredAt } : {}) }))
   } else delete out.delegateRejections
   if (out.council !== undefined && !isTaskCouncilMeta(out.council)) delete out.council
+
+  if (Object.prototype.hasOwnProperty.call(out, 'pendingQuestion')) {
+    const question = out.pendingQuestion
+    try {
+      if (!isJsonObject(question)
+        || typeof question.questionId !== 'string' || !question.questionId.trim()
+        || (question.status !== 'pending' && question.status !== 'answered' && question.status !== 'cancelled')
+        || typeof question.createdAt !== 'number' || !Number.isFinite(question.createdAt) || question.createdAt <= 0
+        || (question.answeredAt !== undefined && (typeof question.answeredAt !== 'number' || !Number.isFinite(question.answeredAt) || question.answeredAt <= 0))
+        || (question.answers !== undefined && !Array.isArray(question.answers))) throw new Error('Invalid pending question')
+      normalizeUserQuestionRequest({ title: question.title, description: question.description, questions: question.questions })
+    } catch {
+      delete out.pendingQuestion
+    }
+  }
 
   // 办公室会话标记迁移（一次性）：officeAgentId 是本仓库新增字段，旧办公室单没有它。
   // 运行期判据只认该字段（键形可被用户冒用），所以这里给真正的旧办公室单补上。
