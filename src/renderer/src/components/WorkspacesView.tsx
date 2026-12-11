@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 import { ExternalLink, Globe, FolderKanban, FolderOpen, Plus, X } from 'lucide-react'
 import { bridge } from '../api'
 import { extendRecentWorkspaces, sharedPathKey } from '../../../shared/path-key'
@@ -34,13 +34,9 @@ export function WorkspacesView({
   onChanged?: () => void
 }) {
   const activeDir = dir.trim()
-  const [selection, setSelection] = useState<'global' | 'workspace'>(() => dir.trim() ? 'workspace' : 'global')
   const [globalCount, setGlobalCount] = useState<number | null>(null)
   const updateGlobalCount = useCallback((count: number) => setGlobalCount(count), [])
-  useEffect(() => {
-    if (activeDir) setSelection('workspace')
-  }, [activeDir])
-  const globalMode = selection === 'global' || !activeDir
+  const [globalSyncKey, setGlobalSyncKey] = useState(0)
   const items = useMemo(
     () => extendRecentWorkspaces(recent, activeDir ? [activeDir] : [], 16),
     [recent, activeDir]
@@ -59,98 +55,120 @@ export function WorkspacesView({
           </button>
         }
       />
-      <div className="page-content ws-hub">
-        <aside className="ws-hub-rail" aria-label="工作区目录列表">
-          <div className={globalMode ? 'ws-hub-item is-active ws-hub-global' : 'ws-hub-item ws-hub-global'}>
-            <button type="button" className="ws-hub-item-btn" aria-current={globalMode ? 'page' : undefined} onClick={() => setSelection('global')}>
-              <Globe size={15} aria-hidden="true" />
-              <span className="ws-hub-item-text"><b>全局默认规则</b><small>跨项目默认生效</small></span>
-              {globalCount !== null && <span className="ws-hub-default-tag" aria-label={`${globalCount} 条启用的全局规则`}>{globalCount}</span>}
-            </button>
-          </div>
-          <div className="ws-hub-rail-head">
-            <strong>工作区目录</strong>
-            <span>{items.length} 个</span>
-          </div>
-          {items.length === 0 ? (
-            <div className="ws-hub-empty">
-              <p>还没有工作区目录，新建任务将默认未绑定目录。</p>
-              <button type="button" className="btn" onClick={onPick}>
-                <FolderOpen size={13} aria-hidden="true" /> 选择本地目录
-              </button>
+      <div className="page-content ws-page-stack">
+        <div className="ws-hub">
+          <aside className="ws-hub-rail" aria-label="工作区目录列表">
+            <div className="ws-hub-rail-head">
+              <strong>工作区目录</strong>
+              <span>{items.length} 个</span>
             </div>
-          ) : (
-            <ul className="ws-hub-list">
-              {items.map((item) => {
-                const active = !globalMode && isCurrent(item)
-                return (
-                  <li key={item} className={active ? 'ws-hub-item is-active' : 'ws-hub-item'}>
-                    <button
-                      type="button"
-                      className="ws-hub-item-btn"
-                      aria-current={active ? 'true' : undefined}
-                      title={item}
-                      onClick={() => { setSelection('workspace'); onChoose(item) }}
-                    >
-                      <FolderOpen size={14} aria-hidden="true" />
-                      <span className="ws-hub-item-text">
-                        <b>{folderName(item)}</b>
-                        <small>{item}</small>
-                      </span>
-                      {active && <span className="ws-hub-default-tag">默认</span>}
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-btn ws-hub-remove"
-                      title="从工作区列表中移除"
-                      aria-label={`移除工作区 ${folderName(item)}`}
-                      onClick={() => onRemoveRecent(item)}
-                    >
-                      <X size={12} aria-hidden="true" />
-                    </button>
-                  </li>
-                )
-              })}
-            </ul>
-          )}
-        </aside>
-
-        <div className="ws-hub-main">
-          {!globalMode && activeDir && (
-            <div className="ws-hub-repo">
-              <div className="ws-hub-repo-head">
-                <div className="ws-hub-repo-title">
-                  <FolderOpen size={15} aria-hidden="true" />
-                  <div>
-                    <strong title={activeDir}>{folderName(activeDir)}</strong>
-                    <span title={activeDir}>{activeDir}</span>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => void bridge.openPath(activeDir)}
-                  title="在文件管理器中打开该工作区"
-                >
-                  <ExternalLink size={13} aria-hidden="true" /> 打开目录
+            {items.length === 0 ? (
+              <div className="ws-hub-empty">
+                <p>还没有工作区目录，新建任务将默认未绑定目录。</p>
+                <button type="button" className="btn" onClick={onPick}>
+                  <FolderOpen size={13} aria-hidden="true" /> 选择本地目录
                 </button>
               </div>
-              <WorkspaceGitCard dir={activeDir} />
-            </div>
-          )}
+            ) : (
+              <ul className="ws-hub-list">
+                {items.map((item) => {
+                  const active = isCurrent(item)
+                  return (
+                    <li key={item} className={active ? 'ws-hub-item is-active' : 'ws-hub-item'}>
+                      <button
+                        type="button"
+                        className="ws-hub-item-btn"
+                        aria-current={active ? 'true' : undefined}
+                        title={item}
+                        onClick={() => onChoose(item)}
+                      >
+                        <FolderOpen size={14} aria-hidden="true" />
+                        <span className="ws-hub-item-text">
+                          <b>{folderName(item)}</b>
+                          <small>{item}</small>
+                        </span>
+                        {active && <span className="ws-hub-default-tag">默认</span>}
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn ws-hub-remove"
+                        title="从工作区列表中移除"
+                        aria-label={`移除工作区 ${folderName(item)}`}
+                        onClick={() => onRemoveRecent(item)}
+                      >
+                        <X size={12} aria-hidden="true" />
+                      </button>
+                    </li>
+                  )
+                })}
+              </ul>
+            )}
+          </aside>
 
+          <div className="ws-hub-main">
+            {activeDir ? (
+              <>
+                <div className="ws-hub-repo">
+                  <div className="ws-hub-repo-head">
+                    <div className="ws-hub-repo-title">
+                      <FolderOpen size={15} aria-hidden="true" />
+                      <div>
+                        <strong title={activeDir}>{folderName(activeDir)}</strong>
+                        <span title={activeDir}>{activeDir}</span>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => void bridge.openPath(activeDir)}
+                      title="在文件管理器中打开该工作区"
+                    >
+                      <ExternalLink size={13} aria-hidden="true" /> 打开目录
+                    </button>
+                  </div>
+                  <WorkspaceGitCard dir={activeDir} />
+                </div>
+                <WorkspaceContextPanel
+                  key={activeDir}
+                  dir={activeDir}
+                  tab={tab}
+                  onTabChange={onTab}
+                  onChanged={onChanged}
+                  mode="page"
+                  scopeMode="workspace"
+                  refreshKey={globalSyncKey}
+                  onManageGlobal={() => document.getElementById('ws-global-rules-section')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+                />
+              </>
+            ) : (
+              <div className="ws-hub-repo ws-hub-empty">
+                <p>添加工作区后，即可管理项目专属规则、避坑记忆与 Git 状态。</p>
+                <button type="button" className="btn" onClick={onPick}>
+                  <Plus size={13} aria-hidden="true" /> 添加工作区
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+        <section id="ws-global-rules-section" className="ws-global-section" aria-label="全局默认规则">
+          <div className="ws-global-section-head">
+            <div className="ws-global-section-title">
+              <Globe size={16} aria-hidden="true" />
+              <strong>全局默认规则</strong>
+              {globalCount !== null && <span className="ws-hub-default-tag">{globalCount} 条生效</span>}
+            </div>
+            <p>对所有工作区默认生效，无需进入单个项目配置；若某项目不需要某条规则，可在上方对应项目中单独屏蔽。</p>
+          </div>
           <WorkspaceContextPanel
-            key={globalMode ? 'global' : activeDir}
-            dir={globalMode ? '' : activeDir}
-            tab={globalMode ? 'rules' : tab}
+            dir=""
+            tab="rules"
             onTabChange={onTab}
-            onChanged={onChanged}
+            onChanged={() => { setGlobalSyncKey((key) => key + 1); onChanged?.() }}
             mode="page"
-            scopeMode={globalMode ? 'global' : 'workspace'}
-            onManageGlobal={() => setSelection('global')}
+            scopeMode="global"
             onGlobalCountChange={updateGlobalCount}
           />
-        </div>
+        </section>
       </div>
     </div>
   )
