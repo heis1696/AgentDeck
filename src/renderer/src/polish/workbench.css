@@ -2955,3 +2955,8 @@ html:root .agent-picker-menu {
     transition: none;
   }
 }
+
+.error-transfer-btn { color: var(--status-failed); background: var(--bg-hover); border: 1px solid var(--status-failed); border-radius: 6px; padding: 4px 8px; cursor: pointer; font-size: var(--text-label); }
+.wb-handoff-packet { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
+.wb-handoff-packet > strong { font-size: var(--text-label); color: var(--text-dim); }
+.wb-relay-backend { color: var(--text-dim); font-size: var(--text-caption); }

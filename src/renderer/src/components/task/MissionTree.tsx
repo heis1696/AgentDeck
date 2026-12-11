@@ -286,11 +286,12 @@ export const MissionTree = memo(function MissionTree({
                         key={entry.task.id}
                         type="button"
                         className={`wb-relay-step${entry.task.id === rootTask.id ? ' is-current' : ''}`}
-                        title={`第 ${entry.stage} 棒：${entry.task.title}${isParkedQueued(entry.task) ? `（${PARKED_QUEUED_LABEL}）` : ''}`}
+                        title={`第 ${entry.stage} 棒：${entry.task.title}${isParkedQueued(entry.task) ? `（${PARKED_QUEUED_LABEL}）` : ''}${entry.task.transfer ? ` · 转接自 ${entry.task.transfer.fromAgentName || entry.task.transfer.fromBackend} → ${entry.task.transfer.toAgentName || entry.task.transfer.toBackend}` : ''}`}
                         onClick={() => onSelectTask(entry.task.id)}
                       >
                         <span className="wb-relay-num">{entry.stage}</span>
                         <span className="wb-relay-label">{entry.task.title}</span>
+                        <span className="wb-relay-backend">{entry.task.backend}{entry.task.transfer ? ` · 转接自 ${entry.task.transfer.fromAgentName || entry.task.transfer.fromBackend}` : ''}</span>
                       </button>
                     ))}
                   </div>

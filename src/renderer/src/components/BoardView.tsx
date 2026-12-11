@@ -14,6 +14,7 @@ import { useInteractionLayer } from '../hooks/useInteractionLayer'
 import { IssueIdChip } from '../ui/IssueIdChip'
 import { EmptyState } from '../ui/EmptyState'
 import { ForkIssueModal } from './ForkIssueModal'
+import { TransferIssueModal } from './TransferIssueModal'
 import { Ban, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, CircleDot, Clock3, Eye, GitFork, ListTodo, LoaderCircle, Pin, PinOff, Plus, RefreshCw, Search, X } from 'lucide-react'
 import { currentGitChanges } from '../../../shared/git-snapshot'
 
@@ -233,6 +234,7 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
   const [dropTarget, setDropTarget] = useState<IssueStatus | null>(null)
   const [draggingTask, setDraggingTask] = useState<string | null>(null)
   const [starting, setStarting] = useState<string | null>(null)
+  const [transferTarget, setTransferTarget] = useState<{ task: Task; issue?: Issue } | null>(null)
   const [forkTarget, setForkTarget] = useState<{ task: Task; issue?: Issue } | null>(null)
   const menuRef = useRef<HTMLDivElement>(null)
   const issuesRequestRef = useRef(0)
@@ -843,6 +845,7 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
           <button role="menuitem" onClick={() => { setMenu(null); onOpen(menu.id) }}>打开 Issue</button>
           <button role="menuitem" onClick={() => void togglePin(menuIssue)}>{menuIssue.pinned ? '取消置顶 / 取消挂起' : '置顶 / 挂起到看板顶部'}</button>
           {menuTask && <button role="menuitem" disabled={!canForkMenuTask} onClick={() => { const t = menuTask; const i = menuIssue; setMenu(null); if (canForkMenuTask) setForkTarget({ task: t, issue: i }) }}>Fork 为新 Issue…</button>}
+          {menuTask && !menuTask.parentTaskId && !menuTask.officeAgentId && !menuTask.council && !menuTask.meetingId && <button role="menuitem" onClick={() => { setTransferTarget({ task: menuTask, issue: menuIssue }); setMenu(null) }}>转接指定队长…</button>}
           <div className="board-context-separator" />
           {COLUMNS.filter((column) => column.key !== menuIssue.status && canTransitionIssue(menuIssue.status, column.key)).map((column) => (
             <button key={column.key} role="menuitem" onClick={() => void move(menu.id, column.key)}>移到「{column.label}」</button>
@@ -850,6 +853,7 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
         </div>
       )}
 
+      <TransferIssueModal open={transferTarget !== null} sourceTask={transferTarget?.task ?? null} sourceIssue={transferTarget?.issue ?? null} onClose={() => setTransferTarget(null)} onTransferred={(res) => { setTransferTarget(null); if (res.issue) upsertIssue(res.issue); if (res.taskId) onOpen(res.taskId) }} />
       <ForkIssueModal
         open={forkTarget !== null}
         sourceTask={forkTarget?.task ?? null}

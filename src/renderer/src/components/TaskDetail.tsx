@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } fro
 import {
   AlertTriangle,
   ArrowLeft,
+  ArrowRightLeft,
   BrainCircuit,
   ChevronDown,
   ChevronRight,
@@ -44,6 +45,7 @@ import { useTurnModel } from '../hooks/turnModel'
 import { useIssueDetails } from '../hooks/useIssueDetails'
 import { Markdown } from './Markdown'
 import { ForkIssueModal } from './ForkIssueModal'
+import { TransferIssueModal } from './TransferIssueModal'
 import { GoalCreateDialog } from './goal/GoalCreateDialog'
 import { MeetingDetail } from './meeting/MeetingDetail'
 import { MeetingPanel } from './meeting/MeetingPanel'
@@ -109,6 +111,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const restoreRenameFocusRef = useRef(false)
 
   const [forkOpen, setForkOpen] = useState(false)
+  const [transferOpen, setTransferOpen] = useState(false)
   const [goalCreateOpen, setGoalCreateOpen] = useState(false)
   const [meetingOpen, setMeetingOpen] = useState(false)
   const [interruptOpen, setInterruptOpen] = useState(false)
@@ -622,6 +625,11 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     ui.toast.success('已复制 PR 说明')
   }
 
+  const isChildView = focusedNode?.kind === 'task' && focusedTask.id !== rootId
+  const isMemberView = focusedNode?.kind === 'council_member'
+  const showTaskContext = focusedNodeId !== 'goal' && !activeCouncil && !activeMeeting
+  const canTransferRoot = showTaskContext && !isChildView && !isMemberView && !rootTask.parentTaskId && !rootTask.officeAgentId && !rootTask.council && !rootTask.meetingId
+
   const moreActions: ActionMenuItem[] = [
     {
       key: 'fork',
@@ -630,6 +638,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
       hint: '横向派生',
       run: () => setForkOpen(true)
     },
+    ...(canTransferRoot ? [{ key: 'transfer', label: '转接指定队长…', icon: <ArrowRightLeft size={13} aria-hidden="true" />, hint: '换队长续跑', run: () => setTransferOpen(true) }] : []),
     {
       key: 'goal',
       label: activeGoal ? '查看目标模式' : '开启目标模式…',
@@ -718,9 +727,6 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
         : focusedTask.status
 
   const compactOverlayOpen = (drawerTab !== null && viewportWidth <= 1160) || (!treeCollapsed && viewportWidth <= 700)
-  const isChildView = focusedNode?.kind === 'task' && focusedTask.id !== rootId
-  const isMemberView = focusedNode?.kind === 'council_member'
-  const showTaskContext = focusedNodeId !== 'goal' && !activeCouncil && !activeMeeting
   const showFollowUpComposer = showTaskContext && !isChildView && !isMemberView
 
   const rootElapsedNode = useMemo(
@@ -762,7 +768,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const showRunRail = showTaskContext && (focusedTask.status === 'running' || focusedTask.status === 'queued')
   const showErrorBanner = showTaskContext && focusedTask.status === 'failed' && Boolean(focusedTask.error)
   const showIntegrationBanner = showTaskContext && Boolean(currentIntegration?.note)
-  const showHandoffBrief = showTaskContext && (isChildView || isMemberView || Boolean(focusedTask.handoff) || turns.length > 2)
+  const showHandoffBrief = showTaskContext && (isChildView || isMemberView || Boolean(focusedTask.handoff) || Boolean(focusedTask.transfer) || turns.length > 2)
 
   return (
     <div className="detail detail-page wb-shell">
@@ -880,6 +886,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
           </div>
 
           <div className="wb-stage-actions">
+            {canTransferRoot && <button type="button" className="btn mini" onClick={() => setTransferOpen(true)}><ArrowRightLeft size={12} aria-hidden="true" /> 转接队长</button>}
             {focusedNodeId !== 'goal' && !activeCouncil && !activeMeeting && (
               <>
                 {isParkedQueued(focusedTask) && (
@@ -1030,6 +1037,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
                   >
                     复制错误
                   </button>
+                  {canTransferRoot && <button type="button" className="error-transfer-btn" onClick={() => setTransferOpen(true)}>转接其他队长…</button>}
                 </div>
                 {focusedTask.failure?.hint && <div className="error-hint">{focusedTask.failure.hint}</div>}
                 <details className="failure-raw">
@@ -1060,13 +1068,14 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
         {showHandoffBrief && (
           <details className="wb-handoff-brief">
             <summary className="wb-handoff-summary">
-              <span className="wb-handoff-tag">{isChildView ? '派单指令' : '交接摘要'}</span>
-              <span className="wb-handoff-meta">{focusedTask.backend}{focusedTask.thinking ? ` · 思考:${focusedTask.thinking}` : ''}</span>
+              <span className="wb-handoff-tag">{isChildView ? '派单指令' : focusedTask.transfer ? '队长转接' : '交接摘要'}</span>
+              <span className="wb-handoff-meta">{focusedTask.transfer ? `${focusedTask.transfer.fromAgentName || focusedTask.transfer.fromBackend} → ${focusedTask.transfer.toAgentName || focusedTask.transfer.toBackend}` : focusedTask.backend}{focusedTask.thinking ? ` · 思考:${focusedTask.thinking}` : ''}</span>
               <span className="wb-handoff-preview">{focusedTask.prompt.replace(/\s+/g, ' ').slice(0, 120)}</span>
               <ChevronDown size={12} className="wb-handoff-caret" aria-hidden="true" />
             </summary>
             <div className="wb-handoff-body">
               <Markdown text={focusedTask.prompt} />
+              {focusedTask.handoff && <div className="wb-handoff-packet"><strong>交接上下文包</strong><Markdown text={focusedTask.handoff} /></div>}
             </div>
           </details>
         )}
@@ -1208,6 +1217,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
         />
       )}
 
+      <TransferIssueModal open={transferOpen} sourceTask={rootTask} sourceIssue={issue} onClose={() => setTransferOpen(false)} onTransferred={(res) => { setTransferOpen(false); if (res.taskId) onSelect(res.taskId) }} />
       <ForkIssueModal
         open={forkOpen}
         sourceTask={rootTask}

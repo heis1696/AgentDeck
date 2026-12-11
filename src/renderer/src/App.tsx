@@ -128,12 +128,14 @@ export function App() {
   useEffect(() => { if (tasksError) ui.toast.error(`读取任务失败：${tasksError}`) }, [tasksError])
 
   const openTask = (id: string) => {
+    if (!navigationTasks.some((task) => task.id === id) && !meetingForNavigation(id, tasks, meetings)) { void openCreatedTask(id); return }
     const meeting = meetingForNavigation(id, tasks, meetings)
     ui.openTask(meeting ? meetingRootId(meeting.id) : id)
   }
   const openInWorkbenchStage = (id: string) => {
     const meeting = meetingForNavigation(id, tasks, meetings)
     if (meeting) ui.openTask(meetingRootId(meeting.id))
+    else if (!navigationTasks.some((task) => task.id === id)) void openCreatedTask(id)
     else ui.openInStage(id)
   }
   /** 草稿创建只广播 Issue 更新，必须把新任务写入页面目录后再导航。直写带提交戳
@@ -282,8 +284,12 @@ export function App() {
   }, [issueLookup, navigationEntries, paletteOpen, settings?.theme])
 
   const publicList = useMemo(() => publicTasksOf(navigationEntries), [navigationEntries])
-  const anyRunning = publicList.some((item) => item.status === 'running')
-  const attentionCount = publicList.filter((item) => item.status === 'failed' || isParkedQueued(item) || item.pendingQuestion?.status === 'pending').length
+  const currentPublicList = publicList.filter((item) => {
+    const issue = issueLookup.byId.get(item.issueId ?? 'iss_' + item.id)
+    return !issue || issue.taskId === item.id
+  })
+  const anyRunning = currentPublicList.some((item) => item.status === 'running')
+  const attentionCount = currentPublicList.filter((item) => item.status === 'failed' || isParkedQueued(item) || item.pendingQuestion?.status === 'pending').length
   const themePref = settings?.theme ?? 'light'
   const effectiveTheme = themePref === 'dark' ? 'dark' : themePref === 'light' ? 'light' : (systemLight ? 'light' : 'dark')
   const platform = bridge?.platform ?? ''
