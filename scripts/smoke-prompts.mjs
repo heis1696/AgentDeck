@@ -48,6 +48,19 @@ const team = [
   { id: 'ag_peer', name: 'Captain2', backend: 'claude', role: '队长', subordinates: ['ag_c'] },
   { id: 'ag_dcap', name: 'DshCap', backend: 'dsh', role: '队长', subordinates: [] }
 ]
+const hostInput = { agent: leader, team, roleKind: 'leader', workspaceKind: 'main-workspace', transport: 'mcp', hasWorkspaceMemory: true, userRules: [{ scope: 'global', title: '硬规则', content: '遵守约束' }] }
+const hostFraming = p.buildHostFraming(hostInput)
+check(['默认不写', '3 类值得写 1 条', '不必过度保守', 'pitfall', 'decision', 'preference', '严禁记录', '改动流水'].every((part) => hostFraming.includes(part)), 'Host Framing：记忆二元准入及禁止流水')
+const brief = p.buildFallbackMcpBrief(hostInput)
+check(['【你的身份】', '你是开发领队', 'AgentDeck 协作团队中的领队', '工作区', '硬规则', 'agentdeck_dispatch_worker', '默认不写', '改动流水'].every((part) => brief.includes(part)), 'fallback MCP 简报：身份、工作区、规则及分工和记忆红线')
+check(!p.buildFallbackMcpBrief({ ...hostInput, roleKind: 'worker' }).includes('记忆红线'), 'fallback MCP 简报：只读队员无记忆写入红线')
+const mcpDelegation = p.buildMcpDelegationBlock(leader, team)
+check(['何时派单', '多模块/多文件', '优先调用', '并行派发', '身份设定'].every((part) => mcpDelegation.includes(part)), 'MCP 派发：正向分工准则及身份边界')
+const staleItem = { id: 'old', category: 'pitfall', title: '旧记忆', refs: [], freshness: { state: 'drifted' } }
+const staleIndex = p.buildWorkspaceMemoryIndexBlock([staleItem], 'mcp')
+const staleReadOnlyIndex = p.buildWorkspaceMemoryIndexBlock([staleItem], 'mcp', { readOnly: true })
+check(['agentdeck_memory_read', '当前任务相关', '按需更新或删除', '无关条目不必主动巡检'].every((part) => staleIndex.includes(part)), '记忆索引：仅按需核实相关漂移条目')
+check(staleReadOnlyIndex.includes('当前任务相关') && staleReadOnlyIndex.includes('交付中提醒领队'), '记忆索引：只读角色按需核实并提醒')
 const block = r(p.buildDelegationBlock(leader, team))
 check(block.includes('<consult') && block.includes('可咨询的队长') && block.includes('Captain2'), '派发协议：咨询语法与可咨询队长名单')
 check(!block.slice(block.indexOf('可咨询的队长')).includes('DshCap'), '派发协议：dsh 队长不进咨询名单')
