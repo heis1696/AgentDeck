@@ -12,7 +12,7 @@ import { type TaskExpectation, type TaskStore } from './store'
 import { createExecutionOwner } from './persistence'
 import type { AgentBackend, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnStamp, DelegationTransport, PermissionRequest, BackendTurnResult, SystemPromptMode } from './backends/types'
 import { runDelegationLoop, parseContinueMerged, stripContinue, parseDelegates, stripDelegates, stripRoundNotes, stripReviews, parseConsultsMerged, stripConsults, parseInvestigatesMerged, stripInvestigates, ancestorBudget, escapeProtocolLiterals, findUnmatchedConsultOpens, findUnmatchedInvestigateOpens, unmatchedConsultOpenReason, unmatchedInvestigateOpenReason, MAX_DEPTH, MAX_TOTAL_ROUNDS, type AgentLike, type DelegateCall, type ConsultCall, type InvestigateCall, type IssueCommentLike } from './delegate'
-import { buildAgentPrompt, buildDelegationBlock, buildForkNativePrompt, buildForkSnapshotPrompt, buildHostFraming, buildFallbackMcpBrief, buildMcpDelegationBlock, buildTurnAnchor, buildWorkspaceMemoryIndexBlock, isCaptainLike, handoffNoteBlock, delegateRecoveryNotice, consultReplyFeedback, investigationFeedback, CONTINUE_BLOCK, MCP_CONTINUE_BLOCK, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type HostRoleKind, type HostWorkspaceKind } from './prompts'
+import { buildAgentPrompt, buildDelegationBlock, buildForkNativePrompt, buildForkSnapshotPrompt, buildHostFraming, buildFallbackMcpBrief, buildMcpDelegationBlock, buildTurnAnchor, buildWorkspaceMemoryIndexBlock, isCaptainLike, handoffNoteBlock, transferContextBlock, buildTransferReceiveCue, delegateRecoveryNotice, consultReplyFeedback, investigationFeedback, CONTINUE_BLOCK, MCP_CONTINUE_BLOCK, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type HostRoleKind, type HostWorkspaceKind } from './prompts'
 import { McpDelegationServer, isAgentDeckMcpToolName, type McpRunBinding } from './mcp-delegation-server'
 import { buildForkSnapshotContext } from './fork'
 import { deleteWorkspaceMemory, getWorkspaceMemoryIndex, readWorkspaceMemories, resolveWorkspaceMemoryLocation, searchWorkspaceMemories, upsertWorkspaceMemory } from './workspace-memory'
@@ -2207,7 +2207,7 @@ export class TaskRunner {
           ? `${fallbackFraming}\n\n${buildAgentPrompt(hostCtx.framingAgent, bodyText, team)}`
           : `${fallbackFraming}\n\n【任务】\n${bodyText}`
       }
-      if (task.handoff) assembled = `${assembled}\n\n${handoffNoteBlock(task.handoff)}`
+      if (task.handoff) assembled = `${assembled}\n\n${task.transfer ? transferContextBlock(task.handoff) : handoffNoteBlock(task.handoff)}`
       if (!office && me?.subordinates?.length && task.backend !== 'dsh' && !(task.suppressIssue && task.parentTaskId)) {
         const block = hostCtx.transport === 'mcp'
           ? buildMcpDelegationBlock(me, team, { workspaceKey: hostCtx.workspaceKey, consultEnabled: hostCtx.consultEnabled })
@@ -2219,7 +2219,7 @@ export class TaskRunner {
         assembled = `${assembled}\n\n${hostCtx.transport === 'mcp' ? MCP_CONTINUE_BLOCK : CONTINUE_BLOCK}`
       }
       if (!isWorker && task.continuesFrom) {
-        assembled = `${assembled}\n\n${HANDOFF_RECEIVE_CUE}`
+        assembled = `${assembled}\n\n${task.transfer ? buildTransferReceiveCue(task.transfer) : HANDOFF_RECEIVE_CUE}`
         if (task.manualStartConfirmedAt && Number.isFinite(task.manualStartConfirmedAt)) assembled = `${assembled}\n\n${HANDOFF_START_CONFIRMED_CUE}`
       }
       if (memoryBlock) assembled = `${assembled}\n\n${memoryBlock}`

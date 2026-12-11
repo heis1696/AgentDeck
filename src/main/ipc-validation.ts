@@ -1,5 +1,5 @@
 import { AGENT_THINKING_VALUES, BACKEND_IDS, THINKING_LEVELS, THINKING_SOURCES, type AgentThinking, type AppSettings, type Automation, type GoalAcceptancePatch, type GoalEvolutionPatch, type GoalPatchProvenance, type IssuePriority, type IssueStatus, type RunTrigger, type TaskStatus, type ThinkingLevel, type ThinkingSource } from '../shared/types'
-import type { GoalCheckpointInput, GoalCreateInput, GoalEvolveInput, IssueCreateInput, IssueForkInput, IssueUpdatePatch, TaskCreateInput } from '../shared/contracts'
+import type { GoalCheckpointInput, GoalCreateInput, GoalEvolveInput, IssueCreateInput, IssueForkInput, IssueTransferInput, IssueUpdatePatch, TaskCreateInput } from '../shared/contracts'
 import type { Agent } from './agents'
 import type { ApiPreset } from './presets'
 
@@ -609,4 +609,16 @@ export function parseUserQuestionSubmit(value: unknown): import('../shared/user-
     return { selected: answer.selected as string[], ...(answer.custom !== undefined ? { custom: answer.custom as string } : {}) }
   })
   return { questionId, action: input.action, ...(answers !== undefined ? { answers } : {}) }
+}
+
+export function parseIssueTransfer(value: unknown): IssueTransferInput {
+  const input = record(value, '转接参数')
+  assertKeys(input, ['sourceTaskId', 'targetAgentId', 'instruction', 'summary', 'reason', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'startNow', 'stopRunning'], '转接参数')
+  const sourceTaskId = parseId(input.sourceTaskId, 'sourceTaskId')
+  const targetAgentId = parseId(input.targetAgentId, 'targetAgentId')
+  const text = (key: string, max: number) => { const v = optionalRawString(input[key], key); if (v !== undefined && v.length > max) throw new Error(`${key} 超过长度上限`); return v }
+  const instruction = text('instruction', 4000), summary = text('summary', 12000), reason = text('reason', 200), thinkingReason = text('thinkingReason', 120)
+  const thinking = optionalThinking(input.thinking, 'thinking'), thinkingSource = optionalThinkingSource(input.thinkingSource, 'thinkingSource')
+  const skipTriage = booleanValue(input.skipTriage, 'skipTriage', false), startNow = booleanValue(input.startNow, 'startNow', false), stopRunning = booleanValue(input.stopRunning, 'stopRunning', false)
+  return { sourceTaskId, targetAgentId, instruction, summary, reason, thinking, thinkingSource, thinkingReason, skipTriage, startNow, stopRunning }
 }

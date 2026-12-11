@@ -273,6 +273,19 @@ export class GoalController {
   checkpoints(id: string) { return this.goals.checkpoints(id) }
   decisions(id: string): GoalSpecDecision[] { return this.goals.decisions(id) }
 
+  transferLeader(issueId: string, input: { task: Task; agentId: string; backend: string }): Goal | null {
+    const candidates = this.goals.list().filter((goal) => goal.issueId === issueId && goal.status !== 'completed' && goal.status !== 'cancelled')
+    const goal = candidates.find((item) => ['active', 'waiting_user', 'draft'].includes(item.status)) ?? candidates[0]
+    if (!goal) return null
+    this.taskByGoal.set(goal.id, input.task.id)
+    const updated = this.goals.update(goal.id, {
+      agentId: input.agentId, backend: input.backend, currentRunId: input.task.runId ?? input.task.id,
+      ...(input.task.parked ? { status: goal.status === 'draft' ? 'draft' as const : 'waiting_user' as const, blockedReason: '已转接新队长，等你启动', stopReason: 'transfer_parked' } : { status: 'active' as const, failures: 0, blockedReason: undefined, stopReason: undefined })
+    })
+    if (updated) this.emit(updated)
+    return updated ?? null
+  }
+
   /** Issue a durable approval for the current specification generation. */
   approveEvolution(id: string, actor = 'user'): GoalApprovalSnapshot | null {
     const goal = this.goals.get(id)

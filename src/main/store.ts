@@ -33,7 +33,7 @@ const TASK_INDEX_FIELDS = [
   'id', 'title', 'prompt', 'workdir', 'backend', 'agentId', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'trigger', 'issueId',
   'suppressIssue', 'runId', 'executionOwner', 'gitOperation', 'goalId', 'phaseIndex', 'parentTaskId', 'workerIndex', 'integration', 'status',
   'createdAt', 'startedAt', 'endedAt', 'result', 'error', 'failure', 'attempt',
-  'roundsUsed', 'handoff', 'continuesFrom', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked', 'dispatchHold', 'manualStartConfirmedAt', 'backgroundRunning', 'sessionId',
+  'roundsUsed', 'handoff', 'transfer', 'continuesFrom', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked', 'dispatchHold', 'manualStartConfirmedAt', 'backgroundRunning', 'sessionId',
   'gitDiff', 'gitStat', 'gitSnapshot', 'usage', 'eventCount', 'unavailableReason', 'worktree', 'workVersion', 'dedupeKey',
   'delegateSourceRunId', 'delegateDeliveredAt', 'delegateRejections', 'officeAgentId', 'meetingId', 'meetingTaskRole', 'council', 'terminatedRunId', 'pendingQuestion'
 ] as const
@@ -116,6 +116,18 @@ export function migrateTaskRecord(raw: unknown, sourceVersion = 0, now = Date.no
   } else delete out.delegateRejections
   if (out.council !== undefined && !isTaskCouncilMeta(out.council)) delete out.council
 
+  if (Object.prototype.hasOwnProperty.call(out, 'transfer')) {
+    const value = out.transfer
+    if (!isJsonObject(value) || !['fromTaskId', 'fromBackend', 'toBackend'].every((key) => typeof value[key] === 'string' && (value[key] as string).trim()) || typeof value.transferredAt !== 'number' || !Number.isFinite(value.transferredAt) || value.transferredAt <= 0) {
+      delete out.transfer
+    } else {
+      const normalized: Record<string, unknown> = { fromTaskId: (value.fromTaskId as string).trim(), fromBackend: (value.fromBackend as string).trim(), toBackend: (value.toBackend as string).trim(), transferredAt: value.transferredAt }
+      for (const key of ['fromAgentId', 'fromAgentName', 'toAgentId', 'toAgentName', 'reason']) {
+        if (typeof value[key] === 'string' && (value[key] as string).trim()) normalized[key] = (value[key] as string).trim().slice(0, 200)
+      }
+      out.transfer = normalized
+    }
+  }
   if (Object.prototype.hasOwnProperty.call(out, 'pendingQuestion')) {
     const question = out.pendingQuestion
     try {
@@ -219,7 +231,7 @@ export function migrateTaskIndex(raw: unknown, now = Date.now(), options: { reco
 }
 
 export type TaskCreateRecord = Pick<Task, 'title' | 'prompt' | 'workdir' | 'backend'> & Partial<Pick<Task,
-  'parentTaskId' | 'workerIndex' | 'integration' | 'agentId' | 'thinking' | 'thinkingSource' | 'thinkingReason' | 'skipTriage' | 'handoff' | 'continuesFrom' | 'forkedFromTaskId' | 'forkedFromIssueId' | 'forkFromSessionId' | 'forkMode' | 'parked' |
+  'parentTaskId' | 'workerIndex' | 'integration' | 'agentId' | 'thinking' | 'thinkingSource' | 'thinkingReason' | 'skipTriage' | 'handoff' | 'transfer' | 'continuesFrom' | 'forkedFromTaskId' | 'forkedFromIssueId' | 'forkFromSessionId' | 'forkMode' | 'parked' |
   'backgroundRunning' | 'suppressIssue' | 'trigger' | 'issueId' | 'goalId' | 'phaseIndex' |
   'unavailableReason' | 'worktree' | 'workVersion' | 'dedupeKey' | 'delegateSourceRunId' | 'dispatchHold' | 'officeAgentId' |
   'meetingId' | 'meetingTaskRole' | 'council'>>
@@ -565,7 +577,7 @@ export class TaskStore {
             title: input.title, prompt: input.prompt, workdir: input.workdir, backend: input.backend,
             status: 'queued', createdAt: Date.now(), eventCount: 0
           }
-          const fields = ['parentTaskId', 'workerIndex', 'integration', 'agentId', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'handoff', 'continuesFrom', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked',
+          const fields = ['parentTaskId', 'workerIndex', 'integration', 'agentId', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'handoff', 'transfer', 'continuesFrom', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked',
             'backgroundRunning', 'suppressIssue', 'trigger', 'issueId', 'goalId', 'phaseIndex',
             'unavailableReason', 'worktree', 'workVersion', 'dedupeKey', 'delegateSourceRunId', 'dispatchHold',
             'officeAgentId', 'meetingId', 'meetingTaskRole', 'council'] as const

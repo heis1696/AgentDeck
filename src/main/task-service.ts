@@ -1,4 +1,4 @@
-import type { Task, RunTrigger, WorktreeInfo, ThinkingLevel, ThinkingSource, TaskForkMode } from '../shared/types'
+import type { Task, RunTrigger, WorktreeInfo, ThinkingLevel, ThinkingSource, TaskForkMode, TaskTransferMeta } from '../shared/types'
 import type { TaskCouncilMeta } from '../shared/inner-council'
 import { sameExecutionOwner, type TaskStore } from './store'
 import type { IssueStore } from './issue-store'
@@ -22,6 +22,7 @@ export interface TaskCreateInput {
   thinkingReason?: string
   skipTriage?: boolean
   handoff?: string
+  transfer?: TaskTransferMeta
   startNow?: boolean
   parked?: boolean
   backgroundRunning?: boolean
@@ -220,6 +221,7 @@ export class TaskService {
         ...(input.backgroundRunning ? { backgroundRunning: true } : {}),
         ...(input.suppressIssue ? { suppressIssue: true } : {}),
         ...(input.issueId?.trim() ? { issueId: input.issueId.trim() } : {}),
+        ...(input.transfer ? { transfer: input.transfer } : {}),
         ...(input.continuesFrom ? { continuesFrom: input.continuesFrom } : {}),
         ...(input.forkedFromTaskId ? { forkedFromTaskId: input.forkedFromTaskId } : {}),
         ...(input.forkedFromIssueId ? { forkedFromIssueId: input.forkedFromIssueId } : {}),
