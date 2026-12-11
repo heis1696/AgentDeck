@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BookMarked, EyeOff, FolderOpen, Pencil, Pin, PinOff, Plus, Power, RefreshCw, ShieldCheck, Sparkles, Trash2, X } from 'lucide-react'
 import {
   workspaceMemoryDelete,
@@ -129,6 +129,7 @@ export function WorkspaceContextPanel({
   mode = 'page',
   scopeMode = 'both',
   onManageGlobal,
+  refreshKey,
   onGlobalCountChange
 }: {
   dir: string
@@ -139,9 +140,11 @@ export function WorkspaceContextPanel({
   mode?: 'page' | 'drawer'
   scopeMode?: 'global' | 'workspace' | 'both'
   onManageGlobal?: () => void
+  refreshKey?: number
   onGlobalCountChange?: (count: number) => void
 }) {
   const hasDir = Boolean(dir.trim())
+  const previousRefreshKey = useRef(refreshKey)
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
 
@@ -209,6 +212,23 @@ export function WorkspaceContextPanel({
     setPresetsOpen(false)
     void loadAll()
   }, [loadAll])
+
+  useEffect(() => {
+    if (previousRefreshKey.current === refreshKey) return
+    previousRefreshKey.current = refreshKey
+    if (refreshKey === undefined) return
+    let cancelled = false
+    void workspaceRulesList(hasDir ? dir : undefined).then((result) => {
+      if (cancelled || !result.ok) return
+      setGlobalRules(result.globalRules)
+      setWorkspaceRules(result.workspaceRules)
+      setMutedGlobalIds(result.mutedGlobalIds)
+      onGlobalCountChange?.(result.globalRules.filter((rule) => rule.enabled).length)
+    }).catch(() => {
+      // Keep the current list if a background refresh fails.
+    })
+    return () => { cancelled = true }
+  }, [refreshKey, dir, hasDir, onGlobalCountChange])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -771,10 +791,10 @@ export function WorkspaceContextPanel({
                 ) : null}
 
                 {scopeMode === 'workspace' ? (
-                  <details className="wm-section ws-inherited-rules">
-                    <summary>继承的全局规则（{globalRules.length} 条）</summary>
-                    <button type="button" className="btn" onClick={onManageGlobal}>管理全局默认规则 →</button>
-                    {globalRules.length === 0 ? <div className="wm-empty is-compact">暂无全局默认规则</div> : <ul className="wm-list">{globalRules.map((r) => renderRuleCard('global', r))}</ul>}
+                  globalRules.length > 0 && <details className="wm-section ws-inherited-rules">
+                    <summary>本项目继承的全局规则 · 可单独屏蔽（{globalRules.length} 条）</summary>
+                    <ul className="wm-list">{globalRules.map((r) => renderRuleCard('global', r))}</ul>
+                    <button type="button" className="btn" onClick={onManageGlobal}>前往下方管理全局默认规则 ↓</button>
                   </details>
                 ) : <section className="wm-section">
                   <div className="wm-section-head">

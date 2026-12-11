@@ -667,7 +667,12 @@ html:root .field select[aria-invalid='true'] {
 .wm-badge.is-muted { background: var(--status-queued-bg); color: var(--status-queued-fg); }
 
 /* ---------- 工作区中心侧栏 Tab 页（目录 + Git + 规则 + 记忆统一视图） ---------- */
-.workspaces-page .page-content.ws-hub {
+.workspaces-page .page-content.ws-page-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+}
+.ws-hub {
   display: grid;
   grid-template-columns: 280px minmax(0, 1fr);
   gap: var(--space-4);
@@ -794,7 +799,7 @@ html:root .field select[aria-invalid='true'] {
 }
 .wm-tabs-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; }
 @media (max-width: 860px) {
-  .workspaces-page .page-content.ws-hub { grid-template-columns: 1fr; }
+  .ws-hub { grid-template-columns: 1fr; }
 }
 
 /* ---------- 团队自进化（派生/锁定/审核战绩/修订回滚） ---------- */
@@ -884,7 +889,20 @@ html:root .field select[aria-invalid='true'] {
   line-height: var(--leading-normal);
 }
 
-.ws-hub-global { margin-bottom: var(--space-3); }
-.ws-hub-rail-head { border-top: 1px solid var(--border); padding-top: var(--space-3); }
 .ws-inherited-rules summary { cursor: pointer; color: var(--text); }
 .ws-inherited-rules > .btn, .ws-inherited-rules > .wm-list { margin-top: var(--space-3); }
+
+.ws-global-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  min-width: 0;
+  padding: var(--space-4);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+}
+.ws-global-section-head { display: flex; flex-direction: column; gap: var(--space-2); }
+.ws-global-section-title { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); color: var(--text); }
+.ws-global-section-title > svg { color: var(--accent); }
+.ws-global-section-head p { margin: 0; color: var(--text-dim); font-size: var(--text-caption); }
