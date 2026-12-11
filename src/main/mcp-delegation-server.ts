@@ -225,6 +225,8 @@ interface ActiveRunEntry {
   readonly tokenDigest: Buffer
   readonly sessionHeaderId: string
   binding: McpRunBinding
+  /** 固定初始名册以保持动态编制变化时工具定义稳定。 */
+  initialSubordinates: AgentLike[]
   /** 当前是否有活跃执行（idle 期设为 false，拒绝闲置调用但保留常驻会话 Token 供 followUp 重绑） */
   active: boolean
   activeReports: Map<number, McpActiveReportEntry>
@@ -279,16 +281,17 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
     }, required: ['questions'], additionalProperties: false }
   })
 
-  if (snap.roleKind === 'leader' && snap.subordinates.length > 0) {
-    const workerNames = snap.subordinates.map((s) => s.name)
-    const rosterDesc = snap.subordinates
+  const roster = entry.binding.teamEvolution ? entry.initialSubordinates : snap.subordinates
+  if (snap.roleKind === 'leader' && roster.length > 0) {
+    const workerNames = roster.map((s) => s.name)
+    const rosterDesc = roster
       .map((s) => `${s.name}（${s.backend}${s.role ? '，' + s.role : ''}${s.sharedWorkspace ? '，只读共享不改文件' : ''}${s.note ? '，' + s.note : ''}）`)
       .join('；')
     const dynamicRoster = !!entry.binding.teamEvolution
     tools.push({
       name: AGENTDECK_MCP_TOOLS.dispatchWorker,
       description: dynamicRoster
-        ? '向 AgentDeck 名下队员异步派发独立子任务（同回合可多次调用实现真并行，也支持对同一队员同回合并行派发多张不同指令的子单；写代码队员各自拥有独立会话与独立隔离 worktree，互不阻塞也不踩文件）。最新可派名单见首轮提示或调用 agentdeck_context 查询。当场校验并返回接单结果或具体拒因；提交完本批所有派单后请直接结束当前回复，不要轮询等待，系统会在全部子任务结束后自动开启下一轮汇总回灌。'
+        ? `向 AgentDeck 名下队员异步派发独立子任务；适合并行或队员专长分工时优先派单，同回合可多次调用，包括向同一队员派发不同子单。当前初始可派队员：${rosterDesc}（若已通过 agentdeck_clone_worker 等调整编制，最新名单以 agentdeck_context 为准）。当场返回接单结果或拒因；本批派单完成后结束回复，系统将在全部子任务终态后回灌。`
         : `向 AgentDeck 名下队员异步派发独立子任务（同回合可多次调用实现真并行，也支持对同一队员同回合并行派发多张不同指令的子单；写代码队员各自拥有独立会话与独立隔离 worktree，互不阻塞也不踩文件）。可派队员：${rosterDesc}。当场校验并返回接单结果或具体拒因；提交完本批所有派单后请直接结束当前回复，不要轮询等待，系统会在全部子任务结束后自动开启下一轮汇总回灌。`,
       inputSchema: {
         type: 'object',
@@ -297,7 +300,7 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
             type: 'string',
             ...(dynamicRoster ? {} : { enum: workerNames }),
             description: dynamicRoster
-              ? '目标队员名称（从当前可用名单中选择；若刚调用 agentdeck_clone_worker 派生新分身，可直接填新队员名，或调用 agentdeck_context 查询最新名单）'
+              ? `目标队员名称（当前初始可用：${workerNames.join('、')}；动态派生新分身后可直接填新队员名，或调 agentdeck_context 查询）`
               : `目标队员名称，必须从以下名单中选择：${rosterDesc}`
           },
           prompt: {
@@ -466,14 +469,14 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
     if (snap.roleKind !== 'worker' && snap.roleKind !== 'council') {
       tools.push({
         name: AGENTDECK_MCP_TOOLS.memoryUpsert,
-        description: `新建或更新当前工作区的避坑记忆（仅队长/单兵/办公室可写）。默认不写：大多数常规小任务应写 0 条，禁止把它当成收尾总结；单次任务最多新建 ${WORKSPACE_MEMORY_MAX_CREATES_PER_RUN} 条（传入已有 id 更新不占额度）。仅在真实排查出棘手踩坑/返工、发现代码里推断不出的隐性约束、或收到用户明确纠正时写入；严禁写项目架构、模块职责、背景概述或本次改动流水；同类主题优先传旧 id 合并更新；用户 pinned 条目不可覆盖。`,
+        description: `新建或更新工作区避坑记忆。默认不写：常规任务写 0 条，不作为收尾例行动作。命中以下 3 类值得写 1 条，不必过度保守：真实排查出的踩坑/报错/返工（pitfall）；源码推断不出的外部环境、联调或保留原因等硬约束（decision）；用户本次会话明确纠正或强调的偏好（preference）。严禁写架构介绍、模块职责、源码一眼可见的常规事实或改动流水；context 仅用户维护。单次最多新建 ${WORKSPACE_MEMORY_MAX_CREATES_PER_RUN} 条，同类优先传旧 id 更新；用户 pinned 条目不可覆盖。`,
         inputSchema: {
           type: 'object',
           properties: {
             id: { type: 'string', description: '可选：更新既有条目时填原 id；新建时可省略由系统生成 slug，或指定小写字母/数字/._- 组成的稳定 id' },
-            category: { type: 'string', enum: [...AGENT_WRITABLE_MEMORY_CATEGORIES], description: '记忆分类（context 背景类仅限用户手动维护，Agent 不可写）：pitfall=实战踩坑与反模式（须写清触发场景、报错/故障现象与正确做法）；decision=源码里推断不出的隐性约束或保留原因（含外部环境/联调硬限制）；preference=用户本次会话明确指出的工作流/验收偏好（禁止自行臆测）' },
+            category: { type: 'string', enum: [...AGENT_WRITABLE_MEMORY_CATEGORIES], description: '分类：pitfall=真实踩坑；decision=源码推断不出的硬约束；preference=用户明确纠正或强调的偏好；context 仅用户维护' },
             title: { type: 'string', description: `一句话索引标题（不超过 ${WORKSPACE_MEMORY_MAX_TITLE_CHARS} 字）` },
-            content: { type: 'string', description: `精简正文（建议 200–400 字，上限 ${WORKSPACE_MEMORY_MAX_CONTENT_CHARS} 字）：直写触发条件、根因/约束与正确做法，不写背景小作文` },
+            content: { type: 'string', description: `精简正文（上限 ${WORKSPACE_MEMORY_MAX_CONTENT_CHARS} 字）：直写触发条件、根因/约束与正确做法，不写背景小作文` },
             refs: {
               type: 'array',
               items: { type: 'string' },
@@ -1363,6 +1366,7 @@ export class McpDelegationServer {
       tokenDigest: sha256(token),
       sessionHeaderId: `ad_${randomBytes(12).toString('hex')}`,
       binding,
+      initialSubordinates: binding.getContextSnapshot().subordinates.map((worker) => ({ ...worker })),
       active: true,
       activeReports: new Map(),
       turnReviews: [],

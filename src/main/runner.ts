@@ -12,7 +12,7 @@ import { type TaskExpectation, type TaskStore } from './store'
 import { createExecutionOwner } from './persistence'
 import type { AgentBackend, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnStamp, DelegationTransport, PermissionRequest, BackendTurnResult, SystemPromptMode } from './backends/types'
 import { runDelegationLoop, parseContinueMerged, stripContinue, parseDelegates, stripDelegates, stripRoundNotes, stripReviews, parseConsultsMerged, stripConsults, parseInvestigatesMerged, stripInvestigates, ancestorBudget, escapeProtocolLiterals, findUnmatchedConsultOpens, findUnmatchedInvestigateOpens, unmatchedConsultOpenReason, unmatchedInvestigateOpenReason, MAX_DEPTH, MAX_TOTAL_ROUNDS, type AgentLike, type DelegateCall, type ConsultCall, type InvestigateCall, type IssueCommentLike } from './delegate'
-import { buildAgentPrompt, buildDelegationBlock, buildForkNativePrompt, buildForkSnapshotPrompt, buildHostFraming, buildMcpDelegationBlock, buildTurnAnchor, buildWorkspaceMemoryIndexBlock, isCaptainLike, handoffNoteBlock, delegateRecoveryNotice, consultReplyFeedback, investigationFeedback, CONTINUE_BLOCK, MCP_CONTINUE_BLOCK, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type HostRoleKind, type HostWorkspaceKind } from './prompts'
+import { buildAgentPrompt, buildDelegationBlock, buildForkNativePrompt, buildForkSnapshotPrompt, buildHostFraming, buildFallbackMcpBrief, buildMcpDelegationBlock, buildTurnAnchor, buildWorkspaceMemoryIndexBlock, isCaptainLike, handoffNoteBlock, delegateRecoveryNotice, consultReplyFeedback, investigationFeedback, CONTINUE_BLOCK, MCP_CONTINUE_BLOCK, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type HostRoleKind, type HostWorkspaceKind } from './prompts'
 import { McpDelegationServer, isAgentDeckMcpToolName, type McpRunBinding } from './mcp-delegation-server'
 import { buildForkSnapshotContext } from './fork'
 import { deleteWorkspaceMemory, getWorkspaceMemoryIndex, readWorkspaceMemories, resolveWorkspaceMemoryLocation, searchWorkspaceMemories, upsertWorkspaceMemory } from './workspace-memory'
@@ -2176,8 +2176,15 @@ export class TaskRunner {
     }
     const assembleStandardPrompt = (bodyText: string) => {
       let assembled: string
-      if (hostCtx.sysMode === 'native' || hostCtx.transport === 'mcp') {
+      if (hostCtx.sysMode === 'native') {
         assembled = `【任务】\n${bodyText}`
+      } else if (hostCtx.transport === 'mcp') {
+        const brief = buildFallbackMcpBrief({
+          agent: hostCtx.framingAgent, team, roleKind: hostCtx.roleKind,
+          workspaceKind: hostCtx.workspaceKind, transport: 'mcp', workspaceKey: hostCtx.workspaceKey,
+          hasWorkspaceMemory: !!this.getSharedDir && !!task.workdir.trim(), userRules: hostCtx.activeRules
+        })
+        assembled = `${brief}\n\n【任务】\n${bodyText}`
       } else {
         const fallbackFraming = buildHostFraming({
           agent: hostCtx.framingAgent,

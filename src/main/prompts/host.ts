@@ -113,6 +113,25 @@ export function buildUserRulesSection(
   return lines.join('\n')
 }
 
+/** 无原生系统提示词的 MCP 后端首条消息所需的紧凑约束。 */
+export function buildFallbackMcpBrief(input: HostFramingInput): string {
+  const { agent, team, roleKind, workspaceKind, workspaceKey, userRules = [] } = input
+  const sections = [`【AgentDeck 角色与工作区】\n${roleSummaryText(roleKind, agent)}\n${workspaceContractText(workspaceKind)}`]
+  if (agent) {
+    const persona = [agent.role ? `你的定位：${agent.role}` : '', agent.systemPrompt?.trim() || ''].filter(Boolean)
+    if (persona.length) sections.push(`【你的身份】\n${persona.join('\n')}`)
+  }
+  const rules = buildUserRulesSection(userRules)
+  if (rules) sections.push(rules)
+  if (roleKind === 'leader' && resolveSubordinates(agent, team, workspaceKey).length) {
+    sections.push('分工红线：多模块、可并行或适合队员专长与代码审查时，优先拆单调用 `agentdeck_dispatch_worker` 并行推进，不要单兵串行包揽；身份设定排除的派发动作不做。')
+  }
+  if (input.hasWorkspaceMemory && roleKind !== 'worker' && roleKind !== 'council') {
+    sections.push('记忆红线：默认不写，常规任务写 0 条；真实排查出的踩坑/返工、源码推断不出的外部硬约束、用户明确纠正或强调的偏好值得写 1 条，不必过度保守；严禁写架构概述、模块职责或改动流水。')
+  }
+  return sections.join('\n\n')
+}
+
 /**
  * 构建 AgentDeck 宿主运行环境声明（Host Framing）：
  * - 原生支持系统提示层的后端（claude/codex/dsh-acp）直接放入 system/developer prompt，免疫自动上下文压缩；
@@ -186,7 +205,7 @@ export function buildHostFraming(input: HostFramingInput): string {
     if (hasWorkspaceMemory) {
       toolLines.push('- 工作区避坑记忆（跨会话共享）：可用 `agentdeck_memory_read` / `agentdeck_memory_search` 查阅当前项目的避坑经验与隐性约束；任务首轮附带的记忆目录只列标题，需要细看请按 id 读取。')
       if (roleKind !== 'worker' && roleKind !== 'council') {
-        toolLines.push(`- 记忆写入纪律（仅队长/单兵/办公室可写，队员只读）：**默认不写**——大多数常规/小任务应写 0 条，不要把写记忆当成收尾例行动作。仅在真实排障踩坑/返工（pitfall）、发现读源码推断不出的隐性硬约束（decision）或收到用户当面纠正（preference）时调用 \`agentdeck_memory_upsert\`；单次任务最多新建 ${WORKSPACE_MEMORY_MAX_CREATES_PER_RUN} 条，同类主题优先传旧 id 合并更新；严禁记录项目架构、模块职责、背景概述或本次改动流水（\`context\` 背景类仅限用户手动维护）；遇到 drifted/broken 条目先读最新代码核实，再按需更新或用 \`agentdeck_memory_delete\` 清理。`)
+        toolLines.push(`- 记忆写入纪律（仅队长/单兵/办公室可写，队员只读）：**默认不写**，常规任务应写 0 条，不要把写记忆当成收尾例行动作。命中以下 3 类值得写 1 条，不必过度保守：真实排查出的踩坑/报错/返工（pitfall）；仅看源码推断不出的外部环境、联调或保留原因等硬约束（decision）；用户本次会话明确纠正或强调的偏好（preference）。调用 \`agentdeck_memory_upsert\`；严禁记录项目架构介绍、模块职责概述、读源码一眼可见的常规事实或本次改动流水（\`context\` 仅限用户维护）；单次任务最多新建 ${WORKSPACE_MEMORY_MAX_CREATES_PER_RUN} 条，同类优先传旧 id 更新。相关 drifted/broken 条目先核实源码，再按需更新或用 \`agentdeck_memory_delete\` 删除。`)
       }
     }
     if ((roleKind === 'leader' || roleKind === 'solo') && hasInnerCouncil) {
@@ -237,8 +256,8 @@ export function buildWorkspaceMemoryIndexBlock(
     ? !hasStale
       ? `【工作区避坑记忆索引（共 ${items.length} 条；需要细看正文请调 agentdeck_memory_read）】`
       : opts.readOnly
-        ? `【工作区避坑记忆索引（共 ${items.length} 条；需要细看正文请调 agentdeck_memory_read，遇到 drifted/broken 请先以当前源码为准核实并在交付中提醒领队更新）】`
-        : `【工作区避坑记忆索引（共 ${items.length} 条；需要细看正文请调 agentdeck_memory_read，遇到 drifted/broken 请先读对应代码核实再更新或删除）】`
+        ? `【工作区避坑记忆索引（共 ${items.length} 条；需要细看正文请调 agentdeck_memory_read，遇到与当前任务相关的 drifted/broken 条目时，请先以当前源码为准核实并在交付中提醒领队）】`
+        : `【工作区避坑记忆索引（共 ${items.length} 条；需要细看正文请调 agentdeck_memory_read，仅在触及与当前任务相关的 drifted/broken 条目时，先读对应源码核实再按需更新或删除（无关条目不必主动巡检））】`
     : `【工作区避坑记忆索引（共 ${items.length} 条）】`
   const lines = items.map((item) => {
     const refsPart = item.refs.length ? ` [${item.refs.join(', ')}]` : ''
@@ -269,6 +288,7 @@ ${roster}
 
 【AgentDeck MCP 派发约定】
 调用 \`agentdeck_dispatch_worker\` 派发子任务（可同回合多次调用并行推进，也支持对同一队员同回合并行派发多张不同指令的子单）：
+- 何时派单：多模块/多文件可并行推进、适合不同模型或队员专长（如快速编码、只读代码审查）、或可拆成独立隔离 worktree 子任务的工作，优先调用 \`agentdeck_dispatch_worker\` 并行派发，避免自己单兵串行包揽；单点琐碎小改动直接自己做。
 - 任务属性：每张子单拥有独立会话与隔离 worktree（只读协作队员共享你的工作区），改动终态经集成分支合入；通信单向一次性，已派出无法中途补话。
 - 指令只写增量与仓库相对路径：系统会自动附带你的任务原文前 ${CHILD_BACKGROUND_MAX} 字作为背景，超长时把本单关键约束写进 \`prompt\`。
 - 回灌规则：子单结果不超过 ${REPORT_INLINE_MAX} 字时整段回灌；超过时回灌 git 改动摘录，需要读完整报告时调用 \`agentdeck_read_report\`，预计结果很长且只需压缩结论时传 \`summary: true\`。

@@ -127,6 +127,28 @@ console.log('2. Host Framing 与 MCP 文案卫生：')
   check(fb.startsWith(promptsMod.REPORT_PROMPT_HEADER) && fb.includes('agentdeck_submit_review') && !fb.includes('<review of=') && fb.endsWith(anchor), 'MCP 回灌报告头/审核工具指引/尾部锚点齐备')
 }
 
+// 动态编制的工具 Schema 固定初始名单，同时允许新分身名称。
+{
+  const server = new mcpMod.McpDelegationServer()
+  const workers = [{ id: 'w1', name: '初始队员', backend: 'codex', note: '擅长审查' }]
+  const endpoint = await server.registerRun({
+    taskId: 'dynamic-schema', runId: 'run', isActive: () => true,
+    getInstructions: () => '', teamEvolution: {}, workspaceMemory: {},
+    getContextSnapshot: () => ({ roleKind: 'leader', subordinates: workers, consultPeers: [], canConsult: false, canInvestigate: false, canHandoff: false })
+  })
+  const list = async () => (await mcpPost(endpoint, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).json.result.tools
+  const before = await list()
+  const dispatch = before.find((tool) => tool.name === 'agentdeck_dispatch_worker')
+  check(dispatch.description.includes('初始队员') && dispatch.description.includes('擅长审查') && dispatch.description.includes('agentdeck_context')
+    && dispatch.inputSchema.properties.to.description.includes('初始队员') && !('enum' in dispatch.inputSchema.properties.to),
+    '动态名册 Schema 含初始队员摘要，且目标不设 enum')
+  const memory = before.find((tool) => tool.name === 'agentdeck_memory_upsert')
+  check(['默认不写', '3 类值得写 1 条', '不必过度保守', 'pitfall', 'decision', 'preference', '改动流水'].every((part) => memory.description.includes(part)), '记忆工具 Schema 体现二元准入')
+  workers.push({ id: 'w2', name: '新分身', backend: 'zcode' })
+  check(JSON.stringify(await list()) === JSON.stringify(before), '动态派生后工具列表保持初始名册和缓存稳定')
+  await server.close()
+}
+
 // ================= 3. 端到端 MCP 委派闭环（协议握手 + 同步拒单自纠 + 分页读报告 + 审核 + 评估 + 接力 + 常驻重绑） =================
 console.log('3. 端到端 MCP 委派闭环：')
 {
@@ -348,6 +370,7 @@ console.log('3. 端到端 MCP 委派闭环：')
 
   check(finished.status === 'done', `领队任务正常完成（status=${finished.status}, error=${finished.error ?? ''}）`)
   check(captured.firstSystemPrompt.includes('AgentDeck') && captured.firstSystemPrompt.includes('原生工具'), '原生 systemPromptMode 后端经 systemPrompt 收到 Host Framing')
+  check(!captured.firstUserPrompt.includes('【你的身份】'), 'native+mcp 首条消息不重复注入身份')
   check(!captured.firstUserPrompt.includes('<delegate') && !captured.firstUserPrompt.includes('<continue'), 'MCP 模式首条用户消息无 XML 派发/接力标记墙')
   const children = store.list().filter((t) => t.parentTaskId === leaderTask.id)
   check(children.length === 1 && children[0].agentId === 'ag_w1' && children[0].thinking === 'high', '仅建了合法 MCP 派单 Worker1（thinking=high），正文伪造 XML 零误触')
@@ -448,7 +471,7 @@ console.log('3. 端到端 MCP 委派闭环：')
   check(consultFu.ok && consultFu.finalText === 'sameTools=true;investigateGate=denied',
     '办公室非会议（咨询）回合：tools/list 逐字节不变，且运行时闸门拒绝 agentdeck_investigate')
 
-  // 4a-bis. fallback+mcp（如 zcode）：instructions 带完整人设 + Host Framing，且首条消息不重复注入人设
+  // 4a-bis. fallback+mcp（如 zcode）：instructions 带完整人设 + Host Framing，且首条消息注入紧凑身份
   let fallbackInstructions = ''
   let fallbackUserPrompt = ''
   const fallbackMcpBackend = {
@@ -484,8 +507,10 @@ console.log('3. 端到端 MCP 委派闭环：')
   await fbRunner.shutdown()
   check(
     fallbackInstructions.includes('你是技术领队') && fallbackInstructions.includes('【运行环境：')
-    && !fallbackUserPrompt.includes('【你的身份】') && !fallbackUserPrompt.includes('【阶段接力'),
-    'fallback+mcp 后端：instructions 承载完整人设与 Framing，首条消息不重复人设且无 issueId 不注接力块'
+    && fallbackUserPrompt.includes('【你的身份】') && fallbackUserPrompt.includes('你是技术领队')
+    && fallbackUserPrompt.includes('分工红线') && fallbackUserPrompt.includes('agentdeck_dispatch_worker')
+    && !fallbackUserPrompt.includes('【阶段接力'),
+    'fallback+mcp 后端：instructions 承载完整人设与 Framing，首条消息携带紧凑身份与分工红线且无 issueId 不注接力块'
   )
 
   // 4b. 逃生开关 AGENTDECK_DELEGATION_TRANSPORT=prompt
