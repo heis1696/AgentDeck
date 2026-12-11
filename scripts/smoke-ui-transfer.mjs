@@ -14,9 +14,9 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
 window.matchMedia = (query) => ({ matches: false, media: query, addEventListener() {}, removeEventListener() {} })
 let input, result
 window.agentdeck = { agents: { list: async () => [
-  { id: 'old', name: '旧队长', backend: 'zcode', role: '队长' },
+  { id: 'old', name: '旧队长', backend: 'zcode', model: 'GLM-5.4', role: '队长' },
   { id: 'other', name: '其他', backend: 'codex', role: '程序员' },
-  { id: 'new', name: '新队长', backend: 'agy', role: '架构师' }
+  { id: 'new', name: '新队长', backend: 'agy', model: 'gemini-4-neon', role: '架构师' }
 ] }, issues: {
   transferPreview: async () => ({ ok: true, running: true, hasRunningChildren: true, runningChildrenCount: 2, summary: '自动摘要', stats: { turnsCount: 3, childrenCount: 2, touchedFilesCount: 4, chainLength: 1, gitBranch: 'feature', gitDirtyCount: 1 } }),
   transfer: async (args) => { input = args; return { ok: true, taskId: 'next' } }
@@ -37,6 +37,7 @@ assert.ok(app.textContent.includes('历史 3 轮'))
 assert.ok(app.textContent.includes('子单 2 个'))
 assert.equal(app.querySelector('optgroup').label, '领队 / 队长（推荐）')
 assert.equal(app.querySelector('option[value="old"]').disabled, true)
+assert.ok(app.querySelector('option[value="new"]').textContent.includes('gemini-4-neon'))
 assert.equal(app.querySelector('select').value, 'new')
 assert.ok(button('确认转接并启动').disabled)
 await click(button('订阅配额用完'))

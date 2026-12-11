@@ -837,14 +837,126 @@
   }
 }
 
-.transfer-dialog { max-height: min(90vh, 900px); overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
-.transfer-dialog label { display: flex; flex-direction: column; gap: 6px; font-size: var(--text-label); }
-.transfer-dialog input:not([type="checkbox"]), .transfer-dialog select, .transfer-dialog textarea { width: 100%; box-sizing: border-box; padding: 7px 9px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg-inset); color: var(--text); font-size: var(--text-label); }
-.transfer-warning, .transfer-notice { padding: 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg-hover); font-size: var(--text-label); }
-.transfer-warning { color: var(--status-failed); }
-.transfer-warning label { flex-direction: row; align-items: center; margin-top: 8px; }
-.transfer-chips { display: flex; flex-wrap: wrap; gap: 6px; }
-.transfer-pill { display: inline-flex; padding: 3px 8px; border-radius: 999px; background: var(--bg-hover); color: var(--text-dim); font-size: var(--text-caption); }
-.transfer-packet { display: flex; flex-direction: column; gap: 8px; }
-.transfer-packet-head, .transfer-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.transfer-footer { justify-content: flex-end; flex-wrap: wrap; }
+.transfer-dialog {
+  width: min(620px, calc(100vw - 32px));
+  max-height: min(90vh, 860px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.transfer-current-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 5px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-inset);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+}
+.transfer-loading {
+  margin: 0;
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+}
+.transfer-warning,
+.transfer-notice {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  font-size: var(--text-caption);
+}
+.transfer-warning {
+  border-color: color-mix(in srgb, var(--err) 42%, var(--border));
+  background: color-mix(in srgb, var(--status-failed-bg) 55%, var(--bg-inset));
+  color: var(--err);
+}
+.transfer-notice {
+  flex-direction: row;
+  align-items: center;
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--border));
+  background: color-mix(in srgb, var(--accent-soft) 55%, var(--bg-inset));
+  color: var(--text);
+}
+.transfer-notice svg { color: var(--accent); flex-shrink: 0; }
+.transfer-banner-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.transfer-banner-row svg { flex-shrink: 0; }
+.transfer-stop-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+}
+.transfer-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.transfer-chip-btn {
+  padding: 2px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-raised);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  cursor: pointer;
+  transition: border-color var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out), background var(--duration-quick) var(--ease-in-out);
+}
+.transfer-chip-btn:hover,
+.transfer-chip-btn.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.transfer-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-inset);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+}
+.transfer-pill.is-err {
+  border-color: color-mix(in srgb, var(--err) 40%, transparent);
+  background: var(--status-failed-bg);
+  color: var(--err);
+}
+.transfer-packet {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+}
+.transfer-packet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.transfer-packet-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+  font-size: var(--text-caption);
+}
+.transfer-packet-title svg { color: var(--accent); flex-shrink: 0; }

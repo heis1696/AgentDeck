@@ -126,9 +126,18 @@ export function registerIssueIpc(ctx: IpcContext) {
     if ((task.status === 'running' || runningChildren.length) && !parsed.stopRunning) return { ok: false, error: '原任务或子任务仍在运行中，请先停止或确认「停止原执行并转接」' }
     if (parsed.stopRunning) {
       for (const child of runningChildren) await ctx.runner.cancel(child.id, { reason: 'Issue 转接新队长，停止原执行' })
-      await ctx.runner.cancel(task.id, { reason: 'Issue 转接新队长' })
+      if (task.status === 'running' || task.status === 'queued') await ctx.runner.cancel(task.id, { reason: 'Issue 转接新队长' })
       task = ctx.store.get(task.id) ?? task
       if (task.status === 'running' || ctx.store.list().some((child) => child.parentTaskId === task.id && child.status === 'running')) return { ok: false, error: '原任务或子任务停止失败，无法转接' }
+    } else if (task.status === 'queued') {
+      // 原任务处于排队/停放状态时一并取消，防止调度器同时启动旧队长与新队长
+      await ctx.runner.cancel(task.id, { reason: 'Issue 转接新队长' })
+      task = ctx.store.get(task.id) ?? task
+      if (task.status === 'queued') {
+        ctx.store.updateIf(task.id, { status: task.status, runId: task.runId, executionOwner: task.executionOwner }, { status: 'cancelled', parked: undefined, endedAt: Date.now(), error: 'Issue 已转接给新队长' })
+        ctx.runner.pushTask?.(task.id)
+        task = ctx.store.get(task.id) ?? task
+      }
     }
     if (task.pendingQuestion?.status === 'pending') {
       ctx.store.updateIf(task.id, { status: task.status, runId: task.runId, executionOwner: task.executionOwner }, { pendingQuestion: { ...task.pendingQuestion, status: 'cancelled', answeredAt: Date.now() } })
@@ -137,10 +146,10 @@ export function registerIssueIpc(ctx: IpcContext) {
     const issue = sourceIssueFor(task), issueId = task.issueId ?? issue?.id ?? `iss_${task.id}`
     const summary = parsed.summary?.trim() || (await contextFor(task)).summary
     const goal = goalFor(issueId), fromAgent = ctx.agents.find((a) => a.id === task.agentId), reason = parsed.reason?.trim()
-    const created = ctx.createTask({ title: resolveTransferTitle(issue, task), prompt: parsed.instruction?.trim() || DEFAULT_TRANSFER_INSTRUCTION, workdir: task.workdir, issueId, continuesFrom: task.id, agentId: target.id, backend: target.backend, handoff: summary, transfer: { fromTaskId: task.id, fromAgentId: task.agentId, fromAgentName: fromAgent?.name, fromBackend: task.backend, toAgentId: target.id, toAgentName: target.name, toBackend: target.backend, reason, transferredAt: Date.now() }, ...(goal ? { goalId: goal.id, phaseIndex: task.phaseIndex } : {}), thinking: parsed.thinking, thinkingSource: parsed.thinkingSource, thinkingReason: parsed.thinkingReason, skipTriage: parsed.skipTriage, startNow: parsed.startNow }, 'handoff')
+    const created = ctx.createTask({ title: resolveTransferTitle(issue, task), prompt: parsed.instruction?.trim() || DEFAULT_TRANSFER_INSTRUCTION, workdir: task.workdir, issueId, continuesFrom: task.id, agentId: target.id, backend: target.backend, handoff: summary, transfer: { fromTaskId: task.id, fromAgentId: task.agentId, fromAgentName: fromAgent?.name, fromBackend: task.backend, toAgentId: target.id, toAgentName: target.name, toBackend: target.backend, reason, transferredAt: Date.now() }, ...(goal ? { goalId: goal.id, phaseIndex: goal.runCount } : {}), thinking: parsed.thinking, thinkingSource: parsed.thinkingSource, thinkingReason: parsed.thinkingReason, skipTriage: parsed.skipTriage, startNow: parsed.startNow }, 'handoff')
     const updatedGoal = goal ? ctx.goalController?.transferLeader?.(issueId, { task: created, agentId: target.id, backend: target.backend }) : null
-    ctx.publishIssueUpdate(created)
     ctx.issueStore.addComment(issueId, `🔁 队长转接：${fromAgent?.name || task.backend} → ${target.name || target.backend}${reason ? `（原因：${reason}）` : ''}`, { type: 'user', id: 'user' })
+    ctx.publishIssueUpdate(created)
     ctx.runner.pushTask?.(created.id)
     if (parsed.startNow !== false) ctx.runner.enqueue(created)
     return { ok: true, issue: ctx.issueStore.issueForTask(created), task: created, taskId: created.id, ...(updatedGoal ? { goal: updatedGoal } : {}) }

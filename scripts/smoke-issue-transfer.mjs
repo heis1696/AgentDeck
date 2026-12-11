@@ -25,10 +25,16 @@ try {
   store.update(source.id, { status: 'failed', failure: { code: 'provider_quota', title: '目标标题', hint: '已完成', retryable: false }, gitStat: ' src/a.ts | 2 ++' })
   const child = store.create({ title: '续做', prompt: '续做', backend: 'codex', parentTaskId: source.id, workerIndex: 1 })
   store.update(child.id, { status: 'done', result: '已完成', gitStat: ' src/a.ts | 2 ++\n src/b.ts | 1 +' })
-  const task = store.get(source.id), events = [{ kind: 'user', text: '续做 <continue start="auto">', seq: 1, ts: 1 }, { kind: 'final', text: '续做', seq: 2, ts: 2 }]
+  const task = store.get(source.id), events = [
+    { kind: 'user', text: '第一轮提问 <continue start="auto">', seq: 1, ts: 1 },
+    { kind: 'final', text: '第一轮结论', seq: 2, ts: 2 },
+    { kind: 'user', text: '第二轮追问', seq: 3, ts: 3 },
+    { kind: 'text', text: '流式中途截断输出', seq: 4, ts: 4 }
+  ]
   const bundle = transfer.buildTransferContext({ sourceTask: task, allTasks: store.list(), readEvents: (id) => id === task.id ? events : id === child.id ? [{ kind: 'tool', data: { edit: { file: 'src/b.ts' } } }, { kind: 'tool', data: { edit: { file: 'src/c.ts' } } }] : [], gitSummary: { ok: true, branch: 'main', staged: 1, unstaged: 2, untracked: 1, ahead: 1, behind: 0, lastCommit: { hash: 'abc', subject: '续做', when: 'today' } } })
-  assert.equal(bundle.stats.chainLength, 2); assert.equal(bundle.stats.touchedFilesCount, 3); assert.equal(bundle.stats.childrenCount, 1); assert.equal(bundle.stats.gitDirtyCount, 4)
-  for (const text of ['目标标题', 'provider_quota', '已完成', 'src/b.ts', 'main', '＜continue', '＜delegate']) assert.ok(bundle.summary.includes(text), text)
+  assert.equal(bundle.stats.chainLength, 2); assert.equal(bundle.stats.turnsCount, 2); assert.equal(bundle.stats.touchedFilesCount, 3); assert.equal(bundle.stats.childrenCount, 1); assert.equal(bundle.stats.gitDirtyCount, 4)
+  for (const text of ['目标标题', 'provider_quota', '已完成', 'src/b.ts', 'main', '＜continue', '＜delegate', '流式中途截断输出']) assert.ok(bundle.summary.includes(text), text)
+  assert.ok(bundle.summary.indexOf('第一轮提问') < bundle.summary.indexOf('第二轮追问'), 'turns must remain in chronological order')
   assert.ok(transfer.buildTransferContext({ sourceTask: { ...task, prompt: 'a'.repeat(20000), result: 'x'.repeat(30000) }, allTasks: [task], readEvents: () => [] }).summary.length <= 8000)
   assert.equal(transfer.collectTransferChain({ ...task, continuesFrom: task.id }, [task]).length, 1)
   const meta = { fromTaskId: source.id, fromBackend: 'zcode', toBackend: 'codex', transferredAt: Date.now() }
@@ -60,6 +66,7 @@ try {
   assert.equal(result.ok, true); assert.deepEqual(cancelled, [child.id, task.id]); assert.equal(result.task.issueId, origin.issueId); assert.equal(result.issue.taskId, result.task.id); assert.equal(result.issue.assignee.id, 'new'); assert.equal(result.issue.title, '目标标题'); assert.equal(result.goal.status, 'active'); assert.equal(result.goal.failures, 0); assert.equal(result.goal.agentId, 'new'); assert.ok(enqueued.includes(result.task.id)); assert.ok(issues.comments(origin.issueId).some((c) => c.content.includes('队长转接')))
   store.update(result.task.id, { pendingQuestion: { questionId: 'q1', status: 'pending', title: 'Question', createdAt: Date.now(), questions: [{ question: 'Choose', options: [{ label: 'A' }, { label: 'B' }] }] } })
   const parked = await run(null, { sourceTaskId: result.task.id, targetAgentId: 'old', startNow: false })
+  assert.equal(store.get(result.task.id).status, 'cancelled', 'queued source task must be cancelled to prevent double execution')
   assert.equal(store.get(result.task.id).pendingQuestion.status, 'cancelled'); assert.ok(pushed.includes(result.task.id))
   assert.equal(parked.ok, true); assert.equal(parked.task.parked, true); assert.equal(parked.goal.status, 'waiting_user'); assert.ok(!enqueued.includes(parked.task.id))
   console.log('issue transfer smoke passed')

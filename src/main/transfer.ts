@@ -1,77 +1,208 @@
+// 跨队长转接（Leader Transfer）：纯 Node 上下文打包模块（零 electron 依赖、0 Token 本地提取）。
 import type { Issue, Task, TaskEvent } from '../shared/types'
 import type { Agent } from './agents'
 import type { IssueTransferPreviewStats, WorkspaceGitSummary } from '../shared/contracts'
+import { sanitizeTransferText } from './prompts/handoff'
+
+export { sanitizeTransferText }
 
 export const DEFAULT_TRANSFER_INSTRUCTION = '请先核实当前工作区与 Git 状态，承接上一任队长的进展，继续完成本 Issue 尚未完成的工作。'
 export const TRANSFER_SUMMARY_MAX_CHARS = 8_000
 
+const ORIGIN_PROMPT_MAX_CHARS = 1_400
+const TURNS_BUDGET_CHARS = 2_600
+const TURN_USER_MAX_CHARS = 400
+const TURN_ASSISTANT_MAX_CHARS = 900
+const MAX_TOUCHED_FILES = 25
+const MAX_WORKERS = 12
+
+function clipText(text: string, maxChars: number): string {
+  const clean = text.trim()
+  if (clean.length <= maxChars) return clean
+  return `${clean.slice(0, Math.max(0, maxChars - 1))}…`
+}
+
+/** 沿 continuesFrom 从源任务向前追溯完整接力链（防环，返回时间正序 [origin, ..., sourceTask]） */
 export function collectTransferChain(sourceTask: Task, allTasks: readonly Task[]): Task[] {
   const byId = new Map(allTasks.map((task) => [task.id, task]))
   const seen = new Set<string>()
   const chain: Task[] = []
   let current: Task | undefined = sourceTask
   while (current && !seen.has(current.id)) {
-    seen.add(current.id); chain.push(current)
+    seen.add(current.id)
+    chain.push(current)
     current = current.continuesFrom ? byId.get(current.continuesFrom) : undefined
   }
   return chain.reverse()
 }
 
+/** 保留干净 Issue 标题（剥除阶段接力前导 ▶ 修饰，不让看板卡片标题被摘要首行覆盖） */
 export function resolveTransferTitle(sourceIssue: Pick<Issue, 'title'> | undefined, sourceTask: Pick<Task, 'title'>): string {
   const clean = (text: string) => text.replace(/^(?:\s*▶\s*)+/, '').trim()
-  return clean(sourceIssue?.title ?? '') || clean(sourceTask.title)
-}
-export function sanitizeTransferText(text: string): string {
-  return text.replace(/<(?=\/?(?:delegate|continue|consult|round|review|checkpoint)\b)/gi, '＜')
+  return clean(sourceIssue?.title ?? '') || clean(sourceTask.title) || '未命名任务'
 }
 
-export function buildTransferContext(input: { sourceTask: Task; sourceIssue?: Pick<Issue, 'id' | 'identifier' | 'title'>; chain?: readonly Task[]; allTasks: readonly Task[]; readEvents: (taskId: string) => readonly TaskEvent[]; gitSummary?: WorkspaceGitSummary; agents?: readonly Pick<Agent, 'id' | 'name' | 'backend'>[] }): { summary: string; stats: IssueTransferPreviewStats } {
+interface TransferTurn {
+  user?: string
+  assistant: string
+}
+
+/** 归并用户提问、流式 text 与 final 结论：旧队长在流式中途因配额耗尽中断时也能保留未结输出 */
+function collectTransferTurns(events: readonly TaskEvent[], fallbackResult?: string): TransferTurn[] {
+  const turns: TransferTurn[] = []
+  let currentUser: string | undefined
+  let streamed = ''
+  let lastFinal = ''
+
+  const flush = () => {
+    const assistant = (lastFinal || streamed).trim()
+    if (assistant || currentUser) {
+      turns.push({ ...(currentUser ? { user: currentUser } : {}), assistant })
+    }
+    currentUser = undefined
+    streamed = ''
+    lastFinal = ''
+  }
+
+  for (const event of events) {
+    if (event.kind === 'user') {
+      if (currentUser !== undefined || lastFinal || streamed) flush()
+      const txt = event.text?.trim()
+      if (txt) currentUser = txt
+    } else if (event.kind === 'text' && event.text) {
+      streamed += event.text
+    } else if (event.kind === 'final' && event.text?.trim()) {
+      lastFinal = event.text.trim()
+      flush()
+    }
+  }
+  if (currentUser !== undefined || lastFinal || streamed) flush()
+
+  if (turns.length === 0 && fallbackResult?.trim()) {
+    turns.push({ assistant: fallbackResult.trim() })
+  }
+  return turns.filter((turn) => turn.assistant.trim().length > 0 || (turn.user && turn.user.trim().length > 0))
+}
+
+function summarizePendingQuestion(task: Task): string {
+  const pending = task.pendingQuestion
+  if (!pending || pending.status !== 'pending') return ''
+  const parts = [pending.title?.trim(), ...(pending.questions ?? []).map((q) => q.question?.trim())].filter(Boolean)
+  return clipText(parts.join('；') || '存在待用户确认的选项栏问题', 360)
+}
+
+export function buildTransferContext(input: {
+  sourceTask: Task
+  sourceIssue?: Pick<Issue, 'id' | 'identifier' | 'title'>
+  chain?: readonly Task[]
+  allTasks: readonly Task[]
+  readEvents: (taskId: string) => readonly TaskEvent[]
+  gitSummary?: WorkspaceGitSummary
+  agents?: readonly Pick<Agent, 'id' | 'name' | 'backend'>[]
+}): { summary: string; stats: IssueTransferPreviewStats } {
   const { sourceTask: task, allTasks, gitSummary: git } = input
   const chain = input.chain?.length ? input.chain : collectTransferChain(task, allTasks)
-  const children = allTasks.filter((t) => t.parentTaskId === task.id && !t.council && !t.officeAgentId && !t.meetingId)
-  const related = allTasks.filter((t) => chain.some((c) => c.id === t.parentTaskId))
+  const chainIds = new Set(chain.map((c) => c.id))
+  const children = allTasks.filter((t) => t.parentTaskId === task.id && !t.council && !t.officeAgentId && !t.meetingId && t.meetingTaskRole !== 'member' && t.meetingTaskRole !== 'investigation')
+  const relatedChildren = allTasks.filter((t) => t.parentTaskId && chainIds.has(t.parentTaskId) && !t.council && !t.officeAgentId && !t.meetingId)
   const events = input.readEvents(task.id)
-  let turnsCount = 0, turnOpen = false
-  for (const event of events) {
-    if (event.kind === 'user' && event.text?.trim()) { if (turnOpen) turnsCount++; turnOpen = true }
-    else if (event.kind === 'text' && event.text?.trim()) turnOpen = true
-    else if (event.kind === 'final' && event.text?.trim()) { turnsCount++; turnOpen = false }
-  }
-  if (turnOpen) turnsCount++
-  if (!turnsCount && task.result?.trim()) turnsCount = 1
+  const turns = collectTransferTurns(events, task.result)
+
   const files = new Set<string>()
-  for (const t of [...chain, ...related]) {
-    for (const line of (t.gitStat || '').split('\n')) {
-      const match = line.match(/^\s*(.+?)\s+\|\s+\d/)
-      if (match) files.add(match[1].trim())
+  const addFile = (raw: string | undefined) => {
+    const clean = raw?.trim()
+    if (clean) files.add(clean)
+  }
+  for (const t of [...chain, ...relatedChildren]) {
+    for (const line of (t.gitStat || '').split(/\r?\n/)) {
+      const bar = line.indexOf('|')
+      if (bar > 0) addFile(line.slice(0, bar))
     }
-    for (const e of input.readEvents(t.id)) {
+    const tEvents = t.id === task.id ? events : input.readEvents(t.id)
+    for (const e of tEvents) {
       const data = e.data as { edit?: { file?: unknown } } | undefined
-      if (typeof data?.edit?.file === 'string' && data.edit.file.trim()) files.add(data.edit.file.trim())
+      if (typeof data?.edit?.file === 'string') addFile(data.edit.file)
     }
   }
-  const agent = input.agents?.find((a) => a.id === task.agentId)
-  const intro = `【Issue 与原始目标】
-${input.sourceIssue?.identifier || task.issueId || ''} ${resolveTransferTitle(input.sourceIssue, task)}
-工作区：${task.workdir}
-原始目标：${chain[0].prompt.slice(0, 1400)}${chain.length > 1 ? `
-前序接力：${chain.map((t) => t.title + '（' + t.status + '）').join(' → ').slice(0, 700)}` : ''}`
-  const failure = [task.failure?.title, task.failure?.code, task.error, task.failure?.hint].filter(Boolean).join('；').slice(0, 600)
-  const status = `【原队长中断/结束状态】\n${agent?.name || task.agentId || task.backend} / ${task.backend}；状态：${task.status}${failure ? `\n失败：${failure}` : ''}${task.pendingQuestion?.status === 'pending' ? `\n挂起提问：${JSON.stringify(task.pendingQuestion).slice(0, 500)}` : ''}`
-  const gitText = `【工作区与 Git 现场】
-${git?.ok ? `分支：${git.branch || '未知'}；ahead ${git.ahead ?? 0} / behind ${git.behind ?? 0}；modified ${git.unstaged ?? 0} / staged ${git.staged ?? 0} / untracked ${git.untracked ?? 0}${git.lastCommit ? `
-最近提交：${git.lastCommit.hash} ${git.lastCommit.subject}` : ''}` : 'Git 状态不可用'}${task.integration?.branch || task.integration?.note ? `
-集成：${task.integration.branch || ''} ${task.integration.note || ''}` : ''}
-改动文件：${[...files].slice(0, 25).join('、').slice(0, 1000) || '无记录'}`
-  const workerText = children.length ? `【已派发队员进展】\n${children.slice(0, 12).map((c) => `#${c.workerIndex ?? '?'} · ${c.title.slice(0, 80)} · ${c.backend} · ${c.status} · ${c.worktree?.branch || c.integration?.branch || '-'} · ${(c.result || c.error || '').slice(0, 120)}`).join('\n')}` : ''
-  let budget = 3200
-  const recent: string[] = []
-  for (const e of [...events].reverse()) {
-    if (!['user', 'final'].includes(e.kind) || !e.text || budget <= 0) continue
-    const line = `${e.kind === 'user' ? '用户' : '结论'}：${e.text}`.slice(0, budget)
-    recent.push(line); budget -= line.length + 1
+
+  const agentNameOf = (t: Pick<Task, 'agentId' | 'backend'>) =>
+    input.agents?.find((a) => a.id === t.agentId)?.name || t.agentId || t.backend
+
+  const headLabel = `${input.sourceIssue?.identifier || task.issueId || ''} ${resolveTransferTitle(input.sourceIssue, task)}`.trim()
+  const chainDesc = chain.length > 1
+    ? `\n前序接力（共 ${chain.length} 棒）：${chain.map((t, idx) => `#${idx + 1} ${agentNameOf(t)}(${t.backend}/${t.status})`).join(' → ').slice(0, 700)}`
+    : ''
+  const intro = [
+    '【Issue 与原始目标】',
+    headLabel,
+    `工作区：${task.workdir || '未绑定'}`,
+    `原始目标：\n${clipText(chain[0].prompt || task.prompt, ORIGIN_PROMPT_MAX_CHARS)}${chainDesc}`
+  ].join('\n')
+
+  const failure = [task.failure?.title, task.failure?.code, task.error, task.failure?.hint].filter(Boolean).join('；')
+  const pendingSummary = summarizePendingQuestion(task)
+  const statusLines = [
+    '【原队长中断/结束状态】',
+    `${agentNameOf(task)}（${task.backend}） · 状态：${task.status}`
+  ]
+  if (failure) statusLines.push(`失败信息：${clipText(failure, 600)}`)
+  if (pendingSummary) statusLines.push(`挂起提问（转接时自动取消）：${pendingSummary}`)
+  const status = statusLines.join('\n')
+
+  const gitLines = ['【工作区与 Git 现场】']
+  if (git?.ok) {
+    gitLines.push(`分支：${git.branch || '未知'}；ahead ${git.ahead ?? 0} / behind ${git.behind ?? 0}；未暂存 ${git.unstaged ?? 0} / 已暂存 ${git.staged ?? 0} / 未跟踪 ${git.untracked ?? 0}`)
+    if (git.lastCommit) gitLines.push(`最近提交：${git.lastCommit.hash} ${git.lastCommit.subject}`)
+  } else {
+    gitLines.push('Git 状态不可用或非 Git 仓库')
   }
-  const conversation = `【近期关键对话与结论】\n${recent.join('\n') || (task.result || '无记录').slice(0, 3200)}`
-  const summary = sanitizeTransferText([intro.slice(0, 1800), status.slice(0, 900), gitText.slice(0, 1100), workerText.slice(0, 1600), conversation.slice(0, 2500)].filter(Boolean).join('\n\n')).slice(0, TRANSFER_SUMMARY_MAX_CHARS)
-  return { summary, stats: { chainLength: chain.length, turnsCount, childrenCount: children.length, touchedFilesCount: files.size, ...(git?.ok && git.branch ? { gitBranch: git.branch } : {}), ...(git?.ok ? { gitDirtyCount: (git.staged ?? 0) + (git.unstaged ?? 0) + (git.untracked ?? 0) } : {}), ...(task.integration?.branch ? { integrationBranch: task.integration.branch } : {}), ...(task.failure?.code ? { failureCode: task.failure.code } : {}) } }
+  if (task.integration?.branch || task.integration?.note) {
+    gitLines.push(`集成分支：${[task.integration.branch, task.integration.note].filter(Boolean).join(' · ')}`)
+  }
+  const fileList = [...files].slice(0, MAX_TOUCHED_FILES)
+  gitLines.push(`涉及/改动文件（共 ${files.size} 个）：${fileList.length ? fileList.join('、').slice(0, 1000) : '无记录'}`)
+  const gitText = gitLines.join('\n')
+
+  const workerText = children.length
+    ? `【已派发队员进展（共 ${children.length} 个）】\n${children.slice(0, MAX_WORKERS).map((c) => `- #${c.workerIndex ?? '?'} · ${clipText(c.title, 80)} · ${c.backend} · ${c.status} · ${c.worktree?.branch || c.integration?.branch || '-'}${c.result || c.error ? ` · ${clipText(c.result || c.error || '', 140)}` : ''}`).join('\n')}`
+    : ''
+
+  // 倒序填充预算、正序输出（保持时间先后顺序，便于新队长顺着推理链阅读）
+  const selectedTurns: string[] = []
+  let used = 0
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const turn = turns[i]
+    const parts: string[] = []
+    if (turn.user) parts.push(`- 用户：${clipText(turn.user, TURN_USER_MAX_CHARS)}`)
+    if (turn.assistant) parts.push(`- 结论：${clipText(turn.assistant, TURN_ASSISTANT_MAX_CHARS)}`)
+    const block = parts.join('\n')
+    if (!block) continue
+    if (selectedTurns.length > 0 && used + block.length + 2 > TURNS_BUDGET_CHARS) break
+    selectedTurns.unshift(block)
+    used += block.length + 2
+  }
+  const conversation = `【近期关键对话与结论（按时间顺序）】\n${selectedTurns.join('\n\n') || '无记录'}`
+
+  const rawSummary = [
+    clipText(intro, 1_900),
+    clipText(status, 950),
+    clipText(gitText, 1_200),
+    workerText ? clipText(workerText, 1_650) : '',
+    clipText(conversation, 2_700)
+  ].filter(Boolean).join('\n\n')
+  const summary = clipText(sanitizeTransferText(rawSummary), TRANSFER_SUMMARY_MAX_CHARS)
+
+  return {
+    summary,
+    stats: {
+      chainLength: chain.length,
+      turnsCount: turns.length,
+      childrenCount: children.length,
+      touchedFilesCount: files.size,
+      ...(git?.ok && git.branch ? { gitBranch: git.branch } : {}),
+      ...(git?.ok ? { gitDirtyCount: (git.staged ?? 0) + (git.unstaged ?? 0) + (git.untracked ?? 0) } : {}),
+      ...(task.integration?.branch ? { integrationBranch: task.integration.branch } : {}),
+      ...(task.failure?.code ? { failureCode: task.failure.code } : {})
+    }
+  }
 }
