@@ -13,6 +13,10 @@
 
 ### 新增
 
+- **MCP 交互式「选项栏」工具 `agentdeck_ask_user`（反馈 #13 全链路）**：任务执行中的 agent 可通过 MCP 工具向用户发起结构化选项问询——主进程后端全链路（工具注册/会话路由）+ `TaskStore` 持久化白名单与迁移校验 + 任务详情前端选项栏 UI（点选即回灌，免打字）；纯 Node 辅助模块 `user-question.ts`（runner/IPC/冒烟共用）。新增 `smoke:mcp-ask-user` / `smoke:mcp-ask-user-e2e` / `smoke:ask-user-persistence` / `smoke:ui-ask-user` 四组验证。
+- **用户反馈系列批量落地（反馈 #1-#12）**：聊天分栏最大宽度可拉宽（#1/#2）；执行拓扑升级折叠树形结构（#3）；看板筛选持久化与默认只看今天 + 用量统计「今日」档（#7/#10）；工作区「全局默认规则」独立布局重构（#8，含用户纠正后的方向修正）；设置「运行时」快捷安装缺失 CLI（#11）；长时任务无输出容忍（#12，冒烟长跑不再误判）；反馈 #6 推荐方案三方向 + #13 延伸的选项栏落地；联合集成验证发现的 3 处旧 UI 冒烟回归修复。
+
+
 - **Studio Art Direction 工作台重构（renderer 全量）**：56px 左侧图标栏（rail-sidebar）+ `QuickCreateModal` 快速新建 + 三区工作台——任务详情改为 **MissionTree 统一任务树**（任务/脑内会议/会议三类节点收编一树，`missionTreeModel.ts` 归一建模）+ `RightDrawer` 右抽屉（状态流转/分叉/钉住/时长/Token 内联操作）+ `GoalStage` 目标舞台；脑内会议独立 `CouncilPane` 分栏（council.css）。视觉 100% 走 tokens.css 变量（零裸色/裸字号），动效尊重 prefers-reduced-motion；interaction-center 扩展交互面。三个 UI smoke（ui-focus/ui-task-state/ui-workflow-batch-a）同步改写。
 - **Studio 标题栏集成 + 系统主题联动（续作收口）**：Windows 原生控制按钮叠加层与自绘标题栏融合（38px 总高对齐、底部 1px 发丝分割线贯通不被遮断），窗口底色/符号色按设置主题与 `nativeTheme` 深浅色解析（`resolveWindowTheme`/`windowChromePalette`）；App 壳与 workbench/detail/page-shell 密度细调收尾。
 - **会话分叉（Fork）+ 源 Issue 钉住**：从既有 Issue 派生新单续开——后端支持原生会话 Fork 的（五后端能力探测 `backendSupportsNativeFork`）直连原会话历史；跨后端/降级走**只读上下文快照**模式（摘要 + 近轮回复 + 触达文件清单，55KB 封顶截断），首轮注入「会话分叉」边界提示词区分两路语义（`prompts/fork.ts`）。分叉标题 AI 派生（`fork.ts` 纯 Node 辅助模块，runner/IPC/冒烟共用）；源 Issue 可选同时钉住（`pinned`/`pinNote`，看板置顶防清理误删）。UI：看板/详情入口 + `ForkIssueModal`（模式选择/标题编辑）；新增 `smoke:fork-and-pin`。
