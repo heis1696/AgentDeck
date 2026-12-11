@@ -2503,6 +2503,8 @@ export class TaskRunner {
       this.kernel.clearRetry(taskId)
       const current = this.store.get(taskId)
       if (!current || !this.meetingGuardAllows(current)) return
+      // 任务已被阶段接力或队长转接取代时，退避重试必须让位，绝不复活旧队长与新队长双跑
+      if (findHandoffSuccessor(this.store.list(), current)) return
       const retryAgent = (this.getTeam?.() ?? []).find((a) => a.id === current.agentId)
       const retryBackend = this.backends.get(current.backend)
       const escalated = fresh && retryAgent?.thinking === 'auto' && retryBackend?.thinkingSwitchMode && retryBackend.thinkingSwitchMode !== 'none'
@@ -2984,6 +2986,11 @@ export class TaskRunner {
     if (!note) return undefined
     const reason = (note.reason ?? '').trim()
     return reason ? `用户打断：${reason}` : '用户打断（未填写原因）'
+  }
+
+  /** 检查任务是否仍挂有待触发的自动退避重试定时器（供转接停机门禁使用） */
+  hasPendingRetry(taskId: string): boolean {
+    return this.kernel.hasRetryTimer(taskId)
   }
 
   async cancel(taskId: string, note?: { reason?: string }): Promise<{ ok: boolean; error?: string; warning?: string }> {

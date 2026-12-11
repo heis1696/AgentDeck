@@ -1,8 +1,11 @@
 // 跨队长转接（Leader Transfer）：纯 Node 上下文打包模块（零 electron 依赖、0 Token 本地提取）。
-import type { Issue, Task, TaskEvent } from '../shared/types'
+import type { ExecutionOwner, Goal, GoalCheckpoint, Issue, Task, TaskEvent, TaskTransferMeta, ThinkingLevel, ThinkingSource } from '../shared/types'
 import type { Agent } from './agents'
 import type { IssueTransferPreviewStats, WorkspaceGitSummary } from '../shared/contracts'
+import { findHandoffSuccessor } from './handoff'
+import { goalLaunchPrompt } from './prompts/goal'
 import { sanitizeTransferText } from './prompts/handoff'
+import { sameExecutionOwner, type TaskStore } from './store'
 
 export { sanitizeTransferText }
 
@@ -205,4 +208,108 @@ export function buildTransferContext(input: {
       ...(task.failure?.code ? { failureCode: task.failure.code } : {})
     }
   }
+}
+
+/** 绑定目标模式（Goal）时为转接后继组装正式 Goal 协议提示词（保留当前规格完成/停止条件、上次 checkpoint 与 GOAL_BLOCK），并附带用户补充指示 */
+export function buildGoalTransferPrompt(
+  goal: Pick<Goal, 'text' | 'runCount' | 'acceptanceCriteria' | 'completionConditions' | 'stopConditions'>,
+  previous: Pick<GoalCheckpoint, 'summary' | 'nextPlan' | 'incompleteConditions'> | null | undefined,
+  userInstruction?: string
+): string {
+  const criteria = goal.acceptanceCriteria?.map((c) => c.text.trim()).filter(Boolean) ?? []
+  const resultConditions = criteria.length ? criteria : goal.completionConditions
+  const base = goalLaunchPrompt({
+    goalText: goal.text,
+    phaseIndex: Math.max(1, goal.runCount),
+    resultConditions,
+    stopConditions: goal.stopConditions,
+    previous: previous ?? null
+  })
+  const extra = userInstruction?.trim()
+  if (!extra) return base
+  return `【转接补充指令】\n${extra}\n\n${base}`
+}
+
+export interface ResolveTransferTaskInput {
+  sourceTaskId: string
+  issueId: string
+  expectedRunId?: string
+  expectedExecutionOwner?: ExecutionOwner
+  title: string
+  prompt: string
+  workdir: string
+  agentId: string
+  backend: string
+  handoff: string
+  transfer: TaskTransferMeta
+  goalId?: string
+  phaseIndex?: number
+  thinking?: ThinkingLevel
+  thinkingSource?: ThinkingSource
+  thinkingReason?: string
+  skipTriage?: boolean
+  parked?: boolean
+}
+
+export type ResolveTransferTaskResult =
+  | { ok: true; task: Task; created: boolean }
+  | { ok: false; error: string }
+
+/**
+ * 原子化提交队长转接后继：在单个存储事务内复核源任务最新状态、运行身份与是否已被取代，
+ * 杜绝同源重复转接与历史旧棒绕过最新执行；对相同源任务与目标队长的重放请求保持幂等返回同一后继。
+ */
+export function resolveTransferTask(
+  store: Pick<TaskStore, 'transaction'>,
+  input: ResolveTransferTaskInput
+): ResolveTransferTaskResult {
+  return store.transaction((tx): ResolveTransferTaskResult => {
+    const source = tx.get(input.sourceTaskId)
+    if (!source) return { ok: false, error: '原任务不存在或已被清理' }
+    const all = tx.list()
+    const existing = findHandoffSuccessor(all, { id: source.id, issueId: input.issueId })
+    if (existing) {
+      if (existing.transfer?.toAgentId === input.agentId) {
+        return { ok: true, task: existing, created: false }
+      }
+      return { ok: false, error: '该任务已被更新的执行取代，请在 Issue 最新执行上发起转接' }
+    }
+    const supersededByNewer = all.some((candidate) =>
+      candidate.id !== source.id
+      && candidate.issueId === input.issueId
+      && !candidate.parentTaskId
+      && !candidate.suppressIssue
+      && candidate.status !== 'cancelled'
+      && candidate.createdAt > source.createdAt
+    )
+    if (supersededByNewer) {
+      return { ok: false, error: '该任务已不是 Issue 的最新执行，请切换到最新执行后再发起转接' }
+    }
+    if (source.status === 'running' || source.status === 'queued') {
+      return { ok: false, error: '原任务仍在运行或排队中，无法转接' }
+    }
+    if (source.runId !== input.expectedRunId || !sameExecutionOwner(source.executionOwner, input.expectedExecutionOwner)) {
+      return { ok: false, error: '原任务执行状态已变化，请刷新后重试' }
+    }
+    const created = tx.create({
+      title: input.title,
+      prompt: input.prompt,
+      workdir: input.workdir,
+      issueId: input.issueId,
+      continuesFrom: source.id,
+      trigger: 'handoff',
+      agentId: input.agentId,
+      backend: input.backend,
+      ...(input.handoff.trim() ? { handoff: input.handoff.trim() } : {}),
+      transfer: input.transfer,
+      ...(input.goalId ? { goalId: input.goalId } : {}),
+      ...(input.phaseIndex !== undefined ? { phaseIndex: input.phaseIndex } : {}),
+      ...(input.thinking ? { thinking: input.thinking } : {}),
+      ...(input.thinkingSource ? { thinkingSource: input.thinkingSource } : {}),
+      ...(input.thinkingReason?.trim() ? { thinkingReason: input.thinkingReason.trim().slice(0, 120) } : {}),
+      ...(input.skipTriage ? { skipTriage: true } : {}),
+      ...(input.parked ? { parked: true } : {})
+    })
+    return { ok: true, task: created, created: true }
+  })
 }

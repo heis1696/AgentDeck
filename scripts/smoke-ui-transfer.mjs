@@ -8,31 +8,127 @@ import { JSDOM } from 'jsdom'
 const root = path.resolve(import.meta.dirname, '..')
 const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></html>', { url: 'http://localhost/', pretendToBeVisual: true })
 const { window } = dom
-for (const name of ['window', 'document', 'HTMLElement', 'HTMLInputElement', 'HTMLTextAreaElement', 'Node', 'Element', 'Event', 'MouseEvent']) globalThis[name] = window[name]
+for (const name of ['window', 'document', 'HTMLElement', 'HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement', 'Node', 'Element', 'Event', 'MouseEvent', 'KeyboardEvent', 'CustomEvent']) {
+  globalThis[name] = window[name]
+}
 Object.defineProperty(globalThis, 'navigator', { value: window.navigator, configurable: true })
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
+globalThis.requestAnimationFrame = (fn) => setTimeout(() => fn(Date.now()), 0)
+globalThis.cancelAnimationFrame = (id) => clearTimeout(id)
+globalThis.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} }
+window.ResizeObserver = globalThis.ResizeObserver
 window.matchMedia = (query) => ({ matches: false, media: query, addEventListener() {}, removeEventListener() {} })
-let input, result
-window.agentdeck = { agents: { list: async () => [
-  { id: 'old', name: '旧队长', backend: 'zcode', model: 'GLM-5.4', role: '队长' },
-  { id: 'other', name: '其他', backend: 'codex', role: '程序员' },
-  { id: 'new', name: '新队长', backend: 'agy', model: 'gemini-4-neon', role: '架构师' }
-] }, issues: {
-  transferPreview: async () => ({ ok: true, running: true, hasRunningChildren: true, runningChildrenCount: 2, summary: '自动摘要', stats: { turnsCount: 3, childrenCount: 2, touchedFilesCount: 4, chainLength: 1, gitBranch: 'feature', gitDirtyCount: 1 } }),
-  transfer: async (args) => { input = args; return { ok: true, taskId: 'next' } }
-} }
+window.HTMLElement.prototype.scrollIntoView = () => {}
+
+let transferCalls = []
+let previewMode = 'running'
+let agentList = [
+  { id: 'old', name: '旧队长', backend: 'zcode', model: 'GLM-5.4', role: '队长', color: '#3b82f6' },
+  { id: 'other', name: '其他', backend: 'codex', role: '程序员', color: '#10b981' },
+  { id: 'new', name: '新队长', backend: 'agy', model: 'gemini-4-neon', role: '架构师', color: '#8b5cf6' }
+]
+const noopOff = () => () => {}
+
+window.agentdeck = {
+  platform: 'win32',
+  sidecar: { status: async () => ({ status: 'ready' }), onStatus: noopOff },
+  agents: { list: async () => agentList },
+  skills: { list: async () => ({ skills: [] }) },
+  goals: { list: async () => [], onUpdated: noopOff, onDeleted: noopOff },
+  meetings: { list: async () => [], onUpdated: noopOff, onDeleted: noopOff },
+  councils: { list: async () => [], onUpdated: noopOff, onDeleted: noopOff },
+  tasks: {
+    list: async () => [],
+    events: async () => [],
+    onEvent: noopOff,
+    onEventsInvalidated: noopOff,
+    onUpdated: noopOff,
+    onDeleted: noopOff,
+    onPermission: noopOff,
+    pendingPermissions: async () => []
+  },
+  workspace: { listEntries: async () => ({ ok: true, entries: [] }) },
+  issues: {
+    list: async () => [
+      { id: 'iss_root', identifier: 'YOU-1', title: '测试根任务', description: '原始描述', status: 'blocked', priority: 'none', labels: [], position: 1, createdBy: 'user', createdAt: 1, updatedAt: 1, taskId: 'old-task' },
+      { id: 'iss_child', identifier: 'YOU-2', title: '派单子任务', description: '子单', status: 'in_progress', priority: 'none', labels: ['委派'], position: 2, createdBy: 'agent', createdAt: 2, updatedAt: 2, taskId: 'child-task', parentIssueId: 'iss_root' }
+    ],
+    get: async (id) => id === 'iss_root'
+      ? { id: 'iss_root', identifier: 'YOU-1', title: '测试根任务', description: '原始描述', status: 'blocked', priority: 'none', labels: [], position: 1, createdBy: 'user', createdAt: 1, updatedAt: 1, taskId: 'old-task' }
+      : null,
+    runs: async () => [],
+    comments: async () => [],
+    onUpdated: noopOff,
+    transferPreview: async () => {
+      if (previewMode === 'stale-idle') {
+        return { ok: true, running: false, hasRunningChildren: false, summary: '初始摘要', stats: { turnsCount: 1, childrenCount: 0, touchedFilesCount: 1, chainLength: 1 } }
+      }
+      return {
+        ok: true,
+        running: true,
+        hasRunningChildren: true,
+        runningChildrenCount: 2,
+        summary: '自动摘要',
+        stats: { turnsCount: 3, childrenCount: 2, touchedFilesCount: 4, chainLength: 1, gitBranch: 'feature', gitDirtyCount: 1 }
+      }
+    },
+    transfer: async (args) => {
+      transferCalls.push(args)
+      if (previewMode === 'stale-idle' && !args.stopRunning) {
+        previewMode = 'running'
+        return { ok: false, error: '原任务或子任务仍在运行中，请先停止或确认「停止原执行并转接」' }
+      }
+      return { ok: true, taskId: 'next-task' }
+    }
+  }
+}
+
 const outfile = path.join(root, 'out', 'smoke-ui-transfer.cjs')
-await build({ stdin: { contents: "export { TransferIssueModal } from './src/renderer/src/components/TransferIssueModal'", resolveDir: root, loader: 'tsx' }, outfile, bundle: true, platform: 'node', format: 'cjs', target: 'node18', jsx: 'automatic', external: ['react', 'react/jsx-runtime', 'react-dom', 'react-dom/client'] })
-const { TransferIssueModal } = await import(pathToFileURL(outfile).href)
+await build({
+  stdin: {
+    contents: `
+      export { TransferIssueModal } from './src/renderer/src/components/TransferIssueModal'
+      export { TaskDetail } from './src/renderer/src/components/TaskDetail'
+      export { BoardView } from './src/renderer/src/components/BoardView'
+      export { issueTransferPreview, issueTransfer } from './src/renderer/src/api'
+    `,
+    resolveDir: root,
+    loader: 'tsx'
+  },
+  outfile,
+  bundle: true,
+  platform: 'node',
+  format: 'cjs',
+  target: 'node18',
+  jsx: 'automatic',
+  external: ['react', 'react/jsx-runtime', 'react-dom', 'react-dom/client']
+})
+
+const { TransferIssueModal, TaskDetail, BoardView, issueTransferPreview, issueTransfer } = await import(pathToFileURL(outfile).href)
 const React = await import('react')
 const { createRoot } = await import('react-dom/client')
 const { act, createElement: h } = React
+
 const app = document.getElementById('app')
 const reactRoot = createRoot(app)
-const button = (label) => [...app.querySelectorAll('button')].find((b) => b.textContent.includes(label))
-const click = async (el) => { assert.ok(el); await act(async () => el.click()) }
-const setValue = async (el, value) => { const proto = el instanceof window.HTMLTextAreaElement ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype; await act(async () => { Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value); el.dispatchEvent(new window.Event('input', { bubbles: true })) }) }
-await act(async () => reactRoot.render(h(TransferIssueModal, { open: true, sourceTask: { id: 'old-task', title: '测试', agentId: 'old', backend: 'zcode' }, onClose() {}, onTransferred: (value) => { result = value } })))
+const button = (label) => [...app.querySelectorAll('button')].find((b) => b.textContent?.includes(label))
+const click = async (el) => { assert.ok(el, 'expected element to click'); await act(async () => el.click()) }
+const setValue = async (el, value) => {
+  const proto = el instanceof window.HTMLTextAreaElement ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value)
+    el.dispatchEvent(new window.Event('input', { bubbles: true }))
+  })
+}
+
+// 1. TransferIssueModal: running guard, model display, captain grouping, edit/reset summary, submit payload
+let transferredResult = null
+await act(async () => reactRoot.render(h(TransferIssueModal, {
+  open: true,
+  sourceTask: { id: 'old-task', title: '测试', agentId: 'old', backend: 'zcode', status: 'running', workdir: '', prompt: '', createdAt: 1, eventCount: 0 },
+  onClose() {},
+  onTransferred: (value) => { transferredResult = value }
+})))
 assert.ok(app.textContent.includes('历史 3 轮'))
 assert.ok(app.textContent.includes('子单 2 个'))
 assert.equal(app.querySelector('optgroup').label, '领队 / 队长（推荐）')
@@ -50,15 +146,115 @@ await setValue(summary, '交接内容')
 await click(app.querySelector('input[type=checkbox]'))
 assert.equal(button('确认转接并启动').disabled, false)
 await click(button('确认转接并启动'))
-assert.deepEqual(input, { sourceTaskId: 'old-task', targetAgentId: 'new', summary: '交接内容', reason: '订阅配额用完', startNow: true, stopRunning: true })
-assert.equal(result.taskId, 'next')
+assert.deepEqual(transferCalls[0], { sourceTaskId: 'old-task', targetAgentId: 'new', summary: '交接内容', reason: '订阅配额用完', startNow: true, stopRunning: true })
+assert.equal(transferredResult.taskId, 'next-task')
+
+// 2. Stale preview conflict recovery: preserves user-edited summary/reason and surfaces stopRunning checkbox
+transferCalls = []
+previewMode = 'stale-idle'
+await act(async () => reactRoot.render(h(TransferIssueModal, {
+  open: false,
+  sourceTask: null,
+  onClose() {},
+  onTransferred() {}
+})))
+await act(async () => reactRoot.render(h(TransferIssueModal, {
+  open: true,
+  sourceTask: { id: 'old-task-2', title: '测试2', agentId: 'old', backend: 'zcode', status: 'failed', workdir: '', prompt: '', createdAt: 1, eventCount: 0 },
+  onClose() {},
+  onTransferred() {}
+})))
+await click(button('切换更强模型'))
+await setValue(app.querySelector('textarea[rows="6"]'), '用户已编辑交接包')
+await click(button('确认转接并启动'))
+// Server rejected because task became running -> modal silently refreshed preview & surfaced stop checkbox without wiping edited summary!
+assert.ok(app.querySelector('input[type=checkbox]'), 'stale preview conflict must auto-refresh and surface stopRunning checkbox')
+assert.equal(app.querySelector('textarea[rows="6"]').value, '用户已编辑交接包', 'conflict refresh must preserve user-edited summary')
+
+// 3. No other candidate agent hint
+agentList = [{ id: 'old', name: '旧队长', backend: 'zcode', role: '队长', color: '#3b82f6' }]
+await act(async () => reactRoot.render(h(TransferIssueModal, {
+  open: true,
+  sourceTask: { id: 'old-task-3', title: '单人团队', agentId: 'old', backend: 'zcode', status: 'failed', workdir: '', prompt: '', createdAt: 1, eventCount: 0 },
+  onClose() {},
+  onTransferred() {}
+})))
+assert.ok(app.textContent.includes('暂无其他可转接的 Agent'), 'modal must explain when no other agent is available')
+assert.ok(button('确认转接并启动').disabled)
+
+// Restore full agent list for TaskDetail & BoardView DOM tests
+agentList = [
+  { id: 'old', name: '旧队长', backend: 'zcode', model: 'GLM-5.4', role: '队长', color: '#3b82f6' },
+  { id: 'new', name: '新队长', backend: 'agy', model: 'gemini-4-neon', role: '架构师', color: '#8b5cf6' }
+]
+previewMode = 'running'
+
+// 4. Real TaskDetail DOM: header button, error-banner button, ActionMenu item, handoff packet display
+const failedRootTask = {
+  id: 'old-task',
+  issueId: 'iss_root',
+  title: '测试根任务',
+  prompt: '主任务指令',
+  handoff: '自动打包内容段',
+  workdir: 'D:/repo',
+  backend: 'zcode',
+  agentId: 'old',
+  status: 'failed',
+  error: '429 quota exceeded',
+  failure: { code: 'provider_quota', title: '配额已用完', hint: '请更换订阅', retryable: false },
+  transfer: { fromTaskId: 'prev-task', fromAgentName: 'ZetCode', fromBackend: 'zcode', toAgentName: 'Antigravity', toBackend: 'agy', transferredAt: 100 },
+  createdAt: 1,
+  eventCount: 0
+}
+await act(async () => reactRoot.render(h(TaskDetail, { task: failedRootTask, tasks: [failedRootTask], onSelect() {} })))
+assert.ok(button('转接队长'), 'TaskDetail header must render 转接队长 button')
+assert.ok(button('转接其他队长…'), 'TaskDetail error banner must render 转接其他队长… button')
+assert.ok(app.textContent.includes('队长转接'), 'TaskDetail handoff brief must show 队长转接 tag')
+assert.ok(app.textContent.includes('交接上下文包'), 'TaskDetail handoff brief must render 交接上下文包 section')
+assert.ok(app.textContent.includes('自动打包内容段'), 'TaskDetail handoff brief must render handoff packet content')
+// Open ActionMenu and verify 转接指定队长… menuitem exists
+await click(app.querySelector('.action-menu-trigger'))
+assert.ok([...app.querySelectorAll('[role="menuitem"]')].some((m) => m.textContent?.includes('转接指定队长…')), 'TaskDetail ActionMenu must include 转接指定队长…')
+// Clicking error-banner button opens TransferIssueModal
+await click(button('转接其他队长…'))
+assert.ok(app.querySelector('[role="dialog"][aria-label="转接指定队长"]'), 'clicking error banner transfer button must open TransferIssueModal')
+
+// 5. Real BoardView DOM: right-clicking root card shows 转接指定队长…, right-clicking worker sub-card hides it
+const nowTs = Date.now()
+const boardRootTask = { id: 'old-task', issueId: 'iss_root', title: '测试根任务', prompt: '主任务', workdir: 'D:/repo', backend: 'zcode', agentId: 'old', status: 'failed', createdAt: nowTs, endedAt: nowTs, eventCount: 0 }
+const boardChildTask = { id: 'child-task', issueId: 'iss_child', parentTaskId: 'old-task', title: '派单子任务', prompt: '子单', workdir: 'D:/repo', backend: 'codex', status: 'running', createdAt: nowTs, eventCount: 0 }
+window.agentdeck.issues.list = async () => [
+  { id: 'iss_root', identifier: 'YOU-1', title: '测试根任务', description: '原始描述', status: 'blocked', priority: 'none', labels: [], position: 1, createdBy: 'user', createdAt: nowTs, updatedAt: nowTs, taskId: 'old-task' },
+  { id: 'iss_child', identifier: 'YOU-2', title: '派单子任务', description: '子单', status: 'in_progress', priority: 'none', labels: ['委派'], position: 2, createdBy: 'agent', createdAt: nowTs, updatedAt: nowTs, taskId: 'child-task', parentIssueId: 'iss_root' }
+]
+await act(async () => reactRoot.render(h(BoardView, { tasks: [boardRootTask, boardChildTask], onOpen() {} })))
+const rootCard = app.querySelector('article[data-task-id="old-task"]')
+assert.ok(rootCard, 'BoardView must render root Issue card')
+await act(async () => rootCard.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 100, clientY: 100 })))
+assert.ok([...app.querySelectorAll('.board-context-menu [role="menuitem"]')].some((m) => m.textContent?.includes('转接指定队长…')), 'BoardView root context menu must include 转接指定队长…')
+const childCard = app.querySelector('article[data-task-id="child-task"]')
+assert.ok(childCard, 'BoardView must render worker sub-card')
+await act(async () => childCard.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 100, clientY: 100 })))
+assert.ok(![...app.querySelectorAll('.board-context-menu [role="menuitem"]')].some((m) => m.textContent?.includes('转接指定队长…')), 'BoardView worker sub-card context menu must NOT offer 转接指定队长…')
+
+// 6. Old preload compatibility fallback
+const savedPreview = window.agentdeck.issues.transferPreview
+const savedTransfer = window.agentdeck.issues.transfer
+delete window.agentdeck.issues.transferPreview
+delete window.agentdeck.issues.transfer
+const fallbackPreview = await issueTransferPreview('old-task')
+const fallbackTransfer = await issueTransfer({ sourceTaskId: 'old-task', targetAgentId: 'new' })
+assert.equal(fallbackPreview.ok, false)
+assert.ok(fallbackPreview.error.includes('preload'))
+assert.equal(fallbackTransfer.ok, false)
+assert.ok(fallbackTransfer.error.includes('preload'))
+window.agentdeck.issues.transferPreview = savedPreview
+window.agentdeck.issues.transfer = savedTransfer
+
 await act(async () => reactRoot.unmount())
 dom.window.close()
-// Guard wiring that is outside the isolated modal fixture.
-const detail = await readFile(path.join(root, 'src/renderer/src/components/TaskDetail.tsx'), 'utf8')
-for (const text of ['转接队长', '转接其他队长…', '转接指定队长…', '队长转接', '交接上下文包']) assert.ok(detail.includes(text))
-const board = await readFile(path.join(root, 'src/renderer/src/components/BoardView.tsx'), 'utf8')
-assert.match(board, /!menuTask\.parentTaskId.*转接指定队长/)
+
+// 7. App.tsx superseded historical task filter check
 const appSource = await readFile(path.join(root, 'src/renderer/src/App.tsx'), 'utf8')
 const filterSource = appSource.match(/const currentPublicList = (publicList\.filter\(\(item\) => \{[\s\S]*?\}\))/)?.[1]
 assert.ok(filterSource)
@@ -68,4 +264,5 @@ const current = { id: 'new', issueId: 'issue', status: 'running' }
 const visible = filterCurrent([historical, current], { byId: new Map([['issue', { taskId: 'new' }]]) })
 assert.deepEqual(visible, [current])
 assert.equal(visible.filter((task) => task.status === 'failed').length, 0)
+
 console.log('UI TRANSFER SMOKE PASSED')

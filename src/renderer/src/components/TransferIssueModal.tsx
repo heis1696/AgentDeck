@@ -53,6 +53,8 @@ export function TransferIssueModal({ open, sourceTask, sourceIssue, onClose, onT
   const [stopRunning, setStopRunning] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [attempt, setAttempt] = useState(0)
+  const [refreshTick, setRefreshTick] = useState(0)
+  const [summaryEdited, setSummaryEdited] = useState(false)
 
   const layerRef = useInteractionLayer<HTMLDivElement>({
     open,
@@ -62,6 +64,7 @@ export function TransferIssueModal({ open, sourceTask, sourceIssue, onClose, onT
     trap: true
   })
 
+  // 打开弹窗或切换源任务时重置草稿并拉取预览
   useEffect(() => {
     if (!open || !sourceTask) return
     let alive = true
@@ -72,6 +75,7 @@ export function TransferIssueModal({ open, sourceTask, sourceIssue, onClose, onT
     setReason('')
     setInstruction('')
     setSummary('')
+    setSummaryEdited(false)
     setStopRunning(false)
     setSubmitting(false)
     void Promise.all([issueTransferPreview(sourceTask.id), bridge.agents.list()])
@@ -92,12 +96,27 @@ export function TransferIssueModal({ open, sourceTask, sourceIssue, onClose, onT
     return () => { alive = false }
   }, [open, sourceTask?.id, attempt])
 
+  // 提交因状态变化（如源任务刚进入运行中）被拒绝时，静默刷新预览但保留用户已编辑的草稿
+  useEffect(() => {
+    if (!open || !sourceTask || refreshTick === 0) return
+    let alive = true
+    void issueTransferPreview(sourceTask.id)
+      .then((result) => {
+        if (!alive) return
+        setPreview(result)
+        if (!summaryEdited && result.summary) setSummary(result.summary)
+      })
+      .catch(() => {})
+    return () => { alive = false }
+  }, [open, sourceTask?.id, refreshTick])
+
   const leaderAgents = useMemo(() => agents.filter((a) => isRecommendedLeader(a)), [agents])
   const otherAgents = useMemo(() => agents.filter((a) => !isRecommendedLeader(a)), [agents])
 
   if (!open || !sourceTask) return null
 
   const selected = agents.find((agent) => agent.id === agentId && agent.id !== sourceTask.agentId)
+  const hasCandidates = agents.some((agent) => agent.id !== sourceTask.agentId)
   const needsStop = Boolean(preview?.running || preview?.hasRunningChildren)
   const canSubmit = Boolean(preview?.ok && selected && (!needsStop || stopRunning) && !submitting)
   const summaryModified = Boolean(preview?.ok && summary !== (preview.summary ?? ''))
@@ -119,6 +138,9 @@ export function TransferIssueModal({ open, sourceTask, sourceIssue, onClose, onT
       })
       if (!res.ok) {
         ui.toast.error(res.error ?? '转接队长失败')
+        if (res.error && /运行中|已变化|最新执行|已被更新/.test(res.error)) {
+          setRefreshTick((n) => n + 1)
+        }
         return
       }
       ui.toast.success(`已转接给 ${selected.name}（${selected.backend}）${startNow ? '' : '，已暂存待启动'}`)
@@ -219,6 +241,15 @@ export function TransferIssueModal({ open, sourceTask, sourceIssue, onClose, onT
               </div>
             )}
 
+            {!hasCandidates && (
+              <div className="transfer-warning" role="status">
+                <div className="transfer-banner-row">
+                  <TriangleAlert size={14} aria-hidden="true" />
+                  <span>暂无其他可转接的 Agent，请先在「Agent 管理」中添加其他队长或模型</span>
+                </div>
+              </div>
+            )}
+
             <div className="fork-form-grid">
               <label className="field">
                 <span>目标新队长 *</span>
@@ -299,7 +330,7 @@ export function TransferIssueModal({ open, sourceTask, sourceIssue, onClose, onT
                   <button
                     type="button"
                     className="btn mini"
-                    onClick={() => setSummary(preview.summary ?? '')}
+                    onClick={() => { setSummary(preview.summary ?? ''); setSummaryEdited(false) }}
                   >
                     <RotateCcw size={11} aria-hidden="true" /> 重置自动提取
                   </button>
@@ -324,7 +355,7 @@ export function TransferIssueModal({ open, sourceTask, sourceIssue, onClose, onT
                 <textarea
                   rows={6}
                   value={summary}
-                  onChange={(event) => setSummary(event.target.value)}
+                  onChange={(event) => { setSummary(event.target.value); setSummaryEdited(true) }}
                   onKeyDown={onShortcutSubmit}
                 />
               </label>

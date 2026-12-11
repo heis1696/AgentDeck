@@ -4,6 +4,7 @@ import { nextEscalatedThinkingLevel } from '../shared/triage'
 import type { GoalCheckpointInput, GoalCreateInput, GoalEvolveInput } from '../shared/contracts'
 import { isTerminalGoalStatus, validateGoalTransition } from '../shared/taskflow'
 import { GoalStore, type GoalCreateRecord } from './goal-store'
+import { findHandoffSuccessor } from './handoff'
 import { goalLaunchPrompt, goalRoundRecap, ambiguousCriterionQuestion, AMBIGUITY_CLARIFY_FALLBACK } from './prompts/goal'
 
 export const DEFAULT_BLOCK_CAP = 8
@@ -277,10 +278,31 @@ export class GoalController {
     const candidates = this.goals.list().filter((goal) => goal.issueId === issueId && goal.status !== 'completed' && goal.status !== 'cancelled')
     const goal = candidates.find((item) => ['active', 'waiting_user', 'draft'].includes(item.status)) ?? candidates[0]
     if (!goal) return null
+    const prevTaskId = this.taskByGoal.get(goal.id)
+    if (prevTaskId && prevTaskId !== input.task.id) {
+      this.toolWindows.delete(prevTaskId)
+      this.doomLoopNotified.delete(prevTaskId)
+    }
     this.taskByGoal.set(goal.id, input.task.id)
     const updated = this.goals.update(goal.id, {
-      agentId: input.agentId, backend: input.backend, currentRunId: input.task.runId ?? input.task.id,
-      ...(input.task.parked ? { status: goal.status === 'draft' ? 'draft' as const : 'waiting_user' as const, blockedReason: '已转接新队长，等你启动', stopReason: 'transfer_parked' } : { status: 'active' as const, failures: 0, blockedReason: undefined, stopReason: undefined })
+      agentId: input.agentId,
+      backend: input.backend,
+      currentRunId: input.task.runId ?? input.task.id,
+      ...(input.task.parked
+        ? {
+            status: goal.status === 'draft' ? 'draft' as const : 'waiting_user' as const,
+            blockedReason: '已转接新队长，等你启动',
+            stopReason: 'transfer_parked'
+          }
+        : {
+            status: 'active' as const,
+            failures: 0,
+            progressKey: undefined,
+            noProgress: 0,
+            blockCount: 0,
+            blockedReason: undefined,
+            stopReason: undefined
+          })
     })
     if (updated) this.emit(updated)
     return updated ?? null
@@ -719,6 +741,16 @@ export class GoalController {
       this.doomLoopNotified.delete(taskId)
     }
     this.emit(updated)
+    // 若当前已有停放/排队的 Goal 后继任务（如转接队长并暂存的新任务），优先直接启动它而非跳过新建
+    const knownTasks = this.options.listTasks?.() ?? []
+    const tracked = (taskId ? knownTasks.find((task) => task.id === taskId) : undefined)
+      ?? knownTasks.filter((task) => task.goalId === id && task.status === 'queued').sort((a, b) => b.createdAt - a.createdAt)[0]
+    if (tracked && tracked.status === 'queued') {
+      this.taskByGoal.set(id, tracked.id)
+      const started = this.options.startTask?.(tracked) ?? tracked
+      this.options.enqueueTask?.(started)
+      return { ok: true as const, task: started }
+    }
     // v2：优先对最新 Task 触发续轮（首选 followUp，无则 launchNext）
     if (taskId) {
       void this.triggerContinue(id, taskId, undefined)
@@ -802,16 +834,28 @@ export class GoalController {
     if (!goal) return null
     // v2：只处理该 Issue 的任务（天然收养 <continue> 接力任务——循环跟随 Issue 最新任务）
     if (task.issueId !== goal.issueId) return null
+    const knownTasks = this.options.listTasks?.() ?? []
+    // 旧任务若已有未取消的接力/转接后继，忽略其迟到状态通知，避免覆写当前任务归属或状态
+    if (findHandoffSuccessor(knownTasks, task)) return null
     const previousTaskId = this.taskByGoal.get(goal.id)
+    if (previousTaskId && previousTaskId !== task.id && task.continuesFrom !== previousTaskId) {
+      const currentTask = knownTasks.find((item) => item.id === previousTaskId)
+      if (currentTask && currentTask.transfer && currentTask.status !== 'cancelled') return null
+    }
     this.taskByGoal.set(goal.id, task.id)
     if (task.status === 'queued' || task.status === 'running') {
+      // 停放（parked）的排队任务尚未启动，绝不把 draft/waiting_user 的 Goal 静默升为 active
+      if (task.status === 'queued' && task.parked) {
+        return { status: goal.status, complete: false, shouldContinue: false }
+      }
       // A queued task does not have an execution id yet. Persist the GoalRun
       // once the runner assigns runId, so one phase cannot produce a phantom
       // legacy run followed by a second concrete run after dispatch.
       const run = task.status === 'running' ? this.goals.upsertRunFromTask(task) : null
       const currentRunId = run?.id ?? task.runId
-      if (goal.status === 'draft') this.emit(this.goals.update(goal.id, { status: 'active', ...(currentRunId ? { currentRunId } : {}) }))
-      else if (currentRunId) this.emit(this.goals.update(goal.id, { currentRunId }))
+      if (goal.status === 'draft' || (goal.status === 'waiting_user' && goal.stopReason === 'transfer_parked')) {
+        this.emit(this.goals.update(goal.id, { status: 'active', blockedReason: undefined, stopReason: undefined, ...(currentRunId ? { currentRunId } : {}) }))
+      } else if (currentRunId) this.emit(this.goals.update(goal.id, { currentRunId }))
       return { status: 'active', complete: false, shouldContinue: false }
     }
     if (!['done', 'failed', 'cancelled'].includes(task.status)) return null

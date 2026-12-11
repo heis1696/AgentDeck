@@ -3,7 +3,8 @@ import { isSystemAgent } from '../../shared/triage'
 import type { IssueForkResult } from '../../shared/contracts'
 import type { Task } from '../../shared/types'
 import { workspaceGitSummary } from '../git'
-import { buildTransferContext, DEFAULT_TRANSFER_INSTRUCTION, resolveTransferTitle } from '../transfer'
+import { findHandoffSuccessor } from '../handoff'
+import { buildGoalTransferPrompt, buildTransferContext, DEFAULT_TRANSFER_INSTRUCTION, resolveTransferTask, resolveTransferTitle } from '../transfer'
 import { deriveForkTitle, resolveForkMode } from '../fork'
 import { parseContent, parseId, parseIssueCreate, parseIssueFork, parseIssuePatch, parseIssueTransfer } from '../ipc-validation'
 import type { IpcContext } from './context'
@@ -90,6 +91,7 @@ export function registerIssueIpc(ctx: IpcContext) {
       ...(updatedSourceIssue !== undefined ? { sourceIssue: updatedSourceIssue } : {})
     }
   })
+  const inFlightTransfers = new Set<string>()
   const findSource = (id: string) => {
     const task = ctx.store.get(id)
     if (!task) return { error: '原任务不存在或已被清理' }
@@ -97,6 +99,19 @@ export function registerIssueIpc(ctx: IpcContext) {
     return { task }
   }
   const sourceIssueFor = (task: Task) => (task.issueId ? ctx.issueStore.get(task.issueId) : undefined) ?? ctx.issueStore.list().find((item) => item.taskId === task.id)
+  const isSupersededSource = (task: Task, issueId: string, issue?: ReturnType<typeof sourceIssueFor>) => {
+    if (issue && issue.taskId && issue.taskId !== task.id) return true
+    const all = ctx.store.list()
+    if (findHandoffSuccessor(all, { id: task.id, issueId })) return true
+    return all.some((candidate) =>
+      candidate.id !== task.id
+      && candidate.issueId === issueId
+      && !candidate.parentTaskId
+      && !candidate.suppressIssue
+      && candidate.status !== 'cancelled'
+      && candidate.createdAt > task.createdAt
+    )
+  }
   const goalFor = (issueId: string) => {
     const goals = (ctx.goalController?.list() ?? []).filter((goal) => goal.issueId === issueId && goal.status !== 'completed' && goal.status !== 'cancelled')
     return goals.find((goal) => ['active', 'waiting_user', 'draft'].includes(goal.status)) ?? goals[0]
@@ -110,9 +125,13 @@ export function registerIssueIpc(ctx: IpcContext) {
     const source = findSource(parseId(id, 'sourceTaskId'))
     if (!source.task) return { ok: false, error: source.error }
     const task = source.task, issue = sourceIssueFor(task)
-    const goal = goalFor(task.issueId ?? issue?.id ?? `iss_${task.id}`)
+    const issueId = task.issueId ?? issue?.id ?? `iss_${task.id}`
+    if (isSupersededSource(task, issueId, issue)) {
+      return { ok: false, error: '该任务已不是 Issue 的最新执行，请切换到最新执行后再发起转接' }
+    }
+    const goal = goalFor(issueId)
     const runningChildrenCount = ctx.store.list().filter((child) => child.parentTaskId === task.id && child.status === 'running').length
-    return { ok: true, sourceTaskId: task.id, issueId: task.issueId ?? issue?.id, issueIdentifier: issue?.identifier, issueTitle: issue?.title, sourceStatus: task.status, sourceAgentId: task.agentId, sourceAgentName: ctx.agents.find((a) => a.id === task.agentId)?.name, sourceBackend: task.backend, running: task.status === 'running', hasRunningChildren: runningChildrenCount > 0, runningChildrenCount, goalId: goal?.id, goalStatus: goal?.status, ...await contextFor(task) }
+    return { ok: true, sourceTaskId: task.id, issueId, issueIdentifier: issue?.identifier, issueTitle: issue?.title, sourceStatus: task.status, sourceAgentId: task.agentId, sourceAgentName: ctx.agents.find((a) => a.id === task.agentId)?.name, sourceBackend: task.backend, running: task.status === 'running', hasRunningChildren: runningChildrenCount > 0, runningChildrenCount, goalId: goal?.id, goalStatus: goal?.status, ...await contextFor(task) }
   })
   ipcMain.handle('issues:transfer', async (_e, input: unknown) => {
     const parsed = parseIssueTransfer(input)
@@ -122,37 +141,119 @@ export function registerIssueIpc(ctx: IpcContext) {
     const target = ctx.agents.find((agent) => agent.id === parsed.targetAgentId && !isSystemAgent(agent))
     if (!target) return { ok: false, error: '目标队长不存在或不可用' }
     if (task.agentId && task.agentId === target.id) return { ok: false, error: '目标队长与原队长相同' }
-    const runningChildren = ctx.store.list().filter((child) => child.parentTaskId === task.id && child.status === 'running')
-    if ((task.status === 'running' || runningChildren.length) && !parsed.stopRunning) return { ok: false, error: '原任务或子任务仍在运行中，请先停止或确认「停止原执行并转接」' }
-    if (parsed.stopRunning) {
-      for (const child of runningChildren) await ctx.runner.cancel(child.id, { reason: 'Issue 转接新队长，停止原执行' })
-      if (task.status === 'running' || task.status === 'queued') await ctx.runner.cancel(task.id, { reason: 'Issue 转接新队长' })
+    const initialIssue = sourceIssueFor(task)
+    const issueId = task.issueId ?? initialIssue?.id ?? `iss_${task.id}`
+    if (inFlightTransfers.has(issueId)) {
+      return { ok: false, error: '该 Issue 正在执行转接，请稍候' }
+    }
+    inFlightTransfers.add(issueId)
+    try {
+      task = ctx.store.get(parsed.sourceTaskId) ?? task
+      const issue = sourceIssueFor(task)
+      const existingSuccessor = findHandoffSuccessor(ctx.store.list(), { id: task.id, issueId })
+      if (existingSuccessor) {
+        if (existingSuccessor.transfer?.toAgentId === target.id) {
+          return { ok: true, issue: ctx.issueStore.issueForTask(existingSuccessor), task: existingSuccessor, taskId: existingSuccessor.id }
+        }
+        return { ok: false, error: '该任务已被更新的执行取代，请在 Issue 最新执行上发起转接' }
+      }
+      if (isSupersededSource(task, issueId, issue)) {
+        return { ok: false, error: '该任务已不是 Issue 的最新执行，请切换到最新执行后再发起转接' }
+      }
+
+      const runningChildren = ctx.store.list().filter((child) => child.parentTaskId === task.id && child.status === 'running')
+      if ((task.status === 'running' || runningChildren.length) && !parsed.stopRunning) {
+        return { ok: false, error: '原任务或子任务仍在运行中，请先停止或确认「停止原执行并转接」' }
+      }
+
+      // 在停机和清提问之前先准备好备用摘要，避免摘要失败留下已停机残局，同时保住挂起提问上下文
+      const summary = parsed.summary?.trim() || (await contextFor(task)).summary
+      const goal = goalFor(issueId)
+      const fromAgent = ctx.agents.find((a) => a.id === task.agentId)
+      const reason = parsed.reason?.trim()
+
+      // 停机阶段：停止运行中子单、停止运行中/排队中源任务，并显式清掉失败任务的自动退避重试定时器
+      if (parsed.stopRunning) {
+        for (const child of runningChildren) await ctx.runner.cancel(child.id, { reason: 'Issue 转接新队长，停止原执行' })
+        if (task.status === 'running' || task.status === 'queued' || ctx.runner.hasPendingRetry?.(task.id)) {
+          await ctx.runner.cancel(task.id, { reason: 'Issue 转接新队长' })
+        }
+      } else if (task.status === 'queued' || ctx.runner.hasPendingRetry?.(task.id)) {
+        await ctx.runner.cancel(task.id, { reason: 'Issue 转接新队长' })
+        const afterCancel = ctx.store.get(task.id) ?? task
+        if (afterCancel.status === 'queued') {
+          ctx.store.updateIf(afterCancel.id, { status: afterCancel.status, runId: afterCancel.runId, executionOwner: afterCancel.executionOwner }, { status: 'cancelled', parked: undefined, endedAt: Date.now(), error: 'Issue 已转接给新队长' })
+          ctx.runner.pushTask?.(afterCancel.id)
+        }
+      }
+
       task = ctx.store.get(task.id) ?? task
-      if (task.status === 'running' || ctx.store.list().some((child) => child.parentTaskId === task.id && child.status === 'running')) return { ok: false, error: '原任务或子任务停止失败，无法转接' }
-    } else if (task.status === 'queued') {
-      // 原任务处于排队/停放状态时一并取消，防止调度器同时启动旧队长与新队长
-      await ctx.runner.cancel(task.id, { reason: 'Issue 转接新队长' })
-      task = ctx.store.get(task.id) ?? task
-      if (task.status === 'queued') {
-        ctx.store.updateIf(task.id, { status: task.status, runId: task.runId, executionOwner: task.executionOwner }, { status: 'cancelled', parked: undefined, endedAt: Date.now(), error: 'Issue 已转接给新队长' })
+      if (task.status === 'running' || task.status === 'queued' || ctx.runner.hasPendingRetry?.(task.id) || ctx.store.list().some((child) => child.parentTaskId === task.id && child.status === 'running')) {
+        return { ok: false, error: '原任务、待重试定时任务或子任务停止失败，无法转接' }
+      }
+
+      if (task.pendingQuestion?.status === 'pending') {
+        ctx.store.updateIf(task.id, { status: task.status, runId: task.runId, executionOwner: task.executionOwner }, { pendingQuestion: { ...task.pendingQuestion, status: 'cancelled', answeredAt: Date.now() } })
         ctx.runner.pushTask?.(task.id)
         task = ctx.store.get(task.id) ?? task
       }
+
+      const prompt = goal
+        ? buildGoalTransferPrompt(goal, ctx.goalController?.checkpoints?.(goal.id).at(-1), parsed.instruction)
+        : (parsed.instruction?.trim() || DEFAULT_TRANSFER_INSTRUCTION)
+
+      const committed = resolveTransferTask(ctx.store, {
+        sourceTaskId: task.id,
+        issueId,
+        expectedRunId: task.runId,
+        expectedExecutionOwner: task.executionOwner,
+        title: resolveTransferTitle(issue, task),
+        prompt,
+        workdir: task.workdir,
+        agentId: target.id,
+        backend: target.backend,
+        handoff: summary,
+        transfer: {
+          fromTaskId: task.id,
+          ...(task.agentId ? { fromAgentId: task.agentId } : {}),
+          ...(fromAgent?.name ? { fromAgentName: fromAgent.name } : {}),
+          fromBackend: task.backend,
+          toAgentId: target.id,
+          toAgentName: target.name,
+          toBackend: target.backend,
+          ...(reason ? { reason } : {}),
+          transferredAt: Date.now()
+        },
+        ...(goal ? { goalId: goal.id, phaseIndex: goal.runCount } : {}),
+        ...(parsed.thinking ? { thinking: parsed.thinking } : {}),
+        ...(parsed.thinkingSource ? { thinkingSource: parsed.thinkingSource } : {}),
+        ...(parsed.thinkingReason ? { thinkingReason: parsed.thinkingReason } : {}),
+        ...(parsed.skipTriage ? { skipTriage: true } : {}),
+        ...(parsed.startNow === false ? { parked: true } : {})
+      })
+      if (!committed.ok) return { ok: false, error: committed.error }
+
+      const created = committed.task
+      if (!committed.created) {
+        return { ok: true, issue: ctx.issueStore.issueForTask(created), task: created, taskId: created.id }
+      }
+
+      // 显式重开可能曾被人工标记 done/blocked 的 Issue，让看板状态重新跟随新队长实时执行态
+      try { ctx.issueStore.clearStatusOverride?.(issueId) } catch (err) { console.warn('[issues:transfer] 清除状态覆盖失败（非致命）', err) }
+      const updatedGoal = goal ? ctx.goalController?.transferLeader?.(issueId, { task: created, agentId: target.id, backend: target.backend }) : null
+      ctx.publishIssueUpdate(created)
+      ctx.runner.pushTask?.(created.id)
+      if (parsed.startNow !== false) ctx.runner.enqueue(created)
+      // 审计评论作为独立非致命副作用：写失败不得打断已落盘且入队的转接成功响应
+      try {
+        ctx.issueStore.addComment(issueId, `🔁 队长转接：${fromAgent?.name || task.backend} → ${target.name || target.backend}${reason ? `（原因：${reason}）` : ''}`, { type: 'user', id: 'user' })
+      } catch (err) {
+        console.warn('[issues:transfer] 写入转接审计评论失败（非致命）', err)
+      }
+      return { ok: true, issue: ctx.issueStore.issueForTask(created), task: created, taskId: created.id, ...(updatedGoal ? { goal: updatedGoal } : {}) }
+    } finally {
+      inFlightTransfers.delete(issueId)
     }
-    if (task.pendingQuestion?.status === 'pending') {
-      ctx.store.updateIf(task.id, { status: task.status, runId: task.runId, executionOwner: task.executionOwner }, { pendingQuestion: { ...task.pendingQuestion, status: 'cancelled', answeredAt: Date.now() } })
-      ctx.runner.pushTask?.(task.id)
-    }
-    const issue = sourceIssueFor(task), issueId = task.issueId ?? issue?.id ?? `iss_${task.id}`
-    const summary = parsed.summary?.trim() || (await contextFor(task)).summary
-    const goal = goalFor(issueId), fromAgent = ctx.agents.find((a) => a.id === task.agentId), reason = parsed.reason?.trim()
-    const created = ctx.createTask({ title: resolveTransferTitle(issue, task), prompt: parsed.instruction?.trim() || DEFAULT_TRANSFER_INSTRUCTION, workdir: task.workdir, issueId, continuesFrom: task.id, agentId: target.id, backend: target.backend, handoff: summary, transfer: { fromTaskId: task.id, fromAgentId: task.agentId, fromAgentName: fromAgent?.name, fromBackend: task.backend, toAgentId: target.id, toAgentName: target.name, toBackend: target.backend, reason, transferredAt: Date.now() }, ...(goal ? { goalId: goal.id, phaseIndex: goal.runCount } : {}), thinking: parsed.thinking, thinkingSource: parsed.thinkingSource, thinkingReason: parsed.thinkingReason, skipTriage: parsed.skipTriage, startNow: parsed.startNow }, 'handoff')
-    const updatedGoal = goal ? ctx.goalController?.transferLeader?.(issueId, { task: created, agentId: target.id, backend: target.backend }) : null
-    ctx.issueStore.addComment(issueId, `🔁 队长转接：${fromAgent?.name || task.backend} → ${target.name || target.backend}${reason ? `（原因：${reason}）` : ''}`, { type: 'user', id: 'user' })
-    ctx.publishIssueUpdate(created)
-    ctx.runner.pushTask?.(created.id)
-    if (parsed.startNow !== false) ctx.runner.enqueue(created)
-    return { ok: true, issue: ctx.issueStore.issueForTask(created), task: created, taskId: created.id, ...(updatedGoal ? { goal: updatedGoal } : {}) }
   })
   ipcMain.handle('issues:add-comment', (_e, id: unknown, content: unknown) => {
     const issue = ctx.issueStore.get(parseId(id, 'issueId'))

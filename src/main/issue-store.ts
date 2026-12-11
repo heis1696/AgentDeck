@@ -560,7 +560,7 @@ export class IssueStore {
         const patch: Partial<Issue> = {}
         if (isLatest && existing.taskId !== task.id) patch.taskId = task.id
         if (isLatest && existing.title !== task.title) patch.title = task.title
-        if (isLatest && existing.description !== task.prompt) patch.description = task.prompt
+        if (isLatest && !task.transfer && existing.description !== task.prompt) patch.description = task.prompt
         if (isLatest && existing.status !== status) patch.status = status
         if (isLatest && task.agentId && existing.assignee?.id !== task.agentId) patch.assignee = { type: 'agent', id: task.agentId }
         if (isLatest && task.forkedFromIssueId && existing.forkedFromIssueId !== task.forkedFromIssueId) patch.forkedFromIssueId = task.forkedFromIssueId
@@ -755,6 +755,30 @@ export class IssueStore {
   /** Combined IPC update retained for callers that change workflow and metadata together. */
   update(id: string, patch: { priority?: IssuePriority; labels?: string[]; dueDate?: number; status?: IssueStatus; pinned?: boolean; pinNote?: string }) {
     return this.updateIssue(id, patch)
+  }
+
+  /** 清除人工状态覆盖（如转接指定队长重开 Issue 时，让看板状态重新跟随新队长的实时执行态） */
+  clearStatusOverride(id: string): Issue | null {
+    return withStorageTransaction(this.userDataDir, () => {
+      const current = this.readDataLocked()
+      const issue = this.findIssue(current, id)
+      if (!issue) {
+        this.data = current
+        return null
+      }
+      if (issue.statusOverride === undefined) {
+        this.data = current
+        return issue
+      }
+      const next = clonePersisted(current)
+      const nextIssue = this.findIssue(next, issue.id)!
+      delete nextIssue.statusOverride
+      nextIssue.updatedAt = Date.now()
+      this.writeDataLocked(next)
+      this.lastTaskFingerprint = ''
+      this.fingerprintIdentity = undefined
+      return nextIssue
+    })
   }
 
   private updateIssue(id: string, patch: { priority?: IssuePriority; labels?: string[]; dueDate?: number; status?: IssueStatus; pinned?: boolean; pinNote?: string; settle?: boolean }) {

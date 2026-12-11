@@ -128,14 +128,15 @@ export function App() {
   useEffect(() => { if (tasksError) ui.toast.error(`读取任务失败：${tasksError}`) }, [tasksError])
 
   const openTask = (id: string) => {
-    if (!navigationTasks.some((task) => task.id === id) && !meetingForNavigation(id, tasks, meetings)) { void openCreatedTask(id); return }
     const meeting = meetingForNavigation(id, tasks, meetings)
-    ui.openTask(meeting ? meetingRootId(meeting.id) : id)
+    if (meeting) { ui.openTask(meetingRootId(meeting.id)); return }
+    if (!navigationTasks.some((task) => task.id === id)) { void openCreatedTask(id, 'tab'); return }
+    ui.openTask(id)
   }
   const openInWorkbenchStage = (id: string) => {
     const meeting = meetingForNavigation(id, tasks, meetings)
     if (meeting) ui.openTask(meetingRootId(meeting.id))
-    else if (!navigationTasks.some((task) => task.id === id)) void openCreatedTask(id)
+    else if (!navigationTasks.some((task) => task.id === id)) void openCreatedTask(id, 'stage')
     else ui.openInStage(id)
   }
   /** 草稿创建只广播 Issue 更新，必须把新任务写入页面目录后再导航。直写带提交戳
@@ -143,9 +144,13 @@ export function App() {
    *  渲染 effect 用同一份快照（相同 version）写回是幂等覆盖；任何携带更旧快照的写回
    *  （sync 渲染带出的旧 catalog）会被中心按序号拒收——刚打开的新页签不再被剪
    *  （渲染层目录双写竞态，见上方 effect 处注释）。 */
-  const openCreatedTask = async (id: string) => {
+  const openCreatedTask = async (id: string, mode: 'tab' | 'stage' = 'tab') => {
     await waitForTaskListed(id)
-    const list = await refresh()
+    let list = await refresh()
+    // 并行刷新覆盖序号时 refresh() 可能返回 null，兜底再拉一次最新任务列表，避免误报「目录暂未刷新」
+    if (!list) {
+      try { list = await bridge.tasks.list() } catch { list = null }
+    }
     if (!list?.some((task) => task.id === id)) {
       ui.toast.error('任务已创建，目录暂未刷新，请稍后从看板打开')
       return
@@ -156,7 +161,8 @@ export function App() {
       return
     }
     ui.setTasks(meetingNavigationCatalog(list, latestMeetings ?? meetings, issues), { source: tasksSource, version: tasksLatestVersion.current })
-    ui.openTask(id)
+    if (mode === 'stage') ui.openInStage(id)
+    else ui.openTask(id)
   }
   /** Ctrl+N / 极窄轨 +：空工作台聚焦页内表单，其余视图呼出全局快捷新建弹窗 */
   const goWorkspace = () => {
@@ -356,7 +362,7 @@ export function App() {
             {anyRunning && <span className="rail-live-dot" aria-hidden="true" />}
             <span className="nav-label">工作台</span>
           </button>
-          <button className={view === 'board' ? 'active' : ''} aria-current={view === 'board' ? 'page' : undefined} onClick={() => nav('board')} title="看板" aria-label="看板">
+          <button className={view === 'board' ? 'active' : ''} aria-current={view === 'board' ? 'page' : undefined} onClick={() => nav('board')} title={attentionCount > 0 ? `看板（${attentionCount} 项待关注）` : '看板'} aria-label={attentionCount > 0 ? `看板（${attentionCount} 项待关注）` : '看板'}>
             <Kanban size={18} aria-hidden="true" />
             {attentionCount > 0 && <span className="rail-badge" aria-hidden="true">{attentionCount > 99 ? '99+' : attentionCount}</span>}
             <span className="nav-label">看板</span>

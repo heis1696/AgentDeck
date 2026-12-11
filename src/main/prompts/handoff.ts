@@ -37,9 +37,11 @@ export const HANDOFF_RECEIVE_CUE = `【系统·接力接收】你是上一阶段
 export const HANDOFF_START_CONFIRMED_CUE = `【系统·手动启动确认】用户已通过启动操作确认开始本阶段，不需要再请求启动确认。这个确认只表示可以开始本阶段：不代表批准任何工具权限、发布或数据迁移，不代表缺失的凭据已经提供，也不解除任务写明的只读范围；其他审批和信息缺口仍需分别处理。`
 
 
-/** 消毒历史对话中的协议标签，防止作为只读交接背景注入新队长首轮时误触发 Prompt 模式解析器 */
+/** 消毒历史对话中的协议标签与围栏代码块，防止作为只读交接背景注入新队长首轮时误触发 Prompt 解析器或 Goal checkpoint 解析 */
 export function sanitizeTransferText(text: string): string {
-  return text.replace(/<(?=\/?(?:delegate|continue|consult|round|review|checkpoint)\b)/gi, '＜')
+  return text
+    .replace(/<(?=\/?(?:delegate|continue|consult|investigate|round|review|checkpoint)\b)/gi, '＜')
+    .replace(/```/g, '` ` `')
 }
 
 export function buildTransferReceiveCue(meta: TaskTransferMeta): string {
