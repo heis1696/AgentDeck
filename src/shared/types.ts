@@ -436,6 +436,19 @@ export interface TaskGitOperation {
   createdAt: number
 }
 
+/** 跨队长转接元数据（同 Issue 从原队长转交至新队长时写入，供首轮提示词定调与 UI 谱系展示） */
+export interface TaskTransferMeta {
+  fromTaskId: string
+  fromAgentId?: string
+  fromAgentName?: string
+  fromBackend: string
+  toAgentId?: string
+  toAgentName?: string
+  toBackend: string
+  reason?: string
+  transferredAt: number
+}
+
 export interface Task {
   id: string
   title: string
@@ -501,6 +514,8 @@ export interface Task {
   handoff?: string
   /** 阶段接力来源（<continue> 后继指向其前一阶段执行；同 issue 串行链） */
   continuesFrom?: string
+  /** 跨队长转接元数据（同 Issue 转交指定新队长续跑时记录，与普通阶段接力区分） */
+  transfer?: TaskTransferMeta
   /** 会话分叉来源（横向派生独立新 Issue，与阶段接力 continuesFrom / 委派 parentTaskId 隔离） */
   forkedFromTaskId?: string
   forkedFromIssueId?: string

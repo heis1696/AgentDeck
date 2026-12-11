@@ -25,7 +25,7 @@ import type {
   SkillsFromUrlResult,
   SkillsShEntry
 } from '../shared/extensions'
-import type { AgentDeckApi, AgentInfo, AgentModelCatalog, AgentRevisionRecord, FileDiffResult, GoalCheckpointInput, GoalCreateInput, IpcResult, IssueForkInput, IssueForkResult, MeetingCreateInput, PermissionRequest, PresetInfo, RuleScope, SidecarSnapshot, TaskCreateInput, UpdateChannel, UpdateStateSnapshot, WorkerReviewRecord, WorkerReviewSummary, WorktreePruneOptions, WorkspaceEntriesResult, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult } from '../shared/contracts'
+import type { AgentDeckApi, AgentInfo, AgentModelCatalog, AgentRevisionRecord, FileDiffResult, GoalCheckpointInput, GoalCreateInput, IpcResult, IssueForkInput, IssueForkResult, IssueTransferInput, IssueTransferPreview, IssueTransferResult, MeetingCreateInput, PermissionRequest, PresetInfo, RuleScope, SidecarSnapshot, TaskCreateInput, UpdateChannel, UpdateStateSnapshot, WorkerReviewRecord, WorkerReviewSummary, WorktreePruneOptions, WorkspaceEntriesResult, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult } from '../shared/contracts'
 import type { OAuthStartResult, OAuthStatusResult, PresetProbeResult, SubscriptionAccountView, SubscriptionProvider } from '../shared/subscriptions'
 
 // 就绪屏障（启动契约，与主进程 initMain 的 app:ready 对应）：窗口先出、壳先画，
@@ -113,6 +113,8 @@ const api: AgentDeckApi = {
     comments: (id: string): Promise<Comment[]> => invoke('issues:comments', id),
     update: (id: string, patch: { priority?: IssuePriority; labels?: string[]; dueDate?: number; status?: IssueStatus; pinned?: boolean; pinNote?: string }): Promise<Issue | null> => invoke('issues:update', id, patch),
     fork: (input: IssueForkInput): Promise<IssueForkResult> => invoke('issues:fork', input),
+    transferPreview: (sourceTaskId: string): Promise<IssueTransferPreview> => invoke('issues:transfer-preview', sourceTaskId),
+    transfer: (input: IssueTransferInput): Promise<IssueTransferResult> => invoke('issues:transfer', input),
     addComment: (id: string, content: string): Promise<Comment | null> => invoke('issues:add-comment', id, content),
     onUpdated: (cb: (payload: { taskId: string; issueId: string; issue: Issue | null; run: Run | null }) => void) => {
       const h = (_e: unknown, payload: { taskId: string; issueId: string; issue: Issue | null; run: Run | null }) => cb(payload)

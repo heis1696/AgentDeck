@@ -303,9 +303,9 @@
   position: absolute;
   top: 3px;
   right: 3px;
-  min-width: 16px;
-  height: 16px;
-  padding: 0 4px;
+  min-width: max(16px, calc(var(--text-micro) + 5px));
+  height: max(16px, calc(var(--text-micro) + 5px));
+  padding: 0 4px 1px;
   border-radius: var(--radius-pill);
   background: var(--err);
   color: var(--cta-ink);
@@ -313,7 +313,7 @@
   font-weight: var(--weight-bold);
   line-height: var(--leading-none);
   text-align: center;
-  font-variant-numeric: tabular-nums;
+  font-variant-numeric: normal;
   box-shadow: 0 0 0 2px var(--app-shell);
 }
 

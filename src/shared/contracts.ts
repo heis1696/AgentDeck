@@ -1,4 +1,4 @@
-import type { AcceptanceCriterion, AgentThinking, Automation, AppSettings, AnalyticsSummary, Comment, Goal, GoalApprovalSnapshot, GoalCheckpoint, GoalEvolutionPatch, GoalSpecDecision, GoalSpecSnapshot, GoalRun, Issue, IssuePriority, IssueStatus, Run, RunTrigger, RuntimeSnapshot, Task, TaskEvent, TaskForkMode, ThinkingLevel, ThinkingSource } from './types'
+import type { AcceptanceCriterion, AgentThinking, Automation, AppSettings, AnalyticsSummary, Comment, Goal, GoalApprovalSnapshot, GoalCheckpoint, GoalEvolutionPatch, GoalSpecDecision, GoalSpecSnapshot, GoalRun, GoalStatus, Issue, IssuePriority, IssueStatus, Run, RunTrigger, RuntimeSnapshot, Task, TaskEvent, TaskForkMode, TaskStatus, TaskTransferMeta, ThinkingLevel, ThinkingSource } from './types'
 import type { SkillDetail, SkillMeta, SkillTarget, SyncState } from './skills'
 import type { AgentDraft, DraftResult, ExportResult, ImproveResult, ImportResult, EvaluateResult } from './forge'
 import type { TriageAssessInput, TriageAssessResult } from './triage'
@@ -211,6 +211,62 @@ export interface IssueForkResult {
   taskId?: string
   forkMode?: TaskForkMode
   sourceIssue?: Issue | null
+}
+
+export type { TaskTransferMeta }
+
+export interface IssueTransferPreviewStats {
+  chainLength: number
+  turnsCount: number
+  childrenCount: number
+  touchedFilesCount: number
+  gitBranch?: string
+  gitDirtyCount?: number
+  integrationBranch?: string
+  failureCode?: string
+}
+
+export interface IssueTransferPreview {
+  ok: boolean
+  error?: string
+  sourceTaskId?: string
+  issueId?: string
+  issueIdentifier?: string
+  issueTitle?: string
+  sourceStatus?: TaskStatus
+  sourceAgentId?: string
+  sourceAgentName?: string
+  sourceBackend?: string
+  running?: boolean
+  hasRunningChildren?: boolean
+  runningChildrenCount?: number
+  goalId?: string
+  goalStatus?: GoalStatus
+  summary?: string
+  stats?: IssueTransferPreviewStats
+}
+
+export interface IssueTransferInput {
+  sourceTaskId: string
+  targetAgentId: string
+  instruction?: string
+  summary?: string
+  reason?: string
+  thinking?: ThinkingLevel
+  thinkingSource?: ThinkingSource
+  thinkingReason?: string
+  skipTriage?: boolean
+  startNow?: boolean
+  stopRunning?: boolean
+}
+
+export interface IssueTransferResult {
+  ok: boolean
+  error?: string
+  issue?: Issue
+  task?: Task
+  taskId?: string
+  goal?: Goal | null
 }
 
 export interface GoalCreateInput {
@@ -433,6 +489,8 @@ export interface AgentDeckApi {
     comments: (id: string) => Promise<Comment[]>
     update: (id: string, patch: IssueUpdatePatch) => Promise<Issue | null>
     fork?: (input: IssueForkInput) => Promise<IssueForkResult>
+    transferPreview?: (sourceTaskId: string) => Promise<IssueTransferPreview>
+    transfer?: (input: IssueTransferInput) => Promise<IssueTransferResult>
     addComment: (id: string, content: string) => Promise<Comment | null>
     onUpdated: (cb: (payload: { taskId: string; issueId: string; issue: Issue | null; run: Run | null }) => void) => () => void
   }
