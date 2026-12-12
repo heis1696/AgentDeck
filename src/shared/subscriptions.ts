@@ -87,3 +87,20 @@ export function dangerousQuotaWindows(quota: SubscriptionQuota | undefined, thre
   return quota?.windows.filter((window) => quotaWindowIsDangerous(window, threshold)) ?? []
 }
 export interface QuotaAlert { accountId: string; accountLabel: string; provider: SubscriptionProvider; window: QuotaWindow }
+
+/** agy CLI 登录态快照（`agy login --status` 解析结果；只读邮箱，不接触任何凭据存储） */
+export interface AgyAccountStatus { installed: boolean; email: string | null }
+
+export type AgySwitchState = 'preparing' | 'awaiting_code' | 'exchanging' | 'done' | 'failed' | 'cancelled'
+
+export interface AgySwitchSessionView {
+  sessionId: string
+  state: AgySwitchState
+  /** 目标账号邮箱（仅用于 login_hint 预选与展示），未知为 null */
+  targetEmail: string | null
+  /** 仅 awaiting_code 时非空 */
+  authUrl: string | null
+  /** 仅 done 时非空 */
+  email: string | null
+  error: string | null
+}
