@@ -114,7 +114,11 @@ export class WorkerReviewStore {
       ...(input.note ? { note: sanitizeEvolutionText(input.note, 400) } : {})
     }
     const current = this.byWorker[input.workerId] ?? []
-    this.byWorker[input.workerId] = [...current, entry].slice(-WORKER_REVIEW_RING_CAP)
+    // 同一 childTaskId 经追问二次审核时按最终裁决就地替换并移至尾部，避免 1 单计成多单或残留已翻盘的旧 fail
+    const deduped = input.childTaskId
+      ? current.filter((r) => r.childTaskId !== input.childTaskId)
+      : current
+    this.byWorker[input.workerId] = [...deduped, entry].slice(-WORKER_REVIEW_RING_CAP)
     this.persist()
     return entry
   }
