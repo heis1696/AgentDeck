@@ -41,8 +41,10 @@ export class DelegateLedger {
   private spawnCreatesInFlight = new Map<string, Promise<Task | null>>()
   /** 流式派单嗅探：领队会话期间逐条 text 事件累计扫描，闭合一个 <delegate> 即提前建单入队。
    *  回灌仍只在回合末（委派循环）发生，不会打断领队正在进行的主运行。
-   *  sniffText=false 用于 MCP 通道：不扫正文 XML，但复用同一份 spawned/seenKeys/suspended 台账。 */
-  private earlySpawns = new Map<string, { buffer: string; scanOffset: number; closeScanOffset: number; spawned: Map<string, { call: DelegateCall; childId: string }>; seenKeys: Set<string>; externalChildIds: Set<string>; pending: Promise<unknown>[]; suspended: boolean; sniffText: boolean }>()
+   *  sniffText=false 用于 MCP 通道：不扫正文 XML，但复用同一份 spawned/seenKeys/suspended 台账。
+   *  followUpChildIds：本回合已对哪个子单发起过追问（同单并发互斥锁）；每回合清零
+   *  （armDelegateSniffer 复位与 takeEarlySpawns 收编时清空），跨回合允许对同一子单再追问。 */
+  private earlySpawns = new Map<string, { buffer: string; scanOffset: number; closeScanOffset: number; spawned: Map<string, { call: DelegateCall; childId: string }>; seenKeys: Set<string>; externalChildIds: Set<string>; followUpChildIds: Set<string>; pending: Promise<unknown>[]; suspended: boolean; sniffText: boolean }>()
   /** 被拒派单的原因（按任务累积）：委派循环每轮取走并回灌给领队，让它当场改派而不是干等不存在的回灌 */
   private delegateRejections = new Map<string, Array<{ runId?: string; reason: string; key?: string }>>()
   private workerIndexReservations = new Map<string, number>()
@@ -73,12 +75,13 @@ export class DelegateLedger {
       existing.scanOffset = 0
       existing.closeScanOffset = 0
       existing.spawned.clear()
+      existing.followUpChildIds.clear()
       existing.pending = []
       existing.suspended = false
       existing.sniffText = sniffText
       return
     }
-    this.earlySpawns.set(taskId, { buffer: '', scanOffset: 0, closeScanOffset: 0, spawned: new Map(), seenKeys: new Set(), externalChildIds: new Set(), pending: [], suspended: false, sniffText })
+    this.earlySpawns.set(taskId, { buffer: '', scanOffset: 0, closeScanOffset: 0, spawned: new Map(), seenKeys: new Set(), externalChildIds: new Set(), followUpChildIds: new Set(), pending: [], suspended: false, sniffText })
   }
 
   /** 登记外部结构化通道（如 MCP agentdeck_dispatch_worker）建出的子单，直接汇入同一份
@@ -87,7 +90,7 @@ export class DelegateLedger {
   recordExternalSpawn(taskId: string, call: DelegateCall, childId: string): boolean {
     let state = this.earlySpawns.get(taskId)
     if (!state) {
-      state = { buffer: '', scanOffset: 0, closeScanOffset: 0, spawned: new Map(), seenKeys: new Set(), externalChildIds: new Set(), pending: [], suspended: false, sniffText: false }
+      state = { buffer: '', scanOffset: 0, closeScanOffset: 0, spawned: new Map(), seenKeys: new Set(), externalChildIds: new Set(), followUpChildIds: new Set(), pending: [], suspended: false, sniffText: false }
       this.earlySpawns.set(taskId, state)
     }
     const key = `${call.to}\n${call.prompt}`
@@ -102,13 +105,60 @@ export class DelegateLedger {
     return already
   }
 
+  // ---- 领队追问既有子单（MCP agentdeck_followup_worker）的台账窄面 ----
+  // 追问复用 spawned 台账（key 形 `followup:<childId>\n<prompt>`），从而继承「回合末
+  // 收编等待终态、回灌、集成、回合失败撤销」全套既有语义；互斥另立 followUpChildIds
+  // 同回合单飞锁（同单并发只许一条追问），不与 seenKeys 交叉——追问 key 绝不进
+  // seenKeys 判重，跨回合对同一子单追问相同/相似指令（如「再跑一次单测」）都放行。
+
+  /** 同步占位：同回合幂等去重（相同 key 已在途 → deduplicated）与同单并发互斥
+   *  （该子单本回合已有另一条在途追问 → conflict）。reserved 时已同步写入占位
+   *  （childId 留空，成功后由 recordExternalFollowUp 回填），调用方失败必须
+   *  releaseFollowUpReservation 释放，否则占位会被回合末收编误判「静默丢单」。 */
+  tryReserveFollowUp(taskId: string, childId: string, prompt: string): { status: 'reserved'; key: string } | { status: 'deduplicated'; childId: string } | { status: 'conflict' } {
+    let state = this.earlySpawns.get(taskId)
+    if (!state) {
+      state = { buffer: '', scanOffset: 0, closeScanOffset: 0, spawned: new Map(), seenKeys: new Set(), externalChildIds: new Set(), followUpChildIds: new Set(), pending: [], suspended: false, sniffText: false }
+      this.earlySpawns.set(taskId, state)
+    }
+    const key = `followup:${childId}\n${prompt}`
+    if (state.spawned.has(key)) return { status: 'deduplicated', childId }
+    if (state.followUpChildIds.has(childId)) return { status: 'conflict' }
+    state.followUpChildIds.add(childId)
+    state.spawned.set(key, { call: { to: '', prompt, followUpChildId: childId }, childId: '' })
+    return { status: 'reserved', key }
+  }
+
+  /** 释放追问占位（前置校验失败或启动失败时）：仅撤「尚未回填 childId」的占位与
+   *  本回合互斥锁；已成功启动（childId 已回填）的登记不归这里撤。 */
+  releaseFollowUpReservation(taskId: string, childId: string, key: string) {
+    const state = this.earlySpawns.get(taskId)
+    if (!state) return
+    const entry = state.spawned.get(key)
+    if (entry && !entry.childId) state.spawned.delete(key)
+    state.followUpChildIds.delete(childId)
+  }
+
+  /** 登记已成功启动的追问：完整 call（含 to/reason/thinking/followUpChildId/preFollowUpSha/
+   *  followUpTurn）与 childId 回填 spawned，保持本回合互斥锁直至收编。key 不进 seenKeys：
+   *  spawned 会被回合末收编消费，跨回合再追问同一子单不受限。 */
+  recordExternalFollowUp(taskId: string, call: DelegateCall, childId: string, key: string) {
+    let state = this.earlySpawns.get(taskId)
+    if (!state) {
+      state = { buffer: '', scanOffset: 0, closeScanOffset: 0, spawned: new Map(), seenKeys: new Set(), externalChildIds: new Set(), followUpChildIds: new Set(), pending: [], suspended: false, sniffText: false }
+      this.earlySpawns.set(taskId, state)
+    }
+    state.spawned.set(key, { call, childId })
+    state.followUpChildIds.add(childId)
+  }
+
   /** 登记外部结构化通道（MCP）仍在建单中的在途派单：回合末收编（takeEarlySpawns）与失败回合
    *  撤销（abandonEarlySpawns）都会等它结算。不登记的话，大仓建树慢于领队回合时收编看不见这张单，
    *  子单建出来时领队已收场（「领队归属已变化」被撤销），派单必丢。 */
   trackPendingExternalSpawn(taskId: string, execution: Promise<unknown>): void {
     let state = this.earlySpawns.get(taskId)
     if (!state) {
-      state = { buffer: '', scanOffset: 0, closeScanOffset: 0, spawned: new Map(), seenKeys: new Set(), externalChildIds: new Set(), pending: [], suspended: false, sniffText: false }
+      state = { buffer: '', scanOffset: 0, closeScanOffset: 0, spawned: new Map(), seenKeys: new Set(), externalChildIds: new Set(), followUpChildIds: new Set(), pending: [], suspended: false, sniffText: false }
       this.earlySpawns.set(taskId, state)
     }
     // 吞掉 rejection：allSettled 本就不传播，这里只是不让登记副本自己成为 unhandledRejection 来源
@@ -206,6 +256,8 @@ export class DelegateLedger {
       if (this.delegateRejectionRecorded(taskId, expectedRunId, key)) state.seenKeys.add(key)
       else state.seenKeys.delete(key)
     }
+    // 追问互斥锁随收编清零（每回合清零契约）：下回合允许对同一子单再发起追问
+    state.followUpChildIds.clear()
     return { entries, seenKeys: new Set(state.seenKeys) }
   }
   /** 该派单 key 是否已有未交付的具名拒单（store 持久层 + 内存层都查）。丢失型建单

@@ -8,7 +8,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 
 | 文件 | 内容 | 主要调用方 |
 |---|---|---|
-| `delegation.ts` | 身份注入、交接备注、派发协议（含队长间咨询）、子任务提示、共享工作区只读约定、回灌报告/拒单处理/【下一步】/审核、预算收尾、护栏拒单、重启对账、全文入口、总结轮、咨询请求与回复 | `runner.ts`、`delegate.ts`、`index.ts` |
+| `delegation.ts` | 身份注入、交接备注、派发协议（含队长间咨询）、子任务提示、追问子单提示、共享工作区只读约定、回灌报告/拒单处理/【下一步】/审核、预算收尾、护栏拒单、重启对账、全文入口、总结轮、咨询请求与回复 | `runner.ts`、`delegate.ts`、`index.ts` |
 | `host.ts` | AgentDeck 平台宿主认知（Host Framing）、用户开发规则段（`buildUserRulesSection`，全局 + 工作区双层叠加直注高优先级系统层）、原生能力与团队协作分工声明、工作区避坑记忆索引构建器（`buildWorkspaceMemoryIndexBlock`）、MCP 模式瘦身协议与回灌模板、回合级防自动压缩状态锚点 | `runner.ts`、`delegate.ts`、`mcp-delegation-server.ts` |
 | `goal.ts` | 目标模式协议块 `GOAL_BLOCK`、推进任务 prompt（首次与兜底新会话同一构造器）、同会话续轮回灌、规格澄清问题 | `goal-controller.ts` |
 | `handoff.ts` | 阶段接力协议 `CONTINUE_BLOCK`、接力按钮指令、接手/手动启动确认、标题重命名 | `runner.ts` |
@@ -42,6 +42,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 会话分叉（Fork） | 原生分叉走 `buildForkNativePrompt`（声明独立新 Issue、禁续跑原任务）；快照派生/异常回退走 `buildForkSnapshotPrompt`（从原任务持久日志提取的只读摘要，逐行 `> ` 引用） |
 | 目标推进（首次与兜底新会话） | `goalLaunchPrompt` = 目标 +（兜底时）`【接续进度】` + 完成/停止条件 + `GOAL_BLOCK` |
 | 委派子单 | `buildChildPrompt` = 指令（共享工作区队员前置 `sharedWorkspaceInstruction`）+ 背景块（领队原文前 2000 字，超长标注截断）+ 工程纪律 |
+| 追问既有子单（MCP `agentdeck_followup_worker`） | `buildChildFollowUpPrompt` = 追问指令 + 追问纪律（在当前工作区/当前分支继续、相对路径引用、只写增量；共享工作区队员复用 `sharedWorkspaceInstruction` 前置只读红线）。**不附背景块**：子单会话已有首轮上下文与领队原文，追问只写增量 |
 | 只读调查子单 | `buildChildPrompt(investigationTaskPrompt(问题), 背景)`；发起方是办公室会话时背景为空（会话引导不是任务原文） |
 | 办公室会话 | `officeSessionPrompt`（只说会话用途；人设由第 1 步注入一次） |
 | 脑内会议成员 | `councilRound1Prompt`（议题与材料逐行 `> ` 引用包裹防注入 + 共享只读红线；成员专属人设来自 `Task.council.rolePrompt`，经 `roleKind='council'` 的 Host Framing 注入一次；次轮走 `councilRound2Prompt` 交叉质询） |
@@ -62,6 +63,9 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 目标模式同会话续轮 | `goalRoundRecap` |
 | 会议发言 | `reportPrompt` / `challengePrompt` / `defensePrompt` / `reviewPrompt` / `synthPrompt` / `forcedSynthesisPrompt`（都以 `meetingPriority` 开头） |
 | 用户点「接力下一阶段」 | `HANDOFF_CUE` +（重启后有未确认派单时）`delegateRecoveryNotice` |
+| MCP 委派回灌的追问引导 | `buildMcpReportFeedback` 非 final 档的【下一步】第 3 步：审核 fail 优先 `agentdeck_followup_worker({ childTaskId, prompt })` 原单返工（pass 后才合入），废弃重做才改派新单（fail 废弃单集成时自动跳过） |
+
+**MCP 追问的定位边界**（`buildHostFraming` / `buildMcpDelegationBlock` / 追问工具 description 三处同口径）：`agentdeck_followup_worker` 只用于**同一子单的延续工作**——同单返工、审核 fail 后补改、追问报告细节或只读审码复核，复用原会话与原分支线性追加；独立新需求或可并行的新模块必须用 `agentdeck_dispatch_worker` 派新单（追问会把工作串行化并污染原单上下文）。回灌报告条目在 MCP 模式带 `[子单标识] childTaskId=…` 行标注可追问/不可追问与追问轮次（`childReportEntry` 第 5 参数，仅 MCP 模式传入）；标题行格式被 smoke-delegate 整行正则钉住，追加标识只出现在标题下一行。审核 fail 且未翻盘为 pass 的废弃单，集成时自动跳过合入、工作分支保留待查。
 
 ### 2.3 办公室会话（会议发言 / 咨询应答）
 
