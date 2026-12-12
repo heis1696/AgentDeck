@@ -33,7 +33,23 @@ export function createElectronSubscriptionManager(): SubscriptionManager {
   })
 }
 
+/** 订阅配额小窗的 IPC 面（quota-widget:*）：ctx.quotaWidget 缺省（测试/旧装配）时不注册 */
+export function registerQuotaWidgetIpc(ctx: IpcContext) {
+  const quotaWidget = ctx.quotaWidget
+  if (!quotaWidget) return
+  ipcMain.handle('quota-widget:state', () => quotaWidget.getState())
+  ipcMain.handle('quota-widget:open', () => quotaWidget.open())
+  ipcMain.handle('quota-widget:close', () => quotaWidget.close())
+  ipcMain.handle('quota-widget:toggle', () => quotaWidget.toggle())
+  ipcMain.handle('quota-widget:set-pinned', (_e, pinned: unknown) => {
+    if (typeof pinned !== 'boolean') throw new Error('pinned 必须是布尔值')
+    return quotaWidget.setPinned(pinned)
+  })
+  ipcMain.handle('quota-widget:open-usage', () => { quotaWidget.openUsageView() })
+}
+
 export function registerSubscriptionsIpc(ctx: IpcContext) {
+  registerQuotaWidgetIpc(ctx)
   const manager = ctx.subscriptions ?? createElectronSubscriptionManager()
 
   let timer: NodeJS.Timeout | undefined
@@ -45,7 +61,10 @@ export function registerSubscriptionsIpc(ctx: IpcContext) {
   }
   manager.setObserver((alerts) => {
     syncTimer()
-    for (const window of BrowserWindow.getAllWindows()) window.webContents.send('subscriptions:updated', { accounts: manager.list(), threshold: manager.getQuotaThreshold(), alerts })
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (window.isDestroyed()) continue
+      window.webContents.send('subscriptions:updated', { accounts: manager.list(), threshold: manager.getQuotaThreshold(), alerts })
+    }
   })
   syncTimer()
   ipcMain.handle('subscriptions:threshold-get', () => manager.getQuotaThreshold())
@@ -107,7 +126,10 @@ export function registerSubscriptionsIpc(ctx: IpcContext) {
   ipcMain.handle('subscriptions:remove', (_e, accountId: unknown) => {
     const result = manager.remove(parseId(accountId, 'accountId'))
     syncTimer()
-    for (const window of BrowserWindow.getAllWindows()) window.webContents.send('subscriptions:updated', { accounts: manager.list(), threshold: manager.getQuotaThreshold(), alerts: [] })
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (window.isDestroyed()) continue
+      window.webContents.send('subscriptions:updated', { accounts: manager.list(), threshold: manager.getQuotaThreshold(), alerts: [] })
+    }
     return result
   })
   ipcMain.handle('subscriptions:probe-preset', (_e, presetId: unknown) => {
