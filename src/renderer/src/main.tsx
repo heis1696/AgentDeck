@@ -1,6 +1,7 @@
 import React from 'react'
 import { createRoot } from 'react-dom/client'
 import { App } from './App'
+import { QuotaWidgetApp } from './components/usage/QuotaWidgetApp'
 import { bridge } from './api'
 import { dismissSplash } from './splash'
 import { setSharedPathKeyPlatform } from '../../shared/path-key'
@@ -19,18 +20,33 @@ import './polish/confirm.css'
 import './polish/triage-bar.css'
 import './polish/council.css'
 import './polish/workbench.css'
+import './polish/quota-widget.css'
 
 // 渲染页没有 process：平台语义（sharedPathKey 的 win32 折叠/posix 精确分支）只能
 // 用 preload 白名单注入的字面量，必须在首次渲染前落位
 setSharedPathKeyPlatform(bridge?.platform)
 
-createRoot(document.getElementById('root')!).render(
-  <React.StrictMode>
-    <App />
-  </React.StrictMode>
-)
+// 订阅配额悬浮小窗（?window=quota-widget）：独立渲染树，绝不挂载主应用 <App />——
+// 避免拉任务目录、订阅桌面告警通知（桌面通知由主窗统一发）。index.html 的同步内联
+// 脚本已先行摘除开机动画层（小窗永不播放开机视频），这里 dismissSplash 兜底幂等。
+const isQuotaWidget = new URLSearchParams(window.location.search).get('window') === 'quota-widget'
+const host = document.getElementById('root')!
+if (isQuotaWidget) {
+  dismissSplash()
+  createRoot(host).render(
+    <React.StrictMode>
+      <QuotaWidgetApp />
+    </React.StrictMode>
+  )
+} else {
+  createRoot(host).render(
+    <React.StrictMode>
+      <App />
+    </React.StrictMode>
+  )
 
-// 开机动画兜底：数据就绪的快路径在 App（tasksReady 即淡出），但 React 树若在
-// 装载期崩溃（effect 不执行，splash 会永远盖住空页面），这里在 bundle 顶层
-// 保底收场——动画最长多停留 10 秒，不把故障界面挡死
-window.setTimeout(dismissSplash, 10_000)
+  // 开机动画兜底：数据就绪的快路径在 App（tasksReady 即淡出），但 React 树若在
+  // 装载期崩溃（effect 不执行，splash 会永远盖住空页面），这里在 bundle 顶层
+  // 保底收场——动画最长多停留 10 秒，不把故障界面挡死
+  window.setTimeout(dismissSplash, 10_000)
+}

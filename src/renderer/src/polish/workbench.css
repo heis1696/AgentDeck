@@ -2993,3 +2993,45 @@ html:root .agent-picker-menu {
   color: var(--text-faint);
   font-size: var(--text-micro);
 }
+
+/* ---- 极窄轨：订阅配额小窗快捷图标按钮（rail-theme-btn 上方，34×34 同规格） ---- */
+.rail-widget-btn {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-raised);
+  color: var(--text-dim);
+  box-shadow: var(--btn-shadow);
+  cursor: pointer;
+  transition:
+    color var(--duration-base) var(--ease-in-out),
+    border-color var(--duration-base) var(--ease-in-out),
+    background var(--duration-base) var(--ease-in-out);
+}
+.rail-widget-btn:hover {
+  color: var(--accent);
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+.rail-widget-btn.is-active {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: var(--accent-soft);
+}
+/* 配额告警红点：右上角精致小点（区别于 rail-badge 数字徽章） */
+.rail-widget-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--status-failed);
+  box-shadow: 0 0 0 2px var(--app-shell);
+}

@@ -620,3 +620,21 @@
   .us-agy-email { max-width: 160px; }
   .us-sub-toolbar { align-items: flex-start; flex-direction: column; }
 }
+
+/* ---- 订阅配额小窗入口（us-sub-actions 内注入，不动 us-controls 顺序） ---- */
+.us-widget-btn { position: relative; }
+.us-widget-btn.is-active {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: var(--accent-soft);
+}
+.us-widget-btn-dot {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--status-done);
+  box-shadow: 0 0 0 2px var(--app-shell);
+}

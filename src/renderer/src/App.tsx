@@ -1,7 +1,14 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { bridge, useIssues, useSettings, useTasks, waitForTaskListed } from './api'
+import {
+  quotaWidgetGetState,
+  quotaWidgetSupported,
+  quotaWidgetToggle,
+  subscribeAppNavigate,
+  subscribeQuotaWidgetState
+} from './api'
 import type { UpdateStateSnapshot } from '../../shared/contracts'
-import { DEFAULT_QUOTA_THRESHOLD, dangerousQuotaWindows } from '../../shared/subscriptions'
+import { DEFAULT_QUOTA_THRESHOLD, DEFAULT_QUOTA_WIDGET_SHORTCUT, dangerousQuotaWindows } from '../../shared/subscriptions'
 import type { SubscriptionAccountView } from '../../shared/subscriptions'
 import { TASK_STATUS_LABELS, isParkedQueued, PARKED_QUEUED_LABEL } from './labels'
 import { TaskDetail } from './components/TaskDetail'
@@ -10,13 +17,13 @@ import { TabBar } from './components/TabBar'
 import { BoardView } from './components/BoardView'
 import { IssuesView } from './components/IssuesView'
 import { QuickCreateModal } from './components/QuickCreateModal'
-import { ListTodo, Kanban, Gauge, Settings, Search, Plus, Command, AlarmClock, Layers, Users, FolderKanban, Sun, Moon } from 'lucide-react'
+import { ListTodo, Kanban, Gauge, Settings, Search, Plus, Command, AlarmClock, Layers, Users, FolderKanban, PictureInPicture2, Sun, Moon } from 'lucide-react'
 import { ToastHost } from './ui/Toasts'
 import { ConfirmHost } from './ui/Confirm'
 import { TriageBar } from './ui/TriageBar'
 import { Palette, type PaletteCommand } from './ui/Palette'
 import { PageHeader } from './ui/PageHeader'
-import { ui, rootTabsOf, type UiView } from './ui/interaction-center'
+import { ui, rootTabsOf, UI_VIEWS, type UiView } from './ui/interaction-center'
 import { useInteractionSelector } from './hooks/useInteraction'
 import { clearTaskDraft } from './hooks/taskDrafts'
 import type { Issue, Task } from '../../shared/types'
@@ -93,6 +100,22 @@ export function App() {
     })
   }, [])
   const usageDangerCount = usageAccounts.filter((account) => dangerousQuotaWindows(account.quota, usageThreshold).length > 0).length
+  // 订阅配额小窗：状态只读镜像（开/关 + 快捷键文案）；渲染层不建窗，开关一律走主进程 quota-widget:*
+  const widgetSupported = quotaWidgetSupported()
+  const [quotaWidgetOpen, setQuotaWidgetOpen] = useState(false)
+  const [quotaWidgetShortcut, setQuotaWidgetShortcut] = useState(DEFAULT_QUOTA_WIDGET_SHORTCUT)
+  useEffect(() => {
+    if (!widgetSupported) return
+    void quotaWidgetGetState().then((state) => {
+      setQuotaWidgetOpen(state.open)
+      setQuotaWidgetShortcut(state.shortcut)
+    }).catch(() => {})
+    return subscribeQuotaWidgetState((state) => setQuotaWidgetOpen(state.open))
+  }, [widgetSupported])
+  // 主进程导航广播（小窗「查看完整用量」→ app:navigate 'usage'）：合法 UiView 才导航
+  useEffect(() => subscribeAppNavigate((target) => {
+    if ((UI_VIEWS as readonly string[]).includes(target)) ui.navigate(target as UiView)
+  }), [])
   const [contextTick, setContextTick] = useState(0)
   const [workspaceDir, setWorkspaceDir] = useState(() => localStorage.getItem('agentdeck:workspace-dir') ?? '')
   const [recentWorkspaces, setRecentWorkspaces] = useState<string[]>(() => {
@@ -282,6 +305,7 @@ export function App() {
       ...[['Issue', navIssues], ['看板', () => nav('board')], ['工作区', () => ui.openWorkspaces()], ['Agent 管理', () => nav('agents')], ['自动化', () => nav('automation')], ['扩展', () => nav('skills')], ['用量', () => nav('usage')], ['设置', () => openSettings('general')], ['设置 · 运行时', () => openSettings('runtime')]].map(([label, run]) => ({ id: String(label), group: '跳转', label: String(label), run: run as () => void })),
       { id: 'new', group: '操作', label: '新建任务', hint: 'Ctrl+N', run: goWorkspace },
       { id: 'theme', group: '操作', label: '切换深浅主题', run: () => void update({ theme: (settings?.theme ?? 'light') === 'dark' ? 'light' : 'dark' }) },
+      ...(widgetSupported ? [{ id: 'quota-widget', group: '操作', label: quotaWidgetOpen ? '隐藏订阅配额小窗' : '打开订阅配额小窗', hint: quotaWidgetShortcut, run: () => void quotaWidgetToggle() }] : []),
       ...publicTasksOf(navigationEntries).map((task) => {
         const parked = isParkedQueued(task)
         const issue = issueLookup.byTask.get(task.id) ?? (task.issueId ? issueLookup.byId.get(task.issueId) : undefined)
@@ -307,7 +331,7 @@ export function App() {
         }
       })
     ]
-  }, [issueLookup, navigationEntries, paletteOpen, settings?.theme])
+  }, [issueLookup, navigationEntries, paletteOpen, settings?.theme, widgetSupported, quotaWidgetOpen, quotaWidgetShortcut])
 
   const publicList = useMemo(() => publicTasksOf(navigationEntries), [navigationEntries])
   const currentPublicList = publicList.filter((item) => {
@@ -396,6 +420,19 @@ export function App() {
           <button className={view === 'settings' ? 'active' : ''} aria-current={view === 'settings' ? 'page' : undefined} onClick={() => openSettings()} title="设置" aria-label="设置"><Settings size={17} aria-hidden="true" /><span className="nav-label">设置</span></button>
         </nav>
         <div className="rail-bottom">
+          {widgetSupported && (
+            <button
+              type="button"
+              className={`rail-widget-btn${quotaWidgetOpen ? ' is-active' : ''}`}
+              onClick={() => void quotaWidgetToggle()}
+              title={quotaWidgetOpen ? '隐藏订阅配额小窗' : '打开订阅配额小窗'}
+              aria-label="订阅配额小窗"
+              aria-pressed={quotaWidgetOpen}
+            >
+              <PictureInPicture2 size={16} aria-hidden="true" />
+              {usageDangerCount > 0 && <span className="rail-widget-dot" aria-hidden="true" />}
+            </button>
+          )}
           <button
             type="button"
             className="rail-theme-btn"

@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Activity, AlertTriangle, CheckCircle2, CircleAlert, Coins, Gauge, RefreshCw, Server, Timer, Users, Wallet } from 'lucide-react'
-import { bridge, fmtDuration, fmtTime, fmtTokens } from '../api'
+import { Activity, AlertTriangle, CheckCircle2, CircleAlert, Coins, Gauge, PictureInPicture2, RefreshCw, Server, Timer, Users, Wallet } from 'lucide-react'
+import { bridge, fmtDuration, fmtTime, fmtTokens, quotaWidgetGetState, quotaWidgetSupported, quotaWidgetToggle, subscribeQuotaWidgetState } from '../api'
+import type { QuotaWidgetState } from '../../../shared/subscriptions'
 import { PageHeader } from '../ui/PageHeader'
 import { EmptyState } from '../ui/EmptyState'
 import { SubscriptionDangerBanner, SubscriptionModals, SubscriptionPanel, useSubscriptionMonitor } from './usage/SubscriptionPanel'
@@ -363,6 +364,15 @@ export function UsageView() {
   }, [refresh])
 
   const subscriptionMonitor = useSubscriptionMonitor()
+  // 订阅配额小窗入口：主进程支持时注入「快捷小窗」按钮（注入点在 SubscriptionPanel 的
+  // us-sub-actions，绝不改 .us-controls > button 顺序——smoke-ui-reliability 依赖它）
+  const widgetSupported = quotaWidgetSupported()
+  const [widgetOpen, setWidgetOpen] = useState(false)
+  useEffect(() => {
+    if (!widgetSupported) return
+    void quotaWidgetGetState().then((state) => setWidgetOpen(state.open)).catch(() => {})
+    return subscribeQuotaWidgetState((state) => setWidgetOpen(state.open))
+  }, [widgetSupported])
   // 图表桶用快照自己的范围与 until（不是当前选中范围、也不是渲染时刻）：
   // 它必须在早退分支之前求值——React 要求每次渲染的 hooks 数量一致
   const trendSummary = snapshot?.summary ?? null
@@ -420,7 +430,19 @@ export function UsageView() {
     />
     <div className="psh-body">
       <SubscriptionDangerBanner state={subscriptionMonitor} />
-      <SubscriptionPanel state={subscriptionMonitor} />
+      <SubscriptionPanel state={subscriptionMonitor} extraActions={widgetSupported ? (
+        <button
+          type="button"
+          className={`btn btn-sm us-widget-btn${widgetOpen ? ' is-active' : ''}`}
+          onClick={() => void quotaWidgetToggle()}
+          title={widgetOpen ? '隐藏订阅配额小窗' : '打开订阅配额悬浮小窗'}
+          aria-label="订阅配额小窗"
+          aria-pressed={widgetOpen}
+        >
+          <PictureInPicture2 size={13} aria-hidden="true" /> 快捷小窗
+          {widgetOpen && <span className="us-widget-btn-dot" aria-hidden="true" />}
+        </button>
+      ) : undefined} />
       {error && <div className="data-state-banner data-state-stale" role="status" data-usage-stale>
         <CircleAlert size={14} />
         <span>读取「{RANGE_LABEL[range]}」失败：{error}。以下仍是「{RANGE_LABEL[scope]}」的成功快照（{fmtTime(summary.generatedAt)}）。</span>

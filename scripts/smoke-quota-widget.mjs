@@ -3,8 +3,9 @@
 // buildWidgetUrl（无参/已有 query/含 hash）、QuotaWidgetController（持久化恢复、open/close/toggle/
 // setPinned 状态与广播、非 disposing 关闭只隐藏不销毁、move/resize 防抖与 hide 立即落盘、
 // openUsageView 回调、快捷键注册成功与占用降级、dispose 幂等注销+销毁）、
-// createElectronQuotaWidget（dev URL 与生产 loadFile 装载、ready-to-show 延迟 show、open→close 竞态丢弃、
-// quota-widget:state 广播）、registerSubscriptionsIpc 挂载的 quota-widget:* 全部 6 个 handler
+// createElectronQuotaWidget（dev URL 与生产 loadFile 装载、ready-to-show 状态收敛（就绪前 show/focus/置顶
+// 空操作、hide/背景色即时执行、就绪按实时 isOpen+pinned 一次收敛、open→close→open 不重放过期指令）、
+// close 事件 preventDefault 透传与 dispose 放行、quota-widget:state 广播）、registerSubscriptionsIpc 挂载的 quota-widget:* 全部 6 个 handler
 // 与 set-pinned 非布尔参数拒绝。
 import fs from 'node:fs'
 import os from 'node:os'
@@ -77,8 +78,8 @@ const electronShim = {
           }
           on(event, handler) { this.listeners.set(event, handler) }
           once(event, handler) { this.onceListeners.set(event, handler) }
-          emit(event) { const h = this.listeners.get(event); if (h) h() }
-          emitOnce(event) { const h = this.onceListeners.get(event); if (h) h() }
+          emit(event, ...args) { const h = this.listeners.get(event); if (h) h(...args) }
+          emitOnce(event, ...args) { const h = this.onceListeners.get(event); if (h) h(...args) }
           loadFile(file, options) { this.loadedFile = { file, query: options?.query }; return Promise.resolve() }
           loadURL(url) { this.loadedUrl = url; return Promise.resolve() }
           getBounds() { return { x: this.opts.x, y: this.opts.y, width: this.opts.width, height: this.opts.height } }
@@ -179,7 +180,7 @@ function makeFakeWindow(init) {
     setAlwaysOnTop(on, level) { win.alwaysOnTop.push({ on, level }) },
     setBackgroundColor(color) { win.backgroundColors.push(color) },
     on(event, handler) { handlers.set(event, handler) },
-    emit(event) { handlers.get(event)?.() }
+    emit(event, ev) { handlers.get(event)?.(ev) }
   }
   return win
 }
@@ -340,7 +341,9 @@ try {
     ok(h.timers.pending.every((t) => t.cleared), 'hide 取消防抖定时器')
     ok(h.persistedJson().bounds.x === 700, 'hide 时 bounds 立即落盘')
 
-    win.emit('close')
+    const prevented = []
+    win.emit('close', { preventDefault: () => prevented.push(1) })
+    ok(prevented.length === 1, '非 disposing 触发 close → 转发调用 event.preventDefault()（Windows Alt+F4 不销毁）')
     ok(win.destroyed === false && win.shown === false, 'close 事件拦截：只隐藏不销毁')
     ok(h.controller.getState().open === false && h.broadcasts.at(-1)?.open === false, 'close 拦截广播 open:false')
 
@@ -351,6 +354,10 @@ try {
 
     h.controller.openUsageView()
     ok(h.usageCalls.length === 1, 'openUsageView 转发注入回调')
+
+    h.controller.dispose()
+    win.emit('close', { preventDefault: () => prevented.push(1) })
+    ok(prevented.length === 1, 'dispose() 后 close 事件放行：不再调用 preventDefault（窗口可正常关闭）')
 
     const noResolve = makeHarness()
     noResolve.controller.open()
@@ -434,12 +441,16 @@ try {
       && win.opts.minWidth === 310 && win.opts.maxHeight === 840
       && win.opts.webPreferences.contextIsolation === true && win.opts.webPreferences.nodeIntegration === false, '窗口配置：无边框/不进任务栏/尺寸钳制/安全 webPreferences')
     ok(win.loadedUrl === 'http://127.0.0.1:5173/?window=quota-widget', `dev URL 装载带窗口参数 (${win.loadedUrl})`)
-    ok(win.calls.length === 0, 'ready-to-show 前 show/focus 全部排队（不白屏闪烁）')
+    ok(win.calls.length === 0, 'ready-to-show 前 show/focus 全部空操作（不白屏闪烁）')
     ok(h.sends().some((send) => send.channel === 'quota-widget:state' && send.payload.open === true), 'open 即广播 quota-widget:state')
 
     win.emitOnce('ready-to-show')
-    ok(win.calls.includes('show') && win.calls.includes('focus'), 'ready-to-show 放行挂起的 show+focus')
+    ok(win.calls.includes('show') && win.calls.includes('focus'), 'ready-to-show 按实时状态收敛 show+focus')
     ok(win.calls.some((call) => Array.isArray(call) && call[0] === 'alwaysOnTop' && call[1] === true && call[2] === 'floating'), 'ready-to-show 同步置顶 floating')
+
+    const factoryPrevented = []
+    win.emit('close', { preventDefault: () => factoryPrevented.push(1) })
+    ok(factoryPrevented.length === 1, '工厂 on 封装透传 Electron 事件对象（preventDefault 到达 close 拦截）')
 
     h.controller.setPinned(false)
     ok(win.calls.some((call) => Array.isArray(call) && call[0] === 'alwaysOnTop' && call[1] === false), 'setPinned 实时更新置顶')
@@ -456,13 +467,29 @@ try {
     const raceWin = race.windows()[0]
     ok(raceWin.loadedFile?.query?.window === 'quota-widget', `生产 loadFile 带 window query (${raceWin.loadedFile?.file})`)
     race.controller.close()
+    ok(raceWin.calls.includes('hide'), 'close 立即执行 hide（不排队）')
     raceWin.emitOnce('ready-to-show')
-    ok(!raceWin.calls.includes('show'), 'open→close 竞态：ready-to-show 时丢弃挂起 show（保持隐藏）')
+    ok(!raceWin.calls.includes('show'), 'open→close 竞态：ready-to-show 时按实时 isOpen 保持隐藏')
     race.controller.open()
-    raceWin.emitOnce('ready-to-show')
-    ok(raceWin.calls.includes('show'), '再次 open 重新排队并在就绪后显示')
+    ok(raceWin.calls.includes('show'), '就绪后 open 直接显示（不再依赖 ready-to-show）')
     race.controller.dispose()
     fs.rmSync(race.dir, { recursive: true, force: true })
+
+    // ready-to-show 状态收敛：就绪前 open→close→open→setPinned(false) 全部空操作，
+    // 就绪那一刻只按实时状态执行一次 show/focus，用最新 pinned，绝不重放过期 hide
+    const conv = makeFactoryHarness({ target: { url: 'http://127.0.0.1:5173/' } })
+    conv.controller.open()
+    conv.controller.close()
+    conv.controller.open()
+    conv.controller.setPinned(false)
+    const convWin = conv.windows()[0]
+    ok(convWin.calls.every((call) => call === 'hide'), '就绪前 show/focus/置顶一律空操作（无过期指令队列）')
+    convWin.emitOnce('ready-to-show')
+    ok(convWin.calls.filter((call) => call === 'show').length === 1 && convWin.calls.filter((call) => call === 'focus').length === 1, '就绪只执行一次 show+focus')
+    ok(convWin.calls.filter((call) => call === 'hide').length === 1, '过期 hide 不重放（仅 close 当时立即执行的一次）')
+    ok(convWin.calls.some((call) => Array.isArray(call) && call[0] === 'alwaysOnTop' && call[1] === false && call[2] === 'floating'), '就绪用最新 pinned=false 同步置顶 floating')
+    conv.controller.dispose()
+    fs.rmSync(conv.dir, { recursive: true, force: true })
 
     const conflicted = makeFactoryHarness({ target: { url: 'http://127.0.0.1:5173/' }, conflict: true })
     ok(conflicted.controller.getState().shortcutRegistered === false, '工厂：快捷键占用降级')

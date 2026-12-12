@@ -156,3 +156,18 @@ api.agyAccount = {
 }
 api.automations.list = async () => [{ id: 'daily', name: '每日提交摘要', prompt: '整理最近提交中的重要变更与待处理事项。', workdir: 'C:\\Projects\\AgentDeck', scheduleMinutes: 1440, enabled: false, output: 'issue', createdAt: now, updatedAt: now }]
 api.skills.list = async () => ({ root: 'C:\\Workspace\\Shared', skills: [] })
+// 订阅配额小窗：视觉预览静态桩——按钮开关只翻转本地状态并广播，不建真实窗口；
+// openUsageView / onNavigate 均为空操作（截图不跳窗）
+let quotaWidgetState = { open: false, pinned: true, shortcut: 'Alt+Shift+Q', shortcutRegistered: true }
+const quotaWidgetListeners = new Set<(state: typeof quotaWidgetState) => void>()
+const emitQuotaWidgetState = () => { for (const listener of quotaWidgetListeners) listener(quotaWidgetState) }
+api.quotaWidget = {
+  getState: async () => quotaWidgetState,
+  open: async () => { quotaWidgetState = { ...quotaWidgetState, open: true }; emitQuotaWidgetState(); return quotaWidgetState },
+  close: async () => { quotaWidgetState = { ...quotaWidgetState, open: false }; emitQuotaWidgetState(); return quotaWidgetState },
+  toggle: async () => (quotaWidgetState.open ? api.quotaWidget!.close() : api.quotaWidget!.open()),
+  setPinned: async (pinned) => { quotaWidgetState = { ...quotaWidgetState, pinned }; emitQuotaWidgetState(); return quotaWidgetState },
+  openUsageView: async () => undefined,
+  onState: (cb) => { quotaWidgetListeners.add(cb); return () => { quotaWidgetListeners.delete(cb) } }
+}
+api.onNavigate = () => () => {}

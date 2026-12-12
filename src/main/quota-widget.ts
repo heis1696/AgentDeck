@@ -81,7 +81,7 @@ export interface QuotaWidgetWindow {
   getBounds(): QuotaWidgetBounds
   setAlwaysOnTop(on: boolean, level?: string): void
   setBackgroundColor?(color: string): void
-  on(event: string, handler: () => void): void
+  on(event: string, handler: (event?: { preventDefault?: () => void }) => void): void
 }
 
 /** 首次 open 建窗参数：几何/置顶/背景色全部由 controller 决定（主题经 applyTheme 流入） */
@@ -184,7 +184,7 @@ export class QuotaWidgetController {
         backgroundColor: widgetThemeColor(this.theme)
       })
       this.wireWindow(this.window)
-      // show/focus 经端口发出：Electron 工厂在 ready-to-show 前排队（避免白屏闪烁），假窗直通
+      // show/focus 经端口发出：Electron 工厂在 ready-to-show 前空操作（就绪时按 isOpen 收敛，避免白屏闪烁），假窗直通
     } else {
       if (this.window.isMinimized()) this.window.restore()
     }
@@ -259,9 +259,11 @@ export class QuotaWidgetController {
   }
 
   private wireWindow(window: QuotaWidgetWindow): void {
-    // 关闭只藏不销毁：bounds 落盘 + 状态广播，托盘/快捷键下次秒开
-    window.on('close', () => {
+    // 关闭只藏不销毁：拦截关闭事件（转发 preventDefault，否则 Windows Alt+F4 仍会销毁窗口）
+    // + bounds 落盘 + 状态广播，托盘/快捷键下次秒开；dispose 后放行让窗口正常关闭
+    window.on('close', (event) => {
       if (this.disposing) return
+      event?.preventDefault?.()
       window.hide()
       if (this.visible) {
         this.visible = false
@@ -376,31 +378,30 @@ export function createElectronQuotaWidget(opts: ElectronQuotaWidgetOptions): Quo
       } else {
         void win.loadFile(target.htmlPath, { query: { window: 'quota-widget' } }).catch(() => {})
       }
-      // ready-to-show 前的 show/focus/背景色全部排队；就绪时若用户已改主意（open→close）则整队丢弃
+      // ready-to-show 状态收敛：就绪前 show/focus/置顶一律空操作（不排队——open→close→open
+      // 绝不重放过期 hide），hide/背景色就绪前即安全可执行；就绪那一刻按实时 controller
+      // 状态（pinned + isOpen）一次性收敛出正确的可见性
       let ready = false
-      const queue: Array<() => void> = []
-      const run = (fn: () => void) => {
-        if (ready) fn()
-        else queue.push(fn)
-      }
       win.once('ready-to-show', () => {
         ready = true
-        const pending = queue.splice(0)
-        if (pending.length && !controller.isOpen()) return
-        for (const fn of pending) fn()
+        try { win.setAlwaysOnTop(controller.getState().pinned, 'floating') } catch { /* ignore */ }
+        if (controller.isOpen()) {
+          try { win.show() } catch { /* ignore */ }
+          try { win.focus() } catch { /* ignore */ }
+        }
       })
       return {
-        show: () => run(() => { try { win.show() } catch { /* ignore */ } }),
-        focus: () => run(() => { try { win.focus() } catch { /* ignore */ } }),
-        hide: () => run(() => { try { win.hide() } catch { /* ignore */ } }),
+        show: () => { if (ready) { try { win.show() } catch { /* ignore */ } } },
+        focus: () => { if (ready) { try { win.focus() } catch { /* ignore */ } } },
+        hide: () => { try { win.hide() } catch { /* ignore */ } },
         restore: () => { try { win.restore() } catch { /* ignore */ } },
         isMinimized: () => { try { return win.isMinimized() } catch { return false } },
         isDestroyed: () => { try { return win.isDestroyed() } catch { return true } },
         destroy: () => { try { win.destroy() } catch { /* ignore */ } },
         getBounds: () => win.getBounds(),
-        setAlwaysOnTop: (on, level) => run(() => { try { win.setAlwaysOnTop(on, (level ?? 'floating') as Parameters<typeof win.setAlwaysOnTop>[1]) } catch { /* ignore */ } }),
-        setBackgroundColor: (color) => run(() => { try { win.setBackgroundColor(color) } catch { /* ignore */ } }),
-        on: (event, handler) => win.on(event as 'close', () => handler())
+        setAlwaysOnTop: (on, level) => { if (ready) { try { win.setAlwaysOnTop(on, (level ?? 'floating') as Parameters<typeof win.setAlwaysOnTop>[1]) } catch { /* ignore */ } } },
+        setBackgroundColor: (color) => { try { win.setBackgroundColor(color) } catch { /* ignore */ } },
+        on: (event, handler) => win.on(event as 'close', (ev?: Electron.Event) => handler(ev))
       }
     }
   })
