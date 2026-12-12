@@ -3,7 +3,7 @@ import type { SkillDetail, SkillMeta, SkillTarget, SyncState } from './skills'
 import type { AgentDraft, DraftResult, ExportResult, ImproveResult, ImportResult, EvaluateResult } from './forge'
 import type { TriageAssessInput, TriageAssessResult } from './triage'
 import type { Meeting, MeetingCreateInput, MeetingTurnDetail, MeetingTurnReadQuery, MeetingTurnPage, MeetingMemberExecutions } from './meeting'
-import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, OAuthStatusResult, PresetProbeResult, SubscriptionAccountView, SubscriptionProvider } from './subscriptions'
+import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, OAuthStatusResult, PresetProbeResult, QuotaWidgetState, SubscriptionAccountView, SubscriptionProvider } from './subscriptions'
 import type { WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput } from './workspace-memory'
 import type { RuleScope, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult } from './workspace-rules'
 import type { AgentRevisionRecord, WorkerReviewRecord, WorkerReviewSummary } from './team-evolution'
@@ -732,6 +732,20 @@ export interface AgentDeckApi {
     rollback: (channel: UpdateChannel) => Promise<IpcResult>  // 指针回退上一保留版本
     onState: (cb: (snapshot: UpdateStateSnapshot) => void) => () => void
   }
+  /** 独立桌面悬浮订阅配额小窗（无边框紧凑窗 + 全局快捷键）。
+   *  Optional for compatibility with an older preload during renderer hot updates. */
+  quotaWidget?: {
+    getState: () => Promise<QuotaWidgetState>
+    open: () => Promise<QuotaWidgetState>
+    close: () => Promise<QuotaWidgetState>
+    toggle: () => Promise<QuotaWidgetState>
+    setPinned: (pinned: boolean) => Promise<QuotaWidgetState>
+    openUsageView: () => Promise<void>
+    onState: (cb: (state: QuotaWidgetState) => void) => () => void
+  }
+  /** 主进程导航广播（'app:navigate'，如小窗「查看完整用量」跳主窗口用量页）。
+   *  Optional for compatibility with an older preload during renderer hot updates. */
+  onNavigate?: (cb: (view: string) => void) => () => void
 }
 
 export type UpdateChannel = 'renderer' | 'payload' | 'shell'

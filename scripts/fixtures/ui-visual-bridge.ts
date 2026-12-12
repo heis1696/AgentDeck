@@ -34,7 +34,7 @@ api.tasks.events = async (id) => [
   { seq: 3, ts: now - 100_000, kind: 'tool', text: '读取页面组件', data: { phase: 'result', ok: true, durationMs: 120 } },
   { seq: 4, ts: now - 90_000, kind: 'final', text: '### 页面检查\n\n已核对共享页头、工作区入口和状态反馈。\n\n| 页面 | 标题 | 状态 |\n| --- | --- | --- |\n| Issue | 共享页头 | 通过 |\n| 看板 | 共享页头 | 通过 |\n\n下一步检查窄窗口下的长标题和操作菜单。' }
 ]
-const aggregate = { runs: 32, completed: 29, failed: 2, cancelled: 1, inputTokens: 186000, outputTokens: 64000, totalTokens: 250000, costUsd: 3.82, durationMs: 1524000 }
+const aggregate = { runs: 32, completed: 29, failed: 2, cancelled: 1, inputTokens: 186000, outputTokens: 64000, totalTokens: 250000, costUsd: 3.82, durationMs: 1524000, tasksWithTokens: 32, tasksWithCost: 30 }
 api.analytics.summary = async () => ({
   until: now, generatedAt: now, totals: aggregate,
   byDay: Array.from({ length: 7 }, (_, i) => ({ ...aggregate, date: new Date(now - (6 - i) * 86400000).toLocaleDateString('en-CA'), runs: 3 + i, inputTokens: 9000 + i * 4200, outputTokens: 2400 + i * 1300, totalTokens: 11400 + i * 5500, failed: i === 3 ? 1 : 0 })),
@@ -82,9 +82,47 @@ const mockSubAccounts = [
       plan: 'Plus',
       windows: [
         { id: 'codex-5h', label: '5 小时限额', usedPercent: 18, remainingPercent: 82, resetAt: now + 14_400_000, resetLabel: '4h 后重置' },
-        { id: 'codex-weekly', label: '周限额', usedPercent: 81, remainingPercent: 19, resetAt: now + 216_000_000, resetLabel: '2d 12h 后重置' }
+        { id: 'codex-weekly', label: '周限额', usedPercent: 78, remainingPercent: 22, resetAt: now + 216_000_000, resetLabel: '2d 12h 后重置' }
       ],
       credits: { label: 'Credit 余额', remaining: '$12.50' }
+    }
+  },
+  {
+    id: 'sub_agy_demo',
+    provider: 'antigravity' as const,
+    source: 'oauth' as const,
+    label: 'Antigravity (demo@antigravity.dev)',
+    email: 'demo@antigravity.dev',
+    plan: 'Gemini 3 Pro',
+    status: 'ok' as const,
+    lastCheckedAt: now - 45_000,
+    canRefreshToken: true,
+    quota: {
+      checkedAt: now - 45_000,
+      plan: 'Gemini 3 Pro',
+      windows: [
+        { id: 'agy-daily', label: '每日限额', usedPercent: 47, remainingPercent: 53, resetAt: now + 5_400_000, resetLabel: '1h 30m 后重置' }
+      ],
+      credits: { label: '模型额度', remaining: '充足', detail: 'Gemini 3 Pro / Flash 每日刷新' }
+    }
+  },
+  {
+    id: 'sub_glm_demo',
+    provider: 'glm' as const,
+    source: 'manual' as const,
+    label: 'GLM · 智谱 BigModel (工作账号)',
+    email: 'ops@team.example.com',
+    plan: 'GLM Coding Plan',
+    status: 'ok' as const,
+    lastCheckedAt: now - 20_000,
+    canRefreshToken: false,
+    quota: {
+      checkedAt: now - 20_000,
+      plan: 'GLM Coding Plan',
+      windows: [
+        { id: 'glm-5h', label: '5 小时限额', usedPercent: 76, remainingPercent: 24, used: 76, limit: 100, resetAt: now + 3_600_000, resetLabel: '1 小时后重置' },
+        { id: 'glm-weekly', label: '周限额', usedPercent: 39, remainingPercent: 61, resetAt: now + 302_400_000, resetLabel: '3d 12h 后重置' }
+      ]
     }
   }
 ]
@@ -93,7 +131,10 @@ mock.store.presets = [
 ]
 api.subscriptions = {
   list: async () => mockSubAccounts,
-  scanLocal: async () => ({ accounts: mockSubAccounts, discoveredCount: 2 }),
+  getThreshold: async () => 80,
+  setThreshold: async (value) => value,
+  onUpdated: () => () => {},
+  scanLocal: async () => ({ accounts: mockSubAccounts, discoveredCount: mockSubAccounts.length }),
   refreshQuota: async () => mockSubAccounts,
   startOAuth: async (provider) => ({ ok: true, sessionId: `vis_${provider}`, provider, authUrl: 'https://example.invalid/oauth', mode: 'manual-code' }),
   oauthStatus: async () => ({ status: 'pending' }),
@@ -104,9 +145,10 @@ api.subscriptions = {
   remove: async () => ({ ok: true }),
   probePreset: async (presetId) => ({ presetId, ok: true, latencyMs: 118, modelCount: 42, balance: '剩余 $24.80（已用 $5.20）', checkedAt: now })
 }
-// agy 账号切换：视觉回归不演示真实登录流，全部给「未安装 / 已取消」的静态桩
+// agy 账号切换：视觉回归不演示真实登录流；状态给「已登录 demo 账号」以渲染在线圆点与「使用中」徽标，
+// 切换动作一律静态桩（cancelled），绝不触碰本机登录态
 api.agyAccount = {
-  status: async () => ({ installed: false, email: null }),
+  status: async () => ({ installed: true, email: 'demo@antigravity.dev' }),
   onStatus: () => () => {},
   switchStart: async (targetEmail) => ({ sessionId: '', state: 'cancelled', targetEmail: targetEmail ?? null, authUrl: null, email: null, error: null }),
   switchSubmit: async () => ({ sessionId: '', state: 'cancelled', targetEmail: null, authUrl: null, email: null, error: null }),
@@ -114,3 +156,18 @@ api.agyAccount = {
 }
 api.automations.list = async () => [{ id: 'daily', name: '每日提交摘要', prompt: '整理最近提交中的重要变更与待处理事项。', workdir: 'C:\\Projects\\AgentDeck', scheduleMinutes: 1440, enabled: false, output: 'issue', createdAt: now, updatedAt: now }]
 api.skills.list = async () => ({ root: 'C:\\Workspace\\Shared', skills: [] })
+// 订阅配额小窗：视觉预览静态桩——按钮开关只翻转本地状态并广播，不建真实窗口；
+// openUsageView / onNavigate 均为空操作（截图不跳窗）
+let quotaWidgetState = { open: false, pinned: true, shortcut: 'Alt+Shift+Q', shortcutRegistered: true }
+const quotaWidgetListeners = new Set<(state: typeof quotaWidgetState) => void>()
+const emitQuotaWidgetState = () => { for (const listener of quotaWidgetListeners) listener(quotaWidgetState) }
+api.quotaWidget = {
+  getState: async () => quotaWidgetState,
+  open: async () => { quotaWidgetState = { ...quotaWidgetState, open: true }; emitQuotaWidgetState(); return quotaWidgetState },
+  close: async () => { quotaWidgetState = { ...quotaWidgetState, open: false }; emitQuotaWidgetState(); return quotaWidgetState },
+  toggle: async () => (quotaWidgetState.open ? api.quotaWidget!.close() : api.quotaWidget!.open()),
+  setPinned: async (pinned) => { quotaWidgetState = { ...quotaWidgetState, pinned }; emitQuotaWidgetState(); return quotaWidgetState },
+  openUsageView: async () => undefined,
+  onState: (cb) => { quotaWidgetListeners.add(cb); return () => { quotaWidgetListeners.delete(cb) } }
+}
+api.onNavigate = () => () => {}

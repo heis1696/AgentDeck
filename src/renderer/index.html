@@ -23,6 +23,7 @@
         <span class="splash-sub">本地任务看板</span>
       </div>
     </div>
+    <script>if (location.search.indexOf('window=quota-widget') !== -1) { var s = document.getElementById('splash'); if (s) s.remove(); document.documentElement.classList.add('is-quota-widget'); }</script>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

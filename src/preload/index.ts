@@ -26,7 +26,7 @@ import type {
   SkillsShEntry
 } from '../shared/extensions'
 import type { AgentDeckApi, AgentInfo, AgentModelCatalog, AgentRevisionRecord, FileDiffResult, GoalCheckpointInput, GoalCreateInput, IpcResult, IssueForkInput, IssueForkResult, IssueTransferInput, IssueTransferPreview, IssueTransferResult, MeetingCreateInput, PermissionRequest, PresetInfo, RuleScope, SidecarSnapshot, TaskCreateInput, UpdateChannel, UpdateStateSnapshot, WorkerReviewRecord, WorkerReviewSummary, WorktreePruneOptions, WorkspaceEntriesResult, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult } from '../shared/contracts'
-import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, OAuthStatusResult, PresetProbeResult, SubscriptionAccountView, SubscriptionProvider } from '../shared/subscriptions'
+import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, OAuthStatusResult, PresetProbeResult, QuotaWidgetState, SubscriptionAccountView, SubscriptionProvider } from '../shared/subscriptions'
 
 // 就绪屏障（启动契约，与主进程 initMain 的 app:ready 对应）：窗口先出、壳先画，
 // 数据面（sidecar 握手、store 水合、启动对账、IPC 注册）完成前，所有 invoke 在此
@@ -396,6 +396,24 @@ const api: AgentDeckApi = {
     browse: (id: string): Promise<{ assets: DiscoveredAsset[] }> => invoke('sources:browse', id),
     listSkills: (): Promise<{ groups: SkillDiscoveryGroup[] }> => invoke('sources:list-skills'),
     importSkill: (id: string, relPath: string): Promise<{ name: string }> => invoke('sources:import-skill', id, relPath)
+  },
+  quotaWidget: {
+    getState: (): Promise<QuotaWidgetState> => invoke('quota-widget:state'),
+    open: (): Promise<QuotaWidgetState> => invoke('quota-widget:open'),
+    close: (): Promise<QuotaWidgetState> => invoke('quota-widget:close'),
+    toggle: (): Promise<QuotaWidgetState> => invoke('quota-widget:toggle'),
+    setPinned: (pinned: boolean): Promise<QuotaWidgetState> => invoke('quota-widget:set-pinned', pinned),
+    openUsageView: (): Promise<void> => invoke('quota-widget:open-usage'),
+    onState: (cb: (state: QuotaWidgetState) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, state: QuotaWidgetState) => cb(state)
+      ipcRenderer.on('quota-widget:state', handler)
+      return () => ipcRenderer.removeListener('quota-widget:state', handler)
+    }
+  },
+  onNavigate: (cb: (view: string) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, view: string) => cb(view)
+    ipcRenderer.on('app:navigate', handler)
+    return () => ipcRenderer.removeListener('app:navigate', handler)
   }
 }
 
