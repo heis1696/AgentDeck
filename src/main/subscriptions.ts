@@ -2,7 +2,7 @@
 // 职责：
 // 1. 本地 CLI / CLIProxyAPI 凭证只读发现（~/.claude/.credentials.json, ~/.codex/auth.json, ~/.cli-proxy-api/*.json）；
 // 2. OAuth PKCE 登录（Claude 授权码流 / Codex localhost:1455 回调 + 手动回退）与 token 刷新；
-// 3. 实时配额解析与拉取（Claude / Codex / Antigravity / Kimi）+ API 预设延迟/模型/余额探测；
+// 3. 实时配额解析与拉取（Claude / Codex / Antigravity / Kimi / GLM）+ DeepSeek 余额 + API 预设延迟/模型/余额探测；
 // 4. 所有 token 均按可选 safeStorage 加密落盘，对外投影严格脱敏（SubscriptionAccountView 不含凭证原文）。
 import crypto from 'node:crypto'
 import fs from 'node:fs'
@@ -59,15 +59,22 @@ const KIMI_USAGE_URLS = [
   'https://api.kimi.ai/coding/v1/usages'
 ]
 
+// DeepSeek 开放平台余额：GET /user/balance，Bearer API Key（无 OAuth）。
+// 响应 { is_available, balance_infos: [{ currency, total_balance, granted_balance, topped_up_balance }] }，
+// 金额均为字符串。契约见 https://api-docs.deepseek.com/api/get-user-balance
+const DEEPSEEK_BALANCE_URL = 'https://api.deepseek.com/user/balance'
+const DEEPSEEK_BALANCE_HOST = /^https?:\/\/api\.deepseek\.com(?:[:/]|$)/i
+
 const PROVIDER_DEFAULT_LABELS: Record<SubscriptionProvider, string> = {
   claude: 'Claude Code',
   codex: 'ChatGPT / Codex',
   antigravity: 'Antigravity',
   kimi: 'Kimi Code',
-  glm: 'GLM · 智谱 BigModel'
+  glm: 'GLM · 智谱 BigModel',
+  deepseek: 'DeepSeek API'
 }
 
-const VALID_PROVIDERS = new Set<SubscriptionProvider>(['claude', 'codex', 'antigravity', 'kimi', 'glm'])
+const VALID_PROVIDERS = new Set<SubscriptionProvider>(['claude', 'codex', 'antigravity', 'kimi', 'glm', 'deepseek'])
 
 interface StoredAccount {
   id: string
@@ -473,6 +480,47 @@ export function parseKimiQuota(raw: unknown, now = Date.now()): SubscriptionQuot
     }
   }
   return { checkedAt: now, windows }
+}
+
+const DEEPSEEK_CURRENCY_SYMBOLS: Record<string, string> = { CNY: '¥', USD: '$' }
+
+function formatDeepSeekAmount(value: number, currency?: string): string {
+  const symbol = currency ? DEEPSEEK_CURRENCY_SYMBOLS[currency] : undefined
+  const amount = value.toFixed(2)
+  return symbol ? `${symbol}${amount}` : `${amount}${currency ? ` ${currency}` : ''}`
+}
+
+/**
+ * DeepSeek 开放平台余额：GET https://api.deepseek.com/user/balance 的响应体。
+ * 契约（金额均为字符串）：
+ *   { is_available: boolean,
+ *     balance_infos: [{ currency: 'CNY' | 'USD', total_balance, granted_balance, topped_up_balance }] }
+ * 没有滚动窗口，余额投影到 credits（与 Codex Credit 余额同一展示位）。
+ */
+export function parseDeepSeekBalance(raw: unknown, now = Date.now()): SubscriptionQuota {
+  const data = isRecord(raw) ? raw : {}
+  const entries = Array.isArray(data.balance_infos) ? data.balance_infos.filter(isRecord) : []
+  const rows = entries.map((entry) => {
+    const currency = str(entry.currency)?.toUpperCase()
+    const fmt = (value: unknown): string | undefined => {
+      const parsed = num(value)
+      return parsed === undefined ? undefined : formatDeepSeekAmount(parsed, currency)
+    }
+    const total = fmt(entry.total_balance)
+    const toppedUp = fmt(entry.topped_up_balance)
+    const granted = fmt(entry.granted_balance)
+    return {
+      total,
+      breakdown: [toppedUp ? `充值 ${toppedUp}` : undefined, granted ? `赠金 ${granted}` : undefined].filter((value): value is string => !!value)
+    }
+  })
+  const remaining = rows.map((row) => row.total).filter((value): value is string => !!value).join(' · ')
+  const detail = rows.flatMap((row) => row.breakdown)
+  if (data.is_available === false) detail.unshift('余额不足，API 调用将被拒绝')
+  const credits: SubscriptionQuota['credits'] | undefined = remaining || detail.length
+    ? { label: '账户余额', ...(remaining ? { remaining } : {}), ...(detail.length ? { detail: detail.join(' · ') } : {}) }
+    : undefined
+  return { checkedAt: now, plan: '按量付费', windows: [], ...(credits ? { credits } : {}) }
 }
 
 // ============================================================
@@ -1357,6 +1405,18 @@ export class SubscriptionManager {
       return quota
     }
 
+    if (account.provider === 'deepseek') {
+      const res = await this.fetchFn(DEEPSEEK_BALANCE_URL, {
+        headers: { Authorization: `Bearer ${account.accessToken}`, Accept: 'application/json' },
+        signal: AbortSignal.timeout(15_000)
+      })
+      if (res.status === 401 || res.status === 403) throw new Error('DeepSeek API Key 无效或已失效')
+      if (!res.ok) throw new Error(`DeepSeek 余额查询失败 (HTTP ${res.status})`)
+      const raw: unknown = await res.json().catch(() => null)
+      if (!isRecord(raw) || !Array.isArray(raw.balance_infos)) throw new Error('DeepSeek 余额响应无效')
+      return parseDeepSeekBalance(raw, now)
+    }
+
     // Kimi Code
     const headers = { Authorization: `Bearer ${account.accessToken}`, Accept: 'application/json' }
     let lastError = 'Kimi 配额接口无响应'
@@ -1373,7 +1433,7 @@ export class SubscriptionManager {
     throw new Error(lastError)
   }
 
-  // ---- API 预设探测（复用 AgentDeck 预设列表，测延迟/模型数/OpenRouter 余额） ----
+  // ---- API 预设探测（复用 AgentDeck 预设列表，测延迟/模型数/OpenRouter 与 DeepSeek 余额） ----
 
   async probePreset(preset: ApiPreset): Promise<PresetProbeResult> {
     const started = this.now()
@@ -1428,6 +1488,17 @@ export class SubscriptionManager {
           if (total !== undefined && usage !== undefined) {
             balance = `剩余 $${Math.max(0, total - usage).toFixed(2)}（已用 $${usage.toFixed(2)}）`
           }
+        }
+      } catch {}
+    } else if (DEEPSEEK_BALANCE_HOST.test(base)) {
+      try {
+        const balanceRes = await this.fetchFn(DEEPSEEK_BALANCE_URL, {
+          headers: { Authorization: `Bearer ${preset.apiKey}`, Accept: 'application/json' },
+          signal: AbortSignal.timeout(6_000)
+        })
+        if (balanceRes.ok) {
+          const quota = parseDeepSeekBalance(await balanceRes.json().catch(() => null), this.now())
+          if (quota.credits?.remaining) balance = `余额 ${quota.credits.remaining}${quota.credits.detail ? `（${quota.credits.detail}）` : ''}`
         }
       } catch {}
     }

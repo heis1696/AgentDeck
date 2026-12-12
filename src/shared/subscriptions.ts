@@ -1,4 +1,4 @@
-export type SubscriptionProvider = 'claude' | 'codex' | 'antigravity' | 'kimi' | 'glm'
+export type SubscriptionProvider = 'claude' | 'codex' | 'antigravity' | 'kimi' | 'glm' | 'deepseek'
 
 export type SubscriptionSource = 'oauth' | 'local-cli' | 'cliproxy' | 'manual'
 

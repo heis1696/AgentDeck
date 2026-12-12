@@ -5,7 +5,7 @@ import { assertKeys, parseId, record } from '../ipc-validation'
 import { SubscriptionManager } from '../subscriptions'
 import type { IpcContext } from './context'
 
-const PROVIDERS = new Set<SubscriptionProvider>(['claude', 'codex', 'antigravity', 'kimi', 'glm'])
+const PROVIDERS = new Set<SubscriptionProvider>(['claude', 'codex', 'antigravity', 'kimi', 'glm', 'deepseek'])
 const AUTO_REFRESH_INTERVAL_MS = 30 * 60_000
 const ENC_PREFIX = 'enc:'
 

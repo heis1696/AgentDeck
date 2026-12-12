@@ -711,7 +711,7 @@ usage、`session.error`、compaction/fork 状态是 durable 事件。若 server 
 
 - `subscriptions:threshold-get` 返回当前危险线；`subscriptions:threshold-set(number)` 保存 50–100 的整数，默认 80。
 - `subscriptions:updated` 广播 `{ accounts, threshold, alerts }`；账号视图和告警不包含凭证。每次成功刷新只推送新越线窗口，已提醒窗口和危险线持久化。配置账号后主进程每 30 分钟刷新。
-- `subscriptions:add-manual` 支持 `provider: 'glm'`、`region: 'cn' | 'intl'`，区域默认为 `cn`；`subscriptions:oauth-start` 支持 `antigravity`。
+- `subscriptions:add-manual` 支持 `provider: 'glm' | 'deepseek'`（API Key）；GLM 可带 `region: 'cn' | 'intl'`（默认 `cn`）。DeepSeek 走 `GET https://api.deepseek.com/user/balance` 只读余额（Bearer Key；响应 `is_available` + `balance_infos[{ currency, total_balance, granted_balance, topped_up_balance }]`，金额为字符串，CNY/USD），投影为账号卡「账户余额」（总额 + 充值/赠金明细，`is_available:false` 时标注余额不足）；无滚动窗口、不参与危险线告警。`subscriptions:oauth-start` 支持 `antigravity`；`subscriptions:probe-preset` 对 `api.deepseek.com` 预设额外回填余额。
 
 ### agy CLI 账号快捷切换（agy-account:*）
 

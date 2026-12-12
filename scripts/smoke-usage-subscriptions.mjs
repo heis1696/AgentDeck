@@ -42,6 +42,7 @@ const {
   parseAntigravityQuota,
   parseKimiQuota,
   parseGlmQuota,
+  parseDeepSeekBalance,
   discoverLocalCredentials
 } = await load('subscriptions')
 const { createZcodeBackend } = await load('zcode')
@@ -375,6 +376,89 @@ try {
       restored.dispose()
     } finally { fs.rmSync(home, { recursive: true, force: true }); fs.rmSync(dir, { recursive: true, force: true }) }
     console.log('  ✓ GLM regions, alert persistence and Google OAuth passed')
+  }
+
+  console.log('[6] DeepSeek 余额：解析、Bearer 查询、预设探测与错误脱敏...')
+  {
+    const now = 1_800_000_000_000
+    const cny = parseDeepSeekBalance({ is_available: true, balance_infos: [
+      { currency: 'CNY', total_balance: '110.00', granted_balance: '10.00', topped_up_balance: '100.00' }
+    ] }, now)
+    assert.equal(cny.plan, '按量付费')
+    assert.equal(cny.windows.length, 0)
+    assert.equal(cny.credits?.label, '账户余额')
+    assert.equal(cny.credits?.remaining, '¥110.00')
+    assert.equal(cny.credits?.detail, '充值 ¥100.00 · 赠金 ¥10.00')
+    const usd = parseDeepSeekBalance({ is_available: true, balance_infos: [
+      { currency: 'USD', total_balance: '5', granted_balance: '0', topped_up_balance: '5' }
+    ] }, now)
+    assert.equal(usd.credits?.remaining, '$5.00')
+    assert.equal(usd.credits?.detail, '充值 $5.00 · 赠金 $0.00')
+    const low = parseDeepSeekBalance({ is_available: false, balance_infos: [
+      { currency: 'CNY', total_balance: '0.00', granted_balance: '0.00', topped_up_balance: '0.00' }
+    ] }, now)
+    assert.match(low.credits?.detail, /余额不足，API 调用将被拒绝/)
+    assert.equal(parseDeepSeekBalance(null).credits, undefined)
+
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-ds-home-'))
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-ds-store-'))
+    const key = 'sk-test-deepseek-never-output'
+    const calls = []
+    let mode = 'ok'
+    const fetchFn = async (url, options = {}) => {
+      const u = String(url); calls.push({ url: u, options })
+      if (u === 'https://api.deepseek.com/user/balance') {
+        if (mode === 'bad') return new Response('', { status: 401 })
+        if (mode === 'garbage') return Response.json({ foo: 1 })
+        if (mode === 'low') return Response.json({ is_available: false, balance_infos: [
+          { currency: 'CNY', total_balance: '0.00', granted_balance: '0.00', topped_up_balance: '0.00' }
+        ] })
+        return Response.json({ is_available: true, balance_infos: [
+          { currency: 'CNY', total_balance: '110.00', granted_balance: '10.00', topped_up_balance: '100.00' }
+        ] })
+      }
+      if (u === 'https://api.deepseek.com/v1/models') return Response.json({ data: [{ id: 'deepseek-chat' }, { id: 'deepseek-reasoner' }] })
+      throw new Error(`unexpected URL ${u}`)
+    }
+    const encrypt = (v) => `encrypted:${Buffer.from(v).toString('base64')}`
+    const decrypt = (v) => Buffer.from(v.slice(10), 'base64').toString()
+    try {
+      const mgr = new SubscriptionManager({ storageDir: dir, homedir: home, now: () => now, fetchFn, encrypt, decrypt })
+      const added = mgr.addManualToken({ provider: 'deepseek', label: 'DeepSeek 余额', token: key })
+      assert.equal(added.ok, true)
+      assert.equal(added.account.provider, 'deepseek')
+      let views = await mgr.refreshQuota(added.account.id)
+      assert.equal(views[0].status, 'ok')
+      assert.equal(views[0].quota?.credits?.remaining, '¥110.00')
+      const balanceCall = calls.find((c) => c.url === 'https://api.deepseek.com/user/balance')
+      assert.equal(balanceCall.options.headers.Authorization, `Bearer ${key}`)
+      assert.equal(JSON.stringify(views).includes(key), false)
+
+      // 预设探测：DeepSeek 官方端点额外返回余额（与 OpenRouter 同一展示位）
+      const probe = await mgr.probePreset({ id: 'pst_ds', name: 'DeepSeek', baseURL: 'https://api.deepseek.com/v1', apiKey: key, createdAt: now })
+      assert.equal(probe.ok, true)
+      assert.equal(probe.modelCount, 2)
+      assert.equal(probe.balance, '余额 ¥110.00（充值 ¥100.00 · 赠金 ¥10.00）')
+
+      mode = 'bad'; views = await mgr.refreshQuota(added.account.id); mode = 'ok'
+      assert.equal(views[0].status, 'expired')
+      assert.match(views[0].error, /API Key 无效或已失效/)
+      assert.equal(JSON.stringify(views).includes(key), false)
+
+      mode = 'garbage'; views = await mgr.refreshQuota(added.account.id); mode = 'ok'
+      assert.match(views[0].error, /余额响应无效/)
+
+      mode = 'low'; views = await mgr.refreshQuota(added.account.id); mode = 'ok'
+      assert.equal(views[0].status, 'ok')
+      assert.match(views[0].quota?.credits?.detail, /余额不足/)
+
+      assert.equal(fs.readFileSync(path.join(dir, 'subscription-accounts.json'), 'utf8').includes(key), false)
+      mgr.dispose()
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true })
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+    console.log('  ✓ DeepSeek balance parsing, fetch and preset probe passed')
   }
 
   console.log('\n✅ USAGE & SUBSCRIPTIONS SMOKE PASSED')

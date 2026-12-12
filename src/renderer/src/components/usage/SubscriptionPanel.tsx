@@ -11,8 +11,12 @@ const PROVIDER_META: Record<SubscriptionProvider, { label: string; hue: string }
   codex: { label: 'Codex', hue: 'var(--backend-hue-2)' },
   antigravity: { label: 'Antigravity', hue: 'var(--backend-hue-1)' },
   kimi: { label: 'Kimi', hue: 'var(--backend-hue-4)' },
-  glm: { label: 'GLM · 智谱 BigModel', hue: 'var(--backend-hue-5)' }
+  glm: { label: 'GLM · 智谱 BigModel', hue: 'var(--backend-hue-5)' },
+  deepseek: { label: 'DeepSeek', hue: 'var(--backend-hue-6)' }
 }
+
+/** 只认 API Key、没有 OAuth 的服务商（手动添加时用 Key 语义的文案） */
+const API_KEY_PROVIDERS = new Set<SubscriptionProvider>(['glm', 'deepseek'])
 
 const SOURCE_LABELS: Record<SubscriptionSource, string> = {
   oauth: 'OAuth',
@@ -646,11 +650,14 @@ export function SubscriptionPanel({ state }: { state: SubscriptionMonitorState }
             <ShieldCheck size={20} />
             <div className="us-sub-empty-copy">
               <strong>暂未接入订阅账号</strong>
-              <span>支持 Claude / Codex / Antigravity 一键 OAuth 登录，也可自动发现本机 ~/.claude、~/.codex 与 CLIProxyAPI (~/.cli-proxy-api) 凭证文件来实时查看 5 小时 / 周限额。</span>
+              <span>支持 Claude / Codex / Antigravity 一键 OAuth 登录，也可自动发现本机 ~/.claude、~/.codex 与 CLIProxyAPI (~/.cli-proxy-api) 凭证文件来实时查看 5 小时 / 周限额；GLM / DeepSeek 可直接粘贴 API Key 查看用量与余额。</span>
             </div>
             <div className="us-sub-empty-btns">
               <button type="button" className="btn btn-sm" onClick={() => void state.scanLocal()} disabled={state.busyScan}>
                 <FolderSearch size={13} /> 扫描本机凭证
+              </button>
+              <button type="button" className="btn btn-sm" onClick={() => state.openAuthModal('manual')}>
+                <KeyRound size={13} /> 添加 API Key
               </button>
               <button type="button" className="btn btn-sm primary" onClick={() => state.openAuthModal('oauth')}>
                 <Link2 size={13} /> OAuth 登录
@@ -676,7 +683,7 @@ export function SubscriptionPanel({ state }: { state: SubscriptionMonitorState }
                       <span className="us-sub-provider"><i />{meta.label}</span>
                       {heading ? <strong title={acc.sourcePath ?? acc.label}>{heading}</strong> : null}
                       {acc.plan ? <span className="us-chip">{acc.plan}</span> : null}
-                      <span className="us-chip">{acc.provider === 'glm' && acc.source === 'manual' ? 'API Key' : SOURCE_LABELS[acc.source]}</span>
+                      <span className="us-chip">{API_KEY_PROVIDERS.has(acc.provider) && acc.source === 'manual' ? 'API Key' : SOURCE_LABELS[acc.source]}</span>
                       {agyCurrent ? <span className="us-chip">使用中</span> : null}
                     </div>
                     <div className="us-sub-card-ops">
@@ -935,6 +942,7 @@ export function SubscriptionModals({ state }: { state: SubscriptionMonitorState 
                     <option value="antigravity">Antigravity</option>
                     <option value="kimi">Kimi Code</option>
                     <option value="glm">GLM · 智谱 BigModel</option>
+                    <option value="deepseek">DeepSeek（余额）</option>
                   </select>
                 </label>
                 {state.manualProvider === 'glm' && <label className="field">
@@ -947,9 +955,17 @@ export function SubscriptionModals({ state }: { state: SubscriptionMonitorState 
                   <input value={state.manualLabel} onChange={(e) => state.setManualLabel(e.target.value)} placeholder="例如：主力订阅 / 工作账号" />
                 </label>
                 <label className="field">
-                  <span>{state.manualProvider === 'glm' ? 'API Key' : 'Access Token / API Key'}</span>
-                  <input type="password" value={state.manualToken} onChange={(e) => state.setManualToken(e.target.value)} placeholder={state.manualProvider === 'glm' ? '粘贴 Coding Plan 的 API Key' : '粘贴 OAuth access_token'} />
+                  <span>{API_KEY_PROVIDERS.has(state.manualProvider) ? 'API Key' : 'Access Token / API Key'}</span>
+                  <input
+                    type="password"
+                    value={state.manualToken}
+                    onChange={(e) => state.setManualToken(e.target.value)}
+                    placeholder={state.manualProvider === 'glm' ? '粘贴 Coding Plan 的 API Key' : state.manualProvider === 'deepseek' ? '粘贴 DeepSeek 开放平台 API Key（sk-...）' : '粘贴 OAuth access_token'}
+                  />
                 </label>
+                {state.manualProvider === 'deepseek' ? (
+                  <p className="hint">通过 GET https://api.deepseek.com/user/balance 只读账户余额（充值余额 / 赠金），不发起模型调用、不消耗 Token。</p>
+                ) : null}
                 {state.manualProvider === 'codex' && (
                   <label className="field">
                     <span>ChatGPT Account ID（可选）</span>
