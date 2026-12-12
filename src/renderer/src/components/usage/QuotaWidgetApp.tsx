@@ -51,7 +51,11 @@ export function QuotaWidgetApp() {
 
   const [accounts, setAccounts] = useState<SubscriptionAccountView[]>([])
   const [threshold, setThreshold] = useState(DEFAULT_QUOTA_THRESHOLD)
-  const [widgetState, setWidgetState] = useState<QuotaWidgetState>({ open: false, pinned: true, shortcut: '', shortcutRegistered: false })
+  // 小窗渲染树只在无边框窗存在（打开态）时挂载：初始即 open=true。
+  // 若初始 false，用户在 quotaWidgetGetState() 返回前点「切号」，startAgySwitch 拿到会话后
+  // 会被 openRef=false 误判为「窗已藏」而静默取消；旧 preload 无 getState 时也靠这个初值兜底，
+  // 真正的关闭以 subscribeQuotaWidgetState 广播的 open=false 为准（届时 cancelAgyFlow 兜底）。
+  const [widgetState, setWidgetState] = useState<QuotaWidgetState>({ open: true, pinned: true, shortcut: '', shortcutRegistered: false })
   const [settings, setSettings] = useState<AppSettings | null>(null)
   const [notice, setNotice] = useState<{ tone: 'info' | 'error'; text: string } | null>(null)
   const [providerFilter, setProviderFilter] = useState<'all' | SubscriptionProvider>('all')
@@ -286,6 +290,14 @@ export function QuotaWidgetApp() {
   const agyDotTone = !agyStatus ? 'is-pending' : agyOnline ? 'is-on' : 'is-off'
   const agySwitching = agyBusy || agySessionActive(agySession)
 
+  // 筛选失效自动复位：远端移除某厂商最后一个账号后（或只剩一个厂商、筛选条整个隐藏），
+  // 若仍停在该厂商筛选，列表会永久空窗——自动回落到「全部」。
+  useEffect(() => {
+    if (providerFilter !== 'all' && (providerCounts.length < 2 || !accounts.some((a) => a.provider === providerFilter))) {
+      setProviderFilter('all')
+    }
+  }, [providerFilter, providerCounts, accounts])
+
   const renderAgyFlow = () => {
     if (!agySession && agyBusy) {
       // start 在途（尚未拿到会话）：无缝切入 preparing，确认条不留空窗
@@ -328,10 +340,25 @@ export function QuotaWidgetApp() {
         )
       }
       if (agySession.state === 'awaiting_code') {
+        const authUrl = agySession.authUrl
         return (
           <div className="qw-agy-flow" data-qw-agy-flow role="status">
             <span className="qw-flow-line"><LoaderCircle size={11} className="spin" aria-hidden="true" /> 已打开 Google 授权页，请登录 {agySession.targetEmail ?? '目标账号'} 并授权</span>
-            {agySession.authUrl ? <a className="qw-flow-link" href={agySession.authUrl} target="_blank" rel="noreferrer">打开授权页</a> : null}
+            {authUrl ? (
+              <a
+                className="qw-flow-link"
+                href={authUrl}
+                target="_blank"
+                rel="noreferrer"
+                onClick={(e) => {
+                  // 无边框小窗的 target=_blank 只会弹空白 Electron 窗：走主进程 shell.openExternal 用系统浏览器打开
+                  if (typeof bridge?.openPath === 'function') {
+                    e.preventDefault()
+                    void bridge.openPath(authUrl).catch(() => {})
+                  }
+                }}
+              >打开授权页</a>
+            ) : null}
             <div className="qw-flow-input">
               <input
                 value={agyCodeInput}
@@ -436,6 +463,7 @@ export function QuotaWidgetApp() {
           <div className="qw-credits">
             <span>{account.quota.credits.label}</span>
             <strong>{account.quota.credits.remaining ?? account.quota.credits.detail ?? '—'}</strong>
+            {account.quota.credits.remaining && account.quota.credits.detail ? <small>{account.quota.credits.detail}</small> : null}
           </div>
         ) : null}
 

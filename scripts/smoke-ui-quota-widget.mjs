@@ -8,6 +8,10 @@
  *                     Esc 分层行为（先关 agy 切号流并调 switchCancel，再按 Esc 隐藏小窗）、
  *                     agy 完整内联切号流（确认 → preparing/awaiting_code → 提交授权码 →
  *                     exchanging → done + 状态/配额自动刷新；失败可重试）、
+ *                     DeepSeek 仅余额账号渲染（credits.remaining + 明细 small、零误告警）、
+ *                     厂商筛选失效自动复位（被筛厂商账号被移除后回落「全部」）、
+ *                     openRef 初始竞态（getState 未返回即切号不被误取消）、
+ *                     awaiting_code 授权链接经 bridge.openPath（shell.openExternal）打开、
  *                     广播同步（subscriptions:updated / agy-account:changed / quota-widget:state
  *                     隐藏时防孤儿取消 / settings:updated 切换 html.light 与 --ui-font-size）。
  *   App            —— 主窗响应 app:navigate('usage') 导航到用量页、极窄轨小窗按钮触发
@@ -392,8 +396,94 @@ try {
   await unmount()
   console.log('PASS Esc 分层行为')
 
-  /* ---------------------------------------- 8. 主窗 App：导航 / 极窄轨 / 命令面板 */
-  console.log('[8] App：app:navigate 导航、极窄轨小窗按钮与 Ctrl+K 命令')
+  /* ---------------------------------------- 8. DeepSeek 仅余额账号与厂商筛选自动复位 */
+  console.log('[8] QuotaWidgetApp：DeepSeek 余额卡（零误告警）与筛选失效自动复位')
+  bridge.reset()
+  bridge.seedAccounts([
+    makeAccount({
+      id: 'acc_deepseek', provider: 'deepseek', source: 'manual', label: 'DeepSeek (pay@example.com)', email: 'pay@example.com',
+      quota: { checkedAt: now - 30_000, windows: [], credits: { label: '账户余额', remaining: '¥25.00', detail: '充值 ¥20.00 · 赠金 ¥5.00' } }
+    })
+  ])
+  await mount(QuotaWidgetApp)
+  await settle()
+
+  const dsCard = [...host.querySelectorAll('.qw-card')].find((card) => card.querySelector('.qw-provider')?.textContent.includes('DeepSeek'))
+  assert.ok(dsCard, 'DeepSeek 余额卡渲染')
+  assert.ok(!dsCard.className.includes('is-error'), '仅余额账号不误报危险卡')
+  const dsCredits = dsCard.querySelector('.qw-credits')
+  assert.ok(dsCredits, '余额区块渲染')
+  assert.ok(dsCredits.textContent.includes('账户余额'), '余额标签展示')
+  assert.ok(dsCredits.textContent.includes('¥25.00'), '余额数值展示')
+  assert.ok(dsCredits.querySelector('small')?.textContent.includes('充值 ¥20.00 · 赠金 ¥5.00'), '充值/赠金明细 small 行')
+  assert.equal(host.querySelector('[data-qw-danger]'), null, '无窗口数据不触发告警条')
+  assert.ok(host.querySelector('.qw-pill.is-ok')?.textContent.includes('1 账号'), '顶栏绿色状态胶囊')
+  await unmount()
+  console.log('PASS DeepSeek 仅余额账号渲染与零误告警')
+
+  // 筛选失效自动复位·形态一：两家厂商 → 筛选 Codex → 远端移除后只剩一家（筛选条隐藏）→ 回落「全部」
+  const claudeOnly = () => makeAccount({ id: 'acc_claude', provider: 'claude', source: 'oauth', label: 'Claude (alex@example.com)', email: 'alex@example.com', quota: { checkedAt: now, windows: [makeWindow({ id: 'c5', label: '5 小时限额', usedPercent: 20, remainingPercent: 80 })] } })
+  bridge.reset()
+  bridge.seedAccounts([
+    claudeOnly(),
+    makeAccount({ id: 'acc_codex', provider: 'codex', source: 'local-cli', label: 'Codex (alex@example.com)', email: 'alex@example.com', quota: { checkedAt: now, windows: [makeWindow({ id: 'x5', label: '5 小时限额', usedPercent: 30, remainingPercent: 70 })] } })
+  ])
+  await mount(QuotaWidgetApp)
+  await settle()
+  await click(buttonOf('Codex (1)', host.querySelector('.qw-filters')), '筛选 Codex')
+  assert.equal(host.querySelectorAll('.qw-card').length, 1, '筛选后仅剩 Codex 卡')
+  bridge.seedAccounts([claudeOnly()])
+  await act(async () => bridge.broadcastSubscriptions())
+  assert.equal(host.querySelector('.qw-filters'), null, '仅剩一家厂商时筛选条隐藏')
+  assert.equal(host.querySelectorAll('.qw-card').length, 1, '筛选自动复位到「全部」，列表不卡死空窗')
+  assert.ok([...host.querySelectorAll('.qw-card')].some((card) => card.textContent.includes('Claude')), '复位后展示的是 Claude 卡')
+
+  // 筛选失效自动复位·形态二：仍有两家厂商但被筛的那家账号全没了 → 同样回落「全部」
+  bridge.seedAccounts([
+    claudeOnly(),
+    makeAccount({ id: 'acc_kimi', provider: 'kimi', source: 'oauth', label: 'Kimi (ops@example.com)', email: 'ops@example.com', quota: { checkedAt: now, windows: [makeWindow({ id: 'k5', label: '5 小时限额', usedPercent: 10, remainingPercent: 90 })] } })
+  ])
+  await act(async () => bridge.broadcastSubscriptions())
+  await click(buttonOf('Kimi (1)', host.querySelector('.qw-filters')), '筛选 Kimi')
+  assert.equal(host.querySelectorAll('.qw-card').length, 1, '筛选 Kimi 后只剩 Kimi 卡')
+  bridge.seedAccounts([
+    claudeOnly(),
+    makeAccount({ id: 'acc_codex', provider: 'codex', source: 'local-cli', label: 'Codex (alex@example.com)', email: 'alex@example.com', quota: { checkedAt: now, windows: [makeWindow({ id: 'x5', label: '5 小时限额', usedPercent: 30, remainingPercent: 70 })] } })
+  ])
+  await act(async () => bridge.broadcastSubscriptions())
+  assert.equal(host.querySelectorAll('.qw-card').length, 2, '被筛厂商账号全被移除后自动复位「全部」（2 张卡）')
+  await unmount()
+  console.log('PASS 厂商筛选失效自动复位')
+
+  /* ---------------------------------------- 9. openRef 初始竞态与授权链接 openPath */
+  console.log('[9] QuotaWidgetApp：getState 未返回即切号不被误取消 + awaiting_code 授权链接走系统浏览器')
+  bridge.reset()
+  bridge.seedAccounts(accountsFixture())
+  bridge.holdGetState()
+  await mount(QuotaWidgetApp)
+  // getState 仍被挂起（IPC 往返未返回）：此刻切号 → 拿到 awaiting_code 会话后不得被 openRef 误杀
+  await click(buttonOf('切号'), 'getState 未返回即切号')
+  await click(buttonOf('确认切换'), '确认切换')
+  await settle()
+  assert.equal(bridge.calls.switchCancelCalls.length, 0, 'getState 未返回时切号会话不被误取消')
+  assert.ok(host.querySelector('[data-qw-agy-flow]')?.textContent.includes('已打开 Google 授权页'), 'awaiting_code 会话存活')
+
+  // awaiting_code 授权链接：点击 preventDefault 并经主进程 shell.openExternal 打开（不弹 Electron 空白窗）
+  const authLink = host.querySelector('[data-qw-agy-flow] a.qw-flow-link')
+  assert.ok(authLink, '授权链接渲染')
+  await act(async () => authLink.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true })))
+  assert.deepEqual(bridge.calls.openPathCalls, ['https://accounts.google.com/o/oauth2/auth?client_id=demo'], '点击链接调用 bridge.openPath(authUrl)')
+
+  bridge.releaseGetState()
+  await settle()
+  assert.ok(host.querySelector('[data-qw-agy-flow]'), 'getState 返回后会话仍在（初始 open=true 不再反转）')
+  await act(async () => bridge.broadcastWidgetState({ open: false }))
+  await act(async () => bridge.broadcastWidgetState({ open: true }))
+  await unmount()
+  console.log('PASS openRef 初始竞态与授权链接 openPath')
+
+  /* ---------------------------------------- 10. 主窗 App：导航 / 极窄轨 / 命令面板 */
+  console.log('[10] App：app:navigate 导航、极窄轨小窗按钮与 Ctrl+K 命令')
   bridge.reset()
   bridge.seedAccounts(accountsFixture())
   bridge.broadcastWidgetState({ open: false })

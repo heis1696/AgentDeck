@@ -25,6 +25,9 @@ html.is-quota-widget #root { height: 100vh; }
   color: var(--text);
   font-size: var(--text-body);
   overflow: hidden;
+  /* 无边框窗在深/浅桌面壁纸下都缺轮廓：1px 描边给足锐利边界（box-sizing 防止 100vh 溢出） */
+  border: 1px solid var(--border-strong);
+  box-sizing: border-box;
 }
 
 /* ---- 可拖拽自定义顶栏 ---- */
@@ -361,6 +364,13 @@ html.is-quota-widget #root { height: 100vh; }
   color: var(--text-dim);
 }
 .qw-credits strong { font-family: var(--font-mono); color: var(--text); }
+/* DeepSeek 充值/赠金等明细小字：独占一行铺满，弱化但不失读 */
+.qw-credits small {
+  flex-basis: 100%;
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+  line-height: var(--leading-tight);
+}
 
 .qw-card-err { display: flex; align-items: flex-start; gap: 5px; font-size: var(--text-micro); color: var(--status-failed); line-height: var(--leading-tight); }
 .qw-card-idle { font-size: var(--text-micro); color: var(--text-faint); }

@@ -133,9 +133,16 @@ let widgetState: QuotaWidgetState = { open: true, pinned: true, shortcut: 'Alt+S
 let widgetStateListener: ((state: QuotaWidgetState) => void) | null = null
 const widgetCalls: string[] = []
 let openUsageCalls = 0
+// getState 门控：模拟真实主进程 IPC 往返延迟（openRef 初始竞态回归用）
+let getStateGate: { release: (state: QuotaWidgetState) => void } | null = null
 
 api.quotaWidget = {
-  getState: async () => widgetState,
+  getState: async () => {
+    if (getStateGate) {
+      return new Promise<QuotaWidgetState>((resolve) => { getStateGate!.release = resolve })
+    }
+    return widgetState
+  },
   open: async () => { widgetCalls.push('open'); widgetState = { ...widgetState, open: true }; widgetStateListener?.(widgetState); return widgetState },
   close: async () => { widgetCalls.push('close'); widgetState = { ...widgetState, open: false }; widgetStateListener?.(widgetState); return widgetState },
   toggle: async () => (widgetState.open ? api.quotaWidget!.close() : api.quotaWidget!.open()),
@@ -146,6 +153,11 @@ api.quotaWidget = {
 
 let appNavigateListener: ((view: string) => void) | null = null
 api.onNavigate = (cb) => { appNavigateListener = cb; return () => { appNavigateListener = null } }
+
+/* ------------------------------------------------------------ openPath（awaiting_code 授权链接 → shell.openExternal） */
+
+const openPathCalls: string[] = []
+api.openPath = async (target: string) => { openPathCalls.push(target) }
 
 /* ------------------------------------------------------------ settings */
 
@@ -188,6 +200,14 @@ export function getQuotaWidgetBridge() {
     scriptSwitchSubmit(items: Array<AgySwitchSessionView | Error | Promise<AgySwitchSessionView>>) { switchSubmitScript = [...switchSubmitScript, ...items] },
     /** 模拟主进程 quota-widget:state 广播（如托盘/快捷键开关小窗） */
     broadcastWidgetState(patch: Partial<QuotaWidgetState>) { widgetState = { ...widgetState, ...patch }; widgetStateListener?.(widgetState) },
+    /** 挂起 getState：小窗装载后 IPC 迟迟不返回（openRef 初始竞态回归） */
+    holdGetState() { getStateGate = { release: () => {} } },
+    /** 放行被挂起的 getState（以当前 widgetState 兜底返回） */
+    releaseGetState() {
+      const gate = getStateGate
+      getStateGate = null
+      gate?.release(widgetState)
+    },
     /** 模拟主进程 app:navigate 广播（小窗「查看完整用量」） */
     emitAppNavigate(view: string) { appNavigateListener?.(view) },
     calls: {
@@ -197,7 +217,8 @@ export function getQuotaWidgetBridge() {
       get switchSubmitCalls() { return switchSubmitCalls },
       get switchCancelCalls() { return switchCancelCalls },
       get widgetCalls() { return widgetCalls },
-      get openUsageCalls() { return openUsageCalls }
+      get openUsageCalls() { return openUsageCalls },
+      get openPathCalls() { return openPathCalls }
     },
     reset() {
       accounts = []
@@ -213,6 +234,8 @@ export function getQuotaWidgetBridge() {
       switchSubmitScript = []
       openUsageCalls = 0
       widgetCalls.length = 0
+      openPathCalls.length = 0
+      getStateGate = null
       agyStatusValue = { installed: true, email: 'primary@antigravity.dev' }
       widgetState = { open: true, pinned: true, shortcut: 'Alt+Shift+Q', shortcutRegistered: true }
       settingsValue = { ...DEFAULT_SETTINGS, theme: 'dark', uiFontSize: 14 }

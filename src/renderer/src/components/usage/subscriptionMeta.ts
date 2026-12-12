@@ -13,8 +13,12 @@ export const PROVIDER_META: Record<SubscriptionProvider, { label: string; shortL
   codex: { label: 'Codex', shortLabel: 'Codex', hue: 'var(--backend-hue-2)' },
   antigravity: { label: 'Antigravity', shortLabel: 'Antigravity', hue: 'var(--backend-hue-1)' },
   kimi: { label: 'Kimi', shortLabel: 'Kimi', hue: 'var(--backend-hue-4)' },
-  glm: { label: 'GLM · 智谱 BigModel', shortLabel: 'GLM', hue: 'var(--backend-hue-5)' }
+  glm: { label: 'GLM · 智谱 BigModel', shortLabel: 'GLM', hue: 'var(--backend-hue-5)' },
+  deepseek: { label: 'DeepSeek', shortLabel: 'DeepSeek', hue: 'var(--backend-hue-6)' }
 }
+
+/** 只认 API Key、没有 OAuth 的服务商（手动添加与卡片来源徽标用 Key 语义的文案） */
+export const API_KEY_PROVIDERS = new Set<SubscriptionProvider>(['glm', 'deepseek'])
 
 export const SOURCE_LABELS: Record<SubscriptionSource, string> = {
   oauth: 'OAuth',
