@@ -634,6 +634,15 @@ export type ProtocolActionData =
       isolatedWorktree?: boolean
     }
   | {
+      kind: 'followup'
+      to: string
+      childId: string
+      reason?: string
+      prompt: string
+      thinking?: ThinkingLevel
+      isolatedWorktree?: boolean
+    }
+  | {
       kind: 'continue'
       start: 'auto' | 'parked'
       brief: string
@@ -703,6 +712,18 @@ export function extractProtocolAction(event: Pick<TaskEvent, 'type' | 'data'>): 
         prompt: a.prompt,
         ...(optStr(a.reason) ? { reason: optStr(a.reason) } : {}),
         ...(optStr(a.childId) ? { childId: optStr(a.childId) } : {}),
+        ...(optThinking(a.thinking) ? { thinking: optThinking(a.thinking) } : {}),
+        ...(a.isolatedWorktree === true ? { isolatedWorktree: true } : {})
+      }
+    }
+    case 'followup': {
+      if (typeof a.to !== 'string' || !a.to || typeof a.childId !== 'string' || !a.childId || typeof a.prompt !== 'string') return null
+      return {
+        kind: 'followup',
+        to: a.to,
+        childId: a.childId,
+        prompt: a.prompt,
+        ...(optStr(a.reason) ? { reason: optStr(a.reason) } : {}),
         ...(optThinking(a.thinking) ? { thinking: optThinking(a.thinking) } : {}),
         ...(a.isolatedWorktree === true ? { isolatedWorktree: true } : {})
       }
