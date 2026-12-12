@@ -449,6 +449,22 @@ export interface TaskTransferMeta {
   transferredAt: number
 }
 
+/** 待发送追问队列容量与单条正文上限（防止任务索引 JSON 膨胀） */
+export const MAX_PENDING_FOLLOWUPS = 20
+export const MAX_PENDING_FOLLOWUP_CONTENT = 50_000
+
+/** 单条待发送追问：任务执行/排队期间入队，完成后按 FIFO 自动发送；也可随时立即发送、编辑或移除 */
+export interface PendingFollowUp {
+  id: string
+  content: string
+  /** 是否以「接力下一阶段」模式发送 */
+  relay?: boolean
+  createdAt: number
+  updatedAt?: number
+  /** 自动发送失败或受阻时记录的简短原因，供待发送托盘提示用户 */
+  lastError?: string
+}
+
 export interface Task {
   id: string
   title: string
@@ -555,6 +571,8 @@ export interface Task {
   /** 事件条数（详情按需加载） */
   eventCount: number
   pendingQuestion?: PendingUserQuestion
+  /** 执行/排队期间排队的待发送追问（FIFO，正常完成后自动逐条发送；失败/取消/待选选项时暂停保留） */
+  pendingFollowUps?: PendingFollowUp[]
 }
 
 /** 执行日志条目（落盘 events.jsonl，UI 逐条渲染） */
@@ -634,6 +652,15 @@ export type ProtocolActionData =
       isolatedWorktree?: boolean
     }
   | {
+      kind: 'followup'
+      to: string
+      childId: string
+      reason?: string
+      prompt: string
+      thinking?: ThinkingLevel
+      isolatedWorktree?: boolean
+    }
+  | {
       kind: 'continue'
       start: 'auto' | 'parked'
       brief: string
@@ -703,6 +730,18 @@ export function extractProtocolAction(event: Pick<TaskEvent, 'type' | 'data'>): 
         prompt: a.prompt,
         ...(optStr(a.reason) ? { reason: optStr(a.reason) } : {}),
         ...(optStr(a.childId) ? { childId: optStr(a.childId) } : {}),
+        ...(optThinking(a.thinking) ? { thinking: optThinking(a.thinking) } : {}),
+        ...(a.isolatedWorktree === true ? { isolatedWorktree: true } : {})
+      }
+    }
+    case 'followup': {
+      if (typeof a.to !== 'string' || !a.to || typeof a.childId !== 'string' || !a.childId || typeof a.prompt !== 'string') return null
+      return {
+        kind: 'followup',
+        to: a.to,
+        childId: a.childId,
+        prompt: a.prompt,
+        ...(optStr(a.reason) ? { reason: optStr(a.reason) } : {}),
         ...(optThinking(a.thinking) ? { thinking: optThinking(a.thinking) } : {}),
         ...(a.isolatedWorktree === true ? { isolatedWorktree: true } : {})
       }
