@@ -409,6 +409,37 @@ section('右侧抽屉：二次点击同一触发器关闭、Escape 关闭并把�
   await unmount()
 }
 
+/* ------------- 4c. 分屏抽屉：主动打开自动展开，关掉后切窗口/切视图不自行重开 ------------- */
+
+section('分屏抽屉：收起后切窗口/切视图不自动重开，新一次分屏仍自动展开')
+{
+  await mount('done', ['done', 'done'])
+  await openTask('taskA')
+  const splitBtn = () => container.querySelector('.wb-topo-split-btn')
+  const splitDrawer = () => byQuery('#wb-right-drawer')
+  await clickIfPresent(splitBtn(), 'A 的执行树有「分屏」按钮')
+  ok(!!splitDrawer(), '主动分屏：右侧抽屉自动展开')
+  await clickIfPresent(byQuery('.wb-drawer-close'), '右侧抽屉有收起按钮')
+  ok(!splitDrawer(), '收起右侧分屏抽屉')
+
+  await openTask('taskB')
+  await openTask('taskA')
+  ok(!splitDrawer(), '切到别的任务页签再回来：已收起的分屏不自动重开（修复前会重开）')
+
+  await act(async () => { ui.navigate('board'); await sleep(20) })
+  ok(!splitDrawer(), '切到看板：详情页已卸载')
+  await openTask('taskA')
+  ok(!splitDrawer(), '切视图回来（重挂载）：已收起的分屏不自动重开（修复前会重开）')
+
+  await clickIfPresent(splitBtn(), '重新分屏按钮仍可用')
+  ok(!!splitDrawer(), '新一次主动分屏仍自动展开')
+
+  await act(async () => { ui.navigate('board'); await sleep(20) })
+  await act(async () => { ui.openTask('worker-0'); await sleep(30) })
+  ok(!!splitDrawer(), '从看板点开队员：路由回根详情的新分屏仍自动展开（新打开请求不能丢）')
+  await unmount()
+}
+
 /* ------------------------------------- 5. 旧异步响应：不渲染成新任务的回合 */
 
 section('旧 events 响应不串任务：A 的多回合不渲染成 B 的执行记录')
