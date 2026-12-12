@@ -2257,6 +2257,313 @@ html:root .agent-picker-menu {
   max-width: none;
 }
 
+/* ---- Pending Follow-up Tray（待发送队列托盘：停靠在 .followup-row 顶缘上方，
+        上圆角、底无边框，不改动 .followup-row 的 overflow:hidden 与既有圆角）---- */
+.wb-stage-compose .followup .wb-pending-tray {
+  margin-inline: 14px;
+  border: 1px solid var(--border);
+  border-bottom: 0;
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  background: var(--bg-raised);
+  overflow: hidden;
+}
+
+.wb-stage-compose .followup .wb-pending-tray.is-paused {
+  border-color: color-mix(in srgb, var(--status-queued) 32%, var(--border));
+}
+
+.wb-pending-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--bg-inset) 55%, var(--bg-raised));
+}
+
+.wb-pending-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.wb-pending-dot {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--status-running);
+}
+
+.wb-pending-clock {
+  flex: 0 0 auto;
+  color: var(--status-queued);
+}
+
+.wb-pending-tray.is-paused .wb-pending-dot {
+  background: var(--status-queued);
+}
+
+.wb-pending-title {
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  white-space: nowrap;
+}
+
+.wb-pending-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 17px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  line-height: 1;
+}
+
+.wb-pending-status {
+  overflow: hidden;
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-pending-tray.is-paused .wb-pending-status {
+  color: var(--status-queued-fg);
+}
+
+.wb-pending-clear {
+  flex: 0 0 auto;
+  height: 22px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+  cursor: pointer;
+  transition: background var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out);
+}
+
+.wb-pending-clear:hover:not(:disabled) {
+  background: var(--status-failed-bg);
+  color: var(--status-failed-fg);
+}
+
+.wb-pending-clear:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.wb-pending-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 168px;
+  overflow-y: auto;
+}
+
+.wb-pending-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 10px 7px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  transition: background var(--duration-quick) var(--ease-in-out);
+}
+
+.wb-pending-item:last-child {
+  border-bottom: 0;
+}
+
+.wb-pending-item:hover {
+  background: var(--bg-hover);
+}
+
+.wb-pending-seq {
+  flex: 0 0 auto;
+  min-width: 18px;
+  padding-top: 1px;
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+}
+
+.wb-pending-body {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.wb-pending-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  min-width: 0;
+}
+
+.wb-pending-text {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  color: var(--text);
+  font-size: var(--text-caption);
+  line-height: var(--leading-tight);
+  word-break: break-word;
+}
+
+.wb-pending-relay {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  line-height: 1;
+}
+
+.wb-pending-err {
+  color: var(--status-failed-fg);
+  font-size: var(--text-micro);
+  line-height: var(--leading-tight);
+}
+
+.wb-pending-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+
+.wb-pending-edit textarea {
+  width: 100%;
+  min-height: 52px;
+  max-height: 120px;
+  padding: 6px 8px;
+  border: 1px solid var(--border-focus);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  color: var(--text);
+  font: var(--text-caption)/var(--leading-tight) var(--font-ui);
+  resize: vertical;
+  outline: none;
+  box-shadow: var(--focus-halo);
+}
+
+.wb-pending-edit-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.wb-pending-actions {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.wb-pending-send-now {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--nav-active-border);
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--duration-quick) var(--ease-in-out), border-color var(--duration-quick) var(--ease-in-out);
+}
+
+.wb-pending-send-now:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.wb-pending-send-now:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+.wb-pending-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: background var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out);
+}
+
+.wb-pending-icon-btn:hover:not(:disabled) {
+  background: var(--bg-inset);
+  color: var(--text);
+}
+
+.wb-pending-icon-btn.is-danger:hover:not(:disabled) {
+  background: var(--status-failed-bg);
+  color: var(--status-failed-fg);
+}
+
+.wb-pending-icon-btn:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+/* Composer 底栏「立即发送」按钮（打断当前回合并立即续聊） */
+.wb-compose-bar .followup-actions .followup-immediate {
+  border: 1px solid var(--nav-active-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: var(--weight-medium);
+}
+
+.wb-compose-bar .followup-actions .followup-immediate:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  color: var(--accent);
+}
+
+/* 运行中底栏快捷键提示：与 .is-live 平级的兄弟 span（烟测断言 is-live 文本必须精确为「执行中」） */
+.wb-compose-bar .followup-hint .wb-compose-running-tip {
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+
+@media (max-width: 720px) {
+  /* 窄屏收起运行中快捷键提示，避免挤压右侧按钮组 */
+  .wb-compose-bar .followup-hint .wb-compose-running-tip {
+    display: none;
+  }
+}
+
 /* ---- Goal Full-width Editorial Stage ---- */
 .wb-stage-editorial {
   flex: 1 1 0;
