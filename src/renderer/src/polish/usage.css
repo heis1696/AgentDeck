@@ -423,7 +423,24 @@
 .us-sub-import-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .us-sub-divider { height: 1px; background: var(--border-subtle); margin: 2px 0; }
 
+/* ---- agy CLI 账号快捷切换 ---- */
+.us-agy {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px;
+  padding: 8px 12px; margin-bottom: 12px;
+  border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-inset);
+}
+.us-agy-info { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.us-agy-label { display: inline-flex; align-items: center; gap: 6px; font-size: var(--text-caption); font-weight: 600; color: var(--text); }
+.us-agy-email { font-family: var(--font-mono); font-size: var(--text-micro); color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 300px; }
+.us-agy-email.is-off { font-family: inherit; color: var(--text-faint); }
+.us-agy-ops { display: flex; align-items: center; gap: 6px; flex: none; }
+.us-agy-modal-btns { display: flex; align-items: center; gap: 8px; }
+.us-agy-link { font-size: var(--text-micro); line-height: 1.45; word-break: break-all; }
+.us-agy-link a { color: var(--accent); text-decoration: none; }
+.us-agy-link a:hover { color: var(--accent-hover); text-decoration: underline; }
+
 @container page (max-width: 780px) {
   .us-sub-cards { grid-template-columns: 1fr; }
   .us-sub-preset-row { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .us-agy-email { max-width: 160px; }
 }
