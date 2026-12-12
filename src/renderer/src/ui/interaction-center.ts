@@ -324,6 +324,12 @@ export interface InteractionCenter {
     close(id: string, opts?: { rootId?: string }): boolean
     clear(rootId?: string): void
     state(rootId: string): DockBucket
+    /**
+     * 取走一次「分屏展开请求」（新 dock.open 的一次性信号）：命中 rootId 才消费。
+     * 详情页据此自动展开右侧「分屏对照」——切窗口/重挂载时桶里已有的分页不是新请求，
+     * 不能把用户已收起的抽屉顶开。
+     */
+    takeReveal(rootId: string): boolean
   }
   /** 解析并执行快捷键；返回已执行的动作用于 preventDefault（未处理返回 null） */
   handleKey(input: ShortcutInput): ShortcutAction | null
@@ -411,6 +417,12 @@ export function createInteractionCenter(options: InteractionCenterOptions = {}):
 
   /* --------------------------------------------------------------- dock */
   let nextDockToken = 1
+  /**
+   * 待消费的「分屏展开请求」：dock.open 是用户主动把内容塞进右侧分屏的信号，但详情页可能还没挂载
+   * （从看板点开队员 → 路由回领队详情 + dock.open）。存成一次性信号而非「桶里有项就展开」，
+   * 切窗口/切视图重挂载时桶里已有的分页不会被当成新请求，用户收起的抽屉不再被顶开。
+   */
+  let pendingDockRevealRootId: string | null = null
 
   const bucketOf = (rootId: string): DockBucket => state.docks[rootId] ?? EMPTY_DOCK_BUCKET
   const findBucketId = (id: string): string | null => {
@@ -575,6 +587,10 @@ export function createInteractionCenter(options: InteractionCenterOptions = {}):
       if (routeRootId) moves.set(key, routeRootId)
     }
     if (!moves.size) return
+    // 待消费的展开请求跟着桶一起换根：否则详情页挂到真实根上时收不到这次打开请求
+    if (pendingDockRevealRootId && moves.has(pendingDockRevealRootId)) {
+      pendingDockRevealRootId = moves.get(pendingDockRevealRootId)!
+    }
     const docks: Record<string, DockBucket> = { ...state.docks }
     for (const [wrongKey, rightRoot] of moves) {
       const source = docks[wrongKey]
@@ -750,6 +766,8 @@ export function createInteractionCenter(options: InteractionCenterOptions = {}):
       open: (item, opts) => {
         const rootId = opts?.rootId ?? resolveRoot(item.payload.taskId).rootId
         const entry: DockEntry = { ...item, token: nextDockToken++ }
+        // 每次显式打开（含同 id 重开）都是一次新的展开请求，等详情页消费
+        pendingDockRevealRootId = rootId
         const bucket = bucketOf(rootId)
         const exists = bucket.items.some((current) => current.id === item.id)
         const items = exists
@@ -821,6 +839,11 @@ export function createInteractionCenter(options: InteractionCenterOptions = {}):
         delete docks[rootId]
         emit({ docks })
       },
+      takeReveal: (rootId) => {
+        if (pendingDockRevealRootId !== rootId) return false
+        pendingDockRevealRootId = null
+        return true
+      },
       state: (rootId) => bucketOf(rootId)
     },
     handleKey: (input) => {
@@ -863,6 +886,7 @@ export function createInteractionCenter(options: InteractionCenterOptions = {}):
       confirmResolvers.clear()
       nextConfirmId = 1
       nextDockToken = 1
+      pendingDockRevealRootId = null
       catalog = new Map()
       catalogReady = false
       catalogSource = 0

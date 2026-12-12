@@ -222,6 +222,7 @@ section('目录就绪与待决路由：未加载 ≠ 已加载缺失，目录到
   ok(c.dock.state('kid').items.length === 0 && c.dock.state('root')?.items.some((item) => item.id === 'task:kid'), '错误 dock 桶并入真正根任务的桶（存活项搬家，自键桶清掉）')
   ok(c.dock.update(early, { title: '队员·改' }) === true && c.dock.state('root').items[0].title === '队员·改', '迁移后旧 handle（旧 rootId）仍可更新存活项')
   ok(c.dock.state('root').activeId === 'task:kid', '迁移进来的存活项保持激活')
+  ok(c.dock.takeReveal('kid') === false && c.dock.takeReveal('root') === true, '展开请求随桶一起迁移到真实根任务（挂到根详情时不再丢这次打开）')
 
   // 已加载缺失：目录里有别人、没有它 → 乐观页签兜底，但下一份快照仍没有就摘掉（不留僵尸页签）
   ok(c.openTask('ghost') === 'tab' && c.getState().tabs.includes('ghost'), '已加载缺失：按普通页签兜底（缺失/未知祖先同路）')
@@ -356,6 +357,15 @@ section('dock：按根任务隔离 + 打开请求标识')
   c.dock.close(file.id, { rootId: 'rootA' })
   ok(c.dock.state('rootA').items.length === 0 && c.dock.state('rootA').activeId === null, '关掉最后一页后桶清空（SideDock 整体卸载）')
   ok(c.dock.update(second, { payload: { diff: 'x' } }) === false, '关闭后的任何异步回写都是空操作')
+
+  // 分屏展开请求 = 一次性信号：只消费给对应根任务，桶里已有的旧分页不产生请求（切窗口/重挂载不顶开抽屉）
+  const pending = c.dock.open({ id: 'file:kid:7:src/b.ts', kind: 'file', title: 'b.ts', payload: { taskId: 'kid', file: 'src/b.ts', additions: 0, deletions: 0 } })
+  ok(c.dock.takeReveal('rootB') === false && c.dock.takeReveal('rootA') === true, '展开请求只命中打开的根任务')
+  ok(c.dock.takeReveal('rootA') === false, '同一展开请求消费后不复用：切窗口/切视图重挂载不会自己顶开已收起的抽屉')
+  c.dock.close(pending.id, { rootId: 'rootA' })
+  ok(c.dock.takeReveal('rootA') === false, '关闭分页本身不产生展开请求')
+  c.dock.open({ id: 'task:kid', kind: 'task', title: 'kid', payload: { taskId: 'kid' } }, { rootId: 'rootA' })
+  ok(c.dock.takeReveal('rootA') === true, '再次显式打开产生新的展开请求')
 }
 
 /* --------------------------------------------------------------- 浮层键盘 */
