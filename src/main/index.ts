@@ -1,5 +1,5 @@
 // AgentDeck 主进程入口
-import { app, BrowserWindow, Menu, Notification, Tray, ipcMain, nativeTheme } from 'electron'
+import { app, BrowserWindow, Menu, Notification, Tray, ipcMain, nativeTheme, screen } from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
 import { TaskStore } from './store'
@@ -17,6 +17,14 @@ import { EventLog } from './event-log'
 import { startIssueRetention } from './retention'
 import { AutomationStore } from './automation-store'
 import { loadSettings, saveSettings } from './settings'
+import {
+  loadWindowState,
+  saveWindowState,
+  WINDOW_MIN_HEIGHT,
+  WINDOW_MIN_WIDTH,
+  type WindowRect,
+  type WindowWorkArea
+} from './window-state'
 import { loadAgents, newAgentId, saveAgents, type Agent } from './agents'
 import { loadPresets, type ApiPreset } from './presets'
 import { deriveWorkspaceKeySync } from '../shared/team-evolution'
@@ -200,19 +208,62 @@ function applyWindowChrome(win: BrowserWindow | null, theme: AppSettings['theme'
   }
 }
 
+/** 主窗口几何记忆用的工作区表：主屏排首位（normalize 以首项为居中基准），其余副屏参与可见性判定 */
+function windowWorkAreas(): WindowWorkArea[] {
+  try {
+    const primary = screen.getPrimaryDisplay()
+    return [primary, ...screen.getAllDisplays().filter((display) => display.id !== primary.id)]
+      .map((display) => display.workArea)
+  } catch {
+    return []
+  }
+}
+
+let windowStateTimer: NodeJS.Timeout | undefined
+/** 最近一次「普通态」窗口几何（DIP）：最大化/最小化期间 getBounds 不再是还原尺寸，靠它兜住 */
+let normalWindowBounds: WindowRect | undefined
+/**
+ * 窗口几何落盘（普通态 bounds + 最大化开关）。
+ * 不用 getNormalBounds：Windows 高 DPI 下它返回物理像素（150% 缩放会存成 1.5 倍，下次启动撑爆屏幕），
+ * 这里在非最大化/最小化时自采 getBounds（DIP），最大化时沿用最后一份普通态。
+ */
+function persistWindowState(): void {
+  if (windowStateTimer) {
+    clearTimeout(windowStateTimer)
+    windowStateTimer = undefined
+  }
+  const win = mainWindow
+  if (!win || win.isDestroyed()) return
+  const maximized = win.isMaximized()
+  if (!maximized && !win.isMinimized() && !win.isFullScreen()) {
+    const live = win.getBounds()
+    normalWindowBounds = { x: live.x, y: live.y, width: live.width, height: live.height }
+  }
+  const bounds = normalWindowBounds ?? win.getBounds()
+  saveWindowState(app.getPath('userData'), { bounds, maximized })
+}
+/** resize/move 拖动期间防抖写；close / 真正退出时由 persistWindowState 立即收口 */
+function schedulePersistWindowState(): void {
+  if (windowStateTimer) clearTimeout(windowStateTimer)
+  windowStateTimer = setTimeout(persistWindowState, 400)
+  windowStateTimer.unref?.()
+}
+
 function createWindow() {
   const themeSource: 'dark' | 'light' | 'system' =
     settings?.theme === 'dark' || settings?.theme === 'light' ? settings.theme : 'system'
   if (nativeTheme.themeSource !== themeSource) nativeTheme.themeSource = themeSource
   const chrome = windowChromePalette(resolveWindowTheme(themeSource))
+  // 上次退出时的窗口尺寸/位置与最大化状态（位置失效时自动回主屏居中，见 window-state）
+  const restored = loadWindowState(app.getPath('userData'), windowWorkAreas())
+  normalWindowBounds = restored.bounds
 
   mainWindow = new BrowserWindow({
-    width: 1180,
-    height: 760,
+    ...restored.bounds,
     // 侧栏 + 主内容最小宽 + SideDock 分栏最小宽（320）之和兜底：拉窄到极限时
     // 主内容与右侧分页都不会被挤没或互相遮挡（反馈二轮3）
-    minWidth: 980,
-    minHeight: 560,
+    minWidth: WINDOW_MIN_WIDTH,
+    minHeight: WINDOW_MIN_HEIGHT,
     autoHideMenuBar: true,
     backgroundColor: chrome.backgroundColor,
     ...(process.platform === 'win32'
@@ -235,10 +286,24 @@ function createWindow() {
       sandbox: false
     }
   })
-  mainWindow.on('closed', () => (mainWindow = null))
+  mainWindow.on('closed', () => {
+    if (windowStateTimer) {
+      clearTimeout(windowStateTimer)
+      windowStateTimer = undefined
+    }
+    mainWindow = null
+  })
+  if (restored.maximized) mainWindow.maximize()
+  // 几何变化后防抖落盘；最大化/还原立即改写 maximized 开关（否则托盘重启仍按上次普通态还原）
+  mainWindow.on('resize', schedulePersistWindowState)
+  mainWindow.on('move', schedulePersistWindowState)
+  mainWindow.on('maximize', persistWindowState)
+  mainWindow.on('unmaximize', persistWindowState)
   // 普通关闭 = 收进托盘继续跑（回灌/通知不中断）；真正退出走托盘菜单或 app.quit()
   //（quitting 已置位，不再拦截），退出时的任务终止与进程清理归 before-quit 统一处理
   mainWindow.on('close', (event) => {
+    // 先收口窗口几何：关闭/退出路径之后窗口可能被隐藏或销毁，只有此刻拿得到真实 bounds
+    persistWindowState()
     if (quitting) return
     event.preventDefault()
     mainWindow?.hide()
