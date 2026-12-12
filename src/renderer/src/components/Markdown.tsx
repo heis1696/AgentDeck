@@ -4,7 +4,7 @@
 //   <round outcome reason/>自评、<review of verdict note/>审核
 // 围栏代码块走内置高亮器（零依赖）+ 语言标签 + 一键复制卡片
 import { isValidElement, memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { BrainCircuit, Check, ChevronRight, Copy, FastForward, MessageSquare, RotateCcw, Search, Zap } from 'lucide-react'
+import { BrainCircuit, Check, ChevronRight, Copy, CornerDownRight, FastForward, MessageSquare, RotateCcw, Search, Zap } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
@@ -84,6 +84,45 @@ export function DelegateCard({ to, reason, prompt, truncated, status, onEnter, o
           {excerpt ? <span className="delegate-card-excerpt">{excerpt}</span> : null}
         </summary>
         <pre>{body}</pre>
+      </details>
+    </div>
+  )
+}
+
+// 领队追问卡片：对已派子单的追加指令（复用 .delegate-card 基座，紫色徽标语义区分）
+export function FollowUpCard({ to, reason, prompt, status, onEnter, onSplit }: {
+  to: string
+  reason?: string
+  prompt: string
+  status?: string
+  onEnter?: () => void
+  onSplit?: () => void
+}) {
+  const body = prompt.trim()
+  const excerpt = excerptOf(body)
+  return (
+    <div className="delegate-card delegate-card-followup">
+      <div className="delegate-card-head">
+        <span className="delegate-card-icon"><CornerDownRight size={12} aria-hidden="true" /></span>
+        <span className="delegate-card-tag">追问</span>
+        <span className="delegate-card-to">{to}</span>
+        <span className="delegate-card-arrow">→</span>
+        {reason ? <span className="delegate-card-reason">· {reason}</span> : null}
+        {status && <span className={`proto-live-status status-${status}`}>{status === 'running' ? '执行中' : status === 'done' ? '已完成' : status === 'failed' ? '失败' : status === 'cancelled' ? '已取消' : '排队中'}</span>}
+        {(onEnter || onSplit) && (
+          <span className="proto-live-actions">
+            {onEnter && <button type="button" className="council-card-open" onClick={onEnter}>进入查看</button>}
+            {onSplit && <button type="button" className="council-card-open" onClick={onSplit}>分屏</button>}
+          </span>
+        )}
+      </div>
+      <details className="delegate-card-body">
+        <summary>
+          <ChevronRight size={12} className="protocol-card-caret" aria-hidden="true" />
+          <span className="delegate-card-summary-label">追问指令</span>
+          {excerpt ? <span className="delegate-card-excerpt">{excerpt}</span> : null}
+        </summary>
+        <pre>{body || '（无内容）'}</pre>
       </details>
     </div>
   )
