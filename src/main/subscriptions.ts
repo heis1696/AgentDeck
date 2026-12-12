@@ -37,6 +37,11 @@ const CODEX_REDIRECT_URI = `http://localhost:${CODEX_REDIRECT_PORT}/auth/callbac
 const CODEX_TOKEN_URL = 'https://auth.openai.com/oauth/token'
 const CODEX_USAGE_URL = 'https://chatgpt.com/backend-api/wham/usage'
 
+// Antigravity 登录用的是 Google Antigravity 产品自带的 OAuth「安装型应用」客户端（client id + client secret）。
+// 这不是任何用户的私钥，本项目也无法轮换它：同一对值内嵌在官方 agy.exe / language_server.exe 里，
+// 第三方工具普遍照此复用。安装型流程靠 PKCE 保护，client secret 本身不承担保密职责
+// （https://developers.google.com/identity/protocols/oauth2#installed）；它无法在运行时从本机安装里稳定提取
+// （值与相邻字符串粘连）。GitHub 推送保护会按密钥形态拦截这段字面量，需要仓库所有者在推送时放行。
 const GOOGLE_CLIENT_ID = '1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com'
 const GOOGLE_CLIENT_SECRET = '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'
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token'
