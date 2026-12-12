@@ -2781,5 +2781,392 @@ assert(execSync(`git show ${ibE}:f2.txt`, { cwd: repo5, encoding: 'utf8' }).incl
   }
 }
 
+// ================= 场景 Q：失败单提前返回 + 领队改派 + 全部完成后统一回灌与 git 集成 =================
+// 场景 K–N 为测看门狗遗留 AGENTDECK_TURN_IDLE_MS=1200 且未恢复；Q–T 的慢队员（1.8–2s）
+// 会被它判死，先放宽到 60s（场景 L 同款），四个场景跑完再还原
+const prevIdleMs = process.env.AGENTDECK_TURN_IDLE_MS
+process.env.AGENTDECK_TURN_IDLE_MS = '60000'
+{
+  const repoQ = fs.mkdtempSync(path.join(os.tmpdir(), 'dele-q-repo-'))
+  fs.writeFileSync(path.join(repoQ, 'q1.txt'), 'q1 v1\n')
+  fs.writeFileSync(path.join(repoQ, 'q2.txt'), 'q2 v1\n')
+  fs.writeFileSync(path.join(repoQ, 'q3.txt'), 'q3 v1\n')
+  execSync('git init -q -b main && git add -A && git -c user.email=t@t -c user.name=t commit -qm init', { cwd: repoQ })
+  const teamQ = [
+    { id: 'LQ', name: 'BossQ', backend: 'leadQ', role: '领队', systemPrompt: '', subordinates: ['WQF', 'WQS', 'WQR'] },
+    { id: 'WQF', name: 'FastQ', backend: 'wqf', role: '快队员', systemPrompt: '' },
+    { id: 'WQS', name: 'SlowQ', backend: 'wqs', role: '慢队员', systemPrompt: '' },
+    { id: 'WQR', name: 'RepairQ', backend: 'wqr', role: '改派队员', systemPrompt: '' }
+  ]
+  const earlyFeedbacksQ = []
+  const fullFeedbacksQ = []
+  let leaderTaskQ = null
+  const leaderQ = {
+    id: 'leadQ', label: 'leadQ',
+    async probe() { return { ok: true, detail: '' } },
+    async start({ events: rawEvents, turn }) {
+      const scoped = scopedCallbacks(rawEvents, turn)
+      const events = scoped.events
+      setTimeout(() => {
+        const text = '并行派两单。\n<delegate to="FastQ">把 q1.txt 升级到 v2</delegate>\n<delegate to="SlowQ">把 q2.txt 升级到 v2</delegate>'
+        events.onEvent({ ts: Date.now(), kind: 'final', text })
+        events.onTurnEnd({ response: '已派活。', delegationText: text, ok: true })
+      }, 30)
+      return {
+        sessionId: 's_leadQ', turnScoped: true,
+        async send(content, nextTurn) {
+          scoped.setTurn(nextTurn)
+          setTimeout(() => {
+            if (content.includes('部分派单提前失败回报')) {
+              earlyFeedbacksQ.push(content)
+              // 首次回灌时慢单必须仍在途，送达回执只标失败单；防误解文案与在途单名单齐备
+              const fastChild = store.list().find((t) => t.parentTaskId === leaderTaskQ.id && t.agentId === 'WQF')
+              const slowChild = store.list().find((t) => t.parentTaskId === leaderTaskQ.id && t.agentId === 'WQS')
+              assert(!!fastChild && fastChild.status === 'failed', `场景 Q：失败单已终态（实际 ${fastChild?.status ?? '无'}）`)
+              assert(!!slowChild && slowChild.status === 'running', `场景 Q：首次回灌时慢单仍在 running（实际 ${slowChild?.status ?? '无'}）`)
+              assert(content.includes('切勿误以为本轮已全部结束') && content.includes('尚未汇总的其它派单'), '场景 Q：提前回报带防误解文案与在途单说明')
+              assert(content.includes('SlowQ（执行中）'), '场景 Q：在途单名单列出慢单（执行中，无伪单号）')
+              assert(content.includes('状态 failed'), '场景 Q：失败单报告随提前回报回灌')
+              const visibleQ = workerVisibleSegment(content)
+              for (const [name, parse] of sixParsers) {
+                assert(parse(visibleQ).length === 0, `场景 Q：提前回报队员可控段过 ${name} 解析器零命中`)
+              }
+              const text = '收到失败回报，改派修复。<delegate to="RepairQ">改派：把 q3.txt 升级到 v2</delegate>'
+              events.onEvent({ ts: Date.now(), kind: 'final', text })
+              events.onTurnEnd({ response: '改派 RepairQ。', delegationText: text, ok: true })
+              return
+            }
+            if (content.includes('结果汇报')) {
+              fullFeedbacksQ.push(content)
+              const text = '全部完成。最终总结：q1/q2/q3 均已升级。'
+              events.onEvent({ ts: Date.now(), kind: 'final', text })
+              events.onTurnEnd({ response: text, ok: true })
+              return
+            }
+            const text = '继续等待'
+            events.onEvent({ ts: Date.now(), kind: 'final', text })
+            events.onTurnEnd({ response: text, ok: true })
+          }, 30)
+          await new Promise((r) => setTimeout(r, 50))
+        },
+        async stop() {}, async close() {}
+      }
+    }
+  }
+  const makeQWorker = (file, ms, fail) => ({
+    id: 'wq', label: 'wq',
+    async probe() { return { ok: true, detail: '' } },
+    async start({ workdir, events }) {
+      setTimeout(() => {
+        fs.writeFileSync(path.join(workdir, file), `${file} v2\n`)
+        if (fail) events.onTurnEnd({ response: `${file} 改完但收尾失败`, ok: false, error: 'boom: fast fail' })
+        else events.onTurnEnd({ response: `已升级 ${file}`, ok: true })
+      }, ms)
+      return { sessionId: 's_wq', async send() {}, async stop() {}, async close() {} }
+    }
+  })
+  const runnerQ = new TaskRunner(store, new Map([
+    ['leadQ', leaderQ],
+    ['wqf', { ...makeQWorker('q1.txt', 60, true), id: 'wqf', label: 'wqf' }],
+    ['wqs', { ...makeQWorker('q2.txt', 2000, false), id: 'wqs', label: 'wqs' }],
+    ['wqr', { ...makeQWorker('q3.txt', 60, false), id: 'wqr', label: 'wqr' }]
+  ]), () => ({ concurrency: 1, mode: 'yolo', notify: false, workerConcurrency: 3, maxRetryAttempts: 0 }))
+  runnerQ.attachTeam(() => teamQ)
+  leaderTaskQ = store.create({ title: '提前失败改派', prompt: '升级 q1/q2/q3', workdir: repoQ, backend: 'leadQ', agentId: 'LQ' })
+  runnerQ.enqueue(leaderTaskQ)
+  const tQ = Date.now()
+  while (Date.now() - tQ < 30000) {
+    const t = store.get(leaderTaskQ.id)
+    if (t.status === 'done' || t.status === 'failed') break
+    await new Promise((r) => setTimeout(r, 150))
+  }
+  const finQ = store.get(leaderTaskQ.id)
+  assert(finQ.status === 'done', `场景 Q：领队 done（${finQ.status}${finQ.error ? ' ' + finQ.error : ''}）`)
+  assert(earlyFeedbacksQ.length === 1, `场景 Q：恰好一次提前失败回报（${earlyFeedbacksQ.length}）`)
+  assert(fullFeedbacksQ.length === 1, `场景 Q：恰好一次统一完整回灌（${fullFeedbacksQ.length}）`)
+  const childrenQ = store.list().filter((t) => t.parentTaskId === leaderTaskQ.id)
+  assert(childrenQ.length === 3, `场景 Q：三个子单（快失败/慢/改派；实际 ${childrenQ.length}）`)
+  assert(childrenQ.every((c) => ['done', 'failed'].includes(c.status)), '场景 Q：全部子单到达终态')
+  // 送达回执：失败单在提前返回时就被标记（早于慢单在统一回灌时的标记）——慢单未被提前误标
+  const fastQ = childrenQ.find((c) => c.agentId === 'WQF')
+  const slowQ = childrenQ.find((c) => c.agentId === 'WQS')
+  const repairQ = childrenQ.find((c) => c.agentId === 'WQR')
+  assert(!!fastQ?.delegateDeliveredAt && !!slowQ?.delegateDeliveredAt && !!repairQ?.delegateDeliveredAt
+    && fastQ.delegateDeliveredAt < slowQ.delegateDeliveredAt && fastQ.delegateDeliveredAt < repairQ.delegateDeliveredAt,
+    '场景 Q：delegateDeliveredAt 先标失败单（提前返回时），慢单/改派单晚于统一回灌（未被误标）')
+  // 失败单只在提前回报里回灌一次，完整回灌只含慢单与改派单（单号顺延 #2/#3）
+  const fullVisibleQ = workerVisibleSegment(fullFeedbacksQ[0])
+  assert(fullVisibleQ.includes('单号 #2') && fullVisibleQ.includes('单号 #3') && !fullVisibleQ.includes('单号 #1'), '场景 Q：完整回灌单号顺延，失败单不重复回灌')
+  assert(finQ.roundsUsed === 2, `场景 Q：两轮派发各计一轮（roundsUsed=${finQ.roundsUsed}）`)
+  const ibQ = finQ.integration?.branch
+  assert(!!ibQ, `场景 Q：集成分支 ${ibQ ?? '无'}`)
+  assert(execSync(`git show ${ibQ}:q1.txt`, { cwd: repoQ, encoding: 'utf8' }).includes('q1.txt v2'), '场景 Q：失败单的实际改动合入集成分支')
+  assert(execSync(`git show ${ibQ}:q2.txt`, { cwd: repoQ, encoding: 'utf8' }).includes('q2.txt v2'), '场景 Q：慢单改动随统一回灌后合入')
+  assert(execSync(`git show ${ibQ}:q3.txt`, { cwd: repoQ, encoding: 'utf8' }).includes('q3.txt v2'), '场景 Q：改派单改动合入集成分支')
+}
+
+// ================= 场景 R：失败单提前返回 + 领队不改派（继续等待）→ 不提前退出、完整回灌不扣轮次 =================
+{
+  const repoR = fs.mkdtempSync(path.join(os.tmpdir(), 'dele-r-repo-'))
+  fs.writeFileSync(path.join(repoR, 'r1.txt'), 'r1 v1\n')
+  fs.writeFileSync(path.join(repoR, 'r2.txt'), 'r2 v1\n')
+  execSync('git init -q -b main && git add -A && git -c user.email=t@t -c user.name=t commit -qm init', { cwd: repoR })
+  const teamR = [
+    { id: 'LR', name: 'BossR', backend: 'leadR', role: '领队', systemPrompt: '', subordinates: ['WRF', 'WRS'] },
+    { id: 'WRF', name: 'FastR', backend: 'wrf', role: '快队员', systemPrompt: '' },
+    { id: 'WRS', name: 'SlowR', backend: 'wrs', role: '慢队员', systemPrompt: '' }
+  ]
+  const earlyFeedbacksR = []
+  const fullFeedbacksR = []
+  let leaderTaskR = null
+  const leaderR = {
+    id: 'leadR', label: 'leadR',
+    async probe() { return { ok: true, detail: '' } },
+    async start({ events: rawEvents, turn }) {
+      const scoped = scopedCallbacks(rawEvents, turn)
+      const events = scoped.events
+      setTimeout(() => {
+        const text = '并行派两单。\n<delegate to="FastR">把 r1.txt 升级到 v2</delegate>\n<delegate to="SlowR">把 r2.txt 升级到 v2</delegate>'
+        events.onEvent({ ts: Date.now(), kind: 'final', text })
+        events.onTurnEnd({ response: '已派活。', delegationText: text, ok: true })
+      }, 30)
+      return {
+        sessionId: 's_leadR', turnScoped: true,
+        async send(content, nextTurn) {
+          scoped.setTurn(nextTurn)
+          setTimeout(() => {
+            if (content.includes('部分派单提前失败回报')) {
+              earlyFeedbacksR.push(content)
+              // 不改派：自行记下失败，等待其余在途单完成
+              const text = '失败单暂不补派，先自行记录，等待其余派单完成。'
+              events.onEvent({ ts: Date.now(), kind: 'final', text })
+              events.onTurnEnd({ response: text, ok: true })
+              return
+            }
+            if (content.includes('结果汇报')) {
+              fullFeedbacksR.push(content)
+              const text = '最终总结：r1 失败已记录，r2 已完成。'
+              events.onEvent({ ts: Date.now(), kind: 'final', text })
+              events.onTurnEnd({ response: text, ok: true })
+              return
+            }
+            events.onTurnEnd({ response: '继续等待', ok: true })
+          }, 30)
+          await new Promise((r) => setTimeout(r, 50))
+        },
+        async stop() {}, async close() {}
+      }
+    }
+  }
+  const makeRWorker = (file, ms, fail) => ({
+    id: 'wr', label: 'wr',
+    async probe() { return { ok: true, detail: '' } },
+    async start({ workdir, events }) {
+      setTimeout(() => {
+        fs.writeFileSync(path.join(workdir, file), `${file} v2\n`)
+        if (fail) events.onTurnEnd({ response: `${file} 改完但收尾失败`, ok: false, error: 'boom: fast fail' })
+        else events.onTurnEnd({ response: `已升级 ${file}`, ok: true })
+      }, ms)
+      return { sessionId: 's_wr', async send() {}, async stop() {}, async close() {} }
+    }
+  })
+  const runnerR = new TaskRunner(store, new Map([
+    ['leadR', leaderR],
+    ['wrf', { ...makeRWorker('r1.txt', 60, true), id: 'wrf', label: 'wrf' }],
+    ['wrs', { ...makeRWorker('r2.txt', 1800, false), id: 'wrs', label: 'wrs' }]
+  ]), () => ({ concurrency: 1, mode: 'yolo', notify: false, workerConcurrency: 2, maxRetryAttempts: 0 }))
+  runnerR.attachTeam(() => teamR)
+  leaderTaskR = store.create({ title: '提前失败不改派', prompt: '升级 r1/r2', workdir: repoR, backend: 'leadR', agentId: 'LR' })
+  runnerR.enqueue(leaderTaskR)
+  const tR = Date.now()
+  while (Date.now() - tR < 30000) {
+    const t = store.get(leaderTaskR.id)
+    if (t.status === 'done' || t.status === 'failed') break
+    await new Promise((r) => setTimeout(r, 150))
+  }
+  const finR = store.get(leaderTaskR.id)
+  assert(finR.status === 'done', `场景 R：领队 done（${finR.status}${finR.error ? ' ' + finR.error : ''}）`)
+  assert(earlyFeedbacksR.length === 1, `场景 R：恰好一次提前失败回报（${earlyFeedbacksR.length}）`)
+  assert(fullFeedbacksR.length === 1, `场景 R：循环未提前退出，慢单完成后恰好一次完整回灌（${fullFeedbacksR.length}）`)
+  assert(finR.roundsUsed === 1, `场景 R：不改派不重复扣轮次（roundsUsed=${finR.roundsUsed}）`)
+  const fullVisibleR = workerVisibleSegment(fullFeedbacksR[0])
+  assert(fullVisibleR.includes('SlowR') && fullVisibleR.includes('单号 #2'), '场景 R：完整回灌含慢单结果（单号顺延 #2）')
+  const ibR = finR.integration?.branch
+  assert(!!ibR, `场景 R：集成分支 ${ibR ?? '无'}`)
+  assert(execSync(`git show ${ibR}:r1.txt`, { cwd: repoR, encoding: 'utf8' }).includes('r1.txt v2'), '场景 R：失败单改动照常合入')
+  assert(execSync(`git show ${ibR}:r2.txt`, { cwd: repoR, encoding: 'utf8' }).includes('r2.txt v2'), '场景 R：慢单改动合入')
+}
+
+// ================= 场景 S：无失败（快 done + 慢 done）→ 不提前返回，全部完成后仅 1 次完整回灌 =================
+{
+  const repoS = fs.mkdtempSync(path.join(os.tmpdir(), 'dele-s-repo-'))
+  fs.writeFileSync(path.join(repoS, 's1.txt'), 's1 v1\n')
+  fs.writeFileSync(path.join(repoS, 's2.txt'), 's2 v1\n')
+  execSync('git init -q -b main && git add -A && git -c user.email=t@t -c user.name=t commit -qm init', { cwd: repoS })
+  const teamS = [
+    { id: 'LS', name: 'BossS', backend: 'leadS', role: '领队', systemPrompt: '', subordinates: ['WSF', 'WSS'] },
+    { id: 'WSF', name: 'FastS', backend: 'wsf', role: '快队员', systemPrompt: '' },
+    { id: 'WSS', name: 'SlowS', backend: 'wss', role: '慢队员', systemPrompt: '' }
+  ]
+  const earlyFeedbacksS = []
+  const fullFeedbacksS = []
+  let leaderTaskS = null
+  const leaderS = {
+    id: 'leadS', label: 'leadS',
+    async probe() { return { ok: true, detail: '' } },
+    async start({ events: rawEvents, turn }) {
+      const scoped = scopedCallbacks(rawEvents, turn)
+      const events = scoped.events
+      setTimeout(() => {
+        const text = '并行派两单。\n<delegate to="FastS">把 s1.txt 升级到 v2</delegate>\n<delegate to="SlowS">把 s2.txt 升级到 v2</delegate>'
+        events.onEvent({ ts: Date.now(), kind: 'final', text })
+        events.onTurnEnd({ response: '已派活。', delegationText: text, ok: true })
+      }, 30)
+      return {
+        sessionId: 's_leadS', turnScoped: true,
+        async send(content, nextTurn) {
+          scoped.setTurn(nextTurn)
+          setTimeout(() => {
+            if (content.includes('部分派单提前失败回报')) earlyFeedbacksS.push(content)
+            if (content.includes('结果汇报')) fullFeedbacksS.push(content)
+            const text = '最终总结：s1/s2 均已升级。'
+            events.onEvent({ ts: Date.now(), kind: 'final', text })
+            events.onTurnEnd({ response: text, ok: true })
+          }, 30)
+          await new Promise((r) => setTimeout(r, 50))
+        },
+        async stop() {}, async close() {}
+      }
+    }
+  }
+  const makeSWorker = (file, ms) => ({
+    id: 'ws', label: 'ws',
+    async probe() { return { ok: true, detail: '' } },
+    async start({ workdir, events }) {
+      setTimeout(() => {
+        fs.writeFileSync(path.join(workdir, file), `${file} v2\n`)
+        events.onTurnEnd({ response: `已升级 ${file}`, ok: true })
+      }, ms)
+      return { sessionId: 's_ws', async send() {}, async stop() {}, async close() {} }
+    }
+  })
+  const runnerS = new TaskRunner(store, new Map([
+    ['leadS', leaderS],
+    ['wsf', { ...makeSWorker('s1.txt', 60), id: 'wsf', label: 'wsf' }],
+    ['wss', { ...makeSWorker('s2.txt', 1800), id: 'wss', label: 'wss' }]
+  ]), () => ({ concurrency: 1, mode: 'yolo', notify: false, workerConcurrency: 2 }))
+  runnerS.attachTeam(() => teamS)
+  leaderTaskS = store.create({ title: '无失败不提前', prompt: '升级 s1/s2', workdir: repoS, backend: 'leadS', agentId: 'LS' })
+  runnerS.enqueue(leaderTaskS)
+  const tS = Date.now()
+  while (Date.now() - tS < 30000) {
+    const t = store.get(leaderTaskS.id)
+    if (t.status === 'done' || t.status === 'failed') break
+    await new Promise((r) => setTimeout(r, 150))
+  }
+  const finS = store.get(leaderTaskS.id)
+  assert(finS.status === 'done', `场景 S：领队 done（${finS.status}${finS.error ? ' ' + finS.error : ''}）`)
+  assert(earlyFeedbacksS.length === 0, `场景 S：无失败绝不提前返回（提前回报 ${earlyFeedbacksS.length} 次）`)
+  assert(fullFeedbacksS.length === 1, `场景 S：全部完成后仅 1 次完整回灌（实际 ${fullFeedbacksS.length}）`)
+  const fullVisibleS = workerVisibleSegment(fullFeedbacksS[0] ?? '')
+  assert(fullVisibleS.includes('FastS') && fullVisibleS.includes('SlowS'), '场景 S：完整回灌同时含快单与慢单')
+  const ibS = finS.integration?.branch
+  assert(!!ibS && execSync(`git show ${ibS}:s1.txt`, { cwd: repoS, encoding: 'utf8' }).includes('s1.txt v2') && execSync(`git show ${ibS}:s2.txt`, { cwd: repoS, encoding: 'utf8' }).includes('s2.txt v2'), '场景 S：两单改动都合入集成分支')
+}
+
+// ================= 场景 T：单轮预算下失败单提前返回（提示预算已尽）→ 预算收尾等慢单完成并集成 =================
+{
+  const repoT = fs.mkdtempSync(path.join(os.tmpdir(), 'dele-t-repo-'))
+  fs.writeFileSync(path.join(repoT, 't1.txt'), 't1 v1\n')
+  fs.writeFileSync(path.join(repoT, 't2.txt'), 't2 v1\n')
+  execSync('git init -q -b main && git add -A && git -c user.email=t@t -c user.name=t commit -qm init', { cwd: repoT })
+  const teamT = [
+    { id: 'LT', name: 'BossT', backend: 'leadT', role: '领队', systemPrompt: '', subordinates: ['WTF', 'WTS'] },
+    { id: 'WTF', name: 'FastT', backend: 'wtf', role: '快队员', systemPrompt: '' },
+    { id: 'WTS', name: 'SlowT', backend: 'wts', role: '慢队员', systemPrompt: '' }
+  ]
+  const earlyFeedbacksT = []
+  const tailFeedbacksT = []
+  let leaderTaskT = null
+  const leaderT = {
+    id: 'leadT', label: 'leadT',
+    async probe() { return { ok: true, detail: '' } },
+    async start({ events: rawEvents, turn }) {
+      const scoped = scopedCallbacks(rawEvents, turn)
+      const events = scoped.events
+      setTimeout(() => {
+        const text = '并行派两单。\n<delegate to="FastT">把 t1.txt 升级到 v2</delegate>\n<delegate to="SlowT">把 t2.txt 升级到 v2</delegate>'
+        events.onEvent({ ts: Date.now(), kind: 'final', text })
+        events.onTurnEnd({ response: '已派活。', delegationText: text, ok: true })
+      }, 30)
+      return {
+        sessionId: 's_leadT', turnScoped: true,
+        async send(content, nextTurn) {
+          scoped.setTurn(nextTurn)
+          setTimeout(() => {
+            if (content.includes('部分派单提前失败回报')) {
+              earlyFeedbacksT.push(content)
+              assert(content.includes('委派轮数预算已用完') && content.includes('不要再输出派发标记'), '场景 T：提前回报明确预算已尽、新派单不受理')
+              assert(content.includes('请勿现在输出最终任务总结') && content.includes('预算收尾'), '场景 T：提前回报防提前总结并预告预算收尾')
+              const text = '预算已尽，失败单自行记录，等待收尾。'
+              events.onEvent({ ts: Date.now(), kind: 'final', text })
+              events.onTurnEnd({ response: text, ok: true })
+              return
+            }
+            if (content.includes('预算收尾')) {
+              tailFeedbacksT.push(content)
+              const text = '最终总结：预算收尾完成。'
+              events.onEvent({ ts: Date.now(), kind: 'final', text })
+              events.onTurnEnd({ response: text, ok: true })
+              return
+            }
+            events.onTurnEnd({ response: '继续等待', ok: true })
+          }, 30)
+          await new Promise((r) => setTimeout(r, 50))
+        },
+        async stop() {}, async close() {}
+      }
+    }
+  }
+  const makeTWorker = (file, ms, fail) => ({
+    id: 'wt', label: 'wt',
+    async probe() { return { ok: true, detail: '' } },
+    async start({ workdir, events }) {
+      setTimeout(() => {
+        fs.writeFileSync(path.join(workdir, file), `${file} v2\n`)
+        if (fail) events.onTurnEnd({ response: `${file} 改完但收尾失败`, ok: false, error: 'boom: fast fail' })
+        else events.onTurnEnd({ response: `已升级 ${file}`, ok: true })
+      }, ms)
+      return { sessionId: 's_wt', async send() {}, async stop() {}, async close() {} }
+    }
+  })
+  const runnerT = new TaskRunner(store, new Map([
+    ['leadT', leaderT],
+    ['wtf', { ...makeTWorker('t1.txt', 60, true), id: 'wtf', label: 'wtf' }],
+    ['wts', { ...makeTWorker('t2.txt', 1800, false), id: 'wts', label: 'wts' }]
+  ]), () => ({ concurrency: 1, mode: 'yolo', notify: false, workerConcurrency: 2, maxRetryAttempts: 0, delegateMaxRounds: 1 }))
+  runnerT.attachTeam(() => teamT)
+  leaderTaskT = store.create({ title: '单轮预算提前失败', prompt: '升级 t1/t2', workdir: repoT, backend: 'leadT', agentId: 'LT' })
+  runnerT.enqueue(leaderTaskT)
+  const tT = Date.now()
+  while (Date.now() - tT < 30000) {
+    const t = store.get(leaderTaskT.id)
+    if (t.status === 'done' || t.status === 'failed') break
+    await new Promise((r) => setTimeout(r, 150))
+  }
+  const finT = store.get(leaderTaskT.id)
+  assert(finT.status === 'done', `场景 T：领队 done（${finT.status}${finT.error ? ' ' + finT.error : ''}）`)
+  assert(earlyFeedbacksT.length === 1, `场景 T：恰好一次提前失败回报（${earlyFeedbacksT.length}）`)
+  assert(tailFeedbacksT.length === 1, `场景 T：领队回复后进入预算收尾等慢单完成（预算收尾回灌 ${tailFeedbacksT.length} 次）`)
+  assert(tailFeedbacksT[0].includes('SlowT') && tailFeedbacksT[0].includes('单号 #2'), '场景 T：预算收尾回灌含慢单结果（单号顺延 #2）')
+  assert(finT.roundsUsed === 1, `场景 T：单轮预算只计一轮（roundsUsed=${finT.roundsUsed}）`)
+  const ibT = finT.integration?.branch
+  assert(!!ibT, `场景 T：集成分支 ${ibT ?? '无'}`)
+  assert(execSync(`git show ${ibT}:t1.txt`, { cwd: repoT, encoding: 'utf8' }).includes('t1.txt v2'), '场景 T：失败单改动合入集成分支')
+  assert(execSync(`git show ${ibT}:t2.txt`, { cwd: repoT, encoding: 'utf8' }).includes('t2.txt v2'), '场景 T：慢单改动经预算收尾合入集成分支')
+}
+if (prevIdleMs === undefined) delete process.env.AGENTDECK_TURN_IDLE_MS
+else process.env.AGENTDECK_TURN_IDLE_MS = prevIdleMs
+
 console.log('\n✅ DELEGATION SMOKE PASSED (v2 + review flow)')
 process.exit(0)

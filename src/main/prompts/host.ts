@@ -8,10 +8,13 @@ import type { AgentLike } from '../delegate'
 import type { LargeRepoHint } from '../git'
 import {
   CHILD_BACKGROUND_MAX,
+  EARLY_FAILURE_PROMPT_HEADER,
   REPORT_INLINE_MAX,
   REPORT_PROMPT_HEADER,
+  formatPendingChildrenNotice,
   isCaptainLike,
-  rejectHandlingGuide
+  rejectHandlingGuide,
+  type PendingChildSummary
 } from './delegation'
 
 export type HostRoleKind = 'leader' | 'worker' | 'solo' | 'office' | 'council'
@@ -193,7 +196,7 @@ export function buildHostFraming(input: HostFramingInput): string {
         .map((sub) => `${sub.name}（${sub.backend}${sub.role ? '，' + sub.role : ''}${sub.sharedWorkspace ? '，只读共享' : ''}${sub.note ? '，' + sub.note : ''}）`)
         .join('；')
       toolLines.push(`- 初始可驱使队员：${rosterBrief}${maxRounds ? `（单领队轮数上限 ${maxRounds} 轮；动态调整编制后以首条消息、状态锚点与 \`agentdeck_context\` 为准）` : '（动态调整编制后以首条消息、状态锚点与 `agentdeck_context` 为准）'}`)
-      toolLines.push('- 派单请调用 `agentdeck_dispatch_worker`：支持对同一队员在同回合并行派发多张不同指令的子单（各自独立会话与隔离 worktree）；校验结果同步返回、可当场改派。派发细节见下方派发约定；全部派完后直接结束回复，系统会在子单全部终态后自动回灌。')
+      toolLines.push('- 派单请调用 `agentdeck_dispatch_worker`：支持对同一队员在同回合并行派发多张不同指令的子单（各自独立会话与隔离 worktree）；校验结果同步返回、可当场改派。派发细节见下方派发约定；全部派完后直接结束回复，系统会在子单全部终态后自动回灌；期间若有子单提前失败，失败单会先行回灌供你及时处理（其余在途子单继续推进）。')
       toolLines.push('- 收到队员结果回灌后：用 `agentdeck_submit_review` 审核 done 子单，用 `agentdeck_read_report` 翻阅超长报告全文，可选用 `agentdeck_record_round` 记录本轮评估。')
       if (peers.length > 0) {
         toolLines.push(`- 跨队长咨询（只要意见不派活）：可调用 \`agentdeck_consult_captain\`，对象：${peers.map((p) => `${p.name}（${p.backend}）`).join('、')}。`)
@@ -293,7 +296,7 @@ ${roster}
 - 指令只写增量与仓库相对路径：系统会自动附带你的任务原文前 ${CHILD_BACKGROUND_MAX} 字作为背景，超长时把本单关键约束写进 \`prompt\`。
 - 回灌规则：子单结果不超过 ${REPORT_INLINE_MAX} 字时整段回灌；超过时回灌 git 改动摘录，需要读完整报告时调用 \`agentdeck_read_report\`，预计结果很长且只需压缩结论时传 \`summary: true\`。
 - 可选参数：大仓只触达明确目录时可传 \`sparse: ["目录1", "目录2"]\`；复杂任务可传 \`thinking\` 覆盖队员思考强度。
-- 即时校验与收尾：工具会同步返回接单状态或拒因；提交完本批派单后直接结束回复，系统会在全部子单终态后自动发起下一轮回灌。
+- 即时校验与收尾：工具会同步返回接单状态或拒因；提交完本批派单后直接结束回复，系统会在全部子单终态后自动发起下一轮回灌；期间若有子单提前失败，失败单会先行回灌供你及时处理（其余在途子单继续推进，全部完成后统一回灌）。
 - 你的身份设定优先于本约定：琐碎小事自己做，身份设定排除的派发动作不做。${consultSection}`
 }
 
@@ -364,12 +367,49 @@ export function buildMcpReportFeedback(
   return [header, `${report}${rejectNotice}`, next, opts.anchor ?? ''].filter(Boolean).join('\n\n')
 }
 
-/** MCP 模式下的兜底拒单回灌（仅当异步或回合末扫尾出现未同步送达的拒单时使用） */
-export function buildMcpRejectionFeedbackPrompt(rejectLines: string[], rosterText: string, anchor?: string): string {
+/** MCP 模式下的兜底拒单回灌（仅当异步或回合末扫尾出现未同步送达的拒单时使用）。
+ *  pending 非空时附带「尚未汇总的其它派单」与防提前总结提醒；不传/为空时输出与旧版逐字一致 */
+export function buildMcpRejectionFeedbackPrompt(rejectLines: string[], rosterText: string, anchor?: string, pending?: ReadonlyArray<PendingChildSummary>): string {
+  const pendingNotice = pending?.length ? `\n\n${formatPendingChildrenNotice(pending)}` : ''
+  const waitReminder = pending?.length
+    ? '\n还有其余派单尚未完成，请勿现在输出最终总结；处理完毕后直接结束本回合，系统会在其余派单全部完成后统一回灌结果。'
+    : ''
   const body = `【系统】以下派单没有被执行，队员没有收到任何指令：\n${rejectLines.map((r) => `- ${r}`).join('\n')}\n\n` +
-    `${rejectHandlingGuide(rejectLines)}\n你的队员名单：${rosterText || '（空，无人可派）'}\n\n` +
-    '【下一步】按拒因处理：调用 `agentdeck_dispatch_worker` 改派、自己完成，或在最终总结里列为未完成；可选调用 `agentdeck_record_round` 留痕。'
+    `${rejectHandlingGuide(rejectLines)}\n你的队员名单：${rosterText || '（空，无人可派）'}${pendingNotice}\n\n` +
+    '【下一步】按拒因处理：调用 `agentdeck_dispatch_worker` 改派、自己完成，或在最终总结里列为未完成；可选调用 `agentdeck_record_round` 留痕。' +
+    waitReminder
   return anchor ? `${body}\n\n${anchor}` : body
+}
+
+/** MCP 模式下的提前失败回报（零 XML 协议标记）：失败单先行回灌 + 在途单说明。
+ *  不引导 agentdeck_submit_review（本批只有失败单，没有可审核的 done 单）；预算已尽时
+ *  关闸提示改自行补做。anchor 可选拼在末尾（防自动压缩状态锚点） */
+export function buildMcpEarlyFailureFeedback(
+  report: string,
+  pending: ReadonlyArray<PendingChildSummary>,
+  rejectNotice: string,
+  opts: { budgetExhausted?: boolean; anchor?: string } = {}
+): string {
+  const reason = '以下派单已执行失败，为避免等待其余在途派单过久，系统先行将失败单返回给你及时处置；全部派单尚未完成，切勿误以为本轮已全部结束。'
+  const pendingNotice = formatPendingChildrenNotice(pending)
+  const step2 = opts.budgetExhausted
+    ? '2. 委派轮数预算已用完，不要再调用 `agentdeck_dispatch_worker`；请先自行补做失败单的工作或记录待收尾处理（不要重派仍在途的其它派单）。'
+    : '2. 仅针对失败单处理：调用 `agentdeck_dispatch_worker` 改派新单、自行补做，或记录放弃原因（不要重派仍在途的其它派单）。'
+  const step3 = opts.budgetExhausted
+    ? '3. 还有其余派单尚未完成，请勿现在输出最终任务总结；处理完毕后直接结束本回合，系统会在其余派单全部完成后统一回灌结果，并发预算收尾汇报。'
+    : '3. 还有其余派单尚未完成，请勿现在输出最终任务总结；改派或处理完毕（或决定暂不补派继续等待）后直接结束本回合，系统会在其余派单全部完成后统一回灌结果。'
+  const next = [
+    '【下一步】',
+    '1. 可选：调用 `agentdeck_read_report({ seq })` 查阅失败单完整错误日志，或调用 `agentdeck_record_round` 记录本轮评估（本次提前回报不含已完成单，无需调用 `agentdeck_submit_review`）。',
+    step2,
+    step3
+  ].join('\n')
+  const body = [
+    EARLY_FAILURE_PROMPT_HEADER,
+    `${reason}\n\n${report}${pendingNotice ? `\n\n${pendingNotice}` : ''}${rejectNotice}`,
+    next
+  ].join('\n\n')
+  return opts.anchor ? `${body}\n\n${opts.anchor}` : body
 }
 
 /** MCP 模式下的政策护栏早退回灌 */
