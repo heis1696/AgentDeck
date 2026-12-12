@@ -1,6 +1,7 @@
 import type { Task, ThinkingLevel, ThinkingSource } from '../../shared/types'
+import type { PendingFollowUpAddInput, SendFollowUpNowInput } from '../../shared/contracts'
 import type { UserQuestionSubmitInput } from '../../shared/user-question'
-import { answerUserQuestion, bridge } from './api'
+import { answerUserQuestion, bridge, enqueueTaskFollowUp, removeTaskPendingFollowUp, sendTaskFollowUpNow, updateTaskPendingFollowUp } from './api'
 
 /** Renderer task commands. Components pass domain values, not IPC payloads. */
 export const taskService = {
@@ -12,6 +13,10 @@ export const taskService = {
   retry: (taskId: string) => bridge.tasks.retry(taskId),
   delete: (taskId: string) => bridge.tasks.delete(taskId),
   followUp: (taskId: string, content: string, opts?: { relay?: boolean; wait?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean }) => bridge.tasks.followUp(taskId, content, opts),
+  enqueueFollowUp: (taskId: string, input: PendingFollowUpAddInput) => enqueueTaskFollowUp(taskId, input),
+  updatePendingFollowUp: (taskId: string, itemId: string, content: string) => updateTaskPendingFollowUp(taskId, itemId, content),
+  removePendingFollowUp: (taskId: string, itemId?: string) => removeTaskPendingFollowUp(taskId, itemId),
+  sendFollowUpNow: (taskId: string, input: SendFollowUpNowInput) => sendTaskFollowUpNow(taskId, input),
   rewind: (taskId: string, toSeq: number) => bridge.tasks.rewind(taskId, toSeq),
   rename: (taskId: string, title: string) => bridge.tasks.rename(taskId, title),
   duplicate: (task: Task) => bridge.tasks.create({

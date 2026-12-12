@@ -25,7 +25,7 @@ import type {
   SkillsFromUrlResult,
   SkillsShEntry
 } from '../shared/extensions'
-import type { AgentDeckApi, AgentInfo, AgentModelCatalog, AgentRevisionRecord, FileDiffResult, GoalCheckpointInput, GoalCreateInput, IpcResult, IssueForkInput, IssueForkResult, IssueTransferInput, IssueTransferPreview, IssueTransferResult, MeetingCreateInput, PermissionRequest, PresetInfo, RuleScope, SidecarSnapshot, TaskCreateInput, UpdateChannel, UpdateStateSnapshot, WorkerReviewRecord, WorkerReviewSummary, WorktreePruneOptions, WorkspaceEntriesResult, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult } from '../shared/contracts'
+import type { AgentDeckApi, AgentInfo, AgentModelCatalog, AgentRevisionRecord, FileDiffResult, GoalCheckpointInput, GoalCreateInput, IpcResult, IssueForkInput, IssueForkResult, IssueTransferInput, IssueTransferPreview, IssueTransferResult, MeetingCreateInput, PendingFollowUpAddInput, PendingFollowUpAddResult, PermissionRequest, PresetInfo, RuleScope, SendFollowUpNowInput, SendFollowUpNowResult, SidecarSnapshot, TaskCreateInput, UpdateChannel, UpdateStateSnapshot, WorkerReviewRecord, WorkerReviewSummary, WorktreePruneOptions, WorkspaceEntriesResult, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult } from '../shared/contracts'
 import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, OAuthStatusResult, PresetProbeResult, SubscriptionAccountView, SubscriptionProvider } from '../shared/subscriptions'
 
 // 就绪屏障（启动契约，与主进程 initMain 的 app:ready 对应）：窗口先出、壳先画，
@@ -60,6 +60,14 @@ const api: AgentDeckApi = {
     cancel: (id: string, reason?: string) => invoke('tasks:cancel', id, reason) as Promise<{ ok: boolean; error?: string; warning?: string }>,
     followUp: (id: string, content: string, opts?: { relay?: boolean; collectFinal?: boolean; wait?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean }) =>
       invoke('tasks:followup', id, content, opts) as Promise<{ ok: boolean; error?: string }>,
+    enqueueFollowUp: (id: string, input: PendingFollowUpAddInput) =>
+      invoke('tasks:followup-queue-add', id, input) as Promise<PendingFollowUpAddResult>,
+    updatePendingFollowUp: (id: string, itemId: string, content: string) =>
+      invoke('tasks:followup-queue-update', id, itemId, content) as Promise<IpcResult>,
+    removePendingFollowUp: (id: string, itemId?: string) =>
+      invoke('tasks:followup-queue-remove', id, itemId) as Promise<IpcResult>,
+    sendFollowUpNow: (id: string, input: SendFollowUpNowInput) =>
+      invoke('tasks:followup-send-now', id, input) as Promise<SendFollowUpNowResult>,
     delete: (id: string) => invoke('tasks:delete', id) as Promise<{ ok: boolean; error?: string }>,
     retry: (id: string) => invoke('tasks:retry', id) as Promise<{ ok: boolean; error?: string }>,
     move: (id: string, status: Task['status']) => invoke('tasks:move', id, status) as Promise<{ ok: boolean; error?: string }>,
