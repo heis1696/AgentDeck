@@ -1,4 +1,5 @@
 import type { IpcContext } from './context'
+import { registerAgyAccountIpc } from './agy-account'
 import { registerCatalogIpc } from './catalog'
 import { registerExtensionsIpc } from './extensions'
 import { registerGoalIpc } from './goals'
@@ -24,6 +25,7 @@ export function registerIpcHandlers(ctx: IpcContext) {
   registerSkillsIpc(ctx)
   registerExtensionsIpc(ctx)
   registerSubscriptionsIpc(ctx)
+  registerAgyAccountIpc(ctx)
   registerSystemIpc(ctx)
   registerUpdatesIpc(ctx)
   registerWorkspaceIpc(ctx)

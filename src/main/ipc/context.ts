@@ -14,6 +14,7 @@ import type { SidecarManager } from '../sidecar'
 import type { HotUpdater } from '../hot/updater'
 import type { TriageBroker } from '../thinking-triage'
 import type { SubscriptionManager } from '../subscriptions'
+import type { AgyAccountManager } from '../backends/agy-account'
 import type { AgentRevisionStore, TeamEvolutionService, WorkerReviewStore } from '../team-evolution'
 import type { InnerCouncilService } from '../inner-council'
 
@@ -39,6 +40,8 @@ export interface IpcContext {
   readonly triageBroker?: TriageBroker
   /** Optional subscription/OAuth credential manager (usage quota & API preset probe). */
   readonly subscriptions?: SubscriptionManager
+  /** Optional agy CLI account switch manager (agy-account:* IPC; tests may inject a fake). */
+  readonly agyAccounts?: AgyAccountManager
   /** Optional team-evolution stores & service (worker reviews, agent revisions, clone/tune/rollback). */
   readonly workerReviewStore?: WorkerReviewStore
   readonly agentRevisionStore?: AgentRevisionStore

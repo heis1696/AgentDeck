@@ -713,6 +713,16 @@ usage、`session.error`、compaction/fork 状态是 durable 事件。若 server 
 - `subscriptions:updated` 广播 `{ accounts, threshold, alerts }`；账号视图和告警不包含凭证。每次成功刷新只推送新越线窗口，已提醒窗口和危险线持久化。配置账号后主进程每 30 分钟刷新。
 - `subscriptions:add-manual` 支持 `provider: 'glm'`、`region: 'cn' | 'intl'`，区域默认为 `cn`；`subscriptions:oauth-start` 支持 `antigravity`。
 
+### agy CLI 账号快捷切换（agy-account:*）
+
+- 面向本机 `agy` CLI（Antigravity）登录态的**手动**账号切换，走官方命令路线：`agy logout` → `agy login --no-browser` → 授权码经 stdin 写回。**每次切换需在浏览器完成一次 Google 授权；不读写 agy 凭据存储、不注入 token、不做自动轮换**（禁止按配额/429 自动切号）。
+- `agy-account:status` 返回 `{ installed, email }`（`agy login --status` 解析；未安装 → `installed: false`）。`agy-account:changed` 广播同结构状态（切换完成/取消/失败后主进程推送）。
+- `agy-account:switch-start(targetEmail?)` 启动一次切换：同一时间仅一个会话（新会话开始前自动取消旧会话）；已登录且就是目标账号（大小写不敏感）→ 直接返回 `done`，不执行 logout；否则已登录先 logout，再等 `agy login --no-browser` 打印授权 URL（15s 上限，超时 kill 并返回 `failed`）。到达 `awaiting_code` 时主进程用 `shell.openExternal` 代开带 `login_hint` 的授权页。会话闲置 10 分钟自动取消。
+- `agy-account:switch-submit(sessionId, code)` 把授权码（或整条回调 URL）写入登录进程 stdin，等进程退出（60s 上限）后以 `agy login --status` 复查：已登录 → `done` 且填 `email`，否则 `failed`（error 取进程输出末尾）。
+- `agy-account:switch-cancel(sessionId)` 手动取消（kill 进程、清会话）；会话不存在返回 `{ ok: false }`。
+- 守卫：存在 backend 为 `agy` 的运行中任务（任务直连 agy，或其队员 backend 为 agy）时，`switch-start` 拒绝并提示「有 agy 任务正在运行，请等其结束后再切换」；应用退出前清理残留登录进程。`targetEmail` 校验：字符串或缺省、≤254、含 `@`。
+
+
 ## 9. 会议历史水位与迁移失败语义（阶段 4）
 
 - 历史水位 0 是有效数据，不是尚未加载。首次读必须完成全量固定水位分页；afterVersion:0 是增量查询，不会返回缺省 version 的旧发言，不能用它代替初始化。后续增量不附旧 afterSequence 下界，稳定 ID/版本合并可接收旧发言的晚到更新。

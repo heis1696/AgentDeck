@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useState } from 'react'
-import { CheckCircle2, FolderSearch, KeyRound, Link2, LoaderCircle, Plus, RefreshCw, ShieldCheck, Trash2, Upload, Wifi, X, AlertTriangle, Edit3 } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { ArrowLeftRight, CheckCircle2, FolderSearch, KeyRound, Link2, LoaderCircle, Plus, RefreshCw, ShieldCheck, Trash2, Upload, UserCog, UserPlus, Wifi, X, AlertTriangle, Edit3 } from 'lucide-react'
 import { bridge, fmtTime, type ApiPresetInfo } from '../../api'
 import { useInteractionLayer } from '../../hooks/useInteractionLayer'
 import { ui } from '../../ui/interaction-center'
 import { DEFAULT_QUOTA_THRESHOLD, dangerousQuotaWindows, isValidQuotaThreshold, quotaWindowIsDangerous } from '../../../../shared/subscriptions'
-import type { OAuthStartResult, PresetProbeResult, SubscriptionAccountView, SubscriptionProvider, SubscriptionSource } from '../../../../shared/subscriptions'
+import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, PresetProbeResult, SubscriptionAccountView, SubscriptionProvider, SubscriptionSource } from '../../../../shared/subscriptions'
 
 const PROVIDER_META: Record<SubscriptionProvider, { label: string; hue: string }> = {
   claude: { label: 'Claude', hue: 'var(--backend-hue-3)' },
@@ -38,6 +38,18 @@ function formatAccountHeading(acc: SubscriptionAccountView, providerLabel: strin
   if (sepMatch) return sepMatch[1].trim()
   if (raw.toLowerCase() === providerLabel.toLowerCase()) return acc.email?.trim() ?? ''
   return raw
+}
+
+/** agy CLI 当前账号一行文案：检测中 / 未安装 / 未登录 / 当前邮箱 */
+function formatAgyStatusLine(status: AgyAccountStatus | null): string {
+  if (!status) return '检测中…'
+  if (!status.installed) return '未检测到 agy CLI'
+  return status.email ?? '未登录'
+}
+
+/** agy 切换会话是否仍在进行中（关闭弹窗前要据此 cancel，避免残留 logout / login 进程） */
+function agySessionActive(session: AgySwitchSessionView | null): boolean {
+  return !!session && (session.state === 'preparing' || session.state === 'awaiting_code' || session.state === 'exchanging')
 }
 
 export interface SubscriptionMonitorState {
@@ -79,6 +91,27 @@ export interface SubscriptionMonitorState {
   setManualAccountId: (v: string) => void
   manualSubmitting: boolean
   addManualToken: () => Promise<void>
+  /** agy CLI 账号快捷切换（手动切号：状态小块在 SubscriptionPanel，切换弹窗在 SubscriptionModals） */
+  agyAvailable: boolean
+  agyStatus: AgyAccountStatus | null
+  /** 当前账号查询在途（刷新按钮转圈用） */
+  agyRefreshing: boolean
+  /** 切换请求在途（switchStart / switchSubmit），提交按钮 disabled 用 */
+  agySubmitting: boolean
+  /** 切换进行中（preparing/awaiting_code/exchanging 或请求在途），期间所有切换按钮 disabled */
+  agySwitching: boolean
+  refreshAgyStatus: () => Promise<void>
+  /** 带确认文案的切换入口：确认后才开始切换 */
+  requestAgySwitch: (targetEmail?: string) => void
+  /** 失败后重试：按上次会话的目标邮箱重新 switchStart */
+  retryAgySwitch: () => Promise<void>
+  submitAgyCode: () => Promise<void>
+  /** 关闭弹窗；会话仍在进行中时先调 switchCancel */
+  closeAgySwitch: () => void
+  agyModalOpen: boolean
+  agySession: AgySwitchSessionView | null
+  agyCodeInput: string
+  setAgyCodeInput: (v: string) => void
   scanLocal: () => Promise<void>
   refreshQuota: (accountId?: string) => Promise<void>
   removeAccount: (account: SubscriptionAccountView) => Promise<void>
@@ -119,6 +152,17 @@ export function useSubscriptionMonitor(): SubscriptionMonitorState {
   const [manualSubmitting, setManualSubmitting] = useState(false)
   const [editingPreset, setEditingPreset] = useState<ApiPresetInfo | null>(null)
 
+  // agy CLI 账号快捷切换：只读状态快照 + 手动切换会话（不做自动轮换，只能由用户点击触发）
+  const agyApi = bridge.agyAccount
+  const [agyStatus, setAgyStatus] = useState<AgyAccountStatus | null>(null)
+  const [agyRefreshing, setAgyRefreshing] = useState(false)
+  const [agyModalOpen, setAgyModalOpen] = useState(false)
+  const [agySession, setAgySession] = useState<AgySwitchSessionView | null>(null)
+  const [agyCodeInput, setAgyCodeInput] = useState('')
+  const [agySubmitting, setAgySubmitting] = useState(false)
+  // 弹窗开关的同步镜像：start/submit 在途时用户可能关掉弹窗，回调里据此放弃 setState 并取消会话
+  const agyModalOpenRef = useRef(false)
+
   const reload = useCallback(async () => {
     if (!api) return
     const [accRes, presetRes] = await Promise.allSettled([api.list(), bridge.presets.list()])
@@ -136,6 +180,25 @@ export function useSubscriptionMonitor(): SubscriptionMonitorState {
     if (!isValidQuotaThreshold(value) || !api?.setThreshold) return
     void api.setThreshold(value).then(setThresholdState).catch(() => ui.toast.error('保存危险线失败'))
   }
+
+  // agy 当前账号：挂载时查一次 + 订阅主进程广播（agy-account:changed），卸载时解绑
+  useEffect(() => {
+    if (!agyApi) return
+    void agyApi.status().then(setAgyStatus).catch(() => {})
+    return agyApi.onStatus(setAgyStatus)
+  }, [agyApi])
+
+  const refreshAgyStatus = useCallback(async () => {
+    if (!agyApi) return
+    setAgyRefreshing(true)
+    try {
+      setAgyStatus(await agyApi.status())
+    } catch {
+      // 查询失败时保留上一次显示
+    } finally {
+      setAgyRefreshing(false)
+    }
+  }, [agyApi])
 
   // 轮询 loopback / pending OAuth 状态
   useEffect(() => {
@@ -316,6 +379,82 @@ export function useSubscriptionMonitor(): SubscriptionMonitorState {
     }
   }
 
+  const startAgySwitch = useCallback(async (targetEmail?: string) => {
+    if (!agyApi) return
+    agyModalOpenRef.current = true
+    setAgyModalOpen(true)
+    setAgySession(null)
+    setAgyCodeInput('')
+    setAgySubmitting(true)
+    try {
+      const res = await agyApi.switchStart(targetEmail)
+      // 等待期间弹窗已被关掉：静默取消刚建好的会话，避免残留登录进程
+      if (!agyModalOpenRef.current) {
+        if (res.sessionId) void agyApi.switchCancel(res.sessionId).catch(() => {})
+        return
+      }
+      setAgySession(res)
+      // 已是该账号的短路 done 也走同一刷新：更新当前账号显示 + 触发一次订阅配额刷新
+      if (res.state === 'done') {
+        void refreshAgyStatus()
+        void refreshQuota()
+      }
+    } catch (err) {
+      // reject（如「有 agy 任务正在运行」）：转成 failed 会话视图展示，可重试
+      if (!agyModalOpenRef.current) return
+      setAgySession({ sessionId: '', state: 'failed', targetEmail: targetEmail ?? null, authUrl: null, email: null, error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      setAgySubmitting(false)
+    }
+  }, [agyApi, refreshAgyStatus, refreshQuota])
+
+  const retryAgySwitch = useCallback(() => startAgySwitch(agySession?.targetEmail ?? undefined), [agySession?.targetEmail, startAgySwitch])
+
+  const submitAgyCode = useCallback(async () => {
+    const code = agyCodeInput.trim()
+    if (!agyApi || !agySession?.sessionId || !code) return
+    setAgySubmitting(true)
+    try {
+      const res = await agyApi.switchSubmit(agySession.sessionId, code)
+      if (!agyModalOpenRef.current) {
+        if (res.sessionId) void agyApi.switchCancel(res.sessionId).catch(() => {})
+        return
+      }
+      setAgySession(res)
+      setAgyCodeInput('')
+      if (res.state === 'done') {
+        void refreshAgyStatus()
+        void refreshQuota()
+      }
+    } catch (err) {
+      // 会话失效（如闲置 10 分钟被主进程自动取消）会 reject：转成 failed 视图，可重试而不卡在 exchanging
+      if (!agyModalOpenRef.current) return
+      const message = err instanceof Error ? err.message : String(err)
+      setAgySession((prev) => prev
+        ? { ...prev, state: 'failed', error: message }
+        : { sessionId: '', state: 'failed', targetEmail: null, authUrl: null, email: null, error: message })
+    } finally {
+      setAgySubmitting(false)
+    }
+  }, [agyApi, agySession?.sessionId, agyCodeInput, refreshAgyStatus, refreshQuota])
+
+  const closeAgySwitch = useCallback(() => {
+    // 会话仍在进行中：先通知主进程取消（kill 登录进程），再清本地弹窗状态
+    if (agyApi && agySession?.sessionId && agySessionActive(agySession)) {
+      void agyApi.switchCancel(agySession.sessionId).catch(() => {})
+    }
+    agyModalOpenRef.current = false
+    setAgyModalOpen(false)
+    setAgySession(null)
+    setAgyCodeInput('')
+  }, [agyApi, agySession])
+
+  const requestAgySwitch = useCallback((targetEmail?: string) => {
+    const current = agyStatus?.email ?? '（未登录）'
+    if (!window.confirm(`将退出当前账号 ${current}，并用系统浏览器打开 Google 授权页。请在授权后把页面显示的授权码粘贴回来。若 agy 任务正在运行请先等待其结束。`)) return
+    void startAgySwitch(targetEmail)
+  }, [agyStatus?.email, startAgySwitch])
+
   const removeAccount = async (account: SubscriptionAccountView) => {
     if (!api) return
     const ok = await ui.confirm({
@@ -386,6 +525,8 @@ export function useSubscriptionMonitor(): SubscriptionMonitorState {
     setPresets(saved)
   }
 
+  const agySwitching = agySubmitting || agySessionActive(agySession)
+
   return {
     threshold, setThreshold,
     available: !!api,
@@ -402,6 +543,10 @@ export function useSubscriptionMonitor(): SubscriptionMonitorState {
     manualToken, setManualToken,
     manualAccountId, setManualAccountId, manualRegion, setManualRegion,
     manualSubmitting, addManualToken,
+    agyAvailable: !!agyApi,
+    agyStatus, agyRefreshing, agySubmitting, agySwitching,
+    refreshAgyStatus, requestAgySwitch, retryAgySwitch, submitAgyCode, closeAgySwitch,
+    agyModalOpen, agySession, agyCodeInput, setAgyCodeInput,
     scanLocal, refreshQuota, removeAccount,
     probePreset, probeAllPresets,
     editingPreset, setEditingPreset, openNewPreset, savePreset, deletePreset
@@ -475,6 +620,23 @@ export function SubscriptionPanel({ state }: { state: SubscriptionMonitorState }
         </div>
       </div>
 
+      {state.agyAvailable && tab === 'quotas' ? (
+        <div className="us-agy" data-agy-account>
+          <div className="us-agy-info">
+            <span className="us-agy-label"><UserCog size={13} className="us-hicon" />agy CLI 当前账号</span>
+            <span className={`us-agy-email${state.agyStatus?.installed && state.agyStatus.email ? '' : ' is-off'}`}>{formatAgyStatusLine(state.agyStatus)}</span>
+          </div>
+          <div className="us-agy-ops">
+            <button type="button" className="icon-btn" title="刷新当前账号" aria-label="刷新 agy 当前账号" disabled={state.agyRefreshing || state.agySwitching} onClick={() => void state.refreshAgyStatus()}>
+              <RefreshCw size={13} className={state.agyRefreshing ? 'spin' : ''} />
+            </button>
+            <button type="button" className="btn btn-sm" disabled={state.agySwitching} onClick={() => state.requestAgySwitch()}>
+              <UserPlus size={13} /> 登录其他账号
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       {tab === 'quotas' && <label>用量危险线 <select aria-label="用量危险线" value={state.threshold} onChange={(event) => state.setThreshold(Number(event.currentTarget.value))}>
         {Array.from({ length: 51 }, (_, index) => index + 50).map((value) => <option key={value} value={value}>{value}%</option>)}
       </select></label>}
@@ -501,6 +663,8 @@ export function SubscriptionPanel({ state }: { state: SubscriptionMonitorState }
               const meta = PROVIDER_META[acc.provider]
               const heading = formatAccountHeading(acc, meta.label)
               const busy = state.busyAccountId === acc.id
+              const agyEmail = acc.provider === 'antigravity' && acc.email ? acc.email.trim().toLowerCase() : null
+              const agyCurrent = !!agyEmail && state.agyStatus?.installed === true && !!state.agyStatus.email && agyEmail === state.agyStatus.email.trim().toLowerCase()
               return (
                 <article
                   key={acc.id}
@@ -513,8 +677,20 @@ export function SubscriptionPanel({ state }: { state: SubscriptionMonitorState }
                       {heading ? <strong title={acc.sourcePath ?? acc.label}>{heading}</strong> : null}
                       {acc.plan ? <span className="us-chip">{acc.plan}</span> : null}
                       <span className="us-chip">{acc.provider === 'glm' && acc.source === 'manual' ? 'API Key' : SOURCE_LABELS[acc.source]}</span>
+                      {agyCurrent ? <span className="us-chip">使用中</span> : null}
                     </div>
                     <div className="us-sub-card-ops">
+                      {agyEmail && !agyCurrent && state.agyAvailable ? (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          title={`切换本机 agy CLI 到 ${acc.email}`}
+                          disabled={state.agySwitching}
+                          onClick={() => state.requestAgySwitch(acc.email)}
+                        >
+                          <ArrowLeftRight size={12} /> 切换到此账号
+                        </button>
+                      ) : null}
                       <button
                         type="button"
                         className="icon-btn"
@@ -667,8 +843,19 @@ export function SubscriptionModals({ state }: { state: SubscriptionMonitorState 
     name: 'subscription-preset-editor',
     trap: true
   })
+  const agyLayerRef = useInteractionLayer<HTMLDivElement>({
+    open: state.agyModalOpen,
+    onClose: state.closeAgySwitch,
+    kind: 'modal',
+    name: 'agy-switch',
+    trap: true
+  })
 
   if (!state.available) return null
+
+  // agy 切换弹窗：展示完全由会话视图驱动（reject 已在 hook 里转成 failed 视图）
+  const agyFailed = state.agySession?.state === 'failed' || state.agySession?.state === 'cancelled'
+  const agyExchanging = state.agySubmitting && !!state.agySession?.sessionId
 
   return (
     <>
@@ -824,6 +1011,80 @@ export function SubscriptionModals({ state }: { state: SubscriptionMonitorState 
                 保存
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {state.agyModalOpen && (
+        <div className="overlay" onMouseDown={(e) => { if (e.target === e.currentTarget) state.closeAgySwitch() }}>
+          <div className="dialog us-sub-dialog" ref={agyLayerRef} role="dialog" aria-modal="true" aria-label="切换 agy 账号">
+            <div className="dialog-head">
+              <h2>切换 agy 账号</h2>
+              <button type="button" className="icon-btn" aria-label="关闭" onClick={state.closeAgySwitch}><X size={15} /></button>
+            </div>
+            {agyFailed ? (
+              <div className="us-sub-modal-body">
+                <div className="us-sub-oauth-status">
+                  <AlertTriangle size={14} />
+                  <span>切换失败：{state.agySession?.error ?? '未知原因'}</span>
+                </div>
+                <div className="dialog-footer">
+                  <span className="hint">重试会重新发起切换并打开 Google 授权页</span>
+                  <div className="us-agy-modal-btns">
+                    <button type="button" className="btn" onClick={state.closeAgySwitch}>关闭</button>
+                    <button type="button" className="btn primary" onClick={() => void state.retryAgySwitch()}>重试</button>
+                  </div>
+                </div>
+              </div>
+            ) : state.agySession?.state === 'done' ? (
+              <div className="us-sub-modal-body">
+                <div className="us-sub-oauth-status">
+                  <CheckCircle2 size={14} />
+                  <span>已切换到 {state.agySession.email ?? state.agySession.targetEmail ?? '目标账号'}</span>
+                </div>
+                <div className="dialog-footer">
+                  <span className="hint">当前账号显示与订阅配额已刷新</span>
+                  <button type="button" className="btn primary" onClick={state.closeAgySwitch}>关闭</button>
+                </div>
+              </div>
+            ) : agyExchanging ? (
+              <div className="us-sub-modal-body">
+                <div className="us-sub-oauth-status">
+                  <LoaderCircle size={14} className="spin" />
+                  <span>正在完成登录…</span>
+                </div>
+              </div>
+            ) : state.agySession?.state === 'awaiting_code' ? (
+              <div className="us-sub-modal-body">
+                <div className="us-sub-oauth-status">
+                  <LoaderCircle size={14} className="spin" />
+                  <span>已打开 Google 授权页，请登录 {state.agySession.targetEmail ?? '目标账号'} 并授权，然后把授权码粘贴到下面</span>
+                </div>
+                {state.agySession.authUrl ? (
+                  <div className="us-agy-link">
+                    <a href={state.agySession.authUrl} target="_blank" rel="noreferrer">{state.agySession.authUrl}</a>
+                  </div>
+                ) : null}
+                <div className="us-sub-oauth-submit">
+                  <input
+                    value={state.agyCodeInput}
+                    onChange={(e) => state.setAgyCodeInput(e.target.value)}
+                    placeholder="粘贴授权码或完整回调 URL"
+                  />
+                  <button type="button" className="btn primary" disabled={state.agySubmitting || !state.agyCodeInput.trim()} onClick={() => void state.submitAgyCode()}>
+                    完成切换
+                  </button>
+                  <button type="button" className="btn" onClick={state.closeAgySwitch}>取消</button>
+                </div>
+              </div>
+            ) : (
+              <div className="us-sub-modal-body">
+                <div className="us-sub-oauth-status">
+                  <LoaderCircle size={14} className="spin" />
+                  <span>正在准备切换…</span>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
