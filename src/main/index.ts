@@ -45,6 +45,8 @@ import { sweepOldShellDirs } from './hot/shell'
 import { assessTaskThinking, TriageBroker } from './thinking-triage'
 import { createElectronSubscriptionManager } from './ipc/subscriptions'
 import type { SubscriptionManager } from './subscriptions'
+import { createElectronQuotaWidget, type QuotaWidgetController } from './quota-widget'
+import { DEFAULT_QUOTA_WIDGET_SHORTCUT } from '../shared/subscriptions'
 
 let mainWindow: BrowserWindow | null = null
 let tray: Tray | null = null
@@ -65,6 +67,7 @@ let innerCouncil: InnerCouncilService | null = null
 let sidecarManager: SidecarManager
 let triageBroker: TriageBroker | null = null
 let subscriptionManager: SubscriptionManager | null = null
+let quotaWidget: QuotaWidgetController | null = null
 let automationTimer: NodeJS.Timeout | undefined
 let worktreeMaintenanceTimer: NodeJS.Timeout | undefined
 let hotUpdater: HotUpdater
@@ -200,6 +203,33 @@ function applyWindowChrome(win: BrowserWindow | null, theme: AppSettings['theme'
   }
 }
 
+/** 渲染入口解析（主窗口与订阅配额小窗共用）：dev 走 dev server URL，生产优先热更渲染层（§4.1 单源） */
+function resolveRendererHtml(): { devUrl?: string; htmlPath: string; hotVersionDir: string | null } {
+  const builtinHtml = path.join(__dirname, '../renderer/index.html')
+  if (process.env.ELECTRON_RENDERER_URL) {
+    return { devUrl: process.env.ELECTRON_RENDERER_URL, htmlPath: builtinHtml, hotVersionDir: null }
+  }
+  const hot = app.isPackaged
+    ? resolveHotState(app.getPath('userData'), app.getVersion())
+    : resolveHotState(app.getPath('userData'), app.getVersion(), { skipPayload: true })
+  return {
+    htmlPath: hot.rendererIndexHtml ?? builtinHtml,
+    hotVersionDir: hot.rendererIndexHtml ? path.dirname(path.dirname(hot.rendererIndexHtml)) : null
+  }
+}
+
+/** 订阅配额小窗「查看完整用量」：主窗口不在则重建，加载完成后导航到用量页；已存在则前置焦点直达 */
+function openUsageView(): void {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow()
+    mainWindow?.webContents.once('did-finish-load', () => {
+      mainWindow?.webContents.send('app:navigate', 'usage')
+    })
+    return
+  }
+  focusMainWindow()
+  mainWindow.webContents.send('app:navigate', 'usage')
+}
 function createWindow() {
   const themeSource: 'dark' | 'light' | 'system' =
     settings?.theme === 'dark' || settings?.theme === 'light' ? settings.theme : 'system'
@@ -265,16 +295,13 @@ function createWindow() {
     rendererGoneAt = now
     if (++rendererGoneCount >= 2) fallbackFromHotRenderer(`render-process-gone ×2 (${details.reason})`)
   })
-  // 开发环境由 electron-vite 注入 ELECTRON_RENDERER_URL
-  if (process.env.ELECTRON_RENDERER_URL) {
-    mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL)
+  // 开发环境由 electron-vite 注入 ELECTRON_RENDERER_URL；生产态优先热更渲染层（与配额小窗共用同一解析）
+  const target = resolveRendererHtml()
+  if (target.devUrl) {
+    mainWindow.loadURL(target.devUrl)
   } else {
-    // 生产态优先热更渲染层（§4.1 解析单源，bootstrap 与此处共用 resolveHotState）
-    const hot = app.isPackaged
-      ? resolveHotState(app.getPath('userData'), app.getVersion())
-      : resolveHotState(app.getPath('userData'), app.getVersion(), { skipPayload: true })
-    hotRendererVersionDir = hot.rendererIndexHtml ? path.dirname(path.dirname(hot.rendererIndexHtml)) : null
-    mainWindow.loadFile(hot.rendererIndexHtml ?? path.join(__dirname, '../renderer/index.html'))
+    hotRendererVersionDir = target.hotVersionDir
+    mainWindow.loadFile(target.htmlPath)
   }
 }
 
@@ -323,6 +350,7 @@ function createTray() {
     }
     tray.setContextMenu(Menu.buildFromTemplate([
       { label: '显示主窗口', click: show },
+      { label: `订阅配额小窗（${DEFAULT_QUOTA_WIDGET_SHORTCUT}）`, click: () => quotaWidget?.toggle() },
       { type: 'separator' },
       {
         label: '退出（结束后台任务）',
@@ -363,7 +391,20 @@ const initMain = async (): Promise<void> => {
   createWindow()
   nativeTheme.on('updated', () => {
     if (settings?.theme === 'system') applyWindowChrome(mainWindow, 'system')
+    quotaWidget?.applyTheme(resolveWindowTheme(settings?.theme))
   })
+  // 订阅配额小窗：settings 就绪后、托盘/IPC 注册之前初始化——托盘菜单与 quota-widget:* IPC 都要用
+  //（全局快捷键占用时降级为不注册；窗口建在首次 open，主题/导航经回调注入）
+  quotaWidget = createElectronQuotaWidget({
+    storageDir: app.getPath('userData'),
+    iconPath: path.join(__dirname, '../../build/icon.png'),
+    resolveTarget: () => {
+      const rendererTarget = resolveRendererHtml()
+      return { url: rendererTarget.devUrl, htmlPath: rendererTarget.htmlPath }
+    },
+    onOpenUsage: () => openUsageView()
+  })
+  quotaWidget.applyTheme(resolveWindowTheme(settings?.theme))
   createTray()
   try {
     // Claim raw orphan runs before TaskStore performs restart migration. The
@@ -907,6 +948,7 @@ const initMain = async (): Promise<void> => {
       setSettings: (next) => {
         settings = saveSettings(next)
         applyWindowChrome(mainWindow, settings.theme)
+        quotaWidget?.applyTheme(resolveWindowTheme(settings.theme))
       },
       get sharedDir() { return resolveSharedDir() },
       store,
@@ -921,6 +963,7 @@ const initMain = async (): Promise<void> => {
       updates: hotUpdater,
       triageBroker: triageBroker ?? undefined,
       subscriptions: subscriptionManager ?? undefined,
+      quotaWidget: quotaWidget ?? undefined,
       workerReviewStore,
       agentRevisionStore,
       teamEvolution,
@@ -975,7 +1018,8 @@ const initMain = async (): Promise<void> => {
   }
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow()
+    // 只认主窗口本体：配额小窗存活（隐藏）时 getAllWindows 非空，但 Dock/macOS 激活仍要重建主窗
+    if (!mainWindow) createWindow()
   })
 }
 
@@ -1002,6 +1046,8 @@ app.on('before-quit', (event) => {
     triageBroker = null
     subscriptionManager?.dispose()
     subscriptionManager = null
+    try { quotaWidget?.dispose() } catch { /* 清理失败不阻断退出 */ }
+    quotaWidget = null
     await sidecarManager?.stop()
     store?.flush()
   })().finally(() => {
@@ -1020,4 +1066,7 @@ app.on('will-quit', () => {
   // 托盘图标随进程销毁，否则 Windows 上会残留幽灵图标直到鼠标划过
   try { tray?.destroy() } catch {}
   tray = null
+  // 配额小窗兜底清理（before-quit 已 dispose 则幂等空跑；注销全局快捷键不留系统级残留）
+  try { quotaWidget?.dispose() } catch {}
+  quotaWidget = null
 })
