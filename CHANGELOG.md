@@ -6,6 +6,7 @@
 
 ### 新增
 
+- **agy CLI 账号快捷切换**：用量页订阅面板新增「agy CLI 当前账号」，Antigravity 订阅账号卡片上标「使用中」或给「切换到此账号」；切换走官方命令路线（`agy logout` → `agy login --no-browser`，授权码经 stdin 写回），不读写 agy 凭据存储、不注入 token、不做任何自动轮换。授权页由主进程代开并带 `login_hint` 预选目标账号；当前已是目标账号时不登出；有 agy 任务运行时拒绝切换；会话闲置 10 分钟自动取消。新增 `agy-account:*` IPC 与 `smoke:agy-account`（并入 `smoke:all`）。每次切换需在浏览器完成一次 Google 授权。
 - **看板状态配色 + 母单子单快捷跳转折叠项**：7 个 Issue 状态各有语义色（`--issue-status-*` 令牌，深浅主题随引用令牌切换），列头状态点、卡片左状态条与状态徽章、子单行状态点三处联动；母单卡底部默认收起「子单 N · 已完成 M」折叠项，展开按层级列出全部后代（孙单带 L 标记），点行直达子单。工具栏重排为两行簇：日期导航 / 旁路列药丸 / 新建收进第 1 行右簇，重置并入第 2 行筛选簇，宽窗下不再悬空。新增 `smoke:ui-board-drag`（并入 `smoke:ui`）。
 - **订阅配额：Antigravity OAuth 登录 + GLM Coding Plan 用量 + 用量危险线**：OAuth 弹窗新增 Antigravity（Google PKCE、51121 回环，端口被占回退手动粘贴；同邮箱账号去重、支持刷新凭证）；订阅账号支持添加 GLM API Key（国内 BigModel / 国际 Z.ai），解析 5 小时 Token 额度与每月 MCP 调用两个窗口；危险线 50–100% 可调（默认 80），超线窗口在用量页横幅与侧栏角标持续提示，配置账号后每 30 分钟自动刷新，新越线时弹提示（同一窗口只提醒一次，回落后重新计）。
 - **思考档位：协议表 + 通用换算器 + agent 可选「思考协议」**：各后端各自写死的换算表收敛为一份共享协议表（`src/shared/thinking.ts`：GLM 5.4/5.3、GLM 5.2、GLM 旧版、GPT-6 系、GPT-5 系、Claude、Gemini、Antigravity CLI、DeepSeek、Kimi、OpenAI 兼容）和一个只降不升的通用换算器；档位新增「超高」（`xhigh`）。agent 编辑页可指定思考协议（默认自动；也可自定义档位列表，如 `custom:low,medium,high`），显式设置优先于自动探测。自动模式优先用 CLI 自己公布的档位：Codex 问 `app-server` 的 `model/list`（缓存 10 分钟，失败回落按模型名推断），ZCode 用目录/注册表为该模型声明的档位。顺带修掉三处失真：Claude 适配器只发思考 token 预算，对新模型（自适应思考）低/中/高/极致实际没有区别，现同时下发 `CLAUDE_CODE_EFFORT_LEVEL`；Codex 选「极致」以前发的是 `xhigh`（现发真正的 `max`），选「关」以前发的 `minimal` 新模型都不支持（现按模型落到 `none` 或 `low`）；GLM-5.4/5.3 选「关」以前会落到最高档（现降到 `low`）。新增 `smoke:thinking-protocol`。

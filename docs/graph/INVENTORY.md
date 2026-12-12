@@ -604,3 +604,6 @@ src/shared/types: taskEventType TASK_EVENT_KINDS TASK_EVENT_MANIFEST (type)Accep
 > 2026-10-03 增补：`src/main/pipeline/issue-pipeline.ts` 为新增模块（Issue 管线状态机：runner 的 isIdle/会议准入/终态收口单点化），被 `smoke-issue-pipeline` 直连消费（单元电池 + runner 集成，`npm run smoke:pipeline`，已接入 stage6 与 smoke:all）；同 smoke 亦直连 `runner.ts` 的 `TaskRunner`（`pipeline` 探针、`attachMeetingGuard`、`terminateTask`、`isIdle`）、`store.ts` 的 `TaskStore` 与 `task-service.ts` 的 `TaskService`。这些导出同样受本附录公共 API 保护规则约束。
 
 > 2026-10-03 增补（执行层）：`src/main/pipeline/flow.ts`（`FlowEngine`/`FlowNode`/`FlowContext`/`FlowResult`）与 `src/main/pipeline/nodes.ts`（`StartNode`/`RunningNode`/`FinalizeNode`/`standardFlow`/`ExecutionPorts`）为新增执行层模块（实际运行 node 化），被 `smoke-issue-pipeline` 直连消费（流引擎单元电池 + 标准节点库 + 隔离回合集成）；`runner.ts` 新增 `flowEngine` 公共出口与 `delegate-child` 变体注册。这些导出同样受本附录公共 API 保护规则约束。
+
+
+> 2026-12-13 增补：`src/main/backends/agy-account.ts` 为新增模块（agy CLI 账号快捷切换，官方 `logout` → `login --no-browser` 路线：`parseAgyLoginStatus` / `extractAgyAuthUrl` / `withLoginHint` / `AgyAccountManager`），`src/main/ipc/agy-account.ts` 导出 `parseAgyTargetEmail` / `findRunningAgyTask` / `broadcastAgyAccountStatus`，两者被 `smoke-agy-account` 直连消费（`npm run smoke:agy-account`，已接入 smoke:all）。这些导出同样受本附录公共 API 保护规则约束。
