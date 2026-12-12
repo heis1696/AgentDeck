@@ -104,5 +104,13 @@ api.subscriptions = {
   remove: async () => ({ ok: true }),
   probePreset: async (presetId) => ({ presetId, ok: true, latencyMs: 118, modelCount: 42, balance: '剩余 $24.80（已用 $5.20）', checkedAt: now })
 }
+// agy 账号切换：视觉回归不演示真实登录流，全部给「未安装 / 已取消」的静态桩
+api.agyAccount = {
+  status: async () => ({ installed: false, email: null }),
+  onStatus: () => () => {},
+  switchStart: async (targetEmail) => ({ sessionId: '', state: 'cancelled', targetEmail: targetEmail ?? null, authUrl: null, email: null, error: null }),
+  switchSubmit: async () => ({ sessionId: '', state: 'cancelled', targetEmail: null, authUrl: null, email: null, error: null }),
+  switchCancel: async () => ({ ok: false })
+}
 api.automations.list = async () => [{ id: 'daily', name: '每日提交摘要', prompt: '整理最近提交中的重要变更与待处理事项。', workdir: 'C:\\Projects\\AgentDeck', scheduleMinutes: 1440, enabled: false, output: 'issue', createdAt: now, updatedAt: now }]
 api.skills.list = async () => ({ root: 'C:\\Workspace\\Shared', skills: [] })

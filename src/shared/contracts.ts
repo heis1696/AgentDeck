@@ -3,7 +3,7 @@ import type { SkillDetail, SkillMeta, SkillTarget, SyncState } from './skills'
 import type { AgentDraft, DraftResult, ExportResult, ImproveResult, ImportResult, EvaluateResult } from './forge'
 import type { TriageAssessInput, TriageAssessResult } from './triage'
 import type { Meeting, MeetingCreateInput, MeetingTurnDetail, MeetingTurnReadQuery, MeetingTurnPage, MeetingMemberExecutions } from './meeting'
-import type { OAuthStartResult, OAuthStatusResult, PresetProbeResult, SubscriptionAccountView, SubscriptionProvider } from './subscriptions'
+import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, OAuthStatusResult, PresetProbeResult, SubscriptionAccountView, SubscriptionProvider } from './subscriptions'
 import type { WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput } from './workspace-memory'
 import type { RuleScope, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult } from './workspace-rules'
 import type { AgentRevisionRecord, WorkerReviewRecord, WorkerReviewSummary } from './team-evolution'
@@ -642,6 +642,14 @@ export interface AgentDeckApi {
     addManualToken: (input: { provider: SubscriptionProvider; label: string; token: string; accountId?: string; region?: 'cn' | 'intl' }) => Promise<{ ok: boolean; account?: SubscriptionAccountView; error?: string }>
     remove: (accountId: string) => Promise<{ ok: boolean; error?: string }>
     probePreset: (presetId: string) => Promise<PresetProbeResult>
+  }
+  /** agy CLI 账号快捷切换（官方命令路线手动切号；每次切换需在浏览器完成一次 Google 授权；不读写 agy 凭据存储） */
+  agyAccount: {
+    status: () => Promise<AgyAccountStatus>
+    onStatus: (cb: (status: AgyAccountStatus) => void) => () => void
+    switchStart: (targetEmail?: string) => Promise<AgySwitchSessionView>
+    switchSubmit: (sessionId: string, code: string) => Promise<AgySwitchSessionView>
+    switchCancel: (sessionId: string) => Promise<{ ok: boolean }>
   }
   sidecar: {
     status: () => Promise<SidecarSnapshot | null>

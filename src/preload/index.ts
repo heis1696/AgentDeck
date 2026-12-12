@@ -26,7 +26,7 @@ import type {
   SkillsShEntry
 } from '../shared/extensions'
 import type { AgentDeckApi, AgentInfo, AgentModelCatalog, AgentRevisionRecord, FileDiffResult, GoalCheckpointInput, GoalCreateInput, IpcResult, IssueForkInput, IssueForkResult, IssueTransferInput, IssueTransferPreview, IssueTransferResult, MeetingCreateInput, PermissionRequest, PresetInfo, RuleScope, SidecarSnapshot, TaskCreateInput, UpdateChannel, UpdateStateSnapshot, WorkerReviewRecord, WorkerReviewSummary, WorktreePruneOptions, WorkspaceEntriesResult, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult } from '../shared/contracts'
-import type { OAuthStartResult, OAuthStatusResult, PresetProbeResult, SubscriptionAccountView, SubscriptionProvider } from '../shared/subscriptions'
+import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, OAuthStatusResult, PresetProbeResult, SubscriptionAccountView, SubscriptionProvider } from '../shared/subscriptions'
 
 // 就绪屏障（启动契约，与主进程 initMain 的 app:ready 对应）：窗口先出、壳先画，
 // 数据面（sidecar 握手、store 水合、启动对账、IPC 注册）完成前，所有 invoke 在此
@@ -296,6 +296,17 @@ const api: AgentDeckApi = {
       invoke('subscriptions:add-manual', input),
     remove: (accountId: string): Promise<{ ok: boolean; error?: string }> => invoke('subscriptions:remove', accountId),
     probePreset: (presetId: string): Promise<PresetProbeResult> => invoke('subscriptions:probe-preset', presetId)
+  },
+  agyAccount: {
+    status: (): Promise<AgyAccountStatus> => invoke('agy-account:status'),
+    onStatus: (cb: (status: AgyAccountStatus) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, status: AgyAccountStatus) => cb(status)
+      ipcRenderer.on('agy-account:changed', handler)
+      return () => ipcRenderer.removeListener('agy-account:changed', handler)
+    },
+    switchStart: (targetEmail?: string): Promise<AgySwitchSessionView> => invoke('agy-account:switch-start', targetEmail),
+    switchSubmit: (sessionId: string, code: string): Promise<AgySwitchSessionView> => invoke('agy-account:switch-submit', sessionId, code),
+    switchCancel: (sessionId: string): Promise<{ ok: boolean }> => invoke('agy-account:switch-cancel', sessionId)
   },
   sidecar: {
     status: (): Promise<SidecarSnapshot | null> => invoke('sidecar:status'),
