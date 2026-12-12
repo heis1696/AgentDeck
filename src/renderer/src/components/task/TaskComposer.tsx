@@ -242,7 +242,7 @@ export const TaskComposer = memo(function TaskComposer({
     }
   }, [agents, rootAgentId, rootThinking, rootWorkdir])
 
-  /** 输入框直发：运行中先安全打断当前回合再立即续聊；终态等价普通追问 */
+  /** 输入框直发：运行中直接中断并立即续聊（不弹阻塞分诊窗，由主进程后台静默分诊）；终态可走分诊 */
   const sendNow = useCallback(async () => {
     const raw = prompt.trim()
     if (!raw || busy || !immediateGate.ok) return
@@ -250,7 +250,7 @@ export const TaskComposer = memo(function TaskComposer({
     const content = resolveComposerContent(raw, skills)
     setBusy(true)
     try {
-      const triage = await triageForImmediate(content)
+      const triage = rootStatus === 'running' ? null : await triageForImmediate(content)
       if (triage === 'cancel') return
       const res = await taskService.sendFollowUpNow(rootId, { content, ...triage })
       if (res.ok) {
@@ -269,7 +269,7 @@ export const TaskComposer = memo(function TaskComposer({
     } finally {
       setBusy(false)
     }
-  }, [busy, fileMenu, immediateGate.ok, onRefreshEvents, onSentFollowUp, prompt, promptHistory, rootId, setBusy, setPrompt, skills, triageForImmediate])
+  }, [busy, fileMenu, immediateGate.ok, onRefreshEvents, onSentFollowUp, prompt, promptHistory, rootId, rootStatus, setBusy, setPrompt, skills, triageForImmediate])
 
   /** 托盘单条立即发送（含终态暂停条目的手动补发） */
   const sendTrayItemNow = useCallback(async (itemId: string) => {
@@ -278,6 +278,7 @@ export const TaskComposer = memo(function TaskComposer({
     try {
       const res = await taskService.sendFollowUpNow(rootId, { itemId })
       if (res.ok) {
+        onSentFollowUp()
         if (res.interrupted) ui.toast.success('已中断当前回合，正在发送新追问')
         void onRefreshEvents()
       } else {
@@ -286,7 +287,7 @@ export const TaskComposer = memo(function TaskComposer({
     } finally {
       setBusy(false)
     }
-  }, [busy, rootId, onRefreshEvents, setBusy])
+  }, [busy, rootId, onRefreshEvents, onSentFollowUp, setBusy])
 
   const updateTrayItem = useCallback(async (itemId: string, content: string) => {
     const res = await taskService.updatePendingFollowUp(rootId, itemId, content)

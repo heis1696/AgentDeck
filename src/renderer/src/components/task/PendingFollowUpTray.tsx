@@ -36,6 +36,8 @@ export const PendingFollowUpTray = memo(function PendingFollowUpTray({
   // 内联编辑态是瞬态会话：切任务 A→B 立刻作废，不跟到别的任务上（也不自行恢复）
   const [editingId, setEditingId] = useTaskScopedState<string | null>(taskId, null)
   const [editDraft, setEditDraft] = useTaskScopedState<string>(taskId, '')
+  const editingIdRef = useRef<string | null>(null)
+  editingIdRef.current = editingId
   const editBoxRef = useRef<HTMLTextAreaElement>(null)
   // 单飞守卫：托盘按钮的响应都很快，用 ref 防连点即可（编辑态才需要任务作用域）
   const actionBusyRef = useRef(false)
@@ -73,8 +75,8 @@ export const PendingFollowUpTray = memo(function PendingFollowUpTray({
     const content = editDraft.trim()
     if (!itemId || !content) return
     void Promise.resolve(onUpdate(itemId, content)).then((saved) => {
-      // 只关闭仍处于编辑中的那条：保存期间用户可能又打开了别的条目
-      if (saved && itemId === editingId) cancelEdit()
+      // 只关闭仍处于编辑中的那条：保存期间用户可能已切去编辑别的条目
+      if (saved && itemId === editingIdRef.current) cancelEdit()
     })
   }, [cancelEdit, editDraft, editingId, onUpdate])
 
@@ -177,7 +179,7 @@ export const PendingFollowUpTray = memo(function PendingFollowUpTray({
                       busy
                         ? '操作进行中，请稍候'
                         : canImmediateSend
-                          ? '中断当前回合并立即发送这条追问'
+                          ? (taskStatus === 'running' ? '中断当前回合并立即发送这条追问' : '立即发送这条追问')
                           : immediateDisabledReason ?? '当前不可立即发送'
                     }
                     aria-label={`立即发送第 ${index + 1} 条待发送追问`}
