@@ -2092,6 +2092,316 @@ export async function createWorktreeAtBranch(
   return { path: wtPath, branch, metadata }
 }
 
+export interface WorktreeReopenOptions {
+  /** 子单原始生效的稀疏目录范围（保留 cone 一致性） */
+  sparseDirs?: string[]
+  /** 子单原始领队基线回放摘要（随元数据延续，集成注记口径不断裂） */
+  replay?: WorktreeInfo['replay']
+  /** true = 后端 resumeSessionId 强绑定原 cwd（如 claude）：原路径被他单占用时必须诚实拒绝 */
+  requireSamePath?: boolean
+}
+
+export type WorktreeReopenResult =
+  | { ok: true; path: string; branch: string; metadata: WorktreeInfo; reusedSamePath: boolean; pooled: boolean }
+  | { ok: false; reason: string; occupiedByOther?: boolean }
+
+async function addWorktreeAtExistingBranch(
+  root: string,
+  gitDir: string,
+  wtPath: string,
+  branch: string,
+  effectiveBaseSha: string,
+  ownerTaskId: string,
+  planned: { timeoutMs: number; fileCount?: number },
+  sparseDirs?: string[],
+  replay?: WorktreeInfo['replay']
+): Promise<{ ok: true; path: string; branch: string; metadata: WorktreeInfo } | { ok: false; reason: string }> {
+  const heavyCheckout = !sparseDirs?.length && (planned.fileCount ?? 0) >= WORKTREE_LARGE_REPO_FILE_THRESHOLD
+  const addArgs = sparseDirs?.length
+    ? [...checkoutWorkersArgs(), 'worktree', 'add', '--no-checkout', wtPath, branch]
+    : [...gitPerfArgs(), ...checkoutWorkersArgs(), 'worktree', 'add', wtPath, branch]
+  const added = await withRepoCheckoutGate(root, heavyCheckout, () =>
+    runGit(root, addArgs, planned.timeoutMs, undefined, true)
+  )
+  if (added.timedOut || !added.ok) {
+    const cleaned = await inspectWorktreeAddResidue(root, gitDir, wtPath, branch, false)
+    const detail = added.timedOut
+      ? `git worktree add 超时（${Math.round(planned.timeoutMs / 1000)}s）`
+      : ((added.stderr || added.stdout).trim().slice(0, 240) || `git worktree add exit ${added.code}`)
+    return { ok: false, reason: `重开子单工作树失败：${detail}${cleaned.residue.length ? `（残留：${cleaned.residue.join('、')}）` : ''}` }
+  }
+  let appliedSparse: string[] | undefined
+  if (sparseDirs?.length) {
+    const sparseRun = await runSparseCheckoutSteps(wtPath, sparseDirs, planned.timeoutMs)
+    if (!sparseRun.ok && !sparseRun.recovered) {
+      await inspectWorktreeAddResidue(root, gitDir, wtPath, branch, false)
+      return { ok: false, reason: `重开稀疏工作树失败且回落全量失败：${sparseRun.reason}` }
+    }
+    if (sparseRun.ok) appliedSparse = [...sparseDirs]
+  }
+  appendGitExcludes(gitDir, SYSTEM_SIDECAR_DIRS)
+  const generationId = writeWorktreeGeneration(wtPath, gitDir)
+  if (!generationId) {
+    await removeWorktreeDir(root, wtPath, { force: true })
+    return { ok: false, reason: '重开子单工作树失败：无法写入世代标记' }
+  }
+  const metadata: WorktreeInfo = {
+    ownerTaskId,
+    generationId,
+    repoDir: root,
+    path: wtPath,
+    branch,
+    baseSha: effectiveBaseSha,
+    createdAt: Date.now(),
+    cleanupStatus: 'active',
+    ...(appliedSparse?.length ? { sparseDirs: appliedSparse } : {}),
+    ...(replay ? { replay } : {})
+  }
+  try {
+    writeMetadata(metadata)
+  } catch (e) {
+    await removeWorktreeDir(root, wtPath, { force: true })
+    return { ok: false, reason: `重开子单工作树失败：元数据写入异常（${e instanceof Error ? e.message : String(e)}）` }
+  }
+  return { ok: true, path: wtPath, branch, metadata }
+}
+
+/**
+ * 为领队追问既有隔离 worktree 子单重新检出该子单的工作分支：
+ * 0. 原路径仍归属本子单且已检出该分支 → 就地复用（零检出开销，cwd 不变）；
+ * 1. 原路径正在同仓复用池内空闲 → 原路秒级 switch 回该分支（cwd 不变，保护 Claude 等按 cwd 索引会话的后端）；
+ * 2. 原路径目录已不存在（如池满被回收） → 在原路径重新 `worktree add` 该分支（cwd 仍不变）；
+ * 3. 原路径已被同轮其他派单占用 → `requireSamePath=true` 时诚实拒绝；否则另开托管目录（优先复用池）检出该分支。
+ * 全程保留子单初始 `baseSha`（以及 `sparseDirs`/`replay`），确保累计 diff 摘录与最终集成口径一致。
+ */
+export async function reopenWorktreeForBranch(
+  repoDir: string,
+  preferredPath: string,
+  branch: string,
+  originalBaseSha: string,
+  ownerTaskId: string,
+  options: WorktreeReopenOptions = {}
+): Promise<WorktreeReopenResult> {
+  if (!(await isGitRepo(repoDir))) return { ok: false, reason: '仓库目录不是有效的 Git 仓库' }
+  if (!branch?.trim() || !ownerTaskId?.trim() || !preferredPath?.trim()) {
+    return { ok: false, reason: '缺少重开工作树必需的分支、路径或归属任务标识' }
+  }
+  const gcd = (await git(repoDir, ['rev-parse', '--git-common-dir'])).trim()
+  if (!gcd) return { ok: false, reason: '无法定位仓库公共 .git 目录' }
+  const gitDir = commonGitDir(repoDir, gcd)
+  const root = path.dirname(gitDir)
+  const worktreeDir = managedRoot(root)
+  const resolvedPreferred = path.resolve(preferredPath)
+  if (!isWithin(worktreeDir, resolvedPreferred)) {
+    return { ok: false, reason: '原工作树路径不在托管工作树目录内，拒绝重开' }
+  }
+  const branchTipSha = (await git(root, ['rev-parse', '--verify', '--quiet', branch], 15000, readOnlyGitEnv())).trim()
+  if (!branchTipSha) {
+    return { ok: false, reason: `子单工作分支 ${branch} 已不存在或已清理，无法在原分支上继续追问` }
+  }
+  const effectiveBaseSha = originalBaseSha?.trim() || branchTipSha
+  const sparseDirs = options.sparseDirs?.length ? [...options.sparseDirs] : undefined
+  const sparseRequest = !!sparseDirs?.length
+  fs.mkdirSync(worktreeDir, { recursive: true })
+  const planned = await planWorktreeAddTimeout(root, root)
+  const removeTimeout = await planGitOpTimeout(root, 'remove')
+  const statusTimeout = await planGitOpTimeout(root, 'status')
+
+  const preferredOutcome = await withWorktreePathLock(resolvedPreferred, async (): Promise<WorktreeReopenResult | 'occupied'> => {
+    const entryKey = worktreePathKey(resolvedPreferred)
+    const pool = worktreePoolByRepo.get(worktreePathKey(root))
+    const inPool = !!pool?.has(entryKey)
+    const preferredName = path.basename(resolvedPreferred)
+
+    // Path 0：原路径仍归属本子单、未入池且检出目标分支 → 就地复用
+    if (!inPool && fs.existsSync(resolvedPreferred)) {
+      const existingMeta = readMetadataFile(metadataFile(root, preferredName))
+      if (
+        existingMeta
+        && existingMeta.ownerTaskId === ownerTaskId
+        && existingMeta.branch === branch
+        && existingMeta.generationId
+        && !(await verifyWorktreeGeneration(root, resolvedPreferred, existingMeta.generationId, branch))
+      ) {
+        const curBranch = await currentBranch(resolvedPreferred)
+        if (curBranch === branch) {
+          const refreshed: WorktreeInfo = {
+            ...existingMeta,
+            ownerTaskId,
+            repoDir: root,
+            path: resolvedPreferred,
+            branch,
+            baseSha: effectiveBaseSha,
+            cleanupStatus: 'active',
+            cleanupReason: undefined,
+            cleanedAt: undefined,
+            ...(sparseDirs ? { sparseDirs } : {}),
+            ...(options.replay ? { replay: options.replay } : {})
+          }
+          try {
+            writeMetadata(refreshed)
+            return { ok: true, path: resolvedPreferred, branch, metadata: refreshed, reusedSamePath: true, pooled: false }
+          } catch (e) {
+            return { ok: false, reason: `原工作树元数据刷新失败：${e instanceof Error ? e.message : String(e)}` }
+          }
+        }
+      }
+    }
+
+    // Path 1：原路径正在池内空闲 → 原路秒级 switch 回目标分支（cwd 不变）
+    if (inPool && pool) {
+      const poolMetadata = readMetadataFile(metadataFile(root, preferredName))
+      const generationId = poolMetadata?.generationId
+      const generationProblem = generationId ? await verifyWorktreeGeneration(root, resolvedPreferred, generationId) : '池条目缺世代标记'
+      const validRepo = !generationProblem && (await isGitRepo(resolvedPreferred))
+      if (!validRepo || !generationId) {
+        pool.delete(entryKey)
+        if (generationId) {
+          await retainUnverifiablePoolEntry(root, resolvedPreferred, poolMetadata ?? null, generationProblem || '非 Git 仓库', ownerTaskId)
+        }
+      } else {
+        const entrySparse = await isSparseWorktree(resolvedPreferred)
+        pool.delete(entryKey)
+        const evictPoolTree = async () => {
+          await reclaimWorktreeUnlocked(resolvedPreferred, { force: true, expectedGenerationId: generationId }).catch(() => {})
+        }
+        if (entrySparse !== sparseRequest) {
+          // 稀疏形态不匹配：逐出后释放原路径给下方 Path 2 重建（绝不删成果分支）
+          await evictPoolTree()
+        } else {
+          const cleaned = await runGit(resolvedPreferred, [...gitPerfArgs(), 'clean', '-ffd', '-x', '--', ...managedAssetPathspecExcludes()], removeTimeout, undefined, true)
+          if (!cleaned.ok) {
+            await evictPoolTree()
+          } else {
+            try {
+              fs.rmSync(path.join(resolvedPreferred, REPORTS_DIR_NAME), { recursive: true, force: true })
+              fs.mkdirSync(path.join(resolvedPreferred, REPORTS_DIR_NAME), { recursive: true })
+            } catch {}
+            const switched = await runGit(resolvedPreferred, [...gitPerfArgs(), ...checkoutWorkersArgs(), 'switch', branch], planned.timeoutMs, undefined, true)
+            if (!switched.ok) {
+              await evictPoolTree()
+            } else {
+              let sparseOk = true
+              if (sparseRequest && sparseDirs) {
+                const current = await sparseCheckoutList(resolvedPreferred)
+                if (!current || !sameSparseDirs(current, sparseDirs)) {
+                  const set = await runSparseSetCone(resolvedPreferred, sparseDirs, removeTimeout)
+                  if (!set.ok) sparseOk = false
+                }
+              }
+              let settled = sparseOk
+                ? await runGit(resolvedPreferred, [...gitPerfArgs(), 'status', '--porcelain'], statusTimeout, readOnlyGitEnv())
+                : null
+              if (sparseOk && (!settled?.ok || settled.stdout.trim())) {
+                await runGit(resolvedPreferred, [...gitPerfArgs(), ...checkoutWorkersArgs(), 'reset', '--hard', branchTipSha], planned.timeoutMs, undefined, true)
+                settled = await runGit(resolvedPreferred, [...gitPerfArgs(), 'status', '--porcelain'], statusTimeout, readOnlyGitEnv())
+              }
+              if (!sparseOk || !settled?.ok || settled.stdout.trim()) {
+                await evictPoolTree()
+              } else {
+                const metadata: WorktreeInfo = {
+                  ownerTaskId,
+                  generationId,
+                  repoDir: root,
+                  path: resolvedPreferred,
+                  branch,
+                  baseSha: effectiveBaseSha,
+                  createdAt: Date.now(),
+                  cleanupStatus: 'active',
+                  ...(sparseDirs ? { sparseDirs } : {}),
+                  ...(options.replay ? { replay: options.replay } : {})
+                }
+                try {
+                  writeMetadata(metadata)
+                  return { ok: true, path: resolvedPreferred, branch, metadata, reusedSamePath: true, pooled: true }
+                } catch {
+                  await evictPoolTree()
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Path 2：原路径目录当前空闲（池满已回收或刚逐出） → 原路径重建，依然保住原 cwd
+    if (!pathEntryExists(resolvedPreferred)) {
+      const added = await addWorktreeAtExistingBranch(root, gitDir, resolvedPreferred, branch, effectiveBaseSha, ownerTaskId, planned, sparseDirs, options.replay)
+      if (!added.ok) return added
+      return { ok: true, path: added.path, branch: added.branch, metadata: added.metadata, reusedSamePath: true, pooled: false }
+    }
+
+    // Path 3：原路径正被他单占用
+    return 'occupied'
+  })
+
+  if (preferredOutcome !== 'occupied') return preferredOutcome
+
+  if (options.requireSamePath) {
+    return {
+      ok: false,
+      occupiedByOther: true,
+      reason: '原工作树目录已被同轮其他派单占用，当前后端不支持切换工作目录恢复会话；请改用 agentdeck_dispatch_worker 派发新单，或在下一轮单独追问。'
+    }
+  }
+
+  // 非 cwd 强绑定后端：另开托管目录（全量时优先复用池内空闲树）检出同一子单分支
+  if (!sparseRequest) {
+    const pooledAlt = await acquirePooledTreeForBranch(root, branch, branchTipSha, ownerTaskId, planned.timeoutMs)
+    if (pooledAlt) {
+      const metadata: WorktreeInfo = {
+        ...pooledAlt.metadata,
+        baseSha: effectiveBaseSha,
+        ...(options.replay ? { replay: options.replay } : {})
+      }
+      try {
+        writeMetadata(metadata)
+        return { ok: true, path: pooledAlt.path, branch, metadata, reusedSamePath: false, pooled: true }
+      } catch {
+        await reclaimWorktree(pooledAlt.path, { force: true, expectedOwnerTaskId: ownerTaskId, expectedGenerationId: pooledAlt.metadata.generationId }).catch(() => {})
+      }
+    }
+  }
+  const altName = `${path.basename(resolvedPreferred).slice(0, 64)}_f${Date.now().toString(36).slice(-4)}${Math.random().toString(36).slice(2, 4)}`
+  const altPath = path.join(worktreeDir, altName)
+  if (!validWorktreeName(altName) || !isWithin(worktreeDir, altPath)) {
+    return { ok: false, reason: '无法生成合法的备用工作树路径' }
+  }
+  return withWorktreePathLock(altPath, async () => {
+    const added = await addWorktreeAtExistingBranch(root, gitDir, altPath, branch, effectiveBaseSha, ownerTaskId, planned, sparseDirs, options.replay)
+    if (!added.ok) return added
+    return { ok: true, path: added.path, branch: added.branch, metadata: added.metadata, reusedSamePath: false, pooled: false }
+  })
+}
+
+/** 计算两次提交之间的简洁改动统计（供子单追问回灌展示本轮增量改动） */
+export async function gitRangeStat(
+  wtDir: string,
+  fromRef: string,
+  toRef = 'HEAD',
+  maxLines = 30,
+  maxChars = 800
+): Promise<{ ok: boolean; stat: string; truncated: boolean }> {
+  if (!wtDir || !fromRef) return { ok: false, stat: '', truncated: false }
+  const statusTimeout = await planGitOpTimeout(wtDir, 'status')
+  const res = await runGit(wtDir, [...gitPerfArgs(), 'diff', '--no-ext-diff', '--no-textconv', '--stat', `${fromRef}..${toRef}`], statusTimeout, readOnlyGitEnv(), true)
+  if (!res.ok) return { ok: false, stat: '', truncated: false }
+  const lines = res.stdout.replace(/\n$/, '').split('\n').filter((line) => line.trim() !== '')
+  if (!lines.length) return { ok: true, stat: '', truncated: false }
+  const kept: string[] = []
+  let used = 0
+  let truncated = false
+  for (const line of lines) {
+    if (kept.length >= maxLines || used + line.length + 1 > maxChars) {
+      truncated = kept.length < lines.length
+      break
+    }
+    kept.push(line)
+    used += line.length + 1
+  }
+  return { ok: true, stat: kept.join('\n'), truncated }
+}
+
 // ---- 队员终态回灌的改动摘录（只读；集成期 commitAll 在循环后才跑，反馈时全是未提交改动） ----
 
 export interface WorktreeChangeDigest {
@@ -2253,7 +2563,7 @@ export async function resolveRepositoryRoot(workdir: string): Promise<string | n
  *  绝不阻塞回灌主链路）。worktree 内写入同样归位主仓库根（git-common-dir 解析）——
  *  领队续链切到托管 worktree 后副本不再散落在随时可能被回收的 worktree 里。
  *  同名单被后到的终态覆盖，文件头自带 runId 防串轮。 */
-export async function writeReportCopy(leaderWorkdir: string, childId: string, markdown: string): Promise<string | null> {
+export async function writeReportCopy(leaderWorkdir: string, childId: string, markdown: string, turnSuffix = ''): Promise<string | null> {
   if (!leaderWorkdir || !childId || !markdown.trim()) return null
   try {
     const root = (await repositoryRoot(leaderWorkdir)) ?? leaderWorkdir
@@ -2263,7 +2573,8 @@ export async function writeReportCopy(leaderWorkdir: string, childId: string, ma
     }
     const dir = path.join(root, REPORTS_DIR_NAME)
     fs.mkdirSync(dir, { recursive: true })
-    const file = path.join(dir, `${childId}.md`)
+    const safeSuffix = /^__t\d+$/.test(turnSuffix) ? turnSuffix : ''
+    const file = path.join(dir, `${childId}${safeSuffix}.md`)
     const tmp = `${file}.tmp`
     fs.writeFileSync(tmp, markdown)
     fs.renameSync(tmp, file)
@@ -2278,20 +2589,28 @@ export function reportCopyRelPath(leaderWorkdir: string, copyAbsPath: string): s
   return path.relative(path.resolve(leaderWorkdir), path.resolve(copyAbsPath)).split(path.sep).join('/')
 }
 
-/** 报告副本 GC（挂线一/二共用）：按任务 id 清掉对应副本文件；幂等，缺失忽略。返回删除的绝对路径。
+/** 报告副本 GC（挂线一/二共用）：按任务 id 清掉对应副本文件（含追问轮次后缀 `__tN.md`）；幂等，缺失忽略。返回删除的绝对路径。
  *  仓库集合按 uniquePathsByKey 折叠去重：同一仓库的别名写法不重复遍历、不重复删除。 */
 export function deleteReportCopies(repoDirs: readonly (string | undefined | null)[], taskIds: readonly string[]): string[] {
   const removed: string[] = []
+  const idSet = new Set(taskIds.filter(Boolean))
+  if (!idSet.size) return removed
   for (const root of uniquePathsByKey(repoDirs)) {
-    for (const id of taskIds) {
-      const file = path.join(root, REPORTS_DIR_NAME, `${id}.md`)
+    const dir = path.join(root, REPORTS_DIR_NAME)
+    let entries: fs.Dirent[] = []
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { continue }
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.md')) continue
+      const baseId = entry.name.slice(0, -3).replace(/__t\d+$/, '')
+      if (!idSet.has(baseId)) continue
+      const file = path.join(dir, entry.name)
       try { fs.unlinkSync(file); removed.push(file) } catch { /* 缺失或不可删：幂等跳过 */ }
     }
   }
   return removed
 }
 
-/** 报告副本 GC（挂线三：启动清扫）：孤儿副本（任务已不在册）删除，在册副本保留。
+/** 报告副本 GC（挂线三：启动清扫）：孤儿副本（任务已不在册）删除，在册副本保留（兼容 `__tN` 追问轮次后缀）。
  *  repoDir 可以是主仓库根或任一 worktree（统一归位主仓库根解析）。 */
 export async function sweepReportCopies(
   repoDir: string,
@@ -2305,7 +2624,7 @@ export async function sweepReportCopies(
   let kept = 0
   for (const entry of entries) {
     if (!entry.isFile() || !entry.name.endsWith('.md')) continue
-    const id = entry.name.slice(0, -3)
+    const id = entry.name.slice(0, -3).replace(/__t\d+$/, '')
     if (!id || keepTaskId(id)) { kept++; continue }
     try { fs.unlinkSync(path.join(dir, entry.name)); removed.push(entry.name) } catch { /* 不可删留下轮 */ }
   }
