@@ -323,19 +323,19 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const dockBucket = useInteractionSelector((state) => state.docks[dockRootId])
   const pinnedSplitId = dockBucket?.activeId ?? dockBucket?.items[0]?.id ?? null
   const dockCount = dockBucket?.items.length ?? 0
-  const dockSig = `${dockRootId}:${dockCount}:${dockBucket?.activeId ?? ''}`
-  const lastDockSigRef = useRef('')
+  // 打开令牌也进签名：同 id 重开（token 递增）同样是一次新的展开请求
+  const dockMaxToken = dockBucket?.items.reduce((max, item) => Math.max(max, item.token), 0) ?? 0
+  const dockSig = `${dockRootId}:${dockCount}:${dockBucket?.activeId ?? ''}:${dockMaxToken}`
 
-  // dock 被主动写入/切换（点击文件改动徽章、分屏、或 ui.openTask(子单)）时自动展开右侧「分屏对照」；无 dock 项时抽屉保持默认关闭
+  // dock 被主动写入（点击文件改动徽章、分屏、或 ui.openTask(子单)）时自动展开右侧「分屏对照」；
+  // 无 dock 项时抽屉保持默认关闭。只认交互中心的一次性展开请求：切窗口/切视图重挂载时
+  // 桶里已有的旧分页不算新请求，用户收起的抽屉不会被自动顶开（bug：收起后切页签又打开）。
   useEffect(() => {
-    if (dockCount > 0 && dockSig !== lastDockSigRef.current) {
-      lastDockSigRef.current = dockSig
-      setDrawerTab('split')
-      if (viewportWidth <= 960) setNarrowTreeCollapsed(true)
-    } else if (dockCount === 0) {
-      lastDockSigRef.current = dockSig
-    }
-  }, [dockCount, dockSig, viewportWidth])
+    if (!ui.dock.takeReveal(dockRootId)) return
+    if (dockCount === 0) return
+    setDrawerTab('split')
+    if (viewportWidth <= 960) setNarrowTreeCollapsed(true)
+  }, [dockRootId, dockCount, dockSig, viewportWidth])
 
   const openDrawer = useCallback((next: DrawerTab, focusProps?: 'meta' | 'activity' | 'result') => {
     const triggerMap: Record<DrawerTab, HTMLButtonElement | null> = {

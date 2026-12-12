@@ -108,6 +108,12 @@ export interface AgentBackend {
    * opencode-server=会话 id 复用；dsh=false（ACP 固定 session/new，headless 无续聊）。
    */
   supportsResume: boolean
+  /**
+   * 声明 `resumeSessionId` 强绑定原工作目录（如 Claude Code 按编码后的 cwd 定位会话目录）。
+   * 为 true 时，领队追问既有隔离 worktree 子单必须复用原目录路径；若原目录已被同轮他单占用，
+   * 必须诚实拒单而非切换到不同路径尝试恢复。
+   */
+  resumeRequiresSameCwd?: boolean
   /** 声明本后端支持无损原会话的原生分叉（start 接收 forkFromSessionId，产出全新 sessionId）。 */
   supportsFork?: boolean
   /** 探测本机是否可用（找二进制/配置） */
