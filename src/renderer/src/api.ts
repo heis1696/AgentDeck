@@ -463,3 +463,21 @@ export function answerUserQuestion(taskId: string, input: import('../../shared/u
   const fn = bridge?.tasks?.answerQuestion
   return typeof fn === 'function' ? fn(taskId, input) : Promise.resolve({ ok: false, error: '当前运行环境暂不支持提交选项，请重启应用以加载新版组件' })
 }
+
+const PENDING_FOLLOWUP_UNSUPPORTED_ERROR = '当前运行环境暂不支持待发送追问（请重启以加载新版 preload）'
+export function enqueueTaskFollowUp(taskId: string, input: import('../../shared/contracts').PendingFollowUpAddInput): Promise<import('../../shared/contracts').PendingFollowUpAddResult> {
+  const fn = bridge?.tasks?.enqueueFollowUp
+  return typeof fn === 'function' ? fn(taskId, input) : Promise.resolve({ ok: false, error: PENDING_FOLLOWUP_UNSUPPORTED_ERROR })
+}
+export function updateTaskPendingFollowUp(taskId: string, itemId: string, content: string): Promise<import('../../shared/contracts').IpcResult> {
+  const fn = bridge?.tasks?.updatePendingFollowUp
+  return typeof fn === 'function' ? fn(taskId, itemId, content) : Promise.resolve({ ok: false, error: PENDING_FOLLOWUP_UNSUPPORTED_ERROR })
+}
+export function removeTaskPendingFollowUp(taskId: string, itemId?: string): Promise<import('../../shared/contracts').IpcResult> {
+  const fn = bridge?.tasks?.removePendingFollowUp
+  return typeof fn === 'function' ? fn(taskId, itemId) : Promise.resolve({ ok: false, error: PENDING_FOLLOWUP_UNSUPPORTED_ERROR })
+}
+export function sendTaskFollowUpNow(taskId: string, input: import('../../shared/contracts').SendFollowUpNowInput): Promise<import('../../shared/contracts').SendFollowUpNowResult> {
+  const fn = bridge?.tasks?.sendFollowUpNow
+  return typeof fn === 'function' ? fn(taskId, input) : Promise.resolve({ ok: false, error: PENDING_FOLLOWUP_UNSUPPORTED_ERROR })
+}

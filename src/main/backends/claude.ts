@@ -233,6 +233,8 @@ export function createClaudeBackend(): AgentBackend {
     delegationTransport: 'mcp',
     // resumeSessionId 走 `claude --resume <id>`：每回合独立进程按 provider 落盘的会话恢复
     supportsResume: true,
+    // Claude Code 按编码后的 cwd 组织 ~/.claude/projects/<cwd>/<sessionId>.jsonl，换目录无法定位原会话
+    resumeRequiresSameCwd: true,
     // forkFromSessionId 走 `claude --resume <id> --fork-session`：克隆会话并生成新 sessionId
     supportsFork: true,
     async probe() {
