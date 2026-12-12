@@ -10,6 +10,7 @@ import { WorkspaceSwitcher } from './WorkspaceSwitcher'
 import { resolveEffectiveRules } from '../../../shared/workspace-rules'
 import { WorkspaceFileMenu, FILE_MENU_LISTBOX_ID, fileMenuOptionId } from './WorkspaceFileMenu'
 import { useFileReferenceMenu } from '../hooks/useFileReferenceMenu'
+import { useTextareaAutosize } from '../hooks/useTextareaAutosize'
 import type { Task } from '../../../shared/types'
 import { isSystemAgent } from '../../../shared/triage'
 import { shouldPromptTriage } from '../ui/triage-flow'
@@ -115,6 +116,8 @@ export function WorkspaceView({
   const [rulesSummary, setRulesSummary] = useState<{ active: number } | null>(null)
   const promptRef = useRef<HTMLTextAreaElement>(null)
   const composerRef = useRef<HTMLDivElement>(null)
+  // 高度随草稿自适应：草稿存模块级、重挂载不丢，高度必须在挂载时就按草稿重量（不能只在键入时设）
+  useTextareaAutosize(promptRef, prompt, { maxHeight: () => (variant === 'modal' ? Math.min(240, window.innerHeight * 0.35) : window.innerHeight * 0.4) })
   const agentRequestRef = useRef(0)
   // @ 文件引用补全（吸收 ZCode 输入壳 mention 面板）：状态机抽在 useFileReferenceMenu，与追问框共用
   const fileRef = useFileReferenceMenu({ workdir, textareaRef: promptRef, containerRef: composerRef })
@@ -516,10 +519,7 @@ export function WorkspaceView({
               aria-activedescendant={fileMenuExpanded ? fileMenuOptionId(Math.min(fileRef.active, fileMenuItems.length - 1)) : undefined}
               onChange={(e) => {
                 setPrompt(e.target.value)
-                const el = e.target
-                el.style.height = 'auto'
-                el.style.height = `${Math.min(el.scrollHeight, window.innerHeight * 0.35)}px`
-                fileRef.onTextChange(el.value, el.selectionStart ?? el.value.length)
+                fileRef.onTextChange(e.target.value, e.target.selectionStart ?? e.target.value.length)
               }}
               onKeyDown={onKeyDown}
             />
@@ -717,10 +717,7 @@ export function WorkspaceView({
             aria-activedescendant={fileMenuExpanded ? fileMenuOptionId(Math.min(fileRef.active, fileMenuItems.length - 1)) : undefined}
             onChange={(e) => {
               setPrompt(e.target.value)
-              const el = e.target
-              el.style.height = 'auto'
-              el.style.height = `${Math.min(el.scrollHeight, window.innerHeight * 0.4)}px`
-              fileRef.onTextChange(el.value, el.selectionStart ?? el.value.length)
+              fileRef.onTextChange(e.target.value, e.target.selectionStart ?? e.target.value.length)
             }}
             onKeyDown={onKeyDown}
           />

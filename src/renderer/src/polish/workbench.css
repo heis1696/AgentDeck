@@ -2142,6 +2142,9 @@ html:root .agent-picker-menu {
 }
 
 .wb-stage-compose .followup textarea {
+  /* 老横向布局的 `.followup textarea { flex: 1 }` 在这里落到纵轴：flex-basis 归零后自适应写入的内联高度被
+     无视、恒为两行高。归 none 后高度只认 useTextareaAutosize 的测量结果。 */
+  flex: none;
   width: auto;
   min-height: 44px;
   max-height: min(240px, 34vh);

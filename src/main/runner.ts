@@ -32,6 +32,7 @@ import { aggregateUsage } from './usage'
 import { EventPump } from './execution/event-pump'
 import { DelegateLedger } from './execution/delegate-ledger'
 import { ChildSpawner, type TaskCreator } from './execution/child-spawner'
+import { raceDispatchAck } from './execution/dispatch-ack'
 import { TerminationCoordinator } from './execution/termination'
 import { DoomWindow } from './execution/doom-window'
 
@@ -44,6 +45,7 @@ export { TURN_ISOLATION_REQUIRED, RESUME_UNSUPPORTED_MESSAGE } from './execution
 export type { RunClaim, TurnRecord } from './execution/identity'
 export { SessionTurnRouter } from './execution/session-turn-router'
 export { setGitRepositoryProbeCacheProbeForTest } from './execution/git-probe-cache'
+export { setDispatchAckWindowForTest } from './execution/dispatch-ack'
 export type { GitRepositoryProbeCacheEvent } from './execution/git-probe-cache'
 
 /** API 预设（主进程 presets.ts 的 ApiPreset 的运行时子集，避免环依赖） */
@@ -59,7 +61,7 @@ interface PresetLike {
 export type ContinueHandler = (input: { sourceTaskId: string; issueId: string; brief: string; start: 'auto' | 'parked'; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string }) => unknown
 
 /** 思考档位标签（任务时间线状态事件用） */
-const THINKING_LABEL: Record<ThinkingLevel, string> = { off: '关', low: '低', medium: '中', high: '高', max: '极致' }
+const THINKING_LABEL: Record<ThinkingLevel, string> = { off: '关', low: '低', medium: '中', high: '高', xhigh: '超高', max: '极致' }
 
 /** 后台静默分诊器（RouteThinkingNode 与自动追问复用） */
 export type TriageAssessor = (input: TriageAssessInput) => Promise<TriageAssessResult>
@@ -846,6 +848,31 @@ export class TaskRunner {
     this.delegateLedger.recordDelegateRejection(taskId, reason, dispatch)
   }
 
+  /** MCP 派单建出子单后的台账登记与时间线留痕（派单快答与超窗两条路径共用：超窗时领队已先拿到
+   *  「已受理」，登记仍必须发生——回合末收编靠它把这张单并入等待与回灌） */
+  private registerExternalSpawn(taskId: string, call: DelegateCall, child: Task, expected: TaskExpectation): { child: Task; worker: string; deduplicated: boolean } {
+    const deduplicated = this.delegateLedger.recordExternalSpawn(taskId, call, child.id)
+    const team = this.getTeam?.() ?? []
+    const worker = team.find((a) => a.id === child.agentId)?.name ?? call.to
+    if (!deduplicated) {
+      this.emitProtocolAction(
+        taskId,
+        {
+          kind: 'delegate',
+          to: worker,
+          ...(call.reason ? { reason: call.reason } : {}),
+          prompt: call.prompt,
+          childId: child.id,
+          ...(call.thinking ? { thinking: call.thinking } : {}),
+          ...(child.worktree ? { isolatedWorktree: true } : {})
+        },
+        `⚡ 委派 → ${worker}${call.reason ? `（${call.reason}）` : ''}：${call.prompt.slice(0, 80).replace(/\n/g, ' ')}`,
+        expected
+      )
+    }
+    return { child, worker, deduplicated }
+  }
+
   /** facade：具名拒单窥探已迁 ledger（批次 4a；smoke 直连，签名冻结） */
   peekDelegateRejections(taskId: string, expectedRunId?: string): string[] {
     return this.delegateLedger.peekDelegateRejections(taskId, expectedRunId)
@@ -1169,34 +1196,30 @@ export class TaskRunner {
         }
       },
       dispatchWorker: async (call) => {
-        const child = await this.spawnDelegateChild(taskId, call, claim.runId)
-        if (child) {
-          const deduplicated = this.delegateLedger.recordExternalSpawn(taskId, call, child.id)
-          const team = this.getTeam?.() ?? []
-          const worker = team.find((a) => a.id === child.agentId)?.name ?? call.to
-          if (!deduplicated) {
-            this.emitProtocolAction(
-              taskId,
-              {
-                kind: 'delegate',
-                to: worker,
-                ...(call.reason ? { reason: call.reason } : {}),
-                prompt: call.prompt,
-                childId: child.id,
-                ...(call.thinking ? { thinking: call.thinking } : {}),
-                ...(child.worktree ? { isolatedWorktree: true } : {})
-              },
-              `⚡ 委派 → ${worker}${call.reason ? `（${call.reason}）` : ''}：${call.prompt.slice(0, 80).replace(/\n/g, ' ')}`,
-              expected
-            )
-          }
+        // 建单（worktree 建树 + 领队基线回放）耗时与大仓规模成正比，冷建树可达数分钟：工具调用同步
+        // 等它必撞 MCP 客户端超时——领队误判失败收场，子单建出来时领队已不归属而被撤销。故建单照常
+        // 启动并登记为在途（回合末收编会等它），但只等一个快答窗口：超窗先回「已受理·建单中」。
+        const settled: Promise<{ child: Task; worker: string; deduplicated: boolean } | null> = this.spawnDelegateChild(taskId, call, claim.runId)
+          .catch((error): Task | null => {
+            // 建单通道异常具名拒单：快答窗口内由工具结果原样带回，超窗后由回合末回灌
+            this.recordDelegateRejection(taskId, `to="${call.to}"：建单异常（${error instanceof Error ? error.message : String(error)}），本单未执行`, { to: call.to, prompt: call.prompt })
+            return null
+          })
+          .then((child) => (child ? this.registerExternalSpawn(taskId, call, child, expected) : null))
+        this.delegateLedger.trackPendingExternalSpawn(taskId, settled)
+        const spawned = await raceDispatchAck(settled)
+        if (spawned === undefined) {
+          this.note(taskId, `⚡ 已受理：${call.to} ← ${call.prompt.slice(0, 50).replace(/\n/g, ' ')}${call.prompt.length > 50 ? '…' : ''}（隔离工作树建立中，大仓可能需要数分钟；建单后自动入队，结果照常回灌）`, expected)
+          return { ok: true, pending: true, worker: call.to, status: 'preparing', isolatedWorktree: true }
+        }
+        if (spawned) {
           return {
             ok: true,
-            childId: child.id,
-            worker,
-            status: child.status,
-            isolatedWorktree: !!child.worktree,
-            ...(deduplicated ? { deduplicated: true } : {})
+            childId: spawned.child.id,
+            worker: spawned.worker,
+            status: spawned.child.status,
+            isolatedWorktree: !!spawned.child.worktree,
+            ...(spawned.deduplicated ? { deduplicated: true } : {})
           }
         }
         const key = `${call.to}\n${call.prompt}`
@@ -1813,7 +1836,7 @@ export class TaskRunner {
       if (full) this.pushEvent(taskId, full)
     }
     if (cont.loose) note('阶段接力标记不在回复末尾（其后仍有内容），已按显式 start="auto" 兜底解析')
-    if (cont.invalidThinking) note(`⚠ 阶段接力 thinking 属性无效（${cont.invalidThinking}），仅接受 off/low/medium/high/max，已忽略`)
+    if (cont.invalidThinking) note(`⚠ 阶段接力 thinking 属性无效（${cont.invalidThinking}），仅接受 off/low/medium/high/xhigh/max，已忽略`)
     const existing = findHandoffSuccessor(this.store.list(), task)
     if (!existing && repeatsHandoffPhase(task, cont.brief)) {
       note('阶段接力已阻止：简报仍指向当前阶段，请在当前会话继续处理或等待用户回复')
@@ -1922,6 +1945,7 @@ export class TaskRunner {
             mode: this.opts().mode,
             model: task.council?.model ?? me?.model,
             thinking: effectiveThinking,
+            thinkingProtocol: me?.thinkingProtocol,
             connection: this.resolveConnection(task.agentId, task.council ? { model: task.council.model, presetId: task.council.presetId } : undefined),
             ...(systemPrompt ? { systemPrompt } : {}),
             ...(mcpEndpoint ? { mcpEndpoint } : {}),
@@ -1964,7 +1988,7 @@ export class TaskRunner {
     return { ok: false, response: '', error: flow.error ?? 'Task execution is no longer active' }
   }
 
-  async sendTurn(taskId: string, session: BackendSession, content: string, expected?: string | RunClaim, turnOpts?: { thinking?: ThinkingLevel }): Promise<BackendTurnResult> {
+  async sendTurn(taskId: string, session: BackendSession, content: string, expected?: string | RunClaim, turnOpts?: { thinking?: ThinkingLevel; thinkingProtocol?: string }): Promise<BackendTurnResult> {
     const claim = typeof expected === 'object' && expected !== null ? expected : this.claimForRun(taskId, expected)
     const installed = this.kernel.sessionOf(taskId)
     if (!claim || !this.store.matches(taskId, runCondition(claim)) || !installed) {
@@ -1983,6 +2007,11 @@ export class TaskRunner {
     if (!effectiveTurnOpts?.thinking && this.doomEscalatedTasks.delete(taskId)) {
       const escalated = this.store.get(taskId)?.thinking
       if (escalated && isThinkingLevel(escalated)) effectiveTurnOpts = { ...effectiveTurnOpts, thinking: escalated }
+    }
+    // 回合覆盖档位时把 agent 的思考协议一并带给适配器：同会话热切档位要按同一张词表换算
+    if (effectiveTurnOpts?.thinking && !effectiveTurnOpts.thinkingProtocol) {
+      const protocol = (this.getTeam?.() ?? []).find((agent) => agent.id === this.store.get(taskId)?.agentId)?.thinkingProtocol
+      if (protocol) effectiveTurnOpts = { ...effectiveTurnOpts, thinkingProtocol: protocol }
     }
     if (!this.sessionMayOpenNewTurn(session)) {
       return this.startIsolatedTurn(taskId, content, claim, effectiveTurnOpts)
@@ -2358,6 +2387,7 @@ export class TaskRunner {
               mode: this.opts().mode,
               model: task.council?.model ?? me?.model,
               thinking: effectiveThinking,
+              thinkingProtocol: me?.thinkingProtocol,
               connection: this.resolveConnection(task.agentId, task.council ? { model: task.council.model, presetId: task.council.presetId } : undefined),
               ...(nativeSystemPrompt ? { systemPrompt: nativeSystemPrompt } : {}),
               ...(mcpEndpoint ? { mcpEndpoint } : {}),

@@ -1,6 +1,8 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { bridge, useIssues, useSettings, useTasks, waitForTaskListed } from './api'
 import type { UpdateStateSnapshot } from '../../shared/contracts'
+import { DEFAULT_QUOTA_THRESHOLD, dangerousQuotaWindows } from '../../shared/subscriptions'
+import type { SubscriptionAccountView } from '../../shared/subscriptions'
 import { TASK_STATUS_LABELS, isParkedQueued, PARKED_QUEUED_LABEL } from './labels'
 import { TaskDetail } from './components/TaskDetail'
 import { WorkspaceView } from './components/WorkspaceView'
@@ -73,6 +75,24 @@ export function App() {
   const quickCreateOpen = useInteractionSelector((state) => state.quickCreateOpen)
   const settingsSection = useInteractionSelector((state) => state.settingsSection)
   const workspacesTab = useInteractionSelector((state) => state.workspacesTab)
+  const [usageAccounts, setUsageAccounts] = useState<SubscriptionAccountView[]>([])
+  const [usageThreshold, setUsageThreshold] = useState(DEFAULT_QUOTA_THRESHOLD)
+  useEffect(() => {
+    const api = bridge.subscriptions
+    if (!api) return
+    void api.list().then(setUsageAccounts).catch(() => {})
+    void api.getThreshold?.().then(setUsageThreshold).catch(() => {})
+    return api.onUpdated?.(({ accounts, threshold, alerts }) => {
+      setUsageAccounts(accounts)
+      setUsageThreshold(threshold)
+      for (const alert of alerts) {
+        const text = `${alert.accountLabel}（${alert.provider}）${alert.window.label} 已用 ${alert.window.usedPercent ?? (100 - (alert.window.remainingPercent ?? 100))}%`
+        ui.toast.error(`用量达到危险线：${text}`)
+        bridge.notify('用量达到危险线', text)
+      }
+    })
+  }, [])
+  const usageDangerCount = usageAccounts.filter((account) => dangerousQuotaWindows(account.quota, usageThreshold).length > 0).length
   const [contextTick, setContextTick] = useState(0)
   const [workspaceDir, setWorkspaceDir] = useState(() => localStorage.getItem('agentdeck:workspace-dir') ?? '')
   const [recentWorkspaces, setRecentWorkspaces] = useState<string[]>(() => {
@@ -372,7 +392,7 @@ export function App() {
           <button className={view === 'agents' ? 'active' : ''} aria-current={view === 'agents' ? 'page' : undefined} onClick={() => nav('agents')} title="Agent 管理" aria-label="Agent"><Users size={17} aria-hidden="true" /><span className="nav-label">Agent</span></button>
           <button className={view === 'automation' ? 'active' : ''} aria-current={view === 'automation' ? 'page' : undefined} onClick={() => nav('automation')} title="自动化" aria-label="自动化"><AlarmClock size={17} aria-hidden="true" /><span className="nav-label">自动化</span></button>
           <button className={view === 'skills' ? 'active' : ''} aria-current={view === 'skills' ? 'page' : undefined} onClick={() => nav('skills')} title="扩展" aria-label="扩展"><Layers size={17} aria-hidden="true" /><span className="nav-label">扩展</span></button>
-          <button className={view === 'usage' ? 'active' : ''} aria-current={view === 'usage' ? 'page' : undefined} onClick={() => nav('usage')} title="用量" aria-label="用量"><Gauge size={17} aria-hidden="true" /><span className="nav-label">用量</span></button>
+          <button className={view === 'usage' ? 'active' : ''} aria-current={view === 'usage' ? 'page' : undefined} onClick={() => nav('usage')} title="用量" aria-label="用量"><Gauge size={17} aria-hidden="true" /><span className="nav-label">用量</span>{usageDangerCount > 0 && <span className="rail-badge" aria-hidden="true">{usageDangerCount > 99 ? '99+' : usageDangerCount}</span>}</button>
           <button className={view === 'settings' ? 'active' : ''} aria-current={view === 'settings' ? 'page' : undefined} onClick={() => openSettings()} title="设置" aria-label="设置"><Settings size={17} aria-hidden="true" /><span className="nav-label">设置</span></button>
         </nav>
         <div className="rail-bottom">

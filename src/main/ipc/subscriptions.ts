@@ -1,11 +1,12 @@
-import { app, dialog, ipcMain, safeStorage, shell } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell } from 'electron'
 import fs from 'node:fs'
 import type { SubscriptionProvider } from '../../shared/subscriptions'
 import { assertKeys, parseId, record } from '../ipc-validation'
 import { SubscriptionManager } from '../subscriptions'
 import type { IpcContext } from './context'
 
-const PROVIDERS = new Set<SubscriptionProvider>(['claude', 'codex', 'antigravity', 'kimi'])
+const PROVIDERS = new Set<SubscriptionProvider>(['claude', 'codex', 'antigravity', 'kimi', 'glm'])
+const AUTO_REFRESH_INTERVAL_MS = 30 * 60_000
 const ENC_PREFIX = 'enc:'
 
 export function createElectronSubscriptionManager(): SubscriptionManager {
@@ -35,14 +36,28 @@ export function createElectronSubscriptionManager(): SubscriptionManager {
 export function registerSubscriptionsIpc(ctx: IpcContext) {
   const manager = ctx.subscriptions ?? createElectronSubscriptionManager()
 
+  let timer: NodeJS.Timeout | undefined
+  const syncTimer = () => {
+    if (manager.list().length && !timer) {
+      timer = setInterval(() => { void manager.refreshQuota().catch(() => {}) }, AUTO_REFRESH_INTERVAL_MS)
+      timer.unref()
+    } else if (!manager.list().length && timer) { clearInterval(timer); timer = undefined }
+  }
+  manager.setObserver((alerts) => {
+    syncTimer()
+    for (const window of BrowserWindow.getAllWindows()) window.webContents.send('subscriptions:updated', { accounts: manager.list(), threshold: manager.getQuotaThreshold(), alerts })
+  })
+  syncTimer()
+  ipcMain.handle('subscriptions:threshold-get', () => manager.getQuotaThreshold())
+  ipcMain.handle('subscriptions:threshold-set', (_e, value: unknown) => manager.setQuotaThreshold(value as number))
   ipcMain.handle('subscriptions:list', () => manager.list())
-  ipcMain.handle('subscriptions:scan-local', () => manager.scanLocal())
+  ipcMain.handle('subscriptions:scan-local', () => { const result = manager.scanLocal(); syncTimer(); return result })
   ipcMain.handle('subscriptions:refresh-quota', (_e, accountId?: unknown) => {
     const id = accountId === undefined ? undefined : parseId(accountId, 'accountId')
     return manager.refreshQuota(id)
   })
   ipcMain.handle('subscriptions:oauth-start', (_e, provider: unknown) => {
-    if (provider !== 'claude' && provider !== 'codex') throw new Error(`不支持 OAuth 的提供商: ${String(provider)}`)
+    if (provider !== 'claude' && provider !== 'codex' && provider !== 'antigravity') throw new Error(`不支持 OAuth 的提供商: ${String(provider)}`)
     return manager.startOAuth(provider)
   })
   ipcMain.handle('subscriptions:oauth-status', (_e, sessionId: unknown) => {
@@ -72,7 +87,7 @@ export function registerSubscriptionsIpc(ctx: IpcContext) {
   })
   ipcMain.handle('subscriptions:add-manual', (_e, input: unknown) => {
     const body = record(input, '订阅凭证参数')
-    assertKeys(body, ['provider', 'label', 'token', 'accountId'], '订阅凭证参数')
+    assertKeys(body, ['provider', 'label', 'token', 'accountId', 'region'], '订阅凭证参数')
     const provider = body.provider
     if (typeof provider !== 'string' || !PROVIDERS.has(provider as SubscriptionProvider)) {
       throw new Error(`不支持的 provider: ${String(provider)}`)
@@ -85,11 +100,15 @@ export function registerSubscriptionsIpc(ctx: IpcContext) {
       provider: provider as SubscriptionProvider,
       label,
       token: body.token,
-      accountId
+      accountId,
+      region: body.region === 'intl' ? 'intl' : 'cn'
     })
   })
   ipcMain.handle('subscriptions:remove', (_e, accountId: unknown) => {
-    return manager.remove(parseId(accountId, 'accountId'))
+    const result = manager.remove(parseId(accountId, 'accountId'))
+    syncTimer()
+    for (const window of BrowserWindow.getAllWindows()) window.webContents.send('subscriptions:updated', { accounts: manager.list(), threshold: manager.getQuotaThreshold(), alerts: [] })
+    return result
   })
   ipcMain.handle('subscriptions:probe-preset', (_e, presetId: unknown) => {
     const id = parseId(presetId, 'presetId')

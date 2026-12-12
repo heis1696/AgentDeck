@@ -2,6 +2,7 @@
 import { build } from 'esbuild'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -29,6 +30,8 @@ await build({
   external: ['electron']
 })
 
+await build({ entryPoints: [path.join(root, 'src/shared/subscriptions.ts')], outfile: path.join(outdir, 'shared.js'), bundle: true, platform: 'node', format: 'cjs' })
+const { dangerousQuotaWindows, isValidQuotaThreshold, quotaWindowIsDangerous } = await import(pathToFileURL(path.join(outdir, 'shared.js')).href)
 const load = (name) => import(pathToFileURL(path.join(outdir, `smoke-${name}.js`)).href)
 const { aggregateUsage } = await load('usage')
 const { buildAnalytics } = await load('analytics')
@@ -38,6 +41,7 @@ const {
   parseCodexQuota,
   parseAntigravityQuota,
   parseKimiQuota,
+  parseGlmQuota,
   discoverLocalCredentials
 } = await load('subscriptions')
 const { createZcodeBackend } = await load('zcode')
@@ -249,6 +253,128 @@ try {
     fs.rmSync(home, { recursive: true, force: true })
     fs.rmSync(storeDir, { recursive: true, force: true })
     console.log('  ✓ quota parsers & local discovery passed')
+  }
+
+  console.log('[5] GLM 区域、危险线持久化与 OAuth Google 注入验证...')
+  {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-glm-home-'))
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-glm-store-'))
+    const key = 'test-glm-key-never-output'
+    let used = 80
+    let rejectQuotaOnce = false
+    let failGlm = false
+    // GLM 鉴权失败不走 HTTP 状态码：200 + success:false（code 1001），msg 可能回显所呈现的 Key
+    let denyGlm = false
+    const calls = []
+    const fetchFn = async (url, options = {}) => {
+      const u = String(url); calls.push({ url: u, options })
+      if (u.includes('/quota/limit') && failGlm) return new Response('', { status: 403 })
+      if (u.includes('/quota/limit') && denyGlm) return Response.json({ code: 1001, msg: `invalid token ${options.headers.Authorization}`, success: false })
+      // 响应体照 Z.ai 官方 usage 插件 / cc-switch 脚本的真实结构（个人版：5 小时 Token 额度 + 每月 MCP 调用）
+      if (u.includes('/quota/limit')) return Response.json({ code: 200, msg: '', success: true, data: { level: 'pro', limits: [
+        { type: 'TOKENS_LIMIT', percentage: used, nextResetTime: 1800000000000 },
+        { type: 'TIME_LIMIT', percentage: 20, nextResetTime: 1800000000000, currentValue: 123, usage: 1000, usageDetails: [{ name: 'web_search', usage: 5678 }] }
+      ] } })
+      if (u.includes('oauth2.googleapis.com/token')) return Response.json({ access_token: 'test-oauth-access', refresh_token: 'test-oauth-refresh', expires_in: 3600 })
+      if (u.includes('oauth2/v2/userinfo')) return Response.json({ email: 'test@example.com' })
+      if (u.includes('loadCodeAssist')) return Response.json({ cloudaicompanionProject: 'project-123', paidTier: { id: 'g1-pro-tier' } })
+      if (u.includes('retrieveUserQuotaSummary')) { if (rejectQuotaOnce) { rejectQuotaOnce = false; return new Response('', { status: 401 }) } return Response.json({ groups: [] }) }
+      throw new Error('unexpected URL')
+    }
+    try {
+      const quota = parseGlmQuota({ data: { level: 'pro', limits: [ { type: 'TOKENS_LIMIT', percentage: 80, nextResetTime: 1800000000000 }, { type: 'CREDIT_LIMIT', percentage: 100 }, { type: 'TEAM_LIMIT' } ] } })
+      assert.equal(quota.windows.length, 1); assert.equal(quota.windows[0].usedPercent, 80); assert.equal(quota.plan, 'pro')
+      assert.equal(quota.windows[0].id, 'glm-TOKENS_LIMIT'); assert.equal(quota.windows[0].resetAt, 1800000000000)
+      assert.equal(parseGlmQuota(null).windows.length, 0)
+      // TIME_LIMIT = 每月 MCP 调用：currentValue 已用、usage 总量；usageDetails 是工具明细，不当模型用量展示
+      const mcp = parseGlmQuota({ data: { limits: [{ type: 'TIME_LIMIT', percentage: 50, currentValue: 100, usage: 200, usageDetails: [{ name: 'web_search', usage: 4 }] }] } })
+      assert.deepEqual([mcp.windows[0].label, mcp.windows[0].used, mcp.windows[0].limit, mcp.windows[0].usedPercent], ['MCP 调用 · 每月', 100, 200, 50])
+      assert.equal('modelUsage' in mcp, false)
+      // 同类型多条时 id 以序号区分，且跨次刷新稳定（危险线去重按 id 记账）
+      const twice = parseGlmQuota({ data: { limits: [{ type: 'TOKENS_LIMIT', percentage: 10 }, { type: 'TOKENS_LIMIT', percentage: 20 }, { type: 'TIME_LIMIT', percentage: 10 }] } }).windows
+      assert.deepEqual(twice.map((w) => w.id), ['glm-TOKENS_LIMIT', 'glm-TOKENS_LIMIT-1', 'glm-TIME_LIMIT'])
+      assert.equal(isValidQuotaThreshold(50), true); assert.equal(isValidQuotaThreshold(100), true)
+      assert.equal(isValidQuotaThreshold(49), false); assert.equal(isValidQuotaThreshold(80.5), false)
+      assert.equal(quotaWindowIsDangerous(quota.windows[0], 80), true)
+      assert.equal(dangerousQuotaWindows(quota, 81).length, 0)
+      const mgr = new SubscriptionManager({ storageDir: dir, homedir: home, fetchFn, encrypt: (v) => `encrypted:${Buffer.from(v).toString('base64')}`, decrypt: (v) => Buffer.from(v.slice(10), 'base64').toString() })
+      const events = []; mgr.setObserver((alerts) => events.push(...alerts))
+      mgr.setQuotaThreshold(80); assert.throws(() => mgr.setQuotaThreshold(49)); assert.throws(() => mgr.setQuotaThreshold(101))
+      const cn = mgr.addManualToken({ provider: 'glm', label: '国内', token: key, region: 'cn' }).account
+      const intl = mgr.addManualToken({ provider: 'glm', label: '国际', token: key + '-intl', region: 'intl' }).account
+      await mgr.refreshQuota(cn.id); await mgr.refreshQuota(cn.id)
+      assert.equal(events.length, 1); assert.equal(events[0].window.usedPercent, 80)
+      await mgr.refreshQuota(intl.id)
+      assert.ok(calls.some((c) => c.url.startsWith('https://open.bigmodel.cn/')))
+      assert.ok(calls.some((c) => c.url.startsWith('https://api.z.ai/')))
+      assert.ok(calls.filter((c) => c.url.includes('/quota/limit')).every((c) => c.url.endsWith('/api/monitor/usage/quota/limit')))
+      // 该接口的 Key 是裸串直接放 Authorization（不带 Bearer）——与官方 usage 插件、cc-switch 脚本同写法
+      const quotaCalls = calls.filter((c) => c.url.includes('/quota/limit'))
+      assert.deepEqual(quotaCalls.map((c) => c.options.headers.Authorization), [key, key, key + '-intl'])
+      assert.ok(quotaCalls.every((c) => c.options.headers['Accept-Language'] === 'en-US,en'))
+      assert.equal(JSON.stringify(mgr.list()).includes(key), false)
+      failGlm = true; const denied = await mgr.refreshQuota(cn.id); failGlm = false
+      assert.match(denied.find((account) => account.id === cn.id).error, /Key 无效或没有 Coding Plan 权限/)
+      assert.equal(JSON.stringify(denied).includes(key), false)
+      denyGlm = true; const softDenied = await mgr.refreshQuota(intl.id); denyGlm = false
+      const softDeniedAccount = softDenied.find((account) => account.id === intl.id)
+      assert.match(softDeniedAccount.error, /Key 无效或没有 Coding Plan 权限：invalid token/)
+      assert.equal(softDeniedAccount.status, 'error')
+      assert.equal(JSON.stringify(softDenied).includes(key), false)
+      const disk = fs.readFileSync(path.join(dir, 'subscription-accounts.json'), 'utf8')
+      assert.equal(disk.includes(key), false)
+      mgr.setQuotaThreshold(86)
+      mgr.dispose()
+      const restored = new SubscriptionManager({ storageDir: dir, homedir: home, fetchFn, encrypt: (v) => `encrypted:${Buffer.from(v).toString('base64')}`, decrypt: (v) => Buffer.from(v.slice(10), 'base64').toString() })
+      assert.equal(restored.getQuotaThreshold(), 86)
+      restored.setQuotaThreshold(80)
+      const next = []; restored.setObserver((alerts) => next.push(...alerts)); await restored.refreshQuota(cn.id)
+      assert.equal(next.length, 0)
+      used = 79; await restored.refreshQuota(cn.id); used = 81; await restored.refreshQuota(cn.id)
+      assert.equal(next.length, 1)
+      const session = await restored.startOAuth('antigravity')
+      const auth = new URL(session.authUrl)
+      assert.equal(auth.hostname, 'accounts.google.com'); assert.equal(auth.searchParams.get('code_challenge_method'), 'S256')
+      assert.ok(auth.searchParams.get('scope').includes('https://www.googleapis.com/auth/aicode'))
+      assert.equal(auth.searchParams.get('access_type'), 'offline')
+      assert.equal(new URL(auth.searchParams.get('redirect_uri')).port, '51121'); assert.equal(new URL(auth.searchParams.get('redirect_uri')).pathname, '/oauth-callback')
+      const state = auth.searchParams.get('state')
+      const invalid = await restored.submitOAuthCallback(session.sessionId, 'http://localhost:51121/auth/callback?code=x&state=wrong')
+      assert.equal(invalid.ok, false)
+      let result
+      if (session.mode === 'loopback') {
+        const rejected = await fetch('http://127.0.0.1:51121/oauth-callback?code=x&state=wrong')
+        assert.equal(rejected.status, 400)
+        const rejectedError = await fetch('http://127.0.0.1:51121/oauth-callback?error=denied&state=wrong')
+        assert.equal(rejectedError.status, 400); assert.equal(restored.oauthStatus(session.sessionId).status, 'pending')
+        const accepted = await fetch(`http://127.0.0.1:51121/oauth-callback?code=test-code&state=${state}`)
+        assert.equal(accepted.status, 200)
+        for (let i = 0; i < 100 && restored.oauthStatus(session.sessionId).status === 'pending'; i++) await new Promise((resolve) => setTimeout(resolve, 10))
+        const status = restored.oauthStatus(session.sessionId)
+        assert.equal(status.status, 'completed'); result = { ok: true, account: status.account }
+      } else result = await restored.submitOAuthCallback(session.sessionId, `http://localhost:51121/oauth-callback?code=test-code&state=${state}`)
+      assert.equal(result.ok, true); assert.equal(result.account.email, 'test@example.com')
+      const tokenCall = calls.find((c) => c.url.includes('oauth2.googleapis.com/token'))
+      const form = new URLSearchParams(tokenCall.options.body)
+      assert.equal(form.get('grant_type'), 'authorization_code'); assert.ok(form.get('code_verifier'))
+      assert.ok(calls.some((c) => c.url.includes('retrieveUserQuotaSummary') && JSON.parse(c.options.body).project === 'project-123'))
+      assert.equal(JSON.stringify(result).includes('test-oauth-access'), false)
+      rejectQuotaOnce = true; await restored.refreshQuota(result.account.id)
+      assert.ok(calls.some((c) => c.url.includes('oauth2.googleapis.com/token') && new URLSearchParams(c.options.body).get('grant_type') === 'refresh_token'))
+      if (session.mode === 'loopback') {
+        const occupied = http.createServer()
+        await new Promise((resolve, reject) => occupied.once('error', reject).listen(51121, '127.0.0.1', resolve))
+        try {
+          const fallback = await restored.startOAuth('antigravity')
+          assert.equal(fallback.mode, 'manual-code')
+          const fallbackState = new URL(fallback.authUrl).searchParams.get('state')
+          assert.equal((await restored.submitOAuthCallback(fallback.sessionId, `http://localhost:51121/oauth-callback?code=another&state=${fallbackState}`)).ok, true)
+          assert.equal(restored.list().filter((account) => account.provider === 'antigravity').length, 1)
+        } finally { await new Promise((resolve) => occupied.close(resolve)) }
+      }
+      restored.dispose()
+    } finally { fs.rmSync(home, { recursive: true, force: true }); fs.rmSync(dir, { recursive: true, force: true }) }
+    console.log('  ✓ GLM regions, alert persistence and Google OAuth passed')
   }
 
   console.log('\n✅ USAGE & SUBSCRIPTIONS SMOKE PASSED')

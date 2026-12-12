@@ -10,6 +10,8 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import type { ApiPreset } from './presets'
+import { DEFAULT_QUOTA_THRESHOLD, dangerousQuotaWindows, isValidQuotaThreshold } from '../shared/subscriptions'
+import type { QuotaAlert } from '../shared/subscriptions'
 import type {
   OAuthStartResult,
   OAuthStatusResult,
@@ -35,6 +37,11 @@ const CODEX_REDIRECT_URI = `http://localhost:${CODEX_REDIRECT_PORT}/auth/callbac
 const CODEX_TOKEN_URL = 'https://auth.openai.com/oauth/token'
 const CODEX_USAGE_URL = 'https://chatgpt.com/backend-api/wham/usage'
 
+const GOOGLE_CLIENT_ID = '1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com'
+const GOOGLE_CLIENT_SECRET = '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'
+const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token'
+const ANTIGRAVITY_PORT = 51121
+
 const ANTIGRAVITY_QUOTA_URLS = [
   'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary',
   'https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary',
@@ -51,10 +58,11 @@ const PROVIDER_DEFAULT_LABELS: Record<SubscriptionProvider, string> = {
   claude: 'Claude Code',
   codex: 'ChatGPT / Codex',
   antigravity: 'Antigravity',
-  kimi: 'Kimi Code'
+  kimi: 'Kimi Code',
+  glm: 'GLM · 智谱 BigModel'
 }
 
-const VALID_PROVIDERS = new Set<SubscriptionProvider>(['claude', 'codex', 'antigravity', 'kimi'])
+const VALID_PROVIDERS = new Set<SubscriptionProvider>(['claude', 'codex', 'antigravity', 'kimi', 'glm'])
 
 interface StoredAccount {
   id: string
@@ -69,6 +77,7 @@ interface StoredAccount {
   refreshToken?: string
   expiresAt?: number
   projectId?: string
+  region?: 'cn' | 'intl'
   lastCheckedAt?: number
   quota?: SubscriptionQuota
   error?: string
@@ -77,6 +86,8 @@ interface StoredAccount {
 
 interface PersistedState {
   accounts: StoredAccount[]
+  quotaThreshold: number
+  alertedWindows: Record<string, string[]>
   /** 用户主动移除的外部发现条目 ID，避免每次 list() 又自动冒出来；scanLocal 会清空重扫 */
   dismissedExternalIds: string[]
   /** 仅缓存外部发现账号最近一次配额快照与报错，不复制其 token */
@@ -85,7 +96,7 @@ interface PersistedState {
 
 interface OAuthSession {
   id: string
-  provider: 'claude' | 'codex'
+  provider: 'claude' | 'codex' | 'antigravity'
   mode: 'loopback' | 'manual-code'
   verifier: string
   state: string
@@ -363,6 +374,45 @@ export function parseAntigravityQuota(raw: unknown, tierRaw?: unknown, now = Dat
   return { checkedAt: now, ...(plan ? { plan } : {}), windows }
 }
 
+/**
+ * 智谱 GLM Coding Plan 用量：GET {open.bigmodel.cn | api.z.ai}/api/monitor/usage/quota/limit 的响应体。
+ * 契约口径取自 Z.ai 官方 usage 插件与 cc-switch 社区脚本（个人版）：
+ *   { code, msg, success, data: { level, limits: [
+ *     { type: 'TOKENS_LIMIT', percentage, nextResetTime },                      // 5 小时 Token 额度
+ *     { type: 'TIME_LIMIT', percentage, nextResetTime, currentValue, usage }   // 每月 MCP 调用：currentValue 已用、usage 总量
+ *   ] } }
+ * 鉴权失败同样是 HTTP 200（success:false），由调用方按 success/msg 分流，这里只管成功体。
+ */
+export function parseGlmQuota(raw: unknown, now = Date.now()): SubscriptionQuota {
+  const data = isRecord(raw) && isRecord(raw.data) ? raw.data : {}
+  const limits = Array.isArray(data.limits) ? data.limits : []
+  const seen = new Map<string, number>()
+  const windows: QuotaWindow[] = []
+  for (const entry of limits) {
+    if (!isRecord(entry)) continue
+    const type = str(entry.type)
+    // 窗口名按官方插件给的语义写死；其它类型（团队版等）不猜
+    const label = type === 'TOKENS_LIMIT' ? 'Token 额度 · 5 小时' : type === 'TIME_LIMIT' ? 'MCP 调用 · 每月' : undefined
+    const percent = num(entry.percentage)
+    if (!type || !label || percent === undefined) continue
+    // 窗口 id 要跨次刷新稳定（危险线去重按 id 记账）：同类型出现多条时以序号区分
+    const count = seen.get(type) ?? 0
+    seen.set(type, count + 1)
+    const usedPercent = clampPercent(percent)
+    const used = num(entry.currentValue)
+    const limit = num(entry.usage)
+    const resetAt = parseTimestampMs(entry.nextResetTime)
+    windows.push({
+      id: `glm-${type}${count ? `-${count}` : ''}`, label, usedPercent,
+      remainingPercent: clampPercent(100 - usedPercent),
+      ...(used !== undefined ? { used } : {}), ...(limit !== undefined ? { limit } : {}),
+      resetAt, resetLabel: formatResetRelative(resetAt, now)
+    })
+  }
+  const plan = str(data.level)
+  return { checkedAt: now, ...(plan ? { plan } : {}), windows }
+}
+
 export function parseKimiQuota(raw: unknown, now = Date.now()): SubscriptionQuota {
   const data = isRecord(raw) ? raw : {}
   const windows: QuotaWindow[] = []
@@ -615,6 +665,7 @@ export class SubscriptionManager {
   private readonly fetchFn: typeof fetch
   private readonly now: () => number
   private state: PersistedState
+  private observer?: (alerts: QuotaAlert[]) => void
   private readonly sessions = new Map<string, OAuthSession>()
 
   constructor(options: SubscriptionManagerOptions) {
@@ -642,9 +693,9 @@ export class SubscriptionManager {
         : []
       const dismissedExternalIds = Array.isArray(raw.dismissedExternalIds) ? raw.dismissedExternalIds.filter((x): x is string => typeof x === 'string') : []
       const externalSnapshots = isRecord(raw.externalSnapshots) ? (raw.externalSnapshots as PersistedState['externalSnapshots']) : {}
-      return { accounts, dismissedExternalIds, externalSnapshots }
+      return { accounts, dismissedExternalIds, externalSnapshots, quotaThreshold: isValidQuotaThreshold(raw.quotaThreshold) ? raw.quotaThreshold : DEFAULT_QUOTA_THRESHOLD, alertedWindows: isRecord(raw.alertedWindows) ? raw.alertedWindows as Record<string, string[]> : {} }
     } catch {
-      return { accounts: [], dismissedExternalIds: [], externalSnapshots: {} }
+      return { accounts: [], dismissedExternalIds: [], externalSnapshots: {}, quotaThreshold: DEFAULT_QUOTA_THRESHOLD, alertedWindows: {} }
     }
   }
 
@@ -656,17 +707,32 @@ export class SubscriptionManager {
         accessToken: this.encrypt(acc.accessToken),
         ...(acc.refreshToken ? { refreshToken: this.encrypt(acc.refreshToken) } : {})
       })),
+      quotaThreshold: this.state.quotaThreshold,
+      alertedWindows: this.state.alertedWindows,
       dismissedExternalIds: this.state.dismissedExternalIds,
       externalSnapshots: this.state.externalSnapshots
     }
     fs.writeFileSync(this.storeFile, JSON.stringify(encrypted, null, 2), { mode: 0o600 })
   }
 
+  getQuotaThreshold(): number { return this.state.quotaThreshold }
+
+  setQuotaThreshold(value: number): number {
+    if (!isValidQuotaThreshold(value)) throw new Error('危险线必须是 50–100 的整数')
+    this.state.quotaThreshold = value
+    this.saveState()
+    this.observer?.([])
+    return value
+  }
+
+  setObserver(observer: (alerts: QuotaAlert[]) => void): void { this.observer = observer }
+
   private mergedAccounts(): StoredAccount[] {
     const dismissed = new Set(this.state.dismissedExternalIds)
     const managedIds = new Set(this.state.accounts.map((a) => a.id))
     const external = discoverLocalCredentials(this.homedir)
-      .filter((acc) => !dismissed.has(acc.id) && !managedIds.has(acc.id))
+      .filter((acc) => !dismissed.has(acc.id) && !managedIds.has(acc.id) && !this.state.accounts.some((managed) =>
+        managed.provider === 'antigravity' && acc.provider === managed.provider && !!managed.email && managed.email.toLowerCase() === acc.email?.toLowerCase()))
       .map((acc) => {
         const snap = this.state.externalSnapshots[acc.id]
         if (!snap) return acc
@@ -704,17 +770,18 @@ export class SubscriptionManager {
     return { ok: true, account: toPublicView(imported) }
   }
 
-  addManualToken(input: { provider: SubscriptionProvider; label: string; token: string; accountId?: string }): { ok: boolean; account?: SubscriptionAccountView; error?: string } {
+  addManualToken(input: { provider: SubscriptionProvider; label: string; token: string; accountId?: string; region?: 'cn' | 'intl' }): { ok: boolean; account?: SubscriptionAccountView; error?: string } {
     if (!VALID_PROVIDERS.has(input.provider)) return { ok: false, error: '不支持的服务商类型' }
     const token = input.token.trim()
     if (!token) return { ok: false, error: 'Token 不能为空' }
     const label = input.label.trim() || PROVIDER_DEFAULT_LABELS[input.provider]
     const account: StoredAccount = {
-      id: stableId(`manual:${input.provider}:${token.slice(0, 20)}`),
+      id: stableId(input.provider === 'glm' ? `manual:glm:${input.region ?? 'cn'}:${token}` : `manual:${input.provider}:${token.slice(0, 20)}`),
       provider: input.provider,
       source: 'manual',
-      label,
-      ...(input.accountId?.trim() ? { accountId: input.accountId.trim() } : {}),
+      ...(input.provider === 'glm' ? { region: input.region === 'intl' ? 'intl' as const : 'cn' as const } : {}),
+      label: label.includes(token) ? PROVIDER_DEFAULT_LABELS[input.provider] : label,
+      ...(input.provider !== 'glm' && input.accountId?.trim() ? { accountId: input.accountId.trim() } : {}),
       accessToken: token,
       status: 'idle'
     }
@@ -738,10 +805,16 @@ export class SubscriptionManager {
   }
 
   private upsertManagedAccount(account: StoredAccount): void {
-    const idx = this.state.accounts.findIndex((item) => item.id === account.id)
-    if (idx >= 0) this.state.accounts[idx] = { ...this.state.accounts[idx], ...account }
+    const idx = this.state.accounts.findIndex((item) => item.id === account.id ||
+      (account.provider === 'antigravity' && item.provider === account.provider && !!account.email && item.email?.toLowerCase() === account.email.toLowerCase()))
+    if (idx >= 0) {
+      account.id = this.state.accounts[idx].id
+      if (!account.refreshToken) account.refreshToken = this.state.accounts[idx].refreshToken
+      this.state.accounts[idx] = { ...this.state.accounts[idx], ...account }
+    }
     else this.state.accounts.push(account)
     this.saveState()
+    this.observer?.([])
   }
 
   private persistAccountResult(account: StoredAccount): void {
@@ -779,9 +852,9 @@ export class SubscriptionManager {
     }
   }
 
-  async startOAuth(provider: 'claude' | 'codex'): Promise<OAuthStartResult> {
+  async startOAuth(provider: 'claude' | 'codex' | 'antigravity'): Promise<OAuthStartResult> {
     this.pruneSessions()
-    if (provider !== 'claude' && provider !== 'codex') {
+    if (provider !== 'claude' && provider !== 'codex' && provider !== 'antigravity') {
       return { ok: false, error: `暂不支持 ${provider} 一键 OAuth，请使用文件或 Token 导入` }
     }
     const sessionId = crypto.randomUUID()
@@ -823,44 +896,40 @@ export class SubscriptionManager {
       return { ok: true, sessionId, provider, authUrl, mode: 'manual-code' }
     }
 
-    // Codex：尝试监听 http://127.0.0.1:1455/auth/callback；端口被占时自动退化为手动粘贴回调 URL
-    const params = new URLSearchParams({
-      response_type: 'code',
-      client_id: CODEX_CLIENT_ID,
-      redirect_uri: CODEX_REDIRECT_URI,
-      scope: 'openid profile email offline_access',
-      code_challenge: challenge,
-      code_challenge_method: 'S256',
-      id_token_add_organizations: 'true',
-      codex_cli_simplified_flow: 'true',
-      state
+    const isGoogle = provider === 'antigravity'
+    const port = isGoogle ? ANTIGRAVITY_PORT : CODEX_REDIRECT_PORT
+    const redirectUri = isGoogle ? `http://localhost:${port}/oauth-callback` : CODEX_REDIRECT_URI
+    const params = new URLSearchParams(isGoogle ? {
+      response_type: 'code', client_id: GOOGLE_CLIENT_ID, redirect_uri: redirectUri,
+      scope: 'https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/aicode https://www.googleapis.com/auth/cclog https://www.googleapis.com/auth/experimentsandconfigs',
+      code_challenge: challenge, code_challenge_method: 'S256', state, access_type: 'offline', prompt: 'consent'
+    } : {
+      response_type: 'code', client_id: CODEX_CLIENT_ID, redirect_uri: redirectUri,
+      scope: 'openid profile email offline_access', code_challenge: challenge,
+      code_challenge_method: 'S256', id_token_add_organizations: 'true', codex_cli_simplified_flow: 'true', state
     })
-    const authUrl = `${CODEX_AUTH_URL}?${params.toString()}`
-    const session: OAuthSession = {
-      id: sessionId,
-      provider: 'codex',
-      mode: 'loopback',
-      verifier,
-      state,
-      redirectUri: CODEX_REDIRECT_URI,
-      status: 'pending'
-    }
+    const authUrl = `${isGoogle ? 'https://accounts.google.com/o/oauth2/v2/auth' : CODEX_AUTH_URL}?${params.toString()}`
+    const session: OAuthSession = { id: sessionId, provider, mode: 'loopback', verifier, state, redirectUri, status: 'pending' }
     this.sessions.set(sessionId, session)
 
     const bound = await new Promise<boolean>((resolve) => {
       const server = http.createServer((req, res) => {
-        const reqUrl = new URL(req.url ?? '/', `http://127.0.0.1:${CODEX_REDIRECT_PORT}`)
-        if (reqUrl.pathname !== '/auth/callback') {
+        const reqUrl = new URL(req.url ?? '/', `http://127.0.0.1:${port}`)
+        if (reqUrl.pathname !== (isGoogle ? '/oauth-callback' : '/auth/callback')) {
           res.writeHead(404).end('Not Found')
           return
         }
         const errParam = reqUrl.searchParams.get('error_description') || reqUrl.searchParams.get('error')
         const code = reqUrl.searchParams.get('code')
         const cbState = reqUrl.searchParams.get('state')
+        if (cbState !== session.state) {
+          res.writeHead(400).end('Invalid state')
+          return
+        }
         if (errParam) {
           session.status = 'failed'
           session.finishedAt = this.now()
-          session.error = errParam
+          session.error = '授权失败，请重新发起 OAuth 登录'
           res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' })
           res.end('<!doctype html><html><body style="font-family:sans-serif;padding:40px"><h2>授权失败</h2><p>可以关闭此页面并返回 AgentDeck 查看详情。</p></body></html>')
           this.cleanupSessionTransport(session)
@@ -879,7 +948,7 @@ export class SubscriptionManager {
         session.mode = 'manual-code'
         resolve(false)
       })
-      server.listen(CODEX_REDIRECT_PORT, '127.0.0.1', () => {
+      server.listen(port, '127.0.0.1', () => {
         session.server = server
         resolve(true)
       })
@@ -912,7 +981,7 @@ export class SubscriptionManager {
 
   async submitOAuthCallback(sessionId: string, callbackOrCode: string): Promise<{ ok: boolean; account?: SubscriptionAccountView; error?: string }> {
     const session = this.sessions.get(sessionId)
-    if (!session) return { ok: false, error: 'OAuth 会话已失效，请重新发起' }
+    if (!session || session.status !== 'pending') return { ok: false, error: 'OAuth 会话已失效，请重新发起' }
     const trimmed = callbackOrCode.trim()
     if (!trimmed) return { ok: false, error: '请粘贴授权码或回调链接' }
 
@@ -924,7 +993,7 @@ export class SubscriptionManager {
         const c = u.searchParams.get('code')
         if (!c) return { ok: false, error: '回调链接中未找到 code 参数' }
         code = c
-        parsedState = u.searchParams.get('state') ?? session.state
+        parsedState = u.searchParams.get('state') ?? (session.provider === 'claude' ? session.state : '')
       } catch {
         return { ok: false, error: '回调链接格式无效' }
       }
@@ -933,7 +1002,7 @@ export class SubscriptionManager {
       code = c.trim()
       if (st?.trim()) parsedState = st.trim()
     }
-    if (session.provider === 'codex' && parsedState !== session.state) {
+    if (session.provider !== 'claude' && parsedState !== session.state) {
       return { ok: false, error: 'state 校验失败，请重新发起 OAuth 登录' }
     }
     return this.completeSessionExchange(session, code, parsedState)
@@ -966,7 +1035,8 @@ export class SubscriptionManager {
     try {
       const account = session.provider === 'claude'
         ? await this.exchangeClaudeCode(code, state, session.verifier, session.redirectUri)
-        : await this.exchangeCodexCode(code, session.verifier, session.redirectUri)
+        : session.provider === 'antigravity' ? await this.exchangeAntigravityCode(code, session.verifier, session.redirectUri)
+          : await this.exchangeCodexCode(code, session.verifier, session.redirectUri)
       this.upsertManagedAccount(account)
       await this.refreshOne(account)
       const view = toPublicView(account)
@@ -1017,6 +1087,27 @@ export class SubscriptionManager {
       ...(expiresIn ? { expiresAt: this.now() + expiresIn * 1000 } : {}),
       status: 'idle'
     }
+  }
+
+  private async exchangeAntigravityCode(code: string, verifier: string, redirectUri: string): Promise<StoredAccount> {
+    const res = await this.fetchFn(GOOGLE_TOKEN_URL, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'authorization_code', code, code_verifier: verifier, client_id: GOOGLE_CLIENT_ID, client_secret: GOOGLE_CLIENT_SECRET, redirect_uri: redirectUri }).toString(), signal: AbortSignal.timeout(20_000) })
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>
+    const accessToken = str(body.access_token)
+    if (!res.ok || !accessToken) throw new Error(`Antigravity OAuth 换取凭证失败 (HTTP ${res.status})`)
+    const headers = { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' }
+    const profile = await this.fetchFn('https://www.googleapis.com/oauth2/v2/userinfo?alt=json', { headers, signal: AbortSignal.timeout(10_000) })
+    if (!profile.ok) throw new Error(`获取 Google 用户信息失败 (HTTP ${profile.status})`)
+    const user = await profile.json() as Record<string, unknown>
+    const email = str(user.email)
+    if (!email) throw new Error('Google 用户信息缺少邮箱')
+    const tierRes = await this.fetchFn(ANTIGRAVITY_LOAD_CODE_ASSIST_URL, { method: 'POST', headers, body: JSON.stringify({ metadata: { ideType: 'ANTIGRAVITY' } }), signal: AbortSignal.timeout(10_000) })
+    const tier: unknown = tierRes.ok ? await tierRes.json() : {}
+    const project = isRecord(tier) ? tier.cloudaicompanionProject : undefined
+    const projectId = str(project) ?? (isRecord(project) ? str(project.id) : undefined)
+    const plan = parseAntigravityQuota({}, tier, this.now()).plan
+    const refreshToken = str(body.refresh_token), expiresIn = num(body.expires_in)
+    return { id: stableId(`oauth:antigravity:${email.toLowerCase()}`), provider: 'antigravity', source: 'oauth', label: `Antigravity (${email})`, email, accessToken, ...(projectId ? { projectId } : {}), ...(plan ? { plan } : {}), ...(refreshToken ? { refreshToken } : {}), ...(expiresIn ? { expiresAt: this.now() + expiresIn * 1000 } : {}), status: 'idle' }
   }
 
   private async exchangeCodexCode(code: string, verifier: string, redirectUri: string): Promise<StoredAccount> {
@@ -1082,14 +1173,16 @@ export class SubscriptionManager {
       if (expiresIn) account.expiresAt = this.now() + expiresIn * 1000
       return true
     }
-    if (account.provider === 'codex') {
-      const res = await this.fetchFn(CODEX_TOKEN_URL, {
+    if (account.provider === 'codex' || account.provider === 'antigravity') {
+      const google = account.provider === 'antigravity'
+      const res = await this.fetchFn(google ? GOOGLE_TOKEN_URL : CODEX_TOKEN_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({
           grant_type: 'refresh_token',
           refresh_token: account.refreshToken,
-          client_id: CODEX_CLIENT_ID
+          client_id: google ? GOOGLE_CLIENT_ID : CODEX_CLIENT_ID,
+          ...(google ? { client_secret: GOOGLE_CLIENT_SECRET } : {})
         }).toString(),
         signal: AbortSignal.timeout(15_000)
       })
@@ -1133,12 +1226,27 @@ export class SubscriptionManager {
       account.status = 'ok'
       delete account.error
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err)
+      const rawMessage = err instanceof Error ? err.message : String(err)
+      let message = rawMessage
+      for (const secret of [account.accessToken, account.refreshToken]) if (secret) message = message.split(secret).join('[已隐藏]')
       account.lastCheckedAt = ts
       account.error = message
       account.status = /401|expired|失效|过期/i.test(message) ? 'expired' : 'error'
     }
+    const alerts: QuotaAlert[] = []
+    if (account.status === 'ok') {
+      const windows = dangerousQuotaWindows(account.quota, this.state.quotaThreshold)
+      const previous = Array.isArray(this.state.alertedWindows[account.id]) ? this.state.alertedWindows[account.id] : []
+      for (const window of windows) if (!previous.includes(window.id)) alerts.push({ accountId: account.id, accountLabel: account.label, provider: account.provider, window })
+      const present = new Map(account.quota?.windows.map((window) => [window.id, window]) ?? [])
+      const unresolved = previous.filter((id) => {
+        const window = present.get(id)
+        return !window || (window.usedPercent === null && window.remainingPercent === null)
+      })
+      this.state.alertedWindows[account.id] = [...new Set([...unresolved, ...windows.map((window) => window.id)])]
+    }
     this.persistAccountResult(account)
+    this.observer?.(alerts)
   }
 
   private async fetchProviderQuota(account: StoredAccount, isRetry: boolean): Promise<SubscriptionQuota> {
@@ -1197,6 +1305,10 @@ export class SubscriptionManager {
         })
         if (tierRes.ok) tierRaw = await tierRes.json()
       } catch {}
+      if (isRecord(tierRaw)) {
+        const project = tierRaw.cloudaicompanionProject
+        account.projectId = str(project) ?? (isRecord(project) ? str(project.id) : undefined) ?? account.projectId
+      }
       let lastError = 'Antigravity 配额接口无响应'
       for (const url of ANTIGRAVITY_QUOTA_URLS) {
         try {
@@ -1207,6 +1319,7 @@ export class SubscriptionManager {
             signal: AbortSignal.timeout(12_000)
           })
           if (res.ok) return parseAntigravityQuota(await res.json(), tierRaw, now)
+          if (res.status === 401 && !isRetry && await this.refreshAccessToken(account)) return this.fetchProviderQuota(account, true)
           lastError = quotaHttpError(res.status, 'Antigravity')
           if (res.status === 401 || res.status === 403) break
         } catch (err) {
@@ -1214,6 +1327,29 @@ export class SubscriptionManager {
         }
       }
       throw new Error(lastError)
+    }
+
+    if (account.provider === 'glm') {
+      const base = account.region === 'intl' ? 'https://api.z.ai' : 'https://open.bigmodel.cn'
+      // 该接口的 Key 是裸串直接放 Authorization（不带 Bearer），官方 usage 插件与 cc-switch 脚本同此写法
+      const res = await this.fetchFn(`${base}/api/monitor/usage/quota/limit`, {
+        headers: { Authorization: account.accessToken, 'Accept-Language': 'en-US,en', 'Content-Type': 'application/json', Accept: 'application/json' },
+        signal: AbortSignal.timeout(15_000)
+      })
+      if (res.status === 401 || res.status === 403) throw new Error('GLM API Key 无效或没有 Coding Plan 权限')
+      if (!res.ok) throw new Error(`GLM 配额查询失败 (HTTP ${res.status})`)
+      const raw: unknown = await res.json()
+      // 鉴权失败不走 HTTP 状态码：200 + success:false（code 1001），原因在 msg 里
+      if (isRecord(raw) && raw.success === false) {
+        const reason = str(raw.msg)
+        throw new Error(`GLM API Key 无效或没有 Coding Plan 权限${reason ? `：${reason}` : ''}`)
+      }
+      if (!isRecord(raw) || !isRecord(raw.data) || !Array.isArray(raw.data.limits)) {
+        throw new Error('GLM 配额响应无效，请检查 Coding Plan 权限')
+      }
+      const quota = parseGlmQuota(raw, now)
+      if (quota.plan?.includes(account.accessToken)) delete quota.plan
+      return quota
     }
 
     // Kimi Code

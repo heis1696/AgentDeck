@@ -94,7 +94,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const [agents, setAgents] = useState<AgentInfo[]>([])
   const [skills, setSkills] = useState<SkillMeta[]>([])
 
-  const [manualTreeOverride, setManualTreeOverride] = useState<boolean | null>(null)
+  const [narrowTreeCollapsed, setNarrowTreeCollapsed] = useState(false)
   const [drawerTab, setDrawerTab] = useState<DrawerTab | null>(null)
   const [propsFocus, setPropsFocus] = useState<'meta' | 'activity' | 'result'>('meta')
   const [drawerFocusSeq, setDrawerFocusSeq] = useState(0)
@@ -117,7 +117,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const [interruptOpen, setInterruptOpen] = useState(false)
   const [interruptBusy, setInterruptBusy] = useState(false)
 
-  // 切根任务时抽屉默认回归关闭，避免跨单继承上一个任务的浮层；拓扑恢复自适应
+  // 切根任务时抽屉与窄屏临时收起回归默认，避免跨单继承浮层；左树手动展开/收起偏好保留在交互中心
   const prevRootRef = useRef(rootId)
   const reportedMeetingRef = useRef<string | null>(null)
   const meetingOpenRef = useRef(false)
@@ -125,13 +125,16 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   if (prevRootRef.current !== rootId) {
     prevRootRef.current = rootId
     reportedMeetingRef.current = null
-    if (manualTreeOverride !== null) setManualTreeOverride(null)
+    if (narrowTreeCollapsed) setNarrowTreeCollapsed(false)
     if (drawerTab !== null) setDrawerTab(null)
     if (renaming) setRenaming(false)
   }
 
   useEffect(() => {
-    const onResize = () => setViewportWidth(window.innerWidth)
+    const onResize = () => {
+      setViewportWidth(window.innerWidth)
+      if (window.innerWidth > 960) setNarrowTreeCollapsed(false)
+    }
     window.addEventListener('resize', onResize)
     return () => window.removeEventListener('resize', onResize)
   }, [])
@@ -271,7 +274,22 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   )
   const treeNodes = useMemo(() => flattenMissionNodes(tree), [tree])
   const hasTopology = tree.children.length > 0 || relays.length > 1 || !!forkParent || forkedChildren.length > 0 || !!activeGoal
-  const treeCollapsed = manualTreeOverride !== null ? !manualTreeOverride : !hasTopology
+  // 仅当存在真实子节点（派单/脑内会议/会议）或目标模式停靠卡时默认自动展开左树；
+  // 纯转接/接力/分叉谱系不强行展开单节点侧栏，用户仍可随时通过左上角按钮展开查看谱系。
+  const shouldAutoExpandTree = tree.children.length > 0 || !!activeGoal
+  const treeOpenByRoot = useInteractionSelector((state) => state.treeOpenByRoot)
+  const storedTreeOpen = useMemo(() => {
+    if (treeOpenByRoot[rootId] !== undefined) return treeOpenByRoot[rootId]
+    const idx = relays.findIndex((entry) => entry.task.id === rootId)
+    for (let i = idx - 1; i >= 0; i--) {
+      const pref = treeOpenByRoot[relays[i].task.id]
+      if (pref !== undefined) return pref
+    }
+    return undefined
+  }, [relays, rootId, treeOpenByRoot])
+  const treeCollapsed = (viewportWidth <= 960 && narrowTreeCollapsed)
+    ? true
+    : !(storedTreeOpen !== undefined ? storedTreeOpen : shouldAutoExpandTree)
 
   const storedFocus = useInteractionSelector((state) => state.stageFocusByRoot[rootId])
   const defaultFocus = task.id !== rootId ? task.id : rootId
@@ -313,7 +331,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     if (dockCount > 0 && dockSig !== lastDockSigRef.current) {
       lastDockSigRef.current = dockSig
       setDrawerTab('split')
-      if (viewportWidth <= 960) setManualTreeOverride(false)
+      if (viewportWidth <= 960) setNarrowTreeCollapsed(true)
     } else if (dockCount === 0) {
       lastDockSigRef.current = dockSig
     }
@@ -329,28 +347,26 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     if (next === 'props' && focusProps) setPropsFocus(focusProps)
     setDrawerTab((prev) => {
       const target = prev === next && !focusProps ? null : next
-      if (target && viewportWidth <= 960) setManualTreeOverride(false)
+      if (target && viewportWidth <= 960) setNarrowTreeCollapsed(true)
       return target
     })
   }, [viewportWidth])
 
   const switchDrawerFromInside = useCallback((next: DrawerTab) => {
     setDrawerTab(next)
-    if (viewportWidth <= 960) setManualTreeOverride(false)
+    if (viewportWidth <= 960) setNarrowTreeCollapsed(true)
   }, [viewportWidth])
 
   const handleToggleTree = useCallback(() => {
-    setManualTreeOverride((prev) => {
-      const currentlyOpen = prev !== null ? prev : hasTopology
-      const nextOpen = !currentlyOpen
-      if (nextOpen && viewportWidth <= 960) setDrawerTab(null)
-      return nextOpen
-    })
-  }, [hasTopology, viewportWidth])
+    const nextOpen = treeCollapsed
+    if (nextOpen && viewportWidth <= 960) setDrawerTab(null)
+    setNarrowTreeCollapsed(false)
+    ui.setTreeOpen(rootId, nextOpen)
+  }, [rootId, treeCollapsed, viewportWidth])
 
   const handleFocusNode = useCallback((nodeId: string) => {
     ui.focusStageNode(rootId, nodeId)
-    if (viewportWidth <= 700) setManualTreeOverride(false)
+    if (viewportWidth <= 700) setNarrowTreeCollapsed(true)
   }, [rootId, viewportWidth])
 
   const handleMeetingReport = useCallback((meeting: Meeting | null) => {
@@ -379,7 +395,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
       )
     }
     setDrawerTab('split')
-    if (viewportWidth <= 960) setManualTreeOverride(false)
+    if (viewportWidth <= 960) setNarrowTreeCollapsed(true)
   }, [dockRootId, rootId, viewportWidth])
 
   const pinWorkerSplit = useCallback((workerTaskId: string, title: string) => {
@@ -388,7 +404,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
       { rootId: dockRootId }
     )
     setDrawerTab('split')
-    if (viewportWidth <= 960) setManualTreeOverride(false)
+    if (viewportWidth <= 960) setNarrowTreeCollapsed(true)
   }, [dockRootId, viewportWidth])
 
   // Ctrl+1..4 快捷打开/切换右侧抽屉并将焦点移入抽屉页签（与键盘契约一致）
@@ -403,7 +419,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
       if (next === 'props' && focusProps) setPropsFocus(focusProps)
       setDrawerTab(next)
       setDrawerFocusSeq((seq) => seq + 1)
-      if (viewportWidth <= 960) setManualTreeOverride(false)
+      if (viewportWidth <= 960) setNarrowTreeCollapsed(true)
     }
     const onKeyDown = (event: KeyboardEvent) => {
       if (isComposingKey(event)) return
@@ -1177,7 +1193,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
           aria-hidden="true"
           onClick={() => {
             setDrawerTab(null)
-            if (viewportWidth <= 700) setManualTreeOverride(false)
+            if (viewportWidth <= 700) setNarrowTreeCollapsed(true)
           }}
         />
       )}

@@ -5,21 +5,162 @@
 // prompt 走 stdin（`-` 显式声明从 stdin 读）：argv 版在 Windows 撞 CreateProcess
 // 32767 字符命令行上限，会议上下文随轮次膨胀后 spawn ENAMETOOLONG
 // 注意：Windows 下 workspace-write 沙箱会废掉命令执行，必须 bypass（实测 exit -1）
+import { spawn, type ChildProcess } from 'node:child_process'
 import type { AgentBackend, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnResult, BackendTurnStamp } from './types'
 import { bindTurn } from './types'
 import type { TaskEvent, ThinkingLevel, ToolEditMeta } from '../../shared/types'
+import { ladderFor, resolveThinkingLevel } from '../../shared/thinking'
 import { isJsonObject, jsonObject, jsonString, runCliJsonl, toolEvent, type CliJsonlRunner } from './cli-common'
 import { parseEditMeta } from './edit-meta'
-import { resolveCli, probeCli } from './cli-locator'
-
-/** 思考档位 → Codex 的 model_reasoning_effort 原生档（off 关到最小档；max 用协议专属 xhigh） */
-const MODEL_REASONING_EFFORT: Record<ThinkingLevel, string> = { off: 'minimal', low: 'low', medium: 'medium', high: 'high', max: 'xhigh' }
+import { resolveCli, probeCli, type ResolvedCli } from './cli-locator'
 
 /** Windows CreateProcess 命令行总长 32767 字符上限：developer_instructions 做保守截断，完整人设仍可经 agentdeck_context 取回 */
 const CODEX_DEV_INSTRUCTIONS_MAX = 14_000
 
+/** 思考档位 → Codex 的 model_reasoning_effort 实际下发值（通用换算器换算后）：'off' 不是 codex 的合法
+ *  effort 值，老 gpt-5 系用 minimal 表达最接近关闭的档（新 gpt-6 系经梯子最低档落到 low，不会出 off） */
+function codexEffortValue(value: string): string {
+  return value === 'off' ? 'minimal' : value
+}
+
+// ---- reasoning efforts 发现（codex app-server model/list，不耗额度） ----
+
+/** 发现结果内存缓存（按「codex 版本 + 模型」，10 分钟）与并发去重 */
+const CODEX_EFFORTS_TTL_MS = 10 * 60 * 1000
+const codexEffortsCache = new Map<string, { at: number; efforts: string[] | null }>()
+const codexEffortsInflight = new Map<string, Promise<string[] | null>>()
+const codexVersionCache = new Map<string, string>()
+
+async function cachedCodexVersion(resolved: ResolvedCli): Promise<string> {
+  const hit = codexVersionCache.get(resolved.origin)
+  if (hit) return hit
+  const probed = await probeCli('codex')
+  const version = probed.version ?? ''
+  codexVersionCache.set(resolved.origin, version)
+  return version
+}
+
+interface CodexModelEntry {
+  model?: string
+  defaultReasoningEffort?: string
+  supportedReasoningEfforts?: Array<{ reasoningEffort?: string }>
+  isDefault?: boolean
+}
+
+/** 从 model/list 响应里取目标模型的档位表：按模型名（大小写不敏感）命中；没给模型名取默认模型；
+ *  给了名字但清单里没有 → null（回落模型名推断，不拿默认模型的档位冒充探测结果） */
+export function parseCodexModelEfforts(data: unknown, model?: string): string[] | null {
+  if (!Array.isArray(data)) return null
+  const entries = data.filter(isJsonObject) as Array<Record<string, unknown>>
+  const wanted = model?.trim().toLowerCase()
+  const nameOf = (e: Record<string, unknown>) => (typeof e.model === 'string' && e.model ? e.model : typeof e.id === 'string' ? e.id : '')
+  const entry = wanted
+    ? entries.find((e) => nameOf(e).toLowerCase() === wanted)
+    : entries.find((e) => e.isDefault === true)
+  if (!entry || !Array.isArray(entry.supportedReasoningEfforts)) return null
+  const efforts = entry.supportedReasoningEfforts
+    .filter(isJsonObject)
+    .map((e) => (typeof e.reasoningEffort === 'string' ? e.reasoningEffort : ''))
+    .filter(Boolean)
+  return efforts.length ? [...new Set(efforts)] : null
+}
+
+/** 起一次 `codex app-server` 走 model/list：initialize → initialized → model/list，8 秒超时，任何失败返回 null */
+function fetchCodexEfforts(resolved: ResolvedCli, model?: string): Promise<string[] | null> {
+  return new Promise((resolve) => {
+    let child: ChildProcess
+    try {
+      child = spawn(resolved.command, [...resolved.prefixArgs, 'app-server'], {
+        cwd: process.cwd(),
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true
+      })
+    } catch {
+      resolve(null)
+      return
+    }
+    let buffer = ''
+    let settled = false
+    const finish = (value: string[] | null) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      child.removeAllListeners()
+      try { child.kill() } catch {}
+      resolve(value)
+    }
+    const timer = setTimeout(() => finish(null), 8_000)
+    child.on('error', () => finish(null))
+    // 进程起不来/被杀时 stdin.write 会在此流上发 error 事件，静默吞掉交给 finish 收口
+    child.stdin!.on('error', () => {})
+    child.stdout!.setEncoding('utf8')
+    child.stdout!.on('data', (chunk: string) => {
+      buffer += chunk
+      let idx: number
+      while ((idx = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, idx).trim()
+        buffer = buffer.slice(idx + 1)
+        if (!line) continue
+        let msg: Record<string, unknown>
+        try { msg = JSON.parse(line) as Record<string, unknown> } catch { continue }
+        if (!isJsonObject(msg)) continue
+        if (msg.id === 1 && !msg.method) {
+          child.stdin!.write(`${JSON.stringify({ method: 'initialized' })}\n`)
+          child.stdin!.write(`${JSON.stringify({ id: 2, method: 'model/list', params: {} })}\n`)
+        } else if (msg.id === 2 && !msg.method) {
+          const result = isJsonObject(msg.result) ? msg.result : {}
+          finish(parseCodexModelEfforts(result.data, model))
+          return
+        }
+      }
+    })
+    child.on('exit', () => finish(null))
+    child.stdin!.write(`${JSON.stringify({ id: 1, method: 'initialize', params: { clientInfo: { name: 'agentdeck', version: '1.0.0' } } })}\n`)
+  })
+}
+
+/**
+ * 发现当前 codex + 模型支持的 reasoning efforts（`codex app-server` 的 model/list，不耗额度）。
+ * 结果按「codex 版本 + 模型」内存缓存 10 分钟、并发去重；任何失败（未安装/超时/协议不认）返回
+ * null，调用方回落模型名推断，不影响回合。
+ */
+export async function resolveCodexReasoningEfforts(model?: string): Promise<string[] | null> {
+  const resolved = resolveCli('codex')
+  if (!resolved) return null
+  let version = ''
+  try {
+    version = await cachedCodexVersion(resolved)
+  } catch { version = '' }
+  const key = `${version}|${model?.trim().toLowerCase() ?? ''}`
+  const hit = codexEffortsCache.get(key)
+  if (hit && Date.now() - hit.at < CODEX_EFFORTS_TTL_MS) return hit.efforts
+  const inflight = codexEffortsInflight.get(key)
+  if (inflight) return inflight
+  const task = fetchCodexEfforts(resolved, model)
+    .then((efforts) => {
+      codexEffortsCache.set(key, { at: Date.now(), efforts })
+      return efforts
+    })
+    .catch(() => null)
+    .finally(() => codexEffortsInflight.delete(key))
+  codexEffortsInflight.set(key, task)
+  return task
+}
+
+/** 设了 thinking 时的实际 effort：CLI 发现结果优先（无则模型名推断梯子），经通用换算器换算 */
+export async function resolveCodexEffort(thinking: ThinkingLevel, model?: string, thinkingProtocol?: string): Promise<string> {
+  const efforts = await resolveCodexReasoningEfforts(model)
+  const { ladder } = ladderFor({ backend: 'codex', model, thinkingProtocol }, efforts)
+  return codexEffortFor(thinking, ladder)
+}
+
+/** 换算纯函数（smoke 固化）：梯子 × 请求档 → model_reasoning_effort 值 */
+export function codexEffortFor(thinking: ThinkingLevel, ladder: string[]): string {
+  return codexEffortValue(resolveThinkingLevel(ladder, thinking, { canDisable: false }).value)
+}
+
 export function createCodexBackend(): AgentBackend {
-  const runOnce = (
+  const runOnce = async (
     prompt: string,
     workdir: string,
     resumeSessionId: string | undefined,
@@ -31,14 +172,16 @@ export function createCodexBackend(): AgentBackend {
     systemPrompt?: string,
     mcpEndpoint?: BackendMcpEndpoint,
     forkFromSessionId?: string,
-    idleTimeoutMs?: number
+    idleTimeoutMs?: number,
+    thinkingProtocol?: string
   ): Promise<{ sessionId: string } & BackendTurnResult> => {
     const emit = (e: Omit<TaskEvent, 'seq' | 'ts'>) => events.onEvent({ ...e, ts: Date.now() })
     const resolved = resolveCli('codex')
     if (!resolved) return Promise.reject(new Error('PATH 上找不到 codex'))
     const common = ['--json', '--dangerously-bypass-approvals-and-sandbox', '--skip-git-repo-check']
     const modelArgs = model ? ['-m', model] : []
-    const effortArgs = thinking ? ['-c', `model_reasoning_effort=${MODEL_REASONING_EFFORT[thinking]}`] : []
+    // 设了 thinking 才查发现结果（model/list 不耗额度；失败/超时回落模型名推断梯子），缓存 10 分钟
+    const effortArgs = thinking ? ['-c', `model_reasoning_effort=${await resolveCodexEffort(thinking, model, thinkingProtocol)}`] : []
     const trimmedSystem = systemPrompt?.trim()
     const boundedSystem = trimmedSystem && trimmedSystem.length > CODEX_DEV_INSTRUCTIONS_MAX
       ? `${trimmedSystem.slice(0, CODEX_DEV_INSTRUCTIONS_MAX)}…`
@@ -174,12 +317,12 @@ export function createCodexBackend(): AgentBackend {
       const p = await probeCli('codex')
       return p.ok ? { ok: true, detail: `codex ${p.version}` } : { ok: false, detail: p.error ?? '未安装' }
     },
-    async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, thinking, systemPrompt, mcpEndpoint, turn, idleTimeoutMs }) {
+    async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, thinking, thinkingProtocol, systemPrompt, mcpEndpoint, turn, idleTimeoutMs }) {
       const dir = workdir || process.cwd()
       let own: Pick<CliJsonlRunner, 'kill'> | null = null
       // 一次性 CLI：每个回合一个进程。回合身份随进程绑定，被杀旧进程的迟到回调带旧身份。
       const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, turnThinking?: ThinkingLevel, forkId?: string, turnIdleTimeoutMs = idleTimeoutMs) =>
-        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, turnThinking ?? thinking, (r) => { own = r }, systemPrompt, mcpEndpoint, forkId, turnIdleTimeoutMs)
+        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, turnThinking ?? thinking, (r) => { own = r }, systemPrompt, mcpEndpoint, forkId, turnIdleTimeoutMs, thinkingProtocol)
       const r = await runTurn(prompt, resumeSessionId, turn, undefined, !resumeSessionId ? forkFromSessionId : undefined)
       if (!r.ok && r.error) throw new Error(r.error)
       const sid = r.sessionId

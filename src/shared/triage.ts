@@ -21,14 +21,17 @@ export const THINKING_RANK: Readonly<Record<ThinkingLevel, number>> = {
   low: 1,
   medium: 2,
   high: 3,
-  max: 4
+  xhigh: 4,
+  max: 5
 }
 
+// 自动升档阶梯保持既有 5 步（off→low→medium→high→max）；xhigh 只能显式选，升档时直接进 max
 const THINKING_ORDER: readonly ThinkingLevel[] = ['off', 'low', 'medium', 'high', 'max']
 
-/** 自动升档安全网纯函数：off→low→medium→high→max；已到 max 返回 null */
+/** 自动升档安全网纯函数：off→low→medium→high→max、xhigh→max；已到 max 返回 null */
 export function nextEscalatedThinkingLevel(current?: ThinkingLevel): ThinkingLevel | null {
   if (!current) return 'high'
+  if (current === 'xhigh') return 'max'
   const idx = THINKING_ORDER.indexOf(current)
   if (idx < 0 || idx >= THINKING_ORDER.length - 1) return null
   return THINKING_ORDER[idx + 1]

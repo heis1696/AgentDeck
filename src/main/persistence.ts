@@ -226,6 +226,33 @@ export function readJsonFile<T>(file: string, fallback: T): T {
   return JSON.parse(text) as T
 }
 
+/**
+ * Windows 上 rename 会被瞬态占用挡住：目标文件或刚写完的 tmp 正被别的句柄读着（并发读取、
+ * 杀毒 / 搜索索引器扫描新文件），报 EPERM / EACCES / EBUSY / ENOTEMPTY。这类占用几毫秒到几百
+ * 毫秒就释放，短退避重试；重试用尽才把最后的错误原样抛出（目标文件自始至终没被动过，仍然有效）。
+ * rename / retryDelaysMs 仅供 smoke 注入（模拟瞬态占用），生产路径走默认值。
+ */
+const TRANSIENT_RENAME_CODES = new Set(['EPERM', 'EACCES', 'EBUSY', 'ENOTEMPTY'])
+const RENAME_RETRY_DELAYS_MS = [20, 50, 100, 200, 400]
+
+export function replaceFileSync(
+  temporary: string,
+  file: string,
+  options: { rename?: (from: string, to: string) => void; retryDelaysMs?: number[] } = {}
+): void {
+  const rename = options.rename ?? ((from, to) => fs.renameSync(from, to))
+  const delays = options.retryDelaysMs ?? RENAME_RETRY_DELAYS_MS
+  for (let attempt = 0; ; attempt++) {
+    try {
+      rename(temporary, file)
+      return
+    } catch (error) {
+      if (attempt >= delays.length || !TRANSIENT_RENAME_CODES.has(errorCode(error) ?? '')) throw error
+      Atomics.wait(pause, 0, 0, delays[attempt])
+    }
+  }
+}
+
 /** The destination remains valid when write, fsync or rename fails.
  *  - `mode`：tmp 写入与改盘后的权限位；给了就 rename 后再 chmod 兜底（对抗 umask 抠位），不给则保持既有的 0600 默认、不做 chmod。
  *  - `compact`：大型索引文件使用紧凑 JSON 序列化，跳过缩进排版开销。 */
@@ -237,9 +264,15 @@ export function atomicWriteJson(file: string, value: unknown, options: { mode?: 
     fs.writeFileSync(temporary, serialized, { encoding: 'utf8', flag: 'wx', mode: options.mode ?? 0o600 })
     const fd = fs.openSync(temporary, 'r+')
     try { fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
-    fs.renameSync(temporary, file)
+    replaceFileSync(temporary, file)
     if (options.mode !== undefined) fs.chmodSync(file, options.mode)
   } finally {
-    try { fs.unlinkSync(temporary) } catch (error) { if (errorCode(error) !== 'ENOENT') throw error }
+    // 改名成功后 tmp 已不存在（ENOENT 属正常）；改名失败且 tmp 仍被占用（删不掉）时不掩盖
+    // 原始错误，稍后再清一次
+    try { fs.unlinkSync(temporary) } catch (error) {
+      const code = errorCode(error)
+      if (code !== 'ENOENT' && !TRANSIENT_RENAME_CODES.has(code ?? '')) throw error
+      if (code !== 'ENOENT') setTimeout(() => { try { fs.unlinkSync(temporary) } catch { /* 残留一个 .tmp，不影响目标文件 */ } }, 1_000).unref?.()
+    }
   }
 }

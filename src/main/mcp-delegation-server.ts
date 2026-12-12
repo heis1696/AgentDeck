@@ -170,10 +170,12 @@ export interface McpRunBinding {
     userRules?: Array<{ id: string; scope: 'global' | 'workspace'; title: string; content: string }>
     largeRepoHint?: LargeRepoHint
   }
-  /** 异步派发子任务：内部复用 ChildSpawner，同步返回接单或具名拒因 */
+  /** 异步派发子任务：内部复用 ChildSpawner，同步返回接单或具名拒因；建单超过快答窗口
+   *  （大仓冷建树）则返回 pending（已受理·建单中），建单在后台继续并照常回灌 */
   askUser?(req: UserQuestionRequest): { ok: true; questionId: string } | { ok: false; error: string }
   dispatchWorker(call: DelegateCall): Promise<
     | { ok: true; childId: string; worker: string; status: string; isolatedWorktree: boolean; deduplicated?: boolean }
+    | { ok: true; pending: true; worker: string; status: 'preparing'; isolatedWorktree: boolean }
     | { ok: false; error: string }
   >
   /** 审核已完成子单：立刻落看板状态 */
@@ -291,8 +293,8 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
     tools.push({
       name: AGENTDECK_MCP_TOOLS.dispatchWorker,
       description: dynamicRoster
-        ? `向 AgentDeck 名下队员异步派发独立子任务；适合并行或队员专长分工时优先派单，同回合可多次调用，包括向同一队员派发不同子单。当前初始可派队员：${rosterDesc}（若已通过 agentdeck_clone_worker 等调整编制，最新名单以 agentdeck_context 为准）。当场返回接单结果或拒因；本批派单完成后结束回复，系统将在全部子任务终态后回灌。`
-        : `向 AgentDeck 名下队员异步派发独立子任务（同回合可多次调用实现真并行，也支持对同一队员同回合并行派发多张不同指令的子单；写代码队员各自拥有独立会话与独立隔离 worktree，互不阻塞也不踩文件）。可派队员：${rosterDesc}。当场校验并返回接单结果或具体拒因；提交完本批所有派单后请直接结束当前回复，不要轮询等待，系统会在全部子任务结束后自动开启下一轮汇总回灌。`,
+        ? `向 AgentDeck 名下队员异步派发独立子任务；适合并行或队员专长分工时优先派单，同回合可多次调用，包括向同一队员派发不同子单。当前初始可派队员：${rosterDesc}（若已通过 agentdeck_clone_worker 等调整编制，最新名单以 agentdeck_context 为准）。当场返回接单结果或拒因；超大仓库建树较慢时会先返回「已受理·建单中」（pending），该单已受理、建单完成后自动入队并照常回灌，切勿当作失败重复派发。本批派单完成后结束回复，系统将在全部子任务终态后回灌。`
+        : `向 AgentDeck 名下队员异步派发独立子任务（同回合可多次调用实现真并行，也支持对同一队员同回合并行派发多张不同指令的子单；写代码队员各自拥有独立会话与独立隔离 worktree，互不阻塞也不踩文件）。可派队员：${rosterDesc}。当场校验并返回接单结果或具体拒因；超大仓库建树较慢时会先返回「已受理·建单中」（pending），该单已受理、建单完成后自动入队并照常回灌，切勿当作失败重复派发。提交完本批所有派单后请直接结束当前回复，不要轮询等待，系统会在全部子任务结束后自动开启下一轮汇总回灌。`,
       inputSchema: {
         type: 'object',
         properties: {
@@ -322,8 +324,8 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
           },
           thinking: {
             type: 'string',
-            enum: ['off', 'low', 'medium', 'high', 'max'],
-            description: '可选：覆盖目标队员本次子任务的思考强度（off/low/medium/high/max）'
+            enum: ['off', 'low', 'medium', 'high', 'xhigh', 'max'],
+            description: '可选：覆盖目标队员本次子任务的思考强度（off/low/medium/high/xhigh/max）'
           }
         },
         required: ['to', 'prompt'],
@@ -410,7 +412,7 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
           to: { type: 'string', enum: workerNames, description: `目标队员名称：${workerNames.join('、')}` },
           prompt: { type: 'string', description: '需要只读调查的问题与范围' },
           reason: { type: 'string', description: '可选：调查目的' },
-          thinking: { type: 'string', enum: ['off', 'low', 'medium', 'high', 'max'], description: '可选：覆盖本次调查思考强度' }
+          thinking: { type: 'string', enum: ['off', 'low', 'medium', 'high', 'xhigh', 'max'], description: '可选：覆盖本次调查思考强度' }
         },
         required: ['to', 'prompt'],
         additionalProperties: false
@@ -427,7 +429,7 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
         properties: {
           start: { type: 'string', enum: ['auto', 'parked'], description: 'auto=下一阶段立即自动启动；parked=停放等待用户手动启动' },
           brief: { type: 'string', description: '自包含的下一阶段简报（阶段目标、计划文档路径、上一阶段成果与 commit、关键文件:行号、约束与验收标准）' },
-          thinking: { type: 'string', enum: ['off', 'low', 'medium', 'high', 'max'], description: '可选：为下一阶段指定的思考强度' }
+          thinking: { type: 'string', enum: ['off', 'low', 'medium', 'high', 'xhigh', 'max'], description: '可选：为下一阶段指定的思考强度' }
         },
         required: ['start', 'brief'],
         additionalProperties: false
@@ -617,7 +619,7 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
                 prompt: { type: 'string', description: `你为该成员设计的专属提示词（角色立场、审视维度、挑刺重点；不超过 ${INNER_COUNCIL_MEMBER_PROMPT_MAX_CHARS} 字）` },
                 from: { type: 'string', description: '可选：借用团队里某个 Agent 的 backend/model/preset（传名称或 id）；只借模型配置，不继承其人设与派单权' },
                 backend: { type: 'string', description: '可选：直接指定执行后端 id（如 claude / codex / zcode / agy）' },
-                thinking: { type: 'string', enum: [...THINKING_LEVELS], description: '可选：覆盖思考强度（off/low/medium/high/max）' }
+                thinking: { type: 'string', enum: [...THINKING_LEVELS], description: '可选：覆盖思考强度（off/low/medium/high/xhigh/max）' }
               },
               required: ['name', 'prompt'],
               additionalProperties: false
@@ -776,6 +778,21 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
             error: res.error,
             validWorkers: snap.subordinates.map((s) => ({ name: s.name, backend: s.backend, role: s.role ?? '', sharedWorkspace: !!s.sharedWorkspace })),
             hint: '本单未建单（队员未收到任何指令）。请按错误原因在本回合直接改派、调整参数或自行处理。'
+          }
+        }
+      }
+      if (res.ok && 'pending' in res) {
+        // 建单仍在后台进行（大仓冷建树数分钟）：先回受理，绝不让工具调用挂到撞客户端超时——
+        // 否则领队拿到超时报错后误判失败收场，子单建出来时因领队已不归属而被撤销
+        return {
+          isError: false,
+          payload: {
+            accepted: true,
+            pending: true,
+            worker: res.worker,
+            status: res.status,
+            isolatedWorktree: res.isolatedWorktree,
+            nextStep: '本单已受理，正在后台建立隔离工作树并建单（大仓冷建树可能需要数分钟）；建单完成后自动入队执行，结果照常回灌。不要重复派发这一单，也不要轮询等待；请继续提交本批其余派单（如有），本批全部派完后请直接结束当前回复。'
           }
         }
       }

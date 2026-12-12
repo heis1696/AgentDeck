@@ -3,7 +3,7 @@ import { Activity, AlertTriangle, CheckCircle2, CircleAlert, Coins, Gauge, Refre
 import { bridge, fmtDuration, fmtTime, fmtTokens } from '../api'
 import { PageHeader } from '../ui/PageHeader'
 import { EmptyState } from '../ui/EmptyState'
-import { SubscriptionModals, SubscriptionPanel, useSubscriptionMonitor } from './usage/SubscriptionPanel'
+import { SubscriptionDangerBanner, SubscriptionModals, SubscriptionPanel, useSubscriptionMonitor } from './usage/SubscriptionPanel'
 import type { AnalyticsSummary, UsageAggregate } from '../../../shared/types'
 
 /** 运行时分布的固定色板（按占比顺序取色，与状态色无冲突） */
@@ -357,6 +357,7 @@ export function UsageView() {
         ? <button className="btn" type="button" onClick={() => void refresh()} disabled={loading}><RefreshCw size={14} className={loading ? 'spin' : ''} /> 重试</button>
         : undefined} />
       <div className="psh-body">
+        <SubscriptionDangerBanner state={subscriptionMonitor} />
         <EmptyState
           icon={failed ? CircleAlert : Gauge}
           title={failed ? '统计加载失败' : '统计加载中'}
@@ -398,6 +399,7 @@ export function UsageView() {
       </div>}
     />
     <div className="psh-body">
+      <SubscriptionDangerBanner state={subscriptionMonitor} />
       {error && <div className="data-state-banner data-state-stale" role="status" data-usage-stale>
         <CircleAlert size={14} />
         <span>读取「{RANGE_LABEL[range]}」失败：{error}。以下仍是「{RANGE_LABEL[scope]}」的成功快照（{fmtTime(summary.generatedAt)}）。</span>

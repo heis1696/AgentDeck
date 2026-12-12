@@ -173,7 +173,7 @@ export function createDshBackend(
       })
     },
     async start(args) {
-      const { prompt, workdir, events: rawEvents, mode, model, thinking, turn } = args
+      const { prompt, workdir, events: rawEvents, mode, model, thinking, thinkingProtocol, turn } = args
       // 每次启动现判现同步（与 findDshBin 同理）：桌面版何时迁移凭证文档不可预知
       let credentials: DshCredentialsBridge | null
       try {
@@ -187,7 +187,7 @@ export function createDshBackend(
         try {
           // ACP owns its per-turn binding. Passing an already-bound channel
           // would force every later turn back onto the first turn's stamp.
-          return await startDshAcpSession({ prompt, workdir, mode, model, thinking, events: rawEvents, acp, turn, credentials })
+          return await startDshAcpSession({ prompt, workdir, mode, model, thinking, thinkingProtocol, events: rawEvents, acp, turn, credentials })
         } catch (e) {
           if (!(e instanceof AcpBootError)) throw e
           const events = bindTurn(rawEvents, turn)

@@ -92,7 +92,7 @@ export interface DelegateCall {
   invalidThinking?: string
 }
 
-/** thinking 属性解析：大小写不敏感匹配 5 档；空/缺省视为未声明；非法值返回 invalid 原文（容错降级不拒单） */
+/** thinking 属性解析：大小写不敏感匹配档位表（含超高 xhigh）；空/缺省视为未声明；非法值返回 invalid 原文（容错降级不拒单） */
 export function parseThinkingAttr(value: string | undefined): { level?: ThinkingLevel; invalid?: string } {
   if (value === undefined) return {}
   const trimmed = value.trim().toLowerCase()
@@ -491,6 +491,8 @@ export interface AgentLike {
   presetId?: string
   /** 思考强度档位（Agent.thinking 透传给 backend.start） */
   thinking?: AgentThinking
+  /** 思考协议（Agent.thinkingProtocol 透传给 backend.start，供通用换算器选实际下发值） */
+  thinkingProtocol?: string
   /** 只读协作标记：true 时派单直接共享领队工作区、不建隔离 worktree（审码/咨询类零建树开销） */
   sharedWorkspace?: boolean
   note?: string
@@ -799,7 +801,7 @@ export function buildChildReportBody(input: ChildReportBodyInput): string {
     // failed/error 路径与 result/总结同源转义：队员可控的 error 文本不得携带可解析的活标记
     parts.push(`状态 ${input.status}${input.error ? ': ' + escapeProtocolLiterals(input.error) : ''}`)
     if (input.status === 'failed' && input.thinking) {
-      const labels: Record<ThinkingLevel, string> = { off: '关', low: '低', medium: '中', high: '高', max: '极致' }
+      const labels: Record<ThinkingLevel, string> = { off: '关', low: '低', medium: '中', high: '高', xhigh: '超高', max: '极致' }
       parts.push(`本单思考强度：${labels[input.thinking]}（若因推理深度不足导致失败，改派时可显式提高 thinking 属性）`)
     }
     // 稀疏单失败附扩圈提示（§7.2）：仅 failed——cancelled/error 不是「缺文件」可自愈的失败形态

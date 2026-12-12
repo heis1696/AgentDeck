@@ -19,6 +19,7 @@ const THINKING_LABEL: Record<ThinkingLevel, string> = {
   low: '低（low）',
   medium: '中（medium）',
   high: '高（high）',
+  xhigh: '超高（xhigh）',
   max: '极致（max）'
 }
 

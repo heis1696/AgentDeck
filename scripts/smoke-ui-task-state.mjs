@@ -5,11 +5,15 @@
 //   3. 重命名：在 A 上编辑标题时切走，编辑框被取消、不落库、也不改到 B 的标题上；B 自己的重命名照常生效；
 //   4. 浮层：ℹ 弹层 / 命令菜单 / 目标浮窗与目标芯片都不跟到 B；回到 A 不自行重开，但草稿与芯片各自回来；
 //   4b. 队员浮窗：首次点击打开、二次点击同一个触发器关闭、Escape 关闭并把焦点还给触发器、打开时切任务不跟过去；
-//   5. 旧异步响应：A 的 events 快照晚于切任务落地，不得渲染成 B 的回合；切任务当帧也不显示上一个任务的回合。
+//   5. 旧异步响应：A 的 events 快照晚于切任务落地，不得渲染成 B 的回合；切任务当帧也不显示上一个任务的回合；
+//   6. 异步上报的面板数据：A 的目标读取很慢时不挂到 B 头上；
+//   7. 执行拓扑左树：转接/接力谱系不再触发自动展开，手动开合偏好切视图重挂载后保留（存交互中心）；
+//   8. 输入框自适应高度：切视图回来（重挂载）按草稿重量，挂载后宽度变化（抽屉/分栏）重新测量。
 // 运行：node scripts/smoke-ui-task-state.mjs（jsdom 为既有 devDependency）。
 import { build } from 'esbuild'
 import { pathToFileURL } from 'node:url'
 import { JSDOM } from 'jsdom'
+import fs from 'node:fs'
 import path from 'node:path'
 
 const root = path.resolve(import.meta.dirname, '..')
@@ -92,7 +96,7 @@ const A_EVENTS = [
 ]
 
 let reactRoot = null
-async function mount(status = 'done', workers = []) {
+async function mount(status = 'done', workers = [], beforeRender) {
   bridge.reset()
   resetTaskDrafts()
   window.localStorage.clear()
@@ -105,6 +109,7 @@ async function mount(status = 'done', workers = []) {
     worker.parked = status === 'queued' && index === 0
   })
   bridge.setEvents('taskA', A_EVENTS)
+  beforeRender?.()
   await act(async () => { reactRoot = createRoot(container); reactRoot.render(createElement(App)) })
   await act(async () => { await sleep(30) })
 }
@@ -479,6 +484,136 @@ section('会议创建失败可重试：失败后不把创建按钮永久置为�
   await click(meetingButton())
   ok(meetingButton().disabled === false, '会议创建失败后按钮恢复可用，可再次提交')
   await unmount()
+}
+
+/* ------------- 7. 执行拓扑左树：转接谱系不再自动展开，手动开合偏好跨视图重挂载保留 */
+
+section('执行拓扑左树：队长转接后不再自动展开；手动开合切视图回来不丢（"关不掉"已消除）')
+{
+  const tree = () => byQuery('.wb-mission-tree')
+  const collapsed = () => tree()?.classList.contains('is-collapsed') ?? null
+  const toggle = () => byQuery('.wb-tree-toggle')
+  /** 切到看板再回来：详情页卸载重挂，组件内局部状态必然丢失 */
+  const leaveAndBack = async (id) => {
+    await act(async () => { ui.navigate('board'); await sleep(20) })
+    ok(!tree(), '切到看板：详情页已卸载（左树确实经历一次重挂载）')
+    await openTask(id)
+  }
+  /** 转接谱系：原队长 taskA0 → 新队长 taskA（continuesFrom + handoff 触发），没有子单也没有目标 */
+  const seedTransfer = () => {
+    const origin = bridge.seedTask({ id: 'taskA0', title: '原队长', prompt: '原指令' })
+    const relayed = bridge.store.tasks.find((task) => task.id === 'taskA')
+    relayed.continuesFrom = origin.id
+    relayed.trigger = 'handoff'
+  }
+
+  await mount('done', [], seedTransfer)
+  await openTask('taskA')
+  ok(collapsed() === true, '转接后的 Issue 只有接力谱系：左树默认收起（修复前链长 >1 就自动展开）')
+  await click(toggle())
+  ok(collapsed() === false, '点左上角按钮展开')
+  await leaveAndBack('taskA')
+  ok(collapsed() === false, '切走再回来：保持展开（偏好存交互中心，不随重挂载丢）')
+  await click(toggle())
+  ok(collapsed() === true, '再点一次收起')
+  await leaveAndBack('taskA')
+  ok(collapsed() === true, '切走再回来：保持收起')
+  await openTask('taskB')
+  ok(collapsed() === true, '切到无拓扑的 B：按 B 自己的默认收起，不继承 A 的手动偏好')
+  await unmount()
+
+  await mount('done', [], seedTransfer)
+  await openTask('taskA0')
+  await click(toggle())
+  ok(collapsed() === false, '在原队长的执行上手动展开')
+  await openTask('taskA')
+  ok(collapsed() === false, '转接后的继任执行沿用前任的开合偏好（沿接力链继承，不回落自动策略）')
+  await unmount()
+
+  await mount('done', ['done', 'done'])
+  await openTask('taskA')
+  ok(collapsed() === false, '有派单子单的 Issue：默认自动展开（自动策略只认真子节点/目标）')
+  await click(toggle())
+  ok(collapsed() === true, '手动收起')
+  await openTask('taskB')
+  ok(collapsed() === true, '切到 B')
+  await openTask('taskA')
+  ok(collapsed() === true, '回到 A：保持收起（切页签同实例也不丢）')
+  await leaveAndBack('taskA')
+  ok(collapsed() === true, '切视图再回来：依然收起')
+  await unmount()
+}
+
+/* ------------ 8. 输入框自适应高度：重挂载按草稿重量，挂载后宽度变化也重量 */
+
+section('输入框自适应高度：切视图回来（重挂载）按草稿重量；挂载后宽度变化（抽屉/分栏）重新测量')
+{
+  // jsdom 没有排版：把内容高度桩成「44 + 20 ×(行数-1)×折行系数」，ResizeObserver 改成可由用例手动触发
+  const proto = window.HTMLTextAreaElement.prototype
+  const realScrollHeight = Object.getOwnPropertyDescriptor(proto, 'scrollHeight')
+  let wrapFactor = 1
+  Object.defineProperty(proto, 'scrollHeight', {
+    configurable: true,
+    get() { return 44 + 20 * (this.value.split('\n').length - 1) * wrapFactor }
+  })
+  const created = []
+  const realRO = globalThis.ResizeObserver
+  // 记录每个观察者盯的 textarea：用例据此手动触发「宽度变化」
+  globalThis.ResizeObserver = window.ResizeObserver = class {
+    constructor(callback) { this.callback = callback; created.push(this) }
+    observe(target) { this.target = target }
+    unobserve() {}
+    disconnect() { this.disconnected = true }
+  }
+  const observerOf = (node) => created.findLast((item) => item.target === node) ?? null
+  const contentHeight = (lines) => 44 + 20 * (lines - 1) * wrapFactor
+
+  await mount()
+  await openTask('taskA')
+  const follow = followBox()
+  await typeInto(follow, '一\n二\n三')
+  ok(follow.style.height === `${contentHeight(3)}px`, '追问框：输入时随内容长高')
+  wrapFactor = 2 // 同样的草稿在变窄后的容器里要占更多行（抽屉打开 / 分栏拖宽）
+  const followObserver = observerOf(follow)
+  ok(!!followObserver, '追问框挂了 ResizeObserver 盯宽度')
+  follow.getBoundingClientRect = () => ({ width: 520 }) // 挂载时量到的宽度是 0：这次回调代表"宽度变了"
+  await act(async () => { followObserver?.callback([], followObserver); await sleep(10) })
+  ok(follow.style.height === `${contentHeight(3)}px`, '追问框：宽度变化后按新的折行重新测量')
+  const settled = follow.style.height
+  wrapFactor = 1
+  await act(async () => { followObserver?.callback([], followObserver); await sleep(10) })
+  ok(follow.style.height === settled, '宽度没变的回调（高度自身变化引起）不重量：不自激、不抖动')
+  await act(async () => { ui.navigate('board'); await sleep(20) })
+  await openTask('taskA')
+  const followAgain = followBox()
+  ok(followAgain !== follow && followAgain.value === '一\n二\n三', '切视图回来：追问框重挂载，草稿还在')
+  ok(followAgain.style.height === `${contentHeight(3)}px`, '切视图回来：追问框按草稿重量（不回落默认行数）')
+  ok(observerOf(followAgain) !== null && followObserver?.disconnected === true, '重挂载后旧观察者已断开、新观察者已挂上（不泄漏）')
+  await unmount()
+
+  await mount() // ui.reset() 不改视图：显式回工作台新建页
+  await act(async () => { ui.navigate('issues'); await sleep(20) })
+  const composer = byQuery('.workspace-prompt')
+  await typeInto(composer, '甲\n乙\n丙\n丁')
+  ok(composer.style.height === `${contentHeight(4)}px`, '新建任务框：输入时随内容长高')
+  await act(async () => { ui.navigate('board'); await sleep(20) })
+  await act(async () => { ui.navigate('issues'); await sleep(30) })
+  const composerAgain = byQuery('.workspace-prompt')
+  ok(composerAgain !== composer && composerAgain.value === '甲\n乙\n丙\n丁', '切视图回来：新建任务框重挂载，草稿还在')
+  ok(composerAgain.style.height === `${contentHeight(4)}px`, '切视图回来：新建任务框按草稿重量（修复前回到默认行数）')
+  await unmount()
+
+  wrapFactor = 1
+  if (realScrollHeight) Object.defineProperty(proto, 'scrollHeight', realScrollHeight)
+  else delete proto.scrollHeight
+  globalThis.ResizeObserver = realRO
+  window.ResizeObserver = realRO
+
+  // jsdom 不做 flex 排版，这条只能守源码：老横向布局的 `.followup textarea { flex: 1 }` 落到纵向容器后
+  // 会把 flex-basis 归零，自适应写入的内联高度被无视、追问框恒为两行高（真实浏览器实测内联 103px / 渲染 59px）。
+  const workbench = fs.readFileSync(path.join(root, 'src/renderer/src/polish/workbench.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
+  const composerRule = workbench.match(/\.wb-stage-compose \.followup textarea \{([^}]*)\}/)
+  ok(!!composerRule && /(^|[\s;])flex:\s*none\s*(;|$)/.test(composerRule[1]), '追问框 textarea 在纵向容器里显式 flex: none：内联高度才真正生效（否则恒为两行高）')
 }
 
 section('Retired transient callbacks cannot clear another task or a newer session')

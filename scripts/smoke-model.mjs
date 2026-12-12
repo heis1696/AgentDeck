@@ -94,16 +94,17 @@ const rmCustom = buildModelSelectionFromCliConfig('glm-9.9')
 assert(rmCustom?.modelId === 'glm-9.9' && rmCustom.providerId === 'bigmodel-api' && rmCustom.options === undefined, '目录外模型按原引用透传（服务端给出明确 ModelNotFound）')
 assert(buildModelSelectionFromCliConfig('nope/m1') === null, 'provider 不在注册表返回 null')
 
-// 思考强度 → 目录 variant 就近选档（精确命中 / 缺档上调回落 / off→disabled / 全不在→defaultVariant）
+// 思考强度 → 思考协议梯子就近换算（通用换算器：精确命中优先，只降不升；off 无关闭档落最低思考档）
 const pickVariant = (model, thinking) => buildModelSelectionFromCliConfig(model, undefined, thinking)?.options?.reasoningLevel
 assert(pickVariant('GLM-5.3', 'low') === 'low', 'thinking=low：精确命中 low 档')
 assert(pickVariant('GLM-5.3', 'high') === 'high' && pickVariant('GLM-5.3', 'max') === 'max', 'thinking=high/max：精确命中')
-assert(pickVariant('GLM-5.3', 'medium') === 'high', 'thinking=medium：无 medium 档上调 high')
-assert(pickVariant('GLM-5.3', 'off') === 'max', 'thinking=off：无 disabled 档回落 defaultVariant')
+assert(pickVariant('GLM-5.3', 'medium') === 'low', 'thinking=medium：无 medium 档只降不升 → low（换算器规则）')
+assert(pickVariant('GLM-5.3', 'xhigh') === 'high', 'thinking=xhigh：无超高档就近降 high（新档）')
+assert(pickVariant('GLM-5.3', 'off') === 'low', 'thinking=off：无 disabled 档落最低思考档 low（有意行为变化：以前落 defaultVariant=max）')
 assert(pickVariant('GLM-5.1', 'off') === 'disabled', 'thinking=off：有 disabled 档精确命中')
-assert(pickVariant('GLM-5.1', 'low') === 'enabled' && pickVariant('GLM-5.1', 'high') === 'enabled' && pickVariant('GLM-5.1', 'max') === 'enabled', 'thinking=low/high/max：无同名档回落 enabled')
-assert(pickVariant('GLM-5.1', 'medium') === 'enabled', 'thinking=medium：medium/high 都无档回落 defaultVariant')
-assert(buildModelSelectionFromCliConfig('GLM-5.3-Flash', undefined, 'max')?.options === undefined, '非 reasoning 模型忽略思考档位')
+assert(pickVariant('GLM-5.1', 'low') === 'enabled' && pickVariant('GLM-5.1', 'high') === 'enabled' && pickVariant('GLM-5.1', 'max') === 'enabled', 'thinking=low/high/max：唯一思考档 enabled 命中')
+assert(pickVariant('GLM-5.1', 'medium') === 'enabled', 'thinking=medium：唯一思考档 enabled 命中')
+assert(buildModelSelectionFromCliConfig('GLM-5.3-Flash', undefined, 'max')?.options?.reasoningLevel === 'max', '目录无 reasoning 元数据的模型：按模型名推断梯子（GLM-5.3-Flash 实测 low/high/max）带档位（有意行为变化：以前整档忽略）')
 assert(pickVariant('GLM-5.3', undefined) === 'max', 'thinking 未设：保持 defaultVariant（现状回归）')
 
 // API 预设连接：upsert 进 v2 注册表（个人 provider 规则）后按派生 id 引用
@@ -149,18 +150,24 @@ const presetLevel = (connArg, thinking) => {
   const spec = readPresetConfig().config.modelConfigRules.providerModelRules.find((r) => r.providerId === sel?.providerId && r.modelId === sel?.modelId)?.config?.optionSpecs?.reasoningLevel
   return { ref: sel?.options?.reasoningLevel, values: spec?.values, map: spec?.map }
 }
+// 动态思考强度（11-28）起：显式档位一律声明「协议允许切换的全量档位表」（同会话 session/setModel 热切用），
+// 不再是单值档；map 只在「未设档」的静默兼容场景写 '{}'（见 presetReasoningSpec）
+const OPENAI_LEVELS = ['disabled', 'low', 'medium', 'high', 'max']
+const ANTHROPIC_LEVELS = ['disabled', 'low', 'high', 'max']
 let lv = presetLevel(conn, 'off')
-assert(lv.ref === 'disabled' && lv.values?.[0] === 'disabled' && lv.map === '{}', 'thinking=off：引用与 values 均 disabled，map 空（不发参数即关）')
+assert(lv.ref === 'disabled' && JSON.stringify(lv.values) === JSON.stringify(OPENAI_LEVELS) && lv.map === undefined, 'thinking=off：引用 disabled，声明 openai 协议全量档位表，不写 map（不发参数即关）')
 lv = presetLevel(conn, 'low')
-assert(lv.ref === 'low' && lv.values?.[0] === 'low' && lv.map === undefined, 'thinking=low：单值档且不写 map（交给 zcode 默认映射发参数）')
+assert(lv.ref === 'low' && JSON.stringify(lv.values) === JSON.stringify(OPENAI_LEVELS) && lv.map === undefined, 'thinking=low：引用 low + 全量档位表，不写 map（交给 zcode 默认映射发参数）')
 lv = presetLevel(conn, 'high')
-assert(lv.ref === 'high' && lv.values?.[0] === 'high' && lv.map === undefined, 'thinking=high：单值档且不写 map')
+assert(lv.ref === 'high' && JSON.stringify(lv.values) === JSON.stringify(OPENAI_LEVELS) && lv.map === undefined, 'thinking=high：引用 high + 全量档位表，不写 map')
 lv = presetLevel(conn, 'max')
-assert(lv.ref === 'max' && lv.values?.[0] === 'max' && lv.map === undefined, 'thinking=max：单值档且不写 map')
+assert(lv.ref === 'max' && JSON.stringify(lv.values) === JSON.stringify(OPENAI_LEVELS) && lv.map === undefined, 'thinking=max：引用 max + 全量档位表，不写 map')
 lv = presetLevel(conn, 'medium')
-assert(lv.ref === 'medium' && lv.values?.[0] === 'medium' && lv.map === undefined, 'thinking=medium：openai 协议（/v1 推断）保留 medium')
+assert(lv.ref === 'medium' && JSON.stringify(lv.values) === JSON.stringify(OPENAI_LEVELS) && lv.map === undefined, 'thinking=medium：openai 协议（/v1 推断）保留 medium')
 lv = presetLevel(anthropicConn, 'medium')
-assert(lv.ref === 'high' && lv.values?.[0] === 'high' && lv.map === undefined, 'thinking=medium：anthropic 协议上调 high')
+assert(lv.ref === 'high' && JSON.stringify(lv.values) === JSON.stringify(ANTHROPIC_LEVELS) && lv.map === undefined, 'thinking=medium：anthropic 协议无 medium 档，引用上调 high，档位表同样无 medium')
+lv = presetLevel(conn, undefined)
+assert(lv.ref === 'high' && JSON.stringify(lv.values) === JSON.stringify(['high']) && lv.map === '{}', 'thinking 未设：单值 high + 空 map（历史静默行为回归兼容）')
 
 const catalog = listZcodeModels()
 assert(catalog.models.length === 3 && catalog.models.includes('GLM-5.3') && catalog.defaultModel === undefined, `模型目录来自 v2 桌面端目录（${catalog.models.join(',')}）`)
@@ -197,7 +204,7 @@ fs.writeFileSync(bundled, builtinCatalog(28, ['GLM-5.3', 'GLM-5.3-Flash', 'GLM-5
 const withoutNew = listZcodeModels(fixture).models
 assert(withoutNew.join(',') === 'GLM-5.3,GLM-5.1,GLM-5.3-Flash', `bundle 侧旧目录没有新模型：目录不变，模板停用的与其它模板的模型都不进（${withoutNew.join(',')}）`)
 const rmNewRaw = buildModelSelectionFromCliConfig('glm-5.4', undefined, 'max', fixture)
-assert(rmNewRaw?.providerId === 'bigmodel-api' && rmNewRaw.modelId === 'glm-5.4' && rmNewRaw.options === undefined, '目录外新模型：按原引用透传、不带档位（现状）')
+assert(rmNewRaw?.providerId === 'bigmodel-api' && rmNewRaw.modelId === 'glm-5.4' && rmNewRaw.options?.reasoningLevel === 'max', '目录外新模型：id 按原引用，档位按模型名推断梯子（glm-5.4 → max，有意行为变化：以前整档留空）')
 const personal = path.join(fakeHome, '.zcode', 'v2', 'provider_config.json')
 const envBundled = zcodeProviderRuntimeEnv(fixture)
 assert(envBundled.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE === bundled && envBundled.ZCODE_BUILTIN_PROVIDER_BUNDLED_CONFIG_FILE === bundled, 'provider env：内置目录指向 bundle 自带那份（本地没有更新的）')
@@ -221,18 +228,18 @@ const withNew = listZcodeModels(fixture).models
 assert(withNew.join(',') === 'GLM-5.3,GLM-5.1,GLM-5.3-Flash,GLM-5.4', `新上模型补进目录、排在既有条目之后（${withNew.join(',')}）`)
 assert(buildModelSelectionFromCliConfig(undefined, undefined, undefined, fixture)?.modelId === 'GLM-5.3', '默认模型仍是目录首项（新模型不改变既有默认）')
 const rmNew = buildModelSelectionFromCliConfig('glm-5.4', undefined, 'max', fixture)
-assert(rmNew?.providerId === 'bigmodel-api' && rmNew.modelId === 'GLM-5.4' && rmNew.options === undefined, '新上模型：id 归一到内置目录大小写，档位留给 setModel 按注册表回退')
+assert(rmNew?.providerId === 'bigmodel-api' && rmNew.modelId === 'GLM-5.4' && rmNew.options?.reasoningLevel === 'max', '新上模型：id 归一到内置目录大小写，档位按推断梯子带首选（有意行为变化：以前留给 setModel 回退）')
 
-// 档位回退序列：本地目录的首选 → thinking 就近档 → 强度降序 → 不带档位（去重保序）
+// 档位回退序列：首选 → 梯子里比首选低的思考档由高到低 → 规范兜尾（词表过期逃生舱）→ 不带档位（去重保序）
 const sequence = (model, thinking) => modelLevelFallbacks(buildModelSelectionFromCliConfig(model, undefined, thinking, fixture), thinking)
 const show = (levels) => levels.map((level) => level ?? '∅').join(' → ')
 const expectSeq = (model, thinking, expected, label) => {
   const got = sequence(model, thinking)
   assert(got.length === expected.length && got.every((level, i) => level === expected[i]), `${label}（${show(got)}）`)
 }
-expectSeq('GLM-5.4', 'max', [undefined, 'max', 'high', 'enabled', 'medium', 'low', 'disabled'], '目录外模型 + thinking=max：不带档位 → max → high → enabled → 强度降序')
-expectSeq('GLM-5.3', 'low', ['low', 'enabled', 'max', 'high', 'medium', 'disabled', undefined], '本地首选 low → 就近档 enabled → 强度降序 → 不带档位')
-expectSeq('GLM-5.3-Flash', 'max', [undefined, 'max', 'high', 'enabled', 'medium', 'low', 'disabled'], '本地非 reasoning 模型：先不带档位，被拒才降级重试')
+expectSeq('GLM-5.4', 'max', ['max', 'high', 'low', 'xhigh', 'medium', 'enabled', 'minimal', 'disabled', undefined], '目录外模型 + thinking=max：推断梯子首选 max → 梯内更低档 → 兜尾 → 不带档位')
+expectSeq('GLM-5.3', 'low', ['low', 'max', 'xhigh', 'high', 'medium', 'enabled', 'minimal', 'disabled', undefined], '本地首选 low（已是梯内最低思考档）→ 兜尾 → 不带档位')
+expectSeq('GLM-5.3-Flash', 'max', ['max', 'high', 'low', 'xhigh', 'medium', 'enabled', 'minimal', 'disabled', undefined], '目录无元数据模型：推断梯子首选 max（有意行为变化：以前先不带档位）')
 assert(isReasoningLevelRejection('Reasoning level is required for zai-api/GLM-5.4') && isReasoningLevelRejection('Reasoning effort "medium" is not supported by zai-api/GLM-5.4'), '档位拒绝识别：缺档位 / 档位不支持')
 assert(!isReasoningLevelRejection('Provider Registry 中不存在 Model: zai-api/GLM-5.4'), '模型不存在不是档位拒绝（不得触发回退重试）')
 const selNew = buildModelSelectionFromCliConfig('GLM-5.4', undefined, undefined, fixture)
@@ -271,15 +278,15 @@ const runTurn = async (model, thinking) => {
   return { ...outcome, attempts: readAttempts(), statuses: events.filter((e) => e.kind === 'status').map((e) => e.text) }
 }
 const t1 = await runTurn('glm-5.4', 'max')
-assert(t1.ok && show(levelsOf(t1.attempts)) === '∅ → max' && t1.attempts.at(-1).modelId === 'GLM-5.4', `新模型 + thinking=max：不带档位被拒后回退到 max，模型引用不变（尝试 ${show(levelsOf(t1.attempts))}）`)
+assert(t1.ok && show(levelsOf(t1.attempts)) === 'max' && t1.attempts.at(-1).modelId === 'GLM-5.4', `新模型 + thinking=max：推断梯子首选 max 首发即中（有意行为变化：以前先不带档位被拒再回退）（尝试 ${show(levelsOf(t1.attempts))}）`)
 assert(t1.statuses.includes('模型已设置: bigmodel-api/GLM-5.4') && !t1.statuses.some((s) => s.includes('思考档位')), '命中 thinking 档位：只报模型已设置')
 const t2 = await runTurn('GLM-5.1', undefined)
-assert(t2.ok && show(levelsOf(t2.attempts)) === 'enabled → max → high', `本地默认档位被拒：按强度降序回退（尝试 ${show(levelsOf(t2.attempts))}）`)
+assert(t2.ok && show(levelsOf(t2.attempts)) === 'enabled → max → xhigh → high', `本地默认档位被拒：沿规范兜尾降级重试直至注册表真实档（尝试 ${show(levelsOf(t2.attempts))}）`)
 assert(t2.statuses.includes('思考档位就近调整: enabled → high'), '实际档位与本地默认不一致：给出状态说明')
 const t3 = await runTurn('GLM-9.9', 'max')
 assert(!t3.ok && /Provider Registry 中不存在 Model: bigmodel-api\/GLM-9\.9/.test(t3.error ?? '') && t3.attempts.length === 1, `模型不存在：原样上抛、不触发档位回退（${String(t3.error).slice(0, 60)}）`)
 const t4 = await runTurn('GLM-5.3-Flash', 'max')
-assert(t4.ok && t4.attempts.length === 1 && levelsOf(t4.attempts)[0] === undefined, '注册表不要求档位的模型：首次不带档位即被接受，无多余请求')
+assert(t4.ok && t4.attempts.length === 1 && levelsOf(t4.attempts)[0] === 'max', '目录无元数据模型：推断梯子首选 max 首发即被接受，无多余请求（有意行为变化：以前先不带档位）')
 if (ORIG_SCENARIO === undefined) delete process.env.FAKE_SCENARIO
 else process.env.FAKE_SCENARIO = ORIG_SCENARIO
 delete process.env.FAKE_SETMODEL_LOG

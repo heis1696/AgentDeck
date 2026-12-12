@@ -2,7 +2,8 @@
 // 覆盖：挂载时序（composer/dock/toast 跨挂载）、confirm 生命周期（FIFO + 卸载取消）、
 //       当前任务导航（祖先链/上限/删除/切换）、目录就绪与待决路由（未加载≠已加载缺失、
 //       目录到达后重路由+错误 dock 桶迁移、旧 handle 仍可回写、关闭项不复活）、
-//       dock 异步更新（打开请求标识）、浮层键盘（最上层 Escape/焦点陷阱/快捷键只对模态让路）。
+//       dock 异步更新（打开请求标识）、执行拓扑左树开合偏好（按根任务记录/清除/目录对账剪枝）、
+//       浮层键盘（最上层 Escape/焦点陷阱/快捷键只对模态让路）。
 // 另含结构回归：SideDock 导入环已断、DOM 自定义事件/模拟键盘/60ms 延时已移除、App 保留 pet 路由、
 //       useTasks 防乱序、快捷键只看最上层模态。
 import { build } from 'esbuild'
@@ -32,7 +33,7 @@ await build({
 const {
   ui, createInteractionCenter, resolveShortcut, isEditableTarget,
   createLayerStack, trapTargetIndex, rootTabsOf, resolveRootIn, taskCatalogOf,
-  toast, confirmDialog
+  toast, confirmDialog, EMPTY_SNAPSHOT
 } = await import(pathToFileURL(outfile).href)
 
 let failures = 0
@@ -178,6 +179,31 @@ section('当前任务导航：祖先链 / 8 页签 / 删除 / 切换')
   ok(Object.keys(c.getState().docks).every((rootId) => rootId !== 'rootA'), '根任务删除后 dock 桶一并清理')
   c.setTasks([])
   ok(c.getState().tabs.length === 0 && c.getState().activeId === null && c.getState().view === 'issues', '全部任务删除后回到 Issue 主页')
+}
+
+/* ------------------------------------------- 执行拓扑左树：手动开合偏好按根任务存放 */
+
+section('执行拓扑左树开合偏好：按根任务记录 / 同值不通知 / null 清除 / 根任务删除后剪掉')
+{
+  const c = createInteractionCenter({ layers: createLayerStack() })
+  ok(Object.keys(c.getState().treeOpenByRoot).length === 0 && Object.keys(EMPTY_SNAPSHOT.treeOpenByRoot).length === 0, '初始无偏好：缺省时跟随各任务的自动展开策略')
+  c.setTreeOpen('rootA', false)
+  const recorded = c.getState().treeOpenByRoot
+  let notified = 0
+  c.subscribe(() => { notified++ })
+  c.setTreeOpen('rootA', false)
+  ok(recorded.rootA === false && c.getState().treeOpenByRoot === recorded && notified === 0, '记录手动收起；同值重复写入不换对象也不通知')
+  c.setTreeOpen('rootA', true)
+  c.setTreeOpen('rootB', false)
+  ok(c.getState().treeOpenByRoot.rootA === true && c.getState().treeOpenByRoot.rootB === false, '展开与收起各按根任务分别记录')
+  c.setTreeOpen('rootA', null)
+  ok(!('rootA' in c.getState().treeOpenByRoot) && c.getState().treeOpenByRoot.rootB === false, '传 null 清除该根任务的偏好，不动其它根任务')
+  c.setTreeOpen('', true)
+  ok(!('' in c.getState().treeOpenByRoot), '空根任务 id 忽略')
+  c.setTasks([{ id: 'rootB', title: 'B' }])
+  ok(c.getState().treeOpenByRoot.rootB === false, '目录对账保留仍在目录内的根任务偏好（切页签/切视图不丢）')
+  c.setTasks([])
+  ok(Object.keys(c.getState().treeOpenByRoot).length === 0, '根任务从目录删除后偏好一并剪掉（不泄漏）')
 }
 
 /* ------------------------------------------- 目录就绪与待决路由（草稿/桥接 focus） */

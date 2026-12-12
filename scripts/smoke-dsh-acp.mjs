@@ -1,7 +1,10 @@
 // dsh ACP 适配器冒烟：fake ACP server（NDJSON JSON-RPC）驱动，不依赖真实 dsh/API key。
 // 覆盖：握手/建会话、agent_message_chunk→text 事件流、多回合续聊、
 // request_permission→onPermission 桥接、session/cancel 取消、close 杀进程、
-// 启动期失败抛 AcpBootError（供 headless 回退）、思考强度→AGENTDECK_DSH_* env 参数化；
+// 启动期失败抛 AcpBootError（供 headless 回退）、思考强度→AGENTDECK_DSH_* env 参数化
+// （档位映射守在 dsh llm-deepseek 的 schema 内：thinking enabled|disabled、effort off|high|max）、
+// 首回合连接层失败（握手成功后桥被销毁 / prompt 被丢弃）同样按启动失败降级 headless，
+// 而模型层失败、已产出文本、用户停手、续聊回合一律不降级；
 // 凭证代差桥接（~/.dsh 凭证被 0.2.x 迁成 version-1 结构时同步老格式投影）：文档判定、
 // 投影同步幂等、ACP 组合与 headless --patch 改指、key 不进子进程环境。
 import { build } from 'esbuild'
@@ -19,7 +22,7 @@ process.env.DSH_HOME = path.join(tmp, 'dsh-home-empty')
 delete process.env.DEEPSEEK_API_KEY
 const outfile = path.join(root, 'out', 'smoke-dsh-acp.cjs')
 await build({ entryPoints: [path.join(root, 'src/main/backends/dsh-acp.ts')], outfile, bundle: true, platform: 'node', format: 'cjs', target: 'node18' })
-const { startDshAcpSession, AcpBootError } = await import(pathToFileURL(outfile).href)
+const { startDshAcpSession, AcpBootError, dshThinkingEnv } = await import(pathToFileURL(outfile).href)
 const backendOutfile = path.join(root, 'out', 'smoke-dsh-backend.cjs')
 await build({ entryPoints: [path.join(root, 'src/main/backends/dsh.ts')], outfile: backendOutfile, bundle: true, platform: 'node', format: 'cjs', target: 'node18' })
 const { createDshBackend } = await import(pathToFileURL(backendOutfile).href)
@@ -60,6 +63,12 @@ process.stdin.on('data', (c) => {
     else if (msg.method === 'session/prompt') {
       const text = (msg.params.prompt ?? []).map((b) => b.text).join('')
       if (text.includes('HANG')) { pendingPrompt = msg; return } // 挂住等 cancel
+      // 首回合故障注入（复刻真 dsh 的连接层症状与模型层失败，零输出/有输出分开）
+      const disposed = { code: -32603, message: 'Internal error: the ACP bridge has been disposed' }
+      if (text.includes('DISPOSE') && !text.includes('PARTIAL')) { send({ jsonrpc: '2.0', id: msg.id, error: disposed }); return }
+      if (text.includes('DISCARD')) { send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'cancelled' } }); return }
+      if (text.includes('MODEL_FAIL')) { send({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: 'Internal error: turn failed: 401 Unauthorized' } }); return }
+      if (text.includes('PARTIAL_DISPOSE')) { update(msg.params.sessionId, '做了一半'); send({ jsonrpc: '2.0', id: msg.id, error: disposed }); return }
       if (text.includes('PERMISSION')) {
         pendingPrompt = msg
         send({ jsonrpc: '2.0', id: 9001, method: 'session/request_permission', params: { sessionId: msg.params.sessionId, toolCall: { toolCallId: 'call-1' }, options: [{ optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' }, { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' }] } })
@@ -169,7 +178,16 @@ assert(JSON.stringify(permLog) === JSON.stringify([{ outcome: { outcome: 'select
 // ---- 7.5) 组合模板参数化：llm-deepseek 思考档位经 !!js 读 AGENTDECK_DSH_* env ----
 const composition = fs.readFileSync(compositionPath, 'utf8')
 assert(composition.includes(`thinking: !!js "process.env.AGENTDECK_DSH_THINKING ?? 'enabled'"`), '组合模板 thinking 行参数化（默认 enabled）')
-assert(composition.includes(`reasoningEffort: !!js "process.env.AGENTDECK_DSH_EFFORT ?? 'medium'"`), '组合模板 reasoningEffort 行参数化（默认 medium）')
+assert(composition.includes(`reasoningEffort: !!js "process.env.AGENTDECK_DSH_EFFORT ?? 'max'"`), '组合模板 reasoningEffort 行参数化（默认 max）')
+// dsh 0.1.x llm-deepseek 的 schema 口径：填 schema 外的值不在启动期报错，而是插件加载失败、桥被静默销毁，
+// 症状拖到 session/new 或首个 prompt 才炸（2026-11-30 默认值被改成 medium 后 dsh 单全挂）。
+const DSH_THINKING_VALUES = ['enabled', 'disabled']
+const DSH_EFFORT_VALUES = ['off', 'high', 'max']
+const templateDefault = (key) => new RegExp(`${key}: !!js "process\\.env\\.AGENTDECK_DSH_[A-Z]+ \\?\\? '([^']+)'"`).exec(composition)?.[1]
+const templateThinking = templateDefault('thinking')
+const templateEffort = templateDefault('reasoningEffort')
+assert(DSH_THINKING_VALUES.includes(templateThinking) && DSH_EFFORT_VALUES.includes(templateEffort), `组合模板默认档位在 dsh schema 内（thinking=${templateThinking}, reasoningEffort=${templateEffort}）`)
+assert(!(templateThinking === 'disabled' && templateEffort !== 'off'), 'thinking=disabled 时 reasoningEffort 只允许 off')
 
 // ---- 7.6) 思考强度 → AGENTDECK_DSH_* env 注入（fake server 在 initialize 落盘所见 env） ----
 const bootWithThinking = async (thinking) => {
@@ -182,10 +200,81 @@ const bootWithThinking = async (thinking) => {
   await s.close()
   return seen
 }
-const seenDefault = JSON.stringify({ thinking: null, effort: null, apiKey: null })
-assert(JSON.stringify(await bootWithThinking(undefined)) === seenDefault, 'thinking 未设：不注入 env（模板默认 enabled/medium）')
-assert(JSON.stringify(await bootWithThinking('off')) === JSON.stringify({ thinking: 'disabled', effort: null, apiKey: null }), 'thinking=off：AGENTDECK_DSH_THINKING=disabled（不注 effort）')
-assert(JSON.stringify(await bootWithThinking('low')) === JSON.stringify({ thinking: 'enabled', effort: 'low', apiKey: null }), 'thinking=low：enabled + AGENTDECK_DSH_EFFORT=low')
+const envOf = (thinking, effort) => JSON.stringify({ thinking, effort, apiKey: null })
+assert(JSON.stringify(await bootWithThinking(undefined)) === envOf(null, null), 'thinking 未设：不注入 env（模板默认 enabled/max）')
+assert(JSON.stringify(await bootWithThinking('off')) === envOf('disabled', 'off'), 'thinking=off：disabled + effort=off（disabled 时 dsh 只接受 off）')
+assert(JSON.stringify(await bootWithThinking('low')) === envOf('enabled', 'high'), 'thinking=low：dsh 无此档，就近落到 enabled + high')
+assert(JSON.stringify(await bootWithThinking('medium')) === envOf('enabled', 'high'), 'thinking=medium：dsh 无此档，就近落到 enabled + high')
+assert(JSON.stringify(await bootWithThinking('high')) === envOf('enabled', 'high'), 'thinking=high：enabled + high')
+assert(JSON.stringify(await bootWithThinking('max')) === envOf('enabled', 'max'), 'thinking=max：enabled + max')
+// 映射表整体守在 dsh schema 内：任何一档都不许再产出 schema 外的值
+for (const level of ['off', 'low', 'medium', 'high', 'max']) {
+  const seen = dshThinkingEnv(level)
+  assert(DSH_THINKING_VALUES.includes(seen.AGENTDECK_DSH_THINKING) && DSH_EFFORT_VALUES.includes(seen.AGENTDECK_DSH_EFFORT)
+    && (seen.AGENTDECK_DSH_THINKING !== 'disabled' || seen.AGENTDECK_DSH_EFFORT === 'off'), `映射表 ${level} → ${JSON.stringify(seen)} 在 dsh schema 内`)
+}
+
+// ---- 7.7) 首回合连接层失败 → AcpBootError 且不向回合层报终态（这张单留给 headless 重跑） ----
+// 真实现场：session/new 已成功，首个 prompt 才报 "the ACP bridge has been disposed"。过去按普通回合失败
+// 抛出，整单直接失败；现在与握手/建会话失败同等对待，dsh.ts 据此降级 headless。
+const bootFirst = async (prompt) => {
+  const turns = []
+  const texts = []
+  let handle = null
+  let error = null
+  let session = null
+  try {
+    session = await startDshAcpSession({
+      prompt, workdir: tmp, mode: 'yolo',
+      events: {
+        onEvent: (e) => { if (e.kind === 'text') texts.push(e.text) },
+        onHeartbeat: () => {}, onTurnEnd: (r) => turns.push(r), onLaunch: (h) => { handle = h }
+      },
+      acp: { node: process.execPath, bin: fakeServer, repoRoot: tmp }
+    })
+  } catch (e) { error = e }
+  await session?.close().catch(() => {})
+  return { turns, texts, handle, error, session }
+}
+const dropped = await bootFirst('DISPOSE 首回合')
+assert(dropped.error instanceof AcpBootError && /bridge has been disposed/.test(dropped.error.message), `首回合报桥被销毁：抛 AcpBootError（${dropped.error?.message?.slice(0, 70)}）`)
+assert(dropped.turns.length === 0 && dropped.texts.length === 0, '按启动失败静默收场：不向回合层报失败终态（否则降级后 headless 的终态成了同回合第二次收场）')
+const discarded = await bootFirst('DISCARD 首回合')
+assert(discarded.error instanceof AcpBootError && discarded.turns.length === 0, '首回合被 admission 丢弃（非用户取消的 cancelled，零输出）：同样按启动失败降级')
+const modelFail = await bootFirst('MODEL_FAIL 首回合')
+assert(!(modelFail.error instanceof AcpBootError) && /turn failed: 401/.test(modelFail.error?.message ?? ''), '模型层失败（401）：不是启动问题，原样抛')
+assert(modelFail.turns.length === 1 && modelFail.turns[0].ok === false, '模型层失败照常向回合层报失败终态')
+const partial = await bootFirst('PARTIAL_DISPOSE 首回合')
+assert(!(partial.error instanceof AcpBootError) && partial.texts.length === 1 && partial.turns.length === 1, '已产出文本后桥才断：模型被驱动过（重跑会重复副作用），按普通回合失败上报')
+// 首回合进行中经启动句柄硬杀（取消/看门狗）：停手不是启动失败，不得降级重跑
+{
+  const turns = []
+  let handle = null
+  let error = null
+  const pending = startDshAcpSession({
+    prompt: 'HANG 首回合', workdir: tmp, mode: 'yolo',
+    events: { onEvent: () => {}, onHeartbeat: () => {}, onTurnEnd: (r) => turns.push(r), onLaunch: (h) => { handle = h } },
+    acp: { node: process.execPath, bin: fakeServer, repoRoot: tmp }
+  }).catch((e) => { error = e; return null })
+  await wait(300)
+  await handle.stop()
+  await pending
+  assert(!(error instanceof AcpBootError), `启动句柄硬杀：不按启动失败处理（${String(error?.message).slice(0, 40)}）`)
+  assert(turns.length === 1 && turns[0].ok === false, '硬杀照常向回合层报失败终态')
+}
+// 降级判定只认首回合：续聊回合桥断了按普通回合失败收场
+{
+  const turns = []
+  const s = await startDshAcpSession({
+    prompt: '正常首回合', workdir: tmp, mode: 'yolo',
+    events: { onEvent: () => {}, onHeartbeat: () => {}, onTurnEnd: (r) => turns.push(r) },
+    acp: { node: process.execPath, bin: fakeServer, repoRoot: tmp }
+  })
+  const later = await s.send('DISPOSE 续聊回合').then(() => 'resolved').catch((e) => e)
+  assert(!(later instanceof AcpBootError) && /bridge has been disposed/.test(later?.message ?? ''), '续聊回合桥被销毁：抛普通错误，不触发降级')
+  assert(turns.length === 2 && turns[1].ok === false, '续聊回合失败照常报终态')
+  await s.close()
+}
 
 // ---- 8) Production composition: dsh.ts must not bind ACP twice to turn #1 ----
 const fakeRepo = path.join(tmp, 'deepseek-harness')
@@ -313,5 +402,21 @@ const headlessArgv = async (resolveCredentials) => {
 }
 assert(JSON.stringify(await headlessArgv(() => resolved)) === JSON.stringify(['--profile', 'headless', '--patch', resolved.patchPath, 'PROMPT']), 'headless 桥接：--patch 覆盖层插在 profile 与任务文本之间')
 assert(JSON.stringify(await headlessArgv(() => null)) === JSON.stringify(['--profile', 'headless', 'PROMPT']), 'headless 不桥接：argv 与桥接前逐项一致')
+
+// ---- 9.5) 生产路径降级：ACP 握手成功但首回合桥被销毁 → 整单改由 headless 跑完 ----
+// 假仓库换回「会话建得起来、首个 prompt 报 disposed」的 ACP 组件；CLI 仍是打印 argv 的假件。
+fs.copyFileSync(fakeServer, path.join(headlessRepo, 'packages', 'examples', 'acp-demo', 'lib', 'bin.js'))
+{
+  const ends = []
+  const notes = []
+  const session = await createDshBackend(() => ({ dshPath: fakeCli }), () => null).start({
+    prompt: 'PROMPT-DISPOSE', workdir: tmp, mode: 'yolo',
+    events: { onEvent: (e) => { if (e.kind === 'status') notes.push(e.text) }, onHeartbeat: () => {}, onTurnEnd: (r) => ends.push(r) }
+  })
+  assert(ends.length === 1 && ends[0].ok, `首回合桥被销毁后降级 headless：整单跑完，回合只收场一次（收场 ${ends.length} 次，ok=${ends[0]?.ok}）`)
+  assert(JSON.stringify(JSON.parse(ends[0].response)) === JSON.stringify(['--profile', 'headless', 'PROMPT-DISPOSE']), '降级后任务文本原样交给 headless')
+  assert(notes.some((text) => text.includes('降级 headless') && text.includes('bridge has been disposed')), '时间线留痕降级原因（dsh ACP 启动失败，降级 headless：…disposed）')
+  await session.close()
+}
 
 console.log('\n✅ DSH ACP SMOKE PASSED')

@@ -13,6 +13,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { TaskEvent, ThinkingLevel } from '../../shared/types'
+import { explicitThinkingLadder, normalizeAtom, resolveThinkingLevel } from '../../shared/thinking'
 import type { PermissionRequest } from '../../shared/contracts'
 import type { BackendSession, BackendSessionEvents, BackendTurnStamp } from './types'
 import { bindTurn } from './types'
@@ -30,8 +31,11 @@ const ACP_COMPOSITION = `# AgentDeck 的 dsh ACP 组合：基于 deepseek-harnes
 - id: llm-deepseek
   name: '@deepseek-ai/dsh-llm-deepseek'
   config:
+    # thinking 只认 enabled|disabled；reasoningEffort 只认 off|high|max，且 disabled 时只允许 off。
+    # 填了 schema 外的值（曾是默认 medium）不会在启动期报错：插件加载失败后桥被静默销毁，
+    # 症状拖到 session/new 或首个 prompt 才炸（"the ACP bridge has been disposed"）。档位映射见 dshThinkingEnv。
     thinking: !!js "process.env.AGENTDECK_DSH_THINKING ?? 'enabled'"
-    reasoningEffort: !!js "process.env.AGENTDECK_DSH_EFFORT ?? 'medium'"
+    reasoningEffort: !!js "process.env.AGENTDECK_DSH_EFFORT ?? 'max'"
     models:
       - id: deepseek-v4-flash
       - id: deepseek-v4-pro
@@ -147,7 +151,34 @@ export function findDshAcpBin(dshBinPath?: string): DshAcpBin & { repoRoot: stri
   return null
 }
 
-/** 启动期失败（握手/建会话/进程早退）：dsh.ts 捕获后回退 headless */
+/** dsh ACP 组合的合法档位面（schema 只认这三个 effort 值，填错不在启动期报错而是桥被静默销毁） */
+const DSH_EFFORT_LADDER = ['high', 'max']
+
+/**
+ * 思考强度 → 组合模板读的两个 env，档位经通用换算器换算。默认梯子 [high,max] + canDisable
+ * （off → thinking=disabled + effort=off；low/medium/xhigh 就近落 high；high/max 精确命中），
+ * 与旧映射表结果逐档一致。agent 显式设了思考协议/自定义梯子时用它换算，但结果必须钳回
+ * dsh schema（off|high|max）——填 schema 外的值桥会被静默销毁。未设 = 不注入，走模板默认 enabled/max。
+ */
+export function dshThinkingEnv(thinking?: ThinkingLevel, thinkingProtocol?: string): Record<string, string> {
+  if (!thinking) return {}
+  const explicit = explicitThinkingLadder(thinkingProtocol)
+  const ladder = explicit?.length ? explicit : DSH_EFFORT_LADDER
+  const value = resolveThinkingLevel(ladder, thinking, { canDisable: true }).value
+  // 关请求落到关闭语义（梯子关闭类原子或 canDisable 的字面 off）→ thinking=disabled 且 effort=off
+  if (thinking === 'off' && normalizeAtom(value) === 'off') return { AGENTDECK_DSH_THINKING: 'disabled', AGENTDECK_DSH_EFFORT: 'off' }
+  const effort = value === 'high' || value === 'max' ? value : 'high'
+  return { AGENTDECK_DSH_THINKING: 'enabled', AGENTDECK_DSH_EFFORT: effort }
+}
+
+/**
+ * 首回合「连接层没跑起来」的失败特征：桥被销毁 / 我方请求被拒 / 进程早退 / prompt 没入队 /
+ * 被丢弃（非用户取消的 cancelled）。这些状态下模型没被驱动过，整单交 headless 重跑是安全的；
+ * 模型层的 turn failed 不在其列（重跑会把做了一半的工具副作用再做一遍）。
+ */
+const BRIDGE_DEAD = /bridge has been disposed|ACP server 已关闭|ACP server 进程退出|prompt was not queued|^回合已取消$/
+
+/** 启动期失败（握手/建会话/进程早退/首回合连接层失败）：dsh.ts 捕获后回退 headless */
 export class AcpBootError extends Error {
   constructor(message: string) {
     super(message)
@@ -218,6 +249,11 @@ class AcpConnection {
     this.child.stdout!.on('data', (chunk: string) => this.consume(chunk))
     this.child.stderr!.setEncoding('utf8')
     this.child.stderr!.on('data', (c: string) => { this.stderrTail = (this.stderrTail + c).slice(-1500) })
+  }
+
+  /** 我方主动关停（kill 已调用）：此后进程退出是停手的结果，不是启动失败 */
+  get isClosed(): boolean {
+    return this.closed
   }
 
   /** 进程退出（含被杀，单一缓存 promise 防监听堆积）；stderrTail 供错误信息 */
@@ -308,6 +344,8 @@ export interface DshAcpSessionOptions {
   model?: string
   /** 思考强度（空 = 模板默认 enabled/max）：off→thinking disabled，其余→enabled+effort=<档> */
   thinking?: ThinkingLevel
+  /** 思考协议（agent 显式协议/自定义梯子；换算结果钳回 dsh schema off|high|max） */
+  thinkingProtocol?: string
   events: BackendSessionEvents
   acp: DshAcpBin
   /** 首回合身份：本连接会把消息归属到它，并原样回传 */
@@ -322,7 +360,7 @@ export interface DshAcpSessionOptions {
  * 调用方（dsh.ts）据此回退 headless 一次性模式。
  */
 export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<BackendSession> {
-  const { prompt, workdir, mode, model, thinking, events, acp, turn: firstTurn } = opts
+  const { prompt, workdir, mode, model, thinking, thinkingProtocol, events, acp, turn: firstTurn } = opts
   const credentials = opts.credentials === undefined ? resolveDshCredentialsBridge() : opts.credentials
   /**
    * 本连接"在飞回合"的发射通道：**每个回合一个不可变通道**（bindTurn 固定住身份），
@@ -372,13 +410,8 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
       env.AGENTDECK_DSH_MODEL = model
     }
   }
-  // 思考强度：模板经 !!js 读这两个 env（未设 = enabled/max 现状）
-  if (thinking === 'off') {
-    env.AGENTDECK_DSH_THINKING = 'disabled'
-  } else if (thinking) {
-    env.AGENTDECK_DSH_THINKING = 'enabled'
-    env.AGENTDECK_DSH_EFFORT = thinking
-  }
+  // 思考强度：模板经 !!js 读这两个 env（未设 = 模板默认 enabled/max）
+  Object.assign(env, dshThinkingEnv(thinking, thinkingProtocol))
 
   const conn = new AcpConnection(acp.node, [acp.bin, '--config', configPath], workdir || process.cwd(), env)
 
@@ -387,11 +420,21 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
   events.onLaunch?.({ stop: () => conn.kill() })
 
   let turn: AcpTurn | undefined
-  const settleTurn = (r: { ok: boolean; response: string; error?: string }) => {
+  /** 连接上已产出的 assistant 文本块数：首回合失败时据此判断模型有没有被驱动过 */
+  let produced = 0
+  let cancelRequested = false
+  /** 首回合按「连接层没跑起来」静默收场：不向回合层报终态（这张单还要交 headless 重跑） */
+  let firstTurnDropped = false
+  const settleTurn = (r: { ok: boolean; response: string; error?: string }, first = false) => {
     if (!turn) return
     const t = turn
     turn = undefined
-    channel()?.onTurnEnd({ response: r.response, ok: r.ok, error: r.error })
+    // 我方已停手（stop / 经启动句柄硬杀）后的收场是停手的结果，不是启动失败，照常上报
+    if (first && !r.ok && r.error && produced === 0 && !cancelRequested && !conn.isClosed && BRIDGE_DEAD.test(r.error)) {
+      firstTurnDropped = true
+    } else {
+      channel()?.onTurnEnd({ response: r.response, ok: r.ok, error: r.error })
+    }
     t.resolve(r)
   }
 
@@ -402,6 +445,7 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
     if (update.sessionUpdate !== 'agent_message_chunk') return
     const content = (update.content ?? {}) as Record<string, unknown>
     if (content.type === 'text' && typeof content.text === 'string' && content.text) {
+      produced++
       turn?.texts.push(content.text)
       emit({ kind: 'text', text: content.text })
     }
@@ -477,7 +521,7 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
   channel()?.onSessionId?.(sessionId)
   emit({ kind: 'status', text: 'dsh ACP 会话就绪（流式事件/续聊）' })
 
-  const runTurn = async (content: string, stamp?: BackendTurnStamp) => {
+  const runTurn = async (content: string, stamp?: BackendTurnStamp, first = false) => {
     // 新回合开新通道：旧通道连同它的身份一起作废，迟到消息带不回新回合
     setTurn(stamp)
     const result = new Promise<{ ok: boolean; response: string; error?: string }>((resolve) => {
@@ -489,21 +533,21 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
     }, 24 * 60 * 60 * 1000).then(
       (r) => {
         if (r.error) {
-          settleTurn({ ok: false, response: '', error: `dsh ACP prompt 失败: ${r.error.message}` })
+          settleTurn({ ok: false, response: '', error: `dsh ACP prompt 失败: ${r.error.message}` }, first)
           return
         }
         const stopReason = (r.result as Record<string, unknown> | undefined)?.stopReason
         if (stopReason === 'cancelled') {
-          settleTurn({ ok: false, response: '', error: '回合已取消' })
+          settleTurn({ ok: false, response: '', error: '回合已取消' }, first)
           return
         }
         const texts = turn?.texts ?? []
         const response = (texts.length ? texts[texts.length - 1] : '').trim()
         if (response) emit({ kind: 'final', text: response })
-        settleTurn({ ok: !!response || stopReason !== 'max_tokens', response })
+        settleTurn({ ok: !!response || stopReason !== 'max_tokens', response }, first)
       },
       (e: unknown) => {
-        settleTurn({ ok: false, response: '', error: e instanceof Error ? e.message : String(e) })
+        settleTurn({ ok: false, response: '', error: e instanceof Error ? e.message : String(e) }, first)
       }
     )
     const early = await Promise.race([
@@ -512,14 +556,21 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
       conn.exited.then((info) => ({ __exit: true as const, ...info }))
     ])
     if ('__exit' in early) {
-      settleTurn({ ok: false, response: '', error: `dsh ACP server 进程退出 code=${early.code}${early.stderrTail ? ': ' + early.stderrTail.slice(0, 200) : ''}` })
+      settleTurn({ ok: false, response: '', error: `dsh ACP server 进程退出 code=${early.code}${early.stderrTail ? ': ' + early.stderrTail.slice(0, 200) : ''}` }, first)
       return result
     }
     return early
   }
 
-  const first = await runTurn(prompt, firstTurn)
-  if (!first.ok && first.error) throw new Error(first.error)
+  const first = await runTurn(prompt, firstTurn, true)
+  if (first.error) {
+    // 首回合失败就没有会话交回调用方，连接无处可关：在这里自己收（否则 ACP 进程挂到应用退出）
+    void conn.kill().catch(() => {})
+    if (firstTurnDropped) {
+      throw new AcpBootError(`首回合即失败（连接层没跑起来，未产生任何输出）：${first.error.slice(0, 160)}`)
+    }
+    throw new Error(first.error)
+  }
 
   return {
     sessionId,
@@ -531,6 +582,7 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
       if (!r.ok && r.error) throw new Error(r.error)
     },
     async stop() {
+      cancelRequested = true
       conn.notify('session/cancel', { sessionId })
     },
     async close() {

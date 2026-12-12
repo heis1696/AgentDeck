@@ -105,6 +105,8 @@ export interface AgentInfo {
   model?: string
   presetId?: string
   thinking?: AgentThinking
+  /** 思考协议（档位词表）：'auto'/未设 = 按后端与模型名自动判断；协议表 id（见 shared/thinking.ts）；'custom:low,high' = 自定义档位列表 */
+  thinkingProtocol?: string
   sharedWorkspace?: boolean
   note?: string
   color: string
@@ -626,15 +628,18 @@ export interface AgentDeckApi {
   runtimes: { snapshot: (options?: { force?: boolean }) => Promise<RuntimeSnapshot[]>; install: (backend: import('./types').BackendId) => Promise<RuntimeInstallResult>; installSpecs: () => Promise<RuntimeInstallSpecInfo[]> }
   analytics: { summary: (input?: { since?: number; until?: number }) => Promise<AnalyticsSummary> }
   subscriptions?: {
+    getThreshold: () => Promise<number>
+    setThreshold: (value: number) => Promise<number>
+    onUpdated: (cb: (payload: { accounts: SubscriptionAccountView[]; threshold: number; alerts: import('./subscriptions').QuotaAlert[] }) => void) => () => void
     list: () => Promise<SubscriptionAccountView[]>
     scanLocal: () => Promise<{ accounts: SubscriptionAccountView[]; discoveredCount: number }>
     refreshQuota: (accountId?: string) => Promise<SubscriptionAccountView[]>
-    startOAuth: (provider: 'claude' | 'codex') => Promise<OAuthStartResult>
+    startOAuth: (provider: 'claude' | 'codex' | 'antigravity') => Promise<OAuthStartResult>
     oauthStatus: (sessionId: string) => Promise<OAuthStatusResult>
     submitOAuthCallback: (sessionId: string, callbackOrCode: string) => Promise<{ ok: boolean; account?: SubscriptionAccountView; error?: string }>
     cancelOAuth: (sessionId: string) => Promise<{ ok: boolean }>
     importAuthFile: () => Promise<{ ok: boolean; account?: SubscriptionAccountView; error?: string }>
-    addManualToken: (input: { provider: SubscriptionProvider; label: string; token: string; accountId?: string }) => Promise<{ ok: boolean; account?: SubscriptionAccountView; error?: string }>
+    addManualToken: (input: { provider: SubscriptionProvider; label: string; token: string; accountId?: string; region?: 'cn' | 'intl' }) => Promise<{ ok: boolean; account?: SubscriptionAccountView; error?: string }>
     remove: (accountId: string) => Promise<{ ok: boolean; error?: string }>
     probePreset: (presetId: string) => Promise<PresetProbeResult>
   }

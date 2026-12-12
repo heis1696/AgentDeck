@@ -3,13 +3,15 @@ import { CheckCircle2, FolderSearch, KeyRound, Link2, LoaderCircle, Plus, Refres
 import { bridge, fmtTime, type ApiPresetInfo } from '../../api'
 import { useInteractionLayer } from '../../hooks/useInteractionLayer'
 import { ui } from '../../ui/interaction-center'
+import { DEFAULT_QUOTA_THRESHOLD, dangerousQuotaWindows, isValidQuotaThreshold, quotaWindowIsDangerous } from '../../../../shared/subscriptions'
 import type { OAuthStartResult, PresetProbeResult, SubscriptionAccountView, SubscriptionProvider, SubscriptionSource } from '../../../../shared/subscriptions'
 
 const PROVIDER_META: Record<SubscriptionProvider, { label: string; hue: string }> = {
   claude: { label: 'Claude', hue: 'var(--backend-hue-3)' },
   codex: { label: 'Codex', hue: 'var(--backend-hue-2)' },
   antigravity: { label: 'Antigravity', hue: 'var(--backend-hue-1)' },
-  kimi: { label: 'Kimi', hue: 'var(--backend-hue-4)' }
+  kimi: { label: 'Kimi', hue: 'var(--backend-hue-4)' },
+  glm: { label: 'GLM · 智谱 BigModel', hue: 'var(--backend-hue-5)' }
 }
 
 const SOURCE_LABELS: Record<SubscriptionSource, string> = {
@@ -43,6 +45,8 @@ export interface SubscriptionMonitorState {
   tab: 'quotas' | 'presets'
   setTab: (tab: 'quotas' | 'presets') => void
   accounts: SubscriptionAccountView[]
+  threshold: number
+  setThreshold: (value: number) => void
   presets: ApiPresetInfo[]
   probes: Record<string, PresetProbeResult>
   busyRefresh: boolean
@@ -60,7 +64,7 @@ export interface SubscriptionMonitorState {
   oauthCodeInput: string
   setOauthCodeInput: (v: string) => void
   oauthError: string | null
-  startOAuth: (provider: 'claude' | 'codex') => Promise<void>
+  startOAuth: (provider: 'claude' | 'codex' | 'antigravity') => Promise<void>
   submitOAuthCode: () => Promise<void>
   importAuthFile: () => Promise<void>
   manualProvider: SubscriptionProvider
@@ -69,6 +73,8 @@ export interface SubscriptionMonitorState {
   setManualLabel: (v: string) => void
   manualToken: string
   setManualToken: (v: string) => void
+  manualRegion: 'cn' | 'intl'
+  setManualRegion: (region: 'cn' | 'intl') => void
   manualAccountId: string
   setManualAccountId: (v: string) => void
   manualSubmitting: boolean
@@ -89,6 +95,7 @@ export function useSubscriptionMonitor(): SubscriptionMonitorState {
   const api = bridge.subscriptions
   const [tab, setTab] = useState<'quotas' | 'presets'>('quotas')
   const [accounts, setAccounts] = useState<SubscriptionAccountView[]>([])
+  const [threshold, setThresholdState] = useState(DEFAULT_QUOTA_THRESHOLD)
   const [presets, setPresets] = useState<ApiPresetInfo[]>([])
   const [probes, setProbes] = useState<Record<string, PresetProbeResult>>({})
   const [busyRefresh, setBusyRefresh] = useState(false)
@@ -108,6 +115,7 @@ export function useSubscriptionMonitor(): SubscriptionMonitorState {
   const [manualLabel, setManualLabel] = useState('')
   const [manualToken, setManualToken] = useState('')
   const [manualAccountId, setManualAccountId] = useState('')
+  const [manualRegion, setManualRegion] = useState<'cn' | 'intl'>('cn')
   const [manualSubmitting, setManualSubmitting] = useState(false)
   const [editingPreset, setEditingPreset] = useState<ApiPresetInfo | null>(null)
 
@@ -121,7 +129,13 @@ export function useSubscriptionMonitor(): SubscriptionMonitorState {
   useEffect(() => {
     if (!api) return
     void reload()
+    void api.getThreshold?.().then(setThresholdState).catch(() => {})
+    return api.onUpdated?.(({ accounts: next, threshold: value }) => { setAccounts(next); setThresholdState(value) })
   }, [api, reload])
+  const setThreshold = (value: number) => {
+    if (!isValidQuotaThreshold(value) || !api?.setThreshold) return
+    void api.setThreshold(value).then(setThresholdState).catch(() => ui.toast.error('保存危险线失败'))
+  }
 
   // 轮询 loopback / pending OAuth 状态
   useEffect(() => {
@@ -169,7 +183,7 @@ export function useSubscriptionMonitor(): SubscriptionMonitorState {
     setAuthModalOpen(false)
   }
 
-  const startOAuth = async (provider: 'claude' | 'codex') => {
+  const startOAuth = async (provider: 'claude' | 'codex' | 'antigravity') => {
     if (!api) return
     setOauthError(null)
     setOauthSubmitting(true)
@@ -243,7 +257,8 @@ export function useSubscriptionMonitor(): SubscriptionMonitorState {
         provider: manualProvider,
         label: manualLabel,
         token: manualToken,
-        accountId: manualAccountId || undefined
+        accountId: manualAccountId || undefined,
+        region: manualProvider === 'glm' ? manualRegion : undefined
       })
       if (!res.ok) {
         setOauthError(res.error ?? '添加凭证失败')
@@ -372,6 +387,7 @@ export function useSubscriptionMonitor(): SubscriptionMonitorState {
   }
 
   return {
+    threshold, setThreshold,
     available: !!api,
     tab, setTab,
     accounts, presets, probes,
@@ -384,12 +400,23 @@ export function useSubscriptionMonitor(): SubscriptionMonitorState {
     manualProvider, setManualProvider,
     manualLabel, setManualLabel,
     manualToken, setManualToken,
-    manualAccountId, setManualAccountId,
+    manualAccountId, setManualAccountId, manualRegion, setManualRegion,
     manualSubmitting, addManualToken,
     scanLocal, refreshQuota, removeAccount,
     probePreset, probeAllPresets,
     editingPreset, setEditingPreset, openNewPreset, savePreset, deletePreset
   }
+}
+
+export function SubscriptionDangerBanner({ state }: { state: SubscriptionMonitorState }) {
+  if (!state.available) return null
+  const items = state.accounts.flatMap((account) => dangerousQuotaWindows(account.quota, state.threshold).map((window) => ({ account, window })))
+  if (!items.length) return null
+  return <div className="data-state-banner data-state-stale" role="status" data-subscription-danger>
+    <div>{items.map(({ account, window }) => <div key={`${account.id}:${window.id}`}>
+      危险：{account.label} · {PROVIDER_META[account.provider].label} · {window.label} · 已用 {window.usedPercent ?? (100 - (window.remainingPercent ?? 100))}% · {window.resetLabel ?? (window.resetAt ? new Date(window.resetAt).toLocaleString() : '重置时间未知')}
+    </div>)}</div>
+  </div>
 }
 
 export function SubscriptionPanel({ state }: { state: SubscriptionMonitorState }) {
@@ -448,13 +475,16 @@ export function SubscriptionPanel({ state }: { state: SubscriptionMonitorState }
         </div>
       </div>
 
+      {tab === 'quotas' && <label>用量危险线 <select aria-label="用量危险线" value={state.threshold} onChange={(event) => state.setThreshold(Number(event.currentTarget.value))}>
+        {Array.from({ length: 51 }, (_, index) => index + 50).map((value) => <option key={value} value={value}>{value}%</option>)}
+      </select></label>}
       {tab === 'quotas' ? (
         accounts.length === 0 ? (
           <div className="us-sub-empty">
             <ShieldCheck size={20} />
             <div className="us-sub-empty-copy">
               <strong>暂未接入订阅账号</strong>
-              <span>支持 Claude / Codex 一键 OAuth 登录，也可自动发现本机 ~/.claude、~/.codex 与 CLIProxyAPI (~/.cli-proxy-api) 凭证文件来实时查看 5 小时 / 周限额。</span>
+              <span>支持 Claude / Codex / Antigravity 一键 OAuth 登录，也可自动发现本机 ~/.claude、~/.codex 与 CLIProxyAPI (~/.cli-proxy-api) 凭证文件来实时查看 5 小时 / 周限额。</span>
             </div>
             <div className="us-sub-empty-btns">
               <button type="button" className="btn btn-sm" onClick={() => void state.scanLocal()} disabled={state.busyScan}>
@@ -474,7 +504,7 @@ export function SubscriptionPanel({ state }: { state: SubscriptionMonitorState }
               return (
                 <article
                   key={acc.id}
-                  className={`us-sub-card ${acc.status === 'error' || acc.status === 'expired' ? 'is-error' : ''}`}
+                  className={`us-sub-card ${acc.status === 'error' || acc.status === 'expired' || dangerousQuotaWindows(acc.quota, state.threshold).length ? 'is-error' : ''}`}
                   style={{ '--hue': meta.hue } as React.CSSProperties}
                 >
                   <header className="us-sub-card-head">
@@ -482,7 +512,7 @@ export function SubscriptionPanel({ state }: { state: SubscriptionMonitorState }
                       <span className="us-sub-provider"><i />{meta.label}</span>
                       {heading ? <strong title={acc.sourcePath ?? acc.label}>{heading}</strong> : null}
                       {acc.plan ? <span className="us-chip">{acc.plan}</span> : null}
-                      <span className="us-chip">{SOURCE_LABELS[acc.source]}</span>
+                      <span className="us-chip">{acc.provider === 'glm' && acc.source === 'manual' ? 'API Key' : SOURCE_LABELS[acc.source]}</span>
                     </div>
                     <div className="us-sub-card-ops">
                       <button
@@ -511,7 +541,7 @@ export function SubscriptionPanel({ state }: { state: SubscriptionMonitorState }
                     <div className="us-sub-windows">
                       {acc.quota.windows.map((w) => {
                         const used = w.usedPercent ?? (w.remainingPercent !== null ? Math.max(0, 100 - w.remainingPercent) : null)
-                        const barTone = used === null ? '' : used >= 90 ? 'is-bad' : used >= 75 ? 'is-warn' : 'is-ok'
+                        const barTone = used === null ? '' : quotaWindowIsDangerous(w, state.threshold) || used >= 90 ? 'is-bad' : used >= 75 ? 'is-warn' : 'is-ok'
                         const pctText = used !== null
                           ? `已用 ${used}%${w.used !== undefined && w.limit !== undefined ? ` (${w.used}/${w.limit})` : ''}`
                           : w.remainingPercent !== null
@@ -668,6 +698,9 @@ export function SubscriptionModals({ state }: { state: SubscriptionMonitorState 
                   <button type="button" className="btn" disabled={state.oauthSubmitting} onClick={() => void state.startOAuth('codex')}>
                     <Link2 size={14} /> Codex (ChatGPT Plus / Pro) OAuth
                   </button>
+                  <button type="button" className="btn" disabled={state.oauthSubmitting} onClick={() => void state.startOAuth('antigravity')}>
+                    <Link2 size={14} /> Antigravity OAuth
+                  </button>
                 </div>
 
                 {state.oauthSession ? (
@@ -676,8 +709,8 @@ export function SubscriptionModals({ state }: { state: SubscriptionMonitorState 
                       {state.oauthPending ? <LoaderCircle size={14} className="spin" /> : <CheckCircle2 size={14} />}
                       <span>
                         {state.oauthSession.mode === 'loopback'
-                          ? '浏览器已打开授权页，正在监听 localhost:1455 回调…（若未自动跳转，也可复制回调链接粘贴在下方）'
-                          : '浏览器已打开 Claude 授权页；完成授权后，请复制页面显示的授权码（code#state）并粘贴到下方：'}
+                          ? `浏览器已打开授权页，正在监听 localhost:${state.oauthSession.provider === 'antigravity' ? '51121' : '1455'} 回调…（也可粘贴回调链接）`
+                          : state.oauthSession.provider === 'claude' ? '浏览器已打开 Claude 授权页，请粘贴授权码（code#state）：' : '回调端口不可用，请粘贴浏览器中的回调链接或授权码：'}
                       </span>
                     </div>
                     {state.oauthSession.authUrl ? (
@@ -689,7 +722,7 @@ export function SubscriptionModals({ state }: { state: SubscriptionMonitorState 
                       <input
                         value={state.oauthCodeInput}
                         onChange={(e) => state.setOauthCodeInput(e.target.value)}
-                        placeholder={state.oauthSession.mode === 'loopback' ? '可选：粘贴 http://localhost:1455/auth/callback?... 链接' : '粘贴 code#state 或完整回调链接'}
+                        placeholder={state.oauthSession.provider === 'antigravity' ? '粘贴 localhost:51121 回调链接或授权码' : state.oauthSession.mode === 'loopback' ? '可选：粘贴 localhost:1455 回调链接' : '粘贴 code#state 或完整回调链接'}
                       />
                       <button type="button" className="btn primary" disabled={state.oauthSubmitting || !state.oauthCodeInput.trim()} onClick={() => void state.submitOAuthCode()}>
                         完成登录
@@ -714,15 +747,21 @@ export function SubscriptionModals({ state }: { state: SubscriptionMonitorState 
                     <option value="codex">Codex (ChatGPT)</option>
                     <option value="antigravity">Antigravity</option>
                     <option value="kimi">Kimi Code</option>
+                    <option value="glm">GLM · 智谱 BigModel</option>
                   </select>
                 </label>
+                {state.manualProvider === 'glm' && <label className="field">
+                  <span>区域</span><select value={state.manualRegion} onChange={(e) => state.setManualRegion(e.target.value as 'cn' | 'intl')}>
+                    <option value="cn">国内 BigModel</option><option value="intl">国际 Z.ai</option>
+                  </select>
+                </label>}
                 <label className="field">
                   <span>备注名称</span>
                   <input value={state.manualLabel} onChange={(e) => state.setManualLabel(e.target.value)} placeholder="例如：主力订阅 / 工作账号" />
                 </label>
                 <label className="field">
-                  <span>Access Token / API Key</span>
-                  <input type="password" value={state.manualToken} onChange={(e) => state.setManualToken(e.target.value)} placeholder="粘贴 OAuth access_token" />
+                  <span>{state.manualProvider === 'glm' ? 'API Key' : 'Access Token / API Key'}</span>
+                  <input type="password" value={state.manualToken} onChange={(e) => state.setManualToken(e.target.value)} placeholder={state.manualProvider === 'glm' ? '粘贴 Coding Plan 的 API Key' : '粘贴 OAuth access_token'} />
                 </label>
                 {state.manualProvider === 'codex' && (
                   <label className="field">

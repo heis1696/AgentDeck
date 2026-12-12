@@ -85,6 +85,8 @@ export interface BackendTurnOptions {
   idleTimeoutMs?: number
   /** 本回合覆盖的思考强度（缺省沿用会话建立时的档位） */
   thinking?: ThinkingLevel
+  /** 思考协议覆盖（缺省沿用会话建立时的协议）；协议来自 agent 配置，一般只在会话建立时给 */
+  thinkingProtocol?: string
 }
 
 export interface AgentBackend {
@@ -122,8 +124,10 @@ export interface AgentBackend {
     mode: string
     /** agent 钉死的模型覆盖（形如 glm-5.2 或 providerId/modelId）；空 = 平台默认 */
     model?: string
-    /** 思考强度档位（空 = 平台默认）：zcode 选 variant/预设档，claude 注入 MAX_THINKING_TOKENS，codex 拼 model_reasoning_effort，dsh 走 ACP env；opencode 不支持 */
+    /** 思考强度档位（空 = 平台默认）：zcode 选 variant/预设档，claude 注入 effort+预算 env，codex 拼 model_reasoning_effort，dsh 走 ACP env；opencode 不支持 */
     thinking?: ThinkingLevel
+    /** 思考协议（档位词表）：'auto'/空 = 按后端与模型名自动判断；协议表 id（shared/thinking.ts）或 'custom:low,high' 自定义；换算器据此选实际下发值 */
+    thinkingProtocol?: string
     /** API 预设连接覆盖（与 model 同时提供时生效）：baseURL/apiKey 注册进会话配置，不写死全局 */
     connection?: { name: string; baseURL: string; apiKey: string; protocol?: 'anthropic' | 'openai' }
     /** 宿主级系统提示（AgentDeck Host Framing + 人设）：仅 systemPromptMode='native' 的后端经系统/开发者提示层注入 */

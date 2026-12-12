@@ -1332,7 +1332,7 @@ const MUTATIONS = [
       },
       {
         file: 'src/main/store.ts',
-        find: "          // 全库不变式：建单门禁（dispatchHold）只在建单时落一次（create 路径），此后任何\n          // 更新都不得把 queued+dispatchHold 组合「生产」出来——重跑/移动类补丁漏清门禁\n          // 造出的正是调度器永不可见、手动入口也领不动的僵尸。更新可以从该组合原样穿过\n          //（不触碰门禁的补丁），合成结果新出现该组合一律落空拒绝（与 updateIf 落空同规）。\n          const hasKey = (key: keyof Task) => Object.prototype.hasOwnProperty.call(patch, key)\n          const nextStatus = hasKey('status') ? patch.status : task.status\n          const nextHold = hasKey('dispatchHold') ? patch.dispatchHold : task.dispatchHold\n          if (nextStatus === 'queued' && nextHold === true && !(task.status === 'queued' && task.dispatchHold === true)) return undefined\n",
+        find: "          // 全库不变式：建单门禁（dispatchHold）只在建单时落一次（create 路径），此后任何\n          // 更新都不得把 queued+dispatchHold 组合「生产」出来——重跑/移动类补丁漏清门禁\n          // 造出的正是调度器永不可见、手动入口也领不动的僵尸。更新可以从该组合原样穿过\n          //（不触碰门禁的补丁），合成结果新出现该组合一律落空拒绝（与 updateIf 落空同规）。\n          const hasKey = (key: keyof Task) => Object.prototype.hasOwnProperty.call(patch, key)\n          const nextStatus = hasKey('status') ? patch.status : current.status\n          const nextHold = hasKey('dispatchHold') ? patch.dispatchHold : current.dispatchHold\n          if (nextStatus === 'queued' && nextHold === true && !(current.status === 'queued' && current.dispatchHold === true)) return undefined\n",
         replace: ''
       }
     ],

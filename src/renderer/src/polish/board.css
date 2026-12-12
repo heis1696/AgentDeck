@@ -124,11 +124,13 @@
   box-shadow: var(--card-shadow);
   transition: border-color var(--duration-base) var(--ease-in-out), background var(--duration-base) var(--ease-in-out);
 }
-.board-col-head:has(.board-col-dot-todo),
-.board-col-head:has(.board-col-dot-in_review) { background: linear-gradient(90deg, var(--status-queued-bg) 0%, transparent 72%); }
+.board-col-head:has(.board-col-dot-backlog) { background: linear-gradient(90deg, color-mix(in srgb, var(--issue-status-backlog) 9%, transparent) 0%, transparent 72%); }
+.board-col-head:has(.board-col-dot-todo) { background: linear-gradient(90deg, var(--status-queued-bg) 0%, transparent 72%); }
 .board-col-head:has(.board-col-dot-in_progress) { background: linear-gradient(90deg, var(--status-running-bg) 0%, transparent 72%); }
+.board-col-head:has(.board-col-dot-in_review) { background: linear-gradient(90deg, color-mix(in srgb, var(--issue-status-in-review) 10%, transparent) 0%, transparent 72%); }
 .board-col-head:has(.board-col-dot-done) { background: linear-gradient(90deg, var(--status-done-bg) 0%, transparent 72%); }
 .board-col-head:has(.board-col-dot-blocked) { background: linear-gradient(90deg, var(--status-failed-bg) 0%, transparent 72%); }
+.board-col-head:has(.board-col-dot-cancelled) { background: linear-gradient(90deg, var(--status-cancelled-bg) 0%, transparent 72%); }
 .board-col.is-drag-target { border-color: var(--accent); background: var(--accent-soft); }
 .board-col.is-drag-target .board-col-head { color: var(--accent); border-bottom-color: color-mix(in srgb, var(--accent) 42%, var(--border)); }
 .board-col-head .board-col-count {
@@ -137,13 +139,15 @@
   font: var(--text-micro)/1 var(--mono);
   font-variant-numeric: tabular-nums;
 }
-/* 列头状态点按列语义着色（替代历史硬编码的 dot-done 全绿点） */
+/* 列头状态点按 Issue 状态语义着色（7 状态各一色，与卡片状态条、子单行点共用 --issue-status-* 令牌） */
 .board-col-dot { background: var(--text-faint); }
-.board-col-dot-todo, .board-col-dot-in_review { background: var(--status-queued); }
-.board-col-dot-in_progress { background: var(--status-running); box-shadow: 0 0 0 3px var(--status-running-bg); }
-.board-col-dot-done { background: var(--status-done); }
-.board-col-dot-blocked { background: var(--status-failed); }
-.board-col-dot-cancelled { background: var(--status-cancelled); }
+.board-col-dot-backlog { background: var(--issue-status-backlog); }
+.board-col-dot-todo { background: var(--issue-status-todo); }
+.board-col-dot-in_progress { background: var(--issue-status-in-progress); box-shadow: 0 0 0 3px var(--status-running-bg); }
+.board-col-dot-in_review { background: var(--issue-status-in-review); }
+.board-col-dot-done { background: var(--issue-status-done); }
+.board-col-dot-blocked { background: var(--issue-status-blocked); }
+.board-col-dot-cancelled { background: var(--issue-status-cancelled); }
 
 /* ---------- parked（等你启动）：停放队列外，区别于系统自动调度的排队 ---------- */
 .board-card.issue-card.is-parked {
@@ -189,7 +193,7 @@
 /* ---------- 单日视图：顶栏日期导航（‹ / 日期 / › / 今天 / 日期下拉） ----------
    视觉强化：抬升底面 + 强边框 + 加重字重，让日期导航在工具栏里一眼可辨；
    选中态（今天 chip / 全部日期）用实底或柔和 accent 呈现，与全局 active 语言一致。 */
-.board-day-nav { display: inline-flex; align-items: center; gap: 2px; margin-left: auto; height: 32px; padding: 0 5px; border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--bg-raised); }
+.board-day-nav { display: inline-flex; align-items: center; gap: 2px; height: 32px; padding: 0 5px; border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--bg-raised); }
 .board-day-nav-caption { padding: 0 6px 0 8px; color: var(--text-dim); font-size: var(--text-micro); font-weight: 600; white-space: nowrap; }
 .board-day-nav-btn { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--text); cursor: pointer; }
 .board-day-nav-btn:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
@@ -211,13 +215,21 @@
 .board-day-head-count { color: var(--text-faint); font-size: var(--text-micro); }
 .board-day-head .board-expiring-badge { padding: 1px 7px; border: 1px solid var(--border); border-radius: var(--radius-pill); color: var(--warn); font-size: var(--text-micro); cursor: help; }
 
-.board-card.issue-card { --card-accent: var(--text-faint); }
-.board-page .board-card.issue-card { border-left: 3px solid var(--card-accent); }
+/* 卡片左状态条按 Issue 状态着色（--card-status），类型色继续由 --card-accent 供 .board-kind-badge 使用 */
+.board-card.issue-card { --card-accent: var(--text-faint); --card-status: var(--text-faint); }
+.board-page .board-card.issue-card { border-left: 3px solid var(--card-status); }
 .board-card.kind-delegate { --card-accent: var(--violet); }
 .board-card.kind-handoff { --card-accent: var(--accent); }
 .board-card.kind-fork { --card-accent: var(--ok); }
 .board-card.kind-goal { --card-accent: var(--status-queued); }
 .board-card.kind-meeting { --card-accent: var(--type-meeting); }
+.board-card.iss-backlog { --card-status: var(--issue-status-backlog); }
+.board-card.iss-todo { --card-status: var(--issue-status-todo); }
+.board-card.iss-in_progress { --card-status: var(--issue-status-in-progress); }
+.board-card.iss-in_review { --card-status: var(--issue-status-in-review); }
+.board-card.iss-done { --card-status: var(--issue-status-done); }
+.board-card.iss-blocked { --card-status: var(--issue-status-blocked); }
+.board-card.iss-cancelled { --card-status: var(--issue-status-cancelled); }
 .board-card.issue-card.is-parked { border-left-style: solid; }
 .board-card .board-card-head { flex-wrap: wrap; }
 .board-card .board-card-head .issue-identifier { overflow: hidden; text-overflow: ellipsis; max-width: 160px; }
@@ -225,70 +237,55 @@
 .board-card .board-priority.priority-urgent { background: var(--status-failed); color: var(--bg-inset); }
 .board-card .board-priority.priority-high { background: var(--status-queued); color: var(--bg-inset); }
 .board-card-open { display: block; width: 100%; padding: 0; border: 0; background: transparent; text-align: left; cursor: pointer; }
-.board-card-open:focus-visible, .board-workers-toggle:focus-visible, .board-child-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--radius-sm); }
+.board-card-open:focus-visible, .board-workers-toggle:focus-visible, .board-child-row:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: var(--radius-sm); }
 .board-card-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-bottom: 10px; font-size: var(--text-micro); }
 .board-kind-badge { color: var(--card-accent); background: color-mix(in srgb, var(--card-accent) 12%, transparent); padding: 2px 6px; border-radius: var(--radius-sm); font-weight: 600; }
+/* 卡片 Issue 状态徽章：与左状态条同色（--card-status），一眼可辨 */
+.board-status-badge { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px 1px 6px; border-radius: var(--radius-pill); background: color-mix(in srgb, var(--card-status) 13%, transparent); color: var(--card-status); font-size: var(--text-micro); font-weight: var(--weight-semibold); white-space: nowrap; }
+.board-status-badge .dot { width: 6px; height: 6px; background: var(--card-status); }
 .board-running-label { color: var(--status-running); }
 .board-card .board-card-meta { flex-wrap: wrap; overflow: visible; color: var(--text-dim); font-size: var(--text-micro); }
 .board-card .board-card-meta .board-backend { border-color: var(--border); color: var(--text-dim); font-family: var(--mono); }
 .board-elapsed { font-family: var(--mono); }
 .board-updated { margin-left: auto; white-space: nowrap; }
 .board-card .board-card-start { margin-top: 8px; }
-/* ---------- 子单收纳：行式层级（任务内的行，不是卡中卡） ----------
-   外层是有界容器（浅底/左连接竖线），内部子单一律为行：
-   无边框无底色，靠缩进引导线与行悬停表达层级。 */
-.board-workers { margin-top: 10px; padding: 6px 8px 7px; border: 1px solid var(--border); border-left: 3px solid var(--card-accent); border-radius: var(--radius-md); background: var(--bg-inset); }
-.board-workers-toggle { display: flex; align-items: center; width: 100%; gap: 5px; padding: 2px 0; border: 0; background: transparent; color: var(--text-dim); font-size: var(--text-micro); cursor: pointer; }
-.board-workers-toggle:disabled { cursor: default; }
-.board-workers-toggle strong { color: var(--text); font-family: var(--mono); }
-.board-worker-progress { flex: 1; height: 4px; margin-left: 5px; overflow: hidden; border-radius: var(--radius-pill); background: var(--border); }
-.board-worker-progress > span { display: block; height: 100%; background: var(--status-done); }
-.board-child-root { margin-top: 6px; }
-.board-child-list { display: flex; flex-direction: column; gap: 2px; }
-/* 深层子单沿左连接竖线缩进（行式层级的缩进引导线） */
-.board-child-list .board-child-list { margin: 2px 0 0 10px; padding-left: 9px; border-left: 1px solid var(--border-strong); }
-.board-child-row { display: flex; align-items: stretch; gap: 4px; }
-.board-child-row .board-child-card { flex: 1 1 auto; width: auto; }
-.board-child-retry { flex: none; align-self: center; min-height: 20px; padding: 0 7px; border: 1px solid color-mix(in srgb, var(--status-queued) 42%, transparent); border-radius: var(--radius-pill); background: var(--status-queued-bg); color: var(--warn); font-size: var(--text-micro); font-weight: 600; white-space: nowrap; cursor: pointer; }
-.board-child-retry:hover { border-color: var(--status-queued); }
-.board-child-retry:disabled { opacity: 0.55; cursor: default; }
-.board-child-card { display: flex; flex-direction: column; gap: 3px; width: 100%; padding: 4px 6px; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--text-dim); font-size: var(--text-micro); text-align: left; cursor: pointer; transition: background var(--duration-base) var(--ease-in-out), color var(--duration-base) var(--ease-in-out); }
-.board-child-card:hover { background: var(--bg-hover); color: var(--text); }
-.board-child-card[data-status='running'] { border-color: transparent; background: transparent; }
-.board-child-line1 { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.board-child-line1 .dot { flex-shrink: 0; }
-.board-child-dot-running { animation: pulse 1.2s ease-in-out infinite; }
+/* ---------- 母单卡底部子单快捷跳转折叠项：默认收起，行点击直达子单（子单仍以独立卡平铺） ---------- */
+.board-workers { margin-top: 8px; padding-top: 7px; border-top: 1px dashed var(--border); }
+.board-workers-toggle { display: flex; align-items: center; gap: 5px; width: 100%; padding: 2px 0; border: 0; background: transparent; color: var(--text-dim); font-size: var(--text-micro); cursor: pointer; }
+.board-workers-toggle:hover { color: var(--text); }
+.board-workers-toggle svg { transition: transform var(--duration-base) var(--ease-in-out); }
+.board-workers-toggle svg.is-flipped { transform: rotate(-90deg); }
+.board-child-list { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; min-width: 0; max-width: 100%; }
+.board-child-row { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; padding: 3px 6px; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--text-dim); font-size: var(--text-micro); text-align: left; cursor: pointer; transition: background var(--duration-base) var(--ease-in-out); }
+.board-child-row:hover { background: var(--bg-hover); color: var(--text); }
+.board-child-row .dot { flex-shrink: 0; }
+.board-child-tier { flex-shrink: 0; padding: 0 4px; border-radius: var(--radius-xs); background: var(--violet-soft); color: var(--violet); font-family: var(--mono); }
 .board-child-title { flex: 1; min-width: 0; overflow: hidden; color: var(--text); font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
-.board-child-state { flex-shrink: 0; font-size: var(--text-micro); }
-.board-child-card[data-status='queued'] .board-child-state { color: var(--warn); }
-.board-child-card[data-status='running'] .board-child-state { color: var(--status-running); }
-.board-child-card[data-status='done'] .board-child-state { color: var(--ok); }
-.board-child-card[data-status='failed'] .board-child-state { color: var(--err); }
-.board-child-card[data-status='cancelled'] .board-child-state { color: var(--text-dim); }
-.board-child-time { flex-shrink: 0; font-family: var(--mono); font-variant-numeric: tabular-nums; }
-.board-child-line2 { display: flex; align-items: center; gap: 5px; min-width: 0; }
 .board-child-backend { flex-shrink: 0; padding: 0 6px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--bg-inset); color: var(--text-faint); font-family: var(--mono); font-size: 11px; line-height: 15px; }
+.board-child-run { flex-shrink: 0; }
+.board-child-run.run-queued { color: var(--status-queued); }
+.board-child-run.run-running { color: var(--status-running); }
+.board-child-run.run-done { color: var(--ok); }
+.board-child-run.run-failed { color: var(--err); }
+.board-child-run.run-cancelled { color: var(--text-dim); }
 .board-child-diff { display: inline-flex; gap: 5px; flex-shrink: 0; margin-left: auto; padding: 0 6px; border: 1px solid var(--border); border-radius: var(--radius-pill); font-family: var(--mono); font-size: 11px; line-height: 15px; color: var(--text-dim); }
 .board-child-diff .diff-add { color: var(--ok); }
 .board-child-diff .diff-del { color: var(--err); }
 /* 运行中状态：静态描边 + 脉冲圆点表达（呼吸光环/整卡脉冲已按规范移除） */
 .board-card.issue-card.status-running { border-color: color-mix(in srgb, var(--status-running) 36%, transparent); }
-@media (prefers-reduced-motion: reduce) { .board-child-dot-running { animation: none; } .board-card { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .board-card { transition: none; } }
 
 /* 文字溢出兜底（反馈二轮5）：长路径/长命令/无空格串不再撑破卡片容器 */
 .board-card, .board-card * { min-width: 0; }
 .board-card .board-card-title, .board-card .board-card-open, .board-card .board-kind-badge,
 .board-card .board-backend, .board-card .board-updated, .board-card .board-elapsed,
-.board-card .board-workers-toggle, .board-child-title, .board-child-state, .board-child-time { overflow-wrap: anywhere; word-break: break-word; }
+.board-card .board-workers-toggle, .board-child-title { overflow-wrap: anywhere; word-break: break-word; }
 .board-card .board-card-tags { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
 
 /* 子卡溢出根治（反馈三轮3）：整条容器链钉死 min-width，次行徽标允许换行与省略 */
-.board-card .board-workers, .board-child-root, .board-child-list, .board-child-card { min-width: 0; max-width: 100%; }
-.board-child-card { overflow: hidden; }
-.board-child-line2 { flex-wrap: wrap; row-gap: 3px; }
+.board-card .board-workers, .board-child-list { min-width: 0; max-width: 100%; }
 .board-child-backend { max-width: 60%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .board-child-diff { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.board-child-state, .board-child-time { white-space: nowrap; }
 .board-day-nav-all { min-height: 22px; padding: 0 8px; border: 1px solid var(--border-strong); border-radius: var(--radius-pill); background: transparent; color: var(--text); font-size: var(--text-micro); font-weight: 600; cursor: pointer; }
 .board-day-nav-all:hover { border-color: var(--accent); color: var(--accent); }
 .board-day-nav-all.is-active { border-color: var(--accent); background: var(--accent); color: var(--accent-ink); }
@@ -319,7 +316,8 @@
   .board-toolbar { align-items: stretch; padding-inline: 12px; }
   .board-toolbar .issues-scopes, .board-toolbar .issues-status-select, .board-toolbar .board-filter-reset { flex: 0 0 auto; }
   .board-toolbar .issues-search { order: 3; flex-basis: 100%; max-width: none; }
-  .board-day-nav { order: 4; width: 100%; margin-left: 0; justify-content: center; }
+  .board-row1-right { order: 4; flex-basis: 100%; }
+  .board-day-nav { flex: 1 1 auto; justify-content: center; }
   .board-day-nav-label { flex: 1; }
   .board-day-nav-caption { padding-left: 3px; }
   .board-day-nav-select { max-width: 116px; }
@@ -614,8 +612,16 @@
   box-shadow: var(--seg-active-shadow);
 }
 
-.board-toolbar-row1 > .board-create-btn {
+/* 第 1 行右簇：日期导航 + 旁路列药丸 + 新建任务，紧凑成组、整体右对齐（组内只有固定 gap） */
+.board-row1-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
   margin-left: auto;
+}
+
+.board-row1-right .board-create-btn {
   min-height: 30px;
   padding: 0 12px;
   gap: 5px;
@@ -645,6 +651,19 @@
   border-color: var(--accent);
   color: var(--accent);
   background: var(--accent-soft);
+}
+
+/* 拖放反馈：合法落点高亮（实线 accent），非法落点变红降透明 */
+.board-side-pill.is-drag-target {
+  border-style: solid;
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.board-side-pill.is-illegal-target {
+  border-color: color-mix(in srgb, var(--err) 45%, var(--border-strong));
+  color: var(--err);
+  opacity: 0.55;
 }
 
 .board-type-pills {
@@ -814,10 +833,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.board-card.is-subcard {
-  border-left: 3px solid color-mix(in srgb, var(--violet) 65%, var(--border));
 }
 
 .board-card.is-related {

@@ -102,6 +102,19 @@ export class DelegateLedger {
     return already
   }
 
+  /** 登记外部结构化通道（MCP）仍在建单中的在途派单：回合末收编（takeEarlySpawns）与失败回合
+   *  撤销（abandonEarlySpawns）都会等它结算。不登记的话，大仓建树慢于领队回合时收编看不见这张单，
+   *  子单建出来时领队已收场（「领队归属已变化」被撤销），派单必丢。 */
+  trackPendingExternalSpawn(taskId: string, execution: Promise<unknown>): void {
+    let state = this.earlySpawns.get(taskId)
+    if (!state) {
+      state = { buffer: '', scanOffset: 0, closeScanOffset: 0, spawned: new Map(), seenKeys: new Set(), externalChildIds: new Set(), pending: [], suspended: false, sniffText: false }
+      this.earlySpawns.set(taskId, state)
+    }
+    // 吞掉 rejection：allSettled 本就不传播，这里只是不让登记副本自己成为 unhandledRejection 来源
+    state.pending.push(Promise.resolve(execution).catch(() => undefined))
+  }
+
   /** 查询当前任务是否已暂停新建委派子单（预算收尾/护栏早退） */
   isSpawnsSuspended(taskId: string): boolean {
     return this.earlySpawns.get(taskId)?.suspended === true

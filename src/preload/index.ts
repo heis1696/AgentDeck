@@ -276,16 +276,23 @@ const api: AgentDeckApi = {
     summary: (input?: { since?: number; until?: number }): Promise<AnalyticsSummary> => invoke('analytics:summary', input)
   },
   subscriptions: {
+    getThreshold: (): Promise<number> => invoke('subscriptions:threshold-get'),
+    setThreshold: (value: number): Promise<number> => invoke('subscriptions:threshold-set', value),
+    onUpdated: (cb: (payload: { accounts: SubscriptionAccountView[]; threshold: number; alerts: import('../shared/subscriptions').QuotaAlert[] }) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: { accounts: SubscriptionAccountView[]; threshold: number; alerts: import('../shared/subscriptions').QuotaAlert[] }) => cb(payload)
+      ipcRenderer.on('subscriptions:updated', handler)
+      return () => ipcRenderer.removeListener('subscriptions:updated', handler)
+    },
     list: (): Promise<SubscriptionAccountView[]> => invoke('subscriptions:list'),
     scanLocal: (): Promise<{ accounts: SubscriptionAccountView[]; discoveredCount: number }> => invoke('subscriptions:scan-local'),
     refreshQuota: (accountId?: string): Promise<SubscriptionAccountView[]> => invoke('subscriptions:refresh-quota', accountId),
-    startOAuth: (provider: 'claude' | 'codex'): Promise<OAuthStartResult> => invoke('subscriptions:oauth-start', provider),
+    startOAuth: (provider: 'claude' | 'codex' | 'antigravity'): Promise<OAuthStartResult> => invoke('subscriptions:oauth-start', provider),
     oauthStatus: (sessionId: string): Promise<OAuthStatusResult> => invoke('subscriptions:oauth-status', sessionId),
     submitOAuthCallback: (sessionId: string, callbackOrCode: string): Promise<{ ok: boolean; account?: SubscriptionAccountView; error?: string }> =>
       invoke('subscriptions:oauth-callback', sessionId, callbackOrCode),
     cancelOAuth: (sessionId: string): Promise<{ ok: boolean }> => invoke('subscriptions:oauth-cancel', sessionId),
     importAuthFile: (): Promise<{ ok: boolean; account?: SubscriptionAccountView; error?: string }> => invoke('subscriptions:import-file'),
-    addManualToken: (input: { provider: SubscriptionProvider; label: string; token: string; accountId?: string }): Promise<{ ok: boolean; account?: SubscriptionAccountView; error?: string }> =>
+    addManualToken: (input: { provider: SubscriptionProvider; label: string; token: string; accountId?: string; region?: 'cn' | 'intl' }): Promise<{ ok: boolean; account?: SubscriptionAccountView; error?: string }> =>
       invoke('subscriptions:add-manual', input),
     remove: (accountId: string): Promise<{ ok: boolean; error?: string }> => invoke('subscriptions:remove', accountId),
     probePreset: (presetId: string): Promise<PresetProbeResult> => invoke('subscriptions:probe-preset', presetId)

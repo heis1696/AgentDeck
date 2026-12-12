@@ -1,4 +1,4 @@
-export type SubscriptionProvider = 'claude' | 'codex' | 'antigravity' | 'kimi'
+export type SubscriptionProvider = 'claude' | 'codex' | 'antigravity' | 'kimi' | 'glm'
 
 export type SubscriptionSource = 'oauth' | 'local-cli' | 'cliproxy' | 'manual'
 
@@ -71,3 +71,19 @@ export interface PresetProbeResult {
   error?: string
   checkedAt: number
 }
+
+export const DEFAULT_QUOTA_THRESHOLD = 80
+export function isValidQuotaThreshold(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 50 && value <= 100
+}
+export function quotaWindowUsedPercent(window: QuotaWindow): number | null {
+  return window.usedPercent ?? (window.remainingPercent === null ? null : 100 - window.remainingPercent)
+}
+export function quotaWindowIsDangerous(window: QuotaWindow, threshold: number): boolean {
+  const used = quotaWindowUsedPercent(window)
+  return used !== null && Number.isFinite(used) && used >= threshold
+}
+export function dangerousQuotaWindows(quota: SubscriptionQuota | undefined, threshold: number): QuotaWindow[] {
+  return quota?.windows.filter((window) => quotaWindowIsDangerous(window, threshold)) ?? []
+}
+export interface QuotaAlert { accountId: string; accountLabel: string; provider: SubscriptionProvider; window: QuotaWindow }

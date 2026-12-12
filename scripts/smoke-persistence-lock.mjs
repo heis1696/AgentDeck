@@ -148,6 +148,44 @@ try {
   assert.deepEqual(JSON.parse(fs.readFileSync(json, 'utf8')), { value: 'after' })
   console.log('PASS write/fsync/rename failures preserve previous JSON; retry succeeds')
 
+  // Windows 瞬态占用（杀毒 / 索引器 / 并发读取正拿着目标文件或刚写完的 tmp）：rename 报
+  // EPERM / EACCES / EBUSY / ENOTEMPTY 时短退避重试，占用释放后写入成功；
+  // 非瞬态错误不重试；重试用尽才抛出，且目标文件保持原样、tmp 被清掉
+  const errno = (code) => Object.assign(new Error(`injected ${code}`), { code })
+  const realRenameSync = fs.renameSync
+  const renameAttempts = []
+  const withRename = async (impl, run) => {
+    fs.renameSync = (from, to) => { renameAttempts.push(from); return impl(from, to) }
+    try { return await run() } finally { fs.renameSync = realRenameSync }
+  }
+  const occupied = path.join(tmp, 'occupied.json')
+  atomicWriteJson(occupied, { value: 'before' })
+  let transientLeft = 2
+  await withRename((from, to) => {
+    if (transientLeft-- > 0) throw errno('EPERM')
+    return realRenameSync(from, to)
+  }, () => atomicWriteJson(occupied, { value: 'after' }))
+  assert.deepEqual(JSON.parse(fs.readFileSync(occupied, 'utf8')), { value: 'after' })
+  assert.equal(renameAttempts.length, 3)
+  console.log('PASS transient EPERM on rename is retried and the write lands')
+
+  for (const code of ['EACCES', 'EBUSY', 'ENOTEMPTY']) {
+    renameAttempts.length = 0
+    await withRename(() => { throw errno(code) }, () => assert.throws(() => atomicWriteJson(occupied, { value: 'never' }), new RegExp(code)))
+    assert.equal(renameAttempts.length, 1 + 5)
+    assert.deepEqual(JSON.parse(fs.readFileSync(occupied, 'utf8')), { value: 'after' })
+    assert.equal(fs.readdirSync(tmp).filter((name) => name.startsWith('occupied.json.') && name.endsWith('.tmp')).length, 0)
+  }
+  console.log('PASS persistent EACCES/EBUSY/ENOTEMPTY gives up after the backoff series; previous JSON intact, tmp removed')
+
+  for (const error of [new Error('injected no-code'), errno('EXDEV'), errno('ENOENT')]) {
+    renameAttempts.length = 0
+    await withRename(() => { throw error }, () => assert.throws(() => atomicWriteJson(occupied, { value: 'never' }), /injected/))
+    assert.equal(renameAttempts.length, 1)
+  }
+  assert.deepEqual(JSON.parse(fs.readFileSync(occupied, 'utf8')), { value: 'after' })
+  console.log('PASS non-transient rename errors are not retried')
+
   const crashLock = path.join(tmp, 'crash.lock')
   const killed = child(crashLock, 'holder', path.join(tmp, 'never-release'))
   await killed.wait('entered')

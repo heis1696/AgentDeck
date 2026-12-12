@@ -107,6 +107,16 @@
   --violet-ink: #170f2b;
   --type-meeting: #38bdf8;
 
+  /* Issue 人工工作流状态色（看板三处联动：列头状态点 / 卡片左状态条+状态徽章 / 子单行状态点）。
+     全部为既有主题令牌的语义别名，light/dark 两套值随引用令牌自动切换，无需在此重复两份。 */
+  --issue-status-backlog: var(--violet);
+  --issue-status-todo: var(--status-queued);
+  --issue-status-in-progress: var(--status-running);
+  --issue-status-in-review: var(--type-meeting);
+  --issue-status-done: var(--status-done);
+  --issue-status-blocked: var(--status-failed);
+  --issue-status-cancelled: var(--status-cancelled);
+
   /* 玻璃斜面卡片、奖章焦点与阴影体系 */
   --card-bg: linear-gradient(180deg, rgba(22, 22, 27, 0.98) 0%, rgba(17, 17, 21, 0.98) 100%);
   --hero-card-bg: radial-gradient(ellipse 60% 100% at 8% 0%, rgba(116, 143, 252, 0.08), transparent 65%), linear-gradient(180deg, #16161b 0%, #111115 100%);

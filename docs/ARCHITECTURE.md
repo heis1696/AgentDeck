@@ -134,6 +134,10 @@ Issue（目标、状态、负责人、评论时间线）
 
 会话事件除日志/回合终态外还有 `onHeartbeat`（连接上有任何消息即回调，供空转看门狗续命——模型长思考、后台子代理不误判超时）与 `onSessionId`（provider session id 一经知晓立即持久化，首轮 429 也能续会话）。
 
+**思考档位换算**：`src/shared/thinking.ts` 维护一份协议表（各模型家族 / CLI 的档位词表）和一个只降不升的通用换算器，各适配器不再各写一张表。`ThinkingLevel` 共 6 档（关 / 低 / 中 / 高 / 超高 / 极致）。梯子来源优先级 = agent 显式设置的思考协议 > CLI / 注册表自己公布的档位（Codex `app-server` 的 `model/list`、ZCode 目录与注册表）> 按模型名推断；后端自带词表的协议（`transport`，如 `agy --effort`、Claude Code effort、dsh）对所声明的后端一律以它为准，不拿模型名去套别的传输协议。
+
+**后台任务回调**（目前仅 zcode）：模型以后台方式起了命令 / 子代理后，回合终态不代表任务完成。适配器用 `session.updated {taskId, status}` 维护后台任务台账，还有任务在跑就停在等待态（不发 `final` / `onTurnEnd`，定时心跳给空转看门狗续命，总上限 `AGENTDECK_BG_WAIT_CAP_MS` 默认 4 小时），等 CLI 自己发起的回调回合（`turn.started` 带 `backgroundSource`）跑完再收尾，委派扫描文本跨回合段累加。回调回合进行中收到用户消息必须先 `session/stop` 再发——此时直接 `session/send` 会被 CLI 收下后当 steer 丢弃（真机实测两次）。台账纯函数面在 `src/main/backends/zcode-background.ts`。
+
 新平台接入成本 ≈ 一个适配器文件 + 注册一行（见 `docs/API.md` §4）。
 
 ---

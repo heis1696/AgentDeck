@@ -26,21 +26,30 @@ import { EmptyState } from '../ui/EmptyState'
 import { BACKEND_IDS } from '../../../shared/types'
 import { isForgeAgent } from '../../../shared/forge'
 import { isSystemAgent, isTriageAgent } from '../../../shared/triage'
+import { THINKING_PROTOCOLS, parseThinkingLadder } from '../../../shared/thinking'
 
 /** v1 支持预设注入执行的后端面（Agent 表单的预设提示文案据此区分，非预设归属）：zcode（runtimeModel）/ claude（spawn env） */
 const CONNECTION_BACKENDS = ['zcode', 'claude']
 
 /** 思考强度档位（空 = 跟随平台默认；auto = 动态分诊师定档）；badge 用同一文案映射 */
-const THINKING_OPTIONS: Array<{ value: '' | 'auto' | 'off' | 'low' | 'medium' | 'high' | 'max'; label: string }> = [
+const THINKING_OPTIONS: Array<{ value: '' | 'auto' | 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'; label: string }> = [
   { value: '', label: '跟随默认' },
   { value: 'auto', label: '动态（分诊师）' },
   { value: 'off', label: '关' },
   { value: 'low', label: '低' },
   { value: 'medium', label: '中' },
   { value: 'high', label: '高' },
+  { value: 'xhigh', label: '超高' },
   { value: 'max', label: '极致' }
 ]
-const THINKING_LABELS: Record<string, string> = { auto: '动态', off: '关', low: '低', medium: '中', high: '高', max: '极致' }
+const THINKING_LABELS: Record<string, string> = { auto: '动态', off: '关', low: '低', medium: '中', high: '高', xhigh: '超高', max: '极致' }
+
+/** 思考协议下拉：空 = 自动（按后端与模型名判断）；协议表各项；custom = 自定义档位列表 */
+const PROTOCOL_OPTIONS: Array<{ value: '' | 'custom' | string; label: string }> = [
+  { value: '', label: '自动（按后端与模型判断）' },
+  ...THINKING_PROTOCOLS.map((p) => ({ value: p.id, label: `${p.label} · ${p.levels.join('/')}` })),
+  { value: 'custom', label: '自定义档位…' }
+]
 
 export type ListLoadState = 'loading' | 'ready' | 'error'
 
@@ -1068,10 +1077,39 @@ export function AgentsView() {
                     : editing.thinking === 'auto'
                       ? <span className="hint">动态档：发送前弹出两道 2s 悬浮确认条，由「分诊师」按任务难度自动定档；领队派单 thinking 属性可直接覆写</span>
                       : editing.backend === 'zcode'
-                        ? <span className="hint">非推理模型自动忽略，协议无中间档时自动就近上调</span>
+                        ? <span className="hint">按模型的思考协议梯子就近换算（只降不升），非推理模型自动忽略</span>
                         : editing.backend === 'agy'
                           ? <span className="hint">模型名自带档位后缀（如 -high）时以模型为准；留空或填基名时生效</span>
                           : null}
+            </label>
+            <label className="field">
+              <span>思考协议（该模型的思考档位词表；自动 = 按后端与模型名判断）</span>
+              <select
+                value={editing.thinkingProtocol?.startsWith('custom:') ? 'custom' : (editing.thinkingProtocol ?? '')}
+                disabled={editing.backend === 'opencode'}
+                onChange={(e) => {
+                  const v = e.target.value
+                  update(editing, { thinkingProtocol: v === '' ? undefined : v === 'custom' ? 'custom:' : v })
+                }}
+              >
+                {PROTOCOL_OPTIONS.map((o) => <option key={o.value} value={o.value} title={o.value && o.value !== 'custom' ? `档位：${THINKING_PROTOCOLS.find((p) => p.id === o.value)?.levels.join(' → ') ?? ''}` : undefined}>{o.label}</option>)}
+              </select>
+              {editing.thinkingProtocol?.startsWith('custom:') ? (() => {
+                const raw = editing.thinkingProtocol.slice('custom:'.length)
+                const parsed = parseThinkingLadder(raw)
+                return (
+                  <>
+                    <input
+                      value={raw}
+                      placeholder="如 low, medium, high / xhigh（逗号、斜杠、竖线分隔或 JSON 数组，从低到高）"
+                      onChange={(e) => update(editing, { thinkingProtocol: `custom:${e.target.value}` })}
+                    />
+                    <span className="hint">{raw.trim() ? (parsed ? `✓ 档位：${parsed.join(' → ')}` : '⚠ 无法解析档位列表（例：low, medium, high）') : '填写该模型支持的档位列表（从低到高）'}</span>
+                  </>
+                )
+              })() : editing.thinkingProtocol && editing.thinkingProtocol !== 'auto'
+                ? <span className="hint">{THINKING_PROTOCOLS.find((p) => p.id === editing.thinkingProtocol)?.note ?? `协议 ${editing.thinkingProtocol}：档位 ${PROTOCOL_OPTIONS.find((o) => o.value === editing.thinkingProtocol)?.label ?? ''}`}</span>
+                : <span className="hint">自动：优先用 CLI/模型目录公布的档位，其次按模型名匹配协议表（GLM/GPT/Claude/Gemini/DeepSeek/Kimi…）</span>}
             </label>
             <label className="field">
               <span>定位（头衔：领队 / 工程师 / 审查员…）</span>

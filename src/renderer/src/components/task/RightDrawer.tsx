@@ -38,7 +38,7 @@ const FLOW_STATIONS: ReadonlyArray<IssueStatus> = ['backlog', 'todo', 'in_progre
 const PRIORITY_OPTIONS: Array<{ value: IssuePriority; label: string }> = [
   { value: 'none', label: '无优先级' }, { value: 'urgent', label: '紧急' }, { value: 'high', label: '高' }, { value: 'medium', label: '中' }, { value: 'low', label: '低' }
 ]
-const THINKING_LEVEL_LABELS: Record<ThinkingLevel, string> = { off: '关', low: '低', medium: '中', high: '高', max: '极致' }
+const THINKING_LEVEL_LABELS: Record<ThinkingLevel, string> = { off: '关', low: '低', medium: '中', high: '高', xhigh: '超高', max: '极致' }
 const THINKING_SOURCE_LABELS: Record<ThinkingSource, string> = { agent: 'Agent 固定', triage: '分诊师', user: '用户指定', leader: '领队指派', escalation: '自动升档', fallback: '降级兜底', system: '系统辅助' }
 
 export interface RightDrawerProps {

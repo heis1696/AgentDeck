@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { app } from 'electron'
 import { AGENT_THINKING_VALUES, BACKEND_IDS, type AgentThinking, type BackendId } from '../shared/types'
+import { isThinkingProtocolId } from '../shared/thinking'
 import { FORGE_AGENT_ID } from '../shared/forge'
 import { sharedPathKey } from '../shared/path-key'
 import { hasGlobalReplacement } from '../shared/team-evolution'
@@ -25,8 +26,10 @@ export interface Agent {
   model?: string
   /** API 预设 id（连接覆盖：baseURL/apiKey 按会话内存注入；可空 = 平台默认连接） */
   presetId?: string
-  /** 思考强度档位（固定 5 档或 'auto' 动态分诊；可空 = 平台默认）；opencode 不支持，走其配置文件 variants */
+  /** 思考强度档位（5+1 档或 'auto' 动态分诊；可空 = 平台默认）；opencode 不支持，走其配置文件 variants */
   thinking?: AgentThinking
+  /** 思考协议（档位词表）：'auto'/可空 = 按后端与模型名自动判断；协议表 id 或 'custom:low,high' 自定义（见 shared/thinking.ts） */
+  thinkingProtocol?: string
   /** 只读协作标记：true 时被派单直接共享领队工作区、不建隔离 worktree（审码/咨询类零建树开销） */
   sharedWorkspace?: boolean
   note?: string
@@ -46,6 +49,16 @@ export interface Agent {
 
 const BACKEND_SET = new Set<string>(BACKEND_IDS)
 const THINKING_SET = new Set<string>(AGENT_THINKING_VALUES)
+
+/** agent 思考协议设置合法性：'auto'、协议表 id、'custom:…' 自定义（内容宽松收，UI 侧用 parseThinkingLadder 校验） */
+function isThinkingProtocolValue(v: unknown): v is string {
+  if (typeof v !== 'string') return false
+  const trimmed = v.trim()
+  if (!trimmed) return false
+  if (trimmed === 'auto') return true
+  if (trimmed.startsWith('custom:')) return trimmed.length > 'custom:'.length
+  return isThinkingProtocolId(trimmed)
+}
 
 /** Normalize persisted/user supplied agents before they cross the IPC boundary. */
 export function normalizeAgent(value: unknown, fallback?: Agent): Agent | null {
@@ -80,6 +93,7 @@ export function normalizeAgent(value: unknown, fallback?: Agent): Agent | null {
     ...(typeof raw.model === 'string' && raw.model.trim() ? { model: raw.model.trim() } : {}),
     ...(typeof raw.presetId === 'string' && raw.presetId.trim() ? { presetId: raw.presetId.trim() } : {}),
     ...(typeof raw.thinking === 'string' && THINKING_SET.has(raw.thinking) ? { thinking: raw.thinking as AgentThinking } : {}),
+    ...(isThinkingProtocolValue(raw.thinkingProtocol) ? { thinkingProtocol: raw.thinkingProtocol.trim() } : {}),
     ...(typeof raw.sharedWorkspace === 'boolean' ? { sharedWorkspace: raw.sharedWorkspace } : {}),
     ...(typeof raw.note === 'string' && raw.note.trim() ? { note: raw.note.trim() } : {}),
     color: typeof raw.color === 'string' && raw.color.trim() ? raw.color.trim() : (fallback?.color ?? '#64748b'),

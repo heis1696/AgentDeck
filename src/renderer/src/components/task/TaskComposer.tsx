@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { GitFork, Send } from 'lucide-react'
 import type { Task } from '../../../../shared/types'
 import type { AgentInfo } from '../../../../shared/contracts'
@@ -11,6 +11,7 @@ import { textareaWheelDelta } from '../../ui/textareaScroll'
 import { useInteractionLayer } from '../../hooks/useInteractionLayer'
 import { useFileReferenceMenu } from '../../hooks/useFileReferenceMenu'
 import { usePromptHistory } from '../../hooks/usePromptHistory'
+import { useTextareaAutosize } from '../../hooks/useTextareaAutosize'
 import { taskDraftSlot, useTaskDraftField } from '../../hooks/taskDrafts'
 import { FILE_MENU_LISTBOX_ID, WorkspaceFileMenu, fileMenuOptionId } from '../WorkspaceFileMenu'
 import {
@@ -81,14 +82,7 @@ export const TaskComposer = memo(function TaskComposer({
     layerRef: followupRef
   })
 
-  useLayoutEffect(() => {
-    const el = composerRef.current
-    if (!el) return
-    const scrollTop = el.scrollTop
-    el.style.height = 'auto'
-    el.style.height = `${Math.min(el.scrollHeight, 240)}px`
-    el.scrollTop = scrollTop
-  }, [prompt, rootId])
+  useTextareaAutosize(composerRef, prompt, { maxHeight: 240 })
 
   useEffect(() => {
     const el = composerRef.current

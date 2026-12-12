@@ -328,12 +328,28 @@ try {
   ])
   ok(!hangRes.timeout && hangRes.ok === false, 'onLaunch.stop 能在回合完成前干净终止挂死子进程')
 
-  // 缺 CLI 时优雅降级
-  process.env.PATH = ''
-  process.env.AGENTDECK_AGY_DISABLE_FALLBACK = '1'
-  const missingProbe = await backend.probe()
-  const missingModels = await listAgyModels()
-  ok(!missingProbe.ok && missingModels.models.length === 0, '未安装 agy 时 probe 返回 offline 且模型目录为空')
+  // 缺 CLI 时优雅降级。findOnPath 自带兜底目录（%APPDATA%\npm、~/.local/bin、%LOCALAPPDATA%\agy\bin），
+  // 既不看 PATH 也不受 AGENTDECK_AGY_DISABLE_FALLBACK 约束：按默认位置装了 agy 的开发机上，光清空 PATH
+  // 模拟不出「未安装」，家目录类环境变量要一并指到空目录
+  const emptyHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-agy-smoke-empty-'))
+  const savedEnv = {}
+  for (const key of ['LOCALAPPDATA', 'APPDATA', 'USERPROFILE', 'HOME']) {
+    savedEnv[key] = process.env[key]
+    process.env[key] = emptyHome
+  }
+  try {
+    process.env.PATH = ''
+    process.env.AGENTDECK_AGY_DISABLE_FALLBACK = '1'
+    const missingProbe = await backend.probe()
+    const missingModels = await listAgyModels()
+    ok(!missingProbe.ok && missingModels.models.length === 0, '未安装 agy 时 probe 返回 offline 且模型目录为空')
+  } finally {
+    for (const key of Object.keys(savedEnv)) {
+      if (savedEnv[key] === undefined) delete process.env[key]
+      else process.env[key] = savedEnv[key]
+    }
+    fs.rmSync(emptyHome, { recursive: true, force: true })
+  }
 } finally {
   process.env.PATH = origPath
   if (origFallback === undefined) delete process.env.AGENTDECK_AGY_DISABLE_FALLBACK

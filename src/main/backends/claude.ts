@@ -11,12 +11,31 @@ import { randomBytes } from 'node:crypto'
 import type { AgentBackend, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnStamp } from './types'
 import { bindTurn } from './types'
 import type { TaskEvent, ThinkingLevel, ToolEditMeta } from '../../shared/types'
+import { ladderFor, resolveThinkingLevel } from '../../shared/thinking'
 import { isJsonObject, jsonNumber, jsonObject, jsonString, runCliJsonl, toolEvent, type CliJsonlRunner } from './cli-common'
 import { parseEditMeta, stringifyToolArgs } from './edit-meta'
 import { resolveCli, probeCli } from './cli-locator'
 
-/** 思考档位 → Claude Code 的思考预算 env（off 显式 0 关闭思考；max=31999 是协议上限） */
-const MAX_THINKING_TOKENS: Record<ThinkingLevel, number> = { off: 0, low: 4000, medium: 10000, high: 20000, max: 31999 }
+/** 思考档位 → Claude Code 的思考预算 env（off 显式 0 关闭思考；max=31999 是协议上限；xhigh 介于 high 与 max 之间） */
+const MAX_THINKING_TOKENS: Record<ThinkingLevel, number> = { off: 0, low: 4000, medium: 10000, high: 20000, xhigh: 26000, max: 31999 }
+
+/** CLAUDE_CODE_EFFORT_LEVEL 只认这五档（off 走预算 env 关闭，不发 effort） */
+const CLAUDE_EFFORT_VALUES: readonly string[] = ['low', 'medium', 'high', 'xhigh', 'max']
+
+/**
+ * 思考档位 → claude 的两个 env：新模型走 CLAUDE_CODE_EFFORT_LEVEL（2.1.286 实测，
+ * 档位 low/medium/high/xhigh/max；环境变量优先级最高，模型不支持时 CLI 自动不发），
+ * 老模型（非自适应思考）走 MAX_THINKING_TOKENS 固定预算。off 只发预算 =0（现状）。
+ * 档位经通用换算器（agent 显式协议/自定义梯子优先，默认 claude-effort）。
+ */
+export function claudeThinkingEnv(thinking: ThinkingLevel, thinkingProtocol?: string, model?: string): Record<string, string> {
+  const { ladder } = ladderFor({ backend: 'claude', model, thinkingProtocol }, null)
+  const resolved = resolveThinkingLevel(ladder, thinking, { canDisable: true })
+  if (resolved.value === 'off') return { MAX_THINKING_TOKENS: '0' }
+  const budget: number = MAX_THINKING_TOKENS[resolved.value as ThinkingLevel] ?? MAX_THINKING_TOKENS[thinking]
+  const effort: Record<string, string> = CLAUDE_EFFORT_VALUES.includes(resolved.value) ? { CLAUDE_CODE_EFFORT_LEVEL: resolved.value } : {}
+  return { ...effort, MAX_THINKING_TOKENS: String(budget) }
+}
 
 export function createClaudeBackend(): AgentBackend {
   /** 跑一次（新会话或 resume）；resolve 于回合终态（result 事件或进程退出） */
@@ -33,7 +52,8 @@ export function createClaudeBackend(): AgentBackend {
     systemPrompt?: string,
     mcpEndpoint?: BackendMcpEndpoint,
     forkSession?: boolean,
-    idleTimeoutMs?: number
+    idleTimeoutMs?: number,
+    thinkingProtocol?: string
   ): Promise<{ sessionId: string; response: string; ok: boolean; error?: string }> => {
     const emit = (e: Omit<TaskEvent, 'seq' | 'ts'>) => events.onEvent({ ...e, ts: Date.now() })
     /** tool_result 里没有入参：started 时按 tool_use id 存好编辑元数据，result 时补挂上 */
@@ -116,12 +136,12 @@ export function createClaudeBackend(): AgentBackend {
       cwd: workdir,
       stdin: prompt,
       // API 预设连接覆盖：与 cc-switch 同机制（env 快照），但不写全局 settings.json；
-      // 思考强度走同一 env 对象注入，互不覆盖
+      // 思考强度走同一 env 对象注入（effort 档 + 兼容老模型的预算），互不覆盖
       ...(connection || thinking
         ? {
             env: {
               ...(connection ? { ANTHROPIC_BASE_URL: connection.baseURL, ANTHROPIC_AUTH_TOKEN: connection.apiKey } : {}),
-              ...(thinking ? { MAX_THINKING_TOKENS: String(MAX_THINKING_TOKENS[thinking]) } : {})
+              ...(thinking ? claudeThinkingEnv(thinking, thinkingProtocol, model) : {})
             }
           }
         : {}),
@@ -219,13 +239,13 @@ export function createClaudeBackend(): AgentBackend {
       const p = await probeCli('claude')
       return p.ok ? { ok: true, detail: `claude ${p.version}` } : { ok: false, detail: p.error ?? '未安装' }
     },
-    async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, connection, thinking, systemPrompt, mcpEndpoint, turn, idleTimeoutMs }) {
+    async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, connection, thinking, thinkingProtocol, systemPrompt, mcpEndpoint, turn, idleTimeoutMs }) {
       const dir = workdir || process.cwd()
       let own: Pick<CliJsonlRunner, 'kill'> | null = null
       // 每个回合都是独立进程：把它自己的回合身份绑到该进程的所有回调上，
       // 被杀掉的旧进程再吐终态也只会带着旧身份，被运行器丢弃。
       const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, turnThinking?: ThinkingLevel, forkSession = false, turnIdleTimeoutMs = idleTimeoutMs) =>
-        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, connection, turnThinking ?? thinking, (r) => { own = r }, systemPrompt, mcpEndpoint, forkSession, turnIdleTimeoutMs)
+        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, connection, turnThinking ?? thinking, (r) => { own = r }, systemPrompt, mcpEndpoint, forkSession, turnIdleTimeoutMs, thinkingProtocol)
       const isForkStart = !resumeSessionId && !!forkFromSessionId
       const first = runTurn(prompt, isForkStart ? forkFromSessionId : resumeSessionId, turn, undefined, isForkStart)
       const sidPromise = first.then((r) => r.sessionId).catch(() => '')

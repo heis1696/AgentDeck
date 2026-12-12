@@ -14,12 +14,12 @@ export function backendSupportsNativeFork(backend: string | undefined): boolean 
 export type TaskForkMode = 'native' | 'snapshot'
 
 /** Agent 执行期思考强度档位（真实下发给后端；zcode/claude/codex/dsh/agy 支持；opencode 走其配置 variants） */
-export type ThinkingLevel = 'off' | 'low' | 'medium' | 'high' | 'max'
-export const THINKING_LEVELS: readonly ThinkingLevel[] = ['off', 'low', 'medium', 'high', 'max']
+export type ThinkingLevel = 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+export const THINKING_LEVELS: readonly ThinkingLevel[] = ['off', 'low', 'medium', 'high', 'xhigh', 'max']
 
 /** Agent 配置面思考强度：固定 5 档 | 动态分诊（auto）；undefined = 跟随平台默认 */
 export type AgentThinking = ThinkingLevel | 'auto'
-export const AGENT_THINKING_VALUES: readonly AgentThinking[] = ['off', 'low', 'medium', 'high', 'max', 'auto']
+export const AGENT_THINKING_VALUES: readonly AgentThinking[] = ['off', 'low', 'medium', 'high', 'xhigh', 'max', 'auto']
 
 /** 本次任务/回合生效档位的决策来源（审计、迟滞防抖与 UI 展示用） */
 export type ThinkingSource = 'user' | 'leader' | 'triage' | 'escalation' | 'system' | 'agent' | 'fallback'

@@ -79,11 +79,12 @@ preload 以 `contextBridge` 暴露，全部经 `ipcRenderer.invoke/on` 与主进
 | `presets.newId` | `() => Promise<string>` | 生成预设 id |
 | `presets.models` | `(presetId) => Promise<AgentModelCatalog>` | 经预设连通探测拉模型目录 |
 
-`AgentInfo`：`{ id, name, backend, model?, presetId?, thinking?, note?, color, role?, systemPrompt?, subordinates?: string[] }`
+`AgentInfo`：`{ id, name, backend, model?, presetId?, thinking?, thinkingProtocol?, note?, color, role?, systemPrompt?, subordinates?: string[] }`
 
 - `backend ∈ { zcode, claude, codex, opencode, dsh, agy }`
 - `subordinates` 非空 → 领队（获得委派能力）；`model` 钉死模型覆盖；`presetId` 绑定 API 预设连接
-- `thinking` 思考强度档位（`auto | off | low | medium | high | max`，空 = 平台默认）；`auto` 由系统内置分诊师（`ag_triage`）按任务难度动态定档（`opencode` 暂不支持，走其配置文件 variants）
+- `thinking` 思考强度档位（`auto | off | low | medium | high | xhigh | max`，空 = 平台默认）；`auto` 由系统内置分诊师（`ag_triage`）按任务难度动态定档（`opencode` 暂不支持，走其配置文件 variants）
+- `thinkingProtocol` 思考协议（该模型/CLI 的思考档位词表，见 `src/shared/thinking.ts` 协议表）：空/`'auto'` = 按后端与模型名自动判断（CLI/注册表公布的档位 > 协议表模型名推断）；协议表 id（`glm-5.4` / `glm-5.2` / `glm-legacy` / `openai-gpt6` / `openai-gpt5` / `claude-effort` / `gemini` / `agy-effort` / `deepseek` / `kimi` / `openai-compatible`）；或 `'custom:low,high'` 自定义档位列表（逗号/斜杠/竖线分隔或 JSON 数组，从低到高）。档位下发前经通用换算器就近换算（只降不升；请求关而协议无关闭档时落到最低思考档）
 - `bridge.triage`：动态思考强度评估域，含 `triage.assess(input: TriageAssessInput) => Promise<TriageAssessResult>` 与 `triage.cancel(requestId: string) => Promise<{ ok: boolean }>`（前端两道 2s 悬浮确认条在阶段 1 到期或点击「立即评估」后显式调用，阶段 1 严禁偷跑）
 - `TaskCreateInput` / `IssueCreateInput` / `tasks.followUp(id, content, opts)` 支持透传 `thinking?: ThinkingLevel`、`thinkingSource?: ThinkingSource`、`thinkingReason?: string`、`skipTriage?: boolean`；`Task` 同步持久化这四个字段用于时间线留痕、徽章提示与重试/停滞升档安全网
 
@@ -705,6 +706,12 @@ usage、`session.error`、compaction/fork 状态是 durable 事件。若 server 
 
 自动页面回归：`smoke:meeting-ui-data`、`smoke:meeting-navigation`、`smoke:worker-meeting-execution`、`smoke:ui-meeting-detail` 已纳入 `smoke:ui`，随 `smoke:all` 执行。`smoke:ui-meeting-browser` 使用真实 renderer/CSS、人工 API 夹具与独立临时 Edge profile 做明暗和窄窗验证，不连接 Electron 或生产数据，不调用真实模型；该平台相关专项不纳入无浏览器环境的自动全量串。
 
+
+## 订阅配额危险线
+
+- `subscriptions:threshold-get` 返回当前危险线；`subscriptions:threshold-set(number)` 保存 50–100 的整数，默认 80。
+- `subscriptions:updated` 广播 `{ accounts, threshold, alerts }`；账号视图和告警不包含凭证。每次成功刷新只推送新越线窗口，已提醒窗口和危险线持久化。配置账号后主进程每 30 分钟刷新。
+- `subscriptions:add-manual` 支持 `provider: 'glm'`、`region: 'cn' | 'intl'`，区域默认为 `cn`；`subscriptions:oauth-start` 支持 `antigravity`。
 
 ## 9. 会议历史水位与迁移失败语义（阶段 4）
 

@@ -13,7 +13,7 @@ const LEVELS: ReadonlyArray<{ value: ThinkingLevel; short: string; label: string
   { value: 'max', short: '极', label: '极致思考' }
 ]
 
-const LEVEL_NAMES: Record<ThinkingLevel, string> = { off: '关', low: '低', medium: '中', high: '高', max: '极致' }
+const LEVEL_NAMES: Record<ThinkingLevel, string> = { off: '关', low: '低', medium: '中', high: '高', xhigh: '超高', max: '极致' }
 
 /**
  * 动态思考强度两道 2s 右上角悬浮确认条（非模态，挂载在 App 根部与 ToastHost 同级）：

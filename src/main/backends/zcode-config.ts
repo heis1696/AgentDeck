@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { ThinkingLevel } from '../../shared/types'
+import { explicitThinkingLadder, inferThinkingProtocol, normalizeAtom, rankOf, resolveThinkingLevel } from '../../shared/thinking'
 import { isJsonObject } from './cli-common'
 
 export function zcodeDefaultPaths(): string[] {
@@ -65,8 +66,10 @@ export function ensureZcodeCliConfig(): { ok: boolean; detail: string } {
   }
 }
 
-/** 协议 model 字段：注册表引用（providerId/modelId 大小写敏感；reasoning 模型必须带 level） */
-export type ZcodeModelSelection = { providerId: string; modelId: string; options?: { reasoningLevel: string } }
+/** 协议 model 字段：注册表引用（providerId/modelId 大小写敏感；reasoning 模型必须带 level）。
+ *  ladder 非协议字段：本模块附带的该模型档位表（目录声明/agent 协议/模型名推断），
+ *  供 modelLevelFallbacks/modelLevelAdjustment 回退换算用，发 setModel 时不会带出去。 */
+export type ZcodeModelSelection = { providerId: string; modelId: string; options?: { reasoningLevel: string }; ladder?: string[] }
 
 /**
  * 解析模型引用为协议 model 字段（{providerId, modelId, options?} 引用）。
@@ -84,7 +87,8 @@ export function buildModelSelectionFromCliConfig(
   modelRef?: string,
   connection?: { name: string; baseURL: string; apiKey: string; protocol?: 'anthropic' | 'openai' },
   thinking?: ThinkingLevel,
-  bundle?: string | null
+  bundle?: string | null,
+  thinkingProtocol?: string
 ): ZcodeModelSelection | null {
   const ref = modelRef?.trim()
   if (connection && ref) {
@@ -96,11 +100,11 @@ export function buildModelSelectionFromCliConfig(
     const modelId = entry?.modelId ?? requested
     // 注册表里该模型的 optionSpecs 由本函数显式声明（档位见 presetReasoningSpec），
     // 引用必须带同款 level，否则选择校验报 "Reasoning level is required"
-    const reasoning = presetReasoningSpec(connection, thinking)
+    const reasoning = presetReasoningSpec(connection, thinking, explicitThinkingLadder(thinkingProtocol))
     if (!upsertPresetProvider(connection, modelId, reasoning)) {
       throw new Error(`预设连接「${connection.name}」注册失败：无法写入 ~/.zcode/v2/provider_config.json（ZCode 桌面端可能正占用该文件，稍后重试）`)
     }
-    return { providerId: presetProviderId(connection), modelId, options: { reasoningLevel: reasoning.level } }
+    return { providerId: presetProviderId(connection), modelId, options: { reasoningLevel: reasoning.level }, ladder: resolveZcodeLadder(entry, modelId, thinkingProtocol) }
   }
   const catalog = readV2ModelCatalog(bundle)
   if (!catalog) return null
@@ -111,44 +115,33 @@ export function buildModelSelectionFromCliConfig(
     if (!catalog.providerIds.includes(prefix)) return null
     const bare = ref.slice(slash + 1)
     const entry = bare ? (catalog.models.find((m) => m.modelId === bare) ?? catalog.models.find((m) => m.modelId.toLowerCase() === bare.toLowerCase())) : undefined
-    return entry ? withReasoning(prefix, entry, thinking) : { providerId: prefix, modelId: bare }
+    // 目录外模型同样按模型名推断梯子换算（目录停更后的新模型注册表里真实存在）
+    return withReasoning(prefix, entry ?? { modelId: bare }, thinking, thinkingProtocol)
   }
   const providerId = catalog.providerIds[0]
   if (!providerId) return null
   if (ref) {
     const entry = catalog.models.find((m) => m.modelId === ref) ?? catalog.models.find((m) => m.modelId.toLowerCase() === ref.toLowerCase())
-    return entry ? withReasoning(providerId, entry, thinking) : { providerId, modelId: ref }
+    return withReasoning(providerId, entry ?? { modelId: ref }, thinking, thinkingProtocol)
   }
   const first = catalog.models[0]
-  return first ? withReasoning(providerId, first, thinking) : null
+  return first ? withReasoning(providerId, first, thinking, thinkingProtocol) : null
 }
-
-/** 档位 → 目录 variants 的就近选档链：精确命中优先，缺档按链取第一个存在者，全不在回落 defaultVariant */
-const THINKING_VARIANT_CHAINS: Record<ThinkingLevel, string[]> = {
-  off: ['disabled'],
-  low: ['low', 'enabled'],
-  medium: ['medium', 'high'],
-  high: ['high', 'enabled'],
-  max: ['max', 'high', 'enabled']
-}
-
-function pickThinkingVariant(thinking: ThinkingLevel, reasoning: { defaultVariant?: string; variants?: string[] }): string {
-  const chain = THINKING_VARIANT_CHAINS[thinking]
-  const hit = chain.find((variant) => reasoning.variants?.includes(variant))
-  return hit ?? reasoning.defaultVariant ?? reasoning.variants?.[0] ?? 'high'
-}
-
-/** 档位强度降序。注册表的默认档是词表末位即最强档（zcode listRegistryBackedModels 同口径），未设 thinking 时按此序取注册表接受的第一个 */
-const LEVELS_BY_STRENGTH_DESC = ['max', 'high', 'medium', 'enabled', 'low', 'disabled']
 
 /**
- * setModel 的档位尝试序列（undefined = 不带档位）：本地目录给的首选 → thinking 就近档 → 强度降序 → 不带档位。
- * 本地目录（桌面端 v2/config.json）不是权威——桌面端停更后新模型没有条目、档位词表也可能变——
- * 注册表才是；协议没有列模型的 RPC，只能首选被注册表以档位理由拒绝时按序降级重试。
+ * 该模型的思考档位表（换算器的梯子来源，优先级：agent 显式协议 > 目录/注册表声明的档位
+ * > 模型名推断）。目录条目的 reasoning.variants 是桌面端登记的真实档位；目录没有的
+ * （停更后新模型）走 shared/thinking 协议表按模型名推断（zcode 家族 GLM-5.4 系
+ * [low,high,max] 等）。
  */
-export function modelLevelFallbacks(selection: ZcodeModelSelection, thinking?: ThinkingLevel): (string | undefined)[] {
-  const candidates: (string | undefined)[] = [selection.options?.reasoningLevel, ...(thinking ? THINKING_VARIANT_CHAINS[thinking] : []), ...LEVELS_BY_STRENGTH_DESC, undefined]
-  return candidates.filter((level, index) => candidates.indexOf(level) === index)
+export function resolveZcodeLadder(entry: { modelId: string; reasoning?: { enabled?: boolean; defaultVariant?: string; variants?: string[] } } | undefined, modelId: string, thinkingProtocol?: string): string[] {
+  // agent 点了名的协议优先（用户显式设置压过目录推断，与 shared/thinking 的 ladderFor 同序）
+  const explicit = explicitThinkingLadder(thinkingProtocol)
+  if (explicit?.length) return explicit
+  const variants = entry?.reasoning?.enabled ? entry.reasoning.variants?.filter((v) => typeof v === 'string' && v.trim()) : undefined
+  if (variants?.length) return [...variants]
+  const protocol = inferThinkingProtocol(entry?.modelId ?? modelId, 'zcode')
+  return [...protocol.levels]
 }
 
 /** setModel 被注册表以档位理由拒绝（缺档位 / 档位不支持）；ModelNotFound 等其余错误不在其列 */
@@ -156,12 +149,36 @@ export function isReasoningLevelRejection(message: string): boolean {
   return /^Reasoning level is required for /.test(message) || /^Reasoning effort ".*" is not supported by /.test(message)
 }
 
-/** 实际生效档位与请求不一致时的状态说明；与请求一致（首选被接受，或命中 thinking 就近档）返回 null */
+/** 档位回退的规范兜尾（仅当注册表以档位理由拒绝首选/梯内档时才逐个尝试；'enabled' 是旧目录遗留原子，保留兜 GLM-5.1 一代） */
+const CANONICAL_LEVEL_TAIL = ['max', 'xhigh', 'high', 'medium', 'enabled', 'low', 'minimal', 'disabled']
+
+/**
+ * setModel 的档位尝试序列（undefined = 不带档位）：首选 → 梯子里比首选低的思考档由高到低
+ * → 规范兜尾（本地目录词表过期时的逃生舱，如目录说 enabled、注册表实际只认 disabled/high）
+ * → 不带档位（去重保序）。关闭类原子不进「更低档」段——低档被拒不该落到关闭，只能经兜尾
+ * 的 disabled（注册表明示接受才命中）。本地目录（桌面端 v2/config.json）不是权威——桌面端
+ * 停更后新模型没有条目、档位词表也可能变——注册表才是；协议没有列模型的 RPC，只能首选被
+ * 注册表以档位理由拒绝时按序降级重试。
+ */
+export function modelLevelFallbacks(selection: ZcodeModelSelection, thinking?: ThinkingLevel): (string | undefined)[] {
+  const ladder = selection.ladder?.length ? selection.ladder : resolveZcodeLadder(undefined, selection.modelId)
+  const primary = selection.options?.reasoningLevel
+  const below = primary === undefined
+    ? [...ladder].sort((a, b) => rankOf(b, ladder) - rankOf(a, ladder))
+    : [...ladder].filter((level) => normalizeAtom(level) !== 'off' && rankOf(level, ladder) < rankOf(primary, ladder)).sort((a, b) => rankOf(b, ladder) - rankOf(a, ladder))
+  const candidates: (string | undefined)[] = [primary, ...below, ...CANONICAL_LEVEL_TAIL, undefined]
+  return candidates.filter((level, index) => candidates.indexOf(level) === index)
+}
+
+/** 实际生效档位与请求不一致时的状态说明；与请求一致（首选被接受，或命中换算器就近档）返回 null */
 export function modelLevelAdjustment(selection: ZcodeModelSelection, thinking: ThinkingLevel | undefined, accepted: string | undefined): string | null {
   const primary = selection.options?.reasoningLevel
   if (accepted === primary) return null
   if (accepted === undefined) return primary ? `思考档位已忽略: ${primary}（注册表不支持任何档位）` : null
-  if (thinking && THINKING_VARIANT_CHAINS[thinking].includes(accepted)) return null
+  if (thinking) {
+    const ladder = selection.ladder?.length ? selection.ladder : resolveZcodeLadder(undefined, selection.modelId)
+    if (resolveThinkingLevel(ladder, thinking, { canDisable: false }).value === accepted) return null
+  }
   return `思考档位就近调整: ${primary ?? thinking ?? '默认'} → ${accepted}`
 }
 
@@ -172,17 +189,33 @@ function presetReasoningValues(connection: { baseURL: string; protocol?: 'anthro
     : ['disabled', 'low', 'medium', 'high', 'max']
 }
 
+/** 预设端点声明档位表里强度 ≤ 档位的最高一档（把换算值钳回端点真实接受的词表） */
+function clampPresetLevel(value: string, all: string[]): string {
+  if (all.includes(value)) return value
+  const target = rankOf(value, all)
+  const pool = all.filter((level) => normalizeAtom(level) !== 'off')
+  const below = pool.filter((level) => rankOf(level, all) <= target).sort((a, b) => rankOf(b, all) - rankOf(a, all))
+  return below[0] ?? [...pool].sort((a, b) => rankOf(a, all) - rankOf(b, all))[0] ?? all[0]
+}
+
 /**
- * 预设线的 reasoningLevel 声明与引用档位。未设保持 'high'（历史行为，回归兼容）；
- * off 用 'disabled' 且不发任何 thinking 参数；low/medium/high/max 声明可热切全档、
- * 不写 map——与 builtin 目录一致，交给 zcode 内置默认映射翻译成 thinking /
- * reasoning_effort 参数（anthropic 协议无 medium 档，上调 'high'）。
+ * 预设线的 reasoningLevel 声明与引用档位。未设保持 'high'（历史行为，回归兼容；
+ * agent 协议不改变未设档的静默认）；off 用 'disabled' 且不发任何 thinking 参数；
+ * low/medium/high/max/xhigh 声明可热切全档、不写 map——与 builtin 目录一致，交给
+ * zcode 内置默认映射翻译成 thinking / reasoning_effort 参数（anthropic 协议无 medium
+ * 档，上调 'high'）。agent 显式设了思考协议/自定义梯子时：引用档位 = 请求档按它的
+ * 梯子换算后钳回端点声明词表（换算只降不升）。
  */
-function presetReasoningSpec(connection: { baseURL: string; protocol?: 'anthropic' | 'openai' }, thinking?: ThinkingLevel): { level: string; silent: boolean; values: string[] } {
+function presetReasoningSpec(connection: { baseURL: string; protocol?: 'anthropic' | 'openai' }, thinking?: ThinkingLevel, ladder?: string[] | null): { level: string; silent: boolean; values: string[] } {
   const all = presetReasoningValues(connection)
   if (!thinking) return { level: 'high', silent: true, values: ['high'] }
   if (thinking === 'off') return { level: 'disabled', silent: true, values: all }
+  if (ladder?.length) {
+    const resolved = resolveThinkingLevel(ladder, thinking, { canDisable: false }).value
+    return { level: clampPresetLevel(resolved, all), silent: false, values: all }
+  }
   if (thinking === 'medium' && resolvePresetProtocol(connection) === 'anthropic-messages') return { level: 'high', silent: false, values: all }
+  if (!all.includes(thinking)) return { level: clampPresetLevel(thinking, all), silent: false, values: all }
   return { level: thinking, silent: false, values: all }
 }
 
@@ -273,13 +306,18 @@ function upsertPresetProvider(
   } catch { return false }
 }
 
-function withReasoning(providerId: string, entry: { modelId: string; reasoning?: { enabled?: boolean; defaultVariant?: string; variants?: string[] } }, thinking?: ThinkingLevel): { providerId: string; modelId: string; options?: { reasoningLevel: string } } {
+function withReasoning(providerId: string, entry: { modelId: string; reasoning?: { enabled?: boolean; defaultVariant?: string; variants?: string[] } }, thinking?: ThinkingLevel, thinkingProtocol?: string): ZcodeModelSelection {
   const reasoning = entry.reasoning
-  // 非 reasoning 模型忽略思考档位；reasoning 模型按档位就近选 variant（未设保持 defaultVariant）
-  const options = !reasoning?.enabled
-    ? undefined
-    : { reasoningLevel: thinking ? pickThinkingVariant(thinking, reasoning) : (reasoning.defaultVariant ?? reasoning.variants?.[0] ?? 'high') }
-  return { providerId, modelId: entry.modelId, ...(options ? { options } : {}) }
+  // 目录显式声明非 reasoning 模型忽略思考档位；未设 thinking 保持目录 defaultVariant（现状回归）
+  if (reasoning && !reasoning.enabled) return { providerId, modelId: entry.modelId }
+  if (!thinking) {
+    const level = reasoning?.enabled ? (reasoning.defaultVariant ?? reasoning.variants?.[0] ?? 'high') : undefined
+    return { providerId, modelId: entry.modelId, ...(level ? { options: { reasoningLevel: level } } : {}), ladder: resolveZcodeLadder(entry, entry.modelId, thinkingProtocol) }
+  }
+  // 档位经通用换算器：目录声明 variants / agent 显式协议 / 模型名推断（停更后新模型如 GLM-5.4 由此获得正确档位）
+  const ladder = resolveZcodeLadder(entry, entry.modelId, thinkingProtocol)
+  const level = resolveThinkingLevel(ladder, thinking, { canDisable: false }).value
+  return { providerId, modelId: entry.modelId, options: { reasoningLevel: level }, ladder }
 }
 
 /** 模型目录条目：reasoning 元数据只有桌面端 v2/config.json 的条目才有，内置目录补进来的新模型没有 */

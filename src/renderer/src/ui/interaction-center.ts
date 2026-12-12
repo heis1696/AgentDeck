@@ -161,6 +161,8 @@ export interface InteractionSnapshot {
   composerTick: number
   /** rootTaskId → 主舞台聚焦节点 id（左树点击/看板子单直达，切页签与切看板不丢） */
   stageFocusByRoot: Readonly<Record<string, string>>
+  /** rootTaskId → 执行拓扑左树手动展开/收起偏好（切页签与切视图不丢；缺省时跟随任务拓扑自动展开策略） */
+  treeOpenByRoot: Readonly<Record<string, boolean>>
   /** rootTaskId → 分页桶（按根任务隔离，跨挂载保留） */
   docks: Readonly<Record<string, DockBucket>>
   toasts: readonly ToastRecord[]
@@ -182,6 +184,7 @@ export const EMPTY_SNAPSHOT: InteractionSnapshot = Object.freeze({
   workspacesTab: 'rules',
   composerTick: 0,
   stageFocusByRoot: Object.freeze({}) as Readonly<Record<string, string>>,
+  treeOpenByRoot: Object.freeze({}) as Readonly<Record<string, boolean>>,
   docks: Object.freeze({}) as Readonly<Record<string, DockBucket>>,
   toasts: Object.freeze([]) as readonly ToastRecord[],
   confirm: null,
@@ -292,6 +295,8 @@ export interface InteractionCenter {
   /** 在工作台主舞台直接聚焦任务或嵌套子单（不强开右侧分栏） */
   openInStage(id: string): OpenTaskRoute
   focusStageNode(rootId: string, nodeId: string | null): void
+  /** 记录/清除根任务执行拓扑左树的手动展开偏好（跨视图切换与切页签保留） */
+  setTreeOpen(rootId: string, open: boolean | null): void
   closeTab(id: string): void
   cycleTab(step: number): string | null
   openSettings(section?: string): void
@@ -463,6 +468,19 @@ export function createInteractionCenter(options: InteractionCenterOptions = {}):
     emit({ stageFocusByRoot: next })
   }
 
+  const setTreeOpen = (rootId: string, open: boolean | null): void => {
+    if (!rootId) return
+    if (open === null) {
+      if (!(rootId in state.treeOpenByRoot)) return
+      const next = { ...state.treeOpenByRoot }
+      delete next[rootId]
+      emit({ treeOpenByRoot: next })
+      return
+    }
+    if (state.treeOpenByRoot[rootId] === open) return
+    emit({ treeOpenByRoot: { ...state.treeOpenByRoot, [rootId]: open } })
+  }
+
   const openInStage = (id: string): OpenTaskRoute => {
     if (!id) return 'ignored'
     const task = catalog.get(id)
@@ -626,12 +644,19 @@ export function createInteractionCenter(options: InteractionCenterOptions = {}):
       if (catalog.has(rootId)) stageFocusByRoot[rootId] = nodeId
       else stageFocusChanged = true
     }
+    let treeOpenChanged = false
+    const treeOpenByRoot: Record<string, boolean> = {}
+    for (const [rootId, open] of Object.entries(state.treeOpenByRoot)) {
+      if (catalog.has(rootId)) treeOpenByRoot[rootId] = open
+      else treeOpenChanged = true
+    }
     const patch: Partial<InteractionSnapshot> = {}
     if (tabs.length !== state.tabs.length || tabs.some((id, index) => state.tabs[index] !== id)) patch.tabs = tabs
     if (activeId !== state.activeId) patch.activeId = activeId
     if (state.view === 'detail' && !activeId) patch.view = 'issues'
     if (docksChanged) patch.docks = docks
     if (stageFocusChanged) patch.stageFocusByRoot = stageFocusByRoot
+    if (treeOpenChanged) patch.treeOpenByRoot = treeOpenByRoot
     if (Object.keys(patch).length) emit(patch)
   }
 
@@ -652,6 +677,7 @@ export function createInteractionCenter(options: InteractionCenterOptions = {}):
     openTask,
     openInStage,
     focusStageNode,
+    setTreeOpen,
     closeTab,
     cycleTab,
     openSettings: (section) => emit(section ? { view: 'settings', settingsSection: section } : { view: 'settings' }),

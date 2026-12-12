@@ -447,9 +447,25 @@ await expectRejectAsync(() => pluginCli.installClaudePlugin(home, 'has space@x')
 await expectRejectAsync(() => pluginCli.uninstallClaudePlugin(home, '../evil@x'), 'uninstall 拒绝路径逃逸 spec')
 await expectRejectAsync(() => pluginCli.installClaudePlugin(home, 'plugin@'), 'install 拒绝缺市场名 spec')
 await expectRejectAsync(() => pluginCli.uninstallClaudePlugin(home, '@market'), 'uninstall 拒绝缺插件名 spec')
+// 「未安装 claude」模拟：findOnPath 自带兜底目录（%APPDATA%\npm、~/.local/bin），只清空 PATH 藏不住
+// 装在 npm 全局目录的真 claude——家目录类环境变量一并指到空目录。这条用例绝不能 spawn 真 claude。
+const emptyHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-ext-smoke-empty-'))
+const savedEnv = {}
+for (const key of ['LOCALAPPDATA', 'APPDATA', 'USERPROFILE', 'HOME']) {
+  savedEnv[key] = process.env[key]
+  process.env[key] = emptyHome
+}
 process.env.PATH = ''
-await expectRejectAsync(() => pluginCli.installClaudePlugin(home, 'x@y'), 'PATH 无 claude → 明确报错')
-process.env.PATH = savedPath
+try {
+  await expectRejectAsync(() => pluginCli.installClaudePlugin(home, 'x@y'), 'PATH 无 claude → 明确报错')
+} finally {
+  process.env.PATH = savedPath
+  for (const key of Object.keys(savedEnv)) {
+    if (savedEnv[key] === undefined) delete process.env[key]
+    else process.env[key] = savedEnv[key]
+  }
+  fs.rmSync(emptyHome, { recursive: true, force: true })
+}
 delete process.env.FAKE_CLAUDE_LOG
 delete process.env.FAKE_CLAUDE_MODE
 

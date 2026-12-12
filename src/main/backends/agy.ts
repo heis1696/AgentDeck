@@ -14,6 +14,7 @@ import path from 'node:path'
 import type { AgentBackend, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnResult, BackendTurnStamp } from './types'
 import { bindTurn } from './types'
 import type { TaskEvent, ThinkingLevel, ToolEditMeta } from '../../shared/types'
+import { explicitThinkingLadder, resolveThinkingLevel } from '../../shared/thinking'
 import { isJsonObject, jsonNumber, jsonObject, jsonString, runCliJsonl, toolEvent, type CliJsonlRunner } from './cli-common'
 import { parseEditMeta, stringifyToolArgs } from './edit-meta'
 import { resolveCli, type ResolvedCli } from './cli-locator'
@@ -93,13 +94,20 @@ function syncAgyOverlayDir(dir: string, systemPrompt?: string, mcpEndpoint?: Bac
   }
 }
 
-/** 思考档位 → agy --effort 原生档（实测默认旗舰系列无 max 档，最高为 xhigh；off 落最低档 low） */
-const EFFORT_LEVEL: Record<ThinkingLevel, string> = {
-  off: 'low',
-  low: 'low',
-  medium: 'medium',
-  high: 'high',
-  max: 'xhigh'
+/** agy --effort 只收这四档（实测默认旗舰系列无 max 档，最高为 xhigh） */
+const AGY_EFFORT_VALUES: readonly string[] = ['low', 'medium', 'high', 'xhigh']
+/** agy 的思考协议梯子（协议表 agy-effort，无关闭档）：关/低 → low、中 → medium、高 → high、超高/极致 → xhigh */
+const AGY_EFFORT_LADDER = ['low', 'medium', 'high', 'xhigh']
+
+/**
+ * 思考档位 → agy --effort 原生档。默认走协议表 agy-effort（off 落最低档 low，和旧行为一致）；
+ * agent 显式设了思考协议/自定义梯子时用它换算，结果超出 agy 词表时回退默认梯子换算。
+ */
+export function agyEffortLevel(thinking: ThinkingLevel, thinkingProtocol?: string): string {
+  const explicit = explicitThinkingLadder(thinkingProtocol)
+  const ladder = explicit?.length ? explicit : AGY_EFFORT_LADDER
+  const value = resolveThinkingLevel(ladder, thinking, { canDisable: false }).value
+  return AGY_EFFORT_VALUES.includes(value) ? value : resolveThinkingLevel(AGY_EFFORT_LADDER, thinking, { canDisable: false }).value
 }
 
 /** 模型名是否已自带思考档位后缀（如 gemini-3.8-flash-low / Gemini 4 Neon (High)）：
@@ -191,7 +199,8 @@ export function createAgyBackend(): AgentBackend {
     systemPrompt?: string,
     mcpEndpoint?: BackendMcpEndpoint,
     overlayDir?: string,
-    idleTimeoutMs?: number
+    idleTimeoutMs?: number,
+    thinkingProtocol?: string
   ): Promise<{ sessionId: string } & BackendTurnResult> => {
     const emit = (e: Omit<TaskEvent, 'seq' | 'ts'>) => events.onEvent({ ...e, ts: Date.now() })
     const resolved = resolveAgy()
@@ -204,7 +213,7 @@ export function createAgyBackend(): AgentBackend {
       }
     }
     const trimmedModel = model?.trim() || ''
-    const effort = thinking && (!trimmedModel || !hasExplicitEffort(trimmedModel)) ? EFFORT_LEVEL[thinking] : undefined
+    const effort = thinking && (!trimmedModel || !hasExplicitEffort(trimmedModel)) ? agyEffortLevel(thinking, thinkingProtocol) : undefined
     const args = [
       '--input-format', 'stream-json',
       '--output-format', 'stream-json',
@@ -417,7 +426,7 @@ export function createAgyBackend(): AgentBackend {
         })
       })
     },
-    async start({ prompt, workdir, events: rawEvents, resumeSessionId, model, thinking, systemPrompt, mcpEndpoint, taskId, turn, idleTimeoutMs }) {
+    async start({ prompt, workdir, events: rawEvents, resumeSessionId, model, thinking, thinkingProtocol, systemPrompt, mcpEndpoint, taskId, turn, idleTimeoutMs }) {
       const dir = workdir || process.cwd()
       const hasOverlay = !!systemPrompt?.trim() || !!mcpEndpoint
       let overlayDir = hasOverlay ? resolveAgyOverlayDir(taskId || resumeSessionId) : undefined
@@ -431,7 +440,7 @@ export function createAgyBackend(): AgentBackend {
       // 一次性 CLI：每个回合一个进程；回合身份随进程绑定，被杀旧进程的迟到回调带旧身份；
       // 但同一个会话（含 --resume 续聊）复用同一个 overlayDir，保证系统规则路径稳定、不打断 Prompt Cache。
       const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, turnThinking?: ThinkingLevel, turnIdleTimeoutMs = idleTimeoutMs) =>
-        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, turnThinking ?? thinking, (r) => { own = r }, systemPrompt, mcpEndpoint, overlayDir, turnIdleTimeoutMs)
+        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, turnThinking ?? thinking, (r) => { own = r }, systemPrompt, mcpEndpoint, overlayDir, turnIdleTimeoutMs, thinkingProtocol)
       let r: { sessionId: string } & BackendTurnResult
       try {
         r = await runTurn(prompt, resumeSessionId, turn)

@@ -166,7 +166,10 @@ function nodeStatus(node: BoardNode): IssueStatus {
 }
 function updatedAt(node: BoardNode) { return node.issue?.updatedAt ?? node.task.endedAt ?? node.task.createdAt }
 function elapsed(task: Task, now: number) { return task.startedAt ? fmtDuration(Math.max(0, (task.endedAt ?? now) - task.startedAt)) : '未开始' }
-function descendants(node: BoardNode): BoardNode[] { return node.children.flatMap((child) => [child, ...descendants(child)]) }
+/** 后代子单扁平列表（带相对层级，供母单卡折叠项展示 L 标记） */
+function descendantsFlat(node: BoardNode, level = 1): { node: BoardNode; level: number }[] {
+  return node.children.flatMap((child) => [{ node: child, level }, ...descendantsFlat(child, level + 1)])
+}
 
 type TimeScope = 'active' | 'today' | '7d' | 'all' | 'day'
 const BOARD_FILTERS_KEY = 'agentdeck:board-filters:v1'
@@ -233,6 +236,9 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
   const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null)
   const [dropTarget, setDropTarget] = useState<IssueStatus | null>(null)
   const [draggingTask, setDraggingTask] = useState<string | null>(null)
+  const [expandedChildLists, setExpandedChildLists] = useState<Set<string>>(() => new Set())
+  // 拖拽期间最后悬停的落点（列/药丸 + 是否非法）：非法列 dragover 不 preventDefault，drop 不触发，只能拖拽结束补 toast
+  const lastHoverRef = useRef<{ column: IssueStatus; illegal: boolean } | null>(null)
   const [starting, setStarting] = useState<string | null>(null)
   const [transferTarget, setTransferTarget] = useState<{ task: Task; issue?: Issue } | null>(null)
   const [forkTarget, setForkTarget] = useState<{ task: Task; issue?: Issue } | null>(null)
@@ -443,25 +449,40 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
     const parked = !navigationOnly && isParkedQueued(task)
     const isPinned = !!issue?.pinned
     const kind = cardKindOf(entry)
-    const workers = descendants(node)
-    const done = workers.filter((child) => child.task.status === 'done').length
+    const statusKey = nodeStatus(node)
+    const workers = descendantsFlat(node)
+    const done = workers.filter((child) => child.node.task.status === 'done').length
+    const childListOpen = expandedChildLists.has(task.id)
     const isRelated = activeHighlightGroup === entry.rootId
     const isDimmed = activeHighlightGroup !== null && activeHighlightGroup !== entry.rootId
     return (
       <article
         key={task.id}
-        className={`board-card issue-card kind-${kind} status-${task.status}${parked ? ' is-parked' : ''}${isPinned ? ' is-pinned' : ''}${draggingTask === task.id ? ' is-dragging' : ''}${entry.depth > 0 ? ' is-subcard' : ''}${isRelated ? ' is-related' : ''}${isDimmed ? ' is-dimmed' : ''}`}
+        className={`board-card issue-card kind-${kind} status-${task.status} iss-${statusKey}${parked ? ' is-parked' : ''}${isPinned ? ' is-pinned' : ''}${draggingTask === task.id ? ' is-dragging' : ''}${entry.depth > 0 ? ' is-subcard' : ''}${isRelated ? ' is-related' : ''}${isDimmed ? ' is-dimmed' : ''}`}
         data-card-kind={kind}
         data-task-id={task.id}
         data-root-id={entry.rootId}
         data-depth={entry.depth}
+        data-issue-status={statusKey}
         onMouseEnter={() => setHoveredRootId(entry.rootId)}
         onMouseLeave={() => setHoveredRootId((cur) => (cur === entry.rootId ? null : cur))}
         onClick={(event) => { if (!(event.target as HTMLElement).closest('button, a, input, select')) onOpen(task.id) }}
         onContextMenu={(event) => { if (!issue || navigationOnly) return; event.preventDefault(); event.stopPropagation(); setMenu({ id: task.id, x: Math.min(event.clientX, window.innerWidth - 196), y: Math.min(event.clientY, window.innerHeight - 360) }) }}
         draggable={!!issue && !navigationOnly}
         onDragStart={(event) => { if (navigationOnly) { event.preventDefault(); return } setDraggingTask(task.id); event.dataTransfer.setData('text/task-id', task.id); event.dataTransfer.effectAllowed = 'move' }}
-        onDragEnd={() => { setDraggingTask(null); setDropTarget(null) }}
+        onDragEnd={() => {
+          const hover = lastHoverRef.current
+          lastHoverRef.current = null
+          const id = draggingTask
+          setDraggingTask(null)
+          setDropTarget(null)
+          // 非法落点松手：drop 不会触发（dragover 未 preventDefault），在此补报原因
+          if (id && hover?.illegal) {
+            const draggedIssue = byTask.get(id)
+            const verdict = draggedIssue ? validateIssueMove(draggedIssue.status, hover.column) : null
+            if (verdict && !verdict.ok) ui.toast.error(verdict.error)
+          }
+        }}
       >
         <div className="board-card-head">
           <span className="issue-identifier">{issue?.identifier ?? (entry.depth > 0 ? `L${entry.depth}` : task.id)}</span>
@@ -480,6 +501,7 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
         </button>
         {isPinned && issue?.pinNote && <p className="board-card-pin-note" title={issue.pinNote}><Pin size={11} aria-hidden="true" /><span>{issue.pinNote}</span></p>}
         <div className="board-card-tags">
+          <span className="board-status-badge"><span className="dot" aria-hidden="true" />{ISSUE_STATUS_LABELS[statusKey]}</span>
           <span className="board-kind-badge">{KIND_LABELS[kind]}</span>
           {meeting && <span className="badge badge-meta" title={meetingPresentation(meeting).detail}>{meetingPresentation(meeting).label}</span>}
           {parked && <span className="badge badge-parked">{PARKED_QUEUED_LABEL}</span>}
@@ -516,6 +538,43 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
             ⟳ 重新运行
           </button>
         )}
+        {workers.length > 0 && (
+          <div
+            className="board-workers"
+            data-child-root={task.id}
+            draggable
+            // 折叠项自身成为拖拽源并被取消：按住子单行拖动不得拖起整张母单卡
+            onDragStart={(event) => { event.preventDefault(); event.stopPropagation() }}
+          >
+            <button type="button" className="board-workers-toggle" aria-expanded={childListOpen} onClick={(event) => { event.stopPropagation(); toggleChildList(task.id) }}>
+              <ChevronDown size={11} aria-hidden="true" className={childListOpen ? '' : 'is-flipped'} />
+              <span>子单 {workers.length} · 已完成 {done}</span>
+            </button>
+            {childListOpen && (
+              <div className="board-child-list">
+                {workers.map(({ node: child, level }) => {
+                  const childStatus = nodeStatus(child)
+                  return (
+                    <button
+                      type="button"
+                      key={child.task.id}
+                      className="board-child-row"
+                      data-child-task-id={child.task.id}
+                      title={child.issue?.title ?? child.task.title}
+                      onClick={(event) => { event.stopPropagation(); onOpen(child.task.id) }}
+                    >
+                      <span className={`dot board-col-dot-${childStatus}`} aria-hidden="true" />
+                      {level > 1 && <span className="board-child-tier">L{level}</span>}
+                      <span className="board-child-title">{child.issue?.title ?? child.task.title}</span>
+                      <span className="board-child-backend">{child.task.backend}</span>
+                      <span className={`board-child-run run-${child.task.status}`}>{TASK_STATUS_LABELS[child.task.status]}</span>
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        )}
       </article>
     )
   }
@@ -531,14 +590,14 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
   const columnGroups = useMemo(() => {
     return COLUMNS.map((column) => {
       const colCards = visibleCards.filter((entry) => nodeStatus(entry.node) === column.key).sort(compareCards)
+      // 拖拽期间列布局保持不动：draggingTask 不影响列可见性，空旁路列保持药丸态接收拖放
       const isEmptySide = SIDE_COLUMNS.has(column.key)
         && colCards.length === 0
-        && !draggingTask
         && !expandedSideCols.has(column.key)
         && status !== column.key
       return { column, colCards, isEmptySide }
     })
-  }, [draggingTask, expandedSideCols, status, visibleCards])
+  }, [expandedSideCols, status, visibleCards])
 
   const collapsedSideCols = columnGroups.filter((g) => g.isEmptySide)
   const visibleColumns = columnGroups.filter((g) => !g.isEmptySide)
@@ -547,6 +606,14 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
       const next = new Set(prev)
       if (next.has(col)) next.delete(col)
       else next.add(col)
+      return next
+    })
+  }
+  const toggleChildList = (id: string) => {
+    setExpandedChildLists((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
       return next
     })
   }
@@ -584,83 +651,97 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
             <input aria-label="搜索 Issue" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索 Issue 或子单…" />
           </label>
 
-          <div className="board-day-nav" role="group" aria-label="按指定日期查看">
-            <button
-              type="button"
-              className="board-day-nav-btn"
-              aria-label="前一天"
-              title="前一天"
-              disabled={selectedDay == null}
-              onClick={() => {
-                setSelectedDay((day) => (day == null ? day : shiftBoardDay(day, -1, todayFloor)))
-                setTimeScope('day')
-              }}
-            >
-              <ChevronLeft size={14} />
-            </button>
-            <select
-              className="board-day-nav-select"
-              aria-label="按最后更新时间跳转日期"
-              value={timeScope === 'day' && selectedDay != null ? String(selectedDay) : timeScope}
-              onChange={(event) => {
-                const v = event.target.value
-                if (v === 'active' || v === 'today' || v === '7d' || v === 'all') setTimeScope(v)
-                else {
-                  setSelectedDay(Number(v))
+          <div className="board-row1-right">
+            <div className="board-day-nav" role="group" aria-label="按指定日期查看">
+              <button
+                type="button"
+                className="board-day-nav-btn"
+                aria-label="前一天"
+                title="前一天"
+                disabled={selectedDay == null}
+                onClick={() => {
+                  setSelectedDay((day) => (day == null ? day : shiftBoardDay(day, -1, todayFloor)))
                   setTimeScope('day')
-                }
-              }}
-            >
-              <option value="active">活跃优先</option>
-              <option value="today">今天</option>
-              <option value="7d">近 7 天</option>
-              <option value="all">全部（30 天窗）</option>
-              {dayOptions.map((floor) => (
-                <option key={floor} value={String(floor)}>{formatBoardDay(floor, todayFloor)}</option>
-              ))}
-            </select>
-            <button
-              type="button"
-              className="board-day-nav-btn"
-              aria-label="后一天"
-              title="后一天"
-              disabled={selectedDay == null || selectedDay >= todayFloor}
-              onClick={() => {
-                setSelectedDay((day) => (day == null ? day : shiftBoardDay(day, 1, todayFloor)))
-                setTimeScope('day')
-              }}
-            >
-              <ChevronRight size={14} />
-            </button>
-          </div>
-
-          {collapsedSideCols.length > 0 && (
-            <div className="board-side-pills" aria-label="已折叠空列">
-              {collapsedSideCols.map(({ column }) => (
-                <button
-                  key={column.key}
-                  type="button"
-                  className="board-side-pill"
-                  onClick={() => toggleSideColumn(column.key)}
-                  title={`展开「${column.label}」空列（有任务时自动显示）`}
-                >
-                  + {column.label}
-                </button>
-              ))}
+                }}
+              >
+                <ChevronLeft size={14} />
+              </button>
+              <select
+                className="board-day-nav-select"
+                aria-label="按最后更新时间跳转日期"
+                value={timeScope === 'day' && selectedDay != null ? String(selectedDay) : timeScope}
+                onChange={(event) => {
+                  const v = event.target.value
+                  if (v === 'active' || v === 'today' || v === '7d' || v === 'all') setTimeScope(v)
+                  else {
+                    setSelectedDay(Number(v))
+                    setTimeScope('day')
+                  }
+                }}
+              >
+                <option value="active">活跃优先</option>
+                <option value="today">今天</option>
+                <option value="7d">近 7 天</option>
+                <option value="all">全部（30 天窗）</option>
+                {dayOptions.map((floor) => (
+                  <option key={floor} value={String(floor)}>{formatBoardDay(floor, todayFloor)}</option>
+                ))}
+              </select>
+              <button
+                type="button"
+                className="board-day-nav-btn"
+                aria-label="后一天"
+                title="后一天"
+                disabled={selectedDay == null || selectedDay >= todayFloor}
+                onClick={() => {
+                  setSelectedDay((day) => (day == null ? day : shiftBoardDay(day, 1, todayFloor)))
+                  setTimeScope('day')
+                }}
+              >
+                <ChevronRight size={14} />
+              </button>
             </div>
-          )}
 
-          {(filtering || timeScope !== 'today') && (
-            <button type="button" className="board-filter-reset" aria-label="重置看板筛选" onClick={clearFilters}>
-              <X size={13} /> 重置
-            </button>
-          )}
+            {collapsedSideCols.length > 0 && (
+              <div className="board-side-pills" aria-label="已折叠空列">
+                {collapsedSideCols.map(({ column }) => {
+                  const pillIllegal = illegalDropFor(column.key)
+                  return (
+                    <button
+                      key={column.key}
+                      type="button"
+                      className={`board-side-pill${dropTarget === column.key && !pillIllegal ? ' is-drag-target' : ''}${pillIllegal ? ' is-illegal-target' : ''}`}
+                      data-pill-status={column.key}
+                      onClick={() => toggleSideColumn(column.key)}
+                      title={`展开「${column.label}」空列（也可直接把卡片拖进来）`}
+                      onDragEnter={() => setDropTarget(column.key)}
+                      onDragOver={(event) => {
+                        lastHoverRef.current = { column: column.key, illegal: pillIllegal }
+                        if (pillIllegal) { event.dataTransfer.dropEffect = 'none'; return }
+                        event.preventDefault()
+                        event.dataTransfer.dropEffect = 'move'
+                      }}
+                      onDragLeave={(event) => { if (event.currentTarget === event.target) setDropTarget(null) }}
+                      onDrop={(event) => {
+                        event.preventDefault()
+                        const id = event.dataTransfer.getData('text/task-id')
+                        if (id) void move(id, column.key)
+                        setDropTarget(null)
+                      }}
+                    >
+                      + {column.label}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
 
-          {onCreate && (
-            <button type="button" className="btn primary board-create-btn" onClick={onCreate}>
-              <Plus size={13} aria-hidden="true" /> 新建任务
-            </button>
-          )}
+            {onCreate && (
+              <button type="button" className="btn primary board-create-btn" onClick={onCreate}>
+                <Plus size={13} aria-hidden="true" /> 新建任务
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="board-type-bar">
@@ -711,6 +792,11 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
               <input type="checkbox" checked={highlightRelated} onChange={(e) => setHighlightRelated(e.target.checked)} />
               <span>同源高亮</span>
             </label>
+            {(filtering || timeScope !== 'today') && (
+              <button type="button" className="board-filter-reset" aria-label="重置看板筛选" onClick={clearFilters}>
+                <X size={13} /> 重置
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -788,8 +874,10 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
               key={column.key}
               className={`board-col${dropTarget === column.key && !illegal ? ' is-drag-target' : ''}${illegal ? ' is-illegal-target' : ''}`}
               aria-label={column.label}
+              data-col-status={column.key}
               onDragEnter={() => setDropTarget(column.key)}
               onDragOver={(event) => {
+                lastHoverRef.current = { column: column.key, illegal }
                 if (illegal) { event.dataTransfer.dropEffect = 'none'; return }
                 event.preventDefault()
                 event.dataTransfer.dropEffect = 'move'

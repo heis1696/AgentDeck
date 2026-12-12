@@ -43,6 +43,7 @@ await build({
       "export { createRoot } from 'react-dom/client'",
       "export { ui } from './src/renderer/src/ui/interaction-center'",
       "export { UsageView } from './src/renderer/src/components/UsageView'",
+      "export { App } from './src/renderer/src/App'",
       "export { getBatchDBridge, usageSummary } from './scripts/fixtures/ui-batch-d-bridge'"
     ].join('\n'),
     resolveDir: root,
@@ -57,7 +58,7 @@ await build({
   logLevel: 'silent'
 })
 
-const { act, createElement, createRoot, ui, UsageView, getBatchDBridge, usageSummary } = await import(pathToFileURL(outfile).href)
+const { act, createElement, createRoot, ui, UsageView, App, getBatchDBridge, usageSummary } = await import(pathToFileURL(outfile).href)
 
 /* ------------------------------------------------------------------ 工具 */
 
@@ -213,6 +214,42 @@ try {
   assert.equal(host.querySelectorAll('.us-chart-col').length, 7)
   await unmount()
   console.log('PASS UsageView：范围与快照绑定、失败保留真实范围、乱序响应不落地')
+  console.log('[3] 订阅：危险线、三种 OAuth 与 GLM 区域表单')
+  let subscriptionUpdated
+  const notifications = []
+  api.notify = (title, body) => notifications.push({ title, body })
+  api.subscriptions = {
+    list: async () => [{ id: 'a1', provider: 'glm', source: 'manual', label: '工作账号', status: 'ok', quota: { checkedAt: Date.now(), windows: [{ id: '5h', label: '5 小时', usedPercent: 85, remainingPercent: 15, resetLabel: '1 小时后重置' }] } }],
+    getThreshold: async () => 80, setThreshold: async (value) => value, onUpdated: (cb) => { subscriptionUpdated = cb; return () => {} },
+    refreshQuota: async () => [], scanLocal: async () => ({ accounts: [], discoveredCount: 0 }),
+    cancelOAuth: async () => ({ ok: true })
+  }
+  bridge.setDefaultSummary(sevenDay)
+  await mount(UsageView); await settle()
+  assert.ok(host.textContent.includes('危险：工作账号'))
+  assert.ok(host.textContent.includes('5 小时') && host.textContent.includes('85%'))
+  assert.ok(host.querySelector('.us-sub-card.is-error'))
+  assert.ok(host.querySelector('.us-sub-bar .is-bad'))
+  await click(button('OAuth 登录 / 导入'))
+  const modal = host.querySelector('[role="dialog"][aria-label="添加订阅账号"]') ?? host.querySelector('.us-sub-oauth-btns')?.closest('[role="dialog"]')
+  assert.ok(modal)
+  assert.ok(button('Claude', modal)); assert.ok(button('Codex', modal)); assert.ok(button('Antigravity', modal))
+  await click(button('导入文件 / Token', modal))
+  const providerSelect = [...modal.querySelectorAll('select')].find((select) => [...select.options].some((option) => option.value === 'glm'))
+  assert.ok(providerSelect)
+  await act(async () => { providerSelect.value = 'glm'; providerSelect.dispatchEvent(new window.Event('change', { bubbles: true })) })
+  assert.ok(modal.textContent.includes('API Key'))
+  assert.ok(modal.textContent.includes('国内 BigModel') && modal.textContent.includes('国际 Z.ai'))
+  await unmount()
+  await mount(App); await settle()
+  const usageNav = host.querySelector('button[aria-label="用量"]')
+  assert.equal(usageNav?.querySelector('.rail-badge')?.textContent, '1')
+  await act(async () => subscriptionUpdated({ accounts: [], threshold: 80, alerts: [{ accountId: 'a1', accountLabel: '工作账号', provider: 'glm', window: { id: '5h', label: '5 小时', usedPercent: 85, remainingPercent: 15 } }] }))
+  assert.equal(usageNav?.querySelector('.rail-badge'), null)
+  assert.equal(notifications.length, 1)
+  assert.ok(toasts.some((toast) => toast.kind === 'error' && toast.text.includes('用量达到危险线')))
+  await unmount(); delete api.subscriptions
+  console.log('PASS 订阅：危险线、侧栏角标、OAuth 按钮与 GLM 区域表单')
 } finally {
   if (host.hasChildNodes()) await act(async () => reactRoot.render(null))
   process.off('unhandledRejection', onUnhandled)
