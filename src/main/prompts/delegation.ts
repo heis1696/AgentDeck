@@ -160,9 +160,39 @@ export function sharedWorkspaceInstruction(instruction: string): string {
 /** 回灌回合的消息头（smoke-delegate-reject 以「队员执行结果汇报」「没有被执行」子串断言，勿改） */
 export const REPORT_PROMPT_HEADER = '【系统】队员执行结果汇报：'
 
-/** 单条子任务报告条目（领队据此用单号 #n 出审核结论） */
-export function childReportEntry(to: string, status: string, seq: number, body: string): string {
-  return `### 队员 ${to} 的结果（${status}，单号 #${seq}）\n${body}`
+/** 单条子任务报告条目（领队据此用单号 #n 出审核结论）。
+ *  meta 仅 MCP 模式传入：childId 让领队能用 agentdeck_followup_worker 指名追问；标题行
+ *  格式被 smoke-delegate 以精确整行正则钉住（`### 队员 X 的结果（done，单号 #n）`），
+ *  追加标识只允许出现在标题下一行，绝不动标题本身。 */
+export function childReportEntry(
+  to: string,
+  status: string,
+  seq: number,
+  body: string,
+  meta?: { childId?: string; canFollowUp?: boolean; followUpUnavailableReason?: string; followUpTurn?: number }
+): string {
+  const head = `### 队员 ${to} 的结果（${status}，单号 #${seq}）`
+  if (!meta?.childId) return `${head}\n${body}`
+  const turnPart = meta.followUpTurn && meta.followUpTurn >= 2 ? `｜追问第 ${meta.followUpTurn} 轮` : ''
+  const followPart = meta.canFollowUp
+    ? '｜可追问（返工/追问/复审请用 `agentdeck_followup_worker`）'
+    : `｜不可追问${meta.followUpUnavailableReason ? `（${meta.followUpUnavailableReason}）` : ''}`
+  return `${head}\n[子单标识] childTaskId=\`${meta.childId}\`${turnPart}${followPart}\n${body}`
+}
+
+/** 领队追问既有子单的提示词包装（MCP agentdeck_followup_worker 的子单侧文案）：
+ *  子单会话已有首轮上下文与领队任务背景，绝不重复附 2000 字背景块——只包装本轮增量指令，
+ *  并明确在当前工作区/当前分支上继续完成（隔离 worktree 单沿用原分支线性追加）。
+ *  sharedWorkspace（只读协作队员）时复用同一份只读红线前置（单一发射点）。 */
+export function buildChildFollowUpPrompt(instruction: string, opts?: { sharedWorkspace?: boolean }): string {
+  const body = [
+    `【领队追问（同一子单的后续轮次）】${instruction.trim()}`,
+    '【追问纪律】\n' +
+      '- 本次追问在当前工作区与当前分支上继续：直接在此完成修改或答复，不要另开新目录或新分支，不要重做首轮已完成的工作。\n' +
+      '- 引用代码位置一律用仓库相对路径的行内代码（如 `src/app.ts:42`），不要把本地绝对路径写进交付内容。\n' +
+      '- 结果作为本轮交付直接回复：只写本轮增量做了什么、改了哪些文件与结论，不要输出任何协议标记。'
+  ].join('\n\n')
+  return opts?.sharedWorkspace ? sharedWorkspaceInstruction(body) : body
 }
 
 /** 子单失败回灌的稀疏范围提示（docs/WORKTREE-BIG-REPO-PERF.md §7.2）：该单带稀疏范围时
