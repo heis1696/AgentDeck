@@ -7,6 +7,7 @@ import assert from 'node:assert/strict'
 const root = path.resolve(import.meta.dirname, '..')
 const outfile = path.join(root, 'out', 'smoke-turn-model.cjs')
 const mergeOutfile = path.join(root, 'out', 'smoke-event-merge.cjs')
+const typesOutfile = path.join(root, 'out', 'smoke-shared-types.cjs')
 await build({
   entryPoints: [path.join(root, 'src/renderer/src/hooks/turnModel.ts')],
   outfile,
@@ -24,8 +25,17 @@ await build({
   format: 'cjs',
   target: 'node18'
 })
+await build({
+  entryPoints: [path.join(root, 'src/shared/types.ts')],
+  outfile: typesOutfile,
+  bundle: true,
+  platform: 'node',
+  format: 'cjs',
+  target: 'node18'
+})
 const { buildTurns } = await import(pathToFileURL(outfile).href)
 const { mergeTaskEvents } = await import(pathToFileURL(mergeOutfile).href)
+const { extractProtocolAction, PROTOCOL_ACTION_EVENT_TYPE } = await import(pathToFileURL(typesOutfile).href)
 const ok = (condition, label) => {
   console.log(`  ${condition ? '✓' : '✗'} ${label}`)
   if (!condition) process.exitCode = 1
@@ -203,6 +213,31 @@ ok(
 ok(mcpTurns[0].items.filter((item) => item.type === 'action').length === 2, 'mcp protocol action cards survive final convergence')
 ok(mcpTurns[0].items.some((item) => item.type === 'action' && item.action.kind === 'delegate' && item.action.to === 'Claude' && item.action.prompt === '完成模块 A 实现并补齐单测'), 'delegate action retains full untruncated prompt')
 ok(mcpTurns[0].items.some((item) => item.type === 'action' && item.action.kind === 'round' && item.action.outcome === 'action'), 'round action is extracted cleanly')
+
+// 领队追问子单（kind: 'followup'）：结构化提取 + 时间线卡片化 + 文本流隔断
+const followupAction = { kind: 'followup', to: '疾风码手', childId: 'task-child-1', reason: '补充边界单测', prompt: '把 token 恰好等于过期时间戳的边界改成拒绝，补一条单测后重跑验证' }
+const followupExtracted = extractProtocolAction({ type: PROTOCOL_ACTION_EVENT_TYPE, data: { action: followupAction } })
+ok(followupExtracted !== null && followupExtracted.kind === 'followup' && followupExtracted.to === '疾风码手' && followupExtracted.childId === 'task-child-1' && followupExtracted.prompt === followupAction.prompt && followupExtracted.reason === '补充边界单测', 'extractProtocolAction extracts kind followup with to/childId/reason/prompt intact')
+ok(extractProtocolAction({ type: PROTOCOL_ACTION_EVENT_TYPE, data: { action: { kind: 'followup', to: 'x', prompt: 'p' } } }) === null, 'followup without childId is rejected by extractProtocolAction')
+const followupTurns = buildTurns([
+  event(1, 'user', '继续追问子单'),
+  event(2, 'text', '子单方向不对，我补一条追问。'),
+  event(3, 'tool', 'mcp__agentdeck__agentdeck_followup_worker', { phase: 'started' }),
+  actionEvent(4, followupAction, '↳ 追问 → 疾风码手'),
+  event(5, 'tool', 'mcp__agentdeck__agentdeck_followup_worker', { phase: 'result', ok: true, durationMs: 12 }),
+  event(6, 'text', '追问已下发。'),
+  event(7, 'final', '追问已下发。')
+], 'x')
+ok(followupTurns.length === 1, 'followup action stays in one turn')
+const followupActionItem = followupTurns[0].items.find((item) => item.type === 'action' && item.action.kind === 'followup')
+ok(followupActionItem !== undefined && followupActionItem.action.to === '疾风码手' && followupActionItem.action.childId === 'task-child-1', 'buildTurns emits a followup action item carrying to/childId')
+const followupWorks = followupTurns[0].items.filter((item) => item.type === 'work')
+ok(followupWorks.length === 1 && followupWorks[0].work.some((e) => e.kind === 'tool' && e.data?.phase === 'started') && followupWorks[0].work.some((e) => e.kind === 'tool' && e.data?.phase === 'result'), 'followup started/result pair stays in the pre-card worklog (card does not orphan tool halves)')
+const followupFinalItem = followupTurns[0].items.find((item) => item.type === 'final')
+ok(followupActionItem !== undefined && followupTurns[0].items.indexOf(followupActionItem) < followupTurns[0].items.indexOf(followupFinalItem), 'followup card renders before the trailing final bubble')
+const followupTextIdx = followupTurns[0].items.findIndex((item) => item.type === 'text' && item.text === '子单方向不对，我补一条追问。')
+const followupActIdx = followupTurns[0].items.indexOf(followupActionItem)
+ok(followupTextIdx >= 0 && followupActIdx > followupTextIdx && followupTurns[0].items.findIndex((item) => item.type === 'final') > followupActIdx, 'followup action interrupts the text flow and precedes the final bubble')
 
 // 跨轮回执隔断回归（真实反馈：派单后子单完成回灌，不能继续塞回上一轮已折叠的 worklog）：
 // 场景 A：首轮有 final，随后第 1 轮回灌先跑 MCP 工具再出正文
