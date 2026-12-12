@@ -554,8 +554,138 @@ console.log('3. 端到端 MCP 委派闭环：')
   fs.rmSync(tmpDir, { recursive: true, force: true })
 }
 
-if (failures > 0) {
-  console.log(`\n❌ MCP DELEGATION SMOKE FAILED（${failures} 项）`)
-  process.exit(1)
-}
-console.log('\n✅ MCP DELEGATION SMOKE PASSED')
+  // ================= 5. 提前失败回报（MCP 端到端）：快单失败先行回灌，慢单+改派单完成后统一回灌 =================
+  console.log('5. 提前失败回报（MCP 端到端）：')
+  {
+    const tmpDir5 = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-mcp-early-fail-'))
+    const store5 = new TaskStore(tmpDir5)
+    const lead5 = { id: 'ag_lead5', name: 'Lead5', backend: 'mcpfake5', role: '领队', systemPrompt: '你是提前失败回报测试领队。', subordinates: ['ag_f5', 'ag_s5', 'ag_x5'] }
+    const f5 = { id: 'ag_f5', name: 'Fast5', backend: 'workerfake5', role: '快队员' }
+    const s5 = { id: 'ag_s5', name: 'Slow5', backend: 'workerfake5', role: '慢队员' }
+    const x5 = { id: 'ag_x5', name: 'Fix5', backend: 'workerfake5', role: '改派队员' }
+    const team5 = [lead5, f5, s5, x5]
+    const early5 = []
+    const full5 = []
+    let leaderTask5 = null
+    let endpoint5 = null
+    let activeTurn5 = null
+    let id5 = 400
+    const call5 = (name, args) => mcpCall(endpoint5, name, args, ++id5)
+
+    const mcpLeader5 = {
+      id: 'mcpfake5', label: 'McpFake5',
+      supportsResume: true,
+      systemPromptMode: 'native',
+      delegationTransport: 'mcp',
+      async probe() { return { ok: true, detail: 'mcpfake5' } },
+      async start({ mcpEndpoint, events, turn }) {
+        endpoint5 = mcpEndpoint
+        activeTurn5 = turn
+        // 首回合 MCP 派两单：Fast5 快速失败 + Slow5 慢速完成
+        const d1 = await call5('agentdeck_dispatch_worker', { to: 'Fast5', prompt: '快速任务（注定失败）' })
+        const d2 = await call5('agentdeck_dispatch_worker', { to: 'Slow5', prompt: '慢速任务需要推进较久' })
+        check(!d1.isError && !d2.isError && d1.payload.accepted && d2.payload.accepted, '5：首回合并行派两单均受理')
+        queueMicrotask(() => {
+          events.onEvent({ ts: Date.now(), kind: 'final', text: '已派两单。' }, activeTurn5)
+          events.onTurnEnd({ ok: true, response: '已派两单。' }, activeTurn5)
+        })
+        return {
+          sessionId: 'sess_mcp5_lead', turnScoped: true,
+          async send(content, nextTurn) {
+            activeTurn5 = nextTurn
+            if (content.includes('部分派单提前失败回报')) {
+              early5.push(content)
+              const fastChild5 = store5.list().find((t) => t.parentTaskId === leaderTask5.id && t.agentId === 'ag_f5')
+              const slowChild5 = store5.list().find((t) => t.parentTaskId === leaderTask5.id && t.agentId === 'ag_s5')
+              check(!!fastChild5 && fastChild5.status === 'failed', `5：失败单已 failed（实际 ${fastChild5?.status ?? '无'}）`)
+              check(!!slowChild5 && slowChild5.status === 'running', `5：提前回报时慢单仍 running（实际 ${slowChild5?.status ?? '无'}）`)
+              check(content.includes('切勿误以为本轮已全部结束') && content.includes('尚未汇总的其它派单（共 1 单') && content.includes('Slow5（执行中）'),
+                '5：提前回报带防误解文案与在途单名单（无伪单号）')
+              check(content.includes('状态 failed') && content.includes('尚未全部结束'), '5：失败单报告随 MCP 提前回报回灌')
+              const rd = await call5('agentdeck_read_report', { seq: 1 })
+              check(!rd.isError && rd.payload.ok !== false && String(rd.payload.content ?? '').includes('boom'), '5：MCP 可 read_report 失败单完整错误')
+              const rv = await call5('agentdeck_submit_review', { seq: 1, verdict: 'pass' })
+              check(rv.isError, `5：submit_review 拒绝审失败单（${String(rv.payload?.error ?? '').slice(0, 40)}）`)
+              const rdNew = await call5('agentdeck_dispatch_worker', { to: 'Fix5', prompt: '改派：完成修复并交付' })
+              check(!rdNew.isError && rdNew.payload.accepted === true, `5：改派新单受理（${rdNew.isError ? String(rdNew.payload?.error ?? '').slice(0, 60) : 'ok'}）`)
+              queueMicrotask(() => {
+                events.onEvent({ ts: Date.now(), kind: 'final', text: '失败单已改派 Fix5。' }, activeTurn5)
+                events.onTurnEnd({ ok: true, response: '失败单已改派 Fix5。' }, activeTurn5)
+              })
+              return
+            }
+            if (content.includes('队员执行结果汇报')) {
+              full5.push(content)
+              check(content.includes('Slow5') && content.includes('Fix5') && !content.includes('尚未汇总的其它派单'), '5：统一回灌含慢单与改派单、不再带在途单说明')
+              // 只从报告条目标题抽数号（【下一步】模板里固定示例「如单号 #1 传 1」不参与）
+              const seqs = [...content.matchAll(/的结果（[a-z]+，单号 #(\d+)/g)].map((m) => Number(m[1]))
+              check(seqs.includes(2) && seqs.includes(3) && !seqs.includes(1), `5：统一回灌单号顺延 #2/#3，失败单 #1 不重复回灌（${seqs.join(',')}）`)
+              const rv2 = await call5('agentdeck_submit_review', { seq: 2, verdict: 'pass', note: '慢单验收通过' })
+              const rv3 = await call5('agentdeck_submit_review', { seq: 3, verdict: 'pass', note: '改派单验收通过' })
+              check(!rv2.isError && !rv3.isError, '5：统一回灌后 submit_review 可审 #2/#3')
+              queueMicrotask(() => {
+                events.onEvent({ ts: Date.now(), kind: 'final', text: '全部验收通过，任务完成。' }, activeTurn5)
+                events.onTurnEnd({ ok: true, response: '全部验收通过，任务完成。' }, activeTurn5)
+              })
+              return
+            }
+            queueMicrotask(() => {
+              events.onEvent({ ts: Date.now(), kind: 'final', text: '继续等待' }, activeTurn5)
+              events.onTurnEnd({ ok: true, response: '继续等待' }, activeTurn5)
+            })
+          },
+          async stop() {}, async close() {}
+        }
+      }
+    }
+    const worker5 = {
+      id: 'workerfake5', label: 'WorkerFake5',
+      async probe() { return { ok: true, detail: 'workerfake5' } },
+      async start({ prompt, events, turn }) {
+        const slow = prompt.includes('慢速')
+        setTimeout(() => {
+          if (slow) {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: '慢任务完成' }, turn)
+            events.onTurnEnd({ ok: true, response: '慢任务完成' }, turn)
+          } else if (prompt.includes('改派')) {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: '改派任务完成' }, turn)
+            events.onTurnEnd({ ok: true, response: '改派任务完成' }, turn)
+          } else {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: 'boom' }, turn)
+            events.onTurnEnd({ ok: false, error: 'boom: fast fail' }, turn)
+          }
+        }, slow ? 1500 : 80)
+        return { sessionId: 'sess_w5', turnScoped: true, async send() {}, async stop() {}, async close() {} }
+      }
+    }
+    const runner5 = new TaskRunner(
+      store5,
+      new Map([['mcpfake5', mcpLeader5], ['workerfake5', worker5]]),
+      () => ({ concurrency: 1, workerConcurrency: 3, mode: 'yolo', notify: false, delegateMaxRounds: 4, maxRetryAttempts: 0 })
+    )
+    runner5.attachTeam(() => team5)
+    leaderTask5 = store5.create({ title: '提前失败回报 MCP 闭环', prompt: '并行推进两单', workdir: '', backend: 'mcpfake5', agentId: 'ag_lead5' })
+    runner5.enqueue(leaderTask5)
+    const finished5 = await waitForStatus(store5, leaderTask5.id, ['done', 'failed'], 30000)
+    check(finished5.status === 'done', `5：领队任务完成（status=${finished5.status}, error=${finished5.error ?? ''}）`)
+    check(early5.length === 1, `5：恰好一次 MCP 提前失败回报（${early5.length}）`)
+    check(full5.length === 1, `5：其余派单全部完成后恰好一次统一回灌（${full5.length}）`)
+    const children5 = store5.list().filter((t) => t.parentTaskId === leaderTask5.id)
+    check(children5.length === 3 && children5.every((c) => ['done', 'failed'].includes(c.status)), `5：三单全部到达终态（${children5.map((c) => c.status).join('/')}）`)
+    const fastAfter5 = children5.find((c) => c.agentId === 'ag_f5')
+    const slowAfter5 = children5.find((c) => c.agentId === 'ag_s5')
+    const fixAfter5 = children5.find((c) => c.agentId === 'ag_x5')
+    check(!!fastAfter5?.delegateDeliveredAt && !!slowAfter5?.delegateDeliveredAt && !!fixAfter5?.delegateDeliveredAt
+      && fastAfter5.delegateDeliveredAt < slowAfter5.delegateDeliveredAt,
+      '5：delegateDeliveredAt 先标失败单（提前返回时），慢单晚于统一回灌（未被误标）')
+    const leaderEvents5 = store5.readEvents(leaderTask5.id)
+    check(leaderEvents5.some((e) => (e.text ?? '').includes('先行回灌领队')), '5：时间线留痕提前失败回灌注记')
+    await runner5.shutdown()
+    fs.rmSync(tmpDir5, { recursive: true, force: true })
+  }
+
+  if (failures > 0) {
+    console.log(`\n❌ MCP DELEGATION SMOKE FAILED（${failures} 项）`)
+    process.exit(1)
+  }
+  console.log('\n✅ MCP DELEGATION SMOKE PASSED')
