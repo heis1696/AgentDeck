@@ -329,8 +329,9 @@ console.log('\n== 6. sendFollowUpNow：正文直发 + 并发锁 + 前置校验�
   const bDirect = makeBackend('b_direct', { holdFirstTurn: true })
   const bSlow = makeBackend('b_slow', { holdStart: true })
   const bNoRes = makeBackend('b_nores', { supportsResume: false, holdFirstTurn: true })
+  const bMissing = makeBackend('b_missing', { holdFirstTurn: true })
   const bAuto = makeBackend('b_auto2', {})
-  const runner = makeRunner(store, [bDirect, bSlow, bNoRes, bAuto])
+  const runner = makeRunner(store, [bDirect, bSlow, bNoRes, bMissing, bAuto])
 
   // 6a. 正文直发：无队列参与，中断后立即续聊
   const tDirect = store.create({ title: '直发任务', prompt: 'P', workdir: '', backend: 'b_direct' })
@@ -395,6 +396,18 @@ console.log('\n== 6. sendFollowUpNow：正文直发 + 并发锁 + 前置校验�
   const restored = store.get(tDead.id)?.pendingFollowUps ?? []
   assert(restored.length === 1 && restored[0].id === 'pfu_dead' && restored[0].lastError?.includes('无会话可恢复'), '失败后条目带 lastError 恢复回队列原位')
   assert(runner.isIdle() === true, '失败恢复后无在途残留')
+
+  // 6g. 不存在的 itemId 立即发送直接拒绝，不误中断正在运行的任务
+  const tMissing = store.create({ title: '缺条目任务', prompt: 'P', workdir: '', backend: 'b_missing' })
+  runner.enqueue(store.get(tMissing.id))
+  await waitFor('missing running', () => store.get(tMissing.id)?.status === 'running')
+  await waitFor('missing session', () => !!store.get(tMissing.id)?.sessionId)
+  const rMissing = await runner.sendFollowUpNow(tMissing.id, { itemId: 'pfu_ghost' })
+  assert(rMissing.ok === false && rMissing.error === '待发送消息不存在或已被发送', '不存在的 itemId 拒绝立即发送')
+  assert(store.get(tMissing.id)?.status === 'running', '不存在的 itemId 不会误杀运行中任务')
+  bMissing.release()
+  await waitFor('missing done', () => store.get(tMissing.id)?.status === 'done')
+  await waitFor('missing idle', () => runner.isIdle() === true)
   await runner.shutdown()
   fs.rmSync(dir, { recursive: true, force: true })
 }

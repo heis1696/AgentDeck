@@ -3196,21 +3196,31 @@ export class TaskRunner {
           next.splice(index, 1)
           tx.update(taskId, { pendingFollowUps: next.length ? next : undefined })
         })
-        if (removedItem) this.pushTask(taskId)
+        if (!removedItem) return { ok: false, error: '待发送消息不存在或已被发送' }
+        this.pushTask(taskId)
       }
-      if (wasRunning) {
+      let interrupted = false
+      if (this.store.get(taskId)?.status === 'running') {
         // 捕获旧在途执行，等 cancel 与旧回合 finally 收尾完毕再开新回合，
         // 防旧回合的清理逻辑反手误清即将启动的新追问状态
         const activeWork = [this.activeRunsMap.get(taskId), this.activeTurns.get(taskId)].filter(Boolean)
         const cancelled = await this.cancel(taskId, { reason: '立即发送新追问', preserveProviderSession: true, customNote: '⚡ 已中断当前回合，立即发送新追问' })
-        if (!cancelled.ok) {
-          if (removedItem) this.restorePendingFollowUp(taskId, removedItem, removedIndex, cancelled.error || '中断失败')
-          return { ok: false, error: cancelled.error }
-        }
-        await Promise.race([Promise.allSettled(activeWork), sleep(2_000)])
-        // cancel 的 settle 收尾会 endScope 清掉本方法的在途账；补回，保证 isIdle 不在
-        // 中断→续聊间隙闪烁为 true（followUp claim 后由 running 状态接棒）
+        // cancel 的 settle 收尾会 endScope 清掉本方法的在途账；立刻补回（在等旧回合收尾之前），
+        // 保证中断→等旧回合→续聊全程 isIdle 绝不闪烁为 true
         if (!this.pipeline.has(pipelineKey)) this.pipeline.begin(pipelineKey)
+        if (cancelled.ok) {
+          interrupted = true
+          await Promise.race([Promise.allSettled(activeWork), sleep(2_000)])
+        } else {
+          // TOCTOU 竞态兜底：前置检查到 cancel 之间原回合恰好自然结束（done/failed/cancelled）时
+          // 无需报错，直接落入下方 followUp 续聊即可；仍处于不可续聊态才回滚条目并报错
+          const afterStatus = this.store.get(taskId)?.status
+          if (afterStatus !== 'done' && afterStatus !== 'failed' && afterStatus !== 'cancelled') {
+            if (removedItem) this.restorePendingFollowUp(taskId, removedItem, removedIndex, cancelled.error || '中断失败')
+            return { ok: false, error: cancelled.error }
+          }
+          await Promise.race([Promise.allSettled(activeWork), sleep(2_000)])
+        }
       }
       let res: { ok: boolean; error?: string }
       try {
@@ -3226,7 +3236,7 @@ export class TaskRunner {
         res = { ok: false, error: error instanceof Error ? error.message : String(error) }
       }
       if (!res.ok && removedItem) this.restorePendingFollowUp(taskId, removedItem, removedIndex, res.error || '立即发送失败')
-      return { ok: res.ok, ...(res.error ? { error: res.error } : {}), ...(wasRunning ? { interrupted: true } : {}) }
+      return { ok: res.ok, ...(res.error ? { error: res.error } : {}), ...(interrupted ? { interrupted: true } : {}) }
     } finally {
       this.pipeline.end(pipelineKey)
       this.immediateFollowUps.delete(taskId)
@@ -3254,6 +3264,7 @@ export class TaskRunner {
         // 等旧 run()/executeTurn() 的 onFlowEnd 与 .finally() 全部收尾，再原子摘队头派发
         await Promise.allSettled(activeWork)
         await new Promise<void>((resolve) => queueMicrotask(resolve))
+        if (this.shuttingDown) return
         let head: PendingFollowUp
         const popped = this.store.transaction((tx) => {
           const current = tx.get(taskId)
