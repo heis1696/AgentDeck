@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import { prepareManualTaskStart, taskIdentity } from './handoff'
 import { atomicWriteJson } from './persistence'
+import { parsePendingFollowUpAdd, parsePendingFollowUpRemove, parsePendingFollowUpUpdate, parseSendFollowUpNow } from './ipc-validation'
 import path from 'node:path'
 import http from 'node:http'
 import crypto from 'node:crypto'
@@ -245,6 +246,21 @@ export function startSidecarServer(options: SidecarServerOptions): SidecarServer
       } else if (method === 'tasks.followup') {
         if (typeof params.id !== 'string' || typeof params.content !== 'string') throw new Error('task id and content are required')
         result = await runtime.runner.followUp(params.id, params.content, params.options as { relay?: boolean } | undefined)
+      } else if (method === 'tasks.followupQueueAdd') {
+        if (typeof params.id !== 'string') throw new Error('task id is required')
+        const input = parsePendingFollowUpAdd(jsonObject(params.input))
+        result = await runtime.runner.enqueuePendingFollowUp(params.id, input.content, input.relay === undefined ? undefined : { relay: input.relay })
+      } else if (method === 'tasks.followupQueueUpdate') {
+        if (typeof params.id !== 'string') throw new Error('task id is required')
+        const input = parsePendingFollowUpUpdate(params.itemId, params.content)
+        result = runtime.runner.updatePendingFollowUp(params.id, input.itemId, input.content)
+      } else if (method === 'tasks.followupQueueRemove') {
+        if (typeof params.id !== 'string') throw new Error('task id is required')
+        const input = parsePendingFollowUpRemove(params.itemId)
+        result = runtime.runner.removePendingFollowUp(params.id, input.itemId)
+      } else if (method === 'tasks.followupSendNow') {
+        if (typeof params.id !== 'string') throw new Error('task id is required')
+        result = await runtime.runner.sendFollowUpNow(params.id, parseSendFollowUpNow(jsonObject(params.input)))
       } else if (method === 'events.replay' || method === 'events.read') {
         const taskId = typeof params.taskId === 'string' ? params.taskId : ''
         if (!taskId) throw new Error('taskId is required')

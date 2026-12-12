@@ -1,6 +1,6 @@
 // 任务运行器：队列 + 生命周期 + 事件管道
 // 状态机：queued → running → done | failed | cancelled
-import { isThinkingLevel, PROTOCOL_ACTION_EVENT_TYPE, type ExecutionOwner, type ProtocolActionData, type Task, type TaskEvent, type ThinkingLevel, type ThinkingSource } from '../shared/types'
+import { isThinkingLevel, MAX_PENDING_FOLLOWUPS, MAX_PENDING_FOLLOWUP_CONTENT, PROTOCOL_ACTION_EVENT_TYPE, type ExecutionOwner, type PendingFollowUp, type ProtocolActionData, type Task, type TaskEvent, type ThinkingLevel, type ThinkingSource } from '../shared/types'
 import { nextEscalatedThinkingLevel, type TriageAssessInput, type TriageAssessResult } from '../shared/triage'
 import { deriveWorkspaceKeySync, isSubordinateActiveForLeader } from '../shared/team-evolution'
 import { DEFAULT_MAX_COUNCILS_PER_TASK } from '../shared/inner-council'
@@ -8,7 +8,7 @@ import { WORKSPACE_MEMORY_MAX_CREATES_PER_RUN } from '../shared/workspace-memory
 import { ruleMatchesRole, type EffectiveWorkspaceRule } from '../shared/workspace-rules'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
-import { type TaskExpectation, type TaskStore } from './store'
+import { sameExecutionOwner, type TaskExpectation, type TaskStore } from './store'
 import { createExecutionOwner } from './persistence'
 import type { AgentBackend, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnStamp, DelegationTransport, PermissionRequest, BackendTurnResult, SystemPromptMode } from './backends/types'
 import { runDelegationLoop, parseContinueMerged, stripContinue, parseDelegates, stripDelegates, stripRoundNotes, stripReviews, parseConsultsMerged, stripConsults, parseInvestigatesMerged, stripInvestigates, ancestorBudget, escapeProtocolLiterals, findUnmatchedConsultOpens, findUnmatchedInvestigateOpens, unmatchedConsultOpenReason, unmatchedInvestigateOpenReason, MAX_DEPTH, MAX_TOTAL_ROUNDS, type AgentLike, type DelegateCall, type ConsultCall, type InvestigateCall, type IssueCommentLike } from './delegate'
@@ -122,6 +122,9 @@ const SUMMARY_TURN_BUDGET_MS = 120_000
 /** 后端连接已死的特征：命中后丢弃内存会话、降级 resume 重建（不再需要重启应用） */
 const SESSION_DEAD_RE = /连接已关闭|进程退出|EPIPE|ENOTCONN|ECONNRESET|ECONNREFUSED|disconnected/i
 
+/** 兜底等待：立即发送中断后等旧回合收尾的 2s 上限（不无限等，防旧回合挂死拖住新追问） */
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
 export class TaskRunner {
   private store: TaskStore
   private backends: Map<string, AgentBackend>
@@ -183,6 +186,10 @@ export class TaskRunner {
   private meetingGuard: ((task: Task) => boolean) | null = null
   private activeRunsMap = new Map<string, Promise<unknown>>()
   private activeTurns = new Map<string, Promise<unknown>>()
+  /** 待发送队列自动派发守卫：任务 done 后正在逐条 drain 的 taskId 集合（防重入/关机暂停） */
+  private readonly pendingFollowUpDrains = new Set<string>()
+  /** 「立即发送」中断→续聊过渡守卫：同一任务瞬时只允许一次中断续聊 */
+  private readonly immediateFollowUps = new Set<string>()
   /** 本地回环 Per-Run MCP Server（惰性拉起，服务支持 delegationTransport='mcp' 的后端） */
   private readonly mcpServer = new McpDelegationServer()
   /** 运行中领队任务的当前委派轮数（供 MCP 上下文实时反映剩余轮数预算） */
@@ -405,6 +412,12 @@ export class TaskRunner {
         void this.cancel(child.id)
       }
     })
+    // 待发送队列 FIFO 自动派发：仅任务真正完成（done）时触发；failed/cancelled 保留队列
+    // 供用户手动处置（守卫细则见 maybeSchedulePendingFollowUpDrain）
+    this.pipeline.addSettleHook((task, outcome) => {
+      if (outcome !== 'done') return
+      this.maybeSchedulePendingFollowUpDrain(task.id)
+    })
     this.scheduler = new Scheduler(
       () => this.store.list().filter((task) => this.meetingGuardAllows(task)),
       () => ({ concurrency: this.opts().concurrency, workerConcurrency: this.opts().workerConcurrency }),
@@ -606,6 +619,9 @@ export class TaskRunner {
     // （台账已迁 execution/termination.ts，批次 5）
     this.termination.forgetTask(taskId)
     this.doomEscalatedTasks.delete(taskId)
+    // 待发送队列/立即发送守卫随任务移除清理（在途账由 pipeline.drop 统一清）
+    this.pendingFollowUpDrains.delete(taskId)
+    this.immediateFollowUps.delete(taskId)
     if (session) {
       await awaitCleanup(() => this.kernel.trackSessionRelease(session, workdir, async () => {
         await awaitCleanup(() => session.stop())
@@ -3010,10 +3026,279 @@ export class TaskRunner {
     return this.trackMap(this.activeTurns, taskId, executeTurn())
   }
 
+  // ---------------------------------------------------------------- 待发送队列（执行完成后自动发送）与立即发送（安全中断 + 保留会话续聊）
+
+  /** 追问正文公共校验：trim 非空 + 长度上限。返回错误文案，null = 合法 */
+  private validateFollowUpContent(content: string): string | null {
+    const text = content.trim()
+    if (!text) return '待发送内容不能为空'
+    if (text.length > MAX_PENDING_FOLLOWUP_CONTENT) return `待发送内容过长（最多 ${MAX_PENDING_FOLLOWUP_CONTENT} 字）`
+    return null
+  }
+
+  /** 待发送条目恢复（发送失败/中断失败时回插队头原位，绝不丢用户消息）。幂等：条目已被
+   *  用户并发改动（含重新入队同 id）时不覆盖。 */
+  private restorePendingFollowUp(taskId: string, item: PendingFollowUp, index: number, lastError: string) {
+    this.store.transaction((tx) => {
+      const current = tx.get(taskId)
+      if (!current) return
+      const list = current.pendingFollowUps ?? []
+      if (list.some((entry) => entry.id === item.id)) return
+      const next = list.slice()
+      next.splice(Math.min(Math.max(index, 0), next.length), 0, { ...item, lastError: lastError.slice(0, 240) })
+      tx.update(taskId, { pendingFollowUps: next })
+    })
+    this.pushTask(taskId)
+  }
+
+  /** 将追问加入待发送队列。执行/排队中（或 failed/cancelled 等暂不自动发送的态）一律排队；
+   *  提交瞬间任务恰好已完成且无待答选项栏、无接力后继时，直接发起追问（dispatched）。 */
+  async enqueuePendingFollowUp(taskId: string, content: string, opts?: { relay?: boolean }): Promise<import('../shared/contracts').PendingFollowUpAddResult> {
+    const contentError = this.validateFollowUpContent(content)
+    if (contentError) return { ok: false, error: contentError }
+    const task = this.store.get(taskId)
+    if (!task) return { ok: false, error: '任务不存在' }
+    if (task.parentTaskId) return { ok: false, error: '子任务不支持待发送追问，请在领队任务上操作' }
+    if (isOfficeTask(task)) return { ok: false, error: '办公室会话不支持待发送追问' }
+    if (task.council) return { ok: false, error: '脑内会议成员不支持待发送追问' }
+    if (!this.enforceMeetingGuard(task)) return { ok: false, error: '会议已停止或删除，会话不再恢复' }
+    const text = content.trim()
+    // done 快路径：点击瞬间任务恰好已完成（队列空、无待答选项栏、无接力后继）→ 不排队，直接续聊
+    let directDispatch = false
+    const queued = this.store.transaction((tx) => {
+      const current = tx.get(taskId)
+      if (!current) return null
+      if (current.status === 'done'
+        && (current.pendingFollowUps?.length ?? 0) === 0
+        && current.pendingQuestion?.status !== 'pending'
+        && !findHandoffSuccessor(tx.list(), current)) {
+        directDispatch = true
+        return null
+      }
+      const list = current.pendingFollowUps ?? []
+      if (list.length >= MAX_PENDING_FOLLOWUPS) return { full: true as const }
+      const item: PendingFollowUp = {
+        id: `pfu_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`,
+        content: text,
+        createdAt: Date.now(),
+        ...(opts?.relay === true ? { relay: true } : {})
+      }
+      tx.update(taskId, { pendingFollowUps: [...list, item] })
+      return { full: false as const, item }
+    })
+    if (directDispatch) {
+      let res: { ok: boolean; error?: string }
+      try { res = await this.followUp(taskId, text, { wait: false, relay: opts?.relay }) }
+      catch (error) { res = { ok: false, error: error instanceof Error ? error.message : String(error) } }
+      return { ok: res.ok, ...(res.error ? { error: res.error } : {}), dispatched: res.ok }
+    }
+    if (!queued) return { ok: false, error: '任务不存在' }
+    if (queued.full) return { ok: false, error: `待发送队列已满（最多 ${MAX_PENDING_FOLLOWUPS} 条）` }
+    this.pushTask(taskId)
+    return { ok: true, item: queued.item, queued: true }
+  }
+
+  /** 修改待发送队列中指定条目的正文（清除 lastError，保留队位） */
+  updatePendingFollowUp(taskId: string, itemId: string, content: string): { ok: boolean; error?: string } {
+    const contentError = this.validateFollowUpContent(content)
+    if (contentError) return { ok: false, error: contentError }
+    if (!this.store.get(taskId)) return { ok: false, error: '任务不存在' }
+    const text = content.trim()
+    let found = false
+    this.store.transaction((tx) => {
+      const current = tx.get(taskId)
+      const list = current?.pendingFollowUps ?? []
+      const index = list.findIndex((entry) => entry.id === itemId)
+      if (index < 0) return
+      const next = list.slice()
+      next[index] = { ...next[index], content: text, updatedAt: Date.now(), lastError: undefined }
+      tx.update(taskId, { pendingFollowUps: next })
+      found = true
+    })
+    if (!found) return { ok: false, error: '待发送消息不存在或已被发送' }
+    this.pushTask(taskId)
+    return { ok: true }
+  }
+
+  /** 移除待发送条目；省略 itemId = 清空该任务全部待发送 */
+  removePendingFollowUp(taskId: string, itemId?: string): { ok: boolean; error?: string } {
+    if (!this.store.get(taskId)) return { ok: false, error: '任务不存在' }
+    let ok = true
+    this.store.transaction((tx) => {
+      const current = tx.get(taskId)
+      if (!current) { ok = false; return }
+      if (itemId === undefined) {
+        // 清空整条队列：幂等成功（本就为空时无需写盘）
+        if (!current.pendingFollowUps?.length) return
+        tx.update(taskId, { pendingFollowUps: undefined })
+        return
+      }
+      const list = current.pendingFollowUps ?? []
+      const index = list.findIndex((entry) => entry.id === itemId)
+      if (index < 0) { ok = false; return }
+      const next = list.slice()
+      next.splice(index, 1)
+      tx.update(taskId, { pendingFollowUps: next.length ? next : undefined })
+    })
+    if (!ok) return { ok: false, error: '待发送消息不存在或已被发送' }
+    this.pushTask(taskId)
+    return { ok: true }
+  }
+
+  /** 立即发送追问：任务执行中先安全中断当前回合（保留会话上下文）再立即续聊。
+   *  支持正文直发（input.content）或从待发送队列挑指定条目（input.itemId），二选一。
+   *  已知不可续聊（不支持 resume / 会话未建立 / 尚在排队）时绝不中断正在跑的任务。 */
+  async sendFollowUpNow(taskId: string, input: import('../shared/contracts').SendFollowUpNowInput): Promise<import('../shared/contracts').SendFollowUpNowResult> {
+    if (this.immediateFollowUps.has(taskId)) return { ok: false, error: '正在中断当前回合，请稍候' }
+    const task = this.store.get(taskId)
+    if (!task) return { ok: false, error: '任务不存在' }
+    if (task.parentTaskId) return { ok: false, error: '子任务不支持待发送追问，请在领队任务上操作' }
+    if (isOfficeTask(task)) return { ok: false, error: '办公室会话不支持待发送追问' }
+    if (task.council) return { ok: false, error: '脑内会议成员不支持待发送追问' }
+    if (!this.enforceMeetingGuard(task)) return { ok: false, error: '会议已停止或删除，会话不再恢复' }
+    // 解析待发正文与 relay：itemId 从队列取，content 直接取输入
+    let targetContent = ''
+    let targetRelay = input.relay === true
+    if (input.itemId !== undefined) {
+      const item = (task.pendingFollowUps ?? []).find((entry) => entry.id === input.itemId)
+      if (!item) return { ok: false, error: '待发送消息不存在或已被发送' }
+      targetContent = item.content
+      if (input.relay === undefined) targetRelay = item.relay === true
+    } else {
+      const contentError = this.validateFollowUpContent(input.content ?? '')
+      if (contentError) return { ok: false, error: contentError }
+      targetContent = (input.content ?? '').trim()
+    }
+    const backend = this.backends.get(task.backend)
+    if (!backend) return { ok: false, error: '后端不可用' }
+    const wasRunning = task.status === 'running'
+    if (task.status === 'queued') return { ok: false, error: '任务尚未开始执行，请先加入待发送队列' }
+    if (wasRunning) {
+      // 中断前严格前置校验：已知不可续聊（后端不支持 resume / 会话还没建立）时绝不误杀
+      if (!backend.supportsResume) return { ok: false, error: `${backend.label} 不支持打断后立即续聊，请加入待发送等待本轮完成` }
+      if (!(this.kernel.sessionOf(taskId)?.sessionId || task.sessionId)) return { ok: false, error: '当前会话尚未建立完成，请稍候再立即发送，或先加入待发送队列' }
+    }
+    this.immediateFollowUps.add(taskId)
+    const pipelineKey = `${taskId}:immediate-followup`
+    this.pipeline.begin(pipelineKey)
+    try {
+      let removedItem: PendingFollowUp | undefined
+      let removedIndex = -1
+      if (input.itemId !== undefined) {
+        this.store.transaction((tx) => {
+          const current = tx.get(taskId)
+          const list = current?.pendingFollowUps ?? []
+          const index = list.findIndex((entry) => entry.id === input.itemId)
+          if (index < 0) return
+          removedItem = list[index]
+          removedIndex = index
+          const next = list.slice()
+          next.splice(index, 1)
+          tx.update(taskId, { pendingFollowUps: next.length ? next : undefined })
+        })
+        if (removedItem) this.pushTask(taskId)
+      }
+      if (wasRunning) {
+        // 捕获旧在途执行，等 cancel 与旧回合 finally 收尾完毕再开新回合，
+        // 防旧回合的清理逻辑反手误清即将启动的新追问状态
+        const activeWork = [this.activeRunsMap.get(taskId), this.activeTurns.get(taskId)].filter(Boolean)
+        const cancelled = await this.cancel(taskId, { reason: '立即发送新追问', preserveProviderSession: true, customNote: '⚡ 已中断当前回合，立即发送新追问' })
+        if (!cancelled.ok) {
+          if (removedItem) this.restorePendingFollowUp(taskId, removedItem, removedIndex, cancelled.error || '中断失败')
+          return { ok: false, error: cancelled.error }
+        }
+        await Promise.race([Promise.allSettled(activeWork), sleep(2_000)])
+        // cancel 的 settle 收尾会 endScope 清掉本方法的在途账；补回，保证 isIdle 不在
+        // 中断→续聊间隙闪烁为 true（followUp claim 后由 running 状态接棒）
+        if (!this.pipeline.has(pipelineKey)) this.pipeline.begin(pipelineKey)
+      }
+      let res: { ok: boolean; error?: string }
+      try {
+        res = await this.followUp(taskId, targetContent, {
+          wait: false,
+          relay: targetRelay,
+          ...(input.thinking !== undefined ? { thinking: input.thinking } : {}),
+          ...(input.thinkingSource !== undefined ? { thinkingSource: input.thinkingSource } : {}),
+          ...(input.thinkingReason !== undefined ? { thinkingReason: input.thinkingReason } : {}),
+          ...(input.skipTriage !== undefined ? { skipTriage: input.skipTriage } : {})
+        })
+      } catch (error) {
+        res = { ok: false, error: error instanceof Error ? error.message : String(error) }
+      }
+      if (!res.ok && removedItem) this.restorePendingFollowUp(taskId, removedItem, removedIndex, res.error || '立即发送失败')
+      return { ok: res.ok, ...(res.error ? { error: res.error } : {}), ...(wasRunning ? { interrupted: true } : {}) }
+    } finally {
+      this.pipeline.end(pipelineKey)
+      this.immediateFollowUps.delete(taskId)
+    }
+  }
+
+  /** done 收尾钩子：待发送队列非空时按 FIFO 逐条自动派发。严格暂停守卫——任何一条不满足
+   *  即不自动发送，队列原样保留供用户手动处置（立即发送 / 编辑 / 删除）。 */
+  private maybeSchedulePendingFollowUpDrain(taskId: string) {
+    if (this.shuttingDown || this.pendingFollowUpDrains.has(taskId) || this.immediateFollowUps.has(taskId)) return
+    const latest = this.store.get(taskId)
+    if (!latest?.pendingFollowUps?.length) return
+    if (latest.pendingQuestion?.status === 'pending') return
+    if (findHandoffSuccessor(this.store.list(), latest)) return
+    if (latest.parentTaskId || isOfficeTask(latest) || latest.council) return
+    if (!this.enforceMeetingGuard(latest)) return
+    // finalizeDone 落库后到下一回合 claim 之间无缝保活 isIdle() === false
+    this.pendingFollowUpDrains.add(taskId)
+    const pipelineKey = `${taskId}:pending-followup`
+    this.pipeline.begin(pipelineKey)
+    const expected = { status: 'done' as const, runId: latest.runId, executionOwner: latest.executionOwner }
+    const activeWork = [this.activeRunsMap.get(taskId), this.activeTurns.get(taskId)].filter(Boolean)
+    void (async () => {
+      try {
+        // 等旧 run()/executeTurn() 的 onFlowEnd 与 .finally() 全部收尾，再原子摘队头派发
+        await Promise.allSettled(activeWork)
+        await new Promise<void>((resolve) => queueMicrotask(resolve))
+        let head: PendingFollowUp
+        const popped = this.store.transaction((tx) => {
+          const current = tx.get(taskId)
+          if (!current) return null
+          if (current.status !== expected.status || current.runId !== expected.runId || !sameExecutionOwner(current.executionOwner, expected.executionOwner)) return null
+          if (current.pendingQuestion?.status === 'pending') return null
+          if (findHandoffSuccessor(tx.list(), current)) return null
+          const list = current.pendingFollowUps ?? []
+          if (!list.length) return null
+          const [first, ...rest] = list
+          tx.update(taskId, { pendingFollowUps: rest.length ? rest : undefined })
+          return first
+        })
+        if (!popped) return
+        head = popped
+        this.pushTask(taskId)
+        let res: { ok: boolean; error?: string }
+        try { res = await this.followUp(taskId, head.content, { wait: false, relay: head.relay }) }
+        catch (error) { res = { ok: false, error: error instanceof Error ? error.message : String(error) } }
+        if (!res.ok) {
+          // 放回队头并留时间线提示：自动发送失败 ≠ 丢弃，用户可立即发送/编辑/删除
+          this.store.transaction((tx) => {
+            const current = tx.get(taskId)
+            if (!current) return
+            const list = current.pendingFollowUps ?? []
+            if (list.some((entry) => entry.id === head.id)) return
+            tx.update(taskId, { pendingFollowUps: [{ ...head, lastError: (res.error || '自动发送失败').slice(0, 240) }, ...list] })
+          })
+          this.note(taskId, `⚠ 待发送追问未能自动发出：${res.error || '未知错误'}（已暂停保留在待发送队列）`)
+          this.pushTask(taskId)
+        }
+      } finally {
+        this.pendingFollowUpDrains.delete(taskId)
+        this.pipeline.end(pipelineKey)
+      }
+    })()
+  }
+
   /** 用户打断回执文案：note 存在 = 用户主动打断（reason 非空带原因，空 = 未填写）；
+   *  customNote 非空 = 调用方自带文案（如「立即发送」的 ⚡ 提示），替代默认「用户打断：…」；
    *  undefined = 系统/级联取消，不打标。 */
-  private interruptText(note?: { reason?: string }): string | undefined {
+  private interruptText(note?: { reason?: string; customNote?: string }): string | undefined {
     if (!note) return undefined
+    const custom = (note.customNote ?? '').trim()
+    if (custom) return custom
     const reason = (note.reason ?? '').trim()
     return reason ? `用户打断：${reason}` : '用户打断（未填写原因）'
   }
@@ -3023,9 +3308,12 @@ export class TaskRunner {
     return this.kernel.hasRetryTimer(taskId)
   }
 
-  async cancel(taskId: string, note?: { reason?: string }): Promise<{ ok: boolean; error?: string; warning?: string }> {
+  /** note.preserveProviderSession = 中断后立刻续聊（立即发送）专用：保留服务端可恢复会话
+   *  （有 detach 的适配器走 detach 而非 close），并确保 sessionId 已落盘供紧随的 followUp 取到。 */
+  async cancel(taskId: string, note?: { reason?: string; preserveProviderSession?: boolean; customNote?: string }): Promise<{ ok: boolean; error?: string; warning?: string }> {
     const task = this.store.get(taskId)
     if (!task) return { ok: false, error: '任务不存在' }
+    const preserveProviderSession = note?.preserveProviderSession === true
     if (task.pendingQuestion?.status === 'pending') {
       this.store.updateIf(taskId, { status: task.status, runId: task.runId, executionOwner: task.executionOwner }, { pendingQuestion: { ...task.pendingQuestion, status: 'cancelled', answeredAt: Date.now() } })
       this.pushTask(taskId)
@@ -3068,7 +3356,17 @@ export class TaskRunner {
       const claim = this.kernel.claimOf(taskId)
       if (!claim || !this.isCurrentRun(claim)) return { ok: false, error: '执行归属不在当前运行器，未取消任务' }
       const usage = aggregateUsage(this.store.readEvents(taskId, 0, Number.MAX_SAFE_INTEGER), this.store.get(taskId)?.backend)
-      const cancelled = this.store.updateIf(taskId, runCondition(claim), { status: 'cancelled', endedAt: Date.now(), ...(usage ? { usage } : {}), ...(interrupt || persistenceWarning ? { error: [interrupt, persistenceWarning].filter(Boolean).join('；') } : {}) })
+      // 立即发送路径：会话常在内存里、索引 sessionId 尚未回写（首回合未结束）——在同一
+      // 条件写中顺带落盘，保证紧随其后的 followUp 能拿到 sessionId 续聊
+      const persistSessionId = preserveProviderSession && session?.sessionId && !this.store.get(taskId)?.sessionId
+        ? { sessionId: session.sessionId }
+        : {}
+      const cancelled = this.store.updateIf(taskId, runCondition(claim), {
+        status: 'cancelled', endedAt: Date.now(),
+        ...(usage ? { usage } : {}),
+        ...(interrupt || persistenceWarning ? { error: [interrupt, persistenceWarning].filter(Boolean).join('；') } : {}),
+        ...persistSessionId
+      })
       if (!cancelled) return { ok: false, error: '任务状态已变化，取消未生效' }
       if (interrupt) this.note(taskId, interrupt, runIdentity(claim, { status: 'cancelled' }))
       // Resolve start/send races immediately. Waiting for the idle timeout would
@@ -3088,7 +3386,9 @@ export class TaskRunner {
       }
       if (session) await awaitCleanup(() => this.kernel.trackSessionRelease(session, sessionWorkdir, async () => {
         await awaitCleanup(() => session.stop())
-        await session.close()
+        // 立即发送路径：有 detach 的适配器（zcode / opencode-server）走 detach 保留服务端
+        // 可恢复会话，绝不 close——close 会销毁会话，紧随其后的续聊就断了上下文
+        await (preserveProviderSession && session.detach ? session.detach() : session.close())
       }), 4_000)
       this.store.flushEvents(taskId)
       return persistenceWarning ? { ok: true, warning: persistenceWarning } : { ok: true }
@@ -3143,6 +3443,8 @@ export class TaskRunner {
     this.doomEscalatedTasks.clear()
     this.runRoundCounters.clear()
     this.activeMeetingTurns.clear()
+    this.pendingFollowUpDrains.clear()
+    this.immediateFollowUps.clear()
     this.taskWorkspaceKeys.clear()
     this.taskWorkspaceRules.clear()
     this.taskLargeRepoHints.clear()

@@ -2,7 +2,7 @@ import { BrowserWindow, ipcMain } from 'electron'
 import { validateMove } from '../../shared/taskflow'
 import { aggregateUsage } from '../usage'
 import { deleteReportCopies, fileDiff, fileDiffFailure, removeWorktree, resolveRepositoryRoot, worktreePathKey } from '../git'
-import { parseUserQuestionSubmit, parseCancelReason, parseContent, parseFollowUpOptions, parseId, parseNonNegativeInteger, parsePermissionDecision, parseRepoRelativePath, parseTaskCreate, parseTaskStatus } from '../ipc-validation'
+import { parseUserQuestionSubmit, parseCancelReason, parseContent, parseFollowUpOptions, parseId, parseNonNegativeInteger, parsePendingFollowUpAdd, parsePendingFollowUpRemove, parsePendingFollowUpUpdate, parsePermissionDecision, parseRepoRelativePath, parseSendFollowUpNow, parseTaskCreate, parseTaskStatus } from '../ipc-validation'
 import type { IpcContext } from './context'
 import type { Task } from '../../shared/types'
 import { sameExecutionOwner } from '../store'
@@ -107,6 +107,40 @@ export function registerTaskIpc(ctx: IpcContext) {
       return ctx.meetingController.interject(meeting.id, text)
     }
     return ctx.runner.followUp(taskId, text, parsedOptions)
+  })
+  // 待发送追问四通道：入队（完成后自动发）/ 编辑 / 移除 / 立即发送（安全中断续聊）。
+  // 会议任务一律拒绝走队列——会议插话有自己的控制器协议。
+  ipcMain.handle('tasks:followup-queue-add', async (_e, id: unknown, input: unknown) => {
+    const taskId = parseId(id)
+    if (meetingForTask(taskId)) return { ok: false, error: '会议请直接使用会议插话功能' }
+    const parsed = parsePendingFollowUpAdd(input)
+    const result = await ctx.runner.enqueuePendingFollowUp(taskId, parsed.content, parsed.relay === undefined ? undefined : { relay: parsed.relay })
+    projectTasks()
+    return result
+  })
+  ipcMain.handle('tasks:followup-queue-update', (_e, id: unknown, itemId: unknown, content: unknown) => {
+    const taskId = parseId(id)
+    if (meetingForTask(taskId)) return { ok: false, error: '会议请直接使用会议插话功能' }
+    const parsed = parsePendingFollowUpUpdate(itemId, content)
+    const result = ctx.runner.updatePendingFollowUp(taskId, parsed.itemId, parsed.content)
+    projectTasks()
+    return result
+  })
+  ipcMain.handle('tasks:followup-queue-remove', (_e, id: unknown, itemId: unknown) => {
+    const taskId = parseId(id)
+    if (meetingForTask(taskId)) return { ok: false, error: '会议请直接使用会议插话功能' }
+    const parsed = parsePendingFollowUpRemove(itemId)
+    const result = ctx.runner.removePendingFollowUp(taskId, parsed.itemId)
+    projectTasks()
+    return result
+  })
+  ipcMain.handle('tasks:followup-send-now', async (_e, id: unknown, input: unknown) => {
+    const taskId = parseId(id)
+    if (meetingForTask(taskId)) return { ok: false, error: '会议请直接使用会议插话功能' }
+    const parsed = parseSendFollowUpNow(input)
+    const result = await ctx.runner.sendFollowUpNow(taskId, parsed)
+    projectTasks()
+    return result
   })
   ipcMain.handle('tasks:permission-respond', (_e, requestId: unknown, optionId: unknown, decision: unknown, requestToken: unknown) => ctx.runner.resolvePermission(parseId(requestId, 'requestId'), parseContent(optionId, 'optionId'), parsePermissionDecision(decision), requestToken === undefined ? undefined : parseId(requestToken, 'requestToken')))
   ipcMain.handle('tasks:permission-pending', (_e, taskId: unknown) => ctx.runner.pendingPermissions(parseId(taskId)))
