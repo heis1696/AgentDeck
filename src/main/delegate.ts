@@ -44,6 +44,7 @@ import {
   createWorktreeAtBranch,
   currentBranch,
   deleteBranch,
+  gitRangeStat,
   isBranchAncestor,
   isGitRepo,
   isLargeRepo,
@@ -94,6 +95,12 @@ export interface DelegateCall {
   thinking?: ThinkingLevel
   /** 非法 thinking 属性原文（仅留痕注记，绝不拒单） */
   invalidThinking?: string
+  /** 追问轮标记（MCP agentdeck_followup_worker 专用）：本条 call 是对既有子单的追问而非新派单 */
+  followUpChildId?: string
+  /** 追问前子单工作分支的 HEAD（隔离 worktree 单）：回灌据此算本轮增量 stat（gitRangeStat） */
+  preFollowUpSha?: string
+  /** 追问轮次（首轮子单=1，追问从 2 起）：报告副本轮次后缀（__t2）与回灌标识行用 */
+  followUpTurn?: number
 }
 
 /** thinking 属性解析：大小写不敏感匹配档位表（含超高 xhigh）；空/缺省视为未声明；非法值返回 invalid 原文（容错降级不拒单） */
@@ -591,6 +598,8 @@ export interface DelegationContext {
   /** 总结轮通路（独立实现）：对已终态子单的存活会话追加一轮 prompt→reply。
    *  返回 null = 无存活会话/后端不支持续轮；回合 !ok = 总结轮失败——调用方一律按 C 行为回退。 */
   sendChildSummaryTurn?: (childId: string, content: string) => Promise<BackendTurnResult | null>
+  /** 子单追问资格闸（MCP 模式回灌报告的「可追问」标注用；runner 注入，与追问工具同一判定） */
+  canFollowUpChild?: (child: Task) => { ok: boolean; reason?: string }
   /** 协议通道：mcp 时使用 MCP 瘦身回灌并跳过正文 XML 解析；缺省为 'prompt'（兼容既有调用方与 smoke） */
   transport?: 'mcp' | 'prompt'
   /** 注册本轮可审核与可查阅全文的子单报告表到 MCP Run 上下文 */
@@ -775,6 +784,9 @@ export interface ChildReportBodyInput {
   commitLossNote?: string
   /** 本单生效的思考强度（failed 单附注给领队，辅助改派时自然加码） */
   thinking?: ThinkingLevel
+  /** 追问本轮增量 stat（追问轮：preFollowUpSha..HEAD 的 gitRangeStat 产物）；在 gitSection
+   *  之后展示，与 error/pointers 同规过 escapeProtocolLiterals 转义（文件名是队员可控文本） */
+  followUpDeltaStat?: string
 }
 
 /** 终态落盘失败（commitAllDetailed failed）的报告标记文案：时间线注记之外的第二个可见面
@@ -812,6 +824,8 @@ export function buildChildReportBody(input: ChildReportBodyInput): string {
     if (input.status === 'failed' && input.sparseDirs?.length) parts.push(sparseScopeFailureNote(input.sparseDirs))
   }
   if (input.gitSection) parts.push(input.gitSection)
+  // 追问增量小节：紧跟累计 git 小节之后，领队一眼区分「本单全部改动」与「本轮追问新增」
+  if (input.followUpDeltaStat) parts.push(escapeProtocolLiterals(input.followUpDeltaStat))
   // 落盘失败标记：先于全文入口，领队读完状态就能看到。模板是系统文案，但内嵌的失败
   // 原因含 Git stderr（队员可控——文件名/路径/报错摘录都进得来），统一回灌入口对整条
   // 注记过序列内破坏转义（与 error/summary 同规）：失败原因里嵌的活协议标记不可解析
@@ -986,6 +1000,9 @@ export async function runDelegationLoop(
   let finalResponse = first.response
   let allChildren: string[] = []
   const reportedChildren = new Map<string, Task>()
+  /** 各子单最新审核结论（pass/fail，随每轮回灌更新）：集成段据此跳过 fail 废弃单
+   *  （不合并、工作分支保留待查）；追问收编该子单时清除旧结论，等追问后的新鲜审核 */
+  const reviewVerdicts = new Map<string, { verdict: 'pass' | 'fail'; note?: string }>()
   let round = 0
   if (isMcp) {
     ctx.drainMcpRoundActions?.()
@@ -1115,7 +1132,9 @@ export async function runDelegationLoop(
       let copyRel = ''
       let issueOk = false
       if (c.status !== 'cancelled' && task.workdir && hasRepo) {
-        const written = await writeReportCopy(task.workdir, id, reportCopyMarkdown({ childId: id, title: c.title, seq, status: c.status, runId: c.runId ?? '', finishedAt: Date.now(), body: fullBody }))
+        // 追问轮副本带轮次后缀（__t2）：首轮 <id>.md 不被覆盖（轮次版本化，GC 按 baseId 清理）
+        const turnSuffix = call?.followUpChildId && (call.followUpTurn ?? 2) >= 2 ? `__t${call.followUpTurn ?? 2}` : ''
+        const written = await writeReportCopy(task.workdir, id, reportCopyMarkdown({ childId: id, title: c.title, seq, status: c.status, runId: c.runId ?? '', finishedAt: Date.now(), body: fullBody }), turnSuffix)
         if (!active()) return
         if (written) copyRel = reportCopyRelPath(task.workdir, written)
         else note(`⚠ 收编单 #${seq} 的报告副本写入失败（领队工作区不可写），全文仅存 Issue 评论`)
@@ -1139,19 +1158,47 @@ export async function runDelegationLoop(
         if (!active()) return
         gitSection = buildGitReportSection(digest)
       }
+      // 追问轮增量 stat（preFollowUpSha..HEAD）：领队直接看到本轮追问新增了什么
+      let followUpDeltaStat: string | undefined
+      if (c.status === 'done' && c.worktree && c.workdir && call?.followUpChildId && call.preFollowUpSha) {
+        const range = await gitRangeStat(c.workdir, call.preFollowUpSha, 'HEAD')
+        if (!active()) return
+        if (range.ok) {
+          followUpDeltaStat = range.stat.trim()
+            ? `【追问增量】本轮追问新增文件改动：\n${range.stat}${range.truncated ? '\n…（增量清单截断）' : ''}`
+            : '【追问增量】本轮追问未产生新增文件改动'
+        }
+      }
       const body = buildChildReportBody({
         status: c.status,
         result: c.result,
         error: c.error,
         gitSection,
+        followUpDeltaStat,
         pointers: fullTextPointerLines(copyRel, issueOk, seq),
         sparseDirs: c.worktree?.sparseDirs,
         commitLossNote: tailCommitLosses.has(id) ? commitLossReportNote(tailCommitLosses.get(id)!) : undefined,
         thinking: c.thinking
       })
       const workerLabel = call?.to ?? c.agentId ?? c.backend
-      tailMcpReports.push({ seq, childId: id, worker: workerLabel, title: c.title, status: c.status, fullText: fullBody, ...(copyRel ? { copyPath: copyRel } : {}), reviewable: c.status === 'done' })
-      tailEntries.push(childReportEntry(workerLabel, c.status, seq, body))
+      const followMeta = isMcp && ctx.canFollowUpChild
+        ? (() => {
+            const gate = ctx.canFollowUpChild!(c)
+            return {
+              childId: id,
+              canFollowUp: gate.ok,
+              ...(gate.ok ? {} : (gate.reason ? { followUpUnavailableReason: gate.reason } : { followUpUnavailableReason: '当前状态不可追问' })),
+              ...(call?.followUpTurn && call.followUpTurn >= 2 ? { followUpTurn: call.followUpTurn } : {})
+            }
+          })()
+        : undefined
+      tailMcpReports.push({
+        seq, childId: id, worker: workerLabel, title: c.title, status: c.status, fullText: fullBody,
+        ...(copyRel ? { copyPath: copyRel } : {}),
+        reviewable: c.status === 'done',
+        ...(followMeta ? { canFollowUp: followMeta.canFollowUp, ...(followMeta.followUpUnavailableReason ? { followUpUnavailableReason: followMeta.followUpUnavailableReason } : {}) } : {})
+      })
+      tailEntries.push(childReportEntry(workerLabel, c.status, seq, body, followMeta))
       if (!allChildren.includes(id)) allChildren.push(id)
     }
     if (!tailEntries.length) return
@@ -1214,6 +1261,7 @@ export async function runDelegationLoop(
       acknowledgeRejections(rideAlong.length)
       runner.acknowledgeDelegateReceipts?.(taskId, runId, [...tailChildren.keys()])
       const mcpActions = isMcp ? ctx.drainMcpRoundActions?.() : undefined
+      for (const r of mcpActions?.reviews ?? []) reviewVerdicts.set(r.childId, { verdict: r.verdict, ...(r.note ? { note: r.note } : {}) })
       if (!isMcp) {
         for (const n of parseRoundNotes(turn.response)) {
           note(`领队评估：${n.outcome}${n.reason ? ' — ' + n.reason : ''}`)
@@ -1234,6 +1282,7 @@ export async function runDelegationLoop(
           continue
         }
         ctx.applyReview?.(id, review.verdict, review.note)
+        reviewVerdicts.set(id, { verdict: review.verdict, ...(review.note ? { note: review.note } : {}) })
         note(`单 #${seqNo} 审核${review.verdict === 'pass' ? '通过' : '退回'}${review.note ? `：${review.note}` : ''}`)
       }
       // 收编回灌回合里出现的新标记：不会再受理（预算已尽、循环即将退出），按已接单键
@@ -1435,9 +1484,11 @@ export async function runDelegationLoop(
         : `状态 ${c.status}${c.error ? ': ' + c.error : ''}`
       let copyAbs = ''
       if (task.workdir && hasRepo) {
+        // 追问轮副本带轮次后缀（__t2）：首轮 <id>.md 不被覆盖（轮次版本化，GC 按 baseId 清理）
+        const turnSuffix = call?.followUpChildId && (call.followUpTurn ?? 2) >= 2 ? `__t${call.followUpTurn ?? 2}` : ''
         const written = await writeReportCopy(task.workdir, id, reportCopyMarkdown({
           childId: id, title: c.title, seq, status: c.status, runId: c.runId ?? '', finishedAt: Date.now(), body: fullBody
-        }))
+        }), turnSuffix)
         if (!active()) return abandoned()
         if (written) copyAbs = written
         else note(`⚠ 单 #${seq} 的报告副本写入失败（领队工作区不可写），全文仅存 Issue 评论`)
@@ -1520,12 +1571,24 @@ export async function runDelegationLoop(
         if (!active()) return abandoned()
         gitSection = buildGitReportSection(digest)
       }
+      // 追问轮增量 stat（preFollowUpSha..HEAD）：领队直接看到本轮追问新增了什么
+      let followUpDeltaStat: string | undefined
+      if (c.status === 'done' && c.worktree && c.workdir && call?.followUpChildId && call.preFollowUpSha) {
+        const range = await gitRangeStat(c.workdir, call.preFollowUpSha, 'HEAD')
+        if (!active()) return abandoned()
+        if (range.ok) {
+          followUpDeltaStat = range.stat.trim()
+            ? `【追问增量】本轮追问新增文件改动：\n${range.stat}${range.truncated ? '\n…（增量清单截断）' : ''}`
+            : '【追问增量】本轮追问未产生新增文件改动'
+        }
+      }
       const full = fullTextEntries.get(id)
       const body = buildChildReportBody({
         status: c.status,
         result: c.result,
         error: c.error,
         gitSection,
+        followUpDeltaStat,
         pointers: full ? fullTextPointerLines(full.copyPath, full.issueOk, full.seq) : [],
         summary: summaryBodies.get(id),
         summaryFallbackNote: summaryFallbackNotes.get(id),
@@ -1534,6 +1597,18 @@ export async function runDelegationLoop(
         thinking: c.thinking
       })
       const workerLabel = call?.to ?? c.agentId ?? c.backend
+      // MCP 模式逐单计算「可追问」并随报告/回灌条目暴露（childReportEntry 第 5 参数仅此模式传 meta）
+      const followMeta = isMcp && ctx.canFollowUpChild
+        ? (() => {
+            const gate = ctx.canFollowUpChild!(c)
+            return {
+              childId: id,
+              canFollowUp: gate.ok,
+              ...(gate.ok ? {} : (gate.reason ? { followUpUnavailableReason: gate.reason } : { followUpUnavailableReason: '当前状态不可追问' })),
+              ...(call?.followUpTurn && call.followUpTurn >= 2 ? { followUpTurn: call.followUpTurn } : {})
+            }
+          })()
+        : undefined
       roundMcpReports.push({
         seq,
         childId: id,
@@ -1542,9 +1617,10 @@ export async function runDelegationLoop(
         status: c.status,
         fullText: full?.fullBody ?? (c.status === 'done' ? (c.result ?? '').trim() || '（无最终输出）' : `状态 ${c.status}${c.error ? ': ' + c.error : ''}`),
         ...(full?.copyPath ? { copyPath: full.copyPath } : {}),
-        reviewable: c.status === 'done'
+        reviewable: c.status === 'done',
+        ...(followMeta ? { canFollowUp: followMeta.canFollowUp, ...(followMeta.followUpUnavailableReason ? { followUpUnavailableReason: followMeta.followUpUnavailableReason } : {}) } : {})
       })
-      reportEntries.push(childReportEntry(workerLabel, c.status, seq, body))
+      reportEntries.push(childReportEntry(workerLabel, c.status, seq, body, followMeta))
     }
     // ---- 归池时机前移（nxii 根因——多轮派单时每单都等到集成段才归还，逐单付全量建树
     // 全款）：子单终态（commitAll 成功 + 全文双落 + 总结与报告采集之后）即尝试归池，同会话下一轮派单
@@ -1646,6 +1722,7 @@ export async function runDelegationLoop(
       // 仅确认本批 deliverIds 的送达，绝不误标仍在途单的 delegateDeliveredAt
       runner.acknowledgeDelegateReceipts?.(taskId, runId, deliverIds)
       const mcpActions = isMcp ? ctx.drainMcpRoundActions?.() : undefined
+      for (const r of mcpActions?.reviews ?? []) reviewVerdicts.set(r.childId, { verdict: r.verdict, ...(r.note ? { note: r.note } : {}) })
       if (!isMcp) {
         for (const n of parseRoundNotes(turn.response)) {
           note(`${roundNotePrefix}：${n.outcome}${n.reason ? ' — ' + n.reason : ''}`)
@@ -1668,6 +1745,7 @@ export async function runDelegationLoop(
           continue
         }
         ctx.applyReview?.(childId, review.verdict, review.note)
+        reviewVerdicts.set(childId, { verdict: review.verdict, ...(review.note ? { note: review.note } : {}) })
         note(`单 #${seq} 审核${review.verdict === 'pass' ? '通过' : '退回'}${review.note ? `：${review.note}` : ''}`)
       }
       scanTexts = [turn.delegationText ?? '', turn.response]
@@ -1755,6 +1833,7 @@ export async function runDelegationLoop(
         const problems: string[] = []
         let idx = 0
         let mergedCount = 0
+        let skippedFailCount = 0
         for (const cid of allChildren) {
           idx++
           const c = reportedChildren.get(cid)
@@ -1763,6 +1842,15 @@ export async function runDelegationLoop(
           //（恢复「cancelled 现场保持原样交人工」契约——不 merge、不 commitAll、不回收，
           // 半成品改动以未提交状态留在其 worktree，交由保留判定与人工处理）。
           if (c.status === 'cancelled') continue
+          // 审核 fail 且未翻盘的废弃单不并入集成分支（工作分支保留待查）：领队已裁决该单
+          // 不合格且未走追问返工翻盘（追问收编时会清掉旧 fail 等新鲜审核），强行合并会让
+          // 废弃改动顶掉替代实现——按 fail 语义跳过，现场与分支都留给人工排查或后续重派
+          const priorVerdict = reviewVerdicts.get(cid)
+          if (priorVerdict?.verdict === 'fail') {
+            skippedFailCount++
+            note(`单 #${idx} 审核为 fail（废弃单）不并入集成分支：工作分支 ${c.worktree?.branch || '（无元数据）'} 保留待查`)
+            continue
+          }
           // Every child write is bound to the exact child record this pass read:
           // a child that was re-run cannot receive a stale worktree conclusion.
           const capturedChild: TaskExpectation = { ...childIdentity(c), gitOperationToken: operation.token }
@@ -1939,7 +2027,7 @@ export async function runDelegationLoop(
           // 未提交改动（跨线合并是人/后续流程的事）——集成证据与 UI 说明必须亮明这一点
           const replayedFiles = [...reportedChildren.values()]
             .reduce((total, child) => total + (child.worktree?.replay?.files ?? 0), 0)
-          integrationNote = `改动已合入集成分支 ${integrationBranch}（基线 ${baseBranch}，${mergedCount} 个子任务${replayedFiles ? `；含领队回放基线 ${replayedFiles} 文件` : ''}${leaderDeliveryNote}），确认后可自行 merge`
+          integrationNote = `改动已合入集成分支 ${integrationBranch}（基线 ${baseBranch}，${mergedCount} 个子任务${skippedFailCount ? `；${skippedFailCount} 个 fail 废弃单未合入（工作分支保留待查）` : ''}${replayedFiles ? `；含领队回放基线 ${replayedFiles} 文件` : ''}${leaderDeliveryNote}），确认后可自行 merge`
           note(`集成完成 → ${integrationBranch}${replayedFiles ? `（含领队回放基线 ${replayedFiles} 文件）` : ''}`)
           // ---- 续链换基线：领队工作目录切到集成分支的托管 worktree ----
           // 只在首次集成成功（本轮基线还不是集成分支）时切换；用户当前分支/仓库根副本绝不改——

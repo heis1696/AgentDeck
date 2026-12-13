@@ -13,7 +13,7 @@ import { type TaskExpectation, type TaskStore } from './store'
 import { createExecutionOwner } from './persistence'
 import type { AgentBackend, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnStamp, DelegationTransport, PermissionRequest, BackendTurnResult, SystemPromptMode } from './backends/types'
 import { runDelegationLoop, parseContinueMerged, stripContinue, parseDelegates, stripDelegates, stripRoundNotes, stripReviews, parseConsultsMerged, stripConsults, parseInvestigatesMerged, stripInvestigates, ancestorBudget, escapeProtocolLiterals, findUnmatchedConsultOpens, findUnmatchedInvestigateOpens, unmatchedConsultOpenReason, unmatchedInvestigateOpenReason, MAX_DEPTH, MAX_TOTAL_ROUNDS, type AgentLike, type DelegateCall, type ConsultCall, type InvestigateCall, type IssueCommentLike } from './delegate'
-import { buildAgentPrompt, buildDelegationBlock, buildForkNativePrompt, buildForkSnapshotPrompt, buildHostFraming, buildFallbackMcpBrief, buildMcpDelegationBlock, buildTurnAnchor, buildWorkspaceMemoryIndexBlock, buildFamilyNotesBlock, buildFamilyNotesDeltaBlock, buildRelayOriginContextBlock, isCaptainLike, handoffNoteBlock, transferContextBlock, buildTransferReceiveCue, delegateRecoveryNotice, consultReplyFeedback, investigationFeedback, CONTINUE_BLOCK, MCP_CONTINUE_BLOCK, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type HostRoleKind, type HostWorkspaceKind } from './prompts'
+import { buildAgentPrompt, buildChildFollowUpPrompt, buildDelegationBlock, buildForkNativePrompt, buildForkSnapshotPrompt, buildHostFraming, buildFallbackMcpBrief, buildMcpDelegationBlock, buildTurnAnchor, buildWorkspaceMemoryIndexBlock, buildFamilyNotesBlock, buildFamilyNotesDeltaBlock, buildRelayOriginContextBlock, isCaptainLike, handoffNoteBlock, transferContextBlock, buildTransferReceiveCue, delegateRecoveryNotice, consultReplyFeedback, investigationFeedback, CONTINUE_BLOCK, MCP_CONTINUE_BLOCK, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type HostRoleKind, type HostWorkspaceKind } from './prompts'
 import { parseRelayConclusionMerged, relayConclusionTimelineText, stripRelayConclusion } from './relay-conclusion'
 import { McpDelegationServer, isAgentDeckMcpToolName, type McpRunBinding } from './mcp-delegation-server'
 import { buildForkSnapshotContext } from './fork'
@@ -23,7 +23,7 @@ import type { TeamEvolutionService } from './team-evolution'
 import type { InnerCouncilService } from './inner-council'
 import { isOfficeTask } from './agent-sessions'
 import { findHandoffSuccessor, prepareManualTaskStart, repeatsHandoffPhase } from './handoff'
-import { branchExists, createWorktreeAtBranch, inspectLargeRepoHint, reclaimWorktree, resolveRepositoryRoot, sameWorktreePath, type GitRepositoryProbeResult, type LargeRepoHint } from './git'
+import { branchExists, branchHead, createWorktreeAtBranch, inspectLargeRepoHint, reclaimWorktree, reopenWorktreeForBranch, resolveRepositoryRoot, sameWorktreePath, type GitRepositoryProbeResult, type LargeRepoHint } from './git'
 import { runCondition, runIdentity, TURN_ISOLATION_REQUIRED, RESUME_UNSUPPORTED_MESSAGE } from './execution/identity'
 import type { RunClaim, TurnRecord } from './execution/identity'
 import { SessionTurnRouter } from './execution/session-turn-router'
@@ -1136,6 +1136,19 @@ export class TaskRunner {
     })
   }
 
+  /** 子单追问资格闸（MCP 追问工具、回灌报告「可追问」标注与 followableChildren 三处共用）：
+   *  只讲可行动事实——终态要求、后端续聊能力、会话存活与工作分支元数据，领队据此改派或等待。 */
+  private childFollowUpGate(child: Task): { ok: boolean; reason?: string } {
+    if (child.suppressIssue) return { ok: false, reason: '只读调查子单不支持追问' }
+    if (child.status === 'cancelled') return { ok: false, reason: '已取消子单保留现场，不支持追问' }
+    if (child.status !== 'done' && child.status !== 'failed') return { ok: false, reason: '子单尚未终态（仍在执行中），等结果回灌后再追问' }
+    const backend = this.backends.get(child.backend)
+    if (!backend || backend.supportsResume !== true) return { ok: false, reason: `后端 ${child.backend} 不支持续聊，无法追问（可改派新单）` }
+    if (!child.sessionId) return { ok: false, reason: '子单会话已丢失（如应用重启），无法续聊追问（可改派新单）' }
+    if (child.worktree && !child.worktree.branch) return { ok: false, reason: '子单工作树缺少分支元数据，无法在原分支续聊追问' }
+    return { ok: true }
+  }
+
   private buildMcpRunBinding(taskId: string, claim: RunClaim, backend: AgentBackend): McpRunBinding {
     const expected = runCondition(claim)
     const getLiveContext = () => {
@@ -1300,6 +1313,24 @@ export class TaskRunner {
           familyId: family.familyId,
           ...(stageLabel ? { stageLabel } : {}),
           canConveneCouncil: host.canConveneCouncil,
+          ...(host.roleKind === 'leader' ? {
+            followableChildren: this.store.list()
+              .filter((c) => c.parentTaskId === taskId && c.delegateSourceRunId === claim.runId && !c.suppressIssue)
+              .map((c) => {
+                const gate = this.childFollowUpGate(c)
+                const agent = host.team.find((a) => a.id === c.agentId)
+                return {
+                  childTaskId: c.id,
+                  worker: agent?.name ?? c.agentId ?? c.backend,
+                  backend: c.backend,
+                  title: c.title,
+                  status: c.status,
+                  sharedWorkspace: agent?.sharedWorkspace === true,
+                  canFollowUp: gate.ok,
+                  ...(gate.reason ? { reason: gate.reason } : {})
+                }
+              })
+          } : {}),
           ...(this.taskLargeRepoHints.get(taskId) ? { largeRepoHint: this.taskLargeRepoHints.get(taskId) } : {}),
           ...(host.activeRules.length ? {
             userRules: host.activeRules.map((r) => ({
@@ -1357,6 +1388,199 @@ export class TaskRunner {
         const key = `${call.to}\n${call.prompt}`
         const consumed = this.delegateLedger.consumeDelegateRejectionByKey(taskId, claim.runId, key)
         return { ok: false, error: consumed ?? '派单被护栏拒绝（未建单）' }
+      },
+      followupWorker: async (call) => {
+        if (!this.isCurrentRun(claim)) return { ok: false, error: '当前运行已失效，追问未受理' }
+        const leaderTask = this.store.get(taskId)
+        if (!leaderTask) return { ok: false, error: '当前任务不存在，追问未受理' }
+        if (this.delegateLedger.isSpawnsSuspended(taskId)) return { ok: false, error: '委派已进入收尾阶段，不再受理追问' }
+        // 剩余轮数预算（兼查全链总轮数闸）：与 getContextSnapshot 同口径，双保险
+        const live = getLiveContext()
+        if (live) {
+          const { inherited, depth } = ancestorBudget(this.store, taskId)
+          const usedThisRun = this.runRoundCounters.get(taskId) ?? 0
+          const budget = Math.min(live.host.maxRounds, live.host.maxTotalRounds - inherited)
+          if (depth >= live.host.maxDepth || budget - usedThisRun <= 0) {
+            return { ok: false, error: '委派轮数预算已耗尽，不再受理追问；请直接完成或输出最终总结' }
+          }
+        }
+        const child = this.store.get(call.childTaskId)
+        if (!child || child.parentTaskId !== taskId || child.delegateSourceRunId !== claim.runId || child.suppressIssue) {
+          return { ok: false, error: `子单 ${call.childTaskId} 不属于本次运行的派发（或已废弃/归属已变化），不能追问` }
+        }
+        const team = this.getTeam?.() ?? []
+        const workerAgent = team.find((a) => a.id === child.agentId)
+        const workerName = workerAgent?.name ?? child.agentId ?? child.backend
+        const sharesLeaderWorkspace = workerAgent?.sharedWorkspace === true && !!leaderTask.workdir && !!child.workdir
+          && sameWorktreePath(child.workdir, leaderTask.workdir)
+        const isolated = !!child.worktree && !sharesLeaderWorkspace
+        // 同回合幂等去重与同单并发互斥先于状态闸：首条追问已受理时子单必然回到 running，
+        // 第二条相同指令若先过状态闸会被「尚未终态」误拒——在途追问必须命中去重回重用，
+        // 不同指令则被 followUpChildIds 互斥锁同步拒绝。
+        const reserve = this.delegateLedger.tryReserveFollowUp(taskId, child.id, call.prompt)
+        if (reserve.status === 'deduplicated') {
+          return { ok: true, childId: child.id, worker: workerName, status: child.status, isolatedWorktree: isolated, deduplicated: true }
+        }
+        if (reserve.status === 'conflict') {
+          return { ok: false, error: '同一子单本回合已发起另一条追问且尚未回灌（同单追问并发互斥）：请合并为一条追问，或等本轮结果回灌后再追问。' }
+        }
+        const key = reserve.key
+        const release = () => this.delegateLedger.releaseFollowUpReservation(taskId, child.id, key)
+        // 预约后再核最新状态：预约与闸之间零 await，但首条追问刚把子单带回 running 的窗口
+        // 会被状态闸拦下（不对在途子单重复追问）；拦截即释放预约，不留死锁占位。
+        const childNow = this.store.get(child.id)
+        if (!childNow) {
+          release()
+          return { ok: false, error: '该子单当前不可追问：子单已不存在' }
+        }
+        const gate = this.childFollowUpGate(childNow)
+        if (!gate.ok) {
+          release()
+          return { ok: false, error: `该子单当前不可追问：${gate.reason}` }
+        }
+        const expectedChild: TaskExpectation = {
+          status: childNow.status, runId: childNow.runId, executionOwner: childNow.executionOwner,
+          attempt: childNow.attempt, startedAt: childNow.startedAt, phaseIndex: childNow.phaseIndex,
+          workdir: childNow.workdir, workVersion: childNow.workVersion
+        }
+        // 异步启动（重开工作树 + followUp）：与 dispatchWorker 同款快答窗口，防大仓检出撞 MCP 超时
+        const started: Promise<
+          | { ok: true; childId: string; worker: string; status: string; isolatedWorktree: boolean; reusedSamePath?: boolean }
+          | { ok: false; error: string }
+        > = (async () => {
+          let preFollowUpSha = ''
+          let reopened: { path: string; metadata: Task['worktree']; reusedSamePath: boolean } | null = null
+          if (isolated && childNow.worktree) {
+            const worktree = childNow.worktree
+            const repoDir = worktree.repoDir || leaderTask.workdir
+            const branch = worktree.branch
+            if (!repoDir || !branch) {
+              release()
+              return { ok: false, error: '子单工作树缺少仓库或分支元数据，无法重开工作树追问' }
+            }
+            preFollowUpSha = await branchHead(repoDir, branch)
+            if (!this.isCurrentRun(claim)) {
+              release()
+              return { ok: false, error: '当前运行已失效，追问未受理' }
+            }
+            if (!preFollowUpSha) {
+              release()
+              return { ok: false, error: `子单工作分支 ${branch} 已不存在或无法定位，无法在原分支追问（可改派新单）` }
+            }
+            const operation = this.store.claimGitOperation([{ id: child.id, expected: expectedChild }])
+            if (!operation) {
+              release()
+              return { ok: false, error: '子单状态已变化（正被其他 Git 操作占用），追问未受理' }
+            }
+            type ReopenedTree = Extract<Awaited<ReturnType<typeof reopenWorktreeForBranch>>, { ok: true }>
+            let tree: ReopenedTree | null = null
+            try {
+              // requireSamePath 取**子单自己的后端**语义（resume 是否强绑定原 cwd），不是领队后端
+              const childBackend = this.backends.get(childNow.backend)
+              const r = await reopenWorktreeForBranch(repoDir, worktree.path, branch, worktree.baseSha, child.id, {
+                sparseDirs: worktree.sparseDirs,
+                replay: worktree.replay,
+                requireSamePath: childBackend?.resumeRequiresSameCwd === true
+              })
+              if (!r.ok) {
+                release()
+                return { ok: false, error: r.reason }
+              }
+              tree = r
+            } finally {
+              this.store.releaseGitOperation(operation)
+            }
+            // M1 拆两步（与续链基线切换同规）：operation 释放后零 await 立即落盘——
+            // operation 持有期内 store 禁止 workVersion 变化，而改 workdir 必然触发
+            // 自动 bump，落盘只能放在释放之后；失败则回滚刚重开的树（绝不删子分支）。
+            const persisted = this.store.updateIf(child.id, expectedChild, {
+              workdir: tree.path,
+              worktree: tree.metadata
+            })
+            if (!persisted) {
+              await reclaimWorktree(tree.path, {
+                repool: true,
+                expectedOwnerTaskId: child.id,
+                ...(tree.metadata.generationId ? { expectedGenerationId: tree.metadata.generationId } : {})
+              }).catch(() => {})
+              release()
+              return { ok: false, error: '子单状态已变化，追问未受理（重开的工作树已归池回收，子分支保留）' }
+            }
+            reopened = { path: tree.path, metadata: tree.metadata, reusedSamePath: tree.reusedSamePath }
+            this.note(taskId, tree.reusedSamePath
+              ? `追问重开工作树：原路径${tree.pooled ? '从复用池秒级检回' : '就地复用'}（${workerName}，检出 ${branch}）`
+              : `追问另开备用工作树检出原分支 ${branch}（原路径不可用；${workerName}）`, expected)
+          }
+          const followUpText = buildChildFollowUpPrompt(call.prompt, { sharedWorkspace: sharesLeaderWorkspace })
+          const followUpTurn = Math.max(2, this.store.readEvents(child.id).filter((e) => e.kind === 'user').length + 1)
+          const fu = await this.followUp(child.id, followUpText, {
+            wait: false,
+            skipTriage: !!call.thinking,
+            ...(call.thinking ? { thinking: call.thinking, thinkingSource: 'leader' as const, thinkingReason: call.reason || '领队追问指定' } : {})
+          })
+          if (!fu.ok || !this.isCurrentRun(claim)) {
+            // 启动失败/领队归属失效：刚重开的隔离树 best-effort 归池（绝不删子分支），释放预约
+            if (reopened) {
+              await reclaimWorktree(reopened.path, {
+                repool: true,
+                expectedOwnerTaskId: child.id,
+                ...(reopened.metadata?.generationId ? { expectedGenerationId: reopened.metadata.generationId } : {})
+              }).catch(() => {})
+            }
+            release()
+            return !fu.ok
+              ? { ok: false, error: `追问启动失败：${fu.error ?? '未知原因'}` }
+              : { ok: false, error: '当前运行已失效，追问结果不再回灌本回合' }
+          }
+          const enrichedCall: DelegateCall = {
+            to: workerName,
+            prompt: call.prompt,
+            ...(call.reason ? { reason: call.reason } : {}),
+            ...(call.summary ? { summary: true } : {}),
+            ...(call.thinking ? { thinking: call.thinking } : {}),
+            ...(call.invalidThinking ? { invalidThinking: call.invalidThinking } : {}),
+            followUpChildId: child.id,
+            ...(preFollowUpSha ? { preFollowUpSha } : {}),
+            followUpTurn
+          }
+          this.delegateLedger.recordExternalFollowUp(taskId, enrichedCall, child.id, key)
+          this.emitProtocolAction(
+            taskId,
+            {
+              kind: 'followup',
+              to: workerName,
+              childId: child.id,
+              ...(call.reason ? { reason: call.reason } : {}),
+              prompt: call.prompt,
+              ...(call.thinking ? { thinking: call.thinking } : {}),
+              ...(isolated ? { isolatedWorktree: true } : {})
+            },
+            `🔁 追问 → ${workerName}（第 ${followUpTurn} 轮）${call.reason ? `（${call.reason}）` : ''}：${call.prompt.slice(0, 80).replace(/\n/g, ' ')}`,
+            expected
+          )
+          const latestChild = this.store.get(child.id)
+          return {
+            ok: true,
+            childId: child.id,
+            worker: workerName,
+            status: latestChild?.status ?? 'running',
+            isolatedWorktree: isolated,
+            ...(reopened?.reusedSamePath ? { reusedSamePath: true } : {})
+          }
+        })()
+        const guarded = started.catch((error): { ok: false; error: string } => {
+          this.delegateLedger.releaseFollowUpReservation(taskId, child.id, key)
+          const msg = error instanceof Error ? error.message : String(error)
+          this.note(taskId, `⚠ 追问启动异常（${msg}），预约已释放`, expected)
+          return { ok: false, error: `追问启动异常：${msg}` }
+        })
+        this.delegateLedger.trackPendingExternalSpawn(taskId, guarded)
+        const ack = await raceDispatchAck(guarded)
+        if (ack === undefined) {
+          this.note(taskId, `⚡ 已受理追问：${workerName} ← ${call.prompt.slice(0, 50).replace(/\n/g, ' ')}${call.prompt.length > 50 ? '…' : ''}（工作树重开中，稍后自动在原单会话续聊）`, expected)
+          return { ok: true, pending: true, childId: child.id, worker: workerName, status: 'preparing', isolatedWorktree: isolated }
+        }
+        return ack
       },
       submitReview: ({ childId, seq, verdict, note }) => {
         if (!this.isCurrentRun(claim)) return { ok: false, error: '当前运行已失效' }
@@ -1717,6 +1941,8 @@ export class TaskRunner {
           applyReview: (childId, verdict, note) => this.applyChildReview(childId, verdict, note),
           addIssueComment: (issueId, text) => this.addIssueComment(issueId, text),
           sendChildSummaryTurn: (childId, content) => this.sendChildSummaryTurn(childId, content),
+          // 回灌报告「可追问」标注与 MCP followableChildren 共用同一资格闸
+          canFollowUpChild: (child) => this.childFollowUpGate(child),
           transport: isMcp ? 'mcp' : 'prompt',
           ...(isMcp ? {
             setMcpActiveReports: (reports) => this.mcpServer.setActiveReports(taskId, claim.runId, reports),
@@ -2900,6 +3126,9 @@ export class TaskRunner {
         // phase. Advance the phase index so maxRuns/runCount account for
         // continuation turns instead of remaining pinned at phase zero.
         ...(task.goalId ? { phaseIndex: (task.phaseIndex ?? 0) + 1 } : {}),
+        // 对子单追问（领队经 agentdeck_followup_worker 发起）时清掉上一轮的交付标记：
+        // 崩溃恢复对账据此知道新追问的结果尚未交付领队，重启后按未确认派单回执兜底。
+        ...(task.parentTaskId ? { delegateDeliveredAt: undefined } : {}),
         ...(opts?.thinking ? {
           thinking: opts.thinking,
           thinkingSource: opts.thinkingSource ?? 'user',

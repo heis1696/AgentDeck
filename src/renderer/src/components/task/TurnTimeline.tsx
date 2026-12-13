@@ -1,6 +1,6 @@
 import { AlertCircle, ArrowDown, Check, ChevronDown, ChevronRight, ChevronUp, Copy, Search, Terminal, Undo2, X, Zap } from 'lucide-react'
 import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react'
-import { ConsultCard, ContinueCard, CouncilCard, DelegateCard, FamilyNoteChip, InvestigateCard, Markdown, RelayConclusionCard, ReviewChip, RoundChip, renderStreamingMarkers } from '../Markdown'
+import { ConsultCard, ContinueCard, CouncilCard, DelegateCard, FamilyNoteChip, FollowUpCard, InvestigateCard, Markdown, RelayConclusionCard, ReviewChip, RoundChip, renderStreamingMarkers } from '../Markdown'
 import { bridge, fmtClockTime, fmtDuration, fmtFullTime, fmtTime } from '../../api'
 import { PARKED_QUEUED_LABEL } from '../../labels'
 import type { ProtocolActionData, Task, TaskEvent } from '../../../../shared/types'
@@ -123,8 +123,13 @@ function turnTime(turn: Turn): number {
   return 0
 }
 
-function matchChildForAction(childTasks: readonly Task[] | undefined, prompt: string, to: string): Task | undefined {
+function matchChildForAction(childTasks: readonly Task[] | undefined, prompt: string, to: string, childId?: string): Task | undefined {
   if (!childTasks?.length) return undefined
+  // 结构化动作带 childId 时优先按 id 精确匹配，绕开 prompt 前缀模糊比对的误命中
+  if (childId) {
+    const byId = childTasks.find((item) => item.id === childId)
+    if (byId) return byId
+  }
   const needle = prompt.trim().slice(0, 60)
   if (needle) {
     const byPrompt = childTasks.find((item) => item.prompt.includes(needle) || needle.includes(item.prompt.trim().slice(0, 60)))
@@ -151,9 +156,22 @@ const ProtocolActionCard = memo(function ProtocolActionCard({ action }: { action
         </div>)}
       </div>
     case 'delegate': {
-      const child = matchChildForAction(childTasks, action.prompt, action.to)
+      const child = matchChildForAction(childTasks, action.prompt, action.to, action.childId)
       return (
         <DelegateCard
+          to={action.to}
+          reason={action.reason}
+          prompt={action.prompt}
+          status={child?.status}
+          onEnter={child && onFocusNode ? () => onFocusNode(child.id) : undefined}
+          onSplit={child && onPinSplit ? () => onPinSplit(child.id, child.title) : undefined}
+        />
+      )
+    }
+    case 'followup': {
+      const child = matchChildForAction(childTasks, action.prompt, action.to, action.childId)
+      return (
+        <FollowUpCard
           to={action.to}
           reason={action.reason}
           prompt={action.prompt}
@@ -501,7 +519,7 @@ function turnSearchText(turn: Turn): string {
     if (item.type === 'final' || item.type === 'text') parts.push(item.text)
     else if (item.type === 'action') {
       const a = item.action
-      if (a.kind === 'delegate' || a.kind === 'consult' || a.kind === 'investigate') {
+      if (a.kind === 'delegate' || a.kind === 'consult' || a.kind === 'investigate' || a.kind === 'followup') {
         parts.push(a.to, a.reason ?? '', a.prompt)
       } else if (a.kind === 'continue') {
         parts.push(a.start, a.brief)

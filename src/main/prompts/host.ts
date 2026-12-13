@@ -202,6 +202,7 @@ export function buildHostFraming(input: HostFramingInput): string {
         .join('；')
       toolLines.push(`- 初始可驱使队员：${rosterBrief}${maxRounds ? `（单领队轮数上限 ${maxRounds} 轮；动态调整编制后以首条消息、状态锚点与 \`agentdeck_context\` 为准）` : '（动态调整编制后以首条消息、状态锚点与 `agentdeck_context` 为准）'}`)
       toolLines.push('- 派单请调用 `agentdeck_dispatch_worker`：支持对同一队员在同回合并行派发多张不同指令的子单（各自独立会话与隔离 worktree）；校验结果同步返回、可当场改派。派发细节见下方派发约定；全部派完后直接结束回复，系统会在子单全部终态后自动回灌；期间若有子单提前失败，失败单会先行回灌供你及时处理（其余在途子单继续推进）。')
+      toolLines.push('- 追问既有子单请调用 `agentdeck_followup_worker({ childTaskId, prompt })`：仅用于同一子单的延续工作——同单返工、审核 fail 后补改、追问报告细节或只读审码复核（复用原会话与原分支线性追加提交）。独立新需求或可并行的新模块必须用 `agentdeck_dispatch_worker` 派新单：追问会把工作串行化并污染原单上下文，并行机会值得新单独立跑。审核 fail 且未翻盘为 pass 的废弃单，集成时会自动跳过合入（工作分支保留待查）。可追问的子单在回灌报告里有 [子单标识] 行标注；是否可追问取决于后端续聊能力与会话存活，以运行时返回为准。')
       toolLines.push('- 收到队员结果回灌后：用 `agentdeck_submit_review` 审核 done 子单，用 `agentdeck_read_report` 翻阅超长报告全文，可选用 `agentdeck_record_round` 记录本轮评估。')
       if (peers.length > 0) {
         toolLines.push(`- 跨队长咨询（只要意见不派活）：可调用 \`agentdeck_consult_captain\`，对象：${peers.map((p) => `${p.name}（${p.backend}）`).join('、')}。`)
@@ -307,7 +308,7 @@ ${roster}
 【AgentDeck MCP 派发约定】
 调用 \`agentdeck_dispatch_worker\` 派发子任务（可同回合多次调用并行推进，也支持对同一队员同回合并行派发多张不同指令的子单）：
 - 何时派单：多模块/多文件可并行推进、适合不同模型或队员专长（如快速编码、只读代码审查）、或可拆成独立隔离 worktree 子任务的工作，优先调用 \`agentdeck_dispatch_worker\` 并行派发，避免自己单兵串行包揽；单点琐碎小改动直接自己做。
-- 任务属性：每张子单拥有独立会话与隔离 worktree（只读协作队员共享你的工作区），改动终态经集成分支合入；通信单向一次性，已派出无法中途补话。
+- 任务属性：每张子单拥有独立会话与隔离 worktree（只读协作队员共享你的工作区），改动终态经集成分支合入。执行中无法中途打断补话；子单终态回灌后可按需调用 \`agentdeck_followup_worker\` 对原单追问/返工/复审（复用原会话与原分支线性追加），独立新任务仍用 \`agentdeck_dispatch_worker\` 并行派新单。
 - 指令只写增量与仓库相对路径：系统会自动附带你的任务原文前 ${CHILD_BACKGROUND_MAX} 字作为背景，超长时把本单关键约束写进 \`prompt\`。
 - 回灌规则：子单结果不超过 ${REPORT_INLINE_MAX} 字时整段回灌；超过时回灌 git 改动摘录，需要读完整报告时调用 \`agentdeck_read_report\`，预计结果很长且只需压缩结论时传 \`summary: true\`。
 - 可选参数：大仓只触达明确目录时可传 \`sparse: ["目录1", "目录2"]\`；复杂任务可传 \`thinking\` 覆盖队员思考强度。
@@ -432,11 +433,12 @@ export function buildMcpReportFeedback(
   const header = mode === 'final'
     ? `${REPORT_PROMPT_HEADER}\n\n【预算收尾】委派轮数预算已用完；以下是循环结束前收编完成的队员结果，此后不再受理新派单。`
     : REPORT_PROMPT_HEADER
+  const followUpGuide = '审核为 fail 的单若需原分支原上下文修补，优先调用 `agentdeck_followup_worker({ childTaskId, prompt })` 追问原单返工（修好并审核 pass 后才会合入集成分支）；若废弃重做则用 `agentdeck_dispatch_worker` 改派新单（fail 的废弃单集成时自动跳过合入）。对只读审码或汇报细节有追问，也可调用 `agentdeck_followup_worker`。'
   const step3 = mode === 'final'
     ? '3. 委派轮数预算已用完：不要再调用 `agentdeck_dispatch_worker`。直接输出最终总结；审核为 fail 或未完成的工作，自己补做或在总结里列为未完成。'
     : mode === 'rejects'
-      ? '3. 还有工作就调用 `agentdeck_dispatch_worker` 继续派单（包括按拒因改派），派完本批直接结束回复；确认没有遗留工作再输出最终总结。'
-      : '3. 还有工作就调用 `agentdeck_dispatch_worker` 继续派单并在派完后直接结束回复；全部完成则直接输出最终总结。审核为 fail 的单需要改派、自己修复或在总结里列为未完成。'
+      ? `3. 还有工作就调用 \`agentdeck_dispatch_worker\` 继续派单（包括按拒因改派），派完本批直接结束回复；确认没有遗留工作再输出最终总结。${followUpGuide}`
+      : `3. 还有工作就调用 \`agentdeck_dispatch_worker\` 继续派单并在派完后直接结束回复；全部完成则直接输出最终总结。${followUpGuide}`
   const next = [
     '【下一步】',
     '1. 对上面每个状态为 done 的子单调用 `agentdeck_submit_review({ seq, verdict: "pass" | "fail", note })` 给出审核结论（`seq` 取报告标题里的单号数字，如单号 #1 传 `1`）；需要阅读超长全文时调用 `agentdeck_read_report({ seq })`。',

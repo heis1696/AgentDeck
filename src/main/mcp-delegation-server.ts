@@ -69,6 +69,7 @@ export const AGENTDECK_MCP_TOOLS = {
   askUser: 'agentdeck_ask_user',
   context: 'agentdeck_context',
   dispatchWorker: 'agentdeck_dispatch_worker',
+  followupWorker: 'agentdeck_followup_worker',
   submitReview: 'agentdeck_submit_review',
   readReport: 'agentdeck_read_report',
   recordRound: 'agentdeck_record_round',
@@ -131,6 +132,9 @@ export interface McpActiveReportEntry {
   fullText: string
   copyPath?: string
   reviewable: boolean
+  /** MCP 追问面：该子单当前是否可被 agentdeck_followup_worker 追问（随报告逐单计算） */
+  canFollowUp?: boolean
+  followUpUnavailableReason?: string
 }
 
 /** 单个回合内经 MCP 通道收集的结构化动作台账（回合末由 runner / runDelegationLoop 消费） */
@@ -196,6 +200,13 @@ export interface McpRunBinding {
   dispatchWorker(call: DelegateCall): Promise<
     | { ok: true; childId: string; worker: string; status: string; isolatedWorktree: boolean; deduplicated?: boolean }
     | { ok: true; pending: true; worker: string; status: 'preparing'; isolatedWorktree: boolean }
+    | { ok: false; error: string }
+  >
+  /** 追问既有子单（同单返工/追问/复审）：与 dispatchWorker 同构的同步快答——校验+异步入队，
+   *  快答窗口内回启动结果，超窗回 pending（已受理·准备中），绝不阻塞撞客户端超时 */
+  followupWorker?(call: { childTaskId: string; prompt: string; reason?: string; summary?: boolean; thinking?: ThinkingLevel; invalidThinking?: string }): Promise<
+    | { ok: true; childId: string; worker: string; status: string; isolatedWorktree: boolean; reusedSamePath?: boolean; deduplicated?: boolean }
+    | { ok: true; pending: true; childId: string; worker: string; status: 'preparing'; isolatedWorktree: boolean }
     | { ok: false; error: string }
   >
   /** 审核已完成子单：立刻落看板状态 */
@@ -391,6 +402,26 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
           limit: { type: 'integer', minimum: 200, maximum: MAX_REPORT_CHUNK_CHARS, description: `可选：本次读取字符数，默认 ${DEFAULT_REPORT_CHUNK_CHARS}，上限 ${MAX_REPORT_CHUNK_CHARS}` }
         },
         required: ['seq'],
+        additionalProperties: false
+      }
+    })
+
+    // followup_worker 与 submit_review/read_report 同规：schema 不含动态单号/队员名/id，
+    // 跨回合 tools/list 逐字节稳定（保护 Prompt Cache）；目标子单合法性在 tools/call 运行时校验，
+    // 拒因附带 followableChildren 列表供当场纠偏。
+    tools.push({
+      name: AGENTDECK_MCP_TOOLS.followupWorker,
+      description: '追问（续聊）一个你自己已派出的既有子单：同单返工、审核 fail 后补改、追问报告细节或只读审码复核——复用原会话与原工作分支线性追加提交，结果照常回灌。仅用于同一子单的延续工作；独立新任务或可并行的新模块必须用 agentdeck_dispatch_worker 派新单（追问会把工作串行化并污染原单上下文）。childTaskId 见回灌报告的 [子单标识] 行或 agentdeck_context 的 followableChildren；是否可追问取决于后端续聊能力与会话存活，被拒时会返回可行动原因。审核 fail 且未翻盘为 pass 的废弃单，集成时自动跳过合入。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          childTaskId: { type: 'string', description: '目标子单任务 id（回灌报告 [子单标识] 行的 childTaskId，或 agentdeck_context.followableChildren）' },
+          prompt: { type: 'string', description: '本轮追问指令（在原单上下文上继续：目标、专属约束、验收要点；文件一律写仓库相对路径，不要重做首轮已完成的工作）' },
+          reason: { type: 'string', description: '可选：一句话说明追问原因（展示在任务时间线，便于人理解调度）' },
+          summary: { type: 'boolean', description: '可选：预计结果超 2000 字且需要直接读压缩结论时设为 true' },
+          thinking: { type: 'string', enum: ['off', 'low', 'medium', 'high', 'xhigh', 'max'], description: '可选：覆盖本次追问的思考强度' }
+        },
+        required: ['childTaskId', 'prompt'],
         additionalProperties: false
       }
     })
@@ -802,7 +833,8 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
               name: p.name,
               backend: p.backend,
               role: p.role ?? ''
-            }))
+            })),
+            ...(snap.followableChildren?.length ? { followableChildren: snap.followableChildren } : {})
           } : null,
           activeReports: [...entry.activeReports.values()].map((r) => ({
             seq: r.seq,
@@ -810,6 +842,9 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
             title: r.title,
             status: r.status,
             reviewable: r.reviewable,
+            childTaskId: r.childId,
+            canFollowUp: r.canFollowUp === true,
+            ...(r.followUpUnavailableReason ? { followUpUnavailableReason: r.followUpUnavailableReason } : {}),
             fullChars: r.fullText.length
           })),
           canHandoff: snap.canHandoff,
@@ -902,6 +937,78 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
           nextStep: res.deduplicated
             ? '完全相同的派单已在队列中，未重复建单。请继续提交其余新派单或结束当前回复等待回灌。'
             : '已异步派单并在后台执行。请继续提交本批其余派单（如有）；本批全部派完后请直接结束当前回复，不要轮询等待，AgentDeck 会在全部子任务结束后自动开启下一轮汇总回灌结果。期间若有子单提前失败，失败单会先行回灌供你及时处理（其余子单继续推进，全部结束后统一回灌）。'
+        }
+      }
+    }
+
+    case AGENTDECK_MCP_TOOLS.followupWorker: {
+      if (snap.roleKind !== 'leader' || !entry.binding.followupWorker) {
+        return { isError: true, payload: { accepted: false, error: '只有领队任务可追问既有子单。' } }
+      }
+      if (snap.spawnsSuspended || snap.remainingRounds <= 0) {
+        return { isError: true, payload: { accepted: false, error: '当前委派轮数预算已耗尽或已进入收尾阶段，不再受理追问；请直接完成或输出最终总结。' } }
+      }
+      const childTaskId = typeof args.childTaskId === 'string' ? args.childTaskId.trim() : ''
+      const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : ''
+      if (!childTaskId || !prompt) {
+        return {
+          isError: true,
+          payload: {
+            accepted: false,
+            error: '参数缺失：childTaskId 与 prompt 均必须为非空字符串。',
+            ...(snap.followableChildren?.length ? { followableChildren: snap.followableChildren } : {})
+          }
+        }
+      }
+      const reason = typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : undefined
+      const summary = args.summary === true
+      const { thinking, invalidThinking } = parseThinkingArg(args.thinking)
+      const res = await entry.binding.followupWorker({
+        childTaskId,
+        prompt,
+        ...(reason ? { reason } : {}),
+        ...(summary ? { summary: true } : {}),
+        ...(thinking ? { thinking } : {}),
+        ...(invalidThinking ? { invalidThinking } : {})
+      })
+      if (!res.ok) {
+        return {
+          isError: true,
+          payload: {
+            accepted: false,
+            error: res.error,
+            ...(snap.followableChildren?.length ? { followableChildren: snap.followableChildren } : {}),
+            hint: '本条追问未受理（原单会话未动）。请按错误原因改用正确的 childTaskId、改派新单或自行处理。'
+          }
+        }
+      }
+      if ('pending' in res) {
+        return {
+          isError: false,
+          payload: {
+            accepted: true,
+            pending: true,
+            childTaskId: res.childId,
+            worker: res.worker,
+            status: res.status,
+            isolatedWorktree: res.isolatedWorktree,
+            nextStep: '追问已受理，正在后台准备（隔离工作树按需重开可能需要时间）；准备完成后自动在原单会话续聊，结果照常回灌。不要重复追问，也不要轮询等待；请直接结束当前回复。'
+          }
+        }
+      }
+      return {
+        isError: false,
+        payload: {
+          accepted: true,
+          ...(res.deduplicated ? { deduplicated: true } : {}),
+          ...(res.reusedSamePath ? { reusedSamePath: true } : {}),
+          childTaskId: res.childId,
+          worker: res.worker,
+          status: res.status,
+          isolatedWorktree: res.isolatedWorktree,
+          nextStep: res.deduplicated
+            ? '完全相同的追问已在队列中，未重复发起。请直接结束当前回复，等待追问结果回灌。'
+            : '追问已在原单会话异步续聊。请直接结束当前回复，不要轮询等待；AgentDeck 会在追问完成后自动把结果回灌给你（含本轮增量改动摘录）。'
         }
       }
     }

@@ -2031,7 +2031,8 @@ html:root :is(.detail-body, .result, .git-pane, .issue-timeline, .float-window)
 .continue-card,
 .delegate-card-consult,
 .delegate-card-investigate,
-.delegate-card-council {
+.delegate-card-council,
+.delegate-card-followup {
   border-left: 1px solid var(--border-subtle);
   background: var(--chat-card-bg);
 }
@@ -2050,6 +2051,10 @@ html:root :is(.detail-body, .result, .git-pane, .issue-timeline, .float-window)
 .delegate-card-investigate .delegate-card-tag {
   background: var(--status-queued-bg);
   color: var(--status-queued-fg);
+}
+.delegate-card-followup .delegate-card-tag {
+  background: var(--violet-soft);
+  color: var(--violet);
 }
 .continue-card-tag {
   padding: 1px 6px;
