@@ -224,6 +224,8 @@ export function createAgyBackend(): AgentBackend {
       }
     }
     const trimmedModel = model?.trim() || ''
+    /** 当前活跃模型（初始取 model 入参；init / 旁路 transcript 直报时更新，供窗口上限与上报标注） */
+    let activeModel = trimmedModel
     const effort = thinking && (!trimmedModel || !hasExplicitEffort(trimmedModel)) ? agyEffortLevel(thinking, thinkingProtocol) : undefined
     const args = [
       '--input-format', 'stream-json',
@@ -263,6 +265,29 @@ export function createAgyBackend(): AgentBackend {
     let anonymousStepSeq = -1
     /** 按 step_index 去重记录本轮 DONE 步骤的增量用量（避免 result.usage 跨轮累计导致重复计费） */
     const stepUsages = new Map<number, StepUsageTotals>()
+    /** 已上报过上下文占用的步骤（stdout 与 transcript 旁路对同一步骤只报一次） */
+    const contextUsageSteps = new Set<number>()
+    /**
+     * 实时上报单步上下文占用。实测 agy 的 `input_tokens` 是**未命中缓存的增量输入**
+     * （不含 cache_read_tokens），因此当步真实上下文占用 = input + cache_read + output。
+     */
+    const reportStepContextUsage = (stepIndex: number | undefined, usage: StepUsageTotals) => {
+      if (stepIndex !== undefined) {
+        if (contextUsageSteps.has(stepIndex)) return
+        contextUsageSteps.add(stepIndex)
+      }
+      const totalInput = usage.inputTokens + usage.cacheReadTokens
+      const usedTokens = totalInput + usage.outputTokens
+      if (usedTokens <= 0) return
+      events.onContextUsage?.({
+        usedTokens,
+        inputTokens: totalInput,
+        cacheReadTokens: usage.cacheReadTokens,
+        outputTokens: usage.outputTokens,
+        ...(usage.thinkingTokens > 0 ? { reasoningTokens: usage.thinkingTokens } : {}),
+        ...(activeModel ? { model: activeModel } : {})
+      })
+    }
 
     // ---- 后台活动台账与等待态 ----
     // agy（1.5.30+ 实测）对后台 run_command / schedule / invoke_subagent 会在进程内等全部回调
@@ -601,9 +626,12 @@ export function createAgyBackend(): AgentBackend {
 
         if (r.type === 'PLANNER_RESPONSE' && r.status === 'DONE') {
           sawNewProgress = true
+          const recordModel = r.model?.trim()
+          if (recordModel) activeModel = recordModel
           if (r.usage && !stepUsages.has(r.stepIndex)) {
             stepUsages.set(r.stepIndex, r.usage)
           }
+          if (r.usage) reportStepContextUsage(r.stepIndex, r.usage)
           if (r.toolCalls.length > 0) {
             if (bgWaiting) wakeBg()
             for (const tc of r.toolCalls) {
@@ -672,8 +700,9 @@ export function createAgyBackend(): AgentBackend {
         if (eventType === 'init') {
           const init = jsonObject(j.init)
           noteSessionId(jsonString(j.conversation_id) || jsonString(init.conversation_id))
-          const activeModel = jsonString(init.model)
-          emit({ kind: 'status', text: activeModel ? `agy ${activeModel}` : `agy ${sessionId.slice(0, 8)}…` })
+          const initModel = jsonString(init.model).trim()
+          if (initModel) activeModel = initModel
+          emit({ kind: 'status', text: initModel ? `agy ${initModel}` : `agy ${sessionId.slice(0, 8)}…` })
           return
         }
 
@@ -710,7 +739,10 @@ export function createAgyBackend(): AgentBackend {
             }
             if (state === 'DONE' && isJsonObject(su.usage)) {
               const usage = extractStepUsage(su.usage)
-              if (usage) stepUsages.set(stepIndex ?? stepUsages.size, usage)
+              if (usage) {
+                reportStepContextUsage(stepIndex, usage)
+                if (stepIndex === undefined || !stepUsages.has(stepIndex)) stepUsages.set(stepIndex ?? stepUsages.size, usage)
+              }
             }
             // 有已登记后台活动、agent_response 完成（回合文本已交付）而 result 还没来：
             // agy 留在进程内等后台回调，进入等待态续命
@@ -810,6 +842,24 @@ export function createAgyBackend(): AgentBackend {
             if (fallback && (fallback.totalTokens > 0 || fallback.inputTokens > 0 || fallback.outputTokens > 0)) {
               totalTokens = fallback.totalTokens
               emit({ kind: 'usage', data: { ...fallback, durationMs } })
+            }
+          }
+          // 整轮没有任何 step 上报上下文占用（如老版本/窄输出）时用 result.usage 兜底补发一次
+          if (stepUsages.size === 0 && isJsonObject(res.usage)) {
+            const fallback = extractStepUsage(res.usage)
+            if (fallback) {
+              const totalInput = fallback.inputTokens + fallback.cacheReadTokens
+              const usedTokens = totalInput + fallback.outputTokens
+              if (usedTokens > 0) {
+                events.onContextUsage?.({
+                  usedTokens,
+                  inputTokens: totalInput,
+                  cacheReadTokens: fallback.cacheReadTokens,
+                  outputTokens: fallback.outputTokens,
+                  ...(fallback.thinkingTokens > 0 ? { reasoningTokens: fallback.thinkingTokens } : {}),
+                  ...(activeModel ? { model: activeModel } : {})
+                })
+              }
             }
           }
 

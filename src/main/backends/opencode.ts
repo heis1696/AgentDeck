@@ -67,6 +67,8 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
     ]
     let sessionId = forkSession ? '' : (resumeSessionId ?? '')
     let finalText = ''
+    /** 当前活跃模型（model 入参兜底；行内直报时更新，供上下文窗口上限与上报标注） */
+    let activeModel = model?.trim() || ''
     /** text part 快照去重：同一 part 的更新只补发增长增量，跨 part 全量发 */
     let textPartId = ''
     let textShown = ''
@@ -109,6 +111,13 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
           emit({ kind: 'status', text: `opencode ${sessionId.slice(0, 10)}…` })
         }
         const part = jsonObject(j.part)
+        const lineModel = (jsonString(j.model) || jsonString(part.model)).trim()
+        if (lineModel) activeModel = lineModel
+        // 压缩帧（非增量）：显式标记一次上下文压缩（compaction / compacted / session.compacted）
+        const lineType = jsonString(j.type)
+        if (/(?:compaction|compacted)/i.test(lineType) && !lineType.endsWith('delta')) {
+          events.onContextUsage?.({ compactEvent: true })
+        }
         if (j.type === 'tool_use') {
           const stateObject = jsonObject(part.state)
           const state = jsonString(stateObject.status)
@@ -168,6 +177,20 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
                 ...(cost !== undefined ? { costUsd: cost } : {}),
                 ...(durationMs !== undefined ? { durationMs } : {})
               }
+            })
+          }
+          // 会话上下文窗口：step 完成即上报当步真实占用（totalInput = input + cacheRead + cacheWrite）
+          const totalInput = (input ?? 0) + cacheRead + cacheWrite
+          const usedTokens = total ?? (totalInput + (output ?? 0) + (reasoning ?? 0))
+          if (usedTokens > 0) {
+            events.onContextUsage?.({
+              usedTokens,
+              inputTokens: totalInput,
+              cacheReadTokens: cacheRead,
+              cacheWriteTokens: cacheWrite,
+              ...(output !== undefined ? { outputTokens: output } : {}),
+              ...(reasoning !== undefined ? { reasoningTokens: reasoning } : {}),
+              ...(activeModel ? { model: activeModel } : {})
             })
           }
         }
@@ -305,6 +328,38 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
 
   return {
     ...cliBackend,
+    // 原生压缩：经 sidecar/既有 server 的 POST /session/{id}/summarize（CLI 回退模式无此通路）
+    supportsCompact: true,
+    async compactSession({ sessionId, workdir, model, onContextUsage }) {
+      if (disabled) return { ok: false, error: 'OpenCode CLI 回退模式不支持原生上下文压缩' }
+      if (!sessionId?.trim()) return { ok: false, error: '缺少可恢复的会话 ID' }
+      const directory = workdir || process.cwd()
+      let state: SidecarState | { url: string; child?: undefined; users: number } | undefined
+      let ownsLease = false
+      try {
+        state = await ensureServer()
+        if (state.child) {
+          // 复用既有 sidecar（或刚拉起的）：临时持有一个 lease，结束后立即归还，空闲即停
+          state.users++
+          ownsLease = true
+        }
+        const client = new OpencodeServerClient({
+          baseUrl: state.url,
+          directory,
+          skipVersionProbe,
+          requestTimeoutMs: 15_000,
+          ...(config.fetch ? { fetch: config.fetch } : {})
+        })
+        await client.summarize(sessionId.trim(), directory, model)
+        const contextUsage = { compactEvent: true as const, ...(model?.trim() ? { model: model.trim() } : {}) }
+        onContextUsage?.(contextUsage)
+        return { ok: true, contextUsage }
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      } finally {
+        if (state && ownsLease) await releaseSidecar(state)
+      }
+    },
     async probe() {
       if (disabled) return cliBackend.probe()
       let checked: SidecarState | { url: string; child?: undefined; users: number } | undefined

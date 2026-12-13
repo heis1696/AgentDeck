@@ -18,7 +18,7 @@ import path from 'node:path'
 import { randomBytes } from 'node:crypto'
 import type { AgentBackend, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnResult, BackendTurnStamp } from './types'
 import { bindTurn } from './types'
-import type { BackgroundTaskKind, TaskEvent, ThinkingLevel, ToolEditMeta } from '../../shared/types'
+import type { BackgroundTaskKind, ContextUsagePatch, TaskEvent, ThinkingLevel, ToolEditMeta } from '../../shared/types'
 import { ladderFor, resolveThinkingLevel } from '../../shared/thinking'
 import { isJsonObject, jsonNumber, jsonObject, jsonString, runCliJsonl, toolEvent, type CliJsonlRunner } from './cli-common'
 import { parseEditMeta, stringifyToolArgs } from './edit-meta'
@@ -44,6 +44,56 @@ export function claudeThinkingEnv(thinking: ThinkingLevel, thinkingProtocol?: st
   const budget: number = MAX_THINKING_TOKENS[resolved.value as ThinkingLevel] ?? MAX_THINKING_TOKENS[thinking]
   const effort: Record<string, string> = CLAUDE_EFFORT_VALUES.includes(resolved.value) ? { CLAUDE_CODE_EFFORT_LEVEL: resolved.value } : {}
   return { ...effort, MAX_THINKING_TOKENS: String(budget) }
+}
+
+/** Claude Code 原生压缩的硬超时：120s 无结果即干净 kill 进程并按失败回执 */
+const CLAUDE_COMPACT_TIMEOUT_MS = 120_000
+
+/**
+ * Anthropic 协议的 usage 是**独占口径**：`input_tokens` 不含缓存读写，
+ * 当步真实上下文占用 = input + cache_read + cache_creation + output。
+ * 四项全缺或全 0 时返回 null（没有可上报的上下文占用）。
+ */
+function anthropicContextUsage(rawUsage: unknown): {
+  usedTokens: number
+  inputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  outputTokens: number
+} | null {
+  const u = jsonObject(rawUsage)
+  if (!Object.keys(u).length) return null
+  const input = jsonNumber(u.input_tokens)
+  const output = jsonNumber(u.output_tokens)
+  const cacheRead = jsonNumber(u.cache_read_input_tokens)
+  const cacheWrite = jsonNumber(u.cache_creation_input_tokens)
+  if (input === undefined && output === undefined && cacheRead === undefined && cacheWrite === undefined) return null
+  const cacheReadTokens = cacheRead ?? 0
+  const cacheWriteTokens = cacheWrite ?? 0
+  const totalInput = (input ?? 0) + cacheReadTokens + cacheWriteTokens
+  const outputTokens = output ?? 0
+  const usedTokens = totalInput + outputTokens
+  if (usedTokens <= 0) return null
+  return { usedTokens, inputTokens: totalInput, cacheReadTokens, cacheWriteTokens, outputTokens }
+}
+
+/**
+ * 解析 `result.modelUsage`（`modelId -> { contextWindow, ... }`）：
+ * 优先精确命中当前活跃模型（大小写不敏感），否则取首条含正整数 contextWindow 的条目。
+ * 返回真实 provider 上报的窗口上限；无命中返回 null（交给上层推断/目录兜底）。
+ */
+function modelContextWindow(rawModelUsage: unknown, activeModel: string): { maxTokens: number; model?: string } | null {
+  const wanted = activeModel.trim().toLowerCase()
+  let fallback: { maxTokens: number; model: string } | undefined
+  for (const [modelId, rawEntry] of Object.entries(jsonObject(rawModelUsage))) {
+    const window = jsonNumber(jsonObject(rawEntry).contextWindow)
+    if (window === undefined || !Number.isFinite(window)) continue
+    const maxTokens = Math.round(window)
+    if (maxTokens <= 0) continue
+    if (wanted && modelId.trim().toLowerCase() === wanted) return { maxTokens, model: modelId }
+    if (!fallback) fallback = { maxTokens, model: modelId }
+  }
+  return fallback ?? null
 }
 
 export function createClaudeBackend(): AgentBackend {
@@ -152,6 +202,10 @@ export function createClaudeBackend(): AgentBackend {
     let latestResult: { response: string; ok: boolean; error?: string } | undefined
     /** 最新一段 result 已落账但 usage/final 事件尚未发射（等待/收口路径延迟到 finish 统一发射） */
     let usagePending = false
+    /** 当前活跃模型（init / 主会话 assistant / model 入参兜底）：供窗口上限命中与压缩事件标注 */
+    let activeModel = model?.trim() || ''
+    /** 本回合是否已收到主会话 assistant 的 usage（无则用 result.usage 兜底补发上下文占用） */
+    let sawAssistantUsage = false
 
     const clearDrainTimer = () => {
       if (drainTimer) { clearTimeout(drainTimer); drainTimer = undefined }
@@ -298,12 +352,18 @@ export function createClaudeBackend(): AgentBackend {
           sessionId = jsonString(j.session_id, sessionId)
           if (sessionId) events.onSessionId?.(sessionId)
           sessionIdResolve(sessionId)
+          const initModel = jsonString(j.model).trim()
+          if (initModel) activeModel = initModel
           emit({ kind: 'status', text: `claude ${jsonString(j.model)}` })
           if (bgWaiting) {
             // 等待期收到新 init = 回调回合开始：唤醒继续执行
             emit({ kind: 'status', text: '▶ 后台任务跑完了，继续执行' })
             exitBgWait()
           }
+        } else if (j.type === 'system' && j.subtype === 'compact_boundary') {
+          // Claude Code 自动压缩边界：状态行 + 显式压缩事件（压缩计数/时间戳由上层合并）
+          emit({ kind: 'status', text: '✦ Claude 已自动压缩会话上下文' })
+          events.onContextUsage?.({ compactEvent: true, ...(activeModel ? { model: activeModel } : {}) })
         } else if (j.type === 'system' && j.subtype === 'background_tasks_changed') {
           // 权威全量同步：以本行 tasks 为准重建台账
           const now = Date.now()
@@ -395,11 +455,21 @@ export function createClaudeBackend(): AgentBackend {
               events.onBackgroundWait?.(bgSnapshot())
             }
           }
-        } else if (j.type === 'assistant' && Array.isArray(jsonObject(j.message).content)) {
-          // 子代理内部发言（parent_tool_use_id 指向主会话工具调用）不进主时间线/委派文本
+        } else if (j.type === 'assistant') {
+          // 子代理内部发言（parent_tool_use_id 指向主会话工具调用）不进主时间线/委派文本，
+          // 其 usage 也属于子代理自身的请求，不能计入当前主会话上下文占用
           if (j.parent_tool_use_id != null && j.parent_tool_use_id !== '') return
+          const message = jsonObject(j.message)
+          const msgModel = jsonString(message.model).trim()
+          if (msgModel) activeModel = msgModel
+          const contextUsage = anthropicContextUsage(message.usage)
+          if (contextUsage) {
+            sawAssistantUsage = true
+            events.onContextUsage?.({ ...contextUsage, ...(msgModel ? { model: msgModel } : {}) })
+          }
+          if (!Array.isArray(message.content)) return
           clearDrainTimer()
-          for (const value of jsonObject(j.message).content as unknown[]) {
+          for (const value of message.content as unknown[]) {
             const part = jsonObject(value)
             if (part.type === 'text' && part.text) {
               emit({ kind: 'text', text: jsonString(part.text) })
@@ -454,6 +524,22 @@ export function createClaudeBackend(): AgentBackend {
           }
           pushDelegation(response)
           usagePending = true
+          // 上下文窗口：result.modelUsage 是 provider 直报的真实上限（优先命中活跃模型）；
+          // 若本回合没收到主会话 assistant usage，用 result.usage 兜底补发一次占用快照。
+          const providerWindow = modelContextWindow(j.modelUsage, activeModel)
+          if (providerWindow) {
+            events.onContextUsage?.({
+              maxTokens: providerWindow.maxTokens,
+              maxTokensSource: 'provider',
+              ...(providerWindow.model ? { model: providerWindow.model } : {})
+            })
+          }
+          if (!sawAssistantUsage) {
+            const fallbackUsage = anthropicContextUsage(rawUsage)
+            if (fallbackUsage) {
+              events.onContextUsage?.({ ...fallbackUsage, ...(activeModel ? { model: activeModel } : {}) })
+            }
+          }
           if (!sawBackgroundTask && bgTasks.size === 0) {
             // 普通无后台任务回合：与旧行为逐字段一致，0ms 立即收尾
             emitUsageAndFinal()
@@ -496,6 +582,108 @@ export function createClaudeBackend(): AgentBackend {
     return done.then(async (r) => ({ ...r, sessionId: r.ok ? ((await sessionIdReady) || r.sessionId) : '' }))
   }
 
+  /**
+   * 原生压缩（离线/跨连接可用）：用 `claude --resume <sessionId>` 起一次一次性进程，
+   * stdin 投 `/compact [instructions]`，实时解析 compact_boundary / assistant usage / result，
+   * 把上下文用量经 onContextUsage 回传。120s 硬超时干净 kill 进程。
+   */
+  const runCompact = async (opts: {
+    sessionId: string
+    workdir: string
+    model?: string
+    connection?: { name: string; baseURL: string; apiKey: string; protocol?: 'anthropic' | 'openai' }
+    instructions?: string
+    onContextUsage?: (usage: ContextUsagePatch) => void
+  }): Promise<{ ok: boolean; error?: string; contextUsage?: ContextUsagePatch }> => {
+    const resolved = resolveCli('claude')
+    if (!resolved) return { ok: false, error: 'PATH 上找不到 claude' }
+    const sessionId = opts.sessionId?.trim()
+    if (!sessionId) return { ok: false, error: '缺少可恢复的会话 ID' }
+    const compactModel = opts.model?.trim() || ''
+    let activeModel = compactModel
+    let sawAssistantUsage = false
+    let compacted = false
+    let turnError: string | undefined
+    let latestUsage: ContextUsagePatch | undefined
+    const report = (patch: ContextUsagePatch) => {
+      latestUsage = { ...(latestUsage ?? {}), ...patch }
+      opts.onContextUsage?.(patch)
+    }
+    const runner = runCliJsonl({
+      idleTimeoutMs: CLAUDE_COMPACT_TIMEOUT_MS,
+      command: resolved.command,
+      prefixArgs: resolved.prefixArgs,
+      args: [
+        '-p',
+        '--output-format', 'stream-json',
+        '--verbose',
+        '--dangerously-skip-permissions',
+        '--resume', sessionId,
+        ...(compactModel ? ['--model', compactModel] : [])
+      ],
+      cwd: opts.workdir || process.cwd(),
+      stdin: opts.instructions?.trim() ? `/compact ${opts.instructions.trim()}` : '/compact',
+      ...(opts.connection
+        ? { env: { ANTHROPIC_BASE_URL: opts.connection.baseURL, ANTHROPIC_AUTH_TOKEN: opts.connection.apiKey } }
+        : {}),
+      onLine: (obj) => {
+        if (!isJsonObject(obj)) return
+        const j = obj
+        if (j.type === 'system' && j.subtype === 'compact_boundary') {
+          compacted = true
+          report({ compactEvent: true, ...(activeModel ? { model: activeModel } : {}) })
+          return
+        }
+        if (j.type === 'assistant') {
+          if (j.parent_tool_use_id != null && j.parent_tool_use_id !== '') return
+          const message = jsonObject(j.message)
+          const msgModel = jsonString(message.model).trim()
+          if (msgModel) activeModel = msgModel
+          const usage = anthropicContextUsage(message.usage)
+          if (usage) {
+            sawAssistantUsage = true
+            report({ ...usage, ...(msgModel ? { model: msgModel } : {}) })
+          }
+          return
+        }
+        if (j.type === 'result') {
+          const window = modelContextWindow(j.modelUsage, activeModel)
+          if (window) {
+            if (!activeModel && window.model) activeModel = window.model
+            report({ maxTokens: window.maxTokens, maxTokensSource: 'provider', ...(window.model ? { model: window.model } : {}) })
+          }
+          if (!sawAssistantUsage) {
+            const fallback = anthropicContextUsage(j.usage)
+            if (fallback) report(fallback)
+          }
+          if (j.is_error) turnError = jsonString(j.result) || 'claude /compact 失败'
+        }
+      }
+    })
+    let timedOut = false
+    const hardTimer = setTimeout(() => {
+      timedOut = true
+      void runner.kill().catch(() => {})
+    }, CLAUDE_COMPACT_TIMEOUT_MS)
+    try {
+      const exitInfo = await runner.exited
+      if (timedOut || exitInfo.timedOut) return { ok: false, error: '上下文压缩超时（120s 未完成）' }
+      if (turnError) return { ok: false, error: turnError }
+      if (!compacted && !latestUsage) {
+        return {
+          ok: false,
+          error: exitInfo.code === 0
+            ? 'claude 未返回压缩结果'
+            : `claude 退出 code=${exitInfo.code}${exitInfo.stderrTail ? ': ' + exitInfo.stderrTail.slice(0, 200) : ''}`
+        }
+      }
+      return { ok: true, ...(latestUsage ? { contextUsage: latestUsage } : {}) }
+    } finally {
+      clearTimeout(hardTimer)
+      void runner.kill().catch(() => {})
+    }
+  }
+
   return {
     id: 'claude',
     label: 'Claude Code',
@@ -508,6 +696,11 @@ export function createClaudeBackend(): AgentBackend {
     resumeRequiresSameCwd: true,
     // forkFromSessionId 走 `claude --resume <id> --fork-session`：克隆会话并生成新 sessionId
     supportsFork: true,
+    // 原生压缩：`claude --resume <id>` + stdin `/compact`
+    supportsCompact: true,
+    async compactSession({ sessionId, workdir, model, connection, instructions, onContextUsage }) {
+      return runCompact({ sessionId, workdir, model, connection, instructions, onContextUsage })
+    },
     async probe() {
       const p = await probeCli('claude')
       return p.ok ? { ok: true, detail: `claude ${p.version}` } : { ok: false, detail: p.error ?? '未安装' }
@@ -534,6 +727,15 @@ export function createClaudeBackend(): AgentBackend {
         turnScoped: true,
         // 后台任务等待逃生舱（首回合等待期会话尚不存在，走 onLaunch 句柄；续聊回合走这里）
         completeBackgroundWait: () => (bgEscape ? bgEscape() : Promise.resolve({ ok: false, error: '当前不在后台任务等待中' })),
+        // 空闲态原生压缩：复用同一 resume 通路跑 `/compact`（下一回合续聊仍用同一 sessionId）
+        compact: (instructions) => runCompact({
+          sessionId: sid,
+          workdir: dir,
+          model,
+          connection,
+          instructions,
+          ...(rawEvents.onContextUsage ? { onContextUsage: rawEvents.onContextUsage } : {})
+        }),
         async send(content, turnStamp, opts) {
           const res = await runTurn(content, sid, turnStamp, opts?.thinking, false, opts?.idleTimeoutMs)
           if (!res.ok) throw new Error(res.error || '回合失败')
