@@ -1,4 +1,4 @@
-// 冒烟：用量修复 + 订阅 OAuth/配额解析器与本地凭证发现端到端回归
+// 冒烟：用量修复 + 订阅 OAuth/配额解析器/三档剩余预警状态机与本地凭证发现端到端回归
 import { build } from 'esbuild'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -256,7 +256,7 @@ try {
     console.log('  ✓ quota parsers & local discovery passed')
   }
 
-  console.log('[5] GLM 区域、危险线持久化与 OAuth Google 注入验证...')
+  console.log('[5] GLM 区域、三档剩余预警状态机、危险线持久化与 OAuth Google 注入验证...')
   {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-glm-home-'))
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-glm-store-'))
@@ -300,11 +300,22 @@ try {
       assert.equal(dangerousQuotaWindows(quota, 81).length, 0)
       const mgr = new SubscriptionManager({ storageDir: dir, homedir: home, fetchFn, encrypt: (v) => `encrypted:${Buffer.from(v).toString('base64')}`, decrypt: (v) => Buffer.from(v.slice(10), 'base64').toString() })
       const events = []; mgr.setObserver((alerts) => events.push(...alerts))
+      // 三档预警默认配置（50/25/5 全开）+ 非法配置校验（非递增 / 越界 0、100 / 非整数）+ getAlertTiers 深拷贝
+      assert.deepEqual(mgr.getAlertTiers(), { tier1: { enabled: true, remainingPercent: 50 }, tier2: { enabled: true, remainingPercent: 25 }, tier3: { enabled: true, remainingPercent: 5 } })
+      assert.throws(() => mgr.setAlertTiers({ tier1: { enabled: true, remainingPercent: 25 }, tier2: { enabled: true, remainingPercent: 50 }, tier3: { enabled: true, remainingPercent: 5 } }), /预警档位必须为 1–99 的严格递减整数/)
+      assert.throws(() => mgr.setAlertTiers({ tier1: { enabled: true, remainingPercent: 100 }, tier2: { enabled: true, remainingPercent: 50 }, tier3: { enabled: true, remainingPercent: 5 } }))
+      assert.throws(() => mgr.setAlertTiers({ tier1: { enabled: true, remainingPercent: 50 }, tier2: { enabled: true, remainingPercent: 25 }, tier3: { enabled: true, remainingPercent: 0 } }))
+      assert.throws(() => mgr.setAlertTiers({ tier1: { enabled: true, remainingPercent: 50.5 }, tier2: { enabled: true, remainingPercent: 25 }, tier3: { enabled: true, remainingPercent: 5 } }))
+      const tiersSnapshot = mgr.getAlertTiers()
+      tiersSnapshot.tier2.remainingPercent = 1
+      assert.equal(mgr.getAlertTiers().tier2.remainingPercent, 25, 'getAlertTiers 返回深拷贝，外部改写不回灌')
       mgr.setQuotaThreshold(80); assert.throws(() => mgr.setQuotaThreshold(49)); assert.throws(() => mgr.setQuotaThreshold(101))
       const cn = mgr.addManualToken({ provider: 'glm', label: '国内', token: key, region: 'cn' }).account
       const intl = mgr.addManualToken({ provider: 'glm', label: '国际', token: key + '-intl', region: 'intl' }).account
       await mgr.refreshQuota(cn.id); await mgr.refreshQuota(cn.id)
       assert.equal(events.length, 1); assert.equal(events[0].window.usedPercent, 80)
+      // 三档状态机：剩余 20% 同时跨越 tier1+tier2 → 只发 1 条最严重的 tier2
+      assert.equal(events[0].level, 'tier2'); assert.equal(events[0].thresholdRemainingPercent, 25)
       await mgr.refreshQuota(intl.id)
       assert.ok(calls.some((c) => c.url.startsWith('https://open.bigmodel.cn/')))
       assert.ok(calls.some((c) => c.url.startsWith('https://api.z.ai/')))
@@ -331,8 +342,9 @@ try {
       restored.setQuotaThreshold(80)
       const next = []; restored.setObserver((alerts) => next.push(...alerts)); await restored.refreshQuota(cn.id)
       assert.equal(next.length, 0)
-      used = 79; await restored.refreshQuota(cn.id); used = 81; await restored.refreshQuota(cn.id)
-      assert.equal(next.length, 1)
+      // 去重态跨重启保留：tier1/tier2 已记账不补发，跌到剩余 4% 才再发最严重的 tier3
+      used = 96; await restored.refreshQuota(cn.id)
+      assert.equal(next.length, 1); assert.equal(next[0].level, 'tier3'); assert.equal(next[0].thresholdRemainingPercent, 5)
       const session = await restored.startOAuth('antigravity')
       const auth = new URL(session.authUrl)
       assert.equal(auth.hostname, 'accounts.google.com'); assert.equal(auth.searchParams.get('code_challenge_method'), 'S256')
@@ -376,6 +388,121 @@ try {
       restored.dispose()
     } finally { fs.rmSync(home, { recursive: true, force: true }); fs.rmSync(dir, { recursive: true, force: true }) }
     console.log('  ✓ GLM regions, alert persistence and Google OAuth passed')
+
+    console.log('  ---- 三档剩余预警状态机（阶梯触发 / 跨档合并 / re-arm / 单档开关 / 持久化） ----')
+    {
+      const home2 = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-tier-home-'))
+      const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-tier-store-'))
+      let utilization = 40 // five_hour 剩余 = 100 - utilization
+      const tierFetch = async (url) => {
+        const u = String(url)
+        if (u.includes('anthropic.com/api/oauth/usage')) {
+          return new Response(JSON.stringify({ five_hour: { utilization, resets_at: new Date(1_800_000_000_000 + 3_600_000).toISOString() } }), { status: 200 })
+        }
+        if (u.includes('api/oauth/profile')) return new Response(JSON.stringify({ account: { email: 'tier@example.com' } }), { status: 200 })
+        throw new Error(`unexpected URL ${u}`)
+      }
+      const persistPath = path.join(dir2, 'subscription-accounts.json')
+      try {
+        const mgr = new SubscriptionManager({ storageDir: dir2, homedir: home2, now: () => 1_800_000_000_000, fetchFn: tierFetch })
+        const acc = mgr.addManualToken({ provider: 'claude', label: 'Claude 预警', token: 'tier-state-machine-token' }).account
+        const fired = []
+        mgr.setObserver((alerts) => fired.push(...alerts))
+
+        // 阶梯触发：剩余 60 不报 → 45 触发 tier1(50) → 40 去重不报 → 20 触发 tier2(25) → 4 触发 tier3(5)
+        utilization = 40 // 剩余 60 > 50：不报
+        await mgr.refreshQuota(acc.id); assert.equal(fired.length, 0)
+        utilization = 55 // 剩余 45 ≤ 50：触发 tier1
+        await mgr.refreshQuota(acc.id)
+        assert.equal(fired.length, 1); assert.equal(fired[0].level, 'tier1'); assert.equal(fired[0].thresholdRemainingPercent, 50)
+        utilization = 60 // 剩余 40 仍在 50 以内：去重不报
+        await mgr.refreshQuota(acc.id); assert.equal(fired.length, 1)
+        utilization = 80 // 剩余 20 ≤ 25：触发 tier2
+        await mgr.refreshQuota(acc.id)
+        assert.equal(fired.length, 2); assert.equal(fired[1].level, 'tier2'); assert.equal(fired[1].thresholdRemainingPercent, 25)
+        utilization = 96 // 剩余 4 ≤ 5：触发 tier3
+        await mgr.refreshQuota(acc.id)
+        assert.equal(fired.length, 3); assert.equal(fired[2].level, 'tier3'); assert.equal(fired[2].thresholdRemainingPercent, 5)
+
+        // 跨档合并：新账号一次从剩余 80 直跌 15，只发 1 条 tier2（不连发 tier1+tier2），再刷 12 不补发 tier1
+        const acc2 = mgr.addManualToken({ provider: 'claude', label: 'Claude 合并', token: 'tier-merge-token' }).account
+        utilization = 20 // 剩余 80：不报
+        await mgr.refreshQuota(acc2.id); assert.equal(fired.length, 3)
+        utilization = 85 // 剩余 15：同时跨越 tier1+tier2 → 只发最严重的 tier2
+        await mgr.refreshQuota(acc2.id)
+        assert.equal(fired.length, 4); assert.equal(fired[3].level, 'tier2'); assert.equal(fired[3].thresholdRemainingPercent, 25)
+        utilization = 88 // 剩余 12：tier1 已随 tier2 一并记账 → 不补发
+        await mgr.refreshQuota(acc2.id); assert.equal(fired.length, 4)
+
+        // 配额重置重新武装（re-arm）：恢复 100% 释放全部档位，再跌 45% 重新触发 tier1
+        utilization = 0 // 剩余 100
+        await mgr.refreshQuota(acc.id)
+        utilization = 55 // 剩余 45
+        await mgr.refreshQuota(acc.id)
+        assert.equal(fired.length, 5); assert.equal(fired[4].level, 'tier1'); assert.equal(fired[4].thresholdRemainingPercent, 50)
+
+        // 单档开关：tier1.enabled=false 时剩余 45% 不发通知
+        utilization = 0
+        await mgr.refreshQuota(acc.id)
+        const disabled = mgr.getAlertTiers()
+        disabled.tier1.enabled = false
+        const applied = mgr.setAlertTiers(disabled)
+        assert.equal(applied.tier1.enabled, false, 'setAlertTiers 返回最新配置')
+        utilization = 55 // 剩余 45：tier1 已停用 → 不发
+        await mgr.refreshQuota(acc.id); assert.equal(fired.length, 5)
+
+        // setAlertTiers 的 re-arm：阈值收紧到当前剩余量(10%)之上全部失效 → 旧档位记账清空
+        utilization = 90 // 剩余 10：tier1 停用不命中，tier2 命中 → 发 tier2
+        await mgr.refreshQuota(acc.id)
+        assert.equal(fired.length, 6); assert.equal(fired[5].level, 'tier2')
+        mgr.setAlertTiers({ tier1: { enabled: true, remainingPercent: 8 }, tier2: { enabled: true, remainingPercent: 5 }, tier3: { enabled: true, remainingPercent: 3 } })
+        const raisedTiers = { tier1: { enabled: true, remainingPercent: 8 }, tier2: { enabled: true, remainingPercent: 5 }, tier3: { enabled: true, remainingPercent: 3 } }
+        const diskState = JSON.parse(fs.readFileSync(persistPath, 'utf8'))
+        assert.deepEqual(diskState.alertTiers, raisedTiers, 'alertTiers 持久化')
+        assert.equal(diskState.alertedTiers[acc.id], undefined, 're-arm：剩余量高于全部新阈值 → 旧档位记账清空')
+        utilization = 93 // 剩余 7 ≤ 8：按新阈值重新触发 tier1
+        await mgr.refreshQuota(acc.id)
+        assert.equal(fired.length, 7); assert.equal(fired[6].level, 'tier1'); assert.equal(fired[6].thresholdRemainingPercent, 8)
+
+        // 持久化：重启 SubscriptionManager 后 alertTiers 与 alertedTiers 去重态完整保留
+        mgr.dispose()
+        const revived = new SubscriptionManager({ storageDir: dir2, homedir: home2, now: () => 1_800_000_000_000, fetchFn: tierFetch })
+        assert.deepEqual(revived.getAlertTiers(), raisedTiers)
+        const revivedFired = []
+        revived.setObserver((alerts) => revivedFired.push(...alerts))
+        await revived.refreshQuota(acc.id) // 剩余 7：tier1 已记账 → 不重发
+        assert.equal(revivedFired.length, 0)
+        utilization = 97 // 剩余 3：tier2/tier3 新跨越 → 只发最严重的 tier3
+        await revived.refreshQuota(acc.id)
+        assert.equal(revivedFired.length, 1); assert.equal(revivedFired[0].level, 'tier3'); assert.equal(revivedFired[0].thresholdRemainingPercent, 3)
+        // remove 同步清理：移除账号后持久化文件里的 alertedTiers[acc.id] 一并清空（同 ID 重新添加后能正常触发）
+        const beforeRemove = JSON.parse(fs.readFileSync(persistPath, 'utf8'))
+        assert.ok(beforeRemove.alertedTiers[acc.id], '移除前 alertedTiers[acc.id] 已有记账')
+        revived.remove(acc.id)
+        const afterRemove = JSON.parse(fs.readFileSync(persistPath, 'utf8'))
+        assert.equal(afterRemove.alertedTiers[acc.id], undefined, 'remove 同步清理预警去重记账')
+        revived.dispose()
+
+        // 旧文件兜底：缺 alertTiers/alertedTiers 字段 → 默认三档 + 空记账；加载时清洗非法档位值
+        const legacyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-tier-legacy-'))
+        try {
+          fs.writeFileSync(path.join(legacyDir, 'subscription-accounts.json'), JSON.stringify({
+            accounts: [], quotaThreshold: 80, alertedWindows: {}, dismissedExternalIds: [], externalSnapshots: {},
+            alertTiers: { tier1: { enabled: true, remainingPercent: 50 }, tier2: { enabled: true, remainingPercent: 25 }, tier3: { enabled: true, remainingPercent: 5 } },
+            alertedTiers: { sub_legacy: { 'win-a': ['tier1', 'tier9', 'bogus'], 'win-b': ['nope'] } }
+          }))
+          const legacy = new SubscriptionManager({ storageDir: legacyDir, homedir: home2, now: () => 1_800_000_000_000, fetchFn: tierFetch })
+          assert.deepEqual(legacy.getAlertTiers(), { tier1: { enabled: true, remainingPercent: 50 }, tier2: { enabled: true, remainingPercent: 25 }, tier3: { enabled: true, remainingPercent: 5 } })
+          legacy.setQuotaThreshold(legacy.getQuotaThreshold()) // 触发一次 saveState → 落盘清洗后的记账
+          const legacyDisk = JSON.parse(fs.readFileSync(path.join(legacyDir, 'subscription-accounts.json'), 'utf8'))
+          assert.deepEqual(legacyDisk.alertedTiers, { sub_legacy: { 'win-a': ['tier1'] } }, '非法档位值与空数组在加载时被清洗')
+          legacy.dispose()
+        } finally { fs.rmSync(legacyDir, { recursive: true, force: true }) }
+      } finally {
+        fs.rmSync(home2, { recursive: true, force: true })
+        fs.rmSync(dir2, { recursive: true, force: true })
+      }
+    }
   }
 
   console.log('[6] DeepSeek 余额：解析、Bearer 查询、预设探测与错误脱敏...')

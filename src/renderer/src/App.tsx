@@ -9,8 +9,8 @@ import {
   subscribeQuotaWidgetState
 } from './api'
 import type { UpdateStateSnapshot } from '../../shared/contracts'
-import { DEFAULT_QUOTA_THRESHOLD, DEFAULT_QUOTA_WIDGET_SHORTCUT, dangerousQuotaWindows } from '../../shared/subscriptions'
-import type { SubscriptionAccountView } from '../../shared/subscriptions'
+import { DEFAULT_QUOTA_WIDGET_SHORTCUT, accountNeedsUrgentAttention, cloneDefaultQuotaAlertTiers, normalizeQuotaAlertTiers, quotaWindowRemainingPercent, quotaWindowUsedPercent } from '../../shared/subscriptions'
+import type { QuotaAlertTiers, SubscriptionAccountView } from '../../shared/subscriptions'
 import { TASK_STATUS_LABELS, isParkedQueued, PARKED_QUEUED_LABEL } from './labels'
 import { TaskDetail } from './components/TaskDetail'
 import { WorkspaceView } from './components/WorkspaceView'
@@ -84,23 +84,46 @@ export function App() {
   const settingsSection = useInteractionSelector((state) => state.settingsSection)
   const workspacesTab = useInteractionSelector((state) => state.workspacesTab)
   const [usageAccounts, setUsageAccounts] = useState<SubscriptionAccountView[]>([])
-  const [usageThreshold, setUsageThreshold] = useState(DEFAULT_QUOTA_THRESHOLD)
+  // 三档剩余预警档位：通知文案的阈值兜底要读「此刻」配置，effect 只挂一次所以走镜像
+  const [alertTiers, setAlertTiers] = useState<QuotaAlertTiers>(() => cloneDefaultQuotaAlertTiers())
+  const alertTiersRef = useRef(alertTiers)
+  alertTiersRef.current = alertTiers
   useEffect(() => {
     const api = bridge.subscriptions
     if (!api) return
     void api.list().then(setUsageAccounts).catch(() => {})
-    void api.getThreshold?.().then(setUsageThreshold).catch(() => {})
-    return api.onUpdated?.(({ accounts, threshold, alerts }) => {
+    void api.getAlertTiers?.().then((tiers) => setAlertTiers(normalizeQuotaAlertTiers(tiers))).catch(() => {})
+    return api.onUpdated?.(({ accounts, alertTiers: nextTiers, alerts }) => {
       setUsageAccounts(accounts)
-      setUsageThreshold(threshold)
+      // 同帧兜底：广播携带新档位时立刻回写 ref，随后 alerts 文案的阈值兜底直接用它，
+      // 不读 alertTiersRef——同帧里 setState 尚未重渲染，旧 ref 会给出过期阈值
+      const resolvedTiers = nextTiers ? normalizeQuotaAlertTiers(nextTiers) : alertTiersRef.current
+      if (nextTiers) {
+        alertTiersRef.current = resolvedTiers
+        setAlertTiers(resolvedTiers)
+      }
       for (const alert of alerts) {
-        const text = `${alert.accountLabel}（${alert.provider}）${alert.window.label} 已用 ${alert.window.usedPercent ?? (100 - (alert.window.remainingPercent ?? 100))}%`
-        ui.toast.error(`用量达到危险线：${text}`)
-        bridge.notify('用量达到危险线', text)
+        const level = alert.level ?? 'tier3'
+        const fallback = resolvedTiers[level].remainingPercent
+        const rem = quotaWindowRemainingPercent(alert.window)
+        const used = quotaWindowUsedPercent(alert.window)
+        const pctPart = rem !== null && used !== null ? `剩余 ${rem}%（已用 ${used}%）` : rem !== null ? `剩余 ${rem}%` : '配额不足'
+        const resetPart = alert.window.resetLabel ? ` · ${alert.window.resetLabel}` : ''
+        const body = `${alert.accountLabel}（${alert.provider}）${alert.window.label} ${pctPart}${resetPart}`
+        const title = level === 'tier1'
+          ? `订阅余量提醒（≤${alert.thresholdRemainingPercent ?? fallback}%）`
+          : level === 'tier2'
+            ? `订阅余量偏低（≤${alert.thresholdRemainingPercent ?? fallback}%）`
+            : `订阅余量告急（≤${alert.thresholdRemainingPercent ?? fallback}%）`
+        if (level === 'tier1') ui.toast.info(`${title}：${body}`)
+        else if (level === 'tier2') ui.toast.warn(`${title}：${body}`)
+        else ui.toast.error(`${title}：${body}`)
+        bridge.notify(title, body)
       }
     })
   }, [])
-  const usageDangerCount = usageAccounts.filter((account) => dangerousQuotaWindows(account.quota, usageThreshold).length > 0).length
+  // 侧栏/小窗红点只认「最紧急」：第三档告急（已启用）或账号本身 error / expired
+  const usageUrgentCount = usageAccounts.filter((account) => accountNeedsUrgentAttention(account, alertTiers)).length
   // 订阅配额小窗：状态只读镜像（开/关 + 快捷键文案）；渲染层不建窗，开关一律走主进程 quota-widget:*
   const widgetSupported = quotaWidgetSupported()
   const [quotaWidgetOpen, setQuotaWidgetOpen] = useState(false)
@@ -416,7 +439,7 @@ export function App() {
           <button className={view === 'agents' ? 'active' : ''} aria-current={view === 'agents' ? 'page' : undefined} onClick={() => nav('agents')} title="Agent 管理" aria-label="Agent"><Users size={17} aria-hidden="true" /><span className="nav-label">Agent</span></button>
           <button className={view === 'automation' ? 'active' : ''} aria-current={view === 'automation' ? 'page' : undefined} onClick={() => nav('automation')} title="自动化" aria-label="自动化"><AlarmClock size={17} aria-hidden="true" /><span className="nav-label">自动化</span></button>
           <button className={view === 'skills' ? 'active' : ''} aria-current={view === 'skills' ? 'page' : undefined} onClick={() => nav('skills')} title="扩展" aria-label="扩展"><Layers size={17} aria-hidden="true" /><span className="nav-label">扩展</span></button>
-          <button className={view === 'subscriptions' ? 'active' : ''} aria-current={view === 'subscriptions' ? 'page' : undefined} onClick={() => nav('subscriptions')} title={usageDangerCount > 0 ? `订阅（${usageDangerCount} 项配额达危险线）` : '订阅'} aria-label="订阅"><ShieldCheck size={17} aria-hidden="true" /><span className="nav-label">订阅</span>{usageDangerCount > 0 && <span className="rail-badge" aria-hidden="true">{usageDangerCount > 99 ? '99+' : usageDangerCount}</span>}</button>
+          <button className={view === 'subscriptions' ? 'active' : ''} aria-current={view === 'subscriptions' ? 'page' : undefined} onClick={() => nav('subscriptions')} title={usageUrgentCount > 0 ? `订阅（${usageUrgentCount} 个账号余量告急或异常）` : '订阅'} aria-label="订阅"><ShieldCheck size={17} aria-hidden="true" /><span className="nav-label">订阅</span>{usageUrgentCount > 0 && <span className="rail-badge" aria-hidden="true">{usageUrgentCount > 99 ? '99+' : usageUrgentCount}</span>}</button>
           <button className={view === 'usage' ? 'active' : ''} aria-current={view === 'usage' ? 'page' : undefined} onClick={() => nav('usage')} title="用量" aria-label="用量"><Gauge size={17} aria-hidden="true" /><span className="nav-label">用量</span></button>
           <button className={view === 'settings' ? 'active' : ''} aria-current={view === 'settings' ? 'page' : undefined} onClick={() => openSettings()} title="设置" aria-label="设置"><Settings size={17} aria-hidden="true" /><span className="nav-label">设置</span></button>
         </nav>
@@ -431,7 +454,7 @@ export function App() {
               aria-pressed={quotaWidgetOpen}
             >
               <PictureInPicture2 size={16} aria-hidden="true" />
-              {usageDangerCount > 0 && <span className="rail-widget-dot" aria-hidden="true" />}
+              {usageUrgentCount > 0 && <span className="rail-widget-dot" aria-hidden="true" />}
             </button>
           )}
           <button

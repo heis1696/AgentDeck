@@ -3,19 +3,24 @@
  * scripts/smoke-ui-quota-widget.mjs — 订阅配额小窗渲染冒烟（jsdom + React + 离线假桥）
  *
  * 只驱动真实组件（fixtures/ui-quota-widget-bridge），不改写组件内部判定：
- *   QuotaWidgetApp —— 账号列表/危险线告警渲染、厂商筛选切换、全量与单号刷新（含报错内联提示）、
- *                     空态与扫描本机、置顶开关（setPinned + aria-pressed）、一键跳主窗用量页、
- *                     Esc 分层行为（先关 agy 切号流并调 switchCancel，再按 Esc 隐藏小窗）、
- *                     agy 完整内联切号流（确认 → preparing/awaiting_code → 提交授权码 →
- *                     exchanging → done + 状态/配额自动刷新；失败可重试）、
- *                     DeepSeek 仅余额账号渲染（credits.remaining + 明细 small、零误告警）、
- *                     厂商筛选失效自动复位（被筛厂商账号被移除后回落「全部」）、
- *                     openRef 初始竞态（getState 未返回即切号不被误取消）、
- *                     awaiting_code 授权链接经 bridge.openPath（shell.openExternal）打开、
- *                     广播同步（subscriptions:updated / agy-account:changed / quota-widget:state
+ *   QuotaWidgetApp —— 账号列表、剩余电量条（填色宽度=剩余百分比 + 三档阈值微刻度 +
+ *                     「剩余 X% / 已用 Y%」同侧双标）、顶部常驻告警横幅已移除、
+ *                     仅第三档告急（剩余 ≤ 档3阈值且已启用）或 error/expired 账号
+ *                     才飙红卡片并切「N 告急」胶囊、厂商筛选切换、全量与单号刷新
+ *                     （含报错内联提示）、空态与扫描本机、置顶开关（setPinned +
+ *                     aria-pressed）、一键跳主窗用量页、Esc 分层行为（先关 agy 切号流
+ *                     并调 switchCancel，再按 Esc 隐藏小窗）、agy 完整内联切号流
+ *                     （确认 → preparing/awaiting_code → 提交授权码 → exchanging →
+ *                     done + 状态/配额自动刷新；失败可重试）、DeepSeek 仅余额账号渲染
+ *                     （credits.remaining + 明细 small、零误告警）、厂商筛选失效自动复位
+ *                     （被筛厂商账号被移除后回落「全部」）、openRef 初始竞态
+ *                     （getState 未返回即切号不被误取消）、awaiting_code 授权链接经
+ *                     bridge.openPath（shell.openExternal）打开、广播同步
+ *                     （subscriptions:updated / agy-account:changed / quota-widget:state
  *                     隐藏时防孤儿取消 / settings:updated 切换 html.light 与 --ui-font-size）。
  *   App            —— 主窗响应 app:navigate('subscriptions') 导航到独立订阅页、极窄轨小窗按钮触发
- *                     quotaWidget.toggle、Ctrl+K 命令面板出现订阅跳转与小窗命令；全程零桌面通知。
+ *                     quotaWidget.toggle、侧栏「订阅」数字角标与极窄轨小窗红点仅在第三档告急或异常账号时点亮、
+ *                     Ctrl+K 命令面板出现订阅跳转与小窗命令；全程零桌面通知。
  *
  * 运行：node scripts/smoke-ui-quota-widget.mjs
  */
@@ -147,29 +152,46 @@ const accountsFixture = () => [
 ]
 
 try {
-  /* ---------------------------------------- 1. 账号列表 / 危险线告警 / 厂商筛选 */
-  console.log('[1] QuotaWidgetApp：账号卡、危险线告警条、厂商筛选与 agy 在线态')
+  /* ---------------------------------------- 1. 账号列表 / 剩余电量条 / 厂商筛选 */
+  console.log('[1] QuotaWidgetApp：账号卡、剩余电量条（三档刻度+同侧双标）、厂商筛选与 agy 在线态')
   bridge.reset()
   bridge.seedAccounts(accountsFixture())
   await mount(QuotaWidgetApp)
   await settle()
 
   assert.equal(host.querySelectorAll('.qw-card').length, 4, '四张账号卡全部渲染')
-  assert.ok(host.querySelector('[data-qw-danger]'), '超危险线窗口渲染告警条')
-  assert.ok(host.querySelector('[data-qw-danger]').textContent.includes('Claude (alex@example.com)'), '告警条列出账号')
-  assert.ok(host.querySelector('[data-qw-danger]').textContent.includes('5 小时限额'), '告警条列出窗口')
-  assert.ok(host.querySelector('[data-qw-danger]').textContent.includes('85%'), '告警条列出已用百分比')
-  assert.ok(host.querySelector('[data-qw-danger]').textContent.includes('2h 30m 后重置'), '告警条列出重置倒计时')
-  assert.ok(host.querySelector('.qw-pill.is-alarm'), '顶栏状态胶囊切红')
-  assert.ok(host.querySelector('.qw-pill.is-alarm').textContent.includes('1 告警'), '告警计数正确')
+  assert.equal(host.querySelector('[data-qw-danger]'), null, '顶部常驻告警横幅已彻底移除')
+  assert.ok(host.querySelector('.qw-pill.is-ok'), '无告急账号时顶栏绿色状态胶囊')
+  assert.ok(host.querySelector('.qw-pill.is-ok').textContent.includes('4 账号'), '绿色胶囊计数正确')
+  assert.equal(host.querySelector('.qw-pill.is-alarm'), null, '仅二档偏低不切告急胶囊')
 
   const claudeCard = [...host.querySelectorAll('.qw-card')].find((card) => card.textContent.includes('alex@example.com') && card.querySelector('.qw-provider')?.textContent.includes('Claude'))
   assert.ok(claudeCard, 'Claude 卡存在')
-  assert.ok(claudeCard.className.includes('is-error'), '达危险线的卡切红左边条')
-  assert.ok(claudeCard.querySelector('.qw-bar-mark'), '进度条含危险线刻度')
-  assert.equal(claudeCard.querySelector('.qw-bar-mark').style.left, '80%', '危险线刻度在 80%')
-  assert.ok(claudeCard.querySelector('.qw-bar .is-bad'), '85% 窗口语义红条')
-  assert.ok(claudeCard.textContent.includes('2h 30m 后重置'), '卡内窗口重置倒计时')
+  assert.ok(!claudeCard.className.includes('is-error'), '剩余 15%（二档偏低）不飙红卡片')
+  // 剩余电量条：usedPercent 85 / remainingPercent 15 → 填充宽度 = 剩余 15%，琥珀（二档段位）
+  const claude5hBar = claudeCard.querySelector('.qw-bar')
+  assert.ok(claude5hBar, '窗口渲染电量条')
+  assert.equal(claude5hBar.querySelector('i').style.width, '15%', '填色宽度 = 剩余百分比（15%）')
+  assert.ok(claude5hBar.querySelector('i.is-warn'), '剩余 15% 落在二档段位（琥珀条）')
+  const claude5hWin = claude5hBar.closest('.qw-win')
+  assert.ok(claude5hWin.textContent.includes('剩余 15%'), '同侧双标：剩余 15%')
+  assert.ok(claude5hWin.textContent.includes('已用 85%'), '同侧双标：已用 85%')
+  assert.ok(claude5hWin.textContent.includes('2h 30m 后重置'), '顶行右侧重置倒计时')
+  // 三档微刻度线：默认 50 / 25 / 5 全启用
+  const marks = claude5hBar.querySelectorAll('.qw-bar-mark')
+  assert.equal(marks.length, 3, '渲染三档阈值微刻度线')
+  assert.deepEqual([...marks].map((mark) => mark.style.left), ['50%', '25%', '5%'], '刻度线位于三档阈值')
+
+  // 四档色阶抽检：正常翠绿（未触达一档）/ 一档钴靛
+  const codexCard = [...host.querySelectorAll('.qw-card')].find((card) => card.querySelector('.qw-provider')?.textContent.includes('Codex'))
+  assert.ok(codexCard, 'Codex 卡存在')
+  const codex5hWin = [...codexCard.querySelectorAll('.qw-win')].find((win) => win.querySelector('.qw-bar i').style.width === '82%')
+  assert.ok(codex5hWin, '剩余 82% 窗口存在')
+  assert.ok(codex5hWin.querySelector('.qw-bar i.is-ok'), '剩余 82% 未触达一档 → 翠绿条')
+  assert.ok(codex5hWin.querySelector('.qw-rem.is-ok')?.textContent.includes('剩余 82%'), '剩余标同色翠绿')
+  const codexWeekWin = [...codexCard.querySelectorAll('.qw-win')].find((win) => win.querySelector('.qw-bar i').style.width === '34%')
+  assert.ok(codexWeekWin, '剩余 34% 窗口存在')
+  assert.ok(codexWeekWin.querySelector('.qw-bar i.is-notice'), '剩余 34% 触达一档（≤50%）→ 钴靛条')
 
   assert.ok(host.querySelector('[data-qw-agy]'), 'agy 状态栏渲染')
   assert.ok(host.querySelector('[data-qw-agy]').textContent.includes('primary@antigravity.dev'), 'agy 当前邮箱展示')
@@ -190,8 +212,34 @@ try {
 
   assert.ok(host.querySelector('.qw-foot kbd'), '快捷键注册时底栏展示 kbd')
   assert.ok(host.querySelector('.qw-foot kbd').textContent.includes('Alt+Shift+Q'), '底栏快捷键文案')
+  assert.ok(host.querySelector('[data-qw-foot-tiers]').textContent.includes('预警 50% / 25% / 5%'), '底栏展示三档预警概览')
   await unmount()
-  console.log('PASS 账号卡 / 告警条 / 筛选 / agy 在线态')
+  console.log('PASS 账号卡 / 剩余电量条 / 筛选 / agy 在线态')
+
+  /* ---------------------------------------- 1.5 第三档告急才轻提示 */
+  console.log('[1.5] QuotaWidgetApp：仅第三档告急（剩余 ≤5%）或异常账号飙红卡与告急胶囊')
+  bridge.reset()
+  bridge.seedAccounts([
+    makeAccount({
+      id: 'acc_urgent', provider: 'claude', source: 'oauth', label: 'Claude (urgent@example.com)', email: 'urgent@example.com',
+      quota: { checkedAt: now, windows: [makeWindow({ id: 'u-5h', label: '5 小时限额', usedPercent: 96, remainingPercent: 4 })] }
+    }),
+    makeAccount({ id: 'acc_expired', provider: 'kimi', source: 'oauth', label: 'Kimi (dead@example.com)', email: 'dead@example.com', status: 'expired' })
+  ])
+  await mount(QuotaWidgetApp)
+  await settle()
+
+  const urgentCard = [...host.querySelectorAll('.qw-card')].find((card) => card.textContent.includes('urgent@example.com'))
+  assert.ok(urgentCard, '告急卡存在')
+  assert.ok(urgentCard.className.includes('is-error'), '剩余 4%（第三档告急）卡片切红')
+  assert.ok(urgentCard.querySelector('.qw-bar i.is-bad'), '剩余 4% 落在三档段位（红条）')
+  const expiredCard = [...host.querySelectorAll('.qw-card')].find((card) => card.textContent.includes('dead@example.com'))
+  assert.ok(expiredCard.className.includes('is-error'), 'expired 状态账号卡片切红')
+  assert.ok(host.querySelector('.qw-pill.is-alarm'), '有告急账号时顶栏胶囊切红')
+  assert.ok(host.querySelector('.qw-pill.is-alarm').textContent.includes('2 告急'), '告急计数 = 第三档告急 + 异常账号')
+  assert.ok(host.querySelector('[data-qw-foot-tiers]'), '底栏预警概览仍在')
+  await unmount()
+  console.log('PASS 仅第三档告急/异常账号轻提示')
 
   /* ---------------------------------------- 2. 全量与单号刷新（含报错提示条） */
   console.log('[2] QuotaWidgetApp：全量刷新、单号刷新与刷新报错内联提示')
@@ -280,7 +328,9 @@ try {
     makeAccount({ id: 'acc_kimi', provider: 'kimi', source: 'oauth', label: 'Kimi (ops@example.com)', email: 'ops@example.com', quota: { checkedAt: now, windows: [makeWindow({ id: 'kimi-5h', label: '5 小时限额', usedPercent: 91, remainingPercent: 9 })] } })
   ])
   await act(async () => bridge.broadcastSubscriptions())
-  assert.ok(host.querySelector('[data-qw-danger]').textContent.includes('Kimi (ops@example.com)'), 'subscriptions:updated 同步账号与告警')
+  assert.ok([...host.querySelectorAll('.qw-card')].some((card) => card.textContent.includes('ops@example.com')), 'subscriptions:updated 同步账号列表')
+  assert.equal(host.querySelector('[data-qw-danger]'), null, '广播同步后仍无常驻告警横幅')
+  assert.ok(host.querySelector('.qw-pill.is-ok')?.textContent.includes('1 账号'), '剩余 9%（二档）不切告急胶囊')
   assert.ok(buttonOf('全部 (1)', host.querySelector('.qw-filters')) === undefined, '单一厂商时隐藏筛选条')
 
   await act(async () => bridge.setAgyStatus({ installed: true, email: 'third@antigravity.dev' }))
@@ -483,7 +533,7 @@ try {
   console.log('PASS openRef 初始竞态与授权链接 openPath')
 
   /* ---------------------------------------- 10. 主窗 App：导航 / 极窄轨 / 命令面板 */
-  console.log('[10] App：app:navigate 导航、极窄轨小窗按钮与 Ctrl+K 命令')
+  console.log('[10] App：app:navigate 导航、极窄轨小窗按钮（第三档才亮红点）与 Ctrl+K 命令')
   bridge.reset()
   bridge.seedAccounts(accountsFixture())
   bridge.broadcastWidgetState({ open: false })
@@ -494,12 +544,25 @@ try {
   assert.ok(railBtn, '极窄轨渲染小窗快捷按钮')
   assert.ok(railBtn.className.includes('rail-widget-btn'), '极窄轨按钮样式类')
   assert.equal(railBtn.getAttribute('aria-pressed'), 'false', '初始未开小窗')
-  assert.ok(railBtn.querySelector('.rail-widget-dot'), '配额告警红点显示')
+  assert.equal(railBtn.querySelector('.rail-widget-dot'), null, 'fixture 最高只到二档偏低 → 不亮红点')
+  assert.equal(host.querySelector('button[aria-label="订阅"] .rail-badge'), null, '二档偏低不挂「订阅」数字角标')
 
   const toggleCallsBefore = bridge.calls.widgetCalls.length
   await click(railBtn, '极窄轨小窗按钮')
   assert.equal(bridge.calls.widgetCalls.length, toggleCallsBefore + 1, '按钮触发 quotaWidget.toggle（open/close +1）')
   assert.equal(railBtn.getAttribute('aria-pressed'), 'true', '广播回流后按钮激活态')
+
+  // 第三档告急（剩余 4%）出现 → 极窄轨红点与「订阅」角标同时点亮
+  bridge.seedAccounts([
+    ...accountsFixture(),
+    makeAccount({
+      id: 'acc_urgent3', provider: 'codex', source: 'local-cli', label: 'Codex (urgent@example.com)', email: 'urgent@example.com',
+      quota: { checkedAt: now, windows: [makeWindow({ id: 'u3-5h', label: '5 小时限额', usedPercent: 96, remainingPercent: 4 })] }
+    })
+  ])
+  await act(async () => bridge.broadcastSubscriptions())
+  assert.ok(railBtn.querySelector('.rail-widget-dot'), '第三档告急时极窄轨小窗按钮亮红点')
+  assert.equal(host.querySelector('button[aria-label="订阅"] .rail-badge')?.textContent, '1', '「订阅」角标计数 1（仅告急账号）')
 
   await act(async () => bridge.emitAppNavigate('subscriptions'))
   await settle()

@@ -713,7 +713,9 @@ export interface AgentDeckApi {
   subscriptions?: {
     getThreshold: () => Promise<number>
     setThreshold: (value: number) => Promise<number>
-    onUpdated: (cb: (payload: { accounts: SubscriptionAccountView[]; threshold: number; alerts: import('./subscriptions').QuotaAlert[] }) => void) => () => void
+    getAlertTiers?: () => Promise<import('./subscriptions').QuotaAlertTiers>
+    setAlertTiers?: (tiers: import('./subscriptions').QuotaAlertTiers) => Promise<import('./subscriptions').QuotaAlertTiers>
+    onUpdated: (cb: (payload: { accounts: SubscriptionAccountView[]; threshold: number; alertTiers?: import('./subscriptions').QuotaAlertTiers; alerts: import('./subscriptions').QuotaAlert[] }) => void) => () => void
     list: () => Promise<SubscriptionAccountView[]>
     scanLocal: () => Promise<{ accounts: SubscriptionAccountView[]; discoveredCount: number }>
     refreshQuota: (accountId?: string) => Promise<SubscriptionAccountView[]>

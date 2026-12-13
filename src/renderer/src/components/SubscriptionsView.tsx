@@ -3,7 +3,7 @@ import { PictureInPicture2, ShieldCheck } from 'lucide-react'
 import { quotaWidgetGetState, quotaWidgetSupported, quotaWidgetToggle, subscribeQuotaWidgetState } from '../api'
 import { PageHeader } from '../ui/PageHeader'
 import { EmptyState } from '../ui/EmptyState'
-import { SubscriptionDangerBanner, SubscriptionModals, SubscriptionPanel, useSubscriptionMonitor } from './usage/SubscriptionPanel'
+import { SubscriptionModals, SubscriptionPanel, useSubscriptionMonitor } from './usage/SubscriptionPanel'
 
 /**
  * 订阅管理独立一级视图：
@@ -70,10 +70,7 @@ export function SubscriptionsView() {
       />
       <div className="psh-body">
         {subscriptionMonitor.available ? (
-          <>
-            <SubscriptionDangerBanner state={subscriptionMonitor} />
-            <SubscriptionPanel state={subscriptionMonitor} standalone />
-          </>
+          <SubscriptionPanel state={subscriptionMonitor} standalone />
         ) : (
           <EmptyState
             icon={ShieldCheck}

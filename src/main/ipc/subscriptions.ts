@@ -1,6 +1,7 @@
 import { app, BrowserWindow, dialog, ipcMain, safeStorage, shell } from 'electron'
 import fs from 'node:fs'
-import type { SubscriptionProvider } from '../../shared/subscriptions'
+import type { QuotaAlertTiers, SubscriptionProvider } from '../../shared/subscriptions'
+import { cloneDefaultQuotaAlertTiers, isValidQuotaAlertTiers } from '../../shared/subscriptions'
 import { assertKeys, parseId, record } from '../ipc-validation'
 import { SubscriptionManager } from '../subscriptions'
 import type { IpcContext } from './context'
@@ -63,12 +64,17 @@ export function registerSubscriptionsIpc(ctx: IpcContext) {
     syncTimer()
     for (const window of BrowserWindow.getAllWindows()) {
       if (window.isDestroyed()) continue
-      window.webContents.send('subscriptions:updated', { accounts: manager.list(), threshold: manager.getQuotaThreshold(), alerts })
+      window.webContents.send('subscriptions:updated', { accounts: manager.list(), threshold: manager.getQuotaThreshold(), alertTiers: manager.getAlertTiers?.() ?? cloneDefaultQuotaAlertTiers(), alerts })
     }
   })
   syncTimer()
   ipcMain.handle('subscriptions:threshold-get', () => manager.getQuotaThreshold())
   ipcMain.handle('subscriptions:threshold-set', (_e, value: unknown) => manager.setQuotaThreshold(value as number))
+  ipcMain.handle('subscriptions:alert-tiers-get', () => manager.getAlertTiers?.() ?? cloneDefaultQuotaAlertTiers())
+  ipcMain.handle('subscriptions:alert-tiers-set', (_e, value: unknown) => {
+    if (!isValidQuotaAlertTiers(value)) throw new Error('预警档位必须为 1–99 的严格递减整数（第一档 > 第二档 > 第三档）')
+    return manager.setAlertTiers?.(value as QuotaAlertTiers) ?? cloneDefaultQuotaAlertTiers()
+  })
   ipcMain.handle('subscriptions:list', () => manager.list())
   ipcMain.handle('subscriptions:scan-local', () => { const result = manager.scanLocal(); syncTimer(); return result })
   ipcMain.handle('subscriptions:refresh-quota', (_e, accountId?: unknown) => {
@@ -128,7 +134,7 @@ export function registerSubscriptionsIpc(ctx: IpcContext) {
     syncTimer()
     for (const window of BrowserWindow.getAllWindows()) {
       if (window.isDestroyed()) continue
-      window.webContents.send('subscriptions:updated', { accounts: manager.list(), threshold: manager.getQuotaThreshold(), alerts: [] })
+      window.webContents.send('subscriptions:updated', { accounts: manager.list(), threshold: manager.getQuotaThreshold(), alertTiers: manager.getAlertTiers?.() ?? cloneDefaultQuotaAlertTiers(), alerts: [] })
     }
     return result
   })

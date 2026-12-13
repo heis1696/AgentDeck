@@ -1,5 +1,18 @@
-import { dangerousQuotaWindows, quotaWindowIsDangerous } from '../../../../shared/subscriptions'
-import type { AgyAccountStatus, AgySwitchSessionView, QuotaWindow, SubscriptionAccountView, SubscriptionProvider, SubscriptionSource } from '../../../../shared/subscriptions'
+import {
+  quotaWindowRemainingPercent,
+  quotaWindowUsedPercent,
+  quotaWindowVisualLevel,
+  urgentQuotaWindows
+} from '../../../../shared/subscriptions'
+import type {
+  AgyAccountStatus,
+  AgySwitchSessionView,
+  QuotaAlertTiers,
+  QuotaWindow,
+  SubscriptionAccountView,
+  SubscriptionProvider,
+  SubscriptionSource
+} from '../../../../shared/subscriptions'
 
 /**
  * 订阅展示共享元数据与纯函数：SubscriptionPanel / SubscriptionsView 与「快捷配额小窗」
@@ -63,32 +76,64 @@ export function agySessionActive(session: AgySwitchSessionView | null): boolean 
   return !!session && (session.state === 'preparing' || session.state === 'awaiting_code' || session.state === 'exchanging')
 }
 
-/** 窗口已用百分比：优先 usedPercent，其次 100 - remainingPercent（夹到 ≥0），都缺为 null */
+/** 窗口已用百分比（0–100）：直接复用共享换算（优先 usedPercent，其次 100 - remainingPercent） */
 export function quotaWindowUsed(window: QuotaWindow): number | null {
-  if (window.usedPercent !== null && window.usedPercent !== undefined) return window.usedPercent
-  if (window.remainingPercent !== null && window.remainingPercent !== undefined) return Math.max(0, 100 - window.remainingPercent)
-  return null
+  return quotaWindowUsedPercent(window)
 }
 
-export type QuotaBarTone = 'is-ok' | 'is-warn' | 'is-bad' | ''
-
-/** 配额窗口语义色：达危险线或 ≥90% 红、≥75% 琥珀、其余翠绿；无读数返回空（中性） */
-export function quotaBarTone(window: QuotaWindow, threshold: number): QuotaBarTone {
-  const used = quotaWindowUsed(window)
-  if (used === null) return ''
-  if (quotaWindowIsDangerous(window, threshold) || used >= 90) return 'is-bad'
-  if (used >= 75) return 'is-warn'
-  return 'is-ok'
+/** 窗口剩余百分比（0–100）：剩余电量条的填色宽度口径，与已用互补 */
+export function quotaWindowRemaining(window: QuotaWindow): number | null {
+  return quotaWindowRemainingPercent(window)
 }
 
-/** 单行配额文案：`已用 85% (42/50)` / `剩余 66%` / `—`，紧凑小窗直接可用 */
+/** resetAt 相对当前时刻的倒计时文案（resetLabel 缺省时的兜底），已过期返回 null */
+export function formatResetCountdown(resetAt: number | undefined): string | null {
+  if (!resetAt || !Number.isFinite(resetAt)) return null
+  const totalMinutes = Math.round((resetAt - Date.now()) / 60_000)
+  if (totalMinutes <= 0) return null
+  const days = Math.floor(totalMinutes / 1440)
+  const hours = Math.floor((totalMinutes % 1440) / 60)
+  const minutes = totalMinutes % 60
+  if (days > 0) return `${days}d ${hours}h 后重置`
+  if (hours > 0) return `${hours}h ${minutes}m 后重置`
+  return `${minutes}m 后重置`
+}
+
+export type QuotaBarTone = 'is-ok' | 'is-notice' | 'is-warn' | 'is-bad' | ''
+
+/** 剩余电量条语义色：按三档剩余阈值分段着色（翠绿→钴靛→琥珀→红）；无读数返回空（中性） */
+export function quotaBarTone(window: QuotaWindow, tiers: QuotaAlertTiers): QuotaBarTone {
+  const level = quotaWindowVisualLevel(window, tiers)
+  if (level === 'tier3') return 'is-bad'
+  if (level === 'tier2') return 'is-warn'
+  if (level === 'tier1') return 'is-notice'
+  return quotaWindowRemaining(window) !== null ? 'is-ok' : ''
+}
+
+/** 空间同侧双标文案：`剩余 X% · 已用 Y% (used/limit)`；缺一侧只展已有侧，均缺返回 '—' */
 export function formatQuotaPercentText(window: QuotaWindow): string {
+  const rem = quotaWindowRemaining(window)
   const used = quotaWindowUsed(window)
-  if (used !== null) {
-    const frac = window.used !== undefined && window.limit !== undefined ? ` (${window.used}/${window.limit})` : ''
-    return `已用 ${used}%${frac}`
-  }
-  return window.remainingPercent !== null ? `剩余 ${window.remainingPercent}%` : '—'
+  const remPart = rem !== null ? `剩余 ${rem}%` : null
+  const usedPart = used !== null ? `已用 ${used}%` : null
+  const frac = window.used !== undefined && window.limit !== undefined ? ` (${window.used}/${window.limit})` : ''
+  if (remPart && usedPart) return `${remPart} · ${usedPart}${frac}`
+  if (remPart) return remPart
+  if (usedPart) return `${usedPart}${frac}`
+  return '—'
+}
+
+/** 三档预警紧凑概览：`50% / 25% / 5%`（关闭档位淡化标注）；三档全关返回「已关闭」 */
+export function formatAlertTiersBrief(tiers: QuotaAlertTiers): string {
+  const parts = [
+    { enabled: tiers.tier1.enabled, remainingPercent: tiers.tier1.remainingPercent },
+    { enabled: tiers.tier2.enabled, remainingPercent: tiers.tier2.remainingPercent },
+    { enabled: tiers.tier3.enabled, remainingPercent: tiers.tier3.remainingPercent }
+  ]
+  if (!parts.some((part) => part.enabled)) return '已关闭'
+  return parts
+    .map((part) => (part.enabled ? `${part.remainingPercent}%` : `(${part.remainingPercent}%)`))
+    .join(' / ')
 }
 
 export interface ProviderAccountGroup {
@@ -120,37 +165,38 @@ export function groupAccountsByProvider(accounts: readonly SubscriptionAccountVi
 
 export interface ProviderGroupSummary {
   count: number
-  dangerCount: number
+  /** 触达第三档（告急，且已启用）的窗口数：组头红色轻提示只认这个 */
+  urgentCount: number
   errorCount: number
-  maxUsedPercent: number | null
-  maxTone: QuotaBarTone
+  /** 组内所有窗口的最低剩余百分比（无读数窗口不参与；全缺为 null） */
+  minRemainingPercent: number | null
+  minTone: QuotaBarTone
   balanceSummary: string | null
 }
 
-/** 单个服务商分组头摘要：告警窗口数 / 异常账号数 / 最高窗口使用率 / 纯余额摘要 */
-export function summarizeProviderGroup(accounts: readonly SubscriptionAccountView[], threshold: number): ProviderGroupSummary {
-  let dangerCount = 0
+/** 单个服务商分组头摘要：告急窗口数 / 异常账号数 / 最低剩余百分比（按对应语义色展示） / 纯余额摘要 */
+export function summarizeProviderGroup(accounts: readonly SubscriptionAccountView[], tiers: QuotaAlertTiers): ProviderGroupSummary {
+  let urgentCount = 0
   let errorCount = 0
-  let maxUsedPercent: number | null = null
-  let maxTone: QuotaBarTone = ''
+  let minRemainingPercent: number | null = null
+  let minTone: QuotaBarTone = ''
   let balanceSummary: string | null = null
 
   for (const acc of accounts) {
     if (acc.status === 'error' || acc.status === 'expired') errorCount++
-    const dangers = dangerousQuotaWindows(acc.quota, threshold)
-    dangerCount += dangers.length
+    urgentCount += urgentQuotaWindows(acc.quota, tiers).length
     for (const w of acc.quota?.windows ?? []) {
-      const used = quotaWindowUsed(w)
-      if (used !== null && (maxUsedPercent === null || used > maxUsedPercent)) {
-        maxUsedPercent = used
-        maxTone = quotaBarTone(w, threshold)
+      const remaining = quotaWindowRemaining(w)
+      if (remaining !== null && (minRemainingPercent === null || remaining < minRemainingPercent)) {
+        minRemainingPercent = remaining
+        minTone = quotaBarTone(w, tiers)
       }
     }
     if (!balanceSummary && acc.quota?.credits?.remaining) {
       balanceSummary = acc.quota.credits.remaining
     }
   }
-  return { count: accounts.length, dangerCount, errorCount, maxUsedPercent, maxTone, balanceSummary }
+  return { count: accounts.length, urgentCount, errorCount, minRemainingPercent, minTone, balanceSummary }
 }
 
 /** 订阅服务商折叠偏好持久化键（默认空 = 全部展开） */

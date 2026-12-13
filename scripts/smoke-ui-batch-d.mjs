@@ -91,7 +91,7 @@ const usageTab = (label) => [...host.querySelectorAll('.us-seg button')].find((n
 
 // toast 断言：不改交互中心实现，只记录它实际收到的调用
 const toasts = []
-for (const kind of ['info', 'success', 'error']) {
+for (const kind of ['info', 'success', 'warn', 'error']) {
   const original = ui.toast[kind].bind(ui.toast)
   ui.toast[kind] = (text) => { toasts.push({ kind, text }); return original(text) }
 }
@@ -109,6 +109,14 @@ const allTime = usageSummary({ runs: 99, completed: 99, days: 90, until: now })
 const settle = async (rounds = 3) => {
   await act(async () => { for (let i = 0; i < rounds; i++) await new Promise((resolve) => setTimeout(resolve, 0)) })
 }
+const setInputValue = (node, value) => {
+  const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set
+  setter.call(node, value)
+  node.dispatchEvent(new window.Event('input', { bubbles: true }))
+}
+const pressDocumentEscape = () => act(async () => {
+  document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+})
 
 try {
   /* ---------------------------------------- 1. UsageView：读数四态与诚实计数 */
@@ -217,10 +225,12 @@ try {
   assert.equal(host.querySelectorAll('.us-chart-col').length, 7)
   await unmount()
   console.log('PASS UsageView：范围与快照绑定、失败保留真实范围、乱序响应不落地')
-  console.log('[3] 订阅独立页：服务商分组折叠与持久化、agy 组头槽位、危险线、三种 OAuth、GLM/DeepSeek 表单与侧栏角标')
+  console.log('[3] 订阅独立页：服务商分组折叠与持久化、agy 组头槽位、剩余电量条四档色阶、三档预警配置、三种 OAuth、GLM/DeepSeek 表单与侧栏角标')
   localStorage.removeItem('agentdeck:subscription-collapsed-providers')
   let subscriptionUpdated
   const notifications = []
+  const alertTiersSaves = []
+  const defaultTiers = () => ({ tier1: { enabled: true, remainingPercent: 50 }, tier2: { enabled: true, remainingPercent: 25 }, tier3: { enabled: true, remainingPercent: 5 } })
   api.notify = (title, body) => notifications.push({ title, body })
   api.agyAccount = {
     status: async () => ({ installed: true, email: 'lead@antigravity.dev' }),
@@ -229,46 +239,116 @@ try {
     switchSubmit: async () => ({ sessionId: '', state: 'cancelled', targetEmail: null, authUrl: null, email: null, error: null }),
     switchCancel: async () => ({ ok: false })
   }
+  // 五个账号覆盖剩余电量条四档色阶：68%（正常绿）/ 30%（一档钴靛）/ 15%（二档琥珀）/ 4%（三档红）
   const subAccounts = [
     { id: 'a0', provider: 'antigravity', source: 'oauth', label: 'Antigravity (lead@antigravity.dev)', email: 'lead@antigravity.dev', status: 'ok', quota: { checkedAt: Date.now(), windows: [{ id: 'daily', label: '每日限额', usedPercent: 32, remainingPercent: 68 }] } },
-    { id: 'a1', provider: 'glm', source: 'manual', label: '工作账号', status: 'ok', quota: { checkedAt: Date.now(), windows: [{ id: '5h', label: '5 小时', usedPercent: 85, remainingPercent: 15, resetLabel: '1 小时后重置' }] } },
-    { id: 'a2', provider: 'deepseek', source: 'manual', label: 'DeepSeek 主号', status: 'ok', quota: { checkedAt: Date.now(), windows: [], credits: { label: '账户余额', remaining: '¥25.00', detail: '充值 ¥20.00 · 赠金 ¥5.00' } } }
+    { id: 'a1', provider: 'kimi', source: 'oauth', label: 'Kimi (notice@example.com)', email: 'notice@example.com', status: 'ok', quota: { checkedAt: Date.now(), windows: [{ id: '5h', label: '5 小时限额', usedPercent: 70, remainingPercent: 30 }] } },
+    { id: 'a2', provider: 'glm', source: 'manual', label: '工作账号', status: 'ok', quota: { checkedAt: Date.now(), windows: [{ id: '5h', label: '5 小时限额', usedPercent: 85, remainingPercent: 15, resetLabel: '1 小时后重置' }] } },
+    { id: 'a3', provider: 'codex', source: 'local-cli', label: 'Codex (urgent@example.com)', email: 'urgent@example.com', status: 'ok', quota: { checkedAt: Date.now(), windows: [{ id: '5h', label: '5 小时限额', usedPercent: 96, remainingPercent: 4 }] } },
+    { id: 'a4', provider: 'deepseek', source: 'manual', label: 'DeepSeek 主号', status: 'ok', quota: { checkedAt: Date.now(), windows: [], credits: { label: '账户余额', remaining: '¥25.00', detail: '充值 ¥20.00 · 赠金 ¥5.00' } } }
   ]
   api.subscriptions = {
     list: async () => subAccounts,
-    getThreshold: async () => 80, setThreshold: async (value) => value, onUpdated: (cb) => { subscriptionUpdated = cb; return () => {} },
+    getThreshold: async () => 80, setThreshold: async (value) => value,
+    getAlertTiers: async () => defaultTiers(),
+    setAlertTiers: async (tiers) => { alertTiersSaves.push(tiers); return tiers },
+    onUpdated: (cb) => { subscriptionUpdated = cb; return () => {} },
     refreshQuota: async () => subAccounts, scanLocal: async () => ({ accounts: subAccounts, discoveredCount: subAccounts.length }),
     cancelOAuth: async () => ({ ok: true })
   }
   bridge.setDefaultSummary(sevenDay)
   await mount(SubscriptionsView); await settle()
-  assert.ok(host.textContent.includes('危险：工作账号'))
-  assert.ok(host.textContent.includes('5 小时') && host.textContent.includes('85%'))
-  assert.ok(host.querySelector('.us-sub-card.is-error'))
-  assert.ok(host.querySelector('.us-sub-bar .is-bad'))
+  // 顶部常驻红横幅已彻底移除
+  assert.equal(host.querySelector('[data-subscription-danger]'), null, '不再渲染顶部常驻红横幅')
+  assert.equal(host.textContent.includes('危险：'), false, '危险线横幅文案不复存在')
+  // 剩余电量条四档色阶 + 同侧双标
+  const winByRem = (rem) => [...host.querySelectorAll('.us-sub-win')].find((win) => win.querySelector('.us-sub-rem')?.textContent.includes(`剩余 ${rem}%`))
+  const toneCases = [[68, 'is-ok'], [30, 'is-notice'], [15, 'is-warn'], [4, 'is-bad']]
+  for (const [rem, tone] of toneCases) {
+    const win = winByRem(rem)
+    assert.ok(win, `剩余 ${rem}% 窗口渲染`)
+    assert.ok(win.querySelector(`.us-sub-bar i.${tone}`), `剩余 ${rem}% 电量条为 ${tone} 档色`)
+    assert.equal(win.querySelector('.us-sub-bar i').style.width, `${rem}%`, `剩余 ${rem}% → 填色宽度 ${rem}%`)
+    assert.ok(win.querySelector(`.us-sub-rem.${tone}`), `剩余标随档位着色（${tone}）`)
+    assert.ok(win.querySelector('.us-sub-used').textContent.includes(`已用 ${100 - rem}%`), `已用侧标同时可见（${100 - rem}%）`)
+  }
+  const splitWin = winByRem(15)
+  assert.ok(splitWin.querySelector('.us-sub-used')?.textContent.includes('(85/100)') === false, '无 used/limit 读数时不杜撰分数')
+  assert.ok(splitWin.querySelector('.us-sub-win-reset')?.textContent.includes('1 小时后重置'), '顶行右侧重置倒计时')
+  const markWin = winByRem(68)
+  const marks = markWin.querySelectorAll('.us-sub-bar-mark')
+  assert.equal(marks.length, 3, '渲染三档阈值微刻度线')
+  assert.deepEqual([...marks].map((mark) => mark.style.left), ['50%', '25%', '5%'], '刻度线位于三档阈值')
+  // 卡片红色边条只认第三档告急 / 异常账号：剩余 4% 的 Codex 卡
+  const errorCards = [...host.querySelectorAll('.us-sub-card.is-error')]
+  assert.equal(errorCards.length, 1, '仅一张卡飙红')
+  assert.ok(errorCards[0].textContent.includes('urgent@example.com'), '飙红的是剩余 4%（三档告急）账号')
+  assert.ok(!winByRem(15).closest('.us-sub-card').className.includes('is-error'), '剩余 15%（二档）卡片不飙红')
   // 服务商分组顺序与组头 CLI 控制槽
   const groupKeys = [...host.querySelectorAll('.us-pg')].map((el) => el.getAttribute('data-provider'))
-  assert.deepEqual(groupKeys, ['antigravity', 'glm', 'deepseek'], '按稳定服务商顺序分组渲染')
+  assert.deepEqual(groupKeys, ['antigravity', 'codex', 'kimi', 'glm', 'deepseek'], '按稳定服务商顺序分组渲染')
   assert.ok(host.querySelector('[data-provider="antigravity"] [data-agy-account]'), 'agy CLI 控制条位于 Antigravity 分组头内')
+  assert.ok(host.querySelector('[data-provider="codex"] .us-pg-head').textContent.includes('1 项告急'), '三档告急在组头显示告急摘要')
+  assert.ok(host.querySelector('[data-provider="codex"] .us-pg-head').textContent.includes('最低剩 4%'), '组头展示最低剩余')
+  const glmSummaryChip = [...host.querySelectorAll('[data-provider="glm"] .us-pg-summary')].find((chip) => chip.textContent.includes('最低剩 15%'))
+  assert.ok(glmSummaryChip?.className.includes('is-warn'), '二档段位摘要按琥珀着色')
   assert.ok(host.querySelector('[data-provider="deepseek"]')?.textContent.includes('余额 ¥25.00'), 'DeepSeek 分组头展示余额摘要')
-  assert.equal(host.querySelectorAll('.us-sub-card').length, 3, '默认全部展开显示 3 张账号卡')
+  assert.equal(host.querySelectorAll('.us-sub-card').length, 5, '默认全部展开显示 5 张账号卡')
 
   // 折叠单个服务商并校验持久化
   await click(host.querySelector('[data-provider-toggle="glm"]'), '折叠 GLM 分组')
   assert.equal(host.querySelector('[data-provider="glm"]')?.getAttribute('data-collapsed'), 'true', 'GLM 分组切到折叠态')
-  assert.equal(host.querySelectorAll('.us-sub-card').length, 2, '折叠 GLM 后仅显示其余 2 张账号卡')
-  assert.ok(host.querySelector('[data-provider="glm"]')?.textContent.includes('1 项告警'), '折叠后组头仍保留告警摘要')
+  assert.equal(host.querySelectorAll('.us-sub-card').length, 4, '折叠 GLM 后仅显示其余 4 张账号卡')
+  assert.ok(host.querySelector('[data-provider="glm"]')?.textContent.includes('最低剩 15%'), '折叠后组头仍保留剩余摘要')
   await unmount()
   await mount(SubscriptionsView); await settle()
   assert.equal(host.querySelector('[data-provider="glm"]')?.getAttribute('data-collapsed'), 'true', '重新挂载后记住 GLM 折叠状态')
-  assert.equal(host.querySelectorAll('.us-sub-card').length, 2, '重新挂载后 GLM 卡片保持收起')
+  assert.equal(host.querySelectorAll('.us-sub-card').length, 4, '重新挂载后 GLM 卡片保持收起')
 
   // 全部收起 / 全部展开切换
   await click(host.querySelector('[data-toggle-all-providers]'), '全部收起')
   assert.equal(host.querySelectorAll('.us-sub-card').length, 0, '全部收起后无展开卡片')
   assert.ok(host.querySelector('[data-provider="antigravity"] [data-agy-account]'), '全部收起时 agy CLI 组头仍可直接操作')
   await click(host.querySelector('[data-toggle-all-providers]'), '全部展开')
-  assert.equal(host.querySelectorAll('.us-sub-card').length, 3, '全部展开恢复全部卡片')
+  assert.equal(host.querySelectorAll('.us-sub-card').length, 5, '全部展开恢复全部卡片')
+
+  // ---- 三档余量预警配置：胶囊展开 Popover、非法拦截、恢复默认、合法保存 ----
+  await click(host.querySelector('[data-alert-tiers-trigger]'), '展开余量预警配置')
+  let pop = host.querySelector('[data-alert-tiers-popover]')
+  assert.ok(pop, '点击触发胶囊展开三档配置浮层')
+  assert.ok(pop.querySelector('input[aria-label="启用第一档预警"]')?.checked, '第一档默认启用')
+  const tierInput = (name) => pop.querySelector(`input[aria-label="${name}"]`)
+  await act(async () => setInputValue(tierInput('第三档剩余阈值'), '50'))
+  assert.ok(pop.querySelector('[role="alert"]')?.textContent.includes('严格递减'), '非严格递减给出清晰错误文案')
+  assert.equal([...pop.querySelectorAll('button')].find((btn) => btn.textContent.trim() === '保存').disabled, true, '校验失败时保存禁用')
+  await act(async () => setInputValue(tierInput('第三档剩余阈值'), '0'))
+  assert.ok(pop.querySelector('[role="alert"]')?.textContent.includes('1–99'), '越界阈值给出 1–99 范围提示')
+  await click([...pop.querySelectorAll('button')].find((btn) => btn.textContent.includes('恢复默认')), '恢复默认')
+  assert.equal(tierInput('第一档剩余阈值').value, '50', '恢复默认后一档 50')
+  assert.equal(tierInput('第二档剩余阈值').value, '25', '恢复默认后二档 25')
+  assert.equal(tierInput('第三档剩余阈值').value, '5', '恢复默认后三档 5')
+  assert.equal(pop.querySelector('[role="alert"]'), null, '恢复默认后错误提示消失')
+  // 每档独立开关：关闭再打开第三档
+  await click(pop.querySelector('input[aria-label="启用第三档预警"]'), '关闭第三档')
+  assert.ok(pop.querySelector('.us-tier-row.is-off'), '关闭档位的行淡化')
+  await click(pop.querySelector('input[aria-label="启用第三档预警"]'), '重新启用第三档')
+  await act(async () => setInputValue(tierInput('第一档剩余阈值'), '60'))
+  await act(async () => setInputValue(tierInput('第二档剩余阈值'), '30'))
+  await act(async () => setInputValue(tierInput('第三档剩余阈值'), '10'))
+  const saveBtn = [...pop.querySelectorAll('button')].find((btn) => btn.textContent.trim() === '保存')
+  assert.equal(saveBtn.disabled, false, '合法修改后保存可用')
+  await click(saveBtn, '保存三档配置')
+  await settle()
+  assert.equal(host.querySelector('[data-alert-tiers-popover]'), null, '保存后浮层关闭')
+  assert.equal(alertTiersSaves.length, 1, 'setAlertTiers 恰好调用一次')
+  assert.deepEqual(alertTiersSaves[0], { tier1: { enabled: true, remainingPercent: 60 }, tier2: { enabled: true, remainingPercent: 30 }, tier3: { enabled: true, remainingPercent: 10 } }, '保存 60/30/10 三档配置')
+  assert.ok(toasts.some((item) => item.kind === 'success' && item.text.includes('余量预警档位已保存')), '保存成功轻提示')
+  assert.ok(host.querySelector('[data-alert-tiers-trigger]').textContent.includes('60%'), '触发胶囊同步展示新阈值')
+  // Esc 关闭浮层
+  await click(host.querySelector('[data-alert-tiers-trigger]'), '再次展开')
+  assert.ok(host.querySelector('[data-alert-tiers-popover]'), '浮层再次展开')
+  await pressDocumentEscape()
+  assert.equal(host.querySelector('[data-alert-tiers-popover]'), null, 'Esc 关闭配置浮层')
 
   await click(button('OAuth 登录 / 导入'))
   const modal = host.querySelector('[role="dialog"][aria-label="接入订阅账号"]') ?? host.querySelector('.us-sub-oauth-btns')?.closest('[role="dialog"]')
@@ -286,18 +366,38 @@ try {
   assert.ok(modal.textContent.includes('/user/balance'))
   assert.ok(!modal.textContent.includes('国内 BigModel'))
   await unmount()
+
+  // ---- 侧栏角标：仅第三档告急或异常账号点亮（剩余 15% 二档不算）----
+  const subAccountsNoUrgent = subAccounts.filter((acc) => acc.id !== 'a3')
+  api.subscriptions.list = async () => subAccountsNoUrgent
   await mount(App); await settle()
   const subNav = host.querySelector('button[aria-label="订阅"]')
   const usageNav = host.querySelector('button[aria-label="用量"]')
   assert.ok(subNav, '左侧栏渲染独立「订阅」一级 Tab')
-  assert.equal(subNav?.querySelector('.rail-badge')?.textContent, '1', '配额告警角标挂在「订阅」Tab')
+  assert.equal(subNav?.querySelector('.rail-badge'), null, '仅二档偏低（剩余 15%）不挂红数字角标')
   assert.equal(usageNav?.querySelector('.rail-badge'), null, '「用量」Tab 不再承载订阅告警角标')
-  await act(async () => subscriptionUpdated({ accounts: [], threshold: 80, alerts: [{ accountId: 'a1', accountLabel: '工作账号', provider: 'glm', window: { id: '5h', label: '5 小时', usedPercent: 85, remainingPercent: 15 } }] }))
-  assert.equal(subNav?.querySelector('.rail-badge'), null)
-  assert.equal(notifications.length, 1)
-  assert.ok(toasts.some((toast) => toast.kind === 'error' && toast.text.includes('用量达到危险线')))
+  api.subscriptions.list = async () => subAccounts
+  await act(async () => subscriptionUpdated({ accounts: subAccounts, threshold: 80, alerts: [] }))
+  assert.equal(subNav?.querySelector('.rail-badge')?.textContent, '1', '剩余 4%（三档告急）账号出现 → 角标显示 1')
+
+  // ---- App 三档 alerts：tier1/tier2/tier3 分别发 info/warn/error Toast，且都发桌面通知 ----
+  await act(async () => subscriptionUpdated({
+    accounts: [], threshold: 80,
+    alerts: [
+      { accountId: 'a1', accountLabel: 'Kimi 工作号', provider: 'kimi', level: 'tier1', thresholdRemainingPercent: 50, window: { id: 'w1', label: '5 小时限额', usedPercent: 70, remainingPercent: 30, resetLabel: '2 小时后重置' } },
+      { accountId: 'a2', accountLabel: 'GLM 工作号', provider: 'glm', level: 'tier2', thresholdRemainingPercent: 25, window: { id: 'w2', label: '5 小时限额', usedPercent: 85, remainingPercent: 15, resetLabel: '1 小时后重置' } },
+      { accountId: 'a3', accountLabel: 'Codex 工作号', provider: 'codex', level: 'tier3', thresholdRemainingPercent: 5, window: { id: 'w3', label: '5 小时限额', usedPercent: 96, remainingPercent: 4 } }
+    ]
+  }))
+  assert.equal(subNav?.querySelector('.rail-badge'), null, '账号清空后角标熄灭')
+  assert.equal(notifications.length, 3, '三档各发一条桌面通知')
+  assert.ok(notifications.some((item) => item.title.includes('订阅余量提醒（≤50%）') && item.body.includes('Kimi 工作号（kimi）5 小时限额 剩余 30%（已用 70%） · 2 小时后重置')), '一档：提醒标题 + 剩余/已用/重置正文')
+  assert.ok(notifications.some((item) => item.title.includes('订阅余量偏低（≤25%）') && item.body.includes('剩余 15%（已用 85%）')), '二档：偏低标题 + 正文')
+  assert.ok(notifications.some((item) => item.title.includes('订阅余量告急（≤5%）') && item.body.includes('剩余 4%（已用 96%）')), '三档：告急标题 + 正文')
+  const alertToastKinds = toasts.filter((item) => item.text.includes('订阅余量')).map((item) => item.kind)
+  assert.deepEqual(alertToastKinds, ['info', 'warn', 'error'], '三档分别发 info / warn / error Toast')
   await unmount(); delete api.subscriptions; delete api.agyAccount; localStorage.removeItem('agentdeck:subscription-collapsed-providers')
-  console.log('PASS 订阅独立页：分组折叠/持久化、agy 组头槽位、危险线、侧栏角标与 OAuth/GLM/DeepSeek 表单')
+  console.log('PASS 订阅独立页：分组折叠/持久化、agy 组头槽位、剩余电量条四档、三档预警配置、侧栏角标与 OAuth/GLM/DeepSeek 表单')
 } finally {
   if (host.hasChildNodes()) await act(async () => reactRoot.render(null))
   process.off('unhandledRejection', onUnhandled)

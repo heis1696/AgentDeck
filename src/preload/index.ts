@@ -307,8 +307,10 @@ const api: AgentDeckApi = {
   subscriptions: {
     getThreshold: (): Promise<number> => invoke('subscriptions:threshold-get'),
     setThreshold: (value: number): Promise<number> => invoke('subscriptions:threshold-set', value),
-    onUpdated: (cb: (payload: { accounts: SubscriptionAccountView[]; threshold: number; alerts: import('../shared/subscriptions').QuotaAlert[] }) => void) => {
-      const handler = (_event: Electron.IpcRendererEvent, payload: { accounts: SubscriptionAccountView[]; threshold: number; alerts: import('../shared/subscriptions').QuotaAlert[] }) => cb(payload)
+    getAlertTiers: (): Promise<import('../shared/subscriptions').QuotaAlertTiers> => invoke('subscriptions:alert-tiers-get'),
+    setAlertTiers: (tiers: import('../shared/subscriptions').QuotaAlertTiers): Promise<import('../shared/subscriptions').QuotaAlertTiers> => invoke('subscriptions:alert-tiers-set', tiers),
+    onUpdated: (cb: (payload: { accounts: SubscriptionAccountView[]; threshold: number; alertTiers?: import('../shared/subscriptions').QuotaAlertTiers; alerts: import('../shared/subscriptions').QuotaAlert[] }) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: { accounts: SubscriptionAccountView[]; threshold: number; alertTiers?: import('../shared/subscriptions').QuotaAlertTiers; alerts: import('../shared/subscriptions').QuotaAlert[] }) => cb(payload)
       ipcRenderer.on('subscriptions:updated', handler)
       return () => ipcRenderer.removeListener('subscriptions:updated', handler)
     },

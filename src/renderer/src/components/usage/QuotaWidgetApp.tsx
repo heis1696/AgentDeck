@@ -13,10 +13,11 @@ import {
   quotaWidgetSetPinned,
   subscribeQuotaWidgetState
 } from '../../api'
-import { DEFAULT_QUOTA_THRESHOLD, dangerousQuotaWindows } from '../../../../shared/subscriptions'
+import { QUOTA_ALERT_LEVELS, accountNeedsUrgentAttention, cloneDefaultQuotaAlertTiers, normalizeQuotaAlertTiers } from '../../../../shared/subscriptions'
 import type {
   AgyAccountStatus,
   AgySwitchSessionView,
+  QuotaAlertTiers,
   QuotaWidgetState,
   SubscriptionAccountView,
   SubscriptionProvider
@@ -27,22 +28,12 @@ import {
   agySessionActive,
   formatAccountHeading,
   formatAgyStatusLine,
+  formatAlertTiersBrief,
+  formatResetCountdown,
   quotaBarTone,
+  quotaWindowRemaining,
   quotaWindowUsed
 } from './subscriptionMeta'
-
-/** resetAt 相对当前时刻的倒计时文案（resetLabel 缺省时的兜底），已过期返回 null */
-function formatResetCountdown(resetAt: number | undefined): string | null {
-  if (!resetAt || !Number.isFinite(resetAt)) return null
-  const totalMinutes = Math.round((resetAt - Date.now()) / 60_000)
-  if (totalMinutes <= 0) return null
-  const days = Math.floor(totalMinutes / 1440)
-  const hours = Math.floor((totalMinutes % 1440) / 60)
-  const minutes = totalMinutes % 60
-  if (days > 0) return `${days}d ${hours}h 后重置`
-  if (hours > 0) return `${hours}h ${minutes}m 后重置`
-  return `${minutes}m 后重置`
-}
 
 export function QuotaWidgetApp() {
   const api = bridge.subscriptions
@@ -50,7 +41,8 @@ export function QuotaWidgetApp() {
   const agyAvailable = !!agyApi
 
   const [accounts, setAccounts] = useState<SubscriptionAccountView[]>([])
-  const [threshold, setThreshold] = useState(DEFAULT_QUOTA_THRESHOLD)
+  // 三档剩余预警档位：与主窗共用主进程落盘配置，告急判定/胶囊/刻度线都以它为准
+  const [alertTiers, setAlertTiersState] = useState<QuotaAlertTiers>(() => cloneDefaultQuotaAlertTiers())
   // 小窗渲染树只在无边框窗存在（打开态）时挂载：初始即 open=true。
   // 若初始 false，用户在 quotaWidgetGetState() 返回前点「切号」，startAgySwitch 拿到会话后
   // 会被 openRef=false 误判为「窗已藏」而静默取消；旧 preload 无 getState 时也靠这个初值兜底，
@@ -86,11 +78,11 @@ export function QuotaWidgetApp() {
   useEffect(() => {
     if (!api) return
     void api.list().then(setAccounts).catch(() => {})
-    void api.getThreshold?.().then(setThreshold).catch(() => {})
+    void api.getAlertTiers?.().then((tiers) => setAlertTiersState(normalizeQuotaAlertTiers(tiers))).catch(() => {})
     // subscriptions:updated 广播同步（alerts 的桌面通知由主窗负责，这里只更新本地状态）
-    return api.onUpdated?.(({ accounts: next, threshold: value }) => {
+    return api.onUpdated?.(({ accounts: next, alertTiers: tiers }) => {
       setAccounts(next)
-      setThreshold(value)
+      if (tiers) setAlertTiersState(normalizeQuotaAlertTiers(tiers))
     })
   }, [api])
 
@@ -275,9 +267,10 @@ export function QuotaWidgetApp() {
 
   /* ------------------------------------------------------------ 派生视图 */
 
-  const alertItems = useMemo(
-    () => accounts.flatMap((account) => dangerousQuotaWindows(account.quota, threshold).map((window) => ({ account, window }))),
-    [accounts, threshold]
+  // 顶栏告急胶囊：只认「最紧急」——第三档告急（已启用）或账号本身 error / expired
+  const urgentAccounts = useMemo(
+    () => accounts.filter((account) => accountNeedsUrgentAttention(account, alertTiers)),
+    [accounts, alertTiers]
   )
   const providerCounts = useMemo(() => {
     const counts = new Map<SubscriptionProvider, number>()
@@ -400,7 +393,8 @@ export function QuotaWidgetApp() {
     const busy = busyAccountId === account.id
     const agyEmail = account.provider === 'antigravity' && account.email ? account.email.trim().toLowerCase() : null
     const agyCurrent = !!agyEmail && agyOnline && agyEmail === agyEmailNorm
-    const isError = account.status === 'error' || account.status === 'expired' || dangerousQuotaWindows(account.quota, threshold).length > 0
+    // 卡片红色边条只认「最紧急」：第三档告急（已启用）或账号本身 error / expired
+    const isError = accountNeedsUrgentAttention(account, alertTiers)
     return (
       <article key={account.id} className={`qw-card${isError ? ' is-error' : ''}`} style={{ '--hue': meta.hue } as React.CSSProperties}>
         <div className="qw-card-top">
@@ -436,22 +430,39 @@ export function QuotaWidgetApp() {
         {account.quota?.windows.length ? (
           <div className="qw-windows">
             {account.quota.windows.map((w) => {
+              // 与主窗 100% 同一口径：剩余电量条（填色宽度=剩余）+ 三档刻度 + 同侧双标
+              const rem = quotaWindowRemaining(w)
               const used = quotaWindowUsed(w)
-              const tone = quotaBarTone(w, threshold)
+              const tone = quotaBarTone(w, alertTiers)
               const resetText = w.resetLabel ?? formatResetCountdown(w.resetAt)
               return (
                 <div className="qw-win" key={w.id}>
-                  <div className="qw-win-meta" title={w.label}>
+                  <div className="qw-win-top">
                     <span className="qw-win-label">{w.label}</span>
-                    <span className="qw-win-stat">
-                      <b className={tone}>{used !== null ? `${used}%` : '—'}</b>
-                      {w.used !== undefined && w.limit !== undefined ? <small>({w.used}/{w.limit})</small> : null}
-                      {resetText ? <small className="qw-win-reset">{resetText}</small> : null}
-                    </span>
+                    {resetText ? <span className="qw-win-reset">{resetText}</span> : null}
                   </div>
-                  <div className="qw-bar">
-                    <i className={tone} style={{ width: `${used !== null ? Math.min(100, Math.max(used > 0 ? 3 : 0, used)) : 0}%` }} />
-                    <span className="qw-bar-mark" style={{ left: `${threshold}%` }} title={`危险线 ${threshold}%`} />
+                  <div className={`qw-bar${rem === 0 ? ' is-empty' : ''}`}>
+                    <i className={tone} style={{ width: `${rem !== null ? Math.min(100, Math.max(rem > 0 ? 3 : 0, rem)) : 0}%` }} />
+                    {QUOTA_ALERT_LEVELS.map((level) => (
+                      alertTiers[level].enabled ? (
+                        <span
+                          key={level}
+                          className={`qw-bar-mark is-${level}`}
+                          style={{ left: `${alertTiers[level].remainingPercent}%` }}
+                          title={`${alertTiers[level].remainingPercent}%：剩余触达即分级提醒`}
+                        />
+                      ) : null
+                    ))}
+                  </div>
+                  <div className="qw-win-split">
+                    <span className={`qw-rem ${tone}`}>
+                      <i aria-hidden="true" />
+                      {rem !== null ? `剩余 ${rem}%` : '剩余 —'}
+                    </span>
+                    <span className="qw-used">
+                      {used !== null ? `已用 ${used}%` : '已用 —'}
+                      {w.used !== undefined && w.limit !== undefined ? <small>({w.used}/{w.limit})</small> : null}
+                    </span>
                   </div>
                 </div>
               )
@@ -488,8 +499,8 @@ export function QuotaWidgetApp() {
       <header className="qw-head">
         <span className="qw-brand" aria-hidden="true"><ShieldCheck size={12} /></span>
         <span className="qw-title">订阅配额</span>
-        {alertItems.length > 0 ? (
-          <span className="qw-pill is-alarm">{alertItems.length} 告警</span>
+        {urgentAccounts.length > 0 ? (
+          <span className="qw-pill is-alarm">{urgentAccounts.length} 告急</span>
         ) : accounts.length > 0 ? (
           <span className="qw-pill is-ok">{accounts.length} 账号</span>
         ) : null}
@@ -530,20 +541,6 @@ export function QuotaWidgetApp() {
           <button type="button" className="qw-icon-btn qw-notice-close" aria-label="关闭提示" onClick={() => setNotice(null)}>
             <X size={11} aria-hidden="true" />
           </button>
-        </div>
-      )}
-
-      {alertItems.length > 0 && (
-        <div className="qw-danger" role="status" data-qw-danger>
-          <span className="qw-danger-title"><AlertTriangle size={12} aria-hidden="true" /> {alertItems.length} 项配额达危险线</span>
-          {alertItems.map(({ account, window }) => (
-            <div className="qw-danger-row" key={`${account.id}:${window.id}`}>
-              <span className="qw-danger-provider" style={{ '--hue': PROVIDER_META[account.provider].hue } as React.CSSProperties}><i aria-hidden="true" /></span>
-              <span className="qw-danger-text">
-                {account.label} · {window.label} · 已用 {quotaWindowUsed(window) ?? '—'}% · {window.resetLabel ?? formatResetCountdown(window.resetAt) ?? '重置时间未知'}
-              </span>
-            </div>
-          ))}
         </div>
       )}
 
@@ -606,7 +603,13 @@ export function QuotaWidgetApp() {
 
       <footer className="qw-foot">
         <span className="qw-foot-left">
-          <span>危险线 {threshold}%</span>
+          <span
+            className="qw-foot-tiers"
+            title={`三档剩余预警（提醒/偏低/告急）：${formatAlertTiersBrief(alertTiers)}；剩余电量触达已启用档位时由主窗发送桌面通知`}
+            data-qw-foot-tiers
+          >
+            预警 {formatAlertTiersBrief(alertTiers)}
+          </span>
           <button type="button" className="qw-mini-btn" disabled={busyScan || !api} onClick={() => void scanLocal()}>
             <FolderSearch size={11} className={busyScan ? 'spin' : ''} aria-hidden="true" /> 扫描本机
           </button>

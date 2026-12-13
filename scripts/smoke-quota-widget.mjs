@@ -6,7 +6,8 @@
 // createElectronQuotaWidget（dev URL 与生产 loadFile 装载、ready-to-show 状态收敛（就绪前 show/focus/置顶
 // 空操作、hide/背景色即时执行、就绪按实时 isOpen+pinned 一次收敛、open→close→open 不重放过期指令）、
 // close 事件 preventDefault 透传与 dispose 放行、quota-widget:state 广播）、registerSubscriptionsIpc 挂载的 quota-widget:* 全部 6 个 handler
-// 与 set-pinned 非布尔参数拒绝。
+// 与 set-pinned 非布尔参数拒绝、subscriptions:alert-tiers-get/set 注册与透传（极简 fakeManager 回落默认三档不崩，
+// subscriptions:updated 广播载荷携带 alertTiers）。
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -512,6 +513,37 @@ try {
     const openUsage = handlers.get('quota-widget:open-usage')
     ok(!!state && !!open && !!close && !!toggle && !!setPinned && !!openUsage, '六个 quota-widget:* handler 全部注册')
     ok(!!handlers.get('subscriptions:threshold-get'), 'subscriptions:* handler 也随 registerSubscriptionsIpc 注册')
+
+    // subscriptions:alert-tiers-get/set 也已注册；极简 fakeManager（无 alert-tiers 方法）不崩并回落默认三档
+    const alertTiersGet = handlers.get('subscriptions:alert-tiers-get')
+    const alertTiersSet = handlers.get('subscriptions:alert-tiers-set')
+    ok(!!alertTiersGet && !!alertTiersSet, 'subscriptions:alert-tiers-get/set 已注册')
+    const fallbackTiers = await alertTiersGet(null)
+    ok(!!fallbackTiers && fallbackTiers.tier1?.remainingPercent === 50 && fallbackTiers.tier3?.remainingPercent === 5, 'fakeManager 缺 getAlertTiers → 回落默认三档（50/25/5）不崩')
+    const appliedTiers = await alertTiersSet(null, { tier1: { enabled: true, remainingPercent: 60 }, tier2: { enabled: true, remainingPercent: 30 }, tier3: { enabled: true, remainingPercent: 10 } })
+    ok(!!appliedTiers && appliedTiers.tier1?.remainingPercent === 50, 'fakeManager 缺 setAlertTiers → 校验通过后回落默认配置不崩')
+    throws(() => alertTiersSet(null, { tier1: { enabled: true, remainingPercent: 20 }, tier2: { enabled: true, remainingPercent: 50 }, tier3: { enabled: true, remainingPercent: 5 } }), 'alert-tiers-set 非严格递增档位拒绝')
+    throws(() => alertTiersSet(null, { tier1: { enabled: true, remainingPercent: 100 }, tier2: { enabled: true, remainingPercent: 50 }, tier3: { enabled: true, remainingPercent: 5 } }), 'alert-tiers-set 越界档位（100）拒绝')
+
+    // 完整 manager：透传 get/set，且 subscriptions:updated 广播载荷携带 alertTiers
+    const smokeState = globalThis.__quotaWidgetSmoke
+    smokeState.sends.length = 0
+    smokeState.browserWindows.push({ isDestroyed: () => false, webContents: { send: (channel, payload) => smokeState.sends.push({ channel, payload }) } })
+    let observerFn
+    const richTiers = { tier1: { enabled: true, remainingPercent: 70 }, tier2: { enabled: true, remainingPercent: 40 }, tier3: { enabled: true, remainingPercent: 10 } }
+    const richManager = {
+      list: () => [],
+      setObserver: (cb) => { observerFn = cb },
+      getQuotaThreshold: () => 80,
+      getAlertTiers: () => richTiers,
+      setAlertTiers: (tiers) => tiers
+    }
+    registerSubscriptionsIpc({ subscriptions: richManager, presets: [] })
+    ok(handlers.get('subscriptions:alert-tiers-get')(null).tier1.remainingPercent === 70, 'alert-tiers-get 透传 manager.getAlertTiers')
+    ok(handlers.get('subscriptions:alert-tiers-set')(null, richTiers).tier1.remainingPercent === 70, 'alert-tiers-set 校验后透传 manager.setAlertTiers')
+    observerFn([])
+    const updatedPayload = smokeState.sends.find((send) => send.channel === 'subscriptions:updated')
+    ok(!!updatedPayload && updatedPayload.payload.alertTiers?.tier1?.remainingPercent === 70 && updatedPayload.payload.threshold === 80, 'subscriptions:updated 广播载荷携带 alertTiers')
 
     ok(typeof state(null) === 'object' && state(null).open === false, 'state 转发 getState')
     ok((await open(null)).open === true, 'open 转发并开窗')

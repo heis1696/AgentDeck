@@ -11,9 +11,12 @@
  */
 import { getDraftBridge } from './ui-draft-bridge'
 import { DEFAULT_SETTINGS, type AppSettings } from '../../src/shared/types'
+import { cloneDefaultQuotaAlertTiers } from '../../src/shared/subscriptions'
 import type {
   AgyAccountStatus,
   AgySwitchSessionView,
+  QuotaAlert,
+  QuotaAlertTiers,
   QuotaWidgetState,
   SubscriptionAccountView,
   SubscriptionProvider,
@@ -60,7 +63,9 @@ export function makeAccount(seed: Partial<SubscriptionAccountView> & { id: strin
 
 let accounts: SubscriptionAccountView[] = []
 let threshold = 80
-let subscriptionsUpdated: ((payload: { accounts: SubscriptionAccountView[]; threshold: number; alerts: [] }) => void) | null = null
+let alertTiers: QuotaAlertTiers = cloneDefaultQuotaAlertTiers()
+let alertTiersSaveCalls: QuotaAlertTiers[] = []
+let subscriptionsUpdated: ((payload: { accounts: SubscriptionAccountView[]; threshold: number; alertTiers?: QuotaAlertTiers; alerts: QuotaAlert[] }) => void) | null = null
 let refreshCalls: Array<string | null> = []
 let refreshScript: Array<{ error?: string }> = []
 let scanCalls = 0
@@ -70,6 +75,12 @@ api.subscriptions = {
   list: async () => accounts,
   getThreshold: async () => threshold,
   setThreshold: async (value) => { threshold = value; return value },
+  getAlertTiers: async () => alertTiers,
+  setAlertTiers: async (tiers) => {
+    alertTiersSaveCalls.push(tiers)
+    alertTiers = tiers
+    return alertTiers
+  },
   onUpdated: (cb) => { subscriptionsUpdated = cb; return () => { subscriptionsUpdated = null } },
   refreshQuota: async (accountId) => {
     refreshCalls.push(accountId ?? null)
@@ -191,8 +202,10 @@ export function getQuotaWidgetBridge() {
   return {
     seedAccounts(list: SubscriptionAccountView[]) { accounts = list },
     seedThreshold(value: number) { threshold = value },
+    /** 预置三档剩余预警档位（快照拷贝，避免用例间串味） */
+    seedAlertTiers(tiers: QuotaAlertTiers) { alertTiers = { tier1: { ...tiers.tier1 }, tier2: { ...tiers.tier2 }, tier3: { ...tiers.tier3 } } },
     /** 模拟主进程 subscriptions:updated 广播（alerts 恒空：桌面通知由主窗真实逻辑触发，这里断言零通知） */
-    broadcastSubscriptions() { subscriptionsUpdated?.({ accounts, threshold, alerts: [] }) },
+    broadcastSubscriptions() { subscriptionsUpdated?.({ accounts, threshold, alertTiers, alerts: [] }) },
     scriptRefresh(items: Array<{ error?: string }>) { refreshScript = [...refreshScript, ...items] },
     scriptScan(items: Array<{ discoveredCount?: number; error?: string }>) { scanScript = [...scanScript, ...items] },
     setAgyStatus(status: AgyAccountStatus) { agyStatusValue = status; agyStatusListener?.(status) },
@@ -213,6 +226,7 @@ export function getQuotaWidgetBridge() {
     calls: {
       get refreshCalls() { return refreshCalls },
       get scanCalls() { return scanCalls },
+      get alertTiersSaveCalls() { return alertTiersSaveCalls },
       get switchStartCalls() { return switchStartCalls },
       get switchSubmitCalls() { return switchSubmitCalls },
       get switchCancelCalls() { return switchCancelCalls },
@@ -223,6 +237,8 @@ export function getQuotaWidgetBridge() {
     reset() {
       accounts = []
       threshold = 80
+      alertTiers = cloneDefaultQuotaAlertTiers()
+      alertTiersSaveCalls = []
       refreshCalls = []
       refreshScript = []
       scanCalls = 0

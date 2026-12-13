@@ -10,8 +10,17 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import type { ApiPreset } from './presets'
-import { DEFAULT_QUOTA_THRESHOLD, dangerousQuotaWindows, isValidQuotaThreshold } from '../shared/subscriptions'
-import type { QuotaAlert } from '../shared/subscriptions'
+import {
+  DEFAULT_QUOTA_THRESHOLD,
+  QUOTA_ALERT_LEVELS,
+  cloneDefaultQuotaAlertTiers,
+  isValidQuotaAlertTiers,
+  isValidQuotaThreshold,
+  normalizeQuotaAlertTiers,
+  quotaWindowCrossedAlertLevels,
+  quotaWindowRemainingPercent
+} from '../shared/subscriptions'
+import type { QuotaAlert, QuotaAlertLevel, QuotaAlertTiers } from '../shared/subscriptions'
 import type {
   OAuthStartResult,
   OAuthStatusResult,
@@ -100,6 +109,10 @@ interface PersistedState {
   accounts: StoredAccount[]
   quotaThreshold: number
   alertedWindows: Record<string, string[]>
+  /** 三档剩余配额预警配置（旧文件缺少时经 normalizeQuotaAlertTiers 回落默认 50/25/5 全开） */
+  alertTiers: QuotaAlertTiers
+  /** 三档预警去重记账：accountId -> windowId -> 已提醒档位[]（旧文件缺少时初始化为 {}） */
+  alertedTiers: Record<string, Record<string, QuotaAlertLevel[]>>
   /** 用户主动移除的外部发现条目 ID，避免每次 list() 又自动冒出来；scanLocal 会清空重扫 */
   dismissedExternalIds: string[]
   /** 仅缓存外部发现账号最近一次配额快照与报错，不复制其 token */
@@ -149,6 +162,26 @@ const pctNum = (v: unknown): number | null => {
     if (Number.isFinite(parsed)) return Math.min(100, Math.max(0, Math.round(parsed * 10) / 10))
   }
   return null
+}
+
+const isAlertLevel = (v: unknown): v is QuotaAlertLevel =>
+  typeof v === 'string' && (QUOTA_ALERT_LEVELS as readonly string[]).includes(v)
+
+/** 清洗持久化的三档预警记账：剔除非法档位值 / 空数组 / 非对象形状（旧文件与脏数据兜底） */
+function sanitizeAlertedTiers(raw: unknown): Record<string, Record<string, QuotaAlertLevel[]>> {
+  if (!isRecord(raw)) return {}
+  const result: Record<string, Record<string, QuotaAlertLevel[]>> = {}
+  for (const [accountId, windows] of Object.entries(raw)) {
+    if (!isRecord(windows)) continue
+    const cleaned: Record<string, QuotaAlertLevel[]> = {}
+    for (const [windowId, levels] of Object.entries(windows)) {
+      if (!Array.isArray(levels)) continue
+      const valid = [...new Set(levels.filter(isAlertLevel))]
+      if (valid.length > 0) cleaned[windowId] = valid
+    }
+    if (Object.keys(cleaned).length > 0) result[accountId] = cleaned
+  }
+  return result
 }
 
 function parseTimestampMs(value: unknown): number | undefined {
@@ -746,9 +779,17 @@ export class SubscriptionManager {
         : []
       const dismissedExternalIds = Array.isArray(raw.dismissedExternalIds) ? raw.dismissedExternalIds.filter((x): x is string => typeof x === 'string') : []
       const externalSnapshots = isRecord(raw.externalSnapshots) ? (raw.externalSnapshots as PersistedState['externalSnapshots']) : {}
-      return { accounts, dismissedExternalIds, externalSnapshots, quotaThreshold: isValidQuotaThreshold(raw.quotaThreshold) ? raw.quotaThreshold : DEFAULT_QUOTA_THRESHOLD, alertedWindows: isRecord(raw.alertedWindows) ? raw.alertedWindows as Record<string, string[]> : {} }
+      return {
+        accounts,
+        dismissedExternalIds,
+        externalSnapshots,
+        quotaThreshold: isValidQuotaThreshold(raw.quotaThreshold) ? raw.quotaThreshold : DEFAULT_QUOTA_THRESHOLD,
+        alertedWindows: isRecord(raw.alertedWindows) ? raw.alertedWindows as Record<string, string[]> : {},
+        alertTiers: normalizeQuotaAlertTiers(raw.alertTiers),
+        alertedTiers: sanitizeAlertedTiers(raw.alertedTiers)
+      }
     } catch {
-      return { accounts: [], dismissedExternalIds: [], externalSnapshots: {}, quotaThreshold: DEFAULT_QUOTA_THRESHOLD, alertedWindows: {} }
+      return { accounts: [], dismissedExternalIds: [], externalSnapshots: {}, quotaThreshold: DEFAULT_QUOTA_THRESHOLD, alertedWindows: {}, alertTiers: cloneDefaultQuotaAlertTiers(), alertedTiers: {} }
     }
   }
 
@@ -762,6 +803,8 @@ export class SubscriptionManager {
       })),
       quotaThreshold: this.state.quotaThreshold,
       alertedWindows: this.state.alertedWindows,
+      alertTiers: this.state.alertTiers,
+      alertedTiers: this.state.alertedTiers,
       dismissedExternalIds: this.state.dismissedExternalIds,
       externalSnapshots: this.state.externalSnapshots
     }
@@ -776,6 +819,42 @@ export class SubscriptionManager {
     this.saveState()
     this.observer?.([])
     return value
+  }
+
+  getAlertTiers(): QuotaAlertTiers {
+    return {
+      tier1: { ...this.state.alertTiers.tier1 },
+      tier2: { ...this.state.alertTiers.tier2 },
+      tier3: { ...this.state.alertTiers.tier3 }
+    }
+  }
+
+  setAlertTiers(tiers: QuotaAlertTiers): QuotaAlertTiers {
+    if (!isValidQuotaAlertTiers(tiers)) throw new Error('预警档位必须为 1–99 的严格递减整数（第一档 > 第二档 > 第三档）')
+    this.state.alertTiers = normalizeQuotaAlertTiers(tiers)
+    // re-arm：遍历当前已知账号快照，把剩余量已高于新阈值的档位记录释放（不立即触发旧快照报警）
+    const quotaById = new Map<string, SubscriptionQuota | undefined>()
+    for (const acc of this.state.accounts) quotaById.set(acc.id, acc.quota)
+    for (const [id, snap] of Object.entries(this.state.externalSnapshots)) {
+      if (!quotaById.has(id)) quotaById.set(id, snap.quota)
+    }
+    for (const [accountId, windows] of Object.entries(this.state.alertedTiers)) {
+      const quota = quotaById.get(accountId)
+      if (!quota) continue
+      const nextWindows: Record<string, QuotaAlertLevel[]> = {}
+      for (const [windowId, levels] of Object.entries(windows)) {
+        const window = quota.windows.find((item) => item.id === windowId)
+        const rem = window ? quotaWindowRemainingPercent(window) : null
+        if (rem === null) { nextWindows[windowId] = levels; continue } // 无剩余量口径 / 窗口消失：保留原记账
+        const kept = levels.filter((lv) => rem <= this.state.alertTiers[lv].remainingPercent)
+        if (kept.length > 0) nextWindows[windowId] = kept
+      }
+      if (Object.keys(nextWindows).length > 0) this.state.alertedTiers[accountId] = nextWindows
+      else delete this.state.alertedTiers[accountId]
+    }
+    this.saveState()
+    this.observer?.([])
+    return this.getAlertTiers()
   }
 
   setObserver(observer: (alerts: QuotaAlert[]) => void): void { this.observer = observer }
@@ -846,12 +925,14 @@ export class SubscriptionManager {
     const existingIdx = this.state.accounts.findIndex((a) => a.id === accountId)
     if (existingIdx >= 0) {
       this.state.accounts.splice(existingIdx, 1)
+      delete this.state.alertedTiers[accountId] // 移除账号同步清掉预警去重记账（同 ID 重新添加后能正常触发）
       this.saveState()
       return { ok: true }
     }
     if (!this.state.dismissedExternalIds.includes(accountId)) {
       this.state.dismissedExternalIds.push(accountId)
       delete this.state.externalSnapshots[accountId]
+      delete this.state.alertedTiers[accountId] // 隐藏外部账号同理清理
       this.saveState()
     }
     return { ok: true }
@@ -1288,15 +1369,49 @@ export class SubscriptionManager {
     }
     const alerts: QuotaAlert[] = []
     if (account.status === 'ok') {
-      const windows = dangerousQuotaWindows(account.quota, this.state.quotaThreshold)
-      const previous = Array.isArray(this.state.alertedWindows[account.id]) ? this.state.alertedWindows[account.id] : []
-      for (const window of windows) if (!previous.includes(window.id)) alerts.push({ accountId: account.id, accountLabel: account.label, provider: account.provider, window })
+      // 三档剩余预警状态机：按窗口记账已提醒档位，跨档合并只发最严重一条，配额重置自动 re-arm
+      const prevAccountMap: Record<string, QuotaAlertLevel[]> = {}
+      for (const [windowId, levels] of Object.entries(this.state.alertedTiers[account.id] ?? {})) {
+        if (!Array.isArray(levels)) continue
+        const cleaned = [...new Set(levels.filter(isAlertLevel))]
+        if (cleaned.length > 0) prevAccountMap[windowId] = cleaned
+      }
       const present = new Map(account.quota?.windows.map((window) => [window.id, window]) ?? [])
-      const unresolved = previous.filter((id) => {
-        const window = present.get(id)
-        return !window || (window.usedPercent === null && window.remainingPercent === null)
-      })
-      this.state.alertedWindows[account.id] = [...new Set([...unresolved, ...windows.map((window) => window.id)])]
+      const nextAccountMap: Record<string, QuotaAlertLevel[]> = {}
+      for (const window of account.quota?.windows ?? []) {
+        const rem = quotaWindowRemainingPercent(window)
+        const prevLevels = prevAccountMap[window.id] ?? []
+        if (rem === null) {
+          // 无剩余量口径：保留该窗口原有记账不误删
+          if (prevLevels.length > 0) nextAccountMap[window.id] = prevLevels
+          continue
+        }
+        // re-arm：只保留仍在阈值以内的旧档位，剩余量恢复到阈值之上（如配额重置）自动释放
+        const stillTriggered = prevLevels.filter((lv) => rem <= this.state.alertTiers[lv].remainingPercent)
+        // 当前已启用的命中档位（tier1 → tier2 → tier3）
+        const crossed = quotaWindowCrossedAlertLevels(window, this.state.alertTiers)
+        const newlyCrossed = crossed.filter((lv) => !stillTriggered.includes(lv))
+        if (newlyCrossed.length > 0) {
+          // 一次跨越多档只发最严重一条，其余档位一并记账，避免下次刷新重复补发
+          const top = newlyCrossed[newlyCrossed.length - 1]
+          alerts.push({
+            accountId: account.id,
+            accountLabel: account.label,
+            provider: account.provider,
+            window,
+            level: top,
+            thresholdRemainingPercent: this.state.alertTiers[top].remainingPercent
+          })
+        }
+        const nextLevels = QUOTA_ALERT_LEVELS.filter((lv) => stillTriggered.includes(lv) || crossed.includes(lv))
+        if (nextLevels.length > 0) nextAccountMap[window.id] = nextLevels
+      }
+      // 上次记账但本次快照缺失的窗口：保持原记录不丢（与旧 unresolved 语义一致）
+      for (const [windowId, levels] of Object.entries(prevAccountMap)) {
+        if (!present.has(windowId) && !nextAccountMap[windowId]) nextAccountMap[windowId] = levels
+      }
+      if (Object.keys(nextAccountMap).length > 0) this.state.alertedTiers[account.id] = nextAccountMap
+      else delete this.state.alertedTiers[account.id]
     }
     this.persistAccountResult(account)
     this.observer?.(alerts)

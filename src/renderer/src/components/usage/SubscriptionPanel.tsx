@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
-import { AlertTriangle, ArrowLeftRight, CheckCircle2, ChevronDown, ChevronsDownUp, ChevronsUpDown, Edit3, FolderSearch, KeyRound, Link2, LoaderCircle, Plus, RefreshCw, ShieldCheck, Trash2, Upload, UserPlus, Wifi, X } from 'lucide-react'
+import { AlertTriangle, ArrowLeftRight, Bell, CheckCircle2, ChevronDown, ChevronsDownUp, ChevronsUpDown, Edit3, FolderSearch, KeyRound, Link2, LoaderCircle, Plus, RefreshCw, ShieldCheck, Trash2, Upload, UserPlus, Wifi, X } from 'lucide-react'
 import { bridge, fmtTime, type ApiPresetInfo } from '../../api'
 import { useInteractionLayer } from '../../hooks/useInteractionLayer'
 import { ui } from '../../ui/interaction-center'
-import { DEFAULT_QUOTA_THRESHOLD, dangerousQuotaWindows, isValidQuotaThreshold } from '../../../../shared/subscriptions'
-import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, PresetProbeResult, SubscriptionAccountView, SubscriptionProvider } from '../../../../shared/subscriptions'
+import { QUOTA_ALERT_LEVELS, accountNeedsUrgentAttention, cloneDefaultQuotaAlertTiers, normalizeQuotaAlertTiers } from '../../../../shared/subscriptions'
+import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, PresetProbeResult, QuotaAlertLevel, QuotaAlertTiers, SubscriptionAccountView, SubscriptionProvider } from '../../../../shared/subscriptions'
 import {
   API_KEY_PROVIDERS,
   PROVIDER_META,
@@ -14,10 +14,12 @@ import {
   formatAccountHeading,
   formatAgyStatusLine,
   formatQuotaPercentText,
+  formatResetCountdown,
   groupAccountsByProvider,
   loadCollapsedProviders,
   maskSecret,
   quotaBarTone,
+  quotaWindowRemaining,
   quotaWindowUsed,
   saveCollapsedProviders,
   summarizeProviderGroup
@@ -28,8 +30,10 @@ export interface SubscriptionMonitorState {
   tab: 'quotas' | 'presets'
   setTab: (tab: 'quotas' | 'presets') => void
   accounts: SubscriptionAccountView[]
-  threshold: number
-  setThreshold: (value: number) => void
+  /** 三档剩余预警档位（工具栏「余量预警」胶囊与分组摘要/卡片告急判定共用同一份） */
+  alertTiers: QuotaAlertTiers
+  /** 保存三档预警：主进程校验落盘后回传权威值，成功给轻提示 */
+  setAlertTiers: (tiers: QuotaAlertTiers) => void
   presets: ApiPresetInfo[]
   probes: Record<string, PresetProbeResult>
   busyRefresh: boolean
@@ -99,7 +103,7 @@ export function useSubscriptionMonitor(): SubscriptionMonitorState {
   const api = bridge.subscriptions
   const [tab, setTab] = useState<'quotas' | 'presets'>('quotas')
   const [accounts, setAccounts] = useState<SubscriptionAccountView[]>([])
-  const [threshold, setThresholdState] = useState(DEFAULT_QUOTA_THRESHOLD)
+  const [alertTiers, setAlertTiersState] = useState<QuotaAlertTiers>(() => cloneDefaultQuotaAlertTiers())
   const [presets, setPresets] = useState<ApiPresetInfo[]>([])
   const [probes, setProbes] = useState<Record<string, PresetProbeResult>>({})
   const [busyRefresh, setBusyRefresh] = useState(false)
@@ -154,12 +158,21 @@ export function useSubscriptionMonitor(): SubscriptionMonitorState {
   useEffect(() => {
     if (!api) return
     void reload()
-    void api.getThreshold?.().then(setThresholdState).catch(() => {})
-    return api.onUpdated?.(({ accounts: next, threshold: value }) => { setAccounts(next); setThresholdState(value) })
+    void api.getAlertTiers?.().then((tiers) => setAlertTiersState(normalizeQuotaAlertTiers(tiers))).catch(() => {})
+    return api.onUpdated?.(({ accounts: next, alertTiers: tiers }) => {
+      setAccounts(next)
+      if (tiers) setAlertTiersState(normalizeQuotaAlertTiers(tiers))
+    })
   }, [api, reload])
-  const setThreshold = (value: number) => {
-    if (!isValidQuotaThreshold(value) || !api?.setThreshold) return
-    void api.setThreshold(value).then(setThresholdState).catch(() => ui.toast.error('保存危险线失败'))
+  // 保存三档预警：主进程校验落盘后回传权威值；成功轻提示，失败保留原值
+  const setAlertTiers = (tiers: QuotaAlertTiers) => {
+    if (!api?.setAlertTiers) {
+      ui.toast.error('当前运行环境暂不支持保存预警档位，请重启应用')
+      return
+    }
+    void api.setAlertTiers(tiers)
+      .then((saved) => { setAlertTiersState(normalizeQuotaAlertTiers(saved)); ui.toast.success('余量预警档位已保存') })
+      .catch(() => ui.toast.error('保存余量预警档位失败'))
   }
 
   // agy 当前账号：挂载时查一次 + 订阅主进程广播（agy-account:changed），卸载时解绑
@@ -515,7 +528,7 @@ export function useSubscriptionMonitor(): SubscriptionMonitorState {
   const agySwitching = agySubmitting || agySessionActive(agySession)
 
   return {
-    threshold, setThreshold,
+    alertTiers, setAlertTiers,
     available: !!api,
     tab, setTab,
     accounts, presets, probes,
@@ -540,28 +553,145 @@ export function useSubscriptionMonitor(): SubscriptionMonitorState {
   }
 }
 
-export function SubscriptionDangerBanner({ state }: { state: SubscriptionMonitorState }) {
-  if (!state.available) return null
-  const items = state.accounts.flatMap((account) => dangerousQuotaWindows(account.quota, state.threshold).map((window) => ({ account, window })))
-  if (!items.length) return null
-  return <div className="us-danger-banner" role="status" data-subscription-danger>
-    <div className="us-danger-head">
-      <AlertTriangle size={13} />
-      <strong>配额告警 · {items.length} 项达危险线</strong>
-    </div>
-    <div className="us-danger-rows">
-      {items.map(({ account, window }) => {
-        const meta = PROVIDER_META[account.provider]
-        const used = quotaWindowUsed(window)
-        return <div className="us-danger-row" key={`${account.id}:${window.id}`}>
-          <span className="us-danger-provider" style={{ '--hue': meta.hue } as React.CSSProperties}><i />{meta.shortLabel}</span>
-          <span className="us-danger-text">
-            危险：{account.label} · {window.label} · 已用 {used ?? (100 - (window.remainingPercent ?? 100))}% · {window.resetLabel ?? (window.resetAt ? new Date(window.resetAt).toLocaleString() : '重置时间未知')}
-          </span>
+/** 三档预警的展示名与语义标签（胶囊 / Popover / 刻度线 title 共用） */
+const TIER_NAMES: Record<QuotaAlertLevel, string> = { tier1: '第一档', tier2: '第二档', tier3: '第三档' }
+const TIER_TAGS: Record<QuotaAlertLevel, string> = { tier1: '提醒', tier2: '偏低', tier3: '告急' }
+
+interface AlertTierDraft { enabled: boolean; text: string }
+type AlertTiersDraft = Record<QuotaAlertLevel, AlertTierDraft>
+
+function draftFromTiers(tiers: QuotaAlertTiers): AlertTiersDraft {
+  return {
+    tier1: { enabled: tiers.tier1.enabled, text: String(tiers.tier1.remainingPercent) },
+    tier2: { enabled: tiers.tier2.enabled, text: String(tiers.tier2.remainingPercent) },
+    tier3: { enabled: tiers.tier3.enabled, text: String(tiers.tier3.remainingPercent) }
+  }
+}
+
+function draftToTiers(draft: AlertTiersDraft): QuotaAlertTiers {
+  return {
+    tier1: { enabled: draft.tier1.enabled, remainingPercent: Number(draft.tier1.text) },
+    tier2: { enabled: draft.tier2.enabled, remainingPercent: Number(draft.tier2.text) },
+    tier3: { enabled: draft.tier3.enabled, remainingPercent: Number(draft.tier3.text) }
+  }
+}
+
+/** 草稿校验：三档都要 1–99 的纯数字整数（严格拦下 "50.0" / "1e1" 等 Number() 误放行写法）且严格递减（一档 > 二档 > 三档）；合法返回 null */
+function validateAlertTiersDraft(draft: AlertTiersDraft): string | null {
+  const values = QUOTA_ALERT_LEVELS.map((level) => ({ level, text: draft[level].text.trim(), value: Number(draft[level].text) }))
+  for (const { level, text, value } of values) {
+    if (!/^\d+$/.test(text) || value < 1 || value > 99) return `${TIER_NAMES[level]}阈值需为 1–99 的整数`
+  }
+  if (!(values[0].value > values[1].value && values[1].value > values[2].value)) {
+    return '三档阈值需严格递减：一档 > 二档 > 三档'
+  }
+  return null
+}
+
+/**
+ * 工具栏「余量预警」三档设置：触发胶囊常驻展示三档概览，点击展开 Popover 配置。
+ * 每档可独立开关并自定义 1–99 剩余阈值（严格递减）；通知本身由主窗 App.tsx
+ * 统一分级发送（系统桌面通知 + info / warn / error Toast），这里只负责配置。
+ */
+export function AlertTiersControl({ tiers, onSave }: { tiers: QuotaAlertTiers; onSave: (tiers: QuotaAlertTiers) => void }) {
+  const [open, setOpen] = useState(false)
+  const [draft, setDraft] = useState<AlertTiersDraft>(() => draftFromTiers(tiers))
+  const wrapRef = useRef<HTMLDivElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  useInteractionLayer<HTMLDivElement>({
+    open,
+    onClose: () => setOpen(false),
+    kind: 'popover',
+    name: 'subscription-alert-tiers',
+    closeOnOutside: true,
+    layerRef: wrapRef,
+    restoreFocusRef: triggerRef
+  })
+
+  const patchDraft = (level: QuotaAlertLevel, patch: Partial<AlertTierDraft>) => {
+    setDraft((prev) => ({ ...prev, [level]: { ...prev[level], ...patch } }))
+  }
+  const openPopover = () => {
+    setDraft(draftFromTiers(tiers))
+    setOpen(true)
+  }
+  const error = validateAlertTiersDraft(draft)
+  const applyDraft = () => {
+    if (validateAlertTiersDraft(draft)) return
+    onSave(draftToTiers(draft))
+    setOpen(false)
+  }
+  const anyEnabled = tiers.tier1.enabled || tiers.tier2.enabled || tiers.tier3.enabled
+
+  return (
+    <div className="us-tier-wrap" ref={wrapRef}>
+      <button
+        ref={triggerRef}
+        type="button"
+        className={`us-tier-trigger${open ? ' is-open' : ''}`}
+        data-alert-tiers-trigger
+        aria-expanded={open}
+        aria-label="余量预警档位设置"
+        title="余量预警：剩余电量触达已启用档位阈值时发送分级通知"
+        onClick={() => { if (open) setOpen(false); else openPopover() }}
+      >
+        <Bell size={12} className="us-tier-icon" aria-hidden="true" />
+        <span className="us-tier-trigger-label">余量预警</span>
+        <span className="us-tier-pills">
+          {anyEnabled ? QUOTA_ALERT_LEVELS.map((level) => (
+            <span key={level} className={`us-tier-pill${tiers[level].enabled ? '' : ' is-off'}`}>
+              <i className={`us-tier-dot is-${level}`} aria-hidden="true" />
+              {tiers[level].remainingPercent}%
+            </span>
+          )) : <span className="us-tier-pill is-off">已关闭</span>}
+        </span>
+      </button>
+      {open && (
+        <div className="us-tier-popover" data-alert-tiers-popover>
+          <div className="us-tier-pop-head">
+            <strong>三档剩余预警</strong>
+            <button type="button" className="btn btn-sm" onClick={() => setDraft(draftFromTiers(cloneDefaultQuotaAlertTiers()))}>恢复默认</button>
+          </div>
+          <p className="us-tier-pop-desc">剩余电量触达已启用档位的阈值时，发送系统桌面通知与应用内提醒（提醒 / 偏低 / 告急 三级递进）。</p>
+          <div className="us-tier-rows">
+            {QUOTA_ALERT_LEVELS.map((level) => (
+              <div key={level} className={`us-tier-row${draft[level].enabled ? '' : ' is-off'}`}>
+                <input
+                  type="checkbox"
+                  checked={draft[level].enabled}
+                  aria-label={`启用${TIER_NAMES[level]}预警`}
+                  onChange={(e) => patchDraft(level, { enabled: e.currentTarget.checked })}
+                />
+                <span className="us-tier-name">
+                  {TIER_NAMES[level]}
+                  <span className={`us-tier-tag is-${level}`}>{TIER_TAGS[level]}</span>
+                </span>
+                <span className="us-tier-input-wrap">
+                  剩余 ≤
+                  <input
+                    className="us-tier-input"
+                    type="number"
+                    min={1}
+                    max={99}
+                    value={draft[level].text}
+                    aria-label={`${TIER_NAMES[level]}剩余阈值`}
+                    onChange={(e) => patchDraft(level, { text: e.currentTarget.value })}
+                    onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); applyDraft() } }}
+                  />
+                  %
+                </span>
+              </div>
+            ))}
+          </div>
+          {error ? <p className="us-tier-pop-error" role="alert">{error}</p> : null}
+          <div className="us-tier-pop-foot">
+            <button type="button" className="btn btn-sm" onClick={() => setOpen(false)}>取消</button>
+            <button type="button" className="btn btn-sm primary" disabled={!!error} onClick={applyDraft}>保存</button>
+          </div>
         </div>
-      })}
+      )}
     </div>
-  </div>
+  )
 }
 
 export function SubscriptionPanel({ state, extraActions, standalone = false }: { state: SubscriptionMonitorState; extraActions?: ReactNode; standalone?: boolean }) {
@@ -701,18 +831,7 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
       {tab === 'quotas' ? (
         <div className="us-sub-toolbar">
           <div className="us-sub-toolbar-left">
-            <div className="us-sub-threshold">
-              <AlertTriangle size={12} className="us-sub-threshold-icon" />
-              <span className="us-sub-threshold-label">用量危险线</span>
-              <select
-                className="us-sub-threshold-select"
-                aria-label="用量危险线"
-                value={state.threshold}
-                onChange={(event) => state.setThreshold(Number(event.currentTarget.value))}
-              >
-                {Array.from({ length: 51 }, (_, index) => index + 50).map((value) => <option key={value} value={value}>{value}%</option>)}
-              </select>
-            </div>
+            <AlertTiersControl tiers={state.alertTiers} onSave={state.setAlertTiers} />
             {groups.length >= 2 ? (
               <button
                 type="button"
@@ -765,9 +884,10 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
             {groups.map(({ provider, accounts: groupAccounts }) => {
               const groupMeta = PROVIDER_META[provider]
               const collapsed = collapsedProviders.has(provider)
-              const summary = summarizeProviderGroup(groupAccounts, state.threshold)
+              const summary = summarizeProviderGroup(groupAccounts, state.alertTiers)
               const cliSlot = renderProviderCliSlot(provider)
-              const hasAlert = summary.dangerCount > 0 || summary.errorCount > 0
+              // 组头红色轻提示只认「最紧急」：第三档告急窗口或异常账号（一/二档不飙红）
+              const hasAlert = summary.urgentCount > 0 || summary.errorCount > 0
               return (
                 <section
                   key={provider}
@@ -789,9 +909,9 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
                       <span className="us-pg-name">{groupMeta.label}</span>
                       <span className="us-chip us-pg-count">{summary.count} 个账号</span>
                       <span className="us-pg-summaries">
-                        {summary.dangerCount > 0 ? (
+                        {summary.urgentCount > 0 ? (
                           <span className="us-chip us-pg-summary is-bad">
-                            <AlertTriangle size={10} /> {summary.dangerCount} 项告警
+                            <AlertTriangle size={10} /> {summary.urgentCount} 项告急
                           </span>
                         ) : null}
                         {summary.errorCount > 0 ? (
@@ -799,9 +919,9 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
                             {summary.errorCount} 项异常
                           </span>
                         ) : null}
-                        {summary.maxUsedPercent !== null ? (
-                          <span className={`us-chip us-pg-summary ${summary.maxTone || 'is-ok'}`}>
-                            最高 {summary.maxUsedPercent}%
+                        {summary.minRemainingPercent !== null ? (
+                          <span className={`us-chip us-pg-summary ${summary.minTone || 'is-ok'}`}>
+                            最低剩 {summary.minRemainingPercent}%
                           </span>
                         ) : summary.balanceSummary ? (
                           <span className="us-chip us-pg-summary is-balance">
@@ -822,7 +942,8 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
                           const busy = state.busyAccountId === acc.id
                           const agyEmail = acc.provider === 'antigravity' && acc.email ? acc.email.trim().toLowerCase() : null
                           const agyCurrent = !!agyEmail && state.agyStatus?.installed === true && !!state.agyStatus.email && agyEmail === state.agyStatus.email.trim().toLowerCase()
-                          const isError = acc.status === 'error' || acc.status === 'expired' || dangerousQuotaWindows(acc.quota, state.threshold).length > 0
+                          // 卡片红色边条只认「最紧急」：第三档告急（已启用）或账号本身 error / expired
+                          const isError = accountNeedsUrgentAttention(acc, state.alertTiers)
                           const sourceLabel = API_KEY_PROVIDERS.has(acc.provider) && acc.source === 'manual' ? 'API Key' : SOURCE_LABELS[acc.source]
                           return (
                             <article
@@ -867,21 +988,39 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
                               {acc.quota?.windows.length ? (
                                 <div className="us-sub-windows">
                                   {acc.quota.windows.map((w) => {
+                                    // 剩余电量条：填色宽度 = 剩余百分比；与已用底槽互补，双标同侧对齐
+                                    const rem = quotaWindowRemaining(w)
                                     const used = quotaWindowUsed(w)
-                                    const tone = quotaBarTone(w, state.threshold)
+                                    const tone = quotaBarTone(w, state.alertTiers)
+                                    const resetText = w.resetLabel ?? formatResetCountdown(w.resetAt)
                                     return (
                                       <div className="us-sub-win" key={w.id}>
-                                        <div className="us-sub-win-meta" title={formatQuotaPercentText(w)}>
+                                        <div className="us-sub-win-top">
                                           <span className="us-sub-win-label">{w.label}</span>
-                                          <span className="us-sub-win-stat">
-                                            <b className={tone}>{used !== null ? `${used}%` : '—'}</b>
-                                            {w.used !== undefined && w.limit !== undefined ? <small className="us-sub-win-frac">{w.used}/{w.limit}</small> : null}
-                                            {w.resetLabel ? <small className="us-sub-win-reset">{w.resetLabel}</small> : null}
-                                          </span>
+                                          {resetText ? <span className="us-sub-win-reset">{resetText}</span> : null}
                                         </div>
-                                        <div className="us-sub-bar">
-                                          <i className={tone} style={{ width: `${used !== null ? Math.min(100, Math.max(used > 0 ? 3 : 0, used)) : 0}%` }} />
-                                          <span className="us-sub-bar-mark" style={{ left: `${state.threshold}%` }} title={`危险线 ${state.threshold}%`} />
+                                        <div className={`us-sub-bar${rem === 0 ? ' is-empty' : ''}`}>
+                                          <i className={tone} style={{ width: `${rem !== null ? Math.min(100, Math.max(rem > 0 ? 3 : 0, rem)) : 0}%` }} />
+                                          {QUOTA_ALERT_LEVELS.map((level) => (
+                                            state.alertTiers[level].enabled ? (
+                                              <span
+                                                key={level}
+                                                className={`us-sub-bar-mark is-${level}`}
+                                                style={{ left: `${state.alertTiers[level].remainingPercent}%` }}
+                                                title={`${TIER_NAMES[level]}${TIER_TAGS[level]}：剩余 ≤ ${state.alertTiers[level].remainingPercent}%`}
+                                              />
+                                            ) : null
+                                          ))}
+                                        </div>
+                                        <div className="us-sub-win-split" title={formatQuotaPercentText(w)}>
+                                          <span className={`us-sub-rem ${tone}`}>
+                                            <i aria-hidden="true" />
+                                            {rem !== null ? `剩余 ${rem}%` : '剩余 —'}
+                                          </span>
+                                          <span className="us-sub-used">
+                                            {used !== null ? `已用 ${used}%` : '已用 —'}
+                                            {w.used !== undefined && w.limit !== undefined ? <small>({w.used}/{w.limit})</small> : null}
+                                          </span>
                                         </div>
                                       </div>
                                     )

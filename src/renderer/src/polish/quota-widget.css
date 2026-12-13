@@ -1,7 +1,8 @@
 /* ============================================================
    订阅配额悬浮小窗（QuotaWidget）皮肤
-   主张：310–420px 桌面 HUD——可拖拽顶栏 + 危险线告警条 + agy 快捷
-   切号栏 + 厂商筛选 + 紧凑配额卡（左侧 3px 厂商色条）+ 底部状态栏。
+   主张：310–420px 桌面 HUD——可拖拽顶栏（告急轻胶囊）+ agy 快捷
+   切号栏 + 厂商筛选 + 紧凑配额卡（左侧 3px 厂商色条 + 剩余电量条
+   三档刻度 + 同侧双标）+ 底部状态栏（预警档位概览）。
    全部色值与字阶取自 tokens.css（深浅主题随 html.light 自动切换），
    字号随 --ui-font-size 同步。仅在 ?window=quota-widget 渲染树生效
    （html.is-quota-widget 由 index.html 内联脚本在解析期打上）。
@@ -115,31 +116,6 @@ html.is-quota-widget #root { height: 100vh; }
 .qw-notice.is-error { border-color: color-mix(in srgb, var(--status-failed) 30%, var(--border)); color: var(--status-failed); }
 .qw-notice-text { min-width: 0; flex: 1 1 auto; overflow-wrap: anywhere; }
 .qw-notice-close { margin-left: auto; width: 18px; height: 18px; }
-
-/* ---- 危险线告警条 ---- */
-.qw-danger {
-  flex: none;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  margin: 8px 10px 0;
-  padding: 7px 9px;
-  border: 1px solid color-mix(in srgb, var(--status-failed) 30%, var(--border));
-  border-radius: var(--radius-md);
-  background: var(--status-failed-bg);
-}
-.qw-danger-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--text-micro);
-  font-weight: var(--weight-semibold);
-  color: var(--status-failed);
-}
-.qw-danger-row { display: flex; align-items: baseline; gap: 6px; min-width: 0; font-size: var(--text-micro); color: var(--text-dim); }
-.qw-danger-provider { flex: none; display: inline-flex; align-items: center; }
-.qw-danger-provider i { width: 7px; height: 7px; border-radius: 2px; background: var(--hue, var(--status-failed)); }
-.qw-danger-text { min-width: 0; line-height: var(--leading-normal); }
 
 /* ---- 紧凑 agy CLI 状态栏 + 内联切号流 ---- */
 .qw-agy {
@@ -321,18 +297,37 @@ html.is-quota-widget #root { height: 100vh; }
 }
 
 .qw-windows { display: flex; flex-direction: column; gap: 6px; }
-.qw-win { display: flex; flex-direction: column; gap: 3px; }
-.qw-win-meta { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; font-size: var(--text-micro); }
-.qw-win-label { color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.qw-win-stat { display: inline-flex; align-items: baseline; gap: 5px; flex: none; max-width: 100%; }
-.qw-win-stat b { font-family: var(--font-mono); font-size: var(--text-micro); font-weight: var(--weight-bold); color: var(--text); }
-.qw-win-stat b.is-ok { color: var(--status-done); }
-.qw-win-stat b.is-warn { color: var(--status-queued); }
-.qw-win-stat b.is-bad { color: var(--status-failed); }
-.qw-win-stat small { font-family: var(--font-mono); color: var(--text-faint); white-space: nowrap; }
-.qw-win-stat small.qw-win-reset { font-family: var(--font-ui); }
+/* 剩余电量条窗口（与主窗同一视觉语言）：顶行（名称+重置）→ 电量条 → 同侧双标 */
+.qw-win { display: flex; flex-direction: column; gap: 4px; }
+.qw-win-top { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; font-size: var(--text-micro); }
+.qw-win-label { color: var(--text); font-weight: var(--weight-medium); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qw-win-reset { color: var(--text-faint); flex: none; white-space: nowrap; }
+.qw-win-split {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: var(--text-micro);
+  font-variant-numeric: tabular-nums;
+}
+.qw-rem {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--font-mono);
+  font-weight: var(--weight-bold);
+  color: var(--text);
+  white-space: nowrap;
+}
+.qw-rem i { width: 5px; height: 5px; border-radius: 50%; flex: none; background: currentColor; }
+.qw-rem.is-ok { color: var(--status-done); }
+.qw-rem.is-notice { color: var(--accent); }
+.qw-rem.is-warn { color: var(--status-queued); }
+.qw-rem.is-bad { color: var(--status-failed); }
+.qw-used { font-family: var(--font-mono); color: var(--text-dim); white-space: nowrap; }
+.qw-used small { color: var(--text-faint); margin-left: 3px; }
 
-/* 6px 圆角进度条：语义色填充 + 危险线垂直刻度 */
+/* 6px 圆角剩余电量条：语义色填充（宽度=剩余）+ 三档阈值微刻度线 */
 .qw-bar {
   position: relative;
   height: 6px;
@@ -340,18 +335,23 @@ html.is-quota-widget #root { height: 100vh; }
   background: var(--bg-hover);
   overflow: hidden;
 }
-.qw-bar i { display: block; height: 100%; border-radius: inherit; background: var(--hue, var(--accent)); transition: width var(--duration-base) var(--ease-out); }
+.qw-bar.is-empty { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-failed) 42%, transparent); }
+.qw-bar i { display: block; height: 100%; border-radius: inherit; transition: width var(--duration-base) var(--ease-out); }
 .qw-bar i.is-ok { background: var(--status-done); }
+.qw-bar i.is-notice { background: var(--accent); }
 .qw-bar i.is-warn { background: var(--status-queued); }
 .qw-bar i.is-bad { background: var(--status-failed); }
 .qw-bar-mark {
   position: absolute;
   top: 0;
   bottom: 0;
-  width: 2px;
+  width: 1.5px;
   transform: translateX(-50%);
-  background: color-mix(in srgb, var(--text) 42%, transparent);
+  pointer-events: none;
 }
+.qw-bar-mark.is-tier1 { background: color-mix(in srgb, var(--accent) 55%, transparent); }
+.qw-bar-mark.is-tier2 { background: color-mix(in srgb, var(--status-queued) 68%, transparent); }
+.qw-bar-mark.is-tier3 { background: color-mix(in srgb, var(--status-failed) 78%, transparent); }
 
 .qw-credits {
   display: flex;
@@ -419,6 +419,7 @@ html.is-quota-widget #root { height: 100vh; }
 }
 .qw-foot-left { display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
 .qw-foot-right { display: inline-flex; align-items: center; min-width: 0; }
+.qw-foot-tiers { font-family: var(--font-mono); color: var(--text-dim); white-space: nowrap; }
 .qw-foot kbd {
   display: inline-flex;
   align-items: center;

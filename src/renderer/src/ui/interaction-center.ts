@@ -63,7 +63,7 @@ export interface DockHandle { id: string; token: number; rootId: string }
 
 /* ------------------------------------------------------- toast / confirm */
 
-export type ToastKind = 'info' | 'success' | 'error'
+export type ToastKind = 'info' | 'success' | 'warn' | 'error'
 export interface ToastRecord { id: number; kind: ToastKind; text: string }
 
 export interface ConfirmImpactItem {
@@ -304,7 +304,7 @@ export interface InteractionCenter {
   focusComposer(): void
   quickCreate: { open(): void; close(): void; toggle(): void }
   palette: { open(): void; close(): void; toggle(): void; set(open: boolean): void }
-  toast: { info(text: string): number; success(text: string): number; error(text: string): number; dismiss(id: number): void; attach(): void; detach(): void; clear(): void }
+  toast: { info(text: string): number; success(text: string): number; warn(text: string): number; error(text: string): number; dismiss(id: number): void; attach(): void; detach(): void; clear(): void }
   confirm(options: ConfirmOptions): Promise<boolean>
   confirmHost: { respond(value: boolean): boolean; cancelAll(): void }
   triage: {
@@ -713,6 +713,7 @@ export function createInteractionCenter(options: InteractionCenterOptions = {}):
     toast: {
       info: (text) => pushToast('info', text),
       success: (text) => pushToast('success', text),
+      warn: (text) => pushToast('warn', text),
       error: (text) => pushToast('error', text),
       dismiss: dropToast,
       /** 宿主挂载：给排队中的 toast 补上定时器 */

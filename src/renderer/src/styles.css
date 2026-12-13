@@ -1088,8 +1088,10 @@ body { font-family: var(--font-ui); }
 .toast-icon { font-size: var(--text-caption); }
 .toast-success .toast-icon { color: var(--ok); }
 .toast-error .toast-icon { color: var(--err); }
+.toast-warn .toast-icon { color: var(--warn); }
 .toast-info .toast-icon { color: var(--accent); }
 .toast-error { border-color: color-mix(in srgb, var(--err) 40%, transparent); }
+.toast-warn { border-color: color-mix(in srgb, var(--warn) 40%, transparent); }
 
 /* ---- Confirm 对话框 ---- */
 .confirm-dialog { min-width: 340px; max-width: 440px; }

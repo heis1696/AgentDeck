@@ -11,10 +11,11 @@ export type { ToastKind }
 export const toast = {
   info: (text: string) => ui.toast.info(text),
   success: (text: string) => ui.toast.success(text),
+  warn: (text: string) => ui.toast.warn(text),
   error: (text: string) => ui.toast.error(text)
 }
 
-const ICON: Record<ToastKind, string> = { info: 'ℹ', success: '✓', error: '✕' }
+const ICON: Record<ToastKind, string> = { info: 'ℹ', success: '✓', warn: '⚠', error: '✕' }
 
 /** Toast 宿主：挂一次在 App 根部；条目与定时器都由交互中心托管 */
 export function ToastHost() {

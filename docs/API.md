@@ -709,10 +709,10 @@ usage、`session.error`、compaction/fork 状态是 durable 事件。若 server 
 自动页面回归：`smoke:meeting-ui-data`、`smoke:meeting-navigation`、`smoke:worker-meeting-execution`、`smoke:ui-meeting-detail` 已纳入 `smoke:ui`，随 `smoke:all` 执行。`smoke:ui-meeting-browser` 使用真实 renderer/CSS、人工 API 夹具与独立临时 Edge profile 做明暗和窄窗验证，不连接 Electron 或生产数据，不调用真实模型；该平台相关专项不纳入无浏览器环境的自动全量串。
 
 
-## 订阅配额危险线
+## 订阅配额三档余量预警
 
-- `subscriptions:threshold-get` 返回当前危险线；`subscriptions:threshold-set(number)` 保存 50–100 的整数，默认 80。
-- `subscriptions:updated` 广播 `{ accounts, threshold, alerts }`；账号视图和告警不包含凭证。每次成功刷新只推送新越线窗口，已提醒窗口和危险线持久化。配置账号后主进程每 30 分钟刷新。
+- `subscriptions:alert-tiers-get` 返回当前三档剩余百分比预警配置 `{ tier1, tier2, tier3 }`（默认剩余 `50% / 25% / 5%` 全开）；`subscriptions:alert-tiers-set(tiers)` 保存三档开关与 1–99 严格递减整数阈值（`tier1 > tier2 > tier3`），同时对已知快照高于新阈值的窗口自动 re-arm。遗留 `subscriptions:threshold-get` / `subscriptions:threshold-set(number)`（50–100 整数，默认 80）保留兼容。
+- `subscriptions:updated` 广播 `{ accounts, threshold, alertTiers, alerts }`；账号视图和告警不包含凭证。每条 `QuotaAlert` 携带 `level`（`tier1 | tier2 | tier3`）与 `thresholdRemainingPercent`；每次成功刷新按窗口去重并跨档合并（单次仅发最严重的新跨越档位），配额重置回升后自动重新武装（re-arm），配置与记账持久化。配置账号后主进程每 30 分钟刷新。
 - `subscriptions:add-manual` 支持 `provider: 'glm' | 'deepseek'`（API Key）；GLM 可带 `region: 'cn' | 'intl'`（默认 `cn`）。DeepSeek 走 `GET https://api.deepseek.com/user/balance` 只读余额（Bearer Key；响应 `is_available` + `balance_infos[{ currency, total_balance, granted_balance, topped_up_balance }]`，金额为字符串，CNY/USD），投影为账号卡「账户余额」（总额 + 充值/赠金明细，`is_available:false` 时标注余额不足）；无滚动窗口、不参与危险线告警。`subscriptions:oauth-start` 支持 `antigravity`；`subscriptions:probe-preset` 对 `api.deepseek.com` 预设额外回填余额。
 
 ### agy CLI 账号快捷切换（agy-account:*）
