@@ -381,17 +381,22 @@ export class AgyAccountManager {
     return merged
   }
 
-  /** 终态收尾：kill 残留进程、清定时器、摘除会话、广播状态 */
+  /** 终态收尾：kill 残留进程、清定时器、摘除会话、广播状态；在等退出/授权 URL 的等待方由 pendingExit 立即唤醒 */
   private finish(session: AgySwitchSession, state: AgySwitchState, patch?: { error?: string; email?: string }): AgySwitchSessionView {
     this.disarmIdle(session)
-    session.onData = null
+    // 先摘钩子再 kill：真实退出事件不再转发（不会重复触发 finish）；等待方改由 pendingExit(-1) 立即唤醒
+    // （-1 沿用「无真实退出码」哨兵，两个等待闭包都不读该参数），取消/失败绝不等 15s/60s 超时定时器。
+    // 已 settle 的等待闭包自带幂等守卫，重复调用无副作用。
+    const pendingExit = session.onExit
     session.onExit = null
+    session.onData = null
     session.child?.kill()
     session.child = null
     session.state = state
     if (patch?.error) session.error = patch.error
     if (patch?.email) session.email = patch.email
     if (this.active === session) this.active = null
+    pendingExit?.(-1)
     this.emitChange()
     return this.viewOf(session)
   }

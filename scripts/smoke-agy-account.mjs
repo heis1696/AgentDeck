@@ -2,7 +2,8 @@
 // 覆盖：login --status 解析（已登录/未登录/未安装）、授权 URL 提取（缩进/ANSI/尾部空白容忍）、
 // login_hint 追加与 host 不匹配不追加、已是目标账号不触发 logout、切换全流程
 // （awaiting_code → submitCode → done）、错误授权码 → failed、15s URL 超时 → failed、
-// cancel、10 分钟闲置自动取消、新会话取消旧会话，以及 agy-account:* IPC 参数校验、
+// cancel、等待 authUrl/退出期间取消立即 settle（不推进 15s/60s 假定时器）、
+// 10 分钟闲置自动取消、新会话取消旧会话，以及 agy-account:* IPC 参数校验、
 // 运行中任务守卫与 agy-account:changed 广播接线。
 import fs from 'node:fs'
 import os from 'node:os'
@@ -309,6 +310,51 @@ try {
     const view3 = await manager.startSwitch('b@x.com')
     for (const t of timers.pending) t.cleared = true
     ok(manager.cancel(view3.sessionId).ok === true, '手动清理最后一个会话')
+  }
+
+  // === 7b. 等待中取消立即 settle（回归：finish 摘钩子吞掉退出事件会让等待方死等 15s/60s 超时） ===
+  console.log('等待中取消立即唤醒：')
+  {
+    // 形态一：start() 等授权 URL 期间被取消（dispose 内部即 cancel 当前会话）
+    const cli = makeFakeCli()
+    const spawner = makeSpawner({ printUrl: false })
+    const timers = makeTimers()
+    const { manager } = makeManager(cli, spawner, timers)
+    const pending = manager.startSwitch('b@x.com')
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    ok(timers.pending.some((t) => !t.cleared && t.ms === 15_000), '等待 authUrl 期间 15s 定时器在册')
+    manager.dispose()
+    const woke = await Promise.race([
+      pending.then(() => true),
+      new Promise((resolve) => setTimeout(() => resolve(false), 200))
+    ])
+    ok(woke, '取消后 start() 立即 settle（未推进 15s 假定时器）')
+    const view = woke ? await pending : null
+    ok(view?.state === 'cancelled', '等待期取消 → cancelled 终态')
+    ok(!timers.pending.some((t) => !t.cleared && t.ms === 15_000), '15s 定时器已清（未走超时路径）')
+    ok(timers.pending.every((t) => t.cleared), '无残留定时器')
+    ok(spawner.processes[0].killed && spawner.processes[0].exited, '取消后无残留登录进程')
+    ok(manager.cancel('whatever').ok === false, '取消后会话已不在册')
+
+    // 形态二：submitCode() 等退出期间被取消（假进程不回显退出，exited 只能靠 onExit/超时醒来）
+    const cli2 = makeFakeCli()
+    const spawner2 = makeSpawner()
+    const timers2 = makeTimers()
+    const { manager: manager2 } = makeManager(cli2, spawner2, timers2)
+    const view2 = await manager2.startSwitch('b@x.com')
+    const submitting = manager2.submitCode(view2.sessionId, 'CODE1')
+    manager2.cancel(view2.sessionId)
+    const submitWoke = await Promise.race([
+      submitting.then(() => true),
+      new Promise((resolve) => setTimeout(() => resolve(false), 200))
+    ])
+    ok(submitWoke, '取消后 submitCode() 立即 settle（未推进 60s 假定时器）')
+    const done2 = submitWoke ? await submitting : null
+    ok(done2?.state === 'cancelled', '交换期取消 → cancelled 终态')
+    ok(!timers2.pending.some((t) => !t.cleared && t.ms === 60_000), '60s 定时器已清（未走超时路径）')
+    ok(timers2.pending.every((t) => t.cleared), '无残留定时器')
+    ok(spawner2.processes[0].killed && spawner2.processes[0].exited, '取消后无残留登录进程')
+    ok(manager2.cancel(view2.sessionId).ok === false, '取消后会话已不在册')
   }
 
   // === 8. 新会话开始前取消旧会话 ===

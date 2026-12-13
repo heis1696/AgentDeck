@@ -133,6 +133,16 @@ export function useSubscriptionMonitor(): SubscriptionMonitorState {
   const [agySubmitting, setAgySubmitting] = useState(false)
   // 弹窗开关的同步镜像：start/submit 在途时用户可能关掉弹窗，回调里据此放弃 setState 并取消会话
   const agyModalOpenRef = useRef(false)
+  // 卸载防孤儿：切走视图/卸载组件时若切号会话仍在进行，自动通知主进程取消（kill 登录进程），
+  // 对齐 QuotaWidgetApp 的防孤儿清理（否则 agy login --no-browser 会挂到 10 分钟闲置超时才被回收）
+  const agySessionRef = useRef<AgySwitchSessionView | null>(null)
+  agySessionRef.current = agySession
+  useEffect(() => () => {
+    const session = agySessionRef.current
+    if (session?.sessionId && agySessionActive(session)) {
+      void bridge.agyAccount?.switchCancel(session.sessionId).catch(() => {})
+    }
+  }, [])
 
   const reload = useCallback(async () => {
     if (!api) return
@@ -1229,7 +1239,16 @@ export function SubscriptionModals({ state }: { state: SubscriptionMonitorState 
                 </div>
                 {state.agySession.authUrl ? (
                   <div className="us-agy-link">
-                    <a href={state.agySession.authUrl} target="_blank" rel="noreferrer">{state.agySession.authUrl}</a>
+                    <a
+                      href={state.agySession.authUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      onClick={(e) => {
+                        // Electron 内 target=_blank 只会弹空白窗：与 QuotaWidgetApp 一致走主进程 shell.openPath 用系统浏览器打开
+                        e.preventDefault()
+                        if (state.agySession?.authUrl) void bridge.openPath(state.agySession.authUrl)
+                      }}
+                    >{state.agySession.authUrl}</a>
                   </div>
                 ) : null}
                 <div className="us-sub-oauth-submit">

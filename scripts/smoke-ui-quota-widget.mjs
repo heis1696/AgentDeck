@@ -14,6 +14,8 @@
  *                     awaiting_code 授权链接经 bridge.openPath（shell.openExternal）打开、
  *                     广播同步（subscriptions:updated / agy-account:changed / quota-widget:state
  *                     隐藏时防孤儿取消 / settings:updated 切换 html.light 与 --ui-font-size）。
+ *   App            —— 主窗响应 app:navigate('subscriptions') 导航到独立订阅页、极窄轨小窗按钮触发
+ *                     quotaWidget.toggle、Ctrl+K 命令面板出现订阅跳转与小窗命令；全程零桌面通知。
  *
  * 运行：node scripts/smoke-ui-quota-widget.mjs
  */
@@ -74,10 +76,10 @@ const bridge = getQuotaWidgetBridge()
 
 const host = document.getElementById('app')
 let reactRoot
-const mount = async (Component, mountProps) => {
+const mount = async (Component) => {
   await act(async () => {
     reactRoot = createRoot(host)
-    reactRoot.render(createElement(Component, mountProps))
+    reactRoot.render(createElement(Component))
   })
 }
 const unmount = async () => {
@@ -219,7 +221,7 @@ try {
   /* ---------------------------------------- 3. 空态与扫描本机 */
   console.log('[3] QuotaWidgetApp：空态、扫描本机与打开用量页接入')
   bridge.reset()
-  await mount(QuotaWidgetApp, { quotaWidgetOpenUsageView: () => { bridge.calls.openUsageCalls++ } })
+  await mount(QuotaWidgetApp)
   await settle()
 
   assert.ok(host.querySelector('[data-qw-empty]'), '无账号渲染空态')
@@ -267,7 +269,7 @@ try {
   console.log('[5] QuotaWidgetApp：四路广播同步与隐藏时防孤儿取消')
   bridge.reset()
   bridge.seedAccounts(accountsFixture())
-  await mount(QuotaWidgetApp, { quotaWidgetOpenUsageView: () => { bridge.calls.widgetCalls.push('openUsageView') } })
+  await mount(QuotaWidgetApp)
   await settle()
 
   await act(async () => bridge.broadcastWidgetState({ pinned: false }))
@@ -499,6 +501,16 @@ try {
   assert.equal(bridge.calls.widgetCalls.length, toggleCallsBefore + 1, '按钮触发 quotaWidget.toggle（open/close +1）')
   assert.equal(railBtn.getAttribute('aria-pressed'), 'true', '广播回流后按钮激活态')
 
+  await act(async () => bridge.emitAppNavigate('subscriptions'))
+  await settle()
+  assert.ok(host.querySelector('[data-subscription-panel]'), 'app:navigate(subscriptions) 导航到独立订阅页')
+  assert.ok(host.querySelector('.us-widget-btn'), '订阅页页头注入快捷小窗按钮')
+  assert.ok(host.querySelector('.us-widget-btn').getAttribute('aria-pressed') === 'true', '订阅页按钮同步小窗开启态')
+
+  await act(async () => bridge.emitAppNavigate('usage'))
+  await settle()
+  assert.ok(host.querySelector('.us-controls'), 'app:navigate(usage) 仍可导航到用量页')
+  assert.equal(host.querySelector('[data-subscription-panel]'), null, '用量页不再内嵌订阅面板')
   assert.ok([...host.querySelectorAll('.us-controls > button')].every((node) => !node.className.includes('us-widget-btn')), '.us-controls 刷新按钮顺序不受影响')
 
   await act(async () => ui.palette.open())
