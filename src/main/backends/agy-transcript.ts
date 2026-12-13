@@ -63,6 +63,8 @@ export interface AgyTranscriptRecord {
   type: string
   status: string
   content: string
+  /** 该步骤使用的模型标识（transcript.jsonl 可选直报，供上下文窗口上限精准命中） */
+  model?: string
   createdAtMs?: number
   exitCode?: number
   toolCalls: AgyTranscriptToolCall[]
@@ -82,7 +84,7 @@ function parseIsoMs(raw: string): number | undefined {
   return Number.isFinite(ms) ? ms : undefined
 }
 
-function parseTranscriptRow(line: string): AgyTranscriptRecord | null {
+export function parseTranscriptRow(line: string): AgyTranscriptRecord | null {
   let obj: unknown
   try {
     obj = JSON.parse(line)
@@ -95,6 +97,7 @@ function parseTranscriptRow(line: string): AgyTranscriptRecord | null {
   const type = jsonString(obj.type).toUpperCase()
   const status = jsonString(obj.status).toUpperCase()
   const content = jsonString(obj.content)
+  const model = jsonString(obj.model) || undefined
   const createdAtMs = parseIsoMs(jsonString(obj.created_at))
   const exitCode = jsonNumber(obj.exit_code)
   const toolCalls: AgyTranscriptToolCall[] = []
@@ -130,6 +133,7 @@ function parseTranscriptRow(line: string): AgyTranscriptRecord | null {
     type,
     status,
     content,
+    ...(model ? { model } : {}),
     ...(createdAtMs !== undefined ? { createdAtMs } : {}),
     ...(exitCode !== undefined ? { exitCode } : {}),
     toolCalls,

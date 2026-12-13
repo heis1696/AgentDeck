@@ -9,6 +9,50 @@ type RecordValue = Record<string, unknown>
 export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
 const LIVE_TYPES = new Set(['text.delta', 'reasoning.delta', 'tool.input.delta', 'compaction.delta'])
 
+/** provider 上下文窗口表缓存：按 baseUrl 10 分钟，避免每回合打 `/config/providers`；失败不缓存空表 */
+const PROVIDER_LIMITS_TTL_MS = 10 * 60 * 1000
+const PROVIDER_LIMITS_TIMEOUT_MS = 5_000
+const providerLimitsCache = new Map<string, { expiresAt: number; limits: Map<string, number> }>()
+
+/** 解析 `/config/providers`（或回退 `/provider`）里每个 provider 下各 model 的 limit.context，
+ *  同时索引 `${providerId}/${modelId}` 与 `${modelId}` 两种小写键，供不同形态的 activeModel 命中 */
+function collectProviderContextLimits(payload: unknown, limits: Map<string, number>): void {
+  const root = jsonObject(payload)
+  const data = jsonObject(root.data)
+  const source = root.providers ?? data.providers ?? payload
+  const addProvider = (providerId: string, rawModels: unknown) => {
+    const pid = providerId.trim().toLowerCase()
+    for (const [modelId, rawModel] of Object.entries(jsonObject(rawModels))) {
+      const model = jsonObject(rawModel)
+      const rawLimit = model.limit
+      const context = numberValue(rawLimit)
+        ?? numberValue(jsonObject(rawLimit).context)
+        ?? numberValue(jsonObject(rawLimit).contextWindow)
+        ?? numberValue(jsonObject(rawLimit).maxTokens)
+        ?? numberValue(model.context)
+        ?? numberValue(model.contextWindow)
+      if (context === undefined || !Number.isFinite(context) || context <= 0) continue
+      const maxTokens = Math.round(context)
+      const mid = modelId.trim().toLowerCase()
+      if (!mid) continue
+      if (pid) limits.set(`${pid}/${mid}`, maxTokens)
+      limits.set(mid, maxTokens)
+    }
+  }
+  if (Array.isArray(source)) {
+    for (const entry of source) {
+      const provider = jsonObject(entry)
+      const pid = stringValue(provider.id ?? provider.providerID ?? provider.providerId ?? provider.name)
+      addProvider(pid, provider.models)
+    }
+    return
+  }
+  for (const [providerId, entry] of Object.entries(jsonObject(source))) {
+    const provider = jsonObject(entry)
+    addProvider(providerId, provider.models ?? provider)
+  }
+}
+
 function stringValue(value: unknown, fallback = ''): string { return typeof value === 'string' ? value : fallback }
 function numberValue(value: unknown): number | undefined { return typeof value === 'number' && Number.isFinite(value) ? value : undefined }
 function parseJson(text: string): unknown { try { return JSON.parse(text) } catch { return undefined } }
@@ -169,6 +213,56 @@ export class OpencodeServerClient {
     const value = await this.json(this.query(`/session/${encodeURIComponent(sessionId)}/message`, directory), 'GET')
     return Array.isArray(value) ? value : Array.isArray(jsonObject(value).data) ? jsonObject(value).data as unknown[] : []
   }
+  /**
+   * provider 直报的模型上下文窗口表（key 兼容 `providerId/modelId` 与裸 `modelId`，均小写）。
+   * 5s 超时、按 baseUrl 内存缓存 10 分钟；任何失败静默返回空 Map，绝不阻断回合。
+   */
+  async providerContextLimits(directory = this.directory || process.cwd()): Promise<Map<string, number>> {
+    const cacheKey = this.baseUrl
+    const cached = providerLimitsCache.get(cacheKey)
+    if (cached && cached.expiresAt > Date.now()) return new Map(cached.limits)
+    const limits = new Map<string, number>()
+    const fetchLimits = async (path: string): Promise<Response | null> => {
+      const controller = new AbortController()
+      const timer = setTimeout(() => { try { controller.abort() } catch {} }, PROVIDER_LIMITS_TIMEOUT_MS)
+      try {
+        const headers = new Headers({ accept: 'application/json' })
+        if (this.directory) headers.set('x-opencode-directory', this.directory)
+        return await this.fetchFn(new URL(this.query(path, directory), this.baseUrl), { headers, signal: controller.signal })
+      } catch {
+        return null
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+    try {
+      let response = await fetchLimits('/config/providers')
+      if (!response || response.status === 404) response = await fetchLimits('/provider')
+      if (response?.ok) {
+        collectProviderContextLimits(await responseJson(response, PROVIDER_LIMITS_TIMEOUT_MS), limits)
+      }
+    } catch {
+      // 静默失败：窗口上限交给推断/目录兜底，不阻断回合
+    }
+    if (limits.size > 0) {
+      providerLimitsCache.set(cacheKey, { expiresAt: Date.now() + PROVIDER_LIMITS_TTL_MS, limits: new Map(limits) })
+    }
+    return limits
+  }
+  /** 触发一次服务端原生上下文压缩：优先 `POST /session/{id}/summarize`，404 回退 `/compact`。
+   *  model 形如 `providerId/modelId` 时精确指定模型，否则沿用会话当前模型（空 body）。 */
+  async summarize(sessionId: string, directory = this.directory || process.cwd(), model?: string): Promise<void> {
+    const body: RecordValue = {}
+    const parsed = model?.includes('/') ? model.split('/', 2) : undefined
+    if (parsed && parsed[0] && parsed[1]) body.model = { providerID: parsed[0], modelID: parsed[1] }
+    const base = `/session/${encodeURIComponent(sessionId)}`
+    try {
+      await this.json(this.query(`${base}/summarize`, directory), 'POST', body)
+    } catch (error) {
+      if (!String(error).includes('HTTP 404')) throw error
+      await this.json(this.query(`${base}/compact`, directory), 'POST', body)
+    }
+  }
   async permissionReply(requestId: string | number, decision: 'allow' | 'deny', directory = this.directory || process.cwd(), replyOverride?: 'once' | 'always' | 'reject'): Promise<void> {
     const id = encodeURIComponent(String(requestId))
     const reply = decision === 'deny' ? 'reject' : replyOverride ?? 'once'
@@ -263,6 +357,8 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
     supportsResume: true,
     // forkFromSessionId 走 POST /session/{id}/fork
     supportsFork: true,
+    // 原生压缩：POST /session/{id}/summarize（404 回退 /compact）
+    supportsCompact: true,
     async probe() {
       try {
         const result = await new OpencodeServerClient(options).version()
@@ -277,6 +373,55 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
         if (!result.ok) throw new OpencodeServerUnavailableError(result.error)
       }
       const sessionId = resumeSessionId || (forkFromSessionId ? await client.forkSession(forkFromSessionId, directory) : await client.createSession(directory, model))
+      /** 当前活跃模型（model 入参兜底；message.updated / poll 的 info.providerID+modelID 覆盖） */
+      let activeModel = model?.trim() || ''
+      const noteModel = (providerId: string, modelId: string) => {
+        const mid = modelId.trim()
+        if (!mid) return
+        const pid = providerId.trim()
+        activeModel = pid && !mid.includes('/') ? `${pid}/${mid}` : mid
+      }
+      /** provider 直报的上下文窗口表（会话建立后异步预取，不阻塞首回合；失败静默） */
+      let contextLimits = new Map<string, number>()
+      let contextLimitsPending: Promise<Map<string, number>> | undefined
+      const ensureContextLimits = () => {
+        if (!contextLimitsPending) {
+          contextLimitsPending = client.providerContextLimits(directory)
+            .then((limits) => { if (limits.size > 0) contextLimits = limits; return contextLimits })
+            .catch(() => contextLimits)
+        }
+        return contextLimitsPending
+      }
+      const lookupContextLimit = (modelId: string): number | undefined => {
+        const key = modelId.trim().toLowerCase()
+        if (!key) return undefined
+        return contextLimits.get(key) ?? (key.includes('/') ? contextLimits.get(key.slice(key.lastIndexOf('/') + 1)) : undefined)
+      }
+      /** 单步完成的上下文占用上报：命中 provider 窗口表时附带 provider 上限 */
+      const reportContextUsage = (payload: RecordValue) => {
+        const tokens = jsonObject(payload.tokens)
+        const cache = jsonObject(tokens.cache)
+        const cacheRead = numberValue(cache.read) ?? 0
+        const cacheWrite = numberValue(cache.write) ?? 0
+        const input = numberValue(tokens.input) ?? numberValue(payload.inputTokens)
+        const output = numberValue(tokens.output) ?? numberValue(payload.outputTokens)
+        const reasoning = numberValue(tokens.reasoning) ?? numberValue(payload.reasoningTokens)
+        const totalInput = (input ?? 0) + cacheRead + cacheWrite
+        const usedTokens = numberValue(tokens.total) ?? numberValue(payload.totalTokens) ?? (totalInput + (output ?? 0) + (reasoning ?? 0))
+        if (!Number.isFinite(usedTokens) || usedTokens <= 0) return
+        const maxTokens = lookupContextLimit(activeModel)
+        turnEvents?.onContextUsage?.({
+          usedTokens,
+          inputTokens: totalInput,
+          cacheReadTokens: cacheRead,
+          cacheWriteTokens: cacheWrite,
+          ...(output !== undefined ? { outputTokens: output } : {}),
+          ...(reasoning !== undefined ? { reasoningTokens: reasoning } : {}),
+          ...(activeModel ? { model: activeModel } : {}),
+          ...(maxTokens ? { maxTokens, maxTokensSource: 'provider' as const } : {})
+        })
+      }
+      void ensureContextLimits()
       /**
        * 常驻 server 连接上"在飞回合"的发射通道：每回合一个不可变通道（bindTurn 固定身份），
        * 换回合只换指针；没有回合身份时退回会话级通道（老调用方零变化）。
@@ -345,6 +490,10 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
         const id = stringValue(raw.id ?? payload.eventId)
         if (id) { if (seen.has(id)) return; seen.add(id); if (seen.size > 5000) seen.delete(seen.values().next().value as string) }
         if (type === 'server.connected') return
+        // 非增量压缩事件（如 session.compacted / compaction）：显式标记一次上下文压缩
+        if (/(?:compaction|compacted)/i.test(type) && !type.endsWith('delta')) {
+          turnEvents?.onContextUsage?.({ compactEvent: true })
+        }
         if (active) armIdleTimer()
         turnEvents?.onHeartbeat?.()
         if (type === 'permission.asked' || type === 'permission.ask') {
@@ -364,6 +513,11 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
           const mapped = field.includes('reason') ? 'reasoning.delta' : field.includes('compaction') ? 'compaction.delta' : field.includes('input') || field.includes('tool') ? 'tool.input.delta' : 'text.delta'
           if (mapped === 'text.delta' && active) active.text.set('__stream', (active.text.get('__stream') ?? '') + delta)
           emit({ kind: 'text', type: mapped, durability: 'live', durable: false, text: delta, data: payload }); return
+        }
+        if (type === 'message.updated') {
+          // assistant info 直报 providerID/modelID：更新活跃模型（供窗口上限命中与上报标注）
+          const info = jsonObject(payload.info ?? raw.info)
+          noteModel(stringValue(info.providerID ?? info.providerId), stringValue(info.modelID ?? info.modelId))
         }
         if (type === 'message.updated' && Array.isArray(payload.parts)) {
           for (const part of payload.parts) await handleEvent({ id: `part:${stringValue(jsonObject(part).id)}`, type: 'message.part.updated', properties: { sessionID: sessionId, part } })
@@ -393,6 +547,7 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
             if (stepId && accountedSteps.has(stepId)) return
             if (stepId) accountedSteps.add(stepId)
             const usage = usageData(part); if (usage.total !== undefined && active) active.tokens = usage.total; emit({ kind: 'usage', type: 'step-finish', durability: 'durable', durable: true, data: usage.data })
+            reportContextUsage(part)
           } else if (partType === 'subtask' || partType === 'agent') emit({ kind: 'status', type: 'agent.fork', durability: 'durable', durable: true, text: stringValue(part.agent ?? part.name), data: part })
           return
         }
@@ -402,7 +557,7 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
         if (type === 'session.next.step.ended' || type === 'step-finish' || type === 'step_finish') { const stepId = stringValue(payload.partID ?? payload.partId ?? payload.stepId)
           if (stepId && accountedSteps.has(stepId)) return
           if (stepId) accountedSteps.add(stepId)
-          const usage = usageData(payload); if (usage.total !== undefined && active) active.tokens = usage.total; emit({ kind: 'usage', type, durability: 'durable', durable: true, data: usage.data }); return }
+          const usage = usageData(payload); if (usage.total !== undefined && active) active.tokens = usage.total; emit({ kind: 'usage', type, durability: 'durable', durable: true, data: usage.data }); reportContextUsage(payload); return }
         if (type === 'session.error' || type === 'error' || type === 'session.next.step.failed') {
           const errorObject = jsonObject(payload.error); const errorData = jsonObject(errorObject.data)
           const message = stringValue(payload.message ?? errorObject.message ?? errorData.message ?? errorData.error ?? payload.error, 'OpenCode session error')
@@ -459,6 +614,7 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
                 const message = jsonObject(item)
                 const info = jsonObject(message.info ?? message)
                 if (stringValue(info.role) !== 'assistant') continue
+                noteModel(stringValue(info.providerID ?? info.providerId), stringValue(info.modelID ?? info.modelId))
                 const created = numberValue(info.time && jsonObject(info.time).created)
                 if (created !== undefined && created + 1000 < turn.startedAt) continue
                 const parts = Array.isArray(message.parts) ? message.parts : []
@@ -522,6 +678,11 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
       const session: BackendSession = {
         sessionId,
         turnScoped: true,
+        // 空闲态原生压缩：server 端 summarize（404 回退 compact）；回执标记一次压缩事件
+        async compact() {
+          await client.summarize(sessionId, directory, activeModel)
+          return { ok: true, contextUsage: { compactEvent: true as const } }
+        },
         async send(content, stamp, opts) { const result = await runTurn(content, stamp, opts?.idleTimeoutMs); if (!result.ok) throw new Error(result.error || 'OpenCode server turn failed') },
         async stop() { try { await client.interrupt(sessionId, directory) } finally { finish(false, 'OpenCode session interrupted') } },
         detach: disconnect,
