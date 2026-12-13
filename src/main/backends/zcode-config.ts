@@ -460,6 +460,96 @@ function newestBuiltinProviderConfig(bundleDir: string | null): { file: string; 
   return newest ? { file: newest.file, revision: newest.revision } : null
 }
 
+/** 通配匹配器（`.*` 等）：无具体规则命中时才算数 */
+function isWildcardModelMatch(pattern: string): boolean {
+  const p = pattern.trim()
+  return !p || p === '.*' || p === '.' || p === '^.*$' || p === '^.+$'
+}
+
+/** 模型匹配正则（大小写不敏感；坏正则当作不匹配，绝不让目录内容炸掉整条链路） */
+function matchesModelPattern(pattern: string, modelId: string): boolean {
+  if (!pattern) return false
+  try { return new RegExp(pattern, 'i').test(modelId) } catch { return false }
+}
+
+/** 规则 config.properties.contextWindow（正整数 token 数） */
+function ruleContextWindow(rule: unknown): number | undefined {
+  if (!isJsonObject(rule)) return undefined
+  const config = isJsonObject(rule.config) ? rule.config : {}
+  const properties = isJsonObject(config.properties) ? config.properties : {}
+  const value = properties.contextWindow
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : undefined
+}
+
+/**
+ * 从本地最新的内置 provider 目录解析模型上下文窗口（ZCode 模型元数据真相源）。
+ * 优先级：providerModelRules 精确 modelId > modelRules / providerSiteRules 的具体正则
+ * （后出现的更具体规则覆盖前面的宽规则）> `.*` 通配兜底。目录缺失/模型无规则时返回 undefined。
+ * 只读 ~/.zcode 下的运行时槽位与 bundle 侧内置目录，不拉起 CLI、不耗额度。
+ */
+export function resolveZcodeModelContextWindow(modelId?: string, bundle?: string | null): number | undefined {
+  const ref = (modelId ?? '').trim()
+  if (!ref) return undefined
+  // 允许 providerId/modelId 引用：取最后一段裸模型 id 参与匹配
+  const bare = ref.slice(ref.lastIndexOf('/') + 1).trim()
+  if (!bare) return undefined
+  const newest = newestBuiltinProviderConfig(bundle ? path.dirname(path.resolve(bundle)) : null)
+  if (!newest) return undefined
+  let modelRules: unknown[] = []
+  let providerSiteRules: unknown[] = []
+  let providerModelRules: unknown[] = []
+  try {
+    const root = JSON.parse(fs.readFileSync(newest.file, 'utf8')) as unknown
+    if (!isJsonObject(root) || !isJsonObject(root.config)) return undefined
+    const rules = isJsonObject(root.config.modelConfigRules) ? root.config.modelConfigRules : {}
+    modelRules = Array.isArray(rules.modelRules) ? rules.modelRules : []
+    providerSiteRules = Array.isArray(rules.providerSiteRules) ? rules.providerSiteRules : []
+    providerModelRules = Array.isArray(rules.providerModelRules) ? rules.providerModelRules : []
+    // 内置目录版本把精确 provider 模型规则叫 builtinProviderModelRules
+    if (!providerModelRules.length && Array.isArray(rules.builtinProviderModelRules)) providerModelRules = rules.builtinProviderModelRules
+  } catch { return undefined }
+
+  // 1. 精确 modelId（provider 规则里的完整模型定义，最具体）
+  let exact: number | undefined
+  for (const rule of providerModelRules) {
+    if (!isJsonObject(rule) || typeof rule.modelId !== 'string') continue
+    if (rule.modelId.toLowerCase() !== bare.toLowerCase()) continue
+    const value = ruleContextWindow(rule)
+    if (value !== undefined) exact = value
+  }
+  if (exact !== undefined) return exact
+
+  // 2. 具体正则：同表内后出现者更具体（注册表后写覆盖先写），先通用目录、再站点规则
+  const specific = (list: unknown[]): number | undefined => {
+    let value: number | undefined
+    for (const rule of list) {
+      if (!isJsonObject(rule) || typeof rule.modelMatch !== 'string') continue
+      const pattern = rule.modelMatch
+      if (isWildcardModelMatch(pattern) || !matchesModelPattern(pattern, bare)) continue
+      const cw = ruleContextWindow(rule)
+      if (cw !== undefined) value = cw
+    }
+    return value
+  }
+  const fromModelRules = specific(modelRules)
+  if (fromModelRules !== undefined) return fromModelRules
+  const fromSiteRules = specific(providerSiteRules)
+  if (fromSiteRules !== undefined) return fromSiteRules
+
+  // 3. 通配兜底（此时没有更具体的规则命中）
+  const wildcard = (list: unknown[]): number | undefined => {
+    for (const rule of list) {
+      if (!isJsonObject(rule) || typeof rule.modelMatch !== 'string') continue
+      const pattern = rule.modelMatch
+      if (!isWildcardModelMatch(pattern) || !matchesModelPattern(pattern, bare)) continue
+      const cw = ruleContextWindow(rule)
+      if (cw !== undefined) return cw
+    }
+    return undefined
+  }
+  return wildcard(modelRules) ?? wildcard(providerSiteRules)
+}
+
 /** 最新内置目录里这些模板的模型 id（模板 builtinModelIds 顺序，剔除模板模型规则显式停用的） */
 function builtinTemplateModelIds(templateIds: string[], bundle?: string | null): string[] {
   const newest = templateIds.length ? newestBuiltinProviderConfig(bundle ? path.dirname(path.resolve(bundle)) : null) : null
