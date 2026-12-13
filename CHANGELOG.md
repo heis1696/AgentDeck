@@ -5,6 +5,10 @@
 ## [Unreleased]
 
 ### 新增
+### 新增
+
+- **家族接力笔记 + 接力结论横幅（family relay）**：跨任务家族的接力笔记层（`family-notes.ts` + `FamilyNotesPane`，方案见 `docs/plan/family-relay-notes.md`）——家族内多任务共享交接上下文；任务收尾产出「接力结论」以 `RelayConclusionBanner` 横幅呈现（`relay-conclusion.ts`），后继任务开工即得前序结论。配套 `family-relay.css` 与 `smoke:family-relay`。
+
 
 - **订阅用量：DeepSeek 账户余额**：用量页订阅面板支持添加 DeepSeek API Key 账号，按官方 `GET https://api.deepseek.com/user/balance`（Bearer Key）只读余额，账号卡展示「账户余额」（总额 + 充值/赠金明细，多币种并列，`is_available:false` 时标注余额不足），随订阅配额每 30 分钟自动刷新；API 预设探测对 `api.deepseek.com` 端点额外回填余额（与 OpenRouter 同一展示位）。无滚动窗口、不参与危险线告警；`smoke:usage-subscriptions` 扩写解析、请求头、错误脱敏与预设探测断言。
 - **agy CLI 账号快捷切换**：用量页订阅面板新增「agy CLI 当前账号」，Antigravity 订阅账号卡片上标「使用中」或给「切换到此账号」；切换走官方命令路线（`agy logout` → `agy login --no-browser`，授权码经 stdin 写回），不读写 agy 凭据存储、不注入 token、不做任何自动轮换。授权页由主进程代开并带 `login_hint` 预选目标账号；当前已是目标账号时不登出；有 agy 任务运行时拒绝切换；会话闲置 10 分钟自动取消。新增 `agy-account:*` IPC 与 `smoke:agy-account`（并入 `smoke:all`）。每次切换需在浏览器完成一次 Google 授权。
