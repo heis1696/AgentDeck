@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+## [0.35.2] - 2026-12-13
+
+### 修复
+
+- **根治「Issue 已完成，但更新时仍提示有任务在运行」的全部 `isIdle()` 泄漏根因**：
+  - **`launchHandles` 按回合/运行归属清账与辅助总结轮豁免**：`agy`/`claude`/`codex`/`opencode` 等一次性 CLI 在 `session.send()` 中同样回调 `events.onLaunch()`，过去 `followUp` `liveSession` 与 `sendTurn()` 从不清账且 `delayMs=0` 自动重试提前清空 `runId` 导致旧守卫失效；现由 `ExecutionKernel` 维护 `launchOwners`（`{ claim, turnId }`），在 `sendTurn`、`run`/`startIsolatedTurn`/`followUp`、`failTask`、`closeSession`、`cancel` 及管线终态兜底全链路精确清账；`sendChildSummaryTurn` 标为 `TurnRecord.auxiliary` 豁免，不再被 `onLaunch` 误判孤儿强杀或泄漏 `executorCleanups`。
+  - **`eventBatchers`（EventPump）回合撤销自动回收**：`createTurnEvents` 通过 `onRevokeRegister` 挂入 `TurnRecord.onRevoked`，原生 Fork 回退、`followUp` resume 失败、`startIsolatedTurn` 失败、`sendTurn` 失败/超时等路径自动收口事件批（`onFlowEnd` 在回合仍归当前运行时先 `eventPump.close` 再撤销，保住 I2.2 与重试进展事件）。
+  - **`terminationTargets` 泄漏与前置异常滞留修复**：`TerminationCoordinator` 在 `forgetTask` 及「被替换/状态变化」早退分支摘除 `targets`；`run()` 前导准备与 `followUp()` 会议守卫/异常路径统一收口终态，避免任务滞留 `running`。
+- **更新面板忙态阻塞原因透传**：新增 `TaskRunner.describeBusyReasons()` 与 `UpdateStateSnapshot.busyReasons` 实时透传，`HotUpdater` 与 `UpdatePanel` 在忙态暂存/拒绝应用时于提示、Toast 与日志中明确列出具体阻塞任务或管线在途项，空闲后实时清空；同步补齐离线已暂存 L1 的忙态守卫。`smoke-issue-pipeline`、`smoke-hot-transaction`、`smoke-hot-updater`、`smoke-ui-management` 全部补齐回归。
+
 ## [0.35.1] - 2026-12-13
 
 ### 修复
