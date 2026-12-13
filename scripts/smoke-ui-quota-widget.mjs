@@ -74,10 +74,10 @@ const bridge = getQuotaWidgetBridge()
 
 const host = document.getElementById('app')
 let reactRoot
-const mount = async (Component) => {
+const mount = async (Component, mountProps) => {
   await act(async () => {
     reactRoot = createRoot(host)
-    reactRoot.render(createElement(Component))
+    reactRoot.render(createElement(Component, mountProps))
   })
 }
 const unmount = async () => {
@@ -219,7 +219,7 @@ try {
   /* ---------------------------------------- 3. 空态与扫描本机 */
   console.log('[3] QuotaWidgetApp：空态、扫描本机与打开用量页接入')
   bridge.reset()
-  await mount(QuotaWidgetApp)
+  await mount(QuotaWidgetApp, { quotaWidgetOpenUsageView: () => { bridge.calls.openUsageCalls++ } })
   await settle()
 
   assert.ok(host.querySelector('[data-qw-empty]'), '无账号渲染空态')
@@ -236,6 +236,7 @@ try {
   assert.ok(host.querySelector('[data-qw-notice]').textContent.includes('homedir unreadable'), '扫描失败原因进提示条')
 
   assert.equal(bridge.calls.openUsageCalls, 0, '未点跳转前置零')
+  await click(buttonOf('打开订阅页接入', host.querySelector('[data-qw-empty]')), '空态打开订阅页')
   assert.equal(bridge.calls.openUsageCalls, 1, 'openUsageView 调用')
   await unmount()
   console.log('PASS 空态与扫描本机')
@@ -257,6 +258,7 @@ try {
   assert.ok(bridge.calls.widgetCalls.includes('setPinned:true'), 'setPinned(true) 调用')
 
   const usageToggleCalls = bridge.calls.widgetCalls.filter((call) => call === 'openUsageView').length
+  await click(byLabel('打开订阅管理页'), '一键跳完整用量页')
   assert.equal(bridge.calls.widgetCalls.filter((call) => call === 'openUsageView').length, usageToggleCalls + 1, 'openUsageView 恰好 +1')
   await unmount()
   console.log('PASS 置顶开关与用量页跳转')
@@ -265,7 +267,7 @@ try {
   console.log('[5] QuotaWidgetApp：四路广播同步与隐藏时防孤儿取消')
   bridge.reset()
   bridge.seedAccounts(accountsFixture())
-  await mount(QuotaWidgetApp)
+  await mount(QuotaWidgetApp, { quotaWidgetOpenUsageView: () => { bridge.calls.widgetCalls.push('openUsageView') } })
   await settle()
 
   await act(async () => bridge.broadcastWidgetState({ pinned: false }))

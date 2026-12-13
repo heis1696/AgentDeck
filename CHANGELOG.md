@@ -5,6 +5,12 @@
 ## [Unreleased]
 
 ### 新增
+
+- **待发送队列（聊天追问，反馈落地）**：任务执行中即可输入追问——入队待发送（`enqueuePendingFollowUp`，上限与长度封顶），可选立即发送或子单完成后自动发送（`sendFollowUpNow`）；`PendingFollowUpTray` 队列托盘可视化增删改；立即发送路径在同一条件写中顺带落盘 sessionId 保证追问续聊。`smoke:pending-followup`（80 断言）。
+- **MCP 追问子单工具 `agentdeck_followup_worker`**：对已派出子单的延续工作——同单返工/审核 fail 补改/追问细节/只读复核，复用原会话与原工作分支线性追加提交；回灌报告带 [子单标识] 可追问标注与 `canFollowUp` 门禁（`followableChildren` 列表随拒因返回供当场纠偏）；fail 废弃单经追问返工后清旧审核结论再定集成去留。`smoke:delegate-followup`。
+- **订阅独立页 + 桌面悬浮配额小窗**：订阅从用量页拆出独立视图（按服务商分组折叠、组头可扩展 CLI 控制槽）；配额小窗为独立渲染树（`?window=quota-widget` 分流挂载）——close 只藏不销毁、ready-to-show 状态收敛杜绝重放过期 hide、几何持久化与显示器 workArea 钳制、全局快捷键占用降级；侧栏入口/命令面板/用量页跳转全接。`smoke:quota-widget` / `smoke:ui-quota-widget`。
+- **派单失败提前返回（反馈落地）**：派发批内若有子单提前失败，失败单先行回灌供领队及时处理，其余在途子单继续推进不阻塞；派发工具文案同步（`prompts/host`）。
+
 ### 新增
 
 - **家族接力笔记 + 接力结论横幅（family relay）**：跨任务家族的接力笔记层（`family-notes.ts` + `FamilyNotesPane`，方案见 `docs/plan/family-relay-notes.md`）——家族内多任务共享交接上下文；任务收尾产出「接力结论」以 `RelayConclusionBanner` 横幅呈现（`relay-conclusion.ts`），后继任务开工即得前序结论。配套 `family-relay.css` 与 `smoke:family-relay`。
