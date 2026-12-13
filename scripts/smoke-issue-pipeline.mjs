@@ -140,28 +140,80 @@ const deferred = () => {
 }
 
 // ---- 集成：runner 单点委托 ----
-function makeHarness() {
+function makeHarness(options = {}) {
   const data = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-pipeline-data-'))
   const store = new TaskStore(data)
   const service = new TaskService({ store })
   let seq = 0
-  const log = { stops: [], closes: [] }
-  const cfg = { startGate: null }
+  const log = { stops: [], closes: [], launchStops: 0 }
+  const cfg = {
+    startGate: null,
+    // 每个 start（按序）额外的 gate：用于只卡住第 N 次启动
+    startGates: [],
+    // 前 N 次 start 直接抛错（模拟 resume 重建失败）
+    failStarts: 0,
+    startError: 'resume start failed',
+    // 前 N 次原生 Fork start（带 forkFromSessionId）直接抛错（模拟 Fork 失败回退）
+    failForks: 0,
+    // start 的自动终态：true=5ms 后 final+onTurnEnd；false=测试自驱
+    autoTurnEnd: true,
+    // 每次 start 的自动终态失败文案（按序）：非空 → 该回合以 ok:false 收尾
+    failedTurnErrors: [],
+    // send 行为：complete=onLaunch+5ms 自动终态；manual=只 onLaunch；reject=直接抛错
+    sendMode: 'complete',
+    sendError: 'send rejected: unexpected failure',
+    sends: [],
+    startCalls: [],
+    lastChannel: null,
+    lastTurn: null
+  }
   const backend = {
-    id: 'fake-pipeline', label: 'Fake', supportsResume: true,
+    id: 'fake-pipeline', label: 'Fake', supportsResume: true, supportsFork: true,
     async probe() { return { ok: true, detail: 'fake' } },
-    async start({ prompt, events, turn }) {
+    async start({ prompt, events, turn, forkFromSessionId, resumeSessionId }) {
       const id = `s${++seq}`
-      events.onLaunch?.({ stop: async () => {} })
-      if (cfg.startGate) await cfg.startGate.promise
-      setTimeout(() => {
-        events.onEvent({ ts: Date.now(), kind: 'final', text: 'worker turn done' }, turn)
-        events.onTurnEnd({ ok: true, response: 'worker turn done' }, turn)
-      }, 5)
-      return { sessionId: id, turnScoped: true, async send() {}, async stop() { log.stops.push(id) }, async close() { log.closes.push(id) } }
+      const index = cfg.startCalls.length
+      cfg.startCalls.push({ prompt, forkFromSessionId, resumeSessionId })
+      cfg.lastChannel = events
+      cfg.lastTurn = turn
+      // 真实一次性 CLI（agy/claude/codex/opencode）在 start 里即回调 onLaunch
+      events.onLaunch?.({ stop: async () => { log.launchStops++ } })
+      const gate = cfg.startGates[index] ?? cfg.startGate
+      if (gate) await gate.promise
+      if (cfg.failStarts > 0) { cfg.failStarts--; throw new Error(cfg.startError) }
+      if (forkFromSessionId && cfg.failForks > 0) { cfg.failForks--; throw new Error('upstream session file missing') }
+      if (cfg.autoTurnEnd) {
+        const turnError = cfg.failedTurnErrors[index]
+        setTimeout(() => {
+          if (turnError) {
+            events.onTurnEnd({ ok: false, response: '', error: turnError }, turn)
+            return
+          }
+          events.onEvent({ ts: Date.now(), kind: 'final', text: 'worker turn done' }, turn)
+          events.onTurnEnd({ ok: true, response: 'worker turn done' }, turn)
+        }, 5)
+      }
+      return {
+        sessionId: id, turnScoped: true,
+        async send(content, sendTurn) {
+          cfg.sends.push(content)
+          cfg.lastChannel = events
+          cfg.lastTurn = sendTurn
+          // 关键回归：一次性 CLI 在 session.send() 里也会回调 onLaunch
+          events.onLaunch?.({ stop: async () => { log.launchStops++ } })
+          if (cfg.sendMode === 'reject') throw new Error(cfg.sendError)
+          if (cfg.sendMode === 'manual') return
+          setTimeout(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: 'follow-up done' }, sendTurn)
+            events.onTurnEnd({ ok: true, response: 'follow-up done' }, sendTurn)
+          }, 5)
+        },
+        async stop() { log.stops.push(id) },
+        async close() { log.closes.push(id) }
+      }
     }
   }
-  const runner = new TaskRunner(store, new Map([[backend.id, backend]]), () => ({ concurrency: 4, workerConcurrency: 4, mode: 'yolo', notify: false }))
+  const runner = new TaskRunner(store, new Map([[backend.id, backend]]), () => ({ concurrency: 4, workerConcurrency: 4, mode: 'yolo', notify: false, ...options }))
   const createTask = (patch = {}) => service.createTask({ title: patch.title ?? 'task', prompt: patch.prompt ?? 'do things', backend: backend.id, ...patch })
   return { data, store, service, runner, log, cfg, createTask }
 }
@@ -372,6 +424,175 @@ function makeHarness() {
   check(true, 'cascade: 运行中/排队的子任务经取消源收尾钩子一并停止')
   await waitFor(() => h.runner.pipeline.journalSnapshot().some((e) => e.taskId === parent.id && e.to === 'cancelled'), 'parent journal')
   check(h.runner.pipeline.journalSnapshot().every((e) => e.to !== 'removed'), 'cascade: 收尾只销账不移除任务')
+  await h.runner.shutdown()
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 回归：执行生命周期泄漏根因（任务已完成但 isIdle() 永久 false，热更被挡死）
+// 一次性 CLI（agy/claude/codex/opencode）在 start()/send() 里都会回调 onLaunch；
+// 追问/选项提交/二轮会诊/子单总结完成后若不按回合/运行归属清账，launchHandles 与
+// eventBatchers 会永久留在管线在途源里。以下用例逐条钉死这些收口路径。
+// ═══════════════════════════════════════════════════════════════════════════
+
+// ---- 回归 1：CLI 风格 followUp 走 liveSession 触发 onLaunch 后必须恢复空闲 ----
+{
+  const h = makeHarness()
+  const task = h.createTask({ title: 'CLI 追问' })
+  h.runner.enqueue(h.store.get(task.id))
+  await waitFor(() => h.store.get(task.id)?.status === 'done', 'cli followup base done')
+  await waitFor(() => h.runner.isIdle(), 'cli followup base idle')
+  const res = await h.runner.followUp(task.id, '再补一轮')
+  check(res.ok === true, 'cli-followup: liveSession 续聊回合成功')
+  check(h.cfg.sends.length === 1 && h.runner.sessionCount() === 1, 'cli-followup: 复用常驻会话且 onLaunch 已在 send 内触发')
+  check(h.runner.launchHandles.size === 0, 'cli-followup: send() 内注册的启动句柄按回合清账')
+  check(h.runner.eventBatchers.size === 0, 'cli-followup: 回合事件批已收口')
+  check(h.runner.isIdle(), 'cli-followup: 追问结束后 isIdle 恢复 true（热更不再被挡）')
+  await h.runner.shutdown()
+}
+
+// ---- 回归 2：已 done 子单上的总结轮（辅助回合）onLaunch 不被误杀、不泄漏 ----
+{
+  const h = makeHarness()
+  const child = h.createTask({ title: '子单总结' })
+  h.runner.enqueue(h.store.get(child.id))
+  await waitFor(() => h.store.get(child.id)?.status === 'done', 'summary child done')
+  await waitFor(() => h.runner.isIdle(), 'summary child idle')
+  const summary = await h.runner.sendChildSummaryTurn(child.id, '请压缩总结')
+  check(summary?.ok === true && summary?.response === 'follow-up done', 'summary: 辅助回合正常返回压缩结果')
+  check(h.log.launchStops === 0, 'summary: 辅助回合的 onLaunch 不被误判孤儿强杀')
+  check(h.runner.launchHandles.size === 0, 'summary: 辅助回合不登记启动句柄')
+  check(h.runner.eventBatchers.size === 0, 'summary: 辅助回合不遗留事件批')
+  check(h.runner.isIdle(), 'summary: 总结轮结束后仍空闲')
+  await h.runner.shutdown()
+}
+
+// ---- 回归 3：原生 Fork 失败回退快照不漏 eventBatchers/launchHandles ----
+{
+  const h = makeHarness()
+  const source = h.createTask({ title: 'Fork 源任务' })
+  h.runner.enqueue(h.store.get(source.id))
+  await waitFor(() => h.store.get(source.id)?.status === 'done', 'fork source done')
+  const doneSrc = h.store.get(source.id)
+  const forkTask = h.createTask({
+    title: 'Fork 回退', forkedFromTaskId: doneSrc.id, forkFromSessionId: doneSrc.sessionId, forkMode: 'native'
+  })
+  h.cfg.failForks = 1
+  h.runner.enqueue(h.store.get(forkTask.id))
+  await waitFor(() => h.store.get(forkTask.id)?.status === 'done', 'fork fallback done')
+  check(h.store.get(forkTask.id)?.forkMode === 'snapshot', 'fork-fallback: 失败后回退快照模式完成执行')
+  check(h.cfg.startCalls.filter((c) => c.forkFromSessionId).length === 1, 'fork-fallback: 只尝试过一次原生 Fork')
+  check(h.runner.eventBatchers.size === 0, 'fork-fallback: 首个被顶替回合作废，事件批不遗留')
+  check(h.runner.launchHandles.size === 0, 'fork-fallback: 启动句柄不留')
+  await waitFor(() => h.runner.isIdle(), 'fork fallback idle')
+  check(true, 'fork-fallback: 回退执行完成后看板恢复空闲')
+  await h.runner.shutdown()
+}
+
+// ---- 回归 4：followUp 的 resume 重建失败不漏 eventBatchers/launchHandles ----
+{
+  const h = makeHarness()
+  const task = h.createTask({ title: 'resume 失败' })
+  h.runner.enqueue(h.store.get(task.id))
+  await waitFor(() => h.store.get(task.id)?.status === 'done', 'resume base done')
+  await h.runner.closeSession(task.id) // 内存会话丢失 → 追问走 resume 重建
+  h.cfg.failStarts = 1
+  h.cfg.startError = 'resume rebuild failed'
+  const res = await h.runner.followUp(task.id, '继续')
+  check(res.ok === false, 'resume-failure: 重建失败按失败出口返回')
+  check(h.store.get(task.id)?.status === 'failed', 'resume-failure: 任务落到 failed 不滞留 running')
+  check(h.runner.launchHandles.size === 0, 'resume-failure: 重建失败不漏启动句柄')
+  check(h.runner.eventBatchers.size === 0, 'resume-failure: 重建失败不漏事件批')
+  await waitFor(() => h.runner.isIdle(), 'resume failure idle')
+  check(true, 'resume-failure: 失败收口后恢复空闲')
+  await h.runner.shutdown()
+}
+
+// ---- 回归 5：sendTurn 的 send reject 不漏 eventBatchers ----
+{
+  const h = makeHarness()
+  const task = h.createTask({ title: 'send reject' })
+  h.runner.enqueue(h.store.get(task.id))
+  await waitFor(() => h.store.get(task.id)?.status === 'done', 'send reject base done')
+  h.cfg.sendMode = 'reject'
+  const res = await h.runner.followUp(task.id, '继续')
+  check(res.ok === false, 'send-reject: 追问按失败返回')
+  check(h.store.get(task.id)?.status === 'failed', 'send-reject: 任务落到 failed 不滞留 running')
+  check(h.runner.eventBatchers.size === 0, 'send-reject: send 失败立即撤销回合事件批')
+  check(h.runner.launchHandles.size === 0, 'send-reject: 启动句柄不留')
+  await waitFor(() => h.runner.isIdle(), 'send reject idle')
+  check(true, 'send-reject: 失败收口后恢复空闲')
+  await h.runner.shutdown()
+}
+
+// ---- 回归 6：delayMs=0 自动重试后取消不漏 launchHandles ----
+{
+  const previousDelay = process.env.AGENTDECK_RETRY_DELAY_MS
+  process.env.AGENTDECK_RETRY_DELAY_MS = '0'
+  const h = makeHarness({ retryBackoffMs: 0, maxRetryAttempts: 2 })
+  try {
+    const task = h.createTask({ title: '零延迟重试' })
+    // 第 1 个回合失败（可重试）→ delayMs=0 立即 requeue 自动重试；第 2 次启动卡住以便取消
+    h.cfg.failedTurnErrors[0] = 'CLI 进程异常退出（exit code 1）'
+    h.cfg.startGates[1] = deferred()
+    h.runner.enqueue(h.store.get(task.id))
+    await waitFor(() => h.cfg.startCalls.length >= 2 && h.runner.launchHandles.size === 1, 'auto retry in flight')
+    check(h.store.get(task.id)?.attempt === 1, 'delay0-retry: delayMs=0 自动重试已重新进入执行')
+    const cancelled = await h.runner.cancel(task.id)
+    check(cancelled.ok && h.store.get(task.id)?.status === 'cancelled', 'delay0-retry: 自动重试后取消成功')
+    check(h.runner.launchHandles.size === 0, 'delay0-retry: 取消即摘掉自动重试注册的启动句柄')
+    h.cfg.startGates[1].resolve()
+    await waitFor(() => h.runner.eventBatchers.size === 0 && h.runner.isIdle(), 'delay0 retry cancel idle')
+    check(h.runner.launchHandles.size === 0 && h.runner.isIdle(), 'delay0-retry: 自动重试 + 取消后 isIdle 恢复 true')
+  } finally {
+    if (previousDelay === undefined) delete process.env.AGENTDECK_RETRY_DELAY_MS
+    else process.env.AGENTDECK_RETRY_DELAY_MS = previousDelay
+    await h.runner.shutdown()
+  }
+}
+
+// ---- 回归 7：terminationTargets 竞态/forget 不泄漏（targetCount 必须与摘账同进退）----
+{
+  const h = makeHarness()
+  const task = h.createTask({ title: '终止竞态' })
+  // 直接造一个「已捕获身份」的在途终止目标（并发 terminate 的中间态）
+  const target = { task: { ...h.store.get(task.id) }, workdir: '', launchStopped: false, sessionClosed: false }
+  h.runner.termination.targets.set(task.id, target)
+  check(h.runner.termination.targetCount === 1, 'termination: 造出在途终止目标')
+  const originalUpdateIf = h.store.updateIf
+  // 模拟「终止落库时任务状态已变化」：让 observed 条件写返回失败
+  h.store.updateIf = () => undefined
+  let result
+  try {
+    result = await h.runner.terminateTask(task.id)
+  } finally {
+    h.store.updateIf = originalUpdateIf
+  }
+  check(result.ok === false && /任务状态已变化/.test(result.error ?? ''), 'termination: 命中「状态已变化，终止未生效」分支')
+  check(h.runner.termination.targetCount === 0, 'termination: 未生效分支摘掉本次捕获的 target（不遗留永久忙源）')
+  // 并发路径：再次造 target，任务移除（forget）必须同步摘除
+  h.runner.termination.targets.set(task.id, { ...target })
+  await h.runner.forget(task.id)
+  check(h.runner.termination.targetCount === 0, 'termination: forget 同步清 target，targetCount 归零')
+  await h.runner.shutdown()
+}
+
+// ---- 回归 8：describeBusyReasons 忙时给出任务标题与忙源、空闲时返回空数组 ----
+{
+  const h = makeHarness()
+  const task = h.createTask({ title: '忙因诊断任务' })
+  h.cfg.startGate = deferred()
+  h.runner.enqueue(h.store.get(task.id))
+  await waitFor(() => h.runner.launchHandles.size === 1 && !h.runner.isIdle(), 'busy diagnostics in flight')
+  const reasons = h.runner.describeBusyReasons()
+  check(reasons.some((reason) => reason.includes('忙因诊断任务')), 'describeBusyReasons: 忙时给出运行中任务标题')
+  check(reasons.some((reason) => reason.includes('启动句柄')), 'describeBusyReasons: 忙时给具体在途源与数量')
+  check(reasons.some((reason) => reason.includes('执行管线在途台账')), 'describeBusyReasons: 账本条目带中文诊断')
+  h.cfg.startGate.resolve()
+  await waitFor(() => h.store.get(task.id)?.status === 'done' && h.runner.isIdle(), 'busy diagnostics idle')
+  check(h.runner.describeBusyReasons().length === 0, 'describeBusyReasons: 空闲时返回空数组')
+  h.runner.pipeline.addSource({ label: 'automation', size: () => 2 })
+  const automationReasons = h.runner.describeBusyReasons()
+  check(automationReasons.some((reason) => reason.includes('自动化任务在途 2 个')), 'describeBusyReasons: 横切源（automation）给中文说明')
   await h.runner.shutdown()
 }
 

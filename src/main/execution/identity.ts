@@ -51,6 +51,9 @@ interface TurnRecord {
   /** 回合没等到终态就被撤销（被后继回合顶掉/连接退役/显式放弃）时，等待方经此立即落败，
    *  不必各自等到预算兜底；可选——常规回合由看门狗与一次性 waiter 护送，无需此钩子。 */
   readonly onRevoked?: () => void
+  /** 已终态会话上的辅助回合（如 sendChildSummaryTurn）：不继承运行归属，启动句柄一律不登记，
+   *  避免顺序执行的 CLI 在总结轮 `onLaunch` 时被误判孤儿而强杀/泄漏 executorCleanups。 */
+  readonly auxiliary?: boolean
 }
 
 /** Reported when a session cannot prove which turn a callback belongs to. */

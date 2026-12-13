@@ -102,7 +102,7 @@ import { PermissionBroker } from './permission-broker'
 import { TaskFinalizer } from './task-finalizer'
 import { Executor } from './executor'
 import { IssuePipeline } from './pipeline/issue-pipeline'
-import { FlowEngine, type FlowState } from './pipeline/flow'
+import { FlowEngine, type FlowNode, type FlowState } from './pipeline/flow'
 import { RouteThinkingNode, StartNode, RunningNode, FinalizeNode, type ExecutionPorts } from './pipeline/nodes'
 import { decideRetry } from './retry-policy'
 import { DSH_TURN_BUDGET_MS } from './backends/dsh'
@@ -431,6 +431,11 @@ export class TaskRunner {
       if (outcome !== 'done') return
       this.maybeSchedulePendingFollowUpDrain(task.id)
     })
+    // 终态兜底安全网：任何漏清的启动句柄在任务收尾时按运行归属再核对一次——
+    // 归属已换手/不可考的句柄直接摘账，结构性杜绝 isIdle() 永久 false 堵死热更。
+    this.pipeline.addSettleHook((task) => {
+      this.kernel.dropLaunchHandleIfStale(task.id)
+    })
     this.scheduler = new Scheduler(
       () => this.store.list().filter((task) => this.meetingGuardAllows(task)),
       () => ({ concurrency: this.opts().concurrency, workerConcurrency: this.opts().workerConcurrency }),
@@ -706,6 +711,9 @@ export class TaskRunner {
     })) return false
     this.abandonEarlySpawns(taskId)
     if (claim) this.kernel.dropClaimIfCurrent(taskId, claim)
+    // 启动句柄按捕获的运行身份清账：失败出口不再把「followUp/隔离回合」的句柄留给
+    // isIdle（不依赖持久层当前状态，先摘 claim 也不会让清理失效）。
+    if (claim) this.kernel.dropLaunchHandleForClaim(taskId, claim)
     this.lifecycle(taskId).setStatus('failed')
     this.pushTask(taskId)
     // 终点处理走管线单点：清在途账 + 变体钩子 + 流水账（状态已落库，钩子异步不阻断）
@@ -2541,11 +2549,15 @@ export class TaskRunner {
       }
     }
     const flow = await this.flowEngine.run<IsolatedState>(taskId, [new StartNode(ports), new RunningNode(ports)], state, {
-      onFlowEnd: (ctx, error) => {
+      onFlowEnd: async (ctx, error) => {
         sentinel.cancel()
         if (life.generation === generation) unregister()
-        // 隔离回合自建会话的启动句柄同 run() 收尾清账，防 isIdle 永久 false（热更门堵死）
-        if (this.store.matches(taskId, runIdentity(claim))) this.kernel.dropLaunchHandle(taskId)
+        // I2.2：回合仍归本运行且没收终态时，先提交待落盘事件再作废回合
+        if (this.isCurrentRun(claim) && router.hasOpenTurn()) await this.eventPump.close(taskId)
+        // 隔离回合自建会话的启动句柄同 run() 收尾清账，防 isIdle 永久 false（热更门堵死）；
+        // 按捕获的运行归属判定（不依赖持久层当前状态），并撤销本回合记录（含其事件批）。
+        this.kernel.dropLaunchHandleForClaim(taskId, claim)
+        router.abandonTurn(turn.stamp.id)
       }
     })
     if (state.turnResult !== undefined) return state.turnResult
@@ -2608,6 +2620,12 @@ export class TaskRunner {
       // 已放弃回合（预算超时后被护栏的）不得清理后继回合的等待句柄；
       // lifecycle generation 守卫只允许清理属于自己的那一回合。
       if (life.generation === gen) unregisterResume()
+      // 一次性 CLI 也会在 session.send 里回调 onLaunch（followUp 走 liveSession 的路径
+      // 从不清账 → isIdle 永久 false）。按本回合身份精确清账并撤销回合记录：正常结束时
+      // onTurnEnd 已 router.closeTurn，此处幂等无副作用；send reject / 看门狗超时时
+      // 立即收口本回合（含其事件批）。
+      this.kernel.dropLaunchHandleForTurn(taskId, turn.stamp.id)
+      router.abandonTurn(turn.stamp.id)
     }
   }
 
@@ -2646,7 +2664,10 @@ export class TaskRunner {
         onTurnEnd: (r) => { router.closeTurn(stamp.id); settle(r) }
       },
       // 被顶掉（后继回合接管/连接退役）时立即落败等待方：撤销不等预算兜底
-      onRevoked: () => settle({ ok: false, response: '', error: '总结回合被撤销：会话被后继回合接管' })
+      onRevoked: () => settle({ ok: false, response: '', error: '总结回合被撤销：会话被后继回合接管' }),
+      // 辅助回合：子单已 done、claim 已释放，绝不继承运行归属（否则 onLaunch 会被
+      // 误判孤儿而强杀总结轮进程/泄漏 executorCleanups）
+      auxiliary: true
     }
     // 入口检查到 openTurn 之间零 await：同会话单在飞回合的互斥在这个同步段内闭合
     router.openTurn(record)
@@ -2750,8 +2771,15 @@ export class TaskRunner {
       const turnRecord = this.openTurn(taskId, router, claim, runGen, undefined, (r) => resolveTurn(r))
       return { turnRecord, turnPromise }
     }
-    let firstTurnState = openFirstTurn()
-
+    type RunState = FlowState & { session?: BackendSession; result?: BackendTurnResult; benign?: boolean; resolvedThinking?: ThinkingLevel; firstTurnPromise: Promise<BackendTurnResult> }
+    let state!: RunState
+    let flowNodes!: FlowNode<RunState>[]
+    let firstTurnState!: ReturnType<typeof openFirstTurn>
+    let sentinel!: { timeout: Promise<BackendTurnResult>; cancel: () => void }
+    // 前导准备（工作区上下文/大仓提示/记忆索引/prompt 拼装）包在 try/catch 里：任何一步抛错
+    // 都必须把任务落到终态，绝不滞留 running 永久占住并发槽与热更门（旧代码在 prepare 阶段
+    // 抛错时任务会卡死在 running）。首回合身份也推迟到准备完成之后才打开（见下方）。
+    try {
     // agent 身份注入与平台认知分层：
     // - systemPromptMode='native'（claude/codex）：Host Framing + 人设走原生系统/开发者提示层，免疫自动压缩；
     // - delegationTransport='mcp'（claude/codex/zcode）：MCP initialize.instructions 携带 Host Framing，
@@ -2870,6 +2898,10 @@ export class TaskRunner {
     } else {
       prompt = assembleStandardPrompt(task.prompt)
     }
+    // 前导准备完成：执行仍归本 claim 才占用首回合身份；已换手就直接让位（不开回合、
+    // 不写启动句柄），把持久层状态留给替换执行。
+    if (!this.isCurrentRun(claim)) return
+    firstTurnState = openFirstTurn()
     // 领队会话武装台账：Prompt 模式启用流式正文 XML 嗅探，MCP 模式仅初始化台账、不扫正文 XML
     if (isLeader) this.armDelegateSniffer(taskId, { sniffText: hostCtx.transport !== 'mcp' })
     this.runRoundCounters.set(taskId, 0)
@@ -2877,13 +2909,12 @@ export class TaskRunner {
 
     // 看门狗在 backend.start 之前武装：握手/建会话阶段挂死同样按空转判败并可硬杀，
     // 不再永久卡住 running 状态与并发槽；启动期间的线级心跳照常续命
-    const sentinel = this.idleSentinel(taskId)
+    sentinel = this.idleSentinel(taskId)
     // 实际运行走执行流节点（Start→Running→Finalize）：主路径与续聊/隔离回合同构，
     // 节点在途账接管线账本（`${taskId}:node:*`）；原 try/catch/finally 语义逐条映射——
     // 良性早退（绑定换手/回合失效）用协作中断表达，真错误走流错误路径（关会话+落败
     // +自动重试），外层 finally 映射到流级 onFlowEnd 端口。
-    type RunState = FlowState & { session?: BackendSession; result?: BackendTurnResult; benign?: boolean; resolvedThinking?: ThinkingLevel; firstTurnPromise: Promise<BackendTurnResult> }
-    const state: RunState = { firstTurnPromise: firstTurnState.turnPromise }
+    state = { firstTurnPromise: firstTurnState.turnPromise }
     const needsTriage = !(task.thinking && isThinkingLevel(task.thinking))
       && !task.skipTriage
       && !task.council
@@ -3076,20 +3107,37 @@ export class TaskRunner {
         }
       }
     }
-    const flowNodes = needsTriage
+    flowNodes = needsTriage
       ? [new RouteThinkingNode(ports), new StartNode(ports), new RunningNode(ports), new FinalizeNode(ports)]
       : [new StartNode(ports), new RunningNode(ports), new FinalizeNode(ports)]
+    } catch (error) {
+      // 前导准备阶段抛错：撤销可能已打开的首回合（事件批随 revoke 作废）、摘启动句柄、
+      // 停看门狗，再把任务落到终态并广播——绝不把任务滞留 running。
+      const msg = error instanceof Error ? error.message : String(error)
+      router.abandonOpen()
+      this.kernel.dropLaunchHandleForClaim(taskId, claim)
+      this.disarmWatchdog(taskId)
+      try { this.failTask(taskId, msg, claim) }
+      catch (failure) { console.error('[TaskRunner] Could not persist launch preparation failure', failure) }
+      this.pushTask(taskId)
+      return
+    }
     const flow = await this.flowEngine.run<RunState>(taskId, flowNodes, state, {
-      onFlowEnd: () => {
+      onFlowEnd: async () => {
         sentinel.cancel()
         this.runRoundCounters.delete(taskId)
         this.runMergeTrackers.delete(taskId)
         this.activeMeetingTurns.delete(taskId)
         this.mcpServer.deactivateRun(taskId, claim.runId)
         this.store.flushEvents(taskId)
-        if (this.store.matches(taskId, runIdentity(claim))) {
-          this.kernel.dropLaunchHandle(taskId)
-        }
+        // I2.2 时序不变量：回合仍归本运行且没收终态时，先提交待落盘事件再作废回合。
+        // 否则启动失败路径（如自动重试前的 429）已接受的进展事件会随批次作废被丢弃，
+        // hasPriorProgress 失效、续跑改发完整首轮 prompt。归属已换手时不动新运行的批次。
+        if (this.isCurrentRun(claim) && router.hasOpenTurn()) await this.eventPump.close(taskId)
+        // 按捕获的运行身份清启动句柄（delayMs===0 自动重试会先清 runId，旧的
+        // store.matches 守卫会失效导致漏清 → isIdle 永久 false）；并撤销首回合记录。
+        this.kernel.dropLaunchHandleForClaim(taskId, claim)
+        router.abandonTurn(firstTurnState.turnRecord.stamp.id)
         this.pushTask(taskId)
       }
     })
@@ -3325,7 +3373,15 @@ export class TaskRunner {
     // 锁整轮，否则「停止」会禁用到回合结束。默认（goal/meeting/sidecar 等自动化
     // 调用方）仍等整轮结束以拿 finalText。
     const runTurn = async (): Promise<{ ok: boolean; error?: string; finalText?: string }> => {
-      if (!this.isCurrentRun(claim) || !this.meetingGuardAllows(task)) return { ok: false, error: '会议执行已终止' }
+      // 归属与会议守卫拆开裁决：归属已换手 = 本次追问失效（不动替换执行）；仍是本 claim
+      // 但会议已停止 = 必须显式收口（关会话 + 落失败终态），否则任务永久滞留 running。
+      if (!this.isCurrentRun(claim)) return { ok: false, error: '回合已失效' }
+      if (!this.meetingGuardAllows(task)) {
+        await this.closeSession(taskId, runIdentity(claim))
+        this.failTask(taskId, '会议执行已终止', claim)
+        this.pushTask(taskId)
+        return { ok: false, error: '会议执行已终止' }
+      }
       // 运行中家族备注热同步：备注版本递增后，本轮追问消息末尾附带增量同步块（live 续聊与 resume 重建两条路共用）
       const outboundContent = this.appendFamilyNotesDeltaIfNeeded(taskId, turnContent)
       // 追问思考强度解析：显式传入 > doom-loop 待消费升档 > 后台静默分诊（auto + per-turn） > 沿用原档
@@ -3438,7 +3494,14 @@ export class TaskRunner {
       }
       if (liveSession) {
         try {
-          if (!this.isCurrentRun(claim) || !this.meetingGuardAllows(task)) return { ok: false, error: '会议执行已终止' }
+          // 同 runTurn 开头：归属与会议守卫拆开裁决（会议中途被停止必须显式收口）
+          if (!this.isCurrentRun(claim)) return { ok: false, error: '回合已失效' }
+          if (!this.meetingGuardAllows(task)) {
+            await this.closeSession(taskId, runIdentity(claim))
+            this.failTask(taskId, '会议执行已终止', claim)
+            this.pushTask(taskId)
+            return { ok: false, error: '会议执行已终止' }
+          }
           this.runRoundCounters.set(taskId, 0)
           this.activeMeetingTurns.set(taskId, opts?.meetingTurn === true)
           // 常驻会话（如 zcode）续聊复用既有 MCP Token 并重绑到本次新 Run
@@ -3513,6 +3576,8 @@ export class TaskRunner {
           state.router = router
           state.turn = turn
           state.generation = gen
+          // 本回合 stamp 记入 state：流级收尾按它精确撤销回合记录（含其事件批）
+          state.turnStampId = turnRecord.stamp.id
           this.runRoundCounters.set(taskId, 0)
           this.activeMeetingTurns.set(taskId, opts?.meetingTurn === true)
           const resumeSystemPrompt = this.buildNativeSystemPrompt(activeTask, backend)
@@ -3585,30 +3650,62 @@ export class TaskRunner {
         }
       }
       const flow = await this.flowEngine.run<ResumeState>(taskId, [new StartNode(ports), new RunningNode(ports), new FinalizeNode(ports)], state, {
-        onFlowEnd: (ctx, error) => {
+        onFlowEnd: async (ctx, error) => {
           sentinel.cancel()
           if (error !== undefined) unregisterResume()
           else if (this.lifecycle(taskId).generation === (state.generation as number)) unregisterResume()
+          // I2.2：回合仍归本运行且没收终态时，先提交待落盘事件再作废回合
+          if (this.isCurrentRun(claim) && (state.router as SessionTurnRouter | undefined)?.hasOpenTurn()) {
+            await this.eventPump.close(taskId)
+          }
           // 重建会话的启动句柄随回合收尾清账（与 run() 的 finally 同语义）：漏清会让每次
           // 重建式续聊（换基线/重启后续聊）都漏一个句柄，isIdle 永久 false、热更 apply
-          // 被「有任务在执行」挡死。归属已换手时不动，替换执行自己的句柄自己管。
-          if (this.store.matches(taskId, runIdentity(claim))) this.kernel.dropLaunchHandle(taskId)
+          // 被「有任务在执行」挡死。按捕获的运行身份判定（不依赖持久层当前状态）。
+          this.kernel.dropLaunchHandleForClaim(taskId, claim)
+          // 会话没建成 / 流错误 / 归属已换手：本回合必无终态，按 id 精确撤销记录（含事件批）；
+          // 会话始终未建成时连接也不可复用（retire）。
+          if (!state.session || error !== undefined || !this.isCurrentRun(claim)) {
+            (state.router as SessionTurnRouter | undefined)?.abandonTurn(state.turnStampId as string | undefined)
+          }
+          if (!state.session) (state.router as SessionTurnRouter | undefined)?.retire('closed')
         }
       })
       if (state.outcome) return state.outcome
       const msg = flow.error ?? '续聊回合失败'
+      // 失败出口：会话若已建成先关会话（防后台僵尸），再落失败终态，绝不滞留 running
+      if (state.session) {
+        try { await this.closeSession(taskId, runIdentity(claim)) }
+        catch (closeError) { console.error('[TaskRunner] Could not close failed follow-up session', closeError) }
+      }
       this.failTask(taskId, msg, claim)
       this.pushTask(taskId)
       return { ok: false, error: msg }
     }
 
-    const executeTurn = () => runTurn().finally(() => {
-      this.kernel.dropTurnStartObserver(claim.runId)
-      this.runRoundCounters.delete(taskId)
-      this.runMergeTrackers.delete(taskId)
-      this.activeMeetingTurns.delete(taskId)
-      this.mcpServer.deactivateRun(taskId, claim.runId)
-    })
+    const executeTurn = async (): Promise<{ ok: boolean; error?: string; finalText?: string }> => {
+      try {
+        return await runTurn()
+      } catch (error) {
+        // 包住 wait:false 与 wait!==false 两条路：意外抛出（收尾/持久层异常）也要把本运行
+        // 显式收口，不能只靠后台 .catch 或让调用方静默挂 running。
+        const msg = error instanceof Error ? error.message : String(error)
+        if (this.isCurrentRun(claim)) {
+          try { await this.closeSession(taskId, runIdentity(claim)) }
+          catch (closeError) { console.error('[TaskRunner] Could not close failed follow-up session', closeError) }
+          this.failTask(taskId, msg, claim)
+          this.pushTask(taskId)
+        }
+        return { ok: false, error: msg }
+      } finally {
+        this.kernel.dropTurnStartObserver(claim.runId)
+        this.runRoundCounters.delete(taskId)
+        this.runMergeTrackers.delete(taskId)
+        this.activeMeetingTurns.delete(taskId)
+        this.mcpServer.deactivateRun(taskId, claim.runId)
+        // liveSession 续聊与全部早退分支的启动句柄统一在此清账（followUp 从不清账的泄漏根因）
+        this.kernel.dropLaunchHandleForClaim(taskId, claim)
+      }
+    }
     if (opts?.wait === false) {
       // 后台回合自身失败已走 failTask→pushTask 广播显错；这里只兜意外抛出，防静默挂 running
       void this.trackMap(this.activeTurns, taskId, executeTurn()).catch((e) => {
@@ -3975,7 +4072,7 @@ export class TaskRunner {
       if (!cancelObserved()) return { ok: false, error: '任务状态已变化，取消未生效' }
       // 状态已翻转为 cancelled：事件期望身份必须匹配翻转后的库内状态，写错会静默不落
       if (interrupt) this.note(taskId, interrupt, { ...observed, status: 'cancelled' })
-      this.kernel.sweepTaskExecutionState(taskId, { retry: true, invalidateTurns: true, claim: true, lifecycle: 'dispose' })
+      this.kernel.sweepTaskExecutionState(taskId, { retry: true, invalidateTurns: true, claim: true, launch: true, lifecycle: 'dispose' })
       this.pushTask(taskId)
       this.store.flushEvents(taskId)
       void this.pipeline.settle(taskId, 'cancelled', { actor: 'runner', source: 'cancel', ...(interrupt ? { reason: interrupt } : {}) }).catch(() => {})
@@ -3984,7 +4081,7 @@ export class TaskRunner {
     if (task.status === 'queued') {
       if (!cancelObserved(undefined)) return { ok: false, error: '任务状态已变化，取消未生效' }
       if (interrupt) this.note(taskId, interrupt, { ...observed, status: 'cancelled' })
-      this.kernel.sweepTaskExecutionState(taskId, { retry: true, invalidateTurns: true, claim: true, lifecycle: 'dispose' })
+      this.kernel.sweepTaskExecutionState(taskId, { retry: true, invalidateTurns: true, claim: true, launch: true, lifecycle: 'dispose' })
       this.pushTask(taskId)
       void this.pipeline.settle(taskId, 'cancelled', { actor: 'runner', source: 'cancel', ...(interrupt ? { reason: interrupt } : {}) }).catch(() => {})
       return { ok: true }
@@ -4068,6 +4165,49 @@ export class TaskRunner {
    * Map 挂进判定。回归对表 smoke-issue-pipeline 的 idle 不变式。 */
   isIdle(): boolean {
     return this.pipeline.isIdle()
+  }
+
+  /** 诊断「谁在忙」：供热更面板展示具体阻塞源（isIdle 为 true 时返回空数组）。
+   *  运行中任务按标题+来源标签列出；管线在途源（ledger/launchHandles/eventBatchers/
+   *  terminationTargets/executorCleanups/automation 等）各给具名中文说明与数量。 */
+  describeBusyReasons(): string[] {
+    if (this.isIdle()) return []
+    const reasons: string[] = []
+    for (const task of this.store.list()) {
+      if (task.status !== 'running') continue
+      const tag = task.parentTaskId
+        ? '（子任务）'
+        : task.council
+          ? '（脑内会议）'
+          : task.meetingId
+            ? '（会议）'
+            : isOfficeTask(task)
+              ? '（办公室）'
+              : task.suppressIssue
+                ? '（后台任务）'
+                : ''
+      reasons.push(`运行中任务「${(task.title || task.id).slice(0, 40)}」${tag}`)
+    }
+    for (const source of this.pipeline.busySources()) {
+      if (source.size <= 0) continue
+      if (source.label === 'ledger') {
+        const preview = this.pipeline.ledgerEntries().slice(0, 3).join('、')
+        reasons.push(`执行管线在途台账 ${source.size} 条${preview ? `（${preview}）` : ''}`)
+      } else if (source.label === 'launchHandles') {
+        reasons.push(`启动句柄未回收 ${source.size} 个（一次性 CLI 进程仍在启动或运行）`)
+      } else if (source.label === 'eventBatchers') {
+        reasons.push(`事件批未收口 ${source.size} 个（回合事件尚未落盘）`)
+      } else if (source.label === 'terminationTargets') {
+        reasons.push(`终止目标未结算 ${source.size} 个（任务停止流程尚未完成）`)
+      } else if (source.label === 'executorCleanups') {
+        reasons.push(`执行器清理未完成 ${source.size} 组（孤儿进程或晚到会话仍在回收）`)
+      } else if (source.label === 'automation') {
+        reasons.push(`自动化任务在途 ${source.size} 个`)
+      } else {
+        reasons.push(`在途来源「${source.label}」${source.size} 项未收口`)
+      }
+    }
+    return reasons
   }
 
   async shutdown() {

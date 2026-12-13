@@ -20,6 +20,10 @@ export interface TurnEventsRequest {
   token: EventGateToken
   stamp: BackendTurnStamp
   onTurnEnd?: (r: BackendTurnResult) => void
+  /** 回合作废登记钩子：事件工厂在此交出「作废本回合事件批」的回调，内核挂到
+   *  TurnRecord.onRevoked 上——路由器任何 revoke（新回合顶替/放弃/退役）自动收口批，
+   *  结构上杜绝遗留 BoundedEventBatcher 令 isIdle() 永久 false。 */
+  onRevokeRegister?: (fn: () => void) => void
 }
 
 /** closeSession 的退役会话暂存条目（批次 5 起台账归 execution/termination.ts 唯一所有，
@@ -135,6 +139,9 @@ export class ExecutionKernel {
   readonly turnStartObservers = new Map<string, (identity: { taskId: string; runId: string; turnId: string }) => void>()
   /** 启动即注册的中止与后台等待控制句柄（一次性 CLI 在 session 返回前就要能取消或跳过后台等待） */
   readonly launchHandles = new Map<string, { stop: () => void | Promise<unknown>; completeBackgroundWait?: () => Promise<{ ok: boolean; error?: string }> }>()
+  /** 启动句柄的回合/运行归属（与 launchHandles 同进同退）：按回合或 claim 精确清账，
+   *  防旧回合句柄把后继回合/自动重试的收尾清账误删，也防「followUp 永不清理」泄漏。 */
+  private readonly launchOwners = new Map<string, { claim: RunClaim; turnId: string }>()
   /** Delayed provider retries must be cancellable and must not outlive shutdown. */
   readonly retryTimers = new Map<string, NodeJS.Timeout>()
   /** 回合空转看门狗：等待终态期间任务有新事件即续命，长时间无进展才判超时 */
@@ -211,6 +218,35 @@ export class ExecutionKernel {
 
   dropLaunchHandle(taskId: string) {
     this.launchHandles.delete(taskId)
+    this.launchOwners.delete(taskId)
+  }
+
+  /** 按回合清账：只删仍归该回合的那个句柄（迟到收尾不得误删后继回合的句柄） */
+  dropLaunchHandleForTurn(taskId: string, turnId: string) {
+    if (this.launchOwners.get(taskId)?.turnId !== turnId) return
+    this.dropLaunchHandle(taskId)
+  }
+
+  /** 按运行归属清账：只删仍归该 claim（同 runId + 同 executionOwner）的句柄。
+   *  旧代码先摘 claim/runId 再清句柄，`isCurrentRun` 守卫会失效导致漏清——
+   *  本方法不看持久层当前状态，直接按捕获的运行身份判定。 */
+  dropLaunchHandleForClaim(taskId: string, claim: RunClaim) {
+    const owner = this.launchOwners.get(taskId)
+    if (!owner) {
+      // 归属未知（历史遗留/无 claim 路径）：退化为按任务直接清账
+      this.launchHandles.delete(taskId)
+      return
+    }
+    if (owner.claim === claim || (owner.claim.runId === claim.runId && sameExecutionOwner(owner.claim.owner, claim.owner))) {
+      this.dropLaunchHandle(taskId)
+    }
+  }
+
+  /** 终态兜底安全网：句柄仍在但归属已不是当前运行（或归属不可考）时清账 */
+  dropLaunchHandleIfStale(taskId: string) {
+    if (!this.launchHandles.has(taskId)) return
+    const owner = this.launchOwners.get(taskId)
+    if (!owner || !this.isCurrentRun(owner.claim)) this.dropLaunchHandle(taskId)
   }
 
   registerTurnStartObserver(runId: string, observer: (identity: { taskId: string; runId: string; turnId: string }) => void) {
@@ -254,12 +290,16 @@ export class ExecutionKernel {
       onBackgroundWait: (wait, stamp) => { pick(stamp)?.events.onBackgroundWait?.(wait) },
       onLaunch: (handle) => {
         const record = router.current()
+        // 辅助回合（已终态会话上的总结轮）不继承运行归属：既不误杀总结轮进程，
+        // 也不写入 launchHandles / executor.cleanups（否则 isIdle 永久 false）。
+        if (record?.auxiliary === true) return
         if (!record || !this.isCurrentRun(record.claim) || !this.lifecycle(record.taskId).accepts(record.token)) {
           const claim = record?.claim ?? router.lastClaim
           void this.ports.registerOrphanLaunchCleanup(claim ? `${claim.taskId}:${claim.runId}` : undefined, () => checkedCleanup(() => handle.stop()))
           return
         }
         this.launchHandles.set(record.taskId, handle)
+        this.launchOwners.set(record.taskId, { claim: record.claim, turnId: record.stamp.id })
         this.lifecycle(record.taskId).registerLaunch(handle.stop)
       }
     }
@@ -280,8 +320,17 @@ export class ExecutionKernel {
       id: `turn_${taskId}_${generation}_${this.nextTurnSeq()}_${Math.random().toString(36).slice(2, 8)}`
     })
     const token: EventGateToken = Object.freeze({ generation, sessionOwner })
-    const events = this.ports.composeTurnEvents({ taskId, router, claim, token, stamp, onTurnEnd })
-    const record: TurnRecord = { taskId, seq, stamp, generation, claim, token, events }
+    // 回合被撤销（顶替/放弃/退役）时同步作废本回合事件批：事件工厂在组装期交出回调，
+    // 记录一经创建即冻结，闭包集合在 openTurn 内一次性收齐。
+    const revokers: Array<() => void> = []
+    const events = this.ports.composeTurnEvents({
+      taskId, router, claim, token, stamp, onTurnEnd,
+      onRevokeRegister: (fn) => { revokers.push(fn) }
+    })
+    const record: TurnRecord = {
+      taskId, seq, stamp, generation, claim, token, events,
+      onRevoked: () => { for (const revoke of revokers) revoke() }
+    }
     router.lastClaim = claim
     router.openTurn(record)
     const observer = this.turnStartObservers.get(claim.runId)
@@ -377,7 +426,7 @@ export class ExecutionKernel {
     if (o.invalidateTurns) this.bumpTurnGen(taskId)
     if (o.retry) this.clearRetry(taskId)
     if (o.claim) this.claims.delete(taskId)
-    if (o.launch) this.launchHandles.delete(taskId)
+    if (o.launch) this.dropLaunchHandle(taskId)
     if (o.session === 'drop') this.dropInstalledSession(taskId)
     else if (o.session === 'retireOnly') {
       const session = this.sessions.get(taskId)
@@ -555,7 +604,7 @@ export class ExecutionKernel {
     if (this.sessions.get(taskId) !== s) return
     const latestClaim = this.claims.get(taskId) ?? (s && this.sessionTurns.get(s)?.lastClaim)
     if (expected && (!latestClaim || latestClaim.runId !== expected.runId || !sameExecutionOwner(latestClaim.owner, expected.executionOwner))) return
-    this.sweepTaskExecutionState(taskId, { invalidateTurns: true, retry: true, workflow: { delegationLedger: true } })
+    this.sweepTaskExecutionState(taskId, { invalidateTurns: true, retry: true, launch: true, workflow: { delegationLedger: true } })
     if (!s) return
     if (preserveProviderSession && s.detach) {
       this.ports.retainRetiredSession(`${taskId}:${s.sessionId ?? claim?.runId}`, { taskId, session: s, closed: false })
@@ -601,7 +650,7 @@ export class ExecutionKernel {
         if (this.sessions.get(taskId) !== session) return
         this.sessions.delete(taskId)
         this.sessionWorkdirs.delete(taskId)
-        this.launchHandles.delete(taskId)
+        this.dropLaunchHandle(taskId)
         this.ports.purgeTaskWorkflowState(taskId, { permissions: true })
       }, () => {})
     }
@@ -648,6 +697,7 @@ export class ExecutionKernel {
       if (!this.sessions.has(taskId)) await awaitCleanup(() => handle.stop())
     }
     this.launchHandles.clear()
+    this.launchOwners.clear()
     // Shutdown is a lifecycle boundary, not a task failure. Invalidate the
     // callbacks and clear watchdog timers without resolving them as timeout;
     // the app is already leaving and must not rewrite active tasks to failed.
