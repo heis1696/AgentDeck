@@ -10,7 +10,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
-import { spawnSync } from 'node:child_process'
+import { execFile, spawnSync } from 'node:child_process'
 import { findSystemNode } from './cli-locator'
 import type { ContextUsagePatch } from '../../shared/types'
 
@@ -207,6 +207,25 @@ function decompressWithSystemNode(file: string, nodePath?: string): string | nul
   return result.stdout
 }
 
+/** 异步系统 Node 只读解压（Electron 33 主进程轮询专用：不阻塞事件循环） */
+function decompressWithSystemNodeAsync(file: string, nodePath?: string): Promise<string | null> {
+  const node = nodePath && fs.existsSync(nodePath) ? nodePath : findSystemNode()
+  if (!node) return Promise.resolve(null)
+  const env = { ...process.env }
+  if (node === process.execPath && !/^node(?:\.exe)?$/i.test(path.basename(node))) env.ELECTRON_RUN_AS_NODE = '1'
+  return new Promise((resolve) => {
+    execFile(
+      node,
+      ['-e', SYSTEM_NODE_ZSTD_SCRIPT, file],
+      { timeout: 5_000, windowsHide: true, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env },
+      (err, stdout) => {
+        if (err || typeof stdout !== 'string') resolve(null)
+        else resolve(stdout)
+      }
+    )
+  })
+}
+
 interface DshReadCache {
   size: number
   mtimeMs: number
@@ -214,6 +233,7 @@ interface DshReadCache {
 }
 
 const readCaches = new Map<string, DshReadCache>()
+const inflightAsyncReads = new Map<string, Promise<{ patch: ContextUsagePatch | null }>>()
 
 export interface DshContextReadOptions {
   /** 会话落盘根（缺省 AGENTDECK_DSH_SESSIONS_ROOT，再缺省 ~/.agentdeck/dsh-sessions） */
@@ -252,4 +272,52 @@ export function readDshContextUsage(sessionId: string, opts?: DshContextReadOpti
   const patch = parseDshSessionLines(text)
   readCaches.set(file, { size: stat.size, mtimeMs: stat.mtimeMs, patch })
   return { patch }
+}
+
+/**
+ * 异步非阻塞读取 dsh 会话上下文占用快照（主进程定时轮询首选）：
+ * 原生 zstd 路径直接进程内完成；Electron Node 20 回退路径走异步 execFile + 同文件单飞去重，
+ * 避免每 3 秒阻塞主进程 UI 事件循环。
+ */
+export async function readDshContextUsageAsync(sessionId: string, opts?: DshContextReadOptions): Promise<{ patch: ContextUsagePatch | null }> {
+  const file = findDshSessionFile(sessionId, opts?.sessionsRoot)
+  if (!file) return { patch: null }
+  let stat: fs.Stats
+  try {
+    stat = fs.statSync(file)
+  } catch {
+    return { patch: null }
+  }
+  const cached = readCaches.get(file)
+  if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) return { patch: cached.patch }
+
+  if (!opts?.forceSystemNode && hasNativeZstd()) {
+    try {
+      const text = decompressNativeZstd(fs.readFileSync(file))
+      const patch = parseDshSessionLines(text)
+      readCaches.set(file, { size: stat.size, mtimeMs: stat.mtimeMs, patch })
+      return { patch }
+    } catch {
+      return { patch: null }
+    }
+  }
+
+  const inflight = inflightAsyncReads.get(file)
+  if (inflight) return inflight
+  let work!: Promise<{ patch: ContextUsagePatch | null }>
+  work = (async (): Promise<{ patch: ContextUsagePatch | null }> => {
+    try {
+      const text = await decompressWithSystemNodeAsync(file, opts?.nodePath)
+      if (text === null) return { patch: null }
+      const patch = parseDshSessionLines(text)
+      readCaches.set(file, { size: stat.size, mtimeMs: stat.mtimeMs, patch })
+      return { patch }
+    } catch {
+      return { patch: null }
+    } finally {
+      if (inflightAsyncReads.get(file) === work) inflightAsyncReads.delete(file)
+    }
+  })()
+  inflightAsyncReads.set(file, work)
+  return work
 }

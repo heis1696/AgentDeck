@@ -503,6 +503,8 @@ let acpRoot = path.join(tmp, 'dsh-acp-sessions')
   assert(native.patch?.usedTokens === 7700 && native.patch?.autoCompactThresholdTokens === 400000, '原生 zstd 多帧解压并解析')
   const svc = dshReader.readDshContextUsage(sid, { sessionsRoot: dshRoot, nodePath: process.execPath, forceSystemNode: true })
   assert(svc.patch?.usedTokens === 7700, '系统 Node 只读解压兜底路径结果一致')
+  const asyncSvc = await dshReader.readDshContextUsageAsync(sid, { sessionsRoot: dshRoot, nodePath: process.execPath, forceSystemNode: true })
+  assert(asyncSvc.patch?.usedTokens === 7700, '异步系统 Node 非阻塞解压兜底路径结果一致')
   assert(dshReader.readDshContextUsage('no-such-session', { sessionsRoot: dshRoot }).patch === null, '会话缺失安全返回 { patch: null }')
   assert(dshReader.readDshContextUsage('../evil', { sessionsRoot: dshRoot }).patch === null, '非法会话 id 安全返回 { patch: null }')
 
