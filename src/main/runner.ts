@@ -16,6 +16,14 @@ import { runDelegationLoop, parseContinueMerged, stripContinue, parseDelegates, 
 import { buildAgentPrompt, buildChildFollowUpPrompt, buildDelegationBlock, buildForkNativePrompt, buildForkSnapshotPrompt, buildHostFraming, buildFallbackMcpBrief, buildMcpDelegationBlock, buildTurnAnchor, buildWorkspaceMemoryIndexBlock, buildFamilyNotesBlock, buildFamilyNotesDeltaBlock, buildRelayOriginContextBlock, isCaptainLike, handoffNoteBlock, transferContextBlock, buildTransferReceiveCue, delegateRecoveryNotice, consultReplyFeedback, investigationFeedback, CONTINUE_BLOCK, MCP_CONTINUE_BLOCK, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type HostRoleKind, type HostWorkspaceKind } from './prompts'
 import { parseRelayConclusionMerged, relayConclusionTimelineText, stripRelayConclusion } from './relay-conclusion'
 import { McpDelegationServer, isAgentDeckMcpToolName, type McpRunBinding } from './mcp-delegation-server'
+import {
+  RunBaseMergeTracker,
+  mergeChildToBase,
+  mergeTaskIntegrationToBase,
+  type AutoMergeHostPorts,
+  type ReviewMergeOutcome
+} from './auto-merge'
+import type { TaskMergeToBaseResult } from '../shared/contracts'
 import { buildForkSnapshotContext } from './fork'
 import { deleteWorkspaceMemory, getWorkspaceMemoryIndex, readWorkspaceMemories, resolveWorkspaceMemoryLocation, searchWorkspaceMemories, upsertWorkspaceMemory } from './workspace-memory'
 import { getActiveWorkspaceRules } from './workspace-rules'
@@ -136,6 +144,7 @@ export class TaskRunner {
     maxRetryAttempts?: number; retryBackoffMs?: number; maxHandoffChain?: number
     delegateMaxRounds?: number; delegateMaxTotalRounds?: number; delegateMaxDepth?: number
     doomLoopThreshold?: number
+    autoMergeToBase?: boolean
     terminationTimeoutMs?: number
     consultEnabled?: boolean
     maxGlobalClonesPerLeader?: number
@@ -196,6 +205,8 @@ export class TaskRunner {
   private readonly mcpServer = new McpDelegationServer()
   /** 运行中领队任务的当前委派轮数（供 MCP 上下文实时反映剩余轮数预算） */
   private readonly runRoundCounters = new Map<string, number>()
+  /** 单次运行期自动合入到当前分支的状态追踪器（跨 MCP submit_review 即时合入与委派收尾共享） */
+  private readonly runMergeTrackers = new Map<string, RunBaseMergeTracker>()
   /** 单次运行期新建工作区记忆计数（按 taskId + claim.runId 绑定，防一次任务顺手刷多条，更新已有条目不占额度） */
   private readonly runMemoryCreates = new Map<string, { runId: string; count: number }>()
   /** 当前活跃回合是否属于会议发言回合（办公室会话按回合放行 agentdeck_investigate） */
@@ -654,6 +665,7 @@ export class TaskRunner {
     if (scope.delegationLedger) {
       this.mcpServer.unregisterTask(taskId)
       this.runRoundCounters.delete(taskId)
+      this.runMergeTrackers.delete(taskId)
       this.runMemoryCreates.delete(taskId)
       this.activeMeetingTurns.delete(taskId)
       this.taskWorkspaceKeys.delete(taskId)
@@ -1127,6 +1139,28 @@ export class TaskRunner {
     return delta ? `${text}\n\n${delta}` : text
   }
 
+  private autoMergePorts(): AutoMergeHostPorts {
+    return {
+      store: this.store,
+      pushTask: (id) => this.pushTask(id),
+      note: (id, text, expected) => this.note(id, text, expected),
+      releaseWorktreeSessions: (workdir) => this.releaseWorktreeSessions(workdir)
+    }
+  }
+
+  private getOrCreateMergeTracker(taskId: string, runId: string): RunBaseMergeTracker {
+    const existing = this.runMergeTrackers.get(taskId)
+    if (existing && existing.runId === runId) return existing
+    const created = new RunBaseMergeTracker(taskId, runId)
+    this.runMergeTrackers.set(taskId, created)
+    return created
+  }
+
+  /** UI「一键重试合并到当前分支」入口（tasks:merge-to-base） */
+  async mergeTaskToBase(taskId: string): Promise<TaskMergeToBaseResult> {
+    return mergeTaskIntegrationToBase(this.autoMergePorts(), taskId)
+  }
+
   private buildNativeSystemPrompt(task: Task, backend: AgentBackend): string | undefined {
     const ctx = this.resolveHostContext(task, backend)
     if (ctx.sysMode !== 'native') return undefined
@@ -1148,7 +1182,8 @@ export class TaskRunner {
       hasInnerCouncil: ctx.canConveneCouncil,
       userRules: ctx.activeRules,
       includePersona: true,
-      largeRepoHint: this.taskLargeRepoHints.get(task.id)
+      largeRepoHint: this.taskLargeRepoHints.get(task.id),
+      autoMergeToBase: this.opts().autoMergeToBase === true
     })
   }
 
@@ -1161,6 +1196,7 @@ export class TaskRunner {
     const backend = this.backends.get(child.backend)
     if (!backend || backend.supportsResume !== true) return { ok: false, reason: `后端 ${child.backend} 不支持续聊，无法追问（可改派新单）` }
     if (!child.sessionId) return { ok: false, reason: '子单会话已丢失（如应用重启），无法续聊追问（可改派新单）' }
+    if (child.worktree?.mergedIntoBranch) return { ok: false, reason: `子单改动已合入 ${child.worktree.mergedIntoBranch}（工作分支已归档），请改派新单基于最新代码继续` }
     if (child.worktree && !child.worktree.branch) return { ok: false, reason: '子单工作树缺少分支元数据，无法在原分支续聊追问' }
     return { ok: true }
   }
@@ -1260,7 +1296,8 @@ export class TaskRunner {
           hasInnerCouncil: live.host.canConveneCouncil,
           userRules: live.host.activeRules,
           includePersona: true,
-          largeRepoHint: this.taskLargeRepoHints.get(taskId)
+          largeRepoHint: this.taskLargeRepoHints.get(taskId),
+          autoMergeToBase: this.opts().autoMergeToBase === true
         })
       },
       getContextSnapshot: () => {
@@ -1598,7 +1635,7 @@ export class TaskRunner {
         }
         return ack
       },
-      submitReview: ({ childId, seq, verdict, note }) => {
+      submitReview: async ({ childId, seq, verdict, note }) => {
         if (!this.isCurrentRun(claim)) return { ok: false, error: '当前运行已失效' }
         const child = this.store.get(childId)
         if (!child || child.status !== 'done') return { ok: false, error: `子单 #${seq} 当前状态不可审核` }
@@ -1631,7 +1668,19 @@ export class TaskRunner {
             }
           }
         }
-        return { ok: true, ...(workerReview ? { workerReview } : {}) }
+        let merge: ReviewMergeOutcome | undefined
+        if (verdict === 'pass' && this.opts().autoMergeToBase === true) {
+          const tracker = this.getOrCreateMergeTracker(taskId, claim.runId)
+          merge = await mergeChildToBase(this.autoMergePorts(), tracker, {
+            leaderTaskId: taskId,
+            childId,
+            seq,
+            expectedLeader: expected,
+            trigger: 'review_pass',
+            isActive: () => this.isCurrentRun(claim)
+          })
+        }
+        return { ok: true, ...(workerReview ? { workerReview } : {}), ...(merge ? { merge } : {}) }
       },
       recordRound: (roundNote) => {
         if (!this.isCurrentRun(claim)) return
@@ -1950,8 +1999,23 @@ export class TaskRunner {
             maxParallel: Math.max(1, this.opts().workerConcurrency ?? this.opts().concurrency),
             maxRounds: this.opts().delegateMaxRounds,
             maxTotalRounds: this.opts().delegateMaxTotalRounds,
-            maxDepth: this.opts().delegateMaxDepth
+            maxDepth: this.opts().delegateMaxDepth,
+            autoMergeToBase: this.opts().autoMergeToBase === true
           }),
+          ...(this.opts().autoMergeToBase === true ? {
+            mergeTracker: this.getOrCreateMergeTracker(taskId, claim.runId),
+            onReviewPassMerge: (childId: string, seq: number) => {
+              const tracker = this.getOrCreateMergeTracker(taskId, claim.runId)
+              return mergeChildToBase(this.autoMergePorts(), tracker, {
+                leaderTaskId: taskId,
+                childId,
+                seq,
+                expectedLeader: runCondition(claim),
+                trigger: 'review_pass',
+                isActive: () => this.isCurrentRun(claim)
+              })
+            }
+          } : {}),
           pushTask: (id) => this.pushTask(id),
           pushEvent: (id, e) => this.pushEvent(id, e),
           applyReview: (childId, verdict, note) => this.applyChildReview(childId, verdict, note),
@@ -2690,7 +2754,8 @@ export class TaskRunner {
           hasInnerCouncil: hostCtx.canConveneCouncil,
           userRules: hostCtx.activeRules,
           includePersona: false,
-          largeRepoHint: this.taskLargeRepoHints.get(taskId)
+          largeRepoHint: this.taskLargeRepoHints.get(taskId),
+          autoMergeToBase: this.opts().autoMergeToBase === true
         })
         assembled = hostCtx.framingAgent
           ? `${fallbackFraming}\n\n${buildAgentPrompt(hostCtx.framingAgent, bodyText, team)}`
@@ -2962,6 +3027,7 @@ export class TaskRunner {
       onFlowEnd: () => {
         sentinel.cancel()
         this.runRoundCounters.delete(taskId)
+        this.runMergeTrackers.delete(taskId)
         this.activeMeetingTurns.delete(taskId)
         this.mcpServer.deactivateRun(taskId, claim.runId)
         this.store.flushEvents(taskId)
@@ -3480,6 +3546,7 @@ export class TaskRunner {
     const executeTurn = () => runTurn().finally(() => {
       this.kernel.dropTurnStartObserver(claim.runId)
       this.runRoundCounters.delete(taskId)
+      this.runMergeTrackers.delete(taskId)
       this.activeMeetingTurns.delete(taskId)
       this.mcpServer.deactivateRun(taskId, claim.runId)
     })
@@ -3939,6 +4006,7 @@ export class TaskRunner {
     this.doomWindows.clear()
     this.doomEscalatedTasks.clear()
     this.runRoundCounters.clear()
+    this.runMergeTrackers.clear()
     this.activeMeetingTurns.clear()
     this.pendingFollowUpDrains.clear()
     this.immediateFollowUps.clear()

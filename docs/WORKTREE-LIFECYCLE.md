@@ -14,6 +14,13 @@
 | 手动清扫与设置面板 | 设置页「调优 → 护栏与回收」支持扫描各仓 worktree 占盘、立即回收过期/残尸、或深度清理（含复用池与已完成集成目录）；深度清理只删目录，保留集成分支 |
 | 启动清扫与崩溃残尸 | 推迟到 `reconcileStartupTasks` 启动对账完成后执行（不早于僵尸认领）；扫到无侧车的 `locked=initializing` 崩溃残尸且超过 5 分钟宽限期、无活跃任务及租约竞争时强解锁回收目录（绝不删分支）；零任务仓库的残尸亦可获准回收 |
 
+### 审核 pass 即时合入当前分支（默认开启）
+
+设置项 `autoMergeToBase` 默认开启（可在「设置 → 调优 → 委派预算」关闭切回仅合入隔离集成分支模式）：
+- **审核 `pass` 即时合入**：领队提交 `agentdeck_submit_review(pass)`（或 Prompt 模式 `<review verdict="pass">`）时，经 `mergeBranchIntoWorkdir` 串行队列立刻将该子单分支合入领队当前工作分支（如 `main`），领队当场即可验证并让后续派单基于最新代码继续；合并成功后归池回收目录并清理已合并子单分支。
+- **收尾兜底**：委派循环结束时，未显式标 `fail` 的 `done` 子单自动兜底合入当前分支；`fail` 废弃单、`failed` 失败单与 `cancelled` 取消单绝不自动合入当前分支（工作分支/现场原样保留）。
+- **Fail-closed 降级与一键重试**：主工作区有未提交改动（脏）时绝不覆写或私自提交用户改动，自动对象库降级合入 `agentdeck/task-<id>`；遇到合并冲突时立刻 `git merge --abort` 保持当前分支干净并保留子单分支（冲突文件清单同步回灌给领队，支持追问队员解冲突后复审翻盘）。任务详情集成横幅提供「合并到 `<目标分支>`」按钮（`tasks:merge-to-base`），主工作区清理或解冲突后可一键重试合入当前分支；已纳入 `npm run smoke:auto-merge` / `npm run smoke:worktrees`。
+
 ### 对象库零检出自动合并
 
 当目标集成分支未被其他工作树检出（首次集成常见场景）或同分支 `detached` 回退通道触发时，优先在 Git 对象库中通过 `git merge-tree --write-tree --messages` + `commit-tree` + CAS `update-ref` 完成合并，不再创建 `.agentdeck-merge-*` 临时大目录；零净提交的子单分支（`isBranchAncestor` 判定）直接跳过合并。仅目标分支已在别处检出且无法对象库更新工作区或 Git 版本不支持 `--write-tree` 时回退临时 worktree。

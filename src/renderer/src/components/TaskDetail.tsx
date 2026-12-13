@@ -718,8 +718,50 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     }
   }
 
+  const [mergingToBase, setMergingToBase] = useState(false)
+  const handleMergeToBase = async () => {
+    if (mergingToBase || typeof bridge?.tasks?.mergeToBase !== 'function') return
+    setMergingToBase(true)
+    try {
+      const res = await bridge.tasks.mergeToBase(focusedTask.id)
+      if (res.ok) ui.toast.success(res.note || `已合并到 ${res.targetBranch || '当前分支'}`)
+      else ui.toast.error(`合并失败：${res.error ?? '未知错误'}`)
+    } catch (error) {
+      ui.toast.error(`合并失败：${error instanceof Error ? error.message : String(error)}`)
+    } finally {
+      setMergingToBase(false)
+    }
+  }
+
   const gitChanges = currentGitChanges(focusedTask)
-  const currentIntegration = currentGitSnapshot(focusedTask)?.scope === 'integration' ? focusedTask.integration : undefined
+  const currentIntegration = focusedTask.integration && (
+    currentGitSnapshot(focusedTask)?.scope === 'integration'
+    || (Boolean(focusedTask.integration.runId) && focusedTask.integration.runId === focusedTask.runId)
+  ) ? focusedTask.integration : undefined
+  const hasMergeableBranch = Boolean(
+    currentIntegration
+    && currentIntegration.mode !== 'merged_to_base'
+    && (
+      (currentIntegration.pendingBranches && currentIntegration.pendingBranches.length > 0)
+      || (currentIntegration.branch && currentIntegration.branch.startsWith('agentdeck/task-'))
+    )
+  )
+  const canMergeToBase = Boolean(
+    hasMergeableBranch
+    && typeof bridge?.tasks?.mergeToBase === 'function'
+    && focusedTask.status !== 'running'
+    && focusedTask.status !== 'queued'
+    && !focusedTask.gitOperation
+  )
+  const mergeTargetLabel = currentIntegration?.targetBranch && !currentIntegration.targetBranch.startsWith('agentdeck/task-')
+    ? currentIntegration.targetBranch
+    : '当前分支'
+  const isIntegrationWarn = Boolean(
+    currentIntegration?.note?.includes('未完成')
+    || currentIntegration?.mode === 'fallback_dirty'
+    || currentIntegration?.mode === 'fallback_conflict'
+    || currentIntegration?.mode === 'failed'
+  )
   const fileStatMatch = gitChanges?.stat.match(/(\d+)\s+file/)
   const diffLinesCount = gitChanges?.stat ? gitChanges.stat.split(/\r?\n/).filter((l) => l.includes('|')).length : 0
   const diffTotal = fileStatMatch ? Number(fileStatMatch[1]) : (diffLinesCount || (gitChanges?.diff ? 1 : 0))
@@ -1205,9 +1247,19 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
             )}
 
             {showIntegrationBanner && currentIntegration?.note && (
-              <div className={`integration-banner${currentIntegration.note.includes('未完成') ? ' warn' : ''}`}>
+              <div className={`integration-banner${isIntegrationWarn ? ' warn' : ''}`}>
                 <GitMerge size={13} aria-hidden="true" />
                 <span>{currentIntegration.note}</span>
+                {canMergeToBase && (
+                  <button
+                    type="button"
+                    className="mini link"
+                    disabled={mergingToBase}
+                    onClick={() => void handleMergeToBase()}
+                  >
+                    {mergingToBase ? '合并中…' : `合并到 ${mergeTargetLabel}`}
+                  </button>
+                )}
                 {currentIntegration.branch && (focusedTask.worktree?.path || rootTask.workdir) && (
                   <button
                     type="button"

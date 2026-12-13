@@ -44,6 +44,8 @@ export interface HostFramingInput {
    *  false 时跳过人设，由 buildAgentPrompt 在首条消息注入，避免双份人设。 */
   includePersona?: boolean
   largeRepoHint?: LargeRepoHint
+  /** true 时审核 pass 即时合入领队当前工作分支（如 main），收尾兜底未标 fail 的 done 子单 */
+  autoMergeToBase?: boolean
 }
 
 function resolveSubordinates(agent: AgentLike | undefined, team: AgentLike[] | undefined, workspaceKey?: string): AgentLike[] {
@@ -62,14 +64,16 @@ function resolveConsultPeers(agent: AgentLike | undefined, team: AgentLike[] | u
   })
 }
 
-function workspaceContractText(kind: HostWorkspaceKind): string {
+function workspaceContractText(kind: HostWorkspaceKind, autoMergeToBase = false): string {
   switch (kind) {
     case 'isolated-worktree':
       return '你运行在 AgentDeck 分配的独占 git worktree 中：你的文件改动由平台在终态自动提交并合入集成分支，不会直接改写用户主工作区；引用代码位置一律使用仓库相对路径。'
     case 'shared-readonly':
       return '你运行在共享只读协作工作区中：只做代码检索、审阅与汇报，不要修改、创建或删除文件，也不要执行会改变工作区或 Git 状态的操作。'
     case 'main-workspace':
-      return '你运行在任务指定的仓库工作区中；若派发写代码子单，平台会为队员创建独立隔离 worktree，并在全部完成后合入集成分支。'
+      return autoMergeToBase
+        ? '你运行在任务指定的仓库工作区中；若派发写代码子单，平台会为队员创建独立隔离 worktree，并在你审核 pass 后立即将其改动合入当前工作分支（若主工作区脏或冲突则安全中止并降级保留分支），收尾时也会兜底合入未标 fail 的 done 子单。'
+        : '你运行在任务指定的仓库工作区中；若派发写代码子单，平台会为队员创建独立隔离 worktree，并在全部完成后合入集成分支。'
     case 'non-git':
       return '当前工作目录不是 Git 仓库，任务直接在指定目录中执行。'
   }
@@ -147,7 +151,7 @@ export function buildFallbackMcpBrief(input: HostFramingInput): string {
  * - 明确界定「CLI 原生工具/子代理 vs AgentDeck 团队协作」的互补分工，不阉割任何原生能力。
  */
 export function buildHostFraming(input: HostFramingInput): string {
-  const { agent, team, roleKind, workspaceKind, transport, canHandoff, canConcludeRelay, familyNotePermission, maxRounds, workspaceKey, consultEnabled = true, hasWorkspaceMemory = true, hasTeamEvolution = false, hasInnerCouncil = false, userRules = [], includePersona = true } = input
+  const { agent, team, roleKind, workspaceKind, transport, canHandoff, canConcludeRelay, familyNotePermission, maxRounds, workspaceKey, consultEnabled = true, hasWorkspaceMemory = true, hasTeamEvolution = false, hasInnerCouncil = false, userRules = [], includePersona = true, autoMergeToBase = false } = input
   const subs = roleKind === 'leader' ? resolveSubordinates(agent, team, workspaceKey) : []
   const peers = (roleKind === 'leader' && consultEnabled) ? resolveConsultPeers(agent, team, subs) : []
   const sections: string[] = []
@@ -158,7 +162,7 @@ export function buildHostFraming(input: HostFramingInput): string {
     '- 平台外层负责任务看板、隔离 worktree、跨后端队员调度、结果汇总回灌、分支集成与跨重启持久留痕。',
     '- 你的最终回复会作为本轮交付物进入 AgentDeck 看板与上游（用户或领队），结束回复即表示本轮交付完成。',
     `- 当前角色：${roleSummaryText(roleKind, agent)}`,
-    `- 工作区契约：${workspaceContractText(workspaceKind)}`
+    `- 工作区契约：${workspaceContractText(workspaceKind, autoMergeToBase)}`
   ]
   sections.push(envLines.join('\n'))
 
@@ -203,7 +207,9 @@ export function buildHostFraming(input: HostFramingInput): string {
       toolLines.push(`- 初始可驱使队员：${rosterBrief}${maxRounds ? `（单领队轮数上限 ${maxRounds} 轮；动态调整编制后以首条消息、状态锚点与 \`agentdeck_context\` 为准）` : '（动态调整编制后以首条消息、状态锚点与 `agentdeck_context` 为准）'}`)
       toolLines.push('- 派单请调用 `agentdeck_dispatch_worker`：支持对同一队员在同回合并行派发多张不同指令的子单（各自独立会话与隔离 worktree）；校验结果同步返回、可当场改派。派发细节见下方派发约定；全部派完后直接结束回复，系统会在子单全部终态后自动回灌；期间若有子单提前失败，失败单会先行回灌供你及时处理（其余在途子单继续推进）。')
       toolLines.push('- 追问既有子单请调用 `agentdeck_followup_worker({ childTaskId, prompt })`：仅用于同一子单的延续工作——同单返工、审核 fail 后补改、追问报告细节或只读审码复核（复用原会话与原分支线性追加提交）。独立新需求或可并行的新模块必须用 `agentdeck_dispatch_worker` 派新单：追问会把工作串行化并污染原单上下文，并行机会值得新单独立跑。审核 fail 且未翻盘为 pass 的废弃单，集成时会自动跳过合入（工作分支保留待查）。可追问的子单在回灌报告里有 [子单标识] 行标注；是否可追问取决于后端续聊能力与会话存活，以运行时返回为准。')
-      toolLines.push('- 收到队员结果回灌后：用 `agentdeck_submit_review` 审核 done 子单，用 `agentdeck_read_report` 翻阅超长报告全文，可选用 `agentdeck_record_round` 记录本轮评估。')
+      toolLines.push(autoMergeToBase
+        ? '- 收到队员结果回灌后：用 `agentdeck_submit_review` 审核 done 子单（提交 `pass` 后平台立即把该子单改动合入当前工作分支，可直接验证或继续派下一轮；冲突/脏工作区会安全中止并返回原因），用 `agentdeck_read_report` 翻阅超长报告全文，可选用 `agentdeck_record_round` 记录本轮评估。'
+        : '- 收到队员结果回灌后：用 `agentdeck_submit_review` 审核 done 子单，用 `agentdeck_read_report` 翻阅超长报告全文，可选用 `agentdeck_record_round` 记录本轮评估。')
       if (peers.length > 0) {
         toolLines.push(`- 跨队长咨询（只要意见不派活）：可调用 \`agentdeck_consult_captain\`，对象：${peers.map((p) => `${p.name}（${p.backend}）`).join('、')}。`)
       }

@@ -99,7 +99,8 @@ export class SidecarRuntime {
       delegateMaxRounds: this.settings.delegateMaxRounds,
       delegateMaxTotalRounds: this.settings.delegateMaxTotalRounds,
       delegateMaxDepth: this.settings.delegateMaxDepth,
-      doomLoopThreshold: this.settings.doomLoopThreshold
+      doomLoopThreshold: this.settings.doomLoopThreshold,
+      autoMergeToBase: this.settings.autoMergeToBase ?? true
     }), (task) => this.onTaskChanged(task), {
       send: () => {},
       notify: () => {},

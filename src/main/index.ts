@@ -39,7 +39,7 @@ import { createDshBackend } from './backends/dsh'
 import { resolveDshCredentialsBridge } from './backends/dsh-credentials'
 import { createAgyBackend } from './backends/agy'
 import type { AgentBackend } from './backends/types'
-import type { AppSettings, Task, RunTrigger } from '../shared/types'
+import { DEFAULT_SETTINGS, type AppSettings, type Task, type RunTrigger } from '../shared/types'
 import { ensureSharedDir } from './skills'
 import { deleteReportCopies, evictIdlePoolEntries, listWorktreeMetadata, reclaimWorktree, removeWorktree, resolveRepositoryRoot, sameWorktreePath, shouldKeepTaskWorktree, setWorktreeOwner, sweepReportCopies, sweepWorktrees, uniquePathsByKey, worktreePathKey } from './git'
 import { collectWorktreeReclaims } from './ipc/tasks'
@@ -535,6 +535,7 @@ const initMain = async (): Promise<void> => {
       delegateMaxTotalRounds: settings.delegateMaxTotalRounds,
       delegateMaxDepth: settings.delegateMaxDepth,
       doomLoopThreshold: settings.doomLoopThreshold,
+      autoMergeToBase: settings.autoMergeToBase ?? DEFAULT_SETTINGS.autoMergeToBase,
       consultEnabled: settings.consultEnabled,
       maxGlobalClonesPerLeader: settings.maxGlobalClonesPerLeader,
       maxWorkspaceClonesPerLeader: settings.maxWorkspaceClonesPerLeader,

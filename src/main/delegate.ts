@@ -4,7 +4,14 @@
 // 提示词文案集中在 src/main/prompts/delegation.ts（本文件只保留解析器与循环逻辑）。
 import path from 'node:path'
 import fs from 'node:fs'
-import { isThinkingLevel, type AgentThinking, type Task, type TaskEvent, type ThinkingLevel } from '../shared/types'
+import { isThinkingLevel, type AgentThinking, type IntegrationInfo, type Task, type TaskEvent, type ThinkingLevel } from '../shared/types'
+import {
+  RunBaseMergeTracker,
+  buildAutoMergeIntegrationInfo,
+  mergeChildToBase,
+  retryPendingIntegrationBranchToBase,
+  type ReviewMergeOutcome
+} from './auto-merge'
 import type { TaskExpectation, TaskStore } from './store'
 import type { TaskRunner } from './runner'
 import type { BackendSession, BackendTurnResult } from './backends/types'
@@ -587,6 +594,8 @@ export interface DelegationContext {
     mode: string; notify: boolean; maxParallel: number
     /** 委派预算（缺省回落到模块常量）：单领队轮数 / 全链轮数 / 层级上限 */
     maxRounds?: number; maxTotalRounds?: number; maxDepth?: number
+    /** 审核 pass 即时合入当前工作分支，收尾兜底未标 fail 的 done 子单 */
+    autoMergeToBase?: boolean
   }
   pushTask: (taskId: string) => void
   pushEvent: (taskId: string, e: TaskEvent) => void
@@ -612,6 +621,10 @@ export interface DelegationContext {
   onRoundChange?: (round: number) => void
   /** 本轮领队未发起新派单但存在脑内会议请求时：等会议完成后回灌纪要并继续下一回合 */
   resolvePendingCouncils?: () => Promise<{ handled: boolean; response?: string; delegationText?: string }>
+  /** 自动合入模式：与 MCP submit_review 共享的本轮合并状态追踪器 */
+  mergeTracker?: RunBaseMergeTracker
+  /** Prompt 模式审核 pass 后的即时合入回调（MCP 模式在 submitReview 工具内即时触发） */
+  onReviewPassMerge?: (childId: string, seq: number) => Promise<ReviewMergeOutcome | undefined>
 }
 
 export interface DelegationOutcome {
@@ -902,6 +915,18 @@ export async function runDelegationLoop(
   if (!active()) return abandoned()
   const baseBranch = hasRepo && task.workdir ? await currentBranch(task.workdir) : ''
   if (!active()) return abandoned()
+  const autoMergeToBase = ctx.opts().autoMergeToBase === true
+  const mergeTracker = autoMergeToBase
+    ? (ctx.mergeTracker ?? new RunBaseMergeTracker(taskId, runId ?? ''))
+    : undefined
+  if (mergeTracker && hasRepo && task.workdir && baseBranch) {
+    if (!mergeTracker.baseBranch) mergeTracker.baseBranch = baseBranch
+    if (!mergeTracker.runBaseSha) {
+      const initialSha = await branchHead(task.workdir, baseBranch)
+      if (!active()) return abandoned()
+      if (initialSha) mergeTracker.runBaseSha = initialSha
+    }
+  }
 
   // ---- 二层委派的三道闸（0.7.0；建单路径的同类闸在 runner.spawnDelegateChild）----
   const isMcp = ctx.transport === 'mcp'
@@ -1284,6 +1309,10 @@ export async function runDelegationLoop(
         ctx.applyReview?.(id, review.verdict, review.note)
         reviewVerdicts.set(id, { verdict: review.verdict, ...(review.note ? { note: review.note } : {}) })
         note(`单 #${seqNo} 审核${review.verdict === 'pass' ? '通过' : '退回'}${review.note ? `：${review.note}` : ''}`)
+        if (autoMergeToBase && review.verdict === 'pass' && ctx.onReviewPassMerge) {
+          await ctx.onReviewPassMerge(id, seqNo)
+          if (!active()) return
+        }
       }
       // 收编回灌回合里出现的新标记：不会再受理（预算已尽、循环即将退出），按已接单键
       // 对账具名拒单；残缺开标记同规不绕过；未送达部分由循环后的遗留拒单通道兜底
@@ -1748,6 +1777,10 @@ export async function runDelegationLoop(
         ctx.applyReview?.(childId, review.verdict, review.note)
         reviewVerdicts.set(childId, { verdict: review.verdict, ...(review.note ? { note: review.note } : {}) })
         note(`单 #${seq} 审核${review.verdict === 'pass' ? '通过' : '退回'}${review.note ? `：${review.note}` : ''}`)
+        if (autoMergeToBase && review.verdict === 'pass' && ctx.onReviewPassMerge) {
+          await ctx.onReviewPassMerge(childId, seq ?? 0)
+          if (!active()) return abandoned()
+        }
       }
       scanTexts = [turn.delegationText ?? '', turn.response]
       finalResponse = turn.response
@@ -1784,11 +1817,92 @@ export async function runDelegationLoop(
   // ---- git 集成（有仓库且产生了子任务时） ----
   let integrationNote = ''
   let integrationBranch = ''
+  let integrationRecord: IntegrationInfo | undefined
   let pendingFollow: Awaited<ReturnType<typeof createWorktreeAtBranch>> = null
   let gitDiff = ''
   let gitStat = ''
   let gitSnapshot: Task['gitSnapshot']
-  if (hasRepo && task.workdir && baseBranch && allChildren.length) {
+  if (autoMergeToBase && mergeTracker && hasRepo && task.workdir && baseBranch && allChildren.length) {
+    const autoMergePorts = {
+      store,
+      pushTask,
+      note: (_id: string, text: string) => note(text),
+      releaseWorktreeSessions: runner.releaseWorktreeSessions ? (workdir: string) => runner.releaseWorktreeSessions(workdir) : undefined
+    }
+    let idx = 0
+    let skippedFailCount = 0
+    let skippedFailedCount = 0
+    for (const cid of new Set(allChildren)) {
+      idx++
+      const c = reportedChildren.get(cid) ?? store.get(cid)
+      if (!c || !c.workdir) continue
+      if (mergeTracker.mergedChildIds.has(cid) || mergeTracker.fallbackDirtyChildIds.has(cid)) continue
+      if (c.status === 'cancelled') continue
+      const priorVerdict = reviewVerdicts.get(cid)
+      if (priorVerdict?.verdict === 'fail') {
+        skippedFailCount++
+        note(`单 #${idx} 审核为 fail（废弃单）不并入当前分支 ${baseBranch}：工作分支 ${c.worktree?.branch || '（无元数据）'} 保留待查`)
+        continue
+      }
+      if (c.status !== 'done') {
+        skippedFailedCount++
+        note(`单 #${idx} 状态为 ${c.status}，不自动合入当前分支 ${baseBranch}：工作分支 ${c.worktree?.branch || '（无元数据）'} 保留待查`)
+        continue
+      }
+      await mergeChildToBase(autoMergePorts, mergeTracker, {
+        leaderTaskId: taskId,
+        childId: cid,
+        seq: idx,
+        expectedLeader: expected,
+        trigger: 'loop_end',
+        isActive: active
+      })
+      if (!active()) return abandoned()
+    }
+    // 若此前有子单因主工作区脏降级进集成分支，收尾时再检测一次：若主工作区已干净则自动合回
+    if (mergeTracker.pendingBranches.has(`agentdeck/task-${taskId}`)) {
+      await retryPendingIntegrationBranchToBase(autoMergePorts, mergeTracker, {
+        leaderTaskId: taskId,
+        expectedLeader: expected,
+        isActive: active
+      })
+      if (!active()) return abandoned()
+    }
+    const replayedFiles = [...reportedChildren.values()]
+      .reduce((total, child) => total + (child.worktree?.replay?.files ?? 0), 0)
+    integrationRecord = buildAutoMergeIntegrationInfo(mergeTracker, { skippedFailCount, skippedFailedCount, replayedFiles })
+    const fallbackIntegBranch = `agentdeck/task-${taskId}`
+    if (mergeTracker.advancedChildIds.size > 0 && mergeTracker.runBaseSha) {
+      const sum = await branchDiffSummary(task.workdir, mergeTracker.runBaseSha, baseBranch)
+      if (!active()) return abandoned()
+      gitDiff = sum.diff
+      gitStat = sum.stat
+      gitSnapshot = sum.snapshot
+    } else if (mergeTracker.pendingBranches.has(fallbackIntegBranch) && (await branchExists(task.workdir, fallbackIntegBranch))) {
+      const sum = await branchDiffSummary(task.workdir, baseBranch, fallbackIntegBranch)
+      if (!active()) return abandoned()
+      gitDiff = sum.diff
+      gitStat = sum.stat
+      gitSnapshot = sum.snapshot
+    } else {
+      const dirty = await snapshotGitAfter(task.workdir)
+      if (!active()) return abandoned()
+      if (dirty.diff.trim() || dirty.stat.trim()) {
+        gitDiff = dirty.diff || ''
+        gitStat = dirty.stat || ''
+        gitSnapshot = dirty.snapshot
+      }
+      if (!integrationRecord) {
+        integrationRecord = {
+          branch: baseBranch,
+          targetBranch: baseBranch,
+          mode: 'merged_to_base',
+          ...(runId ? { runId } : {}),
+          note: skippedFailCount || skippedFailedCount ? `无合格子任务改动需合入 ${baseBranch}${skippedFailCount ? `（${skippedFailCount} 个 fail 废弃单未合入）` : ''}${skippedFailedCount ? `（${skippedFailedCount} 个失败子单未合入）` : ''}` : '子任务无独立分支改动；领队若自己改了文件，改动保留在主目录工作区（未提交）'
+        }
+      }
+    }
+  } else if (hasRepo && task.workdir && baseBranch && allChildren.length) {
     const childIdentity = (child: Task): TaskExpectation => ({
       status: child.status, runId: child.runId, executionOwner: child.executionOwner,
       attempt: child.attempt, startedAt: child.startedAt, phaseIndex: child.phaseIndex,
@@ -2087,7 +2201,7 @@ export async function runDelegationLoop(
       // 取消）则回滚刚建的目录：集成分支保留（结果都在分支上），绝不留孤儿 worktree。
       if (pendingFollow) {
         const persisted = store.updateIf(taskId, expected, {
-          integration: { branch: integrationBranch, note: integrationNote },
+          integration: { branch: integrationBranch, note: integrationNote, ...(baseBranch && baseBranch !== integrationBranch ? { targetBranch: baseBranch } : {}), mode: 'integration_branch', ...(runId ? { runId } : {}) },
           workdir: pendingFollow.path,
           worktree: pendingFollow.metadata
         })
@@ -2110,8 +2224,15 @@ export async function runDelegationLoop(
   // Read the current record for the phase fields and commit conditionally on
   // this Run: a replaced Run keeps whatever the replacement wrote.
   const current = store.get(taskId)
+  const resolvedIntegration: IntegrationInfo | undefined = integrationRecord ?? (integrationBranch ? {
+    branch: integrationBranch,
+    note: integrationNote,
+    ...(baseBranch && baseBranch !== integrationBranch ? { targetBranch: baseBranch } : {}),
+    mode: integrationNote.startsWith('集成失败') ? 'failed' : 'integration_branch',
+    ...(runId ? { runId } : {})
+  } : undefined)
   const updated = store.updateIf(taskId, expected, {
-    ...(integrationBranch ? { integration: { branch: integrationBranch, note: integrationNote } } : {}),
+    ...(resolvedIntegration ? { integration: resolvedIntegration } : {}),
     // M3：本轮没有产生新证据时不带这些键——store.update 走 Object.assign，连 undefined
     // 也会覆盖；显式省略才能保住上一轮的 gitDiff/gitStat/gitSnapshot（如二轮无净新增）。
     ...(gitDiff ? { gitDiff } : {}),

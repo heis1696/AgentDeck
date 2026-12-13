@@ -311,6 +311,12 @@ export function registerTaskIpc(ctx: IpcContext) {
     }
     return fileDiff(workdir, relative)
   })
+  ipcMain.handle('tasks:merge-to-base', async (_e, id: unknown) => {
+    const taskId = parseId(id)
+    const result = await ctx.runner.mergeTaskToBase(taskId)
+    projectTasks()
+    return result
+  })
   ipcMain.handle('tasks:move', (_e, id: unknown, status: unknown) => {
     const taskId = parseId(id)
     const parsedStatus = parseTaskStatus(status)

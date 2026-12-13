@@ -55,6 +55,7 @@ import {
   type InnerCouncilRequest
 } from '../shared/inner-council'
 import type { AgentLike, ConsultCall, ContinueCall, DelegateCall, InvestigateCall, ReviewCall, RoundNote } from './delegate'
+import type { ReviewMergeOutcome } from './auto-merge'
 import type { LargeRepoHint } from './git'
 import type { HostRoleKind, HostWorkspaceKind } from './prompts/host'
 
@@ -211,9 +212,13 @@ export interface McpRunBinding {
     | { ok: true; pending: true; childId: string; worker: string; status: 'preparing'; isolatedWorktree: boolean }
     | { ok: false; error: string }
   >
-  /** 审核已完成子单：立刻落看板状态 */
+  /** 审核已完成子单：立刻落看板状态；开启自动合入且 verdict=pass 时同步合入当前分支并返回合并结果 */
   submitReview(input: { childId: string; seq: number; verdict: 'pass' | 'fail'; note?: string }):
-    | { ok: true; workerReview?: { total: number; failed: number; highFailureAlert: boolean } }
+    | Promise<
+        | { ok: true; workerReview?: { total: number; failed: number; highFailureAlert: boolean }; merge?: ReviewMergeOutcome }
+        | { ok: false; error: string }
+      >
+    | { ok: true; workerReview?: { total: number; failed: number; highFailureAlert: boolean }; merge?: ReviewMergeOutcome }
     | { ok: false; error: string }
   /** 记录领队本轮评估 */
   recordRound(note: RoundNote): void
@@ -380,7 +385,7 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
     // 未产生报告前或单号无效时由 executeToolCall 返回明确 isError 说明。
     tools.push({
       name: AGENTDECK_MCP_TOOLS.submitReview,
-      description: '对本轮已完成的委派子任务提交审核结论（maker/checker：pass 归档已完成，fail 标记受阻）。具体可审核单号见回灌消息或调用 agentdeck_context 查询。',
+      description: '对本轮已完成的委派子任务提交审核结论（maker/checker：pass 归档已完成，开启自动合入时立即将子单改动合入当前工作分支；fail 标记受阻不合入）。具体可审核单号见回灌消息或调用 agentdeck_context 查询。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1027,13 +1032,23 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       if (!verdict) {
         return { isError: true, payload: { ok: false, error: 'verdict 必须为 "pass" 或 "fail"。' } }
       }
-      const res = entry.binding.submitReview({ childId: target.childId, seq, verdict, note })
+      const res = await entry.binding.submitReview({ childId: target.childId, seq, verdict, note })
       if (!res.ok) return { isError: true, payload: { ok: false, error: res.error } }
       entry.turnReviews = entry.turnReviews.filter((r) => r.childId !== target.childId)
       entry.turnReviews.push({ of: `#${seq}`, seq, childId: target.childId, verdict, ...(note ? { note } : {}) })
       const highFailureHint = verdict === 'fail' && res.workerReview?.highFailureAlert
         ? `队员「${target.worker}」近期退回率偏高（总计 ${res.workerReview.total} 单，退回 ${res.workerReview.failed} 单）：可调用 agentdeck_worker_reviews 查看历史退回明细，并考虑用 agentdeck_clone_worker / agentdeck_tune_worker 专职化或调优该队员。`
         : undefined
+      const mergeHint = verdict === 'pass' && res.merge
+        ? res.merge.status === 'fallback_conflict'
+          ? `该子单与 ${res.merge.targetBranch ?? '当前分支'} 存在合并冲突，目标分支保持干净未受影响，子单分支 ${res.merge.sourceBranch ?? ''} 已保留。建议调用 agentdeck_followup_worker 让队员基于最新 ${res.merge.targetBranch ?? '当前分支'} 解决冲突后重新提交审核。`
+          : res.merge.status === 'fallback_dirty'
+            ? `当前工作区（${res.merge.targetBranch ?? '当前分支'}）有未提交改动，已安全降级合入集成分支 ${res.merge.fallbackBranch ?? ''}（未改动主工作区）；提交或清理工作区后系统收尾或用户可一键合入。`
+            : res.merge.status === 'merged'
+              ? `改动已即时合入 ${res.merge.targetBranch ?? '当前分支'}，你现在可直接在当前工作区验证或基于最新代码继续派发下一轮子单。`
+              : undefined
+        : undefined
+      const hint = highFailureHint ?? mergeHint
       return {
         isError: false,
         payload: {
@@ -1044,7 +1059,8 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
           verdict,
           ...(note ? { note } : {}),
           ...(res.workerReview ? { workerReview: res.workerReview } : {}),
-          ...(highFailureHint ? { hint: highFailureHint } : {})
+          ...(res.merge ? { merge: res.merge } : {}),
+          ...(hint ? { hint } : {})
         }
       }
     }
