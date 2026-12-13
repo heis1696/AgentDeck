@@ -1,9 +1,8 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Activity, AlertTriangle, CheckCircle2, CircleAlert, Coins, Gauge, RefreshCw, Server, Timer, Users, Wallet } from 'lucide-react'
+import { Activity, AlertTriangle, CheckCircle2, CircleAlert, Coins, Gauge, RefreshCw, Server, Timer, Users } from 'lucide-react'
 import { bridge, fmtDuration, fmtTime, fmtTokens } from '../api'
 import { PageHeader } from '../ui/PageHeader'
 import { EmptyState } from '../ui/EmptyState'
-import { SubscriptionDangerBanner, SubscriptionModals, SubscriptionPanel, useSubscriptionMonitor } from './usage/SubscriptionPanel'
 import type { AnalyticsSummary, UsageAggregate } from '../../../shared/types'
 
 /** 运行时分布的固定色板（按占比顺序取色，与状态色无冲突） */
@@ -43,7 +42,6 @@ const pad2 = (n: number) => `${n}`.padStart(2, '0')
 const dayKeyOf = (d: Date) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
 const resolvedTokens = (u: Pick<UsageAggregate, 'inputTokens' | 'outputTokens' | 'totalTokens'>): number =>
   u.totalTokens || (u.inputTokens || 0) + (u.outputTokens || 0)
-const fmtCost = (usd: number, known: boolean): string => (!known ? '未知' : usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`)
 
 /** 把每日序列装进图表桶：7/30 天按自然日补零；「全部」跨度 >60 天时真正按月聚合并成月桶。
  *  右边界取快照自己的 until，而不是渲染时刻的 now。 */
@@ -193,7 +191,7 @@ const CHART_H = 230
 const PAD_TOP = 20
 const PAD_BOTTOM = 14
 
-/** SVG 面积趋势图：单调平滑曲线 + 渐变填充 + 输出对比线 + 峰值光点 + 失败日红刻度；HTML 覆盖层负责点位与悬停提示 */
+/** SVG 面积趋势图：单调平滑曲线 + 渐变填充 + Y 轴参考刻度 + 峰值光点 + 悬停准星 + 失败日红刻度；HTML 覆盖层负责点位与悬停提示 */
 const TrendChart = memo(function TrendChart({ buckets, peak }: { buckets: TrendBucket[]; peak: number }) {
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null)
   const scalePeak = Math.max(1, peak)
@@ -215,7 +213,8 @@ const TrendChart = memo(function TrendChart({ buckets, peak }: { buckets: TrendB
       : []
     const pri = smoothPath(pts.map((p) => [p.x, p.y]), PAD_TOP, baselineY)
     const outL = hasOut ? smoothPath(outPts.map((p) => [p.x, p.y]), PAD_TOP, baselineY).line : ''
-    const ar = pri.line
+    // 单桶（如「今天」只有当前小时）没有可填充的走势：只画线与点，不渲染面积，避免整块色柱
+    const ar = pri.line && buckets.length > 1
       ? `${pri.line} L ${pri.endX.toFixed(2)},${baselineY} L ${pri.startX.toFixed(2)},${baselineY} Z`
       : ''
     const pIdx = peak > 0 ? pts.findIndex((p) => p.v === peak) : -1
@@ -224,14 +223,23 @@ const TrendChart = memo(function TrendChart({ buckets, peak }: { buckets: TrendB
   }, [buckets, peak, scalePeak, baselineY, plotH])
   const hovered = hoveredIdx !== null ? buckets[hoveredIdx] : null
   const hoveredPt = hoveredIdx !== null ? points[hoveredIdx] : null
+  // 轻量 Y 轴参考刻度：峰值 / 50% / 0（全零时段不渲染，避免无意义的 1/0.5/0）
+  const yTicks = peak > 0 ? [
+    { value: fmtTokens(scalePeak), y: PAD_TOP },
+    { value: fmtTokens(scalePeak / 2), y: PAD_TOP + plotH / 2 },
+    { value: '0', y: baselineY }
+  ] : []
 
   return <div className="us-chart" onMouseLeave={() => setHoveredIdx(null)}>
     <div className="us-chart-head">
-      <span className="us-legend">
-        <i className="us-dot us-dot-total" />总消耗
-        {hasOutputSeries ? <><i className="us-dot us-dot-out" />输出</> : null}
-        <i className="us-dot us-dot-fail" />失败日
-      </span>
+      <div className="us-chart-title">
+        <span className="us-chart-name">消耗趋势</span>
+        <span className="us-legend">
+          <i className="us-dot us-dot-total" />总消耗
+          {hasOutputSeries ? <><i className="us-dot us-dot-out" />输出</> : null}
+          <i className="us-dot us-dot-fail" />失败日
+        </span>
+      </div>
       <span className="us-chart-max">峰值 {fmtTokens(peak)}</span>
     </div>
     <div className="us-chart-plot">
@@ -251,18 +259,28 @@ const TrendChart = memo(function TrendChart({ buckets, peak }: { buckets: TrendB
         {primary.line ? <path className="us-line" d={primary.line} pathLength={1} /> : null}
       </svg>
       <div className="us-chart-overlay" aria-hidden>
-        {points.map((p, i) => (
+        {yTicks.length ? (
+          <div className="us-chart-yaxis">
+            {yTicks.map((tick) => (
+              <span key={`${tick.value}-${tick.y}`} style={{ top: `${(tick.y / CHART_H) * 100}%` }}>{tick.value}</span>
+            ))}
+          </div>
+        ) : null}
+        {points.map((p, i) => (buckets[i].totalTokens > 0 || hoveredIdx === i) ? (
           <span
             key={buckets[i].key}
-            className="us-pline"
+            className={`us-pline${hoveredIdx === i ? ' is-hot' : ''}`}
             style={{ left: `${(p.x / CHART_W) * 100}%`, top: `${(p.y / CHART_H) * 100}%` }}
           />
-        ))}
+        ) : null)}
         {peakIndex >= 0 ? (
           <span
             className="us-peak-pin"
             style={{ left: `${(points[peakIndex].x / CHART_W) * 100}%`, top: `${(points[peakIndex].y / CHART_H) * 100}%` }}
           />
+        ) : null}
+        {hoveredPt ? (
+          <span className="us-crosshair" style={{ left: `${(hoveredPt.x / CHART_W) * 100}%` }} />
         ) : null}
         {buckets.map((b, i) => b.failed ? (
           <span key={`f-${b.key}`} className="us-fail-pin" style={{ left: `${((i + 0.5) / buckets.length) * 100}%` }} />
@@ -342,7 +360,6 @@ export function UsageView() {
     }
   }, [refresh])
 
-  const subscriptionMonitor = useSubscriptionMonitor()
   // 图表桶用快照自己的范围与 until（不是当前选中范围、也不是渲染时刻）：
   // 它必须在早退分支之前求值——React 要求每次渲染的 hooks 数量一致
   const trendSummary = snapshot?.summary ?? null
@@ -357,7 +374,6 @@ export function UsageView() {
         ? <button className="btn" type="button" onClick={() => void refresh()} disabled={loading}><RefreshCw size={14} className={loading ? 'spin' : ''} /> 重试</button>
         : undefined} />
       <div className="psh-body">
-        <SubscriptionDangerBanner state={subscriptionMonitor} />
         <EmptyState
           icon={failed ? CircleAlert : Gauge}
           title={failed ? '统计加载失败' : '统计加载中'}
@@ -399,7 +415,6 @@ export function UsageView() {
       </div>}
     />
     <div className="psh-body">
-      <SubscriptionDangerBanner state={subscriptionMonitor} />
       {error && <div className="data-state-banner data-state-stale" role="status" data-usage-stale>
         <CircleAlert size={14} />
         <span>读取「{RANGE_LABEL[range]}」失败：{error}。以下仍是「{RANGE_LABEL[scope]}」的成功快照（{fmtTime(summary.generatedAt)}）。</span>
@@ -413,30 +428,42 @@ export function UsageView() {
       <section className="us-hero">
         <div className="us-stats">
           <div className="us-stat us-stat-lead">
-            <span className="us-stat-icon"><Coins size={15} /></span>
+            <div className="us-stat-top">
+              <span className="us-stat-icon"><Coins size={14} /></span>
+              <span className="us-stat-label">已记录 Tokens</span>
+            </div>
             <div className="us-stat-figure us-tokens">{total.tasksWithTokens || !total.runs ? fmtTokens(tokens) : '未知'}</div>
-            <span className="us-stat-label">已记录 Tokens</span>
+            {ioTokens > 0 ? (
+              <div className="us-io-bar" aria-hidden>
+                <i className="us-io-in" style={{ width: `${Math.max(2, ((total.inputTokens || 0) / ioTokens) * 100)}%` }} />
+                <i className="us-io-out" style={{ width: `${Math.max(2, ((total.outputTokens || 0) / ioTokens) * 100)}%` }} />
+              </div>
+            ) : null}
             <span className="us-stat-sub">{ioTokens > 0
               ? `输入 ${fmtTokens(total.inputTokens)} · 输出 ${fmtTokens(total.outputTokens)}${tokens > ioTokens ? ' · 含未拆分' : ''}`
               : tokens > 0 ? `总计 ${fmtTokens(tokens)}（仅上报总量）` : '暂无用量报告'}</span>
           </div>
           <div className="us-stat">
-            <span className="us-stat-icon"><Wallet size={15} /></span>
-            <div className="us-stat-figure">{total.tasksWithCost ? <>$<span className="us-figure-unit">{total.costUsd < 0.01 ? total.costUsd.toFixed(4) : total.costUsd.toFixed(2)}</span></> : '未知'}</div>
-            <span className="us-stat-label">CLI 上报估算</span>
-            <span className="us-stat-sub">{total.tasksWithCost ?? 0} / {total.runs} 项有金额 · 实扣以服务商账单为准</span>
-          </div>
-          <div className="us-stat">
-            <span className="us-stat-icon"><Activity size={15} /></span>
+            <div className="us-stat-top">
+              <span className="us-stat-icon"><Activity size={14} /></span>
+              <span className="us-stat-label">运行次数</span>
+            </div>
             <div className="us-stat-figure">{total.runs}</div>
-            <span className="us-stat-label">运行次数</span>
+            {total.runs > 0 ? (
+              <div className="us-run-bar" aria-hidden>
+                {total.completed > 0 ? <i className="is-done" style={{ flexGrow: total.completed }} /> : null}
+                {total.failed > 0 ? <i className="is-failed" style={{ flexGrow: total.failed }} /> : null}
+                {total.cancelled > 0 ? <i className="is-cancelled" style={{ flexGrow: total.cancelled }} /> : null}
+                {pending > 0 ? <i className="is-running" style={{ flexGrow: pending }} /> : null}
+              </div>
+            ) : null}
             <span className="us-stat-sub">{total.runs
               ? <>成功 {total.completed} · 失败 {total.failed}{total.cancelled ? <> · 取消 {total.cancelled}</> : null}{pending ? <> · 进行中 {pending}</> : null}{avgDurationText ? <> · 均次 {avgDurationText}</> : null}</>
               : '该时段没有运行'}</span>
           </div>
           <div className="us-stat us-stat-ring">
             <span className={`us-ring ${total.runs === 0 ? 'is-idle' : hasFailures ? 'is-bad' : 'is-ok'}`}>
-              <svg viewBox="0 0 48 48" width="54" height="54">
+              <svg viewBox="0 0 48 48" width="56" height="56">
                 <circle className="us-ring-bg" cx="24" cy="24" r="20" fill="none" strokeWidth="4.5" />
                 {total.runs > 0 ? (
                   <circle
@@ -466,8 +493,6 @@ export function UsageView() {
           ? <TrendChart buckets={trend} peak={trendPeak} />
           : <div className="us-trend-empty">「{RANGE_LABEL[scope]}」没有消耗记录{scope === 'all' ? '。' : '，切到更大范围看看。'}</div>}
       </section>
-
-      <SubscriptionPanel state={subscriptionMonitor} />
 
       <div className="us-grid">
         <section className="us-panel">
@@ -510,7 +535,7 @@ export function UsageView() {
       <section className="us-panel us-agents">
         <div className="us-panel-head"><h3><Users size={13} className="us-hicon" />队员明细</h3><span className="us-subtle"><Timer size={11} /> 用时为累计执行时长</span></div>
         {summary.byAgent.length ? <div className="us-table-scroll"><table className="us-table">
-          <thead><tr><th className="us-num">#</th><th>队员</th><th className="us-num">运行</th><th className="us-num">成功</th><th className="us-num">失败</th><th>Tokens</th><th className="us-num">成本</th><th className="us-num">用时</th></tr></thead>
+          <thead><tr><th className="us-num">#</th><th>队员</th><th className="us-num">运行</th><th className="us-num">成功</th><th className="us-num">失败</th><th>Tokens</th><th className="us-num">用时</th></tr></thead>
           <tbody>
             {summary.byAgent.map((row, index) => {
               const amount = resolvedTokens(row)
@@ -526,7 +551,6 @@ export function UsageView() {
                     {amount ? <i style={{ width: `${Math.max(4, amount / agentTokenMax * 100)}%` }} /> : null}
                   </div>
                 </td>
-                <td className="us-num">{fmtCost(row.costUsd, !!row.tasksWithCost)}</td>
                 <td className="us-num">{row.durationMs ? fmtDuration(row.durationMs) : '—'}</td>
               </tr>
             })}
@@ -537,6 +561,5 @@ export function UsageView() {
         有用量记录的任务 {total.tasksWithTokens ?? 0} / {total.runs} 项 · 统计范围：{RANGE_LABEL[scope]} · 统计生成于 {fmtTime(summary.generatedAt)}{scopeSwitching ? ` · 正在加载「${RANGE_LABEL[range]}」` : ''}
       </footer>
     </div>
-    <SubscriptionModals state={subscriptionMonitor} />
   </div>
 }

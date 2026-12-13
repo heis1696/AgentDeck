@@ -1,0 +1,409 @@
+// 独立桌面悬浮订阅配额小窗（QuotaWidget）主进程控制器：
+// - 单个无边框紧凑窗：关闭只隐藏（下次秒开），置顶可选（默认 pinned，'floating' 层级不抢焦点）；
+// - 几何持久化 quota-widget.json（atomicWriteJson），恢复时按显示器 workArea 钳制（clampWidgetBounds）；
+// - 全局快捷键 Alt+Shift+Q：占用/失败降级为不注册（shortcutRegistered=false），绝不崩溃；
+// - 窗口/快捷键/定时器/广播全部依赖注入（端口投影），离线 smoke 用假窗全覆盖；
+//   Electron 落地只在 createElectronQuotaWidget（show/focus 延迟到 ready-to-show，避免白屏闪烁）。
+import fs from 'node:fs'
+import path from 'node:path'
+import { BrowserWindow, globalShortcut, screen } from 'electron'
+import type { AppSettings } from '../shared/types'
+import { DEFAULT_QUOTA_WIDGET_SHORTCUT, type QuotaWidgetBounds, type QuotaWidgetState } from '../shared/subscriptions'
+import { atomicWriteJson } from './persistence'
+
+export const WIDGET_DEFAULT_SIZE = { width: 356, height: 500 }
+export const WIDGET_MIN_SIZE = { width: 310, height: 300 }
+export const WIDGET_MAX_SIZE = { width: 520, height: 840 }
+export const WIDGET_MARGIN = 16
+
+/** 视为「落在屏上」的最小可见重叠：与任一显示器 workArea 重叠宽高都 ≥48px 才原位恢复 */
+const MIN_VISIBLE_OVERLAP = 48
+
+const PERSIST_FILE = 'quota-widget.json'
+const SAVE_DEBOUNCE_MS = 300
+const WIDGET_STATE_CHANNEL = 'quota-widget:state'
+
+/** 小窗背景色（dark #0b0b0e / light #fafaf7；'system' 由调用方解析后再传入 applyTheme） */
+export function widgetThemeColor(theme: AppSettings['theme'] | undefined): string {
+  return theme === 'dark' ? '#0b0b0e' : '#fafaf7'
+}
+
+/** 恢复几何钳制：宽高钳到 [MIN, MAX]；原位与任一 workArea 重叠足够大则夹回该屏，否则落主屏右下角（留 16px 边距） */
+export function clampWidgetBounds(
+  saved: Partial<QuotaWidgetBounds> | undefined,
+  displays: ReadonlyArray<{ workArea: QuotaWidgetBounds }>,
+  primaryWorkArea?: QuotaWidgetBounds
+): QuotaWidgetBounds {
+  const width = Math.min(WIDGET_MAX_SIZE.width, Math.max(WIDGET_MIN_SIZE.width, Math.round(saved?.width ?? WIDGET_DEFAULT_SIZE.width)))
+  const height = Math.min(WIDGET_MAX_SIZE.height, Math.max(WIDGET_MIN_SIZE.height, Math.round(saved?.height ?? WIDGET_DEFAULT_SIZE.height)))
+  if (Number.isFinite(saved?.x) && Number.isFinite(saved?.y)) {
+    const x0 = saved!.x!
+    const y0 = saved!.y!
+    for (const display of displays) {
+      const workArea = display.workArea
+      const overlapWidth = Math.min(x0 + width, workArea.x + workArea.width) - Math.max(x0, workArea.x)
+      const overlapHeight = Math.min(y0 + height, workArea.y + workArea.height) - Math.max(y0, workArea.y)
+      if (overlapWidth < MIN_VISIBLE_OVERLAP || overlapHeight < MIN_VISIBLE_OVERLAP) continue
+      return {
+        x: workArea.width >= width ? Math.min(Math.max(x0, workArea.x), workArea.x + workArea.width - width) : workArea.x,
+        y: workArea.height >= height ? Math.min(Math.max(y0, workArea.y), workArea.y + workArea.height - height) : workArea.y,
+        width,
+        height
+      }
+    }
+  }
+  const primary = primaryWorkArea ?? displays[0]?.workArea
+  if (!primary) return { x: 100, y: 100, width, height }
+  return {
+    x: Math.max(primary.x, primary.x + primary.width - width - WIDGET_MARGIN),
+    y: Math.max(primary.y, primary.y + primary.height - height - WIDGET_MARGIN),
+    width,
+    height
+  }
+}
+
+/** 渲染入口 URL（开发态 dev server）：带 ?window=quota-widget，保留已有 query 与 hash */
+export function buildWidgetUrl(baseUrl: string): string {
+  const url = new URL(baseUrl)
+  url.searchParams.set('window', 'quota-widget')
+  return url.toString()
+}
+
+/** 小窗端口（Electron BrowserWindow 的最小子集投影；smoke 注入假窗） */
+export interface QuotaWidgetWindow {
+  show(): void
+  focus(): void
+  hide(): void
+  restore(): void
+  isMinimized(): boolean
+  isDestroyed(): boolean
+  destroy(): void
+  getBounds(): QuotaWidgetBounds
+  setAlwaysOnTop(on: boolean, level?: string): void
+  setBackgroundColor?(color: string): void
+  on(event: string, handler: (event?: { preventDefault?: () => void }) => void): void
+}
+
+/** 首次 open 建窗参数：几何/置顶/背景色全部由 controller 决定（主题经 applyTheme 流入） */
+export interface QuotaWidgetWindowInit {
+  bounds: QuotaWidgetBounds
+  alwaysOnTop: boolean
+  backgroundColor: string
+}
+
+export interface QuotaWidgetTimers {
+  start(fn: () => void, ms: number): unknown
+  clear(handle: unknown): void
+}
+
+export interface QuotaWidgetDeps {
+  /** 持久化目录（quota-widget.json 落此处，惯例 app.getPath('userData')） */
+  storageDir: string
+  /** 全局快捷键（缺省 Alt+Shift+Q；空串禁用注册） */
+  shortcut?: string
+  /** 首次 open 时创建并装载窗口（工厂里延迟到 ready-to-show 再 show） */
+  createWindow: (init: QuotaWidgetWindowInit) => QuotaWidgetWindow
+  /** 持久化 bounds 恢复（缺省无显示器信息 → 兜底 100/100） */
+  resolveBounds?: (saved: Partial<QuotaWidgetBounds> | undefined) => QuotaWidgetBounds
+  registerShortcut?: (accelerator: string, handler: () => void) => boolean
+  unregisterShortcut?: (accelerator: string) => void
+  /** 状态广播（'quota-widget:state'；工厂向所有未销毁窗口发送） */
+  broadcast?: (state: QuotaWidgetState) => void
+  /** 「查看完整用量」：跳主窗口用量页（index.ts 注入导航逻辑） */
+  onOpenUsage?: () => void
+  /** move/resize 防抖定时器（缺省 setTimeout；smoke 注入手动走钟） */
+  timers?: QuotaWidgetTimers
+}
+
+interface QuotaWidgetPersisted { pinned?: boolean; bounds?: Partial<QuotaWidgetBounds> }
+
+function loadPersisted(file: string): QuotaWidgetPersisted {
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(file, 'utf8'))
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
+    return parsed as QuotaWidgetPersisted
+  } catch {
+    return {}
+  }
+}
+
+function defaultResolveBounds(saved: Partial<QuotaWidgetBounds> | undefined): QuotaWidgetBounds {
+  return clampWidgetBounds(saved, [], undefined)
+}
+
+export class QuotaWidgetController {
+  private window: QuotaWidgetWindow | null = null
+  /** 「打开」状态：close = 只隐藏窗口（窗口本体保留以便秒开），dispose 才销毁 */
+  private visible = false
+  private pinned: boolean
+  private savedBounds: Partial<QuotaWidgetBounds> | undefined
+  private theme: AppSettings['theme'] | undefined
+  private readonly shortcut: string
+  private shortcutRegistered = false
+  private disposing = false
+  private saveHandle: unknown = null
+  private readonly timers: QuotaWidgetTimers
+  private readonly persistFile: string
+
+  constructor(private readonly deps: QuotaWidgetDeps) {
+    this.shortcut = deps.shortcut ?? DEFAULT_QUOTA_WIDGET_SHORTCUT
+    this.timers = deps.timers ?? {
+      start: (fn, ms) => setTimeout(fn, ms),
+      clear: (handle) => clearTimeout(handle as NodeJS.Timeout)
+    }
+    this.persistFile = path.join(deps.storageDir, PERSIST_FILE)
+    const persisted = loadPersisted(this.persistFile)
+    this.pinned = persisted.pinned !== false
+    this.savedBounds = persisted.bounds
+    // 全局快捷键：占用/失败降级为不注册，绝不崩溃
+    if (deps.registerShortcut && this.shortcut) {
+      try {
+        this.shortcutRegistered = deps.registerShortcut(this.shortcut, () => { this.toggle() }) === true
+      } catch {
+        this.shortcutRegistered = false
+      }
+    }
+  }
+
+  getState(): QuotaWidgetState {
+    return { open: this.visible, pinned: this.pinned, shortcut: this.shortcut, shortcutRegistered: this.shortcutRegistered }
+  }
+
+  /** 快捷键按下 / 托盘菜单 / 渲染层请求共用同一开关 */
+  toggle(): QuotaWidgetState {
+    if (this.disposing) return this.getState()
+    return this.visible ? this.close() : this.open()
+  }
+
+  open(): QuotaWidgetState {
+    if (this.disposing) return this.getState()
+    if (!this.window || this.window.isDestroyed()) {
+      this.window = this.deps.createWindow({
+        bounds: (this.deps.resolveBounds ?? defaultResolveBounds)(this.savedBounds),
+        alwaysOnTop: this.pinned,
+        backgroundColor: widgetThemeColor(this.theme)
+      })
+      this.wireWindow(this.window)
+      // show/focus 经端口发出：Electron 工厂在 ready-to-show 前空操作（就绪时按 isOpen 收敛，避免白屏闪烁），假窗直通
+    } else {
+      if (this.window.isMinimized()) this.window.restore()
+    }
+    this.window.show()
+    this.window.focus()
+    this.syncAlwaysOnTop()
+    this.visible = true
+    this.broadcast()
+    return this.getState()
+  }
+
+  close(): QuotaWidgetState {
+    if (this.disposing) return this.getState()
+    if (this.window && !this.window.isDestroyed()) {
+      this.window.hide() // hide 事件同步落盘当前 bounds（见 wireWindow）
+    }
+    if (this.visible) {
+      this.visible = false
+      this.broadcast()
+    }
+    return this.getState()
+  }
+
+  setPinned(pinned: boolean): QuotaWidgetState {
+    if (this.disposing) return this.getState()
+    this.pinned = pinned
+    this.persist()
+    this.syncAlwaysOnTop()
+    this.broadcast()
+    return this.getState()
+  }
+
+  applyTheme(theme: AppSettings['theme'] | undefined): void {
+    this.theme = theme
+    if (!this.window || this.window.isDestroyed()) return
+    try { this.window.setBackgroundColor?.(widgetThemeColor(theme)) } catch { /* ignore */ }
+  }
+
+  openUsageView(): void {
+    this.deps.onOpenUsage?.()
+  }
+
+  /** 供工厂 ready-to-show 判定：加载完成那一刻用户是否仍要开窗（open→close 竞态丢弃挂起的 show） */
+  isOpen(): boolean {
+    return this.visible
+  }
+
+  /** 幂等清理：防抖定时器、全局快捷键、窗口（dispose 后 close 拦截直通，窗口直接销毁） */
+  dispose(): void {
+    if (this.disposing) return
+    this.disposing = true
+    if (this.saveHandle !== null) {
+      this.timers.clear(this.saveHandle)
+      this.saveHandle = null
+    }
+    if (this.deps.unregisterShortcut && this.shortcut) {
+      try { this.deps.unregisterShortcut(this.shortcut) } catch { /* ignore */ }
+    }
+    this.shortcutRegistered = false
+    if (this.window && !this.window.isDestroyed()) this.window.destroy()
+    this.window = null
+    this.visible = false
+  }
+
+  private syncAlwaysOnTop(): void {
+    if (!this.window || this.window.isDestroyed()) return
+    try { this.window.setAlwaysOnTop(this.pinned, 'floating') } catch { /* ignore */ }
+  }
+
+  private broadcast(): void {
+    try { this.deps.broadcast?.(this.getState()) } catch { /* 广播失败不阻断 */ }
+  }
+
+  private wireWindow(window: QuotaWidgetWindow): void {
+    // 关闭只藏不销毁：拦截关闭事件（转发 preventDefault，否则 Windows Alt+F4 仍会销毁窗口）
+    // + bounds 落盘 + 状态广播，托盘/快捷键下次秒开；dispose 后放行让窗口正常关闭
+    window.on('close', (event) => {
+      if (this.disposing) return
+      event?.preventDefault?.()
+      window.hide()
+      if (this.visible) {
+        this.visible = false
+        this.broadcast()
+      }
+    })
+    // hide/close 事件的统一保存点（hide 在 hide() 调用内同步发出）
+    window.on('hide', () => {
+      if (this.disposing || window.isDestroyed()) return
+      this.saveBoundsNow(window)
+    })
+    // move/resize 防抖 300ms 落盘；hide 时立即保存（防抖来不及）
+    const scheduleSave = () => {
+      if (this.disposing || window.isDestroyed()) return
+      try { this.savedBounds = window.getBounds() } catch { return }
+      if (this.saveHandle !== null) this.timers.clear(this.saveHandle)
+      this.saveHandle = this.timers.start(() => {
+        this.saveHandle = null
+        this.persist()
+      }, SAVE_DEBOUNCE_MS)
+    }
+    window.on('move', scheduleSave)
+    window.on('resize', scheduleSave)
+  }
+
+  private saveBoundsNow(window: QuotaWidgetWindow): void {
+    if (this.saveHandle !== null) {
+      this.timers.clear(this.saveHandle)
+      this.saveHandle = null
+    }
+    try { this.savedBounds = window.getBounds() } catch { return }
+    this.persist()
+  }
+
+  private persist(): void {
+    try {
+      atomicWriteJson(this.persistFile, { pinned: this.pinned, bounds: this.savedBounds ?? null })
+    } catch { /* 持久化失败不阻断（下次 hide/move 再试） */ }
+  }
+}
+
+export interface ElectronQuotaWidgetOptions {
+  storageDir: string
+  iconPath?: string
+  preloadPath?: string
+  shortcut?: string
+  /** 渲染入口动态解析（与主窗口共用热更解析 resolveRendererHtml；每次建窗时重新求值，完美兼容热更） */
+  resolveTarget: () => { url?: string; htmlPath: string }
+  /** 小窗「查看完整用量」：跳主窗口 usage 页 */
+  onOpenUsage?: () => void
+}
+
+/** Electron 落地工厂：窗口 show/focus 延迟到 ready-to-show（期间 open→close 竞态丢弃挂起 show，避免白屏闪烁） */
+export function createElectronQuotaWidget(opts: ElectronQuotaWidgetOptions): QuotaWidgetController {
+  const workAreas = (): Array<{ workArea: QuotaWidgetBounds }> => {
+    try {
+      const primary = screen.getPrimaryDisplay()
+      const others = screen.getAllDisplays().filter((display) => display.id !== primary.id)
+      return [primary, ...others]
+    } catch {
+      return []
+    }
+  }
+  const broadcastState = (state: QuotaWidgetState): void => {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (win.isDestroyed()) continue
+      try { win.webContents.send(WIDGET_STATE_CHANNEL, state) } catch { /* 单窗失败不阻断 */ }
+    }
+  }
+  const controller = new QuotaWidgetController({
+    storageDir: opts.storageDir,
+    ...(opts.shortcut !== undefined ? { shortcut: opts.shortcut } : {}),
+    resolveBounds: (saved) => {
+      const areas = workAreas()
+      return clampWidgetBounds(saved, areas, areas[0]?.workArea)
+    },
+    registerShortcut: (accelerator, handler) => globalShortcut.register(accelerator, handler),
+    unregisterShortcut: (accelerator) => { globalShortcut.unregister(accelerator) },
+    broadcast: broadcastState,
+    ...(opts.onOpenUsage ? { onOpenUsage: opts.onOpenUsage } : {}),
+    createWindow: (init) => {
+      const win = new BrowserWindow({
+        x: init.bounds.x,
+        y: init.bounds.y,
+        width: init.bounds.width,
+        height: init.bounds.height,
+        frame: false,
+        resizable: true,
+        minimizable: false,
+        maximizable: false,
+        fullscreenable: false,
+        skipTaskbar: true,
+        show: false,
+        alwaysOnTop: init.alwaysOnTop,
+        minWidth: WIDGET_MIN_SIZE.width,
+        minHeight: WIDGET_MIN_SIZE.height,
+        maxWidth: WIDGET_MAX_SIZE.width,
+        maxHeight: WIDGET_MAX_SIZE.height,
+        backgroundColor: init.backgroundColor,
+        ...(opts.iconPath ? { icon: opts.iconPath } : {}),
+        webPreferences: {
+          preload: opts.preloadPath ?? path.join(__dirname, '../preload/index.js'),
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: false
+        }
+      })
+      // 渲染入口：开发态 dev URL + ?window=quota-widget；生产 loadFile + query（渲染层按 query 分流小窗皮肤）
+      const target = opts.resolveTarget()
+      if (target.url) {
+        void win.loadURL(buildWidgetUrl(target.url)).catch(() => { /* 加载失败保留空窗，下次 open 重试 */ })
+      } else {
+        void win.loadFile(target.htmlPath, { query: { window: 'quota-widget' } }).catch(() => {})
+      }
+      // ready-to-show 状态收敛：就绪前 show/focus/置顶一律空操作（不排队——open→close→open
+      // 绝不重放过期 hide），hide/背景色就绪前即安全可执行；就绪那一刻按实时 controller
+      // 状态（pinned + isOpen）一次性收敛出正确的可见性
+      let ready = false
+      win.once('ready-to-show', () => {
+        ready = true
+        try { win.setAlwaysOnTop(controller.getState().pinned, 'floating') } catch { /* ignore */ }
+        if (controller.isOpen()) {
+          try { win.show() } catch { /* ignore */ }
+          try { win.focus() } catch { /* ignore */ }
+        }
+      })
+      return {
+        show: () => { if (ready) { try { win.show() } catch { /* ignore */ } } },
+        focus: () => { if (ready) { try { win.focus() } catch { /* ignore */ } } },
+        hide: () => { try { win.hide() } catch { /* ignore */ } },
+        restore: () => { try { win.restore() } catch { /* ignore */ } },
+        isMinimized: () => { try { return win.isMinimized() } catch { return false } },
+        isDestroyed: () => { try { return win.isDestroyed() } catch { return true } },
+        destroy: () => { try { win.destroy() } catch { /* ignore */ } },
+        getBounds: () => win.getBounds(),
+        setAlwaysOnTop: (on, level) => { if (ready) { try { win.setAlwaysOnTop(on, (level ?? 'floating') as Parameters<typeof win.setAlwaysOnTop>[1]) } catch { /* ignore */ } } },
+        setBackgroundColor: (color) => { try { win.setBackgroundColor(color) } catch { /* ignore */ } },
+        on: (event, handler) => win.on(event as 'close', (ev?: Electron.Event) => handler(ev))
+      }
+    }
+  })
+  return controller
+}

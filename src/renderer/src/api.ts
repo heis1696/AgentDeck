@@ -2,6 +2,7 @@
 import { useEffect, useState, useCallback, useRef, useMemo } from 'react'
 import type { AgentDeckApi, AgentInfo, AgentModelCatalog, FileDiffResult, InnerCouncilRecord, PresetInfo, PermissionRequest } from '../../shared/contracts'
 import type { Task, TaskEvent, AppSettings, Issue, Run, Comment, Automation, RuntimeSnapshot, AnalyticsSummary, IssuePriority, IssueStatus, RunTrigger } from '../../shared/types'
+import { DEFAULT_QUOTA_WIDGET_SHORTCUT, type QuotaWidgetState } from '../../shared/subscriptions'
 import { createDeltaList } from './data-store'
 import type { DeltaList } from './data-store'
 import { useDeltaCatalog, type DeltaCatalogSources } from './hooks/useDeltaCatalog'
@@ -261,6 +262,47 @@ export type {
 
 export function subscribeAgentsUpdated(cb: (agents: AgentInfo[]) => void): () => void {
   const fn = bridge?.agents?.onUpdated
+  return typeof fn === 'function' ? fn(cb) : () => {}
+}
+
+/** 订阅配额悬浮小窗（quota-widget:*）：全部兼容旧版 preload——热更期间旧桥没有这些字段时安全降级 */
+export type { QuotaWidgetBounds, QuotaWidgetState } from '../../shared/subscriptions'
+const QUOTA_WIDGET_CLOSED: QuotaWidgetState = { open: false, pinned: true, shortcut: DEFAULT_QUOTA_WIDGET_SHORTCUT, shortcutRegistered: false }
+
+export function quotaWidgetSupported(): boolean {
+  return typeof bridge?.quotaWidget?.getState === 'function'
+}
+export function quotaWidgetGetState(): Promise<QuotaWidgetState> {
+  const fn = bridge?.quotaWidget?.getState
+  return typeof fn === 'function' ? fn() : Promise.resolve(QUOTA_WIDGET_CLOSED)
+}
+export function quotaWidgetOpen(): Promise<QuotaWidgetState> {
+  const fn = bridge?.quotaWidget?.open
+  return typeof fn === 'function' ? fn() : Promise.resolve(QUOTA_WIDGET_CLOSED)
+}
+export function quotaWidgetClose(): Promise<QuotaWidgetState> {
+  const fn = bridge?.quotaWidget?.close
+  return typeof fn === 'function' ? fn() : Promise.resolve(QUOTA_WIDGET_CLOSED)
+}
+export function quotaWidgetToggle(): Promise<QuotaWidgetState> {
+  const fn = bridge?.quotaWidget?.toggle
+  return typeof fn === 'function' ? fn() : Promise.resolve(QUOTA_WIDGET_CLOSED)
+}
+export function quotaWidgetSetPinned(pinned: boolean): Promise<QuotaWidgetState> {
+  const fn = bridge?.quotaWidget?.setPinned
+  return typeof fn === 'function' ? fn(pinned) : Promise.resolve({ ...QUOTA_WIDGET_CLOSED, pinned })
+}
+export function quotaWidgetOpenUsageView(): Promise<void> {
+  const fn = bridge?.quotaWidget?.openUsageView
+  return typeof fn === 'function' ? fn() : Promise.resolve()
+}
+export function subscribeQuotaWidgetState(cb: (state: QuotaWidgetState) => void): () => void {
+  const fn = bridge?.quotaWidget?.onState
+  return typeof fn === 'function' ? fn(cb) : () => {}
+}
+/** 主进程导航广播（'app:navigate'，如小窗「查看完整用量」跳主窗口用量页）；旧 preload 无此通道时空订阅 */
+export function subscribeAppNavigate(cb: (view: string) => void): () => void {
+  const fn = bridge?.onNavigate
   return typeof fn === 'function' ? fn(cb) : () => {}
 }
 export function fetchAgentReviews(opts?: { workerId?: string; workspaceDir?: string }): Promise<{ ok: boolean; summaries: Record<string, import('../../shared/contracts').WorkerReviewSummary>; records?: import('../../shared/contracts').WorkerReviewRecord[]; error?: string }> {

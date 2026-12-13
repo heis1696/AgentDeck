@@ -73,6 +73,20 @@ export interface PresetProbeResult {
 }
 
 export const DEFAULT_QUOTA_THRESHOLD = 80
+
+/** 订阅配额悬浮小窗：全局快捷键默认值（占用时降级为不注册，不崩溃） */
+export const DEFAULT_QUOTA_WIDGET_SHORTCUT = 'Alt+Shift+Q'
+
+/** 小窗几何（屏幕坐标 + 尺寸；持久化与显示器 workArea 钳制共用同一形状） */
+export interface QuotaWidgetBounds { x: number; y: number; width: number; height: number }
+
+/** 小窗状态（渲染层展示与托盘/快捷键联动共用的最小视图） */
+export interface QuotaWidgetState {
+  open: boolean
+  pinned: boolean
+  shortcut: string
+  shortcutRegistered: boolean
+}
 export function isValidQuotaThreshold(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 50 && value <= 100
 }

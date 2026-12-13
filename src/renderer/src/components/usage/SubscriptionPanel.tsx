@@ -1,60 +1,27 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { ArrowLeftRight, CheckCircle2, FolderSearch, KeyRound, Link2, LoaderCircle, Plus, RefreshCw, ShieldCheck, Trash2, Upload, UserCog, UserPlus, Wifi, X, AlertTriangle, Edit3 } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
+import { AlertTriangle, ArrowLeftRight, CheckCircle2, ChevronDown, ChevronsDownUp, ChevronsUpDown, Edit3, FolderSearch, KeyRound, Link2, LoaderCircle, Plus, RefreshCw, ShieldCheck, Trash2, Upload, UserPlus, Wifi, X } from 'lucide-react'
 import { bridge, fmtTime, type ApiPresetInfo } from '../../api'
 import { useInteractionLayer } from '../../hooks/useInteractionLayer'
 import { ui } from '../../ui/interaction-center'
-import { DEFAULT_QUOTA_THRESHOLD, dangerousQuotaWindows, isValidQuotaThreshold, quotaWindowIsDangerous } from '../../../../shared/subscriptions'
-import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, PresetProbeResult, SubscriptionAccountView, SubscriptionProvider, SubscriptionSource } from '../../../../shared/subscriptions'
-
-const PROVIDER_META: Record<SubscriptionProvider, { label: string; hue: string }> = {
-  claude: { label: 'Claude', hue: 'var(--backend-hue-3)' },
-  codex: { label: 'Codex', hue: 'var(--backend-hue-2)' },
-  antigravity: { label: 'Antigravity', hue: 'var(--backend-hue-1)' },
-  kimi: { label: 'Kimi', hue: 'var(--backend-hue-4)' },
-  glm: { label: 'GLM · 智谱 BigModel', hue: 'var(--backend-hue-5)' },
-  deepseek: { label: 'DeepSeek', hue: 'var(--backend-hue-6)' }
-}
-
-/** 只认 API Key、没有 OAuth 的服务商（手动添加时用 Key 语义的文案） */
-const API_KEY_PROVIDERS = new Set<SubscriptionProvider>(['glm', 'deepseek'])
-
-const SOURCE_LABELS: Record<SubscriptionSource, string> = {
-  oauth: 'OAuth',
-  'local-cli': '本机 CLI',
-  cliproxy: 'CLIProxyAPI',
-  manual: '导入/Token'
-}
-
-function maskSecret(secret: string): string {
-  const s = secret.trim()
-  if (!s) return '—'
-  if (s.length <= 10) return '••••'
-  return `${s.slice(0, 6)}•••${s.slice(-4)}`
-}
-
-/** 去掉与左侧厂商徽标重复的前缀（如 "Claude (xxx)" -> "xxx"） */
-function formatAccountHeading(acc: SubscriptionAccountView, providerLabel: string): string {
-  const raw = acc.label.trim()
-  const escaped = providerLabel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const parenMatch = new RegExp(`^${escaped}\\s*\\((.+)\\)$`, 'i').exec(raw)
-  if (parenMatch) return parenMatch[1].trim()
-  const sepMatch = new RegExp(`^${escaped}\\s*[·:\\-/]\\s*(.+)$`, 'i').exec(raw)
-  if (sepMatch) return sepMatch[1].trim()
-  if (raw.toLowerCase() === providerLabel.toLowerCase()) return acc.email?.trim() ?? ''
-  return raw
-}
-
-/** agy CLI 当前账号一行文案：检测中 / 未安装 / 未登录 / 当前邮箱 */
-function formatAgyStatusLine(status: AgyAccountStatus | null): string {
-  if (!status) return '检测中…'
-  if (!status.installed) return '未检测到 agy CLI'
-  return status.email ?? '未登录'
-}
-
-/** agy 切换会话是否仍在进行中（关闭弹窗前要据此 cancel，避免残留 logout / login 进程） */
-function agySessionActive(session: AgySwitchSessionView | null): boolean {
-  return !!session && (session.state === 'preparing' || session.state === 'awaiting_code' || session.state === 'exchanging')
-}
+import { DEFAULT_QUOTA_THRESHOLD, dangerousQuotaWindows, isValidQuotaThreshold } from '../../../../shared/subscriptions'
+import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, PresetProbeResult, SubscriptionAccountView, SubscriptionProvider } from '../../../../shared/subscriptions'
+import {
+  API_KEY_PROVIDERS,
+  PROVIDER_META,
+  SOURCE_LABELS,
+  agySessionActive,
+  formatAccountHeading,
+  formatAgyStatusLine,
+  formatQuotaPercentText,
+  groupAccountsByProvider,
+  loadCollapsedProviders,
+  maskSecret,
+  quotaBarTone,
+  quotaWindowUsed,
+  saveCollapsedProviders,
+  summarizeProviderGroup
+} from './subscriptionMeta'
 
 export interface SubscriptionMonitorState {
   available: boolean
@@ -455,8 +422,14 @@ export function useSubscriptionMonitor(): SubscriptionMonitorState {
 
   const requestAgySwitch = useCallback((targetEmail?: string) => {
     const current = agyStatus?.email ?? '（未登录）'
-    if (!window.confirm(`将退出当前账号 ${current}，并用系统浏览器打开 Google 授权页。请在授权后把页面显示的授权码粘贴回来。若 agy 任务正在运行请先等待其结束。`)) return
-    void startAgySwitch(targetEmail)
+    void ui.confirm({
+      title: '切换 agy CLI 账号？',
+      body: `将退出当前账号 ${current}，并用系统浏览器打开 Google 授权页。请在授权后把页面显示的授权码粘贴回来。若 agy 任务正在运行请先等待其结束。`,
+      confirmText: '继续切换',
+      cancelText: '取消'
+    }).then((ok) => {
+      if (ok) void startAgySwitch(targetEmail)
+    })
   }, [agyStatus?.email, startAgySwitch])
 
   const removeAccount = async (account: SubscriptionAccountView) => {
@@ -561,89 +534,202 @@ export function SubscriptionDangerBanner({ state }: { state: SubscriptionMonitor
   if (!state.available) return null
   const items = state.accounts.flatMap((account) => dangerousQuotaWindows(account.quota, state.threshold).map((window) => ({ account, window })))
   if (!items.length) return null
-  return <div className="data-state-banner data-state-stale" role="status" data-subscription-danger>
-    <div>{items.map(({ account, window }) => <div key={`${account.id}:${window.id}`}>
-      危险：{account.label} · {PROVIDER_META[account.provider].label} · {window.label} · 已用 {window.usedPercent ?? (100 - (window.remainingPercent ?? 100))}% · {window.resetLabel ?? (window.resetAt ? new Date(window.resetAt).toLocaleString() : '重置时间未知')}
-    </div>)}</div>
+  return <div className="us-danger-banner" role="status" data-subscription-danger>
+    <div className="us-danger-head">
+      <AlertTriangle size={13} />
+      <strong>配额告警 · {items.length} 项达危险线</strong>
+    </div>
+    <div className="us-danger-rows">
+      {items.map(({ account, window }) => {
+        const meta = PROVIDER_META[account.provider]
+        const used = quotaWindowUsed(window)
+        return <div className="us-danger-row" key={`${account.id}:${window.id}`}>
+          <span className="us-danger-provider" style={{ '--hue': meta.hue } as React.CSSProperties}><i />{meta.shortLabel}</span>
+          <span className="us-danger-text">
+            危险：{account.label} · {window.label} · 已用 {used ?? (100 - (window.remainingPercent ?? 100))}% · {window.resetLabel ?? (window.resetAt ? new Date(window.resetAt).toLocaleString() : '重置时间未知')}
+          </span>
+        </div>
+      })}
+    </div>
   </div>
 }
 
-export function SubscriptionPanel({ state }: { state: SubscriptionMonitorState }) {
-  if (!state.available) return null
+export function SubscriptionPanel({ state, extraActions, standalone = false }: { state: SubscriptionMonitorState; extraActions?: ReactNode; standalone?: boolean }) {
+  const [collapsedProviders, setCollapsedProviders] = useState<Set<SubscriptionProvider>>(() => loadCollapsedProviders())
   const { tab, setTab, accounts, presets, probes } = state
+  const groups = useMemo(() => groupAccountsByProvider(accounts), [accounts])
+
+  if (!state.available) return null
+
+  const toggleProvider = (provider: SubscriptionProvider) => {
+    setCollapsedProviders((prev) => {
+      const next = new Set(prev)
+      if (next.has(provider)) next.delete(provider)
+      else next.add(provider)
+      saveCollapsedProviders(next)
+      return next
+    })
+  }
+
+  const allCollapsed = groups.length > 0 && groups.every((group) => collapsedProviders.has(group.provider))
+  const toggleAllProviders = () => {
+    setCollapsedProviders((prev) => {
+      const next = new Set(prev)
+      if (allCollapsed) {
+        for (const group of groups) next.delete(group.provider)
+      } else {
+        for (const group of groups) next.add(group.provider)
+      }
+      saveCollapsedProviders(next)
+      return next
+    })
+  }
+
+  // agy 状态点：检测中琥珀 / 已登录翠绿 / 未安装未登录中性灰
+  const agyDotTone = !state.agyStatus
+    ? 'is-pending'
+    : state.agyStatus.installed && state.agyStatus.email ? 'is-on' : 'is-off'
+  const agyOnline = !!state.agyStatus?.installed && !!state.agyStatus.email
+
+  const renderAgyCliControl = () => (
+    <div className="us-agy-info" data-agy-account>
+      <span className={`us-agy-dot ${agyDotTone}`} aria-hidden />
+      <span className="us-agy-label">agy CLI</span>
+      <span className={`us-agy-email${agyOnline ? '' : ' is-off'}`} title={formatAgyStatusLine(state.agyStatus)}>
+        {formatAgyStatusLine(state.agyStatus)}
+      </span>
+      <button
+        type="button"
+        className="icon-btn"
+        title="刷新当前账号"
+        aria-label="刷新 agy 当前账号"
+        disabled={state.agyRefreshing || state.agySwitching}
+        onClick={() => void state.refreshAgyStatus()}
+      >
+        <RefreshCw size={12} className={state.agyRefreshing ? 'spin' : ''} />
+      </button>
+      <button
+        type="button"
+        className="btn btn-sm us-agy-switch"
+        disabled={state.agySwitching}
+        onClick={() => state.requestAgySwitch()}
+      >
+        <UserPlus size={12} /> 登录其他账号
+      </button>
+    </div>
+  )
+
+  /** 可扩展的服务商 CLI 控制槽：当前承载 agy CLI，后续 Claude / Codex CLI 切号直接按 provider 接入 */
+  const renderProviderCliSlot = (provider: SubscriptionProvider): ReactNode => {
+    if (provider === 'antigravity' && state.agyAvailable) return renderAgyCliControl()
+    return null
+  }
+
+  const hasAntigravityGroup = groups.some((group) => group.provider === 'antigravity')
+
+  const quotaActionButtons = (
+    <>
+      {extraActions}
+      <button type="button" className="btn btn-sm" onClick={() => void state.scanLocal()} disabled={state.busyScan || state.busyRefresh}>
+        <FolderSearch size={13} className={state.busyScan ? 'spin' : ''} /> 扫描本机
+      </button>
+      <button type="button" className="btn btn-sm" onClick={() => void state.refreshQuota()} disabled={state.busyRefresh || accounts.length === 0}>
+        <RefreshCw size={13} className={state.busyRefresh ? 'spin' : ''} /> 刷新配额
+      </button>
+      <button type="button" className="btn btn-sm primary" onClick={() => state.openAuthModal('oauth')}>
+        <Plus size={13} /> OAuth 登录 / 导入
+      </button>
+    </>
+  )
+
+  const presetActionButtons = (
+    <>
+      {extraActions}
+      <button type="button" className="btn btn-sm" onClick={() => void state.probeAllPresets()} disabled={state.busyRefresh || presets.length === 0}>
+        <Wifi size={13} className={state.busyRefresh ? 'spin' : ''} /> 全部探测
+      </button>
+      <button type="button" className="btn btn-sm primary" onClick={() => void state.openNewPreset()}>
+        <Plus size={13} /> 新建预设
+      </button>
+    </>
+  )
 
   return (
-    <section className="us-panel us-sub" data-subscription-panel>
-      <div className="us-sub-head">
-        <div className="us-sub-title">
-          <h3><ShieldCheck size={14} className="us-hicon" />订阅与 API 配额</h3>
-          <div className="us-sub-tabs" role="tablist">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === 'quotas'}
-              className={tab === 'quotas' ? 'active' : ''}
-              onClick={() => setTab('quotas')}
-            >
-              订阅账号 ({accounts.length})
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === 'presets'}
-              className={tab === 'presets' ? 'active' : ''}
-              onClick={() => setTab('presets')}
-            >
-              API 预设 ({presets.length})
-            </button>
+    <section className={standalone ? 'us-sub is-standalone' : 'us-panel us-sub'} data-subscription-panel>
+      {!standalone ? (
+        <div className="us-sub-head">
+          <div className="us-sub-title">
+            <span className="us-sub-badge" aria-hidden><ShieldCheck size={14} /></span>
+            <h3>订阅与 API 配额</h3>
+            <div className="us-sub-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === 'quotas'}
+                className={tab === 'quotas' ? 'active' : ''}
+                onClick={() => setTab('quotas')}
+              >
+                订阅账号 ({accounts.length})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === 'presets'}
+                className={tab === 'presets' ? 'active' : ''}
+                onClick={() => setTab('presets')}
+              >
+                API 预设 ({presets.length})
+              </button>
+            </div>
           </div>
-        </div>
-        <div className="us-sub-actions">
-          {tab === 'quotas' ? (
-            <>
-              <button type="button" className="btn btn-sm" onClick={() => void state.scanLocal()} disabled={state.busyScan || state.busyRefresh}>
-                <FolderSearch size={13} className={state.busyScan ? 'spin' : ''} /> 扫描本机
-              </button>
-              <button type="button" className="btn btn-sm" onClick={() => void state.refreshQuota()} disabled={state.busyRefresh || accounts.length === 0}>
-                <RefreshCw size={13} className={state.busyRefresh ? 'spin' : ''} /> 刷新配额
-              </button>
-              <button type="button" className="btn btn-sm primary" onClick={() => state.openAuthModal('oauth')}>
-                <Plus size={13} /> OAuth 登录 / 导入
-              </button>
-            </>
-          ) : (
-            <>
-              <button type="button" className="btn btn-sm" onClick={() => void state.probeAllPresets()} disabled={state.busyRefresh || presets.length === 0}>
-                <Wifi size={13} className={state.busyRefresh ? 'spin' : ''} /> 全部探测
-              </button>
-              <button type="button" className="btn btn-sm primary" onClick={() => void state.openNewPreset()}>
-                <Plus size={13} /> 新建预设
-              </button>
-            </>
-          )}
-        </div>
-      </div>
-
-      {state.agyAvailable && tab === 'quotas' ? (
-        <div className="us-agy" data-agy-account>
-          <div className="us-agy-info">
-            <span className="us-agy-label"><UserCog size={13} className="us-hicon" />agy CLI 当前账号</span>
-            <span className={`us-agy-email${state.agyStatus?.installed && state.agyStatus.email ? '' : ' is-off'}`}>{formatAgyStatusLine(state.agyStatus)}</span>
-          </div>
-          <div className="us-agy-ops">
-            <button type="button" className="icon-btn" title="刷新当前账号" aria-label="刷新 agy 当前账号" disabled={state.agyRefreshing || state.agySwitching} onClick={() => void state.refreshAgyStatus()}>
-              <RefreshCw size={13} className={state.agyRefreshing ? 'spin' : ''} />
-            </button>
-            <button type="button" className="btn btn-sm" disabled={state.agySwitching} onClick={() => state.requestAgySwitch()}>
-              <UserPlus size={13} /> 登录其他账号
-            </button>
+          <div className="us-sub-actions">
+            {tab === 'quotas' ? quotaActionButtons : presetActionButtons}
           </div>
         </div>
       ) : null}
 
-      {tab === 'quotas' && <label>用量危险线 <select aria-label="用量危险线" value={state.threshold} onChange={(event) => state.setThreshold(Number(event.currentTarget.value))}>
-        {Array.from({ length: 51 }, (_, index) => index + 50).map((value) => <option key={value} value={value}>{value}%</option>)}
-      </select></label>}
+      {tab === 'quotas' ? (
+        <div className="us-sub-toolbar">
+          <div className="us-sub-toolbar-left">
+            <div className="us-sub-threshold">
+              <AlertTriangle size={12} className="us-sub-threshold-icon" />
+              <span className="us-sub-threshold-label">用量危险线</span>
+              <select
+                className="us-sub-threshold-select"
+                aria-label="用量危险线"
+                value={state.threshold}
+                onChange={(event) => state.setThreshold(Number(event.currentTarget.value))}
+              >
+                {Array.from({ length: 51 }, (_, index) => index + 50).map((value) => <option key={value} value={value}>{value}%</option>)}
+              </select>
+            </div>
+            {groups.length >= 2 ? (
+              <button
+                type="button"
+                className="btn btn-sm us-pg-toggle-all"
+                data-toggle-all-providers
+                onClick={toggleAllProviders}
+              >
+                {allCollapsed ? <ChevronsUpDown size={13} /> : <ChevronsDownUp size={13} />}
+                {allCollapsed ? '全部展开' : '全部收起'}
+              </button>
+            ) : null}
+          </div>
+          {standalone ? (
+            <div className="us-sub-actions">{quotaActionButtons}</div>
+          ) : null}
+        </div>
+      ) : standalone ? (
+        <div className="us-sub-toolbar">
+          <span className="us-sub-toolbar-hint">共 {presets.length} 个 API 预设 · 与「Agent 管理」共用同一份配置</span>
+          <div className="us-sub-actions">{presetActionButtons}</div>
+        </div>
+      ) : null}
+
+      {tab === 'quotas' && state.agyAvailable && !hasAntigravityGroup ? (
+        <div className="us-agy-standalone">{renderAgyCliControl()}</div>
+      ) : null}
+
       {tab === 'quotas' ? (
         accounts.length === 0 ? (
           <div className="us-sub-empty">
@@ -665,110 +751,174 @@ export function SubscriptionPanel({ state }: { state: SubscriptionMonitorState }
             </div>
           </div>
         ) : (
-          <div className="us-sub-cards">
-            {accounts.map((acc) => {
-              const meta = PROVIDER_META[acc.provider]
-              const heading = formatAccountHeading(acc, meta.label)
-              const busy = state.busyAccountId === acc.id
-              const agyEmail = acc.provider === 'antigravity' && acc.email ? acc.email.trim().toLowerCase() : null
-              const agyCurrent = !!agyEmail && state.agyStatus?.installed === true && !!state.agyStatus.email && agyEmail === state.agyStatus.email.trim().toLowerCase()
+          <div className="us-pg-list">
+            {groups.map(({ provider, accounts: groupAccounts }) => {
+              const groupMeta = PROVIDER_META[provider]
+              const collapsed = collapsedProviders.has(provider)
+              const summary = summarizeProviderGroup(groupAccounts, state.threshold)
+              const cliSlot = renderProviderCliSlot(provider)
+              const hasAlert = summary.dangerCount > 0 || summary.errorCount > 0
               return (
-                <article
-                  key={acc.id}
-                  className={`us-sub-card ${acc.status === 'error' || acc.status === 'expired' || dangerousQuotaWindows(acc.quota, state.threshold).length ? 'is-error' : ''}`}
-                  style={{ '--hue': meta.hue } as React.CSSProperties}
+                <section
+                  key={provider}
+                  className={`us-pg${collapsed ? ' is-collapsed' : ''}${hasAlert ? ' has-alert' : ''}`}
+                  style={{ '--hue': groupMeta.hue } as React.CSSProperties}
+                  data-provider={provider}
+                  data-collapsed={collapsed ? 'true' : 'false'}
                 >
-                  <header className="us-sub-card-head">
-                    <div className="us-sub-card-id">
-                      <span className="us-sub-provider"><i />{meta.label}</span>
-                      {heading ? <strong title={acc.sourcePath ?? acc.label}>{heading}</strong> : null}
-                      {acc.plan ? <span className="us-chip">{acc.plan}</span> : null}
-                      <span className="us-chip">{API_KEY_PROVIDERS.has(acc.provider) && acc.source === 'manual' ? 'API Key' : SOURCE_LABELS[acc.source]}</span>
-                      {agyCurrent ? <span className="us-chip">使用中</span> : null}
-                    </div>
-                    <div className="us-sub-card-ops">
-                      {agyEmail && !agyCurrent && state.agyAvailable ? (
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          title={`切换本机 agy CLI 到 ${acc.email}`}
-                          disabled={state.agySwitching}
-                          onClick={() => state.requestAgySwitch(acc.email)}
-                        >
-                          <ArrowLeftRight size={12} /> 切换到此账号
-                        </button>
-                      ) : null}
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        title="刷新该账号配额"
-                        aria-label={`刷新 ${acc.label}`}
-                        disabled={busy || state.busyRefresh}
-                        onClick={() => void state.refreshQuota(acc.id)}
-                      >
-                        <RefreshCw size={13} className={busy ? 'spin' : ''} />
-                      </button>
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        title="移除账号"
-                        aria-label={`移除 ${acc.label}`}
-                        onClick={() => void state.removeAccount(acc)}
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    </div>
+                  <header className="us-pg-head">
+                    <button
+                      type="button"
+                      className="us-pg-toggle"
+                      aria-expanded={!collapsed}
+                      data-provider-toggle={provider}
+                      onClick={() => toggleProvider(provider)}
+                    >
+                      <ChevronDown size={14} className="us-pg-chevron" aria-hidden />
+                      <span className="us-pg-dot" aria-hidden />
+                      <span className="us-pg-name">{groupMeta.label}</span>
+                      <span className="us-chip us-pg-count">{summary.count} 个账号</span>
+                      <span className="us-pg-summaries">
+                        {summary.dangerCount > 0 ? (
+                          <span className="us-chip us-pg-summary is-bad">
+                            <AlertTriangle size={10} /> {summary.dangerCount} 项告警
+                          </span>
+                        ) : null}
+                        {summary.errorCount > 0 ? (
+                          <span className="us-chip us-pg-summary is-bad">
+                            {summary.errorCount} 项异常
+                          </span>
+                        ) : null}
+                        {summary.maxUsedPercent !== null ? (
+                          <span className={`us-chip us-pg-summary ${summary.maxTone || 'is-ok'}`}>
+                            最高 {summary.maxUsedPercent}%
+                          </span>
+                        ) : summary.balanceSummary ? (
+                          <span className="us-chip us-pg-summary is-balance">
+                            余额 {summary.balanceSummary}
+                          </span>
+                        ) : null}
+                      </span>
+                    </button>
+                    {cliSlot ? <div className="us-pg-tools">{cliSlot}</div> : null}
                   </header>
 
-                  {acc.quota?.windows.length ? (
-                    <div className="us-sub-windows">
-                      {acc.quota.windows.map((w) => {
-                        const used = w.usedPercent ?? (w.remainingPercent !== null ? Math.max(0, 100 - w.remainingPercent) : null)
-                        const barTone = used === null ? '' : quotaWindowIsDangerous(w, state.threshold) || used >= 90 ? 'is-bad' : used >= 75 ? 'is-warn' : 'is-ok'
-                        const pctText = used !== null
-                          ? `已用 ${used}%${w.used !== undefined && w.limit !== undefined ? ` (${w.used}/${w.limit})` : ''}`
-                          : w.remainingPercent !== null
-                            ? `剩余 ${w.remainingPercent}%`
-                            : '—'
-                        return (
-                          <div className="us-sub-win" key={w.id}>
-                            <div className="us-sub-win-meta">
-                              <span className="us-sub-win-label">{w.label}</span>
-                              <span className="us-sub-win-stat">
-                                <b>{pctText}</b>
-                                {w.resetLabel ? <small>{w.resetLabel}</small> : null}
-                              </span>
-                            </div>
-                            <div className="us-sub-bar">
-                              <i className={barTone} style={{ width: `${used !== null ? Math.min(100, Math.max(used > 0 ? 3 : 0, used)) : 0}%` }} />
-                            </div>
-                          </div>
-                        )
-                      })}
+                  {!collapsed ? (
+                    <div className="us-pg-body">
+                      <div className="us-sub-cards">
+                        {groupAccounts.map((acc) => {
+                          const meta = PROVIDER_META[acc.provider]
+                          const heading = formatAccountHeading(acc, meta.label)
+                          const busy = state.busyAccountId === acc.id
+                          const agyEmail = acc.provider === 'antigravity' && acc.email ? acc.email.trim().toLowerCase() : null
+                          const agyCurrent = !!agyEmail && state.agyStatus?.installed === true && !!state.agyStatus.email && agyEmail === state.agyStatus.email.trim().toLowerCase()
+                          const isError = acc.status === 'error' || acc.status === 'expired' || dangerousQuotaWindows(acc.quota, state.threshold).length > 0
+                          const sourceLabel = API_KEY_PROVIDERS.has(acc.provider) && acc.source === 'manual' ? 'API Key' : SOURCE_LABELS[acc.source]
+                          return (
+                            <article
+                              key={acc.id}
+                              className={`us-sub-card${isError ? ' is-error' : ''}`}
+                              style={{ '--hue': meta.hue } as React.CSSProperties}
+                            >
+                              <header className="us-sub-card-head">
+                                <div className="us-sub-card-tags">
+                                  <span className="us-sub-provider"><i />{meta.shortLabel}</span>
+                                  {acc.plan ? <span className="us-chip us-chip-plan">{acc.plan}</span> : null}
+                                  {agyCurrent ? <span className="us-chip us-chip-live"><CheckCircle2 size={10} /> 使用中</span> : null}
+                                </div>
+                                <div className="us-sub-card-ops">
+                                  <button
+                                    type="button"
+                                    className="icon-btn"
+                                    title="刷新该账号配额"
+                                    aria-label={`刷新 ${acc.label}`}
+                                    disabled={busy || state.busyRefresh}
+                                    onClick={() => void state.refreshQuota(acc.id)}
+                                  >
+                                    <RefreshCw size={13} className={busy ? 'spin' : ''} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="icon-btn"
+                                    title="移除账号"
+                                    aria-label={`移除 ${acc.label}`}
+                                    onClick={() => void state.removeAccount(acc)}
+                                  >
+                                    <Trash2 size={13} />
+                                  </button>
+                                </div>
+                              </header>
+
+                              <div className="us-sub-id-row">
+                                <strong className="us-sub-id-name" title={acc.sourcePath ?? acc.label}>{heading || acc.email || acc.label}</strong>
+                                <span className="us-chip us-chip-source">{sourceLabel}</span>
+                              </div>
+
+                              {acc.quota?.windows.length ? (
+                                <div className="us-sub-windows">
+                                  {acc.quota.windows.map((w) => {
+                                    const used = quotaWindowUsed(w)
+                                    const tone = quotaBarTone(w, state.threshold)
+                                    return (
+                                      <div className="us-sub-win" key={w.id}>
+                                        <div className="us-sub-win-meta" title={formatQuotaPercentText(w)}>
+                                          <span className="us-sub-win-label">{w.label}</span>
+                                          <span className="us-sub-win-stat">
+                                            <b className={tone}>{used !== null ? `${used}%` : '—'}</b>
+                                            {w.used !== undefined && w.limit !== undefined ? <small className="us-sub-win-frac">{w.used}/{w.limit}</small> : null}
+                                            {w.resetLabel ? <small className="us-sub-win-reset">{w.resetLabel}</small> : null}
+                                          </span>
+                                        </div>
+                                        <div className="us-sub-bar">
+                                          <i className={tone} style={{ width: `${used !== null ? Math.min(100, Math.max(used > 0 ? 3 : 0, used)) : 0}%` }} />
+                                          <span className="us-sub-bar-mark" style={{ left: `${state.threshold}%` }} title={`危险线 ${state.threshold}%`} />
+                                        </div>
+                                      </div>
+                                    )
+                                  })}
+                                </div>
+                              ) : null}
+
+                              {acc.quota?.credits ? (
+                                <div className="us-sub-credits">
+                                  <span>{acc.quota.credits.label}</span>
+                                  <strong>{acc.quota.credits.remaining ?? acc.quota.credits.detail ?? '—'}</strong>
+                                  {acc.quota.credits.remaining && acc.quota.credits.detail ? <small>{acc.quota.credits.detail}</small> : null}
+                                </div>
+                              ) : null}
+
+                              {acc.error ? (
+                                <div className="us-sub-err"><AlertTriangle size={12} /> <span>{acc.error}</span></div>
+                              ) : !acc.quota ? (
+                                <div className="us-sub-idle">尚未拉取配额，点击右上角刷新查看实时窗口。</div>
+                              ) : acc.quota.windows.length === 0 && !acc.quota.credits ? (
+                                <div className="us-sub-idle">账号已连通，暂无返回的配额窗口数据。</div>
+                              ) : null}
+
+                              <footer className="us-sub-card-foot">
+                                <span className="us-sub-foot-meta">
+                                  {acc.lastCheckedAt ? `检查于 ${fmtTime(acc.lastCheckedAt)}` : '待检查'}
+                                  {acc.canRefreshToken ? <em className="us-chip us-chip-renew">自动续期</em> : null}
+                                </span>
+                                {agyEmail && !agyCurrent && state.agyAvailable ? (
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm us-sub-switch-btn"
+                                    title={`切换本机 agy CLI 到 ${acc.email}`}
+                                    disabled={state.agySwitching}
+                                    onClick={() => state.requestAgySwitch(acc.email)}
+                                  >
+                                    <ArrowLeftRight size={12} /> 切换到此账号
+                                  </button>
+                                ) : null}
+                              </footer>
+                            </article>
+                          )
+                        })}
+                      </div>
                     </div>
                   ) : null}
-
-                  {acc.quota?.credits ? (
-                    <div className="us-sub-credits">
-                      <span>{acc.quota.credits.label}</span>
-                      <strong>{acc.quota.credits.remaining ?? acc.quota.credits.detail ?? '—'}</strong>
-                      {acc.quota.credits.remaining && acc.quota.credits.detail ? <small>{acc.quota.credits.detail}</small> : null}
-                    </div>
-                  ) : null}
-
-                  {acc.error ? (
-                    <div className="us-sub-err"><AlertTriangle size={12} /> <span>{acc.error}</span></div>
-                  ) : !acc.quota ? (
-                    <div className="us-sub-idle">尚未拉取配额，点击右上角刷新查看实时窗口。</div>
-                  ) : acc.quota.windows.length === 0 && !acc.quota.credits ? (
-                    <div className="us-sub-idle">账号已连通，暂无返回的配额窗口数据。</div>
-                  ) : null}
-
-                  <footer className="us-sub-card-foot">
-                    <span>{acc.lastCheckedAt ? `检查于 ${fmtTime(acc.lastCheckedAt)}` : '待检查'}</span>
-                    {acc.canRefreshToken ? <span>支持自动续期</span> : null}
-                  </footer>
-                </article>
+                </section>
               )
             })}
           </div>
@@ -803,9 +953,10 @@ export function SubscriptionPanel({ state }: { state: SubscriptionMonitorState }
                   <div className="us-sub-preset-probe">
                     {probe ? (
                       probe.ok ? (
-                        <span className="us-ok-text">
-                          <CheckCircle2 size={12} /> {probe.latencyMs}ms · {probe.modelCount ?? 0} 模型
-                          {probe.balance ? ` · ${probe.balance}` : ''}
+                        <span className="us-probe-chips">
+                          <span className="us-probe-chip is-ok"><CheckCircle2 size={11} /> {probe.latencyMs}ms</span>
+                          <span className="us-probe-chip">{probe.modelCount ?? 0} 模型</span>
+                          {probe.balance ? <span className="us-probe-chip is-balance">{probe.balance}</span> : null}
                         </span>
                       ) : (
                         <span className="us-warn-text"><AlertTriangle size={12} /> {probe.error ?? '不可达'}</span>

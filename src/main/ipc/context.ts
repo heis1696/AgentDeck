@@ -15,6 +15,7 @@ import type { HotUpdater } from '../hot/updater'
 import type { TriageBroker } from '../thinking-triage'
 import type { SubscriptionManager } from '../subscriptions'
 import type { AgyAccountManager } from '../backends/agy-account'
+import type { QuotaWidgetController } from '../quota-widget'
 import type { AgentRevisionStore, TeamEvolutionService, WorkerReviewStore } from '../team-evolution'
 import type { InnerCouncilService } from '../inner-council'
 import type { FamilyNoteStore } from '../family-notes'
@@ -43,6 +44,8 @@ export interface IpcContext {
   readonly subscriptions?: SubscriptionManager
   /** Optional agy CLI account switch manager (agy-account:* IPC; tests may inject a fake). */
   readonly agyAccounts?: AgyAccountManager
+  /** Optional desktop quota widget controller (quota-widget:* IPC; tests may inject a fake). */
+  readonly quotaWidget?: QuotaWidgetController
   /** Optional team-evolution stores & service (worker reviews, agent revisions, clone/tune/rollback). */
   readonly workerReviewStore?: WorkerReviewStore
   readonly agentRevisionStore?: AgentRevisionStore

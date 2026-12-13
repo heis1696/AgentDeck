@@ -1,7 +1,14 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { bridge, useIssues, useSettings, useTasks, waitForTaskListed } from './api'
+import {
+  quotaWidgetGetState,
+  quotaWidgetSupported,
+  quotaWidgetToggle,
+  subscribeAppNavigate,
+  subscribeQuotaWidgetState
+} from './api'
 import type { UpdateStateSnapshot } from '../../shared/contracts'
-import { DEFAULT_QUOTA_THRESHOLD, dangerousQuotaWindows } from '../../shared/subscriptions'
+import { DEFAULT_QUOTA_THRESHOLD, DEFAULT_QUOTA_WIDGET_SHORTCUT, dangerousQuotaWindows } from '../../shared/subscriptions'
 import type { SubscriptionAccountView } from '../../shared/subscriptions'
 import { TASK_STATUS_LABELS, isParkedQueued, PARKED_QUEUED_LABEL } from './labels'
 import { TaskDetail } from './components/TaskDetail'
@@ -10,13 +17,13 @@ import { TabBar } from './components/TabBar'
 import { BoardView } from './components/BoardView'
 import { IssuesView } from './components/IssuesView'
 import { QuickCreateModal } from './components/QuickCreateModal'
-import { ListTodo, Kanban, Gauge, Settings, Search, Plus, Command, AlarmClock, Layers, Users, FolderKanban, Sun, Moon } from 'lucide-react'
+import { ListTodo, Kanban, Gauge, Settings, Search, Plus, Command, AlarmClock, Layers, Users, FolderKanban, PictureInPicture2, ShieldCheck, Sun, Moon } from 'lucide-react'
 import { ToastHost } from './ui/Toasts'
 import { ConfirmHost } from './ui/Confirm'
 import { TriageBar } from './ui/TriageBar'
 import { Palette, type PaletteCommand } from './ui/Palette'
 import { PageHeader } from './ui/PageHeader'
-import { ui, rootTabsOf, type UiView } from './ui/interaction-center'
+import { ui, rootTabsOf, UI_VIEWS, type UiView } from './ui/interaction-center'
 import { useInteractionSelector } from './hooks/useInteraction'
 import { clearTaskDraft } from './hooks/taskDrafts'
 import type { Issue, Task } from '../../shared/types'
@@ -28,6 +35,7 @@ import { MeetingDetail } from './components/meeting/MeetingDetail'
 import { isMeetingInternalTask, meetingForNavigation, meetingNavigationCatalog, meetingNavigationEntries, meetingNavigationTasks, meetingRootId } from './components/meeting/meetingViewState'
 
 const SettingsView = lazy(() => import('./components/SettingsView').then((m) => ({ default: m.SettingsView })))
+const SubscriptionsView = lazy(() => import('./components/SubscriptionsView').then((m) => ({ default: m.SubscriptionsView })))
 const UsageView = lazy(() => import('./components/UsageView').then((m) => ({ default: m.UsageView })))
 const AutomationView = lazy(() => import('./components/AutomationView').then((m) => ({ default: m.AutomationView })))
 const ExtensionsView = lazy(() => import('./components/ExtensionsView').then((m) => ({ default: m.ExtensionsView })))
@@ -93,6 +101,22 @@ export function App() {
     })
   }, [])
   const usageDangerCount = usageAccounts.filter((account) => dangerousQuotaWindows(account.quota, usageThreshold).length > 0).length
+  // 订阅配额小窗：状态只读镜像（开/关 + 快捷键文案）；渲染层不建窗，开关一律走主进程 quota-widget:*
+  const widgetSupported = quotaWidgetSupported()
+  const [quotaWidgetOpen, setQuotaWidgetOpen] = useState(false)
+  const [quotaWidgetShortcut, setQuotaWidgetShortcut] = useState(DEFAULT_QUOTA_WIDGET_SHORTCUT)
+  useEffect(() => {
+    if (!widgetSupported) return
+    void quotaWidgetGetState().then((state) => {
+      setQuotaWidgetOpen(state.open)
+      setQuotaWidgetShortcut(state.shortcut)
+    }).catch(() => {})
+    return subscribeQuotaWidgetState((state) => setQuotaWidgetOpen(state.open))
+  }, [widgetSupported])
+  // 主进程导航广播（小窗「打开订阅管理页」→ app:navigate 'subscriptions'）：合法 UiView 才导航
+  useEffect(() => subscribeAppNavigate((target) => {
+    if ((UI_VIEWS as readonly string[]).includes(target)) ui.navigate(target as UiView)
+  }), [])
   const [contextTick, setContextTick] = useState(0)
   const [workspaceDir, setWorkspaceDir] = useState(() => localStorage.getItem('agentdeck:workspace-dir') ?? '')
   const [recentWorkspaces, setRecentWorkspaces] = useState<string[]>(() => {
@@ -279,9 +303,10 @@ export function App() {
   const commands: PaletteCommand[] = useMemo(() => {
     if (!paletteOpen) return []
     return [
-      ...[['Issue', navIssues], ['看板', () => nav('board')], ['工作区', () => ui.openWorkspaces()], ['Agent 管理', () => nav('agents')], ['自动化', () => nav('automation')], ['扩展', () => nav('skills')], ['用量', () => nav('usage')], ['设置', () => openSettings('general')], ['设置 · 运行时', () => openSettings('runtime')]].map(([label, run]) => ({ id: String(label), group: '跳转', label: String(label), run: run as () => void })),
+      ...[['Issue', navIssues], ['看板', () => nav('board')], ['工作区', () => ui.openWorkspaces()], ['Agent 管理', () => nav('agents')], ['自动化', () => nav('automation')], ['扩展', () => nav('skills')], ['订阅', () => nav('subscriptions')], ['用量', () => nav('usage')], ['设置', () => openSettings('general')], ['设置 · 运行时', () => openSettings('runtime')]].map(([label, run]) => ({ id: String(label), group: '跳转', label: String(label), run: run as () => void })),
       { id: 'new', group: '操作', label: '新建任务', hint: 'Ctrl+N', run: goWorkspace },
       { id: 'theme', group: '操作', label: '切换深浅主题', run: () => void update({ theme: (settings?.theme ?? 'light') === 'dark' ? 'light' : 'dark' }) },
+      ...(widgetSupported ? [{ id: 'quota-widget', group: '操作', label: quotaWidgetOpen ? '隐藏订阅配额小窗' : '打开订阅配额小窗', hint: quotaWidgetShortcut, run: () => void quotaWidgetToggle() }] : []),
       ...publicTasksOf(navigationEntries).map((task) => {
         const parked = isParkedQueued(task)
         const issue = issueLookup.byTask.get(task.id) ?? (task.issueId ? issueLookup.byId.get(task.issueId) : undefined)
@@ -307,7 +332,7 @@ export function App() {
         }
       })
     ]
-  }, [issueLookup, navigationEntries, paletteOpen, settings?.theme])
+  }, [issueLookup, navigationEntries, paletteOpen, settings?.theme, widgetSupported, quotaWidgetOpen, quotaWidgetShortcut])
 
   const publicList = useMemo(() => publicTasksOf(navigationEntries), [navigationEntries])
   const currentPublicList = publicList.filter((item) => {
@@ -392,10 +417,24 @@ export function App() {
           <button className={view === 'agents' ? 'active' : ''} aria-current={view === 'agents' ? 'page' : undefined} onClick={() => nav('agents')} title="Agent 管理" aria-label="Agent"><Users size={17} aria-hidden="true" /><span className="nav-label">Agent</span></button>
           <button className={view === 'automation' ? 'active' : ''} aria-current={view === 'automation' ? 'page' : undefined} onClick={() => nav('automation')} title="自动化" aria-label="自动化"><AlarmClock size={17} aria-hidden="true" /><span className="nav-label">自动化</span></button>
           <button className={view === 'skills' ? 'active' : ''} aria-current={view === 'skills' ? 'page' : undefined} onClick={() => nav('skills')} title="扩展" aria-label="扩展"><Layers size={17} aria-hidden="true" /><span className="nav-label">扩展</span></button>
-          <button className={view === 'usage' ? 'active' : ''} aria-current={view === 'usage' ? 'page' : undefined} onClick={() => nav('usage')} title="用量" aria-label="用量"><Gauge size={17} aria-hidden="true" /><span className="nav-label">用量</span>{usageDangerCount > 0 && <span className="rail-badge" aria-hidden="true">{usageDangerCount > 99 ? '99+' : usageDangerCount}</span>}</button>
+          <button className={view === 'subscriptions' ? 'active' : ''} aria-current={view === 'subscriptions' ? 'page' : undefined} onClick={() => nav('subscriptions')} title={usageDangerCount > 0 ? `订阅（${usageDangerCount} 项配额达危险线）` : '订阅'} aria-label="订阅"><ShieldCheck size={17} aria-hidden="true" /><span className="nav-label">订阅</span>{usageDangerCount > 0 && <span className="rail-badge" aria-hidden="true">{usageDangerCount > 99 ? '99+' : usageDangerCount}</span>}</button>
+          <button className={view === 'usage' ? 'active' : ''} aria-current={view === 'usage' ? 'page' : undefined} onClick={() => nav('usage')} title="用量" aria-label="用量"><Gauge size={17} aria-hidden="true" /><span className="nav-label">用量</span></button>
           <button className={view === 'settings' ? 'active' : ''} aria-current={view === 'settings' ? 'page' : undefined} onClick={() => openSettings()} title="设置" aria-label="设置"><Settings size={17} aria-hidden="true" /><span className="nav-label">设置</span></button>
         </nav>
         <div className="rail-bottom">
+          {widgetSupported && (
+            <button
+              type="button"
+              className={`rail-widget-btn${quotaWidgetOpen ? ' is-active' : ''}`}
+              onClick={() => void quotaWidgetToggle()}
+              title={quotaWidgetOpen ? '隐藏订阅配额小窗' : '打开订阅配额小窗'}
+              aria-label="订阅配额小窗"
+              aria-pressed={quotaWidgetOpen}
+            >
+              <PictureInPicture2 size={16} aria-hidden="true" />
+              {usageDangerCount > 0 && <span className="rail-widget-dot" aria-hidden="true" />}
+            </button>
+          )}
           <button
             type="button"
             className="rail-theme-btn"
@@ -410,7 +449,7 @@ export function App() {
       </aside>
       <main className="main">
         {meetingsError && <div className="data-state-banner" role="status"><span>会议目录读取失败，普通任务仍可使用：{meetingsError}</span><button type="button" className="btn" data-meetings-retry onClick={() => void refreshMeetings()}>重试会议目录</button></div>}
-        <Suspense fallback={null}>{view === 'workspaces' ? <WorkspacesView dir={workspaceDir} recent={recentWorkspaces} tab={workspacesTab} onTab={(tab) => ui.openWorkspaces(tab)} onChoose={chooseWorkspace} onPick={pickWorkspace} onRemoveRecent={removeRecentWorkspace} onChanged={() => setContextTick((t) => t + 1)} /> : view === 'agents' ? <AgentsView /> : view === 'automation' ? <AutomationView /> : view === 'skills' ? <ExtensionsView /> : view === 'settings' ? <SettingsView section={settingsSection} onSection={(section) => ui.openSettings(section)} /> : view === 'usage' ? <UsageView /> : view === 'board' ? <div className="tasks-column"><PageHeader title="看板" icon={<Kanban size={16} />} /><BoardView tasks={tasks} onOpen={openInWorkbenchStage} onCreate={() => ui.quickCreate.open()} /></div> : isDetailView ? <div className="tasks-column detail-page">{detailContent}</div> : <IssuesView tasks={navigationEntries} tabs={tabs} onOpen={openTask} onClose={(id) => ui.closeTab(id)} onBrowseAll={() => ui.navigate('board')}><WorkspaceView onCreated={(task) => openCreatedTask(task.id)} workspaceDir={workspaceDir} recentWorkspaces={recentWorkspaces} contextTick={contextTick} onPickWorkspace={pickWorkspace} onChooseWorkspace={chooseWorkspace} onOpenWorkspaces={(tab) => ui.openWorkspaces(tab)} /></IssuesView>}</Suspense>
+        <Suspense fallback={null}>{view === 'workspaces' ? <WorkspacesView dir={workspaceDir} recent={recentWorkspaces} tab={workspacesTab} onTab={(tab) => ui.openWorkspaces(tab)} onChoose={chooseWorkspace} onPick={pickWorkspace} onRemoveRecent={removeRecentWorkspace} onChanged={() => setContextTick((t) => t + 1)} /> : view === 'agents' ? <AgentsView /> : view === 'automation' ? <AutomationView /> : view === 'skills' ? <ExtensionsView /> : view === 'settings' ? <SettingsView section={settingsSection} onSection={(section) => ui.openSettings(section)} /> : view === 'subscriptions' ? <SubscriptionsView /> : view === 'usage' ? <UsageView /> : view === 'board' ? <div className="tasks-column"><PageHeader title="看板" icon={<Kanban size={16} />} /><BoardView tasks={tasks} onOpen={openInWorkbenchStage} onCreate={() => ui.quickCreate.open()} /></div> : isDetailView ? <div className="tasks-column detail-page">{detailContent}</div> : <IssuesView tasks={navigationEntries} tabs={tabs} onOpen={openTask} onClose={(id) => ui.closeTab(id)} onBrowseAll={() => ui.navigate('board')}><WorkspaceView onCreated={(task) => openCreatedTask(task.id)} workspaceDir={workspaceDir} recentWorkspaces={recentWorkspaces} contextTick={contextTick} onPickWorkspace={pickWorkspace} onChooseWorkspace={chooseWorkspace} onOpenWorkspaces={(tab) => ui.openWorkspaces(tab)} /></IssuesView>}</Suspense>
       </main>
     </div>
   </div>

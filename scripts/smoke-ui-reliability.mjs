@@ -141,11 +141,11 @@ try {
   assert.equal(requests.length, 2)
   await act(async () => requests[1]({ ...report, totals: { ...report.totals, runs: 37 } }))
   await act(async () => requests[0]({ ...report, totals: { ...report.totals, runs: 5 } }))
-  assert.equal(host.querySelectorAll('.us-stat-figure')[2].textContent, '37')
+  assert.equal(host.querySelectorAll('.us-stat-figure')[1].textContent, '37')
   api.analytics.summary = async () => { throw new Error('refresh unavailable') }
   await click(host.querySelector('.us-controls > button'))
   assert(host.querySelector('.data-state-stale'))
-  assert.equal(host.querySelectorAll('.us-stat-figure')[2].textContent, '37')
+  assert.equal(host.querySelectorAll('.us-stat-figure')[1].textContent, '37')
   await unmount()
   console.log('PASS real Usage page: first error, retry, out-of-order ranges and stale snapshot')
 
