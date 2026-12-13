@@ -13,6 +13,7 @@ import { ladderFor, resolveThinkingLevel } from '../../shared/thinking'
 import { isJsonObject, jsonObject, jsonString, runCliJsonl, toolEvent, type CliJsonlRunner } from './cli-common'
 import { parseEditMeta } from './edit-meta'
 import { resolveCli, probeCli, type ResolvedCli } from './cli-locator'
+import { readCodexContextUsage } from './codex-session-reader'
 
 /** Windows CreateProcess 命令行总长 32767 字符上限：developer_instructions 做保守截断，完整人设仍可经 agentdeck_context 取回 */
 const CODEX_DEV_INSTRUCTIONS_MAX = 14_000
@@ -201,6 +202,38 @@ export function createCodexBackend(): AgentBackend {
         : ['exec', ...configArgs, ...common, '-']
     let sessionId = resumeSessionId ?? ''
     let finalText = ''
+    // ── 上下文窗口监测：轮询 Codex 会话落盘的最新单步 token_count ──────────────
+    // 落盘文件在回合进行中持续追加，轮询比解析 stdout 的聚合 usage 更接近"当前上下文占用"。
+    let ctxTimer: NodeJS.Timeout | undefined
+    let ctxFingerprint = ''
+    const pollContextUsage = () => {
+      if (!sessionId) return
+      try {
+        const { patch } = readCodexContextUsage(sessionId)
+        if (!patch) return
+        const fingerprint = JSON.stringify(patch)
+        if (fingerprint === ctxFingerprint) return
+        ctxFingerprint = fingerprint
+        events.onContextUsage?.(patch)
+      } catch {
+        // 落盘读取失败（目录权限/半行写入）不影响回合
+      }
+    }
+    const startContextPolling = () => {
+      if (ctxTimer || !sessionId) return
+      const configured = Number(process.env.AGENTDECK_CODEX_CTX_POLL_MS)
+      const intervalMs = Number.isFinite(configured) && configured > 0 ? configured : 2500
+      pollContextUsage()
+      ctxTimer = setInterval(pollContextUsage, intervalMs)
+      ctxTimer.unref?.()
+    }
+    const stopContextPolling = () => {
+      if (!ctxTimer) return
+      clearInterval(ctxTimer)
+      ctxTimer = undefined
+    }
+    // resume 路径一开始就已知 sessionId：先采一次，别等 thread.started
+    if (sessionId) startContextPolling()
     // Codex can emit multiple agent_message items in one turn. Keep all of
     // them for protocol parsing while retaining the last one as the display
     // response.
@@ -211,6 +244,9 @@ export function createCodexBackend(): AgentBackend {
     const done = new Promise<{ sessionId: string } & BackendTurnResult>((r) => (settle = r))
     const finish = (ok: boolean, response: string, error?: string) => {
       if (settled) return
+      // 回合终态再同步读一次：确保最后一步 token_count 已落盘并上报
+      pollContextUsage()
+      stopContextPolling()
       settled = true
       if (!resumeSessionId && forkFromSessionId && ok && (!sessionId || sessionId === forkFromSessionId)) {
         sessionId = ''
@@ -246,6 +282,7 @@ export function createCodexBackend(): AgentBackend {
         if (j.type === 'thread.started') {
           sessionId = jsonString(j.thread_id, sessionId)
           if (sessionId) events.onSessionId?.(sessionId)
+          startContextPolling()
           emit({ kind: 'status', text: `codex ${sessionId.slice(0, 8)}…` })
         } else if (j.type === 'item.started') {
           const it = jsonObject(j.item)
@@ -291,6 +328,8 @@ export function createCodexBackend(): AgentBackend {
           }
         } else if (j.type === 'turn.completed') {
           if (isJsonObject(j.usage)) emit({ kind: 'usage', data: { ...j.usage, usageScope: 'session', usageSessionId: sessionId, durationMs: Math.max(0, Date.now() - turnStartedAt) } })
+          // 终态前同步补采一次（finish 内也会采，指纹去重不重复上报）
+          pollContextUsage()
           finish(true, finalText)
         } else if (j.type === 'turn.failed') {
           finish(false, finalText, jsonString(jsonObject(j.error).message, 'codex 回合失败'))

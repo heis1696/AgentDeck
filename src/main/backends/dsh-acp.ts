@@ -20,6 +20,7 @@ import { bindTurn } from './types'
 import { killProcessTree } from './cli-common'
 import { findSystemNode } from './cli-locator'
 import { dshCredentialsRedirectYaml, resolveDshCredentialsBridge, type DshCredentialsBridge } from './dsh-credentials'
+import { readDshContextUsage } from './dsh-session-reader'
 
 /** 凭证代差桥接的落点：~/.dsh 凭证是 0.1.x 读不了的结构时，替换成把 path 指向老格式投影的 config */
 const CREDENTIALS_CONFIG_MARKER = '__AGENTDECK_DSH_CREDENTIALS_CONFIG__'
@@ -521,9 +522,42 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
   channel()?.onSessionId?.(sessionId)
   emit({ kind: 'status', text: 'dsh ACP 会话就绪（流式事件/续聊）' })
 
+  // ── 会话上下文窗口监测：轮询 dsh 自己落盘的 session.jsonl.zstd ───────────────
+  // ACP 协议本身不推 usage，落盘文件才是 token 计量真相源；每回合期间轮询，回合结束再补采一次。
+  let ctxTimer: NodeJS.Timeout | undefined
+  let ctxFingerprint = ''
+  const pollContextUsage = () => {
+    try {
+      const { patch } = readDshContextUsage(sessionId, { sessionsRoot, nodePath: acp.node })
+      if (!patch) return
+      const fingerprint = JSON.stringify(patch)
+      if (fingerprint === ctxFingerprint) return
+      ctxFingerprint = fingerprint
+      channel()?.onContextUsage?.(patch)
+    } catch {
+      // 落盘读取失败（半帧写入等）不影响回合
+    }
+  }
+  const startContextPolling = () => {
+    if (ctxTimer) return
+    const configured = Number(process.env.AGENTDECK_DSH_CTX_POLL_MS)
+    const intervalMs = Number.isFinite(configured) && configured > 0 ? configured : 3000
+    pollContextUsage()
+    ctxTimer = setInterval(pollContextUsage, intervalMs)
+    ctxTimer.unref?.()
+  }
+  const stopContextPolling = (finalSample = false) => {
+    if (finalSample) pollContextUsage()
+    if (ctxTimer) {
+      clearInterval(ctxTimer)
+      ctxTimer = undefined
+    }
+  }
+
   const runTurn = async (content: string, stamp?: BackendTurnStamp, first = false) => {
     // 新回合开新通道：旧通道连同它的身份一起作废，迟到消息带不回新回合
     setTurn(stamp)
+    startContextPolling()
     const result = new Promise<{ ok: boolean; response: string; error?: string }>((resolve) => {
       turn = { texts: [], resolve }
     })
@@ -532,6 +566,8 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
       prompt: [{ type: 'text', text: content }]
     }, 24 * 60 * 60 * 1000).then(
       (r) => {
+        // session/prompt 响应即协议回合边界：先补采最后一次 usage，再裁决回合
+        stopContextPolling(true)
         if (r.error) {
           settleTurn({ ok: false, response: '', error: `dsh ACP prompt 失败: ${r.error.message}` }, first)
           return
@@ -547,6 +583,7 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
         settleTurn({ ok: !!response || stopReason !== 'max_tokens', response }, first)
       },
       (e: unknown) => {
+        stopContextPolling(true)
         settleTurn({ ok: false, response: '', error: e instanceof Error ? e.message : String(e) }, first)
       }
     )
@@ -556,6 +593,7 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
       conn.exited.then((info) => ({ __exit: true as const, ...info }))
     ])
     if ('__exit' in early) {
+      stopContextPolling(true)
       settleTurn({ ok: false, response: '', error: `dsh ACP server 进程退出 code=${early.code}${early.stderrTail ? ': ' + early.stderrTail.slice(0, 200) : ''}` }, first)
       return result
     }
@@ -586,6 +624,7 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
       conn.notify('session/cancel', { sessionId })
     },
     async close() {
+      stopContextPolling(false)
       settleTurn({ ok: false, response: '', error: '会话已关闭' })
       // 关闭即断开归属：之后连接上再冒出来的消息不再属于任何回合
       active = undefined

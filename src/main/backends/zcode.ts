@@ -18,11 +18,11 @@
 //     档位理由拒绝时按回退序列重试（setModelWithLevelFallback）
 import fs from 'node:fs'
 import os from 'node:os'
-import type { TaskEvent, ThinkingLevel } from '../../shared/types'
+import type { ContextUsagePatch, ContextBreakdownItem, TaskEvent, ThinkingLevel } from '../../shared/types'
 import type { AgentBackend, BackendSession, BackendSessionEvents, BackendTurnStamp } from './types'
 import { bindTurn } from './types'
 import { isJsonObject, type JsonObject } from './cli-common'
-import { ZcodeConnection } from './zcode-transport'
+import { ZcodeConnection, type ZcodeWireMessage } from './zcode-transport'
 import { compactToolArgs, mergeTurnTexts as mergeTexts, runtimePreferences, sessionEvent, zcodeRecord, zcodeString } from './zcode-protocol'
 import { parseEditMeta } from './edit-meta'
 import {
@@ -52,6 +52,7 @@ import {
   modelLevelAdjustment,
   modelLevelFallbacks,
   resolveNodeRuntime as resolveNode,
+  resolveZcodeModelContextWindow,
   zcodeDefaultPaths as defaultPaths,
   zcodeProviderRuntimeEnv,
   type ZcodeModelSelection
@@ -151,12 +152,234 @@ export function mergeTurnTexts(full: string, streamed: string): string {
   return mergeTexts(full, streamed)
 }
 
+/** 非负有限数取整（上下文/缓存 token 计数用） */
+function countOf(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.round(value) : undefined
+}
+
+/** 正有限数取整（窗口上限/阈值用） */
+function positiveCountOf(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : undefined
+}
+
+/** cache 载荷（两种结构共用）：读/写/总输入/命中率；总输入不超过 usedTokens */
+function contextCacheFields(rawCache: unknown, usedTokens: number | undefined): Pick<ContextUsagePatch, 'inputTokens' | 'cacheReadTokens' | 'cacheWriteTokens' | 'cacheHitRate'> {
+  const cache = zcodeRecord(rawCache)
+  if (!Object.keys(cache).length) return {}
+  const cacheReadTokens = countOf(cache.cacheReadTokens ?? cache.readTokens ?? cache.read)
+  const cacheWriteTokens = countOf(cache.cacheWriteTokens ?? cache.writeTokens ?? cache.cacheCreationTokens ?? cache.write)
+  const reportedInput = countOf(cache.inputTokens ?? cache.input ?? cache.totalInputTokens)
+  const derivedInput = cacheReadTokens !== undefined || cacheWriteTokens !== undefined
+    ? (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0)
+    : undefined
+  let inputTokens = reportedInput ?? derivedInput
+  // 契约：inputTokens 为当步总输入，绝不超过当步完整上下文占用
+  if (inputTokens !== undefined && usedTokens !== undefined && inputTokens > usedTokens) inputTokens = usedTokens
+  const reportedHit = typeof cache.latestHitRate === 'number' && Number.isFinite(cache.latestHitRate)
+    ? cache.latestHitRate
+    : typeof cache.hitRate === 'number' && Number.isFinite(cache.hitRate) ? cache.hitRate : undefined
+  const cacheHitRate = reportedHit !== undefined && reportedHit >= 0 && reportedHit <= 1 ? reportedHit : undefined
+  return {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    ...(cacheHitRate !== undefined ? { cacheHitRate } : {})
+  }
+}
+
+/** breakdown 载荷：只保留有来源且有内容量的分项 */
+function contextBreakdown(raw: unknown): ContextBreakdownItem[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const items: ContextBreakdownItem[] = []
+  for (const entry of raw) {
+    if (!isJsonObject(entry) || typeof entry.source !== 'string' || !entry.source.trim()) continue
+    const chars = countOf(entry.chars)
+    const tokens = countOf(entry.tokens)
+    if (chars !== undefined && chars > 0) items.push({ source: entry.source, chars })
+    else if (tokens !== undefined && tokens > 0) items.push({ source: entry.source, tokens })
+  }
+  return items.length ? items : undefined
+}
+
+/**
+ * 解析 ZCode 上下文占用（smoke 直连固化）。兼容两种实际结构：
+ * a) `state.updated` 的 `patch.contextUsage`：`{ used, size, cache?, breakdown? }`；
+ * b) 嵌套形 `{ contextWindow: { usedTokens, maxTokens, autoCompactThresholdTokens?, cache?, breakdown? } }`
+ *   （也接受整条 patch 直接传入，内部会取 `contextUsage`）。
+ * 映射：usedTokens=used、maxTokens=size、maxTokensSource='provider'；无有效 usedTokens 时返回 null。
+ */
+export function parseZcodeContextUsage(raw: unknown, model?: string): ContextUsagePatch | null {
+  const root = zcodeRecord(raw)
+  if (!Object.keys(root).length) return null
+  // 允许传整条 patch：取其中的 contextUsage 再解析
+  if (isJsonObject(root.contextUsage)) return parseZcodeContextUsage(root.contextUsage, model)
+  const nested = zcodeRecord(root.contextWindow)
+  const isNested = Object.keys(nested).length > 0
+  const usedTokens = isNested ? countOf(nested.usedTokens ?? nested.used) : countOf(root.used ?? root.usedTokens)
+  if (usedTokens === undefined) return null
+  const maxTokens = isNested ? positiveCountOf(nested.maxTokens ?? nested.size) : positiveCountOf(root.size ?? root.maxTokens)
+  const autoCompactThresholdTokens = isNested
+    ? positiveCountOf(nested.autoCompactThresholdTokens ?? nested.autoCompactThreshold)
+    : positiveCountOf(root.autoCompactThresholdTokens)
+  const cache = contextCacheFields(isNested ? nested.cache : root.cache, usedTokens)
+  const breakdown = contextBreakdown(isNested ? nested.breakdown : root.breakdown)
+  const rawModel = typeof (isNested ? nested.model : root.model) === 'string' ? String((isNested ? nested.model : root.model)).trim() : ''
+  const label = rawModel || (model?.trim() ? model.trim().slice(model.trim().lastIndexOf('/') + 1) : '')
+  return {
+    usedTokens,
+    ...(maxTokens !== undefined ? { maxTokens, maxTokensSource: 'provider' as const } : {}),
+    ...(autoCompactThresholdTokens !== undefined ? { autoCompactThresholdTokens } : {}),
+    ...(label ? { model: label } : {}),
+    ...cache,
+    ...(breakdown ? { breakdown } : {})
+  }
+}
+
+/** 回合终态 usage 的宽松取数（ZCode 各版本字段名不一），用于无实时推送时的兜底快照 */
+function zcodeUsageAmounts(raw: unknown): Pick<ContextUsagePatch, 'usedTokens' | 'inputTokens' | 'cacheReadTokens' | 'cacheWriteTokens' | 'outputTokens' | 'reasoningTokens'> | null {
+  const usage = zcodeRecord(raw)
+  if (!Object.keys(usage).length) return null
+  const cache = zcodeRecord(usage.cache)
+  const input = countOf(usage.inputTokens ?? usage.input_tokens ?? usage.promptTokens ?? usage.prompt_tokens)
+  const cacheReadTokens = countOf(usage.cacheReadTokens ?? usage.cache_read_input_tokens ?? usage.cached_input_tokens ?? cache.cacheReadTokens ?? cache.read)
+  const cacheWriteTokens = countOf(usage.cacheWriteTokens ?? usage.cache_creation_input_tokens ?? cache.cacheWriteTokens ?? cache.write)
+  const outputTokens = countOf(usage.outputTokens ?? usage.output_tokens ?? usage.completionTokens ?? usage.completion_tokens)
+  const reasoningTokens = countOf(usage.reasoningTokens ?? usage.reasoning_tokens ?? usage.reasoning_output_tokens)
+  const totalInput = input !== undefined ? input + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0) : undefined
+  const reportedTotal = countOf(usage.totalTokens ?? usage.total_tokens)
+  // 实测 ZCode 终态 usage 的 inputTokens 不含 cacheRead、totalTokens 只是 input+output 的计费口径；
+  // 上下文占用必须把缓存读/写的输入算进去（与共享契约 inputTokens=总输入的语义一致）。
+  const contextTotal = totalInput !== undefined || outputTokens !== undefined ? (totalInput ?? 0) + (outputTokens ?? 0) : undefined
+  const usedTokens = contextTotal ?? reportedTotal
+  if (usedTokens === undefined) return null
+  return {
+    usedTokens,
+    ...(totalInput !== undefined ? { inputTokens: totalInput } : {}),
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(reasoningTokens !== undefined ? { reasoningTokens } : {})
+  }
+}
+
+/** 手动压缩终态等待上限 */
+const COMPACT_TERMINAL_TIMEOUT_MS = 120_000
+
 /** zcode 模型目录（Agent 管理的模型下拉用）：cli config 各 provider 的模型键并集 + 默认模型 */
 export function listZcodeModels(): { models: string[]; defaultModel?: string } {
   return listModels()
 }
 
 export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath: string }): AgentBackend {
+  /**
+   * 离线压缩（无活会话时 runner 的入口）：拉起临时 ZcodeConnection 恢复既有会话 →
+   * setModel → subscribe → session/compact，等压缩终态并透传上下文快照，finally 安全 kill。
+   */
+  const compactOfflineSession: NonNullable<AgentBackend['compactSession']> = async ({ sessionId, workdir, model, connection, instructions, onContextUsage }) => {
+    const { nodePath, zcodePath } = getPaths()
+    const bundle = findBundle(zcodePath || undefined)
+    if (!bundle) return { ok: false, error: '找不到 zcode.cjs' }
+    const provider = ensureProviderConfig(bundle)
+    if (!provider.ok) return { ok: false, error: provider.detail }
+    const cfgCheck = ensureCliConfig()
+    if (!cfgCheck.ok) return { ok: false, error: cfgCheck.detail }
+    const cwd = workdir && fs.existsSync(workdir) ? workdir : os.tmpdir()
+    const node = resolveNode(nodePath || undefined)
+    const modelSelection = model?.trim()
+      ? buildModelSelection(model, connection, undefined, bundle)
+      : buildModelSelection(undefined, undefined, undefined, bundle)
+    const label = modelSelection?.modelId ?? (model?.trim() ? model.trim().slice(model.trim().lastIndexOf('/') + 1) : undefined)
+    const conn = new ZcodeConnection(node.path, bundle, cwd, zcodeProviderRuntimeEnv(bundle))
+    let usage: ContextUsagePatch | undefined
+    let settled = false
+    let resolveTerminal!: (result: { ok: boolean; error?: string }) => void
+    const terminal = new Promise<{ ok: boolean; error?: string }>((resolve) => { resolveTerminal = resolve })
+    const finish = (result: { ok: boolean; error?: string }) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolveTerminal(result)
+    }
+    const timer = setTimeout(
+      () => finish({ ok: false, error: `上下文压缩超时（${Math.round(COMPACT_TERMINAL_TIMEOUT_MS / 1000)}s 未收到压缩终态）` }),
+      COMPACT_TERMINAL_TIMEOUT_MS
+    )
+    timer.unref?.()
+    const report = (patch: ContextUsagePatch) => {
+      usage = usage ? { ...usage, ...patch } : patch
+      onContextUsage?.(patch)
+    }
+    const off = conn.onMessage((m: ZcodeWireMessage) => {
+      if (m.method === 'zcode.exit') {
+        const code = zcodeRecord(m.params).code
+        finish({ ok: false, error: `zcode app-server 进程退出${code != null ? ` (code ${code})` : ''}` })
+        return
+      }
+      const event = sessionEvent(m)
+      if (event) {
+        const { type, payload } = event
+        if (payload.contextUsage !== undefined) {
+          const parsed = parseZcodeContextUsage(payload.contextUsage, label)
+          if (parsed) report(parsed)
+        }
+        if (type === 'timeline' && asString(payload.timelineType) === 'context_compaction') {
+          onContextUsage?.({ compactEvent: true })
+          finish({ ok: true })
+        }
+        return
+      }
+      if (m.method === 'state.updated') {
+        const params = zcodeRecord(m.params)
+        const patch = zcodeRecord(params.patch)
+        const compacted = asString(params.reason) === 'session_compacted'
+        if (patch.contextUsage !== undefined) {
+          const parsed = parseZcodeContextUsage(patch.contextUsage, label)
+          if (parsed) report(compacted ? { ...parsed, compactEvent: true } : parsed)
+          else if (compacted) onContextUsage?.({ compactEvent: true })
+        } else if (compacted) {
+          onContextUsage?.({ compactEvent: true })
+        }
+        if (compacted) finish({ ok: true })
+        return
+      }
+      if (m.method === 'v4/telemetry/event') {
+        const telemetry = zcodeRecord(m.params)
+        if (asString(telemetry.kind) !== 'compaction.terminal') return
+        const status = asString(telemetry.status)
+        if (status === 'completed' || status === 'success') {
+          onContextUsage?.({ compactEvent: true })
+          finish({ ok: true })
+        } else {
+          finish({
+            ok: false,
+            error: asString(telemetry.errorMessage) || asString(telemetry.errorCode) || `上下文压缩失败: ${status || 'unknown'}`
+          })
+        }
+      }
+    })
+    try {
+      await conn.request('session/resume', {
+        sessionId,
+        workspace: { workspaceKey: cwd, workspacePath: cwd }
+      })
+      if (modelSelection) await setModelWithLevelFallback(conn, sessionId, modelSelection)
+      await conn.request('session/subscribe', { sessionId, deliveryKind: 'desktop-continuous' })
+      await conn.request('session/compact', {
+        sessionId,
+        ...(instructions?.trim() ? { instructions: instructions.trim() } : {})
+      })
+      const result = await terminal
+      if (!result.ok) return { ok: false, error: result.error }
+      return { ok: true, ...(usage ? { contextUsage: usage } : {}) }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    } finally {
+      clearTimeout(timer)
+      off()
+      await conn.kill().catch(() => {})
+    }
+  }
+
   return {
     id: 'zcode',
     label: 'ZCode (GLM)',
@@ -168,6 +391,9 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
     supportsResume: true,
     // forkFromSessionId 走 session/resume → session/fork → session/close → session/resume(mcpServers)
     supportsFork: true,
+    // 会话内原生上下文压缩：活会话走 BackendSession.compact，无活会话走 compactSession
+    supportsCompact: true,
+    compactSession: compactOfflineSession,
     async probe() {
       const { zcodePath, nodePath } = getPaths()
       const bundle = findBundle(zcodePath || undefined)
@@ -233,6 +459,68 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
         const waiters = [...turnEndWaiters]
         turnEndWaiters.clear()
         for (const w of waiters) w()
+      }
+      // ── 会话上下文窗口监测（ZCode 原生直报）───────────────────────────────
+      /** 最近一次上下文快照（session.compact 回执用） */
+      let latestContextUsage: ContextUsagePatch | null = null
+      /** 本回合是否已收到 CLI 直报的 contextUsage（决定回合终态是否需要目录兜底） */
+      let sawProviderContextUsage = false
+      /** 回合开口复位监测状态：兜底按"本回合无直报"判断，不跨回合锁死 */
+      const resetContextTurnState = () => {
+        sawProviderContextUsage = false
+      }
+      /** 手动压缩终态 waiter（compaction.terminal / state.updated session_compacted 唤醒） */
+      let compactWaiter: { resolve: (result: { ok: boolean; error?: string }) => void; timer: NodeJS.Timeout } | null = null
+      /** 当前生效模型名（选择成功前退回 start 入参），用于目录窗口查询与快照标注 */
+      const currentModelLabel = (): string | undefined => {
+        const raw = (selection?.modelId ?? model ?? '').trim()
+        return raw ? raw.slice(raw.lastIndexOf('/') + 1) : undefined
+      }
+      const wakeCompactWaiter = (result: { ok: boolean; error?: string }) => {
+        const waiter = compactWaiter
+        if (!waiter) return
+        compactWaiter = null
+        clearTimeout(waiter.timer)
+        waiter.resolve(result)
+      }
+      const waitCompactTerminal = (timeoutMs: number) => new Promise<{ ok: boolean; error?: string }>((resolve) => {
+        const timer = setTimeout(() => {
+          compactWaiter = null
+          resolve({ ok: false, error: `上下文压缩超时（${Math.round(timeoutMs / 1000)}s 未收到压缩终态）` })
+        }, timeoutMs)
+        timer.unref?.()
+        compactWaiter = { resolve, timer }
+      })
+      /** 上报一条实时上下文快照（provider=CLI 直报） */
+      const reportContextUsage = (patch: ContextUsagePatch, opts?: { provider?: boolean }) => {
+        latestContextUsage = patch
+        if (opts?.provider !== false && patch.usedTokens !== undefined) sawProviderContextUsage = true
+        channel()?.onContextUsage?.(patch)
+      }
+      /** 显式压缩事件（只标记，不覆盖最近快照） */
+      const emitCompactEvent = () => {
+        channel()?.onContextUsage?.({ compactEvent: true })
+      }
+      /** 回合终态兜底：本回合尚无 CLI 直报时，用终态 usage + 本地 provider 目录窗口补快照。
+       *  按快照值去重（同一 usage 可能以多个终态帧到达，甚至晚于 onTurnEnd），不按"每回合一次"锁死。 */
+      const maybeEmitUsageFallback = (rawUsage: unknown) => {
+        if (sawProviderContextUsage) return
+        const amounts = zcodeUsageAmounts(rawUsage)
+        if (!amounts) return
+        if (
+          latestContextUsage
+          && latestContextUsage.usedTokens === amounts.usedTokens
+          && latestContextUsage.inputTokens === amounts.inputTokens
+          && latestContextUsage.outputTokens === amounts.outputTokens
+        ) return
+        const label = currentModelLabel()
+        const maxTokens = resolveZcodeModelContextWindow(label, bundle)
+        // provider:false：兜底不算 CLI 实时直报，下一回合仍可再次兜底
+        reportContextUsage({
+          ...amounts,
+          ...(maxTokens !== undefined ? { maxTokens, maxTokensSource: 'catalog' as const } : {}),
+          ...(label ? { model: label } : {})
+        }, { provider: false })
       }
       /** 流式看门狗：模型偶发无限生成循环（实测 10 分钟吐 1.5MB），超限强制停止 */
       let textOverflowed = false
@@ -410,6 +698,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
         lastSegment = ''
         lastTurnError = ''
         textOverflowed = false
+        resetContextTurnState()
         turnInFlight = true
         turnActive = true
         channel()?.onBackgroundWait?.(null)
@@ -479,6 +768,8 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
         // 连接层合成的进程退出通知：回合仍在途时以错误收尾（lastTurnEnd 已置则本就无人在等）
         if (m.method === 'zcode.exit') {
           const exitError = `zcode app-server 进程退出${zcodeRecord(m.params).code != null ? ` (code ${zcodeRecord(m.params).code})` : ''}${zcodeRecord(m.params).stderr ? `：${String(zcodeRecord(m.params).stderr).slice(0, 300)}` : ''}`
+          // 等待手动压缩终态的调用方不能永远挂着：进程退出即失败收场
+          wakeCompactWaiter({ ok: false, error: exitError })
           if (lastTurnEnd && logicalOpen) {
             // 等待态（回合段已结束、还在等后台任务）收到退出：lastTurnEnd 已置、
             // 现有去重会挡住，必须在这里以错误收尾本逻辑回合，不能永远挂在等待里
@@ -501,6 +792,16 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
         const event = sessionEvent(m)
         if (event) {
           const { type, payload } = event
+          // 实时上下文占用：任一 session/event 载荷带 contextUsage 即解析上报
+          if (payload.contextUsage !== undefined) {
+            const parsed = parseZcodeContextUsage(payload.contextUsage, currentModelLabel())
+            if (parsed) reportContextUsage(parsed)
+          }
+          // 服务端时间线压缩标记（context_compaction）：显式记一次压缩
+          if (type === 'timeline' && asString(payload.timelineType) === 'context_compaction') {
+            emitCompactEvent()
+            wakeCompactWaiter({ ok: true })
+          }
           // 回合级错误（invalid_model_request 等）以 payload.error 单独下发、不带在终态里，
           // 先记住最近一条，终态无 errorMessage 时用它还原真实原因
           const turnError = zcodeRecord(payload.error)
@@ -593,6 +894,8 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
             if (payload.usage && !alreadyEnded && !swallowingStaleTurnEnd) {
               emit({ kind: 'usage', data: payload.usage })
             }
+            // 尚无实时推送时的兜底上下文快照（目录窗口，maxTokensSource='catalog'）
+            maybeEmitUsageFallback(payload.usage)
             handleTurnEnd({
               response: String(payload.response ?? ''),
               ok: payload.resultType !== 'error',
@@ -609,6 +912,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
             if (!alreadyEnded && !swallowingStaleTurnEnd && (payload.tokenCount !== undefined || payload.durationMs !== undefined)) {
               emit({ kind: 'usage', data: { tokenCount: payload.tokenCount, durationMs: payload.durationMs, toolCallCount: payload.toolCallCount } })
             }
+            if (payload.usage !== undefined) maybeEmitUsageFallback(payload.usage)
             handleTurnEnd({
               response: currentText,
               ok: !failed && !interrupted,
@@ -672,13 +976,42 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
           return
         }
         if (m.method === 'state.updated') {
-          const status = zcodeRecord(zcodeRecord(m.params).patch).status
+          const params = zcodeRecord(m.params)
+          const patch = zcodeRecord(params.patch)
+          const reason = asString(params.reason)
+          const compacted = reason === 'session_compacted'
+          // state.updated 的 patch.contextUsage 是实时占用主通道
+          if (patch.contextUsage !== undefined) {
+            const parsed = parseZcodeContextUsage(patch.contextUsage, currentModelLabel())
+            if (parsed) reportContextUsage(compacted ? { ...parsed, compactEvent: true } : parsed)
+            else if (compacted) emitCompactEvent()
+          } else if (compacted) {
+            emitCompactEvent()
+          }
+          // 压缩成功终态：唤醒等待中的手动压缩（无论有没有上下文快照）
+          if (compacted) wakeCompactWaiter({ ok: true })
+          const status = patch.status
           if (status) emit({ kind: 'status', text: `session:${status}` })
           return
         }
         if (m.method === 'v4/telemetry/event') {
           const telemetry = zcodeRecord(m.params)
           const kind: string = String(telemetry.kind ?? '')
+          if (kind === 'compaction.terminal') {
+            // 手动压缩的终态事实：成功发压缩事件并唤醒 waiter，失败/中断把原因回给调用方
+            if (telemetry.usage !== undefined) maybeEmitUsageFallback(telemetry.usage)
+            const status = asString(telemetry.status)
+            if (status === 'completed' || status === 'success') {
+              emitCompactEvent()
+              wakeCompactWaiter({ ok: true })
+            } else {
+              wakeCompactWaiter({
+                ok: false,
+                error: asString(telemetry.errorMessage) || asString(telemetry.errorCode) || `上下文压缩失败: ${status || 'unknown'}`
+              })
+            }
+            return
+          }
           if (kind === 'turn.terminal') {
             // 备用终态信号：若尚未触发 handleTurnEnd。新版 CLI 不少失败（如
             // CONFIGURATION_ERROR "Select a model before continuing"）只走 telemetry
@@ -689,6 +1022,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
               if (u && !swallowingStaleTurnEnd && (u.tokenCount || u.durationMs)) {
                 emit({ kind: 'usage', data: { tokenCount: u.tokenCount, durationMs: u.durationMs, toolCallCount: u.toolCallCount } })
               }
+              if (telemetry.usage !== undefined) maybeEmitUsageFallback(telemetry.usage)
               handleTurnEnd({
                 response: currentText,
                 ok: telemetry.status === 'success',
@@ -831,6 +1165,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
         lastTurnEnd = null
         lastTurnError = ''
         textOverflowed = false
+        resetContextTurnState()
         turnActive = true
         turnInFlight = true
         logicalOpen = true
@@ -848,6 +1183,24 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
         turnScoped: true,
         // 逃生舱（与 onLaunch 句柄同一实现）：runner.completeBackgroundWait 的会话级出口
         completeBackgroundWait,
+        // 空闲态原生压缩：session/compact → 等 compaction.terminal 或 state.updated(session_compacted)
+        async compact(instructions?: string) {
+          if (turnActive || turnInFlight) return { ok: false, error: '当前回合仍在进行，请待回合结束后再压缩上下文' }
+          if (compactWaiter) return { ok: false, error: '正在压缩会话上下文，请稍候' }
+          const waiting = waitCompactTerminal(COMPACT_TERMINAL_TIMEOUT_MS)
+          try {
+            await conn.request('session/compact', {
+              sessionId,
+              ...(instructions?.trim() ? { instructions: instructions.trim() } : {})
+            })
+          } catch (error) {
+            // 请求被拒（不支持/会话不可压缩）：立刻唤醒 waiter，返回可行动错误
+            wakeCompactWaiter({ ok: false, error: error instanceof Error ? error.message : String(error) })
+          }
+          const result = await waiting
+          if (!result.ok) return { ok: false, error: result.error }
+          return { ok: true, ...(latestContextUsage ? { contextUsage: latestContextUsage } : {}) }
+        },
         async send(content: string, turnStamp?: BackendTurnStamp, opts?: { thinking?: ThinkingLevel; thinkingProtocol?: string }) {
           // 新回合先立新通道：旧通道连同它的身份一起作废，旧回合的迟到消息带不回新回合
           setTurn(turnStamp)
@@ -913,6 +1266,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
           lastTurnEnd = null
           lastTurnError = ''
           textOverflowed = false
+          resetContextTurnState()
           if (!continuingBgWait) delegationScanAccum = ''
           turnActive = true
           turnInFlight = true
