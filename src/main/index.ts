@@ -269,18 +269,14 @@ function resolveRendererHtml(): { devUrl?: string; htmlPath: string; hotVersionD
   }
 }
 
-/** 订阅配额小窗「打开订阅管理页」：主窗口不在则重建，加载完成后导航到订阅页；已存在则前置焦点直达 */
 function openUsageView(): void {
   if (!mainWindow || mainWindow.isDestroyed()) {
     createWindow()
     mainWindow?.webContents.once('did-finish-load', () => {
-      mainWindow?.webContents.send('app:navigate', 'subscriptions')
     })
     return
   }
   focusMainWindow()
-  mainWindow.webContents.send('app:navigate', 'subscriptions')
-}
 function createWindow() {
   const themeSource: 'dark' | 'light' | 'system' =
     settings?.theme === 'dark' || settings?.theme === 'light' ? settings.theme : 'system'

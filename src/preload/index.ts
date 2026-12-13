@@ -25,7 +25,6 @@ import type {
   SkillsFromUrlResult,
   SkillsShEntry
 } from '../shared/extensions'
-import type { AgentDeckApi, AgentInfo, AgentModelCatalog, AgentRevisionRecord, FamilyNoteAddInput, FamilyNoteDeleteInput, FamilyNoteMutationResult, FamilyNotesListResult, FamilyNotesSnapshot, FamilyNoteToggleLockInput, FamilyNoteUpdateInput, FileDiffResult, GoalCheckpointInput, GoalCreateInput, IpcResult, IssueForkInput, IssueForkResult, IssueTransferInput, IssueTransferPreview, IssueTransferResult, MeetingCreateInput, PendingFollowUpAddInput, PendingFollowUpAddResult, PermissionRequest, PresetInfo, RuleScope, SendFollowUpNowInput, SendFollowUpNowResult, SidecarSnapshot, TaskCreateInput, UpdateChannel, UpdateStateSnapshot, WorkerReviewRecord, WorkerReviewSummary, WorktreePruneOptions, WorkspaceEntriesResult, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult } from '../shared/contracts'
 import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, OAuthStatusResult, PresetProbeResult, QuotaWidgetState, SubscriptionAccountView, SubscriptionProvider } from '../shared/subscriptions'
 
 // 就绪屏障（启动契约，与主进程 initMain 的 app:ready 对应）：窗口先出、壳先画，
@@ -405,23 +404,6 @@ const api: AgentDeckApi = {
     browse: (id: string): Promise<{ assets: DiscoveredAsset[] }> => invoke('sources:browse', id),
     listSkills: (): Promise<{ groups: SkillDiscoveryGroup[] }> => invoke('sources:list-skills'),
     importSkill: (id: string, relPath: string): Promise<{ name: string }> => invoke('sources:import-skill', id, relPath)
-  },
-  familyNotes: {
-    list: (familyId: string): Promise<FamilyNotesListResult> => invoke('family-notes:list', familyId),
-    add: (input: FamilyNoteAddInput): Promise<FamilyNoteMutationResult> => invoke('family-notes:add', input),
-    update: (input: FamilyNoteUpdateInput): Promise<FamilyNoteMutationResult> => invoke('family-notes:update', input),
-    delete: (input: FamilyNoteDeleteInput): Promise<FamilyNoteMutationResult> => invoke('family-notes:delete', input),
-    toggleLock: (input: FamilyNoteToggleLockInput): Promise<FamilyNoteMutationResult> => invoke('family-notes:toggle-lock', input),
-    onUpdated: (cb: (snapshot: FamilyNotesSnapshot) => void): (() => void) => {
-      const listener = (_e: unknown, snapshot: FamilyNotesSnapshot) => cb(snapshot)
-      ipcRenderer.on('family-notes:updated', listener)
-      return () => ipcRenderer.removeListener('family-notes:updated', listener)
-    },
-    onDeleted: (cb: (familyId: string) => void): (() => void) => {
-      const listener = (_e: unknown, familyId: string) => cb(familyId)
-      ipcRenderer.on('family-notes:deleted', listener)
-      return () => ipcRenderer.removeListener('family-notes:deleted', listener)
-    }
   },
   quotaWidget: {
     getState: (): Promise<QuotaWidgetState> => invoke('quota-widget:state'),

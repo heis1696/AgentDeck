@@ -1,6 +1,4 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Activity, AlertTriangle, CheckCircle2, CircleAlert, Coins, Gauge, RefreshCw, Server, Timer, Users } from 'lucide-react'
-import { bridge, fmtDuration, fmtTime, fmtTokens } from '../api'
 import { PageHeader } from '../ui/PageHeader'
 import { EmptyState } from '../ui/EmptyState'
 import type { AnalyticsSummary, UsageAggregate } from '../../../shared/types'
@@ -426,6 +424,11 @@ export function UsageView() {
       </div>}
       {total.runs === 0 && <div className="data-state-banner data-state-empty" role="status"><Gauge size={14} /><span>「{RANGE_LABEL[scope]}」没有用量记录。</span></div>}
       <section className="us-hero">
+        <div className="us-section-head">
+          <span className="us-section-icon" aria-hidden><Activity size={13} /></span>
+          <h2>运行与消耗概览</h2>
+          <span className="us-scope-pill">统计范围 · {RANGE_LABEL[scope]}</span>
+        </div>
         <div className="us-stats">
           <div className="us-stat us-stat-lead">
             <div className="us-stat-top">

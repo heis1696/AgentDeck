@@ -514,7 +514,11 @@ export function QuotaWidgetApp() {
           >
             {widgetState.pinned ? <Pin size={13} aria-hidden="true" /> : <PinOff size={13} aria-hidden="true" />}
           </button>
+<<<<<<< HEAD
           <button type="button" className="qw-icon-btn" aria-label="打开订阅管理页" title="打开订阅管理页" onClick={() => void quotaWidgetOpenUsageView()}>
+=======
+          <button type="button" className="qw-icon-btn" aria-label="打开完整用量页" title="打开完整用量页" onClick={() => void quotaWidgetOpenUsageView()}>
+>>>>>>> agentdeck/t_mxkvp5cg_a52d6fd5c44b_c5
             <ExternalLink size={13} aria-hidden="true" />
           </button>
           <button type="button" className="qw-icon-btn" aria-label="隐藏小窗" title="隐藏小窗" onClick={() => void quotaWidgetClose()}>
@@ -593,7 +597,11 @@ export function QuotaWidgetApp() {
               <button type="button" className="btn btn-sm" disabled={busyScan || !api} onClick={() => void scanLocal()}>
                 <FolderSearch size={12} className={busyScan ? 'spin' : ''} aria-hidden="true" /> 扫描本机
               </button>
+<<<<<<< HEAD
               <button type="button" className="btn btn-sm primary" onClick={() => void quotaWidgetOpenUsageView()}>打开订阅页接入</button>
+=======
+              <button type="button" className="btn btn-sm primary" onClick={() => void quotaWidgetOpenUsageView()}>打开用量页接入</button>
+>>>>>>> agentdeck/t_mxkvp5cg_a52d6fd5c44b_c5
             </div>
           </div>
         ) : (

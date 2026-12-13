@@ -17,7 +17,6 @@ import { TabBar } from './components/TabBar'
 import { BoardView } from './components/BoardView'
 import { IssuesView } from './components/IssuesView'
 import { QuickCreateModal } from './components/QuickCreateModal'
-import { ListTodo, Kanban, Gauge, Settings, Search, Plus, Command, AlarmClock, Layers, Users, FolderKanban, PictureInPicture2, ShieldCheck, Sun, Moon } from 'lucide-react'
 import { ToastHost } from './ui/Toasts'
 import { ConfirmHost } from './ui/Confirm'
 import { TriageBar } from './ui/TriageBar'
@@ -113,7 +112,6 @@ export function App() {
     }).catch(() => {})
     return subscribeQuotaWidgetState((state) => setQuotaWidgetOpen(state.open))
   }, [widgetSupported])
-  // 主进程导航广播（小窗「打开订阅管理页」→ app:navigate 'subscriptions'）：合法 UiView 才导航
   useEffect(() => subscribeAppNavigate((target) => {
     if ((UI_VIEWS as readonly string[]).includes(target)) ui.navigate(target as UiView)
   }), [])

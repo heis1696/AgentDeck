@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 import { dangerousQuotaWindows, quotaWindowIsDangerous } from '../../../../shared/subscriptions'
 import type { AgyAccountStatus, AgySwitchSessionView, QuotaWindow, SubscriptionAccountView, SubscriptionProvider, SubscriptionSource } from '../../../../shared/subscriptions'
 
@@ -11,6 +12,17 @@ import type { AgyAccountStatus, AgySwitchSessionView, QuotaWindow, SubscriptionA
 export const PROVIDER_ORDER: readonly SubscriptionProvider[] = ['antigravity', 'claude', 'codex', 'kimi', 'glm', 'deepseek']
 const KNOWN_PROVIDERS = new Set<string>(PROVIDER_ORDER)
 
+=======
+import { quotaWindowIsDangerous } from '../../../../shared/subscriptions'
+import type { AgyAccountStatus, AgySwitchSessionView, QuotaWindow, SubscriptionProvider, SubscriptionSource } from '../../../../shared/subscriptions'
+
+/**
+ * 订阅展示共享元数据与纯函数：SubscriptionPanel 与下一轮「快捷用量小窗」
+ * 都从这里取厂商配色、来源文案与配额换算，保证两处展示口径一致。
+ * 全部为无副作用的纯函数/常量，禁止在这里发请求或读桥。
+ */
+
+>>>>>>> agentdeck/t_mxkvp5cg_a52d6fd5c44b_c5
 /** 厂商元数据：label 与存储的账号 label 前缀一致（用于去前缀），shortLabel 供紧凑卡片 */
 export const PROVIDER_META: Record<SubscriptionProvider, { label: string; shortLabel: string; hue: string }> = {
   claude: { label: 'Claude', shortLabel: 'Claude', hue: 'var(--backend-hue-3)' },
@@ -90,6 +102,7 @@ export function formatQuotaPercentText(window: QuotaWindow): string {
   }
   return window.remainingPercent !== null ? `剩余 ${window.remainingPercent}%` : '—'
 }
+<<<<<<< HEAD
 
 export interface ProviderAccountGroup {
   provider: SubscriptionProvider
@@ -181,3 +194,5 @@ export function saveCollapsedProviders(collapsed: ReadonlySet<SubscriptionProvid
     // 隐私模式或存储受限时静默降级，不阻断折叠交互
   }
 }
+=======
+>>>>>>> agentdeck/t_mxkvp5cg_a52d6fd5c44b_c5
