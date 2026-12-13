@@ -10,12 +10,15 @@ import type { TaskRunner } from './runner'
 import type { BackendSession, BackendTurnResult } from './backends/types'
 import {
   childReportEntry,
+  buildEarlyFailureFeedback,
   buildRejectionFeedbackPrompt,
   buildRejectNotice,
   buildReportFeedback,
+  formatPendingChildrenNotice,
   budgetTailFeedback,
   policyRejectionPrompt,
   buildMcpReportFeedback,
+  buildMcpEarlyFailureFeedback,
   buildMcpRejectionFeedbackPrompt,
   buildMcpPolicyRejectionPrompt,
   sparseScopeFailureNote,
@@ -29,7 +32,8 @@ import {
   CHILD_SUMMARY_BODY_PREFIX,
   childSummaryPrompt,
   DELEGATE_REJECT_EXCERPT_MARK,
-  REPORT_INLINE_MAX
+  REPORT_INLINE_MAX,
+  type PendingChildSummary
 } from './prompts'
 import {
   branchExists,
@@ -996,7 +1000,7 @@ export async function runDelegationLoop(
   // 若不回灌它会在「等回灌」的幻觉里干等（实际事故：派给队长 claude/codex 被跳过，单子永远不出现）。
   let rejectedFeedbacks = 0
   const rosterText = subs.map((a) => `${a.name}（${a.backend}）`).join('、') || '当前为空'
-  const feedbackRejections = async (): Promise<boolean> => {
+  const feedbackRejections = async (pendingSummaries?: PendingChildSummary[]): Promise<boolean> => {
     if (!active()) return false
     const rejects = pendingRejections()
     const policyOnly = rejects.length > 0 && rejects.every((reason) => /防环拒单|委派层级已达上限|全链委派轮数预算已耗尽/.test(stripRejectExcerpt(reason)))
@@ -1006,8 +1010,8 @@ export async function runDelegationLoop(
     try {
       const anchor = ctx.buildTurnAnchor?.({ remainingRounds: Math.max(0, budget - round) }) ?? ''
       const promptText = isMcp
-        ? buildMcpRejectionFeedbackPrompt(rejects, rosterText, anchor || undefined)
-        : (anchor ? `${buildRejectionFeedbackPrompt(rejects, rosterText)}\n\n${anchor}` : buildRejectionFeedbackPrompt(rejects, rosterText))
+        ? buildMcpRejectionFeedbackPrompt(rejects, rosterText, anchor || undefined, pendingSummaries)
+        : (anchor ? `${buildRejectionFeedbackPrompt(rejects, rosterText, pendingSummaries)}\n\n${anchor}` : buildRejectionFeedbackPrompt(rejects, rosterText, pendingSummaries))
       const turn = await runner.sendTurn(taskId, session, promptText, runId)
       if (!active()) return false
       if (!turn.ok) throw new Error(turn.error || '回灌回合失败')
@@ -1036,6 +1040,12 @@ export async function runDelegationLoop(
     const tail = await runner.takeEarlySpawns(taskId, runId)
     if (!active()) return
     const tailChildren = new Map<string, DelegateCall>()
+    // 提前失败返回残留的在途单先收编（保序并入并清空 pendingChildren），再并入本回合的
+    // 流式提前建单——预算收尾是循环最后的统一回灌点，不允许任何未汇报子单在此漏单。
+    for (const [id, call] of pendingChildren) {
+      if (store.get(id)) tailChildren.set(id, call)
+    }
+    pendingChildren.clear()
     for (const entry of tail.entries) {
       if (entry.childId && store.get(entry.childId)) tailChildren.set(entry.childId, entry.call)
     }
@@ -1093,7 +1103,8 @@ export async function runDelegationLoop(
     const tailEntries: string[] = []
     const tailMcpReports: McpActiveReportEntry[] = []
     const tailSeq = new Map<string, number>()
-    let seq = allChildren.length
+    // 单号顺延已报告子单之后：提前失败返回会消耗单号，allChildren（含在途单）不再等于已报告数
+    let seq = reportedChildren.size
     for (const [id, call] of tailChildren) {
       const c = store.get(id)
       if (!c || (c.status !== 'done' && c.status !== 'failed' && c.status !== 'cancelled')) continue
@@ -1141,7 +1152,7 @@ export async function runDelegationLoop(
       const workerLabel = call?.to ?? c.agentId ?? c.backend
       tailMcpReports.push({ seq, childId: id, worker: workerLabel, title: c.title, status: c.status, fullText: fullBody, ...(copyRel ? { copyPath: copyRel } : {}), reviewable: c.status === 'done' })
       tailEntries.push(childReportEntry(workerLabel, c.status, seq, body))
-      allChildren.push(id)
+      if (!allChildren.includes(id)) allChildren.push(id)
     }
     if (!tailEntries.length) return
     // 与主循环同款：预算收尾回灌前先把已终态（done/failed）子单的干净 worktree 提前归池
@@ -1239,6 +1250,20 @@ export async function runDelegationLoop(
     }
   }
 
+  // ---- 提前失败返回状态机 ----
+  // pendingChildren 保序存放所有尚未汇报给领队的子单。批次唤醒后若仍有子单在途而本批
+  // 存在 failed 单，只把失败单先行回灌（附「尚未汇总的其它派单」说明，防误判全部完成、
+  // 误重派在途单或提前输出最终总结）；其余单留在池中等全部终态后统一回灌。
+  // collectBudgetTail 收编残留，保证预算收尾不漏单。
+  const pendingChildren = new Map<string, DelegateCall>()
+  const buildPendingSummaries = (): PendingChildSummary[] => [...pendingChildren.entries()].map(([id, call]) => {
+    const c = store.get(id)
+    const worker = call?.to ?? c?.agentId ?? c?.backend ?? ''
+    // worker 与标题都过协议字面量转义（防 M4 注入面），标题折叠换行成单行
+    const title = (c?.title ?? call?.prompt ?? '').replace(/\s+/g, ' ').trim()
+    return { worker: escapeProtocolLiterals(worker), title: escapeProtocolLiterals(title), status: c?.status ?? 'queued' }
+  })
+
   for (;;) {
     if (!active()) return abandoned()
     if (round >= budget) {
@@ -1265,7 +1290,8 @@ export async function runDelegationLoop(
     }
     if (!fresh.length && !early.entries.length) {
       // 全部派单已在流式阶段处理且无一建单：把拒单原因回灌，让领队当场改派
-      if (await feedbackRejections()) continue
+      //（有在途单时附「尚未汇总的其它派单」名单，防止领队误以为全部结束）
+      if (await feedbackRejections(pendingChildren.size ? buildPendingSummaries() : undefined)) continue
       const councilTurn = await ctx.resolvePendingCouncils?.()
       if (councilTurn?.handled) {
         if (!active()) return abandoned()
@@ -1273,73 +1299,106 @@ export async function runDelegationLoop(
         finalResponse = councilTurn.response ?? finalResponse
         continue
       }
-      break
+      // 零新单但仍有未汇报的在途单：不退出、不计轮，直接进入下方等待
+      if (!pendingChildren.size) break
     }
-    const nextRound = round + 1
-    const roundChildren = new Map<string, DelegateCall>()
-    // 已受理（建出子单）的派单 key：扫尾时区分「已受理/已有具名拒单/静默丢失」
-    const acceptedKeys = new Set<string>()
-    for (const entry of early.entries) {
-      if (entry.childId && store.get(entry.childId)) {
-        roundChildren.set(entry.childId, entry.call)
-        acceptedKeys.add(`${entry.call.to}\n${entry.call.prompt}`)
+    if (fresh.length || early.entries.length) {
+      const nextRound = round + 1
+      const roundChildren = new Map<string, DelegateCall>()
+      // 已受理（建出子单）的派单 key：扫尾时区分「已受理/已有具名拒单/静默丢失」
+      const acceptedKeys = new Set<string>()
+      for (const entry of early.entries) {
+        if (entry.childId && store.get(entry.childId)) {
+          roundChildren.set(entry.childId, entry.call)
+          acceptedKeys.add(`${entry.call.to}\n${entry.call.prompt}`)
+        }
       }
-    }
-    let lostSpawns = 0
-    if (fresh.length) {
-      note(`第 ${nextRound} 轮派发：${fresh.map((c) => `${c.to}${c.reason ? `（${c.reason}）` : ''}`).join('、')}${early.entries.length ? `（另有 ${early.entries.length} 单已在流式中提前接单）` : ''}`)
+      let lostSpawns = 0
+      if (fresh.length) {
+        note(`第 ${nextRound} 轮派发：${fresh.map((c) => `${c.to}${c.reason ? `（${c.reason}）` : ''}`).join('、')}${early.entries.length ? `（另有 ${early.entries.length} 单已在流式中提前接单）` : ''}`)
+        for (const call of fresh) {
+          let child: Task | null = null
+          try {
+            child = await runner.spawnDelegateChild(taskId, call, runId)
+          } catch (error) {
+            // 建单通道异常不得连累整批：该单具名拒单走回执通道，其余派单照常受理
+            lostSpawns++
+            runner.recordDelegateRejection(taskId, `to="${call.to}"：建单异常（${error instanceof Error ? error.message : String(error)}），本单未执行`, { to: call.to, prompt: call.prompt })
+            continue
+          }
+          if (!active()) return abandoned()
+          if (child) {
+            roundChildren.set(child.id, call)
+            acceptedKeys.add(`${call.to}\n${call.prompt}`)
+          }
+        }
+      } else {
+        note(`第 ${nextRound} 轮：${early.entries.length} 个子任务已在流式中提前接单`)
+      }
+      // 逐单受理扫尾：既没建出子单、又没有具名拒单的派单 = 静默丢失（历史事故：seenKeys
+      // 先登记 + 建单静默失败 → 回合末被「已处理」过滤整单无痕）。补具名拒单走既有回执
+      // 通道，让「每一单要么有报告、要么有拒单」成为不变量。
       for (const call of fresh) {
-        let child: Task | null = null
-        try {
-          child = await runner.spawnDelegateChild(taskId, call, runId)
-        } catch (error) {
-          // 建单通道异常不得连累整批：该单具名拒单走回执通道，其余派单照常受理
-          lostSpawns++
-          runner.recordDelegateRejection(taskId, `to="${call.to}"：建单异常（${error instanceof Error ? error.message : String(error)}），本单未执行`, { to: call.to, prompt: call.prompt })
-          continue
-        }
-        if (!active()) return abandoned()
-        if (child) {
-          roundChildren.set(child.id, call)
-          acceptedKeys.add(`${call.to}\n${call.prompt}`)
-        }
+        const key = `${call.to}\n${call.prompt}`
+        if (acceptedKeys.has(key)) continue
+        if (runner.delegateRejectionRecorded?.(taskId, runId, key)) continue
+        lostSpawns++
+        runner.recordDelegateRejection(taskId, `to="${call.to}"：建单未成功且无拒单原因（系统侧异常），本单未执行`, { to: call.to, prompt: call.prompt })
       }
-    } else {
-      note(`第 ${nextRound} 轮：${early.entries.length} 个子任务已在流式中提前接单`)
+      if (lostSpawns) note(`⚠ ${lostSpawns} 条派单未建成单（原因见拒单回灌），已具名回灌领队`)
+      if (!roundChildren.size) {
+        if (round === 0) round = 1
+        // 本轮新建的派单全部被护栏拒绝：回灌原因让领队改派，而不是静默结束这轮
+        if (await feedbackRejections(pendingChildren.size ? buildPendingSummaries() : undefined)) continue
+        // 本批零建单但仍有在途单：不退出，进入下方等待它们的终态
+        if (!pendingChildren.size) break
+      } else {
+        round = nextRound
+        ctx.onRoundChange?.(round)
+        const childIds = [...roundChildren.keys()]
+        allChildren.push(...childIds)
+        // 新单登记进未汇报池（保序）；allChildren 已含（去重语义由注册路径唯一性保证）
+        for (const id of childIds) pendingChildren.set(id, roundChildren.get(id)!)
+        pushTask(taskId)
+      }
     }
-    // 逐单受理扫尾：既没建出子单、又没有具名拒单的派单 = 静默丢失（历史事故：seenKeys
-    // 先登记 + 建单静默失败 → 回合末被「已处理」过滤整单无痕）。补具名拒单走既有回执
-    // 通道，让「每一单要么有报告、要么有拒单」成为不变量。
-    for (const call of fresh) {
-      const key = `${call.to}\n${call.prompt}`
-      if (acceptedKeys.has(key)) continue
-      if (runner.delegateRejectionRecorded?.(taskId, runId, key)) continue
-      lostSpawns++
-      runner.recordDelegateRejection(taskId, `to="${call.to}"：建单未成功且无拒单原因（系统侧异常），本单未执行`, { to: call.to, prompt: call.prompt })
-    }
-    if (lostSpawns) note(`⚠ ${lostSpawns} 条派单未建成单（原因见拒单回灌），已具名回灌领队`)
-    if (!roundChildren.size) {
-      if (round === 0) round = 1
-      // 本轮新建的派单全部被护栏拒绝：回灌原因让领队改派，而不是静默结束这轮
-      if (await feedbackRejections()) continue
-      break
-    }
-    round = nextRound
-    ctx.onRoundChange?.(round)
-    const childIds = [...roundChildren.keys()]
-    allChildren.push(...childIds)
-    pushTask(taskId)
 
-    // 等待本轮子任务全部终态（提前建的单可能早已完成，等待即刻通过）
+    // ---- 等待在途子单（提前失败返回状态机）----
+    // 500ms 轮询 pendingChildren（含本批新单与此前尚未汇报的在途单）。唤醒条件：
+    // ① 全部终态 → 完整回灌；② 任一单 failed 且仍有在途 → 只把失败单提前回灌；
+    // ③ 运行已不再归属本循环 → active() 早退。
+    const isTerminal = (s: Task['status'] | undefined) => s === undefined || s === 'done' || s === 'failed' || s === 'cancelled'
+    let deliverIds: string[] = []
+    let isEarlyFailureReturn = false
     await new Promise<void>((resolve) => {
       const check = () => {
-        const states = childIds.map((id) => store.get(id)?.status)
-        if (!active() || states.every((s) => s === undefined || s === 'done' || s === 'failed' || s === 'cancelled')) resolve()
-        else setTimeout(check, 1500)
+        const pendingIds = [...pendingChildren.keys()]
+        if (!active() || !pendingIds.length
+          || pendingIds.every((id) => isTerminal(store.get(id)?.status))
+          || pendingIds.some((id) => store.get(id)?.status === 'failed')) resolve()
+        else setTimeout(check, 500)
       }
       check()
     })
     if (!active()) return abandoned()
+    {
+      const pendingIds = [...pendingChildren.keys()]
+      const allTerminal = pendingIds.every((id) => isTerminal(store.get(id)?.status))
+      const failedIds = pendingIds.filter((id) => store.get(id)?.status === 'failed')
+      // 仍有在途单而本批出现失败：只把失败单先行回灌（isEarlyFailureReturn），
+      // 其余单留在 pendingChildren 等全部终态后统一回灌
+      isEarlyFailureReturn = !allTerminal && failedIds.length > 0
+      deliverIds = isEarlyFailureReturn ? failedIds : pendingIds
+    }
+    if (!deliverIds.length) continue
+    const deliverCalls = new Map<string, DelegateCall>()
+    for (const id of deliverIds) {
+      const call = pendingChildren.get(id)
+      if (call) deliverCalls.set(id, call)
+      pendingChildren.delete(id)
+    }
+    // 单号顺延已报告子单之后：提前失败返回会消耗单号；无提前返回时与原 idx+1 编号等价
+    const seqBase = reportedChildren.size
 
     // multica「nothing silently discarded」：队员终态（含 failed）即把 worktree 改动 commitAll
     // 落盘到其工作分支，不等集成期——此后即便领队被替换/取消（本循环任何一步早退），
@@ -1349,8 +1408,7 @@ export async function runDelegationLoop(
     // 落盘失败绝不静默（P0：稀疏树 add 曾整批拒收+调用方无视返回值=成果全丢）：具名
     // 时间线注记 + 回灌报告标记（commitLosses 随下方报告组装进正文），现场保留。
     const commitLosses = new Map<string, string>()
-    for (let idx = 0; idx < childIds.length; idx++) {
-      const id = childIds[idx]
+    for (const id of deliverIds) {
       const c = store.get(id)
       if (!c?.worktree || !c.workdir || (c.status !== 'done' && c.status !== 'failed')) continue
       const landed = await commitAllDetailed(c.workdir, `agentdeck: ${c.title}`)
@@ -1358,7 +1416,7 @@ export async function runDelegationLoop(
       if (landed.failed) commitLosses.set(id, landed.reason)
     }
     for (const [id, reason] of commitLosses) {
-      note(`⚠ 单 #${childIds.indexOf(id) + 1} 的 worktree 改动落盘失败：${reason}——改动未提交到工作分支，现场保留；已随报告标记`)
+      note(`⚠ 单 #${seqBase + deliverIds.indexOf(id) + 1} 的 worktree 改动落盘失败：${reason}——改动未提交到工作分支，现场保留；已随报告标记`)
     }
 
     // ---- 全文双落（队员终态即执行，不随摘要回灌的成败）：完整 result 同时落到
@@ -1367,11 +1425,11 @@ export async function runDelegationLoop(
     // 持真实副本路径指引回权威层）。副本先行落盘（权威层），评论只是第二通道；
     // 评论未送达（返回 null）必须留痕降级，绝不静默丢弃。
     const fullTextEntries = new Map<string, { seq: number; issueOk: boolean; copyPath: string; fullBody: string }>()
-    for (let idx = 0; idx < childIds.length; idx++) {
-      const id = childIds[idx]
+    for (let idx = 0; idx < deliverIds.length; idx++) {
+      const id = deliverIds[idx]
       const c = store.get(id)
       if (!c || (c.status !== 'done' && c.status !== 'failed' && c.status !== 'cancelled')) continue
-      const seq = idx + 1
+      const seq = seqBase + idx + 1
       const fullBody = c.status === 'done'
         ? (c.result ?? '').trim() || '（无最终输出）'
         : `状态 ${c.status}${c.error ? ': ' + c.error : ''}`
@@ -1407,15 +1465,15 @@ export async function runDelegationLoop(
     // 总结仍超长都只按 C 行为回退并注明原因，绝不循环重试。
     const summaryBodies = new Map<string, string>()
     const summaryFallbackNotes = new Map<string, string>()
-    for (let idx = 0; idx < childIds.length; idx++) {
-      const id = childIds[idx]
+    for (let idx = 0; idx < deliverIds.length; idx++) {
+      const id = deliverIds[idx]
       const c = store.get(id)
-      const call = roundChildren.get(id)
+      const call = deliverCalls.get(id)
       if (!c || c.status !== 'done' || call?.summary !== true) continue
       const fullResult = (c.result ?? '').trim()
       if (!fullResult || countCodepoints(fullResult) <= REPORT_INLINE_MAX) continue
       if (!active()) return abandoned()
-      const seq = idx + 1
+      const seq = seqBase + idx + 1
       let turn: BackendTurnResult | null | undefined
       try {
         turn = await ctx.sendChildSummaryTurn?.(id, childSummaryPrompt())
@@ -1443,16 +1501,16 @@ export async function runDelegationLoop(
     const childSeqMap = new Map<string, number>()
     const reportEntries: string[] = []
     const roundMcpReports: McpActiveReportEntry[] = []
-    for (let idx = 0; idx < childIds.length; idx++) {
-      const id = childIds[idx]
+    for (let idx = 0; idx < deliverIds.length; idx++) {
+      const id = deliverIds[idx]
       const c = store.get(id)
       if (!c) {
-        reportEntries.push(childReportEntry('worker', 'cancelled', idx + 1, 'Task was removed'))
+        reportEntries.push(childReportEntry('worker', 'cancelled', seqBase + idx + 1, 'Task was removed'))
         continue
       }
       reportedChildren.set(id, c)
-      const call = roundChildren.get(id)
-      const seq = idx + 1
+      const call = deliverCalls.get(id)
+      const seq = seqBase + idx + 1
       childSeqMap.set(id, seq)
       let gitSection: string | null = null
       if (c.status === 'done' && c.worktree && c.workdir) {
@@ -1495,8 +1553,8 @@ export async function runDelegationLoop(
     // 留现场）；cancelled 不在此列（现场保留契约不变）；集成仍按分支合并——归池只 detach
     // 不删分支，集成分支合并不受影响；崩溃恢复与现状一致（同一 releaseWorktreeToPool
     // 通道，owner=池标记 + poolProcess，启动清扫照旧回收）。归池成败与原因都落时间线。
-    for (let idx = 0; idx < childIds.length; idx++) {
-      const id = childIds[idx]
+    for (let idx = 0; idx < deliverIds.length; idx++) {
+      const id = deliverIds[idx]
       const c = reportedChildren.get(id)
       if (!c?.worktree || !c.workdir || (c.status !== 'done' && c.status !== 'failed')) continue
       const capturedChild: TaskExpectation = {
@@ -1506,7 +1564,7 @@ export async function runDelegationLoop(
       }
       const operation = store.claimGitOperation([{ id, expected: capturedChild }])
       if (!operation) {
-        note(`⚠ 单 #${idx + 1} 的执行状态已变化，跳过提前归池`)
+        note(`⚠ 单 #${seqBase + idx + 1} 的执行状态已变化，跳过提前归池`)
         continue
       }
       try {
@@ -1526,9 +1584,9 @@ export async function runDelegationLoop(
           }
         })
         if (reclaimed.ok && reclaimed.status === 'pooled') {
-          note(`单 #${idx + 1} worktree 已提前归池（下一轮派单秒级换基线复用；集成仍按分支合并）`)
+          note(`单 #${seqBase + idx + 1} worktree 已提前归池（下一轮派单秒级换基线复用；集成仍按分支合并）`)
         } else {
-          note(`⚠ 单 #${idx + 1} 提前归池未成（${reclaimed.reason ?? reclaimed.status}），现场按既有回收语义处理`)
+          note(`⚠ 单 #${seqBase + idx + 1} 提前归池未成（${reclaimed.reason ?? reclaimed.status}），现场按既有回收语义处理`)
         }
       } finally {
         store.releaseGitOperation(operation)
@@ -1548,35 +1606,60 @@ export async function runDelegationLoop(
       rejectNotice = buildRejectNotice(rideAlongRejects, rosterText)
     }
     ctx.setMcpActiveReports?.(roundMcpReports)
-    const roundAnchor = ctx.buildTurnAnchor?.({
-      remainingRounds: Math.max(0, budget - round),
-      activeReportSeqs: roundMcpReports.filter((r) => r.reviewable).map((r) => r.seq)
-    }) ?? ''
-    const feedbackPrompt = isMcp
-      ? buildMcpReportFeedback(report, rejectNotice, { mode: rejectNotice ? 'rejects' : 'normal', anchor: roundAnchor || undefined })
-      : (roundAnchor ? `${buildReportFeedback(report, rejectNotice)}\n\n${roundAnchor}` : buildReportFeedback(report, rejectNotice))
-    note(`第 ${round} 轮结果已回灌，等待领队继续`)
+    let feedbackPrompt: string
+    let resultNote: string
+    let roundNotePrefix: string
+    if (isEarlyFailureReturn) {
+      // 提前失败返回：只回灌失败单，附「尚未汇总的其它派单」名单，防止领队误判全部结束、
+      // 误重派在途单或提前输出最终总结；预算已尽时同步关闸（新派单不再受理）
+      const remainingPending = buildPendingSummaries()
+      const budgetExhausted = round >= budget
+      if (budgetExhausted) runner.suspendDelegateSpawns?.(taskId)
+      const earlyAnchor = ctx.buildTurnAnchor?.({
+        remainingRounds: Math.max(0, budget - round),
+        activeReportSeqs: []
+      }) ?? ''
+      feedbackPrompt = isMcp
+        ? buildMcpEarlyFailureFeedback(report, remainingPending, rejectNotice, { budgetExhausted, ...(earlyAnchor ? { anchor: earlyAnchor } : {}) })
+        : (earlyAnchor
+          ? `${buildEarlyFailureFeedback(report, remainingPending, rejectNotice, { budgetExhausted })}\n\n${earlyAnchor}`
+          : buildEarlyFailureFeedback(report, remainingPending, rejectNotice, { budgetExhausted }))
+      resultNote = `⚡ 检测到 ${deliverIds.length} 个派单失败，已先行回灌领队（另有 ${remainingPending.length} 个派单尚未完成，继续等待）`
+      roundNotePrefix = '领队评估'
+    } else {
+      const roundAnchor = ctx.buildTurnAnchor?.({
+        remainingRounds: Math.max(0, budget - round),
+        activeReportSeqs: roundMcpReports.filter((r) => r.reviewable).map((r) => r.seq)
+      }) ?? ''
+      feedbackPrompt = isMcp
+        ? buildMcpReportFeedback(report, rejectNotice, { mode: rejectNotice ? 'rejects' : 'normal', anchor: roundAnchor || undefined })
+        : (roundAnchor ? `${buildReportFeedback(report, rejectNotice)}\n\n${roundAnchor}` : buildReportFeedback(report, rejectNotice))
+      resultNote = `第 ${round} 轮结果已回灌，等待领队继续`
+      roundNotePrefix = `第 ${round} 轮评估`
+    }
+    note(resultNote)
     try {
       const turn = await runner.sendTurn(taskId, session, feedbackPrompt, runId)
       if (!active()) return abandoned()
       if (!turn.ok) throw new Error(turn.error || '回灌回合失败')
       acknowledgeRejections(rideAlongRejects.length)
-      runner.acknowledgeDelegateReceipts?.(taskId, runId, childIds)
+      // 仅确认本批 deliverIds 的送达，绝不误标仍在途单的 delegateDeliveredAt
+      runner.acknowledgeDelegateReceipts?.(taskId, runId, deliverIds)
       const mcpActions = isMcp ? ctx.drainMcpRoundActions?.() : undefined
       if (!isMcp) {
         for (const n of parseRoundNotes(turn.response)) {
-          note(`第 ${round} 轮评估：${n.outcome}${n.reason ? ' — ' + n.reason : ''}`)
+          note(`${roundNotePrefix}：${n.outcome}${n.reason ? ' — ' + n.reason : ''}`)
         }
       }
       // 处理审核结论（MCP 模式已在 agentdeck_submit_review 调用时实时落看板，此处仅补记未审核条目）
       const mcpReviewedIds = new Set((mcpActions?.reviews ?? []).map((r) => r.childId))
       const reviews = isMcp ? [] : parseReviews(turn.response)
-      for (const childId of childIds) {
+      for (const childId of deliverIds) {
         const child = store.get(childId)
         if (!child || child.status !== 'done') continue
         if (mcpReviewedIds.has(childId)) continue
         const seq = childSeqMap.get(childId)
-        const call = roundChildren.get(childId)
+        const call = deliverCalls.get(childId)
         // 匹配：#序号 精确匹配，兜底按队员名/标题子串
         const review = reviews.find((r) => r.of === `#${seq}`)
           ?? reviews.find((r) => r.of === call?.to || (child.title && child.title.includes(r.of)))
@@ -1603,6 +1686,7 @@ export async function runDelegationLoop(
         const comment = ctx.addIssueComment?.(issueId, undeliveredReportComment(excerpts)) ?? null
         if (!comment) note(`⚠ Issue 评论未送达（Issue 不存在），队员报告摘要转投任务时间线：\n${excerpts}`)
       }
+      if (pendingChildren.size) note(`仍有 ${pendingChildren.size} 个在途派单未汇报，其结果将在全部终态后统一回灌`)
       break
     }
   }

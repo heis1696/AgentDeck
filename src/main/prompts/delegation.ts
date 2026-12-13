@@ -114,7 +114,7 @@ ${roster}
 - 你的身份设定优先于本协议：身份设定明确排除的派发动作不做，协议其余部分照常执行。
 
 派单之后：
-- 输出完派单标记就结束这条回复，不必解说等待。系统并行执行，全部结束后把结果作为一条新消息回灌给你；你可以接着派单，多轮进行。
+- 输出完派单标记就结束这条回复，不必解说等待。系统并行执行：若某张单提前失败，系统会把失败单先行回灌给你及时处理（其余在途单不受影响，待全部完成后统一回灌），全部结束后把结果作为一条新消息回灌给你；你可以接着派单，多轮进行。
 - 派单是否生效只看回灌：「结果汇报」里带单号的已执行；「没有被执行」清单里的是拒单，队员什么都没收到。
 - 已派出的工作不要再输出一遍标记。同一会话里完全相同的派单会被去重、不会再建单；拒因允许重派时，必须改写指令。
 - 某张派单既没有结果也没有拒单说明时（例如应用重启过），不要重派：在回复里说明它待核实，等系统对账或请用户查看任务时间线。
@@ -203,11 +203,69 @@ export function rejectHandlingGuide(rejectLines: string[]): string {
   return `按拒因处理：\n${lines.map((text) => `- ${text}`).join('\n')}`
 }
 
-/** 拒单零新单兜底回灌：告知派单未建单，按拒因给处理指引（rosterText 为空时给「无人可派」提示） */
-export function buildRejectionFeedbackPrompt(rejectLines: string[], rosterText: string): string {
+/** 提前失败回报的消息头（buildEarlyFailureFeedback 与 host.buildMcpEarlyFailureFeedback 共用；
+ *  smoke-delegate / smoke-mcp-delegation 的假领队据此识别「提前失败回报」回合，勿改） */
+export const EARLY_FAILURE_PROMPT_HEADER = '【系统】部分派单提前失败回报（其余派单尚未全部结束）：'
+
+/** 尚未汇报给领队的子单摘要（提前失败回报时列出仍在途/未回灌的兄弟单，防误判全部结束） */
+export interface PendingChildSummary {
+  worker: string
+  title: string
+  status: string
+}
+
+/** 在途子单的状态展示（不给在途单编 #n 伪单号：单号只在回灌报告内有效） */
+function pendingStatusLabel(status: string): string {
+  switch (status) {
+    case 'queued': return '排队中'
+    case 'running': return '执行中'
+    case 'done': return '已完成，等待其余派单全部结束后统一汇总回灌'
+    case 'cancelled': return '已取消，等待其余派单全部结束后统一汇总回灌'
+    default: return status
+  }
+}
+
+/** 提前失败回报里「尚未汇总的其它派单」通知块：逐条列出在途/未回灌单，并说明它们
+ *  并未丢失、无需重派；其它非失败派单维持原样，待全部完成后统一回灌结果供审核 */
+export function formatPendingChildrenNotice(pending: ReadonlyArray<PendingChildSummary>): string {
+  if (!pending.length) return ''
+  const lines = pending.map((item) => `- ${item.worker}（${pendingStatusLabel(item.status)}）：${item.title}`)
+  return `【尚未汇总的其它派单（共 ${pending.length} 单，仍在正常推进，完成后将统一回灌）】\n${lines.join('\n')}\n` +
+    '这些派单并未丢失、也无需重派；其它非失败派单维持原样，待全部在途派单完成后统一汇报结果供审核。'
+}
+
+/** 提前失败回报回灌消息：失败单报告先行返回 + 在途单说明 + 【下一步】。
+ *  不出现 <review> 审核指令（本批只有失败单，不存在可审核的 done 单）、不给 | 占位符、
+ *  不新增 <delegate 标记字样；budgetExhausted = 预算已尽（新派单不再受理，只许补做或记录放弃）。
+ *  MCP 版见 host.buildMcpEarlyFailureFeedback（两者共用头部与在途单通知块） */
+export function buildEarlyFailureFeedback(
+  report: string,
+  pending: ReadonlyArray<PendingChildSummary>,
+  rejectNotice: string,
+  opts: { budgetExhausted?: boolean } = {}
+): string {
+  const reason = '以下派单已执行失败，为避免等待其余在途派单过久，系统先行将失败单返回给你及时处置；全部派单尚未完成，切勿误以为本轮已全部结束。'
+  const pendingNotice = formatPendingChildrenNotice(pending)
+  const step2 = opts.budgetExhausted
+    ? '2. 委派轮数预算已用完，新派单不会再被受理，不要再输出派发标记；请先自行补做失败单的工作或记录待收尾处理（不要重派仍在途的其它派单）。'
+    : '2. 仅针对上面的失败单决定处理方式（改派新单、自行补做，或记录放弃原因；不要重派仍在途的其它派单，也不要对未汇报的单输出审核标记）。'
+  const step3 = opts.budgetExhausted
+    ? '3. 还有其余派单尚未完成，请勿现在输出最终任务总结；处理完毕后直接结束本回合，系统会在其余派单全部完成后统一回灌结果，并发预算收尾汇报。'
+    : '3. 还有其余派单尚未完成，请勿现在输出最终任务总结；处理完毕或决定暂不补派继续等待后直接结束本回合，系统会在其余派单全部完成后统一回灌结果。'
+  return `${EARLY_FAILURE_PROMPT_HEADER}\n\n${reason}\n\n${report}${pendingNotice ? `\n\n${pendingNotice}` : ''}${rejectNotice}\n\n` +
+    `【下一步】\n1. 第一行输出本轮评估 ${ROUND_MARK}\n${step2}\n${step3}`
+}
+
+/** 拒单零新单兜底回灌：告知派单未建单，按拒因给处理指引（rosterText 为空时给「无人可派」提示）。
+ *  pending 非空时附带「尚未汇总的其它派单」与防提前总结提醒；不传/为空时输出与旧版逐字一致 */
+export function buildRejectionFeedbackPrompt(rejectLines: string[], rosterText: string, pending?: ReadonlyArray<PendingChildSummary>): string {
+  const pendingNotice = pending?.length ? `\n\n${formatPendingChildrenNotice(pending)}` : ''
+  const waitReminder = pending?.length
+    ? '\n还有其余派单尚未完成，请勿现在输出最终总结；处理完毕或决定暂不补派继续等待后直接结束本回合，系统会在其余派单全部完成后统一回灌结果。'
+    : ''
   return `【系统】以下派单没有被执行，队员没有收到任何指令：\n${rejectLines.map((r) => `- ${r}`).join('\n')}\n\n` +
-    `${rejectHandlingGuide(rejectLines)}\n你的队员名单：${rosterText || '（空，无人可派）'}\n\n` +
-    `【下一步】第一行输出本轮评估 ${ROUND_MARK}，然后逐条按上面的拒因处理：改派、自己做，或在总结里列为未完成。`
+    `${rejectHandlingGuide(rejectLines)}\n你的队员名单：${rosterText || '（空，无人可派）'}${pendingNotice}\n\n` +
+    `【下一步】第一行输出本轮评估 ${ROUND_MARK}，然后逐条按上面的拒因处理：改派、自己做，或在总结里列为未完成。${waitReminder}`
 }
 
 /** 拒单随报告捎带的通知块（明确「不存在在途」，防止领队带着幻觉排计划） */
