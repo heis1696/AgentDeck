@@ -25,7 +25,7 @@ import type {
   SkillsFromUrlResult,
   SkillsShEntry
 } from '../shared/extensions'
-import type { AgentDeckApi, AgentInfo, AgentModelCatalog, AgentRevisionRecord, FamilyNoteAddInput, FamilyNoteDeleteInput, FamilyNoteMutationResult, FamilyNotesListResult, FamilyNotesSnapshot, FamilyNoteToggleLockInput, FamilyNoteUpdateInput, FileDiffResult, GoalCheckpointInput, GoalCreateInput, IpcResult, IssueForkInput, IssueForkResult, IssueTransferInput, IssueTransferPreview, IssueTransferResult, MeetingCreateInput, PendingFollowUpAddInput, PendingFollowUpAddResult, PermissionRequest, PresetInfo, RuleScope, SendFollowUpNowInput, SendFollowUpNowResult, SidecarSnapshot, TaskCreateInput, UpdateChannel, UpdateStateSnapshot, WorkerReviewRecord, WorkerReviewSummary, WorktreePruneOptions, WorkspaceEntriesResult, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult } from '../shared/contracts'
+import type { AgentDeckApi, AgentInfo, AgentModelCatalog, AgentRevisionRecord, FamilyNoteAddInput, FamilyNoteDeleteInput, FamilyNoteMutationResult, FamilyNotesListResult, FamilyNotesSnapshot, FamilyNoteToggleLockInput, FamilyNoteUpdateInput, FileDiffResult, GoalCheckpointInput, GoalCreateInput, IpcResult, IssueForkInput, IssueForkResult, IssueTransferInput, IssueTransferPreview, IssueTransferResult, MeetingCreateInput, PendingFollowUpAddInput, PendingFollowUpAddResult, PermissionRequest, PresetInfo, RuleScope, SendFollowUpNowInput, SendFollowUpNowResult, SidecarSnapshot, TaskCreateInput, TaskMergeToBaseResult, UpdateChannel, UpdateStateSnapshot, WorkerReviewRecord, WorkerReviewSummary, WorktreePruneOptions, WorkspaceEntriesResult, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult } from '../shared/contracts'
 import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, OAuthStatusResult, PresetProbeResult, QuotaWidgetState, SubscriptionAccountView, SubscriptionProvider } from '../shared/subscriptions'
 
 // 就绪屏障（启动契约，与主进程 initMain 的 app:ready 对应）：窗口先出、壳先画，
@@ -80,6 +80,8 @@ const api: AgentDeckApi = {
     /** 编辑详情：单文件的 git 权威未提交 diff（工作区 + 暂存对 HEAD） */
     fileDiff: (taskId: string, file: string): Promise<FileDiffResult> =>
       invoke('tasks:fileDiff', taskId, file),
+    mergeToBase: (taskId: string): Promise<TaskMergeToBaseResult> =>
+      invoke('tasks:merge-to-base', taskId),
     onEventsInvalidated: (cb: (taskId: string) => void) => {
       const h = (_e: unknown, payload: { taskId: string }) => cb(payload.taskId)
       ipcRenderer.on('task:events-invalidated', h)

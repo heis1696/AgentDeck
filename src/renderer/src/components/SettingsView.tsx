@@ -386,6 +386,14 @@ function AdvancedSection() {
         <label className="field row-field toggle-field">
           <input
             type="checkbox"
+            checked={settings.autoMergeToBase !== false}
+            onChange={(e) => save({ autoMergeToBase: e.target.checked })}
+          />
+          <span>队员审核 pass 后自动合入当前分支（默认开启；收尾兜底未标 fail 的 done 子单；关闭时仅合入隔离集成分支）</span>
+        </label>
+        <label className="field row-field toggle-field">
+          <input
+            type="checkbox"
             checked={Boolean(settings.consultEnabled)}
             onChange={(e) => save({ consultEnabled: e.target.checked })}
           />

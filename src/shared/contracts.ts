@@ -362,6 +362,17 @@ export interface SendFollowUpNowInput {
   skipTriage?: boolean
 }
 
+/** 手动重试把任务的集成分支或残留子单分支合入主工作区当前分支（tasks:merge-to-base）的返回契约。 */
+export interface TaskMergeToBaseResult extends IpcResult {
+  mergedCount?: number
+  targetBranch?: string
+  sourceBranches?: string[]
+  conflict?: boolean
+  dirty?: boolean
+  conflictFiles?: string[]
+  note?: string
+}
+
 export interface SendFollowUpNowResult extends IpcResult {
   /** true = 触发前先安全中断了运行中的当前回合；false = 任务当时已结束，直接续聊 */
   interrupted?: boolean
@@ -543,6 +554,8 @@ export interface AgentDeckApi {
     rename: (id: string, title: string) => Promise<Task | null>
     /** 编辑详情：单文件的 git 权威未提交 diff（工作区 + 暂存对 HEAD），右侧只读代码分页用。 */
     fileDiff: (taskId: string, file: string) => Promise<FileDiffResult>
+    /** Optional for compatibility with an older preload during renderer hot updates. */
+    mergeToBase?: (taskId: string) => Promise<TaskMergeToBaseResult>
     onEventsInvalidated: (cb: (taskId: string) => void) => () => void
     onUpdated: (cb: (task: Task) => void) => () => void
     onDeleted: (cb: (id: string) => void) => () => void

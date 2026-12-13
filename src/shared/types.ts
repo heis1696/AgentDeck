@@ -386,10 +386,18 @@ export interface FailureInfo {
 
 /** 领队任务的 git 集成结果 */
 export interface IntegrationInfo {
-  /** 集成分支名（repo 任务用） */
+  /** 实际落盘的目标分支：直合模式成功时为当前基线分支（如 main），隔离/降级模式为集成分支 agentdeck/task-<id> */
   branch?: string
-  /** 集成结果说明（冲突等） */
+  /** 集成结果说明（已合入分支 / 降级原因 / 冲突等） */
   note?: string
+  /** 合并落点模式（缺省按既有集成分支语义处理） */
+  mode?: 'merged_to_base' | 'integration_branch' | 'fallback_dirty' | 'fallback_conflict' | 'failed'
+  /** 原计划合入的目标基线分支（如 main），供降级后 UI「一键重试合并到 <targetBranch>」使用 */
+  targetBranch?: string
+  /** 尚未合入目标基线的待合入分支列表（降级到集成分支时为 [agentdeck/task-<id>]，或保留的子单工作分支） */
+  pendingBranches?: string[]
+  /** 产出本条集成状态的执行 runId（用于任务详情判断横幅归属当前运行，避免重试后展示陈旧横幅） */
+  runId?: string
 }
 
 /** Durable ownership and cleanup record for an isolated delegate worktree.
@@ -417,6 +425,9 @@ export interface WorktreeInfo {
    *  applied 时记录（回落全量/池化复用的全量树不记）。子单失败回灌据此附「本单稀疏检出
    *  范围」扩圈提示（§7.2）；全量单无此字段，回灌零变化。 */
   sparseDirs?: string[]
+  /** 自动合入模式：本子单已成功合入的目标基线分支（如 main）与时间戳 */
+  mergedIntoBranch?: string
+  mergedAt?: number
 }
 
 /** 任务累计用量（finalize 时从 events 聚合） */
@@ -974,6 +985,8 @@ export interface AppSettings {
   delegateMaxDepth: number // 委派层级上限（领队→子领队→队员）
   doomLoopThreshold: number // 同名同参工具连续调用 N 次触发人工确认
   worktreeMaxAgeDays: number // 委派 worktree 回收年龄（天），手动清理时超过即回收
+  /** 委派子单审核 pass 后自动合入当前工作分支（如 main），收尾时兜底合入未标 fail 的 done 子单；关闭时仅合入隔离集成分支 agentdeck/task-<id>；默认 true */
+  autoMergeToBase?: boolean
   /** 是否启用旧版跨队长静默咨询（agentdeck_consult_captain / <consult>）；默认 false（待第三批脑内会议替代） */
   consultEnabled?: boolean
   /** 单领队允许 Copy 派生的全局专职分身上限（默认 6） */
@@ -1007,6 +1020,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   delegateMaxDepth: 3,
   doomLoopThreshold: 3,
   worktreeMaxAgeDays: 30,
+  autoMergeToBase: true,
   consultEnabled: false,
   maxGlobalClonesPerLeader: 6,
   maxWorkspaceClonesPerLeader: 4,
