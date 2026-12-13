@@ -1,7 +1,8 @@
 // 家族接力专项冒烟（纯本地、不调外部模型 API）：阶段 1 子单 B + 主进程粘合的验收面。
 // 覆盖四大块：
 //   1. familyId 统一推导与继承（接力/转接/委派子单/脑内会议/Fork 分叉）；
-//   2. FamilyNoteStore 全权限矩阵（用户锁、队长改删、队员追加、30 条上限、Fork 拷贝隔离、孤儿回收）；
+//   2. FamilyNoteStore 全权限矩阵（用户锁、队长改删、队员追加、30 条上限、Fork 拷贝隔离、孤儿回收、
+//      跨进程双实例一致性、深层后代/会议家族回收保护）；
 //   3. 接力显式收官（MCP 工具动态裁剪+二次强校验、Prompt <relay-conclusion> 解析/防复述/剥离、
 //      接力优先忽略收官、followUp/retry 清旧收官、原始总任务坐标注入）；
 //   4. 家族备注注入与运行中版本热更新（首条全量注入、只读角色无写工具、followUp/sendTurn 增量、自写不回灌）。
@@ -182,6 +183,34 @@ console.log('2. FamilyNoteStore 全权限矩阵：')
   // 空家族 snapshot 不落盘、坏 familyId 安全
   check(notes.snapshot('fam_1').familyId === 'fam_1', 'snapshot 正常返回')
   check(pruneOrphanFamilyNotes(['../escape'], [], [], notes).length === 0, '路径穿越 familyId：安全忽略')
+
+  // 跨进程双实例一致性（P1-3 回归）：主进程 × sidecar 各持一份 FamilyNoteStore（同一 userDataDir），
+  // 缓存按磁盘身份失效 + 写路径文件锁串行 → 互相可见、后写不覆盖先写、删族即时可见
+  const dualDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fr-dual-'))
+  const storeA = new FamilyNoteStore(dualDir)
+  const storeB = new FamilyNoteStore(dualDir)
+  const fid = 'fam_dual'
+  check(storeA.snapshot(fid).notes.length === 0, '双实例：A 预热空缓存')
+  check(storeB.add(fid, 'B 实例写入的备注', user).ok, '双实例：B 写入成功')
+  const seenB = storeA.snapshot(fid)
+  check(seenB.notes.length === 1 && seenB.notes[0].content === 'B 实例写入的备注', '双实例：A 立即看到 B 的备注（磁盘身份失效缓存）')
+  check(storeA.add(fid, 'A 实例补写的备注', user).ok, '双实例：A 再写入成功')
+  check(storeB.snapshot(fid).notes.length === 2, '双实例：B 视角两条备注共存（锁内重读盘，未覆盖丢失）')
+  check(new FamilyNoteStore(dualDir).snapshot(fid).notes.length === 2, '双实例：冷实例读盘确认两条备注均已落盘')
+  check(storeB.deleteFamily(fid) && storeA.snapshot(fid).notes.length === 0, '双实例：B 删族后 A 立即看到空快照（missing 身份失效）')
+
+  // 深层后代存活保护（P2-1 回归）：父单被删后，带 familyId 的存活孙单保住家族备注文件
+  notes.add('iss_deep', '深层家族的施工契约', user)
+  const deepGrand = { id: 'deep_grand', parentTaskId: 'deep_mid', familyId: 'iss_deep' }
+  check(pruneOrphanFamilyNotes(['iss_deep'], [deepGrand], [], notes).length === 0, '深层后代：父单已删、孙单带 familyId 存活 → 不误删')
+  check(notes.snapshot('iss_deep').notes.length === 1, '深层后代：家族备注文件仍在')
+
+  // 会议家族保护（P2-1 回归）：meetingsById 可选参数让 council 成员经 meetingId 归族到会议 Issue
+  notes.add('iss_meet', '会议家族的待办约定', user)
+  const councilMember = { id: 'deep_council', meetingId: 'mt_live' }
+  const liveMeetings = new Map([['mt_live', { id: 'mt_live', issueId: 'iss_meet' }]])
+  check(pruneOrphanFamilyNotes(['iss_meet'], [councilMember], [], notes, undefined, liveMeetings).length === 0, '会议家族：council 成员经 meetingsById 归族保护')
+  check(notes.snapshot('iss_meet').notes.length === 1, '会议家族：备注文件仍在')
 }
 
 // ================= 3. relay-conclusion 解析器 =================
