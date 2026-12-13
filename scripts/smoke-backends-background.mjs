@@ -5,8 +5,10 @@
 // 2. Claude Subagent 背靠背双 result：子代理文本（parent_tool_use_id）不混入主回复流；取最后一段 result。
 // 3. Claude 孤儿后台静默超时自动收尾（AGENTDECK_BG_STALE_CAP_MS）+ 手动逃生舱 completeBackgroundWait()。
 // 4. Claude 普通无后台任务回合：唯一 result 即刻收尾（零回归，usage 与旧形状逐字段一致）。
-// 5. Agy 后台子代理 + schedule + 异步 run_command：subagent 步骤映射工具事件、短 idleTimeoutMs
-//    （400ms）不被误杀（心跳 + runner.touchIdle() 续命）、system_message 唤醒收尾；另测逃生舱无损收尾。
+// 5. Agy 后台子代理 + schedule + 异步 run_command + 队头阻塞旁路穿透：subagent 步骤映射工具事件、
+//    短 idleTimeoutMs（400ms）不被误杀（心跳 + runner.touchIdle() 续命）、system_message 唤醒收尾；
+//    逃生舱无损收尾；run_command 真实 ACTIVE 队头阻塞时只读穿透 transcript.jsonl（实时补播、日志活性感知、
+//    stdout 解阻零重复、孤儿静默超时自动脱困、--resume 历史隔离与 transcript_full.jsonl 截断恢复）。
 // 6. Codex collab_agent_tool_call 与 sleep：tool started/result 正确配对发射。
 // 7. OpenCode Server 工具运行期间的过渡 session.idle：不提前 finish，工具归还后才收口。
 import { build } from 'esbuild'
@@ -144,6 +146,8 @@ const fakeCodexJs = [
 ].join('\n')
 
 const fakeAgyJs = [
+  'const fs = require("node:fs")',
+  'const path = require("node:path")',
   'const chunks = []',
   'process.stdin.setEncoding("utf8")',
   'process.stdin.on("data", (c) => chunks.push(c))',
@@ -156,6 +160,71 @@ const fakeAgyJs = [
   '  } catch {}',
   '  const emit = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n")',
   '  const su = (s) => emit({ event: "step_update", step_update: s })',
+  '  const brainDir = process.env.AGENTDECK_AGY_BRAIN_DIR || ""',
+  '  const appendTranscript = (convId, row, full = false) => {',
+  '    const logsDir = path.join(brainDir, convId, ".system_generated", "logs")',
+  '    fs.mkdirSync(logsDir, { recursive: true })',
+  '    fs.appendFileSync(path.join(logsDir, full ? "transcript_full.jsonl" : "transcript.jsonl"), JSON.stringify(row) + "\\n", "utf8")',
+  '  }',
+  '  const writeBgLog = (convId, shortId, text, append = false) => {',
+  '    const tasksDir = path.join(brainDir, convId, ".system_generated", "tasks")',
+  '    fs.mkdirSync(tasksDir, { recursive: true })',
+  '    const fp = path.join(tasksDir, shortId + ".log")',
+  '    if (append) fs.appendFileSync(fp, text, "utf8")',
+  '    else fs.writeFileSync(fp, text, "utf8")',
+  '  }',
+  '  if (content.startsWith("AGY_HOL_UNBLOCK")) {',
+  '    const cid = "conv_hol_ok"',
+  '    emit({ event: "init", conversation_id: cid, init: { model: "gemini-fake" } })',
+  '    su({ conversation_id: cid, step_index: 10, state: "ACTIVE", step_type: "tool", tool_name: "run_command", tool_info: { name: "run_command", parameters: { toolSummary: "Deploy feed", CommandLine: "node scripts/deploy-feed.mjs" } } })',
+  '    setTimeout(() => {',
+  '      writeBgLog(cid, "task-10", "uploading 1/5\\n")',
+  '      appendTranscript(cid, { step_index: 10, source: "MODEL", type: "GENERIC", status: "RUNNING", created_at: new Date().toISOString(), content: "Tool is running as a background task with task id: " + cid + "/task-10\\nTask Description: Deploy feed" })',
+  '      appendTranscript(cid, { step_index: 11, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: new Date().toISOString(), input_tokens: 40, output_tokens: 10, content: "正在部署热更产物" })',
+  '    }, 20)',
+  '    setTimeout(() => {',
+  '      writeBgLog(cid, "task-10", "uploading 5/5 done\\n", true)',
+  '    }, 180)',
+  '    setTimeout(() => {',
+  '      appendTranscript(cid, { step_index: 12, source: "SYSTEM", type: "SYSTEM_MESSAGE", status: "DONE", created_at: new Date().toISOString(), content: "[Message] sender=" + cid + "/task-10 content=Task id \\"" + cid + "/task-10\\" finished with result: ok" })',
+  '      su({ conversation_id: cid, step_index: 10, state: "DONE", step_type: "tool", duration_seconds: 0.35, tool_info: { name: "run_command", parameters: { toolSummary: "Deploy feed" }, output: "Command exited with code 0." } })',
+  '      su({ conversation_id: cid, step_index: 11, state: "ACTIVE", step_type: "agent_response", text_delta: "正在部署热更产物" })',
+  '      su({ conversation_id: cid, step_index: 11, state: "DONE", step_type: "agent_response", usage: { input_tokens: 40, output_tokens: 10, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 50 } })',
+  '      su({ conversation_id: cid, step_index: 12, state: "DONE", step_type: "system_message", text_delta: "done" })',
+  '      su({ conversation_id: cid, step_index: 13, state: "ACTIVE", step_type: "agent_response", text_delta: "部署完成" })',
+  '      su({ conversation_id: cid, step_index: 13, state: "DONE", step_type: "agent_response", usage: { input_tokens: 30, output_tokens: 5, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 35 } })',
+  '      emit({ event: "result", result: { conversation_id: cid, status: "SUCCESS", response: "部署完成", duration_seconds: 0.4, num_turns: 2 } })',
+  '      process.exit(0)',
+  '    }, 360)',
+  '    return',
+  '  }',
+  '  if (content.startsWith("AGY_HOL_ORPHAN_")) {',
+  '    const cid = content.startsWith("AGY_HOL_ORPHAN_ESC") ? "conv_hol_esc" : "conv_hol_stale"',
+  '    emit({ event: "init", conversation_id: cid, init: { model: "gemini-fake" } })',
+  '    su({ conversation_id: cid, step_index: 11, state: "ACTIVE", step_type: "tool", tool_name: "run_command", tool_info: { name: "run_command", parameters: { toolSummary: "Broken ssh grep", CommandLine: "ssh host grep -E channel" } } })',
+  '    setTimeout(() => {',
+  '      writeBgLog(cid, "task-11", "bash: line 1: name: command not found\\n")',
+  '      appendTranscript(cid, { step_index: 11, source: "MODEL", type: "GENERIC", status: "RUNNING", created_at: new Date().toISOString(), content: "Tool is running as a background task with task id: " + cid + "/task-11\\nTask Description: Broken ssh grep" })',
+  '      appendTranscript(cid, { step_index: 12, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: new Date().toISOString(), input_tokens: 20, output_tokens: 5, tool_calls: [{ name: "run_command", args: { toolSummary: "Real ship", CommandLine: "npm run ship" } }] })',
+  '      appendTranscript(cid, { step_index: 13, source: "MODEL", type: "GENERIC", status: "DONE", exit_code: 0, created_at: new Date().toISOString(), content: "Command exited with code 0.\\nSHIPPED_OK" })',
+  '      appendTranscript(cid, { step_index: 14, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: new Date().toISOString(), input_tokens: 100, output_tokens: 20, content: "v0.35.0 全流程发包已完成上线" })',
+  '    }, 20)',
+  '    setInterval(() => {}, 1000)',
+  '    return',
+  '  }',
+  '  if (content.startsWith("AGY_HOL_RESUME_TRUNC")) {',
+  '    const cid = "conv_hol_res"',
+  '    emit({ event: "init", conversation_id: cid, init: { model: "gemini-fake" } })',
+  '    su({ conversation_id: cid, step_index: 21, state: "ACTIVE", step_type: "tool", tool_name: "run_command", tool_info: { name: "run_command", parameters: { toolSummary: "Hung resume cmd" } } })',
+  '    setTimeout(() => {',
+  '      writeBgLog(cid, "task-21", "stuck\\n")',
+  '      appendTranscript(cid, { step_index: 21, source: "MODEL", type: "GENERIC", status: "RUNNING", created_at: new Date().toISOString(), content: "Tool is running as a background task with task id: " + cid + "/task-21\\nTask Description: Hung resume cmd" })',
+  '      appendTranscript(cid, { step_index: 22, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: new Date().toISOString(), input_tokens: 50, output_tokens: 15, content: "截断预览…", truncated_fields: ["content"] })',
+  '      appendTranscript(cid, { step_index: 22, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: new Date().toISOString(), input_tokens: 50, output_tokens: 15, content: "完整未截断的新回合最终交付报告_FULL_BODY" }, true)',
+  '    }, 20)',
+  '    setInterval(() => {}, 1000)',
+  '    return',
+  '  }',
   '  if (content.startsWith("AGY_BG")) {',
   '    emit({ event: "init", conversation_id: "conv_bg_1", init: { model: "gemini-fake" } })',
   '    su({ conversation_id: "conv_bg_1", step_index: 2, state: "ACTIVE", step_type: "subagent", tool_name: "invoke_subagent", tool_info: { name: "invoke_subagent", parameters: { Role: "Tester" } } })',
@@ -209,10 +278,23 @@ for (const [name, script] of [['claude', fakeClaudeJs], ['codex', fakeCodexJs], 
 }
 
 const origPath = process.env.PATH
-const bgEnvKeys = ['AGENTDECK_BG_KEEPALIVE_MS', 'AGENTDECK_BG_STALE_CAP_MS', 'AGENTDECK_BG_WAIT_CAP_MS', 'AGENTDECK_BG_DRAIN_GRACE_MS', 'AGENTDECK_BG_CALLBACK_GRACE_MS']
+const bgEnvKeys = [
+  'AGENTDECK_BG_KEEPALIVE_MS',
+  'AGENTDECK_BG_STALE_CAP_MS',
+  'AGENTDECK_BG_WAIT_CAP_MS',
+  'AGENTDECK_BG_DRAIN_GRACE_MS',
+  'AGENTDECK_BG_CALLBACK_GRACE_MS',
+  'AGENTDECK_AGY_BRAIN_DIR',
+  'AGENTDECK_AGY_HOL_PROBE_MS',
+  'AGENTDECK_AGY_HOL_POLL_MS'
+]
 const origBgEnv = Object.fromEntries(bgEnvKeys.map((k) => [k, process.env[k]]))
 process.env.PATH = `${fakeBinDir}${path.delimiter}${origPath ?? ''}`
 process.env.AGENTDECK_BG_KEEPALIVE_MS = '50'
+const agyBrainDir = path.join(tmpRoot, 'agy-brain')
+process.env.AGENTDECK_AGY_BRAIN_DIR = agyBrainDir
+process.env.AGENTDECK_AGY_HOL_PROBE_MS = '60'
+process.env.AGENTDECK_AGY_HOL_POLL_MS = '40'
 
 const waitUntil = async (getter, timeoutMs = 4000) => {
   const deadline = Date.now() + timeoutMs
@@ -472,6 +554,132 @@ try {
     ok(turnEnds[0]?.tokenCount === 22, '逃生收尾带上已流出步骤的 tokenCount')
     ok(events.some((e) => e.kind === 'final' && e.text === '部分回复，后台未完'), '逃生收尾补发 final 事件确保气泡持久落盘')
     ok(events.some((e) => e.kind === 'usage' && e.data?.totalTokens === 22), '逃生收尾补发 usage 事件保留用量')
+  }
+
+  // —— 5c：run_command 真实 ACTIVE 队头阻塞 → 旁路补播 + 日志活性 + stdout 解阻零重复 ——
+  {
+    const events = []
+    const turnEnds = []
+    const bgWaits = []
+    const session = await withTimeout(agyBackend.start({
+      prompt: 'AGY_HOL_UNBLOCK',
+      workdir: tmpRoot,
+      mode: 'yolo',
+      events: {
+        onEvent: (e) => events.push(e),
+        onBackgroundWait: (w) => bgWaits.push(w),
+        onTurnEnd: (r) => turnEnds.push(r)
+      }
+    }), 8000, '场景 5c')
+    const midTexts = events.filter((e) => e.kind === 'text' && e.text?.includes('正在部署热更产物'))
+    const midTextIdx = events.findIndex((e) => e.kind === 'text' && e.text?.includes('正在部署热更产物'))
+    const step10DoneIdx = events.findIndex((e) => e.kind === 'tool' && e.data?.phase === 'result' && e.data?.toolId === '10')
+    ok(midTexts.length === 1, `被队头阻塞的中间发言由 transcript 旁路补播且 stdout 解阻后零重复（实际 ${midTexts.length} 次）`)
+    ok(midTextIdx >= 0 && step10DoneIdx > midTextIdx, '旁路补播严格早于 stdout 的 step 10 DONE（彻底穿透队头阻塞）')
+    ok(bgWaits.some((w) => w && w.tasks.length === 1 && w.tasks[0].taskId === 'conv_hol_ok/task-10' && w.tasks[0].label === 'Deploy feed' && w.canCompleteNow === true), '队头阻塞态正确登记真实后台 run_command 并激活等待横幅')
+    ok(bgWaits.some((w) => w && (w.tasks[0]?.outputBytes ?? 0) > 15), '后台日志字节增长被旁路 stat 实时感知并刷新等待快照')
+    ok(bgWaits.at(-1) === null, '后台完成后退出等待态')
+    ok(turnEnds.length === 1 && turnEnds[0].ok && turnEnds[0].response === '部署完成', `stdout 解阻后正常以 result 收口（response=${turnEnds[0]?.response}）`)
+    await session.close()
+  }
+
+  // —— 5d：2026-12-13 真实事故复现（早期孤儿后台永不退出导致 stdout 卡死，模型已在内部完成后续工具与最终回复） ——
+  {
+    // 5d-1：实时穿透补播 + 手动逃生舱一键完成
+    const events = []
+    const turnEnds = []
+    const bgWaits = []
+    let launch = null
+    let bgWaitActive = false
+    const sessionPromise = withTimeout(agyBackend.start({
+      prompt: 'AGY_HOL_ORPHAN_ESC',
+      workdir: tmpRoot,
+      mode: 'yolo',
+      events: {
+        onLaunch: (h) => { launch = h },
+        onEvent: (e) => events.push(e),
+        onBackgroundWait: (w) => { bgWaits.push(w); bgWaitActive = !!w },
+        onTurnEnd: (r) => turnEnds.push(r)
+      }
+    }), 8000, '场景 5d-1')
+    ok(await waitUntil(() => bgWaitActive), '5d-1：孤儿阻塞下 transcript 旁路及时拉起后台等待态')
+    ok(events.some((e) => e.kind === 'tool' && e.data?.phase === 'result' && e.data?.toolId === '13' && e.data?.ok === true), '5d-1：被阻塞的后续工具（step 13）经旁路实时补播')
+    ok(events.some((e) => e.kind === 'text' && e.text?.includes('v0.35.0 全流程发包已完成上线')), '5d-1：被阻塞的最终回复（step 14）经旁路实时流出，不再黑屏')
+    ok(bgWaits.some((w) => w && w.tasks.length === 1 && w.tasks[0].taskId === 'conv_hol_esc/task-11' && w.tasks[0].label === 'Broken ssh grep' && w.canCompleteNow === true), '5d-1：等待横幅精确指出卡住的孤儿命令并开放跳过按钮')
+    const esc = await launch?.completeBackgroundWait?.()
+    ok(esc?.ok === true, '5d-1：手动逃生舱一键跳过孤儿返回 ok=true')
+    await sessionPromise
+    ok(turnEnds.length === 1 && turnEnds[0].ok && turnEnds[0].response === 'v0.35.0 全流程发包已完成上线', '5d-1：按旁路已交付最终回复无损收尾')
+    ok(events.some((e) => e.kind === 'final' && e.text === 'v0.35.0 全流程发包已完成上线'), '5d-1：补发 final 事件确保气泡持久落盘')
+    ok(events.some((e) => e.kind === 'usage' && e.data?.totalTokens === 145), '5d-1：累计旁路步骤用量 (25+120=145)')
+  }
+  {
+    // 5d-2：无人值守下孤儿静默超时自动脱困（不再卡死 30 分钟/4 小时）
+    const events = []
+    const turnEnds = []
+    const bgWaits = []
+    const savedStale = process.env.AGENTDECK_BG_STALE_CAP_MS
+    const savedDrain = process.env.AGENTDECK_BG_DRAIN_GRACE_MS
+    process.env.AGENTDECK_BG_STALE_CAP_MS = '240'
+    process.env.AGENTDECK_BG_DRAIN_GRACE_MS = '50'
+    try {
+      await withTimeout(agyBackend.start({
+        prompt: 'AGY_HOL_ORPHAN_STALE',
+        workdir: tmpRoot,
+        mode: 'yolo',
+        events: {
+          onEvent: (e) => events.push(e),
+          onBackgroundWait: (w) => bgWaits.push(w),
+          onTurnEnd: (r) => turnEnds.push(r)
+        }
+      }), 8000, '场景 5d-2')
+    } finally {
+      if (savedStale === undefined) delete process.env.AGENTDECK_BG_STALE_CAP_MS
+      else process.env.AGENTDECK_BG_STALE_CAP_MS = savedStale
+      if (savedDrain === undefined) delete process.env.AGENTDECK_BG_DRAIN_GRACE_MS
+      else process.env.AGENTDECK_BG_DRAIN_GRACE_MS = savedDrain
+    }
+    ok(turnEnds.length === 1 && turnEnds[0].ok === true && turnEnds[0].response === 'v0.35.0 全流程发包已完成上线', '5d-2：孤儿后台持续静默超限时自动以已有最终回复 ok=true 收口并清理进程')
+    ok(events.some((e) => e.kind === 'status' && e.text?.includes('疑似孤儿后台进程')), '5d-2：时间线写入静默孤儿自动收尾状态行')
+    ok(bgWaits.at(-1) === null, '5d-2：自动收口后退出等待态')
+  }
+
+  // —— 5e：--resume 历史步严格隔离 + transcript_full.jsonl 截断内容完整恢复 ——
+  {
+    const resLogsDir = path.join(agyBrainDir, 'conv_hol_res', '.system_generated', 'logs')
+    fs.mkdirSync(resLogsDir, { recursive: true })
+    fs.writeFileSync(path.join(resLogsDir, 'transcript.jsonl'), [
+      JSON.stringify({ step_index: 5, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: conv_hol_res/task-old-5\nTask Description: Old orphan' }),
+      JSON.stringify({ step_index: 20, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'OLD_TURN_REPLY' })
+    ].join('\n') + '\n', 'utf8')
+    const events = []
+    const turnEnds = []
+    const bgWaits = []
+    const savedStale = process.env.AGENTDECK_BG_STALE_CAP_MS
+    const savedDrain = process.env.AGENTDECK_BG_DRAIN_GRACE_MS
+    process.env.AGENTDECK_BG_STALE_CAP_MS = '220'
+    process.env.AGENTDECK_BG_DRAIN_GRACE_MS = '40'
+    try {
+      await withTimeout(agyBackend.start({
+        prompt: 'AGY_HOL_RESUME_TRUNC',
+        resumeSessionId: 'conv_hol_res',
+        workdir: tmpRoot,
+        mode: 'yolo',
+        events: {
+          onEvent: (e) => events.push(e),
+          onBackgroundWait: (w) => bgWaits.push(w),
+          onTurnEnd: (r) => turnEnds.push(r)
+        }
+      }), 8000, '场景 5e')
+    } finally {
+      if (savedStale === undefined) delete process.env.AGENTDECK_BG_STALE_CAP_MS
+      else process.env.AGENTDECK_BG_STALE_CAP_MS = savedStale
+      if (savedDrain === undefined) delete process.env.AGENTDECK_BG_DRAIN_GRACE_MS
+      else process.env.AGENTDECK_BG_DRAIN_GRACE_MS = savedDrain
+    }
+    ok(!events.some((e) => e.kind === 'text' && e.text?.includes('OLD_TURN_REPLY')), '5e：--resume 严格隔离历史回合文本，绝不回放旧回复')
+    ok(!bgWaits.some((w) => w && w.tasks.some((t) => t.taskId === 'conv_hol_res/task-old-5')), '5e：--resume 绝不误把历史回合的旧 RUNNING 记录当成本轮孤儿')
+    ok(turnEnds.length === 1 && turnEnds[0].ok && turnEnds[0].response === '完整未截断的新回合最终交付报告_FULL_BODY', `5e：truncated_fields=['content'] 从 transcript_full.jsonl 无损恢复全文（response=${turnEnds[0]?.response}）`)
   }
 
   // ============================================================

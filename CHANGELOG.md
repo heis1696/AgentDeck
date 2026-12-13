@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+## [0.35.1] - 2026-12-13
+
+### 修复
+
+- **Antigravity (`agy`) 后台命令队头阻塞黑屏与孤儿挂死根治**：新增只读旁路解析器 `src/main/backends/agy-transcript.ts` 并接入 `src/main/backends/agy.ts`——当 `agy --output-format stream-json` 因后台 `run_command` 停留在 `ACTIVE` 造成按 `step_index` 严格队头阻塞时，按 `conversation_id` 只读穿透本地 `transcript.jsonl`（截断内容自动回查 `transcript_full.jsonl`、`--resume` 严格按启动前最大 `step_index` 隔离历史回合）：实时识别真实后台任务并登记进等待横幅与逃生舱、增量补播被阻塞的工具与回复文本（与 stdout 双向去重，解阻回放零重复）、通过任务日志 `stat` 感知活跃进展，并补齐静默孤儿 `bgStaleCapMs` 自动收尾与进程树清理。`smoke:backends-background` 新增 5c/5d-1/5d-2/5e 四组离线回归。
+- **订阅配额进度条视觉打磨**：补齐左右双段对冲样式（剩余电量与已用珊瑚斜纹）。
+
 ## [0.35.0] - 2026-12-13
 
 ### 新增

@@ -19,7 +19,17 @@ import { isJsonObject, jsonNumber, jsonObject, jsonString, runCliJsonl, toolEven
 import { parseEditMeta, stringifyToolArgs } from './edit-meta'
 import { resolveCli, type ResolvedCli } from './cli-locator'
 import { AGENTDECK_MCP_TOOLS } from '../mcp-delegation-server'
-import { bgKeepaliveMs, bgWaitCapMs, buildBackgroundWaitSnapshot, formatBgDuration, type BackgroundTaskRecord } from './background-tasks'
+import { bgDrainGraceMs, bgKeepaliveMs, bgStaleCapMs, bgWaitCapMs, buildBackgroundWaitSnapshot, formatBgDuration, type BackgroundTaskRecord } from './background-tasks'
+import {
+  agyHolPollMs,
+  agyHolProbeDelayMs,
+  parseAgyBackgroundTaskFromContent,
+  parseAgySystemMessageBgSignal,
+  readAgyTranscriptMaxStep,
+  readAgyTranscriptRecordsAfter,
+  statAgyBackgroundLog,
+  type AgyTranscriptCache
+} from './agy-transcript'
 
 /** Antigravity 单条 rule 文件上限 24,000 字节；留出 frontmatter 余量确保不被静默截断 */
 const AGY_RULE_BODY_MAX_BYTES = 20_000
@@ -227,6 +237,8 @@ export function createAgyBackend(): AgentBackend {
     const stdinPayload = JSON.stringify({ event: 'user', message: { content: prompt } }) + '\n'
 
     const turnStartedAt = Date.now()
+    // 续聊前先读取既有 transcript.jsonl 最大 step_index，严防旁路探测误回放历史回合步骤
+    const baseMaxStepIndex = resumeSessionId ? readAgyTranscriptMaxStep(resumeSessionId) : -1
     let sessionId = resumeSessionId ?? ''
     let emittedSessionId = ''
     const noteSessionId = (candidate: string) => {
@@ -242,38 +254,82 @@ export function createAgyBackend(): AgentBackend {
     /** 工具步骤状态去重：同一 step_index 可能收到多条 ACTIVE 或重复 DONE */
     const startedTools = new Map<number, { name: string; edit: ToolEditMeta | null }>()
     const completedTools = new Set<number>()
+    /** stdout 已启动但尚未归还的工具步骤（用于队头阻塞检测与最小 step_index 锚点） */
+    const openToolSteps = new Map<number, { name: string; label: string; startedAt: number }>()
     /** 按 step_index 聚合本轮每个 agent_response 的文本，供 delegationText 扫描全轮中间发言 */
     const agentStepTexts = new Map<number, string>()
+    const stdoutTextSteps = new Set<number>()
+    const sideChannelTextSteps = new Set<number>()
     let anonymousStepSeq = -1
     /** 按 step_index 去重记录本轮 DONE 步骤的增量用量（避免 result.usage 跨轮累计导致重复计费） */
     const stepUsages = new Map<number, StepUsageTotals>()
 
     // ---- 后台活动台账与等待态 ----
-    // agy（1.5.30 实测）对后台 run_command / schedule / invoke_subagent 会在进程内等全部回调
-    // 完成后才发唯一一个 event:"result"；协议没有独立后台任务 id，用 step_index 合成台账键。
-    // 识别到后台启动信号后，若一个 agent_response 步骤 DONE 而 result 还没来 → 进入等待态：
-    // 心跳 + runner.touchIdle() 续命防止空闲看门狗误杀，等待总上限兜底防真挂死永久续命。
+    // agy（1.5.30+ 实测）对后台 run_command / schedule / invoke_subagent 会在进程内等全部回调
+    // 完成后才发唯一一个 event:"result"；且 run_command 后台运行期间在 stream-json 中不会发 DONE，
+    // 而是停在 ACTIVE 并按 step_index 队头阻塞后续 stdout 输出（真实进展落盘在 transcript.jsonl）。
     const bgTasks = new Map<string, BackgroundTaskRecord>()
-    /** system_message 同一步骤可能先后发 ACTIVE/DONE，按 stepIndex 去重防重复扣减后台任务 */
+    /** step_index → bgTaskId 精确映射（stdout 终态归还或 transcript 清理时按确切 id 移除） */
+    const bgTasksByStep = new Map<number, string>()
+    /** bgTaskId → 本地后台日志路径（用于 stat 感知活跃输出与识别静默孤儿） */
+    const bgLogPaths = new Map<string, string>()
+    /** system_message 同一步骤可能先后发 ACTIVE/DONE，且可能由旁路先读到，按 stepIndex 去重 */
     const handledSystemSteps = new Set<number>()
     let bgWaiting = false
     let bgWaitSince = 0
     let bgHeartbeat: NodeJS.Timeout | undefined
+    let bgStaleTimer: NodeJS.Timeout | undefined
     let bgCapTimer: NodeJS.Timeout | undefined
+    let holProbeTimer: NodeJS.Timeout | undefined
+    let holPollTimer: NodeJS.Timeout | undefined
+    let holActive = false
+    let transcriptCache: AgyTranscriptCache | undefined
+    let transcriptCursorStep = baseMaxStepIndex
+    const pendingTranscriptToolCalls: Array<{ name: string; rawArgs: string; label: string; killTaskId?: string }> = []
     let anonymousBgSeq = 0
-    const registerBg = (stepIndex: number | undefined, kind: BackgroundTaskKind, label: string) => {
-      const id = `agy_bg_${stepIndex ?? ++anonymousBgSeq}`
+    const registerBg = (
+      stepIndex: number | undefined,
+      kind: BackgroundTaskKind,
+      label: string,
+      opts?: { taskId?: string; startedAt?: number; logPath?: string }
+    ) => {
+      const id = opts?.taskId?.trim() || `agy_bg_${stepIndex ?? ++anonymousBgSeq}`
       const now = Date.now()
       const prev = bgTasks.get(id)
-      bgTasks.set(id, { taskId: id, label: label || kind, kind, startedAt: prev?.startedAt ?? now, lastActivityAt: now })
+      const logStat = opts?.logPath ? statAgyBackgroundLog(opts.logPath) : null
+      const startedAt = prev?.startedAt ?? opts?.startedAt ?? now
+      const lastActivityAt = Math.max(prev?.lastActivityAt ?? 0, startedAt, logStat?.mtimeMs ?? 0)
+      bgTasks.set(id, {
+        taskId: id,
+        label: label || prev?.label || kind,
+        kind,
+        startedAt,
+        lastActivityAt: lastActivityAt || now,
+        ...(logStat ? { outputBytes: logStat.size, outputSignature: logStat.signature } : prev?.outputBytes !== undefined ? { outputBytes: prev.outputBytes, outputSignature: prev.outputSignature } : {})
+      })
+      if (stepIndex !== undefined) bgTasksByStep.set(stepIndex, id)
+      if (opts?.logPath) bgLogPaths.set(id, opts.logPath)
+      return id
+    }
+    const removeBgTask = (taskId: string) => {
+      bgTasks.delete(taskId)
+      bgLogPaths.delete(taskId)
+      for (const [step, mapped] of bgTasksByStep.entries()) {
+        if (mapped === taskId) bgTasksByStep.delete(step)
+      }
     }
     const popOldestBgTask = () => {
       const oldest = bgTasks.keys().next().value
-      if (oldest !== undefined) bgTasks.delete(oldest)
+      if (oldest !== undefined) removeBgTask(oldest)
     }
     const clearBgTimers = () => {
       if (bgHeartbeat) { clearInterval(bgHeartbeat); bgHeartbeat = undefined }
+      if (bgStaleTimer) { clearTimeout(bgStaleTimer); bgStaleTimer = undefined }
       if (bgCapTimer) { clearTimeout(bgCapTimer); bgCapTimer = undefined }
+    }
+    const clearHolTimers = () => {
+      if (holProbeTimer) { clearTimeout(holProbeTimer); holProbeTimer = undefined }
+      if (holPollTimer) { clearInterval(holPollTimer); holPollTimer = undefined }
     }
     /** 退出等待态：清定时器并回传 null 快照；message 为唤醒状态行文案 */
     const wakeBg = (message?: string) => {
@@ -283,7 +339,15 @@ export function createAgyBackend(): AgentBackend {
       if (message) emit({ kind: 'status', text: message })
       events.onBackgroundWait?.(null)
     }
-    const streamedSteps = () => [...agentStepTexts.values()].map((s) => s.trim()).filter(Boolean)
+    const streamedSteps = () =>
+      [...agentStepTexts.entries()]
+        .sort(([a], [b]) => {
+          if (a >= 0 && b >= 0) return a - b
+          if (a < 0 && b < 0) return b - a
+          return a >= 0 ? -1 : 1
+        })
+        .map(([, s]) => s.trim())
+        .filter(Boolean)
     const emitStepUsageSums = (durationMs: number): number | undefined => {
       if (!stepUsages.size) return undefined
       let inputTokens = 0
@@ -303,7 +367,7 @@ export function createAgyBackend(): AgentBackend {
     }
     const bgSnapshot = () =>
       buildBackgroundWaitSnapshot({ since: bgWaitSince, tasks: [...bgTasks.values()], canCompleteNow: streamedSteps().length > 0 })
-    /** 无 result 的后台等待期按最新已流出文本收尾（等待总上限 / 逃生舱共用）：补发 usage + final 保持与正常收口一致 */
+    /** 无 result 的后台等待期按最新已流出文本收尾（等待总上限 / 静默孤儿超时 / 逃生舱共用）：补发 usage + final 保持与正常收口一致 */
     const finishWithStreamed = () => {
       const streamed = streamedSteps()
       const response = streamed.length ? streamed[streamed.length - 1] : ''
@@ -319,7 +383,10 @@ export function createAgyBackend(): AgentBackend {
     const finish = (ok: boolean, response: string, error?: string, delegationText?: string, tokenCount?: number) => {
       if (settled) return
       settled = true
+      clearHolTimers()
       bgTasks.clear()
+      bgTasksByStep.clear()
+      bgLogPaths.clear()
       wakeBg()
       const durationMs = Math.max(0, Date.now() - turnStartedAt)
       const payload: BackendTurnResult = {
@@ -333,9 +400,34 @@ export function createAgyBackend(): AgentBackend {
       events.onTurnEnd(payload)
       settle({ sessionId, ...payload })
     }
+    const armBgStaleTimer = () => {
+      if (bgStaleTimer) { clearTimeout(bgStaleTimer); bgStaleTimer = undefined }
+      if (settled || !bgWaiting || bgTasks.size === 0) return
+      const staleCapMs = bgStaleCapMs()
+      const latestActivity = [...bgTasks.values()].reduce((max, t) => Math.max(max, t.lastActivityAt), 0)
+      const elapsed = latestActivity > 0 ? Math.max(0, Date.now() - latestActivity) : 0
+      const graceFloor = Math.min(staleCapMs, bgDrainGraceMs())
+      const remaining = Math.max(graceFloor, staleCapMs - elapsed)
+      bgStaleTimer = setTimeout(() => {
+        if (settled || !bgWaiting) return
+        // 到点前复查一次 transcript 与后台日志，避免刚刚产生新输出的活跃任务被误判孤儿
+        pollTranscript(true)
+        if (settled || !bgWaiting || bgTasks.size === 0) return
+        const freshLatest = [...bgTasks.values()].reduce((max, t) => Math.max(max, t.lastActivityAt), 0)
+        if (freshLatest > 0 && Date.now() - freshLatest < staleCapMs) {
+          armBgStaleTimer()
+          return
+        }
+        if (streamedSteps().length === 0) return
+        emit({ kind: 'status', text: `⏱ Antigravity 后台任务持续无进展超过 ${formatBgDuration(staleCapMs)}（疑似孤儿后台进程），按当前已流出回复收尾并清理残留后台进程` })
+        finishWithStreamed()
+        void runner.kill().catch(() => {})
+      }, remaining)
+    }
     const enterBgWait = () => {
       if (bgWaiting) {
         events.onBackgroundWait?.(bgSnapshot())
+        armBgStaleTimer()
         return
       }
       bgWaiting = true
@@ -346,6 +438,7 @@ export function createAgyBackend(): AgentBackend {
         events.onHeartbeat?.()
         runner.touchIdle()
       }, bgKeepaliveMs())
+      armBgStaleTimer()
       const capMs = bgWaitCapMs()
       bgCapTimer = setTimeout(() => {
         if (settled) return
@@ -353,6 +446,203 @@ export function createAgyBackend(): AgentBackend {
         finishWithStreamed()
         void runner.kill().catch(() => {})
       }, capMs)
+      if (holActive || bgLogPaths.size > 0) startHolPolling()
+    }
+    const refreshBgLogActivity = (): boolean => {
+      let anyProgress = false
+      for (const [taskId, logPath] of bgLogPaths.entries()) {
+        const rec = bgTasks.get(taskId)
+        if (!rec) continue
+        const st = statAgyBackgroundLog(logPath)
+        if (!st) continue
+        if (rec.outputSignature !== undefined && rec.outputSignature !== st.signature) {
+          rec.outputBytes = st.size
+          rec.outputSignature = st.signature
+          rec.lastActivityAt = Math.max(Date.now(), st.mtimeMs)
+          anyProgress = true
+        } else if (rec.outputSignature === undefined) {
+          rec.outputBytes = st.size
+          rec.outputSignature = st.signature
+          if (st.mtimeMs > rec.lastActivityAt) rec.lastActivityAt = st.mtimeMs
+        }
+      }
+      if (anyProgress && bgWaiting && !settled) {
+        events.onHeartbeat?.()
+        runner.touchIdle()
+        armBgStaleTimer()
+        events.onBackgroundWait?.(bgSnapshot())
+      }
+      return anyProgress
+    }
+    const startHolPolling = () => {
+      if (holPollTimer || settled) return
+      if (holProbeTimer) { clearTimeout(holProbeTimer); holProbeTimer = undefined }
+      holPollTimer = setInterval(() => {
+        if (settled) { clearHolTimers(); return }
+        pollTranscript(false)
+      }, agyHolPollMs())
+    }
+    const scheduleHolProbe = () => {
+      if (settled || holActive || openToolSteps.size === 0) return
+      if (holProbeTimer) clearTimeout(holProbeTimer)
+      holProbeTimer = setTimeout(() => {
+        holProbeTimer = undefined
+        if (settled || holActive || openToolSteps.size === 0) return
+        pollTranscript(false)
+        if (!settled && !holActive && openToolSteps.size > 0) scheduleHolProbe()
+      }, agyHolProbeDelayMs())
+    }
+    const pollTranscript = (recheckOnly: boolean) => {
+      if (settled || !sessionId) return
+      refreshBgLogActivity()
+      const minOpenStep = openToolSteps.size > 0 ? Math.min(...openToolSteps.keys()) : undefined
+      if (!holActive && minOpenStep === undefined) return
+      // 仅首次由未归还工具触发探测时，把游标前进到该阻塞 step 之前，确保不重扫此前已走过 stdout 的步骤
+      if (!holActive && minOpenStep !== undefined && transcriptCursorStep < minOpenStep - 1) {
+        transcriptCursorStep = minOpenStep - 1
+      }
+      const { records, changed, nextCache } = readAgyTranscriptRecordsAfter(sessionId, baseMaxStepIndex, transcriptCache)
+      transcriptCache = nextCache
+      if (!records.length) return
+      if (!changed && !recheckOnly && holActive) return
+
+      const fresh = records.filter((r) => r.stepIndex > transcriptCursorStep)
+      if (!fresh.length) return
+
+      // 判定是否真正处于队头阻塞：
+      // 1) 未归还工具本身在 transcript 中已是 RUNNING 后台任务；或
+      // 2) transcript 中已出现 stepIndex > minOpenStep 的后续步骤（明证 stdout 被卡在 minOpenStep）。
+      if (!holActive) {
+        const hasBgBlocker = fresh.some((r) =>
+          r.type === 'GENERIC' && r.status === 'RUNNING' && !!parseAgyBackgroundTaskFromContent(r.content, sessionId)
+        )
+        const hasStepsBeyondBlocker = minOpenStep !== undefined && fresh.some((r) => r.stepIndex > minOpenStep)
+        if (!hasBgBlocker && !hasStepsBeyondBlocker) return
+        holActive = true
+        startHolPolling()
+      }
+
+      let sawNewProgress = false
+      for (const r of fresh) {
+        transcriptCursorStep = Math.max(transcriptCursorStep, r.stepIndex)
+
+        if (r.type === 'GENERIC' && r.status === 'RUNNING') {
+          const parsedBg = parseAgyBackgroundTaskFromContent(r.content, sessionId)
+          if (!parsedBg) continue
+          if (completedTools.has(r.stepIndex)) continue
+          sawNewProgress = true
+          const openMeta = openToolSteps.get(r.stepIndex)
+          const queuedCall = !openMeta ? pendingTranscriptToolCalls.shift() : undefined
+          const toolName = openMeta?.name || queuedCall?.name || 'run_command'
+          const label = openMeta?.label || queuedCall?.label || parsedBg.labelHint || toolName
+          if (!startedTools.has(r.stepIndex)) {
+            const rawArgs = queuedCall?.rawArgs ?? ''
+            const edit = parseEditMeta(toolName, rawArgs)
+            startedTools.set(r.stepIndex, { name: toolName, edit })
+            emit(toolEvent('started', toolName, { args: rawArgs.slice(0, 200), toolId: String(r.stepIndex) }, edit))
+          }
+          registerBg(r.stepIndex, 'bash', label, {
+            taskId: parsedBg.taskId,
+            startedAt: r.createdAtMs ?? openMeta?.startedAt,
+            logPath: parsedBg.logPath
+          })
+          if (bgWaiting) {
+            armBgStaleTimer()
+            events.onBackgroundWait?.(bgSnapshot())
+          }
+          continue
+        }
+
+        if (r.type === 'GENERIC' && (r.status === 'DONE' || r.status === 'ERROR' || r.status === 'FAILED')) {
+          const queuedCall = !startedTools.has(r.stepIndex) ? pendingTranscriptToolCalls.shift() : undefined
+          if (!completedTools.has(r.stepIndex)) {
+            sawNewProgress = true
+            const prev = startedTools.get(r.stepIndex)
+            const toolName = prev?.name || queuedCall?.name || 'tool'
+            const rawArgs = queuedCall?.rawArgs ?? ''
+            const edit = prev?.edit ?? parseEditMeta(toolName, rawArgs)
+            if (!startedTools.has(r.stepIndex)) {
+              startedTools.set(r.stepIndex, { name: toolName, edit })
+              emit(toolEvent('started', toolName, { args: rawArgs.slice(0, 200), toolId: String(r.stepIndex) }, edit))
+            }
+            completedTools.add(r.stepIndex)
+            openToolSteps.delete(r.stepIndex)
+            const ok = r.status === 'DONE' && (r.exitCode === undefined || r.exitCode === 0)
+            emit(toolEvent('result', toolName, { ok, preview: r.content.slice(0, 300), toolId: String(r.stepIndex) }, edit))
+            const mappedBg = bgTasksByStep.get(r.stepIndex)
+            if (mappedBg) removeBgTask(mappedBg)
+            if (queuedCall?.killTaskId) removeBgTask(queuedCall.killTaskId)
+          }
+          continue
+        }
+
+        if (r.type === 'SYSTEM_MESSAGE') {
+          if (handledSystemSteps.has(r.stepIndex)) continue
+          handledSystemSteps.add(r.stepIndex)
+          const sig = parseAgySystemMessageBgSignal(r.content)
+          if (!sig || sig.kind === 'restart_notice') continue
+          sawNewProgress = true
+          if (sig.kind === 'still_running' && sig.taskId) {
+            const rec = bgTasks.get(sig.taskId)
+            if (rec) {
+              rec.lastActivityAt = Date.now()
+              if (bgWaiting) {
+                armBgStaleTimer()
+                events.onBackgroundWait?.(bgSnapshot())
+              }
+            }
+          } else if (sig.kind === 'finished') {
+            if (sig.taskId && bgTasks.has(sig.taskId)) removeBgTask(sig.taskId)
+            else if (!sig.taskId) popOldestBgTask()
+            if (bgWaiting) wakeBg('▶ 后台回调已到达，继续执行')
+          }
+          continue
+        }
+
+        if (r.type === 'PLANNER_RESPONSE' && r.status === 'DONE') {
+          sawNewProgress = true
+          if (r.usage && !stepUsages.has(r.stepIndex)) {
+            stepUsages.set(r.stepIndex, r.usage)
+          }
+          if (r.toolCalls.length > 0) {
+            if (bgWaiting) wakeBg()
+            for (const tc of r.toolCalls) {
+              const rawArgs = stringifyToolArgs(tc.args)
+              const params = isJsonObject(tc.args) ? tc.args : {}
+              const label = jsonString(params.toolSummary) || jsonString(params.Description) || jsonString(params.Role) || jsonString(params.CommandLine).slice(0, 100) || tc.name
+              const killTaskId = tc.name === 'manage_task' && jsonString(params.Action).toLowerCase() === 'kill'
+                ? jsonString(params.TaskId).trim() || undefined
+                : undefined
+              pendingTranscriptToolCalls.push({ name: tc.name, rawArgs, label, ...(killTaskId ? { killTaskId } : {}) })
+            }
+          }
+          if (r.content.trim() && !stdoutTextSteps.has(r.stepIndex) && !sideChannelTextSteps.has(r.stepIndex)) {
+            if (bgWaiting) wakeBg()
+            sideChannelTextSteps.add(r.stepIndex)
+            agentStepTexts.set(r.stepIndex, r.content)
+            emit({ kind: 'text', text: r.content })
+          }
+        }
+      }
+
+      if (sawNewProgress && !settled) {
+        events.onHeartbeat?.()
+        runner.touchIdle()
+      }
+
+      // 若最新一条有效记录是无新 toolCalls 的 PLANNER_RESPONSE DONE 且仍挂着未结束后台任务：
+      // 模型本体已交付文本并等待后台（或已被旧孤儿后台拖死）→ 立即进入等待态拉起横幅与逃生舱
+      const latestEffective = [...records].reverse().find((r) => r.type !== 'CHECKPOINT')
+      if (
+        !settled &&
+        bgTasks.size > 0 &&
+        latestEffective &&
+        latestEffective.type === 'PLANNER_RESPONSE' &&
+        latestEffective.status === 'DONE' &&
+        latestEffective.toolCalls.length === 0
+      ) {
+        enterBgWait()
+      }
     }
     /** 逃生舱：跳过后台任务等待，按当前已流出回复正常完成本逻辑回合（onLaunch 与会话双挂载） */
     const completeBackgroundWait = async (): Promise<{ ok: boolean; error?: string }> => {
@@ -376,6 +666,7 @@ export function createAgyBackend(): AgentBackend {
         if (!isJsonObject(obj)) return
         const j = obj
         events.onHeartbeat?.() // 进程有任何协议行输出即进展：看门狗续命
+        if (openToolSteps.size > 0 && !holActive) scheduleHolProbe()
         const eventType = jsonString(j.event)
 
         if (eventType === 'init') {
@@ -394,7 +685,7 @@ export function createAgyBackend(): AgentBackend {
           const state = jsonString(su.state).toUpperCase()
 
           if (stepType === 'system_message') {
-            // 后台回调通知到达：逐条出队保留其余仍在跑的后台任务（同 stepIndex 的 ACTIVE/DONE 去重），并唤醒继续执行
+            // 后台回调通知到达：逐条出队保留其余仍在跑的后台任务（同 stepIndex 的 ACTIVE/DONE 及旁路已处理的步骤均去重），并唤醒继续执行
             if (stepIndex === undefined || !handledSystemSteps.has(stepIndex)) {
               if (stepIndex !== undefined) handledSystemSteps.add(stepIndex)
               popOldestBgTask()
@@ -405,13 +696,15 @@ export function createAgyBackend(): AgentBackend {
 
           if (stepType === 'agent_response') {
             const delta = jsonString(su.text_delta)
-            if (delta) {
+            const alreadyReplayedBySideChannel = stepIndex !== undefined && sideChannelTextSteps.has(stepIndex)
+            if (delta && !alreadyReplayedBySideChannel) {
               // 等待期出现新发言 = 回调回合已开始：逐条出队并退出等待态
               if (bgWaiting) {
                 popOldestBgTask()
                 wakeBg()
               }
               const key = stepIndex ?? anonymousStepSeq--
+              if (stepIndex !== undefined) stdoutTextSteps.add(stepIndex)
               agentStepTexts.set(key, (agentStepTexts.get(key) ?? '') + delta)
               emit({ kind: 'text', text: delta })
             }
@@ -444,6 +737,24 @@ export function createAgyBackend(): AgentBackend {
               emit(toolEvent('started', name, { args: rawArgs.slice(0, 200), toolId: stepIndex === undefined ? '' : String(stepIndex) }, edit))
             }
 
+            if (!isTerminal && stepIndex !== undefined && !completedTools.has(stepIndex)) {
+              const params = isJsonObject(rawParams) ? rawParams : {}
+              const toolLabel = jsonString(params.toolSummary) || jsonString(params.Description) || jsonString(params.Role) || jsonString(params.CommandLine).slice(0, 100) || name
+              if (!openToolSteps.has(stepIndex)) {
+                openToolSteps.set(stepIndex, { name, label: toolLabel, startedAt: Date.now() })
+              }
+              scheduleHolProbe()
+            }
+
+            if (isTerminal && stepIndex !== undefined) {
+              openToolSteps.delete(stepIndex)
+              const mappedBg = bgTasksByStep.get(stepIndex)
+              if (mappedBg) {
+                removeBgTask(mappedBg)
+                if (bgWaiting && bgTasks.size === 0) wakeBg('▶ 后台任务已完成，继续执行')
+              }
+            }
+
             if (isTerminal && (stepIndex === undefined || !completedTools.has(stepIndex))) {
               if (stepIndex !== undefined) completedTools.add(stepIndex)
               const prev = stepIndex !== undefined ? startedTools.get(stepIndex) : undefined
@@ -461,7 +772,7 @@ export function createAgyBackend(): AgentBackend {
               ))
               // 后台启动信号登记（agy 对这些工具会在进程内等回调完成才发 result）：
               // invoke_subagent 子代理 / schedule 定时器 / run_workflow 工作流 /
-              // run_command 异步后台命令（输出含后台任务提示文案）
+              // run_command 异步后台命令（若流式协议直接返回后台提示文案亦兼容登记）
               if (ok) {
                 const params = isJsonObject(rawParams) ? rawParams : {}
                 if (stepType === 'subagent') {
@@ -473,6 +784,10 @@ export function createAgyBackend(): AgentBackend {
                 } else if (name === 'run_command' && /running (?:in|as a) background task|background task with task id/i.test(outText)) {
                   registerBg(stepIndex, 'bash', jsonString(params.toolSummary) || jsonString(params.CommandLine) || jsonString(params.command) || name)
                 }
+              }
+              if (openToolSteps.size === 0 && bgTasks.size === 0) {
+                holActive = false
+                clearHolTimers()
               }
             }
           }
