@@ -3165,6 +3165,113 @@ process.env.AGENTDECK_TURN_IDLE_MS = '60000'
   assert(execSync(`git show ${ibT}:t1.txt`, { cwd: repoT, encoding: 'utf8' }).includes('t1.txt v2'), '场景 T：失败单改动合入集成分支')
   assert(execSync(`git show ${ibT}:t2.txt`, { cwd: repoT, encoding: 'utf8' }).includes('t2.txt v2'), '场景 T：慢单改动经预算收尾合入集成分支')
 }
+
+// ================= 场景 U（P1-1 回归）：可重试失败（429 退避挂重试定时器）不触发提前失败回报也不提前归池 =================
+{
+  const prevRetryDelay = process.env.AGENTDECK_RETRY_DELAY_MS
+  process.env.AGENTDECK_RETRY_DELAY_MS = '1200'
+  try {
+    const repoU = fs.mkdtempSync(path.join(os.tmpdir(), 'dele-u-repo-'))
+    fs.writeFileSync(path.join(repoU, 'u1.txt'), 'u1 v1\n')
+    fs.writeFileSync(path.join(repoU, 'u2.txt'), 'u2 v1\n')
+    execSync('git init -q -b main && git add -A && git -c user.email=t@t -c user.name=t commit -qm init', { cwd: repoU })
+    const teamU = [
+      { id: 'LU', name: 'BossU', backend: 'leadU', role: '领队', systemPrompt: '', subordinates: ['WUR', 'WUS'] },
+      { id: 'WUR', name: 'RetryU', backend: 'wur', role: '限流重试队员', systemPrompt: '' },
+      { id: 'WUS', name: 'SlowU', backend: 'wus', role: '慢队员', systemPrompt: '' }
+    ]
+    const earlyFeedbacksU = []
+    const fullFeedbacksU = []
+    let retryWorkerCalls = 0
+    const leaderU = {
+      id: 'leadU', label: 'leadU',
+      async probe() { return { ok: true, detail: '' } },
+      async start({ events: rawEvents, turn }) {
+        const scoped = scopedCallbacks(rawEvents, turn)
+        const events = scoped.events
+        setTimeout(() => {
+          const text = '并行派两单。\n<delegate to="RetryU">把 u1.txt 升级到 v2</delegate>\n<delegate to="SlowU">把 u2.txt 升级到 v2</delegate>'
+          events.onEvent({ ts: Date.now(), kind: 'final', text })
+          events.onTurnEnd({ response: '已派活。', delegationText: text, ok: true })
+        }, 30)
+        return {
+          sessionId: 's_leadU', turnScoped: true,
+          async send(content, nextTurn) {
+            scoped.setTurn(nextTurn)
+            setTimeout(() => {
+              if (content.includes('部分派单提前失败回报')) {
+                earlyFeedbacksU.push(content)
+                events.onTurnEnd({ response: '收到提前失败', ok: true })
+                return
+              }
+              fullFeedbacksU.push(content)
+              const text = '两单均已通过。\n<review of="#1" verdict="pass" note="ok"/>\n<review of="#2" verdict="pass" note="ok"/>'
+              events.onEvent({ ts: Date.now(), kind: 'final', text })
+              events.onTurnEnd({ response: text, ok: true })
+            }, 30)
+            await new Promise((r) => setTimeout(r, 50))
+          },
+          async stop() {}, async close() {}
+        }
+      }
+    }
+    const retryWorkerU = {
+      id: 'wur', label: 'wur',
+      async probe() { return { ok: true, detail: '' } },
+      async start({ workdir, events }) {
+        retryWorkerCalls++
+        const attempt = retryWorkerCalls
+        setTimeout(() => {
+          if (attempt === 1) {
+            // 首次触发可重试 429 限流（1200ms 退避 > 500ms 轮询间隔，必须不触发提前失败与归池）
+            events.onTurnEnd({ response: '', ok: false, error: 'HTTP 429 rate limit exceeded' })
+          } else {
+            fs.writeFileSync(path.join(workdir, 'u1.txt'), 'u1.txt v2\n')
+            events.onTurnEnd({ response: '重试成功，已升级 u1.txt', ok: true })
+          }
+        }, 60)
+        return { sessionId: `s_wur_${attempt}`, async send() {}, async stop() {}, async close() {} }
+      }
+    }
+    const slowWorkerU = {
+      id: 'wus', label: 'wus',
+      async probe() { return { ok: true, detail: '' } },
+      async start({ workdir, events }) {
+        setTimeout(() => {
+          fs.writeFileSync(path.join(workdir, 'u2.txt'), 'u2.txt v2\n')
+          events.onTurnEnd({ response: '已升级 u2.txt', ok: true })
+        }, 2000)
+        return { sessionId: 's_wus', async send() {}, async stop() {}, async close() {} }
+      }
+    }
+    const runnerU = new TaskRunner(store, new Map([
+      ['leadU', leaderU],
+      ['wur', retryWorkerU],
+      ['wus', slowWorkerU]
+    ]), () => ({ concurrency: 1, mode: 'yolo', notify: false, workerConcurrency: 2, maxRetryAttempts: 2, delegateMaxRounds: 2 }))
+    runnerU.attachTeam(() => teamU)
+    const leaderTaskU = store.create({ title: '重试不误判提前失败', prompt: '升级 u1/u2', workdir: repoU, backend: 'leadU', agentId: 'LU' })
+    runnerU.enqueue(leaderTaskU)
+    const tU = Date.now()
+    while (Date.now() - tU < 30000) {
+      const t = store.get(leaderTaskU.id)
+      if (t.status === 'done' || t.status === 'failed') break
+      await new Promise((r) => setTimeout(r, 150))
+    }
+    const finU = store.get(leaderTaskU.id)
+    assert(finU.status === 'done', `场景 U：领队 done（${finU.status}${finU.error ? ' ' + finU.error : ''}）`)
+    assert(retryWorkerCalls === 2, `场景 U：限流子单自动重试并执行 2 次（实 ${retryWorkerCalls} 次）`)
+    assert(earlyFeedbacksU.length === 0, `场景 U：挂重试退避期间绝不提前失败回报（实际提前回报 ${earlyFeedbacksU.length} 次）`)
+    assert(fullFeedbacksU.length === 1, `场景 U：重试成功后与慢单统一完整回灌（实际 ${fullFeedbacksU.length} 次）`)
+    const ibU = finU.integration?.branch
+    assert(!!ibU, `场景 U：集成分支已产出（${ibU ?? '无'}）`)
+    assert(execSync(`git show ${ibU}:u1.txt`, { cwd: repoU, encoding: 'utf8' }).includes('u1.txt v2'), '场景 U：重试成功后的 u1.txt 改动完整合入集成分支')
+    assert(execSync(`git show ${ibU}:u2.txt`, { cwd: repoU, encoding: 'utf8' }).includes('u2.txt v2'), '场景 U：慢单 u2.txt 改动完整合入集成分支')
+  } finally {
+    if (prevRetryDelay === undefined) delete process.env.AGENTDECK_RETRY_DELAY_MS
+    else process.env.AGENTDECK_RETRY_DELAY_MS = prevRetryDelay
+  }
+}
 if (prevIdleMs === undefined) delete process.env.AGENTDECK_TURN_IDLE_MS
 else process.env.AGENTDECK_TURN_IDLE_MS = prevIdleMs
 

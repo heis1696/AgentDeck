@@ -6,13 +6,12 @@
 
 ### 修复
 
-- **合并清账（本轮全量审查）**：几轮自动化合并带入的缺陷全部收口——`delegate.ts` 全文双落循环补回 `call` 定义（追问轮副本的轮次后缀依赖本单派单元数据）、`McpContextSnapshot` 补 `followableChildren` 字段、preload `familyNotes` 块补尾逗号、`task-service` / `api` / `preload` 的冲突标记按超集侧归并（`completeBackgroundWait` 与 FamilyNote 类型不再丢），并清掉误提交的临时对照文件 `head-index.tmp`；当前 `src/`、`docs/`、`scripts/` 已无残留冲突标记。
-- **MCP 追问子单 `agentdeck_followup_worker` 阶段 2 加固**：新增专项冒烟 `scripts/smoke-delegate-followup.mjs`（9 个场景：追问复用原会话与原工作分支线性追加、追问轮次 stat 与累积 diff、同回合重复 prompt 去重 + 同单并发互斥、不支持续聊后端的诚实拒因、`resumeRequiresSameCwd` 两类后端分流、fail 废弃单不进集成、报告副本轮次版本化（`<id>.md` 与 `<id>__t2.md`）及 `deleteReportCopies` / `sweepReportCopies` GC、`WorkerReviewStore` 同单追问翻盘只留一条战绩、预算闸拒追问）。
-- **待发送队列「立即发送」的两个竞态**：`sendFollowUpNow` 在「前置校验 → 安全中断」之间原回合恰好自然结束时不再误报中断失败，改为直接落入续聊，`itemId` 条目不丢失（`runner.ts:3684`）；提前失败返回会消耗单号，追问轮副本的轮次后缀与单号顺延改按已报告子单之后计，不再串位（`delegate.ts:1123`、`delegate.ts:1136`）。
-- **`cancel()` 与新回合起点清理后台等待态**：取消、失败落库、终态收口与新回合开工统一清 `backgroundWait`（`runner.ts:691`、`task-finalizer.ts:89`、`execution/turn-events.ts:271`），后台等待横幅不再挂在前一回合的残留快照上。
-- **agy 切号收尾**：`agy-account:switch-cancel` 即时结算会话（`finish(session, 'cancelled')` 并落状态广播），应用退出前 `dispose()` 清残留登录进程与定时器，授权页由主进程 `shell.openExternal` 代开并带 `login_hint`（`src/main/ipc/agy-account.ts:48`）。
-- **配额小窗文案与用量页接线**：小窗冲突文案按订阅页收敛（「打开订阅管理页」/「打开订阅页接入」，不再出现「用量页接入」双口径），`UsageView` 补齐 import 后用量页恢复正常渲染。
-- **文档补全**：`docs/graph/INVENTORY.md` 附录 A 恢复 `6799d23` 合并冲突误删的 2026-12-13 六条登记，并补追问子单 `smoke-delegate-followup` 一条；`docs/API.md` 补 `quota-widget:*`、`app:navigate`、`family-notes:*`、`tasks:followup-queue-*`、`tasks:followup-send-now`、`tasks:complete-bg-wait` 六组 IPC（§10）；`CHANGELOG.md` 合并本节重复的 `### 新增` 标题并补 0.34.0 漏记的两项修复。
+- **MCP 追问子单 `agentdeck_followup_worker` 合并缺陷修复与阶段 2 加固合入**：修复 `delegate.ts` 四处回归——全文双落循环误读已清空的 `pendingChildren` 改用 `deliverCalls`（恢复 `__t2`/`__t3` 轮次版本化副本）、`allChildren` 恢复去重防重复合并/删分支、追问收编恢复清除旧 `fail` 审核结论、引入单调递增 `deliveredReportSeq` 杜绝提前失败与同单多轮追问单号撞号；合入阶段 2 四项并发加固（领队失效先停子单再归池、全 `fail` 跳过集成准确说明、追问超 8s 快答窗口异步失败补拒单回灌、占位释放不误清已提交锁）；追问轮次改按领队 `followup` 协议动作计数，不再受子单自动重试 `user` 事件干扰。
+- **提前失败返回 × 自动重试竞态修复**：`delegate.ts` 引入 `isChildSettled` / `isSettledFailure` 检查 `runner.hasPendingRetry(id)`，可重试失败（如 429 60s 退避）期间不再提前判败回灌，也不再将正等重试的工作树提前归池。
+- **补合接力链与 MCP/XML 协议全仓隔离修复（38 文件）**：任务落盘 `delegationTransport`、抽出零依赖 `markdownCodeRanges.ts` 保护代码块与行内代码不被误渲染成假卡片、MCP 任务停扫正文 XML 协议标签；修复会议模式 `<investigate>` 与目标模式 `<round/>` 在 MCP 通道的旧 XML 提示词、补齐接力后继 UI 横幅与集成分支/worktree 继承。
+- **后台任务等待态清理与待发送队列边界加固**：恢复 `runner.cancel()` 清理 `backgroundWait: undefined` 并在 `run()` / `followUp()` / `tasks:retry` / `tasks:move` 防御性清空，根治后台等待态点击「立即发送」或取消重跑后残留幽灵横幅；`enqueuePendingFollowUp` 直发快路径遇并发拉起 TOCTOU 自动回落入队，不丢用户消息。
+- **家族备注跨进程一致性与回收保护**：`FamilyNoteStore` 缓存绑定复合磁盘身份（`dev:ino:size:mtimeNs`）且全部写入口加 per-family `withFileLock` 串行化，根治主进程 × sidecar 双实例缓存过期与后写覆盖；`pruneOrphanFamilyNotes` 加强深层后代与会议家族保护（retention 同步透传 `meetingsById`）；`ForkIssueModal` 对旧数据回溯全量任务表定位源家族。
+- **agy 切号、订阅小窗与验证门恢复**：`AgyAccountManager.finish()` 取消时经 `pendingExit` 立即唤醒等待方（不再卡 15–60s 超时）、`SubscriptionPanel` 补卸载取消防孤儿登录进程且授权链接改走 `bridge.openPath` 系统浏览器；修复 `QuotaWidgetApp` 空态文案与 `UsageView` 冗余头；恢复 `package.json` 的 `smoke:ui` / `smoke:delegate-followup`、`smoke-ui-visual.mjs` 的 `selectors`、`smoke-ui-quota-widget.mjs` 的订阅导航断言，以及 `docs/graph/INVENTORY.md` 附录 A 全部 2026-12-13 登记与 `docs/API.md` 六组新增 IPC 文档。
 
 ## [0.34.0] - 2026-12-13
 

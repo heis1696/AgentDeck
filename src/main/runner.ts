@@ -1,6 +1,6 @@
 // 任务运行器：队列 + 生命周期 + 事件管道
 // 状态机：queued → running → done | failed | cancelled
-import { isThinkingLevel, MAX_PENDING_FOLLOWUPS, MAX_PENDING_FOLLOWUP_CONTENT, PROTOCOL_ACTION_EVENT_TYPE, type ExecutionOwner, type PendingFollowUp, type ProtocolActionData, type Task, type TaskEvent, type ThinkingLevel, type ThinkingSource } from '../shared/types'
+import { extractProtocolAction, isThinkingLevel, MAX_PENDING_FOLLOWUPS, MAX_PENDING_FOLLOWUP_CONTENT, PROTOCOL_ACTION_EVENT_TYPE, type ExecutionOwner, type PendingFollowUp, type ProtocolActionData, type Task, type TaskEvent, type ThinkingLevel, type ThinkingSource } from '../shared/types'
 import { nextEscalatedThinkingLevel, type TriageAssessInput, type TriageAssessResult } from '../shared/triage'
 import { deriveWorkspaceKeySync, isSubordinateActiveForLeader } from '../shared/team-evolution'
 import { DEFAULT_MAX_COUNCILS_PER_TASK } from '../shared/inner-council'
@@ -1459,6 +1459,7 @@ export class TaskRunner {
           attempt: childNow.attempt, startedAt: childNow.startedAt, phaseIndex: childNow.phaseIndex,
           workdir: childNow.workdir, workVersion: childNow.workVersion
         }
+        const followupRejectKey = `${workerName}\n${call.prompt}`
         // 异步启动（重开工作树 + followUp）：与 dispatchWorker 同款快答窗口，防大仓检出撞 MCP 超时
         const started: Promise<
           | { ok: true; childId: string; worker: string; status: string; isolatedWorktree: boolean; reusedSamePath?: boolean }
@@ -1506,6 +1507,15 @@ export class TaskRunner {
             } finally {
               this.store.releaseGitOperation(operation)
             }
+            if (!this.isCurrentRun(claim)) {
+              await reclaimWorktree(tree.path, {
+                repool: true,
+                expectedOwnerTaskId: child.id,
+                ...(tree.metadata.generationId ? { expectedGenerationId: tree.metadata.generationId } : {})
+              }).catch(() => {})
+              release()
+              return { ok: false, error: '当前运行已失效，追问未受理' }
+            }
             // M1 拆两步（与续链基线切换同规）：operation 释放后零 await 立即落盘——
             // operation 持有期内 store 禁止 workVersion 变化，而改 workdir 必然触发
             // 自动 bump，落盘只能放在释放之后；失败则回滚刚重开的树（绝不删子分支）。
@@ -1528,18 +1538,26 @@ export class TaskRunner {
               : `追问另开备用工作树检出原分支 ${branch}（原路径不可用；${workerName}）`, expected)
           }
           const followUpText = buildChildFollowUpPrompt(call.prompt, { sharedWorkspace: sharesLeaderWorkspace })
-          const followUpTurn = Math.max(2, this.store.readEvents(child.id).filter((e) => e.kind === 'user').length + 1)
+          // 按领队侧已落盘的同子单 followup 协议动作计数（不数子单 user 事件，避免自动重试拉偏轮次号）
+          const priorFollowUps = this.store.readEvents(taskId)
+            .map((e) => extractProtocolAction(e))
+            .filter((a) => a?.kind === 'followup' && a.childId === child.id).length
+          const followUpTurn = priorFollowUps + 2
           const fu = await this.followUp(child.id, followUpText, {
             wait: false,
             skipTriage: !!call.thinking,
             ...(call.thinking ? { thinking: call.thinking, thinkingSource: 'leader' as const, thinkingReason: call.reason || '领队追问指定' } : {})
           })
           if (!fu.ok || !this.isCurrentRun(claim)) {
-            // 启动失败/领队归属失效：刚重开的隔离树 best-effort 归池（绝不删子分支），释放预约
+            // 启动失败/领队归属失效：若子单已启动则先 cancel 停掉再归池回滚隔离树（绝不在运行中抽走工作树、绝不删子分支），释放预约
+            if (fu.ok) {
+              await this.cancel(child.id).catch(() => {})
+            }
             if (reopened) {
               await reclaimWorktree(reopened.path, {
                 repool: true,
                 expectedOwnerTaskId: child.id,
+                beforeReclaim: (w) => this.releaseWorktreeSessions(w),
                 ...(reopened.metadata?.generationId ? { expectedGenerationId: reopened.metadata.generationId } : {})
               }).catch(() => {})
             }
@@ -1584,17 +1602,31 @@ export class TaskRunner {
             ...(reopened?.reusedSamePath ? { reusedSamePath: true } : {})
           }
         })()
-        const guarded = started.catch((error): { ok: false; error: string } => {
-          this.delegateLedger.releaseFollowUpReservation(taskId, child.id, key)
-          const msg = error instanceof Error ? error.message : String(error)
-          this.note(taskId, `⚠ 追问启动异常（${msg}），预约已释放`, expected)
-          return { ok: false, error: `追问启动异常：${msg}` }
-        })
+        const guarded = started
+          .then((result) => {
+            if (!result.ok && this.isCurrentRun(claim)) {
+              this.recordDelegateRejection(taskId, `追问子单 ${child.id}（${workerName}）未执行：${result.error}`, { to: workerName, prompt: call.prompt })
+            }
+            return result
+          })
+          .catch((error): { ok: false; error: string } => {
+            this.delegateLedger.releaseFollowUpReservation(taskId, child.id, key)
+            const msg = error instanceof Error ? error.message : String(error)
+            const err = `追问启动异常：${msg}`
+            this.note(taskId, `⚠ 追问启动异常（${msg}），预约已释放`, expected)
+            if (this.isCurrentRun(claim)) {
+              this.recordDelegateRejection(taskId, `追问子单 ${child.id}（${workerName}）未执行：${err}`, { to: workerName, prompt: call.prompt })
+            }
+            return { ok: false, error: err }
+          })
         this.delegateLedger.trackPendingExternalSpawn(taskId, guarded)
         const ack = await raceDispatchAck(guarded)
         if (ack === undefined) {
           this.note(taskId, `⚡ 已受理追问：${workerName} ← ${call.prompt.slice(0, 50).replace(/\n/g, ' ')}${call.prompt.length > 50 ? '…' : ''}（工作树重开中，稍后自动在原单会话续聊）`, expected)
           return { ok: true, pending: true, childId: child.id, worker: workerName, status: 'preparing', isolatedWorktree: isolated }
+        }
+        if (!ack.ok) {
+          this.delegateLedger.consumeDelegateRejectionByKey(taskId, claim.runId, followupRejectKey)
         }
         return ack
       },
@@ -2617,6 +2649,8 @@ export class TaskRunner {
       failure: undefined,
       // 新跑清旧收官：重跑（手动重试/自动重试）必须先抹掉上一棒的收官声明，防旧结论冒充本次交付
       ...(task.relayConclusion ? { relayConclusion: undefined } : {}),
+      // 新跑防御性清残留后台等待态，防上一回合未清的横幅带入新回合
+      ...(task.backgroundWait ? { backgroundWait: undefined } : {}),
       ...(!task.delegationTransport ? { delegationTransport: initialTransport } : {})
     })
     if (!claimed) {
@@ -3178,7 +3212,9 @@ export class TaskRunner {
         error: undefined,
         failure: undefined,
         // 新跑清旧收官：追问开启新运行前抹掉旧收官声明，防旧结论冒充本次交付
-        ...(task.relayConclusion ? { relayConclusion: undefined } : {})
+        ...(task.relayConclusion ? { relayConclusion: undefined } : {}),
+        // 防御性清残留后台等待态（配合 cancel 清理，避免立即发送后残留上一回合横幅）
+        ...(task.backgroundWait ? { backgroundWait: undefined } : {})
       })
       if (!claimed) return null
       const claim: RunClaim = { taskId, runId, owner }
@@ -3582,6 +3618,29 @@ export class TaskRunner {
       let res: { ok: boolean; error?: string }
       try { res = await this.followUp(taskId, text, { wait: false, relay: opts?.relay }) }
       catch (error) { res = { ok: false, error: error instanceof Error ? error.message : String(error) } }
+      if (!res.ok) {
+        // TOCTOU 兜底：事务判定 done 到 followUp 认领之间，若任务恰好已被其他通道拉起为 running/queued，
+        // 顺势改入待发送队列而不把用户刚提交的消息打回报错
+        const fallback = this.store.transaction((tx) => {
+          const current = tx.get(taskId)
+          if (!current || (current.status !== 'running' && current.status !== 'queued')) return null
+          const list = current.pendingFollowUps ?? []
+          if (list.length >= MAX_PENDING_FOLLOWUPS) return { full: true as const }
+          const item: PendingFollowUp = {
+            id: `pfu_${Date.now().toString(36)}_${randomBytes(4).toString('hex')}`,
+            content: text,
+            createdAt: Date.now(),
+            ...(opts?.relay === true ? { relay: true } : {})
+          }
+          tx.update(taskId, { pendingFollowUps: [...list, item] })
+          return { full: false as const, item }
+        })
+        if (fallback && !fallback.full) {
+          this.pushTask(taskId)
+          return { ok: true, item: fallback.item, queued: true }
+        }
+        if (fallback?.full) return { ok: false, error: `待发送队列已满（最多 ${MAX_PENDING_FOLLOWUPS} 条）` }
+      }
       return { ok: res.ok, ...(res.error ? { error: res.error } : {}), dispatched: res.ok }
     }
     if (!queued) return { ok: false, error: '任务不存在' }
@@ -3882,7 +3941,7 @@ export class TaskRunner {
         ? { sessionId: session.sessionId }
         : {}
       const cancelled = this.store.updateIf(taskId, runCondition(claim), {
-        status: 'cancelled', endedAt: Date.now(),
+        status: 'cancelled', endedAt: Date.now(), backgroundWait: undefined,
         ...(usage ? { usage } : {}),
         ...(interrupt || persistenceWarning ? { error: [interrupt, persistenceWarning].filter(Boolean).join('；') } : {}),
         ...persistSessionId

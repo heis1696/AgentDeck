@@ -135,8 +135,10 @@ export class DelegateLedger {
     const state = this.earlySpawns.get(taskId)
     if (!state) return
     const entry = state.spawned.get(key)
-    if (entry && !entry.childId) state.spawned.delete(key)
-    state.followUpChildIds.delete(childId)
+    if (entry && !entry.childId) {
+      state.spawned.delete(key)
+      state.followUpChildIds.delete(childId)
+    }
   }
 
   /** 登记已成功启动的追问：完整 call（含 to/reason/thinking/followUpChildId/preFollowUpSha/

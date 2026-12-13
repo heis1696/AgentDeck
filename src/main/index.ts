@@ -1077,7 +1077,8 @@ const initMain = async (): Promise<void> => {
     onFamilyNotesPrune: (candidateFamilyIds) => {
       if (!familyNoteStore) return
       try {
-        pruneOrphanFamilyNotes(candidateFamilyIds, store.list(), issueStore.list(), familyNoteStore)
+        const meetingsById = new Map(meetingController.list().map((meeting) => [meeting.id, { id: meeting.id, issueId: meeting.issueId }]))
+        pruneOrphanFamilyNotes(candidateFamilyIds, store.list(), issueStore.list(), familyNoteStore, undefined, meetingsById)
       } catch (error) {
         console.warn('[retention] 家族备注回收失败（非致命）', error)
       }

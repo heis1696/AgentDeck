@@ -1000,6 +1000,16 @@ export async function runDelegationLoop(
   let finalResponse = first.response
   let allChildren: string[] = []
   const reportedChildren = new Map<string, Task>()
+  /** 单调递增的已汇报单号计数器（跨提前失败返回、多轮追问与预算收尾绝不撞号） */
+  let deliveredReportSeq = 0
+  /** 子单是否已进入真正终局：挂着自动重试定时器（如 429 60s 退避）的 failed 仍在重试期，绝不提前判败或归池 */
+  const isChildSettled = (id: string): boolean => {
+    const s = store.get(id)?.status
+    if (s === undefined || s === 'done' || s === 'cancelled') return true
+    if (s === 'failed') return !runner.hasPendingRetry?.(id)
+    return false
+  }
+  const isSettledFailure = (id: string): boolean => store.get(id)?.status === 'failed' && !runner.hasPendingRetry?.(id)
   /** 各子单最新审核结论（pass/fail，随每轮回灌更新）：集成段据此跳过 fail 废弃单
    *  （不合并、工作分支保留待查）；追问收编该子单时清除旧结论，等追问后的新鲜审核 */
   const reviewVerdicts = new Map<string, { verdict: 'pass' | 'fail'; note?: string }>()
@@ -1064,7 +1074,10 @@ export async function runDelegationLoop(
     }
     pendingChildren.clear()
     for (const entry of tail.entries) {
-      if (entry.childId && store.get(entry.childId)) tailChildren.set(entry.childId, entry.call)
+      if (entry.childId && store.get(entry.childId)) {
+        tailChildren.set(entry.childId, entry.call)
+        if (entry.call.followUpChildId) reviewVerdicts.delete(entry.childId)
+      }
     }
     // 未受理的新标记（最后轮文本里解析得出、既未建单也无具名拒单）：预算已尽，具名拒单。
     // 对账以已接单键为准（seenKeys 含本会话全部已受理/已回执的派单 key）：领队在收尾
@@ -1093,8 +1106,7 @@ export async function runDelegationLoop(
     // 等待收编单全部终态（提前建的单可能早已完成，等待即刻通过）
     await new Promise<void>((resolve) => {
       const check = () => {
-        const states = [...tailChildren.keys()].map((id) => store.get(id)?.status)
-        if (!active() || states.every((s) => s === undefined || s === 'done' || s === 'failed' || s === 'cancelled')) resolve()
+        if (!active() || [...tailChildren.keys()].every(isChildSettled)) resolve()
         else setTimeout(check, 1500)
       }
       check()
@@ -1120,8 +1132,8 @@ export async function runDelegationLoop(
     const tailEntries: string[] = []
     const tailMcpReports: McpActiveReportEntry[] = []
     const tailSeq = new Map<string, number>()
-    // 单号顺延已报告子单之后：提前失败返回会消耗单号，allChildren（含在途单）不再等于已报告数
-    let seq = reportedChildren.size
+    // 单号顺延已汇报总次数之后：提前失败返回与多轮追问同单均单调递增，绝不撞号
+    let seq = deliveredReportSeq
     for (const [id, call] of tailChildren) {
       const c = store.get(id)
       if (!c || (c.status !== 'done' && c.status !== 'failed' && c.status !== 'cancelled')) continue
@@ -1201,6 +1213,7 @@ export async function runDelegationLoop(
       tailEntries.push(childReportEntry(workerLabel, c.status, seq, body, followMeta))
       if (!allChildren.includes(id)) allChildren.push(id)
     }
+    deliveredReportSeq = seq
     if (!tailEntries.length) return
     // 与主循环同款：预算收尾回灌前先把已终态（done/failed）子单的干净 worktree 提前归池
     let repoolIdx = 0
@@ -1208,6 +1221,7 @@ export async function runDelegationLoop(
       repoolIdx++
       const c = reportedChildren.get(id)
       if (!c?.worktree || !c.workdir || (c.status !== 'done' && c.status !== 'failed')) continue
+      if (c.status === 'failed' && runner.hasPendingRetry?.(id)) continue
       const capturedChild: TaskExpectation = {
         status: c.status, runId: c.runId, executionOwner: c.executionOwner,
         attempt: c.attempt, startedAt: c.startedAt, phaseIndex: c.phaseIndex,
@@ -1404,9 +1418,14 @@ export async function runDelegationLoop(
       } else {
         round = nextRound
         ctx.onRoundChange?.(round)
+        // 追问收编即清旧审核结论：fail 废弃单经追问返工后，集成去留等追问后的新鲜审核再定
+        for (const [id, rc] of roundChildren) {
+          if (rc.followUpChildId) reviewVerdicts.delete(id)
+        }
         const childIds = [...roundChildren.keys()]
-        allChildren.push(...childIds)
-        // 新单登记进未汇报池（保序）；allChildren 已含（去重语义由注册路径唯一性保证）
+        // 去重追加：追问轮的子单 id 已在早期轮次入册，重复 push 会让集成段对同一单做两遍
+        for (const id of childIds) if (!allChildren.includes(id)) allChildren.push(id)
+        // 新单登记进未汇报池（保序）
         for (const id of childIds) pendingChildren.set(id, roundChildren.get(id)!)
         pushTask(taskId)
       }
@@ -1416,15 +1435,14 @@ export async function runDelegationLoop(
     // 500ms 轮询 pendingChildren（含本批新单与此前尚未汇报的在途单）。唤醒条件：
     // ① 全部终态 → 完整回灌；② 任一单 failed 且仍有在途 → 只把失败单提前回灌；
     // ③ 运行已不再归属本循环 → active() 早退。
-    const isTerminal = (s: Task['status'] | undefined) => s === undefined || s === 'done' || s === 'failed' || s === 'cancelled'
     let deliverIds: string[] = []
     let isEarlyFailureReturn = false
     await new Promise<void>((resolve) => {
       const check = () => {
         const pendingIds = [...pendingChildren.keys()]
         if (!active() || !pendingIds.length
-          || pendingIds.every((id) => isTerminal(store.get(id)?.status))
-          || pendingIds.some((id) => store.get(id)?.status === 'failed')) resolve()
+          || pendingIds.every(isChildSettled)
+          || pendingIds.some(isSettledFailure)) resolve()
         else setTimeout(check, 500)
       }
       check()
@@ -1432,10 +1450,10 @@ export async function runDelegationLoop(
     if (!active()) return abandoned()
     {
       const pendingIds = [...pendingChildren.keys()]
-      const allTerminal = pendingIds.every((id) => isTerminal(store.get(id)?.status))
-      const failedIds = pendingIds.filter((id) => store.get(id)?.status === 'failed')
-      // 仍有在途单而本批出现失败：只把失败单先行回灌（isEarlyFailureReturn），
-      // 其余单留在 pendingChildren 等全部终态后统一回灌
+      const allTerminal = pendingIds.every(isChildSettled)
+      const failedIds = pendingIds.filter(isSettledFailure)
+      // 仍有在途单（含正挂自动重试退避的单）而本批出现真正终局失败：只把失败单先行回灌，
+      // 其余单留在 pendingChildren 等全部终局后统一回灌
       isEarlyFailureReturn = !allTerminal && failedIds.length > 0
       deliverIds = isEarlyFailureReturn ? failedIds : pendingIds
     }
@@ -1446,8 +1464,9 @@ export async function runDelegationLoop(
       if (call) deliverCalls.set(id, call)
       pendingChildren.delete(id)
     }
-    // 单号顺延已报告子单之后：提前失败返回会消耗单号；无提前返回时与原 idx+1 编号等价
-    const seqBase = reportedChildren.size
+    // 单号顺延已汇报总次数之后：提前失败返回与同子单多轮追问均单调递增，绝不撞号
+    const seqBase = deliveredReportSeq
+    deliveredReportSeq += deliverIds.length
 
     // multica「nothing silently discarded」：队员终态（含 failed）即把 worktree 改动 commitAll
     // 落盘到其工作分支，不等集成期——此后即便领队被替换/取消（本循环任何一步早退），
@@ -1478,7 +1497,7 @@ export async function runDelegationLoop(
       const id = deliverIds[idx]
       const c = store.get(id)
       if (!c || (c.status !== 'done' && c.status !== 'failed' && c.status !== 'cancelled')) continue
-      const call = pendingChildren.get(id)
+      const call = deliverCalls.get(id)
       const seq = seqBase + idx + 1
       const fullBody = c.status === 'done'
         ? (c.result ?? '').trim() || '（无最终输出）'
@@ -1634,6 +1653,7 @@ export async function runDelegationLoop(
       const id = deliverIds[idx]
       const c = reportedChildren.get(id)
       if (!c?.worktree || !c.workdir || (c.status !== 'done' && c.status !== 'failed')) continue
+      if (c.status === 'failed' && runner.hasPendingRetry?.(id)) continue
       const capturedChild: TaskExpectation = {
         status: c.status, runId: c.runId, executionOwner: c.executionOwner,
         attempt: c.attempt, startedAt: c.startedAt, phaseIndex: c.phaseIndex,
@@ -2071,7 +2091,9 @@ export async function runDelegationLoop(
             gitStat = dirty.stat || ''
             gitSnapshot = dirty.snapshot
           }
-          integrationNote = '子任务无独立分支改动；领队若自己改了文件，改动保留在主目录工作区（未提交）'
+          integrationNote = skippedFailCount > 0
+            ? `${skippedFailCount} 个子任务审核退回（fail）均未合入集成分支（工作分支保留待查）；领队若自己改了文件，改动保留在主目录工作区（未提交）`
+            : '子任务无独立分支改动；领队若自己改了文件，改动保留在主目录工作区（未提交）'
         } else {
           // 绝不静默 done：失败原因既进时间线事件，也写进常驻集成说明（note 曾留空，
           // 任务看着正常完成、集成结果却整个丢失——跨轮重试也无从判断）。

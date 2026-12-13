@@ -330,8 +330,10 @@ console.log('\n== 6. sendFollowUpNow：正文直发 + 并发锁 + 前置校验�
   const bSlow = makeBackend('b_slow', { holdStart: true })
   const bNoRes = makeBackend('b_nores', { supportsResume: false, holdFirstTurn: true })
   const bMissing = makeBackend('b_missing', { holdFirstTurn: true })
+  const bBg = makeBackend('b_bg', { holdFirstTurn: true, startDelayMs: 40 })
+  const bToctou = makeBackend('b_toctou', { startDelayMs: 10, sendDelayMs: 60 })
   const bAuto = makeBackend('b_auto2', {})
-  const runner = makeRunner(store, [bDirect, bSlow, bNoRes, bMissing, bAuto])
+  const runner = makeRunner(store, [bDirect, bSlow, bNoRes, bMissing, bBg, bToctou, bAuto])
 
   // 6a. 正文直发：无队列参与，中断后立即续聊
   const tDirect = store.create({ title: '直发任务', prompt: 'P', workdir: '', backend: 'b_direct' })
@@ -408,6 +410,51 @@ console.log('\n== 6. sendFollowUpNow：正文直发 + 并发锁 + 前置校验�
   bMissing.release()
   await waitFor('missing done', () => store.get(tMissing.id)?.status === 'done')
   await waitFor('missing idle', () => runner.isIdle() === true)
+
+  // 6h（P1-2 回归）：后台任务等待态下触发立即发送（cancel → followUp），backgroundWait 必须被清空，绝不带入新回合
+  const tBg = store.create({ title: '后台等待立即发送', prompt: 'P', workdir: '', backend: 'b_bg' })
+  runner.enqueue(store.get(tBg.id))
+  await waitFor('bg running', () => store.get(tBg.id)?.status === 'running')
+  await waitFor('bg session', () => !!store.get(tBg.id)?.sessionId)
+  store.update(tBg.id, {
+    backgroundWait: {
+      since: Date.now() - 5000,
+      lastProgressAt: Date.now(),
+      canCompleteNow: true,
+      tasks: [{ id: 'bg1', kind: 'shell', label: 'npm test', startedAt: Date.now() - 5000 }]
+    }
+  })
+  assert(!!store.get(tBg.id)?.backgroundWait?.tasks?.length, '注入模拟后台等待态生效')
+  const rBgNow = await runner.sendFollowUpNow(tBg.id, { content: '打断并换思路' })
+  assert(rBgNow.ok === true && rBgNow.interrupted === true, '后台等待态下立即发送成功')
+  assert(store.get(tBg.id)?.backgroundWait === undefined, '立即发送后 backgroundWait 已清空（新回合无幽灵等待横幅）')
+  await waitFor('bg done', () => store.get(tBg.id)?.status === 'done')
+  assert(store.get(tBg.id)?.backgroundWait === undefined, '新回合结束后 backgroundWait 保持清空')
+  await waitFor('bg idle', () => runner.isIdle() === true)
+
+  // 6i（P2-2 回归）：enqueuePendingFollowUp 直发快路径 TOCTOU（判定 done 后、followUp 认领前任务并发变 running）→ 自动改入待发送队列不丢失
+  const tToctou = store.create({ title: '直发TOCTOU', prompt: 'P', workdir: '', backend: 'b_toctou' })
+  runner.enqueue(store.get(tToctou.id))
+  await waitFor('toctou done 1', () => store.get(tToctou.id)?.status === 'done')
+  await waitFor('toctou idle 1', () => runner.isIdle() === true)
+  const origFollowUp = runner.followUp.bind(runner)
+  let intercepted = false
+  runner.followUp = async (id, content, opts) => {
+    if (!intercepted && id === tToctou.id) {
+      intercepted = true
+      // 模拟并发其他通道先一步把任务拉入 running，使本次直发被拒
+      await origFollowUp(id, '并发抢跑消息', { wait: false })
+      return { ok: false, error: '任务正在运行' }
+    }
+    return origFollowUp(id, content, opts)
+  }
+  const rToctou = await runner.enqueuePendingFollowUp(tToctou.id, '被抢跑兜底入队的消息')
+  runner.followUp = origFollowUp
+  assert(rToctou.ok === true && rToctou.queued === true && rToctou.item?.content === '被抢跑兜底入队的消息', '直发快路径遇并发 running TOCTOU 自动回落入队不丢消息')
+  assert(store.get(tToctou.id)?.pendingFollowUps?.length === 1, '兜底入队后待发送队列含 1 条')
+  await waitFor('toctou drained all', () => store.get(tToctou.id)?.status === 'done' && (store.get(tToctou.id)?.pendingFollowUps?.length ?? 0) === 0 && runner.isIdle() === true)
+  assert(userTexts(store, tToctou.id).includes('并发抢跑消息') && userTexts(store, tToctou.id).includes('被抢跑兜底入队的消息'), '并发抢跑消息与兜底入队消息均完整落盘且按序派发')
+
   await runner.shutdown()
   fs.rmSync(dir, { recursive: true, force: true })
 }
