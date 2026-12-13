@@ -38,7 +38,7 @@ if (process.argv.includes('--serve')) {
     page.on('pageerror', (error) => { errors.push(error.message); console.error(error.message) })
     await page.goto(url)
     await page.waitForSelector('.view-header', { state: 'attached' })
-    const pages = [['issues', 'Issue'], ['board', '看板'], ['agents', 'Agent'], ['automation', '自动化'], ['skills', '扩展'], ['usage', '用量'], ['settings', '设置']]
+    const pages = [['issues', 'Issue'], ['board', '看板'], ['agents', 'Agent'], ['automation', '自动化'], ['skills', '扩展'], ['subscriptions', '订阅'], ['usage', '用量'], ['settings', '设置']]
     const metrics = []
     const images = []
     const checks = []
@@ -113,7 +113,7 @@ if (process.argv.includes('--serve')) {
             const title = header.querySelector('h1')
             const rect = (el) => { const r = el.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height } }
             const s = getComputedStyle(title)
-            const selectors = { issues: '.workspace-card', agents: '.tm-section-head', usage: '.us-sub, .us-hero', skills: '.ext-tabs', board: '.board-toolbar', automation: '.automation-content', settings: '.settings-layout' }
+            const selectors = { issues: '.workspace-card', agents: '.tm-section-head', subscriptions: '.us-danger-banner, .us-sub', usage: '.us-hero', skills: '.ext-tabs', board: '.board-toolbar', automation: '.automation-content', settings: '.settings-layout' }
             const content = document.querySelector(selectors[view])
             const preceding = view === 'issues' ? document.querySelector('.issue-open-strip') ?? header : header
             return { h1s: [...document.querySelectorAll('main h1')].filter((el) => el.getClientRects().length).length, font: s.fontSize, weight: s.fontWeight, leading: s.lineHeight, header: rect(header), title: rect(title), main: rect(document.querySelector('main')), contentGap: content ? rect(content).y - (rect(preceding).y + rect(preceding).h) : null, texture: getComputedStyle(document.querySelector('main > :last-child')).backgroundImage !== 'none', overflow: document.querySelector('main').scrollWidth - document.querySelector('main').clientWidth, clipped: [...header.querySelectorAll('button')].filter((el) => el.getClientRects().length && !el.disabled).filter((el) => { const r = el.getBoundingClientRect(); return r.right > innerWidth + 1 || r.left < 0 || r.bottom > innerHeight }).map((el) => el.textContent.trim()) }

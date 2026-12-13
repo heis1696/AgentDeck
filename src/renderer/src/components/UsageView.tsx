@@ -1,10 +1,8 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Activity, AlertTriangle, CheckCircle2, CircleAlert, Coins, Gauge, PictureInPicture2, RefreshCw, Server, Timer, Users, Wallet } from 'lucide-react'
-import { bridge, fmtDuration, fmtTime, fmtTokens, quotaWidgetGetState, quotaWidgetSupported, quotaWidgetToggle, subscribeQuotaWidgetState } from '../api'
-import type { QuotaWidgetState } from '../../../shared/subscriptions'
+import { Activity, AlertTriangle, CheckCircle2, CircleAlert, Coins, Gauge, RefreshCw, Server, Timer, Users } from 'lucide-react'
+import { bridge, fmtDuration, fmtTime, fmtTokens } from '../api'
 import { PageHeader } from '../ui/PageHeader'
 import { EmptyState } from '../ui/EmptyState'
-import { SubscriptionDangerBanner, SubscriptionModals, SubscriptionPanel, useSubscriptionMonitor } from './usage/SubscriptionPanel'
 import type { AnalyticsSummary, UsageAggregate } from '../../../shared/types'
 
 /** 运行时分布的固定色板（按占比顺序取色，与状态色无冲突） */
@@ -44,7 +42,6 @@ const pad2 = (n: number) => `${n}`.padStart(2, '0')
 const dayKeyOf = (d: Date) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
 const resolvedTokens = (u: Pick<UsageAggregate, 'inputTokens' | 'outputTokens' | 'totalTokens'>): number =>
   u.totalTokens || (u.inputTokens || 0) + (u.outputTokens || 0)
-const fmtCost = (usd: number, known: boolean): string => (!known ? '未知' : usd < 0.01 ? `$${usd.toFixed(4)}` : `$${usd.toFixed(2)}`)
 
 /** 把每日序列装进图表桶：7/30 天按自然日补零；「全部」跨度 >60 天时真正按月聚合并成月桶。
  *  右边界取快照自己的 until，而不是渲染时刻的 now。 */
@@ -363,16 +360,6 @@ export function UsageView() {
     }
   }, [refresh])
 
-  const subscriptionMonitor = useSubscriptionMonitor()
-  // 订阅配额小窗入口：主进程支持时注入「快捷小窗」按钮（注入点在 SubscriptionPanel 的
-  // us-sub-actions，绝不改 .us-controls > button 顺序——smoke-ui-reliability 依赖它）
-  const widgetSupported = quotaWidgetSupported()
-  const [widgetOpen, setWidgetOpen] = useState(false)
-  useEffect(() => {
-    if (!widgetSupported) return
-    void quotaWidgetGetState().then((state) => setWidgetOpen(state.open)).catch(() => {})
-    return subscribeQuotaWidgetState((state) => setWidgetOpen(state.open))
-  }, [widgetSupported])
   // 图表桶用快照自己的范围与 until（不是当前选中范围、也不是渲染时刻）：
   // 它必须在早退分支之前求值——React 要求每次渲染的 hooks 数量一致
   const trendSummary = snapshot?.summary ?? null
@@ -387,7 +374,6 @@ export function UsageView() {
         ? <button className="btn" type="button" onClick={() => void refresh()} disabled={loading}><RefreshCw size={14} className={loading ? 'spin' : ''} /> 重试</button>
         : undefined} />
       <div className="psh-body">
-        <SubscriptionDangerBanner state={subscriptionMonitor} />
         <EmptyState
           icon={failed ? CircleAlert : Gauge}
           title={failed ? '统计加载失败' : '统计加载中'}
@@ -429,20 +415,6 @@ export function UsageView() {
       </div>}
     />
     <div className="psh-body">
-      <SubscriptionDangerBanner state={subscriptionMonitor} />
-      <SubscriptionPanel state={subscriptionMonitor} extraActions={widgetSupported ? (
-        <button
-          type="button"
-          className={`btn btn-sm us-widget-btn${widgetOpen ? ' is-active' : ''}`}
-          onClick={() => void quotaWidgetToggle()}
-          title={widgetOpen ? '隐藏订阅配额小窗' : '打开订阅配额悬浮小窗'}
-          aria-label="订阅配额小窗"
-          aria-pressed={widgetOpen}
-        >
-          <PictureInPicture2 size={13} aria-hidden="true" /> 快捷小窗
-          {widgetOpen && <span className="us-widget-btn-dot" aria-hidden="true" />}
-        </button>
-      ) : undefined} />
       {error && <div className="data-state-banner data-state-stale" role="status" data-usage-stale>
         <CircleAlert size={14} />
         <span>读取「{RANGE_LABEL[range]}」失败：{error}。以下仍是「{RANGE_LABEL[scope]}」的成功快照（{fmtTime(summary.generatedAt)}）。</span>
@@ -454,11 +426,6 @@ export function UsageView() {
       </div>}
       {total.runs === 0 && <div className="data-state-banner data-state-empty" role="status"><Gauge size={14} /><span>「{RANGE_LABEL[scope]}」没有用量记录。</span></div>}
       <section className="us-hero">
-        <div className="us-section-head">
-          <span className="us-section-icon" aria-hidden><Activity size={13} /></span>
-          <h2>运行与消耗概览</h2>
-          <span className="us-scope-pill">统计范围 · {RANGE_LABEL[scope]}</span>
-        </div>
         <div className="us-stats">
           <div className="us-stat us-stat-lead">
             <div className="us-stat-top">
@@ -475,14 +442,6 @@ export function UsageView() {
             <span className="us-stat-sub">{ioTokens > 0
               ? `输入 ${fmtTokens(total.inputTokens)} · 输出 ${fmtTokens(total.outputTokens)}${tokens > ioTokens ? ' · 含未拆分' : ''}`
               : tokens > 0 ? `总计 ${fmtTokens(tokens)}（仅上报总量）` : '暂无用量报告'}</span>
-          </div>
-          <div className="us-stat">
-            <div className="us-stat-top">
-              <span className="us-stat-icon"><Wallet size={14} /></span>
-              <span className="us-stat-label">CLI 上报估算</span>
-            </div>
-            <div className="us-stat-figure">{total.tasksWithCost ? <>$<span className="us-figure-unit">{total.costUsd < 0.01 ? total.costUsd.toFixed(4) : total.costUsd.toFixed(2)}</span></> : '未知'}</div>
-            <span className="us-stat-sub">{total.tasksWithCost ?? 0} / {total.runs} 项有金额 · 实扣以服务商账单为准</span>
           </div>
           <div className="us-stat">
             <div className="us-stat-top">
@@ -576,7 +535,7 @@ export function UsageView() {
       <section className="us-panel us-agents">
         <div className="us-panel-head"><h3><Users size={13} className="us-hicon" />队员明细</h3><span className="us-subtle"><Timer size={11} /> 用时为累计执行时长</span></div>
         {summary.byAgent.length ? <div className="us-table-scroll"><table className="us-table">
-          <thead><tr><th className="us-num">#</th><th>队员</th><th className="us-num">运行</th><th className="us-num">成功</th><th className="us-num">失败</th><th>Tokens</th><th className="us-num">成本</th><th className="us-num">用时</th></tr></thead>
+          <thead><tr><th className="us-num">#</th><th>队员</th><th className="us-num">运行</th><th className="us-num">成功</th><th className="us-num">失败</th><th>Tokens</th><th className="us-num">用时</th></tr></thead>
           <tbody>
             {summary.byAgent.map((row, index) => {
               const amount = resolvedTokens(row)
@@ -592,7 +551,6 @@ export function UsageView() {
                     {amount ? <i style={{ width: `${Math.max(4, amount / agentTokenMax * 100)}%` }} /> : null}
                   </div>
                 </td>
-                <td className="us-num">{fmtCost(row.costUsd, !!row.tasksWithCost)}</td>
                 <td className="us-num">{row.durationMs ? fmtDuration(row.durationMs) : '—'}</td>
               </tr>
             })}
@@ -603,6 +561,5 @@ export function UsageView() {
         有用量记录的任务 {total.tasksWithTokens ?? 0} / {total.runs} 项 · 统计范围：{RANGE_LABEL[scope]} · 统计生成于 {fmtTime(summary.generatedAt)}{scopeSwitching ? ` · 正在加载「${RANGE_LABEL[range]}」` : ''}
       </footer>
     </div>
-    <SubscriptionModals state={subscriptionMonitor} />
   </div>
 }

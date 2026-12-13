@@ -43,6 +43,7 @@ await build({
       "export { createRoot } from 'react-dom/client'",
       "export { ui } from './src/renderer/src/ui/interaction-center'",
       "export { UsageView } from './src/renderer/src/components/UsageView'",
+      "export { SubscriptionsView } from './src/renderer/src/components/SubscriptionsView'",
       "export { App } from './src/renderer/src/App'",
       "export { getBatchDBridge, usageSummary } from './scripts/fixtures/ui-batch-d-bridge'"
     ].join('\n'),
@@ -58,7 +59,7 @@ await build({
   logLevel: 'silent'
 })
 
-const { act, createElement, createRoot, ui, UsageView, App, getBatchDBridge, usageSummary } = await import(pathToFileURL(outfile).href)
+const { act, createElement, createRoot, ui, UsageView, SubscriptionsView, App, getBatchDBridge, usageSummary } = await import(pathToFileURL(outfile).href)
 
 /* ------------------------------------------------------------------ 工具 */
 
@@ -123,7 +124,9 @@ try {
 
   bridge.scriptSummary({ summary: sevenDay })
   await click(button('重试'), '首读重试')
-  assert.equal(figures()[2], '12', '重试成功后渲染真实计数')
+  assert.equal(figures()[1], '12', '重试成功后渲染真实计数（无扣费卡：Tokens / 运行次数）')
+  assert.equal(host.textContent.includes('CLI 上报估算'), false, '用量页不再展示扣费估算 KPI')
+  assert.equal([...host.querySelectorAll('.us-table th')].some((th) => th.textContent.trim() === '成本'), false, '队员明细不再展示成本列')
   assert.equal(host.querySelector('.us-ring').className.includes('is-bad'), true, '有失败时为 bad 环')
 
   // 零运行：不冒充「运行全部成功」，失败率不适用
@@ -165,7 +168,7 @@ try {
   await mount(UsageView)
   assert.equal(usageScope(), 'today', 'initial scope is today')
   await click(usageTab('近 7 天'), 'switch to 7 days')
-  assert.equal(figures()[2], '12')
+  assert.equal(figures()[1], '12')
   assert.equal(host.querySelectorAll('.us-chart-col').length, 7, '近 7 天 = 7 个日桶')
   assert.equal(usageScope(), '7d')
   assert.ok(!host.querySelector('[data-usage-scope-switch]'), '范围一致时没有切换提示')
@@ -177,7 +180,7 @@ try {
   assert.equal(pending.length, 1, '切范围发起一次读取')
   assert.equal(usageTab('近 30 天').className.includes('active'), true, '选中态切到新范围')
   assert.equal(usageScope(), '7d', '旧快照仍按它自己的范围展示')
-  assert.equal(figures()[2], '12', '旧快照的计数不被新范围改写')
+  assert.equal(figures()[1], '12', '旧快照的计数不被新范围改写')
   assert.equal(host.querySelectorAll('.us-chart-col').length, 7, '旧快照不被新范围重新分桶')
   const switching = host.querySelector('[data-usage-scope-switch]')
   assert.ok(Boolean(switching), '挂起期间给出范围切换提示')
@@ -190,13 +193,13 @@ try {
   assert.ok(Boolean(stale), '切范围失败给出陈旧横幅')
   assert(stale.textContent.includes('近 30 天') && stale.textContent.includes('近 7 天'), '陈旧横幅点名失败范围与快照范围')
   assert.equal(usageScope(), '7d')
-  assert.equal(figures()[2], '12', '陈旧快照的计数保留')
+  assert.equal(figures()[1], '12', '陈旧快照的计数保留')
   assert.equal(host.querySelectorAll('.us-chart-col').length, 7, '陈旧快照的分桶保留')
 
   api.analytics.summary = async () => thirtyDay
   await click(host.querySelector('[data-usage-stale] button'), '重试 30 天')
   assert.equal(usageScope(), '30d', '成功后范围口径切到 30 天')
-  assert.equal(figures()[2], '42')
+  assert.equal(figures()[1], '42')
   assert.equal(host.querySelectorAll('.us-chart-col').length, 30, '30 天 = 30 个日桶')
   assert.ok(!host.querySelector('[data-usage-stale]'), '成功后陈旧横幅消失')
 
@@ -209,29 +212,66 @@ try {
   await act(async () => pending[1].resolve(sevenDay))
   await act(async () => pending[0].resolve(allTime))
   await settle()
-  assert.equal(figures()[2], '12', '先发后至的旧响应不得覆盖新结果')
+  assert.equal(figures()[1], '12', '先发后至的旧响应不得覆盖新结果')
   assert.equal(usageScope(), '7d', '范围跟随最新一次请求')
   assert.equal(host.querySelectorAll('.us-chart-col').length, 7)
   await unmount()
   console.log('PASS UsageView：范围与快照绑定、失败保留真实范围、乱序响应不落地')
-  console.log('[3] 订阅：危险线、三种 OAuth 与 GLM 区域表单')
+  console.log('[3] 订阅独立页：服务商分组折叠与持久化、agy 组头槽位、危险线、三种 OAuth、GLM/DeepSeek 表单与侧栏角标')
+  localStorage.removeItem('agentdeck:subscription-collapsed-providers')
   let subscriptionUpdated
   const notifications = []
   api.notify = (title, body) => notifications.push({ title, body })
+  api.agyAccount = {
+    status: async () => ({ installed: true, email: 'lead@antigravity.dev' }),
+    onStatus: () => () => {},
+    switchStart: async () => ({ sessionId: '', state: 'cancelled', targetEmail: null, authUrl: null, email: null, error: null }),
+    switchSubmit: async () => ({ sessionId: '', state: 'cancelled', targetEmail: null, authUrl: null, email: null, error: null }),
+    switchCancel: async () => ({ ok: false })
+  }
+  const subAccounts = [
+    { id: 'a0', provider: 'antigravity', source: 'oauth', label: 'Antigravity (lead@antigravity.dev)', email: 'lead@antigravity.dev', status: 'ok', quota: { checkedAt: Date.now(), windows: [{ id: 'daily', label: '每日限额', usedPercent: 32, remainingPercent: 68 }] } },
+    { id: 'a1', provider: 'glm', source: 'manual', label: '工作账号', status: 'ok', quota: { checkedAt: Date.now(), windows: [{ id: '5h', label: '5 小时', usedPercent: 85, remainingPercent: 15, resetLabel: '1 小时后重置' }] } },
+    { id: 'a2', provider: 'deepseek', source: 'manual', label: 'DeepSeek 主号', status: 'ok', quota: { checkedAt: Date.now(), windows: [], credits: { label: '账户余额', remaining: '¥25.00', detail: '充值 ¥20.00 · 赠金 ¥5.00' } } }
+  ]
   api.subscriptions = {
-    list: async () => [{ id: 'a1', provider: 'glm', source: 'manual', label: '工作账号', status: 'ok', quota: { checkedAt: Date.now(), windows: [{ id: '5h', label: '5 小时', usedPercent: 85, remainingPercent: 15, resetLabel: '1 小时后重置' }] } }],
+    list: async () => subAccounts,
     getThreshold: async () => 80, setThreshold: async (value) => value, onUpdated: (cb) => { subscriptionUpdated = cb; return () => {} },
-    refreshQuota: async () => [], scanLocal: async () => ({ accounts: [], discoveredCount: 0 }),
+    refreshQuota: async () => subAccounts, scanLocal: async () => ({ accounts: subAccounts, discoveredCount: subAccounts.length }),
     cancelOAuth: async () => ({ ok: true })
   }
   bridge.setDefaultSummary(sevenDay)
-  await mount(UsageView); await settle()
+  await mount(SubscriptionsView); await settle()
   assert.ok(host.textContent.includes('危险：工作账号'))
   assert.ok(host.textContent.includes('5 小时') && host.textContent.includes('85%'))
   assert.ok(host.querySelector('.us-sub-card.is-error'))
   assert.ok(host.querySelector('.us-sub-bar .is-bad'))
+  // 服务商分组顺序与组头 CLI 控制槽
+  const groupKeys = [...host.querySelectorAll('.us-pg')].map((el) => el.getAttribute('data-provider'))
+  assert.deepEqual(groupKeys, ['antigravity', 'glm', 'deepseek'], '按稳定服务商顺序分组渲染')
+  assert.ok(host.querySelector('[data-provider="antigravity"] [data-agy-account]'), 'agy CLI 控制条位于 Antigravity 分组头内')
+  assert.ok(host.querySelector('[data-provider="deepseek"]')?.textContent.includes('余额 ¥25.00'), 'DeepSeek 分组头展示余额摘要')
+  assert.equal(host.querySelectorAll('.us-sub-card').length, 3, '默认全部展开显示 3 张账号卡')
+
+  // 折叠单个服务商并校验持久化
+  await click(host.querySelector('[data-provider-toggle="glm"]'), '折叠 GLM 分组')
+  assert.equal(host.querySelector('[data-provider="glm"]')?.getAttribute('data-collapsed'), 'true', 'GLM 分组切到折叠态')
+  assert.equal(host.querySelectorAll('.us-sub-card').length, 2, '折叠 GLM 后仅显示其余 2 张账号卡')
+  assert.ok(host.querySelector('[data-provider="glm"]')?.textContent.includes('1 项告警'), '折叠后组头仍保留告警摘要')
+  await unmount()
+  await mount(SubscriptionsView); await settle()
+  assert.equal(host.querySelector('[data-provider="glm"]')?.getAttribute('data-collapsed'), 'true', '重新挂载后记住 GLM 折叠状态')
+  assert.equal(host.querySelectorAll('.us-sub-card').length, 2, '重新挂载后 GLM 卡片保持收起')
+
+  // 全部收起 / 全部展开切换
+  await click(host.querySelector('[data-toggle-all-providers]'), '全部收起')
+  assert.equal(host.querySelectorAll('.us-sub-card').length, 0, '全部收起后无展开卡片')
+  assert.ok(host.querySelector('[data-provider="antigravity"] [data-agy-account]'), '全部收起时 agy CLI 组头仍可直接操作')
+  await click(host.querySelector('[data-toggle-all-providers]'), '全部展开')
+  assert.equal(host.querySelectorAll('.us-sub-card').length, 3, '全部展开恢复全部卡片')
+
   await click(button('OAuth 登录 / 导入'))
-  const modal = host.querySelector('[role="dialog"][aria-label="添加订阅账号"]') ?? host.querySelector('.us-sub-oauth-btns')?.closest('[role="dialog"]')
+  const modal = host.querySelector('[role="dialog"][aria-label="接入订阅账号"]') ?? host.querySelector('.us-sub-oauth-btns')?.closest('[role="dialog"]')
   assert.ok(modal)
   assert.ok(button('Claude', modal)); assert.ok(button('Codex', modal)); assert.ok(button('Antigravity', modal))
   await click(button('导入文件 / Token', modal))
@@ -247,14 +287,17 @@ try {
   assert.ok(!modal.textContent.includes('国内 BigModel'))
   await unmount()
   await mount(App); await settle()
+  const subNav = host.querySelector('button[aria-label="订阅"]')
   const usageNav = host.querySelector('button[aria-label="用量"]')
-  assert.equal(usageNav?.querySelector('.rail-badge')?.textContent, '1')
+  assert.ok(subNav, '左侧栏渲染独立「订阅」一级 Tab')
+  assert.equal(subNav?.querySelector('.rail-badge')?.textContent, '1', '配额告警角标挂在「订阅」Tab')
+  assert.equal(usageNav?.querySelector('.rail-badge'), null, '「用量」Tab 不再承载订阅告警角标')
   await act(async () => subscriptionUpdated({ accounts: [], threshold: 80, alerts: [{ accountId: 'a1', accountLabel: '工作账号', provider: 'glm', window: { id: '5h', label: '5 小时', usedPercent: 85, remainingPercent: 15 } }] }))
-  assert.equal(usageNav?.querySelector('.rail-badge'), null)
+  assert.equal(subNav?.querySelector('.rail-badge'), null)
   assert.equal(notifications.length, 1)
   assert.ok(toasts.some((toast) => toast.kind === 'error' && toast.text.includes('用量达到危险线')))
-  await unmount(); delete api.subscriptions
-  console.log('PASS 订阅：危险线、侧栏角标、OAuth 按钮与 GLM 区域表单')
+  await unmount(); delete api.subscriptions; delete api.agyAccount; localStorage.removeItem('agentdeck:subscription-collapsed-providers')
+  console.log('PASS 订阅独立页：分组折叠/持久化、agy 组头槽位、危险线、侧栏角标与 OAuth/GLM/DeepSeek 表单')
 } finally {
   if (host.hasChildNodes()) await act(async () => reactRoot.render(null))
   process.off('unhandledRejection', onUnhandled)

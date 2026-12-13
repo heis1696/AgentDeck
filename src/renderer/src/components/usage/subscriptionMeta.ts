@@ -1,11 +1,15 @@
-import { quotaWindowIsDangerous } from '../../../../shared/subscriptions'
-import type { AgyAccountStatus, AgySwitchSessionView, QuotaWindow, SubscriptionProvider, SubscriptionSource } from '../../../../shared/subscriptions'
+import { dangerousQuotaWindows, quotaWindowIsDangerous } from '../../../../shared/subscriptions'
+import type { AgyAccountStatus, AgySwitchSessionView, QuotaWindow, SubscriptionAccountView, SubscriptionProvider, SubscriptionSource } from '../../../../shared/subscriptions'
 
 /**
- * 订阅展示共享元数据与纯函数：SubscriptionPanel 与下一轮「快捷用量小窗」
- * 都从这里取厂商配色、来源文案与配额换算，保证两处展示口径一致。
- * 全部为无副作用的纯函数/常量，禁止在这里发请求或读桥。
+ * 订阅展示共享元数据与纯函数：SubscriptionPanel / SubscriptionsView 与「快捷配额小窗」
+ * 都从这里取厂商配色、来源文案、分组摘要与配额换算，保证主窗与小窗展示口径一致。
+ * 全部为无副作用的纯函数/常量（折叠态读写除外，且有安全兜底）。
  */
+
+/** 服务商稳定展示顺序（官方 CLI 订阅优先，API Key 余额类紧随） */
+export const PROVIDER_ORDER: readonly SubscriptionProvider[] = ['antigravity', 'claude', 'codex', 'kimi', 'glm', 'deepseek']
+const KNOWN_PROVIDERS = new Set<string>(PROVIDER_ORDER)
 
 /** 厂商元数据：label 与存储的账号 label 前缀一致（用于去前缀），shortLabel 供紧凑卡片 */
 export const PROVIDER_META: Record<SubscriptionProvider, { label: string; shortLabel: string; hue: string }> = {
@@ -85,4 +89,95 @@ export function formatQuotaPercentText(window: QuotaWindow): string {
     return `已用 ${used}%${frac}`
   }
   return window.remainingPercent !== null ? `剩余 ${window.remainingPercent}%` : '—'
+}
+
+export interface ProviderAccountGroup {
+  provider: SubscriptionProvider
+  accounts: SubscriptionAccountView[]
+}
+
+/** 按稳定服务商顺序分组；仅产出存在账号的组（未知服务商兜底追加在末尾） */
+export function groupAccountsByProvider(accounts: readonly SubscriptionAccountView[]): ProviderAccountGroup[] {
+  const map = new Map<SubscriptionProvider, SubscriptionAccountView[]>()
+  for (const acc of accounts) {
+    const list = map.get(acc.provider)
+    if (list) list.push(acc)
+    else map.set(acc.provider, [acc])
+  }
+  const groups: ProviderAccountGroup[] = []
+  for (const provider of PROVIDER_ORDER) {
+    const list = map.get(provider)
+    if (list?.length) {
+      groups.push({ provider, accounts: list })
+      map.delete(provider)
+    }
+  }
+  for (const [provider, list] of map) {
+    if (list.length) groups.push({ provider, accounts: list })
+  }
+  return groups
+}
+
+export interface ProviderGroupSummary {
+  count: number
+  dangerCount: number
+  errorCount: number
+  maxUsedPercent: number | null
+  maxTone: QuotaBarTone
+  balanceSummary: string | null
+}
+
+/** 单个服务商分组头摘要：告警窗口数 / 异常账号数 / 最高窗口使用率 / 纯余额摘要 */
+export function summarizeProviderGroup(accounts: readonly SubscriptionAccountView[], threshold: number): ProviderGroupSummary {
+  let dangerCount = 0
+  let errorCount = 0
+  let maxUsedPercent: number | null = null
+  let maxTone: QuotaBarTone = ''
+  let balanceSummary: string | null = null
+
+  for (const acc of accounts) {
+    if (acc.status === 'error' || acc.status === 'expired') errorCount++
+    const dangers = dangerousQuotaWindows(acc.quota, threshold)
+    dangerCount += dangers.length
+    for (const w of acc.quota?.windows ?? []) {
+      const used = quotaWindowUsed(w)
+      if (used !== null && (maxUsedPercent === null || used > maxUsedPercent)) {
+        maxUsedPercent = used
+        maxTone = quotaBarTone(w, threshold)
+      }
+    }
+    if (!balanceSummary && acc.quota?.credits?.remaining) {
+      balanceSummary = acc.quota.credits.remaining
+    }
+  }
+  return { count: accounts.length, dangerCount, errorCount, maxUsedPercent, maxTone, balanceSummary }
+}
+
+/** 订阅服务商折叠偏好持久化键（默认空 = 全部展开） */
+export const COLLAPSED_PROVIDERS_STORAGE_KEY = 'agentdeck:subscription-collapsed-providers'
+
+export function loadCollapsedProviders(): Set<SubscriptionProvider> {
+  try {
+    if (typeof localStorage === 'undefined') return new Set()
+    const raw = localStorage.getItem(COLLAPSED_PROVIDERS_STORAGE_KEY)
+    if (!raw) return new Set()
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return new Set()
+    const out = new Set<SubscriptionProvider>()
+    for (const item of parsed) {
+      if (typeof item === 'string' && KNOWN_PROVIDERS.has(item)) out.add(item as SubscriptionProvider)
+    }
+    return out
+  } catch {
+    return new Set()
+  }
+}
+
+export function saveCollapsedProviders(collapsed: ReadonlySet<SubscriptionProvider>): void {
+  try {
+    if (typeof localStorage === 'undefined') return
+    localStorage.setItem(COLLAPSED_PROVIDERS_STORAGE_KEY, JSON.stringify([...collapsed]))
+  } catch {
+    // 隐私模式或存储受限时静默降级，不阻断折叠交互
+  }
 }
