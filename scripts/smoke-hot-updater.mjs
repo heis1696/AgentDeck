@@ -28,6 +28,9 @@
  *   K 有效 L2 的 minMainVersion 高于壳但被生效 L1 满足（门禁基准 = 生效主进程版本）→ 提示、应用、生效
  *   L 真实落盘坏 L2 指针（manifest 为目录 / 不可读 / 缺失 / 坏签名 / 门禁不兼容 / 版本目录缺失）：
  *     resolveHotState 与 getState 不抛错，有效 L1 与其自带界面保持生效，坏指针只读不被改写
+ *   M 忙态阻塞原因透传（独立 dataDir）：忙态 applyAll 暂存为 staged 并在 getState().busyReasons 逐条透出；
+ *     无 feed 账本时再次 applyAll 仍不落入 L2；空闲后 busyReasons 实时清空、applyAll 翻指针并重启一次；
+ *     壳通道忙态提交返回带上阻塞原因的错误详情
  *
  * 隔离铁律：临时目录（os.tmpdir）+ 临时 ed25519 密钥（AGENTDECK_HOT_TRUST_HEX）+ 本地 127.0.0.1 feed。
  * 不写 src/、不碰真实 userData（deps.getUserDataDir 指向临时目录）、不碰线上 feed（settings().updateFeedUrl
@@ -310,9 +313,9 @@ const effective = () => {
     }
   }
 }
-const channelEntries = (channel) => {
+const channelEntries = (channel, dataDir = userData) => {
   try {
-    return fs.readdirSync(channelRoot(userData, channel))
+    return fs.readdirSync(channelRoot(dataDir, channel))
   } catch {
     return []
   }
@@ -795,6 +798,84 @@ async function main() {
   }
   const z2 = await attempt(() => restart().updater.check())
   eq(z2.threw, null, `Z2 check 不抛错（实际 ${show(z2.threw)}）`)
+
+  // —— M 忙态阻塞原因透传（独立 dataDir，不影响前面 A–L/Z2 状态）
+  console.log('\n[scenario] M 忙态阻塞原因透传（busyReasons → getState / 壳通道错误详情）')
+  const busyDataDir = path.join(work, 'busy-reasons')
+  fs.mkdirSync(busyDataDir, { recursive: true })
+  const busyVersion = `${SHELL}-hot.60`
+  publish('payload', busyVersion)
+  publish('renderer', busyVersion) // 与 L1 同版：L1 生效后不产生重复 L2 可更新项，聚焦忙态门控
+  let mainBusy = true
+  const busyReasons = ['运行中任务「排查热更」', '启动句柄未释放（launchHandles×1）']
+  const busyCalls = { relaunch: [] }
+  const busyUpdater = new HotUpdater({
+    getWindow: () => null,
+    isMainIdle: () => !mainBusy,
+    relaunchForUpdate: (v) => busyCalls.relaunch.push(v),
+    settings: () => ({ updateFeedUrl: feedBase }),
+    getUserDataDir: () => busyDataDir,
+    getShellVersion: () => SHELL,
+    getAppDir: () => path.join(work, 'busy-app'),
+    getBusyReasons: () => (mainBusy ? busyReasons : [])
+  })
+  const busyPointer = (channel) => {
+    try {
+      return readPointer(busyDataDir, channel)?.version ?? null
+    } catch {
+      return null
+    }
+  }
+  await busyUpdater.check()
+  const busyApply = await busyUpdater.applyAll()
+  eq(busyApply.ok, true, `M 忙态 applyAll 只暂存不报错（error=${show(busyApply.error)}）`)
+  const busyState = busyUpdater.getState()
+  eq(busyState.phase, 'staged', 'M 忙态 applyAll 后 phase = staged')
+  eq(busyState.channel, 'payload', 'M 忙态暂存通道 = payload')
+  eq(busyState.stagedVersion, busyVersion, 'M 忙态暂存版本 = feed 上的 L1')
+  ok(
+    (busyState.busyReasons ?? []).includes(busyReasons[0]),
+    `M getState().busyReasons 含运行中任务诊断（实际 ${show(busyState.busyReasons)}）`
+  )
+  ok(
+    (busyState.busyReasons ?? []).includes(busyReasons[1]),
+    `M getState().busyReasons 含启动句柄诊断（实际 ${show(busyState.busyReasons)}）`
+  )
+  eq(busyCalls.relaunch.length, 0, 'M 忙态 applyAll 不触发 relaunch')
+  eq(busyPointer('payload'), null, 'M 忙态 applyAll 不翻载荷指针')
+
+  // 模拟 check 未能刷新 feed 账本（staged 已在盘）：无 available 分支也必须停在 staged，不得落入 L2
+  delete busyUpdater.feedVersions.payload
+  const busyAgain = await busyUpdater.applyAll()
+  eq(busyAgain.ok, true, `M 无 feed 账本时忙态再次 applyAll 仍只暂存（error=${show(busyAgain.error)}）`)
+  eq(busyUpdater.getState().phase, 'staged', 'M 无 feed 账本时忙态再次 applyAll 仍保持 staged')
+  eq(busyCalls.relaunch.length, 0, 'M 无 feed 账本时忙态再次 applyAll 仍不触发 relaunch')
+  eq(busyPointer('payload'), null, 'M 无 feed 账本时忙态再次 applyAll 仍不翻载荷指针')
+  eq(
+    channelEntries('renderer', busyDataDir).length,
+    0,
+    `M 未落入 L2 检查（${rel(busyDataDir)}/hot-renderer 无落盘）`
+  )
+
+  // 壳通道：已 staging 的壳在忙态提交 → 拒绝并把逐条阻塞原因带进 error
+  busyUpdater.stagedShell = { version: `${SHELL}-hot.61`, stagedDir: path.join(work, 'busy-shell-staged') }
+  const shellBusy = await busyUpdater.apply('shell')
+  eq(shellBusy.ok, false, 'M 忙态提交已暂存的壳更新被拒绝')
+  ok(
+    typeof shellBusy.error === 'string'
+      && shellBusy.error.includes(busyReasons[0])
+      && shellBusy.error.includes(busyReasons[1]),
+    `M 壳更新拒绝原因含 busyReasons 详情（error=${show(shellBusy.error)}）`
+  )
+  busyUpdater.stagedShell = null
+
+  mainBusy = false
+  eq(busyUpdater.getState().busyReasons, undefined, 'M 空闲后 getState().busyReasons 实时归 undefined（无需新事件）')
+  const idleApply = await busyUpdater.applyAll()
+  eq(idleApply.ok, true, `M 空闲后 applyAll 成功（error=${show(idleApply.error)}）`)
+  eq(busyPointer('payload'), busyVersion, 'M 空闲后 applyAll 翻载荷指针')
+  eq(busyCalls.relaunch.join(','), busyVersion, 'M 空闲后 applyAll 触发一次 relaunch（记录 hot.60）')
+  eq(busyUpdater.getState().busyReasons, undefined, 'M 指针翻转后 busyReasons 保持清空')
 
   console.log(`\n[info] 重新实例化次数（模拟重启）：${restarts}`)
   if (failed > 0) {
