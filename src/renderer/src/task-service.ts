@@ -1,11 +1,7 @@
 import type { Task, ThinkingLevel, ThinkingSource } from '../../shared/types'
 import type { PendingFollowUpAddInput, SendFollowUpNowInput } from '../../shared/contracts'
 import type { UserQuestionSubmitInput } from '../../shared/user-question'
-<<<<<<< HEAD
 import { answerUserQuestion, bridge, completeBackgroundWait, enqueueTaskFollowUp, removeTaskPendingFollowUp, sendTaskFollowUpNow, updateTaskPendingFollowUp } from './api'
-=======
-import { answerUserQuestion, bridge, enqueueTaskFollowUp, removeTaskPendingFollowUp, sendTaskFollowUpNow, updateTaskPendingFollowUp } from './api'
->>>>>>> agentdeck/task-t_mxkyxky0_5e2637d72e12
 
 /** Renderer task commands. Components pass domain values, not IPC payloads. */
 export const taskService = {

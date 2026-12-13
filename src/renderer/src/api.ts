@@ -536,7 +536,6 @@ export function answerUserQuestion(taskId: string, input: import('../../shared/u
   return typeof fn === 'function' ? fn(taskId, input) : Promise.resolve({ ok: false, error: '当前运行环境暂不支持提交选项，请重启应用以加载新版组件' })
 }
 
-<<<<<<< HEAD
 /** 一键跳过后台任务等待（tasks:complete-bg-wait）：按当前已有回复正常完成本回合；兼容旧版 preload */
 export function completeBackgroundWait(id: string): Promise<{ ok: boolean; error?: string }> {
   const fn = bridge?.tasks?.completeBackgroundWait
@@ -545,8 +544,6 @@ export function completeBackgroundWait(id: string): Promise<{ ok: boolean; error
     : Promise.resolve({ ok: false, error: '当前运行版本暂不支持跳过后台等待，请重启应用后重试' })
 }
 
-=======
->>>>>>> agentdeck/task-t_mxkyxky0_5e2637d72e12
 const PENDING_FOLLOWUP_UNSUPPORTED_ERROR = '当前运行环境暂不支持待发送追问（请重启以加载新版 preload）'
 export function enqueueTaskFollowUp(taskId: string, input: import('../../shared/contracts').PendingFollowUpAddInput): Promise<import('../../shared/contracts').PendingFollowUpAddResult> {
   const fn = bridge?.tasks?.enqueueFollowUp
