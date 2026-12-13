@@ -768,4 +768,80 @@ section('Retired transient callbacks cannot clear another task or a newer sessio
   await act(async () => root.unmount())
 }
 
+section('阶段接力可观测：实时产出后继自动切换 + 回看旧阶段显示跳转横幅 + 后继保留集成分支横幅')
+{
+  await mount('done', ['done', 'done'])
+  await openTask('taskA')
+  ok(!byQuery('.handoff-successor-banner'), '无后继时不显示接力跳转横幅')
+
+  // 模拟用户停留在 taskA 期间实时产出阶段 2 后继（带继承的集成分支与工作区快照）
+  const stage2 = {
+    id: 'taskA_stage2',
+    title: '▶ 阶段 2：补齐验证',
+    prompt: '阶段 2 简报',
+    workdir: '/tmp/wt-stage1',
+    backend: 'zcode',
+    status: 'queued',
+    trigger: 'handoff',
+    continuesFrom: 'taskA',
+    issueId: 'iss_taskA',
+    createdAt: Date.now() + 100,
+    integration: { branch: 'agentdeck/task-taskA', note: '沿用上一阶段集成分支 agentdeck/task-taskA' },
+    worktree: {
+      ownerTaskId: 'taskA',
+      generationId: 'gen-a',
+      repoDir: '/tmp',
+      path: '/tmp/wt-stage1',
+      branch: 'agentdeck/task-taskA',
+      baseSha: 'abc',
+      createdAt: Date.now(),
+      cleanupStatus: 'active'
+    },
+    gitSnapshot: { state: 'available', scope: 'workspace', capturedAt: Date.now(), runId: 'run-s2' },
+    gitStat: 'src/a.ts | 2 ++'
+  }
+  await act(async () => {
+    bridge.pushTask(stage2)
+    await sleep(30)
+  })
+  ok(titleText().includes('阶段 2'), `实时产出接力后继后自动切到新阶段（当前标题：${titleText()}）`)
+  ok(!!byQuery('.integration-banner') && byQuery('.integration-banner').textContent.includes('agentdeck/task-taskA'), '阶段 2 继承集成分支元数据后，即使快照为 workspace 仍展示集成分支横幅')
+
+  // 用户主动切回历史阶段 taskA：不强制拉走，展示顶部接力跳转横幅，点按钮跳回阶段 2
+  await openTask('taskA')
+  ok(titleText() === '任务A', '主动切回历史阶段 taskA 后停留在 taskA（不反复拉走）')
+  const banner = byQuery('.handoff-successor-banner')
+  ok(!!banner && banner.textContent.includes('已接力到下一阶段'), '历史阶段顶部展示明显接力后继横幅')
+  await clickIfPresent(byQuery('.handoff-successor-jump'), '接力横幅跳转按钮可点击')
+  await act(async () => { await sleep(20) })
+  ok(titleText().includes('阶段 2'), '点击「前往下一阶段」切回阶段 2')
+  await unmount()
+}
+
+// ================= MCP 通道正文不扫 XML 协议标签，仅结构化动作渲染 ContinueCard =================
+{
+  section('MCP 通道任务：正文裸 <continue> 不误渲染为接力卡片，结构化 MCP 动作正常渲染 ContinueCard')
+  await mount('done', [], () => {
+    const taskA = bridge.store.tasks.find((t) => t.id === 'taskA')
+    taskA.delegationTransport = 'mcp'
+    bridge.setEvents('taskA', [
+      { seq: 1, ts: 1_700_000_000_000, kind: 'user', text: '讨论接力标签' },
+      { seq: 2, ts: 1_700_000_000_001, kind: 'final', text: '正文直接提及 <continue start="auto">不是真实接力</continue> 不该变卡片。' }
+    ])
+    // 对照 B：旧历史 MCP 任务无 delegationTransport 字段，但有结构化 action 事件 → 同样禁用 XML 扫描，且结构化 continue 动作正常成卡
+    bridge.setEvents('taskB', [
+      { seq: 1, ts: 1_700_000_000_000, kind: 'user', text: '真实 MCP 接力' },
+      { seq: 2, ts: 1_700_000_000_001, kind: 'status', type: 'agentdeck.action', text: '阶段接力（自动开始）', data: { action: { kind: 'continue', start: 'auto', brief: '真实 MCP 交接简报' } } },
+      { seq: 3, ts: 1_700_000_000_002, kind: 'final', text: '总结里顺嘴写 <continue>裸提及</continue> 也不多出一张假卡。' }
+    ])
+  })
+  await openTask('taskA')
+  ok(!byQuery('.continue-card'), 'delegationTransport=mcp 时正文裸 <continue> 不渲染假 ContinueCard')
+  ok(panel().textContent.includes('<continue start="auto">不是真实接力</continue>'), 'MCP 正文中的裸 <continue> 保留为可读字面量')
+  await openTask('taskB')
+  const bCards = container.querySelectorAll('.continue-card')
+  ok(bCards.length === 1 && bCards[0].textContent.includes('真实 MCP 交接简报'), '结构化 MCP continue 动作正常渲染唯一 ContinueCard，且正文裸标签不再叠出假卡')
+  await unmount()
+}
+
 console.log(`\n${failures === 0 ? '✅ UI TASK STATE (REAL APP) SMOKE PASSED' : `❌ ${failures} 项断言失败`}`)

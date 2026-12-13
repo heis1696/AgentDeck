@@ -1250,7 +1250,7 @@ export async function runDelegationLoop(
     runner.suspendDelegateSpawns?.(taskId)
     ctx.setMcpActiveReports?.(tailMcpReports)
     const tailAnchor = ctx.buildTurnAnchor?.({ remainingRounds: 0, activeReportSeqs: tailMcpReports.filter((r) => r.reviewable).map((r) => r.seq) }) ?? ''
-    const tailRejectNotice = rideAlong.length ? buildRejectNotice(rideAlong, rosterText) : ''
+    const tailRejectNotice = rideAlong.length ? buildRejectNotice(rideAlong, rosterText, isMcp ? 'mcp' : 'prompt') : ''
     const tailFeedbackPrompt = isMcp
       ? buildMcpReportFeedback(tailEntries.join('\n\n'), tailRejectNotice, { mode: 'final', anchor: tailAnchor || undefined })
       : (tailAnchor ? `${budgetTailFeedback(tailEntries.join('\n\n'), tailRejectNotice)}\n\n${tailAnchor}` : budgetTailFeedback(tailEntries.join('\n\n'), tailRejectNotice))
@@ -1680,7 +1680,7 @@ export async function runDelegationLoop(
     let rejectNotice = ''
     if (rideAlongRejects.length) {
       note(`⚠ ${rideAlongRejects.length} 条派单被拒（未建单），原因随报告回灌给领队改派`)
-      rejectNotice = buildRejectNotice(rideAlongRejects, rosterText)
+      rejectNotice = buildRejectNotice(rideAlongRejects, rosterText, isMcp ? 'mcp' : 'prompt')
     }
     ctx.setMcpActiveReports?.(roundMcpReports)
     let feedbackPrompt: string

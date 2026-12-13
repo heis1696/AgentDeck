@@ -522,13 +522,37 @@ export function shouldKeepTaskWorktree(
     if (related.status === 'queued' || related.status === 'running' || related.gitOperation !== undefined) return true
     related = related.parentTaskId ? byId.get(related.parentTaskId) : undefined
   }
+  // 阶段接力/转接后继可能沿用上一阶段的集成 worktree（磁盘 sidecar 仍记 ownerTaskId 为源任务）：
+  // 收集同集成分支/同目录上的所有后继持有者，任一活跃或取消即保留，闲置时长按链上最近活跃时间算。
+  const sharedIntegratedHolders = worktree
+    ? tasks.filter((task) =>
+        task.id !== ownerTaskId
+        && (
+          (!!task.integration?.branch && task.integration.branch === worktree.branch
+            && (!!worktree.path && sameWorktreePath(task.worktree?.path || task.workdir, worktree.path)))
+          || (!!task.continuesFrom && !!worktree.path && sameWorktreePath(task.worktree?.path || task.workdir, worktree.path))
+        )
+      )
+    : []
+  for (const holder of sharedIntegratedHolders) {
+    if (holder.status === 'queued' || holder.status === 'running' || holder.gitOperation !== undefined || holder.status === 'cancelled') {
+      return true
+    }
+  }
   // cancelled 终态的现场原样保留（目录与分支都留）：终态即落盘对 cancelled 是例外，
   // 清扫若连分支一起收走，「保留现场」就只活到下次重启——回收统一走删任务的显式路径
   //（tasks:delete → removeWorktree 连目录带分支），清扫不得代替它。
   if (owner?.status === 'cancelled') return true
-  if (owner && worktree && owner.integration?.branch && owner.integration.branch === worktree.branch) {
+  const integratedHolders = [
+    ...(owner && worktree && owner.integration?.branch && owner.integration.branch === worktree.branch ? [owner] : []),
+    ...sharedIntegratedHolders.filter((holder) => holder.integration?.branch === worktree?.branch)
+  ]
+  if (integratedHolders.length) {
     if (options?.maxIntegratedIdleMs === undefined) return true
-    const idleBase = owner.endedAt ?? owner.createdAt
+    const idleBases = integratedHolders
+      .map((holder) => holder.endedAt ?? holder.createdAt)
+      .filter((ts): ts is number => Number.isFinite(ts))
+    const idleBase = idleBases.length ? Math.max(...idleBases) : NaN
     const now = options.now ?? Date.now()
     return Number.isFinite(idleBase) ? now - idleBase < Math.max(0, options.maxIntegratedIdleMs) : true
   }
@@ -3867,12 +3891,17 @@ export async function inspectWorktrees(
       kind = 'failed'
       reclaimable = !shouldKeepTaskWorktree(tasks, root, metadata.ownerTaskId, metadata, { maxIntegratedIdleMs: options.maxIntegratedIdleMs, now }) && (maxAgeMs === 0 || (ageMs !== undefined && ageMs >= maxAgeMs))
       reason = metadata.cleanupReason ?? 'previous cleanup failed'
-    } else if (owner && owner.integration?.branch && owner.integration.branch === metadata.branch && owner.status !== 'cancelled') {
+    } else if (
+      (owner && owner.integration?.branch && owner.integration.branch === metadata.branch && owner.status !== 'cancelled')
+      || tasks.some((t) => t.id !== metadata.ownerTaskId && t.integration?.branch === metadata.branch && sameWorktreePath(t.worktree?.path || t.workdir, metadata.path) && t.status !== 'cancelled')
+    ) {
       const kept = shouldKeepTaskWorktree(tasks, root, metadata.ownerTaskId, metadata, { maxIntegratedIdleMs: options.maxIntegratedIdleMs, now })
-      kind = owner.status === 'done' || owner.status === 'failed' ? 'integrated' : 'active'
+      const anyActiveHolder = (owner && (owner.status === 'running' || owner.status === 'queued'))
+        || tasks.some((t) => t.id !== metadata.ownerTaskId && sameWorktreePath(t.worktree?.path || t.workdir, metadata.path) && (t.status === 'running' || t.status === 'queued'))
+      kind = anyActiveHolder ? 'active' : 'integrated'
       reclaimable = !kept
       reason = kept
-        ? (kind === 'integrated' ? 'integrated branch checkout (reclaimable via deep clean)' : 'owner task is active')
+        ? (kind === 'integrated' ? 'integrated branch checkout (reclaimable via deep clean)' : 'owner or handoff task is active')
         : 'idle integrated worktree directory'
     } else if (shouldKeepTaskWorktree(tasks, root, metadata.ownerTaskId, metadata, { maxIntegratedIdleMs: options.maxIntegratedIdleMs, now })) {
       kind = owner?.status === 'cancelled' || metadata.manualKeep ? 'retained' : 'active'

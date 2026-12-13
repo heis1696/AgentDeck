@@ -4,6 +4,7 @@ import type { TaskCouncilMeta } from '../shared/inner-council'
 import { sameExecutionOwner, type TaskStore } from './store'
 import type { IssueStore } from './issue-store'
 import { findHandoffSuccessor, repeatsHandoffPhase } from './handoff'
+import { sameWorktreePath } from './git'
 
 /** The small agent shape needed to resolve a task's execution backend. */
 export interface TaskAgentRef {
@@ -323,11 +324,28 @@ export class TaskService {
       const firstLine = brief.split(/\r?\n/).map((line) => line.trim()).find(Boolean)
       // 接力后继与源任务同一 familyId（家族身份沿接力链延续）
       const familyId = resolveFamilyId(source, new Map(tx.list().map((item) => [item.id, item])))
+      // 继承源任务的集成分支与（若仍位于同一托管集成目录）worktree 元数据：
+      // 保留原 ownerTaskId 对齐磁盘 sidecar，避免阶段 2 退化成「无集成分支标识、被误判主工作区」
+      // 或后续追问尝试二次检出同一集成分支撞 Git 互斥；删除/清扫侧按共享引用保护该目录。
+      const inheritedIntegration = source.integration?.branch
+        ? {
+            branch: source.integration.branch,
+            note: source.integration.note || `沿用上一阶段集成分支 ${source.integration.branch}，确认后可自行 merge`
+          }
+        : undefined
+      const inheritedWorktree = source.worktree
+        && inheritedIntegration
+        && source.worktree.branch === inheritedIntegration.branch
+        && sameWorktreePath(source.workdir, source.worktree.path)
+        ? { ...source.worktree }
+        : undefined
       const task = tx.create({
         title: '▶ ' + (firstLine?.slice(0, 40) ?? source.title + ' (next phase)'),
         prompt: brief, workdir: source.workdir, agentId: source.agentId, backend: source.backend,
         issueId, continuesFrom: source.id, trigger: 'handoff',
         ...(familyId?.trim() ? { familyId: familyId.trim() } : {}),
+        ...(inheritedIntegration ? { integration: inheritedIntegration } : {}),
+        ...(inheritedWorktree ? { worktree: inheritedWorktree } : {}),
         ...(input.thinking ? { thinking: input.thinking } : {}),
         ...(input.thinkingSource ? { thinkingSource: input.thinkingSource } : {}),
         ...(input.thinkingReason?.trim() ? { thinkingReason: input.thinkingReason.trim().slice(0, 120) } : {}),

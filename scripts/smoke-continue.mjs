@@ -404,6 +404,78 @@ for (const fault of ['event', 'terminal']) {
   await faultRunner.shutdown()
   await faultRuntime.close()
 }
+
+// ---- 场景 H：显式接力未触发告警（Prompt + MCP）与后继继承集成分支元数据 ----
+{
+  // H1：Prompt 模式点「接力下一阶段」但模型未输出 <continue> → 显式留痕告警
+  const hStore = new TaskStore(fs.mkdtempSync(path.join(os.tmpdir(), 'sc-h1-')))
+  const hRunner = new TaskRunner(hStore, new Map([['lead', continueBackend('lead', '阶段1完成。', '好的，我先在当前会话说明一下，没有输出标记。')]]), () => ({ concurrency: 1, mode: 'yolo', notify: false }), () => {})
+  hRunner.attachTeam(() => team)
+  hRunner.attachContinue(() => { throw new Error('should not be called') })
+  const h1 = hStore.create({ title: '阶段一 H1', prompt: '干活', workdir: '', backend: 'lead', agentId: 'L', issueId: 'iss_H1' })
+  hRunner.enqueue(h1)
+  for (let i = 0; i < 100 && hStore.get(h1.id)?.status !== 'done'; i++) await new Promise((r) => setTimeout(r, 20))
+  const fuH1 = await hRunner.followUp(h1.id, '进入阶段2', { relay: true })
+  assert(fuH1.ok, '场景 H1：按钮接力回合完成')
+  const h1Events = hStore.readEvents(h1.id).map((ev) => ev.text ?? '').join('\n')
+  assert(h1Events.includes('本轮未触发阶段接力'), '场景 H1：Prompt 模式显式接力无标记时留痕告警，不再静默落空')
+  await hRunner.shutdown()
+
+  // H2：MCP 模式点「接力下一阶段」但模型仅在正文写 <continue> 而未调用 agentdeck_handoff_phase → 不建单且显式告警
+  const h2Store = new TaskStore(fs.mkdtempSync(path.join(os.tmpdir(), 'sc-h2-')))
+  const mcpRelayBackend = {
+    ...continueBackend('lead-mcp', '阶段1完成。', '好的。<continue start="auto">阶段2：误用文本标记而非 MCP 工具</continue>'),
+    delegationTransport: 'mcp',
+    systemPromptMode: 'native'
+  }
+  const h2Runner = new TaskRunner(h2Store, new Map([['lead-mcp', mcpRelayBackend]]), () => ({ concurrency: 1, mode: 'yolo', notify: false }), () => {})
+  h2Runner.attachTeam(() => [{ id: 'LM', name: 'BossMcp', backend: 'lead-mcp', role: '领队', systemPrompt: '', subordinates: [] }])
+  let h2Created = false
+  h2Runner.attachContinue(() => { h2Created = true; return {} })
+  const h2 = h2Store.create({ title: '阶段一 H2', prompt: '干活', workdir: '', backend: 'lead-mcp', agentId: 'LM', issueId: 'iss_H2' })
+  h2Runner.enqueue(h2)
+  for (let i = 0; i < 100 && h2Store.get(h2.id)?.status !== 'done'; i++) await new Promise((r) => setTimeout(r, 20))
+  const fuH2 = await h2Runner.followUp(h2.id, '进入阶段2', { relay: true })
+  assert(fuH2.ok, '场景 H2：MCP 按钮接力回合完成')
+  assert(!h2Created, '场景 H2：MCP 模式正文伪造 <continue> 不建单')
+  const h2Events = h2Store.readEvents(h2.id).map((ev) => ev.text ?? '').join('\n')
+  assert(h2Events.includes('本轮未触发阶段接力') && h2Events.includes('agentdeck_handoff_phase'), '场景 H2：MCP 模式未调接力工具时显式留痕告知原因')
+  await h2Runner.shutdown()
+
+  // H3：resolveHandoffTask 继承源任务的集成分支与匹配集成 worktree（保留原 ownerTaskId）
+  const integPath = path.join(os.tmpdir(), 'sc-h3-integrated-' + Math.random().toString(36).slice(2, 7))
+  const h3Src = runtime.taskService.createTask({
+    title: '阶段1 集成源',
+    prompt: '阶段1：实现核心',
+    workdir: integPath,
+    backend: 'lead',
+    agentId: 'L',
+    issueId: 'iss_H3',
+    worktree: {
+      ownerTaskId: 'placeholder',
+      generationId: 'gen-h3',
+      repoDir: os.tmpdir(),
+      path: integPath,
+      branch: 'agentdeck/task-h3',
+      baseSha: 'abc1234',
+      createdAt: Date.now(),
+      cleanupStatus: 'active'
+    }
+  })
+  runtime.store.update(h3Src.id, {
+    integration: { branch: 'agentdeck/task-h3', note: '改动已合入集成分支 agentdeck/task-h3' },
+    worktree: { ...h3Src.worktree, ownerTaskId: h3Src.id }
+  })
+  const h3Next = runtime.taskService.resolveHandoffTask({
+    sourceTaskId: h3Src.id,
+    issueId: 'iss_H3',
+    brief: '阶段2：在集成工作树继续加固',
+    start: 'parked'
+  })
+  assert(h3Next?.created === true, '场景 H3：后继建单成功')
+  assert(h3Next.task.integration?.branch === 'agentdeck/task-h3', '场景 H3：后继继承 integration.branch')
+  assert(h3Next.task.worktree?.branch === 'agentdeck/task-h3' && h3Next.task.worktree?.ownerTaskId === h3Src.id, '场景 H3：后继继承集成 worktree 且保留源 ownerTaskId 对齐磁盘 sidecar')
+}
 await runtime.close()
 console.log('\n✅ CONTINUE SMOKE PASSED')
 process.exit(0)

@@ -245,7 +245,7 @@ export function CouncilPane({ councilId, taskId, tasks, onOpen, dockRootId, vari
             stageRound === 'summary' && council.summaryText ? (
               <div className="council-speech">
                 <div className="council-section-title">脑内会议收束结论</div>
-                <div className="council-speech-md"><Markdown text={council.summaryText} /></div>
+                <div className="council-speech-md"><Markdown text={council.summaryText} parseProtocolTags={false} /></div>
               </div>
             ) : (
               <div className="council-matrix" data-cols={Math.min(3, Math.max(1, council.members.length))}>
@@ -276,7 +276,7 @@ export function CouncilPane({ councilId, taskId, tasks, onOpen, dockRootId, vari
                       <div className="council-matrix-body">
                         {entry?.status === 'done' ? (
                           <div className="council-speech-md">
-                            {entry.response?.trim() ? <Markdown text={entry.response} /> : <span className="council-muted">（未返回文字内容）</span>}
+                            {entry.response?.trim() ? <Markdown text={entry.response} parseProtocolTags={false} /> : <span className="council-muted">（未返回文字内容）</span>}
                           </div>
                         ) : entry?.status === 'running' ? (
                           <div className="council-speech-live">正在读取工作区代码与记忆并撰写意见…</div>
@@ -358,7 +358,7 @@ export function CouncilPane({ councilId, taskId, tasks, onOpen, dockRootId, vari
                           </header>
                           {entry.status === 'done' ? (
                             <div className="council-speech-md">
-                              {entry.response?.trim() ? <Markdown text={entry.response} /> : <span className="council-muted">（未返回文字内容）</span>}
+                              {entry.response?.trim() ? <Markdown text={entry.response} parseProtocolTags={false} /> : <span className="council-muted">（未返回文字内容）</span>}
                             </div>
                           ) : entry.status === 'running' ? (
                             <div className="council-speech-live">正在读取工作区代码与记忆并撰写意见…可点右上「过程」看实时工具调用。</div>

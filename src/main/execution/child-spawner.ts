@@ -75,8 +75,8 @@ export interface ChildSpawnerPorts {
   readonly enqueue: (task: Task) => void
   /** 队伍提供者（agent 身份与委派名单） */
   readonly getTeam: () => AgentLike[]
-  /** 委派预算窄面：仅建单器消费的两项（缺省回落 MAX_DEPTH / MAX_TOTAL_ROUNDS） */
-  readonly opts: () => { delegateMaxDepth?: number; delegateMaxTotalRounds?: number }
+  /** 委派预算与咨询开关窄面（缺省回落 MAX_DEPTH / MAX_TOTAL_ROUNDS / consultEnabled 默认开） */
+  readonly opts: () => { delegateMaxDepth?: number; delegateMaxTotalRounds?: number; consultEnabled?: boolean }
   /** 建单通道（主进程 TaskService；惰性读取——attachTaskCreator 在 runner 构造之后才挂接） */
   readonly taskCreator: () => TaskCreator | null
   /** 建单失败收口的直撤通道（runner：cancel）。搬移正文不调用它；smoke-delegate-mutation
@@ -171,8 +171,13 @@ export class ChildSpawner {
       // 名单回填 + 队长提示：模型常把「可咨询的队长」当成可派单对象，说清有效名单它才改派得动
       const rosterText = subs.map((a) => `${a.name}（${a.backend}）`).join('、') || '当前为空'
       const elsewhere = team.find((a) => a.id !== me?.id && (a.name.toLowerCase() === call.to.toLowerCase() || a.backend.toLowerCase() === call.to.toLowerCase()))
+      const isMcpTask = task.delegationTransport === 'mcp'
+      const consultAllowed = this.opts().consultEnabled !== false
+      const consultHint = consultAllowed
+        ? (isMcpTask ? '；只能调用 agentdeck_consult_captain 咨询，不能被派活' : '；只能 <consult> 咨询，不能被派活')
+        : '，不能被派活'
       const why = elsewhere
-        ? `在团队里但不是你的队员（${(elsewhere.subordinates?.length ?? 0) > 0 ? '它是队长' : '它不归你管'}；只能 <consult> 咨询，不能被派活）`
+        ? `在团队里但不是你的队员（${(elsewhere.subordinates?.length ?? 0) > 0 ? '它是队长' : '它不归你管'}${consultHint}）`
         : '不在你的队员名单里'
       guardedNote(`⚠ 未找到可驱使的队员 "${call.to}"（${why}；你的队员：${rosterText}），跳过`)
       this.recordDelegateRejection(taskId, `to="${call.to}"：${why}`, { to: call.to, prompt: call.prompt })

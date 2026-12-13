@@ -636,10 +636,17 @@ const initMain = async (): Promise<void> => {
         await new Promise((resolve) => setTimeout(resolve, 500))
       }
     })
+    const resolveBackendTransport = (backendId?: string): 'mcp' | 'prompt' => {
+      const override = process.env.AGENTDECK_DELEGATION_TRANSPORT?.trim().toLowerCase()
+      if (override === 'prompt') return 'prompt'
+      if (!backendId) return 'prompt'
+      return backends.get(backendId)?.delegationTransport === 'mcp' ? 'mcp' : 'prompt'
+    }
     meetingController = new MeetingController({
       store: new MeetingStore(app.getPath('userData')),
       offices: agentSessions,
       getAgents: () => agents,
+      resolveTransport: resolveBackendTransport,
       taskService,
       startTask: (taskId) => {
         // 与「▶ 启动」按钮、拖动启动共用同一次捕获身份的准备工作
@@ -893,6 +900,7 @@ const initMain = async (): Promise<void> => {
       listTasks: () => store.list(),
       continueTask: (taskId, content, opts) => runner.followUp(taskId, content, opts),
       isAutoThinking: (agentId) => !!agentId && agents.find((agent) => agent.id === agentId)?.thinking === 'auto',
+      resolveTransport: resolveBackendTransport,
       onGuard: (goal, reason, detail) => {
         const task = store.list().find((candidate) => candidate.goalId === goal.id)
         if (!task) return
@@ -1075,7 +1083,7 @@ const initMain = async (): Promise<void> => {
       }
     },
     reclaimWorktrees: async (tasks) => {
-      for (const item of collectWorktreeReclaims(tasks)) {
+      for (const item of collectWorktreeReclaims(tasks, store.list())) {
         await removeWorktree(item.worktreePath, item.ownerTaskId, (w) => runner.releaseWorktreeSessions(w)).catch(() => false)
       }
     },

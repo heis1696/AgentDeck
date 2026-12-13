@@ -502,6 +502,8 @@ export interface Task {
   workdir: string
   /** 执行后端 id: zcode | claude | codex | opencode | dsh */
   backend: string
+  /** 协作/接力协议通道：mcp = 走 MCP 工具调用（渲染层不扫正文 XML 协议标签），prompt = 文本 XML 协议 */
+  delegationTransport?: 'mcp' | 'prompt'
   /** 执行队员（agent 身份）；空 = 默认 zcode 队员 */
   agentId?: string
   /** 本任务当前生效（或预设覆写）的执行思考档位；缺省按 Agent.thinking 决定 */

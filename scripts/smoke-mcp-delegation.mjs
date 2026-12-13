@@ -393,6 +393,8 @@ console.log('3. 端到端 MCP 委派闭环：')
     'MCP 回合自评落盘 round 动作事件供时间线渲染 RoundChip')
   check(actionEvents.some((a) => a?.kind === 'continue' && a?.start === 'parked' && a?.brief?.includes('阶段2')),
     'MCP 阶段接力落盘 continue 动作事件供时间线渲染 ContinueCard')
+  check(store.get(leaderTask.id)?.delegationTransport === 'mcp',
+    'MCP 运行持久化 delegationTransport=mcp（供渲染层禁用正文 XML 协议标签解析）')
 
   // 闲置期调用原 Token 必须被拒绝
   const idleCall = await mcpCall(captured.firstEndpoint, 'agentdeck_context', {}, 29)
@@ -547,6 +549,7 @@ console.log('3. 端到端 MCP 委派闭环：')
   if (prevOverride === undefined) delete process.env.AGENTDECK_DELEGATION_TRANSPORT
   else process.env.AGENTDECK_DELEGATION_TRANSPORT = prevOverride
   check(!escapeSawMcp && escapeSawXml, 'AGENTDECK_DELEGATION_TRANSPORT=prompt 强制回退 Prompt XML 通道且不注入 mcpEndpoint')
+  check(store.get(escTask.id)?.delegationTransport === 'prompt', '回退 Prompt 通道持久化 delegationTransport=prompt')
 
   await runner.shutdown()
   await officeRunner.shutdown()

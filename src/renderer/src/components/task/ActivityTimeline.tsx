@@ -108,7 +108,7 @@ export const ActivityTimeline = memo(function ActivityTimeline({ task, issueIden
                 <span className={`timeline-sentence ${expandedId === item.comment.id ? 'is-expanded' : ''}`}>{item.comment.content}</span>
                 <time dateTime={item.at ? new Date(item.at).toISOString() : undefined} title={fmtFullTime(item.at) || undefined}>{fmtTime(item.comment.createdAt)}</time>
               </div>
-              {expandedId === item.comment.id && <div className="timeline-comment-full"><Markdown text={item.comment.content} /></div>}
+              {expandedId === item.comment.id && <div className="timeline-comment-full"><Markdown text={item.comment.content} parseProtocolTags={false} /></div>}
             </article>
           )}
         </Fragment>

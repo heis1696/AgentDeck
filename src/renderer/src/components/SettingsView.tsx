@@ -404,7 +404,7 @@ function AdvancedSection() {
         <TuningNumber
           label="阶段接力链上限（次）" min={1} max={100}
           value={num(settings.maxHandoffChain, 8)}
-          hint="同一 Issue 上硬切（<continue>）接力的最大次数，防无限自继"
+          hint="同一 Issue 上阶段接力（硬切新会话）的最大次数，防无限自继"
           onCommit={(v) => save({ maxHandoffChain: v })}
         />
         <TuningNumber

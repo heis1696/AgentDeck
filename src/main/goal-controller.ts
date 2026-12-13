@@ -150,6 +150,8 @@ export interface GoalControllerOptions {
   continueTask?: (taskId: string, content: string, opts?: { thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string }) => Promise<{ ok: boolean; error?: string }> | { ok: boolean; error?: string }
   /** 判定目标 Agent 是否处于动态思考档（自动升档安全网仅对 auto 生效） */
   isAutoThinking?: (agentId?: string) => boolean
+  /** 解析目标后端生效的协议通道（mcp 时不再教旧版 <round/> 与 XML 接力标记） */
+  resolveTransport?: (backendId?: string) => 'mcp' | 'prompt'
   /** 完成时调用：Issue 归档 done（v2） */
   finalizeIssue?: (issueId: string) => void
   /** Optional sink for a human-visible Goal guard event. */
@@ -1098,8 +1100,9 @@ export class GoalController {
     const phaseIndex = goal.runCount
     const previous = this.goals.checkpoints(goal.id).at(-1)
     const resultConditions = acceptanceTexts(goal)
-    // v2：目标任务 prompt 组装（含首阶段 GOAL_BLOCK 注入）集中在 prompts/goal.ts
-    const prompt = goalLaunchPrompt({ goalText: goal.text, phaseIndex, resultConditions, stopConditions: goal.stopConditions, previous })
+    // v2：目标任务 prompt 组装（含首阶段 GOAL_BLOCK / MCP_GOAL_BLOCK 注入）集中在 prompts/goal.ts
+    const transport = this.options.resolveTransport?.(goal.backend) ?? 'prompt'
+    const prompt = goalLaunchPrompt({ goalText: goal.text, phaseIndex, resultConditions, stopConditions: goal.stopConditions, previous, transport })
     try {
       const task = this.options.createTask({
         title: goal.text.slice(0, 120),
@@ -1140,6 +1143,7 @@ export class GoalController {
       const previous = checkpoint ?? this.goals.checkpoints(goalId).at(-1)
       const n = goal.runCount + 1
       const failures = goal.failures ?? 0
+      const transport = task.delegationTransport ?? this.options.resolveTransport?.(task.backend ?? goal.backend) ?? 'prompt'
       const content = goalRoundRecap({
         runCount: goal.runCount,
         summary: previous?.summary,
@@ -1147,7 +1151,8 @@ export class GoalController {
         nextPlan: previous?.nextPlan,
         blockers: previous?.blockers,
         failures,
-        taskError: task.error
+        taskError: task.error,
+        transport
       })
       // 停滞安全网：上一轮无可见进展且目标 Agent 处于动态思考档 → 下轮自动升一档
       const autoEligible = this.options.isAutoThinking

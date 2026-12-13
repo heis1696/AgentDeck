@@ -8,6 +8,7 @@ import { AlertTriangle, BrainCircuit, Check, CheckCircle2, ChevronRight, CornerD
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type { RelayConclusionStatus } from '../../../shared/family'
+import { codeRangeAt, collectCodeRanges, type CodeRange } from '../utils/markdownCodeRanges'
 
 const REMARK_PLUGINS = [remarkGfm]
 const MAX_HIGHLIGHT_CHARS = 48_000
@@ -20,6 +21,8 @@ const MAX_HIGHLIGHT_LINES = 1500
 // 未闭合 / 缺 to 的标记会原样漏进 ReactMarkdown；且非贪婪体会让未闭合的开标签认领后方真实
 // 派的闭合标签（幻影吞单），把后面的卡片和正文一起吞掉。
 const PROTOCOL_TAG_RE = /<(\/)?(delegate|continue)\b[^>]*>|<(round|review)\b[^>]*?\/?>/g
+// MCP / 非协议正文禁扫卡片时的裸标签转义集：一并覆盖 consult / investigate，避免被 react-markdown 当原始 HTML 静默吞掉
+const BARE_PROTOCOL_TAG_RE = /<(\/)?(delegate|continue|consult|investigate)\b[^>]*>|<(round|review)\b[^>]*?\/?>/g
 // 同类标签查找：body 内若先撞到同类开标签，说明前一个标记未闭合，不能再认领后面的闭合标签
 const FAMILY_RE: Record<string, RegExp> = {
   delegate: /<(\/)?delegate\b[^>]*>/g,
@@ -401,14 +404,19 @@ export function FamilyNoteChip({ op, noteId, content, authorName }: {
   )
 }
 
-// 流式过程中的行内标记渲染：已完整闭合的协议标记即时卡片化，
-// 未闭合的残余文本保持原样（闭合瞬间自动变身）。流式气泡用，闭合后走完整 Markdown。
-export function renderStreamingMarkers(text: string): ReactNode {
+// 流式过程中的行内标记渲染：Prompt 模式下已完整闭合的协议标记即时卡片化，
+// 未闭合的残余文本保持原样（闭合瞬间自动变身）；MCP 模式（parseProtocolTags=false）
+// 所有协作动作走结构化事件，正文原样展示、绝不把误写/讨论中的 XML 标签渲染成胶囊。
+export function renderStreamingMarkers(text: string, parseProtocolTags = true): ReactNode {
+  if (!parseProtocolTags) return text
   const re = /<delegate\b[^>]*>[\s\S]*?<\/delegate>|<continue\b[^>]*>[\s\S]*?<\/continue>|<(?:round|review)\b[^>]*?\/>/g
+  const codeRanges = collectCodeRanges(text)
   const nodes: ReactNode[] = []
   let last = 0
   let m: RegExpExecArray | null
   while ((m = re.exec(text))) {
+    const inside = codeRangeAt(m.index, codeRanges)
+    if (inside) { re.lastIndex = inside.end; continue }
     if (m.index > last) nodes.push(text.slice(last, m.index))
     const tag = m[0]
     const key = `m${m.index}`
@@ -676,12 +684,30 @@ function unclosedEnd(text: string, from: number, next: number): number {
   return Math.min(next, blankIndex)
 }
 
-// 下一个协议标签的起点；未闭合标记用它来确定正文边界（不让它吞掉后面的协议标记）
-function nextProtocolIndex(text: string, from: number): number | undefined {
+// 下一个协议标签的起点（跳过代码跨度与围栏代码块）；未闭合标记用它来确定正文边界
+function nextProtocolIndex(text: string, from: number, codeRanges: readonly CodeRange[]): number | undefined {
   PROTOCOL_TAG_RE.lastIndex = from
-  const m = PROTOCOL_TAG_RE.exec(text)
+  let m: RegExpExecArray | null
+  while ((m = PROTOCOL_TAG_RE.exec(text))) {
+    const inside = codeRangeAt(m.index, codeRanges)
+    if (inside) { PROTOCOL_TAG_RE.lastIndex = inside.end; continue }
+    PROTOCOL_TAG_RE.lastIndex = 0
+    return m.index
+  }
   PROTOCOL_TAG_RE.lastIndex = 0
-  return m ? m.index : undefined
+  return undefined
+}
+
+// 查找同类开/闭标签（跳过代码跨度与围栏代码块，避免正文里的 `</delegate>` 提前闭合卡片）
+function nextFamilyMatch(family: RegExp, text: string, from: number, codeRanges: readonly CodeRange[]): RegExpExecArray | null {
+  family.lastIndex = from
+  let m: RegExpExecArray | null
+  while ((m = family.exec(text))) {
+    const inside = codeRangeAt(m.index, codeRanges)
+    if (inside) { family.lastIndex = inside.end; continue }
+    return m
+  }
+  return null
 }
 
 // 协议标记 → 卡片/芯片；truncated 表示标记未闭合（流式被截断），此时展开正文避免内容被折叠隐藏
@@ -701,18 +727,22 @@ function pushProtocolCard(name: string, openTag: string, body: string, truncated
   )
 }
 
-// 协议标记统一扫描：所有 delegate/continue/round/review 都在此被消费成卡片/芯片，绝不原样进入
-// ReactMarkdown。未闭合的标记（流式断掉）只把正文算到下一个协议标签或第一个空行为止——不能去
+// 协议标记统一扫描：所有正文里的 delegate/continue/round/review 都在此被消费成卡片/芯片，
+// 绝不原样进入 ReactMarkdown；围栏代码块与行内反引号内的提及保持原样代码展示。
+// 未闭合的标记（流式断掉）只把正文算到下一个协议标签或第一个空行为止——不能去
 // 认领后面真实派单的闭合标签，否则幻影配对会把后面的卡片和正文一起吞进当前卡片。
 function pushMarkdown(mdText: string, nodes: ReactNode[]) {
   if (!mdText) return
   const text = mdText
+  const codeRanges = collectCodeRanges(text)
   let last = 0
   let m: RegExpExecArray | null
   PROTOCOL_TAG_RE.lastIndex = 0
   while ((m = PROTOCOL_TAG_RE.exec(text))) {
     const start = m.index
     if (start < last) { PROTOCOL_TAG_RE.lastIndex = last; continue }
+    const inside = codeRangeAt(start, codeRanges)
+    if (inside) { PROTOCOL_TAG_RE.lastIndex = inside.end; continue }
     const before = last < start ? text.slice(last, start) : ''
     const name = m[2] ?? m[3]
     if (name === 'round' || name === 'review') {
@@ -743,8 +773,7 @@ function pushMarkdown(mdText: string, nodes: ReactNode[]) {
     }
     // 成对标记：向后找同类闭合标签；中途先撞到同类开标签则判定当前未闭合
     const family = FAMILY_RE[name]
-    family.lastIndex = openEnd
-    const same = family.exec(text)
+    const same = nextFamilyMatch(family, text, openEnd, codeRanges)
     let body: string
     let truncated: boolean
     if (same && same[1] === '/') {
@@ -752,7 +781,7 @@ function pushMarkdown(mdText: string, nodes: ReactNode[]) {
       last = same.index + same[0].length
       truncated = false
     } else {
-      const stop = unclosedEnd(text, openEnd, nextProtocolIndex(text, openEnd) ?? text.length)
+      const stop = unclosedEnd(text, openEnd, nextProtocolIndex(text, openEnd, codeRanges) ?? text.length)
       body = text.slice(openEnd, stop)
       last = stop
       truncated = true
@@ -774,16 +803,45 @@ function pushRawMarkdown(mdText: string, nodes: ReactNode[]) {
   )
 }
 
-// 整段交给协议扫描，卡片与 Markdown 片段按出现顺序交替入队
-function renderSegments(text: string): ReactNode[] {
+// MCP 通道 / 非协议正文（会议、评论、脑内会议、提示词等）禁用 XML 卡片解析时，
+// 把代码块/行内代码之外的裸协议标签前补 CommonMark 反斜杠转义（\<...），避免 react-markdown
+// 在未启用 rehype-raw 时把它当原始 HTML 块静默吞掉整段正文。
+function escapeBareProtocolTags(text: string): string {
+  if (!text) return text
+  const codeRanges = collectCodeRanges(text)
+  let out = ''
+  let last = 0
+  let m: RegExpExecArray | null
+  BARE_PROTOCOL_TAG_RE.lastIndex = 0
+  while ((m = BARE_PROTOCOL_TAG_RE.exec(text))) {
+    const start = m.index
+    const inside = codeRangeAt(start, codeRanges)
+    if (inside) { BARE_PROTOCOL_TAG_RE.lastIndex = inside.end; continue }
+    let slashes = 0
+    for (let j = start - 1; j >= 0 && text[j] === '\\'; j--) slashes++
+    if (slashes % 2 === 1) continue
+    out += text.slice(last, start) + '\\' + m[0]
+    last = start + m[0].length
+  }
+  BARE_PROTOCOL_TAG_RE.lastIndex = 0
+  if (last === 0) return text
+  return out + text.slice(last)
+}
+
+// 整段交给协议扫描（Prompt 模式）或纯 Markdown 渲染（MCP / 非协议正文）
+function renderSegments(text: string, parseProtocolTags: boolean): ReactNode[] {
   const nodes: ReactNode[] = []
-  pushMarkdown(text, nodes)
+  if (parseProtocolTags) pushMarkdown(text, nodes)
+  else pushRawMarkdown(escapeBareProtocolTags(text), nodes)
   return nodes
 }
 
-const MarkdownView = ({ text }: { text: string }) => {
-  const segments = useMemo(() => renderSegments(text), [text])
+const MarkdownView = ({ text, parseProtocolTags = true }: { text: string; parseProtocolTags?: boolean }) => {
+  const segments = useMemo(() => renderSegments(text, parseProtocolTags), [text, parseProtocolTags])
   return <div className="md">{segments}</div>
 }
 
-export const Markdown = memo(MarkdownView, (previous, next) => previous.text === next.text)
+export const Markdown = memo(
+  MarkdownView,
+  (previous, next) => previous.text === next.text && (previous.parseProtocolTags ?? true) === (next.parseProtocolTags ?? true)
+)

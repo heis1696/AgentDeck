@@ -205,17 +205,27 @@ export function sparseScopeFailureNote(dirs: string[]): string {
 /** 拒因分类。priority 决定同批出现多类时的取舍：预算/层级是硬闸（在它面前任何重派都无效），
  *  priority 0 的条目一旦命中，会压掉其余「可以再试」的分支——否则同一批里既说「再派都会被拒」
  *  又说「可以重派一次」，模型会挑对它有利的那条白烧一轮。 */
-const REJECT_GUIDE: Array<{ match: RegExp; priority: number; text: string }> = [
+const REJECT_GUIDE: Array<{ match: RegExp; priority: number; text: string; mcpText?: string }> = [
   { match: /委派层级已达上限|委派轮数预算已耗尽/, priority: 0, text: '「委派层级已达上限」「委派轮数预算已耗尽」：这是硬闸，再派任何单都会被拒，不要再派；自己做，或在总结里把这件事列为未完成。' },
   { match: /防环拒单/, priority: 1, text: '「防环拒单」：该队员已在当前委派链上，改派给其他队员或自己做。' },
-  { match: /不在你的队员名单里|不是你的队员/, priority: 1, text: '对象不是你的队员：改派给名单里的队员，或自己做；只有名单里确有「可咨询的队长」时，才用 <consult> 咨询。' },
-  { match: /标记残缺/, priority: 1, text: '「标记残缺」：该单没有建成；仍需要的话，重新输出一张开、闭标签都完整的派单。' }
+  {
+    match: /不在你的队员名单里|不是你的队员/,
+    priority: 1,
+    text: '对象不是你的队员：改派给名单里的队员，或自己做；只有名单里确有「可咨询的队长」时，才用 <consult> 咨询。',
+    mcpText: '对象不是你的队员：改派给名单里的队员，或自己做；只有已启用跨队长咨询且名单里确有「可咨询的队长」时，才调用 `agentdeck_consult_captain`。'
+  },
+  {
+    match: /标记残缺/,
+    priority: 1,
+    text: '「标记残缺」：该单没有建成；仍需要的话，重新输出一张开、闭标签都完整的派单。',
+    mcpText: '参数不完整导致未建单；仍需要的话，补齐 `to` 与 `prompt` 后重新调用 `agentdeck_dispatch_worker`。'
+  }
 ]
 const REJECT_GUIDE_OTHER = '其他原因（worktree 建立失败、系统异常等）：可以重派一次，但必须改写指令——同一会话里完全相同的派单会被去重、不会再建单；也可以自己做。'
 
 /** 拒单处理指引：只列本批拒因实际涉及的分类（规则放在决策处，不给无关分支）；
  *  命中硬闸（priority 0）时只留硬闸那句——其余「可以再试」的分支在预算已尽的链路上都是错的。 */
-export function rejectHandlingGuide(rejectLines: string[]): string {
+export function rejectHandlingGuide(rejectLines: string[], transport: 'mcp' | 'prompt' = 'prompt'): string {
   const hits = new Set<number>()
   let other = false
   for (const line of rejectLines) {
@@ -226,9 +236,10 @@ export function rejectHandlingGuide(rejectLines: string[]): string {
     else hits.add(idx)
   }
   const hardGate = hits.has(0)
+  const pickText = (rule: (typeof REJECT_GUIDE)[number]) => (transport === 'mcp' && rule.mcpText ? rule.mcpText : rule.text)
   const lines = hardGate
-    ? [REJECT_GUIDE[0].text]
-    : REJECT_GUIDE.filter((rule, idx) => hits.has(idx) && rule.priority > 0).map((rule) => rule.text)
+    ? [pickText(REJECT_GUIDE[0])]
+    : REJECT_GUIDE.filter((rule, idx) => hits.has(idx) && rule.priority > 0).map(pickText)
   if (!hardGate && other) lines.push(REJECT_GUIDE_OTHER)
   return `按拒因处理：\n${lines.map((text) => `- ${text}`).join('\n')}`
 }
@@ -299,9 +310,9 @@ export function buildRejectionFeedbackPrompt(rejectLines: string[], rosterText: 
 }
 
 /** 拒单随报告捎带的通知块（明确「不存在在途」，防止领队带着幻觉排计划） */
-export function buildRejectNotice(rejectLines: string[], rosterText: string): string {
+export function buildRejectNotice(rejectLines: string[], rosterText: string, transport: 'mcp' | 'prompt' = 'prompt'): string {
   return `\n\n以下派单没有被执行，队员没有收到任何指令，不存在「在途」：\n${rejectLines.map((r) => `- ${r}`).join('\n')}\n` +
-    `${rejectHandlingGuide(rejectLines)}\n你的队员名单：${rosterText || '（空，无人可派）'}`
+    `${rejectHandlingGuide(rejectLines, transport)}\n你的队员名单：${rosterText || '（空，无人可派）'}`
 }
 
 /** 回灌末尾的【下一步】：评估 → 审核 → 继续/收尾。final = 预算收尾轮（不再受理派单） */

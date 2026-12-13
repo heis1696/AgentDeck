@@ -304,7 +304,7 @@ export function MeetingDetail({ meeting, tasks, onDeleted, embedded = false }: {
                 </div>
                 <div className="mtd-bubble">
                   {body.markdown !== undefined
-                    ? <div className="mtd-body" data-body="markdown"><Markdown text={body.markdown} /></div>
+                    ? <div className="mtd-body" data-body="markdown"><Markdown text={body.markdown} parseProtocolTags={false} /></div>
                     : <div className="mtd-body" data-body={body.kind}>{body.text}</div>}
                   <div className="mtd-turn-foot">
                     <span className="mtd-chip" data-state={turn.status}>{MEETING_TURN_STATUS_LABEL[turn.status] ?? turn.status}</span>

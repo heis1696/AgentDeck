@@ -74,7 +74,7 @@ export const GitSummary = memo(function GitSummary({ task, onBrowseFiles }: { ta
             <span className="badge">{historical ? '历史快照' : snapshot?.scope === 'integration' ? '集成分支快照' : '工作区快照'}</span>
             {(adds > 0 || dels > 0) && <span className="git-summary-counts"><span className="edit-added">+{adds}</span><span className="edit-deleted">-{dels}</span></span>}
             {binaries > 0 && <span className="mini dim">{binaries} 个二进制</span>}
-            {snapshot?.scope === 'integration' && task.integration?.branch && <span className="meta-chip mono" title={`集成分支 ${task.integration.branch}`}>⎇ {task.integration.branch.replace('agentdeck/task-', '#')}</span>}
+            {(snapshot?.scope === 'integration' || (task.continuesFrom && task.worktree?.branch === task.integration?.branch)) && task.integration?.branch && <span className="meta-chip mono" title={`集成分支 ${task.integration.branch}`}>⎇ {task.integration.branch.replace('agentdeck/task-', '#')}</span>}
             <button type="button" className="btn detail-btn-ghost git-copy" disabled={!changes?.diff.trim()} onClick={() => void copyDiff()}><Copy size={12} aria-hidden="true" /> 复制 diff</button>
           </div>}
         </div>

@@ -4,6 +4,7 @@ import { resolveFamilyId } from '../shared/family'
 import type { Agent } from './agents'
 import type { IssueTransferPreviewStats, WorkspaceGitSummary } from '../shared/contracts'
 import { findHandoffSuccessor } from './handoff'
+import { sameWorktreePath } from './git'
 import { goalLaunchPrompt } from './prompts/goal'
 import { sanitizeTransferText } from './prompts/handoff'
 import { sameExecutionOwner, type TaskStore } from './store'
@@ -294,6 +295,18 @@ export function resolveTransferTask(
     }
     // 转接后继与源任务同一 familyId（家族身份跨队长延续）
     const familyId = resolveFamilyId(source, new Map(all.map((task) => [task.id, task])))
+    const inheritedIntegration = source.integration?.branch
+      ? {
+          branch: source.integration.branch,
+          note: source.integration.note || `沿用上一任队长集成分支 ${source.integration.branch}，确认后可自行 merge`
+        }
+      : undefined
+    const inheritedWorktree = source.worktree
+      && inheritedIntegration
+      && source.worktree.branch === inheritedIntegration.branch
+      && sameWorktreePath(input.workdir, source.worktree.path)
+      ? { ...source.worktree }
+      : undefined
     const created = tx.create({
       title: input.title,
       prompt: input.prompt,
@@ -304,6 +317,8 @@ export function resolveTransferTask(
       ...(familyId.trim() ? { familyId: familyId.trim() } : {}),
       agentId: input.agentId,
       backend: input.backend,
+      ...(inheritedIntegration ? { integration: inheritedIntegration } : {}),
+      ...(inheritedWorktree ? { worktree: inheritedWorktree } : {}),
       ...(input.handoff.trim() ? { handoff: input.handoff.trim() } : {}),
       transfer: input.transfer,
       ...(input.goalId ? { goalId: input.goalId } : {}),

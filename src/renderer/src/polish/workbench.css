@@ -3300,7 +3300,6 @@ html:root .agent-picker-menu {
   color: var(--text-faint);
   font-size: var(--text-micro);
 }
-
 /* ---- 极窄轨：订阅配额小窗快捷图标按钮（rail-theme-btn 上方，34×34 同规格） ---- */
 .rail-widget-btn {
   position: relative;
@@ -3341,4 +3340,40 @@ html:root .agent-picker-menu {
   border-radius: 50%;
   background: var(--status-failed);
   box-shadow: 0 0 0 2px var(--app-shell);
+}
+
+.handoff-successor-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  border: 1px solid var(--violet-line);
+  border-radius: var(--radius-md);
+  background: var(--violet-soft);
+  color: var(--text);
+  font-size: var(--text-small);
+}
+.handoff-successor-banner > svg {
+  flex: 0 0 auto;
+  color: var(--violet);
+}
+.handoff-successor-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.handoff-successor-jump {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-color: var(--violet-line);
+  background: var(--bg-raised);
+  color: var(--violet);
+}
+.handoff-successor-jump:hover {
+  border-color: var(--violet);
+  background: var(--bg-hover);
 }

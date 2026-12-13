@@ -31,7 +31,7 @@ type LegacyTask = Partial<Task> & {
 
 /** Current on-disk Task shape. Unknown keys must not become implicit schema. */
 const TASK_INDEX_FIELDS = [
-  'id', 'title', 'prompt', 'workdir', 'backend', 'agentId', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'trigger', 'issueId',
+  'id', 'title', 'prompt', 'workdir', 'backend', 'delegationTransport', 'agentId', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'trigger', 'issueId',
   'suppressIssue', 'runId', 'executionOwner', 'gitOperation', 'goalId', 'phaseIndex', 'parentTaskId', 'workerIndex', 'integration', 'status',
   'createdAt', 'startedAt', 'endedAt', 'result', 'error', 'failure', 'attempt',
   'roundsUsed', 'handoff', 'transfer', 'continuesFrom', 'familyId', 'relayConclusion', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked', 'dispatchHold', 'manualStartConfirmedAt', 'backgroundRunning', 'sessionId',
@@ -99,6 +99,7 @@ export function migrateTaskRecord(raw: unknown, sourceVersion = 0, now = Date.no
   if (typeof out.eventCount !== 'number' || !Number.isFinite(out.eventCount) || out.eventCount < 0) out.eventCount = 0
   if (typeof out.workdir !== 'string') out.workdir = ''
   if (typeof out.backend !== 'string' || !out.backend) out.backend = 'zcode'
+  if (out.delegationTransport !== 'mcp' && out.delegationTransport !== 'prompt') delete out.delegationTransport
   if (!isThinkingLevel(out.thinking)) delete out.thinking
   if (!isThinkingSource(out.thinkingSource)) delete out.thinkingSource
   if (typeof out.thinkingReason === 'string' && out.thinkingReason.trim()) out.thinkingReason = out.thinkingReason.trim().slice(0, 120)

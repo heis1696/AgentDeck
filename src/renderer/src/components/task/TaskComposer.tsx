@@ -159,7 +159,7 @@ export const TaskComposer = memo(function TaskComposer({
         }
         fileMenu.clear()
         onSentFollowUp()
-        if (relay) ui.toast.success('已发起下一阶段接力')
+        if (relay) ui.toast.info('已发起接力请求，交接简报生成后将创建或启动下一阶段')
         void onRefreshEvents()
       } else {
         ui.toast.error(`发送失败：${res.error ?? '未知错误'}`)

@@ -53,6 +53,8 @@ export interface TaskStateBridge {
   setEvents(taskId: string, events: TaskEvent[]): void
   /** 主进程侧推一条实时事件 */
   fireEvent(taskId: string, event: TaskEvent): void
+  /** 主进程侧推送新建或更新后的任务快照（触发 task:updated） */
+  pushTask(task: Task): void
   /** 结算所有挂起的追问响应 */
   settleFollowUps(result?: { ok: boolean; error?: string }): void
   reset(): void
@@ -174,6 +176,13 @@ const bridgeMock: TaskStateBridge = {
   },
   setEvents(taskId, next) { events.set(taskId, next) },
   fireEvent(taskId, event) { for (const listener of listeners.taskEvent) listener(taskId, event) },
+  pushTask(task) {
+    const idx = store.tasks.findIndex((candidate) => candidate.id === task.id)
+    if (idx >= 0) store.tasks[idx] = task
+    else store.tasks.push(task)
+    if (!events.has(task.id)) events.set(task.id, [])
+    for (const listener of listeners.taskUpdated) listener({ ...task })
+  },
   settleFollowUps(result = { ok: true }) {
     while (pendingFollowUps.length) pendingFollowUps.shift()?.resolve(result)
   },

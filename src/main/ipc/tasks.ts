@@ -13,13 +13,28 @@ import { prepareManualTaskStart, taskIdentity } from '../handoff'
 /** 删单回收清单：同一棵树的别名写法（大小写/盘符差异）只回收一次——去重键按路径键
  *  折叠（与 git.ts 的锁/池键同一套语义），折叠命中时保留首个原始写法与它自己的 owner，
  *  真实文件调用拿原始路径（回收失败上报的路径要能对上登记写法）。字面量 Map 键会让
- *  领队/子单各按一种写法登记同一棵树时发起两次并发回收，同树双删互踩。 */
-export function collectWorktreeReclaims(items: ReadonlyArray<Pick<Task, 'id' | 'workdir' | 'worktree'>>): Array<{ worktreePath: string; ownerTaskId: string }> {
+ *  领队/子单各按一种写法登记同一棵树时发起两次并发回收，同树双删互踩。
+ *  protectedTasks（可选）：仍在库中的其余任务；若仍有存活阶段/兄弟任务指向同一棵共享集成
+ *  worktree，则跳过该目录回收，等最后一个引用者被删时再统一回收。 */
+export function collectWorktreeReclaims(
+  items: ReadonlyArray<Pick<Task, 'id' | 'workdir' | 'worktree'>>,
+  protectedTasks?: ReadonlyArray<Pick<Task, 'id' | 'workdir' | 'worktree'>>
+): Array<{ worktreePath: string; ownerTaskId: string }> {
+  const deletingIds = new Set(items.map((item) => item.id))
+  const protectedKeys = new Set<string>()
+  if (protectedTasks) {
+    for (const survivor of protectedTasks) {
+      if (deletingIds.has(survivor.id)) continue
+      const p = survivor.worktree?.path || survivor.workdir
+      if (p) protectedKeys.add(worktreePathKey(p))
+    }
+  }
   const byKey = new Map<string, { worktreePath: string; ownerTaskId: string }>()
   for (const item of items) {
     const worktreePath = item.worktree?.path || item.workdir
     if (!worktreePath) continue
     const key = worktreePathKey(worktreePath)
+    if (protectedKeys.has(key)) continue
     if (!byKey.has(key)) byKey.set(key, { worktreePath, ownerTaskId: item.worktree?.ownerTaskId || item.id })
   }
   return [...byKey.values()]
@@ -195,8 +210,7 @@ export function registerTaskIpc(ctx: IpcContext) {
     const observed = [task, ...children]
     const preById = buildTaskLookup(ctx.store.list())
     // 删除前先取 workdir（索引里没了任务对象就取不到了）
-    const worktrees = collectWorktreeReclaims(observed)
-    const workdirs = worktrees.map((item) => item.worktreePath)
+    const workdirs = collectWorktreeReclaims(observed).map((item) => item.worktreePath)
     // 先按捕获身份校验并提交删除，再清理内存会话：校验失败不留任何副作用，
     // 也不可能让清理先于删除去伤及替换执行（新运行仍持有该任务身份）。
     const deleted = ctx.store.transaction((tx) => {
@@ -210,6 +224,8 @@ export function registerTaskIpc(ctx: IpcContext) {
       return observed.map((item) => item.id)
     })
     if (!deleted) return { ok: false, error: '任务状态已变化，请重试' }
+    // 仅回收不再被任何留存任务（如阶段接力/转接的兄弟阶段）引用的 worktree
+    const worktrees = collectWorktreeReclaims(observed, ctx.store.list())
     ctx.innerCouncil?.deleteForTasks(deleted)
     for (const childId of deleted) await Promise.resolve(ctx.runner.forget?.(childId))
     // 回收该任务（含子任务）的委派 worktree，防累积；失败不阻塞删除，留待启动清扫兜底

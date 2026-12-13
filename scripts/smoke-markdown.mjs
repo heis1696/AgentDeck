@@ -20,7 +20,7 @@ await build({
   jsx: 'automatic',
   external: ['react', 'react-dom']
 })
-const { Markdown, DelegateCard, ContinueCard, RoundChip, ReviewChip, ConsultCard, InvestigateCard } = await import(pathToFileURL(outfile).href)
+const { Markdown, DelegateCard, ContinueCard, RoundChip, ReviewChip, ConsultCard, InvestigateCard, renderStreamingMarkers } = await import(pathToFileURL(outfile).href)
 const render = (text) => renderToStaticMarkup(React.createElement(Markdown, { text }))
 const ok = (condition, label) => {
   console.log(`  ${condition ? '✓' : '✗'} ${label}`)
@@ -55,6 +55,54 @@ ok(has(render('<round outcome="action" reason="ok">'), 'round-chip'), 'round wit
 // 围栏代码块里的普通 HTML 标签原样可见（不随协议扫描被吞）
 const fenced = render('```\n<div>hello</div>\n```')
 ok(has(fenced.replace(/&lt;/g, '<').replace(/&gt;/g, '>'), '<div>hello</div>'), 'html inside fenced code stays visible')
+
+// 回归：行内反引号与围栏代码块里的协议标签字面量不触发卡片化（真实事故：总结里写 `<continue>` 变出假紫色阶段接力卡并吞掉整行）
+const inlineContinue = render('遇 `failed` / `pendingQuestion` / `<continue>` 接力后继 / 关机时自动暂停保留队列。')
+ok(!has(inlineContinue, 'continue-card'), 'inline code `<continue>` does not render fake ContinueCard')
+ok(has(inlineContinue, '<code>&lt;continue&gt;</code>') && has(inlineContinue, '接力后继') && has(inlineContinue, '自动暂停保留队列'), 'inline code `<continue>` keeps code element and full surrounding prose')
+
+const inlineAllTags = render('提及 `<delegate to="x">y</delegate>`、`<round outcome="action"/>`、`<review of="#1" verdict="pass"/>` 与 `` `<continue>` `` 均只作代码展示')
+ok(!has(inlineAllTags, 'delegate-card') && !has(inlineAllTags, 'continue-card') && !has(inlineAllTags, 'round-chip') && !has(inlineAllTags, 'review-chip'), 'inline code protocol tags never become cards or chips')
+
+const fencedProtocol = render('示例：\n```xml\n<continue start="auto">阶段2：示例简报</continue>\n<delegate to="zcode">示例派单</delegate>\n```\n~~~html\n<continue start="parked">波浪围栏</continue>\n~~~\n结尾保留')
+ok(!has(fencedProtocol, 'continue-card') && !has(fencedProtocol, 'delegate-card') && has(fencedProtocol, 'md-code') && has(fencedProtocol, '结尾保留'), 'fenced code blocks (backtick & tilde) keep protocol tags as code')
+
+// 孤立未闭合反引号不得屏蔽后方真实协议卡片
+const strayBacktick = render('这里有个孤立反引号 ` 没闭合\n\n<delegate to="zcode">真实派单正文</delegate>')
+ok(has(strayBacktick, 'delegate-card') && has(strayBacktick, '真实派单正文'), 'stray unclosed backtick does not suppress later real delegate card')
+
+// 真实派单正文中用反引号提及 `</delegate>` 不提前截断卡片
+const escapedCloseInBody = render('<delegate to="zcode">实现 `</delegate>` 转义保护</delegate>\n后文保留')
+ok(has(escapedCloseInBody, 'delegate-card') && has(escapedCloseInBody, '转义保护') && has(escapedCloseInBody, '后文保留'), 'inline code `</delegate>` inside delegate body does not close card early')
+
+// 流式行内标记扫描同样跳过行内代码/围栏代码块
+const streamCodeHtml = renderToStaticMarkup(React.createElement('div', null, renderStreamingMarkers('文档里写 `<continue start="auto">示例</continue>` 只是说明')))
+ok(!has(streamCodeHtml, 'stream-tag-violet') && has(streamCodeHtml, '&lt;continue'), 'renderStreamingMarkers ignores protocol tags inside inline code')
+const streamRealHtml = renderToStaticMarkup(React.createElement('div', null, renderStreamingMarkers('收尾<continue start="auto">真实接力</continue>')))
+ok(has(streamRealHtml, 'stream-tag-violet'), 'renderStreamingMarkers still pills real unquoted continue tag')
+
+// MCP 模式（parseProtocolTags=false）：连未加反引号的裸协议标签也绝不渲染成卡片/胶囊，且原样文本不被 react-markdown 吞掉
+const mcpBareHtml = renderToStaticMarkup(React.createElement(Markdown, {
+  text: '正文里直接写 <continue start="auto">伪造接力</continue> 和 <delegate to="x">伪造派单</delegate> 及 <consult to="c">咨询</consult> <investigate to="w">调查</investigate> <round outcome="action"/> <review of="1" verdict="pass"/>\n\n<continue start="parked">行首裸标签也不吞段</continue>\n后文仍在',
+  parseProtocolTags: false
+}))
+ok(
+  !has(mcpBareHtml, 'continue-card')
+  && !has(mcpBareHtml, 'delegate-card')
+  && !has(mcpBareHtml, 'round-chip')
+  && !has(mcpBareHtml, 'review-chip'),
+  'parseProtocolTags=false never renders bare XML tags as cards or chips'
+)
+ok(
+  has(mcpBareHtml, '&lt;continue start=&quot;auto&quot;&gt;伪造接力&lt;/continue&gt;')
+  && has(mcpBareHtml, '&lt;consult to=&quot;c&quot;&gt;咨询&lt;/consult&gt;')
+  && has(mcpBareHtml, '&lt;investigate to=&quot;w&quot;&gt;调查&lt;/investigate&gt;')
+  && has(mcpBareHtml, '行首裸标签也不吞段')
+  && has(mcpBareHtml, '后文仍在'),
+  'parseProtocolTags=false preserves bare XML protocol tags (incl. consult/investigate) as visible literal text'
+)
+const streamMcpHtml = renderToStaticMarkup(React.createElement('div', null, renderStreamingMarkers('收尾<continue start="auto">MCP裸标签</continue>', false)))
+ok(!has(streamMcpHtml, 'stream-tag-violet') && has(streamMcpHtml, '&lt;continue'), 'renderStreamingMarkers(text, false) never renders XML pills in MCP mode')
 
 // 空文本不崩
 ok(render('') === '<div class="md"></div>', 'empty text renders empty container')

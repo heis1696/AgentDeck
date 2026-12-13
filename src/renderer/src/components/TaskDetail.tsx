@@ -2,11 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } fro
 import {
   AlertTriangle,
   ArrowLeft,
+  ArrowRight,
   ArrowRightLeft,
   BrainCircuit,
   ChevronDown,
   ChevronRight,
   Copy,
+  FastForward,
   FileCode2,
   FolderOpen,
   GitFork,
@@ -293,6 +295,30 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   )
 
   const relays = useMemo(() => buildRelayChain(rootTask, tasks), [rootTask, tasks])
+  const handoffSuccessor = useMemo(
+    () => relays.find((entry) => entry.task.continuesFrom === rootId && entry.task.status !== 'cancelled')?.task ?? null,
+    [relays, rootId]
+  )
+  // 当用户停留在当前任务详情页期间实时产出新的阶段接力后继时，自动切到新阶段并提示；
+  // 若用户是主动切回历史阶段查阅，仅展示顶部跳转横幅，不强制拉走。
+  const observedSuccessorRef = useRef<{ rootId: string; successorId: string | null }>({
+    rootId,
+    successorId: handoffSuccessor?.id ?? null
+  })
+  useEffect(() => {
+    const prev = observedSuccessorRef.current
+    const nextId = handoffSuccessor?.id ?? null
+    observedSuccessorRef.current = { rootId, successorId: nextId }
+    if (prev.rootId !== rootId) return
+    if (!prev.successorId && handoffSuccessor && !handoffSuccessor.transfer) {
+      ui.toast.success(
+        isParkedQueued(handoffSuccessor)
+          ? '阶段接力已备好（等你启动），已切换到下一阶段'
+          : '阶段接力已创建，已自动切换到下一阶段'
+      )
+      onSelect(handoffSuccessor.id)
+    }
+  }, [handoffSuccessor, onSelect, rootId])
   const forkParent = useMemo(
     () => (rootTask.forkedFromTaskId ? tasks.find((t) => t.id === rootTask.forkedFromTaskId) ?? null : null),
     [rootTask.forkedFromTaskId, tasks]
@@ -359,7 +385,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     : null
 
   const { events, refreshEvents, permission, permissionBusy, permissionError, permissionNotice, answerPermission } = useTaskEvents(focusedTask.id)
-  const turns = useTurnModel(events, focusedTask.prompt)
+  const turns = useTurnModel(events, focusedTask.prompt, { dedupeXmlDelegates: focusedTask.delegationTransport !== 'mcp' })
   const issueRefreshKey = `${rootTask.status}:${rootTask.endedAt ?? ''}:${rootTask.result?.length ?? 0}`
   const { issue, comments, runs, loading: issueLoading, error: issueError, refreshIssue, updateWorkflow } = useIssueDetails(issueId, issueRefreshKey)
 
@@ -719,7 +745,14 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   }
 
   const gitChanges = currentGitChanges(focusedTask)
-  const currentIntegration = currentGitSnapshot(focusedTask)?.scope === 'integration' ? focusedTask.integration : undefined
+  const hasInheritedIntegration = Boolean(
+    focusedTask.continuesFrom
+    && focusedTask.integration?.branch
+    && focusedTask.worktree?.branch === focusedTask.integration.branch
+  )
+  const currentIntegration = (currentGitSnapshot(focusedTask)?.scope === 'integration' || hasInheritedIntegration)
+    ? focusedTask.integration
+    : undefined
   const fileStatMatch = gitChanges?.stat.match(/(\d+)\s+file/)
   const diffLinesCount = gitChanges?.stat ? gitChanges.stat.split(/\r?\n/).filter((l) => l.includes('|')).length : 0
   const diffTotal = fileStatMatch ? Number(fileStatMatch[1]) : (diffLinesCount || (gitChanges?.diff ? 1 : 0))
@@ -889,6 +922,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   )
   const showRunRail = showTaskContext && (focusedTask.status === 'running' || focusedTask.status === 'queued')
   const showErrorBanner = showTaskContext && focusedTask.status === 'failed' && Boolean(focusedTask.error)
+  const showHandoffSuccessorBanner = showTaskContext && !isChildView && !isMemberView && Boolean(handoffSuccessor)
   const showIntegrationBanner = showTaskContext && Boolean(currentIntegration?.note)
   // 后台任务等待态（running 且仍有后台任务在等回调）：横幅常驻 + 可一键跳过
   const bgWait = focusedTask.status === 'running' && focusedTask.backgroundWait?.tasks?.length ? focusedTask.backgroundWait : null
@@ -1163,7 +1197,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
           </div>
         )}
 
-        {(bgWait || permission || showErrorBanner || showIntegrationBanner) && (
+        {(bgWait || permission || showErrorBanner || showHandoffSuccessorBanner || showIntegrationBanner) && (
           <div className="wb-stage-banners">
             {bgWait && (
               <BackgroundWaitBanner wait={bgWait} busy={bgCompleteBusy} onCompleteNow={() => void handleCompleteBgWait()} />
@@ -1204,6 +1238,25 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
               </div>
             )}
 
+            {showHandoffSuccessorBanner && handoffSuccessor && (
+              <div className="handoff-successor-banner" role="status">
+                <FastForward size={13} aria-hidden="true" />
+                <span className="handoff-successor-text">
+                  {handoffSuccessor.transfer
+                    ? `已转接给 ${handoffSuccessor.transfer.toAgentName || handoffSuccessor.transfer.toBackend}（${isParkedQueued(handoffSuccessor) ? PARKED_QUEUED_LABEL : TASK_STATUS_LABELS[handoffSuccessor.status]}）`
+                    : `已接力到下一阶段（${isParkedQueued(handoffSuccessor) ? PARKED_QUEUED_LABEL : TASK_STATUS_LABELS[handoffSuccessor.status]}）：${handoffSuccessor.title}`}
+                </span>
+                <button
+                  type="button"
+                  className="btn mini handoff-successor-jump"
+                  onClick={() => onSelect(handoffSuccessor.id)}
+                >
+                  <span>{handoffSuccessor.transfer ? '前往新队长执行' : '前往下一阶段'}</span>
+                  <ArrowRight size={12} aria-hidden="true" />
+                </button>
+              </div>
+            )}
+
             {showIntegrationBanner && currentIntegration?.note && (
               <div className={`integration-banner${currentIntegration.note.includes('未完成') ? ' warn' : ''}`}>
                 <GitMerge size={13} aria-hidden="true" />
@@ -1231,8 +1284,8 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
               <ChevronDown size={12} className="wb-handoff-caret" aria-hidden="true" />
             </summary>
             <div className="wb-handoff-body">
-              <Markdown text={focusedTask.prompt} />
-              {focusedTask.handoff && <div className="wb-handoff-packet"><strong>交接上下文包</strong><Markdown text={focusedTask.handoff} /></div>}
+              <Markdown text={focusedTask.prompt} parseProtocolTags={false} />
+              {focusedTask.handoff && <div className="wb-handoff-packet"><strong>交接上下文包</strong><Markdown text={focusedTask.handoff} parseProtocolTags={false} /></div>}
             </div>
           </details>
         )}
@@ -1338,7 +1391,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
             rootSessionId={rootTask.sessionId}
             rootPendingFollowUps={rootTask.pendingFollowUps ?? EMPTY_PENDING_FOLLOWUPS}
             rootHasPendingQuestion={rootTask.pendingQuestion?.status === 'pending'}
-            rootHasHandoff={relays.some((entry) => entry.task.continuesFrom === rootId)}
+            rootHasHandoff={Boolean(handoffSuccessor)}
             agents={agents}
             skills={skills}
             onSentFollowUp={onSentFollowUp}

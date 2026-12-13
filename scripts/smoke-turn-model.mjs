@@ -303,4 +303,33 @@ ok(mcpDoneThenTool[1].startedAt === 4, 'post-done new turn starts at its first e
 const promptOnly = buildTurns([], '仅提示词兜底回合')
 ok(promptOnly.length === 1 && promptOnly[0].startedAt === undefined, 'prompt-only fallback turn does not fabricate startedAt')
 
+// MCP 任务与代码块保护：dedupeDelegateCards 不得误删 MCP 正文或代码块/行内代码里的重复 <delegate> 示例
+const mcpDocTurns = buildTurns([
+  event(1, 'user', '解释旧派单协议'),
+  event(2, 'final', '示例：<delegate to="zcode">实现 A</delegate>'),
+  event(3, 'user', '再举一次同例'),
+  event(4, 'final', '复述：<delegate to="zcode">实现 A</delegate>')
+], 'x', { dedupeXmlDelegates: false })
+const mcpDocCount = mcpDocTurns.flatMap((t) => t.items).filter((i) => i.type === 'final').reduce((n, i) => n + i.text.split('<delegate to="zcode"').length - 1, 0)
+ok(mcpDocCount === 2, 'dedupeXmlDelegates=false preserves repeated <delegate> prose in MCP tasks')
+
+const inferredMcpTurns = buildTurns([
+  event(1, 'user', '派单并讨论'),
+  actionEvent(2, { kind: 'delegate', to: 'Claude', prompt: '实现' }, '⚡ 委派 → Claude'),
+  event(3, 'final', '参考 <delegate to="zcode">实现 A</delegate>'),
+  event(4, 'user', '继续讨论'),
+  event(5, 'final', '再次参考 <delegate to="zcode">实现 A</delegate>')
+], 'x')
+const inferredMcpCount = inferredMcpTurns.flatMap((t) => t.items).filter((i) => i.type === 'final').reduce((n, i) => n + i.text.split('<delegate to="zcode"').length - 1, 0)
+ok(inferredMcpCount === 2, 'timeline with structured MCP actions automatically skips XML delegate stripping')
+
+const promptCodeTurns = buildTurns([
+  event(1, 'user', '看文档'),
+  event(2, 'final', '行内代码 `<delegate to="zcode">实现 A</delegate>`'),
+  event(3, 'user', '看第二遍'),
+  event(4, 'final', '围栏代码：\n```xml\n<delegate to="zcode">实现 A</delegate>\n```')
+], 'x')
+const promptCodeCount = promptCodeTurns.flatMap((t) => t.items).filter((i) => i.type === 'final').reduce((n, i) => n + i.text.split('<delegate to="zcode"').length - 1, 0)
+ok(promptCodeCount === 2, 'Prompt mode dedupe skips <delegate> inside inline code and fenced code blocks')
+
 if (!process.exitCode) console.log('\n✅ TURN MODEL SMOKE PASSED')

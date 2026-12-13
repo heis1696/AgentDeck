@@ -265,7 +265,14 @@ export function RightDrawer({
 
   const workdir = focusedTask.worktree?.path?.trim() || focusedTask.workdir || rootTask.workdir
   const gitChanges = currentGitChanges(focusedTask)
-  const integration = currentGitSnapshot(focusedTask)?.scope === 'integration' ? focusedTask.integration : undefined
+  const hasInheritedIntegration = Boolean(
+    focusedTask.continuesFrom
+    && focusedTask.integration?.branch
+    && focusedTask.worktree?.branch === focusedTask.integration.branch
+  )
+  const integration = (currentGitSnapshot(focusedTask)?.scope === 'integration' || hasInheritedIntegration)
+    ? focusedTask.integration
+    : undefined
   const stateLabel = isParkedQueued(focusedTask) ? PARKED_QUEUED_LABEL : TASK_STATUS_LABELS[focusedTask.status]
   const workflowOptions = [issue?.status ?? 'todo', ...issueTransitionTargets(issue?.status ?? 'todo')].map((value) => ({
     value,
@@ -678,7 +685,7 @@ export function RightDrawer({
 
                 {propsSubTab === 'result' && (
                   <div className="result wb-drawer-result">
-                    {focusedTask.result ? <Markdown text={focusedTask.result} /> : <div className="list-empty">暂无最终结果</div>}
+                    {focusedTask.result ? <Markdown text={focusedTask.result} parseProtocolTags={focusedTask.delegationTransport !== 'mcp'} /> : <div className="list-empty">暂无最终结果</div>}
                   </div>
                 )}
               </div>

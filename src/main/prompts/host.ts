@@ -456,7 +456,7 @@ export function buildMcpRejectionFeedbackPrompt(rejectLines: string[], rosterTex
     ? '\n还有其余派单尚未完成，请勿现在输出最终总结；处理完毕后直接结束本回合，系统会在其余派单全部完成后统一回灌结果。'
     : ''
   const body = `【系统】以下派单没有被执行，队员没有收到任何指令：\n${rejectLines.map((r) => `- ${r}`).join('\n')}\n\n` +
-    `${rejectHandlingGuide(rejectLines)}\n你的队员名单：${rosterText || '（空，无人可派）'}${pendingNotice}\n\n` +
+    `${rejectHandlingGuide(rejectLines, 'mcp')}\n你的队员名单：${rosterText || '（空，无人可派）'}${pendingNotice}\n\n` +
     '【下一步】按拒因处理：调用 `agentdeck_dispatch_worker` 改派、自己完成，或在最终总结里列为未完成；可选调用 `agentdeck_record_round` 留痕。' +
     waitReminder
   return anchor ? `${body}\n\n${anchor}` : body

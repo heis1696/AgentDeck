@@ -455,6 +455,7 @@ const TurnRow = memo(function TurnRow({
   parked,
   snapshotOnly,
   contextLabel,
+  parseProtocolTags,
   isSearchHit,
   isSearchCurrent,
   onRewind
@@ -467,6 +468,7 @@ const TurnRow = memo(function TurnRow({
   parked: boolean
   snapshotOnly: boolean
   contextLabel?: string
+  parseProtocolTags: boolean
   isSearchHit: boolean
   isSearchCurrent: boolean
   onRewind: (index: number) => void
@@ -497,8 +499,8 @@ const TurnRow = memo(function TurnRow({
       {turn.items.map((item, itemIndex) => {
         if (item.type === 'work') return <WorkLog key={itemIndex} work={item.work} autoOpen={streaming && itemIndex === lastWorkIndex} />
         if (item.type === 'action') return <div className="turn-action" key={`act-${item.seq}-${itemIndex}`}><ProtocolActionCard action={item.action} /></div>
-        if (item.type === 'final') return <div className="bubble agent is-final" key={itemIndex}><BubbleTools text={item.text} label="回复" /><Markdown text={item.text} />{turn.usage && <UsageBadge usage={turn.usage} />}</div>
-        return <div className="bubble agent" key={itemIndex}>{item.closed && <BubbleTools text={item.text} label="回复" />}{item.closed ? <Markdown text={item.text} /> : <pre className="streaming">{renderStreamingMarkers(item.text)}</pre>}{streaming && !item.closed && <div className="log-running"><span className="dots"><i /><i /><i /></span>回复中…</div>}{turn.usage && finalIndex < 0 && itemIndex === lastBubbleIndex && <UsageBadge usage={turn.usage} />}</div>
+        if (item.type === 'final') return <div className="bubble agent is-final" key={itemIndex}><BubbleTools text={item.text} label="回复" /><Markdown text={item.text} parseProtocolTags={parseProtocolTags} />{turn.usage && <UsageBadge usage={turn.usage} />}</div>
+        return <div className="bubble agent" key={itemIndex}>{item.closed && <BubbleTools text={item.text} label="回复" />}{item.closed ? <Markdown text={item.text} parseProtocolTags={parseProtocolTags} /> : <pre className="streaming">{renderStreamingMarkers(item.text, parseProtocolTags)}</pre>}{streaming && !item.closed && <div className="log-running"><span className="dots"><i /><i /><i /></span>回复中…</div>}{turn.usage && finalIndex < 0 && itemIndex === lastBubbleIndex && <UsageBadge usage={turn.usage} />}</div>
       })}
       {turn.usage && finalIndex < 0 && lastBubbleIndex < 0 && <UsageBadge usage={turn.usage} />}
       {streaming && !endsWithOpenText && finalIndex < 0 && <div className="bubble agent"><div className="log-running"><span className="dots"><i /><i /><i /></span>回复中…</div></div>}
@@ -628,6 +630,17 @@ export const TurnTimeline = memo(function TurnTimeline({ task, turns, activeNav,
     return turns.reduce<number[]>((acc, turn, index) => (turnSearchText(turn).toLowerCase().includes(q) ? (acc.push(index), acc) : acc), [])
   }, [turns, searchQuery])
   const searchMatchSet = useMemo(() => new Set(searchMatches), [searchMatches])
+  const hasStructuredActions = useMemo(
+    () => turns.some((turn) => turn.items.some((item) => item.type === 'action')),
+    [turns]
+  )
+  // MCP 通道任务的所有协作/接力动作都走结构化 ProtocolActionCard，绝不从 Markdown 正文二次扫 XML 协议标签；
+  // 仅 Prompt 通道（dsh/opencode/回退开关）与无结构化动作的历史旧记录保留 XML 卡片兼容。
+  const parseProtocolTags = task.delegationTransport === 'mcp'
+    ? false
+    : task.delegationTransport === 'prompt'
+      ? true
+      : !hasStructuredActions
   const contextOptions = useMemo<TimelineOptions>(
     () => ({ taskId: task.id, dockRootId, snapshotOnly, childTasks, onFocusNode, onPinSplit }),
     [task.id, dockRootId, snapshotOnly, childTasks, onFocusNode, onPinSplit]
@@ -694,6 +707,7 @@ export const TurnTimeline = memo(function TurnTimeline({ task, turns, activeNav,
               parked={Boolean(task.parked)}
               snapshotOnly={snapshotOnly}
               contextLabel={contextLabel}
+              parseProtocolTags={parseProtocolTags}
               isSearchHit={isSearchHit}
               isSearchCurrent={isSearchCurrent}
               onRewind={onRewind}

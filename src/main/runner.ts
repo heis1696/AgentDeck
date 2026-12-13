@@ -372,7 +372,7 @@ export class TaskRunner {
       pushTask: (taskId) => this.pushTask(taskId),
       enqueue: (task) => this.enqueue(task),
       getTeam: () => this.getTeam?.() ?? [],
-      opts: () => ({ delegateMaxDepth: this.opts().delegateMaxDepth, delegateMaxTotalRounds: this.opts().delegateMaxTotalRounds }),
+      opts: () => ({ delegateMaxDepth: this.opts().delegateMaxDepth, delegateMaxTotalRounds: this.opts().delegateMaxTotalRounds, consultEnabled: this.opts().consultEnabled }),
       taskCreator: () => this.taskCreator,
       // 变异红测红1/红5 的「旧代码直接撤销」经 spawner 的 this.cancel 触达此端口
       cancel: (childId) => this.cancel(childId),
@@ -1910,7 +1910,7 @@ export class TaskRunner {
   }
 
   /** Finish one successful turn, including any delegation emitted before the final message. */
-  private async completeTurn(taskId: string, session: BackendSession, r: BackendTurnResult, claim: RunClaim, consultDepth = 0, meetingTurn = false): Promise<string> {
+  private async completeTurn(taskId: string, session: BackendSession, r: BackendTurnResult, claim: RunClaim, consultDepth = 0, meetingTurn = false, relayRequested = false): Promise<string> {
     const task = this.store.get(taskId)!
       const isInvestigation = !!task.suppressIssue && !!task.parentTaskId
       const team = this.getTeam?.() ?? []
@@ -2032,9 +2032,10 @@ export class TaskRunner {
       if (this.store.get(taskId)?.pendingQuestion?.status === 'pending') {
         this.note(taskId, '📋 已向用户展示选项栏，等待选择提交后继续', runCondition(claim))
       } else {
-        const contResult = this.handleContinue(taskId, task, scanTexts, finalText, claim)
+        const latestTask = this.store.get(taskId) ?? task
+        const contResult = this.handleContinue(taskId, latestTask, scanTexts, finalText, claim, relayRequested)
         // 阶段接力显式收官（接力优先）：handedOff 时丢弃残留收官申报，否则采集并条件落盘
-        finalText = this.settleRelayConclusion(taskId, task, contResult.handedOff, scanTexts, contResult.text, claim)
+        finalText = this.settleRelayConclusion(taskId, latestTask, contResult.handedOff, scanTexts, contResult.text, claim)
       }
       await this.finalizeDone(taskId, finalText, claim)
     return finalText
@@ -2117,7 +2118,12 @@ export class TaskRunner {
       seen.add(key)
       return true
     })
-    if (!calls.length) return { finalText: isMcp ? finalText : stripInvestigates(finalText), scanTexts }
+    if (!calls.length) {
+      if (isMcp && scanTexts.some((text) => /<investigate\b/i.test(text))) {
+        this.note(taskId, '⚠ 检测到正文中的 <investigate> 文本：当前后端使用 MCP 通道，只读调查请调用 agentdeck_investigate 工具，未自动派发调查', expected)
+      }
+      return { finalText: isMcp ? finalText : stripInvestigates(finalText), scanTexts }
+    }
     const reports: Array<{ to: string; text: string }> = []
     for (const call of calls) {
       if (!this.isCurrentRun(claim)) return { finalText, scanTexts }
@@ -2207,7 +2213,7 @@ export class TaskRunner {
    * 剥掉标记防止外漏，并在结果末尾留指向。
    * 返回 handedOff：本回合是否以接力收场（true = 同回合残留的收官申报必须让位给接力）。
    */
-  private handleContinue(taskId: string, task: Task, scanTexts: string[], finalText: string, claim?: RunClaim): { text: string; handedOff: boolean } {
+  private handleContinue(taskId: string, task: Task, scanTexts: string[], finalText: string, claim?: RunClaim, relayRequested = false): { text: string; handedOff: boolean } {
     const issueId = task.issueId
     if (task.parentTaskId || !issueId) return { text: finalText, handedOff: false }
     // The caller normally passes the claim captured before the turn started.
@@ -2220,9 +2226,23 @@ export class TaskRunner {
     const mcpCont = isMcp ? this.mcpServer.drainHandoff(taskId, claim!.runId) : null
     const cont = mcpCont ?? (isMcp ? null : parseContinueMerged(...scanTexts))
     if (!cont) {
-      // 可观测性：Prompt 模式下回复里出现过标记字样却没解析成功（未闭合/围栏内/示例复述），留痕说明为何没接力
+      // 可观测性：
+      // 1) Prompt 模式下正文出现 <continue 字样但未构成有效接力（未闭合/示例复述/非末尾非 auto）→ 具名留痕；
+      // 2) 用户显式点了「接力下一阶段」按钮（relayRequested）但本轮未触发接力（MCP 未调工具或误写 XML 文本、Prompt 未输出标记）→ 显式告警，不再静默落空。
+      let warnText = ''
       if (!isMcp && scanTexts.some((text) => text.includes('<continue'))) {
-        const e = { ts: Date.now(), kind: 'status' as const, text: '⚠ 检测到 <continue> 字样但未构成有效接力（需完整闭合且位于回复末尾；不在末尾的标记必须显式 start="auto" 才走兜底），未触发' }
+        warnText = '⚠ 检测到 <continue> 字样但未构成有效接力（需完整闭合且位于回复末尾；不在末尾的标记必须显式 start="auto" 才走兜底），未触发'
+      } else if (relayRequested) {
+        if (isMcp) {
+          warnText = scanTexts.some((text) => /<continue\b/i.test(text))
+            ? '⚠ 本轮未触发阶段接力：当前后端使用 MCP 通道，模型仅在正文写了 <continue> 文本而未调用 agentdeck_handoff_phase 工具，未创建下一阶段任务'
+            : '⚠ 本轮未触发阶段接力：模型未调用 agentdeck_handoff_phase 工具，未创建下一阶段任务'
+        } else {
+          warnText = '⚠ 本轮未触发阶段接力：模型未输出有效的阶段接力标记，未创建下一阶段任务'
+        }
+      }
+      if (warnText) {
+        const e = { ts: Date.now(), kind: 'status' as const, text: warnText }
         const full = this.store.appendEvent(taskId, e, expected)
         if (full) this.pushEvent(taskId, full)
       }
@@ -2249,7 +2269,7 @@ export class TaskRunner {
       t.issueId === task.issueId && t.trigger === 'handoff' && t.status !== 'cancelled'
     ).map((t) => t.continuesFrom ?? t.id)).size
     if (!existing && handoffCount >= chainLimit) {
-      note(`⚠ 阶段接力已达上限（${chainLimit} 次），<continue> 被拒绝；请人工推进后续阶段`)
+      note(`⚠ 阶段接力已达上限（${chainLimit} 次），${isMcp ? '阶段接力请求' : '<continue>'} 被拒绝；请人工推进后续阶段`)
       return { text: stripped, handedOff: false }
     }
     let ok = false
@@ -2585,6 +2605,7 @@ export class TaskRunner {
     // dispatch: another instance (or another callback) that already claimed
     // this Task makes the claim fail, so the backend is never started twice.
     const owner = createExecutionOwner()
+    const initialTransport = this.resolveDelegationTransport(backend)
     const claimed = this.store.claimRun(taskId, {
       status: 'queued',
       runId: task.runId,
@@ -2595,7 +2616,8 @@ export class TaskRunner {
       error: undefined,
       failure: undefined,
       // 新跑清旧收官：重跑（手动重试/自动重试）必须先抹掉上一棒的收官声明，防旧结论冒充本次交付
-      ...(task.relayConclusion ? { relayConclusion: undefined } : {})
+      ...(task.relayConclusion ? { relayConclusion: undefined } : {}),
+      ...(!task.delegationTransport ? { delegationTransport: initialTransport } : {})
     })
     if (!claimed) {
       // Nothing was started: the Task either moved on (foreign running owner is
@@ -3138,6 +3160,7 @@ export class TaskRunner {
         phaseIndex: task.phaseIndex
       }, runId, owner, {
         startedAt: Date.now(),
+        ...(!task.delegationTransport ? { delegationTransport: hostCtx.transport } : {}),
         // A follow-up on the same compatibility Task is still a new Goal
         // phase. Advance the phase index so maxRuns/runCount account for
         // continuation turns instead of remaining pinned at phase zero.
@@ -3322,7 +3345,7 @@ export class TaskRunner {
           if (!this.isCurrentRun(claim)) return { ok: false, error: '回合已失效' }
           if (!r.ok) throw new Error(r.error || '续聊回合失败')
           acknowledgeRecovery()
-          const finalText = await this.completeTurn(taskId, liveSession, r, claim, opts?.consultDepth ?? 0, opts?.meetingTurn === true)
+          const finalText = await this.completeTurn(taskId, liveSession, r, claim, opts?.consultDepth ?? 0, opts?.meetingTurn === true, wantsHandoff)
           if (!this.store.matches(taskId, runIdentity(claim, { status: 'done' }))) return { ok: false, error: '回合已失效' }
           if (this.opts().notify) this.notify(task, '完成', finalText)
           return opts?.collectFinal ? { ok: true, finalText } : { ok: true }
@@ -3450,7 +3473,7 @@ export class TaskRunner {
         },
         finalize: async (ctx) => {
           acknowledgeRecovery()
-          const finalText = await this.completeTurn(taskId, state.session as BackendSession, state.result as BackendTurnResult, claim, opts?.consultDepth ?? 0, opts?.meetingTurn === true)
+          const finalText = await this.completeTurn(taskId, state.session as BackendSession, state.result as BackendTurnResult, claim, opts?.consultDepth ?? 0, opts?.meetingTurn === true, wantsHandoff)
           if (!this.store.matches(taskId, runIdentity(claim, { status: 'done' }))) {
             benignExit(ctx, '回合已失效')
             return

@@ -678,6 +678,35 @@ try {
       assert.equal(deduped[0].ownerTaskId, 'leader', '别名去重保留首条自己的 owner')
       console.log('PASS delete reclaim list folds alias spellings into a single reclaim entry')
     }
+    // 共享集成树引用保护：阶段接力兄弟阶段仍指向同一棵集成树时，删除单个阶段不回收该树；
+    // 等最后一个引用者被删除时才产生回收项（沿用磁盘 sidecar 的 ownerTaskId）。
+    const stage1 = { id: 'stage1', workdir: realPath, worktree: { path: realPath, ownerTaskId: 'stage1', branch: 'agentdeck/task-stage1' } }
+    const stage2 = { id: 'stage2', workdir: aliasRealPath, worktree: { path: realPath, ownerTaskId: 'stage1', branch: 'agentdeck/task-stage1' }, continuesFrom: 'stage1' }
+    assert.equal(collectWorktreeReclaims([stage2], [stage1, stage2]).length, 0, '共享集成树：删除阶段 2 但阶段 1 仍在库时不回收共享目录')
+    assert.equal(collectWorktreeReclaims([stage1], [stage1, stage2]).length, 0, '共享集成树：删除阶段 1 但阶段 2 仍在库时不回收共享目录')
+    const finalReclaim = collectWorktreeReclaims([stage2], [stage2])
+    assert.equal(finalReclaim.length, 1, '共享集成树：最后一个引用者被删时产生一条回收项')
+    assert.equal(finalReclaim[0].ownerTaskId, 'stage1', '共享集成树：最后一个引用者被删时以原 ownerTaskId 回收')
+
+    // shouldKeepTaskWorktree：阶段 1 已过闲置期但阶段 2 正在跑或刚结束，保留共享集成目录
+    const nowMs = Date.now()
+    const oldStage1 = {
+      id: 's1', status: 'done', workdir: realPath, createdAt: nowMs - 10 * 86_400_000, endedAt: nowMs - 10 * 86_400_000,
+      integration: { branch: 'agentdeck/task-s1' },
+      worktree: { path: realPath, ownerTaskId: 's1', branch: 'agentdeck/task-s1' }
+    }
+    const liveStage2 = {
+      id: 's2', status: 'running', continuesFrom: 's1', workdir: realPath, createdAt: nowMs - 1000,
+      integration: { branch: 'agentdeck/task-s1' },
+      worktree: { path: realPath, ownerTaskId: 's1', branch: 'agentdeck/task-s1' }
+    }
+    const freshDoneStage2 = { ...liveStage2, status: 'done', endedAt: nowMs - 1000 }
+    const wtMeta = { path: realPath, branch: 'agentdeck/task-s1' }
+    assert.equal(git.shouldKeepTaskWorktree([oldStage1], dedupeTree.repo, 's1', wtMeta, { maxIntegratedIdleMs: 86_400_000, now: nowMs }), false, '基线：仅剩过期阶段 1 时集成目录可回收')
+    assert.equal(git.shouldKeepTaskWorktree([oldStage1, liveStage2], dedupeTree.repo, 's1', wtMeta, { maxIntegratedIdleMs: 86_400_000, now: nowMs }), true, '共享集成树：阶段 2 运行中保留阶段 1 的集成目录')
+    assert.equal(git.shouldKeepTaskWorktree([oldStage1, freshDoneStage2], dedupeTree.repo, 's1', wtMeta, { maxIntegratedIdleMs: 86_400_000, now: nowMs }), true, '共享集成树：阶段 2 刚完成按链上最新时间保留集成目录')
+    assert.equal(git.shouldKeepTaskWorktree([freshDoneStage2], dedupeTree.repo, 's1', wtMeta, { maxIntegratedIdleMs: 86_400_000, now: nowMs }), true, '共享集成树：阶段 1 已被删但阶段 2 仍持有时继续保留')
+    console.log('PASS shared integrated worktree protected across handoff stages (reclaim & keep)')
     dedupeTree.store.flush()
     dedupeTree.peer.flush()
   }

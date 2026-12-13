@@ -29,14 +29,19 @@ export const ENVELOPE_FIELDS = '字段形状：decisions 是字符串数组（�
  * 直接实现方案并 git 提交（0667e63）——会议期间只讨论与只读调查。
  * investigators：发言人名下可调查的队员；空数组 = 没有可调查的人（不教 investigate）；null = 强制收束（不许调查）。
  */
-export function meetingPriority(investigators: string[] | null): string {
+export function meetingPriority(investigators: string[] | null, transport: 'mcp' | 'prompt' = 'prompt'): string {
   const evidence = investigators === null
     ? '- 本回合是收束整理：不要发起调查，直接基于已有材料输出纪要。'
     : investigators.length
-      ? `- 需要补充证据时，可以让自己的队员做只读调查：<investigate to="队员名" reason="一句话">调查指令（自包含：要查什么、为什么查、查到什么程度）</investigate>。可调查的队员：${investigators.join('、')}。只读调查不算派发工作，系统会派该队员调查并把报告回灌给你，你收到后继续本回合发言。`
+      ? transport === 'mcp'
+        ? `- 需要补充证据时，可以调用 \`agentdeck_investigate\` 工具让自己的队员做只读调查（传入 \`to\`、\`reason\` 与自包含的 \`prompt\`，然后结束当前回复等待调查结果回灌）。可调查的队员：${investigators.join('、')}。只读调查不算派发工作，不要在正文输出旧版 \`<investigate>\` 文本标记。`
+        : `- 需要补充证据时，可以让自己的队员做只读调查：<investigate to="队员名" reason="一句话">调查指令（自包含：要查什么、为什么查、查到什么程度）</investigate>。可调查的队员：${investigators.join('、')}。只读调查不算派发工作，系统会派该队员调查并把报告回灌给你，你收到后继续本回合发言。`
       : '- 你名下没有可调查的队员，直接基于已有材料发言。'
+  const dailyRule = transport === 'mcp'
+    ? '- 日常协作工具（`agentdeck_dispatch_worker`、`agentdeck_consult_captain`、`agentdeck_submit_review`、`agentdeck_record_round`、`agentdeck_handoff_phase`、`agentdeck_convene_council`）本回合一律不要调用，也不要输出旧版 XML 协议标记。'
+    : '- 日常协议标记 <delegate>、<consult>、<round>、<review>、<continue> 本回合一律不要输出。'
   return `【会议优先】本回合是结构化会议发言，会议规则优先于你平时的协议：
-- 日常协议标记 <delegate>、<consult>、<round>、<review>、<continue> 本回合一律不要输出。
+${dailyRule}
 - 会议期间用户仓库只读：不要编辑或新建文件，不要 git 提交；具体实现等你名下的行动项经主席批准后另行安排。
 ${evidence}
 `
@@ -61,8 +66,8 @@ const ownerRule = (owners: string[]) => owners.length ? `- actionItems 的 owner
 const stanceTail = `表态说明（仅供理解，不要照抄这一行）：${STANCE_MEANING}\n照下面这个形式写，只把 verdict 与 grounds 换成本回合的实际情况：\n${STANCE_MARK}`
 
 /** 汇报轮：汇报人对议题给出判断、依据与建议 */
-export function reportPrompt(chairNotesPrefix: string, round: number, topic: string, investigators: string[], previousData = ''): string {
-  return `${chairNotesPrefix}${meetingPriority(investigators)}【系统·会议·第 ${round} 轮/汇报轮】议题：${topic}
+export function reportPrompt(chairNotesPrefix: string, round: number, topic: string, investigators: string[], previousData = '', transport: 'mcp' | 'prompt' = 'prompt'): string {
+  return `${chairNotesPrefix}${meetingPriority(investigators, transport)}【系统·会议·第 ${round} 轮/汇报轮】议题：${topic}
 ${previousData}
 你是汇报人。请给出你对议题的判断、依据（尽量给出处：文件:行号、数据、文档）和建议方案。
 公共上下文由宿主按版本统一装配，包含历史来源、最新完整修订和用户要求；不要依赖平台私有会话或把旧摘要当成最新方案。如有上一轮纪要，先回应未决反对和其他人的意见，说明方案作了哪些调整，不要从头重复原来的汇报。
@@ -76,16 +81,16 @@ const challengeRules = `
 - ref 必填且要真实：指向代码写「文件:行号」，指向汇报论点写「汇报·第 N 点」或论点里的关键短语。
 - 最关键的 1 条加 priority="high"，其余不写 priority 属性；多条标 high 时只有第一条保留为 high，其余会被记为普通反对。`
 
-export function challengePrompt(chairNotesPrefix: string, round: number, topic: string, reportData: string, investigators: string[]): string {
-  return `${chairNotesPrefix}${meetingPriority(investigators)}【系统·会议·第 ${round} 轮/质疑轮】议题：${topic}
+export function challengePrompt(chairNotesPrefix: string, round: number, topic: string, reportData: string, investigators: string[], transport: 'mcp' | 'prompt' = 'prompt'): string {
+  return `${chairNotesPrefix}${meetingPriority(investigators, transport)}【系统·会议·第 ${round} 轮/质疑轮】议题：${topic}
 ${reportData}
 你是质疑人，请针对最新方案里的具体内容提反对，并回应前面与会者的意见，不要只重复最初汇报：
 ${challengeRules}
 ${stanceTail}`
 }
 
-export function reviewPrompt(chairNotesPrefix: string, round: number, topic: string, discussionData: string, investigators: string[], stage: 'defense' | 'minutes'): string {
-  return `${chairNotesPrefix}${meetingPriority(investigators)}【系统·会议·第 ${round} 轮/质疑轮·${stage === 'defense' ? '答辩复核' : '最终纪要确认'}】议题：${topic}
+export function reviewPrompt(chairNotesPrefix: string, round: number, topic: string, discussionData: string, investigators: string[], stage: 'defense' | 'minutes', transport: 'mcp' | 'prompt' = 'prompt'): string {
+  return `${chairNotesPrefix}${meetingPriority(investigators, transport)}【系统·会议·第 ${round} 轮/质疑轮·${stage === 'defense' ? '答辩复核' : '最终纪要确认'}】议题：${topic}
 ${discussionData}
 ${stage === 'defense' ? '请逐条复核最新答辩和修订方案，回应其他人的意见。汇报人的 resolved=true 只是解决提议，不代表你的反对已经被关闭。' : '请检查最终纪要是否忠实反映讨论，以及决策和行动项是否成立。你之前同意汇报不等于同意这份纪要，必须重新表态。'}
 - 最终纪要确认针对公共上下文 draft.version 指定的唯一纪要；若修改决策或行动项，请输出一份完整新纪要 JSON，任何修改都会使所有旧确认失效。只讨论而不修改时无需重发 JSON。
@@ -96,8 +101,8 @@ ${stanceTail}`
 }
 
 /** 答辩轮：汇报人逐条回应反对，产出纪要 JSON（ref/text 照抄，但方括号只是分隔符不属于值）+ 末行表态 */
-export function defensePrompt(chairNotesPrefix: string, round: number, topic: string, objectionData: string, investigators: string[], owners: string[]): string {
-  return `${chairNotesPrefix}${meetingPriority(investigators)}【系统·会议·第 ${round} 轮/答辩轮】议题：${topic}
+export function defensePrompt(chairNotesPrefix: string, round: number, topic: string, objectionData: string, investigators: string[], owners: string[], transport: 'mcp' | 'prompt' = 'prompt'): string {
+  return `${chairNotesPrefix}${meetingPriority(investigators, transport)}【系统·会议·第 ${round} 轮/答辩轮】议题：${topic}
 ${objectionData}
 你是汇报人，请逐条回应上面的反对：接受的，在纪要里标 resolved=true 并在 resolution 写明具体改法；不接受的，标 resolved=false 并给出反驳依据。
 回应其他与会者的不同意见，给出修订后的完整方案。resolved=true 仅是你的解决提议，之后由提出反对的人复核确认，不要宣布对方已经同意。
@@ -110,8 +115,8 @@ ${stanceTail}`
 }
 
 /** 综合轮：反对清零后由设计人把共识固化为最终纪要 JSON */
-export function synthPrompt(chairNotesPrefix: string, round: number, topic: string, resolutionData: string, investigators: string[], owners: string[]): string {
-  return `${chairNotesPrefix}${meetingPriority(investigators)}【系统·会议·第 ${round} 轮/综合轮】议题：${topic}
+export function synthPrompt(chairNotesPrefix: string, round: number, topic: string, resolutionData: string, investigators: string[], owners: string[], transport: 'mcp' | 'prompt' = 'prompt'): string {
+  return `${chairNotesPrefix}${meetingPriority(investigators, transport)}【系统·会议·第 ${round} 轮/综合轮】议题：${topic}
 ${resolutionData}
 你是设计人，请基于完整讨论和已经复核的答辩，把本轮共识固化为最终纪要 JSON（用 \`\`\`json 代码块包裹）：decisions 收录已成立的共识；actionItems 写标题、owner 和可验证的验收条件；没解决的问题放进 openQuestions。不要遗漏汇报的方案，也不要自行新增未经讨论的共识；如果发现新的实质问题，写入 objections 并表态 disagree，不能假定反对已经清零。纪要还要由其他与会者重新确认。只能输出一份权威纪要 JSON，不要先给旧稿再给新稿或输出多份候选；歧义输出不会被采纳。
 ${ENVELOPE_SCHEMA}
@@ -121,8 +126,8 @@ ${stanceTail}`
 }
 
 /** 强制综合：预算耗尽/无进展等强制收束时整理当前进度（未决项全部 resolved=false；不许调查、不需表态） */
-export function forcedSynthesisPrompt(chairNotesPrefix: string, message: string, minutesData: string, owners: string[]): string {
-  return `${chairNotesPrefix}${meetingPriority(null)}【系统·会议·强制综合】${message}
+export function forcedSynthesisPrompt(chairNotesPrefix: string, message: string, minutesData: string, owners: string[], transport: 'mcp' | 'prompt' = 'prompt'): string {
+  return `${chairNotesPrefix}${meetingPriority(null, transport)}【系统·会议·强制综合】${message}
 ${minutesData}
 会议在这里强制收束。请把目前的进度整理成纪要 JSON（用 \`\`\`json 代码块包裹）。下面是空骨架，只示范字段与形状，**不要照抄它的内容**：
 ${ENVELOPE_SCHEMA}

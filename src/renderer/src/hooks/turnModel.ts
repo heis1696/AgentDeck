@@ -1,5 +1,6 @@
 import { useMemo, useRef } from 'react'
 import { extractProtocolAction, type ProtocolActionData, type Task, type TaskEvent } from '../../../shared/types'
+import { codeRangeAt, collectCodeRanges } from '../utils/markdownCodeRanges'
 
 export type TurnItem =
   | { type: 'text'; text: string; closed: boolean }
@@ -94,12 +95,16 @@ function absorbFinalFragments(turn: Turn, finalText: string, compact: (value: st
  * 领队在回灌评估/总结回合里复述旧派单标记时（主进程按 to+指令 去重、只执行一次），
  * 展示层若把每次复述都卡片化，看起来就像派了多单。按同款 key 跨回合去重：
  * 首次出现保留卡片，之后重复的整段剥掉、只留周围正文，展示与执行语义对齐。
+ * 跳过代码跨度与围栏代码块，避免误删文档/代码讨论中的 `<delegate>` 片段；
+ * MCP 通道任务根本不走正文 XML 派单，调用方应直接禁用本过程。
  */
 function dedupeDelegateCards(turns: Turn[], seen = new Set<string>()) {
   for (const turn of turns) {
     for (const item of turn.items) {
       if ((item.type !== 'text' && item.type !== 'final') || !item.text.includes('<delegate')) continue
-      item.text = item.text.replace(DELEGATE_BLOCK_RE, (whole: string, attrs: string, prompt: string) => {
+      const codeRanges = collectCodeRanges(item.text)
+      item.text = item.text.replace(DELEGATE_BLOCK_RE, (whole: string, attrs: string, prompt: string, offset: number) => {
+        if (codeRangeAt(offset, codeRanges)) return whole
         const key = `${attrs.match(DELEGATE_TO_ATTR_RE)?.[1] ?? ''}\n${prompt.trim()}`
         if (seen.has(key)) return ''
         seen.add(key)
@@ -109,10 +114,16 @@ function dedupeDelegateCards(turns: Turn[], seen = new Set<string>()) {
   }
 }
 
+export interface TurnModelOptions {
+  /** 是否对正文 XML `<delegate>` 做跨回合去重（MCP 任务应传 false；缺省时若时间线含结构化 action 则自动关闭） */
+  dedupeXmlDelegates?: boolean
+}
+
 function buildTurnsIndexed(
   events: readonly TaskEvent[],
   prompt = '',
-  seenDelegates?: Set<string>
+  seenDelegates?: Set<string>,
+  dedupeXmlDelegates?: boolean
 ): { turns: Turn[]; starts: number[] } {
   const list: Turn[] = []
   const starts: number[] = []
@@ -226,7 +237,9 @@ function buildTurnsIndexed(
       pushWork(turn, event)
     }
   }
-  dedupeDelegateCards(list, seenDelegates)
+  const hasStructuredAction = list.some((t) => t.items.some((item) => item.type === 'action'))
+  const shouldDedupeXml = dedupeXmlDelegates !== undefined ? dedupeXmlDelegates : !hasStructuredAction
+  if (shouldDedupeXml) dedupeDelegateCards(list, seenDelegates)
   if (list.length && list[0].userText == null) list[0].userText = prompt || null
   if (!list.length && prompt) {
     list.push({ userText: prompt, firstSeq: 0, items: [], sysNotes: [], usage: null, done: false, streamed: '' })
@@ -235,8 +248,8 @@ function buildTurnsIndexed(
   return { turns: list, starts }
 }
 
-export function buildTurns(events: TaskEvent[], prompt = ''): Turn[] {
-  return buildTurnsIndexed(events, prompt).turns
+export function buildTurns(events: TaskEvent[], prompt = '', opts?: TurnModelOptions): Turn[] {
+  return buildTurnsIndexed(events, prompt, undefined, opts?.dedupeXmlDelegates).turns
 }
 
 function collectSeenDelegates(turns: readonly Turn[]): Set<string> {
@@ -244,9 +257,11 @@ function collectSeenDelegates(turns: readonly Turn[]): Set<string> {
   for (const turn of turns) {
     for (const item of turn.items) {
       if ((item.type !== 'text' && item.type !== 'final') || !item.text.includes('<delegate')) continue
+      const codeRanges = collectCodeRanges(item.text)
       DELEGATE_BLOCK_RE.lastIndex = 0
       let match: RegExpExecArray | null
       while ((match = DELEGATE_BLOCK_RE.exec(item.text)) !== null) {
+        if (codeRangeAt(match.index, codeRanges)) continue
         const key = `${match[1].match(DELEGATE_TO_ATTR_RE)?.[1] ?? ''}\n${match[2].trim()}`
         seen.add(key)
       }
@@ -255,13 +270,15 @@ function collectSeenDelegates(turns: readonly Turn[]): Set<string> {
   return seen
 }
 
-export function useTurnModel(events: TaskEvent[], prompt: string) {
+export function useTurnModel(events: TaskEvent[], prompt: string, opts?: TurnModelOptions) {
+  const dedupeXmlDelegates = opts?.dedupeXmlDelegates
   const cacheRef = useRef<{
     events: TaskEvent[]
     firstEvent: TaskEvent | undefined
     lastEvent: TaskEvent | undefined
     eventLength: number
     prompt: string
+    dedupeXmlDelegates: boolean | undefined
     turns: Turn[]
     starts: number[]
   } | null>(null)
@@ -271,6 +288,7 @@ export function useTurnModel(events: TaskEvent[], prompt: string) {
     if (
       prev
       && prev.prompt === prompt
+      && prev.dedupeXmlDelegates === dedupeXmlDelegates
       && prev.eventLength > 0
       && events.length >= prev.eventLength
       && events[0] === prev.firstEvent
@@ -285,11 +303,14 @@ export function useTurnModel(events: TaskEvent[], prompt: string) {
       const prefixEnd = Math.max(0, prev.turns.length - 2)
       const tailEventStart = prev.starts[prefixEnd] ?? 0
       const prefix = prefixEnd > 0 ? prev.turns.slice(0, prefixEnd) : []
-      const seenDelegates = prefix.length > 0 ? collectSeenDelegates(prefix) : undefined
+      const prefixHasAction = prefix.some((turn) => turn.items.some((item) => item.type === 'action'))
+      const effectiveDedupe = dedupeXmlDelegates !== undefined ? dedupeXmlDelegates : (prefixHasAction ? false : undefined)
+      const seenDelegates = prefix.length > 0 && effectiveDedupe !== false ? collectSeenDelegates(prefix) : undefined
       const { turns: tailTurns, starts: tailStarts } = buildTurnsIndexed(
         events.slice(tailEventStart),
         prefixEnd === 0 ? prompt : '',
-        seenDelegates
+        seenDelegates,
+        effectiveDedupe
       )
       const mergedTurns = prefix.length > 0 ? [...prefix, ...tailTurns] : tailTurns
       const mergedStarts = prefixEnd > 0
@@ -301,24 +322,26 @@ export function useTurnModel(events: TaskEvent[], prompt: string) {
         lastEvent: events[events.length - 1],
         eventLength: events.length,
         prompt,
+        dedupeXmlDelegates,
         turns: mergedTurns,
         starts: mergedStarts
       }
       return mergedTurns
     }
 
-    const built = buildTurnsIndexed(events, prompt)
+    const built = buildTurnsIndexed(events, prompt, undefined, dedupeXmlDelegates)
     cacheRef.current = {
       events,
       firstEvent: events[0],
       lastEvent: events[events.length - 1],
       eventLength: events.length,
       prompt,
+      dedupeXmlDelegates,
       turns: built.turns,
       starts: built.starts
     }
     return built.turns
-  }, [events, prompt])
+  }, [events, prompt, dedupeXmlDelegates])
 }
 
 export function navSummary(turn: Turn, index: number): string {

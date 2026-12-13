@@ -50,6 +50,8 @@ export interface MeetingControllerOptions {
   deleteTaskData?: (meeting: Meeting, tasks: Task[]) => Promise<{ ok: boolean; error?: string }>
   deleteIssue?: (issueId: string) => void
   deleteMeetingComments?: (meetingId: string) => void
+  /** 解析发言人后端对应的协议通道（mcp 时教 agentdeck_investigate，不再教旧版 <investigate> XML） */
+  resolveTransport?: (backendId: string) => 'mcp' | 'prompt'
   stopTimeoutMs?: number
   now?: () => number
 }
@@ -227,6 +229,7 @@ export class MeetingController {
   private readonly deleteTaskData?: MeetingControllerOptions['deleteTaskData']
   private readonly deleteIssue?: MeetingControllerOptions['deleteIssue']
   private readonly deleteMeetingComments?: MeetingControllerOptions['deleteMeetingComments']
+  private readonly resolveTransport?: (backendId: string) => 'mcp' | 'prompt'
   private readonly stopTimeoutMs: number
   private readonly now: () => number
   private readonly running = new Set<string>()
@@ -252,6 +255,7 @@ export class MeetingController {
     this.deleteTaskData = options.deleteTaskData
     this.deleteIssue = options.deleteIssue
     this.deleteMeetingComments = options.deleteMeetingComments
+    this.resolveTransport = options.resolveTransport
     this.stopTimeoutMs = options.stopTimeoutMs ?? 5_000
     this.now = options.now ?? Date.now
   }
@@ -718,19 +722,19 @@ export class MeetingController {
       this.save(meeting.id, { objections })
     }
     const review = async (participant: MeetingParticipant, stage: 'defense' | 'minutes', targetAgentId: string) => {
-      const text = await speak(participant, 'challenge', reviewPrompt('', meeting.round, meeting.topic, '', this.investigatorNames(participant.agentId), stage), stage === 'minutes' ? 'confirmation' : 'review')
+      const text = await speak(participant, 'challenge', reviewPrompt('', meeting.round, meeting.topic, '', this.investigatorNames(participant.agentId), stage, this.transportFor(participant.agentId)), stage === 'minutes' ? 'confirmation' : 'review')
       recordReview(participant, text, targetAgentId, true)
       return text
     }
-    const reportText = await speak(reporter, 'report', reportPrompt('', meeting.round, meeting.topic, this.investigatorNames(reporter.agentId)))
+    const reportText = await speak(reporter, 'report', reportPrompt('', meeting.round, meeting.topic, this.investigatorNames(reporter.agentId), '', this.transportFor(reporter.agentId)))
     recordReview(reporter, reportText, reporter.agentId, false)
     for (const critic of reviewers) {
-      const text = await speak(critic, 'challenge', challengePrompt('', meeting.round, meeting.topic, '', this.investigatorNames(critic.agentId)), 'review')
+      const text = await speak(critic, 'challenge', challengePrompt('', meeting.round, meeting.topic, '', this.investigatorNames(critic.agentId), this.transportFor(critic.agentId)), 'review')
       recordReview(critic, text, reporter.agentId, true)
     }
     const ready = () => objections.every((objection) => objection.resolved) && reviewers.every((participant) => stances.get(participant.agentId)?.verdict === 'agree')
     for (let inner = 0; inner < meeting.maxInnerTurns && !ready(); inner++) {
-      const defenseText = await speak(reporter, 'defense', defensePrompt('', meeting.round, meeting.topic, '', this.investigatorNames(reporter.agentId), owners))
+      const defenseText = await speak(reporter, 'defense', defensePrompt('', meeting.round, meeting.topic, '', this.investigatorNames(reporter.agentId), owners, this.transportFor(reporter.agentId)))
       recordReview(reporter, defenseText, reporter.agentId, false)
       envelope = parseEnvelope(defenseText)
       if (envelope) objections = this.mergeEnvelopeObjections(objections, envelope, reporter.agentId, turns.at(-1)?.id)
@@ -739,7 +743,7 @@ export class MeetingController {
     }
     if (ready()) {
       stances.clear()
-      const synthText = await speak(designer, 'synthesis', synthPrompt('', meeting.round, meeting.topic, '', this.investigatorNames(designer.agentId), owners))
+      const synthText = await speak(designer, 'synthesis', synthPrompt('', meeting.round, meeting.topic, '', this.investigatorNames(designer.agentId), owners, this.transportFor(designer.agentId)))
       recordReview(designer, synthText, designer.agentId, false)
       envelope = parseEnvelope(synthText)
       if (envelope) {
@@ -888,6 +892,12 @@ export class MeetingController {
     return (me?.subordinates ?? []).map((id) => agents.find((agent) => agent.id === id)?.name).filter((name): name is string => !!name)
   }
 
+  private transportFor(agentId: string): 'mcp' | 'prompt' {
+    if (!this.resolveTransport) return 'prompt'
+    const speaker = this.getAgents().find((agent) => agent.id === agentId)
+    return speaker?.backend ? this.resolveTransport(speaker.backend) : 'prompt'
+  }
+
   /** 行动项 owner 候选：与会队长名（resolveOwner 按 id/名字解析，名字是模型最可能照抄的形式） */
   private ownerNames(meeting: Meeting): string[] {
     const agents = this.getAgents()
@@ -952,7 +962,7 @@ export class MeetingController {
     if (designer) {
       try {
         // 强制综合：提示词已写明「不要发起调查」，运行时同一口径关闭调查放行
-        const text = await this.speak(meeting, designer, 'synthesis', forcedSynthesisPrompt(this.chairNotes(meeting), message, meetingData(JSON.stringify(last ?? {})), this.ownerNames(meeting)), turns, { investigate: false })
+        const text = await this.speak(meeting, designer, 'synthesis', forcedSynthesisPrompt(this.chairNotes(meeting), message, meetingData(JSON.stringify(last ?? {})), this.ownerNames(meeting), this.transportFor(designer.agentId)), turns, { investigate: false })
         synthesis = parseEnvelope(text)
       } catch (error) {
         const current = this.store.get(meeting.id)

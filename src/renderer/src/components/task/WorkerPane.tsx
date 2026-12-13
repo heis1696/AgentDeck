@@ -49,7 +49,7 @@ function WorkerDetail({ task, onOpen, readOnly, dockRootId, execution }: { task:
   const { events: taskEvents, permission, permissionBusy, permissionError, permissionNotice, refreshPermissions, answerPermission } = useTaskEvents(task.id)
   const executionView = useMemo(() => (readOnly ? resolveWorkerExecution(taskEvents, execution) : null), [readOnly, taskEvents, execution])
   const events = readOnly ? executionView!.events : taskEvents
-  const turns = useTurnModel(events, readOnly ? '' : task.prompt)
+  const turns = useTurnModel(events, readOnly ? '' : task.prompt, { dedupeXmlDelegates: task.delegationTransport !== 'mcp' })
   const logRef = useRef<HTMLDivElement>(null)
   const followRef = useRef(true)
   const navFrameRef = useRef(0)
