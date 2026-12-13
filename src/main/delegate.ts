@@ -1478,6 +1478,7 @@ export async function runDelegationLoop(
       const id = deliverIds[idx]
       const c = store.get(id)
       if (!c || (c.status !== 'done' && c.status !== 'failed' && c.status !== 'cancelled')) continue
+      const call = pendingChildren.get(id)
       const seq = seqBase + idx + 1
       const fullBody = c.status === 'done'
         ? (c.result ?? '').trim() || '（无最终输出）'

@@ -162,6 +162,8 @@ export interface McpContextSnapshot {
   spawnsSuspended: boolean
   canConsult: boolean
   canInvestigate: boolean
+  /** 领队追问面：当前 Run 下归属本领队的子单及各自能否被 agentdeck_followup_worker 追问 */
+  followableChildren?: Array<{ childTaskId: string; worker: string; backend: string; title: string; status: string; sharedWorkspace: boolean; canFollowUp: boolean; reason?: string }>
   /** 会话级静态工具开关：供 tools/list 保持前缀稳定，避免按回合增删工具破坏 Prompt Cache */
   hasInvestigateTool?: boolean
   canAskUser?: boolean
