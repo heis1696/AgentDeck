@@ -114,7 +114,7 @@ export interface TurnEventsPorts {
  * 改写它——给旧回调"重新授权"的唯一途径因此消失。
  */
 export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest) => BackendSessionEvents {
-  return ({ taskId, router, claim, token, stamp, onTurnEnd }: TurnEventsRequest): BackendSessionEvents => {
+  return ({ taskId, router, claim, token, stamp, onTurnEnd, onRevokeRegister }: TurnEventsRequest): BackendSessionEvents => {
     const life = deps.lifecycle(taskId)
     const active = (kind?: string, terminal = false) => {
       if (deps.claimOf(taskId) !== claim) return false
@@ -230,6 +230,9 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
       }
     })
     deps.register(batcher, taskId)
+    // 回合作废即作废本批：路由器 revoke（新回合顶替/放弃/退役）触发。
+    // 向后兼容：smoke-usage-subscriptions 直连消费本工厂时不传该钩子。
+    onRevokeRegister?.(() => { deps.revoke(batcher) })
     return {
       onEvent: (incoming: RunnerEvent) => {
         // Legacy zcode, dsh ACP, and OpenCode CLI fallback text events are

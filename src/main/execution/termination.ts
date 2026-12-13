@@ -99,6 +99,9 @@ export class TerminationCoordinator {
     for (const [key, entry] of this.retiredSessions) {
       if (entry.taskId === taskId) this.retiredSessions.delete(key)
     }
+    // 任务已移除：在途终止目标（I7.3 的身份锚）随之摘除，否则 targetCount 永久非零、
+    // isIdle() 永假（热更门堵死）。真正的在途终止仍持有自己的 target 引用继续收尾。
+    this.targets.delete(taskId)
   }
 
   /** 终止前的执行态退役：单点 sweep（内核执行态半部；工作流半部经 sweep→
@@ -193,10 +196,15 @@ export class TerminationCoordinator {
           }
         }
       })
-      if (replaced) return replaced
+      if (replaced) {
+        // 终止未生效（已被替换执行接手）：本次捕获的 target 到此为止，摘账防 targetCount 永久非零
+        if (this.targets.get(taskId) === target) this.targets.delete(taskId)
+        return replaced
+      }
     } else if (current.status === 'queued' || (current.status === 'failed' && this.ports.hasRetryTimer(taskId))) {
       const observed: TaskExpectation = { status: current.status, runId: task.runId, executionOwner: task.executionOwner }
       if (!this.ports.updateIf(taskId, observed, { status: 'cancelled', endedAt: Date.now() })) {
+        if (this.targets.get(taskId) === target) this.targets.delete(taskId)
         return { ok: false, error: '任务状态已变化，终止未生效' }
       }
     }
@@ -240,6 +248,8 @@ export class TerminationCoordinator {
     await strictCleanup(() => this.ports.drainLateSessions(`${taskId}:${task.runId}`), '晚到会话回收', problems, this.ports.terminationTimeoutMs() ?? 5_000)
     if (problems.length) return { ok: false, error: problems.join('；') }
     if (!this.ports.updateIf(taskId, { runId: task.runId, executionOwner: task.executionOwner }, { terminatedRunId: task.runId })) {
+      // 任务已被替换执行：旧 target 不再是被替换执行的身份锚，摘账（替换执行自行重捕）
+      if (this.targets.get(taskId) === target) this.targets.delete(taskId)
       return { ok: false, error: '退出确认时任务已被替换，未清除诊断记录' }
     }
     if (target.session && target.sessionClosed) this.ports.dropSessionRelease(target.session)

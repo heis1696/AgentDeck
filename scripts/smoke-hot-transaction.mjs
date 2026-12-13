@@ -368,13 +368,15 @@ async function scenarioCompletedSessionCanUpdate() {
   const session = {
     sessionId: 'hot-update-completed-session',
     turnScoped: true,
-    async send(content, turn) { sends++; backendTurn = turn },
+    // 真实一次性 CLI（agy/claude/codex/opencode）在 session.send() 里同样会回调
+    // events.onLaunch：followUp 走 liveSession 后若不按回合清账，isIdle() 会永久 false。
+    async send(content, turn) { sends++; backendTurn = turn; backendEvents.onLaunch?.({ stop: async () => {} }) },
     async stop() {},
     async close() {}
   }
   const backend = {
     id: 'fake', label: 'fake',
-    async start({ events, turn }) { backendEvents = events; backendTurn = turn; return session }
+    async start({ events, turn }) { backendEvents = events; backendTurn = turn; events.onLaunch?.({ stop: async () => {} }); return session }
   }
   const runner = new TaskRunner(store, new Map([[backend.id, backend]]),
     () => ({ concurrency: 1, mode: 'yolo', notify: false }))
@@ -405,6 +407,7 @@ async function scenarioCompletedSessionCanUpdate() {
     backendEvents.onTurnEnd({ ok: true, response: 'completed follow-up' }, backendTurn)
     equal((await followUp).ok, true, 'cached session follow-up still succeeds')
     equal(runner.sessionCount(), 1, 'follow-up completion retains the reusable session')
+    equal(runner.launchHandles.size, 0, 'a finished follow-up releases its launch handle')
     equal(runner.isIdle(), true, 'a finished follow-up restores update eligibility')
 
     equal((await context.updater.applyAll()).ok, true, 'updating after completed work succeeds without restarting first')
