@@ -856,6 +856,8 @@ export interface UpdateStateSnapshot {
   activeRendererVersion?: string  // L2 指针生效中的版本（诊断用）
   /** 各通道可更新到的 feed 版本（check 后填充；无则不出现）*/
   available?: { renderer?: string; payload?: string; shell?: string }
+  /** 忙态暂存/拒绝应用时的阻塞原因（运行中任务或在途管线诊断，空闲时清空） */
+  busyReasons?: string[]
   /** 刚通过热更重启/重载生效的目标版本 */
   justAppliedVersion?: string
   /** 重启/重载后的线上复核结论（checking=复核中 / complete=全部完成 / has-more=仍有可更新 / unverified=未能联网复核） */

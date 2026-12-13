@@ -18,6 +18,8 @@ export interface UpdaterDeps {
   getWindow: () => BrowserWindow | null
   /** L1 apply 空闲门控（§7.4：runner.isIdle + automationTick 临界区重查由装配处叠加） */
   isMainIdle: () => boolean
+  /** 空闲门控未通过时的阻塞原因诊断清单（用于 UI 展示与日志排障） */
+  getBusyReasons?: () => string[]
   /** 指针翻转后的干净重启（§7.2 步 5：relaunch + 走既有 before-quit 停机链） */
   relaunchForUpdate: (version: string) => void
   settings: () => AppSettings
@@ -113,6 +115,20 @@ export class HotUpdater {
   private stagedShellDisplayVersion(): string | undefined {
     if (!this.stagedShell) return undefined
     return this.stagedShell.pendingRenderer?.version ?? this.stagedShell.pendingPayload?.version ?? this.stagedShell.version
+  }
+
+  /** 空闲门控未通过时的阻塞原因：缺失/抛错/非字符串一律归一为空清单，不拖垮状态机 */
+  private readBusyReasons(): string[] {
+    try {
+      const raw = this.deps.getBusyReasons?.()
+      if (!Array.isArray(raw)) return []
+      return raw
+        .filter((reason): reason is string => typeof reason === 'string')
+        .map((reason) => reason.trim())
+        .filter((reason) => reason.length > 0)
+    } catch {
+      return []
+    }
   }
 
   private hasAnyAvailable(hot = this.currentHotState()): boolean {
@@ -241,6 +257,7 @@ export class HotUpdater {
         }
         if (this.stagedShell) {
           if (this.deps.isMainIdle()) return this.commitStagedShell()
+          console.info('[HotUpdater] deferring shell update; busy:', this.readBusyReasons())
           this.emit({ phase: 'staged', channel: 'shell', stagedVersion: this.stagedShellDisplayVersion(), error: undefined })
           return { ok: true }
         }
@@ -267,19 +284,26 @@ export class HotUpdater {
             firstError ??= error instanceof Error ? error.message : String(error)
           }
         }
-      } else if (this.staged && this.deps.isMainIdle()) {
-        // 先前忙态已暂存过 L1、随后在空闲时再点「开始更新」（即使离线也能直接提交）
-        const stagedVer = this.staged.version
-        const userData = this.deps.getUserDataDir()
-        const manifestPath = path.join(channelRoot(userData, 'payload'), stagedVer, 'manifest.json')
-        const hot = this.currentHotState()
-        const verdict = verifyManifest(manifestPath, 'payload', this.currentGates(hot))
-        if (verdict.ok && verdict.manifest.version === stagedVer && this.assertUpgrade('payload', stagedVer, hot) === 1) {
-          this.flipPointer('payload', stagedVer, verdict.manifest, { relaunch: false })
-          applied++
-          l1Version = this.currentHotState().payload?.version
+      } else if (this.staged) {
+        if (this.deps.isMainIdle()) {
+          // 先前忙态已暂存过 L1、随后在空闲时再点「开始更新」（即使离线也能直接提交）
+          const stagedVer = this.staged.version
+          const userData = this.deps.getUserDataDir()
+          const manifestPath = path.join(channelRoot(userData, 'payload'), stagedVer, 'manifest.json')
+          const hot = this.currentHotState()
+          const verdict = verifyManifest(manifestPath, 'payload', this.currentGates(hot))
+          if (verdict.ok && verdict.manifest.version === stagedVer && this.assertUpgrade('payload', stagedVer, hot) === 1) {
+            this.flipPointer('payload', stagedVer, verdict.manifest, { relaunch: false })
+            applied++
+            l1Version = this.currentHotState().payload?.version
+          } else {
+            this.staged = null
+          }
         } else {
-          this.staged = null
+          // 仍有未提交的 staged L1：保持暂存并明确诊断，绝不能落入下方 L2 检查
+          stagedPayload = true
+          console.info('[HotUpdater] deferring staged payload; busy:', this.readBusyReasons())
+          this.emit({ phase: 'staged', channel: 'payload', stagedVersion: this.staged.version, error: undefined })
         }
       }
 
@@ -613,6 +637,7 @@ export class HotUpdater {
       // L1 空闲门控（§7.2 步 3；staging 已装好，指针翻转推迟到空闲或退出时）
       if (channel === 'payload' && !this.deps.isMainIdle()) {
         this.staged = { version: payload.version }
+        console.info('[HotUpdater] deferring payload update; busy:', this.readBusyReasons())
         this.emit({ phase: 'staged', channel, stagedVersion: payload.version })
         return 'staged'
       }
@@ -742,7 +767,16 @@ export class HotUpdater {
     const appDir = this.deps.getAppDir()
     if (!appDir) return { ok: false, error: '当前运行模式不支持壳更新（dev / 非目录式分发）' }
     if (!this.stagedShell) return { ok: false, error: '没有已就绪的壳更新' }
-    if (!this.deps.isMainIdle()) return { ok: false, error: '有任务在执行，请在空闲后再确认壳更新' }
+    if (!this.deps.isMainIdle()) {
+      const reasons = this.readBusyReasons()
+      this.emit({ phase: 'staged', channel: 'shell', stagedVersion: this.stagedShellDisplayVersion(), error: undefined })
+      return {
+        ok: false,
+        error: reasons.length
+          ? `有任务在执行，请在空闲后再确认壳更新（${reasons.join('；')}）`
+          : '有任务在执行，请在空闲后再确认壳更新'
+      }
+    }
     const { version, stagedDir, pendingPayload, pendingRenderer } = this.stagedShell
     const finalVersion = pendingRenderer?.version ?? pendingPayload?.version ?? version
     this.emit({ phase: 'applying', channel: 'shell', error: undefined })
@@ -845,12 +879,20 @@ export class HotUpdater {
       const v = this.availableFor(channel, hot)
       if (v) available[channel] = v
     }
+    // 阻塞原因只在「已暂存待应用且主进程仍忙」时实时透传；空闲/其他阶段一律清空，
+    // 保证任务一结束 getState() 立刻不再展示过期阻塞提示。
+    let busyReasons: string[] | undefined
+    if (this.snapshot.phase === 'staged' && (this.staged !== null || this.stagedShell !== null) && !this.deps.isMainIdle()) {
+      const reasons = this.readBusyReasons()
+      if (reasons.length) busyReasons = reasons
+    }
     return {
       ...this.snapshot,
       currentVersion: hot.payload?.version ?? shellVersion,
       shellVersion,
       activeRendererVersion,
       available,
+      busyReasons,
       justAppliedVersion: this.justAppliedVersion,
       postUpdateStatus: this.postUpdateStatus
     }
