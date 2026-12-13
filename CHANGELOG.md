@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+## [0.34.0] - 2026-12-13
+
+> GitHub 镜像基座切换：本节汇总热更通道 v0.26.1 → v0.33.0 已发布的全部增量（安装包用户此前停留在 v0.27.1）。
+
 ### 新增
 
 - **待发送队列（聊天追问，反馈落地）**：任务执行中即可输入追问——入队待发送（`enqueuePendingFollowUp`，上限与长度封顶），可选立即发送或子单完成后自动发送（`sendFollowUpNow`）；`PendingFollowUpTray` 队列托盘可视化增删改；立即发送路径在同一条件写中顺带落盘 sessionId 保证追问续聊。`smoke:pending-followup`（80 断言）。
