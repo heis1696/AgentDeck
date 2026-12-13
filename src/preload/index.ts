@@ -1,6 +1,6 @@
 // preload：向渲染层暴露类型安全的 IPC 桥
 import { contextBridge, ipcRenderer } from 'electron'
-import type { Task, TaskEvent, AppSettings, Issue, Run, Comment, Automation, RuntimeSnapshot, AnalyticsSummary, IssuePriority, IssueStatus, RunTrigger, ThinkingLevel, ThinkingSource } from '../shared/types'
+import type { Task, TaskEvent, AppSettings, Issue, Run, Comment, ContextCompactResult, Automation, RuntimeSnapshot, AnalyticsSummary, IssuePriority, IssueStatus, RunTrigger, ThinkingLevel, ThinkingSource } from '../shared/types'
 import type { SkillDetail, SkillMeta, SkillTarget, SyncState } from '../shared/skills'
 import type { AgentDraft, DraftResult, ExportResult, ImproveResult, ImportResult, EvaluateResult } from '../shared/forge'
 import type { TriageAssessInput, TriageAssessResult } from '../shared/triage'
@@ -59,6 +59,7 @@ const api: AgentDeckApi = {
       invoke('tasks:create', input) as Promise<Task>,
     cancel: (id: string, reason?: string) => invoke('tasks:cancel', id, reason) as Promise<{ ok: boolean; error?: string; warning?: string }>,
     completeBackgroundWait: (id: string) => invoke('tasks:complete-bg-wait', id) as Promise<{ ok: boolean; error?: string }>,
+    compactSession: (id: string, instructions?: string) => invoke('tasks:compact', id, instructions) as Promise<ContextCompactResult>,
     followUp: (id: string, content: string, opts?: { relay?: boolean; collectFinal?: boolean; wait?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean }) =>
       invoke('tasks:followup', id, content, opts) as Promise<{ ok: boolean; error?: string }>,
     enqueueFollowUp: (id: string, input: PendingFollowUpAddInput) =>

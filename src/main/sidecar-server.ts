@@ -230,6 +230,12 @@ export function startSidecarServer(options: SidecarServerOptions): SidecarServer
       } else if (method === 'tasks.completeBackgroundWait') {
         if (typeof params.id !== 'string') throw new Error('task id is required')
         result = await runtime.runner.completeBackgroundWait(params.id)
+      } else if (method === 'tasks.compact') {
+        if (typeof params.id !== 'string') throw new Error('task id is required')
+        const instructions = typeof params.instructions === 'string' && params.instructions.trim()
+          ? params.instructions.trim().slice(0, 2000)
+          : undefined
+        result = await runtime.runner.compactSession(params.id, instructions)
       } else if (method === 'tasks.retry') {
         if (typeof params.id !== 'string') throw new Error('task id is required')
         const task = runtime.store.get(params.id)
@@ -238,7 +244,7 @@ export function startSidecarServer(options: SidecarServerOptions): SidecarServer
         // Validate first, clean up second: the conditional requeue is the only
         // proof the observed run still owns the record. Cleanup of a rejected
         // retry must not touch a replacement run's session.
-        const requeued = runtime.store.updateIf(task.id, captured, { status: 'queued', startedAt: undefined, endedAt: undefined, error: undefined, failure: undefined, result: undefined, sessionId: undefined, attempt: undefined, runId: undefined, executionOwner: undefined })
+        const requeued = runtime.store.updateIf(task.id, captured, { status: 'queued', startedAt: undefined, endedAt: undefined, error: undefined, failure: undefined, result: undefined, sessionId: undefined, attempt: undefined, runId: undefined, executionOwner: undefined, contextUsage: undefined })
         // Same actionable guidance as the desktop IPC tasks:retry — a bare
         // "aborted" tells a CLI agent nothing it can act on.
         if (!requeued) throw new Error('任务状态已变化，请重试')

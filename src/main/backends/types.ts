@@ -1,6 +1,6 @@
 // AgentBackend：执行后端适配器接口。
 // 新增后端（claude / codex …）时实现此接口并在 registry 注册即可。
-import type { TaskBackgroundWait, TaskEvent, ThinkingLevel } from '../../shared/types'
+import type { ContextUsagePatch, TaskBackgroundWait, TaskEvent, ThinkingLevel } from '../../shared/types'
 import type { PermissionRequest } from '../../shared/contracts'
 export type { PermissionRequest } from '../../shared/contracts'
 
@@ -41,6 +41,8 @@ export interface BackendSessionEvents {
   onSessionId?: (sessionId: string, turn?: BackendTurnStamp) => void
   /** 后台任务等待态变更（非空 = 正等待 CLI 后台任务回调；null = 已退出等待态，如回调已开始或已收尾） */
   onBackgroundWait?: (wait: TaskBackgroundWait | null, turn?: BackendTurnStamp) => void
+  /** 会话上下文窗口实时占用快照更新（最新单步输入+缓存+输出、模型窗口上限、压缩事件等） */
+  onContextUsage?: (usage: ContextUsagePatch, turn?: BackendTurnStamp) => void
 }
 
 /**
@@ -56,7 +58,8 @@ export function bindTurn(events: BackendSessionEvents, turn?: BackendTurnStamp):
     onPermission: events.onPermission ? (req) => events.onPermission?.(req, turn) ?? Promise.resolve({ decision: 'deny' as const }) : undefined,
     onLaunch: events.onLaunch,
     onSessionId: events.onSessionId ? (sessionId) => events.onSessionId?.(sessionId, turn) : undefined,
-    onBackgroundWait: events.onBackgroundWait ? (wait) => events.onBackgroundWait?.(wait, turn) : undefined
+    onBackgroundWait: events.onBackgroundWait ? (wait) => events.onBackgroundWait?.(wait, turn) : undefined,
+    onContextUsage: events.onContextUsage ? (usage) => events.onContextUsage?.(usage, turn) : undefined
   }
 }
 
@@ -123,6 +126,20 @@ export interface AgentBackend {
   resumeRequiresSameCwd?: boolean
   /** 声明本后端支持无损原会话的原生分叉（start 接收 forkFromSessionId，产出全新 sessionId）。 */
   supportsFork?: boolean
+  /** 声明本后端支持会话内原生上下文压缩（BackendSession.compact 与/或 AgentBackend.compactSession）。 */
+  supportsCompact?: boolean
+  /**
+   * 对既有可恢复会话执行一次离线/跨连接原生上下文压缩（重启或断开本地连接后仍可用）。
+   * 实时存活会话优先调用 `BackendSession.compact`；无活会话时由 runner 调用此入口。
+   */
+  compactSession?: (opts: {
+    sessionId: string
+    workdir: string
+    model?: string
+    connection?: { name: string; baseURL: string; apiKey: string; protocol?: 'anthropic' | 'openai' }
+    instructions?: string
+    onContextUsage?: (usage: ContextUsagePatch) => void
+  }) => Promise<{ ok: boolean; error?: string; contextUsage?: ContextUsagePatch }>
   /** 探测本机是否可用（找二进制/配置） */
   probe: () => Promise<{ ok: boolean; detail: string }>
   /**
@@ -173,6 +190,8 @@ export interface BackendSession {
   stop: () => Promise<void>
   /** 处于后台任务等待态时，跳过等待（并尝试清理残留后台任务）按已有回复正常完成当前逻辑回合 */
   completeBackgroundWait?: () => Promise<{ ok: boolean; error?: string }>
+  /** 空闲态会话触发原生上下文压缩（如 ZCode session/compact、OpenCode summarize） */
+  compact?: (instructions?: string) => Promise<{ ok: boolean; error?: string; contextUsage?: ContextUsagePatch }>
   /** Disconnect local transport while preserving a resumable provider session. */
   detach?: () => Promise<void>
   /** 关闭会话并释放进程 */

@@ -288,6 +288,7 @@ export class ExecutionKernel {
       },
       onSessionId: (sessionId, stamp) => { pick(stamp)?.events.onSessionId?.(sessionId) },
       onBackgroundWait: (wait, stamp) => { pick(stamp)?.events.onBackgroundWait?.(wait) },
+      onContextUsage: (usage, stamp) => { pick(stamp)?.events.onContextUsage?.(usage) },
       onLaunch: (handle) => {
         const record = router.current()
         // 辅助回合（已终态会话上的总结轮）不继承运行归属：既不误杀总结轮进程，

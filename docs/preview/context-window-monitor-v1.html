@@ -1,0 +1,578 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AgentDeck · 会话上下文窗口监测视觉原型 v1</title>
+<style>
+  /* 与 src/renderer/src/tokens.css 完全一致的明暗两套令牌（生产 CSS 须 100% 引用 var(--*)，零硬编码） */
+  :root {
+    color-scheme: dark;
+    --app-shell: #070709;
+    --bg: #0b0b0e;
+    --bg-raised: #111115;
+    --bg-hover: #1b1b22;
+    --bg-inset: #09090c;
+    --bg-overlay: #16161b;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.155);
+    --border-subtle: rgba(255, 255, 255, 0.048);
+    --text: #f3f4f7;
+    --text-dim: #9ca3b3;
+    --text-faint: #6b7282;
+    --accent: #748ffc;
+    --accent-soft: rgba(116, 143, 252, 0.15);
+    --status-running: #2dd4bf;
+    --status-running-bg: rgba(45, 212, 191, 0.14);
+    --status-running-fg: #5eead4;
+    --status-done: #34d399;
+    --status-done-bg: rgba(52, 211, 153, 0.13);
+    --status-done-fg: #6ee7b7;
+    --status-queued: #f59e0b;
+    --status-queued-bg: rgba(245, 158, 11, 0.14);
+    --status-queued-fg: #fcd34d;
+    --status-failed: #f87171;
+    --status-failed-bg: rgba(248, 113, 113, 0.15);
+    --status-failed-fg: #fca5a5;
+    --violet: #a78bfa;
+    --violet-soft: rgba(167, 139, 250, 0.15);
+    --card-bg: linear-gradient(180deg, rgba(22, 22, 27, 0.98) 0%, rgba(17, 17, 21, 0.98) 100%);
+    --shadow-pop: 0 28px 68px rgba(0, 0, 0, 0.62), 0 6px 18px rgba(0, 0, 0, 0.38);
+    --btn-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 1px 3px rgba(2, 5, 16, 0.28);
+    --cta-bg: linear-gradient(180deg, #5c72f5 0%, #4a5ee6 100%);
+    --cta-ink: #ffffff;
+    --radius-xs: 4px;
+    --radius-sm: 6px;
+    --radius-md: 8px;
+    --radius-lg: 12px;
+    --radius-pill: 999px;
+    --font-sans: "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+    --text-micro: 11px;
+    --text-caption: 12px;
+    --text-label: 12.5px;
+    --text-body: 13.5px;
+    --text-title-sm: 15px;
+  }
+
+  html.light {
+    color-scheme: light;
+    --app-shell: #f1f3f7;
+    --bg: #f8f9fc;
+    --bg-raised: #ffffff;
+    --bg-hover: #eef1f7;
+    --bg-inset: #f2f4f9;
+    --bg-overlay: #ffffff;
+    --border: rgba(15, 23, 42, 0.09);
+    --border-strong: rgba(15, 23, 42, 0.16);
+    --border-subtle: rgba(15, 23, 42, 0.05);
+    --text: #111827;
+    --text-dim: #4b5563;
+    --text-faint: #6b7280;
+    --accent: #4f67ec;
+    --accent-soft: rgba(79, 103, 236, 0.12);
+    --status-running: #0d9488;
+    --status-running-bg: rgba(13, 148, 136, 0.12);
+    --status-running-fg: #0f766e;
+    --status-done: #059669;
+    --status-done-bg: rgba(5, 150, 105, 0.12);
+    --status-done-fg: #047857;
+    --status-queued: #d97706;
+    --status-queued-bg: rgba(217, 119, 6, 0.12);
+    --status-queued-fg: #b45309;
+    --status-failed: #dc2626;
+    --status-failed-bg: rgba(220, 38, 38, 0.12);
+    --status-failed-fg: #b91c1c;
+    --violet: #7c3aed;
+    --violet-soft: rgba(124, 58, 237, 0.12);
+    --card-bg: linear-gradient(180deg, #ffffff 0%, #fafbfe 100%);
+    --shadow-pop: 0 22px 52px rgba(15, 23, 42, 0.16), 0 4px 12px rgba(15, 23, 42, 0.08);
+    --btn-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--font-sans);
+    background: var(--app-shell);
+    color: var(--text);
+    padding: 24px;
+    line-height: 1.5;
+  }
+  .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
+  .proto-shell { max-width: 1180px; margin: 0 auto; display: flex; flex-direction: column; gap: 24px; }
+  .proto-bar {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+    padding: 12px 16px; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--bg-raised);
+  }
+  .proto-bar h1 { font-size: var(--text-title-sm); font-weight: 600; }
+  .proto-bar p { font-size: var(--text-caption); color: var(--text-dim); }
+  .proto-controls { display: flex; gap: 8px; flex-wrap: wrap; }
+  .btn {
+    display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 10px;
+    border-radius: var(--radius-sm); border: 1px solid var(--border-strong); background: var(--bg-raised);
+    color: var(--text); font-size: var(--text-caption); font-weight: 500; cursor: pointer; box-shadow: var(--btn-shadow);
+  }
+  .btn:hover { background: var(--bg-hover); }
+  .btn.primary { background: var(--cta-bg); color: var(--cta-ink); border-color: transparent; }
+  .btn.ghost { background: transparent; border-color: transparent; box-shadow: none; color: var(--text-dim); }
+  .btn.ghost:hover { background: var(--bg-hover); color: var(--text); }
+  .btn.is-active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  .proto-grid { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(320px, 0.95fr); gap: 20px; align-items: start; }
+  @media (max-width: 920px) { .proto-grid { grid-template-columns: 1fr; } }
+
+  .stage-card {
+    border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--bg);
+    padding: 18px; display: flex; flex-direction: column; gap: 14px;
+  }
+  .stage-title {
+    font-size: var(--text-micro); font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--text-faint);
+  }
+
+  /* ========================================================================
+     1. TaskComposer 底部输入区 + 常驻上下文环形胶囊 (.ctx-trigger) + 浮层 (.ctx-popover)
+     ======================================================================== */
+  .composer-mock {
+    position: relative; border: 1px solid var(--border-strong); border-radius: var(--radius-lg);
+    background: var(--bg-raised); padding: 12px 14px 10px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .composer-input-mock {
+    min-height: 44px; color: var(--text-faint); font-size: var(--text-body);
+  }
+  .wb-compose-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding-top: 8px; border-top: 1px solid var(--border-subtle);
+  }
+  .followup-hint { display: inline-flex; align-items: center; gap: 8px; font-size: var(--text-micro); color: var(--text-faint); min-width: 0; }
+  .followup-hint kbd {
+    padding: 1px 5px; border: 1px solid var(--border); border-radius: var(--radius-xs);
+    background: var(--bg-inset); font-family: var(--font-mono); font-size: var(--text-micro);
+  }
+  .followup-actions { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+
+  /* 核心组件 A：输入框常驻环形胶囊 */
+  .ctx-wrap { position: relative; display: inline-flex; align-items: center; }
+  .ctx-trigger {
+    display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 9px 0 6px;
+    border-radius: var(--radius-pill); border: 1px solid var(--border); background: var(--bg-inset);
+    color: var(--text-dim); font-size: var(--text-micro); font-weight: 500; cursor: pointer;
+    transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+  }
+  .ctx-trigger:hover, .ctx-trigger.is-open {
+    border-color: var(--border-strong); background: var(--bg-hover); color: var(--text);
+  }
+  .ctx-trigger.is-warn {
+    border-color: color-mix(in srgb, var(--status-queued) 42%, var(--border));
+    background: color-mix(in srgb, var(--status-queued-bg) 55%, var(--bg-inset));
+    color: var(--status-queued-fg);
+  }
+  .ctx-trigger.is-critical {
+    border-color: color-mix(in srgb, var(--status-failed) 52%, var(--border));
+    background: color-mix(in srgb, var(--status-failed-bg) 62%, var(--bg-inset));
+    color: var(--status-failed-fg);
+  }
+  .ctx-trigger.is-empty { color: var(--text-faint); }
+  .ctx-ring { width: 15px; height: 15px; flex: none; transform: rotate(-90deg); }
+  .ctx-ring-track { fill: none; stroke: var(--border-strong); stroke-width: 2.3; }
+  .ctx-ring-fill { fill: none; stroke-width: 2.3; stroke-linecap: round; transition: stroke-dashoffset 280ms ease; }
+  .ctx-ring-fill.is-normal { stroke: var(--status-running); }
+  .ctx-ring-fill.is-warn { stroke: var(--status-queued); }
+  .ctx-ring-fill.is-critical { stroke: var(--status-failed); }
+  .ctx-pct { font-family: var(--font-mono); font-weight: 700; font-variant-numeric: tabular-nums; }
+  .ctx-frac { font-family: var(--font-mono); color: var(--text-faint); font-variant-numeric: tabular-nums; }
+  .ctx-trigger.is-warn .ctx-frac { color: color-mix(in srgb, var(--status-queued-fg) 75%, transparent); }
+  .ctx-trigger.is-critical .ctx-frac { color: color-mix(in srgb, var(--status-failed-fg) 78%, transparent); }
+
+  /* 核心组件 B：点击展开上下文详单浮层 */
+  .ctx-popover {
+    width: 356px; max-width: calc(100vw - 32px);
+    padding: 14px; border: 1px solid var(--border-strong); border-radius: var(--radius-lg);
+    background: var(--bg-overlay); box-shadow: var(--shadow-pop);
+    display: flex; flex-direction: column; gap: 11px;
+  }
+  .ctx-pop-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .ctx-pop-title { display: inline-flex; align-items: center; gap: 6px; font-size: var(--text-caption); font-weight: 600; color: var(--text); }
+  .ctx-pop-badges { display: inline-flex; align-items: center; gap: 5px; }
+  .ctx-chip {
+    display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: var(--radius-pill);
+    font-size: var(--text-micro); font-weight: 600; background: var(--bg-hover); color: var(--text-dim);
+  }
+  .ctx-chip.is-normal { background: var(--status-done-bg); color: var(--status-done-fg); }
+  .ctx-chip.is-warn { background: var(--status-queued-bg); color: var(--status-queued-fg); }
+  .ctx-chip.is-critical { background: var(--status-failed-bg); color: var(--status-failed-fg); }
+  .ctx-chip.is-src { background: var(--bg-inset); border: 1px solid var(--border); color: var(--text-faint); font-weight: 500; }
+
+  .ctx-model-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: var(--text-micro); color: var(--text-dim);
+  }
+  .ctx-model-name {
+    font-family: var(--font-mono); color: var(--text); font-weight: 600;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+
+  .ctx-hero { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+  .ctx-hero-val { display: inline-flex; align-items: baseline; gap: 5px; font-family: var(--font-mono); }
+  .ctx-hero-val strong { font-size: 18px; font-weight: 700; color: var(--text); letter-spacing: -0.02em; }
+  .ctx-hero-val span { font-size: var(--text-caption); color: var(--text-faint); }
+  .ctx-hero-right { text-align: right; font-family: var(--font-mono); }
+  .ctx-hero-pct { font-size: 16px; font-weight: 700; }
+  .ctx-hero-pct.is-normal { color: var(--status-running-fg); }
+  .ctx-hero-pct.is-warn { color: var(--status-queued-fg); }
+  .ctx-hero-pct.is-critical { color: var(--status-failed-fg); }
+  .ctx-hero-rem { display: block; font-size: var(--text-micro); color: var(--text-faint); }
+
+  /* 分段组成进度条 + 自动压缩阈值线 */
+  .ctx-bar-wrap { display: flex; flex-direction: column; gap: 6px; }
+  .ctx-bar-track {
+    position: relative; height: 9px; border-radius: var(--radius-pill);
+    background: var(--bg-inset); border: 1px solid var(--border-subtle);
+    display: flex; overflow: hidden;
+  }
+  .ctx-bar-seg { height: 100%; transition: width 260ms ease; }
+  .ctx-bar-seg.is-cache { background: var(--status-running); }
+  .ctx-bar-seg.is-input { background: var(--accent); }
+  .ctx-bar-seg.is-output { background: var(--violet); }
+  .ctx-bar-seg.is-warn { background: var(--status-queued); }
+  .ctx-bar-seg.is-critical { background: var(--status-failed); }
+  .ctx-bar-threshold {
+    position: absolute; top: -1px; bottom: -1px; width: 2px;
+    background: var(--status-queued); z-index: 2; pointer-events: none;
+  }
+  .ctx-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: var(--text-micro); color: var(--text-dim); }
+  .ctx-legend-item { display: inline-flex; align-items: center; gap: 4px; }
+  .ctx-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+  .ctx-dot.is-cache { background: var(--status-running); }
+  .ctx-dot.is-input { background: var(--accent); }
+  .ctx-dot.is-output { background: var(--violet); }
+  .ctx-dot.is-threshold { width: 2px; height: 8px; border-radius: 1px; background: var(--status-queued); }
+
+  /* 指标 2x2 网格 */
+  .ctx-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+  .ctx-metric {
+    padding: 7px 9px; border: 1px solid var(--border-subtle); border-radius: var(--radius-md);
+    background: var(--bg-inset); display: flex; flex-direction: column; gap: 2px;
+  }
+  .ctx-metric-k { font-size: var(--text-micro); color: var(--text-faint); }
+  .ctx-metric-v { font-family: var(--font-mono); font-size: var(--text-caption); font-weight: 600; color: var(--text); }
+  .ctx-metric-sub { font-size: var(--text-micro); color: var(--text-faint); }
+
+  /* ZCode 等后端来源构成拆解 */
+  .ctx-breakdown {
+    display: flex; flex-direction: column; gap: 5px;
+    padding-top: 8px; border-top: 1px solid var(--border-subtle);
+  }
+  .ctx-breakdown-title { font-size: var(--text-micro); font-weight: 600; color: var(--text-dim); }
+  .ctx-bd-row { display: grid; grid-template-columns: 78px minmax(0, 1fr) 44px; gap: 8px; align-items: center; font-size: var(--text-micro); }
+  .ctx-bd-label { color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ctx-bd-track { height: 5px; border-radius: var(--radius-pill); background: var(--bg-inset); overflow: hidden; }
+  .ctx-bd-track i { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
+  .ctx-bd-pct { font-family: var(--font-mono); color: var(--text-faint); text-align: right; }
+
+  /* 预警提示条 + 底部主动干预动作 */
+  .ctx-advisory {
+    padding: 8px 10px; border-radius: var(--radius-md); font-size: var(--text-micro); line-height: 1.45;
+    border: 1px solid transparent;
+  }
+  .ctx-advisory.is-warn {
+    background: var(--status-queued-bg); color: var(--status-queued-fg);
+    border-color: color-mix(in srgb, var(--status-queued) 35%, transparent);
+  }
+  .ctx-advisory.is-critical {
+    background: var(--status-failed-bg); color: var(--status-failed-fg);
+    border-color: color-mix(in srgb, var(--status-failed) 38%, transparent);
+  }
+  .ctx-actions {
+    display: flex; align-items: center; justify-content: flex-end; gap: 7px;
+    padding-top: 8px; border-top: 1px solid var(--border-subtle);
+  }
+
+  /* ========================================================================
+     2. RightDrawer 属性卡片内嵌上下文监测 (.ctx-drawer-block)
+     ======================================================================== */
+  .wb-prop-card {
+    padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius-md);
+    background: var(--card-bg); display: flex; flex-direction: column; gap: 9px;
+  }
+  .wb-prop-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: var(--text-caption); color: var(--text-dim); }
+  .ctx-drawer-block {
+    padding: 9px 10px; border: 1px solid var(--border-subtle); border-radius: var(--radius-md);
+    background: var(--bg-inset); display: flex; flex-direction: column; gap: 7px;
+  }
+  .ctx-drawer-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: var(--text-micro); }
+  .ctx-drawer-meta { display: flex; flex-wrap: wrap; gap: 8px; font-size: var(--text-micro); color: var(--text-faint); }
+
+  /* ========================================================================
+     3. WorkerPane 元信息行紧凑徽章 (.ctx-worker-badge)
+     ======================================================================== */
+  .worker-meta-mock {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    padding: 9px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-raised);
+    font-size: var(--text-micro); color: var(--text-dim);
+  }
+  .ctx-worker-badge {
+    display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px 1px 4px;
+    border-radius: var(--radius-pill); border: 1px solid var(--border); background: var(--bg-inset);
+    font-family: var(--font-mono); font-size: var(--text-micro); color: var(--text-dim);
+  }
+  .ctx-worker-badge.is-warn { border-color: color-mix(in srgb, var(--status-queued) 42%, transparent); color: var(--status-queued-fg); background: var(--status-queued-bg); }
+  .ctx-worker-badge.is-critical { border-color: color-mix(in srgb, var(--status-failed) 48%, transparent); color: var(--status-failed-fg); background: var(--status-failed-bg); }
+</style>
+</head>
+<body>
+<div class="proto-shell">
+  <div class="proto-bar">
+    <div>
+      <h1>AgentDeck · 会话上下文窗口监测视觉原型 (v1)</h1>
+      <p>视觉基准：输入框常驻环形胶囊 + 点击展开详单浮层 + 属性抽屉监测块 + WorkerPane 紧凑徽章（100% 对齐 tokens.css）</p>
+    </div>
+    <div class="proto-controls">
+      <button class="btn is-active" onclick="setScenario('warn', this)">偏高 74% (ZCode 含构成拆解)</button>
+      <button class="btn" onclick="setScenario('normal', this)">健康 42% (Claude)</button>
+      <button class="btn" onclick="setScenario('critical', this)">告急 91% (Codex 950k)</button>
+      <button class="btn" onclick="setScenario('empty', this)">等待采样</button>
+      <button class="btn" onclick="document.documentElement.classList.toggle('light')">切换明暗主题</button>
+    </div>
+  </div>
+
+  <div class="proto-grid">
+    <!-- 左栏：主舞台输入框 + 展开的详单浮层 -->
+    <div class="stage-card">
+      <div class="stage-title">1. TaskComposer 底部栏常驻环形胶囊 + 展开详单 Popover</div>
+
+      <!-- 详单浮层直接呈现以便对齐审视 -->
+      <div id="popover-host"></div>
+
+      <!-- 模拟输入框底栏 -->
+      <div class="composer-mock">
+        <div class="composer-input-mock">继续追问领队…（Enter 发送 · Shift+Enter 换行 · / 调用技能或命令 · @ 引用文件）</div>
+        <div class="wb-compose-bar">
+          <div class="followup-hint">
+            <span><kbd>Enter</kbd> 发送 · <kbd>Shift+Enter</kbd> 换行 · <kbd>/</kbd> 技能 · <kbd>@</kbd> 文件</span>
+          </div>
+          <div class="followup-actions">
+            <div class="ctx-wrap" id="trigger-host"></div>
+            <button class="btn ghost">Fork</button>
+            <button class="btn">接力下一阶段</button>
+            <button class="btn primary">发送</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 右栏：RightDrawer 卡片 + WorkerPane 徽章 -->
+    <div style="display:flex;flex-direction:column;gap:16px;">
+      <div class="stage-card">
+        <div class="stage-title">2. RightDrawer「执行环境与用量」内嵌卡片</div>
+        <div class="wb-prop-card">
+          <strong style="font-size:13px;">执行环境与用量</strong>
+          <div class="wb-prop-row"><span>状态</span><span class="ctx-chip is-normal">已完成</span></div>
+          <div class="wb-prop-row"><span>后端</span><span class="mono" id="drawer-backend">zcode</span></div>
+          <div id="drawer-ctx-host"></div>
+          <div class="wb-prop-row"><span>累计消耗</span><span class="mono" id="drawer-total">1.24M tokens · $0.4210</span></div>
+        </div>
+      </div>
+
+      <div class="stage-card">
+        <div class="stage-title">3. WorkerPane 子任务元信息行紧凑徽章</div>
+        <div class="worker-meta-mock">
+          <span class="ctx-chip is-normal">运行中</span>
+          <span class="mono">claude</span>
+          <span>已用 01:42</span>
+          <span>4 回合</span>
+          <span id="worker-badge-host"></span>
+          <span>累计 482.1k tokens</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const SCENARIOS = {
+  normal: {
+    tier: 'normal', tierLabel: '健康', backend: 'claude', model: 'claude-opus-4-6',
+    source: 'CLI 实测', used: 84200, max: 200000, cacheRead: 71400, uncached: 9600, output: 3200,
+    hitRate: 88.1, compactions: 0, cumulative: '482.1k tokens · $0.1840', supportsCompact: true,
+    threshold: null, breakdown: null, advisory: null
+  },
+  warn: {
+    tier: 'warn', tierLabel: '偏高', backend: 'zcode', model: 'GLM-5.3',
+    source: 'CLI 实测', used: 148000, max: 200000, cacheRead: 112000, uncached: 32000, output: 4000,
+    hitRate: 77.8, compactions: 1, cumulative: '1.24M tokens · $0.4210', supportsCompact: true,
+    threshold: 160000,
+    breakdown: [
+      { label: '对话历史', pct: 64 },
+      { label: 'MCP 工具定义', pct: 16 },
+      { label: '系统提示', pct: 11 },
+      { label: '技能指令', pct: 6 },
+      { label: '环境与规则', pct: 3 }
+    ],
+    advisory: '上下文已达 74%，接近自动压缩阈值（80%）。可提前压缩会话或接力到下一阶段，保持推理稳定。'
+  },
+  critical: {
+    tier: 'critical', tierLabel: '告急', backend: 'codex', model: 'gpt-6.1-terra',
+    source: 'CLI 实测', used: 864500, max: 950000, cacheRead: 792000, uncached: 64100, output: 8400,
+    hitRate: 92.5, compactions: 2, cumulative: '5.44M tokens', supportsCompact: false,
+    threshold: null, breakdown: null,
+    advisory: '上下文已占 91%，接近窗口上限，建议立即「接力下一阶段」以全新上下文无缝续跑。'
+  },
+  empty: {
+    tier: 'normal', tierLabel: '等待采样', backend: 'agy', model: 'gemini-4-neon-xhigh',
+    source: '模型估算', used: 0, max: 1000000, cacheRead: 0, uncached: 0, output: 0,
+    hitRate: null, compactions: 0, cumulative: '暂无', supportsCompact: false,
+    threshold: null, breakdown: null, advisory: null, empty: true
+  }
+};
+
+function fmt(n) {
+  if (n >= 1000000) return (n / 1000000).toFixed(2).replace(/\.00$/, '') + 'M';
+  if (n >= 1000) return (n / 1000).toFixed(1).replace(/\.0$/, '') + 'k';
+  return String(n);
+}
+
+function ringSvg(ratio, tier, size = 15) {
+  const r = 5.6, c = 2 * Math.PI * r;
+  const clamped = Math.max(0, Math.min(1, ratio || 0));
+  const offset = c * (1 - clamped);
+  return `<svg class="ctx-ring" style="width:${size}px;height:${size}px" viewBox="0 0 16 16" aria-hidden="true">
+    <circle class="ctx-ring-track" cx="8" cy="8" r="${r}" />
+    <circle class="ctx-ring-fill is-${tier}" cx="8" cy="8" r="${r}" stroke-dasharray="${c.toFixed(2)}" stroke-dashoffset="${offset.toFixed(2)}" />
+  </svg>`;
+}
+
+function setScenario(key, btn) {
+  if (btn) {
+    document.querySelectorAll('.proto-controls .btn').forEach(b => b.classList.remove('is-active'));
+    btn.classList.add('is-active');
+  }
+  const s = SCENARIOS[key];
+  const ratio = s.max ? s.used / s.max : 0;
+  const pct = s.empty ? '--' : Math.round(ratio * 100) + '%';
+  const rem = Math.max(0, s.max - s.used);
+
+  document.getElementById('trigger-host').innerHTML = `
+    <button type="button" class="ctx-trigger is-${s.tier} ${s.empty ? 'is-empty' : ''} is-open">
+      ${ringSvg(ratio, s.tier, 15)}
+      <span class="ctx-pct">${s.empty ? '上下文' : pct}</span>
+      ${s.empty ? '' : `<span class="ctx-frac">${fmt(s.used)}/${fmt(s.max)}</span>`}
+    </button>
+  `;
+
+  const cacheW = s.max ? Math.min(100, (s.cacheRead / s.max) * 100) : 0;
+  const inputW = s.max ? Math.min(100 - cacheW, (s.uncached / s.max) * 100) : 0;
+  const outW = s.max ? Math.min(100 - cacheW - inputW, (s.output / s.max) * 100) : 0;
+  const thresholdPct = s.threshold && s.max ? (s.threshold / s.max) * 100 : null;
+
+  document.getElementById('popover-host').innerHTML = `
+    <div class="ctx-popover" role="dialog" aria-label="会话上下文窗口详情">
+      <div class="ctx-pop-head">
+        <span class="ctx-pop-title">会话上下文窗口</span>
+        <span class="ctx-pop-badges">
+          <span class="ctx-chip is-src">${s.source}</span>
+          <span class="ctx-chip is-${s.tier}">${s.tierLabel}</span>
+        </span>
+      </div>
+      <div class="ctx-model-row">
+        <span class="ctx-model-name">${s.model}</span>
+        <span class="mono">${s.backend}</span>
+      </div>
+      <div class="ctx-hero">
+        <div class="ctx-hero-val">
+          <strong>${s.empty ? '等待首步采样' : fmt(s.used)}</strong>
+          <span>/ ${fmt(s.max)}</span>
+        </div>
+        <div class="ctx-hero-right">
+          <span class="ctx-hero-pct is-${s.tier}">${pct}</span>
+          <span class="ctx-hero-rem">剩余 ${fmt(rem)}</span>
+        </div>
+      </div>
+      <div class="ctx-bar-wrap">
+        <div class="ctx-bar-track">
+          <span class="ctx-bar-seg is-cache" style="width:${cacheW.toFixed(2)}%"></span>
+          <span class="ctx-bar-seg ${s.tier === 'critical' ? 'is-critical' : 'is-input'}" style="width:${inputW.toFixed(2)}%"></span>
+          <span class="ctx-bar-seg is-output" style="width:${outW.toFixed(2)}%"></span>
+          ${thresholdPct ? `<span class="ctx-bar-threshold" style="left:${thresholdPct.toFixed(1)}%" title="自动压缩阈值 ${Math.round(thresholdPct)}%"></span>` : ''}
+        </div>
+        <div class="ctx-legend">
+          <span class="ctx-legend-item"><i class="ctx-dot is-cache"></i>缓存 ${fmt(s.cacheRead)}</span>
+          <span class="ctx-legend-item"><i class="ctx-dot is-input"></i>新增 ${fmt(s.uncached)}</span>
+          <span class="ctx-legend-item"><i class="ctx-dot is-output"></i>输出 ${fmt(s.output)}</span>
+          ${thresholdPct ? `<span class="ctx-legend-item"><i class="ctx-dot is-threshold"></i>压缩线 ${Math.round(thresholdPct)}%</span>` : ''}
+        </div>
+      </div>
+      <div class="ctx-metrics">
+        <div class="ctx-metric">
+          <span class="ctx-metric-k">缓存命中率</span>
+          <span class="ctx-metric-v">${s.hitRate !== null ? s.hitRate.toFixed(1) + '%' : '—'}</span>
+        </div>
+        <div class="ctx-metric">
+          <span class="ctx-metric-k">自动/手动压缩</span>
+          <span class="ctx-metric-v">${s.compactions > 0 ? `已压缩 ${s.compactions} 次` : '未触发'}</span>
+        </div>
+        <div class="ctx-metric">
+          <span class="ctx-metric-k">可用余量</span>
+          <span class="ctx-metric-v">${fmt(rem)} tokens</span>
+        </div>
+        <div class="ctx-metric">
+          <span class="ctx-metric-k">会话累计消耗</span>
+          <span class="ctx-metric-v">${s.cumulative.split(' · ')[0]}</span>
+          <span class="ctx-metric-sub">全轮计费累计，非当前窗口</span>
+        </div>
+      </div>
+      ${s.breakdown ? `
+        <div class="ctx-breakdown">
+          <div class="ctx-breakdown-title">上下文构成占比</div>
+          ${s.breakdown.map(b => `
+            <div class="ctx-bd-row">
+              <span class="ctx-bd-label">${b.label}</span>
+              <span class="ctx-bd-track"><i style="width:${b.pct}%"></i></span>
+              <span class="ctx-bd-pct">${b.pct}%</span>
+            </div>
+          `).join('')}
+        </div>
+      ` : ''}
+      ${s.advisory ? `<div class="ctx-advisory is-${s.tier}">${s.advisory}</div>` : ''}
+      <div class="ctx-actions">
+        ${s.supportsCompact ? `<button type="button" class="btn">压缩上下文</button>` : ''}
+        <button type="button" class="btn ${s.tier === 'warn' || s.tier === 'critical' ? 'primary' : ''}">接力下一阶段</button>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('drawer-backend').textContent = s.backend;
+  document.getElementById('drawer-total').textContent = s.cumulative;
+  document.getElementById('drawer-ctx-host').innerHTML = `
+    <div class="ctx-drawer-block">
+      <div class="ctx-drawer-top">
+        <span style="color:var(--text);font-weight:600;">上下文窗口</span>
+        <span class="mono" style="color:var(--text)">${s.empty ? '--' : `${fmt(s.used)} / ${fmt(s.max)} (${pct})`}</span>
+      </div>
+      <div class="ctx-bar-track" style="height:7px;">
+        <span class="ctx-bar-seg is-cache" style="width:${cacheW.toFixed(2)}%"></span>
+        <span class="ctx-bar-seg ${s.tier === 'critical' ? 'is-critical' : 'is-input'}" style="width:${inputW.toFixed(2)}%"></span>
+        <span class="ctx-bar-seg is-output" style="width:${outW.toFixed(2)}%"></span>
+      </div>
+      <div class="ctx-drawer-meta">
+        <span class="mono">${s.model}</span>
+        <span>${s.source}</span>
+        ${s.hitRate !== null ? `<span>缓存 ${s.hitRate.toFixed(0)}%</span>` : ''}
+        ${s.compactions > 0 ? `<span>压缩 ${s.compactions} 次</span>` : ''}
+      </div>
+    </div>
+  `;
+
+  document.getElementById('worker-badge-host').innerHTML = `
+    <span class="ctx-worker-badge is-${s.tier}" title="上下文窗口：${fmt(s.used)} / ${fmt(s.max)} (${pct})">
+      ${ringSvg(ratio, s.tier, 12)}
+      <span>${s.empty ? '--' : pct}</span>
+    </span>
+  `;
+}
+
+setScenario('warn');
+</script>
+</body>
+</html>

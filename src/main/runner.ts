@@ -1,6 +1,7 @@
 // 任务运行器：队列 + 生命周期 + 事件管道
 // 状态机：queued → running → done | failed | cancelled
-import { extractProtocolAction, isThinkingLevel, MAX_PENDING_FOLLOWUPS, MAX_PENDING_FOLLOWUP_CONTENT, PROTOCOL_ACTION_EVENT_TYPE, type ExecutionOwner, type PendingFollowUp, type ProtocolActionData, type Task, type TaskEvent, type ThinkingLevel, type ThinkingSource } from '../shared/types'
+import { extractProtocolAction, isThinkingLevel, MAX_PENDING_FOLLOWUPS, MAX_PENDING_FOLLOWUP_CONTENT, PROTOCOL_ACTION_EVENT_TYPE, type ContextCompactResult, type ContextUsagePatch, type ExecutionOwner, type PendingFollowUp, type ProtocolActionData, type Task, type TaskEvent, type ThinkingLevel, type ThinkingSource } from '../shared/types'
+import { mergeContextUsage, sameContextUsage } from '../shared/context-usage'
 import { nextEscalatedThinkingLevel, type TriageAssessInput, type TriageAssessResult } from '../shared/triage'
 import { deriveWorkspaceKeySync, isSubordinateActiveForLeader } from '../shared/team-evolution'
 import { DEFAULT_MAX_COUNCILS_PER_TASK } from '../shared/inner-council'
@@ -38,7 +39,7 @@ import { SessionTurnRouter } from './execution/session-turn-router'
 import { awaitCleanup } from './execution/cleanup'
 import { gitRepositoryProbe } from './execution/git-probe-cache'
 import { ExecutionKernel, turnTimeoutError, toolIdleBudgetMs } from './execution/execution-kernel'
-import { aggregateUsage } from './usage'
+import { aggregateUsage, fmtTokens } from './usage'
 import { EventPump } from './execution/event-pump'
 import { DelegateLedger } from './execution/delegate-ledger'
 import { ChildSpawner, type TaskCreator } from './execution/child-spawner'
@@ -201,6 +202,8 @@ export class TaskRunner {
   private readonly pendingFollowUpDrains = new Set<string>()
   /** 「立即发送」中断→续聊过渡守卫：同一任务瞬时只允许一次中断续聊 */
   private readonly immediateFollowUps = new Set<string>()
+  /** 正在执行原生上下文压缩的 taskId 集合（防止与 followUp 或重复点击并发竞争） */
+  private readonly compactingTasks = new Set<string>()
   /** 本地回环 Per-Run MCP Server（惰性拉起，服务支持 delegationTransport='mcp' 的后端） */
   private readonly mcpServer = new McpDelegationServer()
   /** 运行中领队任务的当前委派轮数（供 MCP 上下文实时反映剩余轮数预算） */
@@ -3252,6 +3255,7 @@ export class TaskRunner {
     if (!message) return { ok: false, error: '追问不能为空' }
     if (!this.enforceMeetingGuard(task)) return { ok: false, error: '会议已停止或删除，会话不再恢复' }
     if (task.status === 'running') return { ok: false, error: '任务正在运行（长时间无输出时可先「停止」再「重新运行」）' }
+    if (this.compactingTasks.has(taskId)) return { ok: false, error: '当前会话正在压缩上下文，请稍候片刻再发送' }
     // cancelled 也放行：目标模式停止/用户取消后的任务仍可追问续聊，别把 Issue 卡死在"任务尚未完成"
     if (task.status !== 'done' && task.status !== 'failed' && task.status !== 'cancelled') return { ok: false, error: '任务尚未完成' }
     if (task.pendingQuestion?.status === 'pending') {
@@ -4046,6 +4050,106 @@ export class TaskRunner {
     }
   }
 
+  /**
+   * 对空闲态任务触发后端原生上下文压缩（如 ZCode session/compact、OpenCode summarize、Claude /compact）。
+   * 在途态走 IssuePipeline begin/end 登记（热更 isIdle 可感知，绝不泄漏），并互斥于 followUp。
+   */
+  async compactSession(taskId: string, instructions?: string): Promise<ContextCompactResult> {
+    const task = this.store.get(taskId)
+    if (!task) return { ok: false, error: '任务不存在' }
+    if (task.status === 'running') return { ok: false, error: '任务正在运行，请待当前回合结束后再压缩上下文' }
+    if (task.status === 'queued') return { ok: false, error: '任务尚未启动，暂无可压缩的会话上下文' }
+    if (task.meetingId) return { ok: false, error: '会议会话暂不支持手动压缩上下文' }
+    if (this.compactingTasks.has(taskId)) return { ok: false, error: '正在压缩会话上下文，请稍候' }
+    const backend = this.backends.get(task.backend)
+    if (!backend) return { ok: false, error: '后端不可用' }
+    const liveSession = this.kernel.sessionOf(taskId)
+    const canLiveCompact = typeof liveSession?.compact === 'function'
+    const canOfflineCompact = typeof backend.compactSession === 'function' && Boolean(task.sessionId)
+    if (!canLiveCompact && !canOfflineCompact) {
+      return {
+        ok: false,
+        error: backend.supportsCompact
+          ? '当前任务暂无可恢复的会话 ID，无法执行压缩（可改用「接力下一阶段」）'
+          : `${backend.label} 暂不支持手动压缩上下文，可使用「接力下一阶段」开启全新上下文`
+      }
+    }
+    const captured: TaskExpectation = {
+      status: task.status,
+      runId: task.runId,
+      executionOwner: task.executionOwner
+    }
+    const beforeTokens = task.contextUsage?.usedTokens
+    const pipelineKey = `compact:${taskId}:${Date.now()}`
+    this.compactingTasks.add(taskId)
+    this.pipeline.begin(pipelineKey)
+    const applyPatch = (patch: ContextUsagePatch) => {
+      const current = this.store.get(taskId)
+      if (!current) return undefined
+      const next = mergeContextUsage(current.contextUsage, patch, { backend: current.backend })
+      if (sameContextUsage(current.contextUsage, next)) return current.contextUsage
+      const updated = this.store.updateIf(taskId, captured, { contextUsage: next })
+      if (updated) this.pushTask(taskId)
+      return updated?.contextUsage ?? next
+    }
+    try {
+      this.note(taskId, '🗜 正在压缩会话上下文…', captured)
+      const me = this.resolveHostContext(task, backend).me
+      const model = task.council?.model ?? me?.model
+      const connection = this.resolveConnection(
+        task.agentId,
+        task.council ? { model: task.council.model, presetId: task.council.presetId } : undefined
+      )
+      let res: { ok: boolean; error?: string; contextUsage?: ContextUsagePatch }
+      if (canLiveCompact && liveSession?.compact) {
+        try {
+          res = await liveSession.compact(instructions)
+        } catch (err) {
+          if (canOfflineCompact && backend.compactSession && task.sessionId) {
+            res = await backend.compactSession({
+              sessionId: task.sessionId,
+              workdir: task.worktree?.path?.trim() || task.workdir,
+              model,
+              connection,
+              instructions,
+              onContextUsage: (patch) => { applyPatch(patch) }
+            })
+          } else {
+            throw err
+          }
+        }
+      } else {
+        res = await backend.compactSession!({
+          sessionId: task.sessionId!,
+          workdir: task.worktree?.path?.trim() || task.workdir,
+          model,
+          connection,
+          instructions,
+          onContextUsage: (patch) => { applyPatch(patch) }
+        })
+      }
+      if (!res.ok) {
+        const err = res.error || '上下文压缩失败'
+        this.note(taskId, `⚠ 上下文压缩失败：${err}`, captured)
+        return { ok: false, error: err, beforeTokens }
+      }
+      const merged = applyPatch({ ...(res.contextUsage ?? {}), compactEvent: true })
+      const afterTokens = merged?.usedTokens
+      const deltaNote = beforeTokens !== undefined && afterTokens !== undefined && afterTokens !== beforeTokens
+        ? `（${fmtTokens(beforeTokens)} → ${fmtTokens(afterTokens)} tokens）`
+        : ''
+      this.note(taskId, `✓ 会话上下文已压缩${deltaNote}`, captured)
+      return { ok: true, beforeTokens, afterTokens, contextUsage: merged }
+    } catch (error) {
+      const err = error instanceof Error ? error.message : String(error)
+      this.note(taskId, `⚠ 上下文压缩失败：${err}`, captured)
+      return { ok: false, error: err, beforeTokens }
+    } finally {
+      this.compactingTasks.delete(taskId)
+      this.pipeline.end(pipelineKey)
+    }
+  }
+
   /** 检查任务是否仍挂有待触发的自动退避重试定时器（供转接停机门禁使用） */
   hasPendingRetry(taskId: string): boolean {
     return this.kernel.hasRetryTimer(taskId)
@@ -4232,6 +4336,7 @@ export class TaskRunner {
     this.activeMeetingTurns.clear()
     this.pendingFollowUpDrains.clear()
     this.immediateFollowUps.clear()
+    this.compactingTasks.clear()
     this.taskWorkspaceKeys.clear()
     this.taskWorkspaceRules.clear()
     this.taskLargeRepoHints.clear()

@@ -2,6 +2,9 @@
 import type { TaskCouncilMeta } from './inner-council'
 import type { PendingUserQuestion } from './user-question'
 import type { RelayConclusion, RelayConclusionStatus } from './family'
+import type { TaskContextUsage } from './context-usage'
+export type { ContextAlertTier, ContextBreakdownItem, ContextCompactResult, ContextUsagePatch, ContextWindowSource, TaskContextUsage } from './context-usage'
+export { NATIVE_COMPACT_BACKENDS, backendSupportsNativeCompact } from './context-usage'
 
 export type TaskStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled'
 
@@ -616,6 +619,8 @@ export interface Task {
   gitSnapshot?: TaskGitSnapshot
   /** 完成时聚合的累计用量 */
   usage?: TaskUsage
+  /** 实时会话上下文窗口占用快照（最新单步输入+缓存+输出与模型窗口上限；区别于累计计费 usage） */
+  contextUsage?: TaskContextUsage
   /** 事件条数（详情按需加载） */
   eventCount: number
   pendingQuestion?: PendingUserQuestion

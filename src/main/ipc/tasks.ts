@@ -4,7 +4,7 @@ import { validateMove } from '../../shared/taskflow'
 import { aggregateUsage } from '../usage'
 import { pruneOrphanFamilyNotes } from '../family-notes'
 import { deleteReportCopies, fileDiff, fileDiffFailure, removeWorktree, resolveRepositoryRoot, worktreePathKey } from '../git'
-import { parseUserQuestionSubmit, parseCancelReason, parseContent, parseFollowUpOptions, parseId, parseNonNegativeInteger, parsePendingFollowUpAdd, parsePendingFollowUpRemove, parsePendingFollowUpUpdate, parsePermissionDecision, parseRepoRelativePath, parseSendFollowUpNow, parseTaskCreate, parseTaskStatus } from '../ipc-validation'
+import { parseUserQuestionSubmit, parseCancelReason, parseCompactInstructions, parseContent, parseFollowUpOptions, parseId, parseNonNegativeInteger, parsePendingFollowUpAdd, parsePendingFollowUpRemove, parsePendingFollowUpUpdate, parsePermissionDecision, parseRepoRelativePath, parseSendFollowUpNow, parseTaskCreate, parseTaskStatus } from '../ipc-validation'
 import type { IpcContext } from './context'
 import type { Task } from '../../shared/types'
 import { sameExecutionOwner } from '../store'
@@ -139,6 +139,13 @@ export function registerTaskIpc(ctx: IpcContext) {
     projectTasks()
     return result
   })
+  ipcMain.handle('tasks:compact', async (_e, id: unknown, instructions: unknown) => {
+    const taskId = parseId(id)
+    const parsedInstructions = parseCompactInstructions(instructions)
+    const result = await ctx.runner.compactSession(taskId, parsedInstructions)
+    projectTasks()
+    return result
+  })
   ipcMain.handle('tasks:followup', (_e, id: unknown, content: unknown, options: unknown) => {
     const taskId = parseId(id)
     const text = parseContent(content, '追问')
@@ -266,7 +273,7 @@ export function registerTaskIpc(ctx: IpcContext) {
     // Validate first, clean up second: the conditional requeue proves the
     // observed run still owns the record, so a rejected retry leaves the
     // replacement run and its session untouched.
-    const requeued = ctx.store.updateIf(taskId, captured, { status: 'queued', startedAt: undefined, endedAt: undefined, error: undefined, failure: undefined, result: undefined, sessionId: undefined, attempt: undefined, runId: undefined, executionOwner: undefined, relayConclusion: undefined, backgroundWait: undefined })
+    const requeued = ctx.store.updateIf(taskId, captured, { status: 'queued', startedAt: undefined, endedAt: undefined, error: undefined, failure: undefined, result: undefined, sessionId: undefined, attempt: undefined, runId: undefined, executionOwner: undefined, relayConclusion: undefined, backgroundWait: undefined, contextUsage: undefined })
     if (!requeued) return { ok: false, error: '任务状态已变化，请重试' }
     // 只关闭属于这次捕获运行的内存会话，陈旧清理不会碰到替换执行
     await ctx.runner.closeSession(taskId, { runId: task.runId, executionOwner: task.executionOwner })
@@ -352,7 +359,7 @@ export function registerTaskIpc(ctx: IpcContext) {
     } else if (parsedStatus === 'queued') {
       // 持门禁的单移回排队 = queued+hold 僵尸（门禁不随移动释放）：同样拒绝并给可行动提示
       if (task.dispatchHold === true) return { ok: false, error: '建单未完成的委派子单不能移回排队（磁盘归属未核实）；请删除本单后重新委派' }
-      if (!ctx.store.updateIf(taskId, captured, { status: 'queued', parked: true, error: undefined, failure: undefined, result: undefined, startedAt: undefined, endedAt: undefined, backgroundWait: undefined })) return { ok: false, error: '任务状态已变化，请重试' }
+      if (!ctx.store.updateIf(taskId, captured, { status: 'queued', parked: true, error: undefined, failure: undefined, result: undefined, startedAt: undefined, endedAt: undefined, backgroundWait: undefined, contextUsage: undefined })) return { ok: false, error: '任务状态已变化，请重试' }
       syncTask(taskId)
     } else {
       if (!ctx.store.updateIf(taskId, captured, { status: parsedStatus, parked: undefined, endedAt: Date.now() })) return { ok: false, error: '任务状态已变化，请重试' }

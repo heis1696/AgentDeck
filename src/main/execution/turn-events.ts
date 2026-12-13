@@ -13,7 +13,8 @@
 // - I2.3 关机路径不把溢出改写为具名失败（isShuttingDown 探针）；
 // - I2.4 flush 失败分支与终态同构：同一条 closeTurn → onTurnEnd → resolveResume 链；
 // - I2.5 接受即恢复边界：STAGED_BATCH_ID_PREFIX 暂存批身份，合并判定放行暂存身份。
-import type { Task, TaskBackgroundWait, TaskEvent } from '../../shared/types'
+import type { ContextUsagePatch, Task, TaskBackgroundWait, TaskEvent } from '../../shared/types'
+import { mergeContextUsage, sameContextUsage } from '../../shared/context-usage'
 import type { TaskExpectation } from '../store'
 import type { BackendSessionEvents, BackendTurnResult, BackendTurnStamp, PermissionRequest } from '../backends/types'
 import type { EventGateToken, TurnLifecycle } from '../turn-lifecycle'
@@ -323,6 +324,15 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
         const next = wait && wait.tasks.length > 0 ? wait : undefined
         if (JSON.stringify(task.backgroundWait ?? null) === JSON.stringify(next ?? null)) return
         if (!deps.updateIf(taskId, runCondition(claim), { backgroundWait: next })) return
+        deps.pushTask(taskId)
+      },
+      onContextUsage: (patch: ContextUsagePatch) => {
+        if (!active()) return
+        const task = deps.taskOf(taskId)
+        if (!task) return
+        const next = mergeContextUsage(task.contextUsage, patch, { backend: task.backend })
+        if (sameContextUsage(task.contextUsage, next)) return
+        if (!deps.updateIf(taskId, runCondition(claim), { contextUsage: next })) return
         deps.pushTask(taskId)
       },
       onPermission: (req: PermissionRequest) => durableActive()

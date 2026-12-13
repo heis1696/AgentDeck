@@ -112,6 +112,14 @@ export function parseCancelReason(value: unknown): string | undefined {
   return value.trim().slice(0, 500)
 }
 
+/** tasks:compact 的可选压缩指引：undefined / 空串忽略，非空 trim 并钳制 2000 字符 */
+export function parseCompactInstructions(value: unknown): string | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'string') throw new Error('instructions 必须是字符串')
+  const trimmed = value.trim().slice(0, 2000)
+  return trimmed || undefined
+}
+
 export function parseContent(value: unknown, label = '内容') {
   return stringValue(value, label)!
 }

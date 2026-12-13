@@ -1,4 +1,4 @@
-import type { AcceptanceCriterion, AgentThinking, Automation, AppSettings, AnalyticsSummary, Comment, Goal, GoalApprovalSnapshot, GoalCheckpoint, GoalEvolutionPatch, GoalSpecDecision, GoalSpecSnapshot, GoalRun, GoalStatus, Issue, IssuePriority, IssueStatus, PendingFollowUp, Run, RunTrigger, RuntimeSnapshot, Task, TaskEvent, TaskForkMode, TaskStatus, TaskTransferMeta, ThinkingLevel, ThinkingSource } from './types'
+import type { AcceptanceCriterion, AgentThinking, Automation, AppSettings, AnalyticsSummary, Comment, ContextCompactResult, Goal, GoalApprovalSnapshot, GoalCheckpoint, GoalEvolutionPatch, GoalSpecDecision, GoalSpecSnapshot, GoalRun, GoalStatus, Issue, IssuePriority, IssueStatus, PendingFollowUp, Run, RunTrigger, RuntimeSnapshot, Task, TaskEvent, TaskForkMode, TaskStatus, TaskTransferMeta, ThinkingLevel, ThinkingSource } from './types'
 import type { SkillDetail, SkillMeta, SkillTarget, SyncState } from './skills'
 import type { AgentDraft, DraftResult, ExportResult, ImproveResult, ImportResult, EvaluateResult } from './forge'
 import type { TriageAssessInput, TriageAssessResult } from './triage'
@@ -537,6 +537,8 @@ export interface AgentDeckApi {
     cancel: (id: string, reason?: string) => Promise<IpcResult>
     /** 处于后台任务等待态时，跳过等待（并尝试清理残留后台任务），按已有回复正常完成本回合。热更兼容旧 preload 设为可选。 */
     completeBackgroundWait?: (id: string) => Promise<IpcResult>
+    /** 对支持原生压缩的后端会话触发上下文压缩（空闲态可用，更新 Task.contextUsage）。热更兼容旧 preload 设为可选。 */
+    compactSession?: (id: string, instructions?: string) => Promise<ContextCompactResult>
     followUp: (id: string, content: string, opts?: { relay?: boolean; collectFinal?: boolean; wait?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean }) => Promise<IpcResult>
     /** 将追问加入待发送队列（执行/排队中自动排队；恰已完成时直接发起追问）。可选字段兼容旧 preload。 */
     enqueueFollowUp?: (id: string, input: PendingFollowUpAddInput) => Promise<PendingFollowUpAddResult>

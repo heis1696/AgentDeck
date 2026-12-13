@@ -586,6 +586,14 @@ export function completeBackgroundWait(id: string): Promise<{ ok: boolean; error
     : Promise.resolve({ ok: false, error: '当前运行版本暂不支持跳过后台等待，请重启应用后重试' })
 }
 
+/** 触发支持原生压缩的后端会话压缩上下文（tasks:compact）；兼容旧版 preload */
+export function compactTaskSession(id: string, instructions?: string): Promise<import('../../shared/types').ContextCompactResult> {
+  const fn = bridge?.tasks?.compactSession
+  return typeof fn === 'function'
+    ? fn(id, instructions)
+    : Promise.resolve({ ok: false, error: '当前运行版本暂不支持压缩上下文，请重启应用以加载新版组件' })
+}
+
 const PENDING_FOLLOWUP_UNSUPPORTED_ERROR = '当前运行环境暂不支持待发送追问（请重启以加载新版 preload）'
 export function enqueueTaskFollowUp(taskId: string, input: import('../../shared/contracts').PendingFollowUpAddInput): Promise<import('../../shared/contracts').PendingFollowUpAddResult> {
   const fn = bridge?.tasks?.enqueueFollowUp
