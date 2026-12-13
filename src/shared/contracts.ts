@@ -802,7 +802,6 @@ export interface AgentDeckApi {
     rollback: (channel: UpdateChannel) => Promise<IpcResult>  // 指针回退上一保留版本
     onState: (cb: (snapshot: UpdateStateSnapshot) => void) => () => void
   }
-<<<<<<< HEAD
   familyNotes: {
     list: (familyId: string) => Promise<FamilyNotesListResult>
     add: (input: FamilyNoteAddInput) => Promise<FamilyNoteMutationResult>
@@ -812,8 +811,6 @@ export interface AgentDeckApi {
     onUpdated: (cb: (snapshot: FamilyNotesSnapshot) => void) => () => void
     onDeleted: (cb: (familyId: string) => void) => () => void
   }
-=======
->>>>>>> agentdeck/t_mxkvp5cg_a52d6fd5c44b_c5
   /** 独立桌面悬浮订阅配额小窗（无边框紧凑窗 + 全局快捷键）。
    *  Optional for compatibility with an older preload during renderer hot updates. */
   quotaWidget?: {

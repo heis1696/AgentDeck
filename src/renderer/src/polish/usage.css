@@ -1,5 +1,4 @@
 /* ============================================================
-<<<<<<< HEAD
    用量页 & 订阅页样式（usage / subscriptions view polish）
    结构主张：
    - 订阅页（SubscriptionsView）：独立一级视图，页头承载「订阅账号 / API 预设」
@@ -9,14 +8,6 @@
      （已记录 Tokens / 运行次数 / 失败率圆环）+ SVG 趋势图，再到失败构成 /
      按运行时 / 队员明细（不含扣费估算列）。
    全部颜色与字阶取自 tokens.css。页面骨架在 polish/page-shell.css。
-=======
-   用量页重制 v3（usage view polish）
-   结构主张：订阅与 API 配额置顶为首屏焦点（紧凑自适应卡片网格），
-   其后是「运行与消耗概览」分区——4 张独立 KPI 指标卡 + SVG 趋势图，
-   再到失败构成 / 按运行时 / 队员明细。Hero 大数字为固定字阶，
-   SVG 面积趋势图随窗流动。全部颜色取自 tokens.css（色板数组除外）。
-   页面骨架（页头/滚动区/容器宿主）在 polish/page-shell.css。
->>>>>>> agentdeck/t_mxkvp5cg_a52d6fd5c44b_c5
    响应式：容器查询（容器 = .psh-body 内容区宽，扣除侧栏）。
    ============================================================ */
 
@@ -52,17 +43,10 @@
   font-family: var(--font-mono); font-size: var(--text-micro); color: var(--text-faint);
 }
 
-<<<<<<< HEAD
 /* ---- Hero：3 张独立 KPI 指标卡（Tokens / 运行次数 / 失败率圆环） ---- */
 .us-hero { margin-top: 14px; padding: 0 0 4px; }
 .us-stats {
   display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1.15fr) minmax(0, 1fr);
-=======
-/* ---- Hero：4 张独立 KPI 指标卡 ---- */
-.us-hero { padding: 18px 0 4px; }
-.us-stats {
-  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
->>>>>>> agentdeck/t_mxkvp5cg_a52d6fd5c44b_c5
   gap: 12px; margin-bottom: 14px;
 }
 .us-stat {
@@ -78,14 +62,8 @@
 }
 .us-stat:hover { border-color: var(--border-strong); box-shadow: var(--card-shadow-hover); }
 .us-stat:nth-child(1) { --stat-hue: var(--tint-indigo-fg); }
-<<<<<<< HEAD
 .us-stat:nth-child(2) { --stat-hue: var(--tint-teal-fg); }
 .us-stat:nth-child(3) { --stat-hue: var(--violet); animation-delay: 50ms; }
-=======
-.us-stat:nth-child(2) { --stat-hue: var(--tint-amber-fg); }
-.us-stat:nth-child(3) { --stat-hue: var(--tint-teal-fg); }
-.us-stat:nth-child(4) { --stat-hue: var(--violet); animation-delay: 60ms; }
->>>>>>> agentdeck/t_mxkvp5cg_a52d6fd5c44b_c5
 .us-stat-top { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .us-stat-icon {
   display: inline-flex; align-items: center; justify-content: center;
@@ -95,12 +73,7 @@
 }
 .us-stat:nth-child(1) .us-stat-icon,
 .us-stat-lead .us-stat-icon { border-color: var(--medallion-border); background: var(--tint-indigo-bg); color: var(--tint-indigo-fg); }
-<<<<<<< HEAD
 .us-stat:nth-child(2) .us-stat-icon { border-color: color-mix(in srgb, var(--tint-teal-fg) 30%, transparent); background: var(--tint-teal-bg); color: var(--tint-teal-fg); }
-=======
-.us-stat:nth-child(2) .us-stat-icon { border-color: color-mix(in srgb, var(--tint-amber-fg) 30%, transparent); background: var(--tint-amber-bg); color: var(--tint-amber-fg); }
-.us-stat:nth-child(3) .us-stat-icon { border-color: color-mix(in srgb, var(--tint-teal-fg) 30%, transparent); background: var(--tint-teal-bg); color: var(--tint-teal-fg); }
->>>>>>> agentdeck/t_mxkvp5cg_a52d6fd5c44b_c5
 .us-stat-figure {
   font-family: var(--font-mono); font-weight: 600; line-height: 1.05;
   font-variant-numeric: tabular-nums; letter-spacing: 0;
@@ -372,14 +345,9 @@
 @keyframes us-soft-pulse { 50% { opacity: 0.4; } }
 
 /* ---- 响应式：容器查询（内容区宽 = 视口 - 侧栏，这才是真实可用宽度） ---- */
-<<<<<<< HEAD
 @container page (max-width: 820px) {
   .us-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .us-stat-ring { grid-column: 1 / -1; }
-=======
-@container page (max-width: 960px) {
-  .us-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
->>>>>>> agentdeck/t_mxkvp5cg_a52d6fd5c44b_c5
 }
 @container page (max-width: 860px) {
   .us-grid { grid-template-columns: 1fr; }
@@ -390,19 +358,12 @@
 }
 @container page (max-width: 560px) {
   .us-stats { grid-template-columns: 1fr; }
-<<<<<<< HEAD
   .us-stat-ring { grid-column: auto; }
-=======
->>>>>>> agentdeck/t_mxkvp5cg_a52d6fd5c44b_c5
 }
 
 /* ---- 降低动画强度 ---- */
 @media (prefers-reduced-motion: reduce) {
-<<<<<<< HEAD
   .us-chart-plot, .us-area, .us-mix-track i, .us-back-track i, .us-panel, .us-stat, .us-mix-row, .us-back-row, .us-table tbody tr, .us-pg, .us-sub-card, .us-agy-dot.is-pending { animation: none; }
-=======
-  .us-chart-plot, .us-area, .us-mix-track i, .us-back-track i, .us-panel, .us-stat, .us-mix-row, .us-back-row, .us-table tbody tr, .us-agy-dot.is-pending { animation: none; }
->>>>>>> agentdeck/t_mxkvp5cg_a52d6fd5c44b_c5
 }
 
 @container page (max-width: 760px) {
@@ -424,7 +385,6 @@
   .us-back-share { grid-column: 2; grid-row: 1 / span 2; }
 }
 
-<<<<<<< HEAD
 /* ---- 订阅与 API 配额监控区块 ---- */
 .us-sub-page-actions { display: flex; align-items: center; gap: 10px; flex: none; }
 .us-sub-page-actions .us-sub-tabs { padding: 3px; box-shadow: var(--btn-shadow); }
@@ -432,10 +392,6 @@
 .us-sub { margin: 16px 0 18px; }
 .us-sub.is-standalone { margin: 14px 0 20px; }
 .us-danger-banner + .us-sub { margin-top: 12px; }
-=======
-/* ---- 订阅与 API 配额监控区块（首屏焦点） ---- */
-.us-sub { margin: 16px 0 18px; }
->>>>>>> agentdeck/t_mxkvp5cg_a52d6fd5c44b_c5
 .us-sub-head {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
   gap: 10px 14px; margin-bottom: 12px;
@@ -461,7 +417,6 @@
 .us-sub-tabs button.active { background: var(--bg-raised); color: var(--text); font-weight: 600; box-shadow: var(--seg-active-shadow); }
 .us-sub-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 
-<<<<<<< HEAD
 /* 统一控制条：左危险线 + 全部折叠/展开，右快捷操作 */
 .us-sub-toolbar {
   display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px;
@@ -479,24 +434,12 @@
   border: 1px solid var(--border); border-radius: var(--radius-md);
   background: var(--card-bg); box-shadow: var(--card-shadow);
 }
-=======
-/* 统一控制条：左 agy CLI 状态，右危险线胶囊 */
-.us-sub-toolbar {
-  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px;
-  padding: 5px 6px 5px 10px; margin-bottom: 12px;
-  border: 1px solid var(--border-subtle); border-radius: var(--radius-md);
-  background: color-mix(in srgb, var(--bg-inset) 72%, transparent);
-  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--text) 3%, transparent);
-}
-.us-toolbar-fill { flex: 1 1 0; }
->>>>>>> agentdeck/t_mxkvp5cg_a52d6fd5c44b_c5
 .us-agy-info { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
 .us-agy-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
 .us-agy-dot.is-on { background: var(--status-done); box-shadow: 0 0 0 3px var(--status-done-bg); }
 .us-agy-dot.is-off { background: var(--text-faint); box-shadow: 0 0 0 3px var(--status-cancelled-bg); }
 .us-agy-dot.is-pending { background: var(--status-queued); box-shadow: 0 0 0 3px var(--status-queued-bg); animation: us-soft-pulse var(--duration-pulse) ease-in-out infinite; }
 .us-agy-label { font-size: var(--text-caption); font-weight: 600; color: var(--text); white-space: nowrap; }
-<<<<<<< HEAD
 .us-agy-email { font-family: var(--font-mono); font-size: var(--text-micro); color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 260px; }
 .us-agy-email.is-off { font-family: inherit; color: var(--text-faint); }
 .us-agy-switch { flex: none; }
@@ -556,11 +499,6 @@
   padding: 12px;
   background: color-mix(in srgb, var(--bg-inset) 42%, transparent);
 }
-=======
-.us-agy-email { font-family: var(--font-mono); font-size: var(--text-micro); color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 300px; }
-.us-agy-email.is-off { font-family: inherit; color: var(--text-faint); }
-.us-agy-switch { flex: none; }
->>>>>>> agentdeck/t_mxkvp5cg_a52d6fd5c44b_c5
 .us-sub-threshold {
   display: inline-flex; align-items: center; gap: 7px; flex: none;
   padding: 3px 5px 3px 10px;
@@ -716,11 +654,7 @@
 /* ---- 配额告警横幅：红色语义警示卡 ---- */
 .us-danger-banner {
   display: flex; flex-direction: column; gap: 6px;
-<<<<<<< HEAD
   margin: 14px 0 0; padding: 10px 14px;
-=======
-  margin: 0 0 14px; padding: 10px 14px;
->>>>>>> agentdeck/t_mxkvp5cg_a52d6fd5c44b_c5
   border: 1px solid color-mix(in srgb, var(--status-failed) 30%, var(--border));
   border-left: 3px solid var(--status-failed);
   border-radius: var(--radius-md);
@@ -757,11 +691,8 @@
   .us-sub-preset-row { grid-template-columns: minmax(0, 1fr); gap: 8px; }
   .us-agy-email { max-width: 160px; }
   .us-sub-toolbar { align-items: flex-start; flex-direction: column; }
-<<<<<<< HEAD
   .us-pg-head { align-items: flex-start; flex-direction: column; }
   .us-pg-tools { width: 100%; }
-=======
->>>>>>> agentdeck/t_mxkvp5cg_a52d6fd5c44b_c5
 }
 
 /* ---- 订阅配额小窗入口（us-sub-actions 内注入，不动 us-controls 顺序） ---- */

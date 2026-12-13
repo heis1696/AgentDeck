@@ -1,0 +1,1023 @@
+// AgentDeck 主进程入口
+import { app, BrowserWindow, Menu, Notification, Tray, ipcMain, nativeTheme } from 'electron'
+import fs from 'node:fs'
+import path from 'node:path'
+import { TaskStore } from './store'
+import { TaskRunner } from './runner'
+import { IssueStore } from './issue-store'
+import { GoalStore } from './goal-store'
+import { GoalController } from './goal-controller'
+import { AgentSessionRegistry } from './agent-sessions'
+import { consultRequestPrompt } from './prompts'
+import { MeetingController } from './meeting-controller'
+import { MeetingStore } from './meeting-store'
+import { TaskService } from './task-service'
+import { prepareManualTaskStart, reconcileStartupTasks } from './handoff'
+import { EventLog } from './event-log'
+import { startIssueRetention } from './retention'
+import { AutomationStore } from './automation-store'
+import { loadSettings, saveSettings } from './settings'
+import { loadAgents, newAgentId, saveAgents, type Agent } from './agents'
+import { loadPresets, type ApiPreset } from './presets'
+import { deriveWorkspaceKeySync } from '../shared/team-evolution'
+import { AgentRevisionStore, TeamEvolutionService, WorkerReviewStore } from './team-evolution'
+import { InnerCouncilService, InnerCouncilStore } from './inner-council'
+import { createZcodeBackend } from './backends/zcode'
+import { createClaudeBackend } from './backends/claude'
+import { createCodexBackend } from './backends/codex'
+import { createOpencodeBackend } from './backends/opencode'
+import { createDshBackend } from './backends/dsh'
+import { resolveDshCredentialsBridge } from './backends/dsh-credentials'
+import { createAgyBackend } from './backends/agy'
+import type { AgentBackend } from './backends/types'
+import type { AppSettings, Task, RunTrigger } from '../shared/types'
+import { ensureSharedDir } from './skills'
+import { deleteReportCopies, evictIdlePoolEntries, listWorktreeMetadata, reclaimWorktree, removeWorktree, resolveRepositoryRoot, sameWorktreePath, shouldKeepTaskWorktree, setWorktreeOwner, sweepReportCopies, sweepWorktrees, uniquePathsByKey, worktreePathKey } from './git'
+import { collectWorktreeReclaims } from './ipc/tasks'
+import { relayIssueCommentOrEvent, type IssueRelayChannels } from './issue-relay'
+import { registerIpcHandlers, type CreateTaskInput } from './ipc/register'
+import { SidecarManager } from './sidecar'
+import { verifyAcceptance } from './acceptance-verifier'
+import { resolveHotState } from './hot/resolve'
+import { clearPointer, readPointer } from './hot/pointer'
+import { HotUpdater } from './hot/updater'
+import { sweepOldShellDirs } from './hot/shell'
+import { assessTaskThinking, TriageBroker } from './thinking-triage'
+import { createElectronSubscriptionManager } from './ipc/subscriptions'
+import type { SubscriptionManager } from './subscriptions'
+
+let mainWindow: BrowserWindow | null = null
+let tray: Tray | null = null
+/** 真正退出进行中（托盘退出/热更 relaunch/app.quit 收尾）：close 不再拦截为隐藏到托盘 */
+let quitting = false
+let trayHintShown = false
+let settings: AppSettings
+let store: TaskStore
+let runner: TaskRunner
+let issueStore: IssueStore
+let goalStore: GoalStore
+let goalController!: GoalController
+let automationStore: AutomationStore
+let taskService: TaskService
+let agentSessions!: AgentSessionRegistry
+let meetingController!: MeetingController
+let innerCouncil: InnerCouncilService | null = null
+let sidecarManager: SidecarManager
+let triageBroker: TriageBroker | null = null
+let subscriptionManager: SubscriptionManager | null = null
+let automationTimer: NodeJS.Timeout | undefined
+let worktreeMaintenanceTimer: NodeJS.Timeout | undefined
+let hotUpdater: HotUpdater
+/** 当前窗口加载的热更渲染层版本目录（null = 内置）；did-fail-load 溯源用（§4.3） */
+let hotRendererVersionDir: string | null = null
+let rendererGoneCount = 0
+let rendererGoneAt = 0
+let quitInProgress = false
+let quitReady = false
+let agents: Agent[]
+let presets: ApiPreset[]
+const backends = new Map<string, AgentBackend>()
+
+// —— dev 数据目录隔离：dev 与打包版共用 userData 会互踩同一份数据（任一侧启动恢复都把对方
+// running 的任务标记中断并反复补写同文评论，issues/index.json 双向覆盖打穿 runId 去重），
+// dev 固定落到独立的 agentdeck-dev。必须先于单实例锁声明：锁以 userData 为键，dev 只与 dev 互斥。
+// bootstrap 里显式指定的 AGENTDECK_USER_DATA_DIR 优先（测试隔离通道不被隐式重定向劫持） ——
+if (!app.isPackaged && !process.env.AGENTDECK_USER_DATA_DIR) {
+  app.setPath('userData', path.join(app.getPath('appData'), 'agentdeck-dev'))
+  seedDevDataSnapshot()
+}
+
+/** dev 数据快照：首启把生产目录的应用数据（配置 + 各 store）拷入 agentdeck-dev，之后 dev 独立
+ *  读写、永不回写生产。只拷数据文件——Chromium 缓存与 sidecar-*.json（活动进程状态）不拷；
+ *  AGENTDECK_DEV_SEED=1 可强制用生产快照覆盖刷新（同名文件被替换，dev 独有数据保留）。 */
+function seedDevDataSnapshot(): void {
+  const dev = app.getPath('userData')
+  const prod = path.join(app.getPath('appData'), 'agentdeck')
+  if (!fs.existsSync(prod)) return
+  const seeded = fs.existsSync(path.join(dev, 'settings.json')) || fs.existsSync(path.join(dev, 'tasks'))
+  if (seeded && process.env.AGENTDECK_DEV_SEED !== '1') return
+  const cp = (name: string, recursive: boolean) => {
+    try {
+      fs.cpSync(path.join(prod, name), path.join(dev, name), recursive ? { recursive: true } : {})
+    } catch { /* 单项失败跳过，不阻断启动 */ }
+  }
+  for (const name of ['settings.json', 'agents.json', 'api-presets.json']) if (fs.existsSync(path.join(prod, name))) cp(name, false)
+  for (const name of ['tasks', 'issues', 'goals', 'meetings', 'automations']) if (fs.existsSync(path.join(prod, name))) cp(name, true)
+}
+
+// —— 单实例锁（设计 §7.1）：声明先于 whenReady 注册；relaunch 的退出-取锁竞态由重试环吸收 ——
+const focusMainWindow = () => {
+  // 窗口曾被销毁（而非隐藏）时重建：否则二次启动只发 second-instance 给无窗的残留
+  // 主进程，用户看到的就是「点了没反应」
+  if (!mainWindow) {
+    createWindow()
+    return
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore()
+  mainWindow.show()
+  mainWindow.focus()
+}
+let hasInstanceLock = app.requestSingleInstanceLock()
+if (hasInstanceLock) {
+  app.on('second-instance', focusMainWindow)
+} else if (process.argv.includes('--agentdeck-relaunch-retry')) {
+  // 热更 relaunch 场景（§7.2 步 8）：旧进程未完全退出的竞态窗口，500ms × 10 次重试取锁
+  let lockAttempts = 0
+  const lockTimer = setInterval(() => {
+    hasInstanceLock = app.requestSingleInstanceLock()
+    if (hasInstanceLock) {
+      clearInterval(lockTimer)
+      app.on('second-instance', focusMainWindow)
+      // ready 已过（重试窗口内就绪）则直接初始化，whenReady 不会再触发
+      if (app.isReady()) void initMain()
+    } else if (++lockAttempts >= 10) {
+      clearInterval(lockTimer)
+      app.quit()
+    }
+  }, 500)
+} else {
+  app.quit()
+}
+
+/** Sync the durable projection and notify issue/run consumers for one task. */
+function publishIssueUpdate(task: Task | null) {
+  if (!task || !issueStore || !store) return
+  const parent = task.parentTaskId ? store.get(task.parentTaskId) : undefined
+  issueStore.syncTaskEventually(task, parent)
+  const issueId = task.issueId ?? `iss_${task.id}`
+  // The Task has already committed even when the Issue file is temporarily
+  // unavailable. Broadcast a stable derived Issue so the renderer can update
+  // immediately; IssueStore will replace it with the durable projection on
+  // its retry.
+  const issue = issueStore.issueForTask(task)
+  const run = (() => {
+    try { return issueStore.runForTask(task.id) } catch { return undefined }
+  })()
+  mainWindow?.webContents.send('issues:updated', {
+    taskId: task.id,
+    issueId: issue.id ?? issueId,
+    issue,
+    run: run ?? null
+  })
+}
+
+/** Single task-change fanout used by runner transitions and parked handoffs. */
+function notifyTaskChanged(task: Task | null) {
+  if (!task) return
+  publishIssueUpdate(task)
+  goalController?.onTaskChanged(task)
+}
+
+/** 集成标题栏总高 38px；Windows 原生控制按钮叠加层占 37px，让底部 1px 分割发丝线贯通左右不被遮断 */
+const TITLEBAR_OVERLAY_HEIGHT = 37
+
+function resolveWindowTheme(theme: AppSettings['theme'] | undefined): 'dark' | 'light' {
+  if (theme === 'dark') return 'dark'
+  if (theme === 'light') return 'light'
+  return nativeTheme.shouldUseDarkColors ? 'dark' : 'light'
+}
+
+function windowChromePalette(mode: 'dark' | 'light'): { backgroundColor: string; symbolColor: string } {
+  return mode === 'dark'
+    ? { backgroundColor: '#070709', symbolColor: '#9ca3b3' }
+    : { backgroundColor: '#efefe9', symbolColor: '#52535e' }
+}
+
+function applyWindowChrome(win: BrowserWindow | null, theme: AppSettings['theme'] | undefined): void {
+  const source: 'dark' | 'light' | 'system' = theme === 'dark' || theme === 'light' ? theme : 'system'
+  if (nativeTheme.themeSource !== source) nativeTheme.themeSource = source
+  if (!win || win.isDestroyed()) return
+  const palette = windowChromePalette(resolveWindowTheme(source))
+  try { win.setBackgroundColor(palette.backgroundColor) } catch { /* ignore */ }
+  if (process.platform === 'win32') {
+    try {
+      win.setTitleBarOverlay({
+        color: palette.backgroundColor,
+        symbolColor: palette.symbolColor,
+        height: TITLEBAR_OVERLAY_HEIGHT
+      })
+    } catch { /* ignore */ }
+  }
+}
+
+function createWindow() {
+  const themeSource: 'dark' | 'light' | 'system' =
+    settings?.theme === 'dark' || settings?.theme === 'light' ? settings.theme : 'system'
+  if (nativeTheme.themeSource !== themeSource) nativeTheme.themeSource = themeSource
+  const chrome = windowChromePalette(resolveWindowTheme(themeSource))
+
+  mainWindow = new BrowserWindow({
+    width: 1180,
+    height: 760,
+    // 侧栏 + 主内容最小宽 + SideDock 分栏最小宽（320）之和兜底：拉窄到极限时
+    // 主内容与右侧分页都不会被挤没或互相遮挡（反馈二轮3）
+    minWidth: 980,
+    minHeight: 560,
+    autoHideMenuBar: true,
+    backgroundColor: chrome.backgroundColor,
+    ...(process.platform === 'win32'
+      ? {
+          titleBarStyle: 'hidden' as const,
+          titleBarOverlay: {
+            color: chrome.backgroundColor,
+            symbolColor: chrome.symbolColor,
+            height: TITLEBAR_OVERLAY_HEIGHT
+          }
+        }
+      : process.platform === 'darwin'
+        ? { titleBarStyle: 'hiddenInset' as const }
+        : {}),
+    icon: path.join(__dirname, '../../build/icon.png'),
+    webPreferences: {
+      preload: path.join(__dirname, '../preload/index.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false
+    }
+  })
+  mainWindow.on('closed', () => (mainWindow = null))
+  // 普通关闭 = 收进托盘继续跑（回灌/通知不中断）；真正退出走托盘菜单或 app.quit()
+  //（quitting 已置位，不再拦截），退出时的任务终止与进程清理归 before-quit 统一处理
+  mainWindow.on('close', (event) => {
+    if (quitting) return
+    event.preventDefault()
+    mainWindow?.hide()
+    if (tray && !trayHintShown) {
+      trayHintShown = true
+      try {
+        if (process.platform === 'win32') {
+          tray.displayBalloon({ iconType: 'info', title: 'AgentDeck 仍在后台运行', content: '任务会继续执行并在完成时通知；右键托盘图标可打开窗口或退出。' })
+        }
+      } catch { /* 提示失败不影响隐藏 */ }
+    }
+  })
+  // 运行期自愈（§4.3）：热渲染层加载失败/渲染进程反复崩溃 → 隔离坏版本并回退内置
+  mainWindow.webContents.on('did-fail-load', (_event, errorCode, _errorDescription, validatedURL, isMainFrame) => {
+    if (!isMainFrame || errorCode === -3 /* ERR_ABORTED 中断类 */) return
+    const hotPrefix = hotRendererFilePrefix()
+    if (!hotPrefix || !validatedURL.startsWith(hotPrefix)) return
+    fallbackFromHotRenderer(`did-fail-load ${errorCode}`)
+  })
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    if (!hotRendererVersionDir) return
+    const now = Date.now()
+    if (now - rendererGoneAt > 5 * 60_000) rendererGoneCount = 0
+    rendererGoneAt = now
+    if (++rendererGoneCount >= 2) fallbackFromHotRenderer(`render-process-gone ×2 (${details.reason})`)
+  })
+  // 开发环境由 electron-vite 注入 ELECTRON_RENDERER_URL
+  if (process.env.ELECTRON_RENDERER_URL) {
+    mainWindow.loadURL(process.env.ELECTRON_RENDERER_URL)
+  } else {
+    // 生产态优先热更渲染层（§4.1 解析单源，bootstrap 与此处共用 resolveHotState）
+    const hot = app.isPackaged
+      ? resolveHotState(app.getPath('userData'), app.getVersion())
+      : resolveHotState(app.getPath('userData'), app.getVersion(), { skipPayload: true })
+    hotRendererVersionDir = hot.rendererIndexHtml ? path.dirname(path.dirname(hot.rendererIndexHtml)) : null
+    mainWindow.loadFile(hot.rendererIndexHtml ?? path.join(__dirname, '../renderer/index.html'))
+  }
+}
+
+/** file:// URL 前缀（含尾部分隔符）形式的当前热渲染层版本目录，供 did-fail-load 溯源比对 */
+function hotRendererFilePrefix(): string | null {
+  if (!hotRendererVersionDir) return null
+  try {
+    const url = new URL('file:///')
+    url.pathname = `${hotRendererVersionDir.replace(/\\/g, '/')}/`
+    return url.href
+  } catch {
+    return null
+  }
+}
+
+/** 热渲染层坏版本自愈：隔离版本目录 + 清指针 + 回退内置 + 推 updates:state（§4.3） */
+function fallbackFromHotRenderer(reason: string): void {
+  try {
+    const userData = app.getPath('userData')
+    const pointer = readPointer(userData, 'renderer')
+    if (pointer) {
+      const dir = path.join(userData, pointer.dir)
+      if (fs.existsSync(dir)) fs.renameSync(dir, `${dir}.quarantine-${Date.now()}`)
+      clearPointer(userData, 'renderer', 'fallback')
+    }
+  } catch { /* 处置失败不阻断回退 */ }
+  hotRendererVersionDir = null
+  rendererGoneCount = 0
+  mainWindow?.loadFile(path.join(__dirname, '../renderer/index.html'))
+  hotUpdater?.notifyRendererFallback(reason)
+}
+
+/** 托盘：普通关闭后应用的唯一可见入口；「退出」是唯一真正结束进程的用户路径 */
+function createTray() {
+  try {
+    tray = new Tray(path.join(__dirname, '../../build/icon.png'))
+    tray.setToolTip('AgentDeck')
+    const show = () => {
+      if (!mainWindow) {
+        createWindow()
+        return
+      }
+      if (mainWindow.isMinimized()) mainWindow.restore()
+      mainWindow.show()
+      mainWindow.focus()
+    }
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: '显示主窗口', click: show },
+      { type: 'separator' },
+      {
+        label: '退出（结束后台任务）',
+        click: () => {
+          quitting = true
+          app.quit()
+        }
+      }
+    ]))
+    tray.on('click', show)
+  } catch {
+    tray = null
+  }
+}
+
+/** 主进程初始化（原 whenReady 体；单实例锁重试环拿锁晚于 ready 时可直接调用） */
+let initStarted = false
+const initMain = async (): Promise<void> => {
+  // 幂等闸：单实例锁重试环（拿锁晚于 ready 时直接调用）与 whenReady 回调可能先后触发，
+  // 双初始化会双建窗口/双注册 IPC（handler 二次注册即抛）——实测表现为"白+深两个主题窗口"
+  if (initStarted) return
+  initStarted = true
+  // Windows 通知身份：不设置时打包版 Notification 静默失效（后台任务完成不弹 toast）
+  app.setAppUserModelId('ai.agentdeck.desktop')
+  settings = loadSettings()
+  // 共享目录解析集中在主进程：settings.sharedDir 非空用之，否则 home 默认；首次启动即初始化 README + skills/
+  const resolveSharedDir = () => {
+    const custom = typeof settings.sharedDir === 'string' ? settings.sharedDir.trim() : ''
+    return custom || path.join(app.getPath('home'), '.agentdeck')
+  }
+  ensureSharedDir(resolveSharedDir())
+  // 就绪屏障（框架层启动契约）：窗口先出、渲染层先画壳，全部数据面（sidecar 握手、
+  // store 水合、启动对账、IPC 注册）完成前，渲染层初始装载挂在本 invoke 上等待。
+  // handler 必须先于 createWindow 注册——渲染进程可能在任何水合完成前就发起调用。
+  let resolveStoresReady: () => void = () => {}
+  const storesReady = new Promise<void>((resolve) => { resolveStoresReady = resolve })
+  ipcMain.handle('app:ready', () => storesReady)
+  createWindow()
+  nativeTheme.on('updated', () => {
+    if (settings?.theme === 'system') applyWindowChrome(mainWindow, 'system')
+  })
+  createTray()
+  try {
+    // Claim raw orphan runs before TaskStore performs restart migration. The
+    // sidecar is the durable owner of this boundary; otherwise the compatibility
+    // store would eagerly rewrite `running` to `failed` before takeover sees it.
+    sidecarManager = new SidecarManager({
+      userDataDir: app.getPath('userData'),
+      entrypoint: path.join(__dirname, 'sidecar-server.js'),
+      preferredPort: Number(process.env.AGENTDECK_SIDECAR_PORT) || undefined
+    })
+    sidecarManager.onStatus((snapshot) => {
+      const { token: _token, ...publicSnapshot } = snapshot
+      mainWindow?.webContents.send('sidecar:status', publicSnapshot)
+    })
+    try { await sidecarManager.reconnect() } catch { /* compatibility fallback keeps main-process execution available */ }
+    store = new TaskStore(app.getPath('userData'))
+    store.recoverDeadGitOperations()
+    issueStore = new IssueStore(app.getPath('userData'), {
+      taskDocument: () => store.documentForProjection(),
+      noteTaskIndexWritten: () => store.noteIndexWrittenExternally()
+    })
+    issueStore.syncEventually(store.list())
+    goalStore = new GoalStore(app.getPath('userData'))
+    automationStore = new AutomationStore(app.getPath('userData'))
+
+    const zcode = createZcodeBackend(() => ({ nodePath: settings.nodePath, zcodePath: settings.zcodePath }))
+    backends.set(zcode.id, zcode)
+    backends.set('claude', createClaudeBackend())
+    backends.set('codex', createCodexBackend())
+    backends.set('opencode', createOpencodeBackend())
+    // 凭证桥接的老格式投影含密钥，落应用数据目录（不进可入库同步的共享目录）
+    backends.set('dsh', createDshBackend(
+      () => ({ dshPath: settings.dshPath }),
+      () => resolveDshCredentialsBridge({ dir: app.getPath('userData') })
+    ))
+    backends.set('agy', createAgyBackend())
+    agents = loadAgents()
+
+    taskService = new TaskService({
+      store,
+      issueStore,
+      getAgent: (agentId) => agents.find((agent) => agent.id === agentId)
+    })
+
+    runner = new TaskRunner(store, backends, () => ({
+      concurrency: settings.concurrency,
+      mode: settings.mode,
+      notify: settings.notifyOnDone,
+      workerConcurrency: settings.workerConcurrency,
+      turnIdleTimeoutMs: settings.turnIdleTimeoutMs,
+      permissionTimeoutMs: settings.permissionTimeoutMs,
+      maxRetryAttempts: settings.maxRetryAttempts,
+      retryBackoffMs: settings.retryBackoffMs,
+      maxHandoffChain: settings.maxHandoffChain,
+      delegateMaxRounds: settings.delegateMaxRounds,
+      delegateMaxTotalRounds: settings.delegateMaxTotalRounds,
+      delegateMaxDepth: settings.delegateMaxDepth,
+      doomLoopThreshold: settings.doomLoopThreshold,
+      consultEnabled: settings.consultEnabled,
+      maxGlobalClonesPerLeader: settings.maxGlobalClonesPerLeader,
+      maxWorkspaceClonesPerLeader: settings.maxWorkspaceClonesPerLeader,
+      maxCouncilsPerTask: settings.maxCouncilsPerTask
+    }), (task) => notifyTaskChanged(task), {
+      send: (channel, payload) => mainWindow?.webContents.send(channel, payload),
+      onTaskEvent: (taskId, event) => goalController?.onTaskEvent(taskId, event),
+      notify: (task, what, body) => {
+        try {
+          if (!Notification.isSupported()) return
+          const notification = new Notification({ title: `任务${what}: ${task.title}`, body: (body || '').slice(0, 180) })
+          notification.on('click', () => {
+            mainWindow?.show()
+            mainWindow?.focus()
+            mainWindow?.webContents.send('task:focus', task.id)
+          })
+          notification.show()
+        } catch {}
+      }
+    })
+    const broadcastAgents = (list: Agent[]) => {
+      mainWindow?.webContents.send('agents:updated', list)
+    }
+    const workerReviewStore = new WorkerReviewStore(app.getPath('userData'))
+    const agentRevisionStore = new AgentRevisionStore(app.getPath('userData'))
+    const teamEvolution = new TeamEvolutionService({
+      getAgents: () => agents,
+      commitAgents: (next) => {
+        agents = saveAgents(next.filter((agent) => backends.has(agent.backend)))
+        broadcastAgents(agents)
+        return agents
+      },
+      reviewStore: workerReviewStore,
+      revisionStore: agentRevisionStore,
+      newId: newAgentId
+    })
+
+    runner.attachTeam(() => agents)
+    runner.attachSharedDir(() => resolveSharedDir())
+    runner.attachTeamEvolution(teamEvolution)
+    runner.attachTaskService(taskService)
+    const innerCouncilStore = new InnerCouncilStore(app.getPath('userData'))
+    innerCouncil = new InnerCouncilService({
+      store: innerCouncilStore,
+      taskStore: store,
+      getAgents: () => agents,
+      listBackends: () => [...backends.keys()],
+      createCouncilMemberTask: (input) => taskService.createTask({
+        title: input.title,
+        prompt: input.prompt,
+        workdir: input.workdir,
+        backend: input.backend,
+        ...(input.thinking ? { thinking: input.thinking } : {}),
+        ...(input.thinkingSource ? { thinkingSource: input.thinkingSource } : {}),
+        ...(input.thinkingReason ? { thinkingReason: input.thinkingReason } : {}),
+        parentTaskId: input.parentTaskId,
+        suppressIssue: input.suppressIssue,
+        trigger: input.trigger,
+        unavailableReason: input.unavailableReason,
+        council: input.council
+      }, 'meeting'),
+      enqueueTask: (task) => runner.enqueue(task),
+      followUpTask: (taskId, content, opts) => runner.followUp(taskId, content, opts),
+      cancelTask: (taskId) => runner.cancel(taskId),
+      supportsResume: (backendId) => backends.get(backendId)?.supportsResume === true,
+      supportsMemoryTools: (backendId, workdir) => backends.get(backendId)?.delegationTransport === 'mcp'
+        && process.env.AGENTDECK_DELEGATION_TRANSPORT?.trim().toLowerCase() !== 'prompt'
+        && !!resolveSharedDir()
+        && !!workdir.trim(),
+      onUpdated: (council) => mainWindow?.webContents.send('councils:updated', council),
+      onDeleted: (councilId) => mainWindow?.webContents.send('councils:deleted', councilId)
+    })
+    innerCouncil.recover()
+    runner.attachInnerCouncil(innerCouncil)
+    agentSessions = new AgentSessionRegistry({ store, taskService, runner, getAgents: () => agents })
+    runner.attachConsult(async ({ sourceTaskId, call, depth }) => {
+      const source = store.get(sourceTaskId)
+      const target = agentSessions.resolve(call.to, source?.agentId)
+      if (!target || target.backend.toLowerCase() === 'dsh') return `未找到可咨询的队长：${call.to}`
+      if (depth >= 1) return '咨询深度已达上限；请基于当前信息自行判断。'
+      const sourceName = agents.find((agent) => agent.id === source?.agentId)?.name ?? '队长'
+      const result = await agentSessions.followUp(target.id,
+        consultRequestPrompt(sourceName, call.prompt),
+        { collectFinal: true, consultDepth: depth + 1 })
+      return result.ok ? (result.finalText ?? '（对方未返回文字意见）') : `咨询失败：${result.error ?? '未知错误'}`
+    })
+    runner.attachInvestigate(async ({ sourceTaskId, call, depth }) => {
+      if (depth >= 1) return '调查深度已达上限；请基于已有信息判断。'
+      const child = await runner.spawnInvestigateChild(sourceTaskId, call)
+      if (!child) return `调查未能接单：${call.to}`
+      const deadline = Date.now() + 10 * 60 * 1000
+      for (;;) {
+        const current = store.get(child.id)
+        if (!current) return `调查任务已消失：${child.id}`
+        if (current.status === 'done') return current.result ?? '（调查没有返回文字）'
+        if (current.status === 'failed' || current.status === 'cancelled') return `调查任务 ${current.status}：${current.error ?? '无最终报告'}`
+        if (Date.now() >= deadline) return `调查任务超时：${child.id}`
+        await new Promise((resolve) => setTimeout(resolve, 500))
+      }
+    })
+    meetingController = new MeetingController({
+      store: new MeetingStore(app.getPath('userData')),
+      offices: agentSessions,
+      getAgents: () => agents,
+      taskService,
+      startTask: (taskId) => {
+        // 与「▶ 启动」按钮、拖动启动共用同一次捕获身份的准备工作
+        const started = prepareManualTaskStart(store, taskId)
+        if (!started) return
+        runner.enqueue(started)
+      },
+      issueExists: (issueId) => !!issueStore.get(issueId),
+      taskStore: store,
+      getIssueTask: (issueId) => {
+        const issue = issueStore.get(issueId)
+        return issue ? store.get(issue.taskId) : undefined
+      },
+      isFreshIssue: (issueId) => {
+        const issue = issueStore.get(issueId)
+        const task = issue ? store.get(issue.taskId) : undefined
+        return !!task && task.status === 'queued' && task.parked === true && !task.startedAt && !task.runId
+          && (task.eventCount ?? 0) === 0 && issueStore.comments(issueId).length === 0
+          && issueStore.runs(issueId).length === 0
+      },
+      onTaskUpdated: (task) => runner.pushTask(task.id),
+      addIssueComment: (issueId, content, authorId, meetingId, sourceTurnId) => {
+        const comment = issueStore.addComment(issueId, content, { type: authorId === 'user' ? 'user' : 'agent', id: authorId ?? 'meeting' }, { meetingId, sourceTurnId })
+        if (!comment) throw new Error('会议评论镜像未写入')
+      },
+      cancelTask: (taskId) => runner.terminateTask(taskId),
+      deleteTaskData: async (meeting, tasks) => {
+        const matchesStoppedTask = (task: Task): boolean => {
+          const current = store.get(task.id)
+          return !!current && current.meetingId === meeting.id && !current.gitOperation
+            && ['done', 'failed', 'cancelled'].includes(current.status)
+            && store.matches(task.id, { runId: task.runId, executionOwner: task.executionOwner })
+        }
+        if (!tasks.every(matchesStoppedTask)) return { ok: false, error: '会议执行归属已变化，未清理任务与日志' }
+        if (meeting.ownsIssue && store.list().some((task) => task.issueId === meeting.issueId && task.meetingId !== meeting.id)) {
+          return { ok: false, error: 'Issue 存在不属于会议的执行，已保留历史，不能整单删除' }
+        }
+        const roots = new Set<string>()
+        for (const task of tasks) {
+          if (task.worktree?.repoDir) roots.add(task.worktree.repoDir)
+          else if (task.workdir) {
+            const root = await resolveRepositoryRoot(task.workdir)
+            if (root) roots.add(root)
+          }
+          if (task.worktree) {
+            const reclaimed = await reclaimWorktree(task.worktree.path, {
+              deleteBranch: true,
+              expectedOwnerTaskId: task.worktree.ownerTaskId,
+              expectedGenerationId: task.worktree.generationId,
+              beforeReclaim: async (workdir) => matchesStoppedTask(task)
+                && await runner.releaseWorktreeSessions(workdir) && matchesStoppedTask(task)
+            })
+            if (!reclaimed.ok) return { ok: false, error: `会议工作树尚未安全回收：${task.worktree.path}` }
+          }
+        }
+        const deleted = await taskService.deleteTerminalCascade(tasks.map((task) => task.id), (taskId) => runner.forget(taskId),
+          (current) => current.every((task) => tasks.some((captured) => captured.id === task.id && matchesStoppedTask(captured))))
+        if (!deleted) return { ok: false, error: '会议任务状态或归属已变化，请重试删除' }
+        deleteReportCopies([...roots], deleted)
+        for (const taskId of deleted) mainWindow?.webContents.send('task:deleted', taskId)
+        return { ok: true }
+      },
+      deleteMeetingComments: (meetingId) => issueStore.deleteMeetingComments(meetingId),
+      deleteIssue: (issueId) => { issueStore.deleteIssue(issueId) }
+    })
+    runner.attachMeetingGuard((task: Task) => meetingController.canRunTask(task))
+    meetingController.recover()
+    meetingController.subscribe((meeting) => mainWindow?.webContents.send('meetings:updated', meeting))
+    // Issue 评论统一中继（全文层统一降级出口）：评论未送达（Issue 不存在）= warn + 任务事件 + 推送，
+    // 重启续报/审核备注/停放通知三处共用，绝不静默丢
+    const issueRelay: IssueRelayChannels = {
+      addComment: (issueId, text, author) => issueStore.addComment(issueId, text, author ?? { type: 'agent', id: 'relay' }),
+      appendEvent: (taskId, event) => store.appendEvent(taskId, event),
+      pushEvent: (taskId, event) => runner.pushEvent(taskId, event)
+    }
+    // 启动对账：执行只活在主进程内存里，快照里遗留的 running 只有在**执行身份被证实
+    // 已死**时才是僵尸——活跃或身份不可读的运行一律保留（租约过期不是死亡证据）。
+    // 接管统一走 store.recoverDeadRuns：锁外探活、锁内按捕获身份条件提交，每个死运行
+    // 只认领一次；日志尾部按捕获运行绑定，替换运行之前的旧日志不能决定它的结论。
+    // dispatchHold 子单（建单在翻面前被打断）的磁盘归属核实接线 setWorktreeOwner。
+    // 整体兜底：启动对账跑在窗口/IPC 建立之前，绝不允许它把启动炸掉——对账失败只
+    // 降级为遗留任务待手动处理（子单级异常已按单捕获走具名失败路径，这里是最后防线）。
+    try {
+      await reconcileStartupTasks({
+        store,
+        pushEvent: (taskId, event) => runner.pushEvent(taskId, event),
+        enqueue: (task) => runner.enqueue(task),
+        notifyTaskChanged,
+        bindWorktreeOwner: (wtDir, ownerTaskId, expected) => setWorktreeOwner(wtDir, ownerTaskId, expected),
+        relayInterruptedLeader: (stale, kids) => {
+          if (!stale.issueId) return
+          const excerpts = kids.slice(0, 5).map((kid) => `- **${kid.title}**（${kid.status}）：${(kid.result ?? '').slice(0, 400) || '（无最终输出）'}`).join('\n')
+          relayIssueCommentOrEvent(issueRelay, {
+            issueId: stale.issueId,
+            taskId: stale.id,
+            comment: `⚠ 委派报告未送达：领队执行被应用重启打断。以下为队员报告摘要：\n${excerpts}`,
+            fallbackEventText: `⚠ Issue 评论未送达（Issue 不存在），队员报告摘要转投任务时间线：\n${excerpts}`
+          })
+        }
+      })
+    } catch (error) {
+      console.error('[startup] 启动对账失败（应用继续启动，遗留任务保留可手动处理）', error)
+    }
+    const collectKnownWorktreeRepos = () => uniquePathsByKey([
+      ...store.list().map((t) => t.worktree?.repoDir || t.workdir),
+      ...goalStore.list().map((g) => g.workdir),
+      ...automationStore.list().map((a) => a.workdir)
+    ])
+    const repoHasNoTasks = (repoDir: string) => {
+      const rootKey = worktreePathKey(repoDir)
+      const rootPrefix = rootKey.endsWith(path.sep) ? rootKey : `${rootKey}${path.sep}`
+      return !store.list().some((t) => [t.worktree?.repoDir, t.workdir].some((candidate) => {
+        if (!candidate) return false
+        const key = worktreePathKey(candidate)
+        return key === rootKey || key.startsWith(rootPrefix)
+      }))
+    }
+    const makeWorktreeLease = (repoDir: string, owner: string, merge: boolean) => {
+      const claim = store.claimWorktreeCleanup(repoDir, owner, merge)
+      if (claim) return { release: () => { try { store.releaseGitOperation(claim) } catch {} } }
+      if (merge && repoHasNoTasks(repoDir)) return { release: () => {} }
+      return undefined
+    }
+    let worktreeMaintenanceBusy = false
+    const INTEGRATED_WORKTREE_IDLE_TTL_MS = 24 * 60 * 60 * 1000
+    const runWorktreeMaintenancePass = async ({ startup }: { startup: boolean }) => {
+      if (quitting || worktreeMaintenanceBusy) return
+      worktreeMaintenanceBusy = true
+      try {
+        if (!startup) {
+          await evictIdlePoolEntries().catch(() => {})
+        }
+        for (const dir of collectKnownWorktreeRepos()) {
+          if (quitting) break
+          try {
+            const allTasks = store.list()
+            const report = await sweepWorktrees(dir, (owner, worktree) => shouldKeepTaskWorktree(allTasks, dir, owner, worktree, { maxIntegratedIdleMs: INTEGRATED_WORKTREE_IDLE_TTL_MS }), {
+              beforeReclaim: (wtDir) => runner.releaseWorktreeSessions(wtDir),
+              claimWorktree: (owner, merge) => makeWorktreeLease(dir, owner, merge)
+            })
+            for (const failure of report.failed) store.noteWorktreeCleanupFailure(dir, failure)
+            const taskByWtKey = new Map<string, Task>()
+            for (const item of allTasks) {
+              if (item.worktree) taskByWtKey.set(worktreePathKey(item.worktree.path), item)
+            }
+            for (const metadata of listWorktreeMetadata(dir)) {
+              const task = taskByWtKey.get(worktreePathKey(metadata.path))
+              if (task && task.worktree && (metadata.ownerTaskId === task.id || metadata.cleanupStatus !== 'pooled') && task.worktree.cleanupStatus !== metadata.cleanupStatus) {
+                store.update(task.id, { worktree: metadata })
+              }
+            }
+          } catch {}
+          if (startup) {
+            void sweepReportCopies(dir, (id) => !!store.get(id)).catch(() => {})
+          }
+        }
+      } finally {
+        worktreeMaintenanceBusy = false
+      }
+    }
+    // 启动对账完成后再后台清扫遗留 worktree（避免早于启动对账误触孤儿状态）
+    void runWorktreeMaintenancePass({ startup: true })
+    worktreeMaintenanceTimer = setInterval(() => void runWorktreeMaintenancePass({ startup: false }), 30 * 60 * 1000)
+    worktreeMaintenanceTimer.unref?.()
+    presets = loadPresets()
+    runner.attachPresets(() => presets)
+    triageBroker = new TriageBroker()
+    runner.attachTriage((input) => assessTaskThinking({
+      agents,
+      presets,
+      backends,
+      mode: settings.mode,
+      sharedDir: resolveSharedDir(),
+      homedir: app.getPath('home'),
+      timeoutMs: settings.triageTimeoutMs
+    }, input))
+    runner.attachIssueOps({
+      reviewStatus: (childId, verdict, note) => {
+        const child = store.get(childId)
+        if (!child) return
+        if (child.agentId) {
+          const parent = child.parentTaskId ? store.get(child.parentTaskId) : undefined
+          const workerAgent = agents.find((a) => a.id === child.agentId)
+          const wsKey = deriveWorkspaceKeySync(parent?.workdir || child.workdir, child.worktree?.repoDir)
+          workerReviewStore.record({
+            leaderId: parent?.agentId ?? '',
+            workerId: child.agentId,
+            workerName: workerAgent?.name ?? child.backend,
+            childTaskId: child.id,
+            childTitle: child.title,
+            ...(wsKey ? { workspaceKey: wsKey } : {}),
+            verdict,
+            ...(note ? { note } : {}),
+            ...(child.thinking ? { thinking: child.thinking } : {}),
+            ...(child.worktree ? { isolatedWorktree: true } : {})
+          })
+        }
+        if (!child.issueId) return
+        // 机器收口通道：审核裁决直达终态/受阻，不走人工流转矩阵
+        issueStore.settleWorkflow(child.issueId, verdict === 'pass' ? 'done' : 'blocked')
+        if (note) {
+          // 审核备注走统一中继：评论未送达（Issue 不存在）降级为子任务事件留痕
+          relayIssueCommentOrEvent(issueRelay, {
+            issueId: child.issueId,
+            taskId: childId,
+            comment: `审核${verdict === 'pass' ? '通过' : '退回'}：${note}`,
+            fallbackEventText: `⚠ 审核评论未送达（Issue 不存在）；审核${verdict === 'pass' ? '通过' : '退回'}：${note}`,
+            author: { type: 'agent', id: 'reviewer' }
+          })
+        }
+        publishIssueUpdate(child)
+      },
+      addIssueComment: (issueId, text) => {
+        return issueStore.addComment(issueId, text, { type: 'agent', id: 'relay' })
+      }
+    })
+
+    /** Single creation path for user issues, automation runs, and legacy tasks. */
+    const createTask = (input: CreateTaskInput, trigger: RunTrigger = 'assignment') => taskService.createTask(input, trigger)
+
+    // Goals reuse the existing TaskRunner/Issue projection.  The controller is
+    // intentionally installed after createTask so every compatibility run uses
+    // the same creation path and retains the existing task/JSONL contract.
+    goalController = new GoalController(goalStore, {
+      createTask: (input) => taskService.createTask({
+        title: input.title,
+        prompt: input.prompt,
+        workdir: input.workdir,
+        backend: input.backend,
+        agentId: input.agentId,
+        ...(input.thinking ? { thinking: input.thinking } : {}),
+        ...(input.thinkingSource ? { thinkingSource: input.thinkingSource } : {}),
+        ...(input.thinkingReason ? { thinkingReason: input.thinkingReason } : {}),
+        issueId: input.issueId,
+        goalId: input.goalId,
+        phaseIndex: input.phaseIndex,
+        dedupeKey: input.dedupeKey,
+        startNow: input.startNow
+      }, input.trigger),
+      doomLoopThreshold: () => settings.doomLoopThreshold,
+      maxRetryAttempts: () => settings.maxRetryAttempts,
+      verifyAcceptance: (goal, task) => verifyAcceptance(goal, task),
+      enqueueTask: (task) => runner.enqueue(task),
+      startTask: (task) => {
+        return prepareManualTaskStart(store, task.id) ?? store.get(task.id) ?? task
+      },
+      cancelTask: (taskId) => runner.cancel(taskId),
+      listTasks: () => store.list(),
+      continueTask: (taskId, content, opts) => runner.followUp(taskId, content, opts),
+      isAutoThinking: (agentId) => !!agentId && agents.find((agent) => agent.id === agentId)?.thinking === 'auto',
+      onGuard: (goal, reason, detail) => {
+        const task = store.list().find((candidate) => candidate.goalId === goal.id)
+        if (!task) return
+        const event = store.appendEvent(task.id, {
+          ts: Date.now(),
+          kind: 'status',
+          text: `Goal guard ${reason}: ${detail}`,
+          data: { stopReason: reason, goalId: goal.id }
+        })
+        if (event) runner.pushEvent(task.id, event)
+      },
+      finalizeIssue: (issueId) => {
+        const issue = issueStore.get(issueId)
+        if (!issue) return
+        // 机器收口：finalize 直达已完成（等价旧行为，矩阵只约束人工通道）
+        issueStore.settleWorkflow(issueId, 'done')
+        const task = store.get(issue.taskId)
+        if (task) publishIssueUpdate(task)
+      }
+    })
+    goalController.subscribe((goal) => mainWindow?.webContents.send('goals:updated', goal))
+    // An active goal must never resume silently after an application restart.
+    goalController.recover(store.list())
+
+    // 阶段接力（<continue>）：同一 Issue 上创建后继执行——新会话硬切，简报为唯一携带物
+    runner.attachContinue(({ sourceTaskId, issueId, brief, start, thinking, thinkingSource, thinkingReason }) => {
+      const source = store.get(sourceTaskId)
+      if (!source) return null
+      const resolved = taskService.resolveHandoffTask({ sourceTaskId, issueId, brief, start, thinking, thinkingSource, thinkingReason })
+      if (!resolved) return null
+      const { task, created } = resolved
+      if (!created) {
+        notifyTaskChanged(task)
+        return task
+      }
+      if (!task.parked && task.status === 'queued') runner.enqueue(task)
+      else {
+        notifyTaskChanged(task)
+        // 停放的后继对用户是隐形的（调度泵与重启对账都跳过 parked）——落一条 Issue 评论
+        // 把"等你启动"喊到用户看得到的地方，而不是只留在旧执行的时间线尾部。
+        // Only a newly created successor gets a visible handoff notice.
+        if (task.parked && task.issueId) {
+          const firstLine = task.prompt.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? task.title
+          // 停放通知走统一中继：评论未送达（Issue 不存在）降级为后继任务事件留痕
+          relayIssueCommentOrEvent(issueRelay, {
+            issueId: task.issueId,
+            taskId: task.id,
+            comment: `⏸ 阶段接力已备好：${firstLine.slice(0, 80)}——下一阶段在等你启动（打开该 Issue 的最新执行，点「▶ 启动」）`,
+            fallbackEventText: `⚠ 停放通知未送达（Issue 不存在）：阶段接力已备好，等用户启动`,
+            author: { type: 'agent', id: source.agentId ?? 'relay' }
+          })
+        }
+      }
+      return task
+    })
+
+    // 【待定】自动化功能未经完整设计（照搬实现后未迭代），已知缺口：
+    // 1) workdir 为空/失效时 zcode 后端兜底到 os.tmpdir()，Agent 在空目录里空跑（表单却标注"可选"）
+    // 2) output='run_only' 带 suppressIssue，渲染层无任何界面展示这类任务，结果不可见
+    // 3) Automation 只存 lastRunAt/nextRunAt，无运行历史、无上次成功/失败状态，运行记录与自动化脱钩
+    // 4) update 改间隔不重算 nextRunAt（tick 已加单自动化重叠保护，跳过仍在排队/运行中的轮次）
+    // 修复方向：workdir 必填校验、run_only 结果回写自动化、task 加 automationId 归组历史
+    const activeAutomationTasks = new Map<string, string>()
+    const runAutomation = (id: string) => {
+      const automation = automationStore.get(id)
+      if (!automation || !automation.enabled || !automation.prompt.trim()) return null
+      const prevTaskId = activeAutomationTasks.get(id)
+      const prevTask = prevTaskId ? store.get(prevTaskId) : undefined
+      if (prevTask && (prevTask.status === 'queued' || prevTask.status === 'running')) return null
+      const agent = agents.find((item) => item.id === automation.agentId)
+      const task = createTask({ title: automation.name, prompt: automation.prompt, workdir: automation.workdir, backend: agent?.backend, ...(agent ? { agentId: agent.id } : {}), ...(automation.output === 'run_only' ? { suppressIssue: true } : {}) }, 'autopilot')
+      activeAutomationTasks.set(id, task.id)
+      automationStore.markRun(id)
+      runner.enqueue(store.get(task.id)!)
+      return store.get(task.id) ?? null
+    }
+    let automationBusy = false
+    const automationTick = () => {
+      automationBusy = true
+      try {
+        const now = Date.now()
+        for (const automation of automationStore.list()) if (automation.enabled && (automation.nextRunAt ?? now) <= now) runAutomation(automation.id)
+      } finally {
+        automationBusy = false
+      }
+    }
+    automationTimer = setInterval(automationTick, 15_000)
+    automationTick()
+
+    // 自动化 tick 临界区迁入 Issue 管线在途源：空闲判定单点化（不再各自组合布尔）
+    runner.pipeline.addSource({ label: 'automation', size: () => (automationBusy ? 1 : 0) })
+
+    // 热更状态机装配（§5.1 UpdaterDeps 注入；空闲门控 = runner.isIdle 单点，automation 已入管线）
+    hotUpdater = new HotUpdater({
+      getWindow: () => mainWindow,
+      isMainIdle: () => runner.isIdle(),
+      relaunchForUpdate: (version) => {
+        quitting = true
+        // 剥离上一轮热更参数再补新值：逐轮累积会让后续实例带着一堆陈旧的
+        // --agentdeck-hot-applied/--relaunch-retry 启动，干扰取锁重试环与状态上报
+        const stale = new Set(['--agentdeck-hot-applied', '--agentdeck-relaunch-retry', '--agentdeck-hot-fallback'])
+        const cleanArgs: string[] = []
+        const rest = process.argv.slice(1)
+        for (let i = 0; i < rest.length; i++) {
+          if (stale.has(rest[i])) {
+            if (rest[i] === '--agentdeck-hot-applied') i++ // 跳过其版本值参数
+            continue
+          }
+          cleanArgs.push(rest[i])
+        }
+        app.relaunch({ args: [...cleanArgs, '--agentdeck-hot-applied', version, '--agentdeck-relaunch-retry'] })
+        app.quit()
+      },
+      settings: () => settings,
+      getUserDataDir: () => app.getPath('userData'),
+      getShellVersion: () => app.getVersion(),
+      getAppDir: () => (app.isPackaged ? path.dirname(process.execPath) : null),
+      quitForShellUpdate: () => {
+        quitting = true
+        app.quit()
+      }
+    })
+
+    subscriptionManager = createElectronSubscriptionManager()
+
+    registerIpcHandlers({
+      getWindow: () => mainWindow,
+      get settings() { return settings },
+      setSettings: (next) => {
+        settings = saveSettings(next)
+        applyWindowChrome(mainWindow, settings.theme)
+      },
+      get sharedDir() { return resolveSharedDir() },
+      store,
+      runner,
+      issueStore,
+      goalController,
+      meetingController,
+      automationStore,
+      backends,
+      zcode,
+      sidecar: sidecarManager,
+      updates: hotUpdater,
+      triageBroker: triageBroker ?? undefined,
+      subscriptions: subscriptionManager ?? undefined,
+      workerReviewStore,
+      agentRevisionStore,
+      teamEvolution,
+      broadcastAgents,
+      innerCouncil: innerCouncil ?? undefined,
+      get agents() { return agents },
+      set agents(value) { agents = value },
+      get presets() { return presets },
+      set presets(value) { presets = value },
+      createTask,
+      runAutomation,
+      publishIssueUpdate
+    })
+  } finally {
+    // 数据面终态（含中途失败）必放行就绪屏障：初始化抛错时渲染层立即拿到真实的
+    // 「handler 未注册」错误，而不是假死到 preload 的 30s 超时兜底
+    resolveStoresReady()
+  }
+
+  const stopRetention = startIssueRetention({
+    store, issueStore, taskService,
+    activeGoalIssueIds: () => new Set(goalStore.list().filter((goal) => !['completed', 'cancelled'].includes(goal.status)).map((goal) => goal.issueId)),
+    activeMeetingIssueIds: () => new Set(meetingController.list().filter((meeting) => meeting.status === 'active' || meeting.status === 'waiting_user').map((meeting) => meeting.issueId)),
+    forget: (id) => runner.forget(id),
+    reclaimWorktrees: async (tasks) => {
+      for (const item of collectWorktreeReclaims(tasks)) {
+        await removeWorktree(item.worktreePath, item.ownerTaskId, (w) => runner.releaseWorktreeSessions(w)).catch(() => false)
+      }
+    },
+    eventLog: new EventLog(path.join(app.getPath('userData'), 'issues', 'retention.jsonl')),
+    onTaskDeleted: (id) => {
+      innerCouncil?.deleteForTasks([id])
+      mainWindow?.webContents.send('task:deleted', id)
+    }
+  })
+  app.once('before-quit', stopRetention)
+
+  // 热更：relaunch 回带参数 → 记录刚应用版本并在 1.5s 内提前复核（常态 10s + 6h 定时），
+  // 让用户第一时间看到「已全部更新完成」的明确结论（§1.2 / §7.2 步 11）
+  const appliedIndex = process.argv.indexOf('--agentdeck-hot-applied')
+  const appliedVersion = appliedIndex >= 0 ? process.argv[appliedIndex + 1] : undefined
+  if (appliedVersion) hotUpdater.notifyApplied(appliedVersion)
+  hotUpdater.startPeriodicCheck(appliedVersion ? 1_500 : 10_000, 6 * 60 * 60 * 1000)
+  // 壳替换残留清扫（§5.4）：后台延迟执行，被占用的 .old-<ts> 留待下次启动
+  if (app.isPackaged) {
+    const appDir = path.dirname(process.execPath)
+    setTimeout(() => {
+      try {
+        sweepOldShellDirs(appDir)
+      } catch { /* 清扫失败无碍，下次再试 */ }
+    }, 5_000)
+  }
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow()
+  })
+}
+
+app.whenReady().then(() => {
+  // 未取得单实例锁的实例不初始化（§7.1；正常路径已 app.quit，此处是竞态兜底）
+  if (!hasInstanceLock) return
+  void initMain()
+})
+
+app.on('before-quit', (event) => {
+  quitting = true
+  if (quitReady) return
+  event.preventDefault()
+  if (quitInProgress) return
+  quitInProgress = true
+  if (automationTimer) clearInterval(automationTimer)
+  if (worktreeMaintenanceTimer) clearInterval(worktreeMaintenanceTimer)
+  hotUpdater?.stop()
+  void (async () => {
+    // 空闲门控挂起的载荷在退出时补应用（§5.1 autoInstallOnAppQuit 语义；翻转指针 + relaunch 已排程）
+    if (hotUpdater?.hasStagedPayload()) await hotUpdater.applyStagedOnQuit()
+    await runner?.shutdown()
+    triageBroker?.shutdown()
+    triageBroker = null
+    subscriptionManager?.dispose()
+    subscriptionManager = null
+    await sidecarManager?.stop()
+    store?.flush()
+  })().finally(() => {
+    quitReady = true
+    app.quit()
+  })
+})
+
+app.on('window-all-closed', () => {
+  // Keep the main process (and its runner) alive when the renderer window is
+  // closed. A later window can reconnect to the same in-process state; only an
+  // explicit application quit should tear down execution.
+})
+
+app.on('will-quit', () => {
+  // 托盘图标随进程销毁，否则 Windows 上会残留幽灵图标直到鼠标划过
+  try { tray?.destroy() } catch {}
+  tray = null
+})

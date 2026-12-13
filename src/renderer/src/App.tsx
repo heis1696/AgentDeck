@@ -1,4 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
+import { AlarmClock, Command, FolderKanban, Gauge, Kanban, Layers, ListTodo, Moon, PictureInPicture2, Plus, Search, Settings, ShieldCheck, Sun, Users } from 'lucide-react'
 import { bridge, useIssues, useSettings, useTasks, waitForTaskListed } from './api'
 import {
   quotaWidgetGetState,

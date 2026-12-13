@@ -273,10 +273,14 @@ function openUsageView(): void {
   if (!mainWindow || mainWindow.isDestroyed()) {
     createWindow()
     mainWindow?.webContents.once('did-finish-load', () => {
+      mainWindow?.webContents.send('app:navigate', 'subscriptions')
     })
     return
   }
   focusMainWindow()
+  mainWindow.webContents.send('app:navigate', 'subscriptions')
+}
+
 function createWindow() {
   const themeSource: 'dark' | 'light' | 'system' =
     settings?.theme === 'dark' || settings?.theme === 'light' ? settings.theme : 'system'

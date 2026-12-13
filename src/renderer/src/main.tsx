@@ -20,10 +20,7 @@ import './polish/confirm.css'
 import './polish/triage-bar.css'
 import './polish/council.css'
 import './polish/workbench.css'
-<<<<<<< HEAD
 import './polish/family-relay.css'
-=======
->>>>>>> agentdeck/t_mxkvp5cg_a52d6fd5c44b_c5
 import './polish/quota-widget.css'
 
 // 渲染页没有 process：平台语义（sharedPathKey 的 win32 折叠/posix 精确分支）只能
