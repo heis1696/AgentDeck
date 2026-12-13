@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+### 修复
+
+- **合并清账（本轮全量审查）**：几轮自动化合并带入的缺陷全部收口——`delegate.ts` 全文双落循环补回 `call` 定义（追问轮副本的轮次后缀依赖本单派单元数据）、`McpContextSnapshot` 补 `followableChildren` 字段、preload `familyNotes` 块补尾逗号、`task-service` / `api` / `preload` 的冲突标记按超集侧归并（`completeBackgroundWait` 与 FamilyNote 类型不再丢），并清掉误提交的临时对照文件 `head-index.tmp`；当前 `src/`、`docs/`、`scripts/` 已无残留冲突标记。
+- **MCP 追问子单 `agentdeck_followup_worker` 阶段 2 加固**：新增专项冒烟 `scripts/smoke-delegate-followup.mjs`（9 个场景：追问复用原会话与原工作分支线性追加、追问轮次 stat 与累积 diff、同回合重复 prompt 去重 + 同单并发互斥、不支持续聊后端的诚实拒因、`resumeRequiresSameCwd` 两类后端分流、fail 废弃单不进集成、报告副本轮次版本化（`<id>.md` 与 `<id>__t2.md`）及 `deleteReportCopies` / `sweepReportCopies` GC、`WorkerReviewStore` 同单追问翻盘只留一条战绩、预算闸拒追问）。
+- **待发送队列「立即发送」的两个竞态**：`sendFollowUpNow` 在「前置校验 → 安全中断」之间原回合恰好自然结束时不再误报中断失败，改为直接落入续聊，`itemId` 条目不丢失（`runner.ts:3684`）；提前失败返回会消耗单号，追问轮副本的轮次后缀与单号顺延改按已报告子单之后计，不再串位（`delegate.ts:1123`、`delegate.ts:1136`）。
+- **`cancel()` 与新回合起点清理后台等待态**：取消、失败落库、终态收口与新回合开工统一清 `backgroundWait`（`runner.ts:691`、`task-finalizer.ts:89`、`execution/turn-events.ts:271`），后台等待横幅不再挂在前一回合的残留快照上。
+- **agy 切号收尾**：`agy-account:switch-cancel` 即时结算会话（`finish(session, 'cancelled')` 并落状态广播），应用退出前 `dispose()` 清残留登录进程与定时器，授权页由主进程 `shell.openExternal` 代开并带 `login_hint`（`src/main/ipc/agy-account.ts:48`）。
+- **配额小窗文案与用量页接线**：小窗冲突文案按订阅页收敛（「打开订阅管理页」/「打开订阅页接入」，不再出现「用量页接入」双口径），`UsageView` 补齐 import 后用量页恢复正常渲染。
+- **文档补全**：`docs/graph/INVENTORY.md` 附录 A 恢复 `6799d23` 合并冲突误删的 2026-12-13 六条登记，并补追问子单 `smoke-delegate-followup` 一条；`docs/API.md` 补 `quota-widget:*`、`app:navigate`、`family-notes:*`、`tasks:followup-queue-*`、`tasks:followup-send-now`、`tasks:complete-bg-wait` 六组 IPC（§10）；`CHANGELOG.md` 合并本节重复的 `### 新增` 标题并补 0.34.0 漏记的两项修复。
+
 ## [0.34.0] - 2026-12-13
 
 > GitHub 镜像基座切换：本节汇总热更通道 v0.26.1 → v0.33.0 已发布的全部增量（安装包用户此前停留在 v0.27.1）。
@@ -15,10 +25,7 @@
 - **订阅独立页 + 桌面悬浮配额小窗**：订阅从用量页拆出独立视图（按服务商分组折叠、组头可扩展 CLI 控制槽）；配额小窗为独立渲染树（`?window=quota-widget` 分流挂载）——close 只藏不销毁、ready-to-show 状态收敛杜绝重放过期 hide、几何持久化与显示器 workArea 钳制、全局快捷键占用降级；侧栏入口/命令面板/用量页跳转全接。`smoke:quota-widget` / `smoke:ui-quota-widget`。
 - **派单失败提前返回（反馈落地）**：派发批内若有子单提前失败，失败单先行回灌供领队及时处理，其余在途子单继续推进不阻塞；派发工具文案同步（`prompts/host`）。
 
-### 新增
-
 - **家族接力笔记 + 接力结论横幅（family relay）**：跨任务家族的接力笔记层（`family-notes.ts` + `FamilyNotesPane`，方案见 `docs/plan/family-relay-notes.md`）——家族内多任务共享交接上下文；任务收尾产出「接力结论」以 `RelayConclusionBanner` 横幅呈现（`relay-conclusion.ts`），后继任务开工即得前序结论。配套 `family-relay.css` 与 `smoke:family-relay`。
-
 
 - **订阅用量：DeepSeek 账户余额**：用量页订阅面板支持添加 DeepSeek API Key 账号，按官方 `GET https://api.deepseek.com/user/balance`（Bearer Key）只读余额，账号卡展示「账户余额」（总额 + 充值/赠金明细，多币种并列，`is_available:false` 时标注余额不足），随订阅配额每 30 分钟自动刷新；API 预设探测对 `api.deepseek.com` 端点额外回填余额（与 OpenRouter 同一展示位）。无滚动窗口、不参与危险线告警；`smoke:usage-subscriptions` 扩写解析、请求头、错误脱敏与预设探测断言。
 - **agy CLI 账号快捷切换**：用量页订阅面板新增「agy CLI 当前账号」，Antigravity 订阅账号卡片上标「使用中」或给「切换到此账号」；切换走官方命令路线（`agy logout` → `agy login --no-browser`，授权码经 stdin 写回），不读写 agy 凭据存储、不注入 token、不做任何自动轮换。授权页由主进程代开并带 `login_hint` 预选目标账号；当前已是目标账号时不登出；有 agy 任务运行时拒绝切换；会话闲置 10 分钟自动取消。新增 `agy-account:*` IPC 与 `smoke:agy-account`（并入 `smoke:all`）。每次切换需在浏览器完成一次 Google 授权。
@@ -42,6 +49,8 @@
 - **dsh 单子派了就报错**：11-30 的提交把 ACP 组合里 `llm-deepseek` 的默认 `reasoningEffort` 从 `max` 改成了 `medium`，而 dsh（0.1.x）只认 `off | high | max`——插件加载失败后桥被静默销毁，症状拖到建会话或首个 prompt 才以 `the ACP bridge has been disposed` / `回合已取消` 炸出；与思考强度设置无关，所有 dsh 单中招。现默认恢复 `max`，档位映射收进 `dshThinkingEnv`（low/medium 就近落 high，off 同时置 thinking=disabled + effort=off），冒烟按 dsh 的 schema 校验映射表。另补一层兜底：握手成功但首回合在连接层失败（桥被销毁 / prompt 被丢弃）时按启动失败降级 headless 重跑，不再整单失败（模型层失败、已产出文本、用户停手、续聊回合都不降级），并修掉首回合失败后 ACP 进程无人回收的泄漏。
 - **看板卡片拖拽「失效」**：拖拽一开始，空的旁路列（待梳理 / 受阻 / 已取消）会从药丸强制展开成整列，列整体横移，松手时落点已不是瞄准的那一列。现拖拽期间列布局保持不动，药丸本身就是合法落点（可直接拖进去）；非法落点松手后提示原因，不再无声无息。
 - **偶发 `EPERM: operation not permitted, rename … index.json…tmp`**：原子写在 Windows 上改名时，目标文件或刚写完的临时文件正被别的句柄占用（并发读取、杀毒 / 搜索索引扫描新文件）就会报这个错，一次索引落盘因此失败。现对 `EPERM` / `EACCES` / `EBUSY` / `ENOTEMPTY` 做短退避重试（20ms 起、共 5 次），重试用尽才抛出，目标文件自始至终不被破坏。
+- **执行记录时间与真实时间口径对齐**：执行日志时间戳过去取 UTC 的 `toISOString().slice(11, 19)`，比本地时钟整整差一个时区（8 小时）——`TurnTimeline` 每条日志与回合头时间都错位。现统一本地时钟 `fmtClockTime` / `fmtFullTime`（`src/renderer/src/api.ts`），完整日期进 `title`；`Turn.startedAt` 还原回合真实起点而不是日志首条，`resolveExecutionDurationMs`（`src/shared/taskflow.ts:108`）统一「挂钟时长」口径——运行/排队中不再透出上一次 Run 残留的 `usage.durationMs` 伪耗时，缺起止戳的历史记录回退显式 durationMs 自愈；回队重试时清残留 `startedAt`（`runner.ts:3022`），`ElapsedTime` 与看板卡不再显示假耗时；队员报告副本的终态时间改为本地时区并带 `(+HH:MM)` 偏移（`src/main/prompts/delegation.ts:359`）。
+- **收起右侧分屏后切窗口又被自动顶开**：分屏「展开」与「桶里已有分页」过去不可区分，重挂载/切页签时把用户刚收起的抽屉重新拉开。现 `interaction-center` 把展开做成一次性信号 `takeReveal(rootId)`——只有新的 `dock.open` 才消费，切页签、切视图、重挂载一律不重开（`src/renderer/src/ui/interaction-center.ts:332`、`TaskDetail.tsx:377`）。
 
 ### 变更
 

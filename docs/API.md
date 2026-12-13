@@ -55,6 +55,8 @@ preload 以 `contextBridge` 暴露，全部经 `ipcRenderer.invoke/on` 与主进
 | `pendingPermissions` | `(taskId) => Promise<PermissionRequest[]>` | 只读待审批快照；旧 preload 可无此方法，渲染层能力检测后使用 |
 | `respondPermission` | `(requestId, optionId, decision: 'allow'\|'deny', requestToken?) => Promise<IpcResult>` | 应答确切权限选项；token 防止旧请求回复命中新请求；超时按设置自动 deny |
 
+> 待发送追问队列与立即发送（`enqueueFollowUp` / `updatePendingFollowUp` / `removePendingFollowUp` / `sendFollowUpNow`）、一键跳过后台等待（`completeBackgroundWait`），以及 `bridge.familyNotes` / `bridge.quotaWidget` / `bridge.onNavigate` 三个新增域，通道与语义详见 §10。
+
 订阅类（返回取消函数）：
 
 | 方法 | 回调参数 | 触发时机 |
@@ -729,3 +731,81 @@ usage、`session.error`、compaction/fork 状态是 durable 事件。若 server 
 - 历史 get-turn/read-turns 缺正文时保持 body 缺失；summary 只是摘要，缺容器/执行关联不推断普通任务、最新 Run 或平台会话。内部执行目录保留，旧 suppressIssue 调查仍走统一可见性判断，不据此迁移可信 meetingId。
 - MeetingIndexSchemaError 表示不受支持的索引 schema；不会用旧备份覆盖。备份/迁移失败及失败 reload 的实例可读但全部写入口拒绝，正文事务也不得先落盘。排除文件故障并重新 reload 后才允许继续；现有备份不可静默覆盖。
 - 升级前索引备份位于 meetings/index.pre-migration.json，区别于随已提交状态更新的 index.json.bak。完整数据回退须另备份 userData 并校验版本语义，不能把该索引备份或 schema 1 可解析当作任意旧版可安全部署。
+
+## 10. 订阅小窗 / 视图导航 / 家族备注 / 待发送追问（0.34.0 文档补齐）
+
+> 2026-12-13 文档审查增补：以下六组通道在主进程与 preload 均已上线，本篇正文长期缺记，现按 `src/preload/index.ts`、`src/main/ipc/` 与 `src/shared/contracts.ts` 实况补齐。通道名与入参以代码为准；全部写入口在 main 侧收 `unknown` 并经 `ipc-validation.ts` 白名单校验，非法入参直接抛错（invoke 侧 reject，不返回 `ok:false`）。
+
+### 10.1 订阅配额悬浮小窗 `quota-widget:*`
+
+| 通道 | 入参 | 返回 | 说明 |
+|---|---|---|---|
+| `quota-widget:state` | — | `QuotaWidgetState` | 只读状态镜像 `{ open, pinned, shortcut, shortcutRegistered }`（是否已开、是否置顶、快捷键文案与是否注册成功） |
+| `quota-widget:open` | — | `QuotaWidgetState` | 首次调用建窗并装载 `?window=quota-widget`（show/focus 延迟到 `ready-to-show`，杜绝白屏与指令重放）；已开则仅前置 |
+| `quota-widget:close` | — | `QuotaWidgetState` | **只隐藏不销毁**（下次秒开）；`Alt+F4` 经 `preventDefault` 转发改走同一路径 |
+| `quota-widget:toggle` | — | `QuotaWidgetState` | 托盘菜单与全局快捷键共用的开关 |
+| `quota-widget:set-pinned` | `pinned: boolean` | `QuotaWidgetState` | 非布尔值抛错；置顶用 `floating` 层级，不抢焦点 |
+| `quota-widget:open-usage` | — | `void` | 「查看完整用量」：聚焦主窗口（未建窗则先建、在 `did-finish-load` 后补发）并广播 `app:navigate('subscriptions')`，见 §10.2 |
+
+- preload 域：`bridge.quotaWidget.{getState,open,close,toggle,setPinned,openUsageView,onState}`；在 `AgentDeckApi` 里是**可选域**（热更期间旧桥无此字段时渲染层须安全降级）。
+- 推送事件 `quota-widget:state`：payload 同 `QuotaWidgetState`，开关/置顶/快捷键注册结果变化时由主进程向所有未销毁窗口广播（订阅侧 `onState` 返回取消函数）。
+- 主进程控制器 `src/main/quota-widget.ts`：几何持久化 `userData/quota-widget.json`，恢复按显示器 workArea 钳制（可见重叠 <48px 视为离屏，落主屏右下角并留 16px 边距）；全局快捷键默认 `Alt+Shift+Q`，被占用时降级为不注册（`shortcutRegistered: false`），绝不崩溃。`ctx.quotaWidget` 缺省（测试/旧装配）时本组 handler 不注册。
+
+### 10.2 主进程→渲染层视图导航广播 `app:navigate`
+
+| 通道 | payload | 方向 | 说明 |
+|---|---|---|---|
+| `app:navigate` | `view: string` | main → renderer | 主进程要求主窗口切视图；目前唯一取值 `'subscriptions'`（配额小窗「查看完整用量」与托盘入口跳订阅页） |
+
+- preload：`bridge.onNavigate(cb: (view: string) => void) => () => void`（`AgentDeckApi.onNavigate` 可选；旧桥无此字段时渲染层空订阅）。
+- 目标恒为主窗口（`mainWindow.webContents.send`）；主窗口未建时先建窗并在 `did-finish-load` 后补发，指令不丢。
+- 导航广播不改变已收起的右侧分屏：展开由 `interaction-center` 的 `takeReveal(rootId)` 一次性消费（新 `dock.open` 才是展开请求），切页签/切视图不会把用户收起的抽屉顶开。
+
+### 10.3 家族临时备注 `family-notes:*`
+
+存储 `FamilyNoteStore`（`userData/family-notes/<familyId>.json`，原子写；坏 JSON 按空库处理，不拖垮任务运行）。用户侧 actor 固定为 `{ type: 'user', name: '用户' }`；用户新建条目默认锁定（队长默认不可改删，可在 UI 解锁）。
+
+| 通道 | 入参 | 返回 | 说明 |
+|---|---|---|---|
+| `family-notes:list` | `familyId: string` | `FamilyNotesListResult` | `{ ok, familyId, version, notes, error? }`；未知家族返回空快照（`version: 0`）且不落盘；备注库未就绪返回 `ok:false, version:0, notes:[]` |
+| `family-notes:add` | `FamilyNoteAddInput` = `{ familyId, content, locked? }` | `FamilyNoteMutationResult` | 正文按 `FAMILY_NOTE_MAX_CHARS`=500 截断并归一 `\r\n`；`locked` 缺省 `true`；超 `FAMILY_NOTES_MAX`=30 条返回 `code:'limit-reached'` |
+| `family-notes:update` | `{ familyId, noteId, content }` | 同上 | 改正文；用户锁定条目对队长返回 `code:'locked'`，队员侧（MCP）一律 `'forbidden'` |
+| `family-notes:delete` | `{ familyId, noteId }` | 同上 | 删除单条（不删家族库文件；家族回收走 store 层物理清理）；锁定/越权同上 |
+| `family-notes:toggle-lock` | `{ familyId, noteId, locked: boolean }` | 同上 | 锁定/解锁 |
+
+- 返回码：`FamilyNoteMutationErrorCode = 'invalid-input' | 'limit-reached' | 'not-found' | 'forbidden' | 'locked' | 'io-failed'`；成功为 `{ ok: true, note?, snapshot? }`。备注库未就绪时写入口返回 `{ ok:false, code:'io-failed' }`。
+- 推送事件：`family-notes:updated`（payload `FamilyNotesSnapshot` = `{ familyId, version, updatedAt, notes }`）、`family-notes:deleted`（payload `familyId: string`）。preload 侧 `bridge.familyNotes.onUpdated/onDeleted` 返回取消函数。
+- 注入侧上限 `FAMILY_NOTES_INJECT_MAX_CHARS`=4000（进提示词的家族备注总长上限）。
+
+### 10.4 待发送追问队列 `tasks:followup-queue-*`
+
+任务执行中即可输入追问并排队，回合结束后按 FIFO 自动发送；也可立即发送、编辑或移除。容量 `MAX_PENDING_FOLLOWUPS`=20、单条正文上限 `MAX_PENDING_FOLLOWUP_CONTENT`=50000。
+
+| 通道 | 入参 | 返回 | 说明 |
+|---|---|---|---|
+| `tasks:followup-queue-add` | `id, input: PendingFollowUpAddInput` = `{ content, relay? }` | `PendingFollowUpAddResult` | `{ ok, item?, queued?, dispatched? }`；队列满返回 `ok:false` 带「队列已满」；`done` 快路径（队列空 + 无待答选项栏 + 无接力后继）不入队，直接续聊并返回 `dispatched:true` |
+| `tasks:followup-queue-update` | `id, itemId, content` | `IpcResult` | 改正文、清该条 `lastError`、保留队位；条目已被发送返回 `ok:false` |
+| `tasks:followup-queue-remove` | `id, itemId?` | `IpcResult` | 移除单条；**省略 `itemId` = 清空整条队列**（本就为空时幂等成功） |
+
+- preload：`bridge.tasks.{enqueueFollowUp,updatePendingFollowUp,removePendingFollowUp}`。
+- 拒因：会议任务一律拒绝（提示改用会议插话）；子单、办公室会话、脑内会议成员不支持待发送追问（请在领队任务上操作）。
+
+### 10.5 立即发送追问 `tasks:followup-send-now`
+
+| 通道 | 入参 | 返回 | 说明 |
+|---|---|---|---|
+| `tasks:followup-send-now` | `id, input: SendFollowUpNowInput` | `SendFollowUpNowResult` = `{ ok, error?, interrupted? }` | 执行中先安全中断当前回合（`preserveProviderSession`，保留会话上下文）再立即续聊；`interrupted:true` = 触发前中断了在跑回合，`false` = 任务当时已结束，直接续聊 |
+
+- `SendFollowUpNowInput` = `{ content?, itemId?, relay?, thinking?, thinkingSource?, thinkingReason?, skipTriage? }`：`content`（输入框直发）与 `itemId`（从队列挑条目）**必须二选一**，同给或同缺均报错。`itemId` 路径下 `relay` 缺省沿用条目自身的 `relay`。
+- preload：`bridge.tasks.sendFollowUpNow`。
+- 守卫与竞态：`queued` 任务拒绝（请先加入待发送队列）；后端不支持 `resume` 或会话尚未建立时**绝不误杀**在跑回合，直接返回拒因；中断失败且任务仍处不可续聊态时，`itemId` 条目按原队位回滚并记 `lastError`；「前置检查 → cancel」之间原回合恰好自然结束（TOCTOU）不报错，直接落入续聊。
+
+### 10.6 一键跳过后台等待 `tasks:complete-bg-wait`
+
+| 通道 | 入参 | 返回 | 说明 |
+|---|---|---|---|
+| `tasks:complete-bg-wait` | `id: string` | `{ ok: boolean, error?: string }` | 处于后台任务等待态时跳过等待：按当前已有回复正常收尾本回合（任务**不判 cancelled**）并尝试取消残留后台任务，随后重投影任务 |
+
+- 拒因：`任务不存在` / `任务不在运行中` / `执行归属不在当前运行器` / `当前任务不在后台任务等待中，或该后端不支持跳过等待`（后端未暴露 `completeBackgroundWait` 逃生舱时）。
+- 逃生舱按「会话 `completeBackgroundWait` → 启动句柄 `completeBackgroundWait`」顺序取用；目前由 `backends/{zcode,claude,agy}.ts` 注册（`codex` / `opencode-server` / `dsh` 无此能力，调用返回上述最后一条拒因）。
+- 取消、失败落库、终态收口与新回合开工都会清掉 `backgroundWait`，等待横幅不会挂在前一回合的残留快照上。
