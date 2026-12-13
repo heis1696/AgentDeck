@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { Clock, GitFork, Send, Zap } from 'lucide-react'
-import type { PendingFollowUp, Task } from '../../../../shared/types'
+import type { PendingFollowUp, Task, TaskContextUsage, TaskUsage } from '../../../../shared/types'
 import type { AgentInfo } from '../../../../shared/contracts'
 import type { SkillMeta } from '../../../../shared/skills'
 import { bridge } from '../../api'
@@ -24,6 +24,7 @@ import {
   type LocalCommandKey
 } from './SkillMenu'
 import { PendingFollowUpTray } from './PendingFollowUpTray'
+import { ContextWindowTrigger } from './ContextWindowMonitor'
 
 export interface TaskComposerProps {
   rootId: string
@@ -39,6 +40,14 @@ export interface TaskComposerProps {
   rootPendingFollowUps: readonly PendingFollowUp[]
   rootHasPendingQuestion: boolean
   rootHasHandoff: boolean
+  /** 根任务活跃会话上下文窗口快照（可选：缺省时胶囊显示「等待采样」柔和态） */
+  rootContextUsage?: TaskContextUsage
+  /** 根任务全会话累计用量（可选：仅用于详单里「会话累计消耗」参考项） */
+  rootUsage?: TaskUsage
+  /** 上下文压缩进行中（宿主状态，禁用按钮并转圈） */
+  compacting?: boolean
+  onCompactSession?: () => Promise<void> | void
+  onRelayFromContext?: () => Promise<void> | void
   agents: AgentInfo[]
   skills: SkillMeta[]
   onSentFollowUp: () => void
@@ -65,6 +74,11 @@ export const TaskComposer = memo(function TaskComposer({
   rootPendingFollowUps,
   rootHasPendingQuestion,
   rootHasHandoff,
+  rootContextUsage,
+  rootUsage,
+  compacting = false,
+  onCompactSession,
+  onRelayFromContext,
   agents,
   skills,
   onSentFollowUp,
@@ -469,6 +483,17 @@ export const TaskComposer = memo(function TaskComposer({
               )}
             </div>
             <div className="followup-actions">
+              <ContextWindowTrigger
+                contextUsage={rootContextUsage}
+                cumulativeUsage={rootUsage}
+                backend={rootBackend}
+                status={rootStatus}
+                hasSession={Boolean(rootSessionId)}
+                hasHandoff={rootHasHandoff}
+                compacting={compacting}
+                onCompact={onCompactSession}
+                onRelay={onRelayFromContext}
+              />
               <button
                 type="button"
                 className="btn ghost"

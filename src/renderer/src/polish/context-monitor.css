@@ -1,0 +1,590 @@
+/* 会话上下文窗口监测（docs/preview/context-window-monitor-v1.html 的落地样式）：
+   1) TaskComposer 底栏常驻环形胶囊 .ctx-trigger + 详单浮层 .ctx-popover；
+   2) RightDrawer「执行环境与用量」内嵌块 .ctx-drawer-block；
+   3) WorkerPane 元信息行紧凑徽章 .ctx-worker-badge。
+   全部色值引用 tokens.css 令牌（透明度用 color-mix），字号只用 --text-* 字阶变量。 */
+
+/* ------------------------------------------------------------------ 触发胶囊 */
+
+.ctx-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+.ctx-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px 0 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-inset);
+  color: var(--text-dim);
+  font-family: inherit;
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  line-height: var(--leading-none);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color var(--duration-base) var(--ease-in-out),
+    background var(--duration-base) var(--ease-in-out),
+    color var(--duration-base) var(--ease-in-out);
+}
+
+.ctx-trigger:hover,
+.ctx-trigger.is-open {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.ctx-trigger.is-warn {
+  border-color: color-mix(in srgb, var(--status-queued) 42%, var(--border));
+  background: color-mix(in srgb, var(--status-queued-bg) 55%, var(--bg-inset));
+  color: var(--status-queued-fg);
+}
+
+.ctx-trigger.is-critical {
+  border-color: color-mix(in srgb, var(--status-failed) 52%, var(--border));
+  background: color-mix(in srgb, var(--status-failed-bg) 62%, var(--bg-inset));
+  color: var(--status-failed-fg);
+}
+
+.ctx-trigger.is-empty {
+  color: var(--text-faint);
+}
+
+.ctx-trigger:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-halo);
+}
+
+.ctx-ring {
+  flex: none;
+  transform: rotate(-90deg);
+}
+
+.ctx-ring-track {
+  fill: none;
+  stroke: var(--border-strong);
+  stroke-width: 2.3;
+}
+
+.ctx-ring-fill {
+  fill: none;
+  stroke-width: 2.3;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 280ms var(--ease-in-out, ease);
+}
+
+.ctx-ring-fill.is-normal {
+  stroke: var(--status-running);
+}
+
+.ctx-ring-fill.is-warn {
+  stroke: var(--status-queued);
+}
+
+.ctx-ring-fill.is-critical {
+  stroke: var(--status-failed);
+}
+
+.ctx-pct {
+  font-family: var(--font-mono);
+  font-weight: var(--weight-bold);
+  font-variant-numeric: tabular-nums;
+}
+
+.ctx-frac {
+  font-family: var(--font-mono);
+  color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.ctx-trigger.is-warn .ctx-frac {
+  color: color-mix(in srgb, var(--status-queued-fg) 75%, transparent);
+}
+
+.ctx-trigger.is-critical .ctx-frac {
+  color: color-mix(in srgb, var(--status-failed-fg) 78%, transparent);
+}
+
+/* 窄屏保底：分式让位给动作按钮，只保留环形 + 百分比 */
+@media (max-width: 720px) {
+  .ctx-frac {
+    display: none;
+  }
+}
+
+/* ------------------------------------------------------------------ 详单浮层 */
+
+/* 输入框圆角容器带 overflow:hidden，浮层展开时放开裁剪才能溢出到输入框上方 */
+.wb-stage-compose .followup:has(.ctx-popover) .followup-row {
+  overflow: visible;
+}
+
+.ctx-popover {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  width: min(356px, calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
+  padding: 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--bg-overlay);
+  box-shadow: var(--shadow-pop);
+  color: var(--text);
+  text-align: left;
+  cursor: default;
+}
+
+.ctx-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ctx-pop-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-caption);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+}
+
+.ctx-pop-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ctx-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-hover);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  white-space: nowrap;
+}
+
+.ctx-chip.is-normal {
+  background: var(--status-done-bg);
+  color: var(--status-done-fg);
+}
+
+.ctx-chip.is-warn {
+  background: var(--status-queued-bg);
+  color: var(--status-queued-fg);
+}
+
+.ctx-chip.is-critical {
+  background: var(--status-failed-bg);
+  color: var(--status-failed-fg);
+}
+
+.ctx-chip.is-src {
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+  color: var(--text-faint);
+  font-weight: var(--weight-medium);
+}
+
+.ctx-model-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--text-micro);
+  color: var(--text-dim);
+}
+
+.ctx-model-name {
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ctx-hero {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ctx-hero-val {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  font-family: var(--font-mono);
+}
+
+.ctx-hero-val strong {
+  font-size: var(--text-title);
+  font-weight: var(--weight-bold);
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+
+.ctx-hero-val span {
+  font-size: var(--text-caption);
+  color: var(--text-faint);
+}
+
+.ctx-hero-right {
+  font-family: var(--font-mono);
+  text-align: right;
+}
+
+.ctx-hero-pct {
+  font-size: var(--text-title-sm);
+  font-weight: var(--weight-bold);
+}
+
+.ctx-hero-pct.is-normal {
+  color: var(--status-running-fg);
+}
+
+.ctx-hero-pct.is-warn {
+  color: var(--status-queued-fg);
+}
+
+.ctx-hero-pct.is-critical {
+  color: var(--status-failed-fg);
+}
+
+.ctx-hero-rem {
+  display: block;
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+}
+
+/* 分段组成进度条 + 自动压缩阈值线 */
+.ctx-bar-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ctx-bar-track {
+  position: relative;
+  display: flex;
+  height: 9px;
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-pill);
+  background: var(--bg-inset);
+}
+
+.ctx-bar-track.is-compact {
+  height: 7px;
+}
+
+.ctx-bar-seg {
+  height: 100%;
+  transition: width 260ms var(--ease-in-out, ease);
+}
+
+.ctx-bar-seg.is-cache {
+  background: var(--status-running);
+}
+
+.ctx-bar-seg.is-input {
+  background: var(--accent);
+}
+
+.ctx-bar-seg.is-output {
+  background: var(--violet);
+}
+
+.ctx-bar-seg.is-warn {
+  background: var(--status-queued);
+}
+
+.ctx-bar-seg.is-critical {
+  background: var(--status-failed);
+}
+
+.ctx-bar-threshold {
+  position: absolute;
+  top: -1px;
+  bottom: -1px;
+  z-index: 2;
+  width: 2px;
+  background: var(--status-queued);
+  pointer-events: none;
+}
+
+.ctx-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-size: var(--text-micro);
+  color: var(--text-dim);
+}
+
+.ctx-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ctx-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.ctx-dot.is-cache {
+  background: var(--status-running);
+}
+
+.ctx-dot.is-input {
+  background: var(--accent);
+}
+
+.ctx-dot.is-output {
+  background: var(--violet);
+}
+
+.ctx-dot.is-threshold {
+  width: 2px;
+  height: 8px;
+  border-radius: 1px;
+  background: var(--status-queued);
+}
+
+/* 指标 2×2 网格 */
+.ctx-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.ctx-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 9px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+}
+
+.ctx-metric-k {
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+}
+
+.ctx-metric-v {
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+}
+
+.ctx-metric-sub {
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+}
+
+/* 来源构成拆解（ZCode 等后端的 system_prompt / skills / mcp_tool_schemas / messages） */
+.ctx-breakdown {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.ctx-breakdown-title {
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  color: var(--text-dim);
+}
+
+.ctx-bd-row {
+  display: grid;
+  grid-template-columns: 78px minmax(0, 1fr) 44px;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-micro);
+}
+
+.ctx-bd-label {
+  overflow: hidden;
+  color: var(--text-dim);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ctx-bd-track {
+  height: 5px;
+  overflow: hidden;
+  border-radius: var(--radius-pill);
+  background: var(--bg-inset);
+}
+
+.ctx-bd-track i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+}
+
+.ctx-bd-pct {
+  font-family: var(--font-mono);
+  color: var(--text-faint);
+  text-align: right;
+}
+
+/* 偏高/告急行动建议条 */
+.ctx-advisory {
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  font-size: var(--text-micro);
+  line-height: var(--leading-tight);
+}
+
+.ctx-advisory.is-warn {
+  border-color: color-mix(in srgb, var(--status-queued) 35%, transparent);
+  background: var(--status-queued-bg);
+  color: var(--status-queued-fg);
+}
+
+.ctx-advisory.is-critical {
+  border-color: color-mix(in srgb, var(--status-failed) 38%, transparent);
+  background: var(--status-failed-bg);
+  color: var(--status-failed-fg);
+}
+
+.ctx-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 7px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.ctx-actions .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+}
+
+.ctx-spin {
+  animation: ctx-spin 900ms linear infinite;
+}
+
+@keyframes ctx-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ------------------------------------------------------------------ RightDrawer 内嵌卡片 */
+
+.ctx-drawer-block {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+}
+
+.ctx-drawer-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--text-micro);
+}
+
+.ctx-drawer-title {
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+}
+
+.ctx-drawer-val {
+  color: var(--text);
+}
+
+.ctx-drawer-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+}
+
+.ctx-drawer-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.ctx-drawer-actions .btn.mini {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+}
+
+/* ------------------------------------------------------------------ WorkerPane 紧凑徽章 */
+
+.ctx-worker-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px 1px 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-inset);
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  font-variant-numeric: tabular-nums;
+}
+
+.ctx-worker-badge.is-warn {
+  border-color: color-mix(in srgb, var(--status-queued) 42%, transparent);
+  background: var(--status-queued-bg);
+  color: var(--status-queued-fg);
+}
+
+.ctx-worker-badge.is-critical {
+  border-color: color-mix(in srgb, var(--status-failed) 48%, transparent);
+  background: var(--status-failed-bg);
+  color: var(--status-failed-fg);
+}

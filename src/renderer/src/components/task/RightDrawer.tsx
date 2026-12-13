@@ -18,6 +18,7 @@ import { GitSummary } from './GitSummary'
 import { FilesPane } from './FilesPane'
 import { FamilyNotesPane } from './FamilyNotesPane'
 import { ActivityTimeline } from './ActivityTimeline'
+import { ContextWindowCard } from './ContextWindowMonitor'
 import type { MissionTreeNode } from './missionTreeModel'
 
 export type DrawerTab = 'files' | 'split' | 'notes' | 'props'
@@ -62,6 +63,9 @@ export interface RightDrawerProps {
   initialPropsFocus?: 'meta' | 'activity' | 'result'
   restoreFocusRef?: RefObject<HTMLElement | null>
   focusTabSeq?: number
+  /** 上下文压缩进行中（宿主状态） */
+  compacting?: boolean
+  onCompactSession?: () => Promise<void> | void
   onTabChange: (tab: DrawerTab) => void
   onClose: () => void
   onOpenTask: (id: string) => void
@@ -112,6 +116,8 @@ export function RightDrawer({
   initialPropsFocus = 'meta',
   restoreFocusRef,
   focusTabSeq = 0,
+  compacting = false,
+  onCompactSession,
   onTabChange,
   onClose,
   onOpenTask,
@@ -630,6 +636,17 @@ export function RightDrawer({
                       <span>耗时</span>
                       <span className="mono"><Clock size={11} aria-hidden="true" /> <ElapsedTime startedAt={focusedTask.startedAt} endedAt={focusedTask.endedAt} running={focusedTask.status === 'running'} /></span>
                     </div>
+                    {focusedTask.contextUsage && (
+                      <ContextWindowCard
+                        contextUsage={focusedTask.contextUsage}
+                        cumulativeUsage={focusedTask.usage}
+                        backend={focusedTask.backend}
+                        status={focusedTask.status}
+                        hasSession={Boolean(focusedTask.sessionId)}
+                        compacting={compacting}
+                        onCompact={onCompactSession}
+                      />
+                    )}
                     {focusedTask.usage && (() => {
                       const u = focusedTask.usage
                       const io = (u.inputTokens || 0) + (u.outputTokens || 0)
@@ -637,7 +654,7 @@ export function RightDrawer({
                       if (total <= 0 && u.costUsd <= 0) return null
                       return (
                         <div className="wb-prop-row">
-                          <span>用量</span>
+                          <span>累计消耗</span>
                           <span className="mono">{fmtTokens(total)} tokens{u.costUsd > 0 ? ` · $${u.costUsd.toFixed(4)}` : ''}</span>
                         </div>
                       )
