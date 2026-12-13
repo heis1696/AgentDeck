@@ -1,4 +1,4 @@
-import { AGENT_THINKING_VALUES, BACKEND_IDS, MAX_PENDING_FOLLOWUP_CONTENT, THINKING_LEVELS, THINKING_SOURCES, type AgentThinking, type AppSettings, type Automation, type GoalAcceptancePatch, type GoalEvolutionPatch, type GoalPatchProvenance, type IssuePriority, type IssueStatus, type RunTrigger, type TaskStatus, type ThinkingLevel, type ThinkingSource } from '../shared/types'
+import { AGENT_THINKING_VALUES, BACKEND_IDS, CHAT_PALETTES, MAX_PENDING_FOLLOWUP_CONTENT, THINKING_LEVELS, THINKING_SOURCES, type AgentThinking, type AppSettings, type Automation, type GoalAcceptancePatch, type GoalEvolutionPatch, type GoalPatchProvenance, type IssuePriority, type IssueStatus, type RunTrigger, type TaskStatus, type ThinkingLevel, type ThinkingSource } from '../shared/types'
 import type { GoalCheckpointInput, GoalCreateInput, GoalEvolveInput, IssueCreateInput, IssueForkInput, IssueTransferInput, IssueUpdatePatch, PendingFollowUpAddInput, SendFollowUpNowInput, TaskCreateInput } from '../shared/contracts'
 import type { FamilyNoteAddInput, FamilyNoteDeleteInput, FamilyNoteToggleLockInput, FamilyNoteUpdateInput } from '../shared/family'
 import type { Agent } from './agents'
@@ -12,7 +12,7 @@ const backendIds = new Set<string>(BACKEND_IDS)
 const thinkingLevels = new Set<string>(THINKING_LEVELS)
 const agentThinkingValues = new Set<string>(AGENT_THINKING_VALUES)
 const thinkingSources = new Set<string>(THINKING_SOURCES)
-const settingsKeys = new Set<keyof AppSettings>(['theme', 'uiFontSize', 'zcodePath', 'dshPath', 'nodePath', 'concurrency', 'notifyOnDone', 'mode', 'workerConcurrency', 'sharedDir', 'turnIdleTimeoutMs', 'permissionTimeoutMs', 'triageTimeoutMs', 'maxRetryAttempts', 'retryBackoffMs', 'maxHandoffChain', 'delegateMaxRounds', 'delegateMaxTotalRounds', 'delegateMaxDepth', 'doomLoopThreshold', 'worktreeMaxAgeDays', 'autoMergeToBase', 'consultEnabled', 'maxGlobalClonesPerLeader', 'maxWorkspaceClonesPerLeader', 'maxCouncilsPerTask', 'updateFeedUrl'])
+const settingsKeys = new Set<keyof AppSettings>(['theme', 'uiFontSize', 'chatPalette', 'zcodePath', 'dshPath', 'nodePath', 'concurrency', 'notifyOnDone', 'mode', 'workerConcurrency', 'sharedDir', 'turnIdleTimeoutMs', 'permissionTimeoutMs', 'triageTimeoutMs', 'maxRetryAttempts', 'retryBackoffMs', 'maxHandoffChain', 'delegateMaxRounds', 'delegateMaxTotalRounds', 'delegateMaxDepth', 'doomLoopThreshold', 'worktreeMaxAgeDays', 'autoMergeToBase', 'consultEnabled', 'maxGlobalClonesPerLeader', 'maxWorkspaceClonesPerLeader', 'maxCouncilsPerTask', 'updateFeedUrl'])
 
 /** 调优参数的合法区间：越界直接拒绝，防止手滑值把看门狗/预算打穿 */
 const settingsIntRanges: Partial<Record<keyof AppSettings, [min: number, max: number]>> = {
@@ -401,6 +401,7 @@ export function parseSettingsPatch(value: unknown): Partial<AppSettings> {
   for (const key of Object.keys(input)) if (!settingsKeys.has(key as keyof AppSettings)) throw new Error(`未知设置项: ${key}`)
   if (input.theme !== undefined && !['dark', 'light', 'system'].includes(String(input.theme))) throw new Error('theme 无效')
   if (input.mode !== undefined && !['yolo', 'build', 'edit', 'plan'].includes(String(input.mode))) throw new Error('mode 无效')
+  if (input.chatPalette !== undefined && !(CHAT_PALETTES as readonly string[]).includes(input.chatPalette as string)) throw new Error('chatPalette 无效')
   for (const key of ['concurrency', 'workerConcurrency'] as const) {
     if (input[key] !== undefined && (typeof input[key] !== 'number' || !Number.isInteger(input[key]) || input[key] < 1 || input[key] > 32)) throw new Error(`${key} 必须是 1-32 的整数`)
   }

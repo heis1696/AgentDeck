@@ -2,7 +2,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { app } from 'electron'
-import { DEFAULT_SETTINGS, type AppSettings } from '../shared/types'
+import { CHAT_PALETTES, DEFAULT_SETTINGS, type AppSettings } from '../shared/types'
 import { atomicWriteJson } from './persistence'
 
 const file = () => path.join(app.getPath('userData'), 'settings.json')
@@ -18,6 +18,10 @@ export function loadSettings(): AppSettings {
     // （IPC 写入侧已校验，这里兜读取侧——越界值会直接生成 1000px 之类的字号撑爆布局）
     if (!Number.isInteger(merged.uiFontSize) || merged.uiFontSize < 12 || merged.uiFontSize > 16) {
       merged.uiFontSize = DEFAULT_SETTINGS.uiFontSize
+    }
+    // 聊天渲染配色：缺失或被手改成白名单外的值时回退默认（非法值会让 data-chat-palette 属性选择器全部失配）
+    if (!(CHAT_PALETTES as readonly string[]).includes(merged.chatPalette)) {
+      merged.chatPalette = DEFAULT_SETTINGS.chatPalette
     }
     return merged
   } catch {

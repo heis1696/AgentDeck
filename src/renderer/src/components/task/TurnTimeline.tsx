@@ -384,10 +384,11 @@ function LogLineComponent({ event }: { event: TaskEvent }) {
   const time = fmtClockTime(event.ts)
   if (event.kind === 'status') return <div className="log-line status"><span className="ts" title={fmtFullTime(event.ts) || undefined}>{time}</span><span className="log-status-dot" aria-hidden="true" /><span className="log-text">{event.text}</span></div>
   if (event.kind === 'tool') {
+    const toolKind = classifyTool(event.text || '')
     const data = (event.data ?? {}) as { phase?: string; args?: string; ok?: boolean; durationMs?: number; preview?: string; edit?: DockEditMetadata }
     if (data.phase === 'started') {
       return (
-        <div className="log-line tool" title={data.args}>
+        <div className={`log-line tool is-${toolKind}`} title={data.args}>
           <span className="ts" title={fmtFullTime(event.ts) || undefined}>{time}</span>
           <Terminal size={11} className="log-ico is-start" aria-hidden="true" />
           <b className="log-name">{event.text}</b>
@@ -397,7 +398,7 @@ function LogLineComponent({ event }: { event: TaskEvent }) {
     }
     if (data.phase === 'result') {
       return (
-        <div className={`log-line tool-result${data.ok === false ? ' is-fail' : ''}`} title={data.preview}>
+        <div className={`log-line tool-result is-${toolKind}${data.ok === false ? ' is-fail' : ''}`} title={data.preview}>
           <span className="ts" title={fmtFullTime(event.ts) || undefined}>{time}</span>
           {data.ok === false ? <X size={11} className="log-ico err" aria-hidden="true" /> : <Check size={11} className="log-ico ok" aria-hidden="true" />}
           <b className="log-name">{event.text}</b>
@@ -407,7 +408,7 @@ function LogLineComponent({ event }: { event: TaskEvent }) {
         </div>
       )
     }
-    return <div className="log-line tool"><span className="ts" title={fmtFullTime(event.ts) || undefined}>{time}</span><Terminal size={11} className="log-ico is-start" aria-hidden="true" /><b className="log-name">{event.text}</b></div>
+    return <div className={`log-line tool is-${toolKind}`}><span className="ts" title={fmtFullTime(event.ts) || undefined}>{time}</span><Terminal size={11} className="log-ico is-start" aria-hidden="true" /><b className="log-name">{event.text}</b></div>
   }
   if (event.kind === 'error') return <div className="log-line error"><span className="ts" title={fmtFullTime(event.ts) || undefined}>{time}</span><AlertCircle size={11} className="log-ico err" aria-hidden="true" /><span className="log-text">{event.text}</span></div>
   if (event.kind === 'raw' && event.text) return <div className="log-line raw"><span className="ts" title={fmtFullTime(event.ts) || undefined}>{time}</span><span className="log-text">· {event.text}</span></div>
@@ -488,7 +489,7 @@ const TurnRow = memo(function TurnRow({
       <div className="turn-head">
         <span className="turn-index">{snapshotOnly && contextLabel ? contextLabel : `#${index + 1}`}</span>
         {startedAt > 0 && <time className="turn-time" title={fmtFullTime(startedAt) || fmtTime(startedAt)}>{fmtTime(startedAt)}</time>}
-        <span className={`turn-state${turn.done ? ' is-done' : streaming || pending ? ' is-live' : ''}`}>
+        <span className={`turn-state${turn.done ? ' is-done' : streaming ? ' is-live' : pending ? ' is-pending' : ''}`}>
           {turn.done ? '已完成' : streaming ? '回复中' : pending ? (parked ? PARKED_QUEUED_LABEL : '排队中') : '—'}
         </span>
         <span className="turn-rule" aria-hidden="true" />

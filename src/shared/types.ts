@@ -962,9 +962,14 @@ export function isTaskEventDurable(event: Pick<TaskEvent, 'kind' | 'type' | 'dat
 
 export type Theme = 'dark' | 'light' | 'system'
 
+/** 聊天渲染配色方案：根元素 data-chat-palette 属性驱动（tokens.css / chat-render.css 按属性选择器切换色板） */
+export const CHAT_PALETTES = ['prism', 'neon', 'pastel', 'minimal'] as const
+export type ChatPalette = (typeof CHAT_PALETTES)[number]
+
 export interface AppSettings {
   theme: Theme
   uiFontSize: number // 界面字号基准（px），字阶令牌由 calc(var(--ui-font-size) ± N) 推导；合法区间 [12,16]
+  chatPalette: ChatPalette // 聊天渲染配色（棱镜/霓虹/柔彩/极简），默认 prism
   zcodePath: string // zcode.cjs 路径
   dshPath: string // deepseek-harness bin.js 路径（留空自动扫描）
   nodePath: string // 用来跑 zcode.cjs 的 node；空 = process.execPath 或 PATH 上的 node
@@ -1001,6 +1006,7 @@ export interface AppSettings {
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'light',
   uiFontSize: 14,
+  chatPalette: 'prism',
   zcodePath: '',
   dshPath: '',
   nodePath: '',

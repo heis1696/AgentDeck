@@ -1,0 +1,727 @@
+/* ============================================================
+   AgentDeck 聊天渲染多彩美化（chat-render.css）
+   视觉基准：docs/preview/chat-colorful-v1.html（4 方案 × 明暗双主题）
+   红线（check:design 门禁）：
+   - 本文件零硬编码色值：只允许 var(--...) / color-mix(in srgb, var(...) N%, transparent) / transparent
+   - 零非令牌裸 px font-size：只用 var(--text-*) / calc(var(--ui-font-size) ...) / em
+   - 全部颜色取值来自 tokens.css 的 --chat-* / --code-tone-* / --tok-* / --swatch-* 家族
+   挂载：main.tsx 末位 import —— 稳定盖过 styles.css 与 polish/detail.css 的
+   同名层规则（.md / .bubble.agent .md / .timeline-content .md /
+   .mtd-body .md / .council-speech-md .md / .log.chat ...），任务详情对话、
+   会议详情、脑内会议、动态时间线与交接摘要全站统一生效。
+   方案切换：根元素 data-chat-palette="prism|neon|pastel|minimal"。
+   ============================================================ */
+
+/* ============================================================
+   一、Markdown 全彩语义排版
+   ============================================================ */
+
+/* ---- h1：多彩渐变文字 + 底部彩色渐变细线 ---- */
+.md h1, .bubble.agent .md h1, .timeline-content .md h1,
+.mtd-body .md h1, .council-speech-md .md h1 {
+  position: relative;
+  margin: 1.3em 0 0.65em;
+  padding-bottom: 8px;
+  border-bottom: 0;
+  color: var(--chat-h1-color);
+  font-size: var(--text-title);
+  font-weight: var(--weight-bold);
+  line-height: 1.35;
+  text-shadow: var(--chat-h1-shadow);
+}
+/* 渐变文字只在多彩方案启用；minimal 的 --chat-h1-gradient 为 none，
+   配合透明文字会隐形，必须排除 */
+:root:not([data-chat-palette='minimal']) .md h1,
+:root:not([data-chat-palette='minimal']) .bubble.agent .md h1,
+:root:not([data-chat-palette='minimal']) .timeline-content .md h1,
+:root:not([data-chat-palette='minimal']) .mtd-body .md h1,
+:root:not([data-chat-palette='minimal']) .council-speech-md .md h1 {
+  background: var(--chat-h1-gradient);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.md h1::after, .bubble.agent .md h1::after, .timeline-content .md h1::after,
+.mtd-body .md h1::after, .council-speech-md .md h1::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 1.5px;
+  border-radius: var(--radius-pill);
+  background: var(--chat-h1-rule);
+}
+
+/* ---- h2：彩色渐变左竖杠 + 彩字 ---- */
+.md h2, .bubble.agent .md h2, .timeline-content .md h2,
+.mtd-body .md h2, .council-speech-md .md h2 {
+  position: relative;
+  margin: 1.25em 0 0.5em;
+  padding: 0;
+  padding-left: calc(var(--chat-h2-bar-w) + 9px);
+  border: 0;
+  color: var(--chat-h2-color);
+  font-size: var(--text-title-sm);
+  font-weight: var(--weight-bold);
+  line-height: 1.4;
+}
+.md h2::before, .bubble.agent .md h2::before, .timeline-content .md h2::before,
+.mtd-body .md h2::before, .council-speech-md .md h2::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0.18em;
+  bottom: 0.18em;
+  width: var(--chat-h2-bar-w);
+  border-radius: var(--radius-pill);
+  background: var(--chat-h2-bar);
+}
+:root[data-chat-palette='minimal'] .md h2,
+:root[data-chat-palette='minimal'] .bubble.agent .md h2,
+:root[data-chat-palette='minimal'] .timeline-content .md h2,
+:root[data-chat-palette='minimal'] .mtd-body .md h2,
+:root[data-chat-palette='minimal'] .council-speech-md .md h2 {
+  padding-left: 0;
+}
+
+/* ---- h3：彩色圆点 + 彩字 ---- */
+.md h3, .bubble.agent .md h3, .timeline-content .md h3,
+.mtd-body .md h3, .council-speech-md .md h3 {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 1.05em 0 0.4em;
+  color: var(--chat-h3-color);
+  font-size: var(--text-body);
+  font-weight: var(--weight-semibold);
+  line-height: 1.4;
+}
+.md h3::before, .bubble.agent .md h3::before, .timeline-content .md h3::before,
+.mtd-body .md h3::before, .council-speech-md .md h3::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--chat-h3-dot);
+  flex: 0 0 auto;
+}
+:root[data-chat-palette='minimal'] .md h3::before,
+:root[data-chat-palette='minimal'] .bubble.agent .md h3::before,
+:root[data-chat-palette='minimal'] .timeline-content .md h3::before,
+:root[data-chat-palette='minimal'] .mtd-body .md h3::before,
+:root[data-chat-palette='minimal'] .council-speech-md .md h3::before {
+  display: none;
+}
+
+/* ---- h4：暖琥珀/彩字 ---- */
+.md h4, .bubble.agent .md h4, .timeline-content .md h4,
+.mtd-body .md h4, .council-speech-md .md h4 {
+  margin: 0.9em 0 0.35em;
+  color: var(--chat-h4-color);
+  font-size: var(--text-label);
+  font-weight: var(--weight-semibold);
+}
+
+/* ---- 行内强调：加粗暖金 / 斜体天蓝 / 删除珊瑚 ---- */
+.md strong, .bubble.agent .md strong, .timeline-content .md strong,
+.mtd-body .md strong, .council-speech-md .md strong {
+  color: var(--chat-strong-color);
+  font-weight: var(--weight-bold);
+}
+.md :is(h1, h2, h3, h4, a, th, .md-callout-title) strong { color: inherit; }
+.md em, .bubble.agent .md em, .timeline-content .md em,
+.mtd-body .md em, .council-speech-md .md em {
+  color: var(--chat-em-color);
+  font-style: italic;
+}
+.md del, .bubble.agent .md del, .timeline-content .md del,
+.mtd-body .md del, .council-speech-md .md del {
+  color: var(--chat-del-color);
+  text-decoration-color: var(--chat-del-line);
+  opacity: 0.85;
+}
+
+/* ---- 链接：彩色下划线 + 柔和悬停底色 ---- */
+.md a, .bubble.agent .md a, .timeline-content .md a,
+.mtd-body .md a, .council-speech-md .md a {
+  color: var(--chat-link-color);
+  text-decoration: underline;
+  text-decoration-color: var(--chat-link-underline);
+  text-underline-offset: 3px;
+  border-radius: 3px;
+  padding: 0 2px;
+  margin: 0 -2px;
+  transition: background var(--duration-quick) var(--ease-in-out), text-decoration-color var(--duration-quick) var(--ease-in-out);
+}
+.md a:hover, .bubble.agent .md a:hover, .timeline-content .md a:hover,
+.mtd-body .md a:hover, .council-speech-md .md a:hover {
+  background: var(--chat-link-hover-bg);
+  text-decoration-color: var(--chat-link-color);
+}
+
+/* ---- 行内代码：彩色边框柔底胶囊 / kbd：立体按键胶囊 ---- */
+.md code:not(pre code), .bubble.agent .md code:not(pre code),
+.timeline-content .md code:not(pre code), .mtd-body .md code:not(pre code),
+.council-speech-md .md code:not(pre code) {
+  padding: 1.5px 6px;
+  border: 1px solid var(--chat-inline-code-border);
+  border-radius: var(--radius-xs);
+  background: var(--chat-inline-code-bg);
+  color: var(--chat-inline-code-fg);
+  font-size: 0.88em;
+}
+.md kbd, .bubble.agent .md kbd, .timeline-content .md kbd,
+.mtd-body .md kbd, .council-speech-md .md kbd {
+  display: inline-block;
+  padding: 1px 6px;
+  border: 1px solid var(--chat-kbd-border);
+  border-bottom-width: 2px;
+  border-radius: var(--radius-xs);
+  background: var(--chat-kbd-bg);
+  color: var(--chat-kbd-fg);
+  font-family: var(--mono);
+  font-size: 0.82em;
+  font-weight: var(--weight-semibold);
+  line-height: 1.4;
+}
+
+/* ---- 引用块：彩色渐变左竖条 + 通透渐变底纹 ---- */
+.md blockquote, .bubble.agent .md blockquote, .timeline-content .md blockquote,
+.mtd-body .md blockquote, .council-speech-md .md blockquote {
+  position: relative;
+  margin: 0.9em 0;
+  padding: 9px 14px 9px 16px;
+  border: 0;
+  border-radius: 0 var(--radius-md) var(--radius-md) 0;
+  background: var(--chat-quote-bg);
+  color: var(--chat-quote-fg);
+  overflow: hidden;
+}
+.md blockquote::before, .bubble.agent .md blockquote::before,
+.timeline-content .md blockquote::before, .mtd-body .md blockquote::before,
+.council-speech-md .md blockquote::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  background: var(--chat-quote-bar);
+}
+
+/* ---- GitHub 风格 5 色 Callout 提示卡 ---- */
+.md-callout {
+  margin: 12px 0;
+  padding: 10px 14px;
+  border: 1px solid var(--callout-border, var(--chat-callout-note-border));
+  border-left: 3px solid var(--callout-fg, var(--chat-callout-note-fg));
+  border-radius: var(--radius-md);
+  background: var(--callout-bg, var(--chat-callout-note-bg));
+}
+.md-callout-note { --callout-fg: var(--chat-callout-note-fg); --callout-bg: var(--chat-callout-note-bg); --callout-border: var(--chat-callout-note-border); }
+.md-callout-tip { --callout-fg: var(--chat-callout-tip-fg); --callout-bg: var(--chat-callout-tip-bg); --callout-border: var(--chat-callout-tip-border); }
+.md-callout-important { --callout-fg: var(--chat-callout-important-fg); --callout-bg: var(--chat-callout-important-bg); --callout-border: var(--chat-callout-important-border); }
+.md-callout-warning { --callout-fg: var(--chat-callout-warning-fg); --callout-bg: var(--chat-callout-warning-bg); --callout-border: var(--chat-callout-warning-border); }
+.md-callout-caution { --callout-fg: var(--chat-callout-caution-fg); --callout-bg: var(--chat-callout-caution-bg); --callout-border: var(--chat-callout-caution-border); }
+.md-callout-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+  color: var(--callout-fg, var(--chat-callout-note-fg));
+  font-size: var(--text-caption);
+  font-weight: var(--weight-bold);
+  letter-spacing: 0.02em;
+}
+/* 图标胶囊：抵消行高下延带来的 ~1.5px 偏高，保持与标题文字垂直居中 */
+.md-callout-icon {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+}
+.md-callout-body {
+  color: var(--text);
+  font-size: var(--text-label);
+  line-height: var(--leading-relaxed);
+}
+.md-callout-body > :first-child { margin-top: 0; }
+.md-callout-body > :last-child { margin-bottom: 0; }
+
+/* ---- 多级彩色列表圆点 / 任务清单勾选框 ---- */
+.md ul > li::marker { color: var(--chat-marker-1); }
+.md ul ul > li::marker { color: var(--chat-marker-2); }
+.md ul ul ul > li::marker { color: var(--chat-marker-3); }
+.md ol > li::marker {
+  color: var(--chat-marker-ol);
+  font-weight: var(--weight-semibold);
+  font-variant-numeric: tabular-nums;
+}
+.md li input[type='checkbox'] { accent-color: var(--chat-check-accent); }
+
+/* ---- 彩色表格：渐变彩色表头 + 斑马纹 + 行悬停 ---- */
+.md-table-wrap {
+  margin: 12px 0;
+  overflow-x: auto;
+  border: 1px solid var(--chat-table-border);
+  border-radius: var(--radius-md);
+}
+.md-table-wrap table {
+  width: 100%;
+  margin: 0;
+  border: 0;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: var(--text-caption);
+}
+.md-table-wrap th {
+  padding: 8px 12px;
+  border: 0;
+  border-bottom: 1px solid var(--chat-table-border);
+  background: var(--chat-table-head-bg);
+  color: var(--chat-table-head-fg);
+  font-weight: var(--weight-semibold);
+  text-align: left;
+}
+.md-table-wrap td {
+  padding: 7px 12px;
+  border: 0;
+  border-bottom: 1px solid var(--chat-table-cell-border);
+  background: transparent;
+  color: var(--text-dim);
+}
+.md-table-wrap td:first-child { color: var(--text); font-weight: var(--weight-medium); }
+.md-table-wrap tbody tr:nth-child(even) td { background: var(--chat-table-zebra); }
+.md-table-wrap tbody tr:hover td { background: var(--chat-table-hover); }
+.md-table-wrap tbody tr:last-child td { border-bottom: 0; }
+.md-table-wrap th:first-child { border-top-left-radius: var(--radius-md); }
+.md-table-wrap th:last-child { border-top-right-radius: var(--radius-md); }
+.md-table-wrap tbody tr:last-child td:first-child { border-bottom-left-radius: var(--radius-md); }
+.md-table-wrap tbody tr:last-child td:last-child { border-bottom-right-radius: var(--radius-md); }
+
+/* 兼容没有 .md-table-wrap 的裸表格（旧渲染路径） */
+.md table, .bubble.agent .md table, .timeline-content .md table,
+.mtd-body .md table, .council-speech-md .md table {
+  width: 100%;
+  margin: 12px 0;
+  border: 1px solid var(--chat-table-border);
+  border-radius: var(--radius-md);
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: var(--text-caption);
+}
+.md th, .bubble.agent .md th, .timeline-content .md th,
+.mtd-body .md th, .council-speech-md .md th {
+  padding: 8px 12px;
+  border: 0;
+  border-bottom: 1px solid var(--chat-table-border);
+  background: var(--chat-table-head-bg);
+  color: var(--chat-table-head-fg);
+  font-weight: var(--weight-semibold);
+  text-align: left;
+}
+.md td, .bubble.agent .md td, .timeline-content .md td,
+.mtd-body .md td, .council-speech-md .md td {
+  padding: 7px 12px;
+  border: 0;
+  border-bottom: 1px solid var(--chat-table-cell-border);
+  background: transparent;
+  color: var(--text-dim);
+}
+.md td:first-child, .bubble.agent .md td:first-child, .timeline-content .md td:first-child {
+  color: var(--text);
+  font-weight: var(--weight-medium);
+}
+.md tbody tr:nth-child(even) td,
+.bubble.agent .md tbody tr:nth-child(even) td,
+.timeline-content .md tbody tr:nth-child(even) td {
+  background: var(--chat-table-zebra);
+}
+.md tbody tr:hover td,
+.bubble.agent .md tbody tr:hover td,
+.timeline-content .md tbody tr:hover td {
+  background: var(--chat-table-hover);
+}
+.md th:first-child { border-top-left-radius: var(--radius-md); }
+.md th:last-child { border-top-right-radius: var(--radius-md); }
+.md tbody tr:last-child td:first-child { border-bottom-left-radius: var(--radius-md); }
+.md tbody tr:last-child td:last-child { border-bottom-right-radius: var(--radius-md); }
+
+/* 包裹表格重置：上面裸表兼容规则权重更高且靠后，会让
+   .md-table-wrap 内的表格多出一层边框与 12px 外边距——这里以更高权重
+   收回（外框圆角/边框由 .md-table-wrap 自身承担） */
+.md .md-table-wrap > table,
+.bubble.agent .md .md-table-wrap > table,
+.timeline-content .md .md-table-wrap > table,
+.mtd-body .md .md-table-wrap > table,
+.council-speech-md .md .md-table-wrap > table {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+}
+/* 尾行去底线需压过 .bubble.agent .md td (0,3,1) 的重加，故加 .md 前缀提到 (0,3,3) */
+.md .md-table-wrap tbody tr:last-child td { border-bottom: 0; }
+
+/* ---- 彩虹渐变发丝分隔线（minimal 退化为素色，经 --chat-hr-bg） ---- */
+.md hr, .bubble.agent .md hr, .timeline-content .md hr,
+.mtd-body .md hr, .council-speech-md .md hr {
+  border: 0;
+  height: 1.5px;
+  margin: 16px 0;
+  border-radius: var(--radius-pill);
+  background: var(--chat-hr-bg);
+  box-shadow: var(--chat-hr-glow);
+}
+
+/* ============================================================
+   二、代码块按语言着色
+   ============================================================ */
+
+/* 语言色标由渲染层 data-lang-tone 决定；未标注时走 plain 素色。
+   顶栏双层渐变：上层跟随语言色，下层来自 --chat-code-bar-bg 方案底纹 */
+.md-code {
+  --lang-accent: var(--code-tone-plain);
+  margin: 12px 0;
+  border: 1px solid var(--chat-code-border);
+  border-top: 2px solid color-mix(in srgb, var(--lang-accent) 72%, transparent);
+  border-radius: var(--radius-md);
+  background: var(--chat-code-bg);
+  overflow: hidden;
+}
+.md-code[data-lang-tone='ts'] { --lang-accent: var(--code-tone-ts); }
+.md-code[data-lang-tone='js'] { --lang-accent: var(--code-tone-js); }
+.md-code[data-lang-tone='py'] { --lang-accent: var(--code-tone-py); }
+.md-code[data-lang-tone='rust'] { --lang-accent: var(--code-tone-rust); }
+.md-code[data-lang-tone='go'] { --lang-accent: var(--code-tone-go); }
+.md-code[data-lang-tone='shell'] { --lang-accent: var(--code-tone-shell); }
+.md-code[data-lang-tone='web'] { --lang-accent: var(--code-tone-web); }
+.md-code[data-lang-tone='data'] { --lang-accent: var(--code-tone-data); }
+.md-code[data-lang-tone='sql'] { --lang-accent: var(--code-tone-sql); }
+.md-code[data-lang-tone='diff'] { --lang-accent: var(--code-tone-diff); }
+.md-code:hover {
+  border-color: var(--border);
+  border-top-color: color-mix(in srgb, var(--lang-accent) 72%, transparent);
+}
+:root[data-chat-palette='minimal'] .md-code { border-top: 1px solid var(--border-subtle); }
+:root[data-chat-palette='minimal'] .md-code:hover { border-top-color: var(--border-subtle); }
+.md-code-bar {
+  background: linear-gradient(90deg, color-mix(in srgb, var(--lang-accent) 13%, transparent) 0%, transparent 60%), var(--chat-code-bar-bg);
+}
+:root[data-chat-palette='minimal'] .md-code-bar { background: transparent; }
+.md-code-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--lang-accent);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--lang-accent) 55%, transparent);
+  flex: 0 0 auto;
+}
+:root[data-chat-palette='minimal'] .md-code-dot { display: none; }
+.md-code-lang {
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--lang-accent) 14%, transparent);
+  color: var(--lang-accent);
+  font-weight: var(--weight-semibold);
+}
+:root[data-chat-palette='minimal'] .md-code-lang {
+  padding: 0;
+  background: transparent;
+  color: var(--text-dim);
+}
+/* 复制按钮悬停跟随语言色；已复制(.ok)态维持 --ok 反馈不被覆盖 */
+.md-code-copy:not(.ok):hover {
+  border-color: var(--lang-accent);
+  background: color-mix(in srgb, var(--lang-accent) 10%, transparent);
+  color: var(--lang-accent);
+}
+
+/* diff 行级着色（渲染层产出 .tok-diff-add / .tok-diff-del 时生效） */
+.tok-diff-add {
+  display: inline-block;
+  width: 100%;
+  background: var(--tok-diff-add-bg);
+  color: var(--tok-diff-add-fg);
+  border-radius: 3px;
+}
+.tok-diff-del {
+  display: inline-block;
+  width: 100%;
+  background: var(--tok-diff-del-bg);
+  color: var(--tok-diff-del-fg);
+  border-radius: 3px;
+}
+
+/* ============================================================
+   三、聊天容器 / 工作过程 / 协作卡片 / 流式全彩
+   ============================================================ */
+
+/* ---- 回合分隔线：彩色渐隐细线（minimal 退化为素色） ----
+   detail.css 对 ::before 写了 display: none 且给 .turn + .turn 留了
+   border/padding，这里整体接管：去边框去内衬，分隔线只由 ::before 呈现 */
+.log.chat .turn + .turn {
+  border-top: 0;
+  padding-top: 0;
+}
+.log.chat .turn + .turn::before {
+  content: '';
+  display: block;
+  height: 1px;
+  margin: 0 0 18px;
+  border-radius: var(--radius-pill);
+  background: var(--chat-turn-divider);
+}
+
+/* ---- 回合页眉：序号胶囊 + 状态彩字 + 渐变细线 ---- */
+.log.chat .turn-head { opacity: 0.9; }
+.log.chat .turn-index {
+  padding: 1px 7px;
+  border: 1px solid var(--chat-turn-badge-border);
+  border-radius: var(--radius-pill);
+  background: var(--chat-turn-badge-bg);
+  color: var(--chat-turn-badge-fg);
+  font-weight: var(--weight-semibold);
+}
+.log.chat .turn-state.is-done { color: var(--chat-turn-done-fg); }
+.log.chat .turn-state.is-pending { color: var(--status-queued-fg); }
+.log.chat .turn-rule {
+  height: 1px;
+  min-width: 12px;
+  border-radius: var(--radius-pill);
+  background: var(--chat-turn-rule);
+}
+
+/* ---- 用户气泡：微光渐变 + 彩色描边阴影 ---- */
+.log.chat .bubble.user {
+  background: var(--chat-user-bg);
+  border-color: var(--chat-user-border);
+  box-shadow: var(--chat-user-shadow);
+}
+
+/* ---- 系统提示条：暖琥珀/彩色圆角徽条 ---- */
+.log.chat .sys-note {
+  padding: 2px 10px;
+  border: 1px solid var(--chat-sys-border);
+  border-radius: var(--radius-pill);
+  background: var(--chat-sys-bg);
+  color: var(--chat-sys-fg);
+  font-weight: var(--weight-medium);
+}
+.log.chat .sys-note svg { color: var(--chat-sys-fg); }
+
+/* ---- 工作过程：五色工具胶囊 + 彩色渐变轨道线 ---- */
+.log.chat .tool-chip.is-reads { color: var(--chat-tool-read-fg); background: var(--chat-tool-read-bg); }
+.log.chat .tool-chip.is-edits { color: var(--chat-tool-edit-fg); background: var(--chat-tool-edit-bg); }
+.log.chat .tool-chip.is-commands { color: var(--chat-tool-cmd-fg); background: var(--chat-tool-cmd-bg); }
+.log.chat .tool-chip.is-other { color: var(--chat-tool-other-fg); background: var(--chat-tool-other-bg); }
+.log.chat .tool-chip.is-time { color: var(--chat-tool-time-fg); background: var(--chat-tool-time-bg); }
+.log.chat .worklog-body {
+  position: relative;
+  border-left: 0;
+}
+.log.chat .worklog-body::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 2px;
+  bottom: 2px;
+  width: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--chat-worklog-rail);
+}
+.log.chat .log-line.is-reads .log-name { color: var(--chat-tool-read-fg); }
+.log.chat .log-line.is-edits .log-name { color: var(--chat-tool-edit-fg); }
+.log.chat .log-line.is-commands .log-name { color: var(--chat-tool-cmd-fg); }
+.log.chat .log-line.is-other .log-name { color: var(--chat-tool-other-fg); }
+.log.chat .log-line.is-reads .log-ico.is-start { color: var(--chat-tool-read-fg); }
+.log.chat .log-line.is-edits .log-ico.is-start { color: var(--chat-tool-edit-fg); }
+.log.chat .log-line.is-commands .log-ico.is-start { color: var(--chat-tool-cmd-fg); }
+.log.chat .log-line.is-other .log-ico.is-start { color: var(--chat-tool-other-fg); }
+.log.chat .log-line .log-dur { color: var(--chat-tool-time-fg); }
+
+/* ---- 协作卡片：恢复 3px 彩色左条 + 柔和渐变底 ---- */
+.delegate-card, .continue-card {
+  border-left: var(--chat-proto-bar-w) solid var(--proto-accent, var(--chat-proto-delegate-accent));
+  background: var(--proto-bg, var(--chat-proto-delegate-bg));
+}
+.delegate-card-followup { --proto-accent: var(--chat-proto-followup-accent); --proto-bg: var(--chat-proto-followup-bg); }
+.delegate-card-consult { --proto-accent: var(--chat-proto-consult-accent); --proto-bg: var(--chat-proto-consult-bg); }
+.delegate-card-investigate { --proto-accent: var(--chat-proto-investigate-accent); --proto-bg: var(--chat-proto-investigate-bg); }
+.delegate-card-council { --proto-accent: var(--chat-proto-council-accent); --proto-bg: var(--chat-proto-council-bg); }
+.continue-card { --proto-accent: var(--chat-proto-continue-accent); --proto-bg: var(--chat-proto-continue-bg); }
+.delegate-card-tag, .continue-card-tag {
+  background: color-mix(in srgb, var(--proto-accent, var(--chat-proto-delegate-accent)) 18%, transparent);
+  color: var(--proto-accent, var(--chat-proto-delegate-accent));
+  font-weight: var(--weight-semibold);
+}
+/* detail.css 对追问/咨询/调查标签有 (0,2,0) 的既有配色，这里同权重后到覆盖 */
+.delegate-card-followup .delegate-card-tag,
+.delegate-card-consult .delegate-card-tag,
+.delegate-card-investigate .delegate-card-tag {
+  background: color-mix(in srgb, var(--proto-accent, var(--chat-proto-delegate-accent)) 18%, transparent);
+  color: var(--proto-accent, var(--chat-proto-delegate-accent));
+}
+/* minimal：卡片外框回归极简细边（标签保留轻量语义色，经上方 color-mix 规则） */
+:root[data-chat-palette='minimal'] .delegate-card,
+:root[data-chat-palette='minimal'] .continue-card {
+  border-left-color: var(--border-subtle);
+}
+
+/* ---- 脑内会议成员胶囊：按 backend-hue 循环着色 ---- */
+.council-card-pill {
+  border: 1px solid color-mix(in srgb, var(--pill-hue) 34%, transparent);
+  background: color-mix(in srgb, var(--pill-hue) 12%, transparent);
+  color: var(--pill-hue);
+}
+.council-card-pill:nth-child(6n + 1) { --pill-hue: var(--backend-hue-1); }
+.council-card-pill:nth-child(6n + 2) { --pill-hue: var(--backend-hue-2); }
+.council-card-pill:nth-child(6n + 3) { --pill-hue: var(--backend-hue-3); }
+.council-card-pill:nth-child(6n + 4) { --pill-hue: var(--backend-hue-4); }
+.council-card-pill:nth-child(6n + 5) { --pill-hue: var(--backend-hue-5); }
+.council-card-pill:nth-child(6n + 6) { --pill-hue: var(--backend-hue-6); }
+
+/* ---- 自评/审核/家族备注芯片：状态染色（几何沿用既有规则） ---- */
+.round-chip.rc-action {
+  background: var(--status-running-bg);
+  border-color: color-mix(in srgb, var(--status-running) 35%, transparent);
+  color: var(--status-running-fg);
+}
+.round-chip.rc-action .round-chip-dot { background: var(--status-running); }
+.review-chip.rv-pass {
+  background: var(--status-done-bg);
+  border-color: color-mix(in srgb, var(--ok) 35%, transparent);
+  color: var(--status-done-fg);
+}
+.family-note-chip {
+  background: var(--tint-indigo-bg);
+  border-color: color-mix(in srgb, var(--tint-indigo-fg) 32%, transparent);
+  color: var(--tint-indigo-fg);
+}
+
+/* ---- token 用量徽章：柔和彩色细边胶囊 ---- */
+.log.chat .bubble-usage {
+  padding: 2px 10px;
+  border: 1px solid var(--chat-usage-border);
+  border-radius: var(--radius-pill);
+  background: var(--chat-usage-bg);
+  color: var(--chat-usage-fg);
+}
+
+/* ---- 流式光标：彩色光标 + 方案辉光 ---- */
+.bubble.agent .streaming::after {
+  color: var(--chat-caret);
+  text-shadow: var(--chat-caret-glow);
+}
+
+/* ---- 回复中三点跳动：三色节奏点 ---- */
+.log-running .dots i:nth-child(1) { background: var(--chat-dot-1); }
+.log-running .dots i:nth-child(2) { background: var(--chat-dot-2); }
+.log-running .dots i:nth-child(3) { background: var(--chat-dot-3); }
+
+/* ---- 回合迷你导航：彩色渐变激活刻度 + 微光 ---- */
+.chat-minimap-item.active::after {
+  background: var(--chat-minimap-active);
+  opacity: 1;
+  box-shadow: var(--chat-minimap-glow);
+}
+
+/* ---- 降低动效强度：只留信息、去发光与闪烁 ---- */
+@media (prefers-reduced-motion: reduce) {
+  .bubble.agent .streaming::after { text-shadow: none; }
+  .chat-minimap-item.active::after { box-shadow: none; }
+  .md-code-dot { box-shadow: none; }
+}
+
+/* ============================================================
+   四、设置页 4 卡片配色选择器
+   ============================================================ */
+.chat-palette-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+@media (max-width: 720px) {
+  .chat-palette-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.chat-palette-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  min-height: 74px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+  color: var(--text);
+  font-size: var(--text-caption);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--duration-base) var(--ease-in-out), background var(--duration-base) var(--ease-in-out), box-shadow var(--duration-base) var(--ease-in-out);
+}
+.chat-palette-card:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+.chat-palette-card:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset);
+}
+.chat-palette-card.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent);
+}
+.chat-palette-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.chat-palette-card-name {
+  font-size: var(--text-caption);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+}
+.chat-palette-card-tag {
+  font-size: var(--text-micro);
+  color: var(--accent);
+  font-weight: var(--weight-semibold);
+}
+.chat-palette-card-desc {
+  font-size: var(--text-micro);
+  color: var(--text-dim);
+  line-height: 1.4;
+}
+.chat-palette-swatches {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 2px;
+}
+.chat-palette-swatches i {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  display: inline-block;
+}
+.chat-palette-card[data-palette='prism'] .chat-palette-swatches i:nth-child(1) { background: var(--swatch-prism-1); }
+.chat-palette-card[data-palette='prism'] .chat-palette-swatches i:nth-child(2) { background: var(--swatch-prism-2); }
+.chat-palette-card[data-palette='prism'] .chat-palette-swatches i:nth-child(3) { background: var(--swatch-prism-3); }
+.chat-palette-card[data-palette='prism'] .chat-palette-swatches i:nth-child(4) { background: var(--swatch-prism-4); }
+.chat-palette-card[data-palette='prism'] .chat-palette-swatches i:nth-child(5) { background: var(--swatch-prism-5); }
+.chat-palette-card[data-palette='neon'] .chat-palette-swatches i:nth-child(1) { background: var(--swatch-neon-1); }
+.chat-palette-card[data-palette='neon'] .chat-palette-swatches i:nth-child(2) { background: var(--swatch-neon-2); }
+.chat-palette-card[data-palette='neon'] .chat-palette-swatches i:nth-child(3) { background: var(--swatch-neon-3); }
+.chat-palette-card[data-palette='neon'] .chat-palette-swatches i:nth-child(4) { background: var(--swatch-neon-4); }
+.chat-palette-card[data-palette='neon'] .chat-palette-swatches i:nth-child(5) { background: var(--swatch-neon-5); }
+.chat-palette-card[data-palette='pastel'] .chat-palette-swatches i:nth-child(1) { background: var(--swatch-pastel-1); }
+.chat-palette-card[data-palette='pastel'] .chat-palette-swatches i:nth-child(2) { background: var(--swatch-pastel-2); }
+.chat-palette-card[data-palette='pastel'] .chat-palette-swatches i:nth-child(3) { background: var(--swatch-pastel-3); }
+.chat-palette-card[data-palette='pastel'] .chat-palette-swatches i:nth-child(4) { background: var(--swatch-pastel-4); }
+.chat-palette-card[data-palette='pastel'] .chat-palette-swatches i:nth-child(5) { background: var(--swatch-pastel-5); }
+.chat-palette-card[data-palette='minimal'] .chat-palette-swatches i:nth-child(1) { background: var(--swatch-minimal-1); }
+.chat-palette-card[data-palette='minimal'] .chat-palette-swatches i:nth-child(2) { background: var(--swatch-minimal-2); }
+.chat-palette-card[data-palette='minimal'] .chat-palette-swatches i:nth-child(3) { background: var(--swatch-minimal-3); }
+.chat-palette-card[data-palette='minimal'] .chat-palette-swatches i:nth-child(4) { background: var(--swatch-minimal-4); }
+.chat-palette-card[data-palette='minimal'] .chat-palette-swatches i:nth-child(5) { background: var(--swatch-minimal-5); }

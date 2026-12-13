@@ -31,6 +31,13 @@ if (validation.parseSettingsPatch({ updateFeedUrl: '' }).updateFeedUrl !== '') t
 for (const value of [null, 42, true, {}, []]) {
   expectReject(() => validation.parseSettingsPatch({ updateFeedUrl: value }), 'non-string update feed')
 }
+// 聊天渲染配色：4 个合法值原样回传（设置页 4 卡片选择器与命令面板循环切换共用此校验），非法值拒收
+for (const palette of ['prism', 'neon', 'pastel', 'minimal']) {
+  if (validation.parseSettingsPatch({ chatPalette: palette }).chatPalette !== palette) throw new Error(`valid chat palette ${palette} was rejected`)
+}
+for (const value of ['rainbow', 123, null, true, {}, []]) {
+  expectReject(() => validation.parseSettingsPatch({ chatPalette: value }), `invalid chat palette ${JSON.stringify(value)}`)
+}
 // 调优参数：合法值放行、越界值拒绝（区间与 ipc-validation 的 settingsIntRanges 对齐）
 const tuning = validation.parseSettingsPatch({
   turnIdleTimeoutMs: 300_000, permissionTimeoutMs: 60_000, maxRetryAttempts: 0, retryBackoffMs: 0,

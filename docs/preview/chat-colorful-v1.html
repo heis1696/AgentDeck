@@ -1,0 +1,1430 @@
+<!doctype html>
+<html lang="zh-CN" data-chat-palette="prism">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AgentDeck 聊天渲染多彩美化 · 视觉原型 v1</title>
+<style>
+  /* ==========================================================================
+     AgentDeck 聊天渲染多彩美化 · 视觉基准原型 v1
+     覆盖 4 套配色方案（prism / neon / pastel / minimal）× 明暗双主题（dark / light）
+     全部颜色通过 tokens 令牌驱动，便于直接映射至 src/renderer/src/tokens.css
+     与 src/renderer/src/polish/chat-render.css
+     ========================================================================== */
+
+  /* ---- 基础壳层令牌（镜像 src/renderer/src/tokens.css） ---- */
+  :root {
+    color-scheme: dark;
+    --bg: #0b0b0e;
+    --bg-raised: #111115;
+    --bg-hover: #1b1b22;
+    --bg-inset: #09090c;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.155);
+    --border-subtle: rgba(255, 255, 255, 0.048);
+    --text: #f3f4f7;
+    --text-dim: #9ca3b3;
+    --text-faint: #6b7282;
+    --accent: #748ffc;
+    --accent-soft: rgba(116, 143, 252, 0.15);
+    --violet: #a78bfa;
+    --violet-soft: rgba(167, 139, 250, 0.15);
+    --violet-line: rgba(167, 139, 250, 0.36);
+    --type-meeting: #38bdf8;
+    --status-running: #2dd4bf;
+    --status-running-bg: rgba(45, 212, 191, 0.14);
+    --status-running-fg: #5eead4;
+    --status-queued: #f59e0b;
+    --status-queued-bg: rgba(245, 158, 11, 0.14);
+    --status-queued-fg: #fcd34d;
+    --status-done: #34d399;
+    --status-done-bg: rgba(52, 211, 153, 0.13);
+    --status-done-fg: #6ee7b7;
+    --status-failed: #f87171;
+    --status-failed-bg: rgba(248, 113, 113, 0.15);
+    --status-failed-fg: #fca5a5;
+    --ok: var(--status-done);
+    --warn: var(--status-queued);
+    --err: var(--status-failed);
+    --code-bg: #0c0c10;
+    --code-inline-bg: rgba(255, 255, 255, 0.07);
+    --chat-card-bg: rgba(255, 255, 255, 0.028);
+    --bubble-user-bg: rgba(255, 255, 255, 0.055);
+    --bubble-user-border: rgba(255, 255, 255, 0.09);
+    --worklog-chip-bg: rgba(255, 255, 255, 0.055);
+    --radius-xs: 5px;
+    --radius-sm: 7px;
+    --radius-md: 10px;
+    --radius-lg: 12px;
+    --radius-bubble: 18px;
+    --radius-bubble-tail: 6px;
+    --radius-pill: 999px;
+    --ui-font-size: 14px;
+    --text-micro: calc(var(--ui-font-size) - 3px);
+    --text-caption: calc(var(--ui-font-size) - 2px);
+    --text-label: calc(var(--ui-font-size) - 1px);
+    --text-body: var(--ui-font-size);
+    --text-title-sm: calc(var(--ui-font-size) + 2px);
+    --text-title: calc(var(--ui-font-size) + 4px);
+    --font-ui: 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, sans-serif;
+    --font-mono: 'Cascadia Code', Consolas, 'Courier New', monospace;
+    --mono: var(--font-mono);
+    --chat-reading-max: 880px;
+    --backend-hue-1: #7894ff;
+    --backend-hue-2: #2dd4bf;
+    --backend-hue-3: #f59e0b;
+    --backend-hue-4: #a78bfa;
+    --backend-hue-5: #fb7185;
+    --backend-hue-6: #38bdf8;
+    --tint-indigo-bg: rgba(128, 152, 255, 0.18);
+    --tint-indigo-fg: #9bb0ff;
+
+    /* ---- 方案预览色板（用于设置页 4 张色卡） ---- */
+    --swatch-prism-1: #748ffc; --swatch-prism-2: #2dd4bf; --swatch-prism-3: #a78bfa; --swatch-prism-4: #fbbf24; --swatch-prism-5: #f472b6;
+    --swatch-neon-1: #00f5d4; --swatch-neon-2: #ff4fd8; --swatch-neon-3: #b388ff; --swatch-neon-4: #ffe033; --swatch-neon-5: #38d9ff;
+    --swatch-pastel-1: #cba6f7; --swatch-pastel-2: #94e2d5; --swatch-pastel-3: #f5c2e7; --swatch-pastel-4: #f9e2af; --swatch-pastel-5: #89dceb;
+    --swatch-minimal-1: #d1d5db; --swatch-minimal-2: #9ca3af; --swatch-minimal-3: #6b7280; --swatch-minimal-4: #4b5563; --swatch-minimal-5: #374151;
+
+    /* ================================================================
+       CHAT PALETTE 1: PRISM 棱镜语义彩绘（默认 · Dark）
+       ================================================================ */
+    --chat-h1-color: #93b4ff;
+    --chat-h1-gradient: linear-gradient(105deg, #93b4ff 0%, #38bdf8 48%, #2dd4bf 100%);
+    --chat-h1-rule: linear-gradient(90deg, rgba(116, 143, 252, 0.72) 0%, rgba(45, 212, 191, 0.56) 46%, rgba(167, 139, 250, 0.28) 76%, transparent 100%);
+    --chat-h1-shadow: none;
+    --chat-h2-color: #5eead4;
+    --chat-h2-bar: linear-gradient(180deg, #2dd4bf 0%, #34d399 100%);
+    --chat-h2-bar-w: 3px;
+    --chat-h3-color: #c4b5fd;
+    --chat-h3-dot: #a78bfa;
+    --chat-h4-color: #fcd34d;
+    --chat-strong-color: #fde68a;
+    --chat-em-color: #7dd3fc;
+    --chat-del-color: #fda4af;
+    --chat-del-line: rgba(251, 113, 133, 0.7);
+    --chat-link-color: #38bdf8;
+    --chat-link-underline: rgba(56, 189, 248, 0.45);
+    --chat-link-hover-bg: rgba(56, 189, 248, 0.13);
+    --chat-inline-code-fg: #f9a8d4;
+    --chat-inline-code-bg: rgba(244, 114, 182, 0.13);
+    --chat-inline-code-border: rgba(244, 114, 182, 0.3);
+    --chat-kbd-fg: #c7d2fe;
+    --chat-kbd-bg: rgba(116, 143, 252, 0.15);
+    --chat-kbd-border: rgba(116, 143, 252, 0.36);
+    --chat-quote-bar: linear-gradient(180deg, #a78bfa 0%, #38bdf8 100%);
+    --chat-quote-bg: linear-gradient(90deg, rgba(167, 139, 250, 0.11) 0%, rgba(56, 189, 248, 0.04) 100%);
+    --chat-quote-fg: #d6daea;
+    --chat-hr-bg: linear-gradient(90deg, transparent 0%, rgba(116, 143, 252, 0.62) 24%, rgba(45, 212, 191, 0.68) 50%, rgba(244, 114, 182, 0.58) 76%, transparent 100%);
+    --chat-hr-glow: none;
+    --chat-marker-1: #2dd4bf;
+    --chat-marker-2: #a78bfa;
+    --chat-marker-3: #fb923c;
+    --chat-marker-ol: #748ffc;
+    --chat-check-accent: #34d399;
+    --chat-table-border: rgba(116, 143, 252, 0.24);
+    --chat-table-cell-border: rgba(255, 255, 255, 0.065);
+    --chat-table-head-bg: linear-gradient(90deg, rgba(116, 143, 252, 0.17) 0%, rgba(45, 212, 191, 0.11) 100%);
+    --chat-table-head-fg: #bfdbfe;
+    --chat-table-zebra: rgba(116, 143, 252, 0.045);
+    --chat-table-hover: rgba(45, 212, 191, 0.09);
+    --chat-callout-note-fg: #38bdf8;
+    --chat-callout-note-bg: rgba(56, 189, 248, 0.095);
+    --chat-callout-note-border: rgba(56, 189, 248, 0.32);
+    --chat-callout-tip-fg: #34d399;
+    --chat-callout-tip-bg: rgba(52, 211, 153, 0.095);
+    --chat-callout-tip-border: rgba(52, 211, 153, 0.32);
+    --chat-callout-important-fg: #c084fc;
+    --chat-callout-important-bg: rgba(167, 139, 250, 0.11);
+    --chat-callout-important-border: rgba(167, 139, 250, 0.35);
+    --chat-callout-warning-fg: #fbbf24;
+    --chat-callout-warning-bg: rgba(245, 158, 11, 0.11);
+    --chat-callout-warning-border: rgba(245, 158, 11, 0.35);
+    --chat-callout-caution-fg: #fb7185;
+    --chat-callout-caution-bg: rgba(248, 113, 113, 0.12);
+    --chat-callout-caution-border: rgba(248, 113, 113, 0.38);
+
+    /* 代码块语言色标 + 升级高亮 */
+    --chat-code-bg: #0c0d13;
+    --chat-code-border: rgba(116, 143, 252, 0.2);
+    --chat-code-bar-bg: linear-gradient(90deg, rgba(116, 143, 252, 0.11) 0%, rgba(45, 212, 191, 0.04) 65%, transparent 100%);
+    --code-tone-ts: #60a5fa;
+    --code-tone-js: #fbbf24;
+    --code-tone-py: #34d399;
+    --code-tone-rust: #fb923c;
+    --code-tone-go: #22d3ee;
+    --code-tone-shell: #a3e635;
+    --code-tone-web: #f472b6;
+    --code-tone-data: #2dd4bf;
+    --code-tone-sql: #a78bfa;
+    --code-tone-diff: #38bdf8;
+    --code-tone-plain: #94a3b8;
+    --tok-kw: #c084fc;
+    --tok-str: #4ade80;
+    --tok-num: #fb923c;
+    --tok-com: #78849e;
+    --tok-fn: #38bdf8;
+    --tok-type: #fbbf24;
+    --tok-prop: #2dd4bf;
+    --tok-tag: #fb7185;
+    --tok-attr: #f472b6;
+    --tok-diff-add-bg: rgba(52, 211, 153, 0.14);
+    --tok-diff-add-fg: #6ee7b7;
+    --tok-diff-del-bg: rgba(248, 113, 113, 0.15);
+    --tok-diff-del-fg: #fda4af;
+
+    /* 聊天容器 / 用户气泡 / 工作过程 / 协作卡 / 流式动效 */
+    --chat-user-bg: linear-gradient(135deg, rgba(116, 143, 252, 0.17) 0%, rgba(167, 139, 250, 0.11) 100%);
+    --chat-user-border: rgba(129, 152, 255, 0.34);
+    --chat-user-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 4px 16px rgba(99, 102, 241, 0.12);
+    --chat-turn-badge-bg: rgba(116, 143, 252, 0.14);
+    --chat-turn-badge-fg: #a5b4fc;
+    --chat-turn-badge-border: rgba(116, 143, 252, 0.28);
+    --chat-turn-done-fg: #6ee7b7;
+    --chat-turn-rule: linear-gradient(90deg, rgba(116, 143, 252, 0.28) 0%, rgba(45, 212, 191, 0.14) 50%, transparent 100%);
+    --chat-turn-divider: linear-gradient(90deg, rgba(116, 143, 252, 0.2) 0%, rgba(45, 212, 191, 0.16) 50%, transparent 100%);
+    --chat-tool-read-fg: #7dd3fc;
+    --chat-tool-read-bg: rgba(56, 189, 248, 0.13);
+    --chat-tool-edit-fg: #6ee7b7;
+    --chat-tool-edit-bg: rgba(52, 211, 153, 0.13);
+    --chat-tool-cmd-fg: #fcd34d;
+    --chat-tool-cmd-bg: rgba(245, 158, 11, 0.14);
+    --chat-tool-other-fg: #c4b5fd;
+    --chat-tool-other-bg: rgba(167, 139, 250, 0.14);
+    --chat-tool-time-fg: #5eead4;
+    --chat-tool-time-bg: rgba(45, 212, 191, 0.1);
+    --chat-worklog-rail: linear-gradient(180deg, rgba(56, 189, 248, 0.55) 0%, rgba(167, 139, 250, 0.48) 55%, rgba(45, 212, 191, 0.38) 100%);
+    --chat-sys-fg: #fcd34d;
+    --chat-sys-bg: rgba(245, 158, 11, 0.09);
+    --chat-sys-border: rgba(245, 158, 11, 0.24);
+    --chat-proto-bar-w: 3px;
+    --chat-proto-delegate-accent: #748ffc;
+    --chat-proto-delegate-bg: linear-gradient(90deg, rgba(116, 143, 252, 0.11) 0%, rgba(116, 143, 252, 0.03) 100%);
+    --chat-proto-followup-accent: #a78bfa;
+    --chat-proto-followup-bg: linear-gradient(90deg, rgba(167, 139, 250, 0.12) 0%, rgba(167, 139, 250, 0.03) 100%);
+    --chat-proto-consult-accent: #38bdf8;
+    --chat-proto-consult-bg: linear-gradient(90deg, rgba(56, 189, 248, 0.11) 0%, rgba(56, 189, 248, 0.03) 100%);
+    --chat-proto-investigate-accent: #f59e0b;
+    --chat-proto-investigate-bg: linear-gradient(90deg, rgba(245, 158, 11, 0.11) 0%, rgba(245, 158, 11, 0.03) 100%);
+    --chat-proto-council-accent: #2dd4bf;
+    --chat-proto-council-bg: linear-gradient(90deg, rgba(45, 212, 191, 0.11) 0%, rgba(116, 143, 252, 0.06) 100%);
+    --chat-proto-continue-accent: #c084fc;
+    --chat-proto-continue-bg: linear-gradient(90deg, rgba(192, 132, 252, 0.13) 0%, rgba(244, 114, 182, 0.04) 100%);
+    --chat-dot-1: #748ffc;
+    --chat-dot-2: #2dd4bf;
+    --chat-dot-3: #f472b6;
+    --chat-caret: #2dd4bf;
+    --chat-caret-glow: 0 0 8px rgba(45, 212, 191, 0.65);
+    --chat-usage-bg: rgba(116, 143, 252, 0.09);
+    --chat-usage-border: rgba(116, 143, 252, 0.24);
+    --chat-usage-fg: #a5b4fc;
+    --chat-minimap-active: linear-gradient(90deg, #748ffc, #2dd4bf);
+    --chat-minimap-glow: 0 0 8px rgba(45, 212, 191, 0.55);
+  }
+
+  /* ================================================================
+     CHAT PALETTE 2: NEON 赛博霓虹高饱和（Dark）
+     ================================================================ */
+  :root[data-chat-palette='neon'] {
+    --chat-h1-color: #00f5d4;
+    --chat-h1-gradient: linear-gradient(95deg, #00f5d4 0%, #38d9ff 42%, #ff4fd8 100%);
+    --chat-h1-rule: linear-gradient(90deg, #00f5d4 0%, #b388ff 50%, #ff4fd8 85%, transparent 100%);
+    --chat-h1-shadow: 0 0 18px rgba(0, 245, 212, 0.25);
+    --chat-h2-color: #00f5d4;
+    --chat-h2-bar: linear-gradient(180deg, #00f5d4 0%, #38d9ff 100%);
+    --chat-h3-color: #ff6be6;
+    --chat-h3-dot: #ff4fd8;
+    --chat-h4-color: #ffe033;
+    --chat-strong-color: #ffe033;
+    --chat-em-color: #38d9ff;
+    --chat-del-color: #ff6b8b;
+    --chat-del-line: rgba(255, 79, 139, 0.85);
+    --chat-link-color: #00f5d4;
+    --chat-link-underline: rgba(0, 245, 212, 0.6);
+    --chat-link-hover-bg: rgba(0, 245, 212, 0.16);
+    --chat-inline-code-fg: #ff6be6;
+    --chat-inline-code-bg: rgba(255, 79, 216, 0.16);
+    --chat-inline-code-border: rgba(255, 79, 216, 0.45);
+    --chat-kbd-fg: #38d9ff;
+    --chat-kbd-bg: rgba(56, 217, 255, 0.16);
+    --chat-kbd-border: rgba(56, 217, 255, 0.45);
+    --chat-quote-bar: linear-gradient(180deg, #ff4fd8 0%, #00f5d4 100%);
+    --chat-quote-bg: linear-gradient(90deg, rgba(255, 79, 216, 0.14) 0%, rgba(0, 245, 212, 0.06) 100%);
+    --chat-quote-fg: #edf2ff;
+    --chat-hr-bg: linear-gradient(90deg, transparent 0%, #00f5d4 20%, #b388ff 50%, #ff4fd8 80%, transparent 100%);
+    --chat-hr-glow: 0 0 10px rgba(0, 245, 212, 0.45);
+    --chat-marker-1: #00f5d4;
+    --chat-marker-2: #ff4fd8;
+    --chat-marker-3: #ffe033;
+    --chat-marker-ol: #38d9ff;
+    --chat-check-accent: #a3ff12;
+    --chat-table-border: rgba(0, 245, 212, 0.34);
+    --chat-table-head-bg: linear-gradient(90deg, rgba(179, 136, 255, 0.24) 0%, rgba(0, 245, 212, 0.18) 100%);
+    --chat-table-head-fg: #a7f3ff;
+    --chat-table-zebra: rgba(179, 136, 255, 0.06);
+    --chat-table-hover: rgba(0, 245, 212, 0.13);
+    --chat-callout-note-fg: #38d9ff; --chat-callout-note-bg: rgba(56, 217, 255, 0.13); --chat-callout-note-border: rgba(56, 217, 255, 0.45);
+    --chat-callout-tip-fg: #a3ff12; --chat-callout-tip-bg: rgba(163, 255, 18, 0.1); --chat-callout-tip-border: rgba(163, 255, 18, 0.4);
+    --chat-callout-important-fg: #ff6be6; --chat-callout-important-bg: rgba(255, 79, 216, 0.13); --chat-callout-important-border: rgba(255, 79, 216, 0.45);
+    --chat-callout-warning-fg: #ffe033; --chat-callout-warning-bg: rgba(255, 224, 51, 0.12); --chat-callout-warning-border: rgba(255, 224, 51, 0.44);
+    --chat-callout-caution-fg: #ff4d6d; --chat-callout-caution-bg: rgba(255, 77, 109, 0.14); --chat-callout-caution-border: rgba(255, 77, 109, 0.48);
+    --chat-code-bg: #080810;
+    --chat-code-border: rgba(179, 136, 255, 0.34);
+    --chat-code-bar-bg: linear-gradient(90deg, rgba(179, 136, 255, 0.18) 0%, rgba(0, 245, 212, 0.09) 65%, transparent 100%);
+    --tok-kw: #ff5ce1; --tok-str: #5efca1; --tok-num: #ffe033; --tok-com: #7c89b0; --tok-fn: #38d9ff; --tok-type: #ff9f43; --tok-prop: #00f5d4; --tok-tag: #ff4d6d; --tok-attr: #c084fc;
+    --chat-user-bg: linear-gradient(135deg, rgba(179, 136, 255, 0.22) 0%, rgba(0, 245, 212, 0.14) 100%);
+    --chat-user-border: rgba(0, 245, 212, 0.45);
+    --chat-user-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 0 20px rgba(0, 245, 212, 0.14);
+    --chat-turn-badge-bg: rgba(0, 245, 212, 0.16);
+    --chat-turn-badge-fg: #00f5d4;
+    --chat-turn-badge-border: rgba(0, 245, 212, 0.42);
+    --chat-turn-done-fg: #a3ff12;
+    --chat-turn-rule: linear-gradient(90deg, rgba(0, 245, 212, 0.42) 0%, rgba(255, 79, 216, 0.25) 55%, transparent 100%);
+    --chat-worklog-rail: linear-gradient(180deg, #00f5d4 0%, #b388ff 50%, #ff4fd8 100%);
+    --chat-dot-1: #00f5d4; --chat-dot-2: #ff4fd8; --chat-dot-3: #ffe033;
+    --chat-caret: #ff4fd8;
+    --chat-caret-glow: 0 0 12px rgba(255, 79, 216, 0.85);
+    --chat-usage-bg: rgba(0, 245, 212, 0.11);
+    --chat-usage-border: rgba(0, 245, 212, 0.34);
+    --chat-usage-fg: #5efce8;
+    --chat-minimap-active: linear-gradient(90deg, #00f5d4, #ff4fd8);
+    --chat-minimap-glow: 0 0 10px rgba(255, 79, 216, 0.75);
+  }
+
+  /* ================================================================
+     CHAT PALETTE 3: PASTEL 柔彩粉笔（Catppuccin Mocha · Dark）
+     ================================================================ */
+  :root[data-chat-palette='pastel'] {
+    --chat-h1-color: #cba6f7;
+    --chat-h1-gradient: linear-gradient(105deg, #cba6f7 0%, #f5c2e7 52%, #89dceb 100%);
+    --chat-h1-rule: linear-gradient(90deg, rgba(203, 166, 247, 0.55) 0%, rgba(245, 194, 231, 0.45) 50%, transparent 100%);
+    --chat-h1-shadow: none;
+    --chat-h2-color: #94e2d5;
+    --chat-h2-bar: linear-gradient(180deg, #94e2d5 0%, #a6e3a1 100%);
+    --chat-h3-color: #f5c2e7;
+    --chat-h3-dot: #f5c2e7;
+    --chat-h4-color: #fab387;
+    --chat-strong-color: #f9e2af;
+    --chat-em-color: #89dceb;
+    --chat-del-color: #f2cdcd;
+    --chat-del-line: rgba(243, 139, 168, 0.65);
+    --chat-link-color: #89b4fa;
+    --chat-link-underline: rgba(137, 180, 250, 0.45);
+    --chat-link-hover-bg: rgba(137, 180, 250, 0.13);
+    --chat-inline-code-fg: #fab387;
+    --chat-inline-code-bg: rgba(250, 179, 135, 0.13);
+    --chat-inline-code-border: rgba(250, 179, 135, 0.28);
+    --chat-kbd-fg: #cba6f7;
+    --chat-kbd-bg: rgba(203, 166, 247, 0.14);
+    --chat-kbd-border: rgba(203, 166, 247, 0.3);
+    --chat-quote-bar: linear-gradient(180deg, #f5c2e7 0%, #cba6f7 100%);
+    --chat-quote-bg: rgba(203, 166, 247, 0.085);
+    --chat-quote-fg: #cdd6f4;
+    --chat-hr-bg: linear-gradient(90deg, transparent 0%, rgba(245, 194, 231, 0.5) 25%, rgba(148, 226, 213, 0.5) 55%, rgba(249, 226, 175, 0.45) 80%, transparent 100%);
+    --chat-hr-glow: none;
+    --chat-marker-1: #94e2d5;
+    --chat-marker-2: #f5c2e7;
+    --chat-marker-3: #f9e2af;
+    --chat-marker-ol: #b4befe;
+    --chat-check-accent: #a6e3a1;
+    --chat-table-border: rgba(180, 190, 254, 0.22);
+    --chat-table-head-bg: linear-gradient(90deg, rgba(203, 166, 247, 0.14) 0%, rgba(148, 226, 213, 0.1) 100%);
+    --chat-table-head-fg: #f5c2e7;
+    --chat-table-zebra: rgba(203, 166, 247, 0.04);
+    --chat-table-hover: rgba(148, 226, 213, 0.08);
+    --chat-callout-note-fg: #89dceb; --chat-callout-note-bg: rgba(137, 220, 235, 0.09); --chat-callout-note-border: rgba(137, 220, 235, 0.28);
+    --chat-callout-tip-fg: #a6e3a1; --chat-callout-tip-bg: rgba(166, 227, 161, 0.09); --chat-callout-tip-border: rgba(166, 227, 161, 0.28);
+    --chat-callout-important-fg: #cba6f7; --chat-callout-important-bg: rgba(203, 166, 247, 0.1); --chat-callout-important-border: rgba(203, 166, 247, 0.3);
+    --chat-callout-warning-fg: #f9e2af; --chat-callout-warning-bg: rgba(249, 226, 175, 0.09); --chat-callout-warning-border: rgba(249, 226, 175, 0.3);
+    --chat-callout-caution-fg: #f38ba8; --chat-callout-caution-bg: rgba(243, 139, 168, 0.1); --chat-callout-caution-border: rgba(243, 139, 168, 0.32);
+    --chat-code-bg: #101018;
+    --chat-code-border: rgba(203, 166, 247, 0.2);
+    --chat-code-bar-bg: linear-gradient(90deg, rgba(203, 166, 247, 0.11) 0%, rgba(245, 194, 231, 0.05) 65%, transparent 100%);
+    --tok-kw: #cba6f7; --tok-str: #a6e3a1; --tok-num: #fab387; --tok-com: #7f849c; --tok-fn: #89b4fa; --tok-type: #f9e2af; --tok-prop: #94e2d5; --tok-tag: #f38ba8; --tok-attr: #f5c2e7;
+    --chat-user-bg: linear-gradient(135deg, rgba(203, 166, 247, 0.14) 0%, rgba(245, 194, 231, 0.1) 100%);
+    --chat-user-border: rgba(203, 166, 247, 0.3);
+    --chat-user-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    --chat-turn-badge-bg: rgba(203, 166, 247, 0.14);
+    --chat-turn-badge-fg: #cba6f7;
+    --chat-turn-badge-border: rgba(203, 166, 247, 0.26);
+    --chat-turn-done-fg: #a6e3a1;
+    --chat-turn-rule: linear-gradient(90deg, rgba(245, 194, 231, 0.26) 0%, rgba(148, 226, 213, 0.14) 55%, transparent 100%);
+    --chat-worklog-rail: linear-gradient(180deg, rgba(137, 220, 235, 0.5) 0%, rgba(245, 194, 231, 0.45) 55%, rgba(166, 227, 161, 0.4) 100%);
+    --chat-dot-1: #cba6f7; --chat-dot-2: #94e2d5; --chat-dot-3: #f5c2e7;
+    --chat-caret: #f5c2e7;
+    --chat-caret-glow: none;
+    --chat-usage-bg: rgba(203, 166, 247, 0.09);
+    --chat-usage-border: rgba(203, 166, 247, 0.22);
+    --chat-usage-fg: #b4befe;
+    --chat-minimap-active: linear-gradient(90deg, #cba6f7, #94e2d5);
+    --chat-minimap-glow: none;
+  }
+
+  /* ================================================================
+     CHAT PALETTE 4: MINIMAL 素雅极简（Dark）
+     ================================================================ */
+  :root[data-chat-palette='minimal'] {
+    --chat-h1-color: var(--text);
+    --chat-h1-gradient: none;
+    --chat-h1-rule: var(--border-subtle);
+    --chat-h1-shadow: none;
+    --chat-h2-color: var(--text);
+    --chat-h2-bar: transparent;
+    --chat-h2-bar-w: 0px;
+    --chat-h3-color: var(--text);
+    --chat-h3-dot: transparent;
+    --chat-h4-color: var(--text-dim);
+    --chat-strong-color: var(--text);
+    --chat-em-color: var(--text-dim);
+    --chat-del-color: var(--text-faint);
+    --chat-del-line: var(--text-faint);
+    --chat-link-color: var(--accent);
+    --chat-link-underline: color-mix(in srgb, var(--accent) 45%, transparent);
+    --chat-link-hover-bg: transparent;
+    --chat-inline-code-fg: var(--text);
+    --chat-inline-code-bg: var(--code-inline-bg);
+    --chat-inline-code-border: transparent;
+    --chat-kbd-fg: var(--text-dim);
+    --chat-kbd-bg: var(--bg-inset);
+    --chat-kbd-border: var(--border);
+    --chat-quote-bar: var(--border-strong);
+    --chat-quote-bg: transparent;
+    --chat-quote-fg: var(--text-dim);
+    --chat-hr-bg: var(--border);
+    --chat-hr-glow: none;
+    --chat-marker-1: var(--text-faint);
+    --chat-marker-2: var(--text-faint);
+    --chat-marker-3: var(--text-faint);
+    --chat-marker-ol: var(--text-faint);
+    --chat-check-accent: var(--accent);
+    --chat-table-border: var(--border);
+    --chat-table-head-bg: transparent;
+    --chat-table-head-fg: var(--text);
+    --chat-table-zebra: transparent;
+    --chat-table-hover: var(--chat-card-bg);
+    --chat-code-bg: var(--code-bg);
+    --chat-code-border: var(--border-subtle);
+    --chat-code-bar-bg: transparent;
+    --chat-user-bg: var(--bubble-user-bg);
+    --chat-user-border: var(--bubble-user-border);
+    --chat-user-shadow: none;
+    --chat-turn-badge-bg: transparent;
+    --chat-turn-badge-fg: var(--text-faint);
+    --chat-turn-badge-border: transparent;
+    --chat-turn-done-fg: var(--text-faint);
+    --chat-turn-rule: transparent;
+    --chat-turn-divider: var(--border-subtle);
+    --chat-tool-read-fg: var(--text-faint); --chat-tool-read-bg: var(--worklog-chip-bg);
+    --chat-tool-cmd-fg: var(--text-dim); --chat-tool-cmd-bg: var(--worklog-chip-bg);
+    --chat-tool-other-fg: var(--text-faint); --chat-tool-other-bg: var(--worklog-chip-bg);
+    --chat-tool-time-fg: var(--text-faint); --chat-tool-time-bg: transparent;
+    --chat-worklog-rail: var(--border-subtle);
+    --chat-sys-fg: var(--text-faint); --chat-sys-bg: transparent; --chat-sys-border: transparent;
+    --chat-proto-bar-w: 1px;
+    --chat-proto-delegate-bg: var(--chat-card-bg);
+    --chat-proto-followup-bg: var(--chat-card-bg);
+    --chat-proto-consult-bg: var(--chat-card-bg);
+    --chat-proto-investigate-bg: var(--chat-card-bg);
+    --chat-proto-council-bg: var(--chat-card-bg);
+    --chat-proto-continue-bg: var(--chat-card-bg);
+    --chat-dot-1: var(--accent); --chat-dot-2: var(--accent); --chat-dot-3: var(--accent);
+    --chat-caret: var(--accent);
+    --chat-caret-glow: none;
+    --chat-usage-bg: transparent;
+    --chat-usage-border: transparent;
+    --chat-usage-fg: var(--text-faint);
+    --chat-minimap-active: var(--text);
+    --chat-minimap-glow: none;
+  }
+
+  /* ================================================================
+     LIGHT MODE 浅色主题（默认 Prism Light + Neon/Pastel/Minimal Light）
+     ================================================================ */
+  html.light {
+    color-scheme: light;
+    --bg: #fafaf7;
+    --bg-raised: #ffffff;
+    --bg-hover: #f0f0ea;
+    --bg-inset: #f2f2ed;
+    --border: rgba(22, 22, 26, 0.085);
+    --border-strong: rgba(22, 22, 26, 0.17);
+    --border-subtle: rgba(22, 22, 26, 0.05);
+    --text: #16161a;
+    --text-dim: #52535e;
+    --text-faint: #7d7f8b;
+    --accent: #4c62e8;
+    --accent-soft: rgba(67, 83, 229, 0.1);
+    --violet: #7c3aed;
+    --violet-soft: rgba(124, 58, 237, 0.1);
+    --violet-line: rgba(124, 58, 237, 0.32);
+    --type-meeting: #0284c7;
+    --status-running: #0d9488;
+    --status-running-bg: rgba(13, 148, 136, 0.11);
+    --status-running-fg: #0f766e;
+    --status-queued: #b45309;
+    --status-queued-bg: rgba(180, 83, 9, 0.1);
+    --status-queued-fg: #92400e;
+    --status-done: #15803d;
+    --status-done-bg: rgba(21, 128, 61, 0.1);
+    --status-done-fg: #166534;
+    --status-failed: #dc2626;
+    --status-failed-bg: rgba(220, 38, 38, 0.1);
+    --status-failed-fg: #b91c1c;
+    --code-bg: #f4f4ef;
+    --code-inline-bg: rgba(15, 23, 42, 0.06);
+    --chat-card-bg: rgba(22, 22, 26, 0.025);
+    --bubble-user-bg: #f1f1ec;
+    --bubble-user-border: rgba(22, 22, 26, 0.08);
+    --worklog-chip-bg: rgba(22, 22, 26, 0.055);
+    --tint-indigo-bg: rgba(67, 85, 232, 0.12);
+    --tint-indigo-fg: #3b4cd6;
+
+    /* Prism Light */
+    --chat-h1-color: #3730a3;
+    --chat-h1-gradient: linear-gradient(105deg, #4338ca 0%, #0284c7 52%, #0d9488 100%);
+    --chat-h1-rule: linear-gradient(90deg, rgba(67, 56, 202, 0.55) 0%, rgba(13, 148, 136, 0.45) 50%, transparent 100%);
+    --chat-h2-color: #0f766e;
+    --chat-h2-bar: linear-gradient(180deg, #0d9488 0%, #16a34a 100%);
+    --chat-h3-color: #6d28d9;
+    --chat-h3-dot: #7c3aed;
+    --chat-h4-color: #b45309;
+    --chat-strong-color: #9a3412;
+    --chat-em-color: #0369a1;
+    --chat-del-color: #be123c;
+    --chat-del-line: rgba(225, 29, 72, 0.55);
+    --chat-link-color: #0284c7;
+    --chat-link-underline: rgba(2, 132, 199, 0.4);
+    --chat-link-hover-bg: rgba(2, 132, 199, 0.09);
+    --chat-inline-code-fg: #be185d;
+    --chat-inline-code-bg: rgba(219, 39, 119, 0.085);
+    --chat-inline-code-border: rgba(219, 39, 119, 0.24);
+    --chat-kbd-fg: #3730a3;
+    --chat-kbd-bg: rgba(79, 70, 229, 0.09);
+    --chat-kbd-border: rgba(79, 70, 229, 0.26);
+    --chat-quote-bar: linear-gradient(180deg, #7c3aed 0%, #0284c7 100%);
+    --chat-quote-bg: linear-gradient(90deg, rgba(124, 58, 237, 0.075) 0%, rgba(2, 132, 199, 0.03) 100%);
+    --chat-quote-fg: #3f3f4e;
+    --chat-hr-bg: linear-gradient(90deg, transparent 0%, rgba(76, 98, 232, 0.45) 25%, rgba(13, 148, 136, 0.5) 50%, rgba(219, 39, 119, 0.42) 75%, transparent 100%);
+    --chat-marker-1: #0d9488;
+    --chat-marker-2: #7c3aed;
+    --chat-marker-3: #d97706;
+    --chat-marker-ol: #4c62e8;
+    --chat-check-accent: #15803d;
+    --chat-table-border: rgba(76, 98, 232, 0.2);
+    --chat-table-cell-border: rgba(22, 22, 26, 0.07);
+    --chat-table-head-bg: linear-gradient(90deg, rgba(76, 98, 232, 0.11) 0%, rgba(13, 148, 136, 0.08) 100%);
+    --chat-table-head-fg: #312e81;
+    --chat-table-zebra: rgba(76, 98, 232, 0.03);
+    --chat-table-hover: rgba(13, 148, 136, 0.07);
+    --chat-callout-note-fg: #0369a1; --chat-callout-note-bg: rgba(2, 132, 199, 0.075); --chat-callout-note-border: rgba(2, 132, 199, 0.28);
+    --chat-callout-tip-fg: #15803d; --chat-callout-tip-bg: rgba(21, 128, 61, 0.075); --chat-callout-tip-border: rgba(21, 128, 61, 0.28);
+    --chat-callout-important-fg: #6d28d9; --chat-callout-important-bg: rgba(124, 58, 237, 0.08); --chat-callout-important-border: rgba(124, 58, 237, 0.3);
+    --chat-callout-warning-fg: #b45309; --chat-callout-warning-bg: rgba(217, 119, 6, 0.085); --chat-callout-warning-border: rgba(217, 119, 6, 0.3);
+    --chat-callout-caution-fg: #be123c; --chat-callout-caution-bg: rgba(225, 29, 72, 0.08); --chat-callout-caution-border: rgba(225, 29, 72, 0.3);
+    --chat-code-bg: #f6f6f2;
+    --chat-code-border: rgba(76, 98, 232, 0.18);
+    --chat-code-bar-bg: linear-gradient(90deg, rgba(76, 98, 232, 0.08) 0%, rgba(13, 148, 136, 0.04) 65%, transparent 100%);
+    --code-tone-ts: #2563eb; --code-tone-js: #b45309; --code-tone-py: #15803d; --code-tone-rust: #c2410c; --code-tone-go: #0891b2; --code-tone-shell: #4d7c0f; --code-tone-web: #be185d; --code-tone-data: #0f766e; --code-tone-sql: #6d28d9; --code-tone-diff: #0284c7; --code-tone-plain: #64748b;
+    --tok-kw: #7c3aed; --tok-str: #15803d; --tok-num: #c2410c; --tok-com: #7d8594; --tok-fn: #0284c7; --tok-type: #a16207; --tok-prop: #0f766e; --tok-tag: #dc2626; --tok-attr: #be185d;
+    --tok-diff-add-bg: rgba(21, 128, 61, 0.11); --tok-diff-add-fg: #166534;
+    --tok-diff-del-bg: rgba(220, 38, 38, 0.11); --tok-diff-del-fg: #b91c1c;
+    --chat-user-bg: linear-gradient(135deg, rgba(76, 98, 232, 0.1) 0%, rgba(124, 58, 237, 0.07) 100%);
+    --chat-user-border: rgba(76, 98, 232, 0.25);
+    --chat-user-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 2px 10px rgba(76, 98, 232, 0.07);
+    --chat-turn-badge-bg: rgba(76, 98, 232, 0.1);
+    --chat-turn-badge-fg: #3b4cd6;
+    --chat-turn-badge-border: rgba(76, 98, 232, 0.22);
+    --chat-turn-done-fg: #15803d;
+    --chat-turn-rule: linear-gradient(90deg, rgba(76, 98, 232, 0.22) 0%, rgba(13, 148, 136, 0.12) 55%, transparent 100%);
+    --chat-turn-divider: linear-gradient(90deg, rgba(76, 98, 232, 0.22) 0%, rgba(13, 148, 136, 0.16) 50%, transparent 100%);
+    --chat-tool-read-fg: #0369a1; --chat-tool-read-bg: rgba(2, 132, 199, 0.1);
+    --chat-tool-edit-fg: #15803d; --chat-tool-edit-bg: rgba(21, 128, 61, 0.1);
+    --chat-tool-cmd-fg: #b45309; --chat-tool-cmd-bg: rgba(217, 119, 6, 0.11);
+    --chat-tool-other-fg: #6d28d9; --chat-tool-other-bg: rgba(124, 58, 237, 0.1);
+    --chat-tool-time-fg: #0f766e; --chat-tool-time-bg: rgba(13, 148, 136, 0.09);
+    --chat-worklog-rail: linear-gradient(180deg, rgba(2, 132, 199, 0.45) 0%, rgba(124, 58, 237, 0.4) 55%, rgba(13, 148, 136, 0.35) 100%);
+    --chat-sys-fg: #92400e; --chat-sys-bg: rgba(217, 119, 6, 0.08); --chat-sys-border: rgba(217, 119, 6, 0.24);
+    --chat-proto-delegate-accent: #4c62e8; --chat-proto-delegate-bg: linear-gradient(90deg, rgba(76, 98, 232, 0.075) 0%, rgba(76, 98, 232, 0.02) 100%);
+    --chat-proto-followup-accent: #7c3aed; --chat-proto-followup-bg: linear-gradient(90deg, rgba(124, 58, 237, 0.08) 0%, rgba(124, 58, 237, 0.02) 100%);
+    --chat-proto-consult-accent: #0284c7; --chat-proto-consult-bg: linear-gradient(90deg, rgba(2, 132, 199, 0.075) 0%, rgba(2, 132, 199, 0.02) 100%);
+    --chat-proto-investigate-accent: #d97706; --chat-proto-investigate-bg: linear-gradient(90deg, rgba(217, 119, 6, 0.08) 0%, rgba(217, 119, 6, 0.02) 100%);
+    --chat-proto-council-accent: #0d9488; --chat-proto-council-bg: linear-gradient(90deg, rgba(13, 148, 136, 0.08) 0%, rgba(76, 98, 232, 0.04) 100%);
+    --chat-proto-continue-accent: #9333ea; --chat-proto-continue-bg: linear-gradient(90deg, rgba(147, 51, 234, 0.085) 0%, rgba(219, 39, 119, 0.025) 100%);
+    --chat-dot-1: #4c62e8; --chat-dot-2: #0d9488; --chat-dot-3: #db2777;
+    --chat-caret: #0d9488; --chat-caret-glow: none;
+    --chat-usage-bg: rgba(76, 98, 232, 0.075); --chat-usage-border: rgba(76, 98, 232, 0.2); --chat-usage-fg: #3b4cd6;
+    --chat-minimap-active: linear-gradient(90deg, #4c62e8, #0d9488); --chat-minimap-glow: none;
+  }
+
+  html.light[data-chat-palette='neon'] {
+    --chat-h1-gradient: linear-gradient(95deg, #008b74 0%, #2563eb 45%, #db2777 100%);
+    --chat-h1-rule: linear-gradient(90deg, #00a896 0%, #7c3aed 50%, #db2777 85%, transparent 100%);
+    --chat-h2-color: #008b74; --chat-h2-bar: linear-gradient(180deg, #00a896 0%, #0284c7 100%);
+    --chat-h3-color: #db2777; --chat-h3-dot: #db2777;
+    --chat-h4-color: #ea580c;
+    --chat-strong-color: #c2410c;
+    --chat-em-color: #2563eb;
+    --chat-inline-code-fg: #db2777; --chat-inline-code-bg: rgba(219, 39, 119, 0.11); --chat-inline-code-border: rgba(219, 39, 119, 0.34);
+    --chat-quote-bar: linear-gradient(180deg, #db2777 0%, #00a896 100%);
+    --chat-quote-bg: linear-gradient(90deg, rgba(219, 39, 119, 0.09) 0%, rgba(0, 168, 150, 0.05) 100%);
+    --chat-hr-bg: linear-gradient(90deg, transparent 0%, #00a896 20%, #7c3aed 50%, #db2777 80%, transparent 100%);
+    --chat-user-bg: linear-gradient(135deg, rgba(124, 58, 237, 0.13) 0%, rgba(0, 168, 150, 0.1) 100%);
+    --chat-user-border: rgba(0, 168, 150, 0.36);
+    --chat-dot-1: #00a896; --chat-dot-2: #db2777; --chat-dot-3: #ea580c;
+    --chat-caret: #db2777;
+  }
+
+  html.light[data-chat-palette='pastel'] {
+    --chat-h1-gradient: linear-gradient(105deg, #8839ef 0%, #ea76cb 52%, #04a5e5 100%);
+    --chat-h1-rule: linear-gradient(90deg, rgba(136, 57, 239, 0.45) 0%, rgba(234, 118, 203, 0.45) 55%, transparent 100%);
+    --chat-h2-color: #179299; --chat-h2-bar: linear-gradient(180deg, #179299 0%, #40a02b 100%);
+    --chat-h3-color: #d20f92; --chat-h3-dot: #ea76cb;
+    --chat-h4-color: #df8e1d;
+    --chat-strong-color: #fe640b;
+    --chat-em-color: #04a5e5;
+    --chat-inline-code-fg: #d95d16; --chat-inline-code-bg: rgba(254, 100, 11, 0.09); --chat-inline-code-border: rgba(254, 100, 11, 0.24);
+    --chat-quote-bar: linear-gradient(180deg, #ea76cb 0%, #8839ef 100%);
+    --chat-quote-bg: rgba(136, 57, 239, 0.065);
+    --chat-user-bg: linear-gradient(135deg, rgba(136, 57, 239, 0.09) 0%, rgba(234, 118, 203, 0.09) 100%);
+    --chat-user-border: rgba(136, 57, 239, 0.24);
+    --chat-dot-1: #8839ef; --chat-dot-2: #179299; --chat-dot-3: #ea76cb;
+    --chat-caret: #ea76cb;
+  }
+
+  html.light[data-chat-palette='minimal'] {
+    --chat-h1-color: var(--text); --chat-h1-gradient: none; --chat-h1-rule: var(--border-subtle);
+    --chat-h2-color: var(--text); --chat-h2-bar: transparent; --chat-h2-bar-w: 0px;
+    --chat-h3-color: var(--text); --chat-h3-dot: transparent;
+    --chat-h4-color: var(--text-dim);
+    --chat-strong-color: var(--text); --chat-em-color: var(--text-dim);
+    --chat-inline-code-fg: var(--text); --chat-inline-code-bg: var(--code-inline-bg); --chat-inline-code-border: transparent;
+    --chat-quote-bar: var(--border-strong); --chat-quote-bg: transparent; --chat-quote-fg: var(--text-dim);
+    --chat-hr-bg: var(--border);
+    --chat-marker-1: var(--text-faint); --chat-marker-2: var(--text-faint); --chat-marker-3: var(--text-faint); --chat-marker-ol: var(--text-faint);
+    --chat-table-border: var(--border); --chat-table-head-bg: transparent; --chat-table-head-fg: var(--text); --chat-table-zebra: transparent;
+    --chat-code-bg: var(--code-bg); --chat-code-border: var(--border-subtle); --chat-code-bar-bg: transparent;
+    --chat-user-bg: var(--bubble-user-bg); --chat-user-border: var(--bubble-user-border); --chat-user-shadow: none;
+    --chat-turn-badge-bg: transparent; --chat-turn-badge-fg: var(--text-faint); --chat-turn-badge-border: transparent; --chat-turn-done-fg: var(--text-faint); --chat-turn-rule: transparent;
+    --chat-tool-read-fg: var(--text-faint); --chat-tool-read-bg: var(--worklog-chip-bg);
+    --chat-tool-cmd-fg: var(--text-dim); --chat-tool-cmd-bg: var(--worklog-chip-bg);
+    --chat-tool-other-fg: var(--text-faint); --chat-tool-other-bg: var(--worklog-chip-bg);
+    --chat-tool-time-fg: var(--text-faint); --chat-tool-time-bg: transparent;
+    --chat-worklog-rail: var(--border-subtle);
+    --chat-sys-fg: var(--text-faint); --chat-sys-bg: transparent; --chat-sys-border: transparent;
+    --chat-proto-bar-w: 1px;
+    --chat-proto-delegate-bg: var(--chat-card-bg); --chat-proto-followup-bg: var(--chat-card-bg);
+    --chat-proto-consult-bg: var(--chat-card-bg); --chat-proto-investigate-bg: var(--chat-card-bg);
+    --chat-proto-council-bg: var(--chat-card-bg); --chat-proto-continue-bg: var(--chat-card-bg);
+    --chat-dot-1: var(--accent); --chat-dot-2: var(--accent); --chat-dot-3: var(--accent);
+    --chat-caret: var(--accent); --chat-usage-bg: transparent; --chat-usage-border: transparent; --chat-usage-fg: var(--text-faint);
+  }
+
+  /* ---- 原型页面布局与切换栏 ---- */
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: var(--text-body)/1.65 var(--font-ui);
+    -webkit-font-smoothing: antialiased;
+  }
+  .preview-bar {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 14px;
+    padding: 10px 24px;
+    border-bottom: 1px solid var(--border);
+    background: color-mix(in srgb, var(--bg-raised) 92%, transparent);
+    backdrop-filter: blur(12px);
+  }
+  .preview-bar-title { font-size: var(--text-label); font-weight: 600; color: var(--text); }
+  .preview-bar-group { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .preview-btn {
+    padding: 5px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-pill);
+    background: var(--bg);
+    color: var(--text-dim);
+    font: 500 var(--text-caption) var(--font-ui);
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .preview-btn:hover { color: var(--text); border-color: var(--border-strong); }
+  .preview-btn.active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+
+  .preview-stage {
+    max-width: calc(var(--chat-reading-max) + 96px);
+    margin: 0 auto;
+    padding: 20px 32px 64px;
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+  }
+
+  /* ---- 设置页外观：4 卡片配色选择器原型 ---- */
+  .settings-preview {
+    padding: 16px 18px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--bg-raised);
+  }
+  .settings-preview-label {
+    font-size: var(--text-label);
+    font-weight: 600;
+    margin-bottom: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .settings-preview-label small { font-weight: 400; color: var(--text-faint); font-size: var(--text-micro); }
+  .chat-palette-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 720px) { .chat-palette-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .chat-palette-card {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 12px;
+    min-height: 74px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--bg-inset);
+    color: var(--text);
+    text-align: left;
+    cursor: pointer;
+    transition: border-color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease;
+  }
+  .chat-palette-card:hover { border-color: var(--border-strong); background: var(--bg-hover); }
+  .chat-palette-card.is-active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent);
+  }
+  .chat-palette-card-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .chat-palette-card-name { font-size: var(--text-caption); font-weight: 600; color: var(--text); }
+  .chat-palette-card-tag { font-size: var(--text-micro); color: var(--accent); font-weight: 600; }
+  .chat-palette-card-desc { font-size: var(--text-micro); color: var(--text-dim); line-height: 1.4; }
+  .chat-palette-swatches { display: inline-flex; align-items: center; gap: 5px; margin-top: 2px; }
+  .chat-palette-swatches i {
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    border: 1px solid var(--border-strong);
+    display: inline-block;
+  }
+  .chat-palette-card[data-palette='prism'] .chat-palette-swatches i:nth-child(1) { background: var(--swatch-prism-1); }
+  .chat-palette-card[data-palette='prism'] .chat-palette-swatches i:nth-child(2) { background: var(--swatch-prism-2); }
+  .chat-palette-card[data-palette='prism'] .chat-palette-swatches i:nth-child(3) { background: var(--swatch-prism-3); }
+  .chat-palette-card[data-palette='prism'] .chat-palette-swatches i:nth-child(4) { background: var(--swatch-prism-4); }
+  .chat-palette-card[data-palette='prism'] .chat-palette-swatches i:nth-child(5) { background: var(--swatch-prism-5); }
+  .chat-palette-card[data-palette='neon'] .chat-palette-swatches i:nth-child(1) { background: var(--swatch-neon-1); }
+  .chat-palette-card[data-palette='neon'] .chat-palette-swatches i:nth-child(2) { background: var(--swatch-neon-2); }
+  .chat-palette-card[data-palette='neon'] .chat-palette-swatches i:nth-child(3) { background: var(--swatch-neon-3); }
+  .chat-palette-card[data-palette='neon'] .chat-palette-swatches i:nth-child(4) { background: var(--swatch-neon-4); }
+  .chat-palette-card[data-palette='neon'] .chat-palette-swatches i:nth-child(5) { background: var(--swatch-neon-5); }
+  .chat-palette-card[data-palette='pastel'] .chat-palette-swatches i:nth-child(1) { background: var(--swatch-pastel-1); }
+  .chat-palette-card[data-palette='pastel'] .chat-palette-swatches i:nth-child(2) { background: var(--swatch-pastel-2); }
+  .chat-palette-card[data-palette='pastel'] .chat-palette-swatches i:nth-child(3) { background: var(--swatch-pastel-3); }
+  .chat-palette-card[data-palette='pastel'] .chat-palette-swatches i:nth-child(4) { background: var(--swatch-pastel-4); }
+  .chat-palette-card[data-palette='pastel'] .chat-palette-swatches i:nth-child(5) { background: var(--swatch-pastel-5); }
+  .chat-palette-card[data-palette='minimal'] .chat-palette-swatches i:nth-child(1) { background: var(--swatch-minimal-1); }
+  .chat-palette-card[data-palette='minimal'] .chat-palette-swatches i:nth-child(2) { background: var(--swatch-minimal-2); }
+  .chat-palette-card[data-palette='minimal'] .chat-palette-swatches i:nth-child(3) { background: var(--swatch-minimal-3); }
+  .chat-palette-card[data-palette='minimal'] .chat-palette-swatches i:nth-child(4) { background: var(--swatch-minimal-4); }
+  .chat-palette-card[data-palette='minimal'] .chat-palette-swatches i:nth-child(5) { background: var(--swatch-minimal-5); }
+
+  /* ==========================================================================
+     以下为正式聊天渲染样式基准（对应 src/renderer/src/polish/chat-render.css）
+     ========================================================================== */
+  .log.chat { display: flex; flex-direction: column; gap: 12px; }
+  .turn { display: flex; flex-direction: column; gap: 12px; }
+  .turn + .turn {
+    margin-top: 24px;
+    padding-top: 22px;
+    border-top: 1px solid transparent;
+    border-image: var(--chat-turn-divider) 1;
+  }
+
+  /* 回合页眉 */
+  .turn-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 22px;
+    font-size: var(--text-micro);
+    opacity: 0.92;
+  }
+  .turn-index {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border: 1px solid var(--chat-turn-badge-border);
+    border-radius: var(--radius-pill);
+    background: var(--chat-turn-badge-bg);
+    color: var(--chat-turn-badge-fg);
+    font: 600 var(--text-micro)/1.4 var(--mono);
+  }
+  .turn-time { color: var(--text-faint); font: var(--text-micro) var(--mono); }
+  .turn-state { display: inline-flex; align-items: center; gap: 5px; font-size: var(--text-micro); font-weight: 600; }
+  .turn-state.is-done { color: var(--chat-turn-done-fg); }
+  .turn-state.is-live { color: var(--status-running-fg); }
+  .turn-state.is-live::before {
+    content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--status-running);
+    box-shadow: 0 0 0 3px var(--status-running-bg);
+  }
+  .turn-rule { flex: 1; height: 1px; background: var(--chat-turn-rule); }
+
+  /* 用户气泡 */
+  .bubble.user {
+    align-self: flex-end;
+    max-width: min(76%, 580px);
+    padding: 11px 16px;
+    border: 1px solid var(--chat-user-border);
+    border-radius: var(--radius-bubble) var(--radius-bubble) var(--radius-bubble-tail) var(--radius-bubble);
+    background: var(--chat-user-bg);
+    box-shadow: var(--chat-user-shadow);
+  }
+  .bubble.user pre { margin: 0; font: var(--text-body)/1.55 var(--font-ui); white-space: pre-wrap; color: var(--text); }
+
+  /* 系统提示条 */
+  .sys-note {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    width: fit-content;
+    padding: 3px 10px;
+    border: 1px solid var(--chat-sys-border);
+    border-radius: var(--radius-pill);
+    background: var(--chat-sys-bg);
+    color: var(--chat-sys-fg);
+    font-size: var(--text-micro);
+    font-weight: 500;
+  }
+
+  /* 工作过程 WorkLog */
+  .worklog > summary {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 4px 0;
+    color: var(--text-dim);
+    font-size: var(--text-caption);
+    cursor: pointer;
+    list-style: none;
+  }
+  .worklog-title { font-weight: 600; color: var(--text); }
+  .worklog-count { color: var(--text-faint); font-size: var(--text-micro); }
+  .tool-chips { margin-left: auto; display: inline-flex; gap: 5px; flex-wrap: wrap; }
+  .tool-chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 8px;
+    border-radius: var(--radius-pill);
+    font: 600 var(--text-micro)/1.55 var(--font-ui);
+  }
+  .tool-chip.is-reads { color: var(--chat-tool-read-fg); background: var(--chat-tool-read-bg); }
+  .tool-chip.is-edits { color: var(--chat-tool-edit-fg); background: var(--chat-tool-edit-bg); }
+  .tool-chip.is-commands { color: var(--chat-tool-cmd-fg); background: var(--chat-tool-cmd-bg); }
+  .tool-chip.is-other { color: var(--chat-tool-other-fg); background: var(--chat-tool-other-bg); }
+  .tool-chip.is-time { color: var(--chat-tool-time-fg); background: var(--chat-tool-time-bg); font-family: var(--mono); }
+  .worklog-body {
+    position: relative;
+    margin: 4px 0 6px 6px;
+    padding: 4px 0 4px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .worklog-body::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 2px;
+    bottom: 2px;
+    width: 2px;
+    border-radius: var(--radius-pill);
+    background: var(--chat-worklog-rail);
+  }
+  .log-line {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 3px 8px;
+    border-radius: var(--radius-xs);
+    font: var(--text-micro)/1.45 var(--mono);
+    color: var(--text-dim);
+  }
+  .log-line:hover { background: var(--chat-card-bg); }
+  .log-line .ts { color: var(--text-faint); }
+  .log-line .log-name { font-family: var(--font-ui); font-weight: 600; color: var(--text); }
+  .log-line.is-reads .log-name { color: var(--chat-tool-read-fg); }
+  .log-line.is-edits .log-name { color: var(--chat-tool-edit-fg); }
+  .log-line.is-commands .log-name { color: var(--chat-tool-cmd-fg); }
+  .log-line.is-other .log-name { color: var(--chat-tool-other-fg); }
+  .log-line .log-arg { color: var(--text-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .log-line .log-dur { color: var(--chat-tool-time-fg); }
+  .timeline-edit-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 1px 7px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-pill);
+    background: var(--bg-raised);
+    font: var(--text-micro) var(--mono);
+  }
+  .edit-added { color: var(--status-done-fg); }
+  .edit-deleted { color: var(--status-failed-fg); }
+
+  /* ---- Markdown 全彩语义排版 ---- */
+  .md { font-size: var(--text-body); line-height: 1.72; color: var(--text); }
+  .md > :first-child { margin-top: 0; }
+  .md > :last-child { margin-bottom: 0; }
+  .md p { margin: 0.7em 0; }
+  .md h1 {
+    position: relative;
+    margin: 1.3em 0 0.65em;
+    padding-bottom: 8px;
+    border-bottom: 0;
+    color: var(--chat-h1-color);
+    font-size: calc(var(--ui-font-size) + 4px);
+    font-weight: 700;
+    line-height: 1.35;
+    text-shadow: var(--chat-h1-shadow);
+  }
+  :root:not([data-chat-palette='minimal']) .md h1 {
+    background: var(--chat-h1-gradient);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  .md h1::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 1.5px;
+    border-radius: var(--radius-pill);
+    background: var(--chat-h1-rule);
+  }
+  .md h2 {
+    position: relative;
+    margin: 1.25em 0 0.5em;
+    padding-left: calc(var(--chat-h2-bar-w) + 9px);
+    color: var(--chat-h2-color);
+    font-size: var(--text-title-sm);
+    font-weight: 700;
+    line-height: 1.4;
+  }
+  :root[data-chat-palette='minimal'] .md h2 { padding-left: 0; }
+  .md h2::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 0.18em;
+    bottom: 0.18em;
+    width: var(--chat-h2-bar-w);
+    border-radius: var(--radius-pill);
+    background: var(--chat-h2-bar);
+  }
+  .md h3 {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin: 1.05em 0 0.4em;
+    color: var(--chat-h3-color);
+    font-size: var(--text-body);
+    font-weight: 650;
+  }
+  .md h3::before {
+    content: '';
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--chat-h3-dot);
+    flex: 0 0 auto;
+  }
+  :root[data-chat-palette='minimal'] .md h3::before { display: none; }
+  .md h4 {
+    margin: 0.9em 0 0.35em;
+    color: var(--chat-h4-color);
+    font-size: var(--text-label);
+    font-weight: 650;
+  }
+  .md strong { color: var(--chat-strong-color); font-weight: 700; }
+  .md :is(h1, h2, h3, h4, a, th, .md-callout-title) strong { color: inherit; }
+  .md em { color: var(--chat-em-color); font-style: italic; }
+  .md del { color: var(--chat-del-color); text-decoration-color: var(--chat-del-line); opacity: 0.85; }
+  .md a {
+    color: var(--chat-link-color);
+    text-decoration: underline;
+    text-decoration-color: var(--chat-link-underline);
+    text-underline-offset: 3px;
+    border-radius: 3px;
+    padding: 0 2px;
+    margin: 0 -2px;
+    transition: background 0.14s ease, text-decoration-color 0.14s ease;
+  }
+  .md a:hover { background: var(--chat-link-hover-bg); text-decoration-color: var(--chat-link-color); }
+  .md code:not(pre code) {
+    padding: 1.5px 6px;
+    border: 1px solid var(--chat-inline-code-border);
+    border-radius: var(--radius-xs);
+    background: var(--chat-inline-code-bg);
+    color: var(--chat-inline-code-fg);
+    font: 0.88em var(--mono);
+  }
+  .md kbd {
+    display: inline-block;
+    padding: 1px 6px;
+    border: 1px solid var(--chat-kbd-border);
+    border-bottom-width: 2px;
+    border-radius: var(--radius-xs);
+    background: var(--chat-kbd-bg);
+    color: var(--chat-kbd-fg);
+    font: 600 0.82em var(--mono);
+  }
+
+  /* 普通引用块 */
+  .md blockquote {
+    position: relative;
+    margin: 0.9em 0;
+    padding: 9px 14px 9px 16px;
+    border: 0;
+    border-radius: 0 var(--radius-md) var(--radius-md) 0;
+    background: var(--chat-quote-bg);
+    color: var(--chat-quote-fg);
+    overflow: hidden;
+  }
+  .md blockquote::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 3px;
+    background: var(--chat-quote-bar);
+  }
+  .md blockquote p { margin: 4px 0; }
+
+  /* GitHub 风格 5 色 Callout 提示卡 */
+  .md-callout {
+    margin: 12px 0;
+    padding: 10px 14px;
+    border: 1px solid var(--callout-border);
+    border-left: 3px solid var(--callout-fg);
+    border-radius: var(--radius-md);
+    background: var(--callout-bg);
+  }
+  .md-callout-note { --callout-fg: var(--chat-callout-note-fg); --callout-bg: var(--chat-callout-note-bg); --callout-border: var(--chat-callout-note-border); }
+  .md-callout-tip { --callout-fg: var(--chat-callout-tip-fg); --callout-bg: var(--chat-callout-tip-bg); --callout-border: var(--chat-callout-tip-border); }
+  .md-callout-important { --callout-fg: var(--chat-callout-important-fg); --callout-bg: var(--chat-callout-important-bg); --callout-border: var(--chat-callout-important-border); }
+  .md-callout-warning { --callout-fg: var(--chat-callout-warning-fg); --callout-bg: var(--chat-callout-warning-bg); --callout-border: var(--chat-callout-warning-border); }
+  .md-callout-caution { --callout-fg: var(--chat-callout-caution-fg); --callout-bg: var(--chat-callout-caution-bg); --callout-border: var(--chat-callout-caution-border); }
+  .md-callout-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 4px;
+    color: var(--callout-fg);
+    font-size: var(--text-caption);
+    font-weight: 700;
+    letter-spacing: 0.02em;
+  }
+  .md-callout-body { color: var(--text); font-size: var(--text-label); line-height: 1.65; }
+  .md-callout-body > :first-child { margin-top: 0; }
+  .md-callout-body > :last-child { margin-bottom: 0; }
+
+  /* 多级彩色列表 */
+  .md ul, .md ol { margin: 8px 0; padding-left: 22px; }
+  .md li { margin: 4px 0; }
+  .md ul > li::marker { color: var(--chat-marker-1); }
+  .md ul ul > li::marker { color: var(--chat-marker-2); }
+  .md ul ul ul > li::marker { color: var(--chat-marker-3); }
+  .md ol > li::marker { color: var(--chat-marker-ol); font-weight: 600; font-variant-numeric: tabular-nums; }
+  .md li input[type='checkbox'] { accent-color: var(--chat-check-accent); margin-right: 6px; }
+
+  /* 彩色表格 */
+  .md-table-wrap {
+    margin: 12px 0;
+    overflow-x: auto;
+    border: 1px solid var(--chat-table-border);
+    border-radius: var(--radius-md);
+  }
+  .md-table-wrap table { width: 100%; border-collapse: collapse; margin: 0; font-size: var(--text-caption); }
+  .md-table-wrap th {
+    padding: 8px 12px;
+    background: var(--chat-table-head-bg);
+    color: var(--chat-table-head-fg);
+    font-weight: 650;
+    text-align: left;
+    border-bottom: 1px solid var(--chat-table-border);
+  }
+  .md-table-wrap td {
+    padding: 7px 12px;
+    border-bottom: 1px solid var(--chat-table-cell-border);
+    color: var(--text-dim);
+  }
+  .md-table-wrap td:first-child { color: var(--text); font-weight: 500; }
+  .md-table-wrap tbody tr:nth-child(even) td { background: var(--chat-table-zebra); }
+  .md-table-wrap tbody tr:hover td { background: var(--chat-table-hover); }
+  .md-table-wrap tbody tr:last-child td { border-bottom: 0; }
+
+  /* 彩虹分隔线 */
+  .md hr {
+    border: 0;
+    height: 1.5px;
+    margin: 16px 0;
+    border-radius: var(--radius-pill);
+    background: var(--chat-hr-bg);
+    box-shadow: var(--chat-hr-glow);
+  }
+
+  /* 代码块按语言着色 */
+  .md-code {
+    --lang-accent: var(--code-tone-plain);
+    margin: 12px 0;
+    border: 1px solid var(--chat-code-border);
+    border-top: 2px solid color-mix(in srgb, var(--lang-accent) 72%, transparent);
+    border-radius: var(--radius-md);
+    background: var(--chat-code-bg);
+    overflow: hidden;
+  }
+  .md-code[data-lang-tone='ts'] { --lang-accent: var(--code-tone-ts); }
+  .md-code[data-lang-tone='js'] { --lang-accent: var(--code-tone-js); }
+  .md-code[data-lang-tone='py'] { --lang-accent: var(--code-tone-py); }
+  .md-code[data-lang-tone='rust'] { --lang-accent: var(--code-tone-rust); }
+  .md-code[data-lang-tone='go'] { --lang-accent: var(--code-tone-go); }
+  .md-code[data-lang-tone='shell'] { --lang-accent: var(--code-tone-shell); }
+  .md-code[data-lang-tone='web'] { --lang-accent: var(--code-tone-web); }
+  .md-code[data-lang-tone='data'] { --lang-accent: var(--code-tone-data); }
+  .md-code[data-lang-tone='sql'] { --lang-accent: var(--code-tone-sql); }
+  .md-code[data-lang-tone='diff'] { --lang-accent: var(--code-tone-diff); }
+  :root[data-chat-palette='minimal'] .md-code { border-top: 1px solid var(--border-subtle); }
+  .md-code-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: linear-gradient(90deg, color-mix(in srgb, var(--lang-accent) 13%, transparent) 0%, transparent 60%);
+  }
+  :root[data-chat-palette='minimal'] .md-code-bar { background: transparent; }
+  .md-code-meta { display: inline-flex; align-items: center; gap: 7px; }
+  .md-code-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--lang-accent);
+    box-shadow: 0 0 8px color-mix(in srgb, var(--lang-accent) 55%, transparent);
+  }
+  :root[data-chat-palette='minimal'] .md-code-dot { display: none; }
+  .md-code-lang {
+    padding: 1px 7px;
+    border-radius: var(--radius-pill);
+    background: color-mix(in srgb, var(--lang-accent) 14%, transparent);
+    color: var(--lang-accent);
+    font: 600 var(--text-micro)/1.4 var(--mono);
+  }
+  :root[data-chat-palette='minimal'] .md-code-lang { background: transparent; padding: 0; color: var(--text-dim); }
+  .md-code-lines { color: var(--text-faint); font: var(--text-micro) var(--mono); }
+  .md-code-copy {
+    padding: 2px 9px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-pill);
+    background: transparent;
+    color: var(--text-dim);
+    font: 500 var(--text-micro) var(--font-ui);
+    cursor: pointer;
+  }
+  .md-code-copy:hover { border-color: var(--lang-accent); color: var(--lang-accent); }
+  .md-code pre { margin: 0; padding: 12px 14px; overflow-x: auto; font: 12.5px/1.62 var(--mono); }
+  .tok-kw { color: var(--tok-kw); }
+  .tok-str { color: var(--tok-str); }
+  .tok-num { color: var(--tok-num); }
+  .tok-com { color: var(--tok-com); font-style: italic; }
+  .tok-fn { color: var(--tok-fn); }
+  .tok-type { color: var(--tok-type); }
+  .tok-prop { color: var(--tok-prop); }
+  .tok-tag { color: var(--tok-tag); }
+  .tok-attr { color: var(--tok-attr); }
+  .tok-diff-add { display: inline-block; width: 100%; background: var(--tok-diff-add-bg); color: var(--tok-diff-add-fg); border-radius: 3px; }
+  .tok-diff-del { display: inline-block; width: 100%; background: var(--tok-diff-del-bg); color: var(--tok-diff-del-fg); border-radius: 3px; }
+
+  /* 协作卡片全彩恢复与强化 */
+  .proto-grid { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+  .delegate-card, .continue-card {
+    border: 1px solid var(--border);
+    border-left: var(--chat-proto-bar-w) solid var(--proto-accent, var(--chat-proto-delegate-accent));
+    border-radius: var(--radius-md);
+    background: var(--proto-bg, var(--chat-proto-delegate-bg));
+    overflow: hidden;
+  }
+  .delegate-card-followup { --proto-accent: var(--chat-proto-followup-accent); --proto-bg: var(--chat-proto-followup-bg); }
+  .delegate-card-consult { --proto-accent: var(--chat-proto-consult-accent); --proto-bg: var(--chat-proto-consult-bg); }
+  .delegate-card-investigate { --proto-accent: var(--chat-proto-investigate-accent); --proto-bg: var(--chat-proto-investigate-bg); }
+  .delegate-card-council { --proto-accent: var(--chat-proto-council-accent); --proto-bg: var(--chat-proto-council-bg); }
+  .continue-card { --proto-accent: var(--chat-proto-continue-accent); --proto-bg: var(--chat-proto-continue-bg); }
+  .delegate-card-head, .continue-card-head {
+    display: flex; align-items: center; gap: 7px; flex-wrap: wrap; padding: 8px 12px; font-size: var(--text-caption);
+  }
+  .delegate-card-tag, .continue-card-tag {
+    padding: 1px 7px; border-radius: var(--radius-xs);
+    background: color-mix(in srgb, var(--proto-accent, var(--chat-proto-delegate-accent)) 18%, transparent);
+    color: var(--proto-accent, var(--chat-proto-delegate-accent));
+    font-size: var(--text-micro); font-weight: 650;
+  }
+  .delegate-card-to, .continue-card-title { font-weight: 600; color: var(--text); }
+  .delegate-card-reason { color: var(--text-dim); font-size: var(--text-micro); }
+  .council-card-pills { display: flex; gap: 6px; padding: 0 12px 9px; flex-wrap: wrap; }
+  .council-card-pill {
+    padding: 2px 8px; border-radius: var(--radius-pill); font-size: var(--text-micro); font-weight: 500;
+    border: 1px solid color-mix(in srgb, var(--pill-hue) 34%, transparent);
+    background: color-mix(in srgb, var(--pill-hue) 12%, transparent);
+    color: var(--pill-hue);
+  }
+  .council-card-pill:nth-child(1) { --pill-hue: var(--backend-hue-1); }
+  .council-card-pill:nth-child(2) { --pill-hue: var(--backend-hue-2); }
+  .council-card-pill:nth-child(3) { --pill-hue: var(--backend-hue-5); }
+  .chip-row { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
+  .round-chip, .review-chip, .family-note-chip {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px;
+    border-radius: var(--radius-pill); font-size: var(--text-micro); border: 1px solid var(--border);
+  }
+  .review-chip.rv-pass { background: var(--status-done-bg); border-color: color-mix(in srgb, var(--ok) 35%, transparent); color: var(--status-done-fg); }
+  .round-chip.rc-action { background: var(--status-running-bg); border-color: color-mix(in srgb, var(--status-running) 35%, transparent); color: var(--status-running-fg); }
+  .family-note-chip { background: var(--tint-indigo-bg); border-color: color-mix(in srgb, var(--tint-indigo-fg) 32%, transparent); color: var(--tint-indigo-fg); }
+
+  /* 用量徽章 + 流式光标与三色跳动点 */
+  .bubble-usage {
+    display: inline-flex; align-items: center; gap: 6px; margin: 12px 0 0 auto; float: right;
+    padding: 2px 10px; border: 1px solid var(--chat-usage-border); border-radius: var(--radius-pill);
+    background: var(--chat-usage-bg); color: var(--chat-usage-fg); font: var(--text-micro)/1.45 var(--mono);
+  }
+  .streaming { margin: 0; font: var(--text-body)/1.7 var(--font-ui); white-space: pre-wrap; color: var(--text); }
+  .streaming::after {
+    content: '▍'; margin-left: 2px; color: var(--chat-caret); text-shadow: var(--chat-caret-glow);
+    animation: blink 0.9s step-end infinite;
+  }
+  @keyframes blink { 50% { opacity: 0; } }
+  .log-running { display: flex; align-items: center; gap: 8px; padding-top: 8px; font-size: var(--text-caption); color: var(--status-running-fg); }
+  .dots { display: inline-flex; gap: 4px; }
+  .dots i { width: 5px; height: 5px; border-radius: 50%; animation: hop 1.1s ease-in-out infinite; }
+  .dots i:nth-child(1) { background: var(--chat-dot-1); }
+  .dots i:nth-child(2) { background: var(--chat-dot-2); animation-delay: 0.15s; }
+  .dots i:nth-child(3) { background: var(--chat-dot-3); animation-delay: 0.3s; }
+  @keyframes hop { 0%, 70%, 100% { transform: translateY(0); opacity: 0.45; } 35% { transform: translateY(-4px); opacity: 1; } }
+</style>
+</head>
+<body>
+  <div class="preview-bar">
+    <span class="preview-bar-title">AgentDeck 聊天渲染视觉原型 v1</span>
+    <div class="preview-bar-group" id="theme-btns">
+      <button type="button" class="preview-btn active" data-theme="dark">暗色 Obsidian</button>
+      <button type="button" class="preview-btn" data-theme="light">浅色 Porcelain</button>
+    </div>
+    <div class="preview-bar-group" id="palette-btns">
+      <button type="button" class="preview-btn active" data-pal="prism">棱镜语义彩绘</button>
+      <button type="button" class="preview-btn" data-pal="neon">赛博霓虹高饱和</button>
+      <button type="button" class="preview-btn" data-pal="pastel">柔彩粉笔</button>
+      <button type="button" class="preview-btn" data-pal="minimal">素雅极简</button>
+    </div>
+  </div>
+
+  <main class="preview-stage">
+    <!-- 设置页外观分区：4 套聊天配色方案选择卡片 -->
+    <section class="settings-preview">
+      <div class="settings-preview-label">
+        <span>设置 → 外观 → 聊天渲染配色</span>
+        <small>点击下方卡片实时预览效果</small>
+      </div>
+      <div class="chat-palette-grid" role="radiogroup" aria-label="聊天渲染配色">
+        <button type="button" class="chat-palette-card is-active" data-palette="prism" role="radio" aria-checked="true">
+          <div class="chat-palette-card-head"><span class="chat-palette-card-name">棱镜语义彩绘</span><span class="chat-palette-card-tag">默认</span></div>
+          <div class="chat-palette-card-desc">宝石系多色分层，长文护眼</div>
+          <div class="chat-palette-swatches"><i /><i /><i /><i /><i /></div>
+        </button>
+        <button type="button" class="chat-palette-card" data-palette="neon" role="radio" aria-checked="false">
+          <div class="chat-palette-card-head"><span class="chat-palette-card-name">赛博霓虹高饱和</span></div>
+          <div class="chat-palette-card-desc">高饱和霓虹撞色与微光质感</div>
+          <div class="chat-palette-swatches"><i /><i /><i /><i /><i /></div>
+        </button>
+        <button type="button" class="chat-palette-card" data-palette="pastel" role="radio" aria-checked="false">
+          <div class="chat-palette-card-head"><span class="chat-palette-card-name">柔彩粉笔</span></div>
+          <div class="chat-palette-card-desc">Catppuccin 糖果风，温和轻快</div>
+          <div class="chat-palette-swatches"><i /><i /><i /><i /><i /></div>
+        </button>
+        <button type="button" class="chat-palette-card" data-palette="minimal" role="radio" aria-checked="false">
+          <div class="chat-palette-card-head"><span class="chat-palette-card-name">素雅极简</span></div>
+          <div class="chat-palette-card-desc">克制单色编辑感，专注纯文本</div>
+          <div class="chat-palette-swatches"><i /><i /><i /><i /><i /></div>
+        </button>
+      </div>
+    </section>
+
+    <!-- 聊天时间线示例 -->
+    <section class="log chat">
+      <div class="turn">
+        <div class="turn-head">
+          <span class="turn-index">#1</span>
+          <time class="turn-time">17:26</time>
+          <span class="turn-state is-done">已完成</span>
+          <span class="turn-rule"></span>
+        </div>
+
+        <div class="bubble user">
+          <pre>美化一下目前的聊天渲染，来点各种各样的五颜六色，现在单纯白字太单调了，最好几套配色都能在设置里切换！</pre>
+        </div>
+
+        <div class="sys-note">⚡ 已切换聊天渲染色板：棱镜语义彩绘 · 全令牌零硬编码</div>
+
+        <details class="worklog" open>
+          <summary>
+            <span>▾</span>
+            <span class="worklog-title">工作过程</span>
+            <span class="worklog-count">· 4 次调用</span>
+            <span class="tool-chips">
+              <span class="tool-chip is-reads">读取 2</span>
+              <span class="tool-chip is-edits">编辑 1</span>
+              <span class="tool-chip is-commands">命令 1</span>
+              <span class="tool-chip is-other">调用 1</span>
+              <span class="tool-chip is-time">1.4s</span>
+            </span>
+          </summary>
+          <div class="worklog-body">
+            <div class="log-line is-reads"><span class="ts">17:26:11</span><b class="log-name">read_file</b><span class="log-arg">src/renderer/src/polish/detail.css</span><span class="log-dur">18ms</span></div>
+            <div class="log-line is-edits"><span class="ts">17:26:14</span><b class="log-name">edit_file</b><span class="log-arg">src/renderer/src/tokens.css</span><span class="timeline-edit-badge"><span>tokens.css</span><span class="edit-added">+148</span><span class="edit-deleted">-12</span></span></div>
+            <div class="log-line is-commands"><span class="ts">17:26:16</span><b class="log-name">run_command</b><span class="log-arg">npm run check:design -- --check-baseline</span><span class="log-dur">620ms</span></div>
+            <div class="log-line is-other"><span class="ts">17:26:18</span><b class="log-name">agentdeck_dispatch_worker</b><span class="log-arg">派单至 疾风码手 &amp; ZCode-flash编程</span><span class="log-dur">120ms</span></div>
+          </div>
+        </details>
+
+        <div class="bubble agent is-final">
+          <div class="md">
+            <h1>聊天渲染多彩美化 · 视觉规范总览</h1>
+            <p>已全面升级 <strong>Markdown 语义色彩体系</strong>、<em>斜体层次</em>、<s>旧版纯白素色样式</s>，并把行内代码如 <code>src/renderer/src/tokens.css</code>、快捷键 <kbd>Ctrl+K</kbd> 与 <a href="#preview">交互链接 ↗</a> 全部赋予高区分度宝石色调。</p>
+
+            <h2>一、GitHub 风格五色 Callout 提示卡</h2>
+            <blockquote><p>普通引用块拥有紫蓝渐变竖条与通透渐变底纹，和正文形成清晰视觉层次。</p></blockquote>
+            <div class="md-callout md-callout-note"><div class="md-callout-title">ℹ 说明 · NOTE</div><div class="md-callout-body"><p>所有颜色统一收敛在 <code>tokens.css</code>，严格通过 <code>check:design</code> 门禁零违例。</p></div></div>
+            <div class="md-callout md-callout-tip"><div class="md-callout-title">✦ 技巧 · TIP</div><div class="md-callout-body"><p>前往 <strong>设置 → 外观 → 聊天渲染配色</strong>，可在 4 套方案之间即时热切换。</p></div></div>
+            <div class="md-callout md-callout-important"><div class="md-callout-title">◆ 重要 · IMPORTANT</div><div class="md-callout-body"><p>深色与浅色模式各自独立调校对比度，保证长文阅读清晰不刺眼。</p></div></div>
+            <div class="md-callout md-callout-warning"><div class="md-callout-title">▲ 注意 · WARNING</div><div class="md-callout-body"><p>切勿在 <code>polish/*.css</code> 中写裸十六进制色值，新增配色一律走 CSS 变量。</p></div></div>
+            <div class="md-callout md-callout-caution"><div class="md-callout-title">⛨ 警告 · CAUTION</div><div class="md-callout-body"><p>修改协议卡片选择器时需同步运行 <code>npm run smoke:markdown</code> 防止回归。</p></div></div>
+
+            <h3>二、嵌套列表与任务清单着色</h3>
+            <ul>
+              <li>第一层青绿圆点：覆盖标题、行内代码与表格
+                <ul>
+                  <li>第二层紫罗兰圆点：覆盖代码块按语言着色顶栏
+                    <ul>
+                      <li>第三层暖琥珀圆点：覆盖流式光标与三色跳动点</li>
+                    </ul>
+                  </li>
+                </ul>
+              </li>
+              <li><input type="checkbox" checked readonly /> 已完成：4 套主题 × 明暗双色全部对齐</li>
+            </ul>
+
+            <h4>三、配色映射速查表</h4>
+            <div class="md-table-wrap">
+              <table>
+                <thead><tr><th>语义元素</th><th>棱镜 Prism</th><th>赛博 Neon</th><th>柔彩 Pastel</th></tr></thead>
+                <tbody>
+                  <tr><td>H1 / H2 标题</td><td>靛青渐变 / 翡翠竖条</td><td>荧光青粉渐变</td><td>薰衣草 / 薄荷绿</td></tr>
+                  <tr><td>加粗 / 行内代码</td><td>暖金 / 珊瑚粉胶囊</td><td>柠檬金 / 霓虹洋红</td><td>奶油黄 / 蜜桃橙</td></tr>
+                  <tr><td>工具过程胶囊</td><td>读蓝 / 改绿 / 令黄 / 调紫</td><td>高饱和霓虹分色</td><td>粉彩柔和分色</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <hr />
+
+            <div class="md-code" data-lang-tone="ts">
+              <div class="md-code-bar">
+                <span class="md-code-meta"><span class="md-code-dot"></span><span class="md-code-lang">typescript</span><span class="md-code-lines">5 行</span></span>
+                <button type="button" class="md-code-copy">复制</button>
+              </div>
+              <pre><code><span class="tok-com">// 实时同步聊天配色方案到根元素 data 属性</span>
+<span class="tok-kw">export function</span> <span class="tok-fn">applyChatPalette</span>(<span class="tok-prop">palette</span>: <span class="tok-type">ChatPalette</span> = <span class="tok-str">'prism'</span>) {
+  <span class="tok-kw">const</span> root = document.<span class="tok-prop">documentElement</span>
+  root.<span class="tok-prop">dataset</span>.<span class="tok-prop">chatPalette</span> = palette
+}</code></pre>
+            </div>
+
+            <div class="md-code" data-lang-tone="diff">
+              <div class="md-code-bar">
+                <span class="md-code-meta"><span class="md-code-dot"></span><span class="md-code-lang">diff</span><span class="md-code-lines">4 行</span></span>
+                <button type="button" class="md-code-copy">复制</button>
+              </div>
+              <pre><code><span class="tok-kw">@@ -1867,4 +1867,4 @@</span>
+<span class="tok-diff-del">- color: var(--text); /* 旧版纯白标题 */</span>
+<span class="tok-diff-add">+ background: var(--chat-h1-gradient); /* 多彩棱镜渐变 */</span></code></pre>
+            </div>
+
+            <div class="proto-grid">
+              <div class="delegate-card"><div class="delegate-card-head"><span class="delegate-card-tag">委派</span><span class="delegate-card-to">疾风码手</span><span class="delegate-card-reason">→ · 实现 Markdown Callout 与语言色标</span></div></div>
+              <div class="delegate-card delegate-card-followup"><div class="delegate-card-head"><span class="delegate-card-tag">追问</span><span class="delegate-card-to">ZCode-flash编程</span><span class="delegate-card-reason">→ · 补齐 4 套色板浅色对比度微调</span></div></div>
+              <div class="delegate-card delegate-card-investigate"><div class="delegate-card-head"><span class="delegate-card-tag">调查</span><span class="delegate-card-to">审码判官</span><span class="delegate-card-reason">→ · 核验设计令牌门禁与回归用例</span></div></div>
+              <div class="delegate-card delegate-card-council">
+                <div class="delegate-card-head"><span class="delegate-card-tag">脑内会议</span><span class="delegate-card-to">配色可读性红队评审</span><span class="delegate-card-reason">· 1 轮 · 3 人</span></div>
+                <div class="council-card-pills"><span class="council-card-pill">视觉审美 · agy</span><span class="council-card-pill">无障碍对比度 · codex</span><span class="council-card-pill">性能守门 · zcode</span></div>
+              </div>
+              <div class="continue-card"><div class="continue-card-head"><span class="continue-card-tag">硬切</span><span class="continue-card-title">阶段接力</span><span class="delegate-card-reason">自动开始 · 交接验证报告</span></div></div>
+            </div>
+
+            <div class="chip-row">
+              <span class="round-chip rc-action">● 自评 <b>已行动</b> · 并行派单中</span>
+              <span class="review-chip rv-pass">✓ 审核 <b>#1</b> 通过 · 令牌与视觉完全对齐</span>
+              <span class="family-note-chip">📝 家族备注 · 追加 · 配色统一由 data-chat-palette 驱动</span>
+            </div>
+          </div>
+          <span class="bubble-usage">2,418 tokens · in 1,820 / out 598 · 1.4s</span>
+          <div style="clear:both"></div>
+        </div>
+      </div>
+
+      <div class="turn">
+        <div class="turn-head">
+          <span class="turn-index">#2</span>
+          <time class="turn-time">17:29</time>
+          <span class="turn-state is-live">回复中</span>
+          <span class="turn-rule"></span>
+        </div>
+        <div class="bubble agent">
+          <pre class="streaming">正在流式生成多彩语法高亮与实时协作摘要</pre>
+          <div class="log-running"><span class="dots"><i></i><i></i><i></i></span>回复中…</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const root = document.documentElement
+    const setTheme = (theme) => {
+      root.classList.toggle('light', theme === 'light')
+      document.querySelectorAll('#theme-btns .preview-btn').forEach((b) => b.classList.toggle('active', b.dataset.theme === theme))
+    }
+    const setPalette = (pal) => {
+      root.dataset.chatPalette = pal
+      document.querySelectorAll('#palette-btns .preview-btn').forEach((b) => b.classList.toggle('active', b.dataset.pal === pal))
+      document.querySelectorAll('.chat-palette-card').forEach((c) => {
+        const on = c.dataset.palette === pal
+        c.classList.toggle('is-active', on)
+        c.setAttribute('aria-checked', String(on))
+      })
+    }
+    document.querySelectorAll('#theme-btns .preview-btn').forEach((b) => b.addEventListener('click', () => setTheme(b.dataset.theme)))
+    document.querySelectorAll('#palette-btns .preview-btn').forEach((b) => b.addEventListener('click', () => setPalette(b.dataset.pal)))
+    document.querySelectorAll('.chat-palette-card').forEach((c) => c.addEventListener('click', () => setPalette(c.dataset.palette)))
+  </script>
+</body>
+</html>

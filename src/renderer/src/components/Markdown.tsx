@@ -3,8 +3,8 @@
 //   <delegate to reason>派单</delegate>、<continue start>硬切简报</continue>、
 //   <round outcome reason/>自评、<review of verdict note/>审核
 // 围栏代码块走内置高亮器（零依赖）+ 语言标签 + 一键复制卡片
-import { isValidElement, memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { AlertTriangle, BrainCircuit, Check, CheckCircle2, ChevronRight, CornerDownRight, Copy, FastForward, MessageSquare, PauseCircle, RotateCcw, Search, StickyNote, Zap } from 'lucide-react'
+import { cloneElement, isValidElement, memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { AlertTriangle, BrainCircuit, Check, CheckCircle2, ChevronRight, CornerDownRight, Copy, FastForward, Info, Lightbulb, MessageSquare, PauseCircle, RotateCcw, Search, ShieldAlert, Sparkles, StickyNote, Zap } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type { RelayConclusionStatus } from '../../../shared/family'
@@ -440,7 +440,7 @@ export function renderStreamingMarkers(text: string, parseProtocolTags = true): 
 // ---------- 内置语法高亮（零依赖） ----------
 // 每种语言是一组 [token 类型, 正则源] 规则，按顺序合成一条全局正则扫描；
 // 规则源里只能用非捕获组（组序号用于反查 token 类型）。
-type TokType = 'kw' | 'str' | 'num' | 'com' | 'fn' | 'type' | 'prop' | 'tag' | 'attr'
+type TokType = 'kw' | 'str' | 'num' | 'com' | 'fn' | 'type' | 'prop' | 'tag' | 'attr' | 'diff-add' | 'diff-del'
 type Rule = [TokType, string]
 
 const CLIKE_STR = String.raw`"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'`
@@ -476,6 +476,31 @@ const RECIPES: Record<string, { flags?: string; rules: Rule[] }> = {
       ['kw', String.raw`\b(?:if|then|elif|else|fi|for|in|do|done|while|until|case|esac|function|return|exit|export|local|source|set|unset|shift|trap|alias)\b`],
       ['fn', String.raw`\b(?:npm|pnpm|yarn|npx|node|git|cd|ls|echo|cat|grep|sed|awk|curl|wget|mkdir|rmdir|rm|cp|mv|ln|chmod|chown|sudo|make|cargo|rustc|python3?|pip3?|docker|kubectl|ssh|scp|tar|zip|unzip|find|xargs|head|tail|sort|uniq|wc|which|env|kill|ps|du|df|touch|tee)\b`],
       ['prop', String.raw`(?:^|\s)--?[a-zA-Z][\w-]*`]
+    ]
+  },
+  powershell: {
+    // PS 语法大小写不敏感：注释（# 行注释 / <# 块注释 #>）、字符串（含 here-string 与反引号转义，
+    // 用 \x60 表示反引号避免模板字面量转义地狱）、$变量、Verb-Noun cmdlet、关键字、-Param 开关
+    flags: 'i',
+    rules: [
+      ['com', String.raw`<#[\s\S]*?#>|#[^\n]*`],
+      ['str', String.raw`@'[\s\S]*?'@|@"[\s\S]*?"@|'(?:''|[^'\n])*'|"(?:\x60.|[^"\n])*"`],
+      ['prop', String.raw`\$\{[^}\n]*\}|\$[\w:]+`],
+      ['fn', String.raw`\b(?:Get|Set|New|Add|Remove|Clear|Copy|Move|Rename|Import|Export|Convert|ConvertTo|ConvertFrom|Invoke|Start|Stop|Restart|Suspend|Resume|Wait|Test|Show|Out|Read|Write|Push|Pop|Join|Select|Where|Sort|Group|Measure|Compare|ForEach|Format|Update|Save|Backup|Restore|Disable|Enable|Grant|Revoke|Register|Unregister|Connect|Disconnect|Enter|Exit|Send|Receive|Find|Resolve|Install|Uninstall|Repair|Reset|Sync|Unlock|Open|Close|Expand|Compress|Mount|Dismount|Protect|Unprotect)-[A-Za-z][\w]*\b`],
+      ['kw', String.raw`\b(?:if|elseif|else|switch|foreach|for|while|do|until|return|function|filter|param|begin|process|end|try|catch|finally|throw|in|break|continue|class|enum|using|module|trap|data|exit|public|private|static)\b`],
+      ['prop', String.raw`(?:^|\s)-[a-zA-Z][\w-]*`]
+    ]
+  },
+  markdown: {
+    // 轻量 Markdown 语法着色：标题/引用行整行、行内代码、加粗、链接、列表符号
+    flags: 'm',
+    rules: [
+      ['kw', String.raw`^#{1,6}[^\n]*`],
+      ['com', String.raw`^[ \t]*>[^\n]*`],
+      ['str', String.raw`\x60[^\x60\n]*\x60`],
+      ['type', String.raw`\*\*[^*\n]+\*\*|__[^_\n]+__`],
+      ['fn', String.raw`\[[^\]\n]*\]\([^)\n]*\)`],
+      ['attr', String.raw`^[ \t]*(?:[-*+]|\d+\.)[ \t]`]
     ]
   },
   py: {
@@ -532,8 +557,8 @@ const RECIPES: Record<string, { flags?: string; rules: Rule[] }> = {
     rules: [
       ['com', String.raw`^(?:\+\+\+|---|diff |index )[^\n]*`],
       ['kw', String.raw`^@@[^\n]*`],
-      ['str', String.raw`^\+[^\n]*`],
-      ['tag', String.raw`^-[^\n]*`]
+      ['diff-add', String.raw`^\+[^\n]*`],
+      ['diff-del', String.raw`^-[^\n]*`]
     ]
   },
   clike: {
@@ -552,6 +577,8 @@ const LANG_ALIAS: Record<string, string> = {
   javascript: 'js', js: 'js', jsx: 'js', mjs: 'js', cjs: 'js', ts: 'js', tsx: 'js', typescript: 'js',
   json: 'json', json5: 'json', jsonc: 'json',
   bash: 'bash', sh: 'bash', shell: 'bash', zsh: 'bash', console: 'bash',
+  powershell: 'powershell', ps1: 'powershell', pwsh: 'powershell',
+  markdown: 'markdown', md: 'markdown', mdx: 'markdown',
   python: 'py', py: 'py', python3: 'py',
   css: 'css', scss: 'css', less: 'css',
   html: 'html', xml: 'html', svg: 'html', vue: 'html', svelte: 'html',
@@ -560,6 +587,26 @@ const LANG_ALIAS: Record<string, string> = {
   diff: 'diff', patch: 'diff',
   go: 'clike', golang: 'clike', rust: 'clike', java: 'clike', kotlin: 'clike', swift: 'clike',
   c: 'clike', cpp: 'clike', 'c++': 'clike', csharp: 'clike', 'c#': 'clike', cs: 'clike', php: 'clike'
+}
+
+// 代码卡片语言色标（对齐视觉原型 --code-tone-*：11 类语义色，data-lang-tone 驱动 CSS 变量）
+const LANG_TONES: Record<string, string> = {
+  ts: 'ts', tsx: 'ts', typescript: 'ts', mts: 'ts', cts: 'ts',
+  js: 'js', jsx: 'js', javascript: 'js', mjs: 'js', cjs: 'js',
+  py: 'py', python: 'py', python3: 'py',
+  rs: 'rust', rust: 'rust', c: 'rust', cpp: 'rust', 'c++': 'rust',
+  go: 'go', golang: 'go',
+  bash: 'shell', sh: 'shell', shell: 'shell', zsh: 'shell', console: 'shell',
+  ps1: 'shell', powershell: 'shell', pwsh: 'shell', cmd: 'shell', bat: 'shell',
+  css: 'web', scss: 'web', less: 'web', html: 'web', xml: 'web', svg: 'web', vue: 'web', svelte: 'web',
+  json: 'data', json5: 'data', jsonc: 'data', yaml: 'data', yml: 'data', toml: 'data', ini: 'data',
+  md: 'data', markdown: 'data', mdx: 'data',
+  sql: 'sql', java: 'sql', kotlin: 'sql', csharp: 'sql', 'c#': 'sql', cs: 'sql', swift: 'sql', php: 'sql',
+  diff: 'diff', patch: 'diff'
+}
+
+function langToneOf(lang?: string): string {
+  return lang ? LANG_TONES[lang.toLowerCase()] ?? 'plain' : 'plain'
 }
 
 // 合成正则按语言缓存（流式重渲染频繁，避免每次重编译）
@@ -627,9 +674,10 @@ function CodeCard({ code, lang }: { code: string; lang?: string }) {
     })
   }
   return (
-    <div className="md-code">
+    <div className="md-code" data-lang-tone={langToneOf(lang)}>
       <div className="md-code-bar">
         <span className="md-code-meta">
+          <span className="md-code-dot" aria-hidden="true" />
           <span className="md-code-lang">{lang || 'text'}</span>
           {lineCount > 1 && <span className="md-code-lines">{lineCount} 行</span>}
         </span>
@@ -666,8 +714,76 @@ function preOverride({ children }: { children?: ReactNode }) {
   return <CodeCard code={code.replace(/\n$/, '')} lang={lang} />
 }
 
+// ---------- GitHub 风格五色 Callout（blockquote 升级，DOM 对齐 docs/preview/chat-colorful-v1.html） ----------
+// 引用块首段以 [!NOTE]/[!TIP]/[!IMPORTANT]/[!WARNING]/[!CAUTION]（大小写不敏感）开头时渲染为彩色提示卡：
+// 标记与紧随的空白/首个换行剥除，其余行内元素与段落原样保留；普通引用不受影响。
+const CALLOUT_META: Record<string, { icon: ReactNode; label: string }> = {
+  note: { icon: <Info size={13} aria-hidden="true" />, label: '说明 · NOTE' },
+  tip: { icon: <Lightbulb size={13} aria-hidden="true" />, label: '技巧 · TIP' },
+  important: { icon: <Sparkles size={13} aria-hidden="true" />, label: '重要 · IMPORTANT' },
+  warning: { icon: <AlertTriangle size={13} aria-hidden="true" />, label: '注意 · WARNING' },
+  caution: { icon: <ShieldAlert size={13} aria-hidden="true" />, label: '警告 · CAUTION' }
+}
+const CALLOUT_DETECT_RE = /^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/i
+const CALLOUT_STRIP_RE = /^\s*\[!(?:NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*\n?/i
+
+// 「无可见内容」：不含任何子元素节点且纯文本皆为空白。剩余子元素一律视为可见内容，
+// 保证被剥空的段落可剔除而带图片等子元素的段落不误删。
+function isCalloutBlank(node: ReactNode): boolean {
+  if (node == null || typeof node === 'boolean' || node === '') return true
+  if (typeof node === 'string') return node.trim() === ''
+  if (typeof node === 'number') return false
+  if (Array.isArray(node)) return node.every(isCalloutBlank)
+  return false
+}
+
+function calloutView(children: ReactNode): ReactNode | null {
+  const match = CALLOUT_DETECT_RE.exec(extractText(children))
+  if (!match) return null
+  const kind = match[1].toLowerCase()
+  const meta = CALLOUT_META[kind]
+  if (!meta) return null
+  let stripped = false
+  // 标记一定落在首个段落开头的首个文本节点里；递归剥除一次后其余子树原样返回（保留 key 与元素类型）。
+  // 标记在本元素子树内被剥除且剥后整体无可见内容时，该元素整段丢弃——不留空 <p> 占位撑出段距。
+  const walk = (node: ReactNode): ReactNode => {
+    if (stripped) return node
+    if (typeof node === 'string') {
+      const rest = node.replace(CALLOUT_STRIP_RE, '')
+      if (rest !== node) stripped = true
+      return rest
+    }
+    if (Array.isArray(node)) return node.map(walk)
+    if (isValidElement(node)) {
+      const before = stripped
+      const props = node.props as { children?: ReactNode }
+      const walked = walk(props.children)
+      if (stripped && !before && isCalloutBlank(walked)) return ''
+      return cloneElement(node, undefined, walked)
+    }
+    return node
+  }
+  const body = walk(children)
+  const hasBody = extractText(body).trim().length > 0
+  return (
+    <div className={`md-callout md-callout-${kind}`}>
+      <div className="md-callout-title">
+        <span className="md-callout-icon" aria-hidden="true">{meta.icon}</span>
+        <span>{meta.label}</span>
+      </div>
+      {hasBody && <div className="md-callout-body">{body}</div>}
+    </div>
+  )
+}
+
 const MD_COMPONENTS = {
   pre: preOverride,
+  blockquote: ({ children }: { children?: ReactNode }) => calloutView(children) ?? <blockquote>{children}</blockquote>,
+  table: ({ children }: { children?: ReactNode }) => (
+    <div className="md-table-wrap">
+      <table>{children}</table>
+    </div>
+  ),
   a: ({ href, children }: { href?: string; children?: ReactNode }) => (
     <a href={href} target="_blank" rel="noreferrer">
       {children}

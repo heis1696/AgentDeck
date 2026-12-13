@@ -128,4 +128,110 @@ ok(
   'standalone protocol cards/chips render for MCP action timeline'
 )
 
+// ---------- 多彩渲染回归（五色 Callout / 语言色标 / diff·powershell·markdown 高亮 / 表格容器） ----------
+// 基准原型：docs/preview/chat-colorful-v1.html（DOM 结构与类名必须严格对齐）
+
+// 五类 Callout：多行体渲染对应色卡，[!TYPE] 标记剥除不残余字面量
+const CALLOUT_CASES = [
+  ['NOTE', 'note', '说明 · NOTE'],
+  ['TIP', 'tip', '技巧 · TIP'],
+  ['IMPORTANT', 'important', '重要 · IMPORTANT'],
+  ['WARNING', 'warning', '注意 · WARNING'],
+  ['CAUTION', 'caution', '警告 · CAUTION']
+]
+for (const [marker, kind, label] of CALLOUT_CASES) {
+  const html = render(`> [!${marker}]\n> 提示正文保持完整`)
+  ok(
+    has(html, `md-callout md-callout-${kind}`)
+      && has(html, 'md-callout-icon')
+      && has(html, label)
+      && has(html, '提示正文保持完整')
+      && !has(html, `[!${marker}]`),
+    `callout [!${marker}] renders as md-callout-${kind} with marker stripped`
+  )
+}
+
+// 单行 + 行内格式（加粗/行内代码）紧跟标记不丢
+const inlineCallout = render('> [!TIP] **加粗要点** 与 `code` 同行')
+ok(
+  has(inlineCallout, 'md-callout md-callout-tip')
+    && has(inlineCallout, '<strong>加粗要点</strong>')
+    && has(inlineCallout, '<code>code</code>')
+    && !has(inlineCallout, '[!TIP]'),
+  'single-line callout keeps inline nodes after marker'
+)
+
+// 仅标题行：无 body 容器
+const titleOnly = render('> [!IMPORTANT]')
+ok(has(titleOnly, 'md-callout md-callout-important') && !has(titleOnly, 'md-callout-body'), 'title-only callout renders without body')
+
+// 多段正文保留
+const multiPara = render('> [!WARNING]\n> 第一段\n>\n> 第二段')
+ok(has(multiPara, 'md-callout md-callout-warning') && has(multiPara, '第一段') && has(multiPara, '第二段'), 'multi-paragraph callout keeps all paragraphs')
+
+// 标记独占首段：剥空的引导段不留空 <p></p> 占位（否则 body 顶部多出一块段距）
+const loneMarker = render('> [!NOTE]\n>\n> 独立第二段')
+ok(
+  has(loneMarker, 'md-callout-body')
+    && has(loneMarker, '<p>独立第二段</p>')
+    && !has(loneMarker, '<p></p>'),
+  'marker-only first paragraph is dropped, no empty <p> placeholder in body'
+)
+
+// 小写标记同样识别
+ok(has(render('> [!caution]\n> 小写'), 'md-callout md-callout-caution'), 'lowercase marker is case-insensitive')
+
+// 普通引用块不误判为 callout
+const plainQuote = render('> 普通引用保持原样')
+ok(has(plainQuote, '<blockquote>') && !has(plainQuote, 'md-callout'), 'plain blockquote stays blockquote')
+
+// CodeCard 语言色标（data-lang-tone）与色点
+const toneOf = (lang, code) => render('```' + lang + '\n' + code + '\n```')
+ok(has(toneOf('ts', 'const a = 1'), 'data-lang-tone="ts"'), 'ts block gets data-lang-tone=ts')
+ok(has(toneOf('py', 'x = 1'), 'data-lang-tone="py"'), 'py block gets data-lang-tone=py')
+ok(has(toneOf('bash', 'echo hi'), 'data-lang-tone="shell"'), 'bash block gets data-lang-tone=shell')
+ok(has(toneOf('diff', '+ a'), 'data-lang-tone="diff"'), 'diff block gets data-lang-tone=diff')
+ok(has(render('```\nplain text\n```'), 'data-lang-tone="plain"'), 'unspecified block gets data-lang-tone=plain')
+ok(has(toneOf('ts', 'const a = 1'), 'md-code-dot'), 'code card renders md-code-dot')
+
+// diff 高亮：增删行分色，文件头/hunk 头保留 com/kw
+const diffHtml = render('```diff\n--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,2 @@\n-old line\n+new line\ncontext\n```')
+ok(
+  has(diffHtml, '<span class="tok-com">--- a/f.txt</span>')
+    && has(diffHtml, '<span class="tok-com">+++ b/f.txt</span>')
+    && has(diffHtml, '<span class="tok-kw">@@ -1,2 +1,2 @@</span>')
+    && has(diffHtml, '<span class="tok-diff-del">-old line</span>')
+    && has(diffHtml, '<span class="tok-diff-add">+new line</span>')
+    && has(diffHtml, 'context'),
+  'diff lines get tok-diff-add/tok-diff-del; headers and hunk keep com/kw'
+)
+
+// powershell 高亮：行/块注释、cmdlet、$变量
+const psHtml = render('```powershell\n# 注释\n<# 块注释 #>\nGet-ChildItem -Path $env:PATH\n```')
+ok(
+  has(psHtml, '<span class="tok-com"># 注释</span>')
+    && has(psHtml, '&lt;# 块注释 #&gt;')
+    && has(psHtml, '<span class="tok-fn">Get-ChildItem</span>')
+    && has(psHtml, '<span class="tok-prop">$env:PATH</span>'),
+  'powershell recipe highlights comments/cmdlets/vars'
+)
+
+// 双引号 here-string：闭合符是 "@（曾误写为 "@" 导致整段不命中）；SSR 会把文本引号转义为 &quot;
+const psHere = render('```powershell\n@"\nhello\n"@\n```')
+ok(has(psHere, '<span class="tok-str">@&quot;\nhello\n&quot;@</span>'), 'powershell double-quoted here-string hits tok-str')
+
+// markdown 高亮：标题/加粗/行内代码/列表符号
+const mdCodeHtml = render('```markdown\n# 标题\n**加粗** `code`\n- 列表\n```')
+ok(
+  has(mdCodeHtml, '<span class="tok-kw"># 标题</span>')
+    && has(mdCodeHtml, '<span class="tok-type">**加粗**</span>')
+    && has(mdCodeHtml, '<span class="tok-str">`code`</span>')
+    && has(mdCodeHtml, '<span class="tok-attr">'),
+  'markdown recipe highlights headings/bold/inline-code/list markers'
+)
+
+// GFM 表格被 .md-table-wrap 包裹
+const tableHtml = render('| 语义 | 值 |\n| --- | --- |\n| ts | 蓝 |')
+ok(has(tableHtml, 'md-table-wrap') && has(tableHtml, '<table>') && has(tableHtml, '<th>'), 'GFM table wrapped in .md-table-wrap')
+
 if (!process.exitCode) console.log('\n✅ MARKDOWN SMOKE PASSED')

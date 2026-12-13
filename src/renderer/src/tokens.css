@@ -319,16 +319,155 @@
   --red-soft: var(--status-failed-bg);
   --accent-dim: var(--border-strong);   /* 0.8 代遗留名，仅 tab.active 边框使用 */
 
-  /* 代码语法高亮（代码可读性配色，独立于品牌；函数色对齐 accent）*/
-  --tok-kw: #c39ef2;    /* 关键字：紫 */
-  --tok-str: #98c379;   /* 字符串/diff 新增：绿 */
-  --tok-num: #d19a66;   /* 数字与字面常量：橙 */
-  --tok-com: #6b7280;   /* 注释：灰 */
-  --tok-fn: var(--accent); /* 函数：主题青绿 */
-  --tok-type: #e5c07b;  /* 类型/类名/选择器：黄 */
-  --tok-prop: #7dcfff;  /* 属性/键/命令行开关：浅蓝 */
-  --tok-tag: #e5655c;   /* 标签/diff 删除：红 */
-  --tok-attr: #d19a66;  /* HTML 属性：橙 */
+  /* 代码语法高亮（代码可读性配色，独立于品牌；多彩升级为宝石色调，
+     与 docs/preview/chat-colorful-v1.html 的 prism 方案对齐）*/
+  --tok-kw: #c084fc;    /* 关键字：亮紫 */
+  --tok-str: #4ade80;   /* 字符串/diff 新增：翡翠绿 */
+  --tok-num: #fb923c;   /* 数字与字面常量：暖橙 */
+  --tok-com: #78849e;   /* 注释：蓝灰 */
+  --tok-fn: #38bdf8;    /* 函数：天蓝 */
+  --tok-type: #fbbf24;  /* 类型/类名/选择器：琥珀金 */
+  --tok-prop: #2dd4bf;  /* 属性/键/命令行开关：青绿 */
+  --tok-tag: #fb7185;   /* 标签/diff 删除：珊瑚红 */
+  --tok-attr: #f472b6;  /* HTML 属性：粉 */
+
+  /* ================================================================
+     聊天渲染多彩令牌家族（4 方案 × 明暗双主题）
+     - prism（棱镜语义彩绘）为默认方案，在本文件 :root / html.light 定义；
+       neon / pastel / minimal 见文件末尾 6 个覆盖块
+     - polish/chat-render.css 只引用这些令牌，自身零硬编码色值
+     - 色值基准：docs/preview/chat-colorful-v1.html 视觉原型
+     ================================================================ */
+
+  /* ---- 方案预览色板（设置页 4 张色卡，明暗共用） ---- */
+  --swatch-prism-1: #748ffc; --swatch-prism-2: #2dd4bf; --swatch-prism-3: #a78bfa; --swatch-prism-4: #fbbf24; --swatch-prism-5: #f472b6;
+  --swatch-neon-1: #00f5d4; --swatch-neon-2: #ff4fd8; --swatch-neon-3: #b388ff; --swatch-neon-4: #ffe033; --swatch-neon-5: #38d9ff;
+  --swatch-pastel-1: #cba6f7; --swatch-pastel-2: #94e2d5; --swatch-pastel-3: #f5c2e7; --swatch-pastel-4: #f9e2af; --swatch-pastel-5: #89dceb;
+  --swatch-minimal-1: #d1d5db; --swatch-minimal-2: #9ca3af; --swatch-minimal-3: #6b7280; --swatch-minimal-4: #4b5563; --swatch-minimal-5: #374151;
+
+  /* ---- CHAT PALETTE 1: PRISM 棱镜语义彩绘（Dark 默认） ---- */
+  --chat-h1-color: #93b4ff;
+  --chat-h1-gradient: linear-gradient(105deg, #93b4ff 0%, #38bdf8 48%, #2dd4bf 100%);
+  --chat-h1-rule: linear-gradient(90deg, rgba(116, 143, 252, 0.72) 0%, rgba(45, 212, 191, 0.56) 46%, rgba(167, 139, 250, 0.28) 76%, transparent 100%);
+  --chat-h1-shadow: none;
+  --chat-h2-color: #5eead4;
+  --chat-h2-bar: linear-gradient(180deg, #2dd4bf 0%, #34d399 100%);
+  --chat-h2-bar-w: 3px;
+  --chat-h3-color: #c4b5fd;
+  --chat-h3-dot: #a78bfa;
+  --chat-h4-color: #fcd34d;
+  --chat-strong-color: #fde68a;
+  --chat-em-color: #7dd3fc;
+  --chat-del-color: #fda4af;
+  --chat-del-line: rgba(251, 113, 133, 0.7);
+  --chat-link-color: #38bdf8;
+  --chat-link-underline: rgba(56, 189, 248, 0.45);
+  --chat-link-hover-bg: rgba(56, 189, 248, 0.13);
+  --chat-inline-code-fg: #f9a8d4;
+  --chat-inline-code-bg: rgba(244, 114, 182, 0.13);
+  --chat-inline-code-border: rgba(244, 114, 182, 0.3);
+  --chat-kbd-fg: #c7d2fe;
+  --chat-kbd-bg: rgba(116, 143, 252, 0.15);
+  --chat-kbd-border: rgba(116, 143, 252, 0.36);
+  --chat-quote-bar: linear-gradient(180deg, #a78bfa 0%, #38bdf8 100%);
+  --chat-quote-bg: linear-gradient(90deg, rgba(167, 139, 250, 0.11) 0%, rgba(56, 189, 248, 0.04) 100%);
+  --chat-quote-fg: #d6daea;
+  --chat-hr-bg: linear-gradient(90deg, transparent 0%, rgba(116, 143, 252, 0.62) 24%, rgba(45, 212, 191, 0.68) 50%, rgba(244, 114, 182, 0.58) 76%, transparent 100%);
+  --chat-hr-glow: none;
+  --chat-marker-1: #2dd4bf;
+  --chat-marker-2: #a78bfa;
+  --chat-marker-3: #fb923c;
+  --chat-marker-ol: #748ffc;
+  --chat-check-accent: #34d399;
+  --chat-table-border: rgba(116, 143, 252, 0.24);
+  --chat-table-cell-border: rgba(255, 255, 255, 0.065);
+  --chat-table-head-bg: linear-gradient(90deg, rgba(116, 143, 252, 0.17) 0%, rgba(45, 212, 191, 0.11) 100%);
+  --chat-table-head-fg: #bfdbfe;
+  --chat-table-zebra: rgba(116, 143, 252, 0.045);
+  --chat-table-hover: rgba(45, 212, 191, 0.09);
+  --chat-callout-note-fg: #38bdf8;
+  --chat-callout-note-bg: rgba(56, 189, 248, 0.095);
+  --chat-callout-note-border: rgba(56, 189, 248, 0.32);
+  --chat-callout-tip-fg: #34d399;
+  --chat-callout-tip-bg: rgba(52, 211, 153, 0.095);
+  --chat-callout-tip-border: rgba(52, 211, 153, 0.32);
+  --chat-callout-important-fg: #c084fc;
+  --chat-callout-important-bg: rgba(167, 139, 250, 0.11);
+  --chat-callout-important-border: rgba(167, 139, 250, 0.35);
+  --chat-callout-warning-fg: #fbbf24;
+  --chat-callout-warning-bg: rgba(245, 158, 11, 0.11);
+  --chat-callout-warning-border: rgba(245, 158, 11, 0.35);
+  --chat-callout-caution-fg: #fb7185;
+  --chat-callout-caution-bg: rgba(248, 113, 113, 0.12);
+  --chat-callout-caution-border: rgba(248, 113, 113, 0.38);
+
+  /* 代码块语言色标 + 升级高亮 */
+  --chat-code-bg: #0c0d13;
+  --chat-code-border: rgba(116, 143, 252, 0.2);
+  --chat-code-bar-bg: linear-gradient(90deg, rgba(116, 143, 252, 0.11) 0%, rgba(45, 212, 191, 0.04) 65%, transparent 100%);
+  --code-tone-ts: #60a5fa;
+  --code-tone-js: #fbbf24;
+  --code-tone-py: #34d399;
+  --code-tone-rust: #fb923c;
+  --code-tone-go: #22d3ee;
+  --code-tone-shell: #a3e635;
+  --code-tone-web: #f472b6;
+  --code-tone-data: #2dd4bf;
+  --code-tone-sql: #a78bfa;
+  --code-tone-diff: #38bdf8;
+  --code-tone-plain: #94a3b8;
+  --tok-diff-add-bg: rgba(52, 211, 153, 0.14);
+  --tok-diff-add-fg: #6ee7b7;
+  --tok-diff-del-bg: rgba(248, 113, 113, 0.15);
+  --tok-diff-del-fg: #fda4af;
+
+  /* 聊天容器 / 用户气泡 / 工作过程 / 协作卡 / 流式动效 */
+  --chat-user-bg: linear-gradient(135deg, rgba(116, 143, 252, 0.17) 0%, rgba(167, 139, 250, 0.11) 100%);
+  --chat-user-border: rgba(129, 152, 255, 0.34);
+  --chat-user-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 4px 16px rgba(99, 102, 241, 0.12);
+  --chat-turn-badge-bg: rgba(116, 143, 252, 0.14);
+  --chat-turn-badge-fg: #a5b4fc;
+  --chat-turn-badge-border: rgba(116, 143, 252, 0.28);
+  --chat-turn-done-fg: #6ee7b7;
+  --chat-turn-rule: linear-gradient(90deg, rgba(116, 143, 252, 0.28) 0%, rgba(45, 212, 191, 0.14) 50%, transparent 100%);
+  --chat-turn-divider: linear-gradient(90deg, rgba(116, 143, 252, 0.2) 0%, rgba(45, 212, 191, 0.16) 50%, transparent 100%);
+  --chat-tool-read-fg: #7dd3fc;
+  --chat-tool-read-bg: rgba(56, 189, 248, 0.13);
+  --chat-tool-edit-fg: #6ee7b7;
+  --chat-tool-edit-bg: rgba(52, 211, 153, 0.13);
+  --chat-tool-cmd-fg: #fcd34d;
+  --chat-tool-cmd-bg: rgba(245, 158, 11, 0.14);
+  --chat-tool-other-fg: #c4b5fd;
+  --chat-tool-other-bg: rgba(167, 139, 250, 0.14);
+  --chat-tool-time-fg: #5eead4;
+  --chat-tool-time-bg: rgba(45, 212, 191, 0.1);
+  --chat-worklog-rail: linear-gradient(180deg, rgba(56, 189, 248, 0.55) 0%, rgba(167, 139, 250, 0.48) 55%, rgba(45, 212, 191, 0.38) 100%);
+  --chat-sys-fg: #fcd34d;
+  --chat-sys-bg: rgba(245, 158, 11, 0.09);
+  --chat-sys-border: rgba(245, 158, 11, 0.24);
+  --chat-proto-bar-w: 3px;
+  --chat-proto-delegate-accent: #748ffc;
+  --chat-proto-delegate-bg: linear-gradient(90deg, rgba(116, 143, 252, 0.11) 0%, rgba(116, 143, 252, 0.03) 100%);
+  --chat-proto-followup-accent: #a78bfa;
+  --chat-proto-followup-bg: linear-gradient(90deg, rgba(167, 139, 250, 0.12) 0%, rgba(167, 139, 250, 0.03) 100%);
+  --chat-proto-consult-accent: #38bdf8;
+  --chat-proto-consult-bg: linear-gradient(90deg, rgba(56, 189, 248, 0.11) 0%, rgba(56, 189, 248, 0.03) 100%);
+  --chat-proto-investigate-accent: #f59e0b;
+  --chat-proto-investigate-bg: linear-gradient(90deg, rgba(245, 158, 11, 0.11) 0%, rgba(245, 158, 11, 0.03) 100%);
+  --chat-proto-council-accent: #2dd4bf;
+  --chat-proto-council-bg: linear-gradient(90deg, rgba(45, 212, 191, 0.11) 0%, rgba(116, 143, 252, 0.06) 100%);
+  --chat-proto-continue-accent: #c084fc;
+  --chat-proto-continue-bg: linear-gradient(90deg, rgba(192, 132, 252, 0.13) 0%, rgba(244, 114, 182, 0.04) 100%);
+  --chat-dot-1: #748ffc;
+  --chat-dot-2: #2dd4bf;
+  --chat-dot-3: #f472b6;
+  --chat-caret: #2dd4bf;
+  --chat-caret-glow: 0 0 8px rgba(45, 212, 191, 0.65);
+  --chat-usage-bg: rgba(116, 143, 252, 0.09);
+  --chat-usage-border: rgba(116, 143, 252, 0.24);
+  --chat-usage-fg: #a5b4fc;
+  --chat-minimap-active: linear-gradient(90deg, #748ffc, #2dd4bf);
+  --chat-minimap-glow: 0 0 8px rgba(45, 212, 191, 0.55);
 }
 
 /* ---- 浅色模式（Luminous Mist Porcelain 晨光釉瓷）---- */
@@ -479,16 +618,575 @@ html.light {
 
   --teal-line: color-mix(in srgb, var(--accent) 34%, transparent);
 
-  /* 代码语法高亮（浅色）*/
+  /* 代码语法高亮（浅色 prism 宝石调校版）*/
   --tok-kw: #7c3aed;
   --tok-str: #15803d;
-  --tok-num: #b45309;
+  --tok-num: #c2410c;
   --tok-com: #7d8594;
-  --tok-fn: var(--accent);
-  --tok-type: #9a6700;
-  --tok-prop: #0369a1;
+  --tok-fn: #0284c7;
+  --tok-type: #a16207;
+  --tok-prop: #0f766e;
   --tok-tag: #dc2626;
-  --tok-attr: #9a3412;
+  --tok-attr: #be185d;
+
+  /* ================================================================
+     CHAT PALETTE 1: PRISM 棱镜语义彩绘（Light 默认 · 独立浅色调校）
+     ================================================================ */
+  --chat-h1-color: #3730a3;
+  --chat-h1-gradient: linear-gradient(105deg, #4338ca 0%, #0284c7 52%, #0d9488 100%);
+  --chat-h1-rule: linear-gradient(90deg, rgba(67, 56, 202, 0.55) 0%, rgba(13, 148, 136, 0.45) 50%, transparent 100%);
+  --chat-h1-shadow: none;
+  --chat-h2-color: #0f766e;
+  --chat-h2-bar: linear-gradient(180deg, #0d9488 0%, #16a34a 100%);
+  --chat-h2-bar-w: 3px;
+  --chat-h3-color: #6d28d9;
+  --chat-h3-dot: #7c3aed;
+  --chat-h4-color: #b45309;
+  --chat-strong-color: #9a3412;
+  --chat-em-color: #0369a1;
+  --chat-del-color: #be123c;
+  --chat-del-line: rgba(225, 29, 72, 0.55);
+  --chat-link-color: #0284c7;
+  --chat-link-underline: rgba(2, 132, 199, 0.4);
+  --chat-link-hover-bg: rgba(2, 132, 199, 0.09);
+  --chat-inline-code-fg: #be185d;
+  --chat-inline-code-bg: rgba(219, 39, 119, 0.085);
+  --chat-inline-code-border: rgba(219, 39, 119, 0.24);
+  --chat-kbd-fg: #3730a3;
+  --chat-kbd-bg: rgba(79, 70, 229, 0.09);
+  --chat-kbd-border: rgba(79, 70, 229, 0.26);
+  --chat-quote-bar: linear-gradient(180deg, #7c3aed 0%, #0284c7 100%);
+  --chat-quote-bg: linear-gradient(90deg, rgba(124, 58, 237, 0.075) 0%, rgba(2, 132, 199, 0.03) 100%);
+  --chat-quote-fg: #3f3f4e;
+  --chat-hr-bg: linear-gradient(90deg, transparent 0%, rgba(76, 98, 232, 0.45) 25%, rgba(13, 148, 136, 0.5) 50%, rgba(219, 39, 119, 0.42) 75%, transparent 100%);
+  --chat-hr-glow: none;
+  --chat-marker-1: #0d9488;
+  --chat-marker-2: #7c3aed;
+  --chat-marker-3: #d97706;
+  --chat-marker-ol: #4c62e8;
+  --chat-check-accent: #15803d;
+  --chat-table-border: rgba(76, 98, 232, 0.2);
+  --chat-table-cell-border: rgba(22, 22, 26, 0.07);
+  --chat-table-head-bg: linear-gradient(90deg, rgba(76, 98, 232, 0.11) 0%, rgba(13, 148, 136, 0.08) 100%);
+  --chat-table-head-fg: #312e81;
+  --chat-table-zebra: rgba(76, 98, 232, 0.03);
+  --chat-table-hover: rgba(13, 148, 136, 0.07);
+  --chat-callout-note-fg: #0369a1;
+  --chat-callout-note-bg: rgba(2, 132, 199, 0.075);
+  --chat-callout-note-border: rgba(2, 132, 199, 0.28);
+  --chat-callout-tip-fg: #15803d;
+  --chat-callout-tip-bg: rgba(21, 128, 61, 0.075);
+  --chat-callout-tip-border: rgba(21, 128, 61, 0.28);
+  --chat-callout-important-fg: #6d28d9;
+  --chat-callout-important-bg: rgba(124, 58, 237, 0.08);
+  --chat-callout-important-border: rgba(124, 58, 237, 0.3);
+  --chat-callout-warning-fg: #b45309;
+  --chat-callout-warning-bg: rgba(217, 119, 6, 0.085);
+  --chat-callout-warning-border: rgba(217, 119, 6, 0.3);
+  --chat-callout-caution-fg: #be123c;
+  --chat-callout-caution-bg: rgba(225, 29, 72, 0.08);
+  --chat-callout-caution-border: rgba(225, 29, 72, 0.3);
+
+  /* 代码块语言色标 + 高亮（浅色） */
+  --chat-code-bg: #f6f6f2;
+  --chat-code-border: rgba(76, 98, 232, 0.18);
+  --chat-code-bar-bg: linear-gradient(90deg, rgba(76, 98, 232, 0.08) 0%, rgba(13, 148, 136, 0.04) 65%, transparent 100%);
+  --code-tone-ts: #2563eb;
+  --code-tone-js: #b45309;
+  --code-tone-py: #15803d;
+  --code-tone-rust: #c2410c;
+  --code-tone-go: #0891b2;
+  --code-tone-shell: #4d7c0f;
+  --code-tone-web: #be185d;
+  --code-tone-data: #0f766e;
+  --code-tone-sql: #6d28d9;
+  --code-tone-diff: #0284c7;
+  --code-tone-plain: #64748b;
+  --tok-diff-add-bg: rgba(21, 128, 61, 0.11);
+  --tok-diff-add-fg: #166534;
+  --tok-diff-del-bg: rgba(220, 38, 38, 0.11);
+  --tok-diff-del-fg: #b91c1c;
+
+  /* 聊天容器 / 用户气泡 / 工作过程 / 协作卡 / 流式动效（浅色） */
+  --chat-user-bg: linear-gradient(135deg, rgba(76, 98, 232, 0.1) 0%, rgba(124, 58, 237, 0.07) 100%);
+  --chat-user-border: rgba(76, 98, 232, 0.25);
+  --chat-user-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 2px 10px rgba(76, 98, 232, 0.07);
+  --chat-turn-badge-bg: rgba(76, 98, 232, 0.1);
+  --chat-turn-badge-fg: #3b4cd6;
+  --chat-turn-badge-border: rgba(76, 98, 232, 0.22);
+  --chat-turn-done-fg: #15803d;
+  --chat-turn-rule: linear-gradient(90deg, rgba(76, 98, 232, 0.22) 0%, rgba(13, 148, 136, 0.12) 55%, transparent 100%);
+  --chat-turn-divider: linear-gradient(90deg, rgba(76, 98, 232, 0.22) 0%, rgba(13, 148, 136, 0.16) 50%, transparent 100%);
+  --chat-tool-read-fg: #0369a1;
+  --chat-tool-read-bg: rgba(2, 132, 199, 0.1);
+  --chat-tool-edit-fg: #15803d;
+  --chat-tool-edit-bg: rgba(21, 128, 61, 0.1);
+  --chat-tool-cmd-fg: #b45309;
+  --chat-tool-cmd-bg: rgba(217, 119, 6, 0.11);
+  --chat-tool-other-fg: #6d28d9;
+  --chat-tool-other-bg: rgba(124, 58, 237, 0.1);
+  --chat-tool-time-fg: #0f766e;
+  --chat-tool-time-bg: rgba(13, 148, 136, 0.09);
+  --chat-worklog-rail: linear-gradient(180deg, rgba(2, 132, 199, 0.45) 0%, rgba(124, 58, 237, 0.4) 55%, rgba(13, 148, 136, 0.35) 100%);
+  --chat-sys-fg: #92400e;
+  --chat-sys-bg: rgba(217, 119, 6, 0.08);
+  --chat-sys-border: rgba(217, 119, 6, 0.24);
+  --chat-proto-bar-w: 3px;
+  --chat-proto-delegate-accent: #4c62e8;
+  --chat-proto-delegate-bg: linear-gradient(90deg, rgba(76, 98, 232, 0.075) 0%, rgba(76, 98, 232, 0.02) 100%);
+  --chat-proto-followup-accent: #7c3aed;
+  --chat-proto-followup-bg: linear-gradient(90deg, rgba(124, 58, 237, 0.08) 0%, rgba(124, 58, 237, 0.02) 100%);
+  --chat-proto-consult-accent: #0284c7;
+  --chat-proto-consult-bg: linear-gradient(90deg, rgba(2, 132, 199, 0.075) 0%, rgba(2, 132, 199, 0.02) 100%);
+  --chat-proto-investigate-accent: #d97706;
+  --chat-proto-investigate-bg: linear-gradient(90deg, rgba(217, 119, 6, 0.08) 0%, rgba(217, 119, 6, 0.02) 100%);
+  --chat-proto-council-accent: #0d9488;
+  --chat-proto-council-bg: linear-gradient(90deg, rgba(13, 148, 136, 0.08) 0%, rgba(76, 98, 232, 0.04) 100%);
+  --chat-proto-continue-accent: #9333ea;
+  --chat-proto-continue-bg: linear-gradient(90deg, rgba(147, 51, 234, 0.085) 0%, rgba(219, 39, 119, 0.025) 100%);
+  --chat-dot-1: #4c62e8;
+  --chat-dot-2: #0d9488;
+  --chat-dot-3: #db2777;
+  --chat-caret: #0d9488;
+  --chat-caret-glow: none;
+  --chat-usage-bg: rgba(76, 98, 232, 0.075);
+  --chat-usage-border: rgba(76, 98, 232, 0.2);
+  --chat-usage-fg: #3b4cd6;
+  --chat-minimap-active: linear-gradient(90deg, #4c62e8, #0d9488);
+  --chat-minimap-glow: none;
+}
+
+/* ================================================================
+   CHAT PALETTE 覆盖块（4 方案 × 明暗 = 6 块；prism 已在上方两块内定义）
+   级联说明：html.light[data-chat-palette=X] (0,2,1) > :root[data-chat-palette=X]
+   (0,2,0) > html.light (0,1,1) > :root (0,1,0)。因此浅色变体块必须完整
+   重声明暗色变体块声明过的全部令牌，否则暗色值会穿透到浅色模式。
+   ================================================================ */
+
+/* ---- CHAT PALETTE 2: NEON 赛博霓虹高饱和（Dark） ---- */
+:root[data-chat-palette='neon'] {
+  --chat-h1-color: #00f5d4;
+  --chat-h1-gradient: linear-gradient(95deg, #00f5d4 0%, #38d9ff 42%, #ff4fd8 100%);
+  --chat-h1-rule: linear-gradient(90deg, #00f5d4 0%, #b388ff 50%, #ff4fd8 85%, transparent 100%);
+  --chat-h1-shadow: 0 0 18px rgba(0, 245, 212, 0.25);
+  --chat-h2-color: #00f5d4;
+  --chat-h2-bar: linear-gradient(180deg, #00f5d4 0%, #38d9ff 100%);
+  --chat-h3-color: #ff6be6;
+  --chat-h3-dot: #ff4fd8;
+  --chat-h4-color: #ffe033;
+  --chat-strong-color: #ffe033;
+  --chat-em-color: #38d9ff;
+  --chat-del-color: #ff6b8b;
+  --chat-del-line: rgba(255, 79, 139, 0.85);
+  --chat-link-color: #00f5d4;
+  --chat-link-underline: rgba(0, 245, 212, 0.6);
+  --chat-link-hover-bg: rgba(0, 245, 212, 0.16);
+  --chat-inline-code-fg: #ff6be6;
+  --chat-inline-code-bg: rgba(255, 79, 216, 0.16);
+  --chat-inline-code-border: rgba(255, 79, 216, 0.45);
+  --chat-kbd-fg: #38d9ff;
+  --chat-kbd-bg: rgba(56, 217, 255, 0.16);
+  --chat-kbd-border: rgba(56, 217, 255, 0.45);
+  --chat-quote-bar: linear-gradient(180deg, #ff4fd8 0%, #00f5d4 100%);
+  --chat-quote-bg: linear-gradient(90deg, rgba(255, 79, 216, 0.14) 0%, rgba(0, 245, 212, 0.06) 100%);
+  --chat-quote-fg: #edf2ff;
+  --chat-hr-bg: linear-gradient(90deg, transparent 0%, #00f5d4 20%, #b388ff 50%, #ff4fd8 80%, transparent 100%);
+  --chat-hr-glow: 0 0 10px rgba(0, 245, 212, 0.45);
+  --chat-marker-1: #00f5d4;
+  --chat-marker-2: #ff4fd8;
+  --chat-marker-3: #ffe033;
+  --chat-marker-ol: #38d9ff;
+  --chat-check-accent: #a3ff12;
+  --chat-table-border: rgba(0, 245, 212, 0.34);
+  --chat-table-head-bg: linear-gradient(90deg, rgba(179, 136, 255, 0.24) 0%, rgba(0, 245, 212, 0.18) 100%);
+  --chat-table-head-fg: #a7f3ff;
+  --chat-table-zebra: rgba(179, 136, 255, 0.06);
+  --chat-table-hover: rgba(0, 245, 212, 0.13);
+  --chat-callout-note-fg: #38d9ff; --chat-callout-note-bg: rgba(56, 217, 255, 0.13); --chat-callout-note-border: rgba(56, 217, 255, 0.45);
+  --chat-callout-tip-fg: #a3ff12; --chat-callout-tip-bg: rgba(163, 255, 18, 0.1); --chat-callout-tip-border: rgba(163, 255, 18, 0.4);
+  --chat-callout-important-fg: #ff6be6; --chat-callout-important-bg: rgba(255, 79, 216, 0.13); --chat-callout-important-border: rgba(255, 79, 216, 0.45);
+  --chat-callout-warning-fg: #ffe033; --chat-callout-warning-bg: rgba(255, 224, 51, 0.12); --chat-callout-warning-border: rgba(255, 224, 51, 0.44);
+  --chat-callout-caution-fg: #ff4d6d; --chat-callout-caution-bg: rgba(255, 77, 109, 0.14); --chat-callout-caution-border: rgba(255, 77, 109, 0.48);
+  --chat-code-bg: #080810;
+  --chat-code-border: rgba(179, 136, 255, 0.34);
+  --chat-code-bar-bg: linear-gradient(90deg, rgba(179, 136, 255, 0.18) 0%, rgba(0, 245, 212, 0.09) 65%, transparent 100%);
+  --tok-kw: #ff5ce1; --tok-str: #5efca1; --tok-num: #ffe033; --tok-com: #7c89b0; --tok-fn: #38d9ff; --tok-type: #ff9f43; --tok-prop: #00f5d4; --tok-tag: #ff4d6d; --tok-attr: #c084fc;
+  --chat-user-bg: linear-gradient(135deg, rgba(179, 136, 255, 0.22) 0%, rgba(0, 245, 212, 0.14) 100%);
+  --chat-user-border: rgba(0, 245, 212, 0.45);
+  --chat-user-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 0 20px rgba(0, 245, 212, 0.14);
+  --chat-turn-badge-bg: rgba(0, 245, 212, 0.16);
+  --chat-turn-badge-fg: #00f5d4;
+  --chat-turn-badge-border: rgba(0, 245, 212, 0.42);
+  --chat-turn-done-fg: #a3ff12;
+  --chat-turn-rule: linear-gradient(90deg, rgba(0, 245, 212, 0.42) 0%, rgba(255, 79, 216, 0.25) 55%, transparent 100%);
+  --chat-worklog-rail: linear-gradient(180deg, #00f5d4 0%, #b388ff 50%, #ff4fd8 100%);
+  --chat-dot-1: #00f5d4; --chat-dot-2: #ff4fd8; --chat-dot-3: #ffe033;
+  --chat-caret: #ff4fd8;
+  --chat-caret-glow: 0 0 12px rgba(255, 79, 216, 0.85);
+  --chat-usage-bg: rgba(0, 245, 212, 0.11);
+  --chat-usage-border: rgba(0, 245, 212, 0.34);
+  --chat-usage-fg: #5efce8;
+  --chat-minimap-active: linear-gradient(90deg, #00f5d4, #ff4fd8);
+  --chat-minimap-glow: 0 0 10px rgba(255, 79, 216, 0.75);
+}
+
+/* ---- CHAT PALETTE 2: NEON（Light · 独立浅色调校，避免暗色荧光穿透） ---- */
+html.light[data-chat-palette='neon'] {
+  --chat-h1-color: #008b74;
+  --chat-h1-gradient: linear-gradient(95deg, #008b74 0%, #2563eb 45%, #db2777 100%);
+  --chat-h1-rule: linear-gradient(90deg, #00a896 0%, #7c3aed 50%, #db2777 85%, transparent 100%);
+  --chat-h1-shadow: none;
+  --chat-h2-color: #008b74;
+  --chat-h2-bar: linear-gradient(180deg, #00a896 0%, #0284c7 100%);
+  --chat-h2-bar-w: 3px;
+  --chat-h3-color: #db2777;
+  --chat-h3-dot: #db2777;
+  --chat-h4-color: #ea580c;
+  --chat-strong-color: #c2410c;
+  --chat-em-color: #2563eb;
+  --chat-del-color: #be123c;
+  --chat-del-line: rgba(225, 29, 72, 0.55);
+  --chat-link-color: #0f766e;
+  --chat-link-underline: rgba(13, 148, 136, 0.5);
+  --chat-link-hover-bg: rgba(13, 148, 136, 0.1);
+  --chat-inline-code-fg: #db2777;
+  --chat-inline-code-bg: rgba(219, 39, 119, 0.11);
+  --chat-inline-code-border: rgba(219, 39, 119, 0.34);
+  --chat-kbd-fg: #0369a1;
+  --chat-kbd-bg: rgba(2, 132, 199, 0.12);
+  --chat-kbd-border: rgba(2, 132, 199, 0.36);
+  --chat-quote-bar: linear-gradient(180deg, #db2777 0%, #00a896 100%);
+  --chat-quote-bg: linear-gradient(90deg, rgba(219, 39, 119, 0.09) 0%, rgba(0, 168, 150, 0.05) 100%);
+  --chat-quote-fg: #3f3f4e;
+  --chat-hr-bg: linear-gradient(90deg, transparent 0%, #00a896 20%, #7c3aed 50%, #db2777 80%, transparent 100%);
+  --chat-hr-glow: none;
+  --chat-marker-1: #0d9488;
+  --chat-marker-2: #db2777;
+  --chat-marker-3: #ea580c;
+  --chat-marker-ol: #2563eb;
+  --chat-check-accent: #4d7c0f;
+  --chat-table-border: rgba(0, 168, 150, 0.35);
+  --chat-table-cell-border: rgba(22, 22, 26, 0.07);
+  --chat-table-head-bg: linear-gradient(90deg, rgba(124, 58, 237, 0.14) 0%, rgba(0, 168, 150, 0.12) 100%);
+  --chat-table-head-fg: #0f766e;
+  --chat-table-zebra: rgba(124, 58, 237, 0.045);
+  --chat-table-hover: rgba(0, 168, 150, 0.09);
+  --chat-callout-note-fg: #0369a1; --chat-callout-note-bg: rgba(2, 132, 199, 0.1); --chat-callout-note-border: rgba(2, 132, 199, 0.35);
+  --chat-callout-tip-fg: #4d7c0f; --chat-callout-tip-bg: rgba(77, 124, 15, 0.1); --chat-callout-tip-border: rgba(77, 124, 15, 0.34);
+  --chat-callout-important-fg: #be185d; --chat-callout-important-bg: rgba(219, 39, 119, 0.09); --chat-callout-important-border: rgba(219, 39, 119, 0.34);
+  --chat-callout-warning-fg: #b45309; --chat-callout-warning-bg: rgba(217, 119, 6, 0.1); --chat-callout-warning-border: rgba(217, 119, 6, 0.32);
+  --chat-callout-caution-fg: #be123c; --chat-callout-caution-bg: rgba(225, 29, 72, 0.09); --chat-callout-caution-border: rgba(225, 29, 72, 0.36);
+  --chat-code-bg: #f4f4ef;
+  --chat-code-border: rgba(124, 58, 237, 0.28);
+  --chat-code-bar-bg: linear-gradient(90deg, rgba(124, 58, 237, 0.12) 0%, rgba(0, 168, 150, 0.06) 65%, transparent 100%);
+  --tok-kw: #a21caf; --tok-str: #15803d; --tok-num: #c2410c; --tok-com: #7d8594; --tok-fn: #0284c7; --tok-type: #a16207; --tok-prop: #0f766e; --tok-tag: #dc2626; --tok-attr: #be185d;
+  --chat-user-bg: linear-gradient(135deg, rgba(124, 58, 237, 0.13) 0%, rgba(0, 168, 150, 0.1) 100%);
+  --chat-user-border: rgba(0, 168, 150, 0.36);
+  --chat-user-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8), 0 2px 10px rgba(0, 168, 150, 0.1);
+  --chat-turn-badge-bg: rgba(0, 168, 150, 0.12);
+  --chat-turn-badge-fg: #0f766e;
+  --chat-turn-badge-border: rgba(0, 168, 150, 0.32);
+  --chat-turn-done-fg: #4d7c0f;
+  --chat-turn-rule: linear-gradient(90deg, rgba(0, 168, 150, 0.35) 0%, rgba(219, 39, 119, 0.2) 55%, transparent 100%);
+  --chat-worklog-rail: linear-gradient(180deg, rgba(0, 168, 150, 0.5) 0%, rgba(124, 58, 237, 0.45) 55%, rgba(219, 39, 119, 0.4) 100%);
+  --chat-dot-1: #00a896; --chat-dot-2: #db2777; --chat-dot-3: #ea580c;
+  --chat-caret: #db2777;
+  --chat-caret-glow: none;
+  --chat-usage-bg: rgba(0, 168, 150, 0.08);
+  --chat-usage-border: rgba(0, 168, 150, 0.28);
+  --chat-usage-fg: #0f766e;
+  --chat-minimap-active: linear-gradient(90deg, #00a896, #db2777);
+  --chat-minimap-glow: none;
+}
+
+/* ---- CHAT PALETTE 3: PASTEL 柔彩粉笔 · Catppuccin Mocha（Dark） ---- */
+:root[data-chat-palette='pastel'] {
+  --chat-h1-color: #cba6f7;
+  --chat-h1-gradient: linear-gradient(105deg, #cba6f7 0%, #f5c2e7 52%, #89dceb 100%);
+  --chat-h1-rule: linear-gradient(90deg, rgba(203, 166, 247, 0.55) 0%, rgba(245, 194, 231, 0.45) 50%, transparent 100%);
+  --chat-h1-shadow: none;
+  --chat-h2-color: #94e2d5;
+  --chat-h2-bar: linear-gradient(180deg, #94e2d5 0%, #a6e3a1 100%);
+  --chat-h3-color: #f5c2e7;
+  --chat-h3-dot: #f5c2e7;
+  --chat-h4-color: #fab387;
+  --chat-strong-color: #f9e2af;
+  --chat-em-color: #89dceb;
+  --chat-del-color: #f2cdcd;
+  --chat-del-line: rgba(243, 139, 168, 0.65);
+  --chat-link-color: #89b4fa;
+  --chat-link-underline: rgba(137, 180, 250, 0.45);
+  --chat-link-hover-bg: rgba(137, 180, 250, 0.13);
+  --chat-inline-code-fg: #fab387;
+  --chat-inline-code-bg: rgba(250, 179, 135, 0.13);
+  --chat-inline-code-border: rgba(250, 179, 135, 0.28);
+  --chat-kbd-fg: #cba6f7;
+  --chat-kbd-bg: rgba(203, 166, 247, 0.14);
+  --chat-kbd-border: rgba(203, 166, 247, 0.3);
+  --chat-quote-bar: linear-gradient(180deg, #f5c2e7 0%, #cba6f7 100%);
+  --chat-quote-bg: rgba(203, 166, 247, 0.085);
+  --chat-quote-fg: #cdd6f4;
+  --chat-hr-bg: linear-gradient(90deg, transparent 0%, rgba(245, 194, 231, 0.5) 25%, rgba(148, 226, 213, 0.5) 55%, rgba(249, 226, 175, 0.45) 80%, transparent 100%);
+  --chat-hr-glow: none;
+  --chat-marker-1: #94e2d5;
+  --chat-marker-2: #f5c2e7;
+  --chat-marker-3: #f9e2af;
+  --chat-marker-ol: #b4befe;
+  --chat-check-accent: #a6e3a1;
+  --chat-table-border: rgba(180, 190, 254, 0.22);
+  --chat-table-head-bg: linear-gradient(90deg, rgba(203, 166, 247, 0.14) 0%, rgba(148, 226, 213, 0.1) 100%);
+  --chat-table-head-fg: #f5c2e7;
+  --chat-table-zebra: rgba(203, 166, 247, 0.04);
+  --chat-table-hover: rgba(148, 226, 213, 0.08);
+  --chat-callout-note-fg: #89dceb; --chat-callout-note-bg: rgba(137, 220, 235, 0.09); --chat-callout-note-border: rgba(137, 220, 235, 0.28);
+  --chat-callout-tip-fg: #a6e3a1; --chat-callout-tip-bg: rgba(166, 227, 161, 0.09); --chat-callout-tip-border: rgba(166, 227, 161, 0.28);
+  --chat-callout-important-fg: #cba6f7; --chat-callout-important-bg: rgba(203, 166, 247, 0.1); --chat-callout-important-border: rgba(203, 166, 247, 0.3);
+  --chat-callout-warning-fg: #f9e2af; --chat-callout-warning-bg: rgba(249, 226, 175, 0.09); --chat-callout-warning-border: rgba(249, 226, 175, 0.3);
+  --chat-callout-caution-fg: #f38ba8; --chat-callout-caution-bg: rgba(243, 139, 168, 0.1); --chat-callout-caution-border: rgba(243, 139, 168, 0.32);
+  --chat-code-bg: #101018;
+  --chat-code-border: rgba(203, 166, 247, 0.2);
+  --chat-code-bar-bg: linear-gradient(90deg, rgba(203, 166, 247, 0.11) 0%, rgba(245, 194, 231, 0.05) 65%, transparent 100%);
+  --tok-kw: #cba6f7; --tok-str: #a6e3a1; --tok-num: #fab387; --tok-com: #7f849c; --tok-fn: #89b4fa; --tok-type: #f9e2af; --tok-prop: #94e2d5; --tok-tag: #f38ba8; --tok-attr: #f5c2e7;
+  --chat-user-bg: linear-gradient(135deg, rgba(203, 166, 247, 0.14) 0%, rgba(245, 194, 231, 0.1) 100%);
+  --chat-user-border: rgba(203, 166, 247, 0.3);
+  --chat-user-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --chat-turn-badge-bg: rgba(203, 166, 247, 0.14);
+  --chat-turn-badge-fg: #cba6f7;
+  --chat-turn-badge-border: rgba(203, 166, 247, 0.26);
+  --chat-turn-done-fg: #a6e3a1;
+  --chat-turn-rule: linear-gradient(90deg, rgba(245, 194, 231, 0.26) 0%, rgba(148, 226, 213, 0.14) 55%, transparent 100%);
+  --chat-worklog-rail: linear-gradient(180deg, rgba(137, 220, 235, 0.5) 0%, rgba(245, 194, 231, 0.45) 55%, rgba(166, 227, 161, 0.4) 100%);
+  --chat-dot-1: #cba6f7; --chat-dot-2: #94e2d5; --chat-dot-3: #f5c2e7;
+  --chat-caret: #f5c2e7;
+  --chat-caret-glow: none;
+  --chat-usage-bg: rgba(203, 166, 247, 0.09);
+  --chat-usage-border: rgba(203, 166, 247, 0.22);
+  --chat-usage-fg: #b4befe;
+  --chat-minimap-active: linear-gradient(90deg, #cba6f7, #94e2d5);
+  --chat-minimap-glow: none;
+}
+
+/* ---- CHAT PALETTE 3: PASTEL · Catppuccin Latte（Light · 独立浅色调校） ---- */
+html.light[data-chat-palette='pastel'] {
+  --chat-h1-color: #8839ef;
+  --chat-h1-gradient: linear-gradient(105deg, #8839ef 0%, #ea76cb 52%, #04a5e5 100%);
+  --chat-h1-rule: linear-gradient(90deg, rgba(136, 57, 239, 0.45) 0%, rgba(234, 118, 203, 0.45) 55%, transparent 100%);
+  --chat-h1-shadow: none;
+  --chat-h2-color: #179299;
+  --chat-h2-bar: linear-gradient(180deg, #179299 0%, #40a02b 100%);
+  --chat-h2-bar-w: 3px;
+  --chat-h3-color: #d20f92;
+  --chat-h3-dot: #ea76cb;
+  --chat-h4-color: #df8e1d;
+  --chat-strong-color: #fe640b;
+  --chat-em-color: #04a5e5;
+  --chat-del-color: #d20f39;
+  --chat-del-line: rgba(230, 69, 83, 0.6);
+  --chat-link-color: #1e66f5;
+  --chat-link-underline: rgba(30, 102, 245, 0.4);
+  --chat-link-hover-bg: rgba(30, 102, 245, 0.09);
+  --chat-inline-code-fg: #d95d16;
+  --chat-inline-code-bg: rgba(254, 100, 11, 0.09);
+  --chat-inline-code-border: rgba(254, 100, 11, 0.24);
+  --chat-kbd-fg: #8839ef;
+  --chat-kbd-bg: rgba(136, 57, 239, 0.09);
+  --chat-kbd-border: rgba(136, 57, 239, 0.26);
+  --chat-quote-bar: linear-gradient(180deg, #ea76cb 0%, #8839ef 100%);
+  --chat-quote-bg: rgba(136, 57, 239, 0.065);
+  --chat-quote-fg: #4c4f69;
+  --chat-hr-bg: linear-gradient(90deg, transparent 0%, rgba(234, 118, 203, 0.55) 25%, rgba(23, 146, 153, 0.5) 55%, rgba(223, 142, 29, 0.45) 80%, transparent 100%);
+  --chat-hr-glow: none;
+  --chat-marker-1: #179299;
+  --chat-marker-2: #ea76cb;
+  --chat-marker-3: #df8e1d;
+  --chat-marker-ol: #7287fd;
+  --chat-check-accent: #40a02b;
+  --chat-table-border: rgba(114, 135, 253, 0.3);
+  --chat-table-cell-border: rgba(22, 22, 26, 0.07);
+  --chat-table-head-bg: linear-gradient(90deg, rgba(136, 57, 239, 0.1) 0%, rgba(23, 146, 153, 0.08) 100%);
+  --chat-table-head-fg: #8839ef;
+  --chat-table-zebra: rgba(136, 57, 239, 0.035);
+  --chat-table-hover: rgba(23, 146, 153, 0.08);
+  --chat-callout-note-fg: #0369a1; --chat-callout-note-bg: rgba(4, 165, 229, 0.1); --chat-callout-note-border: rgba(4, 165, 229, 0.35);
+  --chat-callout-tip-fg: #15803d; --chat-callout-tip-bg: rgba(64, 160, 43, 0.1); --chat-callout-tip-border: rgba(64, 160, 43, 0.35);
+  --chat-callout-important-fg: #8839ef; --chat-callout-important-bg: rgba(136, 57, 239, 0.09); --chat-callout-important-border: rgba(136, 57, 239, 0.32);
+  --chat-callout-warning-fg: #b45309; --chat-callout-warning-bg: rgba(223, 142, 29, 0.11); --chat-callout-warning-border: rgba(223, 142, 29, 0.36);
+  --chat-callout-caution-fg: #d20f39; --chat-callout-caution-bg: rgba(210, 15, 57, 0.09); --chat-callout-caution-border: rgba(210, 15, 57, 0.32);
+  --chat-code-bg: #f5f4f8;
+  --chat-code-border: rgba(136, 57, 239, 0.22);
+  --chat-code-bar-bg: linear-gradient(90deg, rgba(136, 57, 239, 0.1) 0%, rgba(234, 118, 203, 0.06) 65%, transparent 100%);
+  --tok-kw: #8839ef; --tok-str: #15803d; --tok-num: #c2410c; --tok-com: #7c7f93; --tok-fn: #1e66f5; --tok-type: #a16207; --tok-prop: #0f766e; --tok-tag: #d20f39; --tok-attr: #be185d;
+  --chat-user-bg: linear-gradient(135deg, rgba(136, 57, 239, 0.09) 0%, rgba(234, 118, 203, 0.09) 100%);
+  --chat-user-border: rgba(136, 57, 239, 0.24);
+  --chat-user-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8);
+  --chat-turn-badge-bg: rgba(136, 57, 239, 0.1);
+  --chat-turn-badge-fg: #8839ef;
+  --chat-turn-badge-border: rgba(136, 57, 239, 0.26);
+  --chat-turn-done-fg: #15803d;
+  --chat-turn-rule: linear-gradient(90deg, rgba(234, 118, 203, 0.35) 0%, rgba(23, 146, 153, 0.18) 55%, transparent 100%);
+  --chat-worklog-rail: linear-gradient(180deg, rgba(4, 165, 229, 0.45) 0%, rgba(234, 118, 203, 0.4) 55%, rgba(64, 160, 43, 0.35) 100%);
+  --chat-dot-1: #8839ef; --chat-dot-2: #179299; --chat-dot-3: #ea76cb;
+  --chat-caret: #ea76cb;
+  --chat-caret-glow: none;
+  --chat-usage-bg: rgba(136, 57, 239, 0.07);
+  --chat-usage-border: rgba(136, 57, 239, 0.2);
+  --chat-usage-fg: #6d28d9;
+  --chat-minimap-active: linear-gradient(90deg, #8839ef, #179299);
+  --chat-minimap-glow: none;
+}
+
+/* ---- CHAT PALETTE 4: MINIMAL 素雅极简（Dark · 全中性令牌引用） ---- */
+:root[data-chat-palette='minimal'] {
+  --chat-h1-color: var(--text);
+  --chat-h1-gradient: none;
+  --chat-h1-rule: var(--border-subtle);
+  --chat-h1-shadow: none;
+  --chat-h2-color: var(--text);
+  --chat-h2-bar: transparent;
+  --chat-h2-bar-w: 0px;
+  --chat-h3-color: var(--text);
+  --chat-h3-dot: transparent;
+  --chat-h4-color: var(--text-dim);
+  --chat-strong-color: var(--text);
+  --chat-em-color: var(--text-dim);
+  --chat-del-color: var(--text-faint);
+  --chat-del-line: var(--text-faint);
+  --chat-link-color: var(--accent);
+  --chat-link-underline: color-mix(in srgb, var(--accent) 45%, transparent);
+  --chat-link-hover-bg: transparent;
+  --chat-inline-code-fg: var(--text);
+  --chat-inline-code-bg: var(--code-inline-bg);
+  --chat-inline-code-border: transparent;
+  --chat-kbd-fg: var(--text-dim);
+  --chat-kbd-bg: var(--bg-inset);
+  --chat-kbd-border: var(--border);
+  --chat-quote-bar: var(--border-strong);
+  --chat-quote-bg: transparent;
+  --chat-quote-fg: var(--text-dim);
+  --chat-hr-bg: var(--border);
+  --chat-hr-glow: none;
+  --chat-marker-1: var(--text-faint);
+  --chat-marker-2: var(--text-faint);
+  --chat-marker-3: var(--text-faint);
+  --chat-marker-ol: var(--text-faint);
+  --chat-check-accent: var(--accent);
+  --chat-table-border: var(--border);
+  --chat-table-cell-border: var(--border-subtle);
+  --chat-table-head-bg: transparent;
+  --chat-table-head-fg: var(--text);
+  --chat-table-zebra: transparent;
+  --chat-table-hover: var(--chat-card-bg);
+  --chat-code-bg: var(--code-bg);
+  --chat-code-border: var(--border-subtle);
+  --chat-code-bar-bg: transparent;
+  --chat-user-bg: var(--bubble-user-bg);
+  --chat-user-border: var(--bubble-user-border);
+  --chat-user-shadow: none;
+  --chat-turn-badge-bg: transparent;
+  --chat-turn-badge-fg: var(--text-faint);
+  --chat-turn-badge-border: transparent;
+  --chat-turn-done-fg: var(--text-faint);
+  --chat-turn-rule: transparent;
+  --chat-turn-divider: var(--border-subtle);
+  --chat-tool-read-fg: var(--text-faint); --chat-tool-read-bg: var(--worklog-chip-bg);
+  --chat-tool-edit-fg: var(--text-faint); --chat-tool-edit-bg: var(--worklog-chip-bg);
+  --chat-tool-cmd-fg: var(--text-dim); --chat-tool-cmd-bg: var(--worklog-chip-bg);
+  --chat-tool-other-fg: var(--text-faint); --chat-tool-other-bg: var(--worklog-chip-bg);
+  --chat-tool-time-fg: var(--text-faint); --chat-tool-time-bg: transparent;
+  --chat-worklog-rail: var(--border-subtle);
+  --chat-sys-fg: var(--text-faint); --chat-sys-bg: transparent; --chat-sys-border: transparent;
+  --chat-proto-bar-w: 1px;
+  --chat-proto-delegate-bg: var(--chat-card-bg);
+  --chat-proto-followup-bg: var(--chat-card-bg);
+  --chat-proto-consult-bg: var(--chat-card-bg);
+  --chat-proto-investigate-bg: var(--chat-card-bg);
+  --chat-proto-council-bg: var(--chat-card-bg);
+  --chat-proto-continue-bg: var(--chat-card-bg);
+  --chat-dot-1: var(--accent); --chat-dot-2: var(--accent); --chat-dot-3: var(--accent);
+  --chat-caret: var(--accent);
+  --chat-caret-glow: none;
+  --chat-usage-bg: transparent;
+  --chat-usage-border: transparent;
+  --chat-usage-fg: var(--text-faint);
+  --chat-minimap-active: var(--text);
+  --chat-minimap-glow: none;
+}
+
+/* ---- CHAT PALETTE 4: MINIMAL（Light · 与暗色同为中性令牌引用） ---- */
+html.light[data-chat-palette='minimal'] {
+  --chat-h1-color: var(--text);
+  --chat-h1-gradient: none;
+  --chat-h1-rule: var(--border-subtle);
+  --chat-h1-shadow: none;
+  --chat-h2-color: var(--text);
+  --chat-h2-bar: transparent;
+  --chat-h2-bar-w: 0px;
+  --chat-h3-color: var(--text);
+  --chat-h3-dot: transparent;
+  --chat-h4-color: var(--text-dim);
+  --chat-strong-color: var(--text);
+  --chat-em-color: var(--text-dim);
+  --chat-del-color: var(--text-faint);
+  --chat-del-line: var(--text-faint);
+  --chat-link-color: var(--accent);
+  --chat-link-underline: color-mix(in srgb, var(--accent) 45%, transparent);
+  --chat-link-hover-bg: transparent;
+  --chat-inline-code-fg: var(--text);
+  --chat-inline-code-bg: var(--code-inline-bg);
+  --chat-inline-code-border: transparent;
+  --chat-kbd-fg: var(--text-dim);
+  --chat-kbd-bg: var(--bg-inset);
+  --chat-kbd-border: var(--border);
+  --chat-quote-bar: var(--border-strong);
+  --chat-quote-bg: transparent;
+  --chat-quote-fg: var(--text-dim);
+  --chat-hr-bg: var(--border);
+  --chat-hr-glow: none;
+  --chat-marker-1: var(--text-faint);
+  --chat-marker-2: var(--text-faint);
+  --chat-marker-3: var(--text-faint);
+  --chat-marker-ol: var(--text-faint);
+  --chat-check-accent: var(--accent);
+  --chat-table-border: var(--border);
+  --chat-table-cell-border: var(--border-subtle);
+  --chat-table-head-bg: transparent;
+  --chat-table-head-fg: var(--text);
+  --chat-table-zebra: transparent;
+  --chat-table-hover: var(--chat-card-bg);
+  --chat-code-bg: var(--code-bg);
+  --chat-code-border: var(--border-subtle);
+  --chat-code-bar-bg: transparent;
+  --chat-user-bg: var(--bubble-user-bg);
+  --chat-user-border: var(--bubble-user-border);
+  --chat-user-shadow: none;
+  --chat-turn-badge-bg: transparent;
+  --chat-turn-badge-fg: var(--text-faint);
+  --chat-turn-badge-border: transparent;
+  --chat-turn-done-fg: var(--text-faint);
+  --chat-turn-rule: transparent;
+  --chat-turn-divider: var(--border-subtle);
+  --chat-tool-read-fg: var(--text-faint); --chat-tool-read-bg: var(--worklog-chip-bg);
+  --chat-tool-edit-fg: var(--text-faint); --chat-tool-edit-bg: var(--worklog-chip-bg);
+  --chat-tool-cmd-fg: var(--text-dim); --chat-tool-cmd-bg: var(--worklog-chip-bg);
+  --chat-tool-other-fg: var(--text-faint); --chat-tool-other-bg: var(--worklog-chip-bg);
+  --chat-tool-time-fg: var(--text-faint); --chat-tool-time-bg: transparent;
+  --chat-worklog-rail: var(--border-subtle);
+  --chat-sys-fg: var(--text-faint); --chat-sys-bg: transparent; --chat-sys-border: transparent;
+  --chat-proto-bar-w: 1px;
+  --chat-proto-delegate-bg: var(--chat-card-bg);
+  --chat-proto-followup-bg: var(--chat-card-bg);
+  --chat-proto-consult-bg: var(--chat-card-bg);
+  --chat-proto-investigate-bg: var(--chat-card-bg);
+  --chat-proto-council-bg: var(--chat-card-bg);
+  --chat-proto-continue-bg: var(--chat-card-bg);
+  --chat-dot-1: var(--accent); --chat-dot-2: var(--accent); --chat-dot-3: var(--accent);
+  --chat-caret: var(--accent);
+  --chat-caret-glow: none;
+  --chat-usage-bg: transparent;
+  --chat-usage-border: transparent;
+  --chat-usage-fg: var(--text-faint);
+  --chat-minimap-active: var(--text);
+  --chat-minimap-glow: none;
 }
 
 /* ---- 辅助功能：降低动画强度 ---- */

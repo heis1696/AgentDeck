@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
-import type { AppSettings } from '../../../shared/types'
+import type { AppSettings, ChatPalette } from '../../../shared/types'
 import { bridge, useSettings, worktreesInspect, worktreesPrune, type WorktreeInspectReport } from '../api'
 import { FolderCog, FolderOpen, LoaderCircle, PlugZap, RefreshCw, Save, Settings } from 'lucide-react'
 import { Menu, type MenuItem } from '../ui/Menu'
@@ -85,6 +85,15 @@ function RangeField({ label, value, min, max, hint, onChange }: {
   )
 }
 
+/** 聊天渲染配色 4 方案（DOM 结构对齐视觉原型 docs/preview/chat-colorful-v1.html 的 .chat-palette-grid；
+ *  色板与样式全部由 tokens.css / polish/chat-render.css 令牌驱动，这里零硬编码色值） */
+const CHAT_PALETTE_OPTIONS: Array<{ value: ChatPalette; label: string; desc: string; tag?: string }> = [
+  { value: 'prism', label: '棱镜语义彩绘', desc: '宝石系多色分层，长文护眼', tag: '默认' },
+  { value: 'neon', label: '赛博霓虹高饱和', desc: '高饱和霓虹撞色与微光质感' },
+  { value: 'pastel', label: '柔彩粉笔', desc: 'Catppuccin 糖果风，温和轻快' },
+  { value: 'minimal', label: '素雅极简', desc: '克制单色编辑感，专注纯文本' }
+]
+
 /** 设置分区（侧栏导航用）；队伍已提级为顶级 Agent tab，运行时页并入设置 */
 type Section = 'general' | 'runtime' | 'advanced' | 'storage' | 'updates'
 
@@ -142,6 +151,7 @@ function SettingsState({ loading, error, onRetry }: { loading: boolean; error: s
 
 function GeneralSection() {
   const { settings, update, refresh, error } = useSettings()
+  const paletteLabelId = useId()
   /**
    * 设置写盘统一兜错：失败必须看得见（toast + 调优项的 aria 反馈），
    * 绝不静默吞掉 rejection。各控件仍保持「本地草稿 + 即时提交」的既有模式。
@@ -173,6 +183,33 @@ function GeneralSection() {
           hint="界面文字整体缩放（12–16px）；只改字号，不缩放图标与间距。"
           onChange={(v) => save({ uiFontSize: v })}
         />
+        <div className="field">
+          <span className="field-label" id={paletteLabelId}>聊天渲染配色</span>
+          <div className="chat-palette-grid" role="radiogroup" aria-labelledby={paletteLabelId}>
+            {CHAT_PALETTE_OPTIONS.map((item) => {
+              const active = (settings.chatPalette ?? 'prism') === item.value
+              return (
+                <button
+                  key={item.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  className={`chat-palette-card${active ? ' is-active' : ''}`}
+                  data-palette={item.value}
+                  onClick={() => save({ chatPalette: item.value })}
+                >
+                  <div className="chat-palette-card-head">
+                    <span className="chat-palette-card-name">{item.label}</span>
+                    {item.tag && <span className="chat-palette-card-tag">{item.tag}</span>}
+                  </div>
+                  <div className="chat-palette-card-desc">{item.desc}</div>
+                  <div className="chat-palette-swatches" aria-hidden="true"><i /><i /><i /><i /><i /></div>
+                </button>
+              )
+            })}
+          </div>
+          <span className="hint">即时生效，深浅主题各自独立调校对比度；也可用 Ctrl+K 快捷切换。</span>
+        </div>
       </section>
 
       <section className="settings-card">

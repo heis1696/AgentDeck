@@ -26,7 +26,7 @@ import { PageHeader } from './ui/PageHeader'
 import { ui, rootTabsOf, UI_VIEWS, type UiView } from './ui/interaction-center'
 import { useInteractionSelector } from './hooks/useInteraction'
 import { clearTaskDraft } from './hooks/taskDrafts'
-import type { Issue, Task } from '../../shared/types'
+import { CHAT_PALETTES, type Issue, type Task } from '../../shared/types'
 import { extendRecentWorkspaces, pushRecentWorkspace, sharedPathKey } from '../../shared/path-key'
 import { publicTasksOf } from '../../shared/task-visibility'
 import { dismissSplash } from './splash'
@@ -182,6 +182,11 @@ export function App() {
     document.documentElement.style.setProperty('--ui-font-size', `${settings?.uiFontSize ?? 14}px`)
   }, [settings?.uiFontSize])
 
+  // 聊天渲染配色：同步到根元素 data-chat-palette（tokens.css / chat-render.css 按属性选择器切换 4 套色板）
+  useEffect(() => {
+    document.documentElement.dataset.chatPalette = settings?.chatPalette ?? 'prism'
+  }, [settings?.chatPalette])
+
   // 中心持有最新任务目录：祖先链解析（子任务→领队）、删除清理、dock 桶剪枝都以它为准。
   // 目录写入带提交戳（数据面 source + 快照 version）：effect 用「本次渲染的快照」如实声明
   // 序号，openCreatedTask 的直写用「刚落地的快照」——中心按序号只进不退拒收旧值，
@@ -328,6 +333,7 @@ export function App() {
       ...[['Issue', navIssues], ['看板', () => nav('board')], ['工作区', () => ui.openWorkspaces()], ['Agent 管理', () => nav('agents')], ['自动化', () => nav('automation')], ['扩展', () => nav('skills')], ['订阅', () => nav('subscriptions')], ['用量', () => nav('usage')], ['设置', () => openSettings('general')], ['设置 · 运行时', () => openSettings('runtime')]].map(([label, run]) => ({ id: String(label), group: '跳转', label: String(label), run: run as () => void })),
       { id: 'new', group: '操作', label: '新建任务', hint: 'Ctrl+N', run: goWorkspace },
       { id: 'theme', group: '操作', label: '切换深浅主题', run: () => void update({ theme: (settings?.theme ?? 'light') === 'dark' ? 'light' : 'dark' }) },
+      { id: 'chat-palette', group: '操作', label: '切换聊天渲染配色', run: () => { const order = CHAT_PALETTES; const next = order[(order.indexOf(settings?.chatPalette ?? 'prism') + 1) % order.length]; void update({ chatPalette: next }) } },
       ...(widgetSupported ? [{ id: 'quota-widget', group: '操作', label: quotaWidgetOpen ? '隐藏订阅配额小窗' : '打开订阅配额小窗', hint: quotaWidgetShortcut, run: () => void quotaWidgetToggle() }] : []),
       ...publicTasksOf(navigationEntries).map((task) => {
         const parked = isParkedQueued(task)
@@ -354,7 +360,7 @@ export function App() {
         }
       })
     ]
-  }, [issueLookup, navigationEntries, paletteOpen, settings?.theme, widgetSupported, quotaWidgetOpen, quotaWidgetShortcut])
+  }, [issueLookup, navigationEntries, paletteOpen, settings?.theme, settings?.chatPalette, widgetSupported, quotaWidgetOpen, quotaWidgetShortcut])
 
   const publicList = useMemo(() => publicTasksOf(navigationEntries), [navigationEntries])
   const currentPublicList = publicList.filter((item) => {
