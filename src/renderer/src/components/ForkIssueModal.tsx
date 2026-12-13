@@ -3,7 +3,7 @@ import { GitFork, Pin, Sparkles, StickyNote, X } from 'lucide-react'
 import { bridge, familyNotesList, issueFork, type AgentInfo, type IssueForkResult } from '../api'
 import { useInteractionLayer } from '../hooks/useInteractionLayer'
 import { ui, isComposingKey } from '../ui/interaction-center'
-import { resolveFamilyId } from '../../../shared/family'
+import { buildTaskLookup, resolveFamilyId } from '../../../shared/family'
 import { isSystemAgent } from '../../../shared/triage'
 import {
   BACKEND_IDS,
@@ -67,18 +67,30 @@ export function ForkIssueModal({ open, sourceTask, sourceIssue, onClose, onCreat
     setPinSource(false)
     setPinNote(sourceIssue?.pinNote ?? '')
     setSubmitting(false)
-    // 原家族 ID：优先已落盘 familyId，旧数据回溯 Issue（fork 目标家族与主进程 copyFamilyNotes
-    // 的 resolveFamilyId 兜底一致），最老记录经 resolveFamilyId 退回 iss_<taskId>
-    const sourceFamilyId =
-      sourceTask.familyId?.trim()
-      || sourceIssue?.familyId?.trim()
-      || sourceIssue?.id
-      || resolveFamilyId(sourceTask, new Map<string, Task>())
+    // 原家族 ID：优先已落盘 familyId（零额外开销）；两者皆缺的旧数据（v0.32 前委派子单/
+    // 接力棒未落盘 familyId）拉全量任务表按 parentTaskId/continuesFrom 链路回溯根家族——
+    // 用空 Map 回溯会在深层子单上解析出错误家族，导致备注条数误算为 0、隐藏拷贝勾选框。
+    // 回溯兜底 Issue（fork 目标家族与主进程 copyFamilyNotes 的 resolveFamilyId 兜底一致），
+    // 最老记录退回 iss_<taskId>
+    const directFamilyId = sourceTask.familyId?.trim() || sourceIssue?.familyId?.trim()
+    const fallbackFamilyId = sourceIssue?.id || resolveFamilyId(sourceTask, new Map<string, Task>())
+    const fetchSourceNoteCount = (familyId: string) => {
+      void familyNotesList(familyId)
+        .then((result) => { if (alive && result.ok) setSourceNoteCount(result.notes.length) })
+        .catch(() => { if (alive) setSourceNoteCount(0) })
+    }
     setSourceNoteCount(0)
     setCopyFamilyNotes(false)
-    void familyNotesList(sourceFamilyId)
-      .then((result) => { if (alive && result.ok) setSourceNoteCount(result.notes.length) })
-      .catch(() => { if (alive) setSourceNoteCount(0) })
+    if (directFamilyId) {
+      fetchSourceNoteCount(directFamilyId)
+    } else {
+      void bridge.tasks.list()
+        .then((allTasks) => {
+          if (!alive) return
+          fetchSourceNoteCount(resolveFamilyId(sourceTask, buildTaskLookup(allTasks)) || fallbackFamilyId)
+        })
+        .catch(() => { if (alive) fetchSourceNoteCount(fallbackFamilyId) })
+    }
     void bridge.agents.list()
       .then((list) => { if (alive) setAgents(list.filter((item) => !isSystemAgent(item))) })
       .catch(() => { if (alive) setAgents([]) })

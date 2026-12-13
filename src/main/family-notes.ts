@@ -1,6 +1,8 @@
 // 家族临时备注库（Family Notes）主进程存储：userData/family-notes/<safeKey>.json（原子写，纯 Node，严禁 import electron）。
 // - FamilyNoteStore：实现 shared/family 的 FamilyNoteRunnerPort（TaskRunner/MCP 由子单 B 粘合消费），
 //   并额外提供用户侧锁定/解锁、Fork 快照拷贝、家族物理删除与订阅广播；
+//   主进程 × sidecar 双实例一致性：缓存绑定复合磁盘身份（对方落盘即失效重读），
+//   全部写操作经 per-family 文件锁跨进程串行（锁内读最新盘态 → 修改 → 原子落盘，锁外广播）；
 // - pruneOrphanFamilyNotes：家族内 Task/Issue 全部清空后的物理回收判定（tasks:delete 与 retention 共用）。
 import fs from 'node:fs'
 import path from 'node:path'
@@ -11,6 +13,7 @@ import {
   normalizeFamilyNote,
   resolveFamilyId,
   sanitizeFamilyNoteContent,
+  type FamilyMeetingLike,
   type FamilyNote,
   type FamilyNoteActor,
   type FamilyNoteMutationResult,
@@ -18,7 +21,7 @@ import {
   type FamilyNotesSnapshot
 } from '../shared/family'
 import type { Issue, Task } from '../shared/types'
-import { atomicWriteJson, readJsonFile } from './persistence'
+import { atomicWriteJson, readJsonFile, withFileLock } from './persistence'
 
 const FAMILY_NOTES_SCHEMA_VERSION = 1 as const
 
@@ -56,8 +59,9 @@ function familyNoteSafeKey(familyId: string): string {
 
 export class FamilyNoteStore implements FamilyNoteRunnerPort {
   private readonly dir: string
-  /** 内存快照缓存：写路径串行（全同步），读路径命中免重读盘 */
-  private readonly cache = new Map<string, FamilyNotesSnapshot>()
+  /** 内存快照缓存（绑定磁盘身份）：主进程与 sidecar 各持一份实例，任一方落盘即换身份、
+   *  对方下次读取必然失效重读——跨进程双实例不再基于过期缓存覆盖彼此的数据 */
+  private readonly cache = new Map<string, { snapshot: FamilyNotesSnapshot; identity: string }>()
   private readonly listeners = new Set<FamilyNoteListeners>()
 
   constructor(userDataDir: string) {
@@ -66,6 +70,23 @@ export class FamilyNoteStore implements FamilyNoteRunnerPort {
 
   private fileFor(familyId: string): string {
     return path.join(this.dir, `${familyNoteSafeKey(familyId)}.json`)
+  }
+
+  /** 备注文件锁（与 JSON 同目录；listFamilyIds/prune 扫盘只认 .json，不受 .lock 目录影响） */
+  private lockFileFor(familyId: string): string {
+    fs.mkdirSync(this.dir, { recursive: true })
+    return path.join(this.dir, `${familyNoteSafeKey(familyId)}.lock`)
+  }
+
+  /** 与 issue-store 同构的复合磁盘身份（dev:ino:size:mtimeNs，bigint stat）；
+   *  mtimeNs 避免毫秒内连写撞同身份；不可读/不存在记为 'missing'（与缓存一致即命中空库）。 */
+  private fileIdentity(file: string): string {
+    try {
+      const stat = fs.statSync(file, { bigint: true })
+      return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}`
+    } catch {
+      return 'missing'
+    }
   }
 
   /** 容宽容错规范化：坏文档按空库处理（fail-closed），不认不属于本家族的文件内容 */
@@ -94,17 +115,20 @@ export class FamilyNoteStore implements FamilyNoteRunnerPort {
   }
 
   private load(familyId: string): FamilyNotesSnapshot {
+    const file = this.fileFor(familyId)
+    const identity = this.fileIdentity(file)
+    // 身份与缓存一致才命中：对方实例（主进程 × sidecar）落盘即换身份，此处必然重读
     const cached = this.cache.get(familyId)
-    if (cached) return cached
+    if (cached && cached.identity === identity) return cached.snapshot
     let snapshot: FamilyNotesSnapshot
     try {
-      snapshot = this.normalizeDoc(readJsonFile<unknown>(this.fileFor(familyId), undefined), familyId)
+      snapshot = this.normalizeDoc(readJsonFile<unknown>(file, undefined), familyId)
     } catch (error) {
       // 损坏文件按空库处理：宁可丢备注也不让一条坏 JSON 拖垮任务运行
       console.error('[FamilyNoteStore] 备注文件读取失败，按空库处理', familyId, error)
       snapshot = emptySnapshot(familyId)
     }
-    this.cache.set(familyId, snapshot)
+    this.cache.set(familyId, { snapshot, identity })
     return snapshot
   }
 
@@ -116,8 +140,10 @@ export class FamilyNoteStore implements FamilyNoteRunnerPort {
       updatedAt: snapshot.updatedAt,
       notes: snapshot.notes
     }
-    atomicWriteJson(this.fileFor(snapshot.familyId), doc, { compact: true })
-    this.cache.set(snapshot.familyId, snapshot)
+    const file = this.fileFor(snapshot.familyId)
+    atomicWriteJson(file, doc, { compact: true })
+    // 写后立刻锚定新磁盘身份：紧随其后的读取免重读盘，也不会把本进程写盘误判成对方变更
+    this.cache.set(snapshot.familyId, { snapshot, identity: this.fileIdentity(file) })
   }
 
   private tryPersist(snapshot: FamilyNotesSnapshot): FamilyNoteMutationResult | null {
@@ -158,34 +184,41 @@ export class FamilyNoteStore implements FamilyNoteRunnerPort {
     if (!id) return { ok: false, code: 'invalid-input', error: 'familyId 不能为空' }
     const clean = sanitizeFamilyNoteContent(content)
     if (!clean) return { ok: false, code: 'invalid-input', error: '备注内容不能为空' }
-    const snapshot = this.load(id)
-    if (snapshot.notes.length >= FAMILY_NOTES_MAX) {
-      return { ok: false, code: 'limit-reached', error: `该家族临时备注已达 ${FAMILY_NOTES_MAX} 条上限，请先删减` }
-    }
-    const now = Date.now()
     const name = typeof actor.name === 'string' && actor.name.trim()
       ? actor.name.trim().slice(0, 64)
       : (actor.type === 'user' ? '用户' : actor.type === 'leader' ? '队长' : '队员')
     const locked = actor.type === 'user' && options.locked !== false
-    const note: FamilyNote = {
-      id: 'fn_' + randomBytes(6).toString('hex'),
-      familyId: id,
-      content: clean,
-      authorType: actor.type,
-      authorName: name,
-      ...(typeof actor.agentId === 'string' && actor.agentId.trim() ? { authorAgentId: actor.agentId.trim().slice(0, 120) } : {}),
-      ...(typeof actor.taskId === 'string' && actor.taskId.trim() ? { sourceTaskId: actor.taskId.trim().slice(0, 120) } : {}),
-      ...(typeof actor.issueId === 'string' && actor.issueId.trim() ? { sourceIssueId: actor.issueId.trim().slice(0, 120) } : {}),
-      ...(typeof actor.stageLabel === 'string' && actor.stageLabel.trim() ? { stageLabel: actor.stageLabel.trim().slice(0, 40) } : {}),
-      createdAt: now,
-      updatedAt: now,
-      ...(locked ? { locked: true } : {})
-    }
-    const next: FamilyNotesSnapshot = { familyId: id, version: snapshot.version + 1, updatedAt: now, notes: [...snapshot.notes, note] }
-    const failure = this.tryPersist(next)
-    if (failure) return failure
-    this.emitUpdated(next)
-    return { ok: true, note, snapshot: next }
+    let broadcast: FamilyNotesSnapshot | undefined
+    // 锁内 load 最新磁盘状态 → 修改 → 落盘；锁外广播。双实例并发写以文件锁串行，
+    // 且 load 按磁盘身份命中，杜绝基于过期缓存覆盖对方刚写入的数据
+    const result = withFileLock(this.lockFileFor(id), (): FamilyNoteMutationResult => {
+      const snapshot = this.load(id)
+      if (snapshot.notes.length >= FAMILY_NOTES_MAX) {
+        return { ok: false, code: 'limit-reached', error: `该家族临时备注已达 ${FAMILY_NOTES_MAX} 条上限，请先删减` }
+      }
+      const now = Date.now()
+      const note: FamilyNote = {
+        id: 'fn_' + randomBytes(6).toString('hex'),
+        familyId: id,
+        content: clean,
+        authorType: actor.type,
+        authorName: name,
+        ...(typeof actor.agentId === 'string' && actor.agentId.trim() ? { authorAgentId: actor.agentId.trim().slice(0, 120) } : {}),
+        ...(typeof actor.taskId === 'string' && actor.taskId.trim() ? { sourceTaskId: actor.taskId.trim().slice(0, 120) } : {}),
+        ...(typeof actor.issueId === 'string' && actor.issueId.trim() ? { sourceIssueId: actor.issueId.trim().slice(0, 120) } : {}),
+        ...(typeof actor.stageLabel === 'string' && actor.stageLabel.trim() ? { stageLabel: actor.stageLabel.trim().slice(0, 40) } : {}),
+        createdAt: now,
+        updatedAt: now,
+        ...(locked ? { locked: true } : {})
+      }
+      const next: FamilyNotesSnapshot = { familyId: id, version: snapshot.version + 1, updatedAt: now, notes: [...snapshot.notes, note] }
+      const failure = this.tryPersist(next)
+      if (failure) return failure
+      broadcast = next
+      return { ok: true, note, snapshot: next }
+    })
+    if (broadcast) this.emitUpdated(broadcast)
+    return result
   }
 
   update(familyId: string, noteId: string, content: string, actor: FamilyNoteActor): FamilyNoteMutationResult {
@@ -195,24 +228,29 @@ export class FamilyNoteStore implements FamilyNoteRunnerPort {
     if (actor.type === 'worker') return { ok: false, code: 'forbidden', error: '队员仅可新增家族临时备注，无权修改或删除已有条目' }
     const clean = sanitizeFamilyNoteContent(content)
     if (!clean) return { ok: false, code: 'invalid-input', error: '备注内容不能为空' }
-    const snapshot = this.load(id)
-    const note = snapshot.notes.find((item) => item.id === key)
-    if (!note) return { ok: false, code: 'not-found', error: '未找到该家族备注' }
-    if (actor.type === 'leader' && note.locked === true) return { ok: false, code: 'locked', error: '该条目已由用户锁定，仅用户可修改或删除' }
-    const now = Date.now()
-    const updatedBy = typeof actor.name === 'string' && actor.name.trim() ? actor.name.trim().slice(0, 64) : undefined
-    const next: FamilyNotesSnapshot = {
-      familyId: id,
-      version: snapshot.version + 1,
-      updatedAt: now,
-      notes: snapshot.notes.map((item) => (item.id === key
-        ? { ...item, content: clean, updatedAt: now, ...(updatedBy ? { updatedBy } : {}) }
-        : item))
-    }
-    const failure = this.tryPersist(next)
-    if (failure) return failure
-    this.emitUpdated(next)
-    return { ok: true, note: next.notes.find((item) => item.id === key), snapshot: next }
+    let broadcast: FamilyNotesSnapshot | undefined
+    const result = withFileLock(this.lockFileFor(id), (): FamilyNoteMutationResult => {
+      const snapshot = this.load(id)
+      const note = snapshot.notes.find((item) => item.id === key)
+      if (!note) return { ok: false, code: 'not-found', error: '未找到该家族备注' }
+      if (actor.type === 'leader' && note.locked === true) return { ok: false, code: 'locked', error: '该条目已由用户锁定，仅用户可修改或删除' }
+      const now = Date.now()
+      const updatedBy = typeof actor.name === 'string' && actor.name.trim() ? actor.name.trim().slice(0, 64) : undefined
+      const next: FamilyNotesSnapshot = {
+        familyId: id,
+        version: snapshot.version + 1,
+        updatedAt: now,
+        notes: snapshot.notes.map((item) => (item.id === key
+          ? { ...item, content: clean, updatedAt: now, ...(updatedBy ? { updatedBy } : {}) }
+          : item))
+      }
+      const failure = this.tryPersist(next)
+      if (failure) return failure
+      broadcast = next
+      return { ok: true, note: next.notes.find((item) => item.id === key), snapshot: next }
+    })
+    if (broadcast) this.emitUpdated(broadcast)
+    return result
   }
 
   remove(familyId: string, noteId: string, actor: FamilyNoteActor): FamilyNoteMutationResult {
@@ -220,21 +258,26 @@ export class FamilyNoteStore implements FamilyNoteRunnerPort {
     const key = typeof noteId === 'string' ? noteId.trim() : ''
     if (!id || !key) return { ok: false, code: 'invalid-input', error: 'familyId 与 noteId 不能为空' }
     if (actor.type === 'worker') return { ok: false, code: 'forbidden', error: '队员仅可新增家族临时备注，无权修改或删除已有条目' }
-    const snapshot = this.load(id)
-    const note = snapshot.notes.find((item) => item.id === key)
-    if (!note) return { ok: false, code: 'not-found', error: '未找到该家族备注' }
-    if (actor.type === 'leader' && note.locked === true) return { ok: false, code: 'locked', error: '该条目已由用户锁定，仅用户可修改或删除' }
-    const now = Date.now()
-    const next: FamilyNotesSnapshot = {
-      familyId: id,
-      version: snapshot.version + 1,
-      updatedAt: now,
-      notes: snapshot.notes.filter((item) => item.id !== key)
-    }
-    const failure = this.tryPersist(next)
-    if (failure) return failure
-    this.emitUpdated(next)
-    return { ok: true, snapshot: next }
+    let broadcast: FamilyNotesSnapshot | undefined
+    const result = withFileLock(this.lockFileFor(id), (): FamilyNoteMutationResult => {
+      const snapshot = this.load(id)
+      const note = snapshot.notes.find((item) => item.id === key)
+      if (!note) return { ok: false, code: 'not-found', error: '未找到该家族备注' }
+      if (actor.type === 'leader' && note.locked === true) return { ok: false, code: 'locked', error: '该条目已由用户锁定，仅用户可修改或删除' }
+      const now = Date.now()
+      const next: FamilyNotesSnapshot = {
+        familyId: id,
+        version: snapshot.version + 1,
+        updatedAt: now,
+        notes: snapshot.notes.filter((item) => item.id !== key)
+      }
+      const failure = this.tryPersist(next)
+      if (failure) return failure
+      broadcast = next
+      return { ok: true, snapshot: next }
+    })
+    if (broadcast) this.emitUpdated(broadcast)
+    return result
   }
 
   /** 锁定/解锁：仅用户本人可调用（队长/队员一律 forbidden） */
@@ -243,47 +286,58 @@ export class FamilyNoteStore implements FamilyNoteRunnerPort {
     const key = typeof noteId === 'string' ? noteId.trim() : ''
     if (!id || !key) return { ok: false, code: 'invalid-input', error: 'familyId 与 noteId 不能为空' }
     if (actor.type !== 'user') return { ok: false, code: 'forbidden', error: '仅用户可锁定或解锁家族备注' }
-    const snapshot = this.load(id)
-    if (!snapshot.notes.some((item) => item.id === key)) return { ok: false, code: 'not-found', error: '未找到该家族备注' }
-    const now = Date.now()
-    const updatedBy = typeof actor.name === 'string' && actor.name.trim() ? actor.name.trim().slice(0, 64) : undefined
-    const next: FamilyNotesSnapshot = {
-      familyId: id,
-      version: snapshot.version + 1,
-      updatedAt: now,
-      notes: snapshot.notes.map((item) => {
-        if (item.id !== key) return item
-        const toggled: FamilyNote = { ...item, updatedAt: now, ...(updatedBy ? { updatedBy } : {}) }
-        if (locked === true) toggled.locked = true
-        else delete toggled.locked
-        return toggled
-      })
-    }
-    const failure = this.tryPersist(next)
-    if (failure) return failure
-    this.emitUpdated(next)
-    return { ok: true, note: next.notes.find((item) => item.id === key), snapshot: next }
+    let broadcast: FamilyNotesSnapshot | undefined
+    const result = withFileLock(this.lockFileFor(id), (): FamilyNoteMutationResult => {
+      const snapshot = this.load(id)
+      if (!snapshot.notes.some((item) => item.id === key)) return { ok: false, code: 'not-found', error: '未找到该家族备注' }
+      const now = Date.now()
+      const updatedBy = typeof actor.name === 'string' && actor.name.trim() ? actor.name.trim().slice(0, 64) : undefined
+      const next: FamilyNotesSnapshot = {
+        familyId: id,
+        version: snapshot.version + 1,
+        updatedAt: now,
+        notes: snapshot.notes.map((item) => {
+          if (item.id !== key) return item
+          const toggled: FamilyNote = { ...item, updatedAt: now, ...(updatedBy ? { updatedBy } : {}) }
+          if (locked === true) toggled.locked = true
+          else delete toggled.locked
+          return toggled
+        })
+      }
+      const failure = this.tryPersist(next)
+      if (failure) return failure
+      broadcast = next
+      return { ok: true, note: next.notes.find((item) => item.id === key), snapshot: next }
+    })
+    if (broadcast) this.emitUpdated(broadcast)
+    return result
   }
 
   /** Fork 可选拷贝：原家族无备注返回 null；有备注则深拷贝生成新 noteId、改写 familyId，
-   *  保留原作者/内容/locked 标记并落盘返回新快照（两家族此后独立演进互不污染）。 */
+   *  保留原作者/内容/locked 标记并落盘返回新快照（两家族此后独立演进互不污染）。
+   *  写入目标族加文件锁（只锁写侧一把锁，避免双家族交叉拷贝的两锁次序死锁）。 */
   copyFamily(fromFamilyId: string, toFamilyId: string): FamilyNotesSnapshot | null {
     const from = typeof fromFamilyId === 'string' ? fromFamilyId.trim() : ''
     const to = typeof toFamilyId === 'string' ? toFamilyId.trim() : ''
     if (!from || !to || from === to) return null
-    const source = this.load(from)
-    if (!source.notes.length) return null
-    const now = Date.now()
-    const snapshot: FamilyNotesSnapshot = {
-      familyId: to,
-      version: 1,
-      updatedAt: now,
-      notes: source.notes.map((note) => ({ ...note, id: 'fn_' + randomBytes(6).toString('hex'), familyId: to }))
-    }
-    const failure = this.tryPersist(snapshot)
-    if (failure) throw new Error(failure.error ?? '写入家族备注失败')
-    this.emitUpdated(snapshot)
-    return snapshot
+    let broadcast: FamilyNotesSnapshot | undefined
+    const copied = withFileLock(this.lockFileFor(to), (): FamilyNotesSnapshot | null => {
+      const source = this.load(from)
+      if (!source.notes.length) return null
+      const now = Date.now()
+      const snapshot: FamilyNotesSnapshot = {
+        familyId: to,
+        version: 1,
+        updatedAt: now,
+        notes: source.notes.map((note) => ({ ...note, id: 'fn_' + randomBytes(6).toString('hex'), familyId: to }))
+      }
+      const failure = this.tryPersist(snapshot)
+      if (failure) throw new Error(failure.error ?? '写入家族备注失败')
+      broadcast = snapshot
+      return snapshot
+    })
+    if (broadcast) this.emitUpdated(broadcast)
+    return copied
   }
 
   /** 物理删除家族备注库文件并清缓存；确有文件被删时触发删除监听并返回 true */
@@ -291,16 +345,19 @@ export class FamilyNoteStore implements FamilyNoteRunnerPort {
     const id = typeof familyId === 'string' ? familyId.trim() : ''
     if (!id) return false
     let existed = false
-    try {
-      fs.unlinkSync(this.fileFor(id))
-      existed = true
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        console.error('[FamilyNoteStore] 备注文件删除失败', id, error)
-        return false
+    withFileLock(this.lockFileFor(id), (): boolean => {
+      try {
+        fs.unlinkSync(this.fileFor(id))
+        existed = true
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+          console.error('[FamilyNoteStore] 备注文件删除失败', id, error)
+          return false
+        }
       }
-    }
-    this.cache.delete(id)
+      this.cache.delete(id)
+      return existed
+    })
     if (existed) this.emitDeleted(id)
     return existed
   }
@@ -337,21 +394,28 @@ export class FamilyNoteStore implements FamilyNoteRunnerPort {
 }
 
 /**
- * 家族物理回收：对每个候选 familyId，检查剩余 Task（resolveFamilyId）与剩余 Issue
- * （issue.familyId ?? issue.id）是否已无任何存活记录；已清空则调用 store.deleteFamily
- * 物理销毁其备注库文件并回调 onDeleted。返回实际回收的 familyId 列表。
+ * 家族物理回收：对每个候选 familyId，检查剩余 Task 与剩余 Issue 是否已无任何存活记录；
+ * 已清空则调用 store.deleteFamily 物理销毁其备注库文件并回调 onDeleted。返回实际回收的
+ * familyId 列表。
+ * 存活收集双保险（防 tasks:delete 删父单后误删仍有存活后代的家族）：
+ * - 显式 task.familyId 直接占族（父子链被删断也能保命）；
+ * - resolveFamilyId 回溯根归族（传入 meetingsById 时，脑内会议成员经 meetingId 保护会议家族）。
+ * meetingsById 可选：既有 4/5 参调用 100% 向后兼容。
  */
 export function pruneOrphanFamilyNotes(
   candidateFamilyIds: Iterable<string>,
   remainingTasks: readonly Task[],
   remainingIssues: readonly Issue[],
   store: Pick<FamilyNoteStore, 'deleteFamily'>,
-  onDeleted?: (familyId: string) => void
+  onDeleted?: (familyId: string) => void,
+  meetingsById?: ReadonlyMap<string, FamilyMeetingLike>
 ): string[] {
   const live = new Set<string>()
   const byId = buildTaskLookup(remainingTasks)
   for (const task of remainingTasks) {
-    const familyId = resolveFamilyId(task, byId).trim()
+    const direct = typeof task.familyId === 'string' ? task.familyId.trim() : ''
+    if (direct) live.add(direct)
+    const familyId = resolveFamilyId(task, byId, meetingsById).trim()
     if (familyId) live.add(familyId)
   }
   for (const issue of remainingIssues) {
