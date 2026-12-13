@@ -8,7 +8,9 @@
 //   5. 旧异步响应：A 的 events 快照晚于切任务落地，不得渲染成 B 的回合；切任务当帧也不显示上一个任务的回合；
 //   6. 异步上报的面板数据：A 的目标读取很慢时不挂到 B 头上；
 //   7. 执行拓扑左树：转接/接力谱系不再触发自动展开，手动开合偏好切视图重挂载后保留（存交互中心）；
-//   8. 输入框自适应高度：切视图回来（重挂载）按草稿重量，挂载后宽度变化（抽屉/分栏）重新测量。
+//   8. 输入框自适应高度：切视图回来（重挂载）按草稿重量，挂载后宽度变化（抽屉/分栏）重新测量；
+//   9. 待发送追问托盘：运行中 Enter 入队 / Ctrl+Enter 立即发送 / 托盘内联编辑·移除·清空，
+//      编辑态与队列都按任务隔离（切到 B 不串味），failed 暂停态显示暂停原因且可手动补发。
 // 运行：node scripts/smoke-ui-task-state.mjs（jsdom 为既有 devDependency）。
 import { build } from 'esbuild'
 import { pathToFileURL } from 'node:url'
@@ -263,18 +265,120 @@ section('忙碌状态按任务隔离：A 在途时切到 B，B 不跟着禁用')
   await unmount()
 }
 
-section('Follow-up guards and complete worker-result access')
+/* --------------- 9. 待发送追问托盘：双发送、内联编辑、移除/清空与任务隔离 --------------- */
+
+const pendingTray = () => byQuery('.wb-pending-tray')
+const trayItems = () => [...container.querySelectorAll('.wb-pending-item')]
+const trayStatus = () => byQuery('.wb-pending-status')?.textContent ?? ''
+const sendLaterBtn = () => [...container.querySelectorAll('.followup-row button')].find((node) => node.textContent.includes('完成后发送'))
+const sendNowBtn = () => [...container.querySelectorAll('.followup-row button')].find((node) => node.textContent.includes('立即发送'))
+const traySendButtons = () => [...container.querySelectorAll('.wb-pending-send-now')]
+const trayEditBtn = () => [...container.querySelectorAll('.wb-pending-icon-btn')].find((node) => node.getAttribute('aria-label') === '编辑待发送内容')
+const trayRemoveBtn = () => [...container.querySelectorAll('.wb-pending-icon-btn')].find((node) => node.getAttribute('aria-label') === '移除这条待发送')
+const trayEditBox = () => byQuery('.wb-pending-edit textarea')
+const queuedCountOf = (taskId) => (bridge.store.tasks.find((task) => task.id === taskId)?.pendingFollowUps ?? []).length
+
+section('待发送托盘：运行中 Enter 入队、Ctrl+Enter 立即发送、托盘编辑/单发/移除/清空全链路')
 {
   await mount('running', ['queued', 'queued', 'running'])
   await openTask('taskA')
   await typeInto(followBox(), '等待本轮结束后的追问')
-  ok(sendButton()?.disabled === true, 'Running task disables sending while keeping its draft editable')
-  ok(sendingHint()?.textContent?.trim() === '执行中', '运行中任务在聊天框底栏显示「执行中」而非「正在发送…」')
-  await keyOn(followBox(), 'Enter')
-  ok(bridge.calls.followUp.length === 0 && followBox().value === '等待本轮结束后的追问', 'Enter cannot submit or discard a running-task draft')
+  ok(sendingHint()?.textContent?.trim() === '执行中', '运行中 .followup-hint .is-live 仍精确显示「执行中」（快捷键提示不污染该节点）')
+  ok(!!byQuery('.wb-compose-running-tip'), '运行中快捷键提示挂在 .is-live 的兄弟 span 上')
+  ok((followBox().placeholder ?? '').includes('执行中也可输入追问') && (followBox().placeholder ?? '').includes('Ctrl+Enter 立即发送'), '运行中 placeholder 声明双发送入口')
+  ok(sendLaterBtn()?.disabled === false, '运行中「完成后发送」可用（旧契约的禁用已放开）')
+  ok(sendNowBtn()?.disabled === false, '有 sessionId 时运行中「立即发送」可用')
   const states = byQuery('.wb-topo-stats')?.title ?? ''
   ok(states.includes('1 执行中') && states.includes('1 排队') && states.includes('1 等待启动'), 'Worker summary distinguishes running, queued and parked')
+
+  await keyOn(followBox(), 'Enter')
+  ok(bridge.calls.enqueueFollowUp.length === 1 && bridge.calls.enqueueFollowUp[0].taskId === 'taskA', 'Enter 把运行中的追问加入待发送队列')
+  ok(bridge.calls.followUp.length === 0 && followBox().value === '', '运行中 Enter 不走旧直发且加入后清空输入框')
+  ok(!!pendingTray() && trayItems().length === 1 && pendingTray().textContent.includes('等待本轮结束后的追问'), '待发送托盘出现并显示刚加入的条目')
+  ok(byQuery('.wb-pending-count')?.textContent === '1' && trayStatus() === '当前回合完成后自动按序发送', '托盘头部数量徽章与自动发送说明就位')
+
+  await typeInto(followBox(), '第二条待发送')
+  await keyOn(followBox(), 'Enter')
+  ok(bridge.calls.enqueueFollowUp.length === 2 && trayItems().length === 2, '第二条追问也按 FIFO 入队')
+
+  await typeInto(followBox(), '插队的紧急追问')
+  await keyOn(followBox(), 'Enter', { ctrlKey: true })
+  ok(bridge.calls.sendFollowUpNow.length === 1 && bridge.calls.sendFollowUpNow[0].input.content === '插队的紧急追问', 'Ctrl+Enter 立即发送直发输入框正文')
+  ok(followBox().value === '' && queuedCountOf('taskA') === 2, '立即发送后清空输入框且不触碰已有队列')
+  ok(container.textContent.includes('已中断当前回合'), '立即发送给出「已中断当前回合」轻提示')
+
+  await click(traySendButtons()[0])
+  ok(bridge.calls.sendFollowUpNow.length === 2 && !!bridge.calls.sendFollowUpNow[1].input.itemId, '托盘「立即发送」按 itemId 直发指定条目')
+  ok(queuedCountOf('taskA') === 1 && trayItems().length === 1, '发送后的条目移出队列')
+
+  await click(trayEditBtn())
+  ok(!!trayEditBox() && trayEditBox().value === '第二条待发送', '内联编辑打开并带出原文')
+  await typeInto(trayEditBox(), '第二条（已修订）')
+  await keyOn(trayEditBox(), 'Enter')
+  await act(async () => { await sleep(20) })
+  ok(bridge.calls.updatePendingFollowUp.length === 1 && bridge.calls.updatePendingFollowUp[0].content === '第二条（已修订）', 'Enter 保存内联编辑')
+  ok(!trayEditBox() && pendingTray().textContent.includes('第二条（已修订）'), '保存成功关闭编辑态且托盘正文已更新')
+
+  await click(trayEditBtn())
+  await typeInto(trayEditBox(), '改到一半又后悔')
+  await keyOn(trayEditBox(), 'Escape')
+  ok(!trayEditBox() && !pendingTray().textContent.includes('改到一半又后悔'), 'Escape 取消编辑且不落库')
+
+  // 切任务不串味：A 的编辑态打开时切到 B，编辑态与队列都不跟过去
+  await click(trayEditBtn())
+  ok(!!trayEditBox(), '重新打开 A 的内联编辑（切任务用例前置）')
+  await openTask('taskB')
+  ok(!trayEditBox() && !pendingTray(), '切到 B：A 的编辑态作废、A 的队列不可见')
+  ok(queuedCountOf('taskB') === 0, 'B 自己没有待发送队列')
+  await openTask('taskA')
+  ok(!!pendingTray() && trayItems().length === 1 && !trayEditBox(), '回到 A：队列还在（编辑态按瞬态会话作废，不自行重开）')
+
+  await click(trayRemoveBtn())
+  ok(queuedCountOf('taskA') === 0 && !pendingTray(), '单条移除后队列清空、托盘整体消失')
+
+  await typeInto(followBox(), '最后一条')
+  await keyOn(followBox(), 'Enter')
+  ok(!!pendingTray(), '再入队一条（清空用例前置）')
+  await click(byQuery('.wb-pending-clear'))
+  await act(async () => { await sleep(20) })
+  ok(bridge.calls.removePendingFollowUp.length === 2 && queuedCountOf('taskA') === 0 && !pendingTray(), '「清空」一次移除全部待发送')
   await unmount()
+}
+
+section('待发送托盘：排队中只入队不打断，终态 failed 显示暂停原因并允许手动补发')
+{
+  await mount('queued')
+  await openTask('taskA')
+  ok((followBox().placeholder ?? '').includes('排队中也可预先输入追问'), '排队中 placeholder 提示预输入')
+  ok(sendNowBtn() === undefined, '排队中不渲染「立即发送」按钮')
+  await typeInto(followBox(), '排队期间的预输入')
+  ok(sendLaterBtn()?.disabled === false, '排队中有草稿时「完成后发送」可用')
+  await keyOn(followBox(), 'Enter')
+  ok(bridge.calls.enqueueFollowUp.length === 1 && bridge.calls.followUp.length === 0 && bridge.calls.sendFollowUpNow.length === 0, '排队中 Enter 只入队，绝不直发')
+  ok(trayStatus() === '任务启动并完成后自动发送', '排队中托盘说明为「任务启动并完成后自动发送」')
+  await unmount()
+
+  await mount('failed', [], () => {
+    const task = bridge.store.tasks.find((item) => item.id === 'taskA')
+    task.pendingFollowUps = [
+      { id: 'pf_seed_1', content: '失败前遗留的追问', createdAt: 1_700_000_000_000, lastError: '自动发送失败（烟测）' },
+      { id: 'pf_seed_2', content: '接力阶段遗留', relay: true, createdAt: 1_700_000_000_001 }
+    ]
+  })
+  await openTask('taskA')
+  ok(!!byQuery('.wb-pending-tray.is-paused'), 'failed 任务的托盘处于暂停态（is-paused）')
+  ok(trayStatus() === '任务未正常完成，待发送已暂停，可手动立即发送', 'failed 显示精确的暂停原因')
+  ok(!!byQuery('.wb-pending-err') && byQuery('.wb-pending-err').textContent === '自动发送失败（烟测）', '条目 lastError 在正文下方展示')
+  ok(!!byQuery('.wb-pending-relay') && pendingTray().textContent.includes('接力阶段遗留'), 'relay 条目带「接力」徽章')
+  ok(traySendButtons()[0]?.disabled === false, '暂停条目可手动立即发送')
+  await click(traySendButtons()[0])
+  ok(bridge.calls.sendFollowUpNow.length === 1 && bridge.calls.sendFollowUpNow[0].input.itemId === 'pf_seed_1', '手动补发指定暂停条目')
+  ok(queuedCountOf('taskA') === 1 && trayItems().length === 1, '补发后剩余条目仍在托盘')
+  await unmount()
+}
+
+section('Follow-up guards and complete worker-result access')
+{
   await mount('done', ['done', 'done', 'failed', 'cancelled', 'done'])
   await openTask('taskA')
   ok(!byQuery('.wb-stage-body .workers-pane') && !byQuery('.worker-overview'), 'Worker list does not occupy the main reading column')

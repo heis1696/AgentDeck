@@ -2,7 +2,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
-import { isTaskEventDurable, isTaskStatus, isThinkingLevel, isThinkingSource, type Task, type TaskEvent, type IntegrationInfo, type ExecutionOwner, type TaskStatus, type TaskGitOperation } from '../shared/types'
+import { MAX_PENDING_FOLLOWUPS, MAX_PENDING_FOLLOWUP_CONTENT, isTaskEventDurable, isTaskStatus, isThinkingLevel, isThinkingSource, type PendingFollowUp, type Task, type TaskEvent, type IntegrationInfo, type ExecutionOwner, type TaskStatus, type TaskGitOperation } from '../shared/types'
 import { normalizeRelayConclusion } from '../shared/family'
 import { isTaskCouncilMeta } from '../shared/inner-council'
 import { normalizeUserQuestionRequest } from '../shared/user-question'
@@ -36,7 +36,7 @@ const TASK_INDEX_FIELDS = [
   'createdAt', 'startedAt', 'endedAt', 'result', 'error', 'failure', 'attempt',
   'roundsUsed', 'handoff', 'transfer', 'continuesFrom', 'familyId', 'relayConclusion', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked', 'dispatchHold', 'manualStartConfirmedAt', 'backgroundRunning', 'sessionId',
   'gitDiff', 'gitStat', 'gitSnapshot', 'usage', 'eventCount', 'unavailableReason', 'worktree', 'workVersion', 'dedupeKey',
-  'delegateSourceRunId', 'delegateDeliveredAt', 'delegateRejections', 'officeAgentId', 'meetingId', 'meetingTaskRole', 'council', 'terminatedRunId', 'pendingQuestion'
+  'delegateSourceRunId', 'delegateDeliveredAt', 'delegateRejections', 'officeAgentId', 'meetingId', 'meetingTaskRole', 'council', 'terminatedRunId', 'pendingQuestion', 'pendingFollowUps'
 ] as const
 
 /**
@@ -153,6 +153,37 @@ export function migrateTaskRecord(raw: unknown, sourceVersion = 0, now = Date.no
     } catch {
       delete out.pendingQuestion
     }
+  }
+  // 待发送追问队列清洗：非法元素整条丢弃（必填三项：非空 id / 非空 content / 正有限
+  // createdAt），可选字段（relay/updatedAt/lastError）只清洗自身不否决整条；按 id 去重
+  // （先到先得），上限 MAX_PENDING_FOLLOWUPS（保队头 FIFO 序）。清空或本就非数组一律
+  // 删除字段，不给索引留下空数组/半形隐式 schema。
+  if (Object.prototype.hasOwnProperty.call(out, 'pendingFollowUps')) {
+    const rawQueue = out.pendingFollowUps
+    if (Array.isArray(rawQueue)) {
+      const seenIds = new Set<string>()
+      const cleaned: PendingFollowUp[] = []
+      for (const entry of rawQueue) {
+        if (cleaned.length >= MAX_PENDING_FOLLOWUPS) break
+        if (!isJsonObject(entry)) continue
+        const id = typeof entry.id === 'string' ? entry.id.trim() : ''
+        const content = typeof entry.content === 'string' ? entry.content.trim().slice(0, MAX_PENDING_FOLLOWUP_CONTENT) : ''
+        const createdAt = entry.createdAt
+        if (!id || !content || typeof createdAt !== 'number' || !Number.isFinite(createdAt) || createdAt <= 0) continue
+        if (seenIds.has(id)) continue
+        seenIds.add(id)
+        cleaned.push({
+          id,
+          content,
+          createdAt,
+          ...(entry.relay === true ? { relay: true } : {}),
+          ...(typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt) && entry.updatedAt > 0 ? { updatedAt: entry.updatedAt } : {}),
+          ...(typeof entry.lastError === 'string' && entry.lastError.trim() ? { lastError: entry.lastError.trim().slice(0, 240) } : {})
+        })
+      }
+      if (cleaned.length) out.pendingFollowUps = cleaned
+      else delete out.pendingFollowUps
+    } else delete out.pendingFollowUps
   }
 
   // 办公室会话标记迁移（一次性）：officeAgentId 是本仓库新增字段，旧办公室单没有它。

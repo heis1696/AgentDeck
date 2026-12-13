@@ -1,5 +1,5 @@
-import { AGENT_THINKING_VALUES, BACKEND_IDS, THINKING_LEVELS, THINKING_SOURCES, type AgentThinking, type AppSettings, type Automation, type GoalAcceptancePatch, type GoalEvolutionPatch, type GoalPatchProvenance, type IssuePriority, type IssueStatus, type RunTrigger, type TaskStatus, type ThinkingLevel, type ThinkingSource } from '../shared/types'
-import type { GoalCheckpointInput, GoalCreateInput, GoalEvolveInput, IssueCreateInput, IssueForkInput, IssueTransferInput, IssueUpdatePatch, TaskCreateInput } from '../shared/contracts'
+import { AGENT_THINKING_VALUES, BACKEND_IDS, MAX_PENDING_FOLLOWUP_CONTENT, THINKING_LEVELS, THINKING_SOURCES, type AgentThinking, type AppSettings, type Automation, type GoalAcceptancePatch, type GoalEvolutionPatch, type GoalPatchProvenance, type IssuePriority, type IssueStatus, type RunTrigger, type TaskStatus, type ThinkingLevel, type ThinkingSource } from '../shared/types'
+import type { GoalCheckpointInput, GoalCreateInput, GoalEvolveInput, IssueCreateInput, IssueForkInput, IssueTransferInput, IssueUpdatePatch, PendingFollowUpAddInput, SendFollowUpNowInput, TaskCreateInput } from '../shared/contracts'
 import type { FamilyNoteAddInput, FamilyNoteDeleteInput, FamilyNoteToggleLockInput, FamilyNoteUpdateInput } from '../shared/family'
 import type { Agent } from './agents'
 import type { ApiPreset } from './presets'
@@ -530,6 +530,56 @@ export function parseFollowUpOptions(value: unknown): { relay?: boolean; collect
     ...(thinkingSource ? { thinkingSource } : {}),
     ...(thinkingReason ? { thinkingReason } : {}),
     ...(input.skipTriage === undefined ? {} : { skipTriage: booleanValue(input.skipTriage, 'skipTriage') })
+  }
+}
+
+// ---- 待发送追问（队列 + 立即发送）：IPC 边界校验。正文统一 trim 非空 + 钳制
+// MAX_PENDING_FOLLOWUP_CONTENT（与 store 迁移清洗同一上限），runner 侧再兜一道语义校验。
+
+/** 待发送追问正文：trim 非空、钳制上限（入队/编辑共用） */
+function parsePendingFollowUpContent(value: unknown, label: string): string {
+  return parseContent(value, label).slice(0, MAX_PENDING_FOLLOWUP_CONTENT)
+}
+
+/** tasks:followup-queue-add 入参（PendingFollowUpAddInput） */
+export function parsePendingFollowUpAdd(value: unknown): PendingFollowUpAddInput {
+  const input = record(value, '待发送参数')
+  assertKeys(input, ['content', 'relay'], '待发送参数')
+  return {
+    content: parsePendingFollowUpContent(input.content, '待发送内容'),
+    ...(input.relay !== undefined ? { relay: booleanValue(input.relay, 'relay') } : {})
+  }
+}
+
+/** tasks:followup-queue-update 入参（itemId + 正文） */
+export function parsePendingFollowUpUpdate(itemId: unknown, content: unknown): { itemId: string; content: string } {
+  return { itemId: parseId(itemId, 'itemId'), content: parsePendingFollowUpContent(content, '待发送内容') }
+}
+
+/** tasks:followup-queue-remove 入参（itemId 可省略 = 清空整条队列） */
+export function parsePendingFollowUpRemove(itemId: unknown): { itemId?: string } {
+  return itemId === undefined ? {} : { itemId: parseId(itemId, 'itemId') }
+}
+
+/** tasks:followup-send-now 入参（SendFollowUpNowInput）：content 与 itemId 二选一，
+ *  不可同时提供、也不可同时为空 */
+export function parseSendFollowUpNow(value: unknown): SendFollowUpNowInput {
+  const input = record(value, '立即发送参数')
+  assertKeys(input, ['content', 'itemId', 'relay', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage'], '立即发送参数')
+  const hasContent = input.content !== undefined
+  const hasItemId = input.itemId !== undefined
+  if (hasContent === hasItemId) throw new Error('content 与 itemId 必须二选一')
+  const thinking = optionalThinking(input.thinking, 'thinking')
+  const thinkingSource = optionalThinkingSource(input.thinkingSource, 'thinkingSource')
+  const thinkingReason = optionalString(input.thinkingReason, 'thinkingReason')?.slice(0, 120)
+  return {
+    ...(hasContent ? { content: parsePendingFollowUpContent(input.content, '待发送内容') } : {}),
+    ...(hasItemId ? { itemId: parseId(input.itemId, 'itemId') } : {}),
+    ...(input.relay !== undefined ? { relay: booleanValue(input.relay, 'relay') } : {}),
+    ...(thinking ? { thinking } : {}),
+    ...(thinkingSource ? { thinkingSource } : {}),
+    ...(thinkingReason ? { thinkingReason } : {}),
+    ...(input.skipTriage !== undefined ? { skipTriage: booleanValue(input.skipTriage, 'skipTriage') } : {})
   }
 }
 

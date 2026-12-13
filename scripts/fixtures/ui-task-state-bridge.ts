@@ -29,6 +29,14 @@ export interface TaskStateBridge {
     events: string[]
     followUp: Array<{ taskId: string; content: string; opts?: unknown }>
     rename: Array<{ taskId: string; title: string }>
+    /** 待发送队列：入队（input.content 为解析后的正文） */
+    enqueueFollowUp: Array<{ taskId: string; input: { content: string; relay?: boolean } }>
+    /** 待发送队列：内联编辑保存 */
+    updatePendingFollowUp: Array<{ taskId: string; itemId: string; content: string }>
+    /** 待发送队列：移除（itemId 缺省 = 清空全部） */
+    removePendingFollowUp: Array<{ taskId: string; itemId?: string }>
+    /** 立即发送：正文直发（content）或指定队列条目（itemId） */
+    sendFollowUpNow: Array<{ taskId: string; input: { content?: string; itemId?: string; relay?: boolean } }>
   }
   /** 每个任务的 events 读取延迟（ms）：制造「旧任务的快照晚于切任务回来」 */
   eventsDelay: Map<string, number>
@@ -71,7 +79,11 @@ const calls = {
   list: 0,
   events: [] as string[],
   followUp: [] as Array<{ taskId: string; content: string; opts?: unknown }>,
-  rename: [] as Array<{ taskId: string; title: string }>
+  rename: [] as Array<{ taskId: string; title: string }>,
+  enqueueFollowUp: [] as Array<{ taskId: string; input: { content: string; relay?: boolean } }>,
+  updatePendingFollowUp: [] as Array<{ taskId: string; itemId: string; content: string }>,
+  removePendingFollowUp: [] as Array<{ taskId: string; itemId?: string }>,
+  sendFollowUpNow: [] as Array<{ taskId: string; input: { content?: string; itemId?: string; relay?: boolean } }>
 }
 
 /** 任务 id → 事件列表（读取时返回副本） */
@@ -84,6 +96,16 @@ let goalsDelayMs = 0
 let meetingCreateError: string | null = null
 
 const tasksOf = () => store.tasks
+
+let pendingSeq = 0
+/** 改任务并按主进程契约广播 task:updated（目录与详情页据此刷新） */
+const mutateTask = (taskId: string, mutate: (task: Task) => void): Task | null => {
+  const task = tasksOf().find((candidate) => candidate.id === taskId)
+  if (!task) return null
+  mutate(task)
+  for (const listener of listeners.taskUpdated) listener({ ...task })
+  return task
+}
 
 const makeTask = (seed: TaskStateTaskSeed): Task => ({
   id: seed.id,
@@ -161,10 +183,15 @@ const bridgeMock: TaskStateBridge = {
     store.goals = []
     store.meetings = []
     seq = 0
+    pendingSeq = 0
     calls.list = 0
     calls.events.length = 0
     calls.followUp.length = 0
     calls.rename.length = 0
+    calls.enqueueFollowUp.length = 0
+    calls.updatePendingFollowUp.length = 0
+    calls.removePendingFollowUp.length = 0
+    calls.sendFollowUpNow.length = 0
     events.clear()
     eventsDelay.clear()
     issueUpdateDelay.clear()
@@ -202,6 +229,51 @@ const api = {
       calls.followUp.push({ taskId, content, opts })
       if (!holdFollowUps) return settle({ ok: true })
       return new Promise<{ ok: boolean; error?: string }>((resolve) => { pendingFollowUps.push({ resolve }) })
+    },
+    enqueueFollowUp: (taskId: string, input: { content: string; relay?: boolean }) => {
+      calls.enqueueFollowUp.push({ taskId, input })
+      const task = tasksOf().find((candidate) => candidate.id === taskId)
+      if (!task) return settle({ ok: false, error: '任务不存在（烟测桥）' })
+      // 与主进程契约一致：运行/排队中入队；恰好已可续聊（终态）时直接发起追问
+      if (task.status === 'running' || task.status === 'queued') {
+        pendingSeq += 1
+        const item = { id: `pf_${pendingSeq}`, content: input.content, relay: input.relay, createdAt: Date.now() }
+        task.pendingFollowUps = [...(task.pendingFollowUps ?? []), item]
+        for (const listener of listeners.taskUpdated) listener({ ...task })
+        return settle({ ok: true, queued: true, item })
+      }
+      return settle({ ok: true, dispatched: true })
+    },
+    updatePendingFollowUp: (taskId: string, itemId: string, content: string) => {
+      calls.updatePendingFollowUp.push({ taskId, itemId, content })
+      const task = tasksOf().find((candidate) => candidate.id === taskId)
+      const item = task?.pendingFollowUps?.find((entry) => entry.id === itemId)
+      if (!task || !item) return settle({ ok: false, error: '待发送条目不存在（烟测桥）' })
+      mutateTask(taskId, (target) => {
+        const found = target.pendingFollowUps?.find((entry) => entry.id === itemId)
+        if (found) { found.content = content; found.updatedAt = Date.now() }
+      })
+      return settle({ ok: true })
+    },
+    removePendingFollowUp: (taskId: string, itemId?: string) => {
+      calls.removePendingFollowUp.push({ taskId, itemId })
+      const task = tasksOf().find((candidate) => candidate.id === taskId)
+      if (!task) return settle({ ok: false, error: '任务不存在（烟测桥）' })
+      mutateTask(taskId, (target) => {
+        target.pendingFollowUps = itemId ? (target.pendingFollowUps ?? []).filter((entry) => entry.id !== itemId) : []
+      })
+      return settle({ ok: true })
+    },
+    sendFollowUpNow: (taskId: string, input: { content?: string; itemId?: string; relay?: boolean }) => {
+      calls.sendFollowUpNow.push({ taskId, input })
+      const task = tasksOf().find((candidate) => candidate.id === taskId)
+      if (!task) return settle({ ok: false, error: '任务不存在（烟测桥）' })
+      if (input.itemId && task.pendingFollowUps?.some((entry) => entry.id === input.itemId)) {
+        mutateTask(taskId, (target) => {
+          target.pendingFollowUps = (target.pendingFollowUps ?? []).filter((entry) => entry.id !== input.itemId)
+        })
+      }
+      return settle({ ok: true, interrupted: task.status === 'running' })
     },
     rename: (taskId: string, title: string) => {
       calls.rename.push({ taskId, title })

@@ -988,7 +988,9 @@ export class GoalController {
         && candidate.issueId === goal.issueId
         && (candidate.trigger === 'handoff' || candidate.goalId === goal.id)
       )
-      if (next && previousTaskId === task.id && !hasHandoff) void this.triggerContinue(next.id, task.id, parsed)
+      // 用户排队的待发送追问优先：先让队列跑完，本轮 Goal 续轮暂缓（下一轮评估会再触发）
+      const hasPendingFollowUp = (task.pendingFollowUps?.length ?? 0) > 0
+      if (next && previousTaskId === task.id && !hasHandoff && !hasPendingFollowUp) void this.triggerContinue(next.id, task.id, parsed)
     }
     return decision
   }

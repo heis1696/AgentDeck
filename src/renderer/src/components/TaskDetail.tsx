@@ -27,7 +27,7 @@ import {
   X,
   Zap
 } from 'lucide-react'
-import type { Goal, Task } from '../../../shared/types'
+import type { Goal, PendingFollowUp, Task } from '../../../shared/types'
 import type { AgentInfo } from '../../../shared/contracts'
 import type { Meeting } from '../../../shared/meeting'
 import type { InnerCouncilRecord } from '../../../shared/inner-council'
@@ -86,6 +86,9 @@ function nodeStatusTone(status: string): string {
   if (status === 'cancelled') return 'cancelled'
   return 'queued'
 }
+
+/** 稳定空数组引用：保证 TaskComposer 的 memo 在无待发送时不因每次渲染换引用而失效 */
+const EMPTY_PENDING_FOLLOWUPS: readonly PendingFollowUp[] = []
 
 export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[]; onSelect: (id: string) => void }) {
   const rootTask = useMemo(() => walkToRootTask(task, tasks), [task, tasks])
@@ -1331,6 +1334,11 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
             rootStatus={rootTask.status}
             rootAgentId={rootTask.agentId}
             rootThinking={rootTask.thinking}
+            rootBackend={rootTask.backend}
+            rootSessionId={rootTask.sessionId}
+            rootPendingFollowUps={rootTask.pendingFollowUps ?? EMPTY_PENDING_FOLLOWUPS}
+            rootHasPendingQuestion={rootTask.pendingQuestion?.status === 'pending'}
+            rootHasHandoff={relays.some((entry) => entry.task.continuesFrom === rootId)}
             agents={agents}
             skills={skills}
             onSentFollowUp={onSentFollowUp}
