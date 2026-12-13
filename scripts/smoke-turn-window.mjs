@@ -108,6 +108,19 @@ assert.equal(capped, 52, `折叠后头尾共 52 行（got ${capped}）`)
 await act(async () => { worklog.querySelector('.worklog-expand').dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
 assert.equal(lineCount(), 300, '点开显示全部后 300 行')
 
+// 7) 本地时钟渲染：.log-line .ts 显示本地 HH:mm:ss（旧实现是 UTC toISOString，差 8 小时），title 带本地完整日期时间
+const pad2 = (n) => String(n).padStart(2, '0')
+const expectedClock = (ts) => { const d = new Date(ts); return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}` }
+const expectedFull = (ts) => `${new Date(ts).getFullYear()}-${pad2(new Date(ts).getMonth() + 1)}-${pad2(new Date(ts).getDate())} ${expectedClock(ts)}`
+const clockedTurn = logHost.querySelector('.turn')
+const workEvents = turns[Number(clockedTurn.dataset.turnIdx)].items[0].work
+const tsNodes = clockedTurn.querySelectorAll('.log-line .ts')
+assert.equal(tsNodes.length, 300, '展开后每条工作行都有时间戳')
+for (let i = 0; i < tsNodes.length; i++) {
+  assert.equal(tsNodes[i].textContent, expectedClock(workEvents[i].ts), `第 ${i} 行时间戳为本地 HH:mm:ss`)
+  assert.equal(tsNodes[i].getAttribute('title'), expectedFull(workEvents[i].ts), `第 ${i} 行时间戳 title 为本地完整日期时间`)
+}
+
 // 6) 页内搜索（切任务前——此时树挂的是 spy onNavigate）：数据层匹配含未渲染回合，Enter 跳转走扩窗路径
 await act(async () => { logHost.querySelector('.chat-search-trigger').dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
 const searchInput = logHost.querySelector('.chat-search-bar input')
@@ -132,6 +145,24 @@ await act(async () => {
 assert.equal(renderedTurns().length, 30, '切任务后窗口重置回 30')
 const worklogAfterSwitch = logHost.querySelector('.worklog')
 assert.equal(worklogAfterSwitch.querySelectorAll('.log-line').length, 52, '切任务后 worklog 折叠状态重置（showAll 不跨任务继承）')
+
+// 8) 回合真实起始时间：纯文本无 work、带 startedAt 的回合，页眉 .turn-time 正常展示本地时间
+const startedAtTs = now - 5000
+const startedTurn = {
+  userText: '纯文本回合（无工具调用）', firstSeq: 1, sysNotes: [], usage: null,
+  done: true, streamed: '', startedAt: startedAtTs,
+  items: [{ type: 'final', text: '直接回答，不经过工作过程。' }]
+}
+await act(async () => {
+  reactRoot.render(createElement(TurnTimeline, {
+    task: { ...task, id: 't3' }, turns: [startedTurn], activeNav: 0, following: true,
+    onFollowLatest: () => {}, onNavigate: () => {}, onRewind: () => {}, logRef: { current: null }, onScroll: () => {}
+  }))
+})
+const turnTimeEl = logHost.querySelector('.turn-time')
+assert.ok(turnTimeEl, '纯文本回合（无 work）靠 startedAt 渲染页眉时间')
+assert.equal(turnTimeEl.textContent, expectedClock(startedAtTs).slice(0, 5), '.turn-time 正文为本地 HH:mm')
+assert.equal(turnTimeEl.getAttribute('title'), expectedFull(startedAtTs), '.turn-time title 为本地完整日期时间')
 
 await act(async () => { reactRoot.unmount() })
 console.log('✅ TURN WINDOW SMOKE PASSED: 500 回合窗口化渲染 30、扩窗/跳转旧回合/长 worklog 折叠全过')

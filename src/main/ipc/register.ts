@@ -2,6 +2,7 @@ import type { IpcContext } from './context'
 import { registerAgyAccountIpc } from './agy-account'
 import { registerCatalogIpc } from './catalog'
 import { registerExtensionsIpc } from './extensions'
+import { registerFamilyNoteIpc } from './family-notes'
 import { registerGoalIpc } from './goals'
 import { registerMeetingIpc } from './meetings'
 import { registerCouncilIpc } from './councils'
@@ -21,6 +22,7 @@ export function registerIpcHandlers(ctx: IpcContext) {
   registerCouncilIpc(ctx)
   registerTaskIpc(ctx)
   registerIssueIpc(ctx)
+  registerFamilyNoteIpc(ctx)
   registerCatalogIpc(ctx)
   registerSkillsIpc(ctx)
   registerExtensionsIpc(ctx)

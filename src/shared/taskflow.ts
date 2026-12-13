@@ -98,6 +98,34 @@ export function taskStatusToRunStatus(status: TaskStatus): RunStatus {
   return 'error'
 }
 
+/**
+ * 单次执行的真实挂钟耗时（ms）：
+ * - 运行中/排队中（尚无终态结束戳）不返回伪耗时（避免透出前一次 Run 残留的 usage.durationMs）；
+ * - 合法起止时间戳齐全时一律取 end - start（与 ElapsedTime 挂钟口径一致，多轮委派不漏等待、
+ *   续聊不叠加历次 Run 耗时，同时覆盖 dsh 等不上报 usage.durationMs 的后端）；
+ * - 仅缺起止戳的历史/合成记录回退显式 durationMs 或 usage.durationMs。
+ */
+export function resolveExecutionDurationMs(record: {
+  status?: TaskStatus | RunStatus
+  startedAt?: number
+  finishedAt?: number
+  endedAt?: number
+  durationMs?: number
+  usage?: { durationMs?: number }
+}): number | undefined {
+  if (record.status === 'running' || record.status === 'queued') return undefined
+  const start = record.startedAt
+  const end = record.finishedAt ?? record.endedAt
+  if (
+    typeof start === 'number' && Number.isFinite(start) && start > 0
+    && typeof end === 'number' && Number.isFinite(end) && end >= start
+  ) {
+    return end - start
+  }
+  const explicit = record.durationMs ?? record.usage?.durationMs
+  return typeof explicit === 'number' && Number.isFinite(explicit) && explicit > 0 ? explicit : undefined
+}
+
 /** Project a compatibility Task into one concrete execution record. */
 export function executionRecordFromTask(task: Task): ExecutionRecord {
   return {
@@ -110,7 +138,7 @@ export function executionRecordFromTask(task: Task): ExecutionRecord {
     status: taskStatusToRunStatus(task.status),
     startedAt: task.startedAt,
     finishedAt: task.endedAt,
-    durationMs: task.usage?.durationMs,
+    durationMs: resolveExecutionDurationMs(task),
     usage: task.usage,
     transcriptEventCount: task.eventCount,
     ...(task.goalId ? { goalId: task.goalId } : {}),

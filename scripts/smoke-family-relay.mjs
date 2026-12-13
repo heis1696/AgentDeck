@@ -1,0 +1,578 @@
+// 家族接力专项冒烟（纯本地、不调外部模型 API）：阶段 1 子单 B + 主进程粘合的验收面。
+// 覆盖四大块：
+//   1. familyId 统一推导与继承（接力/转接/委派子单/脑内会议/Fork 分叉）；
+//   2. FamilyNoteStore 全权限矩阵（用户锁、队长改删、队员追加、30 条上限、Fork 拷贝隔离、孤儿回收）；
+//   3. 接力显式收官（MCP 工具动态裁剪+二次强校验、Prompt <relay-conclusion> 解析/防复述/剥离、
+//      接力优先忽略收官、followUp/retry 清旧收官、原始总任务坐标注入）；
+//   4. 家族备注注入与运行中版本热更新（首条全量注入、只读角色无写工具、followUp/sendTurn 增量、自写不回灌）。
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { build } from 'esbuild'
+import { pathToFileURL } from 'node:url'
+
+const root = path.resolve(import.meta.dirname, '..')
+const bundleDir = path.join(root, 'out', 'smoke-family-relay')
+fs.mkdirSync(bundleDir, { recursive: true })
+const bundle = async (source, name) => {
+  const outfile = path.join(bundleDir, name)
+  await build({ entryPoints: [path.join(root, source)], outfile, bundle: true, platform: 'node', format: 'cjs', target: 'node18', external: ['electron'], logLevel: 'silent' })
+  return import(pathToFileURL(outfile).href)
+}
+
+const [family, { FamilyNoteStore, pruneOrphanFamilyNotes }, rc, p, mcpMod, { TaskStore }, { TaskRunner }] = await Promise.all([
+  bundle('src/shared/family.ts', 'family.cjs'),
+  bundle('src/main/family-notes.ts', 'family-notes.cjs'),
+  bundle('src/main/relay-conclusion.ts', 'relay-conclusion.cjs'),
+  bundle('src/main/prompts/index.ts', 'prompts.cjs'),
+  bundle('src/main/mcp-delegation-server.ts', 'mcp-server.cjs'),
+  bundle('src/main/store.ts', 'store.cjs'),
+  bundle('src/main/runner.ts', 'runner.cjs')
+])
+
+let failures = 0
+const check = (cond, label) => {
+  console.log(`  ${cond ? 'OK' : 'FAIL'} ${label}`)
+  if (!cond) failures++
+}
+const wait = (ms) => new Promise((r) => setTimeout(r, ms))
+
+// 共享备注作者（§6 Runner e2e 复用）
+const user = { type: 'user', name: '用户' }
+
+async function waitForStatus(store, taskId, statuses, timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const task = store.get(taskId)
+    if (task && statuses.includes(task.status)) return task
+    await wait(30)
+  }
+  throw new Error(`timeout waiting for ${taskId} to reach ${statuses.join('/')}, current=${store.get(taskId)?.status}`)
+}
+
+async function mcpPost(endpoint, body, tokenOverride) {
+  const res = await fetch(endpoint.url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...(tokenOverride === null ? {} : { Authorization: `Bearer ${tokenOverride ?? endpoint.token}` }) },
+    body: JSON.stringify(body)
+  })
+  const text = await res.text()
+  return { status: res.status, headers: res.headers, json: text ? JSON.parse(text) : null }
+}
+
+async function mcpList(endpoint, id = 1) {
+  const res = await mcpPost(endpoint, { jsonrpc: '2.0', id, method: 'tools/list' })
+  return (res.json?.result?.tools ?? []).map((t) => t.name)
+}
+
+async function mcpCall(endpoint, name, args = {}, id = 10) {
+  const res = await mcpPost(endpoint, { jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })
+  const rawText = res.json?.result?.content?.[0]?.text
+  return { isError: res.json?.result?.isError === true, payload: rawText ? JSON.parse(rawText) : res.json }
+}
+
+// 基础快照（满足 buildToolDefinitions / executeToolCall 的全部读取点）
+const baseSnapshot = (overrides = {}) => ({
+  taskId: 't', title: 'T', roleKind: 'leader', workspaceKind: 'main-workspace', workdir: '',
+  subordinates: [], consultPeers: [], remainingRounds: 3, currentDepth: 0, maxDepth: 3,
+  spawnsSuspended: false, canConsult: false, canInvestigate: false, canHandoff: true,
+  ...overrides
+})
+const minimalBinding = (taskId, snapshotOverrides, extra = {}) => ({
+  taskId,
+  runId: 'run_' + taskId,
+  isActive: () => true,
+  getInstructions: () => '',
+  getContextSnapshot: () => baseSnapshot({ taskId, ...snapshotOverrides }),
+  ...extra
+})
+
+// ================= 1. familyId 统一推导与继承 =================
+console.log('1. familyId 统一推导与继承：')
+{
+  const first = { id: 't1', issueId: 'iss_F' }
+  const relay2 = { id: 't2', continuesFrom: 't1' }
+  const relay3 = { id: 't3', continuesFrom: 't2' }
+  const transferred = { id: 't4', continuesFrom: 't3', transfer: { fromAgentName: 'A', toAgentName: 'B', fromBackend: 'claude', toBackend: 'codex', reason: '换队长' } }
+  const child = { id: 'c1', parentTaskId: 't4' }
+  const grand = { id: 'g1', parentTaskId: 'c1' }
+  const councilMember = { id: 'm1', meetingId: 'mt_9' }
+  const fork = { id: 'fk1', issueId: 'iss_FORK' }
+  const orphan = { id: 'bare' }
+  const pinned = { id: 'p1', familyId: 'iss_Z', issueId: 'iss_F' }
+  const byId = family.buildTaskLookup([first, relay2, relay3, transferred, child, grand, councilMember, fork, orphan, pinned])
+  const meetings = new Map([['mt_9', { id: 'mt_9', issueId: 'iss_F' }]])
+  check(family.resolveFamilyId(first, byId, meetings) === 'iss_F', '首棒：familyId = 根 Issue')
+  check(family.resolveFamilyId(relay2, byId, meetings) === 'iss_F', '接力第 2 棒：沿 continuesFrom 继承')
+  check(family.resolveFamilyId(relay3, byId, meetings) === 'iss_F', '接力第 3 棒：跨多棒回溯同族')
+  check(family.resolveFamilyId(transferred, byId, meetings) === 'iss_F', '跨队长转接：同 Issue 同族')
+  check(family.resolveFamilyId(child, byId, meetings) === 'iss_F', '委派子单：沿 parentTaskId 继承')
+  check(family.resolveFamilyId(grand, byId, meetings) === 'iss_F', '二层委派子单：逐级回溯同族')
+  check(family.resolveFamilyId(councilMember, byId, meetings) === 'iss_F', '脑内会议成员：经 meetingId 归族到关联 Issue')
+  check(family.resolveFamilyId(fork, byId, meetings) === 'iss_FORK', 'Fork：独立新 Issue = 新家族')
+  check(family.resolveFamilyId(orphan, byId, meetings) === 'iss_bare', '无 Issue 兜底：iss_<taskId>')
+  check(family.resolveFamilyId(pinned, byId, meetings) === 'iss_Z', '显式 familyId 短路优先')
+  const ids = family.collectFamilyTaskIds(relay3, [first, relay2, relay3, transferred, child, grand, councilMember, fork], meetings)
+  check(['t1', 't2', 't3', 't4', 'c1', 'g1', 'm1'].every((id) => ids.includes(id)) && !ids.includes('fk1'),
+    'collectFamilyTaskIds：接力/转接/子单/会议全收，Fork 不入族')
+}
+
+// ================= 2. FamilyNoteStore 全权限矩阵 =================
+console.log('2. FamilyNoteStore 全权限矩阵：')
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fr-notes-'))
+  const notes = new FamilyNoteStore(dir)
+  const user = { type: 'user', name: '用户' }
+  const leader = { type: 'leader', name: 'Boss', taskId: 'tL', issueId: 'iss_F', stageLabel: '第 2 棒' }
+  const worker = { type: 'worker', name: 'W1', taskId: 'tW' }
+
+  const n1 = notes.add('fam_1', '用户契约：API 只走 v2', user)
+  check(n1.ok && n1.note?.locked === true && n1.snapshot?.version === 1, '用户新增：默认锁定 + 版本递增')
+  const n2 = notes.add('fam_1', '接口发现：/v2/enroll 需带租户头', leader)
+  check(n2.ok && n2.note?.locked === undefined && n2.note?.authorType === 'leader' && n2.note?.stageLabel === '第 2 棒', '队长新增：不锁定且作者元信息齐')
+  check(notes.snapshot('fam_1').version === 2 && notes.snapshot('fam_1').notes.length === 2, '快照版本与条数一致')
+
+  const updLocked = notes.update('fam_1', n1.note.id, '队长想改用户契约', leader)
+  check(!updLocked.ok && updLocked.code === 'locked', '队长改用户锁定条目：拒绝（locked）')
+  const delLocked = notes.remove('fam_1', n1.note.id, leader)
+  check(!delLocked.ok && delLocked.code === 'locked', '队长删用户锁定条目：拒绝（locked）')
+  const updOwn = notes.update('fam_1', n2.note.id, '接口发现：/v2/enroll 需带租户头（已复核）', leader)
+  check(updOwn.ok && updOwn.note?.content.includes('已复核') && updOwn.note?.updatedBy === 'Boss', '队长改自己非锁条目：成功 + updatedBy 留痕')
+  const delOwn = notes.remove('fam_1', n2.note.id, leader)
+  check(delOwn.ok && notes.snapshot('fam_1').notes.length === 1, '队长删自己非锁条目：成功')
+
+  const wAdd = notes.add('fam_1', '子单发现：构建脚本必须用 pnpm', worker)
+  check(wAdd.ok && wAdd.note?.authorType === 'worker', '队员追加：成功')
+  const wUpd = notes.update('fam_1', wAdd.note.id, '队员想改', worker)
+  check(!wUpd.ok && wUpd.code === 'forbidden', '队员修改：拒绝（forbidden）')
+  const wDel = notes.remove('fam_1', wAdd.note.id, worker)
+  check(!wDel.ok && wDel.code === 'forbidden', '队员删除：拒绝（forbidden）')
+
+  const unlock = notes.toggleLock('fam_1', n1.note.id, false, user)
+  check(unlock.ok && unlock.note?.locked === undefined, '用户解锁：成功')
+  const updAfterUnlock = notes.update('fam_1', n1.note.id, '用户契约：API 只走 v2（用户允许修订）', leader)
+  check(updAfterUnlock.ok, '解锁后队长可修改')
+  const lockAgain = notes.toggleLock('fam_1', n1.note.id, true, leader)
+  check(!lockAgain.ok && lockAgain.code === 'forbidden', '锁定/解锁仅用户可调（队长 forbidden）')
+
+  // 30 条上限（fam_limit 从零开始灌满）
+  for (let i = 0; i < 30; i++) {
+    const r = notes.add('fam_limit', `条目 ${i}`, leader)
+    if (!r.ok) { check(false, `灌装第 ${i + 1} 条失败`); break }
+  }
+  const over = notes.add('fam_limit', '第 31 条', leader)
+  check(!over.ok && over.code === 'limit-reached', `30 条上限：第 31 条拒绝（limit-reached）`)
+
+  // Fork copyFamily 隔离拷贝
+  const copied = notes.copyFamily('fam_1', 'fam_fork')
+  check(!!copied && copied.notes.length === notes.snapshot('fam_1').notes.length, 'Fork 拷贝：条数一致')
+  check(copied.notes.every((n) => n.familyId === 'fam_fork') && copied.notes.some((n, i) => n.id !== notes.snapshot('fam_1').notes[i].id), 'Fork 拷贝：familyId 改写 + 新 noteId')
+  notes.add('fam_1', '拷贝后原家族新增', leader)
+  check(notes.snapshot('fam_fork').notes.length === copied.notes.length, '两家族独立演进互不污染')
+  check(notes.copyFamily('fam_empty_never_written', 'fam_x') === null, '原家族无备注：copyFamily 返回 null')
+
+  // 物理回收：家族有存活 Task/Issue 时不回收；全空时物理销毁
+  notes.add('iss_p', '待回收家族的备注', user)
+  const liveTask = { id: 'pt', issueId: 'iss_p' }
+  const liveIssue = { id: 'iss_p' }
+  check(pruneOrphanFamilyNotes(['iss_p'], [liveTask], [liveIssue], notes).length === 0, '家族仍有存活记录：不回收')
+  check(pruneOrphanFamilyNotes(['iss_p'], [], [], notes, () => {}).includes('iss_p'), '家族全空：物理回收')
+  check(notes.snapshot('iss_p').notes.length === 0, '回收后快照为空（文件已销毁）')
+
+  // 空家族 snapshot 不落盘、坏 familyId 安全
+  check(notes.snapshot('fam_1').familyId === 'fam_1', 'snapshot 正常返回')
+  check(pruneOrphanFamilyNotes(['../escape'], [], [], notes).length === 0, '路径穿越 familyId：安全忽略')
+}
+
+// ================= 3. relay-conclusion 解析器 =================
+console.log('3. relay-conclusion 解析器：')
+{
+  const basic = '阶段 2/4 完成。\n<relay-conclusion STATUS="All_Done" completed="阶段1;阶段2；阶段1" remaining="阶段3|阶段4">四个阶段全部交付，验收全绿</relay-conclusion>'
+  const c1 = rc.parseRelayConclusion(basic)
+  check(!!c1 && c1.status === 'all_done' && c1.summary.includes('验收全绿'), '解析：属性任意序 + 大小写宽容')
+  check(c1?.completedPhases?.join(',') === '阶段1,阶段2' && c1?.remainingPhases?.join(',') === '阶段3,阶段4', '阶段清单：;/；/| 分隔去重修剪')
+  const single = rc.parseRelayConclusion("<relay-conclusion status='paused'>等待用户确认方案</relay-conclusion>")
+  check(single?.status === 'paused' && single?.summary === '等待用户确认方案', '单引号属性 + 无可选阶段')
+  check(rc.parseRelayConclusion('<relay-conclusion status="stopped">非法状态</relay-conclusion>') === null, '非法 status：拒绝')
+  check(rc.parseRelayConclusion('<relay-conclusion status="all_done"></relay-conclusion>') === null, '空 summary：拒绝')
+  check(rc.parseRelayConclusion('我想输出 <relay-conclusion status="paused">但忘了闭合') === null, '未闭合：拒绝')
+  // 围栏跳过
+  const fenced = '汇报：\n```\n<relay-conclusion status="all_done">围栏里的示例不是收官</relay-conclusion>\n```\n以上。'
+  check(rc.parseRelayConclusion(fenced) === null, '围栏代码块内标签：跳过')
+  const fencedPlusReal = '```\n<relay-conclusion status="paused">围栏示例</relay-conclusion>\n```\n真正收官：<relay-conclusion status="blocked">缺凭据受阻</relay-conclusion>'
+  check(rc.parseRelayConclusion(fencedPlusReal)?.status === 'blocked', '围栏外真实标签：仍可命中')
+  // 防复述：示例原样 + 整条 CHECK_CUE 都不触发
+  check(rc.parseRelayConclusion(`结论：${p.RELAY_CONCLUSION_EXAMPLE}`) === null, '示例指纹：逐字复述不触发收官')
+  check(rc.parseRelayConclusion(p.RELAY_CHECK_REMAINING_CUE) === null, 'CHECK_CUE 全文（内嵌示例）：不触发收官')
+  // 多源合并
+  check(rc.parseRelayConclusionMerged('', '第一源无标记', basic)?.summary.includes('验收全绿'), 'merged：多源取第一个命中')
+  check(rc.parseRelayConclusionMerged('', '') === null, 'merged：全空返回 null')
+  // 同源剥离
+  const stripped = rc.stripRelayConclusion(basic)
+  check(!stripped.includes('<relay-conclusion') && stripped.includes('阶段 2/4 完成。'), 'strip：标签剥离、正文保留、不留残渣')
+  check(rc.stripRelayConclusion(`a\n${p.RELAY_CONCLUSION_EXAMPLE}\nb`).includes('a') && rc.stripRelayConclusion(`a\n${p.RELAY_CONCLUSION_EXAMPLE}\nb`).includes('b'), 'strip：示例回显同样剥离')
+  check(rc.stripRelayConclusion(fenced) === fenced.trimEnd() || rc.stripRelayConclusion(fenced).includes('```'), 'strip：围栏内容不误删')
+  // 时间线文案
+  check(rc.relayConclusionTimelineText({ status: 'all_done', summary: '全绿' }).startsWith('✅ 阶段接力收官：全部施工完成'), '时间线文案：all_done')
+  check(rc.relayConclusionTimelineText({ status: 'paused', summary: '等确认' }).startsWith('⏸ 阶段接力暂止'), '时间线文案：paused')
+  check(rc.relayConclusionTimelineText({ status: 'blocked', summary: '缺凭据' }).startsWith('⚠ 阶段接力受阻'), '时间线文案：blocked')
+  // normalize 兜底校验（runner 落盘前最后一道闸）
+  check(family.normalizeRelayConclusion({ status: 'all_done', summary: 'x', source: 'prompt' })?.source === 'prompt', 'normalize：prompt 源标记')
+  check(family.normalizeRelayConclusion({ status: 'bogus', summary: 'x' }) === null, 'normalize：非法输入拒绝')
+}
+
+// ================= 4. 提示词契约（handoff/host 增强） =================
+console.log('4. 提示词契约：')
+{
+  check(p.CONTINUE_BLOCK.includes('全局阶段进度') && p.CONTINUE_BLOCK.includes('剩余阶段概览'), 'CONTINUE_BLOCK：新增全局阶段进度要求')
+  check(p.CONTINUE_BLOCK.split('<continue').length - 1 === 1 && p.CONTINUE_BLOCK.includes('commit 09a47a4'), 'CONTINUE_BLOCK 既有红线：示例指纹 + 单一开标记不变')
+  check(p.HANDOFF_RECEIVE_CUE.startsWith('【系统·接力接收】'), 'HANDOFF_RECEIVE_CUE：标题前缀保持')
+  check(p.HANDOFF_RECEIVE_CUE.includes('agentdeck_conclude_relay') && p.HANDOFF_RECEIVE_CUE.includes('relay-conclusion') && p.HANDOFF_RECEIVE_CUE.includes('跨阶段总交付摘要'), 'HANDOFF_RECEIVE_CUE：收官申报要求（双模式）')
+  check(!/<relay-conclusion\s[^>]*>[\s\S]*<\/relay-conclusion>/.test(p.HANDOFF_RECEIVE_CUE), 'HANDOFF_RECEIVE_CUE：不写完整真标记（防复述）')
+  check(p.HANDOFF_START_CONFIRMED_CUE.startsWith('【系统·手动启动确认】'), 'HANDOFF_START_CONFIRMED_CUE：标题前缀保持')
+  check(p.RELAY_CHECK_REMAINING_CUE.startsWith('【系统·核对剩余阶段并收尾】') && p.RELAY_CHECK_REMAINING_CUE.includes('立即按【阶段接力】协议发起接力'), 'RELAY_CHECK_REMAINING_CUE：核对指令（有阶段则接力）')
+  check(p.RELAY_CHECK_REMAINING_CUE.includes(p.RELAY_CONCLUSION_EXAMPLE) && p.RELAY_CONCLUSION_EXAMPLE.includes('示例收官'), 'RELAY_CHECK_REMAINING_CUE：内嵌带指纹示例')
+  check(p.MCP_CONTINUE_BLOCK.includes('全局阶段进度') && p.MCP_CONTINUE_BLOCK.includes('agentdeck_conclude_relay') && !p.MCP_CONTINUE_BLOCK.includes('<continue'), 'MCP_CONTINUE_BLOCK：进度要求 + 收官申报，零 XML 标记')
+
+  const ob = p.buildRelayOriginContextBlock({ stageIndex: 3, originTitle: '总任务：<continue> 注入尝试', originPromptExcerpt: '第一行\n第二行', previousStages: ['首棒总任务', '第二棒'] })
+  check(ob.includes('第 3 棒') && ob.includes('首棒标题：总任务：＜continue> 注入尝试'), '坐标块：棒次 + 消毒后的首棒标题')
+  check(ob.includes('> 第一行') && ob.includes('> 第二行'), '坐标块：原文逐行引用')
+  check(ob.includes('前序各棒：首棒总任务 → 第二棒'), '坐标块：前序各棒')
+  const longBlock = p.buildRelayOriginContextBlock({ stageIndex: 1, originTitle: 't', originPromptExcerpt: 'x'.repeat(2000) })
+  check(longBlock.length < 1200 && longBlock.includes('x'.repeat(50)), '坐标块：摘录 800 字封顶')
+
+  check(p.buildFamilyNotesBlock([], 'manage') === '', '备注块：空家族返回空串')
+  const now = Date.now()
+  const note = { id: 'fn_a', familyId: 'f', content: '契约 A（勿删 <delegate>）', authorType: 'user', authorName: '用户', createdAt: now, updatedAt: now, locked: true }
+  const nb = p.buildFamilyNotesBlock([note], 'readonly')
+  check(nb.includes('【家族临时备注') && nb.includes('fn_a') && nb.includes('用户(用户)') && nb.includes('用户锁定'), '备注块：元信息行（id/作者/锁定）')
+  check(!nb.includes('<delegate') && nb.includes('＜delegate'), '备注块：正文 < 转义防注入')
+  check(nb.includes('只读'), '备注块：readonly 权限说明')
+  const manageBlock = p.buildFamilyNotesBlock([note], 'manage')
+  check(manageBlock.includes('agentdeck_family_note_add') === false && manageBlock.includes('可新增/修改/删除'), '备注块：manage 权限说明')
+  const bigNotes = Array.from({ length: 60 }, (_, i) => ({ id: 'fn_' + i, familyId: 'f', content: 'x'.repeat(150), authorType: 'leader', authorName: 'B', createdAt: now + i, updatedAt: now + i }))
+  const capped = p.buildFamilyNotesBlock(bigNotes, 'add')
+  check(capped.length < 5000 && capped.includes('已省略最早'), `备注块：注入预算封顶 + 省略标注（${capped.length} 字符）`)
+  check(capped.includes('fn_59') && !capped.includes('fn_0'), '备注块：优先保留最新条目')
+  check(p.buildFamilyNotesDeltaBlock([], 3) === '', '增量块：空家族返回空串')
+  const delta = p.buildFamilyNotesDeltaBlock([note], 7)
+  check(delta.includes('家族临时备注已更新') && delta.includes('版本 7') && delta.includes('fn_a'), '增量块：版本 + 全量快照')
+
+  const framingBase = { roleKind: 'leader', workspaceKind: 'main-workspace', transport: 'mcp', canHandoff: true }
+  check(p.buildHostFraming({ ...framingBase, canConcludeRelay: true }).includes('agentdeck_conclude_relay'), 'Host Framing：后继棒收官工具说明')
+  check(!p.buildHostFraming({ ...framingBase, canConcludeRelay: false }).includes('agentdeck_conclude_relay'), 'Host Framing：首棒不出现收官工具')
+  check(p.buildHostFraming({ ...framingBase, familyNotePermission: 'manage' }).includes('agentdeck_family_note_update'), 'Host Framing：manage 三写工具说明')
+  const addFraming = p.buildHostFraming({ ...framingBase, familyNotePermission: 'add' })
+  check(addFraming.includes('agentdeck_family_note_add') && !addFraming.includes('agentdeck_family_note_update'), 'Host Framing：add 只追加')
+  check(!p.buildHostFraming({ ...framingBase, familyNotePermission: 'readonly' }).includes('agentdeck_family_note_add') && p.buildHostFraming({ ...framingBase, familyNotePermission: 'readonly' }).includes('只读'), 'Host Framing：readonly 无写工具说明')
+  check(!p.buildHostFraming({ ...framingBase, familyNotePermission: 'none' }).includes('家族临时备注'), 'Host Framing：none 不注入备注段')
+}
+
+// ================= 5. MCP 工具动态注册 + 执行分支二次强校验 =================
+console.log('5. MCP 工具动态注册与二次强校验：')
+{
+  const server = new mcpMod.McpDelegationServer()
+  const notes = new FamilyNoteStore(fs.mkdtempSync(path.join(os.tmpdir(), 'fr-mcp-')))
+  const wiredNotes = {
+    add: (content) => notes.add('fam_mcp', content, { type: 'leader', name: 'Boss' }),
+    update: (noteId, content) => notes.update('fam_mcp', noteId, content, { type: 'leader', name: 'Boss' }),
+    remove: (noteId) => notes.remove('fam_mcp', noteId, { type: 'leader', name: 'Boss' })
+  }
+  const epFirst = await server.registerRun(minimalBinding('first_bat', { canConcludeRelay: false, familyNotePermission: 'manage', familyId: 'fam_mcp', stageLabel: undefined }, { familyNotes: wiredNotes }))
+  const epSucc = await server.registerRun(minimalBinding('succ', { canConcludeRelay: true, familyNotePermission: 'add', familyId: 'fam_mcp', stageLabel: '第 2 棒' }, { familyNotes: wiredNotes }))
+  const epReadonly = await server.registerRun(minimalBinding('council', { canConcludeRelay: false, familyNotePermission: 'readonly', familyId: 'fam_mcp' }, { familyNotes: wiredNotes }))
+  const epNoPort = await server.registerRun(minimalBinding('noport', { canConcludeRelay: true, familyNotePermission: 'manage', familyId: 'fam_mcp' }))
+
+  const namesFirst = await mcpList(epFirst)
+  const namesSucc = await mcpList(epSucc)
+  const namesRo = await mcpList(epReadonly)
+  const namesNoPort = await mcpList(epNoPort)
+  check(!namesFirst.includes('agentdeck_conclude_relay'), '首棒（canConcludeRelay=false）：不注册 conclude_relay')
+  check(namesFirst.includes('agentdeck_family_note_add') && namesFirst.includes('agentdeck_family_note_update') && namesFirst.includes('agentdeck_family_note_delete'), 'manage 权限 + 端口：注册全部写工具')
+  check(namesSucc.includes('agentdeck_conclude_relay'), '后继棒：注册 conclude_relay')
+  check(namesSucc.includes('agentdeck_family_note_add') && !namesSucc.includes('agentdeck_family_note_update') && !namesSucc.includes('agentdeck_family_note_delete'), 'add 权限：只注册追加工具')
+  check(!namesRo.includes('agentdeck_family_note_add') && !namesRo.includes('agentdeck_family_note_update') && !namesRo.includes('agentdeck_family_note_delete'), 'readonly（脑内会议/办公室）：不注册任何写工具')
+  check(!namesNoPort.includes('agentdeck_family_note_add'), '未挂 familyNotes 端口：不注册家族工具')
+
+  const rejectedFirst = await mcpCall(epFirst, 'agentdeck_conclude_relay', { status: 'all_done', summary: '首棒冒充收官' }, 20)
+  check(rejectedFirst.isError, '二次强校验：首棒调 conclude_relay 被拒')
+  const badStatus = await mcpCall(epSucc, 'agentdeck_conclude_relay', { status: 'done', summary: 'x' }, 21)
+  check(badStatus.isError, '二次强校验：非法 status 被拒')
+  const emptySummary = await mcpCall(epSucc, 'agentdeck_conclude_relay', { status: 'all_done', summary: '   ' }, 22)
+  check(emptySummary.isError, '二次强校验：空 summary 被拒')
+  const roAdd = await mcpCall(epReadonly, 'agentdeck_family_note_add', { content: '只读会话想写入' }, 23)
+  check(roAdd.isError, '二次强校验：readonly 调家族写工具被拒')
+  const succUpdate = await mcpCall(epSucc, 'agentdeck_family_note_update', { noteId: 'fn_x', content: 'y' }, 24)
+  check(succUpdate.isError, 'add 权限调 update：工具未注册被拒')
+
+  const okAdd = await mcpCall(epSucc, 'agentdeck_family_note_add', { content: '后继棒追加的接口发现' }, 25)
+  check(!okAdd.isError && okAdd.payload.ok === true && notes.snapshot('fam_mcp').notes.some((n) => n.content.includes('接口发现')), 'add 工具：写入成功落到 FamilyNoteStore')
+  const okConclude = await mcpCall(epSucc, 'agentdeck_conclude_relay', { status: 'all_done', summary: 'MCP 收官：三阶段全绿', completedPhases: ['阶段1', '阶段2'], remainingPhases: [] }, 26)
+  check(!okConclude.isError && okConclude.payload.accepted === true, '后继棒收官申报：受理')
+  const drained = server.drainRelayConclusion('succ')
+  check(drained?.status === 'all_done' && drained?.summary.includes('三阶段全绿') && drained?.completedPhases?.length === 2, 'drainRelayConclusion：取回收官申报')
+  check(server.drainRelayConclusion('succ') === null, 'drain 后清空（不重复消费）')
+  const again = await mcpCall(epSucc, 'agentdeck_conclude_relay', { status: 'paused', summary: '第二次申报' }, 27)
+  check(!again.isError && server.drainRelayConclusion('succ')?.status === 'paused', '同回合可覆盖申报（后写为准）')
+  server.drainTurnActions('succ')
+  check(server.drainRelayConclusion('succ') === null, 'drainTurnActions 同步重置收官台账')
+  await server.close()
+}
+
+// ================= 6. Runner 端到端（Prompt 模式收官 / 接力优先 / 清旧 / 坐标块 / 备注注入与热同步） =================
+console.log('6. Runner 端到端（Prompt 模式）：')
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'fr-runner-'))
+const store = new TaskStore(path.join(tmpRoot, 'store'))
+const notes = new FamilyNoteStore(path.join(tmpRoot, 'notes'))
+
+/** 脚本化假后端：start 记首条 prompt，send 记追问 content，回复按任务队列弹出。
+ *  接力后继由调度器自动拉起（taskId 不可预知）：promptRules 按 prompt 子串命中脚本。 */
+function makeScriptedBackend(queues, firstPrompts, sends, promptRules) {
+  const resolveQueue = (taskId, prompt) => {
+    if (queues.has(taskId)) return queues.get(taskId)
+    for (const [needle, q] of promptRules ?? []) {
+      if (prompt.includes(needle)) return q
+    }
+    return ['完成。']
+  }
+  return {
+    id: 'fake', label: 'Fake', supportsResume: true,
+    async probe() { return { ok: true, detail: 'fake' } },
+    async start({ prompt, events, turn, taskId }) {
+      firstPrompts.set(taskId, prompt)
+      const q = resolveQueue(taskId, prompt)
+      const text = q.length > 1 ? q.shift() : q[0]
+      setTimeout(() => {
+        events.onEvent({ ts: Date.now(), kind: 'final', text }, turn)
+        events.onTurnEnd({ response: text, ok: true }, turn)
+      }, 20)
+      return {
+        sessionId: 's_' + taskId, turnScoped: true,
+        async send(content, nextTurn) {
+          if (!sends.has(taskId)) sends.set(taskId, [])
+          sends.get(taskId).push(content)
+          const t = q.length > 1 ? q.shift() : q[0]
+          setTimeout(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: t }, nextTurn)
+            events.onTurnEnd({ response: t, ok: true }, nextTurn)
+          }, 20)
+        },
+        async stop() {}, async close() {}
+      }
+    }
+  }
+}
+
+const queues = new Map()
+const promptRules = new Map()
+const firstPrompts = new Map()
+const sends = new Map()
+const team = [{ id: 'L', name: 'Boss', backend: 'fake', role: '领队', systemPrompt: '', subordinates: [] }]
+const meetingsLookup = new Map([['mt_9', { id: 'mt_9', issueId: 'iss_M' }]])
+const runner = new TaskRunner(store, new Map([['fake', makeScriptedBackend(queues, firstPrompts, sends, promptRules)]]), () => ({ concurrency: 2, mode: 'yolo', notify: false, workerConcurrency: 2 }), () => {})
+runner.attachTeam(() => team)
+runner.attachFamilyNotes(notes)
+runner.attachMeetingsLookup(() => meetingsLookup)
+runner.attachContinue(({ sourceTaskId, issueId, brief, start }) => {
+  const source = store.get(sourceTaskId)
+  if (!source) return null
+  const t = store.create({ title: '▶ ' + brief.slice(0, 24), prompt: brief, workdir: source.workdir, backend: 'fake', agentId: 'L', issueId, trigger: 'handoff', continuesFrom: sourceTaskId, ...(start === 'parked' ? { parked: true } : {}) })
+  // 后继保持 queued：由冒烟显式配好回复脚本后再 enqueue，避免脚本竞态
+  return store.get(t.id)
+})
+
+{
+  // 6a. 首棒正常收尾（无收官语义）
+  const origin = store.create({ title: '总任务：三阶段施工', prompt: '阶段1：地基；阶段2：主体；阶段3：验收。全部完成才算整单完工。', workdir: '', backend: 'fake', agentId: 'L' })
+  store.update(origin.id, { issueId: 'iss_R' })
+  queues.set(origin.id, ['阶段1完成。'])
+  runner.enqueue(store.get(origin.id))
+  await waitForStatus(store, origin.id, ['done'])
+  check(!store.get(origin.id).relayConclusion, '首棒：无收官落盘')
+  check(!firstPrompts.get(origin.id).includes('原始总任务坐标'), '首棒：不注入原始总任务坐标块')
+
+  // 6b. 后继棒（第 2 棒）坐标块注入 + 首条家族备注注入
+  notes.add('iss_R', '家族契约：施工期间不重命名公共导出', user)
+  const succ1 = store.create({ title: '▶ 阶段2：主体', prompt: '阶段 2/3：主体施工；阶段1 已完成（commit abc）。', workdir: '', backend: 'fake', agentId: 'L', issueId: 'iss_R', trigger: 'handoff', continuesFrom: origin.id })
+  queues.set(succ1.id, ['主体完工，等你确认装修方案。<relay-conclusion status="paused" completed="阶段1;阶段2" remaining="阶段3">主体结构完工，暂止等待用户确认装修方案</relay-conclusion>'])
+  runner.enqueue(store.get(succ1.id))
+  await waitForStatus(store, succ1.id, ['done'])
+
+  const succ1Prompt = firstPrompts.get(succ1.id)
+  check(succ1Prompt.includes('【原始总任务坐标'), '后继首条消息：注入原始总任务坐标块')
+  check(succ1Prompt.includes('第 2 棒') && succ1Prompt.includes('首棒标题：总任务：三阶段施工'), '坐标块：棒次与首棒标题')
+  check(succ1Prompt.includes('> 阶段1：地基'), '坐标块：首棒原文逐行引用')
+  check(succ1Prompt.includes('【家族临时备注') && succ1Prompt.includes('施工期间不重命名公共导出'), '首条消息：家族备注全量注入')
+
+  // 6a'. 后继棒收官落盘（Prompt 模式）
+  const done1 = store.get(succ1.id)
+  check(done1.relayConclusion?.status === 'paused' && done1.relayConclusion.source === 'prompt', '后继棒：paused 收官落盘（Prompt 源）')
+  check(done1.relayConclusion?.summary.includes('暂止等待用户确认'), '收官摘要落盘')
+  check(done1.relayConclusion?.completedPhases?.join(',') === '阶段1,阶段2' && done1.relayConclusion?.remainingPhases?.join(',') === '阶段3', '收官阶段清单落盘')
+  check(!done1.result.includes('<relay-conclusion'), '结果文本：收官标签同源剥离不外漏')
+  const succ1Events = store.readEvents(succ1.id)
+  check(succ1Events.some((e) => e.text?.startsWith('⏸ 阶段接力暂止')), '时间线：⏸ 暂止状态事件')
+  check(succ1Events.some((e) => e.type === 'agentdeck.action' && e.data?.action?.kind === 'conclude_relay' && e.data.action.status === 'paused'), '协议动作：Prompt 路径补发 conclude_relay 卡片')
+
+  // 6c. 接力优先：同回合 <continue> + 收官 → 以接力为准忽略收官
+  // （简报指向新发现的阶段4，避开 repeatsHandoffPhase 的同阶段拦截——护栏本身已在 smoke:continue 覆盖）
+  // 接力后继由调度器自动拉起：先按 prompt 子串配好第 4 棒脚本（防建单竞态）
+  promptRules.set('阶段4：回归验收新增收尾项', [
+    '阶段4 回归验收完成。<relay-conclusion status="all_done" completed="阶段1;阶段2;阶段3;阶段4">四阶段全部交付，整单完工</relay-conclusion>',
+    '复核完成，验收清单无遗留问题。'
+  ])
+  const succ2 = store.create({ title: '▶ 阶段3：验收', prompt: '阶段 3/3（最终阶段）：验收施工。', workdir: '', backend: 'fake', agentId: 'L', issueId: 'iss_R', trigger: 'handoff', continuesFrom: succ1.id })
+  queues.set(succ2.id, ['验收中发现新增收尾项。<continue start="auto">阶段4：回归验收新增收尾项（阶段1~3 已完成，commit def）</continue>\n<relay-conclusion status="all_done">同回合冲突收官</relay-conclusion>'])
+  runner.enqueue(store.get(succ2.id))
+  await waitForStatus(store, succ2.id, ['done'])
+  const done2 = store.get(succ2.id)
+  const successorOf2 = store.list().find((t) => t.continuesFrom === succ2.id)
+  check(!!successorOf2 && successorOf2.trigger === 'handoff', '同回合双信号：接力照常创建后继')
+  check(!done2.relayConclusion, '接力优先：收官申报不落盘')
+  check(store.readEvents(succ2.id).some((e) => e.text?.includes('收官申报以接力为准忽略')), '时间线：接力优先忽略收官留痕')
+  check(!done2.result.includes('<relay-conclusion') && !done2.result.includes('<continue'), '冲突标签双双剥离不外漏')
+
+  // 后继的后继（第 4 棒）自动拉起并正常收官
+  await waitForStatus(store, successorOf2.id, ['done'])
+  const done3 = store.get(successorOf2.id)
+  check(done3.relayConclusion?.status === 'all_done' && done3.relayConclusion.completedPhases?.length === 4, '第 4 棒：all_done 收官落盘')
+  check(store.readEvents(successorOf2.id).some((e) => e.text?.startsWith('✅ 阶段接力收官：全部施工完成')), '时间线：✅ 全部施工完成事件')
+  check(firstPrompts.get(successorOf2.id).includes('第 4 棒') && firstPrompts.get(successorOf2.id).includes('前序各棒：▶ 阶段2：主体'), '坐标块：第 4 棒前序各棒链')
+
+  // 6d. followUp 清旧收官 + 运行中备注热同步（增量块）
+  notes.add('iss_R', '新约定：验收报告统一落 docs/acceptance.md', user)
+  const fu = await runner.followUp(successorOf2.id, '再复核一下验收清单', { collectFinal: true })
+  check(fu.ok && fu.finalText?.includes('复核完成'), 'followUp：成功返回')
+  check(store.get(successorOf2.id).relayConclusion === undefined, 'followUp 新运行：清掉旧收官声明')
+  const fuSend = (sends.get(successorOf2.id) ?? []).at(-1) ?? ''
+  check(fuSend.includes('【家族临时备注已更新') && fuSend.includes('验收报告统一落 docs/acceptance.md'), '热同步：followUp 消息附带备注增量块')
+  const fu2 = await runner.followUp(successorOf2.id, '继续', { collectFinal: true })
+  const fu2Send = (sends.get(successorOf2.id) ?? []).at(-1) ?? ''
+  check(fu2.ok && !fu2Send.includes('家族临时备注已更新'), '版本未变：不再重复附带增量块')
+
+  // 6e. 启动清旧收官（重跑路径：带旧收官声明的任务重新入队）
+  const stale = store.create({ title: '重跑清旧', prompt: '重跑验收', workdir: '', backend: 'fake', agentId: 'L', issueId: 'iss_R', continuesFrom: successorOf2.id, trigger: 'handoff', relayConclusion: { status: 'paused', summary: '旧收官', declaredAt: Date.now(), source: 'prompt' } })
+  queues.set(stale.id, ['重跑完成。'])
+  runner.enqueue(store.get(stale.id))
+  await waitForStatus(store, stale.id, ['done'])
+  check(store.get(stale.id).relayConclusion === undefined, 'launch 新运行：清掉带入的旧收官')
+
+  // 6f. 会议查表归族（attachMeetingsLookup → resolveTaskFamilyMeta）
+  const council = store.create({ title: '会诊成员：红队', prompt: '只读研判', workdir: '', backend: 'fake', agentId: 'L', suppressIssue: true, meetingId: 'mt_9', council: { councilId: 'c_1', memberId: 'mem1', memberName: '红队', rolePrompt: '挑刺' } })
+  const meta = runner['resolveTaskFamilyMeta'](council)
+  check(meta.familyId === 'iss_M', '会议查表：council 成员经 meetingId 归族（attachMeetingsLookup 生效）')
+  check(runner['resolveTaskFamilyMeta'](store.get(succ1.id)).stageIndex === 2, '接力链棒次：第 2 棒')
+  check(runner['resolveTaskFamilyMeta'](store.get(successorOf2.id)).stageIndex === 4 && runner['resolveTaskFamilyMeta'](store.get(successorOf2.id)).originTask.id === origin.id, '链头与前序：第 4 棒 origin 指向首棒')
+}
+
+await runner.shutdown()
+
+// ================= 7. Runner 端到端（MCP 模式：动态工具 + 自写不回灌 + stageLabel 元信息） =================
+console.log('7. Runner 端到端（MCP 模式）：')
+{
+  const mcpStore = new TaskStore(path.join(tmpRoot, 'store-mcp'))
+  const mcpNotes = new FamilyNoteStore(path.join(tmpRoot, 'notes-mcp'))
+  const captured = { endpoints: new Map(), prompts: new Map(), sends: new Map() }
+  const plan = new Map()
+
+  const mcpBackend = {
+    id: 'mcpfake', label: 'McpFake', supportsResume: true, systemPromptMode: 'native', delegationTransport: 'mcp',
+    async probe() { return { ok: true, detail: 'mcpfake' } },
+    async start({ prompt, systemPrompt, mcpEndpoint, events, turn, taskId }) {
+      captured.endpoints.set(taskId, mcpEndpoint)
+      captured.prompts.set(taskId, { prompt, systemPrompt: systemPrompt ?? '' })
+      const cfg = plan.get(taskId) ?? {}
+      const names = await mcpList(mcpEndpoint, 1)
+      cfg.check?.(names)
+      for (const call of cfg.calls ?? []) await mcpCall(mcpEndpoint, call.name, call.args, call.id)
+      const q = queues.get(taskId) ?? ['完成。']
+      const text = q.length > 1 ? q.shift() : q[0]
+      setTimeout(() => {
+        events.onEvent({ ts: Date.now(), kind: 'final', text }, turn)
+        events.onTurnEnd({ response: text, ok: true }, turn)
+      }, 20)
+      return {
+        sessionId: 's_' + taskId, turnScoped: true,
+        async send(content, nextTurn) {
+          if (!captured.sends.has(taskId)) captured.sends.set(taskId, [])
+          captured.sends.get(taskId).push(content)
+          const t = q.length > 1 ? q.shift() : q[0]
+          setTimeout(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: t }, nextTurn)
+            events.onTurnEnd({ response: t, ok: true }, nextTurn)
+          }, 20)
+        },
+        async stop() {}, async close() {}
+      }
+    }
+  }
+  const mcpTeam = [{ id: 'ML', name: 'McpBoss', backend: 'mcpfake', role: '领队', systemPrompt: '', subordinates: [] }]
+  const mcpRunner = new TaskRunner(mcpStore, new Map([['mcpfake', mcpBackend]]), () => ({ concurrency: 2, mode: 'yolo', notify: false, workerConcurrency: 2 }), () => {})
+  mcpRunner.attachTeam(() => mcpTeam)
+  mcpRunner.attachFamilyNotes(mcpNotes)
+  mcpRunner.attachContinue(({ sourceTaskId, issueId, brief, start }) => {
+    const source = mcpStore.get(sourceTaskId)
+    const t = mcpStore.create({ title: '▶ ' + brief.slice(0, 24), prompt: brief, workdir: source.workdir, backend: 'mcpfake', agentId: 'ML', issueId, trigger: 'handoff', continuesFrom: sourceTaskId, ...(start === 'parked' ? { parked: true } : {}) })
+    return mcpStore.get(t.id)
+  })
+
+  // 首棒：工具动态裁剪（无 conclude_relay）
+  const mOrigin = mcpStore.create({ title: 'MCP 总任务', prompt: '阶段1；阶段2', workdir: '', backend: 'mcpfake', agentId: 'ML' })
+  mcpStore.update(mOrigin.id, { issueId: 'iss_MR' })
+  let firstBatHasNoConclude = null
+  plan.set(mOrigin.id, { check: (names) => { firstBatHasNoConclude = !names.includes('agentdeck_conclude_relay') } })
+  queues.set(mOrigin.id, ['阶段1完成。'])
+  mcpRunner.enqueue(mcpStore.get(mOrigin.id))
+  await waitForStatus(mcpStore, mOrigin.id, ['done'])
+  check(firstBatHasNoConclude === true, 'MCP e2e：首棒 tools/list 无 conclude_relay')
+
+  // 后继棒：有 conclude_relay + 全量家族工具；经 MCP 自写备注与收官
+  mcpNotes.add('iss_MR', 'MCP 家族既有备注：禁止直推 main', user)
+  const mSucc = mcpStore.create({ title: '▶ MCP 阶段2', prompt: '阶段 2/2（最终阶段）：收尾施工。', workdir: '', backend: 'mcpfake', agentId: 'ML', issueId: 'iss_MR', trigger: 'handoff', continuesFrom: mOrigin.id })
+  let succToolShape = null
+  plan.set(mSucc.id, {
+    check: (names) => { succToolShape = names.includes('agentdeck_conclude_relay') && names.includes('agentdeck_family_note_add') && names.includes('agentdeck_family_note_update') && names.includes('agentdeck_family_note_delete') },
+    calls: [
+      { name: 'agentdeck_family_note_add', args: { content: '后继棒经 MCP 写入的临时约定' }, id: 31 },
+      { name: 'agentdeck_conclude_relay', args: { status: 'all_done', summary: 'MCP 收官：整链完工', completedPhases: ['阶段1', '阶段2'] }, id: 32 }
+    ]
+  })
+  queues.set(mSucc.id, ['MCP 后继完成。'])
+  mcpRunner.enqueue(mcpStore.get(mSucc.id))
+  await waitForStatus(mcpStore, mSucc.id, ['done'])
+
+  check(succToolShape === true, 'MCP e2e：后继棒 tools/list 齐 conclude_relay + 家族三写工具')
+  const mDone = mcpStore.get(mSucc.id)
+  check(mDone.relayConclusion?.status === 'all_done' && mDone.relayConclusion.source === 'mcp', 'MCP 收官：工具申报条件落盘（mcp 源）')
+  check(mcpStore.readEvents(mSucc.id).some((e) => e.type === 'agentdeck.action' && e.data?.action?.kind === 'conclude_relay'), 'MCP 收官：onConcludeRelay 即时协议动作')
+  const selfNote = mcpNotes.snapshot('iss_MR').notes.find((n) => n.content.includes('后继棒经 MCP 写入的临时约定'))
+  check(!!selfNote && selfNote.authorType === 'leader' && selfNote.authorName === 'McpBoss' && selfNote.stageLabel === '第 2 棒' && selfNote.sourceTaskId === mSucc.id, 'MCP 备注写入：作者/棒次/来源任务元信息齐')
+  check(mcpStore.readEvents(mSucc.id).some((e) => e.type === 'agentdeck.action' && e.data?.action?.kind === 'family_note' && e.data.action.op === 'add'), 'MCP 备注写入：family_note 协议动作留痕')
+
+  // 自写不回灌：followUp 的消息不得给自己回灌刚写入的备注；外部新增才触发增量
+  const fuM = await mcpRunner.followUp(mSucc.id, 'MCP 追问一句', { collectFinal: true })
+  const fuMSend = (captured.sends.get(mSucc.id) ?? []).at(-1) ?? ''
+  check(fuM.ok && !fuMSend.includes('后继棒经 MCP 写入的临时约定'), '自写不回灌：MCP 刚写入的备注不进下轮增量')
+  mcpNotes.add('iss_MR', '用户随后外部追加的备注', user)
+  const fuM2 = await mcpRunner.followUp(mSucc.id, 'MCP 再问一句', { collectFinal: true })
+  const fuM2Send = (captured.sends.get(mSucc.id) ?? []).at(-1) ?? ''
+  check(fuM2.ok && fuM2Send.includes('用户随后外部追加的备注') && fuM2Send.includes('家族临时备注已更新'), '外部新增：下轮 followUp 附带增量块')
+  check(captured.prompts.get(mSucc.id)?.prompt.includes('MCP 家族既有备注：禁止直推 main'), 'MCP 首条消息：家族备注全量注入')
+
+  // 委派子单：add-only（角色权限矩阵在 runner 侧的真实计算）
+  const mChild = mcpStore.create({ title: '子单', prompt: '队员任务', workdir: '', backend: 'mcpfake', agentId: 'ML', parentTaskId: mOrigin.id, issueId: 'iss_MR' })
+  let childToolShape = null
+  plan.set(mChild.id, { check: (names) => { childToolShape = names.includes('agentdeck_family_note_add') && !names.includes('agentdeck_family_note_update') && !names.includes('agentdeck_family_note_delete') && !names.includes('agentdeck_conclude_relay') } })
+  queues.set(mChild.id, ['子单完成。'])
+  mcpRunner.enqueue(mcpStore.get(mChild.id))
+  await waitForStatus(mcpStore, mChild.id, ['done'])
+  check(childToolShape === true, '委派子单：只注册 family_note_add（无改删/收官）')
+  const childDone = mcpStore.get(mChild.id)
+  const childFamily = mcpRunner['resolveTaskFamilyMeta'](childDone)
+  check(childFamily.familyId === 'iss_MR' && childFamily.stageIndex === 1, '委派子单：沿 parentTaskId 继承家族（无接力链棒次）')
+
+  await mcpRunner.shutdown()
+}
+
+console.log(`\n${failures ? '❌' : '✅'} FAMILY-RELAY SMOKE ${failures ? `FAILED（${failures} 项）` : 'PASSED'}`)
+process.exit(failures ? 1 : 0)

@@ -291,6 +291,9 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
       let turnGeneration = 0
       const activeTools = new Set<string>()
       let anonymousTools = 0
+      /** 最近一次工具启动之后是否又流出了新的助手文本：有 → server 在工具之后继续了回合，
+       *  后续 idle 即权威终态（即使个别工具 part 永缺完成事件）；无 → idle 更可能是工具启动间隙的过渡态 */
+      let textAfterToolStart = false
       const armIdleTimer = () => {
         if (idleTimer) clearTimeout(idleTimer)
         if (!active) return
@@ -311,11 +314,13 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
         if (event.kind === 'tool' && event.data && typeof event.data === 'object') {
           const data = event.data as Record<string, unknown>
           const id = typeof data.toolId === 'string' && data.toolId ? data.toolId : undefined
-          if (data.phase === 'started') { if (id) activeTools.add(id); else anonymousTools++ }
+          if (data.phase === 'started') { if (id) activeTools.add(id); else anonymousTools++; textAfterToolStart = false }
           else if (data.phase === 'result' || data.phase === 'completed' || data.phase === 'failed') {
             if (id) activeTools.delete(id); else anonymousTools = Math.max(0, anonymousTools - 1)
           }
           armIdleTimer()
+        } else if (event.kind === 'text') {
+          textAfterToolStart = true
         }
         turnEvents?.onEvent({ ...event, ts: Date.now() })
       }
@@ -412,8 +417,13 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
           // an empty idle as provisional and wait for the assistant text (or
           // a subsequent idle) so a tool-only intermediate message is not a
           // false durable turn completion.
+          // 工具/后台子任务仍在跑（running/pending）时的过渡 idle 同样不可提前收口，
+          // 避免回合被静默截断——例外：工具启动之后 server 又流出了新的助手文本，
+          // 说明回合在该工具之后仍在继续，此时的 idle 是权威终态（个别工具 part 缺完成
+          // 事件的老版本 server 不能把回合拖到空闲超时）。
           const hasResponse = !!active && ([...active.text.values()].some((value) => !!value))
-          if (hasResponse) finish(true)
+          const hasActiveTools = activeTools.size > 0 || anonymousTools > 0
+          if (hasResponse && (!hasActiveTools || textAfterToolStart)) finish(true)
           return
         }
         if (type) emit({ kind: 'raw', type, rawKind: type, durability: LIVE_TYPES.has(type) ? 'live' : 'durable', durable: !LIVE_TYPES.has(type), data: payload })
@@ -481,6 +491,7 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
         turnIdleTimeout = turnIdleTimeoutMs
         activeTools.clear()
         anonymousTools = 0
+        textAfterToolStart = false
         const result = new Promise<{ ok: boolean; response: string; error?: string; tokenCount?: number; durationMs?: number }>((resolve) => { active = { startedAt: Date.now(), text: new Map(), reasoning: new Map(), resolve, ended: false } })
         try { await client.prompt(sessionId, directory, content, model) }
         catch (error) {

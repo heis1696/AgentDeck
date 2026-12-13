@@ -5,6 +5,7 @@
 import path from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { isThinkingLevel, type Task, type ThinkingLevel, type ThinkingSource } from '../shared/types'
+import { resolveFamilyId } from '../shared/family'
 import {
   DEFAULT_MAX_COUNCILS_PER_TASK,
   INNER_COUNCIL_CONTEXT_MAX_CHARS,
@@ -46,6 +47,8 @@ export interface CreateCouncilMemberTaskInput {
   thinkingSource?: ThinkingSource
   thinkingReason?: string
   parentTaskId: string
+  /** 宿主任务家族 ID：参会成员任务与宿主同一家族（家族备注只读注入用） */
+  familyId?: string
   suppressIssue: true
   trigger: 'meeting'
   unavailableReason: string
@@ -408,6 +411,15 @@ export class InnerCouncilService {
     const members: InnerCouncilMemberRecord[] = []
     const createdTasks: Task[] = []
 
+    // 家族身份：成员任务随宿主任务落盘同一 familyId（历史宿主沿 parentTaskId 链回溯）
+    const chainById = new Map<string, Task>()
+    let familyCursor: Task | undefined = parent
+    while (familyCursor && !chainById.has(familyCursor.id)) {
+      chainById.set(familyCursor.id, familyCursor)
+      familyCursor = familyCursor.parentTaskId ? this.ports.taskStore.get(familyCursor.parentTaskId) : undefined
+    }
+    const familyId = resolveFamilyId(parent, chainById)
+
     for (const plan of plans) {
       const councilMeta: TaskCouncilMeta = {
         councilId,
@@ -439,6 +451,7 @@ export class InnerCouncilService {
           thinkingReason: `脑内会议「${plan.name}」指定思考强度`
         } : {}),
         parentTaskId: parent.id,
+        ...(familyId.trim() ? { familyId: familyId.trim() } : {}),
         suppressIssue: true,
         trigger: 'meeting',
         unavailableReason: '脑内会议：共享工作区只读，不创建 worktree',

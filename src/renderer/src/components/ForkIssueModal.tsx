@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
-import { GitFork, Pin, Sparkles, X } from 'lucide-react'
-import { bridge, issueFork, type AgentInfo, type IssueForkResult } from '../api'
+import { GitFork, Pin, Sparkles, StickyNote, X } from 'lucide-react'
+import { bridge, familyNotesList, issueFork, type AgentInfo, type IssueForkResult } from '../api'
 import { useInteractionLayer } from '../hooks/useInteractionLayer'
 import { ui, isComposingKey } from '../ui/interaction-center'
+import { resolveFamilyId } from '../../../shared/family'
 import { isSystemAgent } from '../../../shared/triage'
 import {
   BACKEND_IDS,
@@ -44,6 +45,8 @@ export function ForkIssueModal({ open, sourceTask, sourceIssue, onClose, onCreat
   const [thinking, setThinking] = useState<ThinkingLevel | ''>('')
   const [pinSource, setPinSource] = useState(false)
   const [pinNote, setPinNote] = useState('')
+  const [sourceNoteCount, setSourceNoteCount] = useState(0)
+  const [copyFamilyNotes, setCopyFamilyNotes] = useState(false)
   const [submitting, setSubmitting] = useState(false)
 
   const layerRef = useInteractionLayer<HTMLDivElement>({
@@ -64,6 +67,18 @@ export function ForkIssueModal({ open, sourceTask, sourceIssue, onClose, onCreat
     setPinSource(false)
     setPinNote(sourceIssue?.pinNote ?? '')
     setSubmitting(false)
+    // 原家族 ID：优先已落盘 familyId，旧数据回溯 Issue（fork 目标家族与主进程 copyFamilyNotes
+    // 的 resolveFamilyId 兜底一致），最老记录经 resolveFamilyId 退回 iss_<taskId>
+    const sourceFamilyId =
+      sourceTask.familyId?.trim()
+      || sourceIssue?.familyId?.trim()
+      || sourceIssue?.id
+      || resolveFamilyId(sourceTask, new Map<string, Task>())
+    setSourceNoteCount(0)
+    setCopyFamilyNotes(false)
+    void familyNotesList(sourceFamilyId)
+      .then((result) => { if (alive && result.ok) setSourceNoteCount(result.notes.length) })
+      .catch(() => { if (alive) setSourceNoteCount(0) })
     void bridge.agents.list()
       .then((list) => { if (alive) setAgents(list.filter((item) => !isSystemAgent(item))) })
       .catch(() => { if (alive) setAgents([]) })
@@ -94,7 +109,8 @@ export function ForkIssueModal({ open, sourceTask, sourceIssue, onClose, onCreat
         backend: targetBackend,
         ...(thinking ? { thinking, thinkingSource: 'user' as const } : {}),
         startNow,
-        ...(sourceIssue && pinSource ? { pinSource: true, ...(pinNote.trim() ? { pinNote: pinNote.trim() } : {}) } : {})
+        ...(sourceIssue && pinSource ? { pinSource: true, ...(pinNote.trim() ? { pinNote: pinNote.trim() } : {}) } : {}),
+        ...(copyFamilyNotes && sourceNoteCount > 0 ? { copyFamilyNotes: true } : {})
       })
       if (!res.ok) {
         ui.toast.error(res.error ?? 'Fork 新 Issue 失败')
@@ -102,7 +118,8 @@ export function ForkIssueModal({ open, sourceTask, sourceIssue, onClose, onCreat
       }
       const modeLabel = res.forkMode === 'native' ? '原生会话 Fork' : '上下文快照派生'
       const pinMsg = res.sourceIssue?.pinned ? `，已挂起 ${res.sourceIssue.identifier}` : ''
-      ui.toast.success(`已创建分叉 Issue（${modeLabel}${pinMsg}）`)
+      const notesMsg = copyFamilyNotes && sourceNoteCount > 0 ? `，已拷贝 ${sourceNoteCount} 条临时备注` : ''
+      ui.toast.success(`已创建分叉 Issue（${modeLabel}${pinMsg}${notesMsg}）`)
       onCreated(res)
     } catch (cause) {
       ui.toast.error(cause instanceof Error ? cause.message : 'Fork 新 Issue 失败')
@@ -227,6 +244,21 @@ export function ForkIssueModal({ open, sourceTask, sourceIssue, onClose, onCreat
                 onChange={(event) => setPinNote(event.target.value)}
               />
             )}
+          </div>
+        )}
+
+        {sourceNoteCount > 0 && (
+          <div className="fork-notes-box">
+            <label className="fork-notes-toggle">
+              <input
+                type="checkbox"
+                checked={copyFamilyNotes}
+                onChange={(event) => setCopyFamilyNotes(event.target.checked)}
+              />
+              <StickyNote size={13} aria-hidden="true" />
+              <span>附带原家族的 <strong>{sourceNoteCount} 条临时备注</strong>（按快照拷贝到新 Issue）</span>
+            </label>
+            <p className="fork-notes-sub">拷贝后归属新 Issue 家族独立维护，与原家族互不干扰；默认不勾选。</p>
           </div>
         )}
 

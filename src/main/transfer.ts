@@ -1,5 +1,6 @@
 // 跨队长转接（Leader Transfer）：纯 Node 上下文打包模块（零 electron 依赖、0 Token 本地提取）。
 import type { ExecutionOwner, Goal, GoalCheckpoint, Issue, Task, TaskEvent, TaskTransferMeta, ThinkingLevel, ThinkingSource } from '../shared/types'
+import { resolveFamilyId } from '../shared/family'
 import type { Agent } from './agents'
 import type { IssueTransferPreviewStats, WorkspaceGitSummary } from '../shared/contracts'
 import { findHandoffSuccessor } from './handoff'
@@ -291,6 +292,8 @@ export function resolveTransferTask(
     if (source.runId !== input.expectedRunId || !sameExecutionOwner(source.executionOwner, input.expectedExecutionOwner)) {
       return { ok: false, error: '原任务执行状态已变化，请刷新后重试' }
     }
+    // 转接后继与源任务同一 familyId（家族身份跨队长延续）
+    const familyId = resolveFamilyId(source, new Map(all.map((task) => [task.id, task])))
     const created = tx.create({
       title: input.title,
       prompt: input.prompt,
@@ -298,6 +301,7 @@ export function resolveTransferTask(
       issueId: input.issueId,
       continuesFrom: source.id,
       trigger: 'handoff',
+      ...(familyId.trim() ? { familyId: familyId.trim() } : {}),
       agentId: input.agentId,
       backend: input.backend,
       ...(input.handoff.trim() ? { handoff: input.handoff.trim() } : {}),

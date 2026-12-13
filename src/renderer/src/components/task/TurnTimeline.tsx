@@ -1,7 +1,7 @@
 import { AlertCircle, ArrowDown, Check, ChevronDown, ChevronRight, ChevronUp, Copy, Search, Terminal, Undo2, X, Zap } from 'lucide-react'
 import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react'
-import { ConsultCard, ContinueCard, CouncilCard, DelegateCard, InvestigateCard, Markdown, ReviewChip, RoundChip, renderStreamingMarkers } from '../Markdown'
-import { bridge, fmtDuration, fmtTime } from '../../api'
+import { ConsultCard, ContinueCard, CouncilCard, DelegateCard, FamilyNoteChip, InvestigateCard, Markdown, RelayConclusionCard, ReviewChip, RoundChip, renderStreamingMarkers } from '../Markdown'
+import { bridge, fmtClockTime, fmtDuration, fmtFullTime, fmtTime } from '../../api'
 import { PARKED_QUEUED_LABEL } from '../../labels'
 import type { ProtocolActionData, Task, TaskEvent } from '../../../../shared/types'
 import type { Turn } from '../../hooks/turnModel'
@@ -112,8 +112,10 @@ function firstLine(value: string) {
   return line.length > 100 ? line.slice(0, 100) + '…' : line
 }
 
-/** 回合起始时间：取该回合第一个带时间戳的工作或协作动作事件（用户气泡本身不带 ts） */
+/** 回合起始时间：优先回合模型记录的真实起始时间戳（user 发起时刻），
+ *  历史/手造回合缺省时回退扫描第一个带时间戳的工作或协作动作事件 */
 function turnTime(turn: Turn): number {
+  if (typeof turn.startedAt === 'number' && Number.isFinite(turn.startedAt) && turn.startedAt > 0) return turn.startedAt
   for (const item of turn.items) {
     if (item.type === 'work' && item.work.length) return item.work[0].ts
     if (item.type === 'action' && item.ts) return item.ts
@@ -163,6 +165,10 @@ const ProtocolActionCard = memo(function ProtocolActionCard({ action }: { action
     }
     case 'continue':
       return <ContinueCard start={action.start} brief={action.brief} />
+    case 'conclude_relay':
+      return <RelayConclusionCard status={action.status} summary={action.summary} completedPhases={action.completedPhases} remainingPhases={action.remainingPhases} />
+    case 'family_note':
+      return <FamilyNoteChip op={action.op} noteId={action.noteId} content={action.content} authorName={action.authorName} />
     case 'round':
       return <RoundChip outcome={action.outcome} reason={action.reason} />
     case 'review':
@@ -356,14 +362,15 @@ const TurnMinimap = memo(function TurnMinimap({ turns, activeNav, onNavigate }: 
 })
 
 function LogLineComponent({ event }: { event: TaskEvent }) {
-  const time = new Date(event.ts).toISOString().slice(11, 19)
-  if (event.kind === 'status') return <div className="log-line status"><span className="ts">{time}</span><span className="log-status-dot" aria-hidden="true" /><span className="log-text">{event.text}</span></div>
+  // 本地时区 HH:mm:ss + 完整日期 tooltip：旧实现用 toISOString().slice(11,19) 是 UTC，时区差 8 小时
+  const time = fmtClockTime(event.ts)
+  if (event.kind === 'status') return <div className="log-line status"><span className="ts" title={fmtFullTime(event.ts) || undefined}>{time}</span><span className="log-status-dot" aria-hidden="true" /><span className="log-text">{event.text}</span></div>
   if (event.kind === 'tool') {
     const data = (event.data ?? {}) as { phase?: string; args?: string; ok?: boolean; durationMs?: number; preview?: string; edit?: DockEditMetadata }
     if (data.phase === 'started') {
       return (
         <div className="log-line tool" title={data.args}>
-          <span className="ts">{time}</span>
+          <span className="ts" title={fmtFullTime(event.ts) || undefined}>{time}</span>
           <Terminal size={11} className="log-ico is-start" aria-hidden="true" />
           <b className="log-name">{event.text}</b>
           {data.args ? <span className="mono dim log-arg">{firstLine(data.args)}</span> : null}
@@ -373,7 +380,7 @@ function LogLineComponent({ event }: { event: TaskEvent }) {
     if (data.phase === 'result') {
       return (
         <div className={`log-line tool-result${data.ok === false ? ' is-fail' : ''}`} title={data.preview}>
-          <span className="ts">{time}</span>
+          <span className="ts" title={fmtFullTime(event.ts) || undefined}>{time}</span>
           {data.ok === false ? <X size={11} className="log-ico err" aria-hidden="true" /> : <Check size={11} className="log-ico ok" aria-hidden="true" />}
           <b className="log-name">{event.text}</b>
           {data.durationMs != null && <span className="log-dur">{Math.round(data.durationMs)}ms</span>}
@@ -382,10 +389,10 @@ function LogLineComponent({ event }: { event: TaskEvent }) {
         </div>
       )
     }
-    return <div className="log-line tool"><span className="ts">{time}</span><Terminal size={11} className="log-ico is-start" aria-hidden="true" /><b className="log-name">{event.text}</b></div>
+    return <div className="log-line tool"><span className="ts" title={fmtFullTime(event.ts) || undefined}>{time}</span><Terminal size={11} className="log-ico is-start" aria-hidden="true" /><b className="log-name">{event.text}</b></div>
   }
-  if (event.kind === 'error') return <div className="log-line error"><span className="ts">{time}</span><AlertCircle size={11} className="log-ico err" aria-hidden="true" /><span className="log-text">{event.text}</span></div>
-  if (event.kind === 'raw' && event.text) return <div className="log-line raw"><span className="ts">{time}</span><span className="log-text">· {event.text}</span></div>
+  if (event.kind === 'error') return <div className="log-line error"><span className="ts" title={fmtFullTime(event.ts) || undefined}>{time}</span><AlertCircle size={11} className="log-ico err" aria-hidden="true" /><span className="log-text">{event.text}</span></div>
+  if (event.kind === 'raw' && event.text) return <div className="log-line raw"><span className="ts" title={fmtFullTime(event.ts) || undefined}>{time}</span><span className="log-text">· {event.text}</span></div>
   return null
 }
 
@@ -460,7 +467,7 @@ const TurnRow = memo(function TurnRow({
     <div className={`turn${isSearchHit ? ' is-search-hit' : ''}${isSearchCurrent ? ' is-search-current' : ''}`} id={`turn-${index}`} data-turn-idx={index}>
       <div className="turn-head">
         <span className="turn-index">{snapshotOnly && contextLabel ? contextLabel : `#${index + 1}`}</span>
-        {startedAt > 0 && <time className="turn-time" title={fmtTime(startedAt)}>{fmtTime(startedAt)}</time>}
+        {startedAt > 0 && <time className="turn-time" title={fmtFullTime(startedAt) || fmtTime(startedAt)}>{fmtTime(startedAt)}</time>}
         <span className={`turn-state${turn.done ? ' is-done' : streaming || pending ? ' is-live' : ''}`}>
           {turn.done ? '已完成' : streaming ? '回复中' : pending ? (parked ? PARKED_QUEUED_LABEL : '排队中') : '—'}
         </span>
@@ -498,6 +505,10 @@ function turnSearchText(turn: Turn): string {
         parts.push(a.to, a.reason ?? '', a.prompt)
       } else if (a.kind === 'continue') {
         parts.push(a.start, a.brief)
+      } else if (a.kind === 'conclude_relay') {
+        parts.push(a.status, a.summary, ...(a.completedPhases ?? []), ...(a.remainingPhases ?? []))
+      } else if (a.kind === 'family_note') {
+        parts.push(a.op, a.authorName ?? '', a.content ?? '')
       } else if (a.kind === 'round') {
         parts.push(a.outcome, a.reason ?? '')
       } else if (a.kind === 'review') {

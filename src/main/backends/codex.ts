@@ -249,7 +249,12 @@ export function createCodexBackend(): AgentBackend {
           emit({ kind: 'status', text: `codex ${sessionId.slice(0, 8)}…` })
         } else if (j.type === 'item.started') {
           const it = jsonObject(j.item)
-          const name = it.type === 'command_execution' ? 'Bash' : it.type === 'mcp_tool_call' ? jsonString(it.name, 'mcp') : ''
+          const name =
+            it.type === 'command_execution' ? 'Bash'
+            : it.type === 'mcp_tool_call' ? jsonString(it.name, 'mcp')
+            : it.type === 'collab_agent_tool_call' || it.type === 'collabAgentToolCall' ? (jsonString(it.tool) || 'Subagent')
+            : it.type === 'sleep' ? 'Sleep'
+            : ''
           if (name) {
             const itemId = jsonString(it.id)
             if (itemId) itemNames.set(itemId, name)
@@ -266,8 +271,13 @@ export function createCodexBackend(): AgentBackend {
             finalText = jsonString(it.text)
             if (finalText) messageTexts.push(finalText)
             emit({ kind: 'text', text: finalText })
-          } else if (it.type === 'command_execution' || it.type === 'mcp_tool_call') {
-            const name = itemNames.get(jsonString(it.id)) ?? (it.type === 'command_execution' ? 'Bash' : 'mcp')
+          } else if (it.type === 'command_execution' || it.type === 'mcp_tool_call' || it.type === 'collab_agent_tool_call' || it.type === 'collabAgentToolCall' || it.type === 'sleep') {
+            const name = itemNames.get(jsonString(it.id)) ?? (
+              it.type === 'command_execution' ? 'Bash'
+              : it.type === 'mcp_tool_call' ? 'mcp'
+              : it.type === 'collab_agent_tool_call' || it.type === 'collabAgentToolCall' ? (jsonString(it.tool) || 'Subagent')
+              : 'Sleep'
+            )
             const itemId = jsonString(it.id)
             const edit = itemId ? itemEdits.get(itemId) ?? null : null
             if (itemId) itemEdits.delete(itemId)

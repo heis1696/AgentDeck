@@ -2,19 +2,28 @@
 // 无头：claude -p --output-format stream-json --verbose --dangerously-skip-permissions
 // 事件：system/init(session_id) → assistant(text|tool_use) → user(tool_result) → result(终态+费用)
 // 续聊：--resume <sessionId>
+// 后台任务（claude 2.1.286 实测）：启动后台 Bash/子代理时，首回合结束吐第 1 个 result（如 "STARTED"）
+// 后进程**不退出**——它留在内存等后台任务完成、跑完回调回合，再吐第 2 个 result（真实最终交付）才
+// exit；后台子代理场景两个 result 甚至同毫秒背靠背吐出。因此：
+// - 台账以 system/background_tasks_changed 为权威全量同步源，task_started/task_updated/task_notification
+//   补描述、刷新进展并打状态行；
+// - 首 result 时若仍有活跃后台任务 → 进入等待态（心跳续命 runner 看门狗 + 静默/总上限兜底 +
+//   completeBackgroundWait 逃生舱），等回调回合的最终 result；
+// - 观测过后台任务且台账已清空的双 result → 不立刻收口，等 runner.exited（短宽限兜底）用最后一段 result。
 // prompt 走 stdin（claude -p 无位置参数时从 stdin 读）：argv 版在 Windows 撞
 // CreateProcess 32767 字符命令行上限，会议上下文随轮次膨胀后 spawn ENAMETOOLONG。
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { randomBytes } from 'node:crypto'
-import type { AgentBackend, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnStamp } from './types'
+import type { AgentBackend, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnResult, BackendTurnStamp } from './types'
 import { bindTurn } from './types'
-import type { TaskEvent, ThinkingLevel, ToolEditMeta } from '../../shared/types'
+import type { BackgroundTaskKind, TaskEvent, ThinkingLevel, ToolEditMeta } from '../../shared/types'
 import { ladderFor, resolveThinkingLevel } from '../../shared/thinking'
 import { isJsonObject, jsonNumber, jsonObject, jsonString, runCliJsonl, toolEvent, type CliJsonlRunner } from './cli-common'
 import { parseEditMeta, stringifyToolArgs } from './edit-meta'
 import { resolveCli, probeCli } from './cli-locator'
+import { bgDrainGraceMs, bgKeepaliveMs, bgStaleCapMs, bgWaitCapMs, buildBackgroundWaitSnapshot, formatBgDuration, type BackgroundTaskRecord } from './background-tasks'
 
 /** 思考档位 → Claude Code 的思考预算 env（off 显式 0 关闭思考；max=31999 是协议上限；xhigh 介于 high 与 max 之间） */
 const MAX_THINKING_TOKENS: Record<ThinkingLevel, number> = { off: 0, low: 4000, medium: 10000, high: 20000, xhigh: 26000, max: 31999 }
@@ -38,7 +47,7 @@ export function claudeThinkingEnv(thinking: ThinkingLevel, thinkingProtocol?: st
 }
 
 export function createClaudeBackend(): AgentBackend {
-  /** 跑一次（新会话或 resume）；resolve 于回合终态（result 事件或进程退出） */
+  /** 跑一次（新会话或 resume）；resolve 于回合终态（最终 result 或进程退出） */
   const runOnce = (
     prompt: string,
     workdir: string,
@@ -47,14 +56,14 @@ export function createClaudeBackend(): AgentBackend {
     model?: string,
     connection?: { name: string; baseURL: string; apiKey: string },
     thinking?: ThinkingLevel,
-    /** 本会话当前进程句柄落点：stop/close 只杀自己会话的进程，多任务并发不再串杀/漏杀 */
-    onSpawn?: (runner: Pick<CliJsonlRunner, 'kill'>) => void,
+    /** 本会话当前进程句柄落点：stop/close 只杀自己会话的进程，多任务并发不再串杀/漏杀；escape 供会话透传 completeBackgroundWait 逃生舱 */
+    onSpawn?: (runner: Pick<CliJsonlRunner, 'kill'>, escape: () => Promise<{ ok: boolean; error?: string }>) => void,
     systemPrompt?: string,
     mcpEndpoint?: BackendMcpEndpoint,
     forkSession?: boolean,
     idleTimeoutMs?: number,
     thinkingProtocol?: string
-  ): Promise<{ sessionId: string; response: string; ok: boolean; error?: string }> => {
+  ): Promise<{ sessionId: string } & BackendTurnResult> => {
     const emit = (e: Omit<TaskEvent, 'seq' | 'ts'>) => events.onEvent({ ...e, ts: Date.now() })
     /** tool_result 里没有入参：started 时按 tool_use id 存好编辑元数据，result 时补挂上 */
     const pendingEdits = new Map<string, ToolEditMeta>()
@@ -110,21 +119,155 @@ export function createClaudeBackend(): AgentBackend {
     let sessionIdResolve: (sid: string) => void = () => {}
     const sessionIdReady = new Promise<string>((r) => (sessionIdResolve = r))
     let settled = false
-    let settle!: (v: { sessionId: string; response: string; ok: boolean; error?: string }) => void
-    const done = new Promise<{ sessionId: string; response: string; ok: boolean; error?: string }>((r) => (settle = r))
+    let settle!: (v: { sessionId: string } & BackendTurnResult) => void
+    const done = new Promise<{ sessionId: string } & BackendTurnResult>((r) => (settle = r))
+
+    // ---- 后台任务台账与等待态（以 background_tasks_changed 为权威全量同步源） ----
+    const bgTasks = new Map<string, BackgroundTaskRecord>()
+    const bgFirstSeen = new Map<string, number>()
+    /** 记录已见任务的人类可读标签：真实 Claude 先发 background_tasks_changed([]) 再发 task_notification，靠此缓存保留描述 */
+    const bgLabelsById = new Map<string, string>()
+    /** 一旦观测到非空 background_tasks_changed / task_started / task_notification 即置位 */
+    let sawBackgroundTask = false
+    let bgWaiting = false
+    let bgWaitSince = 0
+    let heartbeatTimer: NodeJS.Timeout | undefined
+    let staleTimer: NodeJS.Timeout | undefined
+    let waitCapTimer: NodeJS.Timeout | undefined
+    let drainTimer: NodeJS.Timeout | undefined
+    /** 主会话（非子代理）发言与各段 result 回复：跨回调回合累加，保住 <delegate> 标记 */
+    const delegationSegments: string[] = []
+    const pushDelegation = (text: string) => {
+      const trimmed = text.trim()
+      if (trimmed && trimmed !== (delegationSegments[delegationSegments.length - 1] ?? '').trim()) delegationSegments.push(text)
+    }
+    // 用量：total_cost_usd/num_turns/duration 取最新（进程累计值），token 四项跨多段 result 累加
+    let resultCount = 0
+    let latestCostUsd: number | undefined
+    let latestNumTurns: number | undefined
+    let latestDurationMs: number | undefined
+    let latestModelUsage: unknown
+    let latestUsageRaw: Record<string, unknown> = {}
+    const tokenSums = { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 }
+    let latestResult: { response: string; ok: boolean; error?: string } | undefined
+    /** 最新一段 result 已落账但 usage/final 事件尚未发射（等待/收口路径延迟到 finish 统一发射） */
+    let usagePending = false
+
+    const clearDrainTimer = () => {
+      if (drainTimer) { clearTimeout(drainTimer); drainTimer = undefined }
+    }
+    const clearBgTimers = () => {
+      if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = undefined }
+      if (staleTimer) { clearTimeout(staleTimer); staleTimer = undefined }
+      if (waitCapTimer) { clearTimeout(waitCapTimer); waitCapTimer = undefined }
+      clearDrainTimer()
+    }
+    const exitBgWait = () => {
+      if (!bgWaiting) return
+      bgWaiting = false
+      clearBgTimers()
+      events.onBackgroundWait?.(null)
+    }
+    const bgSnapshot = () =>
+      buildBackgroundWaitSnapshot({ since: bgWaitSince, tasks: [...bgTasks.values()], canCompleteNow: true })
+    const bgLabels = () => [...bgTasks.values()].map((t) => t.label).join('、')
     const finish = (ok: boolean, response: string, error?: string) => {
       if (settled) return
       settled = true
+      exitBgWait()
+      if (usagePending) emitUsageAndFinal()
+      const delegationText = delegationSegments.map((s) => s.trim()).filter(Boolean).join('\n')
+      const durationMs = Math.max(0, Date.now() - turnStartedAt)
       if (forkSession && ok && (!sessionId || sessionId === resumeSessionId)) {
         sessionId = ''
         sessionIdResolve('')
         const forkErr = 'claude --fork-session 未返回新会话 ID'
-        events.onTurnEnd({ response, ok: false, error: forkErr })
-        settle({ sessionId: '', response, ok: false, error: forkErr })
+        events.onTurnEnd({ response, ok: false, error: forkErr, durationMs, ...(delegationText ? { delegationText } : {}) })
+        settle({ sessionId: '', response, ok: false, error: forkErr, durationMs, ...(delegationText ? { delegationText } : {}) })
         return
       }
-      events.onTurnEnd({ response, ok, error })
-      settle({ sessionId, response, ok, error })
+      events.onTurnEnd({ response, ok, error, durationMs, ...(delegationText ? { delegationText } : {}) })
+      settle({ sessionId, response, ok, error, durationMs, ...(delegationText ? { delegationText } : {}) })
+    }
+    /** 按「当前最新一段 result」收口（静默超时/总上限/逃生舱/收口宽限共用），并清理残余进程 */
+    const finishWithLatest = (ok: boolean, force = false, note?: string) => {
+      const r = latestResult
+      if (note) emit({ kind: 'status', text: note })
+      if (r) finish(force || r.ok, r.response, force ? undefined : r.error)
+      else finish(false, '', '后台任务已收尾但无可用回复')
+    }
+    const emitUsageAndFinal = () => {
+      if (!latestResult || !usagePending) return
+      usagePending = false
+      emit({
+        kind: 'usage',
+        data: {
+          costUsd: latestCostUsd,
+          numTurns: latestNumTurns,
+          durationMs: latestDurationMs ?? Math.max(0, Date.now() - turnStartedAt),
+          ...latestUsageRaw,
+          // 多段 result：token 四项累加（camelCase，消费方优先取）；单段 result 与旧行为逐字段一致、不多发键
+          ...(resultCount > 1
+            ? { inputTokens: tokenSums.input, outputTokens: tokenSums.output, cacheReadInputTokens: tokenSums.cacheRead, cacheCreationInputTokens: tokenSums.cacheCreation }
+            : {}),
+          usageSessionId: sessionId, claudeVersion: cliVersion, modelUsage: latestModelUsage
+        }
+      })
+      emit({ kind: 'final', text: latestResult.response })
+    }
+    /** 静默上限计时器（收到 task_updated / 新任务启动等进展信号时重置，避免长跑活跃任务被误判孤儿） */
+    const armStaleTimer = () => {
+      if (staleTimer) clearTimeout(staleTimer)
+      const staleMs = bgStaleCapMs()
+      staleTimer = setTimeout(() => {
+        staleTimer = undefined
+        finishWithLatest(true, true, `⏱ 后台任务 ${formatBgDuration(staleMs)} 无进展，按当前回复收尾并清理残留后台进程`)
+        void runner.kill().catch(() => {})
+      }, staleMs)
+    }
+    /** 进入后台等待态：状态行 + onBackgroundWait 快照 + 心跳续命 + 静默/总上限兜底 */
+    const enterBgWait = () => {
+      clearDrainTimer()
+      if (bgWaiting) {
+        // 已在等待（回调回合又启动了新后台任务）：刷新快照并重置静默计时器
+        events.onBackgroundWait?.(bgSnapshot())
+        armStaleTimer()
+        return
+      }
+      bgWaiting = true
+      bgWaitSince = Date.now()
+      emit({ kind: 'status', text: `⏳ 后台任务还在跑（${bgTasks.size} 个：${bgLabels()}），跑完会自动继续` })
+      events.onBackgroundWait?.(bgSnapshot())
+      heartbeatTimer = setInterval(() => {
+        events.onHeartbeat?.()
+        runner.touchIdle()
+      }, bgKeepaliveMs())
+      armStaleTimer()
+      const capMs = bgWaitCapMs()
+      waitCapTimer = setTimeout(() => {
+        waitCapTimer = undefined
+        finishWithLatest(true, true, `⏱ 后台任务等待超过总上限 ${formatBgDuration(capMs)}，按当前回复收尾并清理残留后台进程`)
+        void runner.kill().catch(() => {})
+      }, capMs)
+    }
+    /** 台账已清空但进程未退：等 runner.exited 收口；宽限兜底防异常挂死（收到回调新事件即取消） */
+    const armDrainGrace = (customMs?: number) => {
+      if (drainTimer) return
+      const ms = customMs ?? bgDrainGraceMs()
+      drainTimer = setTimeout(() => {
+        drainTimer = undefined
+        finishWithLatest(false)
+        void runner.kill().catch(() => {})
+      }, ms)
+    }
+    /** 逃生舱：跳过后台任务等待，按当前已有回复正常完成本逻辑回合（onLaunch 与会话双挂载） */
+    const completeBackgroundWait = async (): Promise<{ ok: boolean; error?: string }> => {
+      if (settled || !bgWaiting || !latestResult) return { ok: false, error: '当前不在后台任务等待中' }
+      emit({ kind: 'status', text: `✓ 已跳过后台任务等待（已等 ${formatBgDuration(Date.now() - bgWaitSince)}，仍有 ${bgTasks.size} 个后台任务在跑），按当前回复完成本回合` })
+      exitBgWait()
+      finish(true, latestResult.response)
+      void runner.kill().catch(() => {})
+      return { ok: true }
     }
 
     const runner = runCliJsonl({
@@ -150,16 +293,117 @@ export function createClaudeBackend(): AgentBackend {
         const j = obj
         events.onHeartbeat?.() // 进程有任何输出即进展（含未映射成事件的行）：看门狗续命
         if (j.type === 'system' && j.subtype === 'init') {
+          clearDrainTimer()
           cliVersion = jsonString(j.claude_code_version)
           sessionId = jsonString(j.session_id, sessionId)
           if (sessionId) events.onSessionId?.(sessionId)
           sessionIdResolve(sessionId)
           emit({ kind: 'status', text: `claude ${jsonString(j.model)}` })
+          if (bgWaiting) {
+            // 等待期收到新 init = 回调回合开始：唤醒继续执行
+            emit({ kind: 'status', text: '▶ 后台任务跑完了，继续执行' })
+            exitBgWait()
+          }
+        } else if (j.type === 'system' && j.subtype === 'background_tasks_changed') {
+          // 权威全量同步：以本行 tasks 为准重建台账
+          const now = Date.now()
+          const prevKey = [...bgTasks.keys()].sort().join(',')
+          const list = Array.isArray(j.tasks) ? j.tasks : []
+          bgTasks.clear()
+          for (const item of list) {
+            const rec = jsonObject(item)
+            const taskId = jsonString(rec.task_id)
+            if (!taskId) continue
+            const taskType = jsonString(rec.task_type)
+            const kind: BackgroundTaskKind = taskType === 'local_agent' ? 'subagent' : taskType === 'local_bash' ? 'bash' : 'other'
+            const label = jsonString(rec.description) || taskType || taskId
+            bgLabelsById.set(taskId, label)
+            bgTasks.set(taskId, {
+              taskId,
+              label,
+              kind,
+              ...(taskType ? { toolName: taskType } : {}),
+              startedAt: bgFirstSeen.get(taskId) ?? now,
+              lastActivityAt: now
+            })
+            if (!bgFirstSeen.has(taskId)) bgFirstSeen.set(taskId, now)
+          }
+          if (list.length > 0) sawBackgroundTask = true
+          if (bgWaiting) {
+            if (bgTasks.size > 0) {
+              events.onBackgroundWait?.(bgSnapshot())
+              if ([...bgTasks.keys()].sort().join(',') !== prevKey) armStaleTimer()
+            } else {
+              // 台账静默清空（若后续没有 task_notification 也不必等满 20 分钟；正常场景 1-5ms 后收到 task_notification 会立刻取消本定时器）
+              armDrainGrace(process.env.AGENTDECK_BG_DRAIN_GRACE_MS ? bgDrainGraceMs() : Math.max(bgDrainGraceMs(), 30_000))
+            }
+          }
+        } else if (j.type === 'system' && j.subtype === 'task_started') {
+          if (j.is_backgrounded === false) return // 前台任务走主时间线 tool 事件，不进后台台账
+          clearDrainTimer()
+          sawBackgroundTask = true
+          const now = Date.now()
+          const taskId = jsonString(j.task_id)
+          const taskType = jsonString(j.task_type)
+          const label = jsonString(j.description) || taskType || taskId
+          if (taskId) {
+            const kind: BackgroundTaskKind = taskType === 'local_agent' ? 'subagent' : taskType === 'local_bash' ? 'bash' : 'other'
+            const prev = bgTasks.get(taskId)
+            bgLabelsById.set(taskId, label)
+            bgTasks.set(taskId, {
+              taskId,
+              label,
+              kind,
+              ...(taskType ? { toolName: taskType } : {}),
+              startedAt: prev?.startedAt ?? bgFirstSeen.get(taskId) ?? now,
+              lastActivityAt: now
+            })
+            if (!bgFirstSeen.has(taskId)) bgFirstSeen.set(taskId, now)
+          }
+          emit({ kind: 'status', text: `后台任务已启动: ${label}` })
+          if (bgWaiting) {
+            armStaleTimer()
+            events.onBackgroundWait?.(bgSnapshot())
+          }
+        } else if (j.type === 'system' && j.subtype === 'task_updated') {
+          const taskId = jsonString(j.task_id)
+          const rec = taskId ? bgTasks.get(taskId) : undefined
+          if (!rec) return
+          rec.lastActivityAt = Date.now()
+          if (bgWaiting) {
+            armStaleTimer()
+            events.onBackgroundWait?.(bgSnapshot())
+          }
+        } else if (j.type === 'system' && j.subtype === 'task_notification') {
+          const taskId = jsonString(j.task_id)
+          if (!taskId) return
+          clearDrainTimer()
+          sawBackgroundTask = true
+          const rec = bgTasks.get(taskId)
+          const label = rec?.label ?? bgLabelsById.get(taskId) ?? taskId
+          const status = jsonString(j.status) || 'completed'
+          if (rec) rec.lastActivityAt = Date.now()
+          if (status === 'failed') emit({ kind: 'status', text: `后台任务失败: ${label}` })
+          else emit({ kind: 'status', text: `后台任务已完成: ${label}` })
+          if (status === 'completed' || status === 'failed') bgTasks.delete(taskId)
+          if (bgWaiting) {
+            if (bgTasks.size === 0) {
+              // 最后一个后台任务收尾：回调回合即将开始
+              emit({ kind: 'status', text: '▶ 后台任务跑完了，继续执行' })
+              exitBgWait()
+            } else {
+              events.onBackgroundWait?.(bgSnapshot())
+            }
+          }
         } else if (j.type === 'assistant' && Array.isArray(jsonObject(j.message).content)) {
+          // 子代理内部发言（parent_tool_use_id 指向主会话工具调用）不进主时间线/委派文本
+          if (j.parent_tool_use_id != null && j.parent_tool_use_id !== '') return
+          clearDrainTimer()
           for (const value of jsonObject(j.message).content as unknown[]) {
             const part = jsonObject(value)
             if (part.type === 'text' && part.text) {
               emit({ kind: 'text', text: jsonString(part.text) })
+              pushDelegation(jsonString(part.text))
             } else if (part.type === 'tool_use') {
               const name = jsonString(part.name)
               // 编辑元数据用**未截断**的原始入参算；args 字段仍只给 200 字预览
@@ -175,6 +419,7 @@ export function createClaudeBackend(): AgentBackend {
             }
           }
         } else if (j.type === 'user' && Array.isArray(jsonObject(j.message).content)) {
+          if (j.parent_tool_use_id != null && j.parent_tool_use_id !== '') return
           for (const value of jsonObject(j.message).content as unknown[]) {
             const part = jsonObject(value)
             if (part.type === 'tool_result') {
@@ -190,28 +435,54 @@ export function createClaudeBackend(): AgentBackend {
             }
           }
         } else if (j.type === 'result') {
+          // 注意：后台任务场景进程会吐出多段 result（首段如 "STARTED"，末段才是真实交付），
+          // 这里只落账不收口；收口时机由下方三分支决定。
           const response = jsonString(j.result)
-          emit({
-            kind: 'usage',
-            data: {
-              costUsd: jsonNumber(j.total_cost_usd),
-              numTurns: jsonNumber(j.num_turns),
-              durationMs: jsonNumber(j.duration_ms) ?? Math.max(0, Date.now() - turnStartedAt),
-              ...jsonObject(j.usage),
-              usageSessionId: sessionId, claudeVersion: cliVersion, modelUsage: j.modelUsage
-            }
-          })
-          emit({ kind: 'final', text: response })
-          finish(!j.is_error, response, j.is_error ? response : undefined)
+          resultCount++
+          latestResult = { response, ok: !j.is_error, error: j.is_error ? response : undefined }
+          latestCostUsd = jsonNumber(j.total_cost_usd) ?? latestCostUsd
+          latestNumTurns = jsonNumber(j.num_turns) ?? latestNumTurns
+          latestDurationMs = jsonNumber(j.duration_ms) ?? latestDurationMs
+          latestModelUsage = j.modelUsage
+          const rawUsage = jsonObject(j.usage)
+          if (Object.keys(rawUsage).length) {
+            latestUsageRaw = rawUsage
+            tokenSums.input += jsonNumber(rawUsage.input_tokens) ?? 0
+            tokenSums.output += jsonNumber(rawUsage.output_tokens) ?? 0
+            tokenSums.cacheRead += jsonNumber(rawUsage.cache_read_input_tokens) ?? 0
+            tokenSums.cacheCreation += jsonNumber(rawUsage.cache_creation_input_tokens) ?? 0
+          }
+          pushDelegation(response)
+          usagePending = true
+          if (!sawBackgroundTask && bgTasks.size === 0) {
+            // 普通无后台任务回合：与旧行为逐字段一致，0ms 立即收尾
+            emitUsageAndFinal()
+            finish(!j.is_error, response, j.is_error ? response : undefined)
+          } else if (bgTasks.size > 0) {
+            // 仍有活跃后台任务：进入等待态（心跳续命 + 兜底定时器），等回调回合最终 result
+            enterBgWait()
+          } else {
+            // 观测过后台任务且台账已清空：
+            // - resultCount===1 可能是「快速后台任务在首 result 前已完成、Claude 即将发回调 LLM 请求」的竞态，
+            //   默认给 45s 宽限（一旦 init/assistant 到达立即取消；若无回调，真实进程在 <100ms 内退出并经 runner.exited 收口）；
+            // - resultCount>1 或测试显式覆写 AGENTDECK_BG_DRAIN_GRACE_MS 时走短宽限兜底。
+            armDrainGrace(resultCount === 1 && !process.env.AGENTDECK_BG_DRAIN_GRACE_MS ? Math.max(bgDrainGraceMs(), 45_000) : bgDrainGraceMs())
+          }
         }
       }
     })
-    onSpawn?.(runner)
-    events.onLaunch?.({ stop: () => runner.kill() })
+    onSpawn?.(runner, completeBackgroundWait)
+    events.onLaunch?.({ stop: () => runner.kill(), completeBackgroundWait })
 
     void runner.exited.then((exitInfo) => {
       cleanupTempFiles()
       if (!settled) {
+        if (latestResult) {
+          // 等待/收口路径：进程退出即用最后一段 result 收口（delegationText 含跨回调回合的全部主回复）
+          usagePending = true
+          finish(latestResult.ok, latestResult.response, latestResult.error)
+          return
+        }
         if (forkSession && !sessionId) sessionIdResolve('')
         finish(
           exitInfo.code === 0,
@@ -233,6 +504,8 @@ export function createClaudeBackend(): AgentBackend {
     delegationTransport: 'mcp',
     // resumeSessionId 走 `claude --resume <id>`：每回合独立进程按 provider 落盘的会话恢复
     supportsResume: true,
+    // Claude Code 按编码后的 cwd 组织 ~/.claude/projects/<cwd>/<sessionId>.jsonl，换目录无法定位原会话
+    resumeRequiresSameCwd: true,
     // forkFromSessionId 走 `claude --resume <id> --fork-session`：克隆会话并生成新 sessionId
     supportsFork: true,
     async probe() {
@@ -242,10 +515,12 @@ export function createClaudeBackend(): AgentBackend {
     async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, connection, thinking, thinkingProtocol, systemPrompt, mcpEndpoint, turn, idleTimeoutMs }) {
       const dir = workdir || process.cwd()
       let own: Pick<CliJsonlRunner, 'kill'> | null = null
+      // 当前回合的逃生舱：会话级 completeBackgroundWait 透传给最近一个回合的进程句柄
+      let bgEscape: (() => Promise<{ ok: boolean; error?: string }>) | null = null
       // 每个回合都是独立进程：把它自己的回合身份绑到该进程的所有回调上，
       // 被杀掉的旧进程再吐终态也只会带着旧身份，被运行器丢弃。
       const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, turnThinking?: ThinkingLevel, forkSession = false, turnIdleTimeoutMs = idleTimeoutMs) =>
-        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, connection, turnThinking ?? thinking, (r) => { own = r }, systemPrompt, mcpEndpoint, forkSession, turnIdleTimeoutMs, thinkingProtocol)
+        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, connection, turnThinking ?? thinking, (r, escape) => { own = r; bgEscape = escape }, systemPrompt, mcpEndpoint, forkSession, turnIdleTimeoutMs, thinkingProtocol)
       const isForkStart = !resumeSessionId && !!forkFromSessionId
       const first = runTurn(prompt, isForkStart ? forkFromSessionId : resumeSessionId, turn, undefined, isForkStart)
       const sidPromise = first.then((r) => r.sessionId).catch(() => '')
@@ -257,6 +532,8 @@ export function createClaudeBackend(): AgentBackend {
       const session: BackendSession = {
         sessionId: sid,
         turnScoped: true,
+        // 后台任务等待逃生舱（首回合等待期会话尚不存在，走 onLaunch 句柄；续聊回合走这里）
+        completeBackgroundWait: () => (bgEscape ? bgEscape() : Promise.resolve({ ok: false, error: '当前不在后台任务等待中' })),
         async send(content, turnStamp, opts) {
           const res = await runTurn(content, sid, turnStamp, opts?.thinking, false, opts?.idleTimeoutMs)
           if (!res.ok) throw new Error(res.error || '回合失败')

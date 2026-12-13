@@ -3,6 +3,7 @@ import path from 'node:path'
 import { DEFAULT_SETTINGS, type AgentThinking, type AppSettings, type Issue, type RunTrigger, type Task } from '../shared/types'
 import { TaskStore } from './store'
 import { IssueStore } from './issue-store'
+import { FamilyNoteStore } from './family-notes'
 import { GoalStore } from './goal-store'
 import { GoalController } from './goal-controller'
 import { TaskService } from './task-service'
@@ -55,6 +56,8 @@ export class SidecarRuntime {
   readonly goalController: GoalController
   readonly agents: SidecarAgent[]
   readonly settings: AppSettings
+  /** 家族临时备注库（与主进程 FamilyNoteStore 同构；userData/family-notes/*.json） */
+  readonly familyNotes: FamilyNoteStore
   private started = false
 
   constructor(readonly userDataDir: string) {
@@ -104,6 +107,9 @@ export class SidecarRuntime {
     })
     this.runner.attachTeam(() => this.agents)
     this.runner.attachTaskService(this.taskService)
+    // 家族临时备注挂接（sidecar 没有会议控制器：脑内会议查表不挂，会议成员家族经任务记录回溯）
+    this.familyNotes = new FamilyNoteStore(userDataDir)
+    this.runner.attachFamilyNotes(this.familyNotes)
     this.goalController = new GoalController(this.goalStore = new GoalStore(userDataDir), {
       createTask: (input) => this.taskService.createTask({ title: input.title, prompt: input.prompt, workdir: input.workdir, backend: input.backend, agentId: input.agentId, ...(input.thinking ? { thinking: input.thinking } : {}), ...(input.thinkingSource ? { thinkingSource: input.thinkingSource } : {}), ...(input.thinkingReason ? { thinkingReason: input.thinkingReason } : {}), issueId: input.issueId, goalId: input.goalId, phaseIndex: input.phaseIndex, dedupeKey: input.dedupeKey, startNow: input.startNow }, input.trigger),
       enqueueTask: (task) => this.runner.enqueue(task),

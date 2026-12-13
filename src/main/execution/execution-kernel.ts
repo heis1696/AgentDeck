@@ -133,8 +133,8 @@ export class ExecutionKernel {
   /** Turn sequence for stamp ids (monotonic across sessions of one runner). */
   private turnSeq = 0
   readonly turnStartObservers = new Map<string, (identity: { taskId: string; runId: string; turnId: string }) => void>()
-  /** 启动即注册的中止句柄（一次性 CLI 在 session 返回前就要能取消） */
-  readonly launchHandles = new Map<string, { stop: () => void | Promise<unknown> }>()
+  /** 启动即注册的中止与后台等待控制句柄（一次性 CLI 在 session 返回前就要能取消或跳过后台等待） */
+  readonly launchHandles = new Map<string, { stop: () => void | Promise<unknown>; completeBackgroundWait?: () => Promise<{ ok: boolean; error?: string }> }>()
   /** Delayed provider retries must be cancellable and must not outlive shutdown. */
   readonly retryTimers = new Map<string, NodeJS.Timeout>()
   /** 回合空转看门狗：等待终态期间任务有新事件即续命，长时间无进展才判超时 */
@@ -251,6 +251,7 @@ export class ExecutionKernel {
         return record?.events.onPermission?.(req) ?? Promise.resolve({ decision: 'deny' as const })
       },
       onSessionId: (sessionId, stamp) => { pick(stamp)?.events.onSessionId?.(sessionId) },
+      onBackgroundWait: (wait, stamp) => { pick(stamp)?.events.onBackgroundWait?.(wait) },
       onLaunch: (handle) => {
         const record = router.current()
         if (!record || !this.isCurrentRun(record.claim) || !this.lifecycle(record.taskId).accepts(record.token)) {

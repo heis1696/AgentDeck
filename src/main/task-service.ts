@@ -1,4 +1,5 @@
 import type { Task, RunTrigger, WorktreeInfo, ThinkingLevel, ThinkingSource, TaskForkMode, TaskTransferMeta } from '../shared/types'
+import { resolveFamilyId } from '../shared/family'
 import type { TaskCouncilMeta } from '../shared/inner-council'
 import { sameExecutionOwner, type TaskStore } from './store'
 import type { IssueStore } from './issue-store'
@@ -29,6 +30,8 @@ export interface TaskCreateInput {
   suppressIssue?: boolean
   issueId?: string
   continuesFrom?: string
+  /** 统一家族 ID：显式传入优先；缺省由 createTask 沿父/前驱继承或落根 Issue ID */
+  familyId?: string
   forkedFromTaskId?: string
   forkedFromIssueId?: string
   forkFromSessionId?: string
@@ -239,9 +242,24 @@ export class TaskService {
         ...(input.meetingTaskRole ? { meetingTaskRole: input.meetingTaskRole } : {}),
         ...(input.council ? { council: input.council } : {}),
         ...(dedupeKey ? { dedupeKey } : {}),
-        ...(delegateSourceRunId ? { delegateSourceRunId } : {})
+        ...(delegateSourceRunId ? { delegateSourceRunId } : {}),
+        ...(input.familyId?.trim() ? { familyId: input.familyId.trim() } : {})
       })
-      if (!created.suppressIssue && !created.issueId) tx.update(created.id, { issueId: 'iss_' + created.id })
+      if (!existing) {
+        const patches: Partial<Task> = {}
+        if (!created.suppressIssue && !created.issueId) patches.issueId = 'iss_' + created.id
+        // 统一家族 ID：显式传入（已随 create 落在 created 上）优先；委派子单/阶段接力沿
+        // parentTaskId → continuesFrom 继承；普通顶层任务落到自己的根 Issue ID；
+        // 办公室会话等无 Issue 内部单不强写假家族。
+        if (!created.familyId?.trim()) {
+          if (input.parentTaskId || input.continuesFrom) {
+            patches.familyId = resolveFamilyId(created, new Map(tx.list().map((item) => [item.id, item])))
+          } else if (!created.suppressIssue) {
+            patches.familyId = patches.issueId ?? created.issueId ?? 'iss_' + created.id
+          }
+        }
+        if (patches.issueId !== undefined || patches.familyId !== undefined) tx.update(created.id, patches)
+      }
       return tx.get(created.id)!
     })
     this.issueStore?.syncEventually(this.store.list())
@@ -251,6 +269,10 @@ export class TaskService {
 
   createChildTask(input: ChildTaskCreateInput): Task {
     const parent = this.store.get(input.parentTaskId)
+    // 家族身份显式随父落盘：委派子单（含脑内会议成员）与宿主任务同一 familyId
+    const familyId = parent
+      ? resolveFamilyId(parent, new Map(this.store.list().map((item) => [item.id, item])))
+      : undefined
     return this.createTask({
       title: input.title,
       prompt: input.prompt,
@@ -261,6 +283,7 @@ export class TaskService {
       ...(input.thinkingSource ? { thinkingSource: input.thinkingSource } : {}),
       ...(input.thinkingReason ? { thinkingReason: input.thinkingReason } : {}),
       parentTaskId: input.parentTaskId,
+      ...(familyId?.trim() ? { familyId: familyId.trim() } : {}),
       dedupeKey: input.dedupeKey,
       workerIndex: input.workerIndex,
       unavailableReason: input.unavailableReason,
@@ -298,10 +321,13 @@ export class TaskService {
       }
       if (repeatsHandoffPhase(source, brief)) return null
       const firstLine = brief.split(/\r?\n/).map((line) => line.trim()).find(Boolean)
+      // 接力后继与源任务同一 familyId（家族身份沿接力链延续）
+      const familyId = resolveFamilyId(source, new Map(tx.list().map((item) => [item.id, item])))
       const task = tx.create({
         title: '▶ ' + (firstLine?.slice(0, 40) ?? source.title + ' (next phase)'),
         prompt: brief, workdir: source.workdir, agentId: source.agentId, backend: source.backend,
         issueId, continuesFrom: source.id, trigger: 'handoff',
+        ...(familyId?.trim() ? { familyId: familyId.trim() } : {}),
         ...(input.thinking ? { thinking: input.thinking } : {}),
         ...(input.thinkingSource ? { thinkingSource: input.thinkingSource } : {}),
         ...(input.thinkingReason?.trim() ? { thinkingReason: input.thinkingReason.trim().slice(0, 120) } : {}),

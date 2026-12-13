@@ -11,6 +11,8 @@ export interface MissionTreeProps {
   pinnedSplitId?: string | null
   collapsed: boolean
   relays: RelayChainEntry[]
+  /** 外部递增触发自动展开接力谱系（如点击顶栏接力进度胶囊） */
+  lineageOpenSeq?: number
   forkParent?: Task | null
   forkedChildren: Task[]
   goal: Goal | null
@@ -51,6 +53,7 @@ export const MissionTree = memo(function MissionTree({
   pinnedSplitId,
   collapsed,
   relays,
+  lineageOpenSeq = 0,
   forkParent,
   forkedChildren,
   goal,
@@ -66,8 +69,11 @@ export const MissionTree = memo(function MissionTree({
   onOpenMeeting,
   onOpenFork
 }: MissionTreeProps) {
-  // 谱系默认折叠，避免窄左树常态占用过多纵向空间
+  // 谱系默认折叠，避免窄左树常态占用过多纵向空间；外部点击顶栏接力胶囊时自动展开
   const [lineageOpen, setLineageOpen] = useState(false)
+  useEffect(() => {
+    if (lineageOpenSeq > 0) setLineageOpen(true)
+  }, [lineageOpenSeq])
   const [expanded, setExpanded] = useState<Map<string, boolean>>(() => new Map())
   const [width, setWidth] = useState(() => {
     try {

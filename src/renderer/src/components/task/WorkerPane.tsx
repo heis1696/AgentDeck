@@ -21,6 +21,7 @@ import { useTaskEvents } from '../../hooks/useTaskEvents'
 import { useTurnModel } from '../../hooks/turnModel'
 import { scrollElementTo } from '../../ui/motion'
 import { FOLLOW_EPSILON, TurnTimeline } from './TurnTimeline'
+import { BackgroundWaitBanner } from './BackgroundWaitBanner'
 import { PermissionPrompt } from './PermissionPrompt'
 import { InterruptDialog } from './InterruptDialog'
 import { resolveWorkerExecution, type WorkerExecution } from './workerExecution'
@@ -79,6 +80,20 @@ function WorkerDetail({ task, onOpen, readOnly, dockRootId, execution }: { task:
     } finally {
       setStopBusy(false)
       setInterrupting(false)
+    }
+  }
+  // 后台任务等待：Dock 内一键跳过子单的孤儿后台等待，不必取消整单丢交付
+  const [bgCompleteBusy, setBgCompleteBusy] = useState(false)
+  const handleCompleteBgWait = async () => {
+    if (bgCompleteBusy) return
+    setBgCompleteBusy(true)
+    try {
+      const result = await taskService.completeBackgroundWait(task.id)
+      if (!result.ok && result.error) ui.toast.error(result.error)
+    } catch (e) {
+      ui.toast.error(e instanceof Error ? e.message : String(e))
+    } finally {
+      setBgCompleteBusy(false)
     }
   }
   useEffect(() => () => {
@@ -154,6 +169,7 @@ function WorkerDetail({ task, onOpen, readOnly, dockRootId, execution }: { task:
     ? status ? TASK_STATUS_LABELS[status] : '状态未记录'
     : isParkedQueued(task) ? PARKED_QUEUED_LABEL : TASK_STATUS_LABELS[task.status]
   const stoppable = !readOnly && (running || task.status === 'queued')
+  const bgWait = !readOnly && running && task.backgroundWait?.tasks?.length ? task.backgroundWait : null
   const error = readOnly ? executionView?.error : task.error ? task.failure?.title ?? task.error : undefined
   return <section className={`worker-pane status-${status ?? 'unknown'}${running ? ' is-live' : ''}`} aria-label={readOnly ? '会议执行详情' : '子任务详情'}>
     <header className="worker-pane-header">
@@ -184,6 +200,7 @@ function WorkerDetail({ task, onOpen, readOnly, dockRootId, execution }: { task:
       {running && <span className="worker-pane-progress" aria-hidden="true" />}
     </header>
     {error && <div className="worker-pane-error" role="status">{error}</div>}
+    {bgWait && <BackgroundWaitBanner compact wait={bgWait} busy={bgCompleteBusy} onCompleteNow={() => void handleCompleteBgWait()} />}
     {!readOnly && permission && <PermissionPrompt key={permission.requestToken ?? permission.requestId} permission={permission} busy={permissionBusy} onAnswer={(choice) => void answerPermission(choice)} />}
     {!readOnly && permissionError && <div className="data-state-banner" role="alert"><span>{permissionError}</span><button type="button" className="btn" onClick={() => void refreshPermissions()}><RefreshCw size={13} /> 刷新审批</button></div>}
     {!readOnly && permissionNotice && <div className="data-state-banner" role="status">{permissionNotice}</div>}

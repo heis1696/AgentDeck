@@ -258,4 +258,14 @@ const mcpDoneThenTool = buildTurns([
 ok(mcpDoneThenTool.length === 2 && mcpDoneThenTool[0].usage?.inputTokens === 50, 'trailing usage stays on turn 1 while post-done tool opens turn 2')
 ok(mcpDoneThenTool[1].items.some((i) => i.type === 'work') && mcpDoneThenTool[1].items.some((i) => i.type === 'final' && i.text === '第二轮完毕'), 'turn 2 owns its own tool worklog and final bubble')
 
+// 回合真实起始时间戳（startedAt）：回合开启事件（user / 首事件 / 回灌横幅 / turn.done 后新事件）
+// 的 ts 必须原样写进 turn.startedAt；仅靠 prompt 兜底构造的空回合不伪造时间戳。
+ok(turns[0].startedAt === 1 && turns[1].startedAt === 8, 'user events seed each turn with the triggering event ts')
+ok(implicit[0].startedAt === 1, 'implicit plain-text (no tool) turn starts at its first event ts')
+ok(mcpRoundTrip[1].startedAt === 9, 'feedback banner opens the next turn at the feedback event ts')
+ok(mcpSilentRound1[1].startedAt === 6, 'silent round feedback opens turn 2 at the feedback event ts')
+ok(mcpDoneThenTool[1].startedAt === 4, 'post-done new turn starts at its first event ts')
+const promptOnly = buildTurns([], '仅提示词兜底回合')
+ok(promptOnly.length === 1 && promptOnly[0].startedAt === undefined, 'prompt-only fallback turn does not fabricate startedAt')
+
 if (!process.exitCode) console.log('\n✅ TURN MODEL SMOKE PASSED')

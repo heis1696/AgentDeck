@@ -140,6 +140,15 @@ const bare = p.fullTextPointerLines('', false, 3)
 check(bare.length === 2 && bare[0] === '— 全文入口 —' && bare[1].includes('#3') && bare[1].includes('详情') && bare[1].includes('读不到'), '全文入口兜底：写明本会话读不到')
 const both = p.fullTextPointerLines('.agentdeck-reports/c1.md', true, 1)
 check(both[1].includes('你可以直接读取') && both[2].includes('Issue 评论「队员报告全文') && both[2].includes('读不到'), '全文入口：逐条写明谁读得到')
+{
+  const ts = Date.UTC(2026, 11, 13, 1, 7, 37)
+  const d = new Date(ts)
+  const pad = (n) => String(n).padStart(2, '0')
+  const expectedLocal = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
+  const md = p.reportCopyMarkdown({ childId: 'c1', title: 'T', seq: 1, status: 'done', runId: 'r1', finishedAt: ts, body: 'ok' })
+  const line = md.split('\n').find((l) => l.startsWith('- 终态时间：')) ?? ''
+  check(line.includes(expectedLocal) && /\([+-]\d{2}:\d{2}\)$/.test(line) && !line.endsWith('Z'), `报告副本终态时间使用本地时间与显式时区偏移（${line}）`)
+}
 const longBody = delegate.buildChildReportBody({ status: 'done', result: 'y'.repeat(p.REPORT_INLINE_MAX + 5), pointers: bare })
 check(longBody.includes(`结果原文 ${p.REPORT_INLINE_MAX + 5} 字`) && !longBody.includes('yyyy'), '长结果未走总结轮：正文注明原文为何不在')
 check(!delegate.buildChildReportBody({ status: 'done', result: 'y'.repeat(p.REPORT_INLINE_MAX + 5), summaryFallbackNote: p.summaryFallbackNote('总结轮未产出') }).includes('结果原文'), '总结轮回退时不叠加超界注记')

@@ -1302,6 +1302,50 @@ button.run-rail-item.is-squad:hover { filter: brightness(1.08); }
 .permission-actions { flex: 0 1 auto; display: flex; flex-wrap: wrap; max-width: 100%; gap: 8px; }
 .detail .permission-actions .btn { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 
+/* ---------- F2. 后台任务等待横幅：把「还在等什么」说清 + 一键跳过（排队琥珀语义） ---------- */
+.bg-wait-banner {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--status-queued) 32%, var(--border));
+  border-left: 3px solid var(--status-queued);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--status-queued-bg) 52%, var(--bg-raised));
+}
+.bg-wait-banner.is-stale {
+  border-color: color-mix(in srgb, var(--status-queued) 54%, var(--border));
+  background: color-mix(in srgb, var(--status-queued-bg) 82%, var(--bg-raised));
+}
+.bg-wait-info { display: flex; flex: 1 1 220px; flex-direction: column; gap: 5px; min-width: 0; overflow-wrap: anywhere; }
+.bg-wait-head { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.bg-wait-title { display: inline-flex; align-items: center; gap: 5px; color: var(--text); font-size: var(--text-label); font-weight: var(--weight-semibold); }
+.bg-wait-count {
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  color: var(--status-queued-fg);
+  background: var(--status-queued-bg);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+}
+.bg-wait-elapsed { color: var(--text-faint); font: var(--text-micro) var(--mono); font-variant-numeric: tabular-nums; }
+.bg-wait-stale-note { color: var(--status-queued-fg); font-size: var(--text-micro); }
+.bg-wait-list { display: flex; flex-direction: column; gap: 3px; margin: 0; padding: 0; list-style: none; }
+.bg-wait-item { display: flex; align-items: baseline; gap: 6px; min-width: 0; color: var(--text-dim); font-size: var(--text-caption); }
+.bg-wait-kind {
+  flex: none;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--bg-inset);
+  color: var(--text-faint);
+  font: var(--text-micro)/1.6 var(--mono);
+}
+.bg-wait-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bg-wait-actions { display: flex; flex: none; align-items: center; gap: 6px; margin-left: auto; }
+.bg-wait-actions .btn { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+
 /* ---------- G. Git 改动 / 结果：摘要吸顶 + 长内容可聚焦 ---------- */
 .detail-body > .git-pane { display: flex; flex-direction: column; gap: 8px; }
 .git-summary {
@@ -1463,7 +1507,7 @@ html:root :is(.detail-body, .result, .git-pane, .issue-timeline, .float-window)
 .detail-page .detail-main > .detail-body > :is(.log.chat, .result, .git-pane),
 .detail-page .wb-stage-body > .chat-wrap > .log.chat,
 .detail-page .wb-drawer-files-body > .git-pane { width: 100%; max-width: none; }
-.detail-page .detail-main > :is(.permission-banner, .error-banner, .integration-banner, .issue-blocked-banner, .worker-banner) {
+.detail-page .detail-main > :is(.permission-banner, .error-banner, .integration-banner, .issue-blocked-banner, .worker-banner, .bg-wait-banner) {
   width: auto;
   max-width: calc(100% - var(--page-gutter) * 2);
   margin: 10px var(--page-gutter) 4px;
@@ -2135,4 +2179,109 @@ details[open] > summary .protocol-card-caret {
 .uq-history { font-size: var(--text-label); }
 .uq-history-question { margin-top: var(--space-2); }
 .uq-history-options { display: flex; flex-wrap: wrap; gap: var(--space-1); margin-top: var(--space-1); }
+
+/* ---- 接力收官申报卡 / 家族备注协议芯片 / Fork 附带原家族备注（family-relay · 全令牌化，对齐视觉原型第 1/3 区） ---- */
+
+/* 收官申报卡：与 ContinueCard 对称，左缘色条编码三态（完工绿 / 暂止琥珀 / 受阻红） */
+.relay-conclusion-card {
+  margin: 10px 0;
+  border: 1px solid var(--border-subtle);
+  border-left: 2px solid var(--status-done);
+  border-radius: var(--radius-md);
+  background: var(--chat-card-bg);
+  overflow: hidden;
+}
+.relay-conclusion-card.is-paused { border-left-color: var(--status-queued); }
+.relay-conclusion-card.is-blocked { border-left-color: var(--status-failed); }
+.relay-conclusion-card-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+}
+.relay-conclusion-card-icon { display: inline-flex; align-items: center; color: var(--status-done-fg); }
+.relay-conclusion-card.is-paused .relay-conclusion-card-icon { color: var(--status-queued-fg); }
+.relay-conclusion-card.is-blocked .relay-conclusion-card-icon { color: var(--status-failed-fg); }
+.relay-conclusion-card-tag {
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--status-done-bg);
+  color: var(--status-done-fg);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+}
+.relay-conclusion-card.is-paused .relay-conclusion-card-tag { background: var(--status-queued-bg); color: var(--status-queued-fg); }
+.relay-conclusion-card.is-blocked .relay-conclusion-card-tag { background: var(--status-failed-bg); color: var(--status-failed-fg); }
+.relay-conclusion-card-body {
+  padding: var(--space-2) var(--space-3) 10px;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+}
+.relay-conclusion-card-summary { margin: 0; line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+.relay-conclusion-card-phases { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: var(--space-2); }
+.relay-conclusion-card-phase-label { font-size: var(--text-micro); color: var(--text-faint); margin-right: 2px; }
+.relay-conclusion-card .relay-phase-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+}
+.relay-conclusion-card .relay-phase-chip.is-done { border-color: color-mix(in srgb, var(--status-done) 30%, transparent); color: var(--status-done-fg); }
+.relay-conclusion-card .relay-phase-chip.is-rem { border-color: color-mix(in srgb, var(--status-queued) 32%, transparent); color: var(--status-queued-fg); }
+
+/* 家族备注协议芯片：对话流内紧凑单行（靛蓝系对齐 FamilyNotesPane 抽屉） */
+.family-note-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  margin: 4px 0;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--chat-card-bg);
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+}
+.family-note-chip-icon { display: inline-flex; align-items: center; color: var(--tint-indigo-fg); flex: 0 0 auto; }
+.family-note-chip-tag {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--tint-indigo-bg);
+  color: var(--tint-indigo-fg);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+}
+.family-note-chip-author { flex: 0 0 auto; color: var(--text); font-size: var(--text-micro); font-weight: var(--weight-medium); }
+.family-note-chip-text { min-width: 0; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Fork 弹窗「附带原家族临时备注」勾选框：与 fork-pin-box 同款内嵌盒（原型第 3 区） */
+.fork-notes-box {
+  margin-top: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.fork-notes-toggle {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--text);
+  font-size: var(--text-caption);
+  cursor: pointer;
+}
+.fork-notes-toggle svg { color: var(--tint-indigo-fg); flex-shrink: 0; }
+.fork-notes-toggle strong { font-weight: var(--weight-semibold); color: var(--tint-indigo-fg); }
+.fork-notes-sub { margin: 0; padding-left: 22px; color: var(--text-faint); font-size: var(--text-micro); line-height: 1.45; }
 .uq-history-options span { background: var(--bg-hover); color: var(--text-dim); border-radius: var(--radius-pill); padding: var(--space-1) var(--space-2); font-size: var(--text-caption); }

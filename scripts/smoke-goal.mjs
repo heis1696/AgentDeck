@@ -294,6 +294,41 @@ ok(controller.runs(rmGoal.id).length === 0 && controller.checkpoints(rmGoal.id).
 ok(cancelCalls.includes(rmTask.id) && rmTask.status === 'cancelled', 'remove cancels the in-flight task')
 ok(!controller.list().some((goal) => goal.id === rmGoal.id), 'goal no longer listed')
 
+// === 场景 11：多阶段 followUp 时长去重（task.usage.durationMs 跨轮累计不得造成 totalDurationMs 双计）===
+const issue9 = 'iss_duration_dedup'
+const durGoal = controller.create({
+  text: 'Multi-phase duration dedup',
+  issueId: issue9,
+  completionConditions: ['phase2 done'],
+  stopConditions: [],
+  maxRuns: 3,
+  maxDurationMs: 100_000,
+  workdir: userData,
+  startNow: true
+})
+const durTask = tasks.at(-1)
+durTask.runId = 'run_dur_p0'
+durTask.phaseIndex = 0
+durTask.sessionId = 'sess_dur_1'
+durTask.status = 'done'
+durTask.startedAt = 10_000
+durTask.endedAt = 10_100
+durTask.usage = { inputTokens: 1, outputTokens: 1, totalTokens: 2, costUsd: 0, durationMs: 100, turns: 1 }
+durTask.result = JSON.stringify({ summary: 'p0', completedConditions: [], incompleteConditions: ['phase2 done'], nextPlan: 'p1', blockers: [] })
+controller.onTaskChanged(durTask)
+await new Promise((r) => setTimeout(r, 80))
+durTask.runId = 'run_dur_p1'
+durTask.phaseIndex = 1
+durTask.status = 'done'
+durTask.startedAt = 20_000
+durTask.endedAt = 20_200
+// 模拟 task-finalizer 对整单事件全量聚合：usage.durationMs 累计为 100 + 200 = 300
+durTask.usage = { inputTokens: 2, outputTokens: 2, totalTokens: 4, costUsd: 0, durationMs: 300, turns: 2 }
+durTask.result = JSON.stringify({ summary: 'p1', completedConditions: ['phase2 done'], incompleteConditions: [], nextPlan: '', blockers: [] })
+controller.onTaskChanged(durTask)
+const settledDurGoal = controller.get(durGoal.id)
+ok(settledDurGoal?.status === 'completed' && settledDurGoal.totalDurationMs === 300, `multi-phase followUp sums each phase once: 100+200=300 (got ${settledDurGoal?.totalDurationMs})`)
+
 fs.rmSync(outDir, { recursive: true, force: true })
 if (failed) process.exitCode = 1
 else console.log('\n✅ GOAL SMOKE PASSED (v2)')

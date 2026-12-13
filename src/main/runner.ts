@@ -6,13 +6,15 @@ import { deriveWorkspaceKeySync, isSubordinateActiveForLeader } from '../shared/
 import { DEFAULT_MAX_COUNCILS_PER_TASK } from '../shared/inner-council'
 import { WORKSPACE_MEMORY_MAX_CREATES_PER_RUN } from '../shared/workspace-memory'
 import { ruleMatchesRole, type EffectiveWorkspaceRule } from '../shared/workspace-rules'
+import { buildTaskLookup, normalizeRelayConclusion, resolveFamilyId, type FamilyMeetingLike, type FamilyNoteActor, type FamilyNoteMutationResult, type FamilyNoteRunnerPort } from '../shared/family'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import { type TaskExpectation, type TaskStore } from './store'
 import { createExecutionOwner } from './persistence'
 import type { AgentBackend, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnStamp, DelegationTransport, PermissionRequest, BackendTurnResult, SystemPromptMode } from './backends/types'
 import { runDelegationLoop, parseContinueMerged, stripContinue, parseDelegates, stripDelegates, stripRoundNotes, stripReviews, parseConsultsMerged, stripConsults, parseInvestigatesMerged, stripInvestigates, ancestorBudget, escapeProtocolLiterals, findUnmatchedConsultOpens, findUnmatchedInvestigateOpens, unmatchedConsultOpenReason, unmatchedInvestigateOpenReason, MAX_DEPTH, MAX_TOTAL_ROUNDS, type AgentLike, type DelegateCall, type ConsultCall, type InvestigateCall, type IssueCommentLike } from './delegate'
-import { buildAgentPrompt, buildDelegationBlock, buildForkNativePrompt, buildForkSnapshotPrompt, buildHostFraming, buildFallbackMcpBrief, buildMcpDelegationBlock, buildTurnAnchor, buildWorkspaceMemoryIndexBlock, isCaptainLike, handoffNoteBlock, transferContextBlock, buildTransferReceiveCue, delegateRecoveryNotice, consultReplyFeedback, investigationFeedback, CONTINUE_BLOCK, MCP_CONTINUE_BLOCK, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type HostRoleKind, type HostWorkspaceKind } from './prompts'
+import { buildAgentPrompt, buildDelegationBlock, buildForkNativePrompt, buildForkSnapshotPrompt, buildHostFraming, buildFallbackMcpBrief, buildMcpDelegationBlock, buildTurnAnchor, buildWorkspaceMemoryIndexBlock, buildFamilyNotesBlock, buildFamilyNotesDeltaBlock, buildRelayOriginContextBlock, isCaptainLike, handoffNoteBlock, transferContextBlock, buildTransferReceiveCue, delegateRecoveryNotice, consultReplyFeedback, investigationFeedback, CONTINUE_BLOCK, MCP_CONTINUE_BLOCK, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type HostRoleKind, type HostWorkspaceKind } from './prompts'
+import { parseRelayConclusionMerged, relayConclusionTimelineText, stripRelayConclusion } from './relay-conclusion'
 import { McpDelegationServer, isAgentDeckMcpToolName, type McpRunBinding } from './mcp-delegation-server'
 import { buildForkSnapshotContext } from './fork'
 import { deleteWorkspaceMemory, getWorkspaceMemoryIndex, readWorkspaceMemories, resolveWorkspaceMemoryLocation, searchWorkspaceMemories, upsertWorkspaceMemory } from './workspace-memory'
@@ -581,6 +583,7 @@ export class TaskRunner {
   /** 关闭并移除内存会话（容错）：防止放弃的会话继续在后台跑、往任务日志里交错写事件。
    *  编排已迁内核（drain→双身份校验→sweep→暂存→摘登记→detachSession→释放台账）。 */
   async closeSession(taskId: string, expected?: TaskExpectation, preserveProviderSession = false) {
+    this.injectedFamilyNoteVersion.delete(taskId)
     await this.kernel.closeSession(taskId, expected, preserveProviderSession)
   }
 
@@ -593,6 +596,7 @@ export class TaskRunner {
    *  同一清单的 forget 档——新增状态只需改内核 sweep 与 purge 单点两处清单。 */
   async forget(taskId: string) {
     this.disposeEventBatches(taskId)
+    this.injectedFamilyNoteVersion.delete(taskId)
     const session = this.kernel.sessionOf(taskId)
     const workdir = this.kernel.workdirOf(taskId) ?? ''
     this.kernel.sweepTaskExecutionState(taskId, {
@@ -668,6 +672,7 @@ export class TaskRunner {
     const usage = aggregateUsage(this.store.readEvents(taskId, 0, Number.MAX_SAFE_INTEGER), this.store.get(taskId)?.backend)
     if (!this.store.updateIf(taskId, expected, {
       status: 'failed', endedAt: Date.now(), error, failure: classifyFailure({ error }),
+      backgroundWait: undefined,
       ...(usage ? { usage } : {}),
       ...(claim ? { terminatedRunId: claim.runId } : {})
     })) return false
@@ -750,6 +755,21 @@ export class TaskRunner {
   attachMeetingGuard(guard: (task: Task) => boolean) {
     this.meetingGuard = guard
   }
+
+  private familyNotesPort: FamilyNoteRunnerPort | null = null
+  /** 家族临时备注端口（首条消息全量注入 + 运行中增量热同步 + MCP 写工具落库；主进程/sidecar 挂 FamilyNoteStore） */
+  attachFamilyNotes(port: FamilyNoteRunnerPort) {
+    this.familyNotesPort = port
+  }
+
+  private getMeetingsLookup: (() => ReadonlyMap<string, FamilyMeetingLike>) | null = null
+  /** 会议查表提供者（脑内会议成员/会议行动项经 meetingId 归并到关联 Issue 的家族；向后兼容可不挂） */
+  attachMeetingsLookup(lookup: () => ReadonlyMap<string, FamilyMeetingLike>) {
+    this.getMeetingsLookup = lookup
+  }
+
+  /** 各任务已注入的家族备注版本（防刚写完立刻给自己回灌增量；forget/closeSession 清账） */
+  private readonly injectedFamilyNoteVersion = new Map<string, number>()
 
   private meetingGuardAllows(task: Task): boolean {
     // 会议守卫已注册为管线横切准入（构造函数），此处委托单点裁决
@@ -1028,12 +1048,67 @@ export class TaskRunner {
     const transport = this.resolveDelegationTransport(backend)
     const sysMode = this.resolveSystemPromptMode(backend)
     const canHandoff = !isCouncil && !isWorker && !office && !!task.issueId
+    // 阶段接力显式收官只对接力后继棒暴露（首棒/委派子单/会议零噪音）
+    const canConcludeRelay = canHandoff && !!task.continuesFrom
+    // 家族临时备注权限矩阵：脑内会议/办公室只读；顶层负责人（含首棒/接力后继/转接新队长/顶层单兵）可增改删；委派子单只追加。
+    // 'none'（未挂端口）由调用点按 this.familyNotesPort 折算，此处恒给出三值之一
+    const familyNotePermission: 'manage' | 'add' | 'readonly' = (isCouncil || office)
+      ? 'readonly'
+      : isWorker
+        ? 'add'
+        : 'manage'
     const maxRounds = this.opts().delegateMaxRounds ?? 6
     const maxTotalRounds = this.opts().delegateMaxTotalRounds ?? MAX_TOTAL_ROUNDS
     const maxDepth = this.opts().delegateMaxDepth ?? MAX_DEPTH
     const canConveneCouncil = !!this.innerCouncil && (roleKind === 'leader' || roleKind === 'solo') && task.backend !== 'dsh' && (this.opts().maxCouncilsPerTask ?? DEFAULT_MAX_COUNCILS_PER_TASK) > 0
     const activeRules = (this.taskWorkspaceRules.get(task.id) ?? []).filter((r) => ruleMatchesRole(r.target, roleKind))
-    return { me, framingAgent, team, isCouncil, office, isWorker, isInvestigation, isLeader, roleKind, workspaceKind, workspaceKey, consultEnabled, canConveneCouncil, activeRules, transport, sysMode, subs, peers, canHandoff, maxRounds, maxTotalRounds, maxDepth }
+    return { me, framingAgent, team, isCouncil, office, isWorker, isInvestigation, isLeader, roleKind, workspaceKind, workspaceKey, consultEnabled, canConveneCouncil, activeRules, transport, sysMode, subs, peers, canHandoff, canConcludeRelay, familyNotePermission, maxRounds, maxTotalRounds, maxDepth }
+  }
+
+  /**
+   * 统一家族坐标：familyId（resolveFamilyId：沿 parentTaskId/continuesFrom 回溯 + 会议查表）
+   * 与接力链坐标（当前棒次 stageIndex 从 1 计、链头 originTask、前序各棒标题时间正序）。
+   */
+  private resolveTaskFamilyMeta(task: Task): { familyId: string; stageIndex: number; originTask: Task | null; previousStages: string[] } {
+    const byId = buildTaskLookup(this.store.list())
+    const familyId = resolveFamilyId(task, byId, this.getMeetingsLookup?.())
+    // 沿 continuesFrom 回溯接力链（防环）：chain 从直接前棒到链头
+    const seen = new Set<string>([task.id])
+    const chain: Task[] = []
+    let cursor: Task | undefined = task
+    while (cursor?.continuesFrom && !seen.has(cursor.continuesFrom)) {
+      const prev = byId.get(cursor.continuesFrom)
+      if (!prev) break
+      seen.add(prev.id)
+      chain.push(prev)
+      cursor = prev
+    }
+    const originTask = chain.length ? chain[chain.length - 1] : null
+    return {
+      familyId,
+      stageIndex: chain.length + 1,
+      originTask,
+      previousStages: [...chain].reverse().map((t) => t.title)
+    }
+  }
+
+  /** 接力链坐标标签（家族备注作者元信息用；首棒无标签） */
+  private stageLabelOf(task: Task): string | undefined {
+    if (!task.continuesFrom) return undefined
+    return `第 ${this.resolveTaskFamilyMeta(task).stageIndex} 棒`
+  }
+
+  /** 运行中家族备注热同步：备注版本递增后在消息末尾附增量同步块（绝不改 systemPrompt，保护 Prompt Cache）。
+   *  无论块是否为空都记账当前版本：空库记 0 后，运行中从 0→1 的首条新增照样能触发增量。 */
+  private appendFamilyNotesDeltaIfNeeded(taskId: string, text: string): string {
+    const port = this.familyNotesPort
+    const task = this.store.get(taskId)
+    if (!port || !task) return text
+    const snapshot = port.snapshot(this.resolveTaskFamilyMeta(task).familyId)
+    if (snapshot.version <= (this.injectedFamilyNoteVersion.get(taskId) ?? -1)) return text
+    this.injectedFamilyNoteVersion.set(taskId, snapshot.version)
+    const delta = buildFamilyNotesDeltaBlock(snapshot.notes, snapshot.version)
+    return delta ? `${text}\n\n${delta}` : text
   }
 
   private buildNativeSystemPrompt(task: Task, backend: AgentBackend): string | undefined {
@@ -1046,6 +1121,8 @@ export class TaskRunner {
       workspaceKind: ctx.workspaceKind,
       transport: ctx.transport,
       canHandoff: ctx.canHandoff,
+      canConcludeRelay: ctx.canConcludeRelay,
+      familyNotePermission: this.familyNotesPort ? ctx.familyNotePermission : 'none',
       maxRounds: ctx.maxRounds,
       workspaceKey: ctx.workspaceKey,
       consultEnabled: ctx.consultEnabled,
@@ -1064,7 +1141,53 @@ export class TaskRunner {
     const getLiveContext = () => {
       const current = this.store.get(taskId)
       if (!current) return null
-      return { task: current, host: this.resolveHostContext(current, backend) }
+      return { task: current, host: this.resolveHostContext(current, backend), family: this.resolveTaskFamilyMeta(current) }
+    }
+    // 家族备注写工具落地：组装 FamilyNoteActor → FamilyNoteStore 条件写 + 协议动作留痕；
+    // 成功即推进 injectedFamilyNoteVersion，防刚写完立刻给自己回灌增量
+    const runFamilyNoteMutation = (op: 'add' | 'update' | 'remove', noteId: string | undefined, content: string | undefined): FamilyNoteMutationResult => {
+      const port = this.familyNotesPort
+      const live = getLiveContext()
+      if (!port || !live) return { ok: false, code: 'io-failed', error: '当前任务未挂载家族临时备注端口' }
+      const permission = live.host.familyNotePermission
+      if (permission !== 'manage' && permission !== 'add') {
+        return { ok: false, code: 'forbidden', error: '当前角色对家族临时备注没有写权限（只读参考）' }
+      }
+      const stageLabel = this.stageLabelOf(live.task)
+      const actor: FamilyNoteActor = {
+        type: permission === 'add' ? 'worker' : 'leader',
+        name: live.host.framingAgent?.name?.trim() || (permission === 'add' ? '队员' : '队长'),
+        ...(live.host.framingAgent?.id ? { agentId: live.host.framingAgent.id } : {}),
+        taskId,
+        ...(live.task.issueId ? { issueId: live.task.issueId } : {}),
+        ...(stageLabel ? { stageLabel } : {})
+      }
+      const res = op === 'add'
+        ? port.add(live.family.familyId, content ?? '', actor)
+        : op === 'update'
+          ? port.update(live.family.familyId, noteId ?? '', content ?? '', actor)
+          : port.remove(live.family.familyId, noteId ?? '', actor)
+      if (res.ok) {
+        if (res.snapshot) this.injectedFamilyNoteVersion.set(taskId, res.snapshot.version)
+        const preview = (content ?? '').replace(/\s+/g, ' ').slice(0, 80)
+        this.emitProtocolAction(
+          taskId,
+          {
+            kind: 'family_note',
+            op: op === 'remove' ? 'delete' : op,
+            ...(res.note?.id ? { noteId: res.note.id } : (noteId ? { noteId } : {})),
+            ...(content ? { content } : {}),
+            authorName: actor.name
+          },
+          op === 'add'
+            ? `📝 家族备注新增：${preview}`
+            : op === 'update'
+              ? `✏️ 家族备注更新：${preview}`
+              : `🗑️ 家族备注删除（${noteId ?? res.note?.id ?? ''}）`,
+          expected
+        )
+      }
+      return res
     }
     return {
       taskId,
@@ -1097,6 +1220,8 @@ export class TaskRunner {
           workspaceKind: live.host.workspaceKind,
           transport: 'mcp',
           canHandoff: live.host.canHandoff,
+          canConcludeRelay: live.host.canConcludeRelay,
+          familyNotePermission: this.familyNotesPort ? live.host.familyNotePermission : 'none',
           maxRounds: live.host.maxRounds,
           workspaceKey: live.host.workspaceKey,
           consultEnabled: live.host.consultEnabled,
@@ -1127,10 +1252,13 @@ export class TaskRunner {
             canConsult: false,
             canInvestigate: false,
             hasInvestigateTool: false,
-            canHandoff: false
+            canHandoff: false,
+            canConcludeRelay: false,
+            familyNotePermission: 'none'
           }
         }
-        const { task: current, host } = live
+        const { task: current, host, family } = live
+        const stageLabel = this.stageLabelOf(current)
         const { inherited, depth } = ancestorBudget(this.store, taskId)
         const usedThisRun = this.runRoundCounters.get(taskId) ?? 0
         const budget = Math.min(host.maxRounds, host.maxTotalRounds - inherited)
@@ -1167,6 +1295,10 @@ export class TaskRunner {
           hasInvestigateTool: !!this.onInvestigate && !host.isCouncil && host.subs.length > 0,
           canAskUser: host.transport === 'mcp' && backend.supportsResume && (host.roleKind === 'leader' || host.roleKind === 'solo') && !current.parentTaskId && !isOfficeTask(current) && !current.council,
           canHandoff: host.canHandoff,
+          canConcludeRelay: host.canConcludeRelay,
+          familyNotePermission: this.familyNotesPort ? host.familyNotePermission : 'none',
+          familyId: family.familyId,
+          ...(stageLabel ? { stageLabel } : {}),
           canConveneCouncil: host.canConveneCouncil,
           ...(this.taskLargeRepoHints.get(taskId) ? { largeRepoHint: this.taskLargeRepoHints.get(taskId) } : {}),
           ...(host.activeRules.length ? {
@@ -1339,6 +1471,28 @@ export class TaskRunner {
           expected
         )
       },
+      onConcludeRelay: (conclusion) => {
+        if (!this.isCurrentRun(claim)) return
+        this.emitProtocolAction(
+          taskId,
+          {
+            kind: 'conclude_relay',
+            status: conclusion.status,
+            summary: conclusion.summary,
+            ...(conclusion.completedPhases?.length ? { completedPhases: conclusion.completedPhases } : {}),
+            ...(conclusion.remainingPhases?.length ? { remainingPhases: conclusion.remainingPhases } : {})
+          },
+          relayConclusionTimelineText(conclusion),
+          expected
+        )
+      },
+      ...(this.familyNotesPort ? {
+        familyNotes: {
+          add: (content) => runFamilyNoteMutation('add', undefined, content),
+          update: (noteId, content) => runFamilyNoteMutation('update', noteId, content),
+          remove: (noteId) => runFamilyNoteMutation('remove', noteId, undefined)
+        }
+      } : {}),
       ...(this.getSharedDir ? {
         workspaceMemory: {
           getIndex: async () => {
@@ -1636,7 +1790,9 @@ export class TaskRunner {
       if (this.store.get(taskId)?.pendingQuestion?.status === 'pending') {
         this.note(taskId, '📋 已向用户展示选项栏，等待选择提交后继续', runCondition(claim))
       } else {
-        finalText = this.handleContinue(taskId, task, scanTexts, finalText, claim)
+        const contResult = this.handleContinue(taskId, task, scanTexts, finalText, claim)
+        // 阶段接力显式收官（接力优先）：handedOff 时丢弃残留收官申报，否则采集并条件落盘
+        finalText = this.settleRelayConclusion(taskId, task, contResult.handedOff, scanTexts, contResult.text, claim)
       }
       await this.finalizeDone(taskId, finalText, claim)
     return finalText
@@ -1807,10 +1963,11 @@ export class TaskRunner {
    * 阶段接力：回合文本里有 <continue>（或 MCP 模式调用了 agentdeck_handoff_phase）时在同一 Issue 创建后继执行（新会话硬切）。
    * 护栏：委派子任务不参与（生命周期归委派循环）；同 issue handoff 任务 ≥ 8 拒绝；
    * 剥掉标记防止外漏，并在结果末尾留指向。
+   * 返回 handedOff：本回合是否以接力收场（true = 同回合残留的收官申报必须让位给接力）。
    */
-  private handleContinue(taskId: string, task: Task, scanTexts: string[], finalText: string, claim?: RunClaim): string {
+  private handleContinue(taskId: string, task: Task, scanTexts: string[], finalText: string, claim?: RunClaim): { text: string; handedOff: boolean } {
     const issueId = task.issueId
-    if (task.parentTaskId || !issueId) return finalText
+    if (task.parentTaskId || !issueId) return { text: finalText, handedOff: false }
     // The caller normally passes the claim captured before the turn started.
     // Standalone harnesses may call this with the record they just read; that
     // record is the observation, never a freshly re-read newer Run.
@@ -1827,7 +1984,7 @@ export class TaskRunner {
         const full = this.store.appendEvent(taskId, e, expected)
         if (full) this.pushEvent(taskId, full)
       }
-      return finalText
+      return { text: finalText, handedOff: false }
     }
     const stripped = isMcp ? finalText.trim() : stripContinue(finalText)
     const note = (text: string) => {
@@ -1840,7 +1997,7 @@ export class TaskRunner {
     const existing = findHandoffSuccessor(this.store.list(), task)
     if (!existing && repeatsHandoffPhase(task, cont.brief)) {
       note('阶段接力已阻止：简报仍指向当前阶段，请在当前会话继续处理或等待用户回复')
-      return `${stripped}\n\n已阻止重复交接当前阶段，保留当前会话。`
+      return { text: `${stripped}\n\n已阻止重复交接当前阶段，保留当前会话。`, handedOff: false }
     }
     // Cancelled handoffs are abandoned attempts and must not consume the
     // finite relay chain budget. Failed, queued, running and completed
@@ -1851,7 +2008,7 @@ export class TaskRunner {
     ).map((t) => t.continuesFrom ?? t.id)).size
     if (!existing && handoffCount >= chainLimit) {
       note(`⚠ 阶段接力已达上限（${chainLimit} 次），<continue> 被拒绝；请人工推进后续阶段`)
-      return stripped
+      return { text: stripped, handedOff: false }
     }
     let ok = false
     try {
@@ -1864,20 +2021,69 @@ export class TaskRunner {
       })
     } catch (e) {
       note(`⚠ 阶段接力创建失败：${e instanceof Error ? e.message : String(e)}`)
-      return stripped
+      return { text: stripped, handedOff: false }
     }
     if (!ok) {
       // 接线回归可观测：处理器未挂接（attachContinue 缺失）或拒绝建单（如源任务已不存在）。
       // 此前这里静默吞掉标记，与"agent 没输出标记"无从区分——正是硬切"看起来失效"的盲区。
       note('⚠ 阶段接力未生效：处理器未挂接或拒绝创建后继，标记已剥除')
-      return stripped
+      return { text: stripped, handedOff: false }
     }
     if (existing) {
       note(`阶段接力后继已存在（${existing.id}），已忽略重复交接`)
-      return `${stripped}\n\n阶段接力后继已存在，未创建或启动新的执行。`
+      // 接力链已在本回合表态继续：收官申报让位（handedOff=true）
+      return { text: `${stripped}\n\n阶段接力后继已存在，未创建或启动新的执行。`, handedOff: true }
     }
     note(`阶段接力：下一阶段已${cont.start === 'auto' ? '排队（本阶段收尾后自动执行）' : '备好（等你启动）'}（同一 Issue 的新执行 #${handoffCount + 1}）`)
-    return `${stripped}\n\n→ 阶段接力：下一阶段已${cont.start === 'auto' ? '排队（本阶段收尾后自动执行）' : '备好（等你启动，见该 Issue 的「▶ 启动」）'}，见该 Issue 的最新执行。`
+    return {
+      text: `${stripped}\n\n→ 阶段接力：下一阶段已${cont.start === 'auto' ? '排队（本阶段收尾后自动执行）' : '备好（等你启动，见该 Issue 的「▶ 启动」）'}，见该 Issue 的最新执行。`,
+      handedOff: true
+    }
+  }
+
+  /**
+   * 阶段接力显式收官（后继棒专用）：MCP 工具 agentdeck_conclude_relay / Prompt 模式
+   * <relay-conclusion> 标签 → Task.relayConclusion 条件落盘 + 时间线状态事件。
+   * 接力优先：本回合 handoff 生效（handedOff）时丢弃残留收官申报并剥离冲突标签，不落盘。
+   * Prompt 路径同源剥离（parse/strip 同一匹配器）防止标签残渣外漏，并补发结构化协议动作。
+   */
+  private settleRelayConclusion(taskId: string, task: Task, handedOff: boolean, scanTexts: string[], finalText: string, claim: RunClaim): string {
+    const isMcp = this.mcpServer.hasRun(taskId, claim.runId)
+    const expected = runCondition(claim)
+    const promptTagSeen = !isMcp && scanTexts.some((text) => text.includes('<relay-conclusion'))
+    const stripPromptTag = () => (promptTagSeen && !isMcp ? stripRelayConclusion(finalText) : finalText)
+    if (handedOff) {
+      const discarded = isMcp ? this.mcpServer.drainRelayConclusion(taskId, claim.runId) : null
+      if (discarded || promptTagSeen) {
+        this.note(taskId, '同回合已登记阶段接力，收官申报以接力为准忽略', expected)
+      }
+      return stripPromptTag()
+    }
+    // 收官语义只存在于顶层接力后继棒：委派子单生命周期归委派循环，首棒没有「整单收官」可言
+    if (task.parentTaskId || !task.continuesFrom) return stripPromptTag()
+    const raw = isMcp ? this.mcpServer.drainRelayConclusion(taskId, claim.runId) : parseRelayConclusionMerged(...scanTexts)
+    const conclusion = normalizeRelayConclusion(raw ? { ...raw, source: isMcp ? 'mcp' : 'prompt' } : null)
+    if (!conclusion) return stripPromptTag()
+    const current = this.store.get(taskId)
+    if (!current || !this.store.updateIf(taskId, expected, { relayConclusion: conclusion })) return stripPromptTag()
+    const timeline = relayConclusionTimelineText(conclusion)
+    this.note(taskId, timeline, expected)
+    // Prompt 路径没有 MCP 工具回调，这里补发结构化收官动作（MCP 路径已在 onConcludeRelay 回调发过）
+    if (!isMcp) {
+      this.emitProtocolAction(
+        taskId,
+        {
+          kind: 'conclude_relay',
+          status: conclusion.status,
+          summary: conclusion.summary,
+          ...(conclusion.completedPhases?.length ? { completedPhases: conclusion.completedPhases } : {}),
+          ...(conclusion.remainingPhases?.length ? { remainingPhases: conclusion.remainingPhases } : {})
+        },
+        timeline,
+        expected
+      )
+    }
+    return stripPromptTag()
   }
 
   /**
@@ -2013,6 +2219,8 @@ export class TaskRunner {
       const protocol = (this.getTeam?.() ?? []).find((agent) => agent.id === this.store.get(taskId)?.agentId)?.thinkingProtocol
       if (protocol) effectiveTurnOpts = { ...effectiveTurnOpts, thinkingProtocol: protocol }
     }
+    // 运行中家族备注热同步：版本递增后本回合消息末尾附增量同步块（回灌/续轮统一入口；startIsolatedTurn 重建路同样覆盖）
+    content = this.appendFamilyNotesDeltaIfNeeded(taskId, content)
     if (!this.sessionMayOpenNewTurn(session)) {
       return this.startIsolatedTurn(taskId, content, claim, effectiveTurnOpts)
     }
@@ -2129,7 +2337,6 @@ export class TaskRunner {
       this.pushTask(taskId)
       return
     }
-    const isWorker = !!task.parentTaskId
     const runId = this.newRunId(taskId)
     // Start a backend only after the queued -> running claim commits. The
     // expectation is the exact record observed when the scheduler decided to
@@ -2140,7 +2347,14 @@ export class TaskRunner {
       status: 'queued',
       runId: task.runId,
       executionOwner: task.executionOwner
-    }, runId, owner, { startedAt: Date.now(), endedAt: undefined, error: undefined, failure: undefined })
+    }, runId, owner, {
+      startedAt: Date.now(),
+      endedAt: undefined,
+      error: undefined,
+      failure: undefined,
+      // 新跑清旧收官：重跑（手动重试/自动重试）必须先抹掉上一棒的收官声明，防旧结论冒充本次交付
+      ...(task.relayConclusion ? { relayConclusion: undefined } : {})
+    })
     if (!claimed) {
       // Nothing was started: the Task either moved on (foreign running owner is
       // never adopted) or is parked. Re-project the durable state and stop.
@@ -2190,8 +2404,10 @@ export class TaskRunner {
       this.taskLargeRepoHints.delete(taskId)
     }
     const hostCtx = this.resolveHostContext(task, backend)
-    const { me, team, office, isLeader } = hostCtx
+    const { me, team, office, isLeader, isWorker } = hostCtx
     const nativeSystemPrompt = this.buildNativeSystemPrompt(task, backend)
+    // 统一家族坐标（接力链棒次/链头 + familyId）：首条消息注入原始总任务坐标与家族备注时复用
+    const familyMeta = this.resolveTaskFamilyMeta(task)
     let memoryBlock = ''
     if (this.getSharedDir && task.workdir.trim()) {
       try {
@@ -2222,6 +2438,8 @@ export class TaskRunner {
           workspaceKind: hostCtx.workspaceKind,
           transport: 'prompt',
           canHandoff: hostCtx.canHandoff,
+          canConcludeRelay: hostCtx.canConcludeRelay,
+          familyNotePermission: this.familyNotesPort ? hostCtx.familyNotePermission : 'none',
           maxRounds: hostCtx.maxRounds,
           workspaceKey: hostCtx.workspaceKey,
           consultEnabled: hostCtx.consultEnabled,
@@ -2250,8 +2468,25 @@ export class TaskRunner {
       if (!isWorker && task.continuesFrom) {
         assembled = `${assembled}\n\n${task.transfer ? buildTransferReceiveCue(task.transfer) : HANDOFF_RECEIVE_CUE}`
         if (task.manualStartConfirmedAt && Number.isFinite(task.manualStartConfirmedAt)) assembled = `${assembled}\n\n${HANDOFF_START_CONFIRMED_CUE}`
+        // 原始总任务坐标（跨棒全盘保真）：链头存在才注入，防止多次传话丢失首棒全貌
+        if (familyMeta.originTask) {
+          assembled = `${assembled}\n\n${buildRelayOriginContextBlock({
+            stageIndex: familyMeta.stageIndex,
+            originTitle: familyMeta.originTask.title,
+            originPromptExcerpt: familyMeta.originTask.prompt,
+            ...(familyMeta.previousStages.length > 1 ? { previousStages: familyMeta.previousStages.slice(1) } : {})
+          })}`
+        }
       }
       if (memoryBlock) assembled = `${assembled}\n\n${memoryBlock}`
+      // 家族临时备注首条注入（为空零开销）：无论是否有条目都记账当前版本——
+      // 记 0 之后运行中从 0→1 的首条新增才能触发增量同步
+      if (this.familyNotesPort && familyMeta.familyId) {
+        const snapshot = this.familyNotesPort.snapshot(familyMeta.familyId)
+        const block = buildFamilyNotesBlock(snapshot.notes, hostCtx.familyNotePermission)
+        if (block) assembled = `${assembled}\n\n${block}`
+        this.injectedFamilyNoteVersion.set(taskId, snapshot.version)
+      }
       return assembled
     }
     const sourceTask = task.forkedFromTaskId ? this.store.get(task.forkedFromTaskId) : undefined
@@ -2542,6 +2777,7 @@ export class TaskRunner {
         : null
       const requeued = this.store.updateIf(taskId, failedRun, {
         status: 'queued',
+        startedAt: undefined,
         endedAt: undefined,
         runId: undefined,
         executionOwner: undefined,
@@ -2672,7 +2908,9 @@ export class TaskRunner {
         } : {}),
         endedAt: undefined,
         error: undefined,
-        failure: undefined
+        failure: undefined,
+        // 新跑清旧收官：追问开启新运行前抹掉旧收官声明，防旧结论冒充本次交付
+        ...(task.relayConclusion ? { relayConclusion: undefined } : {})
       })
       if (!claimed) return null
       const claim: RunClaim = { taskId, runId, owner }
@@ -2718,6 +2956,8 @@ export class TaskRunner {
     // 调用方）仍等整轮结束以拿 finalText。
     const runTurn = async (): Promise<{ ok: boolean; error?: string; finalText?: string }> => {
       if (!this.isCurrentRun(claim) || !this.meetingGuardAllows(task)) return { ok: false, error: '会议执行已终止' }
+      // 运行中家族备注热同步：备注版本递增后，本轮追问消息末尾附带增量同步块（live 续聊与 resume 重建两条路共用）
+      const outboundContent = this.appendFamilyNotesDeltaIfNeeded(taskId, turnContent)
       // 追问思考强度解析：显式传入 > doom-loop 待消费升档 > 后台静默分诊（auto + per-turn） > 沿用原档
       let resolvedFollowUpThinking: ThinkingLevel | undefined = opts?.thinking
       if (resolvedFollowUpThinking) {
@@ -2833,7 +3073,7 @@ export class TaskRunner {
           this.activeMeetingTurns.set(taskId, opts?.meetingTurn === true)
           // 常驻会话（如 zcode）续聊复用既有 MCP Token 并重绑到本次新 Run
           if (hostCtx.transport === 'mcp') await this.prepareMcpEndpoint(taskId, claim, backend, 'rebind')
-          const r = await this.sendTurn(taskId, liveSession, turnContent, claim, resolvedFollowUpThinking ? { thinking: resolvedFollowUpThinking } : undefined)
+          const r = await this.sendTurn(taskId, liveSession, outboundContent, claim, resolvedFollowUpThinking ? { thinking: resolvedFollowUpThinking } : undefined)
           if (!this.isCurrentRun(claim)) return { ok: false, error: '回合已失效' }
           if (!r.ok) throw new Error(r.error || '续聊回合失败')
           acknowledgeRecovery()
@@ -2912,7 +3152,7 @@ export class TaskRunner {
           const resumeSession = await this.executor.start(
             () => backend.start({
               idleTimeoutMs: this.backendIdleBudgetMs(taskId),
-              prompt: turnContent,
+              prompt: outboundContent,
               workdir: activeTask.workdir,
               mode: this.opts().mode,
               model: task.council?.model ?? me?.model,
@@ -3018,6 +3258,23 @@ export class TaskRunner {
     return reason ? `用户打断：${reason}` : '用户打断（未填写原因）'
   }
 
+  /** 处于后台任务等待态时，跳过等待（并尝试取消残留后台任务）按当前已有回复正常完成回合，不把任务判为 cancelled。 */
+  async completeBackgroundWait(taskId: string): Promise<{ ok: boolean; error?: string }> {
+    const task = this.store.get(taskId)
+    if (!task) return { ok: false, error: '任务不存在' }
+    if (task.status !== 'running') return { ok: false, error: '任务不在运行中' }
+    const claim = this.kernel.claimOf(taskId)
+    if (!claim || !this.isCurrentRun(claim)) return { ok: false, error: '执行归属不在当前运行器' }
+    const handler = this.kernel.sessionOf(taskId)?.completeBackgroundWait
+      ?? this.kernel.launchHandleOf(taskId)?.completeBackgroundWait
+    if (!handler) return { ok: false, error: '当前任务不在后台任务等待中，或该后端不支持跳过等待' }
+    try {
+      return await handler()
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
   /** 检查任务是否仍挂有待触发的自动退避重试定时器（供转接停机门禁使用） */
   hasPendingRetry(taskId: string): boolean {
     return this.kernel.hasRetryTimer(taskId)
@@ -3068,7 +3325,7 @@ export class TaskRunner {
       const claim = this.kernel.claimOf(taskId)
       if (!claim || !this.isCurrentRun(claim)) return { ok: false, error: '执行归属不在当前运行器，未取消任务' }
       const usage = aggregateUsage(this.store.readEvents(taskId, 0, Number.MAX_SAFE_INTEGER), this.store.get(taskId)?.backend)
-      const cancelled = this.store.updateIf(taskId, runCondition(claim), { status: 'cancelled', endedAt: Date.now(), ...(usage ? { usage } : {}), ...(interrupt || persistenceWarning ? { error: [interrupt, persistenceWarning].filter(Boolean).join('；') } : {}) })
+      const cancelled = this.store.updateIf(taskId, runCondition(claim), { status: 'cancelled', endedAt: Date.now(), backgroundWait: undefined, ...(usage ? { usage } : {}), ...(interrupt || persistenceWarning ? { error: [interrupt, persistenceWarning].filter(Boolean).join('；') } : {}) })
       if (!cancelled) return { ok: false, error: '任务状态已变化，取消未生效' }
       if (interrupt) this.note(taskId, interrupt, runIdentity(claim, { status: 'cancelled' }))
       // Resolve start/send races immediately. Waiting for the idle timeout would

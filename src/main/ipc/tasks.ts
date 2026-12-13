@@ -1,6 +1,8 @@
 import { BrowserWindow, ipcMain } from 'electron'
+import { buildTaskLookup, resolveFamilyId } from '../../shared/family'
 import { validateMove } from '../../shared/taskflow'
 import { aggregateUsage } from '../usage'
+import { pruneOrphanFamilyNotes } from '../family-notes'
 import { deleteReportCopies, fileDiff, fileDiffFailure, removeWorktree, resolveRepositoryRoot, worktreePathKey } from '../git'
 import { parseUserQuestionSubmit, parseCancelReason, parseContent, parseFollowUpOptions, parseId, parseNonNegativeInteger, parsePermissionDecision, parseRepoRelativePath, parseTaskCreate, parseTaskStatus } from '../ipc-validation'
 import type { IpcContext } from './context'
@@ -43,6 +45,25 @@ export function registerTaskIpc(ctx: IpcContext) {
     if (!task) return
     ctx.publishIssueUpdate(task)
     send('task:updated', task)
+  }
+  /** 家族备注物理回收：删除前按快照解析被删任务的 familyId（删后链路断了就解析不出），
+   *  删除落定后对剩余 Task/Issue 复核——家族全清空才连带删掉备注库文件。 */
+  const pruneFamiliesAfterDelete = (observed: readonly Task[], preById: ReadonlyMap<string, Task>, extraFamilyIds: readonly string[] = []) => {
+    if (!ctx.familyNoteStore) return
+    const familyIds = new Set<string>()
+    for (const familyId of extraFamilyIds) {
+      if (typeof familyId === 'string' && familyId.trim()) familyIds.add(familyId.trim())
+    }
+    for (const item of observed) {
+      const familyId = resolveFamilyId(item, preById).trim()
+      if (familyId) familyIds.add(familyId)
+    }
+    if (!familyIds.size) return
+    try {
+      pruneOrphanFamilyNotes([...familyIds], ctx.store.list(), ctx.issueStore.list(), ctx.familyNoteStore, ctx.onFamilyNotesDeleted)
+    } catch (error) {
+      console.warn('[Task IPC] 家族备注回收失败（非致命）', error)
+    }
   }
 
   ipcMain.handle('tasks:answer-question', async (_e, taskId: unknown, input: unknown) => {
@@ -97,6 +118,12 @@ export function registerTaskIpc(ctx: IpcContext) {
     projectTasks()
     return result
   })
+  ipcMain.handle('tasks:complete-bg-wait', async (_e, id: unknown) => {
+    const taskId = parseId(id)
+    const result = await ctx.runner.completeBackgroundWait(taskId)
+    projectTasks()
+    return result
+  })
   ipcMain.handle('tasks:followup', (_e, id: unknown, content: unknown, options: unknown) => {
     const taskId = parseId(id)
     const text = parseContent(content, '追问')
@@ -115,8 +142,14 @@ export function registerTaskIpc(ctx: IpcContext) {
     const meeting = meetingForTask(taskId)
     if (meeting) {
       if (meeting.containerTaskId !== taskId) return { ok: false, error: '会议内部任务不可独立删除，请操作会议主 Issue' }
+      // 删除前按快照捕获会议家族（会议任务 + 会议 Issue 本身），删后链接断裂就解析不出
+      const preById = buildTaskLookup(ctx.store.list())
+      const meetingTasks = ctx.store.list().filter((item) => item.meetingId === meeting.id || item.issueId === meeting.issueId)
       const result = await ctx.meetingController.delete(meeting.id)
-      if (result.ok) send('meetings:deleted', meeting.id)
+      if (result.ok) {
+        send('meetings:deleted', meeting.id)
+        pruneFamiliesAfterDelete(meetingTasks, preById, [meeting.issueId])
+      }
       projectTasks()
       return result
     }
@@ -126,6 +159,7 @@ export function registerTaskIpc(ctx: IpcContext) {
     const children = ctx.store.list().filter((item) => item.parentTaskId === taskId)
     if (children.some((item) => item.status === 'running')) return { ok: false, error: '请先取消运行中的子任务' }
     const observed = [task, ...children]
+    const preById = buildTaskLookup(ctx.store.list())
     // 删除前先取 workdir（索引里没了任务对象就取不到了）
     const worktrees = collectWorktreeReclaims(observed)
     const workdirs = worktrees.map((item) => item.worktreePath)
@@ -160,6 +194,7 @@ export function registerTaskIpc(ctx: IpcContext) {
       deleteReportCopies([...copyRoots], deleted)
     }
     projectTasks()
+    pruneFamiliesAfterDelete(observed, preById)
     for (const childId of deleted) send('task:deleted', childId)
     return { ok: true }
   })
@@ -181,7 +216,7 @@ export function registerTaskIpc(ctx: IpcContext) {
     // Validate first, clean up second: the conditional requeue proves the
     // observed run still owns the record, so a rejected retry leaves the
     // replacement run and its session untouched.
-    const requeued = ctx.store.updateIf(taskId, captured, { status: 'queued', error: undefined, failure: undefined, result: undefined, sessionId: undefined, attempt: undefined, runId: undefined, executionOwner: undefined })
+    const requeued = ctx.store.updateIf(taskId, captured, { status: 'queued', startedAt: undefined, endedAt: undefined, error: undefined, failure: undefined, result: undefined, sessionId: undefined, attempt: undefined, runId: undefined, executionOwner: undefined, relayConclusion: undefined })
     if (!requeued) return { ok: false, error: '任务状态已变化，请重试' }
     // 只关闭属于这次捕获运行的内存会话，陈旧清理不会碰到替换执行
     await ctx.runner.closeSession(taskId, { runId: task.runId, executionOwner: task.executionOwner })
@@ -261,7 +296,7 @@ export function registerTaskIpc(ctx: IpcContext) {
     } else if (parsedStatus === 'queued') {
       // 持门禁的单移回排队 = queued+hold 僵尸（门禁不随移动释放）：同样拒绝并给可行动提示
       if (task.dispatchHold === true) return { ok: false, error: '建单未完成的委派子单不能移回排队（磁盘归属未核实）；请删除本单后重新委派' }
-      if (!ctx.store.updateIf(taskId, captured, { status: 'queued', parked: true, error: undefined, failure: undefined, result: undefined, endedAt: undefined })) return { ok: false, error: '任务状态已变化，请重试' }
+      if (!ctx.store.updateIf(taskId, captured, { status: 'queued', parked: true, error: undefined, failure: undefined, result: undefined, startedAt: undefined, endedAt: undefined })) return { ok: false, error: '任务状态已变化，请重试' }
       syncTask(taskId)
     } else {
       if (!ctx.store.updateIf(taskId, captured, { status: parsedStatus, parked: undefined, endedAt: Date.now() })) return { ok: false, error: '任务状态已变化，请重试' }

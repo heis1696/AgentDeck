@@ -1,0 +1,103 @@
+// 跨后端共享的后台任务等待原语（纯 Node，零 Electron 依赖）：
+// - 统一时间预算（续命心跳 / 静默孤儿自动收尾上限 / 有进展总上限 / 竞态宽限窗）
+// - 通用后台任务台账与进展感知（区分「持续产生输出的长跑任务」与「零输出死循环孤儿进程」）
+// - 生成面向 UI 的 TaskBackgroundWait 快照（供 TaskDetail / WorkerPane 实时展示与一键跳过等待）
+import type { BackgroundTaskItem, BackgroundTaskKind, TaskBackgroundWait } from '../../shared/types'
+
+/** 等待期看门狗续命间隔：runner 空转看门狗默认 10 分钟无信号即杀，20 秒续命绰绰有余 */
+export function bgKeepaliveMs(): number {
+  const env = Number(process.env.AGENTDECK_BG_KEEPALIVE_MS)
+  return Number.isFinite(env) && env > 0 ? env : 20_000
+}
+
+/** 有进展时的等待总上限：默认 4 小时；到点发超时状态并按正常收尾结束本逻辑回合 */
+export function bgWaitCapMs(): number {
+  const env = Number(process.env.AGENTDECK_BG_WAIT_CAP_MS)
+  return Number.isFinite(env) && env > 0 ? env : 4 * 60 * 60 * 1000
+}
+
+/**
+ * 静默孤儿后台任务的无进展自动收尾上限：默认 20 分钟（AGENTDECK_BG_STALE_CAP_MS 可覆盖）。
+ * 只要任一后台任务产生新输出字节/状态变化就会重置计时；持续零进展则判定为疑似残留/常驻
+ * 进程（如忘记关闭的 dev server 或死循环轮询），自动清理并以已有回复 ok=true 收尾，
+ * 避免把已交付的回合与父领队无限期锁死。
+ */
+export function bgStaleCapMs(): number {
+  const env = Number(process.env.AGENTDECK_BG_STALE_CAP_MS)
+  return Number.isFinite(env) && env > 0 ? env : 20 * 60 * 1000
+}
+
+/**
+ * 回合结束瞬间后台任务刚完成的竞态宽限窗（默认 1500ms，AGENTDECK_BG_CALLBACK_GRACE_MS 可覆盖）。
+ * 若某后台任务在回合终态前极短窗口内进入终态且之后无新工具活动，CLI 的回调回合可能已在排队、
+ * 将在几十到几百毫秒内触发 turn.started；短等片刻即可无缝接住回调，又不拖慢正常结束。
+ */
+export function bgCallbackGraceMs(): number {
+  const env = Number(process.env.AGENTDECK_BG_CALLBACK_GRACE_MS)
+  return Number.isFinite(env) && env >= 0 ? env : 1_500
+}
+
+/**
+ * 等待态中最后一个后台任务移除后等待 CLI 发起回调回合的宽限窗（默认 5000ms，
+ * AGENTDECK_BG_DRAIN_GRACE_MS 可覆盖）。正常情况下 CLI 在完成事件后几十毫秒内就发回调回合；
+ * 若该任务是被取消/通知被抑制而不再触发回调，到点即自动按已有回复收尾，避免空等数小时。
+ */
+export function bgDrainGraceMs(): number {
+  const env = Number(process.env.AGENTDECK_BG_DRAIN_GRACE_MS)
+  return Number.isFinite(env) && env >= 0 ? env : 5_000
+}
+
+/** 格式化等待时长文案（用于超时/收尾状态行） */
+export function formatBgDuration(ms: number): string {
+  if (ms >= 60 * 60 * 1000) {
+    const hours = Math.round((ms / (60 * 60 * 1000)) * 10) / 10
+    return `${hours} 小时`
+  }
+  if (ms >= 60_000) return `${Math.round(ms / 60_000)} 分钟`
+  return `${Math.max(1, Math.round(ms / 1000))} 秒`
+}
+
+export interface BackgroundTaskRecord {
+  taskId: string
+  label: string
+  kind?: BackgroundTaskKind
+  toolName?: string
+  command?: string
+  startedAt: number
+  lastActivityAt: number
+  outputBytes?: number
+  outputSignature?: string
+  cancellable?: boolean
+}
+
+export interface BackgroundWaitSnapshotOptions {
+  since: number
+  tasks: readonly BackgroundTaskRecord[]
+  canCompleteNow: boolean
+}
+
+/** 把当前活跃后台任务台账投影为推给 UI 的不可变等待快照（空列表返回 null） */
+export function buildBackgroundWaitSnapshot(opts: BackgroundWaitSnapshotOptions): TaskBackgroundWait | null {
+  if (!opts.tasks.length) return null
+  let lastActivityAt = opts.since
+  const items: BackgroundTaskItem[] = opts.tasks.map((task) => {
+    if (task.lastActivityAt > lastActivityAt) lastActivityAt = task.lastActivityAt
+    return {
+      taskId: task.taskId,
+      label: task.label,
+      ...(task.kind ? { kind: task.kind } : {}),
+      ...(task.toolName ? { toolName: task.toolName } : {}),
+      ...(task.command ? { command: task.command.slice(0, 240) } : {}),
+      startedAt: task.startedAt,
+      lastActivityAt: task.lastActivityAt,
+      ...(task.outputBytes !== undefined ? { outputBytes: task.outputBytes } : {}),
+      ...(task.cancellable !== undefined ? { cancellable: task.cancellable } : {})
+    }
+  })
+  return {
+    since: opts.since,
+    tasks: items,
+    lastActivityAt,
+    canCompleteNow: opts.canCompleteNow
+  }
+}

@@ -1,5 +1,6 @@
 import { AGENT_THINKING_VALUES, BACKEND_IDS, THINKING_LEVELS, THINKING_SOURCES, type AgentThinking, type AppSettings, type Automation, type GoalAcceptancePatch, type GoalEvolutionPatch, type GoalPatchProvenance, type IssuePriority, type IssueStatus, type RunTrigger, type TaskStatus, type ThinkingLevel, type ThinkingSource } from '../shared/types'
 import type { GoalCheckpointInput, GoalCreateInput, GoalEvolveInput, IssueCreateInput, IssueForkInput, IssueTransferInput, IssueUpdatePatch, TaskCreateInput } from '../shared/contracts'
+import type { FamilyNoteAddInput, FamilyNoteDeleteInput, FamilyNoteToggleLockInput, FamilyNoteUpdateInput } from '../shared/family'
 import type { Agent } from './agents'
 import type { ApiPreset } from './presets'
 
@@ -219,7 +220,7 @@ export function parseIssuePatch(value: unknown): IssueUpdatePatch {
 
 export function parseIssueFork(value: unknown): IssueForkInput {
   const input = record(value, 'Fork 参数')
-  assertKeys(input, ['sourceTaskId', 'prompt', 'title', 'agentId', 'backend', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'startNow', 'pinSource', 'pinNote'], 'Fork 参数')
+  assertKeys(input, ['sourceTaskId', 'prompt', 'title', 'agentId', 'backend', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'startNow', 'pinSource', 'pinNote', 'copyFamilyNotes'], 'Fork 参数')
   const sourceTaskId = stringValue(input.sourceTaskId, 'sourceTaskId')!
   const prompt = stringValue(input.prompt, 'prompt')!
   const title = optionalString(input.title, 'title')?.slice(0, 120)
@@ -230,6 +231,7 @@ export function parseIssueFork(value: unknown): IssueForkInput {
   if (input.skipTriage !== undefined && typeof input.skipTriage !== 'boolean') throw new Error('skipTriage 必须是布尔值')
   if (input.pinSource !== undefined && typeof input.pinSource !== 'boolean') throw new Error('pinSource 必须是布尔值')
   if (input.pinNote !== undefined && typeof input.pinNote !== 'string') throw new Error('pinNote 必须是字符串')
+  if (input.copyFamilyNotes !== undefined && typeof input.copyFamilyNotes !== 'boolean') throw new Error('copyFamilyNotes 必须是布尔值')
   const thinking = optionalThinking(input.thinking, 'thinking')
   const thinkingSource = optionalThinkingSource(input.thinkingSource, 'thinkingSource')
   const thinkingReason = optionalString(input.thinkingReason, 'thinkingReason')?.slice(0, 120)
@@ -245,7 +247,8 @@ export function parseIssueFork(value: unknown): IssueForkInput {
     ...(input.skipTriage === true ? { skipTriage: true } : {}),
     ...(input.startNow !== undefined ? { startNow: input.startNow } : {}),
     ...(input.pinSource !== undefined ? { pinSource: input.pinSource } : {}),
-    ...(input.pinNote !== undefined ? { pinNote: input.pinNote.trim().slice(0, 120) } : {})
+    ...(input.pinNote !== undefined ? { pinNote: input.pinNote.trim().slice(0, 120) } : {}),
+    ...(input.copyFamilyNotes === true ? { copyFamilyNotes: true } : {})
   }
 }
 
@@ -621,4 +624,48 @@ export function parseIssueTransfer(value: unknown): IssueTransferInput {
   const thinking = optionalThinking(input.thinking, 'thinking'), thinkingSource = optionalThinkingSource(input.thinkingSource, 'thinkingSource')
   const skipTriage = booleanValue(input.skipTriage, 'skipTriage', false), startNow = booleanValue(input.startNow, 'startNow', false), stopRunning = booleanValue(input.stopRunning, 'stopRunning', false)
   return { sourceTaskId, targetAgentId, instruction, summary, reason, thinking, thinkingSource, thinkingReason, skipTriage, startNow, stopRunning }
+}
+
+// ---- 家族临时备注（family-notes:* IPC）入参白名单 ----
+
+export function parseFamilyNoteAdd(value: unknown): FamilyNoteAddInput {
+  const input = record(value, '家族备注参数')
+  assertKeys(input, ['familyId', 'content', 'locked'], '家族备注参数')
+  const locked = booleanValue(input.locked, 'locked', false)
+  // content 不在此处裁剪：sanitizeFamilyNoteContent 在存储层统一做 \r\n 归一/trim/500 字钳制，
+  // 空内容由存储层返回结构化 invalid-input（与 agent 侧调用同一错误通道）
+  return {
+    familyId: stringValue(input.familyId, 'familyId')!,
+    content: stringValue(input.content, 'content', false) ?? '',
+    ...(locked !== undefined ? { locked } : {})
+  }
+}
+
+export function parseFamilyNoteUpdate(value: unknown): FamilyNoteUpdateInput {
+  const input = record(value, '家族备注更新')
+  assertKeys(input, ['familyId', 'noteId', 'content'], '家族备注更新')
+  return {
+    familyId: stringValue(input.familyId, 'familyId')!,
+    noteId: stringValue(input.noteId, 'noteId')!,
+    content: stringValue(input.content, 'content', false) ?? ''
+  }
+}
+
+export function parseFamilyNoteDelete(value: unknown): FamilyNoteDeleteInput {
+  const input = record(value, '家族备注删除')
+  assertKeys(input, ['familyId', 'noteId'], '家族备注删除')
+  return {
+    familyId: stringValue(input.familyId, 'familyId')!,
+    noteId: stringValue(input.noteId, 'noteId')!
+  }
+}
+
+export function parseFamilyNoteToggleLock(value: unknown): FamilyNoteToggleLockInput {
+  const input = record(value, '家族备注锁定')
+  assertKeys(input, ['familyId', 'noteId', 'locked'], '家族备注锁定')
+  return {
+    familyId: stringValue(input.familyId, 'familyId')!,
+    noteId: stringValue(input.noteId, 'noteId')!,
+    locked: booleanValue(input.locked, 'locked')!
+  }
 }

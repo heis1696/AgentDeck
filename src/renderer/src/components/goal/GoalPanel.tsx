@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Target, Play, Pause, XCircle, RotateCw, CircleCheck, CircleDashed, Zap, Trash2, RefreshCw } from 'lucide-react'
-import { bridge, fmtDuration, fmtTime } from '../../api'
+import { bridge, fmtDuration, fmtFullTime, fmtTime } from '../../api'
 import { ui } from '../../ui/interaction-center'
 import { FloatWindow } from '../../ui/FloatWindow'
 import { GOAL_STATUS_COLORS, GOAL_STATUS_LABELS } from '../../labels'
+import { resolveExecutionDurationMs } from '../../../../shared/taskflow'
 import type { Goal, GoalCheckpoint, GoalRun, Task } from '../../../../shared/types'
 import type { AgentInfo } from '../../../../shared/contracts'
 import { GoalCreateDialog } from './GoalCreateDialog'
@@ -247,7 +248,7 @@ export function GoalPanel({ task, issueId, open, onToggle, onGoal }: {
           {detailState === 'ready' && checkpoints.length === 0 && <p className="hint">还没有 checkpoint——每轮 Run 结束后由控制器生成摘要。</p>}
           {checkpoints.map((cp) => (
             <div key={cp.id} className="goal-checkpoint">
-              <div className="goal-cp-head"><span className="badge">第 {cp.phaseIndex + 1} 轮</span><time>{fmtTime(cp.createdAt)}</time>{cp.durationMs ? <span className="hint">{fmtDuration(cp.durationMs)}</span> : null}</div>
+              <div className="goal-cp-head"><span className="badge">第 {cp.phaseIndex + 1} 轮</span><time title={fmtFullTime(cp.createdAt) || undefined}>{fmtTime(cp.createdAt)}</time>{cp.durationMs ? <span className="hint">{fmtDuration(cp.durationMs)}</span> : null}</div>
               <p>{cp.summary}</p>
               <div className="goal-cond-group">
                 {cp.completedConditions.map((c) => <span key={c} className="goal-cond done"><CircleCheck size={11} /> {c}</span>)}
@@ -257,9 +258,10 @@ export function GoalPanel({ task, issueId, open, onToggle, onGoal }: {
               {cp.blockers.length > 0 && <p className="hint">阻塞：{cp.blockers.join('；')}</p>}
             </div>
           ))}
-          {runs.length > 0 && <div className="goal-panel-runs">{runs.map((r) => (
-            <div key={r.id} className="goal-run"><span className="badge">第 {r.phaseIndex + 1} 轮</span><span className="hint">{r.status}{r.startedAt ? ` · ${fmtTime(r.startedAt)}` : ''}{r.durationMs ? ` · ${fmtDuration(r.durationMs)}` : ''}</span></div>
-          ))}</div>}
+          {runs.length > 0 && <div className="goal-panel-runs">{runs.map((r) => {
+            const runDur = resolveExecutionDurationMs(r)
+            return <div key={r.id} className="goal-run"><span className="badge">第 {r.phaseIndex + 1} 轮</span><span className="hint" title={r.startedAt ? fmtFullTime(r.startedAt) : undefined}>{r.status}{r.startedAt ? ` · ${fmtTime(r.startedAt)}` : ''}{runDur ? ` · ${fmtDuration(runDur)}` : ''}</span></div>
+          })}</div>}
         </div>}
       </div>
     </FloatWindow>}

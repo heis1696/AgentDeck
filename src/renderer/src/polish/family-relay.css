@@ -1,0 +1,555 @@
+/* ============================================================
+   阶段接力显式收官 & 家族临时备注（视觉基准：docs/plan/family-relay-notes-prototype.html）
+   覆盖面：
+   - 顶栏接力进度胶囊 .wb-relay-pill（默认紫 / 全部完工绿 / 暂止琥珀 / 受阻红）
+   - 链尾对称收官横幅 .relay-end-banner（all_done / paused / blocked / undeclared 兜底四态）
+   - 右侧抽屉家族临时备注面板 .fn-*（FamilyNotesPane）
+   红线：色彩/圆角/阴影/字阶全部引用 tokens.css 变量（或 color-mix 派生），零字面量。
+   ============================================================ */
+
+/* ---- 顶栏接力进度胶囊（仅接力链 > 1 棒时显示，点击展开左栏拓扑）---- */
+.wb-relay-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--violet-line);
+  background: var(--violet-soft);
+  color: var(--tint-violet-fg);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  flex: 0 0 auto;
+  white-space: nowrap;
+  transition: background var(--duration-quick) var(--ease-in-out);
+}
+
+.wb-relay-pill:hover {
+  background: color-mix(in srgb, var(--violet) 22%, transparent);
+}
+
+.wb-relay-pill.is-all-done {
+  border-color: color-mix(in srgb, var(--status-done) 36%, transparent);
+  background: var(--status-done-bg);
+  color: var(--status-done-fg);
+}
+
+.wb-relay-pill.is-paused {
+  border-color: color-mix(in srgb, var(--status-queued) 38%, transparent);
+  background: var(--status-queued-bg);
+  color: var(--status-queued-fg);
+}
+
+.wb-relay-pill.is-blocked {
+  border-color: color-mix(in srgb, var(--status-failed) 38%, transparent);
+  background: var(--status-failed-bg);
+  color: var(--status-failed-fg);
+}
+
+.wb-relay-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: 0 0 auto;
+}
+
+/* ---- 链尾对称收官横幅（最后一棒已完成时展示在对话流下方、输入框上方）---- */
+.relay-end-banner-host {
+  width: 100%;
+  max-width: var(--chat-reading-max);
+  margin: 0 auto;
+  padding: 0 24px 8px;
+  display: flex;
+  flex-direction: column;
+}
+
+.relay-end-banner {
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.relay-end-banner.is-all-done {
+  border-left-color: var(--status-done);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--status-done) 7%, var(--bg-raised)) 0%, var(--bg-raised) 48%);
+}
+
+.relay-end-banner.is-paused {
+  border-left-color: var(--status-queued);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--status-queued) 8%, var(--bg-raised)) 0%, var(--bg-raised) 48%);
+}
+
+.relay-end-banner.is-blocked {
+  border-left-color: var(--status-failed);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--status-failed) 8%, var(--bg-raised)) 0%, var(--bg-raised) 48%);
+}
+
+.relay-end-banner.is-undeclared {
+  border-left-color: var(--violet);
+  background: linear-gradient(90deg, color-mix(in srgb, var(--violet) 7%, var(--bg-raised)) 0%, var(--bg-raised) 48%);
+}
+
+.relay-end-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.relay-end-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.relay-end-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  flex: 0 0 auto;
+}
+
+.relay-end-badge svg {
+  display: block;
+  flex: 0 0 auto;
+}
+
+.is-all-done .relay-end-badge {
+  background: var(--status-done-bg);
+  color: var(--status-done-fg);
+}
+
+.is-paused .relay-end-badge {
+  background: var(--status-queued-bg);
+  color: var(--status-queued-fg);
+}
+
+.is-blocked .relay-end-badge {
+  background: var(--status-failed-bg);
+  color: var(--status-failed-fg);
+}
+
+.is-undeclared .relay-end-badge {
+  background: var(--violet-soft);
+  color: var(--tint-violet-fg);
+}
+
+.relay-end-title {
+  font-size: var(--text-label);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+}
+
+.relay-end-meta {
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+}
+
+.relay-end-summary {
+  font-size: var(--text-caption);
+  color: var(--text-dim);
+  line-height: var(--leading-normal);
+}
+
+.relay-end-phases {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.relay-phase-label {
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+  margin-right: 2px;
+}
+
+.relay-phase-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--radius-xs);
+  font-size: var(--text-micro);
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+  color: var(--text-dim);
+}
+
+.relay-phase-chip.is-done {
+  border-color: color-mix(in srgb, var(--status-done) 30%, transparent);
+  color: var(--status-done-fg);
+}
+
+.relay-phase-chip.is-rem {
+  border-color: color-mix(in srgb, var(--status-queued) 32%, transparent);
+  color: var(--status-queued-fg);
+}
+
+.relay-end-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+/* 收官动作按钮色语义（对齐原型 done-cta / warn-cta / violet-cta）*/
+.btn.done-cta {
+  background: var(--status-done-bg);
+  color: var(--status-done-fg);
+  border-color: color-mix(in srgb, var(--status-done) 38%, transparent);
+}
+
+.btn.done-cta:hover {
+  background: color-mix(in srgb, var(--status-done) 22%, transparent);
+}
+
+.btn.warn-cta {
+  background: var(--status-queued-bg);
+  color: var(--status-queued-fg);
+  border-color: color-mix(in srgb, var(--status-queued) 38%, transparent);
+}
+
+.btn.warn-cta:hover {
+  background: color-mix(in srgb, var(--status-queued) 22%, transparent);
+}
+
+.btn.violet-cta {
+  background: var(--violet-soft);
+  color: var(--violet);
+  border-color: var(--violet-line);
+}
+
+/* all_done 且 Issue 已完成时的克制归档标签 */
+.relay-end-archived {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--status-done-bg);
+  color: var(--status-done-fg);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+}
+
+/* ---- 右侧抽屉：家族临时备注面板（FamilyNotesPane）---- */
+.fn-pane {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.fn-header {
+  padding: 12px 14px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.fn-header-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.fn-title {
+  font-size: var(--text-label);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.fn-title svg {
+  display: block;
+  flex: 0 0 auto;
+  color: var(--tint-violet-fg);
+}
+
+.fn-family-chip {
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 160px;
+}
+
+.fn-count {
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  flex: 0 0 auto;
+}
+
+.fn-desc {
+  font-size: var(--text-caption);
+  color: var(--text-faint);
+  line-height: var(--leading-tight);
+}
+
+/* 快速新增区 */
+.fn-composer {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-inset);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.fn-textarea {
+  width: 100%;
+  min-height: 62px;
+  resize: vertical;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-raised);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: var(--text-caption);
+  line-height: var(--leading-normal);
+  outline: none;
+}
+
+.fn-textarea:focus {
+  border-color: var(--accent);
+}
+
+.fn-composer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.fn-lock-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--text-caption);
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.fn-composer-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.fn-char-count {
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+}
+
+/* 备注卡片列表 */
+.fn-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.fn-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  transition: border-color var(--duration-quick) var(--ease-in-out);
+}
+
+.fn-card:hover {
+  border-color: var(--border-strong);
+}
+
+.fn-card.is-locked {
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--border));
+}
+
+.fn-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.fn-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.fn-role-badge {
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  flex: 0 0 auto;
+}
+
+.fn-role-badge.is-user {
+  background: var(--tint-indigo-bg);
+  color: var(--tint-indigo-fg);
+}
+
+.fn-role-badge.is-leader {
+  background: var(--tint-violet-bg);
+  color: var(--tint-violet-fg);
+}
+
+.fn-role-badge.is-worker {
+  background: var(--tint-teal-bg);
+  color: var(--tint-teal-fg);
+}
+
+.fn-author {
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+  color: var(--text);
+}
+
+.fn-tag {
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+}
+
+.fn-lock-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 5px;
+  border-radius: var(--radius-xs);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+}
+
+.fn-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0.72;
+}
+
+.fn-card:hover .fn-actions {
+  opacity: 1;
+}
+
+.fn-icon-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-xs);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.fn-icon-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.fn-icon-btn.is-danger:hover {
+  background: var(--status-failed-bg);
+  color: var(--status-failed-fg);
+}
+
+.fn-icon-btn svg {
+  display: block;
+}
+
+.fn-body {
+  font-size: var(--text-caption);
+  color: var(--text);
+  line-height: var(--leading-normal);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* 内联编辑区 */
+.fn-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fn-edit-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.fn-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+}
+
+.fn-foot-source {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fn-foot-time {
+  flex: 0 0 auto;
+}
+
+/* 空态 / 加载态引导卡 */
+.fn-empty {
+  margin: 18px 0;
+  padding: 18px 14px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-md);
+  text-align: center;
+  color: var(--text-faint);
+  font-size: var(--text-caption);
+  line-height: var(--leading-relaxed);
+}

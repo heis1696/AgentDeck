@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { createHash } from 'node:crypto'
 import type { Comment, Issue, IssuePriority, IssueStatus, Run, Task, TaskForkMode } from '../shared/types'
+import { resolveFamilyId } from '../shared/family'
 import { executionRecordFromTask, taskStatusToIssueStatus, validateIssueMove } from '../shared/taskflow'
 import { atomicWriteJson, isJsonObject, readJsonFile, withStorageTransaction } from './persistence'
 import { migrateTaskIndex, type TaskIndexDocument } from './store'
@@ -135,6 +136,7 @@ function taskFingerprint(tasks: Task[]): string {
       String(task.eventCount),
       task.goalId ?? '',
       task.phaseIndex !== undefined ? String(task.phaseIndex) : '',
+      task.familyId ?? '',
       stableUsageJson(task.usage)
     ]
     for (let j = 0; j < fields.length; j++) {
@@ -496,6 +498,13 @@ export class IssueStore {
     for (const run of data.runs) if (!runsById.has(run.id)) runsById.set(run.id, run)
     const taskById = new Map<string, Task>()
     for (const task of tasks) if (!taskById.has(task.id)) taskById.set(task.id, task)
+    // 统一家族 ID：任务显式落盘值优先；历史旧记录沿 parentTaskId → continuesFrom 惰性回溯
+    const familyIdOf = (task: Task): string | undefined => {
+      const direct = typeof task.familyId === 'string' ? task.familyId.trim() : ''
+      if (direct) return direct
+      const resolved = resolveFamilyId(task, taskById).trim()
+      return resolved || undefined
+    }
 
     const reportKey = (issueId: string, runId: string) => JSON.stringify([issueId, runId])
     const legacyReportKey = (issueId: string, authorId: string, content: string, createdAt: number) => JSON.stringify([issueId, authorId, content, String(createdAt)])
@@ -553,6 +562,8 @@ export class IssueStore {
           taskId: task.id
         }
         if (task.agentId) issue.assignee = { type: 'agent', id: task.agentId }
+        const familyId = familyIdOf(task)
+        if (familyId) issue.familyId = familyId
         addIssueIndex(issue, data.issues.length)
         data.issues.push(issue)
         mutated = true
@@ -566,6 +577,10 @@ export class IssueStore {
         if (isLatest && task.forkedFromIssueId && existing.forkedFromIssueId !== task.forkedFromIssueId) patch.forkedFromIssueId = task.forkedFromIssueId
         if (isLatest && task.forkedFromTaskId && existing.forkedFromTaskId !== task.forkedFromTaskId) patch.forkedFromTaskId = task.forkedFromTaskId
         if (isLatest && task.forkMode && existing.forkMode !== task.forkMode) patch.forkMode = task.forkMode
+        if (isLatest) {
+          const familyId = familyIdOf(task)
+          if (familyId && existing.familyId !== familyId) patch.familyId = familyId
+        }
         if (isDelegated && existing.createdBy !== 'agent') patch.createdBy = 'agent'
         if (isDelegated && !existing.labels.includes('委派')) patch.labels = [...existing.labels, '委派']
         if (Object.keys(patch).length) {

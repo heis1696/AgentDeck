@@ -389,3 +389,18 @@ html.light .code-token { color: var(--shiki-light); font-style: var(--shiki-ligh
 .files-row:disabled { cursor: default; opacity: 0.6; }
 /* Git 视图「当前工作区」段的浏览按钮 */
 .git-pane-browse { flex-shrink: 0; align-self: center; }
+
+/* 后台任务等待横幅：WorkerPane 窄栏紧凑态（按钮全宽换行，避免挤压任务清单文案） */
+.worker-pane .bg-wait-banner {
+  padding: 8px 10px;
+  gap: 8px;
+  border-radius: var(--radius-sm);
+}
+.worker-pane .bg-wait-actions {
+  margin-left: 0;
+  width: 100%;
+}
+.worker-pane .bg-wait-actions .btn {
+  width: 100%;
+  justify-content: center;
+}

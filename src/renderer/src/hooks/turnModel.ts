@@ -10,6 +10,8 @@ export type TurnItem =
 export interface Turn {
   userText: string | null
   firstSeq: number
+  /** 本回合首个真实事件时间戳（优先 user 发起时刻）：页眉起始时间展示与耗时口径的事实源 */
+  startedAt?: number
   items: TurnItem[]
   sysNotes: string[]
   usage: Record<string, unknown> | null
@@ -24,6 +26,11 @@ const SYS_NOTE_RE = /(第\s*\d+\s*轮|拒绝派给|未找到可驱使|自动重�
 const FEEDBACK_TURN_RE = /(结果已回灌|回灌最后一轮结果|原因回灌给领队改派|调查结果已回灌|咨询回复已回灌|脑内会议纪要已回灌)/
 const CLI_TURN_INIT_RE = /^(?:claude|codex|agy|zcode|opencode|dsh)\s+/i
 const squashText = (value: string) => value.replace(/\s+/g, ' ').trim()
+
+/** 有限正数才可作为回合起始时间戳（历史/手造事件的 ts 可能缺省或无效） */
+function validTs(ts: unknown): number | undefined {
+  return typeof ts === 'number' && Number.isFinite(ts) && ts > 0 ? ts : undefined
+}
 
 /** 统计单个 work 块内尚未收到 result 的在途工具数（started > result）。 */
 function openToolCount(work: readonly TaskEvent[]): number {
@@ -110,8 +117,8 @@ function buildTurnsIndexed(
   const list: Turn[] = []
   const starts: number[] = []
   let current: Turn | null = null
-  const open = (userText: string | null, firstSeq: number, eventIndex: number) => {
-    current = { userText, firstSeq, items: [], sysNotes: [], usage: null, done: false, streamed: '' }
+  const open = (userText: string | null, firstSeq: number, eventIndex: number, startedAt?: number) => {
+    current = { userText, firstSeq, ...(startedAt ? { startedAt } : {}), items: [], sysNotes: [], usage: null, done: false, streamed: '' }
     list.push(current)
     starts.push(eventIndex)
     return current
@@ -145,7 +152,7 @@ function buildTurnsIndexed(
   for (let eventIndex = 0; eventIndex < events.length; eventIndex++) {
     const event = events[eventIndex]
     if (event.kind === 'user') {
-      open(event.text ?? '', event.seq, eventIndex)
+      open(event.text ?? '', event.seq, eventIndex, validTs(event.ts))
       continue
     }
     const protocolAction = extractProtocolAction(event)
@@ -153,13 +160,13 @@ function buildTurnsIndexed(
       if (current && (current.items.length > 0 || current.done)) {
         closeText(current)
         current.done = true
-        current = open(null, event.seq, eventIndex)
+        current = open(null, event.seq, eventIndex, validTs(event.ts))
       }
-      const nextTurn = current ?? open(null, event.seq, eventIndex)
+      const nextTurn = current ?? open(null, event.seq, eventIndex, validTs(event.ts))
       nextTurn.sysNotes.push(event.text ?? '')
       continue
     }
-    let turn = current ?? open(null, event.seq, eventIndex)
+    let turn = current ?? open(null, event.seq, eventIndex, validTs(event.ts))
     if (
       turn.done
       && (
@@ -170,7 +177,7 @@ function buildTurnsIndexed(
         || (event.kind === 'status' && CLI_TURN_INIT_RE.test(event.text ?? ''))
       )
     ) {
-      turn = open(null, event.seq, eventIndex)
+      turn = open(null, event.seq, eventIndex, validTs(event.ts))
     }
     if (protocolAction) {
       closeText(turn)

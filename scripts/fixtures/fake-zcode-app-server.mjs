@@ -18,6 +18,23 @@
 //                        才发 interrupted 终态；之后的 session/send 回 URGENT-REPLY
 //   bg-wait-cap        : 登记后台任务后永不来回调（等待总上限兜底场景）
 //   bg-then-exit       : 登记后台任务 + 回 STARTED + 结束；250ms 后进程退出（code 3）
+//   bg-timed-out       : 后台任务以 status:'timed_out' 终态结束 → 正常移除并跑回调收尾
+//   bg-pre-turn-end-race: 后台任务在回合终态（emitTerminal('STARTED')）前 50ms 就发 completed、
+//                        之后 120ms 才发回调回合 → 验证竞态宽限窗接住回调、不提前判完成
+//                        （配 AGENTDECK_BG_CALLBACK_GRACE_MS）
+//   bg-subagent-workflow: 发射 SubagentSpawned（agentId+background、无 status）与
+//                        DynamicWorkflowRunProgress（runId+run-started），之后分别发
+//                        SubagentStopped（agentId+status）与 run-settled + 回调回合
+//   bg-stale-orphan    : 后台任务启动后完全静默无新输出（仿死循环 until…sleep），等静默孤儿
+//                        上限（AGENTDECK_BG_STALE_CAP_MS）自动 cancelBackgroundTask 并按已有回复收尾
+//   bg-stale-progress-refresh: 持续推进 outputBytes/outputTail 的任务会重置静默计时不被误杀，
+//                        最终 completed + 回调正常收尾（同用 AGENTDECK_BG_STALE_CAP_MS）
+//   bg-manual-complete : 登记后台任务后永不来回调，等 smoke 调 completeBackgroundWait 跳过等待
+//                        （验证发出 session/cancelBackgroundTask + 快照归 null + 按已有回复收尾）
+//   bg-cancelled-no-callback: 等待态中任务发 status:'cancelled' 但永不发回调回合 → 排水窗
+//                        （AGENTDECK_BG_DRAIN_GRACE_MS）到点自动 ok:true 收尾不死等
+//   session/cancelBackgroundTask 处理：记录 taskId 并回 {cancelled:true,status:'cancelled',taskId}，
+//   同时以 model.request.status 状态事件回显 `cancelBackgroundTask:<id>`（smoke 观测取消 RPC 已发出）
 // 本文件会被别的 smoke 整段拼接（smoke-worktree-sessions 在源码前加 import fs from 'node:fs'）：
 // 顶层只用带别名的具名导入，不占 fs 等通用绑定名
 import { appendFileSync as appendSetModelLog } from 'node:fs'
@@ -76,6 +93,35 @@ const bgTurnStart = (payload = {}) => write({
   params: {
     type: 'turn.started',
     payload: { backgroundSource: 'bash', inputSource: 'background_task', input: '<task-notification>\n<task-id>exec</task-id>\n</task-notification>', ...payload }
+  }
+})
+// 子代理 / 动态工作流族事件（zcode.cjs 协议仿真 2026-12-13）：
+// He.SubagentSpawned / He.SubagentStopped / He.DynamicWorkflowRunProgress 经 default 分支
+// 均映射为 session.updated，载荷原样透传
+const subagentSpawned = (extra = {}) => write({
+  method: 'session/event',
+  params: {
+    type: 'session.updated',
+    payload: {
+      agentId: 'agent_w1', background: true, agentType: 'subagent',
+      childSessionId: 'sess_child_w1', parentToolCallId: 'call_agent_w1',
+      description: 'Probe subagent', prompt: 'probe the target',
+      ...extra
+    }
+  }
+})
+const subagentStopped = (extra = {}) => write({
+  method: 'session/event',
+  params: {
+    type: 'session.updated',
+    payload: { agentId: 'agent_w1', background: true, agentType: 'subagent', childSessionId: 'sess_child_w1', parentToolCallId: 'call_agent_w1', ...extra }
+  }
+})
+const workflowProgress = (extra = {}) => write({
+  method: 'session/event',
+  params: {
+    type: 'session.updated',
+    payload: { runId: 'wf_9', name: 'Deploy workflow', toolCallId: 'call_wf9', ...extra }
   }
 })
 
@@ -180,6 +226,86 @@ rl.on('line', (line) => {
         if (scenario === 'bg-then-exit') setTimeout(() => process.exit(3), 250)
         break
       }
+      if (scenario === 'bg-timed-out') {
+        bgSessionUpdate('exec_to', 'running')
+        bgToolResult('exec_to')
+        emitTerminal('STARTED')
+        setTimeout(() => {
+          bgSessionUpdate('exec_to', 'timed_out', { completedAt: Date.now() })
+          bgTurnStart()
+          emitTerminal('TO-CALLBACK-DONE')
+        }, 300)
+        break
+      }
+      if (scenario === 'bg-pre-turn-end-race') {
+        bgSessionUpdate('exec_race', 'running')
+        bgToolResult('exec_race')
+        // 竞态 1：回合终态前瞬间完成（emitTerminal('STARTED') 之前 50ms）
+        bgSessionUpdate('exec_race', 'completed')
+        setTimeout(() => emitTerminal('STARTED'), 50)
+        // 回合终态之后 120ms 才发回调回合（宽限窗内 → 应被接住）
+        setTimeout(() => {
+          bgTurnStart()
+          emitTerminal('RACE-CALLBACK-DONE')
+        }, 170)
+        break
+      }
+      if (scenario === 'bg-subagent-workflow') {
+        subagentSpawned()
+        workflowProgress({ eventType: 'run-started', status: 'started' })
+        emitTerminal('STARTED')
+        setTimeout(() => {
+          subagentStopped({ status: 'completed', summaryText: 'probe done' })
+          workflowProgress({ eventType: 'run-settled', status: 'completed' })
+          bgTurnStart()
+          emitTerminal('SUB-WF-DONE')
+        }, 300)
+        break
+      }
+      if (scenario === 'bg-stale-orphan') {
+        bgSessionUpdate('exec_orphan', 'running')
+        bgToolResult('exec_orphan')
+        emitTerminal('STARTED')
+        // 之后完全静默（仿死循环 until … sleep 不产生新输出），等静默孤儿上限兜底
+        break
+      }
+      if (scenario === 'bg-stale-progress-refresh') {
+        let ticks = 0
+        bgSessionUpdate('exec_live', 'running', { outputBytes: 10, outputTail: 'tick 0' })
+        bgToolResult('exec_live')
+        emitTerminal('STARTED')
+        // 持续推进输出（指纹每次变化 → 重置静默计时），不应被误杀
+        const live = setInterval(() => {
+          ticks++
+          bgSessionUpdate('exec_live', 'running', { outputBytes: 10 + ticks * 100, outputTail: `tick ${ticks}` })
+          if (ticks >= 4) {
+            clearInterval(live)
+            setTimeout(() => {
+              bgSessionUpdate('exec_live', 'completed')
+              bgTurnStart()
+              emitTerminal('LIVE-CB-DONE')
+            }, 120)
+          }
+        }, 150)
+        break
+      }
+      if (scenario === 'bg-manual-complete') {
+        bgSessionUpdate('exec_manual', 'running')
+        bgToolResult('exec_manual')
+        emitTerminal('STARTED')
+        // 永不来回调：等 smoke 调 completeBackgroundWait 跳过等待
+        break
+      }
+      if (scenario === 'bg-cancelled-no-callback') {
+        bgSessionUpdate('exec_cn', 'running')
+        bgToolResult('exec_cn')
+        emitTerminal('STARTED')
+        setTimeout(() => {
+          // 竞态 2：被取消但 CLI 永不发回调回合（等待排水窗兜底）
+          bgSessionUpdate('exec_cn', 'cancelled')
+        }, 200)
+        break
+      }
       setTimeout(() => emitTerminal(), 20)
       break
     }
@@ -222,6 +348,13 @@ rl.on('line', (line) => {
         })
       }
       break
+    case 'session/cancelBackgroundTask': {
+      const taskId = String(msg.params?.taskId ?? '')
+      // 以 model.request.status 状态事件回显取消（smoke 据此断言取消 RPC 已发出）
+      write({ method: 'session/event', params: { type: 'model.request.status', payload: { status: `cancelBackgroundTask:${taskId}` } } })
+      write({ id: msg.id, result: { cancelled: true, status: 'cancelled', taskId } })
+      break
+    }
     case 'session/close':
       write({ id: msg.id, result: {} })
       break

@@ -136,7 +136,13 @@ Issue（目标、状态、负责人、评论时间线）
 
 **思考档位换算**：`src/shared/thinking.ts` 维护一份协议表（各模型家族 / CLI 的档位词表）和一个只降不升的通用换算器，各适配器不再各写一张表。`ThinkingLevel` 共 6 档（关 / 低 / 中 / 高 / 超高 / 极致）。梯子来源优先级 = agent 显式设置的思考协议 > CLI / 注册表自己公布的档位（Codex `app-server` 的 `model/list`、ZCode 目录与注册表）> 按模型名推断；后端自带词表的协议（`transport`，如 `agy --effort`、Claude Code effort、dsh）对所声明的后端一律以它为准，不拿模型名去套别的传输协议。
 
-**后台任务回调**（目前仅 zcode）：模型以后台方式起了命令 / 子代理后，回合终态不代表任务完成。适配器用 `session.updated {taskId, status}` 维护后台任务台账，还有任务在跑就停在等待态（不发 `final` / `onTurnEnd`，定时心跳给空转看门狗续命，总上限 `AGENTDECK_BG_WAIT_CAP_MS` 默认 4 小时），等 CLI 自己发起的回调回合（`turn.started` 带 `backgroundSource`）跑完再收尾，委派扫描文本跨回合段累加。回调回合进行中收到用户消息必须先 `session/stop` 再发——此时直接 `session/send` 会被 CLI 收下后当 steer 丢弃（真机实测两次）。台账纯函数面在 `src/main/backends/zcode-background.ts`。
+**后台任务回调（全后端统一治理）**：模型以后台方式起了命令 / 子代理 / 定时器 / 工作流后，单次回合终态不代表整件事已完成。共享纯 Node 基座 `src/main/backends/background-tasks.ts` 统一配置心跳续命周期（`AGENTDECK_BG_KEEPALIVE_MS` 默认 20s）、静默无进展自动清理上限（`AGENTDECK_BG_STALE_CAP_MS` 默认 20 分钟）、等待总上限（`AGENTDECK_BG_WAIT_CAP_MS` 默认 4 小时）与回合末/清空宽限（`AGENTDECK_BG_CALLBACK_GRACE_MS` / `AGENTDECK_BG_DRAIN_GRACE_MS`），并通过 `BackendSessionEvents.onBackgroundWait` 向上层同步运行期快照 `Task.backgroundWait`（非持久索引字段，重启自动清空），配合 `tasks:complete-bg-wait` IPC 与详情页/窄栏横幅 `BackgroundWaitBanner` 提供一键「跳过等待并按当前回复完成」逃生舱。六后端按实测协议语义分层治理：
+- **ZCode**：`zcode-background.ts` 覆盖全量终态（含 `timed_out` / `spawn_error`）与 `SubagentSpawned`/`SubagentStopped`/`DynamicWorkflowRunProgress`/四类 Bash 后台 ID；补回合末前已完成后台任务的回调竞态宽限窗（不提前判完，且不阻断追问）、20 分钟无进展时主动发 `session/cancelBackgroundTask` 清理孤儿后台后以 `ok:true` 收尾、回调进行中收追问先 `session/stop` 再发；
+- **Claude Code**：以 `system/background_tasks_changed` 为台账权威同步源，`task_started`/`task_updated`/`task_notification` 补描述、重置静默计时并打状态行，过滤子代理内部 `parent_tool_use_id` 文本与工具流；首 `result` 仍有活跃后台任务时不早断、等回调回合最终 `result` 与进程退出，跨段累加 `delegationText` 与 token；
+- **Antigravity (`agy`)**：映射 `step_type === 'subagent'`，登记后台子代理 / `schedule` / `run_workflow` / 异步 `run_command`，在 `agent_response` DONE 到最终 `result` 之间的静默窗口持续心跳 + `runner.touchIdle()` 续命防空闲看门狗误杀，多后台回调按 `system_message` 逐条出队；
+- **Codex**：映射 `collab_agent_tool_call` / `sleep` 工具开始与归还（单回合同步等待，无异步回调断联）；
+- **OpenCode Server**：工具运行期间的过渡 `session.idle` 延迟到工具归还后才收口（保留「工具后已产出新文本」的既有兜底语义）；
+- **DeepSeek Harness (`dsh`)**：ACP `session/prompt` 同步回合内耗尽子代理，无需额外等待层。
 
 新平台接入成本 ≈ 一个适配器文件 + 注册一行（见 `docs/API.md` §4）。
 

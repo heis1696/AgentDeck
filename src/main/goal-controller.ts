@@ -880,7 +880,8 @@ export class GoalController {
         reason: current.blockedReason
       } : null
     }
-    const duration = task.usage?.durationMs ?? ((task.endedAt ?? Date.now()) - (task.startedAt ?? task.createdAt))
+    // 单轮时长优先用本轮挂钟投影（projected.durationMs），避免 followUp 多阶段把跨轮累计的 task.usage.durationMs 重复计入
+    const duration = projected.durationMs ?? Math.max(0, (task.endedAt ?? Date.now()) - (task.startedAt ?? task.createdAt))
     const runCount = Math.max(goal.runCount, (task.phaseIndex ?? goal.runCount) + 1)
     const totalDurationMs = Math.max(goal.totalDurationMs, goal.totalDurationMs + Math.max(0, duration))
     const update = { runCount, totalDurationMs, currentRunId: projected.id }

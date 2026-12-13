@@ -794,11 +794,11 @@ section('审查项 5：追问框（combobox）↔ 技能 listbox 的 aria 关系
 
 /* ---------------------- 14. 真实 TaskDetail 视图页签：←/→/Home/End 与 Ctrl+1..4 */
 
-section('真实 TaskDetail 右侧抽屉页签：默认关闭、←/→/Home/End 环绕、Ctrl+1..4 直达且焦点跟随')
+section('真实 TaskDetail 右侧抽屉页签：默认关闭、←/→/Home/End 环绕、Ctrl+1..5 直达且焦点跟随')
 {
   const task = makeTask({ id: 'tab-nav', title: '页签导航', status: 'done', result: '## 结果正文' })
   await render(createElement(TaskDetail, { task, tasks: [task], onSelect: () => {} }))
-  const order = ['files', 'split', 'props']
+  const order = ['files', 'split', 'props', 'notes']
   const tabEl = (key) => container.querySelector(`#wb-drawer-tab-${key}`)
   const selected = () => order.find((key) => tabEl(key)?.getAttribute('aria-selected') === 'true') ?? null
   const panel = () => container.querySelector('#wb-drawer-tabpanel')
@@ -812,6 +812,8 @@ section('真实 TaskDetail 右侧抽屉页签：默认关闭、←/→/Home/End 
 
   ok(!container.querySelector('#wb-right-drawer'), '右侧抽屉默认关闭，主舞台优先展示对话')
 
+  await ctrl('5')
+  ok(at('notes'), 'Ctrl+5 直达「家族临时备注」抽屉页签并聚焦')
   await ctrl('4')
   ok(at('props'), 'Ctrl+4 直达「属性与动态」抽屉页签并聚焦，且显示结果子页签')
   ok(container.querySelector('.wb-subseg-btn.is-active')?.textContent.includes('最终结果'), 'Ctrl+4 打开结果视图')
@@ -825,17 +827,17 @@ section('真实 TaskDetail 右侧抽屉页签：默认关闭、←/→/Home/End 
   await ctrl('9')
   ok(at('files'), 'Ctrl+9 越界不生效（停在原处且不报错）')
 
-  ok(order.every((key) => !!tabEl(key)), '右侧抽屉渲染出三个受检视页签')
+  ok(order.every((key) => !!tabEl(key)), '右侧抽屉渲染出四个受检视页签')
   ok(selected() === 'files' && tabEl('files').tabIndex === 0 && order.slice(1).every((key) => tabEl(key).tabIndex === -1),
     'roving tabindex：只有激活页签在 Tab 序列里')
 
   await key('ArrowLeft', tabEl('files'))
-  ok(at('props'), `← 从首条环绕到末条「属性与动态」（实测焦点 ${nameOf(active())}）`)
-  await key('ArrowRight', tabEl('props'))
+  ok(at('notes'), `← 从首条环绕到末条「备注」（实测焦点 ${nameOf(active())}）`)
+  await key('ArrowRight', tabEl('notes'))
   ok(at('files'), '→ 从末条环绕回首条「文件与改动」')
   await key('End', tabEl('files'))
-  ok(at('props'), 'End 直达末条')
-  await key('Home', tabEl('props'))
+  ok(at('notes'), 'End 直达末条')
+  await key('Home', tabEl('notes'))
   ok(at('files'), 'Home 回到首条')
   await key('ArrowRight', tabEl('files'))
   ok(at('split'), '→ 逐格右移到「分屏对照」')

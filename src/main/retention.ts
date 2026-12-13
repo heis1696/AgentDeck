@@ -16,6 +16,8 @@ export interface RetentionDeps {
   forget(id: string): unknown
   eventLog: Pick<EventLog, 'append'>
   onTaskDeleted?(id: string): void
+  /** 每组过期 Issue/Task 删除落定后回调：候选 familyId 交给家族备注回收检查（全清空才物理删文件） */
+  onFamilyNotesPrune?(candidateFamilyIds: readonly string[]): void
   reclaimWorktrees?(tasks: readonly Task[]): void | Promise<void>
   now?(): number
 }
@@ -128,6 +130,20 @@ export async function sweepExpiredIssues(deps: RetentionDeps, maxAgeDays = 30): 
       }
       report.deletedTasks += deleted.length
       for (const id of deleted) deps.onTaskDeleted?.(id)
+      // 家族备注回收检查：收集被删组覆盖的 familyId（Issue 取 familyId ?? id，任务取落盘值），
+      // 由消费方对剩余 Task/Issue 复核全清空后连带物理销毁该家族的备注库文件
+      if (deps.onFamilyNotesPrune) {
+        const candidateFamilies = new Set<string>()
+        for (const item of plan.issues) {
+          const familyId = typeof item.familyId === 'string' && item.familyId.trim() ? item.familyId.trim() : item.id
+          if (familyId) candidateFamilies.add(familyId)
+        }
+        for (const task of plan.tasks) {
+          const familyId = typeof task.familyId === 'string' ? task.familyId.trim() : ''
+          if (familyId) candidateFamilies.add(familyId)
+        }
+        if (candidateFamilies.size) deps.onFamilyNotesPrune([...candidateFamilies])
+      }
     }
     issueStore.sync(store.list())
     return report

@@ -13,7 +13,7 @@
 // - I2.3 关机路径不把溢出改写为具名失败（isShuttingDown 探针）；
 // - I2.4 flush 失败分支与终态同构：同一条 closeTurn → onTurnEnd → resolveResume 链；
 // - I2.5 接受即恢复边界：STAGED_BATCH_ID_PREFIX 暂存批身份，合并判定放行暂存身份。
-import type { Task, TaskEvent } from '../../shared/types'
+import type { Task, TaskBackgroundWait, TaskEvent } from '../../shared/types'
 import type { TaskExpectation } from '../store'
 import type { BackendSessionEvents, BackendTurnResult, BackendTurnStamp, PermissionRequest } from '../backends/types'
 import type { EventGateToken, TurnLifecycle } from '../turn-lifecycle'
@@ -267,6 +267,12 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
           router.abandonTurn(stamp.id)
           return
         }
+        // 回合收尾即退出后台任务等待态（非持久运行态字段，立即清空以便 UI 在 git 快照期间先撤下横幅）
+        if (deps.taskOf(taskId)?.backgroundWait !== undefined) {
+          if (deps.updateIf(taskId, runCondition(claim), { backgroundWait: undefined })) {
+            deps.pushTask(taskId)
+          }
+        }
         // ── I2.1 终态四步（注释锚点，施工禁止重排）────────────────────────
         // ① 持久提交：batcher.close 等待已接受事件全部落盘（未提交分支与终态同构，I2.4）
         // ② 门禁收口：router.closeTurn 先关闭本回合，再投递
@@ -305,6 +311,15 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
         // delayed session callback from repointing a newer Run.
         if (!deps.updateIf(taskId, runCondition(claim), { sessionId })) return
         life.gate.setSessionOwner(sessionId)
+        deps.pushTask(taskId)
+      },
+      onBackgroundWait: (wait: TaskBackgroundWait | null) => {
+        if (!active()) return
+        const task = deps.taskOf(taskId)
+        if (!task) return
+        const next = wait && wait.tasks.length > 0 ? wait : undefined
+        if (JSON.stringify(task.backgroundWait ?? null) === JSON.stringify(next ?? null)) return
+        if (!deps.updateIf(taskId, runCondition(claim), { backgroundWait: next })) return
         deps.pushTask(taskId)
       },
       onPermission: (req: PermissionRequest) => durableActive()

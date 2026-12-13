@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Goal, Issue, IssueStatus, Task } from '../../../shared/types'
 import type { Meeting } from '../../../shared/meeting'
+import { buildTaskLookup, resolveFamilyId } from '../../../shared/family'
 import { publicTasksOf } from '../../../shared/task-visibility'
 import { canTransitionIssue, validateIssueMove } from '../../../shared/taskflow'
 import { useMeetings } from '../hooks/useMeetings'
@@ -165,7 +166,11 @@ function nodeStatus(node: BoardNode): IssueStatus {
   return node.issue?.status ?? ({ queued: 'todo', running: 'in_progress', done: 'done', failed: 'blocked', cancelled: 'cancelled' } as const)[node.task.status]
 }
 function updatedAt(node: BoardNode) { return node.issue?.updatedAt ?? node.task.endedAt ?? node.task.createdAt }
-function elapsed(task: Task, now: number) { return task.startedAt ? fmtDuration(Math.max(0, (task.endedAt ?? now) - task.startedAt)) : '未开始' }
+function elapsed(task: Task, now: number) {
+  // 排队中/未启动/已停止但缺终止时间的任务不拿残留 startedAt 算假耗时
+  if (task.status === 'queued' || !task.startedAt || (task.status !== 'running' && task.endedAt == null)) return '未开始'
+  return fmtDuration(Math.max(0, (task.endedAt ?? now) - task.startedAt)) || '0s'
+}
 /** 后代子单扁平列表（带相对层级，供母单卡折叠项展示 L 标记） */
 function descendantsFlat(node: BoardNode, level = 1): { node: BoardNode; level: number }[] {
   return node.children.flatMap((child) => [{ node: child, level }, ...descendantsFlat(child, level + 1)])
@@ -208,6 +213,8 @@ function readBoardFilters() {
 interface FlatBoardCard {
   node: BoardNode
   rootId: string
+  /** 统一家族身份：接力/转接/多层子单/会议归同族，看板同源高亮按它分组（rootId 仅保留兼容旧选择器） */
+  familyId: string
   rootTitle: string
   parentTitle?: string
   depth: number
@@ -225,7 +232,7 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
   const [status, setStatus] = useState<IssueStatus | 'all'>(savedFilters.status)
   const [kindFilter, setKindFilter] = useState<CardKind | 'all'>(savedFilters.kindFilter)
   const [highlightRelated, setHighlightRelated] = useState(savedFilters.highlightRelated)
-  const [hoveredRootId, setHoveredRootId] = useState<string | null>(null)
+  const [hoveredFamilyId, setHoveredFamilyId] = useState<string | null>(null)
   const [expandedSideCols, setExpandedSideCols] = useState<Set<IssueStatus>>(() => savedFilters.expandedSideCols)
   const [goals, setGoals] = useState<Goal[]>([])
   const { meetings, error: meetingsError, refresh: refreshMeetings } = useMeetings()
@@ -304,19 +311,25 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
     } catch { /* Storage may be unavailable. */ }
   }, [timeScope, selectedDay, todayFloor, scope, status, kindFilter, query, highlightRelated, expandedSideCols])
 
-  // 将委派子单/嵌套子单拆成独立类型卡片平铺上板，保留 rootId/depth/血缘来源供类型筛选与同源高亮
+  // 将委派子单/嵌套子单拆成独立类型卡片平铺上板，保留 rootId/depth/血缘来源供类型筛选与同源高亮；
+  // familyId 按 resolveFamilyId 统一推导（meeting: 导航虚拟卡回退其 Issue 家族），接力/转接后仍同族联动
   const flatCards = useMemo<FlatBoardCard[]>(() => {
+    const taskById = buildTaskLookup(tasks)
+    const familyIdOf = (node: BoardNode, rootId: string): string =>
+      node.task.id.startsWith('meeting:')
+        ? node.issue?.familyId?.trim() || node.issue?.id || rootId
+        : resolveFamilyId(node.task, taskById)
     const out: FlatBoardCard[] = []
     const walk = (node: BoardNode, rootId: string, rootTitle: string, parentTitle: string | undefined, depth: number, isOrphan: boolean) => {
       const title = node.issue?.title ?? node.task.title
       const lineage = depth === 0 ? '' : depth === 1 ? `来自 ${rootTitle}` : `L${depth} · ${parentTitle ?? rootTitle}`
-      out.push({ node, rootId, rootTitle, parentTitle, depth, isOrphan, lineage })
+      out.push({ node, rootId, familyId: familyIdOf(node, rootId), rootTitle, parentTitle, depth, isOrphan, lineage })
       for (const child of node.children) walk(child, rootId, rootTitle, title, depth + 1, isOrphan)
     }
     for (const root of tree.roots) walk(root, root.task.id, root.issue?.title ?? root.task.title, undefined, 0, false)
     for (const orphan of tree.orphans) walk(orphan, orphan.task.id, orphan.issue?.title ?? orphan.task.title, undefined, 0, true)
     return out
-  }, [tree])
+  }, [tree, tasks])
 
   const cardKindOf = useCallback(
     (entry: FlatBoardCard): CardKind => boardCardKind(entry.node.task, entry.node.issue, goalIssues, meetingIssues),
@@ -367,7 +380,7 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
 
   const familyCounts = useMemo(() => {
     const counts = new Map<string, number>()
-    for (const entry of visibleCards) counts.set(entry.rootId, (counts.get(entry.rootId) ?? 0) + 1)
+    for (const entry of visibleCards) counts.set(entry.familyId, (counts.get(entry.familyId) ?? 0) + 1)
     return counts
   }, [visibleCards])
 
@@ -439,7 +452,8 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
     return <span className="badge board-child-diff" title="完成时抓取的 git 改动统计">{stat.files > 0 && <span>{stat.files}文件</span>}{stat.plus !== undefined && <span className="diff-add">+{stat.plus}</span>}{stat.minus !== undefined && <span className="diff-del">−{stat.minus}</span>}</span>
   }
 
-  const activeHighlightGroup = highlightRelated && hoveredRootId && (familyCounts.get(hoveredRootId) ?? 0) > 1 ? hoveredRootId : null
+  // 同源高亮按统一 familyId 分组：多层子单、跨棒接力与转接后依然联动，不再只看树根
+  const activeHighlightGroup = highlightRelated && hoveredFamilyId && (familyCounts.get(hoveredFamilyId) ?? 0) > 1 ? hoveredFamilyId : null
 
   const renderCard = (entry: FlatBoardCard) => {
     const { node } = entry
@@ -453,8 +467,8 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
     const workers = descendantsFlat(node)
     const done = workers.filter((child) => child.node.task.status === 'done').length
     const childListOpen = expandedChildLists.has(task.id)
-    const isRelated = activeHighlightGroup === entry.rootId
-    const isDimmed = activeHighlightGroup !== null && activeHighlightGroup !== entry.rootId
+    const isRelated = activeHighlightGroup === entry.familyId
+    const isDimmed = activeHighlightGroup !== null && activeHighlightGroup !== entry.familyId
     return (
       <article
         key={task.id}
@@ -462,10 +476,11 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
         data-card-kind={kind}
         data-task-id={task.id}
         data-root-id={entry.rootId}
+        data-family-id={entry.familyId}
         data-depth={entry.depth}
         data-issue-status={statusKey}
-        onMouseEnter={() => setHoveredRootId(entry.rootId)}
-        onMouseLeave={() => setHoveredRootId((cur) => (cur === entry.rootId ? null : cur))}
+        onMouseEnter={() => setHoveredFamilyId(entry.familyId)}
+        onMouseLeave={() => setHoveredFamilyId((cur) => (cur === entry.familyId ? null : cur))}
         onClick={(event) => { if (!(event.target as HTMLElement).closest('button, a, input, select')) onOpen(task.id) }}
         onContextMenu={(event) => { if (!issue || navigationOnly) return; event.preventDefault(); event.stopPropagation(); setMenu({ id: task.id, x: Math.min(event.clientX, window.innerWidth - 196), y: Math.min(event.clientY, window.innerHeight - 360) }) }}
         draggable={!!issue && !navigationOnly}

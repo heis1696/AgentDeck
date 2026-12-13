@@ -4,9 +4,10 @@
 //   <round outcome reason/>自评、<review of verdict note/>审核
 // 围栏代码块走内置高亮器（零依赖）+ 语言标签 + 一键复制卡片
 import { isValidElement, memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { BrainCircuit, Check, ChevronRight, Copy, FastForward, MessageSquare, RotateCcw, Search, Zap } from 'lucide-react'
+import { AlertTriangle, BrainCircuit, Check, CheckCircle2, ChevronRight, Copy, FastForward, MessageSquare, PauseCircle, RotateCcw, Search, StickyNote, Zap } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import type { RelayConclusionStatus } from '../../../shared/family'
 
 const REMARK_PLUGINS = [remarkGfm]
 const MAX_HIGHLIGHT_CHARS = 48_000
@@ -297,6 +298,66 @@ export function CouncilCard({
           ))}
         </div>
       </details>
+    </div>
+  )
+}
+
+// 接力收官申报卡：MCP agentdeck_conclude_relay / Prompt 收官声明落盘后的结构化协议动作，
+// 与 ContinueCard 对称——领队对「整单是否完工」的显式三态申报（全部完工 / 施工暂止 / 施工受阻）
+const RELAY_CONCLUSION_META: Record<RelayConclusionStatus, { icon: ReactNode; label: string }> = {
+  all_done: { icon: <CheckCircle2 size={12} aria-hidden="true" />, label: '收官申报 · 全部完工' },
+  paused: { icon: <PauseCircle size={12} aria-hidden="true" />, label: '收官申报 · 施工暂止' },
+  blocked: { icon: <AlertTriangle size={12} aria-hidden="true" />, label: '收官申报 · 施工受阻' }
+}
+export function RelayConclusionCard({ status, summary, completedPhases, remainingPhases }: {
+  status: RelayConclusionStatus
+  summary: string
+  completedPhases?: string[]
+  remainingPhases?: string[]
+}) {
+  const meta = RELAY_CONCLUSION_META[status] ?? RELAY_CONCLUSION_META.blocked
+  const hasPhases = !!completedPhases?.length || !!remainingPhases?.length
+  return (
+    <div className={`relay-conclusion-card is-${status.replace('_', '-')}`}>
+      <div className="relay-conclusion-card-head">
+        <span className="relay-conclusion-card-icon">{meta.icon}</span>
+        <span className="relay-conclusion-card-tag">{meta.label}</span>
+      </div>
+      <div className="relay-conclusion-card-body">
+        <p className="relay-conclusion-card-summary">{summary}</p>
+        {hasPhases && (
+          <div className="relay-conclusion-card-phases">
+            {!!completedPhases?.length && <>
+              <span className="relay-conclusion-card-phase-label">已完成阶段：</span>
+              {completedPhases.map((phase, index) => <span key={`done-${index}`} className="relay-phase-chip is-done">{phase}</span>)}
+            </>}
+            {!!remainingPhases?.length && <>
+              <span className="relay-conclusion-card-phase-label">剩余阶段：</span>
+              {remainingPhases.map((phase, index) => <span key={`rem-${index}`} className="relay-phase-chip is-rem">{phase}</span>)}
+            </>}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+// 家族临时备注协议芯片：领队/队员经 MCP agentdeck_family_note_* 写入家族备注时，
+// 对话流内以紧凑单行芯片提示（与 RoundChip / ReviewChip 同级的轻量协议动作）
+export function FamilyNoteChip({ op, noteId, content, authorName }: {
+  op: 'add' | 'update' | 'delete'
+  noteId?: string
+  content?: string
+  authorName?: string
+}) {
+  const label = op === 'add' ? '家族备注 · 追加' : op === 'update' ? '家族备注 · 更新' : '家族备注 · 删除'
+  const excerpt = content ? excerptOf(content) : ''
+  return (
+    <div className="family-note-chip" title={content || noteId}>
+      <span className="family-note-chip-icon"><StickyNote size={12} aria-hidden="true" /></span>
+      <span className="family-note-chip-tag">{label}</span>
+      {authorName ? <span className="family-note-chip-author">{authorName}</span> : null}
+      {excerpt ? <span className="family-note-chip-text">{excerpt}</span> : null}
     </div>
   )
 }

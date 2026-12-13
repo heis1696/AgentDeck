@@ -23,7 +23,8 @@ export const ElapsedTime = memo(function ElapsedTime({
     return () => window.clearInterval(timer)
   }, [running, startedAt, endedAt])
 
-  if (!startedAt) return <>{fallback}</>
+  // 未启动/已停止但缺终止时间（排队中、残留旧 startedAt 的任务）不算耗时，防「now - startedAt」假耗时
+  if (!startedAt || (!running && endedAt == null)) return <>{fallback}</>
   const duration = Math.max(0, (endedAt ?? now) - startedAt)
-  return <>{prefix}{fmtDuration(duration)}</>
+  return <>{prefix}{fmtDuration(duration) || '0s'}</>
 })

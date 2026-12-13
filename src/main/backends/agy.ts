@@ -13,12 +13,13 @@ import os from 'node:os'
 import path from 'node:path'
 import type { AgentBackend, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnResult, BackendTurnStamp } from './types'
 import { bindTurn } from './types'
-import type { TaskEvent, ThinkingLevel, ToolEditMeta } from '../../shared/types'
+import type { BackgroundTaskKind, TaskEvent, ThinkingLevel, ToolEditMeta } from '../../shared/types'
 import { explicitThinkingLadder, resolveThinkingLevel } from '../../shared/thinking'
 import { isJsonObject, jsonNumber, jsonObject, jsonString, runCliJsonl, toolEvent, type CliJsonlRunner } from './cli-common'
 import { parseEditMeta, stringifyToolArgs } from './edit-meta'
 import { resolveCli, type ResolvedCli } from './cli-locator'
 import { AGENTDECK_MCP_TOOLS } from '../mcp-delegation-server'
+import { bgKeepaliveMs, bgWaitCapMs, buildBackgroundWaitSnapshot, formatBgDuration, type BackgroundTaskRecord } from './background-tasks'
 
 /** Antigravity 单条 rule 文件上限 24,000 字节；留出 frontmatter 余量确保不被静默截断 */
 const AGY_RULE_BODY_MAX_BYTES = 20_000
@@ -194,8 +195,8 @@ export function createAgyBackend(): AgentBackend {
     events: BackendSessionEvents,
     model?: string,
     thinking?: ThinkingLevel,
-    /** 本会话当前进程句柄落点：stop/close 只杀自己会话的进程，多任务并发不再串杀/漏杀 */
-    onSpawn?: (runner: Pick<CliJsonlRunner, 'kill'>) => void,
+    /** 本会话当前进程句柄落点：stop/close 只杀自己会话的进程，多任务并发不再串杀/漏杀；escape 供会话透传 completeBackgroundWait 逃生舱 */
+    onSpawn?: (runner: Pick<CliJsonlRunner, 'kill'>, escape: () => Promise<{ ok: boolean; error?: string }>) => void,
     systemPrompt?: string,
     mcpEndpoint?: BackendMcpEndpoint,
     overlayDir?: string,
@@ -247,12 +248,79 @@ export function createAgyBackend(): AgentBackend {
     /** 按 step_index 去重记录本轮 DONE 步骤的增量用量（避免 result.usage 跨轮累计导致重复计费） */
     const stepUsages = new Map<number, StepUsageTotals>()
 
+    // ---- 后台活动台账与等待态 ----
+    // agy（1.5.30 实测）对后台 run_command / schedule / invoke_subagent 会在进程内等全部回调
+    // 完成后才发唯一一个 event:"result"；协议没有独立后台任务 id，用 step_index 合成台账键。
+    // 识别到后台启动信号后，若一个 agent_response 步骤 DONE 而 result 还没来 → 进入等待态：
+    // 心跳 + runner.touchIdle() 续命防止空闲看门狗误杀，等待总上限兜底防真挂死永久续命。
+    const bgTasks = new Map<string, BackgroundTaskRecord>()
+    /** system_message 同一步骤可能先后发 ACTIVE/DONE，按 stepIndex 去重防重复扣减后台任务 */
+    const handledSystemSteps = new Set<number>()
+    let bgWaiting = false
+    let bgWaitSince = 0
+    let bgHeartbeat: NodeJS.Timeout | undefined
+    let bgCapTimer: NodeJS.Timeout | undefined
+    let anonymousBgSeq = 0
+    const registerBg = (stepIndex: number | undefined, kind: BackgroundTaskKind, label: string) => {
+      const id = `agy_bg_${stepIndex ?? ++anonymousBgSeq}`
+      const now = Date.now()
+      const prev = bgTasks.get(id)
+      bgTasks.set(id, { taskId: id, label: label || kind, kind, startedAt: prev?.startedAt ?? now, lastActivityAt: now })
+    }
+    const popOldestBgTask = () => {
+      const oldest = bgTasks.keys().next().value
+      if (oldest !== undefined) bgTasks.delete(oldest)
+    }
+    const clearBgTimers = () => {
+      if (bgHeartbeat) { clearInterval(bgHeartbeat); bgHeartbeat = undefined }
+      if (bgCapTimer) { clearTimeout(bgCapTimer); bgCapTimer = undefined }
+    }
+    /** 退出等待态：清定时器并回传 null 快照；message 为唤醒状态行文案 */
+    const wakeBg = (message?: string) => {
+      if (!bgWaiting) return
+      bgWaiting = false
+      clearBgTimers()
+      if (message) emit({ kind: 'status', text: message })
+      events.onBackgroundWait?.(null)
+    }
+    const streamedSteps = () => [...agentStepTexts.values()].map((s) => s.trim()).filter(Boolean)
+    const emitStepUsageSums = (durationMs: number): number | undefined => {
+      if (!stepUsages.size) return undefined
+      let inputTokens = 0
+      let outputTokens = 0
+      let thinkingTokens = 0
+      let cacheReadTokens = 0
+      let sumTotal = 0
+      for (const u of stepUsages.values()) {
+        inputTokens += u.inputTokens
+        outputTokens += u.outputTokens
+        thinkingTokens += u.thinkingTokens
+        cacheReadTokens += u.cacheReadTokens
+        sumTotal += u.totalTokens
+      }
+      emit({ kind: 'usage', data: { inputTokens, outputTokens, totalTokens: sumTotal, thinkingTokens, cacheReadTokens, durationMs } })
+      return sumTotal
+    }
+    const bgSnapshot = () =>
+      buildBackgroundWaitSnapshot({ since: bgWaitSince, tasks: [...bgTasks.values()], canCompleteNow: streamedSteps().length > 0 })
+    /** 无 result 的后台等待期按最新已流出文本收尾（等待总上限 / 逃生舱共用）：补发 usage + final 保持与正常收口一致 */
+    const finishWithStreamed = () => {
+      const streamed = streamedSteps()
+      const response = streamed.length ? streamed[streamed.length - 1] : ''
+      const durationMs = Math.max(0, Date.now() - turnStartedAt)
+      const totalTokens = emitStepUsageSums(durationMs)
+      if (response) emit({ kind: 'final', text: response })
+      finish(true, response, undefined, streamed.length ? streamed.join('\n') : undefined, totalTokens)
+    }
+
     let settled = false
     let settle!: (v: { sessionId: string } & BackendTurnResult) => void
     const done = new Promise<{ sessionId: string } & BackendTurnResult>((r) => (settle = r))
     const finish = (ok: boolean, response: string, error?: string, delegationText?: string, tokenCount?: number) => {
       if (settled) return
       settled = true
+      bgTasks.clear()
+      wakeBg()
       const durationMs = Math.max(0, Date.now() - turnStartedAt)
       const payload: BackendTurnResult = {
         response,
@@ -264,6 +332,36 @@ export function createAgyBackend(): AgentBackend {
       }
       events.onTurnEnd(payload)
       settle({ sessionId, ...payload })
+    }
+    const enterBgWait = () => {
+      if (bgWaiting) {
+        events.onBackgroundWait?.(bgSnapshot())
+        return
+      }
+      bgWaiting = true
+      bgWaitSince = Date.now()
+      emit({ kind: 'status', text: `⏳ Antigravity 后台任务/子代理运行中（${bgTasks.size} 个：${[...bgTasks.values()].map((t) => t.label).join('、')}），跑完会自动继续` })
+      events.onBackgroundWait?.(bgSnapshot())
+      bgHeartbeat = setInterval(() => {
+        events.onHeartbeat?.()
+        runner.touchIdle()
+      }, bgKeepaliveMs())
+      const capMs = bgWaitCapMs()
+      bgCapTimer = setTimeout(() => {
+        if (settled) return
+        emit({ kind: 'status', text: `⏱ Antigravity 后台任务等待超过总上限 ${formatBgDuration(capMs)}，按当前已流出回复收尾并清理残留后台进程` })
+        finishWithStreamed()
+        void runner.kill().catch(() => {})
+      }, capMs)
+    }
+    /** 逃生舱：跳过后台任务等待，按当前已流出回复正常完成本逻辑回合（onLaunch 与会话双挂载） */
+    const completeBackgroundWait = async (): Promise<{ ok: boolean; error?: string }> => {
+      if (settled || !bgWaiting || streamedSteps().length === 0) return { ok: false, error: '当前不在后台任务等待中' }
+      emit({ kind: 'status', text: `✓ 已跳过后台任务等待（已等 ${formatBgDuration(Date.now() - bgWaitSince)}，仍有 ${bgTasks.size} 个后台任务在跑），按当前回复完成本回合` })
+      wakeBg()
+      finishWithStreamed()
+      void runner.kill().catch(() => {})
+      return { ok: true }
     }
 
     const runner = runCliJsonl({
@@ -295,9 +393,24 @@ export function createAgyBackend(): AgentBackend {
           const stepType = jsonString(su.step_type)
           const state = jsonString(su.state).toUpperCase()
 
+          if (stepType === 'system_message') {
+            // 后台回调通知到达：逐条出队保留其余仍在跑的后台任务（同 stepIndex 的 ACTIVE/DONE 去重），并唤醒继续执行
+            if (stepIndex === undefined || !handledSystemSteps.has(stepIndex)) {
+              if (stepIndex !== undefined) handledSystemSteps.add(stepIndex)
+              popOldestBgTask()
+            }
+            if (bgWaiting) wakeBg('▶ 后台回调已到达，继续执行')
+            return
+          }
+
           if (stepType === 'agent_response') {
             const delta = jsonString(su.text_delta)
             if (delta) {
+              // 等待期出现新发言 = 回调回合已开始：逐条出队并退出等待态
+              if (bgWaiting) {
+                popOldestBgTask()
+                wakeBg()
+              }
               const key = stepIndex ?? anonymousStepSeq--
               agentStepTexts.set(key, (agentStepTexts.get(key) ?? '') + delta)
               emit({ kind: 'text', text: delta })
@@ -306,14 +419,23 @@ export function createAgyBackend(): AgentBackend {
               const usage = extractStepUsage(su.usage)
               if (usage) stepUsages.set(stepIndex ?? stepUsages.size, usage)
             }
+            // 有已登记后台活动、agent_response 完成（回合文本已交付）而 result 还没来：
+            // agy 留在进程内等后台回调，进入等待态续命
+            if (state === 'DONE' && bgTasks.size > 0 && !settled) enterBgWait()
             return
           }
 
-          if (stepType === 'tool' || stepType === 'tool_call') {
+          if (stepType === 'tool' || stepType === 'tool_call' || stepType === 'subagent') {
             const info = jsonObject(su.tool_info)
             const name = jsonString(su.tool_name) || jsonString(info.name) || 'tool'
             const rawParams = info.parameters ?? info.arguments
             const isTerminal = state === 'DONE' || state === 'ERROR' || state === 'FAILED' || state === 'CANCELED' || state === 'CANCELLED'
+
+            // 等待期出现新工具活动 = 回调回合已开始：逐条出队并唤醒（同一行若命中后台登记模式会在下方重新登记）
+            if (bgWaiting && (stepIndex === undefined || !startedTools.has(stepIndex))) {
+              popOldestBgTask()
+              wakeBg()
+            }
 
             if (stepIndex === undefined || !startedTools.has(stepIndex)) {
               const rawArgs = stringifyToolArgs(rawParams)
@@ -337,6 +459,21 @@ export function createAgyBackend(): AgentBackend {
                 { ok, preview, toolId: stepIndex === undefined ? '' : String(stepIndex), ...(durationSec !== undefined ? { durationMs: Math.round(durationSec * 1000) } : {}) },
                 edit
               ))
+              // 后台启动信号登记（agy 对这些工具会在进程内等回调完成才发 result）：
+              // invoke_subagent 子代理 / schedule 定时器 / run_workflow 工作流 /
+              // run_command 异步后台命令（输出含后台任务提示文案）
+              if (ok) {
+                const params = isJsonObject(rawParams) ? rawParams : {}
+                if (stepType === 'subagent') {
+                  registerBg(stepIndex, 'subagent', jsonString(params.Role) || jsonString(params.TypeName) || name)
+                } else if (name === 'schedule') {
+                  registerBg(stepIndex, 'timer', jsonString(params.name) || jsonString(params.label) || jsonString(params.CronExpression) || jsonString(params.Prompt).slice(0, 60) || name)
+                } else if (name === 'run_workflow') {
+                  registerBg(stepIndex, 'workflow', jsonString(params.Description) || jsonString(params.name) || jsonString(params.workflow) || name)
+                } else if (name === 'run_command' && /running (?:in|as a) background task|background task with task id/i.test(outText)) {
+                  registerBg(stepIndex, 'bash', jsonString(params.toolSummary) || jsonString(params.CommandLine) || jsonString(params.command) || name)
+                }
+              }
             }
           }
           return
@@ -347,28 +484,13 @@ export function createAgyBackend(): AgentBackend {
           noteSessionId(jsonString(res.conversation_id) || jsonString(j.conversation_id))
           const status = jsonString(res.status).toUpperCase()
           const ok = status === 'SUCCESS' || status === 'OK'
-          const streamedSteps = [...agentStepTexts.values()].map((s) => s.trim()).filter(Boolean)
-          const response = jsonString(res.response) || (streamedSteps.length ? streamedSteps[streamedSteps.length - 1] : '')
-          const delegationText = streamedSteps.length ? streamedSteps.join('\n') : (response || undefined)
+          const streamed = streamedSteps()
+          const response = jsonString(res.response) || (streamed.length ? streamed[streamed.length - 1] : '')
+          const delegationText = streamed.length ? streamed.join('\n') : (response || undefined)
           const durationMs = Math.max(0, Date.now() - turnStartedAt)
 
-          let totalTokens: number | undefined
-          if (stepUsages.size > 0) {
-            let inputTokens = 0
-            let outputTokens = 0
-            let thinkingTokens = 0
-            let cacheReadTokens = 0
-            let sumTotal = 0
-            for (const u of stepUsages.values()) {
-              inputTokens += u.inputTokens
-              outputTokens += u.outputTokens
-              thinkingTokens += u.thinkingTokens
-              cacheReadTokens += u.cacheReadTokens
-              sumTotal += u.totalTokens
-            }
-            totalTokens = sumTotal
-            emit({ kind: 'usage', data: { inputTokens, outputTokens, totalTokens: sumTotal, thinkingTokens, cacheReadTokens, durationMs } })
-          } else if (!resumeSessionId && isJsonObject(res.usage)) {
+          let totalTokens = emitStepUsageSums(durationMs)
+          if (totalTokens === undefined && !resumeSessionId && isJsonObject(res.usage)) {
             const fallback = extractStepUsage(res.usage)
             if (fallback && (fallback.totalTokens > 0 || fallback.inputTokens > 0 || fallback.outputTokens > 0)) {
               totalTokens = fallback.totalTokens
@@ -383,13 +505,13 @@ export function createAgyBackend(): AgentBackend {
       }
     })
 
-    onSpawn?.(runner)
-    events.onLaunch?.({ stop: () => runner.kill() })
+    onSpawn?.(runner, completeBackgroundWait)
+    events.onLaunch?.({ stop: () => runner.kill(), completeBackgroundWait })
 
     void runner.exited.then((exitInfo) => {
       if (!settled) {
-        const streamedSteps = [...agentStepTexts.values()].map((s) => s.trim()).filter(Boolean)
-        const fallbackText = streamedSteps.length ? streamedSteps[streamedSteps.length - 1] : ''
+        const streamed = streamedSteps()
+        const fallbackText = streamed.length ? streamed[streamed.length - 1] : ''
         const ok = exitInfo.code === 0 && !!fallbackText
         if (ok) emit({ kind: 'final', text: fallbackText })
         finish(
@@ -400,7 +522,7 @@ export function createAgyBackend(): AgentBackend {
             : exitInfo.code === 0
               ? 'agy 无文本输出'
               : `agy 退出 code=${exitInfo.code}${exitInfo.stderrTail ? ': ' + exitInfo.stderrTail.slice(0, 200) : ''}`,
-          streamedSteps.length ? streamedSteps.join('\n') : undefined
+          streamed.length ? streamed.join('\n') : undefined
         )
       }
     })
@@ -437,10 +559,12 @@ export function createAgyBackend(): AgentBackend {
         try { fs.rmSync(target, { recursive: true, force: true }) } catch {}
       }
       let own: Pick<CliJsonlRunner, 'kill'> | null = null
+      // 当前回合的逃生舱：会话级 completeBackgroundWait 透传给最近一个回合的进程句柄
+      let bgEscape: (() => Promise<{ ok: boolean; error?: string }>) | null = null
       // 一次性 CLI：每个回合一个进程；回合身份随进程绑定，被杀旧进程的迟到回调带旧身份；
       // 但同一个会话（含 --resume 续聊）复用同一个 overlayDir，保证系统规则路径稳定、不打断 Prompt Cache。
       const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, turnThinking?: ThinkingLevel, turnIdleTimeoutMs = idleTimeoutMs) =>
-        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, turnThinking ?? thinking, (r) => { own = r }, systemPrompt, mcpEndpoint, overlayDir, turnIdleTimeoutMs, thinkingProtocol)
+        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, turnThinking ?? thinking, (r, escape) => { own = r; bgEscape = escape }, systemPrompt, mcpEndpoint, overlayDir, turnIdleTimeoutMs, thinkingProtocol)
       let r: { sessionId: string } & BackendTurnResult
       try {
         r = await runTurn(prompt, resumeSessionId, turn)
@@ -456,6 +580,8 @@ export function createAgyBackend(): AgentBackend {
       const session: BackendSession = {
         sessionId: sid,
         turnScoped: true,
+        // 后台任务等待逃生舱（首回合等待期会话尚不存在，走 onLaunch 句柄；续聊回合走这里）
+        completeBackgroundWait: () => (bgEscape ? bgEscape() : Promise.resolve({ ok: false, error: '当前不在后台任务等待中' })),
         async send(content, turnStamp, opts) {
           const res = await runTurn(content, sid, turnStamp, opts?.thinking, opts?.idleTimeoutMs)
           if (!res.ok) throw new Error(res.error || '回合失败')

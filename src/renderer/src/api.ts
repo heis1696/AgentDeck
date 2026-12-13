@@ -149,6 +149,60 @@ export function workspaceMemoryOpenDir(dir: string): Promise<import('../../share
     : Promise.resolve({ ok: false, error: MEMORY_UNSUPPORTED_ERROR })
 }
 
+/** 家族临时备注（family-notes:*）：兼容旧版 preload */
+export type {
+  FamilyNote,
+  FamilyNoteAddInput,
+  FamilyNoteAuthorType,
+  FamilyNoteDeleteInput,
+  FamilyNoteMutationResult,
+  FamilyNotesListResult,
+  FamilyNotesSnapshot,
+  FamilyNoteToggleLockInput,
+  FamilyNoteUpdateInput,
+  RelayConclusion,
+  RelayConclusionStatus
+} from '../../shared/contracts'
+const FAMILY_NOTES_UNSUPPORTED_ERROR = '当前运行环境暂不支持家族临时备注（请重启以加载新版 preload）'
+export function familyNotesList(familyId: string): Promise<import('../../shared/contracts').FamilyNotesListResult> {
+  const fn = bridge?.familyNotes?.list
+  return typeof fn === 'function'
+    ? fn(familyId)
+    : Promise.resolve({ ok: false, familyId, version: 0, notes: [], error: FAMILY_NOTES_UNSUPPORTED_ERROR })
+}
+export function familyNotesAdd(input: import('../../shared/contracts').FamilyNoteAddInput): Promise<import('../../shared/contracts').FamilyNoteMutationResult> {
+  const fn = bridge?.familyNotes?.add
+  return typeof fn === 'function'
+    ? fn(input)
+    : Promise.resolve({ ok: false, code: 'io-failed', error: FAMILY_NOTES_UNSUPPORTED_ERROR })
+}
+export function familyNotesUpdate(input: import('../../shared/contracts').FamilyNoteUpdateInput): Promise<import('../../shared/contracts').FamilyNoteMutationResult> {
+  const fn = bridge?.familyNotes?.update
+  return typeof fn === 'function'
+    ? fn(input)
+    : Promise.resolve({ ok: false, code: 'io-failed', error: FAMILY_NOTES_UNSUPPORTED_ERROR })
+}
+export function familyNotesDelete(input: import('../../shared/contracts').FamilyNoteDeleteInput): Promise<import('../../shared/contracts').FamilyNoteMutationResult> {
+  const fn = bridge?.familyNotes?.delete
+  return typeof fn === 'function'
+    ? fn(input)
+    : Promise.resolve({ ok: false, code: 'io-failed', error: FAMILY_NOTES_UNSUPPORTED_ERROR })
+}
+export function familyNotesToggleLock(input: import('../../shared/contracts').FamilyNoteToggleLockInput): Promise<import('../../shared/contracts').FamilyNoteMutationResult> {
+  const fn = bridge?.familyNotes?.toggleLock
+  return typeof fn === 'function'
+    ? fn(input)
+    : Promise.resolve({ ok: false, code: 'io-failed', error: FAMILY_NOTES_UNSUPPORTED_ERROR })
+}
+export function onFamilyNotesUpdated(cb: (snapshot: import('../../shared/contracts').FamilyNotesSnapshot) => void): () => void {
+  const fn = bridge?.familyNotes?.onUpdated
+  return typeof fn === 'function' ? fn(cb) : () => {}
+}
+export function onFamilyNotesDeleted(cb: (familyId: string) => void): () => void {
+  const fn = bridge?.familyNotes?.onDeleted
+  return typeof fn === 'function' ? fn(cb) : () => {}
+}
+
 /** 工作区开发规则（用户唯一可编辑 · 全局 + 工作区双层叠加）：均兼容旧版 preload */
 export type {
   EffectiveWorkspaceRule,
@@ -434,7 +488,7 @@ export function useSettings() {
 }
 
 export function fmtDuration(ms?: number): string {
-  if (!ms || ms < 0) return ''
+  if (!ms || ms < 0 || !Number.isFinite(ms)) return ''
   const s = Math.round(ms / 1000)
   if (s < 60) return `${s}s`
   const m = Math.floor(s / 60)
@@ -443,12 +497,30 @@ export function fmtDuration(ms?: number): string {
 }
 
 export function fmtTime(ts?: number): string {
-  if (!ts) return ''
+  if (!ts || ts <= 0 || !Number.isFinite(ts)) return ''
   const d = new Date(ts)
+  if (!Number.isFinite(d.getTime())) return ''
   const now = new Date()
   const sameDay = d.toDateString() === now.toDateString()
   const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
   return sameDay ? hm : `${d.getMonth() + 1}/${d.getDate()} ${hm}`
+}
+
+/** 本地时区时钟（HH:mm:ss）：执行记录行时间戳统一走这里，替代旧 UTC toISOString 展示 */
+export function fmtClockTime(ts?: number): string {
+  if (!ts || ts <= 0 || !Number.isFinite(ts)) return ''
+  const d = new Date(ts)
+  if (!Number.isFinite(d.getTime())) return ''
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`
+}
+
+/** 本地完整时间（YYYY-MM-DD HH:mm:ss）：时间戳悬停 title 用，跨天记录也能看出真实日期 */
+export function fmtFullTime(ts?: number): string {
+  if (!ts || ts <= 0 || !Number.isFinite(ts)) return ''
+  const d = new Date(ts)
+  if (!Number.isFinite(d.getTime())) return ''
+  const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')} ${hm}`
 }
 
 /** token 数人类可读（1234567 → 1.23M） */
@@ -462,4 +534,30 @@ export function fmtTokens(n?: number): string {
 export function answerUserQuestion(taskId: string, input: import('../../shared/user-question').UserQuestionSubmitInput): Promise<{ ok: boolean; error?: string }> {
   const fn = bridge?.tasks?.answerQuestion
   return typeof fn === 'function' ? fn(taskId, input) : Promise.resolve({ ok: false, error: '当前运行环境暂不支持提交选项，请重启应用以加载新版组件' })
+}
+
+/** 一键跳过后台任务等待（tasks:complete-bg-wait）：按当前已有回复正常完成本回合；兼容旧版 preload */
+export function completeBackgroundWait(id: string): Promise<{ ok: boolean; error?: string }> {
+  const fn = bridge?.tasks?.completeBackgroundWait
+  return typeof fn === 'function'
+    ? fn(id)
+    : Promise.resolve({ ok: false, error: '当前运行版本暂不支持跳过后台等待，请重启应用后重试' })
+}
+
+const PENDING_FOLLOWUP_UNSUPPORTED_ERROR = '当前运行环境暂不支持待发送追问（请重启以加载新版 preload）'
+export function enqueueTaskFollowUp(taskId: string, input: import('../../shared/contracts').PendingFollowUpAddInput): Promise<import('../../shared/contracts').PendingFollowUpAddResult> {
+  const fn = bridge?.tasks?.enqueueFollowUp
+  return typeof fn === 'function' ? fn(taskId, input) : Promise.resolve({ ok: false, error: PENDING_FOLLOWUP_UNSUPPORTED_ERROR })
+}
+export function updateTaskPendingFollowUp(taskId: string, itemId: string, content: string): Promise<import('../../shared/contracts').IpcResult> {
+  const fn = bridge?.tasks?.updatePendingFollowUp
+  return typeof fn === 'function' ? fn(taskId, itemId, content) : Promise.resolve({ ok: false, error: PENDING_FOLLOWUP_UNSUPPORTED_ERROR })
+}
+export function removeTaskPendingFollowUp(taskId: string, itemId?: string): Promise<import('../../shared/contracts').IpcResult> {
+  const fn = bridge?.tasks?.removePendingFollowUp
+  return typeof fn === 'function' ? fn(taskId, itemId) : Promise.resolve({ ok: false, error: PENDING_FOLLOWUP_UNSUPPORTED_ERROR })
+}
+export function sendTaskFollowUpNow(taskId: string, input: import('../../shared/contracts').SendFollowUpNowInput): Promise<import('../../shared/contracts').SendFollowUpNowResult> {
+  const fn = bridge?.tasks?.sendFollowUpNow
+  return typeof fn === 'function' ? fn(taskId, input) : Promise.resolve({ ok: false, error: PENDING_FOLLOWUP_UNSUPPORTED_ERROR })
 }

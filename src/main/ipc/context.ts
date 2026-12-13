@@ -17,6 +17,7 @@ import type { SubscriptionManager } from '../subscriptions'
 import type { AgyAccountManager } from '../backends/agy-account'
 import type { AgentRevisionStore, TeamEvolutionService, WorkerReviewStore } from '../team-evolution'
 import type { InnerCouncilService } from '../inner-council'
+import type { FamilyNoteStore } from '../family-notes'
 
 export type { CreateTaskInput } from '../task-service'
 
@@ -49,6 +50,10 @@ export interface IpcContext {
   readonly broadcastAgents?: (agents: Agent[]) => void
   /** Optional inner-council orchestrator (transparent read-only multi-voice sessions). */
   readonly innerCouncil?: InnerCouncilService
+  /** Optional family-notes store (family-notes:* IPC；轻量 IPC fixture 可省略) */
+  readonly familyNoteStore?: FamilyNoteStore
+  /** 家族备注库物理回收后的删除广播（tasks:delete/retention 清空家族时触发） */
+  readonly onFamilyNotesDeleted?: (familyId: string) => void
   /** 免安装热更（updates:* IPC 背后的状态机） */
   readonly updates: HotUpdater
   get agents(): Agent[]

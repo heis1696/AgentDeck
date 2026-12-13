@@ -1,8 +1,9 @@
 import { Fragment, memo, useMemo, useState } from 'react'
 import { ChevronDown, ChevronRight, RefreshCw, ScrollText } from 'lucide-react'
 import { Markdown } from '../Markdown'
-import { fmtDuration, fmtTime, fmtTokens } from '../../api'
+import { fmtDuration, fmtFullTime, fmtTime, fmtTokens } from '../../api'
 import { isComposingKey } from '../../ui/interaction-center'
+import { resolveExecutionDurationMs } from '../../../../shared/taskflow'
 import type { Comment, Run, Task } from '../../../../shared/types'
 
 const RUN_TRIGGER_TEXT: Record<Run['trigger'], string> = {
@@ -85,9 +86,9 @@ export const ActivityTimeline = memo(function ActivityTimeline({ task, issueIden
               <div className="timeline-content timeline-line">
                 <strong>{RUN_STATE[item.run.status].label}</strong>
                 {item.run.trigger === 'handoff' && <span className="badge badge-handoff">⇥ 接力</span>}
-                <span className="timeline-sentence">{RUN_TRIGGER_TEXT[item.run.trigger]}{item.run.durationMs ? ` · ${fmtDuration(item.run.durationMs)}` : ''}{(() => { const u = item.run.usage; if (!u) return null; const tok = Math.max(u.totalTokens || 0, (u.inputTokens || 0) + (u.outputTokens || 0)); return tok > 0 ? ` · ${fmtTokens(tok)} tokens` : null })()}</span>
+                <span className="timeline-sentence">{RUN_TRIGGER_TEXT[item.run.trigger]}{(() => { const dur = resolveExecutionDurationMs(item.run); return dur ? ` · ${fmtDuration(dur)}` : '' })()}{(() => { const u = item.run.usage; if (!u) return null; const tok = Math.max(u.totalTokens || 0, (u.inputTokens || 0) + (u.outputTokens || 0)); return tok > 0 ? ` · ${fmtTokens(tok)} tokens` : null })()}</span>
                 {item.run.taskId === task.id && <button className="link timeline-action" onClick={onShowLog}><ScrollText size={11} aria-hidden="true" /> 查看执行记录</button>}
-                <time dateTime={item.at ? new Date(item.at).toISOString() : undefined}>{item.run.startedAt ? fmtTime(item.run.startedAt) : '时间未知'}</time>
+                <time dateTime={item.at ? new Date(item.at).toISOString() : undefined} title={fmtFullTime(item.at) || undefined}>{item.run.startedAt ? fmtTime(item.run.startedAt) : '时间未知'}</time>
               </div>
             </article>
           ) : (
@@ -105,7 +106,7 @@ export const ActivityTimeline = memo(function ActivityTimeline({ task, issueIden
                 <span className="timeline-caret" aria-hidden="true">{expandedId === item.comment.id ? <ChevronDown size={12} /> : <ChevronRight size={12} />}</span>
                 <strong>Agent · {item.comment.author.id}</strong>
                 <span className={`timeline-sentence ${expandedId === item.comment.id ? 'is-expanded' : ''}`}>{item.comment.content}</span>
-                <time dateTime={item.at ? new Date(item.at).toISOString() : undefined}>{fmtTime(item.comment.createdAt)}</time>
+                <time dateTime={item.at ? new Date(item.at).toISOString() : undefined} title={fmtFullTime(item.at) || undefined}>{fmtTime(item.comment.createdAt)}</time>
               </div>
               {expandedId === item.comment.id && <div className="timeline-comment-full"><Markdown text={item.comment.content} /></div>}
             </article>

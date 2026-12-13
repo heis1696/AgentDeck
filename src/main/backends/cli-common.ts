@@ -117,6 +117,8 @@ export interface CliJsonlRunner {
     parseErrors: number
   }>
   kill: () => Promise<KillProcessResult>
+  /** 刷新进程级空闲超时定时器（适配器在明确等待后台任务回调时续命，避免 10 分钟静默看门狗误杀） */
+  touchIdle: () => void
 }
 
 /** 可执行路径等值判定：win32 路径大小写不敏感，同一可执行文件的别名写法（大小写
@@ -174,7 +176,8 @@ export function runCliJsonl(opts: {
     return {
       child: stub,
       exited: Promise.resolve({ code: -1, signal: null, stderrTail: message, stdoutBytes: 0, lineCount: 0, parseErrors: 0 }),
-      kill: () => Promise.resolve({ ok: true, code: -1 })
+      kill: () => Promise.resolve({ ok: true, code: -1 }),
+      touchIdle: () => {}
     }
   }
   if (opts.stdin !== undefined && child.stdin) {
@@ -274,6 +277,9 @@ export function runCliJsonl(opts: {
     exited,
     kill() {
       return killTree()
+    },
+    touchIdle() {
+      if (!killed) idleTimer.refresh()
     }
   }
 }

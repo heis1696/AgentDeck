@@ -1,4 +1,4 @@
-import type { AcceptanceCriterion, AgentThinking, Automation, AppSettings, AnalyticsSummary, Comment, Goal, GoalApprovalSnapshot, GoalCheckpoint, GoalEvolutionPatch, GoalSpecDecision, GoalSpecSnapshot, GoalRun, GoalStatus, Issue, IssuePriority, IssueStatus, Run, RunTrigger, RuntimeSnapshot, Task, TaskEvent, TaskForkMode, TaskStatus, TaskTransferMeta, ThinkingLevel, ThinkingSource } from './types'
+import type { AcceptanceCriterion, AgentThinking, Automation, AppSettings, AnalyticsSummary, Comment, Goal, GoalApprovalSnapshot, GoalCheckpoint, GoalEvolutionPatch, GoalSpecDecision, GoalSpecSnapshot, GoalRun, GoalStatus, Issue, IssuePriority, IssueStatus, PendingFollowUp, Run, RunTrigger, RuntimeSnapshot, Task, TaskEvent, TaskForkMode, TaskStatus, TaskTransferMeta, ThinkingLevel, ThinkingSource } from './types'
 import type { SkillDetail, SkillMeta, SkillTarget, SyncState } from './skills'
 import type { AgentDraft, DraftResult, ExportResult, ImproveResult, ImportResult, EvaluateResult } from './forge'
 import type { TriageAssessInput, TriageAssessResult } from './triage'
@@ -8,6 +8,34 @@ import type { WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, Workspac
 import type { RuleScope, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult } from './workspace-rules'
 import type { AgentRevisionRecord, WorkerReviewRecord, WorkerReviewSummary } from './team-evolution'
 import type { InnerCouncilRecord } from './inner-council'
+import type {
+  FamilyNoteAddInput,
+  FamilyNoteDeleteInput,
+  FamilyNoteMutationResult,
+  FamilyNotesListResult,
+  FamilyNotesSnapshot,
+  FamilyNoteToggleLockInput,
+  FamilyNoteUpdateInput
+} from './family'
+export type {
+  FamilyMeetingLike,
+  FamilyNote,
+  FamilyNoteActor,
+  FamilyNoteAddInput,
+  FamilyNoteAuthorType,
+  FamilyNoteDeleteInput,
+  FamilyNoteMutationErrorCode,
+  FamilyNoteMutationResult,
+  FamilyNoteRunnerPort,
+  FamilyNotesListResult,
+  FamilyNotesSnapshot,
+  FamilyNoteToggleLockInput,
+  FamilyNoteUpdateInput,
+  FamilyTaskLike,
+  RelayConclusion,
+  RelayConclusionInput,
+  RelayConclusionStatus
+} from './family'
 export type { MeetingCreateInput } from './meeting'
 export type {
   EffectiveWorkspaceRule,
@@ -204,6 +232,8 @@ export interface IssueForkInput {
   startNow?: boolean
   pinSource?: boolean
   pinNote?: string
+  /** 是否把原家族的临时备注快照拷贝到 Fork 出的新 Issue 家族（默认 false） */
+  copyFamilyNotes?: boolean
 }
 
 export interface IssueForkResult {
@@ -305,6 +335,36 @@ export interface IpcResult {
   ok: boolean
   error?: string
   warning?: string
+}
+
+export interface PendingFollowUpAddInput {
+  content: string
+  relay?: boolean
+}
+
+export interface PendingFollowUpAddResult extends IpcResult {
+  item?: PendingFollowUp
+  /** true = 已加入待发送队列（任务运行/排队中，或处于暂停态待手动触发） */
+  queued?: boolean
+  /** true = 提交瞬间任务已可续聊，已直接发起追问而无需排队 */
+  dispatched?: boolean
+}
+
+export interface SendFollowUpNowInput {
+  /** 直接从输入框立即发送时的正文（与 itemId 二选一） */
+  content?: string
+  /** 从待发送队列挑选指定条目立即发送（与 content 二选一） */
+  itemId?: string
+  relay?: boolean
+  thinking?: ThinkingLevel
+  thinkingSource?: ThinkingSource
+  thinkingReason?: string
+  skipTriage?: boolean
+}
+
+export interface SendFollowUpNowResult extends IpcResult {
+  /** true = 触发前先安全中断了运行中的当前回合；false = 任务当时已结束，直接续聊 */
+  interrupted?: boolean
 }
 
 /** 单文件未提交 diff 的失败原因码（`tasks:fileDiff`）。 */
@@ -464,7 +524,17 @@ export interface AgentDeckApi {
     /** 取消任务；reason 契约：undefined = 系统取消不打标，string（含空串）= 用户主动打断
      *  ——回执文案（「用户打断：<原因>」/「用户打断（未填写原因）」）落任务时间线与 error 字段，随委派报告回灌领队 */
     cancel: (id: string, reason?: string) => Promise<IpcResult>
+    /** 处于后台任务等待态时，跳过等待（并尝试清理残留后台任务），按已有回复正常完成本回合。热更兼容旧 preload 设为可选。 */
+    completeBackgroundWait?: (id: string) => Promise<IpcResult>
     followUp: (id: string, content: string, opts?: { relay?: boolean; collectFinal?: boolean; wait?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean }) => Promise<IpcResult>
+    /** 将追问加入待发送队列（执行/排队中自动排队；恰已完成时直接发起追问）。可选字段兼容旧 preload。 */
+    enqueueFollowUp?: (id: string, input: PendingFollowUpAddInput) => Promise<PendingFollowUpAddResult>
+    /** 修改待发送队列中指定条目的正文。可选字段兼容旧 preload。 */
+    updatePendingFollowUp?: (id: string, itemId: string, content: string) => Promise<IpcResult>
+    /** 移除待发送队列中指定条目（不传 itemId 表示清空该任务全部待发送）。可选字段兼容旧 preload。 */
+    removePendingFollowUp?: (id: string, itemId?: string) => Promise<IpcResult>
+    /** 立即发送追问：任务执行中先安全中断当前回合（保留会话上下文）再立即续聊；支持正文直发或指定待发送条目。 */
+    sendFollowUpNow?: (id: string, input: SendFollowUpNowInput) => Promise<SendFollowUpNowResult>
     delete: (id: string) => Promise<IpcResult>
     retry: (id: string) => Promise<IpcResult>
     move: (id: string, status: Task['status']) => Promise<IpcResult>
@@ -731,6 +801,15 @@ export interface AgentDeckApi {
     applyAll: () => Promise<IpcResult>
     rollback: (channel: UpdateChannel) => Promise<IpcResult>  // 指针回退上一保留版本
     onState: (cb: (snapshot: UpdateStateSnapshot) => void) => () => void
+  }
+  familyNotes: {
+    list: (familyId: string) => Promise<FamilyNotesListResult>
+    add: (input: FamilyNoteAddInput) => Promise<FamilyNoteMutationResult>
+    update: (input: FamilyNoteUpdateInput) => Promise<FamilyNoteMutationResult>
+    delete: (input: FamilyNoteDeleteInput) => Promise<FamilyNoteMutationResult>
+    toggleLock: (input: FamilyNoteToggleLockInput) => Promise<FamilyNoteMutationResult>
+    onUpdated: (cb: (snapshot: FamilyNotesSnapshot) => void) => () => void
+    onDeleted: (cb: (familyId: string) => void) => () => void
   }
 }
 

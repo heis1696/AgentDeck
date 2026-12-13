@@ -19,6 +19,7 @@ import {
   RotateCcw,
   SplitSquareHorizontal,
   Square,
+  StickyNote,
   Target,
   Trash2,
   Users,
@@ -30,9 +31,11 @@ import type { Goal, Task } from '../../../shared/types'
 import type { AgentInfo } from '../../../shared/contracts'
 import type { Meeting } from '../../../shared/meeting'
 import type { InnerCouncilRecord } from '../../../shared/inner-council'
+import type { FamilyNote } from '../../../shared/family'
+import { RELAY_CHECK_REMAINING_PROMPT, buildTaskLookup, collectFamilyTaskIds, resolveFamilyId } from '../../../shared/family'
 import { currentGitChanges, currentGitSnapshot } from '../../../shared/git-snapshot'
 import type { SkillMeta } from '../../../shared/skills'
-import { bridge, fmtTime, fmtTokens } from '../api'
+import { bridge, familyNotesList, fmtTime, fmtTokens, onFamilyNotesDeleted, onFamilyNotesUpdated } from '../api'
 import { isParkedQueued, PARKED_QUEUED_LABEL, TASK_STATUS_LABELS } from '../labels'
 import { taskService } from '../task-service'
 import { ElapsedTime } from '../ui/ElapsedTime'
@@ -50,12 +53,14 @@ import { GoalCreateDialog } from './goal/GoalCreateDialog'
 import { MeetingDetail } from './meeting/MeetingDetail'
 import { MeetingPanel } from './meeting/MeetingPanel'
 import { ActionMenu, type ActionMenuItem } from './task/ActionMenu'
+import { BackgroundWaitBanner } from './task/BackgroundWaitBanner'
 import { CouncilPane } from './task/CouncilPane'
 import { GoalStage } from './task/GoalStage'
 import { InterruptDialog } from './task/InterruptDialog'
 import { MissionTree } from './task/MissionTree'
 import { PermissionPrompt } from './task/PermissionPrompt'
 import { UserQuestionCard } from './task/UserQuestionCard'
+import { RelayConclusionBanner } from './task/RelayConclusionBanner'
 import { RightDrawer, type DrawerTab } from './task/RightDrawer'
 import { TaskComposer } from './task/TaskComposer'
 import { FOLLOW_EPSILON, TurnTimeline } from './task/TurnTimeline'
@@ -95,11 +100,13 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const [skills, setSkills] = useState<SkillMeta[]>([])
 
   const [narrowTreeCollapsed, setNarrowTreeCollapsed] = useState(false)
+  const [lineageOpenSeq, setLineageOpenSeq] = useState(0)
   const [drawerTab, setDrawerTab] = useState<DrawerTab | null>(null)
   const [propsFocus, setPropsFocus] = useState<'meta' | 'activity' | 'result'>('meta')
   const [drawerFocusSeq, setDrawerFocusSeq] = useState(0)
   const filesTriggerRef = useRef<HTMLButtonElement>(null)
   const splitTriggerRef = useRef<HTMLButtonElement>(null)
+  const notesTriggerRef = useRef<HTMLButtonElement>(null)
   const propsTriggerRef = useRef<HTMLButtonElement>(null)
   const lastDrawerTriggerRef = useRef<HTMLElement | null>(null)
   const [viewportWidth, setViewportWidth] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : 1280))
@@ -139,28 +146,11 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     return () => window.removeEventListener('resize', onResize)
   }, [])
 
-  // 家族任务 id 列表（用于同步深层嵌套脑内会议）
-  const familyIds = useMemo(() => {
-    const byParent = new Map<string, Task[]>()
-    for (const item of tasks) {
-      if (!item.parentTaskId) continue
-      const list = byParent.get(item.parentTaskId) ?? []
-      list.push(item)
-      byParent.set(item.parentTaskId, list)
-    }
-    const ids = new Set<string>([rootId])
-    const queue = [rootId]
-    while (queue.length) {
-      const current = queue.shift()!
-      for (const child of byParent.get(current) ?? []) {
-        if (!ids.has(child.id)) {
-          ids.add(child.id)
-          queue.push(child.id)
-        }
-      }
-    }
-    return [...ids]
-  }, [rootId, tasks])
+  // 统一家族身份（familyId）：接力/转接/多层委派/脑内会议同源（src/shared/family.ts）；
+  // 家族任务 id 列表用于同步深层嵌套脑内会议——collectFamilyTaskIds 覆盖跨接力链节点，
+  // 比旧手写 parentTaskId BFS 多覆盖接力前棒上的深层节点。
+  const familyId = useMemo(() => resolveFamilyId(rootTask, buildTaskLookup(tasks)), [rootTask, tasks])
+  const familyIds = useMemo(() => collectFamilyTaskIds(rootTask, tasks), [rootTask, tasks])
   const familyKey = familyIds.join(',')
 
   useEffect(() => {
@@ -201,6 +191,47 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
       offDelete()
     }
   }, [familyKey, rootId])
+
+  // 家族临时备注（family-notes:*）：familyId 变化拉全量 + 实时订阅增量/删除广播；
+  // 快照自带 familyId，仅命中当前家族才落位，跨家族广播不串台。
+  const [familyNotes, setFamilyNotes] = useState<FamilyNote[]>([])
+  const [familyNotesLoading, setFamilyNotesLoading] = useState(false)
+  const notesSeqRef = useRef(0)
+  useEffect(() => {
+    let alive = true
+    const seq = ++notesSeqRef.current
+    setFamilyNotesLoading(true)
+    void familyNotesList(familyId).then((res) => {
+      if (!alive || seq !== notesSeqRef.current) return
+      setFamilyNotes(res.notes ?? [])
+      setFamilyNotesLoading(false)
+    }).catch(() => {
+      if (!alive || seq !== notesSeqRef.current) return
+      setFamilyNotes([])
+      setFamilyNotesLoading(false)
+    })
+    const offUpdated = onFamilyNotesUpdated((snapshot) => {
+      if (!alive || snapshot.familyId !== familyId) return
+      setFamilyNotes(snapshot.notes ?? [])
+      setFamilyNotesLoading(false)
+    })
+    const offDeleted = onFamilyNotesDeleted((deletedFamilyId) => {
+      if (!alive || deletedFamilyId !== familyId) return
+      setFamilyNotes([])
+    })
+    return () => {
+      alive = false
+      offUpdated()
+      offDeleted()
+    }
+  }, [familyId])
+
+  const refreshFamilyNotes = useCallback(async () => {
+    const seq = ++notesSeqRef.current
+    const res = await familyNotesList(familyId).catch(() => null)
+    if (!res || seq !== notesSeqRef.current) return
+    setFamilyNotes(res.notes ?? [])
+  }, [familyId])
 
   useEffect(() => {
     let alive = true
@@ -304,6 +335,15 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     return rootTask
   }, [focusedNode?.taskId, rootTask, tasks])
 
+  // 接力链定位：activeRelayIndex = 当前根任务在链中的棒次；顶栏胶囊仅多棒时显示，
+  // 链尾收官横幅仅「最后一棒 + 根任务已完结」时显示（未申报收官也以兜底态呈现）。
+  const activeRelayIndex = useMemo(() => relays.findIndex((entry) => entry.task.id === rootId), [relays, rootId])
+  const relayStage = Math.max(activeRelayIndex + 1, 1)
+  const isLastRelay = relays.length > 0 && activeRelayIndex === relays.length - 1
+  const relayConclusion = rootTask.relayConclusion
+  const showRelayPill = relays.length > 1 && focusedNodeId === rootId
+  const showRelayEndBanner = focusedNodeId === rootId && relays.length > 1 && isLastRelay && rootTask.status === 'done'
+
   const childTasksOfFocused = useMemo(
     () => tasks.filter((t) => t.parentTaskId === focusedTask.id),
     [focusedTask.id, tasks]
@@ -341,6 +381,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     const triggerMap: Record<DrawerTab, HTMLButtonElement | null> = {
       files: filesTriggerRef.current,
       split: splitTriggerRef.current,
+      notes: notesTriggerRef.current,
       props: propsTriggerRef.current
     }
     if (triggerMap[next]) lastDrawerTriggerRef.current = triggerMap[next]
@@ -368,6 +409,16 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     ui.focusStageNode(rootId, nodeId)
     if (viewportWidth <= 700) setNarrowTreeCollapsed(true)
   }, [rootId, viewportWidth])
+
+  // 顶栏接力胶囊：收起状态下先展开左栏拓扑，并自动展开接力谱系 rail 定位各棒
+  const handleRelayPillClick = useCallback(() => {
+    if (treeCollapsed) {
+      setNarrowTreeCollapsed(false)
+      ui.setTreeOpen(rootId, true)
+    }
+    setLineageOpenSeq((seq) => seq + 1)
+    handleFocusNode(rootId)
+  }, [handleFocusNode, rootId, treeCollapsed])
 
   const handleMeetingReport = useCallback((meeting: Meeting | null) => {
     if (!meeting) {
@@ -407,12 +458,13 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     if (viewportWidth <= 960) setNarrowTreeCollapsed(true)
   }, [dockRootId, viewportWidth])
 
-  // Ctrl+1..4 快捷打开/切换右侧抽屉并将焦点移入抽屉页签（与键盘契约一致）
+  // Ctrl+1..5 快捷打开/切换右侧抽屉并将焦点移入抽屉页签（与键盘契约一致）
   useEffect(() => {
     const activateByShortcut = (next: DrawerTab, focusProps?: 'meta' | 'activity' | 'result') => {
       const triggerMap: Record<DrawerTab, HTMLButtonElement | null> = {
         files: filesTriggerRef.current,
         split: splitTriggerRef.current,
+        notes: notesTriggerRef.current,
         props: propsTriggerRef.current
       }
       if (triggerMap[next]) lastDrawerTriggerRef.current = triggerMap[next]
@@ -428,6 +480,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
       else if (event.key === '2') { event.preventDefault(); activateByShortcut('split') }
       else if (event.key === '3') { event.preventDefault(); activateByShortcut('props', 'meta') }
       else if (event.key === '4') { event.preventDefault(); activateByShortcut('props', 'result') }
+      else if (event.key === '5') { event.preventDefault(); activateByShortcut('notes') }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
@@ -533,6 +586,41 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   }, [focusedTask.id, focusedTask.status, refreshEvents, turns])
 
   const onSentFollowUp = useCallback(() => setFollowing(true), [])
+
+  // 链尾收官横幅动作：标记 Issue 完成 / 接力下一阶段 / 继续追问排障 / 核对剩余阶段并收尾
+  const [bannerBusy, setBannerBusy] = useState(false)
+  const handleMarkIssueDone = useCallback(async () => {
+    if (bannerBusy) return
+    setBannerBusy(true)
+    try {
+      const ok = await updateWorkflow('done')
+      if (ok) ui.toast.success('已标记 Issue 完成')
+      else ui.toast.error('状态未更新：流转不合法或 Issue 不存在')
+    } finally {
+      setBannerBusy(false)
+    }
+  }, [bannerBusy, updateWorkflow])
+  const handleRelayNext = useCallback(async () => {
+    const res = await taskService.followUp(rootId, '确认进入下一阶段，请按计划继续推进。', { relay: true, wait: false })
+    if (!res.ok) {
+      ui.toast.error(`接力失败：${res.error ?? '未知错误'}`)
+      return
+    }
+    onSentFollowUp()
+    refreshEvents()
+  }, [onSentFollowUp, refreshEvents, rootId])
+  const handleCheckRemaining = useCallback(async () => {
+    const res = await taskService.followUp(rootId, RELAY_CHECK_REMAINING_PROMPT, { wait: false })
+    if (!res.ok) {
+      ui.toast.error(`追问发送失败：${res.error ?? '未知错误'}`)
+      return
+    }
+    onSentFollowUp()
+    refreshEvents()
+  }, [onSentFollowUp, refreshEvents, rootId])
+  const handleFocusComposer = useCallback(() => {
+    document.querySelector<HTMLTextAreaElement>('.wb-stage .followup textarea')?.focus()
+  }, [])
   const onSelectRootTask = useCallback((id: string) => onSelect(id), [onSelect])
   const onOpenGoalCreate = useCallback(() => setGoalCreateOpen(true), [])
   const onOpenFilesDrawer = useCallback(() => openDrawer('files'), [openDrawer])
@@ -609,6 +697,21 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
       }
     } finally {
       setInterruptBusy(false)
+    }
+  }
+  // 后台任务等待：一键跳过等待并按当前回复完成（聚焦节点可以是主任务或子单，不必取消整单丢交付）
+  const [bgCompleteBusy, setBgCompleteBusy] = useState(false)
+  const handleCompleteBgWait = async () => {
+    if (bgCompleteBusy) return
+    setBgCompleteBusy(true)
+    try {
+      const res = await taskService.completeBackgroundWait(focusedTask.id)
+      if (res.ok) ui.toast.success('已跳过等待，按当前回复完成本回合')
+      else ui.toast.error(`跳过等待失败：${res.error ?? '未知错误'}`)
+    } catch (error) {
+      ui.toast.error(`跳过等待失败：${error instanceof Error ? error.message : String(error)}`)
+    } finally {
+      setBgCompleteBusy(false)
     }
   }
 
@@ -784,6 +887,8 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const showRunRail = showTaskContext && (focusedTask.status === 'running' || focusedTask.status === 'queued')
   const showErrorBanner = showTaskContext && focusedTask.status === 'failed' && Boolean(focusedTask.error)
   const showIntegrationBanner = showTaskContext && Boolean(currentIntegration?.note)
+  // 后台任务等待态（running 且仍有后台任务在等回调）：横幅常驻 + 可一键跳过
+  const bgWait = focusedTask.status === 'running' && focusedTask.backgroundWait?.tasks?.length ? focusedTask.backgroundWait : null
   const showHandoffBrief = showTaskContext && (isChildView || isMemberView || Boolean(focusedTask.handoff) || Boolean(focusedTask.transfer) || turns.length > 2)
 
   return (
@@ -795,6 +900,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
         pinnedSplitId={pinnedSplitId}
         collapsed={treeCollapsed}
         relays={relays}
+        lineageOpenSeq={lineageOpenSeq}
         forkParent={forkParent}
         forkedChildren={forkedChildren}
         goal={activeGoal}
@@ -889,6 +995,21 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
               </nav>
             )}
 
+            {showRelayPill && (
+              <button
+                type="button"
+                className={`wb-relay-pill${relayConclusion ? ` is-${relayConclusion.status.replace('_', '-')}` : ''}`}
+                onClick={handleRelayPillClick}
+                title="点击展开执行拓扑查看接力谱系"
+              >
+                <span className="wb-relay-dot" aria-hidden="true" />
+                <span>
+                  接力 {relayStage}/{relays.length}
+                  {relayConclusion?.status === 'all_done' ? ' · 全部完工' : relayConclusion?.status === 'paused' ? ' · 已暂止' : relayConclusion?.status === 'blocked' ? ' · 受阻' : ''}
+                </span>
+              </button>
+            )}
+
             {showTaskContext && (
               <span className="wb-meta-inline mono" title={`执行后端 ${focusedTask.backend}`}>
                 {focusedTask.backend}{focusedTask.thinking ? ` · 思考:${focusedTask.thinking}` : ''}
@@ -967,6 +1088,19 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
                 <Info size={13} aria-hidden="true" />
                 <span>属性</span>
               </button>
+              <button
+                ref={notesTriggerRef}
+                type="button"
+                aria-expanded={drawerTab === 'notes'}
+                aria-controls={drawerTab === 'notes' ? 'wb-right-drawer' : undefined}
+                className={`btn mini wb-drawer-pill${drawerTab === 'notes' ? ' is-active' : ''}`}
+                onClick={() => openDrawer('notes')}
+                title="家族临时备注 (Ctrl+5)"
+              >
+                <StickyNote size={13} aria-hidden="true" />
+                <span>备注</span>
+                {familyNotes.length > 0 && <span className="wb-pill-badge">{familyNotes.length}</span>}
+              </button>
             </div>
 
             <ActionMenu items={moreActions} />
@@ -1026,8 +1160,12 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
           </div>
         )}
 
-        {(permission || showErrorBanner || showIntegrationBanner) && (
+        {(bgWait || permission || showErrorBanner || showIntegrationBanner) && (
           <div className="wb-stage-banners">
+            {bgWait && (
+              <BackgroundWaitBanner wait={bgWait} busy={bgCompleteBusy} onCompleteNow={() => void handleCompleteBgWait()} />
+            )}
+
             {permission && (
               <div className="wb-approval-strip">
                 <PermissionPrompt permission={permission} onAnswer={answerPermission} busy={permissionBusy} />
@@ -1140,6 +1278,23 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
           )}
         </div>
 
+        {showRelayEndBanner && (
+          <div className="relay-end-banner-host">
+            <RelayConclusionBanner
+              state={relayConclusion?.status ?? 'undeclared'}
+              stage={relayStage}
+              totalStages={relays.length}
+              conclusion={relayConclusion}
+              issueStatus={issue?.status}
+              busy={bannerBusy}
+              onMarkIssueDone={() => { void handleMarkIssueDone() }}
+              onRelayNext={() => { void handleRelayNext() }}
+              onFocusComposer={handleFocusComposer}
+              onCheckRemaining={() => { void handleCheckRemaining() }}
+            />
+          </div>
+        )}
+
         {(isChildView || isMemberView) && (
           <footer className="wb-worker-monitor">
             <div className="wb-worker-monitor-info">
@@ -1211,6 +1366,10 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
           comments={comments}
           issueLoading={issueLoading}
           issueError={issueError}
+          familyId={familyId}
+          familyNotes={familyNotes}
+          familyNotesLoading={familyNotesLoading}
+          onRefreshFamilyNotes={() => { void refreshFamilyNotes() }}
           initialPropsFocus={propsFocus}
           restoreFocusRef={lastDrawerTriggerRef}
           focusTabSeq={drawerFocusSeq}

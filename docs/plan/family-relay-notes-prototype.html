@@ -1,0 +1,1030 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>AgentDeck 视觉基准原型 · 阶段接力收官 & 家族临时备注</title>
+<style>
+  /* ============================================================
+     完全对齐 AgentDeck src/renderer/src/tokens.css 令牌体系
+     实现组件时严禁硬编码以下色值，必须全部引用对应 CSS 变量！
+     ============================================================ */
+  :root {
+    color-scheme: dark;
+    --bg: #0b0b0e;
+    --bg-raised: #111115;
+    --bg-hover: #1b1b22;
+    --bg-inset: #09090c;
+    --bg-overlay: #16161b;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.155);
+    --border-subtle: rgba(255, 255, 255, 0.048);
+    --text: #f3f4f7;
+    --text-dim: #9ca3b3;
+    --text-faint: #6b7282;
+    --accent: #748ffc;
+    --accent-soft: rgba(116, 143, 252, 0.15);
+    --cta-bg: linear-gradient(180deg, #5c72f5 0%, #4a5ee6 100%);
+    --cta-ink: #ffffff;
+    --status-running: #2dd4bf;
+    --status-running-bg: rgba(45, 212, 191, 0.14);
+    --status-running-fg: #5eead4;
+    --status-queued: #f59e0b;
+    --status-queued-bg: rgba(245, 158, 11, 0.14);
+    --status-queued-fg: #fcd34d;
+    --status-done: #34d399;
+    --status-done-bg: rgba(52, 211, 153, 0.13);
+    --status-done-fg: #6ee7b7;
+    --status-failed: #f87171;
+    --status-failed-bg: rgba(248, 113, 113, 0.15);
+    --status-failed-fg: #fca5a5;
+    --violet: #a78bfa;
+    --violet-soft: rgba(167, 139, 250, 0.15);
+    --violet-line: rgba(167, 139, 250, 0.36);
+    --tint-indigo-bg: rgba(128, 152, 255, 0.18);
+    --tint-indigo-fg: #9bb0ff;
+    --tint-teal-bg: rgba(45, 212, 191, 0.18);
+    --tint-teal-fg: #5eead4;
+    --tint-violet-bg: rgba(167, 139, 250, 0.18);
+    --tint-violet-fg: #c4b5fd;
+    --tint-amber-bg: rgba(245, 158, 11, 0.18);
+    --tint-amber-fg: #fcd34d;
+    --chat-card-bg: rgba(22, 22, 27, 0.88);
+    --radius-xs: 4px;
+    --radius-sm: 6px;
+    --radius-md: 10px;
+    --radius-lg: 12px;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+
+  [data-theme="light"] {
+    color-scheme: light;
+    --bg: #f6f7f9;
+    --bg-raised: #ffffff;
+    --bg-hover: #eef0f4;
+    --bg-inset: #f0f2f6;
+    --bg-overlay: #ffffff;
+    --border: rgba(15, 23, 42, 0.09);
+    --border-strong: rgba(15, 23, 42, 0.18);
+    --border-subtle: rgba(15, 23, 42, 0.05);
+    --text: #111827;
+    --text-dim: #4b5563;
+    --text-faint: #6b7280;
+    --accent: #4f64e8;
+    --accent-soft: rgba(79, 100, 232, 0.12);
+    --status-done: #10b981;
+    --status-done-bg: rgba(16, 185, 129, 0.12);
+    --status-done-fg: #047857;
+    --status-queued: #d97706;
+    --status-queued-bg: rgba(217, 119, 6, 0.12);
+    --status-queued-fg: #b45309;
+    --status-failed: #dc2626;
+    --status-failed-bg: rgba(220, 38, 38, 0.11);
+    --status-failed-fg: #b91c1c;
+    --violet: #7c3aed;
+    --violet-soft: rgba(124, 58, 237, 0.11);
+    --violet-line: rgba(124, 58, 237, 0.30);
+    --tint-indigo-bg: rgba(79, 100, 232, 0.12);
+    --tint-indigo-fg: #3b4fd4;
+    --tint-teal-bg: rgba(13, 148, 136, 0.12);
+    --tint-teal-fg: #0f766e;
+    --tint-violet-bg: rgba(124, 58, 237, 0.12);
+    --tint-violet-fg: #6d28d9;
+    --tint-amber-bg: rgba(217, 119, 6, 0.12);
+    --tint-amber-fg: #b45309;
+    --chat-card-bg: #ffffff;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 13px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  .mono { font-family: var(--font-mono); }
+
+  /* 顶部原型工具条（仅原型预览用） */
+  .proto-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 18px;
+    background: var(--bg-inset);
+    border-bottom: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--text-dim);
+  }
+  .proto-bar strong { color: var(--text); font-weight: 600; }
+  .proto-controls { display: flex; gap: 8px; align-items: center; }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 26px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-raised);
+    color: var(--text-dim);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+  .btn:hover { background: var(--bg-hover); color: var(--text); border-color: var(--border-strong); }
+  .btn.primary { background: var(--cta-bg); color: var(--cta-ink); border-color: transparent; }
+  .btn.done-cta {
+    background: var(--status-done-bg);
+    color: var(--status-done-fg);
+    border-color: color-mix(in srgb, var(--status-done) 38%, transparent);
+  }
+  .btn.done-cta:hover { background: color-mix(in srgb, var(--status-done) 22%, transparent); }
+  .btn.warn-cta {
+    background: var(--status-queued-bg);
+    color: var(--status-queued-fg);
+    border-color: color-mix(in srgb, var(--status-queued) 38%, transparent);
+  }
+  .btn.violet-cta {
+    background: var(--violet-soft);
+    color: var(--violet);
+    border-color: var(--violet-line);
+  }
+
+  /* ============================================================
+     1. 主工作台壳：左主舞台 + 右 400px 家族备注抽屉
+     ============================================================ */
+  .wb-shell {
+    display: grid;
+    grid-template-columns: 1fr 400px;
+    min-height: calc(100vh - 43px);
+  }
+
+  .wb-stage {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    border-right: 1px solid var(--border);
+  }
+
+  /* 1.1 顶栏：标题 + 接力进度胶囊 + 抽屉触发器（新增「备注」） */
+  .wb-stage-head {
+    flex: 0 0 48px;
+    padding: 6px 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg);
+  }
+  .wb-stage-crumb-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .wb-stage-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 340px;
+  }
+
+  /* 新增：顶栏接力进度胶囊（仅 relays.length > 1 时显示） */
+  .wb-relay-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 999px;
+    border: 1px solid var(--violet-line);
+    background: var(--violet-soft);
+    color: var(--tint-violet-fg);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    flex: 0 0 auto;
+    transition: background 140ms ease;
+  }
+  .wb-relay-pill:hover { background: color-mix(in srgb, var(--violet) 22%, transparent); }
+  .wb-relay-pill.is-all-done {
+    border-color: color-mix(in srgb, var(--status-done) 36%, transparent);
+    background: var(--status-done-bg);
+    color: var(--status-done-fg);
+  }
+  .wb-relay-pill.is-paused {
+    border-color: color-mix(in srgb, var(--status-queued) 38%, transparent);
+    background: var(--status-queued-bg);
+    color: var(--status-queued-fg);
+  }
+  .wb-relay-pill.is-blocked {
+    border-color: color-mix(in srgb, var(--status-failed) 38%, transparent);
+    background: var(--status-failed-bg);
+    color: var(--status-failed-fg);
+  }
+  .wb-relay-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+
+  .wb-status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 22px;
+    padding: 0 8px;
+    border-radius: 999px;
+    background: var(--status-done-bg);
+    color: var(--status-done-fg);
+    font-size: 11px;
+    font-weight: 500;
+  }
+  .wb-drawer-triggers {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-inset);
+    border: 1px solid var(--border-subtle);
+  }
+  .wb-drawer-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 9px;
+    border-radius: var(--radius-xs);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-dim);
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .wb-drawer-pill.is-active {
+    border-color: var(--border);
+    background: var(--bg-raised);
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .wb-pill-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 16px;
+    height: 15px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 10px;
+    font-weight: 600;
+    font-family: var(--font-mono);
+  }
+
+  /* 主舞台居中 880px 阅读画布 */
+  .wb-canvas {
+    flex: 1;
+    padding: 20px 24px 28px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+  .reading-col {
+    width: 100%;
+    max-width: 880px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .section-label {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--text-faint);
+    margin-top: 4px;
+  }
+
+  /* 1.2 对话内协议卡片：家族备注芯片 + 对称收官协议卡 */
+  .family-note-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--chat-card-bg);
+    font-size: 12px;
+    color: var(--text-dim);
+    max-width: 100%;
+  }
+  .family-note-chip-tag {
+    padding: 1px 6px;
+    border-radius: var(--radius-xs);
+    background: var(--tint-indigo-bg);
+    color: var(--tint-indigo-fg);
+    font-size: 11px;
+    font-weight: 600;
+    flex: 0 0 auto;
+  }
+  .family-note-chip-text {
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .relay-conclusion-card {
+    border: 1px solid var(--border);
+    border-left: 2px solid var(--status-done);
+    border-radius: var(--radius-md);
+    background: var(--chat-card-bg);
+    overflow: hidden;
+  }
+  .relay-conclusion-card-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    font-size: 12px;
+  }
+  .relay-conclusion-card-tag {
+    padding: 1px 6px;
+    border-radius: var(--radius-xs);
+    background: var(--status-done-bg);
+    color: var(--status-done-fg);
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .relay-conclusion-card-body {
+    padding: 8px 12px 10px;
+    border-top: 1px solid var(--border-subtle);
+    color: var(--text-dim);
+    font-size: 12.5px;
+  }
+
+  /* 1.3 链尾对称收官卡（四态标准） */
+  .relay-end-banner {
+    border: 1px solid var(--border);
+    border-left-width: 3px;
+    border-radius: var(--radius-md);
+    background: var(--bg-raised);
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .relay-end-banner.is-all-done {
+    border-left-color: var(--status-done);
+    background: linear-gradient(90deg, color-mix(in srgb, var(--status-done) 7%, var(--bg-raised)) 0%, var(--bg-raised) 48%);
+  }
+  .relay-end-banner.is-paused {
+    border-left-color: var(--status-queued);
+    background: linear-gradient(90deg, color-mix(in srgb, var(--status-queued) 8%, var(--bg-raised)) 0%, var(--bg-raised) 48%);
+  }
+  .relay-end-banner.is-blocked {
+    border-left-color: var(--status-failed);
+    background: linear-gradient(90deg, color-mix(in srgb, var(--status-failed) 8%, var(--bg-raised)) 0%, var(--bg-raised) 48%);
+  }
+  .relay-end-banner.is-undeclared {
+    border-left-color: var(--violet);
+    background: linear-gradient(90deg, color-mix(in srgb, var(--violet) 7%, var(--bg-raised)) 0%, var(--bg-raised) 48%);
+  }
+  .relay-end-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .relay-end-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .relay-end-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .is-all-done .relay-end-badge { background: var(--status-done-bg); color: var(--status-done-fg); }
+  .is-paused .relay-end-badge { background: var(--status-queued-bg); color: var(--status-queued-fg); }
+  .is-blocked .relay-end-badge { background: var(--status-failed-bg); color: var(--status-failed-fg); }
+  .is-undeclared .relay-end-badge { background: var(--violet-soft); color: var(--tint-violet-fg); }
+
+  .relay-end-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .relay-end-meta {
+    font-size: 11px;
+    color: var(--text-faint);
+    font-family: var(--font-mono);
+  }
+  .relay-end-summary {
+    font-size: 12.5px;
+    color: var(--text-dim);
+    line-height: 1.55;
+  }
+  .relay-end-phases {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
+  .relay-phase-label {
+    font-size: 11px;
+    color: var(--text-faint);
+    margin-right: 2px;
+  }
+  .relay-phase-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: var(--radius-xs);
+    font-size: 11px;
+    border: 1px solid var(--border);
+    background: var(--bg-inset);
+    color: var(--text-dim);
+  }
+  .relay-phase-chip.is-done {
+    border-color: color-mix(in srgb, var(--status-done) 30%, transparent);
+    color: var(--status-done-fg);
+  }
+  .relay-phase-chip.is-rem {
+    border-color: color-mix(in srgb, var(--status-queued) 32%, transparent);
+    color: var(--status-queued-fg);
+  }
+  .relay-end-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 0 0 auto;
+  }
+
+  /* 1.4 Fork 弹窗复选框视觉基准 */
+  .fork-preview-card {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--bg-overlay);
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .fork-opt-box {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-inset);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .fork-opt-toggle {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+    color: var(--text);
+    cursor: pointer;
+  }
+  .fork-opt-sub {
+    padding-left: 22px;
+    font-size: 11.5px;
+    color: var(--text-faint);
+  }
+
+  /* ============================================================
+     2. 右侧 400px 抽屉：家族临时备注面板（FamilyNotesPane）
+     ============================================================ */
+  .wb-drawer {
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-raised);
+    min-width: 0;
+  }
+  .wb-drawer-head {
+    flex: 0 0 48px;
+    padding: 0 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid var(--border);
+  }
+  .wb-drawer-tabs { display: flex; gap: 4px; }
+  .wb-drawer-tab {
+    height: 28px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-dim);
+    font-size: 12px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .wb-drawer-tab.is-active {
+    background: var(--bg-hover);
+    border-color: var(--border);
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  .fn-pane {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .fn-header {
+    padding: 12px 14px 10px;
+    border-bottom: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .fn-header-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .fn-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .fn-family-chip {
+    padding: 1px 6px;
+    border-radius: var(--radius-xs);
+    background: var(--bg-inset);
+    border: 1px solid var(--border);
+    color: var(--text-dim);
+    font-size: 10.5px;
+    font-family: var(--font-mono);
+  }
+  .fn-count {
+    font-size: 11px;
+    color: var(--text-faint);
+    font-family: var(--font-mono);
+  }
+  .fn-desc {
+    font-size: 11.5px;
+    color: var(--text-faint);
+    line-height: 1.45;
+  }
+
+  /* 快速新增区 */
+  .fn-composer {
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-inset);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .fn-textarea {
+    width: 100%;
+    min-height: 62px;
+    resize: vertical;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-raised);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+    line-height: 1.5;
+    outline: none;
+  }
+  .fn-textarea:focus {
+    border-color: var(--accent);
+  }
+  .fn-composer-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .fn-lock-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    color: var(--text-dim);
+    cursor: pointer;
+  }
+  .fn-composer-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .fn-char-count {
+    font-size: 11px;
+    color: var(--text-faint);
+    font-family: var(--font-mono);
+  }
+
+  /* 备注卡片列表 */
+  .fn-list {
+    flex: 1;
+    overflow-y: auto;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .fn-card {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--bg);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    transition: border-color 140ms ease;
+  }
+  .fn-card:hover { border-color: var(--border-strong); }
+  .fn-card.is-locked {
+    border-color: color-mix(in srgb, var(--accent) 28%, var(--border));
+  }
+  .fn-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .fn-meta {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .fn-role-badge {
+    padding: 1px 6px;
+    border-radius: var(--radius-xs);
+    font-size: 10.5px;
+    font-weight: 600;
+  }
+  .fn-role-badge.is-user { background: var(--tint-indigo-bg); color: var(--tint-indigo-fg); }
+  .fn-role-badge.is-leader { background: var(--tint-violet-bg); color: var(--tint-violet-fg); }
+  .fn-role-badge.is-worker { background: var(--tint-teal-bg); color: var(--tint-teal-fg); }
+
+  .fn-author { font-size: 11.5px; font-weight: 500; color: var(--text); }
+  .fn-tag {
+    font-size: 10.5px;
+    color: var(--text-faint);
+    font-family: var(--font-mono);
+  }
+  .fn-lock-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 5px;
+    border-radius: var(--radius-xs);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 10px;
+    font-weight: 500;
+  }
+  .fn-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    opacity: 0.72;
+  }
+  .fn-card:hover .fn-actions { opacity: 1; }
+  .fn-icon-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: var(--radius-xs);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-dim);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+  }
+  .fn-icon-btn:hover { background: var(--bg-hover); color: var(--text); }
+  .fn-icon-btn.is-danger:hover { background: var(--status-failed-bg); color: var(--status-failed-fg); }
+  .fn-body {
+    font-size: 12.5px;
+    color: var(--text);
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .fn-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10.5px;
+    color: var(--text-faint);
+    font-family: var(--font-mono);
+  }
+
+  .fn-empty {
+    margin: 18px 0;
+    padding: 18px 14px;
+    border: 1px dashed var(--border);
+    border-radius: var(--radius-md);
+    text-align: center;
+    color: var(--text-faint);
+    font-size: 12px;
+    line-height: 1.6;
+  }
+</style>
+</head>
+<body>
+  <div class="proto-bar">
+    <div><strong>AgentDeck 视觉基准原型</strong> · 阶段接力显式收官（四态）+ 家族临时备注面板 + Fork 选项</div>
+    <div class="proto-controls">
+      <button class="btn" onclick="toggleTheme()">切换 暗色 / 浅色 主题</button>
+    </div>
+  </div>
+
+  <div class="wb-shell">
+    <!-- 左：主舞台 -->
+    <main class="wb-stage">
+      <header class="wb-stage-head">
+        <div class="wb-stage-crumb-bar">
+          <span class="wb-stage-title">▶ 阶段 3/3：补齐前端收官卡与家族备注抽屉</span>
+          <button class="wb-relay-pill is-all-done" title="点击展开接力谱系">
+            <span class="wb-relay-dot"></span>
+            <span>接力 3/3 · 全部完工</span>
+          </button>
+          <span class="wb-status-pill">已完成</span>
+        </div>
+        <div class="wb-drawer-triggers">
+          <button class="wb-drawer-pill">文件 <span class="wb-pill-badge">6</span></button>
+          <button class="wb-drawer-pill">分屏</button>
+          <button class="wb-drawer-pill is-active">备注 <span class="wb-pill-badge">3</span></button>
+          <button class="wb-drawer-pill">属性</button>
+        </div>
+      </header>
+
+      <div class="wb-canvas">
+        <div class="reading-col">
+          <div class="section-label">1. 对话流内协议动作（与 ContinueCard 对称）</div>
+
+          <div class="family-note-chip">
+            <span class="family-note-chip-tag">家族备注 · 追加</span>
+            <span class="fn-author">ZCode-flash编程</span>
+            <span class="family-note-chip-text">后端 family-notes 存储路径已锁定 userData/family-notes/*.json，禁止放工作区目录</span>
+          </div>
+
+          <div class="relay-conclusion-card">
+            <div class="relay-conclusion-card-head">
+              <span class="relay-conclusion-card-tag">收官申报 · 全部完工</span>
+              <strong style="font-size:12.5px">阶段 1～3 全部施工完成</strong>
+              <span class="mono" style="margin-left:auto;font-size:11px;color:var(--text-faint)">MCP 结构化声明</span>
+            </div>
+            <div class="relay-conclusion-card-body">
+              已完成 familyId 全链路继承、接力显式收官协议（MCP + Prompt）、家族临时备注库与前端工作台 UI，所有验证门全部通过。
+            </div>
+          </div>
+
+          <div class="section-label">2. 链尾三态 + 兜底态收官横幅（固定在最后一棒对话底部、输入框上方）</div>
+
+          <!-- 态 A: all_done -->
+          <section class="relay-end-banner is-all-done">
+            <div class="relay-end-top">
+              <div>
+                <div class="relay-end-head">
+                  <span class="relay-end-badge">✓ 全部施工完成</span>
+                  <span class="relay-end-title">接力链全部阶段已收官</span>
+                  <span class="relay-end-meta">共 3 棒 · 09:24</span>
+                </div>
+              </div>
+              <div class="relay-end-actions">
+                <button class="btn done-cta">✓ 标记 Issue 完成</button>
+              </div>
+            </div>
+            <p class="relay-end-summary">
+              阶段 1（共享契约与家族存储）、阶段 2（接力协议与 MCP 热同步）与阶段 3（前端 UI 集成与验证）已全部落地，typecheck / build / smoke 均已实跑通过。
+            </p>
+            <div class="relay-end-phases">
+              <span class="relay-phase-label">已完成阶段：</span>
+              <span class="relay-phase-chip is-done">✓ 阶段 1 底座契约</span>
+              <span class="relay-phase-chip is-done">✓ 阶段 2 协议与运行时</span>
+              <span class="relay-phase-chip is-done">✓ 阶段 3 前端与验收</span>
+            </div>
+          </section>
+
+          <!-- 态 B: paused -->
+          <section class="relay-end-banner is-paused">
+            <div class="relay-end-top">
+              <div class="relay-end-head">
+                <span class="relay-end-badge">⏸ 施工暂止</span>
+                <span class="relay-end-title">暂止于第 2 棒 · 等待确认后续方案</span>
+                <span class="relay-end-meta">2 / 3 棒</span>
+              </div>
+              <div class="relay-end-actions">
+                <button class="btn warn-cta">⇥ 接力下一阶段</button>
+              </div>
+            </div>
+            <p class="relay-end-summary">
+              后端与冒烟测试已完成；阶段 3 涉及看板卡片密度调整，需先确认视觉方案后再开启最后一棒。
+            </p>
+            <div class="relay-end-phases">
+              <span class="relay-phase-label">剩余阶段：</span>
+              <span class="relay-phase-chip is-rem">○ 阶段 3 前端集成与视觉验收</span>
+            </div>
+          </section>
+
+          <!-- 态 C: blocked -->
+          <section class="relay-end-banner is-blocked">
+            <div class="relay-end-top">
+              <div class="relay-end-head">
+                <span class="relay-end-badge">! 施工受阻</span>
+                <span class="relay-end-title">受阻于第 2 棒 · 仍有未完成阶段</span>
+              </div>
+              <div class="relay-end-actions">
+                <button class="btn">继续追问排障</button>
+              </div>
+            </div>
+            <p class="relay-end-summary">
+              外部 API 凭据缺失导致联调阶段阻塞，已保留现场改动，补齐凭据后可继续推进。
+            </p>
+          </section>
+
+          <!-- 态 D: undeclared 兜底态 -->
+          <section class="relay-end-banner is-undeclared">
+            <div class="relay-end-top">
+              <div class="relay-end-head">
+                <span class="relay-end-badge">? 未声明是否完工</span>
+                <span class="relay-end-title">第 3 棒已结束，但未收到整单收官结论</span>
+              </div>
+              <div class="relay-end-actions">
+                <button class="btn violet-cta">核对剩余阶段并收尾</button>
+              </div>
+            </div>
+            <p class="relay-end-summary">
+              本棒既未发起下一阶段接力，也未提交显式收官声明——可能已全部完工，也可能遗漏了计划中的后续阶段。点击右侧按钮可一键核验并补全跨阶段总览。
+            </p>
+          </section>
+
+          <div class="section-label">3. Fork 弹窗新增勾选项（与「同时置顶原 Issue」同风格并列）</div>
+
+          <div class="fork-preview-card">
+            <div class="fork-opt-box">
+              <label class="fork-opt-toggle">
+                <input type="checkbox" />
+                <span>同时置顶 / 挂起原 Issue（ISS-42 · 跨日期常驻看板顶部）</span>
+              </label>
+            </div>
+            <div class="fork-opt-box">
+              <label class="fork-opt-toggle">
+                <input type="checkbox" checked />
+                <span>附带原家族的 <strong>3 条临时备注</strong>（按快照拷贝到新 Issue）</span>
+              </label>
+              <div class="fork-opt-sub">拷贝后归属新 Issue 家族独立维护，与原家族互不干扰；默认不勾选。</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- 右：400px 家族备注抽屉 -->
+    <aside class="wb-drawer">
+      <div class="wb-drawer-head">
+        <div class="wb-drawer-tabs">
+          <button class="wb-drawer-tab">文件</button>
+          <button class="wb-drawer-tab">分屏</button>
+          <button class="wb-drawer-tab is-active">备注 <span class="wb-pill-badge">3</span></button>
+          <button class="wb-drawer-tab">属性</button>
+        </div>
+        <button class="fn-icon-btn" title="关闭抽屉">✕</button>
+      </div>
+
+      <div class="fn-pane">
+        <div class="fn-header">
+          <div class="fn-header-row">
+            <span class="fn-title">家族临时备注 <span class="fn-family-chip">iss_t_mxl39unw</span></span>
+            <span class="fn-count">3 / 30</span>
+          </div>
+          <p class="fn-desc">
+            同家族全部接力棒、派单子任务与脑内会议实时共享，随本家族物理回收自动销毁。队长可整理非锁定条目，队员仅可追加。
+          </p>
+        </div>
+
+        <div class="fn-composer">
+          <textarea class="fn-textarea" placeholder="写一条本 Issue 家族跨阶段/跨派单必须共同遵守的临时约定（Ctrl+Enter 快速添加）…"></textarea>
+          <div class="fn-composer-bar">
+            <label class="fn-lock-check" title="开启后仅用户本人可修改或删除，队长不可擅改">
+              <input type="checkbox" checked />
+              <span>🔒 锁定保护（仅用户可改删）</span>
+            </label>
+            <div class="fn-composer-right">
+              <span class="fn-char-count">0/500</span>
+              <button class="btn primary">添加备注</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="fn-list">
+          <!-- 条目 1：用户写入（锁定） -->
+          <article class="fn-card is-locked">
+            <div class="fn-card-head">
+              <div class="fn-meta">
+                <span class="fn-role-badge is-user">用户</span>
+                <span class="fn-author">用户</span>
+                <span class="fn-lock-pill">🔒 已锁定</span>
+              </div>
+              <div class="fn-actions">
+                <button class="fn-icon-btn" title="解锁（允许队长修改/删除）">🔓</button>
+                <button class="fn-icon-btn" title="编辑">✎</button>
+                <button class="fn-icon-btn is-danger" title="删除">🗑</button>
+              </div>
+            </div>
+            <div class="fn-body">本次改造严禁触碰 src/main/delegate.ts（混合行尾文件）；所有 UI 颜色必须严格引用 tokens.css 变量。</div>
+            <div class="fn-foot">
+              <span>fn_a1b2c3 · iss_t_mxl39unw</span>
+              <span>12-13 08:45</span>
+            </div>
+          </article>
+
+          <!-- 条目 2：队长写入 -->
+          <article class="fn-card">
+            <div class="fn-card-head">
+              <div class="fn-meta">
+                <span class="fn-role-badge is-leader">队长</span>
+                <span class="fn-author">Antigravity</span>
+                <span class="fn-tag">第 2 棒</span>
+              </div>
+              <div class="fn-actions">
+                <button class="fn-icon-btn" title="锁定保护">🔒</button>
+                <button class="fn-icon-btn" title="编辑">✎</button>
+                <button class="fn-icon-btn is-danger" title="删除">🗑</button>
+              </div>
+            </div>
+            <div class="fn-body">Prompt 模式收官标签统一用 &lt;relay-conclusion&gt;，解析器独立落盘在 src/main/relay-conclusion.ts。</div>
+            <div class="fn-foot">
+              <span>fn_d4e5f6 · iss_t_mxl39unw</span>
+              <span>12-13 09:08</span>
+            </div>
+          </article>
+
+          <!-- 条目 3：队员追加 -->
+          <article class="fn-card">
+            <div class="fn-card-head">
+              <div class="fn-meta">
+                <span class="fn-role-badge is-worker">队员</span>
+                <span class="fn-author">ZCode-flash编程</span>
+                <span class="fn-tag">子单 #1</span>
+              </div>
+              <div class="fn-actions">
+                <button class="fn-icon-btn" title="锁定保护">🔒</button>
+                <button class="fn-icon-btn" title="编辑">✎</button>
+                <button class="fn-icon-btn is-danger" title="删除">🗑</button>
+              </div>
+            </div>
+            <div class="fn-body">issues:fork 拷贝备注需在 runner.enqueue 之前执行，确保 Fork 首回合立即拿到最新家族备注。</div>
+            <div class="fn-foot">
+              <span>fn_7890ab · iss_t_mxl4lmqd</span>
+              <span>12-13 09:16</span>
+            </div>
+          </article>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <script>
+    function toggleTheme() {
+      const root = document.documentElement
+      root.dataset.theme = root.dataset.theme === 'light' ? '' : 'light'
+    }
+  </script>
+</body>
+</html>

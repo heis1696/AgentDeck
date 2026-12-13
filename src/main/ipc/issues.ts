@@ -1,5 +1,6 @@
 import { ipcMain } from 'electron'
 import { isSystemAgent } from '../../shared/triage'
+import { buildTaskLookup, resolveFamilyId } from '../../shared/family'
 import type { IssueForkResult } from '../../shared/contracts'
 import type { Task } from '../../shared/types'
 import { workspaceGitSummary } from '../git'
@@ -81,6 +82,17 @@ export function registerIssueIpc(ctx: IpcContext) {
       forkMode,
       startNow: parsed.startNow
     }, 'assignment')
+    // Fork 可选携带原家族临时备注：必须在 enqueue 之前完成拷贝，确保新任务首回合立即吃到拷贝后的家族备注；
+    // 拷贝失败不打断已落盘的 Fork 本身，只留警告痕迹
+    if (parsed.copyFamilyNotes === true && ctx.familyNoteStore) {
+      try {
+        const sourceFamilyId = resolveFamilyId(sourceTask, buildTaskLookup(ctx.store.list()))
+        const targetFamilyId = created.familyId?.trim() || created.issueId?.trim() || `iss_${created.id}`
+        ctx.familyNoteStore.copyFamily(sourceFamilyId, targetFamilyId)
+      } catch (error) {
+        console.warn('[issues:fork] 家族备注拷贝失败（非致命）', error)
+      }
+    }
     ctx.publishIssueUpdate(created)
     if (parsed.startNow !== false) ctx.runner.enqueue(created)
     return {

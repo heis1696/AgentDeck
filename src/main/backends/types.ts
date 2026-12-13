@@ -1,6 +1,6 @@
 // AgentBackend：执行后端适配器接口。
 // 新增后端（claude / codex …）时实现此接口并在 registry 注册即可。
-import type { TaskEvent, ThinkingLevel } from '../../shared/types'
+import type { TaskBackgroundWait, TaskEvent, ThinkingLevel } from '../../shared/types'
 import type { PermissionRequest } from '../../shared/contracts'
 export type { PermissionRequest } from '../../shared/contracts'
 
@@ -32,9 +32,15 @@ export interface BackendSessionEvents {
   /** 权限确认；返回所选 optionId；未提供时自动放行 */
   onPermission?: (req: PermissionRequest, turn?: BackendTurnStamp) => Promise<{ optionId?: string; decision: 'allow' | 'deny' }>
   /** 进程/会话启动即回调（一次性 CLI 在 start resolve 前就要能被取消）；属于会话，不属于某个回合 */
-  onLaunch?: (handle: { stop: () => void | Promise<unknown> }) => void
+  onLaunch?: (handle: {
+    stop: () => void | Promise<unknown>
+    /** 处于后台任务等待态时，跳过等待（并尝试清理残留后台任务）按已有回复正常完成逻辑回合 */
+    completeBackgroundWait?: () => Promise<{ ok: boolean; error?: string }>
+  }) => void
   /** Persist a provider session id as soon as it is known, including failed turns. */
   onSessionId?: (sessionId: string, turn?: BackendTurnStamp) => void
+  /** 后台任务等待态变更（非空 = 正等待 CLI 后台任务回调；null = 已退出等待态，如回调已开始或已收尾） */
+  onBackgroundWait?: (wait: TaskBackgroundWait | null, turn?: BackendTurnStamp) => void
 }
 
 /**
@@ -49,7 +55,8 @@ export function bindTurn(events: BackendSessionEvents, turn?: BackendTurnStamp):
     onTurnEnd: (r) => events.onTurnEnd(r, turn),
     onPermission: events.onPermission ? (req) => events.onPermission?.(req, turn) ?? Promise.resolve({ decision: 'deny' as const }) : undefined,
     onLaunch: events.onLaunch,
-    onSessionId: events.onSessionId ? (sessionId) => events.onSessionId?.(sessionId, turn) : undefined
+    onSessionId: events.onSessionId ? (sessionId) => events.onSessionId?.(sessionId, turn) : undefined,
+    onBackgroundWait: events.onBackgroundWait ? (wait) => events.onBackgroundWait?.(wait, turn) : undefined
   }
 }
 
@@ -108,6 +115,12 @@ export interface AgentBackend {
    * opencode-server=会话 id 复用；dsh=false（ACP 固定 session/new，headless 无续聊）。
    */
   supportsResume: boolean
+  /**
+   * 声明 `resumeSessionId` 强绑定原工作目录（如 Claude Code 按编码后的 cwd 定位会话目录）。
+   * 为 true 时，领队追问既有隔离 worktree 子单必须复用原目录路径；若原目录已被同轮他单占用，
+   * 必须诚实拒单而非切换到不同路径尝试恢复。
+   */
+  resumeRequiresSameCwd?: boolean
   /** 声明本后端支持无损原会话的原生分叉（start 接收 forkFromSessionId，产出全新 sessionId）。 */
   supportsFork?: boolean
   /** 探测本机是否可用（找二进制/配置） */
@@ -158,6 +171,8 @@ export interface BackendSession {
   send: (content: string, turn?: BackendTurnStamp, opts?: BackendTurnOptions) => Promise<void>
   /** 中止当前回合 */
   stop: () => Promise<void>
+  /** 处于后台任务等待态时，跳过等待（并尝试清理残留后台任务）按已有回复正常完成当前逻辑回合 */
+  completeBackgroundWait?: () => Promise<{ ok: boolean; error?: string }>
   /** Disconnect local transport while preserving a resumable provider session. */
   detach?: () => Promise<void>
   /** 关闭会话并释放进程 */

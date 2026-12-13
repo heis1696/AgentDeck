@@ -268,6 +268,19 @@ export function workerFullReportComment(title: string, seq: number, status: stri
   return `📄 队员报告全文（单号 #${seq}，${title}，状态 ${status}，run ${runId}）：\n\n${body}`
 }
 
+/** 本地时区可读时间戳（YYYY-MM-DD HH:mm:ss (+HH:MM)），避免裸 UTC 与用户时钟错位 8 小时 */
+function formatLocalTimestamp(ts: number): string {
+  if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return ''
+  const d = new Date(ts)
+  if (!Number.isFinite(d.getTime())) return ''
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const offsetMin = -d.getTimezoneOffset()
+  const sign = offsetMin >= 0 ? '+' : '-'
+  const abs = Math.abs(offsetMin)
+  const tz = `${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())} (${tz})`
+}
+
 /** 队员终态全文的报告副本 markdown（写入领队 workdir/.agentdeck-reports/<单号>.md；头带 runId 防串轮） */
 export function reportCopyMarkdown(opts: { childId: string; title: string; seq: number; status: string; runId: string; finishedAt: number; body: string }): string {
   const head = [
@@ -275,7 +288,7 @@ export function reportCopyMarkdown(opts: { childId: string; title: string; seq: 
     `- 单号：#${opts.seq}（${opts.childId}）`,
     `- 状态：${opts.status}`,
     `- 运行：${opts.runId}`,
-    `- 终态时间：${new Date(opts.finishedAt).toISOString()}`
+    `- 终态时间：${formatLocalTimestamp(opts.finishedAt)}`
   ].join('\n')
   return `${head}\n\n${opts.body}\n`
 }

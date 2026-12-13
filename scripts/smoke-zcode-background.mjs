@@ -1,6 +1,7 @@
 // 冒烟：zcode 后台任务回调回合（子单 B）——CLI 自挂后台任务期间不判完成，回调后续跑收尾
-// [0] 台账纯函数面（zcode-background.ts esbuild 直连）：载荷识别 / 终态分类 / 兜底正则 /
-//     回调回合识别 OR 条件 / 环境变量覆盖 / 登记移除
+// [0] 台账纯函数面（zcode-background.ts esbuild 直连）：载荷识别（Bash 族 + Subagent +
+//     Workflow）/ 终态分类（含 timed_out/spawn_error）/ 兜底正则（4 种文案）/ 回调回合
+//     识别 OR 条件 / 环境变量覆盖 / 登记移除 / 进展指纹与 lastActivityAt / 等待快照投影
 // [1] bg-callback      : 等待期不判完成不发 final；回调后收尾一次，response 是回调内容
 // [2] bg-multi         : 两任务两回调 + 回调里再起新任务，仍只收尾一次
 // [3] bg-delegate      : 委派标记跨回合段累加（原回合的 <delegate> 不丢）
@@ -9,6 +10,13 @@
 // [6] bg-wait-cap      : 等待总上限到点按正常收尾结束（ok=true + 超时状态行）
 // [7] bg-then-exit     : 等待期进程退出 → ok=false 收尾一次
 // [8] keepalive        : 等待期 onHeartbeat 被持续调用（runner 空转看门狗续命）
+// [9] bg-timed-out           : timed_out 协议枚举按终态移除，回调正常收尾
+// [10] bg-pre-turn-end-race  : 回合终态前瞬间完成的任务 → 宽限窗接住稍后的回调回合
+// [11] bg-subagent-workflow  : SubagentSpawned/Stopped 与 DynamicWorkflowRunProgress 全程追踪
+// [12] bg-stale-orphan       : 静默孤儿到点自动 cancelBackgroundTask 并按已有回复收尾
+// [13] bg-stale-progress-refresh: 持续推进输出的任务不被静默兜底误杀，回调正常收尾
+// [14] bg-manual-complete    : completeBackgroundWait 跳过等待（取消残留 + 快照归 null + 立刻收尾）
+// [15] bg-cancelled-no-callback: 取消后 CLI 永不发回调 → 排水窗到点自动 ok:true 收尾
 import { build } from 'esbuild'
 import { pathToFileURL } from 'node:url'
 import path from 'node:path'
@@ -73,6 +81,7 @@ async function runScenario({ scenario, env = {} }) {
   const events = []
   const turnEnds = []
   const heartbeats = []
+  const bgWaits = []
   const state = { heartbeatsAtWait: -1 }
   let session = null
   let resolveFirst = null
@@ -92,7 +101,8 @@ async function runScenario({ scenario, env = {} }) {
       onTurnEnd: (r) => {
         turnEnds.push(r)
         settleFirst(r)
-      }
+      },
+      onBackgroundWait: (w) => { bgWaits.push(w) }
     }
   }).then((s) => { session = s }).catch((e) => {
     // start 失败也要让 await firstTurnEnd 有结果（按失败收尾），不能悬住
@@ -105,6 +115,7 @@ async function runScenario({ scenario, env = {} }) {
     events,
     turnEnds,
     heartbeats,
+    bgWaits,
     state,
     firstTurnEnd,
     getSession: () => session,
@@ -112,6 +123,9 @@ async function runScenario({ scenario, env = {} }) {
       delete process.env.FAKE_SCENARIO
       delete process.env.AGENTDECK_BG_WAIT_CAP_MS
       delete process.env.AGENTDECK_BG_KEEPALIVE_MS
+      delete process.env.AGENTDECK_BG_STALE_CAP_MS
+      delete process.env.AGENTDECK_BG_CALLBACK_GRACE_MS
+      delete process.env.AGENTDECK_BG_DRAIN_GRACE_MS
       if (session) await session.close().catch(() => {})
     }
   }
@@ -139,7 +153,8 @@ console.log('[0] zcode-background 纯函数面...')
   assert(bg.isZcodeBackgroundUpdate({ status: 'running' }) === false, '缺 taskId 不识别')
   assert(bg.isZcodeBackgroundUpdate({ messageCount: 3 }) === false, '无关载荷（messageCount）不识别')
   assert(bg.backgroundStatusIsTerminal('completed') && bg.backgroundStatusIsTerminal('failed') && bg.backgroundStatusIsTerminal('killed') && bg.backgroundStatusIsTerminal('cancelled') && bg.backgroundStatusIsTerminal('lost'), '终态族识别')
-  assert(!bg.backgroundStatusIsTerminal('running') && !bg.backgroundStatusIsTerminal('pending') && !bg.backgroundStatusIsTerminal('queued') && !bg.backgroundStatusIsTerminal('starting'), '在跑族不误判终态')
+  assert(bg.backgroundStatusIsTerminal('timed_out') && bg.backgroundStatusIsTerminal('spawn_error'), '协议枚举补齐（timed_out/spawn_error）')
+  assert(!bg.backgroundStatusIsTerminal('running') && !bg.backgroundStatusIsTerminal('pending') && !bg.backgroundStatusIsTerminal('queued') && !bg.backgroundStatusIsTerminal('starting') && !bg.backgroundStatusIsTerminal('started'), '在跑族不误判终态')
   const up = bg.backgroundEntryFromUpdate({ taskId: 'exec_1', status: 'running', toolCallId: 'call_1', toolName: 'Bash', taskKind: 'bash', command: 'sleep 12', description: 'Sleep 12 seconds' })
   assert(up && !up.terminal && up.entry.description === 'Sleep 12 seconds' && up.entry.toolName === 'Bash', '登记条目解析')
   assert(bg.backgroundEntryFromUpdate({ taskId: 'exec_1', status: 'completed' })?.terminal === true, '完成 status 标记终态')
@@ -149,10 +164,43 @@ console.log('[0] zcode-background 纯函数面...')
   assert(bg.backgroundTaskLabel({ taskId: 'exec_x', toolCallId: '', toolName: '' }) === 'exec_x', '文案回退 taskId')
   assert(bg.extractBackgroundTaskIdFromToolResult('Command running in background with ID: exec_abc. Output is being written to: log. You will be notified when it completes.') === 'exec_abc', '兜底 id 捕获不带句末标点')
   assert(bg.extractBackgroundTaskIdFromToolResult('Command running in background with ID: exec_abc') === 'exec_abc', '兜底 id 捕获（无标点结尾）')
+  assert(bg.extractBackgroundTaskIdFromToolResult('Command moved to the background with ID: exec_mv. It is suspended and will resume on the next turn.') === 'exec_mv', '兜底 id 捕获（moved to the background with ID）')
+  assert(bg.extractBackgroundTaskIdFromToolResult('Command moved to the background (ID: exec_pc). Output is being written to: log.') === 'exec_pc', '兜底 id 捕获（括号变体排除闭合括号）')
+  assert(bg.extractBackgroundTaskIdFromToolResult('Command backgrounded by user with ID: exec_bgu. Output is being written to: log.') === 'exec_bgu', '兜底 id 捕获（backgrounded by user）')
   assert(bg.extractBackgroundTaskIdFromToolResult('normal tool output') === null, '普通工具结果不误捕获')
   assert(bg.isBackgroundCallbackTurnStart({ backgroundSource: 'bash', inputSource: 'background_task' }) === true, '回调回合识别（backgroundSource）')
   assert(bg.isBackgroundCallbackTurnStart({ inputSource: 'background_task' }) === true, '回调回合识别（仅 inputSource，OR 条件）')
   assert(bg.isBackgroundCallbackTurnStart({}) === false && bg.isBackgroundCallbackTurnStart({ backgroundSource: '' }) === false && bg.isBackgroundCallbackTurnStart({ inputSource: 'user' }) === false, '普通回合不识别为回调')
+  // Subagent / DynamicWorkflow 载荷识别（zcode.cjs 2026-12-13：default 分支 → session.updated）
+  assert(bg.isZcodeBackgroundUpdate({ agentId: 'agent_1', background: true }) === true, 'SubagentSpawned（background+agentId 无 status）识别')
+  assert(bg.isZcodeBackgroundUpdate({ agentId: 'a' }) === false, '裸 agentId 无 status/phase/background 不识别')
+  assert(bg.isZcodeBackgroundUpdate({ runId: 'r' }) === false, '裸 runId 无 eventType/status 不识别')
+  const spawn = bg.backgroundEntryFromUpdate({ agentId: 'agent_1', background: true, description: 'Probe', prompt: 'do probe' })
+  assert(spawn && !spawn.terminal && spawn.entry.taskId === 'agent_1' && spawn.entry.kind === 'subagent' && spawn.entry.toolName === 'Agent' && spawn.entry.description === 'Probe', 'SubagentSpawned 条目解析（id/kind/文案）')
+  const stopped = bg.backgroundEntryFromUpdate({ agentId: 'agent_1', status: 'completed' })
+  assert(stopped?.terminal === true && stopped.entry.taskId === 'agent_1', 'SubagentStopped 按 status 终态')
+  assert(bg.backgroundEntryFromUpdate({ agentId: 'agent_2', phase: 'stopped' })?.terminal === true, 'SubagentStopped 按 phase:stopped 终态')
+  assert(bg.backgroundEntryFromUpdate({ agentId: 'agent_3', status: 'running' })?.terminal === false, '子代理 running 推送按在跑登记')
+  const wf = bg.backgroundEntryFromUpdate({ runId: 'wf_1', eventType: 'run-started', status: 'started', name: 'WF' })
+  assert(wf && !wf.terminal && wf.entry.taskId === 'wf_1' && wf.entry.kind === 'workflow' && wf.entry.toolName === 'Workflow' && wf.entry.description === 'WF', 'DynamicWorkflow run-started 条目解析')
+  assert(bg.backgroundEntryFromUpdate({ runId: 'wf_1', eventType: 'run-settled', status: 'failed' })?.terminal === true, 'DynamicWorkflow run-settled 终态')
+  assert(bg.backgroundEntryFromUpdate({ runId: 'wf_1', status: 'lost' })?.terminal === true, 'DynamicWorkflow 协议终态 status 终态')
+  // 进展指纹与 lastActivityAt 维护
+  assert(bg.zcodeBackgroundHasProgress(undefined, { taskId: 'x', toolCallId: '', toolName: 'Bash', outputSignature: 's1' }) === true, '新任务算进展')
+  assert(bg.zcodeBackgroundHasProgress({ taskId: 'x', toolCallId: '', toolName: 'Bash', outputSignature: 's1' }, { taskId: 'x', toolCallId: '', toolName: 'Bash', outputSignature: 's1' }) === false, '同指纹重复推送不算进展')
+  assert(bg.zcodeBackgroundHasProgress({ taskId: 'x', toolCallId: '', toolName: 'Bash', outputSignature: 's1' }, { taskId: 'x', toolCallId: '', toolName: 'Bash', outputSignature: 's2' }) === true, '指纹变化算进展')
+  const meta = bg.backgroundEntryFromUpdate({ taskId: 'm', status: 'running', outputBytes: 120, outputTail: 'tail', cancellable: true })
+  assert(meta?.entry.outputBytes === 120 && typeof meta.entry.outputSignature === 'string' && meta.entry.outputSignature.includes('120') && meta.entry.cancellable === true, '进展元数据提取（bytes/指纹/可取消）')
+  const progressLedger = bg.createZcodeBackgroundLedger()
+  progressLedger.register({ taskId: 'p', toolCallId: '', toolName: 'Bash', outputSignature: '10|a|||running', startedAt: 900, lastActivityAt: 1000 })
+  progressLedger.register({ taskId: 'p', toolCallId: '', toolName: 'Bash', outputSignature: '10|a|||running' })
+  assert(progressLedger.get('p')?.lastActivityAt === 1000, '重复同指纹快照不刷新 lastActivityAt')
+  progressLedger.register({ taskId: 'p', toolCallId: '', toolName: 'Bash', outputSignature: '20|b|||running' })
+  assert((progressLedger.get('p')?.lastActivityAt ?? 0) > 1000, '指纹变化刷新 lastActivityAt')
+  assert(progressLedger.get('p')?.startedAt === 900, 'startedAt 首登固化不被增量覆盖')
+  const waitSnapshot = bg.toZcodeBackgroundWait(5000, progressLedger, true)
+  assert(waitSnapshot !== null && waitSnapshot.tasks.length === 1 && waitSnapshot.tasks[0].taskId === 'p' && waitSnapshot.tasks[0].startedAt === 900 && waitSnapshot.canCompleteNow === true, 'toZcodeBackgroundWait 快照投影')
+  assert(bg.toZcodeBackgroundWait(5000, bg.createZcodeBackgroundLedger(), true) === null, '空台账快照为 null')
   process.env.AGENTDECK_BG_KEEPALIVE_MS = '123'
   assert(bg.bgKeepaliveMs() === 123, 'AGENTDECK_BG_KEEPALIVE_MS 覆盖生效')
   delete process.env.AGENTDECK_BG_KEEPALIVE_MS
@@ -161,6 +209,18 @@ console.log('[0] zcode-background 纯函数面...')
   assert(bg.bgWaitCapMs() === 456, 'AGENTDECK_BG_WAIT_CAP_MS 覆盖生效')
   delete process.env.AGENTDECK_BG_WAIT_CAP_MS
   assert(bg.bgWaitCapMs() === 4 * 60 * 60 * 1000, '等待总上限默认 4h')
+  process.env.AGENTDECK_BG_STALE_CAP_MS = '789'
+  assert(bg.bgStaleCapMs() === 789, 'AGENTDECK_BG_STALE_CAP_MS 覆盖生效')
+  delete process.env.AGENTDECK_BG_STALE_CAP_MS
+  assert(bg.bgStaleCapMs() === 20 * 60 * 1000, '静默孤儿上限默认 20 分钟')
+  process.env.AGENTDECK_BG_CALLBACK_GRACE_MS = '111'
+  assert(bg.bgCallbackGraceMs() === 111, 'AGENTDECK_BG_CALLBACK_GRACE_MS 覆盖生效')
+  delete process.env.AGENTDECK_BG_CALLBACK_GRACE_MS
+  assert(bg.bgCallbackGraceMs() === 1_500, '竞态宽限窗默认 1500ms')
+  process.env.AGENTDECK_BG_DRAIN_GRACE_MS = '222'
+  assert(bg.bgDrainGraceMs() === 222, 'AGENTDECK_BG_DRAIN_GRACE_MS 覆盖生效')
+  delete process.env.AGENTDECK_BG_DRAIN_GRACE_MS
+  assert(bg.bgDrainGraceMs() === 5_000, '排水窗默认 5000ms')
   const ledger = bg.createZcodeBackgroundLedger()
   assert(ledger.size() === 0, '空台账')
   assert(ledger.register({ taskId: 'a', toolCallId: 'c', toolName: 'Bash' }) === 'added', '登记返回 added')
@@ -280,6 +340,110 @@ await scenario('bg-callback', { AGENTDECK_BG_KEEPALIVE_MS: '40' }, async (run) =
   const r = await withTimeout(run.firstTurnEnd, 8000, '回调后收尾')
   assert(r.ok, '回调后正常收尾')
   assert(run.heartbeats.length >= at + 2, `等待期看门狗被续命（等待期心跳 ${run.heartbeats.length - at} 次）`)
+})
+
+// ---- [9] bg-timed-out ----
+await scenario('bg-timed-out', {}, async (run) => {
+  const r = await withTimeout(run.firstTurnEnd, 8000, 'timed_out 回调收尾')
+  assert(r.ok, `timed_out 终态后回调正常收尾 (got ${JSON.stringify(r).slice(0, 120)})`)
+  assert((r.response ?? '').includes('TO-CALLBACK-DONE'), '最终 response 是回调回合内容')
+  await wait(300)
+  assert(run.turnEnds.length === 1, `onTurnEnd 恰好一次（got ${run.turnEnds.length}）`)
+  const statuses = run.events.filter((e) => e.kind === 'status').map((e) => e.text ?? '')
+  assert(statuses.some((t) => t.includes('后台任务已完成')), 'timed_out 按终态移除并报已完成')
+})
+
+// ---- [10] bg-pre-turn-end-race ----
+await scenario('bg-pre-turn-end-race', { AGENTDECK_BG_CALLBACK_GRACE_MS: '500' }, async (run) => {
+  const r = await withTimeout(run.firstTurnEnd, 8000, '竞态宽限收尾')
+  assert(r.ok, `宽限窗接住回调后正常收尾 (got ${JSON.stringify(r).slice(0, 120)})`)
+  assert((r.response ?? '').includes('RACE-CALLBACK-DONE'), '回调回合被宽限窗接住，未提前按 STARTED 判完成')
+  await wait(300)
+  assert(run.turnEnds.length === 1, `onTurnEnd 恰好一次（got ${run.turnEnds.length}）`)
+  const finals = run.events.filter((e) => e.kind === 'final')
+  assert(finals.length === 1 && (finals[0].text ?? '').includes('RACE-CALLBACK-DONE'), 'final 恰好一次且为回调内容')
+  assert(run.events.some((e) => e.kind === 'status' && /继续执行/.test(e.text ?? '')), '回调回合照常开启')
+})
+
+// ---- [11] bg-subagent-workflow ----
+await scenario('bg-subagent-workflow', {}, async (run) => {
+  await waitUntil(() => run.events.some(isWaitingStatus), 6000, '等待状态出现')
+  const firstWait = run.bgWaits.find((w) => w !== null)
+  assert(firstWait && firstWait.tasks.length === 2, `等待快照含 subagent + workflow 两个任务（got ${firstWait ? firstWait.tasks.length : 'null'}）`)
+  const kinds = firstWait.tasks.map((t) => t.kind).sort().join(',')
+  assert(kinds === 'subagent,workflow', `任务类别归一化正确（got ${kinds}）`)
+  const labels = firstWait.tasks.map((t) => t.label).join('|')
+  assert(labels.includes('Probe subagent') && labels.includes('Deploy workflow'), `任务标签取 description/name（got ${labels}）`)
+  const r = await withTimeout(run.firstTurnEnd, 8000, 'subagent/workflow 回调收尾')
+  assert(r.ok, `回调正常收尾 (got ${JSON.stringify(r).slice(0, 120)})`)
+  assert((r.response ?? '').includes('SUB-WF-DONE'), '最终 response 是回调回合内容')
+  await wait(300)
+  assert(run.turnEnds.length === 1, `onTurnEnd 恰好一次（got ${run.turnEnds.length}）`)
+  const statuses = run.events.filter((e) => e.kind === 'status').map((e) => e.text ?? '')
+  assert(statuses.some((t) => t.includes('后台任务已启动') && t.includes('Probe subagent')), '子代理登记报已启动')
+  assert(statuses.some((t) => t.includes('后台任务已启动') && t.includes('Deploy workflow')), '工作流登记报已启动')
+  assert(run.bgWaits[run.bgWaits.length - 1] === null, '收尾后等待快照归 null')
+})
+
+// ---- [12] bg-stale-orphan ----
+await scenario('bg-stale-orphan', { AGENTDECK_BG_STALE_CAP_MS: '400' }, async (run) => {
+  await waitUntil(() => run.events.some(isWaitingStatus), 6000, '等待状态出现')
+  await waitUntil(() => run.bgWaits.some((w) => w !== null), 6000, '等待快照推送')
+  const r = await withTimeout(run.firstTurnEnd, 8000, '静默孤儿自动收尾')
+  assert(r.ok, `静默孤儿按已有回复 ok=true 收尾 (got ${JSON.stringify(r).slice(0, 120)})`)
+  assert((r.response ?? '').includes('STARTED'), '收尾带首回合回复')
+  assert(run.events.some((e) => e.kind === 'status' && /无新输出/.test(e.text ?? '') && /exec_orphan/.test(e.text ?? '')), '有静默孤儿状态行且点名任务')
+  await wait(300)
+  assert(run.events.some((e) => e.kind === 'status' && /cancelBackgroundTask:exec_orphan/.test(e.text ?? '')), '对残留任务发出了取消请求')
+  assert(run.turnEnds.length === 1, `onTurnEnd 恰好一次（got ${run.turnEnds.length}）`)
+  const finals = run.events.filter((e) => e.kind === 'final')
+  assert(finals.length === 1, `final 恰好一次（got ${finals.length}）`)
+  assert(run.bgWaits[run.bgWaits.length - 1] === null, '收尾后等待快照归 null')
+})
+
+// ---- [13] bg-stale-progress-refresh ----
+await scenario('bg-stale-progress-refresh', { AGENTDECK_BG_STALE_CAP_MS: '400' }, async (run) => {
+  const r = await withTimeout(run.firstTurnEnd, 10000, '持续进展任务回调收尾')
+  assert(r.ok, `持续产出任务不被误杀，回调正常收尾 (got ${JSON.stringify(r).slice(0, 120)})`)
+  assert((r.response ?? '').includes('LIVE-CB-DONE'), '最终 response 是回调回合内容')
+  assert(!run.events.some((e) => e.kind === 'status' && /无新输出/.test(e.text ?? '')), '静默孤儿兜底未误伤持续产出的任务')
+  assert(!run.events.some((e) => e.kind === 'status' && /cancelBackgroundTask/.test(e.text ?? '')), '未对持续产出的任务发取消请求')
+  await wait(300)
+  assert(run.turnEnds.length === 1, `onTurnEnd 恰好一次（got ${run.turnEnds.length}）`)
+})
+
+// ---- [14] bg-manual-complete ----
+await scenario('bg-manual-complete', {}, async (run) => {
+  await waitUntil(() => run.events.some(isWaitingStatus), 6000, '等待状态出现')
+  await waitUntil(() => run.bgWaits.some((w) => w !== null), 6000, '等待快照推送')
+  const result = await withTimeout(run.getSession().completeBackgroundWait(), 6000, '一键跳过等待')
+  assert(result.ok, `completeBackgroundWait 返回成功 (got ${JSON.stringify(result)})`)
+  const r = await withTimeout(run.firstTurnEnd, 6000, '跳过后收尾')
+  assert(r.ok, `跳过等待按已有回复收尾 (got ${JSON.stringify(r).slice(0, 120)})`)
+  assert((r.response ?? '').includes('STARTED'), '收尾带首回合回复')
+  assert(run.events.some((e) => e.kind === 'status' && /已跳过后台任务等待/.test(e.text ?? '')), '有跳过等待状态行')
+  await wait(300)
+  assert(run.events.some((e) => e.kind === 'status' && /cancelBackgroundTask:exec_manual/.test(e.text ?? '')), '对残留任务发出了取消请求')
+  assert(run.turnEnds.length === 1, `onTurnEnd 恰好一次（got ${run.turnEnds.length}）`)
+  assert(run.bgWaits.some((w) => w !== null), '等待期推送过非空快照')
+  assert(run.bgWaits[run.bgWaits.length - 1] === null, '收尾后等待快照归 null')
+  const finals = run.events.filter((e) => e.kind === 'final')
+  assert(finals.length === 1, `final 恰好一次（got ${finals.length}）`)
+})
+
+// ---- [15] bg-cancelled-no-callback ----
+await scenario('bg-cancelled-no-callback', { AGENTDECK_BG_DRAIN_GRACE_MS: '300' }, async (run) => {
+  await waitUntil(() => run.events.some(isWaitingStatus), 6000, '等待状态出现')
+  const r = await withTimeout(run.firstTurnEnd, 8000, '排水窗自动收尾')
+  assert(r.ok, `取消无回调经排水窗 ok=true 收尾 (got ${JSON.stringify(r).slice(0, 120)})`)
+  assert((r.response ?? '').includes('STARTED'), '收尾带首回合回复')
+  assert(run.events.some((e) => e.kind === 'status' && /后台任务已结束（无后续回调）/.test(e.text ?? '')), '有排水窗收尾状态行')
+  assert(run.events.some((e) => e.kind === 'status' && /后台任务已完成/.test(e.text ?? '')), 'cancelled 按终态移除并报已完成')
+  await wait(300)
+  assert(run.turnEnds.length === 1, `onTurnEnd 恰好一次（got ${run.turnEnds.length}）`)
+  const finals = run.events.filter((e) => e.kind === 'final')
+  assert(finals.length === 1, `final 恰好一次（got ${finals.length}）`)
+  assert(run.bgWaits[run.bgWaits.length - 1] === null, '收尾后等待快照归 null')
 })
 
 if (failed) process.exit(1)

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from 'react'
-import { ArrowLeftRight, Clock, Copy, FileCode2, FolderTree, GitBranch, Pin, PinOff, X } from 'lucide-react'
+import { ArrowLeftRight, Clock, Copy, FileCode2, FolderTree, GitBranch, Pin, PinOff, StickyNote, X } from 'lucide-react'
 import type { Comment, Issue, IssuePriority, IssueStatus, Run, Task, ThinkingLevel, ThinkingSource } from '../../../../shared/types'
+import type { FamilyNote } from '../../../../shared/family'
 import { issueTransitionTargets } from '../../../../shared/taskflow'
 import { currentGitChanges, currentGitSnapshot } from '../../../../shared/git-snapshot'
 import { bridge, fmtTime, fmtTokens } from '../../api'
@@ -15,10 +16,11 @@ import { IssueIdChip } from '../../ui/IssueIdChip'
 import { Markdown } from '../Markdown'
 import { GitSummary } from './GitSummary'
 import { FilesPane } from './FilesPane'
+import { FamilyNotesPane } from './FamilyNotesPane'
 import { ActivityTimeline } from './ActivityTimeline'
 import type { MissionTreeNode } from './missionTreeModel'
 
-export type DrawerTab = 'files' | 'split' | 'props'
+export type DrawerTab = 'files' | 'split' | 'notes' | 'props'
 
 const DRAWER_WIDTH_KEY = 'agentdeck:drawer-width'
 const DRAWER_MIN = 320
@@ -53,6 +55,10 @@ export interface RightDrawerProps {
   comments: Comment[]
   issueLoading: boolean
   issueError: string | null
+  familyId: string
+  familyNotes: FamilyNote[]
+  familyNotesLoading?: boolean
+  onRefreshFamilyNotes?: () => void
   initialPropsFocus?: 'meta' | 'activity' | 'result'
   restoreFocusRef?: RefObject<HTMLElement | null>
   focusTabSeq?: number
@@ -82,9 +88,10 @@ function IssueFlowRail({ status }: { status: IssueStatus }) {
 
 /**
  * 右侧按需检视抽屉（默认关闭，不常驻抢占聊天阅读面）：
- * 三页签聚合「文件与改动（Git Diff / 工作区文件树 / 代码预览）」、「分屏对照（SideDock）」、「属性与动态」。
+ * 四页签聚合「文件与改动（Git Diff / 工作区文件树 / 代码预览）」、「分屏对照（SideDock）」、
+ * 「家族临时备注（FamilyNotesPane）」、「属性与动态」。
  */
-const DRAWER_TAB_ORDER: readonly DrawerTab[] = ['files', 'split', 'props']
+const DRAWER_TAB_ORDER: readonly DrawerTab[] = ['files', 'split', 'props', 'notes']
 
 export function RightDrawer({
   tab,
@@ -98,6 +105,10 @@ export function RightDrawer({
   comments,
   issueLoading,
   issueError,
+  familyId,
+  familyNotes,
+  familyNotesLoading = false,
+  onRefreshFamilyNotes,
   initialPropsFocus = 'meta',
   restoreFocusRef,
   focusTabSeq = 0,
@@ -146,7 +157,7 @@ export function RightDrawer({
   const pendingWidthRef = useRef<number | null>(null)
   const dragFrameRef = useRef(0)
   const splitterRef = useRef<HTMLDivElement>(null)
-  const tabRefs = useRef<Record<DrawerTab, HTMLButtonElement | null>>({ files: null, split: null, props: null })
+  const tabRefs = useRef<Record<DrawerTab, HTMLButtonElement | null>>({ files: null, split: null, notes: null, props: null })
   const pendingKeyFocusRef = useRef(false)
   const lastFocusSeqRef = useRef(0)
 
@@ -374,6 +385,21 @@ export function RightDrawer({
             >
               属性与动态
             </button>
+            <button
+              ref={(el) => { tabRefs.current.notes = el }}
+              id="wb-drawer-tab-notes"
+              type="button"
+              role="tab"
+              tabIndex={tab === 'notes' ? 0 : -1}
+              aria-selected={tab === 'notes'}
+              aria-controls="wb-drawer-tabpanel"
+              className={`wb-drawer-tab${tab === 'notes' ? ' is-active' : ''}`}
+              onClick={() => onTabChange('notes')}
+              onKeyDown={onTabKeyDown}
+            >
+              <StickyNote size={12} aria-hidden="true" />
+              备注{familyNotes.length > 0 && <span className="wb-pill-badge">{familyNotes.length}</span>}
+            </button>
           </div>
           <button type="button" className="icon-btn wb-drawer-close" onClick={onClose} title="收起右侧抽屉（Esc）" aria-label="收起右侧抽屉">
             <X size={15} aria-hidden="true" />
@@ -456,6 +482,15 @@ export function RightDrawer({
                 <div className="list-empty">在左侧执行树悬停任意节点点击「分屏」，或从上方下拉框选择节点，即可在这里并排对照。</div>
               )}
             </div>
+          )}
+
+          {tab === 'notes' && (
+            <FamilyNotesPane
+              familyId={familyId}
+              notes={familyNotes}
+              loading={familyNotesLoading}
+              onRefresh={onRefreshFamilyNotes}
+            />
           )}
 
           {tab === 'props' && (

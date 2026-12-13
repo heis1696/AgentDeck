@@ -279,7 +279,7 @@ export class AgentSessionRegistry {
     if (task.status === 'queued' || needsBootstrap) {
       throwIfAborted(signal, `会话操作已取消（${agent.name}）`)
       if (needsBootstrap) {
-        const rebooted = this.store.update(task.id, { status: 'queued', endedAt: undefined, error: undefined, runId: undefined, executionOwner: undefined })
+        const rebooted = this.store.update(task.id, { status: 'queued', startedAt: undefined, endedAt: undefined, error: undefined, runId: undefined, executionOwner: undefined })
         if (rebooted) {
           this.note(task.id, '↻ 会话首回合未建立会话（无 sessionId），重新引导会话启动')
           task = rebooted

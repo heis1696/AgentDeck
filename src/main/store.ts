@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { isTaskEventDurable, isTaskStatus, isThinkingLevel, isThinkingSource, type Task, type TaskEvent, type IntegrationInfo, type ExecutionOwner, type TaskStatus, type TaskGitOperation } from '../shared/types'
+import { normalizeRelayConclusion } from '../shared/family'
 import { isTaskCouncilMeta } from '../shared/inner-council'
 import { normalizeUserQuestionRequest } from '../shared/user-question'
 import { executionRecordFromTask } from '../shared/taskflow'
@@ -33,7 +34,7 @@ const TASK_INDEX_FIELDS = [
   'id', 'title', 'prompt', 'workdir', 'backend', 'agentId', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'trigger', 'issueId',
   'suppressIssue', 'runId', 'executionOwner', 'gitOperation', 'goalId', 'phaseIndex', 'parentTaskId', 'workerIndex', 'integration', 'status',
   'createdAt', 'startedAt', 'endedAt', 'result', 'error', 'failure', 'attempt',
-  'roundsUsed', 'handoff', 'transfer', 'continuesFrom', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked', 'dispatchHold', 'manualStartConfirmedAt', 'backgroundRunning', 'sessionId',
+  'roundsUsed', 'handoff', 'transfer', 'continuesFrom', 'familyId', 'relayConclusion', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked', 'dispatchHold', 'manualStartConfirmedAt', 'backgroundRunning', 'sessionId',
   'gitDiff', 'gitStat', 'gitSnapshot', 'usage', 'eventCount', 'unavailableReason', 'worktree', 'workVersion', 'dedupeKey',
   'delegateSourceRunId', 'delegateDeliveredAt', 'delegateRejections', 'officeAgentId', 'meetingId', 'meetingTaskRole', 'council', 'terminatedRunId', 'pendingQuestion'
 ] as const
@@ -115,6 +116,17 @@ export function migrateTaskRecord(raw: unknown, sourceVersion = 0, now = Date.no
         ...(typeof entry.deliveredAt === 'number' && Number.isFinite(entry.deliveredAt) && entry.deliveredAt > 0 ? { deliveredAt: entry.deliveredAt } : {}) }))
   } else delete out.delegateRejections
   if (out.council !== undefined && !isTaskCouncilMeta(out.council)) delete out.council
+
+  // 统一家族 ID：只保留合法非空字符串（trim 后仍非空、钳制 160 字符），无效一律删除，
+  // 不让伪造/损坏值成为隐式 schema。
+  if (typeof out.familyId === 'string' && out.familyId.trim()) out.familyId = out.familyId.trim().slice(0, 160)
+  else delete out.familyId
+  // 阶段接力显式收官声明：走 shared/family 的 normalizeRelayConclusion 校验，结构不合法整字段删除
+  if (Object.prototype.hasOwnProperty.call(out, 'relayConclusion')) {
+    const conclusion = normalizeRelayConclusion(out.relayConclusion)
+    if (conclusion) out.relayConclusion = conclusion
+    else delete out.relayConclusion
+  }
 
   if (Object.prototype.hasOwnProperty.call(out, 'transfer')) {
     const value = out.transfer
@@ -234,7 +246,7 @@ export type TaskCreateRecord = Pick<Task, 'title' | 'prompt' | 'workdir' | 'back
   'parentTaskId' | 'workerIndex' | 'integration' | 'agentId' | 'thinking' | 'thinkingSource' | 'thinkingReason' | 'skipTriage' | 'handoff' | 'transfer' | 'continuesFrom' | 'forkedFromTaskId' | 'forkedFromIssueId' | 'forkFromSessionId' | 'forkMode' | 'parked' |
   'backgroundRunning' | 'suppressIssue' | 'trigger' | 'issueId' | 'goalId' | 'phaseIndex' |
   'unavailableReason' | 'worktree' | 'workVersion' | 'dedupeKey' | 'delegateSourceRunId' | 'dispatchHold' | 'officeAgentId' |
-  'meetingId' | 'meetingTaskRole' | 'council'>>
+  'meetingId' | 'meetingTaskRole' | 'council' | 'familyId' | 'relayConclusion'>>
 
 export interface TaskExpectation {
   status?: TaskStatus | readonly TaskStatus[]
@@ -577,7 +589,7 @@ export class TaskStore {
             title: input.title, prompt: input.prompt, workdir: input.workdir, backend: input.backend,
             status: 'queued', createdAt: Date.now(), eventCount: 0
           }
-          const fields = ['parentTaskId', 'workerIndex', 'integration', 'agentId', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'handoff', 'transfer', 'continuesFrom', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked',
+          const fields = ['parentTaskId', 'workerIndex', 'integration', 'agentId', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'handoff', 'transfer', 'continuesFrom', 'familyId', 'relayConclusion', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked',
             'backgroundRunning', 'suppressIssue', 'trigger', 'issueId', 'goalId', 'phaseIndex',
             'unavailableReason', 'worktree', 'workVersion', 'dedupeKey', 'delegateSourceRunId', 'dispatchHold',
             'officeAgentId', 'meetingId', 'meetingTaskRole', 'council'] as const

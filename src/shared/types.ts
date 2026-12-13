@@ -1,8 +1,35 @@
 // 共享类型：主进程与渲染层之间的数据契约
 import type { TaskCouncilMeta } from './inner-council'
 import type { PendingUserQuestion } from './user-question'
+import type { RelayConclusion, RelayConclusionStatus } from './family'
 
 export type TaskStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled'
+
+export type BackgroundTaskKind = 'bash' | 'subagent' | 'workflow' | 'timer' | 'other'
+
+export interface BackgroundTaskItem {
+  taskId: string
+  label: string
+  kind?: BackgroundTaskKind
+  toolName?: string
+  command?: string
+  startedAt: number
+  /** 最近一次观测到输出/状态进展的时间戳 */
+  lastActivityAt: number
+  outputBytes?: number
+  cancellable?: boolean
+}
+
+export interface TaskBackgroundWait {
+  /** 本次进入后台等待态的时间戳 */
+  since: number
+  /** 当前仍在等待中的后台任务清单 */
+  tasks: BackgroundTaskItem[]
+  /** 最近一次任一后台任务产生进展的时间戳 */
+  lastActivityAt: number
+  /** 是否支持用户一键跳过等待按当前回复正常完成 */
+  canCompleteNow: boolean
+}
 
 /** Backends shipped by the main process. Keep string compatibility at IPC boundaries. */
 export type BackendId = 'zcode' | 'claude' | 'codex' | 'opencode' | 'dsh' | 'agy'
@@ -196,6 +223,8 @@ export interface Issue {
   forkedFromIssueId?: string
   forkedFromTaskId?: string
   forkMode?: TaskForkMode
+  /** 统一家族 ID（创始顶层任务的根 Issue ID；同家族共享看板同源高亮、拓扑与临时备注库） */
+  familyId?: string
   createdBy: string
   createdAt: number
   updatedAt: number
@@ -449,6 +478,22 @@ export interface TaskTransferMeta {
   transferredAt: number
 }
 
+/** 待发送追问队列容量与单条正文上限（防止任务索引 JSON 膨胀） */
+export const MAX_PENDING_FOLLOWUPS = 20
+export const MAX_PENDING_FOLLOWUP_CONTENT = 50_000
+
+/** 单条待发送追问：任务执行/排队期间入队，完成后按 FIFO 自动发送；也可随时立即发送、编辑或移除 */
+export interface PendingFollowUp {
+  id: string
+  content: string
+  /** 是否以「接力下一阶段」模式发送 */
+  relay?: boolean
+  createdAt: number
+  updatedAt?: number
+  /** 自动发送失败或受阻时记录的简短原因，供待发送托盘提示用户 */
+  lastError?: string
+}
+
 export interface Task {
   id: string
   title: string
@@ -514,6 +559,10 @@ export interface Task {
   handoff?: string
   /** 阶段接力来源（<continue> 后继指向其前一阶段执行；同 issue 串行链） */
   continuesFrom?: string
+  /** 统一家族 ID（创始顶层任务的根 Issue ID；接力/转接/委派子单/脑内会议自动继承） */
+  familyId?: string
+  /** 阶段接力显式收官声明（不接力时由后继棒通过 MCP/协议显式提交，消除沉默歧义） */
+  relayConclusion?: RelayConclusion
   /** 跨队长转接元数据（同 Issue 转交指定新队长续跑时记录，与普通阶段接力区分） */
   transfer?: TaskTransferMeta
   /** 会话分叉来源（横向派生独立新 Issue，与阶段接力 continuesFrom / 委派 parentTaskId 隔离） */
@@ -536,6 +585,8 @@ export interface Task {
   manualStartConfirmedAt?: number
   /** Background work is still running; Goal evaluation must defer. */
   backgroundRunning?: boolean
+  /** 运行期后台任务等待状态（CLI 已暂结首回合、正等待其内部后台命令/子代理/工作流回调；非持久态，终态或重启后自动清空） */
+  backgroundWait?: TaskBackgroundWait
   /** zcode 会话 id，用于续聊 */
   sessionId?: string
   /** Stable snapshot of task content used to invalidate stale approvals. */
@@ -555,6 +606,8 @@ export interface Task {
   /** 事件条数（详情按需加载） */
   eventCount: number
   pendingQuestion?: PendingUserQuestion
+  /** 执行/排队期间排队的待发送追问（FIFO，正常完成后自动逐条发送；失败/取消/待选选项时暂停保留） */
+  pendingFollowUps?: PendingFollowUp[]
 }
 
 /** 执行日志条目（落盘 events.jsonl，UI 逐条渲染） */
@@ -634,10 +687,33 @@ export type ProtocolActionData =
       isolatedWorktree?: boolean
     }
   | {
+      kind: 'followup'
+      to: string
+      childId: string
+      reason?: string
+      prompt: string
+      thinking?: ThinkingLevel
+      isolatedWorktree?: boolean
+    }
+  | {
       kind: 'continue'
       start: 'auto' | 'parked'
       brief: string
       thinking?: ThinkingLevel
+    }
+  | {
+      kind: 'conclude_relay'
+      status: RelayConclusionStatus
+      summary: string
+      completedPhases?: string[]
+      remainingPhases?: string[]
+    }
+  | {
+      kind: 'family_note'
+      op: 'add' | 'update' | 'delete'
+      noteId?: string
+      content?: string
+      authorName?: string
     }
   | {
       kind: 'round'
@@ -707,6 +783,18 @@ export function extractProtocolAction(event: Pick<TaskEvent, 'type' | 'data'>): 
         ...(a.isolatedWorktree === true ? { isolatedWorktree: true } : {})
       }
     }
+    case 'followup': {
+      if (typeof a.to !== 'string' || !a.to || typeof a.childId !== 'string' || !a.childId || typeof a.prompt !== 'string') return null
+      return {
+        kind: 'followup',
+        to: a.to,
+        childId: a.childId,
+        prompt: a.prompt,
+        ...(optStr(a.reason) ? { reason: optStr(a.reason) } : {}),
+        ...(optThinking(a.thinking) ? { thinking: optThinking(a.thinking) } : {}),
+        ...(a.isolatedWorktree === true ? { isolatedWorktree: true } : {})
+      }
+    }
     case 'continue': {
       if ((a.start !== 'auto' && a.start !== 'parked') || typeof a.brief !== 'string') return null
       return {
@@ -714,6 +802,28 @@ export function extractProtocolAction(event: Pick<TaskEvent, 'type' | 'data'>): 
         start: a.start,
         brief: a.brief,
         ...(optThinking(a.thinking) ? { thinking: optThinking(a.thinking) } : {})
+      }
+    }
+    case 'conclude_relay': {
+      if ((a.status !== 'all_done' && a.status !== 'paused' && a.status !== 'blocked') || typeof a.summary !== 'string' || !a.summary) return null
+      const completedPhases = Array.isArray(a.completedPhases) ? a.completedPhases.filter((v): v is string => typeof v === 'string' && !!v) : undefined
+      const remainingPhases = Array.isArray(a.remainingPhases) ? a.remainingPhases.filter((v): v is string => typeof v === 'string' && !!v) : undefined
+      return {
+        kind: 'conclude_relay',
+        status: a.status,
+        summary: a.summary,
+        ...(completedPhases?.length ? { completedPhases } : {}),
+        ...(remainingPhases?.length ? { remainingPhases } : {})
+      }
+    }
+    case 'family_note': {
+      if (a.op !== 'add' && a.op !== 'update' && a.op !== 'delete') return null
+      return {
+        kind: 'family_note',
+        op: a.op,
+        ...(optStr(a.noteId) ? { noteId: optStr(a.noteId) } : {}),
+        ...(optStr(a.content) ? { content: optStr(a.content) } : {}),
+        ...(optStr(a.authorName) ? { authorName: optStr(a.authorName) } : {})
       }
     }
     case 'round': {

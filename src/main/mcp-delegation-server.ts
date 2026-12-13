@@ -11,6 +11,11 @@
 import { normalizeUserQuestionRequest, type UserQuestionRequest } from '../shared/user-question'
 import http from 'node:http'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import {
+  isRelayConclusionStatus,
+  type FamilyNoteMutationResult,
+  type RelayConclusionInput
+} from '../shared/family'
 import { AGENT_THINKING_VALUES, THINKING_LEVELS, isThinkingLevel, type AgentThinking, type ThinkingLevel } from '../shared/types'
 import {
   EVOLUTION_NAME_MAX_CHARS,
@@ -79,7 +84,11 @@ export const AGENTDECK_MCP_TOOLS = {
   tuneWorker: 'agentdeck_tune_worker',
   retireWorker: 'agentdeck_retire_worker',
   togglePrototype: 'agentdeck_toggle_prototype',
-  conveneCouncil: 'agentdeck_convene_council'
+  conveneCouncil: 'agentdeck_convene_council',
+  concludeRelay: 'agentdeck_conclude_relay',
+  familyNoteAdd: 'agentdeck_family_note_add',
+  familyNoteUpdate: 'agentdeck_family_note_update',
+  familyNoteDelete: 'agentdeck_family_note_delete'
 } as const
 
 const INTERNAL_TOOL_NAMES = new Set<string>(Object.values(AGENTDECK_MCP_TOOLS))
@@ -133,6 +142,42 @@ export interface McpTurnActionSnapshot {
   handoff: ContinueCall | null
 }
 
+/** 当前角色快照（动态读取，支持同 Run 跨回合变化；会话级静态工具开关保持 tools/list 前缀稳定） */
+export interface McpContextSnapshot {
+  taskId: string
+  title: string
+  roleKind: HostRoleKind
+  agent?: { id: string; name: string; backend: string; role?: string; systemPrompt?: string }
+  workspaceKind: HostWorkspaceKind
+  workdir: string
+  subordinates: AgentLike[]
+  consultPeers: AgentLike[]
+  remainingRounds: number
+  currentDepth: number
+  maxDepth: number
+  spawnsSuspended: boolean
+  canConsult: boolean
+  canInvestigate: boolean
+  /** 会话级静态工具开关：供 tools/list 保持前缀稳定，避免按回合增删工具破坏 Prompt Cache */
+  hasInvestigateTool?: boolean
+  canAskUser?: boolean
+  canHandoff: boolean
+  /** 接力后继棒（canHandoff 且有 continuesFrom）才注册收官申报工具 */
+  canConcludeRelay?: boolean
+  /** 家族临时备注权限（manage/add 注册写工具；readonly/none 不注册且执行分支拒绝） */
+  familyNotePermission?: 'manage' | 'add' | 'readonly' | 'none'
+  /** 统一家族 ID（家族备注读写与脑内会议归属用） */
+  familyId?: string
+  /** 接力链坐标标签（如「第 2 棒」；家族备注作者元信息用） */
+  stageLabel?: string
+  canConveneCouncil?: boolean
+  innerCouncilBudget?: { used: number; limit: number; remaining: number }
+  availableBackends?: string[]
+  availableAgentRuntimes?: Array<{ name: string; backend: string; model?: string; role?: string }>
+  userRules?: Array<{ id: string; scope: 'global' | 'workspace'; title: string; content: string }>
+  largeRepoHint?: LargeRepoHint
+}
+
 /** 由 TaskRunner 注入给单个 Run 的 MCP 宿主上下文端口 */
 export interface McpRunBinding {
   readonly taskId: string
@@ -144,32 +189,7 @@ export interface McpRunBinding {
   /** 握手 initialize.instructions（宿主平台声明，免疫自动压缩） */
   getInstructions(): string
   /** 当前角色快照（动态读取，支持同 Run 跨回合变化） */
-  getContextSnapshot(): {
-    taskId: string
-    title: string
-    roleKind: HostRoleKind
-    agent?: { id: string; name: string; backend: string; role?: string; systemPrompt?: string }
-    workspaceKind: HostWorkspaceKind
-    workdir: string
-    subordinates: AgentLike[]
-    consultPeers: AgentLike[]
-    remainingRounds: number
-    currentDepth: number
-    maxDepth: number
-    spawnsSuspended: boolean
-    canConsult: boolean
-    canInvestigate: boolean
-    /** 会话级静态工具开关：供 tools/list 保持前缀稳定，避免按回合增删工具破坏 Prompt Cache */
-    hasInvestigateTool?: boolean
-    canAskUser?: boolean
-    canHandoff: boolean
-    canConveneCouncil?: boolean
-    innerCouncilBudget?: { used: number; limit: number; remaining: number }
-    availableBackends?: string[]
-    availableAgentRuntimes?: Array<{ name: string; backend: string; model?: string; role?: string }>
-    userRules?: Array<{ id: string; scope: 'global' | 'workspace'; title: string; content: string }>
-    largeRepoHint?: LargeRepoHint
-  }
+  getContextSnapshot(): McpContextSnapshot
   /** 异步派发子任务：内部复用 ChildSpawner，同步返回接单或具名拒因；建单超过快答窗口
    *  （大仓冷建树）则返回 pending（已受理·建单中），建单在后台继续并照常回灌 */
   askUser?(req: UserQuestionRequest): { ok: true; questionId: string } | { ok: false; error: string }
@@ -219,6 +239,14 @@ export interface McpRunBinding {
       | { ok: false; error: string; validAgents?: string[]; validBackends?: string[] }
     >
   }
+  /** 阶段接力收官申报即时留痕钩子（供渲染层输出收官卡片；接力优先，同回合 handoff 会被 runner 忽略） */
+  onConcludeRelay?: (conclusion: RelayConclusionInput) => void
+  /** 家族临时备注写端口（按 familyNotePermission 动态注册写工具；runner 侧组装 FamilyNoteActor） */
+  familyNotes?: {
+    add: (content: string) => FamilyNoteMutationResult
+    update: (noteId: string, content: string) => FamilyNoteMutationResult
+    remove: (noteId: string) => FamilyNoteMutationResult
+  }
 }
 
 interface ActiveRunEntry {
@@ -238,6 +266,8 @@ interface ActiveRunEntry {
   turnInvestigates: InvestigateCall[]
   turnHandoff: ContinueCall | null
   turnCouncils: string[]
+  /** 本回合经 MCP 提交的阶段接力收官申报（回合末由 runner 消费；接力优先时被丢弃） */
+  turnRelayConclusion: RelayConclusionInput | null
 }
 
 interface JsonRpcRequest {
@@ -432,6 +462,70 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
           thinking: { type: 'string', enum: ['off', 'low', 'medium', 'high', 'xhigh', 'max'], description: '可选：为下一阶段指定的思考强度' }
         },
         required: ['start', 'brief'],
+        additionalProperties: false
+      }
+    })
+  }
+
+  // 阶段接力收官申报：仅接力后继棒（canHandoff 且有 continuesFrom）注册；首棒/子单/会议零噪音
+  if (snap.canConcludeRelay === true) {
+    tools.push({
+      name: AGENTDECK_MCP_TOOLS.concludeRelay,
+      description: '阶段接力收官申报（接力后继棒专用）：完成当前阶段且决定不再接力时，必须调用此工具显式申报整体施工总状态与跨阶段总结，消除「做完即沉默」的歧义。status：all_done=全部施工完成 / paused=暂止待用户确认或补充凭据 / blocked=受阻未完。同回合已调用 agentdeck_handoff_phase 继续接力时不要调用本工具（以接力为准，收官申报会被忽略）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          status: { type: 'string', enum: ['all_done', 'paused', 'blocked'], description: '整体施工总状态：all_done=全部完工；paused=暂止待确认；blocked=受阻未完' },
+          summary: { type: 'string', description: '跨阶段总交付摘要（一句话到几句话，说明整条接力链最终交付了什么）' },
+          completedPhases: { type: 'array', items: { type: 'string' }, description: '可选：已完成阶段清单' },
+          remainingPhases: { type: 'array', items: { type: 'string' }, description: '可选：剩余/未完成阶段清单' }
+        },
+        required: ['status', 'summary'],
+        additionalProperties: false
+      }
+    })
+  }
+
+  // 家族临时备注写工具：按权限动态注册（readonly 脑内会议/办公室与 none 不注册，执行分支二次强校验拒绝）
+  if ((snap.familyNotePermission === 'manage' || snap.familyNotePermission === 'add') && entry.binding.familyNotes) {
+    tools.push({
+      name: AGENTDECK_MCP_TOOLS.familyNoteAdd,
+      description: snap.familyNotePermission === 'manage'
+        ? '向本 Issue 家族追加一条跨阶段/跨派单共享的临时备注：只记跨会话必须共同遵守的临时约定、关键契约与接口发现，严禁写执行流水账。用户锁定的既有条目不可改删。'
+        : '向本 Issue 家族追加一条跨会话共享的临时备注（只追加，不可修改或删除已有条目）：只记跨会话必须共同遵守的临时约定或关键接口发现，严禁写执行流水账。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          content: { type: 'string', description: '备注正文（精简、可直接执行/遵守；上限 500 字）' }
+        },
+        required: ['content'],
+        additionalProperties: false
+      }
+    })
+  }
+  if (snap.familyNotePermission === 'manage' && entry.binding.familyNotes) {
+    tools.push({
+      name: AGENTDECK_MCP_TOOLS.familyNoteUpdate,
+      description: '更新本 Issue 家族的一条临时备注（仅限非用户锁定条目；锁定条目修改会被拒绝）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          noteId: { type: 'string', description: '要更新的备注 id（见首条消息的家族临时备注块）' },
+          content: { type: 'string', description: '新的备注正文（上限 500 字）' }
+        },
+        required: ['noteId', 'content'],
+        additionalProperties: false
+      }
+    })
+    tools.push({
+      name: AGENTDECK_MCP_TOOLS.familyNoteDelete,
+      description: '删除本 Issue 家族的一条临时备注（仅限非用户锁定条目；锁定条目删除会被拒绝）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          noteId: { type: 'string', description: '要删除的备注 id（见首条消息的家族临时备注块）' }
+        },
+        required: ['noteId'],
         additionalProperties: false
       }
     })
@@ -1011,6 +1105,104 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       }
     }
 
+    case AGENTDECK_MCP_TOOLS.concludeRelay: {
+      // 执行分支二次强校验（tools/list 动态裁剪之外的第二道闸）
+      if (snap.canConcludeRelay !== true) {
+        return { isError: true, payload: { accepted: false, error: '只有阶段接力的后继棒可以申报收官（首棒、委派子单与会议会话不适用）；若全部完工请直接正常收尾。' } }
+      }
+      const status = typeof args.status === 'string' ? args.status.trim().toLowerCase() : ''
+      const summary = typeof args.summary === 'string' ? args.summary.trim() : ''
+      if (!isRelayConclusionStatus(status)) {
+        return { isError: true, payload: { accepted: false, error: 'status 必须为 "all_done"、"paused" 或 "blocked"。' } }
+      }
+      if (!summary) {
+        return { isError: true, payload: { accepted: false, error: 'summary（跨阶段总交付摘要）必须为非空字符串。' } }
+      }
+      const completedPhases = Array.isArray(args.completedPhases)
+        ? args.completedPhases.filter((item): item is string => typeof item === 'string' && item.trim().length > 0).map((item) => item.trim())
+        : undefined
+      const remainingPhases = Array.isArray(args.remainingPhases)
+        ? args.remainingPhases.filter((item): item is string => typeof item === 'string' && item.trim().length > 0).map((item) => item.trim())
+        : undefined
+      const conclusion: RelayConclusionInput = {
+        status,
+        summary,
+        ...(completedPhases?.length ? { completedPhases } : {}),
+        ...(remainingPhases?.length ? { remainingPhases } : {})
+      }
+      entry.turnRelayConclusion = conclusion
+      entry.binding.onConcludeRelay?.(conclusion)
+      return {
+        isError: false,
+        payload: {
+          accepted: true,
+          status,
+          note: status === 'all_done'
+            ? '收官申报已登记（全部施工完成）。请直接结束本回合回复，不要再调用 agentdeck_handoff_phase（接力优先于收官，同回合接力会使本申报被忽略）。'
+            : status === 'paused'
+              ? '收官申报已登记（暂止待确认）。请在回复里写清你在等什么，然后直接结束本回合回复；不要再调用 agentdeck_handoff_phase。'
+              : '收官申报已登记（受阻未完）。请在回复里写清受阻点与已尝试的规避，然后直接结束本回合回复；不要再调用 agentdeck_handoff_phase。'
+        }
+      }
+    }
+
+    case AGENTDECK_MCP_TOOLS.familyNoteAdd: {
+      const permission = snap.familyNotePermission
+      if ((permission !== 'manage' && permission !== 'add') || !entry.binding.familyNotes) {
+        return { isError: true, payload: { ok: false, code: 'forbidden', error: '当前角色对本家族临时备注没有写权限（只读或未开放）。' } }
+      }
+      const content = typeof args.content === 'string' ? args.content.trim() : ''
+      if (!content) {
+        return { isError: true, payload: { ok: false, code: 'invalid-input', error: 'content（备注正文）必须为非空字符串。' } }
+      }
+      const res = entry.binding.familyNotes.add(content)
+      if (!res.ok) {
+        return { isError: true, payload: { ok: false, code: res.code, error: res.error ?? '写入家族临时备注失败。' } }
+      }
+      return {
+        isError: false,
+        payload: {
+          ok: true,
+          noteId: res.note?.id,
+          version: res.snapshot?.version,
+          note: '家族临时备注已登记，同家族的跨阶段会话会在后续回合自动看到。'
+        }
+      }
+    }
+
+    case AGENTDECK_MCP_TOOLS.familyNoteUpdate: {
+      const permission = snap.familyNotePermission
+      if (permission !== 'manage' || !entry.binding.familyNotes) {
+        return { isError: true, payload: { ok: false, code: 'forbidden', error: '修改家族临时备注需要家族负责人权限（委派子单只可追加，只读会话不可写）。' } }
+      }
+      const noteId = typeof args.noteId === 'string' ? args.noteId.trim() : ''
+      const content = typeof args.content === 'string' ? args.content.trim() : ''
+      if (!noteId || !content) {
+        return { isError: true, payload: { ok: false, code: 'invalid-input', error: 'noteId 与 content 均必须为非空字符串。' } }
+      }
+      const res = entry.binding.familyNotes.update(noteId, content)
+      if (!res.ok) {
+        return { isError: true, payload: { ok: false, code: res.code, error: res.error ?? '更新家族临时备注失败。' } }
+      }
+      return { isError: false, payload: { ok: true, noteId: res.note?.id ?? noteId, version: res.snapshot?.version } }
+    }
+
+    case AGENTDECK_MCP_TOOLS.familyNoteDelete: {
+      const permission = snap.familyNotePermission
+      if (permission !== 'manage' || !entry.binding.familyNotes) {
+        return { isError: true, payload: { ok: false, code: 'forbidden', error: '删除家族临时备注需要家族负责人权限（委派子单只可追加，只读会话不可写）。' } }
+      }
+      const noteId = typeof args.noteId === 'string' ? args.noteId.trim() : ''
+      if (!noteId) {
+        return { isError: true, payload: { ok: false, code: 'invalid-input', error: 'noteId 必须为非空字符串。' } }
+      }
+      const res = entry.binding.familyNotes.remove(noteId)
+      if (!res.ok) {
+        return { isError: true, payload: { ok: false, code: res.code, error: res.error ?? '删除家族临时备注失败。' } }
+      }
+      return { isError: false, payload: { ok: true, deletedId: noteId, version: res.snapshot?.version } }
+    }
+
     case AGENTDECK_MCP_TOOLS.memoryRead: {
       if (!entry.binding.workspaceMemory) {
         return { isError: true, payload: { ok: false, error: '当前任务未挂载工作区记忆端口。' } }
@@ -1391,7 +1583,8 @@ export class McpDelegationServer {
       turnConsults: [],
       turnInvestigates: [],
       turnHandoff: null,
-      turnCouncils: []
+      turnCouncils: [],
+      turnRelayConclusion: null
     }
     this.runsByToken.set(token, entry)
     this.tokenByTaskId.set(binding.taskId, token)
@@ -1414,6 +1607,7 @@ export class McpDelegationServer {
       existing.turnInvestigates = []
       existing.turnHandoff = null
       existing.turnCouncils = []
+      existing.turnRelayConclusion = null
       return { serverName: AGENTDECK_MCP_SERVER_NAME, url: this.baseUrl, token: existing.token, toolNames: buildToolDefinitions(existing).map((t) => t.name) }
     }
     return this.registerRun(binding)
@@ -1479,7 +1673,17 @@ export class McpDelegationServer {
     entry.turnConsults = []
     entry.turnInvestigates = []
     entry.turnHandoff = null
+    entry.turnRelayConclusion = null
     return snapshot
+  }
+
+  /** 只取出并清空本回合的阶段接力收官申报（接力优先：同回合 handoff 生效时调用方应丢弃返回值） */
+  drainRelayConclusion(taskId: string, runId?: string): RelayConclusionInput | null {
+    const entry = this.getEntry(taskId, runId)
+    if (!entry) return null
+    const out = entry.turnRelayConclusion
+    entry.turnRelayConclusion = null
+    return out
   }
 
   /** 只取出并清空本回合审核与评估台账（委派循环每轮使用，不提前清掉 consult/investigate/handoff） */
