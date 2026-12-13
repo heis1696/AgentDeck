@@ -618,21 +618,45 @@
 }
 
 .us-sub-windows { display: flex; flex-direction: column; gap: 8px; }
-/* 剩余电量条窗口：顶行（名称+重置）→ 电量条 → 同侧双标（左=剩余 / 右=已用） */
+/* 双段对冲电量条窗口：顶行（名称+重置）→ 左右对冲条（左=剩余 / 右=已用斜纹）→ 同侧双标 */
 .us-sub-win { display: flex; flex-direction: column; gap: 5px; }
 .us-sub-win-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: var(--text-micro); }
 .us-sub-win-label { color: var(--text); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .us-sub-win-reset { color: var(--text-faint); flex: none; }
-.us-sub-bar { position: relative; height: 8px; border-radius: var(--radius-pill); background: var(--bg-hover); overflow: hidden; }
+.us-sub-bar {
+  position: relative; display: flex; align-items: stretch; gap: 2px;
+  height: 8px; border-radius: var(--radius-pill); background: var(--bg-hover); overflow: hidden;
+}
 .us-sub-bar.is-empty { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-failed) 42%, transparent); }
-.us-sub-bar i { display: block; height: 100%; border-radius: inherit; transition: width var(--duration-base) var(--ease-out); }
-.us-sub-bar i.is-ok { background: var(--status-done); }
-.us-sub-bar i.is-notice { background: var(--accent); }
-.us-sub-bar i.is-warn { background: var(--status-queued); }
-.us-sub-bar i.is-bad { background: var(--status-failed); }
-/* 三档剩余阈值微刻度线（只画已启用档位） */
+.us-sub-bar-rem {
+  display: block; flex: 0 1 auto; min-width: 3px; height: 100%;
+  border-radius: var(--radius-pill) 2px 2px var(--radius-pill);
+  transition: width var(--duration-base) var(--ease-out);
+}
+.us-sub-bar-rem.is-full { border-radius: var(--radius-pill); }
+.us-sub-bar-rem.is-zero { display: none; min-width: 0; }
+.us-sub-bar-rem.is-ok { background: var(--status-done); }
+.us-sub-bar-rem.is-notice { background: var(--accent); }
+.us-sub-bar-rem.is-warn { background: var(--status-queued); }
+.us-sub-bar-rem.is-bad { background: var(--status-failed); }
+/* 右侧已用对冲段：珊瑚暖红 + 45° 斜纹消费纹理，在深浅主题与四档剩余色下均清晰可辨 */
+.us-sub-bar-used {
+  display: block; flex: 0 1 auto; min-width: 3px; height: 100%;
+  border-radius: 2px var(--radius-pill) var(--radius-pill) 2px;
+  background:
+    repeating-linear-gradient(
+      -45deg,
+      color-mix(in srgb, var(--status-failed) 28%, transparent) 0 4px,
+      transparent 4px 8px
+    ),
+    color-mix(in srgb, var(--status-failed) 46%, var(--bg-hover));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-failed) 34%, transparent);
+  transition: width var(--duration-base) var(--ease-out);
+}
+.us-sub-bar-used.is-full { border-radius: var(--radius-pill); }
+/* 三档剩余阈值微刻度线（只画已启用档位，浮于双段上方） */
 .us-sub-bar-mark {
-  position: absolute; top: 0; bottom: 0; width: 1.5px; transform: translateX(-50%);
+  position: absolute; top: 0; bottom: 0; width: 1.5px; z-index: 2; transform: translateX(-50%);
   pointer-events: none;
 }
 .us-sub-bar-mark.is-tier1 { background: color-mix(in srgb, var(--accent) 55%, transparent); }
@@ -648,8 +672,12 @@
 .us-sub-rem.is-notice { color: var(--accent); }
 .us-sub-rem.is-warn { color: var(--status-queued); }
 .us-sub-rem.is-bad { color: var(--status-failed); }
-.us-sub-used { font-family: var(--font-mono); color: var(--text-dim); }
-.us-sub-used small { color: var(--text-faint); margin-left: 4px; }
+.us-sub-used { display: inline-flex; align-items: center; gap: 5px; font-family: var(--font-mono); color: var(--text-dim); }
+.us-sub-used i {
+  width: 6px; height: 6px; border-radius: 50%; flex: none;
+  background: color-mix(in srgb, var(--status-failed) 76%, var(--text-dim));
+}
+.us-sub-used small { color: var(--text-faint); margin-left: 2px; }
 
 .us-sub-credits {
   display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;

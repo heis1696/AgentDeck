@@ -172,6 +172,7 @@ try {
   const claude5hBar = claudeCard.querySelector('.qw-bar')
   assert.ok(claude5hBar, '窗口渲染电量条')
   assert.equal(claude5hBar.querySelector('i').style.width, '15%', '填色宽度 = 剩余百分比（15%）')
+  assert.equal(claude5hBar.querySelector('.qw-bar-used')?.style.width, '85%', '对冲已用段宽度 = 已用百分比（85%）')
   assert.ok(claude5hBar.querySelector('i.is-warn'), '剩余 15% 落在二档段位（琥珀条）')
   const claude5hWin = claude5hBar.closest('.qw-win')
   assert.ok(claude5hWin.textContent.includes('剩余 15%'), '同侧双标：剩余 15%')

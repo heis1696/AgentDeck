@@ -430,19 +430,34 @@ export function QuotaWidgetApp() {
         {account.quota?.windows.length ? (
           <div className="qw-windows">
             {account.quota.windows.map((w) => {
-              // 与主窗 100% 同一口径：剩余电量条（填色宽度=剩余）+ 三档刻度 + 同侧双标
+              // 与主窗 100% 同一口径：双段对冲电量条（左=剩余，右=已用）+ 三档刻度 + 同侧双标
               const rem = quotaWindowRemaining(w)
               const used = quotaWindowUsed(w)
               const tone = quotaBarTone(w, alertTiers)
               const resetText = w.resetLabel ?? formatResetCountdown(w.resetAt)
+              const remPct = rem !== null ? Math.min(100, Math.max(0, rem)) : 0
+              const usedPct = used !== null ? Math.min(100, Math.max(0, used)) : (rem !== null ? Math.max(0, 100 - remPct) : 0)
+              const remWidth = remPct > 0 ? Math.max(3, remPct) : 0
+              const usedWidth = usedPct > 0 ? Math.max(3, usedPct) : 0
+              const hasBoth = remPct > 0 && usedPct > 0
               return (
                 <div className="qw-win" key={w.id}>
                   <div className="qw-win-top">
                     <span className="qw-win-label">{w.label}</span>
                     {resetText ? <span className="qw-win-reset">{resetText}</span> : null}
                   </div>
-                  <div className={`qw-bar${rem === 0 ? ' is-empty' : ''}`}>
-                    <i className={tone} style={{ width: `${rem !== null ? Math.min(100, Math.max(rem > 0 ? 3 : 0, rem)) : 0}%` }} />
+                  <div className={`qw-bar${rem === 0 ? ' is-empty' : ''}${hasBoth ? ' is-split' : ''}`}>
+                    <i
+                      className={`qw-bar-rem ${tone}${remPct === 0 ? ' is-zero' : ''}${remPct > 0 && usedPct === 0 ? ' is-full' : ''}`}
+                      style={{ width: `${remWidth}%` }}
+                    />
+                    {usedPct > 0 ? (
+                      <span
+                        className={`qw-bar-used${remPct === 0 ? ' is-full' : ''}`}
+                        style={{ width: `${usedWidth}%` }}
+                        aria-hidden="true"
+                      />
+                    ) : null}
                     {QUOTA_ALERT_LEVELS.map((level) => (
                       alertTiers[level].enabled ? (
                         <span
@@ -460,6 +475,7 @@ export function QuotaWidgetApp() {
                       {rem !== null ? `剩余 ${rem}%` : '剩余 —'}
                     </span>
                     <span className="qw-used">
+                      <i aria-hidden="true" />
                       {used !== null ? `已用 ${used}%` : '已用 —'}
                       {w.used !== undefined && w.limit !== undefined ? <small>({w.used}/{w.limit})</small> : null}
                     </span>

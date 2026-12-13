@@ -269,6 +269,7 @@ try {
     assert.ok(win, `剩余 ${rem}% 窗口渲染`)
     assert.ok(win.querySelector(`.us-sub-bar i.${tone}`), `剩余 ${rem}% 电量条为 ${tone} 档色`)
     assert.equal(win.querySelector('.us-sub-bar i').style.width, `${rem}%`, `剩余 ${rem}% → 填色宽度 ${rem}%`)
+    assert.equal(win.querySelector('.us-sub-bar .us-sub-bar-used')?.style.width, `${100 - rem}%`, `已用 ${100 - rem}% → 对冲已用段宽度 ${100 - rem}%`)
     assert.ok(win.querySelector(`.us-sub-rem.${tone}`), `剩余标随档位着色（${tone}）`)
     assert.ok(win.querySelector('.us-sub-used').textContent.includes(`已用 ${100 - rem}%`), `已用侧标同时可见（${100 - rem}%）`)
   }

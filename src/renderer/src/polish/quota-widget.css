@@ -324,28 +324,72 @@ html.is-quota-widget #root { height: 100vh; }
 .qw-rem.is-notice { color: var(--accent); }
 .qw-rem.is-warn { color: var(--status-queued); }
 .qw-rem.is-bad { color: var(--status-failed); }
-.qw-used { font-family: var(--font-mono); color: var(--text-dim); white-space: nowrap; }
-.qw-used small { color: var(--text-faint); margin-left: 3px; }
+.qw-used {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--font-mono);
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+.qw-used i {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  flex: none;
+  background: color-mix(in srgb, var(--status-failed) 76%, var(--text-dim));
+}
+.qw-used small { color: var(--text-faint); margin-left: 2px; }
 
-/* 6px 圆角剩余电量条：语义色填充（宽度=剩余）+ 三档阈值微刻度线 */
+/* 7px 圆角双段对冲电量条：左段剩余（四档语义色）◀▶ 右段已用（珊瑚斜纹）+ 三档阈值微刻度线 */
 .qw-bar {
   position: relative;
-  height: 6px;
-  border-radius: 6px;
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  height: 7px;
+  border-radius: var(--radius-pill);
   background: var(--bg-hover);
   overflow: hidden;
 }
 .qw-bar.is-empty { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-failed) 42%, transparent); }
-.qw-bar i { display: block; height: 100%; border-radius: inherit; transition: width var(--duration-base) var(--ease-out); }
-.qw-bar i.is-ok { background: var(--status-done); }
-.qw-bar i.is-notice { background: var(--accent); }
-.qw-bar i.is-warn { background: var(--status-queued); }
-.qw-bar i.is-bad { background: var(--status-failed); }
+.qw-bar-rem {
+  display: block;
+  flex: 0 1 auto;
+  min-width: 3px;
+  height: 100%;
+  border-radius: var(--radius-pill) 2px 2px var(--radius-pill);
+  transition: width var(--duration-base) var(--ease-out);
+}
+.qw-bar-rem.is-full { border-radius: var(--radius-pill); }
+.qw-bar-rem.is-zero { display: none; min-width: 0; }
+.qw-bar-rem.is-ok { background: var(--status-done); }
+.qw-bar-rem.is-notice { background: var(--accent); }
+.qw-bar-rem.is-warn { background: var(--status-queued); }
+.qw-bar-rem.is-bad { background: var(--status-failed); }
+.qw-bar-used {
+  display: block;
+  flex: 0 1 auto;
+  min-width: 3px;
+  height: 100%;
+  border-radius: 2px var(--radius-pill) var(--radius-pill) 2px;
+  background:
+    repeating-linear-gradient(
+      -45deg,
+      color-mix(in srgb, var(--status-failed) 28%, transparent) 0 4px,
+      transparent 4px 8px
+    ),
+    color-mix(in srgb, var(--status-failed) 46%, var(--bg-hover));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-failed) 34%, transparent);
+  transition: width var(--duration-base) var(--ease-out);
+}
+.qw-bar-used.is-full { border-radius: var(--radius-pill); }
 .qw-bar-mark {
   position: absolute;
   top: 0;
   bottom: 0;
   width: 1.5px;
+  z-index: 2;
   transform: translateX(-50%);
   pointer-events: none;
 }

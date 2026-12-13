@@ -988,19 +988,34 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
                               {acc.quota?.windows.length ? (
                                 <div className="us-sub-windows">
                                   {acc.quota.windows.map((w) => {
-                                    // 剩余电量条：填色宽度 = 剩余百分比；与已用底槽互补，双标同侧对齐
+                                    // 双段对冲电量条：左段彩色 = 剩余百分比，右段珊瑚斜纹 = 已用百分比，中间切缝对冲，双标同侧对齐
                                     const rem = quotaWindowRemaining(w)
                                     const used = quotaWindowUsed(w)
                                     const tone = quotaBarTone(w, state.alertTiers)
                                     const resetText = w.resetLabel ?? formatResetCountdown(w.resetAt)
+                                    const remPct = rem !== null ? Math.min(100, Math.max(0, rem)) : 0
+                                    const usedPct = used !== null ? Math.min(100, Math.max(0, used)) : (rem !== null ? Math.max(0, 100 - remPct) : 0)
+                                    const remWidth = remPct > 0 ? Math.max(3, remPct) : 0
+                                    const usedWidth = usedPct > 0 ? Math.max(3, usedPct) : 0
+                                    const hasBoth = remPct > 0 && usedPct > 0
                                     return (
                                       <div className="us-sub-win" key={w.id}>
                                         <div className="us-sub-win-top">
                                           <span className="us-sub-win-label">{w.label}</span>
                                           {resetText ? <span className="us-sub-win-reset">{resetText}</span> : null}
                                         </div>
-                                        <div className={`us-sub-bar${rem === 0 ? ' is-empty' : ''}`}>
-                                          <i className={tone} style={{ width: `${rem !== null ? Math.min(100, Math.max(rem > 0 ? 3 : 0, rem)) : 0}%` }} />
+                                        <div className={`us-sub-bar${rem === 0 ? ' is-empty' : ''}${hasBoth ? ' is-split' : ''}`}>
+                                          <i
+                                            className={`us-sub-bar-rem ${tone}${remPct === 0 ? ' is-zero' : ''}${remPct > 0 && usedPct === 0 ? ' is-full' : ''}`}
+                                            style={{ width: `${remWidth}%` }}
+                                          />
+                                          {usedPct > 0 ? (
+                                            <span
+                                              className={`us-sub-bar-used${remPct === 0 ? ' is-full' : ''}`}
+                                              style={{ width: `${usedWidth}%` }}
+                                              aria-hidden="true"
+                                            />
+                                          ) : null}
                                           {QUOTA_ALERT_LEVELS.map((level) => (
                                             state.alertTiers[level].enabled ? (
                                               <span
@@ -1018,6 +1033,7 @@ export function SubscriptionPanel({ state, extraActions, standalone = false }: {
                                             {rem !== null ? `剩余 ${rem}%` : '剩余 —'}
                                           </span>
                                           <span className="us-sub-used">
+                                            <i aria-hidden="true" />
                                             {used !== null ? `已用 ${used}%` : '已用 —'}
                                             {w.used !== undefined && w.limit !== undefined ? <small>({w.used}/{w.limit})</small> : null}
                                           </span>
