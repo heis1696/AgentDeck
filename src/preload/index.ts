@@ -422,6 +422,7 @@ const api: AgentDeckApi = {
       ipcRenderer.on('family-notes:deleted', listener)
       return () => ipcRenderer.removeListener('family-notes:deleted', listener)
     }
+  },
   quotaWidget: {
     getState: (): Promise<QuotaWidgetState> => invoke('quota-widget:state'),
     open: (): Promise<QuotaWidgetState> => invoke('quota-widget:open'),
