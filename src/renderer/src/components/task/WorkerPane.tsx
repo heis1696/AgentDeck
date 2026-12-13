@@ -24,6 +24,7 @@ import { FOLLOW_EPSILON, TurnTimeline } from './TurnTimeline'
 import { BackgroundWaitBanner } from './BackgroundWaitBanner'
 import { PermissionPrompt } from './PermissionPrompt'
 import { InterruptDialog } from './InterruptDialog'
+import { ContextWindowBadge } from './ContextWindowMonitor'
 import { resolveWorkerExecution, type WorkerExecution } from './workerExecution'
 
 export type { WorkerExecution } from './workerExecution'
@@ -185,6 +186,7 @@ function WorkerDetail({ task, onOpen, readOnly, dockRootId, execution }: { task:
         <span className="worker-pane-backend">{task.backend}</span>
         <span className="worker-pane-item" title={timeTitle}><Clock size={11} aria-hidden="true" /> <ElapsedTime startedAt={startedAt} endedAt={effectiveEndedAt} running={running} /></span>
         <span className="worker-pane-item">{turns.length} 回合</span>
+        {!readOnly && task.contextUsage && <ContextWindowBadge contextUsage={task.contextUsage} backend={task.backend} />}
         {!readOnly && task.usage && (() => {
           const io = (task.usage.inputTokens || 0) + (task.usage.outputTokens || 0)
           const total = Math.max(task.usage.totalTokens || 0, io)

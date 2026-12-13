@@ -647,6 +647,47 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     onSentFollowUp()
     refreshEvents()
   }, [onSentFollowUp, refreshEvents, rootId])
+  // 会话上下文窗口：主动压缩 / 从上下文预警直接发起接力（按目标任务 id 记 busy，输入框与抽屉共用同一态）
+  const [compactingTaskId, setCompactingTaskId] = useState<string | null>(null)
+  const handleCompactSession = useCallback(async (targetTaskId: string) => {
+    if (compactingTaskId) return
+    setCompactingTaskId(targetTaskId)
+    try {
+      const res = await taskService.compactSession(targetTaskId)
+      if (!res.ok) {
+        ui.toast.error(`压缩失败：${res.error ?? '未知错误'}`)
+        return
+      }
+      const before = typeof res.beforeTokens === 'number' ? res.beforeTokens : undefined
+      const after = typeof res.afterTokens === 'number' ? res.afterTokens : undefined
+      ui.toast.success(
+        before !== undefined && after !== undefined
+          ? `已压缩会话上下文：${before.toLocaleString()} → ${after.toLocaleString()} tokens`
+          : '已压缩会话上下文，窗口占用已释放'
+      )
+      void refreshEvents()
+    } catch (error) {
+      ui.toast.error(`压缩失败：${error instanceof Error ? error.message : String(error)}`)
+    } finally {
+      setCompactingTaskId(null)
+    }
+  }, [compactingTaskId, refreshEvents])
+  const handleCompactRootSession = useCallback(() => handleCompactSession(rootId), [handleCompactSession, rootId])
+  const handleCompactFocusedSession = useCallback(() => handleCompactSession(focusedTask.id), [focusedTask.id, handleCompactSession])
+  const handleRelayFromContext = useCallback(async () => {
+    const res = await taskService.followUp(
+      rootId,
+      '当前会话上下文占用较高，请基于已完成进展生成完整交接简报并接力到下一阶段继续推进。',
+      { relay: true, wait: false }
+    )
+    if (!res.ok) {
+      ui.toast.error(`接力失败：${res.error ?? '未知错误'}`)
+      return
+    }
+    ui.toast.info('已发起接力请求，交接简报生成后将创建或启动下一阶段')
+    onSentFollowUp()
+    void refreshEvents()
+  }, [onSentFollowUp, refreshEvents, rootId])
   const handleFocusComposer = useCallback(() => {
     document.querySelector<HTMLTextAreaElement>('.wb-stage .followup textarea')?.focus()
   }, [])
@@ -1443,6 +1484,11 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
             rootPendingFollowUps={rootTask.pendingFollowUps ?? EMPTY_PENDING_FOLLOWUPS}
             rootHasPendingQuestion={rootTask.pendingQuestion?.status === 'pending'}
             rootHasHandoff={Boolean(handoffSuccessor)}
+            rootContextUsage={rootTask.contextUsage}
+            rootUsage={rootTask.usage}
+            compacting={compactingTaskId === rootId}
+            onCompactSession={handleCompactRootSession}
+            onRelayFromContext={handleRelayFromContext}
             agents={agents}
             skills={skills}
             onSentFollowUp={onSentFollowUp}
@@ -1485,6 +1531,8 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
           initialPropsFocus={propsFocus}
           restoreFocusRef={lastDrawerTriggerRef}
           focusTabSeq={drawerFocusSeq}
+          compacting={compactingTaskId === focusedTask.id}
+          onCompactSession={handleCompactFocusedSession}
           onTabChange={switchDrawerFromInside}
           onClose={() => setDrawerTab(null)}
           onOpenTask={onSelect}
