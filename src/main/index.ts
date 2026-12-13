@@ -998,6 +998,7 @@ const initMain = async (): Promise<void> => {
     hotUpdater = new HotUpdater({
       getWindow: () => mainWindow,
       isMainIdle: () => runner.isIdle(),
+      getBusyReasons: () => runner.describeBusyReasons(),
       relaunchForUpdate: (version) => {
         quitting = true
         // 剥离上一轮热更参数再补新值：逐轮累积会让后续实例带着一堆陈旧的

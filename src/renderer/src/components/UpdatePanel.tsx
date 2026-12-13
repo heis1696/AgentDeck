@@ -50,6 +50,11 @@ function fmtBytes(n: number): string {
   return `${v >= 100 ? Math.round(v) : v.toFixed(1)} ${units[i]}`
 }
 
+function formatBusyReasons(reasons?: string[]): string {
+  if (!reasons?.length) return ''
+  return `${reasons.slice(0, 3).join('；')}${reasons.length > 3 ? ` 等 ${reasons.length} 项` : ''}`
+}
+
 /**
  * 免安装热更：版本快照 + 手动检查/应用/回退 + feed 基址（留空 = 内置 DEFAULT_FEED_BASE）。
  *
@@ -196,7 +201,8 @@ export function UpdatePanel() {
       const next = await bridge.updates.getState().catch(() => null)
       if (next) setState(next)
       if (next?.phase === 'staged') {
-        ui.toast.info(`新版本${next.stagedVersion ? ` v${next.stagedVersion}` : ''}已下载就绪，当前有任务在运行，空闲后可立即应用`)
+        const busyDetail = formatBusyReasons(next.busyReasons)
+        ui.toast.info(`新版本${next.stagedVersion ? ` v${next.stagedVersion}` : ''}已下载就绪，当前有任务在运行${busyDetail ? `（${busyDetail}）` : ''}，空闲后可立即应用`)
       } else if (!(next?.justAppliedVersion && next.postUpdateStatus === 'complete')) {
         ui.toast.success('更新已触发，应用即将重启完成生效')
       }
@@ -305,10 +311,10 @@ export function UpdatePanel() {
           </p>
         )}
         {state?.channel === 'payload' && state?.phase === 'staged' && state.stagedVersion && (
-          <p className="hint" data-update-payload-staged>新版本 v{state.stagedVersion} 已下载并校验就绪，因当前有任务正在执行暂未重启；任务结束后点「开始更新」立即应用，或空闲退出时自动生效。</p>
+          <p className="hint" data-update-payload-staged>新版本 v{state.stagedVersion} 已下载并校验就绪，因当前有任务正在执行暂未重启{state.busyReasons?.length ? `（阻塞项：${formatBusyReasons(state.busyReasons)}）` : ''}；任务结束后点「开始更新」立即应用，或空闲退出时自动生效。</p>
         )}
         {state?.channel === 'shell' && state?.phase === 'staged' && state.stagedVersion && (
-          <p className="hint">应用更新 v{state.stagedVersion} 已下载并校验就绪，因当前有任务正在执行未自动重启；任务结束后点下方按钮即可完成替换并重启。</p>
+          <p className="hint" data-update-shell-staged>应用更新 v{state.stagedVersion} 已下载并校验就绪，因当前有任务正在执行未自动重启{state.busyReasons?.length ? `（阻塞项：${formatBusyReasons(state.busyReasons)}）` : ''}；任务结束后点下方按钮即可完成替换并重启。</p>
         )}
         <div className="row">
           <button className="btn" disabled={disableOps} onClick={() => void checkNow()}>

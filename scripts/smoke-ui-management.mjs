@@ -308,14 +308,15 @@ const realSettingsGet = api.settings.get
   assert.equal(host.textContent.includes('已是最新'), false, '完成态文案同样不使用禁词')
   await unmount()
 
-  api.updates.getState = async () => ({ ...baseState, phase: 'staged', channel: 'payload', stagedVersion: '0.23.0', available: {} })
+  api.updates.getState = async () => ({ ...baseState, phase: 'staged', channel: 'payload', stagedVersion: '0.23.0', available: {}, busyReasons: ['运行中任务「排查热更」（后台任务）'] })
   await mount(UpdatePanel)
   assert(host.querySelector('[data-update-payload-staged]').textContent.includes('0.23.0'), '载荷忙态暂存提示可见')
+  assert(host.querySelector('[data-update-payload-staged]').textContent.includes('运行中任务「排查热更」（后台任务）'), '载荷忙态暂存提示透出具体阻塞项')
   const stagedApplyBtn = button('开始更新')
   assert.equal(stagedApplyBtn.disabled, false, '载荷已暂存时「开始更新」仍可点')
   const toastBeforeStaged = toasts.length
   await click(stagedApplyBtn, '忙态下点击应用')
-  assert.equal(toasts.slice(toastBeforeStaged).some((item) => item.kind === 'info' && item.text.includes('当前有任务在运行')), true, '忙态应用后给出排队提示而非误报已触发重启')
+  assert.equal(toasts.slice(toastBeforeStaged).some((item) => item.kind === 'info' && item.text.includes('当前有任务在运行') && item.text.includes('运行中任务「排查热更」（后台任务）')), true, '忙态应用后给出排队提示并附带阻塞原因，不误报已触发重启')
   await unmount()
   console.log('PASS UpdatePanel：检查前保存、应用门控、连点去重、无更新结论、失败保留草稿')
 
