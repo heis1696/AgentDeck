@@ -188,4 +188,143 @@ ok(!!new IssueStore(createDir).get(pendingIssue.id), 'background projection retr
 const sameIssue = createHandler(null, { title: 'IPC projection fault', description: 'already committed', startNow: false, requestId: 'ipc-once' })
 ok(createCount === 1 && sameIssue.id === pendingIssue.id && new IssueStore(createDir).list().length === 1, 'idempotent issues:create does not create a second Task or Issue')
 
+/* -------- 回归 A：结构/模式回填（familyId / fork / 委派标签 / parentIssueId）不得刷新 updatedAt -------- */
+{
+  const DAY = 86_400_000
+  const now = Date.now()
+  const tenDaysAgo = now - 10 * DAY
+  const historyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-issues-backfill-a-'))
+  const historyFile = path.join(historyDir, 'issues', 'index.json')
+  fs.mkdirSync(path.join(historyDir, 'issues'), { recursive: true })
+  // 0673b63 之前的合法历史卡：updatedAt 就是任务收尾时间（10 天前），尚无 familyId/fork/父链
+  fs.writeFileSync(historyFile, JSON.stringify({
+    issues: [{
+      id: 'iss_t_backfill', identifier: 'YOU-10', title: 'Historical card', description: 'old prompt',
+      status: 'in_review', priority: 'high', labels: [], position: 1, createdBy: 'user',
+      createdAt: tenDaysAgo - 1000, updatedAt: tenDaysAgo, taskId: 't_backfill'
+    }],
+    runs: [], comments: [], nextIdentifier: 11
+  }))
+  const historyStore = new IssueStore(historyDir)
+  const parentTask = {
+    id: 't_parent', title: 'Parent card', prompt: 'parent prompt', workdir: '', backend: 'zcode',
+    status: 'done', createdAt: tenDaysAgo - 3_600_000, startedAt: tenDaysAgo - 1_800_000, endedAt: tenDaysAgo - 900_000, eventCount: 1
+  }
+  const historyTask = {
+    id: 't_backfill', issueId: 'iss_t_backfill', parentTaskId: 't_parent',
+    title: 'Historical card', prompt: 'old prompt', workdir: '', backend: 'zcode', status: 'done',
+    createdAt: tenDaysAgo - 1000, startedAt: tenDaysAgo - 500, endedAt: tenDaysAgo, eventCount: 2,
+    forkedFromIssueId: 'iss_fork_source', forkedFromTaskId: 't_fork_source', forkMode: 'snapshot'
+  }
+  historyStore.sync([parentTask, historyTask])
+  const projected = historyStore.get('iss_t_backfill')
+  ok(projected.familyId === 'iss_t_parent', '回归 A：familyId 结构回填生效（沿 parentTaskId 归入根家族）')
+  ok(projected.forkedFromIssueId === 'iss_fork_source' && projected.forkedFromTaskId === 't_fork_source' && projected.forkMode === 'snapshot', '回归 A：fork 结构字段回填生效')
+  ok(projected.labels.includes('委派') && projected.createdBy === 'agent', '回归 A：委派标签 / createdBy 结构回填生效')
+  ok(projected.parentIssueId === 'iss_t_parent', '回归 A：parentIssueId 父链回填生效')
+  ok(projected.updatedAt === tenDaysAgo, '回归 A：结构/模式回填绝不刷新 updatedAt（保持 10 天前原值，不被刷成 Date.now()）')
+  const followUpAt = tenDaysAgo + 2 * DAY
+  historyStore.sync([parentTask, historyTask, {
+    ...historyTask, id: 't_backfill_followup', createdAt: followUpAt, startedAt: followUpAt + 500,
+    endedAt: undefined, status: 'running', result: undefined, runId: 'run_backfill_followup'
+  }])
+  ok(historyStore.get('iss_t_backfill').updatedAt === followUpAt + 500, '回归 A：新增实时任务正常推进 updatedAt 到新任务时间戳')
+}
+
+/* -------- 回归 B：被 0673b63 批量刷脏的存量 updatedAt 一次性无损恢复 -------- */
+{
+  const DAY = 86_400_000
+  const HOUR = 3_600_000
+  const now = Date.now()
+  const pollutedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-issues-backfill-b-'))
+  const pollutedFile = path.join(pollutedDir, 'issues', 'index.json')
+  fs.mkdirSync(path.join(pollutedDir, 'issues'), { recursive: true })
+  fs.mkdirSync(path.join(pollutedDir, 'tasks'), { recursive: true })
+  const makeTask = (id, issueId, title, activityAt) => ({
+    id, issueId, title, prompt: title, workdir: '', backend: 'fake', status: 'done',
+    createdAt: activityAt - 3_600_000, startedAt: activityAt - 1_800_000, endedAt: activityAt, eventCount: 2
+  })
+  const burstBase = now - 400
+  // 4 条 5–15 天前完成的历史卡：updatedAt 全被同一批量投影刷进 50ms 窗口
+  const burstSpecs = [
+    { id: 'iss_b_1', taskId: 't_b_1', age: 5, statusOverride: 'done', priority: 'high' },
+    { id: 'iss_b_2', taskId: 't_b_2', age: 7 },
+    { id: 'iss_b_3', taskId: 't_b_3', age: 10 },
+    { id: 'iss_b_4', taskId: 't_b_4', age: 15 }
+  ]
+  const seededIssues = []
+  const seededTasks = []
+  const expected = new Map()
+  burstSpecs.forEach((spec, index) => {
+    const title = `历史卡 ${index + 1}`
+    const derivedActivityAt = now - spec.age * DAY
+    seededIssues.push({
+      id: spec.id, identifier: `YOU-${index + 10}`, title, description: title,
+      status: spec.statusOverride ?? 'in_review',
+      ...(spec.statusOverride ? { statusOverride: spec.statusOverride } : {}),
+      priority: spec.priority ?? 'none',
+      labels: ['委派'], position: index + 1, createdBy: 'user',
+      createdAt: derivedActivityAt - 3_600_000,
+      updatedAt: burstBase + index * 12,
+      taskId: spec.taskId
+    })
+    seededTasks.push(makeTask(spec.taskId, spec.id, title, derivedActivityAt))
+    expected.set(spec.id, derivedActivityAt)
+  })
+  // 簇内第 3 条还带一条晚于任务收尾 45 分钟的人工评论：真实活动基线必须取评论时间
+  const commentActivityAt = now - 10 * DAY + 45 * 60_000
+  expected.set('iss_b_3', commentActivityAt)
+  const seededComments = [{
+    id: 'com_b_3', issueId: 'iss_b_3', author: { type: 'user', id: 'user' },
+    content: '人工补的跟进评论', reactions: [], createdAt: commentActivityAt
+  }]
+  // 2 小时前独立被人工设过 statusOverride 的旧卡：不在突发簇，人工时间戳必须保留
+  const manualUpdatedAt = now - 2 * HOUR
+  const manualTitle = '人工改过的旧卡'
+  seededIssues.push({
+    id: 'iss_b_manual', identifier: 'YOU-30', title: manualTitle, description: manualTitle,
+    status: 'done', statusOverride: 'done', priority: 'none', labels: ['委派'],
+    position: 30, createdBy: 'user', createdAt: now - 6 * DAY - 3_600_000,
+    updatedAt: manualUpdatedAt, taskId: 't_b_manual'
+  })
+  seededTasks.push(makeTask('t_b_manual', 'iss_b_manual', manualTitle, now - 6 * DAY))
+  // 无人工编辑痕迹的孤立疑似刷脏旧卡（不在任何突发簇内）
+  const orphanDerivedActivityAt = now - 8 * DAY
+  const orphanTitle = '无人工痕迹的疑似刷脏卡'
+  seededIssues.push({
+    id: 'iss_b_orphan', identifier: 'YOU-31', title: orphanTitle, description: orphanTitle,
+    status: 'in_review', priority: 'none', labels: ['委派'],
+    position: 31, createdBy: 'user', createdAt: orphanDerivedActivityAt - 3_600_000,
+    updatedAt: now - 3 * HOUR, taskId: 't_b_orphan'
+  })
+  seededTasks.push(makeTask('t_b_orphan', 'iss_b_orphan', orphanTitle, orphanDerivedActivityAt))
+  fs.writeFileSync(pollutedFile, JSON.stringify({
+    issues: seededIssues, runs: [], comments: seededComments, nextIdentifier: 100
+  }))
+  fs.writeFileSync(path.join(pollutedDir, 'tasks', 'tasks.json'), JSON.stringify({ schemaVersion: 1, tasks: seededTasks }))
+
+  const recovered = new IssueStore(pollutedDir)
+  recovered.sync([])
+  for (const spec of burstSpecs) {
+    const issue = recovered.get(spec.id)
+    const label = spec.statusOverride
+      ? '回归 B：突发簇内曾人工设过 statusOverride/priority 的卡也整簇恢复'
+      : '回归 B：突发簇历史卡恢复为真实 derivedActivityAt'
+    ok(issue?.updatedAt === expected.get(spec.id), `${label} (${spec.id})`)
+  }
+  ok(recovered.get('iss_b_3')?.updatedAt === commentActivityAt, '回归 B：恢复基线计入晚于任务的评论活动时间')
+  ok(recovered.get('iss_b_orphan')?.updatedAt === orphanDerivedActivityAt, '回归 B：无人工编辑痕迹的孤立疑似记录恢复为真实活动时间')
+  ok(recovered.get('iss_b_manual')?.updatedAt === manualUpdatedAt, '回归 B：2 小时前独立人工修改的 updatedAt 不被误回退')
+  const recoveredDoc = JSON.parse(fs.readFileSync(pollutedFile, 'utf8'))
+  ok(typeof recoveredDoc.backfillUpdatedAtRepairedAt === 'number' && recoveredDoc.backfillUpdatedAtRepairedAt > 0, '回归 B：backfillUpdatedAtRepairedAt 落盘持久（一次性关闸）')
+
+  // 关闸后再次人工编辑：新实例重跑全量 sync 不得二次修复、不得回退人工时间戳
+  const edited = recovered.updateMetadata('iss_b_2', { priority: 'low' })
+  ok(edited?.updatedAt >= now, '回归 B：人工编辑照常刷新 updatedAt')
+  const afterEdit = new IssueStore(pollutedDir)
+  afterEdit.sync([])
+  ok(afterEdit.get('iss_b_2')?.updatedAt === edited.updatedAt, '回归 B：关闸后重跑 sync 不重复触发修复、不回退人工编辑')
+  ok(afterEdit.get('iss_b_1')?.updatedAt === expected.get('iss_b_1'), '回归 B：关闸后已恢复的批量簇保持稳定')
+}
+
 if (!process.exitCode) console.log('\n✓ ISSUE STORE SMOKE PASSED')
