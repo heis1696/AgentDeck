@@ -54,6 +54,7 @@ function validateFiles(files: string[]): string[] {
   for (const file of unique) {
     const parts = file.split('/')
     if (!file || file.includes('\0') || file.includes('\\') || file.includes(':') || path.posix.isAbsolute(file) || path.win32.isAbsolute(file)
+      || /^\.agentdeck-(worktrees|reports)$/i.test(parts[0])
       || parts.some((part) => !part || part === '.' || part === '..' || part.toLowerCase() === '.git'
         || (process.platform === 'win32' && (/[. ]$/.test(part) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part))))) {
       throw new OperationError(`不安全的文件路径：${file}`, 'bad-request')
@@ -257,9 +258,22 @@ async function trackedBinaryPatch(ctx: WriteContext, files: string[], snapshots:
   return patch
 }
 
+async function expandUntracked(ctx: WriteContext, requested: string[]): Promise<string[]> {
+  const dirs = requested.filter(file => file.endsWith('/'))
+  if (!dirs.length) return validateFiles(requested)
+  validateFiles(dirs.map(dir => dir.slice(0, -1)))
+  const result = await ctx.git(['ls-files', '--full-name', '--others', '--exclude-standard', '-z', '--', ...dirs.map(literalPath)], { maxBytes: 1024 * 1024 })
+  requireGit(result, '展开未跟踪目录')
+  const children = result.stdout.split('\0').filter(Boolean)
+  if (!children.length || children.length > 2000 || children.some(child => !dirs.some(dir => child.startsWith(dir)))) {
+    throw new OperationError('无法安全展开未跟踪目录，请按文件操作', 'bad-request')
+  }
+  return validateFiles([...requested.filter(file => !file.endsWith('/')), ...children])
+}
+
 export async function stageFiles(ctx: WriteContext, input: GitStageInput): Promise<GitUiResult<GitStageData>> {
   try {
-    const files = validateFiles(input.files)
+    const files = await expandUntracked(ctx, input.files)
     await inspectSelection(ctx, files)
     const result = await ctx.git(['add', '--', ...files.map(literalPath)], { readOnly: false })
     requireGit(result, '暂存文件')
@@ -285,7 +299,7 @@ export async function unstageFiles(ctx: WriteContext, input: GitStageInput): Pro
 export async function discardFiles(ctx: WriteContext, input: GitDiscardInput): Promise<GitUiResult<GitDiscardData>> {
   let backupPath: string | undefined
   try {
-    const files = validateFiles(input.files)
+    const files = input.includeUntracked ? await expandUntracked(ctx, input.files) : validateFiles(input.files)
     const { root, entries } = await inspectSelection(ctx, files)
     for (const [file, items] of entries) {
       if (items.some((item) => item.stage !== 0)) throw new OperationError(`冲突文件不能直接丢弃：${file}`, 'conflict')

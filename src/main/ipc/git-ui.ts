@@ -63,7 +63,7 @@ function file(value: unknown): string {
     || path.posix.isAbsolute(parsed) || path.win32.isAbsolute(parsed)) invalid()
   const parts = parsed.split('/')
   if (parts.at(-1) === '') parts.pop()
-  if (!parts.length || parts.some((part) => !part || part === '.' || part === '..'
+  if (!parts.length || /^\.agentdeck-(worktrees|reports)$/i.test(parts[0]) || parts.some((part) => !part || part === '.' || part === '..'
     || part.replace(/[. ]+$/, '').toLowerCase() === '.git'
     || (process.platform === 'win32' && (/[. ]$/.test(part) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part))))) invalid()
   return parsed
