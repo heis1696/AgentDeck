@@ -6,6 +6,7 @@ import { sanitizeGitOutput } from '../../shared/git-ui'
 import type { GitUiDiffData, GitUiDiffRequest, GitUiResult } from '../../shared/git-ui'
 import { sharedPathKey } from '../../shared/path-key'
 import type { ReadContext } from './status'
+import { hashRawHunk, parseRawDiffPatch } from './patch'
 
 const DIFF_MAX_BYTES = 256 * 1024
 const METADATA_MAX_BYTES = 128 * 1024
@@ -389,7 +390,8 @@ export async function getDiff(ctx: ReadContext, input: GitUiDiffRequest): Promis
         }
       }
     }
-    const patch = await ctx.git([...prefix, '--patch', ...tail], { maxBytes: DIFF_MAX_BYTES })
+    const readPatch = ctx.git as (args: string[], opts: { maxBytes: number; captureBuffer: true }) => Promise<GitReadResult & { stdoutBuffer?: Buffer }>
+    const patch = await readPatch([...prefix, '--patch', ...tail], { maxBytes: DIFF_MAX_BYTES, captureBuffer: true })
     if (!patch.ok && !patch.truncated) return gitFailure(patch)
     const finalCheck = await inspectFile(root, file)
     if (!finalCheck.ok) return finalCheck
@@ -406,6 +408,7 @@ export async function getDiff(ctx: ReadContext, input: GitUiDiffRequest): Promis
         binary: false,
         truncated: bounded.truncated,
         empty: false,
+        ...(!bounded.truncated && patch.stdoutBuffer && (input.scope === 'staged' || input.scope === 'unstaged') ? { hunkHashes: parseRawDiffPatch(patch.stdoutBuffer).hunks.map(hunk => hashRawHunk(hunk.bytes)) } : {}),
         ...(note ? { note } : {})
       }
     }

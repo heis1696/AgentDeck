@@ -11,8 +11,8 @@ try {
   for (const key of Object.keys(process.env)) if (/^GIT_/i.test(key)) delete process.env[key]
   Object.assign(process.env, { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(root, 'global') })
   const bundle = path.join(root, 'bundle.cjs')
-  await build({ stdin: { contents: `export * from './src/main/git-ui/patch'; export * from './src/main/git-ui/exec'; export * from './src/main/git-ui/commit'`, resolveDir: process.cwd(), loader: 'ts' }, bundle: true, platform: 'node', format: 'cjs', outfile: bundle })
-  const { runGitStream, applyHunk, parseRawDiffPatch, buildSingleHunkPatch, discardFiles } = await import(pathToFileURL(bundle).href)
+  await build({ stdin: { contents: `export * from './src/main/git-ui/patch'; export * from './src/main/git-ui/exec'; export * from './src/main/git-ui/commit'; export * from './src/main/git-ui/diff'`, resolveDir: process.cwd(), loader: 'ts' }, bundle: true, platform: 'node', format: 'cjs', outfile: bundle })
+  const { runGitStream, applyHunk, parseRawDiffPatch, buildSingleHunkPatch, discardFiles, unstageFiles, getDiff } = await import(pathToFileURL(bundle).href)
   const repo = path.join(root, 'repo')
   await mkdir(repo)
   const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' })
@@ -30,6 +30,19 @@ try {
   const changed = original.replace('line 1\n', 'first\n').replace('line 15\n', 'middle\n').replace('line 28\n', 'last\n')
   await writeFile(path.join(repo, file), changed)
   const ctx = { git: (args, opts) => runGitStream(repo, args, opts), conflictKind: async () => undefined }
+  const readCtx = { ...ctx, dir: repo, repoDir: repo, ownership: 'writable-main', activeTasks: [], pendingIntegrationCount: 0 }
+  const displayed = await getDiff(readCtx, { dir: repo, file, scope: 'unstaged' })
+  assert.equal(displayed.ok, true, JSON.stringify(displayed))
+  assert.equal(displayed.data.hunkHashes.length, 3)
+  await writeFile(path.join(repo, file), changed.replace('middle', 'changed'))
+  const changedDiff = await getDiff(readCtx, { dir: repo, file, scope: 'unstaged' })
+  assert.equal(changedDiff.ok, true, JSON.stringify(changedDiff))
+  assert.equal(changedDiff.data.diff.match(/^@@.*$/gm)[1], displayed.data.diff.match(/^@@.*$/gm)[1])
+  assert.notEqual(changedDiff.data.hunkHashes[1], displayed.data.hunkHashes[1])
+  const staleHash = await applyHunk(ctx, { dir: repo, file, scope: 'unstaged', action: 'discard', hunkIndex: 1, expectedHunkHash: displayed.data.hunkHashes[1] })
+  assert.equal(staleHash.code, 'stale-ref')
+  assert.match(await readFile(path.join(repo, file), 'utf8'), /changed/)
+  await writeFile(path.join(repo, file), changed)
   const diff = await ctx.git(['diff', '--', file], { captureBuffer: true })
   assert.equal(parseRawDiffPatch(diff.stdoutBuffer).hunks.length, 3)
   assert.equal((await applyHunk(ctx, { dir: repo, file, scope: 'unstaged', action: 'stage', hunkIndex: 1, expectedHunkHeader: 'wrong' })).code, 'stale-ref')
@@ -126,6 +139,40 @@ try {
   assert.equal(successTrash.ok, true)
   assert.equal(successTrash.data.trashedCount, 1)
   assert.equal((await discardFiles(ctx, { dir: repo, files: ['../outside'], includeUntracked: true })).code, 'bad-request')
+  const raceFile = 'race.txt'
+  await writeFile(path.join(repo, raceFile), 'preserve me')
+  let stagedConcurrently = false
+  const raceCtx = { ...ctx, git: async (args, opts) => {
+    const result = await ctx.git(args, opts)
+    if (!stagedConcurrently && args.includes('--others')) { git('add', '--', raceFile); stagedConcurrently = true }
+    return result
+  } }
+  assert.equal((await discardFiles(raceCtx, { dir: repo, files: [raceFile], includeUntracked: true })).code, 'stale-ref')
+  assert.equal(await readFile(path.join(repo, raceFile), 'utf8'), 'preserve me')
+  git('reset', '-q', 'HEAD', '--', raceFile)
+  let trashTarget
+  const isolated = await discardFiles({ ...ctx, gitDir: path.join(repo, '.git'), trashFile: async (target) => { trashTarget = target; await rm(target) } }, { dir: repo, files: [raceFile], includeUntracked: true })
+  assert.equal(isolated.ok, true, JSON.stringify(isolated))
+  assert.equal(path.basename(trashTarget), raceFile)
+  assert.equal(path.dirname(path.dirname(trashTarget)), path.join(repo, '.git', 'agentdeck-trash'))
+  git('config', 'core.autocrlf', 'false')
+  const oldName = 'rename-old.txt'
+  const newName = 'rename-new.txt'
+  await writeFile(path.join(repo, oldName), 'rename content\n')
+  git('add', '--', oldName)
+  git('commit', '-qm', 'rename baseline')
+  git('mv', oldName, newName)
+  const unstageRename = await unstageFiles(ctx, { dir: repo, files: [newName] })
+  assert.equal(unstageRename.ok, true, JSON.stringify(unstageRename))
+  assert.equal(git('diff', '--cached', '--name-status').trim(), '')
+  git('reset', '--hard', '-q', 'HEAD')
+  await rm(path.join(repo, newName), { force: true })
+  git('mv', oldName, newName)
+  const discardRename = await discardFiles(ctx, { dir: repo, files: [newName], includeStaged: true })
+  assert.equal(discardRename.ok, true, JSON.stringify(discardRename))
+  assert.equal(git('diff', '--cached', '--name-status').trim(), '')
+  assert.equal(await readFile(path.join(repo, oldName), 'utf8'), 'rename content\n')
+  await assert.rejects(readFile(path.join(repo, newName)))
   git('config', 'core.autocrlf', 'false')
   for (const hunkIndex of [0, 1, 2]) {
     git('reset', '--hard', '-q', 'HEAD')

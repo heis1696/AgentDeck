@@ -1,5 +1,6 @@
 import type { Stats } from 'node:fs'
-import { lstat, realpath, unlink } from 'node:fs/promises'
+import { link, lstat, mkdir, realpath, rename, rmdir, unlink } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { sanitizeGitOutput } from '../../shared/git-ui'
 import type { GitStreamOptions, GitStreamResult } from './exec'
@@ -10,6 +11,7 @@ import type {
 } from '../../shared/git-ui'
 
 export interface WriteContext {
+  gitDir?: string
   git: (args: string[], opts?: GitStreamOptions) => Promise<GitStreamResult>
   trashFile?: (absPath: string) => Promise<void>
   conflictKind: () => Promise<GitConflictKind | undefined>
@@ -170,9 +172,30 @@ export async function stageFiles(ctx: WriteContext, input: GitStageInput): Promi
   }
 }
 
+async function expandRenames(ctx: WriteContext, files: string[]): Promise<string[]> {
+  const result = await ctx.git(['diff', '--cached', '--name-status', '-M', '-z'], { maxBytes: MAX_PATH_BYTES })
+  requireGit(result, '检查暂存重命名')
+  const fields = result.stdout.split('\0')
+  const selected = new Set(files)
+  for (let index = 0; index < fields.length && fields[index];) {
+    const status = fields[index++]
+    const first = fields[index++]
+    if (!first) throw new OperationError('无法识别暂存文件状态')
+    if (status.startsWith('R') || status.startsWith('C')) {
+      const second = fields[index++]
+      if (!second) throw new OperationError('无法识别暂存重命名')
+      if (status.startsWith('R') && (selected.has(first) || selected.has(second))) {
+        selected.add(first)
+        selected.add(second)
+      }
+    }
+  }
+  return validateFiles([...selected])
+}
+
 export async function unstageFiles(ctx: WriteContext, input: GitStageInput): Promise<GitUiResult<GitStageData>> {
   try {
-    const files = validateFiles(input.files)
+    const files = await expandRenames(ctx, validateFiles(input.files))
     await inspectSelection(ctx, files)
     const hasHead = await checkHeadPaths(ctx, files)
     const result = await ctx.git(hasHead ? ['restore', '--staged', '--', ...files.map(literalPath)] : ['rm', '--cached', '-f', '--', ...files.map(literalPath)], { readOnly: false })
@@ -185,7 +208,8 @@ export async function unstageFiles(ctx: WriteContext, input: GitStageInput): Pro
 
 export async function discardFiles(ctx: WriteContext, input: GitDiscardInput): Promise<GitUiResult<GitDiscardData>> {
   try {
-    const files = input.includeUntracked ? await expandUntracked(ctx, input.files) : validateFiles(input.files)
+    const requested = input.includeUntracked ? await expandUntracked(ctx, input.files) : validateFiles(input.files)
+    const files = input.includeStaged ? await expandRenames(ctx, requested) : requested
     const { root, entries } = await inspectSelection(ctx, files)
     for (const [file, items] of entries) {
       if (items.some((item) => item.stage !== 0)) throw new OperationError(`冲突文件不能丢弃：${file}`, 'conflict')
@@ -215,17 +239,43 @@ export async function discardFiles(ctx: WriteContext, input: GitDiscardInput): P
     }
     let trashedCount = 0
     for (const file of [...added, ...untracked]) {
+      if ((await indexEntries(ctx, [file])).has(file)) throw new OperationError('待删除文件已被暂存，请刷新后重试', 'stale-ref')
       const stat = await inspectFilesystem(root, file)
       if (!stat) continue
-      if (!stat.isFile()) throw new OperationError(`不是普通文件：${file}`, 'bad-request')
+      if (!stat.isFile() || stat.nlink !== 1 || !stat.ino) throw new OperationError(`无法安全验证文件身份：${file}`, 'bad-request')
       const absolute = path.join(root, ...file.split('/'))
-      if (ctx.trashFile) {
-        try { await ctx.trashFile(absolute) } catch {
-          const current = await inspectFilesystem(root, file)
-          if (current && (current.ino !== stat.ino || current.dev !== stat.dev)) throw new OperationError('待删除文件已变化', 'stale-ref')
-          if (current) await unlink(absolute)
+      const quarantineDir = path.join(ctx.gitDir || path.join(root, '.git'), 'agentdeck-trash', randomUUID())
+      await mkdir(quarantineDir, { recursive: true, mode: 0o700 })
+      const quarantined = path.join(quarantineDir, path.basename(file))
+      let moved = false
+      try {
+        await rename(absolute, quarantined)
+        moved = true
+        const current = await lstat(quarantined)
+        if (!current.isFile() || current.isSymbolicLink() || current.nlink !== 1 || current.ino !== stat.ino || current.dev !== stat.dev) throw new OperationError('待删除文件已变化', 'stale-ref')
+        if ((await indexEntries(ctx, [file])).has(file)) throw new OperationError('待删除文件已被暂存，请刷新后重试', 'stale-ref')
+        if (ctx.trashFile) {
+          try { await ctx.trashFile(quarantined) } catch {
+            const again = await lstat(quarantined)
+            if (!again.isFile() || again.isSymbolicLink() || again.nlink !== 1 || again.ino !== stat.ino || again.dev !== stat.dev) throw new OperationError('隔离文件已变化', 'stale-ref')
+            await unlink(quarantined)
+          }
+        } else await unlink(quarantined)
+        moved = false
+      } catch (error) {
+        if (moved) {
+          try {
+            const current = await lstat(quarantined)
+            if (current.isFile() && !current.isSymbolicLink() && current.nlink === 1 && current.ino === stat.ino && current.dev === stat.dev) {
+              await link(quarantined, absolute)
+              await unlink(quarantined)
+            }
+          } catch {}
         }
-      } else await unlink(absolute)
+        throw error
+      } finally {
+        try { await rmdir(quarantineDir) } catch {}
+      }
       trashedCount++
     }
     return { ok: true, data: { restoredCount: restore.length + added.length, trashedCount }, ...(outputId ? { outputId } : {}) }
