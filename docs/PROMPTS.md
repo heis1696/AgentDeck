@@ -17,6 +17,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | `forge.ts` | 锻造师技能正文（v5 现行 + V1–V4 升级比对基准）、SKILL.md、生成/改进/评测三模式 prompt | `agent-forge.ts` |
 | `triage.ts` | 分诊师技能正文（`thinking-triage`，v1 现行 + 升级比对基准）、SKILL.md、任务/追问分诊上下文与 HTTP/CLI 双通路 prompt | `thinking-triage.ts` |
 | `council.ts` | 脑内会议（Inner Council）首轮开题（`councilRound1Prompt`）、次轮交叉质询（`councilRound2Prompt`）与回灌纪要（`innerCouncilFeedback`） | `inner-council.ts` |
+| `git.ts` | 内置 Git 工作台 AI Commit Message 起草提示词（`buildGitCommitMessages`）与 4 类派单任务提示词（`buildGitTaskPrompt`：解冲突 / 审查改动 / 解释提交 / 拆提交） | `git-ui/ai.ts` |
 | `personas.ts` | 预置队伍的默认人设（只影响新装/迁移补缺） | `agents.ts` |
 
 本目录只放纯字符串与纯模板函数：不 import electron、不放解析器与业务逻辑。解析器在 `delegate.ts`（委派/咨询/调查/接力/评估/审核）、`meeting-controller.ts`（表态/反对/纪要）、`goal-controller.ts`（checkpoint）。
