@@ -4,6 +4,19 @@
 
 ## [Unreleased]
 
+## [0.37.0] - 2026-12-14
+
+### 新增
+
+- **内置一站式 Git 工作台（阶段 1）**：
+  - **主进程 Git 底座与安全守卫**（`src/main/git-ui/*`、`src/main/ipc/git-ui.ts`、`src/shared/git-ui.ts`）：零原生依赖复用本地 `git` CLI，实现仓库状态/双列表（已暂存 Index 与未暂存 Working Tree）、统一/分栏 Diff（大文件/二进制/截断保护）、文件与 Hunk 级暂存/撤回/丢弃、提交、Fetch/Pull/Push 同步、持久化原生选目录授权（`workspace-approvals.ts`）、按仓库串行写锁（`lock.ts`）与实时 Git 命令输出日志；同步落地托管 Worktree & `agentdeck/task-*` 集成分支全景审查合入台（`integration.ts`），并加固存量 `git.ts` / `auto-merge.ts` 重对齐与安全护栏。
+  - **系统内置 Git AI 助手**：支持一键 AI 生成 Commit Message、改动审查/解释及零配置只读 CLI 兜底（`src/main/git-ui/ai.ts`、`src/main/prompts/git.ts`）。
+  - **现代化 Git 工作台 UI**（`src/renderer/src/components/git/*`、`git-workbench.css`、`shiki.ts`）：接入主侧栏入口、工作区卡片与任务 Git 摘要直达跳转，含仓库侧栏、Working Tree 双表、Shiki 语法高亮 Diff 查看器、冲突引导横幅、集成分支审查台与可折叠实时命令日志抽屉。新增 `smoke:git-workbench`（4 组专项冒烟：`smoke-git-realign-guard`、`smoke-git-ui-core`、`smoke-git-ui-ai`、`smoke-ui-git-workbench`）并入 `smoke:all`。
+
+### 变更
+
+- **子单提示词分块重构、按需查父任务与家族备注权限收口**：重构 `buildChildPrompt` 移除冗余工程纪律与自动截断的领队原文，改用【只读协作约定】/【子任务指令】/可选【任务背景】清晰分块并消除【任务】套娃；新增 `agentdeck_read_parent_task` 只读 MCP 工具（支持 `parent`/`root` 分页查阅）与派单可选 `background` 参数；家族临时备注权限收口为队员只读（`manage`/`readonly`/`none`），队长默认不写并在回灌自评步骤按需提醒。
+
 ## [0.36.1] - 2026-12-14
 
 ### 修复
