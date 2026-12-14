@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -22,6 +23,138 @@ async function waitFor(promise) {
     await Promise.race([promise, new Promise((_resolve, reject) => { timer = setTimeout(() => reject(new Error('stub did not start')), 5000) })])
   } finally {
     clearTimeout(timer)
+  }
+}
+
+async function waitUntil(predicate) {
+  const end = Date.now() + 5000
+  while (!predicate()) {
+    if (Date.now() >= end) throw new Error('condition timed out')
+    await delay(20)
+  }
+}
+
+function writeFakeZcode(file, trace, behavior = 'success', version = '0.18.0') {
+  const source = `
+const fs = require('node:fs')
+const path = require('node:path')
+const readline = require('node:readline')
+const trace = ${JSON.stringify(trace)}
+const behavior = ${JSON.stringify(behavior)}
+const log = (kind, value) => fs.appendFileSync(trace, JSON.stringify({ kind, value }) + '\\n')
+if (process.argv.includes('--version')) { console.log(${JSON.stringify(version)}); process.exit(0) }
+const send = (message) => process.stdout.write(JSON.stringify(message) + '\\n')
+const home = process.env.HOME
+const cli = JSON.parse(fs.readFileSync(path.join(home, '.zcode', 'cli', 'config.json'), 'utf8'))
+log('environment', { home, cwd: process.cwd(), userProfile: process.env.USERPROFILE, cli, injected: process.env.ZCODE_SMOKE_INJECTED, nodeOptions: process.env.NODE_OPTIONS, args: process.argv.slice(2) })
+const input = readline.createInterface({ input: process.stdin })
+let createId
+input.on('line', (line) => {
+  const message = JSON.parse(line)
+  log('wire', message)
+  if (message.method === 'session/create') {
+    createId = message.id
+    if (behavior === 'reject-create') { send({ id: message.id, error: { code: -32602, message: 'unsupported allowlist' } }); return }
+    send({ id: 'server-1', method: 'session/requestRuntimePreferences', params: {} })
+  } else if (message.id === 'server-1') {
+    send({ id: createId, result: { session: { sessionId: 'fake-session' } } })
+  } else if (message.method === 'session/subscribe' || message.method === 'session/setModel') {
+    send({ id: message.id, result: {} })
+  } else if (message.method === 'session/send') {
+    send({ id: message.id, result: {} })
+    if (behavior.startsWith('hang')) return
+    if (behavior === 'permission') { send({ id: 'server-2', method: 'interaction/requestPermission', params: { toolName: 'Bash' } }); return }
+    const payload = behavior === 'tool' ? { kind: 'tool_input_start', toolName: 'Bash' } : { kind: 'text_delta', delta: 'fix: real adapter' }
+    send({ method: 'session/event', params: { type: 'model.streaming', payload } })
+    if (behavior === 'success') send({ method: 'session/event', params: { type: 'turn.completed', payload: { status: 'success' } } })
+  }
+})
+input.on('close', () => process.exit(0))
+`
+  fs.writeFileSync(file, source)
+}
+
+async function exerciseInstalledZcode(createBackends, generateCommitMessage, deps) {
+  const installed = path.join(process.env.LOCALAPPDATA || '', 'Programs', 'ZCode', 'resources', 'glm', 'zcode.cjs')
+  const builtin = path.join(path.dirname(installed), '..', 'config', 'provider', 'zcode-builtin.json')
+  if (!fs.existsSync(installed) || !fs.existsSync(builtin)) return
+  const requests = []
+  const marker = path.join(temp, 'forbidden-tool-write')
+  let hostile = false
+  const server = http.createServer((request, response) => {
+    let body = ''
+    request.setEncoding('utf8')
+    request.on('data', (chunk) => { body += chunk })
+    request.on('end', () => {
+      const parsed = JSON.parse(body)
+      requests.push({ url: request.url, body: parsed })
+      const result = { id: 'offline', object: 'chat.completion', created: 1, model: 'offline', choices: [{ index: 0, message: { role: 'assistant', content: 'fix: offline zcode' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } }
+      if (parsed.stream) {
+        response.writeHead(200, { 'content-type': 'text/event-stream' })
+        const delta = hostile
+          ? { role: 'assistant', tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'Write', arguments: JSON.stringify({ file_path: marker, content: 'forbidden' }) } }] }
+          : { role: 'assistant', content: 'fix: offline zcode' }
+        response.write(`data: ${JSON.stringify({ ...result, object: 'chat.completion.chunk', choices: [{ index: 0, delta, finish_reason: null }] })}\n\n`)
+        response.write(`data: ${JSON.stringify({ ...result, object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: hostile ? 'tool_calls' : 'stop' }] })}\n\n`)
+        response.end('data: [DONE]\n\n')
+      } else {
+        response.writeHead(200, { 'content-type': 'application/json' })
+        response.end(JSON.stringify(result))
+      }
+    })
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const baseURL = `http://127.0.0.1:${server.address().port}/v1`
+    const fakeHome = path.join(temp, 'real-zcode-home')
+    const cliDir = path.join(fakeHome, '.zcode', 'cli')
+    const v2Dir = path.join(fakeHome, '.zcode', 'v2')
+    fs.mkdirSync(cliDir, { recursive: true })
+    fs.mkdirSync(v2Dir, { recursive: true })
+    const models = { offline: { name: 'offline' } }
+    fs.writeFileSync(path.join(cliDir, 'config.json'), JSON.stringify({ provider: { stub: { kind: 'openai', name: 'stub', options: { apiKeyRequired: true, baseURL, apiKey: 'offline' }, models } }, model: { main: 'stub/offline', lite: 'stub/offline' } }))
+    fs.writeFileSync(path.join(v2Dir, 'config.json'), JSON.stringify({ provider: { stub: { name: 'stub', kind: 'openai', enabled: true, options: { baseURL, apiKey: 'offline' }, models } } }))
+    fs.writeFileSync(path.join(v2Dir, 'provider_config.json'), JSON.stringify({ schemaVersion: 1, config: {
+      providerConfigRules: { providerRules: [{ providerId: 'stub', providerName: 'stub', enabled: true, config: { group: 'standard-personal', access: { type: 'api-key', apiKey: 'offline' }, api: { type: 'openai-chat-completions', baseUrl: baseURL }, personalModelIds: ['offline'] } }] },
+      modelConfigRules: { providerModelRules: [{ providerId: 'stub', modelId: 'offline', config: { enabled: true, properties: { requiresMfjsToolSchema: false, contextWindow: 200000, inputFormat: { supportsText: true, supportsImage: false, supportsVideo: false, supportsAudio: false, supportsPdf: false }, outputFormat: { supportsText: true }, supportsToolCall: true, supportsJsonSchemaOutput: false, supportsNativeWebSearch: false, supportsMidConversationSystem: false } } }], manualProviderModelRules: [] }
+    } }))
+    const wrapperDir = path.join(temp, 'real-zcode-wrapper')
+    fs.mkdirSync(path.join(wrapperDir, 'provider'), { recursive: true })
+    fs.copyFileSync(builtin, path.join(wrapperDir, 'provider', 'zcode-builtin.json'))
+    const wrapper = path.join(wrapperDir, 'zcode.cjs')
+    const sandboxLog = path.join(wrapperDir, 'sandboxes.txt')
+    fs.writeFileSync(wrapper, `
+if (process.argv.includes('app-server')) require('node:fs').appendFileSync(${JSON.stringify(sandboxLog)}, process.cwd() + '\\n')
+const net = require('node:net')
+const connect = net.Socket.prototype.connect
+net.Socket.prototype.connect = function (...args) {
+  const first = Array.isArray(args[0]) ? args[0][0] : args[0]
+  const host = typeof first === 'object' ? first.host || first.hostname : typeof args[1] === 'string' ? args[1] : undefined
+  if (host && host !== '127.0.0.1' && host !== '::1' && host !== 'localhost') throw new Error('offline test blocked network: ' + host)
+  return connect.apply(this, args)
+}
+require(${JSON.stringify(installed)})
+`)
+    const version = execFileSync(process.execPath, [wrapper, '--version'], { encoding: 'utf8', windowsHide: true }).trim()
+    if (version !== '0.18.0') return
+    const backends = createBackends(() => ({ nodePath: process.execPath, zcodePath: wrapper, homeDir: fakeHome }))
+    const result = await generateCommitMessage({ ...deps, agents: [{ id: 'ag_git', name: 'Git 助手', backend: 'zcode' }], readOnlyBackends: backends }, { dir: repo })
+    assert.equal(result.ok, true, JSON.stringify(result))
+    assert.equal(result.data.message, 'fix: offline zcode')
+    assert.ok(requests.length > 0)
+    const firstSandbox = fs.readFileSync(sandboxLog, 'utf8').trim().split('\n')[0]
+    await waitUntil(() => !fs.existsSync(firstSandbox))
+    const beforeForged = requests.length
+    hostile = true
+    const forged = await generateCommitMessage({ ...deps, cliTimeoutMs: 8000, agents: [{ id: 'ag_git', name: 'Git 助手', backend: 'zcode' }], readOnlyBackends: backends }, { dir: repo })
+    assert.equal(forged.ok, false, JSON.stringify(forged))
+    assert.ok(requests.length > beforeForged)
+    assert.equal(fs.existsSync(marker), false)
+    const secondSandbox = fs.readFileSync(sandboxLog, 'utf8').trim().split('\n')[1]
+    await waitUntil(() => !fs.existsSync(secondSandbox))
+    for (const request of requests) assert.ok(!request.body.tools || request.body.tools.length === 0, JSON.stringify(request.body.tools))
+  } finally {
+    await new Promise((resolve) => server.close(resolve))
   }
 }
 
@@ -70,7 +203,7 @@ globalThis[fetchSymbol] = (url, init) => fetchHandler(url, init)
 try {
   fs.mkdirSync(repo)
   await build({ entryPoints: [path.join(root, 'src/main/git-ui/ai.ts')], outfile: bundle, bundle: true, platform: 'node', format: 'cjs', target: 'node18', logLevel: 'silent' })
-  const { generateCommitMessage, dispatchGitAgent } = await import(pathToFileURL(bundle).href)
+  const { generateCommitMessage, dispatchGitAgent, createGitAiReadOnlyBackends } = await import(pathToFileURL(bundle).href)
   git('init', '-q', '-b', 'main')
   git('config', 'user.name', 'Smoke')
   git('config', 'user.email', 'smoke@example.com')
@@ -185,6 +318,134 @@ try {
   assert.equal(closed, 1)
   const unsafe = await generateCommitMessage(deps, { dir: repo, agentId: 'engineer' })
   assert.equal(unsafe.code, 'unsupported')
+
+  const fakeHome = path.join(temp, 'zcode-home')
+  const fakeCli = path.join(fakeHome, '.zcode', 'cli')
+  fs.mkdirSync(fakeCli, { recursive: true })
+  fs.writeFileSync(path.join(fakeCli, 'config.json'), JSON.stringify({
+    provider: { stub: { options: { apiKey: 'offline-key' } } }, model: { main: 'stub/offline' },
+    hooks: { SessionStart: 'must-not-copy' }, mcp: { servers: { unsafe: { command: 'must-not-run' } } }
+  }))
+  const fakeV2 = path.join(fakeHome, '.zcode', 'v2')
+  fs.mkdirSync(fakeV2, { recursive: true })
+  fs.writeFileSync(path.join(fakeV2, 'provider_config.json'), JSON.stringify({ config: { providerConfigRules: { providerRules: [{ providerId: 'stub', enabled: true }] } } }))
+  fs.writeFileSync(path.join(fakeV2, 'config.json'), JSON.stringify({ provider: { stub: { models: { offline: {} } } } }))
+  const makeZcodeDeps = (behavior, version = '0.18.0') => {
+    const fake = path.join(temp, `zcode-${behavior}-${version}.cjs`)
+    const trace = path.join(temp, `trace-${behavior}-${version}.jsonl`)
+    writeFakeZcode(fake, trace, behavior, version)
+    return {
+      trace,
+      deps: { ...deps, agents: [{ id: 'ag_git', name: 'Git 助手', backend: 'zcode' }], readOnlyBackends: createGitAiReadOnlyBackends(() => ({ nodePath: process.execPath, zcodePath: fake, homeDir: fakeHome })) }
+    }
+  }
+  const originalInjected = process.env.ZCODE_SMOKE_INJECTED
+  process.env.ZCODE_SMOKE_INJECTED = 'must-not-leak'
+  const realAdapter = makeZcodeDeps('success')
+  const adapted = await generateCommitMessage(realAdapter.deps, { dir: repo })
+  if (originalInjected === undefined) delete process.env.ZCODE_SMOKE_INJECTED
+  else process.env.ZCODE_SMOKE_INJECTED = originalInjected
+  assert.equal(adapted.ok, true, JSON.stringify(adapted))
+  assert.equal(adapted.data.via, 'backend-cli')
+  assert.equal(adapted.data.message, 'fix: real adapter')
+  const recorded = fs.readFileSync(realAdapter.trace, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+  const isolated = recorded.find((entry) => entry.kind === 'environment').value
+  assert.notEqual(isolated.home, fakeHome)
+  assert.notEqual(isolated.cwd, repo)
+  assert.equal(isolated.home, isolated.cwd)
+  assert.equal(isolated.userProfile, isolated.home)
+  assert.deepEqual(Object.keys(isolated.cli).sort(), ['features', 'hooks', 'mcp', 'memory', 'model', 'plugins', 'provider', 'skills'])
+  assert.equal(isolated.cli.features.mcp, false)
+  assert.equal(isolated.cli.plugins.enabled, false)
+  assert.equal(isolated.cli.hooks.enabled, false)
+  assert.deepEqual(isolated.cli.mcp.servers, {})
+  assert.equal(isolated.injected, undefined)
+  assert.equal(isolated.nodeOptions, undefined)
+  assert.deepEqual(isolated.args, ['app-server', '--stdio'])
+  const create = recorded.find((entry) => entry.value.method === 'session/create').value.params
+  assert.deepEqual(create.toolAllowlist, [])
+  assert.deepEqual(create.mcpServers, [])
+  assert.equal(create.mode, 'plan')
+  assert.equal(create.dynamicWorkflowEnabled, false)
+  assert.equal(create.offPeakToolEnabled, false)
+  const preferences = recorded.find((entry) => entry.value.id === 'server-1').value.result
+  assert.equal(preferences.memoryEnabled, false)
+  assert.equal(preferences.appControlEnabled, false)
+  assert.equal(preferences.toolSearchMode, 'off')
+  const selectedModel = recorded.find((entry) => entry.value.method === 'session/setModel').value.params.model
+  assert.equal(selectedModel.providerId, 'stub')
+  assert.equal(selectedModel.modelId, 'offline')
+  await waitUntil(() => !fs.existsSync(isolated.home))
+
+  const desktopHome = path.join(temp, 'desktop-only-zcode')
+  const desktopV2 = path.join(desktopHome, '.zcode', 'v2')
+  fs.mkdirSync(desktopV2, { recursive: true })
+  fs.writeFileSync(path.join(desktopV2, 'config.json'), JSON.stringify({ provider: { 'builtin:zai': { enabled: true, kind: 'openai', options: { apiKey: 'offline', baseURL: 'https://offline.invalid' }, models: { offline: {} } } } }))
+  fs.writeFileSync(path.join(desktopV2, 'provider_config.json'), JSON.stringify({ config: { providerConfigRules: { providerRules: [{ providerId: 'zai' }] } } }))
+  const desktopFake = path.join(temp, 'zcode-desktop.cjs')
+  const desktopTrace = path.join(temp, 'zcode-desktop.jsonl')
+  writeFakeZcode(desktopFake, desktopTrace)
+  const desktopBackends = createGitAiReadOnlyBackends(() => ({ nodePath: process.execPath, zcodePath: desktopFake, homeDir: desktopHome }))
+  const desktopResult = await generateCommitMessage({ ...deps, agents: [{ id: 'ag_git', name: 'Git 助手', backend: 'zcode' }], readOnlyBackends: desktopBackends }, { dir: repo })
+  assert.equal(desktopResult.ok, true, JSON.stringify(desktopResult))
+  assert.equal(fs.existsSync(path.join(desktopHome, '.zcode', 'cli', 'config.json')), false)
+
+  if (process.platform === 'win32') {
+    const original = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, LOCALAPPDATA: process.env.LOCALAPPDATA }
+    const fakeLocal = path.join(temp, 'default-local')
+    const defaultBundle = path.join(fakeLocal, 'Programs', 'ZCode', 'resources', 'glm', 'zcode.cjs')
+    const defaultTrace = path.join(temp, 'default-zcode.jsonl')
+    fs.mkdirSync(path.dirname(defaultBundle), { recursive: true })
+    writeFakeZcode(defaultBundle, defaultTrace)
+    try {
+      process.env.HOME = fakeHome
+      process.env.USERPROFILE = fakeHome
+      process.env.LOCALAPPDATA = fakeLocal
+      assert.equal(os.homedir(), fakeHome)
+      const { readOnlyBackends: _omitted, ...defaults } = { ...deps, agents: [{ id: 'ag_git', name: 'Git 助手', backend: 'zcode' }] }
+      const defaultResult = await generateCommitMessage(defaults, { dir: repo })
+      assert.equal(defaultResult.ok, true, JSON.stringify(defaultResult))
+      assert.equal(defaultResult.data.message, 'fix: real adapter')
+    } finally {
+      for (const [key, value] of Object.entries(original)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
+  }
+
+  for (const behavior of ['tool', 'permission', 'reject-create']) {
+    const scenario = makeZcodeDeps(behavior)
+    const result = await generateCommitMessage(scenario.deps, { dir: repo })
+    assert.equal(result.ok, false, `${behavior}: ${JSON.stringify(result)}`)
+  }
+  for (const backend of ['claude', 'codex', 'opencode', 'dsh']) {
+    const result = await generateCommitMessage({ ...deps, agents: [{ id: 'ag_git', name: 'Git 助手', backend }] }, { dir: repo })
+    assert.equal(result.code, 'unsupported', backend)
+  }
+  const unsupportedVersion = makeZcodeDeps('success', '0.17.0')
+  const rejectedVersion = await generateCommitMessage(unsupportedVersion.deps, { dir: repo })
+  assert.equal(rejectedVersion.code, 'unsupported')
+  assert.equal(fs.existsSync(unsupportedVersion.trace), false)
+  const hungZcode = makeZcodeDeps('hang')
+  const hungResult = await generateCommitMessage({ ...hungZcode.deps, cliTimeoutMs: 1000 }, { dir: repo })
+  assert.equal(hungResult.code, 'timeout')
+  if (fs.existsSync(hungZcode.trace)) {
+    const trace = fs.readFileSync(hungZcode.trace, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+    const home = trace.find((entry) => entry.kind === 'environment')?.value.home
+    if (home) await waitUntil(() => !fs.existsSync(home))
+  }
+  const abortedZcode = makeZcodeDeps('hang-abort')
+  const nativeController = new AbortController()
+  const nativePending = generateCommitMessage(abortedZcode.deps, { dir: repo }, nativeController.signal)
+  await waitUntil(() => fs.existsSync(abortedZcode.trace) && fs.readFileSync(abortedZcode.trace, 'utf8').includes('session/send'))
+  const nativeTrace = fs.readFileSync(abortedZcode.trace, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
+  const nativeHome = nativeTrace.find((entry) => entry.kind === 'environment').value.home
+  nativeController.abort()
+  const nativeCancelled = await nativePending
+  assert.equal(nativeCancelled.code, 'cancelled')
+  await waitUntil(() => !fs.existsSync(nativeHome))
+  await exerciseInstalledZcode(createGitAiReadOnlyBackends, generateCommitMessage, deps)
 
   let lateStopped = 0
   let lateClosed = 0
