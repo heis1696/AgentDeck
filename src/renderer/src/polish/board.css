@@ -611,22 +611,28 @@
 }
 
 .board-toolbar .issues-scopes button {
-  padding: 4px 10px;
+  min-height: 24px;
+  padding: 0 10px;
   border-radius: var(--radius-sm);
-  border: 0;
+  border: 1px solid transparent;
   background: transparent;
   color: var(--text-dim);
   font-size: var(--text-caption);
   font-weight: var(--weight-medium);
-  transition: background var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out);
+  transition:
+    background var(--duration-quick) var(--ease-in-out),
+    color var(--duration-quick) var(--ease-in-out),
+    border-color var(--duration-quick) var(--ease-in-out);
 }
 
 .board-toolbar .issues-scopes button:hover {
+  background: var(--bg-hover);
   color: var(--text);
 }
 
 .board-toolbar .issues-scopes button.active {
-  background: var(--bg-raised);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  background: color-mix(in srgb, var(--accent) 14%, var(--bg-raised));
   color: var(--text);
   font-weight: var(--weight-semibold);
   box-shadow: var(--seg-active-shadow);

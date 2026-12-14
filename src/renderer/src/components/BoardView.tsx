@@ -226,7 +226,7 @@ function readBoardFilters(): BoardFilters {
   return {
     timeScope,
     rootOnly,
-    kindFilter,
+    kindFilter: rootOnly && kindFilter === 'delegate' ? 'all' : kindFilter,
     highlightRelated: typeof source.highlightRelated === 'boolean' ? source.highlightRelated : defaults.highlightRelated,
     expandedSideCols: new Set<IssueStatus>(expanded.filter((item): item is IssueStatus => SIDE_COLUMNS.has(item as IssueStatus)))
   }
