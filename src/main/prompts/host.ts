@@ -8,7 +8,6 @@ import { WORKSPACE_RULES_INJECT_MAX_CHARS, type EffectiveWorkspaceRule } from '.
 import type { AgentLike } from '../delegate'
 import type { LargeRepoHint } from '../git'
 import {
-  CHILD_BACKGROUND_MAX,
   EARLY_FAILURE_PROMPT_HEADER,
   REPORT_INLINE_MAX,
   REPORT_PROMPT_HEADER,
@@ -30,8 +29,9 @@ export interface HostFramingInput {
   canHandoff?: boolean
   /** 接力后继棒（canHandoff 且有 continuesFrom）才暴露收官申报工具说明；首棒/子单/会议不暴露 */
   canConcludeRelay?: boolean
-  /** 家族临时备注权限（manage=顶层负责人可增改删 / add=委派子单只追加 / readonly=会议只读 / none=无注入面） */
-  familyNotePermission?: 'manage' | 'add' | 'readonly' | 'none'
+  canReadParentTask?: boolean
+  /** 家族临时备注权限（manage=顶层负责人可增改删 / readonly=子单、会议及办公室只读 / none=无注入面） */
+  familyNotePermission?: 'manage' | 'readonly' | 'none'
   maxRounds?: number
   workspaceKey?: string
   consultEnabled?: boolean
@@ -220,12 +220,13 @@ export function buildHostFraming(input: HostFramingInput): string {
     if (canConcludeRelay && roleKind !== 'worker' && roleKind !== 'office' && roleKind !== 'council') {
       toolLines.push('- 阶段接力收官申报（接力后继棒专用）：你作为接力后继完成本阶段且决定不再接力时，必须调用 `agentdeck_conclude_relay` 显式申报整体施工总状态（status：all_done=全部完工 / paused=暂止待确认 / blocked=受阻未完）与跨阶段总结（summary，可用 completedPhases / remainingPhases 列阶段）；同回合已调用 `agentdeck_handoff_phase` 继续接力时不要收官（以接力为准）。')
     }
+    if (input.canReadParentTask) {
+      toolLines.push('- 上级任务原文（只读按需查阅）：如需核对上级任务完整原文（例如指令引用了未展开细节），可调用 `agentdeck_read_parent_task` 分页只读查阅（仅作背景参考，以【子任务指令】为准）。')
+    }
     if (familyNotePermission === 'manage') {
-      toolLines.push('- 家族临时备注（同 Issue 家族跨阶段/跨派单共享）：可用 `agentdeck_family_note_add` / `agentdeck_family_note_update` / `agentdeck_family_note_delete` 维护本家族备注（用户锁定条目不可改删）。只记跨会话必须共同遵守的临时约定、关键契约与接口发现，严禁写执行流水账。')
-    } else if (familyNotePermission === 'add') {
-      toolLines.push('- 家族临时备注（只追加）：可用 `agentdeck_family_note_add` 向同家族追加跨会话必须共同遵守的临时约定或关键接口发现；不可修改或删除已有条目，严禁写执行流水账。')
+      toolLines.push('- 家族临时备注：**默认不写**，常规推进不写；仅当确有跨阶段/跨派单必须共同遵守的临时约定、关键契约或接口发现时（例如在每轮回灌评估时从队员汇报中提炼）才按需维护，严禁写执行流水账。可用 `agentdeck_family_note_add` / `agentdeck_family_note_update` / `agentdeck_family_note_delete`，用户锁定条目不可改删。')
     } else if (familyNotePermission === 'readonly') {
-      toolLines.push('- 家族临时备注（只读）：本会话只读参考家族临时备注作为研判边界，不修改；如需补充，请写进交付结论由队长或用户落库。')
+      toolLines.push('- 家族临时备注（只读）：本会话只读参考家族临时备注作为协作边界，不可写入或修改；如发现需要跨派单/跨阶段共享的约定或接口变化，请写进交付报告，由队长决定是否沉淀为家族备注。')
     }
     if (hasWorkspaceMemory) {
       toolLines.push('- 工作区避坑记忆（跨会话共享）：可用 `agentdeck_memory_read` / `agentdeck_memory_search` 查阅当前项目的避坑经验与隐性约束；任务首轮附带的记忆目录只列标题，需要细看请按 id 读取。')
@@ -315,7 +316,7 @@ ${roster}
 调用 \`agentdeck_dispatch_worker\` 派发子任务（可同回合多次调用并行推进，也支持对同一队员同回合并行派发多张不同指令的子单）：
 - 何时派单：多模块/多文件可并行推进、适合不同模型或队员专长（如快速编码、只读代码审查）、或可拆成独立隔离 worktree 子任务的工作，优先调用 \`agentdeck_dispatch_worker\` 并行派发，避免自己单兵串行包揽；单点琐碎小改动直接自己做。
 - 任务属性：每张子单拥有独立会话与隔离 worktree（只读协作队员共享你的工作区），改动终态经集成分支合入。执行中无法中途打断补话；子单终态回灌后可按需调用 \`agentdeck_followup_worker\` 对原单追问/返工/复审（复用原会话与原分支线性追加），独立新任务仍用 \`agentdeck_dispatch_worker\` 并行派新单。
-- 指令只写增量与仓库相对路径：系统会自动附带你的任务原文前 ${CHILD_BACKGROUND_MAX} 字作为背景，超长时把本单关键约束写进 \`prompt\`。
+- 系统不再自动附带你的任务原文；请把目标、约束与验收要点写进 \`prompt\`（文件用仓库相对路径，确需精简背景可传可选参数 \`background\`）；MCP 队员可按需调用 \`agentdeck_read_parent_task\` 查阅你的任务原文，给非 MCP 队员派单时请确保指令自包含。
 - 回灌规则：子单结果不超过 ${REPORT_INLINE_MAX} 字时整段回灌；超过时回灌 git 改动摘录，需要读完整报告时调用 \`agentdeck_read_report\`，预计结果很长且只需压缩结论时传 \`summary: true\`。
 - 可选参数：大仓只触达明确目录时可传 \`sparse: ["目录1", "目录2"]\`；复杂任务可传 \`thinking\` 覆盖队员思考强度。
 - 即时校验与收尾：工具会同步返回接单状态或拒因；提交完本批派单后直接结束回复，系统会在全部子单终态后自动发起下一轮回灌；期间若有子单提前失败，失败单会先行回灌供你及时处理（其余在途子单继续推进，全部完成后统一回灌）。
@@ -360,13 +361,11 @@ function familyNoteLine(note: FamilyNote): string {
  * 首条用户消息末尾的家族临时备注全量块（notes 为空返回 ''，零开销不注入）。
  * 注入上限 FAMILY_NOTES_INJECT_MAX_CHARS：优先保留最新条目，装不下的最早条目省略并标明条数。
  */
-export function buildFamilyNotesBlock(notes: ReadonlyArray<FamilyNote>, permission: 'manage' | 'add' | 'readonly'): string {
+export function buildFamilyNotesBlock(notes: ReadonlyArray<FamilyNote>, permission: 'manage' | 'readonly'): string {
   if (!notes.length) return ''
   const roleLine = permission === 'manage'
     ? '你的权限：可新增/修改/删除本家族备注（用户锁定条目除外）。'
-    : permission === 'add'
-      ? '你的权限：只可追加新备注，不可修改或删除已有条目。'
-      : '你的权限：只读参考，不要修改这些备注。'
+    : '你的权限：只读参考，不要修改这些备注。'
   const kept: string[] = []
   let used = 0
   let omitted = 0
@@ -433,7 +432,7 @@ export function buildTurnAnchor(input: TurnAnchorInput): string {
 export function buildMcpReportFeedback(
   report: string,
   rejectNotice: string,
-  opts: { mode?: 'normal' | 'rejects' | 'final'; anchor?: string } = {}
+  opts: { mode?: 'normal' | 'rejects' | 'final'; anchor?: string; canManageFamilyNotes?: boolean } = {}
 ): string {
   const mode = opts.mode ?? (rejectNotice ? 'rejects' : 'normal')
   const header = mode === 'final'
@@ -448,7 +447,8 @@ export function buildMcpReportFeedback(
   const next = [
     '【下一步】',
     '1. 对上面每个状态为 done 的子单调用 `agentdeck_submit_review({ seq, verdict: "pass" | "fail", note })` 给出审核结论（`seq` 取报告标题里的单号数字，如单号 #1 传 `1`）；需要阅读超长全文时调用 `agentdeck_read_report({ seq })`。',
-    '2. 可选：调用 `agentdeck_record_round({ outcome: "action" | "no_action" | "failed", reason })` 记录本轮评估。',
+    '2. 可选：调用 `agentdeck_record_round({ outcome: "action" | "no_action" | "failed", reason })` 记录本轮评估' +
+      (opts.canManageFamilyNotes ? '；若队员汇报中出现需跨派单/跨阶段共享的新约定或关键契约，也可顺带按需用 `agentdeck_family_note_*` 沉淀或更新（无此类约定时不要写）。' : '。'),
     step3
   ].join('\n')
   return [header, `${report}${rejectNotice}`, next, opts.anchor ?? ''].filter(Boolean).join('\n\n')

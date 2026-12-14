@@ -173,20 +173,21 @@ export class FamilyNoteStore implements FamilyNoteRunnerPort {
     return id ? this.load(id) : emptySnapshot(id)
   }
 
-  /** FamilyNoteRunnerPort 端口语义：用户条目默认锁定，队长/队员条目不锁定 */
+  /** FamilyNoteRunnerPort 端口语义：用户条目默认锁定，队长条目不锁定 */
   add(familyId: string, content: string, actor: FamilyNoteActor): FamilyNoteMutationResult {
     return this.addWithOptions(familyId, content, actor, { locked: actor.type === 'user' })
   }
 
   /** 用户侧 IPC 入口：显式携带 locked（用户创建默认锁定，可显式传 false 解锁） */
   addWithOptions(familyId: string, content: string, actor: FamilyNoteActor, options: { locked?: boolean } = {}): FamilyNoteMutationResult {
+    if (actor.type === 'worker') return { ok: false, code: 'forbidden', error: '队员无权写入家族临时备注（只读参考，请在交付报告中说明由队长决定是否沉淀）' }
     const id = typeof familyId === 'string' ? familyId.trim() : ''
     if (!id) return { ok: false, code: 'invalid-input', error: 'familyId 不能为空' }
     const clean = sanitizeFamilyNoteContent(content)
     if (!clean) return { ok: false, code: 'invalid-input', error: '备注内容不能为空' }
     const name = typeof actor.name === 'string' && actor.name.trim()
       ? actor.name.trim().slice(0, 64)
-      : (actor.type === 'user' ? '用户' : actor.type === 'leader' ? '队长' : '队员')
+      : (actor.type === 'user' ? '用户' : '队长')
     const locked = actor.type === 'user' && options.locked !== false
     let broadcast: FamilyNotesSnapshot | undefined
     // 锁内 load 最新磁盘状态 → 修改 → 落盘；锁外广播。双实例并发写以文件锁串行，
@@ -225,7 +226,7 @@ export class FamilyNoteStore implements FamilyNoteRunnerPort {
     const id = typeof familyId === 'string' ? familyId.trim() : ''
     const key = typeof noteId === 'string' ? noteId.trim() : ''
     if (!id || !key) return { ok: false, code: 'invalid-input', error: 'familyId 与 noteId 不能为空' }
-    if (actor.type === 'worker') return { ok: false, code: 'forbidden', error: '队员仅可新增家族临时备注，无权修改或删除已有条目' }
+    if (actor.type === 'worker') return { ok: false, code: 'forbidden', error: '队员无权修改家族临时备注（只读参考，请在交付报告中说明由队长决定是否沉淀）' }
     const clean = sanitizeFamilyNoteContent(content)
     if (!clean) return { ok: false, code: 'invalid-input', error: '备注内容不能为空' }
     let broadcast: FamilyNotesSnapshot | undefined
@@ -257,7 +258,7 @@ export class FamilyNoteStore implements FamilyNoteRunnerPort {
     const id = typeof familyId === 'string' ? familyId.trim() : ''
     const key = typeof noteId === 'string' ? noteId.trim() : ''
     if (!id || !key) return { ok: false, code: 'invalid-input', error: 'familyId 与 noteId 不能为空' }
-    if (actor.type === 'worker') return { ok: false, code: 'forbidden', error: '队员仅可新增家族临时备注，无权修改或删除已有条目' }
+    if (actor.type === 'worker') return { ok: false, code: 'forbidden', error: '队员无权删除家族临时备注（只读参考，请在交付报告中说明由队长决定是否沉淀）' }
     let broadcast: FamilyNotesSnapshot | undefined
     const result = withFileLock(this.lockFileFor(id), (): FamilyNoteMutationResult => {
       const snapshot = this.load(id)

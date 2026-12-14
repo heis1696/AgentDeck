@@ -89,6 +89,7 @@ export interface IssueCommentLike {
 export interface DelegateCall {
   to: string
   prompt: string
+  background?: string
   /** 派工理由（领队自述，留痕展示用） */
   reason?: string
   /** summary 属性（可选布尔）：领队自评该单回灌需要压缩结论时才加——
@@ -587,6 +588,7 @@ export function stripReviews(text: string): string {
 }
 
 export interface DelegationContext {
+  canManageFamilyNotes?: boolean
   store: TaskStore
   runner: TaskRunner
   getTeam: () => AgentLike[]
@@ -1291,7 +1293,9 @@ export async function runDelegationLoop(
     const tailAnchor = ctx.buildTurnAnchor?.({ remainingRounds: 0, activeReportSeqs: tailMcpReports.filter((r) => r.reviewable).map((r) => r.seq) }) ?? ''
     const tailRejectNotice = rideAlong.length ? buildRejectNotice(rideAlong, rosterText, isMcp ? 'mcp' : 'prompt') : ''
     const tailFeedbackPrompt = isMcp
-      ? buildMcpReportFeedback(tailEntries.join('\n\n'), tailRejectNotice, { mode: 'final', anchor: tailAnchor || undefined })
+      ? buildMcpReportFeedback(tailEntries.join('\n\n'), tailRejectNotice, {
+          mode: 'final', anchor: tailAnchor || undefined, canManageFamilyNotes: ctx.canManageFamilyNotes
+        })
       : (tailAnchor ? `${budgetTailFeedback(tailEntries.join('\n\n'), tailRejectNotice)}\n\n${tailAnchor}` : budgetTailFeedback(tailEntries.join('\n\n'), tailRejectNotice))
     try {
       const turn = await runner.sendTurn(taskId, session, tailFeedbackPrompt, runId)
@@ -1758,7 +1762,9 @@ export async function runDelegationLoop(
         activeReportSeqs: roundMcpReports.filter((r) => r.reviewable).map((r) => r.seq)
       }) ?? ''
       feedbackPrompt = isMcp
-        ? buildMcpReportFeedback(report, rejectNotice, { mode: rejectNotice ? 'rejects' : 'normal', anchor: roundAnchor || undefined })
+        ? buildMcpReportFeedback(report, rejectNotice, {
+            mode: rejectNotice ? 'rejects' : 'normal', anchor: roundAnchor || undefined, canManageFamilyNotes: ctx.canManageFamilyNotes
+          })
         : (roundAnchor ? `${buildReportFeedback(report, rejectNotice)}\n\n${roundAnchor}` : buildReportFeedback(report, rejectNotice))
       resultNote = `第 ${round} 轮结果已回灌，等待领队继续`
       roundNotePrefix = `第 ${round} 轮评估`

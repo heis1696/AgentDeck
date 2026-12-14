@@ -1,7 +1,7 @@
 // 家族接力专项冒烟（纯本地、不调外部模型 API）：阶段 1 子单 B + 主进程粘合的验收面。
 // 覆盖四大块：
 //   1. familyId 统一推导与继承（接力/转接/委派子单/脑内会议/Fork 分叉）；
-//   2. FamilyNoteStore 全权限矩阵（用户锁、队长改删、队员追加、30 条上限、Fork 拷贝隔离、孤儿回收、
+//   2. FamilyNoteStore 全权限矩阵（用户锁、队长改删、队员只读、30 条上限、Fork 拷贝隔离、孤儿回收、
 //      跨进程双实例一致性、深层后代/会议家族回收保护）；
 //   3. 接力显式收官（MCP 工具动态裁剪+二次强校验、Prompt <relay-conclusion> 解析/防复述/剥离、
 //      接力优先忽略收官、followUp/retry 清旧收官、原始总任务坐标注入）；
@@ -143,10 +143,10 @@ console.log('2. FamilyNoteStore 全权限矩阵：')
   check(delOwn.ok && notes.snapshot('fam_1').notes.length === 1, '队长删自己非锁条目：成功')
 
   const wAdd = notes.add('fam_1', '子单发现：构建脚本必须用 pnpm', worker)
-  check(wAdd.ok && wAdd.note?.authorType === 'worker', '队员追加：成功')
-  const wUpd = notes.update('fam_1', wAdd.note.id, '队员想改', worker)
+  check(!wAdd.ok && wAdd.code === 'forbidden', '队员追加：拒绝（forbidden）')
+  const wUpd = notes.update('fam_1', n1.note.id, '队员想改', worker)
   check(!wUpd.ok && wUpd.code === 'forbidden', '队员修改：拒绝（forbidden）')
-  const wDel = notes.remove('fam_1', wAdd.note.id, worker)
+  const wDel = notes.remove('fam_1', n1.note.id, worker)
   check(!wDel.ok && wDel.code === 'forbidden', '队员删除：拒绝（forbidden）')
 
   const unlock = notes.toggleLock('fam_1', n1.note.id, false, user)
@@ -280,7 +280,7 @@ console.log('4. 提示词契约：')
   const manageBlock = p.buildFamilyNotesBlock([note], 'manage')
   check(manageBlock.includes('agentdeck_family_note_add') === false && manageBlock.includes('可新增/修改/删除'), '备注块：manage 权限说明')
   const bigNotes = Array.from({ length: 60 }, (_, i) => ({ id: 'fn_' + i, familyId: 'f', content: 'x'.repeat(150), authorType: 'leader', authorName: 'B', createdAt: now + i, updatedAt: now + i }))
-  const capped = p.buildFamilyNotesBlock(bigNotes, 'add')
+  const capped = p.buildFamilyNotesBlock(bigNotes, 'readonly')
   check(capped.length < 5000 && capped.includes('已省略最早'), `备注块：注入预算封顶 + 省略标注（${capped.length} 字符）`)
   check(capped.includes('fn_59') && !capped.includes('fn_0'), '备注块：优先保留最新条目')
   check(p.buildFamilyNotesDeltaBlock([], 3) === '', '增量块：空家族返回空串')
@@ -291,8 +291,6 @@ console.log('4. 提示词契约：')
   check(p.buildHostFraming({ ...framingBase, canConcludeRelay: true }).includes('agentdeck_conclude_relay'), 'Host Framing：后继棒收官工具说明')
   check(!p.buildHostFraming({ ...framingBase, canConcludeRelay: false }).includes('agentdeck_conclude_relay'), 'Host Framing：首棒不出现收官工具')
   check(p.buildHostFraming({ ...framingBase, familyNotePermission: 'manage' }).includes('agentdeck_family_note_update'), 'Host Framing：manage 三写工具说明')
-  const addFraming = p.buildHostFraming({ ...framingBase, familyNotePermission: 'add' })
-  check(addFraming.includes('agentdeck_family_note_add') && !addFraming.includes('agentdeck_family_note_update'), 'Host Framing：add 只追加')
   check(!p.buildHostFraming({ ...framingBase, familyNotePermission: 'readonly' }).includes('agentdeck_family_note_add') && p.buildHostFraming({ ...framingBase, familyNotePermission: 'readonly' }).includes('只读'), 'Host Framing：readonly 无写工具说明')
   check(!p.buildHostFraming({ ...framingBase, familyNotePermission: 'none' }).includes('家族临时备注'), 'Host Framing：none 不注入备注段')
 }
@@ -308,7 +306,7 @@ console.log('5. MCP 工具动态注册与二次强校验：')
     remove: (noteId) => notes.remove('fam_mcp', noteId, { type: 'leader', name: 'Boss' })
   }
   const epFirst = await server.registerRun(minimalBinding('first_bat', { canConcludeRelay: false, familyNotePermission: 'manage', familyId: 'fam_mcp', stageLabel: undefined }, { familyNotes: wiredNotes }))
-  const epSucc = await server.registerRun(minimalBinding('succ', { canConcludeRelay: true, familyNotePermission: 'add', familyId: 'fam_mcp', stageLabel: '第 2 棒' }, { familyNotes: wiredNotes }))
+  const epSucc = await server.registerRun(minimalBinding('succ', { canConcludeRelay: true, familyNotePermission: 'manage', familyId: 'fam_mcp', stageLabel: '第 2 棒' }, { familyNotes: wiredNotes }))
   const epReadonly = await server.registerRun(minimalBinding('council', { canConcludeRelay: false, familyNotePermission: 'readonly', familyId: 'fam_mcp' }, { familyNotes: wiredNotes }))
   const epNoPort = await server.registerRun(minimalBinding('noport', { canConcludeRelay: true, familyNotePermission: 'manage', familyId: 'fam_mcp' }))
 
@@ -319,7 +317,7 @@ console.log('5. MCP 工具动态注册与二次强校验：')
   check(!namesFirst.includes('agentdeck_conclude_relay'), '首棒（canConcludeRelay=false）：不注册 conclude_relay')
   check(namesFirst.includes('agentdeck_family_note_add') && namesFirst.includes('agentdeck_family_note_update') && namesFirst.includes('agentdeck_family_note_delete'), 'manage 权限 + 端口：注册全部写工具')
   check(namesSucc.includes('agentdeck_conclude_relay'), '后继棒：注册 conclude_relay')
-  check(namesSucc.includes('agentdeck_family_note_add') && !namesSucc.includes('agentdeck_family_note_update') && !namesSucc.includes('agentdeck_family_note_delete'), 'add 权限：只注册追加工具')
+  check(namesSucc.includes('agentdeck_family_note_add') && namesSucc.includes('agentdeck_family_note_update') && namesSucc.includes('agentdeck_family_note_delete'), '后继棒管理权限：注册全部写工具')
   check(!namesRo.includes('agentdeck_family_note_add') && !namesRo.includes('agentdeck_family_note_update') && !namesRo.includes('agentdeck_family_note_delete'), 'readonly（脑内会议/办公室）：不注册任何写工具')
   check(!namesNoPort.includes('agentdeck_family_note_add'), '未挂 familyNotes 端口：不注册家族工具')
 
@@ -331,8 +329,8 @@ console.log('5. MCP 工具动态注册与二次强校验：')
   check(emptySummary.isError, '二次强校验：空 summary 被拒')
   const roAdd = await mcpCall(epReadonly, 'agentdeck_family_note_add', { content: '只读会话想写入' }, 23)
   check(roAdd.isError, '二次强校验：readonly 调家族写工具被拒')
-  const succUpdate = await mcpCall(epSucc, 'agentdeck_family_note_update', { noteId: 'fn_x', content: 'y' }, 24)
-  check(succUpdate.isError, 'add 权限调 update：工具未注册被拒')
+  const roUpdate = await mcpCall(epReadonly, 'agentdeck_family_note_update', { noteId: 'fn_x', content: 'y' }, 24)
+  check(roUpdate.isError && roUpdate.payload.code === 'forbidden', 'readonly 权限调 update：拒绝')
 
   const okAdd = await mcpCall(epSucc, 'agentdeck_family_note_add', { content: '后继棒追加的接口发现' }, 25)
   check(!okAdd.isError && okAdd.payload.ok === true && notes.snapshot('fam_mcp').notes.some((n) => n.content.includes('接口发现')), 'add 工具：写入成功落到 FamilyNoteStore')
@@ -512,7 +510,7 @@ console.log('7. Runner 端到端（MCP 模式）：')
       captured.prompts.set(taskId, { prompt, systemPrompt: systemPrompt ?? '' })
       const cfg = plan.get(taskId) ?? {}
       const names = await mcpList(mcpEndpoint, 1)
-      cfg.check?.(names)
+      await cfg.check?.(names, mcpEndpoint)
       for (const call of cfg.calls ?? []) await mcpCall(mcpEndpoint, call.name, call.args, call.id)
       const q = queues.get(taskId) ?? ['完成。']
       const text = q.length > 1 ? q.shift() : q[0]
@@ -588,14 +586,20 @@ console.log('7. Runner 端到端（MCP 模式）：')
   check(fuM2.ok && fuM2Send.includes('用户随后外部追加的备注') && fuM2Send.includes('家族临时备注已更新'), '外部新增：下轮 followUp 附带增量块')
   check(captured.prompts.get(mSucc.id)?.prompt.includes('MCP 家族既有备注：禁止直推 main'), 'MCP 首条消息：家族备注全量注入')
 
-  // 委派子单：add-only（角色权限矩阵在 runner 侧的真实计算）
+  // 委派子单：只读（角色权限矩阵在 runner 侧的真实计算）
   const mChild = mcpStore.create({ title: '子单', prompt: '队员任务', workdir: '', backend: 'mcpfake', agentId: 'ML', parentTaskId: mOrigin.id, issueId: 'iss_MR' })
   let childToolShape = null
-  plan.set(mChild.id, { check: (names) => { childToolShape = names.includes('agentdeck_family_note_add') && !names.includes('agentdeck_family_note_update') && !names.includes('agentdeck_family_note_delete') && !names.includes('agentdeck_conclude_relay') } })
+  plan.set(mChild.id, { check: async (names, endpoint) => {
+    childToolShape = !names.some((name) => name.startsWith('agentdeck_family_note_')) && !names.includes('agentdeck_conclude_relay')
+    const denied = await mcpCall(endpoint, 'agentdeck_family_note_add', { content: '子单强制写入' }, 41)
+    check(denied.isError && denied.payload.code === 'forbidden', '委派子单：强行追加返回 forbidden')
+  } })
   queues.set(mChild.id, ['子单完成。'])
   mcpRunner.enqueue(mcpStore.get(mChild.id))
   await waitForStatus(mcpStore, mChild.id, ['done'])
-  check(childToolShape === true, '委派子单：只注册 family_note_add（无改删/收官）')
+  check(childToolShape === true, '委派子单：不注册家族写工具与收官工具')
+  const childPrompt = captured.prompts.get(mChild.id)
+  check(childPrompt.prompt.includes('禁止直推 main') && childPrompt.prompt.includes('只读参考') && childPrompt.systemPrompt.includes('写进交付报告'), '委派子单：仍注入备注与只读说明')
   const childDone = mcpStore.get(mChild.id)
   const childFamily = mcpRunner['resolveTaskFamilyMeta'](childDone)
   check(childFamily.familyId === 'iss_MR' && childFamily.stageIndex === 1, '委派子单：沿 parentTaskId 继承家族（无接力链棒次）')

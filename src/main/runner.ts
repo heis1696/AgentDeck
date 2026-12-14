@@ -16,7 +16,7 @@ import type { AgentBackend, BackendMcpEndpoint, BackendSession, BackendSessionEv
 import { runDelegationLoop, parseContinueMerged, stripContinue, parseDelegates, stripDelegates, stripRoundNotes, stripReviews, parseConsultsMerged, stripConsults, parseInvestigatesMerged, stripInvestigates, ancestorBudget, escapeProtocolLiterals, findUnmatchedConsultOpens, findUnmatchedInvestigateOpens, unmatchedConsultOpenReason, unmatchedInvestigateOpenReason, MAX_DEPTH, MAX_TOTAL_ROUNDS, type AgentLike, type DelegateCall, type ConsultCall, type InvestigateCall, type IssueCommentLike } from './delegate'
 import { buildAgentPrompt, buildChildFollowUpPrompt, buildDelegationBlock, buildForkNativePrompt, buildForkSnapshotPrompt, buildHostFraming, buildFallbackMcpBrief, buildMcpDelegationBlock, buildTurnAnchor, buildWorkspaceMemoryIndexBlock, buildFamilyNotesBlock, buildFamilyNotesDeltaBlock, buildRelayOriginContextBlock, isCaptainLike, handoffNoteBlock, transferContextBlock, buildTransferReceiveCue, delegateRecoveryNotice, consultReplyFeedback, investigationFeedback, CONTINUE_BLOCK, MCP_CONTINUE_BLOCK, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type HostRoleKind, type HostWorkspaceKind } from './prompts'
 import { parseRelayConclusionMerged, relayConclusionTimelineText, stripRelayConclusion } from './relay-conclusion'
-import { McpDelegationServer, isAgentDeckMcpToolName, type McpRunBinding } from './mcp-delegation-server'
+import { McpDelegationServer, isAgentDeckMcpToolName, readTextPage, type McpRunBinding } from './mcp-delegation-server'
 import {
   RunBaseMergeTracker,
   mergeChildToBase,
@@ -1039,6 +1039,25 @@ export class TaskRunner {
     }
   }
 
+  private readableParentTasks(task: Task) {
+    if (!task.parentTaskId || task.parentTaskId === task.id) return undefined
+    const parent = this.store.get(task.parentTaskId)
+    if (!parent || isOfficeTask(parent) || !parent.prompt.trim()) return undefined
+    const visited = new Set([task.id, parent.id])
+    let root = parent
+    while (root.parentTaskId && !visited.has(root.parentTaskId)) {
+      const ancestor = this.store.get(root.parentTaskId)
+      if (!ancestor || isOfficeTask(ancestor) || !ancestor.prompt.trim()) break
+      visited.add(ancestor.id)
+      root = ancestor
+    }
+    return { parent, root, hasRootTask: root.id !== parent.id }
+  }
+
+  private familyNotePermission(task: Task): 'manage' | 'readonly' {
+    return task.council || isOfficeTask(task) || task.parentTaskId ? 'readonly' : 'manage'
+  }
+
   /** 计算任务的 AgentDeck 平台认知上下文（角色、工作区契约、可派名单、咨询对象与协议通道） */
   private resolveHostContext(task: Task, backend: AgentBackend) {
     const team = this.getTeam?.() ?? []
@@ -1090,19 +1109,14 @@ export class TaskRunner {
     const canHandoff = !isCouncil && !isWorker && !office && !!task.issueId
     // 阶段接力显式收官只对接力后继棒暴露（首棒/委派子单/会议零噪音）
     const canConcludeRelay = canHandoff && !!task.continuesFrom
-    // 家族临时备注权限矩阵：脑内会议/办公室只读；顶层负责人（含首棒/接力后继/转接新队长/顶层单兵）可增改删；委派子单只追加。
-    // 'none'（未挂端口）由调用点按 this.familyNotesPort 折算，此处恒给出三值之一
-    const familyNotePermission: 'manage' | 'add' | 'readonly' = (isCouncil || office)
-      ? 'readonly'
-      : isWorker
-        ? 'add'
-        : 'manage'
+    const familyNotePermission = this.familyNotePermission(task)
+    const parents = this.readableParentTasks(task)
     const maxRounds = this.opts().delegateMaxRounds ?? 6
     const maxTotalRounds = this.opts().delegateMaxTotalRounds ?? MAX_TOTAL_ROUNDS
     const maxDepth = this.opts().delegateMaxDepth ?? MAX_DEPTH
     const canConveneCouncil = !!this.innerCouncil && (roleKind === 'leader' || roleKind === 'solo') && task.backend !== 'dsh' && (this.opts().maxCouncilsPerTask ?? DEFAULT_MAX_COUNCILS_PER_TASK) > 0
     const activeRules = (this.taskWorkspaceRules.get(task.id) ?? []).filter((r) => ruleMatchesRole(r.target, roleKind))
-    return { me, framingAgent, team, isCouncil, office, isWorker, isInvestigation, isLeader, roleKind, workspaceKind, workspaceKey, consultEnabled, canConveneCouncil, activeRules, transport, sysMode, subs, peers, canHandoff, canConcludeRelay, familyNotePermission, maxRounds, maxTotalRounds, maxDepth }
+    return { me, framingAgent, team, isCouncil, office, isWorker, isInvestigation, isLeader, roleKind, workspaceKind, workspaceKey, consultEnabled, canConveneCouncil, activeRules, transport, sysMode, subs, peers, canHandoff, canConcludeRelay, familyNotePermission, parents, maxRounds, maxTotalRounds, maxDepth }
   }
 
   /**
@@ -1184,6 +1198,7 @@ export class TaskRunner {
       transport: ctx.transport,
       canHandoff: ctx.canHandoff,
       canConcludeRelay: ctx.canConcludeRelay,
+      canReadParentTask: !!ctx.parents,
       familyNotePermission: this.familyNotesPort ? ctx.familyNotePermission : 'none',
       maxRounds: ctx.maxRounds,
       workspaceKey: ctx.workspaceKey,
@@ -1227,13 +1242,13 @@ export class TaskRunner {
       const live = getLiveContext()
       if (!port || !live) return { ok: false, code: 'io-failed', error: '当前任务未挂载家族临时备注端口' }
       const permission = live.host.familyNotePermission
-      if (permission !== 'manage' && permission !== 'add') {
+      if (permission !== 'manage') {
         return { ok: false, code: 'forbidden', error: '当前角色对家族临时备注没有写权限（只读参考）' }
       }
       const stageLabel = this.stageLabelOf(live.task)
       const actor: FamilyNoteActor = {
-        type: permission === 'add' ? 'worker' : 'leader',
-        name: live.host.framingAgent?.name?.trim() || (permission === 'add' ? '队员' : '队长'),
+        type: 'leader',
+        name: live.host.framingAgent?.name?.trim() || '队长',
         ...(live.host.framingAgent?.id ? { agentId: live.host.framingAgent.id } : {}),
         taskId,
         ...(live.task.issueId ? { issueId: live.task.issueId } : {}),
@@ -1298,6 +1313,7 @@ export class TaskRunner {
           transport: 'mcp',
           canHandoff: live.host.canHandoff,
           canConcludeRelay: live.host.canConcludeRelay,
+          canReadParentTask: !!live.host.parents,
           familyNotePermission: this.familyNotesPort ? live.host.familyNotePermission : 'none',
           maxRounds: live.host.maxRounds,
           workspaceKey: live.host.workspaceKey,
@@ -1374,6 +1390,13 @@ export class TaskRunner {
           canAskUser: host.transport === 'mcp' && backend.supportsResume && (host.roleKind === 'leader' || host.roleKind === 'solo') && !current.parentTaskId && !isOfficeTask(current) && !current.council,
           canHandoff: host.canHandoff,
           canConcludeRelay: host.canConcludeRelay,
+          canReadParentTask: !!host.parents,
+          ...(host.parents ? { parentTask: {
+            taskId: host.parents.parent.id,
+            title: host.parents.parent.title,
+            totalChars: host.parents.parent.prompt.length,
+            hasRootTask: host.parents.hasRootTask
+          } } : {}),
           familyNotePermission: this.familyNotesPort ? host.familyNotePermission : 'none',
           familyId: family.familyId,
           ...(stageLabel ? { stageLabel } : {}),
@@ -1421,6 +1444,17 @@ export class TaskRunner {
                 ...(a.role ? { role: a.role } : {})
               }))
           } : {})
+        }
+      },
+      readParentTask: ({ scope = 'parent', ...page }) => {
+        const current = this.store.get(taskId)
+        const parents = current && this.readableParentTasks(current)
+        if (!parents) return { ok: false, error: '没有可读取的上级任务原文。' }
+        const target = scope === 'root' ? parents.root : parents.parent
+        if (!target.prompt.trim()) return { ok: false, error: '所选上级任务原文为空。' }
+        return {
+          ok: true, scope, parentTaskId: target.id, title: target.title, hasRootTask: parents.hasRootTask,
+          ...readTextPage(target.prompt, page)
         }
       },
       dispatchWorker: async (call) => {
@@ -2034,6 +2068,7 @@ export class TaskRunner {
         // it must never rediscover the identity from whatever record is latest
         // by the time the turn's response is processed.
         const outcome = await runDelegationLoop(taskId, session, r, runCondition(claim), {
+          canManageFamilyNotes: !!this.familyNotesPort && this.familyNotePermission(task) === 'manage',
           store: this.store,
           runner: this,
           getTeam: () => this.getTeam?.() ?? [],
@@ -2814,16 +2849,19 @@ export class TaskRunner {
       }
     }
     const assembleStandardPrompt = (bodyText: string) => {
+      const structuredTask = isWorker && (bodyText.startsWith('【只读协作约定】\n') || bodyText.startsWith('【子任务指令】\n'))
+      const taskBody = structuredTask ? bodyText : `【任务】\n${bodyText}`
       let assembled: string
       if (hostCtx.sysMode === 'native') {
-        assembled = `【任务】\n${bodyText}`
+        assembled = taskBody
       } else if (hostCtx.transport === 'mcp') {
         const brief = buildFallbackMcpBrief({
           agent: hostCtx.framingAgent, team, roleKind: hostCtx.roleKind,
           workspaceKind: hostCtx.workspaceKind, transport: 'mcp', workspaceKey: hostCtx.workspaceKey,
+          canReadParentTask: !!hostCtx.parents,
           hasWorkspaceMemory: !!this.getSharedDir && !!task.workdir.trim(), userRules: hostCtx.activeRules
         })
-        assembled = `${brief}\n\n【任务】\n${bodyText}`
+        assembled = `${brief}\n\n${taskBody}`
       } else {
         const fallbackFraming = buildHostFraming({
           agent: hostCtx.framingAgent,
@@ -2833,6 +2871,7 @@ export class TaskRunner {
           transport: 'prompt',
           canHandoff: hostCtx.canHandoff,
           canConcludeRelay: hostCtx.canConcludeRelay,
+          canReadParentTask: !!hostCtx.parents,
           familyNotePermission: this.familyNotesPort ? hostCtx.familyNotePermission : 'none',
           maxRounds: hostCtx.maxRounds,
           workspaceKey: hostCtx.workspaceKey,
@@ -2846,8 +2885,8 @@ export class TaskRunner {
           autoMergeToBase: this.opts().autoMergeToBase === true
         })
         assembled = hostCtx.framingAgent
-          ? `${fallbackFraming}\n\n${buildAgentPrompt(hostCtx.framingAgent, bodyText, team)}`
-          : `${fallbackFraming}\n\n【任务】\n${bodyText}`
+          ? `${fallbackFraming}\n\n${buildAgentPrompt(hostCtx.framingAgent, bodyText, team, { structuredTask })}`
+          : `${fallbackFraming}\n\n${taskBody}`
       }
       if (task.handoff) assembled = `${assembled}\n\n${task.transfer ? transferContextBlock(task.handoff) : handoffNoteBlock(task.handoff)}`
       if (!office && me?.subordinates?.length && task.backend !== 'dsh' && !(task.suppressIssue && task.parentTaskId)) {

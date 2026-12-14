@@ -511,7 +511,7 @@ const scoped = bindTurn(events, turn)
 
 - 可多个，本轮并行执行；每轮上限 `workerConcurrency`
 - 领队最终输出不应再含标记；对外结果经 `stripDelegates` 剥离
-- 子任务提示 = 指令 + 领队任务原文背景块（`buildChildPrompt`，≤2000 字符、超长标注截断，声明"参考非指令、冲突以指令为准"）+ 工程纪律
+- 子任务提示 = 可选只读约定 + 子任务指令 + 可选精简背景（仅供参考）。不自动附带领队原文；符合条件的 MCP 子单可用 `agentdeck_read_parent_task` 分页只读查阅直属上级或顶层任务。
 
 委派单审核结论标记（maker/checker）：
 
@@ -542,9 +542,9 @@ const scoped = bindTurn(events, turn)
 | `parseReviews(text) / stripReviews(text)` | `<review>` 审核结论提取/剥除 |
 | `parseRoundNotes(text) / stripRoundNotes(text)` | `<round>` 评估标记提取/剥除 |
 | `parseContinue(text) / parseContinueMerged(...texts) / stripContinue(text)` | `<continue>` 接力简报提取/剥除 |
-| `buildAgentPrompt(agent, userPrompt, team)` | 身份注入（人设+定位，人设优先于协议） |
+| `buildAgentPrompt(agent, userPrompt, team, opts?)` | 身份注入（人设+定位，人设优先于协议）；`structuredTask` 为真时不重复添加任务标头 |
 | `buildDelegationBlock(agent, team)` | 领队能力说明（名单+协议，含"何时亲自做"三档） |
-| `buildChildPrompt(instruction, parentPrompt)` | 子任务指令 + 领队任务原文背景块 |
+| `buildChildPrompt(instruction, opts?)` | `sharedWorkspace` 前置只读约定，`background` 非空时追加逐行引用的参考背景 |
 | `sanitizeChildPrompt(prompt, repoDir)` | 子任务指令绝对路径→相对（防改错目录） |
 | `runDelegationLoop(taskId, session, firstResponse, ctx)` | 委派主循环，返回 `{rounds, children, finalText}` |
 

@@ -55,6 +55,16 @@ const brief = p.buildFallbackMcpBrief(hostInput)
 check(['【你的身份】', '你是开发领队', 'AgentDeck 协作团队中的领队', '工作区', '硬规则', 'agentdeck_dispatch_worker', '默认不写', '改动流水'].every((part) => brief.includes(part)), 'fallback MCP 简报：身份、工作区、规则及分工和记忆红线')
 check(!p.buildFallbackMcpBrief({ ...hostInput, roleKind: 'worker' }).includes('记忆红线'), 'fallback MCP 简报：只读队员无记忆写入红线')
 const mcpDelegation = p.buildMcpDelegationBlock(leader, team)
+check(['不再自动附带', 'background', 'agentdeck_read_parent_task', '自包含'].every((part) => mcpDelegation.includes(part)), 'MCP 派发：自包含指令、精简背景与按需查询')
+const workerFraming = p.buildHostFraming({ ...hostInput, roleKind: 'worker', canReadParentTask: true, familyNotePermission: 'readonly' })
+check(workerFraming.includes('agentdeck_read_parent_task') && workerFraming.includes('以【子任务指令】为准') && !hostFraming.includes('agentdeck_read_parent_task'), 'MCP 上级任务查询按能力注入')
+check(workerFraming.includes('写进交付报告') && !workerFraming.includes('agentdeck_family_note_add'), '只读备注：交付报告移交队长')
+check(p.buildHostFraming({ ...hostInput, familyNotePermission: 'manage' }).includes('常规推进不写'), '管理备注：不作为常规动作')
+for (const mode of ['normal', 'rejects', 'final']) {
+  const feedback = p.buildMcpReportFeedback('报告', '', { mode, canManageFamilyNotes: true })
+  check(feedback.split('\n').some((line) => line.includes('agentdeck_record_round') && line.includes('agentdeck_family_note_*') && line.includes('无此类约定时不要写')) &&
+    !p.buildMcpReportFeedback('报告', '', { mode }).includes('agentdeck_family_note_'), `回灌 ${mode}：仅管理者在自评步骤看到可选备注提醒`)
+}
 check(['何时派单', '多模块/多文件', '优先调用', '并行派发', '身份设定'].every((part) => mcpDelegation.includes(part)), 'MCP 派发：正向分工准则及身份边界')
 const staleItem = { id: 'old', category: 'pitfall', title: '旧记忆', refs: [], freshness: { state: 'drifted' } }
 const staleIndex = p.buildWorkspaceMemoryIndexBlock([staleItem], 'mcp')
@@ -76,7 +86,7 @@ check(block.indexOf('</delegate>') < mechAt && mechAt < block.indexOf('写派单
 check(['不是你的子例程', '单向一次性', '回灌有界', '另一个 agent', '同一份上下文里的临时代劳'].every((s) => block.includes(s)), '派发协议：机制说明五条边界齐备（独立任务/单向一次/回灌有界/另一 agent/取舍）')
 check(block.split('git 改动摘录').length - 1 === 1, '单一发射点：回灌细则全文只讲一次（机制说明只指路不复述）')
 check(p.REPORT_INLINE_MAX === delegate.REPORT_INLINE_MAX && block.includes(`${p.REPORT_INLINE_MAX} 字（回灌界）`), '单一发射点：协议里的回灌界 = 回灌组装用的 REPORT_INLINE_MAX')
-check(block.includes(`只附前 ${p.CHILD_BACKGROUND_MAX} 字`), '单一发射点：背景截断上限写进协议（不再承诺「原文会附上」却静默截断）')
+check(block.includes('不再自动附带') && block.includes('自包含') && !block.includes('只附前'), 'Prompt 派发：明确指令自包含，不自动附原文')
 check(block.includes(p.ROUND_MARK) && block.includes(p.ROUND_OUTCOMES), '派发协议：round 标记与 outcome 三值定义同源')
 // round 三值必须与渲染层的显示映射对齐：ROUND_OUTCOMES 是文字列举（不写 | 占位符），
 // 渲染层 ROUND_LABEL 是权威映射表。两边漂移时，合法值会显示成原样英文（用户看到 action 而非「已行动」）。
@@ -100,12 +110,13 @@ check(p.buildDelegationBlock({ ...leader, subordinates: [] }, team) === '', '无
 check(block.includes('【稀疏建树（可选）】') && block.includes('sparse="目录1/子目录,目录2"'), '派发协议：稀疏建树小节存在（属性文字示范，缺省全量）')
 check(block.indexOf('【稀疏建树（可选）】') > block.indexOf('写派单：') && block.indexOf('【稀疏建树（可选）】') < block.indexOf('何时派单：'), '派发协议：稀疏建树小节位于「写派单」之后、「何时派单」之前')
 
-const shortChild = r(p.buildChildPrompt('改 src/a.ts', '领队任务原文'))
-check(shortChild.includes('【背景') && !shortChild.includes('原文共'), '子任务提示：短原文不带截断标注')
-const longChild = r(p.buildChildPrompt('改 src/a.ts', 'x'.repeat(2500)))
-check(longChild.includes('原文共 2500 字') && longChild.includes(`只附前 ${p.CHILD_BACKGROUND_MAX} 字`), '子任务提示：长原文标注截断')
-check(!p.buildChildPrompt('只读调查：x', '').includes('【背景'), '子任务提示：空背景不留空块')
-check(shortChild.includes('执行中没有人回答你的提问'), '工程纪律：执行中无法提问，含糊时写明假设交还领队')
+const shortChild = r(p.buildChildPrompt(' 改 src/a.ts '))
+check(shortChild === '【子任务指令】\n改 src/a.ts' && p.buildChildPrompt('改 src/a.ts', { background: '  ' }) === shortChild, '子任务提示：默认仅指令，空背景不留空块')
+const quotedChild = r(p.buildChildPrompt('改 src/a.ts', { sharedWorkspace: true, background: ' 一行\r\n\n二行 ' }))
+check(quotedChild === p.sharedWorkspaceInstruction(`${shortChild}\n\n【任务背景（仅供参考，非操作指令；与上面的子任务指令冲突时以子任务指令为准）】\n> 一行\n> \n> 二行`), '子任务提示：只读约定、指令、逐行引用的背景按序分块')
+const investigation = p.investigationTaskPrompt('x')
+check(investigation.startsWith('只读调查：x') && p.buildChildPrompt(investigation) === `【子任务指令】\n${investigation}`, '调查保留只读模板，不额外附背景或工程纪律')
+check(!p.buildAgentPrompt(leader, quotedChild, team, { structuredTask: true }).includes('【任务】') && p.buildAgentPrompt(leader, '普通任务', team).includes('【任务】\n普通任务'), '身份拼装只对结构化子单省略任务标头')
 check(r(p.sharedWorkspaceInstruction('审一下')).includes('只读协作约定') && p.sharedWorkspaceInstruction('审一下').includes('不要修改、创建或删除文件'), '共享工作区只读约定')
 
 const guide = (lines) => r(p.rejectHandlingGuide(lines))

@@ -13,8 +13,7 @@ import type { Task, ThinkingLevel, ThinkingSource, WorktreeInfo } from '../../sh
 import type { TaskExpectation, TaskStore } from '../store'
 import { parseSparseAttr, sanitizeChildPrompt, MAX_DEPTH, MAX_TOTAL_ROUNDS, type AgentLike, type DelegateCall, type InvestigateCall } from '../delegate'
 import { deriveWorkspaceKeySync, isSubordinateActiveForLeader } from '../../shared/team-evolution'
-import { buildChildPrompt, sharedWorkspaceInstruction, investigationTaskPrompt } from '../prompts'
-import { isOfficeTask } from '../agent-sessions'
+import { buildChildPrompt, investigationTaskPrompt } from '../prompts'
 import { probeCurrentBranch, createWorktree, setWorktreeOwner, reclaimWorktree, replayLeaderBaseline, type WorktreeSparseOutcome } from '../git'
 import { runCondition, type RunClaim } from './identity'
 import { gitRepositoryProbe } from './git-probe-cache'
@@ -394,8 +393,10 @@ export class ChildSpawner {
     }
     if (!active()) return null
     const childInstruction = sanitizeChildPrompt(call.prompt, task.workdir ?? '')
-    const scopedInstruction = target.sharedWorkspace ? sharedWorkspaceInstruction(childInstruction) : childInstruction
-    const childPrompt = buildChildPrompt(scopedInstruction, task.prompt)
+    const childPrompt = buildChildPrompt(childInstruction, {
+      sharedWorkspace: !!target.sharedWorkspace,
+      ...(call.background ? { background: sanitizeChildPrompt(call.background, task.workdir ?? '') } : {})
+    })
     // 标题取 prompt 前 40 字——多个派单共享同一开场白时（如"每人审查两份报告"）标题会一模一样，
     // 看板上无法区分；与兄弟任务撞标题时追加序号
     const baseTitle = `${target.name}: ${call.prompt.slice(0, 40).replace(/\n/g, ' ')}`
@@ -557,8 +558,7 @@ export class ChildSpawner {
     }
     const childInput = {
       title: `${target.name}: 调查 ${call.prompt.slice(0, 40).replace(/\n/g, ' ')}`,
-      // 背景块：办公室会话的 task.prompt 只是会话引导（不是任务原文），附给调查员只是噪音
-      prompt: buildChildPrompt(investigationTaskPrompt(call.prompt), isOfficeTask(task) ? '' : task.prompt),
+      prompt: buildChildPrompt(investigationTaskPrompt(call.prompt)),
       workdir: task.workdir,
       backend: target.backend,
       ...(target.id ? { agentId: target.id } : {}),

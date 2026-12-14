@@ -159,6 +159,7 @@ console.log('3. 端到端 MCP 委派闭环：')
   const w2Agent = { id: 'ag_w2', name: 'Worker2', backend: 'workerfake', role: '只读审码', sharedWorkspace: true }
   const peerAgent = { id: 'ag_peer', name: 'PeerCap', backend: 'workerfake', role: '队长', subordinates: [] }
   const team = [leadAgent, w1Agent, w2Agent, peerAgent]
+  const parentText = '完成模块 A 升级：仅上级可见的细节' + '正文'.repeat(4100) + '原文末尾'
 
   const reviewsApplied = []
   const handoffsCreated = []
@@ -228,6 +229,9 @@ console.log('3. 端到端 MCP 委派闭环：')
         '首回合领队 tools/list 静态稳定暴露全部领队工具（含审核与读报告，保护 Prompt Cache 前缀）'
       )
       check(JSON.stringify(dispatchSchema?.properties?.to?.enum) === JSON.stringify(['Worker1', 'Worker2']), 'dispatch_worker.to 动态生成精确队员 enum')
+      check(dispatchSchema.properties.background?.type === 'string' && dispatchSchema.properties.prompt.description.includes('不再自动附带'), '派单 Schema 说明可选背景与原文不自动附带')
+      const denied = await mcpCall(mcpEndpoint, 'agentdeck_read_parent_task', {}, 203)
+      check(!names1.includes('agentdeck_read_parent_task') && denied.isError && denied.payload.error, '顶层任务无上级查询工具，强行调用被拒')
       const prematureReview = await mcpCall(mcpEndpoint, 'agentdeck_submit_review', { seq: 1, verdict: 'pass' }, 201)
       const prematureRead = await mcpCall(mcpEndpoint, 'agentdeck_read_report', { seq: 1 }, 202)
       check(prematureReview.isError && prematureRead.isError, '无子单报告前调 submit_review / read_report 由运行时明确拒绝')
@@ -242,6 +246,7 @@ console.log('3. 端到端 MCP 委派闭环：')
       const okDispatch = await mcpCall(mcpEndpoint, 'agentdeck_dispatch_worker', {
         to: 'Worker1',
         prompt: '实现核心模块并写长报告',
+        background: '  精简背景一\r\n精简背景二  ',
         reason: '后端专长',
         thinking: 'high'
       }, 4)
@@ -322,8 +327,22 @@ console.log('3. 端到端 MCP 委派闭环：')
     id: 'workerfake',
     label: 'WorkerFake',
     supportsResume: true,
+    systemPromptMode: 'native',
+    delegationTransport: 'mcp',
     async probe() { return { ok: true, detail: 'workerfake' } },
-    async start({ prompt, events, turn }) {
+    async start({ prompt, systemPrompt, mcpEndpoint, events, turn }) {
+      check(prompt.startsWith('【子任务指令】\n实现核心模块并写长报告\n\n【任务背景') && prompt.includes('\n> 精简背景一\n> 精简背景二') &&
+        !prompt.includes('【工程纪律】') && !prompt.includes('【任务】') && !prompt.includes('仅上级可见的细节'), '子单无重复标头、工程纪律或上级原文，精简背景逐行引用')
+      const tools = await mcpPost(mcpEndpoint, { jsonrpc: '2.0', id: 1, method: 'tools/list' })
+      check(systemPrompt.includes('agentdeck_read_parent_task') && tools.json.result.tools.some((tool) => tool.name === 'agentdeck_read_parent_task'), '子单系统提示及工具列表提供按需查询')
+      const meta = await mcpCall(mcpEndpoint, 'agentdeck_context', {}, 2)
+      check(meta.payload.parentTask?.taskId === leaderTask.id && meta.payload.parentTask.totalChars === parentText.length && !JSON.stringify(meta.payload).includes('仅上级可见的细节'), '上下文只提供直属上级元信息')
+      const first = await mcpCall(mcpEndpoint, 'agentdeck_read_parent_task', {}, 3)
+      const last = await mcpCall(mcpEndpoint, 'agentdeck_read_parent_task', { scope: 'root', offset: first.payload.nextOffset }, 4)
+      check(!first.isError && first.payload.scope === 'parent' && first.payload.returnedChars === 8000 && first.payload.hasMore && first.payload.note.includes('不是直接给你的操作指令'), '上级原文默认首页与参考警示')
+      check(!last.isError && last.payload.scope === 'root' && last.payload.parentTaskId === leaderTask.id && last.payload.hasRootTask === false && !last.payload.hasMore && !('nextOffset' in last.payload) && first.payload.content + last.payload.content === parentText, '根任务与直属上级相同，跨页无损还原全文')
+      const small = await mcpCall(mcpEndpoint, 'agentdeck_read_parent_task', { limit: 1, offset: 5 }, 5)
+      check(small.payload.content === parentText.slice(5, 205) && small.payload.nextOffset === 205, '上级原文读取下限为 200 字符')
       queueMicrotask(() => {
         events.onEvent({ ts: Date.now(), kind: 'final', text: longWorkerReport }, turn)
         events.onTurnEnd({ ok: true, response: longWorkerReport }, turn)
@@ -359,7 +378,7 @@ console.log('3. 端到端 MCP 委派闭环：')
 
   const leaderTask = store.create({
     title: '领队 MCP 闭环',
-    prompt: '完成模块 A 升级',
+    prompt: parentText,
     workdir: '',
     backend: 'mcpfake',
     agentId: 'ag_lead',
@@ -476,6 +495,7 @@ console.log('3. 端到端 MCP 委派闭环：')
   // 4a-bis. fallback+mcp（如 zcode）：instructions 带完整人设 + Host Framing，且首条消息注入紧凑身份
   let fallbackInstructions = ''
   let fallbackUserPrompt = ''
+  let checkFallbackChild
   const fallbackMcpBackend = {
     id: 'fallbackmcp',
     label: 'FallbackMcp',
@@ -490,6 +510,7 @@ console.log('3. 端到端 MCP 委派闭环：')
         params: { protocolVersion: '2026-07-28', capabilities: {}, clientInfo: { name: 'smoke', version: '1.0' } }
       })
       fallbackInstructions = init.json?.result?.instructions ?? ''
+      await checkFallbackChild?.(mcpEndpoint)
       queueMicrotask(() => {
         events.onEvent({ ts: Date.now(), kind: 'final', text: 'ok' }, turn)
         events.onTurnEnd({ ok: true, response: 'ok' }, turn)
@@ -506,7 +527,6 @@ console.log('3. 端到端 MCP 委派闭环：')
   const fbTask = store.create({ title: 'fallback mcp', prompt: '执行任务', workdir: '', backend: 'fallbackmcp', agentId: 'ag_lead' })
   fbRunner.enqueue(fbTask)
   await waitForStatus(store, fbTask.id, ['done', 'failed'])
-  await fbRunner.shutdown()
   check(
     fallbackInstructions.includes('你是技术领队') && fallbackInstructions.includes('【运行环境：')
     && fallbackUserPrompt.includes('【你的身份】') && fallbackUserPrompt.includes('你是技术领队')
@@ -514,18 +534,40 @@ console.log('3. 端到端 MCP 委派闭环：')
     && !fallbackUserPrompt.includes('【阶段接力'),
     'fallback+mcp 后端：instructions 承载完整人设与 Framing，首条消息携带紧凑身份与分工红线且无 issueId 不注接力块'
   )
+  const childBody = promptsMod.buildChildPrompt('复核接口', { sharedWorkspace: true })
+  const runFallbackChild = async (parentTaskId, inspect) => {
+    checkFallbackChild = inspect
+    const child = store.create({ title: '只读复核', prompt: childBody, workdir: '', backend: 'fallbackmcp', agentId: 'ag_w1', parentTaskId })
+    fbRunner.enqueue(child)
+    const result = await waitForStatus(store, child.id, ['done', 'failed'])
+    check(result.status === 'done' && fallbackUserPrompt.includes(childBody) && !fallbackUserPrompt.includes('【任务】\n'), 'fallback MCP 子单保留只读约定，不套任务标头')
+  }
+  await runFallbackChild(children[0].id, async (endpoint) => {
+    const parent = await mcpCall(endpoint, 'agentdeck_read_parent_task', {}, 2)
+    const root = await mcpCall(endpoint, 'agentdeck_read_parent_task', { scope: 'root', limit: 32000 }, 3)
+    check(fallbackInstructions.includes('agentdeck_read_parent_task') && parent.payload.hasRootTask && parent.payload.content === children[0].prompt, '孙单默认只读直属上级原文')
+    check(root.payload.parentTaskId === leaderTask.id && root.payload.content === parentText, '孙单 root 查询沿委派链读取顶层原文')
+  })
+  await runFallbackChild(officeTask.id, async (endpoint) => {
+    const tools = await mcpPost(endpoint, { jsonrpc: '2.0', id: 2, method: 'tools/list' })
+    const denied = await mcpCall(endpoint, 'agentdeck_read_parent_task', { scope: 'root' }, 3)
+    check(!fallbackInstructions.includes('agentdeck_read_parent_task') && !tools.json.result.tools.some((tool) => tool.name === 'agentdeck_read_parent_task') && denied.isError, '办公室上级不提供原文查询，强行读取被拒')
+  })
+  await fbRunner.shutdown()
 
   // 4b. 逃生开关 AGENTDECK_DELEGATION_TRANSPORT=prompt
   let escapeSawMcp = true
   let escapeSawXml = false
+  let escapePrompt = ''
   const escapeBackend = {
     id: 'escapefake',
     label: 'EscapeFake',
     supportsResume: true,
-    systemPromptMode: 'native',
+    systemPromptMode: 'fallback',
     delegationTransport: 'mcp',
     async probe() { return { ok: true, detail: 'escapefake' } },
     async start({ prompt, mcpEndpoint, events, turn }) {
+      escapePrompt = prompt
       escapeSawMcp = !!mcpEndpoint
       escapeSawXml = prompt.includes('<delegate')
       queueMicrotask(() => {
@@ -546,10 +588,14 @@ console.log('3. 端到端 MCP 委派闭环：')
   const escTask = store.create({ title: '逃生开关验证', prompt: '测试', workdir: '', backend: 'escapefake', agentId: 'ag_lead' })
   escapeRunner.enqueue(escTask)
   await waitForStatus(store, escTask.id, ['done', 'failed'])
-  if (prevOverride === undefined) delete process.env.AGENTDECK_DELEGATION_TRANSPORT
-  else process.env.AGENTDECK_DELEGATION_TRANSPORT = prevOverride
   check(!escapeSawMcp && escapeSawXml, 'AGENTDECK_DELEGATION_TRANSPORT=prompt 强制回退 Prompt XML 通道且不注入 mcpEndpoint')
   check(store.get(escTask.id)?.delegationTransport === 'prompt', '回退 Prompt 通道持久化 delegationTransport=prompt')
+  const xmlChild = store.create({ title: 'XML 子单', prompt: childBody, workdir: '', backend: 'escapefake', agentId: 'ag_w1', parentTaskId: escTask.id })
+  escapeRunner.enqueue(xmlChild)
+  await waitForStatus(store, xmlChild.id, ['done', 'failed'])
+  check(escapePrompt.includes('【你的身份】') && escapePrompt.includes(childBody) && !escapePrompt.includes('【任务】\n'), 'fallback Prompt 子单保留身份，不重复任务标头')
+  if (prevOverride === undefined) delete process.env.AGENTDECK_DELEGATION_TRANSPORT
+  else process.env.AGENTDECK_DELEGATION_TRANSPORT = prevOverride
 
   await runner.shutdown()
   await officeRunner.shutdown()

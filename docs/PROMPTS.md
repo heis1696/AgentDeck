@@ -28,26 +28,30 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 
 按顺序拼接：
 
-1. `buildAgentPrompt`：`【你的身份】`（定位 + systemPrompt）+ `【任务】`（task.prompt）；启用 `Host Framing` 时同步通过 `buildUserRulesSection` 在系统提示层直注用户定义的全局与工作区开发规则（纯用户可编辑、按角色过滤）
+1. 普通正文使用 `【任务】` 标头。仅当有 `parentTaskId` 且正文以 `【只读协作约定】` 或 `【子任务指令】` 加换行开头时，沿用已有标头，不再套 `【任务】`。原生系统提示后端直接发送正文，fallback + MCP 前置 `buildFallbackMcpBrief`，fallback + Prompt 通过 `buildAgentPrompt` 注入身份。`buildUserRulesSection` 按角色注入用户定义的全局与工作区开发规则。
 2. `handoffNoteBlock`：有指派交接备注时
 3. `buildDelegationBlock`：该 agent 有队员、非 dsh、不是调查子任务、**不是办公室会话**时
 4. `CONTINUE_BLOCK`：不是委派子任务、**不是办公室会话**时
 5. `HANDOFF_RECEIVE_CUE`（+ `HANDOFF_START_CONFIRMED_CUE`）：接力后继任务
 6. `buildWorkspaceMemoryIndexBlock`：当任务工作区存在避坑记忆时，在首条用户消息末尾追加紧凑标题目录（不写入 `systemPrompt`，保护 Prompt Cache）；Host Framing 内明确「**默认不写**」保守记忆纪律（常规小任务写 0 条，`context` 背景类仅用户手动维护，单次任务最多新建 2 条，同类优先传旧 `id` 更新）；`buildHostFraming` 与 `buildMcpDelegationBlock` / `buildDelegationBlock` 同时明示「同一队员支持同回合并行派发多张不同指令的子单」，并按 `workspaceKey`（工作区专属分身 / 已停用通用原型）与 `consultEnabled` 过滤活跃名单与咨询说明；挂载自进化服务时注入建队/调优静态纪律
 
-`【任务】` 里的 task.prompt 按任务来源不同：
+`task.prompt` 按任务来源不同：
 
 | 任务 | task.prompt |
 |---|---|
 | 普通任务 | 用户原文 |
 | 会话分叉（Fork） | 原生分叉走 `buildForkNativePrompt`（声明独立新 Issue、禁续跑原任务）；快照派生/异常回退走 `buildForkSnapshotPrompt`（从原任务持久日志提取的只读摘要，逐行 `> ` 引用） |
 | 目标推进（首次与兜底新会话） | `goalLaunchPrompt` = 目标 +（兜底时）`【接续进度】` + 完成/停止条件 + `GOAL_BLOCK` |
-| 委派子单 | `buildChildPrompt` = 指令（共享工作区队员前置 `sharedWorkspaceInstruction`）+ 背景块（领队原文前 2000 字，超长标注截断）+ 工程纪律 |
-| 追问既有子单（MCP `agentdeck_followup_worker`） | `buildChildFollowUpPrompt` = 追问指令 + 追问纪律（在当前工作区/当前分支继续、相对路径引用、只写增量；共享工作区队员复用 `sharedWorkspaceInstruction` 前置只读红线）。**不附背景块**：子单会话已有首轮上下文与领队原文，追问只写增量 |
-| 只读调查子单 | `buildChildPrompt(investigationTaskPrompt(问题), 背景)`；发起方是办公室会话时背景为空（会话引导不是任务原文） |
+| 委派子单 | `buildChildPrompt(instruction, opts?)` 用空行依次连接：共享工作区专用的 `【只读协作约定】`、`【子任务指令】`、可选 `【任务背景（…）】`。背景去首尾空白，空则省略，逐行加 `> `，冲突时以指令为准。运行契约由 Host Framing 承载，不追加 `【工程纪律】`。 |
+| 追问既有子单（MCP `agentdeck_followup_worker`） | `buildChildFollowUpPrompt` = 追问指令 + 追问纪律（在当前工作区/当前分支继续、相对路径引用、只写增量；共享工作区队员复用 `sharedWorkspaceInstruction` 前置只读红线）。已有首轮上下文，不附背景块。 |
+| 只读调查子单 | `buildChildPrompt(investigationTaskPrompt(问题))`；保留 `只读调查：` 前缀及只读限制，不附领队原文。 |
 | 办公室会话 | `officeSessionPrompt`（只说会话用途；人设由第 1 步注入一次） |
 | 脑内会议成员 | `councilRound1Prompt`（议题与材料逐行 `> ` 引用包裹防注入 + 共享只读红线；成员专属人设来自 `Task.council.rolePrompt`，经 `roleKind='council'` 的 Host Framing 注入一次；次轮走 `councilRound2Prompt` 交叉质询） |
 | 会议行动项 | `actionItemTaskPrompt`（标题 + 验收条件清单） |
+
+**派单上下文**：两种协议都不再自动附带上级任务原文，指令应自包含目标、约束和验收要点。MCP 派单可额外传 `background`（队长提炼的精简背景），指令和背景分别清理工作区路径。直属上级存在、非办公室且原文非空时，MCP 子单可用 `agentdeck_read_parent_task` 按需只读查阅。`scope` 默认 `parent`，`root` 沿 `parentTaskId` 防环上溯至顶层非办公室任务；`offset` 默认 0，`limit` 默认 8000，范围 200–32000，按 `nextOffset` 翻页。`agentdeck_context` 只提供元信息；查询结果带参考警示，不改变子任务指令优先级。
+
+**家族临时备注**：顶层负责人可管理，委派子单（含有下属的子单）、办公室和脑内会议只读，未挂端口时不提供工具。子单仍接收备注，需共享的发现写入交付报告。队长默认不写；仅当回灌中出现跨阶段或跨派单必须遵守的新约定、关键契约或接口发现时才按需维护。常规及预算收尾的 `buildMcpReportFeedback` 只对具有管理权限且已挂端口的会话在自评步骤提示此选项，不写执行流水账。
 
 ### 2.2 后续回合（`sendTurn` / `followUp`）
 

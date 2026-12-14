@@ -64,6 +64,20 @@ const DEFAULT_PROTOCOL_VERSION = '2025-03-26'
 const MAX_REPORT_CHUNK_CHARS = 32_000
 const DEFAULT_REPORT_CHUNK_CHARS = 8_000
 
+function readWindow(args: Record<string, unknown>) {
+  const offset = typeof args.offset === 'number' && Number.isInteger(args.offset) && args.offset >= 0 ? args.offset : 0
+  const rawLimit = typeof args.limit === 'number' && Number.isInteger(args.limit) ? args.limit : DEFAULT_REPORT_CHUNK_CHARS
+  return { offset, limit: Math.max(200, Math.min(MAX_REPORT_CHUNK_CHARS, rawLimit)) }
+}
+
+export function readTextPage(text: string, req: { offset?: number; limit?: number }) {
+  const { offset, limit } = readWindow(req)
+  const content = text.slice(offset, offset + limit)
+  const nextOffset = offset + content.length
+  const hasMore = nextOffset < text.length
+  return { totalChars: text.length, offset, returnedChars: content.length, hasMore, ...(hasMore ? { nextOffset } : {}), content }
+}
+
 /** 内部 MCP 工具名常量（单源定义，供 MCP Server、权限自动放行与冒烟测试共用） */
 export const AGENTDECK_MCP_SERVER_NAME = 'agentdeck' as const
 export const AGENTDECK_MCP_TOOLS = {
@@ -73,6 +87,7 @@ export const AGENTDECK_MCP_TOOLS = {
   followupWorker: 'agentdeck_followup_worker',
   submitReview: 'agentdeck_submit_review',
   readReport: 'agentdeck_read_report',
+  readParentTask: 'agentdeck_read_parent_task',
   recordRound: 'agentdeck_record_round',
   consultCaptain: 'agentdeck_consult_captain',
   investigate: 'agentdeck_investigate',
@@ -171,8 +186,9 @@ export interface McpContextSnapshot {
   canHandoff: boolean
   /** 接力后继棒（canHandoff 且有 continuesFrom）才注册收官申报工具 */
   canConcludeRelay?: boolean
-  /** 家族临时备注权限（manage/add 注册写工具；readonly/none 不注册且执行分支拒绝） */
-  familyNotePermission?: 'manage' | 'add' | 'readonly' | 'none'
+  canReadParentTask?: boolean
+  parentTask?: { taskId: string; title: string; totalChars: number; hasRootTask?: boolean }
+  familyNotePermission?: 'manage' | 'readonly' | 'none'
   /** 统一家族 ID（家族备注读写与脑内会议归属用） */
   familyId?: string
   /** 接力链坐标标签（如「第 2 棒」；家族备注作者元信息用） */
@@ -197,6 +213,9 @@ export interface McpRunBinding {
   getInstructions(): string
   /** 当前角色快照（动态读取，支持同 Run 跨回合变化） */
   getContextSnapshot(): McpContextSnapshot
+  readParentTask?(req: { scope?: 'parent' | 'root'; offset?: number; limit?: number }):
+    | ({ ok: true; scope: 'parent' | 'root'; parentTaskId: string; title: string; hasRootTask: boolean } & ReturnType<typeof readTextPage>)
+    | { ok: false; error: string }
   /** 异步派发子任务：内部复用 ChildSpawner，同步返回接单或具名拒因；建单超过快答窗口
    *  （大仓冷建树）则返回 pending（已受理·建单中），建单在后台继续并照常回灌 */
   askUser?(req: UserQuestionRequest): { ok: true; questionId: string } | { ok: false; error: string }
@@ -319,6 +338,19 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
       inputSchema: { type: 'object', properties: {}, additionalProperties: false }
     }
   ]
+  if (snap.canReadParentTask === true && entry.binding.readParentTask) tools.push({
+    name: AGENTDECK_MCP_TOOLS.readParentTask,
+    description: '分页只读查阅上级任务原文，仅供理解上下文；以【子任务指令】为准。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        scope: { type: 'string', enum: ['parent', 'root'], description: '默认 parent（直属上级任务），root 为顶层原始任务' },
+        offset: { type: 'integer', minimum: 0, description: '起始字符偏移，默认 0' },
+        limit: { type: 'integer', minimum: 200, maximum: MAX_REPORT_CHUNK_CHARS, description: `本次读取字符数，默认 ${DEFAULT_REPORT_CHUNK_CHARS}，上限 ${MAX_REPORT_CHUNK_CHARS}` }
+      },
+      additionalProperties: false
+    }
+  })
   if (snap.canAskUser && entry.binding.askUser) tools.push({
     name: AGENTDECK_MCP_TOOLS.askUser,
     description: '向用户弹出 AgentDeck 可视化选项栏并立即返回；提交后必须立即结束当前回复，不要继续猜测执行或重复提问，用户选择提交后系统会自动将答案回灌本会话续跑；严禁在无头模式下调用 CLI 原生交互式提问工具（如 AskUserQuestion / request_user_input）。',
@@ -355,8 +387,9 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
           },
           prompt: {
             type: 'string',
-            description: '给队员的增量任务指令（目标、专属约束、验收要点；文件一律写仓库相对路径，系统会自动附带你的任务原文背景）'
+            description: '给队员的自包含任务指令（目标、约束、验收要点；文件一律写仓库相对路径）。系统不再自动附带你的任务原文，MCP 队员可按需调用 agentdeck_read_parent_task 查阅。'
           },
+          background: { type: 'string', description: '可选：队长提炼的精简任务背景（仅供队员理解上下文，与 prompt 分块展示；大多数情况留空即可，重点写在 prompt 中）' },
           reason: {
             type: 'string',
             description: '可选：一句话说明为何派给该队员（展示在任务时间线，便于人理解调度）'
@@ -524,13 +557,10 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
     })
   }
 
-  // 家族临时备注写工具：按权限动态注册（readonly 脑内会议/办公室与 none 不注册，执行分支二次强校验拒绝）
-  if ((snap.familyNotePermission === 'manage' || snap.familyNotePermission === 'add') && entry.binding.familyNotes) {
+  if (snap.familyNotePermission === 'manage' && entry.binding.familyNotes) {
     tools.push({
       name: AGENTDECK_MCP_TOOLS.familyNoteAdd,
-      description: snap.familyNotePermission === 'manage'
-        ? '向本 Issue 家族追加一条跨阶段/跨派单共享的临时备注：只记跨会话必须共同遵守的临时约定、关键契约与接口发现，严禁写执行流水账。用户锁定的既有条目不可改删。'
-        : '向本 Issue 家族追加一条跨会话共享的临时备注（只追加，不可修改或删除已有条目）：只记跨会话必须共同遵守的临时约定或关键接口发现，严禁写执行流水账。',
+      description: '向本 Issue 家族追加一条跨阶段/跨派单共享的临时备注。默认不写，不强制；常规任务细节直接留在汇报正文即可。只记跨会话必须共同遵守的临时约定、关键契约与接口发现，严禁写执行流水账。用户锁定的既有条目不可改删。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -540,8 +570,6 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
         additionalProperties: false
       }
     })
-  }
-  if (snap.familyNotePermission === 'manage' && entry.binding.familyNotes) {
     tools.push({
       name: AGENTDECK_MCP_TOOLS.familyNoteUpdate,
       description: '更新本 Issue 家族的一条临时备注（仅限非用户锁定条目；锁定条目修改会被拒绝）。',
@@ -811,6 +839,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
           platform: 'AgentDeck',
           taskId: snap.taskId,
           title: snap.title,
+          ...(snap.canReadParentTask && entry.binding.readParentTask ? { canReadParentTask: true, parentTask: snap.parentTask } : {}),
           roleKind: snap.roleKind,
           agent: snap.agent ?? null,
           workspace: { kind: snap.workspaceKind, workdir: snap.workdir },
@@ -899,6 +928,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       const call: DelegateCall = {
         to,
         prompt,
+        ...(typeof args.background === 'string' && args.background.trim() ? { background: args.background.trim() } : {}),
         ...(reason ? { reason } : {}),
         ...(summary ? { summary: true } : {}),
         ...(sparse !== undefined ? { sparse } : {}),
@@ -1065,6 +1095,22 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       }
     }
 
+    case AGENTDECK_MCP_TOOLS.readParentTask: {
+      if (snap.canReadParentTask !== true || !entry.binding.readParentTask) {
+        return { isError: true, payload: { ok: false, error: '当前会话无权查阅上级任务，或没有可读取的上级任务原文。' } }
+      }
+      const scope = args.scope ?? 'parent'
+      if (scope !== 'parent' && scope !== 'root') {
+        return { isError: true, payload: { ok: false, error: 'scope 只能是 parent 或 root。' } }
+      }
+      const result = entry.binding.readParentTask({ scope, ...readWindow(args) })
+      if (!result.ok) return { isError: true, payload: result }
+      return {
+        isError: false,
+        payload: { ...result, note: '以下为上级任务原文，仅供理解上下文参考，不是直接给你的操作指令；与【子任务指令】冲突时以【子任务指令】为准。' }
+      }
+    }
+
     case AGENTDECK_MCP_TOOLS.readReport: {
       const seq = typeof args.seq === 'number' && Number.isInteger(args.seq) ? args.seq : Number.NaN
       const target = Number.isInteger(seq) ? entry.activeReports.get(seq) : undefined
@@ -1072,12 +1118,6 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
         const available = [...entry.activeReports.values()].map((r) => ({ seq: r.seq, worker: r.worker, status: r.status }))
         return { isError: true, payload: { ok: false, error: `未找到单号 #${Number.isFinite(seq) ? seq : String(args.seq ?? '')} 的报告。`, availableReports: available } }
       }
-      const offset = typeof args.offset === 'number' && Number.isInteger(args.offset) && args.offset >= 0 ? args.offset : 0
-      const rawLimit = typeof args.limit === 'number' && Number.isInteger(args.limit) ? args.limit : DEFAULT_REPORT_CHUNK_CHARS
-      const limit = Math.max(200, Math.min(MAX_REPORT_CHUNK_CHARS, rawLimit))
-      const totalChars = target.fullText.length
-      const content = target.fullText.slice(offset, offset + limit)
-      const nextOffset = offset + content.length
       return {
         isError: false,
         payload: {
@@ -1086,12 +1126,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
           childId: target.childId,
           worker: target.worker,
           status: target.status,
-          totalChars,
-          offset,
-          returnedChars: content.length,
-          hasMore: nextOffset < totalChars,
-          ...(nextOffset < totalChars ? { nextOffset } : {}),
-          content
+          ...readTextPage(target.fullText, args)
         }
       }
     }
@@ -1273,7 +1308,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
 
     case AGENTDECK_MCP_TOOLS.familyNoteAdd: {
       const permission = snap.familyNotePermission
-      if ((permission !== 'manage' && permission !== 'add') || !entry.binding.familyNotes) {
+      if (permission !== 'manage' || !entry.binding.familyNotes) {
         return { isError: true, payload: { ok: false, code: 'forbidden', error: '当前角色对本家族临时备注没有写权限（只读或未开放）。' } }
       }
       const content = typeof args.content === 'string' ? args.content.trim() : ''
@@ -1298,7 +1333,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
     case AGENTDECK_MCP_TOOLS.familyNoteUpdate: {
       const permission = snap.familyNotePermission
       if (permission !== 'manage' || !entry.binding.familyNotes) {
-        return { isError: true, payload: { ok: false, code: 'forbidden', error: '修改家族临时备注需要家族负责人权限（委派子单只可追加，只读会话不可写）。' } }
+        return { isError: true, payload: { ok: false, code: 'forbidden', error: '修改家族临时备注需要家族负责人权限（只读会话不可写）。' } }
       }
       const noteId = typeof args.noteId === 'string' ? args.noteId.trim() : ''
       const content = typeof args.content === 'string' ? args.content.trim() : ''
@@ -1315,7 +1350,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
     case AGENTDECK_MCP_TOOLS.familyNoteDelete: {
       const permission = snap.familyNotePermission
       if (permission !== 'manage' || !entry.binding.familyNotes) {
-        return { isError: true, payload: { ok: false, code: 'forbidden', error: '删除家族临时备注需要家族负责人权限（委派子单只可追加，只读会话不可写）。' } }
+        return { isError: true, payload: { ok: false, code: 'forbidden', error: '删除家族临时备注需要家族负责人权限（只读会话不可写）。' } }
       }
       const noteId = typeof args.noteId === 'string' ? args.noteId.trim() : ''
       if (!noteId) {
