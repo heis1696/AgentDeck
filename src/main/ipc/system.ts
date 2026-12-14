@@ -181,8 +181,12 @@ export function registerSystemIpc(ctx: IpcContext) {
   })
   ipcMain.handle('settings:get', () => ctx.settings)
   ipcMain.handle('settings:set', (_e, patch: unknown) => {
+    const prev = ctx.settings
     const saved = { ...ctx.settings, ...parseSettingsPatch(patch) }
     ctx.setSettings(saved)
+    if (saved.concurrency !== prev.concurrency || saved.workerConcurrency !== prev.workerConcurrency) {
+      ctx.runner?.pumpScheduler?.()
+    }
     BrowserWindow.getAllWindows().forEach((window) => window.webContents.send('settings:updated', saved))
     return saved
   })
