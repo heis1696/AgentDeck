@@ -23,8 +23,19 @@ const code = (result, value) => { assert.equal(result.ok, false); assert.equal(r
 const tasks = []
 let service
 try {
+  const emptyHome = path.join(temp, 'empty-home')
+  fs.mkdirSync(emptyHome, { recursive: true })
   for (const name of Object.keys(process.env)) if (/^GIT_/i.test(name)) delete process.env[name]
-  Object.assign(process.env, { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(temp, 'global'), GIT_TERMINAL_PROMPT: '0' })
+  // exec.ts 刻意剥离 GIT_CONFIG_GLOBAL/SYSTEM，须同时隔离 HOME/USERPROFILE/XDG_CONFIG_HOME
+  // 才能防止无身份提交用例泄漏宿主机 ~/.gitconfig
+  Object.assign(process.env, {
+    HOME: emptyHome,
+    USERPROFILE: emptyHome,
+    XDG_CONFIG_HOME: path.join(emptyHome, '.config'),
+    GIT_CONFIG_NOSYSTEM: '1',
+    GIT_CONFIG_GLOBAL: path.join(temp, 'global'),
+    GIT_TERMINAL_PROMPT: '0'
+  })
   const outfile = path.join(temp, 'core.cjs')
   await build({
     stdin: { contents: ['index', 'lock', 'exec', 'output'].map(name => `export * from './src/main/git-ui/${name}'`).join('\n') + `
