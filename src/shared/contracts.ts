@@ -842,6 +842,9 @@ export interface AgentDeckApi {
   /** 主进程导航广播（'app:navigate'，如小窗「查看完整用量」跳主窗口用量页）。
    *  Optional for compatibility with an older preload during renderer hot updates. */
   onNavigate?: (cb: (view: string) => void) => () => void
+  /** 内置 Git 工作台通道（git-ui:*）。
+   *  Optional for compatibility with an older preload during renderer hot updates. */
+  gitUi?: import('./git-ui').GitUiBridge
 }
 
 export type UpdateChannel = 'renderer' | 'payload' | 'shell'

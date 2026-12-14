@@ -27,6 +27,20 @@ import type {
 } from '../shared/extensions'
 import type { AgentDeckApi, AgentInfo, AgentModelCatalog, AgentRevisionRecord, FamilyNoteAddInput, FamilyNoteDeleteInput, FamilyNoteMutationResult, FamilyNotesListResult, FamilyNotesSnapshot, FamilyNoteToggleLockInput, FamilyNoteUpdateInput, FileDiffResult, GoalCheckpointInput, GoalCreateInput, IpcResult, IssueForkInput, IssueForkResult, IssueTransferInput, IssueTransferPreview, IssueTransferResult, MeetingCreateInput, PendingFollowUpAddInput, PendingFollowUpAddResult, PermissionRequest, PresetInfo, RuleScope, SendFollowUpNowInput, SendFollowUpNowResult, SidecarSnapshot, TaskCreateInput, TaskMergeToBaseResult, UpdateChannel, UpdateStateSnapshot, WorkerReviewRecord, WorkerReviewSummary, WorktreePruneOptions, WorkspaceEntriesResult, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult } from '../shared/contracts'
 import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, OAuthStatusResult, PresetProbeResult, QuotaWidgetState, SubscriptionAccountView, SubscriptionProvider } from '../shared/subscriptions'
+import type {
+  GitAiCommitMsgInput,
+  GitChangedEvent,
+  GitCommitInput,
+  GitConflictActionInput,
+  GitConflictResolveSideInput,
+  GitDiscardInput,
+  GitDispatchAgentInput,
+  GitMergeIntegrationInput,
+  GitOutputEntry,
+  GitStageInput,
+  GitSyncInput,
+  GitUiDiffRequest
+} from '../shared/git-ui'
 
 // 就绪屏障（启动契约，与主进程 initMain 的 app:ready 对应）：窗口先出、壳先画，
 // 数据面（sidecar 握手、store 水合、启动对账、IPC 注册）完成前，所有 invoke 在此
@@ -440,6 +454,36 @@ const api: AgentDeckApi = {
       const handler = (_event: Electron.IpcRendererEvent, state: QuotaWidgetState) => cb(state)
       ipcRenderer.on('quota-widget:state', handler)
       return () => ipcRenderer.removeListener('quota-widget:state', handler)
+    }
+  },
+  gitUi: {
+    repos: (recentDirs: string[]) => invoke('git-ui:repos', recentDirs),
+    status: (dir: string) => invoke('git-ui:status', dir),
+    diff: (input: GitUiDiffRequest) => invoke('git-ui:diff', input),
+    integrations: (repoDir: string) => invoke('git-ui:integrations', repoDir),
+    mergeIntegration: (input: GitMergeIntegrationInput) => invoke('git-ui:merge-integration', input),
+    stage: (input: GitStageInput) => invoke('git-ui:stage', input),
+    unstage: (input: GitStageInput) => invoke('git-ui:unstage', input),
+    discard: (input: GitDiscardInput) => invoke('git-ui:discard', input),
+    commit: (input: GitCommitInput) => invoke('git-ui:commit', input),
+    sync: (input: GitSyncInput) => invoke('git-ui:sync', input),
+    cancelOp: (opId: string) => invoke('git-ui:cancel-op', opId),
+    conflictResolveSide: (input: GitConflictResolveSideInput) => invoke('git-ui:conflict-resolve-side', input),
+    conflictContinue: (input: GitConflictActionInput) => invoke('git-ui:conflict-continue', input),
+    conflictAbort: (input: GitConflictActionInput) => invoke('git-ui:conflict-abort', input),
+    aiCommitMsg: (input: GitAiCommitMsgInput) => invoke('git-ui:ai-commit-msg', input),
+    dispatchAgent: (input: GitDispatchAgentInput) => invoke('git-ui:dispatch-agent', input),
+    outputList: (repoDir: string) => invoke('git-ui:output-list', repoDir),
+    openBackupsDir: (repoDir: string) => invoke('git-ui:open-backups-dir', repoDir),
+    onOutput: (cb: (entry: GitOutputEntry) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, entry: GitOutputEntry) => cb(entry)
+      ipcRenderer.on('git-ui:output', handler)
+      return () => ipcRenderer.removeListener('git-ui:output', handler)
+    },
+    onChanged: (cb: (event: GitChangedEvent) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, event: GitChangedEvent) => cb(event)
+      ipcRenderer.on('git-ui:changed', handler)
+      return () => ipcRenderer.removeListener('git-ui:changed', handler)
     }
   },
   onNavigate: (cb: (view: string) => void) => {

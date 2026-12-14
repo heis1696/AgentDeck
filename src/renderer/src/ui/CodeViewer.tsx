@@ -11,9 +11,10 @@
  * 行号选择器切换新文件 / 旧文件；显式滚动统一走 motion.ts（尊重 prefers-reduced-motion）。
  */
 import { memo, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from 'react'
-import type { HighlighterCore, ThemedToken } from 'shiki'
+import type { ThemedToken } from 'shiki'
 import { isComposingKey } from './interaction-center'
 import { scrollElementTo } from './motion'
+import { ensureShikiLanguage, fileShikiLanguage, getSharedHighlighter } from './shiki'
 
 export interface CodeViewerProps {
   file: string
@@ -32,55 +33,6 @@ export interface CodeViewerProps {
 }
 
 const PAGE_SIZE = 3000
-const languages = {
-  typescript: () => import('shiki/langs/typescript.mjs'),
-  tsx: () => import('shiki/langs/tsx.mjs'),
-  javascript: () => import('shiki/langs/javascript.mjs'),
-  jsx: () => import('shiki/langs/jsx.mjs'),
-  json: () => import('shiki/langs/json.mjs'),
-  jsonc: () => import('shiki/langs/jsonc.mjs'),
-  css: () => import('shiki/langs/css.mjs'),
-  scss: () => import('shiki/langs/scss.mjs'),
-  html: () => import('shiki/langs/html.mjs'),
-  python: () => import('shiki/langs/python.mjs'),
-  rust: () => import('shiki/langs/rust.mjs'),
-  go: () => import('shiki/langs/go.mjs'),
-  markdown: () => import('shiki/langs/markdown.mjs'),
-  shellscript: () => import('shiki/langs/shellscript.mjs'),
-  yaml: () => import('shiki/langs/yaml.mjs'),
-  toml: () => import('shiki/langs/toml.mjs'),
-  sql: () => import('shiki/langs/sql.mjs'),
-  java: () => import('shiki/langs/java.mjs'),
-  c: () => import('shiki/langs/c.mjs'),
-  cpp: () => import('shiki/langs/cpp.mjs')
-}
-type Language = keyof typeof languages | 'plaintext'
-const extensions: Record<string, Language> = {
-  ts: 'typescript', mts: 'typescript', cts: 'typescript', tsx: 'tsx',
-  js: 'javascript', mjs: 'javascript', cjs: 'javascript', jsx: 'jsx',
-  json: 'json', jsonc: 'jsonc', css: 'css', scss: 'scss', html: 'html', htm: 'html',
-  py: 'python', pyw: 'python', rs: 'rust', go: 'go', md: 'markdown', mdx: 'markdown',
-  sh: 'shellscript', bash: 'shellscript', zsh: 'shellscript', yaml: 'yaml', yml: 'yaml',
-  toml: 'toml', sql: 'sql', java: 'java', c: 'c', h: 'c', cpp: 'cpp', hpp: 'cpp', cc: 'cpp'
-}
-function fileLanguage(file: string): Language {
-  const name = file.split(/[\\/]/).pop()?.toLowerCase() ?? ''
-  if (['.bashrc', '.zshrc', '.bash_profile'].includes(name)) return 'shellscript'
-  return extensions[name.split('.').pop() ?? ''] ?? 'plaintext'
-}
-let highlighterPromise: Promise<HighlighterCore> | undefined
-function getHighlighter() {
-  if (!highlighterPromise) {
-    highlighterPromise = Promise.all([
-      import('shiki/core'), import('shiki/engine/oniguruma'),
-      import('shiki/themes/github-light.mjs'), import('shiki/themes/github-dark.mjs')
-    ]).then(([{ createHighlighterCore }, { createOnigurumaEngine }, light, dark]) => createHighlighterCore({
-      themes: [light.default, dark.default], langs: [],
-      engine: createOnigurumaEngine(import('shiki/wasm'))
-    })).catch((error) => { highlighterPromise = undefined; throw error })
-  }
-  return highlighterPromise
-}
 
 /**
  * 行模型。三套行号语义必须分清楚（跳转正确性的根）：
@@ -175,7 +127,7 @@ function CodeSnapshot({ file, content, oldString, newString, truncated, addition
   const isDiff = diff !== undefined && diff !== ''
   const isContent = !isDiff && content !== undefined
   const missing = !isDiff && !isContent && oldString === undefined && newString === undefined
-  const language = fileLanguage(file)
+  const language = fileShikiLanguage(file)
   const rows = useMemo<CodeRow[]>(() => {
     if (isDiff) return parseUnifiedDiff(diff)
     if (isContent) return lines(content).map((text, index) => ({ text, number: index + 1, kind: 'normal' as const }))
@@ -195,10 +147,8 @@ function CodeSnapshot({ file, content, oldString, newString, truncated, addition
   useEffect(() => {
     let cancelled = false
     setHighlightError(false)
-    void getHighlighter().then(async (highlighter) => {
-      if (language !== 'plaintext' && !highlighter.getLoadedLanguages().includes(language)) {
-        await highlighter.loadLanguage((await languages[language]()).default)
-      }
+    void getSharedHighlighter().then(async (highlighter) => {
+      await ensureShikiLanguage(highlighter, language)
       if (cancelled) return
       const tokenize = (block: CodeRow[]) => block.length ? highlighter.codeToTokens(block.map((row) => row.text).join('\n'), {
         lang: language, themes: { light: 'github-light', dark: 'github-dark' }, defaultColor: false

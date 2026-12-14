@@ -81,6 +81,7 @@
 .tm-badge-mono { font-family: var(--font-mono); color: var(--text-faint); }
 .tm-badge-forge { background: var(--violet-soft); color: var(--violet); }
 .tm-badge-triage { background: var(--status-running-bg); color: var(--status-running-fg); }
+.tm-badge-git { background: var(--status-done-bg); color: var(--status-done-fg); }
 .tm-badge-lead { background: var(--medallion-bg); border-color: var(--medallion-border); color: var(--tint-indigo-fg); }
 .tm-badge-preset { color: var(--text-faint); }
 

@@ -611,3 +611,11 @@ export function sendTaskFollowUpNow(taskId: string, input: import('../../shared/
   const fn = bridge?.tasks?.sendFollowUpNow
   return typeof fn === 'function' ? fn(taskId, input) : Promise.resolve({ ok: false, error: PENDING_FOLLOWUP_UNSUPPORTED_ERROR })
 }
+
+const GIT_UI_UNSUPPORTED_ERROR = '当前运行环境暂不支持内置 Git 工作台（请重启应用以加载新版 preload）'
+export function getGitUiBridge(): import('../../shared/git-ui').GitUiBridge | null {
+  return bridge?.gitUi ?? null
+}
+export function gitUiUnsupported<T>(): import('../../shared/git-ui').GitUiResult<T> {
+  return { ok: false, code: 'unsupported', error: GIT_UI_UNSUPPORTED_ERROR }
+}

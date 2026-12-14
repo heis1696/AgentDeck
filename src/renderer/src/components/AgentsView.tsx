@@ -25,6 +25,7 @@ import { PageHeader } from '../ui/PageHeader'
 import { EmptyState } from '../ui/EmptyState'
 import { BACKEND_IDS } from '../../../shared/types'
 import { isForgeAgent } from '../../../shared/forge'
+import { isGitAgent } from '../../../shared/git-ui'
 import { isSystemAgent, isTriageAgent } from '../../../shared/triage'
 import { THINKING_PROTOCOLS, parseThinkingLadder } from '../../../shared/thinking'
 
@@ -698,6 +699,7 @@ export function AgentsView() {
         {a.thinking ? <span className="tm-badge" title="思考强度">思考·{THINKING_LABELS[a.thinking] ?? a.thinking}</span> : null}
         {isForgeAgent(a) ? <span className="tm-badge tm-badge-forge">✦ 锻造师</span> : null}
         {isTriageAgent(a) ? <span className="tm-badge tm-badge-triage">✦ 分诊师</span> : null}
+        {isGitAgent(a) ? <span className="tm-badge tm-badge-git">✦ Git 助手</span> : null}
         {a.subordinates?.length ? <span className="tm-badge tm-badge-lead">⚡ 领队 · 可驱使 {a.subordinates.length}</span> : null}
         {!isSystemAgent(a) && !a.subordinates?.length && !a.derivedFrom ? <span className="tm-badge tm-badge-proto">通用原型</span> : null}
         {a.derivedFrom ? (
@@ -1066,12 +1068,14 @@ export function AgentsView() {
                 disabled={editing.backend === 'opencode'}
                 onChange={(e) => update(editing, { thinking: (e.target.value || undefined) as Agent['thinking'] })}
               >
-                {THINKING_OPTIONS.filter((o) => !(isTriageAgent(editing) && o.value === 'auto')).map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
+                {THINKING_OPTIONS.filter((o) => !((isTriageAgent(editing) || isGitAgent(editing)) && o.value === 'auto')).map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
               </select>
               {editing.backend === 'opencode'
                 ? <span className="hint">OpenCode 暂不支持思考强度与动态分诊，请用其配置文件 variants</span>
                 : isTriageAgent(editing)
                   ? <span className="hint">分诊师自身建议用「关」或「低」档搭配快模型，降低分诊耗时</span>
+                  : isGitAgent(editing)
+                    ? <span className="hint">Git 助手建议用「关」或「低」档搭配快模型，提高 Commit Message 起草速度</span>
                   : editing.thinking === 'auto' && editing.backend === 'dsh'
                     ? <span className="hint">dsh 仅支持任务启动前分诊（不支持中途热切），追问沿用首轮档位</span>
                     : editing.thinking === 'auto'
@@ -1118,7 +1122,9 @@ export function AgentsView() {
             {isSystemAgent(editing) ? (
               isForgeAgent(editing)
                 ? <span className="hint">锻造师专职生成 Agent，无需系统提示词——元提示词由 agent-crafter 技能提供（共享目录 skills/agent-crafter/SKILL.md，可在「扩展」页编辑）。平台 / 模型 / 预设即生成引擎配置。</span>
-                : <span className="hint">分诊师专职评估任务难度并分配思考强度，无需系统提示词——评估标尺由 thinking-triage 技能提供（共享目录 skills/thinking-triage/SKILL.md，可在「扩展」页编辑）。绑定 API 预设与快模型可走 HTTP 直连（约 1 秒），未绑预设自动回退 CLI。</span>
+                : isGitAgent(editing)
+                  ? <span className="hint">Git 助手专职为内置 Git 工作台起草 Commit Message 等轻量推理，无需手动编写系统提示词。绑定 API 预设与快模型可走 HTTP 直连（约 1 秒），未绑预设自动回退 CLI。</span>
+                  : <span className="hint">分诊师专职评估任务难度并分配思考强度，无需系统提示词——评估标尺由 thinking-triage 技能提供（共享目录 skills/thinking-triage/SKILL.md，可在「扩展」页编辑）。绑定 API 预设与快模型可走 HTTP 直连（约 1 秒），未绑预设自动回退 CLI。</span>
             ) : (
               <>
             <label className="field">

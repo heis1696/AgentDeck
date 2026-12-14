@@ -1,6 +1,7 @@
 // 动态思考强度与分诊师（ag_triage）共享契约：主进程、preload 与渲染层共用的常量、类型与纯函数。
 import type { ThinkingLevel, ThinkingSource } from './types'
 import { isForgeAgent } from './forge'
+import { isGitAgent } from './git-ui'
 
 export const TRIAGE_AGENT_ID = 'ag_triage'
 export const TRIAGE_SKILL_NAME = 'thinking-triage'
@@ -11,9 +12,9 @@ export function isTriageAgent(agent: { id: string }): boolean {
   return agent.id === TRIAGE_AGENT_ID
 }
 
-/** 系统内置专用 Agent（锻造师 + 分诊师）：不进常规任务/委派/会议/自动化/目标执行名单，不可导出或被锻造师改进 */
+/** 系统内置专用 Agent（锻造师 + 分诊师 + Git 助手）：不进常规任务/委派/会议/自动化/目标执行名单，不可导出或被锻造师改进 */
 export function isSystemAgent(agent: { id: string }): boolean {
-  return isForgeAgent(agent) || isTriageAgent(agent)
+  return isForgeAgent(agent) || isTriageAgent(agent) || isGitAgent(agent)
 }
 
 export const THINKING_RANK: Readonly<Record<ThinkingLevel, number>> = {

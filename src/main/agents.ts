@@ -6,6 +6,7 @@ import { app } from 'electron'
 import { AGENT_THINKING_VALUES, BACKEND_IDS, type AgentThinking, type BackendId } from '../shared/types'
 import { isThinkingProtocolId } from '../shared/thinking'
 import { FORGE_AGENT_ID } from '../shared/forge'
+import { GIT_AGENT_ID } from '../shared/git-ui'
 import { sharedPathKey } from '../shared/path-key'
 import { hasGlobalReplacement } from '../shared/team-evolution'
 import { isSystemAgent, TRIAGE_AGENT_ID } from '../shared/triage'
@@ -188,7 +189,9 @@ export function defaultAgents(): Agent[] {
     // 锻造师：agents:draft 的生成引擎；系统提示词由 agent-crafter 技能提供（agent-forge.ts），故不设 systemPrompt
     { id: FORGE_AGENT_ID, name: '锻造师', backend: 'zcode', color: '#f59e0b', role: '锻造', note: '专职生成其它 Agent——改我的平台/模型即换生成引擎；无需系统提示词（由 agent-crafter 技能提供）' },
     // 分诊师：动态思考强度（auto）的难度评估引擎；规则由 thinking-triage 技能提供（thinking-triage.ts）
-    { id: TRIAGE_AGENT_ID, name: '分诊师', backend: 'zcode', thinking: 'off', color: '#06b6d4', role: '分诊', note: '专职评估任务难度并分配思考强度——绑定 API 预设与快模型可走直连（~1 秒），未绑预设自动回退 CLI；无需系统提示词（由 thinking-triage 技能提供）' }
+    { id: TRIAGE_AGENT_ID, name: '分诊师', backend: 'zcode', thinking: 'off', color: '#06b6d4', role: '分诊', note: '专职评估任务难度并分配思考强度——绑定 API 预设与快模型可走直连（~1 秒），未绑预设自动回退 CLI；无需系统提示词（由 thinking-triage 技能提供）' },
+    // Git 助手：内置 Git 工作台 AI Commit Message 等轻量推理引擎（git-ui/ai.ts）
+    { id: GIT_AGENT_ID, name: 'Git 助手', backend: 'zcode', thinking: 'off', color: '#10b981', role: 'Git 助手', note: '专职为内置 Git 工作台起草 Commit Message 等轻量推理——绑定 API 预设与快模型可走直连（~1 秒），未绑预设自动回退 CLI；改我的平台/预设/模型即换 Git 助手引擎' }
   ]
 }
 

@@ -13,10 +13,11 @@
  */
 import { interactionLayers, type LayerStack } from './interaction-layer'
 import type { ThinkingLevel } from '../../../shared/types'
+import type { GitOpenTarget } from '../../../shared/git-ui'
 import { createTriageFlow, IDLE_TRIAGE_STATE, type TriageFlowOutcome, type TriageFlowStartInput, type TriageFlowState } from './triage-flow'
 
-export type UiView = 'issues' | 'detail' | 'subscriptions' | 'usage' | 'settings' | 'automation' | 'skills' | 'board' | 'agents' | 'workspaces'
-export const UI_VIEWS: readonly UiView[] = ['issues', 'detail', 'subscriptions', 'usage', 'settings', 'automation', 'skills', 'board', 'agents', 'workspaces']
+export type UiView = 'issues' | 'detail' | 'subscriptions' | 'usage' | 'settings' | 'automation' | 'skills' | 'board' | 'agents' | 'workspaces' | 'git'
+export const UI_VIEWS: readonly UiView[] = ['issues', 'detail', 'subscriptions', 'usage', 'settings', 'automation', 'skills', 'board', 'agents', 'workspaces', 'git']
 /** 顶部页签上限（超出后淘汰最旧） */
 export const MAX_OPEN_TABS = 8
 /** toast 存活时长与同屏上限（与旧 Toasts.tsx 行为一致） */
@@ -157,6 +158,10 @@ export interface InteractionSnapshot {
   quickCreateOpen: boolean
   settingsSection: string
   workspacesTab: 'rules' | 'memory'
+  /** Git 工作台定向跳转目标（从任务/工作区详情跳入时携带） */
+  gitTarget: GitOpenTarget | null
+  /** 单调递增的 Git 定向跳转序号，确保同一目标重复点击也能重新定位 */
+  gitTargetSeq: number
   /** 单调递增的「聚焦输入框」请求号：宿主挂载后对比已处理值即可消费，跨挂载不丢 */
   composerTick: number
   /** rootTaskId → 主舞台聚焦节点 id（左树点击/看板子单直达，切页签与切看板不丢） */
@@ -182,6 +187,8 @@ export const EMPTY_SNAPSHOT: InteractionSnapshot = Object.freeze({
   quickCreateOpen: false,
   settingsSection: 'general',
   workspacesTab: 'rules',
+  gitTarget: null,
+  gitTargetSeq: 0,
   composerTick: 0,
   stageFocusByRoot: Object.freeze({}) as Readonly<Record<string, string>>,
   treeOpenByRoot: Object.freeze({}) as Readonly<Record<string, boolean>>,
@@ -301,6 +308,7 @@ export interface InteractionCenter {
   cycleTab(step: number): string | null
   openSettings(section?: string): void
   openWorkspaces(tab?: 'rules' | 'memory'): void
+  openGit(target?: GitOpenTarget): void
   focusComposer(): void
   quickCreate: { open(): void; close(): void; toggle(): void }
   palette: { open(): void; close(): void; toggle(): void; set(open: boolean): void }
@@ -698,6 +706,7 @@ export function createInteractionCenter(options: InteractionCenterOptions = {}):
     cycleTab,
     openSettings: (section) => emit(section ? { view: 'settings', settingsSection: section } : { view: 'settings' }),
     openWorkspaces: (tab) => emit(tab ? { view: 'workspaces', workspacesTab: tab } : { view: 'workspaces' }),
+    openGit: (target) => emit(target ? { view: 'git', gitTarget: target, gitTargetSeq: state.gitTargetSeq + 1 } : { view: 'git' }),
     focusComposer: () => emit({ view: 'issues', composerTick: state.composerTick + 1, quickCreateOpen: false }),
     quickCreate: {
       open: () => emit({ quickCreateOpen: true, composerTick: state.composerTick + 1 }),
