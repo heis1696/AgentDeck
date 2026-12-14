@@ -2,7 +2,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { app } from 'electron'
-import { CHAT_PALETTES, DEFAULT_SETTINGS, type AppSettings } from '../shared/types'
+import { CHAT_PALETTES, CONCURRENCY_MAX, CONCURRENCY_MIN, DEFAULT_SETTINGS, type AppSettings } from '../shared/types'
 import { atomicWriteJson } from './persistence'
 
 const file = () => path.join(app.getPath('userData'), 'settings.json')
@@ -22,6 +22,13 @@ export function loadSettings(): AppSettings {
     // 聊天渲染配色：缺失或被手改成白名单外的值时回退默认（非法值会让 data-chat-palette 属性选择器全部失配）
     if (!(CHAT_PALETTES as readonly string[]).includes(merged.chatPalette)) {
       merged.chatPalette = DEFAULT_SETTINGS.chatPalette
+    }
+    // 并发上限读取侧归一化：非法/越界值回退默认，防止手改配置把调度器打穿
+    if (!Number.isInteger(merged.concurrency) || merged.concurrency < CONCURRENCY_MIN || merged.concurrency > CONCURRENCY_MAX) {
+      merged.concurrency = DEFAULT_SETTINGS.concurrency
+    }
+    if (!Number.isInteger(merged.workerConcurrency) || merged.workerConcurrency < CONCURRENCY_MIN || merged.workerConcurrency > CONCURRENCY_MAX) {
+      merged.workerConcurrency = DEFAULT_SETTINGS.workerConcurrency
     }
     return merged
   } catch {

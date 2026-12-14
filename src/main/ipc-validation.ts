@@ -1,4 +1,4 @@
-import { AGENT_THINKING_VALUES, BACKEND_IDS, CHAT_PALETTES, MAX_PENDING_FOLLOWUP_CONTENT, THINKING_LEVELS, THINKING_SOURCES, type AgentThinking, type AppSettings, type Automation, type GoalAcceptancePatch, type GoalEvolutionPatch, type GoalPatchProvenance, type IssuePriority, type IssueStatus, type RunTrigger, type TaskStatus, type ThinkingLevel, type ThinkingSource } from '../shared/types'
+import { AGENT_THINKING_VALUES, BACKEND_IDS, CHAT_PALETTES, CONCURRENCY_MAX, CONCURRENCY_MIN, MAX_PENDING_FOLLOWUP_CONTENT, THINKING_LEVELS, THINKING_SOURCES, type AgentThinking, type AppSettings, type Automation, type GoalAcceptancePatch, type GoalEvolutionPatch, type GoalPatchProvenance, type IssuePriority, type IssueStatus, type RunTrigger, type TaskStatus, type ThinkingLevel, type ThinkingSource } from '../shared/types'
 import type { GoalCheckpointInput, GoalCreateInput, GoalEvolveInput, IssueCreateInput, IssueForkInput, IssueTransferInput, IssueUpdatePatch, PendingFollowUpAddInput, SendFollowUpNowInput, TaskCreateInput } from '../shared/contracts'
 import type { FamilyNoteAddInput, FamilyNoteDeleteInput, FamilyNoteToggleLockInput, FamilyNoteUpdateInput } from '../shared/family'
 import type { Agent } from './agents'
@@ -411,7 +411,7 @@ export function parseSettingsPatch(value: unknown): Partial<AppSettings> {
   if (input.mode !== undefined && !['yolo', 'build', 'edit', 'plan'].includes(String(input.mode))) throw new Error('mode 无效')
   if (input.chatPalette !== undefined && !(CHAT_PALETTES as readonly string[]).includes(input.chatPalette as string)) throw new Error('chatPalette 无效')
   for (const key of ['concurrency', 'workerConcurrency'] as const) {
-    if (input[key] !== undefined && (typeof input[key] !== 'number' || !Number.isInteger(input[key]) || input[key] < 1 || input[key] > 32)) throw new Error(`${key} 必须是 1-32 的整数`)
+    if (input[key] !== undefined && (typeof input[key] !== 'number' || !Number.isInteger(input[key]) || input[key] < CONCURRENCY_MIN || input[key] > CONCURRENCY_MAX)) throw new Error(`${key} 必须是 1-32 的整数`)
   }
   for (const [key, [min, max]] of Object.entries(settingsIntRanges) as Array<[keyof AppSettings, [number, number]]>) {
     const value = input[key]

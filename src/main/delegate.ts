@@ -627,6 +627,10 @@ export interface DelegationContext {
   mergeTracker?: RunBaseMergeTracker
   /** Prompt 模式审核 pass 后的即时合入回调（MCP 模式在 submitReview 工具内即时触发） */
   onReviewPassMerge?: (childId: string, seq: number) => Promise<ReviewMergeOutcome | undefined>
+  /** 领队等待委派子单终态开始/刷新：让出调度槽并同步 Task.suspended（纯状态字段，不发时间线事件） */
+  onWaitStart?: (info: { reason: 'delegating'; waitingCount: number }) => void
+  /** 领队等待结束：唤回调度槽并清除 Task.suspended */
+  onWaitEnd?: () => void
 }
 
 export interface DelegationOutcome {
@@ -1131,13 +1135,32 @@ export async function runDelegationLoop(
     }
     if (!tailChildren.size) return
     // 等待收编单全部终态（提前建的单可能早已完成，等待即刻通过）
-    await new Promise<void>((resolve) => {
+    const tailIds = [...tailChildren.keys()]
+    const tailLiveCount = () => tailIds.filter((id) => !isChildSettled(id)).length
+    let liveCount = tailLiveCount()
+    const waitingForTail = active() && liveCount > 0
+    if (waitingForTail) ctx.onWaitStart?.({ reason: 'delegating', waitingCount: liveCount })
+    const tailWait = new Promise<void>((resolve) => {
       const check = () => {
         if (!active() || [...tailChildren.keys()].every(isChildSettled)) resolve()
-        else setTimeout(check, 1500)
+        else {
+          if (waitingForTail) {
+            const nextLive = tailLiveCount()
+            if (nextLive !== liveCount) {
+              liveCount = nextLive
+              ctx.onWaitStart?.({ reason: 'delegating', waitingCount: liveCount })
+            }
+          }
+          setTimeout(check, 1500)
+        }
       }
       check()
     })
+    try {
+      await tailWait
+    } finally {
+      if (waitingForTail) ctx.onWaitEnd?.()
+    }
     if (!active()) return
     // 队员改动落盘（multica「nothing silently discarded」，与主循环同规）；落盘失败同样
     // 具名时间线注记 + 报告标记（收编回灌的正文组装在下方带 commitLossNote），绝不静默
@@ -1470,16 +1493,36 @@ export async function runDelegationLoop(
     // ③ 运行已不再归属本循环 → active() 早退。
     let deliverIds: string[] = []
     let isEarlyFailureReturn = false
-    await new Promise<void>((resolve) => {
+    const waitIds = [...pendingChildren.keys()]
+    const waitingForChildren = active() && waitIds.length > 0
+      && !waitIds.every(isChildSettled)
+      && !waitIds.some(isSettledFailure)
+    let liveCount = waitingForChildren ? waitIds.filter((id) => !isChildSettled(id)).length : 0
+    if (waitingForChildren) ctx.onWaitStart?.({ reason: 'delegating', waitingCount: liveCount })
+    const pendingWait = new Promise<void>((resolve) => {
       const check = () => {
         const pendingIds = [...pendingChildren.keys()]
         if (!active() || !pendingIds.length
           || pendingIds.every(isChildSettled)
           || pendingIds.some(isSettledFailure)) resolve()
-        else setTimeout(check, 500)
+        else {
+          if (waitingForChildren) {
+            const nextLive = pendingIds.filter((id) => !isChildSettled(id)).length
+            if (nextLive !== liveCount) {
+              liveCount = nextLive
+              ctx.onWaitStart?.({ reason: 'delegating', waitingCount: liveCount })
+            }
+          }
+          setTimeout(check, 500)
+        }
       }
       check()
     })
+    try {
+      await pendingWait
+    } finally {
+      if (waitingForChildren) ctx.onWaitEnd?.()
+    }
     if (!active()) return abandoned()
     {
       const pendingIds = [...pendingChildren.keys()]
