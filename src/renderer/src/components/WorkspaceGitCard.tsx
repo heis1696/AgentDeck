@@ -25,7 +25,7 @@ export function WorkspaceGitCard({ dir }: { dir: string }) {
     return () => { alive = false }
   }, [dir, tick])
   if (!summary) return null
-  return <WorkspaceGitCardView summary={summary} onRefresh={() => setTick((value) => value + 1)} onOpen={() => void bridge.openPath(dir)} onOpenGit={() => ui.openGit({ dir, mode: 'working-tree' })} />
+  return <WorkspaceGitCardView summary={summary} onRefresh={() => setTick((value) => value + 1)} onOpen={() => void bridge.openPath(dir)} onOpenGit={() => ui.openGit({ dir })} />
 }
 
 /** 纯视图层（可 SSR 冒烟）：normal 拿 ok:true 的概览，not-a-repo 灰态，其余失败态不渲染 */

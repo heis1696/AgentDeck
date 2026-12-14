@@ -1,5 +1,6 @@
 import { ChevronDown, ChevronUp, Terminal } from 'lucide-react'
 import { sanitizeGitOutput, type GitOutputEntry } from '../../../../shared/git-ui'
+import { useSplitSize } from './useSplitSizes'
 
 interface Props {
   entries: GitOutputEntry[]
@@ -15,8 +16,10 @@ function Command({ entry }: { entry: GitOutputEntry }) {
 
 export function GitOutputDrawer({ entries, open, onToggle, onBackups }: Props) {
   const Chevron = open ? ChevronDown : ChevronUp
-  return <section className="gw-output">
-    <div className="gw-row">
+  const output = useSplitSize('output')
+  return <section className="gw-output" style={open ? { height: output.size } : undefined}>
+    {open && <div {...output.splitter} />}
+    <div className="gw-output-bar">
       <button className="gw-path" aria-expanded={open} onClick={onToggle}><Terminal size={14} /> Output
         {entries.length ? <Command entry={entries[0]} /> : <span>暂无命令记录</span>}<Chevron size={14} />
       </button>

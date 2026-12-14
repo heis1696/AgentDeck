@@ -18,7 +18,7 @@ function clampSize(key: SplitKey, value: number): number {
 
 function readSize(key: SplitKey): number {
   try {
-    const saved = localStorage.getItem(`agentdeck:git-workbench:split:${key}`)
+    const saved = window.localStorage.getItem(`agentdeck:git-workbench:split:${key}`)
     if (saved !== null && saved.trim() !== '') {
       const value = Number(saved)
       if (Number.isFinite(value)) return clampSize(key, value)
@@ -28,7 +28,7 @@ function readSize(key: SplitKey): number {
 }
 
 function saveSize(key: SplitKey, value: number): void {
-  try { localStorage.setItem(`agentdeck:git-workbench:split:${key}`, String(value)) } catch {}
+  try { window.localStorage.setItem(`agentdeck:git-workbench:split:${key}`, String(value)) } catch {}
 }
 
 export function useSplitSize(key: SplitKey): { size: number; splitter: HTMLAttributes<HTMLDivElement> } {

@@ -329,7 +329,7 @@ export function LogGraphPane({ status, actions, branches, onPreview }: Props) {
           const isHead = commit.refs.some(ref => ref.isHead || ref.kind === 'head') || commit.hash === status.headSha
           return <div key={commit.hash} className={`gw-commit-row${isSelected ? ' selected' : ''}`}
             role="button" tabIndex={0} aria-pressed={isSelected}
-            style={{ height: ROW_HEIGHT, gridTemplateColumns: `${graphWidth}px minmax(0, 1fr) 112px 72px 86px` }}
+            style={{ height: ROW_HEIGHT, gridTemplateColumns: `${graphWidth}px minmax(180px, 1fr) var(--gw-log-meta, 112px 72px 86px)` }}
             onClick={() => selectCommit(commit.hash)} onKeyDown={event => {
               if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); selectCommit(commit.hash) }
             }} onContextMenu={event => { selectCommit(commit.hash); open(event, commitMenu(commit)) }}>
