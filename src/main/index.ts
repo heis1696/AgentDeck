@@ -1058,15 +1058,19 @@ const initMain = async (): Promise<void> => {
     }
     const recentDirs = async () => {
       const dirs = new Map(pickedWorkspaces)
-      try {
-        const saved = await mainWindow?.webContents.executeJavaScript(`(() => {
-          const current = localStorage.getItem('agentdeck:workspace-dir')
-          let recent = []
-          try { recent = JSON.parse(localStorage.getItem('agentdeck:recent-workspaces') || '[]') } catch {}
-          return [current, ...(Array.isArray(recent) ? recent : [])]
-        })()`)
-        addDirs(dirs, saved)
-      } catch {}
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        try {
+          const saved = await mainWindow.webContents.executeJavaScriptInIsolatedWorld(1001, [{
+            code: `(() => {
+              const current = localStorage.getItem('agentdeck:workspace-dir')
+              let recent = []
+              try { recent = JSON.parse(localStorage.getItem('agentdeck:recent-workspaces') || '[]') } catch {}
+              return [current, ...(Array.isArray(recent) ? recent : [])]
+            })()`
+          }])
+          addDirs(dirs, saved)
+        } catch {}
+      }
       addDirs(dirs, goalStore.list().map(goal => goal.workdir))
       addDirs(dirs, automationStore.list().map(automation => automation.workdir))
       addDirs(dirs, store.list().map(task => task.worktree?.repoDir || task.workdir))
