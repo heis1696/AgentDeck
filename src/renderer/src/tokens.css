@@ -95,6 +95,11 @@
   --status-cancelled-bg: rgba(139, 147, 165, 0.13);
   --status-cancelled-fg: #b4bccb;
 
+  /* 挂起态：已让出并发槽、静待回报（沉静紫罗兰，无发光/滑条动画） */
+  --status-suspended: #a78bfa;
+  --status-suspended-bg: rgba(167, 139, 250, 0.14);
+  --status-suspended-fg: #c4b5fd;
+
   /* 功能色 */
   --ok: var(--status-done);
   --warn: var(--status-queued);
@@ -543,6 +548,10 @@ html.light {
   --status-cancelled: #64748b;
   --status-cancelled-bg: rgba(100, 116, 139, 0.1);
   --status-cancelled-fg: #475569;
+
+  --status-suspended: #7c3aed;
+  --status-suspended-bg: rgba(124, 58, 237, 0.1);
+  --status-suspended-fg: #6d28d9;
 
   --ok: var(--status-done);
   --warn: var(--status-queued);

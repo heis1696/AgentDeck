@@ -88,6 +88,7 @@ body {
 .dot-done { background: var(--status-done); }
 .dot-failed { background: var(--status-failed); }
 .dot-cancelled { background: var(--status-cancelled); }
+.dot-suspended { background: transparent; border: 1.5px solid var(--status-suspended); box-shadow: 0 0 0 2px var(--status-suspended-bg); }
 @keyframes pulse { 50% { opacity: 0.35; } }
 
 .badge {

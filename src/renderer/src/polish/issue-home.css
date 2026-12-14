@@ -125,6 +125,7 @@
 .issue-recent-status { flex: 0 0 auto; max-width: 150px; overflow: hidden; padding: 2px 6px; border-radius: var(--radius-pill); font-size: var(--text-micro); text-overflow: ellipsis; white-space: nowrap; }
 .issue-recent-status-queued { background: var(--status-queued-bg); color: var(--status-queued); }
 .issue-recent-status-running { background: var(--status-running-bg); color: var(--status-running); }
+.issue-recent-status-suspended { background: var(--status-suspended-bg); color: var(--status-suspended-fg); }
 .issue-recent-status-done { background: var(--status-done-bg); color: var(--status-done); }
 .issue-recent-status-failed { background: var(--status-failed-bg); color: var(--status-failed); }
 .issue-recent-status-cancelled { background: var(--bg-inset); color: var(--text-faint); }

@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
-import type { AppSettings, ChatPalette } from '../../../shared/types'
+import { CONCURRENCY_MAX, CONCURRENCY_MIN, DEFAULT_SETTINGS, type AppSettings, type ChatPalette } from '../../../shared/types'
 import { bridge, useSettings, worktreesInspect, worktreesPrune, type WorktreeInspectReport } from '../api'
 import { FolderCog, FolderOpen, LoaderCircle, PlugZap, RefreshCw, Save, Settings } from 'lucide-react'
 import { Menu, type MenuItem } from '../ui/Menu'
@@ -216,11 +216,19 @@ function GeneralSection() {
         <h3>执行</h3>
         <RangeField
           label="并发任务数"
-          min={1}
-          max={4}
+          min={CONCURRENCY_MIN}
+          max={CONCURRENCY_MAX}
           value={settings.concurrency}
-          hint="同时执行的任务数量；调大更吃本机资源。"
+          hint="同时执行的顶层主任务数量（1–32）；调大立即唤醒排队任务。同仓库多主任务共享工作目录，并发修改需留意写冲突。"
           onChange={(v) => save({ concurrency: v })}
+        />
+        <RangeField
+          label="委派队员并发数"
+          min={CONCURRENCY_MIN}
+          max={CONCURRENCY_MAX}
+          value={settings.workerConcurrency ?? DEFAULT_SETTINGS.workerConcurrency}
+          hint="同时执行的委派子单数量（默认 3，1–32），走隔离 worktree 独立计数；调大需留意 API 限流与本机资源。"
+          onChange={(v) => save({ workerConcurrency: v })}
         />
         <MenuField
           label="权限模式"

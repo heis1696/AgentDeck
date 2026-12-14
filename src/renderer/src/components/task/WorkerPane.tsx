@@ -16,7 +16,7 @@ import { fmtTime, fmtTokens } from '../../api'
 import { ElapsedTime } from '../../ui/ElapsedTime'
 import { ui } from '../../ui/interaction-center'
 import { taskService } from '../../task-service'
-import { PARKED_QUEUED_LABEL, TASK_STATUS_LABELS, isParkedQueued } from '../../labels'
+import { TASK_STATUS_LABELS, taskDisplayStatusLabel } from '../../labels'
 import { useTaskEvents } from '../../hooks/useTaskEvents'
 import { useTurnModel } from '../../hooks/turnModel'
 import { scrollElementTo } from '../../ui/motion'
@@ -168,7 +168,7 @@ function WorkerDetail({ task, onOpen, readOnly, dockRootId, execution }: { task:
     : task.startedAt ? `${fmtTime(task.startedAt)} → ${task.endedAt ? fmtTime(task.endedAt) : running ? '进行中' : '—'}` : '未开始'
   const state = readOnly
     ? status ? TASK_STATUS_LABELS[status] : '状态未记录'
-    : isParkedQueued(task) ? PARKED_QUEUED_LABEL : TASK_STATUS_LABELS[task.status]
+    : taskDisplayStatusLabel(task)
   const stoppable = !readOnly && (running || task.status === 'queued')
   const bgWait = !readOnly && running && task.backgroundWait?.tasks?.length ? task.backgroundWait : null
   const error = readOnly ? executionView?.error : task.error ? task.failure?.title ?? task.error : undefined

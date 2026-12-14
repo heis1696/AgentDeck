@@ -278,6 +278,18 @@
 .board-child-diff .diff-del { color: var(--err); }
 /* 运行中状态：静态描边 + 脉冲圆点表达（呼吸光环/整卡脉冲已按规范移除） */
 .board-card.issue-card.status-running { border-color: color-mix(in srgb, var(--status-running) 36%, transparent); }
+/* 挂起态：虚线紫罗兰边框 + 柔和底面，区分实线青绿运行中与琥珀虚线停放 */
+.board-card.issue-card.is-suspended {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--status-suspended) 46%, transparent);
+  background: color-mix(in srgb, var(--status-suspended-bg) 28%, var(--bg-raised));
+}
+.board-card .badge-suspended {
+  background: var(--status-suspended-bg);
+  border-color: color-mix(in srgb, var(--status-suspended) 42%, transparent);
+  color: var(--status-suspended-fg);
+  font-weight: 600;
+}
 @media (prefers-reduced-motion: reduce) { .board-card { transition: none; } }
 
 /* 文字溢出兜底（反馈二轮5）：长路径/长命令/无空格串不再撑破卡片容器 */
