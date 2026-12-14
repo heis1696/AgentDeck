@@ -19,7 +19,6 @@ import { TransferIssueModal } from './TransferIssueModal'
 import { Ban, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, CircleDot, Clock3, Eye, GitFork, ListTodo, LoaderCircle, Pin, PinOff, Plus, RefreshCw, Search, X } from 'lucide-react'
 import { currentGitChanges } from '../../../shared/git-snapshot'
 
-type Scope = 'all' | 'mine' | 'agents'
 type CardKind = 'normal' | 'delegate' | 'handoff' | 'fork' | 'goal' | 'meeting'
 export type BoardNode = { task: Task; issue?: Issue; children: BoardNode[] }
 const PRIORITY_LABELS: Record<Issue['priority'], string> = { urgent: '紧急', high: '高', medium: '中', low: '低', none: '无' }
@@ -177,39 +176,74 @@ function descendantsFlat(node: BoardNode, level = 1): { node: BoardNode; level: 
 }
 
 type TimeScope = 'active' | 'today' | '7d' | 'all' | 'day'
-const BOARD_FILTERS_KEY = 'agentdeck:board-filters:v1'
+/** 唯一时间范围分段器的四项（role=tablist）；'day' 只是右侧纯日期导航的会话内瞬态，不属于分段器 */
+const RANGE_SCOPES = ['active', 'today', '7d', 'all'] as const
+const KIND_FILTERS = ['all', 'normal', 'delegate', 'handoff', 'fork', 'goal', 'meeting'] as const
+const BOARD_FILTERS_KEY = 'agentdeck:board-filters:v2'
+/** v1 旧键：只做一次性迁移，迁完不再回写（陈旧的 day / status / query 一律丢弃） */
+const BOARD_FILTERS_LEGACY_KEY = 'agentdeck:board-filters:v1'
+/** 会话内单日记忆：仅 timeScope==='day' 时写入，离开即删；重启应用自然回归干净默认 */
+const BOARD_DAY_SESSION_KEY = 'agentdeck:board-day-session:v1'
 
-function readBoardFilters() {
-  const defaults = {
-    timeScope: 'today' as TimeScope, selectedDay: boardDayFloor(Date.now()),
-    scope: 'all' as Scope, status: 'all' as IssueStatus | 'all',
-    kindFilter: 'all' as CardKind | 'all', query: '', highlightRelated: true,
-    expandedSideCols: new Set<IssueStatus>()
-  }
+interface BoardFilters {
+  timeScope: TimeScope
+  rootOnly: boolean
+  kindFilter: CardKind | 'all'
+  highlightRelated: boolean
+  expandedSideCols: Set<IssueStatus>
+}
+
+function readStorageRecord(key: string): Record<string, unknown> | null {
   try {
-    const value: unknown = JSON.parse(localStorage.getItem(BOARD_FILTERS_KEY) ?? 'null')
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return defaults
-    const saved = value as Record<string, unknown>
-    const timeScope = (['active', 'today', '7d', 'all', 'day'] as unknown[]).includes(saved.timeScope)
-      ? saved.timeScope as TimeScope : defaults.timeScope
-    const selectedDay = typeof saved.selectedDay === 'number' && Number.isFinite(saved.selectedDay)
-      && Number.isFinite(new Date(saved.selectedDay).getTime())
-      ? boardDayFloor(saved.selectedDay) : defaults.selectedDay
-    return {
-      timeScope,
-      selectedDay: timeScope === 'today' ? defaults.selectedDay : selectedDay,
-      scope: (['all', 'mine', 'agents'] as unknown[]).includes(saved.scope) ? saved.scope as Scope : defaults.scope,
-      status: (['all', ...COLUMNS.map((column) => column.key)] as unknown[]).includes(saved.status) ? saved.status as IssueStatus | 'all' : defaults.status,
-      kindFilter: (['all', 'normal', 'delegate', 'handoff', 'fork', 'goal', 'meeting'] as unknown[]).includes(saved.kindFilter) ? saved.kindFilter as CardKind | 'all' : defaults.kindFilter,
-      query: typeof saved.query === 'string' ? saved.query : defaults.query,
-      highlightRelated: typeof saved.highlightRelated === 'boolean' ? saved.highlightRelated : defaults.highlightRelated,
-      expandedSideCols: new Set<IssueStatus>(Array.isArray(saved.expandedSideCols)
-        ? saved.expandedSideCols.filter((item): item is IssueStatus => SIDE_COLUMNS.has(item as IssueStatus)) : [])
-    }
+    const value: unknown = JSON.parse(localStorage.getItem(key) ?? 'null')
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+    return value as Record<string, unknown>
   } catch {
-    return defaults
+    return null
   }
 }
+
+/** 只读长期偏好：时间范围（永不含 'day'）、仅看主单、类型胶囊、同源高亮、已展开的旁路列 */
+function readBoardFilters(): BoardFilters {
+  const defaults: BoardFilters = {
+    timeScope: 'today',
+    rootOnly: false,
+    kindFilter: 'all',
+    highlightRelated: true,
+    expandedSideCols: new Set<IssueStatus>()
+  }
+  const saved = readStorageRecord(BOARD_FILTERS_KEY)
+  const legacy = saved ? null : readStorageRecord(BOARD_FILTERS_LEGACY_KEY)
+  const source = saved ?? legacy
+  if (!source) return defaults
+  const timeScope = typeof source.timeScope === 'string' && (RANGE_SCOPES as readonly string[]).includes(source.timeScope)
+    ? source.timeScope as TimeScope : defaults.timeScope
+  const kindFilter = typeof source.kindFilter === 'string' && (KIND_FILTERS as readonly string[]).includes(source.kindFilter)
+    ? source.kindFilter as CardKind | 'all' : defaults.kindFilter
+  // v1 的「我发起的」来源范围等价于今天的主单视角：迁为 rootOnly；其余来源/状态/搜索词全部丢弃
+  const rootOnly = typeof source.rootOnly === 'boolean' ? source.rootOnly : legacy?.scope === 'mine'
+  const expanded = Array.isArray(source.expandedSideCols) ? source.expandedSideCols : []
+  return {
+    timeScope,
+    rootOnly,
+    kindFilter: rootOnly && kindFilter === 'delegate' ? 'all' : kindFilter,
+    highlightRelated: typeof source.highlightRelated === 'boolean' ? source.highlightRelated : defaults.highlightRelated,
+    expandedSideCols: new Set<IssueStatus>(expanded.filter((item): item is IssueStatus => SIDE_COLUMNS.has(item as IssueStatus)))
+  }
+}
+
+/** 会话内单日记忆（仅 'day' 态存在） */
+function readSessionBoardDay(): number | null {
+  try {
+    const value: unknown = JSON.parse(sessionStorage.getItem(BOARD_DAY_SESSION_KEY) ?? 'null')
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+    const day = (value as Record<string, unknown>).selectedDay
+    return typeof day === 'number' && Number.isFinite(day) && Number.isFinite(new Date(day).getTime()) ? boardDayFloor(day) : null
+  } catch {
+    return null
+  }
+}
+
 interface FlatBoardCard {
   node: BoardNode
   rootId: string
@@ -227,9 +261,10 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
   const [issuesLoaded, setIssuesLoaded] = useState(false)
   const [issuesError, setIssuesError] = useState<string | null>(null)
   const [savedFilters] = useState(readBoardFilters)
-  const [query, setQuery] = useState(savedFilters.query)
-  const [scope, setScope] = useState<Scope>(savedFilters.scope)
-  const [status, setStatus] = useState<IssueStatus | 'all'>(savedFilters.status)
+  const [sessionDay] = useState(readSessionBoardDay)
+  // 搜索词绝不落盘：每次进入看板都是干净的搜索框
+  const [query, setQuery] = useState('')
+  const [rootOnly, setRootOnly] = useState(savedFilters.rootOnly)
   const [kindFilter, setKindFilter] = useState<CardKind | 'all'>(savedFilters.kindFilter)
   const [highlightRelated, setHighlightRelated] = useState(savedFilters.highlightRelated)
   const [hoveredFamilyId, setHoveredFamilyId] = useState<string | null>(null)
@@ -237,9 +272,11 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
   const [goals, setGoals] = useState<Goal[]>([])
   const { meetings, error: meetingsError, refresh: refreshMeetings } = useMeetings()
   const [now, setNow] = useState(Date.now)
-  // 默认落在「活跃优先」（所有未终态 + 近 7 天终态），不再冷清地只剩今天
-  const [timeScope, setTimeScope] = useState<TimeScope>(savedFilters.timeScope)
-  const [selectedDay, setSelectedDay] = useState<number | null>(savedFilters.selectedDay)
+  // 时间范围唯一入口在左侧分段器；右侧只做纯单日导航（'day' 不落盘，仅同一会话内保鲜）
+  const [timeScope, setTimeScope] = useState<TimeScope>(() => (sessionDay != null ? 'day' : savedFilters.timeScope))
+  const [selectedDay, setSelectedDay] = useState<number | null>(() => sessionDay ?? boardDayFloor(Date.now()))
+  /** localStorage 只记长期偏好：'day' 永不落盘，写入时回退到最近一次范围态 */
+  const lastRangeScope = useRef<TimeScope>(savedFilters.timeScope === 'day' ? 'today' : savedFilters.timeScope)
   const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null)
   const [dropTarget, setDropTarget] = useState<IssueStatus | null>(null)
   const [draggingTask, setDraggingTask] = useState<string | null>(null)
@@ -299,17 +336,29 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
   const meetingByRootId = useMemo(() => new Map(meetings.map((item) => [meetingRootId(item.id), item])), [meetings])
   const tree = useMemo(() => buildMeetingBoardTree(tasks, issues, meetings), [tasks, issues, meetings])
   const todayFloor = boardDayFloor(now)
+  // 今天态与 todayFloor 严格绑定（跨零点自动跟上），绝不出现「选中今天」却停在昨天的分裂态
   useEffect(() => {
     if (timeScope === 'today') setSelectedDay(todayFloor)
   }, [timeScope, todayFloor])
   useEffect(() => {
+    if (timeScope !== 'day') lastRangeScope.current = timeScope
     try {
       localStorage.setItem(BOARD_FILTERS_KEY, JSON.stringify({
-        timeScope, selectedDay: timeScope === 'today' ? todayFloor : selectedDay,
-        scope, status, kindFilter, query, highlightRelated, expandedSideCols: [...expandedSideCols]
+        timeScope: lastRangeScope.current,
+        rootOnly,
+        kindFilter,
+        highlightRelated,
+        expandedSideCols: [...expandedSideCols]
       }))
     } catch { /* Storage may be unavailable. */ }
-  }, [timeScope, selectedDay, todayFloor, scope, status, kindFilter, query, highlightRelated, expandedSideCols])
+  }, [timeScope, rootOnly, kindFilter, highlightRelated, expandedSideCols])
+  // 单日记忆只在会话内保鲜：看历史日 → 点开详情 → 返回看板仍停在原日，重启应用自动回到默认
+  useEffect(() => {
+    try {
+      if (timeScope === 'day' && selectedDay != null) sessionStorage.setItem(BOARD_DAY_SESSION_KEY, JSON.stringify({ selectedDay }))
+      else sessionStorage.removeItem(BOARD_DAY_SESSION_KEY)
+    } catch { /* Storage may be unavailable. */ }
+  }, [selectedDay, timeScope])
 
   // 将委派子单/嵌套子单拆成独立类型卡片平铺上板，保留 rootId/depth/血缘来源供类型筛选与同源高亮；
   // familyId 按 resolveFamilyId 统一推导（meeting: 导航虚拟卡回退其 Issue 家族），接力/转接后仍同族联动
@@ -336,11 +385,16 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
     [goalIssues, meetingIssues]
   )
 
+  /**
+   * 时间范围口径（用户已拍板）：
+   * - active：所有未终态 + 今日已完成（不含已取消与历史已完成）；
+   * - today：今天有更新；7d：最近 7 天有更新；all：全部保留窗口；day：指定单日。
+   */
   const timeFilteredCards = useMemo(() => {
     return flatCards.filter((entry) => {
       const st = nodeStatus(entry.node)
       const ts = updatedAt(entry.node)
-      if (timeScope === 'active') return (st !== 'done' && st !== 'cancelled') || (now - ts <= 7 * DAY)
+      if (timeScope === 'active') return (st !== 'done' && st !== 'cancelled') || (st === 'done' && onBoardDay(ts, todayFloor))
       if (timeScope === 'today') return onBoardDay(ts, todayFloor)
       if (timeScope === '7d') return now - ts <= 7 * DAY
       if (timeScope === 'day') return selectedDay == null ? true : onBoardDay(ts, selectedDay)
@@ -350,20 +404,36 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
 
   const dayTotal = timeFilteredCards.length
   const overAgeDay = timeScope === 'day' && selectedDay != null && isOverAgeDay(selectedDay, todayFloor) && dayTotal > 0
+  const dayCounts = useMemo(() => {
+    const counts = new Map<number, number>()
+    for (const entry of flatCards) {
+      const floor = boardDayFloor(updatedAt(entry.node))
+      counts.set(floor, (counts.get(floor) ?? 0) + 1)
+    }
+    return counts
+  }, [flatCards])
   const dayOptions = useMemo(() => boardDayOptions(flatCards.map((entry) => updatedAt(entry.node))), [flatCards])
-  const filtering = !!query.trim() || scope !== 'all' || status !== 'all' || kindFilter !== 'all'
+  /** 今天永远可选 + 有卡的日期；单日态把当前日也钉进去——哪怕这天 0 张卡，下拉也绝不回落第 0 项 */
+  const selectableDays = useMemo(() => {
+    const days = new Set<number>([todayFloor, ...dayOptions])
+    if (timeScope === 'day' && selectedDay != null) days.add(selectedDay)
+    return [...days].sort((a, b) => b - a)
+  }, [dayOptions, selectedDay, timeScope, todayFloor])
+  const dayNavPlaceholder = timeScope !== 'day' && timeScope !== 'today'
+  const dayNavValue = timeScope === 'day' && selectedDay != null
+    ? String(selectedDay)
+    : timeScope === 'today' ? String(todayFloor) : ''
+  const filtering = !!query.trim() || rootOnly || kindFilter !== 'all'
 
   const matchesCard = useCallback((entry: FlatBoardCard, applyKind: boolean): boolean => {
     const { task, issue } = entry.node
-    const agent = issue?.createdBy === 'agent' || !!task.parentTaskId
-    const q = query.trim().toLowerCase()
-    if (scope === 'agents' && !agent) return false
-    if (scope === 'mine' && agent) return false
-    if (status !== 'all' && nodeStatus(entry.node) !== status) return false
+    // 「仅看主单」：隐藏委派子单（嵌套卡 / agent 建单 / 有母单的任务）
+    if (rootOnly && (entry.depth > 0 || issue?.createdBy === 'agent' || !!task.parentTaskId)) return false
     if (applyKind && kindFilter !== 'all' && cardKindOf(entry) !== kindFilter) return false
+    const q = query.trim().toLowerCase()
     if (!q) return true
     return `${issue?.identifier ?? ''} ${task.title} ${task.prompt} ${issue?.labels.join(' ') ?? ''} ${task.backend} ${entry.lineage}`.toLowerCase().includes(q)
-  }, [cardKindOf, kindFilter, query, scope, status])
+  }, [cardKindOf, kindFilter, query, rootOnly])
 
   const baseMatchedCards = useMemo(() => timeFilteredCards.filter((entry) => matchesCard(entry, false)), [matchesCard, timeFilteredCards])
   const visibleCards = useMemo(
@@ -598,7 +668,27 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
   const menuIssue = menuEntry?.node.issue ?? (menu ? byTask.get(menu.id) : undefined)
   const menuTask = menuEntry?.node.task ?? (menu ? tasks.find((t) => t.id === menu.id) : undefined)
   const canForkMenuTask = !!menuTask && menuTask.status !== 'running' && !menuTask.officeAgentId && !menuTask.council && !menuTask.meetingId
-  const clearFilters = () => { setQuery(''); setScope('all'); setStatus('all'); setKindFilter('all'); setTimeScope('today'); setSelectedDay(todayFloor) }
+  const goTimeScope = (next: Exclude<TimeScope, 'day'>) => {
+    setTimeScope(next)
+    if (next === 'today') setSelectedDay(todayFloor)
+  }
+  /** 只清第 2 行的卡片筛选（保留当前时间范围），空态横幅的「清除筛选」用 */
+  const clearCardFilters = () => { setQuery(''); setRootOnly(false); setKindFilter('all') }
+  /** 「× 重置」：筛选与时间范围一起归零，回到默认的今天 */
+  const clearFilters = () => { clearCardFilters(); goTimeScope('today') }
+  const toggleKindFilter = (key: CardKind | 'all') => {
+    // 再次点击已选中的具体类型 → 自动切回「全部」，不再需要额外操作解除单类型视角
+    if (key !== 'all' && kindFilter === key) { setKindFilter('all'); return }
+    setKindFilter(key)
+    // 委派卡全是子单，「仅看主单 + 委派」是不可能命中的死锁组合：选委派即自动关闭仅看主单
+    if (key === 'delegate' && rootOnly) setRootOnly(false)
+  }
+  const toggleRootOnly = () => {
+    const next = !rootOnly
+    setRootOnly(next)
+    // 反向死锁同理：开「仅看主单」时若还锁着委派类型，自动回到「全部」
+    if (next && kindFilter === 'delegate') setKindFilter('all')
+  }
   const compareCards = (a: FlatBoardCard, b: FlatBoardCard) =>
     (Number(!!b.node.issue?.pinned) - Number(!!a.node.issue?.pinned)) || (updatedAt(b.node) - updatedAt(a.node))
 
@@ -606,13 +696,10 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
     return COLUMNS.map((column) => {
       const colCards = visibleCards.filter((entry) => nodeStatus(entry.node) === column.key).sort(compareCards)
       // 拖拽期间列布局保持不动：draggingTask 不影响列可见性，空旁路列保持药丸态接收拖放
-      const isEmptySide = SIDE_COLUMNS.has(column.key)
-        && colCards.length === 0
-        && !expandedSideCols.has(column.key)
-        && status !== column.key
+      const isEmptySide = SIDE_COLUMNS.has(column.key) && colCards.length === 0 && !expandedSideCols.has(column.key)
       return { column, colCards, isEmptySide }
     })
-  }, [expandedSideCols, status, visibleCards])
+  }, [expandedSideCols, visibleCards])
 
   const collapsedSideCols = columnGroups.filter((g) => g.isEmptySide)
   const visibleColumns = columnGroups.filter((g) => !g.isEmptySide)
@@ -633,28 +720,100 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
     })
   }
 
+  const emptyAction = (label: string, onClick: () => void, primary = false) => (
+    <button key={label} type="button" className={`board-empty-action${primary ? ' is-primary' : ''}`} onClick={onClick}>{label}</button>
+  )
+  // 上下文空态引导：库里有卡但当前范围/筛选下 0 张时给出一键去处，杜绝「数据丢了」的错觉
+  const emptyBanner = (() => {
+    if (loading || visibleCount > 0 || !flatCards.length) return null
+    const total = flatCards.length
+    if (dayTotal === 0 && timeScope === 'day' && selectedDay != null) {
+      return (
+        <div className="board-empty-banner" role="status">
+          <span><strong>{formatBoardDay(selectedDay, todayFloor)}</strong> 没有 Issue（工作区共有 {total} 张卡片）</span>
+          <div className="board-empty-actions">
+            {emptyAction('回到今天', () => goTimeScope('today'), true)}
+            {emptyAction('查看活跃', () => goTimeScope('active'))}
+            {emptyAction('查看全部', () => goTimeScope('all'))}
+          </div>
+        </div>
+      )
+    }
+    if (dayTotal === 0 && timeScope === 'today') {
+      return (
+        <div className="board-empty-banner" role="status">
+          <span><strong>今天</strong> 还没有新动态（工作区共有 {total} 张卡片）</span>
+          <div className="board-empty-actions">
+            {emptyAction('查看活跃', () => goTimeScope('active'), true)}
+            {emptyAction('近 7 天', () => goTimeScope('7d'))}
+            {emptyAction('查看全部', () => goTimeScope('all'))}
+          </div>
+        </div>
+      )
+    }
+    if (dayTotal === 0 && timeScope === 'active') {
+      return (
+        <div className="board-empty-banner" role="status">
+          <span>当前没有未完成或今日完成的 Issue（工作区共有 {total} 张卡片）</span>
+          <div className="board-empty-actions">
+            {emptyAction('近 7 天', () => goTimeScope('7d'), true)}
+            {emptyAction('查看全部', () => goTimeScope('all'))}
+          </div>
+        </div>
+      )
+    }
+    if (dayTotal === 0 && timeScope === '7d') {
+      return (
+        <div className="board-empty-banner" role="status">
+          <span>近 7 天没有更新的 Issue（工作区共有 {total} 张卡片）</span>
+          <div className="board-empty-actions">
+            {emptyAction('查看活跃', () => goTimeScope('active'), true)}
+            {emptyAction('查看全部', () => goTimeScope('all'))}
+          </div>
+        </div>
+      )
+    }
+    return (
+      <div className="board-empty-banner" role="status">
+        <span>当前筛选条件下没有匹配的卡片（本范围共 {dayTotal} 张）</span>
+        <div className="board-empty-actions">
+          {emptyAction('清除筛选', clearCardFilters, true)}
+        </div>
+      </div>
+    )
+  })()
+  // 列内空态只说真话：库空 / 该范围无卡 / 筛选无匹配 / 单纯空列，四种语义分开
+  const columnEmptyTitle = !flatCards.length
+    ? BOARD_EMPTY_ALL_HINT
+    : !dayTotal
+      ? (timeScope === 'today' || timeScope === 'day' ? BOARD_EMPTY_DAY_HINT : timeScope === 'active' ? '暂无活跃 Issue' : '该范围没有 Issue')
+      : filtering ? '没有匹配的卡片' : '空'
+
   return (
     <div className="board-page">
       <div className="issues-toolbar board-toolbar">
         <div className="board-toolbar-row1">
           <div className="board-toolbar-count" aria-live="polite">
-            <span>{loading ? '同步中…' : `${visibleCount} / ${dayTotal} 卡片`}</span>
+            <span>{loading ? '同步中…' : visibleCount === dayTotal ? `${dayTotal} 卡片` : `${visibleCount} / ${dayTotal} 卡片`}</span>
           </div>
 
+          {/* 时间范围的唯一入口：切换入口只此一处，右侧日期导航不再重复列出范围 */}
           <div className="issues-scopes" role="tablist" aria-label="看板时间范围">
             {([
-              ['active', '活跃优先'],
-              ['today', '今天'],
-              ['7d', '近 7 天'],
-              ['all', '全部']
-            ] as const).map(([key, label]) => (
+              ['active', '活跃', '所有未完成 + 今日已完成'],
+              ['today', '今天', '今天有更新的 Issue'],
+              ['7d', '近 7 天', '最近 7 天有更新的 Issue'],
+              ['all', '全部', '全部保留窗口内的 Issue（30 天内及受保护项）']
+            ] as const).map(([key, label, hint]) => (
               <button
                 key={key}
                 type="button"
                 className={timeScope === key ? 'active' : ''}
                 role="tab"
                 aria-selected={timeScope === key}
-                onClick={() => setTimeScope(key)}
+                data-scope={key}
+                title={hint}
+                onClick={() => goTimeScope(key)}
               >
                 {label}
               </button>
@@ -664,42 +823,44 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
           <label className="issues-search">
             <Search size={14} />
             <input aria-label="搜索 Issue" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="搜索 Issue 或子单…" />
+            {query.length > 0 && (
+              <button type="button" className="board-search-clear" aria-label="清空搜索" title="清空搜索" onClick={() => setQuery('')}>
+                <X size={12} aria-hidden="true" />
+              </button>
+            )}
           </label>
 
           <div className="board-row1-right">
-            <div className="board-day-nav" role="group" aria-label="按指定日期查看">
+            {/* 纯单日导航：只列具体日期，绝不重复范围；任意日期翻动后下拉里永远有匹配项 */}
+            <div className={`board-day-nav${timeScope === 'day' ? ' is-active' : ''}`} role="group" aria-label="按指定日期查看">
               <button
                 type="button"
                 className="board-day-nav-btn"
                 aria-label="前一天"
                 title="前一天"
-                disabled={selectedDay == null}
                 onClick={() => {
-                  setSelectedDay((day) => (day == null ? day : shiftBoardDay(day, -1, todayFloor)))
+                  const base = timeScope === 'day' && selectedDay != null ? selectedDay : todayFloor
+                  setSelectedDay(shiftBoardDay(base, -1, todayFloor))
                   setTimeScope('day')
                 }}
               >
                 <ChevronLeft size={14} />
               </button>
               <select
-                className="board-day-nav-select"
+                className={`board-day-nav-select${dayNavPlaceholder ? ' is-placeholder' : ''}`}
                 aria-label="按最后更新时间跳转日期"
-                value={timeScope === 'day' && selectedDay != null ? String(selectedDay) : timeScope}
+                value={dayNavValue}
                 onChange={(event) => {
-                  const v = event.target.value
-                  if (v === 'active' || v === 'today' || v === '7d' || v === 'all') setTimeScope(v)
-                  else {
-                    setSelectedDay(Number(v))
-                    setTimeScope('day')
-                  }
+                  const floor = Number(event.target.value)
+                  if (!Number.isFinite(floor)) return
+                  setSelectedDay(floor)
+                  // 选中今天不额外造一个「单日态」：直接归位今天，绝不出现两个「今天」
+                  setTimeScope(floor === todayFloor ? 'today' : 'day')
                 }}
               >
-                <option value="active">活跃优先</option>
-                <option value="today">今天</option>
-                <option value="7d">近 7 天</option>
-                <option value="all">全部（30 天窗）</option>
-                {dayOptions.map((floor) => (
-                  <option key={floor} value={String(floor)}>{formatBoardDay(floor, todayFloor)}</option>
+                {dayNavPlaceholder && <option value="" disabled>按日查看…</option>}
+                {selectableDays.map((floor) => (
+                  <option key={floor} value={String(floor)}>{`${formatBoardDay(floor, todayFloor)} · ${dayCounts.get(floor) ?? 0}张`}</option>
                 ))}
               </select>
               <button
@@ -707,10 +868,13 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
                 className="board-day-nav-btn"
                 aria-label="后一天"
                 title="后一天"
-                disabled={selectedDay == null || selectedDay >= todayFloor}
+                disabled={!(timeScope === 'day' && selectedDay != null && selectedDay < todayFloor)}
                 onClick={() => {
-                  setSelectedDay((day) => (day == null ? day : shiftBoardDay(day, 1, todayFloor)))
-                  setTimeScope('day')
+                  if (!(timeScope === 'day' && selectedDay != null)) return
+                  const next = shiftBoardDay(selectedDay, 1, todayFloor)
+                  setSelectedDay(next)
+                  // 越过今天自动归位「今天」范围态，日期导航随之收起到占位
+                  setTimeScope(next >= todayFloor ? 'today' : 'day')
                 }}
               >
                 <ChevronRight size={14} />
@@ -773,9 +937,9 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
               <button
                 key={key}
                 type="button"
-                className={`board-type-pill kind-${key}${kindFilter === key ? ' active' : ''}`}
+                className={`board-type-pill kind-${key}${kindFilter === key ? ' active' : ''}${kindCounts[key] === 0 && kindFilter !== key && key !== 'all' ? ' is-empty' : ''}`}
                 aria-pressed={kindFilter === key}
-                onClick={() => setKindFilter(key)}
+                onClick={() => toggleKindFilter(key)}
               >
                 <span>{label}</span>
                 <span className="board-type-count">{kindCounts[key]}</span>
@@ -783,30 +947,29 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
             ))}
           </div>
 
+          {/* 第 2 行右簇：只留直白开关（隐形的状态下拉/来源下拉全部移除），重置永远在末尾 */}
           <div className="board-type-right">
-            <select
-              className="issues-status-select"
-              value={scope}
-              onChange={(event) => setScope(event.target.value as Scope)}
-              aria-label="来源范围"
+            <button
+              type="button"
+              className={`board-toggle-chip${rootOnly ? ' is-on' : ''}`}
+              aria-pressed={rootOnly}
+              data-filter-root-only="true"
+              title="隐藏委派子单，只看顶层主 Issue"
+              onClick={toggleRootOnly}
             >
-              <option value="all">全部来源</option>
-              <option value="mine">我发起的</option>
-              <option value="agents">Agent 派发</option>
-            </select>
-            <select
-              className="issues-status-select"
-              value={status}
-              onChange={(event) => setStatus(event.target.value as IssueStatus | 'all')}
-              aria-label="按状态筛选"
+              <span className="board-toggle-dot" aria-hidden="true" />
+              <span>仅看主单</span>
+            </button>
+            <button
+              type="button"
+              className={`board-toggle-chip board-related-toggle${highlightRelated ? ' is-on' : ''}`}
+              aria-pressed={highlightRelated}
+              title="鼠标悬停任一卡片时高亮同源 Issue 家族"
+              onClick={() => setHighlightRelated((value) => !value)}
             >
-              <option value="all">所有状态</option>
-              {COLUMNS.map((column) => <option value={column.key} key={column.key}>{column.label}</option>)}
-            </select>
-            <label className="board-related-toggle" title="鼠标悬停任一卡片时高亮同源 Issue 家族">
-              <input type="checkbox" checked={highlightRelated} onChange={(e) => setHighlightRelated(e.target.checked)} />
+              <span className="board-toggle-dot" aria-hidden="true" />
               <span>同源高亮</span>
-            </label>
+            </button>
             {(filtering || timeScope !== 'today') && (
               <button type="button" className="board-filter-reset" aria-label="重置看板筛选" onClick={clearFilters}>
                 <X size={13} /> 重置
@@ -879,6 +1042,8 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
         </section>
       )}
 
+      {emptyBanner}
+
       <div className="board issue-board">
         {visibleColumns.map(({ column, colCards }) => {
           const items = colCards.filter((entry) => !entry.isOrphan)
@@ -928,12 +1093,7 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
                         {orphans.map(renderCard)}
                       </section>
                     )}
-                    {!items.length && !orphans.length && (
-                      <EmptyState
-                        compact
-                        title={!dayTotal ? (timeScope === 'today' ? BOARD_EMPTY_DAY_HINT : BOARD_EMPTY_ALL_HINT) : filtering ? '没有匹配的卡片' : '空'}
-                      />
-                    )}
+                    {!items.length && !orphans.length && <EmptyState compact title={columnEmptyTitle} />}
                   </>
                 )}
               </div>

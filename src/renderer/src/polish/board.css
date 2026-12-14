@@ -193,7 +193,9 @@
 /* ---------- 单日视图：顶栏日期导航（‹ / 日期 / › / 今天 / 日期下拉） ----------
    视觉强化：抬升底面 + 强边框 + 加重字重，让日期导航在工具栏里一眼可辨；
    选中态（今天 chip / 全部日期）用实底或柔和 accent 呈现，与全局 active 语言一致。 */
-.board-day-nav { display: inline-flex; align-items: center; gap: 2px; height: 32px; padding: 0 5px; border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--bg-raised); }
+.board-day-nav { display: inline-flex; align-items: center; gap: 2px; height: 30px; padding: 0 4px; border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--bg-raised); transition: border-color var(--duration-quick) var(--ease-in-out), background var(--duration-quick) var(--ease-in-out); }
+/* 单日态：容器整体 accent 点亮，和范围分段器一眼区分开（不再是「第二组范围选项」） */
+.board-day-nav.is-active { border-color: color-mix(in srgb, var(--accent) 55%, var(--border-strong)); background: color-mix(in srgb, var(--accent) 10%, var(--bg-raised)); }
 .board-day-nav-caption { padding: 0 6px 0 8px; color: var(--text-dim); font-size: var(--text-micro); font-weight: 600; white-space: nowrap; }
 .board-day-nav-btn { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--text); cursor: pointer; }
 .board-day-nav-btn:hover:not(:disabled) { background: var(--bg-hover); color: var(--text); }
@@ -205,7 +207,10 @@
 /* disabled ⇔ 今天已被选中（该按钮唯一的禁用条件）：以实底 accent 呈现选中态，不再灰掉 */
 .board-day-nav-today:disabled { border-color: var(--accent); background: var(--accent); color: var(--accent-ink); cursor: default; }
 /* 实底背景（反馈三轮5）：透明底在 Windows 原生 select 失焦/离开时会闪白 */
-.board-day-nav-select { max-width: 112px; height: 24px; padding: 0 4px; border: 1px solid transparent; border-radius: var(--radius-sm); background: var(--bg-raised); color: var(--text); font-size: var(--text-micro); cursor: pointer; }
+.board-day-nav-select { min-width: 108px; max-width: 148px; height: 24px; padding: 0 6px; border: 1px solid transparent; border-radius: var(--radius-sm); background: var(--bg-raised); color: var(--text); font-size: var(--text-micro); font-weight: var(--weight-medium); font-variant-numeric: tabular-nums; cursor: pointer; }
+.board-day-nav.is-active .board-day-nav-select { background: color-mix(in srgb, var(--accent) 10%, var(--bg-raised)); color: var(--accent); font-weight: var(--weight-semibold); }
+/* 范围态下的占位项（按日查看…）：弱化态，明示「这里只挑日期，不挑范围」 */
+.board-day-nav-select.is-placeholder { color: var(--text-dim); }
 .board-day-nav-select:hover, .board-day-nav-select:focus { background: var(--bg-hover); color: var(--text); }
 .board-day-nav-btn:focus-visible, .board-day-nav-today:focus-visible, .board-day-nav-select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
@@ -297,8 +302,22 @@
 .board-toolbar-heading strong { color: var(--text); font-size: var(--text-caption); font-weight: 700; }
 .board-toolbar-heading span { color: var(--text-faint); font: var(--text-micro)/1.2 var(--mono); font-variant-numeric: tabular-nums; }
 .board-toolbar .issues-search { min-width: 190px; }
-.board-filter-reset { display: inline-flex; align-items: center; gap: 4px; min-height: 28px; padding: 0 8px; border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--border)); border-radius: var(--radius-sm); background: var(--accent-soft); color: var(--accent); font-size: var(--text-micro); cursor: pointer; }
-.board-filter-reset:hover { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, var(--bg-inset)); }
+.board-search-clear {
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--bg-hover);
+  color: var(--text-dim);
+  cursor: pointer;
+}
+.board-search-clear:hover { background: color-mix(in srgb, var(--accent) 20%, var(--bg-hover)); color: var(--text); }
+.board-filter-reset { display: inline-flex; align-items: center; gap: 4px; min-height: 26px; padding: 0 9px; border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--border)); border-radius: var(--radius-pill); background: var(--accent-soft); color: var(--accent); font-size: var(--text-micro); font-weight: var(--weight-medium); cursor: pointer; }
+.board-filter-reset:hover { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 18%, var(--bg-inset)); }
 .board-loading-state { display: flex; align-items: center; justify-content: center; gap: 7px; min-height: 116px; color: var(--text-faint); font-size: var(--text-micro); }
 .board-drop-hint { display: flex; align-items: center; justify-content: center; gap: 5px; min-height: 34px; margin: 0 9px 9px; border: 1px dashed color-mix(in srgb, var(--accent) 58%, var(--border)); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--accent) 10%, transparent); color: var(--accent); font-size: var(--text-micro); }
 .board-drop-hint strong { font-weight: 700; }
@@ -571,7 +590,8 @@
 .board-toolbar-count {
   display: inline-flex;
   align-items: center;
-  padding: 3px 9px;
+  height: 28px;
+  padding: 0 9px;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-pill);
   background: var(--bg-inset);
@@ -591,22 +611,28 @@
 }
 
 .board-toolbar .issues-scopes button {
-  padding: 4px 10px;
+  min-height: 24px;
+  padding: 0 10px;
   border-radius: var(--radius-sm);
-  border: 0;
+  border: 1px solid transparent;
   background: transparent;
   color: var(--text-dim);
   font-size: var(--text-caption);
   font-weight: var(--weight-medium);
-  transition: background var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out);
+  transition:
+    background var(--duration-quick) var(--ease-in-out),
+    color var(--duration-quick) var(--ease-in-out),
+    border-color var(--duration-quick) var(--ease-in-out);
 }
 
 .board-toolbar .issues-scopes button:hover {
+  background: var(--bg-hover);
   color: var(--text);
 }
 
 .board-toolbar .issues-scopes button.active {
-  background: var(--bg-raised);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+  background: color-mix(in srgb, var(--accent) 14%, var(--bg-raised));
   color: var(--text);
   font-weight: var(--weight-semibold);
   box-shadow: var(--seg-active-shadow);
@@ -713,7 +739,12 @@
   background: var(--bg-hover);
 }
 
+/* 计数为 0 且未选中的类型：柔和降权，明示「点了也是空」而不是把按钮藏起来 */
+.board-type-pill.is-empty { opacity: 0.48; }
+.board-type-pill.is-empty:hover { opacity: 0.85; }
+
 .board-type-pill.active {
+  opacity: 1;
   border-color: color-mix(in srgb, var(--type-dot) 45%, var(--accent));
   background: color-mix(in srgb, var(--type-dot) 14%, var(--bg-raised));
   color: var(--text);
@@ -750,26 +781,103 @@
   margin-left: auto;
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
 }
 
-.board-related-toggle {
+/* 统一胶囊开关（替代原先的下拉 + 裸复选框）：仅看主单 / 同源高亮同一套视觉语言 */
+.board-toggle-chip {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 8px;
-  border-radius: var(--radius-sm);
+  min-height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-raised);
   color: var(--text-dim);
   font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
   cursor: pointer;
   user-select: none;
-  transition: color var(--duration-quick) var(--ease-in-out), background var(--duration-quick) var(--ease-in-out);
+  transition:
+    border-color var(--duration-quick) var(--ease-in-out),
+    background var(--duration-quick) var(--ease-in-out),
+    color var(--duration-quick) var(--ease-in-out);
 }
 
-.board-related-toggle:hover {
+.board-toggle-chip:hover {
+  border-color: var(--border-strong);
   color: var(--text);
   background: var(--bg-hover);
+}
+
+.board-toggle-chip.is-on {
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--border));
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: var(--weight-semibold);
+}
+
+.board-toggle-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-faint);
+  transition: background var(--duration-quick) var(--ease-in-out);
+}
+
+.board-toggle-chip.is-on .board-toggle-dot { background: var(--accent); }
+
+/* 上下文空态引导横幅：库里有卡但当前范围/筛选下 0 张时出现，杜绝误以为数据丢失 */
+.board-empty-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+  margin: 10px 16px 0;
+  padding: 9px 12px;
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--accent-soft) 45%, var(--bg-raised));
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+}
+
+.board-empty-banner strong { color: var(--text); font-weight: var(--weight-semibold); }
+
+.board-empty-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.board-empty-action {
+  min-height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--bg-raised);
+  color: var(--text);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+}
+
+.board-empty-action:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.board-empty-action.is-primary {
+  border-color: color-mix(in srgb, var(--accent) 50%, var(--border));
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: var(--weight-semibold);
 }
 
 .issue-board .board-col {

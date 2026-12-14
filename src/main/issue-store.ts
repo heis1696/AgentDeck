@@ -15,6 +15,10 @@ type Persisted = {
   /** Explicit retention deletes must survive a later task projection. */
   deletedIssueIds?: string[]
   deletedTaskIds?: string[]
+  /** One-shot repair gate: set once the historical `updatedAt` pollution caused by
+   *  the 0673b63 `familyId` backfill has been reconciled, so later human edits can
+   *  never be rolled back by a second repair pass. */
+  backfillUpdatedAtRepairedAt?: number
 }
 
 function persistedFrom(raw: unknown): Persisted {
@@ -29,6 +33,11 @@ function persistedFrom(raw: unknown): Persisted {
   const deletedTaskIds = Array.isArray(value.deletedTaskIds)
     ? [...new Set(value.deletedTaskIds.filter((id): id is string => typeof id === 'string' && id.length > 0))]
     : undefined
+  const backfillUpdatedAtRepairedAt = typeof value.backfillUpdatedAtRepairedAt === 'number'
+    && Number.isFinite(value.backfillUpdatedAtRepairedAt)
+    && value.backfillUpdatedAtRepairedAt > 0
+    ? value.backfillUpdatedAtRepairedAt
+    : undefined
   return {
     issues: Array.isArray(value.issues) ? value.issues as Issue[] : [],
     runs: Array.isArray(value.runs) ? value.runs as Run[] : [],
@@ -37,7 +46,8 @@ function persistedFrom(raw: unknown): Persisted {
       ? value.nextIdentifier
       : 1,
     ...(deletedIssueIds?.length ? { deletedIssueIds } : {}),
-    ...(deletedTaskIds?.length ? { deletedTaskIds } : {})
+    ...(deletedTaskIds?.length ? { deletedTaskIds } : {}),
+    ...(backfillUpdatedAtRepairedAt !== undefined ? { backfillUpdatedAtRepairedAt } : {})
   }
 }
 
@@ -337,7 +347,12 @@ export class IssueStore {
       }
 
       const next = clonePersisted(current)
-      const mutated = this.projectTasks(next, committedTasks)
+      // 一次性历史修复必须早于投影：先还原被 0673b63 批量刷脏的 updatedAt，
+      // 投影随后在正确的基线上继续推进（也不会再用结构回填补丁覆盖恢复值）。
+      const repaired = current.issues.length > 0 && !next.backfillUpdatedAtRepairedAt && committedTasks.length > 0
+        ? this.repairBackfillUpdatedAt(next, committedTasks, document !== undefined)
+        : false
+      const mutated = this.projectTasks(next, committedTasks) || repaired
       if (mutated) this.writeDataLocked(next)
       // Acknowledgement follows the Issue commit. Replaying after an ack write
       // failure finds the same run/report identities and cannot duplicate them.
@@ -437,6 +452,133 @@ export class IssueStore {
     this.closed = true
     clearTimeout(this.projectionTimer)
     this.projectionTimer = undefined
+  }
+
+  /**
+   * 一次性无损修复 `0673b63` 的 familyId 回填写脏 `updatedAt`。
+   *
+   * 该提交让结构回填补丁也盖 `Date.now()`，升级启动后全库历史 Issue 被同批刷成同一时刻：
+   * 看板「今天」吞掉全部历史、历史日期下拉消失、30 天保留计时器整体重置。刷脏值本身
+   * 无法与真实人工编辑区分，但可以用「证据上界」反证——一条 Issue 的真实活动时间不可能
+   * 晚于它自己的任务 / Run / 评论 / 创建时间。据此识别两类污染：
+   *   1) 同一批量投影突发簇（相邻 updatedAt 间隔 <= 5s 且簇大小 >= 3）；
+   *   2) 零人工编辑痕迹（从未经过 updateIssue：无 statusOverride / priority=none /
+   *      无 dueDate / 未置顶 / 标签只有自动补的「委派」）。
+   * 只有这两类才回退到 `derivedActivityAt`，独立人工编辑过的记录原样保留。
+   * 修复成功后落盘 `backfillUpdatedAtRepairedAt` 永久关闸，之后人工编辑绝不被二次回退。
+   */
+  private repairBackfillUpdatedAt(data: Persisted, tasks: Task[], hasTaskDocument: boolean): boolean {
+    if (!data.issues.length) return false
+    const validTime = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0
+
+    const tasksById = new Map<string, Task>()
+    const tasksByIssueId = new Map<string, Task[]>()
+    const bareTasksById = new Map<string, Task>()
+    for (const task of tasks) {
+      // 归属证据宁多勿少：多算只会抬高基线、少修，不会误伤真实人工时间戳。
+      if (!tasksById.has(task.id)) tasksById.set(task.id, task)
+      if (task.issueId) {
+        const bucket = tasksByIssueId.get(task.issueId)
+        if (bucket) bucket.push(task)
+        else tasksByIssueId.set(task.issueId, [task])
+      } else {
+        bareTasksById.set(task.id, task)
+      }
+    }
+    const runsByIssueId = new Map<string, Run[]>()
+    for (const run of data.runs) {
+      const bucket = runsByIssueId.get(run.issueId)
+      if (bucket) bucket.push(run)
+      else runsByIssueId.set(run.issueId, [run])
+    }
+    const commentsByIssueId = new Map<string, Comment[]>()
+    for (const comment of data.comments) {
+      const bucket = commentsByIssueId.get(comment.issueId)
+      if (bucket) bucket.push(comment)
+      else commentsByIssueId.set(comment.issueId, [comment])
+    }
+
+    const matchedTaskIssueIds = new Set<string>()
+    const suspects: { issue: Issue; derivedActivityAt: number }[] = []
+    for (const issue of data.issues) {
+      let derivedActivityAt = 0
+      let hasEvidence = false
+      const note = (at: unknown) => {
+        if (validTime(at) && at > derivedActivityAt) derivedActivityAt = at
+      }
+      if (validTime(issue.createdAt)) {
+        derivedActivityAt = issue.createdAt
+        hasEvidence = true
+      }
+      note(issue.pinnedAt)
+      const attributed = tasksByIssueId.get(issue.id) ?? []
+      for (const task of attributed) {
+        matchedTaskIssueIds.add(issue.id)
+        hasEvidence = true
+        note(task.createdAt)
+        note(task.startedAt)
+        note(task.endedAt)
+      }
+      const legacyTask = issue.taskId ? tasksById.get(issue.taskId) : undefined
+      if (legacyTask) {
+        matchedTaskIssueIds.add(issue.id)
+        hasEvidence = true
+        note(legacyTask.createdAt)
+        note(legacyTask.startedAt)
+        note(legacyTask.endedAt)
+      }
+      if (issue.id.startsWith('iss_')) {
+        // 历史任务未落 issueId 时沿用 `iss_<taskId>` 约定
+        const derivedTask = bareTasksById.get(issue.id.slice('iss_'.length))
+        if (derivedTask) {
+          matchedTaskIssueIds.add(issue.id)
+          hasEvidence = true
+          note(derivedTask.createdAt)
+          note(derivedTask.startedAt)
+          note(derivedTask.endedAt)
+        }
+      }
+      for (const run of runsByIssueId.get(issue.id) ?? []) {
+        hasEvidence = true
+        note(run.startedAt)
+        note(run.finishedAt)
+      }
+      for (const comment of commentsByIssueId.get(issue.id) ?? []) {
+        hasEvidence = true
+        note(comment.createdAt)
+      }
+      if (!hasEvidence || !validTime(issue.updatedAt)) continue
+      // 60s 容差：吸收「任务收尾 → 投影落盘」的合法时钟抖动
+      if (issue.updatedAt <= derivedActivityAt + 60_000) continue
+      suspects.push({ issue, derivedActivityAt })
+    }
+
+    let mutated = false
+    suspects.sort((a, b) => a.issue.updatedAt - b.issue.updatedAt)
+    let clusterStart = 0
+    while (clusterStart < suspects.length) {
+      let clusterEnd = clusterStart + 1
+      while (clusterEnd < suspects.length && suspects[clusterEnd].issue.updatedAt - suspects[clusterEnd - 1].issue.updatedAt <= 5_000) clusterEnd++
+      const burst = clusterEnd - clusterStart >= 3
+      for (let index = clusterStart; index < clusterEnd; index++) {
+        const suspect = suspects[index]
+        // 簇内是机器批量刷写（即便曾被人工设过优先级/标签/statusOverride 也被同批刷脏）；
+        // 簇外的单条疑似记录只有在零人工编辑痕迹时才回退。
+        if (!burst && hasHumanEditTrace(suspect.issue)) continue
+        if (suspect.issue.updatedAt === suspect.derivedActivityAt) continue
+        suspect.issue.updatedAt = suspect.derivedActivityAt
+        mutated = true
+      }
+      clusterStart = clusterEnd
+    }
+
+    // 只有「完整 tasks.json 目录」或「所有 Issue 都能对上任务」才敢确认这是全量基线；
+    // 否则保留未关闸状态，等下一次带全量任务的 sync 继续修复。
+    if (hasTaskDocument || data.issues.every((issue) => matchedTaskIssueIds.has(issue.id))) {
+      data.backfillUpdatedAtRepairedAt = Date.now()
+      mutated = true
+    }
+    return mutated
   }
 
   private projectTasks(data: Persisted, tasks: Task[]): boolean {
@@ -568,24 +710,41 @@ export class IssueStore {
         data.issues.push(issue)
         mutated = true
       } else {
-        const patch: Partial<Issue> = {}
-        if (isLatest && existing.taskId !== task.id) patch.taskId = task.id
-        if (isLatest && existing.title !== task.title) patch.title = task.title
-        if (isLatest && !task.transfer && existing.description !== task.prompt) patch.description = task.prompt
-        if (isLatest && existing.status !== status) patch.status = status
-        if (isLatest && task.agentId && existing.assignee?.id !== task.agentId) patch.assignee = { type: 'agent', id: task.agentId }
-        if (isLatest && task.forkedFromIssueId && existing.forkedFromIssueId !== task.forkedFromIssueId) patch.forkedFromIssueId = task.forkedFromIssueId
-        if (isLatest && task.forkedFromTaskId && existing.forkedFromTaskId !== task.forkedFromTaskId) patch.forkedFromTaskId = task.forkedFromTaskId
-        if (isLatest && task.forkMode && existing.forkMode !== task.forkMode) patch.forkMode = task.forkMode
+        // 真实活动变更 vs 结构/模式回填：只有前者能推进 updatedAt。
+        // `0673b63` 起 familyId 回填也走同一句 `Object.assign(..., { updatedAt: Date.now() })`，
+        // 升级启动重投影把全库历史 Issue 一次性刷成「今天」：看板「今天」吞掉全部历史、
+        // 历史日期下拉清空、30 天保留计时器集体重置。结构字段必须原地回填、时间戳不动。
+        const activityPatch: Partial<Issue> = {}
+        const schemaPatch: Partial<Issue> = {}
+        if (isLatest && existing.taskId !== task.id) activityPatch.taskId = task.id
+        if (isLatest && existing.title !== task.title) activityPatch.title = task.title
+        if (isLatest && !task.transfer && existing.description !== task.prompt) activityPatch.description = task.prompt
+        if (isLatest && existing.status !== status) activityPatch.status = status
+        if (isLatest && task.agentId && existing.assignee?.id !== task.agentId) activityPatch.assignee = { type: 'agent', id: task.agentId }
+        if (isLatest && task.forkedFromIssueId && existing.forkedFromIssueId !== task.forkedFromIssueId) schemaPatch.forkedFromIssueId = task.forkedFromIssueId
+        if (isLatest && task.forkedFromTaskId && existing.forkedFromTaskId !== task.forkedFromTaskId) schemaPatch.forkedFromTaskId = task.forkedFromTaskId
+        if (isLatest && task.forkMode && existing.forkMode !== task.forkMode) schemaPatch.forkMode = task.forkMode
         if (isLatest) {
           const familyId = familyIdOf(task)
-          if (familyId && existing.familyId !== familyId) patch.familyId = familyId
+          if (familyId && existing.familyId !== familyId) schemaPatch.familyId = familyId
         }
-        if (isDelegated && existing.createdBy !== 'agent') patch.createdBy = 'agent'
-        if (isDelegated && !existing.labels.includes('委派')) patch.labels = [...existing.labels, '委派']
-        if (Object.keys(patch).length) {
+        if (isDelegated && existing.createdBy !== 'agent') schemaPatch.createdBy = 'agent'
+        if (isDelegated && !existing.labels.includes('委派')) schemaPatch.labels = [...existing.labels, '委派']
+        const touchesActivity = Object.keys(activityPatch).length > 0
+        if (touchesActivity || Object.keys(schemaPatch).length) {
           const previousTaskId = existing.taskId
-          Object.assign(existing, patch, { updatedAt: Date.now() })
+          Object.assign(existing, schemaPatch)
+          if (touchesActivity) {
+            Object.assign(existing, activityPatch)
+            // 忠实反映实时任务的启动/完成/新运行时间；绝不让历史任务重投影把旧记录拖成「今天」。
+            const taskActivityAt = Math.max(task.endedAt ?? 0, task.startedAt ?? 0, task.createdAt ?? 0)
+            if (taskActivityAt > 0) {
+              const currentUpdatedAt = typeof existing.updatedAt === 'number' && Number.isFinite(existing.updatedAt) ? existing.updatedAt : 0
+              existing.updatedAt = Math.max(currentUpdatedAt, taskActivityAt)
+            } else {
+              existing.updatedAt = Date.now()
+            }
+          }
           if (previousTaskId !== existing.taskId && existingEntry) pushTaskIdCandidate(existingEntry)
           mutated = true
         }
@@ -661,8 +820,8 @@ export class IssueStore {
       const parent = taskById.get(task.parentTaskId)
       const parentIssue = parent && findProjectionIssue(parent.id, parent.issueId, true)?.issue
       if (child && parentIssue && child.parentIssueId !== parentIssue.id) {
+        // 父链是结构回填，不是活动：只补字段，绝不动 updatedAt。
         child.parentIssueId = parentIssue.id
-        child.updatedAt = Date.now()
         mutated = true
       }
     }
@@ -851,6 +1010,15 @@ export class IssueStore {
       this.writeDataLocked(next)
     })
   }
+}
+
+/** 零人工编辑痕迹：`updateIssue` 之外（从未经人工改过状态/优先级/截止日/置顶/标签）的记录。 */
+function hasHumanEditTrace(issue: Issue): boolean {
+  return issue.statusOverride !== undefined
+    || issue.priority !== 'none'
+    || issue.dueDate !== undefined
+    || !!issue.pinned
+    || !(issue.labels ?? []).every((label) => label === '委派')
 }
 
 function existingStatus(issue: Issue | undefined, taskStatus: Task['status'], derived: IssueStatus): IssueStatus {
