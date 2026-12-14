@@ -163,10 +163,11 @@ export async function stashOp(ctx: Pick<WriteContext, 'git'> | RepoContext, inpu
     }
     let actualSha = ''
     if (input.op !== 'save') {
+      if (!input.expectedSha || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(input.expectedSha)) throw new RefError('缺少有效的 stash SHA 校验', 'bad-request')
       const resolved = await git(['rev-parse', '--verify', '--end-of-options', `${input.ref}^{commit}`])
       check(resolved, '解析 stash')
       actualSha = resolved.stdout.trim()
-      if (input.expectedSha && actualSha.toLowerCase() !== input.expectedSha.toLowerCase()) throw new RefError('stash 已变化，请刷新后重试', 'stale-ref')
+      if (actualSha.toLowerCase() !== input.expectedSha.toLowerCase()) throw new RefError('stash 已变化，请刷新后重试', 'stale-ref')
     }
     const args = input.op === 'save' ? ['stash', 'push', ...(input.includeUntracked ? ['-u'] : []), ...(input.message !== undefined ? ['-m', input.message] : [])] : input.op === 'drop' ? ['stash', 'drop', input.ref] : ['stash', 'apply', actualSha]
     const result = await git(args, { readOnly: false })
@@ -180,7 +181,7 @@ export async function stashOp(ctx: Pick<WriteContext, 'git'> | RepoContext, inpu
         check(list, '读取 stash')
         ref = list.stdout.split('\n').map(line => line.split('\0')).find(([name, sha]) => /^stash@\{\d+\}$/.test(name) && sha?.toLowerCase() === actualSha.toLowerCase())?.[0] ?? ''
       }
-      if (!ref) throw new RefError('stash 已变化，未删除任何条目', 'stale-ref')
+      if (!ref) throw new RefError('贮藏已应用到工作区，但贮藏列表已被修改，未自动删除以避免误删', 'stale-ref')
       check(await git(['stash', 'drop', ref], { readOnly: false }), '删除 stash')
     }
     if (input.op === 'save' && /no local changes to save/i.test(result.stdout)) throw new RefError('没有可保存的更改', 'bad-request')
@@ -236,7 +237,8 @@ export async function ignoreFiles(write: WriteContext, input: GitIgnoreInput): P
         const after = await inspect()
         if (stat.size !== after.size || stat.mtimeMs !== after.mtimeMs || read.bytesRead !== stat.size) continue
         if (added.length) {
-          const suffix = (text && !text.endsWith('\n') ? eol : '') + added.join(eol) + eol
+          const needsLeadingEol = read.bytesRead > 0 && buffer[read.bytesRead - 1] !== 10
+          const suffix = (needsLeadingEol ? eol : '') + added.join(eol) + eol
           if (after.size + Buffer.byteLength(suffix) > maxSize) throw new RefError('.gitignore 超过大小限制', 'bad-request')
           await handle.writeFile(suffix, 'utf8')
         }

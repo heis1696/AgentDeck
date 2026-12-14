@@ -254,8 +254,13 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
     if (op === 'pull' && !await commands.confirmIfActive('拉取远端改动？', `Pull (${pullMode}) 将更新当前分支和工作区。`, '拉取')) return
     const opId = crypto.randomUUID()
     setSyncId(opId)
-    const result = await run(() => api.sync({ dir, op, opId, ...(op === 'pull' ? { pullMode } : {}),
-      ...(op === 'push' ? { setUpstream: !status?.upstream } : {}) }), { readOnly: op === 'fetch' })
+    const snapshot = latestStatus.current
+    const writeGuard = op === 'fetch' || !snapshot ? {} : {
+      expectedHeadSha: snapshot.headSha,
+      expectedBranch: snapshot.detached ? '' : snapshot.branch
+    }
+    const result = await run(() => api.sync({ dir, op, opId, ...writeGuard, ...(op === 'pull' ? { pullMode } : {}),
+      ...(op === 'push' ? { setUpstream: !snapshot?.upstream } : {}) }), { readOnly: op === 'fetch' })
     setSyncId('')
     if (op === 'fetch' && mounted.current) void refresh()
     if (result) ui.toast.success(result.summary)

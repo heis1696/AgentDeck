@@ -359,7 +359,7 @@ export async function getDiff(ctx: ReadContext, input: GitUiDiffRequest): Promis
       return await readUntrackedDiff(root, file, filePath, inspected.data.identity)
     }
 
-    const prefix = ['-C', root]
+    const prefix = ['-C', root, '-c', 'diff.suppressBlankEmpty=false']
     if (input.scope === 'commit') prefix.push('diff-tree', '--root', '-m', '--first-parent', '--no-commit-id', '-r')
     else {
       prefix.push('diff')

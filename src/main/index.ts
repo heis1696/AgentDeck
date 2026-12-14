@@ -1044,20 +1044,45 @@ const initMain = async (): Promise<void> => {
     subscriptionManager = createElectronSubscriptionManager()
 
     const knownFile = path.join(app.getPath('userData'), 'git-known-workspaces.json')
-    const pickedWorkspaces = new Map<string, string>()
+    const pickedWorkspaces = new Map<string, { dir: string; realDir: string }>()
     const addDirs = (dirs: Map<string, string>, values: unknown) => {
       if (!Array.isArray(values)) return
       for (const dir of values) {
         if (typeof dir === 'string' && path.isAbsolute(dir)) dirs.set(sharedPathKey(dir), dir)
       }
     }
-    try { addDirs(pickedWorkspaces, readJsonFile<unknown>(knownFile, [])) } catch {}
+    try {
+      const saved = readJsonFile<unknown>(knownFile, [])
+      if (Array.isArray(saved)) {
+        for (const item of saved) {
+          const dir = typeof item === 'string' ? item : item && typeof item === 'object' && typeof (item as { dir?: unknown }).dir === 'string' ? (item as { dir: string }).dir : ''
+          const recordedReal = item && typeof item === 'object' && typeof (item as { realDir?: unknown }).realDir === 'string' ? (item as { realDir: string }).realDir : ''
+          if (!dir || !path.isAbsolute(dir)) continue
+          try {
+            const currentReal = fs.realpathSync(dir)
+            if (recordedReal && sharedPathKey(currentReal) !== sharedPathKey(recordedReal)) continue
+            pickedWorkspaces.set(sharedPathKey(dir), { dir, realDir: currentReal })
+          } catch {}
+        }
+      }
+    } catch {}
     const rememberPickedWorkspace = async (dir: string) => {
-      addDirs(pickedWorkspaces, [dir])
-      try { atomicWriteJson(knownFile, [...pickedWorkspaces.values()]) } catch {}
+      if (!dir || !path.isAbsolute(dir)) return
+      try {
+        const realDir = fs.realpathSync(dir)
+        pickedWorkspaces.set(sharedPathKey(dir), { dir, realDir })
+        atomicWriteJson(knownFile, [...pickedWorkspaces.values()])
+      } catch {}
     }
     const recentDirs = async () => {
-      const dirs = new Map(pickedWorkspaces)
+      const dirs = new Map<string, string>()
+      for (const entry of pickedWorkspaces.values()) {
+        try {
+          if (sharedPathKey(fs.realpathSync(entry.dir)) === sharedPathKey(entry.realDir)) {
+            dirs.set(sharedPathKey(entry.dir), entry.dir)
+          }
+        } catch {}
+      }
       if (mainWindow && !mainWindow.isDestroyed()) {
         try {
           const saved = await mainWindow.webContents.executeJavaScriptInIsolatedWorld(1001, [{

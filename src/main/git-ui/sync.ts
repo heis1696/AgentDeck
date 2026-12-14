@@ -66,10 +66,29 @@ export async function sync(ctx: WriteContext, input: GitSyncInput, signal?: Abor
         const config = await ctx.git(['config', '--get-regexp', '^remote\\..+\\.fetch$'], { signal })
         if (config.cancelled || signal?.aborted) return cancelled(config.outputId)
         const specs = config.stdout.split(/\r?\n/).filter(Boolean)
-        if (!config.ok || config.truncated || !specs.length || specs.some(line => !/^remote\..+\.fetch \+?[^:\s]+:refs\/remotes\/[^:\s]+$/.test(line))) {
+        const byRemote = new Map<string, string[]>()
+        for (const line of specs) {
+          const match = /^remote\.(.+)\.fetch (\+?[^:\s]+:refs\/remotes\/[^:\s]+)$/.exec(line)
+          if (!match || match[2].includes('..')) return { ok: false, code: ownership, error: '受保护仓库仅允许更新远端跟踪引用，请检查 fetch 映射' }
+          const list = byRemote.get(match[1]) ?? []
+          list.push(match[2])
+          byRemote.set(match[1], list)
+        }
+        if (!config.ok || config.truncated || !byRemote.size) {
           return { ok: false, code: ownership, error: '受保护仓库仅允许更新远端跟踪引用，请检查 fetch 映射' }
         }
-        args.push('--no-tags', '--no-prune-tags')
+        const branch = await ctx.git(['symbolic-ref', '--quiet', '--short', 'HEAD'], { signal })
+        if (branch.cancelled || signal?.aborted) return cancelled(branch.outputId)
+        const branchConfig = branch.ok && branch.stdout.trim()
+          ? await ctx.git(['config', '--get', `branch.${branch.stdout.trim()}.remote`], { signal })
+          : undefined
+        if (branchConfig?.cancelled || signal?.aborted) return cancelled(branchConfig?.outputId)
+        const branchRemote = branchConfig?.ok ? branchConfig.stdout.trim() : ''
+        const remote = (branchRemote && byRemote.has(branchRemote)) ? branchRemote
+          : byRemote.has('origin') ? 'origin'
+          : byRemote.size === 1 ? [...byRemote.keys()][0] : ''
+        if (!remote) return { ok: false, code: ownership, error: '受保护仓库存在多个远端，无法确定安全 fetch 目标' }
+        args.push('--no-tags', '--no-prune-tags', '--', remote, ...byRemote.get(remote)!)
       }
     } else if (input.op === 'pull') args = ['pull', '--progress', input.pullMode === 'rebase' ? '--rebase' : input.pullMode === 'merge' ? '--no-rebase' : '--ff-only']
     else {

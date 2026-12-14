@@ -214,6 +214,11 @@ await click(button(/取消暂存此块/, all('.gw-hunk-acts')[1]))
 assert.deepEqual(hunkCalls.at(-1), ['unstage', 1, '@@ -9 +8,2 @@', hunkHashes[1]])
 await render(GitDiffViewer, { ...diffProps, hunkBusy: true })
 assert.ok(all('.gw-hunk-acts button').length > 0 && all('.gw-hunk-acts button').every(node => node.disabled))
+const hunkCountBeforeMissing = hunkCalls.length
+await render(GitDiffViewer, { ...diffProps, data: { ...patch, hunkHashes: undefined } })
+assert.ok(all('.gw-hunk-acts button').length > 0 && all('.gw-hunk-acts button').every(node => node.disabled), '缺少 hunkHashes 时必须禁用分块按钮')
+await act(async () => { all('.gw-hunk-acts button')[0].dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
+assert.equal(hunkCalls.length, hunkCountBeforeMissing, '缺少 hunkHashes 时点击不得触发 applyHunk')
 for (const data of [
   { ...patch, scope: 'commit' }, { ...patch, scope: 'range' }, { ...patch, scope: 'untracked' },
   { ...patch, binary: true }, { ...patch, diff: '@@@ -1,1 -1,1 +1,1 @@@\n combined\n' }
@@ -615,10 +620,14 @@ assert.equal(last('commit').expectedBranch, 'main')
 await click(button(/Push/))
 assert.equal(last('sync').op, 'push')
 assert.equal(last('sync').setUpstream, true)
+assert.equal(last('sync').expectedHeadSha, head)
+assert.equal(last('sync').expectedBranch, 'main')
 await input(findText('select', /Pull 策略/, host), 'rebase')
 await click(button(/Pull/))
 assert.equal(last('sync').op, 'pull')
 assert.equal(last('sync').pullMode, 'rebase')
+assert.equal(last('sync').expectedHeadSha, head)
+assert.equal(last('sync').expectedBranch, 'main')
 syncMode = 'pending'
 await click(button(/Fetch/))
 await click(button(/取消/))

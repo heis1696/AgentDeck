@@ -226,6 +226,12 @@ export async function discardFiles(ctx: WriteContext, input: GitDiscardInput): P
       untracked = others.stdout.split('\0').filter(Boolean)
       if (untracked.some((file) => !candidates.includes(file))) throw new OperationError('所选路径包含目录', 'bad-request')
     }
+    // 变更前预检全部待移入回收站文件，避免已暂存重命名在半途失败留下半边状态
+    for (const file of [...added, ...untracked]) {
+      const preStat = await inspectFilesystem(root, file)
+      if (!preStat) continue
+      if (!preStat.isFile() || preStat.nlink !== 1 || !preStat.ino) throw new OperationError(`无法安全验证文件身份：${file}`, 'bad-request')
+    }
     let outputId: string | undefined
     if (restore.length) {
       const result = await ctx.git(['restore', ...(input.includeStaged ? ['--staged'] : []), '--worktree', '--', ...restore.map(literalPath)], { readOnly: false })
@@ -273,16 +279,28 @@ export async function discardFiles(ctx: WriteContext, input: GitDiscardInput): P
         } else await unlink(quarantined)
         moved = false
       } catch (error) {
+        let preserved = false
         if (moved) {
+          let exists = false
           try {
             const current = await lstat(quarantined)
-            if (current.isFile() && !current.isSymbolicLink() && !await inspectFilesystem(root, file)) {
+            exists = current.isFile() && !current.isSymbolicLink()
+            if (exists && !await inspectFilesystem(root, file)) {
               await link(quarantined, absolute)
               const restored = await lstat(absolute)
               const remaining = await lstat(quarantined)
-              if (restored.ino === remaining.ino && restored.dev === remaining.dev) await unlink(quarantined)
+              if (restored.ino === remaining.ino && restored.dev === remaining.dev) {
+                await unlink(quarantined)
+                exists = false
+              }
             }
           } catch {}
+          preserved = exists
+        }
+        if (preserved) {
+          const baseMsg = error instanceof Error ? error.message : String(error)
+          const code = error instanceof OperationError ? error.code : 'git-failed'
+          throw new OperationError(`${baseMsg}（原文件已安全保留在隔离目录：${quarantined}）`, code, error instanceof OperationError ? error.outputId : outputId)
         }
         throw error
       } finally {

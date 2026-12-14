@@ -52,7 +52,6 @@ export async function getLog(ctx: RepoContext, input: GitLogRequest): Promise<Gi
     if (input.snapshotTips !== undefined && (!Array.isArray(input.snapshotTips) || !input.snapshotTips.length || input.snapshotTips.length > 500 ||
       input.snapshotTips.some(sha => typeof sha !== 'string' || !/^(?:[a-f\d]{40}|[a-f\d]{64})$/i.test(sha)))) throw new LogError('bad-request', '无效的历史快照')
     let snapshotTips = input.snapshotTips
-    let fallback = false
     if (!snapshotTips && scope === 'current' && head) snapshotTips = [head]
     if (!snapshotTips && scope !== 'all' && scope !== 'current') {
       const resolved = await ctx.git(['rev-parse', '--verify', '--end-of-options', `${scope}^{commit}`])
@@ -61,12 +60,10 @@ export async function getLog(ctx: RepoContext, input: GitLogRequest): Promise<Gi
       snapshotTips = [resolved.stdout.trim()]
     }
     if (!snapshotTips && scope === 'all') {
-      const refs = checked(await ctx.git(['for-each-ref', '--format=%(objectname)', 'refs/heads', 'refs/remotes', 'refs/tags'], { maxBytes: MAX_OUTPUT }), '读取引用')
-      const tips = [...new Set([...refs.split('\n').map(value => value.trim()).filter(Boolean), ...(head ? [head] : [])])]
-      if (tips.length > 500) fallback = true
-      else snapshotTips = tips
+      const refs = checked(await ctx.git(['for-each-ref', '--sort=-committerdate', '--format=%(objectname)', 'refs/heads', 'refs/remotes', 'refs/tags'], { maxBytes: MAX_OUTPUT }), '读取引用')
+      snapshotTips = [...new Set([...(head ? [head] : []), ...refs.split('\n').map(value => value.trim()).filter(Boolean)])].slice(0, 500)
     }
-    if (!fallback && !snapshotTips?.length) return { ok: true, data: { commits: [], hasMore: false, nextSkip: input.skip ?? 0, headSha: head } }
+    if (!snapshotTips?.length) return { ok: true, data: { commits: [], hasMore: false, nextSkip: input.skip ?? 0, headSha: head } }
     const limit = Math.min(input.limit ?? 200, 500)
     const skip = input.skip ?? 0
     const query = (input.query ?? '').toLowerCase()
@@ -77,7 +74,7 @@ export async function getLog(ctx: RepoContext, input: GitLogRequest): Promise<Gi
     while (matches.length <= limit) {
       const args = ['log', '--topo-order', '--decorate=full', `--format=${FORMAT}%x00${query ? '%b' : ''}%x00`, `--skip=${offset}`, `--max-count=${batchSize}`]
       if (input.author) args.push('--fixed-strings', '--regexp-ignore-case', `--author=${input.author}`)
-      args.push(...(fallback ? ['--branches', '--remotes', '--tags', ...(head ? [head] : [])] : snapshotTips!))
+      args.push(...snapshotTips)
       if (input.path) args.push('--', `:(top,literal)${input.path}`)
       const raw = checked(await ctx.git(args, { maxBytes: MAX_OUTPUT }), '读取提交历史')
       const records = raw.split('\0')

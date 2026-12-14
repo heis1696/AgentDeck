@@ -216,8 +216,12 @@ export class GitWorkbenchService implements GitUiBridge {
     if (input.action === 'review-changes' || input.action === 'explain-commit') {
       return this.run(async () => {
         const ctx = await this.context(input.dir)
-        const readonlyRoot = ctx.ownership === 'writable-main' ? undefined : path.join(this.deps.userData, 'git-readonly-sessions')
-        return dispatchGitAgent(this.ai(ctx), { ...input, dir: ctx.dir }, readonlyRoot)
+        const readonlyRoot = path.join(this.deps.userData, 'git-readonly-sessions')
+        const shouldIsolate = async () => {
+          const latest = await this.context(input.dir)
+          return ctx.ownership !== 'writable-main' || latest.ownership !== 'writable-main'
+        }
+        return dispatchGitAgent(this.ai(ctx), { ...input, dir: ctx.dir }, readonlyRoot, shouldIsolate)
       })
     }
     return this.write(input, 'dispatch-agent', (_write, ctx) => dispatchGitAgent(this.ai(ctx), { ...input, dir: ctx.dir }))

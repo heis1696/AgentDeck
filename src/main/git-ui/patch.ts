@@ -23,7 +23,7 @@ export function parseRawDiffPatch(raw: Buffer): { header: Buffer; hunks: Array<{
       } else if (!oldRemaining && !newRemaining && (text.startsWith('Binary files ') || text === 'GIT binary patch')) binary = true
     }
     if (oldRemaining || newRemaining) {
-      if (raw[offset] === 32) { oldRemaining--; newRemaining-- }
+      if (raw[offset] === 32 || raw[offset] === 10 || (raw[offset] === 13 && raw[offset + 1] === 10)) { oldRemaining--; newRemaining-- }
       else if (raw[offset] === 45) oldRemaining--
       else if (raw[offset] === 43) newRemaining--
       if (oldRemaining < 0 || newRemaining < 0) throw new Error('Invalid hunk line counts')
@@ -67,16 +67,17 @@ function selectHunk(parsed: ReturnType<typeof parseRawDiffPatch>, hunkIndex: num
 export async function applyHunk(ctx: WriteContext, input: GitApplyHunkInput): Promise<GitUiResult<GitApplyHunkData>> {
   try {
     if (!input || !Number.isInteger(input.hunkIndex) || input.hunkIndex < 0 || !['stage', 'unstage', 'discard'].includes(input.action)
-      || (input.action === 'unstage' ? input.scope !== 'staged' : input.scope !== 'unstaged')) return { ok: false, code: 'bad-request', error: 'Invalid hunk operation' }
+      || (input.action === 'unstage' ? input.scope !== 'staged' : input.scope !== 'unstaged')
+      || typeof input.expectedHunkHash !== 'string' || !/^[a-f0-9]{64}$/i.test(input.expectedHunkHash)) return { ok: false, code: 'bad-request', error: 'Invalid hunk operation' }
     const [file] = validateFiles([input.file])
     const { entries } = await inspectSelection(ctx, [file])
     if (entries.get(file)?.some(entry => entry.stage !== 0)) return { ok: false, code: 'conflict', error: '文件存在冲突', conflictFiles: [file], conflictKind: await ctx.conflictKind() }
-    const diff = await ctx.git(['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames', ...HUNK_DIFF_OPTIONS, ...(input.scope === 'staged' ? ['--cached'] : []), '--', `:(top,literal)${file}`], { captureBuffer: true, maxBytes: 128 * 1024 * 1024 })
+    const diff = await ctx.git(['-c', 'diff.suppressBlankEmpty=false', 'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames', ...HUNK_DIFF_OPTIONS, ...(input.scope === 'staged' ? ['--cached'] : []), '--', `:(top,literal)${file}`], { captureBuffer: true, maxBytes: 128 * 1024 * 1024 })
     if (!diff.ok || diff.truncated || !diff.stdoutBuffer) return { ok: false, code: 'git-failed', error: sanitizeGitOutput(diff.stderr || '无法获取完整补丁') }
     const parsed = parseRawDiffPatch(diff.stdoutBuffer)
     if (parsed.binary) return { ok: false, code: 'unsupported', error: '二进制文件不支持分块操作' }
     if (!parsed.hunks[input.hunkIndex] || (input.expectedHunkHeader !== undefined && parsed.hunks[input.hunkIndex].header !== input.expectedHunkHeader)) return { ok: false, code: 'stale-ref', error: '补丁块已变化，请刷新后重试' }
-    if (input.expectedHunkHash !== undefined && hashRawHunk(parsed.hunks[input.hunkIndex].bytes) !== input.expectedHunkHash.toLowerCase()) return { ok: false, code: 'stale-ref', error: '该改动块内容已变化，请刷新后重试' }
+    if (hashRawHunk(parsed.hunks[input.hunkIndex].bytes) !== input.expectedHunkHash.toLowerCase()) return { ok: false, code: 'stale-ref', error: '该改动块内容已变化，请刷新后重试' }
     const patch = selectHunk(parsed, input.hunkIndex)
     const result = await ctx.git(['apply', ...(input.action === 'discard' ? [] : ['--cached']), ...(input.action === 'stage' ? [] : ['-R']), '--unidiff-zero', '--whitespace=nowarn', '-'], { input: patch, readOnly: false })
     if (!result.ok || result.truncated || result.cancelled) return { ok: false, code: result.cancelled ? 'cancelled' : 'git-failed', error: sanitizeGitOutput(result.stderr || '无法应用补丁块'), ...(result.outputId ? { outputId: result.outputId } : {}) }

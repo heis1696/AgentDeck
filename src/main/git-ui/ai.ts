@@ -560,7 +560,12 @@ async function saveReadonlyContext(root: string, prompt: string): Promise<string
   return dir
 }
 
-export async function dispatchGitAgent(deps: GitAiDeps, input: GitDispatchAgentInput, readonlyRoot?: string): Promise<GitUiResult<GitDispatchAgentData>> {
+export async function dispatchGitAgent(
+  deps: GitAiDeps,
+  input: GitDispatchAgentInput,
+  readonlyRoot?: string,
+  shouldIsolate?: () => Promise<boolean>
+): Promise<GitUiResult<GitDispatchAgentData>> {
   let createdId = ''
   try {
     if (!['resolve-conflict', 'review-changes', 'explain-commit', 'split-commits'].includes(input.action)) {
@@ -622,7 +627,8 @@ export async function dispatchGitAgent(deps: GitAiDeps, input: GitDispatchAgentI
       context.truncated = staged.truncated || unstaged.truncated || summary.truncated
     }
     const { title, prompt } = buildGitTaskPrompt(context)
-    const workdir = readonlyRoot ? await saveReadonlyContext(readonlyRoot, prompt) : input.dir
+    const isolate = readonlyRoot ? (shouldIsolate ? await shouldIsolate() : true) : false
+    const workdir = isolate && readonlyRoot ? await saveReadonlyContext(readonlyRoot, prompt) : input.dir
     const task = await deps.createTask({ title, prompt, workdir, agentId: agent.id, backend: agent.backend })
     createdId = task.id
     if (!createdId) throw new GitAiError('ai-failed', '创建 Git 任务未返回任务 ID')

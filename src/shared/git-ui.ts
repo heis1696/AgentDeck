@@ -270,6 +270,8 @@ export interface GitSyncInput {
   pullMode?: GitPullMode
   setUpstream?: boolean
   opId?: string
+  expectedHeadSha?: string
+  expectedBranch?: string
 }
 
 export interface GitSyncData {

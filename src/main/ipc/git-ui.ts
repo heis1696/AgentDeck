@@ -198,7 +198,7 @@ function hunk(value: unknown): GitApplyHunkInput {
   const input = object<GitApplyHunkInput>(value, {
     ...writeFields, file, hunkIndex: integer(0), scope: oneOf(['staged', 'unstaged'] as const),
     action: oneOf(['stage', 'unstage', 'discard'] as const), expectedHunkHeader: optional(line),
-    expectedHunkHash: optional(sha256)
+    expectedHunkHash: sha256
   })
   if ((input.scope === 'staged') !== (input.action === 'unstage')) invalid()
   if (input.expectedHunkHeader !== undefined && !/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(input.expectedHunkHeader)) invalid()
@@ -243,7 +243,7 @@ export function registerGitUiIpc(ctx: IpcContext): void {
     ...writeFields, message: content(16 * 1024), amend: optional(boolean)
   }), (service, input) => service.commit(input))
   handle('git-ui:sync', (value) => object<GitSyncInput>(value, {
-    dir: directory, op: oneOf(['fetch', 'pull', 'push'] as const),
+    ...writeFields, op: oneOf(['fetch', 'pull', 'push'] as const),
     pullMode: optional(oneOf(['ff-only', 'merge', 'rebase'] as const)), setUpstream: optional(boolean), opId: optional(id)
   }), (service, input) => service.sync(input))
   ipcMain.handle('git-ui:cancel-op', async (_event, ...args: unknown[]) => {
@@ -301,9 +301,9 @@ export function registerGitUiIpc(ctx: IpcContext): void {
   }), (service, input) => service.tagOp(input))
   handle('git-ui:stash-op', variants<GitStashOpInput>({
     save: { ...writeFields, message: optional(content(16 * 1024)), includeUntracked: optional(boolean) },
-    apply: { ...writeFields, ref: stashRef, expectedSha: optional(sha) },
-    pop: { ...writeFields, ref: stashRef, expectedSha: optional(sha) },
-    drop: { ...writeFields, ref: stashRef, expectedSha: optional(sha) },
+    apply: { ...writeFields, ref: stashRef, expectedSha: sha },
+    pop: { ...writeFields, ref: stashRef, expectedSha: sha },
+    drop: { ...writeFields, ref: stashRef, expectedSha: sha },
     'show-diff': { dir: directory, ref: stashRef, expectedSha: optional(sha) }
   }), (service, input) => service.stashOp(input))
   handle('git-ui:commit-op', variants<GitCommitOpInput>({

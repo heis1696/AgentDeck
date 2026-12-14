@@ -77,8 +77,10 @@ try {
     ['branch-op', { dir, op: 'create', name: 'topic', force: true }],
     ['branch-op', { dir, op: 'rename', name: 'a' }], ['branch-op', { dir, op: 'constructor', name: 'a' }],
     ['tag-op', { dir, op: 'delete', name: '-d' }], ['stash-op', { dir, op: 'drop', ref: 'stash@{x}' }],
+    ['stash-op', { dir, op: 'drop', ref: 'stash@{0}' }],
     ['commit-op', { dir, op: 'reset', commitSha: 'a'.repeat(40), resetMode: 'keep' }],
     ['apply-hunk', { dir, file, scope: 'staged', action: 'stage', hunkIndex: 0 }],
+    ['apply-hunk', { dir, file, scope: 'unstaged', action: 'stage', hunkIndex: 0 }],
     ['ignore-file', { dir, patterns: ['foo\n!bar'] }], ['reveal-file', { dir, file: '.git/config' }]
   ]) code(await handlers.get('git-ui:' + channel)({}, input), 'bad-request')
   const review = { taskId: 'task', expectedSourceSha: 'a'.repeat(40), expectedTargetSha: 'b'.repeat(40),
@@ -165,7 +167,7 @@ try {
   git('push', 'origin', 'main')
   execFileSync('git', ['-C', remote, 'tag', 'remote-only', 'main'])
   const protectedFetch = async (target, ownership) => {
-    for (const spec of ['+refs/heads/*:refs/heads/*', 'refs/heads/main']) {
+    for (const spec of ['+refs/heads/*:refs/heads/*', 'refs/heads/main', '+refs/heads/*:refs/remotes/origin/../../heads/*']) {
       git('config', 'remote.origin.fetch', spec)
       code(await service.sync({ dir: target, op: 'fetch' }), ownership)
     }
@@ -280,10 +282,13 @@ try {
   code(await service.commit({ dir, message: 'merge', amend: true }), 'amend-blocked')
   assert.ok(events.some(event => event.reason === 'continue'))
   git('remote', 'add', 'origin', remote)
-  data(await service.sync({ dir, op: 'push', setUpstream: true }))
+  code(await service.sync({ dir, op: 'push', setUpstream: true, expectedHeadSha: '0'.repeat(40) }), 'stale-ref')
+  code(await service.sync({ dir, op: 'push', setUpstream: true, expectedBranch: 'other' }), 'stale-ref')
+  data(await service.sync({ dir, op: 'push', setUpstream: true, expectedHeadSha: git('rev-parse', 'HEAD'), expectedBranch: 'main' }))
   assert.equal(git('rev-parse', '@{upstream}'), git('rev-parse', 'HEAD'))
   data(await service.sync({ dir, op: 'fetch' }))
-  data(await service.sync({ dir, op: 'pull', pullMode: 'ff-only' }))
+  code(await service.sync({ dir, op: 'pull', pullMode: 'ff-only', expectedBranch: 'other' }), 'stale-ref')
+  data(await service.sync({ dir, op: 'pull', pullMode: 'ff-only', expectedHeadSha: git('rev-parse', 'HEAD'), expectedBranch: 'main' }))
   const fetching = service.sync({ dir, op: 'fetch', opId: 'sync' })
   assert.equal((await service.cancelOp('sync')).ok, true)
   code(await fetching, 'cancelled')

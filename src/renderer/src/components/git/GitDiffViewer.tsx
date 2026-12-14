@@ -112,7 +112,9 @@ export function GitDiffViewer({ data, hint, initialSplit = true, canApplyHunk = 
   }
   function applyHunk(action: GitHunkAction, row: Row) {
     if (!showHunkActions || hunkBusy || !onApplyHunk || row.hunkIndex === undefined) return
-    onApplyHunk(action, row.hunkIndex, row.cells[0].text, data?.hunkHashes?.[row.hunkIndex])
+    const hash = data?.hunkHashes?.[row.hunkIndex]
+    if (!hash) return
+    onApplyHunk(action, row.hunkIndex, row.cells[0].text, hash)
   }
   async function copy() {
     try { await navigator.clipboard.writeText(diff); ui.toast.success('Diff 已复制') }
@@ -162,12 +164,16 @@ export function GitDiffViewer({ data, hint, initialSplit = true, canApplyHunk = 
             {row.cells.map((cell, column) => <td key={column} className={row.hunk ? 'gw-diff-hunk' : undefined} data-kind={cell.kind} colSpan={row.hunk && split ? 2 : 1}>
               {row.hunk ? <div className="gw-hunk-bar">
                 <code>{content(cell, index === current)}</code>
-                {showHunkActions && row.hunkIndex !== undefined && <span className="gw-hunk-acts" aria-busy={hunkBusy || undefined}>
-                  {data.scope === 'unstaged' ? <>
-                    <button type="button" className="gw-btn gw-btn-sm" disabled={hunkBusy || !onApplyHunk} onClick={() => applyHunk('stage', row)}>暂存此块</button>
-                    <button type="button" className="gw-btn gw-btn-sm gw-btn-danger gw-danger" disabled={hunkBusy || !onApplyHunk} onClick={() => applyHunk('discard', row)}>丢弃此块</button>
-                  </> : <button type="button" className="gw-btn gw-btn-sm" disabled={hunkBusy || !onApplyHunk} onClick={() => applyHunk('unstage', row)}>取消暂存此块</button>}
-                </span>}
+                {showHunkActions && row.hunkIndex !== undefined && (() => {
+                  const missingHash = !data.hunkHashes?.[row.hunkIndex]
+                  const actDisabled = hunkBusy || !onApplyHunk || missingHash
+                  return <span className="gw-hunk-acts" aria-busy={hunkBusy || undefined}>
+                    {data.scope === 'unstaged' ? <>
+                      <button type="button" className="gw-btn gw-btn-sm" disabled={actDisabled} onClick={() => applyHunk('stage', row)}>暂存此块</button>
+                      <button type="button" className="gw-btn gw-btn-sm gw-btn-danger gw-danger" disabled={actDisabled} onClick={() => applyHunk('discard', row)}>丢弃此块</button>
+                    </> : <button type="button" className="gw-btn gw-btn-sm" disabled={actDisabled} onClick={() => applyHunk('unstage', row)}>取消暂存此块</button>}
+                  </span>
+                })()}
               </div> : <>{split && <span className="gw-number gw-ln">{cell.number}</span>}<code>{content(cell, index === current)}</code></>}
             </td>)}
           </tr>)}
