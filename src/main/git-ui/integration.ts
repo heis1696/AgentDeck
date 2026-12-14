@@ -302,7 +302,7 @@ export async function getIntegrations(deps: IntegrationDeps, repoDir: string): P
           consumedTreeKeys.add(sharedPathKey(matchingTree.path))
         }
       }
-      const activeTask = isActiveTask(candidate.task)
+      const activeTask = isActiveTask(candidate.task) || (matchingTree?.ownerTaskId ? isActiveTask(repoTasks.get(matchingTree.ownerTaskId)) : false)
       const hasWorktreeDirty = Boolean(treeStatus && (isDirty(treeStatus) || treeStatus.conflictFiles.length > 0))
       if (targetSha && summary.aheadCount === 0 && !hasWorktreeDirty && !activeTask) return undefined
       const changedFiles = treeStatus ? withWorktreeChanges(summary.changedFiles, treeStatus) : summary.changedFiles

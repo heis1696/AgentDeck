@@ -79,7 +79,7 @@ export function GitRepoSidebar({ status, items, active, onReview, actions, refs,
     if (item.kind === 'integration' && item.branch && item.sourceSha) {
       items.push({ divider: true }, {
         label: `删除分支 ${item.branch}`, danger: true,
-        disabled: disabled || running || !!item.worktreePath || (!status?.detached && status?.branch === item.branch),
+        disabled: disabled || running || item.taskStatus === 'queued' || !!item.worktreePath || (!status?.detached && status?.branch === item.branch),
         action: () => void removeIntegrationBranch(item)
       })
     }
