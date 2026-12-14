@@ -177,6 +177,7 @@ export function registerGitUiIpc(ctx: IpcContext): void {
   handle('git-ui:integrations', directory, (service, input) => service.integrations(input))
   handle('git-ui:merge-integration', (value) => object<GitMergeIntegrationInput>(value, {
     taskId: id, expectedSourceSha: sha, expectedTargetSha: sha,
+    expectedSourceBranch: optional(ref), expectedTargetBranch: optional(ref), conflictAgentId: optional(id),
     strategy: optional(oneOf(['abort-on-conflict', 'keep-conflict-for-agent'] as const))
   }), (service, input) => service.mergeIntegration(input))
   handle('git-ui:stage', (value) => object(value, stageFields), (service, input) => service.stage(input))

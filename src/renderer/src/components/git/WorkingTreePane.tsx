@@ -80,8 +80,9 @@ export function WorkingTreePane({ status, actions, selected, onSelect }: Props) 
           const { path } = entry
           const scope = index ? 'staged' : entry.untracked ? 'untracked' : 'unstaged'
           const code = index ? entry.staged : entry.unstaged || '?'
-          return <div key={path} className="gw-row gw-file" data-selected={selected?.scope === scope && selected.file === path}>
-            <button className="gw-path" title={path} onClick={() => onSelect({ file: path, scope })}>
+          const isSelected = selected?.scope === scope && selected.file === path
+          return <div key={path} className="gw-row gw-file" data-selected={isSelected}>
+            <button className="gw-path" aria-pressed={isSelected} title={path} onClick={() => onSelect({ file: path, scope })}>
               <b data-code={code}>{code}</b><span className="gw-clip">{entry.origPath && `${entry.origPath} → `}{path}</span>
             </button>
             <button title={label} aria-label={`${label} ${path}`} disabled={disabled} onClick={() => void change([path])}><Icon size={14} /></button>

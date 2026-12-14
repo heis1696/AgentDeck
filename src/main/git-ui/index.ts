@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { sanitizeGitOutput } from '../../shared/git-ui'
 import type {
   GitAiCommitMsgInput, GitChangedEvent, GitCommitInput, GitConflictActionInput, GitConflictResolveSideInput,
-  GitDiscardInput, GitDispatchAgentInput, GitMergeIntegrationInput, GitOutputEntry, GitStageInput, GitSyncInput,
+  GitDiscardInput, GitDispatchAgentInput, GitMergeIntegrationData, GitMergeIntegrationInput, GitOutputEntry, GitStageInput, GitSyncInput,
   GitUiBridge, GitUiDiffRequest, GitUiResult
 } from '../../shared/git-ui'
 import { isManagedWorktreePath, sharedPathKey } from '../../shared/path-key'
@@ -19,7 +19,8 @@ import { sync } from './sync'
 
 export interface GitWorkbenchDeps extends Omit<IntegrationDeps, 'output'> {
   userData: string
-  recentDirs: () => readonly string[] | Promise<readonly string[]>
+  recentDirs: (requested?: string) => readonly string[] | Promise<readonly string[]>
+  isWorkspaceBlocked?: (dir: string) => boolean
   openPath: (dir: string) => Promise<string>
   ai: Omit<GitAiDeps, 'git'>
 }
@@ -82,7 +83,7 @@ export class GitWorkbenchService implements GitUiBridge {
   }
 
   private async context(dir: string) {
-    const ctx = await guardDirectory(this.ports, dir, await this.deps.recentDirs())
+    const ctx = await guardDirectory(this.ports, dir, await this.deps.recentDirs(dir), undefined, this.deps.isWorkspaceBlocked)
     if (ctx.ownership === 'not-a-repo') throw new GuardError('not-a-repo', '当前目录不是 Git 仓库')
     return ctx
   }
@@ -96,7 +97,7 @@ export class GitWorkbenchService implements GitUiBridge {
       for (const dir of candidates) if (dir && !isManagedWorktreePath(dir)) dirs.set(sharedPathKey(dir), dir)
       const contexts: RepoContext[] = []
       for (const dir of dirs.values()) {
-        try { contexts.push(await guardDirectory(this.ports, dir, recent, tasks)) } catch (error) {
+        try { contexts.push(await guardDirectory(this.ports, dir, recent, tasks, this.deps.isWorkspaceBlocked)) } catch (error) {
           if (!(error instanceof GuardError && error.code === 'dir-not-allowed')) throw error
         }
       }
@@ -114,11 +115,32 @@ export class GitWorkbenchService implements GitUiBridge {
       const dir = task?.worktree?.repoDir || task?.workdir
       if (!dir) throw new GuardError('not-found', '任务不存在或未绑定仓库')
       const { repoDir } = await this.context(dir)
+      const dispatch: Pick<GitMergeIntegrationData, 'dispatchedTaskId' | 'dispatchedTaskTitle' | 'dispatchError'> = {}
       const result = await mergeIntegration(this.ports, input, async () => {
         const current = await this.context(repoDir)
         requireWritable(current)
         if (current.conflictKind) throw new GuardError('conflict', '请先处理当前冲突')
+      }, async conflict => {
+        try {
+          const ctx = await this.context(repoDir)
+          requireWritable(ctx)
+          const mergeHead = await ctx.git(['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'])
+          if (!mergeHead.ok || mergeHead.truncated || mergeHead.stdout.trim() !== input.expectedSourceSha.toLowerCase()) {
+            throw new Error('MERGE_HEAD 已变化')
+          }
+          const sent = await dispatchGitAgent(this.ai(ctx), {
+            dir: ctx.dir, action: 'resolve-conflict', agentId: input.conflictAgentId,
+            relatedTaskId: input.taskId, files: conflict.conflictFiles, conflictKind: 'merge',
+            sourceBranch: input.expectedSourceBranch, targetBranch: conflict.targetBranch
+          })
+          if (!sent.ok) throw new Error(sent.error)
+          dispatch.dispatchedTaskId = sent.data.taskId
+          dispatch.dispatchedTaskTitle = sent.data.title
+        } catch {
+          dispatch.dispatchError = '冲突现场已保留，但解冲突任务未创建，可在工作区冲突横幅中重试派发'
+        }
       })
+      if (result.ok && result.data.keptConflictForAgent) Object.assign(result.data, dispatch)
       this.notifyRepoChanged(repoDir, 'merge-integration')
       return result
     })

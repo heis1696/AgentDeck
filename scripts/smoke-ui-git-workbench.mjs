@@ -41,6 +41,9 @@ assert.deepEqual(parsed.conflictFiles, ['冲 突'])
 assert.deepEqual(parsed.untracked.map(entry => entry.path), ['a b'])
 assert.equal(parsePorcelainV2Z(raw, 1).truncated, true)
 assert.doesNotMatch(sanitizeGitOutput('https://user:secret@example.org\nAuthorization: Bearer secret'), /secret/)
+assert.equal(sanitizeGitOutput('https://abc@host http://user:pass@host'), 'https://***@host http://***@host')
+assert.equal(sanitizeGitOutput('Authorization: Bearer partial'), 'Authorization: Bearer ***')
+assert.equal(sanitizeGitOutput('Authorization: abc\nnext'), 'Authorization: ***\nnext')
 
 const host = document.querySelector('#app')
 const app = createRoot(host)
@@ -117,7 +120,7 @@ const api = window.agentdeck.gitUi = {
     calls.push(['merge', input])
     if (input.strategy === 'keep-conflict-for-agent') {
       status = { ...status, conflictKind: 'merge', conflictFiles: ['a.txt'] }
-      return ok({ conflict: true, keptConflictForAgent: true, conflictFiles: ['a.txt'] })
+      return ok({ conflict: true, keptConflictForAgent: true, conflictFiles: ['a.txt'], dispatchedTaskId: 'resolver', dispatchedTaskTitle: '处理冲突' })
     }
     return { ok: false, code: mergeCode, error: mergeCode, conflictFiles: mergeCode === 'conflict' ? ['a.txt'] : undefined }
   }
@@ -173,6 +176,8 @@ try {
 const originalDiff = api.diff
 api.diff = request => request.file === 'b.txt' ? new Promise(resolve => { releaseDiff = resolve }) : originalDiff(request)
 await click(button('b.txt'))
+assert.equal(query('.gw-path[title="b.txt"]').getAttribute('aria-pressed'), 'true')
+assert.equal(query('.gw-path[title="a.txt"]').getAttribute('aria-pressed'), 'false')
 await click(button('indexed.txt'))
 await act(async () => releaseDiff(ok({ ...patch, file: 'b.txt' })))
 assert.equal(query('.gw-diffbar strong').textContent, 'indexed.txt')
@@ -193,7 +198,8 @@ assert.deepEqual(last('diff'), { dir, file: 'review.txt', scope: 'range', baseRe
 const before = reads
 await click(button('合入当前分支'))
 assert.ok(reads > before)
-assert.deepEqual(last('merge'), { taskId: 'source', expectedSourceSha: source, expectedTargetSha: head, strategy: 'abort-on-conflict' })
+assert.equal(query('.gw-review .gw-path').getAttribute('aria-pressed'), 'true')
+assert.deepEqual(last('merge'), { taskId: 'source', expectedSourceBranch: 'topic', expectedTargetBranch: 'main', expectedSourceSha: source, expectedTargetSha: head, strategy: 'abort-on-conflict' })
 mergeCode = 'dirty-worktree'
 await click(button('合入当前分支'))
 await click(button('去工作区提交清理'))
@@ -202,9 +208,13 @@ mergeCode = 'conflict'
 await act(async () => ui.openGit(target))
 await click(button('合入当前分支'))
 assert.match(query('.gw-review').textContent, /a.txt/)
+await input(query('.gw-review [aria-label="执行 Agent"]'), 'dev')
 await click(button('保留冲突并派 Agent'))
-assert.equal(last('dispatch').action, 'resolve-conflict')
-assert.equal(last('dispatch').relatedTaskId, 'source')
+assert.equal(last('merge').conflictAgentId, 'dev')
+assert.equal(last('dispatch').action, 'review-changes')
+assert.equal(opened.at(-1), 'resolver')
+assert.match(ui.getState().toasts.at(-1).text, /处理冲突/)
+await act(async () => ui.openGit({ dir, mode: 'working-tree', focusFile: 'a.txt' }))
 assert.match(query('.gw-conflict').textContent, /merge.*a.txt/)
 assert.equal(query('.gw-workspace').hidden, false)
 await click(button('采用己方'))

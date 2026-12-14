@@ -16,7 +16,7 @@ interface Props {
 
 export function IntegrationReviewPane({ status, actions, item, mainDirty, file, onSelect, onWorkingTree }: Props) {
   const [failure, setFailure] = useState<GitFailure>()
-  const { api, run, choice, dispatch } = actions
+  const { api, run, choice } = actions
   if (!item) return <div><Protection status={status} /><div className="gw-empty">请选择左侧集成分支或托管 Worktree</div></div>
   const { branch, sourceSha, targetSha, targetBranch, taskId, needsMerge } = item
   const dirty = mainDirty || failure?.code === 'dirty-worktree'
@@ -26,13 +26,16 @@ export function IntegrationReviewPane({ status, actions, item, mainDirty, file, 
   async function merge(keep: boolean) {
     if (disabled) return
     const data = await run(() => api.mergeIntegration({ taskId, expectedSourceSha: sourceSha, expectedTargetSha: targetSha,
+      expectedSourceBranch: branch, expectedTargetBranch: targetBranch,
+      ...(keep && choice.agentId ? { conflictAgentId: choice.agentId } : {}),
       strategy: keep ? 'keep-conflict-for-agent' : 'abort-on-conflict' }), setFailure)
     if (!data) return
-    if (data.conflict && data.keptConflictForAgent) {
+    if (data.dispatchedTaskId) {
+      ui.toast.success(`已派发：${data.dispatchedTaskTitle || data.dispatchedTaskId}`)
+      actions.onOpenTask(data.dispatchedTaskId)
+    } else if (data.keptConflictForAgent) {
       onWorkingTree(data.conflictFiles?.[0])
-      ui.toast.info('已保留冲突现场，正在派 Agent 处理')
-      await dispatch({ action: 'resolve-conflict', files: data.conflictFiles, conflictKind: 'merge',
-        relatedTaskId: taskId, sourceBranch: branch, targetBranch })
+      ui.toast.error(data.dispatchError || '冲突现场已保留，请在工作区冲突横幅中重试派发')
     } else {
       ui.toast.success(data.message)
       onWorkingTree()
@@ -57,8 +60,11 @@ export function IntegrationReviewPane({ status, actions, item, mainDirty, file, 
       <button disabled={disabled} onClick={() => void merge(true)}>保留冲突并派 Agent 智能解决</button>
     </div>}
     <div className="gw-row gw-heading"><strong>改动文件</strong><span className="gw-count">{item.changedFiles.length}</span></div>
-    {item.changedFiles.map(change => <div className="gw-row gw-file" data-selected={file === change.path} key={change.path}>
-      <button className="gw-path" title={change.path} onClick={() => onSelect(change.path)}><b data-code={change.status}>{change.status}</b><span className="gw-clip">{change.path}</span></button>
-    </div>)}
+    {item.changedFiles.map(change => {
+      const isSelected = file === change.path
+      return <div className="gw-row gw-file" data-selected={isSelected} key={change.path}>
+        <button className="gw-path" aria-pressed={isSelected} title={change.path} onClick={() => onSelect(change.path)}><b data-code={change.status}>{change.status}</b><span className="gw-clip">{change.path}</span></button>
+      </div>
+    })}
   </section>
 }

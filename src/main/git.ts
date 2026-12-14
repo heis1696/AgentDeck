@@ -187,6 +187,7 @@ function runGitTreeKilled(workdir: string, args: string[], timeout: number, env?
         })
       }, timeout)
     }
+    child.stdout?.setEncoding?.('utf8')
     child.stdout?.on('data', (chunk) => { stdout += chunk })
     child.stderr?.on('data', (chunk) => { stderr += chunk })
     child.on('error', (err) => {
@@ -4167,24 +4168,15 @@ function classifyPorcelainDirt(stdout: string, nulSeparated = false): { stagedOn
   return { stagedOnly, realDirty }
 }
 
-/**
- * 幻影暂存守卫下的干净副本对齐：把托管 worktree 的 index/工作副本对齐到其检出分支当前 HEAD。
- * 判脏后先 `update-index --refresh` 再重判——刷新成功且残余脏仅在暂存列（index 陈旧，
- * 典型如 update-ref 回指后分支前进而副本停在旧提交）才考虑 `reset --hard` 对齐；
- * 提供旧 HEAD 时必须证明 index tree 与旧提交树相同，否则保留现场；
- * 未跟踪或工作副本列有改动 = 领队真实未落盘改动，fail-closed 拒绝对齐；
- * refresh 撞 index.lock（并发）按锁退避重试（400-900ms 抖动 × 2），耗尽 fail-closed。
- */
 async function hasUnsafeCheckoutOverlap(wtDir: string, fromTree: string, toTree: string, timeout: number): Promise<boolean> {
   const env = readOnlyGitEnv()
+  const others = (...flags: string[]) => runGitWithLockRetry(wtDir,
+    ['ls-files', '--others', '--exclude-standard', '--full-name', '-z', ...flags, '--', ':/'], timeout, env, true)
   const results = await Promise.all([
-    runGitWithLockRetry(wtDir, ['diff', '--no-renames', '--name-only', '--diff-filter=AMT', '-z', fromTree, toTree, '--'], timeout, env, true),
-    runGitWithLockRetry(wtDir, ['ls-files', '--others', '--ignored', '--exclude-standard', '-z'], timeout, env, true),
-    runGitWithLockRetry(wtDir, ['ls-files', '--others', '--exclude-standard', '-z'], timeout, env, true),
-    runGitWithLockRetry(wtDir, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'], timeout, env, true),
-    runGitWithLockRetry(wtDir, ['ls-files', '--others', '--exclude-standard', '--directory', '-z'], timeout, env, true)
+    runGitWithLockRetry(wtDir, ['diff', '--no-relative', '--no-renames', '--ignore-submodules=none', '--name-only', '--diff-filter=AMT', '-z', fromTree, toTree, '--'], timeout, env, true),
+    others('--ignored'), others(), others('--ignored', '--directory'), others('--directory')
   ])
-  if (results.some((result) => !result.ok || (result.stdout !== '' && !result.stdout.endsWith('\0')) || result.stdout.includes('\ufffd'))) return true
+  if (results.some((result) => !result.ok || result.stderr.trim() || (result.stdout !== '' && !result.stdout.endsWith('\0')) || result.stdout.includes('\ufffd'))) return true
   const paths = results.map((result) => result.stdout.split('\0').filter(Boolean).map((value) => value.replace(/\/$/, '').toLowerCase()))
   const local = new Set(paths.slice(1).flat())
   for (const changed of paths[0]) {
@@ -4206,6 +4198,14 @@ async function hasUnsafeCheckoutOverlap(wtDir: string, fromTree: string, toTree:
   return false
 }
 
+/**
+ * 幻影暂存守卫下的干净副本对齐：把托管 worktree 的 index/工作副本对齐到其检出分支当前 HEAD。
+ * 判脏后先 `update-index --refresh` 再重判——刷新成功且残余脏仅在暂存列（index 陈旧，
+ * 典型如 update-ref 回指后分支前进而副本停在旧提交）才考虑 `reset --hard` 对齐；
+ * 提供旧 HEAD 时必须证明 index tree 与旧提交树相同，否则保留现场；
+ * 未跟踪或工作副本列有改动 = 领队真实未落盘改动，fail-closed 拒绝对齐；
+ * refresh 撞 index.lock（并发）按锁退避重试（400-900ms 抖动 × 2），耗尽 fail-closed。
+ */
 export async function realignCleanWorktreeToHead(wtDir: string, expectedOldHeadSha?: string): Promise<{ ok: boolean; reason?: string }> {
   if (!wtDir || !fs.existsSync(wtDir)) return { ok: false, reason: 'worktree directory missing' }
   const statusTimeout = await planGitOpTimeout(wtDir, 'status')
@@ -4234,12 +4234,19 @@ export async function realignCleanWorktreeToHead(wtDir: string, expectedOldHeadS
       return { ok: false, reason: 'invalid previous HEAD; scene preserved' }
     }
     const oldTree = await runGitWithLockRetry(wtDir, ['rev-parse', '--verify', '--quiet', `${expectedOldHeadSha}^{tree}`], 15000, roEnv)
-    if (!oldTree.ok || !indexTree.ok || !oldTree.stdout.trim() || oldTree.stdout.trim() !== indexTree.stdout.trim()) {
+    if (!oldTree.ok || !oldTree.stdout.trim() || oldTree.stdout.trim() !== indexTree.stdout.trim()) {
       return { ok: false, reason: 'index differs from previous HEAD or tree verification failed (fail-closed); scene preserved' }
     }
   }
-  if (await hasUnsafeCheckoutOverlap(wtDir, indexTree.stdout.trim(), 'HEAD', statusTimeout)) {
+  const headTree = await branchHead(wtDir, 'HEAD^{tree}')
+  if (!headTree || await hasUnsafeCheckoutOverlap(wtDir, indexTree.stdout.trim(), headTree, statusTimeout)) {
     return { ok: false, reason: 'checkout paths overlap local files or cannot be verified; scene preserved' }
+  }
+  const [currentHeadTree, currentIndex] = await Promise.all([
+    branchHead(wtDir, 'HEAD^{tree}'), runGitWithLockRetry(wtDir, [...perf, 'write-tree'], statusTimeout, undefined, true)
+  ])
+  if (currentHeadTree !== headTree || !currentIndex.ok || currentIndex.stdout !== indexTree.stdout) {
+    return { ok: false, reason: 'HEAD or index changed during verification; scene preserved' }
   }
   const reset = await runGitWithLockRetry(wtDir, [...perf, 'reset', '--hard', 'HEAD'], mergeTimeout, undefined, true)
   if (!reset.ok) return { ok: false, reason: `reset failed: ${gitError(reset)}` }
@@ -4424,7 +4431,8 @@ export async function mergeBranchIntoWorkdir(
     if (options.expectedBranch && targetBranch !== options.expectedBranch) {
       return refuse(`当前分支已切换为 ${targetBranch}（期望 ${options.expectedBranch}），停止合入避免合错分支`, { targetBranch, ...(options.expectedTargetSha !== undefined ? { stale: true } : {}) })
     }
-    const sourceHead = await branchHead(targetDir, sourceBranch)
+    const sourceRef = options.expectedSourceSha !== undefined ? `refs/heads/${sourceBranch}` : sourceBranch
+    const sourceHead = await branchHead(targetDir, sourceRef)
     if (!sourceHead) {
       return refuse(`源分支不存在：${sourceBranch}`, { targetBranch, ...(options.expectedSourceSha !== undefined ? { stale: true } : {}) })
     }
@@ -4443,7 +4451,7 @@ export async function mergeBranchIntoWorkdir(
     }
     const refsStillCurrent = async () => {
       const [branch, source, target] = await Promise.all([
-        probeCurrentBranch(targetDir), branchHead(targetDir, sourceBranch), branchHead(targetDir, 'HEAD')
+        probeCurrentBranch(targetDir), branchHead(targetDir, sourceRef), branchHead(targetDir, 'HEAD')
       ])
       return branch.ok && branch.branch === targetBranch && source === sourceHead && target === headBefore
     }
@@ -4460,11 +4468,11 @@ export async function mergeBranchIntoWorkdir(
     }
     const mergeTimeout = await planGitOpTimeout(targetDir, 'merge')
     const commitMsg = options.message?.trim() || `merge ${sourceBranch} into ${targetBranch}`
-    if (!(await refsStillCurrent())) {
-      return refuse('源分支或目标分支已变化，请刷新后重新审查', { targetBranch, stale: true })
-    }
     if (await hasUnsafeCheckoutOverlap(targetDir, headBefore, sourceHead, mergeTimeout)) {
       return refuse('合入路径与本地文件冲突或无法安全核验', { targetBranch, dirty: true })
+    }
+    if (!(await refsStillCurrent())) {
+      return refuse('源分支或目标分支已变化，请刷新后重新审查', { targetBranch, stale: true })
     }
     const merged = await runGitWithLockRetry(
       targetDir,
