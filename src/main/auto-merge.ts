@@ -10,6 +10,7 @@ import type { IntegrationInfo, Task } from '../shared/types'
 import type { TaskMergeToBaseResult } from '../shared/contracts'
 import { currentGitChanges } from '../shared/git-snapshot'
 import type { TaskExpectation, TaskStore } from './store'
+import { withRepoWriteLock } from './git-ui/lock'
 import {
   branchDiffSummary,
   branchExists,
@@ -81,6 +82,20 @@ export interface AutoMergeHostPorts {
   pushTask: (taskId: string) => void
   note: (taskId: string, text: string, expected?: TaskExpectation) => void
   releaseWorktreeSessions?: (workdir: string) => Promise<boolean>
+}
+
+export interface TaskMergeToBaseOptions {
+  expectedSourceSha?: string
+  expectedTargetSha?: string
+  strategy?: 'abort-on-conflict' | 'keep-conflict-for-agent'
+  beforeMerge?: () => Promise<void>
+}
+
+export type TaskMergeToBaseExtendedResult = TaskMergeToBaseResult & {
+  stale?: boolean
+  abortFailed?: boolean
+  keptConflictForAgent?: boolean
+  headSha?: string
 }
 
 function childIdentityOf(child: Task): TaskExpectation {
@@ -593,8 +608,24 @@ export async function retryPendingIntegrationBranchToBase(
  *  将任务尚未合入的集成分支或冲突保留子单分支合入主仓库当前检出分支（如 main）。 */
 export async function mergeTaskIntegrationToBase(
   ports: AutoMergeHostPorts,
-  taskId: string
-): Promise<TaskMergeToBaseResult> {
+  taskId: string,
+  options: TaskMergeToBaseOptions = {}
+): Promise<TaskMergeToBaseExtendedResult> {
+  const task = ports.store.get(taskId)
+  if (!task) return { ok: false, error: '任务不存在' }
+  const candidateDir = task.worktree?.repoDir || task.workdir
+  if (!candidateDir) return { ok: false, error: '任务没有绑定 Git 仓库工作目录' }
+  const repoDir = await resolveRepositoryRoot(candidateDir)
+  if (!repoDir || !fs.existsSync(repoDir)) return { ok: false, error: '无法定位主仓库目录' }
+  return withRepoWriteLock(repoDir, () => mergeTaskIntegrationToBaseLocked(ports, taskId, repoDir, options))
+}
+
+async function mergeTaskIntegrationToBaseLocked(
+  ports: AutoMergeHostPorts,
+  taskId: string,
+  lockedRepoDir: string,
+  options: TaskMergeToBaseOptions
+): Promise<TaskMergeToBaseExtendedResult> {
   const { store, pushTask, note, releaseWorktreeSessions } = ports
   const task = store.get(taskId)
   if (!task) return { ok: false, error: '任务不存在' }
@@ -611,22 +642,36 @@ export async function mergeTaskIntegrationToBase(
   if (!candidateDir) return { ok: false, error: '任务没有绑定 Git 仓库工作目录' }
   const repoDir = (await resolveRepositoryRoot(candidateDir)) ?? candidateDir
   if (!repoDir || !fs.existsSync(repoDir)) return { ok: false, error: '无法定位主仓库目录' }
+  if (!sameWorktreePath(repoDir, lockedRepoDir)) return { ok: false, error: '任务仓库已变化，请刷新后重试' }
 
   const rawSources = integration.pendingBranches?.length
     ? [...integration.pendingBranches]
     : (integration.branch && isIntegrationBranch(integration.branch) ? [integration.branch] : [])
-  const sourceBranches: string[] = []
+  let sourceBranches: string[] = []
   for (const b of rawSources) {
     if (b && !sourceBranches.includes(b) && (await branchExists(repoDir, b))) {
       sourceBranches.push(b)
     }
   }
   if (!sourceBranches.length) {
-    return { ok: false, error: '没有找到可合并的待合入分支（可能已合并或分支已删除）' }
+    return { ok: false, error: '没有找到可合并的待合入分支（可能已合并或分支已删除）', ...(options.expectedSourceSha !== undefined ? { stale: true } : {}) }
+  }
+  let deferredSources: string[] = []
+  if (options.expectedSourceSha !== undefined) {
+    const matches: string[] = []
+    for (const source of sourceBranches) {
+      if (await branchHead(repoDir, source) === options.expectedSourceSha) matches.push(source)
+    }
+    if (!matches.length) return { ok: false, stale: true, error: '审查的源分支已变化，请刷新后重试' }
+    if (matches.length > 1) return { ok: false, error: '多个待合入分支指向同一提交，无法确定审查的分支' }
+    deferredSources = sourceBranches.filter((source) => source !== matches[0])
+    sourceBranches = matches
+  } else if (options.expectedTargetSha !== undefined && sourceBranches.length > 1) {
+    return { ok: false, error: '多个待合入分支需要分别指定审查的源提交' }
   }
 
   const branchProbe = await probeCurrentBranch(repoDir)
-  if (!branchProbe.ok || !branchProbe.branch) {
+  if (!branchProbe.ok || !branchProbe.branch || branchProbe.branch === 'HEAD') {
     return { ok: false, error: branchProbe.ok ? '主仓库当前处于 detached HEAD 状态，请先切换到目标分支（如 main）再合并' : `无法读取主仓库当前分支：${branchProbe.reason}` }
   }
   const targetBranch = branchProbe.branch
@@ -644,30 +689,50 @@ export async function mergeTaskIntegrationToBase(
     workdir: task.workdir,
     workVersion: task.workVersion
   }
+  const integrationBefore = JSON.stringify(integration)
+  const worktreeBefore = JSON.stringify(task.worktree)
+  await options.beforeMerge?.()
+  const currentTask = store.get(taskId)
+  if (!currentTask || JSON.stringify(currentTask.integration) !== integrationBefore
+    || JSON.stringify(currentTask.worktree) !== worktreeBefore) {
+    return { ok: false, error: '任务集成信息或仓库已变化，请刷新后重试' }
+  }
   const operation = store.claimGitOperation([{ id: taskId, expected }])
   if (!operation) return { ok: false, error: '任务状态已变化或正被其他 Git 操作占用，请重试' }
 
   const opExpected: TaskExpectation = { ...expected, gitOperationToken: operation.token }
-  const headBefore = await branchHead(repoDir, targetBranch)
   const succeeded: string[] = []
   const remaining: string[] = []
   let mergedCount = 0
   let failDirty = false
   let failConflict = false
   let failConflictFiles: string[] | undefined
+  let failStale = false
+  let failAbortFailed = false
+  let failKeptConflict = false
   let failError = ''
+  let finalHead = ''
   let integratedTreeToReset: { path: string; generationId?: string } | null = null
 
   try {
+    const headBefore = await branchHead(repoDir, targetBranch)
     for (let i = 0; i < sourceBranches.length; i++) {
       const src = sourceBranches[i]
       const res = await mergeBranchIntoWorkdir(repoDir, src, {
         expectedBranch: targetBranch,
+        expectedSourceSha: options.expectedSourceSha,
+        expectedTargetSha: options.expectedTargetSha,
+        keepConflict: options.strategy === 'keep-conflict-for-agent',
         message: `merge ${src} into ${targetBranch} (manual retry)`
       })
       if (res.ok) {
         succeeded.push(src)
         if (res.advanced) mergedCount++
+        if (options.expectedSourceSha !== undefined) {
+          const currentSource = await branchHead(repoDir, src)
+          if (currentSource && currentSource !== options.expectedSourceSha) deferredSources.push(src)
+          continue
+        }
         // 若该集成分支正被任务的托管集成 worktree 检出，先释放并回收托管目录再删分支
         if (
           task.worktree?.branch === src
@@ -711,13 +776,19 @@ export async function mergeTaskIntegrationToBase(
         failDirty = res.dirty
         failConflict = res.conflict
         failConflictFiles = res.conflictFiles
+        failStale = res.stale === true
+        failAbortFailed = res.abortFailed === true
+        failKeptConflict = res.keptConflict === true
         failError = res.message
-        remaining.push(...sourceBranches.slice(i))
+        remaining.push(...sourceBranches.slice(i), ...deferredSources)
         break
       }
     }
 
     if (remaining.length > 0) {
+      if (failStale && !succeeded.length) {
+        return { ok: false, stale: true, targetBranch, error: failError }
+      }
       const mode: IntegrationInfo['mode'] = failConflict ? 'fallback_conflict' : failDirty ? 'fallback_dirty' : 'failed'
       const partialNote = succeeded.length > 0 ? `已合入 ${succeeded.join('、')} 到 ${targetBranch}；` : ''
       const noteText = `${partialNote}合并到 ${targetBranch} 失败：${failError}（剩余分支 ${remaining.join('、')} 已保留）`
@@ -741,12 +812,16 @@ export async function mergeTaskIntegrationToBase(
         dirty: failDirty,
         conflict: failConflict,
         ...(failConflictFiles?.length ? { conflictFiles: failConflictFiles } : {}),
+        ...(failStale ? { stale: true } : {}),
+        ...(failAbortFailed ? { abortFailed: true } : {}),
+        ...(failKeptConflict ? { keptConflictForAgent: true } : {}),
         error: failError,
         note: noteText
       }
     }
 
     const headAfter = await branchHead(repoDir, targetBranch)
+    finalHead = headAfter
     let diffPatch: Partial<Task> = {}
     if (headBefore && headAfter && headBefore !== headAfter) {
       const sum = await branchDiffSummary(repoDir, headBefore, targetBranch)
@@ -761,10 +836,16 @@ export async function mergeTaskIntegrationToBase(
         }
       }
     }
-    const doneNote = `已合入当前分支 ${targetBranch}（合并来源：${succeeded.join('、')}）`
+    const doneNote = `已合入当前分支 ${targetBranch}（合并来源：${succeeded.join('、')}）${deferredSources.length ? `；待合入分支已保留：${deferredSources.join('、')}` : ''}`
     store.updateIf(taskId, opExpected, {
       ...diffPatch,
-      integration: {
+      integration: deferredSources.length ? {
+        ...integration,
+        branch: deferredSources[0],
+        targetBranch,
+        pendingBranches: deferredSources,
+        note: doneNote
+      } : {
         branch: targetBranch,
         targetBranch,
         mode: 'merged_to_base',
@@ -791,6 +872,7 @@ export async function mergeTaskIntegrationToBase(
     mergedCount,
     targetBranch,
     sourceBranches: succeeded,
-    note: `已合入当前分支 ${targetBranch}（合并来源：${succeeded.join('、')}）`
+    ...(finalHead ? { headSha: finalHead } : {}),
+    note: `已合入当前分支 ${targetBranch}（合并来源：${succeeded.join('、')}）${deferredSources.length ? `；待合入分支已保留：${deferredSources.join('、')}` : ''}`
   }
 }
