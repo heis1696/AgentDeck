@@ -15,6 +15,9 @@ await build({
     path.join(root, 'src/main/usage.ts'),
     path.join(root, 'src/main/analytics.ts'),
     path.join(root, 'src/main/subscriptions.ts'),
+    path.join(root, 'src/main/net-fetch.ts'),
+    path.join(root, 'src/main/llm-client.ts'),
+    path.join(root, 'src/main/hot/feed.ts'),
     path.join(root, 'src/main/backends/zcode.ts'),
     path.join(root, 'src/main/execution/turn-events.ts'),
     path.join(root, 'src/main/turn-lifecycle.ts'),
@@ -45,6 +48,9 @@ const {
   parseDeepSeekBalance,
   discoverLocalCredentials
 } = await load('subscriptions')
+const { registerElectronNetFetch, systemFetch } = await load('net-fetch')
+const { chatCompletion } = await load('llm-client')
+const { fetchManifest } = await load('feed')
 const { createZcodeBackend } = await load('zcode')
 const { createTurnEvents } = await load('turn-events')
 const { TurnLifecycle } = await load('turn-lifecycle')
@@ -586,6 +592,148 @@ try {
       fs.rmSync(dir, { recursive: true, force: true })
     }
     console.log('  ✓ DeepSeek balance parsing, fetch and preset probe passed')
+  }
+
+  console.log('[7] systemFetch 系统代理路由 + OAuth loopback 真实成败回调与单飞保护...')
+  {
+    const netCalls = []
+    const fakeNetFetch = async (input, init = {}) => {
+      netCalls.push({ input, init })
+      const u = String(input)
+      if (u === 'https://example.test/ping') return Response.json({ ok: true })
+      if (u === 'https://api.deepseek.com/user/balance') {
+        return Response.json({ is_available: true, balance_infos: [{ currency: 'CNY', total_balance: '88.00' }] })
+      }
+      if (u.endsWith('/chat/completions')) {
+        return Response.json({ choices: [{ message: { content: 'pong' } }] })
+      }
+      if (u.endsWith('/hot/manifest.json')) {
+        return Response.json({ payload: { version: '0.36.0' }, signature: 'sig' })
+      }
+      throw new Error(`unexpected net.fetch URL: ${u}`)
+    }
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-netfetch-home-'))
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-netfetch-store-'))
+    registerElectronNetFetch(fakeNetFetch)
+    try {
+      // 1. URL 实例会被归一化为字符串并附带 bypassCustomProtocolHandlers: true
+      const pingRes = await systemFetch(new URL('https://example.test/ping'))
+      assert.equal(pingRes.ok, true)
+      assert.equal(typeof netCalls[0].input, 'string')
+      assert.equal(netCalls[0].input, 'https://example.test/ping')
+      assert.equal(netCalls[0].init.bypassCustomProtocolHandlers, true)
+
+      // 2. SubscriptionManager 缺省 fetchFn 自动走 systemFetch → Electron net.fetch
+      const mgr = new SubscriptionManager({ storageDir: dir, homedir: home })
+      const added = mgr.addManualToken({ provider: 'deepseek', label: 'DS', token: 'sk-netfetch-test' })
+      const views = await mgr.refreshQuota(added.account.id)
+      assert.equal(views[0].status, 'ok')
+      assert.equal(views[0].quota?.credits?.remaining, '¥88.00')
+      mgr.dispose()
+
+      // 3. llm-client.chatCompletion 走 systemFetch → Electron net.fetch
+      const reply = await chatCompletion(
+        { id: 'p1', name: 'Test', baseURL: 'https://api.example.test/v1', apiKey: 'k', protocol: 'openai', createdAt: 0 },
+        [{ role: 'user', content: 'hi' }]
+      )
+      assert.equal(reply, 'pong')
+
+      // 4. hot/feed.fetchManifest 走 systemFetch → Electron net.fetch
+      const manifest = await fetchManifest('https://feed.example.test', 'hot')
+      assert.equal(manifest.payload.version, '0.36.0')
+      assert.equal(netCalls.length, 4, '4 个主进程外网调用点全部命中注册的 Electron net.fetch')
+      assert.ok(netCalls.every((c) => c.init.bypassCustomProtocolHandlers === true))
+
+      // 5. 注销后回退到动态 globalThis.fetch（兼容 smoke mock）
+      registerElectronNetFetch(null)
+      const origGlobalFetch = globalThis.fetch
+      let fallbackHit = false
+      globalThis.fetch = async (u) => {
+        fallbackHit = String(u) === 'https://fallback.test/'
+        return Response.json({ fallback: true })
+      }
+      try {
+        const fbRes = await systemFetch('https://fallback.test/')
+        assert.equal(fbRes.ok, true)
+        assert.equal(fallbackHit, true, '注销 Electron 后端后动态回退到 globalThis.fetch')
+      } finally {
+        globalThis.fetch = origGlobalFetch
+      }
+
+      // 6. OAuth loopback 换取失败时回调页返回 502 + 转义后错误（不假报「授权成功」、不泄露 code）
+      const failDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-oauth-fail-'))
+      try {
+        const secretCode = 'secret-oauth-code-999'
+        const failMgr = new SubscriptionManager({
+          storageDir: failDir,
+          homedir: home,
+          fetchFn: async (u) => {
+            if (String(u).includes('oauth2.googleapis.com/token')) {
+              return Response.json({ error: 'invalid_grant', error_description: `<script>alert(1)</script> bad ${secretCode}` }, { status: 400 })
+            }
+            throw new Error(`unexpected ${u}`)
+          }
+        })
+        const s = await failMgr.startOAuth('antigravity')
+        if (s.mode === 'loopback') {
+          const st = new URL(s.authUrl).searchParams.get('state')
+          const cbRes = await fetch(`http://127.0.0.1:51121/oauth-callback?code=${secretCode}&state=${st}`)
+          const html = await cbRes.text()
+          assert.equal(cbRes.status, 502, '换取凭证失败时回调页应返回 502 而非假 200')
+          assert.ok(html.includes('授权未完成'), '回调页应明确提示授权未完成')
+          assert.ok(!html.includes('授权成功'), '换取失败不得显示授权成功')
+          assert.ok(!html.includes('<script>'), '错误文本必须 HTML 转义')
+          assert.ok(html.includes('&lt;script&gt;'), '转义后的错误说明可见')
+          assert.ok(!html.includes(secretCode), '回调页不得泄露 authorization_code 原文')
+          const status = failMgr.oauthStatus(s.sessionId)
+          assert.equal(status.status, 'failed')
+          assert.ok(!String(status.error).includes(secretCode), 'session.error 不得泄露 code 原文')
+        }
+        failMgr.dispose()
+      } finally {
+        fs.rmSync(failDir, { recursive: true, force: true })
+      }
+
+      // 7. OAuth loopback 并发重复回调单飞保护：token 端点只发一次，且返回 200 时状态已 completed
+      const dedupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-oauth-dedup-'))
+      try {
+        let tokenExchangeCount = 0
+        const dedupMgr = new SubscriptionManager({
+          storageDir: dedupDir,
+          homedir: home,
+          fetchFn: async (u) => {
+            const url = String(u)
+            if (url.includes('oauth2.googleapis.com/token')) {
+              tokenExchangeCount++
+              await new Promise((resolve) => setTimeout(resolve, 60))
+              return Response.json({ access_token: 'dedup-access', refresh_token: 'dedup-refresh', expires_in: 3600 })
+            }
+            if (url.includes('oauth2/v2/userinfo')) return Response.json({ email: 'dedup@example.com' })
+            if (url.includes('loadCodeAssist')) return Response.json({ cloudaicompanionProject: 'proj-dedup' })
+            if (url.includes('retrieveUserQuotaSummary')) return Response.json({ groups: [] })
+            throw new Error(`unexpected ${url}`)
+          }
+        })
+        const s = await dedupMgr.startOAuth('antigravity')
+        if (s.mode === 'loopback') {
+          const st = new URL(s.authUrl).searchParams.get('state')
+          const cbUrl = `http://127.0.0.1:51121/oauth-callback?code=once-code&state=${st}`
+          const [r1, r2] = await Promise.all([fetch(cbUrl), fetch(cbUrl)])
+          assert.equal(r1.status, 200)
+          assert.equal(r2.status, 200)
+          assert.equal(tokenExchangeCount, 1, '并发重复回调只换取一次 token（单飞保护）')
+          assert.equal(dedupMgr.oauthStatus(s.sessionId).status, 'completed', '200 返回时会话已同步进入 completed')
+        }
+        dedupMgr.dispose()
+      } finally {
+        fs.rmSync(dedupDir, { recursive: true, force: true })
+      }
+    } finally {
+      registerElectronNetFetch(null)
+      fs.rmSync(home, { recursive: true, force: true })
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+    console.log('  ✓ systemFetch routing, OAuth callback accuracy & singleflight passed')
   }
 
   console.log('\n✅ USAGE & SUBSCRIPTIONS SMOKE PASSED')

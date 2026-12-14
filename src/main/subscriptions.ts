@@ -10,6 +10,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import type { ApiPreset } from './presets'
+import { systemFetch } from './net-fetch'
 import {
   DEFAULT_QUOTA_THRESHOLD,
   QUOTA_ALERT_LEVELS,
@@ -132,6 +133,8 @@ interface OAuthSession {
   error?: string
   server?: http.Server
   timer?: NodeJS.Timeout
+  /** 换取凭证单飞句柄：防浏览器刷新/手动补贴并发重复消费一次性 authorization_code */
+  exchangePromise?: Promise<{ ok: boolean; account?: SubscriptionAccountView; error?: string }>
 }
 
 export interface SubscriptionManagerOptions {
@@ -237,6 +240,15 @@ function stableId(seed: string): string {
 
 function clampPercent(v: number): number {
   return Math.min(100, Math.max(0, Math.round(v * 10) / 10))
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
 }
 
 // ============================================================
@@ -760,7 +772,7 @@ export class SubscriptionManager {
     this.openExternal = options.openExternal
     this.encrypt = options.encrypt ?? ((plain) => plain)
     this.decrypt = options.decrypt ?? ((cipher) => cipher)
-    this.fetchFn = options.fetchFn ?? fetch
+    this.fetchFn = options.fetchFn ?? systemFetch
     this.now = options.now ?? (() => Date.now())
     this.state = this.loadState()
   }
@@ -1050,33 +1062,49 @@ export class SubscriptionManager {
       const server = http.createServer((req, res) => {
         const reqUrl = new URL(req.url ?? '/', `http://127.0.0.1:${port}`)
         if (reqUrl.pathname !== (isGoogle ? '/oauth-callback' : '/auth/callback')) {
-          res.writeHead(404).end('Not Found')
+          res.writeHead(404, { Connection: 'close' }).end('Not Found')
           return
         }
         const errParam = reqUrl.searchParams.get('error_description') || reqUrl.searchParams.get('error')
         const code = reqUrl.searchParams.get('code')
         const cbState = reqUrl.searchParams.get('state')
         if (cbState !== session.state) {
-          res.writeHead(400).end('Invalid state')
+          res.writeHead(400, { Connection: 'close' }).end('Invalid state')
           return
         }
         if (errParam) {
-          session.status = 'failed'
-          session.finishedAt = this.now()
-          session.error = '授权失败，请重新发起 OAuth 登录'
-          res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' })
+          if (!session.exchangePromise && session.status === 'pending') {
+            session.status = 'failed'
+            session.finishedAt = this.now()
+            session.error = '授权失败，请重新发起 OAuth 登录'
+          }
+          res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8', Connection: 'close' })
           res.end('<!doctype html><html><body style="font-family:sans-serif;padding:40px"><h2>授权失败</h2><p>可以关闭此页面并返回 AgentDeck 查看详情。</p></body></html>')
-          this.cleanupSessionTransport(session)
+          if (!session.exchangePromise) this.cleanupSessionTransport(session)
           return
         }
         if (!code || cbState !== session.state) {
-          res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' })
+          res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8', Connection: 'close' })
           res.end('<!doctype html><html><body style="font-family:sans-serif;padding:40px"><h2>授权参数无效</h2></body></html>')
           return
         }
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
-        res.end('<!doctype html><html><body style="font-family:sans-serif;padding:40px"><h2>授权成功</h2><p>已将凭证同步回 AgentDeck，您可以安全关闭此浏览器页面。</p></body></html>')
-        void this.completeSessionExchange(session, code, cbState)
+        // 等后端换取凭证落地后再响应回调页：避免换 token 失败/超时时浏览器提前报「授权成功」误导用户关闭弹窗
+        void (async () => {
+          const result = await this.completeSessionExchange(session, code, cbState, { deferServerClose: true })
+          const finalize = () => this.cleanupSessionTransport(session)
+          if (res.writableEnded || res.destroyed) {
+            finalize()
+            return
+          }
+          if (result.ok) {
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', Connection: 'close' })
+            res.end('<!doctype html><html><body style="font-family:sans-serif;padding:40px"><h2>授权成功</h2><p>已将凭证同步回 AgentDeck，您可以安全关闭此浏览器页面。</p></body></html>', finalize)
+          } else {
+            const detail = escapeHtml(result.error || '换取凭证失败，请返回 AgentDeck 查看详情。')
+            res.writeHead(502, { 'Content-Type': 'text/html; charset=utf-8', Connection: 'close' })
+            res.end(`<!doctype html><html><body style="font-family:sans-serif;padding:40px"><h2>授权未完成</h2><p>${detail}</p><p>请返回 AgentDeck 检查网络或系统代理设置后重试。</p></body></html>`, finalize)
+          }
+        })()
       })
       server.once('error', () => {
         session.mode = 'manual-code'
@@ -1153,38 +1181,66 @@ export class SubscriptionManager {
     return { ok: true }
   }
 
-  private cleanupSessionTransport(session: OAuthSession): void {
+  private clearSessionTimer(session: OAuthSession): void {
     if (session.timer) {
       clearTimeout(session.timer)
       session.timer = undefined
     }
+  }
+
+  private cleanupSessionTransport(session: OAuthSession): void {
+    this.clearSessionTimer(session)
     if (session.server) {
       try { session.server.close() } catch {}
       session.server = undefined
     }
   }
 
-  private async completeSessionExchange(session: OAuthSession, code: string, state: string): Promise<{ ok: boolean; account?: SubscriptionAccountView; error?: string }> {
-    this.cleanupSessionTransport(session)
-    try {
-      const account = session.provider === 'claude'
-        ? await this.exchangeClaudeCode(code, state, session.verifier, session.redirectUri)
-        : session.provider === 'antigravity' ? await this.exchangeAntigravityCode(code, session.verifier, session.redirectUri)
-          : await this.exchangeCodexCode(code, session.verifier, session.redirectUri)
-      this.upsertManagedAccount(account)
-      await this.refreshOne(account)
-      const view = toPublicView(account)
-      session.status = 'completed'
-      session.finishedAt = this.now()
-      session.account = view
-      return { ok: true, account: view }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      session.status = 'failed'
-      session.finishedAt = this.now()
-      session.error = msg
-      return { ok: false, error: msg }
+  private async completeSessionExchange(
+    session: OAuthSession,
+    code: string,
+    state: string,
+    opts?: { deferServerClose?: boolean }
+  ): Promise<{ ok: boolean; account?: SubscriptionAccountView; error?: string }> {
+    if (session.exchangePromise) return session.exchangePromise
+    if (session.status !== 'pending') {
+      return { ok: false, error: session.error ?? 'OAuth 会话已失效，请重新发起' }
     }
+    if (opts?.deferServerClose) this.clearSessionTimer(session)
+    else this.cleanupSessionTransport(session)
+
+    const run = async (): Promise<{ ok: boolean; account?: SubscriptionAccountView; error?: string }> => {
+      try {
+        const account = session.provider === 'claude'
+          ? await this.exchangeClaudeCode(code, state, session.verifier, session.redirectUri)
+          : session.provider === 'antigravity' ? await this.exchangeAntigravityCode(code, session.verifier, session.redirectUri)
+            : await this.exchangeCodexCode(code, session.verifier, session.redirectUri)
+        if (session.status === 'cancelled') {
+          return { ok: false, error: 'OAuth 登录已取消' }
+        }
+        this.upsertManagedAccount(account)
+        await this.refreshOne(account)
+        const view = toPublicView(account)
+        session.status = 'completed'
+        session.finishedAt = this.now()
+        session.account = view
+        return { ok: true, account: view }
+      } catch (err) {
+        if (session.status === 'cancelled') {
+          return { ok: false, error: 'OAuth 登录已取消' }
+        }
+        let msg = err instanceof Error ? err.message : String(err)
+        for (const secret of [code, session.verifier, state]) {
+          if (secret) msg = msg.split(secret).join('[已隐藏]')
+        }
+        session.status = 'failed'
+        session.finishedAt = this.now()
+        session.error = msg
+        return { ok: false, error: msg }
+      }
+    }
+    session.exchangePromise = run()
+    return session.exchangePromise
   }
 
   private async exchangeClaudeCode(code: string, state: string, verifier: string, redirectUri: string): Promise<StoredAccount> {
@@ -1228,7 +1284,10 @@ export class SubscriptionManager {
       body: new URLSearchParams({ grant_type: 'authorization_code', code, code_verifier: verifier, client_id: GOOGLE_CLIENT_ID, client_secret: GOOGLE_CLIENT_SECRET, redirect_uri: redirectUri }).toString(), signal: AbortSignal.timeout(20_000) })
     const body = (await res.json().catch(() => ({}))) as Record<string, unknown>
     const accessToken = str(body.access_token)
-    if (!res.ok || !accessToken) throw new Error(`Antigravity OAuth 换取凭证失败 (HTTP ${res.status})`)
+    if (!res.ok || !accessToken) {
+      const reason = str(body.error_description ?? body.error)
+      throw new Error(reason ? `Antigravity OAuth 换取凭证失败：${reason} (HTTP ${res.status})` : `Antigravity OAuth 换取凭证失败 (HTTP ${res.status})`)
+    }
     const headers = { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' }
     const profile = await this.fetchFn('https://www.googleapis.com/oauth2/v2/userinfo?alt=json', { headers, signal: AbortSignal.timeout(10_000) })
     if (!profile.ok) throw new Error(`获取 Google 用户信息失败 (HTTP ${profile.status})`)

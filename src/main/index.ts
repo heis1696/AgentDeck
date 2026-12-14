@@ -1,5 +1,5 @@
 // AgentDeck 主进程入口
-import { app, BrowserWindow, Menu, Notification, Tray, ipcMain, nativeTheme, screen } from 'electron'
+import { app, BrowserWindow, Menu, Notification, Tray, ipcMain, nativeTheme, net, screen } from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
 import { TaskStore } from './store'
@@ -53,6 +53,7 @@ import { HotUpdater } from './hot/updater'
 import { sweepOldShellDirs } from './hot/shell'
 import { assessTaskThinking, TriageBroker } from './thinking-triage'
 import { createElectronSubscriptionManager } from './ipc/subscriptions'
+import { registerElectronNetFetch } from './net-fetch'
 import type { SubscriptionManager } from './subscriptions'
 import { createElectronQuotaWidget, type QuotaWidgetController } from './quota-widget'
 import { DEFAULT_QUOTA_WIDGET_SHORTCUT } from '../shared/subscriptions'
@@ -442,6 +443,8 @@ const initMain = async (): Promise<void> => {
   initStarted = true
   // Windows 通知身份：不设置时打包版 Notification 静默失效（后台任务完成不弹 toast）
   app.setAppUserModelId('ai.agentdeck.desktop')
+  // 外网请求（订阅 OAuth/配额、API 预设、LLM 客户端、热更拉取）走 Chromium 网络栈以自动遵循系统代理/PAC
+  registerElectronNetFetch((input, init) => net.fetch(input, init))
   settings = loadSettings()
   // 共享目录解析集中在主进程：settings.sharedDir 非空用之，否则 home 默认；首次启动即初始化 README + skills/
   const resolveSharedDir = () => {

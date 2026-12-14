@@ -4,6 +4,7 @@ import type { QuotaAlertTiers, SubscriptionProvider } from '../../shared/subscri
 import { cloneDefaultQuotaAlertTiers, isValidQuotaAlertTiers } from '../../shared/subscriptions'
 import { assertKeys, parseId, record } from '../ipc-validation'
 import { SubscriptionManager } from '../subscriptions'
+import { systemFetch } from '../net-fetch'
 import type { IpcContext } from './context'
 
 const PROVIDERS = new Set<SubscriptionProvider>(['claude', 'codex', 'antigravity', 'kimi', 'glm', 'deepseek'])
@@ -18,6 +19,7 @@ export function createElectronSubscriptionManager(): SubscriptionManager {
     storageDir: app.getPath('userData'),
     homedir: app.getPath('home'),
     openExternal: (url) => shell.openExternal(url),
+    fetchFn: systemFetch,
     encrypt: (plain) => {
       if (!plain || !canEncrypt()) return plain
       return `${ENC_PREFIX}${safeStorage.encryptString(plain).toString('base64')}`

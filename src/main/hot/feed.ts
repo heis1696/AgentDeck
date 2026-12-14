@@ -1,7 +1,8 @@
 // feed 拉取（设计 §5.1）：manifest 定点入口 + artifact 下载；超时 + 3 次退避重试。
-// 无第三方依赖：Electron 33（Node 20+）自带全局 fetch。
+// 无第三方依赖：Electron 下走 systemFetch（net.fetch 遵循系统代理），纯 Node 环境自动回退全局 fetch。
 import fs from 'node:fs'
 import path from 'node:path'
+import { systemFetch } from '../net-fetch'
 import type { HotManifestPayload } from './verifier'
 
 const RETRY_DELAYS_MS = [1_000, 2_000, 4_000]
@@ -24,7 +25,7 @@ async function fetchWithRetry(url: string, attempts = 3): Promise<Response> {
   let lastError: unknown = null
   for (let i = 0; i < attempts; i++) {
     try {
-      const response = await fetch(url, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS), redirect: 'follow' })
+      const response = await systemFetch(url, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS), redirect: 'follow' })
       if (response.ok) return response
       // 4xx（除 429）不重试：服务端明确拒绝，重试无意义
       if (response.status >= 400 && response.status < 500 && response.status !== 429) {
@@ -128,7 +129,7 @@ async function downloadOnce(url: string, tmp: string, onProgress?: (progress: Do
     } catch { /* 无残件，从头下 */ }
     const headers: Record<string, string> = {}
     if (offset > 0) headers.range = `bytes=${offset}-`
-    const response = await fetch(url, { signal: controller.signal, redirect: 'follow', headers })
+    const response = await systemFetch(url, { signal: controller.signal, redirect: 'follow', headers })
     // 残件比服务端产物还长（产物换血/残件损坏）：416 说明 Range 越界，重置残件重下
     if (response.status === 416 && offset > 0) {
       try { fs.rmSync(tmp, { force: true }) } catch { /* 删不掉留给重试 */ }
