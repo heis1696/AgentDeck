@@ -33,7 +33,7 @@ await build({
 const {
   ui, createInteractionCenter, resolveShortcut, isEditableTarget,
   createLayerStack, trapTargetIndex, rootTabsOf, resolveRootIn, taskCatalogOf,
-  toast, confirmDialog, EMPTY_SNAPSHOT
+  toast, confirmDialog, EMPTY_SNAPSHOT, MAX_OPEN_TABS
 } = await import(pathToFileURL(outfile).href)
 
 let failures = 0
@@ -179,6 +179,53 @@ section('当前任务导航：祖先链 / 8 页签 / 删除 / 切换')
   ok(Object.keys(c.getState().docks).every((rootId) => rootId !== 'rootA'), '根任务删除后 dock 桶一并清理')
   c.setTasks([])
   ok(c.getState().tabs.length === 0 && c.getState().activeId === null && c.getState().view === 'issues', '全部任务删除后回到 Issue 主页')
+}
+
+section('同一 Issue：接力、转接、待决打开与子单路由共用原槽位')
+{
+  const center = createInteractionCenter({ layers: createLayerStack() })
+  const stages = ['stage1', 'stage2', 'stage3'].map((id) => ({ id, title: id, tabGroupKey: 'issue:original' }))
+  const otherTabs = Array.from({ length: MAX_OPEN_TABS - 1 }, (_, index) => ({ id: `other${index}`, title: `任务${index}` }))
+  const catalog = [
+    ...stages, ...otherTabs,
+    { id: 'fork', title: '独立派生', tabGroupKey: 'issue:fork' },
+    { id: 'kid1', title: '第一棒子单', parentTaskId: 'stage1' }
+  ]
+  const matches = (activeId, tabs = [activeId]) => center.getState().activeId === activeId && center.getState().tabs.join() === tabs.join()
+  center.setTasks(catalog)
+  for (const id of ['stage1', 'stage2', 'stage3', 'stage1']) {
+    center.openTask(id)
+    ok(matches(id), `切到 ${id} 后只有一个页签且激活正确`)
+  }
+  center.openTask('fork')
+  ok(matches('fork', ['stage1', 'fork']), '横向 Fork 打开独立 Issue 页签')
+  center.closeTab('fork')
+  center.openTask('stage2')
+  ok(center.openTask('kid1') === 'dock' && matches('stage1') && center.dock.state('stage1').activeId === 'task:kid1', '子单切回第一棒并进入对应 dock')
+  center.openTask('stage2')
+  center.openInStage('kid1')
+  ok(matches('stage1') && center.getState().stageFocusByRoot.stage1 === 'kid1', '主舞台打开子单原地切回第一棒并聚焦子单')
+  for (const task of otherTabs) center.openTask(task.id)
+  center.openTask('stage3')
+  ok(matches('stage3', ['stage3', ...otherTabs.map((task) => task.id)]), '满八页签时先替换再截断，不淘汰原槽位或其它页签')
+
+  const pending = (target, nextSelection) => {
+    center.reset()
+    center.setTasks(catalog.filter((task) => task.id !== target))
+    for (const id of ['other0', target === 'kid1' ? 'stage2' : 'stage1', 'fork', target]) center.openTask(id)
+    if (nextSelection) center.openTask(nextSelection)
+    center.setTasks(catalog)
+  }
+  pending('stage2')
+  ok(matches('stage2', ['other0', 'stage2', 'fork']), '目录补齐后，待决新阶段收敛到原槽位')
+  pending('stage2', 'stage1')
+  ok(matches('stage1', ['other0', 'stage1', 'fork']), '等待期间切回第一棒，优先保留当前激活阶段')
+  pending('stage2', 'fork')
+  ok(matches('fork', ['other0', 'stage2', 'fork']), '同组均未激活时，保留最晚打开阶段且不抢焦点')
+  pending('kid1')
+  ok(matches('stage1', ['other0', 'stage1', 'fork']) && center.dock.state('stage1').activeId === 'task:kid1', '待决子单重路由至第一棒并原地替换第二棒')
+  pending('kid1', 'stage2')
+  ok(matches('stage2', ['other0', 'stage2', 'fork']), '待决子单重路由不覆盖用户重新选中的第二棒')
 }
 
 /* ------------------------------------------- 执行拓扑左树：手动开合偏好按根任务存放 */
