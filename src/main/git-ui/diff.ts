@@ -1,4 +1,5 @@
-import { promises as fs } from 'node:fs'
+import { constants as fsConstants, promises as fs } from 'node:fs'
+import type { BigIntStats } from 'node:fs'
 import path from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { sanitizeGitOutput } from '../../shared/git-ui'
@@ -36,14 +37,19 @@ function inside(root: string, candidate: string): boolean {
   return !relative || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`))
 }
 
-async function inspectFile(root: string, file: string): Promise<GitUiResult<{ exists: boolean }>> {
+interface FileIdentity {
+  realPath: string
+  stats: BigIntStats
+}
+
+async function inspectFile(root: string, file: string, captureIdentity = false): Promise<GitUiResult<{ exists: boolean; identity?: FileIdentity }>> {
   const parts = file.split('/')
   let current = root
   for (let index = 0; index < parts.length; index++) {
     current = path.join(current, parts[index])
     let info
     try {
-      info = await fs.lstat(current)
+      info = captureIdentity ? await fs.lstat(current, { bigint: true }) : await fs.lstat(current)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { ok: true, data: { exists: false } }
       if ((error as NodeJS.ErrnoException).code === 'ENOTDIR') return failure('bad-request', '文件路径包含非目录组件')
@@ -57,6 +63,12 @@ async function inspectFile(root: string, file: string): Promise<GitUiResult<{ ex
     }
     if (index < parts.length - 1 && !info.isDirectory()) return failure('bad-request', '文件路径包含非目录组件')
     if (index === parts.length - 1 && !info.isFile()) return failure('bad-request', '只能读取普通文件的差异')
+    if (index === parts.length - 1 && captureIdentity) {
+      if (sharedPathKey(current) !== sharedPathKey(resolved)) return failure('bad-request', '文件路径已发生变化')
+      const stats = info as BigIntStats
+      if (stats.ino === 0n) return failure('unsupported', '文件系统无法验证文件身份')
+      return { ok: true, data: { exists: true, identity: { realPath: resolved, stats } } }
+    }
   }
   return { ok: true, data: { exists: true } }
 }
@@ -142,6 +154,131 @@ function trimDiff(raw: string, truncated: boolean): { diff: string; truncated: b
   return { diff: raw, truncated }
 }
 
+function sameFileStats(first: BigIntStats, second: BigIntStats): boolean {
+  return second.isFile() && first.dev === second.dev && first.ino === second.ino && first.size === second.size &&
+    first.mode === second.mode && first.mtimeNs === second.mtimeNs && first.ctimeNs === second.ctimeNs
+}
+
+async function checkUntrackedIdentity(root: string, file: string, expected: FileIdentity): Promise<Failure | null> {
+  const checked = await inspectFile(root, file, true)
+  if (!checked.ok) return checked
+  const actual = checked.data.identity
+  if (!actual || sharedPathKey(actual.realPath) !== sharedPathKey(expected.realPath) || !sameFileStats(expected.stats, actual.stats)) {
+    return failure('bad-request', '未跟踪文件或路径已发生变化')
+  }
+  return null
+}
+
+function quoteDiffPath(file: string): string {
+  let result = '"'
+  for (const character of file) {
+    const code = character.codePointAt(0)!
+    if (character === '"' || character === '\\') result += `\\${character}`
+    else if (code < 32 || code === 127) result += `\\${code.toString(8).padStart(3, '0')}`
+    else result += character
+  }
+  return `${result}"`
+}
+
+async function readUntrackedDiff(root: string, file: string, filePath: string, expected: FileIdentity): Promise<GitUiResult<GitUiDiffData>> {
+  const initialError = await checkUntrackedIdentity(root, file, expected)
+  if (initialError) return initialError
+  if (expected.stats.size > BigInt(Number.MAX_SAFE_INTEGER)) return failure('unsupported', '文件过大，无法安全读取')
+  const handle = await fs.open(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0))
+  try {
+    if (!sameFileStats(expected.stats, await handle.stat({ bigint: true }))) return failure('bad-request', '未跟踪文件或路径已发生变化')
+    const openedError = await checkUntrackedIdentity(root, file, expected)
+    if (openedError) return openedError
+
+    const size = Number(expected.stats.size)
+    const buffer = Buffer.allocUnsafe(64 * 1024)
+    let position = 0
+    let additions = 0
+    let lastByte = 0
+    let binary = false
+    while (position < size) {
+      const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - position), position)
+      if (!bytesRead) return failure('bad-request', '未跟踪文件读取期间发生变化')
+      for (let index = 0; index < bytesRead; index++) {
+        if (buffer[index] === 0) binary = true
+        if (buffer[index] === 10) additions++
+      }
+      lastByte = buffer[bytesRead - 1]
+      position += bytesRead
+    }
+    if (size && lastByte !== 10) additions++
+    if (!sameFileStats(expected.stats, await handle.stat({ bigint: true }))) return failure('bad-request', '未跟踪文件读取期间发生变化')
+
+    let diff = ''
+    let truncated = false
+    if (!binary) {
+      const parts: string[] = []
+      let outputBytes = 0
+      const append = (value: string): void => {
+        if (!value || truncated) return
+        const bytes = Buffer.from(value, 'utf8')
+        const remaining = DIFF_MAX_BYTES - outputBytes
+        if (bytes.length > remaining) {
+          const partial = new StringDecoder('utf8').write(bytes.subarray(0, remaining))
+          parts.push(partial)
+          outputBytes += Buffer.byteLength(partial)
+          truncated = true
+        } else {
+          parts.push(value)
+          outputBytes += bytes.length
+        }
+      }
+      const oldPath = quoteDiffPath(`a/${file}`)
+      const newPath = quoteDiffPath(`b/${file}`)
+      const mode = (expected.stats.mode & 0o111n) !== 0n ? '100755' : '100644'
+      append(`diff --git ${oldPath} ${newPath}\nnew file mode ${mode}\n`)
+      if (size) {
+        append(`--- /dev/null\n+++ ${newPath}\n@@ -0,0 +1,${additions} @@\n`)
+        position = 0
+        let lineStart = true
+        const decoder = new StringDecoder('utf8')
+        const appendContent = (value: string): void => {
+          if (!value || truncated) return
+          append(`${lineStart ? '+' : ''}${value.replace(/\n(?=[\s\S])/g, '\n+')}`)
+          lineStart = value.endsWith('\n')
+        }
+        while (position < size && !truncated) {
+          const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - position), position)
+          if (!bytesRead) return failure('bad-request', '未跟踪文件读取期间发生变化')
+          position += bytesRead
+          appendContent(decoder.write(buffer.subarray(0, bytesRead)))
+        }
+        if (!truncated) {
+          appendContent(decoder.end())
+          if (lastByte !== 10) append('\n\\ No newline at end of file\n')
+        }
+      }
+      const bounded = trimDiff(parts.join(''), truncated)
+      diff = bounded.diff
+      truncated = bounded.truncated
+    }
+    if (!sameFileStats(expected.stats, await handle.stat({ bigint: true }))) return failure('bad-request', '未跟踪文件读取期间发生变化')
+    const finalError = await checkUntrackedIdentity(root, file, expected)
+    if (finalError) return finalError
+    return {
+      ok: true,
+      data: {
+        file,
+        scope: 'untracked',
+        additions: binary ? 0 : additions,
+        deletions: 0,
+        diff,
+        binary,
+        truncated,
+        empty: false,
+        ...(binary ? { note: '二进制文件无法显示文本差异' } : truncated ? { note: '差异内容超过上限，行数为完整统计' } : {})
+      }
+    }
+  } finally {
+    await handle.close()
+  }
+}
+
 export async function getDiff(ctx: ReadContext, input: GitUiDiffRequest): Promise<GitUiResult<GitUiDiffData>> {
   try {
     if (ctx.ownership === 'not-a-repo') return failure('not-a-repo', '当前目录不是 Git 仓库')
@@ -159,7 +296,7 @@ export async function getDiff(ctx: ReadContext, input: GitUiDiffRequest): Promis
     if (!inside(root, contextDir)) return failure('dir-not-allowed', '工作区不在仓库内')
     const filePath = path.resolve(root, ...file.split('/'))
     if (!inside(root, filePath)) return failure('bad-request', '文件路径超出仓库')
-    const inspected = await inspectFile(root, file)
+    const inspected = await inspectFile(root, file, input.scope === 'untracked')
     if (!inspected.ok) return inspected
     if (input.scope === 'untracked' && !inspected.data.exists) return failure('not-found', '未跟踪文件不存在')
 
@@ -192,24 +329,24 @@ export async function getDiff(ctx: ReadContext, input: GitUiDiffRequest): Promis
       const untracked = await ctx.git(['-C', root, 'ls-files', '--others', '--exclude-standard', '--full-name', '-z', '--', literal], { maxBytes: METADATA_MAX_BYTES })
       if (!untracked.ok) return gitFailure(untracked)
       if (untracked.truncated || !untracked.stdout.split('\0').includes(file)) return failure('bad-request', '所选文件不是未跟踪文件')
+      if (!inspected.data.identity) return failure('bad-request', '无法验证未跟踪文件身份')
+      return await readUntrackedDiff(root, file, filePath, inspected.data.identity)
     }
 
     const prefix = ['-C', root]
     if (input.scope === 'commit') prefix.push('diff-tree', '--root', '-m', '--first-parent', '--no-commit-id', '-r')
     else {
       prefix.push('diff')
-      if (noIndex) prefix.push('--no-index')
-      else if (input.scope === 'staged') prefix.push('--cached')
+      if (input.scope === 'staged') prefix.push('--cached')
     }
     prefix.push(...DIFF_OPTIONS)
-    const tail = [...revisions, '--', ...(noIndex ? ['/dev/null', file] : [literal])]
+    const tail = [...revisions, '--', literal]
     const stats = await ctx.git([...prefix, '--numstat', '-z', ...tail], { maxBytes: METADATA_MAX_BYTES })
-    if (stats.truncated || (!stats.ok && !(noIndex && stats.code === 1 && stats.stdout))) return gitFailure(stats)
-    const counts = parseNumstat(stats.stdout, file, noIndex)
+    if (stats.truncated || !stats.ok) return gitFailure(stats)
+    const counts = parseNumstat(stats.stdout, file, false)
     if (!counts.ok) return counts
     const checked = await inspectFile(root, file)
     if (!checked.ok) return checked
-    if (noIndex && !checked.data.exists) return failure('not-found', '未跟踪文件已不存在')
     if (!counts.data.entries || counts.data.binary) {
       return {
         ok: true,
@@ -227,10 +364,9 @@ export async function getDiff(ctx: ReadContext, input: GitUiDiffRequest): Promis
       }
     }
     const patch = await ctx.git([...prefix, '--patch', ...tail], { maxBytes: DIFF_MAX_BYTES })
-    if (!patch.ok && !patch.truncated && !(noIndex && patch.code === 1 && patch.stdout)) return gitFailure(patch)
+    if (!patch.ok && !patch.truncated) return gitFailure(patch)
     const finalCheck = await inspectFile(root, file)
     if (!finalCheck.ok) return finalCheck
-    if (noIndex && !finalCheck.data.exists) return failure('not-found', '未跟踪文件已不存在')
     const bounded = trimDiff(patch.stdout, patch.truncated)
     return {
       ok: true,
