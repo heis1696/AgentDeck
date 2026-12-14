@@ -8,7 +8,7 @@ import { JSDOM } from 'jsdom'
 const root = path.resolve(import.meta.dirname, '..')
 const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></html>', { url: 'http://localhost/', pretendToBeVisual: true })
 const { window } = dom
-for (const name of ['window', 'document', 'HTMLElement', 'HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement', 'Node', 'Element', 'Event', 'MouseEvent', 'KeyboardEvent', 'CustomEvent']) {
+for (const name of ['window', 'document', 'localStorage', 'HTMLElement', 'HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement', 'Node', 'Element', 'Event', 'MouseEvent', 'KeyboardEvent', 'CustomEvent']) {
   globalThis[name] = window[name]
 }
 Object.defineProperty(globalThis, 'navigator', { value: window.navigator, configurable: true })
@@ -91,6 +91,7 @@ await build({
       export { TaskDetail } from './src/renderer/src/components/TaskDetail'
       export { BoardView } from './src/renderer/src/components/BoardView'
       export { issueTransferPreview, issueTransfer } from './src/renderer/src/api'
+      export { ui } from './src/renderer/src/ui/interaction-center'
     `,
     resolveDir: root,
     loader: 'tsx'
@@ -104,7 +105,7 @@ await build({
   external: ['react', 'react/jsx-runtime', 'react-dom', 'react-dom/client']
 })
 
-const { TransferIssueModal, TaskDetail, BoardView, issueTransferPreview, issueTransfer } = await import(pathToFileURL(outfile).href)
+const { TransferIssueModal, TaskDetail, BoardView, issueTransferPreview, issueTransfer, ui } = await import(pathToFileURL(outfile).href)
 const React = await import('react')
 const { createRoot } = await import('react-dom/client')
 const { act, createElement: h } = React
@@ -218,6 +219,120 @@ assert.ok([...app.querySelectorAll('[role="menuitem"]')].some((m) => m.textConte
 // Clicking error-banner button opens TransferIssueModal
 await click(button('转接其他队长…'))
 assert.ok(app.querySelector('[role="dialog"][aria-label="转接指定队长"]'), 'clicking error banner transfer button must open TransferIssueModal')
+
+await act(async () => { reactRoot.render(null); ui.reset() })
+const relayFirst = { id: 'relay-1', issueId: 'iss_relay', title: '第一棒', prompt: '阶段任务', workdir: 'D:/repo', backend: 'zcode', agentId: 'old', status: 'done', createdAt: 1, eventCount: 0 }
+const relaySecond = { ...relayFirst, id: 'relay-2', title: '第二棒', continuesFrom: relayFirst.id, createdAt: 2 }
+const relayThird = {
+  ...relaySecond,
+  id: 'relay-3', title: '转接后的第三棒', continuesFrom: relaySecond.id, backend: 'agy', agentId: 'new', status: 'running', createdAt: 3,
+  transfer: { fromTaskId: relaySecond.id, fromAgentName: '旧队长', fromBackend: 'zcode', toAgentName: '新队长', toBackend: 'agy', transferredAt: 3 }
+}
+const relayFourth = { ...relayThird, id: 'relay-4', title: '第四棒', continuesFrom: relayThird.id, transfer: undefined, createdAt: 4 }
+const unrelatedTask = { ...relayFirst, id: 'other-issue-task', issueId: 'iss_other', title: '其他 Issue' }
+const relayTasks = [relayFirst, relaySecond, relayThird, relayFourth, unrelatedTask]
+const selectedRelayIds = []
+const selectRelay = (id) => { selectedRelayIds.push(id) }
+const renderRelay = async (task) => { await act(async () => reactRoot.render(h(TaskDetail, { task, tasks: relayTasks, onSelect: selectRelay }))) }
+const setViewport = async (width) => {
+  await act(async () => {
+    window.innerWidth = width
+    window.dispatchEvent(new window.Event('resize'))
+  })
+}
+const treeCollapsed = () => app.querySelector('.wb-mission-tree')?.getAttribute('aria-hidden') === 'true'
+const activeDrawerTab = () => app.querySelector('#wb-right-drawer [role="tab"][aria-selected="true"]')?.id
+const assertRelayPreferences = (open) => {
+  for (const relay of [relayFirst, relaySecond, relayThird, relayFourth]) {
+    assert.equal(ui.getState().treeOpenByRoot[relay.id], open, `${relay.id} tree preference must be ${open}`)
+  }
+}
+
+await setViewport(800)
+await act(async () => { ui.setTreeOpen(relayFirst.id, true); ui.setTreeOpen(unrelatedTask.id, true) })
+await renderRelay(relayFirst)
+assert.equal(treeCollapsed(), false, 'stored tree preference should open the first stage')
+await click(app.querySelector('.wb-drawer-triggers [title="属性与动态 (Ctrl+3)"]'))
+assert.equal(activeDrawerTab(), 'wb-drawer-tab-props')
+assert.equal(treeCollapsed(), true, 'opening the drawer on a narrow viewport should collapse the tree')
+await click(app.querySelector('.handoff-successor-jump'))
+assert.equal(selectedRelayIds.at(-1), relaySecond.id, 'handoff banner must route through onSelect')
+await renderRelay(relaySecond)
+assert.equal(activeDrawerTab(), 'wb-drawer-tab-props', 'same-family relay must preserve the drawer tab')
+assert.equal(treeCollapsed(), true, 'same-family relay must preserve the narrow tree collapse')
+await click(app.querySelector('.handoff-successor-jump'))
+assert.equal(selectedRelayIds.at(-1), relayThird.id, 'transfer banner must route through onSelect')
+await renderRelay(relayThird)
+assert.equal(activeDrawerTab(), 'wb-drawer-tab-props', 'same-family transfer must preserve the drawer tab')
+assert.equal(treeCollapsed(), true, 'same-family transfer must preserve the narrow tree collapse')
+await renderRelay(unrelatedTask)
+assert.equal(activeDrawerTab(), undefined, 'switching to another Issue family must close the drawer')
+assert.equal(treeCollapsed(), false, 'switching families must reset the temporary narrow collapse')
+
+await setViewport(1280)
+await renderRelay(relayThird)
+await act(async () => {
+  ui.setTreeOpen(relayFirst.id, true)
+  ui.setTreeOpen(relaySecond.id, false)
+  ui.setTreeOpen(relayThird.id, null)
+  ui.setTreeOpen(relayFourth.id, true)
+})
+assert.equal(treeCollapsed(), true, 'the closest recorded previous stage takes precedence over other stages')
+await act(async () => { ui.setTreeOpen(relaySecond.id, null); ui.setTreeOpen(relayFourth.id, false) })
+assert.equal(treeCollapsed(), false, 'a previous stage preference takes precedence over a later stage')
+await renderRelay(relayFirst)
+await act(async () => {
+  ui.setTreeOpen(relayFirst.id, null)
+  ui.setTreeOpen(relayThird.id, false)
+  ui.setTreeOpen(relayFourth.id, true)
+})
+assert.equal(treeCollapsed(), true, 'the closest recorded later stage should supply a missing preference')
+await act(async () => ui.setTreeOpen(relayThird.id, null))
+assert.equal(treeCollapsed(), false, 'fallback should continue to a more distant later stage')
+await act(async () => ui.setTreeOpen(relayFirst.id, false))
+assert.equal(treeCollapsed(), true, 'the current stage preference must override the relay fallback')
+await click(app.querySelector('.wb-relay-pill'))
+assert.equal(treeCollapsed(), false, 'the relay pill should expand the tree')
+assertRelayPreferences(true)
+await click(app.querySelector('.wb-drawer-triggers [title="属性与动态 (Ctrl+3)"]'))
+await click(app.querySelectorAll('.wb-relay-step')[1])
+assert.equal(selectedRelayIds.at(-1), relaySecond.id, 'the lineage rail must route through onSelect')
+await renderRelay(relaySecond)
+assert.equal(activeDrawerTab(), 'wb-drawer-tab-props', 'lineage navigation must preserve the drawer tab')
+await click(app.querySelector('.wb-tree-toggle'))
+assert.equal(treeCollapsed(), true)
+assertRelayPreferences(false)
+await click(app.querySelector('.wb-tree-toggle'))
+assert.equal(treeCollapsed(), false)
+assertRelayPreferences(true)
+await act(async () => {
+  ui.setTreeOpen(relayFirst.id, false)
+  ui.setTreeOpen(relayThird.id, false)
+  ui.setTreeOpen(relayFourth.id, false)
+})
+await click(app.querySelector('.wb-relay-pill'))
+assertRelayPreferences(true)
+await renderRelay(unrelatedTask)
+await click(app.querySelector('.wb-tree-toggle'))
+assert.equal(ui.getState().treeOpenByRoot[unrelatedTask.id], false, 'single-stage toggle should keep its original behavior')
+assertRelayPreferences(true)
+
+await act(async () => { reactRoot.render(null); ui.reset() })
+const autoFirst = { ...relayFirst, id: 'auto-1', issueId: 'iss_auto', title: '自动接力第一棒' }
+const autoSecond = { ...autoFirst, id: 'auto-2', title: '自动接力第二棒', continuesFrom: autoFirst.id, createdAt: 2 }
+const autoSelectedIds = []
+const selectAutoRelay = (id) => { autoSelectedIds.push(id) }
+const renderAutoRelay = async (task, tasks) => { await act(async () => reactRoot.render(h(TaskDetail, { task, tasks, onSelect: selectAutoRelay }))) }
+await renderAutoRelay(autoFirst, [autoFirst])
+await click(app.querySelector('.wb-drawer-triggers [title="属性与动态 (Ctrl+3)"]'))
+const resolvedAutoFirst = { ...autoFirst, familyId: 'resolved-auto-family' }
+await renderAutoRelay(resolvedAutoFirst, [resolvedAutoFirst, autoSecond])
+assert.deepEqual(autoSelectedIds, [autoSecond.id], 'new automatic relay must route through onSelect')
+await click(app.querySelector('.title-edit'))
+assert.ok(app.querySelector('.title-edit-input'))
+await renderAutoRelay(autoSecond, [resolvedAutoFirst, autoSecond])
+assert.equal(activeDrawerTab(), 'wb-drawer-tab-props', 'automatic relay must preserve the drawer after family identity resolves')
+assert.equal(app.querySelector('.title-edit-input'), null, 'switching stages must cancel renaming even within a family')
 
 // 5. Real BoardView DOM: right-clicking root card shows 转接指定队长…, right-clicking worker sub-card hides it
 const nowTs = Date.now()

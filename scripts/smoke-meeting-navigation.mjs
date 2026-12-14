@@ -70,6 +70,47 @@ fixture.store.issues = fixture.store.issues.filter((issue) => !['member', 'inves
 fixture.store.issues.push({ ...fixture.store.issues[0], id: 'iss_history', taskId: 'removed_container', title: '容器已删除的历史会议' })
 meetings = [meeting('owned', container.issueId, { containerTaskId: container.id }), meeting('history', 'iss_history', { containerTaskId: 'removed_container', status: 'concluded' }), meeting('attached', plain.issueId, { ownsIssue: false })]
 const catalog = meetingNavigationCatalog(fixture.store.tasks, meetings, fixture.store.issues)
+const catalogById = new Map(catalog.map((entry) => [entry.id, entry]))
+const hasNoGroupKey = (entries, id) => entries.has(id) && !Object.hasOwn(entries.get(id), 'tabGroupKey')
+check(catalogById.get('plain')?.tabGroupKey === `issue:${plain.issueId}`, '附着会议不影响普通 Issue 根任务的分组')
+check(['container', 'member', 'investigation', 'meeting:owned', 'meeting:history', 'meeting:attached', 'attached', 'iss_history', 'removed_container'].every((id) => hasNoGroupKey(catalogById, id)), '会议容器、虚拟根、别名及内部子单均不生成分组键')
+
+const groupTask = (id, patch = {}) => ({ ...plain, id, title: id, issueId: undefined, parentTaskId: undefined, ...patch })
+const groupingTasks = [
+  groupTask('relay-2', { issueId: ' \t ', continuesFrom: 'relay-1' }),
+  groupTask('relay-transfer', { issueId: ' issue-relay ', continuesFrom: 'relay-2', transfer: { fromTaskId: 'relay-2', fromBackend: 'zcode', toBackend: 'codex', transferredAt: 1 } }),
+  groupTask('relay-1', { continuesFrom: 'relay-0' }),
+  groupTask('relay-0', { issueId: '  issue-relay  ', familyId: 'family' }),
+  groupTask('goal-0', { issueId: 'issue-relay', goalId: 'goal', phaseIndex: 0 }),
+  groupTask('goal-1', { issueId: 'issue-relay', goalId: 'goal', phaseIndex: 1, continuesFrom: 'goal-0' }),
+  groupTask('current-priority', { issueId: ' issue-current ', continuesFrom: 'relay-0' }),
+  groupTask('fork', { issueId: 'issue-fork', forkedFromTaskId: 'relay-0', forkedFromIssueId: 'issue-relay', familyId: 'family' }),
+  groupTask('fork-without-issue', { forkedFromTaskId: 'relay-0', forkedFromIssueId: 'issue-relay', familyId: 'family' }),
+  groupTask('unissued-0', { issueId: '  ' }),
+  groupTask('unissued-1', { continuesFrom: 'unissued-0' }),
+  groupTask('unissued-2', { continuesFrom: 'unissued-1' }),
+  groupTask('middle-issue', { issueId: 'middle-only', continuesFrom: 'unissued-0' }),
+  groupTask('after-middle', { continuesFrom: 'middle-issue' }),
+  groupTask('missing-origin', { continuesFrom: 'not-in-catalog' }),
+  groupTask('after-missing', { continuesFrom: 'missing-origin' }),
+  groupTask('cycle-a', { continuesFrom: 'cycle-b' }),
+  groupTask('cycle-b', { continuesFrom: 'cycle-a' }),
+  groupTask('cycle-self', { continuesFrom: 'cycle-self' }),
+  groupTask('delegated', { issueId: 'issue-relay', parentTaskId: 'relay-0', continuesFrom: 'relay-0' }),
+  groupTask('attached-container', { issueId: plain.issueId, meetingId: 'attached', meetingTaskRole: 'container' }),
+  groupTask('legacy-owned-container', { issueId: container.issueId }),
+  groupTask('meeting:unlisted', { issueId: 'issue-relay', continuesFrom: 'relay-0' })
+]
+const grouped = new Map(meetingNavigationCatalog(groupingTasks, meetings, []).map((entry) => [entry.id, entry]))
+check(['relay-0', 'relay-1', 'relay-2', 'relay-transfer', 'goal-0', 'goal-1'].every((id) => grouped.get(id)?.tabGroupKey === 'issue:issue-relay'), '接力、转接与目标阶段按同一 Issue 分组并回溯乱序来源')
+check(grouped.get('current-priority')?.tabGroupKey === 'issue:issue-current', '当前任务的非空 Issue 优先于来源 Issue 并去除空白')
+check(grouped.get('fork')?.tabGroupKey === 'issue:issue-fork' && hasNoGroupKey(grouped, 'fork-without-issue'), 'Fork 不沿分叉或家族关系继承原 Issue 分组')
+check(hasNoGroupKey(grouped, 'unissued-0') && ['unissued-1', 'unissued-2', 'after-middle'].every((id) => grouped.get(id)?.tabGroupKey === 'relay:unissued-0'), '无 Issue 接力回溯至起点，独立起点省略属性且不采用中间节点 Issue')
+check(grouped.get('middle-issue')?.tabGroupKey === 'issue:middle-only', '有 Issue 的中间阶段仍优先使用自身 Issue')
+check(hasNoGroupKey(grouped, 'missing-origin') && grouped.get('after-missing')?.tabGroupKey === 'relay:missing-origin', '来源缺失时停在最后可用任务')
+check(grouped.get('cycle-a')?.tabGroupKey === 'relay:cycle-b' && grouped.get('cycle-b')?.tabGroupKey === 'relay:cycle-a' && hasNoGroupKey(grouped, 'cycle-self'), '接力环与自环在已访问节点处停止')
+check(['delegated', 'attached-container', 'legacy-owned-container', 'meeting:unlisted'].every((id) => hasNoGroupKey(grouped, id)), '委派子单、会议关联任务和未登记会议虚拟根不生成分组键')
+check(groupingTasks.every((task) => !Object.hasOwn(task, 'tabGroupKey')), '派生分组键不修改输入任务')
 const center = createInteractionCenter()
 center.openTask('container')
 const handle = center.dock.open({ id: 'file-old', kind: 'file', title: '历史文件', payload: { taskId: 'container', file: 'old.ts', additions: 1, deletions: 0 } })
