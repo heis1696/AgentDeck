@@ -1,0 +1,929 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AgentDeck · 看板筛选栏重构视觉原型 v2</title>
+<style>
+  /* 与 src/renderer/src/tokens.css 严格一致的明暗两套令牌（生产 board.css 须 100% 引用 var(--*)，零硬编码） */
+  :root {
+    color-scheme: dark;
+    --app-shell: #070709;
+    --bg: #0b0b0e;
+    --bg-raised: #111115;
+    --bg-hover: #1b1b22;
+    --bg-inset: #09090c;
+    --bg-selected: #1d2030;
+    --header-bg: var(--bg);
+    --lane-bg: linear-gradient(180deg, rgba(17, 17, 21, 0.84) 0%, rgba(11, 11, 14, 0.64) 100%);
+    --card-bg: linear-gradient(180deg, rgba(22, 22, 27, 0.98) 0%, rgba(17, 17, 21, 0.98) 100%);
+    --card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 2px 10px rgba(0, 0, 0, 0.28);
+    --seg-active-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 2px 6px rgba(0, 0, 0, 0.34);
+    --cta-bg: linear-gradient(180deg, #5c72f5 0%, #4a5ee6 100%);
+    --cta-ink: #ffffff;
+    --cta-border: rgba(255, 255, 255, 0.16);
+    --cta-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22), 0 2px 10px rgba(74, 94, 230, 0.32);
+
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.155);
+    --border-subtle: rgba(255, 255, 255, 0.048);
+
+    --text: #f3f4f7;
+    --text-dim: #9ca3b3;
+    --text-faint: #6b7282;
+
+    --accent: #748ffc;
+    --accent-ink: #070b1d;
+    --accent-soft: rgba(116, 143, 252, 0.15);
+
+    --status-running: #2dd4bf;
+    --status-running-bg: rgba(45, 212, 191, 0.14);
+    --status-queued: #f59e0b;
+    --status-queued-bg: rgba(245, 158, 11, 0.14);
+    --status-done: #34d399;
+    --status-done-bg: rgba(52, 211, 153, 0.13);
+    --status-failed: #f87171;
+    --status-failed-bg: rgba(248, 113, 113, 0.15);
+    --status-cancelled: #8b93a5;
+    --status-cancelled-bg: rgba(139, 147, 165, 0.13);
+
+    --ok: var(--status-done);
+    --warn: var(--status-queued);
+    --err: var(--status-failed);
+    --violet: #a78bfa;
+    --violet-soft: rgba(167, 139, 250, 0.15);
+    --type-meeting: #38bdf8;
+
+    --issue-status-todo: var(--status-queued);
+    --issue-status-in-progress: var(--status-running);
+    --issue-status-in-review: var(--type-meeting);
+    --issue-status-done: var(--status-done);
+
+    --radius-xs: 5px;
+    --radius-sm: 7px;
+    --radius-md: 10px;
+    --radius-lg: 12px;
+    --radius-pill: 999px;
+
+    --ui-font-size: 14px;
+    --text-micro: calc(var(--ui-font-size) - 3px);
+    --text-caption: calc(var(--ui-font-size) - 2px);
+    --text-label: calc(var(--ui-font-size) - 1px);
+    --weight-medium: 500;
+    --weight-semibold: 600;
+    --weight-bold: 700;
+    --font-ui: 'Segoe UI', 'Microsoft YaHei UI', 'Microsoft YaHei', system-ui, sans-serif;
+    --mono: 'Cascadia Code', Consolas, monospace;
+    --duration-quick: 0.12s;
+    --duration-base: 0.18s;
+    --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
+  }
+
+  html.light {
+    color-scheme: light;
+    --app-shell: #efefe9;
+    --bg: #fafaf7;
+    --bg-raised: #ffffff;
+    --bg-hover: #f0f0ea;
+    --bg-inset: #f2f2ed;
+    --bg-selected: #ebeef9;
+    --header-bg: var(--bg);
+    --lane-bg: linear-gradient(180deg, rgba(242, 242, 237, 0.78) 0%, rgba(247, 247, 243, 0.56) 100%);
+    --card-bg: linear-gradient(180deg, #ffffff 0%, #fcfcfa 100%);
+    --card-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 3px 10px rgba(15, 23, 42, 0.035);
+    --seg-active-shadow: 0 1px 3px rgba(15, 23, 42, 0.08), 0 1px 2px rgba(15, 23, 42, 0.04);
+    --cta-bg: linear-gradient(180deg, #4b5ef0 0%, #3d4fe0 100%);
+    --cta-ink: #ffffff;
+    --cta-border: rgba(45, 58, 160, 0.18);
+    --cta-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24), 0 2px 8px rgba(61, 79, 224, 0.24);
+
+    --border: rgba(22, 22, 26, 0.085);
+    --border-strong: rgba(22, 22, 26, 0.17);
+    --border-subtle: rgba(22, 22, 26, 0.05);
+
+    --text: #16161a;
+    --text-dim: #52535e;
+    --text-faint: #7d7f8b;
+
+    --accent: #4c62e8;
+    --accent-ink: #ffffff;
+    --accent-soft: rgba(67, 83, 229, 0.1);
+
+    --status-running: #0d9488;
+    --status-running-bg: rgba(13, 148, 136, 0.11);
+    --status-queued: #b45309;
+    --status-queued-bg: rgba(180, 83, 9, 0.1);
+    --status-done: #15803d;
+    --status-done-bg: rgba(21, 128, 61, 0.1);
+    --status-failed: #dc2626;
+    --status-failed-bg: rgba(220, 38, 38, 0.1);
+    --status-cancelled: #64748b;
+    --status-cancelled-bg: rgba(100, 116, 139, 0.1);
+
+    --violet: #7c3aed;
+    --violet-soft: rgba(124, 58, 237, 0.1);
+    --type-meeting: #0284c7;
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--app-shell);
+    color: var(--text);
+    font-family: var(--font-ui);
+    font-size: var(--ui-font-size);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* 预览壳 */
+  .preview-shell {
+    max-width: 1380px;
+    margin: 0 auto;
+    padding: 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+  .preview-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .preview-top h1 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 700;
+  }
+  .preview-top p {
+    margin: 2px 0 0;
+    color: var(--text-dim);
+    font-size: var(--text-caption);
+  }
+  .preview-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .preview-btn {
+    padding: 5px 11px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    background: var(--bg-raised);
+    color: var(--text);
+    font-size: var(--text-caption);
+    cursor: pointer;
+  }
+  .preview-btn:hover { background: var(--bg-hover); }
+
+  .preview-frame {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--bg);
+    overflow: hidden;
+    box-shadow: var(--card-shadow);
+  }
+  .preview-frame-tag {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 7px 14px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-inset);
+    color: var(--text-dim);
+    font-size: var(--text-micro);
+  }
+  .preview-frame-tag strong { color: var(--text); font-weight: 600; }
+
+  /* ==============================================================
+     生产视觉基准：Board Toolbar v2（两行清晰分层、零冲突、零硬编码）
+     ============================================================== */
+  .board-toolbar {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 9px;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--border);
+    background: var(--header-bg);
+  }
+
+  .board-toolbar-row1,
+  .board-type-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  /* 计数胶囊 */
+  .board-toolbar-count {
+    display: inline-flex;
+    align-items: center;
+    height: 28px;
+    padding: 0 9px;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-pill);
+    background: var(--bg-inset);
+    color: var(--text-dim);
+    font: var(--weight-medium) var(--text-micro)/1 var(--mono);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  /* 唯一时间范围分段器：活跃 / 今天 / 近 7 天 / 全部 */
+  .issues-scopes {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--bg-inset);
+  }
+  .issues-scopes button {
+    display: inline-flex;
+    align-items: center;
+    min-height: 24px;
+    padding: 0 10px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-dim);
+    font-size: var(--text-caption);
+    font-weight: var(--weight-medium);
+    cursor: pointer;
+    transition:
+      background var(--duration-quick) var(--ease-in-out),
+      color var(--duration-quick) var(--ease-in-out),
+      border-color var(--duration-quick) var(--ease-in-out);
+  }
+  .issues-scopes button:hover { color: var(--text); background: var(--bg-hover); }
+  /* 强对比选中态：使用 accent 柔底 + accent 细框，暗/浅双主题一眼辨识 */
+  .issues-scopes button.active {
+    border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+    background: color-mix(in srgb, var(--accent) 14%, var(--bg-raised));
+    color: var(--text);
+    font-weight: var(--weight-semibold);
+    box-shadow: var(--seg-active-shadow);
+  }
+
+  /* 搜索框 + 行内清空 × */
+  .issues-search {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 196px;
+    max-width: 320px;
+    flex: 1 1 210px;
+    height: 30px;
+    padding: 0 7px 0 9px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--bg-inset);
+    color: var(--text-faint);
+    transition: border-color var(--duration-quick) var(--ease-in-out), box-shadow var(--duration-quick) var(--ease-in-out);
+  }
+  .issues-search:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-soft);
+  }
+  .issues-search input {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    outline: 0;
+    background: transparent;
+    color: var(--text);
+    font-size: var(--text-caption);
+  }
+  .board-search-clear {
+    display: inline-grid;
+    place-items: center;
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius-pill);
+    background: var(--bg-hover);
+    color: var(--text-dim);
+    cursor: pointer;
+    flex-shrink: 0;
+    font-size: 11px;
+    line-height: 1;
+  }
+  .board-search-clear:hover {
+    background: color-mix(in srgb, var(--accent) 20%, var(--bg-hover));
+    color: var(--text);
+  }
+
+  /* 第 1 行右簇：纯单日步进器 + 折叠旁路列药丸 + 新建任务 */
+  .board-row1-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-left: auto;
+  }
+
+  /* 纯单日步进器：不再重复列 4 个范围，选中具体历史日时整体点亮 .is-active */
+  .board-day-nav {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    height: 30px;
+    padding: 0 4px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-md);
+    background: var(--bg-raised);
+    transition: border-color var(--duration-quick) var(--ease-in-out), background var(--duration-quick) var(--ease-in-out);
+  }
+  .board-day-nav.is-active {
+    border-color: color-mix(in srgb, var(--accent) 55%, var(--border-strong));
+    background: color-mix(in srgb, var(--accent) 10%, var(--bg-raised));
+  }
+  .board-day-nav-btn {
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text);
+    cursor: pointer;
+  }
+  .board-day-nav-btn:hover:not(:disabled) { background: var(--bg-hover); }
+  .board-day-nav-btn:disabled { opacity: 0.36; cursor: default; }
+  .board-day-nav-select {
+    min-width: 108px;
+    max-width: 148px;
+    height: 24px;
+    padding: 0 6px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    background: var(--bg-raised);
+    color: var(--text);
+    font-size: var(--text-micro);
+    font-weight: var(--weight-medium);
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+  }
+  .board-day-nav.is-active .board-day-nav-select {
+    background: color-mix(in srgb, var(--accent) 10%, var(--bg-raised));
+    color: var(--accent);
+    font-weight: var(--weight-semibold);
+  }
+  .board-day-nav-select.is-placeholder { color: var(--text-dim); }
+  .board-day-nav-select:hover,
+  .board-day-nav-select:focus { background: var(--bg-hover); color: var(--text); }
+
+  /* 旁路列折叠药丸 */
+  .board-side-pills { display: inline-flex; align-items: center; gap: 4px; }
+  .board-side-pill {
+    padding: 3px 9px;
+    border: 1px dashed var(--border-strong);
+    border-radius: var(--radius-pill);
+    background: transparent;
+    color: var(--text-dim);
+    font-size: var(--text-micro);
+    cursor: pointer;
+  }
+  .board-side-pill:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+
+  /* 主 CTA */
+  .board-create-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 30px;
+    padding: 0 12px;
+    border: 1px solid var(--cta-border);
+    border-radius: var(--radius-md);
+    background: var(--cta-bg);
+    color: var(--cta-ink);
+    font-size: var(--text-caption);
+    font-weight: var(--weight-semibold);
+    box-shadow: var(--cta-shadow);
+    cursor: pointer;
+  }
+
+  /* 第 2 行：类型胶囊 + 仅看主单开关 + 同源高亮开关 + 重置 */
+  .board-type-pills {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+  .board-type-pill {
+    --type-dot: var(--text-faint);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-pill);
+    background: var(--bg-raised);
+    color: var(--text-dim);
+    font-size: var(--text-micro);
+    font-weight: var(--weight-medium);
+    cursor: pointer;
+    transition:
+      opacity var(--duration-quick) var(--ease-in-out),
+      border-color var(--duration-base) var(--ease-in-out),
+      background var(--duration-base) var(--ease-in-out),
+      color var(--duration-base) var(--ease-in-out);
+  }
+  .board-type-pill.is-empty { opacity: 0.48; }
+  .board-type-pill.is-empty:hover { opacity: 0.85; }
+  .board-type-pill:not(.kind-all)::before {
+    content: '';
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--type-dot);
+  }
+  .board-type-pill.kind-normal { --type-dot: var(--text-dim); }
+  .board-type-pill.kind-delegate { --type-dot: var(--violet); }
+  .board-type-pill.kind-handoff { --type-dot: var(--accent); }
+  .board-type-pill.kind-fork { --type-dot: var(--ok); }
+  .board-type-pill.kind-goal { --type-dot: var(--status-queued); }
+  .board-type-pill.kind-meeting { --type-dot: var(--type-meeting); }
+  .board-type-pill:hover { border-color: var(--border-strong); color: var(--text); background: var(--bg-hover); }
+  .board-type-pill.active {
+    opacity: 1;
+    border-color: color-mix(in srgb, var(--type-dot) 45%, var(--accent));
+    background: color-mix(in srgb, var(--type-dot) 14%, var(--bg-raised));
+    color: var(--text);
+    font-weight: var(--weight-semibold);
+  }
+  .board-type-pill.kind-all.active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+  .board-type-count {
+    padding: 0 5px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-inset);
+    color: var(--text-faint);
+    font-family: var(--mono);
+    font-size: var(--text-micro);
+    font-variant-numeric: tabular-nums;
+  }
+  .board-type-pill.kind-all.active .board-type-count { background: var(--accent); color: var(--accent-ink); }
+  .board-type-pill.active:not(.kind-all) .board-type-count { background: color-mix(in srgb, var(--type-dot) 22%, var(--bg-inset)); color: var(--text); }
+
+  /* 第 2 行右簇：统一胶囊切换开关（替代原下拉+裸复选框）+ 重置 */
+  .board-type-right {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .board-toggle-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-height: 26px;
+    padding: 0 9px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-pill);
+    background: var(--bg-raised);
+    color: var(--text-dim);
+    font-size: var(--text-micro);
+    font-weight: var(--weight-medium);
+    cursor: pointer;
+    user-select: none;
+    transition:
+      border-color var(--duration-quick) var(--ease-in-out),
+      background var(--duration-quick) var(--ease-in-out),
+      color var(--duration-quick) var(--ease-in-out);
+  }
+  .board-toggle-chip:hover { border-color: var(--border-strong); color: var(--text); background: var(--bg-hover); }
+  .board-toggle-chip.is-on {
+    border-color: color-mix(in srgb, var(--accent) 48%, var(--border));
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: var(--weight-semibold);
+  }
+  .board-toggle-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-faint);
+    transition: background var(--duration-quick) var(--ease-in-out);
+  }
+  .board-toggle-chip.is-on .board-toggle-dot { background: var(--accent); }
+
+  .board-filter-reset {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-height: 26px;
+    padding: 0 9px;
+    border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--border));
+    border-radius: var(--radius-pill);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: var(--text-micro);
+    font-weight: var(--weight-medium);
+    cursor: pointer;
+  }
+  .board-filter-reset:hover { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 18%, var(--bg-inset)); }
+
+  /* 上下文空态引导横幅：当库里有 Issue 但当前筛选/日期下为 0 张时出现，杜绝误以为数据丢失 */
+  .board-empty-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    margin: 10px 16px 0;
+    padding: 9px 12px;
+    border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
+    border-radius: var(--radius-md);
+    background: color-mix(in srgb, var(--accent-soft) 45%, var(--bg-raised));
+    color: var(--text-dim);
+    font-size: var(--text-caption);
+  }
+  .board-empty-banner strong { color: var(--text); font-weight: var(--weight-semibold); }
+  .board-empty-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .board-empty-action {
+    min-height: 24px;
+    padding: 0 9px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-pill);
+    background: var(--bg-raised);
+    color: var(--text);
+    font-size: var(--text-micro);
+    font-weight: var(--weight-medium);
+    cursor: pointer;
+  }
+  .board-empty-action:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+  .board-empty-action.is-primary {
+    border-color: color-mix(in srgb, var(--accent) 50%, var(--border));
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: var(--weight-semibold);
+  }
+
+  /* 简化看板列示例 */
+  .board-demo {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+    padding: 12px 16px 16px;
+  }
+  .board-col {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: color-mix(in srgb, var(--bg-inset) 72%, var(--bg));
+    min-height: 156px;
+    display: flex;
+    flex-direction: column;
+  }
+  .board-col-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-height: 40px;
+    padding: 0 12px;
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: var(--text-caption);
+    font-weight: 600;
+  }
+  .col-dot { width: 7px; height: 7px; border-radius: 50%; }
+  .col-count { margin-left: auto; color: var(--text-faint); font: var(--text-micro)/1 var(--mono); }
+  .board-col-body { padding: 10px; display: flex; flex-direction: column; gap: 8px; flex: 1; }
+  .demo-card {
+    padding: 10px 11px;
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--issue-status-in-progress);
+    border-radius: var(--radius-md);
+    background: var(--card-bg);
+    box-shadow: var(--card-shadow);
+    font-size: var(--text-caption);
+  }
+  .demo-card.is-done { border-left-color: var(--issue-status-done); }
+  .demo-card.is-todo { border-left-color: var(--issue-status-todo); }
+  .demo-card-id { color: var(--text-faint); font: var(--text-micro)/1 var(--mono); margin-bottom: 4px; }
+  .demo-card-title { font-weight: 600; color: var(--text); margin-bottom: 6px; }
+  .demo-card-foot { display: flex; align-items: center; gap: 6px; color: var(--text-faint); font-size: var(--text-micro); }
+  .demo-card-foot span:last-child { margin-left: auto; }
+  .demo-empty {
+    margin: auto 0;
+    padding: 18px 8px;
+    border: 1px dashed var(--border);
+    border-radius: var(--radius-sm);
+    text-align: center;
+    color: var(--text-faint);
+    font-size: var(--text-micro);
+  }
+
+  @media (max-width: 960px) {
+    .board-demo { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+</style>
+</head>
+<body>
+<div class="preview-shell">
+  <div class="preview-top">
+    <div>
+      <h1>看板筛选栏重构 · 视觉与交互基准 v2</h1>
+      <p>核心原则：唯一时间范围分段器（活跃 / 今天 / 近 7 天 / 全部）与纯单日导航彻底解耦；取消状态下拉与来源下拉；提供仅看主单开关、行内清空搜索与空态引导横幅。</p>
+    </div>
+    <div class="preview-actions">
+      <button class="preview-btn" type="button" id="themeBtn">切换浅色 / 暗色主题</button>
+    </div>
+  </div>
+
+  <!-- 场景 1：交互式实景（可在页面直接点选所有筛选与翻日） -->
+  <div class="preview-frame">
+    <div class="preview-frame-tag">
+      <span><strong>交互基准（可实际点击测试）</strong> · 验证：活跃=未完成+今日完成 / 默认今天 / ‹ 翻到空日绝不回落活跃 / › 回到今天自动归位 / 仅看主单与委派互斥自动消解</span>
+      <span id="stateReadout" style="font-family: var(--mono)"></span>
+    </div>
+
+    <div class="board-toolbar">
+      <div class="board-toolbar-row1">
+        <div class="board-toolbar-count" id="countBadge">4 / 4 卡片</div>
+
+        <div class="issues-scopes" role="tablist" aria-label="看板时间范围">
+          <button type="button" data-scope="active" title="所有未完成 + 今日已完成">活跃</button>
+          <button type="button" data-scope="today" class="active" title="今天有更新的 Issue">今天</button>
+          <button type="button" data-scope="7d" title="最近 7 天有更新的 Issue">近 7 天</button>
+          <button type="button" data-scope="all" title="全部保留窗口内的 Issue">全部</button>
+        </div>
+
+        <label class="issues-search">
+          <span aria-hidden="true">⌕</span>
+          <input id="searchInput" placeholder="搜索标题、编号、标签或子单…" />
+          <button type="button" id="searchClear" class="board-search-clear" title="清空搜索" style="display:none">×</button>
+        </label>
+
+        <div class="board-row1-right">
+          <div class="board-day-nav" id="dayNav" role="group" aria-label="按指定日期查看">
+            <button type="button" class="board-day-nav-btn" id="prevDayBtn" title="前一天">‹</button>
+            <select class="board-day-nav-select" id="daySelect" aria-label="选择具体日期"></select>
+            <button type="button" class="board-day-nav-btn" id="nextDayBtn" title="后一天">›</button>
+          </div>
+
+          <div class="board-side-pills">
+            <button type="button" class="board-side-pill">+ 积压</button>
+            <button type="button" class="board-side-pill">+ 受阻</button>
+            <button type="button" class="board-side-pill">+ 已取消</button>
+          </div>
+
+          <button type="button" class="board-create-btn">+ 新建任务</button>
+        </div>
+      </div>
+
+      <div class="board-type-bar">
+        <div class="board-type-pills" id="kindPills"></div>
+
+        <div class="board-type-right">
+          <button type="button" class="board-toggle-chip" id="rootOnlyBtn" aria-pressed="false" title="隐藏委派子单，只看顶层主 Issue">
+            <span class="board-toggle-dot"></span><span>仅看主单</span>
+          </button>
+          <button type="button" class="board-toggle-chip board-related-toggle is-on" id="relatedBtn" aria-pressed="true" title="鼠标悬停任一卡片时高亮同源 Issue 家族">
+            <span class="board-toggle-dot"></span><span>同源高亮</span>
+          </button>
+          <button type="button" class="board-filter-reset" id="resetBtn" style="display:none">× 重置</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="board-empty-banner" id="emptyBanner" style="display:none"></div>
+
+    <div class="board-demo" id="boardCols"></div>
+  </div>
+</div>
+
+<script>
+  const DAY = 86400000;
+  const todayFloor = new Date().setHours(0, 0, 0, 0);
+  const fmtDay = (f) => {
+    const d = new Date(f);
+    const md = `${d.getMonth() + 1}月${d.getDate()}日`;
+    return f === todayFloor ? `今天·${md}` : md;
+  };
+  const cards = [
+    { id: 'YOU-41', title: '修复看板筛选与历史 updatedAt 污染', status: 'in_progress', kind: 'normal', depth: 0, day: todayFloor },
+    { id: 'YOU-42', title: '子单：issue-store 投影修复', status: 'in_progress', kind: 'delegate', depth: 1, day: todayFloor },
+    { id: 'YOU-40', title: '会话上下文窗口监测 v0.36.0', status: 'done', kind: 'normal', depth: 0, day: todayFloor },
+    { id: 'YOU-36', title: '待审核的旧任务（3 天前仍在审查中）', status: 'in_review', kind: 'handoff', depth: 0, day: todayFloor - 3 * DAY },
+    { id: 'YOU-31', title: '5 天前已完成任务（仅近7天/全部可见）', status: 'done', kind: 'fork', depth: 0, day: todayFloor - 5 * DAY },
+    { id: 'YOU-20', title: '12 天前已完成任务（仅全部/指定日可见）', status: 'done', kind: 'goal', depth: 0, day: todayFloor - 12 * DAY }
+  ];
+  const KINDS = [['all','全部'],['normal','普通'],['delegate','委派'],['handoff','接力'],['fork','Fork'],['goal','目标'],['meeting','会议']];
+  const COLS = [
+    ['todo', '待办', 'var(--issue-status-todo)'],
+    ['in_progress', '进行中', 'var(--issue-status-in-progress)'],
+    ['in_review', '审查中', 'var(--issue-status-in-review)'],
+    ['done', '已完成', 'var(--issue-status-done)']
+  ];
+
+  let state = { timeScope: 'today', selectedDay: todayFloor, query: '', rootOnly: false, kind: 'all', related: true };
+
+  function render() {
+    document.getElementById('stateReadout').textContent =
+      `timeScope=${state.timeScope} · selectedDay=${fmtDay(state.selectedDay)} · rootOnly=${state.rootOnly} · kind=${state.kind}`;
+
+    // 1. Time filter
+    const timeCards = cards.filter((c) => {
+      if (state.timeScope === 'active') return (c.status !== 'done' && c.status !== 'cancelled') || (c.status === 'done' && c.day === todayFloor);
+      if (state.timeScope === 'today') return c.day === todayFloor;
+      if (state.timeScope === '7d') return todayFloor - c.day <= 7 * DAY;
+      if (state.timeScope === 'day') return c.day === state.selectedDay;
+      return true;
+    });
+
+    // 2. Base filter (query + rootOnly)
+    const q = state.query.trim().toLowerCase();
+    const base = timeCards.filter((c) => {
+      if (state.rootOnly && c.depth > 0) return false;
+      if (q && !`${c.id} ${c.title}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+    const visible = state.kind === 'all' ? base : base.filter((c) => c.kind === state.kind);
+
+    // Count badge
+    document.getElementById('countBadge').textContent =
+      visible.length === timeCards.length ? `${timeCards.length} 卡片` : `${visible.length} / ${timeCards.length} 卡片`;
+
+    // Segmented scope buttons
+    document.querySelectorAll('.issues-scopes button').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.scope === state.timeScope);
+    });
+
+    // Search clear button
+    document.getElementById('searchClear').style.display = state.query ? '' : 'none';
+
+    // Pure day nav
+    const dayCounts = new Map();
+    for (const c of cards) dayCounts.set(c.day, (dayCounts.get(c.day) || 0) + 1);
+    const daySet = new Set([todayFloor, ...dayCounts.keys()]);
+    if (state.timeScope === 'day') daySet.add(state.selectedDay);
+    const sortedDays = [...daySet].sort((a, b) => b - a);
+
+    const dayNav = document.getElementById('dayNav');
+    dayNav.classList.toggle('is-active', state.timeScope === 'day');
+    const sel = document.getElementById('daySelect');
+    sel.innerHTML = '';
+    if (state.timeScope !== 'day' && state.timeScope !== 'today') {
+      const ph = document.createElement('option');
+      ph.value = '';
+      ph.textContent = '按日查看…';
+      ph.disabled = true;
+      ph.selected = true;
+      sel.appendChild(ph);
+      sel.classList.add('is-placeholder');
+    } else {
+      sel.classList.remove('is-placeholder');
+    }
+    for (const f of sortedDays) {
+      const opt = document.createElement('option');
+      opt.value = String(f);
+      const cnt = dayCounts.get(f) || 0;
+      opt.textContent = `${fmtDay(f)} · ${cnt}张`;
+      if ((state.timeScope === 'day' && state.selectedDay === f) || (state.timeScope === 'today' && f === todayFloor)) {
+        opt.selected = true;
+      }
+      sel.appendChild(opt);
+    }
+    document.getElementById('nextDayBtn').disabled = !(state.timeScope === 'day' && state.selectedDay < todayFloor);
+
+    // Kind pills
+    const kindBox = document.getElementById('kindPills');
+    kindBox.innerHTML = '';
+    for (const [key, label] of KINDS) {
+      const cnt = key === 'all' ? base.length : base.filter((c) => c.kind === key).length;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `board-type-pill kind-${key}${state.kind === key ? ' active' : ''}${cnt === 0 && state.kind !== key && key !== 'all' ? ' is-empty' : ''}`;
+      btn.innerHTML = `<span>${label}</span><span class="board-type-count">${cnt}</span>`;
+      btn.onclick = () => {
+        if (key !== 'all' && state.kind === key) { state.kind = 'all'; }
+        else {
+          state.kind = key;
+          if (key === 'delegate' && state.rootOnly) state.rootOnly = false;
+        }
+        render();
+      };
+      kindBox.appendChild(btn);
+    }
+
+    // Toggle chips + reset
+    const rootBtn = document.getElementById('rootOnlyBtn');
+    rootBtn.classList.toggle('is-on', state.rootOnly);
+    rootBtn.setAttribute('aria-pressed', String(state.rootOnly));
+    const relBtn = document.getElementById('relatedBtn');
+    relBtn.classList.toggle('is-on', state.related);
+    relBtn.setAttribute('aria-pressed', String(state.related));
+    const filtering = !!q || state.rootOnly || state.kind !== 'all';
+    document.getElementById('resetBtn').style.display = (filtering || state.timeScope !== 'today') ? '' : 'none';
+
+    // Empty banner
+    const banner = document.getElementById('emptyBanner');
+    if (visible.length === 0 && cards.length > 0) {
+      banner.style.display = 'flex';
+      if (timeCards.length === 0 && state.timeScope === 'day') {
+        banner.innerHTML = `<span><strong>${fmtDay(state.selectedDay)}</strong> 没有 Issue（工作区共有 ${cards.length} 张卡片）</span>
+          <div class="board-empty-actions">
+            <button class="board-empty-action is-primary" data-act="today">回到今天</button>
+            <button class="board-empty-action" data-act="active">查看活跃</button>
+            <button class="board-empty-action" data-act="all">查看全部</button>
+          </div>`;
+      } else {
+        banner.innerHTML = `<span>当前筛选条件下没有匹配的卡片（本范围共 ${timeCards.length} 张）</span>
+          <div class="board-empty-actions"><button class="board-empty-action is-primary" data-act="clear">清除筛选</button></div>`;
+      }
+      banner.querySelectorAll('button').forEach((b) => b.onclick = () => {
+        if (b.dataset.act === 'today') { state.timeScope = 'today'; state.selectedDay = todayFloor; }
+        else if (b.dataset.act === 'active') { state.timeScope = 'active'; }
+        else if (b.dataset.act === 'all') { state.timeScope = 'all'; }
+        else { state.query = ''; document.getElementById('searchInput').value = ''; state.rootOnly = false; state.kind = 'all'; }
+        render();
+      });
+    } else {
+      banner.style.display = 'none';
+    }
+
+    // Columns
+    const board = document.getElementById('boardCols');
+    board.innerHTML = '';
+    for (const [key, label, color] of COLS) {
+      const colItems = visible.filter((c) => c.status === key);
+      const col = document.createElement('section');
+      col.className = 'board-col';
+      col.innerHTML = `<div class="board-col-head"><span class="col-dot" style="background:${color}"></span><span>${label}</span><span class="col-count">${colItems.length}</span></div>`;
+      const body = document.createElement('div');
+      body.className = 'board-col-body';
+      if (!colItems.length) {
+        const emptyText = timeCards.length === 0 ? (state.timeScope === 'day' || state.timeScope === 'today' ? '这一天没有 Issue' : '暂无活跃 Issue') : filtering ? '没有匹配的卡片' : '空';
+        body.innerHTML = `<div class="demo-empty">${emptyText}</div>`;
+      } else {
+        for (const c of colItems) {
+          body.innerHTML += `<div class="demo-card is-${c.status}"><div class="demo-card-id">${c.id}</div><div class="demo-card-title">${c.title}</div><div class="demo-card-foot"><span>${c.kind}</span><span>${fmtDay(c.day)}</span></div></div>`;
+        }
+      }
+      col.appendChild(body);
+      board.appendChild(col);
+    }
+  }
+
+  document.querySelectorAll('.issues-scopes button').forEach((btn) => {
+    btn.onclick = () => {
+      state.timeScope = btn.dataset.scope;
+      if (state.timeScope === 'today') state.selectedDay = todayFloor;
+      render();
+    };
+  });
+  document.getElementById('prevDayBtn').onclick = () => {
+    const base = state.timeScope === 'day' ? state.selectedDay : todayFloor;
+    state.selectedDay = base - DAY;
+    state.timeScope = 'day';
+    render();
+  };
+  document.getElementById('nextDayBtn').onclick = () => {
+    if (state.timeScope !== 'day') return;
+    const next = Math.min(state.selectedDay + DAY, todayFloor);
+    state.selectedDay = next;
+    state.timeScope = next >= todayFloor ? 'today' : 'day';
+    render();
+  };
+  document.getElementById('daySelect').onchange = (e) => {
+    const floor = Number(e.target.value);
+    if (!Number.isFinite(floor)) return;
+    state.selectedDay = floor;
+    state.timeScope = floor === todayFloor ? 'today' : 'day';
+    render();
+  };
+  document.getElementById('searchInput').oninput = (e) => { state.query = e.target.value; render(); };
+  document.getElementById('searchClear').onclick = () => { state.query = ''; document.getElementById('searchInput').value = ''; render(); };
+  document.getElementById('rootOnlyBtn').onclick = () => {
+    state.rootOnly = !state.rootOnly;
+    if (state.rootOnly && state.kind === 'delegate') state.kind = 'all';
+    render();
+  };
+  document.getElementById('relatedBtn').onclick = () => { state.related = !state.related; render(); };
+  document.getElementById('resetBtn').onclick = () => {
+    state = { timeScope: 'today', selectedDay: todayFloor, query: '', rootOnly: false, kind: 'all', related: state.related };
+    document.getElementById('searchInput').value = '';
+    render();
+  };
+  document.getElementById('themeBtn').onclick = () => document.documentElement.classList.toggle('light');
+
+  render();
+</script>
+</body>
+</html>
