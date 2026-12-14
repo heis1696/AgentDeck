@@ -1,0 +1,388 @@
+import { constants as fsConstants, promises as fs } from 'node:fs'
+import type { BigIntStats } from 'node:fs'
+import path from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
+import { sanitizeGitOutput } from '../../shared/git-ui'
+import type { GitUiDiffData, GitUiDiffRequest, GitUiResult } from '../../shared/git-ui'
+import { sharedPathKey } from '../../shared/path-key'
+import type { ReadContext } from './status'
+
+const DIFF_MAX_BYTES = 256 * 1024
+const METADATA_MAX_BYTES = 128 * 1024
+const DIFF_OPTIONS = ['--no-ext-diff', '--no-textconv', '--no-color', '--no-renames']
+
+type GitReadResult = Awaited<ReturnType<ReadContext['git']>>
+type Failure = Extract<GitUiResult<never>, { ok: false }>
+
+function failure(code: Failure['code'], error: string): Failure {
+  return { ok: false, code, error: sanitizeGitOutput(error).slice(0, 2000) }
+}
+
+function gitFailure(result: GitReadResult): Failure {
+  return failure('git-failed', result.stderr.trim() || result.stdout.trim() || 'Git 命令执行失败')
+}
+
+function normalizeFile(file: unknown): string | null {
+  if (typeof file !== 'string' || !file || file.includes('\0') || Buffer.byteLength(file) > 32 * 1024) return null
+  const raw = file.replace(/\\/g, '/')
+  if (raw.startsWith('/') || raw.endsWith('/') || /^[a-zA-Z]:/.test(raw)) return null
+  const parts = raw.split('/')
+  if (parts.some((part) => part === '..' || /^\.git[. ]*$/i.test(part) || (process.platform === 'win32' && part.includes(':')))) return null
+  const normalized = parts.filter((part) => part && part !== '.').join('/')
+  return normalized || null
+}
+
+function inside(root: string, candidate: string): boolean {
+  const relative = path.relative(root, candidate)
+  return !relative || (!path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`))
+}
+
+interface FileIdentity {
+  realPath: string
+  stats: BigIntStats
+}
+
+async function inspectFile(root: string, file: string, captureIdentity = false): Promise<GitUiResult<{ exists: boolean; identity?: FileIdentity }>> {
+  const parts = file.split('/')
+  let current = root
+  for (let index = 0; index < parts.length; index++) {
+    current = path.join(current, parts[index])
+    let info
+    try {
+      info = captureIdentity ? await fs.lstat(current, { bigint: true }) : await fs.lstat(current)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { ok: true, data: { exists: false } }
+      if ((error as NodeJS.ErrnoException).code === 'ENOTDIR') return failure('bad-request', '文件路径包含非目录组件')
+      throw error
+    }
+    if (info.isSymbolicLink()) return failure('bad-request', '不支持通过符号链接读取差异')
+    const resolved = await fs.realpath(current)
+    const relative = path.relative(root, resolved)
+    if (!inside(root, resolved) || relative.split(path.sep).some((part) => /^\.git[. ]*$/i.test(part))) {
+      return failure('bad-request', '文件路径超出仓库或指向 Git 元数据')
+    }
+    if (index < parts.length - 1 && !info.isDirectory()) return failure('bad-request', '文件路径包含非目录组件')
+    if (index === parts.length - 1 && !info.isFile()) return failure('bad-request', '只能读取普通文件的差异')
+    if (index === parts.length - 1 && captureIdentity) {
+      if (sharedPathKey(current) !== sharedPathKey(resolved)) return failure('bad-request', '文件路径已发生变化')
+      const stats = info as BigIntStats
+      if (stats.ino === 0n) return failure('unsupported', '文件系统无法验证文件身份')
+      return { ok: true, data: { exists: true, identity: { realPath: resolved, stats } } }
+    }
+  }
+  return { ok: true, data: { exists: true } }
+}
+
+async function resolveRef(ctx: ReadContext, root: string, ref: unknown): Promise<GitUiResult<string>> {
+  if (typeof ref !== 'string' || !ref || ref.startsWith('-') || ref.includes('\0') || ref.length > 4096) {
+    return failure('bad-request', '提交引用无效')
+  }
+  const result = await ctx.git(['-C', root, 'rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`], { maxBytes: 4096 })
+  if (!result.ok || result.truncated) return failure('bad-request', '提交引用不存在或不是提交')
+  const oid = result.stdout.trim()
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(oid)) return failure('bad-request', '提交引用无法解析为唯一 SHA')
+  return { ok: true, data: oid }
+}
+
+async function checkIndexPath(ctx: ReadContext, root: string, file: string, literal: string): Promise<Failure | null> {
+  const result = await ctx.git(['-C', root, 'ls-files', '--stage', '--full-name', '-z', '--', literal], { maxBytes: METADATA_MAX_BYTES })
+  if (!result.ok) return gitFailure(result)
+  if (result.truncated) return failure('bad-request', '路径不是可安全读取的单个文件')
+  for (const entry of result.stdout.split('\0')) {
+    if (!entry) continue
+    const tab = entry.indexOf('\t')
+    if (tab < 0 || entry.slice(tab + 1) !== file || entry.startsWith('160000 ')) return failure('bad-request', '路径不是单个普通文件')
+  }
+  return null
+}
+
+async function checkTreePath(ctx: ReadContext, root: string, file: string, refs: string[]): Promise<Failure | null> {
+  for (const ref of refs) {
+    const result = await ctx.git(['-C', root, 'cat-file', '-t', `${ref}:${file}`], { maxBytes: 4096 })
+    if (result.truncated) return failure('git-failed', '无法读取 Git 对象类型')
+    if (!result.ok) {
+      if (result.code === 128) continue
+      return gitFailure(result)
+    }
+    if (result.stdout.trim() !== 'blob') return failure('bad-request', '路径不是单个普通文件')
+  }
+  return null
+}
+
+interface Numstat {
+  additions: number
+  deletions: number
+  binary: boolean
+  entries: number
+}
+
+function parseNumstat(raw: string, file: string, noIndex: boolean): GitUiResult<Numstat> {
+  const records = raw.split('\0')
+  const data: Numstat = { additions: 0, deletions: 0, binary: false, entries: 0 }
+  for (let index = 0; index < records.length; index++) {
+    const record = records[index]
+    if (!record) continue
+    const match = /^(\d+|-)\t(\d+|-)\t([\s\S]*)$/.exec(record)
+    if (!match) return failure('git-failed', '无法解析 Git 差异统计')
+    let reportedFile = match[3]
+    if (!reportedFile) {
+      const oldFile = records[++index]
+      reportedFile = records[++index]
+      if (!noIndex || oldFile !== '/dev/null' || !reportedFile) return failure('bad-request', '差异不是单文件')
+    }
+    if (reportedFile !== file) return failure('bad-request', '差异包含其他文件或目录')
+    data.entries++
+    if (match[1] === '-' || match[2] === '-') data.binary = true
+    else {
+      data.additions += Number(match[1])
+      data.deletions += Number(match[2])
+    }
+  }
+  return { ok: true, data }
+}
+
+function trimDiff(raw: string, truncated: boolean): { diff: string; truncated: boolean } {
+  const bytes = Buffer.from(raw, 'utf8')
+  if (bytes.length > DIFF_MAX_BYTES) {
+    raw = new StringDecoder('utf8').write(bytes.subarray(0, DIFF_MAX_BYTES))
+    truncated = true
+  }
+  if (truncated) {
+    const boundary = raw.lastIndexOf('\n')
+    if (boundary >= 0) raw = raw.slice(0, boundary + 1)
+  }
+  return { diff: raw, truncated }
+}
+
+function sameFileStats(first: BigIntStats, second: BigIntStats): boolean {
+  return second.isFile() && first.dev === second.dev && first.ino === second.ino && first.size === second.size &&
+    first.mode === second.mode && first.mtimeNs === second.mtimeNs && first.ctimeNs === second.ctimeNs
+}
+
+async function checkUntrackedIdentity(root: string, file: string, expected: FileIdentity): Promise<Failure | null> {
+  const checked = await inspectFile(root, file, true)
+  if (!checked.ok) return checked
+  const actual = checked.data.identity
+  if (!actual || sharedPathKey(actual.realPath) !== sharedPathKey(expected.realPath) || !sameFileStats(expected.stats, actual.stats)) {
+    return failure('bad-request', '未跟踪文件或路径已发生变化')
+  }
+  return null
+}
+
+function quoteDiffPath(file: string): string {
+  let result = '"'
+  for (const character of file) {
+    const code = character.codePointAt(0)!
+    if (character === '"' || character === '\\') result += `\\${character}`
+    else if (code < 32 || code === 127) result += `\\${code.toString(8).padStart(3, '0')}`
+    else result += character
+  }
+  return `${result}"`
+}
+
+async function readUntrackedDiff(root: string, file: string, filePath: string, expected: FileIdentity): Promise<GitUiResult<GitUiDiffData>> {
+  const initialError = await checkUntrackedIdentity(root, file, expected)
+  if (initialError) return initialError
+  if (expected.stats.size > BigInt(Number.MAX_SAFE_INTEGER)) return failure('unsupported', '文件过大，无法安全读取')
+  const handle = await fs.open(filePath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0))
+  try {
+    if (!sameFileStats(expected.stats, await handle.stat({ bigint: true }))) return failure('bad-request', '未跟踪文件或路径已发生变化')
+    const openedError = await checkUntrackedIdentity(root, file, expected)
+    if (openedError) return openedError
+
+    const size = Number(expected.stats.size)
+    const buffer = Buffer.allocUnsafe(64 * 1024)
+    let position = 0
+    let additions = 0
+    let lastByte = 0
+    let binary = false
+    while (position < size) {
+      const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - position), position)
+      if (!bytesRead) return failure('bad-request', '未跟踪文件读取期间发生变化')
+      for (let index = 0; index < bytesRead; index++) {
+        if (buffer[index] === 0) binary = true
+        if (buffer[index] === 10) additions++
+      }
+      lastByte = buffer[bytesRead - 1]
+      position += bytesRead
+    }
+    if (size && lastByte !== 10) additions++
+    if (!sameFileStats(expected.stats, await handle.stat({ bigint: true }))) return failure('bad-request', '未跟踪文件读取期间发生变化')
+
+    let diff = ''
+    let truncated = false
+    if (!binary) {
+      const parts: string[] = []
+      let outputBytes = 0
+      const append = (value: string): void => {
+        if (!value || truncated) return
+        const bytes = Buffer.from(value, 'utf8')
+        const remaining = DIFF_MAX_BYTES - outputBytes
+        if (bytes.length > remaining) {
+          const partial = new StringDecoder('utf8').write(bytes.subarray(0, remaining))
+          parts.push(partial)
+          outputBytes += Buffer.byteLength(partial)
+          truncated = true
+        } else {
+          parts.push(value)
+          outputBytes += bytes.length
+        }
+      }
+      const oldPath = quoteDiffPath(`a/${file}`)
+      const newPath = quoteDiffPath(`b/${file}`)
+      const mode = (expected.stats.mode & 0o111n) !== 0n ? '100755' : '100644'
+      append(`diff --git ${oldPath} ${newPath}\nnew file mode ${mode}\n`)
+      if (size) {
+        append(`--- /dev/null\n+++ ${newPath}\n@@ -0,0 +1,${additions} @@\n`)
+        position = 0
+        let lineStart = true
+        const decoder = new StringDecoder('utf8')
+        const appendContent = (value: string): void => {
+          if (!value || truncated) return
+          append(`${lineStart ? '+' : ''}${value.replace(/\n(?=[\s\S])/g, '\n+')}`)
+          lineStart = value.endsWith('\n')
+        }
+        while (position < size && !truncated) {
+          const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - position), position)
+          if (!bytesRead) return failure('bad-request', '未跟踪文件读取期间发生变化')
+          position += bytesRead
+          appendContent(decoder.write(buffer.subarray(0, bytesRead)))
+        }
+        if (!truncated) {
+          appendContent(decoder.end())
+          if (lastByte !== 10) append('\n\\ No newline at end of file\n')
+        }
+      }
+      const bounded = trimDiff(parts.join(''), truncated)
+      diff = bounded.diff
+      truncated = bounded.truncated
+    }
+    if (!sameFileStats(expected.stats, await handle.stat({ bigint: true }))) return failure('bad-request', '未跟踪文件读取期间发生变化')
+    const finalError = await checkUntrackedIdentity(root, file, expected)
+    if (finalError) return finalError
+    return {
+      ok: true,
+      data: {
+        file,
+        scope: 'untracked',
+        additions: binary ? 0 : additions,
+        deletions: 0,
+        diff,
+        binary,
+        truncated,
+        empty: false,
+        ...(binary ? { note: '二进制文件无法显示文本差异' } : truncated ? { note: '差异内容超过上限，行数为完整统计' } : {})
+      }
+    }
+  } finally {
+    await handle.close()
+  }
+}
+
+export async function getDiff(ctx: ReadContext, input: GitUiDiffRequest): Promise<GitUiResult<GitUiDiffData>> {
+  try {
+    if (ctx.ownership === 'not-a-repo') return failure('not-a-repo', '当前目录不是 Git 仓库')
+    if (!input || typeof input.dir !== 'string' || !input.dir) return failure('bad-request', '工作区目录无效')
+    if (!['unstaged', 'staged', 'untracked', 'commit', 'range'].includes(input.scope)) return failure('bad-request', '差异范围无效')
+    const file = normalizeFile(input.file)
+    if (!file) return failure('bad-request', '文件路径必须是仓库内的单个相对路径')
+    const [contextDir, requestedDir] = await Promise.all([fs.realpath(ctx.dir), fs.realpath(input.dir)])
+    if (sharedPathKey(contextDir) !== sharedPathKey(requestedDir)) return failure('dir-not-allowed', '请求目录与已授权目录不一致')
+    const top = await ctx.git(['rev-parse', '--path-format=absolute', '--show-toplevel'], { maxBytes: 64 * 1024 })
+    if (!top.ok || top.truncated) return gitFailure(top)
+    const topPath = top.stdout.replace(/\r?\n$/, '')
+    if (!path.isAbsolute(topPath)) return failure('git-failed', '无法确定仓库根目录')
+    const root = await fs.realpath(topPath)
+    if (!inside(root, contextDir)) return failure('dir-not-allowed', '工作区不在仓库内')
+    const filePath = path.resolve(root, ...file.split('/'))
+    if (!inside(root, filePath)) return failure('bad-request', '文件路径超出仓库')
+    const inspected = await inspectFile(root, file, input.scope === 'untracked')
+    if (!inspected.ok) return inspected
+    if (input.scope === 'untracked' && !inspected.data.exists) return failure('not-found', '未跟踪文件不存在')
+
+    const literal = `:(top,literal)${file}`
+    const revisions: string[] = []
+    const trees: string[] = []
+    if (input.scope === 'commit' || input.scope === 'range') {
+      const base = await resolveRef(ctx, root, input.baseRef)
+      if (!base.ok) return base
+      revisions.push(base.data)
+      trees.push(base.data)
+      if (input.scope === 'commit') trees.push(`${base.data}^1`)
+      else {
+        const target = await resolveRef(ctx, root, input.targetRef)
+        if (!target.ok) return target
+        revisions.push(target.data)
+        trees.push(target.data)
+      }
+    } else if (input.scope === 'staged') {
+      trees.push('HEAD')
+    }
+    if (input.scope === 'staged' || input.scope === 'unstaged') {
+      const indexError = await checkIndexPath(ctx, root, file, literal)
+      if (indexError) return indexError
+    }
+    const treeError = await checkTreePath(ctx, root, file, trees)
+    if (treeError) return treeError
+    const noIndex = input.scope === 'untracked'
+    if (noIndex) {
+      const untracked = await ctx.git(['-C', root, 'ls-files', '--others', '--exclude-standard', '--full-name', '-z', '--', literal], { maxBytes: METADATA_MAX_BYTES })
+      if (!untracked.ok) return gitFailure(untracked)
+      if (untracked.truncated || !untracked.stdout.split('\0').includes(file)) return failure('bad-request', '所选文件不是未跟踪文件')
+      if (!inspected.data.identity) return failure('bad-request', '无法验证未跟踪文件身份')
+      return await readUntrackedDiff(root, file, filePath, inspected.data.identity)
+    }
+
+    const prefix = ['-C', root]
+    if (input.scope === 'commit') prefix.push('diff-tree', '--root', '-m', '--first-parent', '--no-commit-id', '-r')
+    else {
+      prefix.push('diff')
+      if (input.scope === 'staged') prefix.push('--cached')
+    }
+    prefix.push(...DIFF_OPTIONS)
+    const tail = [...revisions, '--', literal]
+    const stats = await ctx.git([...prefix, '--numstat', '-z', ...tail], { maxBytes: METADATA_MAX_BYTES })
+    if (stats.truncated || !stats.ok) return gitFailure(stats)
+    const counts = parseNumstat(stats.stdout, file, false)
+    if (!counts.ok) return counts
+    const checked = await inspectFile(root, file)
+    if (!checked.ok) return checked
+    if (!counts.data.entries || counts.data.binary) {
+      return {
+        ok: true,
+        data: {
+          file,
+          scope: input.scope,
+          additions: counts.data.additions,
+          deletions: counts.data.deletions,
+          diff: '',
+          binary: counts.data.binary,
+          truncated: false,
+          empty: !counts.data.entries,
+          ...(counts.data.binary ? { note: '二进制文件无法显示文本差异' } : {})
+        }
+      }
+    }
+    const patch = await ctx.git([...prefix, '--patch', ...tail], { maxBytes: DIFF_MAX_BYTES })
+    if (!patch.ok && !patch.truncated) return gitFailure(patch)
+    const finalCheck = await inspectFile(root, file)
+    if (!finalCheck.ok) return finalCheck
+    const bounded = trimDiff(patch.stdout, patch.truncated)
+    return {
+      ok: true,
+      data: {
+        file,
+        scope: input.scope,
+        additions: counts.data.additions,
+        deletions: counts.data.deletions,
+        diff: bounded.diff,
+        binary: false,
+        truncated: bounded.truncated,
+        empty: false,
+        ...(bounded.truncated ? { note: '差异内容超过上限，行数为完整统计' } : {})
+      }
+    }
+  } catch (error) {
+    return failure('git-failed', error instanceof Error ? error.message : String(error))
+  }
+}

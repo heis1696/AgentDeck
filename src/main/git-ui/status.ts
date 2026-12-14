@@ -1,0 +1,251 @@
+import path from 'node:path'
+import { parsePorcelainV2Z, sanitizeGitOutput } from '../../shared/git-ui'
+import type {
+  GitActiveTaskBadge,
+  GitBranchSummary,
+  GitConflictKind,
+  GitDirOwnership,
+  GitRepoSummaryItem,
+  GitUiResult,
+  GitWorkbenchStatus,
+  ParsedPorcelainV2
+} from '../../shared/git-ui'
+import { sharedPathKey } from '../../shared/path-key'
+
+export interface ReadContext {
+  dir: string
+  repoDir: string
+  ownership: GitDirOwnership
+  activeTasks: GitActiveTaskBadge[]
+  managedTask?: GitWorkbenchStatus['managedTask']
+  conflictKind?: GitConflictKind
+  pendingIntegrationCount: number
+  git: (args: string[], opts?: { maxBytes?: number }) => Promise<{
+    ok: boolean
+    stdout: string
+    stderr: string
+    truncated: boolean
+    code: number | null
+  }>
+}
+
+const STATUS_MAX_BYTES = 32 * 1024 * 1024
+const BRANCH_MAX_BYTES = 2 * 1024 * 1024
+const REPO_CONCURRENCY = 4
+
+type GitReadResult = Awaited<ReturnType<ReadContext['git']>>
+
+let activeReads = 0
+const readQueue: Array<() => void> = []
+
+async function runRead(ctx: ReadContext, args: string[], opts: { maxBytes: number }): Promise<GitReadResult> {
+  await new Promise<void>((resolve) => {
+    if (activeReads < REPO_CONCURRENCY) {
+      activeReads++
+      resolve()
+    } else {
+      readQueue.push(resolve)
+    }
+  })
+  try {
+    return await ctx.git(args, opts)
+  } finally {
+    const next = readQueue.shift()
+    if (next) next()
+    else activeReads--
+  }
+}
+
+function gitError(result: GitReadResult): string {
+  return sanitizeGitOutput(result.stderr.trim() || result.stdout.trim() || 'Git 命令执行失败').slice(0, 2000)
+}
+
+function completeStatusOutput(raw: string, truncated: boolean): string {
+  if (!truncated) return raw
+  const end = raw.lastIndexOf('\0')
+  if (end < 0) return ''
+  const complete = raw.slice(0, end + 1)
+  let offset = 0
+  while (offset < complete.length) {
+    const next = complete.indexOf('\0', offset)
+    if (next < 0) break
+    if (complete.startsWith('2 ', offset)) {
+      const originalEnd = complete.indexOf('\0', next + 1)
+      if (originalEnd < 0) return complete.slice(0, offset)
+      offset = originalEnd + 1
+    } else {
+      offset = next + 1
+    }
+  }
+  return complete
+}
+
+async function readStatus(ctx: ReadContext): Promise<GitUiResult<{ parsed: ParsedPorcelainV2; raw: string; sourceTruncated: boolean }>> {
+  if (ctx.ownership === 'not-a-repo') return { ok: false, code: 'not-a-repo', error: '当前目录不是 Git 仓库' }
+  const result = await runRead(ctx, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=normal'], { maxBytes: STATUS_MAX_BYTES })
+  if ((!result.ok && !result.truncated) || !result.stdout) return { ok: false, code: 'git-failed', error: gitError(result) }
+  const raw = completeStatusOutput(result.stdout, result.truncated)
+  const parsed = parsePorcelainV2Z(raw, 2000)
+  if (!parsed.headSha && !parsed.unborn) return { ok: false, code: 'git-failed', error: '无法读取完整的 Git 分支状态' }
+  parsed.truncated ||= result.truncated
+  return { ok: true, data: { parsed, raw, sourceTruncated: result.truncated } }
+}
+
+function parseBranches(raw: string, parsed: ParsedPorcelainV2, truncated: boolean): GitBranchSummary[] {
+  const lines = raw.split('\n')
+  if (truncated && !raw.endsWith('\n')) lines.pop()
+  const branches: GitBranchSummary[] = []
+  for (const line of lines) {
+    if (!line) continue
+    const [name, head, upstream, track, direction] = line.split('\0')
+    if (!name || direction === undefined) continue
+    const numbers = (track.match(/\d+/g) || []).map(Number)
+    let ahead = 0
+    let behind = 0
+    if (direction === '<>') {
+      ahead = numbers[0] || 0
+      behind = numbers[1] || 0
+    } else if (direction === '>') {
+      ahead = numbers[0] || 0
+    } else if (direction === '<') {
+      behind = numbers[0] || 0
+    }
+    const current = head === '*'
+    branches.push({
+      name,
+      current,
+      ...(upstream ? { upstream } : {}),
+      ahead: current ? parsed.ahead : ahead,
+      behind: current ? parsed.behind : behind,
+      isIntegration: name.startsWith('agentdeck/task-')
+    })
+  }
+  if (parsed.unborn && parsed.branch && !branches.some((branch) => branch.name === parsed.branch)) {
+    branches.unshift({ name: parsed.branch, current: true, ahead: 0, behind: 0, isIntegration: parsed.branch.startsWith('agentdeck/task-') })
+  }
+  return branches
+}
+
+export async function getStatus(ctx: ReadContext): Promise<GitUiResult<GitWorkbenchStatus>> {
+  try {
+    const status = await readStatus(ctx)
+    if (!status.ok) return status
+    const { parsed } = status.data
+    const [branchResult, commitResult] = await Promise.all([
+      runRead(ctx, ['for-each-ref', '--format=%(refname:lstrip=2)%00%(HEAD)%00%(upstream:short)%00%(upstream:track)%00%(upstream:trackshort)%00', 'refs/heads/'], { maxBytes: BRANCH_MAX_BYTES }),
+      parsed.unborn ? Promise.resolve(null) : runRead(ctx, ['log', '-1', '--format=%H%x00%h%x00%s%x00%an%x00%aI'], { maxBytes: 64 * 1024 })
+    ])
+    if (!branchResult.ok && !branchResult.truncated) return { ok: false, code: 'git-failed', error: gitError(branchResult) }
+    if (commitResult && (!commitResult.ok || commitResult.truncated)) return { ok: false, code: 'git-failed', error: gitError(commitResult) }
+    const commitFields = commitResult?.stdout.replace(/\r?\n$/, '').split('\0')
+    if (commitResult && (!commitFields || commitFields.length < 5 || !commitFields[0])) {
+      return { ok: false, code: 'git-failed', error: '无法读取最近提交' }
+    }
+    const readOnlyReason = ctx.ownership === 'readonly-managed'
+      ? '托管工作树只读'
+      : ctx.ownership === 'locked-by-task' ? '工作区被活跃任务占用' : undefined
+    return {
+      ok: true,
+      data: {
+        dir: ctx.dir,
+        repoDir: ctx.repoDir,
+        ownership: ctx.ownership,
+        ...(readOnlyReason ? { readOnlyReason } : {}),
+        activeTasks: ctx.activeTasks,
+        ...parsed,
+        truncated: parsed.truncated || branchResult.truncated,
+        ...(ctx.conflictKind ? { conflictKind: ctx.conflictKind } : {}),
+        branches: parseBranches(branchResult.stdout, parsed, branchResult.truncated),
+        ...(commitFields ? { lastCommit: { hash: commitFields[0], shortHash: commitFields[1], subject: commitFields[2], author: commitFields[3], when: commitFields[4] } } : {}),
+        ...(ctx.managedTask ? { managedTask: ctx.managedTask } : {})
+      }
+    }
+  } catch (error) {
+    return { ok: false, code: 'git-failed', error: sanitizeGitOutput(error instanceof Error ? error.message : String(error)).slice(0, 2000) }
+  }
+}
+
+function statusCounts(raw: string): { staged: number; unstaged: number; untracked: number; conflicted: number } {
+  const counts = { staged: 0, unstaged: 0, untracked: 0, conflicted: 0 }
+  const records = raw.split('\0')
+  for (let index = 0; index < records.length; index++) {
+    const record = records[index]
+    const kind = record[0]
+    if (kind !== '?' && kind !== '1' && kind !== '2' && kind !== 'u') continue
+    const fieldCount = kind === '?' ? 1 : kind === '1' ? 8 : kind === '2' ? 9 : 10
+    let position = 0
+    for (let field = 0; field < fieldCount; field++) {
+      position = record.indexOf(' ', position)
+      if (position < 0) break
+      position++
+    }
+    if (kind === '2') index++
+    if (position < 0) continue
+    const file = record.slice(position).replace(/\\/g, '/').replace(/\/+$/, '')
+    if (!file || file === '.agentdeck-worktrees' || file.startsWith('.agentdeck-worktrees/') || file === '.agentdeck-reports' || file.startsWith('.agentdeck-reports/')) continue
+    if (kind === '?') {
+      counts.untracked++
+    } else if (kind === 'u') {
+      counts.unstaged++
+      counts.conflicted++
+    } else {
+      const xy = record.slice(2, 4)
+      if ('MADRCUT'.includes(xy[0] || '.')) counts.staged++
+      if ('MADRCUT'.includes(xy[1] || '.')) counts.unstaged++
+    }
+  }
+  return counts
+}
+
+export async function listRepos(contexts: ReadContext[]): Promise<GitUiResult<GitRepoSummaryItem[]>> {
+  try {
+    const unique = new Map<string, ReadContext>()
+    for (const ctx of contexts) {
+      const key = sharedPathKey(ctx.repoDir || ctx.dir)
+      const existing = unique.get(key)
+      if (!existing || (sharedPathKey(ctx.dir) === key && sharedPathKey(existing.dir) !== key)) unique.set(key, ctx)
+    }
+    const repos = [...unique.values()]
+    const results: GitRepoSummaryItem[] = new Array(repos.length)
+    let next = 0
+    let failure: Extract<GitUiResult<never>, { ok: false }> | undefined
+    await Promise.all(Array.from({ length: Math.min(REPO_CONCURRENCY, repos.length) }, async () => {
+      while (next < repos.length && !failure) {
+        const index = next++
+        const ctx = repos[index]
+        const repoDir = ctx.repoDir || ctx.dir
+        const base = {
+          repoDir,
+          name: path.basename(path.resolve(repoDir)) || repoDir,
+          pendingIntegrationCount: ctx.pendingIntegrationCount,
+          activeTaskCount: ctx.activeTasks.length,
+          ...(ctx.conflictKind ? { conflictKind: ctx.conflictKind } : {})
+        }
+        if (ctx.ownership === 'not-a-repo') {
+          results[index] = { ...base, isRepo: false, ahead: 0, behind: 0, staged: 0, unstaged: 0, untracked: 0, conflicted: 0 }
+          continue
+        }
+        const status = await readStatus(ctx)
+        if (!status.ok) {
+          failure = status
+          continue
+        }
+        const { parsed, raw, sourceTruncated } = status.data
+        if (sourceTruncated) {
+          failure = { ok: false, code: 'git-failed', error: '仓库状态输出超过大小上限，无法提供完整摘要' }
+          continue
+        }
+        const counts = parsed.truncated ? statusCounts(raw) : {
+          staged: parsed.staged.length,
+          unstaged: parsed.unstaged.length,
+          untracked: parsed.untracked.length,
+          conflicted: parsed.conflictFiles.length
+        }
+        results[index] = { ...base, isRepo: true, branch: parsed.branch, detached: parsed.detached, ahead: parsed.ahead, behind: parsed.behind, ...counts }
+      }
+    }))
+    return failure || { ok: true, data: results }
+  } catch (error) {
+    return { ok: false, code: 'git-failed', error: sanitizeGitOutput(error instanceof Error ? error.message : String(error)).slice(0, 2000) }
+  }
+}
