@@ -6,7 +6,7 @@ import type { Task } from '../../../../shared/types'
 import { sharedPathKey } from '../../../../shared/path-key'
 import { bridge, getGitUiBridge, gitUiUnsupported, subscribeAgentsUpdated, type AgentInfo } from '../../api'
 import { ui } from '../../ui/interaction-center'
-import { cancel, Protection, showError, type GitActions } from './controls'
+import { cancel, expectedRevision, Protection, sameRevision, showError, type GitActions } from './controls'
 import { ConflictBanner } from './ConflictBanner'
 import { GitDiffViewer } from './GitDiffViewer'
 import { GitOutputDrawer } from './GitOutputDrawer'
@@ -85,7 +85,7 @@ function Workbench({ recentWorkspaces, tasks, onOpenTask, onAddWorkspace, api, t
 
   const refreshRepos = () => setReload(value => value + 1)
   if (!location) return <div className="gw-empty" role="status">{listHint} <button className="btn" onClick={addRepo}>+ 添加</button> <button className="btn" onClick={refreshRepos}>刷新</button></div>
-  return <Repository key={location.dir} api={api} location={location} repos={repos} refreshRepos={refreshRepos} addRepo={addRepo}
+  return <Repository key={location.dir} api={api} location={location} repos={repos} refreshRepos={refreshRepos} reload={reload} addRepo={addRepo}
     onRepo={dir => setLocation({ dir })} onOpenTask={onOpenTask}
     choice={{ agents, agentId: agents.some(agent => agent.id === agentId) ? agentId : '', onAgent: setAgentId }} />
 }
@@ -129,12 +129,12 @@ function Preview({ actions, request, revision }: { actions: GitActions; request?
   const current = result?.key === key ? result : undefined
   return <GitDiffViewer data={current?.data} hint={current?.hint || (request && !current ? '正在读取差异…' : undefined)}
     canApplyHunk={!!request && revision.ownership === 'writable-main' && !revision.conflictFiles.includes(request.file) && typeof api.applyHunk === 'function'}
-    hunkBusy={actions.busy || current?.revision !== revision} onApplyHunk={async (action, hunkIndex, expectedHunkHeader) => {
+    hunkBusy={actions.busy || current?.revision !== revision} onApplyHunk={async (action, hunkIndex, expectedHunkHeader, expectedHunkHash) => {
       if (!request) return
       const { dir, file, scope } = request
       if (scope !== 'staged' && scope !== 'unstaged') return
       if (action === 'discard' && !await actions.confirm('丢弃此块？', `${file}\n${expectedHunkHeader}\n仅恢复此改动块，操作无法撤销。`, '丢弃')) return
-      await actions.run(() => api.applyHunk({ dir, file, scope, action, hunkIndex, expectedHunkHeader, expectedHeadSha: revision.headSha }))
+      await actions.run(() => api.applyHunk({ dir, file, scope, action, hunkIndex, expectedHunkHeader, expectedHunkHash, ...expectedRevision(revision) }))
     }} />
 }
 
@@ -147,13 +147,14 @@ interface RepositoryProps {
   onRepo: (dir: string) => void
   onOpenTask: (id: string) => void
   refreshRepos: () => void
+  reload: number
 }
 
 function changeCount(status: GitWorkbenchStatus) {
   return status.staged.length + status.unstaged.length + status.untracked.length + status.conflictFiles.length
 }
 
-function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshRepos, addRepo }: RepositoryProps) {
+function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshRepos, reload, addRepo }: RepositoryProps) {
   const { dir } = location
   const [status, setStatus] = useState<GitWorkbenchStatus>()
   const [reviews, setReviews] = useState<GitIntegrationsData>()
@@ -162,6 +163,11 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
   const [mode, setMode] = useState(location.mode)
   const [logFile, setLogFile] = useState<GitUiDiffRequest>()
   const [stashDiff, setStashDiff] = useState<GitUiDiffData>()
+  const stashPreviewSeq = useRef(0)
+  function invalidateStash() {
+    setStashDiff(undefined)
+    return ++stashPreviewSeq.current
+  }
   const refs = useRepoRefs(api, status)
   const sidebar = useSplitSize('sidebar')
   const upper = useSplitSize('upper')
@@ -205,7 +211,7 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
     void refresh()
     const focus = () => { if (Date.now() - lastRefresh.current >= 3000) void refresh() }
     window.addEventListener('focus', focus)
-    return () => { mounted.current = false; sequence.current++; window.removeEventListener('focus', focus) }
+    return () => { mounted.current = false; sequence.current++; stashPreviewSeq.current++; window.removeEventListener('focus', focus) }
   }, [refresh])
   useEffect(() => api.onChanged(event => {
     if (!running.current && sharedPathKey(event.repoDir) === sharedPathKey(repoDir)) void refresh()
@@ -215,8 +221,8 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
     const current = latestStatus.current
     if (!mounted.current || running.current || !current || current.ownership === 'not-a-repo') return
     if (!readOnly && current.ownership !== 'writable-main') return
-    if (!readOnly && current.headSha !== status?.headSha) { ui.toast.error('当前提交已变化，请重新操作'); return }
-    if (!readOnly) setStashDiff(undefined)
+    if (!readOnly && (!status || !sameRevision(current, status))) { ui.toast.error('当前分支或提交已变化，请重新操作'); return }
+    if (!readOnly) invalidateStash()
     running.current = true; setBusy(true)
     try {
       const result = await call()
@@ -236,10 +242,16 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
     const task = await run(() => api.dispatchAgent({ ...input, dir, agentId: choice.agentId || undefined }), { readOnly })
     if (task) { ui.toast.success(`已派发：${task.title}`); onOpenTask(task.taskId) }
   }
-  const commands = useRepoCommands(status, api, run, setStashDiff)
+  const commands = useRepoCommands(status, api, run, latestStatus, invalidateStash, (id, data, error) => {
+    if (!mounted.current || id !== stashPreviewSeq.current) return
+    if (data?.diff) setStashDiff(data.diff)
+    else if (data) ui.toast.info(data.summary || '暂无贮藏差异')
+    else showError(error)
+  })
   const actions: GitActions = { ...commands, api, busy, choice, run, dispatch, onOpenTask }
 
   async function sync(op: GitSyncInput['op']) {
+    if (op === 'pull' && !await commands.confirmIfActive('拉取远端改动？', `Pull (${pullMode}) 将更新当前分支和工作区。`, '拉取')) return
     const opId = crypto.randomUUID()
     setSyncId(opId)
     const result = await run(() => api.sync({ dir, op, opId, ...(op === 'pull' ? { pullMode } : {}),
@@ -261,11 +273,11 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
       (!location.focusBranch || item.branch === location.focusBranch)) || items.find(item => item.taskId === location.focusTaskId)
       : items.find(item => item.needsMerge) || items[0]
   function selectReview(item: GitIntegrationWorktreeItem) {
-    setStashDiff(undefined)
+    invalidateStash()
     setMode('integrations'); setReviewId(reviewKey(item)); setReviewFile(undefined)
   }
   function workingTree(file?: string) {
-    setStashDiff(undefined)
+    invalidateStash()
     if (status?.ownership === 'readonly-managed' && !file) { onRepo(repoDir); return }
     setMode('working-tree'); setSelected(file ? { file, scope: 'unstaged' } : undefined)
   }
@@ -315,8 +327,8 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
         <button className="gw-btn" disabled={disabled} onClick={() => commands.createBranch()}>+ 分支</button>
         <button className="gw-btn" disabled={disabled} onClick={event => open(event, [
           { label: '保存贮藏…', action: () => commands.open('stash') }, { divider: true },
-          { label: '应用最新贮藏 (Apply)', disabled: !refs.stashes.length, action: () => void commands.stash('apply', 'stash@{0}') },
-          { label: '弹出最新贮藏 (Pop)', disabled: !refs.stashes.length, action: () => void commands.stash('pop', 'stash@{0}') }
+          { label: '应用最新贮藏 (Apply)', disabled: !refs.stashes.length, action: () => void commands.stash('apply', 'stash@{0}', refs.stashes[0]?.sha) },
+          { label: '弹出最新贮藏 (Pop)', disabled: !refs.stashes.length, action: () => void commands.stash('pop', 'stash@{0}', refs.stashes[0]?.sha) }
         ])}>📦 Stash ▾</button>
       </div>
       <div className="gw-spacer" />
@@ -333,7 +345,7 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
       <main className="gw-workspace">
         <div className="gw-modebar">
           {tabs.map(([key, title, count]) => <button key={key} className={`gw-tab${mode === key ? ' active' : ''}`} aria-pressed={mode === key}
-            onClick={() => { setStashDiff(undefined); setMode(key) }}>{title}{count !== undefined && <span className="badge">{count}</span>}</button>)}
+            onClick={() => { invalidateStash(); setMode(key) }}>{title}{count !== undefined && <span className="badge">{count}</span>}</button>)}
           <span className="gw-spacer" /><span className="gw-faint gw-clip">提示：支持 Ctrl/Shift 多选文件 · 右键快捷菜单 · 拖动分割线调大小</span>
         </div>
         {reviewError && <div className="gw-notice">{reviewError}</div>}
@@ -342,13 +354,13 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
           <div className="gw-content">
             <section className="gw-upper" style={{ height: `${upper.size}%` }}>
               {mode === 'log' && <LogGraphPane status={status} actions={actions} branches={refs.localBranches}
-                onPreview={input => { setLogFile(input); setStashDiff(undefined) }} />}
+                reload={reload} onSelect={invalidateStash} onPreview={setLogFile} />}
               <div className="gw-working" hidden={mode !== 'working-tree'}>
-                <WorkingTreePane status={status} actions={actions} selected={working} onSelect={input => { setStashDiff(undefined); setSelected(input) }} />
+                <WorkingTreePane status={status} actions={actions} selected={working} onSelect={input => { invalidateStash(); setSelected(input) }} />
               </div>
               {reviewing && <IntegrationReviewPane key={review && `${reviewKey(review)}:${review.sourceSha}:${review.targetSha}:${reviews?.mainDirty}`}
                 status={status} actions={actions} item={review} mainDirty={!!reviews?.mainDirty} file={file}
-                onSelect={path => { setStashDiff(undefined); setReviewFile(path) }} onWorkingTree={workingTree} />}
+                onSelect={path => { invalidateStash(); setReviewFile(path) }} onWorkingTree={workingTree} />}
             </section>
             <div {...upper.splitter} />
             {stashDiff ? <GitDiffViewer data={stashDiff} /> : <Preview actions={actions} request={request} revision={status} />}

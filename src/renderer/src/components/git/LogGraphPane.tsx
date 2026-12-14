@@ -6,7 +6,7 @@ import type {
 } from '../../../../shared/git-ui'
 import { sharedPathKey } from '../../../../shared/path-key'
 import { ui } from '../../ui/interaction-center'
-import type { GitActions } from './controls'
+import { expectedRevision, type GitActions } from './controls'
 import { useGitMenu, type GitMenuItem } from './GitContextMenu'
 import { GitFileList } from './GitFileList'
 import { useSplitSize } from './useSplitSizes'
@@ -15,17 +15,21 @@ interface Props {
   status: GitWorkbenchStatus
   actions: GitActions
   branches: GitBranchSummary[]
+  reload: number
+  onSelect: () => void
   onPreview: (request?: GitUiDiffRequest) => void
 }
 
 interface LogState {
   commits: GitLogCommit[]
+  snapshotTips?: string[]
   nextSkip: number
   hasMore: boolean
   loading: boolean
   error?: string
 }
 
+const MERGE_HINT = '合并提交暂不支持直接拣选/还原'
 const PAGE_SIZE = 200
 const ROW_HEIGHT = 30
 const OVERSCAN = 15
@@ -78,7 +82,7 @@ function CommitGraph({ lane, width, head }: { lane: CommitLaneRow; width: number
   </svg>
 }
 
-export function LogGraphPane({ status, actions, branches, onPreview }: Props) {
+export function LogGraphPane({ status, actions, branches, reload, onSelect, onPreview }: Props) {
   const { api } = actions
   const { size, splitter } = useSplitSize('log')
   const { open, menu } = useGitMenu()
@@ -114,7 +118,13 @@ export function LogGraphPane({ status, actions, branches, onPreview }: Props) {
     previewRef.current(undefined)
   }
 
+  function chooseCommit(hash: string) {
+    onSelect()
+    selectCommit(hash)
+  }
+
   function invalidateSearch() {
+    onSelect()
     logSequence.current++
     loadingRef.current = true
     selectCommit('')
@@ -175,8 +185,8 @@ export function LogGraphPane({ status, actions, branches, onPreview }: Props) {
           selectCommit('')
           return
         }
-        const { commits, nextSkip, hasMore } = result.data
-        setLog({ commits, nextSkip, hasMore: hasMore && nextSkip > 0, loading: false })
+        const { commits, nextSkip, hasMore, snapshotTips } = result.data
+        setLog({ commits, snapshotTips, nextSkip, hasMore: hasMore && nextSkip > 0, loading: false })
         selectCommit(commits.some(commit => commit.hash === previous) ? previous : commits[0]?.hash || '')
       } catch (error) {
         if (sequence !== logSequence.current) return
@@ -188,7 +198,7 @@ export function LogGraphPane({ status, actions, branches, onPreview }: Props) {
     }
     const timer = window.setTimeout(() => { void load() }, query.trim() ? 250 : 0)
     return () => { window.clearTimeout(timer); logSequence.current++ }
-  }, [api, status.dir, status.headSha, status.branch, scope, query, searchKey, revision])
+  }, [api, status.dir, status.headSha, status.branch, status.detached, scope, query, searchKey, revision, reload])
 
   useEffect(() => {
     const sequence = ++detailSequence.current
@@ -217,7 +227,7 @@ export function LogGraphPane({ status, actions, branches, onPreview }: Props) {
     const skip = log.nextSkip
     setLog(previous => ({ ...previous, loading: true, error: undefined }))
     try {
-      const result = await api.log({ dir: status.dir, scope, limit: PAGE_SIZE, skip, query: query.trim() || undefined })
+      const result = await api.log({ dir: status.dir, scope, limit: PAGE_SIZE, skip, snapshotTips: log.snapshotTips, query: query.trim() || undefined })
       if (sequence !== logSequence.current) return
       if (!result.ok) {
         setLog(previous => ({ ...previous, loading: false, error: result.error }))
@@ -232,6 +242,7 @@ export function LogGraphPane({ status, actions, branches, onPreview }: Props) {
           return true
         })
         return {
+          snapshotTips: previous.snapshotTips,
           commits: [...previous.commits, ...appended],
           nextSkip: result.data.nextSkip,
           hasMore: result.data.hasMore && result.data.nextSkip > skip,
@@ -263,6 +274,7 @@ export function LogGraphPane({ status, actions, branches, onPreview }: Props) {
   }
 
   async function commitOp(op: 'checkout' | 'cherry-pick' | 'revert', commit: GitLogCommit) {
+    if (op !== 'checkout' && commit.parents.length > 1) return
     const shortHash = commit.shortHash || commit.hash.slice(0, 7)
     const prompts = {
       checkout: ['检出此提交？', `将检出 ${shortHash} 并进入分离 HEAD 状态。`, '检出'],
@@ -272,7 +284,7 @@ export function LogGraphPane({ status, actions, branches, onPreview }: Props) {
     const [title, body, confirmText] = prompts[op]
     if (!await actions.confirm(title, body, confirmText)) return
     const result = await actions.run(() => api.commitOp({
-      dir: status.dir, op, commitSha: commit.hash, expectedHeadSha: status.headSha || undefined
+      dir: status.dir, op, commitSha: commit.hash, ...expectedRevision(status)
     }))
     if (result) ui.toast.success(result.summary)
   }
@@ -282,13 +294,14 @@ export function LogGraphPane({ status, actions, branches, onPreview }: Props) {
   }
 
   function commitMenu(commit: GitLogCommit): GitMenuItem[] {
+    const mergeHint = commit.parents.length > 1 ? MERGE_HINT : undefined
     return [
       { label: `检出提交 ${commit.shortHash || commit.hash.slice(0, 7)} (Checkout)`, disabled, action: () => void commitOp('checkout', commit) },
       { label: '在此提交新建分支…', disabled, action: () => actions.createBranch(commit.hash) },
       { label: '在此提交打标签 (Tag)…', disabled, action: () => actions.createTag(commit.hash) },
       { divider: true },
-      { label: '拣选到当前分支 (Cherry-Pick)', disabled, action: () => void commitOp('cherry-pick', commit) },
-      { label: '还原此提交 (Revert)', disabled, action: () => void commitOp('revert', commit) },
+      { label: '拣选到当前分支 (Cherry-Pick)', disabled: disabled || !!mergeHint, title: mergeHint, action: () => void commitOp('cherry-pick', commit) },
+      { label: '还原此提交 (Revert)', disabled: disabled || !!mergeHint, title: mergeHint, action: () => void commitOp('revert', commit) },
       { label: '重置当前分支到此提交 (Soft / Mixed / Hard)…', disabled, danger: true, action: () => actions.reset(commit.hash) },
       { divider: true },
       { label: '复制完整 Hash', action: () => void copy(commit.hash, 'Hash') },
@@ -304,6 +317,7 @@ export function LogGraphPane({ status, actions, branches, onPreview }: Props) {
   }
 
   const currentCommit = detail?.hash === selected ? detail : undefined
+  const mergeHint = currentCommit && currentCommit.parents.length > 1 ? MERGE_HINT : undefined
 
   return <div className="gw-log-wrap" id="viewLog">
     <div className="gw-log-left">
@@ -330,9 +344,9 @@ export function LogGraphPane({ status, actions, branches, onPreview }: Props) {
           return <div key={commit.hash} className={`gw-commit-row${isSelected ? ' selected' : ''}`}
             role="button" tabIndex={0} aria-pressed={isSelected}
             style={{ height: ROW_HEIGHT, gridTemplateColumns: `${graphWidth}px minmax(180px, 1fr) var(--gw-log-meta, 112px 72px 86px)` }}
-            onClick={() => selectCommit(commit.hash)} onKeyDown={event => {
-              if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); selectCommit(commit.hash) }
-            }} onContextMenu={event => { selectCommit(commit.hash); open(event, commitMenu(commit)) }}>
+            onClick={() => chooseCommit(commit.hash)} onKeyDown={event => {
+              if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); chooseCommit(commit.hash) }
+            }} onContextMenu={event => { chooseCommit(commit.hash); open(event, commitMenu(commit)) }}>
             <CommitGraph lane={lane} width={graphWidth - 4} head={isHead} />
             <div className="gw-commit-msg">
               {commit.refs.map((ref, index) => <span key={`${ref.kind}-${ref.name}-${index}`} className={`gw-ref-chip ${refClass(ref)}`} title={refLabel(ref)}>{refLabel(ref)}</span>)}
@@ -361,7 +375,8 @@ export function LogGraphPane({ status, actions, branches, onPreview }: Props) {
           <div className="gw-mono gw-faint" title={currentCommit.hash}>{currentCommit.hash}</div>
           <div className="gw-commit-actions">
             <button className="gw-btn gw-btn-sm gw-btn-ai" onClick={() => explain(currentCommit)}>✨ 让 Agent 解释提交</button>
-            <button className="gw-btn gw-btn-sm" disabled={disabled} onClick={() => void commitOp('cherry-pick', currentCommit)}>Cherry-Pick</button>
+            <button className="gw-btn gw-btn-sm" disabled={disabled || !!mergeHint} title={mergeHint} onClick={() => void commitOp('cherry-pick', currentCommit)}>Cherry-Pick</button>
+            <button className="gw-btn gw-btn-sm" disabled={disabled || !!mergeHint} title={mergeHint} onClick={() => void commitOp('revert', currentCommit)}>Revert</button>
             <button className="gw-btn gw-btn-sm" disabled={disabled} onClick={() => actions.createBranch(currentCommit.hash)}>建分支</button>
             <button className="gw-btn gw-btn-sm" disabled={disabled} onClick={() => actions.createTag(currentCommit.hash)}>打 Tag</button>
             <button className="gw-btn gw-btn-sm" disabled={disabled} onClick={() => actions.reset(currentCommit.hash)}>Reset ▾</button>
@@ -370,7 +385,10 @@ export function LogGraphPane({ status, actions, branches, onPreview }: Props) {
         <div className="gw-sec-bar"><span>提交改动文件</span><span className="gw-spacer" />
           <span>{currentCommit.files.length} 个文件{currentCommit.truncatedFiles ? '（已截断）' : ''}</span></div>
         <GitFileList key={currentCommit.hash} files={currentCommit.files}
-          onPreview={(path: string) => previewRef.current({ dir: status.dir, scope: 'commit', baseRef: currentCommit.hash, file: path })}
+          onPreview={path => {
+            onSelect()
+            onPreview({ dir: status.dir, scope: 'commit', baseRef: currentCommit.hash, file: path })
+          }}
           menuItems={fileMenu} />
       </> : <div className="gw-empty" role={detailError ? 'alert' : 'status'}>{detailError || (selected ? '正在读取提交详情…' : '选择提交以查看详情')}</div>}
     </div>
