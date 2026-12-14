@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { spawn, type ChildProcess } from 'node:child_process'
 import {
   GIT_AGENT_ID,
   sanitizeGitOutput,
@@ -15,6 +16,17 @@ import {
 import { isSystemAgent } from '../../shared/triage'
 import type { Task } from '../../shared/types'
 import type { AgentBackend, BackendSession, BackendTurnResult } from '../backends/types'
+import { isJsonObject, killProcessTree } from '../backends/cli-common'
+import {
+  buildModelSelectionFromCliConfig,
+  findZcodeBundle,
+  isReasoningLevelRejection,
+  modelLevelFallbacks,
+  resolveNodeRuntime,
+  zcodeProviderRuntimeEnv
+} from '../backends/zcode-config'
+import { sessionEvent, zcodeRecord, zcodeString } from '../backends/zcode-protocol'
+import { ZcodeConnection } from '../backends/zcode-transport'
 import { chatCompletion } from '../llm-client'
 import type { ApiPreset } from '../presets'
 import { buildGitCommitMessages, buildGitTaskPrompt, quoteGitPromptData } from '../prompts/git'
@@ -28,6 +40,14 @@ export interface GitAiAgent {
   model?: string
 }
 
+export type GitAiReadOnlyBackends = ReadonlyMap<string, { backend: Pick<AgentBackend, 'start'>; guaranteesReadOnly: true }>
+
+export interface GitAiReadOnlyBackendPaths {
+  nodePath?: string
+  zcodePath?: string
+  homeDir?: string
+}
+
 export interface GitAiDeps {
   git: (dir: string, args: string[], opts?: { maxBytes?: number; signal?: AbortSignal }) => Promise<{
     ok: boolean
@@ -38,7 +58,7 @@ export interface GitAiDeps {
   }>
   agents: readonly GitAiAgent[]
   presets: readonly ApiPreset[]
-  readOnlyBackends?: ReadonlyMap<string, { backend: Pick<AgentBackend, 'start'>; guaranteesReadOnly: true }>
+  readOnlyBackends?: GitAiReadOnlyBackends
   defaultTaskAgentId?: string
   createTask: (input: TaskCreateInput) => Task | Promise<Task>
   enqueueTask: (task: Task) => void | Promise<void>
@@ -66,6 +86,265 @@ class GitAiError extends Error {
   constructor(readonly code: GitUiErrorCode, message: string) {
     super(message)
   }
+}
+
+function readJsonObject(file: string): Record<string, unknown> | undefined {
+  try {
+    const content = fs.readFileSync(file, 'utf8')
+    if (Buffer.byteLength(content, 'utf8') > 4 * 1024 * 1024) throw new Error('配置文件过大')
+    const value: unknown = JSON.parse(content)
+    return isJsonObject(value) ? value : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function prepareZcodeHome(homeDir: string, sandbox: string): string | undefined {
+  const source = path.join(homeDir, '.zcode')
+  const destination = path.join(sandbox, '.zcode')
+  const desktop = readJsonObject(path.join(source, 'v2', 'config.json'))
+  const current = readJsonObject(path.join(source, 'cli', 'config.json'))
+  let cli = current && isJsonObject(current.provider) && isJsonObject(current.model)
+    ? { provider: current.provider, model: current.model }
+    : undefined
+  if (!cli && desktop && isJsonObject(desktop.provider)) {
+    const ids = Object.keys(desktop.provider).sort((left, right) => left === 'builtin:zai' ? -1 : right === 'builtin:zai' ? 1 : 0)
+    for (const id of ids) {
+      const provider = desktop.provider[id]
+      if (!isJsonObject(provider) || provider.enabled !== true) continue
+      const options = isJsonObject(provider.options) ? provider.options : {}
+      const apiKey = typeof options.apiKey === 'string' ? options.apiKey : ''
+      const baseURL = typeof options.baseURL === 'string' ? options.baseURL : typeof provider.baseURL === 'string' ? provider.baseURL : ''
+      if (!apiKey || !baseURL) continue
+      const providerId = id.replace(/^builtin:/, '')
+      const table = isJsonObject(provider.models) ? provider.models : {}
+      const models = Object.fromEntries(Object.keys(table).map((model) => [model.toLowerCase(), { name: model }]))
+      const preferred = Object.keys(models).find((model) => model === 'glm-5.3') ?? Object.keys(models)[0] ?? 'glm-5.3'
+      cli = {
+        provider: { [providerId]: { kind: typeof provider.kind === 'string' ? provider.kind : 'anthropic', name: typeof provider.name === 'string' ? provider.name : providerId, options: { apiKeyRequired: true, baseURL, apiKey }, models } },
+        model: { main: `${providerId}/${preferred}`, lite: `${providerId}/glm-4.7` }
+      }
+      break
+    }
+  }
+  if (!cli) throw new GitAiError('unsupported', '未找到可用的 ZCode 登录配置，请先在 ZCode 里登录')
+  fs.mkdirSync(path.join(destination, 'cli'), { recursive: true, mode: 0o700 })
+  fs.writeFileSync(path.join(destination, 'cli', 'config.json'), JSON.stringify({
+    ...cli,
+    features: { mcp: false, subagent: false, memory: false, skill: false },
+    mcp: { servers: {} },
+    plugins: { enabled: false },
+    skills: { enabled: false },
+    memory: { use: false },
+    hooks: { enabled: false }
+  }), { mode: 0o600 })
+  if (desktop && isJsonObject(desktop.provider)) {
+    fs.mkdirSync(path.join(destination, 'v2'), { recursive: true, mode: 0o700 })
+    fs.writeFileSync(path.join(destination, 'v2', 'config.json'), JSON.stringify({ provider: desktop.provider }), { mode: 0o600 })
+  }
+  const personal = readJsonObject(path.join(source, 'v2', 'provider_config.json'))
+  if (!personal) return undefined
+  fs.mkdirSync(path.join(destination, 'v2'), { recursive: true, mode: 0o700 })
+  const personalPath = path.join(destination, 'v2', 'provider_config.json')
+  fs.writeFileSync(personalPath, JSON.stringify(personal), { mode: 0o600 })
+  return personalPath
+}
+
+function selectionFromZcodeHome(homeDir: string, requested?: string): { providerId: string; modelId: string } | null {
+  const source = path.join(homeDir, '.zcode')
+  const cli = readJsonObject(path.join(source, 'cli', 'config.json'))
+  const personal = readJsonObject(path.join(source, 'v2', 'provider_config.json'))
+  const config = isJsonObject(personal?.config) ? personal.config : {}
+  const providerConfig = isJsonObject(config.providerConfigRules) ? config.providerConfigRules : {}
+  const rules = Array.isArray(providerConfig.providerRules) ? providerConfig.providerRules.filter(isJsonObject) : []
+  const active = rules.filter((rule) => rule.enabled !== false && typeof rule.providerId === 'string')
+  const cliModel = isJsonObject(cli?.model) && typeof cli.model.main === 'string' ? cli.model.main : ''
+  const reference = requested?.trim() || cliModel
+  if (!reference) return null
+  const slash = reference.indexOf('/')
+  const prefix = slash > 0 ? reference.slice(0, slash) : ''
+  const modelId = slash > 0 ? reference.slice(slash + 1) : reference
+  const providerId = active.find((rule) => rule.providerId === prefix)?.providerId ?? (!prefix || !requested ? active[0]?.providerId : undefined)
+  return typeof providerId === 'string' && modelId ? { providerId, modelId } : null
+}
+
+export function createGitAiReadOnlyBackends(
+  getPaths: () => GitAiReadOnlyBackendPaths = () => ({})
+): GitAiReadOnlyBackends {
+  const backend: Pick<AgentBackend, 'start'> = {
+    async start({ prompt, model, thinking, thinkingProtocol, connection, mcpEndpoint, resumeSessionId, forkFromSessionId, events }) {
+      if (connection || mcpEndpoint || resumeSessionId || forkFromSessionId) {
+        throw new GitAiError('unsupported', '只读 ZCode 不支持外部连接、MCP 或恢复会话')
+      }
+      const paths = getPaths()
+      const bundle = findZcodeBundle(paths.zcodePath || undefined)
+      if (!bundle) throw new GitAiError('unsupported', '找不到 ZCode，请先安装并登录')
+      const node = resolveNodeRuntime(paths.nodePath || undefined)
+      const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-git-ai-cli-'))
+      let versionProcess: ChildProcess | undefined
+      let conn: ZcodeConnection | undefined
+      let stopped = false
+      let cleanup: Promise<void> | undefined
+      const stop = (): Promise<void> => {
+        stopped = true
+        cleanup ??= (async () => {
+          try {
+            const result = conn ? await conn.kill() : versionProcess ? await killProcessTree(versionProcess) : { ok: true }
+            if (!result.ok) throw new Error(result.error || '无法终止 ZCode 进程')
+          } finally {
+            fs.rmSync(sandbox, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+          }
+        })()
+        return cleanup
+      }
+      try {
+        events.onLaunch?.({ stop })
+        if (stopped) throw new GitAiError('cancelled', '操作已取消')
+        const personalPath = prepareZcodeHome(paths.homeDir || os.homedir(), sandbox)
+        const env: NodeJS.ProcessEnv = {}
+        for (const key of Object.keys(process.env)) {
+          if (/^ZCODE_/i.test(key) || /^(NODE_OPTIONS|NODE_PATH)$/i.test(key)) env[key] = undefined
+        }
+        Object.assign(env, zcodeProviderRuntimeEnv(bundle), {
+          HOME: sandbox,
+          USERPROFILE: sandbox,
+          APPDATA: path.join(sandbox, 'appdata'),
+          LOCALAPPDATA: path.join(sandbox, 'localappdata'),
+          XDG_CONFIG_HOME: path.join(sandbox, 'config'),
+          XDG_DATA_HOME: path.join(sandbox, 'data'),
+          XDG_CACHE_HOME: path.join(sandbox, 'cache'),
+          ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: personalPath
+        })
+        if (node.path === process.execPath) env.ELECTRON_RUN_AS_NODE = '1'
+        else env.ELECTRON_RUN_AS_NODE = undefined
+        const version = await new Promise<string>((resolve, reject) => {
+          if (stopped) return reject(new GitAiError('cancelled', '操作已取消'))
+          const child = spawn(node.path, [bundle, '--version'], { cwd: sandbox, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+          versionProcess = child
+          let output = ''
+          child.stdout?.on('data', (chunk: Buffer) => { output = (output + chunk.toString('utf8')).slice(0, 1024) })
+          child.on('error', reject)
+          child.on('close', (code) => code === 0 ? resolve(output.trim()) : reject(new GitAiError('unsupported', '无法确认 ZCode 版本')))
+        })
+        if (stopped) throw new GitAiError('cancelled', '操作已取消')
+        if (version !== '0.18.0') throw new GitAiError('unsupported', `ZCode ${version || '未知版本'} 尚未验证零工具隔离`)
+        const selection = paths.homeDir
+          ? selectionFromZcodeHome(sandbox, model)
+          : buildModelSelectionFromCliConfig(model, undefined, thinking, bundle, thinkingProtocol)
+        if (!selection) throw new GitAiError('unsupported', '无法解析 ZCode 模型，请先在 ZCode 里配置模型')
+        conn = new ZcodeConnection(node.path, bundle, sandbox, env)
+        const active = conn
+        let text = ''
+        let turnError = ''
+        let finished = false
+        const finish = (result: BackendTurnResult) => {
+          if (finished || stopped) return
+          finished = true
+          events.onTurnEnd(result)
+        }
+        active.onMessage((message) => {
+          if (message.method === 'session/requestRuntimePreferences' && message.id !== undefined) {
+            active.respond(message.id, {
+              nativeSearchEnhancementsEnabled: false,
+              toolSearchMode: 'off',
+              totalTokensReminderEnabled: false,
+              agentAlwaysBackgroundEnabled: false,
+              subagentRuntimeConfigEnabled: false,
+              appControlEnabled: false,
+              memoryEnabled: false,
+              askUserQuestionAutoResolutionEnabled: false,
+              modelContextBudgetStrategy: 'preflight-v1'
+            })
+            return
+          }
+          if (message.method === 'session/readReplyLanguage' && message.id !== undefined) {
+            active.respond(message.id, { language: null })
+            return
+          }
+          if (message.method && message.id !== undefined) {
+            active.respond(message.id, { decision: 'deny' })
+            finish({ ok: false, response: '', error: `只读会话收到非预期的交互请求：${message.method}` })
+            abandon(stop)
+            return
+          }
+          if (message.method === 'zcode.exit') {
+            finish({ ok: false, response: '', error: 'ZCode 进程意外退出' })
+            return
+          }
+          const event = sessionEvent(message)
+          if (event) {
+            const { type, payload } = event
+            const error = zcodeRecord(payload.error)
+            if (error.message || error.code) turnError = zcodeString(error.message) || zcodeString(error.code)
+            if (type === 'model.streaming' && payload.kind === 'text_delta') {
+              text += zcodeString(payload.delta)
+              if (text.length > 64 * 1024) {
+                finish({ ok: false, response: '', error: 'ZCode 输出超过限制' })
+                abandon(stop)
+              }
+            } else if ((type === 'model.streaming' && payload.kind === 'tool_input_start') || (type === 'tool.updated' && payload.kind === 'started')) {
+              finish({ ok: false, response: '', error: '只读会话出现非预期的工具调用' })
+              abandon(stop)
+            } else if (payload.response !== undefined && payload.usage !== undefined) {
+              const response = zcodeString(payload.response) || text
+              finish({ ok: payload.resultType !== 'error', response, ...(payload.resultType === 'error' ? { error: response || turnError } : {}) })
+            } else if (type === 'turn.completed' || type === 'turn.failed' || payload.kind === 'turn.terminal') {
+              const failed = type === 'turn.failed' || payload.status === 'failed' || payload.status === 'interrupted'
+              finish({ ok: !failed, response: text, ...(failed ? { error: zcodeString(payload.errorMessage) || zcodeString(payload.errorCode) || turnError || 'ZCode 回合失败' } : {}) })
+            }
+            return
+          }
+          if (message.method === 'v4/telemetry/event') {
+            const telemetry = zcodeRecord(message.params)
+            if (telemetry.kind === 'turn.terminal') {
+              const ok = telemetry.status === 'success'
+              finish({ ok, response: text, ...(!ok ? { error: zcodeString(telemetry.errorMessage) || zcodeString(telemetry.errorCode) || turnError || 'ZCode 回合失败' } : {}) })
+            }
+          }
+        })
+        const created = await active.request<unknown>('session/create', {
+          workspace: { workspaceKey: sandbox, workspacePath: sandbox },
+          mode: 'plan',
+          persistence: 'deferred',
+          titleGenerationEnabled: false,
+          mcpServers: [],
+          toolAllowlist: [],
+          offPeakToolEnabled: false,
+          dynamicWorkflowEnabled: false
+        })
+        const sessionId = zcodeString(zcodeRecord(zcodeRecord(created).session).sessionId)
+        if (!sessionId) throw new Error('ZCode 未返回会话 ID')
+        if (selection) {
+          let firstError: unknown
+          let selected = false
+          for (const level of modelLevelFallbacks(selection, thinking)) {
+            const selectedModel = { providerId: selection.providerId, modelId: selection.modelId, ...(level === undefined ? {} : { options: { reasoningLevel: level } }) }
+            try {
+              await active.request('session/setModel', { sessionId, model: selectedModel })
+              selected = true
+              break
+            } catch (error) {
+              if (!(error instanceof Error) || !isReasoningLevelRejection(error.message)) throw error
+              firstError ??= error
+            }
+          }
+          if (!selected) throw firstError ?? new Error('无法设置 ZCode 模型')
+        }
+        await active.request('session/subscribe', { sessionId, deliveryKind: 'desktop-continuous' })
+        await active.request('session/send', { sessionId, content: prompt })
+        return {
+          sessionId,
+          send: async () => { throw new GitAiError('unsupported', '只读会话仅支持单回合') },
+          stop,
+          close: stop
+        }
+      } catch (error) {
+        await stop().catch(() => {})
+        throw error
+      }
+    }
+  }
+  return new Map([['zcode', { backend, guaranteesReadOnly: true }]])
 }
 
 function failure(error: unknown): GitUiResult<never> {
@@ -111,8 +390,20 @@ function abandon(action: () => void | Promise<unknown>): void {
   try { Promise.resolve(action()).catch(() => {}) } catch {}
 }
 
+async function waitForCleanup(action: () => void | Promise<unknown>): Promise<void> {
+  let timer: NodeJS.Timeout | undefined
+  try {
+    await Promise.race([
+      Promise.resolve().then(action),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, 2500) })
+    ])
+  } catch {} finally {
+    if (timer) clearTimeout(timer)
+  }
+}
+
 async function runReadOnlyBackend(deps: GitAiDeps, agent: GitAiAgent, prompt: string, signal?: AbortSignal): Promise<string> {
-  const entry = deps.readOnlyBackends?.get(agent.backend)
+  const entry = (deps.readOnlyBackends ?? createGitAiReadOnlyBackends()).get(agent.backend)
   if (!entry || entry.guaranteesReadOnly !== true) {
     throw new GitAiError('unsupported', `平台 ${agent.backend} 未提供可强制只读的后端；请绑定 API 预设`)
   }
@@ -165,13 +456,14 @@ async function runReadOnlyBackend(deps: GitAiDeps, agent: GitAiAgent, prompt: st
     return result.response
   } catch (error) {
     stopped = true
-    if (stopLaunch) abandon(stopLaunch)
+    if (stopLaunch && !session) await waitForCleanup(stopLaunch)
+    else if (stopLaunch) abandon(stopLaunch)
     if (session) abandon(() => session!.stop())
     throw error
   } finally {
     if (timer) clearTimeout(timer)
     if (signal && onAbort) signal.removeEventListener('abort', onAbort)
-    if (session) abandon(() => session!.close())
+    if (session) await waitForCleanup(() => session!.close())
   }
 }
 
