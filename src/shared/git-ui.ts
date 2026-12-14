@@ -154,6 +154,8 @@ export interface GitUiDiffData {
   truncated: boolean
   empty: boolean
   note?: string
+  /** 非截断 unstaged/staged diff 中各 Hunk 原始字节的 SHA-256 摘要，用于块级写入防内容漂移 */
+  hunkHashes?: string[]
 }
 
 export interface GitChangedFileSummary {
@@ -222,6 +224,7 @@ export interface GitStageInput {
   dir: string
   files: string[]
   expectedHeadSha?: string
+  expectedBranch?: string
 }
 
 export interface GitStageData {
@@ -235,6 +238,7 @@ export interface GitDiscardInput {
   /** 为 true 时同时丢弃已暂存与工作区改动（git restore --staged --worktree；新暂存未入 HEAD 文件移出暂存并移入回收站） */
   includeStaged?: boolean
   expectedHeadSha?: string
+  expectedBranch?: string
 }
 
 export interface GitDiscardData {
@@ -248,6 +252,7 @@ export interface GitCommitInput {
   message: string
   amend?: boolean
   expectedHeadSha?: string
+  expectedBranch?: string
 }
 
 export interface GitCommitData {
@@ -395,6 +400,8 @@ export interface GitLogRequest {
   skip?: number
   /** 'all' = 全部分支/标签；'current' = 仅当前分支；或指定具体 ref 名 */
   scope?: 'all' | 'current' | string
+  /** 首屏返回的提交 tip SHA 快照，用于翻页期间固定拓扑序列不漂移 */
+  snapshotTips?: string[]
   /** 按提交信息 / Hash / 作者 / Ref 关键词筛选 */
   query?: string
   author?: string
@@ -406,6 +413,8 @@ export interface GitLogData {
   hasMore: boolean
   nextSkip: number
   headSha: string
+  /** 本次查询固定的引用 tip SHA 快照（后续翻页透传防漏项/错位） */
+  snapshotTips?: string[]
 }
 
 export interface GitCommitDetailRequest {
@@ -462,12 +471,12 @@ export interface GitRefsData {
 }
 
 export type GitBranchOpInput =
-  | { dir: string; op: 'create'; name: string; startPoint?: string; checkout?: boolean; expectedHeadSha?: string }
-  | { dir: string; op: 'checkout'; name: string; createLocal?: string; expectedHeadSha?: string }
-  | { dir: string; op: 'rename'; name: string; newName: string; expectedHeadSha?: string }
-  | { dir: string; op: 'delete'; name: string; force?: boolean; expectedHeadSha?: string }
-  | { dir: string; op: 'merge'; name: string; noFf?: boolean; expectedHeadSha?: string }
-  | { dir: string; op: 'rebase'; name: string; expectedHeadSha?: string }
+  | { dir: string; op: 'create'; name: string; startPoint?: string; checkout?: boolean; expectedHeadSha?: string; expectedBranch?: string }
+  | { dir: string; op: 'checkout'; name: string; createLocal?: string; expectedHeadSha?: string; expectedBranch?: string }
+  | { dir: string; op: 'rename'; name: string; newName: string; expectedHeadSha?: string; expectedBranch?: string }
+  | { dir: string; op: 'delete'; name: string; force?: boolean; expectedHeadSha?: string; expectedBranch?: string }
+  | { dir: string; op: 'merge'; name: string; refKind?: 'local' | 'remote'; noFf?: boolean; expectedHeadSha?: string; expectedBranch?: string }
+  | { dir: string; op: 'rebase'; name: string; refKind?: 'local' | 'remote'; expectedHeadSha?: string; expectedBranch?: string }
 
 export interface GitBranchOpData {
   op: GitBranchOpInput['op']
@@ -478,8 +487,8 @@ export interface GitBranchOpData {
 }
 
 export type GitTagOpInput =
-  | { dir: string; op: 'create'; name: string; target?: string; message?: string; expectedHeadSha?: string }
-  | { dir: string; op: 'delete'; name: string; expectedHeadSha?: string }
+  | { dir: string; op: 'create'; name: string; target?: string; message?: string; expectedHeadSha?: string; expectedBranch?: string }
+  | { dir: string; op: 'delete'; name: string; expectedHeadSha?: string; expectedBranch?: string }
 
 export interface GitTagOpData {
   op: GitTagOpInput['op']
@@ -488,11 +497,11 @@ export interface GitTagOpData {
 }
 
 export type GitStashOpInput =
-  | { dir: string; op: 'save'; message?: string; includeUntracked?: boolean; expectedHeadSha?: string }
-  | { dir: string; op: 'apply'; ref: string; expectedHeadSha?: string }
-  | { dir: string; op: 'pop'; ref: string; expectedHeadSha?: string }
-  | { dir: string; op: 'drop'; ref: string; expectedHeadSha?: string }
-  | { dir: string; op: 'show-diff'; ref: string }
+  | { dir: string; op: 'save'; message?: string; includeUntracked?: boolean; expectedHeadSha?: string; expectedBranch?: string }
+  | { dir: string; op: 'apply'; ref: string; expectedSha?: string; expectedHeadSha?: string; expectedBranch?: string }
+  | { dir: string; op: 'pop'; ref: string; expectedSha?: string; expectedHeadSha?: string; expectedBranch?: string }
+  | { dir: string; op: 'drop'; ref: string; expectedSha?: string; expectedHeadSha?: string; expectedBranch?: string }
+  | { dir: string; op: 'show-diff'; ref: string; expectedSha?: string }
 
 export interface GitStashOpData {
   op: GitStashOpInput['op']
@@ -504,10 +513,10 @@ export interface GitStashOpData {
 }
 
 export type GitCommitOpInput =
-  | { dir: string; op: 'checkout'; commitSha: string; expectedHeadSha?: string }
-  | { dir: string; op: 'cherry-pick'; commitSha: string; expectedHeadSha?: string }
-  | { dir: string; op: 'revert'; commitSha: string; expectedHeadSha?: string }
-  | { dir: string; op: 'reset'; commitSha: string; resetMode: 'soft' | 'mixed' | 'hard'; expectedHeadSha?: string }
+  | { dir: string; op: 'checkout'; commitSha: string; expectedHeadSha?: string; expectedBranch?: string }
+  | { dir: string; op: 'cherry-pick'; commitSha: string; mainline?: number; expectedHeadSha?: string; expectedBranch?: string }
+  | { dir: string; op: 'revert'; commitSha: string; mainline?: number; expectedHeadSha?: string; expectedBranch?: string }
+  | { dir: string; op: 'reset'; commitSha: string; resetMode: 'soft' | 'mixed' | 'hard'; expectedHeadSha?: string; expectedBranch?: string }
 
 export interface GitCommitOpData {
   op: GitCommitOpInput['op']
@@ -526,7 +535,9 @@ export interface GitApplyHunkInput {
   action: GitHunkAction
   hunkIndex: number
   expectedHunkHeader?: string
+  expectedHunkHash?: string
   expectedHeadSha?: string
+  expectedBranch?: string
 }
 
 export interface GitApplyHunkData {
@@ -787,6 +798,17 @@ export interface SideBySideRow {
 }
 
 /**
+ * 按 LF（`\n`）拆分 Diff 文本行，最多剥离每行末尾的一个 `\r`。
+ * 严禁按裸 `\r` 切行，确保与补丁解析器（patch.ts）对 `@@` Hunk 序号的计数完全一致。
+ */
+export function splitDiffLines(diff: string): string[] {
+  if (!diff) return []
+  const lines = diff.split('\n')
+  if (lines.length && lines[lines.length - 1] === '') lines.pop()
+  return lines.map((line) => (line.endsWith('\r') ? line.slice(0, -1) : line))
+}
+
+/**
  * 将 unified diff 转为左右分栏对齐行模型：
  * - 连续的删除段与紧随其后的新增段按索引成对并排展示，短侧补 empty 占位；
  * - 上下文行双侧同时展示；
@@ -794,8 +816,7 @@ export interface SideBySideRow {
  */
 export function buildSideBySideDiff(diff: string): SideBySideRow[] {
   if (!diff) return []
-  const rawLines = diff.split(/\r\n|\n|\r/)
-  if (rawLines.length && rawLines[rawLines.length - 1] === '') rawLines.pop()
+  const rawLines = splitDiffLines(diff)
 
   const rows: SideBySideRow[] = []
   let oldNo = 0

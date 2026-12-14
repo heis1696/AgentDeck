@@ -135,7 +135,17 @@ function content(max: number, allowEmpty = false): Validator<string> {
 }
 
 const conflictKind = oneOf(['merge', 'rebase', 'cherry-pick', 'revert'] as const)
-const stageFields: Fields<GitStageInput> = { dir: directory, files, expectedHeadSha: optional(headSha) }
+const branchRefKind = oneOf(['local', 'remote'] as const)
+function branchOrEmpty(value: unknown): string {
+  return value === '' ? '' : ref(value)
+}
+function sha256(value: unknown): string {
+  const parsed = text(value, 64)
+  if (!/^[a-f0-9]{64}$/i.test(parsed)) invalid()
+  return parsed
+}
+const writeFields = { dir: directory, expectedHeadSha: optional(headSha), expectedBranch: optional(branchOrEmpty) }
+const stageFields: Fields<GitStageInput> = { ...writeFields, files }
 const conflictActionFields: Fields<GitConflictActionInput> = { dir: directory, kind: conflictKind }
 
 function diff(value: unknown): GitUiDiffRequest {
@@ -176,7 +186,6 @@ function variants<T extends { op: string }>(schemas: {
   }
 }
 
-const writeFields = { dir: directory, expectedHeadSha: optional(headSha) }
 const branchFields = { ...writeFields, name: ref }
 const commitFields = { ...writeFields, commitSha: shortSha }
 function stashRef(value: unknown): string {
@@ -188,7 +197,8 @@ function stashRef(value: unknown): string {
 function hunk(value: unknown): GitApplyHunkInput {
   const input = object<GitApplyHunkInput>(value, {
     ...writeFields, file, hunkIndex: integer(0), scope: oneOf(['staged', 'unstaged'] as const),
-    action: oneOf(['stage', 'unstage', 'discard'] as const), expectedHunkHeader: optional(line)
+    action: oneOf(['stage', 'unstage', 'discard'] as const), expectedHunkHeader: optional(line),
+    expectedHunkHash: optional(sha256)
   })
   if ((input.scope === 'staged') !== (input.action === 'unstage')) invalid()
   if (input.expectedHunkHeader !== undefined && !/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(input.expectedHunkHeader)) invalid()
@@ -230,7 +240,7 @@ export function registerGitUiIpc(ctx: IpcContext): void {
     ...stageFields, includeUntracked: optional(boolean), includeStaged: optional(boolean)
   }), (service, input) => service.discard(input))
   handle('git-ui:commit', (value) => object<GitCommitInput>(value, {
-    dir: directory, message: content(16 * 1024), amend: optional(boolean), expectedHeadSha: optional(headSha)
+    ...writeFields, message: content(16 * 1024), amend: optional(boolean)
   }), (service, input) => service.commit(input))
   handle('git-ui:sync', (value) => object<GitSyncInput>(value, {
     dir: directory, op: oneOf(['fetch', 'pull', 'push'] as const),
@@ -270,7 +280,8 @@ export function registerGitUiIpc(ctx: IpcContext): void {
   handle('git-ui:open-backups-dir', directory, (service, input) => service.openBackupsDir(input))
   handle('git-ui:log', value => object<GitLogRequest>(value, {
     dir: directory, limit: optional(integer(1, 500)), skip: optional(integer(0)),
-    scope: optional(ref), author: optional(line), query: optional(line), path: optional(file)
+    scope: optional(ref), snapshotTips: optional(items => list(items, sha, 500, true)),
+    author: optional(line), query: optional(line), path: optional(file)
   }), (service, input) => service.log(input))
   handle('git-ui:commit-detail', value => object<GitCommitDetailRequest>(value, {
     dir: directory, commitSha: shortSha
@@ -281,8 +292,8 @@ export function registerGitUiIpc(ctx: IpcContext): void {
     checkout: { ...branchFields, createLocal: optional(ref) },
     rename: { ...branchFields, newName: ref },
     delete: { ...branchFields, force: optional(boolean) },
-    merge: { ...branchFields, noFf: optional(boolean) },
-    rebase: branchFields
+    merge: { ...branchFields, refKind: optional(branchRefKind), noFf: optional(boolean) },
+    rebase: { ...branchFields, refKind: optional(branchRefKind) }
   }), (service, input) => service.branchOp(input))
   handle('git-ui:tag-op', variants<GitTagOpInput>({
     create: { ...branchFields, target: optional(ref), message: optional(content(16 * 1024)) },
@@ -290,11 +301,15 @@ export function registerGitUiIpc(ctx: IpcContext): void {
   }), (service, input) => service.tagOp(input))
   handle('git-ui:stash-op', variants<GitStashOpInput>({
     save: { ...writeFields, message: optional(content(16 * 1024)), includeUntracked: optional(boolean) },
-    apply: { ...writeFields, ref: stashRef }, pop: { ...writeFields, ref: stashRef }, drop: { ...writeFields, ref: stashRef },
-    'show-diff': { dir: directory, ref: stashRef }
+    apply: { ...writeFields, ref: stashRef, expectedSha: optional(sha) },
+    pop: { ...writeFields, ref: stashRef, expectedSha: optional(sha) },
+    drop: { ...writeFields, ref: stashRef, expectedSha: optional(sha) },
+    'show-diff': { dir: directory, ref: stashRef, expectedSha: optional(sha) }
   }), (service, input) => service.stashOp(input))
   handle('git-ui:commit-op', variants<GitCommitOpInput>({
-    checkout: commitFields, 'cherry-pick': commitFields, revert: commitFields,
+    checkout: commitFields,
+    'cherry-pick': { ...commitFields, mainline: optional(integer(1, 32)) },
+    revert: { ...commitFields, mainline: optional(integer(1, 32)) },
     reset: { ...commitFields, resetMode: oneOf(['soft', 'mixed', 'hard'] as const) }
   }), (service, input) => service.commitOp(input))
   handle('git-ui:apply-hunk', hunk, (service, input) => service.applyHunk(input))
