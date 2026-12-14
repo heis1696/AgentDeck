@@ -9,6 +9,7 @@ import type { IpcContext } from './context'
 import type { Task } from '../../shared/types'
 import { sameExecutionOwner } from '../store'
 import { prepareManualTaskStart, taskIdentity } from '../handoff'
+import { assertOrdinaryTaskAgent } from '../ordinary-task-agent'
 
 /** 删单回收清单：同一棵树的别名写法（大小写/盘符差异）只回收一次——去重键按路径键
  *  折叠（与 git.ts 的锁/池键同一套语义），折叠命中时保留首个原始写法与它自己的 owner，
@@ -98,6 +99,7 @@ export function registerTaskIpc(ctx: IpcContext) {
   })
   ipcMain.handle('tasks:create', (_e, input: unknown) => {
     const parsed = parseTaskCreate(input)
+    assertOrdinaryTaskAgent(parsed.agentId)
     const task = ctx.createTask(parsed, parsed.trigger ?? 'assignment')
     if (parsed.startNow === false) syncTask(task.id)
     else ctx.runner.enqueue(task)

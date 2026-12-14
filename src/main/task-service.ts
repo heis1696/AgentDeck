@@ -5,6 +5,7 @@ import { sameExecutionOwner, type TaskStore } from './store'
 import type { IssueStore } from './issue-store'
 import { findHandoffSuccessor, repeatsHandoffPhase } from './handoff'
 import { sameWorktreePath } from './git'
+import { assertOrdinaryTaskAgent } from './ordinary-task-agent'
 
 /** The small agent shape needed to resolve a task's execution backend. */
 export interface TaskAgentRef {
@@ -206,13 +207,16 @@ export class TaskService {
   }
 
   createTask(input: TaskCreateInput, trigger: RunTrigger = input.trigger ?? 'assignment', delegateSourceRunId?: string): Task {
+    assertOrdinaryTaskAgent(input.agentId)
     const dedupeKey = this.normalizeDedupeKey(input)
     const agent = input.agentId ? this.getAgent?.(input.agentId) : undefined
+    assertOrdinaryTaskAgent(agent?.id)
     const backend = agent?.backend ?? input.backend ?? this.defaultBackend
     const title = input.title.trim() || '未命名任务'
     const prompt = input.prompt.trim()
     const task = this.store.transaction((tx) => {
       const existing = dedupeKey ? tx.list().find((item) => item.dedupeKey === dedupeKey) : undefined
+      if (existing) assertOrdinaryTaskAgent(existing.agentId)
       const created = existing ?? tx.create({
         title, prompt, workdir: input.workdir ?? '', backend, trigger,
         ...(agent ? { agentId: agent.id } : (!this.getAgent && input.agentId) ? { agentId: input.agentId } : {}),

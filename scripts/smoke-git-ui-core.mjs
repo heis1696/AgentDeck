@@ -29,6 +29,7 @@ try {
   await build({
     stdin: { contents: ['index', 'lock', 'exec', 'output'].map(name => `export * from './src/main/git-ui/${name}'`).join('\n') + `
       export * from './src/shared/git-ui'
+      export * from './src/main/git-ui/workspace-approvals'
       export * from './src/main/ipc/git-ui'
       export { handlers } from 'electron'`, resolveDir: root },
     plugins: [{ name: 'ipc-stub', setup(builder) {
@@ -40,6 +41,10 @@ try {
     bundle: true, platform: 'node', format: 'cjs', outfile
   })
   const { GitWorkbenchService, GitOutput, parsePorcelainV2Z, runGitStream, withRepoWriteLock, registerGitUiIpc, handlers } = createRequire(import.meta.url)(outfile)
+  const { sanitizeGitOutput, WorkspaceApprovals, inspectWorkspace } = createRequire(import.meta.url)(outfile)
+  assert.equal(sanitizeGitOutput('https://abc@host http://user:pass@host'), 'https://***@host http://***@host')
+  assert.equal(sanitizeGitOutput('Authorization: Bearer partial'), 'Authorization: Bearer ***')
+  assert.equal(sanitizeGitOutput('Authorization: xyz\nnext'), 'Authorization: ***\nnext')
   const events = []
   service = new GitWorkbenchService({
     userData: temp, recentDirs: () => [dir], openPath: async () => '',
@@ -55,6 +60,13 @@ try {
   for (const handle of handlers.values()) assert.equal((await handle({}, null)).ok, false)
   code(await handlers.get('git-ui:stage')({}, { dir, files: ['../outside'] }), 'bad-request')
   code(await handlers.get('git-ui:sync')({}, { dir, op: 'push', force: true }), 'bad-request')
+  const review = { taskId: 'task', expectedSourceSha: 'a'.repeat(40), expectedTargetSha: 'b'.repeat(40),
+    expectedSourceBranch: 'topic', expectedTargetBranch: 'main', conflictAgentId: 'dev', strategy: 'keep-conflict-for-agent' }
+  const submit = handlers.get('git-ui:merge-integration')
+  code(await submit({}, review), 'not-found')
+  for (const field of ['expectedSourceBranch', 'expectedTargetBranch', 'conflictAgentId']) {
+    code(await submit({}, { ...review, [field]: 'bad\nvalue' }), 'bad-request')
+  }
   fs.mkdirSync(dir)
   git('init', '-b', 'main')
   git('config', 'core.autocrlf', 'false')
@@ -88,6 +100,49 @@ try {
   execFileSync('git', ['-C', other, 'init', '-q'])
   assert.equal(data(await service.repos([other])).length, 1)
   code(await service.status(other), 'dir-not-allowed')
+  const approvalFile = path.join(temp, 'git-allowed-workspaces.json')
+  const alias = path.join(temp, 'alias')
+  const link = target => fs.symlinkSync(target, alias, process.platform === 'win32' ? 'junction' : 'dir')
+  link(dir)
+  fs.writeFileSync(approvalFile, JSON.stringify([alias]))
+  const approvals = new WorkspaceApprovals(approvalFile)
+  await approvals.load()
+  assert.equal(approvals.isRevoked(alias), true)
+  const originalBinding = await inspectWorkspace(alias)
+  assert.equal(originalBinding.realDir, dir)
+  assert.equal(originalBinding.commonDir, path.join(dir, '.git'))
+  assert.equal(await approvals.approve(originalBinding), true)
+  assert.deepEqual(JSON.parse(fs.readFileSync(approvalFile, 'utf8')), [originalBinding])
+  const loaded = new WorkspaceApprovals(approvalFile)
+  await loaded.load()
+  assert.ok((await loaded.list()).includes(alias))
+  fs.unlinkSync(alias)
+  link(other)
+  assert.equal(await loaded.approve(originalBinding), false)
+  assert.deepEqual(await loaded.list(alias), [])
+  assert.equal(loaded.isRevoked(alias), true)
+  const reloaded = new WorkspaceApprovals(approvalFile)
+  await reloaded.load()
+  assert.deepEqual(await reloaded.list(), [])
+  assert.equal(reloaded.isRevoked(alias), true)
+  tasks.push({ id: 'stale', status: 'done', workdir: alias, createdAt: Date.now() })
+  code(await service.status(alias), 'dir-not-allowed')
+  tasks.pop()
+  tasks.push({ id: 'normal', status: 'done', workdir: other, createdAt: Date.now() })
+  assert.equal(data(await service.status(other)).ownership, 'writable-main')
+  tasks.pop()
+  const unboundDir = path.join(temp, 'not-a-repo')
+  fs.mkdirSync(unboundDir)
+  const plain = await inspectWorkspace(unboundDir)
+  assert.equal(plain.commonDir, '')
+  assert.equal(await loaded.approve(plain), true)
+  execFileSync('git', ['-C', unboundDir, 'init', '-q'])
+  assert.deepEqual(await loaded.list(unboundDir), [])
+  assert.equal(await loaded.approve(await inspectWorkspace(unboundDir)), true)
+  fs.renameSync(path.join(unboundDir, '.git'), path.join(unboundDir, 'previous-git'))
+  execFileSync('git', ['-C', unboundDir, 'init', '-q'])
+  assert.deepEqual(await loaded.list(unboundDir), [])
+  assert.ok(!fs.readdirSync(temp).some(name => name.startsWith('git-allowed-workspaces.json.')))
   for (const task of [{ status: 'running' }, { status: 'queued' }, { status: 'done', gitOperation: {} }]) {
     tasks.push({ id: 'active', workdir: dir, title: 'active', ...task })
     code(await service.stage({ dir, files: [file] }), 'locked-by-task')
@@ -136,6 +191,16 @@ try {
   git('switch', 'main')
   write(file, 'ours\n')
   git('commit', '-am', 'ours')
+  // 真实双分支分叉回归：range 预览必须是三点语义（merge-base），不得把目标分支独有改动当成源分支删除
+  code(await service.diff({ dir, file, scope: 'range', baseRef: 'no-such-ref', targetRef: 'other' }), 'bad-request')
+  const diverged = data(await service.diff({ dir, file, scope: 'range', baseRef: 'main', targetRef: 'other' }))
+  assert.equal(diverged.scope, 'range')
+  assert.equal(diverged.additions, 1)
+  assert.equal(diverged.deletions, 1)
+  assert.ok(diverged.diff.includes('-base'), '应相对 merge-base 删除基线内容')
+  assert.ok(diverged.diff.includes('+theirs'), '应展示源分支（other）的改动')
+  assert.ok(!diverged.diff.includes('ours'), '目标分支（main）独有改动不得出现在预览中')
+  assert.equal(diverged.note, undefined)
   const conflict = () => assert.throws(() => git('merge', '--no-edit', 'other'))
   conflict()
   assert.deepEqual(data(await service.status(dir)).conflictFiles, [file])
@@ -161,6 +226,20 @@ try {
   assert.equal((await service.cancelOp('sync')).ok, true)
   code(await fetching, 'cancelled')
   assert.equal((await service.cancelOp('sync')).ok, false)
+  // 无共同祖先（orphan 提交）：明确降级为两端直接差异，并在 note 说明
+  const rawGit = (args, input = '') => execFileSync('git', ['-C', dir, ...args], { input, encoding: 'utf8' }).trim()
+  const orphanBlob = rawGit(['hash-object', '-w', '--stdin'], 'island\n')
+  const orphanTree = rawGit(['mktree'], `100644 blob ${orphanBlob}\t${file}\n`)
+  const orphan = rawGit(['commit-tree', orphanTree], 'orphan root')
+  let mergeBaseStatus
+  try { git('merge-base', 'main', orphan) } catch (error) { mergeBaseStatus = error.status }
+  assert.equal(mergeBaseStatus, 1, '前提自检：orphan 提交与 main 应无共同祖先（git merge-base 退出 1）')
+  const orphanDiff = data(await service.diff({ dir, file, scope: 'range', baseRef: 'main', targetRef: orphan }))
+  assert.equal(orphanDiff.note, '两分支无共同祖先，当前展示两端直接差异')
+  assert.equal(orphanDiff.additions, 1)
+  assert.equal(orphanDiff.deletions, 1)
+  assert.ok(orphanDiff.diff.includes('+island'), '降级后应展示 orphan 端内容')
+  assert.ok(orphanDiff.diff.includes('-theirs'), '降级后应展示 main 端内容（两端直接差异）')
   write('large', 'a'.repeat(3 * 1024 * 1024))
   const blob = git('hash-object', '-w', 'large')
   const stream = await runGitStream(dir, ['cat-file', 'blob', blob], { maxBytes: 1250000 })

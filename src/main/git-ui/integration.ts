@@ -16,6 +16,7 @@ import {
 import { sharedPathKey } from '../../shared/path-key'
 import type { Task } from '../../shared/types'
 import { inspectWorktrees, isIntegrationBranch, worktreeInPool, worktreeOwnerTaskId } from '../git'
+import type { TaskMergeToBaseOptions } from '../auto-merge'
 import type { IssueStore } from '../issue-store'
 import type { TaskRunner } from '../runner'
 import type { TaskStore } from '../store'
@@ -336,7 +337,8 @@ export async function getIntegrations(deps: IntegrationDeps, repoDir: string): P
 export async function mergeIntegration(
   deps: IntegrationDeps,
   input: GitMergeIntegrationInput,
-  beforeMerge: () => Promise<void>
+  beforeMerge: () => Promise<void>,
+  onKeptConflict?: TaskMergeToBaseOptions['onKeptConflict']
 ): Promise<GitUiResult<GitMergeIntegrationData>> {
   if (!input || typeof input.taskId !== 'string' || !input.taskId.trim()
     || typeof input.expectedSourceSha !== 'string' || !OID_PATTERN.test(input.expectedSourceSha)
@@ -375,6 +377,9 @@ export async function mergeIntegration(
     result = await deps.runner.mergeTaskToBase(input.taskId, {
       expectedSourceSha: input.expectedSourceSha.toLowerCase(),
       expectedTargetSha: input.expectedTargetSha.toLowerCase(),
+      expectedSourceBranch: input.expectedSourceBranch,
+      expectedTargetBranch: input.expectedTargetBranch,
+      onKeptConflict,
       ...(input.strategy ? { strategy: input.strategy } : {}),
       beforeMerge
     })

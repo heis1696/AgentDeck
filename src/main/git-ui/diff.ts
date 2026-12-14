@@ -84,6 +84,21 @@ async function resolveRef(ctx: ReadContext, root: string, ref: unknown): Promise
   return { ok: true, data: oid }
 }
 
+/** 返回 null 表示两端无共同祖先（git merge-base 退出码 1）；其余失败如实报错 */
+async function resolveMergeBase(ctx: ReadContext, root: string, base: string, target: string): Promise<GitUiResult<string | null>> {
+  const result = await ctx.git(['-C', root, 'merge-base', base, target], { maxBytes: 4096 })
+  if (!result.ok && !result.truncated && result.code === 1) return { ok: true, data: null }
+  if (!result.ok || result.truncated) return gitFailure(result)
+  const oid = result.stdout.trim()
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(oid)) return failure('git-failed', '无法解析 merge-base 结果')
+  return { ok: true, data: oid }
+}
+
+function appendNote(...notes: Array<string | undefined>): string | undefined {
+  const text = notes.filter(Boolean).join('；')
+  return text || undefined
+}
+
 async function checkIndexPath(ctx: ReadContext, root: string, file: string, literal: string): Promise<Failure | null> {
   const result = await ctx.git(['-C', root, 'ls-files', '--stage', '--full-name', '-z', '--', literal], { maxBytes: METADATA_MAX_BYTES })
   if (!result.ok) return gitFailure(result)
@@ -303,6 +318,7 @@ export async function getDiff(ctx: ReadContext, input: GitUiDiffRequest): Promis
     const literal = `:(top,literal)${file}`
     const revisions: string[] = []
     const trees: string[] = []
+    let rangeNote: string | undefined
     if (input.scope === 'commit' || input.scope === 'range') {
       const base = await resolveRef(ctx, root, input.baseRef)
       if (!base.ok) return base
@@ -314,6 +330,15 @@ export async function getDiff(ctx: ReadContext, input: GitUiDiffRequest): Promis
         if (!target.ok) return target
         revisions.push(target.data)
         trees.push(target.data)
+        // 三点语义与 integration.ts 的 target...source 同源：只展示 targetRef 自分叉以来的改动
+        const mergeBase = await resolveMergeBase(ctx, root, base.data, target.data)
+        if (!mergeBase.ok) return mergeBase
+        if (mergeBase.data) {
+          revisions[0] = mergeBase.data
+          trees[0] = mergeBase.data
+        } else {
+          rangeNote = '两分支无共同祖先，当前展示两端直接差异'
+        }
       }
     } else if (input.scope === 'staged') {
       trees.push('HEAD')
@@ -348,6 +373,7 @@ export async function getDiff(ctx: ReadContext, input: GitUiDiffRequest): Promis
     const checked = await inspectFile(root, file)
     if (!checked.ok) return checked
     if (!counts.data.entries || counts.data.binary) {
+      const note = appendNote(counts.data.binary ? '二进制文件无法显示文本差异' : undefined, rangeNote)
       return {
         ok: true,
         data: {
@@ -359,7 +385,7 @@ export async function getDiff(ctx: ReadContext, input: GitUiDiffRequest): Promis
           binary: counts.data.binary,
           truncated: false,
           empty: !counts.data.entries,
-          ...(counts.data.binary ? { note: '二进制文件无法显示文本差异' } : {})
+          ...(note ? { note } : {})
         }
       }
     }
@@ -368,6 +394,7 @@ export async function getDiff(ctx: ReadContext, input: GitUiDiffRequest): Promis
     const finalCheck = await inspectFile(root, file)
     if (!finalCheck.ok) return finalCheck
     const bounded = trimDiff(patch.stdout, patch.truncated)
+    const note = appendNote(rangeNote, bounded.truncated ? '差异内容超过上限，行数为完整统计' : undefined)
     return {
       ok: true,
       data: {
@@ -379,7 +406,7 @@ export async function getDiff(ctx: ReadContext, input: GitUiDiffRequest): Promis
         binary: false,
         truncated: bounded.truncated,
         empty: false,
-        ...(bounded.truncated ? { note: '差异内容超过上限，行数为完整统计' } : {})
+        ...(note ? { note } : {})
       }
     }
   } catch (error) {

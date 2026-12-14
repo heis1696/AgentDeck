@@ -191,6 +191,9 @@ export interface GitIntegrationsData {
 
 export interface GitMergeIntegrationInput {
   taskId: string
+  expectedSourceBranch?: string
+  expectedTargetBranch?: string
+  conflictAgentId?: string
   expectedSourceSha: string
   expectedTargetSha: string
   /** 默认 abort-on-conflict（保持主线干净）；keep-conflict-for-agent 保留冲突态交给 Agent 解决 */
@@ -206,6 +209,9 @@ export interface GitMergeIntegrationData {
   conflictFiles?: string[]
   dirty?: boolean
   keptConflictForAgent?: boolean
+  dispatchedTaskId?: string
+  dispatchedTaskTitle?: string
+  dispatchError?: string
   message: string
 }
 
@@ -550,9 +556,8 @@ function splitFields(line: string, count: number): string[] {
 export function sanitizeGitOutput(text: string): string {
   if (!text) return ''
   return text
-    .replace(/(https?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, '$1$2:***@')
-    .replace(/(https?:\/\/)([^/\s:@]{16,})@/gi, '$1***@')
-    .replace(/(authorization\s*:\s*(?:bearer|basic)\s+)[^\r\n]+/gi, '$1***')
+    .replace(/(https?:\/\/)[^/\s@]+@/gi, '$1***@')
+    .replace(/(authorization[ \t]*:[ \t]*(?:(?:bearer|basic)[ \t]+)?)[^\r\n]*/gi, '$1***')
 }
 
 /* ============================================================

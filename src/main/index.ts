@@ -1,6 +1,7 @@
 // AgentDeck 主进程入口
 import { app, BrowserWindow, Menu, Notification, Tray, dialog, ipcMain, nativeTheme, net, screen, shell } from 'electron'
 import { GitWorkbenchService } from './git-ui'
+import { inspectWorkspace, WorkspaceApprovals } from './git-ui/workspace-approvals'
 import { createGitAiReadOnlyBackends } from './git-ui/ai'
 import { sharedPathKey } from '../shared/path-key'
 import { isTerminalTaskStatus } from '../shared/taskflow'
@@ -1043,38 +1044,22 @@ const initMain = async (): Promise<void> => {
     subscriptionManager = createElectronSubscriptionManager()
 
     const allowedWorkspacesFile = path.join(app.getPath('userData'), 'git-allowed-workspaces.json')
-    const approved = new Map<string, string>()
-    try {
-      const saved: unknown = JSON.parse(fs.readFileSync(allowedWorkspacesFile, 'utf8'))
-      if (Array.isArray(saved)) {
-        for (const item of saved) {
-          if (typeof item === 'string' && path.isAbsolute(item) && !/[\x00-\x1f]/.test(item)) {
-            approved.set(sharedPathKey(item), item)
-          }
-        }
-      }
-    } catch { /* 首次运行或文件缺失忽略 */ }
-    const persistApprovedWorkspaces = () => {
-      try {
-        fs.mkdirSync(path.dirname(allowedWorkspacesFile), { recursive: true })
-        fs.writeFileSync(allowedWorkspacesFile, JSON.stringify([...approved.values()], null, 2))
-      } catch { /* 落盘失败不影响当次会话 */ }
-    }
-    const rememberPickedWorkspace = (dir: string) => {
-      if (!dir || !path.isAbsolute(dir) || /[\x00-\x1f]/.test(dir)) return
-      const k = sharedPathKey(dir)
-      if (!approved.has(k)) {
-        approved.set(k, dir)
-        persistApprovedWorkspaces()
-      }
+    const approved = new WorkspaceApprovals(allowedWorkspacesFile)
+    const loaded = approved.load()
+    const rememberPickedWorkspace = async (dir: string) => {
+      const binding = await inspectWorkspace(dir)
+      await loaded
+      if (binding && await approved.approve(binding)) declined.delete(sharedPathKey(dir))
     }
     const declined = new Set<string>()
     let recentDirsInFlight: Promise<string[]> | null = null
-    const recentDirs = () => {
+    const recentDirs = async (requested?: string) => {
+      await loaded
+      if (requested) return approved.list(requested)
       if (recentDirsInFlight) return recentDirsInFlight
       recentDirsInFlight = (async () => {
         const window = mainWindow
-        if (!window || window.isDestroyed()) return [...approved.values()]
+        if (!window || window.isDestroyed()) return approved.list()
         const stored: unknown = await window.webContents.executeJavaScriptInIsolatedWorld(1001, [{
           code: `(() => {
             const list = JSON.parse(localStorage.getItem('agentdeck:recent-workspaces') || '[]');
@@ -1094,38 +1079,33 @@ const initMain = async (): Promise<void> => {
             if (dirs.length >= 16) break
           }
         }
-        const bound = new Set(store.list().map(task => sharedPathKey(task.worktree?.repoDir || task.workdir)))
+        const allowed = new Set((await approved.list()).map(sharedPathKey))
         const unbound = dirs.filter(dir => {
           const k = sharedPathKey(dir)
-          return !bound.has(k) && !approved.has(k) && !declined.has(k)
+          return !allowed.has(k) && !declined.has(k)
         })
-        if (unbound.length) {
+        const bindings = (await Promise.all(unbound.map(inspectWorkspace))).filter(item => item !== undefined)
+        if (bindings.length) {
           const { response } = await dialog.showMessageBox(window, {
             type: 'question',
-            message: '允许 Git 工作台访问以下未绑定任务的本地工作区？',
-            detail: unbound.join('\n'),
+            message: '允许 Git 工作台访问以下本地工作区？',
+            detail: bindings.map(item => `${item.dir} → ${item.commonDir || item.realDir}`).join('\n'),
             buttons: ['允许并记住', '暂不允许'],
             defaultId: 0,
             cancelId: 1
           })
-          let changed = false
-          for (const dir of unbound) {
-            const k = sharedPathKey(dir)
-            if (response === 0) {
-              approved.set(k, dir)
-              changed = true
-            } else {
-              declined.add(k)
-            }
+          for (const binding of bindings) {
+            if (response === 0) await approved.approve(binding)
+            else declined.add(sharedPathKey(binding.dir))
           }
-          if (changed) persistApprovedWorkspaces()
         }
-        return [...approved.values()]
+        return approved.list()
       })().finally(() => { recentDirsInFlight = null })
       return recentDirsInFlight
     }
     gitWorkbench = new GitWorkbenchService({
       store, issueStore, runner, userData: app.getPath('userData'), recentDirs,
+      isWorkspaceBlocked: dir => approved.isRevoked(dir) || declined.has(sharedPathKey(dir)),
       openPath: dir => shell.openPath(dir),
       ai: {
         get agents() { return agents },

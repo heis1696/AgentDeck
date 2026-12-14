@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import childProcess from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -86,6 +87,7 @@ try {
         `export * as git from './src/main/git'`,
         `export * as merge from './src/main/auto-merge'`,
         `export * as lock from './src/main/git-ui/lock'`,
+        `export { GitWorkbenchService } from './src/main/git-ui'`,
         `export { TaskRunner } from './src/main/runner'`
       ].join('\n'),
       resolveDir: root,
@@ -94,7 +96,38 @@ try {
     },
     outfile, bundle: true, platform: 'node', format: 'cjs', target: 'node18', external: ['electron'], logLevel: 'silent'
   })
-  const { git: api, merge, lock, TaskRunner } = await import(pathToFileURL(outfile).href)
+  const { git: api, merge, lock, TaskRunner, GitWorkbenchService } = await import(pathToFileURL(outfile).href)
+
+  for (const mode of ['merge', 'realign']) {
+    for (const shape of ['same', 'local-parent', 'local-child']) {
+      const dir = initRepo(['ignored', mode, shape].join('-'))
+      write(dir, '.gitignore', 'protected\nprotected/\n')
+      git(dir, 'add', '.gitignore')
+      git(dir, 'commit', '-m', 'ignore local data')
+      const oldHead = git(dir, 'rev-parse', 'HEAD')
+      git(dir, 'checkout', '-b', 'feature')
+      const tracked = shape === 'local-parent' ? 'protected/child' : 'protected'
+      if (tracked.includes('/')) fs.mkdirSync(path.join(dir, 'protected'))
+      write(dir, tracked, 'tracked data\n')
+      git(dir, 'add', '-f', tracked)
+      git(dir, 'commit', '-m', 'track protected')
+      const source = git(dir, 'rev-parse', 'HEAD')
+      git(dir, 'checkout', 'main')
+      if (mode === 'merge') commitFile(dir, 'target.txt', 'diverged\n', 'diverge')
+      const local = shape === 'local-child' ? 'protected/child' : 'protected'
+      if (local.includes('/')) fs.mkdirSync(path.join(dir, 'protected'), { recursive: true })
+      const bytes = Buffer.from([0, 255, 13, 10, 128, 42])
+      fs.writeFileSync(path.join(dir, local), bytes)
+      if (mode === 'realign') git(dir, 'update-ref', 'refs/heads/main', source, oldHead)
+      const result = mode === 'merge'
+        ? await api.mergeBranchIntoWorkdir(dir, 'feature')
+        : await api.realignCleanWorktreeToHead(dir, oldHead)
+      assert.equal(result.ok, false, mode + ' ' + shape)
+      assert.deepEqual(fs.readFileSync(path.join(dir, local)), bytes)
+      assert.equal(hasMergeHead(dir), false)
+    }
+  }
+  console.log('OK ignored bytes and both parent/child conflicts survive merge and realign')
 
   {
     const dir = initRepo('realign')
@@ -226,6 +259,64 @@ try {
   }
   console.log('OK retained conflicts and default abort have correct MERGE_HEAD state')
 
+  for (const drift of ['head', 'branch']) {
+    const { dir, source, target } = makeConflict('abort-postcondition-' + drift)
+    const changedHead = git(dir, 'commit-tree', git(dir, 'rev-parse', 'HEAD^{tree}'), '-p', target, '-m', 'external advance')
+    git(dir, 'branch', 'other', target)
+    const originalSpawn = childProcess.spawn
+    let injected = false
+    childProcess.spawn = function (command, args, options) {
+      const child = originalSpawn.call(this, command, args, options)
+      if (command === 'git' && args.includes('--abort')) {
+        child.once('close', (code) => {
+          if (code !== 0) return
+          if (drift === 'head') git(dir, 'update-ref', 'refs/heads/main', changedHead, target)
+          else git(dir, 'symbolic-ref', 'HEAD', 'refs/heads/other')
+          injected = true
+        })
+      }
+      return child
+    }
+    try {
+      const result = await api.mergeBranchIntoWorkdir(dir, 'feature', { expectedSourceSha: source, expectedTargetSha: target })
+      assert.equal(injected, true)
+      assert.equal(result.abortFailed, true)
+      assert.equal(hasMergeHead(dir), false)
+      clean(dir)
+    } finally {
+      childProcess.spawn = originalSpawn
+    }
+  }
+  console.log('OK abort postconditions detect HEAD and branch drift')
+
+  {
+    const { dir, source, target } = makeConflict('abort-foreign-merge')
+    const originalSpawn = childProcess.spawn
+    let injected = false
+    childProcess.spawn = function (command, args, options) {
+      const child = originalSpawn.call(this, command, args, options)
+      if (command === 'git' && args.includes('--no-overwrite-ignore')) {
+        child.once('close', () => {
+          fs.writeFileSync(path.join(dir, '.git', 'MERGE_HEAD'), target + '\n')
+          injected = true
+        })
+      }
+      return child
+    }
+    try {
+      const result = await api.mergeBranchIntoWorkdir(dir, 'feature')
+      assert.equal(injected, true)
+      assert.equal(result.abortFailed, true)
+      assert.equal(git(dir, 'rev-parse', 'MERGE_HEAD'), target)
+    } finally {
+      childProcess.spawn = originalSpawn
+      fs.writeFileSync(path.join(dir, '.git', 'MERGE_HEAD'), source + '\n')
+      git(dir, 'merge', '--abort')
+    }
+    clean(dir)
+    console.log('OK foreign MERGE_HEAD is not aborted')
+  }
+
   {
     const { dir } = makeConflict('existing-merge')
     try { git(dir, 'merge', '--no-ff', 'feature') } catch {}
@@ -320,6 +411,82 @@ try {
     await assert.rejects(lock.withRepoWriteLock('', async () => {}), /repository directory is required/)
     await lock.withRepoWriteLock(sibling, async () => {})
     console.log('OK common-dir lock serializes worktrees, isolates repos, and ignores redirect env')
+  }
+
+  for (const retry of [false, true]) {
+    const dir = initRepo(`background-lock-${retry}`)
+    const { task, ports, store } = makePorts(dir)
+    const tracker = new merge.RunBaseMergeTracker(task.id, 'run')
+    tracker.baseBranch = 'main'
+    const branch = retry ? `agentdeck/task-${task.id}` : 'agentdeck/task_c1'
+    git(dir, 'branch', branch)
+    tracker.pendingBranches.add(branch)
+    const child = { id: 'child', status: 'done', worktree: { branch } }
+    store.get = id => id === task.id ? task : child
+    let claims = 0
+    store.claimGitOperation = () => { claims++; return undefined }
+    const input = { leaderTaskId: task.id, childId: child.id, seq: 1, trigger: 'review_pass', expectedLeader: {}, isActive: () => true }
+    let queued
+    await lock.withRepoWriteLock(dir, async () => {
+      queued = retry ? merge.retryPendingIntegrationBranchToBase(ports, tracker, input) : merge.mergeChildToBase(ports, tracker, input)
+      await sleep(1000)
+      assert.equal(claims, 0)
+    })
+    await queued
+    assert.equal(claims, 1)
+  }
+
+  {
+    const { dir, source, target } = makeConflict('workbench-review')
+    const { task, ports, store } = makePorts(dir, ['feature', 'alias'])
+    git(dir, 'branch', 'alias', source)
+    git(dir, 'branch', 'foreign', source)
+    git(dir, 'branch', 'same-target', target)
+    const queued = []
+    let otherWriter, entered = false
+    const service = new GitWorkbenchService({
+      store, issueStore: { get: () => undefined }, userData: tmp, recentDirs: () => [dir],
+      runner: { mergeTaskToBase: (id, opts) => merge.mergeTaskIntegrationToBase(ports, id, opts) },
+      ai: {
+        agents: [{ id: 'dev', backend: 'codex' }, { id: 'chosen', backend: 'codex' }], presets: [],
+        createTask: input => ({ ...input, id: 'resolver' }),
+        enqueueTask: async created => {
+          otherWriter = lock.withRepoWriteLock(dir, async () => { entered = true })
+          await sleep(300)
+          queued.push({ created, entered, mergeHead: git(dir, 'rev-parse', 'MERGE_HEAD') })
+        }
+      }
+    })
+    const review = { taskId: task.id, expectedSourceBranch: 'feature', expectedSourceSha: source,
+      expectedTargetBranch: 'main', expectedTargetSha: target, strategy: 'keep-conflict-for-agent', conflictAgentId: 'chosen' }
+    try {
+      git(dir, 'switch', 'same-target')
+      assert.equal((await service.mergeIntegration(review)).code, 'stale-ref')
+      git(dir, 'switch', 'main')
+      for (const invalid of [{ expectedSourceBranch: 'foreign' }, { expectedSourceSha: target }, { expectedTargetSha: source }]) {
+        assert.equal((await service.mergeIntegration({ ...review, ...invalid })).code, 'stale-ref')
+      }
+      assert.equal(hasMergeHead(dir), false)
+      const failed = await service.mergeIntegration({ ...review, conflictAgentId: 'missing' })
+      assert.equal(failed.ok, true, failed.error)
+      assert.match(failed.data.dispatchError, /冲突现场已保留.*重试派发/)
+      assert.equal(queued.length, 0)
+      assert.equal(hasMergeHead(dir), true)
+      git(dir, 'merge', '--abort')
+      const result = await service.mergeIntegration(review)
+      assert.equal(result.ok, true, result.error)
+      assert.equal(result.data.dispatchedTaskId, 'resolver')
+      assert.equal(result.data.dispatchedTaskTitle, queued[0].created.title)
+      assert.equal(queued.length, 1)
+      assert.equal(queued[0].created.agentId, 'chosen')
+      assert.equal(queued[0].created.workdir, dir)
+      assert.equal(queued[0].mergeHead, source)
+      assert.equal(queued[0].entered, false)
+      await otherWriter
+      assert.equal(entered, true)
+      git(dir, 'merge', '--abort')
+    } finally { service.dispose() }
+    console.log('OK branch and SHA review, background locks and in-lock conflict dispatch')
   }
 
   {

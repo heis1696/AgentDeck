@@ -41,33 +41,46 @@ export function boundDirs(tasks: Task[], recent: readonly string[]): string[] {
 
 export type RepoContext = ReadContext & { gitDir: string }
 
-export async function guardDirectory(deps: IntegrationDeps, requested: string, recent: readonly string[], tasks = deps.store.list()): Promise<RepoContext> {
+export async function guardDirectory(deps: IntegrationDeps, requested: string, recent: readonly string[], tasks = deps.store.list(), blocked?: (dir: string) => boolean): Promise<RepoContext> {
   if (!path.isAbsolute(requested) || /[\0\r\n]/.test(requested)) denied()
-  const allowed = boundDirs(tasks, recent)
+  const allowed = boundDirs(tasks, recent).filter(dir => !blocked?.(dir))
   const target = path.resolve(requested)
   const parent = path.dirname(path.dirname(target))
   const managedChild = same(path.dirname(target), path.join(parent, '.agentdeck-worktrees'))
-  const exact = allowed.find(dir => same(dir, target))
   const anchor = managedChild ? parent : target
-  const candidate = exact || allowed.find(dir => same(dir, anchor) || inside(anchor, dir))
+  if (blocked?.(anchor) || blocked?.(target)) denied()
+  const exact = allowed.find(dir => same(dir, target))
+  const candidate = recent.find(dir => same(dir, target) || inside(anchor, dir)) || exact || allowed.find(dir => inside(anchor, dir))
   if (!candidate) denied()
   const real = await realpath(target).catch(denied)
+  const explicit = recent.some(dir => same(dir, candidate))
+  if (!explicit && (!same(real, target) || !same(await realpath(candidate).catch(denied), candidate))) denied()
   if (managedChild && !same(real, path.join(await realpath(parent), '.agentdeck-worktrees', path.basename(target)))) denied()
-  if (!exact) {
+  if (!same(candidate, target)) {
     const probe = await runGitStream(candidate, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
-    if (!probe.ok || !same(await realpath(probe.stdout.trimEnd()), path.join(await realpath(anchor), '.git'))) denied()
+    if (!probe.ok || probe.truncated || !same(await realpath(probe.stdout.trimEnd()).catch(denied), path.join(await realpath(anchor), '.git'))) denied()
   }
   const probe = await runGitStream(real, ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir', '--absolute-git-dir'])
   if (!probe.ok) {
-    if (!exact || managed(real)) denied()
+    if (!explicit || !exact || managed(real)) denied()
     return { dir: real, repoDir: real, gitDir: '', ownership: 'not-a-repo', activeTasks: [], pendingIntegrationCount: 0, git: async () => denied() }
   }
   const paths = probe.stdout.trimEnd().split(/\r?\n/)
-  if (paths.length !== 3 || !paths.every(item => path.isAbsolute(item))) denied()
+  if (probe.truncated || paths.length !== 3 || !paths.every(item => path.isAbsolute(item))) denied()
   const [dir, common, gitDir] = await Promise.all(paths.map(item => realpath(item)))
   const repoDir = path.dirname(common)
   if (!inside(dir, real) || !same(common, path.join(repoDir, '.git')) || !inside(common, gitDir)) denied()
   const linked = !same(dir, repoDir)
+  if (blocked?.(repoDir)) denied()
+  if (!explicit) {
+    const binding = tasks.find(task => task.worktree
+      ? same(task.worktree.repoDir, repoDir) && (same(candidate, repoDir) || same(candidate, task.worktree.path))
+      : same(task.workdir, candidate) && inside(repoDir, candidate) && !managed(candidate))
+    if (!binding || !same(common, path.join(linked ? parent : dir, '.git'))) denied()
+    const recorded = binding.worktree?.createdAt ?? binding.createdAt
+    const metadata = await Promise.all([lstat(repoDir), lstat(common), lstat(candidate)]).catch(denied)
+    if (!recorded || metadata.some(item => !item.isDirectory() || Math.floor(item.birthtimeMs) > recorded)) denied()
+  }
   const owner = tasks.find(task => task.worktree && same(task.worktree.path, dir) && task.worktree.cleanupStatus !== 'removed')
   if (linked || managed(dir)) {
     if (!same(path.dirname(dir), path.join(repoDir, '.agentdeck-worktrees')) || worktreeInPool(repoDir, dir)) denied()
