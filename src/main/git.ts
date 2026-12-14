@@ -4175,6 +4175,37 @@ function classifyPorcelainDirt(stdout: string, nulSeparated = false): { stagedOn
  * 未跟踪或工作副本列有改动 = 领队真实未落盘改动，fail-closed 拒绝对齐；
  * refresh 撞 index.lock（并发）按锁退避重试（400-900ms 抖动 × 2），耗尽 fail-closed。
  */
+async function hasUnsafeCheckoutOverlap(wtDir: string, fromTree: string, toTree: string, timeout: number): Promise<boolean> {
+  const env = readOnlyGitEnv()
+  const results = await Promise.all([
+    runGitWithLockRetry(wtDir, ['diff', '--no-renames', '--name-only', '--diff-filter=AMT', '-z', fromTree, toTree, '--'], timeout, env, true),
+    runGitWithLockRetry(wtDir, ['ls-files', '--others', '--ignored', '--exclude-standard', '-z'], timeout, env, true),
+    runGitWithLockRetry(wtDir, ['ls-files', '--others', '--exclude-standard', '-z'], timeout, env, true),
+    runGitWithLockRetry(wtDir, ['ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '-z'], timeout, env, true),
+    runGitWithLockRetry(wtDir, ['ls-files', '--others', '--exclude-standard', '--directory', '-z'], timeout, env, true)
+  ])
+  if (results.some((result) => !result.ok || (result.stdout !== '' && !result.stdout.endsWith('\0')) || result.stdout.includes('\ufffd'))) return true
+  const paths = results.map((result) => result.stdout.split('\0').filter(Boolean).map((value) => value.replace(/\/$/, '').toLowerCase()))
+  const local = new Set(paths.slice(1).flat())
+  for (const changed of paths[0]) {
+    if (local.has(changed)) return true
+    let parent = changed
+    while (parent.includes('/')) {
+      parent = parent.slice(0, parent.lastIndexOf('/'))
+      if (local.has(parent)) return true
+    }
+  }
+  const changedPaths = new Set(paths[0])
+  for (const file of local) {
+    let parent = file
+    while (parent.includes('/')) {
+      parent = parent.slice(0, parent.lastIndexOf('/'))
+      if (changedPaths.has(parent)) return true
+    }
+  }
+  return false
+}
+
 export async function realignCleanWorktreeToHead(wtDir: string, expectedOldHeadSha?: string): Promise<{ ok: boolean; reason?: string }> {
   if (!wtDir || !fs.existsSync(wtDir)) return { ok: false, reason: 'worktree directory missing' }
   const statusTimeout = await planGitOpTimeout(wtDir, 'status')
@@ -4196,15 +4227,19 @@ export async function realignCleanWorktreeToHead(wtDir: string, expectedOldHeadS
     return { ok: false, reason: 'worktree has real uncommitted changes (fail-closed); scene preserved' }
   }
   const mergeTimeout = await planGitOpTimeout(wtDir, 'merge')
+  const indexTree = await runGitWithLockRetry(wtDir, [...perf, 'write-tree'], statusTimeout, undefined, true)
+  if (!indexTree.ok || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(indexTree.stdout.trim())) return { ok: false, reason: 'index tree verification failed; scene preserved' }
   if (expectedOldHeadSha !== undefined) {
     if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(expectedOldHeadSha)) {
       return { ok: false, reason: 'invalid previous HEAD; scene preserved' }
     }
     const oldTree = await runGitWithLockRetry(wtDir, ['rev-parse', '--verify', '--quiet', `${expectedOldHeadSha}^{tree}`], 15000, roEnv)
-    const indexTree = await runGitWithLockRetry(wtDir, [...perf, 'write-tree'], statusTimeout, undefined, true)
     if (!oldTree.ok || !indexTree.ok || !oldTree.stdout.trim() || oldTree.stdout.trim() !== indexTree.stdout.trim()) {
       return { ok: false, reason: 'index differs from previous HEAD or tree verification failed (fail-closed); scene preserved' }
     }
+  }
+  if (await hasUnsafeCheckoutOverlap(wtDir, indexTree.stdout.trim(), 'HEAD', statusTimeout)) {
+    return { ok: false, reason: 'checkout paths overlap local files or cannot be verified; scene preserved' }
   }
   const reset = await runGitWithLockRetry(wtDir, [...perf, 'reset', '--hard', 'HEAD'], mergeTimeout, undefined, true)
   if (!reset.ok) return { ok: false, reason: `reset failed: ${gitError(reset)}` }
@@ -4428,9 +4463,12 @@ export async function mergeBranchIntoWorkdir(
     if (!(await refsStillCurrent())) {
       return refuse('源分支或目标分支已变化，请刷新后重新审查', { targetBranch, stale: true })
     }
+    if (await hasUnsafeCheckoutOverlap(targetDir, headBefore, sourceHead, mergeTimeout)) {
+      return refuse('合入路径与本地文件冲突或无法安全核验', { targetBranch, dirty: true })
+    }
     const merged = await runGitWithLockRetry(
       targetDir,
-      [...gitPerfArgs(), ...AGENT_GIT_IDENTITY, 'merge', '--no-ff', '-m', commitMsg, sourceHead],
+      [...gitPerfArgs(), ...AGENT_GIT_IDENTITY, 'merge', '--no-ff', '--no-overwrite-ignore', '-m', commitMsg, sourceHead],
       mergeTimeout,
       undefined,
       true
@@ -4450,10 +4488,15 @@ export async function mergeBranchIntoWorkdir(
       if (options.keepConflict && hasMergeHead) {
         return refuse(`合入 ${targetBranch} 冲突，已保留冲突工作区供 Agent 处理`, { targetBranch, conflict: true, keptConflict: true, conflictFiles })
       }
-      const aborted = await runGitWithLockRetry(targetDir, ['merge', '--abort'], mergeTimeout, undefined, true)
+      const ownedMerge = await runGitWithLockRetry(targetDir, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], 15000, readOnlyGitEnv())
+      const aborted = ownedMerge.ok && ownedMerge.stdout.trim() === sourceHead
+        ? await runGitWithLockRetry(targetDir, ['merge', '--abort'], mergeTimeout, undefined, true)
+        : undefined
       const afterAbort = await runGitWithLockRetry(targetDir, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], 15000, readOnlyGitEnv())
-      const cleanAfterAbort = await worktreeDirty(targetDir)
-      const abortFailed = !aborted.ok || afterAbort.ok || afterAbort.code !== 1 || !cleanAfterAbort.ok || cleanAfterAbort.dirty
+      const cleanAfterAbort = await runGitWithLockRetry(targetDir, [...gitPerfArgs(), 'status', '--porcelain', '--untracked-files=all', '-z'], mergeTimeout, readOnlyGitEnv(), true)
+      const [branchAfterAbort, headAfterAbort] = await Promise.all([probeCurrentBranch(targetDir), branchHead(targetDir, 'HEAD')])
+      const abortFailed = !aborted?.ok || afterAbort.ok || afterAbort.code !== 1 || !cleanAfterAbort.ok || cleanAfterAbort.stdout !== ''
+        || !branchAfterAbort.ok || branchAfterAbort.branch !== targetBranch || headAfterAbort !== headBefore
       return refuse(
         (conflictFiles.length
           ? `合入 ${targetBranch} 冲突（${conflictFiles.join('、')}）`

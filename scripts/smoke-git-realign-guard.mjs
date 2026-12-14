@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import childProcess from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -95,6 +96,37 @@ try {
     outfile, bundle: true, platform: 'node', format: 'cjs', target: 'node18', external: ['electron'], logLevel: 'silent'
   })
   const { git: api, merge, lock, TaskRunner } = await import(pathToFileURL(outfile).href)
+
+  for (const mode of ['merge', 'realign']) {
+    for (const shape of ['same', 'local-parent', 'local-child']) {
+      const dir = initRepo(['ignored', mode, shape].join('-'))
+      write(dir, '.gitignore', 'protected\nprotected/\n')
+      git(dir, 'add', '.gitignore')
+      git(dir, 'commit', '-m', 'ignore local data')
+      const oldHead = git(dir, 'rev-parse', 'HEAD')
+      git(dir, 'checkout', '-b', 'feature')
+      const tracked = shape === 'local-parent' ? 'protected/child' : 'protected'
+      if (tracked.includes('/')) fs.mkdirSync(path.join(dir, 'protected'))
+      write(dir, tracked, 'tracked data\n')
+      git(dir, 'add', '-f', tracked)
+      git(dir, 'commit', '-m', 'track protected')
+      const source = git(dir, 'rev-parse', 'HEAD')
+      git(dir, 'checkout', 'main')
+      if (mode === 'merge') commitFile(dir, 'target.txt', 'diverged\n', 'diverge')
+      const local = shape === 'local-child' ? 'protected/child' : 'protected'
+      if (local.includes('/')) fs.mkdirSync(path.join(dir, 'protected'), { recursive: true })
+      const bytes = Buffer.from([0, 255, 13, 10, 128, 42])
+      fs.writeFileSync(path.join(dir, local), bytes)
+      if (mode === 'realign') git(dir, 'update-ref', 'refs/heads/main', source, oldHead)
+      const result = mode === 'merge'
+        ? await api.mergeBranchIntoWorkdir(dir, 'feature')
+        : await api.realignCleanWorktreeToHead(dir, oldHead)
+      assert.equal(result.ok, false, mode + ' ' + shape)
+      assert.deepEqual(fs.readFileSync(path.join(dir, local)), bytes)
+      assert.equal(hasMergeHead(dir), false)
+    }
+  }
+  console.log('OK ignored bytes and both parent/child conflicts survive merge and realign')
 
   {
     const dir = initRepo('realign')
@@ -225,6 +257,64 @@ try {
     clean(dir)
   }
   console.log('OK retained conflicts and default abort have correct MERGE_HEAD state')
+
+  for (const drift of ['head', 'branch']) {
+    const { dir, source, target } = makeConflict('abort-postcondition-' + drift)
+    const changedHead = git(dir, 'commit-tree', git(dir, 'rev-parse', 'HEAD^{tree}'), '-p', target, '-m', 'external advance')
+    git(dir, 'branch', 'other', target)
+    const originalSpawn = childProcess.spawn
+    let injected = false
+    childProcess.spawn = function (command, args, options) {
+      const child = originalSpawn.call(this, command, args, options)
+      if (command === 'git' && args.includes('--abort')) {
+        child.once('close', (code) => {
+          if (code !== 0) return
+          if (drift === 'head') git(dir, 'update-ref', 'refs/heads/main', changedHead, target)
+          else git(dir, 'symbolic-ref', 'HEAD', 'refs/heads/other')
+          injected = true
+        })
+      }
+      return child
+    }
+    try {
+      const result = await api.mergeBranchIntoWorkdir(dir, 'feature', { expectedSourceSha: source, expectedTargetSha: target })
+      assert.equal(injected, true)
+      assert.equal(result.abortFailed, true)
+      assert.equal(hasMergeHead(dir), false)
+      clean(dir)
+    } finally {
+      childProcess.spawn = originalSpawn
+    }
+  }
+  console.log('OK abort postconditions detect HEAD and branch drift')
+
+  {
+    const { dir, source, target } = makeConflict('abort-foreign-merge')
+    const originalSpawn = childProcess.spawn
+    let injected = false
+    childProcess.spawn = function (command, args, options) {
+      const child = originalSpawn.call(this, command, args, options)
+      if (command === 'git' && args.includes('--no-overwrite-ignore')) {
+        child.once('close', () => {
+          fs.writeFileSync(path.join(dir, '.git', 'MERGE_HEAD'), target + '\n')
+          injected = true
+        })
+      }
+      return child
+    }
+    try {
+      const result = await api.mergeBranchIntoWorkdir(dir, 'feature')
+      assert.equal(injected, true)
+      assert.equal(result.abortFailed, true)
+      assert.equal(git(dir, 'rev-parse', 'MERGE_HEAD'), target)
+    } finally {
+      childProcess.spawn = originalSpawn
+      fs.writeFileSync(path.join(dir, '.git', 'MERGE_HEAD'), source + '\n')
+      git(dir, 'merge', '--abort')
+    }
+    clean(dir)
+    console.log('OK foreign MERGE_HEAD is not aborted')
+  }
 
   {
     const { dir } = makeConflict('existing-merge')
