@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
-import { FolderOpen, RefreshCw } from 'lucide-react'
+import { FolderOpen, GitBranch, RefreshCw } from 'lucide-react'
+import { ui } from '../ui/interaction-center'
 import { bridge, workspaceGitSummary, type WorkspaceGitSummary } from '../api'
 
 function truncate(value: string, max: number) {
@@ -24,11 +25,11 @@ export function WorkspaceGitCard({ dir }: { dir: string }) {
     return () => { alive = false }
   }, [dir, tick])
   if (!summary) return null
-  return <WorkspaceGitCardView summary={summary} onRefresh={() => setTick((value) => value + 1)} onOpen={() => void bridge.openPath(dir)} />
+  return <WorkspaceGitCardView summary={summary} onRefresh={() => setTick((value) => value + 1)} onOpen={() => void bridge.openPath(dir)} onOpenGit={() => ui.openGit({ dir, mode: 'working-tree' })} />
 }
 
 /** 纯视图层（可 SSR 冒烟）：normal 拿 ok:true 的概览，not-a-repo 灰态，其余失败态不渲染 */
-export function WorkspaceGitCardView({ summary, onRefresh, onOpen }: { summary: WorkspaceGitSummary; onRefresh: () => void; onOpen: () => void }) {
+export function WorkspaceGitCardView({ summary, onRefresh, onOpen, onOpenGit }: { summary: WorkspaceGitSummary; onRefresh: () => void; onOpen: () => void; onOpenGit?: () => void }) {
   if (!summary.ok) {
     if (summary.code === 'not-a-repo') {
       return <div className="workspace-git-card is-muted" data-code="not-a-repo" role="note">非 git 仓库 · 仍可派单，执行后无改动对比</div>
@@ -52,6 +53,7 @@ export function WorkspaceGitCardView({ summary, onRefresh, onOpen }: { summary: 
       </span>
     )}
     <span className="wg-actions">
+      {onOpenGit && <button type="button" className="icon-btn" onClick={onOpenGit} title="打开 Git 工作台" aria-label="打开 Git 工作台"><GitBranch size={12} aria-hidden="true" /></button>}
       <button type="button" className="icon-btn" onClick={onRefresh} title="刷新工作区状态" aria-label="刷新工作区状态"><RefreshCw size={12} aria-hidden="true" /></button>
       <button type="button" className="icon-btn" onClick={onOpen} title="在资源管理器打开" aria-label="打开工作目录"><FolderOpen size={12} aria-hidden="true" /></button>
     </span>
