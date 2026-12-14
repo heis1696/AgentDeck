@@ -175,7 +175,8 @@ async function confirm(danger = true) {
   return request
 }
 const render = (component, props) => act(async () => app.render(createElement(component, props)))
-const patch = { file: 'a.txt', scope: 'unstaged', diff, additions: 2, deletions: 2, binary: false, truncated: false, empty: false }
+const hunkHashes = ['1'.repeat(64), '2'.repeat(64)]
+const patch = { file: 'a.txt', scope: 'unstaged', diff, additions: 2, deletions: 2, binary: false, truncated: false, empty: false, hunkHashes }
 const hunkCalls = []
 const diffProps = { data: patch, canApplyHunk: true, onApplyHunk: (...args) => hunkCalls.push(args) }
 await render(GitDiffViewer, { ...diffProps, data: { ...patch, truncated: true } })
@@ -186,16 +187,16 @@ await render(GitDiffViewer, diffProps)
 let hunkBars = all('.gw-hunk-acts')
 assert.equal(hunkBars.length, 2)
 await click(button(/暂存此块/, hunkBars[1]))
-assert.deepEqual(hunkCalls.at(-1), ['stage', 1, '@@ -9 +8,2 @@'])
+assert.deepEqual(hunkCalls.at(-1), ['stage', 1, '@@ -9 +8,2 @@', hunkHashes[1]])
 await click(button(/丢弃此块/, hunkBars[0]))
 if (ui.getState().confirm) await confirm()
-assert.deepEqual(hunkCalls.at(-1), ['discard', 0, '@@ -3,3 +3,2 @@'])
+assert.deepEqual(hunkCalls.at(-1), ['discard', 0, '@@ -3,3 +3,2 @@', hunkHashes[0]])
 await click(button(/统一内联/))
 assert.match(query('[data-layout=unified]').textContent, /-removed/)
 hunkBars = all('.gw-hunk-acts')
 assert.equal(hunkBars.length, 2)
 await click(button(/暂存此块/, hunkBars[1]))
-assert.deepEqual(hunkCalls.at(-1), ['stage', 1, '@@ -9 +8,2 @@'])
+assert.deepEqual(hunkCalls.at(-1), ['stage', 1, '@@ -9 +8,2 @@', hunkHashes[1]])
 await click(button(/左右分栏/))
 await key(window, '/')
 assert.equal(document.activeElement, query('input'))
@@ -210,7 +211,7 @@ assert.ok(query('[data-wrap=true]'))
 await render(GitDiffViewer, { ...diffProps, data: { ...patch, scope: 'staged' } })
 assert.equal(all('.gw-hunk-acts').length, 2)
 await click(button(/取消暂存此块/, all('.gw-hunk-acts')[1]))
-assert.deepEqual(hunkCalls.at(-1), ['unstage', 1, '@@ -9 +8,2 @@'])
+assert.deepEqual(hunkCalls.at(-1), ['unstage', 1, '@@ -9 +8,2 @@', hunkHashes[1]])
 await render(GitDiffViewer, { ...diffProps, hunkBusy: true })
 assert.ok(all('.gw-hunk-acts button').length > 0 && all('.gw-hunk-acts button').every(node => node.disabled))
 for (const data of [
@@ -226,6 +227,18 @@ await render(GitDiffViewer, { data: { ...patch, binary: true } })
 assert.match(host.textContent, /二进制/)
 await render(GitDiffViewer, { data: { ...patch, empty: true, diff: '' } })
 assert.match(host.textContent, /没有可显示/)
+
+const embeddedCarriageReturn = '@@ -1,1 +1,2 @@\n-old\n+foo\r@@ -99,1 +99,1 @@\n+bar\n@@ -3,1 +4,1 @@\n-before\n+after\n'
+await render(GitDiffViewer, { ...diffProps, data: { ...patch, diff: embeddedCarriageReturn } })
+for (const layout of ['split', 'unified']) {
+  if (layout === 'unified') await click(button(/统一内联/))
+  assert.ok(query(`[data-layout=${layout}]`))
+  assert.deepEqual(all('.gw-hunk-bar code').map(node => node.textContent), ['@@ -1,1 +1,2 @@', '@@ -3,1 +4,1 @@'])
+  assert.equal(all('.gw-hunk-acts').length, 2, `${layout} 不应将正文中的裸回车误计为 Hunk`)
+  assert.match(query('.gw-diff-table').textContent, /foo\r@@ -99,1 \+99,1 @@/)
+  await click(button(/暂存此块/, all('.gw-hunk-acts')[1]))
+  assert.deepEqual(hunkCalls.at(-1), ['stage', 1, '@@ -3,1 +4,1 @@', hunkHashes[1]])
+}
 
 const dir = '/repo'
 const opened = []
@@ -264,6 +277,7 @@ const refs = {
   tags: [{ name: 'v1.0', sha: firstParent, shortSha: firstParent.slice(0, 7) }],
   stashes: [{ index: 0, ref: 'stash@{0}', message: 'WIP: 保存修改', branch: 'main', sha: secondParent }]
 }
+const snapshotTips = [head, firstParent, secondParent]
 const extraCommit = { ...commits[3], hash: 'e'.repeat(40), shortHash: 'eeeeeee', subject: '更早的提交' }
 const calls = []
 const listeners = { output: new Set(), changed: new Set() }
@@ -281,6 +295,7 @@ let draftMode = 'success'
 let releaseDraft
 let syncMode = 'success'
 let releaseSync
+let pendingStashPreview
 let reads = 0
 const api = window.agentdeck.gitUi = {
   repos: async dirs => {
@@ -298,7 +313,7 @@ const api = window.agentdeck.gitUi = {
     const filtered = request.query ? commits.filter(commit => `${commit.subject} ${commit.author} ${commit.hash} ${commit.refs.map(ref => ref.name).join(' ')}`.includes(request.query)) : commits
     return ok(request.skip >= 4
       ? { commits: [extraCommit], hasMore: false, nextSkip: 5, headSha: head }
-      : { commits: filtered, hasMore: !request.query, nextSkip: 4, headSha: head })
+      : { commits: filtered, hasMore: !request.query, nextSkip: 4, headSha: head, snapshotTips })
   },
   commitDetail: command('commitDetail', request => ({
     ...(commits.find(commit => commit.hash === request.commitSha) || commits[0]), body: '完整正文',
@@ -315,8 +330,12 @@ const api = window.agentdeck.gitUi = {
   commit: command('commit', { sha: head, shortSha: 'aaaaaaa', branch: 'main', summary: '已提交' }),
   branchOp: command('branchOp', request => ({ op: request.op, branch: request.name, summary: '完成' })),
   tagOp: command('tagOp', request => ({ op: request.op, name: request.name, summary: '完成' })),
-  stashOp: command('stashOp', request => ({ op: request.op, ref: request.ref, summary: '完成',
-    diff: request.op === 'show-diff' ? { ...patch, file: 'stash.patch', scope: 'range' } : undefined })),
+  stashOp: request => {
+    remember('stashOp', request)
+    if (request.op === 'show-diff' && pendingStashPreview) return pendingStashPreview
+    return Promise.resolve(ok({ op: request.op, ref: request.ref, summary: '完成',
+      diff: request.op === 'show-diff' ? { ...patch, file: 'stash.patch', scope: 'range' } : undefined }))
+  },
   commitOp: command('commitOp', request => ({ op: request.op, summary: '完成' })),
   applyHunk: command('applyHunk', request => ({ file: request.file, action: request.action, hunkIndex: request.hunkIndex })),
   ignoreFile: command('ignoreFile', { added: ['src/a.txt'], skipped: [] }),
@@ -365,13 +384,24 @@ const laneColors = new Set(all('.gw-commit-row svg').flatMap(node => [...node.in
 assert.ok(laneColors.size >= 2, '分叉提交应绘制多条不同色槽的泳道')
 for (const refClass of ['head', 'branch', 'remote', 'tag', 'int']) assert.ok(query(`.gw-ref-${refClass}`), `缺少 ${refClass} 引用胶囊`)
 assert.equal(last('log').dir, dir)
+assert.equal(last('log').snapshotTips, undefined)
 if (!calls.some(([name, input]) => name === 'log' && input.skip === 4)) await click(button(/加载更多/))
 await waitFor(() => calls.some(([name, input]) => name === 'log' && input.skip === 4), '日志分页')
+assert.deepEqual(calls.find(([name, input]) => name === 'log' && input.skip === 4)[1].snapshotTips, snapshotTips)
 await waitFor(() => host.textContent.includes('更早的提交'), '分页追加提交')
+assert.equal(commits[0].parents.length, 2)
+await context(commitRow(/合并提交/))
+assert.equal(menuItem(/Cherry.Pick|拣选/i).disabled, true, '合并提交右键不应允许 Cherry-Pick')
+assert.equal(menuItem(/Revert|还原/i).disabled, true, '合并提交右键不应允许 Revert')
+await waitFor(() => last('commitDetail')?.commitSha === head && !!query('.gw-commit-actions'), '合并提交详情')
+assert.equal(button(/Cherry.Pick|拣选/i, query('.gw-commit-actions')).disabled, true, '合并提交详情不应允许 Cherry-Pick')
+assert.equal(button(/Revert|还原/i, query('.gw-commit-actions')).disabled, true, '合并提交详情不应允许 Revert')
+await closeMenu()
 const logSearch = query('.gw-log-filter input')
 await input(logSearch, 'Alice')
 await waitFor(() => last('log')?.query === 'Alice', '日志搜索防抖')
 assert.equal(last('log').dir, dir)
+assert.equal(last('log').snapshotTips, undefined, '新搜索首屏不应复用旧快照')
 assert.match(host.textContent, /搜索/)
 const range = query('.gw-log-filter select')
 assert.ok(range)
@@ -379,11 +409,14 @@ const currentOption = [...range.options].find(option => /仅当前分支/.test(o
 assert.ok(currentOption)
 await input(range, currentOption.value)
 await waitFor(() => last('log')?.scope === 'current', '日志范围筛选')
+assert.equal(last('log').snapshotTips, undefined, '新范围首屏不应复用旧快照')
 await input(logSearch, '')
 await waitFor(() => !last('log')?.query, '清除日志筛选')
 await click(commitRow(/搜索/))
 await waitFor(() => last('commitDetail')?.commitSha === firstParent, '提交详情')
 assert.deepEqual(last('commitDetail'), { dir, commitSha: firstParent })
+assert.equal(button(/Cherry.Pick|拣选/i, query('.gw-commit-actions')).disabled, false, '普通提交仍可 Cherry-Pick')
+assert.equal(button(/Revert|还原/i, query('.gw-commit-actions')).disabled, false, '普通提交仍可 Revert')
 assert.match(host.textContent, /完整正文/)
 await click(fileRow(/history\.txt/))
 await waitFor(() => last('diff')?.scope === 'commit', '历史文件 Diff')
@@ -412,6 +445,7 @@ if (ui.getState().confirm) await confirm()
 await waitFor(() => last('commitOp')?.op === 'cherry-pick', '拣选提交')
 assert.equal(last('commitOp').dir, dir)
 assert.equal(last('commitOp').commitSha, firstParent)
+assert.equal(last('commitOp').expectedBranch, 'main')
 
 const submitDialog = () => click(query('.gw-input-dialog button[type=submit]'))
 await context(commitRow(/搜索/))
@@ -421,25 +455,26 @@ await submitDialog()
 assert.equal(last('commitOp').op, 'cherry-pick', 'Hard Reset 在危险确认前不得执行')
 assert.match(ui.getState().confirm.body, /丢弃/)
 await confirm()
-assert.deepEqual(last('commitOp'), { dir, op: 'reset', commitSha: firstParent, resetMode: 'hard', expectedHeadSha: head })
+assert.deepEqual(last('commitOp'), { dir, op: 'reset', commitSha: firstParent, resetMode: 'hard', expectedHeadSha: head, expectedBranch: 'main' })
 await context(commitRow(/搜索/))
 await click(menuItem(/打标签/))
 const tagFields = all('.gw-input-dialog input')
 await input(tagFields[0], 'v2.0')
 await input(tagFields[1], '发布说明')
 await submitDialog()
-assert.deepEqual(last('tagOp'), { dir, op: 'create', name: 'v2.0', target: firstParent, message: '发布说明', expectedHeadSha: head })
+assert.deepEqual(last('tagOp'), { dir, op: 'create', name: 'v2.0', target: firstParent, message: '发布说明', expectedHeadSha: head, expectedBranch: 'main' })
 await click(button(/\+ 分支/))
 await input(query('.gw-input-dialog input'), 'new-topic')
 await submitDialog()
 assert.equal(last('branchOp').name, 'new-topic')
 assert.equal(last('branchOp').op, 'create')
+assert.equal(last('branchOp').expectedBranch, 'main')
 await click(button(/Stash ▾/))
 await click(menuItem(/保存贮藏/))
 await input(query('.gw-input-dialog input[type=text]'), '保留进行中的工作')
 await click(query('.gw-input-dialog input[type=checkbox]'))
 await submitDialog()
-assert.deepEqual(last('stashOp'), { dir, op: 'save', message: '保留进行中的工作', includeUntracked: true, expectedHeadSha: head })
+assert.deepEqual(last('stashOp'), { dir, op: 'save', message: '保留进行中的工作', includeUntracked: true, expectedHeadSha: head, expectedBranch: 'main' })
 
 status = dirty
 await open({ dir })
@@ -462,7 +497,7 @@ await context(thirdFile())
 for (const label of [/暂存/, /丢弃/, /gitignore/i, /复制.*路径/, /定位/, /Agent.*审查/]) menuItem(label)
 await click(menuItem(/暂存/))
 await waitFor(() => count('stage') > 0, 'Ctrl 多选批量暂存')
-assert.deepEqual(last('stage'), { dir, expectedHeadSha: head, files: ['src/a.txt', 'src/c.txt'] })
+assert.deepEqual(last('stage'), { dir, expectedHeadSha: head, expectedBranch: 'main', files: ['src/a.txt', 'src/c.txt'] })
 
 await click(firstFile())
 await click(thirdFile(), { shiftKey: true })
@@ -478,6 +513,7 @@ await confirm()
 assert.deepEqual(last('discard').files, ['src/a.txt', 'src/b.txt', 'src/c.txt'])
 assert.equal(last('discard').dir, dir)
 assert.equal(last('discard').expectedHeadSha, head)
+assert.equal(last('discard').expectedBranch, 'main')
 assert.notEqual(last('discard').includeUntracked, true)
 
 await click(firstFile())
@@ -485,7 +521,7 @@ firstFile().focus()
 await key(firstFile(), 'a', { ctrlKey: true })
 assert.match(host.textContent, /已选\s*4\s*项/)
 await click(button(/暂存选中/))
-assert.deepEqual(last('stage'), { dir, expectedHeadSha: head, files: ['src/a.txt', 'src/b.txt', 'src/c.txt', 'new.txt'] })
+assert.deepEqual(last('stage'), { dir, expectedHeadSha: head, expectedBranch: 'main', files: ['src/a.txt', 'src/b.txt', 'src/c.txt', 'new.txt'] })
 await click(firstFile())
 await click(middleFile(), { metaKey: true })
 assert.match(host.textContent, /已选\s*2\s*项/)
@@ -522,7 +558,7 @@ await click(fileRow(/indexed\.txt/))
 await click(fileRow(/staged2\.txt/), { ctrlKey: true })
 await context(fileRow(/staged2\.txt/))
 await click(menuItem(/取消暂存/))
-assert.deepEqual(last('unstage'), { dir, expectedHeadSha: head, files: ['indexed.txt', 'staged2.txt'] })
+assert.deepEqual(last('unstage'), { dir, expectedHeadSha: head, expectedBranch: 'main', files: ['indexed.txt', 'staged2.txt'] })
 await click(fileRow(/indexed\.txt/))
 await context(fileRow(/indexed\.txt/))
 await click(menuItem(/丢弃全部改动/))
@@ -530,19 +566,39 @@ await confirm()
 assert.deepEqual(last('discard').files, ['indexed.txt'])
 assert.equal(last('discard').includeStaged, true)
 assert.equal(last('discard').expectedHeadSha, head)
+assert.equal(last('discard').expectedBranch, 'main')
+
+const renamed = { path: 'moved/new name.txt', origPath: 'old name.txt', staged: 'R', additions: 1, deletions: 0 }
+status = { ...dirty, staged: [...dirty.staged, renamed], totalEntries: 7 }
+await refresh()
+await waitFor(() => all('.gw-file-row').some(node => node.getAttribute('data-path') === renamed.path), '已暂存的重命名文件')
+await context(fileRow(/new name\.txt/))
+await click(menuItem(/取消暂存/))
+assert.deepEqual(last('unstage'), { dir, expectedHeadSha: head, expectedBranch: 'main', files: [renamed.path, renamed.origPath] })
+await context(fileRow(/new name\.txt/))
+await click(menuItem(/丢弃全部改动/))
+request = ui.getState().confirm
+assert.ok(request?.danger)
+assert.ok(`${request.title} ${request.body}`.includes(`${renamed.origPath} → ${renamed.path}`), '确认文案应展示重命名的两端')
+await confirm()
+assert.deepEqual(last('discard'), { dir, expectedHeadSha: head, expectedBranch: 'main',
+  files: [renamed.path, renamed.origPath], includeUntracked: false, includeStaged: true })
+status = dirty
+await refresh()
+await waitFor(() => !all('.gw-file-row').some(node => node.getAttribute('data-path') === renamed.path), '重置重命名夹具')
 
 await click(firstFile())
 await waitFor(() => last('diff')?.file === 'src/a.txt' && all('.gw-hunk-acts').length === 2, '工作区 Hunk')
 await click(button(/暂存此块/, all('.gw-hunk-acts')[1]))
 assert.deepEqual(last('applyHunk'), { dir, file: 'src/a.txt', scope: 'unstaged', action: 'stage', hunkIndex: 1,
-  expectedHunkHeader: '@@ -9 +8,2 @@', expectedHeadSha: head })
+  expectedHunkHeader: '@@ -9 +8,2 @@', expectedHunkHash: hunkHashes[1], expectedHeadSha: head, expectedBranch: 'main' })
 await waitFor(() => all('.gw-hunk-acts').length === 2, '刷新 Hunk')
 const beforeHunkDiscard = count('applyHunk')
 await click(button(/丢弃此块/, all('.gw-hunk-acts')[0]))
 assert.equal(count('applyHunk'), beforeHunkDiscard)
 await confirm()
 assert.deepEqual(last('applyHunk'), { dir, file: 'src/a.txt', scope: 'unstaged', action: 'discard', hunkIndex: 0,
-  expectedHunkHeader: '@@ -3,3 +3,2 @@', expectedHeadSha: head })
+  expectedHunkHeader: '@@ -3,3 +3,2 @@', expectedHunkHash: hunkHashes[0], expectedHeadSha: head, expectedBranch: 'main' })
 
 await click(button(/AI 起草/, query('.gw-wt-commit')))
 await waitFor(() => query('.gw-wt-commit textarea')?.value === '提交草稿', 'AI 起草')
@@ -550,6 +606,7 @@ await key(query('.gw-wt-commit textarea'), 'Enter', { ctrlKey: true })
 assert.equal(last('commit').dir, dir)
 assert.equal(last('commit').message, '提交草稿')
 assert.equal(last('commit').expectedHeadSha, head)
+assert.equal(last('commit').expectedBranch, 'main')
 await click(button(/Push/))
 assert.equal(last('sync').op, 'push')
 assert.equal(last('sync').setUpstream, true)
@@ -570,6 +627,35 @@ await refresh()
 assert.ok(query('.gw-soft-banner .gw-dot-live'))
 assert.match(query('.gw-soft-banner').textContent, /AD-99|后台任务/)
 for (const label of [/Fetch/, /Pull/, /Push/, /全部暂存/, /AI 起草/]) assert.equal(button(label).disabled, false, `${label} 不应被普通任务锁死`)
+async function confirmActiveTask(name, before, description) {
+  assert.equal(count(name), before, `${description} 确认前不得执行`)
+  const activeConfirmation = ui.getState().confirm
+  assert.ok(activeConfirmation, `${description} 应请求确认`)
+  assert.match(`${activeConfirmation.title} ${activeConfirmation.body}`, /1\s*个?.*运行中|运行中.*1/, `${description} 应提示活跃任务`)
+  await confirm(false)
+  await waitFor(() => count(name) === before + 1, `${description} 确认后执行`)
+}
+let beforeWrite = count('sync')
+await click(button(/Pull/))
+await confirmActiveTask('sync', beforeWrite, 'Pull')
+assert.equal(last('sync').op, 'pull')
+
+await input(query('.gw-wt-commit textarea'), '修订提交')
+await click(query('.gw-wt-commit input[type=checkbox]'))
+beforeWrite = count('commit')
+await click(button(/修改提交/, query('.gw-wt-commit')))
+await confirmActiveTask('commit', beforeWrite, 'Amend')
+assert.deepEqual(last('commit'), { dir, message: '修订提交', amend: true, expectedHeadSha: head, expectedBranch: 'main' })
+
+await click(button(/Stash ▾/))
+await click(menuItem(/保存贮藏/))
+await input(query('.gw-input-dialog input[type=text]'), '活跃任务期间的贮藏')
+beforeWrite = count('stashOp')
+await submitDialog()
+await confirmActiveTask('stashOp', beforeWrite, 'Stash Save')
+assert.deepEqual(last('stashOp'), { dir, op: 'save', message: '活跃任务期间的贮藏', includeUntracked: false,
+  expectedHeadSha: head, expectedBranch: 'main' })
+
 const beforeBranch = count('branchOp')
 await context(treeItem(/feature\/search/))
 for (const label of [/切换|Checkout/i, /新建分支/, /Merge|合并/i, /Rebase|变基/i, /重命名/, /删除/]) menuItem(label)
@@ -583,11 +669,24 @@ assert.equal(last('branchOp').dir, dir)
 assert.equal(last('branchOp').op, 'checkout')
 assert.equal(last('branchOp').name, 'feature/search')
 assert.equal(last('branchOp').expectedHeadSha, head)
+assert.equal(last('branchOp').expectedBranch, 'main')
 
 await context(treeItem(/origin\/main/))
 for (const label of [/检出|Checkout/i, /Merge|合并/i, /Rebase|变基/i, /复制.*分支/]) menuItem(label)
 await click(menuItem(/复制.*分支/))
 assert.equal(clipboard, 'origin/main')
+
+for (const [name, refKind, pattern] of [
+  ['feature/search', 'local', /feature\/search/], ['origin/main', 'remote', /origin\/main/]
+]) {
+  for (const [op, label] of [['merge', /Merge|合并/i], ['rebase', /Rebase|变基/i]]) {
+    const before = count('branchOp')
+    await context(treeItem(pattern))
+    await click(menuItem(label))
+    await confirmActiveTask('branchOp', before, `${refKind} ${op}`)
+    assert.deepEqual(last('branchOp'), { dir, op, name, refKind, expectedHeadSha: head, expectedBranch: 'main' })
+  }
+}
 
 await context(treeItem(/v1\.0/))
 for (const label of [/检出|Checkout/i, /新建分支/, /删除/]) menuItem(label)
@@ -596,17 +695,59 @@ if (ui.getState().confirm) await confirm(false)
 assert.equal(last('tagOp').dir, dir)
 assert.equal(last('tagOp').op, 'delete')
 assert.equal(last('tagOp').name, 'v1.0')
+assert.equal(last('tagOp').expectedHeadSha, head)
+assert.equal(last('tagOp').expectedBranch, 'main')
+
+for (const [op, label] of [['apply', /应用最新贮藏/], ['pop', /弹出最新贮藏/]]) {
+  beforeWrite = count('stashOp')
+  await click(button(/Stash ▾/))
+  await click(menuItem(label))
+  await confirmActiveTask('stashOp', beforeWrite, `顶部 Stash ${op}`)
+  assert.deepEqual(last('stashOp'), { dir, op, ref: 'stash@{0}', expectedSha: secondParent,
+    expectedHeadSha: head, expectedBranch: 'main' })
+}
 
 await click(treeItem(/stash@\{0\}|WIP: 保存修改/))
-assert.deepEqual(last('stashOp'), { dir, op: 'show-diff', ref: 'stash@{0}' })
+assert.deepEqual(last('stashOp'), { dir, op: 'show-diff', ref: 'stash@{0}', expectedSha: secondParent })
 assert.match(host.textContent, /stash\.patch|old/)
 await context(treeItem(/stash@\{0\}|WIP: 保存修改/))
 for (const label of [/差异|Diff/i, /应用|Apply/i, /弹出|Pop/i, /删除|Drop/i]) menuItem(label)
-await click(menuItem(/应用|Apply/i))
-if (ui.getState().confirm) await confirm(false)
-assert.equal(last('stashOp').dir, dir)
-assert.equal(last('stashOp').op, 'apply')
-assert.equal(last('stashOp').ref, 'stash@{0}')
+await click(menuItem(/差异|Diff/i))
+assert.deepEqual(last('stashOp'), { dir, op: 'show-diff', ref: 'stash@{0}', expectedSha: secondParent })
+for (const [op, label] of [['apply', /应用|Apply/i], ['pop', /弹出|Pop/i], ['drop', /删除|Drop/i]]) {
+  beforeWrite = count('stashOp')
+  await context(treeItem(/stash@\{0\}|WIP: 保存修改/))
+  await click(menuItem(label))
+  await confirmActiveTask('stashOp', beforeWrite, `侧边 Stash ${op}`)
+  assert.deepEqual(last('stashOp'), { dir, op, ref: 'stash@{0}', expectedSha: secondParent,
+    expectedHeadSha: head, expectedBranch: 'main' })
+}
+
+async function staleStashPreview(select, description) {
+  let releasePreview
+  pendingStashPreview = new Promise(resolve => { releasePreview = resolve })
+  const before = count('stashOp')
+  await click(treeItem(/stash@\{0\}|WIP: 保存修改/))
+  await waitFor(() => count('stashOp') === before + 1, `${description} 启动慢速预览`)
+  assert.deepEqual(last('stashOp'), { dir, op: 'show-diff', ref: 'stash@{0}', expectedSha: secondParent })
+  pendingStashPreview = undefined
+  await select()
+  await act(async () => { releasePreview(ok({ op: 'show-diff', ref: 'stash@{0}', summary: '完成',
+    diff: { ...patch, file: 'stale-stash.patch', scope: 'range' } })) })
+  await waitFor(() => !button(/Fetch/).disabled, `${description} 慢速预览结束`)
+  assert.notEqual(query('.gw-diffbar strong')?.getAttribute('title'), 'stale-stash.patch', `${description} 后过期贮藏预览不得覆盖`)
+}
+await staleStashPreview(async () => {
+  await click(tab(/提交图谱/))
+  assert.ok(selectedTab(tab(/提交图谱/)))
+}, '切换 Tab')
+assert.ok(selectedTab(tab(/提交图谱/)))
+await click(tab(/工作区变更/))
+await staleStashPreview(async () => {
+  await click(middleFile())
+  await waitFor(() => query('.gw-diffbar strong')?.getAttribute('title') === 'src/b.txt', '选中文件后的 Diff')
+}, '选择文件')
+assert.equal(query('.gw-diffbar strong')?.getAttribute('title'), 'src/b.txt')
 
 await context(firstFile())
 await click(menuItem(/丢弃/))
@@ -615,6 +756,17 @@ assert.ok(request?.danger)
 assert.match(`${request.title} ${request.body}`, /1\s*个?.*运行中|运行中.*1/)
 assert.doesNotMatch(`${request.title} ${request.body}`, /备份|补丁|backup|\.patch/i)
 await confirm()
+
+status = { ...dirty, branch: 'detached-display', detached: true }
+await refresh()
+await click(firstFile())
+await waitFor(() => query('.gw-diffbar strong')?.getAttribute('title') === 'src/a.txt' &&
+  all('.gw-hunk-acts').length === 2 && !button(/暂存此块/, all('.gw-hunk-acts')[0]).disabled, '分离 HEAD 的 Hunk')
+beforeWrite = count('applyHunk')
+await click(button(/暂存此块/, all('.gw-hunk-acts')[0]))
+await waitFor(() => count('applyHunk') === beforeWrite + 1, '分离 HEAD 暂存 Hunk')
+assert.deepEqual(last('applyHunk'), { dir, file: 'src/a.txt', scope: 'unstaged', action: 'stage', hunkIndex: 0,
+  expectedHunkHeader: '@@ -3,3 +3,2 @@', expectedHunkHash: hunkHashes[0], expectedHeadSha: head, expectedBranch: '' })
 
 for (const ownership of ['locked-by-task', 'readonly-managed']) {
   status = { ...dirty, ownership, readOnlyReason: '保护原因', activeTasks: [{ taskId: 'active', title: '后台任务', status: 'running' }] }
@@ -640,7 +792,7 @@ for (const ownership of ['locked-by-task', 'readonly-managed']) {
   await click(menuItem(/定位/))
   assert.deepEqual(last('revealFile'), { dir, file: 'src/a.txt' })
   await click(treeItem(/stash@\{0\}|WIP: 保存修改/))
-  assert.deepEqual(last('stashOp'), { dir, op: 'show-diff', ref: 'stash@{0}' })
+  assert.deepEqual(last('stashOp'), { dir, op: 'show-diff', ref: 'stash@{0}', expectedSha: secondParent })
   await click(tab(/提交图谱/))
   await waitFor(() => !!query('.gw-commit-row'), `${ownership} 日志`)
   await context(commitRow(/合并提交/))
