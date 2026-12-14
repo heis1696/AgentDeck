@@ -1042,26 +1042,87 @@ const initMain = async (): Promise<void> => {
 
     subscriptionManager = createElectronSubscriptionManager()
 
-    const approved = new Set<string>()
-    const declined = new Set<string>()
-    const recentDirs = async () => {
-      const window = mainWindow
-      if (!window || window.isDestroyed()) return []
-      const stored: unknown = await window.webContents.executeJavaScriptInIsolatedWorld(1001, [{
-        code: `JSON.parse(localStorage.getItem('agentdeck:recent-workspaces') || '[]')`
-      }]).catch(() => [])
-      if (!Array.isArray(stored)) return []
-      const dirs = stored.slice(0, 8).filter((dir): dir is string => typeof dir === 'string' && path.isAbsolute(dir) && !/[\x00-\x1f]/.test(dir))
-      const bound = new Set(store.list().map(task => sharedPathKey(task.worktree?.repoDir || task.workdir)))
-      const unbound = dirs.filter(dir => !bound.has(sharedPathKey(dir)) && !approved.has(dir) && !declined.has(dir))
-      if (unbound.length) {
-        const { response } = await dialog.showMessageBox(window, {
-          type: 'question', message: '允许 Git 工作台访问以下未绑定任务的最近工作区？', detail: unbound.join('\n'),
-          buttons: ['允许本次会话访问', '不允许'], defaultId: 1, cancelId: 1
-        })
-        for (const dir of unbound) (response === 0 ? approved : declined).add(dir)
+    const allowedWorkspacesFile = path.join(app.getPath('userData'), 'git-allowed-workspaces.json')
+    const approved = new Map<string, string>()
+    try {
+      const saved: unknown = JSON.parse(fs.readFileSync(allowedWorkspacesFile, 'utf8'))
+      if (Array.isArray(saved)) {
+        for (const item of saved) {
+          if (typeof item === 'string' && path.isAbsolute(item) && !/[\x00-\x1f]/.test(item)) {
+            approved.set(sharedPathKey(item), item)
+          }
+        }
       }
-      return dirs.filter(dir => approved.has(dir))
+    } catch { /* 首次运行或文件缺失忽略 */ }
+    const persistApprovedWorkspaces = () => {
+      try {
+        fs.mkdirSync(path.dirname(allowedWorkspacesFile), { recursive: true })
+        fs.writeFileSync(allowedWorkspacesFile, JSON.stringify([...approved.values()], null, 2))
+      } catch { /* 落盘失败不影响当次会话 */ }
+    }
+    const rememberPickedWorkspace = (dir: string) => {
+      if (!dir || !path.isAbsolute(dir) || /[\x00-\x1f]/.test(dir)) return
+      const k = sharedPathKey(dir)
+      if (!approved.has(k)) {
+        approved.set(k, dir)
+        persistApprovedWorkspaces()
+      }
+    }
+    const declined = new Set<string>()
+    let recentDirsInFlight: Promise<string[]> | null = null
+    const recentDirs = () => {
+      if (recentDirsInFlight) return recentDirsInFlight
+      recentDirsInFlight = (async () => {
+        const window = mainWindow
+        if (!window || window.isDestroyed()) return [...approved.values()]
+        const stored: unknown = await window.webContents.executeJavaScriptInIsolatedWorld(1001, [{
+          code: `(() => {
+            const list = JSON.parse(localStorage.getItem('agentdeck:recent-workspaces') || '[]');
+            const cur = localStorage.getItem('agentdeck:workspace-dir') || '';
+            return [...(Array.isArray(list) ? list : []), ...(cur ? [cur] : [])];
+          })()`
+        }]).catch(() => [])
+        const dirs: string[] = []
+        const seen = new Set<string>()
+        if (Array.isArray(stored)) {
+          for (const dir of stored) {
+            if (typeof dir !== 'string' || !path.isAbsolute(dir) || /[\x00-\x1f]/.test(dir)) continue
+            const k = sharedPathKey(dir)
+            if (seen.has(k)) continue
+            seen.add(k)
+            dirs.push(dir)
+            if (dirs.length >= 16) break
+          }
+        }
+        const bound = new Set(store.list().map(task => sharedPathKey(task.worktree?.repoDir || task.workdir)))
+        const unbound = dirs.filter(dir => {
+          const k = sharedPathKey(dir)
+          return !bound.has(k) && !approved.has(k) && !declined.has(k)
+        })
+        if (unbound.length) {
+          const { response } = await dialog.showMessageBox(window, {
+            type: 'question',
+            message: '允许 Git 工作台访问以下未绑定任务的本地工作区？',
+            detail: unbound.join('\n'),
+            buttons: ['允许并记住', '暂不允许'],
+            defaultId: 0,
+            cancelId: 1
+          })
+          let changed = false
+          for (const dir of unbound) {
+            const k = sharedPathKey(dir)
+            if (response === 0) {
+              approved.set(k, dir)
+              changed = true
+            } else {
+              declined.add(k)
+            }
+          }
+          if (changed) persistApprovedWorkspaces()
+        }
+        return [...approved.values()]
+      })().finally(() => { recentDirsInFlight = null })
+      return recentDirsInFlight
     }
     gitWorkbench = new GitWorkbenchService({
       store, issueStore, runner, userData: app.getPath('userData'), recentDirs,
@@ -1077,6 +1138,7 @@ const initMain = async (): Promise<void> => {
     gitWorkbench.onChanged(event => mainWindow?.webContents.send('git-ui:changed', event))
     registerIpcHandlers({
       gitWorkbench,
+      rememberPickedWorkspace,
       getWindow: () => mainWindow,
       get settings() { return settings },
       setSettings: (next) => {

@@ -191,7 +191,9 @@ export function registerSystemIpc(ctx: IpcContext) {
     const window = ctx.getWindow()
     if (!window) return ''
     const result = await dialog.showOpenDialog(window, { properties: ['openDirectory'] })
-    return result.canceled ? '' : result.filePaths[0] ?? ''
+    const picked = result.canceled ? '' : result.filePaths[0] ?? ''
+    if (picked) ctx.rememberPickedWorkspace?.(picked)
+    return picked
   })
   ipcMain.handle('shell:open', async (_e, target: unknown) => {
     const value = parseContent(target, 'target')
