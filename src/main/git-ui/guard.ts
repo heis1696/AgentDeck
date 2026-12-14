@@ -102,6 +102,31 @@ export async function guardDirectory(deps: IntegrationDeps, requested: string, t
   }
 }
 
+export async function requireKnownRepo(ctx: RepoContext, dirs: readonly string[]): Promise<void> {
+  const candidates = new Set(dirs.filter(validDirectoryPath))
+  const roots: string[] = []
+  for (const candidate of candidates) {
+    const real = await realpath(candidate).catch(() => '')
+    if (!validDirectoryPath(real)) continue
+    if (same(real, ctx.repoDir)) return
+    roots.push(real)
+  }
+  if (roots.length) {
+    const trees = await ctx.git(['worktree', 'list', '--porcelain', '-z'])
+    if (trees.ok && !trees.truncated) {
+      const paths = trees.stdout.split('\0').filter(row => row.startsWith('worktree ')).map(row => row.slice(9))
+      for (const root of roots) {
+        if (!paths.some(dir => inside(dir, root))) continue
+        const probe = await runGitStream(root, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
+        if (!probe.ok || probe.truncated) continue
+        const common = await realpath(probe.stdout.replace(/\r?\n$/, '')).catch(() => '')
+        if (common && same(common, path.join(ctx.repoDir, '.git'))) return
+      }
+    }
+  }
+  throw new GuardError('dir-not-allowed', '请先通过「+ 添加」或在工作区选择该仓库后再执行写入操作')
+}
+
 export function requireWritable(ctx: RepoContext): void {
   if (ctx.ownership === 'not-a-repo') throw new GuardError('not-a-repo', '不是 Git 仓库')
   if (ctx.ownership === 'readonly-managed') throw new GuardError('readonly-managed', '托管工作树仅供查看')

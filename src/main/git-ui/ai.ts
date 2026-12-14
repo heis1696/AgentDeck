@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { randomUUID } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
@@ -539,7 +540,27 @@ async function detectConflictKind(deps: GitAiDeps, dir: string): Promise<GitConf
   return undefined
 }
 
-export async function dispatchGitAgent(deps: GitAiDeps, input: GitDispatchAgentInput): Promise<GitUiResult<GitDispatchAgentData>> {
+async function saveReadonlyContext(root: string, prompt: string): Promise<string> {
+  await fs.promises.mkdir(root, { recursive: true, mode: 0o700 })
+  if ((await fs.promises.lstat(root)).isSymbolicLink()) throw new GitAiError('dir-not-allowed', '无效的快照目录')
+  const dir = path.join(root, randomUUID())
+  await fs.promises.mkdir(dir, { mode: 0o700 })
+  await fs.promises.writeFile(path.join(dir, 'CONTEXT.md'), prompt, { flag: 'wx', mode: 0o400 })
+  const entries = await fs.promises.readdir(root, { withFileTypes: true })
+  const sessions = await Promise.all(entries.filter(entry => entry.isDirectory() &&
+    /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(entry.name) && entry.name !== path.basename(dir)
+  ).map(async entry => {
+    const folder = path.join(root, entry.name)
+    const stat = await fs.promises.lstat(folder).catch(() => undefined)
+    return { folder, created: stat?.birthtimeMs ?? 0 }
+  }))
+  for (const old of sessions.sort((first, second) => second.created - first.created).slice(19)) {
+    await fs.promises.rm(old.folder, { recursive: true, force: true }).catch(() => {})
+  }
+  return dir
+}
+
+export async function dispatchGitAgent(deps: GitAiDeps, input: GitDispatchAgentInput, readonlyRoot?: string): Promise<GitUiResult<GitDispatchAgentData>> {
   let createdId = ''
   try {
     if (!['resolve-conflict', 'review-changes', 'explain-commit', 'split-commits'].includes(input.action)) {
@@ -601,7 +622,8 @@ export async function dispatchGitAgent(deps: GitAiDeps, input: GitDispatchAgentI
       context.truncated = staged.truncated || unstaged.truncated || summary.truncated
     }
     const { title, prompt } = buildGitTaskPrompt(context)
-    const task = await deps.createTask({ title, prompt, workdir: input.dir, agentId: agent.id, backend: agent.backend })
+    const workdir = readonlyRoot ? await saveReadonlyContext(readonlyRoot, prompt) : input.dir
+    const task = await deps.createTask({ title, prompt, workdir, agentId: agent.id, backend: agent.backend })
     createdId = task.id
     if (!createdId) throw new GitAiError('ai-failed', '创建 Git 任务未返回任务 ID')
     await deps.enqueueTask(task)

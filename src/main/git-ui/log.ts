@@ -49,16 +49,24 @@ export async function getLog(ctx: RepoContext, input: GitLogRequest): Promise<Gi
     if (scope !== 'all' && scope !== 'current' && !validRef(scope)) throw new LogError('bad-request', '无效的引用')
     if (input.path !== undefined && (typeof input.path !== 'string' || !input.path || /[\x00\r\n\\]/.test(input.path) || input.path.startsWith('/') || /^[a-z]:/i.test(input.path) || input.path.split('/').some((part) => !part || part === '.' || part === '..' || part.toLowerCase() === '.git'))) throw new LogError('bad-request', '无效的路径')
     const head = await headSha(ctx)
-    if (!head && scope === 'current') return { ok: true, data: { commits: [], hasMore: false, nextSkip: input.skip ?? 0, headSha: '' } }
-    if (scope !== 'all' && scope !== 'current') {
+    if (input.snapshotTips !== undefined && (!Array.isArray(input.snapshotTips) || !input.snapshotTips.length || input.snapshotTips.length > 500 ||
+      input.snapshotTips.some(sha => typeof sha !== 'string' || !/^(?:[a-f\d]{40}|[a-f\d]{64})$/i.test(sha)))) throw new LogError('bad-request', '无效的历史快照')
+    let snapshotTips = input.snapshotTips
+    let fallback = false
+    if (!snapshotTips && scope === 'current' && head) snapshotTips = [head]
+    if (!snapshotTips && scope !== 'all' && scope !== 'current') {
       const resolved = await ctx.git(['rev-parse', '--verify', '--end-of-options', `${scope}^{commit}`])
       if (resolved.truncated) checked(resolved, '校验引用')
       if (!resolved.ok) throw new LogError('not-found', '引用不存在或不是提交')
+      snapshotTips = [resolved.stdout.trim()]
     }
-    if (scope === 'all' && !head) {
-      const refs = await ctx.git(['for-each-ref', '--count=1', '--format=%(refname)'])
-      if (!checked(refs, '读取引用').trim()) return { ok: true, data: { commits: [], hasMore: false, nextSkip: input.skip ?? 0, headSha: '' } }
+    if (!snapshotTips && scope === 'all') {
+      const refs = checked(await ctx.git(['for-each-ref', '--format=%(objectname)', 'refs/heads', 'refs/remotes', 'refs/tags'], { maxBytes: MAX_OUTPUT }), '读取引用')
+      const tips = [...new Set([...refs.split('\n').map(value => value.trim()).filter(Boolean), ...(head ? [head] : [])])]
+      if (tips.length > 500) fallback = true
+      else snapshotTips = tips
     }
+    if (!fallback && !snapshotTips?.length) return { ok: true, data: { commits: [], hasMore: false, nextSkip: input.skip ?? 0, headSha: head } }
     const limit = Math.min(input.limit ?? 200, 500)
     const skip = input.skip ?? 0
     const query = (input.query ?? '').toLowerCase()
@@ -69,7 +77,7 @@ export async function getLog(ctx: RepoContext, input: GitLogRequest): Promise<Gi
     while (matches.length <= limit) {
       const args = ['log', '--topo-order', '--decorate=full', `--format=${FORMAT}%x00${query ? '%b' : ''}%x00`, `--skip=${offset}`, `--max-count=${batchSize}`]
       if (input.author) args.push('--fixed-strings', '--regexp-ignore-case', `--author=${input.author}`)
-      args.push(scope === 'all' ? '--all' : scope === 'current' ? 'HEAD' : scope)
+      args.push(...(fallback ? ['--branches', '--remotes', '--tags', ...(head ? [head] : [])] : snapshotTips!))
       if (input.path) args.push('--', `:(top,literal)${input.path}`)
       const raw = checked(await ctx.git(args, { maxBytes: MAX_OUTPUT }), '读取提交历史')
       const records = raw.split('\0')
@@ -88,7 +96,7 @@ export async function getLog(ctx: RepoContext, input: GitLogRequest): Promise<Gi
     }
     const hasMore = matches.length > limit
     const commits = matches.slice(0, limit)
-    return { ok: true, data: { commits, hasMore, nextSkip: skip + commits.length, headSha: head } }
+    return { ok: true, data: { commits, hasMore, nextSkip: skip + commits.length, headSha: head, ...(snapshotTips?.length ? { snapshotTips } : {}) } }
   } catch (error) { return fail(error) }
 }
 
@@ -140,11 +148,13 @@ export async function commitOp(write: WriteContext, input: GitCommitOpInput): Pr
     if (input.expectedHeadSha !== undefined && (await headSha(write)) !== input.expectedHeadSha.toLowerCase()) throw new LogError('stale-ref', 'HEAD 已变化，请刷新后重试')
     let args: string[]
     if (input.op === 'checkout') args = ['checkout', '--detach', sha]
-    else if (input.op === 'cherry-pick') args = ['cherry-pick', sha]
     else if (input.op === 'reset') args = ['reset', `--${input.resetMode}`, sha]
     else {
       const parents = checked(await write.git(['rev-list', '--parents', '-n', '1', sha]), '读取提交父节点').trim().split(/\s+/)
-      args = ['revert', '--no-edit', ...(parents.length > 2 ? ['-m', '1'] : []), sha]
+      const parentCount = parents.length - 1
+      if (parentCount > 1 && (!Number.isSafeInteger(input.mainline) || input.mainline! < 1 || input.mainline! > parentCount)) throw new LogError('bad-request', '合并提交需指定主线父提交编号')
+      if (parentCount <= 1 && input.mainline !== undefined) throw new LogError('bad-request', '非合并提交不能指定主线父提交编号')
+      args = [input.op, ...(input.op === 'revert' ? ['--no-edit'] : []), ...(input.mainline !== undefined ? ['-m', String(input.mainline)] : []), sha]
     }
     const result = await write.git(args, { readOnly: false, env: { GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true' } })
     if (!result.ok && !result.cancelled && (input.op === 'cherry-pick' || input.op === 'revert')) {

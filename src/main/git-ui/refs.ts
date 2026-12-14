@@ -109,7 +109,8 @@ export async function branchOp(write: WriteContext, input: GitBranchOpInput): Pr
         args = ['branch', input.force ? '-D' : '-d', '--', input.name]
       }
     } else {
-      const targetRef = await localOrRemoteRef(git, input.name)
+      const targetRef = input.refKind ? `refs/${input.refKind === 'local' ? 'heads' : 'remotes'}/${input.name}` : await localOrRemoteRef(git, input.name)
+      if (input.refKind) await exactRef(git, targetRef)
       const current = await git(['symbolic-ref', '--quiet', '--short', 'HEAD'])
       if (targetRef.startsWith('refs/heads/') && current.ok && current.stdout.trim() === input.name) throw new RefError('不能对当前分支执行此操作', 'bad-request')
       if (input.op === 'merge') args = ['merge', '--no-edit', ...(input.noFf ? ['--no-ff'] : []), '--', targetRef]
@@ -143,9 +144,12 @@ export async function stashOp(ctx: Pick<WriteContext, 'git'> | RepoContext, inpu
     const git = ctx.git as WriteContext['git']
     if (input.op !== 'save' && !/^stash@\{\d+\}$/.test(input.ref)) throw new RefError('无效的 stash 引用', 'bad-request')
     if (input.op === 'show-diff') {
+      const resolved = await git(['rev-parse', '--verify', '--end-of-options', `${input.expectedSha ?? input.ref}^{commit}`])
+      check(resolved, '解析 stash')
+      const sha = resolved.stdout.trim()
       const [patch, stats] = await Promise.all([
-        git(['stash', 'show', '--include-untracked', '--no-ext-diff', '--no-textconv', '--no-color', '-p', input.ref], { maxBytes: 256 * 1024 }),
-        git(['stash', 'show', '--include-untracked', '--no-ext-diff', '--no-textconv', '--numstat', input.ref], { maxBytes: 128 * 1024 })
+        git(['stash', 'show', '--include-untracked', '--no-ext-diff', '--no-textconv', '--no-color', '-p', sha], { maxBytes: 256 * 1024 }),
+        git(['stash', 'show', '--include-untracked', '--no-ext-diff', '--no-textconv', '--numstat', sha], { maxBytes: 128 * 1024 })
       ])
       if (!patch.ok && !patch.truncated) check(patch, '读取 stash')
       check(stats, '读取 stash 统计')
@@ -157,10 +161,28 @@ export async function stashOp(ctx: Pick<WriteContext, 'git'> | RepoContext, inpu
       }
       return { ok: true, data: { op: input.op, ref: input.ref, summary: '读取成功', diff: { file: input.ref, scope: 'commit', additions, deletions, diff: patch.stdout, binary, truncated: patch.truncated, empty: !patch.stdout } } }
     }
-    const args = input.op === 'save' ? ['stash', 'push', ...(input.includeUntracked ? ['-u'] : []), ...(input.message !== undefined ? ['-m', input.message] : [])] : ['stash', input.op, input.ref]
+    let actualSha = ''
+    if (input.op !== 'save') {
+      const resolved = await git(['rev-parse', '--verify', '--end-of-options', `${input.ref}^{commit}`])
+      check(resolved, '解析 stash')
+      actualSha = resolved.stdout.trim()
+      if (input.expectedSha && actualSha.toLowerCase() !== input.expectedSha.toLowerCase()) throw new RefError('stash 已变化，请刷新后重试', 'stale-ref')
+    }
+    const args = input.op === 'save' ? ['stash', 'push', ...(input.includeUntracked ? ['-u'] : []), ...(input.message !== undefined ? ['-m', input.message] : [])] : input.op === 'drop' ? ['stash', 'drop', input.ref] : ['stash', 'apply', actualSha]
     const result = await git(args, { readOnly: false })
     if (!result.ok && (input.op === 'apply' || input.op === 'pop')) return await conflict(git, result)
     check(result, 'stash 操作')
+    if (input.op === 'pop') {
+      const current = await git(['rev-parse', '--verify', '--end-of-options', `${input.ref}^{commit}`])
+      let ref = current.ok && !current.truncated && current.stdout.trim().toLowerCase() === actualSha.toLowerCase() ? input.ref : ''
+      if (!ref) {
+        const list = await git(['stash', 'list', '--format=%gd%x00%H'])
+        check(list, '读取 stash')
+        ref = list.stdout.split('\n').map(line => line.split('\0')).find(([name, sha]) => /^stash@\{\d+\}$/.test(name) && sha?.toLowerCase() === actualSha.toLowerCase())?.[0] ?? ''
+      }
+      if (!ref) throw new RefError('stash 已变化，未删除任何条目', 'stale-ref')
+      check(await git(['stash', 'drop', ref], { readOnly: false }), '删除 stash')
+    }
     if (input.op === 'save' && /no local changes to save/i.test(result.stdout)) throw new RefError('没有可保存的更改', 'bad-request')
     return { ok: true, data: { op: input.op, ref: input.op === 'save' ? 'stash@{0}' : input.ref, summary: sanitizeGitOutput(result.stdout.trim() || result.stderr.trim() || '操作成功') }, ...(result.outputId ? { outputId: result.outputId } : {}) }
   } catch (error) { return fail(error) }
@@ -187,18 +209,40 @@ export async function ignoreFiles(write: WriteContext, input: GitIgnoreInput): P
     const result = await write.git(['rev-parse', '--show-toplevel']); check(result, '获取仓库根目录')
     const root = await realpath(result.stdout.replace(/\r?\n$/, '')); const target = path.join(root, '.gitignore')
     try { await safePath(root, '.gitignore') } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
-    const handle = await open(target, constants.O_RDWR | constants.O_CREAT | (constants.O_NOFOLLOW || 0), 0o666)
+    const handle = await open(target, constants.O_RDWR | constants.O_CREAT | constants.O_APPEND | (constants.O_NOFOLLOW || 0), 0o666)
     try {
-      const stat = await handle.stat(); const pathname = await lstat(target)
-      if (!stat.isFile() || pathname.isSymbolicLink() || stat.ino !== pathname.ino || stat.dev !== pathname.dev) throw new RefError('不安全的 .gitignore', 'bad-request')
-      const text = await handle.readFile('utf8'); const eol = text.includes('\r\n') ? '\r\n' : '\n'
-      const existing = new Set(text.split(/\r?\n/)); const added: string[] = []; const skipped: string[] = []
-      for (const pattern of input.patterns) {
-        if (existing.has(pattern)) skipped.push(pattern)
-        else { existing.add(pattern); added.push(pattern) }
+      const maxSize = 1024 * 1024
+      const inspect = async () => {
+        const [stat, pathname] = await Promise.all([handle.stat(), lstat(target)])
+        if (!stat.isFile() || stat.nlink !== 1 || stat.size > maxSize || pathname.isSymbolicLink() ||
+          stat.ino !== pathname.ino || stat.dev !== pathname.dev || pathname.nlink !== 1) {
+          throw new RefError('不安全的 .gitignore', 'bad-request')
+        }
+        return stat
       }
-      if (added.length) await handle.writeFile((text && !text.endsWith('\n') ? eol : '') + added.join(eol) + eol, 'utf8')
-      return { ok: true, data: { added, skipped } }
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const stat = await inspect()
+        const buffer = Buffer.alloc(stat.size)
+        const read = await handle.read(buffer, 0, stat.size, 0)
+        const text = buffer.subarray(0, read.bytesRead).toString('utf8')
+        const eol = text.includes('\r\n') ? '\r\n' : '\n'
+        const existing = new Set(text.split(/\r?\n/))
+        const added: string[] = []
+        const skipped: string[] = []
+        for (const pattern of input.patterns) {
+          if (existing.has(pattern)) skipped.push(pattern)
+          else { existing.add(pattern); added.push(pattern) }
+        }
+        const after = await inspect()
+        if (stat.size !== after.size || stat.mtimeMs !== after.mtimeMs || read.bytesRead !== stat.size) continue
+        if (added.length) {
+          const suffix = (text && !text.endsWith('\n') ? eol : '') + added.join(eol) + eol
+          if (after.size + Buffer.byteLength(suffix) > maxSize) throw new RefError('.gitignore 超过大小限制', 'bad-request')
+          await handle.writeFile(suffix, 'utf8')
+        }
+        return { ok: true, data: { added, skipped } }
+      }
+      throw new RefError('.gitignore 已变化，请重试', 'stale-ref')
     } finally { await handle.close() }
   } catch (error) { return fail(error) }
 }

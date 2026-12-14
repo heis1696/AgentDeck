@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import path from 'node:path'
 import { sanitizeGitOutput } from '../../shared/git-ui'
 import type {
   GitAiCommitMsgInput, GitApplyHunkInput, GitBranchOpInput, GitChangedEvent, GitCommitDetailRequest,
@@ -12,7 +13,7 @@ import { dispatchGitAgent, generateCommitMessage, type GitAiDeps } from './ai'
 import { commitChanges, conflictAbort, conflictContinue, conflictResolveSide, discardFiles, stageFiles, unstageFiles, type WriteContext } from './commit'
 import { getDiff } from './diff'
 import { runGitStream } from './exec'
-import { detectConflict, guardDirectory, GuardError, requireWritable, type RepoContext } from './guard'
+import { detectConflict, guardDirectory, GuardError, requireKnownRepo, requireWritable, type RepoContext } from './guard'
 import { getIntegrations, mergeIntegration, type IntegrationDeps } from './integration'
 import { withRepoWriteLock } from './lock'
 import { getLog, getCommitDetail, commitOp } from './log'
@@ -113,6 +114,13 @@ export class GitWorkbenchService implements GitUiBridge {
   diff(input: GitUiDiffRequest) { return this.run(async () => getDiff(await this.context(input.dir), input)) }
   integrations(dir: string) { return this.run(async () => getIntegrations(this.ports, (await this.context(dir)).repoDir)) }
 
+  private async authorize(ctx: RepoContext, fetch = false) {
+    if (!fetch) requireWritable(ctx)
+    const recent = await this.deps.recentDirs()
+    const bound = this.ports.store.list().map(task => task.worktree?.repoDir || task.workdir)
+    await requireKnownRepo(ctx, [...recent, ...bound])
+  }
+
   mergeIntegration(input: GitMergeIntegrationInput) {
     return this.run(async () => {
       const task = this.ports.store.get(input.taskId)
@@ -122,12 +130,12 @@ export class GitWorkbenchService implements GitUiBridge {
       const dispatch: Pick<GitMergeIntegrationData, 'dispatchedTaskId' | 'dispatchedTaskTitle' | 'dispatchError'> = {}
       const result = await mergeIntegration(this.ports, input, async () => {
         const current = await this.context(repoDir)
-        requireWritable(current)
+        await this.authorize(current)
         if (current.conflictKind) throw new GuardError('conflict', '请先处理当前冲突')
       }, async conflict => {
         try {
           const ctx = await this.context(repoDir)
-          requireWritable(ctx)
+          await this.authorize(ctx)
           const mergeHead = await ctx.git(['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'])
           if (!mergeHead.ok || mergeHead.truncated || mergeHead.stdout.trim() !== input.expectedSourceSha.toLowerCase()) {
             throw new Error('MERGE_HEAD 已变化')
@@ -150,14 +158,14 @@ export class GitWorkbenchService implements GitUiBridge {
     })
   }
 
-  private write<T>(input: { dir: string; expectedHeadSha?: string }, reason: string,
+  private write<T>(input: { dir: string; expectedHeadSha?: string; expectedBranch?: string }, reason: string,
     action: (write: WriteContext, ctx: RepoContext) => Promise<GitUiResult<T>>) {
     return this.run(async () => {
       const initial = await this.context(input.dir)
       if (reason !== 'fetch') requireWritable(initial)
       return withRepoWriteLock(initial.dir, async () => {
         const ctx = await this.context(input.dir)
-        if (reason !== 'fetch') requireWritable(ctx)
+        await this.authorize(ctx, reason === 'fetch')
         if (this.disposed || ctx.gitDir !== initial.gitDir) throw new GuardError('cancelled', '仓库已变化或工作台已关闭')
         if (input.expectedHeadSha !== undefined) {
           const head = await ctx.git(['rev-parse', '--verify', '--quiet', 'HEAD'])
@@ -165,7 +173,14 @@ export class GitWorkbenchService implements GitUiBridge {
             throw new GuardError('stale-ref', 'HEAD 已变化，请刷新后重试')
           }
         }
+        if (input.expectedBranch !== undefined) {
+          const branch = await ctx.git(['symbolic-ref', '--quiet', '--short', 'HEAD'])
+          if (branch.truncated || (!branch.ok && branch.code !== 1) || (branch.ok ? branch.stdout.trim() : '') !== input.expectedBranch) {
+            throw new GuardError('stale-ref', '当前分支已切换，请刷新后重试')
+          }
+        }
         const write: WriteContext = {
+          gitDir: ctx.gitDir,
           git: (args, opts) => runGitStream(ctx.dir, args, { ...opts, output: this.ports.output, repoDir: ctx.repoDir }),
           trashFile: this.deps.trashItem,
           conflictKind: () => detectConflict(ctx.gitDir)
@@ -185,7 +200,7 @@ export class GitWorkbenchService implements GitUiBridge {
   sync(input: GitSyncInput) {
     return this.operation(input.opId, signal => this.write(input, input.op, (write, ctx) => {
       if (ctx.conflictKind && input.op === 'pull') throw new GuardError('conflict', '请先处理当前冲突')
-      return sync(write, input, signal)
+      return sync(write, input, signal, ctx.ownership)
     }))
   }
 
@@ -201,7 +216,8 @@ export class GitWorkbenchService implements GitUiBridge {
     if (input.action === 'review-changes' || input.action === 'explain-commit') {
       return this.run(async () => {
         const ctx = await this.context(input.dir)
-        return dispatchGitAgent(this.ai(ctx), { ...input, dir: ctx.dir })
+        const readonlyRoot = ctx.ownership === 'writable-main' ? undefined : path.join(this.deps.userData, 'git-readonly-sessions')
+        return dispatchGitAgent(this.ai(ctx), { ...input, dir: ctx.dir }, readonlyRoot)
       })
     }
     return this.write(input, 'dispatch-agent', (_write, ctx) => dispatchGitAgent(this.ai(ctx), { ...input, dir: ctx.dir }))

@@ -1,5 +1,5 @@
 import { sanitizeGitOutput } from '../../shared/git-ui'
-import type { GitConflictKind, GitSyncData, GitSyncInput, GitUiResult } from '../../shared/git-ui'
+import type { GitConflictKind, GitDirOwnership, GitSyncData, GitSyncInput, GitUiResult } from '../../shared/git-ui'
 import type { WriteContext } from './commit'
 
 type GitResult = Awaited<ReturnType<WriteContext['git']>>
@@ -54,14 +54,24 @@ async function conflictDetails(ctx: WriteContext): Promise<{ conflictKind?: GitC
   return { conflictKind, ...(files.ok && !files.truncated ? { conflictFiles: files.stdout.split('\0').filter(Boolean) } : {}) }
 }
 
-export async function sync(ctx: WriteContext, input: GitSyncInput, signal?: AbortSignal): Promise<GitUiResult<GitSyncData>> {
+export async function sync(ctx: WriteContext, input: GitSyncInput, signal?: AbortSignal, ownership: GitDirOwnership = 'writable-main'): Promise<GitUiResult<GitSyncData>> {
   try {
     if (signal?.aborted) return cancelled()
     if (!input || !['fetch', 'pull', 'push'].includes(input.op)) return { ok: false, code: 'bad-request', error: '无效的同步操作' }
     if (input.pullMode && !['ff-only', 'merge', 'rebase'].includes(input.pullMode)) return { ok: false, code: 'bad-request', error: '无效的拉取模式' }
     let args: string[]
-    if (input.op === 'fetch') args = ['fetch', '--progress']
-    else if (input.op === 'pull') args = ['pull', '--progress', input.pullMode === 'rebase' ? '--rebase' : input.pullMode === 'merge' ? '--no-rebase' : '--ff-only']
+    if (input.op === 'fetch') {
+      args = ['-c', 'maintenance.auto=false', '-c', 'gc.auto=0', 'fetch', '--no-write-fetch-head', '--no-recurse-submodules', '--progress']
+      if (ownership !== 'writable-main') {
+        const config = await ctx.git(['config', '--get-regexp', '^remote\\..+\\.fetch$'], { signal })
+        if (config.cancelled || signal?.aborted) return cancelled(config.outputId)
+        const specs = config.stdout.split(/\r?\n/).filter(Boolean)
+        if (!config.ok || config.truncated || !specs.length || specs.some(line => !/^remote\..+\.fetch \+?[^:\s]+:refs\/remotes\/[^:\s]+$/.test(line))) {
+          return { ok: false, code: ownership, error: '受保护仓库仅允许更新远端跟踪引用，请检查 fetch 映射' }
+        }
+        args.push('--no-tags', '--no-prune-tags')
+      }
+    } else if (input.op === 'pull') args = ['pull', '--progress', input.pullMode === 'rebase' ? '--rebase' : input.pullMode === 'merge' ? '--no-rebase' : '--ff-only']
     else {
       const result = await pushArgs(ctx, input, signal)
       if (!Array.isArray(result)) return result

@@ -52,7 +52,9 @@ try {
   Object.assign(process.env, { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(temp, 'global'), GIT_TERMINAL_PROMPT: '0' })
   const outfile = path.join(temp, 'log-graph.cjs')
   await build({
-    stdin: { contents: `export * from './src/main/git-ui/index'\nexport * from './src/shared/git-ui'`, resolveDir: root },
+    stdin: { contents: `export * from './src/main/git-ui/index'\nexport * from './src/shared/git-ui'
+      export { stashOp } from './src/main/git-ui/refs'
+      export { runGitStream } from './src/main/git-ui/exec'`, resolveDir: root },
     plugins: [{ name: 'electron-stub', setup(builder) {
       builder.onResolve({ filter: /^electron$/ }, () => ({ path: 'electron', namespace: 'stub' }))
       builder.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents: `export const ipcMain = { handle: () => {} }` }))
@@ -694,13 +696,33 @@ try {
   assert.ok(save2.ref)
   assert.equal(fs.existsSync(path.join(repo, 'untracked-stash.txt')), false, '-u 必须收走未跟踪文件')
   assert.equal(data(await service.refs(repo)).stashes.length, 2)
+  const newestStash = data(await service.refs(repo)).stashes[0].sha
+  for (const op of ['drop', 'pop', 'apply']) {
+    code(await service.stashOp({ dir: repo, op, ref: 'stash@{0}', expectedSha: stashes1[0].sha }), 'stale-ref')
+    assert.equal(data(await service.refs(repo)).stashes[0].sha, newestStash)
+  }
+  const oldShown = data(await service.stashOp({ dir: repo, op: 'show-diff', ref: 'stash@{0}', expectedSha: stashes1[0].sha }))
+  assert.ok(oldShown.diff.diff.includes('+stash me one'))
   const popped = data(await service.stashOp({ dir: repo, op: 'pop', ref: 'stash@{0}' }))
   assert.ok(popped.summary)
   assert.equal(fs.existsSync(path.join(repo, 'untracked-stash.txt')), true, 'pop 应还原未跟踪文件')
   assert.equal(data(await service.refs(repo)).stashes.length, 1)
+  data(await service.discard({ dir: repo, files: ['file-a.txt'] }))
+  const { stashOp, runGitStream } = load(outfile)
+  const driftedPop = await stashOp({ git: async (args, options) => {
+    const result = await runGitStream(repo, args, options)
+    if (args[0] === 'stash' && args[1] === 'apply' && result.ok) {
+      assert.equal(args[2], stashes1[0].sha)
+      git(repo, 'stash', 'store', '-m', 'concurrent push', newestStash)
+    }
+    return result
+  } }, { dir: repo, op: 'pop', ref: 'stash@{0}', expectedSha: stashes1[0].sha })
+  data(driftedPop)
+  assert.deepEqual(data(await service.refs(repo)).stashes.map(item => item.sha), [newestStash])
   const dropped = data(await service.stashOp({ dir: repo, op: 'drop', ref: data(await service.refs(repo)).stashes[0].ref }))
   assert.equal(dropped.op, 'drop')
   assert.deepEqual(data(await service.refs(repo)).stashes, [])
+  data(await service.discard({ dir: repo, files: ['file-a.txt'] }))
   write(repo, 'file-a.txt', 'a1\na2\nmixed line\nstash conflict line\n')
   data(await service.stashOp({ dir: repo, op: 'save', message: 'conflict stash' }))
   write(repo, 'file-a.txt', 'dirty local\n')
@@ -833,7 +855,9 @@ try {
 
   console.log('[17] 合并回退、stash 冲突及大提交截断')
   git(repo, 'switch', '-q', '-c', 'extra-tests', mergeSha)
-  data(await service.commitOp({ dir: repo, op: 'revert', commitSha: mergeSha }))
+  code(await service.commitOp({ dir: repo, op: 'revert', commitSha: mergeSha }), 'bad-request')
+  code(await service.commitOp({ dir: repo, op: 'revert', commitSha: mergeSha, mainline: 3 }), 'bad-request')
+  data(await service.commitOp({ dir: repo, op: 'revert', commitSha: mergeSha, mainline: 1 }))
   assert.equal(rev(repo, 'HEAD^{tree}'), rev(repo, `${c4}^{tree}`))
   code(await service.stashOp({ dir: repo, op: 'save' }), 'bad-request')
   write(repo, 'file-b.txt', 'stash side\n')
@@ -875,6 +899,93 @@ try {
   assert.equal(finalStatus.unstaged.length, 0)
   assert.equal(finalStatus.untracked.length, 0)
   assert.ok(events.length > 0, '写操作应触发 onChanged 事件')
+  console.log('[19] SHA 快照、命名空间与合并主线回归')
+  git(repo, 'switch', '-q', '-c', 'mainline-pick', c4)
+  code(await service.commitOp({ dir: repo, op: 'cherry-pick', commitSha: mergeSha }), 'bad-request')
+  data(await service.commitOp({ dir: repo, op: 'cherry-pick', commitSha: mergeSha, mainline: 1 }))
+  assert.equal(rev(repo, 'HEAD^{tree}'), rev(repo, `${mergeSha}^{tree}`))
+  git(repo, 'switch', '-q', 'main')
+  git(repo, 'branch', '-D', 'mainline-pick')
+  git(repo, 'branch', 'origin/topic', c3)
+  git(repo, 'update-ref', 'refs/remotes/origin/topic', c4)
+  git(repo, 'switch', '-q', '-c', 'namespace-test', c3)
+  data(await service.branchOp({ dir: repo, op: 'merge', name: 'origin/topic', refKind: 'remote' }))
+  assert.equal(rev(repo, 'HEAD'), c4)
+  git(repo, 'switch', '-q', 'main')
+  git(repo, 'branch', '-D', 'namespace-test', 'origin/topic')
+  git(repo, 'update-ref', '-d', 'refs/remotes/origin/topic')
+  const otherWorktree = path.join(temp, 'detached-worktree')
+  git(repo, 'worktree', 'add', '--detach', otherWorktree, 'HEAD')
+  write(otherWorktree, 'detached-only.txt', 'detached\n')
+  addCommit(otherWorktree, 'detached only')
+  const detachedSha = rev(otherWorktree, 'HEAD')
+  write(repo, 'file-a.txt', 'stash snapshot isolation\n')
+  data(await service.stashOp({ dir: repo, op: 'save', message: 'snapshot isolation' }))
+  const stashSha = data(await service.refs(repo)).stashes[0].sha
+  const firstPage = data(await service.log({ dir: repo, scope: 'all', limit: 2 }))
+  assert.ok(firstPage.snapshotTips?.length)
+  const allBefore = data(await service.log({ dir: repo, scope: 'all', limit: 500, snapshotTips: firstPage.snapshotTips }))
+  assert.ok(!hashesOf(allBefore.commits).includes(stashSha))
+  assert.ok(!hashesOf(allBefore.commits).includes(detachedSha))
+  git(repo, 'branch', 'snapshot-advance', detachedSha)
+  const secondPage = data(await service.log({ dir: repo, scope: 'all', limit: 2, skip: firstPage.nextSkip, snapshotTips: firstPage.snapshotTips }))
+  const baselinePage = data(await service.log({ dir: repo, scope: 'all', limit: 4, snapshotTips: firstPage.snapshotTips }))
+  assert.deepEqual(hashesOf([...firstPage.commits, ...secondPage.commits]), hashesOf(baselinePage.commits))
+  assert.ok(!hashesOf(baselinePage.commits).includes(detachedSha))
+  git(repo, 'branch', '-D', 'snapshot-advance')
+  git(repo, 'worktree', 'remove', otherWorktree)
+  data(await service.stashOp({ dir: repo, op: 'drop', ref: 'stash@{0}' }))
+  const ignorePath = path.join(repo, '.gitignore')
+  fs.writeFileSync(ignorePath, 'existing\n')
+  const originalOpen = fs.promises.open
+  let reads = 0
+  let alwaysChange = false
+  try {
+    fs.promises.open = async (...args) => {
+      const handle = await originalOpen(...args)
+      if (args[0] !== ignorePath) return handle
+      const originalRead = handle.read.bind(handle)
+      const originalWrite = handle.writeFile.bind(handle)
+      handle.read = async (...params) => {
+        const result = await originalRead(...params)
+        reads++
+        if (alwaysChange || reads === 1) fs.appendFileSync(ignorePath, `external-${reads}\n`)
+        return result
+      }
+      handle.writeFile = async (...params) => {
+        fs.appendFileSync(ignorePath, 'last-moment\n')
+        return originalWrite(...params)
+      }
+      return handle
+    }
+    const concurrent = data(await service.ignoreFile({ dir: repo, patterns: ['external-1', 'internal-rule'] }))
+    assert.deepEqual(concurrent, { added: ['internal-rule'], skipped: ['external-1'] })
+    assert.equal(reads, 2)
+    assert.equal(fs.readFileSync(ignorePath, 'utf8'), 'existing\nexternal-1\nlast-moment\ninternal-rule\n')
+    alwaysChange = true
+    code(await service.ignoreFile({ dir: repo, patterns: ['rejected-rule'] }), 'stale-ref')
+    assert.equal(reads, 4)
+    assert.ok(fs.readFileSync(ignorePath, 'utf8').endsWith('internal-rule\nexternal-3\nexternal-4\n'))
+  } finally { fs.promises.open = originalOpen }
+  fs.writeFileSync(ignorePath, 'existing\n')
+  fs.linkSync(ignorePath, path.join(temp, 'ignore-hardlink'))
+  code(await service.ignoreFile({ dir: repo, patterns: ['blocked'] }), 'bad-request')
+  assert.equal(fs.readFileSync(ignorePath, 'utf8'), 'existing\n')
+  fs.unlinkSync(path.join(temp, 'ignore-hardlink'))
+  fs.writeFileSync(ignorePath, Buffer.alloc(1024 * 1024 + 1, 97))
+  code(await service.ignoreFile({ dir: repo, patterns: ['blocked'] }), 'bad-request')
+  fs.unlinkSync(ignorePath)
+  const sameHead = rev(repo, 'HEAD')
+  git(repo, 'branch', 'same-head', sameHead)
+  git(repo, 'switch', '-q', 'same-head')
+  code(await service.commitOp({ dir: repo, op: 'reset', resetMode: 'soft', commitSha: sameHead, expectedBranch: 'main' }), 'stale-ref')
+  const tipList = git(linear, 'rev-list', '--max-count=501', 'HEAD').split(/\r?\n/)
+  execFileSync('git', ['-C', linear, 'update-ref', '--stdin'], {
+    input: tipList.map((sha, index) => `create refs/heads/tip-${index} ${sha}\n`).join('')
+  })
+  const overflow = data(await service.log({ dir: linear, scope: 'all', limit: 2 }))
+  assert.equal(overflow.snapshotTips, undefined)
+  assert.deepEqual(hashesOf(overflow.commits), tipList.slice(0, 2))
   console.log('Git UI log-graph smoke passed')
 } finally {
   service?.dispose()
