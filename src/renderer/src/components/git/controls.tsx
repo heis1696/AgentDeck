@@ -1,0 +1,46 @@
+import type { GitDispatchAgentInput, GitUiBridge, GitUiResult, GitWorkbenchStatus } from '../../../../shared/git-ui'
+import { isSystemAgent } from '../../../../shared/triage'
+import { ui } from '../../ui/interaction-center'
+
+export type GitFailure = Extract<GitUiResult<never>, { ok: false }>
+export interface AgentChoice {
+  agents: { id: string; name: string }[]
+  agentId: string
+  onAgent: (id: string) => void
+}
+
+export interface GitActions {
+  api: GitUiBridge
+  busy: boolean
+  choice: AgentChoice
+  run: <T>(call: () => Promise<GitUiResult<T>>, onFailure?: (result: GitFailure) => void) => Promise<T | undefined>
+  dispatch: (input: Omit<GitDispatchAgentInput, 'agentId' | 'dir'>) => Promise<void>
+  onOpenTask: (id: string) => void
+}
+
+export function AgentSelect({ choice, disabled }: { choice: AgentChoice; disabled: boolean }) {
+  const available = choice.agents.filter(agent => !isSystemAgent(agent))
+  return <select aria-label="执行 Agent" disabled={disabled} value={choice.agentId} onChange={event => choice.onAgent(event.target.value)}>
+    <option value="">默认执行 Agent</option>
+    {available.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+  </select>
+}
+
+export function Protection({ status }: { status: GitWorkbenchStatus }) {
+  if (status.ownership === 'writable-main') return null
+  return <div className="gw-notice" role="status">
+    <strong>{status.ownership === 'locked-by-task' ? '任务运行中 · 写入已锁定' : '托管工作树 · 只读'}</strong>
+    {status.readOnlyReason} {status.managedTask?.title}
+    {status.activeTasks.map(task => <span key={task.taskId}>{task.issueIdentifier} {task.title} · {task.status}</span>)}
+  </div>
+}
+
+export function showError(error: unknown) {
+  ui.toast.error(error instanceof Error ? error.message : String(error))
+}
+
+export async function cancel(api: GitUiBridge, opId: string) {
+  try {
+    if (!(await api.cancelOp(opId)).ok) ui.toast.info('操作已结束或无法取消')
+  } catch (error) { showError(error) }
+}

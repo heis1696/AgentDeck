@@ -1,5 +1,5 @@
 import { memo, useMemo } from 'react'
-import { Copy, FolderTree } from 'lucide-react'
+import { Copy, FolderTree, GitBranch } from 'lucide-react'
 import { DiffView, parseDiff } from '../DiffView'
 import { ui } from '../../ui/interaction-center'
 import { WorkspaceGitCard } from '../WorkspaceGitCard'
@@ -58,6 +58,10 @@ export const GitSummary = memo(function GitSummary({ task, onBrowseFiles }: { ta
             <div className="git-pane-live">
               <span className="git-pane-live-label">当前工作区</span>
               <WorkspaceGitCard dir={task.worktree?.path?.trim() || task.workdir} />
+              <button type="button" className="btn detail-btn-ghost git-pane-browse" onClick={() => ui.openGit({
+                dir: task.integration ? task.worktree?.repoDir || task.workdir : task.worktree?.path?.trim() || task.workdir,
+                mode: task.integration ? 'integrations' : 'working-tree', focusTaskId: task.id, focusBranch: task.integration?.branch
+              })}><GitBranch size={13} aria-hidden="true" /> Git 工作台</button>
               <button type="button" className="btn detail-btn-ghost git-pane-browse" title={onBrowseFiles ? '切换到工作区文件树' : '在侧栏分页里浏览工作区文件树（任务产物不出应用）'} onClick={() => {
                 if (onBrowseFiles) {
                   onBrowseFiles()

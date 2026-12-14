@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
-import { AlarmClock, Command, FolderKanban, Gauge, Kanban, Layers, ListTodo, Moon, PictureInPicture2, Plus, Search, Settings, ShieldCheck, Sun, Users } from 'lucide-react'
+import { AlarmClock, Command, FolderKanban, Gauge, GitBranch, Kanban, Layers, ListTodo, Moon, PictureInPicture2, Plus, Search, Settings, ShieldCheck, Sun, Users } from 'lucide-react'
 import { bridge, useIssues, useSettings, useTasks, waitForTaskListed } from './api'
 import {
   quotaWidgetGetState,
@@ -39,6 +39,7 @@ const SubscriptionsView = lazy(() => import('./components/SubscriptionsView').th
 const UsageView = lazy(() => import('./components/UsageView').then((m) => ({ default: m.UsageView })))
 const AutomationView = lazy(() => import('./components/AutomationView').then((m) => ({ default: m.AutomationView })))
 const ExtensionsView = lazy(() => import('./components/ExtensionsView').then((m) => ({ default: m.ExtensionsView })))
+const GitWorkbenchView = lazy(() => import('./components/git/GitWorkbenchView'))
 const AgentsView = lazy(() => import('./components/AgentsView').then((m) => ({ default: m.AgentsView })))
 const WorkspacesView = lazy(() => import('./components/WorkspacesView').then((m) => ({ default: m.WorkspacesView })))
 
@@ -330,7 +331,7 @@ export function App() {
   const commands: PaletteCommand[] = useMemo(() => {
     if (!paletteOpen) return []
     return [
-      ...[['Issue', navIssues], ['看板', () => nav('board')], ['工作区', () => ui.openWorkspaces()], ['Agent 管理', () => nav('agents')], ['自动化', () => nav('automation')], ['扩展', () => nav('skills')], ['订阅', () => nav('subscriptions')], ['用量', () => nav('usage')], ['设置', () => openSettings('general')], ['设置 · 运行时', () => openSettings('runtime')]].map(([label, run]) => ({ id: String(label), group: '跳转', label: String(label), run: run as () => void })),
+      ...[['Issue', navIssues], ['看板', () => nav('board')], ['工作区', () => ui.openWorkspaces()], ['Git 工作台', () => ui.openGit()], ['Agent 管理', () => nav('agents')], ['自动化', () => nav('automation')], ['扩展', () => nav('skills')], ['订阅', () => nav('subscriptions')], ['用量', () => nav('usage')], ['设置', () => openSettings('general')], ['设置 · 运行时', () => openSettings('runtime')]].map(([label, run]) => ({ id: String(label), group: '跳转', label: String(label), run: run as () => void })),
       { id: 'new', group: '操作', label: '新建任务', hint: 'Ctrl+N', run: goWorkspace },
       { id: 'theme', group: '操作', label: '切换深浅主题', run: () => void update({ theme: (settings?.theme ?? 'light') === 'dark' ? 'light' : 'dark' }) },
       { id: 'chat-palette', group: '操作', label: '切换聊天渲染配色', run: () => { const order = CHAT_PALETTES; const next = order[(order.indexOf(settings?.chatPalette ?? 'prism') + 1) % order.length]; void update({ chatPalette: next }) } },
@@ -442,6 +443,7 @@ export function App() {
           </button>
           <div className="rail-divider" aria-hidden="true" />
           <button className={view === 'workspaces' ? 'active' : ''} aria-current={view === 'workspaces' ? 'page' : undefined} onClick={() => ui.openWorkspaces()} title="工作区、开发规则与避坑记忆" aria-label="工作区"><FolderKanban size={17} aria-hidden="true" /><span className="nav-label">工作区</span></button>
+          <button className={view === 'git' ? 'active' : ''} aria-current={view === 'git' ? 'page' : undefined} onClick={() => ui.openGit()} title="Git 工作台" aria-label="Git"><GitBranch size={17} aria-hidden="true" /><span className="nav-label">Git</span></button>
           <button className={view === 'agents' ? 'active' : ''} aria-current={view === 'agents' ? 'page' : undefined} onClick={() => nav('agents')} title="Agent 管理" aria-label="Agent"><Users size={17} aria-hidden="true" /><span className="nav-label">Agent</span></button>
           <button className={view === 'automation' ? 'active' : ''} aria-current={view === 'automation' ? 'page' : undefined} onClick={() => nav('automation')} title="自动化" aria-label="自动化"><AlarmClock size={17} aria-hidden="true" /><span className="nav-label">自动化</span></button>
           <button className={view === 'skills' ? 'active' : ''} aria-current={view === 'skills' ? 'page' : undefined} onClick={() => nav('skills')} title="扩展" aria-label="扩展"><Layers size={17} aria-hidden="true" /><span className="nav-label">扩展</span></button>
@@ -477,7 +479,7 @@ export function App() {
       </aside>
       <main className="main">
         {meetingsError && <div className="data-state-banner" role="status"><span>会议目录读取失败，普通任务仍可使用：{meetingsError}</span><button type="button" className="btn" data-meetings-retry onClick={() => void refreshMeetings()}>重试会议目录</button></div>}
-        <Suspense fallback={null}>{view === 'workspaces' ? <WorkspacesView dir={workspaceDir} recent={recentWorkspaces} tab={workspacesTab} onTab={(tab) => ui.openWorkspaces(tab)} onChoose={chooseWorkspace} onPick={pickWorkspace} onRemoveRecent={removeRecentWorkspace} onChanged={() => setContextTick((t) => t + 1)} /> : view === 'agents' ? <AgentsView /> : view === 'automation' ? <AutomationView /> : view === 'skills' ? <ExtensionsView /> : view === 'settings' ? <SettingsView section={settingsSection} onSection={(section) => ui.openSettings(section)} /> : view === 'subscriptions' ? <SubscriptionsView /> : view === 'usage' ? <UsageView /> : view === 'board' ? <div className="tasks-column"><PageHeader title="看板" icon={<Kanban size={16} />} /><BoardView tasks={tasks} onOpen={openInWorkbenchStage} onCreate={() => ui.quickCreate.open()} /></div> : isDetailView ? <div className="tasks-column detail-page">{detailContent}</div> : <IssuesView tasks={navigationEntries} tabs={tabs} onOpen={openTask} onClose={(id) => ui.closeTab(id)} onBrowseAll={() => ui.navigate('board')}><WorkspaceView onCreated={(task) => openCreatedTask(task.id)} workspaceDir={workspaceDir} recentWorkspaces={recentWorkspaces} contextTick={contextTick} onPickWorkspace={pickWorkspace} onChooseWorkspace={chooseWorkspace} onOpenWorkspaces={(tab) => ui.openWorkspaces(tab)} /></IssuesView>}</Suspense>
+        <Suspense fallback={null}>{view === 'git' ? <GitWorkbenchView recentWorkspaces={recentWorkspaces} tasks={tasks} onOpenTask={openTask} /> : view === 'workspaces' ? <WorkspacesView dir={workspaceDir} recent={recentWorkspaces} tab={workspacesTab} onTab={(tab) => ui.openWorkspaces(tab)} onChoose={chooseWorkspace} onPick={pickWorkspace} onRemoveRecent={removeRecentWorkspace} onChanged={() => setContextTick((t) => t + 1)} /> : view === 'agents' ? <AgentsView /> : view === 'automation' ? <AutomationView /> : view === 'skills' ? <ExtensionsView /> : view === 'settings' ? <SettingsView section={settingsSection} onSection={(section) => ui.openSettings(section)} /> : view === 'subscriptions' ? <SubscriptionsView /> : view === 'usage' ? <UsageView /> : view === 'board' ? <div className="tasks-column"><PageHeader title="看板" icon={<Kanban size={16} />} /><BoardView tasks={tasks} onOpen={openInWorkbenchStage} onCreate={() => ui.quickCreate.open()} /></div> : isDetailView ? <div className="tasks-column detail-page">{detailContent}</div> : <IssuesView tasks={navigationEntries} tabs={tabs} onOpen={openTask} onClose={(id) => ui.closeTab(id)} onBrowseAll={() => ui.navigate('board')}><WorkspaceView onCreated={(task) => openCreatedTask(task.id)} workspaceDir={workspaceDir} recentWorkspaces={recentWorkspaces} contextTick={contextTick} onPickWorkspace={pickWorkspace} onChooseWorkspace={chooseWorkspace} onOpenWorkspaces={(tab) => ui.openWorkspaces(tab)} /></IssuesView>}</Suspense>
       </main>
     </div>
   </div>

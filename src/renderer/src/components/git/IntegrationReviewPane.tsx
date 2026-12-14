@@ -1,0 +1,64 @@
+import { useState } from 'react'
+import { GitMerge, LockKeyhole } from 'lucide-react'
+import type { GitIntegrationWorktreeItem, GitWorkbenchStatus } from '../../../../shared/git-ui'
+import { ui } from '../../ui/interaction-center'
+import { AgentSelect, Protection, type GitActions, type GitFailure } from './controls'
+
+interface Props {
+  status: GitWorkbenchStatus
+  actions: GitActions
+  item?: GitIntegrationWorktreeItem
+  mainDirty: boolean
+  file?: string
+  onSelect: (file: string) => void
+  onWorkingTree: (file?: string) => void
+}
+
+export function IntegrationReviewPane({ status, actions, item, mainDirty, file, onSelect, onWorkingTree }: Props) {
+  const [failure, setFailure] = useState<GitFailure>()
+  const { api, run, choice, dispatch } = actions
+  if (!item) return <div><Protection status={status} /><div className="gw-empty">请选择左侧集成分支或托管 Worktree</div></div>
+  const { branch, sourceSha, targetSha, targetBranch, taskId, needsMerge } = item
+  const dirty = mainDirty || failure?.code === 'dirty-worktree'
+  const conflicts = failure?.conflictFiles ?? item.conflictFiles ?? []
+  const disabled = actions.busy || status.ownership !== 'writable-main' || !needsMerge || dirty || !sourceSha || !targetSha || !!status.conflictKind
+
+  async function merge(keep: boolean) {
+    if (disabled) return
+    const data = await run(() => api.mergeIntegration({ taskId, expectedSourceSha: sourceSha, expectedTargetSha: targetSha,
+      strategy: keep ? 'keep-conflict-for-agent' : 'abort-on-conflict' }), setFailure)
+    if (!data) return
+    if (data.conflict && data.keptConflictForAgent) {
+      onWorkingTree(data.conflictFiles?.[0])
+      ui.toast.info('已保留冲突现场，正在派 Agent 处理')
+      await dispatch({ action: 'resolve-conflict', files: data.conflictFiles, conflictKind: 'merge',
+        relatedTaskId: taskId, sourceBranch: branch, targetBranch })
+    } else {
+      ui.toast.success(data.message)
+      onWorkingTree()
+    }
+  }
+
+  return <section className="gw-review gw-scroll">
+    <Protection status={status} />
+    <div className="gw-row gw-wrap">
+      <strong>{item.issueIdentifier || item.issueId || taskId} · {item.taskTitle}</strong><span>{item.taskStatus}</span>
+      <span className="gw-badge"><LockKeyhole size={12} /> 只读托管</span>
+      <button className="gw-end" onClick={() => actions.onOpenTask(taskId)}>打开原任务</button>
+      {item.kind === 'worktree' && item.worktreePath && <button onClick={() => ui.openGit({ dir: item.worktreePath!, mode: 'working-tree', focusFile: file })}>查看工作树实时改动</button>}
+      {needsMerge && <button className="gw-primary" disabled={disabled} onClick={() => void merge(false)}><GitMerge size={14} />合入当前分支</button>}
+    </div>
+    <div className="gw-sha" title={`${sourceSha} → ${targetSha}`}>{branch} ({sourceSha.slice(0, 12) || '缺失'}) → {targetBranch} ({targetSha.slice(0, 12) || '缺失'}) · ↑{item.aheadCount}</div>
+    {item.note && <div className="gw-note">{item.note}</div>}
+    {dirty && <div className="gw-notice">主工作区有未提交改动或操作尚未完成。<button onClick={() => onWorkingTree()}>去工作区提交清理</button></div>}
+    {(failure?.code === 'conflict' || !!conflicts.length) && <div className="gw-notice">
+      <strong>合入冲突</strong>{conflicts.join('、')}
+      <AgentSelect choice={choice} disabled={disabled} />
+      <button disabled={disabled} onClick={() => void merge(true)}>保留冲突并派 Agent 智能解决</button>
+    </div>}
+    <div className="gw-row gw-heading"><strong>改动文件</strong><span className="gw-count">{item.changedFiles.length}</span></div>
+    {item.changedFiles.map(change => <div className="gw-row gw-file" data-selected={file === change.path} key={change.path}>
+      <button className="gw-path" title={change.path} onClick={() => onSelect(change.path)}><b data-code={change.status}>{change.status}</b><span className="gw-clip">{change.path}</span></button>
+    </div>)}
+  </section>
+}
