@@ -1,4 +1,7 @@
 import { build } from 'esbuild'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
 import { pathToFileURL } from 'node:url'
 import path from 'node:path'
 
@@ -97,5 +100,187 @@ expectReject(() => validation.parseFollowUpOptions({ unknown: true }), 'unknown 
 expectReject(() => validation.parsePermissionDecision('later'), 'invalid permission decision')
 expectReject(() => validation.parseAnalyticsRange({ since: 20, until: 10 }), 'reversed analytics range')
 expectReject(() => validation.parseNotification({ title: '', body: 'x' }), 'empty notification title')
+
+const tempRoot = path.resolve(os.tmpdir())
+const fixtureDir = fs.mkdtempSync(path.join(tempRoot, 'agentdeck-ipc-validation-'))
+const electronStub = {
+  name: 'ipc-validation-electron-stub',
+  setup(builder) {
+    builder.onResolve({ filter: /^electron$/ }, () => ({ path: 'electron', namespace: 'ipc-validation-electron' }))
+    builder.onLoad({ filter: /.*/, namespace: 'ipc-validation-electron' }, () => ({
+      loader: 'js',
+      contents: `
+        export const ipcMain = { handle: (channel, handler) => globalThis.__ipcValidationHandlers.set(channel, handler) }
+        export const BrowserWindow = { getAllWindows: () => [] }
+        export const app = { getPath: () => globalThis.__ipcValidationDir }
+      `
+    }))
+  }
+}
+const loadFixture = async (source, name) => {
+  const bundle = path.join(fixtureDir, `${name}.cjs`)
+  await build({ entryPoints: [path.join(root, source)], outfile: bundle, bundle: true, platform: 'node', format: 'cjs', target: 'node18', plugins: [electronStub] })
+  return import(pathToFileURL(bundle).href)
+}
+
+try {
+  globalThis.__ipcValidationHandlers = new Map()
+  globalThis.__ipcValidationDir = fixtureDir
+  const [{ registerTaskIpc }, { registerIssueIpc }, { TaskService }, { TaskStore }, { draftAgent }, { assessTaskThinking }, { startSidecarServer }] = await Promise.all([
+    loadFixture('src/main/ipc/tasks.ts', 'tasks-ipc'),
+    loadFixture('src/main/ipc/issues.ts', 'issues-ipc'),
+    loadFixture('src/main/task-service.ts', 'task-service'),
+    loadFixture('src/main/store.ts', 'task-store'),
+    loadFixture('src/main/agent-forge.ts', 'agent-forge'),
+    loadFixture('src/main/thinking-triage.ts', 'thinking-triage'),
+    loadFixture('src/main/sidecar-server.ts', 'sidecar-server')
+  ])
+  const systemAgentIds = ['ag_git', 'ag_forge', 'ag_triage']
+  const rejection = '系统内置 Agent 仅用于平台专用能力，不能作为普通任务执行人'
+  const agents = [...systemAgentIds, 'ag_normal'].map((id) => ({ id, name: id, backend: 'zcode' }))
+  const source = { id: 'task_source', issueId: 'iss_source', title: 'source', prompt: 'original', workdir: '', backend: 'zcode', agentId: 'ag_normal', status: 'done' }
+  const sourceIssue = { id: 'iss_source', taskId: source.id, title: source.title }
+  const created = []
+  const enqueued = []
+  const published = []
+  const pinned = []
+  const context = {
+    agents,
+    backends: new Map(),
+    store: { get: (id) => id === source.id ? source : undefined, list: () => [source] },
+    issueStore: {
+      get: (id) => id === sourceIssue.id ? sourceIssue : undefined,
+      list: () => [sourceIssue],
+      issueForTask: (task) => ({ id: task.issueId, taskId: task.id }),
+      update: (...args) => { pinned.push(args); return sourceIssue }
+    },
+    createTask: (input, trigger) => {
+      const task = { ...input, id: `task_created_${created.length}`, issueId: `iss_created_${created.length}`, trigger }
+      created.push(task)
+      return task
+    },
+    runner: { enqueue: (task) => enqueued.push(task) },
+    publishIssueUpdate: (task) => published.push(task),
+    getWindow: () => null
+  }
+  registerTaskIpc(context)
+  registerIssueIpc(context)
+  const handlers = globalThis.__ipcValidationHandlers
+  const createTask = handlers.get('tasks:create')
+  const createIssue = handlers.get('issues:create')
+  const forkIssue = handlers.get('issues:fork')
+  const transferIssue = handlers.get('issues:transfer')
+  const isExpectedError = (error) => error instanceof Error && error.message === rejection
+
+  for (const agentId of systemAgentIds) {
+    assert.throws(() => createTask(null, { title: 'task', prompt: 'work', workdir: '', agentId: ` ${agentId} ` }), isExpectedError, `tasks:create ${agentId}`)
+    assert.throws(() => createIssue(null, { title: 'issue', description: 'work', workdir: '', agentId }), isExpectedError, `issues:create ${agentId}`)
+    assert.deepEqual(forkIssue(null, { sourceTaskId: source.id, prompt: 'fork', agentId, pinSource: true }), { ok: false, error: rejection }, `issues:fork ${agentId}`)
+    assert.deepEqual(await transferIssue(null, { sourceTaskId: source.id, targetAgentId: agentId }), { ok: false, error: rejection }, `issues:transfer ${agentId}`)
+  }
+  assert.deepEqual([created.length, enqueued.length, published.length, pinned.length], [0, 0, 0, 0], 'rejected IPC requests have no creation or projection side effects')
+  assert.equal(createTask(null, { title: 'task', prompt: 'work', workdir: '', agentId: 'ag_normal' }).agentId, 'ag_normal')
+  assert.equal(createIssue(null, { title: 'issue', description: 'work', workdir: '', agentId: 'ag_normal' }).taskId, created[1].id)
+  assert.equal(created[1].agentId, 'ag_normal')
+  assert.equal(forkIssue(null, { sourceTaskId: source.id, prompt: 'fork', agentId: 'ag_normal' }).ok, true)
+  assert.equal(created[2].agentId, 'ag_normal')
+  assert.equal(createTask(null, { title: 'unassigned', prompt: 'work', workdir: '' }).agentId, undefined)
+  assert.equal(enqueued.length, 4)
+
+  const store = new TaskStore(path.join(fixtureDir, 'data'))
+  const projections = []
+  const service = new TaskService({ store, issueStore: { syncEventually: (tasks) => projections.push(tasks.length) }, getAgent: (id) => agents.find((agent) => agent.id === id) })
+  const normal = service.createTask({ title: 'normal', prompt: 'work', workdir: '', agentId: 'ag_normal', requestId: 'existing' })
+  assert.equal(normal.agentId, 'ag_normal')
+  const serviceWithoutResolver = new TaskService({ store })
+  const serviceWithMissingAgents = new TaskService({ store, getAgent: () => undefined })
+  const serviceWithAlias = new TaskService({ store, getAgent: () => ({ id: 'ag_git', backend: 'zcode' }) })
+  for (const agentId of systemAgentIds) {
+    const input = { title: 'blocked', prompt: 'work', workdir: '', agentId, requestId: 'existing' }
+    assert.throws(() => service.createTask(input), isExpectedError, `service.createTask ${agentId}`)
+    assert.throws(() => service.create(input), isExpectedError, `service.create ${agentId}`)
+    assert.throws(() => serviceWithoutResolver.createTask({ ...input, agentId: ` ${agentId} ` }), isExpectedError, `service without resolver ${agentId}`)
+    assert.throws(() => serviceWithMissingAgents.createTask(input), isExpectedError, `service with missing agent ${agentId}`)
+    assert.throws(() => service.createChildTask({ parentTaskId: normal.id, title: 'child', prompt: 'work', agentId }), isExpectedError, `service.createChildTask ${agentId}`)
+  }
+  assert.throws(() => serviceWithAlias.createTask({ title: 'alias', prompt: 'work', agentId: 'alias' }), isExpectedError, 'resolved system agent')
+  assert.equal(store.list().length, 1, 'service rejection must not persist another task')
+  assert.deepEqual(projections, [1], 'service rejection must not project an issue')
+  for (const agentId of systemAgentIds) {
+    const requestId = `legacy_${agentId}`
+    store.create({ title: 'legacy', prompt: 'work', workdir: '', backend: 'zcode', agentId, dedupeKey: requestId })
+    const taskCount = store.list().length
+    assert.throws(() => service.createTask({ title: 'replay', prompt: 'work', agentId: 'ag_normal', requestId }), isExpectedError, `legacy replay ${agentId}`)
+    assert.throws(() => serviceWithoutResolver.createTask({ title: 'replay', prompt: 'work', requestId }), isExpectedError, `unassigned legacy replay ${agentId}`)
+    assert.equal(store.list().length, taskCount, 'rejected legacy replay must not persist another task')
+  }
+  assert.deepEqual(projections, [1], 'rejected legacy replay must not project an issue')
+  store.flush()
+
+  const sidecarDir = path.join(fixtureDir, 'sidecar')
+  fs.mkdirSync(sidecarDir, { recursive: true })
+  fs.writeFileSync(path.join(sidecarDir, 'agents.json'), JSON.stringify([...agents, { id: 'ag_codex', name: 'Codex', backend: 'codex' }]))
+  const sidecar = startSidecarServer({ port: 0, token: 'ipc-validation', userDataDir: sidecarDir })
+  try {
+    const port = await sidecar.ready
+    const rpc = async (method, input) => {
+      const response = await fetch(`http://127.0.0.1:${port}/rpc`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-agentdeck-token': 'ipc-validation' },
+        body: JSON.stringify({ method, params: input === undefined ? {} : { input } })
+      })
+      return { status: response.status, body: await response.json() }
+    }
+    for (const method of ['tasks.create', 'issues.create']) {
+      for (const agentId of systemAgentIds) {
+        const result = await rpc(method, { title: 'blocked', prompt: 'work', description: 'work', workdir: '', agentId, startNow: false })
+        assert.equal(result.status, 400, `sidecar ${method} ${agentId}`)
+        assert.equal(result.body.error.message, rejection)
+      }
+    }
+    assert.equal((await rpc('tasks.list')).body.result.length, 0, 'rejected sidecar requests have no task side effects')
+    const taskResult = await rpc('tasks.create', { title: 'task', prompt: 'work', workdir: '', agentId: 'ag_codex', startNow: false })
+    const issueResult = await rpc('issues.create', { title: 'issue', description: 'work', workdir: '', agentId: 'ag_codex', startNow: false })
+    assert.equal(taskResult.status, 200)
+    assert.equal(taskResult.body.result.agentId, 'ag_codex')
+    assert.equal(issueResult.status, 200)
+    const sidecarTasks = (await rpc('tasks.list')).body.result
+    assert.equal(sidecarTasks.length, 2)
+    assert.equal(sidecarTasks.find((task) => task.id === issueResult.body.result.taskId)?.agentId, 'ag_codex')
+  } finally {
+    await sidecar.close()
+  }
+
+  const forgeBackend = {
+    async start({ events }) {
+      setImmediate(() => events.onTurnEnd({ ok: true, response: '{"name":"Draft","systemPrompt":"Work carefully"}' }))
+      return { async close() {}, async stop() {} }
+    }
+  }
+  const forgeResult = await draftAgent({
+    agents: [{ id: 'ag_forge', name: 'forge', backend: 'zcode' }],
+    backends: new Map([['zcode', forgeBackend]]), presets: [], settings: { mode: 'yolo' }, sharedDir: fixtureDir,
+    createTask: () => { throw new Error('forge must not create a normal task') }
+  }, 'create a helper')
+  assert.equal(forgeResult.ok, true, 'agent-forge still runs its dedicated backend')
+  assert.equal(forgeResult.draft.name, 'Draft')
+
+  const triageResult = await assessTaskThinking({
+    agents: [{ id: 'ag_triage', name: 'triage', backend: 'zcode', presetId: 'preset', model: 'fast' }],
+    presets: [{ id: 'preset', name: 'preset', baseURL: 'https://example.invalid', apiKey: 'test' }],
+    backends: new Map(), mode: 'yolo', sharedDir: fixtureDir,
+    chatCompletion: async () => '{"level":"high","reason":"test"}'
+  }, { prompt: 'assess the task', kind: 'task' })
+  assert.equal(triageResult.ok, true, 'thinking-triage still runs its dedicated backend')
+  assert.equal(triageResult.decision.level, 'high')
+  console.log('✓ system agents rejected at creation boundaries; dedicated forge and triage still work')
+} finally {
+  delete globalThis.__ipcValidationHandlers
+  delete globalThis.__ipcValidationDir
+  const relativeFixture = path.relative(tempRoot, path.resolve(fixtureDir))
+  if (!relativeFixture.startsWith('agentdeck-ipc-validation-') || relativeFixture.includes(path.sep)) throw new Error('invalid IPC validation fixture directory')
+  fs.rmSync(fixtureDir, { recursive: true, force: true })
+}
+
 console.log('✓ valid DTOs accepted and invalid DTOs rejected')
 console.log('✅ IPC VALIDATION SMOKE PASSED')

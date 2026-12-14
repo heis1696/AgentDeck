@@ -8,6 +8,7 @@ import { findHandoffSuccessor } from '../handoff'
 import { buildGoalTransferPrompt, buildTransferContext, DEFAULT_TRANSFER_INSTRUCTION, resolveTransferTask, resolveTransferTitle } from '../transfer'
 import { deriveForkTitle, resolveForkMode } from '../fork'
 import { parseContent, parseId, parseIssueCreate, parseIssueFork, parseIssuePatch, parseIssueTransfer } from '../ipc-validation'
+import { assertOrdinaryTaskAgent, ordinaryTaskAgentError } from '../ordinary-task-agent'
 import type { IpcContext } from './context'
 
 export function registerIssueIpc(ctx: IpcContext) {
@@ -17,6 +18,7 @@ export function registerIssueIpc(ctx: IpcContext) {
   ipcMain.handle('issues:get', (_e, id: unknown) => ctx.issueStore.get(parseId(id, 'issueId')) ?? null)
   ipcMain.handle('issues:create', (_e, input: unknown) => {
     const parsed = parseIssueCreate(input)
+    assertOrdinaryTaskAgent(parsed.agentId)
     const task = ctx.createTask({ title: parsed.title, prompt: parsed.description, workdir: parsed.workdir, agentId: parsed.agentId, backend: parsed.backend, ...(parsed.thinking ? { thinking: parsed.thinking } : {}), ...(parsed.thinkingSource ? { thinkingSource: parsed.thinkingSource } : {}), ...(parsed.thinkingReason ? { thinkingReason: parsed.thinkingReason } : {}), ...(parsed.skipTriage ? { skipTriage: true } : {}), handoff: parsed.handoff, startNow: parsed.startNow, requestId: parsed.requestId, idempotencyKey: parsed.idempotencyKey }, parsed.trigger ?? 'assignment')
     // The Task commit above is authoritative. Publish/project on every path so
     // a parked Issue is visible immediately and a failed projection enters the
@@ -40,6 +42,8 @@ export function registerIssueIpc(ctx: IpcContext) {
   })
   ipcMain.handle('issues:fork', (_e, input: unknown): IssueForkResult => {
     const parsed = parseIssueFork(input)
+    const agentError = ordinaryTaskAgentError(parsed.agentId)
+    if (agentError) return { ok: false, error: agentError }
     const sourceTask = ctx.store.get(parsed.sourceTaskId)
     if (!sourceTask) return { ok: false, error: '原任务不存在或已被清理' }
     if (sourceTask.status === 'running') return { ok: false, error: '原任务仍在运行中，请等待本回合结束或先停止后再 Fork' }
@@ -147,6 +151,8 @@ export function registerIssueIpc(ctx: IpcContext) {
   })
   ipcMain.handle('issues:transfer', async (_e, input: unknown) => {
     const parsed = parseIssueTransfer(input)
+    const agentError = ordinaryTaskAgentError(parsed.targetAgentId)
+    if (agentError) return { ok: false, error: agentError }
     const source = findSource(parsed.sourceTaskId)
     if (!source.task) return { ok: false, error: source.error }
     let task = source.task
