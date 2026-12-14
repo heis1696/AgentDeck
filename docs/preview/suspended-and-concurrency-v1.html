@@ -1,0 +1,479 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AgentDeck 视觉原型 · 并发上限 1–32 与领队「挂起」状态 v1</title>
+<style>
+  /* =====================================================================
+     AgentDeck 视觉基准参考（对齐 src/renderer/src/tokens.css 深浅双主题）
+     本单文件原型用于约束：
+     1. 设置页「执行」卡片：并发任务数 (1–32) + 委派队员并发数 (1–32)
+     2. 挂起态（--status-suspended）：紫罗兰沉静语义（区别于执行中青绿发光、排队琥珀、完成翠绿、失败红、取消灰）
+        - TaskDetail 顶栏状态胶囊 (.wb-status-pill.is-suspended) 与运行檐 (.run-rail.is-suspended)
+        - BoardView 卡片 (.board-card.issue-card.is-suspended) 与挂起徽章 (.badge-suspended)
+        - TabBar 页签 (.tab.is-suspended + .dot-suspended + .tab-flag.is-suspended)
+        - MissionTree 节点 (.dot-suspended) 与 IssuesView 最近记录 (.issue-recent-status-suspended)
+     ===================================================================== */
+  :root {
+    color-scheme: dark;
+    --app-shell: #070709;
+    --bg: #0b0b0e;
+    --bg-raised: #111115;
+    --bg-hover: #1b1b22;
+    --bg-inset: #09090c;
+    --card-bg: linear-gradient(180deg, #131319 0%, #101015 100%);
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.155);
+    --border-subtle: rgba(255, 255, 255, 0.048);
+    --text: #f3f4f7;
+    --text-dim: #9ca3b3;
+    --text-faint: #6b7282;
+    --accent: #748ffc;
+
+    /* 既有状态令牌 */
+    --status-running: #2dd4bf;
+    --status-running-bg: rgba(45, 212, 191, 0.14);
+    --status-running-fg: #5eead4;
+
+    --status-queued: #f59e0b;
+    --status-queued-bg: rgba(245, 158, 11, 0.14);
+    --status-queued-fg: #fcd34d;
+
+    --status-done: #34d399;
+    --status-done-bg: rgba(52, 211, 153, 0.13);
+    --status-done-fg: #6ee7b7;
+
+    /* 新增：挂起态令牌（沉静紫罗兰，无激进发光/滑条动画，表达「已让出并发槽、静待回报」） */
+    --status-suspended: #a78bfa;
+    --status-suspended-bg: rgba(167, 139, 250, 0.14);
+    --status-suspended-fg: #c4b5fd;
+
+    --violet: #a78bfa;
+    --violet-soft: rgba(167, 139, 250, 0.15);
+    --violet-line: rgba(167, 139, 250, 0.36);
+
+    --radius-sm: 6px;
+    --radius-md: 10px;
+    --radius-lg: 14px;
+    --radius-pill: 999px;
+    --font-ui: "Segoe UI", "PingFang SC", system-ui, -apple-system, sans-serif;
+    --mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+    --text-micro: 11px;
+    --text-caption: 12px;
+    --text-label: 13px;
+    --text-body: 14px;
+  }
+
+  html.light {
+    color-scheme: light;
+    --app-shell: #efefe9;
+    --bg: #fafaf7;
+    --bg-raised: #ffffff;
+    --bg-hover: #f0f0ea;
+    --bg-inset: #f2f2ed;
+    --card-bg: linear-gradient(180deg, #ffffff 0%, #fcfcfa 100%);
+    --border: rgba(22, 22, 26, 0.085);
+    --border-strong: rgba(22, 22, 26, 0.17);
+    --border-subtle: rgba(22, 22, 26, 0.05);
+    --text: #16161a;
+    --text-dim: #52535e;
+    --text-faint: #7d7f8b;
+    --accent: #4c62e8;
+
+    --status-running: #0d9488;
+    --status-running-bg: rgba(13, 148, 136, 0.11);
+    --status-running-fg: #0f766e;
+
+    --status-queued: #b45309;
+    --status-queued-bg: rgba(180, 83, 9, 0.1);
+    --status-queued-fg: #92400e;
+
+    --status-done: #15803d;
+    --status-done-bg: rgba(21, 128, 61, 0.1);
+    --status-done-fg: #166534;
+
+    --status-suspended: #7c3aed;
+    --status-suspended-bg: rgba(124, 58, 237, 0.1);
+    --status-suspended-fg: #6d28d9;
+
+    --violet: #7c3aed;
+    --violet-soft: rgba(124, 58, 237, 0.1);
+    --violet-line: rgba(124, 58, 237, 0.32);
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 28px 32px 64px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-ui);
+    font-size: var(--text-body);
+    line-height: 1.5;
+  }
+
+  .page { max-width: 1120px; margin: 0 auto; display: flex; flex-direction: column; gap: 28px; }
+  .topbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    padding-bottom: 16px; border-bottom: 1px solid var(--border);
+  }
+  .topbar h1 { margin: 0; font-size: 18px; font-weight: 650; letter-spacing: -0.01em; }
+  .topbar p { margin: 4px 0 0; color: var(--text-dim); font-size: var(--text-caption); }
+  .theme-btn {
+    padding: 6px 14px; border-radius: var(--radius-md); border: 1px solid var(--border-strong);
+    background: var(--bg-raised); color: var(--text); font: 600 var(--text-caption)/1 var(--font-ui);
+    cursor: pointer;
+  }
+
+  .section {
+    display: flex; flex-direction: column; gap: 14px;
+    padding: 18px 20px; border-radius: var(--radius-lg);
+    background: var(--bg-raised); border: 1px solid var(--border);
+  }
+  .section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+  .section-head h2 { margin: 0; font-size: 15px; font-weight: 600; }
+  .section-head span { color: var(--text-faint); font-size: var(--text-micro); }
+
+  /* ---------- 1. SettingsView 执行卡 ---------- */
+  .settings-card {
+    max-width: 560px; display: flex; flex-direction: column; gap: 16px;
+    padding: 16px 18px; border-radius: var(--radius-md);
+    background: var(--card-bg); border: 1px solid var(--border);
+  }
+  .settings-card h3 { margin: 0; font-size: 14px; font-weight: 600; }
+  .field { display: flex; flex-direction: column; gap: 6px; }
+  .field-label-row { display: flex; align-items: center; justify-content: space-between; }
+  .field-label { font-size: var(--text-label); font-weight: 500; color: var(--text); }
+  .field-value {
+    padding: 1px 8px; border-radius: var(--radius-pill);
+    background: var(--bg-inset); border: 1px solid var(--border);
+    font: 600 var(--text-caption)/1.4 var(--mono); color: var(--text);
+  }
+  input[type="range"] { width: 100%; height: 24px; accent-color: var(--accent); margin: 0; cursor: pointer; }
+  .field-scale { display: flex; justify-content: space-between; color: var(--text-faint); font: var(--text-micro)/1 var(--mono); }
+  .hint { color: var(--text-dim); font-size: var(--text-micro); line-height: 1.45; }
+
+  /* ---------- 2. TaskDetail 状态胶囊 + 运行檐 ---------- */
+  .stack { display: flex; flex-direction: column; gap: 12px; }
+  .detail-demo {
+    border: 1px solid var(--border); border-radius: var(--radius-md); overflow: hidden;
+    background: var(--bg);
+  }
+  .detail-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 10px 14px; border-bottom: 1px solid var(--border-subtle);
+  }
+  .detail-title { font-size: var(--text-label); font-weight: 600; }
+  .wb-status-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 9px; border-radius: var(--radius-pill); border: 1px solid transparent;
+    font-size: var(--text-micro); font-weight: 600;
+  }
+  .wb-dot { position: relative; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+  .wb-status-pill.is-running {
+    background: var(--status-running-bg);
+    border-color: color-mix(in srgb, var(--status-running) 30%, transparent);
+    color: var(--status-running-fg);
+  }
+  .wb-status-pill.is-running .wb-dot { background: var(--status-running); }
+  .wb-status-pill.is-running .wb-dot::after {
+    content: ""; position: absolute; inset: -3px; border-radius: 50%;
+    border: 1.5px solid var(--status-running); opacity: 0.45;
+  }
+  .wb-status-pill.is-suspended {
+    background: var(--status-suspended-bg);
+    border-color: color-mix(in srgb, var(--status-suspended) 34%, transparent);
+    color: var(--status-suspended-fg);
+  }
+  .wb-status-pill.is-suspended .wb-dot {
+    background: transparent;
+    border: 1.5px solid var(--status-suspended);
+  }
+  .wb-status-pill.is-queued {
+    background: var(--status-queued-bg);
+    border-color: color-mix(in srgb, var(--status-queued) 30%, transparent);
+    color: var(--status-queued-fg);
+  }
+
+  .run-rail {
+    position: relative; display: flex; align-items: center; gap: 8px; min-height: 30px;
+    padding: 0 14px; color: var(--text-dim); font-size: var(--text-micro);
+    font-variant-numeric: tabular-nums;
+  }
+  .run-rail-pulse { width: 6px; height: 6px; border-radius: 50%; background: var(--status-queued); flex: 0 0 auto; }
+  .run-rail-state { font-weight: 600; color: var(--status-queued-fg); }
+  .run-rail.is-live .run-rail-pulse { background: var(--status-running); box-shadow: 0 0 0 3px var(--status-running-bg); }
+  .run-rail.is-live .run-rail-state { color: var(--status-running-fg); }
+  .run-rail.is-suspended .run-rail-pulse {
+    background: transparent; border: 1.5px solid var(--status-suspended);
+    box-shadow: 0 0 0 2px var(--status-suspended-bg);
+  }
+  .run-rail.is-suspended .run-rail-state { color: var(--status-suspended-fg); }
+  .run-rail-sep { color: var(--text-faint); opacity: 0.6; }
+  .run-rail-item.is-squad {
+    padding: 1px 7px; border-radius: var(--radius-pill);
+    border: 1px solid var(--violet-line); background: var(--violet-soft); color: var(--violet);
+  }
+  .run-rail-bar { position: absolute; left: 0; right: 0; bottom: 0; height: 1.5px; overflow: hidden; }
+  .run-rail.is-live .run-rail-bar i {
+    display: block; width: 32%; height: 100%;
+    background: linear-gradient(90deg, transparent 0%, var(--status-running) 50%, transparent 100%);
+    animation: slide 1.8s ease-in-out infinite;
+  }
+  .run-rail.is-suspended .run-rail-bar i {
+    display: block; width: 100%; height: 100%;
+    background: linear-gradient(90deg, transparent 0%, color-mix(in srgb, var(--status-suspended) 52%, transparent) 50%, transparent 100%);
+    animation: none;
+  }
+  @keyframes slide { 0% { transform: translateX(-110%); } 100% { transform: translateX(310%); } }
+
+  /* ---------- 3. BoardView 卡片 ---------- */
+  .card-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+  .board-card {
+    display: flex; flex-direction: column; gap: 8px; padding: 12px 14px;
+    border-radius: var(--radius-md); background: var(--card-bg);
+    border: 1px solid var(--border);
+  }
+  .board-card.status-running { border-color: color-mix(in srgb, var(--status-running) 36%, transparent); }
+  .board-card.is-suspended {
+    border-style: dashed;
+    border-color: color-mix(in srgb, var(--status-suspended) 46%, transparent);
+    background: color-mix(in srgb, var(--status-suspended-bg) 28%, var(--bg-raised));
+  }
+  .board-card.is-parked { border-style: dashed; border-color: color-mix(in srgb, var(--status-queued) 42%, transparent); }
+  .card-id { font: var(--text-micro)/1 var(--mono); color: var(--text-faint); }
+  .card-title { font-size: var(--text-label); font-weight: 600; }
+  .card-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: var(--text-micro); }
+  .badge {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px;
+    border-radius: var(--radius-pill); border: 1px solid var(--border);
+    background: var(--bg-inset); color: var(--text-dim); font-size: var(--text-micro);
+  }
+  .board-running-label { color: var(--status-running); font-weight: 600; }
+  .badge-suspended {
+    background: var(--status-suspended-bg);
+    border-color: color-mix(in srgb, var(--status-suspended) 42%, transparent);
+    color: var(--status-suspended-fg);
+    font-weight: 600;
+  }
+  .badge-parked {
+    background: var(--status-queued-bg);
+    border-color: color-mix(in srgb, var(--status-queued) 42%, transparent);
+    color: var(--status-queued-fg);
+    font-weight: 600;
+  }
+
+  /* ---------- 4. TabBar + MissionTree + IssuesView ---------- */
+  .mini-grid { display: grid; grid-template-columns: 1.3fr 1fr; gap: 16px; }
+  .tab-bar {
+    display: flex; align-items: flex-end; gap: 6px; padding: 8px 10px 0;
+    background: var(--app-shell); border-radius: var(--radius-md); border: 1px solid var(--border);
+  }
+  .tab {
+    position: relative; display: inline-flex; align-items: center; gap: 6px;
+    height: 32px; padding: 0 10px; border-radius: 6px 6px 0 0;
+    background: var(--bg); border: 1px solid var(--border); border-bottom: 0;
+    font-size: var(--text-caption); color: var(--text);
+  }
+  .dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto; }
+  .dot-running { background: var(--status-running); box-shadow: 0 0 0 3px var(--status-running-bg); }
+  .dot-suspended {
+    background: transparent;
+    border: 1.5px solid var(--status-suspended);
+    box-shadow: 0 0 0 2px var(--status-suspended-bg);
+  }
+  .tab-flag-suspended { color: var(--status-suspended-fg); font-size: var(--text-micro); font-weight: 600; }
+  .tab-progress {
+    position: absolute; left: 8px; right: 8px; bottom: 0; height: 2px;
+    border-radius: 2px 2px 0 0; background: var(--status-running);
+  }
+  .tree-box {
+    display: flex; flex-direction: column; gap: 8px; padding: 12px 14px;
+    background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-md);
+    font-size: var(--text-caption);
+  }
+  .tree-row { display: flex; align-items: center; gap: 8px; }
+  .tree-row.child { padding-left: 18px; color: var(--text-dim); }
+  .issue-recent-status {
+    margin-left: auto; padding: 2px 7px; border-radius: var(--radius-pill);
+    font-size: var(--text-micro); font-weight: 600;
+  }
+  .issue-recent-status-running { background: var(--status-running-bg); color: var(--status-running-fg); }
+  .issue-recent-status-suspended { background: var(--status-suspended-bg); color: var(--status-suspended-fg); }
+</style>
+</head>
+<body>
+<main class="page">
+  <header class="topbar">
+    <div>
+      <h1>视觉基准原型 · 并发上限 1–32 &amp; 领队「挂起」状态</h1>
+      <p>与 AgentDeck 令牌系统 1:1 对齐；暗/浅双主题均以 --status-suspended（沉静紫罗兰空心环）区分「活跃执行中」与「已让出并发槽挂起等待」。</p>
+    </div>
+    <button class="theme-btn" type="button" onclick="document.documentElement.classList.toggle('light')">切换深 / 浅主题</button>
+  </header>
+
+  <section class="section">
+    <div class="section-head">
+      <h2>1. 设置 → 常规 → 执行（双并发滑杆 1–32）</h2>
+      <span>SettingsView.tsx · RangeField</span>
+    </div>
+    <div class="settings-card">
+      <h3>执行</h3>
+      <div class="field">
+        <div class="field-label-row">
+          <label class="field-label" for="r1">并发任务数</label>
+          <span class="field-value" id="v1">10</span>
+        </div>
+        <input id="r1" type="range" min="1" max="32" step="1" value="10" oninput="v1.textContent=this.value" />
+        <div class="field-scale"><span>1</span><span>32</span></div>
+        <span class="hint">同时执行的顶层任务数量（1–32）；调大立刻唤醒排队任务。同仓库多主任务共享工作目录，并发修改需留意冲突。</span>
+      </div>
+      <div class="field">
+        <div class="field-label-row">
+          <label class="field-label" for="r2">委派队员并发数</label>
+          <span class="field-value" id="v2">8</span>
+        </div>
+        <input id="r2" type="range" min="1" max="32" step="1" value="8" oninput="v2.textContent=this.value" />
+        <div class="field-scale"><span>1</span><span>32</span></div>
+        <span class="hint">同时执行的委派子单数量（默认 3，1–32），走独立 worktree 隔离且与主任务并发独立计数；调大需留意 API 限流与本机资源。</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="section-head">
+      <h2>2. 任务详情顶栏胶囊 &amp; 运行檐对比（执行中 vs 挂起 vs 排队中）</h2>
+      <span>TaskDetail.tsx · detail.css · workbench.css</span>
+    </div>
+    <div class="stack">
+      <div class="detail-demo">
+        <div class="detail-head">
+          <span class="detail-title">活跃执行中（占 1 个并发槽 · 青绿电弧脉动）</span>
+          <span class="wb-status-pill is-running"><i class="wb-dot"></i>执行中</span>
+        </div>
+        <div class="run-rail is-live">
+          <span class="run-rail-pulse"></span>
+          <strong class="run-rail-state">执行中</strong>
+          <span class="run-rail-sep">·</span>
+          <span>edit_file · src/main/scheduler.ts</span>
+          <span class="run-rail-sep">·</span>
+          <span>已用 12s</span>
+          <span class="run-rail-sep">·</span>
+          <span>1 回合</span>
+          <span class="run-rail-bar"><i></i></span>
+        </div>
+      </div>
+
+      <div class="detail-demo">
+        <div class="detail-head">
+          <span class="detail-title">队长挂起等待队员（已让出并发槽 · 沉静紫罗兰空心点 + 静态底线）</span>
+          <span class="wb-status-pill is-suspended"><i class="wb-dot"></i>挂起</span>
+        </div>
+        <div class="run-rail is-suspended">
+          <span class="run-rail-pulse"></span>
+          <strong class="run-rail-state">挂起</strong>
+          <span class="run-rail-sep">·</span>
+          <span>等待 3 队员回报 · 已让出并发槽</span>
+          <span class="run-rail-sep">·</span>
+          <span>已用 1m 24s</span>
+          <span class="run-rail-sep">·</span>
+          <span>1 回合</span>
+          <span class="run-rail-sep">·</span>
+          <span class="run-rail-item is-squad">3 队员运行中</span>
+          <span class="run-rail-bar"><i></i></span>
+        </div>
+      </div>
+
+      <div class="detail-demo">
+        <div class="detail-head">
+          <span class="detail-title">普通排队中（琥珀）</span>
+          <span class="wb-status-pill is-queued"><i class="wb-dot"></i>排队中</span>
+        </div>
+        <div class="run-rail">
+          <span class="run-rail-pulse"></span>
+          <strong class="run-rail-state">排队中</strong>
+          <span class="run-rail-sep">·</span>
+          <span>等待调度</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="section-head">
+      <h2>3. 看板卡片状态对比（BoardView）</h2>
+      <span>BoardView.tsx · board.css</span>
+    </div>
+    <div class="card-grid">
+      <article class="board-card status-running">
+        <span class="card-id">YOU-1201</span>
+        <div class="card-title">重构鉴权中间件并补单测</div>
+        <div class="card-tags">
+          <span class="badge">进行中</span>
+          <span class="board-running-label">运行中</span>
+        </div>
+      </article>
+
+      <article class="board-card status-running is-suspended">
+        <span class="card-id">YOU-1202</span>
+        <div class="card-title">多模块并行改造（队长等待队员回报）</div>
+        <div class="card-tags">
+          <span class="badge">进行中</span>
+          <span class="badge badge-suspended">挂起</span>
+          <span class="badge">子单 1/3</span>
+        </div>
+      </article>
+
+      <article class="board-card is-parked">
+        <span class="card-id">YOU-1203</span>
+        <div class="card-title">阶段 2/3 · 回归验证与发版</div>
+        <div class="card-tags">
+          <span class="badge">待办</span>
+          <span class="badge badge-parked">⏸ 等你启动</span>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="section-head">
+      <h2>4. 顶部页签条 + 执行拓扑树 + Issue 最近记录</h2>
+      <span>TabBar.tsx · MissionTree.tsx · IssuesView.tsx</span>
+    </div>
+    <div class="mini-grid">
+      <div class="tab-bar">
+        <div class="tab">
+          <span class="dot dot-running"></span>
+          <span>鉴权中间件改造</span>
+          <span class="tab-progress"></span>
+        </div>
+        <div class="tab is-suspended">
+          <span class="dot dot-suspended"></span>
+          <span>多模块并行改造</span>
+          <span class="tab-flag-suspended">挂起</span>
+        </div>
+      </div>
+
+      <div class="tree-box">
+        <div class="tree-row">
+          <span class="dot dot-suspended"></span>
+          <strong>Antigravity · 队长主单</strong>
+          <span class="issue-recent-status issue-recent-status-suspended">挂起</span>
+        </div>
+        <div class="tree-row child">
+          <span class="dot dot-running"></span>
+          <span>DeepSeek · 子单 #1（调度器）</span>
+          <span class="issue-recent-status issue-recent-status-running">执行中</span>
+        </div>
+        <div class="tree-row child">
+          <span class="dot dot-running"></span>
+          <span>DeepSeek · 子单 #2（前端 UI）</span>
+          <span class="issue-recent-status issue-recent-status-running">执行中</span>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+</body>
+</html>
