@@ -2,6 +2,7 @@
 // 照 fetchPresetModels 惯例：AbortSignal.timeout 超时、baseURL 归一化。
 // apiKey 只在请求头里出现，任何日志/错误信息不得携带（错误只报 HTTP 状态）。
 import type { ApiPreset } from './presets'
+import { systemFetch } from './net-fetch'
 
 export interface LlmChatMessage {
   role: 'system' | 'user' | 'assistant'
@@ -89,7 +90,7 @@ export async function chatCompletion(
     if (opts.signal?.aborted) throw new Error('请求已取消')
     const combined = combineAbortSignals(opts.timeoutMs ?? 12_000, opts.signal)
     try {
-      const res = await fetch(url, {
+      const res = await systemFetch(url, {
         method: 'POST',
         headers: draft.headers,
         body: draft.body,

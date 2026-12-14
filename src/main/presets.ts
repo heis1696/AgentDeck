@@ -4,6 +4,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { app } from 'electron'
+import { systemFetch } from './net-fetch'
 
 export interface ApiPreset {
   id: string
@@ -85,7 +86,7 @@ export async function fetchPresetModels(preset: ApiPreset, timeoutMs = 12_000): 
   let lastError = ''
   for (const url of [`${base}/v1/models`, `${base}/models`]) {
     try {
-      const res = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) })
+      const res = await systemFetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) })
       if (!res.ok) {
         lastError = `HTTP ${res.status} @ ${url}`
         continue
