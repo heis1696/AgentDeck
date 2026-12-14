@@ -1,0 +1,1179 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AgentDeck Git Workbench v2 — 视觉与交互基准原型</title>
+  <style>
+    /* ============================================================
+       对齐 AgentDeck tokens.css（Obsidian Studio 暗色默认 + html.light 浅色）
+       以及阶段 2 新增的 --git-lane-0..7 泳道语义令牌
+       ============================================================ */
+    :root {
+      color-scheme: dark;
+      --bg: #0b0b0e;
+      --bg-raised: #111115;
+      --bg-hover: #1b1b22;
+      --bg-inset: #09090c;
+      --bg-selected: #1d2030;
+      --bg-overlay: #16161b;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.155);
+      --border-subtle: rgba(255, 255, 255, 0.048);
+      --text: #f3f4f7;
+      --text-dim: #9ca3b3;
+      --text-faint: #6b7282;
+      --accent: #748ffc;
+      --accent-ink: #070b1d;
+      --accent-soft: rgba(116, 143, 252, 0.15);
+      --accent-hover: #8ca4ff;
+      --status-running: #2dd4bf;
+      --status-running-bg: rgba(45, 212, 191, 0.14);
+      --status-running-fg: #5eead4;
+      --status-queued: #f59e0b;
+      --status-queued-bg: rgba(245, 158, 11, 0.14);
+      --status-queued-fg: #fcd34d;
+      --status-done: #34d399;
+      --status-done-bg: rgba(52, 211, 153, 0.13);
+      --status-done-fg: #6ee7b7;
+      --status-failed: #f87171;
+      --status-failed-bg: rgba(248, 113, 113, 0.15);
+      --status-failed-fg: #fca5a5;
+      --violet: #a78bfa;
+      --violet-soft: rgba(167, 139, 250, 0.15);
+      --tok-diff-add-bg: rgba(52, 211, 153, 0.14);
+      --tok-diff-add-fg: #6ee7b7;
+      --tok-diff-del-bg: rgba(248, 113, 113, 0.15);
+      --tok-diff-del-fg: #fda4af;
+      --git-lane-0: #748ffc;
+      --git-lane-1: #2dd4bf;
+      --git-lane-2: #f59e0b;
+      --git-lane-3: #a78bfa;
+      --git-lane-4: #fb7185;
+      --git-lane-5: #38bdf8;
+      --git-lane-6: #4ade80;
+      --git-lane-7: #f472b6;
+      --font-sans: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+      --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+      --text-caption: 11px;
+      --text-label: 12.5px;
+      --text-body: 13.5px;
+      --radius: 6px;
+      --shadow-pop: 0 18px 42px rgba(0, 0, 0, 0.56), 0 4px 12px rgba(0, 0, 0, 0.34);
+    }
+
+    html.light {
+      color-scheme: light;
+      --bg: #f8f9fb;
+      --bg-raised: #ffffff;
+      --bg-hover: #eef0f5;
+      --bg-inset: #f2f4f8;
+      --bg-selected: #e6ecff;
+      --bg-overlay: #ffffff;
+      --border: rgba(15, 23, 42, 0.09);
+      --border-strong: rgba(15, 23, 42, 0.16);
+      --border-subtle: rgba(15, 23, 42, 0.05);
+      --text: #111827;
+      --text-dim: #4b5563;
+      --text-faint: #6b7280;
+      --accent: #4a5ee6;
+      --accent-ink: #ffffff;
+      --accent-soft: rgba(74, 94, 230, 0.11);
+      --accent-hover: #3e51d4;
+      --status-running-bg: rgba(15, 118, 110, 0.1);
+      --status-running-fg: #0f766e;
+      --status-queued-bg: rgba(180, 83, 9, 0.11);
+      --status-queued-fg: #b45309;
+      --status-done-bg: rgba(21, 128, 61, 0.11);
+      --status-done-fg: #15803d;
+      --status-failed-bg: rgba(185, 28, 28, 0.1);
+      --status-failed-fg: #b91c1c;
+      --violet: #7c3aed;
+      --violet-soft: rgba(124, 58, 237, 0.1);
+      --tok-diff-add-bg: rgba(21, 128, 61, 0.11);
+      --tok-diff-add-fg: #166534;
+      --tok-diff-del-bg: rgba(220, 38, 38, 0.11);
+      --tok-diff-del-fg: #b91c1c;
+      --git-lane-0: #4a5ee6;
+      --git-lane-1: #0f766e;
+      --git-lane-2: #d97706;
+      --git-lane-3: #7c3aed;
+      --git-lane-4: #dc2626;
+      --git-lane-5: #0284c7;
+      --git-lane-6: #15803d;
+      --git-lane-7: #be185d;
+      --shadow-pop: 0 14px 34px rgba(15, 23, 42, 0.14), 0 3px 8px rgba(15, 23, 42, 0.08);
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: var(--text-label);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* 外层壳体：模拟 AgentDeck 主视图区域 */
+    .gw-shell {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      width: 100vw;
+      overflow: hidden;
+    }
+
+    /* 1. 顶部工具栏（高信息密度、清晰分组、零臃肿） */
+    .gw-topbar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 12px;
+      background: var(--bg-raised);
+      border-bottom: 1px solid var(--border);
+      flex: none;
+      min-height: 44px;
+    }
+    .gw-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .gw-sep {
+      width: 1px;
+      height: 18px;
+      background: var(--border-strong);
+      margin: 0 3px;
+    }
+    .gw-select, .gw-btn, .gw-input {
+      font: inherit;
+      color: var(--text);
+      background: var(--bg-inset);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      height: 28px;
+      padding: 0 9px;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 120ms ease, border-color 120ms ease;
+    }
+    .gw-btn:hover, .gw-select:hover {
+      background: var(--bg-hover);
+      border-color: var(--border-strong);
+    }
+    .gw-btn-ghost {
+      background: transparent;
+      border-color: transparent;
+      color: var(--text-dim);
+    }
+    .gw-btn-ghost:hover { color: var(--text); background: var(--bg-hover); }
+    .gw-btn-primary {
+      background: var(--accent);
+      color: var(--accent-ink);
+      border-color: transparent;
+      font-weight: 600;
+    }
+    .gw-btn-primary:hover { background: var(--accent-hover); border-color: transparent; }
+    .gw-btn-ai {
+      background: var(--violet-soft);
+      color: var(--violet);
+      border-color: rgba(167, 139, 250, 0.28);
+      font-weight: 500;
+    }
+    .gw-btn-ai:hover { background: rgba(167, 139, 250, 0.24); }
+    .gw-btn-danger { color: var(--status-failed-fg); }
+    .gw-btn-danger:hover { background: var(--status-failed-bg); border-color: transparent; }
+    .gw-btn-sm { height: 24px; padding: 0 7px; font-size: var(--text-caption); }
+
+    .gw-branch-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 0 10px;
+      height: 28px;
+      border-radius: var(--radius);
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-family: var(--font-mono);
+      font-size: var(--text-caption);
+      font-weight: 600;
+    }
+    .gw-sync-tag {
+      padding: 1px 6px;
+      border-radius: 99px;
+      background: var(--bg-raised);
+      color: var(--text);
+      font-variant-numeric: tabular-nums;
+      font-size: 10.5px;
+    }
+    .gw-spacer { flex: 1; }
+
+    /* 非阻断活跃任务提醒条（绝不灰死全部按钮） */
+    .gw-soft-banner {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 12px;
+      background: var(--status-queued-bg);
+      color: var(--status-queued-fg);
+      border-bottom: 1px solid var(--border);
+      font-size: var(--text-caption);
+      flex: none;
+    }
+    .gw-dot-live {
+      width: 7px; height: 7px; border-radius: 50%;
+      background: var(--status-running);
+      box-shadow: 0 0 8px var(--status-running);
+      flex: none;
+    }
+
+    /* 2. 主体左右分栏（带可拖拽 Splitter） */
+    .gw-body {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      overflow: hidden;
+    }
+
+    /* 可拖拽分隔条 */
+    .gw-splitter-v {
+      width: 5px;
+      cursor: col-resize;
+      background: transparent;
+      border-left: 1px solid var(--border);
+      flex: none;
+      position: relative;
+      transition: background 120ms;
+    }
+    .gw-splitter-v:hover, .gw-splitter-v.dragging {
+      background: var(--accent-soft);
+      border-left-color: var(--accent);
+    }
+    .gw-splitter-h {
+      height: 5px;
+      cursor: row-resize;
+      background: transparent;
+      border-top: 1px solid var(--border);
+      flex: none;
+      position: relative;
+      transition: background 120ms;
+    }
+    .gw-splitter-h:hover, .gw-splitter-h.dragging {
+      background: var(--accent-soft);
+      border-top-color: var(--accent);
+    }
+
+    /* 左侧导航树 */
+    .gw-sidebar {
+      width: 248px;
+      min-width: 180px;
+      max-width: 420px;
+      flex: none;
+      background: var(--bg-raised);
+      overflow-y: auto;
+      padding: 6px 0 14px;
+      user-select: none;
+    }
+    .gw-tree-section { border-bottom: 1px solid var(--border-subtle); padding: 4px 6px 8px; }
+    .gw-tree-head {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 6px;
+      font-size: var(--text-caption);
+      font-weight: 600;
+      color: var(--text-faint);
+      letter-spacing: 0.03em;
+      text-transform: uppercase;
+      cursor: pointer;
+    }
+    .gw-tree-head .cnt {
+      margin-left: auto;
+      padding: 0 5px;
+      border-radius: 4px;
+      background: var(--bg-hover);
+      color: var(--text-dim);
+      font-variant-numeric: tabular-nums;
+    }
+    .gw-tree-item {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      width: 100%;
+      padding: 5px 8px;
+      border: 0;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--text-dim);
+      font: inherit;
+      text-align: left;
+      cursor: pointer;
+    }
+    .gw-tree-item:hover { background: var(--bg-hover); color: var(--text); }
+    .gw-tree-item.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .gw-tree-item .meta {
+      margin-left: auto;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--text-faint);
+      flex: none;
+    }
+    .gw-clip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+    .gw-pill {
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-size: 10px;
+      font-weight: 600;
+      flex: none;
+    }
+    .gw-pill-warn { background: var(--status-queued-bg); color: var(--status-queued-fg); }
+    .gw-pill-err { background: var(--status-failed-bg); color: var(--status-failed-fg); }
+    .gw-pill-ok { background: var(--status-done-bg); color: var(--status-done-fg); }
+    .gw-pill-run { background: var(--status-running-bg); color: var(--status-running-fg); }
+
+    /* 右侧主区：顶部模式 Tab + 上半区 + 可调水平分割条 + 下半全宽 Diff */
+    .gw-workspace {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .gw-modebar {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      padding: 5px 10px;
+      background: var(--bg-raised);
+      border-bottom: 1px solid var(--border);
+      flex: none;
+    }
+    .gw-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 11px;
+      border-radius: var(--radius);
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-dim);
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .gw-tab:hover { background: var(--bg-hover); color: var(--text); }
+    .gw-tab.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      border-color: rgba(116, 143, 252, 0.28);
+    }
+    .gw-tab .badge {
+      padding: 0 5px;
+      border-radius: 99px;
+      background: var(--bg-hover);
+      color: var(--text-dim);
+      font-size: 10.5px;
+      font-variant-numeric: tabular-nums;
+    }
+    .gw-tab.active .badge { background: var(--accent); color: var(--accent-ink); }
+
+    /* 上半主内容区（高度可拖） */
+    .gw-upper {
+      height: 48%;
+      min-height: 170px;
+      display: flex;
+      overflow: hidden;
+      flex: none;
+    }
+
+    /* ====== 模式 1：Log Graph（SmartGit 核心历史拓扑） ====== */
+    .gw-log-wrap { display: flex; flex: 1; min-width: 0; overflow: hidden; }
+    .gw-log-left { flex: 1; min-width: 320px; display: flex; flex-direction: column; overflow: hidden; }
+    .gw-log-filter {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 10px;
+      background: var(--bg-inset);
+      border-bottom: 1px solid var(--border);
+    }
+    .gw-log-filter input {
+      flex: 1;
+      height: 26px;
+      background: var(--bg-raised);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      color: var(--text);
+      padding: 0 9px;
+      font: inherit;
+    }
+    .gw-graph-list { flex: 1; overflow-y: auto; }
+    .gw-commit-row {
+      display: grid;
+      grid-template-columns: 96px minmax(0, 1fr) 112px 72px 86px;
+      align-items: center;
+      height: 30px;
+      padding: 0 10px 0 6px;
+      border-bottom: 1px solid var(--border-subtle);
+      cursor: pointer;
+      user-select: none;
+    }
+    .gw-commit-row:hover { background: var(--bg-hover); }
+    .gw-commit-row.selected { background: var(--bg-selected); }
+    .gw-commit-msg {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+      padding-right: 8px;
+    }
+    .gw-ref-chip {
+      display: inline-flex;
+      align-items: center;
+      padding: 0 6px;
+      height: 18px;
+      border-radius: 4px;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      flex: none;
+    }
+    .gw-ref-head { background: var(--accent); color: var(--accent-ink); }
+    .gw-ref-branch { background: var(--status-running-bg); color: var(--status-running-fg); }
+    .gw-ref-remote { background: var(--bg-hover); color: var(--text-dim); border: 1px solid var(--border); }
+    .gw-ref-tag { background: var(--status-queued-bg); color: var(--status-queued-fg); }
+    .gw-ref-int { background: var(--violet-soft); color: var(--violet); }
+    .gw-mono { font-family: var(--font-mono); font-size: var(--text-caption); }
+    .gw-dim { color: var(--text-dim); font-size: var(--text-caption); }
+    .gw-faint { color: var(--text-faint); font-size: var(--text-caption); }
+
+    .gw-log-right {
+      width: 340px;
+      min-width: 240px;
+      max-width: 520px;
+      flex: none;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-raised);
+      overflow: hidden;
+    }
+    .gw-commit-meta {
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .gw-commit-title { font-weight: 600; font-size: var(--text-body); line-height: 1.35; }
+    .gw-commit-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+
+    /* ====== 模式 2：Working Tree（多选 + 右键 + 直观目录/行统计） ====== */
+    .gw-wt-wrap { display: flex; flex: 1; min-width: 0; overflow: hidden; }
+    .gw-wt-files { flex: 1; min-width: 280px; display: flex; flex-direction: column; overflow: hidden; }
+    .gw-file-section { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+    .gw-sec-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      background: var(--bg-inset);
+      border-top: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      font-size: var(--text-caption);
+      font-weight: 600;
+      color: var(--text-dim);
+      flex: none;
+    }
+    .gw-file-list { flex: 1; overflow-y: auto; padding: 2px 0; user-select: none; }
+    .gw-file-row {
+      display: grid;
+      grid-template-columns: 20px minmax(0, 1fr) auto auto;
+      align-items: center;
+      gap: 6px;
+      height: 27px;
+      padding: 0 8px;
+      cursor: pointer;
+      border-left: 2px solid transparent;
+    }
+    .gw-file-row:hover { background: var(--bg-hover); }
+    .gw-file-row.selected {
+      background: var(--bg-selected);
+      border-left-color: var(--accent);
+    }
+    .gw-status-code {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      text-align: center;
+    }
+    .st-M { color: var(--status-queued-fg); }
+    .st-A, .st-Q { color: var(--status-done-fg); }
+    .st-D, .st-U { color: var(--status-failed-fg); }
+    .st-R { color: var(--accent); }
+    .gw-file-name { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+    .gw-file-name b { font-weight: 500; color: var(--text); white-space: nowrap; }
+    .gw-file-name span { color: var(--text-faint); font-size: var(--text-caption); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .gw-stat-mini { font-family: var(--font-mono); font-size: 10.5px; display: inline-flex; gap: 4px; }
+    .gw-stat-mini .add { color: var(--tok-diff-add-fg); }
+    .gw-stat-mini .del { color: var(--tok-diff-del-fg); }
+    .gw-row-hover-acts { display: inline-flex; gap: 2px; opacity: 0.78; }
+    .gw-file-row:hover .gw-row-hover-acts { opacity: 1; }
+
+    .gw-wt-commit {
+      width: 340px;
+      min-width: 260px;
+      max-width: 480px;
+      flex: none;
+      background: var(--bg-raised);
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      overflow-y: auto;
+    }
+    .gw-wt-commit textarea {
+      flex: 1;
+      min-height: 76px;
+      width: 100%;
+      background: var(--bg-inset);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius);
+      color: var(--text);
+      padding: 8px 10px;
+      font: inherit;
+      line-height: 1.5;
+      resize: none;
+    }
+    .gw-wt-commit textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+
+    /* ====== 下半区：全宽 Diff 面板（左右分栏 / 内联 + Hunk 级暂存） ====== */
+    .gw-diff-pane {
+      flex: 1;
+      min-height: 150px;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-inset);
+      overflow: hidden;
+    }
+    .gw-diff-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 10px;
+      background: var(--bg-raised);
+      border-bottom: 1px solid var(--border);
+      flex: none;
+    }
+    .gw-diff-scroll { flex: 1; overflow: auto; font-family: var(--font-mono); font-size: 12px; line-height: 1.62; }
+    .gw-diff-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+    .gw-diff-table td { padding: 0 8px; vertical-align: top; white-space: pre-wrap; word-break: break-all; }
+    .gw-diff-table td.sep { border-left: 1px solid var(--border-strong); }
+    .gw-diff-hunk {
+      background: var(--accent-soft);
+      color: var(--accent);
+      padding: 3px 10px !important;
+      border-top: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+    }
+    .gw-hunk-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+    }
+    .gw-hunk-acts { margin-left: auto; display: inline-flex; gap: 4px; font-family: var(--font-sans); }
+    .gw-ln {
+      display: inline-block;
+      width: 36px;
+      padding-right: 8px;
+      text-align: right;
+      color: var(--text-faint);
+      user-select: none;
+    }
+    .gw-del { background: var(--tok-diff-del-bg); color: var(--tok-diff-del-fg); }
+    .gw-add { background: var(--tok-diff-add-bg); color: var(--tok-diff-add-fg); }
+    .gw-empty-cell { background: var(--bg-raised); }
+
+    /* 3. 底部可折叠 Output 栏 */
+    .gw-output-bar {
+      flex: none;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 12px;
+      background: var(--bg-raised);
+      border-top: 1px solid var(--border-strong);
+      font-size: var(--text-caption);
+      color: var(--text-dim);
+      cursor: pointer;
+    }
+    .gw-output-ok { width: 7px; height: 7px; border-radius: 50%; background: var(--status-done); }
+
+    /* 自定义右键菜单（Context Menu） */
+    .gw-ctx-menu {
+      position: fixed;
+      min-width: 210px;
+      background: var(--bg-overlay);
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      padding: 5px;
+      box-shadow: var(--shadow-pop);
+      z-index: 999;
+      display: none;
+    }
+    .gw-ctx-menu.open { display: block; }
+    .gw-ctx-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      width: 100%;
+      padding: 6px 10px;
+      border: 0;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--text);
+      font: inherit;
+      font-size: var(--text-caption);
+      text-align: left;
+      cursor: pointer;
+    }
+    .gw-ctx-item:hover { background: var(--bg-hover); }
+    .gw-ctx-item.danger { color: var(--status-failed-fg); }
+    .gw-ctx-item.ai { color: var(--violet); }
+    .gw-ctx-divider { height: 1px; background: var(--border); margin: 4px 2px; }
+    .gw-ctx-kbd { color: var(--text-faint); font-family: var(--font-mono); font-size: 10px; }
+
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="gw-shell">
+    <!-- 顶部工具栏 -->
+    <header class="gw-topbar">
+      <div class="gw-group">
+        <select class="gw-select" style="min-width: 156px; font-weight: 600;">
+          <option>AgentDeck (main)</option>
+          <option>my-api-server (feat/auth)</option>
+        </select>
+        <button class="gw-btn" title="添加本地 Git 仓库">+ 添加</button>
+      </div>
+      <div class="gw-branch-pill" title="当前检出分支">
+        <span>⎇ main</span>
+        <span class="gw-sync-tag">↑2 ↓0</span>
+      </div>
+      <div class="gw-sep"></div>
+      <div class="gw-group">
+        <button class="gw-btn">☁ Fetch</button>
+        <button class="gw-btn">↓ Pull ▾</button>
+        <button class="gw-btn">↑ Push</button>
+      </div>
+      <div class="gw-sep"></div>
+      <div class="gw-group">
+        <button class="gw-btn">+ 分支</button>
+        <button class="gw-btn">📦 Stash ▾</button>
+      </div>
+      <div class="gw-spacer"></div>
+      <div class="gw-group">
+        <button class="gw-btn gw-btn-ghost" onclick="document.documentElement.classList.toggle('light')" title="切换深浅色预览">◐ 主题</button>
+        <button class="gw-btn gw-btn-ghost">↻ 刷新</button>
+        <button class="gw-btn gw-btn-ghost">⌘ Output</button>
+      </div>
+    </header>
+
+    <!-- 非阻断任务运行提醒：提示但不锁死整个工作台！ -->
+    <div class="gw-soft-banner">
+      <span class="gw-dot-live"></span>
+      <span>当前仓库有 1 个运行中任务（<b>#42 内置 Git 工作台阶段 2</b>）· 只读浏览 / Fetch / AI 起草均正常可用；破坏性写入将二次确认</span>
+    </div>
+
+    <!-- 主体：左树 + 垂直可拖分割条 + 右工作台 -->
+    <div class="gw-body">
+      <aside class="gw-sidebar" id="sidebar">
+        <div class="gw-tree-section">
+          <div class="gw-tree-head"><span>⚡ AgentDeck 联动</span><span class="cnt">2</span></div>
+          <button class="gw-tree-item" onclick="switchMode('integrations')">
+            <span class="gw-clip">#41 feat-sync</span>
+            <span class="gw-pill gw-pill-warn">待合入</span>
+          </button>
+          <button class="gw-tree-item" onclick="switchMode('integrations')">
+            <span class="gw-clip">#42 wt-codex</span>
+            <span class="gw-pill gw-pill-run">运行中</span>
+          </button>
+        </div>
+
+        <div class="gw-tree-section">
+          <div class="gw-tree-head"><span>⎇ 本地分支</span><span class="cnt">3</span></div>
+          <button class="gw-tree-item active" oncontextmenu="openCtx(event, 'branch', 'main')">
+            <span class="gw-clip">★ main</span>
+            <span class="meta">↑2</span>
+          </button>
+          <button class="gw-tree-item" oncontextmenu="openCtx(event, 'branch', 'feat/log-graph')">
+            <span class="gw-clip">feat/log-graph</span>
+            <span class="meta">↑4 ↓1</span>
+          </button>
+          <button class="gw-tree-item" oncontextmenu="openCtx(event, 'branch', 'fix/discard-crlf')">
+            <span class="gw-clip">fix/discard-crlf</span>
+            <span class="meta">↑1</span>
+          </button>
+        </div>
+
+        <div class="gw-tree-section">
+          <div class="gw-tree-head"><span>☁ 远端分支</span><span class="cnt">2</span></div>
+          <button class="gw-tree-item"><span class="gw-clip">origin/main</span></button>
+          <button class="gw-tree-item"><span class="gw-clip">origin/release-0.37</span></button>
+        </div>
+
+        <div class="gw-tree-section">
+          <div class="gw-tree-head"><span>🏷 Tags</span><span class="cnt">2</span></div>
+          <button class="gw-tree-item"><span class="gw-clip">v0.36.0</span><span class="meta">5f5015b</span></button>
+          <button class="gw-tree-item"><span class="gw-clip">v0.35.2</span><span class="meta">1d7641a</span></button>
+        </div>
+
+        <div class="gw-tree-section">
+          <div class="gw-tree-head"><span>📦 Stashes</span><span class="cnt">1</span></div>
+          <button class="gw-tree-item" oncontextmenu="openCtx(event, 'stash', 'stash@{0}')">
+            <span class="gw-clip">WIP: 调整分栏高度</span>
+            <span class="meta">@{0}</span>
+          </button>
+        </div>
+      </aside>
+
+      <div class="gw-splitter-v" id="splitSidebar" title="拖动调整侧栏宽度（双击复位）"></div>
+
+      <main class="gw-workspace">
+        <!-- 三模式标签栏：提交图谱 / 工作区变更 / 集成分支审查 -->
+        <div class="gw-modebar">
+          <button class="gw-tab active" id="tabLog" onclick="switchMode('log')">提交图谱 (Log Graph)</button>
+          <button class="gw-tab" id="tabWt" onclick="switchMode('wt')">工作区变更 <span class="badge">5</span></button>
+          <button class="gw-tab" id="tabInt" onclick="switchMode('integrations')">集成分支审查 <span class="badge">2</span></button>
+          <span class="gw-spacer"></span>
+          <span class="gw-faint">提示：支持 Ctrl/Shift 多选文件 · 右键快捷菜单 · 拖动分割线调大小</span>
+        </div>
+
+        <!-- 上半主区（可调高度） -->
+        <section class="gw-upper" id="upperPane">
+          <!-- 视图 A：Log Graph 多轨提交拓扑图 -->
+          <div class="gw-log-wrap" id="viewLog">
+            <div class="gw-log-left">
+              <div class="gw-log-filter">
+                <input type="search" placeholder="搜索提交信息 / Hash / 作者 / 分支名… (支持全部或当前分支)" />
+                <select class="gw-select" style="height:26px;">
+                  <option>全部分支</option>
+                  <option>仅当前分支 (main)</option>
+                </select>
+              </div>
+              <div class="gw-graph-list">
+                <!-- 示例多轨 SVG 拓扑行 -->
+                <div class="gw-commit-row selected" oncontextmenu="openCtx(event, 'commit', '3321433')">
+                  <svg width="92" height="30" viewBox="0 0 92 30">
+                    <line x1="16" y1="15" x2="16" y2="30" stroke="var(--git-lane-0)" stroke-width="2" />
+                    <path d="M 16 15 C 34 15, 34 22, 34 30" fill="none" stroke="var(--git-lane-1)" stroke-width="2" />
+                    <circle cx="16" cy="15" r="4.5" fill="var(--git-lane-0)" stroke="var(--bg)" stroke-width="1.5" />
+                  </svg>
+                  <div class="gw-commit-msg">
+                    <span class="gw-ref-chip gw-ref-head">HEAD → main</span>
+                    <span class="gw-clip">merge: 完成内置 Git 工作台阶段 1 终审修复与回归</span>
+                  </div>
+                  <span class="gw-dim gw-clip">Antigravity</span>
+                  <span class="gw-mono gw-faint">3321433</span>
+                  <span class="gw-faint">10 分钟前</span>
+                </div>
+
+                <div class="gw-commit-row" oncontextmenu="openCtx(event, 'commit', 'abee9d8')">
+                  <svg width="92" height="30" viewBox="0 0 92 30">
+                    <line x1="16" y1="0" x2="16" y2="30" stroke="var(--git-lane-0)" stroke-width="2" />
+                    <line x1="34" y1="0" x2="34" y2="30" stroke="var(--git-lane-1)" stroke-width="2" />
+                    <circle cx="34" cy="15" r="4" fill="var(--git-lane-1)" stroke="var(--bg)" stroke-width="1.5" />
+                  </svg>
+                  <div class="gw-commit-msg">
+                    <span class="gw-ref-chip gw-ref-branch">feat/log-graph</span>
+                    <span class="gw-clip">fix(git-ui): 加固 merge --no-overwrite-ignore 与 merge-base 语义</span>
+                  </div>
+                  <span class="gw-dim gw-clip">Codex</span>
+                  <span class="gw-mono gw-faint">abee9d8</span>
+                  <span class="gw-faint">32 分钟前</span>
+                </div>
+
+                <div class="gw-commit-row" oncontextmenu="openCtx(event, 'commit', 'ba32b5c')">
+                  <svg width="92" height="30" viewBox="0 0 92 30">
+                    <line x1="16" y1="0" x2="16" y2="30" stroke="var(--git-lane-0)" stroke-width="2" />
+                    <path d="M 34 0 C 34 14, 16 14, 16 15" fill="none" stroke="var(--git-lane-1)" stroke-width="2" />
+                    <circle cx="16" cy="15" r="4" fill="var(--git-lane-0)" stroke="var(--bg)" stroke-width="1.5" />
+                  </svg>
+                  <div class="gw-commit-msg">
+                    <span class="gw-ref-chip gw-ref-remote">origin/main</span>
+                    <span class="gw-clip">chore(git-ui): 注册 Git 工作台专项冒烟门禁</span>
+                  </div>
+                  <span class="gw-dim gw-clip">Antigravity</span>
+                  <span class="gw-mono gw-faint">ba32b5c</span>
+                  <span class="gw-faint">1 小时前</span>
+                </div>
+
+                <div class="gw-commit-row" oncontextmenu="openCtx(event, 'commit', '5f5015b')">
+                  <svg width="92" height="30" viewBox="0 0 92 30">
+                    <line x1="16" y1="0" x2="16" y2="30" stroke="var(--git-lane-0)" stroke-width="2" />
+                    <path d="M 52 15 C 52 24, 16 24, 16 30" fill="none" stroke="var(--git-lane-2)" stroke-width="2" />
+                    <circle cx="52" cy="15" r="4" fill="var(--git-lane-2)" stroke="var(--bg)" stroke-width="1.5" />
+                  </svg>
+                  <div class="gw-commit-msg">
+                    <span class="gw-ref-chip gw-ref-int">agentdeck/task-41</span>
+                    <span class="gw-clip">feat(sync): 增加分支追踪自动检测与取消句柄</span>
+                  </div>
+                  <span class="gw-dim gw-clip">AgentDeck Worker</span>
+                  <span class="gw-mono gw-faint">9f21c04</span>
+                  <span class="gw-faint">2 小时前</span>
+                </div>
+
+                <div class="gw-commit-row" oncontextmenu="openCtx(event, 'commit', '5f5015b')">
+                  <svg width="92" height="30" viewBox="0 0 92 30">
+                    <line x1="16" y1="0" x2="16" y2="30" stroke="var(--git-lane-0)" stroke-width="2" />
+                    <circle cx="16" cy="15" r="4" fill="var(--git-lane-0)" stroke="var(--bg)" stroke-width="1.5" />
+                  </svg>
+                  <div class="gw-commit-msg">
+                    <span class="gw-ref-chip gw-ref-tag">v0.36.0</span>
+                    <span class="gw-clip">chore(ship): 发布 v0.36.0 — 全 6 后端上下文窗口实时监测</span>
+                  </div>
+                  <span class="gw-dim gw-clip">Antigravity</span>
+                  <span class="gw-mono gw-faint">5f5015b</span>
+                  <span class="gw-faint">昨天 18:10</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="gw-splitter-v" id="splitLogRight" title="拖动调整详情栏宽度"></div>
+
+            <!-- Log 右栏：提交详情 + 改动文件清单 -->
+            <div class="gw-log-right" id="logRightPane">
+              <div class="gw-commit-meta">
+                <div class="gw-commit-title">merge: 完成内置 Git 工作台阶段 1 终审修复与回归</div>
+                <div class="gw-dim">Antigravity · 2026-12-14 17:14 · <span class="gw-mono">33214331</span></div>
+                <div class="gw-commit-actions">
+                  <button class="gw-btn gw-btn-sm gw-btn-ai">✨ 让 Agent 解释提交</button>
+                  <button class="gw-btn gw-btn-sm">Cherry-Pick</button>
+                  <button class="gw-btn gw-btn-sm">建分支</button>
+                  <button class="gw-btn gw-btn-sm">Reset ▾</button>
+                </div>
+              </div>
+              <div class="gw-sec-bar"><span>提交改动文件</span><span style="margin-left:auto;">3 个文件</span></div>
+              <div class="gw-file-list">
+                <div class="gw-file-row selected">
+                  <span class="gw-status-code st-M">M</span>
+                  <div class="gw-file-name"><b>git.ts</b><span>src/main</span></div>
+                  <span class="gw-stat-mini"><span class="add">+68</span><span class="del">-15</span></span>
+                </div>
+                <div class="gw-file-row">
+                  <span class="gw-status-code st-M">M</span>
+                  <div class="gw-file-name"><b>diff.ts</b><span>src/main/git-ui</span></div>
+                  <span class="gw-stat-mini"><span class="add">+28</span><span class="del">-3</span></span>
+                </div>
+                <div class="gw-file-row">
+                  <span class="gw-status-code st-A">A</span>
+                  <div class="gw-file-name"><b>workspace-approvals.ts</b><span>src/main/git-ui</span></div>
+                  <span class="gw-stat-mini"><span class="add">+109</span></span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 视图 B：Working Tree（多选 + 右键菜单 + 清晰目录/统计） -->
+          <div class="gw-wt-wrap hidden" id="viewWt">
+            <div class="gw-wt-files">
+              <div class="gw-file-section">
+                <div class="gw-sec-bar">
+                  <span>未暂存 / 未跟踪 (3)</span>
+                  <span class="gw-faint" id="selCountHint">已选 2 项</span>
+                  <div class="gw-spacer"></div>
+                  <button class="gw-btn gw-btn-sm">暂存选中 (2)</button>
+                  <button class="gw-btn gw-btn-sm gw-btn-danger">丢弃选中</button>
+                  <button class="gw-btn gw-btn-sm">全部暂存</button>
+                </div>
+                <div class="gw-file-list" id="unstagedList">
+                  <div class="gw-file-row selected" onclick="toggleFileSel(this, event)" oncontextmenu="openCtx(event, 'unstaged', 'src/main/git-ui/commit.ts')">
+                    <span class="gw-status-code st-M">M</span>
+                    <div class="gw-file-name"><b>commit.ts</b><span>src/main/git-ui</span></div>
+                    <span class="gw-stat-mini"><span class="add">+18</span><span class="del">-42</span></span>
+                    <span class="gw-row-hover-acts">
+                      <button class="gw-btn gw-btn-sm gw-btn-ghost" title="暂存">+</button>
+                      <button class="gw-btn gw-btn-sm gw-btn-ghost gw-btn-danger" title="丢弃">↺</button>
+                    </span>
+                  </div>
+                  <div class="gw-file-row selected" onclick="toggleFileSel(this, event)" oncontextmenu="openCtx(event, 'unstaged', 'src/main/git-ui/log.ts')">
+                    <span class="gw-status-code st-Q">?</span>
+                    <div class="gw-file-name"><b>log.ts</b><span>src/main/git-ui</span></div>
+                    <span class="gw-stat-mini"><span class="add">+196</span></span>
+                    <span class="gw-row-hover-acts">
+                      <button class="gw-btn gw-btn-sm gw-btn-ghost" title="暂存">+</button>
+                      <button class="gw-btn gw-btn-sm gw-btn-ghost gw-btn-danger" title="移入回收站">↺</button>
+                    </span>
+                  </div>
+                  <div class="gw-file-row" onclick="toggleFileSel(this, event)" oncontextmenu="openCtx(event, 'unstaged', 'src/renderer/src/tokens.css')">
+                    <span class="gw-status-code st-M">M</span>
+                    <div class="gw-file-name"><b>tokens.css</b><span>src/renderer/src</span></div>
+                    <span class="gw-stat-mini"><span class="add">+16</span></span>
+                    <span class="gw-row-hover-acts">
+                      <button class="gw-btn gw-btn-sm gw-btn-ghost" title="暂存">+</button>
+                      <button class="gw-btn gw-btn-sm gw-btn-ghost gw-btn-danger" title="丢弃">↺</button>
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="gw-file-section">
+                <div class="gw-sec-bar">
+                  <span>已暂存 Index (2)</span>
+                  <div class="gw-spacer"></div>
+                  <button class="gw-btn gw-btn-sm">全部取消暂存</button>
+                </div>
+                <div class="gw-file-list">
+                  <div class="gw-file-row" oncontextmenu="openCtx(event, 'staged', 'src/shared/git-ui.ts')">
+                    <span class="gw-status-code st-M">M</span>
+                    <div class="gw-file-name"><b>git-ui.ts</b><span>src/shared</span></div>
+                    <span class="gw-stat-mini"><span class="add">+84</span><span class="del">-6</span></span>
+                    <span class="gw-row-hover-acts">
+                      <button class="gw-btn gw-btn-sm gw-btn-ghost" title="取消暂存">−</button>
+                    </span>
+                  </div>
+                  <div class="gw-file-row" oncontextmenu="openCtx(event, 'staged', 'src/main/git-ui/patch.ts')">
+                    <span class="gw-status-code st-A">A</span>
+                    <div class="gw-file-name"><b>patch.ts</b><span>src/main/git-ui</span></div>
+                    <span class="gw-stat-mini"><span class="add">+142</span></span>
+                    <span class="gw-row-hover-acts">
+                      <button class="gw-btn gw-btn-sm gw-btn-ghost" title="取消暂存">−</button>
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="gw-splitter-v" id="splitCommit" title="拖动调整提交区宽度"></div>
+
+            <aside class="gw-wt-commit" id="commitPane">
+              <div style="display:flex;align-items:center;gap:6px;">
+                <strong>提交到 main</strong>
+                <div class="gw-spacer"></div>
+                <button class="gw-btn gw-btn-sm gw-btn-ai">✨ AI 起草</button>
+                <button class="gw-btn gw-btn-sm gw-btn-ghost" title="配置 Git 助手">⚙</button>
+              </div>
+              <textarea placeholder="输入提交说明…（Ctrl+Enter 提交）">feat(git-ui): 新增 Log Graph 多轨拓扑、分支/Stash 完整管理与 Hunk 块级暂存</textarea>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <label style="display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
+                  <input type="checkbox" /> Amend
+                </label>
+                <div class="gw-spacer"></div>
+                <button class="gw-btn gw-btn-primary">提交 (2 个已暂存)</button>
+              </div>
+              <div style="display:flex;flex-wrap:wrap;gap:5px;padding-top:8px;border-top:1px solid var(--border);">
+                <button class="gw-btn gw-btn-sm gw-btn-ai">✨ Agent 审查改动</button>
+                <button class="gw-btn gw-btn-sm gw-btn-ai">✨ Agent 按逻辑拆提交</button>
+              </div>
+            </aside>
+          </div>
+
+          <!-- 视图 C：集成分支审查台 -->
+          <div class="gw-wt-wrap hidden" id="viewInt" style="padding:12px;flex-direction:column;gap:10px;overflow:auto;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <strong style="font-size:14px;">#41 feat-sync · 同步取消句柄与上游自动追踪</strong>
+              <span class="gw-pill gw-pill-warn">待合入</span>
+              <span class="gw-pill gw-pill-ok">🔒 只读托管</span>
+              <div class="gw-spacer"></div>
+              <button class="gw-btn">打开原任务</button>
+              <button class="gw-btn gw-btn-primary">⎇ 合入当前分支 (main)</button>
+            </div>
+            <div class="gw-mono gw-dim">agentdeck/task-41 (9f21c04a) → main (33214331) · 领先 2 个提交 · 3 个文件改动</div>
+          </div>
+        </section>
+
+        <!-- 可拖拽水平分割条：调节上半区与 Diff 高度比例 -->
+        <div class="gw-splitter-h" id="splitUpperDiff" title="拖动调整上下分区高度（双击复位）"></div>
+
+        <!-- 下半区：全宽 Changes Diff（支持左右分栏 / 统一内联 + Hunk 块级暂存/丢弃） -->
+        <section class="gw-diff-pane">
+          <div class="gw-diff-bar">
+            <strong class="gw-mono">src/main/git-ui/commit.ts</strong>
+            <span class="gw-stat-mini"><span class="add">+18</span><span class="del">-42</span></span>
+            <div class="gw-spacer"></div>
+            <button class="gw-btn gw-btn-sm" style="background:var(--accent-soft);color:var(--accent);border-color:transparent;">左右分栏</button>
+            <button class="gw-btn gw-btn-sm gw-btn-ghost">统一内联</button>
+            <input class="gw-input" style="width:128px;height:24px;" placeholder="查找 Diff (/)" />
+            <button class="gw-btn gw-btn-sm gw-btn-ghost" title="上一改动块">↑</button>
+            <button class="gw-btn gw-btn-sm gw-btn-ghost" title="下一改动块">↓</button>
+            <button class="gw-btn gw-btn-sm gw-btn-ghost" title="复制 Diff">复制</button>
+          </div>
+          <div class="gw-diff-scroll">
+            <table class="gw-diff-table">
+              <tbody>
+                <tr>
+                  <td colspan="2" class="gw-diff-hunk">
+                    <div class="gw-hunk-bar">
+                      <span>@@ -307,11 +307,8 @@ export async function discardFiles(ctx, input)</span>
+                      <span class="gw-hunk-acts">
+                        <button class="gw-btn gw-btn-sm">暂存此块</button>
+                        <button class="gw-btn gw-btn-sm gw-btn-danger">丢弃此块</button>
+                      </span>
+                    </div>
+                  </td>
+                </tr>
+                <tr>
+                  <td><span class="gw-ln">307</span>const tracked = files.filter((f) => entries.has(f))</td>
+                  <td class="sep"><span class="gw-ln">307</span>const tracked = files.filter((f) => entries.has(f))</td>
+                </tr>
+                <tr>
+                  <td class="gw-del"><span class="gw-ln">308</span>const changed = await ctx.git(['diff', '--name-only', ...])</td>
+                  <td class="sep gw-add"><span class="gw-ln">308</span>// 直接按选中状态 restore，避免 Windows CRLF 误过滤为 0 文件</td>
+                </tr>
+                <tr>
+                  <td class="gw-del"><span class="gw-ln">309</span>tracked = tracked.filter((f) => changedSet.has(f))</td>
+                  <td class="sep gw-add"><span class="gw-ln">309</span>const result = await ctx.git(['restore', '--worktree', '--', ...tracked])</td>
+                </tr>
+                <tr>
+                  <td class="gw-del"><span class="gw-ln">310</span>if (!affected.length) return { ok: true, data: { restoredCount: 0 } }</td>
+                  <td class="sep gw-empty-cell"></td>
+                </tr>
+                <tr>
+                  <td><span class="gw-ln">311</span>return { ok: true, data: { restoredCount: affected.length } }</td>
+                  <td class="sep"><span class="gw-ln">310</span>return { ok: true, data: { restoredCount: affected.length } }</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- 底部可折叠实时命令 Output 栏 -->
+    <footer class="gw-output-bar">
+      <span class="gw-output-ok"></span>
+      <span class="gw-mono">git log --topo-order --max-count=200</span>
+      <span class="gw-faint">14ms · ok</span>
+      <span class="gw-spacer"></span>
+      <span>展开命令日志 ▲</span>
+    </footer>
+  </div>
+
+  <!-- 通用右键上下文菜单示例 -->
+  <div class="gw-ctx-menu" id="ctxMenu"></div>
+
+  <script>
+    function switchMode(mode) {
+      document.getElementById('tabLog').classList.toggle('active', mode === 'log');
+      document.getElementById('tabWt').classList.toggle('active', mode === 'wt');
+      document.getElementById('tabInt').classList.toggle('active', mode === 'integrations');
+      document.getElementById('viewLog').classList.toggle('hidden', mode !== 'log');
+      document.getElementById('viewWt').classList.toggle('hidden', mode !== 'wt');
+      document.getElementById('viewInt').classList.toggle('hidden', mode !== 'integrations');
+    }
+
+    function toggleFileSel(row, ev) {
+      const list = row.parentElement;
+      if (ev.ctrlKey || ev.metaKey) {
+        row.classList.toggle('selected');
+      } else {
+        [...list.children].forEach(el => el.classList.remove('selected'));
+        row.classList.add('selected');
+      }
+      const n = list.querySelectorAll('.selected').length;
+      document.getElementById('selCountHint').textContent = n ? `已选 ${n} 项` : '';
+    }
+
+    // 交互式右键菜单演示
+    const menuTemplates = {
+      unstaged: (target) => [
+        { label: `暂存选中项`, kbd: 'S' },
+        { label: `丢弃改动（恢复工作区）`, danger: true },
+        { divider: true },
+        { label: `加入 .gitignore` },
+        { label: `复制相对路径`, kbd: 'Ctrl+C' },
+        { label: `在资源管理器中定位` },
+        { divider: true },
+        { label: `✨ 让 Agent 审查选中文件`, ai: true }
+      ],
+      staged: () => [
+        { label: `取消暂存 (Unstage)`, kbd: 'U' },
+        { label: `丢弃全部改动`, danger: true },
+        { divider: true },
+        { label: `复制相对路径` },
+        { label: `在资源管理器中定位` }
+      ],
+      branch: (b) => [
+        { label: `切换到 ${b} (Checkout)` },
+        { label: `基于 ${b} 新建分支…` },
+        { label: `将 ${b} 合并到当前分支 (Merge)` },
+        { label: `将当前分支变基到 ${b} (Rebase)` },
+        { divider: true },
+        { label: `重命名分支…` },
+        { label: `删除分支 ${b}`, danger: true }
+      ],
+      commit: (sha) => [
+        { label: `检出提交 ${sha} (Checkout)` },
+        { label: `在此提交新建分支…` },
+        { label: `在此提交打标签 (Tag)…` },
+        { divider: true },
+        { label: `拣选到当前分支 (Cherry-Pick)` },
+        { label: `还原此提交 (Revert)` },
+        { label: `重置当前分支到此提交 (Soft / Mixed / Hard)…`, danger: true },
+        { divider: true },
+        { label: `复制完整 Hash` },
+        { label: `✨ 让 Agent 解释此次提交`, ai: true }
+      ],
+      stash: (ref) => [
+        { label: `应用贮藏 ${ref} (Apply)` },
+        { label: `弹出贮藏 ${ref} (Pop)` },
+        { divider: true },
+        { label: `删除贮藏 ${ref}`, danger: true }
+      ]
+    };
+
+    const ctxMenu = document.getElementById('ctxMenu');
+    function openCtx(ev, type, target) {
+      ev.preventDefault();
+      const items = menuTemplates[type](target);
+      ctxMenu.innerHTML = items.map(it => it.divider
+        ? '<div class="gw-ctx-divider"></div>'
+        : `<button class="gw-ctx-item ${it.danger ? 'danger' : ''} ${it.ai ? 'ai' : ''}"><span>${it.label}</span>${it.kbd ? `<span class="gw-ctx-kbd">${it.kbd}</span>` : ''}</button>`
+      ).join('');
+      ctxMenu.style.left = Math.min(ev.clientX, window.innerWidth - 230) + 'px';
+      ctxMenu.style.top = Math.min(ev.clientY, window.innerHeight - 280) + 'px';
+      ctxMenu.classList.add('open');
+    }
+    window.addEventListener('click', () => ctxMenu.classList.remove('open'));
+    window.addEventListener('keydown', (e) => { if (e.key === 'Escape') ctxMenu.classList.remove('open'); });
+
+    // 可拖拽分隔条演示
+    function makeDrag(splitter, axis, targetEl, invert, min, max) {
+      splitter.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        splitter.classList.add('dragging');
+        const startPos = axis === 'x' ? e.clientX : e.clientY;
+        const startSize = axis === 'x' ? targetEl.getBoundingClientRect().width : targetEl.getBoundingClientRect().height;
+        const onMove = (me) => {
+          const delta = (axis === 'x' ? me.clientX : me.clientY) - startPos;
+          const next = Math.max(min, Math.min(max, startSize + (invert ? -delta : delta)));
+          targetEl.style[axis === 'x' ? 'width' : 'height'] = next + 'px';
+        };
+        const onUp = () => {
+          splitter.classList.remove('dragging');
+          window.removeEventListener('mousemove', onMove);
+          window.removeEventListener('mouseup', onUp);
+        };
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', onUp);
+      });
+    }
+    makeDrag(document.getElementById('splitSidebar'), 'x', document.getElementById('sidebar'), false, 180, 420);
+    makeDrag(document.getElementById('splitUpperDiff'), 'y', document.getElementById('upperPane'), false, 160, 620);
+    makeDrag(document.getElementById('splitLogRight'), 'x', document.getElementById('logRightPane'), true, 240, 520);
+    makeDrag(document.getElementById('splitCommit'), 'x', document.getElementById('commitPane'), true, 240, 480);
+  </script>
+</body>
+</html>
