@@ -61,6 +61,30 @@ export function GitRepoSidebar({ status, items, active, onReview, actions, refs,
     if (!await confirm(`${label}分支？`, op === 'merge' ? `将 ${name} 合并到 ${status?.branch}。` : `将 ${status?.branch} 变基到 ${name}，将重写提交历史。`, label)) return
     await run(() => api.branchOp({ ...head, op, name, refKind }))
   }
+  async function removeIntegrationBranch(item: GitIntegrationWorktreeItem) {
+    const branch = item.branch
+    const running = item.taskStatus === 'running' || item.taskStatus === 'queued'
+      || !!status?.activeTasks.some(task => task.taskId === item.taskId)
+    if (!branch || disabled || running || !!item.worktreePath || (!status?.detached && status?.branch === branch)) return
+    if (!await confirm('删除集成分支？', item.aheadCount > 0
+      ? `将强制删除分支 ${branch}（含 ${item.aheadCount} 个尚未合入 ${item.targetBranch} 的提交），操作无法撤销。`
+      : `将删除分支 ${branch}。`, '删除分支')) return
+    await run(() => api.branchOp({ ...head, op: 'delete', name: branch, force: item.aheadCount > 0 }))
+  }
+  function integrationMenu(item: GitIntegrationWorktreeItem, running: boolean): GitMenuItem[] {
+    const items: GitMenuItem[] = [
+      { label: '打开原任务', action: () => actions.onOpenTask(item.taskId) }
+    ]
+    if (item.branch) items.push({ label: '复制分支名', action: () => void navigator.clipboard.writeText(item.branch).catch(showError) })
+    if (item.kind === 'integration' && item.branch && item.sourceSha) {
+      items.push({ divider: true }, {
+        label: `删除分支 ${item.branch}`, danger: true,
+        disabled: disabled || running || !!item.worktreePath || (!status?.detached && status?.branch === item.branch),
+        action: () => void removeIntegrationBranch(item)
+      })
+    }
+    return items
+  }
   async function removeBranch(name: string) {
     if (!await confirm('删除本地分支？', `删除 ${name}。`, '删除')) return
     let unmerged = false
@@ -80,9 +104,9 @@ export function GitRepoSidebar({ status, items, active, onReview, actions, refs,
   return <aside className="gw-sidebar" style={{ width }} aria-label="仓库导航">
     <Group title="⚡ AgentDeck 联动" count={items.length}>
       {items.map(item => {
-        const running = item.taskStatus === 'running' || status?.activeTasks.some(task => task.taskId === item.taskId)
+        const running = item.taskStatus === 'running' || !!status?.activeTasks.some(task => task.taskId === item.taskId)
         return <button key={reviewKey(item)} className={`gw-tree-item${active === item ? ' active' : ''}`} aria-pressed={active === item}
-          onClick={() => onReview(item)} title={`${item.taskTitle} · ${item.branch}`}>
+          onClick={() => onReview(item)} onContextMenu={event => open(event, integrationMenu(item, running))} title={`${item.taskTitle} · ${item.branch}`}>
           <span className="gw-clip">{item.issueIdentifier || item.issueId || item.taskId} {item.taskTitle}</span>
           {item.needsMerge && <span className="gw-pill gw-pill-warn">待合入</span>}
           {!!(item.conflictFiles?.length || item.mode === 'fallback_conflict') && <span className="gw-pill gw-pill-err">冲突</span>}
