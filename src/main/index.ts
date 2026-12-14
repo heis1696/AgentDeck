@@ -1,6 +1,7 @@
 // AgentDeck 主进程入口
 import { app, BrowserWindow, Menu, Notification, Tray, ipcMain, nativeTheme, net, screen, shell } from 'electron'
 import { GitWorkbenchService } from './git-ui'
+import { atomicWriteJson, readJsonFile } from './persistence'
 import { createGitAiReadOnlyBackends } from './git-ui/ai'
 import { sharedPathKey } from '../shared/path-key'
 import { isTerminalTaskStatus } from '../shared/taskflow'
@@ -1042,11 +1043,35 @@ const initMain = async (): Promise<void> => {
 
     subscriptionManager = createElectronSubscriptionManager()
 
+    const knownFile = path.join(app.getPath('userData'), 'git-known-workspaces.json')
     const pickedWorkspaces = new Map<string, string>()
-    const rememberPickedWorkspace = async (dir: string) => {
-      pickedWorkspaces.set(sharedPathKey(dir), dir)
+    const addDirs = (dirs: Map<string, string>, values: unknown) => {
+      if (!Array.isArray(values)) return
+      for (const dir of values) {
+        if (typeof dir === 'string' && path.isAbsolute(dir)) dirs.set(sharedPathKey(dir), dir)
+      }
     }
-    const recentDirs = () => [...pickedWorkspaces.values()]
+    try { addDirs(pickedWorkspaces, readJsonFile<unknown>(knownFile, [])) } catch {}
+    const rememberPickedWorkspace = async (dir: string) => {
+      addDirs(pickedWorkspaces, [dir])
+      try { atomicWriteJson(knownFile, [...pickedWorkspaces.values()]) } catch {}
+    }
+    const recentDirs = async () => {
+      const dirs = new Map(pickedWorkspaces)
+      try {
+        const saved = await mainWindow?.webContents.executeJavaScript(`(() => {
+          const current = localStorage.getItem('agentdeck:workspace-dir')
+          let recent = []
+          try { recent = JSON.parse(localStorage.getItem('agentdeck:recent-workspaces') || '[]') } catch {}
+          return [current, ...(Array.isArray(recent) ? recent : [])]
+        })()`)
+        addDirs(dirs, saved)
+      } catch {}
+      addDirs(dirs, goalStore.list().map(goal => goal.workdir))
+      addDirs(dirs, automationStore.list().map(automation => automation.workdir))
+      addDirs(dirs, store.list().map(task => task.worktree?.repoDir || task.workdir))
+      return [...dirs.values()]
+    }
     gitWorkbench = new GitWorkbenchService({
       store, issueStore, runner, userData: app.getPath('userData'), recentDirs,
       trashItem: file => shell.trashItem(file),

@@ -52,7 +52,9 @@ try {
   Object.assign(process.env, { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(temp, 'global'), GIT_TERMINAL_PROMPT: '0' })
   const outfile = path.join(temp, 'log-graph.cjs')
   await build({
-    stdin: { contents: `export * from './src/main/git-ui/index'\nexport * from './src/shared/git-ui'`, resolveDir: root },
+    stdin: { contents: `export * from './src/main/git-ui/index'\nexport * from './src/shared/git-ui'
+      export { stashOp } from './src/main/git-ui/refs'
+      export { runGitStream } from './src/main/git-ui/exec'`, resolveDir: root },
     plugins: [{ name: 'electron-stub', setup(builder) {
       builder.onResolve({ filter: /^electron$/ }, () => ({ path: 'electron', namespace: 'stub' }))
       builder.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents: `export const ipcMain = { handle: () => {} }` }))
@@ -705,9 +707,22 @@ try {
   assert.ok(popped.summary)
   assert.equal(fs.existsSync(path.join(repo, 'untracked-stash.txt')), true, 'pop 应还原未跟踪文件')
   assert.equal(data(await service.refs(repo)).stashes.length, 1)
+  data(await service.discard({ dir: repo, files: ['file-a.txt'] }))
+  const { stashOp, runGitStream } = load(outfile)
+  const driftedPop = await stashOp({ git: async (args, options) => {
+    const result = await runGitStream(repo, args, options)
+    if (args[0] === 'stash' && args[1] === 'apply' && result.ok) {
+      assert.equal(args[2], stashes1[0].sha)
+      git(repo, 'stash', 'store', '-m', 'concurrent push', newestStash)
+    }
+    return result
+  } }, { dir: repo, op: 'pop', ref: 'stash@{0}', expectedSha: stashes1[0].sha })
+  data(driftedPop)
+  assert.deepEqual(data(await service.refs(repo)).stashes.map(item => item.sha), [newestStash])
   const dropped = data(await service.stashOp({ dir: repo, op: 'drop', ref: data(await service.refs(repo)).stashes[0].ref }))
   assert.equal(dropped.op, 'drop')
   assert.deepEqual(data(await service.refs(repo)).stashes, [])
+  data(await service.discard({ dir: repo, files: ['file-a.txt'] }))
   write(repo, 'file-a.txt', 'a1\na2\nmixed line\nstash conflict line\n')
   data(await service.stashOp({ dir: repo, op: 'save', message: 'conflict stash' }))
   write(repo, 'file-a.txt', 'dirty local\n')
@@ -922,14 +937,36 @@ try {
   data(await service.stashOp({ dir: repo, op: 'drop', ref: 'stash@{0}' }))
   const ignorePath = path.join(repo, '.gitignore')
   fs.writeFileSync(ignorePath, 'existing\n')
-  let appendCount = 0
-  const appender = setInterval(() => { fs.appendFileSync(ignorePath, `external-${appendCount++}\n`) }, 1)
-  const ignoreConcurrent = await service.ignoreFile({ dir: repo, patterns: ['internal-rule'] })
-  clearInterval(appender)
-  assert.ok(ignoreConcurrent.ok || ignoreConcurrent.code === 'stale-ref', JSON.stringify(ignoreConcurrent))
-  const concurrentText = fs.readFileSync(ignorePath, 'utf8')
-  for (let index = 0; index < appendCount; index++) assert.ok(concurrentText.includes(`external-${index}\n`))
-  if (ignoreConcurrent.ok) assert.ok(concurrentText.includes('internal-rule\n'))
+  const originalOpen = fs.promises.open
+  let reads = 0
+  let alwaysChange = false
+  try {
+    fs.promises.open = async (...args) => {
+      const handle = await originalOpen(...args)
+      if (args[0] !== ignorePath) return handle
+      const originalRead = handle.read.bind(handle)
+      const originalWrite = handle.writeFile.bind(handle)
+      handle.read = async (...params) => {
+        const result = await originalRead(...params)
+        reads++
+        if (alwaysChange || reads === 1) fs.appendFileSync(ignorePath, `external-${reads}\n`)
+        return result
+      }
+      handle.writeFile = async (...params) => {
+        fs.appendFileSync(ignorePath, 'last-moment\n')
+        return originalWrite(...params)
+      }
+      return handle
+    }
+    const concurrent = data(await service.ignoreFile({ dir: repo, patterns: ['external-1', 'internal-rule'] }))
+    assert.deepEqual(concurrent, { added: ['internal-rule'], skipped: ['external-1'] })
+    assert.equal(reads, 2)
+    assert.equal(fs.readFileSync(ignorePath, 'utf8'), 'existing\nexternal-1\nlast-moment\ninternal-rule\n')
+    alwaysChange = true
+    code(await service.ignoreFile({ dir: repo, patterns: ['rejected-rule'] }), 'stale-ref')
+    assert.equal(reads, 4)
+    assert.ok(fs.readFileSync(ignorePath, 'utf8').endsWith('internal-rule\nexternal-3\nexternal-4\n'))
+  } finally { fs.promises.open = originalOpen }
   fs.writeFileSync(ignorePath, 'existing\n')
   fs.linkSync(ignorePath, path.join(temp, 'ignore-hardlink'))
   code(await service.ignoreFile({ dir: repo, patterns: ['blocked'] }), 'bad-request')
@@ -942,6 +979,13 @@ try {
   git(repo, 'branch', 'same-head', sameHead)
   git(repo, 'switch', '-q', 'same-head')
   code(await service.commitOp({ dir: repo, op: 'reset', resetMode: 'soft', commitSha: sameHead, expectedBranch: 'main' }), 'stale-ref')
+  const tipList = git(linear, 'rev-list', '--max-count=501', 'HEAD').split(/\r?\n/)
+  execFileSync('git', ['-C', linear, 'update-ref', '--stdin'], {
+    input: tipList.map((sha, index) => `create refs/heads/tip-${index} ${sha}\n`).join('')
+  })
+  const overflow = data(await service.log({ dir: linear, scope: 'all', limit: 2 }))
+  assert.equal(overflow.snapshotTips, undefined)
+  assert.deepEqual(hashesOf(overflow.commits), tipList.slice(0, 2))
   console.log('Git UI log-graph smoke passed')
 } finally {
   service?.dispose()

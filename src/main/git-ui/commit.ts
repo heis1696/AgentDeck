@@ -244,20 +244,30 @@ export async function discardFiles(ctx: WriteContext, input: GitDiscardInput): P
       if (!stat) continue
       if (!stat.isFile() || stat.nlink !== 1 || !stat.ino) throw new OperationError(`无法安全验证文件身份：${file}`, 'bad-request')
       const absolute = path.join(root, ...file.split('/'))
-      const quarantineDir = path.join(ctx.gitDir || path.join(root, '.git'), 'agentdeck-trash', randomUUID())
-      await mkdir(quarantineDir, { recursive: true, mode: 0o700 })
+      const trashRoot = path.join(ctx.gitDir || path.join(root, '.git'), 'agentdeck-trash')
+      await mkdir(trashRoot, { recursive: true, mode: 0o700 })
+      if (path.relative(trashRoot, await realpath(trashRoot)) || (await lstat(trashRoot)).isSymbolicLink()) {
+        throw new OperationError('回收隔离目录不安全', 'bad-request')
+      }
+      const quarantineDir = path.join(trashRoot, randomUUID())
+      await mkdir(quarantineDir, { mode: 0o700 })
       const quarantined = path.join(quarantineDir, path.basename(file))
+      const verify = async () => {
+        const current = await lstat(quarantined)
+        if (!current.isFile() || current.isSymbolicLink() || current.nlink !== 1 || current.ino !== stat.ino || current.dev !== stat.dev) {
+          throw new OperationError('待删除文件已变化', 'stale-ref')
+        }
+      }
       let moved = false
       try {
         await rename(absolute, quarantined)
         moved = true
-        const current = await lstat(quarantined)
-        if (!current.isFile() || current.isSymbolicLink() || current.nlink !== 1 || current.ino !== stat.ino || current.dev !== stat.dev) throw new OperationError('待删除文件已变化', 'stale-ref')
+        await verify()
         if ((await indexEntries(ctx, [file])).has(file)) throw new OperationError('待删除文件已被暂存，请刷新后重试', 'stale-ref')
+        await verify()
         if (ctx.trashFile) {
           try { await ctx.trashFile(quarantined) } catch {
-            const again = await lstat(quarantined)
-            if (!again.isFile() || again.isSymbolicLink() || again.nlink !== 1 || again.ino !== stat.ino || again.dev !== stat.dev) throw new OperationError('隔离文件已变化', 'stale-ref')
+            await verify()
             await unlink(quarantined)
           }
         } else await unlink(quarantined)
@@ -266,9 +276,11 @@ export async function discardFiles(ctx: WriteContext, input: GitDiscardInput): P
         if (moved) {
           try {
             const current = await lstat(quarantined)
-            if (current.isFile() && !current.isSymbolicLink() && current.nlink === 1 && current.ino === stat.ino && current.dev === stat.dev) {
+            if (current.isFile() && !current.isSymbolicLink() && !await inspectFilesystem(root, file)) {
               await link(quarantined, absolute)
-              await unlink(quarantined)
+              const restored = await lstat(absolute)
+              const remaining = await lstat(quarantined)
+              if (restored.ino === remaining.ino && restored.dev === remaining.dev) await unlink(quarantined)
             }
           } catch {}
         }

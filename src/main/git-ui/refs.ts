@@ -211,25 +211,36 @@ export async function ignoreFiles(write: WriteContext, input: GitIgnoreInput): P
     try { await safePath(root, '.gitignore') } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
     const handle = await open(target, constants.O_RDWR | constants.O_CREAT | constants.O_APPEND | (constants.O_NOFOLLOW || 0), 0o666)
     try {
+      const maxSize = 1024 * 1024
+      const inspect = async () => {
+        const [stat, pathname] = await Promise.all([handle.stat(), lstat(target)])
+        if (!stat.isFile() || stat.nlink !== 1 || stat.size > maxSize || pathname.isSymbolicLink() ||
+          stat.ino !== pathname.ino || stat.dev !== pathname.dev || pathname.nlink !== 1) {
+          throw new RefError('不安全的 .gitignore', 'bad-request')
+        }
+        return stat
+      }
       for (let attempt = 0; attempt < 2; attempt++) {
-      const stat = await handle.stat(); const pathname = await lstat(target)
-      if (!stat.isFile() || stat.nlink > 1 || stat.size > 1024 * 1024 || pathname.isSymbolicLink() || stat.ino !== pathname.ino || stat.dev !== pathname.dev) throw new RefError('不安全的 .gitignore', 'bad-request')
-      const buffer = Buffer.alloc(stat.size)
-      const read = await handle.read(buffer, 0, stat.size, 0)
-      const text = buffer.subarray(0, read.bytesRead).toString('utf8'); const eol = text.includes('\r\n') ? '\r\n' : '\n'
-      const existing = new Set(text.split(/\r?\n/)); const added: string[] = []; const skipped: string[] = []
-      for (const pattern of input.patterns) {
-        if (existing.has(pattern)) skipped.push(pattern)
-        else { existing.add(pattern); added.push(pattern) }
-      }
-      const after = await handle.stat(); const currentPath = await lstat(target)
-      if (after.nlink > 1 || after.size > 1024 * 1024 || currentPath.isSymbolicLink() || after.ino !== currentPath.ino || after.dev !== currentPath.dev) throw new RefError('不安全的 .gitignore', 'bad-request')
-      if (stat.size !== after.size || stat.mtimeMs !== after.mtimeMs || read.bytesRead !== stat.size) {
-        if (attempt === 0) continue
-        throw new RefError('.gitignore 已变化，请重试', 'stale-ref')
-      }
-      if (added.length) await handle.writeFile((text && !text.endsWith('\n') ? eol : '') + added.join(eol) + eol, 'utf8')
-      return { ok: true, data: { added, skipped } }
+        const stat = await inspect()
+        const buffer = Buffer.alloc(stat.size)
+        const read = await handle.read(buffer, 0, stat.size, 0)
+        const text = buffer.subarray(0, read.bytesRead).toString('utf8')
+        const eol = text.includes('\r\n') ? '\r\n' : '\n'
+        const existing = new Set(text.split(/\r?\n/))
+        const added: string[] = []
+        const skipped: string[] = []
+        for (const pattern of input.patterns) {
+          if (existing.has(pattern)) skipped.push(pattern)
+          else { existing.add(pattern); added.push(pattern) }
+        }
+        const after = await inspect()
+        if (stat.size !== after.size || stat.mtimeMs !== after.mtimeMs || read.bytesRead !== stat.size) continue
+        if (added.length) {
+          const suffix = (text && !text.endsWith('\n') ? eol : '') + added.join(eol) + eol
+          if (after.size + Buffer.byteLength(suffix) > maxSize) throw new RefError('.gitignore 超过大小限制', 'bad-request')
+          await handle.writeFile(suffix, 'utf8')
+        }
+        return { ok: true, data: { added, skipped } }
       }
       throw new RefError('.gitignore 已变化，请重试', 'stale-ref')
     } finally { await handle.close() }

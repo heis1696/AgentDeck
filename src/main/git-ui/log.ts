@@ -49,7 +49,8 @@ export async function getLog(ctx: RepoContext, input: GitLogRequest): Promise<Gi
     if (scope !== 'all' && scope !== 'current' && !validRef(scope)) throw new LogError('bad-request', '无效的引用')
     if (input.path !== undefined && (typeof input.path !== 'string' || !input.path || /[\x00\r\n\\]/.test(input.path) || input.path.startsWith('/') || /^[a-z]:/i.test(input.path) || input.path.split('/').some((part) => !part || part === '.' || part === '..' || part.toLowerCase() === '.git'))) throw new LogError('bad-request', '无效的路径')
     const head = await headSha(ctx)
-    if (input.snapshotTips !== undefined && (!Array.isArray(input.snapshotTips) || !input.snapshotTips.length || input.snapshotTips.length > 500 || input.snapshotTips.some(sha => !/^[a-f\d]{40,64}$/i.test(sha)))) throw new LogError('bad-request', '无效的历史快照')
+    if (input.snapshotTips !== undefined && (!Array.isArray(input.snapshotTips) || !input.snapshotTips.length || input.snapshotTips.length > 500 ||
+      input.snapshotTips.some(sha => typeof sha !== 'string' || !/^(?:[a-f\d]{40}|[a-f\d]{64})$/i.test(sha)))) throw new LogError('bad-request', '无效的历史快照')
     let snapshotTips = input.snapshotTips
     let fallback = false
     if (!snapshotTips && scope === 'current' && head) snapshotTips = [head]

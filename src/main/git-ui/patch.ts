@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto'
 import { sanitizeGitOutput, type GitApplyHunkData, type GitApplyHunkInput, type GitUiResult } from '../../shared/git-ui'
 import { inspectSelection, validateFiles, type WriteContext } from './commit'
 
+export const HUNK_DIFF_OPTIONS = ['--no-relative', '--src-prefix=a/', '--dst-prefix=b/', '-U3'] as const
+
 export function parseRawDiffPatch(raw: Buffer): { header: Buffer; hunks: Array<{ header: string; bytes: Buffer }>; binary: boolean } {
   const starts: Array<{ start: number; header: string }> = []
   let binary = false
@@ -69,7 +71,7 @@ export async function applyHunk(ctx: WriteContext, input: GitApplyHunkInput): Pr
     const [file] = validateFiles([input.file])
     const { entries } = await inspectSelection(ctx, [file])
     if (entries.get(file)?.some(entry => entry.stage !== 0)) return { ok: false, code: 'conflict', error: '文件存在冲突', conflictFiles: [file], conflictKind: await ctx.conflictKind() }
-    const diff = await ctx.git(['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames', '--no-relative', '--src-prefix=a/', '--dst-prefix=b/', '-U3', ...(input.scope === 'staged' ? ['--cached'] : []), '--', `:(top,literal)${file}`], { captureBuffer: true, maxBytes: 128 * 1024 * 1024 })
+    const diff = await ctx.git(['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames', ...HUNK_DIFF_OPTIONS, ...(input.scope === 'staged' ? ['--cached'] : []), '--', `:(top,literal)${file}`], { captureBuffer: true, maxBytes: 128 * 1024 * 1024 })
     if (!diff.ok || diff.truncated || !diff.stdoutBuffer) return { ok: false, code: 'git-failed', error: sanitizeGitOutput(diff.stderr || '无法获取完整补丁') }
     const parsed = parseRawDiffPatch(diff.stdoutBuffer)
     if (parsed.binary) return { ok: false, code: 'unsupported', error: '二进制文件不支持分块操作' }
