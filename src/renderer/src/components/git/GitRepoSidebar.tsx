@@ -1,48 +1,134 @@
-import { FolderGit2, GitBranch, GitMerge, Layers } from 'lucide-react'
-import type { GitIntegrationWorktreeItem, GitRepoSummaryItem, GitWorkbenchStatus } from '../../../../shared/git-ui'
-import { sharedPathKey } from '../../../../shared/path-key'
+import { useEffect, useState, type ReactNode } from 'react'
+import type { GitIntegrationWorktreeItem, GitRefsData, GitUiBridge, GitWorkbenchStatus } from '../../../../shared/git-ui'
+import { showError, type GitActions } from './controls'
+import { useGitMenu, type GitMenuItem } from './GitContextMenu'
+import type { useRepoCommands } from './useRepoCommands'
 
 export function reviewKey(item: GitIntegrationWorktreeItem) {
   return JSON.stringify([item.kind, item.taskId, item.branch, item.worktreePath])
 }
 
+export function useRepoRefs(api: GitUiBridge, status?: GitWorkbenchStatus) {
+  const [refs, setRefs] = useState<GitRefsData>()
+  useEffect(() => {
+    if (!status || typeof api.refs !== 'function') { setRefs(undefined); return }
+    let valid = true
+    async function load(dir: string) {
+      try {
+        const result = await api.refs(dir)
+        if (valid) setRefs(result.ok ? result.data : undefined)
+      } catch { if (valid) setRefs(undefined) }
+    }
+    void load(status.repoDir)
+    return () => { valid = false }
+  }, [api, status])
+  return {
+    localBranches: refs?.localBranches ?? status?.branches ?? [], remoteBranches: refs?.remoteBranches ?? [],
+    tags: refs?.tags ?? [], stashes: refs?.stashes ?? []
+  }
+}
+
+function Group({ title, count, children }: { title: string; count: number; children: ReactNode }) {
+  return <details open className="gw-tree-section">
+    <summary className="gw-tree-head">{title}<span className="cnt">{count}</span></summary>
+    {children}
+  </details>
+}
+
 interface Props {
-  repos: GitRepoSummaryItem[]
   status?: GitWorkbenchStatus
   items: GitIntegrationWorktreeItem[]
   active?: GitIntegrationWorktreeItem
   onReview: (item: GitIntegrationWorktreeItem) => void
-  onRepo: (dir: string) => void
+  actions: GitActions
+  commands: ReturnType<typeof useRepoCommands>
+  refs: GitRefsData
+  width: number
 }
 
-export function GitRepoSidebar({ repos, status, items, active, onReview, onRepo }: Props) {
-  return <aside className="gw-sidebar gw-scroll" aria-label="仓库导航">
-    <details open><summary>AgentDeck 联动 <span className="gw-count">{items.length}</span></summary>
-      {!items.length && <div className="gw-empty">暂无集成分支或托管工作树</div>}
+export function GitRepoSidebar({ status, items, active, onReview, actions, refs, commands, width }: Props) {
+  const { open, menu } = useGitMenu()
+  const { api, run, confirm } = actions
+  const disabled = actions.busy || status?.ownership !== 'writable-main'
+  const head = { dir: status?.dir || '', expectedHeadSha: status?.headSha }
+  const { localBranches, remoteBranches, tags, stashes } = refs
+  async function checkout(name: string, createLocal?: string) {
+    if (disabled || !await confirm('切换分支？', createLocal ? `基于 ${name} 创建并切换到本地跟踪分支 ${createLocal}。` : `切换到 ${name}。`, '切换')) return
+    await run(() => api.branchOp({ ...head, op: 'checkout', name, createLocal }))
+  }
+  async function integrate(op: 'merge' | 'rebase', name: string) {
+    const label = op === 'merge' ? '合并' : '变基'
+    if (!await confirm(`${label}分支？`, op === 'merge' ? `将 ${name} 合并到 ${status?.branch}。` : `将 ${status?.branch} 变基到 ${name}，将重写提交历史。`, label)) return
+    await run(() => api.branchOp({ ...head, op, name }))
+  }
+  async function removeBranch(name: string) {
+    if (!await confirm('删除本地分支？', `删除 ${name}。`, '删除')) return
+    let unmerged = false
+    await run(() => api.branchOp({ ...head, op: 'delete', name }), {
+      onFailure: result => { unmerged = /未.*合并|未.*合入|not (?:yet |fully )?merged|branch -D/i.test(result.error) }
+    })
+    if (unmerged && await confirm('强制删除未合并分支？', `强制删除 ${name} (-D) 可能丢失尚未合并的提交。`, '强制删除')) {
+      await run(() => api.branchOp({ ...head, op: 'delete', name, force: true }))
+    }
+  }
+  function integrations(name: string, current = false): GitMenuItem[] {
+    return [
+      { label: `将 ${name} 合并到当前分支 (Merge)`, disabled: disabled || current, action: () => void integrate('merge', name) },
+      { label: `将当前分支变基到 ${name} (Rebase)`, disabled: disabled || current, action: () => void integrate('rebase', name) }
+    ]
+  }
+  return <aside className="gw-sidebar" style={{ width }} aria-label="仓库导航">
+    <Group title="⚡ AgentDeck 联动" count={items.length}>
       {items.map(item => {
-        const Icon = item.kind === 'integration' ? GitMerge : Layers
         const running = item.taskStatus === 'running' || status?.activeTasks.some(task => task.taskId === item.taskId)
-        return <button key={reviewKey(item)} className="gw-link" aria-pressed={active === item} onClick={() => onReview(item)} title={`${item.taskTitle} · ${item.branch}`}>
-          <span className="gw-row"><Icon size={14} /><strong className="gw-clip">{item.issueIdentifier || item.issueId || item.taskId} · {item.taskTitle}</strong></span>
-          <span className="gw-clip">{item.kind === 'worktree' ? 'Worktree · ' : ''}{item.branch}</span>
-          <span className="gw-row gw-wrap">↑{item.aheadCount}
-            {item.needsMerge && <span className="gw-badge">待合入</span>}
-            {!!(item.conflictFiles?.length || item.mode === 'fallback_conflict') && <span className="gw-badge gw-danger">冲突</span>}
-            {running && <span className="gw-badge gw-good">运行中</span>}
-          </span>
+        return <button key={reviewKey(item)} className={`gw-tree-item${active === item ? ' active' : ''}`} aria-pressed={active === item}
+          onClick={() => onReview(item)} title={`${item.taskTitle} · ${item.branch}`}>
+          <span className="gw-clip">{item.issueIdentifier || item.issueId || item.taskId} {item.taskTitle}</span>
+          {item.needsMerge && <span className="gw-pill gw-pill-warn">待合入</span>}
+          {!!(item.conflictFiles?.length || item.mode === 'fallback_conflict') && <span className="gw-pill gw-pill-err">冲突</span>}
+          {running && <span className="gw-pill gw-pill-run">运行中</span>}
         </button>
       })}
-    </details>
-    <details open><summary>本地分支 <span className="gw-count">{status?.branches.length || 0}</span></summary>
-      {status?.branches.map(branch => <div key={branch.name} className="gw-row gw-branch" aria-current={branch.current} title={branch.upstream || branch.name}>
-        <GitBranch size={13} /><span className="gw-clip">{branch.name}</span><span className="gw-end">↑{branch.ahead} ↓{branch.behind}</span>
-      </div>)}
-    </details>
-    <details open><summary>仓库 <span className="gw-count">{repos.length}</span></summary>
-      {repos.map(repo => <button key={repo.repoDir} className="gw-repo" title={repo.repoDir} onClick={() => onRepo(repo.repoDir)}
-        aria-pressed={!!status && sharedPathKey(status.dir) === sharedPathKey(repo.repoDir)}>
-        <FolderGit2 size={14} /><span className="gw-clip">{repo.name}</span>{!!repo.pendingIntegrationCount && <span className="gw-count gw-end">{repo.pendingIntegrationCount}</span>}
-      </button>)}
-    </details>
+    </Group>
+    <Group title="⎇ 本地分支" count={localBranches.length}>
+      {localBranches.map(({ name, ahead, behind }) => {
+        const current = !status?.detached && status?.branch === name
+        return <button key={name} className={`gw-tree-item${current ? ' active' : ''}`} aria-current={current} title={name}
+          onDoubleClick={() => !current && void checkout(name)} onContextMenu={event => open(event, [
+            { label: `切换到 ${name} (Checkout)`, disabled: disabled || current, action: () => void checkout(name) },
+            { label: `基于 ${name} 新建分支…`, disabled, action: () => actions.createBranch(name) },
+            ...integrations(name, current), { divider: true },
+            { label: '重命名分支…', disabled, action: () => commands.open('rename', name) },
+            { label: `删除分支 ${name}`, disabled: disabled || current, danger: true, action: () => void removeBranch(name) }
+          ])}><span className="gw-clip">{current && '★ '}{name}</span><span className="meta">↑{ahead} ↓{behind}</span></button>
+      })}
+    </Group>
+    <Group title="☁ 远端分支" count={remoteBranches.length}>
+      {remoteBranches.map(({ name, shortName }) => <button key={name} className="gw-tree-item" title={name} onContextMenu={event => open(event, [
+        { label: '检出本地跟踪分支…', disabled, action: () => void checkout(name, shortName) }, ...integrations(name),
+        { label: '复制分支名', action: () => void navigator.clipboard.writeText(name).catch(showError) }
+      ])}><span className="gw-clip">{name}</span></button>)}
+    </Group>
+    <Group title="🏷 Tags" count={tags.length}>
+      {tags.map(({ name, sha, shortSha }) => <button key={name} className="gw-tree-item" title={name} onContextMenu={event => open(event, [
+        { label: '检出标签 (Checkout)', disabled, action: async () => {
+          if (await confirm('检出标签？', `检出 ${name} 后将处于分离 HEAD 状态。`, '检出')) await run(() => api.commitOp({ ...head, op: 'checkout', commitSha: sha }))
+        } },
+        { label: '基于此标签新建分支…', disabled, action: () => actions.createBranch(sha) },
+        { label: '删除标签', disabled, danger: true, action: async () => {
+          if (await confirm('删除标签？', `删除本地标签 ${name}。`, '删除')) await run(() => api.tagOp({ ...head, op: 'delete', name }))
+        } }
+      ])}><span className="gw-clip">{name}</span><span className="meta">{shortSha}</span></button>)}
+    </Group>
+    <Group title="📦 Stashes" count={stashes.length}>
+      {stashes.map(({ ref, message, index }) => <button key={ref} className="gw-tree-item" title={`${ref} · ${message}`}
+        onClick={() => void commands.stash('show-diff', ref)} onContextMenu={event => open(event, [
+          { label: '查看差异', action: () => void commands.stash('show-diff', ref) },
+          { label: `应用贮藏 ${ref} (Apply)`, disabled, action: () => void commands.stash('apply', ref) },
+          { label: `弹出贮藏 ${ref} (Pop)`, disabled, action: () => void commands.stash('pop', ref) }, { divider: true },
+          { label: `删除贮藏 ${ref} (Drop)`, disabled, danger: true, action: () => void commands.stash('drop', ref) }
+        ])}><span className="gw-clip">{message}</span><span className="meta">{`@{${index}}`}</span></button>)}
+    </Group>
+    {menu}
   </aside>
 }

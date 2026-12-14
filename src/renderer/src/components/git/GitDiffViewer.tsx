@@ -1,27 +1,31 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { ArrowDown, ArrowUp, ChevronDown, ChevronUp, Copy, WrapText } from 'lucide-react'
 import type { ThemedToken } from 'shiki'
-import { buildSideBySideDiff, type GitUiDiffData, type SideBySideCellKind } from '../../../../shared/git-ui'
+import { buildSideBySideDiff, type GitHunkAction, type GitUiDiffData, type SideBySideCellKind } from '../../../../shared/git-ui'
 import { ensureShikiLanguage, fileShikiLanguage, getSharedHighlighter } from '../../ui/shiki'
 import { ui } from '../../ui/interaction-center'
 
 type Cell = { kind: SideBySideCellKind | 'meta'; text: string; number?: number }
-type Row = { cells: Cell[]; hunk?: boolean }
+type Row = { cells: Cell[]; hunk?: boolean; hunkIndex?: number }
 
 function diffRows(diff: string, split: boolean): Row[] {
   if (split) return buildSideBySideDiff(diff).map(row => row.kind === 'hunk'
-    ? { hunk: true, cells: [{ kind: 'meta', text: row.hunkText || '' }] }
+    ? { hunk: true, hunkIndex: row.hunkIndex, cells: [{ kind: 'meta', text: row.hunkText ?? '' }] }
     : { cells: [
       { number: row.oldNo, kind: row.oldKind, text: row.oldText ?? '' },
       { number: row.newNo, kind: row.newKind, text: row.newText ?? '' }
     ] })
   let inHunk = false
-  return diff.replace(/\r?\n$/, '').split(/\r?\n/).map(text => {
+  let hunkIndex = 0
+  const lines = diff.split(/\r\n|\n|\r/)
+  if (lines[lines.length - 1] === '') lines.pop()
+  return lines.map(text => {
     const hunk = text.startsWith('@@')
+    const indexedHunk = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(text)
     if (hunk) inHunk = true
     if (text.startsWith('diff --')) inHunk = false
     const kind = !inHunk || hunk ? 'meta' : text.startsWith('+') ? 'add' : text.startsWith('-') ? 'del' : 'ctx'
-    return { hunk, cells: [{ kind, text }] }
+    return { hunk, hunkIndex: indexedHunk ? hunkIndex++ : undefined, cells: [{ kind, text }] }
   })
 }
 
@@ -50,7 +54,14 @@ function useHighlight(rows: Row[], file: string, split: boolean) {
   return colors
 }
 
-export function GitDiffViewer({ data, hint, initialSplit = true }: { data?: GitUiDiffData; hint?: string; initialSplit?: boolean }) {
+export function GitDiffViewer({ data, hint, initialSplit = true, canApplyHunk = false, hunkBusy = false, onApplyHunk }: {
+  data?: GitUiDiffData
+  hint?: string
+  initialSplit?: boolean
+  canApplyHunk?: boolean
+  hunkBusy?: boolean
+  onApplyHunk?: (action: GitHunkAction, hunkIndex: number, hunkHeader: string) => void
+}) {
   const [preferSplit, setPreferSplit] = useState(initialSplit)
   const [wrap, setWrap] = useState(false)
   const [query, setQuery] = useState('')
@@ -59,8 +70,10 @@ export function GitDiffViewer({ data, hint, initialSplit = true }: { data?: GitU
   const input = useRef<HTMLInputElement>(null)
   const viewport = useRef<HTMLDivElement>(null)
   const diff = data?.diff || ''
-  const combined = /^@@@ /m.test(diff)
+  const combined = /^@@@/m.test(diff)
   const split = preferSplit && !combined
+  const showHunkActions = canApplyHunk && data && !data.binary && !data.empty && !data.truncated && !combined &&
+    (data.scope === 'unstaged' || data.scope === 'staged')
   const rows = useMemo(() => diff && !data?.binary ? diffRows(diff, split) : [], [diff, data?.binary, split])
   const hunks = useMemo(() => rows.flatMap((row, index) => row.hunk ? [index] : []), [rows])
   const matches = useMemo(() => {
@@ -98,6 +111,10 @@ export function GitDiffViewer({ data, hint, initialSplit = true }: { data?: GitU
   function jump(step: number) {
     setBlock((block < 0 ? (step > 0 ? 0 : hunks.length - 1) : (block + step + hunks.length) % hunks.length))
   }
+  function applyHunk(action: GitHunkAction, row: Row) {
+    if (!showHunkActions || hunkBusy || !onApplyHunk || row.hunkIndex === undefined) return
+    onApplyHunk(action, row.hunkIndex, row.cells[0].text)
+  }
   async function copy() {
     try { await navigator.clipboard.writeText(diff); ui.toast.success('Diff 已复制') }
     catch { ui.toast.error('复制失败') }
@@ -110,16 +127,16 @@ export function GitDiffViewer({ data, hint, initialSplit = true }: { data?: GitU
     return <>{!split && cell.text[0]}{tokens.map((token, index) => <span className="code-token" style={token.htmlStyle as CSSProperties} key={index}>{token.content}</span>)}</>
   }
 
-  return <section className="gw-diff" aria-label="Diff">
-    <div className="gw-row gw-diffbar gw-wrap">
-      <strong className="gw-clip" title={data?.file}>{data?.file || 'Diff'}</strong>
-      {data && <><span className="gw-good">+{data.additions}</span><span className="gw-danger">−{data.deletions}</span></>}
+  return <section className="gw-diff gw-diff-pane" aria-label="Diff">
+    <div className="gw-row gw-diffbar gw-diff-bar gw-wrap">
+      <strong className="gw-clip gw-mono" title={data?.file}>{data?.file || 'Diff'}</strong>
+      {data && <span className="gw-stat-mini"><span className="gw-good add">+{data.additions}</span><span className="gw-danger del">−{data.deletions}</span></span>}
       <div className="gw-row gw-end">
-        <button aria-pressed={split} disabled={combined} title={combined ? '合并冲突的多父提交差异使用原始内联格式' : undefined} onClick={() => setPreferSplit(true)}>左右分栏</button>
-        <button aria-pressed={!split} onClick={() => setPreferSplit(false)}>统一内联</button>
+        <button className={`gw-btn gw-btn-sm${split ? '' : ' gw-btn-ghost'}`} aria-pressed={split} disabled={combined} title={combined ? '合并冲突的多父提交差异使用原始内联格式' : undefined} onClick={() => setPreferSplit(true)}>左右分栏</button>
+        <button className={`gw-btn gw-btn-sm${split ? ' gw-btn-ghost' : ''}`} aria-pressed={!split} onClick={() => setPreferSplit(false)}>统一内联</button>
       </div>
       <div className="gw-row gw-find">
-        <input type="search" ref={input} aria-label="查找 Diff" placeholder="查找 /" value={query}
+        <input className="gw-input" type="search" ref={input} aria-label="查找 Diff" placeholder="查找 /" value={query}
           onChange={event => { setQuery(event.target.value); setHit(0); setBlock(-1) }}
           onKeyDown={event => {
             if (event.key === 'Enter' || event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -127,24 +144,32 @@ export function GitDiffViewer({ data, hint, initialSplit = true }: { data?: GitU
             }
           }} />
         {query && <span>{matches.length ? hit + 1 : 0}/{matches.length}</span>}
-        <button title="上一匹配" disabled={!matches.length} onClick={() => move(-1)}><ChevronUp size={14} /></button>
-        <button title="下一匹配" disabled={!matches.length} onClick={() => move(1)}><ChevronDown size={14} /></button>
+        <button className="gw-btn gw-btn-sm gw-btn-ghost" title="上一匹配" disabled={!matches.length} onClick={() => move(-1)}><ChevronUp size={14} /></button>
+        <button className="gw-btn gw-btn-sm gw-btn-ghost" title="下一匹配" disabled={!matches.length} onClick={() => move(1)}><ChevronDown size={14} /></button>
       </div>
       <div className="gw-row">
-        <button title="上一改动" disabled={!hunks.length} onClick={() => jump(-1)}><ArrowUp size={14} /></button>
-        <button title="下一改动" disabled={!hunks.length} onClick={() => jump(1)}><ArrowDown size={14} /></button>
-        <button title="自动换行" aria-pressed={wrap} onClick={() => setWrap(!wrap)}><WrapText size={14} /></button>
-        <button title="复制 Diff" disabled={!diff} onClick={() => void copy()}><Copy size={14} /></button>
+        <button className="gw-btn gw-btn-sm gw-btn-ghost" title="上一改动" disabled={!hunks.length} onClick={() => jump(-1)}><ArrowUp size={14} /></button>
+        <button className="gw-btn gw-btn-sm gw-btn-ghost" title="下一改动" disabled={!hunks.length} onClick={() => jump(1)}><ArrowDown size={14} /></button>
+        <button className="gw-btn gw-btn-sm gw-btn-ghost" title="自动换行" aria-pressed={wrap} onClick={() => setWrap(!wrap)}><WrapText size={14} /></button>
+        <button className="gw-btn gw-btn-sm gw-btn-ghost" title="复制 Diff" disabled={!diff} onClick={() => void copy()}><Copy size={14} /></button>
       </div>
     </div>
     {data?.truncated && <div role="status" className="gw-notice">Diff 已截断，仅显示前 256 KB。</div>}
     {data?.note && <div className="gw-note">{data.note}</div>}
-    <div ref={viewport} className="gw-scroll gw-code" data-wrap={wrap}>
+    <div ref={viewport} className="gw-scroll gw-code gw-diff-scroll" data-wrap={wrap}>
       {!data || data.binary || data.empty || !rows.length ? <div className="gw-empty">{hint || (!data ? '选择文件查看 Diff' : data.binary ? '二进制文件，无法显示文本差异' : '没有可显示的改动')}</div>
-        : <table data-layout={split ? 'split' : 'unified'}><tbody>
-          {visible.map((row, index) => <tr key={index} data-line={index} data-current={index === anchor}>
-            {row.cells.map((cell, column) => <td key={column} data-kind={cell.kind} colSpan={row.hunk && split ? 2 : 1}>
-              {split && !row.hunk && <span className="gw-number">{cell.number}</span>}<code>{content(cell, index === current)}</code>
+        : <table className="gw-diff-table" data-layout={split ? 'split' : 'unified'}><tbody>
+          {visible.map((row, index) => <tr key={index} data-line={index} data-current={index === anchor} data-hunk-index={row.hunkIndex}>
+            {row.cells.map((cell, column) => <td key={column} className={row.hunk ? 'gw-diff-hunk' : undefined} data-kind={cell.kind} colSpan={row.hunk && split ? 2 : 1}>
+              {row.hunk ? <div className="gw-hunk-bar">
+                <code>{content(cell, index === current)}</code>
+                {showHunkActions && row.hunkIndex !== undefined && <span className="gw-hunk-acts" aria-busy={hunkBusy || undefined}>
+                  {data.scope === 'unstaged' ? <>
+                    <button type="button" className="gw-btn gw-btn-sm" disabled={hunkBusy || !onApplyHunk} onClick={() => applyHunk('stage', row)}>暂存此块</button>
+                    <button type="button" className="gw-btn gw-btn-sm gw-btn-danger gw-danger" disabled={hunkBusy || !onApplyHunk} onClick={() => applyHunk('discard', row)}>丢弃此块</button>
+                  </> : <button type="button" className="gw-btn gw-btn-sm" disabled={hunkBusy || !onApplyHunk} onClick={() => applyHunk('unstage', row)}>取消暂存此块</button>}
+                </span>}
+              </div> : <>{split && <span className="gw-number gw-ln">{cell.number}</span>}<code>{content(cell, index === current)}</code></>}
             </td>)}
           </tr>)}
         </tbody></table>}

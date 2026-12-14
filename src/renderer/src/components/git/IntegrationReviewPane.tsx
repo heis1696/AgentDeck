@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { GitMerge, LockKeyhole } from 'lucide-react'
 import type { GitIntegrationWorktreeItem, GitWorkbenchStatus } from '../../../../shared/git-ui'
 import { ui } from '../../ui/interaction-center'
-import { AgentSelect, Protection, type GitActions, type GitFailure } from './controls'
+import { AgentSelect, type GitActions, type GitFailure } from './controls'
 
 interface Props {
   status: GitWorkbenchStatus
@@ -17,7 +17,7 @@ interface Props {
 export function IntegrationReviewPane({ status, actions, item, mainDirty, file, onSelect, onWorkingTree }: Props) {
   const [failure, setFailure] = useState<GitFailure>()
   const { api, run, choice } = actions
-  if (!item) return <div><Protection status={status} /><div className="gw-empty">请选择左侧集成分支或托管 Worktree</div></div>
+  if (!item) return <div className="gw-empty">请选择左侧集成分支或托管 Worktree</div>
   const { branch, sourceSha, targetSha, targetBranch, taskId, needsMerge } = item
   const dirty = mainDirty || failure?.code === 'dirty-worktree'
   const conflicts = failure?.conflictFiles ?? item.conflictFiles ?? []
@@ -25,10 +25,11 @@ export function IntegrationReviewPane({ status, actions, item, mainDirty, file, 
 
   async function merge(keep: boolean) {
     if (disabled) return
+    if (status.activeTasks.length && !await actions.confirm('合入集成分支？', `将 ${branch} 合入 ${targetBranch}。`, '合入')) return
     const data = await run(() => api.mergeIntegration({ taskId, expectedSourceSha: sourceSha, expectedTargetSha: targetSha,
       expectedSourceBranch: branch, expectedTargetBranch: targetBranch,
       ...(keep && choice.agentId ? { conflictAgentId: choice.agentId } : {}),
-      strategy: keep ? 'keep-conflict-for-agent' : 'abort-on-conflict' }), setFailure)
+      strategy: keep ? 'keep-conflict-for-agent' : 'abort-on-conflict' }), { onFailure: setFailure })
     if (!data) return
     if (data.dispatchedTaskId) {
       ui.toast.success(`已派发：${data.dispatchedTaskTitle || data.dispatchedTaskId}`)
@@ -43,7 +44,6 @@ export function IntegrationReviewPane({ status, actions, item, mainDirty, file, 
   }
 
   return <section className="gw-review gw-scroll">
-    <Protection status={status} />
     <div className="gw-row gw-wrap">
       <strong>{item.issueIdentifier || item.issueId || taskId} · {item.taskTitle}</strong><span>{item.taskStatus}</span>
       <span className="gw-badge"><LockKeyhole size={12} /> 只读托管</span>

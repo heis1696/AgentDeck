@@ -6,23 +6,42 @@ import { JSDOM } from 'jsdom'
 
 const root = path.resolve(import.meta.dirname, '..')
 const outfile = path.join(root, 'out/smoke-ui-git-workbench.cjs')
-const { window } = new JSDOM('<div id="app"></div>', { url: 'http://localhost/', pretendToBeVisual: true })
-for (const key of ['window', 'document', 'HTMLElement', 'Element', 'Node', 'Event', 'KeyboardEvent']) globalThis[key] = window[key]
+const pureOnly = process.argv.includes('--pure-only')
+const { window } = new JSDOM('<div id=app></div>', { url: 'http://localhost/', pretendToBeVisual: true })
+for (const key of ['window', 'document', 'HTMLElement', 'Element', 'Node', 'Event', 'MouseEvent', 'KeyboardEvent']) globalThis[key] = window[key]
+Object.defineProperty(globalThis, 'navigator', { configurable: true, value: window.navigator })
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
-window.agentdeck = { agents: { list: async () => [{ id: 'ag_git', name: 'Git 助手' }, { id: 'ag_triage', name: '分诊' }, { id: 'dev', name: '开发' }] } }
+window.PointerEvent ||= window.MouseEvent
+window.HTMLElement.prototype.setPointerCapture ||= () => {}
+window.HTMLElement.prototype.releasePointerCapture ||= () => {}
+let clipboard = ''
+Object.defineProperty(window.navigator, 'clipboard', { configurable: true, value: { writeText: async value => { clipboard = value } } })
+const agents = [
+  { id: 'ag_git', name: 'Git 助手', backend: 'codex', color: '', presetId: undefined },
+  { id: 'ag_triage', name: '分诊', backend: 'codex', color: '' },
+  { id: 'dev', name: '开发', backend: 'codex', color: '' }
+]
+let pickedDir = ''
+let pickCount = 0
+window.agentdeck = {
+  agents: { list: async () => agents },
+  pickDir: async () => { pickCount++; return pickedDir }
+}
 await build({
   stdin: { resolveDir: root, contents: `
-    export { act, createElement } from 'react'
-    export { createRoot } from 'react-dom/client'
-    export { ui } from './src/renderer/src/ui/interaction-center'
-    export { GitWorkbenchView } from './src/renderer/src/components/git/GitWorkbenchView'
-    export { GitDiffViewer } from './src/renderer/src/components/git/GitDiffViewer'
-    export { buildSideBySideDiff, parsePorcelainV2Z, sanitizeGitOutput } from './src/shared/git-ui'
+    export { buildSideBySideDiff, computeCommitLanes, parseGitLogOutput, parsePorcelainV2Z, sanitizeGitOutput } from './src/shared/git-ui'
+    ${pureOnly ? '' : `
+      export { act, createElement } from 'react'
+      export { createRoot } from 'react-dom/client'
+      export { ui } from './src/renderer/src/ui/interaction-center'
+      export { GitWorkbenchView } from './src/renderer/src/components/git/GitWorkbenchView'
+      export { GitDiffViewer } from './src/renderer/src/components/git/GitDiffViewer'
+    `}
   ` },
   outfile, bundle: true, format: 'cjs', platform: 'node', jsx: 'automatic', packages: 'external'
 })
-const { act, createRoot, createElement, ui, GitWorkbenchView, GitDiffViewer, buildSideBySideDiff, parsePorcelainV2Z, sanitizeGitOutput } =
-  (await import(pathToFileURL(outfile).href)).default
+const bundle = (await import(pathToFileURL(outfile).href)).default
+const { buildSideBySideDiff, computeCommitLanes, parseGitLogOutput, parsePorcelainV2Z, sanitizeGitOutput } = bundle
 
 const diff = 'diff --git a/a b/a\r\n--- a/a\r\n+++ b/a\r\n@@ -3,3 +3,2 @@\r\n-old\r\n-removed\r\n+new\r\n same\r\n@@ -9 +8,2 @@\r\n same\r\n+added\r\n\\ No newline at end of file\r\n'
 const rows = buildSideBySideDiff(diff)
@@ -32,6 +51,9 @@ assert.deepEqual(rows.map(row => [row.oldKind, row.newKind]), [
 assert.equal(rows[3].oldNo, 5)
 assert.equal(rows.at(-1).newNo, 9)
 assert.equal(rows[1].newText, 'new')
+assert.deepEqual(rows.filter(row => row.kind === 'hunk').map(row => [row.hunkIndex, row.hunkText]), [
+  [0, '@@ -3,3 +3,2 @@'], [1, '@@ -9 +8,2 @@']
+])
 const raw = ['# branch.head main', '# branch.ab +4 -2', '1 MM N... 100644 100644 100644 a b 双 状态',
   '2 R. N... 100644 100644 100644 a b R100 new name', '旧 名', '? a b', '? .agentdeck-worktrees/hidden',
   'u UU N... 100644 100644 100644 100644 a b c 冲 突', ''].join('\0')
@@ -45,200 +67,763 @@ assert.equal(sanitizeGitOutput('https://abc@host http://user:pass@host'), 'https
 assert.equal(sanitizeGitOutput('Authorization: Bearer partial'), 'Authorization: Bearer ***')
 assert.equal(sanitizeGitOutput('Authorization: abc\nnext'), 'Authorization: ***\nnext')
 
+const head = 'a'.repeat(40)
+const firstParent = 'b'.repeat(40)
+const secondParent = 'c'.repeat(40)
+const base = 'd'.repeat(40)
+const record = fields => `\x1e${fields.join('\x1f')}\n`
+const logRaw = record([head, 'aaaaaaa', `${firstParent} ${secondParent}`, '作者', 'author@example.test', '2026-12-14T10:00:00+08:00',
+  'HEAD -> refs/heads/main, refs/heads/feature/search, refs/remotes/origin/main, tag: refs/tags/v1.0, refs/heads/agentdeck/task-42, refs/remotes/origin/HEAD, refs/stash', '合并提交']) +
+  record([firstParent, '', base, 'Alice', 'alice@example.test', '2026-12-13T10:00:00+08:00', '', '搜索\x1f修复']) +
+  record([secondParent, 'ccccccc', base, 'Bob', 'bob@example.test', '2026-12-12T10:00:00+08:00', '', '侧分支']) +
+  record([base, 'ddddddd', '', 'Root', 'root@example.test', '2026-12-11T10:00:00+08:00', '', '初始提交']) +
+  '\x1eincomplete\x1frecord\n'
+const commits = parseGitLogOutput(logRaw)
+assert.deepEqual(parseGitLogOutput(''), [])
+assert.equal(commits.length, 4)
+assert.deepEqual(commits[0].parents, [firstParent, secondParent])
+assert.deepEqual(commits[0].refs, [
+  { name: 'main', kind: 'head', isHead: true },
+  { name: 'feature/search', kind: 'branch' },
+  { name: 'origin/main', kind: 'remote' },
+  { name: 'v1.0', kind: 'tag' },
+  { name: 'agentdeck/task-42', kind: 'integration' }
+])
+assert.equal(commits[1].shortHash, firstParent.slice(0, 7))
+assert.equal(commits[1].subject, '搜索\x1f修复')
+assert.deepEqual(commits[3].parents, [])
+const originalCommits = structuredClone(commits)
+const lanes = computeCommitLanes(commits)
+assert.deepEqual(commits, originalCommits)
+assert.deepEqual(computeCommitLanes([]), [])
+assert.deepEqual(lanes.map(row => row.hash), commits.map(commit => commit.hash))
+assert.ok(lanes[0].laneCount >= 2 && lanes[0].outgoing.some(edge => edge.kind === 'branch-out'))
+assert.ok(lanes.some(row => row.outgoing.some(edge => edge.kind === 'merge-in')))
+for (const [index, lane] of lanes.entries()) {
+  assert.ok(lane.col >= 0 && lane.col < lane.laneCount && lane.colorIndex >= 0 && lane.colorIndex < 8)
+  if (index + 1 < lanes.length) {
+    assert.deepEqual([...new Set(lane.outgoing.map(edge => edge.toCol))].sort(),
+      [...new Set(lanes[index + 1].incoming.map(edge => edge.fromCol))].sort())
+  }
+}
+const manyRoots = Array.from({ length: 12 }, (_, index) => ({ hash: `root-${index}`, parents: [] }))
+assert.ok(computeCommitLanes(manyRoots).every(row => row.colorIndex >= 0 && row.colorIndex < 8))
+
+if (pureOnly) {
+  window.close()
+  console.log('Git workbench pure smoke passed: log parsing, commit lanes, porcelain, diff and sanitization')
+  process.exit(0)
+}
+
+const { act, createRoot, createElement, ui, GitWorkbenchView, GitDiffViewer } = bundle
 const host = document.querySelector('#app')
 const app = createRoot(host)
-const query = selector => host.querySelector(selector)
-const button = text => [...host.querySelectorAll('button')].find(node => node.textContent.includes(text) || node.title === text)
-async function click(node) {
-  assert.ok(node && !node.disabled, `未找到可用按钮：${node?.textContent}`)
-  await act(async () => node.click())
+const query = (selector, within = host) => within.querySelector(selector)
+const all = (selector, within = host) => [...within.querySelectorAll(selector)]
+const textOf = node => [node.textContent, node.getAttribute('aria-label'), node.getAttribute('title')].filter(Boolean).join(' ')
+const visible = node => !node.closest('[hidden], [aria-hidden=true], .hidden')
+function findText(selector, pattern, within = document) {
+  const found = all(selector, within).find(node => visible(node) && pattern.test(textOf(node)))
+  assert.ok(found, `未找到 ${selector}：${pattern}`)
+  return found
+}
+const button = (pattern, within = document) => findText('button', typeof pattern === 'string' ? new RegExp(pattern) : pattern, within)
+async function click(node, options = {}) {
+  assert.ok(node && !node.disabled && node.getAttribute('aria-disabled') !== 'true', `按钮不可用：${node?.textContent}`)
+  await act(async () => { node.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true, ...options })) })
+}
+let menuUsesOpenClass = false
+async function context(node) {
+  assert.ok(node, '右键目标不存在')
+  await act(async () => { node.dispatchEvent(new window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2, clientX: 200, clientY: 180 })) })
+  const menu = query('.gw-ctx-menu', document)
+  assert.ok(menu && visible(menu) && menu.style.display !== 'none', '未显示自定义右键菜单')
+  menuUsesOpenClass = menu.classList.contains('open')
+}
+const menuItem = pattern => findText('.gw-ctx-menu .gw-ctx-item', pattern)
+function assertMenuClosed() {
+  const menu = query('.gw-ctx-menu', document)
+  assert.ok(!menu || !visible(menu) || menu.style.display === 'none' || (menuUsesOpenClass && !menu.classList.contains('open')), '右键菜单未关闭')
+}
+async function closeMenu() {
+  await act(async () => { document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) })
+  assertMenuClosed()
+}
+async function key(node, name, options = {}) {
+  assert.ok(node, `按键 ${name} 的目标不存在`)
+  await act(async () => { node.dispatchEvent(new window.KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true, ...options })) })
 }
 async function input(node, value) {
+  assert.ok(node, `输入目标不存在：${value}`)
   await act(async () => {
     Object.getOwnPropertyDescriptor(Object.getPrototypeOf(node), 'value').set.call(node, value)
-    node.dispatchEvent(new Event(node.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }))
+    node.dispatchEvent(new window.Event(node.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }))
   })
 }
+async function waitFor(predicate, description, timeout = 1800) {
+  const deadline = Date.now() + timeout
+  while (!predicate()) {
+    assert.ok(Date.now() < deadline, `等待超时：${description}`)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  }
+}
+async function confirm(danger = true) {
+  const request = ui.getState().confirm
+  assert.ok(request, '未请求二次确认')
+  if (danger) assert.equal(request.danger, true)
+  await act(async () => { ui.confirmHost.respond(true) })
+  return request
+}
 const render = (component, props) => act(async () => app.render(createElement(component, props)))
-const patch = { file: 'a.txt', diff, additions: 2, deletions: 2, binary: false, truncated: true, empty: false }
-await render(GitDiffViewer, { data: patch })
+const patch = { file: 'a.txt', scope: 'unstaged', diff, additions: 2, deletions: 2, binary: false, truncated: false, empty: false }
+const hunkCalls = []
+const diffProps = { data: patch, canApplyHunk: true, onApplyHunk: (...args) => hunkCalls.push(args) }
+await render(GitDiffViewer, { ...diffProps, data: { ...patch, truncated: true } })
 assert.ok(query('[data-layout=split]'))
 assert.match(host.textContent, /256 KB/)
-await click(button('统一内联'))
+assert.equal(all('.gw-hunk-acts').length, 0)
+await render(GitDiffViewer, diffProps)
+let hunkBars = all('.gw-hunk-acts')
+assert.equal(hunkBars.length, 2)
+await click(button(/暂存此块/, hunkBars[1]))
+assert.deepEqual(hunkCalls.at(-1), ['stage', 1, '@@ -9 +8,2 @@'])
+await click(button(/丢弃此块/, hunkBars[0]))
+if (ui.getState().confirm) await confirm()
+assert.deepEqual(hunkCalls.at(-1), ['discard', 0, '@@ -3,3 +3,2 @@'])
+await click(button(/统一内联/))
 assert.match(query('[data-layout=unified]').textContent, /-removed/)
-await click(button('左右分栏'))
-window.dispatchEvent(new KeyboardEvent('keydown', { key: '/' }))
+hunkBars = all('.gw-hunk-acts')
+assert.equal(hunkBars.length, 2)
+await click(button(/暂存此块/, hunkBars[1]))
+assert.deepEqual(hunkCalls.at(-1), ['stage', 1, '@@ -9 +8,2 @@'])
+await click(button(/左右分栏/))
+await key(window, '/')
 assert.equal(document.activeElement, query('input'))
 await input(query('input'), 'same')
 assert.match(host.textContent, /1\/2/)
-await click(button('下一匹配'))
+await click(button(/下一匹配/))
 assert.match(host.textContent, /2\/2/)
-await click(button('下一改动'))
+await click(button(/下一改动/))
 assert.match(query('[data-current=true]').textContent, /@@ -3/)
-await click(button('自动换行'))
+await click(button(/自动换行/))
 assert.ok(query('[data-wrap=true]'))
+await render(GitDiffViewer, { ...diffProps, data: { ...patch, scope: 'staged' } })
+assert.equal(all('.gw-hunk-acts').length, 2)
+await click(button(/取消暂存此块/, all('.gw-hunk-acts')[1]))
+assert.deepEqual(hunkCalls.at(-1), ['unstage', 1, '@@ -9 +8,2 @@'])
+await render(GitDiffViewer, { ...diffProps, hunkBusy: true })
+assert.ok(all('.gw-hunk-acts button').length > 0 && all('.gw-hunk-acts button').every(node => node.disabled))
+for (const data of [
+  { ...patch, scope: 'commit' }, { ...patch, scope: 'range' }, { ...patch, scope: 'untracked' },
+  { ...patch, binary: true }, { ...patch, diff: '@@@ -1,1 -1,1 +1,1 @@@\n combined\n' }
+]) {
+  await render(GitDiffViewer, { ...diffProps, data })
+  assert.equal(all('.gw-hunk-acts').length, 0, `不应显示 Hunk 操作：${data.scope}`)
+}
+await render(GitDiffViewer, { ...diffProps, canApplyHunk: false })
+assert.equal(all('.gw-hunk-acts').length, 0)
 await render(GitDiffViewer, { data: { ...patch, binary: true } })
 assert.match(host.textContent, /二进制/)
 await render(GitDiffViewer, { data: { ...patch, empty: true, diff: '' } })
 assert.match(host.textContent, /没有可显示/)
 
 const dir = '/repo'
-const head = 'a'.repeat(40)
-const source = 'b'.repeat(40)
 const opened = []
-const props = { recentWorkspaces: [dir], tasks: [{ workdir: '/task' }], onOpenTask: id => opened.push(id) }
+const added = []
+const props = {
+  recentWorkspaces: [dir], tasks: [{ workdir: '/task' }],
+  onOpenTask: taskId => opened.push(taskId), onAddWorkspace: picked => added.push(picked)
+}
 await render(GitWorkbenchView, props)
 assert.match(host.textContent, /重启/)
-let status = { dir, repoDir: dir, branch: 'main', headSha: head, ownership: 'writable-main', activeTasks: [],
-  branches: [{ name: 'main', current: true, ahead: 1, behind: 0 }], conflictFiles: [], ahead: 1, behind: 0,
-  staged: [{ path: 'indexed.txt', staged: 'A' }], unstaged: [{ path: 'a.txt', unstaged: 'M' }], untracked: [{ path: 'b.txt', untracked: true }] }
-const item = { taskTitle: '集成测试', issueIdentifier: 'AD-42', taskStatus: 'done', taskId: 'source', needsMerge: true,
-  kind: 'integration', branch: 'topic', sourceSha: source, targetBranch: 'main', targetSha: head, aheadCount: 2,
-  changedFiles: [{ status: 'M', path: 'review.txt' }] }
-const ok = data => ({ ok: true, data })
+const branches = [
+  { name: 'main', current: true, ahead: 1, behind: 0, isIntegration: false },
+  { name: 'feature/search', current: false, ahead: 2, behind: 1, isIntegration: false }
+]
+const dirty = {
+  dir, repoDir: dir, branch: 'main', headSha: head, ownership: 'writable-main', activeTasks: [],
+  branches, conflictFiles: [], ahead: 1, behind: 0, detached: false, unborn: false, truncated: false, totalEntries: 6,
+  staged: [{ path: 'indexed.txt', staged: 'A', additions: 4, deletions: 0 }, { path: 'staged2.txt', staged: 'M', additions: 1, deletions: 2 }],
+  unstaged: [
+    { path: 'src/a.txt', unstaged: 'M', additions: 7, deletions: 2 },
+    { path: 'src/b.txt', unstaged: 'M', additions: 2, deletions: 1 },
+    { path: 'src/c.txt', unstaged: 'D', additions: 0, deletions: 3 }
+  ],
+  untracked: [{ path: 'new.txt', untracked: true, additions: 3, deletions: 0 }]
+}
+const clean = { ...dirty, staged: [], unstaged: [], untracked: [], totalEntries: 0 }
+let status = clean
+const integration = {
+  taskTitle: '集成测试', issueIdentifier: 'AD-42', taskStatus: 'done', taskId: 'source', needsMerge: true,
+  kind: 'integration', branch: 'topic', sourceSha: firstParent, targetBranch: 'main', targetSha: head, aheadCount: 2,
+  changedFiles: [{ status: 'M', path: 'review.txt' }]
+}
+const refs = {
+  localBranches: branches,
+  remoteBranches: [{ name: 'origin/main', remote: 'origin', shortName: 'main', sha: head }],
+  tags: [{ name: 'v1.0', sha: firstParent, shortSha: firstParent.slice(0, 7) }],
+  stashes: [{ index: 0, ref: 'stash@{0}', message: 'WIP: 保存修改', branch: 'main', sha: secondParent }]
+}
+const extraCommit = { ...commits[3], hash: 'e'.repeat(40), shortHash: 'eeeeeee', subject: '更早的提交' }
 const calls = []
-const record = (name, result) => async input => { calls.push([name, input]); return ok(result) }
+const listeners = { output: new Set(), changed: new Set() }
+const ok = data => ({ ok: true, data })
+const remember = (name, input) => { calls.push([name, input]); return input }
 const last = name => calls.findLast(call => call[0] === name)?.[1]
-const listeners = {}
-const subscribe = name => listener => { listeners[name] = listener; return () => { delete listeners[name] } }
-let releaseDraft, releaseDiff
-let mergeCode = 'stale-ref'
+const count = name => calls.filter(call => call[0] === name).length
+const subscribe = name => listener => { listeners[name].add(listener); return () => { listeners[name].delete(listener) } }
+const emit = (name, event) => {
+  assert.ok(listeners[name].size, `缺少 ${name} 订阅`)
+  for (const listener of [...listeners[name]]) listener(event)
+}
+const command = (name, data = {}) => async request => { remember(name, request); return ok(typeof data === 'function' ? data(request) : data) }
+let draftMode = 'success'
+let releaseDraft
+let syncMode = 'success'
+let releaseSync
 let reads = 0
 const api = window.agentdeck.gitUi = {
-  repos: record('repos', [{ repoDir: dir, name: 'Repo', isRepo: true }]),
-  status: async () => { reads++; return ok(status) },
-  integrations: async () => ok({ items: [item], mainDirty: false }),
-  outputList: async () => ok([]), onOutput: subscribe('output'), onChanged: subscribe('changed'),
-  diff: async request => { calls.push(['diff', request]); return ok({ ...patch, file: request.file }) },
-  stage: record('stage', {}), unstage: record('unstage', {}), discard: record('discard', { restoredCount: 1, backupPath: 'backup.patch' }),
-  commit: record('commit', { shortSha: 'abc', summary: 'new' }), sync: record('sync', { summary: 'synced' }),
-  aiCommitMsg: input => new Promise(resolve => { calls.push(['draft', input]); releaseDraft = resolve }),
-  cancelOp: record('cancel', {}), openBackupsDir: record('backups', {}),
-  conflictResolveSide: record('adopt', {}), conflictAbort: record('abort', { message: '恢复' }),
-  dispatchAgent: record('dispatch', { taskId: 'new-task', title: '智能审查' }),
-  mergeIntegration: async input => {
-    calls.push(['merge', input])
-    if (input.strategy === 'keep-conflict-for-agent') {
-      status = { ...status, conflictKind: 'merge', conflictFiles: ['a.txt'] }
-      return ok({ conflict: true, keptConflictForAgent: true, conflictFiles: ['a.txt'], dispatchedTaskId: 'resolver', dispatchedTaskTitle: '处理冲突' })
-    }
-    return { ok: false, code: mergeCode, error: mergeCode, conflictFiles: mergeCode === 'conflict' ? ['a.txt'] : undefined }
-  }
+  repos: async dirs => {
+    remember('repos', dirs)
+    return ok(dirs.filter(candidate => candidate !== '/task').map(candidate => ({
+      repoDir: candidate, name: candidate.split('/').at(-1), isRepo: true, ahead: 1, behind: 0,
+      staged: 0, unstaged: 0, untracked: 0, conflicted: 0, pendingIntegrationCount: 1, activeTaskCount: 0
+    })))
+  },
+  status: async repo => { reads++; remember('status', repo); return ok({ ...status, dir: repo, repoDir: repo }) },
+  integrations: command('integrations', { items: [integration], mainDirty: false }),
+  refs: command('refs', refs),
+  log: async request => {
+    remember('log', request)
+    const filtered = request.query ? commits.filter(commit => `${commit.subject} ${commit.author} ${commit.hash} ${commit.refs.map(ref => ref.name).join(' ')}`.includes(request.query)) : commits
+    return ok(request.skip >= 4
+      ? { commits: [extraCommit], hasMore: false, nextSkip: 5, headSha: head }
+      : { commits: filtered, hasMore: !request.query, nextSkip: 4, headSha: head })
+  },
+  commitDetail: command('commitDetail', request => ({
+    ...(commits.find(commit => commit.hash === request.commitSha) || commits[0]), body: '完整正文',
+    committer: '维护者', committerDate: '2026-12-14T10:00:00+08:00',
+    files: [
+      { path: 'history.txt', status: 'M', additions: 3, deletions: 1 },
+      { path: 'history-two.txt', status: 'A', additions: 2, deletions: 0 },
+      { path: 'history-three.txt', status: 'D', additions: 0, deletions: 2 }
+    ]
+  })),
+  diff: command('diff', request => ({ ...patch, file: request.file, scope: request.scope })),
+  stage: command('stage', { affected: 4 }), unstage: command('unstage', { affected: 2 }),
+  discard: command('discard', { restoredCount: 3, trashedCount: 1 }),
+  commit: command('commit', { sha: head, shortSha: 'aaaaaaa', branch: 'main', summary: '已提交' }),
+  branchOp: command('branchOp', request => ({ op: request.op, branch: request.name, summary: '完成' })),
+  tagOp: command('tagOp', request => ({ op: request.op, name: request.name, summary: '完成' })),
+  stashOp: command('stashOp', request => ({ op: request.op, ref: request.ref, summary: '完成',
+    diff: request.op === 'show-diff' ? { ...patch, file: 'stash.patch', scope: 'range' } : undefined })),
+  commitOp: command('commitOp', request => ({ op: request.op, summary: '完成' })),
+  applyHunk: command('applyHunk', request => ({ file: request.file, action: request.action, hunkIndex: request.hunkIndex })),
+  ignoreFile: command('ignoreFile', { added: ['src/a.txt'], skipped: [] }),
+  revealFile: command('revealFile', request => ({ path: `${request.dir}/${request.file}` })),
+  sync: request => {
+    remember('sync', request)
+    return syncMode === 'pending' ? new Promise(resolve => { releaseSync = resolve }) : Promise.resolve(ok({ op: request.op, summary: '同步完成' }))
+  },
+  aiCommitMsg: request => {
+    remember('draft', request)
+    if (draftMode === 'pending') return new Promise(resolve => { releaseDraft = resolve })
+    return Promise.resolve(draftMode === 'unsupported' || draftMode === 'not-found' ? { ok: false, code: draftMode, error: '请配置 Git 助手' }
+      : ok({ message: '提交草稿', via: 'backend-cli', durationMs: 10, agentName: 'Git 助手' }))
+  },
+  cancelOp: async opId => { remember('cancel', opId); return { ok: true } },
+  dispatchAgent: command('dispatch', { taskId: 'new-task', title: '智能审查' }),
+  mergeIntegration: command('merge', { merged: true, message: '完成' }),
+  conflictResolveSide: command('adopt', { file: 'src/a.txt', side: 'ours', staged: true }),
+  conflictAbort: command('abort', { kind: 'merge', completed: true, message: '恢复' }),
+  outputList: command('outputList', []), openBackupsDir: command('backups', { dir: '/backup' }),
+  onOutput: subscribe('output'), onChanged: subscribe('changed')
 }
-const refresh = () => act(async () => listeners.changed({ repoDir: dir }))
+const refresh = () => act(async () => { emit('changed', { repoDir: dir, reason: 'test', ts: Date.now() }) })
+async function open(target) {
+  await act(async () => { ui.openGit(target) })
+  await waitFor(() => all('.gw-tab').length === 3 && !!query('.gw-tree-item'), `打开 ${target.dir}`)
+}
+const tab = pattern => findText('.gw-tab', pattern, host)
+const fileRow = pattern => findText('.gw-file-row', pattern, host)
+const treeItem = pattern => findText('.gw-tree-item', pattern, host)
+const commitRow = pattern => findText('.gw-commit-row', pattern, host)
+const selectedTab = node => node.classList.contains('active') || node.classList.contains('selected') || node.getAttribute('aria-selected') === 'true' || node.getAttribute('aria-pressed') === 'true'
+
 await render(GitWorkbenchView, props)
+await waitFor(() => all('.gw-tab').length === 3 && !!query('.gw-commit-row'), '干净工作区默认图谱')
 assert.deepEqual(last('repos'), [dir, '/task'])
-assert.equal(query('[aria-label="执行 Agent"]').options.length, 2)
-await input(query('[aria-label="执行 Agent"]'), 'dev')
-await click(button('全部暂存'))
-assert.deepEqual(last('stage'), { dir, expectedHeadSha: head, files: ['a.txt', 'b.txt'] })
-await click(button('全部取消暂存'))
-assert.deepEqual(last('unstage').files, ['indexed.txt'])
-await click(query('[aria-label="丢弃 b.txt"]'))
-assert.equal(ui.getState().confirm.danger, true)
-assert.equal(last('discard'), undefined)
-await act(async () => ui.confirmHost.respond(true))
-assert.equal(last('discard').includeUntracked, true)
-assert.match(ui.getState().toasts.at(-1).text, /backup.patch/)
-await click(button('AI 起草'))
-await click(button('停止'))
-assert.equal(last('cancel'), last('draft').opId)
-await act(async () => releaseDraft(ok({ message: '过期' })))
-assert.equal(query('textarea').value, '')
-await click(button('AI 起草'))
-await act(async () => releaseDraft(ok({ message: '提交草稿' })))
-await act(async () => query('textarea').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true })))
-assert.equal(last('commit').message, '提交草稿')
-await click(button('让 Agent 审查'))
-assert.equal(last('dispatch').agentId, 'dev')
+assert.deepEqual(all('.gw-tab').map(node => node.textContent.trim().replace(/\s+/g, ' ')).map(text => text.match(/提交图谱|工作区变更|集成分支审查/)?.[0]),
+  ['提交图谱', '工作区变更', '集成分支审查'])
+assert.ok(selectedTab(tab(/提交图谱/)))
+assert.equal(last('refs'), dir)
+for (const label of [/AgentDeck 联动/, /本地分支/, /远端分支/, /Tags/i, /Stashes/i]) assert.match(host.textContent, label)
+assert.ok(all('.gw-commit-row svg').length >= 2)
+assert.ok(query('.gw-commit-row svg circle'))
+assert.match(query('.gw-commit-row').innerHTML, /--git-lane-[0-7]/)
+const laneColors = new Set(all('.gw-commit-row svg').flatMap(node => [...node.innerHTML.matchAll(/--git-lane-([0-7])/g)].map(match => match[1])))
+assert.ok(laneColors.size >= 2, '分叉提交应绘制多条不同色槽的泳道')
+for (const refClass of ['head', 'branch', 'remote', 'tag', 'int']) assert.ok(query(`.gw-ref-${refClass}`), `缺少 ${refClass} 引用胶囊`)
+assert.equal(last('log').dir, dir)
+if (!calls.some(([name, input]) => name === 'log' && input.skip === 4)) await click(button(/加载更多/))
+await waitFor(() => calls.some(([name, input]) => name === 'log' && input.skip === 4), '日志分页')
+await waitFor(() => host.textContent.includes('更早的提交'), '分页追加提交')
+const logSearch = query('.gw-log-filter input')
+await input(logSearch, 'Alice')
+await waitFor(() => last('log')?.query === 'Alice', '日志搜索防抖')
+assert.equal(last('log').dir, dir)
+assert.match(host.textContent, /搜索/)
+const range = query('.gw-log-filter select')
+assert.ok(range)
+const currentOption = [...range.options].find(option => /仅当前分支/.test(option.textContent))
+assert.ok(currentOption)
+await input(range, currentOption.value)
+await waitFor(() => last('log')?.scope === 'current', '日志范围筛选')
+await input(logSearch, '')
+await waitFor(() => !last('log')?.query, '清除日志筛选')
+await click(commitRow(/搜索/))
+await waitFor(() => last('commitDetail')?.commitSha === firstParent, '提交详情')
+assert.deepEqual(last('commitDetail'), { dir, commitSha: firstParent })
+assert.match(host.textContent, /完整正文/)
+await click(fileRow(/history\.txt/))
+await waitFor(() => last('diff')?.scope === 'commit', '历史文件 Diff')
+assert.deepEqual(last('diff'), { dir, scope: 'commit', baseRef: firstParent, file: 'history.txt' })
+const rowSelected = node => node.classList.contains('selected') || node.getAttribute('data-selected') === 'true'
+  || node.getAttribute('aria-selected') === 'true' || node.getAttribute('aria-pressed') === 'true'
+  || !!query('[aria-selected=true], [aria-pressed=true]', node)
+await click(fileRow(/history-two\.txt/), { ctrlKey: true })
+assert.ok(rowSelected(fileRow(/history\.txt/)) && rowSelected(fileRow(/history-two\.txt/)), '提交文件应支持 Ctrl 多选')
+await click(fileRow(/history-three\.txt/), { shiftKey: true })
+assert.ok(rowSelected(fileRow(/history-two\.txt/)) && rowSelected(fileRow(/history-three\.txt/)), '提交文件应支持 Shift 区间选择')
+await context(fileRow(/history-three\.txt/))
+for (const label of [/复制.*路径/, /定位/]) menuItem(label)
+await click(menuItem(/定位/))
+assert.deepEqual(last('revealFile'), { dir, file: 'history-three.txt' })
+await context(commitRow(/搜索/))
+for (const label of [/检出|Checkout/i, /新建分支/, /标签|Tag/i, /Cherry.Pick|拣选/i, /Revert|还原/i, /重置|Reset/i, /Hash/, /Agent.*解释/]) menuItem(label)
+await click(menuItem(/Agent.*解释/))
+await waitFor(() => last('dispatch')?.action === 'explain-commit', '解释提交派发')
+assert.equal(last('dispatch').dir, dir)
+assert.equal(last('dispatch').commitSha, firstParent)
 assert.equal(opened.at(-1), 'new-task')
-await click(button('Push'))
+await context(commitRow(/搜索/))
+await click(menuItem(/Cherry.Pick|拣选/i))
+if (ui.getState().confirm) await confirm()
+await waitFor(() => last('commitOp')?.op === 'cherry-pick', '拣选提交')
+assert.equal(last('commitOp').dir, dir)
+assert.equal(last('commitOp').commitSha, firstParent)
+
+const submitDialog = () => click(query('.gw-input-dialog button[type=submit]'))
+await context(commitRow(/搜索/))
+await click(menuItem(/重置|Reset/i))
+await input(query('.gw-input-dialog select'), 'hard')
+await submitDialog()
+assert.equal(last('commitOp').op, 'cherry-pick', 'Hard Reset 在危险确认前不得执行')
+assert.match(ui.getState().confirm.body, /丢弃/)
+await confirm()
+assert.deepEqual(last('commitOp'), { dir, op: 'reset', commitSha: firstParent, resetMode: 'hard', expectedHeadSha: head })
+await context(commitRow(/搜索/))
+await click(menuItem(/打标签/))
+const tagFields = all('.gw-input-dialog input')
+await input(tagFields[0], 'v2.0')
+await input(tagFields[1], '发布说明')
+await submitDialog()
+assert.deepEqual(last('tagOp'), { dir, op: 'create', name: 'v2.0', target: firstParent, message: '发布说明', expectedHeadSha: head })
+await click(button(/\+ 分支/))
+await input(query('.gw-input-dialog input'), 'new-topic')
+await submitDialog()
+assert.equal(last('branchOp').name, 'new-topic')
+assert.equal(last('branchOp').op, 'create')
+await click(button(/Stash ▾/))
+await click(menuItem(/保存贮藏/))
+await input(query('.gw-input-dialog input[type=text]'), '保留进行中的工作')
+await click(query('.gw-input-dialog input[type=checkbox]'))
+await submitDialog()
+assert.deepEqual(last('stashOp'), { dir, op: 'save', message: '保留进行中的工作', includeUntracked: true, expectedHeadSha: head })
+
+status = dirty
+await open({ dir })
+assert.ok(selectedTab(tab(/工作区变更/)), '脏工作区应默认进入工作区变更')
+assert.match(tab(/工作区变更/).textContent, /6/)
+assert.match(tab(/集成分支审查/).textContent, /1/)
+const firstFile = () => fileRow(/a\.txt/)
+const middleFile = () => fileRow(/b\.txt/)
+const thirdFile = () => fileRow(/c\.txt/)
+const untrackedFile = () => fileRow(/new\.txt/)
+assert.match(firstFile().textContent, /M/)
+assert.match(firstFile().textContent, /a\.txt/)
+assert.match(firstFile().textContent, /src/)
+assert.match(firstFile().textContent, /\+7/)
+assert.match(firstFile().textContent, /[-−]2/)
+await click(firstFile())
+await click(thirdFile(), { ctrlKey: true })
+assert.match(host.textContent, /已选\s*2\s*项/)
+await context(thirdFile())
+for (const label of [/暂存/, /丢弃/, /gitignore/i, /复制.*路径/, /定位/, /Agent.*审查/]) menuItem(label)
+await click(menuItem(/暂存/))
+await waitFor(() => count('stage') > 0, 'Ctrl 多选批量暂存')
+assert.deepEqual(last('stage'), { dir, expectedHeadSha: head, files: ['src/a.txt', 'src/c.txt'] })
+
+await click(firstFile())
+await click(thirdFile(), { shiftKey: true })
+assert.match(host.textContent, /已选\s*3\s*项/)
+await context(thirdFile())
+await click(menuItem(/丢弃/))
+assert.equal(count('discard'), 0)
+let request = ui.getState().confirm
+assert.ok(request?.danger)
+assert.doesNotMatch(`${request.title} ${request.body}`, /备份|补丁|backup|\.patch/i)
+await confirm()
+
+assert.deepEqual(last('discard').files, ['src/a.txt', 'src/b.txt', 'src/c.txt'])
+assert.equal(last('discard').dir, dir)
+assert.equal(last('discard').expectedHeadSha, head)
+assert.notEqual(last('discard').includeUntracked, true)
+
+await click(firstFile())
+firstFile().focus()
+await key(firstFile(), 'a', { ctrlKey: true })
+assert.match(host.textContent, /已选\s*4\s*项/)
+await click(button(/暂存选中/))
+assert.deepEqual(last('stage'), { dir, expectedHeadSha: head, files: ['src/a.txt', 'src/b.txt', 'src/c.txt', 'new.txt'] })
+await click(firstFile())
+await click(middleFile(), { metaKey: true })
+assert.match(host.textContent, /已选\s*2\s*项/)
+await context(untrackedFile())
+await click(menuItem(/丢弃/))
+request = ui.getState().confirm
+assert.ok(request?.danger)
+assert.match(`${request.title} ${request.body}`, /回收站/)
+assert.doesNotMatch(`${request.title} ${request.body}`, /备份|补丁|backup|\.patch/i)
+await confirm()
+assert.deepEqual(last('discard').files, ['new.txt'])
+assert.equal(last('discard').includeUntracked, true)
+
+await context(firstFile())
+await click(menuItem(/gitignore/i))
+assert.deepEqual(last('ignoreFile'), { dir, patterns: ['/src/a.txt'] })
+await context(firstFile())
+await click(menuItem(/复制.*路径/))
+assert.equal(clipboard, 'src/a.txt')
+await context(firstFile())
+await click(menuItem(/定位/))
+assert.deepEqual(last('revealFile'), { dir, file: 'src/a.txt' })
+await context(firstFile())
+await click(menuItem(/Agent.*审查/))
+assert.equal(last('dispatch').action, 'review-changes')
+assert.deepEqual(last('dispatch').files, ['src/a.txt'])
+await context(firstFile())
+await closeMenu()
+await context(firstFile())
+await act(async () => { document.body.dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
+assertMenuClosed()
+
+await click(fileRow(/indexed\.txt/))
+await click(fileRow(/staged2\.txt/), { ctrlKey: true })
+await context(fileRow(/staged2\.txt/))
+await click(menuItem(/取消暂存/))
+assert.deepEqual(last('unstage'), { dir, expectedHeadSha: head, files: ['indexed.txt', 'staged2.txt'] })
+await click(fileRow(/indexed\.txt/))
+await context(fileRow(/indexed\.txt/))
+await click(menuItem(/丢弃全部改动/))
+await confirm()
+assert.deepEqual(last('discard').files, ['indexed.txt'])
+assert.equal(last('discard').includeStaged, true)
+assert.equal(last('discard').expectedHeadSha, head)
+
+await click(firstFile())
+await waitFor(() => last('diff')?.file === 'src/a.txt' && all('.gw-hunk-acts').length === 2, '工作区 Hunk')
+await click(button(/暂存此块/, all('.gw-hunk-acts')[1]))
+assert.deepEqual(last('applyHunk'), { dir, file: 'src/a.txt', scope: 'unstaged', action: 'stage', hunkIndex: 1,
+  expectedHunkHeader: '@@ -9 +8,2 @@', expectedHeadSha: head })
+await waitFor(() => all('.gw-hunk-acts').length === 2, '刷新 Hunk')
+const beforeHunkDiscard = count('applyHunk')
+await click(button(/丢弃此块/, all('.gw-hunk-acts')[0]))
+assert.equal(count('applyHunk'), beforeHunkDiscard)
+await confirm()
+assert.deepEqual(last('applyHunk'), { dir, file: 'src/a.txt', scope: 'unstaged', action: 'discard', hunkIndex: 0,
+  expectedHunkHeader: '@@ -3,3 +3,2 @@', expectedHeadSha: head })
+
+await click(button(/AI 起草/, query('.gw-wt-commit')))
+await waitFor(() => query('.gw-wt-commit textarea')?.value === '提交草稿', 'AI 起草')
+await key(query('.gw-wt-commit textarea'), 'Enter', { ctrlKey: true })
+assert.equal(last('commit').dir, dir)
+assert.equal(last('commit').message, '提交草稿')
+assert.equal(last('commit').expectedHeadSha, head)
+await click(button(/Push/))
+assert.equal(last('sync').op, 'push')
 assert.equal(last('sync').setUpstream, true)
-await input(query('[aria-label="Pull 策略"]'), 'rebase')
-await click(button('Pull'))
+await input(findText('select', /Pull 策略/, host), 'rebase')
+await click(button(/Pull/))
+assert.equal(last('sync').op, 'pull')
 assert.equal(last('sync').pullMode, 'rebase')
-let finishSync
-api.sync = input => new Promise(resolve => { calls.push(['sync', input]); finishSync = resolve })
-await click(button('Fetch'))
-await click(button('取消'))
+syncMode = 'pending'
+await click(button(/Fetch/))
+await click(button(/取消/))
 assert.equal(last('cancel'), last('sync').opId)
-await act(async () => finishSync({ ok: false, code: 'cancelled', error: 'cancelled' }))
-assert.equal(button('Fetch').disabled, false)
-const now = Date.now
+await act(async () => { releaseSync({ ok: false, code: 'cancelled', error: 'cancelled' }) })
+syncMode = 'success'
+assert.equal(button(/Fetch/).disabled, false)
+
+status = { ...dirty, activeTasks: [{ taskId: 'active', issueIdentifier: 'AD-99', title: '后台任务', status: 'running' }] }
+await refresh()
+assert.ok(query('.gw-soft-banner .gw-dot-live'))
+assert.match(query('.gw-soft-banner').textContent, /AD-99|后台任务/)
+for (const label of [/Fetch/, /Pull/, /Push/, /全部暂存/, /AI 起草/]) assert.equal(button(label).disabled, false, `${label} 不应被普通任务锁死`)
+const beforeBranch = count('branchOp')
+await context(treeItem(/feature\/search/))
+for (const label of [/切换|Checkout/i, /新建分支/, /Merge|合并/i, /Rebase|变基/i, /重命名/, /删除/]) menuItem(label)
+await click(menuItem(/切换|Checkout/i))
+assert.equal(count('branchOp'), beforeBranch)
+request = ui.getState().confirm
+assert.ok(request)
+assert.match(`${request.title} ${request.body}`, /1\s*个?.*运行中|运行中.*1/)
+await confirm(false)
+assert.equal(last('branchOp').dir, dir)
+assert.equal(last('branchOp').op, 'checkout')
+assert.equal(last('branchOp').name, 'feature/search')
+assert.equal(last('branchOp').expectedHeadSha, head)
+
+await context(treeItem(/origin\/main/))
+for (const label of [/检出|Checkout/i, /Merge|合并/i, /Rebase|变基/i, /复制.*分支/]) menuItem(label)
+await click(menuItem(/复制.*分支/))
+assert.equal(clipboard, 'origin/main')
+
+await context(treeItem(/v1\.0/))
+for (const label of [/检出|Checkout/i, /新建分支/, /删除/]) menuItem(label)
+await click(menuItem(/删除/))
+if (ui.getState().confirm) await confirm(false)
+assert.equal(last('tagOp').dir, dir)
+assert.equal(last('tagOp').op, 'delete')
+assert.equal(last('tagOp').name, 'v1.0')
+
+await click(treeItem(/stash@\{0\}|WIP: 保存修改/))
+assert.deepEqual(last('stashOp'), { dir, op: 'show-diff', ref: 'stash@{0}' })
+assert.match(host.textContent, /stash\.patch|old/)
+await context(treeItem(/stash@\{0\}|WIP: 保存修改/))
+for (const label of [/差异|Diff/i, /应用|Apply/i, /弹出|Pop/i, /删除|Drop/i]) menuItem(label)
+await click(menuItem(/应用|Apply/i))
+if (ui.getState().confirm) await confirm(false)
+assert.equal(last('stashOp').dir, dir)
+assert.equal(last('stashOp').op, 'apply')
+assert.equal(last('stashOp').ref, 'stash@{0}')
+
+await context(firstFile())
+await click(menuItem(/丢弃/))
+request = ui.getState().confirm
+assert.ok(request?.danger)
+assert.match(`${request.title} ${request.body}`, /1\s*个?.*运行中|运行中.*1/)
+assert.doesNotMatch(`${request.title} ${request.body}`, /备份|补丁|backup|\.patch/i)
+await confirm()
+
+for (const ownership of ['locked-by-task', 'readonly-managed']) {
+  status = { ...dirty, ownership, readOnlyReason: '保护原因', activeTasks: [{ taskId: 'active', title: '后台任务', status: 'running' }] }
+  await open({ dir, mode: 'working-tree' })
+  assert.match(host.textContent, /保护原因/)
+  for (const label of [/Pull/, /Push/, /全部暂存/, /全部取消暂存/]) assert.equal(button(label).disabled, true, `${ownership}: ${label}`)
+  assert.equal(button(/Fetch/).disabled, false)
+  const syncBefore = count('sync')
+  await click(button(/Fetch/))
+  assert.equal(count('sync'), syncBefore + 1)
+  assert.equal(last('sync').op, 'fetch')
+  assert.equal(last('sync').dir, dir)
+  const draftBefore = count('draft')
+  await click(button(/AI 起草/, query('.gw-wt-commit')))
+  assert.equal(count('draft'), draftBefore + 1)
+  assert.equal(last('draft').dir, dir)
+  const dispatchBefore = count('dispatch')
+  await click(button(/Agent.*审查改动/, query('.gw-wt-commit')))
+  assert.equal(count('dispatch'), dispatchBefore + 1)
+  assert.equal(last('dispatch').action, 'review-changes')
+  assert.equal(last('dispatch').dir, dir)
+  await context(firstFile())
+  await click(menuItem(/定位/))
+  assert.deepEqual(last('revealFile'), { dir, file: 'src/a.txt' })
+  await click(treeItem(/stash@\{0\}|WIP: 保存修改/))
+  assert.deepEqual(last('stashOp'), { dir, op: 'show-diff', ref: 'stash@{0}' })
+  await click(tab(/提交图谱/))
+  await waitFor(() => !!query('.gw-commit-row'), `${ownership} 日志`)
+  await context(commitRow(/合并提交/))
+  await click(menuItem(/Agent.*解释/))
+  assert.equal(last('dispatch').action, 'explain-commit')
+  assert.equal(last('dispatch').dir, dir)
+  assert.equal(last('dispatch').commitSha, head)
+}
+
+status = dirty
+await open({ dir, mode: 'working-tree' })
+const commitPane = () => query('.gw-wt-commit')
+assert.ok(button(/前往 Agent 管理配置 Git 助手/, commitPane()), '未配置预设时应显示 Git 助手引导')
+agents[0] = { ...agents[0], presetId: 'configured-preset' }
+for (const failure of ['unsupported', 'not-found']) {
+  draftMode = failure
+  await open({ dir, mode: 'working-tree' })
+  assert.ok(!all('button', commitPane()).some(node => /前往 Agent 管理配置 Git 助手/.test(textOf(node))), '有预设时不应预先显示引导')
+  await click(button(/AI 起草/, commitPane()))
+  assert.equal(last('draft').dir, dir)
+  assert.ok(button(/前往 Agent 管理配置 Git 助手/, commitPane()), `${failure} 应显示配置引导`)
+  await click(button(/前往 Agent 管理配置 Git 助手/, commitPane()))
+  assert.equal(ui.getState().view, 'agents')
+}
+agents[0] = { ...agents[0], presetId: undefined }
+draftMode = 'success'
+
+pickedDir = ''
+const pickedBefore = pickCount
+await click(button(/添加/))
+assert.equal(pickCount, pickedBefore + 1)
+assert.deepEqual(added, [])
+pickedDir = '/picked-repo'
+await click(button(/添加/))
+assert.equal(pickCount, pickedBefore + 2)
+assert.deepEqual(added, ['/picked-repo'])
+await waitFor(() => last('status') === '/picked-repo', '选中新增仓库')
+await waitFor(() => last('repos')?.includes('/picked-repo'), '记住新增仓库')
+assert.ok(last('repos').includes(dir))
+assert.equal(findText('select', /选择仓库/, host).value, '/picked-repo')
+
+status = dirty
+const originalRect = window.HTMLElement.prototype.getBoundingClientRect
+window.HTMLElement.prototype.getBoundingClientRect = function () {
+  return { x: 0, y: 0, top: 0, left: 0, right: 1000, bottom: 700, width: 1000, height: 700, toJSON: () => ({}) }
+}
+function layoutSnapshot() {
+  const instances = new Map()
+  const result = new Map()
+  for (const node of [document.documentElement, document.body, ...all('*')].filter(element => element instanceof window.HTMLElement)) {
+    const kind = `${node.tagName}:${node.getAttribute('class') || ''}`
+    const index = instances.get(kind) || 0
+    instances.set(kind, index + 1)
+    result.set(`${kind}:${index}`, node.getAttribute('style') || '')
+  }
+  return result
+}
+const changedLayoutKeys = (before, after) => [...before.keys()].filter(name => after.has(name) && before.get(name) !== after.get(name)
+  && /width|height|flex|grid|--/i.test(`${before.get(name)} ${after.get(name)}`))
+const layoutMatches = (actual, expected, keys) => keys.every(name => actual.get(name) === expected.get(name))
+const storageSnapshot = () => JSON.stringify(Object.keys(window.localStorage).sort().map(name => [name, window.localStorage.getItem(name)]))
+const splitCases = [
+  { name: '侧栏', mode: 'working-tree', selector: '.gw-splitter-v', index: 0 },
+  { name: '主区和 Diff', mode: 'working-tree', selector: '.gw-splitter-h', index: 0 },
+  { name: '文件表和 Commit', mode: 'working-tree', selector: '.gw-splitter-v', index: 1 },
+  { name: '图谱和提交详情', mode: 'log', selector: '.gw-splitter-v', index: 1 },
+  { name: 'Output 高度', mode: 'working-tree', selector: '.gw-splitter-h', index: 1, output: true }
+]
+async function prepareSplit(test) {
+  await open({ dir, mode: test.mode })
+  await waitFor(() => test.mode === 'log' ? !!query('.gw-commit-row') : !!query('.gw-wt-commit'), `${test.name} 布局`)
+  if (test.output) await click(button(/Output/))
+  const node = all(test.selector)[test.index]
+  assert.ok(node, `缺少分割条：${test.name}`)
+  return node
+}
+async function drag(splitter) {
+  const event = (type, x, y) => {
+    const EventType = type.startsWith('pointer') ? window.PointerEvent : window.MouseEvent
+    const result = new EventType(type, { bubbles: true, cancelable: true, button: 0, buttons: type.endsWith('up') ? 0 : 1, clientX: x, clientY: y, pointerId: 1 })
+    if (result.pointerId === undefined) Object.defineProperty(result, 'pointerId', { value: 1 })
+    return result
+  }
+  await act(async () => {
+    splitter.dispatchEvent(event('pointerdown', 350, 350))
+    splitter.dispatchEvent(event('mousedown', 350, 350))
+    splitter.dispatchEvent(event('pointermove', 430, 430))
+    window.dispatchEvent(event('mousemove', 430, 430))
+    splitter.dispatchEvent(event('pointerup', 430, 430))
+    window.dispatchEvent(event('mouseup', 430, 430))
+  })
+}
+for (const test of splitCases) {
+  let splitter = await prepareSplit(test)
+  const beforeLayout = layoutSnapshot()
+  const beforeStorage = storageSnapshot()
+  await drag(splitter)
+  await waitFor(() => changedLayoutKeys(beforeLayout, layoutSnapshot()).length > 0, `${test.name} 拖动生效`)
+  await waitFor(() => storageSnapshot() !== beforeStorage, `${test.name} 持久化`)
+  const draggedLayout = layoutSnapshot()
+  const changedKeys = changedLayoutKeys(beforeLayout, draggedLayout)
+  const draggedStorage = storageSnapshot()
+  splitter = await prepareSplit(test)
+  assert.equal(storageSnapshot(), draggedStorage, `${test.name} 重挂载不应丢失设置`)
+  await waitFor(() => layoutMatches(layoutSnapshot(), draggedLayout, changedKeys), `${test.name} 重挂载恢复拖动尺寸`)
+  await act(async () => { splitter.dispatchEvent(new window.MouseEvent('dblclick', { bubbles: true, cancelable: true, detail: 2 })) })
+  await waitFor(() => storageSnapshot() !== draggedStorage, `${test.name} 双击复位持久化`)
+  await waitFor(() => layoutMatches(layoutSnapshot(), beforeLayout, changedKeys), `${test.name} 双击恢复默认尺寸`)
+  const resetStorage = storageSnapshot()
+  await prepareSplit(test)
+  assert.equal(storageSnapshot(), resetStorage, `${test.name} 复位应持久化`)
+  await waitFor(() => layoutMatches(layoutSnapshot(), beforeLayout, changedKeys), `${test.name} 重挂载保持复位尺寸`)
+}
+window.HTMLElement.prototype.getBoundingClientRect = originalRect
+
+status = { ...clean, conflictFiles: ['conflicted.txt'] }
+await open({ dir })
+assert.ok(selectedTab(tab(/工作区变更/)), '仅存在冲突文件时也应默认进入工作区变更')
+status = clean
+await open({ dir, mode: 'working-tree' })
+assert.ok(selectedTab(tab(/工作区变更/)), '显式工作区模式不应被干净状态覆盖')
+status = dirty
+await open({ dir, mode: 'log' })
+assert.ok(selectedTab(tab(/提交图谱/)), '显式图谱模式不应被脏状态覆盖')
+await open({ dir, mode: 'working-tree' })
+draftMode = 'pending'
+await click(button(/AI 起草/, commitPane()))
+await click(button(/停止/, commitPane()))
+assert.equal(last('cancel'), last('draft').opId)
+await act(async () => { releaseDraft(ok({ message: '过期草稿', via: 'backend-cli', durationMs: 10, agentName: 'Git 助手' })) })
+assert.notEqual(query('.gw-wt-commit textarea').value, '过期草稿')
+draftMode = 'success'
+
+await open({ dir, mode: 'integrations', focusTaskId: 'source', focusBranch: 'topic', focusFile: 'review.txt' })
+assert.ok(selectedTab(tab(/集成分支审查/)))
+await waitFor(() => last('diff')?.scope === 'range', '集成分支 Diff')
+assert.deepEqual(last('diff'), { dir, scope: 'range', baseRef: head, targetRef: firstParent, file: 'review.txt' })
+assert.match(host.textContent, /AD-42/)
+await click(button(/合入当前分支/))
+if (ui.getState().confirm) await confirm(false)
+assert.deepEqual(last('merge'), { taskId: 'source', expectedSourceBranch: 'topic', expectedTargetBranch: 'main',
+  expectedSourceSha: firstParent, expectedTargetSha: head, strategy: 'abort-on-conflict' })
+
+status = { ...dirty, conflictKind: 'merge', conflictFiles: ['src/a.txt'] }
+await open({ dir, mode: 'working-tree', focusFile: 'src/a.txt' })
+assert.match(query('.gw-conflict').textContent, /merge.*a\.txt/)
+await click(button(/采用己方/))
+assert.deepEqual(last('adopt'), { dir, file: 'src/a.txt', side: 'ours', markResolved: true })
+await click(button(/中止恢复/))
+await confirm()
+assert.deepEqual(last('abort'), { dir, kind: 'merge' })
+status = dirty
+
+const originalNow = Date.now
 try {
-  const later = now() + 3500
+  const later = originalNow() + 3500
   Date.now = () => later
   const beforeFocus = reads
-  await act(async () => { window.dispatchEvent(new Event('focus')); window.dispatchEvent(new Event('focus')) })
+  await act(async () => { window.dispatchEvent(new window.Event('focus')); window.dispatchEvent(new window.Event('focus')) })
   assert.equal(reads, beforeFocus + 1)
-} finally { Date.now = now }
+} finally { Date.now = originalNow }
 
-const originalDiff = api.diff
-api.diff = request => request.file === 'b.txt' ? new Promise(resolve => { releaseDiff = resolve }) : originalDiff(request)
-await click(button('b.txt'))
-assert.equal(query('.gw-path[title="b.txt"]').getAttribute('aria-pressed'), 'true')
-assert.equal(query('.gw-path[title="a.txt"]').getAttribute('aria-pressed'), 'false')
-await click(button('indexed.txt'))
-await act(async () => releaseDiff(ok({ ...patch, file: 'b.txt' })))
-assert.equal(query('.gw-diffbar strong').textContent, 'indexed.txt')
-api.diff = originalDiff
-for (const ownership of ['readonly-managed', 'locked-by-task']) {
-  status = { ...status, ownership, readOnlyReason: '保护原因', activeTasks: [{ taskId: 'active', title: '正在运行', status: 'running' }] }
-  await refresh()
-  assert.match(host.textContent, /保护原因.*正在运行/)
-  for (const label of ['Fetch', 'Pull', 'Push', '全部暂存', '全部取消暂存', 'AI 起草', '让 Agent 按逻辑']) assert.ok(button(label).disabled, label)
-  assert.ok(query('textarea').disabled)
-}
-status = { ...status, ownership: 'writable-main', activeTasks: [], readOnlyReason: undefined }
-await refresh()
-const target = { dir, mode: 'integrations', focusTaskId: 'source', focusBranch: 'topic', focusFile: 'review.txt' }
-await act(async () => ui.openGit(target))
-assert.match(query('.gw-review').textContent, /AD-42.*只读托管/)
-assert.deepEqual(last('diff'), { dir, file: 'review.txt', scope: 'range', baseRef: head, targetRef: source })
-const before = reads
-await click(button('合入当前分支'))
-assert.ok(reads > before)
-assert.equal(query('.gw-review .gw-path').getAttribute('aria-pressed'), 'true')
-assert.deepEqual(last('merge'), { taskId: 'source', expectedSourceBranch: 'topic', expectedTargetBranch: 'main', expectedSourceSha: source, expectedTargetSha: head, strategy: 'abort-on-conflict' })
-mergeCode = 'dirty-worktree'
-await click(button('合入当前分支'))
-await click(button('去工作区提交清理'))
-assert.equal(query('.gw-workspace').hidden, false)
-mergeCode = 'conflict'
-await act(async () => ui.openGit(target))
-await click(button('合入当前分支'))
-assert.match(query('.gw-review').textContent, /a.txt/)
-await input(query('.gw-review [aria-label="执行 Agent"]'), 'dev')
-await click(button('保留冲突并派 Agent'))
-assert.equal(last('merge').conflictAgentId, 'dev')
-assert.equal(last('dispatch').action, 'review-changes')
-assert.equal(opened.at(-1), 'resolver')
-assert.match(ui.getState().toasts.at(-1).text, /处理冲突/)
-await act(async () => ui.openGit({ dir, mode: 'working-tree', focusFile: 'a.txt' }))
-assert.match(query('.gw-conflict').textContent, /merge.*a.txt/)
-assert.equal(query('.gw-workspace').hidden, false)
-await click(button('采用己方'))
-assert.deepEqual(last('adopt'), { dir, file: 'a.txt', side: 'ours', markResolved: true })
-await click(button('中止恢复'))
-assert.equal(ui.getState().confirm.danger, true)
-await act(async () => ui.confirmHost.respond(true))
-assert.equal(last('abort').kind, 'merge')
-const entry = { repoDir: dir, id: '2', ts: 2, cmd: 'git status', ok: true, durationMs: 12, stdout: 'hello', stderr: 'Authorization: Basic secret' }
-await act(async () => { listeners.output(entry); listeners.output({ ...entry, id: '1', ts: 1, cmd: 'git diff' }) })
-assert.match(query('.gw-output').textContent, /git status.*12 ms/)
-await click(button('Output'))
+const entry = { repoDir: dir, id: 'output-1', ts: 2, cmd: 'git status', ok: true, code: 0, durationMs: 12,
+  stdout: 'hello', stderr: 'Authorization: Basic secret' }
+await act(async () => { emit('output', entry) })
+assert.match(query('.gw-output').textContent, /git status/)
+await click(button(/Output/))
 assert.doesNotMatch(query('.gw-output').textContent, /secret/)
-assert.match(query('.gw-output details').textContent, /hello/)
-await click(button('打开备份补丁目录'))
-assert.equal(last('backups'), dir)
-let releaseStatus
-api.status = repo => repo === '/slow' ? new Promise(resolve => { releaseStatus = resolve }) : Promise.resolve(ok(status))
-await act(async () => ui.openGit({ dir: '/slow' }))
-await act(async () => ui.openGit({ dir, mode: 'working-tree', focusFile: 'indexed.txt' }))
-await act(async () => releaseStatus(ok({ ...status, branch: 'obsolete' })))
-assert.equal(query('.gw-head strong').textContent, 'main')
-assert.equal(last('diff').file, 'indexed.txt')
-await act(async () => app.unmount())
-assert.deepEqual(listeners, {})
+assert.match(query('.gw-output').textContent, /hello/)
+
+const refsMethod = api.refs
+delete api.refs
+await open({ dir, mode: 'working-tree' })
+assert.ok(fileRow(/a\.txt/), '旧 preload 缺少 refs 时仍应显示工作区')
+api.refs = refsMethod
+const legacyProps = { recentWorkspaces: props.recentWorkspaces, tasks: props.tasks, onOpenTask: props.onOpenTask }
+await render(GitWorkbenchView, legacyProps)
+pickedDir = '/legacy-repo'
+await click(button(/添加/))
+await waitFor(() => last('status') === '/legacy-repo', '旧接口未传 onAddWorkspace 时仍可添加')
+assert.deepEqual(added, ['/picked-repo'])
+await act(async () => { app.unmount() })
+assert.equal(listeners.output.size, 0)
+assert.equal(listeners.changed.size, 0)
 window.close()
-console.log('Git workbench smoke passed: parsers, diff, ownership, commit, cancellation, dispatch, merge, conflict, output, legacy preload')
+console.log('Git workbench smoke passed: parsers, graph, selection, menus, hunk actions, ownership, splits, workspaces and legacy behavior')
