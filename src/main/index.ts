@@ -1,7 +1,6 @@
 // AgentDeck 主进程入口
-import { app, BrowserWindow, Menu, Notification, Tray, dialog, ipcMain, nativeTheme, net, screen, shell } from 'electron'
+import { app, BrowserWindow, Menu, Notification, Tray, ipcMain, nativeTheme, net, screen, shell } from 'electron'
 import { GitWorkbenchService } from './git-ui'
-import { inspectWorkspace, WorkspaceApprovals } from './git-ui/workspace-approvals'
 import { createGitAiReadOnlyBackends } from './git-ui/ai'
 import { sharedPathKey } from '../shared/path-key'
 import { isTerminalTaskStatus } from '../shared/taskflow'
@@ -1043,69 +1042,15 @@ const initMain = async (): Promise<void> => {
 
     subscriptionManager = createElectronSubscriptionManager()
 
-    const allowedWorkspacesFile = path.join(app.getPath('userData'), 'git-allowed-workspaces.json')
-    const approved = new WorkspaceApprovals(allowedWorkspacesFile)
-    const loaded = approved.load()
+    const pickedWorkspaces = new Map<string, string>()
     const rememberPickedWorkspace = async (dir: string) => {
-      const binding = await inspectWorkspace(dir)
-      await loaded
-      if (binding && await approved.approve(binding)) declined.delete(sharedPathKey(dir))
+      pickedWorkspaces.set(sharedPathKey(dir), dir)
     }
-    const declined = new Set<string>()
-    let recentDirsInFlight: Promise<string[]> | null = null
-    const recentDirs = async (requested?: string) => {
-      await loaded
-      if (requested) return approved.list(requested)
-      if (recentDirsInFlight) return recentDirsInFlight
-      recentDirsInFlight = (async () => {
-        const window = mainWindow
-        if (!window || window.isDestroyed()) return approved.list()
-        const stored: unknown = await window.webContents.executeJavaScriptInIsolatedWorld(1001, [{
-          code: `(() => {
-            const list = JSON.parse(localStorage.getItem('agentdeck:recent-workspaces') || '[]');
-            const cur = localStorage.getItem('agentdeck:workspace-dir') || '';
-            return [...(Array.isArray(list) ? list : []), ...(cur ? [cur] : [])];
-          })()`
-        }]).catch(() => [])
-        const dirs: string[] = []
-        const seen = new Set<string>()
-        if (Array.isArray(stored)) {
-          for (const dir of stored) {
-            if (typeof dir !== 'string' || !path.isAbsolute(dir) || /[\x00-\x1f]/.test(dir)) continue
-            const k = sharedPathKey(dir)
-            if (seen.has(k)) continue
-            seen.add(k)
-            dirs.push(dir)
-            if (dirs.length >= 16) break
-          }
-        }
-        const allowed = new Set((await approved.list()).map(sharedPathKey))
-        const unbound = dirs.filter(dir => {
-          const k = sharedPathKey(dir)
-          return !allowed.has(k) && !declined.has(k)
-        })
-        const bindings = (await Promise.all(unbound.map(inspectWorkspace))).filter(item => item !== undefined)
-        if (bindings.length) {
-          const { response } = await dialog.showMessageBox(window, {
-            type: 'question',
-            message: '允许 Git 工作台访问以下本地工作区？',
-            detail: bindings.map(item => `${item.dir} → ${item.commonDir || item.realDir}`).join('\n'),
-            buttons: ['允许并记住', '暂不允许'],
-            defaultId: 0,
-            cancelId: 1
-          })
-          for (const binding of bindings) {
-            if (response === 0) await approved.approve(binding)
-            else declined.add(sharedPathKey(binding.dir))
-          }
-        }
-        return approved.list()
-      })().finally(() => { recentDirsInFlight = null })
-      return recentDirsInFlight
-    }
+    const recentDirs = () => [...pickedWorkspaces.values()]
     gitWorkbench = new GitWorkbenchService({
       store, issueStore, runner, userData: app.getPath('userData'), recentDirs,
-      isWorkspaceBlocked: dir => approved.isRevoked(dir) || declined.has(sharedPathKey(dir)),
+      trashItem: file => shell.trashItem(file),
+      showItemInFolder: file => shell.showItemInFolder(file),
       openPath: dir => shell.openPath(dir),
       ai: {
         get agents() { return agents },

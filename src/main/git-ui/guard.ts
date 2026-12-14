@@ -12,7 +12,7 @@ export class GuardError extends Error {
   constructor(readonly code: GitUiErrorCode, message: string) { super(message) }
 }
 
-function denied(): never { throw new GuardError('dir-not-allowed', '目录未授权或工作树已被回收') }
+function denied(): never { throw new GuardError('dir-not-allowed', '目录无效或工作树已被回收') }
 
 const same = (first: string, second: string) => key(first) === key(second)
 const inside = (root: string, child: string) => same(root, child) || key(child).startsWith(key(root) + path.sep)
@@ -31,63 +31,45 @@ export async function detectConflict(gitDir: string): Promise<GitConflictKind | 
   return undefined
 }
 
-export function boundDirs(tasks: Task[], recent: readonly string[]): string[] {
-  const dirs = new Map<string, string>()
-  for (const dir of [...recent, ...tasks.flatMap(task => [task.worktree?.repoDir, task.workdir, task.worktree?.path])]) {
-    if (dir && path.isAbsolute(dir)) dirs.set(key(dir), dir)
-  }
-  return [...dirs.values()]
-}
-
 export type RepoContext = ReadContext & { gitDir: string }
 
-export async function guardDirectory(deps: IntegrationDeps, requested: string, recent: readonly string[], tasks = deps.store.list(), blocked?: (dir: string) => boolean): Promise<RepoContext> {
-  if (!path.isAbsolute(requested) || /[\0\r\n]/.test(requested)) denied()
-  const allowed = boundDirs(tasks, recent).filter(dir => !blocked?.(dir))
+export function validDirectoryPath(dir: string): boolean {
+  return typeof dir === 'string' && path.isAbsolute(dir) && !/[\x00-\x1f\x7f]/.test(dir)
+    && !/^[\\/]{2}[?.](?:[\\/]|$)/.test(dir)
+    && !dir.split(/[\\/]/).some(part => part === '..' || part.replace(/[. ]+$/, '').toLowerCase() === '.git')
+}
+
+export async function guardDirectory(deps: IntegrationDeps, requested: string, tasks = deps.store.list()): Promise<RepoContext> {
+  if (!validDirectoryPath(requested)) denied()
   const target = path.resolve(requested)
-  const parent = path.dirname(path.dirname(target))
-  const managedChild = same(path.dirname(target), path.join(parent, '.agentdeck-worktrees'))
-  const anchor = managedChild ? parent : target
-  if (blocked?.(anchor) || blocked?.(target)) denied()
-  const exact = allowed.find(dir => same(dir, target))
-  const candidate = recent.find(dir => same(dir, target) || inside(anchor, dir)) || exact || allowed.find(dir => inside(anchor, dir))
-  if (!candidate) denied()
   const real = await realpath(target).catch(denied)
-  const explicit = recent.some(dir => same(dir, candidate))
-  if (!explicit && (!same(real, target) || !same(await realpath(candidate).catch(denied), candidate))) denied()
-  if (managedChild && !same(real, path.join(await realpath(parent), '.agentdeck-worktrees', path.basename(target)))) denied()
-  if (!same(candidate, target)) {
-    const probe = await runGitStream(candidate, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
-    if (!probe.ok || probe.truncated || !same(await realpath(probe.stdout.trimEnd()).catch(denied), path.join(await realpath(anchor), '.git'))) denied()
+  if (!validDirectoryPath(real) || !(await lstat(real).catch(denied)).isDirectory()) denied()
+  for (const candidate of [target, real]) {
+    if (!managed(candidate)) continue
+    const parent = path.dirname(path.dirname(candidate))
+    if (managed(parent) || !same(path.dirname(candidate), path.join(parent, '.agentdeck-worktrees'))
+      || !same(real, path.join(await realpath(parent).catch(denied), '.agentdeck-worktrees', path.basename(candidate)))) denied()
   }
   const probe = await runGitStream(real, ['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir', '--absolute-git-dir'])
   if (!probe.ok) {
-    if (!explicit || !exact || managed(real)) denied()
+    if (managed(real)) denied()
     return { dir: real, repoDir: real, gitDir: '', ownership: 'not-a-repo', activeTasks: [], pendingIntegrationCount: 0, git: async () => denied() }
   }
-  const paths = probe.stdout.trimEnd().split(/\r?\n/)
+  const paths = probe.stdout.replace(/\r?\n$/, '').split(/\r?\n/)
   if (probe.truncated || paths.length !== 3 || !paths.every(item => path.isAbsolute(item))) denied()
-  const [dir, common, gitDir] = await Promise.all(paths.map(item => realpath(item)))
+  const [dir, common, gitDir] = await Promise.all(paths.map(item => realpath(item))).catch(denied)
   const repoDir = path.dirname(common)
   if (!inside(dir, real) || !same(common, path.join(repoDir, '.git')) || !inside(common, gitDir)) denied()
   const linked = !same(dir, repoDir)
-  if (blocked?.(repoDir)) denied()
-  if (!explicit) {
-    const binding = tasks.find(task => task.worktree
-      ? same(task.worktree.repoDir, repoDir) && (same(candidate, repoDir) || same(candidate, task.worktree.path))
-      : same(task.workdir, candidate) && inside(repoDir, candidate) && !managed(candidate))
-    if (!binding || !same(common, path.join(linked ? parent : dir, '.git'))) denied()
-    const recorded = binding.worktree?.createdAt ?? binding.createdAt
-    const metadata = await Promise.all([lstat(repoDir), lstat(common), lstat(candidate)]).catch(denied)
-    if (!recorded || metadata.some(item => !item.isDirectory() || Math.floor(item.birthtimeMs) > recorded)) denied()
-  }
-  const owner = tasks.find(task => task.worktree && same(task.worktree.path, dir) && task.worktree.cleanupStatus !== 'removed')
-  if (linked || managed(dir)) {
-    if (!same(path.dirname(dir), path.join(repoDir, '.agentdeck-worktrees')) || worktreeInPool(repoDir, dir)) denied()
+  const owners = tasks.filter(task => task.worktree && same(task.worktree.path, dir) && task.worktree.cleanupStatus !== 'removed')
+  const owner = owners.find(task => task.worktree?.cleanupStatus !== 'pooled')
+  if (managed(real) && (!linked || !same(real, dir) || !same(path.dirname(dir), path.join(repoDir, '.agentdeck-worktrees')))) denied()
+  if (linked || owners.length) {
+    if (worktreeInPool(repoDir, dir)) denied()
     const registered = await runGitStream(repoDir, ['worktree', 'list', '--porcelain', '-z'])
     if (!registered.ok || registered.truncated || !registered.stdout.split('\0').some(row => row.startsWith('worktree ') && same(row.slice(9), dir))) denied()
     const current = await worktreeOwnerTaskId(dir)
-    if (current === WORKTREE_POOL_OWNER || (!current && owner?.worktree?.cleanupStatus === 'pooled')) denied()
+    if (current === WORKTREE_POOL_OWNER || (!current && owners.some(task => task.worktree?.cleanupStatus === 'pooled'))) denied()
   }
   const badge = (task: Task) => ({
     taskId: task.id, title: task.title, status: task.status, gitOperation: !!task.gitOperation,
@@ -102,15 +84,18 @@ export async function guardDirectory(deps: IntegrationDeps, requested: string, r
     if (integration && integration.mode !== 'merged_to_base' && root && inside(repoDir, root)) {
       pendingIntegrationCount += integration.pendingBranches?.length || (integration.branch && isIntegrationBranch(integration.branch) ? 1 : 0)
     }
-    if (!(task.status === 'running' || task.status === 'queued' || task.gitOperation)) continue
+    if (task.status === 'queued' || (task.status !== 'running' && !task.gitOperation)) continue
     const effective = workdir && await realpath(workdir).catch(() => workdir)
-    if ((effective && inside(dir, effective) && (linked || !managed(effective))) || (task.gitOperation && root && inside(dir, root))) activeTasks.push(badge(task))
+    const bound = task.gitOperation && root && await realpath(root).catch(() => root)
+    if ((bound && inside(repoDir, bound)) || (task.status === 'running' && !task.worktree && effective && inside(dir, effective) && !managed(effective))) {
+      activeTasks.push(badge(task))
+    }
   }
   const head = (await readFile(path.join(gitDir, 'HEAD'), 'utf8')).trim()
   const readOnly = linked || managed(dir) || !!owner || isIntegrationBranch(head.replace(/^ref: refs\/heads\//, ''))
   return {
     dir, repoDir, gitDir, pendingIntegrationCount, activeTasks,
-    ownership: readOnly ? 'readonly-managed' : activeTasks.length ? 'locked-by-task' : 'writable-main',
+    ownership: readOnly ? 'readonly-managed' : activeTasks.some(task => task.gitOperation === true) ? 'locked-by-task' : 'writable-main',
     ...(owner ? { managedTask: { ...badge(owner), branch: owner.worktree?.branch } } : {}),
     conflictKind: await detectConflict(gitDir),
     git: (args, options) => runGitStream(dir, args, { ...options, repoDir, output: deps.output })

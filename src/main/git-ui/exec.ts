@@ -5,6 +5,8 @@ import type { GitOutputEntry } from '../../shared/git-ui'
 import type { GitOutput } from './output'
 
 export interface GitStreamOptions {
+  input?: string | Buffer
+  captureBuffer?: boolean
   maxBytes?: number
   signal?: AbortSignal
   output?: GitOutput
@@ -16,6 +18,7 @@ export interface GitStreamOptions {
 }
 
 export interface GitStreamResult {
+  stdoutBuffer?: Buffer
   ok: boolean
   code: number | null
   stdout: string
@@ -147,6 +150,7 @@ export function runGitStream(cwd: string, args: string[], options: GitStreamOpti
     let stdoutLogCapped = false
     let stderrLogCapped = false
     const stdout: string[] = []
+    const stdoutBuffers: Buffer[] = []
     const stderr: string[] = []
     const stdoutDecoder = new StringDecoder('utf8')
     const stderrDecoder = new StringDecoder('utf8')
@@ -201,6 +205,7 @@ export function runGitStream(cwd: string, args: string[], options: GitStreamOpti
       const available = Math.max(0, maxBytes - captured)
       const retained = chunk.subarray(0, available)
       captured += retained.length
+      if (isStdout && options.captureBuffer) stdoutBuffers.push(Buffer.from(retained))
       addText((isStdout ? stdoutDecoder : stderrDecoder).write(retained), isStdout)
       if (retained.length < chunk.length && !truncated) {
         truncated = true
@@ -235,6 +240,7 @@ export function runGitStream(cwd: string, args: string[], options: GitStreamOpti
       publish(code, ok)
       resolve({
         ok, code, stdout: stdout.join(''), stderr: stderr.join(''), truncated, cancelled,
+        ...(options.captureBuffer ? { stdoutBuffer: Buffer.concat(stdoutBuffers) } : {}),
         ...(outputId ? { outputId } : {})
       })
     }
@@ -251,8 +257,12 @@ export function runGitStream(cwd: string, args: string[], options: GitStreamOpti
         ...(process.platform === 'win32' ? ['-c', 'core.fscache=true', '-c', 'core.longpaths=true'] : [])
       ] : []
       child = spawn('git', ['-C', cwd, ...perfArgs, ...args], {
-        env: gitEnv(options), windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe']
+        env: gitEnv(options), windowsHide: true, detached: process.platform !== 'win32', stdio: [options.input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe']
       })
+      if (options.input !== undefined && child.stdin) {
+        child.stdin.on('error', () => {})
+        child.stdin.end(options.input)
+      }
       child.stdout?.on('data', (chunk: Buffer) => accept(chunk, true))
       child.stderr?.on('data', (chunk: Buffer) => accept(chunk, false))
       child.once('error', (error) => { spawnError = error.message })

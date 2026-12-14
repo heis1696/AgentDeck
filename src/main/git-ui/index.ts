@@ -15,14 +15,18 @@ import { runGitStream } from './exec'
 import { detectConflict, guardDirectory, GuardError, requireWritable, type RepoContext } from './guard'
 import { getIntegrations, mergeIntegration, type IntegrationDeps } from './integration'
 import { withRepoWriteLock } from './lock'
+import { getLog, getCommitDetail, commitOp } from './log'
 import { GitOutput } from './output'
+import { applyHunk } from './patch'
+import { getRefs, branchOp, tagOp, stashOp, ignoreFiles, revealFile } from './refs'
 import { getStatus, listRepos } from './status'
 import { sync } from './sync'
 
 export interface GitWorkbenchDeps extends Omit<IntegrationDeps, 'output'> {
   userData: string
-  recentDirs: (requested?: string) => readonly string[] | Promise<readonly string[]>
-  isWorkspaceBlocked?: (dir: string) => boolean
+  recentDirs: () => readonly string[] | Promise<readonly string[]>
+  trashItem: (file: string) => Promise<void>
+  showItemInFolder: (file: string) => void
   openPath: (dir: string) => Promise<string>
   ai: Omit<GitAiDeps, 'git'>
 }
@@ -85,7 +89,7 @@ export class GitWorkbenchService implements GitUiBridge {
   }
 
   private async context(dir: string) {
-    const ctx = await guardDirectory(this.ports, dir, await this.deps.recentDirs(dir), undefined, this.deps.isWorkspaceBlocked)
+    const ctx = await guardDirectory(this.ports, dir)
     if (ctx.ownership === 'not-a-repo') throw new GuardError('not-a-repo', '当前目录不是 Git 仓库')
     return ctx
   }
@@ -99,9 +103,7 @@ export class GitWorkbenchService implements GitUiBridge {
       for (const dir of candidates) if (dir && !isManagedWorktreePath(dir)) dirs.set(sharedPathKey(dir), dir)
       const contexts: RepoContext[] = []
       for (const dir of dirs.values()) {
-        try { contexts.push(await guardDirectory(this.ports, dir, recent, tasks, this.deps.isWorkspaceBlocked)) } catch (error) {
-          if (!(error instanceof GuardError && error.code === 'dir-not-allowed')) throw error
-        }
+        try { contexts.push(await guardDirectory(this.ports, dir, tasks)) } catch { continue }
       }
       return listRepos(contexts)
     })
@@ -152,10 +154,10 @@ export class GitWorkbenchService implements GitUiBridge {
     action: (write: WriteContext, ctx: RepoContext) => Promise<GitUiResult<T>>) {
     return this.run(async () => {
       const initial = await this.context(input.dir)
-      requireWritable(initial)
+      if (reason !== 'fetch') requireWritable(initial)
       return withRepoWriteLock(initial.dir, async () => {
         const ctx = await this.context(input.dir)
-        requireWritable(ctx)
+        if (reason !== 'fetch') requireWritable(ctx)
         if (this.disposed || ctx.gitDir !== initial.gitDir) throw new GuardError('cancelled', '仓库已变化或工作台已关闭')
         if (input.expectedHeadSha !== undefined) {
           const head = await ctx.git(['rev-parse', '--verify', '--quiet', 'HEAD'])
@@ -165,7 +167,7 @@ export class GitWorkbenchService implements GitUiBridge {
         }
         const write: WriteContext = {
           git: (args, opts) => runGitStream(ctx.dir, args, { ...opts, output: this.ports.output, repoDir: ctx.repoDir }),
-          backup: (op, content) => this.ports.output.backup(ctx.repoDir, op, content),
+          trashFile: this.deps.trashItem,
           conflictKind: () => detectConflict(ctx.gitDir)
         }
         try { return await action(write, ctx) } finally { this.notifyRepoChanged(ctx.repoDir, reason) }
@@ -196,6 +198,12 @@ export class GitWorkbenchService implements GitUiBridge {
   }
 
   dispatchAgent(input: GitDispatchAgentInput) {
+    if (input.action === 'review-changes' || input.action === 'explain-commit') {
+      return this.run(async () => {
+        const ctx = await this.context(input.dir)
+        return dispatchGitAgent(this.ai(ctx), { ...input, dir: ctx.dir })
+      })
+    }
     return this.write(input, 'dispatch-agent', (_write, ctx) => dispatchGitAgent(this.ai(ctx), { ...input, dir: ctx.dir }))
   }
 
@@ -212,34 +220,19 @@ export class GitWorkbenchService implements GitUiBridge {
     })
   }
 
-  async log(_input: GitLogRequest): Promise<GitUiResult<import('../../shared/git-ui').GitLogData>> {
-    return { ok: false, code: 'unsupported', error: '阶段 2 尚未接入' }
+  log(input: GitLogRequest) { return this.run(async () => getLog(await this.context(input.dir), input)) }
+  commitDetail(input: GitCommitDetailRequest) { return this.run(async () => getCommitDetail(await this.context(input.dir), input)) }
+  refs(dir: string) { return this.run(async () => getRefs(await this.context(dir))) }
+  branchOp(input: GitBranchOpInput) { return this.write(input, 'branch-op', write => branchOp(write, input)) }
+  tagOp(input: GitTagOpInput) { return this.write(input, 'tag-op', write => tagOp(write, input)) }
+  stashOp(input: GitStashOpInput) {
+    if (input.op === 'show-diff') return this.run(async () => stashOp(await this.context(input.dir), input))
+    return this.write(input, 'stash-op', write => stashOp(write, input))
   }
-  async commitDetail(_input: GitCommitDetailRequest): Promise<GitUiResult<import('../../shared/git-ui').GitCommitDetail>> {
-    return { ok: false, code: 'unsupported', error: '阶段 2 尚未接入' }
-  }
-  async refs(_dir: string): Promise<GitUiResult<import('../../shared/git-ui').GitRefsData>> {
-    return { ok: false, code: 'unsupported', error: '阶段 2 尚未接入' }
-  }
-  async branchOp(_input: GitBranchOpInput): Promise<GitUiResult<import('../../shared/git-ui').GitBranchOpData>> {
-    return { ok: false, code: 'unsupported', error: '阶段 2 尚未接入' }
-  }
-  async tagOp(_input: GitTagOpInput): Promise<GitUiResult<import('../../shared/git-ui').GitTagOpData>> {
-    return { ok: false, code: 'unsupported', error: '阶段 2 尚未接入' }
-  }
-  async stashOp(_input: GitStashOpInput): Promise<GitUiResult<import('../../shared/git-ui').GitStashOpData>> {
-    return { ok: false, code: 'unsupported', error: '阶段 2 尚未接入' }
-  }
-  async commitOp(_input: GitCommitOpInput): Promise<GitUiResult<import('../../shared/git-ui').GitCommitOpData>> {
-    return { ok: false, code: 'unsupported', error: '阶段 2 尚未接入' }
-  }
-  async applyHunk(_input: GitApplyHunkInput): Promise<GitUiResult<import('../../shared/git-ui').GitApplyHunkData>> {
-    return { ok: false, code: 'unsupported', error: '阶段 2 尚未接入' }
-  }
-  async ignoreFile(_input: GitIgnoreInput): Promise<GitUiResult<import('../../shared/git-ui').GitIgnoreData>> {
-    return { ok: false, code: 'unsupported', error: '阶段 2 尚未接入' }
-  }
-  async revealFile(_input: GitRevealFileInput): Promise<GitUiResult<import('../../shared/git-ui').GitRevealFileData>> {
-    return { ok: false, code: 'unsupported', error: '阶段 2 尚未接入' }
+  commitOp(input: GitCommitOpInput) { return this.write(input, 'commit-op', write => commitOp(write, input)) }
+  applyHunk(input: GitApplyHunkInput) { return this.write(input, 'apply-hunk', write => applyHunk(write, input)) }
+  ignoreFile(input: GitIgnoreInput) { return this.write(input, 'ignore-file', write => ignoreFiles(write, input)) }
+  revealFile(input: GitRevealFileInput) {
+    return this.run(async () => revealFile(await this.context(input.dir), input, this.deps.showItemInFolder))
   }
 }
