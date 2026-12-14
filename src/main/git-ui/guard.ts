@@ -76,19 +76,37 @@ export async function guardDirectory(deps: IntegrationDeps, requested: string, t
     ...(task.issueId ? { issueId: task.issueId, issueIdentifier: deps.issueStore.get(task.issueId)?.identifier } : {})
   })
   const activeTasks = []
-  let pendingIntegrationCount = 0
+  const pendingBranches = new Set<string>()
   for (const task of tasks) {
     const workdir = task.worktree?.path || task.workdir
     const root = task.worktree?.repoDir || task.workdir
     const integration = task.integration
-    if (integration && integration.mode !== 'merged_to_base' && root && inside(repoDir, root)) {
-      pendingIntegrationCount += integration.pendingBranches?.length || (integration.branch && isIntegrationBranch(integration.branch) ? 1 : 0)
+    if (integration && root && inside(repoDir, root) && !(integration.mode === 'merged_to_base' && !integration.pendingBranches?.length)) {
+      const candidates = integration.pendingBranches?.length
+        ? integration.pendingBranches
+        : integration.branch && isIntegrationBranch(integration.branch) ? [integration.branch] : []
+      for (const branch of candidates) {
+        if (branch) pendingBranches.add(branch)
+      }
     }
     if (task.status === 'queued' || (task.status !== 'running' && !task.gitOperation)) continue
     const effective = workdir && await realpath(workdir).catch(() => workdir)
     const bound = task.gitOperation && root && await realpath(root).catch(() => root)
     if ((bound && inside(repoDir, bound)) || (task.status === 'running' && !task.worktree && effective && inside(dir, effective) && !managed(effective))) {
       activeTasks.push(badge(task))
+    }
+  }
+  let pendingIntegrationCount = 0
+  if (pendingBranches.size > 0) {
+    let refs = await runGitStream(repoDir, ['for-each-ref', '--no-merged', 'HEAD', '--format=%(refname:strip=2)', 'refs/heads/'])
+    if (!refs.ok || refs.truncated) {
+      refs = await runGitStream(repoDir, ['for-each-ref', '--format=%(refname:strip=2)', 'refs/heads/'])
+    }
+    if (refs.ok && !refs.truncated) {
+      const liveBranches = new Set(refs.stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean))
+      for (const branch of pendingBranches) {
+        if (liveBranches.has(branch)) pendingIntegrationCount++
+      }
     }
   }
   const head = (await readFile(path.join(gitDir, 'HEAD'), 'utf8')).trim()

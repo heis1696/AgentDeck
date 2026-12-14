@@ -166,6 +166,28 @@ function taskDetails(deps: IntegrationDeps, task: Task | undefined, taskId: stri
   }
 }
 
+function isActiveTask(task: Task | undefined): boolean {
+  return task?.status === 'running' || task?.status === 'queued'
+}
+
+function taskRecency(task: Task): number {
+  const withUpdated = task as Task & { updatedAt?: number }
+  return withUpdated.updatedAt ?? task.endedAt ?? task.startedAt ?? task.createdAt ?? 0
+}
+
+function isPreferredIntegrationTask(candidate: Task, current: Task): boolean {
+  const candidateActive = isActiveTask(candidate)
+  const currentActive = isActiveTask(current)
+  if (candidateActive !== currentActive) return candidateActive
+  const candidatePhase = candidate.phaseIndex ?? -1
+  const currentPhase = current.phaseIndex ?? -1
+  if (candidatePhase !== currentPhase) return candidatePhase > currentPhase
+  const candidateTime = taskRecency(candidate)
+  const currentTime = taskRecency(current)
+  if (candidateTime !== currentTime) return candidateTime > currentTime
+  return candidate.continuesFrom === current.id && current.continuesFrom !== candidate.id
+}
+
 export async function getIntegrations(deps: IntegrationDeps, repoDir: string): Promise<GitUiResult<GitIntegrationsData>> {
   if (typeof repoDir !== 'string' || !repoDir.trim()) {
     return { ok: false, code: 'bad-request', error: '仓库目录不能为空' }
@@ -239,37 +261,58 @@ export async function getIntegrations(deps: IntegrationDeps, repoDir: string): P
     }
 
     type Candidate = { taskId: string; branch: string; task?: Task; pending: boolean }
-    const integrationCandidates: Candidate[] = []
-    const candidateKeys = new Set<string>()
+    const candidatesByBranch = new Map<string, Candidate>()
     for (const task of repoTasks.values()) {
       const integration = task.integration
       if (!integration) continue
+      if (integration.mode === 'merged_to_base' && !integration.pendingBranches?.length) continue
       const sources = integration.pendingBranches?.length
         ? integration.pendingBranches
         : isIntegrationBranch(integration.branch) && integration.branch ? [integration.branch] : []
       for (const branch of new Set(sources)) {
-        if (!branch) continue
-        integrationCandidates.push({ taskId: task.id, branch, task, pending: true })
-        candidateKeys.add(`${task.id}\0${branch}`)
+        if (!branch || !branches.has(branch)) continue
+        const existing = candidatesByBranch.get(branch)
+        if (!existing?.task || isPreferredIntegrationTask(task, existing.task)) {
+          candidatesByBranch.set(branch, { taskId: task.id, branch, task, pending: true })
+        }
       }
     }
     for (const branch of branches.keys()) {
-      if (!isIntegrationBranch(branch)) continue
+      if (!isIntegrationBranch(branch) || candidatesByBranch.has(branch)) continue
       const taskId = branch.slice('agentdeck/task-'.length)
-      if (candidateKeys.has(`${taskId}\0${branch}`)) continue
-      integrationCandidates.push({ taskId, branch, task: repoTasks.get(taskId), pending: false })
+      candidatesByBranch.set(branch, { taskId, branch, task: repoTasks.get(taskId), pending: false })
     }
+    const integrationCandidates = [...candidatesByBranch.values()]
 
+    const consumedTreeKeys = new Set<string>()
     const integrationItems = await mapLimited(integrationCandidates, async (candidate) => {
       const sourceSha = branches.get(candidate.branch) || ''
       const summary = await summarize(sourceSha)
       let matchingTree = visibleInspected.find((item) => item.branch === candidate.branch && !worktreeInPool(root, item.path))
       if (matchingTree && await worktreeOwnerTaskId(matchingTree.path) !== matchingTree.ownerTaskId) matchingTree = undefined
-      const note = appendNote(candidate.task?.integration?.note,
-        candidate.pending && !sourceSha ? '待合入分支已不存在，请刷新或恢复分支' : undefined,
+      let treeStatus: ParsedPorcelainV2 | undefined
+      if (matchingTree) {
+        const worktreeText = await gitRead(deps, root, matchingTree.path, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all'])
+        if (worktreeInPool(root, matchingTree.path) || await worktreeOwnerTaskId(matchingTree.path) !== matchingTree.ownerTaskId) {
+          matchingTree = undefined
+        } else {
+          const parsed = parsePorcelainV2Z(worktreeText, Number.MAX_SAFE_INTEGER)
+          if (!parsed.branch && !parsed.detached) throw new ReadError('无法读取托管工作树状态', 'git-failed')
+          treeStatus = parsed
+          consumedTreeKeys.add(sharedPathKey(matchingTree.path))
+        }
+      }
+      const activeTask = isActiveTask(candidate.task)
+      const hasWorktreeDirty = Boolean(treeStatus && (isDirty(treeStatus) || treeStatus.conflictFiles.length > 0))
+      if (targetSha && summary.aheadCount === 0 && !hasWorktreeDirty && !activeTask) return undefined
+      const changedFiles = treeStatus ? withWorktreeChanges(summary.changedFiles, treeStatus) : summary.changedFiles
+      const note = appendNote(
+        candidate.task?.integration?.note,
         !candidate.pending && !candidate.task?.integration ? '没有可用于受控合入的任务集成记录' : undefined,
         summary.note,
-        !targetSha ? '当前仓库没有可审查的目标提交' : undefined)
+        targetSha && summary.aheadCount === 0 && hasWorktreeDirty ? '分支提交已合入当前分支，但托管工作树仍有未提交改动' : undefined,
+        !targetSha ? '当前仓库没有可审查的目标提交' : undefined
+      )
       const item: GitIntegrationWorktreeItem = {
         kind: 'integration',
         ...taskDetails(deps, candidate.task, candidate.taskId),
@@ -277,17 +320,20 @@ export async function getIntegrations(deps: IntegrationDeps, repoDir: string): P
         sourceSha,
         targetBranch: status.branch,
         targetSha,
-        ...summary,
+        aheadCount: summary.aheadCount,
+        changedFiles,
         ...(matchingTree ? { worktreePath: matchingTree.path } : {}),
         ...(candidate.task?.integration?.mode ? { mode: candidate.task.integration.mode } : {}),
         ...(note ? { note } : {}),
-        needsMerge: candidate.pending && !!sourceSha && !!targetSha && !!status.branch && !isIntegrationBranch(status.branch),
+        ...(treeStatus?.conflictFiles.length ? { conflictFiles: treeStatus.conflictFiles } : {}),
+        needsMerge: candidate.pending && !!sourceSha && !!targetSha && !!status.branch && !isIntegrationBranch(status.branch) && summary.aheadCount > 0,
         readOnly: true
       }
       return { item, priority: candidate.pending ? 0 : 3 }
     })
 
     const worktreeItems = await mapLimited(visibleInspected, async (tree) => {
+      if (consumedTreeKeys.has(sharedPathKey(tree.path))) return undefined
       if (!tree.ownerTaskId || worktreeInPool(root, tree.path)) return undefined
       if (await commonDirKey(tree.path) !== commonKey || worktreeInPool(root, tree.path)) return undefined
       const worktreeText = await gitRead(deps, root, tree.path, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all'])
@@ -298,6 +344,11 @@ export async function getIntegrations(deps: IntegrationDeps, repoDir: string): P
       const summary = await summarize(sourceSha)
       if (worktreeInPool(root, tree.path) || await worktreeOwnerTaskId(tree.path) !== tree.ownerTaskId) return undefined
       const task = repoTasks.get(tree.ownerTaskId)
+      const activeTask = isActiveTask(task)
+      const changedFiles = withWorktreeChanges(summary.changedFiles, treeStatus)
+      if (!activeTask && targetSha && summary.aheadCount === 0 && changedFiles.length === 0 && !treeStatus.conflictFiles.length) {
+        return undefined
+      }
       const note = appendNote(tree.reason, summary.note, !targetSha ? '当前仓库没有可审查的目标提交' : undefined)
       const item: GitIntegrationWorktreeItem = {
         kind: 'worktree',
@@ -307,7 +358,7 @@ export async function getIntegrations(deps: IntegrationDeps, repoDir: string): P
         targetBranch: status.branch,
         targetSha,
         aheadCount: summary.aheadCount,
-        changedFiles: withWorktreeChanges(summary.changedFiles, treeStatus),
+        changedFiles,
         worktreePath: tree.path,
         ...(task?.integration?.mode ? { mode: task.integration.mode } : {}),
         ...(note ? { note } : {}),
@@ -315,9 +366,10 @@ export async function getIntegrations(deps: IntegrationDeps, repoDir: string): P
         needsMerge: false,
         readOnly: true
       }
-      return { item, priority: task?.status === 'running' || task?.status === 'queued' ? 1 : 2 }
+      return { item, priority: activeTask ? 1 : 2 }
     })
-    const items = [...integrationItems, ...worktreeItems.filter((entry) => entry !== undefined)]
+    const items = [...integrationItems, ...worktreeItems]
+      .filter((entry): entry is NonNullable<typeof entry> => entry !== undefined)
       .filter((entry) => entry.item.kind !== 'worktree' || !entry.item.worktreePath || !worktreeInPool(root, entry.item.worktreePath))
       .sort((left, right) => left.priority - right.priority || left.item.taskId.localeCompare(right.item.taskId) || left.item.branch.localeCompare(right.item.branch))
       .map((entry) => {
