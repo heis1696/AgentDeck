@@ -3953,10 +3953,14 @@ async function mergeBranchesObjectDb(
   repoDir: string,
   targetBranch: string,
   sourceBranch: string,
-  message: string
+  message: string,
+  expectedTargetHead?: string
 ): Promise<{ ok: boolean; conflict: boolean; unsupported: boolean; advanced: boolean; head?: string; message: string }> {
   const targetHead = await branchHead(repoDir, targetBranch)
   const sourceHead = await branchHead(repoDir, sourceBranch)
+  if (expectedTargetHead && targetHead !== expectedTargetHead) {
+    return { ok: false, conflict: false, unsupported: false, advanced: false, message: 'target branch changed before detached merge' }
+  }
   if (!targetHead || !sourceHead) {
     return {
       ok: false,
@@ -4166,11 +4170,12 @@ function classifyPorcelainDirt(stdout: string, nulSeparated = false): { stagedOn
 /**
  * 幻影暂存守卫下的干净副本对齐：把托管 worktree 的 index/工作副本对齐到其检出分支当前 HEAD。
  * 判脏后先 `update-index --refresh` 再重判——刷新成功且残余脏仅在暂存列（index 陈旧，
- * 典型如 update-ref 回指后分支前进而副本停在旧提交）照常 `reset --hard` 对齐；
+ * 典型如 update-ref 回指后分支前进而副本停在旧提交）才考虑 `reset --hard` 对齐；
+ * 提供旧 HEAD 时必须证明 index tree 与旧提交树相同，否则保留现场；
  * 未跟踪或工作副本列有改动 = 领队真实未落盘改动，fail-closed 拒绝对齐；
  * refresh 撞 index.lock（并发）按锁退避重试（400-900ms 抖动 × 2），耗尽 fail-closed。
  */
-export async function realignCleanWorktreeToHead(wtDir: string): Promise<{ ok: boolean; reason?: string }> {
+export async function realignCleanWorktreeToHead(wtDir: string, expectedOldHeadSha?: string): Promise<{ ok: boolean; reason?: string }> {
   if (!wtDir || !fs.existsSync(wtDir)) return { ok: false, reason: 'worktree directory missing' }
   const statusTimeout = await planGitOpTimeout(wtDir, 'status')
   const roEnv = readOnlyGitEnv()
@@ -4191,6 +4196,16 @@ export async function realignCleanWorktreeToHead(wtDir: string): Promise<{ ok: b
     return { ok: false, reason: 'worktree has real uncommitted changes (fail-closed); scene preserved' }
   }
   const mergeTimeout = await planGitOpTimeout(wtDir, 'merge')
+  if (expectedOldHeadSha !== undefined) {
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(expectedOldHeadSha)) {
+      return { ok: false, reason: 'invalid previous HEAD; scene preserved' }
+    }
+    const oldTree = await runGitWithLockRetry(wtDir, ['rev-parse', '--verify', '--quiet', `${expectedOldHeadSha}^{tree}`], 15000, roEnv)
+    const indexTree = await runGitWithLockRetry(wtDir, [...perf, 'write-tree'], statusTimeout, undefined, true)
+    if (!oldTree.ok || !indexTree.ok || !oldTree.stdout.trim() || oldTree.stdout.trim() !== indexTree.stdout.trim()) {
+      return { ok: false, reason: 'index differs from previous HEAD or tree verification failed (fail-closed); scene preserved' }
+    }
+  }
   const reset = await runGitWithLockRetry(wtDir, [...perf, 'reset', '--hard', 'HEAD'], mergeTimeout, undefined, true)
   if (!reset.ok) return { ok: false, reason: `reset failed: ${gitError(reset)}` }
   const verify = await statusOnce()
@@ -4225,11 +4240,22 @@ export async function mergeIntoManagedWorktreeDetached(
   if (!branch) return refuse('refusing detached merge: no branch in owner metadata')
   const head = await branchHead(repoDir, branch)
   if (!head) return refuse(`refusing detached merge: branch ${branch} has no head`)
+  const managedBranch = await probeCurrentBranch(wtDir)
+  const oldHead = await branchHead(wtDir, 'HEAD')
+  if (!managedBranch.ok || managedBranch.branch !== branch || !oldHead || oldHead !== head) {
+    return refuse('refusing detached merge: managed worktree HEAD or branch does not match owner metadata')
+  }
+  const cleanliness = await worktreeDirty(wtDir)
+  if (!cleanliness.ok || cleanliness.dirty) {
+    return refuse('managed copy realignment failed: worktree has uncommitted changes or status is unavailable (fail-closed); scene preserved')
+  }
 
-  const objRes = await mergeBranchesObjectDb(repoDir, branch, sourceBranch, `merge ${sourceBranch} into ${branch} (detached)`)
+  const objRes = await mergeBranchesObjectDb(repoDir, branch, sourceBranch, `merge ${sourceBranch} into ${branch} (detached)`, head)
   if (!objRes.unsupported) {
     if (!objRes.ok) return { ok: false, conflict: objRes.conflict, message: objRes.message }
-    const realigned = await realignCleanWorktreeToHead(wtDir)
+    const realignBranch = await probeCurrentBranch(wtDir)
+    if (!realignBranch.ok || realignBranch.branch !== branch) return refuse('managed worktree branch changed before realignment; scene preserved')
+    const realigned = await realignCleanWorktreeToHead(wtDir, oldHead)
     if (!realigned.ok) {
       return { ok: false, conflict: false, message: `merged into ${branch} via detached worktree, but managed copy realignment failed: ${realigned.reason ?? 'unknown'}` }
     }
@@ -4288,7 +4314,7 @@ export async function mergeIntoManagedWorktreeDetached(
       if (!mergedHead) {
         outcome = { ok: false, conflict: false, message: 'detached merge produced no head' }
       } else {
-        const moved = await runGitWithLockRetry(repoDir, ['update-ref', `refs/heads/${branch}`, mergedHead], 15000, undefined, true)
+        const moved = await runGitWithLockRetry(repoDir, ['update-ref', `refs/heads/${branch}`, mergedHead, head], 15000, undefined, true)
         if (!moved.ok) outcome = { ok: false, conflict: false, message: `update-ref failed: ${gitError(moved)}` }
         else mergedOk = true
       }
@@ -4303,7 +4329,11 @@ export async function mergeIntoManagedWorktreeDetached(
   }
   if (!mergedOk) return withWarning(outcome)
   // 回指后托管副本停在旧提交（index 陈旧形态）：幻影暂存守卫下对齐干净副本
-  const realigned = await realignCleanWorktreeToHead(wtDir)
+  const realignBranch = await probeCurrentBranch(wtDir)
+  if (!realignBranch.ok || realignBranch.branch !== branch) {
+    return withWarning(refuse('managed worktree branch changed before realignment; scene preserved'))
+  }
+  const realigned = await realignCleanWorktreeToHead(wtDir, oldHead)
   if (!realigned.ok) {
     return withWarning({ ok: false, conflict: false, message: `merged into ${branch} via detached worktree, but managed copy realignment failed: ${realigned.reason ?? 'unknown'}` })
   }
@@ -4312,17 +4342,20 @@ export async function mergeIntoManagedWorktreeDetached(
 
 /** 直接把源分支合入目标工作目录当前检出的分支（如用户主工作区的 main）。
  *  fail-closed 守卫：
- *  ① per-path 串行锁防止同仓库并发 merge 踩 index.lock；
+ *  ① per-path 串行锁防止同工作目录并发 merge 踩 index.lock；
  *  ② 必须处于已检出分支（拒绝 detached HEAD）且与 expectedBranch 一致（如指定）；
  *  ③ 源分支已是 HEAD 祖先时零操作短路返回 ok:true, advanced:false；
  *  ④ 目标工作区脏（排除 __pycache__/node_modules/dist/build）或存在未结束 MERGE_HEAD 时拒绝并标 dirty:true，
  *     绝不覆盖或私自提交用户未提交改动；
- *  ⑤ 合并冲突时采集冲突文件清单后立刻 git merge --abort，确保目标工作区保持干净并返回 conflict:true。 */
+ *  ⑤ 合并冲突时采集冲突文件清单；默认中止并核验，按需保留冲突现场供 Agent 处理。 */
 export interface WorkdirMergeResult {
   ok: boolean
   advanced: boolean
   conflict: boolean
   dirty: boolean
+  stale?: boolean
+  abortFailed?: boolean
+  keptConflict?: boolean
   conflictFiles?: string[]
   targetBranch?: string
   headSha?: string
@@ -4332,11 +4365,11 @@ export interface WorkdirMergeResult {
 export async function mergeBranchIntoWorkdir(
   targetDir: string,
   sourceBranch: string,
-  options: { expectedBranch?: string; message?: string } = {}
+  options: { expectedBranch?: string; expectedSourceSha?: string; expectedTargetSha?: string; keepConflict?: boolean; message?: string } = {}
 ): Promise<WorkdirMergeResult> {
   const refuse = (
     message: string,
-    extra: Partial<Pick<WorkdirMergeResult, 'conflict' | 'dirty' | 'conflictFiles' | 'targetBranch' | 'headSha'>> = {}
+    extra: Partial<WorkdirMergeResult> = {}
   ): WorkdirMergeResult => ({
     ok: false,
     advanced: false,
@@ -4349,23 +4382,39 @@ export async function mergeBranchIntoWorkdir(
   if (!sourceBranch.trim()) return refuse('源分支名为空')
   return withWorktreePathLock(targetDir, async () => {
     const branchProbe = await probeCurrentBranch(targetDir)
-    if (!branchProbe.ok || !branchProbe.branch) {
+    if (!branchProbe.ok || !branchProbe.branch || branchProbe.branch === 'HEAD') {
       return refuse(branchProbe.ok ? '目标工作区处于 detached HEAD 状态，无法自动合入分支' : `目标工作区分支不可用：${branchProbe.reason}`)
     }
     const targetBranch = branchProbe.branch
     if (options.expectedBranch && targetBranch !== options.expectedBranch) {
-      return refuse(`当前分支已切换为 ${targetBranch}（期望 ${options.expectedBranch}），停止合入避免合错分支`, { targetBranch })
+      return refuse(`当前分支已切换为 ${targetBranch}（期望 ${options.expectedBranch}），停止合入避免合错分支`, { targetBranch, ...(options.expectedTargetSha !== undefined ? { stale: true } : {}) })
     }
-    if (!(await branchExists(targetDir, sourceBranch))) {
-      return refuse(`源分支不存在：${sourceBranch}`, { targetBranch })
+    const sourceHead = await branchHead(targetDir, sourceBranch)
+    if (!sourceHead) {
+      return refuse(`源分支不存在：${sourceBranch}`, { targetBranch, ...(options.expectedSourceSha !== undefined ? { stale: true } : {}) })
     }
     const headBefore = await branchHead(targetDir, 'HEAD')
-    if (await isBranchAncestor(targetDir, sourceBranch, 'HEAD')) {
-      return { ok: true, advanced: false, conflict: false, dirty: false, targetBranch, ...(headBefore ? { headSha: headBefore } : {}), message: '' }
+    if (!headBefore) return refuse('无法读取目标工作区 HEAD', { targetBranch })
+    if ((options.expectedSourceSha !== undefined && sourceHead !== options.expectedSourceSha)
+      || (options.expectedTargetSha !== undefined && headBefore !== options.expectedTargetSha)) {
+      return refuse('源分支或目标分支已变化，请刷新后重新审查', { targetBranch, stale: true, headSha: headBefore })
     }
     const mergeHeadCheck = await runGitWithLockRetry(targetDir, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], 15000, readOnlyGitEnv())
+    if (!mergeHeadCheck.ok && mergeHeadCheck.code !== 1) {
+      return refuse('无法核验目标工作区的 MERGE_HEAD，请检查后重试', { targetBranch, dirty: true })
+    }
     if (mergeHeadCheck.ok && mergeHeadCheck.stdout.trim()) {
       return refuse(`目标工作区（${targetBranch}）存在未完成的合并（MERGE_HEAD），请先处理后再合入`, { targetBranch, dirty: true, conflict: true })
+    }
+    const refsStillCurrent = async () => {
+      const [branch, source, target] = await Promise.all([
+        probeCurrentBranch(targetDir), branchHead(targetDir, sourceBranch), branchHead(targetDir, 'HEAD')
+      ])
+      return branch.ok && branch.branch === targetBranch && source === sourceHead && target === headBefore
+    }
+    if (await isBranchAncestor(targetDir, sourceHead, headBefore)) {
+      if (!(await refsStillCurrent())) return refuse('源分支或目标分支已变化，请刷新后重新审查', { targetBranch, stale: true })
+      return { ok: true, advanced: false, conflict: false, dirty: false, targetBranch, headSha: headBefore, message: '' }
     }
     const cleanliness = await worktreeDirty(targetDir)
     if (!cleanliness.ok) {
@@ -4376,32 +4425,44 @@ export async function mergeBranchIntoWorkdir(
     }
     const mergeTimeout = await planGitOpTimeout(targetDir, 'merge')
     const commitMsg = options.message?.trim() || `merge ${sourceBranch} into ${targetBranch}`
+    if (!(await refsStillCurrent())) {
+      return refuse('源分支或目标分支已变化，请刷新后重新审查', { targetBranch, stale: true })
+    }
     const merged = await runGitWithLockRetry(
       targetDir,
-      [...gitPerfArgs(), ...AGENT_GIT_IDENTITY, 'merge', '--no-ff', '-m', commitMsg, sourceBranch],
+      [...gitPerfArgs(), ...AGENT_GIT_IDENTITY, 'merge', '--no-ff', '-m', commitMsg, sourceHead],
       mergeTimeout,
       undefined,
       true
     )
     const detail = `${merged.stderr}\n${merged.stdout}`.trim()
     const inMergeAfter = await runGitWithLockRetry(targetDir, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], 15000, readOnlyGitEnv())
+    if (!inMergeAfter.ok && inMergeAfter.code !== 1) {
+      return refuse('无法核验合并状态，请检查工作区和 MERGE_HEAD', { targetBranch, abortFailed: true })
+    }
     const hasMergeHead = inMergeAfter.ok && Boolean(inMergeAfter.stdout.trim())
     const conflict = /conflict|automatic merge failed/i.test(detail) || hasMergeHead
-    if (!merged.ok && conflict) {
-      const unmerged = await runGitWithLockRetry(targetDir, [...gitPerfArgs(), 'diff', '--name-only', '--diff-filter=U'], 15000, readOnlyGitEnv())
+    if (conflict && (!merged.ok || hasMergeHead)) {
+      const unmerged = await runGitWithLockRetry(targetDir, [...gitPerfArgs(), 'diff', '--name-only', '--diff-filter=U', '-z'], 15000, readOnlyGitEnv())
       const conflictFiles = unmerged.ok
-        ? unmerged.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean).slice(0, 30)
+        ? unmerged.stdout.split('\0').filter(Boolean)
         : []
-      await runGitWithLockRetry(targetDir, ['merge', '--abort'], mergeTimeout, undefined, true)
+      if (options.keepConflict && hasMergeHead) {
+        return refuse(`合入 ${targetBranch} 冲突，已保留冲突工作区供 Agent 处理`, { targetBranch, conflict: true, keptConflict: true, conflictFiles })
+      }
+      const aborted = await runGitWithLockRetry(targetDir, ['merge', '--abort'], mergeTimeout, undefined, true)
+      const afterAbort = await runGitWithLockRetry(targetDir, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], 15000, readOnlyGitEnv())
+      const cleanAfterAbort = await worktreeDirty(targetDir)
+      const abortFailed = !aborted.ok || afterAbort.ok || afterAbort.code !== 1 || !cleanAfterAbort.ok || cleanAfterAbort.dirty
       return refuse(
-        conflictFiles.length
+        (conflictFiles.length
           ? `合入 ${targetBranch} 冲突（${conflictFiles.join('、')}）`
-          : `合入 ${targetBranch} 冲突：${detail.slice(0, 300)}`,
-        { targetBranch, conflict: true, ...(conflictFiles.length ? { conflictFiles } : {}) }
+          : `合入 ${targetBranch} 冲突：${detail.slice(0, 300)}`)
+          + (abortFailed ? '；合并中止失败或工作区未恢复，请立即检查 MERGE_HEAD 和工作区' : ''),
+        { targetBranch, conflict: true, ...(conflictFiles.length ? { conflictFiles } : {}), ...(abortFailed ? { abortFailed: true } : {}) }
       )
     }
     if (!merged.ok) {
-      if (hasMergeHead) await runGitWithLockRetry(targetDir, ['merge', '--abort'], mergeTimeout, undefined, true)
       const dirtyErr = /would be overwritten by merge|untracked working tree files would be overwritten/i.test(detail)
       return refuse(detail.slice(0, 400) || `git merge exit ${merged.code ?? 'unknown'}`, { targetBranch, dirty: dirtyErr })
     }

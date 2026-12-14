@@ -4,6 +4,7 @@ import { registerCatalogIpc } from './catalog'
 import { registerExtensionsIpc } from './extensions'
 import { registerFamilyNoteIpc } from './family-notes'
 import { registerGoalIpc } from './goals'
+import { registerGitUiIpc } from './git-ui'
 import { registerMeetingIpc } from './meetings'
 import { registerCouncilIpc } from './councils'
 import { registerIssueIpc } from './issues'
@@ -18,6 +19,7 @@ export type { CreateTaskInput } from './context'
 
 export function registerIpcHandlers(ctx: IpcContext) {
   registerGoalIpc(ctx)
+  registerGitUiIpc(ctx)
   registerMeetingIpc(ctx)
   registerCouncilIpc(ctx)
   registerTaskIpc(ctx)

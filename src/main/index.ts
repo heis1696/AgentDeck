@@ -1,5 +1,9 @@
 // AgentDeck 主进程入口
-import { app, BrowserWindow, Menu, Notification, Tray, ipcMain, nativeTheme, net, screen } from 'electron'
+import { app, BrowserWindow, Menu, Notification, Tray, dialog, ipcMain, nativeTheme, net, screen, shell } from 'electron'
+import { GitWorkbenchService } from './git-ui'
+import { createGitAiReadOnlyBackends } from './git-ui/ai'
+import { sharedPathKey } from '../shared/path-key'
+import { isTerminalTaskStatus } from '../shared/taskflow'
 import fs from 'node:fs'
 import path from 'node:path'
 import { TaskStore } from './store'
@@ -66,6 +70,7 @@ let trayHintShown = false
 let settings: AppSettings
 let store: TaskStore
 let runner: TaskRunner
+let gitWorkbench: GitWorkbenchService | undefined
 let issueStore: IssueStore
 let goalStore: GoalStore
 let goalController!: GoalController
@@ -544,7 +549,13 @@ const initMain = async (): Promise<void> => {
       maxWorkspaceClonesPerLeader: settings.maxWorkspaceClonesPerLeader,
       maxCouncilsPerTask: settings.maxCouncilsPerTask
     }), (task) => notifyTaskChanged(task), {
-      send: (channel, payload) => mainWindow?.webContents.send(channel, payload),
+      send: (channel, payload) => {
+        mainWindow?.webContents.send(channel, payload)
+        if (channel === 'task:updated') {
+          const task = payload as Task
+          if (isTerminalTaskStatus(task.status)) gitWorkbench?.notifyRepoChanged(task.worktree?.repoDir || task.workdir)
+        }
+      },
       onTaskEvent: (taskId, event) => goalController?.onTaskEvent(taskId, event),
       notify: (task, what, body) => {
         try {
@@ -1031,7 +1042,41 @@ const initMain = async (): Promise<void> => {
 
     subscriptionManager = createElectronSubscriptionManager()
 
+    const approved = new Set<string>()
+    const declined = new Set<string>()
+    const recentDirs = async () => {
+      const window = mainWindow
+      if (!window || window.isDestroyed()) return []
+      const stored: unknown = await window.webContents.executeJavaScriptInIsolatedWorld(1001, [{
+        code: `JSON.parse(localStorage.getItem('agentdeck:recent-workspaces') || '[]')`
+      }]).catch(() => [])
+      if (!Array.isArray(stored)) return []
+      const dirs = stored.slice(0, 8).filter((dir): dir is string => typeof dir === 'string' && path.isAbsolute(dir) && !/[\x00-\x1f]/.test(dir))
+      const bound = new Set(store.list().map(task => sharedPathKey(task.worktree?.repoDir || task.workdir)))
+      const unbound = dirs.filter(dir => !bound.has(sharedPathKey(dir)) && !approved.has(dir) && !declined.has(dir))
+      if (unbound.length) {
+        const { response } = await dialog.showMessageBox(window, {
+          type: 'question', message: '允许 Git 工作台访问以下未绑定任务的最近工作区？', detail: unbound.join('\n'),
+          buttons: ['允许本次会话访问', '不允许'], defaultId: 1, cancelId: 1
+        })
+        for (const dir of unbound) (response === 0 ? approved : declined).add(dir)
+      }
+      return dirs.filter(dir => approved.has(dir))
+    }
+    gitWorkbench = new GitWorkbenchService({
+      store, issueStore, runner, userData: app.getPath('userData'), recentDirs,
+      openPath: dir => shell.openPath(dir),
+      ai: {
+        get agents() { return agents },
+        get presets() { return presets },
+        readOnlyBackends: createGitAiReadOnlyBackends(() => ({ nodePath: settings.nodePath, zcodePath: settings.zcodePath })),
+        createTask, enqueueTask: task => runner.enqueue(task)
+      }
+    })
+    gitWorkbench.onOutput(entry => mainWindow?.webContents.send('git-ui:output', entry))
+    gitWorkbench.onChanged(event => mainWindow?.webContents.send('git-ui:changed', event))
     registerIpcHandlers({
+      gitWorkbench,
       getWindow: () => mainWindow,
       get settings() { return settings },
       setSettings: (next) => {
@@ -1135,6 +1180,7 @@ app.on('before-quit', (event) => {
   event.preventDefault()
   if (quitInProgress) return
   quitInProgress = true
+  gitWorkbench?.dispose()
   if (automationTimer) clearInterval(automationTimer)
   if (worktreeMaintenanceTimer) clearInterval(worktreeMaintenanceTimer)
   hotUpdater?.stop()

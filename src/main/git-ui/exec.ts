@@ -1,0 +1,272 @@
+import { spawn, type ChildProcess } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { StringDecoder } from 'node:string_decoder'
+import type { GitOutputEntry } from '../../shared/git-ui'
+import type { GitOutput } from './output'
+
+export interface GitStreamOptions {
+  maxBytes?: number
+  signal?: AbortSignal
+  output?: GitOutput
+  repoDir?: string
+  readOnly?: boolean
+  env?: NodeJS.ProcessEnv
+  backupPath?: string
+  timeoutMs?: number
+}
+
+export interface GitStreamResult {
+  ok: boolean
+  code: number | null
+  stdout: string
+  stderr: string
+  truncated: boolean
+  cancelled: boolean
+  outputId?: string
+}
+
+const DEFAULT_MAX_BYTES = 4 * 1024 * 1024
+const DEFAULT_TIMEOUT_MS = 120_000
+const MAX_LOG_BYTES = 32 * 1024
+const KILL_DEADLINE_MS = 3_000
+const CLOSE_GRACE_MS = 500
+const REPO_ENV_KEYS = new Set([
+  'GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_CEILING_DIRECTORIES', 'GIT_NAMESPACE',
+  'GIT_DISCOVERY_ACROSS_FILESYSTEM', 'GIT_CONFIG', 'GIT_CONFIG_COUNT', 'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM'
+])
+
+function gitEnv(options: GitStreamOptions): NodeJS.ProcessEnv {
+  const env = { ...process.env }
+  for (const [key, value] of Object.entries(options.env ?? {})) {
+    if (process.platform === 'win32') {
+      for (const inherited of Object.keys(env)) {
+        if (inherited.toUpperCase() === key.toUpperCase()) delete env[inherited]
+      }
+    }
+    env[key] = value
+  }
+  for (const key of Object.keys(env)) {
+    const upper = key.toUpperCase()
+    if (REPO_ENV_KEYS.has(upper) || upper.startsWith('GIT_AUTHOR_') || upper.startsWith('GIT_COMMITTER_')
+      || upper.startsWith('GIT_CONFIG_KEY_') || upper.startsWith('GIT_CONFIG_VALUE_')
+      || upper === 'GIT_TERMINAL_PROMPT' || upper === 'GCM_INTERACTIVE' || upper === 'LC_ALL'
+      || (options.readOnly !== false && upper === 'GIT_OPTIONAL_LOCKS')) delete env[key]
+  }
+  env.GIT_TERMINAL_PROMPT = '0'
+  env.GCM_INTERACTIVE = 'never'
+  env.LC_ALL = 'C'
+  if (options.readOnly !== false) env.GIT_OPTIONAL_LOCKS = '0'
+  return env
+}
+
+function killTree(child: ChildProcess): Promise<boolean> {
+  if (!child.pid) return Promise.resolve(false)
+  if (process.platform !== 'win32') {
+    try { process.kill(-child.pid, 'SIGKILL'); return Promise.resolve(true) } catch {
+      try { child.kill('SIGKILL') } catch {}
+      return Promise.resolve(false)
+    }
+  }
+  return new Promise((resolve) => {
+    try {
+      const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' })
+      let finished = false
+      const deadline = setTimeout(() => {
+        try { killer.kill('SIGKILL') } catch {}
+        finish(false)
+      }, KILL_DEADLINE_MS)
+      deadline.unref()
+      const finish = (killed: boolean) => {
+        if (finished) return
+        finished = true
+        clearTimeout(deadline)
+        if (!killed) { try { child.kill('SIGKILL') } catch {} }
+        resolve(killed)
+      }
+      killer.once('error', () => finish(false))
+      killer.once('exit', (code) => finish(code === 0))
+      killer.once('close', (code) => finish(code === 0))
+    } catch {
+      try { child.kill('SIGKILL') } catch {}
+      resolve(false)
+    }
+  })
+}
+
+function appendLog(current: string, text: string): { value: string; capped: boolean } {
+  const available = MAX_LOG_BYTES - Buffer.byteLength(current)
+  if (available <= 0) return { value: current, capped: true }
+  const bytes = Buffer.from(text)
+  if (bytes.length <= available) return { value: current + text, capped: bytes.length === available }
+  return { value: current + new StringDecoder('utf8').write(bytes.subarray(0, available)), capped: true }
+}
+
+function formatCommand(cwd: string, args: string[]): string {
+  return ['git', '-C', cwd, ...args].map((arg) => /[\s"'\\]/.test(arg) ? JSON.stringify(arg) : arg).join(' ')
+}
+
+export function runGitStream(cwd: string, args: string[], options: GitStreamOptions = {}): Promise<GitStreamResult> {
+  const readOnly = options.readOnly !== false
+  const maxBytes = options.maxBytes === undefined || !Number.isFinite(options.maxBytes)
+    ? DEFAULT_MAX_BYTES : Math.max(0, Math.floor(options.maxBytes))
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const outputId = options.output ? randomUUID() : undefined
+  const started = Date.now()
+  const entry: GitOutputEntry | undefined = outputId ? {
+    id: outputId,
+    repoDir: options.repoDir ?? cwd,
+    ts: started,
+    cmd: formatCommand(cwd, args),
+    durationMs: 0,
+    ok: false,
+    code: null,
+    stdout: '',
+    stderr: '',
+    ...(options.backupPath ? { backupPath: options.backupPath } : {})
+  } : undefined
+
+  return new Promise((resolve) => {
+    let child: ChildProcess | undefined
+    let timer: NodeJS.Timeout | undefined
+    let closeGrace: NodeJS.Timeout | undefined
+    let termination: Promise<boolean> | undefined
+    let exited = false
+    let exitCode: number | null = null
+    let exitSignal: NodeJS.Signals | null = null
+    let settled = false
+    let captured = 0
+    let truncated = false
+    let cancelled = false
+    let timedOut = false
+    let stoppedForLimit = false
+    let spawnError = ''
+    let stdoutLog = ''
+    let stderrLog = ''
+    let stdoutLogCapped = false
+    let stderrLogCapped = false
+    const stdout: string[] = []
+    const stderr: string[] = []
+    const stdoutDecoder = new StringDecoder('utf8')
+    const stderrDecoder = new StringDecoder('utf8')
+
+    const publish = (code: number | null = null, ok = false) => {
+      if (!entry || !options.output) return
+      options.output.record({
+        ...entry,
+        durationMs: Date.now() - started,
+        ok,
+        code,
+        stdout: stdoutLog,
+        stderr: stderrLog,
+        ...(cancelled ? { cancelled: true } : {})
+      })
+    }
+    const stop = () => {
+      if (!child || termination) return
+      termination = exited && process.platform === 'win32' ? Promise.resolve(false) : killTree(child)
+      void termination.then(() => {
+        if (settled) return
+        closeGrace = setTimeout(() => {
+          child?.stdout?.destroy()
+          child?.stderr?.destroy()
+          child?.unref()
+          void finish(exitCode, exitSignal)
+        }, CLOSE_GRACE_MS)
+        closeGrace.unref()
+      })
+    }
+    const abort = () => { cancelled = true; stop() }
+    const addText = (text: string, isStdout: boolean) => {
+      if (!text) return
+      if (isStdout) {
+        stdout.push(text)
+        if (!stdoutLogCapped) {
+          const next = appendLog(stdoutLog, text)
+          stdoutLog = next.value
+          stdoutLogCapped = next.capped
+        }
+      } else {
+        stderr.push(text)
+        if (!stderrLogCapped) {
+          const next = appendLog(stderrLog, text)
+          stderrLog = next.value
+          stderrLogCapped = next.capped
+        }
+      }
+    }
+    const accept = (chunk: Buffer, isStdout: boolean) => {
+      const wasTruncated = truncated
+      const available = Math.max(0, maxBytes - captured)
+      const retained = chunk.subarray(0, available)
+      captured += retained.length
+      addText((isStdout ? stdoutDecoder : stderrDecoder).write(retained), isStdout)
+      if (retained.length < chunk.length && !truncated) {
+        truncated = true
+        if (readOnly) { stoppedForLimit = true; stop() }
+      }
+      if (retained.length || !wasTruncated) publish()
+    }
+    const finish = async (code: number | null, signal: NodeJS.Signals | null = null) => {
+      if (settled) return
+      settled = true
+      if (timer) clearTimeout(timer)
+      if (closeGrace) clearTimeout(closeGrace)
+      options.signal?.removeEventListener('abort', abort)
+      const killed = termination ? await termination : false
+      if (!truncated) {
+        addText(stdoutDecoder.end(), true)
+        addText(stderrDecoder.end(), false)
+      }
+      const diagnostics: string[] = []
+      if (spawnError) diagnostics.push(spawnError)
+      else if (timedOut) diagnostics.push(`Git command timed out after ${timeoutMs} ms`)
+      if (termination && !killed && (code === null || cancelled || timedOut)) {
+        diagnostics.push('Unable to terminate the Git process tree; child processes may still be running')
+      }
+      if (diagnostics.length) {
+        const bytes = Buffer.from(`${stderr.length ? '\n' : ''}${diagnostics.join('\n')}`)
+        const retained = bytes.subarray(0, Math.max(0, maxBytes - captured))
+        addText(new StringDecoder('utf8').write(retained), false)
+      }
+      const limitedAndKilled = stoppedForLimit && killed && (process.platform === 'win32' || signal === 'SIGKILL')
+      const ok = !cancelled && !timedOut && !spawnError && (code === 0 || limitedAndKilled)
+      publish(code, ok)
+      resolve({
+        ok, code, stdout: stdout.join(''), stderr: stderr.join(''), truncated, cancelled,
+        ...(outputId ? { outputId } : {})
+      })
+    }
+
+    publish()
+    if (options.signal?.aborted) {
+      cancelled = true
+      void finish(null)
+      return
+    }
+    try {
+      const perfArgs = readOnly ? [
+        '-c', 'core.preloadindex=true',
+        ...(process.platform === 'win32' ? ['-c', 'core.fscache=true', '-c', 'core.longpaths=true'] : [])
+      ] : []
+      child = spawn('git', ['-C', cwd, ...perfArgs, ...args], {
+        env: gitEnv(options), windowsHide: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe']
+      })
+      child.stdout?.on('data', (chunk: Buffer) => accept(chunk, true))
+      child.stderr?.on('data', (chunk: Buffer) => accept(chunk, false))
+      child.once('error', (error) => { spawnError = error.message })
+      child.once('exit', (code, signal) => { exited = true; exitCode = code; exitSignal = signal })
+      child.once('close', (code, signal) => { void finish(code, signal) })
+      options.signal?.addEventListener('abort', abort, { once: true })
+      if (options.signal?.aborted) abort()
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        timer = setTimeout(() => { timedOut = true; stop() }, timeoutMs)
+        timer.unref()
+      }
+    } catch (error) {
+      spawnError = error instanceof Error ? error.message : String(error)
+      void finish(null)
+    }
+  })
+}

@@ -1,0 +1,188 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { createRequire } from 'node:module'
+import { setTimeout as delay } from 'node:timers/promises'
+import { build } from 'esbuild'
+
+const root = path.resolve(import.meta.dirname, '..')
+const parent = fs.realpathSync(os.tmpdir())
+const temp = fs.realpathSync(fs.mkdtempSync(path.join(parent, 'agentdeck-git-ui-core-')))
+assert.equal(path.dirname(temp), parent)
+assert.ok(path.basename(temp).startsWith('agentdeck-git-ui-core-'))
+const dir = path.join(temp, '中文 repo')
+const wt = path.join(dir, '.agentdeck-worktrees', 'task')
+const file = '中文 文件.txt'
+const write = (name, text) => fs.writeFileSync(path.join(dir, name), text)
+const read = name => fs.readFileSync(path.join(dir, name), 'utf8')
+const git = (...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', stdio: 'pipe' }).trimEnd()
+const data = result => { assert.equal(result.ok, true, result.error); return result.data }
+const code = (result, value) => { assert.equal(result.ok, false); assert.equal(result.code, value, JSON.stringify(result)) }
+const tasks = []
+let service
+try {
+  for (const name of Object.keys(process.env)) if (/^GIT_/i.test(name)) delete process.env[name]
+  Object.assign(process.env, { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(temp, 'global'), GIT_TERMINAL_PROMPT: '0' })
+  const outfile = path.join(temp, 'core.cjs')
+  await build({
+    stdin: { contents: ['index', 'lock', 'exec', 'output'].map(name => `export * from './src/main/git-ui/${name}'`).join('\n') + `
+      export * from './src/shared/git-ui'
+      export * from './src/main/ipc/git-ui'
+      export { handlers } from 'electron'`, resolveDir: root },
+    plugins: [{ name: 'ipc-stub', setup(builder) {
+      builder.onResolve({ filter: /^electron$/ }, () => ({ path: 'electron', namespace: 'stub' }))
+      builder.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({
+        contents: `export const handlers = new Map(); export const ipcMain = { handle: (name, fn) => handlers.set(name, fn) }`
+      }))
+    } }],
+    bundle: true, platform: 'node', format: 'cjs', outfile
+  })
+  const { GitWorkbenchService, GitOutput, parsePorcelainV2Z, runGitStream, withRepoWriteLock, registerGitUiIpc, handlers } = createRequire(import.meta.url)(outfile)
+  const events = []
+  service = new GitWorkbenchService({
+    userData: temp, recentDirs: () => [dir], openPath: async () => '',
+    store: { list: () => tasks, get: id => tasks.find(task => task.id === id) }, issueStore: { get: () => undefined },
+    runner: {}, ai: { agents: [], presets: [] }
+  })
+  service.onChanged(event => events.push(event))
+  registerGitUiIpc({ gitWorkbench: service })
+  const preload = fs.readFileSync(path.join(root, 'src/preload/index.ts'), 'utf8')
+  const invokes = [...preload.matchAll(/invoke\('(git-ui:[^']+)'/g)].map(match => match[1])
+  assert.equal(invokes.length, 18)
+  assert.deepEqual([...handlers.keys()].sort(), invokes.sort())
+  for (const handle of handlers.values()) assert.equal((await handle({}, null)).ok, false)
+  code(await handlers.get('git-ui:stage')({}, { dir, files: ['../outside'] }), 'bad-request')
+  code(await handlers.get('git-ui:sync')({}, { dir, op: 'push', force: true }), 'bad-request')
+  fs.mkdirSync(dir)
+  git('init', '-b', 'main')
+  git('config', 'core.autocrlf', 'false')
+  git('config', 'core.quotePath', 'false')
+  assert.equal(data(await handlers.get('git-ui:status')({}, dir)).unborn, true)
+  write(file, 'base\n')
+  data(await service.stage({ dir, files: [file], expectedHeadSha: '' }))
+  code(await service.commit({ dir, message: 'no identity' }), 'no-git-identity')
+  git('config', 'user.name', 'Local User')
+  git('config', 'user.email', 'local@example.invalid')
+  process.env.GIT_AUTHOR_NAME = 'Unexpected override'
+  const first = data(await service.commit({ dir, message: 'initial', expectedHeadSha: '' }))
+  delete process.env.GIT_AUTHOR_NAME
+  assert.equal(git('log', '-1', '--format=%an <%ae>'), 'Local User <local@example.invalid>')
+  assert.equal(git('rev-parse', 'HEAD'), first.sha)
+  const renamed = '改名 文件.txt'
+  git('mv', file, renamed)
+  const status = parsePorcelainV2Z(git('status', '--porcelain=v2', '--branch', '-z'))
+  assert.equal(status.staged[0].origPath, file)
+  assert.equal(status.staged[0].path, renamed)
+  assert.equal(data(await service.status(dir)).staged[0].origPath, file)
+  git('mv', renamed, file)
+  git('worktree', 'add', '-b', 'task', wt, 'HEAD')
+  code(await service.stage({ dir: wt, files: [file] }), 'readonly-managed')
+  assert.equal(data(await service.status(wt)).ownership, 'readonly-managed')
+  tasks.push({ id: 'pooled', status: 'done', workdir: wt, worktree: { path: wt, repoDir: dir, cleanupStatus: 'pooled' } })
+  code(await service.status(wt), 'dir-not-allowed')
+  tasks.pop()
+  const other = path.join(temp, 'other')
+  fs.mkdirSync(other)
+  execFileSync('git', ['-C', other, 'init', '-q'])
+  assert.equal(data(await service.repos([other])).length, 1)
+  code(await service.status(other), 'dir-not-allowed')
+  for (const task of [{ status: 'running' }, { status: 'queued' }, { status: 'done', gitOperation: {} }]) {
+    tasks.push({ id: 'active', workdir: dir, title: 'active', ...task })
+    code(await service.stage({ dir, files: [file] }), 'locked-by-task')
+    tasks.pop()
+  }
+  let concurrent = 0
+  await Promise.all([dir, wt, dir, wt].map(cwd => withRepoWriteLock(cwd, async () => {
+    assert.equal(++concurrent, 1)
+    await delay(120)
+    concurrent--
+  })))
+  write(file, 'edited\n')
+  code(await service.discard({ dir, files: [file], expectedHeadSha: '0'.repeat(40) }), 'stale-ref')
+  const diff = data(await service.diff({ dir, file, scope: 'unstaged' }))
+  assert.equal(diff.additions, 1)
+  assert.equal(diff.deletions, 1)
+  const discard = data(await service.discard({ dir, files: [file], expectedHeadSha: first.sha }))
+  assert.equal(read(file), 'base\n')
+  assert.ok(fs.readFileSync(discard.backupPath, 'utf8').includes('+edited'))
+  git('apply', discard.backupPath)
+  assert.equal(read(file), 'edited\n')
+  data(await service.stage({ dir, files: [file] }))
+  assert.ok(data(await service.diff({ dir, file, scope: 'staged' })).diff.includes('+edited'))
+  data(await service.unstage({ dir, files: [file] }))
+  assert.equal(git('diff', '--cached'), '')
+  data(await service.discard({ dir, files: [file] }))
+  write('new file', 'untracked data\n')
+  assert.equal(data(await service.diff({ dir, file: 'new file', scope: 'untracked' })).additions, 1)
+  const backup = data(await service.discard({ dir, files: ['new file'], includeUntracked: true }))
+  assert.equal(fs.existsSync(path.join(dir, 'new file')), false)
+  git('apply', backup.backupPath)
+  assert.equal(read('new file'), 'untracked data\n')
+  fs.mkdirSync(path.join(dir, 'new folder'))
+  write('new folder/child', 'child\n')
+  const folder = { dir, files: ['new folder/'] }
+  assert.equal(data(await service.stage(folder)).affected, 1)
+  data(await service.unstage({ dir, files: ['new folder/child'] }))
+  assert.equal(data(await service.discard({ ...folder, includeUntracked: true })).restoredCount, 1)
+  assert.equal(fs.existsSync(path.join(dir, 'new folder/child')), false)
+  code(await service.stage({ dir, files: ['.agentdeck-worktrees/task/' + file] }), 'bad-request')
+  git('update-ref', 'refs/remotes/origin/main', 'HEAD')
+  code(await service.commit({ dir, message: 'rewrite', amend: true }), 'amend-blocked')
+  git('switch', '-c', 'other')
+  write(file, 'theirs\n')
+  git('commit', '-am', 'theirs')
+  git('switch', 'main')
+  write(file, 'ours\n')
+  git('commit', '-am', 'ours')
+  const conflict = () => assert.throws(() => git('merge', '--no-edit', 'other'))
+  conflict()
+  assert.deepEqual(data(await service.status(dir)).conflictFiles, [file])
+  data(await service.conflictResolveSide({ dir, file, side: 'ours', markResolved: true }))
+  assert.equal(read(file), 'ours\n')
+  data(await service.conflictAbort({ dir, kind: 'merge' }))
+  assert.equal(data(await service.status(dir)).conflictKind, undefined)
+  conflict()
+  data(await service.conflictResolveSide({ dir, file, side: 'theirs', markResolved: true }))
+  assert.equal(read(file), 'theirs\n')
+  data(await service.conflictContinue({ dir, kind: 'merge' }))
+  assert.equal(git('rev-list', '--parents', '-1', 'HEAD').split(' ').length, 3)
+  code(await service.commit({ dir, message: 'merge', amend: true }), 'amend-blocked')
+  assert.ok(events.some(event => event.reason === 'continue'))
+  const remote = path.join(temp, 'local.git')
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', remote])
+  git('remote', 'add', 'origin', remote)
+  data(await service.sync({ dir, op: 'push', setUpstream: true }))
+  assert.equal(git('rev-parse', '@{upstream}'), git('rev-parse', 'HEAD'))
+  data(await service.sync({ dir, op: 'fetch' }))
+  data(await service.sync({ dir, op: 'pull', pullMode: 'ff-only' }))
+  const fetching = service.sync({ dir, op: 'fetch', opId: 'sync' })
+  assert.equal((await service.cancelOp('sync')).ok, true)
+  code(await fetching, 'cancelled')
+  assert.equal((await service.cancelOp('sync')).ok, false)
+  write('large', 'a'.repeat(3 * 1024 * 1024))
+  const blob = git('hash-object', '-w', 'large')
+  const stream = await runGitStream(dir, ['cat-file', 'blob', blob], { maxBytes: 1250000 })
+  assert.equal(stream.truncated, true)
+  assert.equal(stream.stdout.length, 1250000)
+  const controller = new AbortController()
+  const pending = runGitStream(dir, ['-c', 'alias.wait=!sleep 20', 'wait'], { signal: controller.signal })
+  await delay(250)
+  controller.abort()
+  const cancelled = await pending
+  assert.equal(cancelled.cancelled, true)
+  assert.equal(cancelled.ok, false)
+  const output = new GitOutput(temp)
+  for (let index = 0; index < 201; index++) output.record({ id: String(index), repoDir: dir, cmd: 'git', stdout: 'https://a:secret@example.org', stderr: '' })
+  assert.equal(output.list(dir).length, 200)
+  assert.ok(!output.list(dir)[0].stdout.includes('secret'))
+  await assert.rejects(output.backup(dir, 'large', Buffer.alloc(2 * 1024 * 1024 + 1)))
+  for (let index = 0; index < 31; index++) await output.backup(dir, 'test', 'backup')
+  assert.equal(fs.readdirSync(await output.backupDir(dir)).length, 30)
+  output.dispose()
+  console.log('Git UI core smoke passed')
+} finally {
+  service?.dispose()
+  fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+}
