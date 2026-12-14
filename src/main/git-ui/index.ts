@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import { sanitizeGitOutput } from '../../shared/git-ui'
 import type {
-  GitAiCommitMsgInput, GitChangedEvent, GitCommitInput, GitConflictActionInput, GitConflictResolveSideInput,
-  GitDiscardInput, GitDispatchAgentInput, GitMergeIntegrationData, GitMergeIntegrationInput, GitOutputEntry, GitStageInput, GitSyncInput,
-  GitUiBridge, GitUiDiffRequest, GitUiResult
+  GitAiCommitMsgInput, GitApplyHunkInput, GitBranchOpInput, GitChangedEvent, GitCommitDetailRequest,
+  GitCommitInput, GitCommitOpInput, GitConflictActionInput, GitConflictResolveSideInput,
+  GitDiscardInput, GitDispatchAgentInput, GitIgnoreInput, GitLogRequest, GitMergeIntegrationData,
+  GitMergeIntegrationInput, GitOutputEntry, GitRevealFileInput, GitStageInput, GitStashOpInput,
+  GitSyncInput, GitTagOpInput, GitUiBridge, GitUiDiffRequest, GitUiResult
 } from '../../shared/git-ui'
 import { isManagedWorktreePath, sharedPathKey } from '../../shared/path-key'
 import { dispatchGitAgent, generateCommitMessage, type GitAiDeps } from './ai'
@@ -208,5 +210,36 @@ export class GitWorkbenchService implements GitUiBridge {
       if (error) throw new GuardError('git-failed', error)
       return { ok: true, data: { dir } }
     })
+  }
+
+  async log(_input: GitLogRequest): Promise<GitUiResult<import('../../shared/git-ui').GitLogData>> {
+    return { ok: false, code: 'unsupported', error: '阶段 2 尚未接入' }
+  }
+  async commitDetail(_input: GitCommitDetailRequest): Promise<GitUiResult<import('../../shared/git-ui').GitCommitDetail>> {
+    return { ok: false, code: 'unsupported', error: '阶段 2 尚未接入' }
+  }
+  async refs(_dir: string): Promise<GitUiResult<import('../../shared/git-ui').GitRefsData>> {
+    return { ok: false, code: 'unsupported', error: '阶段 2 尚未接入' }
+  }
+  async branchOp(_input: GitBranchOpInput): Promise<GitUiResult<import('../../shared/git-ui').GitBranchOpData>> {
+    return { ok: false, code: 'unsupported', error: '阶段 2 尚未接入' }
+  }
+  async tagOp(_input: GitTagOpInput): Promise<GitUiResult<import('../../shared/git-ui').GitTagOpData>> {
+    return { ok: false, code: 'unsupported', error: '阶段 2 尚未接入' }
+  }
+  async stashOp(_input: GitStashOpInput): Promise<GitUiResult<import('../../shared/git-ui').GitStashOpData>> {
+    return { ok: false, code: 'unsupported', error: '阶段 2 尚未接入' }
+  }
+  async commitOp(_input: GitCommitOpInput): Promise<GitUiResult<import('../../shared/git-ui').GitCommitOpData>> {
+    return { ok: false, code: 'unsupported', error: '阶段 2 尚未接入' }
+  }
+  async applyHunk(_input: GitApplyHunkInput): Promise<GitUiResult<import('../../shared/git-ui').GitApplyHunkData>> {
+    return { ok: false, code: 'unsupported', error: '阶段 2 尚未接入' }
+  }
+  async ignoreFile(_input: GitIgnoreInput): Promise<GitUiResult<import('../../shared/git-ui').GitIgnoreData>> {
+    return { ok: false, code: 'unsupported', error: '阶段 2 尚未接入' }
+  }
+  async revealFile(_input: GitRevealFileInput): Promise<GitUiResult<import('../../shared/git-ui').GitRevealFileData>> {
+    return { ok: false, code: 'unsupported', error: '阶段 2 尚未接入' }
   }
 }

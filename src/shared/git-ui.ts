@@ -58,6 +58,9 @@ export interface GitStatusEntry {
   conflicted?: boolean
   /** 原始 XY 双字符冲突码（如 UU / AA / DU / UD） */
   conflictCode?: string
+  /** 可选行级变更统计（大仓超阈值时省略） */
+  additions?: number
+  deletions?: number
 }
 
 export interface GitLastCommitInfo {
@@ -229,11 +232,14 @@ export interface GitDiscardInput {
   dir: string
   files: string[]
   includeUntracked?: boolean
+  /** 为 true 时同时丢弃已暂存与工作区改动（git restore --staged --worktree；新暂存未入 HEAD 文件移出暂存并移入回收站） */
+  includeStaged?: boolean
   expectedHeadSha?: string
 }
 
 export interface GitDiscardData {
   restoredCount: number
+  trashedCount?: number
   backupPath?: string
 }
 
@@ -352,10 +358,200 @@ export interface GitChangedEvent {
 
 export interface GitOpenTarget {
   dir: string
-  mode?: 'working-tree' | 'integrations'
+  mode?: 'log' | 'working-tree' | 'integrations'
   focusTaskId?: string
   focusBranch?: string
   focusFile?: string
+}
+
+/* ============================================================
+   阶段 2 增量契约（Log Graph / Refs / Stash / Hunk / Ignore / Reveal）
+   ============================================================ */
+
+export type GitCommitRefKind = 'head' | 'branch' | 'remote' | 'tag' | 'integration'
+
+export interface GitCommitRef {
+  name: string
+  kind: GitCommitRefKind
+  isHead?: boolean
+}
+
+export interface GitLogCommit {
+  hash: string
+  shortHash: string
+  parents: string[]
+  subject: string
+  author: string
+  authorEmail: string
+  authorDate: string
+  refs: GitCommitRef[]
+}
+
+export interface GitLogRequest {
+  dir: string
+  /** 默认 200，上限 500 */
+  limit?: number
+  /** 分页偏移量，默认 0 */
+  skip?: number
+  /** 'all' = 全部分支/标签；'current' = 仅当前分支；或指定具体 ref 名 */
+  scope?: 'all' | 'current' | string
+  /** 按提交信息 / Hash / 作者 / Ref 关键词筛选 */
+  query?: string
+  author?: string
+  path?: string
+}
+
+export interface GitLogData {
+  commits: GitLogCommit[]
+  hasMore: boolean
+  nextSkip: number
+  headSha: string
+}
+
+export interface GitCommitDetailRequest {
+  dir: string
+  commitSha: string
+}
+
+export interface GitCommitFileChange {
+  status: string
+  path: string
+  origPath?: string
+  additions: number
+  deletions: number
+  binary?: boolean
+}
+
+export interface GitCommitDetail extends GitLogCommit {
+  body: string
+  committer: string
+  committerDate: string
+  files: GitCommitFileChange[]
+  truncatedFiles?: boolean
+}
+
+export interface GitRemoteBranchSummary {
+  name: string
+  remote: string
+  shortName: string
+  sha: string
+}
+
+export interface GitTagSummary {
+  name: string
+  sha: string
+  shortSha: string
+  date?: string
+  message?: string
+}
+
+export interface GitStashEntry {
+  index: number
+  ref: string
+  message: string
+  branch?: string
+  date?: string
+  sha: string
+}
+
+export interface GitRefsData {
+  localBranches: GitBranchSummary[]
+  remoteBranches: GitRemoteBranchSummary[]
+  tags: GitTagSummary[]
+  stashes: GitStashEntry[]
+}
+
+export type GitBranchOpInput =
+  | { dir: string; op: 'create'; name: string; startPoint?: string; checkout?: boolean; expectedHeadSha?: string }
+  | { dir: string; op: 'checkout'; name: string; createLocal?: string; expectedHeadSha?: string }
+  | { dir: string; op: 'rename'; name: string; newName: string; expectedHeadSha?: string }
+  | { dir: string; op: 'delete'; name: string; force?: boolean; expectedHeadSha?: string }
+  | { dir: string; op: 'merge'; name: string; noFf?: boolean; expectedHeadSha?: string }
+  | { dir: string; op: 'rebase'; name: string; expectedHeadSha?: string }
+
+export interface GitBranchOpData {
+  op: GitBranchOpInput['op']
+  branch: string
+  summary: string
+  conflictFiles?: string[]
+  conflictKind?: GitConflictKind
+}
+
+export type GitTagOpInput =
+  | { dir: string; op: 'create'; name: string; target?: string; message?: string; expectedHeadSha?: string }
+  | { dir: string; op: 'delete'; name: string; expectedHeadSha?: string }
+
+export interface GitTagOpData {
+  op: GitTagOpInput['op']
+  name: string
+  summary: string
+}
+
+export type GitStashOpInput =
+  | { dir: string; op: 'save'; message?: string; includeUntracked?: boolean; expectedHeadSha?: string }
+  | { dir: string; op: 'apply'; ref: string; expectedHeadSha?: string }
+  | { dir: string; op: 'pop'; ref: string; expectedHeadSha?: string }
+  | { dir: string; op: 'drop'; ref: string; expectedHeadSha?: string }
+  | { dir: string; op: 'show-diff'; ref: string }
+
+export interface GitStashOpData {
+  op: GitStashOpInput['op']
+  summary: string
+  ref?: string
+  diff?: GitUiDiffData
+  conflictFiles?: string[]
+  conflictKind?: GitConflictKind
+}
+
+export type GitCommitOpInput =
+  | { dir: string; op: 'checkout'; commitSha: string; expectedHeadSha?: string }
+  | { dir: string; op: 'cherry-pick'; commitSha: string; expectedHeadSha?: string }
+  | { dir: string; op: 'revert'; commitSha: string; expectedHeadSha?: string }
+  | { dir: string; op: 'reset'; commitSha: string; resetMode: 'soft' | 'mixed' | 'hard'; expectedHeadSha?: string }
+
+export interface GitCommitOpData {
+  op: GitCommitOpInput['op']
+  summary: string
+  headSha?: string
+  conflictFiles?: string[]
+  conflictKind?: GitConflictKind
+}
+
+export type GitHunkAction = 'stage' | 'unstage' | 'discard'
+
+export interface GitApplyHunkInput {
+  dir: string
+  file: string
+  scope: 'unstaged' | 'staged'
+  action: GitHunkAction
+  hunkIndex: number
+  expectedHunkHeader?: string
+  expectedHeadSha?: string
+}
+
+export interface GitApplyHunkData {
+  file: string
+  action: GitHunkAction
+  hunkIndex: number
+}
+
+export interface GitIgnoreInput {
+  dir: string
+  patterns: string[]
+}
+
+export interface GitIgnoreData {
+  added: string[]
+  skipped: string[]
+}
+
+export interface GitRevealFileInput {
+  dir: string
+  file: string
+}
+
+export interface GitRevealFileData {
+  path: string
 }
 
 export interface GitUiBridge {
@@ -377,6 +573,16 @@ export interface GitUiBridge {
   dispatchAgent: (input: GitDispatchAgentInput) => Promise<GitUiResult<GitDispatchAgentData>>
   outputList: (repoDir: string) => Promise<GitUiResult<GitOutputEntry[]>>
   openBackupsDir: (repoDir: string) => Promise<GitUiResult<{ dir: string }>>
+  log: (input: GitLogRequest) => Promise<GitUiResult<GitLogData>>
+  commitDetail: (input: GitCommitDetailRequest) => Promise<GitUiResult<GitCommitDetail>>
+  refs: (dir: string) => Promise<GitUiResult<GitRefsData>>
+  branchOp: (input: GitBranchOpInput) => Promise<GitUiResult<GitBranchOpData>>
+  tagOp: (input: GitTagOpInput) => Promise<GitUiResult<GitTagOpData>>
+  stashOp: (input: GitStashOpInput) => Promise<GitUiResult<GitStashOpData>>
+  commitOp: (input: GitCommitOpInput) => Promise<GitUiResult<GitCommitOpData>>
+  applyHunk: (input: GitApplyHunkInput) => Promise<GitUiResult<GitApplyHunkData>>
+  ignoreFile: (input: GitIgnoreInput) => Promise<GitUiResult<GitIgnoreData>>
+  revealFile: (input: GitRevealFileInput) => Promise<GitUiResult<GitRevealFileData>>
   onOutput: (cb: (entry: GitOutputEntry) => void) => () => void
   onChanged: (cb: (event: GitChangedEvent) => void) => () => void
 }
@@ -570,6 +776,8 @@ export interface SideBySideRow {
   kind: 'hunk' | 'pair'
   /** kind='hunk' 时的 hunk 头部原文 */
   hunkText?: string
+  /** kind='hunk' 时的 0-based hunk 索引（供块级暂存/取消暂存/丢弃使用） */
+  hunkIndex?: number
   oldNo?: number
   oldText?: string
   oldKind: SideBySideCellKind
@@ -592,6 +800,7 @@ export function buildSideBySideDiff(diff: string): SideBySideRow[] {
   const rows: SideBySideRow[] = []
   let oldNo = 0
   let newNo = 0
+  let hunkIndex = 0
   let delBuf: Array<{ no: number; text: string }> = []
   let addBuf: Array<{ no: number; text: string }> = []
 
@@ -617,7 +826,7 @@ export function buildSideBySideDiff(diff: string): SideBySideRow[] {
       flushChanges()
       oldNo = Number(hunk[1])
       newNo = Number(hunk[2])
-      rows.push({ kind: 'hunk', hunkText: raw, oldKind: 'empty', newKind: 'empty' })
+      rows.push({ kind: 'hunk', hunkText: raw, hunkIndex: hunkIndex++, oldKind: 'empty', newKind: 'empty' })
       continue
     }
     if (
@@ -659,5 +868,233 @@ export function buildSideBySideDiff(diff: string): SideBySideRow[] {
     })
   }
   flushChanges()
+  return rows
+}
+
+/* ============================================================
+   Log Graph 解析与多轨泳道纯算法（主进程、渲染层、smoke 共用）
+   ============================================================ */
+
+function parseDecorations(raw: string): GitCommitRef[] {
+  const trimmed = raw.trim()
+  if (!trimmed) return []
+  const refs: GitCommitRef[] = []
+  for (const piece of trimmed.split(', ')) {
+    const token = piece.trim()
+    if (!token) continue
+    if (token === 'HEAD') {
+      refs.push({ name: 'HEAD', kind: 'head', isHead: true })
+      continue
+    }
+    if (token.startsWith('HEAD -> ')) {
+      const target = token.slice('HEAD -> '.length).trim()
+      const name = target.startsWith('refs/heads/') ? target.slice('refs/heads/'.length) : target
+      if (name) refs.push({ name, kind: 'head', isHead: true })
+      continue
+    }
+    if (token.startsWith('tag: ')) {
+      const target = token.slice('tag: '.length).trim()
+      const name = target.startsWith('refs/tags/') ? target.slice('refs/tags/'.length) : target
+      if (name) refs.push({ name, kind: 'tag' })
+      continue
+    }
+    if (token.startsWith('refs/heads/')) {
+      const name = token.slice('refs/heads/'.length)
+      if (name) refs.push({ name, kind: name.startsWith('agentdeck/task-') ? 'integration' : 'branch' })
+      continue
+    }
+    if (token.startsWith('refs/remotes/')) {
+      const name = token.slice('refs/remotes/'.length)
+      if (!name || name.endsWith('/HEAD')) continue
+      refs.push({ name, kind: 'remote' })
+      continue
+    }
+    if (token.startsWith('refs/tags/')) {
+      const name = token.slice('refs/tags/'.length)
+      if (name) refs.push({ name, kind: 'tag' })
+      continue
+    }
+    if (token.endsWith('/HEAD') || token.startsWith('refs/stash')) continue
+    refs.push({
+      name: token,
+      kind: token.startsWith('agentdeck/task-') ? 'integration' : 'branch'
+    })
+  }
+  return refs
+}
+
+/**
+ * 解析 `git log --decorate=full --format=%x1e%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%D%x1f%s` 原始输出。
+ */
+export function parseGitLogOutput(raw: string): GitLogCommit[] {
+  if (!raw) return []
+  const records = raw.split('\x1e')
+  const commits: GitLogCommit[] = []
+  for (const record of records) {
+    const cleaned = record.replace(/^\r?\n/, '').replace(/\r?\n$/, '')
+    if (!cleaned) continue
+    const fields = cleaned.split('\x1f')
+    if (fields.length < 8) continue
+    const [hash, shortHash, parentsRaw, author, authorEmail, authorDate, decorRaw, ...subjectParts] = fields
+    if (!hash) continue
+    commits.push({
+      hash,
+      shortHash: shortHash || hash.slice(0, 7),
+      parents: parentsRaw ? parentsRaw.trim().split(/\s+/).filter(Boolean) : [],
+      subject: subjectParts.join('\x1f'),
+      author: author || '',
+      authorEmail: authorEmail || '',
+      authorDate: authorDate || '',
+      refs: parseDecorations(decorRaw || '')
+    })
+  }
+  return commits
+}
+
+export interface CommitLaneEdge {
+  fromCol: number
+  toCol: number
+  colorIndex: number
+  kind: 'straight' | 'branch-out' | 'merge-in'
+}
+
+export interface CommitLaneRow {
+  hash: string
+  col: number
+  colorIndex: number
+  /** 行顶（y=0）连入本行节点或贯通的泳道边 */
+  incoming: CommitLaneEdge[]
+  /** 本行节点或贯通泳道连出行底（y=rowHeight）的泳道边 */
+  outgoing: CommitLaneEdge[]
+  /** 本行所需最大泳道列数 */
+  laneCount: number
+}
+
+const LANE_COLOR_COUNT = 8
+
+/**
+ * 单趟拓扑泳道布局算法：
+ * - 为每个提交分配稳定列号与 0..7 语义色槽；
+ * - 同一父提交被多条分支共享时在当前行即收敛回收空槽，避免泳道无限右扩；
+ * - 保证每一行 outgoing 边的目标列与下一行 incoming 边的起始列严格首尾相接。
+ */
+export function computeCommitLanes(commits: readonly Pick<GitLogCommit, 'hash' | 'parents'>[]): CommitLaneRow[] {
+  const lanes: Array<{ hash: string; colorIndex: number } | null> = []
+  let nextColor = 0
+  const rows: CommitLaneRow[] = []
+
+  const allocSlot = (): number => {
+    const empty = lanes.indexOf(null)
+    if (empty !== -1) return empty
+    lanes.push(null)
+    return lanes.length - 1
+  }
+
+  for (const commit of commits) {
+    const matching: number[] = []
+    for (let k = 0; k < lanes.length; k++) {
+      if (lanes[k]?.hash === commit.hash) matching.push(k)
+    }
+
+    let col: number
+    let colorIndex: number
+    if (matching.length > 0) {
+      col = matching[0]
+      colorIndex = lanes[col]!.colorIndex
+    } else {
+      col = allocSlot()
+      colorIndex = nextColor++ % LANE_COLOR_COUNT
+    }
+
+    const incoming: CommitLaneEdge[] = []
+    const outgoing: CommitLaneEdge[] = []
+
+    // 1. 记录从行顶进入本行的全部已有泳道（含贯通与向本提交收敛的重复泳道）
+    for (let k = 0; k < lanes.length; k++) {
+      const slot = lanes[k]
+      if (!slot) continue
+      if (slot.hash === commit.hash) {
+        incoming.push({
+          fromCol: k,
+          toCol: col,
+          colorIndex: slot.colorIndex,
+          kind: k === col ? 'straight' : 'merge-in'
+        })
+        lanes[k] = null
+      } else {
+        incoming.push({
+          fromCol: k,
+          toCol: k,
+          colorIndex: slot.colorIndex,
+          kind: 'straight'
+        })
+        outgoing.push({
+          fromCol: k,
+          toCol: k,
+          colorIndex: slot.colorIndex,
+          kind: 'straight'
+        })
+      }
+    }
+
+    // 2. 为父提交分配出边与下一行泳道槽（去重防畸形提交重复父引用）
+    const uniqueParents: string[] = []
+    for (const parent of commit.parents) {
+      if (parent && !uniqueParents.includes(parent)) uniqueParents.push(parent)
+    }
+
+    for (let pIdx = 0; pIdx < uniqueParents.length; pIdx++) {
+      const parent = uniqueParents[pIdx]
+      const existingIdx = lanes.findIndex((slot) => slot?.hash === parent)
+      if (existingIdx !== -1) {
+        outgoing.push({
+          fromCol: col,
+          toCol: existingIdx,
+          colorIndex: pIdx === 0 ? colorIndex : lanes[existingIdx]!.colorIndex,
+          kind: pIdx === 0 ? 'merge-in' : 'branch-out'
+        })
+      } else if (pIdx === 0) {
+        lanes[col] = { hash: parent, colorIndex }
+        outgoing.push({
+          fromCol: col,
+          toCol: col,
+          colorIndex,
+          kind: 'straight'
+        })
+      } else {
+        const slot = allocSlot()
+        const branchColor = nextColor++ % LANE_COLOR_COUNT
+        lanes[slot] = { hash: parent, colorIndex: branchColor }
+        outgoing.push({
+          fromCol: col,
+          toCol: slot,
+          colorIndex: branchColor,
+          kind: 'branch-out'
+        })
+      }
+    }
+
+    let maxCol = col
+    for (const edge of incoming) {
+      if (edge.fromCol > maxCol) maxCol = edge.fromCol
+      if (edge.toCol > maxCol) maxCol = edge.toCol
+    }
+    for (const edge of outgoing) {
+      if (edge.fromCol > maxCol) maxCol = edge.fromCol
+      if (edge.toCol > maxCol) maxCol = edge.toCol
+    }
+
+    rows.push({
+      hash: commit.hash,
+      col,
+      colorIndex,
+      incoming,
+      outgoing,
+      laneCount: maxCol + 1
+    })
+
+    while (lanes.length > 0 && lanes[lanes.length - 1] === null) lanes.pop()
+  }
+
   return rows
 }

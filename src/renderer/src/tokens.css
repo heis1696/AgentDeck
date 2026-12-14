@@ -420,6 +420,14 @@
   --tok-diff-add-fg: #6ee7b7;
   --tok-diff-del-bg: rgba(248, 113, 113, 0.15);
   --tok-diff-del-fg: #fda4af;
+  --git-lane-0: #748ffc;
+  --git-lane-1: #2dd4bf;
+  --git-lane-2: #f59e0b;
+  --git-lane-3: #a78bfa;
+  --git-lane-4: #fb7185;
+  --git-lane-5: #38bdf8;
+  --git-lane-6: #4ade80;
+  --git-lane-7: #f472b6;
 
   /* 聊天容器 / 用户气泡 / 工作过程 / 协作卡 / 流式动效 */
   --chat-user-bg: linear-gradient(135deg, rgba(116, 143, 252, 0.17) 0%, rgba(167, 139, 250, 0.11) 100%);
@@ -706,6 +714,14 @@ html.light {
   --tok-diff-add-fg: #166534;
   --tok-diff-del-bg: rgba(220, 38, 38, 0.11);
   --tok-diff-del-fg: #b91c1c;
+  --git-lane-0: #4a5ee6;
+  --git-lane-1: #0f766e;
+  --git-lane-2: #d97706;
+  --git-lane-3: #7c3aed;
+  --git-lane-4: #dc2626;
+  --git-lane-5: #0284c7;
+  --git-lane-6: #15803d;
+  --git-lane-7: #be185d;
 
   /* 聊天容器 / 用户气泡 / 工作过程 / 协作卡 / 流式动效（浅色） */
   --chat-user-bg: linear-gradient(135deg, rgba(76, 98, 232, 0.1) 0%, rgba(124, 58, 237, 0.07) 100%);

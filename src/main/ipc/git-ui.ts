@@ -183,7 +183,7 @@ export function registerGitUiIpc(ctx: IpcContext): void {
   handle('git-ui:stage', (value) => object(value, stageFields), (service, input) => service.stage(input))
   handle('git-ui:unstage', (value) => object(value, stageFields), (service, input) => service.unstage(input))
   handle('git-ui:discard', (value) => object<GitDiscardInput>(value, {
-    ...stageFields, includeUntracked: optional(boolean)
+    ...stageFields, includeUntracked: optional(boolean), includeStaged: optional(boolean)
   }), (service, input) => service.discard(input))
   handle('git-ui:commit', (value) => object<GitCommitInput>(value, {
     dir: directory, message: content(16 * 1024), amend: optional(boolean), expectedHeadSha: optional(headSha)
