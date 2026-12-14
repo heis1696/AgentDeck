@@ -1826,6 +1826,17 @@ html:root .agent-picker-menu {
   color: var(--status-cancelled-fg);
 }
 
+.wb-status-pill.is-suspended {
+  background: var(--status-suspended-bg);
+  border-color: color-mix(in srgb, var(--status-suspended) 34%, transparent);
+  color: var(--status-suspended-fg);
+}
+
+.wb-status-pill.is-suspended .wb-dot {
+  background: transparent;
+  border: 1.5px solid var(--status-suspended);
+}
+
 .wb-dot {
   flex: 0 0 auto;
   position: relative;

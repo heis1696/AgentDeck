@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react'
 import { Plus, X } from 'lucide-react'
 import type { Task } from '../../../shared/types'
-import { PARKED_QUEUED_LABEL, TASK_STATUS_LABELS, isParkedQueued } from '../labels'
+import { PARKED_QUEUED_LABEL, SUSPENDED_RUNNING_LABEL, isParkedQueued, isSuspendedRunning, taskDisplayStatusLabel } from '../labels'
 import { isComposingKey } from '../ui/interaction-center'
 
 /**
@@ -111,12 +111,13 @@ export function TabBar({
     >
       {visible.map((task, index) => {
         const isActive = task.id === activeId
-        const state = isParkedQueued(task) ? PARKED_QUEUED_LABEL : TASK_STATUS_LABELS[task.status]
+        const suspended = isSuspendedRunning(task)
+        const state = taskDisplayStatusLabel(task)
         return (
           <div
             key={task.id}
             ref={(node) => { if (node) tabRefs.current.set(task.id, node); else tabRefs.current.delete(task.id) }}
-            className={`tab${isActive ? ' active' : ''} status-${task.status}${task.status === 'running' ? ' is-busy' : ''}`}
+            className={`tab${isActive ? ' active' : ''} status-${task.status}${suspended ? ' is-suspended' : ''}${task.status === 'running' && !suspended ? ' is-busy' : ''}`}
             data-tab-id={task.id}
             data-status={task.status}
             onClick={() => onSelect(task.id)}
@@ -127,11 +128,12 @@ export function TabBar({
             tabIndex={isActive ? 0 : -1}
             title={`${task.title}${task.parentTaskId ? '（子任务）' : ''}\n${state}${task.workerIndex != null ? `\n队员 #${task.workerIndex + 1}` : ''}\n←/→ 切换 · Delete 关闭 · Ctrl+W 关闭当前`}
           >
-            <span className={`dot dot-${task.status}`} aria-hidden="true" />
+            <span className={`dot dot-${suspended ? 'suspended' : task.status}`} aria-hidden="true" />
             <span className="tab-title">{task.parentTaskId ? '└ ' : ''}{task.title}</span>
             {!!task.attempt && <span className="tab-flag" aria-hidden="true" title={`自动重试 ${task.attempt}/2`}>⟳{task.attempt}</span>}
             {task.status === 'queued' && <span className="tab-flag is-queued" aria-hidden="true">{isParkedQueued(task) ? '⏸' : '…'}</span>}
-            {task.status === 'running' && <span className="tab-progress" aria-hidden="true" />}
+            {suspended && <span className="tab-flag is-suspended" aria-hidden="true">{SUSPENDED_RUNNING_LABEL}</span>}
+            {task.status === 'running' && !suspended && <span className="tab-progress" aria-hidden="true" />}
             <button
               className="tab-close"
               title="关闭（Ctrl+W）"

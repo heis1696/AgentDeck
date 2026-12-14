@@ -38,7 +38,7 @@ import { RELAY_CHECK_REMAINING_PROMPT, buildTaskLookup, collectFamilyTaskIds, re
 import { currentGitChanges, currentGitSnapshot } from '../../../shared/git-snapshot'
 import type { SkillMeta } from '../../../shared/skills'
 import { bridge, familyNotesList, fmtTime, fmtTokens, onFamilyNotesDeleted, onFamilyNotesUpdated } from '../api'
-import { isParkedQueued, PARKED_QUEUED_LABEL, TASK_STATUS_LABELS } from '../labels'
+import { isParkedQueued, isSuspendedRunning, suspendedDetailLabel, taskDisplayStatusLabel } from '../labels'
 import { taskService } from '../task-service'
 import { ElapsedTime } from '../ui/ElapsedTime'
 import { isComposingKey, ui } from '../ui/interaction-center'
@@ -952,16 +952,16 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
       ? (activeMeeting.status === 'active' ? '会议中' : activeMeeting.status === 'concluded' ? '已结案' : activeMeeting.status)
       : focusedNodeId === 'goal'
         ? (activeGoal ? '目标模式' : '未开启')
-        : isParkedQueued(focusedTask)
-          ? PARKED_QUEUED_LABEL
-          : TASK_STATUS_LABELS[focusedTask.status]
+        : taskDisplayStatusLabel(focusedTask)
   const statusTone = activeCouncil
     ? nodeStatusTone(activeCouncil.status)
     : activeMeeting
       ? nodeStatusTone(activeMeeting.status)
       : focusedNodeId === 'goal'
         ? nodeStatusTone(activeGoal?.status ?? 'queued')
-        : focusedTask.status
+        : isSuspendedRunning(focusedTask)
+          ? 'suspended'
+          : focusedTask.status
 
   const compactOverlayOpen = (drawerTab !== null && viewportWidth <= 1160) || (!treeCollapsed && viewportWidth <= 700)
   const showFollowUpComposer = showTaskContext && !isChildView && !isMemberView
@@ -1135,7 +1135,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
               </span>
             )}
 
-            <span className={`wb-status-pill is-${statusTone}`}>
+            <span className={`wb-status-pill is-${statusTone}`} title={suspendedDetailLabel(focusedTask) || undefined}>
               <i className={`wb-dot is-${statusTone}`} />
               {statusLabel}
             </span>
@@ -1227,11 +1227,18 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
         </header>
 
         {showRunRail && (
-          <div className={`run-rail wb-run-rail status-${focusedTask.status}${focusedTask.status === 'running' ? ' is-live' : ''}`} role="status" aria-live="polite">
+          <div className={`run-rail wb-run-rail status-${focusedTask.status}${isSuspendedRunning(focusedTask) ? ' is-suspended' : focusedTask.status === 'running' ? ' is-live' : ''}`} role="status" aria-live="polite">
             <div className="wb-run-rail-inner">
               <span className="run-rail-pulse" aria-hidden="true" />
               <strong className="run-rail-state">{statusLabel}</strong>
-              {currentActivity && (
+              {isSuspendedRunning(focusedTask) ? (
+                <>
+                  <span className="run-rail-sep" aria-hidden="true">·</span>
+                  <span className="run-rail-item is-suspended-detail" title={suspendedDetailLabel(focusedTask)}>
+                    {suspendedDetailLabel(focusedTask)}
+                  </span>
+                </>
+              ) : currentActivity && (
                 <>
                   <span className="run-rail-sep" aria-hidden="true">·</span>
                   <span className="run-rail-item is-activity" aria-hidden="true" title={currentActivity.title}>
@@ -1325,8 +1332,8 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
                 <FastForward size={13} aria-hidden="true" />
                 <span className="handoff-successor-text">
                   {handoffSuccessor.transfer
-                    ? `已转接给 ${handoffSuccessor.transfer.toAgentName || handoffSuccessor.transfer.toBackend}（${isParkedQueued(handoffSuccessor) ? PARKED_QUEUED_LABEL : TASK_STATUS_LABELS[handoffSuccessor.status]}）`
-                    : `已接力到下一阶段（${isParkedQueued(handoffSuccessor) ? PARKED_QUEUED_LABEL : TASK_STATUS_LABELS[handoffSuccessor.status]}）：${handoffSuccessor.title}`}
+                    ? `已转接给 ${handoffSuccessor.transfer.toAgentName || handoffSuccessor.transfer.toBackend}（${taskDisplayStatusLabel(handoffSuccessor)}）`
+                    : `已接力到下一阶段（${taskDisplayStatusLabel(handoffSuccessor)}）：${handoffSuccessor.title}`}
                 </span>
                 <button
                   type="button"

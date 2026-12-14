@@ -6,7 +6,7 @@ import { issueTransitionTargets } from '../../../../shared/taskflow'
 import { currentGitChanges, currentGitSnapshot } from '../../../../shared/git-snapshot'
 import { bridge, fmtTime, fmtTokens } from '../../api'
 import { ElapsedTime } from '../../ui/ElapsedTime'
-import { PARKED_QUEUED_LABEL, TASK_STATUS_LABELS, isParkedQueued } from '../../labels'
+import { taskDisplayStatusLabel } from '../../labels'
 import { isComposingKey, ui } from '../../ui/interaction-center'
 import { useInteractionSelector } from '../../hooks/useInteraction'
 import { useInteractionLayer } from '../../hooks/useInteractionLayer'
@@ -279,7 +279,7 @@ export function RightDrawer({
   const integration = (currentGitSnapshot(focusedTask)?.scope === 'integration' || hasInheritedIntegration)
     ? focusedTask.integration
     : undefined
-  const stateLabel = isParkedQueued(focusedTask) ? PARKED_QUEUED_LABEL : TASK_STATUS_LABELS[focusedTask.status]
+  const stateLabel = taskDisplayStatusLabel(focusedTask)
   const workflowOptions = [issue?.status ?? 'todo', ...issueTransitionTargets(issue?.status ?? 'todo')].map((value) => ({
     value,
     label: WORKFLOW_LABELS[value]

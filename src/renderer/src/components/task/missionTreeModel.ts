@@ -1,6 +1,7 @@
 import type { InnerCouncilRecord } from '../../../../shared/inner-council'
 import type { Meeting } from '../../../../shared/meeting'
 import type { Task } from '../../../../shared/types'
+import { isSuspendedRunning, SUSPENDED_RUNNING_LABEL } from '../../labels'
 
 export type MissionNodeKind = 'task' | 'round' | 'council' | 'council_member' | 'meeting'
 
@@ -10,6 +11,7 @@ export interface MissionTreeNode {
   title: string
   subtitle: string
   status: string
+  suspended?: boolean
   taskId?: string
   councilId?: string
   meetingId?: string
@@ -177,9 +179,12 @@ export function buildMissionTree(
       }
     }
 
+    const suspended = isSuspendedRunning(task)
     const subtitle = task.parked && task.status === 'queued'
       ? `${task.backend} · 等你启动`
-      : task.backend
+      : suspended
+        ? `${task.backend} · ${SUSPENDED_RUNNING_LABEL}`
+        : task.backend
 
     return {
       id: task.id,
@@ -187,6 +192,7 @@ export function buildMissionTree(
       title: task.title,
       subtitle,
       status: task.status,
+      ...(suspended ? { suspended: true } : {}),
       taskId: task.id,
       depth,
       children,

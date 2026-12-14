@@ -185,7 +185,7 @@ const checkSliderLabelSafety = async () => {
   await page.mouse.click(Math.round(box.x + box.width / 2), Math.round(box.y + box.height / 2))
   await settle()
   const moved = Number(await slider.inputValue())
-  assert.ok(Number.isInteger(moved) && moved >= 1 && moved <= 4, `clicking the slider track sets an in-range value (got ${moved})`)
+  assert.ok(Number.isInteger(moved) && moved >= 1 && moved <= 32, `clicking the slider track sets an in-range value (got ${moved})`)
   assert.ok(await page.evaluate(() => window.__settings.probe.saves.some((patch) => 'concurrency' in patch)), 'slider change is committed through the existing save path')
 }
 

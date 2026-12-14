@@ -11,6 +11,32 @@ export const isParkedQueued = (task: Pick<Task, 'status' | 'parked'>): boolean =
 /** parked 任务统一口径文案（主进程侧新指引/评论同口径，勿用「待启动」） */
 export const PARKED_QUEUED_LABEL = '⏸ 等你启动'
 
+/** running 且带 suspended：已让出并发槽、静待队员回报 / 脑内会议收束的领队任务 */
+export const isSuspendedRunning = (task: Pick<Task, 'status' | 'suspended'>): boolean => task.status === 'running' && task.suspended != null
+
+/** 挂起任务统一口径文案 */
+export const SUSPENDED_RUNNING_LABEL = '挂起'
+
+/** 挂起任务运行檐说明：等待谁、已让出并发槽；非挂起返回空串 */
+export function suspendedDetailLabel(task: Pick<Task, 'status' | 'suspended'>): string {
+  if (!isSuspendedRunning(task) || !task.suspended) return ''
+  const count = task.suspended.waitingCount ?? 0
+  if (task.suspended.reason === 'council') {
+    return count > 1 ? `等待 ${count} 场脑内会议 · 已让出并发槽` : '等待脑内会议 · 已让出并发槽'
+  }
+  if (task.suspended.reason === 'delegating') {
+    return count > 0 ? `等待 ${count} 队员回报 · 已让出并发槽` : '等待队员回报 · 已让出并发槽'
+  }
+  return ''
+}
+
+/** 任务展示状态文案：停放/挂起优先于底层 status（全工作台统一口径） */
+export function taskDisplayStatusLabel(task: Pick<Task, 'status' | 'parked' | 'suspended'>): string {
+  if (isParkedQueued(task)) return PARKED_QUEUED_LABEL
+  if (isSuspendedRunning(task)) return SUSPENDED_RUNNING_LABEL
+  return TASK_STATUS_LABELS[task.status]
+}
+
 export const ISSUE_STATUS_LABELS: Record<IssueStatus, string> = {
   backlog: '待梳理', todo: '待办', in_progress: '进行中', in_review: '审查中', done: '已完成', blocked: '受阻', cancelled: '已取消'
 }

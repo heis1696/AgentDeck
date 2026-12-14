@@ -8,7 +8,7 @@ import { useMeetings } from '../hooks/useMeetings'
 import { useDeltaCatalog, type DeltaCatalogLifecycle, type DeltaCatalogSources } from '../hooks/useDeltaCatalog'
 import { meetingForNavigation, meetingNavigationTasks, meetingPresentation, meetingRootId } from './meeting/meetingViewState'
 import { bridge, fmtDuration } from '../api'
-import { ISSUE_STATUS_LABELS, TASK_STATUS_LABELS, isParkedQueued, PARKED_QUEUED_LABEL } from '../labels'
+import { ISSUE_STATUS_LABELS, TASK_STATUS_LABELS, isParkedQueued, isSuspendedRunning, PARKED_QUEUED_LABEL, SUSPENDED_RUNNING_LABEL, suspendedDetailLabel } from '../labels'
 import { taskService } from '../task-service'
 import { ui } from '../ui/interaction-center'
 import { useInteractionLayer } from '../hooks/useInteractionLayer'
@@ -531,6 +531,7 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
     const navigationOnly = task.id.startsWith('meeting:')
     const meeting = navigationOnly ? meetingByRootId.get(task.id) : undefined
     const parked = !navigationOnly && isParkedQueued(task)
+    const suspended = !navigationOnly && isSuspendedRunning(task)
     const isPinned = !!issue?.pinned
     const kind = cardKindOf(entry)
     const statusKey = nodeStatus(node)
@@ -542,7 +543,7 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
     return (
       <article
         key={task.id}
-        className={`board-card issue-card kind-${kind} status-${task.status} iss-${statusKey}${parked ? ' is-parked' : ''}${isPinned ? ' is-pinned' : ''}${draggingTask === task.id ? ' is-dragging' : ''}${entry.depth > 0 ? ' is-subcard' : ''}${isRelated ? ' is-related' : ''}${isDimmed ? ' is-dimmed' : ''}`}
+        className={`board-card issue-card kind-${kind} status-${task.status} iss-${statusKey}${parked ? ' is-parked' : ''}${suspended ? ' is-suspended' : ''}${isPinned ? ' is-pinned' : ''}${draggingTask === task.id ? ' is-dragging' : ''}${entry.depth > 0 ? ' is-subcard' : ''}${isRelated ? ' is-related' : ''}${isDimmed ? ' is-dimmed' : ''}`}
         data-card-kind={kind}
         data-task-id={task.id}
         data-root-id={entry.rootId}
@@ -590,7 +591,9 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
           <span className="board-kind-badge">{KIND_LABELS[kind]}</span>
           {meeting && <span className="badge badge-meta" title={meetingPresentation(meeting).detail}>{meetingPresentation(meeting).label}</span>}
           {parked && <span className="badge badge-parked">{PARKED_QUEUED_LABEL}</span>}
-          {!meeting && task.status === 'running' && <span className="board-running-label">运行中</span>}
+          {!meeting && task.status === 'running' && (suspended
+            ? <span className="badge badge-suspended" title={suspendedDetailLabel(task)}>{SUSPENDED_RUNNING_LABEL}</span>
+            : <span className="board-running-label">运行中</span>)}
           {workers.length > 0 && <span className="badge badge-meta" title="下属独立子单完成情况">子单 {done}/{workers.length}</span>}
           {issue?.labels.filter((label) => label !== '委派').slice(0, 2).map((label) => <span className="badge badge-meta" key={label}>{label}</span>)}
         </div>
