@@ -136,7 +136,7 @@ net.Socket.prototype.connect = function (...args) {
 require(${JSON.stringify(installed)})
 `)
     const version = execFileSync(process.execPath, [wrapper, '--version'], { encoding: 'utf8', windowsHide: true }).trim()
-    if (version !== '0.18.0') return
+    if (!/^0\.18\.\d+$/.test(version)) return
     const backends = createBackends(() => ({ nodePath: process.execPath, zcodePath: wrapper, homeDir: fakeHome }))
     const result = await generateCommitMessage({ ...deps, agents: [{ id: 'ag_git', name: 'Git 助手', backend: 'zcode' }], readOnlyBackends: backends }, { dir: repo })
     assert.equal(result.ok, true, JSON.stringify(result))
@@ -390,8 +390,16 @@ try {
   assert.equal(desktopResult.ok, true, JSON.stringify(desktopResult))
   assert.equal(fs.existsSync(path.join(desktopHome, '.zcode', 'cli', 'config.json')), false)
 
-  if (process.platform === 'win32') {
-    const original = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, LOCALAPPDATA: process.env.LOCALAPPDATA }
+  const fixedDProgramFilesZcode = process.platform === 'win32'
+    && ['ZCode', 'zcode'].some((d) => fs.existsSync(path.join('D:\\Program Files', d, 'resources', 'glm', 'zcode.cjs')))
+  if (process.platform === 'win32' && !fixedDProgramFilesZcode) {
+    const original = {
+      HOME: process.env.HOME,
+      USERPROFILE: process.env.USERPROFILE,
+      LOCALAPPDATA: process.env.LOCALAPPDATA,
+      ProgramFiles: process.env.ProgramFiles,
+      'ProgramFiles(x86)': process.env['ProgramFiles(x86)']
+    }
     const fakeLocal = path.join(temp, 'default-local')
     const defaultBundle = path.join(fakeLocal, 'Programs', 'ZCode', 'resources', 'glm', 'zcode.cjs')
     const defaultTrace = path.join(temp, 'default-zcode.jsonl')
@@ -401,6 +409,8 @@ try {
       process.env.HOME = fakeHome
       process.env.USERPROFILE = fakeHome
       process.env.LOCALAPPDATA = fakeLocal
+      process.env.ProgramFiles = path.join(fakeLocal, 'pf')
+      process.env['ProgramFiles(x86)'] = path.join(fakeLocal, 'pf86')
       assert.equal(os.homedir(), fakeHome)
       const { readOnlyBackends: _omitted, ...defaults } = { ...deps, agents: [{ id: 'ag_git', name: 'Git 助手', backend: 'zcode' }] }
       const defaultResult = await generateCommitMessage(defaults, { dir: repo })

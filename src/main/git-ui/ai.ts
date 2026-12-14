@@ -228,7 +228,7 @@ export function createGitAiReadOnlyBackends(
           child.on('close', (code) => code === 0 ? resolve(output.trim()) : reject(new GitAiError('unsupported', '无法确认 ZCode 版本')))
         })
         if (stopped) throw new GitAiError('cancelled', '操作已取消')
-        if (version !== '0.18.0') throw new GitAiError('unsupported', `ZCode ${version || '未知版本'} 尚未验证零工具隔离`)
+        if (!/^0\.18\.\d+$/.test(version)) throw new GitAiError('unsupported', `ZCode ${version || '未知版本'} 尚未验证零工具隔离`)
         const selection = paths.homeDir
           ? selectionFromZcodeHome(sandbox, model)
           : buildModelSelectionFromCliConfig(model, undefined, thinking, bundle, thinkingProtocol)
