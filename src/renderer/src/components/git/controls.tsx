@@ -1,10 +1,11 @@
 import type { GitDispatchAgentInput, GitUiBridge, GitUiResult, GitWorkbenchStatus } from '../../../../shared/git-ui'
 import { isSystemAgent } from '../../../../shared/triage'
 import { ui } from '../../ui/interaction-center'
+import type { AgentInfo } from '../../api'
 
 export type GitFailure = Extract<GitUiResult<never>, { ok: false }>
 export interface AgentChoice {
-  agents: { id: string; name: string }[]
+  agents: AgentInfo[]
   agentId: string
   onAgent: (id: string) => void
 }
@@ -13,9 +14,22 @@ export interface GitActions {
   api: GitUiBridge
   busy: boolean
   choice: AgentChoice
-  run: <T>(call: () => Promise<GitUiResult<T>>, onFailure?: (result: GitFailure) => void) => Promise<T | undefined>
+  run: <T>(call: () => Promise<GitUiResult<T>>, options?: { readOnly?: boolean; onFailure?: (result: GitFailure) => void }) => Promise<T | undefined>
+  confirm: (title: string, body: string, confirmText: string) => Promise<boolean>
+  confirmIfActive: GitActions['confirm']
+  createBranch: (startPoint?: string) => void
+  createTag: (target: string) => void
+  reset: (commitSha: string) => void
   dispatch: (input: Omit<GitDispatchAgentInput, 'agentId' | 'dir'>) => Promise<void>
   onOpenTask: (id: string) => void
+}
+
+export function expectedRevision(status?: GitWorkbenchStatus) {
+  return { expectedHeadSha: status?.headSha, expectedBranch: status?.detached ? '' : status?.branch }
+}
+
+export function sameRevision(current: GitWorkbenchStatus, status: GitWorkbenchStatus) {
+  return current.headSha === status.headSha && current.branch === status.branch && current.detached === status.detached
 }
 
 export function AgentSelect({ choice, disabled }: { choice: AgentChoice; disabled: boolean }) {
@@ -27,7 +41,12 @@ export function AgentSelect({ choice, disabled }: { choice: AgentChoice; disable
 }
 
 export function Protection({ status }: { status: GitWorkbenchStatus }) {
-  if (status.ownership === 'writable-main') return null
+  if (status.ownership === 'writable-main') return status.activeTasks.length ? <div className="gw-soft-banner" role="status">
+    <span className="gw-dot-live" />
+    <span>当前仓库有 {status.activeTasks.length} 个运行中任务（<b>{status.activeTasks.map(task =>
+      `${task.issueIdentifier || task.issueId || task.taskId} ${task.title}`).join('、')}</b>）· 只读浏览 / Fetch / AI 起草均正常可用；破坏性写入将二次确认</span>
+  </div> : null
+  if (status.ownership === 'not-a-repo') return <div className="gw-notice">此目录不是 Git 仓库</div>
   return <div className="gw-notice" role="status">
     <strong>{status.ownership === 'locked-by-task' ? '任务运行中 · 写入已锁定' : '托管工作树 · 只读'}</strong>
     {status.readOnlyReason} {status.managedTask?.title}

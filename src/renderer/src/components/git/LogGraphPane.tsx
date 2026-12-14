@@ -1,0 +1,397 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { computeCommitLanes } from '../../../../shared/git-ui'
+import type {
+  CommitLaneEdge, CommitLaneRow, GitBranchSummary, GitCommitDetail, GitCommitRef,
+  GitLogCommit, GitUiDiffRequest, GitWorkbenchStatus
+} from '../../../../shared/git-ui'
+import { sharedPathKey } from '../../../../shared/path-key'
+import { ui } from '../../ui/interaction-center'
+import { expectedRevision, type GitActions } from './controls'
+import { useGitMenu, type GitMenuItem } from './GitContextMenu'
+import { GitFileList } from './GitFileList'
+import { useSplitSize } from './useSplitSizes'
+
+interface Props {
+  status: GitWorkbenchStatus
+  actions: GitActions
+  branches: GitBranchSummary[]
+  reload: number
+  onSelect: () => void
+  onPreview: (request?: GitUiDiffRequest) => void
+}
+
+interface LogState {
+  commits: GitLogCommit[]
+  snapshotTips?: string[]
+  nextSkip: number
+  hasMore: boolean
+  loading: boolean
+  error?: string
+}
+
+const MERGE_HINT = '合并提交暂不支持直接拣选/还原'
+const PAGE_SIZE = 200
+const ROW_HEIGHT = 30
+const OVERSCAN = 15
+const FALLBACK_HEIGHT = ROW_HEIGHT * 15
+const LANE_START = 16
+const LANE_GAP = 18
+const relativeTime = new Intl.RelativeTimeFormat('zh-CN', { numeric: 'auto' })
+
+function formatRelativeTime(value: string) {
+  const date = new Date(value).getTime()
+  if (!Number.isFinite(date)) return value
+  const seconds = (date - Date.now()) / 1000
+  if (Math.abs(seconds) < 45) return '刚刚'
+  const units: [Intl.RelativeTimeFormatUnit, number][] = [
+    ['year', 365 * 24 * 60 * 60], ['month', 30 * 24 * 60 * 60], ['week', 7 * 24 * 60 * 60],
+    ['day', 24 * 60 * 60], ['hour', 60 * 60], ['minute', 60]
+  ]
+  for (const [unit, duration] of units) {
+    if (Math.abs(seconds) >= duration) return relativeTime.format(Math.round(seconds / duration), unit)
+  }
+  return relativeTime.format(Math.round(seconds), 'second')
+}
+
+function refClass(ref: GitCommitRef) {
+  return ref.kind === 'integration' ? 'gw-ref-int' : `gw-ref-${ref.kind}`
+}
+
+function refLabel(ref: GitCommitRef) {
+  return ref.kind === 'head' && ref.name !== 'HEAD' ? `HEAD → ${ref.name}` : ref.name
+}
+
+function LaneEdge({ edge, incoming }: { edge: CommitLaneEdge; incoming: boolean }) {
+  const fromX = LANE_START + edge.fromCol * LANE_GAP
+  const toX = LANE_START + edge.toCol * LANE_GAP
+  const fromY = incoming ? 0 : ROW_HEIGHT / 2
+  const toY = incoming ? ROW_HEIGHT / 2 : ROW_HEIGHT
+  const stroke = `var(--git-lane-${edge.colorIndex})`
+  if (fromX === toX) return <line x1={fromX} y1={fromY} x2={toX} y2={toY} stroke={stroke} strokeWidth="2" />
+  const middleY = (fromY + toY) / 2
+  return <path d={`M ${fromX} ${fromY} C ${fromX} ${middleY}, ${toX} ${middleY}, ${toX} ${toY}`}
+    fill="none" stroke={stroke} strokeWidth="2" />
+}
+
+function CommitGraph({ lane, width, head }: { lane: CommitLaneRow; width: number; head: boolean }) {
+  return <svg width={width} height={ROW_HEIGHT} viewBox={`0 0 ${width} ${ROW_HEIGHT}`} aria-hidden="true">
+    {lane.incoming.map((edge, index) => <LaneEdge key={`in-${index}`} edge={edge} incoming />)}
+    {lane.outgoing.map((edge, index) => <LaneEdge key={`out-${index}`} edge={edge} incoming={false} />)}
+    <circle cx={LANE_START + lane.col * LANE_GAP} cy={ROW_HEIGHT / 2} r={head ? 4.5 : 4}
+      fill={`var(--git-lane-${lane.colorIndex})`} stroke="var(--bg)" strokeWidth="1.5" />
+  </svg>
+}
+
+export function LogGraphPane({ status, actions, branches, reload, onSelect, onPreview }: Props) {
+  const { api } = actions
+  const { size, splitter } = useSplitSize('log')
+  const { open, menu } = useGitMenu()
+  const [query, setQuery] = useState('')
+  const [scope, setScope] = useState('all')
+  const [revision, setRevision] = useState(0)
+  const [log, setLog] = useState<LogState>({ commits: [], nextSkip: 0, hasMore: false, loading: true })
+  const [selected, setSelected] = useState('')
+  const [detail, setDetail] = useState<GitCommitDetail>()
+  const [detailError, setDetailError] = useState('')
+  const [scrollTop, setScrollTop] = useState(0)
+  const [viewportHeight, setViewportHeight] = useState(0)
+  const listRef = useRef<HTMLDivElement>(null)
+  const previewRef = useRef(onPreview)
+  const selectedRef = useRef(selected)
+  const logSequence = useRef(0)
+  const detailSequence = useRef(0)
+  const loadingRef = useRef(false)
+  const lastSearchKey = useRef('')
+  previewRef.current = onPreview
+  selectedRef.current = selected
+
+  const searchKey = JSON.stringify([status.dir, scope, query.trim()])
+  const disabled = actions.busy || status.ownership !== 'writable-main'
+
+  function selectCommit(hash: string) {
+    if (selectedRef.current === hash) return
+    selectedRef.current = hash
+    detailSequence.current++
+    setSelected(hash)
+    setDetail(undefined)
+    setDetailError('')
+    previewRef.current(undefined)
+  }
+
+  function chooseCommit(hash: string) {
+    onSelect()
+    selectCommit(hash)
+  }
+
+  function invalidateSearch() {
+    onSelect()
+    logSequence.current++
+    loadingRef.current = true
+    selectCommit('')
+    setLog({ commits: [], nextSkip: 0, hasMore: false, loading: true })
+  }
+
+  useEffect(() => {
+    const element = listRef.current
+    if (!element) return
+    const measure = () => setViewportHeight(element.clientHeight)
+    measure()
+    const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(measure)
+    observer?.observe(element)
+    window.addEventListener('resize', measure)
+    return () => { observer?.disconnect(); window.removeEventListener('resize', measure) }
+  }, [])
+
+  useEffect(() => {
+    if (typeof api.onChanged !== 'function') return
+    const unsubscribe = api.onChanged(event => {
+      if (sharedPathKey(event.repoDir) === sharedPathKey(status.repoDir)) {
+        logSequence.current++
+        loadingRef.current = true
+        setRevision(value => value + 1)
+      }
+    })
+    return () => { if (typeof unsubscribe === 'function') unsubscribe() }
+  }, [api, status.repoDir])
+
+  useEffect(() => {
+    if (scope.startsWith('refs/heads/') && !branches.some(branch => `refs/heads/${branch.name}` === scope)) {
+      invalidateSearch()
+      setScope('all')
+    }
+  }, [branches, scope])
+
+  useEffect(() => {
+    const sequence = ++logSequence.current
+    const sameSearch = lastSearchKey.current === searchKey
+    const previous = sameSearch ? selectedRef.current : ''
+    lastSearchKey.current = searchKey
+    loadingRef.current = true
+    setLog({ commits: [], nextSkip: 0, hasMore: false, loading: true })
+    if (listRef.current) listRef.current.scrollTop = 0
+    setScrollTop(0)
+    if (!sameSearch) {
+      if (!selectedRef.current) previewRef.current(undefined)
+      selectCommit('')
+    }
+
+    const load = async () => {
+      try {
+        if (typeof api.log !== 'function') throw new Error('当前版本不支持查看提交历史')
+        const result = await api.log({ dir: status.dir, scope, limit: PAGE_SIZE, skip: 0, query: query.trim() || undefined })
+        if (sequence !== logSequence.current) return
+        if (!result.ok) {
+          setLog({ commits: [], nextSkip: 0, hasMore: false, loading: false, error: result.error })
+          selectCommit('')
+          return
+        }
+        const { commits, nextSkip, hasMore, snapshotTips } = result.data
+        setLog({ commits, snapshotTips, nextSkip, hasMore: hasMore && nextSkip > 0, loading: false })
+        selectCommit(commits.some(commit => commit.hash === previous) ? previous : commits[0]?.hash || '')
+      } catch (error) {
+        if (sequence !== logSequence.current) return
+        setLog({ commits: [], nextSkip: 0, hasMore: false, loading: false, error: String(error) })
+        selectCommit('')
+      } finally {
+        if (sequence === logSequence.current) loadingRef.current = false
+      }
+    }
+    const timer = window.setTimeout(() => { void load() }, query.trim() ? 250 : 0)
+    return () => { window.clearTimeout(timer); logSequence.current++ }
+  }, [api, status.dir, status.headSha, status.branch, status.detached, scope, query, searchKey, revision, reload])
+
+  useEffect(() => {
+    const sequence = ++detailSequence.current
+    setDetail(undefined)
+    setDetailError('')
+    if (!selected) return
+    const load = async () => {
+      try {
+        if (typeof api.commitDetail !== 'function') throw new Error('当前版本不支持查看提交详情')
+        const result = await api.commitDetail({ dir: status.dir, commitSha: selected })
+        if (sequence !== detailSequence.current) return
+        if (result.ok) setDetail(result.data)
+        else setDetailError(result.error)
+      } catch (error) {
+        if (sequence === detailSequence.current) setDetailError(String(error))
+      }
+    }
+    void load()
+    return () => { detailSequence.current++ }
+  }, [api, status.dir, selected])
+
+  async function loadMore() {
+    if (loadingRef.current || !log.hasMore) return
+    loadingRef.current = true
+    const sequence = logSequence.current
+    const skip = log.nextSkip
+    setLog(previous => ({ ...previous, loading: true, error: undefined }))
+    try {
+      const result = await api.log({ dir: status.dir, scope, limit: PAGE_SIZE, skip, snapshotTips: log.snapshotTips, query: query.trim() || undefined })
+      if (sequence !== logSequence.current) return
+      if (!result.ok) {
+        setLog(previous => ({ ...previous, loading: false, error: result.error }))
+        return
+      }
+      if (!selectedRef.current && result.data.commits.length) selectCommit(result.data.commits[0].hash)
+      setLog(previous => {
+        const seen = new Set(previous.commits.map(commit => commit.hash))
+        const appended = result.data.commits.filter(commit => {
+          if (seen.has(commit.hash)) return false
+          seen.add(commit.hash)
+          return true
+        })
+        return {
+          snapshotTips: previous.snapshotTips,
+          commits: [...previous.commits, ...appended],
+          nextSkip: result.data.nextSkip,
+          hasMore: result.data.hasMore && result.data.nextSkip > skip,
+          loading: false
+        }
+      })
+    } catch (error) {
+      if (sequence === logSequence.current) setLog(previous => ({ ...previous, loading: false, error: String(error) }))
+    } finally {
+      if (sequence === logSequence.current) loadingRef.current = false
+    }
+  }
+
+  const lanes = useMemo(() => computeCommitLanes(log.commits), [log.commits])
+  const graphWidth = lanes.reduce((width, lane) => Math.max(width, LANE_START * 2 + (lane.laneCount - 1) * LANE_GAP + 4), 96)
+  const start = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN)
+  const end = Math.min(log.commits.length, Math.ceil((scrollTop + (viewportHeight || FALLBACK_HEIGHT)) / ROW_HEIGHT) + OVERSCAN)
+
+  async function copy(text: string, label: string) {
+    try { await navigator.clipboard.writeText(text); ui.toast.success(`${label}已复制`) }
+    catch { ui.toast.error('复制失败') }
+  }
+
+  async function reveal(path: string) {
+    try {
+      const result = await api.revealFile({ dir: status.dir, file: path })
+      if (!result.ok) ui.toast.error(result.error)
+    } catch (error) { ui.toast.error(String(error)) }
+  }
+
+  async function commitOp(op: 'checkout' | 'cherry-pick' | 'revert', commit: GitLogCommit) {
+    if (op !== 'checkout' && commit.parents.length > 1) return
+    const shortHash = commit.shortHash || commit.hash.slice(0, 7)
+    const prompts = {
+      checkout: ['检出此提交？', `将检出 ${shortHash} 并进入分离 HEAD 状态。`, '检出'],
+      'cherry-pick': ['拣选此提交？', `将 ${shortHash} 拣选到当前分支，可能产生冲突。`, '拣选'],
+      revert: ['还原此提交？', `将创建还原 ${shortHash} 的新提交，可能产生冲突。`, '还原']
+    }
+    const [title, body, confirmText] = prompts[op]
+    if (!await actions.confirm(title, body, confirmText)) return
+    const result = await actions.run(() => api.commitOp({
+      dir: status.dir, op, commitSha: commit.hash, ...expectedRevision(status)
+    }))
+    if (result) ui.toast.success(result.summary)
+  }
+
+  function explain(commit: GitLogCommit) {
+    void actions.dispatch({ action: 'explain-commit', commitSha: commit.hash })
+  }
+
+  function commitMenu(commit: GitLogCommit): GitMenuItem[] {
+    const mergeHint = commit.parents.length > 1 ? MERGE_HINT : undefined
+    return [
+      { label: `检出提交 ${commit.shortHash || commit.hash.slice(0, 7)} (Checkout)`, disabled, action: () => void commitOp('checkout', commit) },
+      { label: '在此提交新建分支…', disabled, action: () => actions.createBranch(commit.hash) },
+      { label: '在此提交打标签 (Tag)…', disabled, action: () => actions.createTag(commit.hash) },
+      { divider: true },
+      { label: '拣选到当前分支 (Cherry-Pick)', disabled: disabled || !!mergeHint, title: mergeHint, action: () => void commitOp('cherry-pick', commit) },
+      { label: '还原此提交 (Revert)', disabled: disabled || !!mergeHint, title: mergeHint, action: () => void commitOp('revert', commit) },
+      { label: '重置当前分支到此提交 (Soft / Mixed / Hard)…', disabled, danger: true, action: () => actions.reset(commit.hash) },
+      { divider: true },
+      { label: '复制完整 Hash', action: () => void copy(commit.hash, 'Hash') },
+      { label: '✨ 让 Agent 解释此次提交', ai: true, action: () => explain(commit) }
+    ]
+  }
+
+  function fileMenu(paths: string[], path: string): GitMenuItem[] {
+    return [
+      { label: '复制相对路径', action: () => void copy((paths.length ? paths : [path]).join('\n'), '路径') },
+      { label: '在资源管理器中定位', action: () => void reveal(path) }
+    ]
+  }
+
+  const currentCommit = detail?.hash === selected ? detail : undefined
+  const mergeHint = currentCommit && currentCommit.parents.length > 1 ? MERGE_HINT : undefined
+
+  return <div className="gw-log-wrap" id="viewLog">
+    <div className="gw-log-left">
+      <div className="gw-log-filter">
+        <input type="search" aria-label="搜索提交" placeholder="搜索提交信息 / Hash / 作者 / 分支名…"
+          value={query} onChange={event => { invalidateSearch(); setQuery(event.target.value) }} />
+        <select className="gw-select" aria-label="提交范围" value={scope}
+          onChange={event => { invalidateSearch(); setScope(event.target.value) }}>
+          <option value="all">全部分支</option>
+          <option value="current">仅当前分支{status.branch ? ` (${status.branch})` : ''}</option>
+          {branches.map(branch => <option key={branch.name} value={`refs/heads/${branch.name}`}>{branch.name}</option>)}
+        </select>
+      </div>
+      <div className="gw-graph-list" ref={listRef} onScroll={event => {
+        const element = event.currentTarget
+        setScrollTop(element.scrollTop)
+        if (element.clientHeight > 0 && element.scrollHeight - element.scrollTop - element.clientHeight <= ROW_HEIGHT * OVERSCAN) void loadMore()
+      }}>
+        <div aria-hidden="true" style={{ height: start * ROW_HEIGHT }} />
+        {log.commits.slice(start, end).map((commit, offset) => {
+          const lane = lanes[start + offset]
+          const isSelected = commit.hash === selected
+          const isHead = commit.refs.some(ref => ref.isHead || ref.kind === 'head') || commit.hash === status.headSha
+          return <div key={commit.hash} className={`gw-commit-row${isSelected ? ' selected' : ''}`}
+            role="button" tabIndex={0} aria-pressed={isSelected}
+            style={{ height: ROW_HEIGHT, gridTemplateColumns: `${graphWidth}px minmax(180px, 1fr) var(--gw-log-meta, 112px 72px 86px)` }}
+            onClick={() => chooseCommit(commit.hash)} onKeyDown={event => {
+              if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); chooseCommit(commit.hash) }
+            }} onContextMenu={event => { chooseCommit(commit.hash); open(event, commitMenu(commit)) }}>
+            <CommitGraph lane={lane} width={graphWidth - 4} head={isHead} />
+            <div className="gw-commit-msg">
+              {commit.refs.map((ref, index) => <span key={`${ref.kind}-${ref.name}-${index}`} className={`gw-ref-chip ${refClass(ref)}`} title={refLabel(ref)}>{refLabel(ref)}</span>)}
+              <span className="gw-clip" title={commit.subject}>{commit.subject}</span>
+            </div>
+            <span className="gw-dim gw-clip" title={commit.authorEmail ? `${commit.author} <${commit.authorEmail}>` : commit.author}>{commit.author}</span>
+            <span className="gw-mono gw-faint" title={commit.hash}>{commit.shortHash || commit.hash.slice(0, 7)}</span>
+            <span className="gw-faint" title={commit.authorDate}>{formatRelativeTime(commit.authorDate)}</span>
+          </div>
+        })}
+        <div aria-hidden="true" style={{ height: Math.max(0, log.commits.length - end) * ROW_HEIGHT }} />
+        {log.error && <div className="gw-empty" role="alert">{log.error}</div>}
+        {!log.commits.length && !log.loading && !log.error && <div className="gw-empty">没有符合条件的提交</div>}
+        {log.loading && <div className="gw-empty" role="status">正在读取提交…</div>}
+        {log.hasMore && <button className="gw-btn gw-btn-sm" disabled={log.loading} onClick={() => void loadMore()}>加载更多</button>}
+        {log.error && !log.hasMore && <button className="gw-btn gw-btn-sm" onClick={() => setRevision(value => value + 1)}>重试</button>}
+      </div>
+    </div>
+    <div {...splitter} className={['gw-splitter-v', splitter.className].filter(Boolean).join(' ')} title="拖动调整详情栏宽度（双击复位）" />
+    <div className="gw-log-right" style={{ width: size }}>
+      {currentCommit ? <>
+        <div className="gw-commit-meta">
+          <div className="gw-commit-title">{currentCommit.subject}</div>
+          {currentCommit.body && <div className="gw-commit-body gw-dim" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{currentCommit.body}</div>}
+          <div className="gw-dim" title={currentCommit.authorEmail}>{currentCommit.author} · {currentCommit.authorDate}</div>
+          <div className="gw-mono gw-faint" title={currentCommit.hash}>{currentCommit.hash}</div>
+          <div className="gw-commit-actions">
+            <button className="gw-btn gw-btn-sm gw-btn-ai" onClick={() => explain(currentCommit)}>✨ 让 Agent 解释提交</button>
+            <button className="gw-btn gw-btn-sm" disabled={disabled || !!mergeHint} title={mergeHint} onClick={() => void commitOp('cherry-pick', currentCommit)}>Cherry-Pick</button>
+            <button className="gw-btn gw-btn-sm" disabled={disabled || !!mergeHint} title={mergeHint} onClick={() => void commitOp('revert', currentCommit)}>Revert</button>
+            <button className="gw-btn gw-btn-sm" disabled={disabled} onClick={() => actions.createBranch(currentCommit.hash)}>建分支</button>
+            <button className="gw-btn gw-btn-sm" disabled={disabled} onClick={() => actions.createTag(currentCommit.hash)}>打 Tag</button>
+            <button className="gw-btn gw-btn-sm" disabled={disabled} onClick={() => actions.reset(currentCommit.hash)}>Reset ▾</button>
+          </div>
+        </div>
+        <div className="gw-sec-bar"><span>提交改动文件</span><span className="gw-spacer" />
+          <span>{currentCommit.files.length} 个文件{currentCommit.truncatedFiles ? '（已截断）' : ''}</span></div>
+        <GitFileList key={currentCommit.hash} files={currentCommit.files}
+          onPreview={path => {
+            onSelect()
+            onPreview({ dir: status.dir, scope: 'commit', baseRef: currentCommit.hash, file: path })
+          }}
+          menuItems={fileMenu} />
+      </> : <div className="gw-empty" role={detailError ? 'alert' : 'status'}>{detailError || (selected ? '正在读取提交详情…' : '选择提交以查看详情')}</div>}
+    </div>
+    {menu}
+  </div>
+}

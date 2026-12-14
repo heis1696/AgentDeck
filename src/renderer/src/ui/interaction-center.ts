@@ -24,8 +24,14 @@ export const MAX_OPEN_TABS = 8
 export const TOAST_TTL_MS = 4200
 export const MAX_VISIBLE_TOASTS = 4
 
-/** 中心只需要任务目录里的这三列（与 shared/types 的 Task 结构兼容） */
-export interface CenterTask { id: string; title: string; parentTaskId?: string | null; viewRootId?: string; hidden?: boolean }
+export interface CenterTask {
+  id: string
+  title: string
+  parentTaskId?: string | null
+  viewRootId?: string
+  hidden?: boolean
+  tabGroupKey?: string
+}
 
 /* ---------------------------------------------------------------- dock */
 
@@ -233,6 +239,22 @@ export interface CatalogCommit {
 /** 任务目录 → 查找表 */
 export function taskCatalogOf(tasks: readonly CenterTask[]): Map<string, CenterTask> {
   return new Map(tasks.map((task) => [task.id, task]))
+}
+
+function coalesceTabGroups(catalog: ReadonlyMap<string, CenterTask>, tabs: readonly string[], activeId: string | null): string[] {
+  const slots = new Map<string, number>()
+  const result: string[] = []
+  for (const id of tabs) {
+    const group = catalog.get(id)?.tabGroupKey
+    const slot = group ? slots.get(group) : undefined
+    if (slot === undefined) {
+      if (group) slots.set(group, result.length)
+      result.push(id)
+    } else if (result[slot] !== activeId) {
+      result[slot] = id
+    }
+  }
+  return result
 }
 
 /** 沿 parentTaskId 上溯到根；缺节点或成环时 broken=true 并停在断点 */
@@ -444,8 +466,13 @@ export function createInteractionCenter(options: InteractionCenterOptions = {}):
   const resolveRoot = (id: string): RootResolution => resolveRootIn(catalog, id)
 
   const activateTab = (id: string): void => {
-    const tabs = state.tabs.includes(id) ? state.tabs : [...state.tabs, id].slice(-MAX_OPEN_TABS)
-    emit({ tabs, activeId: id })
+    if (state.tabs.includes(id)) {
+      emit({ activeId: id })
+      return
+    }
+    const candidates = [...state.tabs, id]
+    const tabs = catalog.get(id)?.tabGroupKey ? coalesceTabGroups(catalog, candidates, id) : candidates
+    emit({ tabs: tabs.slice(-MAX_OPEN_TABS), activeId: id })
   }
 
   /** 与 ui/isRootTab 同源：见 dockRouteRootIdIn（祖先链断裂 → 普通页签兜底） */
@@ -568,13 +595,14 @@ export function createInteractionCenter(options: InteractionCenterOptions = {}):
     }
     catalog = new Map(tasks.map((task) => [task.id, task]))
     catalogReady = true
-    const tabs = [...new Set(state.tabs.filter((id) => !catalog.get(id)?.hidden).map((id) => {
+    const routedTabs = [...new Set(state.tabs.filter((id) => !catalog.get(id)?.hidden).map((id) => {
       const rootId = catalog.get(id)?.viewRootId
       return rootId && catalog.has(rootId) ? rootId : id
     }))]
     const activeTask = state.activeId ? catalog.get(state.activeId) : undefined
-    const activeId = activeTask?.hidden ? tabs[tabs.length - 1] ?? null
+    const activeId = activeTask?.hidden ? routedTabs[routedTabs.length - 1] ?? null
       : activeTask?.viewRootId && catalog.has(activeTask.viewRootId) ? activeTask.viewRootId : state.activeId
+    const tabs = coalesceTabGroups(catalog, routedTabs, activeId)
     if (tabs.length !== state.tabs.length || tabs.some((id, index) => id !== state.tabs[index]) || activeId !== state.activeId) emit({ tabs, activeId })
     migrateDockBuckets()
     reconcilePendingOpens()
@@ -635,8 +663,9 @@ export function createInteractionCenter(options: InteractionCenterOptions = {}):
       if (!routeRootId) continue
       const dockId = `task:${id}`
       // 修正原页签的归属，不覆盖等待期间用户的新导航。
-      const tabs = [...new Set(state.tabs.map((tab) => tab === id ? routeRootId : tab))]
-      emit({ tabs, activeId: state.activeId === id ? routeRootId : state.activeId })
+      const routedTabs = [...new Set(state.tabs.map((tab) => tab === id ? routeRootId : tab))]
+      const activeId = state.activeId === id ? routeRootId : state.activeId
+      emit({ tabs: coalesceTabGroups(catalog, routedTabs, activeId), activeId })
       // 根桶里已有同 id 项（自键兜底刚迁移过来的）只激活不重开：保留原打开请求标识，旧 handle 继续有效
       if (state.docks[routeRootId]?.items.some((item) => item.id === dockId)) api.dock.activate(dockId, { rootId: routeRootId })
       else api.dock.open({ id: dockId, kind: 'task', title: catalog.get(id)?.title ?? id, payload: { taskId: id } }, { rootId: routeRootId })

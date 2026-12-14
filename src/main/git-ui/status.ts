@@ -126,6 +126,21 @@ function parseBranches(raw: string, parsed: ParsedPorcelainV2, truncated: boolea
   return branches
 }
 
+async function fillNumstat(ctx: ReadContext, entries: ParsedPorcelainV2['staged'], cached: boolean) {
+  if (!entries.length) return
+  const result = await runRead(ctx, ['diff', ...(cached ? ['--cached'] : []), '--numstat', '-z', '--no-renames'], { maxBytes: STATUS_MAX_BYTES }).catch(() => null)
+  if (!result?.ok || result.truncated) return
+  const byPath = new Map(entries.map(entry => [entry.path, entry]))
+  for (const line of result.stdout.split('\0')) {
+    const match = /^(\d+)\t(\d+)\t([\s\S]+)$/.exec(line)
+    if (!match) continue
+    const entry = byPath.get(match[3])
+    if (!entry || entry.conflicted) continue
+    entry.additions = Number(match[1])
+    entry.deletions = Number(match[2])
+  }
+}
+
 export async function getStatus(ctx: ReadContext): Promise<GitUiResult<GitWorkbenchStatus>> {
   try {
     const status = await readStatus(ctx)
@@ -140,6 +155,9 @@ export async function getStatus(ctx: ReadContext): Promise<GitUiResult<GitWorkbe
     const commitFields = commitResult?.stdout.replace(/\r?\n$/, '').split('\0')
     if (commitResult && (!commitFields || commitFields.length < 5 || !commitFields[0])) {
       return { ok: false, code: 'git-failed', error: '无法读取最近提交' }
+    }
+    if (!parsed.unborn && !parsed.truncated && !branchResult.truncated && parsed.staged.length + parsed.unstaged.length <= 200) {
+      await Promise.all([fillNumstat(ctx, parsed.unstaged, false), fillNumstat(ctx, parsed.staged, true)])
     }
     const readOnlyReason = ctx.ownership === 'readonly-managed'
       ? '托管工作树只读'
@@ -208,9 +226,8 @@ export async function listRepos(contexts: ReadContext[]): Promise<GitUiResult<Gi
     const repos = [...unique.values()]
     const results: GitRepoSummaryItem[] = new Array(repos.length)
     let next = 0
-    let failure: Extract<GitUiResult<never>, { ok: false }> | undefined
     await Promise.all(Array.from({ length: Math.min(REPO_CONCURRENCY, repos.length) }, async () => {
-      while (next < repos.length && !failure) {
+      while (next < repos.length) {
         const index = next++
         const ctx = repos[index]
         const repoDir = ctx.repoDir || ctx.dir
@@ -225,16 +242,9 @@ export async function listRepos(contexts: ReadContext[]): Promise<GitUiResult<Gi
           results[index] = { ...base, isRepo: false, ahead: 0, behind: 0, staged: 0, unstaged: 0, untracked: 0, conflicted: 0 }
           continue
         }
-        const status = await readStatus(ctx)
-        if (!status.ok) {
-          failure = status
-          continue
-        }
-        const { parsed, raw, sourceTruncated } = status.data
-        if (sourceTruncated) {
-          failure = { ok: false, code: 'git-failed', error: '仓库状态输出超过大小上限，无法提供完整摘要' }
-          continue
-        }
+        const status = await readStatus(ctx).catch(() => null)
+        if (!status?.ok || status.data.sourceTruncated) continue
+        const { parsed, raw } = status.data
         const counts = parsed.truncated ? statusCounts(raw) : {
           staged: parsed.staged.length,
           unstaged: parsed.unstaged.length,
@@ -244,7 +254,7 @@ export async function listRepos(contexts: ReadContext[]): Promise<GitUiResult<Gi
         results[index] = { ...base, isRepo: true, branch: parsed.branch, detached: parsed.detached, ahead: parsed.ahead, behind: parsed.behind, ...counts }
       }
     }))
-    return failure || { ok: true, data: results }
+    return { ok: true, data: results.filter(Boolean) }
   } catch (error) {
     return { ok: false, code: 'git-failed', error: sanitizeGitOutput(error instanceof Error ? error.message : String(error)).slice(0, 2000) }
   }

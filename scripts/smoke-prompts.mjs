@@ -60,6 +60,9 @@ const workerFraming = p.buildHostFraming({ ...hostInput, roleKind: 'worker', can
 check(workerFraming.includes('agentdeck_read_parent_task') && workerFraming.includes('以【子任务指令】为准') && !hostFraming.includes('agentdeck_read_parent_task'), 'MCP 上级任务查询按能力注入')
 check(workerFraming.includes('写进交付报告') && !workerFraming.includes('agentdeck_family_note_add'), '只读备注：交付报告移交队长')
 check(p.buildHostFraming({ ...hostInput, familyNotePermission: 'manage' }).includes('常规推进不写'), '管理备注：不作为常规动作')
+const managedFamilyFraming = p.buildHostFraming({ ...hostInput, familyNotePermission: 'manage' })
+check(['施工步骤', '阶段边界', '完整施工路线', '关键施工细节', '偏离主线', '严禁写执行流水账'].every((part) => managedFamilyFraming.includes(part)), '管理备注：按需锚定分阶段施工路线，防止接力偏离主线')
+check(['完整施工步骤', '关键施工细节', '按需', 'agentdeck_family_note_add', 'agentdeck_family_note_update', '锚定', '不强制', '偏离主线'].every((part) => p.MCP_CONTINUE_BLOCK.includes(part)), 'MCP 接力：可选锚定施工步骤与细节')
 for (const mode of ['normal', 'rejects', 'final']) {
   const feedback = p.buildMcpReportFeedback('报告', '', { mode, canManageFamilyNotes: true })
   check(feedback.split('\n').some((line) => line.includes('agentdeck_record_round') && line.includes('agentdeck_family_note_*') && line.includes('无此类约定时不要写')) &&

@@ -1,0 +1,141 @@
+import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react'
+import type { GitCommitFileChange } from '../../../../shared/git-ui'
+import { useGitMenu, type GitMenuItem } from './GitContextMenu'
+
+export interface GitFileListEntry {
+  path: string
+  status?: string
+  origPath?: string
+  additions?: number
+  deletions?: number
+  binary?: boolean
+}
+
+interface Props {
+  files: readonly (GitCommitFileChange | GitFileListEntry)[]
+  onPreview: (path: string) => void
+  menuItems?: (paths: string[], path: string) => GitMenuItem[]
+  selectedPaths?: readonly string[]
+  onSelectionChange?: (paths: string[]) => void
+  onCopy?: (paths: string[]) => void
+  onShortcut?: (event: KeyboardEvent<HTMLDivElement>, paths: string[]) => void
+  rowActions?: (file: GitFileListEntry) => ReactNode
+  emptyText?: string
+  label?: string
+}
+
+function fileNameParts(path: string): { name: string; parent: string } {
+  const trimmed = path.replace(/\/+$/, '')
+  const separator = trimmed.lastIndexOf('/')
+  const name = trimmed.slice(separator + 1) || path
+  return { name: path.endsWith('/') && trimmed ? `${name}/` : name, parent: separator < 0 ? '' : trimmed.slice(0, separator) }
+}
+
+export function GitFileList({ files, onPreview, menuItems, selectedPaths, onSelectionChange, onCopy, onShortcut, rowActions, emptyText = '没有文件', label = '改动文件' }: Props) {
+  const [internalSelection, setInternalSelection] = useState<string[]>([])
+  const anchor = useRef<string>()
+  const { open, menu } = useGitMenu()
+  const paths = files.map(file => file.path)
+  const pathsKey = JSON.stringify(paths)
+  const available = new Set(paths)
+  const selection = (selectedPaths ?? internalSelection).filter(path => available.has(path))
+  const selected = new Set(selection)
+
+  useEffect(() => {
+    const present = new Set(JSON.parse(pathsKey) as string[])
+    setInternalSelection(previous => {
+      const next = previous.filter(path => present.has(path))
+      return next.length === previous.length ? previous : next
+    })
+    if (anchor.current && !present.has(anchor.current)) anchor.current = undefined
+  }, [pathsKey])
+
+  function updateSelection(next: string[]) {
+    if (selectedPaths === undefined) setInternalSelection(next)
+    onSelectionChange?.(next)
+  }
+
+  function select(path: string, event: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }) {
+    let next: string[]
+    if (event.shiftKey) {
+      const start = paths.indexOf(anchor.current ?? selection[0] ?? path)
+      const end = paths.indexOf(path)
+      const range = paths.slice(Math.min(start < 0 ? end : start, end), Math.max(start, end) + 1)
+      const combined = new Set(event.ctrlKey || event.metaKey ? [...selection, ...range] : range)
+      next = paths.filter(item => combined.has(item))
+    } else if (event.ctrlKey || event.metaKey) {
+      const combined = new Set(selection)
+      if (combined.has(path)) combined.delete(path)
+      else combined.add(path)
+      next = paths.filter(item => combined.has(item))
+      anchor.current = path
+    } else {
+      next = [path]
+      anchor.current = path
+    }
+    updateSelection(next)
+    onPreview(path)
+  }
+
+  function contextMenu(event: MouseEvent<HTMLDivElement>, path: string) {
+    if (!menuItems) return
+    event.preventDefault()
+    const next = selected.has(path) ? selection : [path]
+    if (!selected.has(path)) {
+      anchor.current = path
+      updateSelection(next)
+    }
+    onPreview(path)
+    open(event, menuItems(next, path))
+  }
+
+  function keyboard(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.nativeEvent.isComposing || event.altKey) return
+    if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && paths.length) {
+      event.preventDefault()
+      const focused = (event.target as HTMLElement).getAttribute('data-path') ?? selection.at(-1)
+      const current = focused ? paths.indexOf(focused) : -1
+      const next = current < 0 ? 0 : Math.max(0, Math.min(paths.length - 1, current + (event.key === 'ArrowDown' ? 1 : -1)))
+      select(paths[next], event)
+      event.currentTarget.querySelectorAll<HTMLElement>('[role="option"]')[next]?.focus()
+    } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
+      event.preventDefault()
+      updateSelection(paths)
+      if (!anchor.current) anchor.current = paths[0]
+    } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'c' && onCopy && selection.length) {
+      event.preventDefault()
+      onCopy(selection)
+    } else {
+      onShortcut?.(event, selection)
+    }
+  }
+
+  return <>
+    <div className="gw-file-list" role="listbox" aria-label={label} aria-multiselectable="true" tabIndex={0} onKeyDown={keyboard}>
+      {!files.length && <div className="gw-empty">{emptyText}</div>}
+      {files.map(file => {
+        const { name, parent } = fileNameParts(file.path)
+        const code = file.status?.charAt(0) || 'M'
+        return <div key={file.path} className={`gw-file-row${selected.has(file.path) ? ' selected' : ''}`}
+          role="option" aria-selected={selected.has(file.path)} data-path={file.path} tabIndex={-1} title={file.origPath ? `${file.origPath} → ${file.path}` : file.path}
+          onClick={event => { event.currentTarget.focus(); select(file.path, event) }}
+          onContextMenu={event => { event.currentTarget.focus(); contextMenu(event, file.path) }}
+          onKeyDown={event => {
+            if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
+              event.preventDefault()
+              select(file.path, event)
+            }
+          }}>
+          <span className={`gw-status-code st-${code === '?' ? 'Q' : code}`}>{code}</span>
+          <div className="gw-file-name"><b>{name}</b>{parent && <span>{parent}</span>}</div>
+          <span className="gw-stat-mini">{file.binary ? '二进制' : <>
+            {file.additions !== undefined && <span className="add">+{file.additions}</span>}
+            {file.deletions !== undefined && <span className="del">-{file.deletions}</span>}
+          </>}</span>
+          {rowActions && <span className="gw-row-hover-acts" onClick={event => event.stopPropagation()}>{rowActions(file)}</span>}
+        </div>
+      })}
+    </div>
+    {menu}
+  </>
+}

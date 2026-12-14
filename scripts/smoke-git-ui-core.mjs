@@ -40,7 +40,6 @@ try {
   await build({
     stdin: { contents: ['index', 'lock', 'exec', 'output'].map(name => `export * from './src/main/git-ui/${name}'`).join('\n') + `
       export * from './src/shared/git-ui'
-      export * from './src/main/git-ui/workspace-approvals'
       export * from './src/main/ipc/git-ui'
       export { handlers } from 'electron'`, resolveDir: root },
     plugins: [{ name: 'ipc-stub', setup(builder) {
@@ -52,25 +51,49 @@ try {
     bundle: true, platform: 'node', format: 'cjs', outfile
   })
   const { GitWorkbenchService, GitOutput, parsePorcelainV2Z, runGitStream, withRepoWriteLock, registerGitUiIpc, handlers } = createRequire(import.meta.url)(outfile)
-  const { sanitizeGitOutput, WorkspaceApprovals, inspectWorkspace } = createRequire(import.meta.url)(outfile)
+  const { sanitizeGitOutput } = createRequire(import.meta.url)(outfile)
   assert.equal(sanitizeGitOutput('https://abc@host http://user:pass@host'), 'https://***@host http://***@host')
   assert.equal(sanitizeGitOutput('Authorization: Bearer partial'), 'Authorization: Bearer ***')
   assert.equal(sanitizeGitOutput('Authorization: xyz\nnext'), 'Authorization: ***\nnext')
   const events = []
+  const trashed = []
+  const dispatched = []
+  const revealed = []
   service = new GitWorkbenchService({
     userData: temp, recentDirs: () => [dir], openPath: async () => '',
+    trashItem: async file => {
+      trashed.push(file)
+      if (path.basename(file) === 'child') throw new Error('trash unavailable')
+      fs.unlinkSync(file)
+    },
+    showItemInFolder: file => revealed.push(file),
     store: { list: () => tasks, get: id => tasks.find(task => task.id === id) }, issueStore: { get: () => undefined },
-    runner: {}, ai: { agents: [], presets: [] }
+    runner: {}, ai: {
+      agents: [{ id: 'dev', name: 'dev', backend: 'codex' }], presets: [],
+      createTask: input => ({ ...input, id: 'review' }), enqueueTask: task => dispatched.push(task)
+    }
   })
   service.onChanged(event => events.push(event))
   registerGitUiIpc({ gitWorkbench: service })
   const preload = fs.readFileSync(path.join(root, 'src/preload/index.ts'), 'utf8')
   const invokes = [...preload.matchAll(/invoke\('(git-ui:[^']+)'/g)].map(match => match[1])
-  assert.equal(invokes.length, 18)
+  assert.equal(invokes.length, 28)
   assert.deepEqual([...handlers.keys()].sort(), invokes.sort())
-  for (const handle of handlers.values()) assert.equal((await handle({}, null)).ok, false)
+  for (const handle of handlers.values()) code(await handle({}, null), 'bad-request')
   code(await handlers.get('git-ui:stage')({}, { dir, files: ['../outside'] }), 'bad-request')
   code(await handlers.get('git-ui:sync')({}, { dir, op: 'push', force: true }), 'bad-request')
+  for (const [channel, input] of [
+    ['log', { dir, limit: 0 }], ['log', { dir, skip: 1.5 }], ['log', { dir, scope: '--all' }],
+    ['commit-detail', { dir, commitSha: 'HEAD' }], ['refs', path.join(dir, '.git')],
+    ['branch-op', { dir, op: 'create', name: 'topic', force: true }],
+    ['branch-op', { dir, op: 'rename', name: 'a' }], ['branch-op', { dir, op: 'constructor', name: 'a' }],
+    ['tag-op', { dir, op: 'delete', name: '-d' }], ['stash-op', { dir, op: 'drop', ref: 'stash@{x}' }],
+    ['stash-op', { dir, op: 'drop', ref: 'stash@{0}' }],
+    ['commit-op', { dir, op: 'reset', commitSha: 'a'.repeat(40), resetMode: 'keep' }],
+    ['apply-hunk', { dir, file, scope: 'staged', action: 'stage', hunkIndex: 0 }],
+    ['apply-hunk', { dir, file, scope: 'unstaged', action: 'stage', hunkIndex: 0 }],
+    ['ignore-file', { dir, patterns: ['foo\n!bar'] }], ['reveal-file', { dir, file: '.git/config' }]
+  ]) code(await handlers.get('git-ui:' + channel)({}, input), 'bad-request')
   const review = { taskId: 'task', expectedSourceSha: 'a'.repeat(40), expectedTargetSha: 'b'.repeat(40),
     expectedSourceBranch: 'topic', expectedTargetBranch: 'main', conflictAgentId: 'dev', strategy: 'keep-conflict-for-agent' }
   const submit = handlers.get('git-ui:merge-integration')
@@ -109,56 +132,91 @@ try {
   const other = path.join(temp, 'other')
   fs.mkdirSync(other)
   execFileSync('git', ['-C', other, 'init', '-q'])
-  assert.equal(data(await service.repos([other])).length, 1)
-  code(await service.status(other), 'dir-not-allowed')
-  const approvalFile = path.join(temp, 'git-allowed-workspaces.json')
-  const alias = path.join(temp, 'alias')
-  const link = target => fs.symlinkSync(target, alias, process.platform === 'win32' ? 'junction' : 'dir')
-  link(dir)
-  fs.writeFileSync(approvalFile, JSON.stringify([alias]))
-  const approvals = new WorkspaceApprovals(approvalFile)
-  await approvals.load()
-  assert.equal(approvals.isRevoked(alias), true)
-  const originalBinding = await inspectWorkspace(alias)
-  assert.equal(originalBinding.realDir, dir)
-  assert.equal(originalBinding.commonDir, path.join(dir, '.git'))
-  assert.equal(await approvals.approve(originalBinding), true)
-  assert.deepEqual(JSON.parse(fs.readFileSync(approvalFile, 'utf8')), [originalBinding])
-  const loaded = new WorkspaceApprovals(approvalFile)
-  await loaded.load()
-  assert.ok((await loaded.list()).includes(alias))
-  fs.unlinkSync(alias)
-  link(other)
-  assert.equal(await loaded.approve(originalBinding), false)
-  assert.deepEqual(await loaded.list(alias), [])
-  assert.equal(loaded.isRevoked(alias), true)
-  const reloaded = new WorkspaceApprovals(approvalFile)
-  await reloaded.load()
-  assert.deepEqual(await reloaded.list(), [])
-  assert.equal(reloaded.isRevoked(alias), true)
-  tasks.push({ id: 'stale', status: 'done', workdir: alias, createdAt: Date.now() })
-  code(await service.status(alias), 'dir-not-allowed')
-  tasks.pop()
-  tasks.push({ id: 'normal', status: 'done', workdir: other, createdAt: Date.now() })
+  const missing = path.join(temp, 'gone')
+  const damaged = path.join(temp, 'damaged')
+  execFileSync('git', ['init', '-q', damaged])
+  fs.writeFileSync(path.join(damaged, '.git', 'index'), 'broken')
+  const repos = data(await service.repos([missing, other, damaged]))
+  assert.deepEqual(repos.map(item => item.repoDir).sort(), [dir, other].sort())
   assert.equal(data(await service.status(other)).ownership, 'writable-main')
+  assert.deepEqual(data(await service.log({ dir: other, scope: 'all' })).commits, [])
+  fs.writeFileSync(path.join(other, file), 'keep me')
+  code(await service.stage({ dir: other, files: [file] }), 'dir-not-allowed')
+  code(await service.discard({ dir: other, files: [file], includeUntracked: true }), 'dir-not-allowed')
+  code(await service.branchOp({ dir: other, op: 'create', name: 'denied' }), 'dir-not-allowed')
+  assert.equal(fs.readFileSync(path.join(other, file), 'utf8'), 'keep me')
+  const nested = path.join(other, 'nested')
+  fs.mkdirSync(nested)
+  tasks.push({ id: 'bound', status: 'done', workdir: nested })
+  data(await service.stage({ dir: other, files: [file] }))
   tasks.pop()
-  const unboundDir = path.join(temp, 'not-a-repo')
-  fs.mkdirSync(unboundDir)
-  const plain = await inspectWorkspace(unboundDir)
-  assert.equal(plain.commonDir, '')
-  assert.equal(await loaded.approve(plain), true)
-  execFileSync('git', ['-C', unboundDir, 'init', '-q'])
-  assert.deepEqual(await loaded.list(unboundDir), [])
-  assert.equal(await loaded.approve(await inspectWorkspace(unboundDir)), true)
-  fs.renameSync(path.join(unboundDir, '.git'), path.join(unboundDir, 'previous-git'))
-  execFileSync('git', ['-C', unboundDir, 'init', '-q'])
-  assert.deepEqual(await loaded.list(unboundDir), [])
-  assert.ok(!fs.readdirSync(temp).some(name => name.startsWith('git-allowed-workspaces.json.')))
-  for (const task of [{ status: 'running' }, { status: 'queued' }, { status: 'done', gitOperation: {} }]) {
+  code(await service.unstage({ dir: other, files: [file] }), 'dir-not-allowed')
+  code(await service.status(temp), 'not-a-repo')
+  for (const invalid of [missing, '', '.', dir + '/..', dir + '/.git', dir + '/\x01', path.join(dir, file), wt + '/nested', path.dirname(wt)]) {
+    code(await service.status(invalid), 'dir-not-allowed')
+  }
+  data(await service.revealFile({ dir: wt, file }))
+  assert.equal(revealed.at(-1), path.join(wt, file))
+  const isolated = async protectedDir => {
+    for (const action of ['explain-commit', 'review-changes']) {
+      data(await service.dispatchAgent({ dir: protectedDir, action, commitSha: first.sha }))
+      const { workdir, prompt } = dispatched.at(-1)
+      assert.notEqual(workdir, wt)
+      assert.notEqual(workdir, dir)
+      assert.equal(path.dirname(workdir), path.join(temp, 'git-readonly-sessions'))
+      assert.deepEqual(fs.readdirSync(workdir), ['CONTEXT.md'])
+      assert.equal(fs.readFileSync(path.join(workdir, 'CONTEXT.md'), 'utf8'), prompt)
+      assert.ok(prompt.includes(action === 'explain-commit' ? first.sha : '已暂存'))
+    }
+  }
+  await isolated(wt)
+  data(await service.dispatchAgent({ dir, action: 'review-changes' }))
+  assert.equal(dispatched.at(-1).workdir, dir)
+  const remote = path.join(temp, 'local.git')
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', remote])
+  git('remote', 'add', 'origin', remote)
+  git('push', 'origin', 'main')
+  execFileSync('git', ['-C', remote, 'tag', 'remote-only', 'main'])
+  const protectedFetch = async (target, ownership) => {
+    for (const spec of ['+refs/heads/*:refs/heads/*', 'refs/heads/main', '+refs/heads/*:refs/remotes/origin/../../heads/*']) {
+      git('config', 'remote.origin.fetch', spec)
+      code(await service.sync({ dir: target, op: 'fetch' }), ownership)
+    }
+    git('config', 'remote.origin.fetch', '+refs/heads/*:refs/remotes/origin/*')
+    git('update-ref', '-d', 'refs/remotes/origin/main')
+    data(await service.sync({ dir: target, op: 'fetch' }))
+    assert.equal(git('rev-parse', 'refs/remotes/origin/main'), first.sha)
+    assert.equal(git('tag', '--list', 'remote-only'), '')
+    assert.equal(fs.existsSync(git('-C', target, 'rev-parse', '--path-format=absolute', '--git-path', 'FETCH_HEAD')), false)
+  }
+  await protectedFetch(wt, 'readonly-managed')
+  code(await service.dispatchAgent({ dir: wt, action: 'split-commits' }), 'readonly-managed')
+  git('switch', '-c', 'agentdeck/task-locked')
+  assert.equal(data(await service.status(dir)).ownership, 'readonly-managed')
+  git('switch', 'main')
+  for (const task of [{ status: 'running' }, { status: 'queued' }, { status: 'queued', parked: true, gitOperation: {} },
+    { status: 'running', worktree: { repoDir: dir, path: wt } }]) {
     tasks.push({ id: 'active', workdir: dir, title: 'active', ...task })
-    code(await service.stage({ dir, files: [file] }), 'locked-by-task')
+    const state = data(await service.status(dir))
+    assert.equal(state.ownership, 'writable-main')
+    assert.deepEqual(state.activeTasks.map(item => item.taskId), task.status === 'running' && !task.worktree ? ['active'] : [])
+    data(await service.stage({ dir, files: [file] }))
     tasks.pop()
   }
+  tasks.push({ id: 'busy', workdir: wt, status: 'done', worktree: { repoDir: dir, path: wt }, gitOperation: {} })
+  const locked = data(await service.status(dir))
+  assert.equal(locked.ownership, 'locked-by-task')
+  assert.equal(locked.activeTasks[0].gitOperation, true)
+  code(await service.stage({ dir, files: [file] }), 'locked-by-task')
+  code(await service.sync({ dir, op: 'push' }), 'locked-by-task')
+  code(await service.dispatchAgent({ dir, action: 'resolve-conflict' }), 'locked-by-task')
+  await protectedFetch(dir, 'locked-by-task')
+  await isolated(dir)
+  git('remote', 'remove', 'origin')
+  data(await handlers.get('git-ui:log')({}, { dir, scope: 'current' }))
+  data(await handlers.get('git-ui:commit-detail')({}, { dir, commitSha: first.sha }))
+  data(await handlers.get('git-ui:refs')({}, dir))
+  tasks.pop()
   let concurrent = 0
   await Promise.all([dir, wt, dir, wt].map(cwd => withRepoWriteLock(cwd, async () => {
     assert.equal(++concurrent, 1)
@@ -172,26 +230,34 @@ try {
   assert.equal(diff.deletions, 1)
   const discard = data(await service.discard({ dir, files: [file], expectedHeadSha: first.sha }))
   assert.equal(read(file), 'base\n')
-  assert.ok(fs.readFileSync(discard.backupPath, 'utf8').includes('+edited'))
-  git('apply', discard.backupPath)
-  assert.equal(read(file), 'edited\n')
+  assert.deepEqual(discard, { restoredCount: 1, trashedCount: 0 })
+  write(file, 'edited\n')
   data(await service.stage({ dir, files: [file] }))
+  write(file, 'edited\nextra\n')
+  const counts = data(await service.status(dir))
+  assert.deepEqual([counts.staged[0].additions, counts.staged[0].deletions], [1, 1])
+  assert.deepEqual([counts.unstaged[0].additions, counts.unstaged[0].deletions], [1, 0])
   assert.ok(data(await service.diff({ dir, file, scope: 'staged' })).diff.includes('+edited'))
   data(await service.unstage({ dir, files: [file] }))
   assert.equal(git('diff', '--cached'), '')
   data(await service.discard({ dir, files: [file] }))
   write('new file', 'untracked data\n')
   assert.equal(data(await service.diff({ dir, file: 'new file', scope: 'untracked' })).additions, 1)
-  const backup = data(await service.discard({ dir, files: ['new file'], includeUntracked: true }))
+  const removed = data(await service.discard({ dir, files: ['new file'], includeUntracked: true }))
   assert.equal(fs.existsSync(path.join(dir, 'new file')), false)
-  git('apply', backup.backupPath)
-  assert.equal(read('new file'), 'untracked data\n')
+  assert.deepEqual(removed, { restoredCount: 0, trashedCount: 1 })
+  assert.equal(path.basename(trashed.at(-1)), 'new file')
+  assert.equal(path.dirname(path.dirname(trashed.at(-1))), path.join(dir, '.git', 'agentdeck-trash'))
+  assert.ok(!fs.existsSync(path.dirname(trashed.at(-1))))
   fs.mkdirSync(path.join(dir, 'new folder'))
   write('new folder/child', 'child\n')
   const folder = { dir, files: ['new folder/'] }
   assert.equal(data(await service.stage(folder)).affected, 1)
   data(await service.unstage({ dir, files: ['new folder/child'] }))
-  assert.equal(data(await service.discard({ ...folder, includeUntracked: true })).restoredCount, 1)
+  assert.equal(data(await service.discard({ ...folder, includeUntracked: true })).trashedCount, 1)
+  assert.equal(path.basename(trashed.at(-1)), 'child')
+  assert.equal(path.dirname(path.dirname(trashed.at(-1))), path.join(dir, '.git', 'agentdeck-trash'))
+  assert.ok(!fs.existsSync(path.dirname(trashed.at(-1))))
   assert.equal(fs.existsSync(path.join(dir, 'new folder/child')), false)
   code(await service.stage({ dir, files: ['.agentdeck-worktrees/task/' + file] }), 'bad-request')
   git('update-ref', 'refs/remotes/origin/main', 'HEAD')
@@ -226,13 +292,14 @@ try {
   assert.equal(git('rev-list', '--parents', '-1', 'HEAD').split(' ').length, 3)
   code(await service.commit({ dir, message: 'merge', amend: true }), 'amend-blocked')
   assert.ok(events.some(event => event.reason === 'continue'))
-  const remote = path.join(temp, 'local.git')
-  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', remote])
   git('remote', 'add', 'origin', remote)
-  data(await service.sync({ dir, op: 'push', setUpstream: true }))
+  code(await service.sync({ dir, op: 'push', setUpstream: true, expectedHeadSha: '0'.repeat(40) }), 'stale-ref')
+  code(await service.sync({ dir, op: 'push', setUpstream: true, expectedBranch: 'other' }), 'stale-ref')
+  data(await service.sync({ dir, op: 'push', setUpstream: true, expectedHeadSha: git('rev-parse', 'HEAD'), expectedBranch: 'main' }))
   assert.equal(git('rev-parse', '@{upstream}'), git('rev-parse', 'HEAD'))
   data(await service.sync({ dir, op: 'fetch' }))
-  data(await service.sync({ dir, op: 'pull', pullMode: 'ff-only' }))
+  code(await service.sync({ dir, op: 'pull', pullMode: 'ff-only', expectedBranch: 'other' }), 'stale-ref')
+  data(await service.sync({ dir, op: 'pull', pullMode: 'ff-only', expectedHeadSha: git('rev-parse', 'HEAD'), expectedBranch: 'main' }))
   const fetching = service.sync({ dir, op: 'fetch', opId: 'sync' })
   assert.equal((await service.cancelOp('sync')).ok, true)
   code(await fetching, 'cancelled')

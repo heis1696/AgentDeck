@@ -6,6 +6,7 @@ import { sanitizeGitOutput } from '../../shared/git-ui'
 import type { GitUiDiffData, GitUiDiffRequest, GitUiResult } from '../../shared/git-ui'
 import { sharedPathKey } from '../../shared/path-key'
 import type { ReadContext } from './status'
+import { hashRawHunk, HUNK_DIFF_OPTIONS, parseRawDiffPatch } from './patch'
 
 const DIFF_MAX_BYTES = 256 * 1024
 const METADATA_MAX_BYTES = 128 * 1024
@@ -358,7 +359,7 @@ export async function getDiff(ctx: ReadContext, input: GitUiDiffRequest): Promis
       return await readUntrackedDiff(root, file, filePath, inspected.data.identity)
     }
 
-    const prefix = ['-C', root]
+    const prefix = ['-C', root, '-c', 'diff.suppressBlankEmpty=false']
     if (input.scope === 'commit') prefix.push('diff-tree', '--root', '-m', '--first-parent', '--no-commit-id', '-r')
     else {
       prefix.push('diff')
@@ -389,7 +390,11 @@ export async function getDiff(ctx: ReadContext, input: GitUiDiffRequest): Promis
         }
       }
     }
-    const patch = await ctx.git([...prefix, '--patch', ...tail], { maxBytes: DIFF_MAX_BYTES })
+    const actionable = input.scope === 'staged' || input.scope === 'unstaged'
+    const options = { maxBytes: DIFF_MAX_BYTES, captureBuffer: actionable }
+    const patch: GitReadResult & { stdoutBuffer?: Buffer } = await ctx.git([
+      ...prefix, '--patch', ...(actionable ? HUNK_DIFF_OPTIONS : []), ...tail
+    ], options)
     if (!patch.ok && !patch.truncated) return gitFailure(patch)
     const finalCheck = await inspectFile(root, file)
     if (!finalCheck.ok) return finalCheck
@@ -406,6 +411,8 @@ export async function getDiff(ctx: ReadContext, input: GitUiDiffRequest): Promis
         binary: false,
         truncated: bounded.truncated,
         empty: false,
+        ...(actionable && !bounded.truncated && patch.stdoutBuffer
+          ? { hunkHashes: parseRawDiffPatch(patch.stdoutBuffer).hunks.map(hunk => hashRawHunk(hunk.bytes)) } : {}),
         ...(note ? { note } : {})
       }
     }

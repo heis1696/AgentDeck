@@ -1,7 +1,7 @@
 # 内置一站式 Git 工作台（Git Workbench）设计方案
 
 > 文档日期：2026-12-14  
-> 状态：**阶段 1 已完成并验证通过 · 待推进阶段 2**  
+> 状态：**阶段 1 已落地（`3321433`）；根据实机试用反馈，阶段 2 合并修复全部体验硬伤并交付 SmartGit 主力能力（视觉基准见 `docs/preview/git-workbench-v2.html`）**  
 > 适用基线：AgentDeck v0.36.0（Electron + React；主进程热更链路零运行时 npm 依赖）
 
 ---
@@ -328,17 +328,47 @@ src/
   - `scripts/smoke-ui-git-workbench.mjs`：渲染层左右分栏对齐纯函数与视图交互冒烟。
 - **必过验证门**：`npm run typecheck`、`npm run build`、`npm run smoke:stage6`、`npm run smoke:worktrees`、`npm run smoke:auto-merge`、`npm run smoke:prompts`、`npm run smoke:ui`、`npm run check:architecture`、`npm run check:design -- --check-baseline`。
 
-### 阶段 2：全面替代外部 Git 工具主力（Log Graph + 分支/Tag/Stash + Hunk + AI 审阅/拆提交）
+### 阶段 2：体验硬伤彻底修复 + 全面替代外部 Git 工具主力（Log Graph + 分支/Tag/Stash + Hunk + 多选/右键/可调分栏）
 
-- **范围**：
-  1. **Log Graph 视图**：分页加载 + 虚拟滚动 + SVG 多轨泳道图 + 多维检索（消息/作者/Hash/Ref）+ Commit 详情与文件 Diff；
-  2. **完整分支 / Tag / Stash 管理**：左侧树展示 Local/Remote/Tags/Stashes/Worktrees，支持新建/切换/重命名/删除分支、Merge/Rebase 到当前分支、Tag 与 Stash 预览/应用/弹出/删除；
-  3. **常用历史操作**：右键 `Checkout` / `Create Branch・Tag` / `Cherry-Pick` / `Revert` / `Reset (Soft/Mixed/Hard)`（Hard 自动留备份点 + 二次确认；冲突统一接入阶段 1 冲突横幅与派 Agent 解冲突）；
-  4. **Hunk 块级 Stage / Unstage / Discard**（独立原始补丁引擎）；
-  5. **选中改动 / 提交一键 AI 审查、解释或拆提交**全入口接通。
+> **视觉与交互基准原型**：[docs/preview/git-workbench-v2.html](../preview/git-workbench-v2.html)（所有渲染层布局、配色、密度、右键菜单与拖拽分割条均以此原型为视觉对齐基准）。
+
+- **A. 阶段 1 实机试用硬伤根治（P0 优先，必须全部闭环）**：
+  1. **彻底解除「按钮全灰 / 过度锁死」**：
+     - 修正 `src/main/git-ui/guard.ts`：`queued`（含待办/停放任务）绝不锁主检出工作区；即使存在 `running` 普通任务，**所有只读操作（Fetch / 查看状态与 Diff / 查看 Log Graph / AI Commit Message / 让 Agent 审查或解释）永远可用不灰掉**；主检出仅在瞬时 `gitOperation` 租约持锁期硬互斥，其余存在 `running` 任务时展示**非阻断黄色状态条**（对 `Checkout / Reset / Discard` 等高危写入在前端做确认提示即可），**托管 Worktree（`.agentdeck-worktrees/*`）保持严格只读**。
+  2. **彻底修通目录授权与「+ 添加仓库」**：
+     - 对齐 `workspace:gitSummary` / `workspace:listEntries` / `workspace:readFile` 的可信目录模型：用户当前工作区、`recentWorkspaces`、任务绑定目录及工具栏新增 **「+ 添加仓库」（调 `dialog:pick-dir`）** 开箱即用，取消导致「直达目录即拒访/反复弹原生框」的阻塞式授权弹窗断层；仍坚守路径越界校验、屏蔽复用池 worktree、托管 worktree 只读。
+  3. **彻底修好「丢弃（Discard）」并移除强行备份**：
+     - 根因修复：`src/main/git-ui/commit.ts` 移除 `git diff --name-only` 过滤（Windows `core.autocrlf` 下 CRLF 差异导致 `restoredCount: 0` 丢弃失效）；
+     - 取消强行生成 2MB 补丁备份与冗余备份路径提示（同步移掉 `2MB` 大小拒单限制）：已跟踪文件经清晰二次确认后直接 `git restore --worktree`（支持对已暂存文件「丢弃全部改动」走 `git restore --staged --worktree`），未跟踪文件优先走 Electron `shell.trashItem` 进系统回收站（可从系统回收站找回，失败降级删除）。
+  4. **文件多选 + 右键上下文菜单**：
+     - Working Tree 与 Commit Files 列表支持单击、`Ctrl/Cmd+Click` 多选、`Shift+Click` 连续区间多选、`Ctrl+A` 全选，批量 `Stage / Unstage / Discard`；
+     - 统一自定义右键菜单（`GitContextMenu`）：文件右键支持 `暂存/取消暂存`、`丢弃改动`、`加入 .gitignore`、`复制相对路径`、`在资源管理器中定位`、`✨ 让 Agent 审查/解释`；分支/提交/Stash 右键提供全套高频操作。
+  5. **可拖拽调整各分区大小并持久化（`localStorage`）**：
+     - 左栏宽度、上下（主区 vs Diff）高度比例、Working Tree 文件表 vs Commit 栏宽度、Log Graph 图谱 vs 提交详情栏宽度、Output 抽屉高度全部支持拖动分割条调整 + 双击复位。
+  6. **界面信息密度与直观度重构**：
+     - 三模式标签按 `提交图谱 (Log Graph)` / `工作区变更 (N)` / `集成分支审查 (M)` 呈现，**工作区干净时默认展示「提交图谱」**，彻底告别打开一片空白；
+     - 文件行按「着色状态字母 + 加粗文件名 + 暗色父目录 + 行级 `+/-` 统计 + 悬停快捷按钮」排布，信息一目了然；
+     - 顶部工具栏补齐 `+ 添加仓库`、分支胶囊、同步组、`+ 新建分支`、`Stash ▾`、`刷新`、`Output`。
+
+- **B. 阶段 2 核心 SmartGit 主力功能**：
+  1. **Log Graph 提交拓扑图（`src/main/git-ui/log.ts` + `src/shared/git-ui.ts` + `LogGraphPane.tsx`）**：
+     - 分页拉取 `git log --topo-order`（`200` 条/页，支持「全部分支 / 仅当前分支」、按消息/作者/Hash/分支实时搜索过滤）；
+     - 纯函数 `computeCommitLanes` 计算多轨泳道与连线，`tokens.css` 增补 `--git-lane-0..7`（暗/浅双主题）；手写定高虚拟滚动 + SVG 泳道连线 + Ref 胶囊（HEAD/本地分支/远端分支/Tag/集成分支）；右侧展示提交详情、改动文件表（含 `+/-` 统计）与点击预览左右分栏 Diff。
+  2. **完整分支 / Tag / Stash 管理（`src/main/git-ui/refs.ts`）**：
+     - 左侧折叠树展示本地分支、远端分支、Tags、Stashes 与 AgentDeck 联动；
+     - 支持新建/切换/重命名/删除分支、Merge/Rebase 到当前分支（遇冲突自动进入阶段 1 `ConflictBanner` + 一键派 Agent 解冲突）、创建/删除 Tag、Stash 保存（含 `-u` 未跟踪选项）/预览 Diff/Apply/Pop/Drop，以及将选中文件快捷加入 `.gitignore`。
+  3. **历史提交右键操作**：
+     - `Checkout`、`基于此提交新建分支`、`打 Tag`、`Cherry-Pick`、`Revert`、`Reset (Soft / Mixed / Hard)`（Hard 强制危险确认）、`复制完整 Hash`、`✨ 让 Agent 解释此次提交`。
+  4. **Hunk 块级 Stage / Unstage / Discard（`src/main/git-ui/patch.ts` + `GitDiffViewer.tsx`）**：
+     - 独立原始补丁引擎解析 `git diff -U3` 原始行（保留 CRLF/LF 与无尾行标记），经 `stdin` 调用 `git apply --cached --unidiff-zero` / `git apply --cached -R` / `git apply -R`；
+     - `GitDiffViewer` 每个 `@@` Hunk 头部内联提供「暂存此块」「取消暂存此块」「丢弃此块」按钮。
+  5. **AI Commit Message 提示优化**：
+     - 未配 API 预设且后端不支持零工具只读 CLI 时，提供一键跳转「Agent 管理 → Git 助手」配置提示，同时支持扩展至通用非破坏提示或用户自定义预设。
+
 - **新增专项测试**：
-  - `scripts/smoke-git-ui-log-graph.mjs`：分页泳道算法、合并分叉拓扑正确性、搜索过滤、Reset 安全备份；
-  - `scripts/smoke-git-ui-patch.mjs`：Windows CRLF/LF、中文路径、无末尾换行、首尾 Hunk 暂存/取消暂存/丢弃真实临时仓回归。
+  - `scripts/smoke-git-ui-log-graph.mjs`：分页泳道算法、分叉合并拓扑、按作者/消息/Ref 检索、分支/Tag/Stash 全套真实仓 CRUD、Checkout/Cherry-Pick/Revert/Reset 与冲突保留；
+  - `scripts/smoke-git-ui-patch.mjs`：Windows CRLF/LF、中文路径、无末尾换行、首尾 Hunk 暂存/取消暂存/丢弃 + 修复后 Discard（含 CRLF-only 变更与无 2MB 备份阻断）真实临时仓回归；
+  - 更新 `scripts/smoke-ui-git-workbench.mjs`：覆盖 Log Graph、多选、右键菜单、可调分栏、Hunk 按钮与非阻断运行态提醒条。
 
 ### 阶段 3：深度协同与体验打磨（超越传统客户端）
 

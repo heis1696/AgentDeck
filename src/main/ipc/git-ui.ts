@@ -1,6 +1,9 @@
 import { ipcMain } from 'electron'
 import path from 'node:path'
+import { validDirectoryPath } from '../git-ui/guard'
 import type {
+  GitApplyHunkInput, GitBranchOpInput, GitCommitDetailRequest, GitCommitOpInput, GitIgnoreInput,
+  GitLogRequest, GitRevealFileInput, GitStashOpInput, GitTagOpInput,
   GitAiCommitMsgInput, GitCommitInput, GitConflictActionInput, GitConflictResolveSideInput,
   GitDiscardInput, GitDispatchAgentInput, GitMergeIntegrationInput, GitStageInput,
   GitSyncInput, GitUiDiffRequest, GitUiResult
@@ -52,8 +55,7 @@ function id(value: unknown): string {
 
 function directory(value: unknown): string {
   const parsed = text(value, MAX_PATH_LENGTH)
-  if (CONTROL.test(parsed) || !path.isAbsolute(parsed)
-    || /^(?:\\\\|\/\/)[?.](?:[\\/]|$)/.test(parsed) || parsed.split(/[\\/]/).includes('..')) invalid()
+  if (!validDirectoryPath(parsed)) invalid()
   return parsed
 }
 
@@ -133,7 +135,17 @@ function content(max: number, allowEmpty = false): Validator<string> {
 }
 
 const conflictKind = oneOf(['merge', 'rebase', 'cherry-pick', 'revert'] as const)
-const stageFields: Fields<GitStageInput> = { dir: directory, files, expectedHeadSha: optional(headSha) }
+const branchRefKind = oneOf(['local', 'remote'] as const)
+function branchOrEmpty(value: unknown): string {
+  return value === '' ? '' : ref(value)
+}
+function sha256(value: unknown): string {
+  const parsed = text(value, 64)
+  if (!/^[a-f0-9]{64}$/i.test(parsed)) invalid()
+  return parsed
+}
+const writeFields = { dir: directory, expectedHeadSha: optional(headSha), expectedBranch: optional(branchOrEmpty) }
+const stageFields: Fields<GitStageInput> = { ...writeFields, files }
 const conflictActionFields: Fields<GitConflictActionInput> = { dir: directory, kind: conflictKind }
 
 function diff(value: unknown): GitUiDiffRequest {
@@ -148,6 +160,48 @@ function diff(value: unknown): GitUiDiffRequest {
   } else if (input.scope === 'range') {
     if (input.baseRef === undefined || input.targetRef === undefined) invalid()
   } else if (input.baseRef !== undefined || input.targetRef !== undefined) invalid()
+  return input
+}
+
+function integer(min: number, max = Number.MAX_SAFE_INTEGER): Validator<number> {
+  return value => {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) invalid()
+    return value
+  }
+}
+
+function line(value: unknown): string {
+  const parsed = text(value, MAX_PATH_LENGTH)
+  if (/[\x00-\x08\x0a-\x1f\x7f]/.test(parsed)) invalid()
+  return parsed
+}
+
+function variants<T extends { op: string }>(schemas: {
+  [K in T['op']]: Fields<Omit<Extract<T, { op: K }>, 'op'>>
+}): Validator<T> {
+  return value => {
+    const op = record(value, 'Git 操作').op
+    if (typeof op !== 'string' || !Object.hasOwn(schemas, op)) invalid()
+    return object<T>(value, { ...schemas[op as T['op']], op: oneOf([op]) } as unknown as Fields<T>)
+  }
+}
+
+const branchFields = { ...writeFields, name: ref }
+const commitFields = { ...writeFields, commitSha: shortSha }
+function stashRef(value: unknown): string {
+  const parsed = text(value, 32)
+  if (!/^stash@\{\d+\}$/.test(parsed)) invalid()
+  return parsed
+}
+
+function hunk(value: unknown): GitApplyHunkInput {
+  const input = object<GitApplyHunkInput>(value, {
+    ...writeFields, file, hunkIndex: integer(0), scope: oneOf(['staged', 'unstaged'] as const),
+    action: oneOf(['stage', 'unstage', 'discard'] as const), expectedHunkHeader: optional(line),
+    expectedHunkHash: sha256
+  })
+  if ((input.scope === 'staged') !== (input.action === 'unstage')) invalid()
+  if (input.expectedHunkHeader !== undefined && !/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(input.expectedHunkHeader)) invalid()
   return input
 }
 
@@ -183,19 +237,24 @@ export function registerGitUiIpc(ctx: IpcContext): void {
   handle('git-ui:stage', (value) => object(value, stageFields), (service, input) => service.stage(input))
   handle('git-ui:unstage', (value) => object(value, stageFields), (service, input) => service.unstage(input))
   handle('git-ui:discard', (value) => object<GitDiscardInput>(value, {
-    ...stageFields, includeUntracked: optional(boolean)
+    ...stageFields, includeUntracked: optional(boolean), includeStaged: optional(boolean)
   }), (service, input) => service.discard(input))
   handle('git-ui:commit', (value) => object<GitCommitInput>(value, {
-    dir: directory, message: content(16 * 1024), amend: optional(boolean), expectedHeadSha: optional(headSha)
+    ...writeFields, message: content(16 * 1024), amend: optional(boolean)
   }), (service, input) => service.commit(input))
   handle('git-ui:sync', (value) => object<GitSyncInput>(value, {
-    dir: directory, op: oneOf(['fetch', 'pull', 'push'] as const),
+    ...writeFields, op: oneOf(['fetch', 'pull', 'push'] as const),
     pullMode: optional(oneOf(['ff-only', 'merge', 'rebase'] as const)), setUpstream: optional(boolean), opId: optional(id)
   }), (service, input) => service.sync(input))
   ipcMain.handle('git-ui:cancel-op', async (_event, ...args: unknown[]) => {
+    let opId: string
     try {
       if (args.length !== 1) invalid()
-      const opId = id(args[0])
+      opId = id(args[0])
+    } catch {
+      return { ok: false, code: 'bad-request', error: '无效的操作编号' }
+    }
+    try {
       const service = ctx.gitWorkbench
       if (!service) return { ok: false }
       return await service.cancelOp(opId)
@@ -219,4 +278,45 @@ export function registerGitUiIpc(ctx: IpcContext): void {
   }), (service, input) => service.dispatchAgent(input))
   handle('git-ui:output-list', directory, (service, input) => service.outputList(input))
   handle('git-ui:open-backups-dir', directory, (service, input) => service.openBackupsDir(input))
+  handle('git-ui:log', value => object<GitLogRequest>(value, {
+    dir: directory, limit: optional(integer(1, 500)), skip: optional(integer(0)),
+    scope: optional(ref), snapshotTips: optional(items => list(items, sha, 500, true)),
+    author: optional(line), query: optional(line), path: optional(file)
+  }), (service, input) => service.log(input))
+  handle('git-ui:commit-detail', value => object<GitCommitDetailRequest>(value, {
+    dir: directory, commitSha: shortSha
+  }), (service, input) => service.commitDetail(input))
+  handle('git-ui:refs', directory, (service, input) => service.refs(input))
+  handle('git-ui:branch-op', variants<GitBranchOpInput>({
+    create: { ...branchFields, startPoint: optional(ref), checkout: optional(boolean) },
+    checkout: { ...branchFields, createLocal: optional(ref) },
+    rename: { ...branchFields, newName: ref },
+    delete: { ...branchFields, force: optional(boolean) },
+    merge: { ...branchFields, refKind: optional(branchRefKind), noFf: optional(boolean) },
+    rebase: { ...branchFields, refKind: optional(branchRefKind) }
+  }), (service, input) => service.branchOp(input))
+  handle('git-ui:tag-op', variants<GitTagOpInput>({
+    create: { ...branchFields, target: optional(ref), message: optional(content(16 * 1024)) },
+    delete: branchFields
+  }), (service, input) => service.tagOp(input))
+  handle('git-ui:stash-op', variants<GitStashOpInput>({
+    save: { ...writeFields, message: optional(content(16 * 1024)), includeUntracked: optional(boolean) },
+    apply: { ...writeFields, ref: stashRef, expectedSha: sha },
+    pop: { ...writeFields, ref: stashRef, expectedSha: sha },
+    drop: { ...writeFields, ref: stashRef, expectedSha: sha },
+    'show-diff': { dir: directory, ref: stashRef, expectedSha: optional(sha) }
+  }), (service, input) => service.stashOp(input))
+  handle('git-ui:commit-op', variants<GitCommitOpInput>({
+    checkout: commitFields,
+    'cherry-pick': { ...commitFields, mainline: optional(integer(1, 32)) },
+    revert: { ...commitFields, mainline: optional(integer(1, 32)) },
+    reset: { ...commitFields, resetMode: oneOf(['soft', 'mixed', 'hard'] as const) }
+  }), (service, input) => service.commitOp(input))
+  handle('git-ui:apply-hunk', hunk, (service, input) => service.applyHunk(input))
+  handle('git-ui:ignore-file', value => object<GitIgnoreInput>(value, {
+    dir: directory, patterns: items => list(items, line, MAX_FILES, false)
+  }), (service, input) => service.ignoreFile(input))
+  handle('git-ui:reveal-file', value => object<GitRevealFileInput>(value, {
+    dir: directory, file
+  }), (service, input) => service.revealFile(input))
 }

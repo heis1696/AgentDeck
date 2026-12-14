@@ -1,10 +1,9 @@
-import { createHash } from 'node:crypto'
-import { constants as fsConstants } from 'node:fs'
 import type { Stats } from 'node:fs'
-import { lstat, open, realpath, unlink } from 'node:fs/promises'
+import { link, lstat, mkdir, realpath, rename, rmdir, unlink } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
 import path from 'node:path'
-import { deflateSync } from 'node:zlib'
 import { sanitizeGitOutput } from '../../shared/git-ui'
+import type { GitStreamOptions, GitStreamResult } from './exec'
 import type {
   GitCommitData, GitCommitInput, GitConflictActionData, GitConflictActionInput,
   GitConflictKind, GitConflictResolveSideInput, GitDiscardData, GitDiscardInput,
@@ -12,25 +11,25 @@ import type {
 } from '../../shared/git-ui'
 
 export interface WriteContext {
-  git: (args: string[], opts?: { readOnly?: boolean; maxBytes?: number; env?: NodeJS.ProcessEnv; backupPath?: string; signal?: AbortSignal }) => Promise<{ ok: boolean; stdout: string; stderr: string; code: number | null; cancelled: boolean; truncated: boolean; outputId?: string }>
-  backup: (op: string, content: string | Buffer) => Promise<string>
+  gitDir?: string
+  git: (args: string[], opts?: GitStreamOptions) => Promise<GitStreamResult>
+  trashFile?: (absPath: string) => Promise<void>
   conflictKind: () => Promise<GitConflictKind | undefined>
 }
 
 type GitResult = Awaited<ReturnType<WriteContext['git']>>
 type GitFailure = Extract<GitUiResult<never>, { ok: false }>
-const MAX_BACKUP_BYTES = 2 * 1024 * 1024
-const BASE85 = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~'
+const MAX_PATH_BYTES = 128 * 1024 * 1024
 
 class OperationError extends Error {
-  constructor(message: string, readonly code: GitUiErrorCode = 'git-failed', readonly outputId?: string, readonly backupPath?: string) {
+  constructor(message: string, readonly code: GitUiErrorCode = 'git-failed', readonly outputId?: string) {
     super(message)
   }
 }
 
 function failure(error: unknown): GitFailure {
   if (error instanceof OperationError) {
-    return { ok: false, code: error.code, error: sanitizeGitOutput(error.message), ...(error.outputId ? { outputId: error.outputId } : {}), ...(error.backupPath ? { backupPath: error.backupPath } : {}), ...(error.code === 'cancelled' ? { cancelled: true } : {}) }
+    return { ok: false, code: error.code, error: sanitizeGitOutput(error.message), ...(error.outputId ? { outputId: error.outputId } : {}), ...(error.code === 'cancelled' ? { cancelled: true } : {}) }
   }
   return { ok: false, code: 'git-failed', error: sanitizeGitOutput(error instanceof Error ? error.message : String(error)) }
 }
@@ -46,14 +45,14 @@ function literalPath(file: string): string {
   return `:(top,literal)${file}`
 }
 
-function validateFiles(files: string[]): string[] {
+export function validateFiles(files: string[]): string[] {
   if (!Array.isArray(files) || files.length === 0 || files.some((file) => typeof file !== 'string')) {
     throw new OperationError('必须选择至少一个文件', 'bad-request')
   }
   const unique = [...new Set(files)]
   for (const file of unique) {
     const parts = file.split('/')
-    if (!file || file.includes('\0') || file.includes('\\') || file.includes(':') || path.posix.isAbsolute(file) || path.win32.isAbsolute(file)
+    if (!file || /[\x00-\x1f\x7f]/.test(file) || file.includes('\\') || file.includes(':') || path.posix.isAbsolute(file) || path.win32.isAbsolute(file)
       || /^\.agentdeck-(worktrees|reports)$/i.test(parts[0])
       || parts.some((part) => !part || part === '.' || part === '..' || part.toLowerCase() === '.git'
         || (process.platform === 'win32' && (/[. ]$/.test(part) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part))))) {
@@ -106,8 +105,8 @@ interface IndexEntry {
   stage: number
 }
 
-async function indexEntries(ctx: WriteContext, files: string[], backupPath?: string): Promise<Map<string, IndexEntry[]>> {
-  const result = await ctx.git(['ls-files', '--full-name', '--stage', '-z', '--', ...files.map(literalPath)], { maxBytes: MAX_BACKUP_BYTES + 1, ...(backupPath ? { backupPath } : {}) })
+async function indexEntries(ctx: WriteContext, files: string[]): Promise<Map<string, IndexEntry[]>> {
+  const result = await ctx.git(['ls-files', '--full-name', '--stage', '-z', '--', ...files.map(literalPath)], { maxBytes: MAX_PATH_BYTES })
   requireGit(result, '检查索引文件')
   const selected = new Set(files)
   const entries = new Map<string, IndexEntry[]>()
@@ -123,139 +122,29 @@ async function indexEntries(ctx: WriteContext, files: string[], backupPath?: str
   return entries
 }
 
-async function checkHeadPaths(ctx: WriteContext, files: string[]): Promise<boolean> {
+async function checkHeadPaths(ctx: WriteContext, files: string[]): Promise<Set<string> | undefined> {
   const head = await ctx.git(['rev-parse', '--verify', '--quiet', 'HEAD'])
   if (!head.ok) {
-    if (!head.cancelled && !head.truncated && head.code === 1) return false
+    if (!head.cancelled && !head.truncated && head.code === 1) return undefined
     requireGit(head, '检查 HEAD')
   }
-  const tree = await ctx.git(['ls-tree', '-r', '--full-tree', '-z', 'HEAD', '--', ...files.map(literalPath)], { maxBytes: MAX_BACKUP_BYTES + 1 })
+  const tree = await ctx.git(['ls-tree', '-r', '--full-tree', '-z', 'HEAD', '--', ...files.map(literalPath)], { maxBytes: MAX_PATH_BYTES })
   requireGit(tree, '检查 HEAD 文件')
   const selected = new Set(files)
+  const paths = new Set<string>()
   for (const record of tree.stdout.split('\0').filter(Boolean)) {
     const match = /^(\d+) \S+ [0-9a-f]+\t([\s\S]+)$/.exec(record)
     if (!match || !selected.has(match[2])) throw new OperationError('所选路径包含目录或无法识别的 HEAD 条目', 'bad-request')
     if (match[1] !== '100644' && match[1] !== '100755') throw new OperationError(`不支持操作符号链接或子模块：${match[2]}`, 'bad-request')
+    paths.add(match[2])
   }
-  return true
+  return paths
 }
 
-async function inspectSelection(ctx: WriteContext, files: string[]): Promise<{ root: string; entries: Map<string, IndexEntry[]> }> {
+export async function inspectSelection(ctx: WriteContext, files: string[]): Promise<{ root: string; entries: Map<string, IndexEntry[]> }> {
   const root = await repositoryRoot(ctx)
   for (const file of files) await inspectFilesystem(root, file)
   return { root, entries: await indexEntries(ctx, files) }
-}
-
-function sameStat(left: Stats, right: Stats): boolean {
-  return left.dev === right.dev && left.ino === right.ino && left.size === right.size && left.mtimeMs === right.mtimeMs && left.ctimeMs === right.ctimeMs && left.mode === right.mode
-}
-
-interface FileSnapshot {
-  file: string
-  mode?: number
-  data?: Buffer
-}
-
-async function snapshotFile(root: string, file: string): Promise<FileSnapshot> {
-  const before = await inspectFilesystem(root, file)
-  if (!before) return { file }
-  if (before.size > MAX_BACKUP_BYTES) throw new OperationError(`文件超过 2MB 备份上限：${file}`, 'bad-request')
-  const fullPath = path.join(root, ...file.split('/'))
-  const handle = await open(fullPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0))
-  try {
-    const opened = await handle.stat()
-    const current = await inspectFilesystem(root, file)
-    if (!opened.isFile() || !current || !sameStat(before, opened) || !sameStat(before, current)) {
-      throw new OperationError(`文件在备份时发生变化：${file}`)
-    }
-    const resolved = await realpath(fullPath)
-    const relative = path.relative(root, resolved)
-    if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
-      throw new OperationError(`文件路径逃逸仓库：${file}`, 'bad-request')
-    }
-    const data = Buffer.alloc(before.size)
-    let offset = 0
-    while (offset < data.length) {
-      const read = await handle.read(data, offset, data.length - offset, offset)
-      if (!read.bytesRead) throw new OperationError(`文件在备份时发生变化：${file}`)
-      offset += read.bytesRead
-    }
-    const after = await handle.stat()
-    const pathAfter = await inspectFilesystem(root, file)
-    if (!pathAfter || !sameStat(before, after) || !sameStat(before, pathAfter)) throw new OperationError(`文件在备份时发生变化：${file}`)
-    return { file, mode: before.mode, data }
-  } finally {
-    await handle.close()
-  }
-}
-
-function sameSnapshot(left: FileSnapshot, right: FileSnapshot): boolean {
-  return left.mode === right.mode && (left.data === undefined ? right.data === undefined : right.data !== undefined && left.data.equals(right.data))
-}
-
-function quotePatchPath(file: string): string {
-  let result = '"'
-  for (const byte of Buffer.from(file, 'utf8')) {
-    if (byte === 34 || byte === 92) result += `\\${String.fromCharCode(byte)}`
-    else if (byte >= 32 && byte <= 126) result += String.fromCharCode(byte)
-    else result += `\\${byte.toString(8).padStart(3, '0')}`
-  }
-  return `${result}"`
-}
-
-function binaryLiteral(data: Buffer): string {
-  const compressed = deflateSync(data)
-  const lines: string[] = []
-  for (let offset = 0; offset < compressed.length; offset += 52) {
-    const chunk = compressed.subarray(offset, offset + 52)
-    let line = String.fromCharCode(chunk.length <= 26 ? 64 + chunk.length : 70 + chunk.length)
-    for (let position = 0; position < chunk.length; position += 4) {
-      const bytes = Buffer.alloc(4)
-      chunk.copy(bytes, 0, position, Math.min(position + 4, chunk.length))
-      let value = bytes.readUInt32BE(0)
-      let encoded = ''
-      for (let digit = 0; digit < 5; digit++) {
-        encoded = BASE85[value % 85] + encoded
-        value = Math.floor(value / 85)
-      }
-      line += encoded
-    }
-    lines.push(line)
-  }
-  return `literal ${data.length}\n${lines.join('\n')}\n\n`
-}
-
-function untrackedPatch(snapshot: FileSnapshot, hashAlgorithm: 'sha1' | 'sha256'): string {
-  const data = snapshot.data!
-  const digest = createHash(hashAlgorithm).update(`blob ${data.length}\0`).update(data).digest('hex')
-  const mode = snapshot.mode! & 0o111 ? '100755' : '100644'
-  return `diff --git ${quotePatchPath(`a/${snapshot.file}`)} ${quotePatchPath(`b/${snapshot.file}`)}\nnew file mode ${mode}\nindex ${'0'.repeat(digest.length)}..${digest}\nGIT binary patch\n${binaryLiteral(data)}${binaryLiteral(Buffer.alloc(0))}`
-}
-
-async function trackedBinaryPatch(ctx: WriteContext, files: string[], snapshots: FileSnapshot[], entries: Map<string, IndexEntry[]>, algorithm: 'sha1' | 'sha256'): Promise<string> {
-  const result = await ctx.git(['diff', '--raw', '-z', '--no-abbrev', '--no-ext-diff', '--no-textconv', '--no-renames', '--no-relative', '--', ...files.map(literalPath)], { maxBytes: MAX_BACKUP_BYTES + 1 })
-  requireGit(result, '生成二进制备份')
-  const tokens = result.stdout.split('\0')
-  let patch = ''
-  for (let index = 0; index < tokens.length && tokens[index]; index += 2) {
-    const match = /^:(\d+) (\d+) ([0-9a-f]+) ([0-9a-f]+) ([MD])$/.exec(tokens[index])
-    const file = tokens[index + 1]
-    const entry = entries.get(file)?.[0]
-    const snapshot = snapshots.find((item) => item.file === file)
-    if (!match || !entry || !snapshot || entry.mode !== match[1] || entry.oid !== match[3]
-      || (match[2] !== '000000' && match[2] !== '100644' && match[2] !== '100755')
-      || (match[2] === '000000') !== (snapshot.data === undefined)) {
-      throw new OperationError('二进制备份期间文件或索引发生变化')
-    }
-    const data = snapshot.data || Buffer.alloc(0)
-    const digest = snapshot.data === undefined ? '0'.repeat(entry.oid.length) : createHash(algorithm).update(`blob ${data.length}\0`).update(data).digest('hex')
-    patch += `diff --git ${quotePatchPath(`a/${file}`)} ${quotePatchPath(`b/${file}`)}\n`
-    if (match[2] === '000000') patch += `deleted file mode ${entry.mode}\n`
-    else if (match[2] !== entry.mode) patch += `old mode ${entry.mode}\nnew mode ${match[2]}\n`
-    patch += `index ${entry.oid}..${digest}${match[2] === entry.mode ? ` ${entry.mode}` : ''}\nGIT binary patch\n${binaryLiteral(data)}`
-  }
-  if (!patch) throw new OperationError('无法生成无损二进制备份')
-  return patch
 }
 
 async function expandUntracked(ctx: WriteContext, requested: string[]): Promise<string[]> {
@@ -283,9 +172,30 @@ export async function stageFiles(ctx: WriteContext, input: GitStageInput): Promi
   }
 }
 
+async function expandRenames(ctx: WriteContext, files: string[]): Promise<string[]> {
+  const result = await ctx.git(['diff', '--cached', '--name-status', '-M', '-z'], { maxBytes: MAX_PATH_BYTES })
+  requireGit(result, '检查暂存重命名')
+  const fields = result.stdout.split('\0')
+  const selected = new Set(files)
+  for (let index = 0; index < fields.length && fields[index];) {
+    const status = fields[index++]
+    const first = fields[index++]
+    if (!first) throw new OperationError('无法识别暂存文件状态')
+    if (status.startsWith('R') || status.startsWith('C')) {
+      const second = fields[index++]
+      if (!second) throw new OperationError('无法识别暂存重命名')
+      if (status.startsWith('R') && (selected.has(first) || selected.has(second))) {
+        selected.add(first)
+        selected.add(second)
+      }
+    }
+  }
+  return validateFiles([...selected])
+}
+
 export async function unstageFiles(ctx: WriteContext, input: GitStageInput): Promise<GitUiResult<GitStageData>> {
   try {
-    const files = validateFiles(input.files)
+    const files = await expandRenames(ctx, validateFiles(input.files))
     await inspectSelection(ctx, files)
     const hasHead = await checkHeadPaths(ctx, files)
     const result = await ctx.git(hasHead ? ['restore', '--staged', '--', ...files.map(literalPath)] : ['rm', '--cached', '-f', '--', ...files.map(literalPath)], { readOnly: false })
@@ -297,84 +207,110 @@ export async function unstageFiles(ctx: WriteContext, input: GitStageInput): Pro
 }
 
 export async function discardFiles(ctx: WriteContext, input: GitDiscardInput): Promise<GitUiResult<GitDiscardData>> {
-  let backupPath: string | undefined
   try {
-    const files = input.includeUntracked ? await expandUntracked(ctx, input.files) : validateFiles(input.files)
+    const requested = input.includeUntracked ? await expandUntracked(ctx, input.files) : validateFiles(input.files)
+    const files = input.includeStaged ? await expandRenames(ctx, requested) : requested
     const { root, entries } = await inspectSelection(ctx, files)
     for (const [file, items] of entries) {
-      if (items.some((item) => item.stage !== 0)) throw new OperationError(`冲突文件不能直接丢弃：${file}`, 'conflict')
+      if (items.some((item) => item.stage !== 0)) throw new OperationError(`冲突文件不能丢弃：${file}`, 'conflict')
     }
-    let tracked = files.filter((file) => entries.has(file))
-    if (tracked.length) {
-      const changed = await ctx.git(['diff', '--name-only', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-relative', '--', ...tracked.map(literalPath)], { maxBytes: MAX_BACKUP_BYTES + 1 })
-      requireGit(changed, '检查工作区改动')
-      const selected = new Set(tracked)
-      const changedFiles = changed.stdout.split('\0').filter(Boolean)
-      if (changedFiles.some((file) => !selected.has(file))) throw new OperationError('所选路径包含目录', 'bad-request')
-      const changedSet = new Set(changedFiles)
-      tracked = tracked.filter((file) => changedSet.has(file))
-    }
-    const candidates = files.filter((file) => !entries.has(file))
+    const headFiles = input.includeStaged ? await checkHeadPaths(ctx, files) ?? new Set<string>() : new Set<string>()
+    const tracked = files.filter((file) => entries.has(file) || headFiles.has(file))
+    const added = input.includeStaged ? tracked.filter((file) => !headFiles.has(file)) : []
+    const restore = tracked.filter((file) => !added.includes(file))
+    const candidates = files.filter((file) => !entries.has(file) && !headFiles.has(file))
     let untracked: string[] = []
     if (input.includeUntracked && candidates.length) {
-      const others = await ctx.git(['ls-files', '--full-name', '--others', '--exclude-standard', '-z', '--', ...candidates.map(literalPath)], { maxBytes: MAX_BACKUP_BYTES + 1 })
+      const others = await ctx.git(['ls-files', '--full-name', '--others', '--exclude-standard', '-z', '--', ...candidates.map(literalPath)])
       requireGit(others, '检查未跟踪文件')
-      const selected = new Set(candidates)
       untracked = others.stdout.split('\0').filter(Boolean)
-      if (untracked.some((file) => !selected.has(file))) throw new OperationError('所选路径包含目录', 'bad-request')
+      if (untracked.some((file) => !candidates.includes(file))) throw new OperationError('所选路径包含目录', 'bad-request')
     }
-    const affected = [...tracked, ...untracked]
-    if (!affected.length) return { ok: true, data: { restoredCount: 0 } }
-    const snapshots: FileSnapshot[] = []
-    let snapshotBytes = 0
-    for (const file of affected) {
-      const snapshot = await snapshotFile(root, file)
-      if (untracked.includes(file) && snapshot.data === undefined) throw new OperationError(`未跟踪文件已消失：${file}`)
-      snapshotBytes += snapshot.data?.length || 0
-      if (snapshotBytes > MAX_BACKUP_BYTES) throw new OperationError('文件内容超过 2MB 备份上限', 'bad-request')
-      snapshots.push(snapshot)
-    }
-    let patch = ''
-    let needsBinaryPatch = false
-    if (tracked.length) {
-      const diff = await ctx.git(['diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv', '--no-renames', '--no-color', '--no-relative', '--src-prefix=a/', '--dst-prefix=b/', '--', ...tracked.map(literalPath)], { maxBytes: MAX_BACKUP_BYTES + 1 })
-      requireGit(diff, '生成备份补丁')
-      needsBinaryPatch = diff.stdout.includes('\ufffd')
-      if (!needsBinaryPatch) patch = diff.stdout
-    }
-    if (untracked.length || needsBinaryPatch) {
-      const objectFormat = await ctx.git(['rev-parse', '--show-object-format'])
-      requireGit(objectFormat, '检查对象格式')
-      const algorithm = objectFormat.stdout.trim()
-      if (algorithm !== 'sha1' && algorithm !== 'sha256') throw new OperationError('不支持的 Git 对象格式')
-      if (needsBinaryPatch) patch = await trackedBinaryPatch(ctx, tracked, snapshots, entries, algorithm)
-      for (const snapshot of snapshots) if (untracked.includes(snapshot.file)) patch += untrackedPatch(snapshot, algorithm)
-    }
-    const rawSnapshots = Buffer.from(JSON.stringify(snapshots.map((snapshot) => ({ path: snapshot.file, mode: snapshot.mode ?? null, contentBase64: snapshot.data?.toString('base64') ?? null }))), 'utf8').toString('base64')
-    patch += `\n# AgentDeck raw snapshots v1 (concatenate following base64 lines to recover JSON)\n${rawSnapshots.match(/.{1,76}/g)?.map((line) => `# ${line}`).join('\n') || ''}\n`
-    if (Buffer.byteLength(patch, 'utf8') > MAX_BACKUP_BYTES) throw new OperationError('备份超过 2MB 上限，已拒绝丢弃', 'bad-request')
-    backupPath = await ctx.backup('discard', patch)
-    if (!backupPath) throw new OperationError('无法创建备份')
-    const currentEntries = await indexEntries(ctx, files, backupPath)
-    if (JSON.stringify([...entries]) !== JSON.stringify([...currentEntries])) throw new OperationError('索引在备份后发生变化，已拒绝丢弃', 'git-failed', undefined, backupPath)
-    for (const snapshot of snapshots) {
-      if (!sameSnapshot(snapshot, await snapshotFile(root, snapshot.file))) throw new OperationError(`文件在备份后发生变化：${snapshot.file}`, 'git-failed', undefined, backupPath)
+    // 变更前预检全部待移入回收站文件，避免已暂存重命名在半途失败留下半边状态
+    for (const file of [...added, ...untracked]) {
+      const preStat = await inspectFilesystem(root, file)
+      if (!preStat) continue
+      if (!preStat.isFile() || preStat.nlink !== 1 || !preStat.ino) throw new OperationError(`无法安全验证文件身份：${file}`, 'bad-request')
     }
     let outputId: string | undefined
-    if (tracked.length) {
-      const result = await ctx.git(['restore', '--worktree', '--', ...tracked.map(literalPath)], { readOnly: false, backupPath })
+    if (restore.length) {
+      const result = await ctx.git(['restore', ...(input.includeStaged ? ['--staged'] : []), '--worktree', '--', ...restore.map(literalPath)], { readOnly: false })
+      requireGit(result, '恢复文件')
       outputId = result.outputId
-      if (!result.ok || result.cancelled || result.truncated) throw new OperationError(`恢复文件失败，部分文件可能已更改：${result.stderr.trim() || result.stdout.trim() || 'Git 命令失败'}`, result.cancelled ? 'cancelled' : 'git-failed', result.outputId, backupPath)
     }
-    for (const file of untracked) {
-      const original = snapshots.find((snapshot) => snapshot.file === file)!
-      if (!sameSnapshot(original, await snapshotFile(root, file))) throw new OperationError(`文件在删除前发生变化：${file}`, 'git-failed', outputId, backupPath)
-      await unlink(path.join(root, ...file.split('/')))
+    if (added.length) {
+      const result = await ctx.git(['rm', '--cached', '-f', '--', ...added.map(literalPath)], { readOnly: false })
+      requireGit(result, '移除新增文件索引')
+      outputId = result.outputId
     }
-    return { ok: true, data: { restoredCount: affected.length, backupPath }, ...(outputId ? { outputId } : {}) }
+    let trashedCount = 0
+    for (const file of [...added, ...untracked]) {
+      if ((await indexEntries(ctx, [file])).has(file)) throw new OperationError('待删除文件已被暂存，请刷新后重试', 'stale-ref')
+      const stat = await inspectFilesystem(root, file)
+      if (!stat) continue
+      if (!stat.isFile() || stat.nlink !== 1 || !stat.ino) throw new OperationError(`无法安全验证文件身份：${file}`, 'bad-request')
+      const absolute = path.join(root, ...file.split('/'))
+      const trashRoot = path.join(ctx.gitDir || path.join(root, '.git'), 'agentdeck-trash')
+      await mkdir(trashRoot, { recursive: true, mode: 0o700 })
+      if (path.relative(trashRoot, await realpath(trashRoot)) || (await lstat(trashRoot)).isSymbolicLink()) {
+        throw new OperationError('回收隔离目录不安全', 'bad-request')
+      }
+      const quarantineDir = path.join(trashRoot, randomUUID())
+      await mkdir(quarantineDir, { mode: 0o700 })
+      const quarantined = path.join(quarantineDir, path.basename(file))
+      const verify = async () => {
+        const current = await lstat(quarantined)
+        if (!current.isFile() || current.isSymbolicLink() || current.nlink !== 1 || current.ino !== stat.ino || current.dev !== stat.dev) {
+          throw new OperationError('待删除文件已变化', 'stale-ref')
+        }
+      }
+      let moved = false
+      try {
+        await rename(absolute, quarantined)
+        moved = true
+        await verify()
+        if ((await indexEntries(ctx, [file])).has(file)) throw new OperationError('待删除文件已被暂存，请刷新后重试', 'stale-ref')
+        await verify()
+        if (ctx.trashFile) {
+          try { await ctx.trashFile(quarantined) } catch {
+            await verify()
+            await unlink(quarantined)
+          }
+        } else await unlink(quarantined)
+        moved = false
+      } catch (error) {
+        let preserved = false
+        if (moved) {
+          let exists = false
+          try {
+            const current = await lstat(quarantined)
+            exists = current.isFile() && !current.isSymbolicLink()
+            if (exists && !await inspectFilesystem(root, file)) {
+              await link(quarantined, absolute)
+              const restored = await lstat(absolute)
+              const remaining = await lstat(quarantined)
+              if (restored.ino === remaining.ino && restored.dev === remaining.dev) {
+                await unlink(quarantined)
+                exists = false
+              }
+            }
+          } catch {}
+          preserved = exists
+        }
+        if (preserved) {
+          const baseMsg = error instanceof Error ? error.message : String(error)
+          const code = error instanceof OperationError ? error.code : 'git-failed'
+          throw new OperationError(`${baseMsg}（原文件已安全保留在隔离目录：${quarantined}）`, code, error instanceof OperationError ? error.outputId : outputId)
+        }
+        throw error
+      } finally {
+        try { await rmdir(quarantineDir) } catch {}
+      }
+      trashedCount++
+    }
+    return { ok: true, data: { restoredCount: restore.length + added.length, trashedCount }, ...(outputId ? { outputId } : {}) }
   } catch (error) {
-    const result = failure(error)
-    return backupPath && !result.backupPath ? { ...result, backupPath } : result
+    return failure(error)
   }
 }
 

@@ -29,16 +29,25 @@ import type { AgentDeckApi, AgentInfo, AgentModelCatalog, AgentRevisionRecord, F
 import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, OAuthStatusResult, PresetProbeResult, QuotaWidgetState, SubscriptionAccountView, SubscriptionProvider } from '../shared/subscriptions'
 import type {
   GitAiCommitMsgInput,
+  GitApplyHunkInput,
+  GitBranchOpInput,
   GitChangedEvent,
+  GitCommitDetailRequest,
   GitCommitInput,
+  GitCommitOpInput,
   GitConflictActionInput,
   GitConflictResolveSideInput,
   GitDiscardInput,
   GitDispatchAgentInput,
+  GitIgnoreInput,
+  GitLogRequest,
   GitMergeIntegrationInput,
   GitOutputEntry,
+  GitRevealFileInput,
   GitStageInput,
+  GitStashOpInput,
   GitSyncInput,
+  GitTagOpInput,
   GitUiDiffRequest
 } from '../shared/git-ui'
 
@@ -475,6 +484,16 @@ const api: AgentDeckApi = {
     dispatchAgent: (input: GitDispatchAgentInput) => invoke('git-ui:dispatch-agent', input),
     outputList: (repoDir: string) => invoke('git-ui:output-list', repoDir),
     openBackupsDir: (repoDir: string) => invoke('git-ui:open-backups-dir', repoDir),
+    log: (input: GitLogRequest) => invoke('git-ui:log', input),
+    commitDetail: (input: GitCommitDetailRequest) => invoke('git-ui:commit-detail', input),
+    refs: (dir: string) => invoke('git-ui:refs', dir),
+    branchOp: (input: GitBranchOpInput) => invoke('git-ui:branch-op', input),
+    tagOp: (input: GitTagOpInput) => invoke('git-ui:tag-op', input),
+    stashOp: (input: GitStashOpInput) => invoke('git-ui:stash-op', input),
+    commitOp: (input: GitCommitOpInput) => invoke('git-ui:commit-op', input),
+    applyHunk: (input: GitApplyHunkInput) => invoke('git-ui:apply-hunk', input),
+    ignoreFile: (input: GitIgnoreInput) => invoke('git-ui:ignore-file', input),
+    revealFile: (input: GitRevealFileInput) => invoke('git-ui:reveal-file', input),
     onOutput: (cb: (entry: GitOutputEntry) => void) => {
       const handler = (_event: Electron.IpcRendererEvent, entry: GitOutputEntry) => cb(entry)
       ipcRenderer.on('git-ui:output', handler)

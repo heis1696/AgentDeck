@@ -55,13 +55,28 @@ export function meetingNavigationTasks(tasks: readonly Task[], meetings: readonl
 }
 
 export function meetingNavigationCatalog(tasks: readonly Task[], meetings: readonly Meeting[], issues: readonly Issue[]) {
+  const taskById = new Map(tasks.map((item) => [item.id, item]))
   const meetingById = new Map(meetings.map((item) => [item.id, item]))
   const issueById = new Map(issues.map((item) => [item.id, item]))
   const catalog = meetingNavigationTasks(tasks, meetings, issues).map((task) => {
     const internal = isMeetingInternalTask(task)
     const meeting = task.meetingId ? meetingById.get(task.meetingId) ?? null : meetingForNavigation(task.id, tasks, meetings)
     const root = meeting ? meetingRootId(meeting.id) : undefined
-    return { id: task.id, title: task.title, parentTaskId: task.parentTaskId, ...(root && root !== task.id ? { viewRootId: root } : {}), ...(internal ? { hidden: true } : {}) }
+    let tabGroupKey: string | undefined
+    if (!task.parentTaskId && !task.id.startsWith('meeting:') && !root) {
+      let origin = task
+      const visited = new Set([task.id])
+      while (origin.continuesFrom && !visited.has(origin.continuesFrom)) {
+        const previous = taskById.get(origin.continuesFrom)
+        if (!previous) break
+        visited.add(previous.id)
+        origin = previous
+      }
+      const issueId = task.issueId?.trim() || origin.issueId?.trim()
+      if (issueId) tabGroupKey = `issue:${issueId}`
+      else if (origin.id !== task.id) tabGroupKey = `relay:${origin.id}`
+    }
+    return { id: task.id, title: task.title, parentTaskId: task.parentTaskId, ...(root && root !== task.id ? { viewRootId: root } : {}), ...(internal ? { hidden: true } : {}), ...(tabGroupKey ? { tabGroupKey } : {}) }
   })
   const ids = new Set(catalog.map((item) => item.id))
   for (const meeting of meetings) {

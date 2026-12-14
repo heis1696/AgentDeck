@@ -98,6 +98,13 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const issueId = rootTask.issueId ?? `iss_${rootId}`
   const dockRootId = ui.rootTaskId(rootId)
 
+  // 统一家族身份（familyId）：接力/转接/多层委派/脑内会议同源（src/shared/family.ts）；
+  // 家族任务 id 列表用于同步深层嵌套脑内会议——collectFamilyTaskIds 覆盖跨接力链节点，
+  // 比旧手写 parentTaskId BFS 多覆盖接力前棒上的深层节点。
+  const familyId = useMemo(() => resolveFamilyId(rootTask, buildTaskLookup(tasks)), [rootTask, tasks])
+  const familyIds = useMemo(() => collectFamilyTaskIds(rootTask, tasks), [rootTask, tasks])
+  const familyKey = familyIds.join(',')
+
   const [councils, setCouncils] = useState<InnerCouncilRecord[]>([])
   const [goals, setGoals] = useState<Goal[]>([])
   const [meetings, setMeetings] = useState<Meeting[]>([])
@@ -129,18 +136,22 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const [interruptOpen, setInterruptOpen] = useState(false)
   const [interruptBusy, setInterruptBusy] = useState(false)
 
-  // 切根任务时抽屉与窄屏临时收起回归默认，避免跨单继承浮层；左树手动展开/收起偏好保留在交互中心
+  // 跨家族时抽屉与窄屏临时收起回归默认；同家族切根保留，左树偏好保存在交互中心
   const prevRootRef = useRef(rootId)
+  const prevFamilyRef = useRef(familyId)
   const reportedMeetingRef = useRef<string | null>(null)
   const meetingOpenRef = useRef(false)
   meetingOpenRef.current = meetingOpen
   if (prevRootRef.current !== rootId) {
     prevRootRef.current = rootId
     reportedMeetingRef.current = null
-    if (narrowTreeCollapsed) setNarrowTreeCollapsed(false)
-    if (drawerTab !== null) setDrawerTab(null)
     if (renaming) setRenaming(false)
+    if (prevFamilyRef.current !== familyId) {
+      if (narrowTreeCollapsed) setNarrowTreeCollapsed(false)
+      if (drawerTab !== null) setDrawerTab(null)
+    }
   }
+  prevFamilyRef.current = familyId
 
   useEffect(() => {
     const onResize = () => {
@@ -150,13 +161,6 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     window.addEventListener('resize', onResize)
     return () => window.removeEventListener('resize', onResize)
   }, [])
-
-  // 统一家族身份（familyId）：接力/转接/多层委派/脑内会议同源（src/shared/family.ts）；
-  // 家族任务 id 列表用于同步深层嵌套脑内会议——collectFamilyTaskIds 覆盖跨接力链节点，
-  // 比旧手写 parentTaskId BFS 多覆盖接力前棒上的深层节点。
-  const familyId = useMemo(() => resolveFamilyId(rootTask, buildTaskLookup(tasks)), [rootTask, tasks])
-  const familyIds = useMemo(() => collectFamilyTaskIds(rootTask, tasks), [rootTask, tasks])
-  const familyKey = familyIds.join(',')
 
   useEffect(() => {
     let alive = true
@@ -345,6 +349,10 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
       const pref = treeOpenByRoot[relays[i].task.id]
       if (pref !== undefined) return pref
     }
+    for (let i = idx + 1; i < relays.length; i++) {
+      const pref = treeOpenByRoot[relays[i].task.id]
+      if (pref !== undefined) return pref
+    }
     return undefined
   }, [relays, rootId, treeOpenByRoot])
   const treeCollapsed = (viewportWidth <= 960 && narrowTreeCollapsed)
@@ -427,12 +435,20 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     if (viewportWidth <= 960) setNarrowTreeCollapsed(true)
   }, [viewportWidth])
 
+  const setRelayTreeOpen = useCallback((open: boolean) => {
+    if (relays.length <= 1) {
+      ui.setTreeOpen(rootId, open)
+      return
+    }
+    for (const entry of relays) ui.setTreeOpen(entry.task.id, open)
+  }, [relays, rootId])
+
   const handleToggleTree = useCallback(() => {
     const nextOpen = treeCollapsed
     if (nextOpen && viewportWidth <= 960) setDrawerTab(null)
     setNarrowTreeCollapsed(false)
-    ui.setTreeOpen(rootId, nextOpen)
-  }, [rootId, treeCollapsed, viewportWidth])
+    setRelayTreeOpen(nextOpen)
+  }, [setRelayTreeOpen, treeCollapsed, viewportWidth])
 
   const handleFocusNode = useCallback((nodeId: string) => {
     ui.focusStageNode(rootId, nodeId)
@@ -443,11 +459,11 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const handleRelayPillClick = useCallback(() => {
     if (treeCollapsed) {
       setNarrowTreeCollapsed(false)
-      ui.setTreeOpen(rootId, true)
     }
+    if (treeCollapsed || relays.length > 1) setRelayTreeOpen(true)
     setLineageOpenSeq((seq) => seq + 1)
     handleFocusNode(rootId)
-  }, [handleFocusNode, rootId, treeCollapsed])
+  }, [handleFocusNode, relays.length, rootId, setRelayTreeOpen, treeCollapsed])
 
   const handleMeetingReport = useCallback((meeting: Meeting | null) => {
     if (!meeting) {
