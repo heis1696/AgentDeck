@@ -20,14 +20,14 @@ type GitFailure = Extract<GitUiResult<never>, { ok: false }>
 const MAX_PATH_BYTES = 128 * 1024 * 1024
 
 class OperationError extends Error {
-  constructor(message: string, readonly code: GitUiErrorCode = 'git-failed', readonly outputId?: string, readonly backupPath?: string) {
+  constructor(message: string, readonly code: GitUiErrorCode = 'git-failed', readonly outputId?: string) {
     super(message)
   }
 }
 
 function failure(error: unknown): GitFailure {
   if (error instanceof OperationError) {
-    return { ok: false, code: error.code, error: sanitizeGitOutput(error.message), ...(error.outputId ? { outputId: error.outputId } : {}), ...(error.backupPath ? { backupPath: error.backupPath } : {}), ...(error.code === 'cancelled' ? { cancelled: true } : {}) }
+    return { ok: false, code: error.code, error: sanitizeGitOutput(error.message), ...(error.outputId ? { outputId: error.outputId } : {}), ...(error.code === 'cancelled' ? { cancelled: true } : {}) }
   }
   return { ok: false, code: 'git-failed', error: sanitizeGitOutput(error instanceof Error ? error.message : String(error)) }
 }
@@ -103,8 +103,8 @@ interface IndexEntry {
   stage: number
 }
 
-async function indexEntries(ctx: WriteContext, files: string[], backupPath?: string): Promise<Map<string, IndexEntry[]>> {
-  const result = await ctx.git(['ls-files', '--full-name', '--stage', '-z', '--', ...files.map(literalPath)], { maxBytes: MAX_PATH_BYTES, ...(backupPath ? { backupPath } : {}) })
+async function indexEntries(ctx: WriteContext, files: string[]): Promise<Map<string, IndexEntry[]>> {
+  const result = await ctx.git(['ls-files', '--full-name', '--stage', '-z', '--', ...files.map(literalPath)], { maxBytes: MAX_PATH_BYTES })
   requireGit(result, '检查索引文件')
   const selected = new Set(files)
   const entries = new Map<string, IndexEntry[]>()
@@ -120,21 +120,23 @@ async function indexEntries(ctx: WriteContext, files: string[], backupPath?: str
   return entries
 }
 
-async function checkHeadPaths(ctx: WriteContext, files: string[]): Promise<boolean> {
+async function checkHeadPaths(ctx: WriteContext, files: string[]): Promise<Set<string> | undefined> {
   const head = await ctx.git(['rev-parse', '--verify', '--quiet', 'HEAD'])
   if (!head.ok) {
-    if (!head.cancelled && !head.truncated && head.code === 1) return false
+    if (!head.cancelled && !head.truncated && head.code === 1) return undefined
     requireGit(head, '检查 HEAD')
   }
   const tree = await ctx.git(['ls-tree', '-r', '--full-tree', '-z', 'HEAD', '--', ...files.map(literalPath)], { maxBytes: MAX_PATH_BYTES })
   requireGit(tree, '检查 HEAD 文件')
   const selected = new Set(files)
+  const paths = new Set<string>()
   for (const record of tree.stdout.split('\0').filter(Boolean)) {
     const match = /^(\d+) \S+ [0-9a-f]+\t([\s\S]+)$/.exec(record)
     if (!match || !selected.has(match[2])) throw new OperationError('所选路径包含目录或无法识别的 HEAD 条目', 'bad-request')
     if (match[1] !== '100644' && match[1] !== '100755') throw new OperationError(`不支持操作符号链接或子模块：${match[2]}`, 'bad-request')
+    paths.add(match[2])
   }
-  return true
+  return paths
 }
 
 export async function inspectSelection(ctx: WriteContext, files: string[]): Promise<{ root: string; entries: Map<string, IndexEntry[]> }> {
@@ -142,8 +144,6 @@ export async function inspectSelection(ctx: WriteContext, files: string[]): Prom
   for (const file of files) await inspectFilesystem(root, file)
   return { root, entries: await indexEntries(ctx, files) }
 }
-
-
 
 async function expandUntracked(ctx: WriteContext, requested: string[]): Promise<string[]> {
   const dirs = requested.filter(file => file.endsWith('/'))
@@ -190,19 +190,7 @@ export async function discardFiles(ctx: WriteContext, input: GitDiscardInput): P
     for (const [file, items] of entries) {
       if (items.some((item) => item.stage !== 0)) throw new OperationError(`冲突文件不能丢弃：${file}`, 'conflict')
     }
-    const head = await ctx.git(['rev-parse', '--verify', '--quiet', 'HEAD'])
-    if (!head.ok && (head.cancelled || head.truncated || head.code !== 1)) requireGit(head, '检查 HEAD')
-    if (input.expectedHeadSha && (!head.ok || head.stdout.trim() !== input.expectedHeadSha)) throw new OperationError('HEAD 已变化', 'stale-ref')
-    const headFiles = new Set<string>()
-    if (head.ok && input.includeStaged) {
-      const tree = await ctx.git(['ls-tree', '-r', '--full-tree', '-z', 'HEAD', '--', ...files.map(literalPath)])
-      requireGit(tree, '检查 HEAD 文件')
-      for (const record of tree.stdout.split('\0').filter(Boolean)) {
-        const match = /^(\d+) \S+ [0-9a-f]+\t([\s\S]+)$/.exec(record)
-        if (!match || !files.includes(match[2]) || !['100644', '100755'].includes(match[1])) throw new OperationError('不安全的 HEAD 文件', 'bad-request')
-        headFiles.add(match[2])
-      }
-    }
+    const headFiles = input.includeStaged ? await checkHeadPaths(ctx, files) ?? new Set<string>() : new Set<string>()
     const tracked = files.filter((file) => entries.has(file) || headFiles.has(file))
     const added = input.includeStaged ? tracked.filter((file) => !headFiles.has(file)) : []
     const restore = tracked.filter((file) => !added.includes(file))
@@ -232,7 +220,11 @@ export async function discardFiles(ctx: WriteContext, input: GitDiscardInput): P
       if (!stat.isFile()) throw new OperationError(`不是普通文件：${file}`, 'bad-request')
       const absolute = path.join(root, ...file.split('/'))
       if (ctx.trashFile) {
-        try { await ctx.trashFile(absolute) } catch { await unlink(absolute) }
+        try { await ctx.trashFile(absolute) } catch {
+          const current = await inspectFilesystem(root, file)
+          if (current && (current.ino !== stat.ino || current.dev !== stat.dev)) throw new OperationError('待删除文件已变化', 'stale-ref')
+          if (current) await unlink(absolute)
+        }
       } else await unlink(absolute)
       trashedCount++
     }

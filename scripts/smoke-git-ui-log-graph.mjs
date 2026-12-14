@@ -273,7 +273,7 @@ try {
   assert.equal(Number(git(linear, 'rev-list', '--count', 'main')), 620)
   assert.equal(parsePorcelainV2Z(git(linear, 'status', '--porcelain=v2', '--branch', '-z')).unborn, false)
   assert.equal(parsePorcelainV2Z(git(unbornRepo, 'status', '--porcelain=v2', '--branch', '-z')).unborn, true)
-  assert.equal(tryGit(unbornRepo, 'rev-parse', '--verify', 'HEAD'), false)
+  assert.equal(tryGit(unbornRepo, 'rev-parse', '--verify', '--quiet', 'HEAD'), false)
 
   /* ============================ service 黑盒测试 ============================ */
   const revealed = []
@@ -283,7 +283,7 @@ try {
     recentDirs: () => [repo, linear, unbornRepo],
     openPath: async () => '',
     showItemInFolder: absPath => { revealed.push(absPath) },
-    trashItem: async () => {},
+    trashItem: async file => fs.promises.unlink(file),
     store: { list: () => [], get: () => undefined },
     issueStore: { get: () => undefined },
     runner: {},
@@ -291,7 +291,7 @@ try {
   })
   service.onChanged(event => events.push(event))
 
-  console.log('[4] 守卫矩阵：越权目录 fail-closed')
+  console.log('[4] 守卫矩阵：不存在的目录 fail-closed')
   for (const call of [
     () => service.log({ dir: outside }),
     () => service.commitDetail({ dir: outside, commitSha: 'a'.repeat(40) }),
@@ -470,6 +470,7 @@ try {
   assert.deepEqual(dMerge.parents, [c4, t2])
   assert.equal(dMerge.subject, 'merge topic work')
   assert.equal(dMerge.body.trim(), '')
+  assert.deepEqual(dMerge.files.map(change => change.path), ['topic.txt'])
   const dBody = data(await service.commitDetail({ dir: repo, commitSha: bodySha }))
   assert.equal(dBody.subject, 'subject here')
   assert.ok(dBody.body.includes('body line one'))
@@ -559,7 +560,8 @@ try {
   data(await service.branchOp({ dir: repo, op: 'delete', name: 'topic' }))
   // 注：不断言「无 createLocal 时 checkout 远端分支必须失败」——git checkout 的 DWIM 会自动建本地分支，
   // 该行为依赖实现走 switch --no-guess 还是 checkout；ghost-branch 的失败已覆盖「无远端无本地必失败」
-  const recreated = data(await service.branchOp({ dir: repo, op: 'checkout', name: 'topic', createLocal: 'topic' }))
+  const recreated = data(await service.branchOp({ dir: repo, op: 'checkout', name: 'origin/topic', createLocal: 'topic' }))
+  assert.equal(rev(repo, '@{upstream}'), t2)
   assert.equal(recreated.branch, 'topic')
   assert.equal(git(repo, 'rev-parse', '--abbrev-ref', 'HEAD'), 'topic')
   assert.equal(rev(repo, 'topic'), t2)
@@ -809,16 +811,13 @@ try {
   const ignore2 = data(await service.ignoreFile({ dir: repo, patterns: ['*.log', 'build/'] }))
   assert.deepEqual(ignore2.added, [])
   assert.deepEqual([...ignore2.skipped].sort(), ['*.log', 'build/'])
-  fs.writeFileSync(path.join(repo, '.gitignore'), 'node_modules\n')
+  fs.writeFileSync(path.join(repo, '.gitignore'), 'node_modules\r\ncache')
   const ignore3 = data(await service.ignoreFile({ dir: repo, patterns: ['*.log'] }))
   assert.deepEqual(ignore3.added, ['*.log'])
   assert.deepEqual(ignore3.skipped, [])
-  assert.ok(read(repo, '.gitignore').includes('node_modules'), '追加不得覆盖既有规则')
-  assert.ok(read(repo, '.gitignore').includes('*.log'))
+  assert.equal(read(repo, '.gitignore'), 'node_modules\r\ncache\r\n*.log\r\n')
   const beforeBytes = fs.readFileSync(path.join(repo, '.gitignore'))
-  const ignore4 = data(await service.ignoreFile({ dir: repo, patterns: [] }))
-  assert.deepEqual(ignore4.added, [])
-  assert.deepEqual(ignore4.skipped, [])
+  code(await service.ignoreFile({ dir: repo, patterns: [] }), 'bad-request')
   assert.deepEqual(fs.readFileSync(path.join(repo, '.gitignore')), beforeBytes, '空 patterns 必须是 no-op')
   data(await service.discard({ dir: repo, files: ['.gitignore'], includeUntracked: true }))
   data(await service.discard({ dir: repo, files: ['secret.log', 'build/'], includeUntracked: true }))
@@ -832,7 +831,30 @@ try {
   await notOk(service.revealFile({ dir: repo, file: 'ghost.txt' }))
   code(await service.revealFile({ dir: outside, file: 'x' }), 'dir-not-allowed')
 
-  console.log('[17] 终态一致性')
+  console.log('[17] 合并回退、stash 冲突及大提交截断')
+  git(repo, 'switch', '-q', '-c', 'extra-tests', mergeSha)
+  data(await service.commitOp({ dir: repo, op: 'revert', commitSha: mergeSha }))
+  assert.equal(rev(repo, 'HEAD^{tree}'), rev(repo, `${c4}^{tree}`))
+  code(await service.stashOp({ dir: repo, op: 'save' }), 'bad-request')
+  write(repo, 'file-b.txt', 'stash side\n')
+  data(await service.stashOp({ dir: repo, op: 'save' }))
+  write(repo, 'file-b.txt', 'branch side\n')
+  addCommit(repo, 'branch side')
+  const conflict = await service.stashOp({ dir: repo, op: 'pop', ref: 'stash@{0}' })
+  code(conflict, 'conflict')
+  assert.deepEqual(conflict.conflictFiles, ['file-b.txt'])
+  assert.equal(data(await service.refs(repo)).stashes.length, 1)
+  git(repo, 'reset', '--hard', '-q', 'HEAD')
+  git(repo, 'stash', 'drop', '-q')
+  const blob = rev(repo, 'HEAD:file-b.txt')
+  const records = Array.from({ length: 1001 }, (_, i) => `100644 ${blob}\tbulk-${i}\n`)
+  execFileSync('git', ['-C', repo, 'update-index', '--index-info'], { input: records.join('') })
+  git(repo, 'commit', '-qm', 'large commit')
+  const large = data(await service.commitDetail({ dir: repo, commitSha: rev(repo, 'HEAD') }))
+  assert.equal(large.files.length, 1000)
+  assert.equal(large.truncatedFiles, true)
+  git(repo, 'switch', '-q', 'main')
+  console.log('[18] 终态一致性')
   const finalRefs = data(await service.refs(repo))
   const rawBranches = git(repo, 'for-each-ref', 'refs/heads', '--format=%(refname:short)').split('\n').map(name => name.trim()).filter(Boolean)
   sameSet(finalRefs.localBranches.map(branch => branch.name), rawBranches, '最终本地分支应与 git for-each-ref 一致')

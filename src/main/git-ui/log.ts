@@ -63,28 +63,28 @@ export async function getLog(ctx: RepoContext, input: GitLogRequest): Promise<Gi
     const skip = input.skip ?? 0
     const query = (input.query ?? '').toLowerCase()
     const matches: GitLogCommit[] = []
-    let offset = 0
-    let matched = 0
-    const batchSize = 100
+    let offset = query ? 0 : skip
+    let matched = offset
+    const batchSize = query ? 500 : limit + 1
     while (matches.length <= limit) {
-      const args = ['log', '--topo-order', '--decorate=full', `--format=${FORMAT}%x1f%b`, `--skip=${offset}`, `--max-count=${batchSize}`]
-      if (input.author) args.push('--regexp-ignore-case', `--author=${input.author}`)
+      const args = ['log', '--topo-order', '--decorate=full', `--format=${FORMAT}%x00${query ? '%b' : ''}%x00`, `--skip=${offset}`, `--max-count=${batchSize}`]
+      if (input.author) args.push('--fixed-strings', '--regexp-ignore-case', `--author=${input.author}`)
       args.push(scope === 'all' ? '--all' : scope === 'current' ? 'HEAD' : scope)
       if (input.path) args.push('--', `:(top,literal)${input.path}`)
       const raw = checked(await ctx.git(args, { maxBytes: MAX_OUTPUT }), '读取提交历史')
-      const records = raw.split('\x1e').filter((record) => record.trim())
-      for (const record of records) {
-        const fields = record.replace(/\r?\n$/, '').split('\x1f')
-        if (fields.length < 9) throw new LogError('git-failed', '提交历史格式无效')
-        const body = fields.pop() ?? ''
-        const commit = parseGitLogOutput(`\x1e${fields.join('\x1f')}`)[0]
+      const records = raw.split('\0')
+      const count = (records.length - 1) / 2
+      if (!Number.isInteger(count)) throw new LogError('git-failed', '提交历史格式无效')
+      for (let index = 0; index < count; index++) {
+        const body = records[2 * index + 1]
+        const commit = parseGitLogOutput(records[2 * index])[0]
         if (!commit) throw new LogError('git-failed', '提交历史格式无效')
         if (query && ![commit.hash, commit.shortHash, commit.subject, body, commit.author, commit.authorEmail, ...commit.refs.map((ref) => ref.name)].some((value) => value.toLowerCase().includes(query))) continue
         if (matched++ >= skip) matches.push(commit)
         if (matches.length > limit) break
       }
-      if (records.length < batchSize || matches.length > limit) break
-      offset += records.length
+      if (count < batchSize || matches.length > limit) break
+      offset += count
     }
     const hasMore = matches.length > limit
     const commits = matches.slice(0, limit)
@@ -95,7 +95,7 @@ export async function getLog(ctx: RepoContext, input: GitLogRequest): Promise<Gi
 export async function getCommitDetail(ctx: RepoContext, input: GitCommitDetailRequest): Promise<GitUiResult<GitCommitDetail>> {
   try {
     const sha = await resolveCommit(ctx, input.commitSha)
-    const format = `${FORMAT}%x00%B%x00%cn%x00%cI%x00`
+    const format = `${FORMAT}%x00%b%x00%cn%x00%cI%x00`
     const raw = checked(await ctx.git(['show', '-s', '--decorate=full', `--format=${format}`, sha], { maxBytes: MAX_OUTPUT }), '读取提交详情')
     const [metadata, body, committer, committerDate] = raw.split('\0')
     const commit = parseGitLogOutput(metadata)[0]

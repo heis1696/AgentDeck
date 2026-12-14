@@ -8,6 +8,8 @@ import { build } from 'esbuild'
 
 const root = await mkdtemp(path.join(os.tmpdir(), 'git-ui-patch-'))
 try {
+  for (const key of Object.keys(process.env)) if (/^GIT_/i.test(key)) delete process.env[key]
+  Object.assign(process.env, { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(root, 'global') })
   const bundle = path.join(root, 'bundle.cjs')
   await build({ stdin: { contents: `export * from './src/main/git-ui/patch'; export * from './src/main/git-ui/exec'; export * from './src/main/git-ui/commit'`, resolveDir: process.cwd(), loader: 'ts' }, bundle: true, platform: 'node', format: 'cjs', outfile: bundle })
   const { runGitStream, applyHunk, parseRawDiffPatch, buildSingleHunkPatch, discardFiles } = await import(pathToFileURL(bundle).href)
@@ -17,12 +19,14 @@ try {
   git('init', '-q')
   git('config', 'user.email', 'test@example.com')
   git('config', 'user.name', 'Test')
+  git('config', 'commit.gpgsign', 'false')
   git('config', 'core.autocrlf', 'false')
   const file = '中文 file.txt'
   const original = Array.from({ length: 30 }, (_, index) => `line ${index}\n`).join('')
   await writeFile(path.join(repo, file), original)
   git('add', '--', file)
   git('commit', '-qm', 'initial')
+  const initial = git('rev-parse', 'HEAD').trim()
   const changed = original.replace('line 1\n', 'first\n').replace('line 15\n', 'middle\n').replace('line 28\n', 'last\n')
   await writeFile(path.join(repo, file), changed)
   const ctx = { git: (args, opts) => runGitStream(repo, args, opts), conflictKind: async () => undefined }
@@ -42,9 +46,29 @@ try {
     git('reset', '--hard', '-q', 'HEAD')
     git('config', 'core.autocrlf', autocrlf)
     const content = original.replaceAll('\n', '\r\n')
-    await writeFile(path.join(repo, file), content.replace('line 15\r\n', 'changed\r\n'))
-    const operation = await applyHunk(ctx, { dir: repo, file, scope: 'unstaged', action: 'discard', hunkIndex: 0 })
+    const crlfPath = path.join(repo, file)
+    await writeFile(crlfPath, content)
+    git('add', '--', file)
+    const indexEol = autocrlf === 'true' ? original : content
+    assert.equal(git('show', `:${file}`), indexEol)
+    if (autocrlf === 'false') git('commit', '-qm', 'CRLF baseline')
+    await writeFile(crlfPath, changed.replaceAll('\n', '\r\n'))
+    const selection = { dir: repo, file, scope: 'unstaged', hunkIndex: 1 }
+    const raw = await ctx.git(['diff', '--', file], { captureBuffer: true })
+    assert.equal(parseRawDiffPatch(raw.stdoutBuffer).hunks.length, 3)
+    assert.equal(buildSingleHunkPatch(raw.stdoutBuffer, 1).includes(Buffer.from('+middle\r\n')), autocrlf === 'false')
+    const staged = await applyHunk(ctx, { ...selection, action: 'stage' })
+    assert.equal(staged.ok, true, JSON.stringify(staged))
+    assert.equal(git('show', `:${file}`), indexEol.replace('line 15', 'middle'))
+    git('add', '--', file)
+    const unstaged = await applyHunk(ctx, { ...selection, scope: 'staged', action: 'unstage' })
+    assert.equal(unstaged.ok, true, JSON.stringify(unstaged))
+    const remaining = changed.replace('middle', 'line 15')
+    assert.equal(git('show', `:${file}`), autocrlf === 'true' ? remaining : remaining.replaceAll('\n', '\r\n'))
+    const operation = await applyHunk(ctx, { ...selection, hunkIndex: 0, action: 'discard' })
     assert.equal(operation.ok, true, JSON.stringify(operation))
+    assert.equal(await readFile(crlfPath, 'utf8'), changed.replace('middle', 'line 15').replaceAll('\n', '\r\n'))
+    git('reset', '--hard', '-q', initial)
   }
   git('reset', '--hard', '-q', 'HEAD')
   await writeFile(path.join(repo, file), 'modified')
@@ -96,6 +120,7 @@ try {
   const crlfOnly = await discardFiles(ctx, { dir: repo, files: [file] })
   assert.equal(crlfOnly.ok, true)
   assert.equal(crlfOnly.data.restoredCount, 1)
+  assert.equal(await readFile(path.join(repo, file), 'utf8'), original.replaceAll('\n', '\r\n'))
   await writeFile(path.join(repo, untracked), 'trash')
   const successTrash = await discardFiles({ ...ctx, trashFile: async (target) => { await rm(target) } }, { dir: repo, files: [untracked], includeUntracked: true })
   assert.equal(successTrash.ok, true)

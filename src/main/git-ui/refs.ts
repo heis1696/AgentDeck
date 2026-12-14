@@ -50,12 +50,11 @@ async function conflict(git: Git, result: Result, kind?: GitConflictKind): Promi
 
 export async function getRefs(ctx: RepoContext): Promise<GitUiResult<GitRefsData>> {
   try {
-    const [branches, remotes, tags, stashes, current] = await Promise.all([
-      ctx.git(['for-each-ref', '--format=%(refname:short)%00%(HEAD)%00%(upstream:short)%00%(upstream:track)%00%(upstream:trackshort)', 'refs/heads']),
+    const [branches, remotes, tags, stashes] = await Promise.all([
+      ctx.git(['for-each-ref', '--format=%(refname:strip=2)%00%(HEAD)%00%(upstream:short)%00%(upstream:track)%00%(upstream:trackshort)', 'refs/heads']),
       ctx.git(['for-each-ref', '--format=%(refname:strip=3)%00%(refname:strip=2)%00%(objectname)%00%(symref)', 'refs/remotes']),
       ctx.git(['for-each-ref', '--sort=-creatordate', '--format=%(refname:strip=2)%00%(objectname)%00%(objectname:short)%00%(creatordate:iso-strict)%00%(subject)', 'refs/tags']),
-      ctx.git(['stash', 'list', '--format=%gd%x00%gs%x00%aI%x00%H']),
-      ctx.git(['symbolic-ref', '--quiet', '--short', 'HEAD'])
+      ctx.git(['stash', 'list', '--format=%gd%x00%gs%x00%aI%x00%H'])
     ])
     for (const result of [branches, remotes, tags, stashes]) check(result, '读取引用')
     const localBranches: GitRefsData['localBranches'] = branches.stdout.split('\n').filter(Boolean).map(line => {
@@ -63,8 +62,6 @@ export async function getRefs(ctx: RepoContext): Promise<GitUiResult<GitRefsData
       const nums = (track?.match(/\d+/g) ?? []).map(Number)
       return { name, current: head === '*', ...(upstream ? { upstream } : {}), ahead: direction === '>' || direction === '<>' ? nums[0] || 0 : 0, behind: direction === '<' ? nums[0] || 0 : direction === '<>' ? nums[1] || 0 : 0, isIntegration: name.startsWith('agentdeck/task-') }
     })
-    const currentName = current.ok ? current.stdout.trim() : ''
-    if (currentName && !localBranches.some(branch => branch.name === currentName)) localBranches.unshift({ name: currentName, current: true, ahead: 0, behind: 0, isIntegration: currentName.startsWith('agentdeck/task-') })
     const remoteBranches: GitRefsData['remoteBranches'] = remotes.stdout.split('\n').filter(Boolean).flatMap(line => {
       const [shortName, name, sha, symref] = line.split('\0'); const slash = name.indexOf('/')
       return slash < 1 || symref || shortName === 'HEAD' ? [] : [{ name, remote: name.slice(0, slash), shortName, sha }]
@@ -150,7 +147,7 @@ export async function stashOp(ctx: Pick<WriteContext, 'git'> | RepoContext, inpu
     if (!result.ok && (input.op === 'apply' || input.op === 'pop')) return await conflict(git, result)
     check(result, 'stash 操作')
     if (input.op === 'save' && /no local changes to save/i.test(result.stdout)) throw new RefError('没有可保存的更改', 'bad-request')
-    return { ok: true, data: { op: input.op, ...(input.op !== 'save' ? { ref: input.ref } : {}), summary: sanitizeGitOutput(result.stdout.trim() || result.stderr.trim() || '操作成功') }, ...(result.outputId ? { outputId: result.outputId } : {}) }
+    return { ok: true, data: { op: input.op, ref: input.op === 'save' ? 'stash@{0}' : input.ref, summary: sanitizeGitOutput(result.stdout.trim() || result.stderr.trim() || '操作成功') }, ...(result.outputId ? { outputId: result.outputId } : {}) }
   } catch (error) { return fail(error) }
 }
 
@@ -192,7 +189,7 @@ export async function ignoreFiles(write: WriteContext, input: GitIgnoreInput): P
 }
 export async function revealFile(ctx: RepoContext, input: GitRevealFileInput, showItemInFolder: (absPath: string) => void): Promise<GitUiResult<GitRevealFileData>> {
   try {
-    const target = await safePath(ctx.repoDir, input.file); showItemInFolder(target)
+    const target = await safePath(ctx.dir, input.file); showItemInFolder(target)
     return { ok: true, data: { path: target } }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return fail(new RefError('文件不存在', 'not-found'))

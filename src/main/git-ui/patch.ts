@@ -1,26 +1,33 @@
-import type { GitApplyHunkData, GitApplyHunkInput, GitUiResult } from '../../shared/git-ui'
+import { sanitizeGitOutput, type GitApplyHunkData, type GitApplyHunkInput, type GitUiResult } from '../../shared/git-ui'
 import { inspectSelection, validateFiles, type WriteContext } from './commit'
 
 export function parseRawDiffPatch(raw: Buffer): { header: Buffer; hunks: Array<{ header: string; bytes: Buffer }>; binary: boolean } {
-  const lines: Array<{ start: number; end: number; text: string }> = []
+  const starts: Array<{ start: number; header: string }> = []
+  let binary = false
   let offset = 0
   while (offset < raw.length) {
     const newline = raw.indexOf(10, offset)
     const end = newline < 0 ? raw.length : newline + 1
-    lines.push({ start: offset, end, text: raw.subarray(offset, newline < 0 ? end : newline).toString('utf8') })
+    if (raw[offset] === 64 || raw[offset] === 66 || raw[offset] === 71) {
+      const text = raw.toString('utf8', offset, newline < 0 ? end : newline).replace(/\r$/, '')
+      if (/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(text)) starts.push({ start: offset, header: text })
+      else if (text.startsWith('Binary files ') || text === 'GIT binary patch') binary = true
+    }
     offset = end
   }
-  const starts = lines.filter((line) => /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(line.text))
   const headerEnd = starts[0]?.start ?? raw.length
   return {
     header: raw.subarray(0, headerEnd),
-    hunks: starts.map((line, index) => ({ header: line.text.replace(/\r$/, ''), bytes: raw.subarray(line.start, starts[index + 1]?.start ?? raw.length) })),
-    binary: lines.some((line) => line.text.startsWith('Binary files ') || line.text === 'GIT binary patch')
+    hunks: starts.map((line, index) => ({ header: line.header, bytes: raw.subarray(line.start, starts[index + 1]?.start ?? raw.length) })),
+    binary
   }
 }
 
 export function buildSingleHunkPatch(raw: Buffer, hunkIndex: number, expectedHunkHeader?: string): Buffer {
-  const parsed = parseRawDiffPatch(raw)
+  return selectHunk(parseRawDiffPatch(raw), hunkIndex, expectedHunkHeader)
+}
+
+function selectHunk(parsed: ReturnType<typeof parseRawDiffPatch>, hunkIndex: number, expectedHunkHeader?: string): Buffer {
   const hunk = parsed.hunks[hunkIndex]
   if (parsed.binary || !hunk) throw new Error('Unsupported or missing hunk')
   if (expectedHunkHeader !== undefined && expectedHunkHeader !== hunk.header) throw new Error('stale-ref')
@@ -41,24 +48,18 @@ export async function applyHunk(ctx: WriteContext, input: GitApplyHunkInput): Pr
     if (!input || !Number.isInteger(input.hunkIndex) || input.hunkIndex < 0 || !['stage', 'unstage', 'discard'].includes(input.action)
       || (input.action === 'unstage' ? input.scope !== 'staged' : input.scope !== 'unstaged')) return { ok: false, code: 'bad-request', error: 'Invalid hunk operation' }
     const [file] = validateFiles([input.file])
-    await inspectSelection(ctx, [file])
-    const conflict = await ctx.git(['ls-files', '--unmerged', '-z', '--', `:(top,literal)${file}`])
-    if (!conflict.ok || conflict.truncated) return { ok: false, code: 'git-failed', error: conflict.stderr || 'Cannot inspect conflicts' }
-    if (conflict.stdout) return { ok: false, code: 'conflict', error: 'File is conflicted', conflictFiles: [file], conflictKind: await ctx.conflictKind() }
-    if (input.expectedHeadSha) {
-      const head = await ctx.git(['rev-parse', '--verify', '--quiet', 'HEAD'])
-      if (!head.ok || head.stdout.trim() !== input.expectedHeadSha) return { ok: false, code: 'stale-ref', error: 'HEAD changed' }
-    }
+    const { entries } = await inspectSelection(ctx, [file])
+    if (entries.get(file)?.some(entry => entry.stage !== 0)) return { ok: false, code: 'conflict', error: '文件存在冲突', conflictFiles: [file], conflictKind: await ctx.conflictKind() }
     const diff = await ctx.git(['diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames', '--no-relative', '--src-prefix=a/', '--dst-prefix=b/', '-U3', ...(input.scope === 'staged' ? ['--cached'] : []), '--', `:(top,literal)${file}`], { captureBuffer: true, maxBytes: 128 * 1024 * 1024 })
-    if (!diff.ok || diff.truncated || !diff.stdoutBuffer) return { ok: false, code: 'git-failed', error: diff.stderr || 'Cannot read diff' }
+    if (!diff.ok || diff.truncated || !diff.stdoutBuffer) return { ok: false, code: 'git-failed', error: sanitizeGitOutput(diff.stderr || '无法获取完整补丁') }
     const parsed = parseRawDiffPatch(diff.stdoutBuffer)
-    if (parsed.binary) return { ok: false, code: 'unsupported', error: 'Binary files do not have text hunks' }
-    if (!parsed.hunks[input.hunkIndex] || (input.expectedHunkHeader !== undefined && parsed.hunks[input.hunkIndex].header !== input.expectedHunkHeader)) return { ok: false, code: 'stale-ref', error: 'Hunk changed' }
-    const patch = buildSingleHunkPatch(diff.stdoutBuffer, input.hunkIndex, input.expectedHunkHeader)
+    if (parsed.binary) return { ok: false, code: 'unsupported', error: '二进制文件不支持分块操作' }
+    if (!parsed.hunks[input.hunkIndex] || (input.expectedHunkHeader !== undefined && parsed.hunks[input.hunkIndex].header !== input.expectedHunkHeader)) return { ok: false, code: 'stale-ref', error: '补丁块已变化，请刷新后重试' }
+    const patch = selectHunk(parsed, input.hunkIndex)
     const result = await ctx.git(['apply', ...(input.action === 'discard' ? [] : ['--cached']), ...(input.action === 'stage' ? [] : ['-R']), '--unidiff-zero', '--whitespace=nowarn', '-'], { input: patch, readOnly: false })
-    if (!result.ok || result.truncated || result.cancelled) return { ok: false, code: result.cancelled ? 'cancelled' : 'git-failed', error: result.stderr || 'Cannot apply hunk', ...(result.outputId ? { outputId: result.outputId } : {}) }
+    if (!result.ok || result.truncated || result.cancelled) return { ok: false, code: result.cancelled ? 'cancelled' : 'git-failed', error: sanitizeGitOutput(result.stderr || '无法应用补丁块'), ...(result.outputId ? { outputId: result.outputId } : {}) }
     return { ok: true, data: { file, action: input.action, hunkIndex: input.hunkIndex }, ...(result.outputId ? { outputId: result.outputId } : {}) }
   } catch (error) {
-    return { ok: false, code: 'bad-request', error: error instanceof Error ? error.message : String(error) }
+    return { ok: false, code: 'bad-request', error: sanitizeGitOutput(error instanceof Error ? error.message : String(error)) }
   }
 }
