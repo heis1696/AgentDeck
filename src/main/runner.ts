@@ -22,9 +22,10 @@ import {
   mergeChildToBase,
   mergeTaskIntegrationToBase,
   type AutoMergeHostPorts,
+  type TaskMergeToBaseExtendedResult,
+  type TaskMergeToBaseOptions,
   type ReviewMergeOutcome
 } from './auto-merge'
-import type { TaskMergeToBaseResult } from '../shared/contracts'
 import { buildForkSnapshotContext } from './fork'
 import { deleteWorkspaceMemory, getWorkspaceMemoryIndex, readWorkspaceMemories, resolveWorkspaceMemoryLocation, searchWorkspaceMemories, upsertWorkspaceMemory } from './workspace-memory'
 import { getActiveWorkspaceRules } from './workspace-rules'
@@ -1168,8 +1169,8 @@ export class TaskRunner {
   }
 
   /** UI「一键重试合并到当前分支」入口（tasks:merge-to-base） */
-  async mergeTaskToBase(taskId: string): Promise<TaskMergeToBaseResult> {
-    return mergeTaskIntegrationToBase(this.autoMergePorts(), taskId)
+  async mergeTaskToBase(taskId: string, options?: TaskMergeToBaseOptions): Promise<TaskMergeToBaseExtendedResult> {
+    return mergeTaskIntegrationToBase(this.autoMergePorts(), taskId, options)
   }
 
   private buildNativeSystemPrompt(task: Task, backend: AgentBackend): string | undefined {
