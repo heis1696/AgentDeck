@@ -106,32 +106,94 @@ await key(pickerSearch, 'Enter')
 assert.equal(active(), pickerTrigger, 'Agent picker returns focus to its trigger')
 assert.match(pickerTrigger.textContent, /Long named execution Agent 19/)
 
-await act(async () => { ui.navigate('board'); await sleep(80) })
-assert.equal(query('.board-day-nav-select').value, 'today', 'board starts on today scope')
-assert.equal(all('.board-day-nav-select option').length, 29, 'date choices cover 4 scopes + 25 retained days')
-assert.equal(all('.board-type-pill').length, 7, 'board renders 6 task-type filter pills + all')
-assert.ok(query('.board-related-toggle'), 'board exposes related-lineage hover highlight toggle')
-await act(async () => { const select = query('.board-day-nav-select'); select.value = 'active'; select.dispatchEvent(new window.Event('change', { bubbles: true })); await sleep(20) })
-assert.equal(all('.board-card').length, 25, 'active scope keeps non-terminal + recent 7d cards visible')
+// 状态口径夹具：今天完成的单要留在「活跃」，更早的已完成 / 已取消不该混进来
+const issueOfTask = (taskId) => bridge.store.issues.find((issue) => issue.taskId === taskId)
+issueOfTask('task-0').status = 'done' // 今天完成 → 活跃可见
+issueOfTask('task-3').status = 'done' // 3 天前完成 → 活跃不可见
+issueOfTask('task-2').status = 'cancelled' // 已取消 → 活跃不可见
 
+await act(async () => { ui.navigate('board'); await sleep(80) })
+const todayFloor = new Date().setHours(0, 0, 0, 0)
+const scopeTab = (scope) => query(`.issues-scopes button[data-scope="${scope}"]`)
+const daySelect = () => query('.board-day-nav-select')
+const dayOptionValues = () => [...daySelect().querySelectorAll('option')].map((option) => option.value)
+
+// 默认范围 = 今天；右侧日期导航彻底解耦（只列具体日期，无 4 个重复范围项）
+assert.ok(scopeTab('today').classList.contains('active'), 'board opens on the today tab')
+assert.equal(query('.board-filter-reset'), null, 'clean default state hides the reset action')
+assert.equal(dayOptionValues().length, 25, 'date choices list the 25 retained days only')
+assert.ok(!dayOptionValues().some((value) => ['active', 'today', '7d', 'all'].includes(value)), 'date select drops the duplicated range options')
+assert.equal(daySelect().value, String(todayFloor), 'today tab pins the date select to today')
+assert.equal(all('.board-type-pill').length, 7, 'board renders 6 task-type filter pills + all')
+assert.ok(query('.board-related-toggle')?.classList.contains('board-toggle-chip'), 'related-lineage highlight is a toggle chip')
+assert.equal(query('[data-filter-root-only]')?.getAttribute('aria-pressed'), 'false', 'root-only toggle starts off')
+assert.equal(all('.board-card').length, 1, 'today scope shows only the Issue updated today instead of the whole catalog')
+assert.equal(query('.board-toolbar-count span').textContent, '1 卡片', 'count capsule matches the today scope')
+
+// 活跃口径：全部未终态 + 今日已完成（排除更早的已完成与已取消）
+await click(scopeTab('active'))
+assert.equal(all('.board-card').length, 23, 'active scope keeps every non-terminal card plus the Issue finished today')
+assert.ok(all('.board-card').some((card) => card.dataset.taskId === 'task-0'), 'an Issue finished today stays in the active scope')
+assert.ok(!all('.board-card').some((card) => card.dataset.taskId === 'task-3'), 'an Issue finished days ago leaves the active scope')
+assert.ok(!all('.board-card').some((card) => card.dataset.taskId === 'task-2'), 'a cancelled Issue is never active')
+assert.equal(daySelect().value, '', 'a range scope leaves the date select on its placeholder')
+assert.ok(query('.board-filter-reset'), 'a non-default range exposes the reset action')
+
+// 搜索框行内清空 ×：逐字输入即可一键清空，不再需要手动全选删除
 const boardSearch = query('.issues-search input')
 await input(boardSearch, 'does-not-exist')
 assert.equal(all('.board-card').length, 0, 'search with no matches hides all cards')
-assert.ok(query('.board-filter-reset'), 'filtered empty state exposes one-action recovery')
+assert.ok(query('.board-search-clear'), 'search box exposes an inline clear button while typing')
+assert.match(query('.board-empty-banner')?.textContent ?? '', /当前筛选条件下没有匹配的卡片/, 'the empty banner explains the filtered-out state')
+await click(query('.board-search-clear'))
+assert.equal(query('.issues-search input').value, '', 'inline clear empties the search box')
+assert.equal(query('.board-search-clear'), null, 'inline clear disappears once the query is gone')
+assert.ok(all('.board-card').length > 0, 'cards come back after clearing the search')
+
+// × 重置：一键回到干净的今天
+await input(query('.issues-search input'), 'does-not-exist')
 await click(query('.board-filter-reset'))
-assert.equal(query('.issues-search input').value, '', 'reset clears search scope')
-assert.equal(query('.board-day-nav-select').value, 'today', 'reset restores today scope')
+assert.equal(query('.issues-search input').value, '', 'reset clears the search box')
+assert.ok(scopeTab('today').classList.contains('active'), 'reset restores the today range')
+assert.equal(daySelect().value, String(todayFloor), 'reset re-pins the date select to today')
 
-await act(async () => { const select = query('.board-day-nav-select'); select.value = 'all'; select.dispatchEvent(new window.Event('change', { bubbles: true })); await sleep(20) })
-
-const allScopeTab = all('.issues-scopes button').find((btn) => btn.textContent.trim() === '全部')
-assert.ok(allScopeTab, 'all-scope tab exists')
-await click(allScopeTab)
+// 全部范围：完整 25 张卡，且跨 board → agents → board 导航仍然记得
+await click(scopeTab('all'))
 assert.equal(all('.board-card').length, 25, 'all scope restores the complete 25 Issue catalog without duplicate executions')
-
 await act(async () => { ui.navigate('agents'); await sleep(60) })
 await act(async () => { ui.navigate('board'); await sleep(80) })
-assert.equal(query('.board-day-nav-select').value, 'all', 'board remembers date scope across navigation')
+assert.ok(scopeTab('all').classList.contains('active'), 'board remembers the all range across navigation')
+assert.equal(daySelect().value, '', 'remembered range keeps the date select on its placeholder')
+
+// 仅看主单：过滤委派子单，并与「委派」类型胶囊互斥自动消解（不存在命不中的死锁组合）
+const delegateChild = bridge.seedTask({ id: 'task-delegate', title: 'Delegate child card', parentTaskId: 'task-0', status: 'queued', prompt: 'delegate child' })
+const delegateIssue = bridge.store.issues.find((issue) => issue.taskId === delegateChild.id)
+delegateIssue.createdBy = 'agent'
+delegateIssue.labels = ['委派']
+await act(async () => { bridge.fireTaskUpdated(delegateChild.id); await sleep(30) })
+await act(async () => { ui.navigate('agents'); await sleep(60) })
+await act(async () => { ui.navigate('board'); await sleep(80) })
+await click(scopeTab('all'))
+assert.equal(all('.board-card').length, 26, 'the delegate child lands on the board as its own flat card')
+await click(query('[data-filter-root-only]'))
+assert.equal(query('[data-filter-root-only]').getAttribute('aria-pressed'), 'true', 'root-only toggle turns on')
+assert.equal(all('.board-card').length, 25, 'root-only hides the delegate child card')
+assert.ok(!all('.board-card').some((card) => card.dataset.taskId === 'task-delegate'), 'root-only filters out the delegate child')
+
+const kindPill = (label) => all('.board-type-pill').find((pill) => pill.textContent.startsWith(label))
+await click(kindPill('委派'))
+assert.equal(query('[data-filter-root-only]').getAttribute('aria-pressed'), 'false', 'picking the delegate type auto-releases root-only')
+assert.equal(all('.board-card').length, 1, 'delegate type keeps exactly the delegate card')
+assert.equal(all('.board-card')[0].dataset.taskId, 'task-delegate', 'the remaining card is the delegate child')
+await click(query('[data-filter-root-only]'))
+assert.equal(kindPill('全部').getAttribute('aria-pressed'), 'true', 'turning root-only back on resets the delegate type to all')
+assert.equal(all('.board-card').length, 25, 'root-only + all type shows every top-level card')
+
+// 再次点击已选中的类型胶囊 → 自动回到「全部」
+await click(kindPill('普通'))
+assert.equal(kindPill('普通').getAttribute('aria-pressed'), 'true', 'clicking a type pill selects it')
+await click(kindPill('普通'))
+assert.equal(kindPill('全部').getAttribute('aria-pressed'), 'true', 'clicking the selected type again falls back to all')
 
 await act(async () => { ui.navigate('agents'); await sleep(60) })
 const agentFilter = query('.tm-filter input')
@@ -164,6 +226,6 @@ await click(query('.confirm-dialog .btn.danger'))
 assert.equal(bridge.calls.presetSave, 1, 'confirmed preset deletion writes once')
 assert.equal(bridge.store.presets.length, 0, 'confirmed preset deletion removes the preset')
 
-console.log('WORKFLOW BATCH A SMOKE PASSED: full catalog search, parked-task open, deduped recents, Agent picker, today-default board with all-date recovery, Agent filtering and deletion confirmations')
+console.log('WORKFLOW BATCH A SMOKE PASSED: full catalog search, parked-task open, deduped recents, Agent picker, today-default board, decoupled day nav with pure date options, active-scope semantics, inline search clear, root-only/type mutual exclusion, all-range persistence across navigation, Agent filtering and deletion confirmations')
 await act(async () => appRoot.unmount())
 dom.window.close()

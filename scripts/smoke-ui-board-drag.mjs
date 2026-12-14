@@ -5,11 +5,12 @@ import { build } from 'esbuild'
 import { JSDOM } from 'jsdom'
 
 // 看板四项反馈冒烟：拖拽期间空旁路列不强制展开（药丸可接收 drop、非法落点 toast）、
-// 母单卡子单快捷跳转折叠项、卡片/列的 Issue 状态标记、工具栏两行簇结构。
+// 母单卡子单快捷跳转折叠项、卡片/列的 Issue 状态标记，以及重构后的工具栏两行簇结构
+// （唯一时间范围分段器 + 纯单日日期导航 + 上下文空态引导横幅）。
 const root = path.resolve(import.meta.dirname, '..')
 const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></html>', { url: 'http://localhost/', pretendToBeVisual: true })
 const { window } = dom
-for (const name of ['window', 'document', 'HTMLElement', 'HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement', 'Node', 'Element', 'Event', 'MouseEvent', 'KeyboardEvent', 'CustomEvent']) {
+for (const name of ['window', 'document', 'HTMLElement', 'HTMLInputElement', 'HTMLTextAreaElement', 'HTMLSelectElement', 'Node', 'Element', 'Event', 'MouseEvent', 'KeyboardEvent', 'CustomEvent', 'localStorage', 'sessionStorage']) {
   globalThis[name] = window[name]
 }
 Object.defineProperty(globalThis, 'navigator', { value: window.navigator, configurable: true })
@@ -23,6 +24,8 @@ window.HTMLElement.prototype.scrollIntoView = () => {}
 
 const noopOff = () => () => {}
 const now = Date.now()
+const DAY = 86_400_000
+const todayFloor = new Date(now).setHours(0, 0, 0, 0)
 const issuesState = [
   { id: 'iss_a', identifier: 'BRD-1', title: '待办母单A', description: '', status: 'todo', priority: 'none', labels: [], position: 1, createdBy: 'user', createdAt: now, updatedAt: now, taskId: 'task-a' },
   { id: 'iss_b', identifier: 'BRD-2', title: '已完成单B', description: '', status: 'done', priority: 'none', labels: [], position: 2, createdBy: 'user', createdAt: now, updatedAt: now, taskId: 'task-b' },
@@ -260,24 +263,75 @@ const createBtn = query('.board-create-btn')
 assert.ok(nav?.closest('.board-row1-right'), 'day nav lives in row-1 right cluster')
 assert.ok(createBtn?.closest('.board-row1-right'), 'create button lives in row-1 right cluster')
 assert.ok(query('.board-side-pills')?.closest('.board-row1-right'), 'side pills live in row-1 right cluster')
-// 重置显示条件不变：默认（今天 + 无筛选）不显示
+
+// (4a) 默认落「今天」：时间范围切换入口只剩左侧分段器，重置默认隐藏
+const scopeButtons = () => all('.issues-scopes button')
+const scopeTab = (scope) => query(`.issues-scopes button[data-scope="${scope}"]`)
+assert.deepEqual(scopeButtons().map((btn) => btn.dataset.scope), ['active', 'today', '7d', 'all'], 'scope segment exposes exactly the 4 range tabs')
+assert.ok(scopeButtons().every((btn) => (btn.getAttribute('title') ?? '').trim().length > 0), 'every range tab carries a plain-language title')
+assert.ok(scopeTab('today').classList.contains('active'), 'board opens on the today tab')
 assert.equal(query('.board-filter-reset'), null, 'reset hidden by default (today, no filters)')
-await act(async () => {
-  const select = query('.board-day-nav-select')
-  select.value = 'active'
-  select.dispatchEvent(new window.Event('change', { bubbles: true }))
-  await sleep(20)
-})
+assert.equal(query('.board-toolbar-count span').textContent, '5 卡片', 'count capsule shows a single total when nothing is filtered')
+
+// (4b) 右侧日期导航彻底解耦：只列具体日期，不再重复 4 个范围选项
+const daySelect = () => query('.board-day-nav-select')
+const dayOptionValues = () => [...daySelect().querySelectorAll('option')].map((option) => option.value)
+assert.ok(!dayOptionValues().some((value) => ['active', 'today', '7d', 'all'].includes(value)), 'date select no longer duplicates the 4 range options')
+assert.ok(dayOptionValues().every((value) => value === '' || /^\d+$/.test(value)), 'date select only lists concrete day floors')
+assert.equal(daySelect().value, String(todayFloor), 'today tab pins the date select to today')
+assert.equal(daySelect().classList.contains('is-placeholder'), false, 'today pin is not a placeholder state')
+assert.match(daySelect().selectedOptions[0].textContent, /^今天·.* · 5张$/, 'today option shows the day label plus its own card count')
+assert.equal(query('.board-day-nav button[aria-label="前一天"]').disabled, false, 'prev-day stays available')
+assert.equal(query('.board-day-nav button[aria-label="后一天"]').disabled, true, 'next-day is disabled while today is the newest day')
+
+// (4c) 切到「活跃」：重置出现在第 2 行筛选簇末尾，日期导航退化为「按日查看…」占位
+await act(async () => { scopeTab('active').click(); await sleep(20) })
+assert.ok(scopeTab('active').classList.contains('active'), 'active tab becomes the selected range')
+assert.equal(scopeTab('today').classList.contains('active'), false, 'today tab releases its selection')
 const resetBtn = query('.board-filter-reset')
-assert.ok(resetBtn, 'reset appears when timeScope != today')
-assert.ok(resetBtn.closest('.board-type-right'), 'reset lives at the end of row-2 filter cluster')
-const typeRightChildren = [...resetBtn.closest('.board-type-right').children]
-assert.equal(typeRightChildren[typeRightChildren.length - 1], resetBtn, 'reset is the last control of the filter cluster')
+assert.ok(resetBtn?.closest('.board-type-right'), 'reset appears in the row-2 filter cluster')
+const typeRightKids = [...resetBtn.closest('.board-type-right').children]
+assert.equal(typeRightKids[typeRightKids.length - 1], resetBtn, 'reset is the last control of the filter cluster')
+assert.ok(daySelect().classList.contains('is-placeholder'), 'a range scope degrades the date select to a placeholder')
+assert.equal(daySelect().value, '', 'a range scope leaves the date select empty')
+assert.equal(dayOptionValues().filter((value) => value === '').length, 1, 'exactly one placeholder option in range mode')
+assert.equal(all('.board-empty-banner').length, 0, 'a non-empty range renders no empty banner')
+
+// (4d) ‹ 从范围态一律从今天往回退一天：空日期不回落、不空白，横幅与列空态都说真话
+const yesterdayFloor = todayFloor - DAY
+await act(async () => { query('.board-day-nav button[aria-label="前一天"]').click(); await sleep(20) })
+assert.ok(query('.board-day-nav').classList.contains('is-active'), 'stepping into a single day lights up the day nav')
+assert.equal(scopeTab('active').classList.contains('active'), false, 'single-day mode adds no extra range tab')
+assert.equal(daySelect().value, String(yesterdayFloor), 'select value tracks the stepped day instead of falling back')
+const yesterdayOption = [...daySelect().querySelectorAll('option')].find((option) => option.value === String(yesterdayFloor))
+assert.ok(yesterdayOption, 'yesterday keeps a matching option even when that day has zero cards')
+assert.equal(yesterdayOption.selected, true, 'yesterday option is really the selected one (no silent fallback to the first item)')
+assert.match(yesterdayOption.textContent, / · 0张$/, 'per-day count is honest about the empty day')
+const emptyBanner = query('.board-empty-banner')
+assert.ok(emptyBanner, 'an empty day renders the contextual banner')
+assert.match(emptyBanner.textContent, /没有 Issue/, 'banner names the empty day instead of pretending the board is gone')
+assert.ok(emptyBanner.querySelectorAll('.board-empty-action').length >= 2, 'banner offers concrete next steps')
+assert.equal(query('.board-col .empty-state strong')?.textContent, '这一天没有 Issue', 'column empty state tells the truth for an empty day')
+
+// (4e) › 回到今天自动归位「今天」，重置随之消失
+await act(async () => { query('.board-day-nav button[aria-label="后一天"]').click(); await sleep(20) })
+assert.ok(scopeTab('today').classList.contains('active'), 'stepping past today snaps back to the today tab')
+assert.equal(query('.board-day-nav').classList.contains('is-active'), false, 'day nav drops its single-day highlight')
+assert.equal(query('.board-filter-reset'), null, 'reset disappears once back on today with no filters')
+assert.equal(all('.board-empty-banner').length, 0, 'empty banner disappears once cards are back')
+assert.equal(daySelect().value, String(todayFloor), 'date select shows today again')
+assert.equal(all('.board-card').length, 5, 'today scope restores every card updated today')
+
 const row1 = query('.board-toolbar-count').closest('.board-toolbar-row1')
 const row1Kids = [...row1.children].map((el) => el.className.split(' ')[0])
 assert.equal(row1Kids[row1Kids.length - 1], 'board-row1-right', 'row-1 right cluster is the last child')
 assert.equal(row1Kids[0], 'board-toolbar-count', 'row-1 starts with the card count')
 assert.ok(row1Kids.includes('issues-scopes') && row1Kids.indexOf('issues-search') < row1Kids.indexOf('board-row1-right'), 'row-1 left cluster keeps count → scopes → search order')
+
+// (4f) 第 2 行去重：不再有状态下拉/来源下拉，只剩两个胶囊开关 + 重置
+assert.equal(query('.issues-status-select'), null, 'the redundant status/source selects are gone from the board toolbar')
+assert.ok(query('[data-filter-root-only]')?.classList.contains('board-toggle-chip'), 'root-only is a toggle chip')
+assert.ok(query('.board-related-toggle')?.classList.contains('board-toggle-chip'), 'related highlight shares the same toggle-chip language')
 
 await act(async () => reactRoot.unmount())
 dom.window.close()
