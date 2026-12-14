@@ -560,7 +560,7 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
   if (snap.familyNotePermission === 'manage' && entry.binding.familyNotes) {
     tools.push({
       name: AGENTDECK_MCP_TOOLS.familyNoteAdd,
-      description: '向本 Issue 家族追加一条跨阶段/跨派单共享的临时备注。默认不写，不强制；常规任务细节直接留在汇报正文即可。只记跨会话必须共同遵守的临时约定、关键契约与接口发现，严禁写执行流水账。用户锁定的既有条目不可改删。',
+      description: '向本 Issue 家族追加一条跨阶段/跨派单共享的临时备注。默认不写，不强制；常规任务细节直接留在汇报正文即可。仅按需锚定分阶段/接力任务已定的完整施工步骤、阶段边界与关键施工细节，或记录跨会话必须共同遵守的临时约定、关键契约与接口发现；严禁写执行流水账。用户锁定的既有条目不可改删。',
       inputSchema: {
         type: 'object',
         properties: {

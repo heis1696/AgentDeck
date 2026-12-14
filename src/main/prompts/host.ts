@@ -224,7 +224,7 @@ export function buildHostFraming(input: HostFramingInput): string {
       toolLines.push('- 上级任务原文（只读按需查阅）：如需核对上级任务完整原文（例如指令引用了未展开细节），可调用 `agentdeck_read_parent_task` 分页只读查阅（仅作背景参考，以【子任务指令】为准）。')
     }
     if (familyNotePermission === 'manage') {
-      toolLines.push('- 家族临时备注：**默认不写**，常规推进不写；仅当确有跨阶段/跨派单必须共同遵守的临时约定、关键契约或接口发现时（例如在每轮回灌评估时从队员汇报中提炼）才按需维护，严禁写执行流水账。可用 `agentdeck_family_note_add` / `agentdeck_family_note_update` / `agentdeck_family_note_delete`，用户锁定条目不可改删。')
+      toolLines.push('- 家族临时备注：**默认不写**，常规推进不写；仅在两类高价值场景按需维护：①分阶段/接力任务初期定好施工步骤与阶段边界后，记录完整施工路线与关键施工细节，防止多棒接力偏离主线，阶段推进后可按需更新；②每轮回灌评估时，从队员汇报中提炼跨派单/跨阶段必须共同遵守的临时约定、关键契约或接口发现。严禁写执行流水账。可用 `agentdeck_family_note_add` / `agentdeck_family_note_update` / `agentdeck_family_note_delete`，用户锁定条目不可改删。')
     } else if (familyNotePermission === 'readonly') {
       toolLines.push('- 家族临时备注（只读）：本会话只读参考家族临时备注作为协作边界，不可写入或修改；如发现需要跨派单/跨阶段共享的约定或接口变化，请写进交付报告，由队长决定是否沉淀为家族备注。')
     }
@@ -326,6 +326,7 @@ ${roster}
 /** MCP 模式下的阶段接力约定（无 XML 标记，统一调用 agentdeck_handoff_phase） */
 export const MCP_CONTINUE_BLOCK = `【阶段接力（分阶段任务使用 · MCP 工具：agentdeck_handoff_phase）】
 每完成一个阶段、在收尾之前，先主动检查是否还有后续阶段（查看任务原文分阶段描述、计划文档或简报阶段号）：
+- 若分阶段任务已定好完整施工步骤与关键施工细节，可按需用 \`agentdeck_family_note_add\` / \`agentdeck_family_note_update\` 锚定在家族临时备注中（不强制；后续各棒自动可见，避免跨棒传话偏离主线）。
 - 有明确后续阶段且当前阶段已完成时，调用 \`agentdeck_handoff_phase({ start: "auto" | "parked", brief, thinking? })\` 交接给新会话：\`brief\` 必须自包含（下一阶段目标、计划路径、本阶段成果与 commit、关键文件:行号、约束与验收标准），且开头写清全局阶段进度（如「阶段 2/4」或「最终阶段（4/4）」）与剩余阶段概览——接力后继只见上一棒的简报，开头的全盘坐标防止跨棒传话丢失整体进度。
 - 没有后续阶段、任务原文未分阶段、阶段进行中拿不准，或需要用户确认方案/提供凭据时，不要调用该工具，正常留在当前会话收尾。
 - 仅在明确要求用户手动点击启动时才传 \`start: "parked"\`（并在回复里写明停在哪一阶段）；正常连续推进传 \`start: "auto"\`。
