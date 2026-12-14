@@ -853,7 +853,14 @@ try {
   const large = data(await service.commitDetail({ dir: repo, commitSha: rev(repo, 'HEAD') }))
   assert.equal(large.files.length, 1000)
   assert.equal(large.truncatedFiles, true)
+  // 远端分支支持 merge / rebase
+  git(repo, 'switch', '-q', '-c', 'remote-merge-test', 'main')
+  const remoteTarget = data(await service.refs(repo)).remoteBranches[0]?.name
+  assert.ok(remoteTarget, '应存在远端分支供 merge/rebase 验证')
+  data(await service.branchOp({ dir: repo, op: 'merge', name: remoteTarget }))
+  data(await service.branchOp({ dir: repo, op: 'rebase', name: remoteTarget }))
   git(repo, 'switch', '-q', 'main')
+  git(repo, 'branch', '-q', '-D', 'remote-merge-test')
   console.log('[18] 终态一致性')
   const finalRefs = data(await service.refs(repo))
   const rawBranches = git(repo, 'for-each-ref', 'refs/heads', '--format=%(refname:short)').split('\n').map(name => name.trim()).filter(Boolean)

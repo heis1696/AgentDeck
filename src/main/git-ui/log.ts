@@ -146,7 +146,7 @@ export async function commitOp(write: WriteContext, input: GitCommitOpInput): Pr
       const parents = checked(await write.git(['rev-list', '--parents', '-n', '1', sha]), '读取提交父节点').trim().split(/\s+/)
       args = ['revert', '--no-edit', ...(parents.length > 2 ? ['-m', '1'] : []), sha]
     }
-    const result = await write.git(args, { readOnly: false })
+    const result = await write.git(args, { readOnly: false, env: { GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true' } })
     if (!result.ok && !result.cancelled && (input.op === 'cherry-pick' || input.op === 'revert')) {
       const kind = await write.conflictKind()
       const filesResult = await write.git(['diff', '--name-only', '--diff-filter=U', '-z'], { maxBytes: MAX_OUTPUT })

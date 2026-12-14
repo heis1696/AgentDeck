@@ -33,6 +33,13 @@ async function exactRef(git: Git, ref: string): Promise<void> {
   const result = await git(['show-ref', '--verify', '--quiet', ref])
   if (!result.ok || result.truncated) throw new RefError('引用不存在', 'not-found')
 }
+async function localOrRemoteRef(git: Git, name: string): Promise<string> {
+  const local = await git(['show-ref', '--verify', '--quiet', `refs/heads/${name}`])
+  if (local.ok && !local.truncated) return `refs/heads/${name}`
+  const remote = await git(['show-ref', '--verify', '--quiet', `refs/remotes/${name}`])
+  if (remote.ok && !remote.truncated) return `refs/remotes/${name}`
+  throw new RefError('引用不存在', 'not-found')
+}
 async function commitRef(git: Git, ref: string): Promise<string> {
   safeName(ref)
   const result = await git(['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`])
@@ -93,18 +100,22 @@ export async function branchOp(write: WriteContext, input: GitBranchOpInput): Pr
         await branchName(git, input.createLocal); await exactRef(git, `refs/remotes/${input.name}`)
         args = ['switch', '--track', '-c', input.createLocal, `refs/remotes/${input.name}`]
       } else { await exactRef(git, `refs/heads/${input.name}`); args = ['switch', '--', input.name] }
-    } else {
+    } else if (input.op === 'rename' || input.op === 'delete') {
       await exactRef(git, `refs/heads/${input.name}`)
       if (input.op === 'rename') { await branchName(git, input.newName); args = ['branch', '-m', '--', input.name, input.newName] }
       else {
         const current = await git(['symbolic-ref', '--quiet', '--short', 'HEAD'])
         if (current.ok && current.stdout.trim() === input.name) throw new RefError('不能对当前分支执行此操作', 'bad-request')
-        if (input.op === 'delete') args = ['branch', input.force ? '-D' : '-d', '--', input.name]
-        else if (input.op === 'merge') args = ['merge', ...(input.noFf ? ['--no-ff'] : []), '--', `refs/heads/${input.name}`]
-        else args = ['rebase', '--', `refs/heads/${input.name}`]
+        args = ['branch', input.force ? '-D' : '-d', '--', input.name]
       }
+    } else {
+      const targetRef = await localOrRemoteRef(git, input.name)
+      const current = await git(['symbolic-ref', '--quiet', '--short', 'HEAD'])
+      if (targetRef.startsWith('refs/heads/') && current.ok && current.stdout.trim() === input.name) throw new RefError('不能对当前分支执行此操作', 'bad-request')
+      if (input.op === 'merge') args = ['merge', '--no-edit', ...(input.noFf ? ['--no-ff'] : []), '--', targetRef]
+      else args = ['rebase', '--', targetRef]
     }
-    const result = await git(args, { readOnly: false, ...(input.op === 'rebase' ? { env: { GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true' } } : {}) })
+    const result = await git(args, { readOnly: false, ...(input.op === 'merge' || input.op === 'rebase' ? { env: { GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true' } } : {}) })
     if (!result.ok && (input.op === 'merge' || input.op === 'rebase')) return conflict(git, result, input.op)
     check(result, '分支操作')
     return { ok: true, data: { op: input.op, branch: input.op === 'rename' ? input.newName : input.op === 'checkout' && input.createLocal ? input.createLocal : input.name, summary: sanitizeGitOutput(result.stdout.trim() || result.stderr.trim() || '操作成功') }, ...(result.outputId ? { outputId: result.outputId } : {}) }
@@ -132,15 +143,19 @@ export async function stashOp(ctx: Pick<WriteContext, 'git'> | RepoContext, inpu
     const git = ctx.git as WriteContext['git']
     if (input.op !== 'save' && !/^stash@\{\d+\}$/.test(input.ref)) throw new RefError('无效的 stash 引用', 'bad-request')
     if (input.op === 'show-diff') {
-      const [patch, stats] = await Promise.all([git(['stash', 'show', '--no-color', '-p', input.ref]), git(['stash', 'show', '--numstat', input.ref])])
-      check(patch, '读取 stash'); check(stats, '读取 stash 统计')
+      const [patch, stats] = await Promise.all([
+        git(['stash', 'show', '--include-untracked', '--no-ext-diff', '--no-textconv', '--no-color', '-p', input.ref], { maxBytes: 256 * 1024 }),
+        git(['stash', 'show', '--include-untracked', '--no-ext-diff', '--no-textconv', '--numstat', input.ref], { maxBytes: 128 * 1024 })
+      ])
+      if (!patch.ok && !patch.truncated) check(patch, '读取 stash')
+      check(stats, '读取 stash 统计')
       let additions = 0; let deletions = 0; let binary = false
       for (const line of stats.stdout.split('\n').filter(Boolean)) {
         const [added, removed] = line.split('\t')
         if (added === '-' || removed === '-') binary = true
         else { additions += Number(added) || 0; deletions += Number(removed) || 0 }
       }
-      return { ok: true, data: { op: input.op, ref: input.ref, summary: '读取成功', diff: { file: '', scope: 'commit', additions, deletions, diff: patch.stdout, binary, truncated: false, empty: !patch.stdout } } }
+      return { ok: true, data: { op: input.op, ref: input.ref, summary: '读取成功', diff: { file: input.ref, scope: 'commit', additions, deletions, diff: patch.stdout, binary, truncated: patch.truncated, empty: !patch.stdout } } }
     }
     const args = input.op === 'save' ? ['stash', 'push', ...(input.includeUntracked ? ['-u'] : []), ...(input.message !== undefined ? ['-m', input.message] : [])] : ['stash', input.op, input.ref]
     const result = await git(args, { readOnly: false })

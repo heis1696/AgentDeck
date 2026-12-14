@@ -162,7 +162,7 @@ function integer(min: number, max = Number.MAX_SAFE_INTEGER): Validator<number> 
 
 function line(value: unknown): string {
   const parsed = text(value, MAX_PATH_LENGTH)
-  if (CONTROL.test(parsed)) invalid()
+  if (/[\x00-\x08\x0a-\x1f\x7f]/.test(parsed)) invalid()
   return parsed
 }
 
