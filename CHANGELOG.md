@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+## [0.38.1] - 2026-12-15
+
+### 修复
+
+- **根治 Git 工作台「集成分支审查」僵尸/已合入/重复项积压与合入后残留分支**：
+  - **过滤僵尸与已合入分支、合并接力与工作树重复项**（`src/main/git-ui/integration.ts`）：`getIntegrations` 跳过 `merged_to_base` 且无待合入分支的历史任务以及本地已不存在的分支；按分支名去重多阶段接力任务，并将匹配的 `-integrated` 托管工作树改动与冲突合并到同一 `integration` 条目不再翻倍展示；过滤已合入当前分支（`aheadCount === 0`）且无脏工作树的非活跃项，收紧 `needsMerge` 仅在 `aheadCount > 0` 时为真。
+  - **精确统计仓库待合入集成分支角标**（`src/main/git-ui/guard.ts`）：`pendingIntegrationCount` 改为基于去重候选分支与单次 `git for-each-ref --no-merged HEAD` 实测，不再计入已删或已合入的历史分支。
+  - **SHA 绑定审查合入后自动原子清理源分支与集成工作树**（`src/main/auto-merge.ts`）：修复 `mergeTaskIntegrationToBaseLocked` 传入 `expectedSourceSha` 时无条件 `continue` 跳过回收的问题；源分支未漂移时正常回收工作树并以 `git update-ref -d <ref> <expectedSha>`（且确认无工作树检出）原子删除，合入期间外部推进的新提交仍安全保留至 `deferredSources`。
+  - **审查台与联动树补齐安全删除分支与工作树跳转闭环**（`IntegrationReviewPane.tsx`、`GitRepoSidebar.tsx`）：合并后的 `integration` 条目带 `worktreePath` 时保留「查看工作树实时改动」入口；新增带危险二次确认与活跃/工作树占用/只读守卫的「删除分支」按钮与侧栏右键菜单。`smoke-git-realign-guard` 与 `smoke-ui-git-workbench` 补齐真实 Git 与 UI 回归用例。
+
 ## [0.38.0] - 2026-12-15
 
 ### 新增
