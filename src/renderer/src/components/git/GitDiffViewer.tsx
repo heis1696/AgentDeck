@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { ArrowDown, ArrowUp, ChevronDown, ChevronUp, Copy, WrapText } from 'lucide-react'
 import type { ThemedToken } from 'shiki'
-import { buildSideBySideDiff, type GitHunkAction, type GitUiDiffData, type SideBySideCellKind } from '../../../../shared/git-ui'
+import { buildSideBySideDiff, splitDiffLines, type GitHunkAction, type GitUiDiffData, type SideBySideCellKind } from '../../../../shared/git-ui'
 import { ensureShikiLanguage, fileShikiLanguage, getSharedHighlighter } from '../../ui/shiki'
 import { ui } from '../../ui/interaction-center'
 
@@ -17,8 +17,7 @@ function diffRows(diff: string, split: boolean): Row[] {
     ] })
   let inHunk = false
   let hunkIndex = 0
-  const lines = diff.split(/\r\n|\n|\r/)
-  if (lines[lines.length - 1] === '') lines.pop()
+  const lines = splitDiffLines(diff)
   return lines.map(text => {
     const hunk = text.startsWith('@@')
     const indexedHunk = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(text)
@@ -60,7 +59,7 @@ export function GitDiffViewer({ data, hint, initialSplit = true, canApplyHunk = 
   initialSplit?: boolean
   canApplyHunk?: boolean
   hunkBusy?: boolean
-  onApplyHunk?: (action: GitHunkAction, hunkIndex: number, hunkHeader: string) => void
+  onApplyHunk?: (action: GitHunkAction, hunkIndex: number, hunkHeader: string, hunkHash?: string) => void
 }) {
   const [preferSplit, setPreferSplit] = useState(initialSplit)
   const [wrap, setWrap] = useState(false)
@@ -113,7 +112,7 @@ export function GitDiffViewer({ data, hint, initialSplit = true, canApplyHunk = 
   }
   function applyHunk(action: GitHunkAction, row: Row) {
     if (!showHunkActions || hunkBusy || !onApplyHunk || row.hunkIndex === undefined) return
-    onApplyHunk(action, row.hunkIndex, row.cells[0].text)
+    onApplyHunk(action, row.hunkIndex, row.cells[0].text, data?.hunkHashes?.[row.hunkIndex])
   }
   async function copy() {
     try { await navigator.clipboard.writeText(diff); ui.toast.success('Diff 已复制') }

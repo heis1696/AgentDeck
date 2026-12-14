@@ -389,6 +389,11 @@ if (!calls.some(([name, input]) => name === 'log' && input.skip === 4)) await cl
 await waitFor(() => calls.some(([name, input]) => name === 'log' && input.skip === 4), '日志分页')
 assert.deepEqual(calls.find(([name, input]) => name === 'log' && input.skip === 4)[1].snapshotTips, snapshotTips)
 await waitFor(() => host.textContent.includes('更早的提交'), '分页追加提交')
+const logReads = count('log')
+await click(button(/刷新/))
+await waitFor(() => count('log') > logReads && !!query('.gw-commit-row'), '刷新后重新获取首屏')
+assert.equal(last('log').skip, 0)
+assert.equal(last('log').snapshotTips, undefined, '刷新不应沿用分页快照')
 assert.equal(commits[0].parents.length, 2)
 await context(commitRow(/合并提交/))
 assert.equal(menuItem(/Cherry.Pick|拣选/i).disabled, true, '合并提交右键不应允许 Cherry-Pick')
@@ -622,8 +627,28 @@ await act(async () => { releaseSync({ ok: false, code: 'cancelled', error: 'canc
 syncMode = 'success'
 assert.equal(button(/Fetch/).disabled, false)
 
+const writesBeforeSwitch = count('branchOp')
+await click(button(/\+ 分支/))
+await input(query('.gw-input-dialog input'), 'stale-topic')
+status = { ...dirty, branch: 'other' }
+await refresh()
+await submitDialog()
+assert.equal(count('branchOp'), writesBeforeSwitch, '同一 SHA 切分支后不得提交旧输入框')
+await context(treeItem(/feature\/search/))
+await click(menuItem(/切换|Checkout/i))
+status = dirty
+await refresh()
+await confirm()
+assert.equal(count('branchOp'), writesBeforeSwitch, '同一 SHA 切分支后不得执行旧确认框的写操作')
+
+await click(button(/Stash ▾/))
 status = { ...dirty, activeTasks: [{ taskId: 'active', issueIdentifier: 'AD-99', title: '后台任务', status: 'running' }] }
 await refresh()
+const stashBeforeCancel = count('stashOp')
+await click(menuItem(/应用最新贮藏/))
+assert.match(ui.getState().confirm?.body || '', /1 个运行中任务/, '旧菜单应按最新任务状态确认')
+await act(async () => { ui.confirmHost.respond(false) })
+assert.equal(count('stashOp'), stashBeforeCancel, '取消确认不得应用贮藏')
 assert.ok(query('.gw-soft-banner .gw-dot-live'))
 assert.match(query('.gw-soft-banner').textContent, /AD-99|后台任务/)
 for (const label of [/Fetch/, /Pull/, /Push/, /全部暂存/, /AI 起草/]) assert.equal(button(label).disabled, false, `${label} 不应被普通任务锁死`)
@@ -742,6 +767,9 @@ await staleStashPreview(async () => {
   assert.ok(selectedTab(tab(/提交图谱/)))
 }, '切换 Tab')
 assert.ok(selectedTab(tab(/提交图谱/)))
+await waitFor(() => !!query('.gw-commit-actions'), '提交详情就绪')
+await staleStashPreview(() => click(commitRow(/合并提交/)), '重复点击当前提交')
+await staleStashPreview(() => click(fileRow(/history-two\.txt/)), '选择提交文件')
 await click(tab(/工作区变更/))
 await staleStashPreview(async () => {
   await click(middleFile())
@@ -749,6 +777,7 @@ await staleStashPreview(async () => {
 }, '选择文件')
 assert.equal(query('.gw-diffbar strong')?.getAttribute('title'), 'src/b.txt')
 
+await staleStashPreview(() => click(button(/全部暂存/)), '发起写操作')
 await context(firstFile())
 await click(menuItem(/丢弃/))
 request = ui.getState().confirm

@@ -3,7 +3,7 @@ import { Minus, Plus, RotateCcw, Settings2 } from 'lucide-react'
 import type { GitStatusEntry, GitWorkbenchStatus } from '../../../../shared/git-ui'
 import type { AgentInfo } from '../../api'
 import { ui } from '../../ui/interaction-center'
-import { AgentSelect, cancel, showError, type GitActions } from './controls'
+import { AgentSelect, cancel, expectedRevision, showError, type GitActions } from './controls'
 import { GitFileList, type GitFileListEntry } from './GitFileList'
 import type { GitMenuItem } from './GitContextMenu'
 import { useSplitSize } from './useSplitSizes'
@@ -37,7 +37,7 @@ export function WorkingTreePane({ status, actions, selected, onSelect }: Props) 
   const pending = [...status.unstaged, ...status.untracked]
   const hasChanges = !!(pending.length || status.staged.length)
   const canCommit = !disabled && !draft && !!message.trim() && (!!status.staged.length || amend) && !status.conflictKind && !status.conflictFiles.length
-  const head = { dir: status.dir, expectedHeadSha: status.headSha, expectedBranch: status.detached ? '' : status.branch }
+  const head = { dir: status.dir, ...expectedRevision(status) }
   const gitAgent = choice.agents.find(agent => agent.id === 'ag_git') as AgentInfo | undefined
   const needsConfig = configFailure || !!(gitAgent?.backend && gitAgent.backend !== 'zcode' && !gitAgent.presetId?.trim())
 
@@ -106,14 +106,7 @@ export function WorkingTreePane({ status, actions, selected, onSelect }: Props) 
 
   async function submit() {
     if (!canCommit) return
-    if (amend) {
-      // confirmIfActive 由领队在集成时补入 GitActions（实时判断运行中任务并附带最新任务提示）；此处仅在其就绪前回退到快照判断。
-      const confirmActive = (actions as GitActions & { confirmIfActive?: GitActions['confirm'] }).confirmIfActive
-      const ok = confirmActive
-        ? await confirmActive('修改上次提交？', 'Amend 将改写上一次提交。', '继续提交')
-        : !status.activeTasks.length || await actions.confirm('修改上次提交？', 'Amend 将改写上一次提交。', '继续提交')
-      if (!ok) return
-    }
+    if (amend && !await actions.confirmIfActive('修改上次提交？', 'Amend 将改写上一次提交。', '继续提交')) return
     const result = await run(() => api.commit({ ...head, message, amend }))
     if (result) {
       setMessage(''); setAmend(false)
@@ -121,20 +114,14 @@ export function WorkingTreePane({ status, actions, selected, onSelect }: Props) 
     }
   }
 
-  async function change(files: string[], index: boolean) {
-    if (disabled || !files.length) return
-    await run(() => index ? api.unstage({ ...head, files }) : api.stage({ ...head, files }))
-  }
-
   async function discard(files: string[], entries: GitStatusEntry[], index: boolean) {
-    if (disabled || !files.length || entries.some(entry => files.includes(entry.path) && entry.conflicted)) return
-    const untracked = !index && entries.some(entry => files.includes(entry.path) && entry.untracked)
+    if (disabled || !files.length || entries.some(entry => entry.conflicted)) return
+    const untracked = !index && entries.some(entry => entry.untracked)
     const consequence = index ? '将同时丢弃所选文件的暂存区和工作区改动。新暂存但尚未提交的文件将移入回收站。'
       : untracked ? '已跟踪文件将恢复至暂存区版本，未跟踪文件将移入回收站；回收站不可用时将直接删除。'
         : '所选文件将恢复至暂存区版本。'
     const displayFiles = index
-      ? entries.filter(entry => files.includes(entry.path) || (!!entry.origPath && files.includes(entry.origPath)))
-        .map(entry => entry.origPath ? `${entry.origPath} → ${entry.path}` : entry.path)
+      ? entries.map(entry => entry.origPath ? `${entry.origPath} → ${entry.path}` : entry.path)
       : files
     if (!await actions.confirm(index ? '丢弃全部改动？' : '丢弃工作区改动？', `${consequence}\n${displayFiles.join('\n')}`, '丢弃')) return
     const result = await run(() => api.discard({ ...head, files, includeUntracked: untracked, ...(index ? { includeStaged: true } : {}) }))
@@ -166,13 +153,21 @@ export function WorkingTreePane({ status, actions, selected, onSelect }: Props) 
     const entriesByPath = new Map(entries.map(entry => [entry.path, entry]))
     const currentSelection = (index ? stagedSelection : pendingSelection).filter(path => entriesByPath.has(path))
     const selectionHasConflict = currentSelection.some(path => entriesByPath.get(path)?.conflicted)
-    // 已暂存表的重命名条目（path 为新名、origPath 为旧名）在 unstage/discard 时需同时带上两个路径；未暂存表保持原行为。
-    const expand = (paths: string[]) => index
-      ? [...new Set(paths.flatMap(path => {
-          const entry = entriesByPath.get(path)
-          return entry ? [entry.path, ...(entry.origPath ? [entry.origPath] : [])] : []
-        }))]
-      : paths
+    function selectedEntries(paths: string[]) {
+      return paths.map(path => entriesByPath.get(path)).filter(entry => entry !== undefined)
+    }
+    function operationPaths(selected: GitStatusEntry[]) {
+      return [...new Set(selected.flatMap(entry => index && entry.origPath ? [entry.path, entry.origPath] : [entry.path]))]
+    }
+    async function change(paths: string[]) {
+      const files = operationPaths(selectedEntries(paths))
+      if (disabled || !files.length) return
+      await run(() => index ? api.unstage({ ...head, files }) : api.stage({ ...head, files }))
+    }
+    function discardSelected(paths: string[]) {
+      const selected = selectedEntries(paths)
+      return discard(operationPaths(selected), selected, index)
+    }
     const all = entries.map(entry => entry.path)
     const files: GitFileListEntry[] = entries.map(entry => ({ ...entry, status: entry.conflicted ? 'U' : index ? entry.staged : entry.untracked ? '?' : entry.unstaged }))
     const preview = (path: string) => {
@@ -185,8 +180,8 @@ export function WorkingTreePane({ status, actions, selected, onSelect }: Props) 
     const menuItems = (paths: string[], path: string): GitMenuItem[] => {
       const hasConflict = paths.some(item => entriesByPath.get(item)?.conflicted)
       return [
-        { label: index ? '取消暂存 (Unstage)' : '暂存选中项', kbd: index ? 'U' : 'S', disabled: disabled || hasConflict, action: () => void change(expand(paths), index) },
-        { label: index ? '丢弃全部改动' : '丢弃改动（恢复工作区）', danger: true, disabled: disabled || hasConflict, action: () => void discard(expand(paths), entries, index) },
+        { label: index ? '取消暂存 (Unstage)' : '暂存选中项', kbd: index ? 'U' : 'S', disabled: disabled || hasConflict, action: () => void change(paths) },
+        { label: index ? '丢弃全部改动' : '丢弃改动（恢复工作区）', danger: true, disabled: disabled || hasConflict, action: () => void discardSelected(paths) },
         { divider: true },
         ...(!index ? [{ label: '加入 .gitignore', disabled: disabled || typeof api.ignoreFile !== 'function', action: () => void ignore(paths) }] : []),
         { label: '复制相对路径', kbd: 'Ctrl+C', action: () => void copy(paths) },
@@ -198,7 +193,7 @@ export function WorkingTreePane({ status, actions, selected, onSelect }: Props) 
     const shortcut = (event: KeyboardEvent<HTMLDivElement>, paths: string[]) => {
       if (!event.ctrlKey && !event.metaKey && paths.length && !paths.some(path => entriesByPath.get(path)?.conflicted) && event.key.toLowerCase() === (index ? 'u' : 's')) {
         event.preventDefault()
-        void change(expand(paths), index)
+        void change(paths)
       }
     }
     return <div className="gw-file-section">
@@ -206,9 +201,9 @@ export function WorkingTreePane({ status, actions, selected, onSelect }: Props) 
         <span>{index ? '已暂存 Index' : '未暂存 / 未跟踪'} ({entries.length})</span>
         {!!currentSelection.length && <span className="gw-faint">已选 {currentSelection.length} 项</span>}
         <div className="gw-spacer" />
-        <button className="gw-btn gw-btn-sm" disabled={disabled || !currentSelection.length || selectionHasConflict} onClick={() => void change(expand(currentSelection), index)}>{label}选中 ({currentSelection.length})</button>
-        {!index && <button className="gw-btn gw-btn-sm gw-btn-danger" disabled={disabled || !currentSelection.length || selectionHasConflict} onClick={() => void discard(expand(currentSelection), entries, index)}>丢弃选中</button>}
-        <button className="gw-btn gw-btn-sm" disabled={disabled || !all.length || status.truncated || entries.some(entry => entry.conflicted)} onClick={() => void change(expand(all), index)}>全部{label}</button>
+        <button className="gw-btn gw-btn-sm" disabled={disabled || !currentSelection.length || selectionHasConflict} onClick={() => void change(currentSelection)}>{label}选中 ({currentSelection.length})</button>
+        {!index && <button className="gw-btn gw-btn-sm gw-btn-danger" disabled={disabled || !currentSelection.length || selectionHasConflict} onClick={() => void discardSelected(currentSelection)}>丢弃选中</button>}
+        <button className="gw-btn gw-btn-sm" disabled={disabled || !all.length || status.truncated || entries.some(entry => entry.conflicted)} onClick={() => void change(all)}>全部{label}</button>
       </div>
       <GitFileList files={files} label={index ? '已暂存文件' : '未暂存和未跟踪文件'} emptyText={index ? '尚无已暂存文件' : '没有未暂存改动'}
         selectedPaths={currentSelection} onSelectionChange={index ? setStagedSelection : setPendingSelection}
@@ -216,8 +211,8 @@ export function WorkingTreePane({ status, actions, selected, onSelect }: Props) 
         rowActions={file => {
           const entry = entriesByPath.get(file.path)
           return <>
-            <button className="gw-btn gw-btn-sm gw-btn-ghost" title={label} aria-label={`${label} ${file.path}`} disabled={disabled} onClick={() => void change(expand([file.path]), index)}><Icon size={14} /></button>
-            {!index && <button className="gw-btn gw-btn-sm gw-btn-ghost gw-btn-danger" title={entry?.untracked ? '移入回收站' : '丢弃'} aria-label={`丢弃 ${file.path}`} disabled={disabled || entry?.conflicted} onClick={() => void discard([file.path], entries, false)}><RotateCcw size={13} /></button>}
+            <button className="gw-btn gw-btn-sm gw-btn-ghost" title={label} aria-label={`${label} ${file.path}`} disabled={disabled} onClick={() => void change([file.path])}><Icon size={14} /></button>
+            {!index && <button className="gw-btn gw-btn-sm gw-btn-ghost gw-btn-danger" title={entry?.untracked ? '移入回收站' : '丢弃'} aria-label={`丢弃 ${file.path}`} disabled={disabled || entry?.conflicted} onClick={() => void discardSelected([file.path])}><RotateCcw size={13} /></button>}
           </>
         }} />
     </div>

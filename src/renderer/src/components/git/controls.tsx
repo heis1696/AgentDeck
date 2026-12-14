@@ -16,11 +16,20 @@ export interface GitActions {
   choice: AgentChoice
   run: <T>(call: () => Promise<GitUiResult<T>>, options?: { readOnly?: boolean; onFailure?: (result: GitFailure) => void }) => Promise<T | undefined>
   confirm: (title: string, body: string, confirmText: string) => Promise<boolean>
+  confirmIfActive: GitActions['confirm']
   createBranch: (startPoint?: string) => void
   createTag: (target: string) => void
   reset: (commitSha: string) => void
   dispatch: (input: Omit<GitDispatchAgentInput, 'agentId' | 'dir'>) => Promise<void>
   onOpenTask: (id: string) => void
+}
+
+export function expectedRevision(status?: GitWorkbenchStatus) {
+  return { expectedHeadSha: status?.headSha, expectedBranch: status?.detached ? '' : status?.branch }
+}
+
+export function sameRevision(current: GitWorkbenchStatus, status: GitWorkbenchStatus) {
+  return current.headSha === status.headSha && current.branch === status.branch && current.detached === status.detached
 }
 
 export function AgentSelect({ choice, disabled }: { choice: AgentChoice; disabled: boolean }) {

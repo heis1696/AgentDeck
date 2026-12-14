@@ -4,7 +4,7 @@ import { useInteractionLayer } from '../../hooks/useInteractionLayer'
 
 export type GitMenuItem =
   | { divider: true }
-  | { label: string; action: () => void; disabled?: boolean; danger?: boolean; ai?: boolean; kbd?: string }
+  | { label: string; action: () => void; disabled?: boolean; danger?: boolean; ai?: boolean; kbd?: string; title?: string }
 
 interface MenuState {
   x: number
@@ -90,6 +90,7 @@ export function useGitMenu(): { open: (event: MouseEvent, items: GitMenuItem[]) 
           role="menuitem"
           className={`gw-ctx-item${item.danger ? ' danger' : ''}${item.ai ? ' ai' : ''}`}
           disabled={item.disabled}
+          title={item.title}
           key={index}
           onClick={() => { setState(null); item.action() }}
         ><span>{item.label}</span>{item.kbd && <span className="gw-ctx-kbd">{item.kbd}</span>}</button>)}

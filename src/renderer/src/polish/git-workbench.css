@@ -199,8 +199,8 @@
 
 .gw-sidebar {
   width: 248px;
-  min-width: 180px;
-  max-width: 420px;
+  min-width: min(180px, 38%);
+  max-width: min(420px, 38%);
   flex: none;
   background: var(--bg-raised);
   overflow-y: auto;
@@ -289,10 +289,10 @@
 
 .gw-content, .gw-pane { flex: 1; display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: auto; }
 .gw-upper { min-height: 170px; max-height: max(170px, calc(100% - 155px)); display: flex; overflow: auto; flex: none; }
-.gw-working:not([hidden]) { display: flex; flex: 1; min-width: 545px; }
+.gw-working:not([hidden]) { display: flex; flex: 1; min-width: 0; }
 
-.gw-log-wrap { display: flex; flex: 1; min-width: 565px; overflow: auto; }
-.gw-log-left { flex: 1; min-width: 320px; display: flex; flex-direction: column; overflow: hidden; }
+.gw-log-wrap { display: flex; flex: 1; min-width: 0; overflow: auto; }
+.gw-log-left { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
 .gw-log-filter {
   display: flex;
   align-items: center;
@@ -347,8 +347,8 @@
 
 .gw-log-right {
   width: 340px;
-  min-width: 240px;
-  max-width: 520px;
+  min-width: min(240px, 46%);
+  max-width: min(520px, 46%);
   flex: none;
   display: flex;
   flex-direction: column;
@@ -360,7 +360,7 @@
 .gw-commit-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
 
 .gw-wt-wrap { display: flex; flex: 1; min-width: 0; overflow: auto; }
-.gw-wt-files { flex: 1; min-width: 280px; display: flex; flex-direction: column; overflow: hidden; }
+.gw-wt-files { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
 .gw-file-section { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .gw-sec-bar {
   display: flex;
@@ -404,8 +404,8 @@
 
 .gw-wt-commit {
   width: 340px;
-  min-width: 260px;
-  max-width: 480px;
+  min-width: min(260px, 46%);
+  max-width: min(480px, 46%);
   flex: none;
   background: var(--bg-raised);
   padding: 10px 12px;

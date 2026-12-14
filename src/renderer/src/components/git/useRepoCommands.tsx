@@ -1,27 +1,31 @@
-import { useState } from 'react'
-import type { GitUiDiffData, GitWorkbenchStatus } from '../../../../shared/git-ui'
+import { useState, type RefObject } from 'react'
+import type { GitStashOpData, GitWorkbenchStatus } from '../../../../shared/git-ui'
 import { ui } from '../../ui/interaction-center'
-import type { GitActions } from './controls'
+import { expectedRevision, sameRevision, type GitActions } from './controls'
 import { GitInputDialog, type GitInputDialogProps, type GitInputValue } from './GitInputDialog'
 
-type Dialog = { kind: GitInputDialogProps['kind']; target?: string; head?: string }
+type Dialog = { kind: GitInputDialogProps['kind']; target?: string; revision: GitWorkbenchStatus }
 
 export function useRepoCommands(status: GitWorkbenchStatus | undefined, api: GitActions['api'], run: GitActions['run'],
-  showStash: (data: GitUiDiffData) => void) {
+  latestStatus: RefObject<GitWorkbenchStatus | undefined>, invalidateStash: () => number,
+  showStash: (sequence: number, data?: GitStashOpData, error?: unknown) => void) {
   const [dialog, setDialog] = useState<Dialog>()
-  const head = { dir: status?.dir || '', expectedHeadSha: status?.headSha }
+  const head = { dir: status?.dir || '', ...expectedRevision(status) }
   function open(kind: Dialog['kind'], target?: string) {
-    setDialog({ kind, target, head: head.expectedHeadSha })
+    if (status) setDialog({ kind, target, revision: status })
   }
   const confirm: GitActions['confirm'] = (title, body, confirmText) => {
-    const count = status?.activeTasks.length || 0
+    const count = latestStatus.current?.activeTasks.length || 0
     return ui.confirm({ title, confirmText, danger: true,
       body: count ? `${body}\n当前仓库有 ${count} 个运行中任务，继续可能影响这些任务的改动。` : body })
   }
+  const confirmIfActive: GitActions['confirm'] = async (title, body, confirmText) =>
+    !latestStatus.current?.activeTasks.length || confirm(title, body, confirmText)
   async function submit({ name, message, resetMode, checkout, includeUntracked }: GitInputValue) {
     setDialog(undefined)
-    if (!dialog || !status) return
-    if (dialog.head !== status.headSha) { ui.toast.error('当前提交已变化，请重新操作'); return }
+    const current = latestStatus.current
+    if (!dialog || !status || !current) return
+    if (!sameRevision(current, dialog.revision)) { ui.toast.error('当前分支或提交已变化，请重新操作'); return }
     const { kind, target } = dialog
     if (kind === 'branch') {
       if (checkout && !await confirm('切换到新分支？', `创建并切换到 ${name}。`, '创建并切换')) return
@@ -31,6 +35,7 @@ export function useRepoCommands(status: GitWorkbenchStatus | undefined, api: Git
     } else if (kind === 'tag') {
       await run(() => api.tagOp({ ...head, op: 'create', name, target, message: message || undefined }))
     } else if (kind === 'stash') {
+      if (!await confirmIfActive('保存贮藏？', '将当前改动保存到贮藏，并从工作区移除。', '保存')) return
       await run(() => api.stashOp({ ...head, op: 'save', message: message || undefined, includeUntracked }))
     } else if (kind === 'reset' && target) {
       const consequence = resetMode === 'hard' ? '将丢弃暂存区和工作区中已跟踪文件的改动，无法撤销！'
@@ -39,19 +44,23 @@ export function useRepoCommands(status: GitWorkbenchStatus | undefined, api: Git
       await run(() => api.commitOp({ ...head, op: 'reset', commitSha: target, resetMode }))
     }
   }
-  async function stash(op: 'show-diff' | 'apply' | 'pop' | 'drop', ref: string) {
+  async function stash(op: 'show-diff' | 'apply' | 'pop' | 'drop', ref: string, expectedSha: string) {
     if (op === 'show-diff') {
-      const data = await run(() => api.stashOp({ dir: head.dir, op, ref }), { readOnly: true })
-      if (data?.diff) showStash(data.diff)
-      else if (data) ui.toast.info(data.summary || '暂无贮藏差异')
+      const sequence = invalidateStash()
+      try {
+        const result = await api.stashOp({ dir: head.dir, op, ref, expectedSha })
+        if (result.ok) showStash(sequence, result.data)
+        else showStash(sequence, undefined, result.error)
+      } catch (error) { showStash(sequence, undefined, error) }
       return
     }
+    if (op === 'apply' && !await confirmIfActive('应用贮藏？', `将 ${ref} 应用到当前工作区，可能产生冲突。`, '应用')) return
     if (op === 'drop' && !await confirm('删除贮藏？', `永久删除 ${ref}，此操作无法撤销。`, '删除')) return
     if (op === 'pop' && !await confirm('弹出贮藏？', `将 ${ref} 应用到工作区，成功后删除该条贮藏。`, '弹出')) return
-    await run(() => api.stashOp({ ...head, op, ref }))
+    await run(() => api.stashOp({ ...head, op, ref, expectedSha }))
   }
   return {
-    confirm, stash, open,
+    confirm, confirmIfActive, stash, open,
     createBranch: (ref?: string) => open('branch', ref),
     createTag: (ref: string) => open('tag', ref),
     reset: (ref: string) => open('reset', ref),

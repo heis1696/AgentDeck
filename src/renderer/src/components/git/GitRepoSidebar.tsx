@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import type { GitIntegrationWorktreeItem, GitRefsData, GitUiBridge, GitWorkbenchStatus } from '../../../../shared/git-ui'
-import { showError, type GitActions } from './controls'
+import { expectedRevision, showError, type GitActions } from './controls'
 import { useGitMenu, type GitMenuItem } from './GitContextMenu'
 import type { useRepoCommands } from './useRepoCommands'
 
@@ -50,16 +50,16 @@ export function GitRepoSidebar({ status, items, active, onReview, actions, refs,
   const { open, menu } = useGitMenu()
   const { api, run, confirm } = actions
   const disabled = actions.busy || status?.ownership !== 'writable-main'
-  const head = { dir: status?.dir || '', expectedHeadSha: status?.headSha }
+  const head = { dir: status?.dir || '', ...expectedRevision(status) }
   const { localBranches, remoteBranches, tags, stashes } = refs
   async function checkout(name: string, createLocal?: string) {
     if (disabled || !await confirm('切换分支？', createLocal ? `基于 ${name} 创建并切换到本地跟踪分支 ${createLocal}。` : `切换到 ${name}。`, '切换')) return
     await run(() => api.branchOp({ ...head, op: 'checkout', name, createLocal }))
   }
-  async function integrate(op: 'merge' | 'rebase', name: string) {
+  async function integrate(op: 'merge' | 'rebase', name: string, refKind: 'local' | 'remote') {
     const label = op === 'merge' ? '合并' : '变基'
     if (!await confirm(`${label}分支？`, op === 'merge' ? `将 ${name} 合并到 ${status?.branch}。` : `将 ${status?.branch} 变基到 ${name}，将重写提交历史。`, label)) return
-    await run(() => api.branchOp({ ...head, op, name }))
+    await run(() => api.branchOp({ ...head, op, name, refKind }))
   }
   async function removeBranch(name: string) {
     if (!await confirm('删除本地分支？', `删除 ${name}。`, '删除')) return
@@ -71,10 +71,10 @@ export function GitRepoSidebar({ status, items, active, onReview, actions, refs,
       await run(() => api.branchOp({ ...head, op: 'delete', name, force: true }))
     }
   }
-  function integrations(name: string, current = false): GitMenuItem[] {
+  function integrations(name: string, refKind: 'local' | 'remote', current = false): GitMenuItem[] {
     return [
-      { label: `将 ${name} 合并到当前分支 (Merge)`, disabled: disabled || current, action: () => void integrate('merge', name) },
-      { label: `将当前分支变基到 ${name} (Rebase)`, disabled: disabled || current, action: () => void integrate('rebase', name) }
+      { label: `将 ${name} 合并到当前分支 (Merge)`, disabled: disabled || current, action: () => void integrate('merge', name, refKind) },
+      { label: `将当前分支变基到 ${name} (Rebase)`, disabled: disabled || current, action: () => void integrate('rebase', name, refKind) }
     ]
   }
   return <aside className="gw-sidebar" style={{ width }} aria-label="仓库导航">
@@ -97,7 +97,7 @@ export function GitRepoSidebar({ status, items, active, onReview, actions, refs,
           onDoubleClick={() => !current && void checkout(name)} onContextMenu={event => open(event, [
             { label: `切换到 ${name} (Checkout)`, disabled: disabled || current, action: () => void checkout(name) },
             { label: `基于 ${name} 新建分支…`, disabled, action: () => actions.createBranch(name) },
-            ...integrations(name, current), { divider: true },
+            ...integrations(name, 'local', current), { divider: true },
             { label: '重命名分支…', disabled, action: () => commands.open('rename', name) },
             { label: `删除分支 ${name}`, disabled: disabled || current, danger: true, action: () => void removeBranch(name) }
           ])}><span className="gw-clip">{current && '★ '}{name}</span><span className="meta">↑{ahead} ↓{behind}</span></button>
@@ -105,7 +105,7 @@ export function GitRepoSidebar({ status, items, active, onReview, actions, refs,
     </Group>
     <Group title="☁ 远端分支" count={remoteBranches.length}>
       {remoteBranches.map(({ name, shortName }) => <button key={name} className="gw-tree-item" title={name} onContextMenu={event => open(event, [
-        { label: '检出本地跟踪分支…', disabled, action: () => void checkout(name, shortName) }, ...integrations(name),
+        { label: '检出本地跟踪分支…', disabled, action: () => void checkout(name, shortName) }, ...integrations(name, 'remote'),
         { label: '复制分支名', action: () => void navigator.clipboard.writeText(name).catch(showError) }
       ])}><span className="gw-clip">{name}</span></button>)}
     </Group>
@@ -121,12 +121,12 @@ export function GitRepoSidebar({ status, items, active, onReview, actions, refs,
       ])}><span className="gw-clip">{name}</span><span className="meta">{shortSha}</span></button>)}
     </Group>
     <Group title="📦 Stashes" count={stashes.length}>
-      {stashes.map(({ ref, message, index }) => <button key={ref} className="gw-tree-item" title={`${ref} · ${message}`}
-        onClick={() => void commands.stash('show-diff', ref)} onContextMenu={event => open(event, [
-          { label: '查看差异', action: () => void commands.stash('show-diff', ref) },
-          { label: `应用贮藏 ${ref} (Apply)`, disabled, action: () => void commands.stash('apply', ref) },
-          { label: `弹出贮藏 ${ref} (Pop)`, disabled, action: () => void commands.stash('pop', ref) }, { divider: true },
-          { label: `删除贮藏 ${ref} (Drop)`, disabled, danger: true, action: () => void commands.stash('drop', ref) }
+      {stashes.map(({ ref, message, index, sha }) => <button key={ref} className="gw-tree-item" title={`${ref} · ${message}`}
+        onClick={() => void commands.stash('show-diff', ref, sha)} onContextMenu={event => open(event, [
+          { label: '查看差异', action: () => void commands.stash('show-diff', ref, sha) },
+          { label: `应用贮藏 ${ref} (Apply)`, disabled, action: () => void commands.stash('apply', ref, sha) },
+          { label: `弹出贮藏 ${ref} (Pop)`, disabled, action: () => void commands.stash('pop', ref, sha) }, { divider: true },
+          { label: `删除贮藏 ${ref} (Drop)`, disabled, danger: true, action: () => void commands.stash('drop', ref, sha) }
         ])}><span className="gw-clip">{message}</span><span className="meta">{`@{${index}}`}</span></button>)}
     </Group>
     {menu}
