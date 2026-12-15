@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { BrainCircuit, ChevronDown, ChevronRight, FileCode2, GitFork, MessagesSquare, PanelRight, Target, Waypoints, ChevronsDownUp, ChevronsUpDown } from 'lucide-react'
 import type { Goal, Task } from '../../../../shared/types'
-import { GOAL_STATUS_LABELS, isParkedQueued, PARKED_QUEUED_LABEL, TASK_STATUS_LABELS } from '../../labels'
+import { GOAL_STATUS_LABELS, isParkedQueued, PARKED_QUEUED_LABEL, SUSPENDED_RUNNING_LABEL, TASK_STATUS_LABELS } from '../../labels'
 import { countDescendantStats, flattenMissionNodes, type MissionTreeNode, type RelayChainEntry } from './missionTreeModel'
 
 export interface MissionTreeProps {
@@ -144,7 +144,7 @@ export const MissionTree = memo(function MissionTree({
     const onCaretClick = (event: React.MouseEvent) => { event.stopPropagation(); toggleExpand(node) }
     const icon = node.kind === 'council' ? <BrainCircuit size={13} aria-hidden="true" />
       : node.kind === 'meeting' ? <MessagesSquare size={13} aria-hidden="true" />
-        : <span className={`dot dot-${nodeStatusDot(node.status)}`} aria-hidden="true" />
+        : <span className={`dot dot-${node.suspended ? 'suspended' : nodeStatusDot(node.status)}`} aria-hidden="true" />
     const stats = node.roundStats
     const roundLabel = stats ? stats.running ? `${stats.running} 跑 · ${stats.done}/${stats.total}`
       : stats.failed ? `${stats.failed} 失败 · ${stats.total}`
@@ -154,9 +154,11 @@ export const MissionTree = memo(function MissionTree({
     const childTotal = directRounds.reduce((sum, round) => sum + (round.roundStats?.total ?? 0), 0)
     const childDone = directRounds.reduce((sum, round) => sum + (round.roundStats?.done ?? 0), 0)
 
-    const statusText = node.kind === 'task' && node.status in TASK_STATUS_LABELS
-      ? (node.subtitle.includes(PARKED_QUEUED_LABEL) ? PARKED_QUEUED_LABEL : TASK_STATUS_LABELS[node.status as Task['status']])
-      : ''
+    const statusText = node.suspended
+      ? SUSPENDED_RUNNING_LABEL
+      : node.kind === 'task' && node.status in TASK_STATUS_LABELS
+        ? (node.subtitle.includes(PARKED_QUEUED_LABEL) ? PARKED_QUEUED_LABEL : TASK_STATUS_LABELS[node.status as Task['status']])
+        : ''
 
     return (
       <div key={node.id} className="wb-topo-branch">
@@ -194,7 +196,7 @@ export const MissionTree = memo(function MissionTree({
           >
             {isExpanded ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
           </button>
-          {node.kind !== 'round' && <span className={`wb-topo-icon status-${nodeStatusDot(node.status)}`}>{icon}</span>}
+          {node.kind !== 'round' && <span className={`wb-topo-icon status-${node.suspended ? 'suspended' : nodeStatusDot(node.status)}`}>{icon}</span>}
           <span className="wb-topo-main">
             <span className="wb-topo-title">{node.workerIndex != null && <span className="wb-topo-worker">#{node.workerIndex}</span>}{node.title}</span>
             {node.kind === 'round' && stats ? (

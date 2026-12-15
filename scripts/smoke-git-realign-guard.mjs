@@ -80,6 +80,7 @@ const makePorts = (dir, branches = ['feature']) => {
   return { task, store, ports: { store, pushTask: () => {}, note: () => {} } }
 }
 
+let api
 try {
   await build({
     stdin: {
@@ -96,7 +97,9 @@ try {
     },
     outfile, bundle: true, platform: 'node', format: 'cjs', target: 'node18', external: ['electron'], logLevel: 'silent'
   })
-  const { git: api, merge, lock, TaskRunner, GitWorkbenchService } = await import(pathToFileURL(outfile).href)
+  const loaded = await import(pathToFileURL(outfile).href)
+  api = loaded.git
+  const { merge, lock, TaskRunner, GitWorkbenchService } = loaded
 
   for (const mode of ['merge', 'realign']) {
     for (const shape of ['same', 'local-parent', 'local-child']) {
@@ -617,7 +620,201 @@ try {
     console.log('OK SHA-bound merge leaves other pending branches untouched')
   }
 
+  const makeWorkbench = (dir, initialTasks = []) => {
+    const tasks = [...initialTasks]
+    const store = {
+      get: (id) => tasks.find((t) => t.id === id),
+      list: () => [...tasks],
+      claimGitOperation: (claims) => {
+        const targets = claims.map((c) => tasks.find((t) => t.id === c.id))
+        if (targets.some((t) => !t || t.gitOperation)) return undefined
+        const op = { token: 'smoke', owner: { pid: process.pid, instance: 'smoke', token: 'smoke' }, createdAt: Date.now() }
+        for (const t of targets) t.gitOperation = op
+        return op
+      },
+      releaseGitOperation: (op) => {
+        for (const t of tasks) {
+          if (t.gitOperation?.token === op?.token) delete t.gitOperation
+        }
+      },
+      updateIf: (id, expected, patch) => {
+        const t = tasks.find((item) => item.id === id)
+        if (!t) return undefined
+        if (expected?.gitOperationToken && t.gitOperation?.token !== expected.gitOperationToken) return undefined
+        Object.assign(t, patch)
+        return t
+      }
+    }
+    const ports = { store, pushTask: () => {}, note: () => {} }
+    const service = new GitWorkbenchService({
+      store,
+      issueStore: { get: () => undefined },
+      userData: tmp,
+      recentDirs: () => [dir],
+      runner: { mergeTaskToBase: (id, opts) => merge.mergeTaskIntegrationToBase(ports, id, opts) },
+      ai: { agents: [], presets: [], createTask: (input) => input, enqueueTask: async () => {} }
+    })
+    return { tasks, store, ports, service }
+  }
+
+  {
+    const dir = initRepo('integrations-zombie-merged')
+    git(dir, 'checkout', '-b', 'agentdeck/task-merged')
+    commitFile(dir, 'merged.txt', 'merged\n', 'merged commit')
+    git(dir, 'checkout', 'main')
+    git(dir, 'merge', '--no-ff', '-m', 'merge task-merged', 'agentdeck/task-merged')
+    const { service } = makeWorkbench(dir, [
+      {
+        id: 'deleted', title: 'deleted zombie', status: 'done', workdir: dir, createdAt: 100,
+        integration: { branch: 'agentdeck/task-deleted', targetBranch: 'main', mode: 'integration_branch' }
+      },
+      {
+        id: 'merged', title: 'clean merged', status: 'done', workdir: dir, createdAt: 200,
+        integration: { branch: 'agentdeck/task-merged', targetBranch: 'main', mode: 'integration_branch' }
+      }
+    ])
+    try {
+      const listed = await service.integrations(dir)
+      assert.equal(listed.ok, true, listed.error)
+      assert.equal(listed.data.items.length, 0)
+      const repos = await service.repos([dir])
+      assert.equal(repos.ok, true, repos.error)
+      const repo = repos.data.find((item) => item.repoDir === dir)
+      assert.ok(repo)
+      assert.equal(repo.pendingIntegrationCount, 0)
+    } finally {
+      service.dispose()
+    }
+    console.log('OK zombie missing branches and clean merged branches are excluded from integrations and pending count')
+  }
+
+  {
+    const dir = initRepo('integrations-relay-dedupe')
+    git(dir, 'checkout', '-b', 'agentdeck/task-relay')
+    commitFile(dir, 'relay.txt', 'relay work\n', 'relay commit')
+    git(dir, 'checkout', 'main')
+    const wt = await api.createWorktreeAtBranch(dir, 'task-relay-integrated', 'agentdeck/task-relay', 'relay-1')
+    assert.ok(wt)
+    const { service } = makeWorkbench(dir, [
+      {
+        id: 'relay-1', title: 'stage 1', status: 'done', workdir: wt.path, worktree: wt.metadata,
+        phaseIndex: 0, createdAt: 100,
+        integration: { branch: 'agentdeck/task-relay', targetBranch: 'main', mode: 'integration_branch' }
+      },
+      {
+        id: 'relay-2', title: 'stage 2', status: 'done', workdir: wt.path, worktree: { ...wt.metadata },
+        continuesFrom: 'relay-1', phaseIndex: 1, createdAt: 200,
+        integration: { branch: 'agentdeck/task-relay', note: '沿用上一阶段集成分支' }
+      }
+    ])
+    try {
+      const listed = await service.integrations(dir)
+      assert.equal(listed.ok, true, listed.error)
+      assert.equal(listed.data.items.length, 1)
+      const [item] = listed.data.items
+      assert.equal(item.kind, 'integration')
+      assert.equal(item.taskId, 'relay-2')
+      assert.equal(item.branch, 'agentdeck/task-relay')
+      assert.equal(item.worktreePath, wt.path)
+      assert.equal(item.needsMerge, true)
+      assert.ok(item.aheadCount > 0)
+      assert.ok(item.changedFiles.some((file) => file.path === 'relay.txt'))
+      const repos = await service.repos([dir])
+      assert.equal(repos.ok, true, repos.error)
+      assert.equal(repos.data.find((repo) => repo.repoDir === dir)?.pendingIntegrationCount, 1)
+    } finally {
+      service.dispose()
+    }
+    console.log('OK multi-stage relay tasks and integrated worktree merge into a single integration item')
+  }
+
+  {
+    const dir = initRepo('integrations-dirty-integrated')
+    git(dir, 'checkout', '-b', 'agentdeck/task-dirtywt')
+    commitFile(dir, 'landed.txt', 'already landed\n', 'dirtywt commit')
+    git(dir, 'checkout', 'main')
+    git(dir, 'merge', '--no-ff', '-m', 'merge dirtywt', 'agentdeck/task-dirtywt')
+    const wt = await api.createWorktreeAtBranch(dir, 'task-dirtywt-integrated', 'agentdeck/task-dirtywt', 'dirtywt')
+    assert.ok(wt)
+    write(wt.path, 'dirty.txt', 'uncommitted wip\n')
+    const { service } = makeWorkbench(dir, [
+      {
+        id: 'dirtywt', title: 'dirty integrated tree', status: 'done', workdir: wt.path, worktree: wt.metadata,
+        createdAt: 100,
+        integration: { branch: 'agentdeck/task-dirtywt', targetBranch: 'main', mode: 'integration_branch' }
+      }
+    ])
+    try {
+      const listed = await service.integrations(dir)
+      assert.equal(listed.ok, true, listed.error)
+      assert.equal(listed.data.items.length, 1)
+      const [item] = listed.data.items
+      assert.equal(item.kind, 'integration')
+      assert.equal(item.aheadCount, 0)
+      assert.equal(item.needsMerge, false)
+      assert.equal(item.worktreePath, wt.path)
+      assert.ok(item.changedFiles.some((file) => file.path === 'dirty.txt'))
+      assert.match(item.note || '', /未提交改动/)
+    } finally {
+      service.dispose()
+    }
+    console.log('OK merged integration branch with dirty integrated worktree merges into one non-mergeable item')
+  }
+
+  {
+    const dir = initRepo('merge-integration-cleanup')
+    git(dir, 'checkout', '-b', 'agentdeck/task-clean')
+    const sourceSha = commitFile(dir, 'clean.txt', 'clean feature\n', 'clean feature')
+    git(dir, 'checkout', 'main')
+    const targetSha = git(dir, 'rev-parse', 'HEAD')
+    const wt = await api.createWorktreeAtBranch(dir, 'task-clean-integrated', 'agentdeck/task-clean', 'clean-1')
+    assert.ok(wt)
+    const { tasks, service } = makeWorkbench(dir, [
+      {
+        id: 'clean-1', title: 'clean stage 1', status: 'done', workdir: wt.path, worktree: wt.metadata,
+        phaseIndex: 0, createdAt: 100,
+        integration: { branch: 'agentdeck/task-clean', targetBranch: 'main', mode: 'integration_branch' }
+      },
+      {
+        id: 'clean-2', title: 'clean stage 2', status: 'done', workdir: wt.path, worktree: { ...wt.metadata },
+        continuesFrom: 'clean-1', phaseIndex: 1, createdAt: 200,
+        integration: { branch: 'agentdeck/task-clean', note: '沿用集成分支' }
+      }
+    ])
+    try {
+      const before = await service.integrations(dir)
+      assert.equal(before.ok, true, before.error)
+      assert.equal(before.data.items.length, 1)
+      const item = before.data.items[0]
+      const merged = await service.mergeIntegration({
+        taskId: item.taskId,
+        expectedSourceBranch: item.branch,
+        expectedSourceSha: item.sourceSha,
+        expectedTargetBranch: item.targetBranch,
+        expectedTargetSha: item.targetSha
+      })
+      assert.equal(merged.ok, true, merged.error)
+      assert.equal(item.sourceSha, sourceSha)
+      assert.equal(item.targetSha, targetSha)
+      assert.equal(read(dir, 'clean.txt'), 'clean feature\n')
+      assert.equal(git(dir, 'branch', '--list', 'agentdeck/task-clean'), '')
+      assert.equal(tasks[1].integration?.mode, 'merged_to_base')
+      assert.equal(tasks[1].worktree, undefined)
+      const after = await service.integrations(dir)
+      assert.equal(after.ok, true, after.error)
+      assert.equal(after.data.items.length, 0)
+      const repos = await service.repos([dir])
+      assert.equal(repos.ok, true, repos.error)
+      assert.equal(repos.data.find((repo) => repo.repoDir === dir)?.pendingIntegrationCount, 0)
+      clean(dir)
+    } finally {
+      service.dispose()
+    }
+    console.log('OK SHA-bound mergeIntegration atomically deletes source branch and clears workbench items')
+  }
+
   console.log('git realign/merge guard smoke passed')
 } finally {
+  api?.clearWorktreePool?.()
   fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
 }

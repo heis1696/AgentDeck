@@ -34,6 +34,17 @@ export interface TaskBackgroundWait {
   canCompleteNow: boolean
 }
 
+export type TaskSuspendedReason = 'delegating' | 'council'
+
+export interface TaskSuspendedState {
+  /** 挂起原因：delegating=等待委派队员回报；council=等待脑内会议纪要 */
+  reason: TaskSuspendedReason
+  /** 进入挂起态的时间戳（ms） */
+  since: number
+  /** 当前等待中的在途队员子单或脑内会议数量 */
+  waitingCount?: number
+}
+
 /** Backends shipped by the main process. Keep string compatibility at IPC boundaries. */
 export type BackendId = 'zcode' | 'claude' | 'codex' | 'opencode' | 'dsh' | 'agy'
 export const BACKEND_IDS: readonly BackendId[] = ['zcode', 'claude', 'codex', 'opencode', 'dsh', 'agy']
@@ -603,6 +614,8 @@ export interface Task {
   backgroundRunning?: boolean
   /** 运行期后台任务等待状态（CLI 已暂结首回合、正等待其内部后台命令/子代理/工作流回调；非持久态，终态或重启后自动清空） */
   backgroundWait?: TaskBackgroundWait
+  /** 运行期挂起态（领队已派发队员/脑内会议并主动让出并发调度槽、等待回报；非持久态，恢复/终态或重启后自动清空） */
+  suspended?: TaskSuspendedState
   /** zcode 会话 id，用于续聊 */
   sessionId?: string
   /** Stable snapshot of task content used to invalidate stale approvals. */
@@ -970,6 +983,10 @@ export type Theme = 'dark' | 'light' | 'system'
 /** 聊天渲染配色方案：根元素 data-chat-palette 属性驱动（tokens.css / chat-render.css 按属性选择器切换色板） */
 export const CHAT_PALETTES = ['prism', 'neon', 'pastel', 'minimal'] as const
 export type ChatPalette = (typeof CHAT_PALETTES)[number]
+
+/** 主任务与委派队员并发数合法区间（前后端与设置页滑杆唯一真相源） */
+export const CONCURRENCY_MIN = 1
+export const CONCURRENCY_MAX = 32
 
 export interface AppSettings {
   theme: Theme

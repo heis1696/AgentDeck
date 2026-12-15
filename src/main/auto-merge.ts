@@ -25,6 +25,7 @@ import {
   probeCurrentBranch,
   reclaimWorktree,
   resolveRepositoryRoot,
+  runGit,
   sameWorktreePath,
   worktreeInPool,
   worktreeOwnerTaskId
@@ -123,6 +124,20 @@ function childOwnsItsWorktree(leader: Task, child: Task): boolean {
   if (!child.worktree || !child.workdir) return false
   if (leader.workdir && sameWorktreePath(child.workdir, leader.workdir)) return false
   return child.worktree.ownerTaskId === child.id && sameWorktreePath(child.worktree.path, child.workdir)
+}
+
+/** 按期望提交原子删除分支（先确认未被任何 worktree 检出，避免破坏检出中的工作树） */
+async function deleteBranchIfAt(repoDir: string, branch: string, expectedSha: string): Promise<'deleted' | 'moved' | 'skipped'> {
+  if (!repoDir || !branch || !expectedSha) return 'skipped'
+  const trees = await runGit(repoDir, ['worktree', 'list', '--porcelain', '-z'], 15000)
+  if (!trees.ok) return 'skipped'
+  const checkedOutRef = `branch refs/heads/${branch}`
+  if (trees.stdout.split('\0').some((entry) => entry === checkedOutRef)) return 'skipped'
+  const removed = await runGit(repoDir, ['update-ref', '-d', `refs/heads/${branch}`, expectedSha], 15000)
+  if (removed.ok) return 'deleted'
+  const current = await branchHead(repoDir, `refs/heads/${branch}`)
+  if (current && current !== expectedSha) return 'moved'
+  return 'skipped'
 }
 
 /** 根据当前 tracker 构造领队任务的 IntegrationInfo 快照 */
@@ -746,6 +761,14 @@ async function mergeTaskIntegrationToBaseLocked(
 
   try {
     const headBefore = await branchHead(repoDir, targetBranch)
+    const deleteSourceBranch = async (src: string): Promise<void> => {
+      if (options.expectedSourceSha !== undefined) {
+        const outcome = await deleteBranchIfAt(repoDir, src, options.expectedSourceSha)
+        if (outcome === 'moved' && !deferredSources.includes(src)) deferredSources.push(src)
+      } else {
+        await deleteBranch(repoDir, src)
+      }
+    }
     for (let i = 0; i < sourceBranches.length; i++) {
       const src = sourceBranches[i]
       const res = await mergeBranchIntoWorkdir(repoDir, src, {
@@ -760,8 +783,10 @@ async function mergeTaskIntegrationToBaseLocked(
         if (res.advanced) mergedCount++
         if (options.expectedSourceSha !== undefined) {
           const currentSource = await branchHead(repoDir, `refs/heads/${src}`)
-          if (currentSource && currentSource !== options.expectedSourceSha) deferredSources.push(src)
-          continue
+          if (currentSource && currentSource !== options.expectedSourceSha) {
+            deferredSources.push(src)
+            continue
+          }
         }
         // 若该集成分支正被任务的托管集成 worktree 检出，先释放并回收托管目录再删分支
         if (
@@ -777,7 +802,7 @@ async function mergeTaskIntegrationToBaseLocked(
           })
           if (reclaimed.ok) {
             integratedTreeToReset = { path: task.worktree.path, generationId: task.worktree.generationId }
-            await deleteBranch(repoDir, src)
+            await deleteSourceBranch(src)
           }
         } else {
           // 若 src 是冲突保留的子单工作分支且其 worktree 尚未归池/回收，先回收目录再删分支（避免 git 拒绝删检出中的分支）
@@ -795,8 +820,8 @@ async function mergeTaskIntegrationToBaseLocked(
               ...(ownerChild.worktree.generationId ? { expectedGenerationId: ownerChild.worktree.generationId } : {})
             }).catch(() => {})
           }
-          await deleteBranch(repoDir, src)
-          if (ownerChild?.worktree) {
+          await deleteSourceBranch(src)
+          if (ownerChild?.worktree && !deferredSources.includes(src)) {
             store.updateIf(ownerChild.id, childIdentityOf(ownerChild), {
               worktree: { ...ownerChild.worktree, mergedIntoBranch: targetBranch, mergedAt: Date.now() }
             })

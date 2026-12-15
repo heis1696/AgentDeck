@@ -11,7 +11,7 @@ import {
 import type { UpdateStateSnapshot } from '../../shared/contracts'
 import { DEFAULT_QUOTA_WIDGET_SHORTCUT, accountNeedsUrgentAttention, cloneDefaultQuotaAlertTiers, normalizeQuotaAlertTiers, quotaWindowRemainingPercent, quotaWindowUsedPercent } from '../../shared/subscriptions'
 import type { QuotaAlertTiers, SubscriptionAccountView } from '../../shared/subscriptions'
-import { TASK_STATUS_LABELS, isParkedQueued, PARKED_QUEUED_LABEL } from './labels'
+import { isParkedQueued, taskDisplayStatusLabel } from './labels'
 import { TaskDetail } from './components/TaskDetail'
 import { WorkspaceView } from './components/WorkspaceView'
 import { TabBar } from './components/TabBar'
@@ -343,7 +343,7 @@ export function App() {
           id: task.id,
           group: '任务',
           label: task.title,
-          hint: parked ? `${PARKED_QUEUED_LABEL} · 打开详情` : TASK_STATUS_LABELS[task.status],
+          hint: parked ? `${taskDisplayStatusLabel(task)} · 打开详情` : taskDisplayStatusLabel(task),
           keywords: [
             task.id,
             task.issueId,
@@ -353,7 +353,7 @@ export function App() {
             task.backend,
             task.workdir,
             task.status,
-            TASK_STATUS_LABELS[task.status],
+            taskDisplayStatusLabel(task),
             issue?.status,
             ...(issue?.labels ?? [])
           ].filter(Boolean).join(' '),

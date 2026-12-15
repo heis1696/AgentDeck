@@ -4,6 +4,32 @@
 
 ## [Unreleased]
 
+## [0.38.1] - 2026-12-15
+
+### 修复
+
+- **根治 Git 工作台「集成分支审查」僵尸/已合入/重复项积压与合入后残留分支**：
+  - **过滤僵尸与已合入分支、合并接力与工作树重复项**（`src/main/git-ui/integration.ts`）：`getIntegrations` 跳过 `merged_to_base` 且无待合入分支的历史任务以及本地已不存在的分支；按分支名去重多阶段接力任务，并将匹配的 `-integrated` 托管工作树改动与冲突合并到同一 `integration` 条目不再翻倍展示；过滤已合入当前分支（`aheadCount === 0`）且无脏工作树的非活跃项，收紧 `needsMerge` 仅在 `aheadCount > 0` 时为真。
+  - **精确统计仓库待合入集成分支角标**（`src/main/git-ui/guard.ts`）：`pendingIntegrationCount` 改为基于去重候选分支与单次 `git for-each-ref --no-merged HEAD` 实测，不再计入已删或已合入的历史分支。
+  - **SHA 绑定审查合入后自动原子清理源分支与集成工作树**（`src/main/auto-merge.ts`）：修复 `mergeTaskIntegrationToBaseLocked` 传入 `expectedSourceSha` 时无条件 `continue` 跳过回收的问题；源分支未漂移时正常回收工作树并以 `git update-ref -d <ref> <expectedSha>`（且确认无工作树检出）原子删除，合入期间外部推进的新提交仍安全保留至 `deferredSources`。
+  - **审查台与联动树补齐安全删除分支与工作树跳转闭环**（`IntegrationReviewPane.tsx`、`GitRepoSidebar.tsx`）：合并后的 `integration` 条目带 `worktreePath` 时保留「查看工作树实时改动」入口；新增带危险二次确认与活跃/工作树占用/只读守卫的「删除分支」按钮与侧栏右键菜单。`smoke-git-realign-guard` 与 `smoke-ui-git-workbench` 补齐真实 Git 与 UI 回归用例。
+
+## [0.38.0] - 2026-12-15
+
+### 新增
+
+- **并发上限开放至 1–32 + 领队「挂起」状态与等待期让槽**：
+  - **双通道并发 1–32 与即时唤醒**：`src/shared/types.ts` 定义统一上下界 `CONCURRENCY_MIN = 1` / `CONCURRENCY_MAX = 32`；设置页「常规 → 执行」开放「并发任务数（1–32）」与此前隐藏的「委派队员并发数（1–32，默认 3，隔离 worktree 独立计数）」双滑杆；`settings:set` 调大并发后立即调用 `runner.pumpScheduler()` 拉起排队任务，`loadSettings()` 补齐读取侧越界归一化。
+  - **调度器等待期让槽、软上限即时唤醒与二层防死锁**：`Scheduler`（`src/main/scheduler.ts`）新增按发射身份追踪的 `activeSlots`、`yieldSlot()` 与 `reclaimSlot()`——队长在委派循环（含预算收尾）与脑内会议等待期间主动让出并发槽，立即放行队列中后续任务并根治「子领队占满 worker 槽导致下级队员饿死」的二层死锁；队员回报后软上限即时唤醒审核/合入，取消/异常退出按发射身份安全收口不漂移。
+  - **全工作台一等「挂起」视觉呈现**：引入非持久运行态字段 `Task.suspended`（保留 `status === 'running'` 兼容全库运行态/锁归属不变式，并在终态/取消/重试/重启全边界清理），于 `tokens.css` 暗/浅双主题新增沉静紫罗兰 `--status-suspended*` 令牌，统一接入 `TaskDetail`（顶栏挂起胶囊 + 静态运行檐显示等待数量与已让出并发槽）、`BoardView`（虚线紫罗兰卡片 + 挂起徽章）、`TabBar`（紫罗兰空心点 + 挂起标并隐藏运行滑条）、`MissionTree`、`RightDrawer`、`WorkerPane`、`IssuesView` 与命令面板。新增 `smoke:concurrency-suspend` 与 `smoke:ui-suspended-concurrency` 并入 `smoke:ui` / `smoke:all`。
+- **内置一站式 Git 工作台（阶段 2）**：
+  - **主进程分支/标签/Stash/Log Graph 与 Patch 级操作**（`src/main/git-ui/log.ts`、`patch.ts`、`refs.ts`、`sync.ts`）：新增多分支提交图谱与泳道布局数据、文件/Hunk 级精准 Patch 暂存/撤回/丢弃、远端分支合入/变基、Stash 管理与差异查看，并完成两轮终审安全加固（含隔离世界静默读取工作区列表与窗口存活校验）。
+  - **渲染层 Smart 布局与交互升级**（`LogGraphPane`、`GitFileList`、`GitContextMenu`、`GitInputDialog`、`useRepoCommands`、`useSplitSizes`）：支持多栏可拖拽分屏、右键菜单与快捷命令流。新增 `smoke:git-ui-log-graph` 与 `smoke:git-ui-patch` 并入 `smoke:git-workbench` / `smoke:all`。
+
+### 变更
+
+- **同 Issue 阶段接力 / 队长转接原地切换**：同一 Issue 的阶段接力与跨队长转接在当前任务页签原地切换展示内容，不再额外新建重复页签；补充家族临时备注跨棒契约提示。
+
 ## [0.37.0] - 2026-12-14
 
 ### 新增

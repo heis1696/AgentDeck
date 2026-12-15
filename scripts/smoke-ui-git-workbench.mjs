@@ -983,6 +983,30 @@ if (ui.getState().confirm) await confirm(false)
 assert.deepEqual(last('merge'), { taskId: 'source', expectedSourceBranch: 'topic', expectedTargetBranch: 'main',
   expectedSourceSha: firstParent, expectedTargetSha: head, strategy: 'abort-on-conflict' })
 
+const branchOpsBeforeDelete = count('branchOp')
+await open({ dir, mode: 'integrations', focusTaskId: 'source', focusBranch: 'topic', focusFile: 'review.txt' })
+await waitFor(() => !!query('.gw-review') && !!button(/删除分支/, query('.gw-review')), '集成分支审查渲染删除按钮')
+await click(button(/删除分支/, query('.gw-review')))
+const deleteRequest = await confirm()
+assert.equal(deleteRequest.danger, true)
+assert.match(deleteRequest.body, /2/)
+await waitFor(() => count('branchOp') === branchOpsBeforeDelete + 1, '删除集成分支调用 branchOp')
+assert.deepEqual(last('branchOp'), { dir, op: 'delete', name: 'topic', force: true, expectedHeadSha: head, expectedBranch: 'main' })
+
+await context(treeItem(/topic/))
+for (const label of [/打开原任务/, /复制分支名/, /删除分支 topic/]) menuItem(label)
+await click(menuItem(/复制分支名/))
+await waitFor(() => clipboard === 'topic', '复制集成分支名')
+
+integration.worktreePath = '/worktrees/topic'
+await open({ dir, mode: 'integrations', focusTaskId: 'source', focusBranch: 'topic' })
+await waitFor(() => !!query('.gw-review'), '带工作树的集成分支渲染')
+assert.ok(button(/查看工作树实时改动/, query('.gw-review')), '集成分支合并工作树后仍可查看实时改动')
+const worktreeDelete = button(/删除分支/, query('.gw-review'))
+assert.equal(worktreeDelete.disabled, true, '托管工作树检出时删除分支按钮必须禁用')
+assert.match(worktreeDelete.title, /工作树/)
+delete integration.worktreePath
+
 status = { ...dirty, conflictKind: 'merge', conflictFiles: ['src/a.txt'] }
 await open({ dir, mode: 'working-tree', focusFile: 'src/a.txt' })
 assert.match(query('.gw-conflict').textContent, /merge.*a\.txt/)

@@ -1019,8 +1019,8 @@ export class TaskStore {
         const expected: TaskExpectation = { status: 'running', runId: stale.runId, executionOwner: stale.executionOwner }
         if (status === 'queued' && !tx.update(stale.id, { status: 'failed', endedAt: Date.now(), error: 'Execution owner process exited; run interrupted' }, expected)) continue
         const patch: Partial<Task> = status === 'queued'
-          ? { status, runId: undefined, executionOwner: undefined, startedAt: undefined, endedAt: undefined, error: undefined }
-          : { status, endedAt: Date.now(), error: 'Execution owner process exited; run interrupted' }
+          ? { status, runId: undefined, executionOwner: undefined, startedAt: undefined, endedAt: undefined, error: undefined, suspended: undefined }
+          : { status, endedAt: Date.now(), error: 'Execution owner process exited; run interrupted', suspended: undefined }
         const task = tx.update(stale.id, patch, status === 'queued' ? { ...expected, status: 'failed' } : expected)
         if (!task) continue
         tx.appendEvent(stale.id, { eventId: 'owner-recovery-' + stale.id + '-' + stale.runId + '-' + stale.executionOwner?.token,

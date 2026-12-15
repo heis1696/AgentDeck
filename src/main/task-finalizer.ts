@@ -86,7 +86,7 @@ export class TaskFinalizer {
             runId: current.runId, phaseIndex: current.phaseIndex, startedAt: current.startedAt
           }
         }
-    const derived = { result, ...gitFields, usage: aggregateUsage(events, task.backend), backgroundWait: undefined }
+    const derived = { result, ...gitFields, usage: aggregateUsage(events, task.backend), backgroundWait: undefined, suspended: undefined }
     if (!canTransition(current.status, 'done', 'runner')) {
       // Same Run, already terminal (for example cancelled while git ran):
       // retain the derived fields without resurrecting it into done.

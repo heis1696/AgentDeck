@@ -2,7 +2,7 @@ import { ArrowUpRight, ListTodo, X } from 'lucide-react'
 import { useMemo, type ReactNode } from 'react'
 import type { Task } from '../../../shared/types'
 import { useIssues } from '../api'
-import { isParkedQueued, PARKED_QUEUED_LABEL, TASK_STATUS_LABELS } from '../labels'
+import { isSuspendedRunning, taskDisplayStatusLabel } from '../labels'
 import { PageHeader } from '../ui/PageHeader'
 import { publicTasksOf } from '../../../shared/task-visibility'
 
@@ -70,12 +70,16 @@ export function IssuesView({ tasks, tabs, onOpen, onClose, onBrowseAll, children
           <button type="button" className="issue-recent-all" onClick={onBrowseAll}><span>查看全部任务</span><ArrowUpRight size={13} aria-hidden="true" /></button>
         </div>
         <div className="issue-recent-list" role="list">
-          {recentRoots.map(({ task, title }) => <div className="issue-recent-task" role="listitem" key={task.id.startsWith('meeting:') ? task.id : task.issueId ?? task.id}>
-            <span className={`dot dot-${task.status}`} aria-hidden="true" />
-            <span className="issue-recent-title" title={title}>{title}</span>
-            <span className={`issue-recent-status issue-recent-status-${task.status}`}>{isParkedQueued(task) ? PARKED_QUEUED_LABEL : TASK_STATUS_LABELS[task.status]}</span>
-            <button type="button" className="issue-recent-open" onClick={() => onOpen(task.id)}>打开</button>
-          </div>)}
+          {recentRoots.map(({ task, title }) => {
+            const suspended = isSuspendedRunning(task)
+            const statusKey = suspended ? 'suspended' : task.status
+            return <div className="issue-recent-task" role="listitem" key={task.id.startsWith('meeting:') ? task.id : task.issueId ?? task.id}>
+              <span className={`dot dot-${statusKey}`} aria-hidden="true" />
+              <span className="issue-recent-title" title={title}>{title}</span>
+              <span className={`issue-recent-status issue-recent-status-${statusKey}`}>{taskDisplayStatusLabel(task)}</span>
+              <button type="button" className="issue-recent-open" onClick={() => onOpen(task.id)}>打开</button>
+            </div>
+          })}
         </div>
       </section>}
     </div>

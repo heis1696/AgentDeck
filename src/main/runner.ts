@@ -1,6 +1,6 @@
 // 任务运行器：队列 + 生命周期 + 事件管道
 // 状态机：queued → running → done | failed | cancelled
-import { extractProtocolAction, isThinkingLevel, MAX_PENDING_FOLLOWUPS, MAX_PENDING_FOLLOWUP_CONTENT, PROTOCOL_ACTION_EVENT_TYPE, type ContextCompactResult, type ContextUsagePatch, type ExecutionOwner, type PendingFollowUp, type ProtocolActionData, type Task, type TaskEvent, type ThinkingLevel, type ThinkingSource } from '../shared/types'
+import { extractProtocolAction, isThinkingLevel, MAX_PENDING_FOLLOWUPS, MAX_PENDING_FOLLOWUP_CONTENT, PROTOCOL_ACTION_EVENT_TYPE, type ContextCompactResult, type ContextUsagePatch, type ExecutionOwner, type PendingFollowUp, type ProtocolActionData, type Task, type TaskEvent, type TaskSuspendedReason, type TaskSuspendedState, type ThinkingLevel, type ThinkingSource } from '../shared/types'
 import { mergeContextUsage, sameContextUsage } from '../shared/context-usage'
 import { nextEscalatedThinkingLevel, type TriageAssessInput, type TriageAssessResult } from '../shared/triage'
 import { deriveWorkspaceKeySync, isSubordinateActiveForLeader } from '../shared/team-evolution'
@@ -710,6 +710,7 @@ export class TaskRunner {
     if (!this.store.updateIf(taskId, expected, {
       status: 'failed', endedAt: Date.now(), error, failure: classifyFailure({ error }),
       backgroundWait: undefined,
+      suspended: undefined,
       ...(usage ? { usage } : {}),
       ...(claim ? { terminatedRunId: claim.runId } : {})
     })) return false
@@ -733,6 +734,36 @@ export class TaskRunner {
   /** facade：当前运行判定已迁内核（持久层 matches 经端口） */
   private isCurrentRun(claim: RunClaim | undefined): claim is RunClaim {
     return this.kernel.isCurrentRun(claim)
+  }
+
+  /** 设置变更（并发上限调大）后由 IPC 层立即唤醒调度器，拉起排队任务 */
+  pumpScheduler(): void { this.scheduler.enqueue() }
+
+  /** 领队等待队员/脑内会议期间：同步 Task.suspended 快照并让出调度槽（幂等） */
+  private suspendForWait(taskId: string, claim: RunClaim, info: { reason: TaskSuspendedReason; waitingCount?: number }): void {
+    if (!this.isCurrentRun(claim)) return
+    const prev = this.store.get(taskId)?.suspended
+    const suspended: TaskSuspendedState = {
+      reason: info.reason,
+      since: prev && prev.reason === info.reason ? prev.since : Date.now(),
+      ...(info.waitingCount !== undefined ? { waitingCount: info.waitingCount } : {})
+    }
+    const unchanged = !!prev && prev.reason === suspended.reason && prev.since === suspended.since && prev.waitingCount === suspended.waitingCount
+    if (!unchanged) {
+      this.store.updateIf(taskId, runCondition(claim), { suspended })
+      this.pushTask(taskId)
+    }
+    this.scheduler.yieldSlot(taskId)
+  }
+
+  /** 等待结束：按运行归属唤回槽位并清除挂起态（已取消/换手绝不重抢槽位） */
+  private resumeFromWait(taskId: string, claim: RunClaim): void {
+    if (!this.isCurrentRun(claim)) return
+    this.scheduler.reclaimSlot(taskId)
+    if (this.store.get(taskId)?.suspended) {
+      this.store.updateIf(taskId, runCondition(claim), { suspended: undefined })
+      this.pushTask(taskId)
+    }
   }
 
   enqueue(task: Task) {
@@ -2097,6 +2128,8 @@ export class TaskRunner {
           } : {}),
           pushTask: (id) => this.pushTask(id),
           pushEvent: (id, e) => this.pushEvent(id, e),
+          onWaitStart: (info) => this.suspendForWait(taskId, claim, info),
+          onWaitEnd: () => this.resumeFromWait(taskId, claim),
           applyReview: (childId, verdict, note) => this.applyChildReview(childId, verdict, note),
           addIssueComment: (issueId, text) => this.addIssueComment(issueId, text),
           sendChildSummaryTurn: (childId, content) => this.sendChildSummaryTurn(childId, content),
@@ -2197,8 +2230,16 @@ export class TaskRunner {
     const expected = runCondition(claim)
     this.note(taskId, `🧠 等待 ${councilIds.length} 场脑内会议完成…`, expected)
     const feedbacks: string[] = []
-    for (const cid of councilIds) {
-      const settled = await this.innerCouncil.awaitCouncil(cid, () => this.isCurrentRun(claim))
+    for (let ci = 0; ci < councilIds.length; ci++) {
+      const cid = councilIds[ci]
+      const remaining = councilIds.length - ci
+      let settled: Awaited<ReturnType<InnerCouncilService['awaitCouncil']>> | undefined
+      try {
+        this.suspendForWait(taskId, claim, { reason: 'council', waitingCount: remaining })
+        settled = await this.innerCouncil.awaitCouncil(cid, () => this.isCurrentRun(claim))
+      } finally {
+        this.resumeFromWait(taskId, claim)
+      }
       if (!this.isCurrentRun(claim)) return { handled: false }
       if (settled?.summaryText?.trim()) {
         feedbacks.push(settled.summaryText.trim())
@@ -2775,6 +2816,8 @@ export class TaskRunner {
       ...(task.relayConclusion ? { relayConclusion: undefined } : {}),
       // 新跑防御性清残留后台等待态，防上一回合未清的横幅带入新回合
       ...(task.backgroundWait ? { backgroundWait: undefined } : {}),
+      // 防御性清残留挂起态（中断/恢复残留不得带入新回合）
+      ...(task.suspended ? { suspended: undefined } : {}),
       ...(!task.delegationTransport ? { delegationTransport: initialTransport } : {})
     })
     if (!claimed) {
@@ -3181,6 +3224,10 @@ export class TaskRunner {
         // store.matches 守卫会失效导致漏清 → isIdle 永久 false）；并撤销首回合记录。
         this.kernel.dropLaunchHandleForClaim(taskId, claim)
         router.abandonTurn(firstTurnState.turnRecord.stamp.id)
+        // 生命周期收尾：仍归本运行且残留挂起态（异常退出未走 onWaitEnd）则清除
+        if (this.isCurrentRun(claim) && this.store.get(taskId)?.suspended) {
+          this.store.updateIf(taskId, runCondition(claim), { suspended: undefined })
+        }
         this.pushTask(taskId)
       }
     })
@@ -3372,7 +3419,9 @@ export class TaskRunner {
         // 新跑清旧收官：追问开启新运行前抹掉旧收官声明，防旧结论冒充本次交付
         ...(task.relayConclusion ? { relayConclusion: undefined } : {}),
         // 防御性清残留后台等待态（配合 cancel 清理，避免立即发送后残留上一回合横幅）
-        ...(task.backgroundWait ? { backgroundWait: undefined } : {})
+        ...(task.backgroundWait ? { backgroundWait: undefined } : {}),
+        // 防御性清残留挂起态（正常收尾 / 异常退出都不得带入新回合）
+        ...(task.suspended ? { suspended: undefined } : {})
       })
       if (!claimed) return null
       const claim: RunClaim = { taskId, runId, owner }
@@ -3706,6 +3755,10 @@ export class TaskRunner {
           // 重建式续聊（换基线/重启后续聊）都漏一个句柄，isIdle 永久 false、热更 apply
           // 被「有任务在执行」挡死。按捕获的运行身份判定（不依赖持久层当前状态）。
           this.kernel.dropLaunchHandleForClaim(taskId, claim)
+          // 生命周期收尾：仍归本运行且残留挂起态（异常退出未走 onWaitEnd）则清除
+          if (this.isCurrentRun(claim) && this.store.get(taskId)?.suspended) {
+            this.store.updateIf(taskId, runCondition(claim), { suspended: undefined })
+          }
           // 会话没建成 / 流错误 / 归属已换手：本回合必无终态，按 id 精确撤销记录（含事件批）；
           // 会话始终未建成时连接也不可复用（retire）。
           if (!state.session || error !== undefined || !this.isCurrentRun(claim)) {
@@ -4210,7 +4263,7 @@ export class TaskRunner {
     // any teardown, so a Run that replaced the observed one keeps running.
     const observed: TaskExpectation = { status: task.status, runId: task.runId, executionOwner: task.executionOwner }
     const cancelObserved = (usage = aggregateUsage(this.store.readEvents(taskId, 0, Number.MAX_SAFE_INTEGER), this.store.get(taskId)?.backend)) =>
-      this.store.updateIf(taskId, observed, { status: 'cancelled', endedAt: Date.now(), ...(usage ? { usage } : {}), ...(interrupt ? { error: interrupt } : {}) })
+      this.store.updateIf(taskId, observed, { status: 'cancelled', endedAt: Date.now(), suspended: undefined, ...(usage ? { usage } : {}), ...(interrupt ? { error: interrupt } : {}) })
     const retryPending = this.kernel.hasRetryTimer(taskId)
     if (task.status === 'failed' && retryPending) {
       if (!cancelObserved()) return { ok: false, error: '任务状态已变化，取消未生效' }
@@ -4249,7 +4302,7 @@ export class TaskRunner {
         ? { sessionId: session.sessionId }
         : {}
       const cancelled = this.store.updateIf(taskId, runCondition(claim), {
-        status: 'cancelled', endedAt: Date.now(), backgroundWait: undefined,
+        status: 'cancelled', endedAt: Date.now(), backgroundWait: undefined, suspended: undefined,
         ...(usage ? { usage } : {}),
         ...(interrupt || persistenceWarning ? { error: [interrupt, persistenceWarning].filter(Boolean).join('；') } : {}),
         ...persistSessionId
