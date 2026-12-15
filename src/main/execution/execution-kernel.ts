@@ -11,6 +11,7 @@ import { SessionTurnRouter } from './session-turn-router'
 import { awaitCleanup, checkedCleanup } from './cleanup'
 import { TurnLifecycle, type EventGateToken } from '../turn-lifecycle'
 import { sameWorktreePath } from '../git'
+import type { MonitorSignal } from './monitor/monitor-signal'
 
 /** 回合事件组装请求（批次 2 由 runner 的 makeTurnEvents 提供，批次 3 后由 turn-events 模块提供） */
 export interface TurnEventsRequest {
@@ -57,7 +58,7 @@ export const toolIdleBudgetMs = (budgetMs: number): number =>
 
 interface WatchdogRecord {
   timer: NodeJS.Timeout
-  expire: () => void
+  expire: (cause: 'timer' | 'sweep') => void
   budgetMs: number
   lastActivity: number
   pausedAt?: number
@@ -71,6 +72,7 @@ interface WatchdogRecord {
  * execution/* → runner.ts 反向 import 严禁；需要回调一律经此注入（§5.2）。
  */
 export interface ExecutionKernelPorts {
+  monitorSignal?: (signal: MonitorSignal) => void
   /** 持久层只读探针：isCurrentRun 与 bumpTurnGen 的状态同步（不持有 TaskStore 引用） */
   matches(taskId: string, expected: TaskExpectation): boolean
   status(taskId: string): TaskStatus | undefined
@@ -401,7 +403,7 @@ export class ExecutionKernel {
 
   /** 按超时裁决当前看门狗（若仍是武装的那条）：换代 → 停会话/启动句柄 → 决议等待方 */
   expireWatchdog(taskId: string) {
-    this.turnWatchdogs.get(taskId)?.expire()
+    this.turnWatchdogs.get(taskId)?.expire('sweep')
   }
 
   bumpTurnGen(taskId: string) {
@@ -466,7 +468,7 @@ export class ExecutionKernel {
       tools: new Set(),
       anonymousTools: 0,
       extended: false,
-      expire: () => {
+      expire: (cause) => {
         if (this.turnWatchdogs.get(taskId) !== record) return
         clearTimeout(record.timer)
         this.turnWatchdogs.delete(taskId)
@@ -482,10 +484,16 @@ export class ExecutionKernel {
           void Promise.resolve(this.launchHandles.get(taskId)?.stop()).catch(() => {})
         }
         fire(effectiveBudget)
+        if (this.ports.monitorSignal) {
+          try { this.ports.monitorSignal({ kind: 'verdict', identity: { taskId, runId: this.claims.get(taskId)?.runId }, target: { type: 'turn', id: taskId }, verdict: { exit: 'idle-expired', reasonCode: 'idle-budget', detail: cause }, detail: cause }) } catch {}
+        }
       }
     }
     this.turnWatchdogs.set(taskId, record)
     this.scheduleWatchdog(taskId, record)
+    if (this.ports.monitorSignal) {
+      try { this.ports.monitorSignal({ kind: 'control', control: 'armed', identity: { taskId, runId: this.claims.get(taskId)?.runId }, target: { type: 'turn', id: taskId }, detail: `budgetMs=${budgetMs};toolGrace=${this.ports.toolGraceEnabled?.(taskId) !== false}` }) } catch {}
+    }
     return {
       timeout,
       cancel: () => {
@@ -513,7 +521,7 @@ export class ExecutionKernel {
         w.extended = true
         try { this.ports.onToolGrace?.(taskId, limit) } catch (error) { console.error('[ExecutionKernel] Tool grace notification failed', error) }
       }
-      if (waited >= limit) w.expire()
+      if (waited >= limit) w.expire('timer')
       else this.scheduleWatchdog(taskId, w)
     }, Math.max(1, next - elapsed))
   }
@@ -523,6 +531,9 @@ export class ExecutionKernel {
     if (!w) return
     w.lastActivity = w.pausedAt ?? Date.now()
     this.scheduleWatchdog(taskId, w)
+    if (this.ports.monitorSignal) {
+      try { this.ports.monitorSignal({ kind: 'transport', evidence: 'transport', identity: { taskId, runId: this.claims.get(taskId)?.runId }, target: { type: 'turn', id: taskId } }) } catch {}
+    }
   }
 
   observeWatchdogTool(taskId: string, data: Record<string, unknown>) {
@@ -540,6 +551,9 @@ export class ExecutionKernel {
       else w.anonymousTools = Math.max(0, w.anonymousTools - 1)
     } else return
     this.touchWatchdog(taskId)
+    if (this.ports.monitorSignal) {
+      try { this.ports.monitorSignal({ kind: 'evidence', evidence: 'tool-phase', identity: { taskId, runId: this.claims.get(taskId)?.runId }, target: { type: 'turn', id: taskId }, detail: `${id ?? ''}:${String(data.phase)}` }) } catch {}
+    }
   }
 
   pauseWatchdog(taskId: string) {
