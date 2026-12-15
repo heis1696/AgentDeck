@@ -1092,6 +1092,21 @@ body { font-family: var(--font-ui); }
 .toast-info .toast-icon { color: var(--accent); }
 .toast-error { border-color: color-mix(in srgb, var(--err) 40%, transparent); }
 .toast-warn { border-color: color-mix(in srgb, var(--warn) 40%, transparent); }
+.toast-text { min-width: 0; overflow-wrap: anywhere; }
+.toast-error .toast-text, .toast-warn .toast-text { user-select: text; cursor: text; white-space: pre-wrap; }
+.toast-actions { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.toast-action {
+  padding: 3px 6px;
+  color: var(--text-dim);
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font: inherit;
+  font-size: var(--text-caption);
+  cursor: pointer;
+}
+.toast-action:hover { color: var(--text); background: var(--bg-hover); border-color: var(--border-strong); }
+.toast-action:focus-visible { outline: 2px solid var(--border-focus); outline-offset: 1px; }
 
 /* ---- Confirm 对话框 ---- */
 .confirm-dialog { min-width: 340px; max-width: 440px; }

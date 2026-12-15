@@ -1,5 +1,6 @@
 import { ChevronDown, ChevronUp, Terminal } from 'lucide-react'
 import { sanitizeGitOutput, type GitOutputEntry } from '../../../../shared/git-ui'
+import { ui } from '../../ui/interaction-center'
 import { useSplitSize } from './useSplitSizes'
 
 interface Props {
@@ -9,25 +10,38 @@ interface Props {
   onBackups: () => void
 }
 
-function Command({ entry }: { entry: GitOutputEntry }) {
-  return <><span className={entry.ok ? 'gw-good' : 'gw-danger'} aria-label={entry.ok ? '成功' : '失败'}>●</span>
+function Command({ entry, latest = false }: { entry: GitOutputEntry; latest?: boolean }) {
+  const errorDot = latest && !entry.ok
+  return <><span className={`${entry.ok ? 'gw-good' : 'gw-danger'}${errorDot ? ' gw-dot-err' : ''}`} role="img" aria-label={entry.ok ? '成功' : '失败'}>{errorDot ? null : '●'}</span>
     <code className="gw-clip">{sanitizeGitOutput(entry.cmd)}</code><span className="gw-end">{entry.durationMs} ms</span></>
+}
+
+function outputText(entry: GitOutputEntry) {
+  return `${sanitizeGitOutput(entry.cmd)} · exit ${entry.code ?? '—'}\nstdout: ${sanitizeGitOutput(entry.stdout)}\nstderr: ${sanitizeGitOutput(entry.stderr)}${entry.backupPath ? `\n备份：${sanitizeGitOutput(entry.backupPath)}` : ''}`
+}
+
+async function copyOutput(entry: GitOutputEntry) {
+  try { await navigator.clipboard.writeText(outputText(entry)); ui.toast.success('输出已复制') }
+  catch { ui.toast.error('复制失败') }
 }
 
 export function GitOutputDrawer({ entries, open, onToggle, onBackups }: Props) {
   const Chevron = open ? ChevronDown : ChevronUp
   const output = useSplitSize('output')
+  const latest = entries[0]
   return <section className="gw-output" style={open ? { height: output.size } : undefined}>
     {open && <div {...output.splitter} />}
     <div className="gw-output-bar">
       <button className="gw-path" aria-expanded={open} onClick={onToggle}><Terminal size={14} /> Output
-        {entries.length ? <Command entry={entries[0]} /> : <span>暂无命令记录</span>}<Chevron size={14} />
+        {latest ? <Command entry={latest} latest /> : <span>暂无命令记录</span>}<Chevron size={14} />
       </button>
+      <button type="button" className="gw-btn gw-btn-sm gw-output-copy" aria-label="复制最新输出" disabled={!latest} onClick={() => { if (latest) void copyOutput(latest) }}>复制输出</button>
       {open && <button onClick={onBackups}>打开备份补丁目录</button>}
     </div>
     {open && <div className="gw-scroll">{entries.map(entry => <details key={entry.id}>
       <summary className="gw-row"><time>{new Date(entry.ts).toLocaleTimeString()}</time><Command entry={entry} /></summary>
-      <pre>{sanitizeGitOutput(entry.cmd)} · exit {entry.code ?? '—'}{'\n'}stdout: {sanitizeGitOutput(entry.stdout)}{'\n'}stderr: {sanitizeGitOutput(entry.stderr)}{entry.backupPath && `\n备份：${entry.backupPath}`}</pre>
+      <div className="gw-row gw-output-detail-actions"><button type="button" className="gw-btn gw-btn-sm gw-end" aria-label="复制此条输出" onClick={() => void copyOutput(entry)}>复制</button></div>
+      <pre>{outputText(entry)}</pre>
     </details>)}</div>}
   </section>
 }

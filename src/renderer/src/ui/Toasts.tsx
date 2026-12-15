@@ -17,6 +17,11 @@ export const toast = {
 
 const ICON: Record<ToastKind, string> = { info: 'ℹ', success: '✓', warn: '⚠', error: '✕' }
 
+async function copyToast(text: string) {
+  try { await navigator.clipboard.writeText(text) }
+  catch { ui.toast.error('复制失败') }
+}
+
 /** Toast 宿主：挂一次在 App 根部；条目与定时器都由交互中心托管 */
 export function ToastHost() {
   const items = useInteractionSelector((state) => state.toasts)
@@ -29,9 +34,19 @@ export function ToastHost() {
   return (
     <div className="toast-host">
       {items.map((t) => (
-        <div key={t.id} className={`toast toast-${t.kind}`} onClick={() => ui.toast.dismiss(t.id)}>
+        <div key={t.id} className={`toast toast-${t.kind}`} onClick={() => {
+          if (!window.getSelection()?.toString()) ui.toast.dismiss(t.id)
+        }}>
           <span className="toast-icon">{ICON[t.kind]}</span>
           <span className="toast-text">{t.text}</span>
+          {(t.kind === 'error' || t.kind === 'warn') && <span className="toast-actions">
+            <button type="button" className="toast-action" aria-label="复制通知" onClick={event => {
+              event.stopPropagation(); void copyToast(t.text)
+            }}>复制</button>
+            <button type="button" className="toast-action" aria-label="关闭通知" onClick={event => {
+              event.stopPropagation(); ui.toast.dismiss(t.id)
+            }}>×</button>
+          </span>}
         </div>
       ))}
     </div>
