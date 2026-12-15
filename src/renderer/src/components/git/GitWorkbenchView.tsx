@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { ArrowDownToLine, ArrowUpFromLine, ChevronDown, ChevronRight, GitBranch, KeyRound, LoaderCircle, RefreshCw, Terminal } from 'lucide-react'
-import type { GitConflictKind, GitIntegrationWorktreeItem, GitIntegrationsData, GitOpenTarget, GitOutputEntry, GitPullMode,
+import { ArrowDownToLine, ArrowUpFromLine, ChevronDown, ChevronRight, GitBranch, GitCompareArrows, KeyRound, LayoutGrid, LoaderCircle, RefreshCw, Terminal } from 'lucide-react'
+import type { GitCompareMode, GitConflictKind, GitIntegrationWorktreeItem, GitIntegrationsData, GitOpenTarget, GitOutputEntry, GitPullMode,
   GitRepoSummaryItem, GitSyncEphemeralCredential, GitSyncInput, GitUiBridge, GitUiDiffData, GitUiDiffRequest, GitWorkbenchStatus } from '../../../../shared/git-ui'
 import type { Task } from '../../../../shared/types'
 import { sharedPathKey } from '../../../../shared/path-key'
@@ -8,8 +8,11 @@ import { bridge, getGitUiBridge, gitUiUnsupported, subscribeAgentsUpdated, type 
 import { ui } from '../../ui/interaction-center'
 import { cancel, expectedRevision, Protection, sameRevision, showError, type GitActions } from './controls'
 import { ConflictBanner } from './ConflictBanner'
+import { GitBlameView } from './GitBlameView'
+import { GitComparePane } from './GitComparePane'
 import { GitCredentialLoginDialog, GitCredentialVaultDialog } from './GitCredentialDialog'
 import { GitDiffViewer } from './GitDiffViewer'
+import { GitMultiRepoPane } from './GitMultiRepoPane'
 import { GitOutputDrawer } from './GitOutputDrawer'
 import { GitRepoSidebar, reviewKey, useRepoRefs } from './GitRepoSidebar'
 import { GitTooltip } from './GitTooltip'
@@ -248,7 +251,12 @@ function useOutput(api: GitUiBridge, repoDir: string) {
   return entries
 }
 
-function Preview({ actions, request, revision }: { actions: GitActions; request?: GitUiDiffRequest; revision: GitWorkbenchStatus }) {
+function Preview({ actions, request, revision, onOpenBlame }: {
+  actions: GitActions
+  request?: GitUiDiffRequest
+  revision: GitWorkbenchStatus
+  onOpenBlame?: (file: string, refSha?: string, refLabel?: string) => void
+}) {
   const { api } = actions
   const [result, setResult] = useState<{ key: string; revision?: GitWorkbenchStatus; data?: GitUiDiffData; hint?: string }>()
   const sequence = useRef(0)
@@ -268,15 +276,35 @@ function Preview({ actions, request, revision }: { actions: GitActions; request?
   }, [api, key, revision])
   const current = result?.key === key ? result : undefined
   const hunkActionLabel = { stage: '正在暂存差异块…', unstage: '正在取消暂存差异块…', discard: '正在丢弃差异块…' } as const
+  const lineActionLabel = { stage: '正在暂存选中行…', unstage: '正在取消暂存选中行…', discard: '正在丢弃选中行…' } as const
+  const canApplyHunk = !!request && revision.ownership === 'writable-main' && !revision.conflictFiles.includes(request.file) && typeof api.applyHunk === 'function'
+  const canApplyLines = canApplyHunk && typeof api.applyLines === 'function'
+  const canBlame = !!request && typeof api.blame === 'function' && !!onOpenBlame && request.scope !== 'untracked'
   return <GitDiffViewer data={current?.data} hint={current?.hint || (request && !current ? '正在读取差异…' : undefined)}
-    canApplyHunk={!!request && revision.ownership === 'writable-main' && !revision.conflictFiles.includes(request.file) && typeof api.applyHunk === 'function'}
-    hunkBusy={actions.busy || current?.revision !== revision} onApplyHunk={async (action, hunkIndex, expectedHunkHeader, expectedHunkHash) => {
+    canApplyHunk={canApplyHunk} canApplyLines={canApplyLines}
+    hunkBusy={actions.busy || current?.revision !== revision}
+    canBlame={canBlame}
+    onOpenBlame={canBlame ? () => {
+      if (!request) return
+      const refSha = request.scope === 'commit' ? request.baseRef : request.scope === 'range' ? request.targetRef : undefined
+      onOpenBlame?.(request.file, refSha, refSha ? refSha.slice(0, 7) : undefined)
+    } : undefined}
+    onApplyHunk={async (action, hunkIndex, expectedHunkHeader, expectedHunkHash) => {
       if (!request) return
       const { dir, file, scope } = request
       if (scope !== 'staged' && scope !== 'unstaged') return
       if (action === 'discard' && !await actions.confirm('丢弃此改动块？', `${file}\n${expectedHunkHeader}\n仅恢复此改动块，操作无法撤销。`, '丢弃此块')) return
       await actions.run(() => api.applyHunk({ dir, file, scope, action, hunkIndex, expectedHunkHeader, expectedHunkHash, ...expectedRevision(revision) }), {
         label: hunkActionLabel[action]
+      })
+    }}
+    onApplyLines={async (action, hunkIndex, lineIndices, expectedHunkHeader, expectedHunkHash) => {
+      if (!request || typeof api.applyLines !== 'function' || !expectedHunkHash || !lineIndices.length) return
+      const { dir, file, scope } = request
+      if (scope !== 'staged' && scope !== 'unstaged') return
+      if (action === 'discard' && !await actions.confirm('丢弃选中行？', `${file}\n${expectedHunkHeader}\n已勾选 ${lineIndices.length} 行改动，仅恢复这些行，操作无法撤销。`, `丢弃 (${lineIndices.length} 行)`)) return
+      await actions.run(() => api.applyLines!({ dir, file, scope, action, hunkIndex, lineIndices, expectedHunkHeader, expectedHunkHash, ...expectedRevision(revision) }), {
+        label: lineActionLabel[action]
       })
     }} />
 }
@@ -310,7 +338,12 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
     if (mode) repoModes.set(sharedPathKey(dir), mode)
   }, [dir, mode])
   const [pathFilter, setPathFilter] = useState<string>()
+  const [focusCommitSha, setFocusCommitSha] = useState<string>()
   const [logFile, setLogFile] = useState<GitUiDiffRequest>()
+  const [compareState, setCompareState] = useState<{ baseRef: string; targetRef: string; mode?: GitCompareMode } | null>(null)
+  const [compareFile, setCompareFile] = useState<GitUiDiffRequest>()
+  const [blameTarget, setBlameTarget] = useState<{ file: string; refSha?: string; refLabel?: string } | null>(null)
+  const [multiRepoOpen, setMultiRepoOpen] = useState(false)
   const [stashDiff, setStashDiff] = useState<GitUiDiffData>()
   const stashPreviewSeq = useRef(0)
   function invalidateStash() {
@@ -404,7 +437,7 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
     }
   }
   const dispatch: GitActions['dispatch'] = async input => {
-    const readOnly = input.action === 'review-changes' || input.action === 'explain-commit'
+    const readOnly = input.action === 'review-changes' || input.action === 'explain-commit' || input.action === 'summarize-compare'
     const task = await run(() => api.dispatchAgent({ ...input, dir, agentId: choice.agentId || undefined }), {
       readOnly,
       label: '正在派发 Agent 任务…'
@@ -614,16 +647,44 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
       : items.find(item => item.needsMerge) || items[0]
   function selectReview(item: GitIntegrationWorktreeItem) {
     invalidateStash()
+    setCompareState(null); setCompareFile(undefined); setBlameTarget(null); setMultiRepoOpen(false)
     setMode('integrations'); setReviewId(reviewKey(item)); setReviewFile(undefined)
   }
   function fileHistory(path: string) {
     invalidateStash()
+    setCompareState(null); setCompareFile(undefined); setBlameTarget(null); setMultiRepoOpen(false); setFocusCommitSha(undefined)
     if (path !== pathFilter) setLogFile(undefined)
     setPathFilter(path)
     setMode('log')
   }
+  function openCompare(base?: string, target?: string) {
+    invalidateStash()
+    setBlameTarget(null)
+    setMultiRepoOpen(false)
+    const fallbackBase = status?.branch || status?.headSha || refs.localBranches[0]?.name || ''
+    const fallbackTarget = refs.localBranches.find(branch => branch.name !== fallbackBase)?.name
+      || refs.remoteBranches[0]?.name || status?.headSha || ''
+    setCompareFile(undefined)
+    setCompareState({ baseRef: base || fallbackBase, targetRef: target || fallbackTarget, mode: 'three-dot' })
+  }
+  function openBlame(filePath: string, refSha?: string, refLabel?: string) {
+    invalidateStash()
+    setMultiRepoOpen(false)
+    setBlameTarget({ file: filePath, ...(refSha ? { refSha } : {}), ...(refLabel ? { refLabel } : {}) })
+  }
+  function jumpToCommit(sha: string) {
+    invalidateStash()
+    setBlameTarget(null)
+    setCompareState(null)
+    setCompareFile(undefined)
+    setMultiRepoOpen(false)
+    setPathFilter(undefined)
+    setFocusCommitSha(sha)
+    setMode('log')
+  }
   function workingTree(file?: string) {
     invalidateStash()
+    setCompareState(null); setCompareFile(undefined); setBlameTarget(null); setMultiRepoOpen(false)
     if (status?.ownership === 'readonly-managed' && !file) { onRepo(repoDir); return }
     setMode('working-tree'); setSelected(file ? { file, scope: 'unstaged' } : undefined)
   }
@@ -638,9 +699,11 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
     : workingFiles.find(entry => entry.file === preferredFile && entry.scope === selected?.scope)
     || workingFiles.find(entry => entry.file === preferredFile) || workingFiles[0]
   const file = review?.changedFiles.find(entry => entry.path === reviewFile)?.path || review?.changedFiles[0]?.path
-  const request: GitUiDiffRequest | undefined = reviewing
-    ? review?.sourceSha && review.targetSha && file ? { dir: repoDir, scope: 'range', file, baseRef: review.targetSha, targetRef: review.sourceSha } : undefined
-    : mode === 'log' ? logFile : working && { dir, ...working }
+  const request: GitUiDiffRequest | undefined = compareState
+    ? compareFile
+    : reviewing
+      ? review?.sourceSha && review.targetSha && file ? { dir: repoDir, scope: 'range', file, baseRef: review.targetSha, targetRef: review.sourceSha } : undefined
+      : mode === 'log' ? logFile : working && { dir, ...working }
   const disabled = busy || status?.ownership !== 'writable-main'
   const toggle = () => setOutput(value => !value)
   const tabs = [
@@ -660,6 +723,11 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
         </GitTooltip>
         <GitTooltip title="添加本地仓库" desc="选择本机已有 Git 目录并常驻保存到列表">
           <button className="gw-btn" disabled={busy} onClick={addRepo}>+ 添加仓库</button>
+        </GitTooltip>
+        <GitTooltip title="多仓库总览" desc="集中查看全部已知仓库的分支、改动、冲突与待合入状态，支持一键批量检查远端更新">
+          <button type="button" className="gw-btn" aria-pressed={multiRepoOpen} disabled={busy} onClick={() => setMultiRepoOpen(value => !value)}>
+            <LayoutGrid size={14} />多仓总览
+          </button>
         </GitTooltip>
       </div>
       {status && <GitTooltip title={`当前分支：${status.branch || status.headSha.slice(0, 8)}`} desc={`提交 ${status.headSha.slice(0, 8)} · ↑ 表示本地待推送提交数，↓ 表示远端待拉取提交数`}>
@@ -729,37 +797,86 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
       }} />}
     {status && <Protection status={status} />}
     <div className="gw-body">
-      <GitRepoSidebar width={sidebar.size} status={status} items={items} active={reviewing ? review : undefined}
-        onReview={selectReview} actions={actions} commands={commands} refs={refs} />
+      <GitRepoSidebar width={sidebar.size} status={status} items={items} active={reviewing && !compareState && !multiRepoOpen ? review : undefined}
+        onReview={selectReview}
+        onCompareWithCurrent={targetRef => openCompare(status?.branch || status?.headSha, targetRef)}
+        actions={actions} commands={commands} refs={refs} />
       <div {...sidebar.splitter} />
       <main className="gw-workspace">
         <div className="gw-modebar">
           <div className="gw-tabs">
             {tabs.map(([key, title, count, desc]) => <GitTooltip key={key} title={title} desc={desc}>
-              <button className={`gw-tab${mode === key ? ' active' : ''}`} aria-pressed={mode === key}
-                onClick={() => { invalidateStash(); setMode(key) }}>{title}{count !== undefined && <span className="badge">{count}</span>}</button>
+              <button className={`gw-tab${!multiRepoOpen && !compareState && mode === key ? ' active' : ''}`}
+                aria-pressed={!multiRepoOpen && !compareState && mode === key}
+                onClick={() => { invalidateStash(); setCompareState(null); setCompareFile(undefined); setMultiRepoOpen(false); setBlameTarget(null); setMode(key) }}>{title}{count !== undefined && <span className="badge">{count}</span>}</button>
             </GitTooltip>)}
           </div>
-          <span className="gw-spacer" /><span className="gw-faint gw-clip">提示：支持 Ctrl/Shift 多选文件 · 右键快捷菜单 · 拖动分割线调大小</span>
+          <GitTooltip title="对比分支或提交" desc="任意对比两个分支、标签或提交哈希之间的全部文件改动，并可让 Agent 一键总结">
+            <button type="button" className="gw-btn gw-btn-sm" aria-pressed={!!compareState && !multiRepoOpen}
+              disabled={busy || !status || status.unborn}
+              onClick={() => {
+                if (compareState && !multiRepoOpen) { setCompareState(null); setCompareFile(undefined); return }
+                openCompare()
+              }}><GitCompareArrows size={14} />对比分支/提交</button>
+          </GitTooltip>
+          <span className="gw-spacer" /><span className="gw-faint gw-clip">提示：Ctrl 点击双提交对比 · 勾选差异行精确暂存 · 右键快捷菜单</span>
         </div>
         {reviewError && <div className="gw-notice">{reviewError}</div>}
-        {status ? <>
+        {multiRepoOpen ? <GitMultiRepoPane
+          repos={repos}
+          currentDir={dir}
+          api={api}
+          busy={busy}
+          onSelectRepo={targetDir => { setMultiRepoOpen(false); onRepo(targetDir) }}
+          onAddRepo={addRepo}
+          onClose={() => setMultiRepoOpen(false)}
+          onReposUpdated={() => { refreshRepos(); void refresh() }}
+        /> : status ? <>
           <ConflictBanner status={status} actions={actions} onPreview={workingTree}
             autoResolveConflict={autoResolveConflict} onToggleAutoResolve={updateAutoResolve} />
           <div className="gw-content">
             <section className="gw-upper" style={{ height: `${upper.size}%` }}>
-              {mode === 'log' && <LogGraphPane status={status} actions={actions} branches={refs.localBranches}
-                pathFilter={pathFilter} onFileHistory={fileHistory} onClearPathFilter={() => { invalidateStash(); setPathFilter(undefined) }}
-                reload={reload} onSelect={invalidateStash} onPreview={setLogFile} />}
-              <div className="gw-working" hidden={mode !== 'working-tree'}>
-                <WorkingTreePane status={status} actions={actions} selected={working} onFileHistory={fileHistory} onSelect={input => { invalidateStash(); setSelected(input) }} />
-              </div>
-              {reviewing && <IntegrationReviewPane key={review && `${reviewKey(review)}:${review.sourceSha}:${review.targetSha}:${reviews?.mainDirty}`}
-                status={status} actions={actions} item={review} mainDirty={!!reviews?.mainDirty} file={file}
-                onSelect={path => { invalidateStash(); setReviewFile(path) }} onWorkingTree={workingTree} />}
+              {compareState ? <GitComparePane
+                status={status}
+                refs={refs}
+                actions={actions}
+                initialBaseRef={compareState.baseRef}
+                initialTargetRef={compareState.targetRef}
+                initialMode={compareState.mode}
+                onClose={() => { setCompareState(null); setCompareFile(undefined); setBlameTarget(null) }}
+                onPreview={next => { invalidateStash(); setBlameTarget(null); setCompareFile(next) }}
+                onOpenBlame={(filePath, refSha) => openBlame(filePath, refSha, refSha ? refSha.slice(0, 7) : undefined)}
+              /> : <>
+                {mode === 'log' && <LogGraphPane status={status} actions={actions} branches={refs.localBranches}
+                  pathFilter={pathFilter} focusCommitSha={focusCommitSha}
+                  onFileHistory={fileHistory}
+                  onCompareRefs={(base, target) => openCompare(base, target)}
+                  onOpenBlame={(filePath, refSha) => openBlame(filePath, refSha, refSha ? refSha.slice(0, 7) : undefined)}
+                  onClearPathFilter={() => { invalidateStash(); setPathFilter(undefined) }}
+                  reload={reload} onSelect={() => { invalidateStash(); setBlameTarget(null) }}
+                  onPreview={next => { setBlameTarget(null); setLogFile(next) }} />}
+                <div className="gw-working" hidden={mode !== 'working-tree'}>
+                  <WorkingTreePane status={status} actions={actions} selected={working}
+                    onFileHistory={fileHistory}
+                    onOpenBlame={filePath => openBlame(filePath)}
+                    onSelect={input => { invalidateStash(); setBlameTarget(null); setSelected(input) }} />
+                </div>
+                {reviewing && <IntegrationReviewPane key={review && `${reviewKey(review)}:${review.sourceSha}:${review.targetSha}:${reviews?.mainDirty}`}
+                  status={status} actions={actions} item={review} mainDirty={!!reviews?.mainDirty} file={file}
+                  onSelect={path => { invalidateStash(); setBlameTarget(null); setReviewFile(path) }} onWorkingTree={workingTree} />}
+              </>}
             </section>
             <div {...upper.splitter} />
-            {stashDiff ? <GitDiffViewer data={stashDiff} /> : <Preview actions={actions} request={request} revision={status} />}
+            {blameTarget ? <GitBlameView
+              api={api}
+              dir={dir}
+              file={blameTarget.file}
+              refSha={blameTarget.refSha}
+              refLabel={blameTarget.refLabel}
+              onClose={() => setBlameTarget(null)}
+              onJumpCommit={jumpToCommit}
+              onFileHistory={fileHistory}
+            /> : stashDiff ? <GitDiffViewer data={stashDiff} /> : <Preview actions={actions} request={request} revision={status} onOpenBlame={openBlame} />}
           </div>
         </> : <div className="gw-empty" role="status">{error || '正在读取仓库…'}</div>}
       </main>

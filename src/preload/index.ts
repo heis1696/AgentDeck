@@ -30,17 +30,22 @@ import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, OAuthSta
 import type {
   GitAiCommitMsgInput,
   GitApplyHunkInput,
+  GitApplyLinesInput,
+  GitBlameRequest,
   GitBranchOpInput,
   GitChangedEvent,
   GitCommitDetailRequest,
   GitCommitInput,
   GitCommitOpInput,
+  GitCompareRefsRequest,
   GitConflictActionInput,
   GitConflictResolveSideInput,
   GitCredentialDeleteInput,
   GitCredentialSaveInput,
   GitDiscardInput,
   GitDispatchAgentInput,
+  GitFetchAllInput,
+  GitFetchAllProgressEvent,
   GitIgnoreInput,
   GitLogRequest,
   GitMergeIntegrationInput,
@@ -494,6 +499,10 @@ const api: AgentDeckApi = {
     stashOp: (input: GitStashOpInput) => invoke('git-ui:stash-op', input),
     commitOp: (input: GitCommitOpInput) => invoke('git-ui:commit-op', input),
     applyHunk: (input: GitApplyHunkInput) => invoke('git-ui:apply-hunk', input),
+    applyLines: (input: GitApplyLinesInput) => invoke('git-ui:apply-lines', input),
+    compareRefs: (input: GitCompareRefsRequest) => invoke('git-ui:compare-refs', input),
+    blame: (input: GitBlameRequest) => invoke('git-ui:blame', input),
+    fetchAll: (input: GitFetchAllInput) => invoke('git-ui:fetch-all', input),
     ignoreFile: (input: GitIgnoreInput) => invoke('git-ui:ignore-file', input),
     revealFile: (input: GitRevealFileInput) => invoke('git-ui:reveal-file', input),
     credentialList: () => invoke('git-ui:credential-list'),
@@ -508,6 +517,11 @@ const api: AgentDeckApi = {
       const handler = (_event: Electron.IpcRendererEvent, event: GitChangedEvent) => cb(event)
       ipcRenderer.on('git-ui:changed', handler)
       return () => ipcRenderer.removeListener('git-ui:changed', handler)
+    },
+    onFetchAllProgress: (cb: (event: GitFetchAllProgressEvent) => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, event: GitFetchAllProgressEvent) => cb(event)
+      ipcRenderer.on('git-ui:fetch-all-progress', handler)
+      return () => ipcRenderer.removeListener('git-ui:fetch-all-progress', handler)
     }
   },
   onNavigate: (cb: (view: string) => void) => {

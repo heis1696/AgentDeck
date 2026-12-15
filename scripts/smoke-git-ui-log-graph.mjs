@@ -63,7 +63,7 @@ try {
     bundle: true, platform: 'node', format: 'cjs', outfile
   })
   const load = createRequire(import.meta.url)
-  const { GitWorkbenchService, parseGitLogOutput, computeCommitLanes, parsePorcelainV2Z } = load(outfile)
+  const { GitWorkbenchService, parseGitLogOutput, computeCommitLanes, parsePorcelainV2Z, parseGitBlamePorcelain } = load(outfile)
   assert.equal(typeof GitWorkbenchService, 'function')
   assert.equal(typeof parseGitLogOutput, 'function')
   assert.equal(typeof computeCommitLanes, 'function')
@@ -1133,6 +1133,183 @@ try {
   const failedOpen = await service.revealFile({ dir: fileOpsRepo, file: 'unchanged.txt', open: true })
   code(failedOpen, 'git-failed')
   assert.equal(failedOpen.error, openError)
+
+  console.log('[21] 阶段 3：compareRefs（两点/三点/重命名/无共同祖先）、--follow 文件演进与轻量 blame')
+  // 21.1 纯函数 parseGitBlamePorcelain（SHA 缓存复用 + 全 0 未提交行）
+  const sampleSha1 = '1'.repeat(40)
+  const sampleZero = '0'.repeat(40)
+  const samplePorcelain = [
+    `${sampleSha1} 1 1 2`,
+    'author Alice',
+    'author-mail <alice@example.invalid>',
+    'author-time 1765700000',
+    'author-tz +0800',
+    'summary first commit',
+    'filename src/old.ts',
+    '\tconst a = 1',
+    `${sampleSha1} 2 2`,
+    '\tconst b = 2',
+    `${sampleZero} 3 3 1`,
+    'author Not Committed Yet',
+    'author-mail <not.committed.yet>',
+    'author-time 1765700100',
+    'summary Version of file',
+    'filename src/new.ts',
+    '\tconst c = 3'
+  ].join('\n') + '\n'
+  const parsedBlame = parseGitBlamePorcelain(samplePorcelain)
+  assert.equal(parsedBlame.length, 3)
+  assert.equal(parsedBlame[0].author, 'Alice')
+  assert.equal(parsedBlame[0].authorEmail, 'alice@example.invalid')
+  assert.equal(parsedBlame[0].summary, 'first commit')
+  assert.equal(parsedBlame[0].filename, 'src/old.ts')
+  assert.equal(parsedBlame[0].content, 'const a = 1')
+  assert.equal(parsedBlame[1].author, 'Alice', '第二次出现同 SHA 必须复用缓存元数据')
+  assert.equal(parsedBlame[1].summary, 'first commit')
+  assert.equal(parsedBlame[1].line, 2)
+  assert.equal(parsedBlame[2].uncommitted, true)
+  assert.equal(parsedBlame[2].shortHash, '未提交')
+  assert.equal(parsedBlame[2].content, 'const c = 3')
+
+  // 21.2 真实仓测试 compareRefs（三点 vs 两点、重命名、二进制、无共同祖先）
+  const stage3Repo = path.join(temp, 'stage3-repo')
+  initRepo(stage3Repo)
+  const origRecent = service
+  const s3Service = new GitWorkbenchService({
+    userData: temp,
+    recentDirs: () => [stage3Repo],
+    openPath: async () => '',
+    showItemInFolder: () => {},
+    trashItem: async file => fs.promises.unlink(file),
+    store: { list: () => [], get: () => undefined },
+    issueStore: { get: () => undefined },
+    runner: {},
+    ai: { agents: [], presets: [] }
+  })
+  try {
+    write(stage3Repo, 'evolve-old.txt', 'alpha\nbeta\ngamma\n')
+    write(stage3Repo, 'shared.txt', 'line-base-1\nline-base-2\nline-base-3\nline-base-4\nline-base-5\n')
+    addCommit(stage3Repo, 's3 base', { author: 'Alice <alice@example.invalid>' })
+    const s3Base = rev(stage3Repo, 'HEAD')
+
+    write(stage3Repo, 'evolve-old.txt', 'alpha\nbeta-edited\ngamma\n')
+    addCommit(stage3Repo, 'edit before rename', { author: 'Bob <bob@example.invalid>' })
+    const s3EditOld = rev(stage3Repo, 'HEAD')
+
+    git(stage3Repo, 'mv', 'evolve-old.txt', 'evolve-new.txt')
+    addCommit(stage3Repo, 'rename evolve file', { author: 'Alice <alice@example.invalid>' })
+    const s3Rename = rev(stage3Repo, 'HEAD')
+
+    write(stage3Repo, 'evolve-new.txt', 'alpha\nbeta-edited\ngamma\ndelta\n')
+    addCommit(stage3Repo, 'append after rename', { author: 'Carol <carol@example.invalid>' })
+    const s3AfterRename = rev(stage3Repo, 'HEAD')
+
+    // 建分叉分支 feature-s3（重命名 shared.txt + 加二进制）与 main 各自推进
+    git(stage3Repo, 'checkout', '-qb', 'feature-s3')
+    git(stage3Repo, 'mv', 'shared.txt', 'shared-moved.txt')
+    write(stage3Repo, 'shared-moved.txt', 'line-base-1\nline-base-2\nline-base-3\nline-base-4\nline-base-5\nfrom-feature\n')
+    write(stage3Repo, 'asset.bin', Buffer.from([0x00, 0x01, 0x02, 0xff]))
+    addCommit(stage3Repo, 'feature work')
+    const s3Feat = rev(stage3Repo, 'HEAD')
+
+    git(stage3Repo, 'checkout', '-q', 'main')
+    write(stage3Repo, 'main-only.txt', 'only on main\n')
+    addCommit(stage3Repo, 'main advance')
+    const s3Main = rev(stage3Repo, 'HEAD')
+
+    // 三点对比（共同祖先）：不应包含 main-only.txt，应含重命名与二进制
+    const cmp3 = data(await s3Service.compareRefs({ dir: stage3Repo, baseRef: 'main', targetRef: 'feature-s3', mode: 'three-dot' }))
+    assert.equal(cmp3.effectiveMode, 'three-dot')
+    assert.equal(cmp3.baseSha, s3Main)
+    assert.equal(cmp3.targetSha, s3Feat)
+    assert.equal(cmp3.mergeBaseSha, s3AfterRename)
+    assert.equal(cmp3.aheadCount, 1)
+    assert.equal(cmp3.behindCount, 1)
+    assert.ok(!cmp3.files.some(f => f.path === 'main-only.txt'), '三点对比不得混入基准分支后续改动')
+    const movedEntry = cmp3.files.find(f => f.path === 'shared-moved.txt')
+    assert.ok(movedEntry && movedEntry.status === 'R' && movedEntry.origPath === 'shared.txt', '应识别重命名文件与旧路径')
+    assert.ok(cmp3.files.find(f => f.path === 'asset.bin')?.binary === true, '应识别二进制文件')
+
+    // 两点直接对比：应包含 main-only.txt（在 target 端被删除）
+    const cmp2 = data(await s3Service.compareRefs({ dir: stage3Repo, baseRef: 'main', targetRef: 'feature-s3', mode: 'two-dot' }))
+    assert.equal(cmp2.effectiveMode, 'two-dot')
+    assert.ok(cmp2.files.some(f => f.path === 'main-only.txt' && f.status === 'D'), '两点对比应展示基准独有文件差异')
+    const diff2 = data(await s3Service.diff({ dir: stage3Repo, file: 'main-only.txt', scope: 'range', baseRef: 'main', targetRef: 'feature-s3', compareMode: 'two-dot' }))
+    assert.ok(diff2.diff.includes('-only on main'), 'scope=range 支持 two-dot 直接差异')
+
+    // 无共同祖先（orphan 提交）自动降级为 two-dot 并附中文提示
+    const orphanBlob = execFileSync('git', ['-C', stage3Repo, 'hash-object', '-w', '--stdin'], { input: 'orphan\n', encoding: 'utf8' }).trim()
+    const orphanTree = execFileSync('git', ['-C', stage3Repo, 'mktree'], { input: `100644 blob ${orphanBlob}\torphan.txt\n`, encoding: 'utf8' }).trim()
+    const orphanSha = execFileSync('git', ['-C', stage3Repo, 'commit-tree', orphanTree], { input: 'orphan commit', encoding: 'utf8' }).trim()
+    const cmpOrphan = data(await s3Service.compareRefs({ dir: stage3Repo, baseRef: 'main', targetRef: orphanSha, mode: 'three-dot' }))
+    assert.equal(cmpOrphan.effectiveMode, 'two-dot')
+    assert.ok(cmpOrphan.note && /无共同祖先/.test(cmpOrphan.note))
+    assert.ok(cmpOrphan.files.some(f => f.path === 'orphan.txt' && f.status === 'A'))
+    code(await s3Service.compareRefs({ dir: stage3Repo, baseRef: 'main', targetRef: 'no-such-ref' }), 'not-found')
+
+    // 21.3 单文件演进历史 --follow（跨重命名追踪 + 每条记录携带当时路径）
+    const followLog = data(await s3Service.log({ dir: stage3Repo, scope: 'current', path: 'evolve-new.txt', follow: true }))
+    assert.deepEqual(hashesOf(followLog.commits), [s3AfterRename, s3Rename, s3EditOld, s3Base], '--follow 应完整追回重命名前后的全部 4 次提交')
+    assert.equal(followLog.commits[0].filePath, 'evolve-new.txt')
+    assert.equal(followLog.commits[1].fileStatus, 'R')
+    assert.equal(followLog.commits[1].fileOrigPath, 'evolve-old.txt')
+    assert.equal(followLog.commits[1].filePath, 'evolve-new.txt')
+    assert.equal(followLog.commits[2].filePath, 'evolve-old.txt')
+    assert.equal(followLog.commits[3].filePath, 'evolve-old.txt')
+    // 点击重命名前的历史提交，用记录的旧路径精确预览该提交 Diff
+    const oldCommitDiff = data(await s3Service.diff({ dir: stage3Repo, scope: 'commit', baseRef: s3EditOld, file: followLog.commits[2].filePath }))
+    assert.ok(oldCommitDiff.diff.includes('+beta-edited'))
+    // 关闭 follow 时仅看改名后的 2 条
+    const noFollowLog = data(await s3Service.log({ dir: stage3Repo, scope: 'current', path: 'evolve-new.txt', follow: false }))
+    assert.equal(noFollowLog.commits.length, 2)
+
+    // 21.4 轻量 blame：工作区含未提交行、历史 ref、-w 忽略空白、二进制与大文件截断、未跟踪拒单
+    // 先制造一次纯空白修改提交
+    write(stage3Repo, 'evolve-new.txt', '  alpha\nbeta-edited\ngamma\ndelta\n')
+    addCommit(stage3Repo, 'whitespace tweak', { author: 'Spaces <spaces@example.invalid>' })
+    const s3SpaceSha = rev(stage3Repo, 'HEAD')
+    // 再添加一行工作区未提交修改
+    write(stage3Repo, 'evolve-new.txt', '  alpha\nbeta-edited\ngamma\ndelta\nlocal-uncommitted\n')
+    const blameWt = data(await s3Service.blame({ dir: stage3Repo, file: 'evolve-new.txt' }))
+    assert.equal(blameWt.binary, false)
+    assert.equal(blameWt.truncated, false)
+    assert.equal(blameWt.lines.length, 5)
+    assert.equal(blameWt.lines[0].author, 'Spaces')
+    assert.equal(blameWt.lines[0].commitSha, s3SpaceSha)
+    assert.equal(blameWt.lines[1].author, 'Bob')
+    assert.equal(blameWt.lines[1].filename, 'evolve-old.txt')
+    assert.equal(blameWt.lines[3].author, 'Carol')
+    assert.equal(blameWt.lines[4].uncommitted, true)
+    assert.equal(blameWt.lines[4].content, 'local-uncommitted')
+
+    // -w 忽略空白变更：第 1 行应归属原逻辑作者 Alice（s3Base）而非 Spaces
+    const blameIgnoreWs = data(await s3Service.blame({ dir: stage3Repo, file: 'evolve-new.txt', ref: s3SpaceSha, ignoreWhitespace: true }))
+    assert.equal(blameIgnoreWs.ignoreWhitespace, true)
+    assert.equal(blameIgnoreWs.lines[0].commitSha, s3Base)
+    assert.equal(blameIgnoreWs.lines[0].author, 'Alice')
+
+    // 二进制文件优雅降级（不 OOM / 不报错）
+    const blameBin = data(await s3Service.blame({ dir: stage3Repo, file: 'asset.bin', ref: s3Feat }))
+    assert.equal(blameBin.binary, true)
+    assert.deepEqual(blameBin.lines, [])
+
+    // 大文件安全截断（300 行配 maxLines: 40）
+    write(stage3Repo, 'long.txt', Array.from({ length: 300 }, (_, i) => `row-${i + 1}`).join('\n') + '\n')
+    addCommit(stage3Repo, 'add long file')
+    const blameLong = data(await s3Service.blame({ dir: stage3Repo, file: 'long.txt', maxLines: 40 }))
+    assert.equal(blameLong.truncated, true)
+    assert.equal(blameLong.totalLines, 300)
+    assert.equal(blameLong.lines.length, 40)
+    assert.ok(blameLong.note && /截断/.test(blameLong.note))
+
+    // 未跟踪文件优雅拒绝
+    write(stage3Repo, 'untracked-blame.txt', 'hello\n')
+    code(await s3Service.blame({ dir: stage3Repo, file: 'untracked-blame.txt' }), 'unsupported')
+  } finally {
+    s3Service.dispose()
+    void origRecent
+  }
+
   console.log('Git UI log-graph smoke passed')
 } finally {
   service?.dispose()

@@ -21,12 +21,13 @@ export interface ReadContext {
   managedTask?: GitWorkbenchStatus['managedTask']
   conflictKind?: GitConflictKind
   pendingIntegrationCount: number
-  git: (args: string[], opts?: { maxBytes?: number }) => Promise<{
+  git: (args: string[], opts?: { maxBytes?: number; captureBuffer?: boolean }) => Promise<{
     ok: boolean
     stdout: string
     stderr: string
     truncated: boolean
     code: number | null
+    stdoutBuffer?: Buffer
   }>
 }
 

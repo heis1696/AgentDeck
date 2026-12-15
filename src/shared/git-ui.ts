@@ -138,6 +138,8 @@ export interface GitWorkbenchStatus {
 
 export type GitDiffScope = 'unstaged' | 'staged' | 'untracked' | 'commit' | 'range'
 
+export type GitCompareMode = 'three-dot' | 'two-dot'
+
 export interface GitUiDiffRequest {
   dir: string
   file: string
@@ -146,6 +148,8 @@ export interface GitUiDiffRequest {
   baseRef?: string
   /** scope='range' 时目标 ref/SHA */
   targetRef?: string
+  /** scope='range' 时可选：'three-dot'（默认，共同祖先）| 'two-dot'（两端直接差异） */
+  compareMode?: GitCompareMode
 }
 
 export interface GitUiDiffData {
@@ -332,6 +336,7 @@ export type GitDispatchAgentAction =
   | 'review-changes'
   | 'explain-commit'
   | 'split-commits'
+  | 'summarize-compare'
 
 export interface GitDispatchAgentInput {
   dir: string
@@ -346,6 +351,8 @@ export interface GitDispatchAgentInput {
   sourceBranch?: string
   targetBranch?: string
   commitSha?: string
+  /** action='summarize-compare' 时的对比模式 */
+  compareMode?: GitCompareMode
   /** 关联的原任务 ID（例如解集成分支冲突时） */
   relatedTaskId?: string
 }
@@ -405,6 +412,12 @@ export interface GitLogCommit {
   authorEmail: string
   authorDate: string
   refs: GitCommitRef[]
+  /** 单文件演进历史（path + --follow）中该提交下文件当时的路径 */
+  filePath?: string
+  /** 若该提交发生了重命名/复制，记录变更前的旧路径 */
+  fileOrigPath?: string
+  /** 单文件历史中该提交对该文件的变更状态码（A / M / D / R / C） */
+  fileStatus?: string
 }
 
 export interface GitLogRequest {
@@ -421,6 +434,8 @@ export interface GitLogRequest {
   query?: string
   author?: string
   path?: string
+  /** 配合 path 使用：是否启用 --follow 追踪文件重命名历史（传入 path 时默认 true） */
+  follow?: boolean
 }
 
 export interface GitLogData {
@@ -562,6 +577,131 @@ export interface GitApplyHunkData {
   hunkIndex: number
 }
 
+/* ============================================================
+   阶段 3 增量契约（行级暂存 / 双 Ref 对比 / 轻量 Blame / 批量 Fetch）
+   ============================================================ */
+
+export interface GitApplyLinesInput {
+  dir: string
+  file: string
+  scope: 'unstaged' | 'staged'
+  action: GitHunkAction
+  hunkIndex: number
+  /** Hunk 体内 0-based 变更行索引（不含 @@ 头与 \ No newline 行） */
+  lineIndices: number[]
+  expectedHunkHeader?: string
+  expectedHunkHash: string
+  expectedHeadSha?: string
+  expectedBranch?: string
+}
+
+export interface GitApplyLinesData {
+  file: string
+  action: GitHunkAction
+  hunkIndex: number
+  appliedLines: number
+}
+
+export interface GitCompareRefsRequest {
+  dir: string
+  baseRef: string
+  targetRef: string
+  /** 'three-dot' (base...target 共同祖先，默认) | 'two-dot' (base..target 直接对比) */
+  mode?: GitCompareMode
+}
+
+export interface GitCompareRefsData {
+  baseRef: string
+  targetRef: string
+  baseSha: string
+  targetSha: string
+  mergeBaseSha?: string
+  mode: GitCompareMode
+  effectiveMode: GitCompareMode
+  aheadCount: number
+  behindCount: number
+  totalAdditions: number
+  totalDeletions: number
+  files: GitCommitFileChange[]
+  truncatedFiles?: boolean
+  note?: string
+}
+
+export interface GitBlameRequest {
+  dir: string
+  file: string
+  /** 可选：指定提交 SHA / Ref；省略则追溯当前工作区（包含未提交行） */
+  ref?: string
+  /** 忽略空白差异 (-w) */
+  ignoreWhitespace?: boolean
+  /** 最大返回行数（默认 2000，上限 5000） */
+  maxLines?: number
+}
+
+export interface GitBlameLine {
+  commitSha: string
+  shortHash: string
+  author: string
+  authorEmail?: string
+  authorTime: number
+  summary: string
+  origLine: number
+  line: number
+  content: string
+  filename?: string
+  uncommitted?: boolean
+}
+
+export interface GitBlameData {
+  file: string
+  ref?: string
+  ignoreWhitespace: boolean
+  binary: boolean
+  truncated: boolean
+  totalLines: number
+  lines: GitBlameLine[]
+  note?: string
+}
+
+export interface GitFetchAllInput {
+  dirs: string[]
+  /** 并发上限（默认 3，范围 1..5） */
+  concurrency?: number
+  opId?: string
+}
+
+export interface GitFetchAllItemResult {
+  repoDir: string
+  name: string
+  ok: boolean
+  code?: GitUiErrorCode
+  summary?: string
+  error?: string
+  authRequired?: boolean
+  authHost?: string
+  cancelled?: boolean
+  durationMs: number
+  repo?: GitRepoSummaryItem
+}
+
+export interface GitFetchAllData {
+  total: number
+  succeeded: number
+  failed: number
+  cancelled: number
+  results: GitFetchAllItemResult[]
+}
+
+export interface GitFetchAllProgressEvent {
+  opId: string
+  repoDir: string
+  name: string
+  phase: 'started' | 'done'
+  completed: number
+  total: number
+  result?: GitFetchAllItemResult
+}
+
 export interface GitIgnoreInput {
   dir: string
   patterns: string[]
@@ -651,6 +791,10 @@ export interface GitUiBridge {
   stashOp: (input: GitStashOpInput) => Promise<GitUiResult<GitStashOpData>>
   commitOp: (input: GitCommitOpInput) => Promise<GitUiResult<GitCommitOpData>>
   applyHunk: (input: GitApplyHunkInput) => Promise<GitUiResult<GitApplyHunkData>>
+  applyLines?: (input: GitApplyLinesInput) => Promise<GitUiResult<GitApplyLinesData>>
+  compareRefs?: (input: GitCompareRefsRequest) => Promise<GitUiResult<GitCompareRefsData>>
+  blame?: (input: GitBlameRequest) => Promise<GitUiResult<GitBlameData>>
+  fetchAll?: (input: GitFetchAllInput) => Promise<GitUiResult<GitFetchAllData>>
   ignoreFile: (input: GitIgnoreInput) => Promise<GitUiResult<GitIgnoreData>>
   revealFile: (input: GitRevealFileInput) => Promise<GitUiResult<GitRevealFileData>>
   credentialList?: () => Promise<GitUiResult<GitCredentialListData>>
@@ -658,6 +802,7 @@ export interface GitUiBridge {
   credentialDelete?: (input: GitCredentialDeleteInput) => Promise<GitUiResult<{ deleted: boolean }>>
   onOutput: (cb: (entry: GitOutputEntry) => void) => () => void
   onChanged: (cb: (event: GitChangedEvent) => void) => () => void
+  onFetchAllProgress?: (cb: (event: GitFetchAllProgressEvent) => void) => () => void
 }
 
 /* ============================================================
@@ -853,12 +998,18 @@ export interface SideBySideRow {
   hunkText?: string
   /** kind='hunk' 时的 0-based hunk 索引（供块级暂存/取消暂存/丢弃使用） */
   hunkIndex?: number
+  /** kind='pair' 时所属的 0-based hunk 索引（供行级勾选使用） */
+  lineHunkIndex?: number
   oldNo?: number
   oldText?: string
   oldKind: SideBySideCellKind
+  /** kind='pair' 且 oldKind='del' 时，在当前 hunk 内的 0-based 变更行索引 */
+  oldLineIndex?: number
   newNo?: number
   newText?: string
   newKind: SideBySideCellKind
+  /** kind='pair' 且 newKind='add' 时，在当前 hunk 内的 0-based 变更行索引 */
+  newLineIndex?: number
 }
 
 /**
@@ -876,7 +1027,8 @@ export function splitDiffLines(diff: string): string[] {
  * 将 unified diff 转为左右分栏对齐行模型：
  * - 连续的删除段与紧随其后的新增段按索引成对并排展示，短侧补 empty 占位；
  * - 上下文行双侧同时展示；
- * - 忽略 diff --git / index / --- / +++ 元数据头，保留 @@ hunk 锚点。
+ * - 忽略 diff --git / index / --- / +++ 元数据头，保留 @@ hunk 锚点；
+ * - 为每条变更行标注与 patch.ts 严格对齐的 hunk 内 0-based 行索引。
  */
 export function buildSideBySideDiff(diff: string): SideBySideRow[] {
   if (!diff) return []
@@ -886,8 +1038,10 @@ export function buildSideBySideDiff(diff: string): SideBySideRow[] {
   let oldNo = 0
   let newNo = 0
   let hunkIndex = 0
-  let delBuf: Array<{ no: number; text: string }> = []
-  let addBuf: Array<{ no: number; text: string }> = []
+  let currentHunk = -1
+  let hunkLineIdx = 0
+  let delBuf: Array<{ no: number; text: string; lineIndex: number }> = []
+  let addBuf: Array<{ no: number; text: string; lineIndex: number }> = []
 
   const flushChanges = () => {
     if (!delBuf.length && !addBuf.length) return
@@ -897,8 +1051,9 @@ export function buildSideBySideDiff(diff: string): SideBySideRow[] {
       const a = addBuf[i]
       rows.push({
         kind: 'pair',
-        ...(d ? { oldNo: d.no, oldText: d.text, oldKind: 'del' as const } : { oldKind: 'empty' as const }),
-        ...(a ? { newNo: a.no, newText: a.text, newKind: 'add' as const } : { newKind: 'empty' as const })
+        ...(currentHunk >= 0 ? { lineHunkIndex: currentHunk } : {}),
+        ...(d ? { oldNo: d.no, oldText: d.text, oldKind: 'del' as const, oldLineIndex: d.lineIndex } : { oldKind: 'empty' as const }),
+        ...(a ? { newNo: a.no, newText: a.text, newKind: 'add' as const, newLineIndex: a.lineIndex } : { newKind: 'empty' as const })
       })
     }
     delBuf = []
@@ -911,6 +1066,8 @@ export function buildSideBySideDiff(diff: string): SideBySideRow[] {
       flushChanges()
       oldNo = Number(hunk[1])
       newNo = Number(hunk[2])
+      currentHunk = hunkIndex
+      hunkLineIdx = 0
       rows.push({ kind: 'hunk', hunkText: raw, hunkIndex: hunkIndex++, oldKind: 'empty', newKind: 'empty' })
       continue
     }
@@ -930,20 +1087,24 @@ export function buildSideBySideDiff(diff: string): SideBySideRow[] {
       || raw.startsWith('Binary files')
       || raw.startsWith('\\ No newline')
     ) {
+      if (raw.startsWith('diff --')) currentHunk = -1
       continue
     }
+    if (currentHunk < 0) continue
     if (raw.startsWith('-')) {
-      delBuf.push({ no: oldNo++, text: raw.slice(1) })
+      delBuf.push({ no: oldNo++, text: raw.slice(1), lineIndex: hunkLineIdx++ })
       continue
     }
     if (raw.startsWith('+')) {
-      addBuf.push({ no: newNo++, text: raw.slice(1) })
+      addBuf.push({ no: newNo++, text: raw.slice(1), lineIndex: hunkLineIdx++ })
       continue
     }
     flushChanges()
+    hunkLineIdx++
     const text = raw.startsWith(' ') ? raw.slice(1) : raw
     rows.push({
       kind: 'pair',
+      ...(currentHunk >= 0 ? { lineHunkIndex: currentHunk } : {}),
       oldNo: oldNo++,
       oldText: text,
       oldKind: 'ctx',
@@ -1182,4 +1343,89 @@ export function computeCommitLanes(commits: readonly Pick<GitLogCommit, 'hash' |
   }
 
   return rows
+}
+
+/* ============================================================
+   Git Blame (--porcelain) 纯解析函数（主进程、渲染层、smoke 共用）
+   ============================================================ */
+
+const ZERO_COMMIT_SHA = /^0{40}(?:0{24})?$/
+
+/**
+ * 解析 `git blame --porcelain` 输出为结构化逐行追溯记录。
+ * 同一提交 SHA 多次出现时自动复用首次解析的作者/时间/摘要缓存。
+ */
+export function parseGitBlamePorcelain(raw: string): GitBlameLine[] {
+  if (!raw) return []
+  const rawLines = raw.split('\n')
+  if (rawLines.length && rawLines[rawLines.length - 1] === '') rawLines.pop()
+
+  type CachedCommit = {
+    author: string
+    authorEmail?: string
+    authorTime: number
+    summary: string
+    filename?: string
+  }
+  const cache = new Map<string, CachedCommit>()
+  const result: GitBlameLine[] = []
+  let i = 0
+
+  while (i < rawLines.length) {
+    const header = rawLines[i].replace(/\r$/, '')
+    const match = /^([0-9a-f]{40}|[0-9a-f]{64}) (\d+) (\d+)(?: \d+)?$/i.exec(header)
+    if (!match) {
+      i++
+      continue
+    }
+    const commitSha = match[1].toLowerCase()
+    const origLine = Number(match[2])
+    const line = Number(match[3])
+    const uncommitted = ZERO_COMMIT_SHA.test(commitSha)
+    const meta: CachedCommit = cache.get(commitSha)
+      ? { ...cache.get(commitSha)! }
+      : { author: uncommitted ? '未提交改动' : '', authorTime: 0, summary: uncommitted ? '当前工作区尚未提交的修改' : '' }
+    i++
+
+    let content = ''
+    let gotContent = false
+    while (i < rawLines.length) {
+      const current = rawLines[i]
+      if (current.startsWith('\t')) {
+        content = current.slice(1).replace(/\r$/, '')
+        gotContent = true
+        i++
+        break
+      }
+      const cleaned = current.replace(/\r$/, '')
+      if (cleaned.startsWith('author ')) meta.author = cleaned.slice('author '.length)
+      else if (cleaned.startsWith('author-mail ')) meta.authorEmail = cleaned.slice('author-mail '.length).replace(/^<|>$/g, '')
+      else if (cleaned.startsWith('author-time ')) meta.authorTime = Number(cleaned.slice('author-time '.length)) || 0
+      else if (cleaned.startsWith('summary ')) meta.summary = cleaned.slice('summary '.length)
+      else if (cleaned.startsWith('filename ')) meta.filename = cleaned.slice('filename '.length)
+      i++
+    }
+
+    if (!gotContent) break
+    if (uncommitted) {
+      meta.author = '未提交改动'
+      meta.summary = '当前工作区尚未提交的修改'
+    }
+    cache.set(commitSha, meta)
+    result.push({
+      commitSha,
+      shortHash: uncommitted ? '未提交' : commitSha.slice(0, 7),
+      author: meta.author || '未知作者',
+      ...(meta.authorEmail && !uncommitted ? { authorEmail: meta.authorEmail } : {}),
+      authorTime: meta.authorTime,
+      summary: meta.summary,
+      origLine,
+      line,
+      content,
+      ...(meta.filename ? { filename: meta.filename } : {}),
+      ...(uncommitted ? { uncommitted: true } : {})
+    })
+  }
+
+  return result
 }

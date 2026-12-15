@@ -1,0 +1,476 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>AgentDeck 内置 Git 工作台 — v5 阶段 3 视觉与交互基准原型</title>
+<style>
+  :root {
+    --bg: #0b0b0e;
+    --bg-raised: #111115;
+    --bg-inset: #09090c;
+    --bg-hover: #1b1b22;
+    --bg-selected: #1d2030;
+    --bg-overlay: #16161b;
+    --border: rgba(255,255,255,.08);
+    --border-strong: rgba(255,255,255,.155);
+    --border-subtle: rgba(255,255,255,.048);
+    --text: #f3f4f7;
+    --text-dim: #9ca3b3;
+    --text-faint: #6b7282;
+    --accent: #748ffc;
+    --accent-hover: #8ca4ff;
+    --accent-ink: #070b1d;
+    --accent-soft: rgba(116,143,252,.15);
+    --nav-active-border: rgba(116,143,252,.28);
+    --violet: #a78bfa;
+    --violet-soft: rgba(167,139,250,.15);
+    --violet-line: rgba(167,139,250,.36);
+    --status-running: #2dd4bf;
+    --status-running-bg: rgba(45,212,191,.14);
+    --status-running-fg: #5eead4;
+    --status-queued-bg: rgba(245,158,11,.14);
+    --status-queued-fg: #fcd34d;
+    --status-done-bg: rgba(52,211,153,.13);
+    --status-done-fg: #6ee7b7;
+    --status-failed-bg: rgba(248,113,113,.15);
+    --status-failed-fg: #fca5a5;
+    --diff-add-bg: rgba(52,211,153,.14);
+    --diff-add-fg: #6ee7b7;
+    --diff-del-bg: rgba(248,113,113,.15);
+    --diff-del-fg: #fda4af;
+    --shadow-pop: 0 20px 48px rgba(0,0,0,.56);
+    --radius-sm: 7px;
+    --radius-md: 10px;
+    --font-sans: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+    --font-mono: "Cascadia Code", Consolas, monospace;
+  }
+  [data-theme="light"] {
+    --bg: #fafaf7;
+    --bg-raised: #ffffff;
+    --bg-inset: #f2f2ed;
+    --bg-hover: #f0f0ea;
+    --bg-selected: #ebeef9;
+    --bg-overlay: #ffffff;
+    --border: rgba(22,22,26,.085);
+    --border-strong: rgba(22,22,26,.17);
+    --border-subtle: rgba(22,22,26,.05);
+    --text: #16161a;
+    --text-dim: #52535e;
+    --text-faint: #7d7f8b;
+    --accent: #4c62e8;
+    --accent-hover: #3545d6;
+    --accent-ink: #ffffff;
+    --accent-soft: rgba(67,83,229,.10);
+    --nav-active-border: rgba(76,98,232,.24);
+    --violet: #7c3aed;
+    --violet-soft: rgba(124,58,237,.10);
+    --violet-line: rgba(124,58,237,.32);
+    --status-running: #0d9488;
+    --status-running-bg: rgba(13,148,136,.11);
+    --status-running-fg: #0f766e;
+    --status-queued-bg: rgba(180,83,9,.10);
+    --status-queued-fg: #92400e;
+    --status-done-bg: rgba(21,128,61,.10);
+    --status-done-fg: #166534;
+    --status-failed-bg: rgba(220,38,38,.10);
+    --status-failed-fg: #b91c1c;
+    --diff-add-bg: rgba(21,128,61,.11);
+    --diff-add-fg: #166534;
+    --diff-del-bg: rgba(220,38,38,.11);
+    --diff-del-fg: #b91c1c;
+    --shadow-pop: 0 20px 44px rgba(15,23,42,.15);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 13px/1.45 var(--font-sans); overflow: hidden; }
+  .demo-bar {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 6px 14px; background: var(--bg-inset); border-bottom: 1px solid var(--border);
+    font-size: 12px; color: var(--text-dim);
+  }
+  .demo-bar strong { color: var(--text); }
+  .shell { display: flex; flex-direction: column; height: calc(100vh - 40px); min-height: 0; }
+  .btn, .select, .input {
+    height: 28px; padding: 0 9px; border-radius: var(--radius-sm);
+    border: 1px solid var(--border); background: var(--bg-inset); color: var(--text);
+    font: inherit; font-size: 12px; display: inline-flex; align-items: center; gap: 5px;
+    cursor: pointer; white-space: nowrap; transition: background .12s, border-color .12s;
+  }
+  .btn:hover:not(:disabled), .select:hover { background: var(--bg-hover); border-color: var(--border-strong); }
+  .btn-ghost { background: transparent; border-color: transparent; color: var(--text-dim); }
+  .btn-ghost:hover { color: var(--text); background: var(--bg-hover); }
+  .btn-primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; font-weight: 600; }
+  .btn-primary:hover { background: var(--accent-hover); }
+  .btn-ai { background: var(--violet-soft); color: var(--violet); border-color: var(--violet-line); font-weight: 500; }
+  .btn-danger { color: var(--status-failed-fg); }
+  .btn-danger:hover { background: var(--status-failed-bg); border-color: transparent; }
+  .btn-sm { height: 24px; padding: 0 8px; font-size: 11.5px; }
+  .btn[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); border-color: var(--nav-active-border); }
+  .pill { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 99px; font-size: 11px; font-weight: 600; }
+  .pill-accent { background: var(--accent-soft); color: var(--accent); }
+  .pill-ok { background: var(--status-done-bg); color: var(--status-done-fg); }
+  .pill-warn { background: var(--status-queued-bg); color: var(--status-queued-fg); }
+  .pill-err { background: var(--status-failed-bg); color: var(--status-failed-fg); }
+  .pill-run { background: var(--status-running-bg); color: var(--status-running-fg); }
+  .mono { font-family: var(--font-mono); font-size: 12px; }
+  .dim { color: var(--text-dim); font-size: 12px; }
+  .faint { color: var(--text-faint); font-size: 11.5px; }
+  .spacer { flex: 1; }
+
+  .stage { flex: 1; min-height: 0; overflow: auto; padding: 14px; display: none; flex-direction: column; gap: 12px; }
+  .stage.active { display: flex; }
+
+  /* 模块卡片容器 */
+  .card {
+    display: flex; flex-direction: column; min-height: 0;
+    background: var(--bg-raised); border: 1px solid var(--border); border-radius: var(--radius-md); overflow: hidden;
+  }
+  .bar {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 8px 12px; background: var(--bg-raised); border-bottom: 1px solid var(--border);
+  }
+
+  /* 1. 行级暂存 Diff */
+  .diff-table { width: 100%; border-collapse: collapse; font: 12px/1.65 var(--font-mono); background: var(--bg-inset); }
+  .diff-table td { padding: 0 8px; vertical-align: top; white-space: pre; }
+  .diff-table td + td { border-left: 1px solid var(--border-strong); }
+  .diff-hunk { background: var(--accent-soft); color: var(--accent); padding: 4px 10px !important; border-block: 1px solid var(--border); }
+  .hunk-bar { display: flex; align-items: center; gap: 8px; font-family: var(--font-mono); }
+  .hunk-acts { margin-left: auto; display: inline-flex; gap: 5px; font-family: var(--font-sans); align-items: center; }
+  .diff-cell-add { background: var(--diff-add-bg); color: var(--diff-add-fg); }
+  .diff-cell-del { background: var(--diff-del-bg); color: var(--diff-del-fg); }
+  .diff-cell-empty { background: var(--bg-raised); }
+  .diff-cell-selected { box-shadow: inset 3px 0 0 var(--accent); background: color-mix(in srgb, var(--accent) 22%, var(--bg-inset)); }
+  .ln-btn {
+    display: inline-flex; align-items: center; justify-content: flex-end; gap: 4px;
+    min-width: 56px; padding-right: 8px; color: var(--text-faint); user-select: none; cursor: pointer;
+  }
+  .ln-check {
+    width: 13px; height: 13px; border-radius: 3px; border: 1px solid var(--border-strong);
+    display: inline-flex; align-items: center; justify-content: center; font-size: 10px;
+    background: var(--bg-raised); color: transparent; flex: none;
+  }
+  .ln-btn.checked .ln-check { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 700; }
+
+  /* 2. 双 Ref 对比面板 */
+  .compare-bar {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 8px 12px; background: var(--bg-raised); border-bottom: 1px solid var(--border);
+  }
+  .segmented {
+    display: inline-flex; align-items: center; gap: 2px; padding: 2px;
+    background: var(--bg-inset); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  }
+  .segmented .btn { height: 24px; border-color: transparent; background: transparent; }
+  .segmented .btn[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
+  .compare-files { display: flex; flex-direction: column; padding: 6px; gap: 2px; background: var(--bg); }
+  .file-row {
+    display: grid; grid-template-columns: 22px minmax(0,1fr) auto; align-items: center; gap: 8px;
+    height: 30px; padding: 0 8px; border-radius: 6px; cursor: pointer;
+  }
+  .file-row:hover { background: var(--bg-hover); }
+  .file-row.selected { background: var(--bg-selected); box-shadow: inset 2px 0 0 var(--accent); }
+  .st { width: 19px; height: 19px; border-radius: 5px; display: inline-flex; align-items: center; justify-content: center; font: 700 11px var(--font-mono); }
+  .st-M { background: var(--status-queued-bg); color: var(--status-queued-fg); }
+  .st-R { background: var(--accent-soft); color: var(--accent); }
+  .st-A { background: var(--status-done-bg); color: var(--status-done-fg); }
+
+  /* 3. 轻量 Blame 视图 */
+  .blame-table { width: 100%; border-collapse: collapse; font: 12px/1.65 var(--font-mono); background: var(--bg-inset); }
+  .blame-row td { padding: 0 8px; vertical-align: middle; border-bottom: 1px solid transparent; }
+  .blame-row.group-start td { border-top: 1px solid var(--border-subtle); }
+  .blame-row:hover { background: var(--bg-hover); }
+  .blame-meta {
+    width: 256px; max-width: 256px; padding: 0 10px 0 0 !important;
+    border-right: 1px solid var(--border); background: var(--bg-raised);
+    font-family: var(--font-sans); font-size: 11.5px; color: var(--text-dim); white-space: nowrap;
+  }
+  .blame-meta-inner { display: flex; align-items: center; gap: 6px; height: 24px; overflow: hidden; }
+  .blame-heat { width: 4px; align-self: stretch; flex: none; background: var(--accent); }
+  .blame-heat.h4 { opacity: 1; }
+  .blame-heat.h3 { opacity: .68; }
+  .blame-heat.h2 { opacity: .40; }
+  .blame-heat.h1 { opacity: .18; }
+  .blame-sha {
+    padding: 0 4px; border-radius: 4px; border: 0; background: transparent;
+    color: var(--accent); font: 600 11px var(--font-mono); cursor: pointer;
+  }
+  .blame-sha:hover { background: var(--accent-soft); }
+  .blame-ln { width: 48px; text-align: right; color: var(--text-faint); user-select: none; border-right: 1px solid var(--border-subtle); }
+  .blame-code { white-space: pre; color: var(--text); }
+
+  /* 4. 多仓库总览 + 批量 Fetch */
+  .repo-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+    gap: 10px; padding: 12px; background: var(--bg);
+  }
+  .repo-card {
+    display: flex; flex-direction: column; gap: 8px; padding: 12px;
+    background: var(--bg-raised); border: 1px solid var(--border); border-radius: var(--radius-md);
+    cursor: pointer; transition: border-color .14s, background .14s;
+  }
+  .repo-card:hover { border-color: var(--border-strong); background: var(--bg-hover); }
+  .repo-card.active { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent-soft); }
+  .repo-card-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .repo-card-title { font-weight: 600; font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .repo-card-path { font-family: var(--font-mono); font-size: 11px; color: var(--text-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .repo-badges { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+  .batch-bar {
+    display: flex; align-items: center; gap: 10px; padding: 8px 12px;
+    background: color-mix(in srgb, var(--accent) 12%, var(--bg-raised));
+    border-bottom: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+    font-size: 12px;
+  }
+  .batch-track { flex: 1; max-width: 240px; height: 6px; border-radius: 99px; background: var(--bg-inset); overflow: hidden; }
+  .batch-fill { height: 100%; width: 66%; background: var(--accent); border-radius: 99px; }
+</style>
+</head>
+<body>
+<div class="demo-bar">
+  <strong>Git 工作台 v5（阶段 3 原型）</strong>
+  <button class="btn btn-sm" aria-pressed="true" onclick="showTab('lines', this)">1. 行级暂存/丢弃</button>
+  <button class="btn btn-sm" aria-pressed="false" onclick="showTab('compare', this)">2. 任意双 Ref 对比</button>
+  <button class="btn btn-sm" aria-pressed="false" onclick="showTab('blame', this)">3. 文件重命名演进 &amp; Blame</button>
+  <button class="btn btn-sm" aria-pressed="false" onclick="showTab('repos', this)">4. 多仓总览 &amp; 批量检查</button>
+  <div class="spacer"></div>
+  <button class="btn btn-sm" onclick="toggleTheme()">切换明/暗主题</button>
+</div>
+
+<div class="shell">
+  <!-- 视图 1：行级暂存 / 取消暂存 / 丢弃 -->
+  <section id="tab-lines" class="stage active">
+    <div class="card">
+      <div class="bar">
+        <strong class="mono">src/main/git-ui/patch.ts</strong>
+        <span class="pill pill-ok">+4</span>
+        <span class="pill pill-err">-2</span>
+        <span class="faint">提示：点击行号选框勾选单行，Shift+点击连续勾选</span>
+        <div class="spacer"></div>
+        <div class="segmented">
+          <button class="btn btn-sm" aria-pressed="true">左右分栏</button>
+          <button class="btn btn-sm">统一内联</button>
+        </div>
+        <button class="btn btn-sm btn-ghost">追溯 (Blame)</button>
+      </div>
+      <table class="diff-table">
+        <tbody>
+          <tr>
+            <td class="diff-hunk" colspan="2">
+              <div class="hunk-bar">
+                <code>@@ -46,6 +46,8 @@ export function buildSingleHunkPatch(...)</code>
+                <span class="hunk-acts">
+                  <button class="btn btn-sm btn-primary">暂存选中行 (2)</button>
+                  <button class="btn btn-sm btn-danger">丢弃选中行 (2)</button>
+                  <button class="btn btn-sm btn-ghost">清空勾选</button>
+                  <span style="width:1px;height:14px;background:var(--border-strong)"></span>
+                  <button class="btn btn-sm">暂存此块</button>
+                  <button class="btn btn-sm btn-danger">丢弃此块</button>
+                </span>
+              </div>
+            </td>
+          </tr>
+          <tr>
+            <td><span class="ln-btn">46</span><code>  const hunk = parsed.hunks[hunkIndex]</code></td>
+            <td><span class="ln-btn">46</span><code>  const hunk = parsed.hunks[hunkIndex]</code></td>
+          </tr>
+          <tr>
+            <td class="diff-cell-del diff-cell-selected"><span class="ln-btn checked"><span class="ln-check">✓</span>47</span><code>  if (!hunk) throw new Error('missing')</code></td>
+            <td class="diff-cell-add diff-cell-selected"><span class="ln-btn checked"><span class="ln-check">✓</span>47</span><code>  if (parsed.binary || !hunk) throw new Error('missing hunk')</code></td>
+          </tr>
+          <tr>
+            <td class="diff-cell-del"><span class="ln-btn"><span class="ln-check"></span>48</span><code>  return Buffer.concat([parsed.header, hunk.bytes])</code></td>
+            <td class="diff-cell-add"><span class="ln-btn"><span class="ln-check"></span>48</span><code>  return buildLineSubsetPatch(parsed, hunkIndex, lines)</code></td>
+          </tr>
+          <tr>
+            <td class="diff-cell-empty"><span class="ln-btn"></span><code></code></td>
+            <td class="diff-cell-add"><span class="ln-btn"><span class="ln-check"></span>49</span><code>  // 保留 CRLF 与无尾行换行语义</code></td>
+          </tr>
+          <tr>
+            <td><span class="ln-btn">49</span><code>}</code></td>
+            <td><span class="ln-btn">50</span><code>}</code></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 视图 2：任意双 Commit / 双分支对比 -->
+  <section id="tab-compare" class="stage">
+    <div class="card">
+      <div class="compare-bar">
+        <span class="pill pill-accent">双引用对比</span>
+        <select class="select mono"><option>main (f36acf4)</option><option>origin/main</option></select>
+        <button class="btn btn-sm btn-ghost" title="互换基准与目标">⇄</button>
+        <select class="select mono"><option>feat/git-stage3 (9a2e81b)</option><option>a83f44f</option></select>
+        <div class="segmented" role="group">
+          <button class="btn btn-sm" aria-pressed="true" title="基于共同祖先对比：仅看目标相对分叉点的新增改动">三点 (base...target)</button>
+          <button class="btn btn-sm" aria-pressed="false" title="两端快照直接对比">两点 (base..target)</button>
+        </div>
+        <span class="dim">3 个文件 · <strong style="color:var(--diff-add-fg)">+142</strong> <strong style="color:var(--diff-del-fg)">-38</strong></span>
+        <div class="spacer"></div>
+        <button class="btn btn-sm btn-ai">✨ 让 Agent 总结本次对比改动</button>
+        <button class="btn btn-sm btn-ghost">返回</button>
+      </div>
+      <div class="compare-files">
+        <div class="file-row selected">
+          <span class="st st-M">M</span>
+          <span class="mono"><strong>patch.ts</strong> <span class="faint">src/main/git-ui</span></span>
+          <span class="mono"><span style="color:var(--diff-add-fg)">+96</span> <span style="color:var(--diff-del-fg)">-14</span></span>
+        </div>
+        <div class="file-row">
+          <span class="st st-R">R</span>
+          <span class="mono"><strong>blame.ts</strong> <span class="faint">src/main/git-ui ← old-blame.ts</span></span>
+          <span class="mono"><span style="color:var(--diff-add-fg)">+28</span> <span style="color:var(--diff-del-fg)">-12</span></span>
+        </div>
+        <div class="file-row">
+          <span class="st st-A">A</span>
+          <span class="mono"><strong>GitComparePane.tsx</strong> <span class="faint">src/renderer/src/components/git</span></span>
+          <span class="mono"><span style="color:var(--diff-add-fg)">+18</span> <span style="color:var(--diff-del-fg)">-0</span></span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 视图 3：单文件演进历史 --follow 与轻量 Blame -->
+  <section id="tab-blame" class="stage">
+    <div class="card">
+      <div class="bar">
+        <span class="pill pill-accent">逐行追溯 (Blame)</span>
+        <strong class="mono">src/main/git-ui/patch.ts</strong>
+        <span class="pill pill-ok">HEAD · f36acf4</span>
+        <label class="dim" style="display:inline-flex;align-items:center;gap:4px;cursor:pointer"><input type="checkbox" /> 忽略空白差异 (-w)</label>
+        <input class="input" type="search" placeholder="筛选行内容 / 作者 / 哈希…" style="width:200px" />
+        <div class="spacer"></div>
+        <button class="btn btn-sm">查看演进历史 (--follow)</button>
+        <button class="btn btn-sm btn-ghost">返回差异对比</button>
+      </div>
+      <table class="blame-table">
+        <tbody>
+          <tr class="blame-row group-start">
+            <td class="blame-meta">
+              <div class="blame-meta-inner">
+                <span class="blame-heat h4"></span>
+                <button class="blame-sha" title="feat(git-ui): 支持行级精确暂存">a83f44f</button>
+                <span>Antigravity</span>
+                <span class="spacer"></span>
+                <span class="faint">2 小时前</span>
+              </div>
+            </td>
+            <td class="blame-ln">1</td>
+            <td class="blame-code">import { createHash } from 'node:crypto'</td>
+          </tr>
+          <tr class="blame-row">
+            <td class="blame-meta"><div class="blame-meta-inner"><span class="blame-heat h4"></span></div></td>
+            <td class="blame-ln">2</td>
+            <td class="blame-code">import type { GitApplyLinesInput } from '../../shared/git-ui'</td>
+          </tr>
+          <tr class="blame-row group-start">
+            <td class="blame-meta">
+              <div class="blame-meta-inner">
+                <span class="blame-heat h2"></span>
+                <button class="blame-sha" title="feat(git-ui): 实现 Hunk 原始补丁引擎">7fe37dd</button>
+                <span>Local User</span>
+                <span class="spacer"></span>
+                <span class="faint">3 天前</span>
+              </div>
+            </td>
+            <td class="blame-ln">3</td>
+            <td class="blame-code">export const HUNK_DIFF_OPTIONS = ['--no-relative', '--src-prefix=a/', '--dst-prefix=b/', '-U3'] as const</td>
+          </tr>
+          <tr class="blame-row group-start">
+            <td class="blame-meta">
+              <div class="blame-meta-inner">
+                <span class="blame-heat h1"></span>
+                <span class="faint mono">未提交</span>
+                <span>当前工作区</span>
+                <span class="spacer"></span>
+                <span class="faint">刚刚</span>
+              </div>
+            </td>
+            <td class="blame-ln">4</td>
+            <td class="blame-code">// 本地尚未提交的新增注释</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 视图 4：多仓库总览与一键批量检查远端 -->
+  <section id="tab-repos" class="stage">
+    <div class="card">
+      <div class="bar">
+        <strong>多仓库总览</strong>
+        <span class="pill pill-accent">共 4 个仓库</span>
+        <input class="input" type="search" placeholder="筛选仓库名、路径或分支…" style="width:240px" />
+        <div class="spacer"></div>
+        <button class="btn btn-sm">+ 添加仓库</button>
+        <button class="btn btn-sm btn-primary">↻ 一键全部检查更新</button>
+        <button class="btn btn-sm btn-ghost">返回当前仓库</button>
+      </div>
+      <div class="batch-bar">
+        <strong>正在批量检查远端更新（2 / 3 · 并发限流 3）</strong>
+        <div class="batch-track"><div class="batch-fill"></div></div>
+        <span class="dim">成功 2 · 失败 0</span>
+        <div class="spacer"></div>
+        <button class="btn btn-sm btn-danger">取消批量检查</button>
+      </div>
+      <div class="repo-grid">
+        <div class="repo-card active">
+          <div class="repo-card-head">
+            <span class="repo-card-title">AgentDeck</span>
+            <span class="pill pill-accent mono">main</span>
+            <div class="spacer"></div>
+            <span class="mono faint">↑2 ↓0</span>
+          </div>
+          <div class="repo-card-path">C:\Projects\AgentDeck</div>
+          <div class="repo-badges">
+            <span class="pill pill-warn">待暂存 3</span>
+            <span class="pill pill-ok">已暂存 2</span>
+            <span class="pill pill-run">待合入 1</span>
+            <span class="pill pill-ok">✓ 已最新</span>
+          </div>
+        </div>
+        <div class="repo-card">
+          <div class="repo-card-head">
+            <span class="repo-card-title">nxii-client</span>
+            <span class="pill pill-accent mono">develop</span>
+            <div class="spacer"></div>
+            <span class="mono faint">↑0 ↓4</span>
+          </div>
+          <div class="repo-card-path">D:\Workspace\nxii-client</div>
+          <div class="repo-badges">
+            <span class="pill pill-err">冲突 2</span>
+            <span class="pill pill-warn">需登录认证</span>
+          </div>
+        </div>
+        <div class="repo-card">
+          <div class="repo-card-head">
+            <span class="repo-card-title">docs-portal</span>
+            <span class="pill pill-accent mono">main</span>
+            <div class="spacer"></div>
+            <span class="mono faint">↑0 ↓0</span>
+          </div>
+          <div class="repo-card-path">C:\Projects\docs-portal</div>
+          <div class="repo-badges">
+            <span class="pill pill-ok">工作区干净</span>
+            <span class="pill pill-run">检查中…</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+  function showTab(id, btn) {
+    document.querySelectorAll('.stage').forEach(el => el.classList.remove('active'));
+    document.getElementById('tab-' + id).classList.add('active');
+    document.querySelectorAll('.demo-bar button[aria-pressed]').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
+  }
+  function toggleTheme() {
+    const html = document.documentElement;
+    html.setAttribute('data-theme', html.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
+  }
+</script>
+</body>
+</html>

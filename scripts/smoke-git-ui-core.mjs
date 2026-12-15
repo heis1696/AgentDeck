@@ -93,7 +93,7 @@ try {
   registerGitUiIpc({ gitWorkbench: service })
   const preload = fs.readFileSync(path.join(root, 'src/preload/index.ts'), 'utf8')
   const invokes = [...preload.matchAll(/invoke\('(git-ui:[^']+)'/g)].map(match => match[1])
-  assert.equal(invokes.length, 31)
+  assert.equal(invokes.length, 35)
   assert.deepEqual([...handlers.keys()].sort(), invokes.sort())
   for (const handle of handlers.values()) code(await handle({}, null), 'bad-request')
   code(await handlers.get('git-ui:stage')({}, { dir, files: ['../outside'] }), 'bad-request')
@@ -115,6 +115,17 @@ try {
     ['commit-op', { dir, op: 'reset', commitSha: 'a'.repeat(40), resetMode: 'keep' }],
     ['apply-hunk', { dir, file, scope: 'staged', action: 'stage', hunkIndex: 0 }],
     ['apply-hunk', { dir, file, scope: 'unstaged', action: 'stage', hunkIndex: 0 }],
+    ['apply-lines', { dir, file, scope: 'unstaged', action: 'stage', hunkIndex: 0, lineIndices: [], expectedHunkHash: 'a'.repeat(64) }],
+    ['apply-lines', { dir, file, scope: 'staged', action: 'stage', hunkIndex: 0, lineIndices: [1], expectedHunkHash: 'a'.repeat(64) }],
+    ['apply-lines', { dir, file, scope: 'unstaged', action: 'stage', hunkIndex: 0, lineIndices: [-1], expectedHunkHash: 'a'.repeat(64) }],
+    ['compare-refs', { dir, baseRef: '--bad', targetRef: 'main' }],
+    ['compare-refs', { dir, baseRef: 'main', targetRef: 'HEAD', mode: 'four-dot' }],
+    ['blame', { dir, file: '../escape.txt' }],
+    ['blame', { dir, file, maxLines: 0 }],
+    ['blame', { dir, file, maxLines: 99999 }],
+    ['fetch-all', { dirs: ['relative/path'] }],
+    ['fetch-all', { dirs: [dir], concurrency: 0 }],
+    ['fetch-all', { dirs: [dir], concurrency: 99 }],
     ['ignore-file', { dir, patterns: ['foo\n!bar'] }], ['reveal-file', { dir, file: '.git/config' }]
   ]) code(await handlers.get('git-ui:' + channel)({}, input), 'bad-request')
   const review = { taskId: 'task', expectedSourceSha: 'a'.repeat(40), expectedTargetSha: 'b'.repeat(40),
@@ -556,6 +567,73 @@ try {
   for (let index = 0; index < 31; index++) await output.backup(dir, 'test', 'backup')
   assert.equal(fs.readdirSync(await output.backupDir(dir)).length, 30)
   output.dispose()
+
+  // ===== 阶段 3：多仓库批量 Fetch（限流并发、单仓失败隔离、凭据库复用与取消） =====
+  const batchRepoOk = path.join(temp, 'batch-ok')
+  const batchRepoFail = path.join(temp, 'batch-no-remote')
+  const batchRemote = path.join(temp, 'batch-remote.git')
+  fs.mkdirSync(batchRepoOk)
+  fs.mkdirSync(batchRepoFail)
+  execFileSync('git', ['-C', batchRepoOk, 'init', '-q', '-b', 'main'])
+  execFileSync('git', ['-C', batchRepoOk, 'config', 'user.name', 'B'])
+  execFileSync('git', ['-C', batchRepoOk, 'config', 'user.email', 'b@example.invalid'])
+  fs.writeFileSync(path.join(batchRepoOk, 'f.txt'), 'v1\n')
+  execFileSync('git', ['-C', batchRepoOk, 'add', '.'])
+  execFileSync('git', ['-C', batchRepoOk, 'commit', '-qm', 'init'])
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', batchRemote])
+  execFileSync('git', ['-C', batchRepoOk, 'remote', 'add', 'origin', batchRemote])
+  execFileSync('git', ['-C', batchRepoOk, 'push', '-q', '-u', 'origin', 'main'])
+  execFileSync('git', ['-C', batchRepoFail, 'init', '-q', '-b', 'main'])
+  execFileSync('git', ['-C', batchRepoFail, 'config', 'user.name', 'B'])
+  execFileSync('git', ['-C', batchRepoFail, 'config', 'user.email', 'b@example.invalid'])
+  fs.writeFileSync(path.join(batchRepoFail, 'g.txt'), 'v1\n')
+  execFileSync('git', ['-C', batchRepoFail, 'add', '.'])
+  execFileSync('git', ['-C', batchRepoFail, 'commit', '-qm', 'init fail'])
+  // 指向不存在的远端路径制造单仓失败，验证不阻断其他仓库
+  execFileSync('git', ['-C', batchRepoFail, 'remote', 'add', 'origin', path.join(temp, 'missing-remote.git')])
+  const batchService = new GitWorkbenchService({
+    userData: temp,
+    recentDirs: () => [dir, batchRepoOk, batchRepoFail],
+    openPath: async () => '',
+    credentialCrypto,
+    trashItem: async target => fs.unlinkSync(target),
+    showItemInFolder: () => {},
+    store: { list: () => [], get: () => undefined },
+    issueStore: { get: () => undefined },
+    runner: {},
+    ai: { agents: [], presets: [], createTask: input => ({ ...input, id: 't' }), enqueueTask: () => {} }
+  })
+  try {
+    const progressEvents = []
+    let inflight = 0
+    let maxInflight = 0
+    const unsubProgress = batchService.onFetchAllProgress(ev => {
+      progressEvents.push(ev)
+      if (ev.phase === 'started') { inflight++; maxInflight = Math.max(maxInflight, inflight) }
+      if (ev.phase === 'done') inflight = Math.max(0, inflight - 1)
+    })
+    const batchResult = data(await batchService.fetchAll({ dirs: [dir, batchRepoOk, batchRepoFail, batchRepoOk], concurrency: 2, opId: 'batch-1' }))
+    unsubProgress()
+    assert.equal(batchResult.total, 3, '重复路径应自动去重')
+    assert.equal(batchResult.succeeded, 2, '两个有效远端仓应独立成功')
+    assert.equal(batchResult.failed, 1, '无效远端仓应独立失败且不阻断其余仓库')
+    assert.equal(batchResult.cancelled, 0)
+    assert.ok(maxInflight <= 2, `并发上限 2 不得超限，实际 ${maxInflight}`)
+    assert.ok(progressEvents.some(ev => ev.phase === 'done' && ev.completed === 3 && ev.total === 3))
+    const okItem = batchResult.results.find(item => item.repoDir === batchRepoOk)
+    assert.ok(okItem?.ok && okItem.repo?.isRepo === true)
+    const failItem = batchResult.results.find(item => item.repoDir === batchRepoFail)
+    assert.ok(failItem && !failItem.ok)
+
+    // 取消正在运行的批量 Fetch
+    const pendingBatch = batchService.fetchAll({ dirs: [dir, batchRepoOk, batchRepoFail], concurrency: 1, opId: 'batch-cancel' })
+    assert.equal((await batchService.cancelOp('batch-cancel')).ok, true)
+    const cancelledBatch = data(await pendingBatch)
+    assert.ok(cancelledBatch.cancelled >= 1, '取消批量检查应至少中止未完成仓库')
+  } finally {
+    batchService.dispose()
+  }
+
   console.log('Git UI core smoke passed')
 } finally {
   service?.dispose()

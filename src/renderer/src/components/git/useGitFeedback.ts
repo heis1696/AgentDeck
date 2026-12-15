@@ -55,6 +55,10 @@ export function useGitFeedback(bridge: GitUiBridge, dir?: string) {
       stashOp: input => observe({ save: '保存贮藏', apply: '应用贮藏', pop: '弹出贮藏', drop: '删除贮藏', 'show-diff': '读取贮藏差异' }[input.op] || '贮藏操作', () => bridge.stashOp(input), input.op === 'show-diff'),
       commitOp: input => observe({ checkout: '检出提交', 'checkout-file': '还原历史文件', 'cherry-pick': '拣选提交', revert: '撤销提交', reset: '重置分支' }[input.op] || '提交操作', () => bridge.commitOp(input)),
       applyHunk: input => observe('应用差异块', () => bridge.applyHunk(input)),
+      applyLines: input => observe('应用选中行', () => bridge.applyLines!(input)),
+      compareRefs: input => observe('对比分支或提交', () => bridge.compareRefs!(input), true),
+      blame: input => observe('逐行追溯', () => bridge.blame!(input), true),
+      fetchAll: input => observe('批量检查更新', () => bridge.fetchAll!(input)),
       ignoreFile: input => observe('添加忽略规则', () => bridge.ignoreFile(input)),
       revealFile: input => observe(input.open ? '打开文件' : '定位文件', () => bridge.revealFile(input))
     }

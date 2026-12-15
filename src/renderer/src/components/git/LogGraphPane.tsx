@@ -21,6 +21,9 @@ interface Props {
   onSelect: () => void
   onPreview: (request?: GitUiDiffRequest) => void
   onFileHistory?: (path: string) => void
+  onCompareRefs?: (baseRef: string, targetRef: string) => void
+  onOpenBlame?: (file: string, ref?: string) => void
+  focusCommitSha?: string
   pathFilter?: string
   onClearPathFilter?: () => void
 }
@@ -87,7 +90,9 @@ function CommitGraph({ lane, width, head }: { lane: CommitLaneRow; width: number
   </svg>
 }
 
-export function LogGraphPane({ status, actions, branches, reload, onSelect, onPreview, onFileHistory, pathFilter, onClearPathFilter }: Props) {
+export function LogGraphPane({
+  status, actions, branches, reload, onSelect, onPreview, onFileHistory, onCompareRefs, onOpenBlame, focusCommitSha, pathFilter, onClearPathFilter
+}: Props) {
   const { api } = actions
   const { size, splitter } = useSplitSize('log')
   const { open, menu } = useGitMenu(actions.busy)
@@ -96,6 +101,7 @@ export function LogGraphPane({ status, actions, branches, reload, onSelect, onPr
   const [revision, setRevision] = useState(0)
   const [log, setLog] = useState<LogState>({ commits: [], nextSkip: 0, hasMore: false, loading: true })
   const [selected, setSelected] = useState('')
+  const [comparePick, setComparePick] = useState<string[]>([])
   const [detail, setDetail] = useState<GitCommitDetail>()
   const [detailError, setDetailError] = useState('')
   const [scrollTop, setScrollTop] = useState(0)
@@ -125,10 +131,35 @@ export function LogGraphPane({ status, actions, branches, reload, onSelect, onPr
     previewRef.current(undefined)
   }
 
-  function chooseCommit(hash: string) {
+  function chooseCommit(hash: string, multi = false) {
     onSelect()
+    if (multi && onCompareRefs) {
+      const prevSelected = selectedRef.current
+      setComparePick(previous => {
+        if (previous.includes(hash)) return previous.filter(item => item !== hash)
+        const base = previous.length ? previous : (prevSelected && prevSelected !== hash ? [prevSelected] : [])
+        return [...base, hash].slice(-2)
+      })
+      selectCommit(hash)
+      return
+    }
+    setComparePick([])
     selectCommit(hash)
+    if (pathFilter) {
+      const target = log.commits.find(item => item.hash === hash)
+      const fileAtCommit = target?.filePath || pathFilter
+      previewRef.current({ dir: status.dir, scope: 'commit', baseRef: hash, file: fileAtCommit })
+    }
   }
+
+  useEffect(() => {
+    if (!focusCommitSha) return
+    selectCommit(focusCommitSha)
+    const idx = log.commits.findIndex(item => item.hash === focusCommitSha)
+    if (idx >= 0 && listRef.current) {
+      listRef.current.scrollTop = Math.max(0, idx * ROW_HEIGHT - ROW_HEIGHT * 3)
+    }
+  }, [focusCommitSha, log.commits])
 
   function invalidateSearch() {
     onSelect()
@@ -185,7 +216,7 @@ export function LogGraphPane({ status, actions, branches, reload, onSelect, onPr
     const load = async () => {
       try {
         if (typeof api.log !== 'function') throw new Error('当前版本不支持查看提交历史')
-        const result = await api.log({ dir: status.dir, scope, limit: PAGE_SIZE, skip: 0, query: query.trim() || undefined, ...(pathFilter ? { path: pathFilter } : {}) })
+        const result = await api.log({ dir: status.dir, scope, limit: PAGE_SIZE, skip: 0, query: query.trim() || undefined, ...(pathFilter ? { path: pathFilter, follow: true } : {}) })
         if (sequence !== logSequence.current || searchKey !== currentSearchKey.current) return
         if (!result.ok) {
           setLog({ commits: [], nextSkip: 0, hasMore: false, loading: false, error: result.error })
@@ -194,7 +225,14 @@ export function LogGraphPane({ status, actions, branches, reload, onSelect, onPr
         }
         const { commits, nextSkip, hasMore, snapshotTips } = result.data
         setLog({ commits, snapshotTips, nextSkip, hasMore: hasMore && nextSkip > 0, loading: false })
-        selectCommit(commits.some(commit => commit.hash === previous) ? previous : commits[0]?.hash || '')
+        const nextSelected = focusCommitSha && commits.some(commit => commit.hash === focusCommitSha)
+          ? focusCommitSha
+          : commits.some(commit => commit.hash === previous) ? previous : commits[0]?.hash || ''
+        selectCommit(nextSelected)
+        if (pathFilter && nextSelected) {
+          const picked = commits.find(commit => commit.hash === nextSelected)
+          previewRef.current({ dir: status.dir, scope: 'commit', baseRef: nextSelected, file: picked?.filePath || pathFilter })
+        }
       } catch (error) {
         if (sequence !== logSequence.current || searchKey !== currentSearchKey.current) return
         setLog({ commits: [], nextSkip: 0, hasMore: false, loading: false, error: String(error) })
@@ -234,7 +272,7 @@ export function LogGraphPane({ status, actions, branches, reload, onSelect, onPr
     const skip = log.nextSkip
     setLog(previous => ({ ...previous, loading: true, error: undefined }))
     try {
-      const result = await api.log({ dir: status.dir, scope, limit: PAGE_SIZE, skip, snapshotTips: log.snapshotTips, query: query.trim() || undefined, ...(pathFilter ? { path: pathFilter } : {}) })
+      const result = await api.log({ dir: status.dir, scope, limit: PAGE_SIZE, skip, snapshotTips: log.snapshotTips, query: query.trim() || undefined, ...(pathFilter ? { path: pathFilter, follow: true } : {}) })
       if (sequence !== logSequence.current || searchKey !== currentSearchKey.current) return
       if (!result.ok) {
         setLog(previous => ({ ...previous, loading: false, error: result.error }))
@@ -306,7 +344,22 @@ export function LogGraphPane({ status, actions, branches, reload, onSelect, onPr
 
   function commitMenu(commit: GitLogCommit): GitMenuItem[] {
     const mergeHint = commit.parents.length > 1 ? MERGE_HINT : undefined
+    const hasTwoPicked = comparePick.length === 2 && comparePick.includes(commit.hash)
+    const compareItems: GitMenuItem[] = onCompareRefs ? [
+      ...(hasTwoPicked ? [{
+        label: '对比这两次提交',
+        title: `对比 ${comparePick[0].slice(0, 7)} 与 ${comparePick[1].slice(0, 7)} 的全部改动`,
+        action: () => onCompareRefs(comparePick[0], comparePick[1])
+      }] : []),
+      ...(status.headSha && commit.hash !== status.headSha ? [{
+        label: '与当前 HEAD 对比',
+        title: `对比此提交 (${commit.shortHash || commit.hash.slice(0, 7)}) 与当前 HEAD 的差异`,
+        action: () => onCompareRefs(commit.hash, status.branch || status.headSha)
+      }] : []),
+      { divider: true as const }
+    ] : []
     return [
+      ...compareItems,
       { label: `检出提交 ${commit.shortHash || commit.hash.slice(0, 7)}`, title: '检出此提交到工作区（分离 HEAD 状态，Checkout）', disabled, action: () => void commitOp('checkout', commit) },
       { label: '在此提交新建分支…', disabled, action: () => actions.createBranch(commit.hash) },
       { label: '在此提交打标签…', title: '为此提交创建版本标签 (Tag)', disabled, action: () => actions.createTag(commit.hash) },
@@ -326,7 +379,8 @@ export function LogGraphPane({ status, actions, branches, reload, onSelect, onPr
     return [
       { label: '还原此文件到此提交版本', title: '用当前历史提交中的文件内容覆盖工作区', danger: true, disabled: disabled || !commit, action: () => { if (commit) void checkoutFile(commit.hash, path) } },
       { divider: true },
-      { label: '查看此文件提交历史', title: '在提交历史中筛选仅修改过此文件的提交', disabled: !onFileHistory, action: () => onFileHistory?.(path) },
+      { label: '查看此文件提交历史', title: '在提交历史中筛选仅修改过此文件的提交（追踪重命名 --follow）', disabled: !onFileHistory, action: () => onFileHistory?.(path) },
+      { label: '查看此版本逐行追溯 (Blame)', title: '追溯此提交版本下该文件每一行的来源提交与作者', disabled: !onOpenBlame || !commit, action: () => { if (commit) onOpenBlame?.(path, commit.hash) } },
       { label: '打开文件（默认程序）', disabled: typeof api.revealFile !== 'function', action: () => void revealGitFile(api, status.dir, path, true) },
       { label: '在资源管理器中定位', disabled: typeof api.revealFile !== 'function', action: () => void revealGitFile(api, status.dir, path) },
       { divider: true },
@@ -344,8 +398,11 @@ export function LogGraphPane({ status, actions, branches, reload, onSelect, onPr
   return <div className="gw-log-wrap" id="viewLog">
     <div className="gw-log-left">
       <div className="gw-log-filter">
-        {pathFilter && <button type="button" className="gw-filter-chip" title={pathFilter} aria-label={`清除文件筛选 ${pathFilter}`}
+        {pathFilter && <button type="button" className="gw-filter-chip" title={`${pathFilter}（已开启 --follow 追踪重命名）`} aria-label={`清除文件筛选 ${pathFilter}`}
           disabled={!onClearPathFilter} onClick={() => { invalidateSearch(); onClearPathFilter?.() }}>📄 <span>{pathFilter}</span> ×</button>}
+        {pathFilter && onOpenBlame && <GitTooltip title="追溯此文件 (Blame)" desc="打开此文件的逐行修改追溯视图">
+          <button type="button" className="gw-btn gw-btn-sm" onClick={() => onOpenBlame(pathFilter)}>追溯</button>
+        </GitTooltip>}
         <input type="search" aria-label="搜索提交" placeholder="搜索提交信息 / Hash / 作者 / 分支名…"
           value={query} onChange={event => { invalidateSearch(); setQuery(event.target.value) }} />
         <select className="gw-select" aria-label="提交范围" value={scope}
@@ -355,6 +412,12 @@ export function LogGraphPane({ status, actions, branches, reload, onSelect, onPr
           {branches.map(branch => <option key={branch.name} value={`refs/heads/${branch.name}`}>{branch.name}</option>)}
         </select>
       </div>
+      {comparePick.length === 2 && onCompareRefs && <div className="gw-compare-pick-bar" role="status">
+        <span>已选 2 个提交：<code className="gw-mono">{comparePick[0].slice(0, 7)}</code> ↔ <code className="gw-mono">{comparePick[1].slice(0, 7)}</code></span>
+        <div className="gw-spacer" />
+        <button type="button" className="gw-btn gw-btn-sm gw-btn-primary" onClick={() => onCompareRefs(comparePick[0], comparePick[1])}>对比这两次提交</button>
+        <button type="button" className="gw-btn gw-btn-sm gw-btn-ghost" onClick={() => setComparePick([])}>取消</button>
+      </div>}
       <div className="gw-graph-list" ref={listRef} onScroll={event => {
         const element = event.currentTarget
         setScrollTop(element.scrollTop)
@@ -364,16 +427,22 @@ export function LogGraphPane({ status, actions, branches, reload, onSelect, onPr
         {log.commits.slice(start, end).map((commit, offset) => {
           const lane = lanes[start + offset]
           const isSelected = commit.hash === selected
+          const isComparePicked = comparePick.includes(commit.hash)
           const isHead = commit.refs.some(ref => ref.isHead || ref.kind === 'head') || commit.hash === status.headSha
-          return <div key={commit.hash} className={`gw-commit-row${isSelected ? ' selected' : ''}`}
-            role="button" tabIndex={0} aria-pressed={isSelected}
+          return <div key={commit.hash} className={`gw-commit-row${isSelected ? ' selected' : ''}${isComparePicked ? ' compare-picked' : ''}`}
+            role="button" tabIndex={0} aria-pressed={isSelected || isComparePicked}
             style={{ height: ROW_HEIGHT, gridTemplateColumns: `${graphWidth}px minmax(180px, 1fr) var(--gw-log-meta, 112px 72px 86px)` }}
-            onClick={() => chooseCommit(commit.hash)} onKeyDown={event => {
-              if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); chooseCommit(commit.hash) }
-            }} onContextMenu={event => { chooseCommit(commit.hash); open(event, commitMenu(commit)) }}>
+            onClick={event => chooseCommit(commit.hash, event.ctrlKey || event.metaKey)} onKeyDown={event => {
+              if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); chooseCommit(commit.hash, event.ctrlKey || event.metaKey) }
+            }} onContextMenu={event => {
+              if (!isComparePicked) chooseCommit(commit.hash)
+              open(event, commitMenu(commit))
+            }}>
             <CommitGraph lane={lane} width={graphWidth - 4} head={isHead} />
             <div className="gw-commit-msg">
               {commit.refs.map((ref, index) => <span key={`${ref.kind}-${ref.name}-${index}`} className={`gw-ref-chip ${refClass(ref)}`} title={refLabel(ref)}>{refLabel(ref)}</span>)}
+              {pathFilter && commit.fileOrigPath && <span className="gw-ref-chip gw-ref-remote" title={`重命名：${commit.fileOrigPath} → ${commit.filePath || pathFilter}`}>原名：{commit.fileOrigPath}</span>}
+              {pathFilter && !commit.fileOrigPath && commit.filePath && commit.filePath !== pathFilter && <span className="gw-ref-chip gw-ref-remote" title={`当时路径：${commit.filePath}`}>{commit.filePath}</span>}
               <span className="gw-clip" title={commit.subject}>{commit.subject}</span>
             </div>
             <span className="gw-dim gw-clip" title={commit.authorEmail ? `${commit.author} <${commit.authorEmail}>` : commit.author}>{commit.author}</span>

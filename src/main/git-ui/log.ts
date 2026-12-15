@@ -1,12 +1,22 @@
-import { parseGitLogOutput, sanitizeGitOutput } from '../../shared/git-ui'
-import type { GitCommitDetail, GitCommitDetailRequest, GitCommitFileChange, GitCommitOpData, GitCommitOpInput, GitLogCommit, GitLogData, GitLogRequest, GitUiErrorCode, GitUiResult } from '../../shared/git-ui'
+import { constants as fsConstants, promises as fs } from 'node:fs'
+import { parseGitBlamePorcelain, parseGitLogOutput, sanitizeGitOutput } from '../../shared/git-ui'
+import type {
+  GitBlameData, GitBlameRequest, GitCommitDetail, GitCommitDetailRequest, GitCommitFileChange,
+  GitCommitOpData, GitCommitOpInput, GitCompareMode, GitCompareRefsData, GitCompareRefsRequest,
+  GitLogCommit, GitLogData, GitLogRequest, GitUiErrorCode, GitUiResult
+} from '../../shared/git-ui'
 import type { RepoContext } from './guard'
 import { validateFiles, type WriteContext } from './commit'
 import { safePath } from './refs'
 
-type GitResult = Awaited<ReturnType<RepoContext['git']>> & { cancelled?: boolean; outputId?: string }
+type GitResult = Awaited<ReturnType<RepoContext['git']>> & { cancelled?: boolean; outputId?: string; stdoutBuffer?: Buffer }
 type GitRunner = Pick<RepoContext, 'git'>
 const MAX_OUTPUT = 64 * 1024 * 1024
+const BLAME_MAX_BYTES = 4 * 1024 * 1024
+const BLAME_PROBE_BYTES = 8 * 1024
+const BLAME_MAX_FILE_BYTES = 1024 * 1024
+const BLAME_DEFAULT_MAX_LINES = 2000
+const BLAME_HARD_MAX_LINES = 5000
 const FORMAT = '%x1e%H%x1f%h%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%D%x1f%s'
 
 class LogError extends Error {
@@ -36,10 +46,95 @@ async function resolveCommit(ctx: GitRunner, sha: string): Promise<string> {
   return result.stdout.trim()
 }
 
+async function resolveAnyRef(ctx: GitRunner, ref: string): Promise<string> {
+  if (!validRef(ref)) throw new LogError('bad-request', '无效的提交或分支引用')
+  const result: GitResult = await ctx.git(['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`])
+  if (result.cancelled || result.truncated) checked(result, '校验引用')
+  if (!result.ok) throw new LogError('not-found', `引用 ${ref} 不存在或不是有效的提交`, result.outputId)
+  return result.stdout.trim()
+}
+
 async function headSha(ctx: GitRunner): Promise<string> {
   const result: GitResult = await ctx.git(['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'])
   if (result.cancelled || result.truncated || (!result.ok && result.code !== 1)) checked(result, '读取 HEAD')
   return result.ok ? result.stdout.trim() : ''
+}
+
+function parseFileLogBatch(raw: string): Array<{ commit: GitLogCommit; body: string }> {
+  if (!raw) return []
+  const tokens = raw.split('\0')
+  const items: Array<{ commit: GitLogCommit; body: string }> = []
+  let index = 0
+  while (index < tokens.length) {
+    const token = tokens[index]
+    if (!token) { index++; continue }
+    const cleaned = token.replace(/^\r?\n/, '')
+    if (!cleaned.startsWith('\x1e')) { index++; continue }
+    const commit = parseGitLogOutput(cleaned)[0]
+    if (!commit) throw new LogError('git-failed', '提交历史格式无效')
+    const body = tokens[++index] ?? ''
+    index++
+    while (index < tokens.length) {
+      const next = tokens[index]
+      if (!next) { index++; continue }
+      const statusToken = next.replace(/^\r?\n/, '')
+      if (statusToken.startsWith('\x1e')) break
+      if (/^[AMDRCTUXB]\d*$/i.test(statusToken)) {
+        const code = statusToken[0].toUpperCase()
+        if (code === 'R' || code === 'C') {
+          const origPath = tokens[index + 1]
+          const newPath = tokens[index + 2]
+          if (origPath && newPath && !commit.filePath) {
+            commit.fileStatus = code
+            commit.fileOrigPath = origPath
+            commit.filePath = newPath
+          }
+          index += 3
+        } else {
+          const filePath = tokens[index + 1]
+          if (filePath && !commit.filePath) {
+            commit.fileStatus = code
+            commit.filePath = filePath
+          }
+          index += 2
+        }
+      } else {
+        index++
+      }
+    }
+    items.push({ commit, body })
+  }
+  return items
+}
+
+function parseDiffFileChanges(statusesRaw: string, statsRaw: string): GitCommitFileChange[] {
+  const statuses = statusesRaw.split('\0')
+  const stats = statsRaw.split('\0')
+  const files: GitCommitFileChange[] = []
+  for (let index = 0; index < statuses.length && statuses[index];) {
+    const status = statuses[index++]
+    const renamed = status.startsWith('R') || status.startsWith('C')
+    const firstPath = statuses[index++]
+    const filePath = renamed ? statuses[index++] : firstPath
+    if (!firstPath || !filePath) throw new LogError('git-failed', '提交文件格式无效')
+    files.push({ status: status[0], path: filePath, ...(renamed ? { origPath: firstPath } : {}), additions: 0, deletions: 0 })
+  }
+  const byPath = new Map(files.map((file) => [file.path, file]))
+  for (let index = 0; index < stats.length && stats[index];) {
+    const entry = stats[index++]
+    const firstTab = entry.indexOf('\t')
+    const secondTab = entry.indexOf('\t', firstTab + 1)
+    if (firstTab < 0 || secondTab < 0) throw new LogError('git-failed', '提交统计格式无效')
+    const additions = entry.slice(0, firstTab)
+    const deletions = entry.slice(firstTab + 1, secondTab)
+    let filePath = entry.slice(secondTab + 1)
+    if (!filePath) { index++; filePath = stats[index++] }
+    const file = byPath.get(filePath)
+    if (!file) throw new LogError('git-failed', '提交统计与文件清单不一致')
+    if (additions === '-' || deletions === '-') file.binary = true
+    else { file.additions = Number(additions); file.deletions = Number(deletions) }
+  }
+  return files
 }
 
 export async function getLog(ctx: RepoContext, input: GitLogRequest): Promise<GitUiResult<GitLogData>> {
@@ -68,26 +163,47 @@ export async function getLog(ctx: RepoContext, input: GitLogRequest): Promise<Gi
     const limit = Math.min(input.limit ?? 200, 500)
     const skip = input.skip ?? 0
     const query = (input.query ?? '').toLowerCase()
+    const trackFile = !!input.path
+    const followRenames = trackFile && input.follow !== false
     const matches: GitLogCommit[] = []
     let offset = query ? 0 : skip
     let matched = offset
     const batchSize = query ? 500 : limit + 1
     while (matches.length <= limit) {
-      const args = ['log', '--topo-order', '--decorate=full', `--format=${FORMAT}%x00${query ? '%b' : ''}%x00`, `--skip=${offset}`, `--max-count=${batchSize}`]
+      const args = [
+        '-c', 'core.quotePath=false',
+        'log', '--topo-order', '--decorate=full',
+        ...(followRenames ? ['--follow'] : []),
+        ...(trackFile ? ['--name-status', '-z'] : []),
+        `--format=${FORMAT}%x00${query ? '%b' : ''}%x00`,
+        `--skip=${offset}`,
+        `--max-count=${batchSize}`
+      ]
       if (input.author) args.push('--fixed-strings', '--regexp-ignore-case', `--author=${input.author}`)
       args.push(...snapshotTips)
       if (input.path) args.push('--', `:(top,literal)${input.path}`)
       const raw = checked(await ctx.git(args, { maxBytes: MAX_OUTPUT }), '读取提交历史')
-      const records = raw.split('\0')
-      const count = (records.length - 1) / 2
-      if (!Number.isInteger(count)) throw new LogError('git-failed', '提交历史格式无效')
-      for (let index = 0; index < count; index++) {
-        const body = records[2 * index + 1]
-        const commit = parseGitLogOutput(records[2 * index])[0]
-        if (!commit) throw new LogError('git-failed', '提交历史格式无效')
-        if (query && ![commit.hash, commit.shortHash, commit.subject, body, commit.author, commit.authorEmail, ...commit.refs.map((ref) => ref.name)].some((value) => value.toLowerCase().includes(query))) continue
-        if (matched++ >= skip) matches.push(commit)
-        if (matches.length > limit) break
+      let count = 0
+      if (trackFile) {
+        const batch = parseFileLogBatch(raw)
+        count = batch.length
+        for (const { commit, body } of batch) {
+          if (query && ![commit.hash, commit.shortHash, commit.subject, body, commit.author, commit.authorEmail, commit.filePath || '', commit.fileOrigPath || '', ...commit.refs.map((ref) => ref.name)].some((value) => value.toLowerCase().includes(query))) continue
+          if (matched++ >= skip) matches.push(commit)
+          if (matches.length > limit) break
+        }
+      } else {
+        const records = raw.split('\0')
+        count = (records.length - 1) / 2
+        if (!Number.isInteger(count)) throw new LogError('git-failed', '提交历史格式无效')
+        for (let index = 0; index < count; index++) {
+          const body = records[2 * index + 1]
+          const commit = parseGitLogOutput(records[2 * index])[0]
+          if (!commit) throw new LogError('git-failed', '提交历史格式无效')
+          if (query && ![commit.hash, commit.shortHash, commit.subject, body, commit.author, commit.authorEmail, ...commit.refs.map((ref) => ref.name)].some((value) => value.toLowerCase().includes(query))) continue
+          if (matched++ >= skip) matches.push(commit)
+          if (matches.length > limit) break
+        }
       }
       if (count < batchSize || matches.length > limit) break
       offset += count
@@ -108,33 +224,208 @@ export async function getCommitDetail(ctx: RepoContext, input: GitCommitDetailRe
     if (!commit || body === undefined || committer === undefined || committerDate === undefined) throw new LogError('git-failed', '提交详情格式无效')
     const common = ['diff-tree', '--root', '--no-commit-id', '-r', '-M', '-z']
     const revisions = commit.parents.length ? [commit.parents[0], sha] : [sha]
-    const statuses = checked(await ctx.git([...common, '--name-status', ...revisions], { maxBytes: MAX_OUTPUT }), '读取提交文件').split('\0')
-    const stats = checked(await ctx.git([...common, '--numstat', ...revisions], { maxBytes: MAX_OUTPUT }), '读取提交统计').split('\0')
-    const files: GitCommitFileChange[] = []
-    for (let index = 0; index < statuses.length && statuses[index];) {
-      const status = statuses[index++]
-      const renamed = status.startsWith('R') || status.startsWith('C')
-      const firstPath = statuses[index++]
-      const path = renamed ? statuses[index++] : firstPath
-      if (!firstPath || !path) throw new LogError('git-failed', '提交文件格式无效')
-      files.push({ status: status[0], path, ...(renamed ? { origPath: firstPath } : {}), additions: 0, deletions: 0 })
-    }
-    const byPath = new Map(files.map((file) => [file.path, file]))
-    for (let index = 0; index < stats.length && stats[index];) {
-      const entry = stats[index++]
-      const firstTab = entry.indexOf('\t')
-      const secondTab = entry.indexOf('\t', firstTab + 1)
-      if (firstTab < 0 || secondTab < 0) throw new LogError('git-failed', '提交统计格式无效')
-      const additions = entry.slice(0, firstTab)
-      const deletions = entry.slice(firstTab + 1, secondTab)
-      let path = entry.slice(secondTab + 1)
-      if (!path) { index++; path = stats[index++] }
-      const file = byPath.get(path)
-      if (!file) throw new LogError('git-failed', '提交统计与文件清单不一致')
-      if (additions === '-' || deletions === '-') file.binary = true
-      else { file.additions = Number(additions); file.deletions = Number(deletions) }
-    }
+    const statusesRaw = checked(await ctx.git([...common, '--name-status', ...revisions], { maxBytes: MAX_OUTPUT }), '读取提交文件')
+    const statsRaw = checked(await ctx.git([...common, '--numstat', ...revisions], { maxBytes: MAX_OUTPUT }), '读取提交统计')
+    const files = parseDiffFileChanges(statusesRaw, statsRaw)
     return { ok: true, data: { ...commit, body, committer, committerDate, files: files.slice(0, 1000), ...(files.length > 1000 ? { truncatedFiles: true } : {}) } }
+  } catch (error) { return fail(error) }
+}
+
+export async function compareRefs(ctx: RepoContext, input: GitCompareRefsRequest): Promise<GitUiResult<GitCompareRefsData>> {
+  try {
+    const mode: GitCompareMode = input.mode ?? 'three-dot'
+    if (mode !== 'three-dot' && mode !== 'two-dot') throw new LogError('bad-request', '无效的对比模式')
+    const baseSha = await resolveAnyRef(ctx, input.baseRef)
+    const targetSha = await resolveAnyRef(ctx, input.targetRef)
+    const countsRaw = checked(await ctx.git(['rev-list', '--left-right', '--count', `${baseSha}...${targetSha}`]), '统计提交差异')
+    const [behindStr, aheadStr] = countsRaw.trim().split(/\s+/)
+    const behindCount = Number(behindStr) || 0
+    const aheadCount = Number(aheadStr) || 0
+
+    let mergeBaseSha: string | undefined
+    const mergeBase = await ctx.git(['merge-base', baseSha, targetSha])
+    if (mergeBase.ok && !mergeBase.truncated && /^[0-9a-f]{40,64}$/i.test(mergeBase.stdout.trim())) {
+      mergeBaseSha = mergeBase.stdout.trim()
+    } else if (!mergeBase.ok && mergeBase.code !== 1) {
+      checked(mergeBase, '计算共同祖先')
+    }
+
+    let leftSha = baseSha
+    let effectiveMode: GitCompareMode = mode
+    let note: string | undefined
+    if (mode === 'three-dot') {
+      if (mergeBaseSha) leftSha = mergeBaseSha
+      else {
+        effectiveMode = 'two-dot'
+        note = '两引用无共同祖先，当前已自动切换为两端直接对比'
+      }
+    }
+
+    const common = ['-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-textconv', '--no-color', '-M', '-z']
+    const statusesRaw = checked(await ctx.git([...common, '--name-status', leftSha, targetSha], { maxBytes: MAX_OUTPUT }), '读取对比文件清单')
+    const statsRaw = checked(await ctx.git([...common, '--numstat', leftSha, targetSha], { maxBytes: MAX_OUTPUT }), '读取对比统计')
+    const allFiles = parseDiffFileChanges(statusesRaw, statsRaw)
+    const totalAdditions = allFiles.reduce((sum, file) => sum + file.additions, 0)
+    const totalDeletions = allFiles.reduce((sum, file) => sum + file.deletions, 0)
+    return {
+      ok: true,
+      data: {
+        baseRef: input.baseRef,
+        targetRef: input.targetRef,
+        baseSha,
+        targetSha,
+        ...(mergeBaseSha ? { mergeBaseSha } : {}),
+        mode,
+        effectiveMode,
+        aheadCount,
+        behindCount,
+        totalAdditions,
+        totalDeletions,
+        files: allFiles.slice(0, 1000),
+        ...(allFiles.length > 1000 ? { truncatedFiles: true } : {}),
+        ...(note ? { note } : {})
+      }
+    }
+  } catch (error) { return fail(error) }
+}
+
+function countBufferLines(buf: Buffer): number {
+  if (!buf.length) return 0
+  let count = 0
+  for (let i = 0; i < buf.length; i++) {
+    if (buf[i] === 10) count++
+  }
+  if (buf[buf.length - 1] !== 10) count++
+  return count
+}
+
+export async function getBlame(ctx: RepoContext, input: GitBlameRequest): Promise<GitUiResult<GitBlameData>> {
+  try {
+    let file: string
+    try { [file] = validateFiles([input.file]) } catch (error) {
+      throw new LogError('bad-request', error instanceof Error ? error.message : String(error))
+    }
+    const ignoreWhitespace = input.ignoreWhitespace === true
+    const maxLines = input.maxLines !== undefined
+      ? Math.max(1, Math.min(BLAME_HARD_MAX_LINES, Math.floor(input.maxLines)))
+      : BLAME_DEFAULT_MAX_LINES
+    if (input.maxLines !== undefined && (!Number.isSafeInteger(input.maxLines) || input.maxLines < 1 || input.maxLines > BLAME_HARD_MAX_LINES)) {
+      throw new LogError('bad-request', '无效的追溯行数上限')
+    }
+
+    let resolvedRef: string | undefined
+    let totalLines = 0
+    let truncatedByRange = false
+    let sizeBytes = 0
+
+    if (input.ref !== undefined) {
+      resolvedRef = await resolveAnyRef(ctx, input.ref)
+      const typeCheck = await ctx.git(['cat-file', '-t', `${resolvedRef}:${file}`])
+      if (typeCheck.truncated) checked(typeCheck, '检查历史文件类型')
+      if (!typeCheck.ok) throw new LogError('not-found', '指定提交中不存在此文件')
+      if (typeCheck.stdout.trim() !== 'blob') throw new LogError('bad-request', '仅支持对普通文本文件执行逐行追溯')
+      const sizeRes = checked(await ctx.git(['cat-file', '-s', `${resolvedRef}:${file}`]), '读取文件大小')
+      sizeBytes = Number(sizeRes.trim()) || 0
+      const probe: GitResult = await ctx.git(['show', `${resolvedRef}:${file}`], {
+        maxBytes: sizeBytes <= BLAME_MAX_FILE_BYTES ? Math.max(BLAME_PROBE_BYTES, sizeBytes + 16) : BLAME_PROBE_BYTES,
+        captureBuffer: true
+      } as Parameters<RepoContext['git']>[1])
+      if (!probe.ok && !probe.truncated) checked(probe, '探测历史文件内容')
+      const buf = probe.stdoutBuffer ?? Buffer.from(probe.stdout, 'utf8')
+      const headSlice = buf.subarray(0, Math.min(buf.length, BLAME_PROBE_BYTES))
+      if (headSlice.includes(0)) {
+        return {
+          ok: true,
+          data: { file, ref: resolvedRef, ignoreWhitespace, binary: true, truncated: false, totalLines: 0, lines: [], note: '二进制文件不支持逐行追溯' }
+        }
+      }
+      if (sizeBytes === 0) {
+        return {
+          ok: true,
+          data: { file, ref: resolvedRef, ignoreWhitespace, binary: false, truncated: false, totalLines: 0, lines: [], note: '空文件，无代码行可追溯' }
+        }
+      }
+      if (sizeBytes > BLAME_MAX_FILE_BYTES || probe.truncated) {
+        truncatedByRange = true
+      } else {
+        totalLines = countBufferLines(buf)
+        if (totalLines > maxLines) truncatedByRange = true
+      }
+    } else {
+      const tracked = await ctx.git(['ls-files', '--error-unmatch', '--', `:(top,literal)${file}`])
+      if (!tracked.ok) throw new LogError('unsupported', '未跟踪文件尚无提交历史，暂存并提交后即可逐行追溯')
+      const absPath = await safePath(ctx.dir, file).catch((err) => {
+        if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') throw new LogError('not-found', '工作区中不存在该文件')
+        throw new LogError('bad-request', err instanceof Error ? err.message : String(err))
+      })
+      const handle = await fs.open(absPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0))
+      try {
+        const stat = await handle.stat()
+        if (!stat.isFile()) throw new LogError('bad-request', '仅支持对普通文件执行逐行追溯')
+        sizeBytes = stat.size
+        const probeSize = Math.min(sizeBytes, BLAME_PROBE_BYTES)
+        const probeBuf = Buffer.allocUnsafe(probeSize)
+        if (probeSize > 0) await handle.read(probeBuf, 0, probeSize, 0)
+        if (probeBuf.includes(0)) {
+          return {
+            ok: true,
+            data: { file, ignoreWhitespace, binary: true, truncated: false, totalLines: 0, lines: [], note: '二进制文件不支持逐行追溯' }
+          }
+        }
+        if (sizeBytes === 0) {
+          return {
+            ok: true,
+            data: { file, ignoreWhitespace, binary: false, truncated: false, totalLines: 0, lines: [], note: '空文件，无代码行可追溯' }
+          }
+        }
+        if (sizeBytes > BLAME_MAX_FILE_BYTES) {
+          truncatedByRange = true
+        } else {
+          const fullBuf = Buffer.allocUnsafe(sizeBytes)
+          let offset = 0
+          while (offset < sizeBytes) {
+            const { bytesRead } = await handle.read(fullBuf, offset, sizeBytes - offset, offset)
+            if (!bytesRead) break
+            offset += bytesRead
+          }
+          totalLines = countBufferLines(fullBuf.subarray(0, offset))
+          if (totalLines > maxLines) truncatedByRange = true
+        }
+      } finally {
+        await handle.close()
+      }
+    }
+
+    const args = [
+      '-c', 'core.quotePath=false',
+      'blame', '--porcelain',
+      ...(ignoreWhitespace ? ['-w'] : []),
+      ...(truncatedByRange ? ['-L', `1,${maxLines}`] : []),
+      ...(resolvedRef ? [resolvedRef] : []),
+      '--', file
+    ]
+    const rawResult: GitResult = await ctx.git(args, { maxBytes: BLAME_MAX_BYTES })
+    if (rawResult.cancelled) throw new LogError('cancelled', '逐行追溯已取消', rawResult.outputId)
+    if (!rawResult.ok && !rawResult.truncated) checked(rawResult, '逐行追溯')
+    const lines = parseGitBlamePorcelain(rawResult.stdout)
+    const truncated = truncatedByRange || rawResult.truncated
+    const reportedTotal = totalLines || lines.length
+    const note = truncated
+      ? `文件较大，已安全截断并展示前 ${lines.length} 行追溯结果${totalLines > lines.length ? `（共 ${totalLines} 行）` : ''}`
+      : undefined
+    return {
+      ok: true,
+      data: {
+        file,
+        ...(resolvedRef ? { ref: resolvedRef } : {}),
+        ignoreWhitespace,
+        binary: false,
+        truncated,
+        totalLines: reportedTotal,
+        lines,
+        ...(note ? { note } : {})
+      }
+    }
   } catch (error) { return fail(error) }
 }
 

@@ -18,6 +18,7 @@ export interface GitTaskPromptContext {
   quotedCommit?: string
   quotedSourceBranch?: string
   quotedTargetBranch?: string
+  quotedCompareLabel?: string
   quotedNote?: string
   quotedRelatedTaskId?: string
   conflictKind?: GitConflictKind
@@ -58,6 +59,10 @@ export function buildGitTaskPrompt(context: GitTaskPromptContext): { title: stri
     'split-commits': {
       title: '按逻辑拆分 Git 提交',
       instructions: '将当前未提交改动按独立职责分组，仅对选定文件（未指定时为当前改动）执行必要的 git add 和规范提交；每次提交后核验 git status。不得把无关的已暂存内容混入提交，无法安全隔离时停止并说明。严禁修改业务代码逻辑、丢弃任何改动、使用 git add -A 包揽无关文件、推送或执行其他 Git 写操作。'
+    },
+    'summarize-compare': {
+      title: '总结 Git 对比改动',
+      instructions: '只读分析两个提交或分支之间的对比改动，输出清晰的结构化摘要：改动目的与主线、关键模块与接口变化、兼容性及潜在风险、建议重点核验项；区分事实与推测。不得修改文件、暂存、提交或推送。'
     }
   }
   const action = actions[context.action]
@@ -69,6 +74,9 @@ export function buildGitTaskPrompt(context: GitTaskPromptContext): { title: stri
     parts.push(`【冲突类型】\n${context.conflictKind ?? '未知，请先核实'}`)
     if (context.quotedSourceBranch) parts.push(`【源分支】\n${context.quotedSourceBranch}`)
     if (context.quotedTargetBranch) parts.push(`【目标分支】\n${context.quotedTargetBranch}`)
+  }
+  if (context.action === 'summarize-compare' && context.quotedCompareLabel) {
+    parts.push(`【对比范围】\n${context.quotedCompareLabel}`)
   }
   if (context.quotedRelatedTaskId) parts.push(`【关联任务】\n${context.quotedRelatedTaskId}`)
   if (context.quotedFiles) parts.push(`【文件清单${context.action === 'resolve-conflict' ? '（每行一个 JSON 字符串）' : ''}】\n${context.quotedFiles}`)

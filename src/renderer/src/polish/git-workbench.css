@@ -871,3 +871,179 @@
   .gw-error-banner { max-height: 18vh; }
   .gw-modebar, .gw-output-bar { max-height: 12vh; overflow: auto; }
 }
+
+/* ============================================================
+   阶段 3：行级暂存 / 双 Ref 对比 / 轻量 Blame / 多仓库总览
+   ============================================================ */
+
+.gw-hunk-acts { align-items: center; flex-wrap: wrap; }
+.gw-hunk-sep { width: 1px; height: 14px; background: var(--border-strong); margin: 0 2px; flex: none; }
+.gw-code td[data-line-selected="true"] {
+  box-shadow: inset 3px 0 0 var(--accent);
+  background: color-mix(in srgb, var(--accent) 20%, var(--bg-inset));
+}
+.gw-line-select {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  min-width: 24px;
+  min-height: 18px;
+  padding: 0 6px 0 2px !important;
+  margin-right: 4px;
+  border: 0 !important;
+  border-radius: 4px;
+  background: transparent !important;
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  vertical-align: middle;
+  user-select: none;
+  cursor: pointer;
+}
+.gw-code [data-layout="split"] .gw-line-select { min-width: 4em; }
+.gw-line-select:hover:not(:disabled) { color: var(--text); background: var(--bg-hover) !important; }
+.gw-line-check {
+  width: 13px;
+  height: 13px;
+  border-radius: 3px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-raised);
+  color: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: var(--text-micro);
+  line-height: 1;
+  flex: none;
+}
+.gw-line-select.checked .gw-line-check {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 700;
+}
+.gw-ln-num { min-width: 2.4em; text-align: right; }
+
+/* 双引用对比 */
+.gw-compare-pane { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.gw-compare-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 12px;
+  background: var(--bg-raised);
+  border-bottom: 1px solid var(--border);
+  flex: none;
+}
+.gw-compare-input { width: clamp(130px, 16vw, 210px); min-width: 0; height: 26px; cursor: text; }
+.gw-compare-filter { width: clamp(120px, 16vw, 200px); min-width: 0; height: 24px; cursor: text; }
+.gw-compare-pick-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 5px 10px;
+  background: var(--accent-soft);
+  border-bottom: 1px solid var(--nav-active-border);
+  color: var(--text);
+  font-size: var(--text-caption);
+  flex: none;
+}
+.gw-commit-row.compare-picked {
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+/* 轻量 Blame 视图 */
+.gw-blame-pane { flex: 1; min-height: 0; min-width: 0; }
+.gw-blame-scroll { flex: 1; min-height: 0; overflow: auto; }
+.gw-blame-table { width: 100%; border-collapse: collapse; font-family: var(--font-mono); font-size: var(--text-caption); line-height: 1.6; }
+.gw-blame-row td { padding: 0 8px; vertical-align: middle; white-space: pre; }
+.gw-blame-row.group-start td { border-top: 1px solid var(--border-subtle); }
+.gw-blame-row:hover { background: var(--bg-hover); }
+.gw-blame-meta {
+  width: 248px;
+  max-width: 248px;
+  padding: 0 8px 0 0 !important;
+  border-right: 1px solid var(--border);
+  background: var(--bg-raised);
+  font-family: var(--font-ui);
+  font-size: var(--text-micro);
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+.gw-blame-tip { display: flex; width: 100%; }
+.gw-blame-meta-inner { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; height: 22px; overflow: hidden; }
+.gw-blame-heat { width: 4px; align-self: stretch; flex: none; background: var(--accent); }
+.gw-blame-heat-4 { opacity: 1; }
+.gw-blame-heat-3 { opacity: 0.68; }
+.gw-blame-heat-2 { opacity: 0.38; }
+.gw-blame-heat-1 { opacity: 0.16; }
+.gw-blame-sha {
+  min-height: 18px !important;
+  padding: 0 4px !important;
+  border: 0 !important;
+  border-radius: 4px;
+  background: transparent !important;
+  color: var(--accent) !important;
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  font-weight: 600;
+  flex: none;
+}
+.gw-blame-sha:hover { background: var(--accent-soft) !important; }
+.gw-blame-uncommitted { color: var(--status-queued-fg); font-family: var(--font-mono); font-size: var(--text-micro); font-weight: 600; flex: none; }
+.gw-blame-author { flex: 1; min-width: 0; color: var(--text-dim); }
+.gw-blame-time { color: var(--text-faint); flex: none; font-variant-numeric: tabular-nums; }
+.gw-blame-cont { flex: 1; }
+.gw-blame-ln { width: 44px; text-align: right; color: var(--text-faint); user-select: none; border-right: 1px solid var(--border-subtle); font-variant-numeric: tabular-nums; }
+.gw-blame-code { color: var(--text); }
+.gw-blame-more { padding: 8px 12px; border-top: 1px solid var(--border); background: var(--bg-raised); }
+
+/* 多仓库总览与批量 Fetch */
+.gw-multirepo-pane { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow: hidden; background: var(--bg); }
+.gw-multirepo-search { width: clamp(160px, 22vw, 260px); min-width: 0; height: 26px; cursor: text; }
+.gw-multirepo-scroll { flex: 1; min-height: 0; overflow: auto; }
+.gw-batch-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 7px 14px;
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-raised));
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
+  font-size: var(--text-caption);
+  flex: none;
+}
+.gw-batch-track { flex: 1; min-width: 100px; max-width: 240px; height: 6px; border-radius: 99px; background: var(--bg-inset); overflow: hidden; }
+.gw-batch-fill { height: 100%; background: var(--accent); border-radius: 99px; transition: width 160ms ease; }
+.gw-repo-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 10px;
+  padding: 12px;
+}
+.gw-repo-card {
+  display: flex !important;
+  flex-direction: column;
+  align-items: stretch !important;
+  justify-content: flex-start !important;
+  gap: 7px;
+  padding: 11px 12px !important;
+  border-radius: var(--radius-md) !important;
+  border: 1px solid var(--border) !important;
+  background: var(--bg-raised) !important;
+  color: var(--text) !important;
+  text-align: left;
+  white-space: normal !important;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.gw-repo-card:hover { background: var(--bg-hover) !important; border-color: var(--border-strong) !important; }
+.gw-repo-card.active { border-color: var(--accent) !important; box-shadow: inset 0 0 0 1px var(--accent-soft); }
+.gw-repo-card-head { display: flex; align-items: center; gap: 7px; min-width: 0; width: 100%; }
+.gw-repo-card-title { font-weight: 600; font-size: var(--text-body); color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gw-repo-card-path { font-family: var(--font-mono); font-size: var(--text-micro); color: var(--text-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; width: 100%; }
+.gw-repo-badges { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; width: 100%; }

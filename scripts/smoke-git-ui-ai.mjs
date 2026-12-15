@@ -160,7 +160,7 @@ require(${JSON.stringify(installed)})
 
 function gitPort(dir, args, opts = {}) {
   assert.equal(args[0], '--no-optional-locks')
-  assert.ok(['diff', 'log', 'status', 'show', 'rev-parse', 'symbolic-ref'].includes(args[5]), `unexpected Git write: ${args.join(' ')}`)
+  assert.ok(['diff', 'log', 'status', 'show', 'rev-parse', 'symbolic-ref', 'merge-base'].includes(args[5]), `unexpected Git write: ${args.join(' ')}`)
   commands.push(args)
   return new Promise((resolve, reject) => {
     const child = spawn('git', args, { cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
@@ -555,10 +555,25 @@ try {
   assert.match(tasks[4].prompt, /【源分支】\n> [a-f0-9]{40,64}/)
   assert.match(tasks[4].prompt, /【目标分支】\n> main/)
   assert.equal(git('status', '--porcelain=v1', '-z'), beforeConflict)
-  assert.equal(tasks.length, 5)
-  assert.equal(queued.length, 5)
+  git('merge', '--abort')
+  const compareTask = await dispatchGitAgent(deps, {
+    dir: repo,
+    action: 'summarize-compare',
+    sourceBranch: 'main',
+    targetBranch: 'feature',
+    compareMode: 'three-dot',
+    files: ['other.ts']
+  })
+  assert.equal(compareTask.ok, true, JSON.stringify(compareTask))
+  assert.match(tasks[5].title, /总结 Git 对比改动/)
+  assert.match(tasks[5].prompt, /只读分析两个提交或分支之间的对比改动/)
+  assert.match(tasks[5].prompt, /【对比范围】/)
+  assert.match(tasks[5].prompt, /feature side/)
+  assert.equal((await dispatchGitAgent(deps, { dir: repo, action: 'summarize-compare', sourceBranch: '--bad', targetBranch: 'feature' })).code, 'bad-request')
+  assert.equal(tasks.length, 6)
+  assert.equal(queued.length, 6)
   assert.ok(commands.length > 20)
-  console.log('✅ Git AI smoke: real Git, systemFetch stub, staged/unstaged, byte budget, safe CLI, cancellation and four task actions')
+  console.log('✅ Git AI smoke: real Git, systemFetch stub, staged/unstaged, byte budget, safe CLI, cancellation and five task actions')
 } finally {
   globalThis.fetch = originalFetch
   if (originalBackend === undefined) delete globalThis[fetchSymbol]

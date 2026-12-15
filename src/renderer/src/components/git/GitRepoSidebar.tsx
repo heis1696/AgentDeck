@@ -49,13 +49,14 @@ interface Props {
   items: GitIntegrationWorktreeItem[]
   active?: GitIntegrationWorktreeItem
   onReview: (item: GitIntegrationWorktreeItem) => void
+  onCompareWithCurrent?: (targetRef: string) => void
   actions: GitActions
   commands: ReturnType<typeof useRepoCommands>
   refs: GitRefsData
   width: number
 }
 
-export function GitRepoSidebar({ status, items, active, onReview, actions, refs, commands, width }: Props) {
+export function GitRepoSidebar({ status, items, active, onReview, onCompareWithCurrent, actions, refs, commands, width }: Props) {
   const { open, menu } = useGitMenu(actions.busy)
   const { api, run, confirm } = actions
   const disabled = actions.busy || status?.ownership !== 'writable-main'
@@ -131,6 +132,7 @@ export function GitRepoSidebar({ status, items, active, onReview, actions, refs,
           onDoubleClick={() => !current && !disabled && void checkout(name)} onContextMenu={event => open(event, [
             { label: `切换到 ${name}`, title: '检出并切换到此本地分支 (Checkout)', disabled: disabled || current, action: () => void checkout(name) },
             { label: `基于 ${name} 新建分支…`, disabled, action: () => actions.createBranch(name) },
+            ...(onCompareWithCurrent ? [{ label: '与当前分支对比', title: `对比当前分支与 ${name} 的改动差异`, disabled: actions.busy || current || !status?.headSha, action: () => onCompareWithCurrent(name) }] : []),
             ...integrations(name, 'local', current), { divider: true },
             { label: '重命名分支…', disabled, action: () => commands.open('rename', name) },
             { label: `删除分支 ${name}`, disabled: disabled || current, danger: true, action: () => void removeBranch(name) }
@@ -139,7 +141,9 @@ export function GitRepoSidebar({ status, items, active, onReview, actions, refs,
     </Group>
     <Group title="远端分支" desc="远端服务器上的跟踪分支，右键可检出到本地或合并" count={remoteBranches.length} icon={Globe} iconClass="cat-remote" empty="暂无远端分支">
       {remoteBranches.map(({ name, shortName }) => <button key={name} className="gw-tree-item" title={`${name}（右键检出或合并）`} onContextMenu={event => open(event, [
-        { label: '检出为本地跟踪分支…', title: '在本地创建同名跟踪分支并切换过去', disabled, action: () => void checkout(name, shortName) }, ...integrations(name, 'remote'),
+        { label: '检出为本地跟踪分支…', title: '在本地创建同名跟踪分支并切换过去', disabled, action: () => void checkout(name, shortName) },
+        ...(onCompareWithCurrent ? [{ label: '与当前分支对比', title: `对比当前分支与 ${name} 的改动差异`, disabled: actions.busy || !status?.headSha, action: () => onCompareWithCurrent(name) }] : []),
+        ...integrations(name, 'remote'),
         { label: '复制分支名', action: () => void navigator.clipboard.writeText(name).catch(showError) }
       ])}><span className="gw-clip">{name}</span></button>)}
     </Group>
@@ -149,6 +153,7 @@ export function GitRepoSidebar({ status, items, active, onReview, actions, refs,
           if (await confirm('检出标签？', `检出 ${name} 后将处于分离 HEAD 状态。`, '检出')) await run(() => api.commitOp({ ...head, op: 'checkout', commitSha: sha }), { label: `正在检出标签 ${name}…` })
         } },
         { label: '基于此标签新建分支…', disabled, action: () => actions.createBranch(sha) },
+        ...(onCompareWithCurrent ? [{ label: '与当前分支对比', title: `对比当前分支与标签 ${name} 的改动差异`, disabled: actions.busy || !status?.headSha, action: () => onCompareWithCurrent(name) }] : []),
         { label: '删除标签', disabled, danger: true, action: async () => {
           if (await confirm('删除标签？', `删除本地标签 ${name}。`, '删除')) await run(() => api.tagOp({ ...head, op: 'delete', name }), { label: `正在删除标签 ${name}…` })
         } }

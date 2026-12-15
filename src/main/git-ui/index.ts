@@ -2,12 +2,13 @@ import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { sanitizeGitOutput } from '../../shared/git-ui'
 import type {
-  GitAiCommitMsgInput, GitApplyHunkInput, GitBranchOpInput, GitChangedEvent, GitCommitDetailRequest,
-  GitCommitInput, GitCommitOpInput, GitConflictActionInput, GitConflictResolveSideInput,
-  GitCredentialDeleteInput, GitCredentialEntry, GitCredentialListData, GitCredentialSaveInput,
-  GitDiscardInput, GitDispatchAgentInput, GitIgnoreInput, GitLogRequest, GitMergeIntegrationData,
-  GitMergeIntegrationInput, GitOutputEntry, GitRevealFileInput, GitStageInput, GitStashOpInput,
-  GitSyncInput, GitTagOpInput, GitUiBridge, GitUiDiffRequest, GitUiResult
+  GitAiCommitMsgInput, GitApplyHunkInput, GitApplyLinesInput, GitBlameRequest, GitBranchOpInput,
+  GitChangedEvent, GitCommitDetailRequest, GitCommitInput, GitCommitOpInput, GitCompareRefsRequest,
+  GitConflictActionInput, GitConflictResolveSideInput, GitCredentialDeleteInput, GitCredentialEntry,
+  GitCredentialListData, GitCredentialSaveInput, GitDiscardInput, GitDispatchAgentInput,
+  GitFetchAllData, GitFetchAllInput, GitFetchAllItemResult, GitFetchAllProgressEvent, GitIgnoreInput,
+  GitLogRequest, GitMergeIntegrationData, GitMergeIntegrationInput, GitOutputEntry, GitRevealFileInput,
+  GitStageInput, GitStashOpInput, GitSyncInput, GitTagOpInput, GitUiBridge, GitUiDiffRequest, GitUiResult
 } from '../../shared/git-ui'
 import { isManagedWorktreePath, sharedPathKey } from '../../shared/path-key'
 import { dispatchGitAgent, generateCommitMessage, type GitAiDeps } from './ai'
@@ -18,9 +19,9 @@ import { runGitStream } from './exec'
 import { detectConflict, guardDirectory, GuardError, requireKnownRepo, requireWritable, type RepoContext } from './guard'
 import { getIntegrations, mergeIntegration, type IntegrationDeps } from './integration'
 import { withRepoWriteLock } from './lock'
-import { getLog, getCommitDetail, commitOp } from './log'
+import { getLog, getCommitDetail, commitOp, compareRefs, getBlame } from './log'
 import { GitOutput } from './output'
-import { applyHunk } from './patch'
+import { applyHunk, applyLines } from './patch'
 import { getRefs, branchOp, tagOp, stashOp, ignoreFiles, revealFile } from './refs'
 import { getStatus, listRepos } from './status'
 import { sync } from './sync'
@@ -40,6 +41,7 @@ export class GitWorkbenchService implements GitUiBridge {
   private readonly credentials: GitCredentialVault
   private readonly operations = new Map<string, AbortController>()
   private readonly changed = new Set<(event: GitChangedEvent) => void>()
+  private readonly fetchAllProgress = new Set<(event: GitFetchAllProgressEvent) => void>()
   private disposed = false
 
   constructor(private readonly deps: GitWorkbenchDeps) {
@@ -51,6 +53,17 @@ export class GitWorkbenchService implements GitUiBridge {
   onChanged(callback: (event: GitChangedEvent) => void) {
     this.changed.add(callback)
     return () => { this.changed.delete(callback) }
+  }
+  onFetchAllProgress(callback: (event: GitFetchAllProgressEvent) => void) {
+    this.fetchAllProgress.add(callback)
+    return () => { this.fetchAllProgress.delete(callback) }
+  }
+
+  private emitFetchAllProgress(event: GitFetchAllProgressEvent) {
+    if (this.disposed) return
+    for (const listener of this.fetchAllProgress) {
+      try { listener(event) } catch {}
+    }
   }
 
   notifyRepoChanged(repoDir: string, reason = 'task-terminal') {
@@ -66,6 +79,7 @@ export class GitWorkbenchService implements GitUiBridge {
     for (const controller of this.operations.values()) controller.abort()
     this.operations.clear()
     this.changed.clear()
+    this.fetchAllProgress.clear()
     this.ports.output.dispose()
   }
 
@@ -218,7 +232,7 @@ export class GitWorkbenchService implements GitUiBridge {
   }
 
   dispatchAgent(input: GitDispatchAgentInput) {
-    if (input.action === 'review-changes' || input.action === 'explain-commit') {
+    if (input.action === 'review-changes' || input.action === 'explain-commit' || input.action === 'summarize-compare') {
       return this.run(async () => {
         const ctx = await this.context(input.dir)
         const readonlyRoot = path.join(this.deps.userData, 'git-readonly-sessions')
@@ -256,6 +270,131 @@ export class GitWorkbenchService implements GitUiBridge {
   }
   commitOp(input: GitCommitOpInput) { return this.write(input, 'commit-op', write => commitOp(write, input)) }
   applyHunk(input: GitApplyHunkInput) { return this.write(input, 'apply-hunk', write => applyHunk(write, input)) }
+  applyLines(input: GitApplyLinesInput) { return this.write(input, 'apply-lines', write => applyLines(write, input)) }
+  compareRefs(input: GitCompareRefsRequest) { return this.run(async () => compareRefs(await this.context(input.dir), input)) }
+  blame(input: GitBlameRequest) { return this.run(async () => getBlame(await this.context(input.dir), input)) }
+  fetchAll(input: GitFetchAllInput): Promise<GitUiResult<GitFetchAllData>> {
+    const opId = input.opId ?? randomUUID()
+    return this.operation(opId, async (signal) => {
+      if (!input || !Array.isArray(input.dirs)) throw new GuardError('bad-request', '无效的仓库列表')
+      const concurrency = Math.max(1, Math.min(5, Math.floor(input.concurrency ?? 3)))
+      const tasks = this.ports.store.list()
+      const recent = await this.deps.recentDirs()
+      const knownDirs = [...recent, ...tasks.map(task => task.worktree?.repoDir || task.workdir)]
+      const unique = new Map<string, RepoContext>()
+      const rejected: GitFetchAllItemResult[] = []
+
+      for (const rawDir of input.dirs) {
+        if (!rawDir || isManagedWorktreePath(rawDir)) continue
+        try {
+          const ctx = await guardDirectory(this.ports, rawDir, tasks)
+          if (ctx.ownership === 'not-a-repo') continue
+          const key = sharedPathKey(ctx.repoDir || ctx.dir)
+          if (!unique.has(key)) unique.set(key, ctx)
+        } catch (error) {
+          rejected.push({
+            repoDir: rawDir,
+            name: path.basename(path.resolve(rawDir)) || rawDir,
+            ok: false,
+            code: error instanceof GuardError ? error.code : 'dir-not-allowed',
+            error: sanitizeGitOutput(error instanceof Error ? error.message : String(error)).slice(0, 500),
+            durationMs: 0
+          })
+        }
+      }
+
+      const targets = [...unique.values()]
+      const total = targets.length + rejected.length
+      if (!total) {
+        return { ok: true, data: { total: 0, succeeded: 0, failed: 0, cancelled: 0, results: [] } }
+      }
+
+      const results: GitFetchAllItemResult[] = new Array(targets.length)
+      let next = 0
+      let completed = 0
+      for (const item of rejected) {
+        completed++
+        this.emitFetchAllProgress({ opId, repoDir: item.repoDir, name: item.name, phase: 'done', completed, total, result: item })
+      }
+
+      const runOne = async (initial: RepoContext): Promise<GitFetchAllItemResult> => {
+        const startedAt = Date.now()
+        const repoDir = initial.repoDir || initial.dir
+        const name = path.basename(path.resolve(repoDir)) || repoDir
+        if (signal.aborted || this.disposed) {
+          return { repoDir, name, ok: false, code: 'cancelled', error: '批量检查已取消', cancelled: true, durationMs: 0 }
+        }
+        this.emitFetchAllProgress({ opId, repoDir, name, phase: 'started', completed, total })
+        try {
+          return await withRepoWriteLock(initial.dir, async () => {
+            if (signal.aborted || this.disposed) {
+              return { repoDir, name, ok: false, code: 'cancelled', error: '批量检查已取消', cancelled: true, durationMs: Date.now() - startedAt }
+            }
+            const ctx = await this.context(initial.dir)
+            await requireKnownRepo(ctx, knownDirs)
+            const write: WriteContext = {
+              gitDir: ctx.gitDir,
+              git: (args, opts) => runGitStream(ctx.dir, args, { ...opts, output: this.ports.output, repoDir: ctx.repoDir }),
+              trashFile: this.deps.trashItem,
+              conflictKind: () => detectConflict(ctx.gitDir)
+            }
+            const fetched = await sync(write, { dir: ctx.dir, op: 'fetch' }, signal, ctx.ownership, this.credentials)
+            if (fetched.ok) {
+              const refreshed = await listRepos([ctx]).catch(() => null)
+              const repo = refreshed?.ok ? refreshed.data[0] : undefined
+              this.notifyRepoChanged(ctx.repoDir, 'fetch')
+              return {
+                repoDir,
+                name,
+                ok: true,
+                summary: fetched.data.summary,
+                durationMs: Date.now() - startedAt,
+                ...(repo ? { repo } : {})
+              }
+            }
+            return {
+              repoDir,
+              name,
+              ok: false,
+              code: fetched.code,
+              error: fetched.error,
+              ...(fetched.authRequired ? { authRequired: true } : {}),
+              ...(fetched.authHost ? { authHost: fetched.authHost } : {}),
+              ...(fetched.cancelled || fetched.code === 'cancelled' ? { cancelled: true } : {}),
+              durationMs: Date.now() - startedAt
+            }
+          })
+        } catch (error) {
+          const isCancelled = signal.aborted || (error instanceof GuardError && error.code === 'cancelled')
+          return {
+            repoDir,
+            name,
+            ok: false,
+            code: isCancelled ? 'cancelled' : error instanceof GuardError ? error.code : 'git-failed',
+            error: isCancelled ? '批量检查已取消' : sanitizeGitOutput(error instanceof Error ? error.message : String(error)).slice(0, 500),
+            ...(isCancelled ? { cancelled: true } : {}),
+            durationMs: Date.now() - startedAt
+          }
+        }
+      }
+
+      await Promise.all(Array.from({ length: Math.min(concurrency, targets.length) }, async () => {
+        while (next < targets.length) {
+          const idx = next++
+          const item = await runOne(targets[idx])
+          results[idx] = item
+          completed++
+          this.emitFetchAllProgress({ opId, repoDir: item.repoDir, name: item.name, phase: 'done', completed, total, result: item })
+        }
+      }))
+
+      const allResults = [...results, ...rejected]
+      const succeeded = allResults.filter(item => item.ok).length
+      const cancelled = allResults.filter(item => !item.ok && (item.cancelled || item.code === 'cancelled')).length
+      const failed = allResults.length - succeeded - cancelled
+      return { ok: true, data: { total: allResults.length, succeeded, failed, cancelled, results: allResults } }
+    })
+  }
   ignoreFile(input: GitIgnoreInput) { return this.write(input, 'ignore-file', write => ignoreFiles(write, input)) }
   revealFile(input: GitRevealFileInput) {
     return this.run(async () => revealFile(await this.context(input.dir), input, this.deps.showItemInFolder, this.deps.openPath))

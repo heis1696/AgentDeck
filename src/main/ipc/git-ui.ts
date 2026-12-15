@@ -3,8 +3,8 @@ import path from 'node:path'
 import { validDirectoryPath } from '../git-ui/guard'
 import { normalizeGitCredentialHost } from '../../shared/git-ui'
 import type {
-  GitApplyHunkInput, GitBranchOpInput, GitCommitDetailRequest, GitCommitOpInput,
-  GitCredentialDeleteInput, GitCredentialSaveInput, GitIgnoreInput,
+  GitApplyHunkInput, GitApplyLinesInput, GitBlameRequest, GitBranchOpInput, GitCommitDetailRequest, GitCommitOpInput,
+  GitCompareRefsRequest, GitCredentialDeleteInput, GitCredentialSaveInput, GitFetchAllInput, GitIgnoreInput,
   GitLogRequest, GitRevealFileInput, GitStashOpInput, GitSyncEphemeralCredential, GitTagOpInput,
   GitAiCommitMsgInput, GitCommitInput, GitConflictActionInput, GitConflictResolveSideInput,
   GitDiscardInput, GitDispatchAgentInput, GitMergeIntegrationInput, GitStageInput,
@@ -138,6 +138,7 @@ function content(max: number, allowEmpty = false): Validator<string> {
 
 const conflictKind = oneOf(['merge', 'rebase', 'cherry-pick', 'revert'] as const)
 const branchRefKind = oneOf(['local', 'remote'] as const)
+const compareMode = oneOf(['three-dot', 'two-dot'] as const)
 function branchOrEmpty(value: unknown): string {
   return value === '' ? '' : ref(value)
 }
@@ -154,14 +155,15 @@ function diff(value: unknown): GitUiDiffRequest {
   const input = object<GitUiDiffRequest>(value, {
     dir: directory, file,
     scope: oneOf(['unstaged', 'staged', 'untracked', 'commit', 'range'] as const),
-    baseRef: optional(ref), targetRef: optional(ref)
+    baseRef: optional(ref), targetRef: optional(ref),
+    compareMode: optional(compareMode)
   })
   if (input.scope === 'commit') {
-    if (input.baseRef === undefined || input.targetRef !== undefined) invalid()
+    if (input.baseRef === undefined || input.targetRef !== undefined || input.compareMode !== undefined) invalid()
     shortSha(input.baseRef)
   } else if (input.scope === 'range') {
     if (input.baseRef === undefined || input.targetRef === undefined) invalid()
-  } else if (input.baseRef !== undefined || input.targetRef !== undefined) invalid()
+  } else if (input.baseRef !== undefined || input.targetRef !== undefined || input.compareMode !== undefined) invalid()
   return input
 }
 
@@ -223,6 +225,19 @@ function hunk(value: unknown): GitApplyHunkInput {
   const input = object<GitApplyHunkInput>(value, {
     ...writeFields, file, hunkIndex: integer(0), scope: oneOf(['staged', 'unstaged'] as const),
     action: oneOf(['stage', 'unstage', 'discard'] as const), expectedHunkHeader: optional(line),
+    expectedHunkHash: sha256
+  })
+  if ((input.scope === 'staged') !== (input.action === 'unstage')) invalid()
+  if (input.expectedHunkHeader !== undefined && !/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(input.expectedHunkHeader)) invalid()
+  return input
+}
+
+function applyLinesInput(value: unknown): GitApplyLinesInput {
+  const input = object<GitApplyLinesInput>(value, {
+    ...writeFields, file, hunkIndex: integer(0), scope: oneOf(['staged', 'unstaged'] as const),
+    action: oneOf(['stage', 'unstage', 'discard'] as const),
+    lineIndices: items => list(items, integer(0, 100000), MAX_FILES, false),
+    expectedHunkHeader: optional(line),
     expectedHunkHash: sha256
   })
   if ((input.scope === 'staged') !== (input.action === 'unstage')) invalid()
@@ -298,17 +313,17 @@ export function registerGitUiIpc(ctx: IpcContext): void {
     dir: directory, agentId: optional(id), hint: optional(content(4096, true)), opId: optional(id)
   }), (service, input) => service.aiCommitMsg(input))
   handle('git-ui:dispatch-agent', (value) => object<GitDispatchAgentInput>(value, {
-    dir: directory, action: oneOf(['resolve-conflict', 'review-changes', 'explain-commit', 'split-commits'] as const),
+    dir: directory, action: oneOf(['resolve-conflict', 'review-changes', 'explain-commit', 'split-commits', 'summarize-compare'] as const),
     agentId: optional(id), note: optional(content(8192, true)), files: optional((items) => list(items, file, MAX_FILES, true)),
     conflictKind: optional(conflictKind), sourceBranch: optional(ref), targetBranch: optional(ref),
-    commitSha: optional(shortSha), relatedTaskId: optional(id)
+    commitSha: optional(shortSha), compareMode: optional(compareMode), relatedTaskId: optional(id)
   }), (service, input) => service.dispatchAgent(input))
   handle('git-ui:output-list', directory, (service, input) => service.outputList(input))
   handle('git-ui:open-backups-dir', directory, (service, input) => service.openBackupsDir(input))
   handle('git-ui:log', value => object<GitLogRequest>(value, {
     dir: directory, limit: optional(integer(1, 500)), skip: optional(integer(0)),
     scope: optional(ref), snapshotTips: optional(items => list(items, sha, 500, true)),
-    author: optional(line), query: optional(line), path: optional(file)
+    author: optional(line), query: optional(line), path: optional(file), follow: optional(boolean)
   }), (service, input) => service.log(input))
   handle('git-ui:commit-detail', value => object<GitCommitDetailRequest>(value, {
     dir: directory, commitSha: shortSha
@@ -341,6 +356,26 @@ export function registerGitUiIpc(ctx: IpcContext): void {
     reset: { ...commitFields, resetMode: oneOf(['soft', 'mixed', 'hard'] as const) }
   }), (service, input) => service.commitOp(input))
   handle('git-ui:apply-hunk', hunk, (service, input) => service.applyHunk(input))
+  handle('git-ui:apply-lines', applyLinesInput, (service, input) => service.applyLines
+    ? service.applyLines(input)
+    : Promise.resolve({ ok: false, code: 'unsupported', error: '行级操作服务不可用' }))
+  handle('git-ui:compare-refs', value => object<GitCompareRefsRequest>(value, {
+    dir: directory, baseRef: ref, targetRef: ref, mode: optional(compareMode)
+  }), (service, input) => service.compareRefs
+    ? service.compareRefs(input)
+    : Promise.resolve({ ok: false, code: 'unsupported', error: '对比服务不可用' }))
+  handle('git-ui:blame', value => object<GitBlameRequest>(value, {
+    dir: directory, file, ref: optional(ref), ignoreWhitespace: optional(boolean), maxLines: optional(integer(1, 5000))
+  }), (service, input) => service.blame
+    ? service.blame(input)
+    : Promise.resolve({ ok: false, code: 'unsupported', error: 'Blame 追溯服务不可用' }))
+  handle('git-ui:fetch-all', value => object<GitFetchAllInput>(value, {
+    dirs: items => list(items, directory, 200, true),
+    concurrency: optional(integer(1, 5)),
+    opId: optional(id)
+  }), (service, input) => service.fetchAll
+    ? service.fetchAll(input)
+    : Promise.resolve({ ok: false, code: 'unsupported', error: '批量更新服务不可用' }))
   handle('git-ui:ignore-file', value => object<GitIgnoreInput>(value, {
     dir: directory, patterns: items => list(items, line, MAX_FILES, false)
   }), (service, input) => service.ignoreFile(input))

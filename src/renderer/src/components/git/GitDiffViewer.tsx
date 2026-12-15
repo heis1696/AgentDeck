@@ -1,31 +1,60 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
-import { ArrowDown, ArrowUp, ChevronDown, ChevronUp, Copy, WrapText } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent } from 'react'
+import { ArrowDown, ArrowUp, ChevronDown, ChevronUp, Copy, History, WrapText } from 'lucide-react'
 import type { ThemedToken } from 'shiki'
 import { buildSideBySideDiff, splitDiffLines, type GitHunkAction, type GitUiDiffData, type SideBySideCellKind } from '../../../../shared/git-ui'
 import { ensureShikiLanguage, fileShikiLanguage, getSharedHighlighter } from '../../ui/shiki'
 import { ui } from '../../ui/interaction-center'
 import { GitTooltip } from './GitTooltip'
 
-type Cell = { kind: SideBySideCellKind | 'meta'; text: string; number?: number }
+type Cell = {
+  kind: SideBySideCellKind | 'meta'
+  text: string
+  number?: number
+  hunkIndex?: number
+  lineIndex?: number
+}
 type Row = { cells: Cell[]; hunk?: boolean; hunkIndex?: number }
 
 function diffRows(diff: string, split: boolean): Row[] {
   if (split) return buildSideBySideDiff(diff).map(row => row.kind === 'hunk'
     ? { hunk: true, hunkIndex: row.hunkIndex, cells: [{ kind: 'meta', text: row.hunkText ?? '' }] }
     : { cells: [
-      { number: row.oldNo, kind: row.oldKind, text: row.oldText ?? '' },
-      { number: row.newNo, kind: row.newKind, text: row.newText ?? '' }
+      { number: row.oldNo, kind: row.oldKind, text: row.oldText ?? '', hunkIndex: row.lineHunkIndex, lineIndex: row.oldLineIndex },
+      { number: row.newNo, kind: row.newKind, text: row.newText ?? '', hunkIndex: row.lineHunkIndex, lineIndex: row.newLineIndex }
     ] })
   let inHunk = false
   let hunkIndex = 0
+  let currentHunk = -1
+  let hunkLineIdx = 0
   const lines = splitDiffLines(diff)
   return lines.map(text => {
     const hunk = text.startsWith('@@')
     const indexedHunk = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(text)
-    if (hunk) inHunk = true
-    if (text.startsWith('diff --')) inHunk = false
-    const kind = !inHunk || hunk ? 'meta' : text.startsWith('+') ? 'add' : text.startsWith('-') ? 'del' : 'ctx'
-    return { hunk, hunkIndex: indexedHunk ? hunkIndex++ : undefined, cells: [{ kind, text }] }
+    if (hunk) {
+      inHunk = true
+      if (indexedHunk) {
+        currentHunk = hunkIndex
+        hunkLineIdx = 0
+      } else {
+        currentHunk = -1
+      }
+    }
+    if (text.startsWith('diff --')) {
+      inHunk = false
+      currentHunk = -1
+    }
+    const noNewline = inHunk && text.startsWith('\\ No newline')
+    const kind = !inHunk || hunk || noNewline ? 'meta' : text.startsWith('+') ? 'add' : text.startsWith('-') ? 'del' : 'ctx'
+    let lineIndex: number | undefined
+    if (inHunk && !hunk && !noNewline && currentHunk >= 0) {
+      const idx = hunkLineIdx++
+      if (kind === 'add' || kind === 'del') lineIndex = idx
+    }
+    return {
+      hunk,
+      hunkIndex: indexedHunk ? hunkIndex++ : undefined,
+      cells: [{ kind, text, ...(lineIndex !== undefined ? { hunkIndex: currentHunk, lineIndex } : {}) }]
+    }
   })
 }
 
@@ -54,19 +83,28 @@ function useHighlight(rows: Row[], file: string, split: boolean) {
   return colors
 }
 
-export function GitDiffViewer({ data, hint, initialSplit = true, canApplyHunk = false, hunkBusy = false, onApplyHunk }: {
+export function GitDiffViewer({
+  data, hint, initialSplit = true, canApplyHunk = false, canApplyLines = false, hunkBusy = false,
+  onApplyHunk, onApplyLines, canBlame = false, onOpenBlame
+}: {
   data?: GitUiDiffData
   hint?: string
   initialSplit?: boolean
   canApplyHunk?: boolean
+  canApplyLines?: boolean
   hunkBusy?: boolean
   onApplyHunk?: (action: GitHunkAction, hunkIndex: number, hunkHeader: string, hunkHash?: string) => void
+  onApplyLines?: (action: GitHunkAction, hunkIndex: number, lineIndices: number[], hunkHeader: string, hunkHash?: string) => void
+  canBlame?: boolean
+  onOpenBlame?: () => void
 }) {
   const [preferSplit, setPreferSplit] = useState(initialSplit)
   const [wrap, setWrap] = useState(false)
   const [query, setQuery] = useState('')
   const [hit, setHit] = useState(0)
   const [block, setBlock] = useState(-1)
+  const [selectedByHunk, setSelectedByHunk] = useState<Record<number, number[]>>({})
+  const lastClicked = useRef<{ hunkIndex: number; lineIndex: number } | null>(null)
   const input = useRef<HTMLInputElement>(null)
   const viewport = useRef<HTMLDivElement>(null)
   const diff = data?.diff || ''
@@ -74,8 +112,24 @@ export function GitDiffViewer({ data, hint, initialSplit = true, canApplyHunk = 
   const split = preferSplit && !combined
   const showHunkActions = canApplyHunk && data && !data.binary && !data.empty && !data.truncated && !combined &&
     (data.scope === 'unstaged' || data.scope === 'staged')
+  const showLineSelect = !!showHunkActions && canApplyLines && typeof onApplyLines === 'function'
+  const showBlameButton = canBlame && typeof onOpenBlame === 'function' && !!data && !data.binary && data.scope !== 'untracked'
   const rows = useMemo(() => diff && !data?.binary ? diffRows(diff, split) : [], [diff, data?.binary, split])
   const hunks = useMemo(() => rows.flatMap((row, index) => row.hunk ? [index] : []), [rows])
+  const changeIndicesByHunk = useMemo(() => {
+    const map = new Map<number, number[]>()
+    for (const row of rows) {
+      for (const cell of row.cells) {
+        if ((cell.kind === 'add' || cell.kind === 'del') && cell.hunkIndex !== undefined && cell.lineIndex !== undefined) {
+          const list = map.get(cell.hunkIndex) ?? []
+          list.push(cell.lineIndex)
+          map.set(cell.hunkIndex, list)
+        }
+      }
+    }
+    for (const [key, list] of map) map.set(key, [...new Set(list)].sort((a, b) => a - b))
+    return map
+  }, [rows])
   const matches = useMemo(() => {
     const needle = query.toLowerCase()
     return needle ? rows.flatMap((row, index) => row.cells.some(cell => cell.text.toLowerCase().includes(needle)) ? [index] : []) : []
@@ -97,8 +151,10 @@ export function GitDiffViewer({ data, hint, initialSplit = true, canApplyHunk = 
   }, [])
   useEffect(() => {
     setHit(0); setBlock(-1); setLimit(800)
+    setSelectedByHunk({})
+    lastClicked.current = null
     if (viewport.current) viewport.current.scrollTop = 0
-  }, [rows, data?.file])
+  }, [data, split])
   useEffect(() => {
     if (anchor === undefined) return
     if (anchor >= limit) { setLimit(anchor + 100); return }
@@ -111,11 +167,58 @@ export function GitDiffViewer({ data, hint, initialSplit = true, canApplyHunk = 
   function jump(step: number) {
     setBlock((block < 0 ? (step > 0 ? 0 : hunks.length - 1) : (block + step + hunks.length) % hunks.length))
   }
+  function toggleLine(hunkIndex: number, lineIndex: number, event: MouseEvent<HTMLButtonElement>) {
+    if (!showLineSelect || hunkBusy) return
+    const shiftKey = event.shiftKey
+    const prevAnchor = lastClicked.current
+    lastClicked.current = { hunkIndex, lineIndex }
+    const validChanges = changeIndicesByHunk.get(hunkIndex) ?? []
+    setSelectedByHunk(previous => {
+      const currentSet = new Set(previous[hunkIndex] ?? [])
+      const adding = !currentSet.has(lineIndex)
+      if (shiftKey && prevAnchor?.hunkIndex === hunkIndex) {
+        const lo = Math.min(prevAnchor.lineIndex, lineIndex)
+        const hi = Math.max(prevAnchor.lineIndex, lineIndex)
+        for (const candidate of validChanges) {
+          if (candidate >= lo && candidate <= hi) {
+            if (adding) currentSet.add(candidate)
+            else currentSet.delete(candidate)
+          }
+        }
+      } else if (adding) {
+        currentSet.add(lineIndex)
+      } else {
+        currentSet.delete(lineIndex)
+      }
+      const nextList = [...currentSet].sort((a, b) => a - b)
+      if (!nextList.length) {
+        const copy = { ...previous }
+        delete copy[hunkIndex]
+        return copy
+      }
+      return { ...previous, [hunkIndex]: nextList }
+    })
+  }
+  function clearHunkSelection(hunkIndex: number) {
+    setSelectedByHunk(previous => {
+      if (!previous[hunkIndex]) return previous
+      const copy = { ...previous }
+      delete copy[hunkIndex]
+      return copy
+    })
+  }
   function applyHunk(action: GitHunkAction, row: Row) {
     if (!showHunkActions || hunkBusy || !onApplyHunk || row.hunkIndex === undefined) return
     const hash = data?.hunkHashes?.[row.hunkIndex]
     if (!hash) return
     onApplyHunk(action, row.hunkIndex, row.cells[0].text, hash)
+  }
+  function applySelectedLines(action: GitHunkAction, row: Row) {
+    if (!showLineSelect || hunkBusy || !onApplyLines || row.hunkIndex === undefined) return
+    const indices = selectedByHunk[row.hunkIndex]
+    const hash = data?.hunkHashes?.[row.hunkIndex]
+    if (!indices?.length || !hash) return
+    onApplyLines(action, row.hunkIndex, indices, row.cells[0].text, hash)
   }
   async function copy() {
     try { await navigator.clipboard.writeText(diff); ui.toast.success('差异内容已复制') }
@@ -158,6 +261,9 @@ export function GitDiffViewer({ data, hint, initialSplit = true, canApplyHunk = 
         <GitTooltip title="下一改动块" desc="跳转到下一个代码变更区域"><button className="gw-btn gw-btn-sm gw-btn-ghost" aria-label="下一改动" disabled={!hunks.length} onClick={() => jump(1)}><ArrowDown size={14} /></button></GitTooltip>
         <GitTooltip title="自动换行" desc="切换长代码行是否折行显示"><button className="gw-btn gw-btn-sm gw-btn-ghost" aria-label="自动换行" aria-pressed={wrap} onClick={() => setWrap(!wrap)}><WrapText size={14} /></button></GitTooltip>
         <GitTooltip title="复制差异补丁" desc="复制当前文件的原始 Diff 文本到剪贴板"><button className="gw-btn gw-btn-sm gw-btn-ghost" disabled={!diff} onClick={() => void copy()}><Copy size={14} />复制差异</button></GitTooltip>
+        {showBlameButton && <GitTooltip title="查看逐行追溯 (Blame)" desc="查看此文件每一行的最后修改提交、作者与时间">
+          <button type="button" className="gw-btn gw-btn-sm gw-btn-ghost" onClick={() => onOpenBlame?.()}><History size={14} />追溯</button>
+        </GitTooltip>}
       </div>
     </div>
     {data?.truncated && <div role="status" className="gw-notice">差异内容过长已截断，仅显示前 256 KB。</div>}
@@ -170,21 +276,47 @@ export function GitDiffViewer({ data, hint, initialSplit = true, canApplyHunk = 
       </div>
         : <table className="gw-diff-table" data-layout={split ? 'split' : 'unified'}><tbody>
           {visible.map((row, index) => <tr key={index} data-line={index} data-current={index === anchor} data-hunk-index={row.hunkIndex}>
-            {row.cells.map((cell, column) => <td key={column} className={row.hunk ? 'gw-diff-hunk' : undefined} data-kind={cell.kind} colSpan={row.hunk && split ? 2 : 1}>
-              {row.hunk ? <div className="gw-hunk-bar">
-                <code>{content(cell, index === current)}</code>
-                {showHunkActions && row.hunkIndex !== undefined && (() => {
-                  const missingHash = !data.hunkHashes?.[row.hunkIndex]
-                  const actDisabled = hunkBusy || !onApplyHunk || missingHash
-                  return <span className="gw-hunk-acts" aria-busy={hunkBusy || undefined}>
-                    {data.scope === 'unstaged' ? <>
-                      <button type="button" className="gw-btn gw-btn-sm" disabled={actDisabled} onClick={() => applyHunk('stage', row)}>暂存此块</button>
-                      <button type="button" className="gw-btn gw-btn-sm gw-btn-danger gw-danger" disabled={actDisabled} onClick={() => applyHunk('discard', row)}>丢弃此块</button>
-                    </> : <button type="button" className="gw-btn gw-btn-sm" disabled={actDisabled} onClick={() => applyHunk('unstage', row)}>取消暂存此块</button>}
-                  </span>
-                })()}
-              </div> : <>{split && <span className="gw-number gw-ln">{cell.number}</span>}<code>{content(cell, index === current)}</code></>}
-            </td>)}
+            {row.cells.map((cell, column) => {
+              const selectable = showLineSelect && (cell.kind === 'add' || cell.kind === 'del') && cell.hunkIndex !== undefined && cell.lineIndex !== undefined
+              const lineChecked = selectable && !!(selectedByHunk[cell.hunkIndex!]?.includes(cell.lineIndex!))
+              return <td key={column} className={row.hunk ? 'gw-diff-hunk' : undefined} data-kind={cell.kind}
+                data-line-selected={lineChecked ? 'true' : undefined} colSpan={row.hunk && split ? 2 : 1}>
+                {row.hunk ? <div className="gw-hunk-bar">
+                  <code>{content(cell, index === current)}</code>
+                  {showHunkActions && row.hunkIndex !== undefined && (() => {
+                    const missingHash = !data.hunkHashes?.[row.hunkIndex]
+                    const actDisabled = hunkBusy || !onApplyHunk || missingHash
+                    const pickedCount = selectedByHunk[row.hunkIndex]?.length ?? 0
+                    const lineDisabled = hunkBusy || !onApplyLines || missingHash
+                    return <span className="gw-hunk-acts" aria-busy={hunkBusy || undefined}>
+                      {showLineSelect && pickedCount > 0 && <>
+                        {data.scope === 'unstaged' ? <>
+                          <button type="button" className="gw-btn gw-btn-sm gw-btn-primary" disabled={lineDisabled} onClick={() => applySelectedLines('stage', row)}>暂存选中行 ({pickedCount})</button>
+                          <button type="button" className="gw-btn gw-btn-sm gw-btn-danger gw-danger" disabled={lineDisabled} onClick={() => applySelectedLines('discard', row)}>丢弃选中行 ({pickedCount})</button>
+                        </> : <button type="button" className="gw-btn gw-btn-sm gw-btn-primary" disabled={lineDisabled} onClick={() => applySelectedLines('unstage', row)}>取消暂存选中行 ({pickedCount})</button>}
+                        <button type="button" className="gw-btn gw-btn-sm gw-btn-ghost" disabled={hunkBusy} onClick={() => clearHunkSelection(row.hunkIndex!)}>清空勾选</button>
+                        <span className="gw-hunk-sep" aria-hidden="true" />
+                      </>}
+                      {data.scope === 'unstaged' ? <>
+                        <button type="button" className="gw-btn gw-btn-sm" disabled={actDisabled} onClick={() => applyHunk('stage', row)}>暂存此块</button>
+                        <button type="button" className="gw-btn gw-btn-sm gw-btn-danger gw-danger" disabled={actDisabled} onClick={() => applyHunk('discard', row)}>丢弃此块</button>
+                      </> : <button type="button" className="gw-btn gw-btn-sm" disabled={actDisabled} onClick={() => applyHunk('unstage', row)}>取消暂存此块</button>}
+                    </span>
+                  })()}
+                </div> : <>
+                  {selectable ? <button type="button" className={`gw-line-select${lineChecked ? ' checked' : ''}`}
+                    disabled={hunkBusy} aria-pressed={lineChecked}
+                    aria-label={`${lineChecked ? '取消勾选' : '勾选'}第 ${cell.number ?? (cell.lineIndex! + 1)} 行变更`}
+                    data-hunk={cell.hunkIndex} data-hunk-line={cell.lineIndex}
+                    title="单击勾选此行，Shift+单击连续勾选"
+                    onClick={event => toggleLine(cell.hunkIndex!, cell.lineIndex!, event)}>
+                    <span className="gw-line-check" aria-hidden="true">{lineChecked ? '✓' : ''}</span>
+                    {split && <span className="gw-ln-num">{cell.number}</span>}
+                  </button> : split && <span className="gw-number gw-ln">{cell.number}</span>}
+                  <code>{content(cell, index === current)}</code>
+                </>}
+              </td>
+            })}
           </tr>)}
         </tbody></table>}
       {rows.length > limit && <button onClick={() => setLimit(limit + 800)}>显示更多（剩余 {rows.length - limit} 行）</button>}

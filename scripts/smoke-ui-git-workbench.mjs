@@ -289,7 +289,7 @@ const refs = {
 const snapshotTips = [head, firstParent, secondParent]
 const extraCommit = { ...commits[3], hash: 'e'.repeat(40), shortHash: 'eeeeeee', subject: '更早的提交' }
 const calls = []
-const listeners = { output: new Set(), changed: new Set() }
+const listeners = { output: new Set(), changed: new Set(), fetchAllProgress: new Set() }
 const ok = data => ({ ok: true, data })
 const remember = (name, input) => { calls.push([name, input]); return input }
 const last = name => calls.findLast(call => call[0] === name)?.[1]
@@ -299,11 +299,16 @@ const emit = (name, event) => {
   assert.ok(listeners[name].size, `缺少 ${name} 订阅`)
   for (const listener of [...listeners[name]]) listener(event)
 }
+const emitOptional = (name, event) => {
+  for (const listener of [...listeners[name]]) listener(event)
+}
 const command = (name, data = {}) => async request => { remember(name, request); return ok(typeof data === 'function' ? data(request) : data) }
 let draftMode = 'success'
 let releaseDraft
 let syncMode = 'success'
 let releaseSync
+let fetchAllMode = 'success'
+let releaseFetchAll
 let pendingStashPreview
 let reads = 0
 let savedCredentials = []
@@ -348,6 +353,47 @@ const api = window.agentdeck.gitUi = {
   },
   commitOp: command('commitOp', request => ({ op: request.op, summary: '完成' })),
   applyHunk: command('applyHunk', request => ({ file: request.file, action: request.action, hunkIndex: request.hunkIndex })),
+  applyLines: command('applyLines', request => ({ file: request.file, action: request.action, hunkIndex: request.hunkIndex, appliedLines: request.lineIndices.length })),
+  compareRefs: command('compareRefs', request => ({
+    baseRef: request.baseRef,
+    targetRef: request.targetRef,
+    baseSha: head,
+    targetSha: firstParent,
+    mergeBaseSha: base,
+    mode: request.mode || 'three-dot',
+    effectiveMode: request.mode || 'three-dot',
+    aheadCount: 2,
+    behindCount: 1,
+    totalAdditions: 5,
+    totalDeletions: 2,
+    files: [
+      { status: 'M', path: 'src/a.txt', additions: 4, deletions: 2 },
+      { status: 'R', path: 'src/renamed.txt', origPath: 'src/old.txt', additions: 1, deletions: 0 }
+    ]
+  })),
+  blame: command('blame', request => ({
+    file: request.file,
+    ...(request.ref ? { ref: request.ref } : {}),
+    ignoreWhitespace: !!request.ignoreWhitespace,
+    binary: false,
+    truncated: false,
+    totalLines: 2,
+    lines: [
+      { commitSha: firstParent, shortHash: firstParent.slice(0, 7), author: 'Alice', authorEmail: 'alice@example.test', authorTime: 1765700000, summary: '搜索修复', origLine: 1, line: 1, content: 'const alpha = 1' },
+      { commitSha: '0'.repeat(40), shortHash: '未提交', author: '未提交改动', authorTime: 1765700060, summary: '当前工作区尚未提交的修改', origLine: 2, line: 2, content: 'const beta = 2', uncommitted: true }
+    ]
+  })),
+  fetchAll: async request => {
+    remember('fetchAll', request)
+    if (fetchAllMode === 'pending') return new Promise(resolve => { releaseFetchAll = resolve })
+    const results = request.dirs.map((repoDir, index) => index === 0
+      ? { repoDir, name: repoDir.split('/').at(-1) || repoDir, ok: true, summary: '获取完成 · 已是最新', durationMs: 12, repo: { repoDir, name: repoDir.split('/').at(-1) || repoDir, isRepo: true, branch: 'main', ahead: 1, behind: 2, staged: 0, unstaged: 1, untracked: 0, conflicted: 0, pendingIntegrationCount: 1, activeTaskCount: 0 } }
+      : { repoDir, name: repoDir.split('/').at(-1) || repoDir, ok: false, code: 'auth-required', error: '认证失败', authRequired: true, authHost: 'https://git.example.test', durationMs: 15 })
+    for (let i = 0; i < results.length; i++) {
+      emitOptional('fetchAllProgress', { opId: request.opId, repoDir: results[i].repoDir, name: results[i].name, phase: 'done', completed: i + 1, total: results.length, result: results[i] })
+    }
+    return ok({ total: results.length, succeeded: results.filter(r => r.ok).length, failed: results.filter(r => !r.ok).length, cancelled: 0, results })
+  },
   ignoreFile: command('ignoreFile', { added: ['src/a.txt'], skipped: [] }),
   revealFile: command('revealFile', request => ({ path: `${request.dir}/${request.file}` })),
   sync: request => {
@@ -383,7 +429,7 @@ const api = window.agentdeck.gitUi = {
     savedCredentials = savedCredentials.filter(item => item.id !== input.id)
     return ok({ deleted: savedCredentials.length !== before })
   },
-  onOutput: subscribe('output'), onChanged: subscribe('changed')
+  onOutput: subscribe('output'), onChanged: subscribe('changed'), onFetchAllProgress: subscribe('fetchAllProgress')
 }
 const refresh = () => act(async () => { emit('changed', { repoDir: dir, reason: 'test', ts: Date.now() }) })
 async function open(target) {
@@ -1679,6 +1725,111 @@ assert.deepEqual(added, ['/picked-repo'])
   await remountWorkbench()
   await waitFor(() => selectedRepo().value === repoB && selectedTab(tab(/工作区变更/)), '再次重挂载恢复仓库与模式')
   assert.equal(ui.getState().gitTarget?.dir, dir)
+
+  // ===== 阶段 3 UI 交互回归：行级勾选、双提交/分支对比、Blame 视图跳转与多仓总览批量检查 =====
+  status = dirty
+  await open({ dir, mode: 'working-tree' })
+  await waitFor(() => !!query('.gw-wt-files .gw-file-row') && all('.gw-line-select').length >= 3, '行级勾选控件就绪')
+  // 1) 行级单击勾选与 Shift+Click 连续勾选（分栏与统一内联）
+  const firstHunkLineBtns = all('.gw-line-select[data-hunk="0"]')
+  assert.ok(firstHunkLineBtns.length >= 3, '首块应有至少 3 条可勾选变更行')
+  await click(query('.gw-line-select[data-hunk="0"][data-hunk-line="0"]'))
+  assert.ok(button(/暂存选中行 \(1\)/, all('.gw-hunk-acts')[0]), '单选 1 行后应显示暂存选中行 (1)')
+  await click(query('.gw-line-select[data-hunk="0"][data-hunk-line="2"]'), { shiftKey: true })
+  assert.ok(button(/暂存选中行 \(3\)/, all('.gw-hunk-acts')[0]), 'Shift+Click 连续勾选应选中 3 行')
+  await click(button(/暂存选中行 \(3\)/, all('.gw-hunk-acts')[0]))
+  await waitFor(() => count('applyLines') === 1 && !query('.gw-line-select.checked'), '行级暂存调用 applyLines 并在刷新后清空勾选')
+  assert.deepEqual(last('applyLines'), {
+    dir, file: 'src/a.txt', scope: 'unstaged', action: 'stage', hunkIndex: 0,
+    lineIndices: [0, 1, 2], expectedHunkHeader: '@@ -3,3 +3,2 @@', expectedHunkHash: hunkHashes[0],
+    expectedHeadSha: head, expectedBranch: 'main'
+  })
+  // 丢弃选中行需要二次确认
+  await click(query('.gw-line-select[data-hunk="0"][data-hunk-line="0"]'))
+  const beforeLineDiscard = count('applyLines')
+  await click(button(/丢弃选中行 \(1\)/, all('.gw-hunk-acts')[0]))
+  assert.equal(count('applyLines'), beforeLineDiscard, '确认前不得丢弃选中行')
+  await confirm()
+  await waitFor(() => count('applyLines') === beforeLineDiscard + 1, '确认后丢弃选中行')
+  assert.equal(last('applyLines').action, 'discard')
+  assert.deepEqual(last('applyLines').lineIndices, [0])
+  // 统一内联下同样支持勾选与已暂存文件取消暂存选中行
+  await click(fileRow(/indexed\.txt/))
+  await waitFor(() => last('diff')?.file === 'indexed.txt' && last('diff')?.scope === 'staged', '切到已暂存文件')
+  await click(button(/统一内联/))
+  await waitFor(() => !!query('[data-layout=unified] .gw-line-select'), '统一内联行选框')
+  await click(query('[data-layout=unified] .gw-line-select[data-hunk="0"]'))
+  await click(button(/取消暂存选中行 \(1\)/, all('.gw-hunk-acts')[0]))
+  await waitFor(() => last('applyLines')?.action === 'unstage' && last('applyLines')?.scope === 'staged', '行级取消暂存')
+  await click(button(/左右分栏/))
+
+  // 2) Blame 视图：从 Diff 顶栏进入、切换 -w 忽略空白、点击提交短哈希跳转提交历史
+  await click(button(/^追溯$/, query('.gw-diffbar')))
+  await waitFor(() => !!query('.gw-blame-pane') && host.textContent.includes('const alpha = 1'), '打开 Blame 视图')
+  assert.equal(last('blame').dir, dir)
+  assert.equal(last('blame').file, 'indexed.txt')
+  assert.equal(last('blame').ignoreWhitespace, false)
+  assert.match(query('.gw-blame-pane').textContent, /未提交/)
+  const blameCountBeforeWs = count('blame')
+  await click(query('.gw-blame-pane input[type=checkbox]'))
+  await waitFor(() => count('blame') === blameCountBeforeWs + 1 && last('blame').ignoreWhitespace === true, '切换忽略空白重拉 Blame')
+  await click(query('.gw-blame-sha'))
+  await waitFor(() => selectedTab(tab(/提交历史/)) && last('commitDetail')?.commitSha === firstParent, '点击 Blame 提交哈希跳转并定位提交')
+
+  // 3) 任意双提交 & 双分支对比：Ctrl+Click 选中两个提交 → 对比面板 → 切换三点/两点 → 互换 → 让 Agent 总结
+  await click(commitRow(/合并提交/))
+  await click(commitRow(/侧分支/), { ctrlKey: true })
+  await waitFor(() => !!query('.gw-compare-pick-bar'), 'Ctrl+Click 选中两个提交应出现对比操作条')
+  await click(button(/对比这两次提交/, query('.gw-compare-pick-bar')))
+  await waitFor(() => !!query('.gw-compare-pane') && last('compareRefs')?.baseRef === head && last('compareRefs')?.targetRef === secondParent, '进入双提交对比面板')
+  assert.equal(last('compareRefs').mode, 'three-dot')
+  assert.match(query('.gw-compare-pane').textContent, /renamed\.txt/)
+  await waitFor(() => last('diff')?.scope === 'range' && last('diff')?.file === 'src/a.txt', '自动预览对比首文件差异')
+  await click(button(/两点/, query('.gw-compare-pane')))
+  await waitFor(() => last('compareRefs')?.mode === 'two-dot' && last('diff')?.compareMode === 'two-dot', '切换两点直接对比')
+  await click(button(/互换对比方向/, query('.gw-compare-pane')))
+  await waitFor(() => last('compareRefs')?.baseRef === secondParent && last('compareRefs')?.targetRef === head, '互换基准与目标')
+  const dispatchBeforeCompare = count('dispatch')
+  await click(button(/让 Agent 总结本次对比改动/, query('.gw-compare-pane')))
+  await waitFor(() => count('dispatch') === dispatchBeforeCompare + 1, '派发 Agent 总结对比改动')
+  assert.equal(last('dispatch').action, 'summarize-compare')
+  assert.equal(last('dispatch').sourceBranch, secondParent)
+  assert.equal(last('dispatch').targetBranch, head)
+  assert.equal(last('dispatch').compareMode, 'two-dot')
+  await click(button(/关闭对比/, query('.gw-compare-pane')))
+  assert.ok(!query('.gw-compare-pane'), '关闭对比面板')
+
+  // 从侧栏分支右键触发「与当前分支对比」
+  await context(treeItem(/feature\/search/))
+  await click(menuItem(/与当前分支对比/))
+  await waitFor(() => !!query('.gw-compare-pane') && last('compareRefs')?.targetRef === 'feature/search', '分支右键与当前分支对比')
+  await click(button(/关闭对比/, query('.gw-compare-pane')))
+
+  // 4) 多仓总览 & 一键全部检查更新（搜索筛选、单仓成功/失败展示、点击卡片切换、取消批量检查）
+  await click(button(/多仓总览/, query('.gw-topbar')))
+  await waitFor(() => !!query('.gw-multirepo-pane') && all('.gw-repo-card').length >= 2, '打开多仓库总览面板')
+  const multiSearch = query('.gw-multirepo-search')
+  await input(multiSearch, 'persistent-repo-b')
+  assert.equal(all('.gw-repo-card').length, 1, '多仓总览应支持按名称筛选')
+  await input(multiSearch, '')
+  assert.ok(all('.gw-repo-card').length >= 2)
+  await click(button(/一键全部检查更新/, query('.gw-multirepo-pane')))
+  await waitFor(() => count('fetchAll') === 1 && /批量检查结果/.test(query('.gw-multirepo-pane').textContent), '批量检查完成并展示汇总')
+  assert.match(query('.gw-multirepo-pane').textContent, /需登录认证/, '单仓失败应在卡片展示隔离错误')
+  // 取消批量检查
+  fetchAllMode = 'pending'
+  await click(button(/一键全部检查更新/, query('.gw-multirepo-pane')))
+  await waitFor(() => !!query('.gw-batch-bar'), '批量检查进行中展示进度条')
+  await click(button(/取消批量检查/, query('.gw-batch-bar')))
+  assert.equal(last('cancel'), last('fetchAll').opId)
+  await act(async () => { releaseFetchAll(ok({ total: 2, succeeded: 0, failed: 0, cancelled: 2, results: [] })) })
+  fetchAllMode = 'success'
+  await waitFor(() => !query('.gw-batch-bar'), '取消批量检查后收起进度条')
+  // 点击仓库卡片一键切换并关闭总览
+  const targetCard = all('.gw-repo-card').find(card => card.getAttribute('data-repo-dir') === dir)
+  assert.ok(targetCard, '应存在目标仓库卡片')
+  await click(targetCard)
+  await waitFor(() => !query('.gw-multirepo-pane') && selectedRepo().value === dir, '点击多仓卡片立即切换仓库并关闭总览')
 }
 await act(async () => { app.unmount() })
 assert.equal(listeners.output.size, 0)

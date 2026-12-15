@@ -1156,6 +1156,7 @@ const initMain = async (): Promise<void> => {
     })
     gitWorkbench.onOutput(entry => mainWindow?.webContents.send('git-ui:output', entry))
     gitWorkbench.onChanged(event => mainWindow?.webContents.send('git-ui:changed', event))
+    gitWorkbench.onFetchAllProgress(event => mainWindow?.webContents.send('git-ui:fetch-all-progress', event))
     registerIpcHandlers({
       gitWorkbench,
       rememberPickedWorkspace,

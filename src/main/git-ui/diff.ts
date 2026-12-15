@@ -331,14 +331,17 @@ export async function getDiff(ctx: ReadContext, input: GitUiDiffRequest): Promis
         if (!target.ok) return target
         revisions.push(target.data)
         trees.push(target.data)
-        // 三点语义与 integration.ts 的 target...source 同源：只展示 targetRef 自分叉以来的改动
-        const mergeBase = await resolveMergeBase(ctx, root, base.data, target.data)
-        if (!mergeBase.ok) return mergeBase
-        if (mergeBase.data) {
-          revisions[0] = mergeBase.data
-          trees[0] = mergeBase.data
-        } else {
-          rangeNote = '两分支无共同祖先，当前展示两端直接差异'
+        const mode = input.compareMode ?? 'three-dot'
+        if (mode === 'three-dot') {
+          // 三点语义与 integration.ts 的 target...source 同源：只展示 targetRef 自分叉以来的改动
+          const mergeBase = await resolveMergeBase(ctx, root, base.data, target.data)
+          if (!mergeBase.ok) return mergeBase
+          if (mergeBase.data) {
+            revisions[0] = mergeBase.data
+            trees[0] = mergeBase.data
+          } else {
+            rangeNote = '两分支无共同祖先，当前展示两端直接差异'
+          }
         }
       }
     } else if (input.scope === 'staged') {

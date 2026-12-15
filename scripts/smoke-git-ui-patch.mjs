@@ -12,7 +12,7 @@ try {
   Object.assign(process.env, { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: path.join(root, 'global') })
   const bundle = path.join(root, 'bundle.cjs')
   await build({ stdin: { contents: `export * from './src/main/git-ui/patch'; export * from './src/main/git-ui/exec'; export * from './src/main/git-ui/commit'; export * from './src/main/git-ui/diff'`, resolveDir: process.cwd(), loader: 'ts' }, bundle: true, platform: 'node', format: 'cjs', outfile: bundle })
-  const { runGitStream, applyHunk, parseRawDiffPatch, buildSingleHunkPatch, discardFiles, unstageFiles, getDiff } = await import(pathToFileURL(bundle).href)
+  const { runGitStream, applyHunk, applyLines, parseRawDiffPatch, buildSingleHunkPatch, buildLineSubsetPatch, discardFiles, unstageFiles, getDiff } = await import(pathToFileURL(bundle).href)
   const repo = path.join(root, 'repo')
   await mkdir(repo)
   const git = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' })
@@ -251,6 +251,105 @@ try {
   const conflict = await applyHunk({ ...ctx, conflictKind: async () => 'merge' }, { dir: repo, file, scope: 'unstaged', action: 'stage', hunkIndex: 0, expectedHunkHash: 'a'.repeat(64) })
   assert.equal(conflict.code, 'conflict')
   assert.equal(conflict.conflictKind, 'merge')
+  git('merge', '--abort')
+
+  // ===== 阶段 3：行级暂存 / 取消暂存 / 丢弃回归（含混合增删、CRLF/LF、中文路径、无尾行换行、新建/删除文件局部勾选与漂移拦截） =====
+  git('reset', '--hard', '-q', initial)
+  git('config', 'core.autocrlf', 'false')
+  // 1) 混合增删块部分行暂存、取消暂存与丢弃（中文路径）
+  const lineBase = ['row0', 'row1', 'row2', 'row3', 'row4', 'row5'].join('\n') + '\n'
+  await writeFile(path.join(repo, file), lineBase)
+  git('add', '--', file)
+  git('commit', '-qm', 'line-level baseline')
+  const lineBaseSha = git('rev-parse', 'HEAD').trim()
+  const lineModified = ['row0', 'row1-new', 'row2-new', 'row2-extra', 'row3', 'row4', 'row5'].join('\n') + '\n'
+  await writeFile(path.join(repo, file), lineModified)
+  // Hunk 体内行分布：0:' row0', 1:'-row1', 2:'-row2', 3:'+row1-new', 4:'+row2-new', 5:'+row2-extra', 6:' row3', 7:' row4', 8:' row5'
+  const lineHash = await hashOf('unstaged', 0)
+  // 校验非法入参：选中上下文行 / 越界行 / 空数组 / 漂移 hash
+  assert.equal((await applyLines(ctx, { dir: repo, file, scope: 'unstaged', action: 'stage', hunkIndex: 0, lineIndices: [0], expectedHunkHash: lineHash })).code, 'bad-request')
+  assert.equal((await applyLines(ctx, { dir: repo, file, scope: 'unstaged', action: 'stage', hunkIndex: 0, lineIndices: [999], expectedHunkHash: lineHash })).code, 'bad-request')
+  assert.equal((await applyLines(ctx, { dir: repo, file, scope: 'unstaged', action: 'stage', hunkIndex: 0, lineIndices: [], expectedHunkHash: lineHash })).code, 'bad-request')
+  assert.equal((await applyLines(ctx, { dir: repo, file, scope: 'unstaged', action: 'stage', hunkIndex: 0, lineIndices: [1], expectedHunkHash: 'f'.repeat(64) })).code, 'stale-ref')
+  // 仅暂存 -row1 (idx=1) 和 +row1-new (idx=3)：按标准 unified diff 语义，未选 -row2 转为上下文位于 +row1-new 之前
+  const stagedSubset = await applyLines(ctx, { dir: repo, file, scope: 'unstaged', action: 'stage', hunkIndex: 0, lineIndices: [1, 3], expectedHunkHash: lineHash })
+  assert.equal(stagedSubset.ok, true, JSON.stringify(stagedSubset))
+  assert.equal(stagedSubset.data.appliedLines, 2)
+  assert.equal(git('show', `:${file}`), ['row0', 'row2', 'row1-new', 'row3', 'row4', 'row5'].join('\n') + '\n')
+  assert.equal(await readFile(path.join(repo, file), 'utf8'), lineModified)
+  // 仅取消暂存 staged 中的 +row1-new（此时 staged hunk 为：0:' row0', 1:'-row1', 2:' row2', 3:'+row1-new', 4:' row3'...）
+  const stagedSubHash = await hashOf('staged', 0)
+  const unstagedSubset = await applyLines(ctx, { dir: repo, file, scope: 'staged', action: 'unstage', hunkIndex: 0, lineIndices: [3], expectedHunkHash: stagedSubHash })
+  assert.equal(unstagedSubset.ok, true, JSON.stringify(unstagedSubset))
+  assert.equal(git('show', `:${file}`), ['row0', 'row2', 'row3', 'row4', 'row5'].join('\n') + '\n')
+  // 同 Hunk 内上下隔行修改：仅暂存前半段修改，精准保持原行顺序
+  git('reset', '--hard', '-q', lineBaseSha)
+  const splitInHunk = ['row0', 'row1-v2', 'row2', 'row3-v2', 'row4', 'row5'].join('\n') + '\n'
+  await writeFile(path.join(repo, file), splitInHunk)
+  // Hunk: 0:' row0', 1:'-row1', 2:'+row1-v2', 3:' row2', 4:'-row3', 5:'+row3-v2', 6:' row4', 7:' row5'
+  const stageFirstHalf = await applyLines(ctx, { dir: repo, file, scope: 'unstaged', action: 'stage', hunkIndex: 0, lineIndices: [1, 2], expectedHunkHash: await hashOf('unstaged', 0) })
+  assert.equal(stageFirstHalf.ok, true, JSON.stringify(stageFirstHalf))
+  assert.equal(git('show', `:${file}`), ['row0', 'row1-v2', 'row2', 'row3', 'row4', 'row5'].join('\n') + '\n')
+  // 恢复整文件后测试行级 discard：仅丢弃 +row2-extra (idx=5)，保留其余修改
+  git('reset', '--hard', '-q', lineBaseSha)
+  await writeFile(path.join(repo, file), lineModified)
+  const discardLine = await applyLines(ctx, { dir: repo, file, scope: 'unstaged', action: 'discard', hunkIndex: 0, lineIndices: [5], expectedHunkHash: await hashOf('unstaged', 0) })
+  assert.equal(discardLine.ok, true, JSON.stringify(discardLine))
+  assert.equal(await readFile(path.join(repo, file), 'utf8'), ['row0', 'row1-new', 'row2-new', 'row3', 'row4', 'row5'].join('\n') + '\n')
+
+  // 2) Windows CRLF 精确保留（autocrlf=false 与 true，同 Hunk 隔行修改精确暂存与丢弃）
+  for (const autocrlf of ['false', 'true']) {
+    git('reset', '--hard', '-q', lineBaseSha)
+    git('config', 'core.autocrlf', autocrlf)
+    const crlfBase = ['alpha', 'beta', 'keep', 'gamma', 'delta'].join('\r\n') + '\r\n'
+    const crlfEdited = ['alpha', 'beta-1', 'keep', 'gamma-1', 'delta'].join('\r\n') + '\r\n'
+    await writeFile(path.join(repo, file), crlfBase)
+    git('add', '--', file)
+    if (autocrlf === 'false') git('commit', '-qm', 'crlf line baseline')
+    await writeFile(path.join(repo, file), crlfEdited)
+    const rawCrlf = await ctx.git(['diff', '--', file], { captureBuffer: true })
+    // Hunk: 0:' alpha', 1:'-beta', 2:'+beta-1', 3:' keep', 4:'-gamma', 5:'+gamma-1', 6:' delta'
+    const builtCrlf = buildLineSubsetPatch(rawCrlf.stdoutBuffer, 0, [1, 2], 'stage')
+    assert.equal(builtCrlf.patch.includes(Buffer.from('+beta-1\r\n')), autocrlf === 'false')
+    const stagedCrlf = await applyLines(ctx, { dir: repo, file, scope: 'unstaged', action: 'stage', hunkIndex: 0, lineIndices: [1, 2], expectedHunkHash: await hashOf('unstaged', 0) })
+    assert.equal(stagedCrlf.ok, true, JSON.stringify(stagedCrlf))
+    const eol = autocrlf === 'false' ? '\r\n' : '\n'
+    assert.equal(git('show', `:${file}`), ['alpha', 'beta-1', 'keep', 'gamma', 'delta'].join(eol) + eol)
+    // 剩余未暂存 hunk: 0:' alpha', 1:' beta-1', 2:' keep', 3:'-gamma', 4:'+gamma-1', 5:' delta'
+    const discardedCrlf = await applyLines(ctx, { dir: repo, file, scope: 'unstaged', action: 'discard', hunkIndex: 0, lineIndices: [3, 4], expectedHunkHash: await hashOf('unstaged', 0) })
+    assert.equal(discardedCrlf.ok, true, JSON.stringify(discardedCrlf))
+    assert.equal(await readFile(path.join(repo, file), 'utf8'), ['alpha', 'beta-1', 'keep', 'gamma', 'delta'].join('\r\n') + '\r\n')
+  }
+
+  // 3) 无尾行换行（\ No newline at end of file）：在无换行末尾追加行，仅勾选新增行暂存
+  git('reset', '--hard', '-q', lineBaseSha)
+  git('config', 'core.autocrlf', 'false')
+  await writeFile(path.join(repo, file), 'tail-no-nl')
+  git('add', '--', file)
+  git('commit', '-qm', 'no-eof-nl baseline')
+  await writeFile(path.join(repo, file), 'tail-no-nl\nappended-line\n')
+  // Hunk: 0:'-tail-no-nl' (noNewline), 1:'+tail-no-nl', 2:'+appended-line'
+  const stageOnlyAppend = await applyLines(ctx, { dir: repo, file, scope: 'unstaged', action: 'stage', hunkIndex: 0, lineIndices: [2], expectedHunkHash: await hashOf('unstaged', 0) })
+  assert.equal(stageOnlyAppend.ok, true, JSON.stringify(stageOnlyAppend))
+  assert.equal(git('show', `:${file}`), 'tail-no-nl\nappended-line\n')
+
+  // 4) 新建已暂存文件局部取消暂存（--- /dev/null 改写校验）+ 已删除文件局部暂存（+++ /dev/null 改写校验）
+  const brandNew = '新建 行级.txt'
+  await writeFile(path.join(repo, brandNew), 'n1\nn2\nn3\n')
+  git('add', '--', brandNew)
+  const newFileDiff = await getDiff(readCtx, { dir: repo, file: brandNew, scope: 'staged' })
+  assert.equal(newFileDiff.ok, true)
+  const unstageNewLine = await applyLines(ctx, { dir: repo, file: brandNew, scope: 'staged', action: 'unstage', hunkIndex: 0, lineIndices: [1], expectedHunkHash: newFileDiff.data.hunkHashes[0] })
+  assert.equal(unstageNewLine.ok, true, JSON.stringify(unstageNewLine))
+  assert.equal(git('show', `:${brandNew}`), 'n1\nn3\n')
+  git('commit', '-qm', 'commit brandNew subset')
+  await rm(path.join(repo, brandNew))
+  const delFileDiff = await getDiff(readCtx, { dir: repo, file: brandNew, scope: 'unstaged' })
+  assert.equal(delFileDiff.ok, true)
+  const stageDelLine = await applyLines(ctx, { dir: repo, file: brandNew, scope: 'unstaged', action: 'stage', hunkIndex: 0, lineIndices: [0], expectedHunkHash: delFileDiff.data.hunkHashes[0] })
+  assert.equal(stageDelLine.ok, true, JSON.stringify(stageDelLine))
+  assert.equal(git('show', `:${brandNew}`), 'n3\n')
+
   console.log('git-ui patch smoke passed')
 } finally {
   await rm(root, { recursive: true, force: true })

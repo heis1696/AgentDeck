@@ -568,7 +568,7 @@ export async function dispatchGitAgent(
 ): Promise<GitUiResult<GitDispatchAgentData>> {
   let createdId = ''
   try {
-    if (!['resolve-conflict', 'review-changes', 'explain-commit', 'split-commits'].includes(input.action)) {
+    if (!['resolve-conflict', 'review-changes', 'explain-commit', 'split-commits', 'summarize-compare'].includes(input.action)) {
       throw new GitAiError('bad-request', '不支持的 Git 任务类型')
     }
     if (input.conflictKind !== undefined && !['merge', 'rebase', 'cherry-pick', 'revert'].includes(input.conflictKind)) {
@@ -614,6 +614,33 @@ export async function dispatchGitAgent(
       const summary = limitBytes(quoteGitPromptData(commit.stdout), DIFF_BUDGET)
       context.quotedCommit = summary.text
       context.truncated = commit.truncated || summary.truncated
+    } else if (input.action === 'summarize-compare') {
+      const baseRef = input.sourceBranch?.trim() ?? ''
+      const targetRef = input.targetBranch?.trim() ?? ''
+      const validCompareRef = (value: string) => value.length > 0 && value.length <= 1024 && !value.startsWith('-') && !/[\x00-\x20\x7f~^:?*\[\\]/.test(value) && !value.includes('..') && !value.includes('@{')
+      if (!validCompareRef(baseRef) || !validCompareRef(targetRef)) throw new GitAiError('bad-request', '请提供有效的对比基准与目标引用')
+      const mode = input.compareMode === 'two-dot' ? 'two-dot' : 'three-dot'
+      const baseResolved = await readGit(deps, input.dir, ['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`], 256)
+      const targetResolved = await readGit(deps, input.dir, ['rev-parse', '--verify', '--end-of-options', `${targetRef}^{commit}`], 256)
+      const baseSha = baseResolved.stdout.trim()
+      const targetSha = targetResolved.stdout.trim()
+      let leftSha = baseSha
+      let modeText = mode === 'three-dot' ? '三点共同祖先对比 (base...target)' : '两点直接快照对比 (base..target)'
+      if (mode === 'three-dot') {
+        const mb = await readGit(deps, input.dir, ['merge-base', baseSha, targetSha], 256, undefined, true)
+        if (mb.ok && /^[0-9a-f]{40,64}$/i.test(mb.stdout.trim())) leftSha = mb.stdout.trim()
+        else modeText = '两端直接快照对比（两引用无共同祖先）'
+      }
+      context.quotedCompareLabel = quoted(`${baseRef} (${baseSha.slice(0, 7)}) → ${targetRef} (${targetSha.slice(0, 7)}) · ${modeText}`, 1024)
+      if (files.length) context.quotedFiles = quoteGitPromptData(files.join('\n'))
+      const pathspec = files.length ? files.map((file) => `:(top,literal)${file}`) : DIFF_PATHS
+      const stat = await readGit(deps, input.dir, ['diff', ...DIFF_FLAGS, '--stat', leftSha, targetSha, '--', ...(files.length ? pathspec : [])], DIFF_BUDGET)
+      const rangeLog = await readGit(deps, input.dir, ['log', '--oneline', '-20', '--no-color', `${leftSha}..${targetSha}`], HISTORY_BUDGET, undefined, true)
+      if (rangeLog.ok && rangeLog.stdout.trim()) context.quotedHistory = quoted(rangeLog.stdout)
+      const patch = await readGit(deps, input.dir, ['diff', ...DIFF_FLAGS, leftSha, targetSha, '--', ...pathspec], DIFF_BUDGET)
+      const summary = limitBytes(quoteGitPromptData(`文件统计：\n${stat.stdout}\n差异补丁：\n${patch.stdout}`), DIFF_BUDGET)
+      context.quotedDiff = summary.text
+      context.truncated = stat.truncated || patch.truncated || summary.truncated
     } else {
       const status = await readGit(deps, input.dir, ['status', '--short', '--branch', '--untracked-files=all'], LIST_BUDGET)
       if (status.truncated) throw new GitAiError('git-failed', '工作区文件清单过长，无法完整派发')

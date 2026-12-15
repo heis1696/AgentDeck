@@ -18,13 +18,14 @@ interface Props {
   selected?: WorkingFile
   onSelect: (file: WorkingFile) => void
   onFileHistory?: (path: string) => void
+  onOpenBlame?: (path: string) => void
 }
 
 function ignorePattern(path: string): string {
   return `/${path.replace(/[\\*?\[\]]/g, '\\$&').replace(/ +$/, spaces => spaces.replace(/ /g, '\\ '))}`
 }
 
-export function WorkingTreePane({ status, actions, selected, onSelect, onFileHistory }: Props) {
+export function WorkingTreePane({ status, actions, selected, onSelect, onFileHistory, onOpenBlame }: Props) {
   const { api, run, dispatch, choice } = actions
   const { size, splitter } = useSplitSize('commit')
   const stagedSplit = useSplitSize('staged')
@@ -228,7 +229,8 @@ export function WorkingTreePane({ status, actions, selected, onSelect, onFileHis
         { divider: true },
         { label: '打开文件（默认程序）', title: '使用系统默认软件打开此文件', disabled: typeof api.revealFile !== 'function', action: () => void revealGitFile(api, status.dir, path, true) },
         { label: '在资源管理器中定位', title: '在系统文件管理器中选中此文件', disabled: typeof api.revealFile !== 'function', action: () => void revealGitFile(api, status.dir, path) },
-        { label: '查看此文件提交历史', title: '在提交历史中筛选仅包含此文件的历史记录', disabled: !onFileHistory, action: () => onFileHistory?.(path) },
+        { label: '查看此文件提交历史', title: '在提交历史中筛选仅包含此文件的历史记录（追踪重命名 --follow）', disabled: !onFileHistory, action: () => onFileHistory?.(path) },
+        { label: '查看逐行追溯 (Blame)', title: '查看此文件每一行的最后修改提交、作者与时间', disabled: !onOpenBlame || scope === 'untracked', action: () => onOpenBlame?.(path) },
         { divider: true },
         { label: '复制相对路径', kbd: 'Ctrl+C', action: () => void copy(paths) },
         { label: '复制绝对路径', action: () => void copyGitText(paths.map(file => absoluteGitFilePath(status.dir, file)).join('\n'), '绝对路径') },
