@@ -4,6 +4,19 @@
 
 ## [Unreleased]
 
+## [0.39.0] - 2026-12-15
+
+### 新增
+
+- **内置 Git 工作台实机体验与视觉升级（v3）**：
+  - **主进程大仓稳定性与高频操作补齐**（`src/main/git-ui/exec.ts`、`refs.ts`、`log.ts`、`sync.ts`、`src/main/index.ts`）：
+    - 支持选中文件局部贮藏（`stashOp.save` 传 `files[]`，借助隔离临时索引 `GIT_INDEX_FILE` 安全局部 Stash，不误伤其他暂存/未暂存文件）。
+    - 支持从历史提交单独检出指定文件（`commitOp: checkout-file`）与按默认应用打开文件（`revealFile` 传 `open: true`，拦截可执行脚本与程序）。
+    - 远端同步遇 `auth-required` 支持用户显式点击后唤起交互式 Git Credential Manager 登录重试（`allowInteractiveAuth`）。
+    - 写入类 Git 命令新增 `index.lock` 冲突退避重试（含多行 CRLF 警告下正则匹配修复），适配真实大仓并发场景；补齐 `git-known-workspaces.json` 与旧版授权白名单兼容迁移。
+  - **渲染层交互反馈、文件快捷操作与视觉打磨**（`GitWorkbenchView.tsx`、`WorkingTreePane.tsx`、`LogGraphPane.tsx`、`GitDiffViewer.tsx`、`GitOutputDrawer.tsx`、`GitRepoSidebar.tsx`、`useGitFeedback.ts`、`gitFileActions.ts`、`git-workbench.css`、`Toasts.tsx`）：
+    - 统一操作级错误观测与反馈横幅（含凭据失败一键重试入口）、文件快捷复制路径/Diff 补丁/打开定位、分栏比例优化与视觉层次全面精修。`smoke-git-ui-core`、`smoke-git-ui-log-graph`、`smoke-ui-git-workbench` 同步补齐回归。
+
 ## [0.38.1] - 2026-12-15
 
 ### 修复
