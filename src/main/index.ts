@@ -1044,6 +1044,8 @@ const initMain = async (): Promise<void> => {
     subscriptionManager = createElectronSubscriptionManager()
 
     const knownFile = path.join(app.getPath('userData'), 'git-known-workspaces.json')
+    // Stage 1 旧版授权文件（纯绝对路径字符串数组）：启动时一次性兼容读取，并入后回写落盘到新路径
+    const legacyAllowedFile = path.join(app.getPath('userData'), 'git-allowed-workspaces.json')
     const pickedWorkspaces = new Map<string, { dir: string; realDir: string }>()
     const addDirs = (dirs: Map<string, string>, values: unknown) => {
       if (!Array.isArray(values)) return
@@ -1051,21 +1053,46 @@ const initMain = async (): Promise<void> => {
         if (typeof dir === 'string' && path.isAbsolute(dir)) dirs.set(sharedPathKey(dir), dir)
       }
     }
-    try {
-      const saved = readJsonFile<unknown>(knownFile, [])
-      if (Array.isArray(saved)) {
-        for (const item of saved) {
-          const dir = typeof item === 'string' ? item : item && typeof item === 'object' && typeof (item as { dir?: unknown }).dir === 'string' ? (item as { dir: string }).dir : ''
-          const recordedReal = item && typeof item === 'object' && typeof (item as { realDir?: unknown }).realDir === 'string' ? (item as { realDir: string }).realDir : ''
-          if (!dir || !path.isAbsolute(dir)) continue
-          try {
-            const currentReal = fs.realpathSync(dir)
-            if (recordedReal && sharedPathKey(currentReal) !== sharedPathKey(recordedReal)) continue
-            pickedWorkspaces.set(sharedPathKey(dir), { dir, realDir: currentReal })
-          } catch {}
-        }
+    // 主世界脚本运行在页面上下文，localStorage 可能被页面内脚本污染：降级读取的结果
+    // 须逐条严格校验（数组 + 字符串 + 绝对路径 + realpathSync 存在）后才采信
+    const addVerifiedDirs = (dirs: Map<string, string>, values: unknown) => {
+      if (!Array.isArray(values)) return
+      for (const dir of values) {
+        if (typeof dir !== 'string' || !path.isAbsolute(dir)) continue
+        try {
+          fs.realpathSync(dir)
+        } catch { continue }
+        dirs.set(sharedPathKey(dir), dir)
       }
-    } catch {}
+    }
+    // 校验与记录口径同新文件：绝对路径 + fs.realpathSync 存在，且与记录 realDir（若有）一致；
+    // 坏文件/坏条目只跳过自身，不影响其他记录。onlyNewKeys=true 供旧文件迁移用（新路径记录优先）
+    const loadWorkspaceFile = (file: string, onlyNewKeys: boolean) => {
+      let saved: unknown
+      try {
+        saved = readJsonFile<unknown>(file, [])
+      } catch { return 0 }
+      if (!Array.isArray(saved)) return 0
+      let accepted = 0
+      for (const item of saved) {
+        const dir = typeof item === 'string' ? item : item && typeof item === 'object' && typeof (item as { dir?: unknown }).dir === 'string' ? (item as { dir: string }).dir : ''
+        const recordedReal = item && typeof item === 'object' && typeof (item as { realDir?: unknown }).realDir === 'string' ? (item as { realDir: string }).realDir : ''
+        if (!dir || !path.isAbsolute(dir)) continue
+        try {
+          const currentReal = fs.realpathSync(dir)
+          if (recordedReal && sharedPathKey(currentReal) !== sharedPathKey(recordedReal)) continue
+          const key = sharedPathKey(dir)
+          if (onlyNewKeys && pickedWorkspaces.has(key)) continue
+          pickedWorkspaces.set(key, { dir, realDir: currentReal })
+          accepted++
+        } catch {}
+      }
+      return accepted
+    }
+    loadWorkspaceFile(knownFile, false)
+    if (loadWorkspaceFile(legacyAllowedFile, true) > 0) {
+      try { atomicWriteJson(knownFile, [...pickedWorkspaces.values()]) } catch {}
+    }
     const rememberPickedWorkspace = async (dir: string) => {
       if (!dir || !path.isAbsolute(dir)) return
       try {
@@ -1084,17 +1111,26 @@ const initMain = async (): Promise<void> => {
         } catch {}
       }
       if (mainWindow && !mainWindow.isDestroyed()) {
+        // 基线静态字面量：只读两个既有 localStorage 字符串键，不拼接任何外部输入（两个世界共用同一脚本）
+        const script = `(() => {
+          const current = localStorage.getItem('agentdeck:workspace-dir')
+          let recent = []
+          try { recent = JSON.parse(localStorage.getItem('agentdeck:recent-workspaces') || '[]') } catch {}
+          return [current, ...(Array.isArray(recent) ? recent : [])]
+        })()`
+        let isolatedValid = false
         try {
-          const saved = await mainWindow.webContents.executeJavaScriptInIsolatedWorld(1001, [{
-            code: `(() => {
-              const current = localStorage.getItem('agentdeck:workspace-dir')
-              let recent = []
-              try { recent = JSON.parse(localStorage.getItem('agentdeck:recent-workspaces') || '[]') } catch {}
-              return [current, ...(Array.isArray(recent) ? recent : [])]
-            })()`
-          }])
+          const saved = await mainWindow.webContents.executeJavaScriptInIsolatedWorld(1001, [{ code: script }])
           addDirs(dirs, saved)
+          isolatedValid = Array.isArray(saved) && saved.some(dir => typeof dir === 'string' && path.isAbsolute(dir))
         } catch {}
+        if (!isolatedValid) {
+          // 孤立世界异常或未读到有效绝对路径 → 受限降级一次：主世界跑同一静态字面量脚本，
+          // 结果经 addVerifiedDirs 严格校验后才并入
+          try {
+            addVerifiedDirs(dirs, await mainWindow.webContents.executeJavaScript(script))
+          } catch {}
+        }
       }
       addDirs(dirs, goalStore.list().map(goal => goal.workdir))
       addDirs(dirs, automationStore.list().map(automation => automation.workdir))
