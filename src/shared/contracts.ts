@@ -454,6 +454,7 @@ export interface WorkspaceFileRead {
   content?: string
   truncated?: boolean
   size?: number
+  image?: { mime: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp'; base64: string }
 }
 
 /** Renderer-safe snapshot of the optional business-brain sidecar. */

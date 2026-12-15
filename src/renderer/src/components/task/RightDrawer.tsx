@@ -452,7 +452,7 @@ export function RightDrawer({
                   </div>
                 ) : fileSubTab === 'tree' && workdir ? (
                   <div className="wb-drawer-scroll">
-                    <FilesPane taskId={focusedTask.id} workdir={workdir} />
+                    <FilesPane key={`${focusedTask.id}:${workdir}`} taskId={focusedTask.id} workdir={workdir} dockRootId={rootId} onPreview={() => onTabChange('split')} />
                   </div>
                 ) : (
                   <GitSummary task={focusedTask} onBrowseFiles={() => setFileSubTab('tree')} />
