@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+## [0.40.0] - 2026-12-15
+
+### 新增
+
+- **内置 Git 工作台 v4 升级：DPAPI 加密凭据密码库、直弹登录与防爆窗 UI**：
+  - **DPAPI 加密凭据密码库与按次临时凭据注入**（`src/main/git-ui/credentials.ts`、`sync.ts`、`ipc/git-ui.ts`、`src/preload/index.ts`、`src/shared/git-ui.ts`）：基于系统 `safeStorage`（Windows DPAPI）按主机加密存储 Git 账密/PAT，同步时经本地一次性环回凭据桥安全注入（绝不写入 URL 或日志）；遇 `auth-required` 直弹内置登录窗（`GitCredentialDialog.tsx`），支持单次认证与密码库增删管理。
+  - **v4 防爆窗布局、中文悬浮提示与全局操作锁定**（`GitWorkbenchView.tsx`、`GitTooltip.tsx`、`WorkingTreePane.tsx`、`LogGraphPane.tsx`、`GitRepoSidebar.tsx`、`ConflictBanner.tsx`、`git-workbench.css`）：解决超长路径/分支名/按钮组导致的界面溢出爆窗，新增统一中文悬浮提示组件与写操作进行中全局锁定态。
+
+### 修复
+
+- **修复 Windows Git 写命令 `fscache` 竞态**（`src/main/git-ui/exec.ts`、`status.ts`）：避免 Windows 文件系统缓存导致的写入后状态竞态与误判。`smoke-git-ui-core` 与 `smoke-ui-git-workbench` 同步补齐回归。
+
 ## [0.39.0] - 2026-12-15
 
 ### 新增
