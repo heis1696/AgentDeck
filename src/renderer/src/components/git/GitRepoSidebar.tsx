@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react'
+import { Archive, ChevronRight, GitBranch, Globe, Layers, Tag, type LucideIcon } from 'lucide-react'
 import type { GitIntegrationWorktreeItem, GitRefsData, GitUiBridge, GitWorkbenchStatus } from '../../../../shared/git-ui'
 import { expectedRevision, showError, type GitActions } from './controls'
 import { useGitMenu, type GitMenuItem } from './GitContextMenu'
@@ -28,10 +29,16 @@ export function useRepoRefs(api: GitUiBridge, status?: GitWorkbenchStatus) {
   }
 }
 
-function Group({ title, count, children }: { title: string; count: number; children: ReactNode }) {
+function Group({ title, count, icon: Icon, iconClass, empty, children }: {
+  title: string; count: number; icon: LucideIcon; iconClass: string; empty: string; children: ReactNode
+}) {
   return <details open className="gw-tree-section">
-    <summary className="gw-tree-head">{title}<span className="cnt">{count}</span></summary>
-    {children}
+    <summary className="gw-tree-head">
+      <ChevronRight className="gw-tree-chev" size={12} aria-hidden="true" />
+      <Icon className={`gw-tree-cat-icon ${iconClass}`} size={14} aria-hidden="true" />
+      <span className="gw-tree-title">{title}</span><span className="cnt">{count}</span>
+    </summary>
+    <div className="gw-tree-items">{count ? children : <div className="gw-tree-empty">{empty}</div>}</div>
   </details>
 }
 
@@ -78,7 +85,7 @@ export function GitRepoSidebar({ status, items, active, onReview, actions, refs,
     ]
   }
   return <aside className="gw-sidebar" style={{ width }} aria-label="仓库导航">
-    <Group title="⚡ AgentDeck 联动" count={items.length}>
+    <Group title="AgentDeck 联动" count={items.length} icon={Layers} iconClass="cat-agent" empty="暂无关联任务">
       {items.map(item => {
         const running = item.taskStatus === 'running' || status?.activeTasks.some(task => task.taskId === item.taskId)
         return <button key={reviewKey(item)} className={`gw-tree-item${active === item ? ' active' : ''}`} aria-pressed={active === item}
@@ -90,7 +97,7 @@ export function GitRepoSidebar({ status, items, active, onReview, actions, refs,
         </button>
       })}
     </Group>
-    <Group title="⎇ 本地分支" count={localBranches.length}>
+    <Group title="本地分支" count={localBranches.length} icon={GitBranch} iconClass="cat-local" empty="暂无本地分支">
       {localBranches.map(({ name, ahead, behind }) => {
         const current = !status?.detached && status?.branch === name
         return <button key={name} className={`gw-tree-item${current ? ' active' : ''}`} aria-current={current} title={name}
@@ -103,13 +110,13 @@ export function GitRepoSidebar({ status, items, active, onReview, actions, refs,
           ])}><span className="gw-clip">{current && '★ '}{name}</span><span className="meta">↑{ahead} ↓{behind}</span></button>
       })}
     </Group>
-    <Group title="☁ 远端分支" count={remoteBranches.length}>
+    <Group title="远端分支" count={remoteBranches.length} icon={Globe} iconClass="cat-remote" empty="暂无远端分支">
       {remoteBranches.map(({ name, shortName }) => <button key={name} className="gw-tree-item" title={name} onContextMenu={event => open(event, [
         { label: '检出本地跟踪分支…', disabled, action: () => void checkout(name, shortName) }, ...integrations(name, 'remote'),
         { label: '复制分支名', action: () => void navigator.clipboard.writeText(name).catch(showError) }
       ])}><span className="gw-clip">{name}</span></button>)}
     </Group>
-    <Group title="🏷 Tags" count={tags.length}>
+    <Group title="Tags" count={tags.length} icon={Tag} iconClass="cat-tag" empty="暂无标签">
       {tags.map(({ name, sha, shortSha }) => <button key={name} className="gw-tree-item" title={name} onContextMenu={event => open(event, [
         { label: '检出标签 (Checkout)', disabled, action: async () => {
           if (await confirm('检出标签？', `检出 ${name} 后将处于分离 HEAD 状态。`, '检出')) await run(() => api.commitOp({ ...head, op: 'checkout', commitSha: sha }))
@@ -120,7 +127,7 @@ export function GitRepoSidebar({ status, items, active, onReview, actions, refs,
         } }
       ])}><span className="gw-clip">{name}</span><span className="meta">{shortSha}</span></button>)}
     </Group>
-    <Group title="📦 Stashes" count={stashes.length}>
+    <Group title="Stashes" count={stashes.length} icon={Archive} iconClass="cat-stash" empty="暂无贮藏">
       {stashes.map(({ ref, message, index, sha }) => <button key={ref} className="gw-tree-item" title={`${ref} · ${message}`}
         onClick={() => void commands.stash('show-diff', ref, sha)} onContextMenu={event => open(event, [
           { label: '查看差异', action: () => void commands.stash('show-diff', ref, sha) },
