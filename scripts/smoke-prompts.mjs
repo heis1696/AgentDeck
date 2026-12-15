@@ -17,14 +17,15 @@ const bundle = async (source, name) => {
   return import(pathToFileURL(outfile).href)
 }
 
-const [p, delegate, forge, skills, sessions, goal, sharedForge] = await Promise.all([
+const [p, delegate, forge, skills, sessions, goal, sharedForge, sharedFamily] = await Promise.all([
   bundle('src/main/prompts/index.ts', 'prompts.cjs'),
   bundle('src/main/delegate.ts', 'delegate.cjs'),
   bundle('src/main/agent-forge.ts', 'agent-forge.cjs'),
   bundle('src/main/skills.ts', 'skills.cjs'),
   bundle('src/main/agent-sessions.ts', 'agent-sessions.cjs'),
   bundle('src/main/goal-controller.ts', 'goal-controller.cjs'),
-  bundle('src/shared/forge.ts', 'shared-forge.cjs')
+  bundle('src/shared/forge.ts', 'shared-forge.cjs'),
+  bundle('src/shared/family.ts', 'shared-family.cjs')
 ])
 
 let failures = 0
@@ -75,8 +76,8 @@ check(workerFraming.includes('agentdeck_read_parent_task') && workerFraming.incl
 check(workerFraming.includes('写进交付报告') && !workerFraming.includes('agentdeck_family_note_add'), '只读备注：交付报告移交队长')
 check(p.buildHostFraming({ ...hostInput, familyNotePermission: 'manage' }).includes('常规推进不写'), '管理备注：不作为常规动作')
 const managedFamilyFraming = p.buildHostFraming({ ...hostInput, familyNotePermission: 'manage' })
-check(['施工步骤', '阶段边界', '完整施工路线', '关键施工细节', '偏离主线', '严禁写执行流水账'].every((part) => managedFamilyFraming.includes(part)), '管理备注：按需锚定分阶段施工路线，防止接力偏离主线')
-check(['完整施工步骤', '关键施工细节', '按需', 'agentdeck_family_note_add', 'agentdeck_family_note_update', '锚定', '不强制', '偏离主线'].every((part) => p.MCP_CONTINUE_BLOCK.includes(part)), 'MCP 接力：可选锚定施工步骤与细节')
+check(['施工步骤', '阶段边界', '完整施工路线', '关键施工细节', '偏离主线', '严禁写执行流水账', `${sharedFamily.FAMILY_NOTE_MAX_CHARS} 字`, '拒写', '计划文档', '拆成多条'].every((part) => managedFamilyFraming.includes(part)), '管理备注：按需锚定分阶段施工路线，同源声明字数上限与超长拒写指引')
+check(['完整施工步骤', '关键施工细节', '按需', 'agentdeck_family_note_add', 'agentdeck_family_note_update', '锚定', '不强制', '偏离主线', `${sharedFamily.FAMILY_NOTE_MAX_CHARS} 字`, '拒写'].every((part) => p.MCP_CONTINUE_BLOCK.includes(part)), 'MCP 接力：可选锚定施工步骤与细节并同源声明单条上限')
 for (const mode of ['normal', 'rejects', 'final']) {
   const feedback = p.buildMcpReportFeedback('报告', '', { mode, canManageFamilyNotes: true })
   check(feedback.split('\n').some((line) => line.includes('agentdeck_record_round') && line.includes('agentdeck_family_note_*') && line.includes('无此类约定时不要写')) &&

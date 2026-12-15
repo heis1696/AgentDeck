@@ -776,14 +776,14 @@ usage、`session.error`、compaction/fork 状态是 durable 事件。若 server 
 | 通道 | 入参 | 返回 | 说明 |
 |---|---|---|---|
 | `family-notes:list` | `familyId: string` | `FamilyNotesListResult` | `{ ok, familyId, version, notes, error? }`；未知家族返回空快照（`version: 0`）且不落盘；备注库未就绪返回 `ok:false, version:0, notes:[]` |
-| `family-notes:add` | `FamilyNoteAddInput` = `{ familyId, content, locked? }` | `FamilyNoteMutationResult` | 正文按 `FAMILY_NOTE_MAX_CHARS`=500 截断并归一 `\r\n`；`locked` 缺省 `true`；超 `FAMILY_NOTES_MAX`=30 条返回 `code:'limit-reached'` |
+| `family-notes:add` | `FamilyNoteAddInput` = `{ familyId, content, locked? }` | `FamilyNoteMutationResult` | 正文归一 `\r\n` 并修剪，空内容或超过 `FAMILY_NOTE_MAX_CHARS`=2000 字返回 `code:'invalid-input'` 拒写（附 `actualLength`/`maxLength`，绝不静默截断）；`locked` 缺省 `true`；超 `FAMILY_NOTES_MAX`=30 条返回 `code:'limit-reached'` |
 | `family-notes:update` | `{ familyId, noteId, content }` | 同上 | 改正文；用户锁定条目对队长返回 `code:'locked'`，队员侧（MCP）一律 `'forbidden'` |
 | `family-notes:delete` | `{ familyId, noteId }` | 同上 | 删除单条（不删家族库文件；家族回收走 store 层物理清理）；锁定/越权同上 |
 | `family-notes:toggle-lock` | `{ familyId, noteId, locked: boolean }` | 同上 | 锁定/解锁 |
 
 - 返回码：`FamilyNoteMutationErrorCode = 'invalid-input' | 'limit-reached' | 'not-found' | 'forbidden' | 'locked' | 'io-failed'`；成功为 `{ ok: true, note?, snapshot? }`。备注库未就绪时写入口返回 `{ ok:false, code:'io-failed' }`。
 - 推送事件：`family-notes:updated`（payload `FamilyNotesSnapshot` = `{ familyId, version, updatedAt, notes }`）、`family-notes:deleted`（payload `familyId: string`）。preload 侧 `bridge.familyNotes.onUpdated/onDeleted` 返回取消函数。
-- 注入侧上限 `FAMILY_NOTES_INJECT_MAX_CHARS`=4000（进提示词的家族备注总长上限）。
+- 注入侧上限 `FAMILY_NOTES_INJECT_MAX_CHARS`=8000（首条消息与运行中增量块共用进提示词的家族备注总长上限）。
 
 ### 10.4 待发送追问队列 `tasks:followup-queue-*`
 

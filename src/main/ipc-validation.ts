@@ -701,8 +701,8 @@ export function parseFamilyNoteAdd(value: unknown): FamilyNoteAddInput {
   const input = record(value, '家族备注参数')
   assertKeys(input, ['familyId', 'content', 'locked'], '家族备注参数')
   const locked = booleanValue(input.locked, 'locked', false)
-  // content 不在此处裁剪：sanitizeFamilyNoteContent 在存储层统一做 \r\n 归一/trim/500 字钳制，
-  // 空内容由存储层返回结构化 invalid-input（与 agent 侧调用同一错误通道）
+  // content 不在此处裁剪：存储层统一做 \r\n 归一/trim，并在空内容或超过 FAMILY_NOTE_MAX_CHARS 时
+  // 返回结构化 invalid-input 拒写（绝不静默截断，与 agent 侧调用同一错误通道）
   return {
     familyId: stringValue(input.familyId, 'familyId')!,
     content: stringValue(input.content, 'content', false) ?? '',

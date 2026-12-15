@@ -12,6 +12,7 @@ import { normalizeUserQuestionRequest, type UserQuestionRequest } from '../share
 import http from 'node:http'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import {
+  FAMILY_NOTE_MAX_CHARS,
   isRelayConclusionStatus,
   type FamilyNoteMutationResult,
   type RelayConclusionInput
@@ -565,11 +566,15 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
   if (snap.familyNotePermission === 'manage' && entry.binding.familyNotes) {
     tools.push({
       name: AGENTDECK_MCP_TOOLS.familyNoteAdd,
-      description: '向本 Issue 家族追加一条跨阶段/跨派单共享的临时备注。默认不写，不强制；常规任务细节直接留在汇报正文即可。仅按需锚定分阶段/接力任务已定的完整施工步骤、阶段边界与关键施工细节，或记录跨会话必须共同遵守的临时约定、关键契约与接口发现；严禁写执行流水账。用户锁定的既有条目不可改删。',
+      description: `向本 Issue 家族追加一条跨阶段/跨派单共享的临时备注。默认不写，不强制；常规任务细节直接留在汇报正文即可。仅按需锚定分阶段/接力任务已定的完整施工步骤、阶段边界与关键施工细节，或记录跨会话必须共同遵守的临时约定、关键契约与接口发现；严禁写执行流水账。单条上限 ${FAMILY_NOTE_MAX_CHARS} 字，超长会被直接拒写而非截断（详尽长方案请落仓库计划文档、备注中只记路径与核心阶段清单，或按阶段拆成多条分别写入）。用户锁定的既有条目不可改删。`,
       inputSchema: {
         type: 'object',
         properties: {
-          content: { type: 'string', description: '备注正文（精简、可直接执行/遵守；上限 500 字）' }
+          content: {
+            type: 'string',
+            maxLength: FAMILY_NOTE_MAX_CHARS,
+            description: `备注正文（精简、可直接执行/遵守；单条上限 ${FAMILY_NOTE_MAX_CHARS} 字，超长将被拒写）`
+          }
         },
         required: ['content'],
         additionalProperties: false
@@ -577,12 +582,16 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
     })
     tools.push({
       name: AGENTDECK_MCP_TOOLS.familyNoteUpdate,
-      description: '更新本 Issue 家族的一条临时备注（仅限非用户锁定条目；锁定条目修改会被拒绝）。',
+      description: `更新本 Issue 家族的一条临时备注（仅限非用户锁定条目；锁定条目修改会被拒绝；单条上限 ${FAMILY_NOTE_MAX_CHARS} 字，超长会被直接拒写而非截断）。`,
       inputSchema: {
         type: 'object',
         properties: {
           noteId: { type: 'string', description: '要更新的备注 id（见首条消息的家族临时备注块）' },
-          content: { type: 'string', description: '新的备注正文（上限 500 字）' }
+          content: {
+            type: 'string',
+            maxLength: FAMILY_NOTE_MAX_CHARS,
+            description: `新的备注正文（单条上限 ${FAMILY_NOTE_MAX_CHARS} 字，超长将被拒写）`
+          }
         },
         required: ['noteId', 'content'],
         additionalProperties: false
@@ -1343,7 +1352,16 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       }
       const res = entry.binding.familyNotes.add(content)
       if (!res.ok) {
-        return { isError: true, payload: { ok: false, code: res.code, error: res.error ?? '写入家族临时备注失败。' } }
+        return {
+          isError: true,
+          payload: {
+            ok: false,
+            code: res.code,
+            error: res.error ?? '写入家族临时备注失败。',
+            ...(res.actualLength !== undefined ? { actualLength: res.actualLength } : {}),
+            ...(res.maxLength !== undefined ? { maxLength: res.maxLength } : {})
+          }
+        }
       }
       return {
         isError: false,
@@ -1368,7 +1386,16 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       }
       const res = entry.binding.familyNotes.update(noteId, content)
       if (!res.ok) {
-        return { isError: true, payload: { ok: false, code: res.code, error: res.error ?? '更新家族临时备注失败。' } }
+        return {
+          isError: true,
+          payload: {
+            ok: false,
+            code: res.code,
+            error: res.error ?? '更新家族临时备注失败。',
+            ...(res.actualLength !== undefined ? { actualLength: res.actualLength } : {}),
+            ...(res.maxLength !== undefined ? { maxLength: res.maxLength } : {})
+          }
+        }
       }
       return { isError: false, payload: { ok: true, noteId: res.note?.id ?? noteId, version: res.snapshot?.version } }
     }
