@@ -159,8 +159,9 @@ export function GitDiffViewer({ data, hint, initialSplit = true, canApplyHunk = 
     {data?.note && <div className="gw-note">{data.note}</div>}
     <div ref={viewport} className="gw-scroll gw-code gw-diff-scroll" data-wrap={wrap}>
       {!data || data.binary || data.empty || !rows.length ? <div className="gw-empty">
-        {hint || (!data ? '选择文件查看 Diff' : data.binary ? '二进制文件，无法显示文本差异' : '没有可显示的改动')}
-        {data?.empty && !data.binary && data.scope === 'unstaged' && <div>无文本内容差异（可能是换行符 CRLF/LF 或文件权限变更，可直接暂存或丢弃）</div>}
+        {hint || (!data ? '选择文件查看 Diff' : data.binary ? '二进制文件，无法显示文本差异'
+          : data.empty && data.scope === 'unstaged' ? '无文本内容差异（可能是换行符 CRLF/LF 或文件权限变更，可直接暂存或丢弃）'
+            : '没有可显示的改动')}
       </div>
         : <table className="gw-diff-table" data-layout={split ? 'split' : 'unified'}><tbody>
           {visible.map((row, index) => <tr key={index} data-line={index} data-current={index === anchor} data-hunk-index={row.hunkIndex}>

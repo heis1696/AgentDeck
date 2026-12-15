@@ -8,7 +8,6 @@ import { JSDOM } from 'jsdom'
 const root = path.resolve(import.meta.dirname, '..')
 const outfile = path.join(root, 'out/smoke-ui-git-workbench.cjs')
 const pureOnly = process.argv.includes('--pure-only')
-const legacyOnly = process.argv.includes('--legacy-only')
 const { window } = new JSDOM('<div id=app></div>', { url: 'http://localhost/', pretendToBeVisual: true })
 for (const key of ['window', 'document', 'HTMLElement', 'Element', 'Node', 'Event', 'MouseEvent', 'KeyboardEvent']) globalThis[key] = window[key]
 Object.defineProperty(globalThis, 'navigator', { configurable: true, value: window.navigator })
@@ -38,6 +37,7 @@ await build({
       export { act, createElement } from 'react'
       export { createRoot } from 'react-dom/client'
       export { ui } from './src/renderer/src/ui/interaction-center'
+      export { ToastHost } from './src/renderer/src/ui/Toasts'
       export { GitWorkbenchView } from './src/renderer/src/components/git/GitWorkbenchView'
       export { GitDiffViewer } from './src/renderer/src/components/git/GitDiffViewer'
     `}
@@ -1021,11 +1021,30 @@ pickedDir = '/legacy-repo'
 await click(button(/添加/))
 await waitFor(() => last('status') === '/legacy-repo', '旧接口未传 onAddWorkspace 时仍可添加')
 assert.deepEqual(added, ['/picked-repo'])
-if (!legacyOnly) {
+{
   const workbenchStyles = document.createElement('style')
   workbenchStyles.textContent = readFileSync(path.join(root, 'src/renderer/src/polish/git-workbench.css'), 'utf8')
   document.head.append(workbenchStyles)
-  window.prompt = () => '仅贮藏测试文件'
+  await act(async () => { ui.toast.clear() })
+  await render(bundle.ToastHost)
+  for (const kind of ['error', 'warn']) {
+    const message = `${kind}：分支已变化\n请刷新工作区`
+    await act(async () => { ui.toast[kind](message) })
+    const toast = query(`.toast-${kind}`)
+    const range = document.createRange()
+    range.selectNodeContents(query('.toast-text', toast))
+    window.getSelection().removeAllRanges()
+    window.getSelection().addRange(range)
+    assert.equal(window.getSelection().toString(), message)
+    await click(toast)
+    assert.ok(toast.isConnected, '选中 Toast 文本时不可误关闭')
+    window.getSelection().removeAllRanges()
+    await click(button(/复制/, toast))
+    assert.equal(await navigator.clipboard.readText(), message)
+    assert.ok(toast.isConnected, '复制不可同时关闭 Toast')
+    await click(button(/关闭/, toast))
+    assert.ok(!toast.isConnected)
+  }
   await render(GitDiffViewer, { data: { ...patch, scope: 'unstaged', empty: true, diff: '' } })
   assert.match(host.textContent, /无文本内容差异/)
   assert.match(host.textContent, /CRLF.*LF/)
@@ -1053,8 +1072,9 @@ if (!legacyOnly) {
     assert.ok(icon.matches(`svg.lucide-${iconName}`) || query(`svg.lucide-${iconName}`, icon), `${label} 缺少语义图标`)
     assert.equal(query('.cnt', heading)?.textContent.trim(), String(expectedCount), `${label} 计数`)
     assert.ok(query('.gw-tree-items .gw-tree-item', section), `${label} 缺少树形子项容器`)
-    const treeStyle = window.getComputedStyle(query('.gw-tree-items', section))
-    assert.match(`${treeStyle.borderLeft} ${treeStyle.borderLeftStyle}`, /solid/, `${label} 缺少树形引导线`)
+    const treeItems = query('.gw-tree-items', section)
+    const guide = [...workbenchStyles.sheet.cssRules].find(rule => rule.selectorText === '.gw-tree-items' && treeItems.matches(rule.selectorText))
+    assert.match(guide?.style.getPropertyValue('border-left') || '', /1px solid var\(--border\)/, `${label} 缺少树形引导线`)
   }
   assert.ok(query('.gw-tree-section .gw-tree-items .gw-tree-item.active[aria-current=true]'), '当前分支应在树中高亮')
   const originalTags = refs.tags

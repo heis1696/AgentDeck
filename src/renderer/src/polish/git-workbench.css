@@ -194,6 +194,7 @@
 }
 .gw-error-banner-body { flex: 1 1 200px; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .gw-error-banner-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-weight: 600; }
+.gw-auth-hint { font-weight: 400; color: var(--text-dim); }
 .gw-error-code { padding: 1px 6px; border-radius: 4px; background: color-mix(in srgb, var(--status-failed-fg) 18%, transparent); font-family: var(--font-mono); font-size: var(--text-micro); }
 .gw-error-banner-text {
   margin: 0;
@@ -566,20 +567,7 @@
   border-radius: var(--radius-md);
 }
 .gw-commit-card:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
-.gw-wt-commit > textarea {
-  flex: 1;
-  min-height: 76px;
-  width: 100%;
-  background: var(--bg-inset);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-sm);
-  color: var(--text);
-  padding: 8px 10px;
-  font: inherit;
-  line-height: 1.5;
-  resize: none;
-}
-.gw-wt-commit > textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+.gw-commit-card > .gw-row { border-top: 1px solid var(--border-subtle); padding-top: 8px; }
 .gw-commit-card textarea { flex: 1; min-height: 76px; width: 100%; padding: 0; background: transparent; border: 0; border-radius: 0; color: var(--text); font: inherit; line-height: 1.55; resize: none; }
 .gw-commit-card textarea:focus-visible { outline: none; }
 
@@ -617,8 +605,11 @@
   cursor: pointer;
 }
 
+.gw-output-detail-actions { padding: 4px 8px; background: var(--bg-inset); }
+.gw-output-copy { flex: none; }
 .gw-ctx-menu {
   position: fixed;
+  width: 256px;
   min-width: min(210px, calc(100vw - 16px));
   max-width: calc(100vw - 16px);
   max-height: calc(100vh - 16px);

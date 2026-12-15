@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { ArrowDownToLine, ArrowUpFromLine, CloudDownload, GitBranch, RefreshCw, Terminal } from 'lucide-react'
 import type { GitIntegrationWorktreeItem, GitIntegrationsData, GitOpenTarget, GitOutputEntry, GitPullMode,
   GitRepoSummaryItem, GitSyncInput, GitUiBridge, GitUiDiffData, GitUiDiffRequest, GitWorkbenchStatus } from '../../../../shared/git-ui'
@@ -14,6 +14,8 @@ import { GitRepoSidebar, reviewKey, useRepoRefs } from './GitRepoSidebar'
 import { LogGraphPane } from './LogGraphPane'
 import { useGitMenu } from './GitContextMenu'
 import { useRepoCommands } from './useRepoCommands'
+import { useGitFeedback, type GitErrorNotice } from './useGitFeedback'
+import { copyGitText } from './gitFileActions'
 import { useSplitSize } from './useSplitSizes'
 import { IntegrationReviewPane } from './IntegrationReviewPane'
 import { WorkingTreePane, type WorkingFile } from './WorkingTreePane'
@@ -26,6 +28,24 @@ interface Props {
 }
 
 const targetSequence = () => ui.getState().gitTargetSeq
+const selectedRepoKey = 'agentdeck:git-workbench:selected-repo'
+const addedReposKey = 'agentdeck:git-workbench:added-repos'
+const repoModes = new Map<string, NonNullable<GitOpenTarget['mode']>>()
+let lastConsumedTargetSeq = 0
+
+function readAddedRepos(): string[] {
+  try {
+    const dirs: unknown = JSON.parse(window.localStorage.getItem(addedReposKey) || '[]')
+    return Array.isArray(dirs) ? dirs.filter(dir => typeof dir === 'string' && dir.trim()).slice(0, 200) : []
+  } catch { return [] }
+}
+
+function restoreRepo(): GitOpenTarget | null {
+  try {
+    const dir = window.localStorage.getItem(selectedRepoKey)
+    return dir?.trim() ? { dir } : null
+  } catch { return null }
+}
 
 export function GitWorkbenchView(props: Props) {
   const sequence = useSyncExternalStore(ui.subscribe, targetSequence, targetSequence)
@@ -34,25 +54,62 @@ export function GitWorkbenchView(props: Props) {
     const result = gitUiUnsupported()
     return <div className="gw-empty" role="status">{!result.ok && result.error}</div>
   }
-  return <Workbench key={sequence} {...props} api={api} target={ui.getState().gitTarget} />
+  const target = ui.getState().gitTarget
+  const freshTarget = sequence > 0 && sequence !== lastConsumedTargetSeq && target ? target : null
+  return <Workbench key={sequence} {...props} api={api} target={freshTarget} sequence={sequence} />
 }
 export default GitWorkbenchView
 
-function Workbench({ recentWorkspaces, tasks, onOpenTask, onAddWorkspace, api, target }: Props & { api: GitUiBridge; target: GitOpenTarget | null }) {
-  const [added, setAdded] = useState<string[]>([])
+function ErrorBanner({ failure, dismiss, onOutput, retry }: {
+  failure: GitErrorNotice; dismiss: () => void; onOutput?: () => void; retry?: (input: GitSyncInput) => void
+}) {
+  const { operation, code, error, sync } = failure
+  const auth = code === 'auth-required'
+  return <div className="gw-error-banner" role="alert">
+    <div className="gw-error-banner-body">
+      <div className="gw-error-banner-head">
+        <span>✕ {operation} 失败</span><span className="gw-error-code">{code}</span>
+        {auth && <span className="gw-auth-hint">Git 凭据管理器中尚未保存该远端凭据（SmartGit 密码库不共享），或当前未连接内网</span>}
+      </div>
+      <div className="gw-error-banner-text">{error}</div>
+    </div>
+    <div className="gw-error-banner-acts">
+      {auth && sync && <button className="gw-btn gw-btn-sm gw-btn-primary" disabled={!retry} onClick={() => retry?.(sync)}>🔑 凭据弹窗登录并重试</button>}
+      <button className="gw-btn gw-btn-sm" onClick={() => void copyGitText(`${code}\n${error}`, '错误')}>复制错误</button>
+      {onOutput && <button className="gw-btn gw-btn-sm" onClick={onOutput}>查看 Output</button>}
+      <button className="gw-btn gw-btn-sm gw-btn-ghost" aria-label="关闭错误" onClick={dismiss}>×</button>
+    </div>
+  </div>
+}
+
+function Workbench({ recentWorkspaces, tasks, onOpenTask, onAddWorkspace, api: rawApi, target, sequence }: Props & { api: GitUiBridge; target: GitOpenTarget | null; sequence: number }) {
+  const [added, setAdded] = useState(readAddedRepos)
+  const [location, setLocation] = useState<GitOpenTarget | null>(() => target ?? restoreRepo())
+  const { api, failure, dismiss } = useGitFeedback(rawApi, location?.dir)
+  useLayoutEffect(() => {
+    if (target) lastConsumedTargetSeq = sequence
+  }, [target, sequence])
+  useLayoutEffect(() => {
+    if (!location) return
+    try { window.localStorage.setItem(selectedRepoKey, location.dir) } catch {}
+  }, [location])
+  useLayoutEffect(() => {
+    if (added.length) {
+      try { window.localStorage.setItem(addedReposKey, JSON.stringify(added)) } catch {}
+    }
+  }, [added])
   async function addRepo() {
     try {
       const picked = await bridge.pickDir()
       if (!picked) return
       onAddWorkspace?.(picked)
-      setAdded(previous => [picked, ...previous.filter(dir => sharedPathKey(dir) !== sharedPathKey(picked))])
+      setAdded(previous => [picked, ...previous.filter(dir => sharedPathKey(dir) !== sharedPathKey(picked))].slice(0, 200))
       setLocation({ dir: picked })
     } catch (reason) { showError(reason) }
   }
   const [repos, setRepos] = useState<GitRepoSummaryItem[]>([])
   const [listHint, setListHint] = useState('正在查找仓库…')
   const [reload, setReload] = useState(0)
-  const [location, setLocation] = useState<GitOpenTarget | null>(target)
   const [agents, setAgents] = useState<AgentInfo[]>([])
   const [agentId, setAgentId] = useState('')
   const candidates = useMemo(() => {
@@ -84,8 +141,12 @@ function Workbench({ recentWorkspaces, tasks, onOpenTask, onAddWorkspace, api, t
   }, [])
 
   const refreshRepos = () => setReload(value => value + 1)
-  if (!location) return <div className="gw-empty" role="status">{listHint} <button className="btn" onClick={addRepo}>+ 添加</button> <button className="btn" onClick={refreshRepos}>刷新</button></div>
+  if (!location) return <div className="gw">
+    {failure && <ErrorBanner failure={failure} dismiss={dismiss} />}
+    <div className="gw-empty" role="status">{listHint} <button className="btn" onClick={addRepo}>+ 添加</button> <button className="btn" onClick={refreshRepos}>刷新</button></div>
+  </div>
   return <Repository key={location.dir} api={api} location={location} repos={repos} refreshRepos={refreshRepos} reload={reload} addRepo={addRepo}
+    failure={failure} dismiss={dismiss}
     onRepo={dir => setLocation({ dir })} onOpenTask={onOpenTask}
     choice={{ agents, agentId: agents.some(agent => agent.id === agentId) ? agentId : '', onAgent: setAgentId }} />
 }
@@ -139,6 +200,8 @@ function Preview({ actions, request, revision }: { actions: GitActions; request?
 }
 
 interface RepositoryProps {
+  failure?: GitErrorNotice
+  dismiss: () => void
   addRepo: () => void
   api: GitUiBridge
   location: GitOpenTarget
@@ -154,13 +217,17 @@ function changeCount(status: GitWorkbenchStatus) {
   return status.staged.length + status.unstaged.length + status.untracked.length + status.conflictFiles.length
 }
 
-function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshRepos, reload, addRepo }: RepositoryProps) {
+function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshRepos, reload, addRepo, failure, dismiss }: RepositoryProps) {
   const { dir } = location
   const [status, setStatus] = useState<GitWorkbenchStatus>()
   const [reviews, setReviews] = useState<GitIntegrationsData>()
   const [error, setError] = useState('')
   const [reviewError, setReviewError] = useState('')
-  const [mode, setMode] = useState(location.mode)
+  const [mode, setMode] = useState(() => location.mode ?? repoModes.get(sharedPathKey(dir)))
+  useLayoutEffect(() => {
+    if (mode) repoModes.set(sharedPathKey(dir), mode)
+  }, [dir, mode])
+  const [pathFilter, setPathFilter] = useState<string>()
   const [logFile, setLogFile] = useState<GitUiDiffRequest>()
   const [stashDiff, setStashDiff] = useState<GitUiDiffData>()
   const stashPreviewSeq = useRef(0)
@@ -201,6 +268,7 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
       if (id !== sequence.current) return
       setReviews(list.ok ? list.data : undefined)
       setReviewError(list.ok ? '' : list.error)
+      return list.ok
     } catch (reason) {
       if (id === sequence.current) { setError(String(reason)); setStatus(undefined); setReviews(undefined) }
     }
@@ -250,8 +318,9 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
   })
   const actions: GitActions = { ...commands, api, busy, choice, run, dispatch, onOpenTask }
 
-  async function sync(op: GitSyncInput['op']) {
-    if (op === 'pull' && !await commands.confirmIfActive('拉取远端改动？', `Pull (${pullMode}) 将更新当前分支和工作区。`, '拉取')) return
+  async function sync(op: GitSyncInput['op'], retry?: GitSyncInput) {
+    const strategy = retry?.pullMode ?? pullMode
+    if (op === 'pull' && !await commands.confirmIfActive('拉取远端改动？', `Pull (${strategy}) 将更新当前分支和工作区。`, '拉取')) return
     const opId = crypto.randomUUID()
     setSyncId(opId)
     const snapshot = latestStatus.current
@@ -259,8 +328,9 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
       expectedHeadSha: snapshot.headSha,
       expectedBranch: snapshot.detached ? '' : snapshot.branch
     }
-    const result = await run(() => api.sync({ dir, op, opId, ...writeGuard, ...(op === 'pull' ? { pullMode } : {}),
-      ...(op === 'push' ? { setUpstream: !snapshot?.upstream } : {}) }), { readOnly: op === 'fetch' })
+    const input: GitSyncInput = retry ? { ...retry, opId, allowInteractiveAuth: true }
+      : { dir, op, opId, ...writeGuard, ...(op === 'pull' ? { pullMode } : {}), ...(op === 'push' ? { setUpstream: !snapshot?.upstream } : {}) }
+    const result = await run(() => api.sync(input), { readOnly: op === 'fetch' })
     setSyncId('')
     if (op === 'fetch' && mounted.current) void refresh()
     if (result) ui.toast.success(result.summary)
@@ -280,6 +350,12 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
   function selectReview(item: GitIntegrationWorktreeItem) {
     invalidateStash()
     setMode('integrations'); setReviewId(reviewKey(item)); setReviewFile(undefined)
+  }
+  function fileHistory(path: string) {
+    invalidateStash()
+    if (path !== pathFilter) setLogFile(undefined)
+    setPathFilter(path)
+    setMode('log')
   }
   function workingTree(file?: string) {
     invalidateStash()
@@ -310,7 +386,7 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
   return <div className="gw gw-shell" aria-label="Git 工作台">
     <header className="gw-topbar">
       <div className="gw-group">
-        <select className="gw-select" aria-label="选择仓库" title={dir} value={dir} onChange={event => onRepo(event.target.value)}>
+        <select className="gw-select gw-repo-select" aria-label="选择仓库" title={dir} value={dir} onChange={event => onRepo(event.target.value)}>
           {!repos.some(repo => repo.repoDir === dir) && <option value={dir}>{dir}</option>}
           {repos.map(repo => <option key={repo.repoDir} value={repo.repoDir} title={repo.repoDir}>{repo.name}{repo.branch && ` (${repo.branch})`}</option>)}
         </select>
@@ -318,7 +394,7 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
       </div>
       {status && <span className="gw-branch-pill" title={`${status.branch} · ${status.headSha}`}><GitBranch size={14} /><span className="gw-clip">{status.branch || status.headSha.slice(0, 8)}</span><span className="gw-sync-tag">↑{status.ahead} ↓{status.behind}</span></span>}
       <div className="gw-sep" />
-      <div className="gw-group">
+      <div className="gw-segmented" role="group" aria-label="远端同步">
         <button className="gw-btn" disabled={busy || !status || status.ownership === 'not-a-repo'} onClick={() => void sync('fetch')}><CloudDownload size={14} />Fetch</button>
         <button className="gw-btn" disabled={disabled || !!status?.conflictKind} onClick={() => void sync('pull')}><ArrowDownToLine size={14} />Pull</button>
         <select className="gw-select" aria-label="Pull 策略" disabled={disabled} value={pullMode} onChange={event => setPullMode(event.target.value as GitPullMode)}>
@@ -338,10 +414,14 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
       </div>
       <div className="gw-spacer" />
       <div className="gw-group">
-        <button className="gw-btn gw-btn-ghost" title="刷新" onClick={() => { void refresh(); refreshRepos() }}><RefreshCw size={14} />刷新</button>
-        <button className="gw-btn gw-btn-ghost" title="Output" aria-expanded={output} onClick={toggle}><Terminal size={14} />Output</button>
+        <button className="gw-btn gw-btn-ghost" title="刷新" onClick={() => { void refresh().then(ok => { if (ok) dismiss() }); refreshRepos() }}><RefreshCw size={14} />刷新</button>
+        <button className="gw-btn gw-btn-ghost" title="Output" aria-expanded={output} onClick={toggle}>
+          {entries[0]?.ok === false && <span className="gw-dot-err" aria-label="最近命令失败" />}<Terminal size={14} />Output
+        </button>
       </div>
     </header>
+    {failure && <ErrorBanner failure={failure} dismiss={dismiss} onOutput={() => setOutput(true)}
+      retry={busy || !status || (failure.sync?.op !== 'fetch' && disabled) ? undefined : input => void sync(input.op, input)} />}
     {status && <Protection status={status} />}
     <div className="gw-body">
       <GitRepoSidebar width={sidebar.size} status={status} items={items} active={reviewing ? review : undefined}
@@ -349,8 +429,10 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
       <div {...sidebar.splitter} />
       <main className="gw-workspace">
         <div className="gw-modebar">
-          {tabs.map(([key, title, count]) => <button key={key} className={`gw-tab${mode === key ? ' active' : ''}`} aria-pressed={mode === key}
-            onClick={() => { invalidateStash(); setMode(key) }}>{title}{count !== undefined && <span className="badge">{count}</span>}</button>)}
+          <div className="gw-tabs">
+            {tabs.map(([key, title, count]) => <button key={key} className={`gw-tab${mode === key ? ' active' : ''}`} aria-pressed={mode === key}
+              onClick={() => { invalidateStash(); setMode(key) }}>{title}{count !== undefined && <span className="badge">{count}</span>}</button>)}
+          </div>
           <span className="gw-spacer" /><span className="gw-faint gw-clip">提示：支持 Ctrl/Shift 多选文件 · 右键快捷菜单 · 拖动分割线调大小</span>
         </div>
         {reviewError && <div className="gw-notice">{reviewError}</div>}
@@ -359,9 +441,10 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
           <div className="gw-content">
             <section className="gw-upper" style={{ height: `${upper.size}%` }}>
               {mode === 'log' && <LogGraphPane status={status} actions={actions} branches={refs.localBranches}
+                pathFilter={pathFilter} onFileHistory={fileHistory} onClearPathFilter={() => { invalidateStash(); setPathFilter(undefined) }}
                 reload={reload} onSelect={invalidateStash} onPreview={setLogFile} />}
               <div className="gw-working" hidden={mode !== 'working-tree'}>
-                <WorkingTreePane status={status} actions={actions} selected={working} onSelect={input => { invalidateStash(); setSelected(input) }} />
+                <WorkingTreePane status={status} actions={actions} selected={working} onFileHistory={fileHistory} onSelect={input => { invalidateStash(); setSelected(input) }} />
               </div>
               {reviewing && <IntegrationReviewPane key={review && `${reviewKey(review)}:${review.sourceSha}:${review.targetSha}:${reviews?.mainDirty}`}
                 status={status} actions={actions} item={review} mainDirty={!!reviews?.mainDirty} file={file}

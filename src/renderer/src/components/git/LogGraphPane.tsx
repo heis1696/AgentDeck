@@ -9,6 +9,7 @@ import { ui } from '../../ui/interaction-center'
 import { expectedRevision, type GitActions } from './controls'
 import { useGitMenu, type GitMenuItem } from './GitContextMenu'
 import { GitFileList } from './GitFileList'
+import { absoluteGitFilePath, copyGitText, gitFileName, revealGitFile } from './gitFileActions'
 import { useSplitSize } from './useSplitSizes'
 
 interface Props {
@@ -18,6 +19,9 @@ interface Props {
   reload: number
   onSelect: () => void
   onPreview: (request?: GitUiDiffRequest) => void
+  onFileHistory?: (path: string) => void
+  pathFilter?: string
+  onClearPathFilter?: () => void
 }
 
 interface LogState {
@@ -82,7 +86,7 @@ function CommitGraph({ lane, width, head }: { lane: CommitLaneRow; width: number
   </svg>
 }
 
-export function LogGraphPane({ status, actions, branches, reload, onSelect, onPreview }: Props) {
+export function LogGraphPane({ status, actions, branches, reload, onSelect, onPreview, onFileHistory, pathFilter, onClearPathFilter }: Props) {
   const { api } = actions
   const { size, splitter } = useSplitSize('log')
   const { open, menu } = useGitMenu()
@@ -102,10 +106,12 @@ export function LogGraphPane({ status, actions, branches, reload, onSelect, onPr
   const detailSequence = useRef(0)
   const loadingRef = useRef(false)
   const lastSearchKey = useRef('')
+  const currentSearchKey = useRef('')
   previewRef.current = onPreview
   selectedRef.current = selected
 
-  const searchKey = JSON.stringify([status.dir, scope, query.trim()])
+  const searchKey = JSON.stringify([status.dir, scope, query.trim(), pathFilter || ''])
+  currentSearchKey.current = searchKey
   const disabled = actions.busy || status.ownership !== 'writable-main'
 
   function selectCommit(hash: string) {
@@ -178,8 +184,8 @@ export function LogGraphPane({ status, actions, branches, reload, onSelect, onPr
     const load = async () => {
       try {
         if (typeof api.log !== 'function') throw new Error('当前版本不支持查看提交历史')
-        const result = await api.log({ dir: status.dir, scope, limit: PAGE_SIZE, skip: 0, query: query.trim() || undefined })
-        if (sequence !== logSequence.current) return
+        const result = await api.log({ dir: status.dir, scope, limit: PAGE_SIZE, skip: 0, query: query.trim() || undefined, ...(pathFilter ? { path: pathFilter } : {}) })
+        if (sequence !== logSequence.current || searchKey !== currentSearchKey.current) return
         if (!result.ok) {
           setLog({ commits: [], nextSkip: 0, hasMore: false, loading: false, error: result.error })
           selectCommit('')
@@ -189,16 +195,16 @@ export function LogGraphPane({ status, actions, branches, reload, onSelect, onPr
         setLog({ commits, snapshotTips, nextSkip, hasMore: hasMore && nextSkip > 0, loading: false })
         selectCommit(commits.some(commit => commit.hash === previous) ? previous : commits[0]?.hash || '')
       } catch (error) {
-        if (sequence !== logSequence.current) return
+        if (sequence !== logSequence.current || searchKey !== currentSearchKey.current) return
         setLog({ commits: [], nextSkip: 0, hasMore: false, loading: false, error: String(error) })
         selectCommit('')
       } finally {
-        if (sequence === logSequence.current) loadingRef.current = false
+        if (sequence === logSequence.current && searchKey === currentSearchKey.current) loadingRef.current = false
       }
     }
     const timer = window.setTimeout(() => { void load() }, query.trim() ? 250 : 0)
     return () => { window.clearTimeout(timer); logSequence.current++ }
-  }, [api, status.dir, status.headSha, status.branch, status.detached, scope, query, searchKey, revision, reload])
+  }, [api, status.dir, status.headSha, status.branch, status.detached, scope, query, pathFilter, searchKey, revision, reload])
 
   useEffect(() => {
     const sequence = ++detailSequence.current
@@ -227,8 +233,8 @@ export function LogGraphPane({ status, actions, branches, reload, onSelect, onPr
     const skip = log.nextSkip
     setLog(previous => ({ ...previous, loading: true, error: undefined }))
     try {
-      const result = await api.log({ dir: status.dir, scope, limit: PAGE_SIZE, skip, snapshotTips: log.snapshotTips, query: query.trim() || undefined })
-      if (sequence !== logSequence.current) return
+      const result = await api.log({ dir: status.dir, scope, limit: PAGE_SIZE, skip, snapshotTips: log.snapshotTips, query: query.trim() || undefined, ...(pathFilter ? { path: pathFilter } : {}) })
+      if (sequence !== logSequence.current || searchKey !== currentSearchKey.current) return
       if (!result.ok) {
         setLog(previous => ({ ...previous, loading: false, error: result.error }))
         return
@@ -250,9 +256,9 @@ export function LogGraphPane({ status, actions, branches, reload, onSelect, onPr
         }
       })
     } catch (error) {
-      if (sequence === logSequence.current) setLog(previous => ({ ...previous, loading: false, error: String(error) }))
+      if (sequence === logSequence.current && searchKey === currentSearchKey.current) setLog(previous => ({ ...previous, loading: false, error: String(error) }))
     } finally {
-      if (sequence === logSequence.current) loadingRef.current = false
+      if (sequence === logSequence.current && searchKey === currentSearchKey.current) loadingRef.current = false
     }
   }
 
@@ -261,17 +267,7 @@ export function LogGraphPane({ status, actions, branches, reload, onSelect, onPr
   const start = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN)
   const end = Math.min(log.commits.length, Math.ceil((scrollTop + (viewportHeight || FALLBACK_HEIGHT)) / ROW_HEIGHT) + OVERSCAN)
 
-  async function copy(text: string, label: string) {
-    try { await navigator.clipboard.writeText(text); ui.toast.success(`${label}已复制`) }
-    catch { ui.toast.error('复制失败') }
-  }
-
-  async function reveal(path: string) {
-    try {
-      const result = await api.revealFile({ dir: status.dir, file: path })
-      if (!result.ok) ui.toast.error(result.error)
-    } catch (error) { ui.toast.error(String(error)) }
-  }
+  const copy = copyGitText
 
   async function commitOp(op: 'checkout' | 'cherry-pick' | 'revert', commit: GitLogCommit) {
     if (op !== 'checkout' && commit.parents.length > 1) return
@@ -293,6 +289,15 @@ export function LogGraphPane({ status, actions, branches, reload, onSelect, onPr
     void actions.dispatch({ action: 'explain-commit', commitSha: commit.hash })
   }
 
+  async function checkoutFile(commitSha: string, file: string) {
+    if (disabled) return
+    if (!await actions.confirm('还原此文件到此提交版本？', `将使用 ${commitSha.slice(0, 7)} 中的版本覆盖工作区和暂存区文件，当前改动可能丢失：\n${file}`, '还原文件')) return
+    const result = await actions.run(() => api.commitOp({
+      dir: status.dir, op: 'checkout-file', commitSha, file, ...expectedRevision(status)
+    }))
+    if (result) ui.toast.success(result.summary)
+  }
+
   function commitMenu(commit: GitLogCommit): GitMenuItem[] {
     const mergeHint = commit.parents.length > 1 ? MERGE_HINT : undefined
     return [
@@ -310,9 +315,20 @@ export function LogGraphPane({ status, actions, branches, reload, onSelect, onPr
   }
 
   function fileMenu(paths: string[], path: string): GitMenuItem[] {
+    const commit = detail?.hash === selected ? detail : undefined
+    const files = paths.length ? paths : [path]
     return [
-      { label: '复制相对路径', action: () => void copy((paths.length ? paths : [path]).join('\n'), '路径') },
-      { label: '在资源管理器中定位', action: () => void reveal(path) }
+      { label: '还原此文件到此提交版本', danger: true, disabled: disabled || !commit, action: () => { if (commit) void checkoutFile(commit.hash, path) } },
+      { divider: true },
+      { label: '查看此文件提交历史 (Log)', disabled: !onFileHistory, action: () => onFileHistory?.(path) },
+      { label: '打开文件（默认程序）', disabled: typeof api.revealFile !== 'function', action: () => void revealGitFile(api, status.dir, path, true) },
+      { label: '在资源管理器中定位', disabled: typeof api.revealFile !== 'function', action: () => void revealGitFile(api, status.dir, path) },
+      { divider: true },
+      { label: '复制相对路径', kbd: 'Ctrl+C', action: () => void copy(files.join('\n'), '路径') },
+      { label: '复制绝对路径', action: () => void copy(files.map(file => absoluteGitFilePath(status.dir, file)).join('\n'), '绝对路径') },
+      { label: '复制文件名', action: () => void copy(files.map(gitFileName).join('\n'), '文件名') },
+      { divider: true },
+      { label: '✨ 让 Agent 解释此次提交', ai: true, disabled: actions.busy || !commit, action: () => { if (commit) void actions.dispatch({ action: 'explain-commit', commitSha: commit.hash, files }) } }
     ]
   }
 
@@ -322,6 +338,8 @@ export function LogGraphPane({ status, actions, branches, reload, onSelect, onPr
   return <div className="gw-log-wrap" id="viewLog">
     <div className="gw-log-left">
       <div className="gw-log-filter">
+        {pathFilter && <button type="button" className="gw-filter-chip" title={pathFilter} aria-label={`清除文件筛选 ${pathFilter}`}
+          disabled={!onClearPathFilter} onClick={() => { invalidateSearch(); onClearPathFilter?.() }}>📄 <span>{pathFilter}</span> ×</button>}
         <input type="search" aria-label="搜索提交" placeholder="搜索提交信息 / Hash / 作者 / 分支名…"
           value={query} onChange={event => { invalidateSearch(); setQuery(event.target.value) }} />
         <select className="gw-select" aria-label="提交范围" value={scope}
@@ -389,7 +407,7 @@ export function LogGraphPane({ status, actions, branches, reload, onSelect, onPr
             onSelect()
             onPreview({ dir: status.dir, scope: 'commit', baseRef: currentCommit.hash, file: path })
           }}
-          menuItems={fileMenu} />
+          menuItems={fileMenu} onCopy={paths => void copy(paths.join('\n'), '路径')} />
       </> : <div className="gw-empty" role={detailError ? 'alert' : 'status'}>{detailError || (selected ? '正在读取提交详情…' : '选择提交以查看详情')}</div>}
     </div>
     {menu}
