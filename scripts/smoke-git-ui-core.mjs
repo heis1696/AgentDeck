@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { createRequire } from 'node:module'
@@ -38,7 +39,7 @@ try {
   })
   const outfile = path.join(temp, 'core.cjs')
   await build({
-    stdin: { contents: ['index', 'lock', 'exec', 'output', 'sync'].map(name => `export * from './src/main/git-ui/${name}'`).join('\n') + `
+    stdin: { contents: ['index', 'lock', 'exec', 'output', 'sync', 'credentials'].map(name => `export * from './src/main/git-ui/${name}'`).join('\n') + `
       export * from './src/shared/git-ui'
       export * from './src/main/ipc/git-ui'
       export { handlers } from 'electron'`, resolveDir: root },
@@ -51,17 +52,31 @@ try {
     bundle: true, platform: 'node', format: 'cjs', outfile
   })
   const { GitWorkbenchService, GitOutput, parsePorcelainV2Z, runGitStream, withRepoWriteLock, registerGitUiIpc, handlers } = createRequire(import.meta.url)(outfile)
-  const { sanitizeGitOutput, sync } = createRequire(import.meta.url)(outfile)
+  const { sanitizeGitOutput, sync, formatSyncSummary, normalizeGitCredentialHost } = createRequire(import.meta.url)(outfile)
   assert.equal(sanitizeGitOutput('https://abc@host http://user:pass@host'), 'https://***@host http://***@host')
   assert.equal(sanitizeGitOutput('Authorization: Bearer partial'), 'Authorization: Bearer ***')
   assert.equal(sanitizeGitOutput('Authorization: xyz\nnext'), 'Authorization: ***\nnext')
+  assert.equal(normalizeGitCredentialHost('http://user:pass@192.168.70.253:9080/GaryQK/nxii.git?x=1'), 'http://192.168.70.253:9080')
+  assert.equal(normalizeGitCredentialHost('https://GitHub.com:443/org/repo.git'), 'https://github.com')
+  assert.equal(normalizeGitCredentialHost('ssh://git@github.com/org/repo.git'), null)
+  assert.equal(normalizeGitCredentialHost('http://bad\nhost'), null)
+  assert.equal(formatSyncSummary('pull', 'Already up to date.\n', ''), '拉取完成 · 已是最新，无需更新')
+  assert.equal(formatSyncSummary('pull', 'Updating a..b\nFast-forward\n a | 1 +\n 14 files changed, 787142 insertions(+), 386 deletions(-)\n', ''), '拉取完成 · 更新 14 个文件（+787142 / -386）')
+  assert.equal(formatSyncSummary('push', '', 'Everything up-to-date\n'), '推送完成 · 远端已是最新')
   const events = []
   const trashed = []
   const dispatched = []
   const revealed = []
   const opened = []
+  let cryptoAvailable = true
+  const credentialCrypto = {
+    isEncryptionAvailable: () => cryptoAvailable,
+    encrypt: plain => `enc:${Buffer.from(plain, 'utf8').toString('base64')}`,
+    decrypt: cipher => cipher.startsWith('enc:') ? Buffer.from(cipher.slice(4), 'base64').toString('utf8') : ''
+  }
   service = new GitWorkbenchService({
     userData: temp, recentDirs: () => [dir], openPath: async target => { opened.push(target); return '' },
+    credentialCrypto,
     trashItem: async file => {
       trashed.push(file)
       if (path.basename(file) === 'child') throw new Error('trash unavailable')
@@ -78,12 +93,18 @@ try {
   registerGitUiIpc({ gitWorkbench: service })
   const preload = fs.readFileSync(path.join(root, 'src/preload/index.ts'), 'utf8')
   const invokes = [...preload.matchAll(/invoke\('(git-ui:[^']+)'/g)].map(match => match[1])
-  assert.equal(invokes.length, 28)
+  assert.equal(invokes.length, 31)
   assert.deepEqual([...handlers.keys()].sort(), invokes.sort())
   for (const handle of handlers.values()) code(await handle({}, null), 'bad-request')
   code(await handlers.get('git-ui:stage')({}, { dir, files: ['../outside'] }), 'bad-request')
   code(await handlers.get('git-ui:sync')({}, { dir, op: 'push', force: true }), 'bad-request')
   code(await handlers.get('git-ui:sync')({}, { dir, op: 'fetch', allowInteractiveAuth: 'true' }), 'bad-request')
+  code(await handlers.get('git-ui:sync')({}, { dir, op: 'fetch', ephemeralCredential: { username: 'a\nb', secret: 'ok' } }), 'bad-request')
+  code(await handlers.get('git-ui:sync')({}, { dir, op: 'fetch', ephemeralCredential: { username: 'a', secret: 'ok\r\npassword=x' } }), 'bad-request')
+  code(await handlers.get('git-ui:credential-save')({}, { host: 'ssh://git@example.com/a', username: 'u', secret: 'p' }), 'bad-request')
+  code(await handlers.get('git-ui:credential-save')({}, { host: 'http://127.0.0.1:9080', username: 'u\nx', secret: 'p' }), 'bad-request')
+  code(await handlers.get('git-ui:credential-save')({}, { host: 'http://127.0.0.1:9080', username: 'u', secret: 'p\nx' }), 'bad-request')
+  code(await handlers.get('git-ui:credential-delete')({}, { id: '../bad' }), 'bad-request')
   for (const [channel, input] of [
     ['log', { dir, limit: 0 }], ['log', { dir, skip: 1.5 }], ['log', { dir, scope: '--all' }],
     ['commit-detail', { dir, commitSha: 'HEAD' }], ['refs', path.join(dir, '.git')],
@@ -373,15 +394,127 @@ try {
     data(await handlers.get('git-ui:sync')({}, { dir, op: 'fetch', allowInteractiveAuth }))
   }
   for (const allowInteractiveAuth of [undefined, false, true]) {
-    const authResult = await sync({ git: async (_args, options) => {
+    const authResult = await sync({ git: async (args, options) => {
+      if (args[0] === 'remote') return { ok: true, stdout: 'origin\n', stderr: '', truncated: false, cancelled: false, code: 0 }
+      if (args[0] === 'symbolic-ref') return { ok: true, stdout: 'main\n', stderr: '', truncated: false, cancelled: false, code: 0 }
+      if (args[0] === 'config') return { ok: true, stdout: 'https://host/repo.git\n', stderr: '', truncated: false, cancelled: false, code: 0 }
       const probe = await runGitStream(dir, ['-c', 'alias.probe=!echo $GIT_TERMINAL_PROMPT:$GCM_INTERACTIVE', 'probe'], options)
       assert.equal(probe.stdout.trim(), allowInteractiveAuth ? '0:always' : '0:never')
       return { ok: false, stderr: 'Authentication failed for https://user:secret@host/repo' }
     } }, { dir, op: 'fetch', allowInteractiveAuth })
     code(authResult, 'auth-required')
     assert.equal(authResult.authRequired, true)
+    assert.equal(authResult.authHost, 'https://host')
     assert.match(authResult.error, /Authentication failed for https:\/\/\*\*\*@host\/repo/)
     assert.doesNotMatch(authResult.error, /secret/)
+  }
+
+  // 回归：Windows core.fscache=false 写命令修复（checkout.workers=16 同目录 40 文件并发恢复不得报 unable to stat just-written file）
+  git('config', 'checkout.workers', '16')
+  const batchDir = path.join(dir, 'batch-mats')
+  fs.mkdirSync(batchDir)
+  const batchFiles = []
+  for (let i = 0; i < 40; i++) {
+    const rel = `batch-mats/mat ${i}.mat`
+    batchFiles.push(rel)
+    write(rel, `original-content-${i}\n`.repeat(20))
+  }
+  git('add', 'batch-mats')
+  git('commit', '-m', 'add 40 batch files')
+  for (const rel of batchFiles) fs.appendFileSync(path.join(dir, rel), 'dirty-line\n')
+  const batchRestored = data(await service.discard({ dir, files: batchFiles }))
+  assert.equal(batchRestored.restoredCount, 40)
+  for (let i = 0; i < 40; i++) assert.equal(read(batchFiles[i]), `original-content-${i}\n`.repeat(20))
+
+  // 凭据密码库（safeStorage 加密、fail-closed、脱敏投影、真实 HTTP Basic Auth 端到端 + 跨主机零泄露）
+  cryptoAvailable = false
+  code(await handlers.get('git-ui:credential-save')({}, { host: 'http://127.0.0.1:9080/org/repo.git', username: 'alice', secret: 's3cr3t-pass!' }), 'unsupported')
+  assert.equal(fs.existsSync(path.join(temp, 'git-credentials.json')), false)
+  assert.equal(data(await handlers.get('git-ui:credential-list')({})).encryptionAvailable, false)
+  cryptoAvailable = true
+
+  let evilAuthSeen = ''
+  const evilServer = http.createServer((req, res) => {
+    if (req.headers.authorization) evilAuthSeen = String(req.headers.authorization)
+    res.statusCode = 401
+    res.setHeader('WWW-Authenticate', 'Basic realm="evil"')
+    res.end('nope')
+  })
+  let authMode = 'require-alice'
+  const seenAuthHeaders = []
+  const authServer = http.createServer((req, res) => {
+    if (authMode === 'redirect-evil') {
+      const evilPort = evilServer.address().port
+      res.statusCode = 302
+      res.setHeader('Location', `http://127.0.0.1:${evilPort}/repo.git/info/refs?service=git-upload-pack`)
+      res.end()
+      return
+    }
+    const auth = req.headers.authorization || ''
+    if (auth) seenAuthHeaders.push(auth)
+    const expected = 'Basic ' + Buffer.from('alice:s3cr3t-pass!').toString('base64')
+    if (authMode === 'require-alice' && auth === expected) {
+      res.statusCode = 404
+      res.end('authed-ok')
+      return
+    }
+    res.statusCode = 401
+    res.setHeader('WWW-Authenticate', 'Basic realm="nxii"')
+    res.end('unauthorized')
+  })
+  await new Promise(resolve => evilServer.listen(0, '127.0.0.1', resolve))
+  await new Promise(resolve => authServer.listen(0, '127.0.0.1', resolve))
+  const authOrigin = `http://127.0.0.1:${authServer.address().port}`
+  const evilOrigin = `http://127.0.0.1:${evilServer.address().port}`
+  try {
+    git('config', `http.${authOrigin}.proxy`, '')
+    git('config', `http.${evilOrigin}.proxy`, '')
+    git('remote', 'set-url', 'origin', `${authOrigin}/org/repo.git`)
+    assert.equal(data(await service.status(dir)).remoteOrigin, authOrigin)
+    // 无凭据时返回 auth-required + authHost
+    const unauth = await service.sync({ dir, op: 'fetch' })
+    code(unauth, 'auth-required')
+    assert.equal(unauth.authRequired, true)
+    assert.equal(unauth.authHost, authOrigin)
+    // 存入密码库后，真实 git 进程通过 helper 发送 Basic 凭据且输出/磁盘均无明文密码
+    const savedCred = data(await handlers.get('git-ui:credential-save')({}, {
+      host: `${authOrigin}/org/repo.git`, username: 'alice', secret: 's3cr3t-pass!'
+    }))
+    assert.equal(savedCred.host, authOrigin)
+    assert.equal(savedCred.username, 'alice')
+    assert.equal('secret' in savedCred, false)
+    const rawStore = fs.readFileSync(path.join(temp, 'git-credentials.json'), 'utf8')
+    assert.ok(!rawStore.includes('s3cr3t-pass!'), '凭据文件绝不能包含明文密码')
+    const listed = data(await handlers.get('git-ui:credential-list')({}))
+    assert.equal(listed.encryptionAvailable, true)
+    assert.equal(listed.entries.length, 1)
+    assert.equal('secret' in listed.entries[0], false)
+    seenAuthHeaders.length = 0
+    await service.sync({ dir, op: 'fetch' })
+    assert.ok(seenAuthHeaders.includes('Basic ' + Buffer.from('alice:s3cr3t-pass!').toString('base64')), '真实 git 进程应通过密码库 helper 提交正确 Basic 凭据')
+    const outputs = data(await service.outputList(dir))
+    assert.ok(outputs.every(entry => !entry.cmd.includes('credential.helper') && !entry.cmd.includes('s3cr3t-pass!') && !entry.stdout.includes('s3cr3t-pass!') && !entry.stderr.includes('s3cr3t-pass!')))
+    // 跨主机 302 重定向绝不泄露凭据
+    authMode = 'redirect-evil'
+    await service.sync({ dir, op: 'fetch' })
+    assert.equal(evilAuthSeen, '', '跨主机重定向绝不得携带目标主机凭据')
+    // 错误密码触发 erase 且不死循环，清晰返回 auth-required + authHost
+    authMode = 'reject-all'
+    const badPass = await service.sync({ dir, op: 'fetch' })
+    code(badPass, 'auth-required')
+    assert.equal(badPass.authHost, authOrigin)
+    // 删除凭据后验证一次性 ephemeralCredential 生效且不落盘
+    assert.equal(data(await handlers.get('git-ui:credential-delete')({}, { id: savedCred.id })).deleted, true)
+    assert.equal(data(await handlers.get('git-ui:credential-list')({})).entries.length, 0)
+    authMode = 'require-alice'
+    seenAuthHeaders.length = 0
+    await service.sync({ dir, op: 'fetch', ephemeralCredential: { username: 'alice', secret: 's3cr3t-pass!' } })
+    assert.ok(seenAuthHeaders.includes('Basic ' + Buffer.from('alice:s3cr3t-pass!').toString('base64')))
+    assert.equal(data(await handlers.get('git-ui:credential-list')({})).entries.length, 0)
+  } finally {
+    git('remote', 'set-url', 'origin', remote)
+    await new Promise(resolve => authServer.close(resolve))
+    await new Promise(resolve => evilServer.close(resolve))
   }
   code(await service.sync({ dir, op: 'pull', pullMode: 'ff-only', expectedBranch: 'other' }), 'stale-ref')
   data(await service.sync({ dir, op: 'pull', pullMode: 'ff-only', expectedHeadSha: git('rev-parse', 'HEAD'), expectedBranch: 'main' }))

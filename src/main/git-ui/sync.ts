@@ -1,6 +1,7 @@
-import { sanitizeGitOutput } from '../../shared/git-ui'
+import { normalizeGitCredentialHost, sanitizeGitOutput } from '../../shared/git-ui'
 import type { GitConflictKind, GitDirOwnership, GitSyncData, GitSyncInput, GitUiResult } from '../../shared/git-ui'
 import type { WriteContext } from './commit'
+import type { CredentialSession, GitCredentialVault } from './credentials'
 
 type GitResult = Awaited<ReturnType<WriteContext['git']>>
 type Failure = Extract<GitUiResult<never>, { ok: false }>
@@ -9,12 +10,93 @@ function cancelled(outputId?: string): Failure {
   return { ok: false, code: 'cancelled', error: '同步已取消', cancelled: true, ...(outputId ? { outputId } : {}) }
 }
 
-function commandFailure(result: GitResult, signal?: AbortSignal): Failure {
+const OP_LABEL: Record<GitSyncInput['op'], string> = { fetch: '获取', pull: '拉取', push: '推送' }
+
+function commandFailure(result: GitResult, signal?: AbortSignal, authHost?: string): Failure {
   if (result.cancelled || signal?.aborted) return cancelled(result.outputId)
   const text = sanitizeGitOutput(result.stderr.trim() || result.stdout.trim() || 'Git 同步失败')
   const authRequired = /authentication failed|authorization failed|access denied|permission denied \(publickey|could not read (?:username|password)|terminal prompts? disabled|(?:http|status|error|returned error)[^\r\n]*\b(?:401|403)\b|invalid (?:username|password|credentials)|repository not found.*authentication/i.test(text)
-  if (authRequired) return { ok: false, code: 'auth-required', error: `远端认证失败，请检查凭据和仓库访问权限。\n${text}`, authRequired: true, ...(result.outputId ? { outputId: result.outputId } : {}) }
+  if (authRequired) {
+    return {
+      ok: false,
+      code: 'auth-required',
+      error: `远端认证失败，请检查凭据和仓库访问权限。\n${text}`,
+      authRequired: true,
+      ...(authHost ? { authHost } : {}),
+      ...(result.outputId ? { outputId: result.outputId } : {})
+    }
+  }
   return { ok: false, code: /\btimed?\s*out\b|\btimeout\b/i.test(text) ? 'timeout' : 'git-failed', error: text, ...(result.outputId ? { outputId: result.outputId } : {}) }
+}
+
+/** 格式化为简洁单行中文摘要（完整多行输出始终保留在 GitOutput 命令日志） */
+export function formatSyncSummary(op: GitSyncInput['op'], stdout: string, stderr: string): string {
+  const label = OP_LABEL[op]
+  const combined = sanitizeGitOutput([stdout, stderr].filter(Boolean).join('\n'))
+  if (/already up[- ]to[- ]date/i.test(combined)) return `${label}完成 · 已是最新，无需更新`
+  if (/everything up-to-date/i.test(combined)) return '推送完成 · 远端已是最新'
+  const stat = /(\d+)\s+files?\s+changed(?:,\s*(\d+)\s+insertions?\(\+\))?(?:,\s*(\d+)\s+deletions?\(-\))?/i.exec(combined)
+  if (stat) {
+    const parts: string[] = []
+    if (stat[2]) parts.push(`+${stat[2]}`)
+    if (stat[3]) parts.push(`-${stat[3]}`)
+    return `${label}完成 · 更新 ${stat[1]} 个文件${parts.length ? `（${parts.join(' / ')}）` : ''}`
+  }
+  const meaningful = combined
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !/^(?:remote:|Enumerating|Counting|Compressing|Writing|Total |Receiving|Resolving|Unpacking|From |warning:)/i.test(line))
+  if (op === 'fetch') return meaningful.length ? `获取完成 · ${meaningful[0].replace(/\s+/g, ' ').slice(0, 120)}` : '获取完成 · 远端分支已同步'
+  if (op === 'push') {
+    const refLine = meaningful.find((line) => line.includes('->')) || meaningful[0]
+    return refLine ? `推送完成 · ${refLine.replace(/\s+/g, ' ').slice(0, 120)}` : '推送完成'
+  }
+  const picked = meaningful[0] || ''
+  return picked ? `${label}完成 · ${picked.replace(/\s+/g, ' ').slice(0, 120)}` : `${label}完成`
+}
+
+export async function resolveRemoteOrigin(
+  git: (args: string[], opts?: { signal?: AbortSignal; maxBytes?: number }) => Promise<Pick<GitResult, 'ok' | 'stdout' | 'truncated' | 'cancelled' | 'code'>>,
+  options: { op?: GitSyncInput['op']; signal?: AbortSignal; preferredRemote?: string } = {}
+): Promise<string | undefined> {
+  try {
+    let remote = options.preferredRemote || ''
+    if (!remote) {
+      const remotes = await git(['remote'], { signal: options.signal, maxBytes: 16 * 1024 })
+      if (!remotes.ok || remotes.truncated || remotes.cancelled) return undefined
+      const names = remotes.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+      if (!names.length) return undefined
+      const branch = await git(['symbolic-ref', '--quiet', '--short', 'HEAD'], { signal: options.signal, maxBytes: 4096 })
+      const branchName = branch.ok && !branch.truncated ? branch.stdout.trim() : ''
+      let configured = ''
+      if (branchName) {
+        const cfg = await git(['config', '--get', `branch.${branchName}.remote`], { signal: options.signal, maxBytes: 4096 })
+        if (cfg.ok && !cfg.truncated) configured = cfg.stdout.trim()
+      }
+      let pushDefault = ''
+      if (options.op === 'push' && !configured) {
+        const cfg = await git(['config', '--get', 'remote.pushDefault'], { signal: options.signal, maxBytes: 4096 })
+        if (cfg.ok && !cfg.truncated) pushDefault = cfg.stdout.trim()
+      }
+      remote = names.includes(configured) ? configured
+        : names.includes(pushDefault) ? pushDefault
+        : names.includes('origin') ? 'origin'
+        : names.length === 1 ? names[0] : ''
+    }
+    if (!remote) return undefined
+    let url = ''
+    if (options.op === 'push') {
+      const pushUrl = await git(['config', '--get', `remote.${remote}.pushurl`], { signal: options.signal, maxBytes: 4096 })
+      if (pushUrl.ok && !pushUrl.truncated) url = pushUrl.stdout.trim()
+    }
+    if (!url) {
+      const fetchUrl = await git(['config', '--get', `remote.${remote}.url`], { signal: options.signal, maxBytes: 4096 })
+      if (fetchUrl.ok && !fetchUrl.truncated) url = fetchUrl.stdout.trim()
+    }
+    return normalizeGitCredentialHost(url) ?? undefined
+  } catch {
+    return undefined
+  }
 }
 
 async function pushArgs(ctx: WriteContext, input: GitSyncInput, signal?: AbortSignal): Promise<string[] | Failure> {
@@ -54,12 +136,20 @@ async function conflictDetails(ctx: WriteContext): Promise<{ conflictKind?: GitC
   return { conflictKind, ...(files.ok && !files.truncated ? { conflictFiles: files.stdout.split('\0').filter(Boolean) } : {}) }
 }
 
-export async function sync(ctx: WriteContext, input: GitSyncInput, signal?: AbortSignal, ownership: GitDirOwnership = 'writable-main'): Promise<GitUiResult<GitSyncData>> {
+export async function sync(
+  ctx: WriteContext,
+  input: GitSyncInput,
+  signal?: AbortSignal,
+  ownership: GitDirOwnership = 'writable-main',
+  vault?: GitCredentialVault
+): Promise<GitUiResult<GitSyncData>> {
+  let credSession: CredentialSession | undefined
   try {
     if (signal?.aborted) return cancelled()
     if (!input || !['fetch', 'pull', 'push'].includes(input.op)) return { ok: false, code: 'bad-request', error: '无效的同步操作' }
     if (input.pullMode && !['ff-only', 'merge', 'rebase'].includes(input.pullMode)) return { ok: false, code: 'bad-request', error: '无效的拉取模式' }
     let args: string[]
+    let preferredRemote: string | undefined
     if (input.op === 'fetch') {
       args = ['-c', 'maintenance.auto=false', '-c', 'gc.auto=0', 'fetch', '--no-write-fetch-head', '--no-recurse-submodules', '--progress']
       if (ownership !== 'writable-main') {
@@ -88,6 +178,7 @@ export async function sync(ctx: WriteContext, input: GitSyncInput, signal?: Abor
           : byRemote.has('origin') ? 'origin'
           : byRemote.size === 1 ? [...byRemote.keys()][0] : ''
         if (!remote) return { ok: false, code: ownership, error: '受保护仓库存在多个远端，无法确定安全 fetch 目标' }
+        preferredRemote = remote
         args.push('--no-tags', '--no-prune-tags', '--', remote, ...byRemote.get(remote)!)
       }
     } else if (input.op === 'pull') args = ['pull', '--progress', input.pullMode === 'rebase' ? '--rebase' : input.pullMode === 'merge' ? '--no-rebase' : '--ff-only']
@@ -96,14 +187,38 @@ export async function sync(ctx: WriteContext, input: GitSyncInput, signal?: Abor
       if (!Array.isArray(result)) return result
       args = result
     }
-    const result = await ctx.git(args, { readOnly: false, signal, env: {
-      GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: input.allowInteractiveAuth === true ? 'always' : 'never',
-      GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true'
-    } })
-    if (result.ok && !result.cancelled) {
-      return { ok: true, data: { op: input.op, summary: sanitizeGitOutput((result.stdout.trim() || result.stderr.trim() || '同步完成')) }, ...(result.outputId ? { outputId: result.outputId } : {}) }
+    const remoteOrigin = await resolveRemoteOrigin(ctx.git, { op: input.op, signal, preferredRemote })
+    if (signal?.aborted) return cancelled()
+    if (vault && remoteOrigin) {
+      const activeCredential = input.ephemeralCredential
+        ?? (input.allowInteractiveAuth === true ? null : await vault.resolve(remoteOrigin))
+      if (activeCredential) {
+        credSession = await vault.createSession(remoteOrigin, activeCredential)
+      }
     }
-    const failed = commandFailure(result, signal)
+    if (signal?.aborted) return cancelled()
+    const interactive = !credSession && input.allowInteractiveAuth === true
+    const result = await ctx.git(args, {
+      readOnly: false,
+      signal,
+      internalArgs: credSession?.internalArgs,
+      redactSecrets: credSession?.redactSecrets,
+      env: {
+        ...(credSession?.env ?? {}),
+        GIT_TERMINAL_PROMPT: '0',
+        GCM_INTERACTIVE: interactive ? 'always' : 'never',
+        GIT_EDITOR: 'true',
+        GIT_SEQUENCE_EDITOR: 'true'
+      }
+    })
+    if (result.ok && !result.cancelled) {
+      return {
+        ok: true,
+        data: { op: input.op, summary: formatSyncSummary(input.op, result.stdout, result.stderr) },
+        ...(result.outputId ? { outputId: result.outputId } : {})
+      }
+    }
+    const failed = commandFailure(result, signal, remoteOrigin)
     if (failed.code === 'cancelled') {
       try {
         return { ...failed, ...await conflictDetails(ctx) }
@@ -117,5 +232,7 @@ export async function sync(ctx: WriteContext, input: GitSyncInput, signal?: Abor
   } catch (error) {
     if (signal?.aborted) return cancelled()
     return { ok: false, code: 'git-failed', error: sanitizeGitOutput(error instanceof Error ? error.message : String(error)) }
+  } finally {
+    await credSession?.dispose().catch(() => {})
   }
 }

@@ -11,6 +11,7 @@ import type {
   ParsedPorcelainV2
 } from '../../shared/git-ui'
 import { sharedPathKey } from '../../shared/path-key'
+import { resolveRemoteOrigin } from './sync'
 
 export interface ReadContext {
   dir: string
@@ -146,9 +147,10 @@ export async function getStatus(ctx: ReadContext): Promise<GitUiResult<GitWorkbe
     const status = await readStatus(ctx)
     if (!status.ok) return status
     const { parsed } = status.data
-    const [branchResult, commitResult] = await Promise.all([
+    const [branchResult, commitResult, remoteOrigin] = await Promise.all([
       runRead(ctx, ['for-each-ref', '--format=%(refname:lstrip=2)%00%(HEAD)%00%(upstream:short)%00%(upstream:track)%00%(upstream:trackshort)%00', 'refs/heads/'], { maxBytes: BRANCH_MAX_BYTES }),
-      parsed.unborn ? Promise.resolve(null) : runRead(ctx, ['log', '-1', '--format=%H%x00%h%x00%s%x00%an%x00%aI'], { maxBytes: 64 * 1024 })
+      parsed.unborn ? Promise.resolve(null) : runRead(ctx, ['log', '-1', '--format=%H%x00%h%x00%s%x00%an%x00%aI'], { maxBytes: 64 * 1024 }),
+      resolveRemoteOrigin((args, opts) => runRead(ctx, args, { maxBytes: opts?.maxBytes ?? 16 * 1024 }).then((r) => ({ ...r, cancelled: false })))
     ])
     if (!branchResult.ok && !branchResult.truncated) return { ok: false, code: 'git-failed', error: gitError(branchResult) }
     if (commitResult && (!commitResult.ok || commitResult.truncated)) return { ok: false, code: 'git-failed', error: gitError(commitResult) }
@@ -171,6 +173,7 @@ export async function getStatus(ctx: ReadContext): Promise<GitUiResult<GitWorkbe
         ...(readOnlyReason ? { readOnlyReason } : {}),
         activeTasks: ctx.activeTasks,
         ...parsed,
+        ...(remoteOrigin ? { remoteOrigin } : {}),
         truncated: parsed.truncated || branchResult.truncated,
         ...(ctx.conflictKind ? { conflictKind: ctx.conflictKind } : {}),
         branches: parseBranches(branchResult.stdout, parsed, branchResult.truncated),

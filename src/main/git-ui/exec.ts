@@ -14,6 +14,10 @@ export interface GitStreamOptions {
   repoDir?: string
   readOnly?: boolean
   env?: NodeJS.ProcessEnv
+  /** 仅用于实际 git 子进程的内部 -c 参数（不写入 GitOutput 命令日志） */
+  internalArgs?: readonly string[]
+  /** 必须在输出流与日志中强制脱敏的敏感明文（如当次同步使用的密码/令牌） */
+  redactSecrets?: readonly string[]
   backupPath?: string
   timeoutMs?: number
   lockRetryDelaysMs?: readonly number[]
@@ -45,8 +49,21 @@ const REPO_ENV_KEYS = new Set([
   'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM'
 ])
 
+function scrubSecrets(text: string, secrets?: readonly string[]): string {
+  if (!text || !secrets?.length) return text
+  let cleaned = text
+  for (const secret of secrets) {
+    if (secret && cleaned.includes(secret)) cleaned = cleaned.split(secret).join('***')
+  }
+  return cleaned
+}
+
 function gitEnv(options: GitStreamOptions): NodeJS.ProcessEnv {
   const env = { ...process.env }
+  for (const key of Object.keys(env)) {
+    const upper = key.toUpperCase()
+    if (upper.startsWith('AGENTDECK_GIT_CRED_') || upper === 'ELECTRON_RUN_AS_NODE') delete env[key]
+  }
   for (const [key, value] of Object.entries(options.env ?? {})) {
     if (process.platform === 'win32') {
       for (const inherited of Object.keys(env)) {
@@ -185,8 +202,8 @@ function runAttempt(cwd: string, args: string[], options: GitStreamOptions, entr
         durationMs: Date.now() - entry.ts,
         ok,
         code,
-        stdout: stdoutLog,
-        stderr: stderrLog,
+        stdout: scrubSecrets(stdoutLog, options.redactSecrets),
+        stderr: scrubSecrets(stderrLog, options.redactSecrets),
         ...(cancelled ? { cancelled: true } : {})
       })
     }
@@ -258,7 +275,8 @@ function runAttempt(cwd: string, args: string[], options: GitStreamOptions, entr
         const retained = bytes.subarray(0, Math.max(0, maxBytes - captured))
         addText(new StringDecoder('utf8').write(retained), false)
       }
-      const stderrText = stderr.join('')
+      const stderrText = scrubSecrets(stderr.join(''), options.redactSecrets)
+      const stdoutText = scrubSecrets(stdout.join(''), options.redactSecrets)
       if (canRetry && !cancelled && !timedOut && !spawnError && !truncated && !stdout.length
         && code !== null && code !== 0 && LOCK_CONFLICT.test(stderrText.trim())) {
         resolve(undefined)
@@ -268,7 +286,7 @@ function runAttempt(cwd: string, args: string[], options: GitStreamOptions, entr
       const ok = !cancelled && !timedOut && !spawnError && (code === 0 || limitedAndKilled)
       publish(code, ok)
       resolve({
-        ok, code, stdout: stdout.join(''), stderr: stderrText, truncated, cancelled,
+        ok, code, stdout: stdoutText, stderr: stderrText, truncated, cancelled,
         ...(options.captureBuffer ? { stdoutBuffer: Buffer.concat(stdoutBuffers) } : {}),
         ...(outputId ? { outputId } : {})
       })
@@ -286,11 +304,14 @@ function runAttempt(cwd: string, args: string[], options: GitStreamOptions, entr
       return
     }
     try {
+      // Windows Git 2.50 下系统 etc/gitconfig 开启 core.fscache=true 时，配合 checkout.workers>1 执行写操作
+      // 会触发 "unable to stat just-written file: No such file or directory"；写命令显式关闭 fscache，只读命令保留提速。
       const perfArgs = [
         '-c', 'core.preloadindex=true',
-        ...(process.platform === 'win32' ? ['-c', 'core.fscache=true', '-c', 'core.longpaths=true'] : [])
+        ...(process.platform === 'win32' ? ['-c', `core.fscache=${readOnly ? 'true' : 'false'}`, '-c', 'core.longpaths=true'] : [])
       ]
-      child = spawn('git', ['-C', cwd, ...perfArgs, ...args], {
+      const internalArgs = options.internalArgs ? [...options.internalArgs] : []
+      child = spawn('git', ['-C', cwd, ...perfArgs, ...internalArgs, ...args], {
         env: gitEnv(options), windowsHide: true, detached: process.platform !== 'win32', stdio: [options.input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe']
       })
       if (options.input !== undefined && child.stdin) {

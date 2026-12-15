@@ -1,5 +1,5 @@
 // AgentDeck 主进程入口
-import { app, BrowserWindow, Menu, Notification, Tray, ipcMain, nativeTheme, net, screen, shell } from 'electron'
+import { app, BrowserWindow, Menu, Notification, Tray, ipcMain, nativeTheme, net, safeStorage, screen, shell } from 'electron'
 import { GitWorkbenchService } from './git-ui'
 import { atomicWriteJson, readJsonFile } from './persistence'
 import { createGitAiReadOnlyBackends } from './git-ui/ai'
@@ -1134,6 +1134,19 @@ const initMain = async (): Promise<void> => {
       trashItem: file => shell.trashItem(file),
       showItemInFolder: file => shell.showItemInFolder(file),
       openPath: dir => shell.openPath(dir),
+      credentialCrypto: {
+        isEncryptionAvailable: () => {
+          try { return safeStorage.isEncryptionAvailable() } catch { return false }
+        },
+        encrypt: (plain: string) => {
+          if (!safeStorage.isEncryptionAvailable()) throw new Error('系统加密不可用')
+          return `enc:${safeStorage.encryptString(plain).toString('base64')}`
+        },
+        decrypt: (cipher: string) => {
+          if (!cipher.startsWith('enc:') || !safeStorage.isEncryptionAvailable()) return ''
+          try { return safeStorage.decryptString(Buffer.from(cipher.slice(4), 'base64')) } catch { return '' }
+        }
+      },
       ai: {
         get agents() { return agents },
         get presets() { return presets },

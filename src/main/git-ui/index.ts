@@ -12,6 +12,7 @@ import type {
 import { isManagedWorktreePath, sharedPathKey } from '../../shared/path-key'
 import { dispatchGitAgent, generateCommitMessage, type GitAiDeps } from './ai'
 import { commitChanges, conflictAbort, conflictContinue, conflictResolveSide, discardFiles, stageFiles, unstageFiles, type WriteContext } from './commit'
+import { GitCredentialVault, type GitCredentialCrypto } from './credentials'
 import { getDiff } from './diff'
 import { runGitStream } from './exec'
 import { detectConflict, guardDirectory, GuardError, requireKnownRepo, requireWritable, type RepoContext } from './guard'
@@ -30,17 +31,20 @@ export interface GitWorkbenchDeps extends Omit<IntegrationDeps, 'output'> {
   trashItem: (file: string) => Promise<void>
   showItemInFolder: (file: string) => void
   openPath: (dir: string) => Promise<string>
+  credentialCrypto?: GitCredentialCrypto
   ai: Omit<GitAiDeps, 'git'>
 }
 
 export class GitWorkbenchService implements GitUiBridge {
   private readonly ports: IntegrationDeps
+  private readonly credentials: GitCredentialVault
   private readonly operations = new Map<string, AbortController>()
   private readonly changed = new Set<(event: GitChangedEvent) => void>()
   private disposed = false
 
   constructor(private readonly deps: GitWorkbenchDeps) {
     this.ports = { store: deps.store, issueStore: deps.issueStore, runner: deps.runner, output: new GitOutput(deps.userData) }
+    this.credentials = new GitCredentialVault(deps.userData, deps.credentialCrypto)
   }
 
   onOutput(callback: (entry: GitOutputEntry) => void) { return this.ports.output.subscribe(callback) }
@@ -201,7 +205,7 @@ export class GitWorkbenchService implements GitUiBridge {
   sync(input: GitSyncInput) {
     return this.operation(input.opId, signal => this.write(input, input.op, (write, ctx) => {
       if (ctx.conflictKind && input.op === 'pull') throw new GuardError('conflict', '请先处理当前冲突')
-      return sync(write, input, signal, ctx.ownership)
+      return sync(write, input, signal, ctx.ownership, this.credentials)
     }))
   }
 
@@ -257,12 +261,12 @@ export class GitWorkbenchService implements GitUiBridge {
     return this.run(async () => revealFile(await this.context(input.dir), input, this.deps.showItemInFolder, this.deps.openPath))
   }
   credentialList(): Promise<GitUiResult<GitCredentialListData>> {
-    return this.run(async () => ({ ok: true, data: { entries: [], encryptionAvailable: false } }))
+    return this.run(() => this.credentials.list())
   }
-  credentialSave(_input: GitCredentialSaveInput): Promise<GitUiResult<GitCredentialEntry>> {
-    return this.run(async () => ({ ok: false, code: 'unsupported', error: 'Git 凭据库尚未初始化' }))
+  credentialSave(input: GitCredentialSaveInput): Promise<GitUiResult<GitCredentialEntry>> {
+    return this.run(() => this.credentials.save(input))
   }
-  credentialDelete(_input: GitCredentialDeleteInput): Promise<GitUiResult<{ deleted: boolean }>> {
-    return this.run(async () => ({ ok: false, code: 'unsupported', error: 'Git 凭据库尚未初始化' }))
+  credentialDelete(input: GitCredentialDeleteInput): Promise<GitUiResult<{ deleted: boolean }>> {
+    return this.run(() => this.credentials.delete(input))
   }
 }
