@@ -57,6 +57,7 @@ export type DockItem =
   | { id: string; kind: 'council'; title: string; payload: { taskId: string; councilId: string } }
   | { id: string; kind: 'consult'; title: string; payload: { taskId: string; consultId: string } }
   | { id: string; kind: 'file'; title: string; payload: DockEditMetadata & { taskId: string } & DockFileDiff }
+  | { id: string; kind: 'preview'; title: string; payload: { taskId: string; workdir: string; path: string; line?: number } }
   | { id: string; kind: 'files'; title: string; payload: { taskId: string; workdir: string } }
 export interface DockItemPatch {
   title?: string

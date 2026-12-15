@@ -23,6 +23,7 @@ import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 
 import { BrainCircuit, FileCode2, FolderTree, ListTodo, MessageSquare, X, XCircle } from 'lucide-react'
 import type { Task } from '../../../shared/types'
 import { CodeViewer } from './CodeViewer'
+import { WorkspacePreview } from './WorkspacePreview'
 import { WorkerPane } from '../components/task/WorkerPane'
 import { CouncilPane } from '../components/task/CouncilPane'
 import { ConsultPane } from '../components/task/ConsultPane'
@@ -218,7 +219,7 @@ export function SideDock({ taskId, tasks, onOpen, renderTask, embedded = false }
             if (event.key === 'Home' || event.key === 'End') { event.preventDefault(); activate(event.key === 'Home' ? 0 : items.length - 1) }
             if (event.key === 'Delete') { event.preventDefault(); closeTab(index) }
           }}>
-            {item.kind === 'file'
+            {item.kind === 'file' || item.kind === 'preview'
               ? <FileCode2 size={14} aria-hidden="true" />
               : item.kind === 'files'
                 ? <FolderTree size={14} aria-hidden="true" />
@@ -237,8 +238,10 @@ export function SideDock({ taskId, tasks, onOpen, renderTask, embedded = false }
       <div className="dock-panel" role="tabpanel" id={`${prefix}-panel`} aria-labelledby={`${prefix}-tab-${activeIndex < 0 ? 0 : activeIndex}`}>
         {active.kind === 'file'
           ? <CodeViewer key={active.id} {...active.payload} />
-          : active.kind === 'files'
-            ? <FilesPane key={active.id} taskId={active.payload.taskId} workdir={active.payload.workdir} />
+          : active.kind === 'preview'
+            ? <WorkspacePreview key={`${active.id}:${active.token}`} {...active.payload} />
+            : active.kind === 'files'
+            ? <FilesPane key={`${active.id}:${active.payload.workdir}`} taskId={active.payload.taskId} workdir={active.payload.workdir} dockRootId={rootId} />
             : active.kind === 'council'
               ? <CouncilPane key={active.id} councilId={active.payload.councilId} taskId={active.payload.taskId} tasks={tasks} onOpen={onOpen} dockRootId={rootId} />
               : active.kind === 'consult'

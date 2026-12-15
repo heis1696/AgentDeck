@@ -56,6 +56,7 @@ export function listWorkspaceEntries(baseDir: string, subdir: string): Workspace
 
 /** 文件读取上限：超出拒绝（CodeViewer 分页渲染的上界，也防误点大文件卡 IO） */
 export const WORKSPACE_READ_CAP = 512 * 1024
+export const WORKSPACE_IMAGE_READ_CAP = 10 * 1024 * 1024
 
 /** 二进制嗅探窗口：前 8KB 出现 NUL 字节即判二进制（git 同款启发式） */
 const BINARY_SNIFF = 8 * 1024
@@ -89,18 +90,35 @@ export function readWorkspaceFile(baseDir: string, relative: string): WorkspaceF
   } catch {
     return badRead('missing', '文件不可访问', rel)
   }
-  if (stat.isDirectory()) return badRead('bad-path', '目标是目录，不是文件', rel)
-  if (stat.size > WORKSPACE_READ_CAP) {
-    return badRead('too-large', `文件超过 ${(WORKSPACE_READ_CAP / 1024) | 0}KB 上限（实际 ${(stat.size / 1024) | 0}KB）`, rel)
-  }
-  let buffer: Buffer
+  if (!stat.isFile()) return badRead('bad-path', '目标不是普通文件', rel)
+  let fd: number | undefined
   try {
-    buffer = fs.readFileSync(real)
+    fd = fs.openSync(real, 'r')
+    const header = Buffer.alloc(12)
+    const h = header.subarray(0, fs.readSync(fd, header, 0, header.length, 0))
+    const mime = h.length >= 8 && h.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) ? 'image/png'
+      : h.length >= 3 && h[0] === 0xff && h[1] === 0xd8 && h[2] === 0xff ? 'image/jpeg'
+      : h.length >= 6 && (h.subarray(0, 6).toString('ascii') === 'GIF87a' || h.subarray(0, 6).toString('ascii') === 'GIF89a') ? 'image/gif'
+      : h.length >= 12 && h.subarray(0, 4).toString('ascii') === 'RIFF' && h.subarray(8, 12).toString('ascii') === 'WEBP' ? 'image/webp'
+      : undefined
+    const cap = mime ? WORKSPACE_IMAGE_READ_CAP : WORKSPACE_READ_CAP
+    if (stat.size > cap) return badRead('too-large', `文件超过 ${mime ? '10MB' : '512KB'} 上限`, rel)
+    const buffer = Buffer.alloc(cap + 1)
+    let length = 0
+    while (length < buffer.length) {
+      const n = fs.readSync(fd, buffer, length, buffer.length - length, length)
+      if (!n) break
+      length += n
+    }
+    if (length > cap) return badRead('too-large', '文件超过预览大小上限', rel)
+    const data = buffer.subarray(0, length)
+    if (mime && !data.subarray(0, h.length).equals(h)) return badRead('read-failed', '文件超过预览大小上限???', rel)
+    if (mime) return { ok: true, path: rel, size: length, image: { mime, base64: data.toString('base64') } }
+    if (data.subarray(0, BINARY_SNIFF).includes(0)) return { ok: true, code: 'binary', path: rel, size: length }
+    return { ok: true, path: rel, content: data.toString('utf8'), size: length }
   } catch (cause) {
     return badRead('read-failed', cause instanceof Error ? cause.message : String(cause), rel)
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd)
   }
-  if (buffer.subarray(0, BINARY_SNIFF).includes(0)) {
-    return { ok: true, code: 'binary', path: rel, size: stat.size }
-  }
-  return { ok: true, path: rel, content: buffer.toString('utf8'), size: stat.size }
 }
