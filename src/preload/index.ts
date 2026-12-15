@@ -282,6 +282,7 @@ const api: AgentDeckApi = {
   },
   pickDir: (): Promise<string> => invoke('dialog:pick-dir'),
   openPath: (target: string): Promise<void> => invoke('shell:open', target),
+  openWebPreview: (url: string): Promise<void> => invoke('web-preview:open', url),
   workspace: {
     gitSummary: (dir: string): Promise<WorkspaceGitSummary> => invoke('workspace:gitSummary', dir),
     listEntries: (dir: string, subdir: string): Promise<WorkspaceEntriesResult> => invoke('workspace:listEntries', dir, subdir),
