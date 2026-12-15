@@ -12,7 +12,7 @@ interface Props {
 
 function Command({ entry, latest = false }: { entry: GitOutputEntry; latest?: boolean }) {
   const errorDot = latest && !entry.ok
-  return <><span className={`${entry.ok ? 'gw-good' : 'gw-danger'}${errorDot ? ' gw-dot-err' : ''}`} role="img" aria-label={entry.ok ? '成功' : '失败'}>{errorDot ? null : '●'}</span>
+  return <><span className={`${entry.ok ? 'gw-good' : 'gw-danger'}${errorDot ? ' gw-dot-err' : ''}`} role="img" aria-label={entry.ok ? '成功' : '失败'}>●</span>
     <code className="gw-clip">{sanitizeGitOutput(entry.cmd)}</code><span className="gw-end">{entry.durationMs} ms</span></>
 }
 
