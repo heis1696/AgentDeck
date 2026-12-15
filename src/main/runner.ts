@@ -42,6 +42,7 @@ import { SessionTurnRouter } from './execution/session-turn-router'
 import { awaitCleanup } from './execution/cleanup'
 import { gitRepositoryProbe } from './execution/git-probe-cache'
 import { ExecutionKernel, turnTimeoutError, toolIdleBudgetMs } from './execution/execution-kernel'
+import type { MonitorSignalPort } from './execution/monitor/monitor-signal'
 import { aggregateUsage, fmtTokens } from './usage'
 import { EventPump } from './execution/event-pump'
 import { DelegateLedger } from './execution/delegate-ledger'
@@ -130,6 +131,7 @@ import { createTurnEvents, type RunnerEvent } from './execution/turn-events'
 export type { ChildTaskCreator, TaskCreationRequest, TaskCreator } from './execution/child-spawner'
 
 export interface RunnerPorts {
+  monitorSignal?: MonitorSignalPort
   send: (channel: string, payload: unknown) => void
   notify: (task: Task, what: string, body: string) => void
   onTaskEvent?: (taskId: string, event: Omit<TaskEvent, 'seq'>) => void
@@ -329,6 +331,7 @@ export class TaskRunner {
     })
     // 执行内核先于一切编排组件装配：端口回调引用 runner 编排面（惰性调用，构造期不触发）
     this.kernel = new ExecutionKernel({
+      monitorSignal: ports.monitorSignal ? (signal) => { try { ports.monitorSignal?.deliver(signal) } catch {} } : undefined,
       matches: (taskId, expected) => this.store.matches(taskId, expected),
       status: (taskId) => this.store.get(taskId)?.status,
       taskSnapshot: (taskId) => {
