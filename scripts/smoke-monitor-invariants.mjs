@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -65,6 +65,9 @@ test('R7-delivery', ['delivery-running'], (m) => {
   assert.equal(manager.markDelivered(handle.monitorId), false)
   manager.settleTarget(handle.monitorId, 'running'); assert.equal(manager.markDelivered(handle.monitorId), false)
   manager.settleTarget(handle.monitorId, 'failed'); assert.equal(manager.markDelivered(handle.monitorId), true); assert.equal(manager.markDelivered(handle.monitorId), false)
+  const bare = new m.Monitor({ monitorId: 'bare', kind: 'turn', hostInstanceId: 'host', identity: { taskId: 'bare' }, target: { type: 'turn', id: 'bare' }, startedAt: 0, authority: 'owner', budgets: {} })
+  bare.state.targetOutcome = 'running'; bare.end({ exit: 'released', reasonCode: 'disposed', endedBy: 'caller', evidenceKind: 'none' }, { monotonic: 0, wall: 0 })
+  assert.equal(bare.markDelivered(0), false)
 })
 test('R8-late', [], (m) => {
   const { manager, clock, open } = setup(m); const handle = open({ budgets: { totalMs: 5 } })
@@ -95,7 +98,7 @@ test('scheduler-one-and-revision', ['revision'], (m) => {
   const { manager, open } = setup(m, { clock }); let count = 0
   const first = open({ budgets: { totalMs: 20 }, onEnded: () => count++ }); const old = callbacks[0]
   const second = open({ budgets: { totalMs: 10 }, onEnded: () => count++ }); assert.equal(real.pending(), 1); assert(first.snapshot().revision >= 2)
-  old(); assert.equal(count, 0); assert.equal(real.pending(), 1); assert.equal(second.snapshot().lifecycle, 'open')
+  const scheduled = real.scheduleCount; old(); assert.equal(real.scheduleCount, scheduled); assert.equal(count, 0); assert.equal(real.pending(), 1); assert.equal(second.snapshot().lifecycle, 'open')
   real.advance(10); assert.equal(second.snapshot().end.exit, 'capped'); assert.equal(first.snapshot().lifecycle, 'open'); assert.equal(real.pending(), 1)
   real.advance(10); assert.equal(count, 2); assert.equal(real.pending(), 0); manager.dispose('disposed')
 })
@@ -140,6 +143,33 @@ test('pause-freezes', [], (m) => {
 try {
   const clean = await bundle('clean')
   for (const item of tests) { await item.run(clean); console.log(`PASS ${item.id}`) }
+  const mutants = [
+    { id: 'identity', file: 'monitor-manager.ts', find: `if (!matches(state.identity, signal.identity) || (signal.monitorId !== undefined && signal.monitorId !== state.monitorId) || (state.ownerToken !== undefined && signal.ownerToken !== undefined && state.ownerToken !== signal.ownerToken))`, replacement: 'if (false)' },
+    { id: 'unknown-dead', file: 'monitor.ts', find: `lifecycle: 'open', liveness: 'unknown', progress: 'quiet'`, replacement: `lifecycle: 'open', liveness: 'dead', progress: 'quiet'` },
+    { id: 'idle-success', file: 'monitor.ts', find: `partial.exit === 'capped' || partial.exit === 'idle-expired' ? (state.targetOutcome === 'running' ? 'running' : 'unknown')`, replacement: `partial.exit === 'capped' || partial.exit === 'idle-expired' ? 'succeeded'` },
+    { id: 'heartbeat', file: 'monitor-manager.ts', find: `if (signal.kind === 'heartbeat') state.heartbeatCount++`, replacement: `if (signal.kind === 'heartbeat') { state.heartbeatCount++; state.lastProgressAt = now; state.lastEvidenceAt = now }` },
+    { id: 'delivery-running', file: 'monitor.ts', find: '(!isTerminalOutcome(state.end?.targetOutcome) && !isTerminalOutcome(state.lateTargetOutcome))', replacement: `(!isTerminalOutcome(state.end?.targetOutcome) && state.end?.targetOutcome !== 'running' && !isTerminalOutcome(state.lateTargetOutcome))` },
+    { id: 'revision', file: 'monitor-manager.ts', find: 'if (revision !== this.revision) return', replacement: 'void revision' }
+  ]
+  for (const mutant of mutants) {
+    const plugin = { name: `mutate-${mutant.id}`, setup(builder) {
+      builder.onLoad({ filter: /monitor.*[.]ts$/ }, async (args) => {
+        if (path.basename(args.path) !== mutant.file) return undefined
+        const source = await readFile(args.path, 'utf8')
+        const parts = source.split(mutant.find)
+        if (parts.length !== 2) throw Error(`mutation expired: ${mutant.id} (${parts.length - 1} matches)`)
+        return { contents: parts.join(mutant.replacement), loader: 'ts' }
+      })
+    } }
+    const module = await bundle(`mutant-${mutant.id}`, [plugin])
+    const failed = []
+    for (const item of tests.filter((candidate) => candidate.mutants.includes(mutant.id))) {
+      try { await item.run(module) } catch { failed.push(item.id) }
+    }
+    assert(failed.length > 0, `${mutant.id}: no invariant went red`)
+    console.log(`MUTATION ${mutant.id} -> ${failed.join(', ')}`)
+  }
+  console.log('deferred: usage-before-close -> M6 turn-events; dispatch-ack cancel -> M2; slot-restore -> M2 child-wait')
 } finally {
   await rm(temp, { recursive: true, force: true })
 }
