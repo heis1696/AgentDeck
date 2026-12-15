@@ -253,6 +253,6 @@ export class GitWorkbenchService implements GitUiBridge {
   applyHunk(input: GitApplyHunkInput) { return this.write(input, 'apply-hunk', write => applyHunk(write, input)) }
   ignoreFile(input: GitIgnoreInput) { return this.write(input, 'ignore-file', write => ignoreFiles(write, input)) }
   revealFile(input: GitRevealFileInput) {
-    return this.run(async () => revealFile(await this.context(input.dir), input, this.deps.showItemInFolder))
+    return this.run(async () => revealFile(await this.context(input.dir), input, this.deps.showItemInFolder, this.deps.openPath))
   }
 }

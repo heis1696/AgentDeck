@@ -28,6 +28,7 @@ assert.ok(path.basename(temp).startsWith('agentdeck-git-ui-log-graph-'))
 const repo = path.join(temp, 'graph-repo')
 const linear = path.join(temp, 'linear-repo')
 const unbornRepo = path.join(temp, 'unborn-repo')
+const fileOpsRepo = path.join(temp, 'file-ops-repo')
 const remote = path.join(temp, 'origin.git')
 const outside = path.join(temp, 'outside-no-repo')
 const write = (dir, name, content) => {
@@ -53,7 +54,7 @@ try {
   const outfile = path.join(temp, 'log-graph.cjs')
   await build({
     stdin: { contents: `export * from './src/main/git-ui/index'\nexport * from './src/shared/git-ui'
-      export { stashOp } from './src/main/git-ui/refs'
+      export { revealFile, stashOp } from './src/main/git-ui/refs'
       export { runGitStream } from './src/main/git-ui/exec'`, resolveDir: root },
     plugins: [{ name: 'electron-stub', setup(builder) {
       builder.onResolve({ filter: /^electron$/ }, () => ({ path: 'electron', namespace: 'stub' }))
@@ -279,11 +280,13 @@ try {
 
   /* ============================ service 黑盒测试 ============================ */
   const revealed = []
+  const opened = []
+  let openError = ''
   const events = []
   service = new GitWorkbenchService({
     userData: temp,
-    recentDirs: () => [repo, linear, unbornRepo],
-    openPath: async () => '',
+    recentDirs: () => [repo, linear, unbornRepo, fileOpsRepo],
+    openPath: async absPath => { opened.push(absPath); return openError },
     showItemInFolder: absPath => { revealed.push(absPath) },
     trashItem: async file => fs.promises.unlink(file),
     store: { list: () => [], get: () => undefined },
@@ -995,6 +998,132 @@ try {
   assert.deepEqual(hashesOf(overflow.commits), tipList.slice(0, 2))
   const overflowPage2 = data(await service.log({ dir: linear, scope: 'all', limit: 2, skip: overflow.nextSkip, snapshotTips: overflow.snapshotTips }))
   assert.deepEqual(hashesOf(overflowPage2.commits), tipList.slice(2, 4))
+
+  console.log('[20] 指定文件贮藏、历史恢复与安全打开')
+  initRepo(fileOpsRepo)
+  write(fileOpsRepo, 'literal [a].txt', 'historical\n')
+  write(fileOpsRepo, 'literal a.txt', 'neighbor\n')
+  write(fileOpsRepo, 'untouched.txt', 'other\n')
+  write(fileOpsRepo, 'index-only.txt', 'original\n')
+  write(fileOpsRepo, 'unchanged.txt', 'unchanged\n')
+  write(fileOpsRepo, 'deleted/nested.txt', 'deleted history\n')
+  write(fileOpsRepo, 'guarded/file.txt', 'guarded history\n')
+  addCommit(fileOpsRepo, 'file operations history')
+  const historicalSha = rev(fileOpsRepo, 'HEAD')
+  write(fileOpsRepo, 'literal [a].txt', 'current\n')
+  write(fileOpsRepo, 'newer-only.txt', 'newer\n')
+  addCommit(fileOpsRepo, 'file operations current')
+  const linkBlob = execFileSync('git', ['-C', fileOpsRepo, 'hash-object', '-w', '--stdin'], { input: 'untouched.txt', encoding: 'utf8' }).trim()
+  git(fileOpsRepo, 'update-index', '--add', '--cacheinfo', `120000,${linkBlob},historical-link`)
+  execFileSync('git', ['-C', fileOpsRepo, 'commit', '-q', '-m', 'historical link'], { env: commitEnv() })
+  const fileOpsHead = rev(fileOpsRepo, 'HEAD')
+  write(fileOpsRepo, 'literal [a].txt', 'selected dirty\n')
+  write(fileOpsRepo, 'literal a.txt', 'neighbor dirty\n')
+  write(fileOpsRepo, 'untouched.txt', 'other dirty\n')
+  write(fileOpsRepo, 'index-only.txt', 'index dirty\n')
+  git(fileOpsRepo, 'add', '--', 'index-only.txt')
+  write(fileOpsRepo, 'index-only.txt', 'worktree dirty\n')
+  write(fileOpsRepo, 'untracked [a].txt', 'selected untracked\n')
+  write(fileOpsRepo, 'untracked a.txt', 'other untracked\n')
+  for (const file of ['unchanged.txt', 'missing.txt', 'untracked [a].txt']) {
+    const result = await service.stashOp({ dir: fileOpsRepo, op: 'save', files: [file] })
+    code(result, 'bad-request')
+    assert.equal(result.error, '没有可保存的更改')
+  }
+  assert.equal(read(fileOpsRepo, 'untouched.txt'), 'other dirty\n')
+  assert.deepEqual(data(await service.refs(fileOpsRepo)).stashes, [])
+  for (const file of ['../escape.txt', '.git/HEAD', '.agentdeck-worktrees/file.txt', ...(process.platform === 'win32' ? ['CON.txt'] : [])]) {
+    code(await service.stashOp({ dir: fileOpsRepo, op: 'save', files: [file] }), 'bad-request')
+    code(await service.commitOp({ dir: fileOpsRepo, op: 'checkout-file', commitSha: historicalSha, file }), 'bad-request')
+  }
+  data(await service.stashOp({ dir: fileOpsRepo, op: 'save', message: 'selected only', files: ['literal [a].txt'] }))
+  assert.equal(read(fileOpsRepo, 'literal [a].txt'), 'current\n')
+  assert.equal(read(fileOpsRepo, 'literal a.txt'), 'neighbor dirty\n')
+  assert.equal(read(fileOpsRepo, 'untouched.txt'), 'other dirty\n')
+  assert.equal(git(fileOpsRepo, 'show', ':index-only.txt'), 'index dirty')
+  assert.equal(read(fileOpsRepo, 'index-only.txt'), 'worktree dirty\n')
+  let selectedStash = data(await service.refs(fileOpsRepo)).stashes[0]
+  data(await service.stashOp({ dir: fileOpsRepo, op: 'pop', ref: selectedStash.ref, expectedSha: selectedStash.sha }))
+  assert.equal(read(fileOpsRepo, 'literal [a].txt'), 'selected dirty\n')
+  assert.equal(read(fileOpsRepo, 'literal a.txt'), 'neighbor dirty\n')
+  assert.equal(git(fileOpsRepo, 'show', ':index-only.txt'), 'index dirty')
+  assert.equal(read(fileOpsRepo, 'index-only.txt'), 'worktree dirty\n')
+  data(await service.stashOp({ dir: fileOpsRepo, op: 'save', includeUntracked: true, files: ['untracked [a].txt'] }))
+  assert.equal(fs.existsSync(path.join(fileOpsRepo, 'untracked [a].txt')), false)
+  assert.equal(read(fileOpsRepo, 'untracked a.txt'), 'other untracked\n')
+  selectedStash = data(await service.refs(fileOpsRepo)).stashes[0]
+  data(await service.stashOp({ dir: fileOpsRepo, op: 'pop', ref: selectedStash.ref, expectedSha: selectedStash.sha }))
+  assert.equal(read(fileOpsRepo, 'untracked [a].txt'), 'selected untracked\n')
+  fs.unlinkSync(path.join(fileOpsRepo, 'deleted/nested.txt'))
+  fs.rmdirSync(path.join(fileOpsRepo, 'deleted'))
+  data(await service.stashOp({ dir: fileOpsRepo, op: 'save', files: ['deleted/nested.txt'] }))
+  assert.equal(read(fileOpsRepo, 'deleted/nested.txt'), 'deleted history\n')
+  selectedStash = data(await service.refs(fileOpsRepo)).stashes[0]
+  data(await service.stashOp({ dir: fileOpsRepo, op: 'pop', ref: selectedStash.ref, expectedSha: selectedStash.sha }))
+  assert.equal(fs.existsSync(path.join(fileOpsRepo, 'deleted/nested.txt')), false)
+  if (fs.existsSync(path.join(fileOpsRepo, 'deleted'))) fs.rmdirSync(path.join(fileOpsRepo, 'deleted'))
+  const restored = data(await service.commitOp({ dir: fileOpsRepo, op: 'checkout-file', commitSha: historicalSha, file: 'literal [a].txt' }))
+  assert.equal(restored.summary, `已恢复文件至提交 ${historicalSha.slice(0, 7)}`)
+  assert.equal(restored.headSha, fileOpsHead)
+  assert.equal(read(fileOpsRepo, 'literal [a].txt'), 'historical\n')
+  assert.equal(read(fileOpsRepo, 'literal a.txt'), 'neighbor dirty\n')
+  assert.equal(read(fileOpsRepo, 'untouched.txt'), 'other dirty\n')
+  data(await service.commitOp({ dir: fileOpsRepo, op: 'checkout-file', commitSha: historicalSha, file: 'deleted/nested.txt' }))
+  assert.equal(read(fileOpsRepo, 'deleted/nested.txt'), 'deleted history\n')
+  code(await service.commitOp({ dir: fileOpsRepo, op: 'checkout-file', commitSha: historicalSha, file: 'newer-only.txt' }), 'not-found')
+  code(await service.commitOp({ dir: fileOpsRepo, op: 'checkout-file', commitSha: historicalSha, file: 'guarded' }), 'bad-request')
+  code(await service.commitOp({ dir: fileOpsRepo, op: 'checkout-file', commitSha: fileOpsHead, file: 'historical-link' }), 'bad-request')
+
+  const externalDir = path.join(temp, 'file-ops-external')
+  fs.mkdirSync(externalDir)
+  write(externalDir, 'file.txt', 'external\n')
+  const guarded = path.join(fileOpsRepo, 'guarded')
+  const guardedSaved = path.join(fileOpsRepo, 'guarded-saved')
+  fs.renameSync(guarded, guardedSaved)
+  fs.symlinkSync(guardedSaved, guarded, process.platform === 'win32' ? 'junction' : 'dir')
+  code(await service.stashOp({ dir: fileOpsRepo, op: 'save', files: ['guarded/file.txt'] }), 'bad-request')
+  code(await service.commitOp({ dir: fileOpsRepo, op: 'checkout-file', commitSha: historicalSha, file: 'guarded/file.txt' }), 'bad-request')
+  if (process.platform === 'win32') fs.rmdirSync(guarded)
+  else fs.unlinkSync(guarded)
+  fs.symlinkSync(externalDir, guarded, process.platform === 'win32' ? 'junction' : 'dir')
+  code(await service.stashOp({ dir: fileOpsRepo, op: 'save', files: ['guarded/file.txt'] }), 'bad-request')
+  code(await service.commitOp({ dir: fileOpsRepo, op: 'checkout-file', commitSha: historicalSha, file: 'guarded/file.txt' }), 'bad-request')
+  code(await service.revealFile({ dir: fileOpsRepo, file: 'guarded/file.txt', open: true }), 'bad-request')
+  assert.equal(read(externalDir, 'file.txt'), 'external\n')
+  if (process.platform === 'win32') fs.rmdirSync(guarded)
+  else fs.unlinkSync(guarded)
+  fs.renameSync(guardedSaved, guarded)
+  const guardedFile = path.join(guarded, 'file.txt')
+  const guardedFileSaved = path.join(guarded, 'file-saved.txt')
+  fs.renameSync(guardedFile, guardedFileSaved)
+  fs.symlinkSync(externalDir, guardedFile, process.platform === 'win32' ? 'junction' : 'dir')
+  code(await service.stashOp({ dir: fileOpsRepo, op: 'save', files: ['guarded/file.txt'] }), 'bad-request')
+  code(await service.commitOp({ dir: fileOpsRepo, op: 'checkout-file', commitSha: historicalSha, file: 'guarded/file.txt' }), 'bad-request')
+  if (process.platform === 'win32') fs.rmdirSync(guardedFile)
+  else fs.unlinkSync(guardedFile)
+  fs.renameSync(guardedFileSaved, guardedFile)
+
+  const { revealFile } = load(outfile)
+  const openedFile = path.join(fileOpsRepo, 'unchanged.txt')
+  code(await revealFile({ dir: fileOpsRepo }, { dir: fileOpsRepo, file: 'unchanged.txt', open: true }, () => {}), 'unsupported')
+  assert.equal(data(await service.revealFile({ dir: fileOpsRepo, file: 'unchanged.txt', open: true })).path, openedFile)
+  assert.deepEqual(opened, [openedFile])
+  code(await service.revealFile({ dir: fileOpsRepo, file: 'guarded', open: true }), 'bad-request')
+  for (const extension of ['exe', 'bat', 'cmd', 'com', 'msi', 'msp', 'ps1', 'psm1', 'psd1', 'vbs', 'vbe', 'js', 'jse', 'wsf', 'wsh', 'scr', 'hta', 'lnk', 'reg', 'pif', 'msc', 'cpl', 'jar', 'app', 'sh', 'command']) {
+    for (const file of [`blocked.${extension.toUpperCase()}`, `.${extension.toUpperCase()}`]) {
+      write(fileOpsRepo, file, 'blocked\n')
+      const result = await service.revealFile({ dir: fileOpsRepo, file, open: true })
+      code(result, 'unsupported')
+      assert.equal(result.error, '出于安全限制，不支持直接运行可执行文件或脚本，请在资源管理器中定位')
+    }
+  }
+  assert.deepEqual(opened, [openedFile])
+  data(await service.revealFile({ dir: fileOpsRepo, file: 'blocked.EXE', open: false }))
+  assert.equal(revealed.at(-1), path.join(fileOpsRepo, 'blocked.EXE'))
+  openError = '系统无法打开文件'
+  const failedOpen = await service.revealFile({ dir: fileOpsRepo, file: 'unchanged.txt', open: true })
+  code(failedOpen, 'git-failed')
+  assert.equal(failedOpen.error, openError)
   console.log('Git UI log-graph smoke passed')
 } finally {
   service?.dispose()

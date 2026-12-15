@@ -1,7 +1,8 @@
 import { parseGitLogOutput, sanitizeGitOutput } from '../../shared/git-ui'
 import type { GitCommitDetail, GitCommitDetailRequest, GitCommitFileChange, GitCommitOpData, GitCommitOpInput, GitLogCommit, GitLogData, GitLogRequest, GitUiErrorCode, GitUiResult } from '../../shared/git-ui'
 import type { RepoContext } from './guard'
-import type { WriteContext } from './commit'
+import { validateFiles, type WriteContext } from './commit'
+import { safePath } from './refs'
 
 type GitResult = Awaited<ReturnType<RepoContext['git']>> & { cancelled?: boolean; outputId?: string }
 type GitRunner = Pick<RepoContext, 'git'>
@@ -146,10 +147,20 @@ export async function commitOp(write: WriteContext, input: GitCommitOpInput): Pr
     let args: string[]
     if (input.op === 'checkout') args = ['checkout', '--detach', sha]
     else if (input.op === 'checkout-file') {
-      if (typeof input.file !== 'string' || !input.file || /[\x00-\x1f\x7f\\:]/.test(input.file) || input.file.startsWith('/') || input.file.split('/').some((part) => !part || part === '.' || part === '..' || part.toLowerCase() === '.git')) {
-        throw new LogError('bad-request', '无效的文件路径')
+      let file: string
+      try { [file] = validateFiles([input.file]) } catch (error) { throw new LogError('bad-request', error instanceof Error ? error.message : String(error)) }
+      const literal = `:(top,literal)${file}`
+      const tree = checked(await write.git(['ls-tree', '-z', sha, '--', literal], { maxBytes: MAX_OUTPUT }), '检查提交文件')
+      const entry = tree.split('\0').filter(Boolean).find(item => item.slice(item.indexOf('\t') + 1) === file && item.includes('\t'))
+      if (!entry) throw new LogError('not-found', '提交中不存在该文件')
+      const [mode, type] = entry.slice(0, entry.indexOf('\t')).split(' ')
+      if (!['100644', '100755'].includes(mode) || type !== 'blob') throw new LogError('bad-request', '仅允许恢复普通文件')
+      const root = checked(await write.git(['rev-parse', '--show-toplevel']), '获取仓库根目录').replace(/\r?\n$/, '')
+      try { await safePath(root, file, true) } catch (error) {
+        if ((error as { code?: string }).code === 'bad-request') throw new LogError('bad-request', error instanceof Error ? error.message : String(error))
+        throw error
       }
-      args = ['checkout', sha, '--', `:(top,literal)${input.file}`]
+      args = ['checkout', sha, '--', literal]
     } else if (input.op === 'reset') args = ['reset', `--${input.resetMode}`, sha]
     else {
       const parents = checked(await write.git(['rev-list', '--parents', '-n', '1', sha]), '读取提交父节点').trim().split(/\s+/)
@@ -167,6 +178,6 @@ export async function commitOp(write: WriteContext, input: GitCommitOpInput): Pr
     }
     checked(result, '提交操作')
     const head = await headSha(write)
-    return { ok: true, data: { op: input.op, summary: sanitizeGitOutput(result.stdout.trim() || result.stderr.trim() || '操作完成').slice(0, 2000), headSha: head }, ...(result.outputId ? { outputId: result.outputId } : {}) }
+    return { ok: true, data: { op: input.op, summary: input.op === 'checkout-file' ? `已恢复文件至提交 ${sha.slice(0, 7)}` : sanitizeGitOutput(result.stdout.trim() || result.stderr.trim() || '操作完成').slice(0, 2000), headSha: head }, ...(result.outputId ? { outputId: result.outputId } : {}) }
   } catch (error) { return fail(error) }
 }
