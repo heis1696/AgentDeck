@@ -30,9 +30,9 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 
 1. 普通正文使用 `【任务】` 标头。仅当有 `parentTaskId` 且正文以 `【只读协作约定】` 或 `【子任务指令】` 加换行开头时，沿用已有标头，不再套 `【任务】`。原生系统提示后端直接发送正文，fallback + MCP 前置 `buildFallbackMcpBrief`，fallback + Prompt 通过 `buildAgentPrompt` 注入身份。`buildUserRulesSection` 按角色注入用户定义的全局与工作区开发规则。
 2. `handoffNoteBlock`：有指派交接备注时
-3. `buildDelegationBlock`：该 agent 有队员、非 dsh、不是调查子任务、**不是办公室会话**时
-4. `CONTINUE_BLOCK`：不是委派子任务、**不是办公室会话**时
-5. `HANDOFF_RECEIVE_CUE`（+ `HANDOFF_START_CONFIRMED_CUE`）：接力后继任务
+3. 具备领队资格且有可用队员时，MCP 使用 `buildMcpDelegationBlock`，文本协议使用 `buildDelegationBlock`。
+4. 关联 Issue 的顶层任务可接力。MCP 用 `buildMcpContinueBlock` 按后继身份与备注权限组装，文本协议用 `CONTINUE_BLOCK`。
+5. 后继任务按通道追加 `MCP_HANDOFF_RECEIVE_CUE` 或 `HANDOFF_RECEIVE_CUE`，用户手动确认时追加 `HANDOFF_START_CONFIRMED_CUE`。转交任务保留自己的接收提示。
 6. `buildWorkspaceMemoryIndexBlock`：当任务工作区存在避坑记忆时，在首条用户消息末尾追加紧凑标题目录（不写入 `systemPrompt`，保护 Prompt Cache）；Host Framing 内明确「**默认不写**」保守记忆纪律（常规小任务写 0 条，`context` 背景类仅用户手动维护，单次任务最多新建 2 条，同类优先传旧 `id` 更新）；`buildHostFraming` 与 `buildMcpDelegationBlock` / `buildDelegationBlock` 同时明示「同一队员支持同回合并行派发多张不同指令的子单」，并按 `workspaceKey`（工作区专属分身 / 已停用通用原型）、`resolveConsultMode`（兼容旧 `consultEnabled`）与 `explicitConsultantsOnly`（新版 `ConsultService` 挂载时仅认显式 `Agent.consultants`）过滤活跃名单与咨询说明；挂载自进化服务时注入建队/调优静态纪律
 
 `task.prompt` 按任务来源不同：
@@ -72,9 +72,24 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 目标模式同会话续轮 | `goalRoundRecap` |
 | 会议发言 | `reportPrompt` / `challengePrompt` / `defensePrompt` / `reviewPrompt` / `synthPrompt` / `forcedSynthesisPrompt`（都以 `meetingPriority` 开头） |
 | 用户点「接力下一阶段」 | `HANDOFF_CUE` +（重启后有未确认派单时）`delegateRecoveryNotice` |
-| MCP 委派回灌的追问引导 | `buildMcpReportFeedback` 非 final 档的【下一步】第 3 步：审核 fail 优先 `agentdeck_followup_worker({ childTaskId, prompt })` 原单返工（pass 后才合入），废弃重做才改派新单（fail 废弃单集成时自动跳过） |
+| MCP 委派回灌的追问引导 | `buildMcpReportFeedback` 仅在非 final 档提示追问。原单返工前核对 `canFollowUp`，新交付重新审核。保留 fail 的废弃单集成时自动跳过。 |
 
-**MCP 追问的定位边界**（`buildHostFraming` / `buildMcpDelegationBlock` / 追问工具 description 三处同口径）：`agentdeck_followup_worker` 只用于**同一子单的延续工作**——同单返工、审核 fail 后补改、追问报告细节或只读审码复核，复用原会话与原分支线性追加；独立新需求或可并行的新模块必须用 `agentdeck_dispatch_worker` 派新单（追问会把工作串行化并污染原单上下文）。回灌报告条目在 MCP 模式带 `[子单标识] childTaskId=…` 行标注可追问/不可追问与追问轮次（`childReportEntry` 第 5 参数，仅 MCP 模式传入）；标题行格式被 smoke-delegate 整行正则钉住，追加标识只出现在标题下一行。审核 fail 且未翻盘为 pass 的废弃单，集成时自动跳过合入、工作分支保留待查。
+**MCP 工具选择与回执**
+
+参照 MCP 2025-11-25 规范的 Server Features / Tools 章节，`description` 说明用途、易混淆的操作与关键副作用，`inputSchema` 声明参数类型、枚举和上限。宿主提示保留角色、权限和执行顺序。工具返回 `isError` 时按拒因和可选项纠正。动态资格由 `agentdeck_context` 和实际调用校验，避免逐轮改写 `tools/list`。
+
+| 需求 | 工具与标识 | 处理结果 |
+|---|---|---|
+| 独立交付 | `agentdeck_dispatch_worker` 用队员名称 | `pending` 已受理，提交完本批结束回复。仅处置先行回灌的失败单，其余继续执行。 |
+| 查验当前现场 | `agentdeck_investigate` 共享只读工作区 | 调查单不审核、不可追问。办公室仅会议发言回合可用。 |
+| 原单补改或复核 | `agentdeck_followup_worker` 用 `[子单标识]` 的 `childTaskId` | 只选 `delegation.followableChildren` 中 `canFollowUp=true` 的原单。独立需求另派。 |
+| 读完整报告 | `agentdeck_read_report` 传委派单号数字 `seq` | `hasMore=true` 时保留标识，用 `nextOffset` 继续读。 |
+| 审核交付 | `agentdeck_submit_review` 用 `activeReports` 中 `reviewable=true` 的 `seq` | 审核与合入分开判断。检查 `merge.status` 后再报告是否合入当前分支。 |
+| 专项咨询 | `agentdeck_consult_captain` 续聊核对 `consult.activeConsults` 的对象、`consultId` 与 `canContinue` | 默认等待确认，auto 模式直接执行。同一咨询的追问合并提交。 |
+
+`childReportEntry` 在报告标题下一行写 `[子单标识]`，保留原有标题格式。动态编制下派单与调查共用初始名册，`to` 不设静态枚举，运行时用最新名册校验。`canInvestigate` 和 `canConcludeRelay` 可从 `agentdeck_context` 获取。`agentdeck_ask_user` 一次提交相关问题，受理后结束回复，避免再登记接力或收官。
+
+回归重点见 `scripts/smoke-prompts.mjs` 和 `scripts/smoke-mcp-delegation.mjs`。比较提示长度时固定角色、能力和名册，分别计量宿主、派发约定、接力块及工具列表序列化后的字符串长度。字符数只能用于比较文案体量，实际 token 成本与选工具准确率需按后端实测。
 
 ### 2.3 办公室会话（会议发言 / 咨询应答）
 

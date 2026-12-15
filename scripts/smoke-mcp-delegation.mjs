@@ -134,17 +134,24 @@ console.log('2. Host Framing 与 MCP 文案卫生：')
   const endpoint = await server.registerRun({
     taskId: 'dynamic-schema', runId: 'run', isActive: () => true,
     getInstructions: () => '', teamEvolution: {}, workspaceMemory: {},
-    getContextSnapshot: () => ({ roleKind: 'leader', subordinates: workers, consultPeers: [], canConsult: false, canInvestigate: false, canHandoff: false })
+    getContextSnapshot: () => ({ roleKind: 'leader', subordinates: workers, consultPeers: [], canConsult: false, canInvestigate: true, canHandoff: false })
   })
   const list = async () => (await mcpPost(endpoint, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).json.result.tools
   const before = await list()
   const dispatch = before.find((tool) => tool.name === 'agentdeck_dispatch_worker')
+  const byName = new Map(before.map((tool) => [tool.name, tool]))
+  const investigation = byName.get('agentdeck_investigate')
+  check(!('enum' in investigation.inputSchema.properties.to) && investigation.description.includes('不可追问'), '动态名册对只读调查同样开放新队员且不引导追问')
+  check(['seq', 'hasMore', 'nextOffset'].every((part) => byName.get('agentdeck_read_report').description.includes(part)), '委派报告按单号读取，分页使用返回的游标')
+  check(byName.get('agentdeck_followup_worker').description.includes('delegation.followableChildren') && byName.get('agentdeck_submit_review').description.includes('reviewable=true'), '追问与审核各自指向实际资格字段')
   check(dispatch.description.includes('初始队员') && dispatch.description.includes('擅长审查') && dispatch.description.includes('agentdeck_context')
     && dispatch.inputSchema.properties.to.description.includes('初始队员') && !('enum' in dispatch.inputSchema.properties.to),
     '动态名册 Schema 含初始队员摘要，且目标不设 enum')
   const memory = before.find((tool) => tool.name === 'agentdeck_memory_upsert')
   check(['默认不写', '3 类值得写 1 条', '不必过度保守', 'pitfall', 'decision', 'preference', '改动流水'].every((part) => memory.description.includes(part)), '记忆工具 Schema 体现二元准入')
   workers.push({ id: 'w2', name: '新分身', backend: 'zcode' })
+  const investigationResult = await mcpCall(endpoint, 'agentdeck_investigate', { to: '新分身', prompt: '核对工作区' }, 2)
+  check(!investigationResult.isError && investigationResult.payload.accepted && investigationResult.payload.to === '新分身', '动态新分身可立即接收只读调查')
   check(JSON.stringify(await list()) === JSON.stringify(before), '动态派生后工具列表保持初始名册和缓存稳定')
   await server.close()
 }

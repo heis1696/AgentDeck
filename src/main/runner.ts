@@ -15,7 +15,7 @@ import { sameExecutionOwner, type TaskExpectation, type TaskStore } from './stor
 import { createExecutionOwner } from './persistence'
 import type { AgentBackend, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnStamp, DelegationTransport, PermissionRequest, BackendTurnResult, SystemPromptMode } from './backends/types'
 import { runDelegationLoop, parseContinueMerged, stripContinue, parseDelegates, stripDelegates, stripRoundNotes, stripReviews, parseConsultsMerged, stripConsults, parseInvestigatesMerged, stripInvestigates, ancestorBudget, escapeProtocolLiterals, findUnmatchedConsultOpens, findUnmatchedInvestigateOpens, unmatchedConsultOpenReason, unmatchedInvestigateOpenReason, MAX_DEPTH, MAX_TOTAL_ROUNDS, type AgentLike, type DelegateCall, type ConsultCall, type InvestigateCall, type IssueCommentLike } from './delegate'
-import { buildAgentPrompt, buildChildFollowUpPrompt, buildDelegationBlock, buildForkNativePrompt, buildForkSnapshotPrompt, buildHostFraming, buildFallbackMcpBrief, buildMcpDelegationBlock, buildTurnAnchor, buildWorkspaceMemoryIndexBlock, buildFamilyNotesBlock, buildFamilyNotesDeltaBlock, buildRelayOriginContextBlock, resolveConsultTargets, handoffNoteBlock, transferContextBlock, buildTransferReceiveCue, delegateRecoveryNotice, consultReplyFeedback, investigationFeedback, investigationNoticeFeedback, lateInvestigationNotice, CONTINUE_BLOCK, MCP_CONTINUE_BLOCK, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type HostRoleKind, type HostWorkspaceKind } from './prompts'
+import { buildAgentPrompt, buildChildFollowUpPrompt, buildDelegationBlock, buildForkNativePrompt, buildForkSnapshotPrompt, buildHostFraming, buildFallbackMcpBrief, buildMcpDelegationBlock, buildTurnAnchor, buildWorkspaceMemoryIndexBlock, buildFamilyNotesBlock, buildFamilyNotesDeltaBlock, buildRelayOriginContextBlock, resolveConsultTargets, handoffNoteBlock, transferContextBlock, buildTransferReceiveCue, delegateRecoveryNotice, consultReplyFeedback, investigationFeedback, investigationNoticeFeedback, lateInvestigationNotice, CONTINUE_BLOCK, buildMcpContinueBlock, MCP_HANDOFF_RECEIVE_CUE, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type HostRoleKind, type HostWorkspaceKind } from './prompts'
 import { parseRelayConclusionMerged, relayConclusionTimelineText, stripRelayConclusion } from './relay-conclusion'
 import { McpDelegationServer, isAgentDeckMcpToolName, readTextPage, type McpRunBinding } from './mcp-delegation-server'
 import {
@@ -1333,9 +1333,11 @@ export class TaskRunner {
     const maxRounds = this.opts().delegateMaxRounds ?? 6
     const maxTotalRounds = this.opts().delegateMaxTotalRounds ?? MAX_TOTAL_ROUNDS
     const maxDepth = this.opts().delegateMaxDepth ?? MAX_DEPTH
-    const canConveneCouncil = !!this.innerCouncil && (roleKind === 'leader' || roleKind === 'solo') && task.backend !== 'dsh' && (this.opts().maxCouncilsPerTask ?? DEFAULT_MAX_COUNCILS_PER_TASK) > 0
+    const canConsult = !!(this.consultService || this.onConsult) && peers.length > 0
+    const hasInvestigation = !!this.onInvestigate && subs.length > 0 && !isInvestigation
+    const canConveneCouncil = !!this.innerCouncil && !isWorker && (roleKind === 'leader' || roleKind === 'solo') && task.backend !== 'dsh' && (this.opts().maxCouncilsPerTask ?? DEFAULT_MAX_COUNCILS_PER_TASK) > 0
     const activeRules = (this.taskWorkspaceRules.get(task.id) ?? []).filter((r) => ruleMatchesRole(r.target, roleKind))
-    return { me, framingAgent, team, isCouncil, isConsult, office, isWorker, isInvestigation, isLeader, roleKind, workspaceKind, workspaceKey, consultEnabled, explicitConsultantsOnly, canConveneCouncil, activeRules, transport, sysMode, subs, peers, canHandoff, canConcludeRelay, familyNotePermission, parents, maxRounds, maxTotalRounds, maxDepth }
+    return { me, framingAgent, team, isCouncil, isConsult, office, isWorker, isInvestigation, isLeader, roleKind, workspaceKind, workspaceKey, consultEnabled, canConsult, hasInvestigation, explicitConsultantsOnly, canConveneCouncil, activeRules, transport, sysMode, subs, peers, canHandoff, canConcludeRelay, familyNotePermission, parents, maxRounds, maxTotalRounds, maxDepth }
   }
 
   /**
@@ -1421,7 +1423,8 @@ export class TaskRunner {
       familyNotePermission: this.familyNotesPort ? ctx.familyNotePermission : 'none',
       maxRounds: ctx.maxRounds,
       workspaceKey: ctx.workspaceKey,
-      consultEnabled: ctx.consultEnabled,
+      consultEnabled: ctx.transport === 'mcp' ? ctx.canConsult : ctx.consultEnabled,
+      hasInvestigation: ctx.hasInvestigation,
       explicitConsultantsOnly: ctx.explicitConsultantsOnly,
       hasWorkspaceMemory: !!this.getSharedDir && !!task.workdir.trim(),
       hasTeamEvolution: !!this.teamEvolution,
@@ -1538,7 +1541,8 @@ export class TaskRunner {
           familyNotePermission: this.familyNotesPort ? live.host.familyNotePermission : 'none',
           maxRounds: live.host.maxRounds,
           workspaceKey: live.host.workspaceKey,
-          consultEnabled: live.host.consultEnabled,
+          consultEnabled: live.host.canConsult,
+          hasInvestigation: live.host.hasInvestigation,
           explicitConsultantsOnly: live.host.explicitConsultantsOnly,
           hasWorkspaceMemory: !!this.getSharedDir && !!live.task.workdir.trim(),
           hasTeamEvolution: !!this.teamEvolution,
@@ -1609,13 +1613,13 @@ export class TaskRunner {
           currentDepth: depth,
           maxDepth: host.maxDepth,
           spawnsSuspended: this.delegateLedger.isSpawnsSuspended(taskId),
-          canConsult: (!!this.consultService || !!this.onConsult) && !host.office && !host.isCouncil && !host.isConsult && !host.isWorker && host.peers.length > 0,
+          canConsult: host.canConsult,
           ...(this.consultService ? {
             activeConsults,
             consultBudget: { used: consultUsed, limit: consultLimit, remaining: Math.max(0, consultLimit - consultUsed) }
           } : {}),
-          canInvestigate: !!this.onInvestigate && !host.isCouncil && !host.isConsult && investigateAllowed && host.subs.length > 0,
-          hasInvestigateTool: !!this.onInvestigate && !host.isCouncil && !host.isConsult && host.subs.length > 0,
+          canInvestigate: host.hasInvestigation && investigateAllowed,
+          hasInvestigateTool: host.hasInvestigation,
           canAskUser: host.transport === 'mcp' && backend.supportsResume && (host.roleKind === 'leader' || host.roleKind === 'solo') && !current.parentTaskId && !isOfficeTask(current) && !current.council && !current.consult,
           canHandoff: host.canHandoff,
           canConcludeRelay: host.canConcludeRelay,
@@ -3275,6 +3279,8 @@ export class TaskRunner {
           workspaceKind: hostCtx.workspaceKind, transport: 'mcp', workspaceKey: hostCtx.workspaceKey,
           canReadParentTask: !!hostCtx.parents,
           hasWorkspaceMemory: !!this.getSharedDir && !!task.workdir.trim(), userRules: hostCtx.activeRules,
+          hasInvestigation: hostCtx.hasInvestigation,
+          autoMergeToBase: this.opts().autoMergeToBase === true,
           largeRepoHint: this.taskLargeRepoHints.get(taskId)
         })
         assembled = `${brief}\n\n${taskBody}`
@@ -3306,18 +3312,27 @@ export class TaskRunner {
           : `${fallbackFraming}\n\n${taskBody}`
       }
       if (task.handoff) assembled = `${assembled}\n\n${task.transfer ? transferContextBlock(task.handoff) : handoffNoteBlock(task.handoff)}`
-      if (!office && me?.subordinates?.length && task.backend !== 'dsh' && !task.investigation && !(task.suppressIssue && task.parentTaskId)) {
+      if (isLeader && me && hostCtx.subs.length > 0) {
         const block = hostCtx.transport === 'mcp'
-          ? buildMcpDelegationBlock(me, team, { workspaceKey: hostCtx.workspaceKey, consultEnabled: hostCtx.consultEnabled, explicitConsultantsOnly: hostCtx.explicitConsultantsOnly })
+          ? buildMcpDelegationBlock(me, team, {
+              workspaceKey: hostCtx.workspaceKey,
+              consultEnabled: hostCtx.canConsult,
+              explicitConsultantsOnly: hostCtx.explicitConsultantsOnly,
+              hasInvestigation: hostCtx.hasInvestigation
+            })
           : buildDelegationBlock(me, team, { workspaceKey: hostCtx.workspaceKey, consultEnabled: hostCtx.consultEnabled, explicitConsultantsOnly: hostCtx.explicitConsultantsOnly })
         if (block) assembled = `${assembled}\n\n${block}`
       }
       // 阶段接力协议（仅支持接力的任务注入，即非子单、非办公室且关联了 Issue）
       if (hostCtx.canHandoff) {
-        assembled = `${assembled}\n\n${hostCtx.transport === 'mcp' ? MCP_CONTINUE_BLOCK : CONTINUE_BLOCK}`
+        const protocol = hostCtx.transport === 'mcp'
+          ? buildMcpContinueBlock(hostCtx.canConcludeRelay, !!this.familyNotesPort && hostCtx.familyNotePermission === 'manage')
+          : CONTINUE_BLOCK
+        assembled = `${assembled}\n\n${protocol}`
       }
       if (!isWorker && task.continuesFrom) {
-        assembled = `${assembled}\n\n${task.transfer ? buildTransferReceiveCue(task.transfer) : HANDOFF_RECEIVE_CUE}`
+        const receiveCue = hostCtx.transport === 'mcp' ? MCP_HANDOFF_RECEIVE_CUE : HANDOFF_RECEIVE_CUE
+        assembled = `${assembled}\n\n${task.transfer ? buildTransferReceiveCue(task.transfer) : receiveCue}`
         if (task.manualStartConfirmedAt && Number.isFinite(task.manualStartConfirmedAt)) assembled = `${assembled}\n\n${HANDOFF_START_CONFIRMED_CUE}`
         // 原始总任务坐标（跨棒全盘保真）：链头存在才注入，防止多次传话丢失首棒全貌
         if (familyMeta.originTask) {

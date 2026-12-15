@@ -68,8 +68,17 @@ const largeBrief = p.buildFallbackMcpBrief({ ...hostInput, largeRepoHint: largeH
 check(['【大仓检出提示（自动探测）】', '104203', '88.4 GiB', '47.4 GiB', '29 MiB', 'agentdeck_investigate', 'sparse'].every((part) => largeBrief.includes(part)), 'fallback MCP 简报：大仓领队含体量、只读快通道与稀疏检出指引')
 check(!p.buildFallbackMcpBrief({ ...hostInput, roleKind: 'worker', largeRepoHint: largeHint }).includes('【大仓检出提示'), 'fallback MCP 简报：队员不注入大仓派单提示')
 const largeFraming = p.buildHostFraming({ ...hostInput, largeRepoHint: largeHint })
+const restricted = { ...hostInput, largeRepoHint: largeHint, hasInvestigation: false, consultEnabled: false }
+check([p.buildHostFraming(restricted), p.buildFallbackMcpBrief(restricted), p.buildMcpDelegationBlock(leader, team, restricted)]
+  .every((text) => !text.includes('agentdeck_investigate') && !text.includes('agentdeck_consult_captain')), 'MCP 未挂调查或咨询时，各入口均不引导调用')
+const autoMerge = { ...hostInput, autoMergeToBase: true }
+check([p.buildHostFraming(autoMerge), p.buildFallbackMcpBrief(autoMerge)].every((text) => text.includes('审核 pass') && text.includes('当前工作分支')), 'MCP 原生和 fallback 使用相同即时合入契约')
+const firstRelay = p.buildMcpContinueBlock(false, false)
+check(firstRelay.includes('agentdeck_handoff_phase') && !firstRelay.includes('agentdeck_conclude_relay') && !firstRelay.includes('agentdeck_family_note_'), 'MCP 首棒只提示具备的接力能力')
+check(p.buildMcpContinueBlock(true, false).includes('agentdeck_conclude_relay') && p.MCP_HANDOFF_RECEIVE_CUE.includes('历史记录') && !p.MCP_HANDOFF_RECEIVE_CUE.includes('relay-conclusion'), 'MCP 后继棒保留历史边界，接收提示不混入文本收官协议')
 check(['88.4 GiB', '47.4 GiB', '29 MiB', 'agentdeck_investigate', 'sparse'].every((part) => largeFraming.includes(part)), 'Host Framing：大仓提示含体量与纯只读审查零建树引导')
 const mcpDelegation = p.buildMcpDelegationBlock(leader, team)
+check(mcpDelegation.includes('pending 已受理') && mcpDelegation.includes('调查单不可追问') && p.buildMcpReportFeedback('报告', '').includes('canFollowUp=true'), 'MCP 派单、回灌区分已受理状态和追问资格')
 check(['不再自动附带', 'background', 'agentdeck_read_parent_task', '自包含'].every((part) => mcpDelegation.includes(part)), 'MCP 派发：自包含指令、精简背景与按需查询')
 const workerFraming = p.buildHostFraming({ ...hostInput, roleKind: 'worker', canReadParentTask: true, familyNotePermission: 'readonly' })
 check(workerFraming.includes('agentdeck_read_parent_task') && workerFraming.includes('以【子任务指令】为准') && !hostFraming.includes('agentdeck_read_parent_task'), 'MCP 上级任务查询按能力注入')
