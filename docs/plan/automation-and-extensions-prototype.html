@@ -1,0 +1,1516 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AgentDeck 视觉基准原型 · 自动化（剧本与值班）&amp; 扩展（能力资产中心）</title>
+  <style>
+    /* =========================================================================
+       AgentDeck 视觉基准原型 · 严格对齐 src/renderer/src/tokens.css
+       遵循 DESIGN-SYSTEM-V2 §〇：
+       - 全部颜色引用令牌变量；
+       - 内容卡片 hover 仅边框高亮 + 1px 上浮（无重投影）；投影仅归浮层/弹窗/抽屉；
+       - 状态色配对使用，仅运行中带克制电弧光晕。
+       ========================================================================= */
+    :root, [data-theme="dark"] {
+      color-scheme: dark;
+      --app-shell: #070709;
+      --bg: #0b0b0e;
+      --bg-raised: #111115;
+      --bg-hover: #1b1b22;
+      --bg-inset: #09090c;
+      --bg-selected: #1d2030;
+      --bg-overlay: #16161b;
+
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.155);
+      --border-subtle: rgba(255, 255, 255, 0.048);
+
+      --text: #f3f4f7;
+      --text-dim: #9ca3b3;
+      --text-faint: #6b7282;
+
+      --accent: #748ffc;
+      --accent-soft: rgba(116, 143, 252, 0.15);
+      --accent-border: rgba(116, 143, 252, 0.34);
+      --cta-bg: linear-gradient(180deg, #5c72f5 0%, #4a5ee6 100%);
+      --cta-hover: linear-gradient(180deg, #697ff8 0%, #5569ed 100%);
+      --cta-ink: #ffffff;
+      --cta-border: rgba(255, 255, 255, 0.16);
+
+      --status-running: #2dd4bf;
+      --status-running-bg: rgba(45, 212, 191, 0.14);
+      --status-running-fg: #5eead4;
+      --status-running-glow: rgba(45, 212, 191, 0.35);
+
+      --status-queued: #f59e0b;
+      --status-queued-bg: rgba(245, 158, 11, 0.14);
+      --status-queued-fg: #fcd34d;
+
+      --status-done: #34d399;
+      --status-done-bg: rgba(52, 211, 153, 0.13);
+      --status-done-fg: #6ee7b7;
+
+      --status-failed: #f87171;
+      --status-failed-bg: rgba(248, 113, 113, 0.15);
+      --status-failed-fg: #fca5a5;
+
+      --status-cancelled: #8b93a5;
+      --status-cancelled-bg: rgba(139, 147, 165, 0.13);
+      --status-cancelled-fg: #b4bccb;
+
+      --violet: #a78bfa;
+      --violet-soft: rgba(167, 139, 250, 0.15);
+      --violet-fg: #c4b5fd;
+
+      --shadow-pop: 0 22px 52px rgba(0, 0, 0, 0.52), 0 4px 14px rgba(0, 0, 0, 0.30);
+      --radius-xs: 4px;
+      --radius-sm: 6px;
+      --radius-md: 10px;
+      --radius-lg: 14px;
+      --radius-pill: 999px;
+      --ui-font-size: 14px;
+      --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      --font-mono: "Cascadia Code", "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+    }
+
+    [data-theme="light"] {
+      color-scheme: light;
+      --app-shell: #efefe9;
+      --bg: #fafaf7;
+      --bg-raised: #ffffff;
+      --bg-hover: #f0f0ea;
+      --bg-inset: #f2f2ed;
+      --bg-selected: #ebeef9;
+      --bg-overlay: #ffffff;
+
+      --border: rgba(22, 22, 26, 0.09);
+      --border-strong: rgba(22, 22, 26, 0.18);
+      --border-subtle: rgba(22, 22, 26, 0.05);
+
+      --text: #18181b;
+      --text-dim: #52535e;
+      --text-faint: #848694;
+
+      --accent: #4c6ef5;
+      --accent-soft: rgba(76, 110, 245, 0.11);
+      --accent-border: rgba(76, 110, 245, 0.34);
+      --cta-bg: linear-gradient(180deg, #556cf0 0%, #445be2 100%);
+      --cta-hover: linear-gradient(180deg, #6177f4 0%, #4f66e9 100%);
+      --cta-ink: #ffffff;
+      --cta-border: rgba(0, 0, 0, 0.08);
+
+      --status-running: #0d9488;
+      --status-running-bg: rgba(13, 148, 136, 0.11);
+      --status-running-fg: #0f766e;
+      --status-running-glow: rgba(13, 148, 136, 0.25);
+
+      --status-queued: #d97706;
+      --status-queued-bg: rgba(217, 119, 6, 0.11);
+      --status-queued-fg: #b45309;
+
+      --status-done: #059669;
+      --status-done-bg: rgba(5, 150, 105, 0.10);
+      --status-done-fg: #047857;
+
+      --status-failed: #dc2626;
+      --status-failed-bg: rgba(220, 38, 38, 0.10);
+      --status-failed-fg: #b91c1c;
+
+      --status-cancelled: #64748b;
+      --status-cancelled-bg: rgba(100, 116, 139, 0.11);
+      --status-cancelled-fg: #475569;
+
+      --violet: #7c3aed;
+      --violet-soft: rgba(124, 58, 237, 0.10);
+      --violet-fg: #6d28d9;
+
+      --shadow-pop: 0 20px 48px rgba(15, 23, 42, 0.16), 0 4px 12px rgba(15, 23, 42, 0.08);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%; overflow: hidden;
+      background: var(--app-shell);
+      color: var(--text);
+      font-family: var(--font-ui);
+      font-size: var(--ui-font-size);
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* ---- 应用壳层（严格复刻 AgentDeck 38px 标题栏 + 56px 极窄轨） ---- */
+    .app { display: flex; flex-direction: column; height: 100vh; }
+    .titlebar {
+      height: 38px; flex-shrink: 0;
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 14px;
+      background: var(--app-shell);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 13px; }
+    .brand-mark {
+      width: 22px; height: 22px; border-radius: 6px;
+      background: var(--cta-bg); color: var(--cta-ink);
+      display: grid; place-items: center; font-size: 12px; font-weight: 700;
+    }
+    .proto-switcher {
+      display: flex; align-items: center; gap: 6px;
+      background: var(--bg-raised); border: 1px solid var(--border);
+      padding: 2px; border-radius: 8px;
+    }
+    .proto-switcher button {
+      border: 0; background: transparent; color: var(--text-dim);
+      padding: 4px 12px; border-radius: 6px; font-size: 12px; font-weight: 500;
+      cursor: pointer; transition: all 0.15s ease;
+    }
+    .proto-switcher button.active {
+      background: var(--accent-soft); color: var(--accent); font-weight: 600;
+    }
+    .titlebar-right { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-dim); }
+
+    .app-body { flex: 1; display: flex; min-height: 0; }
+    .rail {
+      width: 58px; flex-shrink: 0;
+      background: var(--app-shell); border-right: 1px solid var(--border);
+      display: flex; flex-direction: column; align-items: center;
+      padding: 10px 0; gap: 6px;
+    }
+    .rail-plus {
+      width: 34px; height: 34px; border-radius: 9px; border: 1px solid var(--cta-border);
+      background: var(--cta-bg); color: var(--cta-ink);
+      font-size: 18px; display: grid; place-items: center; cursor: pointer; margin-bottom: 4px;
+    }
+    .rail-divider { width: 24px; height: 1px; background: var(--border); margin: 4px 0; }
+    .rail-btn {
+      width: 44px; padding: 6px 2px; border-radius: 9px;
+      border: 1px solid transparent; background: transparent; color: var(--text-dim);
+      display: flex; flex-direction: column; align-items: center; gap: 3px;
+      font-size: 10px; cursor: pointer; transition: all 0.14s ease;
+    }
+    .rail-btn:hover { background: var(--bg-hover); color: var(--text); }
+    .rail-btn.active {
+      background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent);
+    }
+    .rail-btn.muted { opacity: 0.5; cursor: default; }
+    .rail-bottom { margin-top: auto; display: flex; flex-direction: column; align-items: center; gap: 8px; }
+
+    /* ---- 页面画布与通用页头 ---- */
+    .main {
+      flex: 1; min-width: 0; min-height: 0;
+      background: var(--bg);
+      display: flex; flex-direction: column;
+      overflow: hidden;
+    }
+    .page-header {
+      height: 54px; flex-shrink: 0;
+      padding: 0 24px;
+      border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; gap: 14px;
+      background: var(--bg);
+    }
+    .page-header-left { display: flex; align-items: center; gap: 12px; min-width: 0; }
+    .page-header h1 { font-size: 16px; font-weight: 650; display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+    .page-subtitle { font-size: 12.5px; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .page-header-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+
+    /* ---- 分段导航条 ---- */
+    .seg-bar {
+      padding: 12px 24px 0;
+      border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; gap: 14px;
+      background: var(--bg);
+      flex-shrink: 0;
+    }
+    .seg-tabs { display: flex; gap: 4px; }
+    .seg-tab {
+      position: relative;
+      padding: 8px 14px 10px;
+      border: 0; background: transparent;
+      color: var(--text-dim); font-size: 13px; font-weight: 500;
+      cursor: pointer; display: flex; align-items: center; gap: 7px;
+      transition: color 0.14s ease;
+    }
+    .seg-tab:hover { color: var(--text); }
+    .seg-tab.active { color: var(--text); font-weight: 600; }
+    .seg-tab.active::after {
+      content: ""; position: absolute; left: 10px; right: 10px; bottom: -1px;
+      height: 2px; border-radius: 2px; background: var(--accent);
+    }
+    .count-chip {
+      font-family: var(--font-mono); font-size: 11px;
+      padding: 1px 6px; border-radius: var(--radius-pill);
+      background: var(--bg-hover); color: var(--text-dim);
+      border: 1px solid var(--border);
+    }
+    .seg-tab.active .count-chip { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
+
+    .page-content {
+      flex: 1; min-height: 0; overflow-y: auto;
+      padding: 20px 24px 36px;
+      display: flex; flex-direction: column; gap: 18px;
+    }
+
+    /* ---- 通用控件 ---- */
+    .btn {
+      height: 32px; padding: 0 12px; border-radius: var(--radius-sm);
+      border: 1px solid var(--border-strong);
+      background: var(--bg-raised); color: var(--text);
+      font-size: 12.5px; font-weight: 500;
+      display: inline-flex; align-items: center; gap: 6px;
+      cursor: pointer; transition: all 0.14s ease; white-space: nowrap;
+    }
+    .btn:hover { background: var(--bg-hover); border-color: var(--accent-border); }
+    .btn.primary {
+      background: var(--cta-bg); border-color: var(--cta-border); color: var(--cta-ink); font-weight: 600;
+    }
+    .btn.primary:hover { background: var(--cta-hover); }
+    .btn.ghost { border-color: transparent; background: transparent; color: var(--text-dim); }
+    .btn.ghost:hover { background: var(--bg-hover); color: var(--text); }
+    .btn.sm { height: 27px; padding: 0 9px; font-size: 12px; }
+    .btn.danger { color: var(--status-failed-fg); border-color: rgba(248,113,113,0.3); }
+
+    .badge {
+      display: inline-flex; align-items: center; gap: 5px;
+      font-size: 11px; font-weight: 500;
+      padding: 2px 8px; border-radius: var(--radius-pill);
+      border: 1px solid var(--border);
+      background: var(--bg-hover); color: var(--text-dim);
+      white-space: nowrap;
+    }
+    .badge.mono { font-family: var(--font-mono); }
+    .badge.ok { background: var(--status-done-bg); color: var(--status-done-fg); border-color: transparent; }
+    .badge.run { background: var(--status-running-bg); color: var(--status-running-fg); border-color: rgba(45,212,191,0.3); box-shadow: 0 0 10px var(--status-running-glow); }
+    .badge.warn { background: var(--status-queued-bg); color: var(--status-queued-fg); border-color: transparent; }
+    .badge.err { background: var(--status-failed-bg); color: var(--status-failed-fg); border-color: transparent; }
+    .badge.accent { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
+    .badge.violet { background: var(--violet-soft); color: var(--violet-fg); border-color: transparent; }
+
+    .toggle {
+      width: 34px; height: 20px; border-radius: 999px;
+      border: 1px solid var(--border-strong); background: var(--bg-inset);
+      position: relative; cursor: pointer; transition: all 0.16s ease; flex-shrink: 0;
+    }
+    .toggle::after {
+      content: ""; position: absolute; top: 2px; left: 2px;
+      width: 14px; height: 14px; border-radius: 50%;
+      background: var(--text-dim); transition: transform 0.16s ease, background 0.16s ease;
+    }
+    .toggle.on { background: var(--accent-soft); border-color: var(--accent-border); }
+    .toggle.on::after { transform: translateX(14px); background: var(--accent); }
+
+    .section-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    }
+    .section-head h2 { font-size: 13.5px; font-weight: 650; }
+    .section-head span { font-size: 12px; color: var(--text-faint); }
+
+    /* =========================================================================
+       板块一 · 自动化（Playbooks + Patrols + Runs）
+       ========================================================================= */
+    .kpi-strip {
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px;
+    }
+    .kpi-card {
+      background: var(--bg-raised); border: 1px solid var(--border);
+      border-radius: var(--radius-md); padding: 12px 14px;
+      display: flex; flex-direction: column; gap: 4px;
+    }
+    .kpi-card span { font-size: 11.5px; color: var(--text-dim); }
+    .kpi-card strong { font-size: 19px; font-family: var(--font-mono); font-weight: 700; display: flex; align-items: baseline; gap: 6px; }
+    .kpi-card small { font-size: 11px; font-weight: 400; color: var(--text-faint); font-family: var(--font-ui); }
+
+    .playbook-grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 14px;
+    }
+    .playbook-card {
+      background: var(--bg-raised); border: 1px solid var(--border);
+      border-radius: var(--radius-md); padding: 15px 16px;
+      display: flex; flex-direction: column; gap: 10px;
+      transition: border-color 0.15s ease, transform 0.15s ease;
+    }
+    .playbook-card:hover { border-color: var(--accent-border); transform: translateY(-1px); }
+    .pb-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+    .pb-title { display: flex; flex-direction: column; gap: 3px; }
+    .pb-title strong { font-size: 14px; font-weight: 650; }
+    .pb-title p { font-size: 12.5px; color: var(--text-dim); line-height: 1.48; }
+    .pb-meta { display: flex; flex-wrap: wrap; gap: 6px; }
+    .pb-vars {
+      display: flex; flex-wrap: wrap; gap: 5px; align-items: center;
+      padding-top: 4px; border-top: 1px dashed var(--border);
+      font-size: 11px; color: var(--text-faint);
+    }
+    .pb-vars code {
+      font-family: var(--font-mono); font-size: 11px;
+      padding: 1px 6px; border-radius: 4px;
+      background: var(--bg-inset); border: 1px solid var(--border); color: var(--accent);
+    }
+    .pb-foot {
+      margin-top: auto; padding-top: 6px;
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    }
+
+    /* 值班列表行 */
+    .patrol-list { display: flex; flex-direction: column; gap: 10px; }
+    .patrol-row {
+      background: var(--bg-raised); border: 1px solid var(--border);
+      border-radius: var(--radius-md); padding: 14px 16px;
+      display: flex; align-items: center; justify-content: space-between; gap: 16px;
+      transition: border-color 0.15s ease, transform 0.15s ease;
+    }
+    .patrol-row:hover { border-color: var(--border-strong); transform: translateY(-1px); }
+    .patrol-row.paused { opacity: 0.64; }
+    .patrol-main { display: flex; flex-direction: column; gap: 7px; min-width: 0; flex: 1; }
+    .patrol-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .patrol-title-row strong { font-size: 14px; font-weight: 650; }
+    .patrol-prompt { font-size: 12.5px; color: var(--text-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 720px; }
+    .patrol-guards { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .patrol-right { display: flex; align-items: center; gap: 14px; flex-shrink: 0; }
+    .sparkline { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+    .sparkline-dots { display: flex; gap: 4px; }
+    .s-dot { width: 8px; height: 8px; border-radius: 2px; background: var(--border-strong); }
+    .s-dot.ok { background: var(--status-done); }
+    .s-dot.alert { background: var(--status-queued); }
+    .s-dot.skip { background: var(--status-cancelled); opacity: 0.55; }
+    .s-dot.fail { background: var(--status-failed); }
+    .s-dot.run { background: var(--status-running); box-shadow: 0 0 8px var(--status-running-glow); }
+    .sparkline small { font-size: 11px; color: var(--text-faint); font-family: var(--font-mono); }
+
+    /* 运行历史时间线 */
+    .run-list { display: flex; flex-direction: column; gap: 8px; }
+    .run-row {
+      background: var(--bg-raised); border: 1px solid var(--border);
+      border-radius: var(--radius-md); padding: 12px 15px;
+      display: grid; grid-template-columns: 126px 1fr auto; gap: 14px; align-items: center;
+    }
+    .run-row-body { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+    .run-row-body strong { font-size: 13px; display: flex; align-items: center; gap: 8px; }
+    .run-row-body p { font-size: 12.5px; color: var(--text-dim); }
+    .run-row-meta { font-family: var(--font-mono); font-size: 11px; color: var(--text-faint); display: flex; gap: 10px; }
+
+    /* =========================================================================
+       板块二 · 扩展（能力资产中心）
+       ========================================================================= */
+    .path-chip {
+      font-family: var(--font-mono); font-size: 11.5px;
+      padding: 4px 10px; border-radius: var(--radius-sm);
+      background: var(--bg-raised); border: 1px solid var(--border);
+      color: var(--text-dim); cursor: pointer;
+    }
+    .path-chip:hover { border-color: var(--border-strong); color: var(--text); }
+
+    /* 技能发现双源折叠面板 */
+    .discover-panel {
+      background: var(--bg-raised); border: 1px solid var(--border);
+      border-radius: var(--radius-md); overflow: hidden;
+    }
+    .discover-head {
+      width: 100%; padding: 11px 15px; border: 0; background: transparent;
+      color: var(--text); display: flex; align-items: center; justify-content: space-between;
+      cursor: pointer; font-size: 13px;
+    }
+    .discover-head-l { display: flex; align-items: center; gap: 8px; }
+    .discover-body {
+      border-top: 1px solid var(--border);
+      padding: 14px 16px; display: flex; flex-direction: column; gap: 12px;
+      background: var(--bg-inset);
+    }
+    .discover-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    .source-pills {
+      display: inline-flex; padding: 2px; border-radius: 8px;
+      background: var(--bg-raised); border: 1px solid var(--border);
+    }
+    .source-pills button {
+      border: 0; background: transparent; color: var(--text-dim);
+      padding: 4px 11px; border-radius: 6px; font-size: 12px; cursor: pointer;
+    }
+    .source-pills button.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+
+    .search-box {
+      display: flex; align-items: center; gap: 7px;
+      height: 31px; padding: 0 10px; border-radius: var(--radius-sm);
+      background: var(--bg-raised); border: 1px solid var(--border);
+      min-width: 240px; flex: 1; max-width: 380px;
+    }
+    .search-box input {
+      border: 0; outline: 0; background: transparent; color: var(--text);
+      font-size: 12.5px; width: 100%;
+    }
+    .discover-cards {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px;
+    }
+    .d-card {
+      background: var(--bg-raised); border: 1px solid var(--border);
+      border-radius: var(--radius-md); padding: 12px 13px;
+      display: flex; flex-direction: column; gap: 7px;
+      transition: border-color 0.14s ease, transform 0.14s ease;
+    }
+    .d-card:hover { border-color: var(--accent-border); transform: translateY(-1px); }
+    .d-card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .d-card-head b { font-size: 13px; }
+    .d-card p { font-size: 12px; color: var(--text-dim); line-height: 1.45; }
+    .d-card-foot { margin-top: auto; padding-top: 6px; display: flex; justify-content: space-between; align-items: center; }
+
+    /* 左右双栏（行内 CLI 矩阵开关组 + 右侧编辑器） */
+    .split-hub {
+      display: grid; grid-template-columns: minmax(360px, 440px) minmax(0, 1fr);
+      gap: 16px; min-height: 430px; align-items: start;
+    }
+    .asset-list-pane {
+      background: var(--bg-raised); border: 1px solid var(--border);
+      border-radius: var(--radius-md); overflow: hidden;
+      display: flex; flex-direction: column;
+    }
+    .asset-list-head {
+      padding: 10px 12px; border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    }
+    .asset-row {
+      padding: 11px 13px; border-bottom: 1px solid var(--border-subtle);
+      display: flex; flex-direction: column; gap: 8px;
+      cursor: pointer; transition: background 0.12s ease;
+    }
+    .asset-row:last-child { border-bottom: 0; }
+    .asset-row:hover { background: var(--bg-hover); }
+    .asset-row.active { background: var(--bg-selected); }
+    .asset-row-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+    .asset-row-top b { font-size: 13px; font-weight: 600; }
+    .asset-row-top small { font-size: 11.5px; color: var(--text-dim); display: block; margin-top: 2px; }
+
+    /* 行内 CLI 矩阵开关组（借鉴 cc-switch 并适配全 6 后端） */
+    .cli-matrix { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+    .cli-chip {
+      font-family: var(--font-mono); font-size: 10.5px; font-weight: 600;
+      padding: 2px 7px; border-radius: 5px;
+      border: 1px solid var(--border);
+      background: var(--bg-inset); color: var(--text-faint);
+      opacity: 0.56; cursor: pointer; transition: all 0.14s ease;
+      display: inline-flex; align-items: center; gap: 4px;
+    }
+    .cli-chip:hover { opacity: 1; border-color: var(--border-strong); color: var(--text); }
+    .cli-chip.synced {
+      opacity: 1;
+      background: var(--status-done-bg); color: var(--status-done-fg);
+      border-color: rgba(52, 211, 153, 0.34);
+    }
+    .cli-chip.outdated {
+      opacity: 1;
+      background: var(--status-queued-bg); color: var(--status-queued-fg);
+      border-color: rgba(245, 158, 11, 0.36);
+    }
+    .cli-chip.unsupported {
+      opacity: 0.28; cursor: not-allowed; text-decoration: line-through;
+    }
+
+    /* 右侧详情与编辑器 */
+    .detail-pane {
+      background: var(--bg-raised); border: 1px solid var(--border);
+      border-radius: var(--radius-md); padding: 18px 20px;
+      display: flex; flex-direction: column; gap: 14px;
+    }
+    .field-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .field { display: flex; flex-direction: column; gap: 5px; }
+    .field span { font-size: 11.5px; color: var(--text-dim); font-weight: 500; }
+    .field input, .field textarea, .field select {
+      background: var(--bg-inset); border: 1px solid var(--border);
+      border-radius: var(--radius-sm); padding: 8px 10px;
+      color: var(--text); font-size: 12.5px; font-family: var(--font-ui); outline: 0;
+    }
+    .field textarea.mono, .field input.mono { font-family: var(--font-mono); font-size: 12px; }
+    .field input:focus, .field textarea:focus, .field select:focus { border-color: var(--accent); }
+
+    .phase2-box {
+      padding: 12px 14px; border-radius: var(--radius-md);
+      background: var(--bg-inset); border: 1px dashed var(--accent-border);
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .phase2-box header { display: flex; align-items: center; justify-content: space-between; font-size: 12.5px; font-weight: 600; }
+    .phase2-box p { font-size: 12px; color: var(--text-dim); }
+
+    /* CLI 高级诚实声明横幅 */
+    .scope-banner {
+      padding: 11px 14px; border-radius: var(--radius-md);
+      background: var(--bg-raised); border: 1px solid var(--border-strong);
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      font-size: 12.5px; color: var(--text-dim);
+    }
+
+    /* ---- 浮层：抽屉 / 弹窗 / Toast（唯一允许使用 --shadow-pop 的层级） ---- */
+    .backdrop {
+      position: fixed; inset: 0; z-index: 900;
+      background: rgba(5, 6, 10, 0.58); backdrop-filter: blur(4px);
+      display: none; align-items: center; justify-content: center;
+    }
+    .backdrop.open { display: flex; }
+    .modal {
+      width: min(540px, 92vw); max-height: 86vh; overflow-y: auto;
+      background: var(--bg-overlay); border: 1px solid var(--border-strong);
+      border-radius: var(--radius-lg); padding: 18px 20px;
+      box-shadow: var(--shadow-pop);
+      display: flex; flex-direction: column; gap: 14px;
+    }
+    .modal-head { display: flex; justify-content: space-between; align-items: center; }
+    .modal-head h3 { font-size: 15px; font-weight: 650; }
+    .modal-foot { display: flex; justify-content: flex-end; gap: 8px; padding-top: 6px; border-top: 1px solid var(--border); }
+
+    .drawer-backdrop {
+      position: fixed; inset: 0; z-index: 950;
+      background: rgba(5, 6, 10, 0.5); backdrop-filter: blur(3px);
+      display: none; justify-content: flex-end;
+    }
+    .drawer-backdrop.open { display: flex; }
+    .drawer {
+      width: min(490px, 94vw); height: 100%;
+      background: var(--bg-overlay); border-left: 1px solid var(--border-strong);
+      box-shadow: var(--shadow-pop);
+      display: flex; flex-direction: column;
+    }
+    .drawer-head {
+      padding: 15px 18px; border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between;
+    }
+    .drawer-body { flex: 1; overflow-y: auto; padding: 16px 18px; display: flex; flex-direction: column; gap: 16px; }
+
+    .toast {
+      position: fixed; right: 20px; bottom: 20px; z-index: 1200;
+      padding: 10px 14px; border-radius: var(--radius-md);
+      background: var(--bg-overlay); border: 1px solid var(--accent-border);
+      box-shadow: var(--shadow-pop); font-size: 12.5px;
+      opacity: 0; transform: translateY(10px); pointer-events: none;
+      transition: all 0.22s ease;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <!-- 顶部标题栏 -->
+    <header class="titlebar">
+      <div class="brand">
+        <span class="brand-mark">A</span>
+        <span>AgentDeck · 重构视觉基准原型</span>
+      </div>
+      <div class="proto-switcher" role="tablist" aria-label="原型视图切换">
+        <button type="button" class="active" data-top-view="automation">⚡ 自动化（剧本 + 智能值班）</button>
+        <button type="button" data-top-view="extensions">🧩 扩展（能力资产中心）</button>
+      </div>
+      <div class="titlebar-right">
+        <button type="button" class="btn sm" id="themeToggleBtn">☀ 切换浅色</button>
+      </div>
+    </header>
+
+    <div class="app-body">
+      <!-- 左侧极窄主导航（真实呈现两块重构入口在整体导航中的位置） -->
+      <aside class="rail">
+        <button type="button" class="rail-plus" title="新建任务">+</button>
+        <button type="button" class="rail-btn muted"><span>台</span><span>工作台</span></button>
+        <button type="button" class="rail-btn muted"><span>板</span><span>看板</span></button>
+        <div class="rail-divider"></div>
+        <button type="button" class="rail-btn muted"><span>区</span><span>工作区</span></button>
+        <button type="button" class="rail-btn muted"><span>Git</span><span>Git</span></button>
+        <button type="button" class="rail-btn muted"><span>队</span><span>Agent</span></button>
+        <button type="button" class="rail-btn active" data-top-view="automation"><span>⚡</span><span>自动化</span></button>
+        <button type="button" class="rail-btn" data-top-view="extensions"><span>🧩</span><span>扩展</span></button>
+        <div class="rail-bottom">
+          <button type="button" class="rail-btn muted"><span>额</span><span>订阅</span></button>
+          <button type="button" class="rail-btn muted"><span>⚙</span><span>设置</span></button>
+        </div>
+      </aside>
+
+      <!-- ===================================================================
+           视图一：自动化 · 任务剧本 & 智能值班（Playbooks & Patrols）
+           =================================================================== -->
+      <main class="main" id="view-automation">
+        <div class="page-header">
+          <div class="page-header-left">
+            <h1>⚡ 自动化</h1>
+            <span class="page-subtitle">一键复用高频工程剧本，或启用带 Git 变动门控与配额保护的智能后台值班</span>
+          </div>
+          <div class="page-header-actions">
+            <button type="button" class="btn" id="newPatrolBtn">+ 新建智能值班</button>
+            <button type="button" class="btn primary" id="newPlaybookBtn">+ 新建任务剧本</button>
+          </div>
+        </div>
+
+        <div class="seg-bar">
+          <div class="seg-tabs">
+            <button type="button" class="seg-tab active" data-auto-tab="playbooks">一键剧本 <span class="count-chip">4</span></button>
+            <button type="button" class="seg-tab" data-auto-tab="patrols">智能值班 <span class="count-chip">3</span></button>
+            <button type="button" class="seg-tab" data-auto-tab="runs">运行历史 <span class="count-chip" id="runsCountChip">5</span></button>
+          </div>
+          <span style="font-size:12px;color:var(--text-faint);padding-bottom:8px">⌘K 命令面板可直接搜剧本名一键触发</span>
+        </div>
+
+        <div class="page-content">
+          <!-- SUBTAB 1: 一键剧本 -->
+          <div id="auto-playbooks" style="display:flex;flex-direction:column;gap:16px">
+            <div class="section-head">
+              <h2>我的工程剧本（Playbooks）</h2>
+              <span>绑定工作区、指定领队/单兵与入参变量，告别反复复制长 Prompt</span>
+            </div>
+            <div class="playbook-grid" id="playbookGrid"></div>
+          </div>
+
+          <!-- SUBTAB 2: 智能值班 -->
+          <div id="auto-patrols" class="hidden" style="display:flex;flex-direction:column;gap:16px">
+            <div class="kpi-strip">
+              <div class="kpi-card"><span>启用中值班</span><strong id="kpiEnabled">2 <small>/ 3 项</small></strong></div>
+              <div class="kpi-card"><span>近 7 天零消耗跳过</span><strong style="color:var(--status-done-fg)">18 <small>次（Git 无变动）</small></strong></div>
+              <div class="kpi-card"><span>异常告警转 Issue</span><strong style="color:var(--status-queued-fg)">1 <small>项待处理</small></strong></div>
+              <div class="kpi-card"><span>配额熔断保护</span><strong style="color:var(--accent)">已守护 <small>≤15% 自动暂停</small></strong></div>
+            </div>
+            <div class="section-head">
+              <h2>智能后台值班（Smart Patrols）</h2>
+              <span>每项均强制绑定工作区 · 支持 Git 变动门控 · 异常才建 Issue 不污染看板</span>
+            </div>
+            <div class="patrol-list" id="patrolList"></div>
+          </div>
+
+          <!-- SUBTAB 3: 运行历史 -->
+          <div id="auto-runs" class="hidden" style="display:flex;flex-direction:column;gap:14px">
+            <div class="section-head">
+              <h2>运行历史与降噪日志</h2>
+              <span>含「仅写历史」与「无变动跳过」完整留痕，彻底消灭隐形黑洞</span>
+            </div>
+            <div class="run-list" id="runList"></div>
+          </div>
+        </div>
+      </main>
+
+      <!-- ===================================================================
+           视图二：扩展 · 能力资产中心（Capability Hub）
+           =================================================================== -->
+      <main class="main hidden" id="view-extensions">
+        <div class="page-header">
+          <div class="page-header-left">
+            <h1>🧩 扩展 · 能力资产中心</h1>
+            <button type="button" class="path-chip" id="openSharedDirBtn" title="打开共享能力库目录">📁 ~/.agentdeck</button>
+          </div>
+          <div class="page-header-actions">
+            <button type="button" class="btn" id="scanCliBtn">🔍 扫描本机 CLI 纳管</button>
+            <button type="button" class="btn primary" id="openSourcesDrawerBtn">🌐 扩展源管理 <span class="count-chip" style="background:rgba(255,255,255,0.18);color:#fff;border-color:transparent">3</span></button>
+          </div>
+        </div>
+
+        <div class="seg-bar">
+          <div class="seg-tabs">
+            <button type="button" class="seg-tab active" data-ext-tab="skills">技能（Skills） <span class="count-chip" id="skillCountChip">4</span></button>
+            <button type="button" class="seg-tab" data-ext-tab="mcp">MCP 工具 <span class="count-chip" id="mcpCountChip">3</span></button>
+            <button type="button" class="seg-tab" data-ext-tab="advanced">CLI 高级（Hooks &amp; 插件）</button>
+          </div>
+          <span style="font-size:12px;color:var(--text-faint);padding-bottom:8px">点击行内后端徽标即可实时同步 / 卸载 · 写前自动生成 .agentdeck-bak</span>
+        </div>
+
+        <div class="page-content">
+          <!-- EXT SUBTAB 1: 技能 -->
+          <div id="ext-skills" style="display:flex;flex-direction:column;gap:14px">
+            <!-- 双源发现区：我的扩展源 | skills.sh 在线搜索 -->
+            <section class="discover-panel">
+              <button type="button" class="discover-head" id="toggleDiscoverBtn">
+                <span class="discover-head-l">
+                  <strong id="discoverArrow">▾</strong>
+                  <strong>✨ 发现与在线安装技能</strong>
+                  <span class="badge accent">skills.sh 在线搜索 + 我的源</span>
+                </span>
+                <span style="font-size:12px;color:var(--text-faint)">收起 / 展开</span>
+              </button>
+              <div class="discover-body" id="discoverBody">
+                <div class="discover-toolbar">
+                  <div class="source-pills">
+                    <button type="button" class="active" data-disc-src="skillssh">skills.sh 在线目录</button>
+                    <button type="button" data-disc-src="myrepo">我的扩展源 (3)</button>
+                  </div>
+                  <label class="search-box">
+                    <span style="color:var(--text-faint)">🔎</span>
+                    <input type="text" id="discSearchInput" placeholder="搜索在线技能，如 react、playwright、rust、tdd…" />
+                  </label>
+                  <button type="button" class="btn sm" id="urlInstallDemoBtn">从 Git URL 直装</button>
+                </div>
+                <div class="discover-cards" id="discoverCards"></div>
+              </div>
+            </section>
+
+            <!-- 技能库左右双栏（行内 6 后端矩阵开关） -->
+            <div class="split-hub">
+              <div class="asset-list-pane">
+                <div class="asset-list-head">
+                  <strong style="font-size:12.5px">共享技能库（行内一键分发）</strong>
+                  <button type="button" class="btn sm" id="newSkillToastBtn">+ 新建</button>
+                </div>
+                <div id="skillList"></div>
+              </div>
+              <div class="detail-pane" id="skillDetailPane"></div>
+            </div>
+          </div>
+
+          <!-- EXT SUBTAB 2: MCP 工具 -->
+          <div id="ext-mcp" class="hidden" style="display:flex;flex-direction:column;gap:14px">
+            <div class="section-head">
+              <h2>MCP 服务器资产库</h2>
+              <div style="display:flex;gap:8px">
+                <button type="button" class="btn sm" id="pasteMcpJsonBtn">📋 粘贴 JSON 片段导入</button>
+                <button type="button" class="btn primary sm" id="newMcpToastBtn">+ 新建 MCP</button>
+              </div>
+            </div>
+            <div class="split-hub">
+              <div class="asset-list-pane">
+                <div class="asset-list-head">
+                  <strong style="font-size:12.5px">已纳管 MCP（点击徽标同步到全局 CLI）</strong>
+                  <span style="font-size:11px;color:var(--text-faint)">支持 5 后端</span>
+                </div>
+                <div id="mcpList"></div>
+              </div>
+              <div class="detail-pane" id="mcpDetailPane"></div>
+            </div>
+          </div>
+
+          <!-- EXT SUBTAB 3: CLI 高级（Hooks & 插件收拢诚实呈现） -->
+          <div id="ext-advanced" class="hidden" style="display:flex;flex-direction:column;gap:16px">
+            <div class="scope-banner">
+              <span><strong>能力范围透明说明：</strong>本分区管理底层 CLI 原生扩展——<b>Hooks</b> 当前适用于 <b>Claude Code / ZCode</b>；<b>插件安装启停</b> 完整支持 <b>Claude Code</b>，ZCode / Codex 为本地缓存盘点（AGY / OpenCode / DSH 暂不适用）。</span>
+              <span class="badge">CLI 原生高级层</span>
+            </div>
+
+            <div class="split-hub" style="grid-template-columns:1fr 1fr;min-height:auto">
+              <div class="detail-pane">
+                <div class="section-head">
+                  <h2>🪝 Hooks 钩子（事件命令）</h2>
+                  <button type="button" class="btn sm" id="hookTplBtn">+ 从预设模板新建</button>
+                </div>
+                <div class="asset-row" style="border:1px solid var(--border);border-radius:8px">
+                  <div class="asset-row-top">
+                    <div>
+                      <b>format-on-write</b>
+                      <small>PostToolUse (Edit|Write) · 自动运行 prettier 格式化</small>
+                    </div>
+                    <div class="cli-matrix">
+                      <span class="cli-chip synced">CC</span>
+                      <span class="cli-chip synced">ZC</span>
+                      <span class="cli-chip unsupported" title="Codex 暂不支持配置文件 Hooks">CX</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="asset-row" style="border:1px solid var(--border);border-radius:8px">
+                  <div class="asset-row-top">
+                    <div>
+                      <b>block-force-push</b>
+                      <small>PreToolUse (Bash) · 拦截 git push --force 高危命令</small>
+                    </div>
+                    <div class="cli-matrix">
+                      <span class="cli-chip synced">CC</span>
+                      <span class="cli-chip">ZC</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="detail-pane">
+                <div class="section-head">
+                  <h2>🔌 CLI 插件盘点与装卸</h2>
+                  <button type="button" class="btn sm" id="openSourcesFromPluginBtn">管理插件市场 →</button>
+                </div>
+                <div class="asset-row" style="border:1px solid var(--border);border-radius:8px">
+                  <div class="asset-row-top">
+                    <div>
+                      <b>chrome-devtools-plugin@official</b>
+                      <small>Claude Code · v1.4.0 · 浏览器调试与性能剖析</small>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:8px">
+                      <span class="badge ok">已启用</span>
+                      <button type="button" class="toggle on" aria-label="切换插件"></button>
+                    </div>
+                  </div>
+                </div>
+                <div class="asset-row" style="border:1px solid var(--border);border-radius:8px">
+                  <div class="asset-row-top">
+                    <div>
+                      <b>frontend-design@claude-plugins-official</b>
+                      <small>ZCode 本地缓存盘点 · v2.1.0（只读）</small>
+                    </div>
+                    <span class="badge">ZCode 盘点</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- 弹窗：运行一键剧本（带变量填充） -->
+  <div class="backdrop" id="playbookModal">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="pbModalTitle">运行剧本</h3>
+        <button type="button" class="btn ghost sm" id="closePbModal">✕</button>
+      </div>
+      <div class="field-grid">
+        <label class="field">
+          <span>目标工作区</span>
+          <select id="pbModalWorkspace">
+            <option>D:\agentdeck（当前激活工作区）</option>
+            <option>D:\my-saas-web</option>
+            <option>D:\unity-game-client</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>思考强度</span>
+          <select>
+            <option>跟随 Agent 默认（auto 动态分诊）</option>
+            <option>high（深度推理）</option>
+            <option>xhigh（架构级推演）</option>
+          </select>
+        </label>
+      </div>
+      <div id="pbModalVars" style="display:flex;flex-direction:column;gap:10px"></div>
+      <div class="modal-foot">
+        <button type="button" class="btn" id="cancelPbModal">取消</button>
+        <button type="button" class="btn primary" id="confirmPbRun">▶ 立即派发执行</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：扫描本机 CLI 反向纳管 -->
+  <div class="backdrop" id="scanModal">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>🔍 发现本机 CLI 未纳管资产</h3>
+        <button type="button" class="btn ghost sm" id="closeScanModal">✕</button>
+      </div>
+      <p style="font-size:12.5px;color:var(--text-dim)">已扫描 <code>~/.claude</code>、<code>~/.codex</code>、<code>~/.zcode</code>、<code>~/.agents</code>，发现以下尚未收入 AgentDeck 共享库的资产，可勾选一键纳管：</p>
+      <div style="display:flex;flex-direction:column;gap:8px">
+        <label style="display:flex;align-items:center;justify-content:space-between;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--bg-inset);cursor:pointer">
+          <span style="display:flex;align-items:center;gap:9px"><input type="checkbox" checked /><span><b>postgres-readonly</b> <small style="color:var(--text-dim);display:block">MCP (stdio) · 来自 ~/.claude.json</small></span></span>
+          <span class="badge accent">MCP</span>
+        </label>
+        <label style="display:flex;align-items:center;justify-content:space-between;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--bg-inset);cursor:pointer">
+          <span style="display:flex;align-items:center;gap:9px"><input type="checkbox" checked /><span><b>rust-unsafe-auditor</b> <small style="color:var(--text-dim);display:block">SKILL.md · 来自 ~/.codex/skills</small></span></span>
+          <span class="badge ok">技能</span>
+        </label>
+        <label style="display:flex;align-items:center;justify-content:space-between;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--bg-inset);cursor:pointer">
+          <span style="display:flex;align-items:center;gap:9px"><input type="checkbox" checked /><span><b>playwright-e2e</b> <small style="color:var(--text-dim);display:block">SKILL.md · 来自 ~/.agents/skills</small></span></span>
+          <span class="badge ok">技能</span>
+        </label>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" id="cancelScanModal">取消</button>
+        <button type="button" class="btn primary" id="confirmScanImport">一键纳管选中项 (3)</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：粘贴 MCP JSON 片段 -->
+  <div class="backdrop" id="mcpJsonModal">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>📋 粘贴标准 MCP JSON 片段快速导入</h3>
+        <button type="button" class="btn ghost sm" id="closeMcpJsonModal">✕</button>
+      </div>
+      <label class="field">
+        <span>直接粘贴 Claude Desktop / Cursor / 官方 README 里的 mcpServers JSON</span>
+        <textarea class="mono" rows="8">{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "<YOUR_TOKEN>" }
+    }
+  }
+}</textarea>
+      </label>
+      <div class="modal-foot">
+        <button type="button" class="btn" id="cancelMcpJsonModal">取消</button>
+        <button type="button" class="btn primary" id="confirmMcpJson">解析并写入共享库</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 右侧独立抽屉：扩展源管理（彻底从插件 tab 底下解放出来！） -->
+  <div class="drawer-backdrop" id="sourcesDrawer">
+    <div class="drawer">
+      <div class="drawer-head">
+        <div>
+          <strong style="font-size:14.5px">🌐 扩展源与仓库管理</strong>
+          <div style="font-size:11.5px;color:var(--text-dim)">同时为「技能发现」与「插件市场」提供统一数据层</div>
+        </div>
+        <button type="button" class="btn ghost sm" id="closeSourcesDrawer">✕</button>
+      </div>
+      <div class="drawer-body">
+        <div class="field">
+          <span>快速添加自定义 Git URL 或本地目录</span>
+          <div style="display:flex;gap:8px">
+            <input type="text" placeholder="https://github.com/owner/repo 或选择本地目录" style="flex:1" />
+            <button type="button" class="btn primary sm" id="addCustomSourceToast">添加并扫描</button>
+          </div>
+        </div>
+
+        <div class="section-head">
+          <h2>已登记扩展源 (3)</h2>
+          <button type="button" class="btn ghost sm" id="syncAllSourcesBtn">↻ 全部同步</button>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:8px">
+          <div class="playbook-card" style="padding:11px 13px;gap:6px">
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <b>Anthropic 官方 Skills</b>
+              <span class="badge ok">24 技能 · 2 小时前同步</span>
+            </div>
+            <small style="font-family:var(--font-mono);color:var(--text-faint);font-size:11px">github.com/anthropics/skills</small>
+          </div>
+          <div class="playbook-card" style="padding:11px 13px;gap:6px">
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <b>Superpowers 方法论合集</b>
+              <span class="badge ok">14 技能 · 昨天同步</span>
+            </div>
+            <small style="font-family:var(--font-mono);color:var(--text-faint);font-size:11px">github.com/obra/superpowers</small>
+          </div>
+          <div class="playbook-card" style="padding:11px 13px;gap:6px">
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <b>Claude 官方插件市场</b>
+              <span class="badge accent">290+ 插件 · 已注册</span>
+            </div>
+            <small style="font-family:var(--font-mono);color:var(--text-faint);font-size:11px">github.com/anthropics/claude-plugins-official</small>
+          </div>
+        </div>
+
+        <div class="section-head"><h2>精选推荐目录</h2><span>一键添加</span></div>
+        <div style="display:flex;flex-direction:column;gap:8px">
+          <div style="display:flex;justify-content:space-between;align-items:center;padding:10px 12px;border:1px solid var(--border);border-radius:8px;background:var(--bg-inset)">
+            <div><b style="font-size:12.5px">MCP 官方参考服务器</b><div style="font-size:11.5px;color:var(--text-dim)">Filesystem / SQLite / GitHub 参考实现</div></div>
+            <button type="button" class="btn sm" onclick="showToast('已添加扩展源「MCP 官方参考服务器」')">+ 添加</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    // ---- Toast ----
+    let toastTimer = 0;
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.add('show');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.remove('show'), 2600);
+    }
+
+    // ---- 顶层视图切换（自动化 ⇄ 扩展） & 主题切换 ----
+    function switchTopView(view) {
+      document.getElementById('view-automation').classList.toggle('hidden', view !== 'automation');
+      document.getElementById('view-extensions').classList.toggle('hidden', view !== 'extensions');
+      document.querySelectorAll('[data-top-view]').forEach((b) => b.classList.toggle('active', b.dataset.topView === view));
+    }
+    document.querySelectorAll('[data-top-view]').forEach((btn) => {
+      btn.addEventListener('click', () => switchTopView(btn.dataset.topView));
+    });
+    const themeBtn = document.getElementById('themeToggleBtn');
+    themeBtn.addEventListener('click', () => {
+      const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+      document.documentElement.dataset.theme = next;
+      themeBtn.textContent = next === 'dark' ? '☀ 切换浅色' : '🌙 切换暗色';
+    });
+
+    // ---- 自动化分段切换 ----
+    document.querySelectorAll('[data-auto-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset.autoTab;
+        document.querySelectorAll('[data-auto-tab]').forEach((b) => b.classList.toggle('active', b === btn));
+        ['playbooks', 'patrols', 'runs'].forEach((id) => {
+          document.getElementById(`auto-${id}`).classList.toggle('hidden', id !== tab);
+        });
+      });
+    });
+
+    // ---- 扩展分段切换 ----
+    document.querySelectorAll('[data-ext-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset.extTab;
+        document.querySelectorAll('[data-ext-tab]').forEach((b) => b.classList.toggle('active', b === btn));
+        ['skills', 'mcp', 'advanced'].forEach((id) => {
+          document.getElementById(`ext-${id}`).classList.toggle('hidden', id !== tab);
+        });
+      });
+    });
+
+    // =========================================================================
+    // 自动化模拟数据与交互
+    // =========================================================================
+    const PLAYBOOKS = [
+      {
+        id: 'pb1', name: '发版前全量门禁与发布说明', pinned: true,
+        desc: '自动核对 typecheck、smoke:stage6、设计令牌基线与近期 git commit，输出可直接用于 ship 的版本变更摘要。',
+        workdir: '跟随当前工作区', agent: '领队 · N基米 (agy)',
+        vars: [{ key: 'target_version', label: '目标版本号', placeholder: '例如 v0.42.0' }, { key: 'focus', label: '重点核验模块', placeholder: '自动化 / 扩展 / 开屏' }]
+      },
+      {
+        id: 'pb2', name: '近期代码改动风险深度审计', pinned: true,
+        desc: '对比基准分支的完整 diff，逐项排查竞态条件、凭据泄露风险、跨进程 import 边界与 smoke 直连测试面破坏。',
+        workdir: 'D:\\agentdeck', agent: 'Astra大人 (codex)',
+        vars: [{ key: 'base_ref', label: '对比基准分支/Commit', placeholder: 'origin/main' }]
+      },
+      {
+        id: 'pb3', name: '大重构前 3 视角脑内会诊', pinned: false,
+        desc: '召唤架构师 + 红队审查 + 性能专家进行两轮只读交叉质询，收敛出无隐患重构方案文档。',
+        workdir: '跟随当前工作区', agent: '领队 · N基米 (agy)',
+        vars: [{ key: 'topic', label: '会诊议题', placeholder: '描述要重构的模块与核心取舍' }]
+      },
+      {
+        id: 'pb4', name: '文档与真实实现漂移同步', pinned: false,
+        desc: '对照最新代码与 docs/ARCHITECTURE.md、API.md、INVENTORY.md，定位所有过时章节并生成修补列表。',
+        workdir: 'D:\\agentdeck', agent: 'DeepSeek (dsh)',
+        vars: []
+      }
+    ];
+
+    const PATROLS = [
+      {
+        id: 'pt1', name: '主分支安全与测试面守护巡检', enabled: true,
+        prompt: '检查上次巡检以来的新增提交，确认无硬编码密钥、无破坏 smoke 直连导出、且未引入设计令牌违例。',
+        workdir: 'D:\\agentdeck', agent: 'Astra大人 (codex)',
+        schedule: '每 60 分钟', gate: '仅 Git 新提交触发', quota: '余量≤15% 熔断', output: '仅异常建 Issue',
+        nextRun: '今天 14:00', history: ['skip','skip','ok','skip','alert','skip','ok']
+      },
+      {
+        id: 'pt2', name: '每日晨间 Git 站会简报', enabled: true,
+        prompt: '汇总过去 24 小时全部工作区分支的合入提交、未合入 worktree 与待关注 Issue，生成精简晨报。',
+        workdir: 'D:\\agentdeck', agent: 'DeepSeek (dsh)',
+        schedule: '工作日 09:30', gate: 'HEAD 或工作区改动', quota: '余量≤15% 熔断', output: '仅写入历史',
+        nextRun: '明天 09:30', history: ['ok','ok','skip','ok','ok','skip','ok']
+      },
+      {
+        id: 'pt3', name: '多仓依赖与锁文件漂移体检', enabled: false,
+        prompt: '检查关键依赖漏洞公告与构建脚手架告警，有高危变更时产出修复建议 Issue。',
+        workdir: 'D:\\my-saas-web', agent: 'H基米 (agy)',
+        schedule: '每日 22:00', gate: '仅 Git 新提交触发', quota: '余量≤20% 熔断', output: '仅异常建 Issue',
+        nextRun: '已暂停', history: ['skip','skip','ok','skip','skip','skip','ok']
+      }
+    ];
+
+    const RUNS = [
+      { status: 'alert', badge: '⚠ 异常告警', cls: 'warn', name: '主分支安全与测试面守护巡检', time: '12 分钟前 · 48s', summary: '检测到 1 处新增内联十六进制色值未走 tokens.css，已自动创建 Issue AD-147 并发送桌面提醒。', link: '打开 AD-147 →' },
+      { status: 'skip', badge: '○ 无变动跳过', cls: '', name: '主分支安全与测试面守护巡检', time: '1 小时前 · 0.02s', summary: 'HEAD 仍为 85f8d2e（与上次巡检一致），Git 变动门控拦截生效 · 零 Token 消耗。', link: '' },
+      { status: 'ok', badge: '✓ 巡检通过', cls: 'ok', name: '每日晨间 Git 站会简报', time: '今天 09:30 · 21s', summary: '昨夜共合入 3 个提交（内置 Git 工作台阶段 3 + Agent 设计工作台），无遗留冲突 worktree。', link: '查看完整日志' },
+      { status: 'quota', badge: '⏸ 配额熔断', cls: 'violet', name: '多仓依赖与锁文件漂移体检', time: '昨天 22:00 · 0s', summary: '检测到 agy 订阅 5h 窗口余量 12%（低于 20% 护栏），已自动跳过本次值班。', link: '' },
+      { status: 'ok', badge: '▶ 剧本完成', cls: 'accent', name: '发版前全量门禁与发布说明', time: '昨天 18:12 · 1m 42s', summary: 'v0.41.0 全量校验通过，已产出 RELEASE-NOTES 供 ship 使用。', link: '打开 AD-139 →' }
+    ];
+
+    let activePlaybook = null;
+    function renderPlaybooks() {
+      const grid = document.getElementById('playbookGrid');
+      grid.innerHTML = PLAYBOOKS.map((pb) => `
+        <article class="playbook-card">
+          <div class="pb-top">
+            <div class="pb-title">
+              <strong>${pb.pinned ? '★ ' : ''}${pb.name}</strong>
+              <p>${pb.desc}</p>
+            </div>
+          </div>
+          <div class="pb-meta">
+            <span class="badge mono">📁 ${pb.workdir}</span>
+            <span class="badge accent">🤖 ${pb.agent}</span>
+          </div>
+          ${pb.vars.length ? `<div class="pb-vars"><span>入参：</span>${pb.vars.map((v) => `<code>{{${v.key}}}</code>`).join('')}</div>` : `<div class="pb-vars"><span>免填参 · 点击即跑</span></div>`}
+          <div class="pb-foot">
+            <button type="button" class="btn ghost sm" onclick="showToast('打开剧本「${pb.name}」编辑器')">编辑</button>
+            <button type="button" class="btn primary sm" data-run-pb="${pb.id}">▶ 运行剧本</button>
+          </div>
+        </article>
+      `).join('');
+      grid.querySelectorAll('[data-run-pb]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const pb = PLAYBOOKS.find((x) => x.id === btn.dataset.runPb);
+          if (!pb) return;
+          if (!pb.vars.length) { showToast(`已按剧本「${pb.name}」派发新任务！`); return; }
+          activePlaybook = pb;
+          document.getElementById('pbModalTitle').textContent = `▶ 运行剧本 · ${pb.name}`;
+          document.getElementById('pbModalVars').innerHTML = pb.vars.map((v) => `
+            <label class="field">
+              <span>${v.label}（<code>{{${v.key}}}</code>）</span>
+              <input type="text" placeholder="${v.placeholder}" />
+            </label>
+          `).join('');
+          document.getElementById('playbookModal').classList.add('open');
+        });
+      });
+    }
+
+    function renderPatrols() {
+      const list = document.getElementById('patrolList');
+      document.getElementById('kpiEnabled').innerHTML = `${PATROLS.filter((p) => p.enabled).length} <small>/ ${PATROLS.length} 项</small>`;
+      list.innerHTML = PATROLS.map((pt) => `
+        <article class="patrol-row ${pt.enabled ? '' : 'paused'}">
+          <div class="patrol-main">
+            <div class="patrol-title-row">
+              <strong>${pt.name}</strong>
+              <span class="badge mono">🕒 ${pt.schedule}</span>
+              <span class="badge mono">📁 ${pt.workdir}</span>
+              <span class="badge">${pt.agent}</span>
+            </div>
+            <div class="patrol-prompt">${pt.prompt}</div>
+            <div class="patrol-guards">
+              <span class="badge ok">🌿 ${pt.gate}</span>
+              <span class="badge violet">🛡 ${pt.quota}</span>
+              <span class="badge accent">📣 ${pt.output}</span>
+            </div>
+          </div>
+          <div class="patrol-right">
+            <div class="sparkline" title="最近 7 次：绿=通过 / 琥珀=告警建Issue / 灰=无变动零消耗跳过">
+              <div class="sparkline-dots">${pt.history.map((s) => `<span class="s-dot ${s}"></span>`).join('')}</div>
+              <small>下次：${pt.enabled ? pt.nextRun : '已暂停'}</small>
+            </div>
+            <button type="button" class="toggle ${pt.enabled ? 'on' : ''}" data-toggle-pt="${pt.id}" aria-label="启停值班"></button>
+            <button type="button" class="btn sm" data-run-pt="${pt.id}" title="手动运行（忽略无变动跳过）">▶</button>
+            <button type="button" class="btn ghost sm" onclick="showToast('编辑值班「${pt.name}」：改间隔将即时重算下次触发时刻')">编辑</button>
+          </div>
+        </article>
+      `).join('');
+
+      list.querySelectorAll('[data-toggle-pt]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const pt = PATROLS.find((x) => x.id === btn.dataset.togglePt);
+          if (!pt) return;
+          pt.enabled = !pt.enabled;
+          renderPatrols();
+          showToast(`${pt.enabled ? '已启用' : '已暂停'}值班「${pt.name}」`);
+        });
+      });
+      list.querySelectorAll('[data-run-pt]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const pt = PATROLS.find((x) => x.id === btn.dataset.runPt);
+          if (!pt) return;
+          pt.history = [...pt.history.slice(1), 'run'];
+          RUNS.unshift({ status: 'run', badge: '● 执行中', cls: 'run', name: pt.name, time: '刚刚 · 手动触发', summary: '正在执行巡检任务（本次手动运行已绕过 Git 无变动跳过）…', link: '查看实时进度 →' });
+          renderPatrols(); renderRuns();
+          showToast(`已立即启动值班「${pt.name}」`);
+        });
+      });
+    }
+
+    function renderRuns() {
+      document.getElementById('runsCountChip').textContent = String(RUNS.length);
+      document.getElementById('runList').innerHTML = RUNS.map((r) => `
+        <article class="run-row">
+          <div><span class="badge ${r.cls}">${r.badge}</span></div>
+          <div class="run-row-body">
+            <strong>${r.name}</strong>
+            <p>${r.summary}</p>
+            <div class="run-row-meta"><span>${r.time}</span></div>
+          </div>
+          <div>${r.link ? `<button type="button" class="btn sm" onclick="showToast('跳转到 ${r.link}')">${r.link}</button>` : ''}</div>
+        </article>
+      `).join('');
+    }
+
+    // =========================================================================
+    // 扩展（能力资产中心）模拟数据与交互
+    // =========================================================================
+    const SKILL_TARGETS = [
+      { id: 'claude', short: 'CC', label: 'Claude Code (~/.claude/skills)' },
+      { id: 'zcode', short: 'ZC', label: 'ZCode (~/.zcode/skills)' },
+      { id: 'codex', short: 'CX', label: 'Codex (~/.codex/skills)' },
+      { id: 'agy', short: 'AGY', label: 'Antigravity (~/.gemini/…)' },
+      { id: 'opencode', short: 'OC', label: 'OpenCode (~/.config/opencode/skills)' },
+      { id: 'agents', short: '共享', label: '跨工具标准位 (~/.agents/skills)' }
+    ];
+
+    const SKILLS = [
+      {
+        name: 'frontend-a11y-audit', desc: '基于 web.dev 规范的键盘导航、ARIA 与对比度无障碍审计',
+        updated: '2 小时前', body: '# Frontend A11y Audit\n\n检查页面语义化标签、焦点陷阱、键盘可达性与色彩对比度…',
+        states: { claude: 'synced', zcode: 'synced', codex: 'outdated', agy: 'synced', opencode: 'missing', agents: 'synced' }
+      },
+      {
+        name: 'systematic-debugging', desc: '先复现定位根因、再做最小验证修复的系统化调试方法论',
+        updated: '昨天', body: '# Systematic Debugging\n\n禁止靠猜改代码：先构造最小复现，再二分隔离…',
+        states: { claude: 'synced', zcode: 'synced', codex: 'synced', agy: 'synced', opencode: 'synced', agents: 'synced' }
+      },
+      {
+        name: 'electron-perf-profiler', desc: 'Electron 主进程/渲染层内存泄漏与启动冷链耗时定位清单',
+        updated: '3 天前', body: '# Electron Perf Profiler\n\n核查 DOM 节点滞留、视频解码器释放与 IPC 批处理…',
+        states: { claude: 'synced', zcode: 'missing', codex: 'missing', agy: 'synced', opencode: 'missing', agents: 'missing' }
+      },
+      {
+        name: 'sql-migration-guard', desc: '零停机数据库迁移与回滚脚本审查规范',
+        updated: '5 天前', body: '# SQL Migration Guard\n\n严禁在主表直接加无默认值的 NOT NULL 列…',
+        states: { claude: 'missing', zcode: 'synced', codex: 'synced', agy: 'missing', opencode: 'missing', agents: 'synced' }
+      }
+    ];
+    let selectedSkill = SKILLS[0].name;
+
+    const DISCOVER_DATA = {
+      skillssh: [
+        { id: 'd1', name: 'react-best-practices', owner: 'vercel-labs/agent-skills', installs: '48.2k', desc: 'React 19 渲染性能、Suspense 边界与防瀑布请求官方最佳实践。', imported: false },
+        { id: 'd2', name: 'playwright-browser-qa', owner: 'microsoft/playwright-skills', installs: '31.5k', desc: '端到端页面巡检、截屏回归与网络请求断言自动化技能。', imported: false },
+        { id: 'd3', name: 'systematic-debugging', owner: 'obra/superpowers', installs: '27.9k', desc: '先定位根因再落修复的工程级调试 SOP。', imported: true }
+      ],
+      myrepo: [
+        { id: 'r1', name: 'docx-redline-editor', owner: 'Anthropic 官方 Skills', installs: '本地已克隆', desc: '保留修订痕迹的 Word 文档结构化编辑工作流。', imported: false },
+        { id: 'r2', name: 'brainstorming-spec', owner: 'Superpowers 方法论合集', installs: '本地已克隆', desc: '开工前逐项澄清需求边界与架构取舍的结构化引导。', imported: false }
+      ]
+    };
+    let activeDiscSource = 'skillssh';
+
+    const MCP_TARGETS = [
+      { id: 'claude', short: 'CC' },
+      { id: 'zcode', short: 'ZC' },
+      { id: 'codex', short: 'CX' },
+      { id: 'agy', short: 'AGY' },
+      { id: 'opencode', short: 'OC' }
+    ];
+
+    const MCPS = [
+      {
+        name: 'chrome-devtools', desc: '实时控制本机 Chrome 进行页面诊断、DOM 截图、网络与 LCP 剖析',
+        type: 'stdio', command: 'npx', args: '-y\nchrome-devtools-mcp@latest', env: '',
+        states: { claude: 'synced', zcode: 'synced', codex: 'missing', agy: 'synced', opencode: 'missing' },
+        attachedAgents: ['前端重构专员', 'QA 验收专家']
+      },
+      {
+        name: 'filesystem-docs', desc: '受控只读访问外部设计规范与产品文档目录',
+        type: 'stdio', command: 'npx', args: '-y\n@modelcontextprotocol/server-filesystem\nD:\\ProductSpecs', env: '',
+        states: { claude: 'synced', zcode: 'outdated', codex: 'synced', agy: 'missing', opencode: 'missing' },
+        attachedAgents: ['领队 · N基米']
+      },
+      {
+        name: 'linear-issue-bridge', desc: '远端 HTTP MCP · 同步外部团队工单与发版状态',
+        type: 'http', command: '', args: '', url: 'https://mcp.linear.app/sse', env: 'Authorization=Bearer ••••••••',
+        states: { claude: 'synced', zcode: 'missing', codex: 'unsupported', agy: 'synced', opencode: 'synced' },
+        attachedAgents: ['领队 · N基米', '发版助手']
+      }
+    ];
+    let selectedMcp = MCPS[0].name;
+
+    function renderDiscover() {
+      const q = (document.getElementById('discSearchInput').value || '').trim().toLowerCase();
+      const items = DISCOVER_DATA[activeDiscSource].filter((x) => !q || `${x.name} ${x.desc} ${x.owner}`.toLowerCase().includes(q));
+      document.getElementById('discoverCards').innerHTML = items.map((item) => `
+        <article class="d-card">
+          <div class="d-card-head">
+            <b>${item.name}</b>
+            <span class="badge mono">${item.installs}</span>
+          </div>
+          <span class="badge" style="align-self:flex-start">${item.owner}</span>
+          <p>${item.desc}</p>
+          <div class="d-card-foot">
+            <button type="button" class="btn ghost sm" onclick="showToast('已在外部浏览器打开 ${item.owner} README')">查看 README ↗</button>
+            ${item.imported
+              ? `<span class="badge ok">✓ 已导入</span>`
+              : `<button type="button" class="btn primary sm" data-import-disc="${item.id}">↓ 一键导入</button>`}
+          </div>
+        </article>
+      `).join('') || `<p style="font-size:12.5px;color:var(--text-faint)">没有匹配的技能。</p>`;
+
+      document.querySelectorAll('[data-import-disc]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const item = DISCOVER_DATA[activeDiscSource].find((x) => x.id === btn.dataset.importDisc);
+          if (!item) return;
+          item.imported = true;
+          SKILLS.unshift({
+            name: item.name, desc: item.desc, updated: '刚刚导入',
+            body: `# ${item.name}\n\n导入自 ${item.owner}。`,
+            states: { claude: 'missing', zcode: 'missing', codex: 'missing', agy: 'missing', opencode: 'missing', agents: 'synced' }
+          });
+          selectedSkill = item.name;
+          renderDiscover(); renderSkills();
+          showToast(`已从 ${activeDiscSource === 'skillssh' ? 'skills.sh' : '扩展源'} 导入「${item.name}」到共享库！`);
+        });
+      });
+    }
+
+    function renderSkills() {
+      document.getElementById('skillCountChip').textContent = String(SKILLS.length);
+      const list = document.getElementById('skillList');
+      list.innerHTML = SKILLS.map((sk) => `
+        <div class="asset-row ${sk.name === selectedSkill ? 'active' : ''}" data-select-skill="${sk.name}">
+          <div class="asset-row-top">
+            <div>
+              <b>${sk.name}</b>
+              <small>${sk.desc}</small>
+            </div>
+            <span style="font-size:11px;color:var(--text-faint);white-space:nowrap">${sk.updated}</span>
+          </div>
+          <div class="cli-matrix">
+            ${SKILL_TARGETS.map((t) => {
+              const st = sk.states[t.id] || 'missing';
+              return `<button type="button" class="cli-chip ${st}" data-skill-toggle="${sk.name}|${t.id}" title="${t.label} · 当前：${st === 'synced' ? '已同步（点击卸载）' : st === 'outdated' ? '有新版本（点击重新同步）' : '未同步（点击安装）'}">${t.short}${st === 'outdated' ? ' ↻' : ''}</button>`;
+            }).join('')}
+          </div>
+        </div>
+      `).join('');
+
+      list.querySelectorAll('[data-select-skill]').forEach((row) => {
+        row.addEventListener('click', (e) => {
+          if (e.target.closest('[data-skill-toggle]')) return;
+          selectedSkill = row.dataset.selectSkill;
+          renderSkills();
+        });
+      });
+      list.querySelectorAll('[data-skill-toggle]').forEach((chip) => {
+        chip.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const [name, tid] = chip.dataset.skillToggle.split('|');
+          const sk = SKILLS.find((x) => x.name === name);
+          if (!sk) return;
+          const prev = sk.states[tid];
+          sk.states[tid] = prev === 'synced' ? 'missing' : 'synced';
+          renderSkills();
+          showToast(`${sk.states[tid] === 'synced' ? '已同步' : '已卸载'}「${name}」→ ${tid.toUpperCase()}`);
+        });
+      });
+
+      const cur = SKILLS.find((x) => x.name === selectedSkill) || SKILLS[0];
+      document.getElementById('skillDetailPane').innerHTML = `
+        <div class="section-head">
+          <h2>编辑技能 · ${cur.name}</h2>
+          <div style="display:flex;gap:8px">
+            <button type="button" class="btn sm" onclick="showToast('已一键同步「${cur.name}」到全部 6 个目标')">全部同步</button>
+            <button type="button" class="btn primary sm" onclick="showToast('已保存 ~/.agentdeck/skills/${cur.name}/SKILL.md')">保存</button>
+          </div>
+        </div>
+        <div class="field-grid">
+          <label class="field"><span>技能名（目录名）</span><input class="mono" value="${cur.name}" /></label>
+          <label class="field"><span>简短描述（写入 frontmatter）</span><input value="${cur.desc}" /></label>
+        </div>
+        <label class="field"><span>SKILL.md 正文</span><textarea class="mono" rows="8">${cur.body}</textarea></label>
+      `;
+    }
+
+    function renderMcps() {
+      document.getElementById('mcpCountChip').textContent = String(MCPS.length);
+      const list = document.getElementById('mcpList');
+      list.innerHTML = MCPS.map((m) => `
+        <div class="asset-row ${m.name === selectedMcp ? 'active' : ''}" data-select-mcp="${m.name}">
+          <div class="asset-row-top">
+            <div>
+              <b>${m.name}</b>
+              <small>${m.desc}</small>
+            </div>
+            <span class="badge mono">${m.type}</span>
+          </div>
+          <div class="cli-matrix">
+            ${MCP_TARGETS.map((t) => {
+              const st = m.states[t.id] || 'missing';
+              return `<button type="button" class="cli-chip ${st}" data-mcp-toggle="${m.name}|${t.id}" ${st === 'unsupported' ? 'disabled' : ''}>${t.short}${st === 'outdated' ? ' ↻' : ''}</button>`;
+            }).join('')}
+            ${m.attachedAgents.length ? `<span class="badge accent" style="margin-left:auto">按需挂给 ${m.attachedAgents.length} 个 Agent</span>` : ''}
+          </div>
+        </div>
+      `).join('');
+
+      list.querySelectorAll('[data-select-mcp]').forEach((row) => {
+        row.addEventListener('click', (e) => {
+          if (e.target.closest('[data-mcp-toggle]')) return;
+          selectedMcp = row.dataset.selectMcp;
+          renderMcps();
+        });
+      });
+      list.querySelectorAll('[data-mcp-toggle]').forEach((chip) => {
+        chip.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const [name, tid] = chip.dataset.mcpToggle.split('|');
+          const m = MCPS.find((x) => x.name === name);
+          if (!m || m.states[tid] === 'unsupported') return;
+          m.states[tid] = m.states[tid] === 'synced' ? 'missing' : 'synced';
+          renderMcps();
+          showToast(`${m.states[tid] === 'synced' ? '已写入' : '已移除'} ${tid.toUpperCase()} 配置中的 MCP「${name}」（已生成 .agentdeck-bak）`);
+        });
+      });
+
+      const cur = MCPS.find((x) => x.name === selectedMcp) || MCPS[0];
+      document.getElementById('mcpDetailPane').innerHTML = `
+        <div class="section-head">
+          <h2>MCP 定义 · ${cur.name}</h2>
+          <div style="display:flex;gap:8px">
+            <button type="button" class="btn sm" id="probeMcpBtn">⚡ 探测连通性</button>
+            <button type="button" class="btn primary sm" onclick="showToast('已保存 ~/.agentdeck/mcp/${cur.name}.mcp.json')">保存</button>
+          </div>
+        </div>
+        <div class="field-grid">
+          <label class="field"><span>名称</span><input class="mono" value="${cur.name}" /></label>
+          <label class="field"><span>传输类型</span><input class="mono" value="${cur.type}" readonly /></label>
+        </div>
+        ${cur.type === 'stdio'
+          ? `<div class="field-grid"><label class="field"><span>command</span><input class="mono" value="${cur.command}" /></label><label class="field"><span>args（每行一项）</span><textarea class="mono" rows="3">${cur.args}</textarea></label></div>`
+          : `<label class="field"><span>Endpoint URL</span><input class="mono" value="${cur.url}" /></label>`}
+        <div class="phase2-box">
+          <header>
+            <span>🎯 会话级按需装配（衔接 Agent Studio · 告别全局塞满 MCP 撑爆上下文）</span>
+            <span class="badge accent">Claude / AGY / Codex 原生支持</span>
+          </header>
+          <p>除全局同步到 CLI 外，本 MCP 已被按需绑定给以下角色——仅在这些 Agent 执行会话时通过临时配置零污染注入：</p>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            ${cur.attachedAgents.map((a) => `<span class="badge accent">🤖 ${a}</span>`).join('')}
+            <button type="button" class="btn ghost sm" onclick="showToast('可在 Agent 设计工作台「能力装配」中勾选绑定')">+ 关联更多 Agent</button>
+          </div>
+        </div>
+      `;
+      document.getElementById('probeMcpBtn').addEventListener('click', () => {
+        showToast(`探测成功：${cur.name} 响应 142ms · 暴露 14 个工具（环境变量密钥已脱敏）`);
+      });
+    }
+
+    // ---- 绑定各类抽屉/弹窗与发现折叠 ----
+    document.getElementById('toggleDiscoverBtn').addEventListener('click', () => {
+      const body = document.getElementById('discoverBody');
+      const open = body.classList.toggle('hidden');
+      document.getElementById('discoverArrow').textContent = open ? '▸' : '▾';
+    });
+    document.querySelectorAll('[data-disc-src]').forEach((b) => {
+      b.addEventListener('click', () => {
+        activeDiscSource = b.dataset.discSrc;
+        document.querySelectorAll('[data-disc-src]').forEach((x) => x.classList.toggle('active', x === b));
+        renderDiscover();
+      });
+    });
+    document.getElementById('discSearchInput').addEventListener('input', renderDiscover);
+
+    const bindModal = (id, openIds, closeIds) => {
+      const el = document.getElementById(id);
+      openIds.forEach((oid) => document.getElementById(oid)?.addEventListener('click', () => el.classList.add('open')));
+      closeIds.forEach((cid) => document.getElementById(cid)?.addEventListener('click', () => el.classList.remove('open')));
+      el.addEventListener('click', (e) => { if (e.target === el) el.classList.remove('open'); });
+    };
+    bindModal('playbookModal', [], ['closePbModal', 'cancelPbModal']);
+    document.getElementById('confirmPbRun').addEventListener('click', () => {
+      document.getElementById('playbookModal').classList.remove('open');
+      showToast(`已派发剧本「${activePlaybook?.name ?? ''}」到工作台执行！`);
+    });
+
+    bindModal('scanModal', ['scanCliBtn'], ['closeScanModal', 'cancelScanModal']);
+    document.getElementById('confirmScanImport').addEventListener('click', () => {
+      document.getElementById('scanModal').classList.remove('open');
+      showToast('已反向纳管 3 项本机 CLI 资产到 ~/.agentdeck！');
+    });
+
+    bindModal('mcpJsonModal', ['pasteMcpJsonBtn'], ['closeMcpJsonModal', 'cancelMcpJsonModal']);
+    document.getElementById('confirmMcpJson').addEventListener('click', () => {
+      document.getElementById('mcpJsonModal').classList.remove('open');
+      showToast('已解析 JSON 片段并保存 MCP「github」到共享库！');
+    });
+
+    bindModal('sourcesDrawer', ['openSourcesDrawerBtn', 'openSourcesFromPluginBtn'], ['closeSourcesDrawer']);
+    document.getElementById('syncAllSourcesBtn').addEventListener('click', () => showToast('3 个扩展源已全部拉取至最新提交'));
+    document.getElementById('addCustomSourceToast').addEventListener('click', () => showToast('已校验 URL 并开始克隆扫描资产'));
+    document.getElementById('openSharedDirBtn').addEventListener('click', () => showToast('已在资源管理器打开 ~/.agentdeck'));
+    document.getElementById('newPlaybookBtn').addEventListener('click', () => showToast('打开「新建任务剧本」向导（支持 {{变量}} 占位符）'));
+    document.getElementById('newPatrolBtn').addEventListener('click', () => showToast('打开「新建智能值班」表单（工作区必填 + Git 门控 + 配额熔断）'));
+    document.getElementById('urlInstallDemoBtn').addEventListener('click', () => showToast('弹出 Git URL 直装输入框，一步完成克隆+导入技能'));
+    document.getElementById('newSkillToastBtn').addEventListener('click', () => showToast('新建空白 SKILL.md 草稿'));
+    document.getElementById('newMcpToastBtn').addEventListener('click', () => showToast('新建空白 MCP 定义草稿'));
+    document.getElementById('hookTplBtn').addEventListener('click', () => showToast('弹出常用 Hook 模板库（格式化 / 防强推 / 单测门禁）'));
+
+    // 首次渲染
+    renderPlaybooks();
+    renderPatrols();
+    renderRuns();
+    renderDiscover();
+    renderSkills();
+    renderMcps();
+  </script>
+</body>
+</html>
