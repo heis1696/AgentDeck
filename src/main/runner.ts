@@ -870,6 +870,8 @@ export class TaskRunner {
   private onContinue: ContinueHandler | null = null
   private onConsult: ConsultHandler | null = null
   private onInvestigate: InvestigateHandler | null = null
+  /** 标记由 createInvestigateHandler 构造的生产处理器，使同回合多项只读调查可批量建单并真正并行等待 */
+  private readonly investigateBatchWait = new WeakMap<InvestigateHandler, ChildWaitTuning>()
   /** 阶段接力处理器（主进程接 createTask：同 issue 新 run、新会话硬切） */
   attachContinue(handler: ContinueHandler) {
     this.onContinue = handler
@@ -1062,51 +1064,108 @@ export class TaskRunner {
   }
   /** 生产调查处理器（index.ts 接线；smoke 经 wait 注入调参）：建只读调查子单 → 经统一子任务等待原语
    *  等其终态 → 带类型回执。不设固定时限：子单在推进就一直等；等待期间让出调度槽（挂起态 investigating）
-   *  并按心跳把「仍在等」落到领队时间线。触顶或子单失败一律如实回执，绝不伪装成调查报告。 */
+   *  并按心跳把「仍在等」落到领队时间线。触顶或子单失败一律如实回执，绝不伪装成调查报告。
+   *  同回合存在多项调查时，completeInvestigates 走 runInvestigateBatch 一次性建单并并行等待。 */
   createInvestigateHandler(wait: ChildWaitTuning = {}): InvestigateHandler {
-    return async ({ sourceTaskId, call, depth }) => {
-      if (depth >= 1) return { kind: 'failed', text: '调查深度已达上限；请基于已有信息判断。' }
+    const handler: InvestigateHandler = async ({ sourceTaskId, call, depth }) => {
+      const [receipt] = await this.runInvestigateBatch(sourceTaskId, [call], depth, wait)
+      return receipt ?? null
+    }
+    this.investigateBatchWait.set(handler, wait)
+    return handler
+  }
+
+  /** 同回合多项只读调查批量执行：一次性全部建单入队（避免第 2 单苦等第 1 单结束才创建与串行执行），
+   *  再经单次 waitForChildTasks 统一挂起让位（waitingCount 如实反映全部在途数）并按原序汇总回执。 */
+  private async runInvestigateBatch(
+    sourceTaskId: string,
+    calls: readonly InvestigateCall[],
+    depth: number,
+    wait: ChildWaitTuning = {}
+  ): Promise<Array<InvestigateReceipt | null>> {
+    const results: Array<InvestigateReceipt | null> = new Array(calls.length).fill(null)
+    const spawned: Array<{ index: number; call: InvestigateCall; child: Task }> = []
+    for (let i = 0; i < calls.length; i++) {
+      const call = calls[i]
+      if (depth >= 1) {
+        results[i] = { kind: 'failed', text: '调查深度已达上限；请基于已有信息判断。' }
+        continue
+      }
       const child = await this.spawnInvestigateChild(sourceTaskId, call)
-      if (!child) return { kind: 'failed', text: `调查未能接单：${call.to}` }
-      const claim = this.kernel.claimOf(sourceTaskId)
-      const exit = await waitForChildTasks({
-        ids: () => [child.id],
-        get: (id) => this.store.get(id),
-        isSettled: (task) => this.isInvestigationSettled(task),
-        active: () => !!claim && this.isCurrentRun(claim),
-        onWaiting: (live) => {
-          if (!claim) return
-          if (live > 0) this.suspendForWait(sourceTaskId, claim, { reason: 'investigating', waitingCount: live })
-          else this.resumeFromWait(sourceTaskId, claim)
-        },
-        onHeartbeat: ({ elapsedMs }) => {
-          const latest = this.store.get(child.id)
-          const waited = elapsedMs < 60_000 ? `${Math.max(1, Math.round(elapsedMs / 1000))} 秒` : `${Math.round(elapsedMs / 60_000)} 分钟`
-          this.note(sourceTaskId, `⏳ 等待只读调查（${call.to}）：已 ${waited}，子单${latest ? (latest.status === 'queued' ? '排队中' : '运行中') : '已消失'}`,
-            claim ? runCondition(claim) : {})
+      if (!child) {
+        results[i] = { kind: 'failed', text: `调查未能接单：${call.to}` }
+        continue
+      }
+      spawned.push({ index: i, call, child })
+    }
+    if (!spawned.length) return results
+    const claim = this.kernel.claimOf(sourceTaskId)
+    const exit = await waitForChildTasks({
+      ids: () => spawned.map((item) => item.child.id),
+      get: (id) => this.store.get(id),
+      isSettled: (task) => this.isInvestigationSettled(task),
+      active: () => !!claim && this.isCurrentRun(claim),
+      onWaiting: (live) => {
+        if (!claim) return
+        if (live > 0) this.suspendForWait(sourceTaskId, claim, { reason: 'investigating', waitingCount: live })
+        else this.resumeFromWait(sourceTaskId, claim)
+      },
+      onHeartbeat: ({ elapsedMs }) => {
+        const waited = elapsedMs < 60_000 ? `${Math.max(1, Math.round(elapsedMs / 1000))} 秒` : `${Math.round(elapsedMs / 60_000)} 分钟`
+        const liveItems = spawned.filter((item) => {
+          const latest = this.store.get(item.child.id)
+          return latest ? !this.isInvestigationSettled(latest) : false
+        })
+        if (liveItems.length <= 1) {
+          const target = liveItems[0] ?? spawned[0]
+          const latest = this.store.get(target.child.id)
+          this.note(
+            sourceTaskId,
+            `⏳ 等待只读调查（${target.call.to}）：已 ${waited}，子单${latest ? (latest.status === 'queued' ? '排队中' : '运行中') : '已消失'}`,
+            claim ? runCondition(claim) : {}
+          )
+          return
         }
-      }, wait)
-      if (exit === 'inactive') return null
+        const summary = liveItems.map((item) => {
+          const latest = this.store.get(item.child.id)
+          return `${item.call.to}(${latest?.status === 'queued' ? '排队中' : '运行中'})`
+        }).join('、')
+        this.note(
+          sourceTaskId,
+          `⏳ 等待 ${liveItems.length} 项只读调查（${summary}）：已 ${waited}`,
+          claim ? runCondition(claim) : {}
+        )
+      }
+    }, wait)
+    if (exit === 'inactive') return calls.map(() => null)
+    const capMs = wait.totalCapMs ?? waitTotalCapMs()
+    const capLabel = capMs < 120_000 ? `${Math.max(1, Math.round(capMs / 1000))} 秒` : `${Math.round(capMs / 60_000)} 分钟`
+    for (const { index, child } of spawned) {
       const current = this.store.get(child.id)
-      if (!current) return { kind: 'failed', childId: child.id, text: `调查任务已消失：${child.id}` }
+      if (!current) {
+        results[index] = { kind: 'failed', childId: child.id, text: `调查任务已消失：${child.id}` }
+        continue
+      }
       // 只认终局快照：回执里的 runId 是报告所属的运行；等回灌期间子单若被续聊成新一轮，旧报告的确认不能盖到新运行上
       if (current.status === 'done') {
         const text = current.result?.trim()
-        return text ? { kind: 'report', childId: child.id, text, runId: current.runId }
+        results[index] = text
+          ? { kind: 'report', childId: child.id, text, runId: current.runId }
           : { kind: 'failed', childId: child.id, text: '调查任务已结束但没有返回文字', runId: current.runId }
+        continue
       }
       if (this.isInvestigationSettled(current)) {
-        return { kind: 'failed', childId: child.id, text: `调查任务 ${current.status}：${current.error ?? '无最终报告'}`, runId: current.runId }
+        results[index] = { kind: 'failed', childId: child.id, text: `调查任务 ${current.status}：${current.error ?? '无最终报告'}`, runId: current.runId }
+        continue
       }
       // 走到这里只会是触顶（子单仍在运行，或 failed 后还在自动重试退避里）：子单未被取消，结果由 followUp 的迟到调查回灌整篇送达
-      const capMs = wait.totalCapMs ?? waitTotalCapMs()
-      const capLabel = capMs < 120_000 ? `${Math.max(1, Math.round(capMs / 1000))} 秒` : `${Math.round(capMs / 60_000)} 分钟`
-      return {
+      results[index] = {
         kind: 'pending',
         childId: child.id,
         text: `等待已超过上限（${capLabel}），子单 ${child.id} 仍在运行、未被取消。`
       }
     }
+    return results
   }
   /** 调查子单是否已到终局：failed 但仍挂着自动重试（如 429 退避）的不算——与委派循环同一口径，
    *  否则会把「正在重试」报成失败，还会让重试成功后的报告被送达标记挡掉。 */
@@ -1218,7 +1277,7 @@ export class TaskRunner {
     const isConsult = !!task.consult
     const office = !isCouncil && !isConsult && isOfficeTask(task)
     const isWorker = !!task.parentTaskId
-    const isInvestigation = !isCouncil && !isConsult && !!task.suppressIssue && !!task.parentTaskId
+    const isInvestigation = !isCouncil && !isConsult && (task.investigation === true || (!!task.suppressIssue && !!task.parentTaskId))
     const workspaceKey = this.taskWorkspaceKeys.get(task.id) ?? deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir)
     const subs = (isCouncil || isConsult)
       ? []
@@ -1378,7 +1437,7 @@ export class TaskRunner {
   /** 子单追问资格闸（MCP 追问工具、回灌报告「可追问」标注与 followableChildren 三处共用）：
    *  只讲可行动事实——终态要求、后端续聊能力、会话存活与工作分支元数据，领队据此改派或等待。 */
   private childFollowUpGate(child: Task): { ok: boolean; reason?: string } {
-    if (child.suppressIssue) return { ok: false, reason: '只读调查子单不支持追问' }
+    if (child.investigation || child.suppressIssue) return { ok: false, reason: '只读调查子单不支持追问' }
     if (child.status === 'cancelled') return { ok: false, reason: '已取消子单保留现场，不支持追问' }
     if (child.status !== 'done' && child.status !== 'failed') return { ok: false, reason: '子单尚未终态（仍在执行中），等结果回灌后再追问' }
     const backend = this.backends.get(child.backend)
@@ -1573,7 +1632,7 @@ export class TaskRunner {
           canConveneCouncil: host.canConveneCouncil,
           ...(host.roleKind === 'leader' ? {
             followableChildren: this.store.list()
-              .filter((c) => c.parentTaskId === taskId && c.delegateSourceRunId === claim.runId && !c.suppressIssue)
+              .filter((c) => c.parentTaskId === taskId && c.delegateSourceRunId === claim.runId && !c.suppressIssue && !c.investigation)
               .map((c) => {
                 const gate = this.childFollowUpGate(c)
                 const agent = host.team.find((a) => a.id === c.agentId)
@@ -1674,7 +1733,7 @@ export class TaskRunner {
           }
         }
         const child = this.store.get(call.childTaskId)
-        if (!child || child.parentTaskId !== taskId || child.delegateSourceRunId !== claim.runId || child.suppressIssue) {
+        if (!child || child.parentTaskId !== taskId || child.delegateSourceRunId !== claim.runId || child.suppressIssue || child.investigation) {
           return { ok: false, error: `子单 ${call.childTaskId} 不属于本次运行的派发（或已废弃/归属已变化），不能追问` }
         }
         const team = this.getTeam?.() ?? []
@@ -2211,7 +2270,7 @@ export class TaskRunner {
   /** Finish one successful turn, including any delegation emitted before the final message. */
   private async completeTurn(taskId: string, session: BackendSession, r: BackendTurnResult, claim: RunClaim, consultDepth = 0, meetingTurn = false, relayRequested = false): Promise<string> {
     const task = this.store.get(taskId)!
-      const isInvestigation = !!task.suppressIssue && !!task.parentTaskId
+      const isInvestigation = task.investigation === true || (!!task.suppressIssue && !!task.parentTaskId)
       const team = this.getTeam?.() ?? []
       const me = team.find((a) => a.id === task.agentId)
       const isMcp = this.mcpServer.hasRun(taskId, claim.runId)
@@ -2239,6 +2298,9 @@ export class TaskRunner {
         // The loop receives this Run's full execution expectation explicitly:
         // it must never rediscover the identity from whatever record is latest
         // by the time the turn's response is processed.
+        let investigateTurns = 0
+        const investigateLoopCap = Math.max(1, (this.opts().delegateMaxTotalRounds ?? MAX_TOTAL_ROUNDS) + 1)
+        const canInvestigateInLoop = !!this.onInvestigate && !task.council && !task.consult && (!isOfficeTask(task) || meetingTurn)
         const outcome = await runDelegationLoop(taskId, session, r, runCondition(claim), {
           canManageFamilyNotes: !!this.familyNotesPort && this.familyNotePermission(task) === 'manage',
           store: this.store,
@@ -2281,7 +2343,15 @@ export class TaskRunner {
             setMcpActiveReports: (reports) => this.mcpServer.setActiveReports(taskId, claim.runId, reports),
             drainMcpRoundActions: () => this.mcpServer.drainRoundFeedbackActions(taskId, claim.runId),
             ...(this.innerCouncil ? { resolvePendingCouncils: () => this.resolvePendingCouncilsTurn(taskId, session, claim) } : {}),
-            ...(this.consultService ? { resolvePendingConsults: () => this.resolvePendingConsultsTurn(taskId, session, claim) } : {})
+            ...(this.consultService ? { resolvePendingConsults: () => this.resolvePendingConsultsTurn(taskId, session, claim) } : {}),
+            ...(canInvestigateInLoop ? {
+              resolvePendingInvestigates: async () => {
+                if (investigateTurns >= investigateLoopCap) return { handled: false }
+                const res = await this.resolvePendingInvestigatesTurn(taskId, session, task.parentTaskId ? 1 : 0, claim)
+                if (res.handled) investigateTurns++
+                return res
+              }
+            } : {})
           } : {}),
           onRoundChange: (round) => { this.runRoundCounters.set(taskId, round) },
           buildTurnAnchor: ({ remainingRounds, activeReportSeqs }) => {
@@ -2458,6 +2528,24 @@ export class TaskRunner {
     }
   }
 
+  private async resolvePendingInvestigatesTurn(
+    taskId: string,
+    session: BackendSession,
+    depth: number,
+    claim: RunClaim
+  ): Promise<{ handled: boolean; response?: string; delegationText?: string }> {
+    if (!this.onInvestigate || !this.mcpServer.hasRun(taskId, claim.runId)) {
+      return { handled: false }
+    }
+    const outcome = await this.completeInvestigates(taskId, session, '', [], depth, claim)
+    if (!outcome.handled) return { handled: false }
+    return {
+      handled: true,
+      response: outcome.finalText,
+      delegationText: outcome.scanTexts[0] ?? ''
+    }
+  }
+
   private async completeInvestigates(
     taskId: string,
     session: BackendSession,
@@ -2465,7 +2553,7 @@ export class TaskRunner {
     initialScanTexts: string[],
     depth: number,
     claim: RunClaim
-  ): Promise<{ finalText: string; scanTexts: string[] }> {
+  ): Promise<{ handled: boolean; finalText: string; scanTexts: string[] }> {
     let finalText = initialText
     let scanTexts = initialScanTexts
     const expected = runCondition(claim)
@@ -2494,17 +2582,31 @@ export class TaskRunner {
       if (isMcp && scanTexts.some((text) => /<investigate\b/i.test(text))) {
         this.note(taskId, '⚠ 检测到正文中的 <investigate> 文本：当前后端使用 MCP 通道，只读调查请调用 agentdeck_investigate 工具，未自动派发调查', expected)
       }
-      return { finalText: isMcp ? finalText : stripInvestigates(finalText), scanTexts }
+      return { handled: false, finalText: isMcp ? finalText : stripInvestigates(finalText), scanTexts }
     }
     const reports: Array<{ to: string; text: string; childId?: string; runId?: string }> = []
     const notices: Array<{ to: string; text: string; pending?: boolean; childId?: string; runId?: string }> = []
-    for (const call of calls) {
-      if (!this.isCurrentRun(claim)) return { finalText, scanTexts }
-      const receipt = await this.onInvestigate?.({ sourceTaskId: taskId, call, depth })
-      if (!this.isCurrentRun(claim)) return { finalText, scanTexts }
-      // 字符串回执 = 调查报告（既有接线与 smoke 桩的兼容形态）；结构化回执按类型分流。
-      // 正文来自队员可控的子单输出：与其它回灌同规，先破坏协议字面量再进领队提示词
-      const safe = (text: string) => escapeProtocolLiterals(text.trim())
+    const batchWait = this.onInvestigate ? this.investigateBatchWait.get(this.onInvestigate) : undefined
+    let receipts: Array<InvestigateReceipt | null>
+    if (batchWait !== undefined) {
+      if (!this.isCurrentRun(claim)) return { handled: false, finalText, scanTexts }
+      receipts = await this.runInvestigateBatch(taskId, calls, depth, batchWait)
+      if (!this.isCurrentRun(claim)) return { handled: false, finalText, scanTexts }
+    } else {
+      receipts = []
+      for (const call of calls) {
+        if (!this.isCurrentRun(claim)) return { handled: false, finalText, scanTexts }
+        const receipt = await this.onInvestigate?.({ sourceTaskId: taskId, call, depth }) ?? null
+        if (!this.isCurrentRun(claim)) return { handled: false, finalText, scanTexts }
+        receipts.push(receipt)
+      }
+    }
+    // 字符串回执 = 调查报告（既有接线与 smoke 桩的兼容形态）；结构化回执按类型分流。
+    // 正文来自队员可控的子单输出：与其它回灌同规，先破坏协议字面量再进领队提示词
+    const safe = (text: string) => escapeProtocolLiterals(text.trim())
+    for (let i = 0; i < calls.length; i++) {
+      const call = calls[i]
+      const receipt = receipts[i]
       if (typeof receipt === 'string') {
         if (receipt.trim()) reports.push({ to: call.to, text: safe(receipt) })
       } else if (receipt?.kind === 'report') {
@@ -2513,7 +2615,7 @@ export class TaskRunner {
         notices.push({ to: call.to, text: safe(receipt.text), ...(receipt.kind === 'pending' ? { pending: true } : { childId: receipt.childId, runId: receipt.runId }) })
       }
     }
-    if (!reports.length && !notices.length) return { finalText: isMcp ? finalText : stripInvestigates(finalText), scanTexts }
+    if (!reports.length && !notices.length) return { handled: false, finalText: isMcp ? finalText : stripInvestigates(finalText), scanTexts }
     // 时间线口径如实：只有真拿到报告才叫「调查结果已回灌」
     const hasPending = notices.some((notice) => notice.pending)
     this.note(taskId, reports.length && !notices.length ? '调查结果已回灌，等待继续'
@@ -2525,7 +2627,7 @@ export class TaskRunner {
       notices.length ? investigationNoticeFeedback(notices, { lateDelivery: !!this.store.get(taskId) && this.supportsLateInvestigationDelivery(this.store.get(taskId)!) }) : ''
     ].filter(Boolean).join('\n\n')
     const turn = await this.sendTurn(taskId, session, feedback, claim)
-    if (!this.isCurrentRun(claim)) return { finalText, scanTexts }
+    if (!this.isCurrentRun(claim)) return { handled: false, finalText, scanTexts }
     if (!turn.ok) throw new Error(turn.error || '调查结果回灌回合失败')
     // 报告与终局失败都已如实送达领队：按回执里的运行身份落送达标记，此后不再进迟到调查回灌
     // （pending 不盖戳——子单还在跑，结果出来后要补送）
@@ -2535,7 +2637,7 @@ export class TaskRunner {
     finalText = turn.response
     scanTexts = [turn.delegationText ?? '', turn.response]
     drainBrokenInvestigates()
-    return { finalText: isMcp ? finalText : stripInvestigates(finalText), scanTexts }
+    return { handled: true, finalText: isMcp ? finalText : stripInvestigates(finalText), scanTexts }
   }
 
   /** 记下子单报告送达领队的时间。带上报告所属的 runId 时按它条件写：等回灌期间子单若已被
@@ -3204,7 +3306,7 @@ export class TaskRunner {
           : `${fallbackFraming}\n\n${taskBody}`
       }
       if (task.handoff) assembled = `${assembled}\n\n${task.transfer ? transferContextBlock(task.handoff) : handoffNoteBlock(task.handoff)}`
-      if (!office && me?.subordinates?.length && task.backend !== 'dsh' && !(task.suppressIssue && task.parentTaskId)) {
+      if (!office && me?.subordinates?.length && task.backend !== 'dsh' && !task.investigation && !(task.suppressIssue && task.parentTaskId)) {
         const block = hostCtx.transport === 'mcp'
           ? buildMcpDelegationBlock(me, team, { workspaceKey: hostCtx.workspaceKey, consultEnabled: hostCtx.consultEnabled, explicitConsultantsOnly: hostCtx.explicitConsultantsOnly })
           : buildDelegationBlock(me, team, { workspaceKey: hostCtx.workspaceKey, consultEnabled: hostCtx.consultEnabled, explicitConsultantsOnly: hostCtx.explicitConsultantsOnly })
@@ -4662,8 +4764,10 @@ export class TaskRunner {
       if (task.status !== 'running') continue
       const tag = task.consult
         ? '（专项咨询）'
-        : task.parentTaskId
-          ? '（子任务）'
+        : task.investigation
+          ? '（只读调查）'
+          : task.parentTaskId
+            ? '（子任务）'
           : task.council
             ? '（脑内会议）'
           : task.meetingId

@@ -41,6 +41,7 @@ export interface ChildTaskCreator {
     worktree?: WorktreeInfo
     dispatchHold?: boolean
     suppressIssue?: boolean
+    investigation?: boolean
     trigger?: import('../../shared/types').RunTrigger
   }): Task
 }
@@ -549,7 +550,10 @@ export class ChildSpawner {
     return null
   }
 
-  /** Create a read-only investigation child: no worktree, no integration, no Issue. */
+  /** Create a read-only investigation child: no worktree, no integration.
+   *  Meeting/internal parents stay silent (suppressIssue + trigger='meeting');
+   *  ordinary leader parents create a public child task with Issue projection so
+   *  read-only reviews remain transparent in the board, child list, and mission tree. */
   async spawnInvestigateChild(taskId: string, call: InvestigateCall): Promise<Task | null> {
     const task = this.store.get(taskId)
     if (!task || task.parentTaskId) return null
@@ -573,8 +577,13 @@ export class ChildSpawner {
     if (call.invalidThinking) {
       this.note(taskId, `⚠ investigate 的 thinking 属性值无效（${call.invalidThinking}），已按队员默认处理`, expected)
     }
+    const internalParent = Boolean(task.meetingId || task.officeAgentId || task.suppressIssue)
+    const workerIndex = this.workerCount(taskId) + 1
+    const baseTitle = `${target.name}: 调查 ${call.prompt.slice(0, 40).replace(/\n/g, ' ')}`
+    const siblings = this.store.list().filter((t) => t.parentTaskId === taskId)
+    const title = siblings.some((s) => s.title === baseTitle) ? `${baseTitle} #${workerIndex}` : baseTitle
     const childInput = {
-      title: `${target.name}: 调查 ${call.prompt.slice(0, 40).replace(/\n/g, ' ')}`,
+      title,
       prompt: buildChildPrompt(investigationTaskPrompt(call.prompt)),
       workdir: task.workdir,
       backend: target.backend,
@@ -585,10 +594,9 @@ export class ChildSpawner {
         thinkingReason: (call.reason ? `领队调查指派：${call.reason}` : '领队指定调查思考强度').slice(0, 120)
       } : {}),
       parentTaskId: taskId,
-      workerIndex: this.workerCount(taskId) + 1,
-      suppressIssue: true,
-      trigger: 'meeting' as const,
-      // 明确的调查子单标记：迟到调查回灌只认它（形状与专项咨询子单相同，不能靠形状猜）
+      workerIndex,
+      ...(internalParent ? { suppressIssue: true, trigger: 'meeting' as const } : { trigger: 'assignment' as const }),
+      // 明确的调查子单标记：迟到调查回灌、只读角色判定与派单列表徽标均以它为准
       investigation: true,
       unavailableReason: '调查模式：共享工作区只读，不创建 worktree'
     }

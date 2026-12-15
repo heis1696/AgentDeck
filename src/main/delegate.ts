@@ -633,6 +633,8 @@ export interface DelegationContext {
   resolvePendingCouncils?: () => Promise<{ handled: boolean; response?: string; delegationText?: string }>
   /** 本轮领队未发起新派单但存在专项咨询请求时：执行咨询并回灌意见后继续委派循环 */
   resolvePendingConsults?: () => Promise<{ handled: boolean; response?: string; delegationText?: string }>
+  /** 本轮领队未发起新派单但存在只读调查请求时：执行调查并回灌报告后继续委派循环 */
+  resolvePendingInvestigates?: () => Promise<{ handled: boolean; response?: string; delegationText?: string }>
   /** 自动合入模式：与 MCP submit_review 共享的本轮合并状态追踪器 */
   mergeTracker?: RunBaseMergeTracker
   /** Prompt 模式审核 pass 后的即时合入回调（MCP 模式在 submitReview 工具内即时触发） */
@@ -1418,6 +1420,13 @@ export async function runDelegationLoop(
         if (!active()) return abandoned()
         scanTexts = [consultTurn.delegationText ?? '', consultTurn.response ?? '']
         finalResponse = consultTurn.response ?? finalResponse
+        continue
+      }
+      const investigateTurn = await ctx.resolvePendingInvestigates?.()
+      if (investigateTurn?.handled) {
+        if (!active()) return abandoned()
+        scanTexts = [investigateTurn.delegationText ?? '', investigateTurn.response ?? '']
+        finalResponse = investigateTurn.response ?? finalResponse
         continue
       }
       // 零新单但仍有未汇报的在途单：不退出、不计轮，直接进入下方等待

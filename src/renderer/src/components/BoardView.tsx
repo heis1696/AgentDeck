@@ -589,6 +589,7 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
         <div className="board-card-tags">
           <span className="board-status-badge"><span className="dot" aria-hidden="true" />{ISSUE_STATUS_LABELS[statusKey]}</span>
           <span className="board-kind-badge">{KIND_LABELS[kind]}</span>
+          {task.investigation && <span className="badge badge-meta" title="共享工作区只读调查，不改文件">只读调查</span>}
           {meeting && <span className="badge badge-meta" title={meetingPresentation(meeting).detail}>{meetingPresentation(meeting).label}</span>}
           {parked && <span className="badge badge-parked">{PARKED_QUEUED_LABEL}</span>}
           {!meeting && task.status === 'running' && (suspended
@@ -653,6 +654,7 @@ export function BoardView({ tasks, onOpen, onCreate }: { tasks: Task[]; onOpen: 
                     >
                       <span className={`dot board-col-dot-${childStatus}`} aria-hidden="true" />
                       {level > 1 && <span className="board-child-tier">L{level}</span>}
+                      {child.task.investigation && <span className="board-child-tier" title="共享工作区只读调查">只读</span>}
                       <span className="board-child-title">{child.issue?.title ?? child.task.title}</span>
                       <span className="board-child-backend">{child.task.backend}</span>
                       <span className={`board-child-run run-${child.task.status}`}>{TASK_STATUS_LABELS[child.task.status]}</span>

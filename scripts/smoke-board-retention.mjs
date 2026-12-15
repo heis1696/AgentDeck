@@ -164,9 +164,10 @@ try {
     task('member', { meetingId: 'meeting-a', meetingTaskRole: 'member' }),
     task('investigation', { meetingId: 'meeting-a', meetingTaskRole: 'investigation' }),
     task('container', { meetingId: 'meeting-a', meetingTaskRole: 'container' }),
-    task('delegate', { parentTaskId: 'leader' })
+    task('delegate', { parentTaskId: 'leader' }),
+    task('public-investigation', { parentTaskId: 'leader', investigation: true })
   ]
-  assert.deepEqual(visibility.publicTasksOf(visibilityCases).map((item) => item.id), ['container', 'delegate'], 'public visibility hides internal markers and preserves meeting containers and ordinary delegates')
+  assert.deepEqual(visibility.publicTasksOf(visibilityCases).map((item) => item.id), ['container', 'delegate', 'public-investigation'], 'public visibility hides internal markers and preserves meeting containers, ordinary delegates, and public leader investigations')
   const tree = board.buildBoardTree([task('old', { issueId: 'iss_leader' }), task('latest', { issueId: 'iss_leader', trigger: 'handoff' }), task('worker', { parentTaskId: 'old' }), task('orphan', { parentTaskId: 'deleted' })], [issue('iss_leader', 'latest'), issue('iss_worker', 'worker'), issue('iss_orphan', 'orphan')])
   assert.equal(tree.roots.length, 1)
   assert.equal(tree.roots[0].task.id, 'latest')

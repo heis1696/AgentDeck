@@ -13,10 +13,11 @@ const bundle = async (source, name) => {
   return import(pathToFileURL(outfile).href)
 }
 
-const [{ TaskRunner }, { TaskStore }, { TaskService }, { parseInvestigates, stripInvestigates, findUnmatchedInvestigateOpens, unmatchedInvestigateOpenReason }] = await Promise.all([
+const [{ TaskRunner }, { TaskStore }, { TaskService }, { IssueStore }, { parseInvestigates, stripInvestigates, findUnmatchedInvestigateOpens, unmatchedInvestigateOpenReason }] = await Promise.all([
   bundle('src/main/runner.ts', 'runner.cjs'),
   bundle('src/main/store.ts', 'store.cjs'),
   bundle('src/main/task-service.ts', 'task-service.cjs'),
+  bundle('src/main/issue-store.ts', 'issue-store.cjs'),
   bundle('src/main/delegate.ts', 'delegate.cjs')
 ])
 
@@ -47,6 +48,7 @@ check(stripInvestigates('before <investigate to="Beta">read it</investigate> aft
 }
 
 let childTask
+let investigationPromptSeen = ''
 const backend = {
   id: 'fake-investigate',
   label: 'Fake investigate',
@@ -54,6 +56,7 @@ const backend = {
   async probe() { return { ok: true, detail: 'fake' } },
   async start({ prompt, events }) {
     const investigation = prompt.includes('只读调查')
+    if (investigation) investigationPromptSeen = prompt
     const initial = investigation ? 'verified fact: 42' : '<investigate to="Beta" reason="evidence">read src/a.ts:4</investigate>'
     const response = (content) => content.includes('调查结果') ? 'final answer after evidence' : initial
     const emit = (content) => {
@@ -67,11 +70,13 @@ const backend = {
 }
 
 const store = new TaskStore(dataDir)
-const service = new TaskService({ store })
+const issueStore = new IssueStore(dataDir)
+const service = new TaskService({ store, issueStore })
 const runner = new TaskRunner(store, new Map([[backend.id, backend]]), () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false }))
 const team = [
   { id: 'alpha', name: 'Alpha', backend: backend.id, role: '队长', subordinates: ['beta'] },
-  { id: 'beta', name: 'Beta', backend: backend.id, role: '队员' }
+  { id: 'beta', name: 'Beta', backend: backend.id, role: '子领队', subordinates: ['gamma'] },
+  { id: 'gamma', name: 'Gamma', backend: backend.id, role: '队员' }
 ]
 runner.attachTeam(() => team)
 runner.attachTaskService({ createChildTask: (input) => service.createChildTask(input) })
@@ -93,10 +98,40 @@ const done = store.get(leader.id)
 check(done?.status === 'done', `leader completes after investigate (got ${done?.status})`)
 check(done?.result === 'final answer after evidence', 'investigation result is re-injected into leader session')
 const child = childTask ? store.get(childTask.id) : undefined
+issueStore.sync(store.list())
+const childIssue = child?.issueId ? issueStore.get(child.issueId) : undefined
 check(child?.parentTaskId === leader.id, 'investigation child keeps parentTaskId for budget ancestry')
 check((done?.roundsUsed ?? 0) >= 1, 'investigation consumes the parent delegation budget')
-check(child?.suppressIssue === true && child?.trigger === 'meeting', 'investigation child is silent and marked meeting trigger')
+check(!child?.suppressIssue && child?.trigger === 'assignment' && child?.investigation === true,
+  'ordinary leader investigation child is public (no suppressIssue, assignment trigger, investigation flag)')
+check(Boolean(child?.issueId) && childIssue?.parentIssueId === leader.issueId,
+  'ordinary leader investigation child projects an Issue linked to parentIssueId')
+check(investigationPromptSeen.includes('只读调查') && !investigationPromptSeen.includes('委派子任务'),
+  'public investigation child still suppresses delegation protocol even when assigned to a sub-leader')
 check(child?.worktree === undefined && child?.workdir === '', 'investigation child has no worktree and reads shared workspace')
+
+// 会议成员发起的只读调查仍严格保持内部隔离（suppressIssue + trigger='meeting' + meetingTaskRole='investigation'）
+childTask = undefined
+const meetingMember = service.createTask({
+  title: 'Alpha·会议成员',
+  prompt: '会议讨论',
+  workdir: '',
+  backend: backend.id,
+  agentId: 'alpha',
+  officeAgentId: 'alpha',
+  suppressIssue: true,
+  meetingId: 'mt_smoke_inv',
+  meetingTaskRole: 'member'
+}, 'meeting')
+runner.enqueue(meetingMember)
+for (let i = 0; i < 300 && store.get(meetingMember.id)?.status !== 'done'; i++) await sleep(10)
+const meetingFu = await runner.followUp(meetingMember.id, '发言回合触发内部调查', { collectFinal: true, meetingTurn: true })
+const meetingChild = childTask ? store.get(childTask.id) : undefined
+issueStore.sync(store.list())
+check(meetingFu.ok && meetingChild?.suppressIssue === true && meetingChild?.trigger === 'meeting'
+  && meetingChild?.meetingId === 'mt_smoke_inv' && meetingChild?.meetingTaskRole === 'investigation'
+  && !meetingChild?.issueId && !issueStore.get(`iss_${meetingChild?.id}`),
+  'meeting member investigation child stays internal (suppressIssue, meeting trigger, meetingTaskRole=investigation, no Issue)')
 
 await runner.shutdown()
 
@@ -404,6 +439,197 @@ console.log('\n生产调查处理器：')
     'a terminal failure is not re-delivered as a late result on every later follow-up')
   await noticeRunner.shutdown()
   fs.rmSync(noticeDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
+
+  // ⑥ MCP 委派循环内只读调查：公开子单可进看板/列表、追问闸仍拦截调查子单、回灌后可继续派发修复子单
+  const mcpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-investigate-mcp-'))
+  const mcpPost = async (endpoint, body) => {
+    const res = await fetch(endpoint.url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${endpoint.token}` },
+      body: JSON.stringify(body)
+    })
+    return res.json()
+  }
+  const mcpTool = async (endpoint, name, args, id) => {
+    const json = await mcpPost(endpoint, { jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })
+    const text = json?.result?.content?.[0]?.text ?? '{}'
+    return { isError: !!json?.result?.isError, payload: JSON.parse(text) }
+  }
+  let mcpFollowUpRejected = false
+  let mcpFollowableIncludedInv = false
+  const mcpStore = new TaskStore(mcpDir)
+  const mcpIssues = new IssueStore(mcpDir)
+  const mcpService = new TaskService({ store: mcpStore, issueStore: mcpIssues })
+  let mcpSeq = 1
+  const mcpBackend = {
+    id: 'fake-investigate-mcp',
+    label: 'Fake MCP Investigate',
+    supportsResume: true,
+    delegationTransport: 'mcp',
+    async probe() { return { ok: true, detail: 'fake' } },
+    async start({ prompt, mcpEndpoint, events, turn }) {
+      if (prompt.includes('只读调查')) {
+        setTimeout(() => {
+          events.onEvent({ ts: Date.now(), kind: 'final', text: 'REVIEW_FOUND: missing null check' }, turn)
+          events.onTurnEnd({ ok: true, response: 'REVIEW_FOUND: missing null check' }, turn)
+        }, 3)
+        return { sessionId: `mcp-inv-${mcpSeq++}`, turnScoped: true, async send() {}, async stop() {}, async close() {} }
+      }
+      if (prompt.includes('修复审查发现的问题')) {
+        setTimeout(() => {
+          events.onEvent({ ts: Date.now(), kind: 'final', text: 'FIXED_NULL_CHECK' }, turn)
+          events.onTurnEnd({ ok: true, response: 'FIXED_NULL_CHECK' }, turn)
+        }, 3)
+        return { sessionId: `mcp-fix-${mcpSeq++}`, turnScoped: true, async send() {}, async stop() {}, async close() {} }
+      }
+      // 领队首回合：调用 agentdeck_investigate 后结束回复
+      setTimeout(async () => {
+        await mcpTool(mcpEndpoint, 'agentdeck_investigate', { to: 'Beta', reason: '只读审查', prompt: '审查未提交改动' }, 10)
+        events.onEvent({ ts: Date.now(), kind: 'final', text: '已发起只读审查' }, turn)
+        events.onTurnEnd({ ok: true, response: '已发起只读审查' }, turn)
+      }, 3)
+      return {
+        sessionId: 'mcp-leader',
+        turnScoped: true,
+        async send(content, nextTurn) {
+          if (content.includes('REVIEW_FOUND')) {
+            const invChild = mcpStore.list().find((t) => t.investigation === true)
+            const ctxRes = await mcpTool(mcpEndpoint, 'agentdeck_context', {}, 11)
+            const followables = ctxRes.payload?.delegation?.followableChildren ?? []
+            mcpFollowableIncludedInv = followables.some((c) => c.childTaskId === invChild?.id)
+            if (invChild) {
+              const fuRes = await mcpTool(mcpEndpoint, 'agentdeck_followup_worker', { childTaskId: invChild.id, prompt: '补看' }, 12)
+              mcpFollowUpRejected = fuRes.isError === true
+            }
+            await mcpTool(mcpEndpoint, 'agentdeck_dispatch_worker', { to: 'Beta', reason: '修复缺陷', prompt: '修复审查发现的问题' }, 13)
+            events.onEvent({ ts: Date.now(), kind: 'final', text: '已派单修复' }, nextTurn)
+            events.onTurnEnd({ ok: true, response: '已派单修复' }, nextTurn)
+            return
+          }
+          events.onEvent({ ts: Date.now(), kind: 'final', text: 'ALL_REVIEWED_AND_FIXED' }, nextTurn)
+          events.onTurnEnd({ ok: true, response: 'ALL_REVIEWED_AND_FIXED' }, nextTurn)
+        },
+        async stop() {},
+        async close() {}
+      }
+    }
+  }
+  const mcpRunner = new TaskRunner(mcpStore, new Map([[mcpBackend.id, mcpBackend]]), () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false }))
+  mcpRunner.attachTeam(() => [
+    { id: 'alpha', name: 'Alpha', backend: mcpBackend.id, role: '队长', subordinates: ['beta'] },
+    { id: 'beta', name: 'Beta', backend: mcpBackend.id, role: '队员' }
+  ])
+  mcpRunner.attachTaskService({ createChildTask: (input) => mcpService.createChildTask(input) })
+  mcpRunner.attachInvestigate(mcpRunner.createInvestigateHandler({ pollMs: 5 }))
+  const mcpLeader = mcpService.create({ title: 'mcp investigate leader', prompt: '先审再修', workdir: '', backend: mcpBackend.id, agentId: 'alpha' })
+  mcpRunner.enqueue(mcpLeader)
+  await runToEnd(mcpStore, mcpLeader.id)
+  mcpIssues.sync(mcpStore.list())
+  const mcpChildren = mcpStore.list().filter((t) => t.parentTaskId === mcpLeader.id)
+  const mcpInvChild = mcpChildren.find((t) => t.investigation === true)
+  const mcpFixChild = mcpChildren.find((t) => !t.investigation)
+  check(mcpStore.get(mcpLeader.id)?.result === 'ALL_REVIEWED_AND_FIXED',
+    `MCP leader runs investigate inside delegation loop and then dispatches fix worker (${mcpStore.get(mcpLeader.id)?.result})`)
+  check(Boolean(mcpInvChild) && !mcpInvChild.suppressIssue && mcpInvChild.trigger === 'assignment'
+    && Boolean(mcpInvChild.issueId) && mcpIssues.get(mcpInvChild.issueId)?.parentIssueId === mcpLeader.issueId,
+    'MCP investigation child is public with Issue projection under leader')
+  check(Boolean(mcpFixChild) && mcpFixChild.status === 'done',
+    'follow-up worker dispatched after MCP investigation executes and settles in the same run')
+  check(!mcpFollowableIncludedInv && mcpFollowUpRejected,
+    'public investigation child stays excluded from followableChildren and rejected by followup_worker')
+  await mcpRunner.shutdown()
+  fs.rmSync(mcpDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
+
+  // ⑦ 同回合多项只读调查真正并行：两单同时建单入队、同时进入 running（互相屏障证明绝非串行）、
+  //    waitingCount 观测到 2、均生成公开子单投影、且报告按原调用顺序合并回灌
+  const parDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-investigate-parallel-'))
+  const parSent = []
+  const parStarted = new Set()
+  const parStore = new TaskStore(parDir)
+  const parIssues = new IssueStore(parDir)
+  const parService = new TaskService({ store: parStore, issueStore: parIssues })
+  const parBackend = {
+    id: 'fake-investigate-parallel',
+    label: 'Fake Parallel Investigate',
+    supportsResume: true,
+    async probe() { return { ok: true, detail: 'fake' } },
+    async start({ prompt, events, turn }) {
+      if (prompt.includes('CHECK_A')) {
+        parStarted.add('A')
+        const waitForB = setInterval(() => {
+          if (!parStarted.has('B')) return
+          clearInterval(waitForB)
+          setTimeout(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: 'REPORT_A' }, turn)
+            events.onTurnEnd({ ok: true, response: 'REPORT_A' }, turn)
+          }, 25)
+        }, 5)
+        return { sessionId: 'par-a', turnScoped: true, async send() {}, async stop() { clearInterval(waitForB) }, async close() {} }
+      }
+      if (prompt.includes('CHECK_B')) {
+        parStarted.add('B')
+        const waitForA = setInterval(() => {
+          if (!parStarted.has('A')) return
+          clearInterval(waitForA)
+          setTimeout(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: 'REPORT_B' }, turn)
+            events.onTurnEnd({ ok: true, response: 'REPORT_B' }, turn)
+          }, 8)
+        }, 5)
+        return { sessionId: 'par-b', turnScoped: true, async send() {}, async stop() { clearInterval(waitForA) }, async close() {} }
+      }
+      const emit = (content, stamp) => {
+        const text = content.includes('REPORT_A') && content.includes('REPORT_B')
+          ? 'BOTH_PARALLEL_REPORTS_USED'
+          : '<investigate to="Beta">CHECK_A</investigate><investigate to="Gamma">CHECK_B</investigate>'
+        events.onEvent({ ts: Date.now(), kind: 'final', text }, stamp)
+        events.onTurnEnd({ ok: true, response: text }, stamp)
+      }
+      setTimeout(() => emit(prompt, turn), 3)
+      return {
+        sessionId: 'par-leader',
+        turnScoped: true,
+        async send(content, stamp) { parSent.push(content); await sleep(3); emit(content, stamp) },
+        async stop() {},
+        async close() {}
+      }
+    }
+  }
+  const parRunner = new TaskRunner(parStore, new Map([[parBackend.id, parBackend]]), () => ({ concurrency: 3, workerConcurrency: 3, mode: 'yolo', notify: false }))
+  parRunner.attachTeam(() => [
+    { id: 'alpha', name: 'Alpha', backend: parBackend.id, role: '队长', subordinates: ['beta', 'gamma'] },
+    { id: 'beta', name: 'Beta', backend: parBackend.id, role: '队员' },
+    { id: 'gamma', name: 'Gamma', backend: parBackend.id, role: '队员' }
+  ])
+  parRunner.attachTaskService({ createChildTask: (input) => parService.createChildTask(input) })
+  parRunner.attachInvestigate(parRunner.createInvestigateHandler({ pollMs: 5, heartbeatMs: 15 }))
+  const parLeader = parService.create({ title: 'parallel investigate leader', prompt: '并行两项只读审查', workdir: '', backend: parBackend.id, agentId: 'alpha' })
+  let maxWaitingCount = 0
+  let maxSimultaneousRunning = 0
+  const parSampler = setInterval(() => {
+    const s = parStore.get(parLeader.id)?.suspended
+    if (s?.reason === 'investigating' && typeof s.waitingCount === 'number') {
+      maxWaitingCount = Math.max(maxWaitingCount, s.waitingCount)
+    }
+    const runningNow = parStore.list().filter((t) => t.parentTaskId === parLeader.id && t.status === 'running').length
+    maxSimultaneousRunning = Math.max(maxSimultaneousRunning, runningNow)
+  }, 2)
+  parRunner.enqueue(parLeader)
+  await runToEnd(parStore, parLeader.id)
+  clearInterval(parSampler)
+  parIssues.sync(parStore.list())
+  const parChildren = parStore.list().filter((t) => t.parentTaskId === parLeader.id).sort((a, b) => (a.workerIndex ?? 0) - (b.workerIndex ?? 0))
+  const parFeedback = parSent[0] ?? ''
+  check(parStore.get(parLeader.id)?.result === 'BOTH_PARALLEL_REPORTS_USED',
+    `two investigations in the same turn run in parallel past mutual barrier (${parStore.get(parLeader.id)?.result})`)
+  check(parChildren.length === 2 && parChildren.every((c) => c.investigation === true && !c.suppressIssue && Boolean(c.issueId) && parIssues.get(c.issueId)?.parentIssueId === parLeader.issueId),
+    'both parallel investigation children are created upfront as public Issues under leader')
+  check(maxSimultaneousRunning === 2 && maxWaitingCount === 2 && parStore.get(parLeader.id)?.suspended === undefined,
+    `both children run simultaneously (maxRunning=${maxSimultaneousRunning}, maxWaitingCount=${maxWaitingCount}) and suspension releases cleanly`)
+  check(parFeedback.includes('REPORT_A') && parFeedback.includes('REPORT_B') && parFeedback.indexOf('REPORT_A') < parFeedback.indexOf('REPORT_B'),
+    'parallel investigation reports are merged in original call order even when the second finishes first')
+  await parRunner.shutdown()
+  fs.rmSync(parDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
 }
 
 if (process.exitCode) process.exit(1)

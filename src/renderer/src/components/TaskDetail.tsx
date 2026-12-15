@@ -20,6 +20,7 @@ import {
   PanelLeftClose,
   Play,
   RotateCcw,
+  Search,
   SplitSquareHorizontal,
   Square,
   StickyNote,
@@ -1183,7 +1184,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
             {isMemberView ? (
               <span className="wb-stage-kind"><BrainCircuit size={13} aria-hidden="true" /> 会诊成员</span>
             ) : isChildView ? (
-              <span className="wb-stage-kind"><Zap size={13} aria-hidden="true" /> 派单{focusedTask.workerIndex != null ? ` #${focusedTask.workerIndex}` : ''}</span>
+              <span className="wb-stage-kind">{focusedTask.investigation ? <Search size={13} aria-hidden="true" /> : <Zap size={13} aria-hidden="true" />} {focusedTask.investigation ? '只读调查' : '派单'}{focusedTask.workerIndex != null ? ` #${focusedTask.workerIndex}` : ''}</span>
             ) : null}
 
             {focusedNodeId === rootId ? (
@@ -1567,7 +1568,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
         {showHandoffBrief && (
           <details className="wb-handoff-brief">
             <summary className="wb-handoff-summary">
-              <span className="wb-handoff-tag">{isChildView ? '派单指令' : focusedTask.transfer ? '队长转接' : '交接摘要'}</span>
+              <span className="wb-handoff-tag">{isChildView ? (focusedTask.investigation ? '只读调查指令' : '派单指令') : focusedTask.transfer ? '队长转接' : '交接摘要'}</span>
               <span className="wb-handoff-meta">{focusedTask.transfer ? `${focusedTask.transfer.fromAgentName || focusedTask.transfer.fromBackend} → ${focusedTask.transfer.toAgentName || focusedTask.transfer.toBackend}` : focusedTask.backend}{focusedTask.thinking ? ` · 思考:${focusedTask.thinking}` : ''}</span>
               <span className="wb-handoff-preview">{focusedTask.prompt.replace(/\s+/g, ' ').slice(0, 120)}</span>
               <ChevronDown size={12} className="wb-handoff-caret" aria-hidden="true" />
@@ -1657,7 +1658,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
         {(isChildView || isMemberView) && (
           <footer className="wb-worker-monitor">
             <div className="wb-worker-monitor-info">
-              <span>{isMemberView ? '正在检视脑内会议专家发言实况' : '正在检视派单子任务对话'}</span>
+              <span>{isMemberView ? '正在检视脑内会议专家发言实况' : focusedTask.investigation ? '正在检视只读调查子任务对话（共享工作区 · 不改文件）' : '正在检视派单子任务对话'}</span>
               {focusedTask.worktree?.path && <span className="mono">{focusedTask.worktree.branch}</span>}
             </div>
             <div className="wb-worker-monitor-actions">

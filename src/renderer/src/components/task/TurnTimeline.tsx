@@ -137,7 +137,12 @@ function matchChildForAction(childTasks: readonly Task[] | undefined, prompt: st
     const byId = childTasks.find((item) => item.id === childId)
     if (byId) return byId
   }
-  const needle = prompt.trim().slice(0, 60)
+  const full = prompt.trim()
+  if (full) {
+    const byFull = childTasks.find((item) => item.prompt.includes(full))
+    if (byFull) return byFull
+  }
+  const needle = full.slice(0, 60)
   if (needle) {
     const byPrompt = childTasks.find((item) => item.prompt.includes(needle) || needle.includes(item.prompt.trim().slice(0, 60)))
     if (byPrompt) return byPrompt
@@ -243,7 +248,8 @@ const ProtocolActionCard = memo(function ProtocolActionCard({ action }: { action
       )
     }
     case 'investigate': {
-      const child = matchChildForAction(childTasks, action.prompt, action.to)
+      const invChildren = childTasks?.filter((item) => item.investigation)
+      const child = matchChildForAction(invChildren?.length ? invChildren : childTasks, action.prompt, action.to)
       return (
         <InvestigateCard
           to={action.to}
