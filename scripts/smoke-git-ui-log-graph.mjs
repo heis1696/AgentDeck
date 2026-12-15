@@ -1037,6 +1037,7 @@ try {
     code(await service.commitOp({ dir: fileOpsRepo, op: 'checkout-file', commitSha: historicalSha, file }), 'bad-request')
   }
   data(await service.stashOp({ dir: fileOpsRepo, op: 'save', message: 'selected only', files: ['literal [a].txt'] }))
+  assert.equal(git(fileOpsRepo, 'stash', 'show', '--name-only'), 'literal [a].txt')
   assert.equal(read(fileOpsRepo, 'literal [a].txt'), 'current\n')
   assert.equal(read(fileOpsRepo, 'literal a.txt'), 'neighbor dirty\n')
   assert.equal(read(fileOpsRepo, 'untouched.txt'), 'other dirty\n')
@@ -1058,6 +1059,14 @@ try {
   fs.rmdirSync(path.join(fileOpsRepo, 'deleted'))
   data(await service.stashOp({ dir: fileOpsRepo, op: 'save', files: ['deleted/nested.txt'] }))
   assert.equal(read(fileOpsRepo, 'deleted/nested.txt'), 'deleted history\n')
+  selectedStash = data(await service.refs(fileOpsRepo)).stashes[0]
+  data(await service.stashOp({ dir: fileOpsRepo, op: 'pop', ref: selectedStash.ref, expectedSha: selectedStash.sha }))
+  assert.equal(fs.existsSync(path.join(fileOpsRepo, 'deleted/nested.txt')), false)
+  git(fileOpsRepo, 'add', '--', 'deleted/nested.txt')
+  data(await service.stashOp({ dir: fileOpsRepo, op: 'save', files: ['deleted/nested.txt'] }))
+  assert.equal(git(fileOpsRepo, 'stash', 'show', '--name-only'), 'deleted/nested.txt')
+  assert.equal(read(fileOpsRepo, 'deleted/nested.txt'), 'deleted history\n')
+  assert.equal(git(fileOpsRepo, 'diff', '--cached', '--name-only'), 'index-only.txt')
   selectedStash = data(await service.refs(fileOpsRepo)).stashes[0]
   data(await service.stashOp({ dir: fileOpsRepo, op: 'pop', ref: selectedStash.ref, expectedSha: selectedStash.sha }))
   assert.equal(fs.existsSync(path.join(fileOpsRepo, 'deleted/nested.txt')), false)

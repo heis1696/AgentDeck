@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { StringDecoder } from 'node:string_decoder'
+import { setTimeout as delay } from 'node:timers/promises'
 import type { GitOutputEntry } from '../../shared/git-ui'
 import type { GitOutput } from './output'
 
@@ -15,6 +16,8 @@ export interface GitStreamOptions {
   env?: NodeJS.ProcessEnv
   backupPath?: string
   timeoutMs?: number
+  lockRetryDelaysMs?: readonly number[]
+  temporaryIndex?: string
 }
 
 export interface GitStreamResult {
@@ -30,6 +33,8 @@ export interface GitStreamResult {
 
 const DEFAULT_MAX_BYTES = 4 * 1024 * 1024
 const DEFAULT_TIMEOUT_MS = 120_000
+const LOCK_RETRY_DELAYS_MS = [300, 600, 1000, 1400, 1800]
+const LOCK_CONFLICT = /^(?:(?:fatal|error):\s*)?(?:Unable to create '.*\.lock': File exists|Another git process seems to be running|(?:[^\r\n]*[\\/])?index\.lock(?:$|: File exists))/i
 const MAX_LOG_BYTES = 32 * 1024
 const KILL_DEADLINE_MS = 3_000
 const CLOSE_GRACE_MS = 500
@@ -58,7 +63,8 @@ function gitEnv(options: GitStreamOptions): NodeJS.ProcessEnv {
       || (options.readOnly !== false && upper === 'GIT_OPTIONAL_LOCKS')) delete env[key]
   }
   env.GIT_TERMINAL_PROMPT = '0'
-  env.GCM_INTERACTIVE = 'never'
+  if (options.temporaryIndex) env.GIT_INDEX_FILE = options.temporaryIndex
+  env.GCM_INTERACTIVE = options.env?.GCM_INTERACTIVE === 'always' ? 'always' : 'never'
   env.LC_ALL = 'C'
   if (options.readOnly !== false) env.GIT_OPTIONAL_LOCKS = '0'
   return env
@@ -110,13 +116,11 @@ function formatCommand(cwd: string, args: string[]): string {
   return ['git', '-C', cwd, ...args].map((arg) => /[\s"'\\]/.test(arg) ? JSON.stringify(arg) : arg).join(' ')
 }
 
-export function runGitStream(cwd: string, args: string[], options: GitStreamOptions = {}): Promise<GitStreamResult> {
-  const readOnly = options.readOnly !== false
-  const maxBytes = options.maxBytes === undefined || !Number.isFinite(options.maxBytes)
-    ? DEFAULT_MAX_BYTES : Math.max(0, Math.floor(options.maxBytes))
+export async function runGitStream(cwd: string, args: string[], options: GitStreamOptions = {}): Promise<GitStreamResult> {
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const outputId = options.output ? randomUUID() : undefined
   const started = Date.now()
+  const deadline = Number.isFinite(timeoutMs) && timeoutMs > 0 ? started + timeoutMs : Infinity
   const entry: GitOutputEntry | undefined = outputId ? {
     id: outputId,
     repoDir: options.repoDir ?? cwd,
@@ -130,6 +134,25 @@ export function runGitStream(cwd: string, args: string[], options: GitStreamOpti
     ...(options.backupPath ? { backupPath: options.backupPath } : {})
   } : undefined
 
+  const delays = options.lockRetryDelaysMs ?? LOCK_RETRY_DELAYS_MS
+  for (let attempt = 0; ; attempt++) {
+    const canRetry = options.readOnly === false && attempt < Math.min(delays.length, LOCK_RETRY_DELAYS_MS.length)
+    const result = await runAttempt(cwd, args, options, entry, deadline, canRetry)
+    if (result) return result
+    const wait = Math.min(delays[attempt], deadline - Date.now())
+    if (wait > 0) {
+      try { await delay(wait, undefined, { signal: options.signal }) } catch (error) {
+        if (!options.signal?.aborted) throw error
+      }
+    }
+  }
+}
+
+function runAttempt(cwd: string, args: string[], options: GitStreamOptions, entry: GitOutputEntry | undefined, deadline: number, canRetry: boolean): Promise<GitStreamResult | undefined> {
+  const readOnly = options.readOnly !== false
+  const maxBytes = options.maxBytes === undefined || !Number.isFinite(options.maxBytes)
+    ? DEFAULT_MAX_BYTES : Math.max(0, Math.floor(options.maxBytes))
+  const outputId = entry?.id
   return new Promise((resolve) => {
     let child: ChildProcess | undefined
     let timer: NodeJS.Timeout | undefined
@@ -159,7 +182,7 @@ export function runGitStream(cwd: string, args: string[], options: GitStreamOpti
       if (!entry || !options.output) return
       options.output.record({
         ...entry,
-        durationMs: Date.now() - started,
+        durationMs: Date.now() - entry.ts,
         ok,
         code,
         stdout: stdoutLog,
@@ -226,7 +249,7 @@ export function runGitStream(cwd: string, args: string[], options: GitStreamOpti
       }
       const diagnostics: string[] = []
       if (spawnError) diagnostics.push(spawnError)
-      else if (timedOut) diagnostics.push(`Git command timed out after ${timeoutMs} ms`)
+      else if (timedOut) diagnostics.push(`Git command timed out after ${options.timeoutMs ?? DEFAULT_TIMEOUT_MS} ms`)
       if (termination && !killed && (code === null || cancelled || timedOut)) {
         diagnostics.push('Unable to terminate the Git process tree; child processes may still be running')
       }
@@ -235,11 +258,17 @@ export function runGitStream(cwd: string, args: string[], options: GitStreamOpti
         const retained = bytes.subarray(0, Math.max(0, maxBytes - captured))
         addText(new StringDecoder('utf8').write(retained), false)
       }
+      const stderrText = stderr.join('')
+      if (canRetry && !cancelled && !timedOut && !spawnError && !truncated && !stdout.length
+        && code !== null && code !== 0 && LOCK_CONFLICT.test(stderrText.trim())) {
+        resolve(undefined)
+        return
+      }
       const limitedAndKilled = stoppedForLimit && killed && (process.platform === 'win32' || signal === 'SIGKILL')
       const ok = !cancelled && !timedOut && !spawnError && (code === 0 || limitedAndKilled)
       publish(code, ok)
       resolve({
-        ok, code, stdout: stdout.join(''), stderr: stderr.join(''), truncated, cancelled,
+        ok, code, stdout: stdout.join(''), stderr: stderrText, truncated, cancelled,
         ...(options.captureBuffer ? { stdoutBuffer: Buffer.concat(stdoutBuffers) } : {}),
         ...(outputId ? { outputId } : {})
       })
@@ -251,11 +280,16 @@ export function runGitStream(cwd: string, args: string[], options: GitStreamOpti
       void finish(null)
       return
     }
+    if (Date.now() >= deadline) {
+      timedOut = true
+      void finish(null)
+      return
+    }
     try {
-      const perfArgs = readOnly ? [
+      const perfArgs = [
         '-c', 'core.preloadindex=true',
         ...(process.platform === 'win32' ? ['-c', 'core.fscache=true', '-c', 'core.longpaths=true'] : [])
-      ] : []
+      ]
       child = spawn('git', ['-C', cwd, ...perfArgs, ...args], {
         env: gitEnv(options), windowsHide: true, detached: process.platform !== 'win32', stdio: [options.input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe']
       })
@@ -270,8 +304,8 @@ export function runGitStream(cwd: string, args: string[], options: GitStreamOpti
       child.once('close', (code, signal) => { void finish(code, signal) })
       options.signal?.addEventListener('abort', abort, { once: true })
       if (options.signal?.aborted) abort()
-      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
-        timer = setTimeout(() => { timedOut = true; stop() }, timeoutMs)
+      if (Number.isFinite(deadline)) {
+        timer = setTimeout(() => { timedOut = true; stop() }, Math.max(0, deadline - Date.now()))
         timer.unref()
       }
     } catch (error) {
