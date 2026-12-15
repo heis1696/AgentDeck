@@ -1,0 +1,67 @@
+﻿/* Task conversation canvas. Loaded after the existing chat styles. */
+.chat-stream .log.chat {
+  padding: 22px 32px 36px 46px;
+  scroll-padding-top: 48px;
+}
+.chat-stream .log.chat > :is(.turn, .log-more, .chat-search, .list-empty) {
+  max-width: 820px;
+}
+.chat-stream .log.chat .turn { gap: 8px; min-width: 0; padding-bottom: 22px; }
+.chat-stream .log.chat .turn-head { opacity: 1; gap: 10px; }
+.chat-stream .turn-rule { height: 1px; background: var(--border-subtle); }
+.chat-stream .log.chat .bubble.user {
+  max-width: 84%;
+  margin: 10px 0 14px auto;
+  padding: 12px 16px;
+  box-shadow: none;
+}
+.chat-stream .chat-stream-identity {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  color: var(--text);
+  font-size: var(--text-caption);
+}
+.chat-stream .chat-stream-identity time { color: var(--text-faint); font-variant-numeric: tabular-nums; }
+.chat-stream .chat-stream-identity > svg { color: var(--chat-turn-done-fg); }
+.chat-stream .chat-stream-mark {
+  display: grid;
+  place-items: center;
+  flex: 0 0 25px;
+  height: 25px;
+  border-radius: var(--radius-sm);
+  background: var(--accent);
+  color: var(--bg-raised);
+}
+.chat-stream .log.chat .turn > :is(.bubble.agent, .worklog, .turn-action) {
+  width: calc(100% - 34px);
+  max-width: calc(100% - 34px);
+  margin-left: 34px;
+  overflow-wrap: anywhere;
+}
+.chat-stream .log.chat .turn > .bubble.user + :is(.sys-strip, .worklog, .turn-action, .bubble.agent) {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+.chat-stream .log.chat .worklog {
+  padding-left: 12px;
+  border-left: 2px solid var(--border-subtle);
+}
+.chat-stream .log.chat .worklog-body { max-height: 280px; }
+.chat-stream .log.chat .tool-chips { margin-left: 0; }
+.chat-stream .log.chat .tool-chip { background: transparent; padding: 0 2px; }
+.chat-stream .log.chat .bubble.agent .md { line-height: var(--leading-relaxed); overflow-wrap: anywhere; }
+.chat-stream .chat-search-bar { max-width: 100%; }
+.chat-stream .chat-search-bar input { min-width: 0; }
+.chat-stream :is(button, summary, input):focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+@container (max-width: 540px) {
+  .chat-stream .log.chat { padding: 14px 14px 32px 26px; }
+  .chat-stream .log.chat .bubble.user { max-width: 90%; }
+  .chat-stream .log.chat .turn > :is(.bubble.agent, .worklog, .turn-action) { width: 100%; max-width: 100%; margin-left: 0; }
+  .chat-stream .chat-search-bar input { width: 110px; }
+}
