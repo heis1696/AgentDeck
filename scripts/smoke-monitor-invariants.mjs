@@ -82,7 +82,7 @@ test('R9-observer', [], (m) => {
 })
 test('R10-dispose', [], (m) => {
   const { manager, clock, open } = setup(m); let calls = 0
-  const first = open({ budgets: { totalMs: 5 }, onEnded: () => calls++ }); const second = open({ budgets: { totalMs: 10 }, onEnded: () => calls++ })
+  const first = open({ budgets: { totalMs: 5 }, onEnded: () => calls++ }); const second = open({ target: { type: 'turn', id: 'second' }, budgets: { totalMs: 10 }, onEnded: () => calls++ })
   assert.equal(clock.pending(), 1); manager.dispose('shutdown'); manager.dispose('disposed'); clock.advance(20)
   assert.equal(calls, 2); assert.equal(clock.pending(), 0); assert.equal(first.snapshot().end.reasonCode, 'shutdown'); assert.equal(second.snapshot().end.exit, 'released')
 })
@@ -91,14 +91,18 @@ test('R11-priority', [], (m) => {
   clock.advance(5); assert.equal(handle.snapshot().end.exit, 'inactive')
   const next = setup(m); const terminal = next.open({ budgets: { totalMs: 5 }, read: () => ({ terminal: true, outcome: 'succeeded' }) })
   next.clock.advance(5); assert.equal(terminal.snapshot().end.exit, 'settled')
+  const signalCase = setup(m); const signalHandle = signalCase.open({ read: () => ({ callerActive: false }) })
+  send(signalCase.manager, signalHandle, { kind: 'terminal', outcome: 'succeeded' }); assert.equal(signalHandle.snapshot().end.exit, 'inactive')
+  const wakeCase = setup(m); const wakeHandle = wakeCase.open({ read: () => ({ terminal: true, outcome: 'succeeded' }) })
+  send(wakeCase.manager, wakeHandle, { kind: 'control', control: 'wake' }); assert.equal(wakeHandle.snapshot().end.exit, 'settled')
 })
 test('scheduler-one-and-revision', ['revision'], (m) => {
-  const real = m.createManualMonitorClock(); const callbacks = []
-  const clock = { monotonicNow: () => real.monotonicNow(), wallNow: () => real.wallNow(), schedule: (delay, callback) => { callbacks.push(callback); return real.schedule(delay, callback) } }
+  const real = m.createManualMonitorClock(); const callbacks = []; let offset = 0
+  const clock = { monotonicNow: () => real.monotonicNow() + offset, wallNow: () => real.wallNow(), schedule: (delay, callback) => { callbacks.push(callback); return real.schedule(delay, callback) } }
   const { manager, open } = setup(m, { clock }); let count = 0
   const first = open({ budgets: { totalMs: 20 }, onEnded: () => count++ }); const old = callbacks[0]
-  const second = open({ budgets: { totalMs: 10 }, onEnded: () => count++ }); assert.equal(real.pending(), 1); assert(first.snapshot().revision >= 2)
-  const scheduled = real.scheduleCount; old(); assert.equal(real.scheduleCount, scheduled); assert.equal(count, 0); assert.equal(real.pending(), 1); assert.equal(second.snapshot().lifecycle, 'open')
+  const second = open({ target: { type: 'turn', id: 'second' }, budgets: { totalMs: 10 }, onEnded: () => count++ }); assert.equal(real.pending(), 1); assert(first.snapshot().revision >= 2)
+  const scheduled = real.scheduleCount; offset = 100; old(); offset = 0; assert.equal(real.scheduleCount, scheduled); assert.equal(count, 0); assert.equal(real.pending(), 1); assert.equal(second.snapshot().lifecycle, 'open')
   real.advance(10); assert.equal(second.snapshot().end.exit, 'capped'); assert.equal(first.snapshot().lifecycle, 'open'); assert.equal(real.pending(), 1)
   real.advance(10); assert.equal(count, 2); assert.equal(real.pending(), 0); manager.dispose('disposed')
 })
@@ -123,7 +127,7 @@ test('fault-isolation', [], (m) => {
   assert.deepEqual(run(true), run(false))
 })
 test('waitsOn-no-liveness', [], (m) => {
-  const { manager, open } = setup(m); const child = open(); const parent = open({ waitsOn: child.monitorId })
+  const { manager, open } = setup(m); const child = open(); const parent = open({ target: { type: 'turn', id: 'parent' }, waitsOn: child.monitorId })
   send(manager, child, { kind: 'evidence', evidence: 'attributed-message' }); assert.equal(child.snapshot().liveness, 'alive')
   assert.equal(parent.snapshot().liveness, 'unknown'); assert.equal(manager.listWaitingOn(child.monitorId)[0].monitorId, parent.monitorId)
 })
@@ -139,10 +143,74 @@ test('pause-freezes', [], (m) => {
   clock.advance(3); manager.pause(handle.monitorId); clock.advance(100); assert.equal(handle.snapshot().lifecycle, 'paused')
   manager.resume(handle.monitorId); clock.advance(6); assert.equal(handle.snapshot().lifecycle, 'open'); clock.advance(1); assert.equal(handle.snapshot().end.exit, 'capped')
 })
+test('off-snapshots-and-authority', [], (m) => {
+  const off = setup(m, { mode: { default: 'off' } })
+  assert.equal(off.open(), undefined); off.manager.port.deliver({ kind: 'heartbeat', identity: { taskId: 'ignored' } })
+  assert.equal(off.clock.scheduleCount, 0); assert.deepEqual(off.manager.list(), []); assert.deepEqual(off.manager.drainTrace(), [])
+  const active = setup(m); const handle = active.open()
+  assert.throws(() => active.open(), /owner/)
+  const snap = handle.snapshot(); assert(Object.isFrozen(snap)); assert(Object.isFrozen(snap.identity)); assert(Object.isFrozen(snap.target)); assert(Object.isFrozen(snap.budgets))
+  const tap = m.createMonitorTap({ deliver() { throw Error('port') } })
+  assert.doesNotThrow(() => tap.signal({ kind: 'heartbeat', identity: { taskId: 'task' } }))
+  assert.equal(m.createMonitorTap(), m.createMonitorTap())
+})
+test('shadow-promise-isolation', [], async (m) => {
+  const { manager, open } = setup(m, { mode: { default: 'shadow' } }); let called = false
+  const handle = open(); handle.ended.then(() => { called = true }); manager.release(handle.monitorId, 'disposed')
+  await Promise.resolve(); assert.equal(called, false)
+})
+test('mode-switch-isolation', [], (m) => {
+  const { manager, clock, open } = setup(m); let calls = 0
+  const handle = open({ budgets: { totalMs: 5 }, onEnded: () => calls++ })
+  assert.equal(clock.pending(), 1); manager.setMode({ default: 'shadow' }); assert.equal(clock.pending(), 0)
+  clock.advance(10); manager.release(handle.monitorId, 'disposed'); assert.equal(calls, 0)
+  manager.setMode({ default: 'off' }); assert.equal(clock.pending(), 0)
+})
+test('background-evidence-and-strategies', [], (m) => {
+  const { manager, clock, open } = setup(m)
+  const background = open({ kind: 'background-task', target: { type: 'background-task', id: 'background' }, budgets: { evidenceTtlMs: 20 } })
+  send(manager, background, { kind: 'evidence', evidence: 'target-status', fingerprint: 'running' })
+  clock.advance(5); send(manager, background, { kind: 'evidence', evidence: 'target-status', fingerprint: 'running' })
+  assert.equal(background.snapshot().lastEvidenceAt, 0)
+  send(manager, background, { kind: 'transport', evidence: 'transport' }); assert.equal(background.snapshot().lastEvidenceAt, 0)
+  clock.advance(1); send(manager, background, { kind: 'evidence', evidence: 'target-query' }); assert.equal(background.snapshot().lastEvidenceAt, 6)
+  clock.advance(20); assert.equal(background.snapshot().liveness, 'unknown')
+  const tool = open({ kind: 'tool-call', target: { type: 'tool-call', id: 'call' } })
+  send(manager, tool, { kind: 'evidence', evidence: 'tool-phase', detail: 'other:started' }); assert.equal(tool.snapshot().lastEvidenceAt, undefined)
+  send(manager, tool, { kind: 'evidence', evidence: 'tool-phase', detail: 'call:started' }); assert.equal(tool.snapshot().liveness, 'alive')
+  send(manager, tool, { kind: 'evidence', evidence: 'tool-phase', detail: 'call:result' }); assert.equal(tool.snapshot().end.targetOutcome, 'succeeded')
+})
 
 try {
   const clean = await bundle('clean')
   for (const item of tests) { await item.run(clean); console.log(`PASS ${item.id}`) }
+  const kernelFile = path.join(temp, 'kernel.cjs')
+  await build({ entryPoints: [path.resolve('src/main/execution/execution-kernel.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: kernelFile, logLevel: 'silent' })
+  const kernelModule = await import(pathToFileURL(kernelFile).href)
+  const runKernel = async (throws) => {
+    const clock = clean.createManualMonitorClock(); const signals = []; const business = []
+    const previous = { setTimeout: globalThis.setTimeout, clearTimeout: globalThis.clearTimeout, now: Date.now }
+    globalThis.setTimeout = (callback, delay) => clock.schedule(delay, callback)
+    globalThis.clearTimeout = (handle) => handle?.cancel()
+    Date.now = () => clock.wallNow()
+    let sweep, timer
+    try {
+      const kernel = new kernelModule.default.ExecutionKernel({ turnBudgetMs: () => 5, status: () => 'running', toolGraceEnabled: () => true, monitorSignal(signal) { signals.push(signal); if (throws) throw Error('observer') } })
+      sweep = kernel.idleSentinel('sweep', (budget) => business.push(['sweep', budget]))
+      kernel.observeWatchdogTool('sweep', { phase: 'started', toolId: 'tool' })
+      kernel.sweepTaskExecutionState('sweep', { watchdog: 'expire' })
+      timer = kernel.idleSentinel('timer', (budget) => business.push(['timer', budget])); clock.advance(5)
+      assert.equal(clock.pending(), 0)
+    } finally { globalThis.setTimeout = previous.setTimeout; globalThis.clearTimeout = previous.clearTimeout; Date.now = previous.now }
+    const results = await Promise.all([sweep.timeout, timer.timeout])
+    assert(signals.some((signal) => signal.control === 'armed' && signal.detail.includes('budgetMs=5')))
+    assert(signals.some((signal) => signal.kind === 'transport' && signal.evidence === 'transport'))
+    assert(signals.some((signal) => signal.evidence === 'tool-phase' && signal.detail === 'tool:started'))
+    assert.deepEqual(signals.filter((signal) => signal.kind === 'verdict').map((signal) => signal.detail), ['sweep', 'timer'])
+    return { business, results }
+  }
+  assert.deepEqual(await runKernel(true), await runKernel(false))
+  console.log('PASS watchdog-observer-isolation')
   const mutants = [
     { id: 'identity', file: 'monitor-manager.ts', find: `if (!matches(state.identity, signal.identity) || (signal.monitorId !== undefined && signal.monitorId !== state.monitorId) || (state.ownerToken !== undefined && signal.ownerToken !== undefined && state.ownerToken !== signal.ownerToken))`, replacement: 'if (false)' },
     { id: 'unknown-dead', file: 'monitor.ts', find: `lifecycle: 'open', liveness: 'unknown', progress: 'quiet'`, replacement: `lifecycle: 'open', liveness: 'dead', progress: 'quiet'` },
@@ -157,7 +225,7 @@ try {
         if (path.basename(args.path) !== mutant.file) return undefined
         const source = await readFile(args.path, 'utf8')
         const parts = source.split(mutant.find)
-        if (parts.length !== 2) throw Error(`mutation expired: ${mutant.id} (${parts.length - 1} matches)`)
+        if (parts.length !== 2) throw Error(`\u53d8\u5f02\u8fc7\u671f: ${mutant.id} (${parts.length - 1} matches)`)
         return { contents: parts.join(mutant.replacement), loader: 'ts' }
       })
     } }

@@ -26,6 +26,7 @@ export class Monitor {
   apply(effect: StrategyEffect, now: number): 'accepted' | 'ignored' {
     const state = this.state
     if (state.lifecycle === 'ended') return 'ignored'
+    if (state.liveness === 'dead' && effect.terminal?.outcome === 'succeeded') return 'ignored'
     if (effect.progress && effect.progress.fingerprint === state.progressFingerprint && !effect.evidence && !effect.terminal && !effect.lease && !effect.wake) return 'ignored'
     if (effect.progress && effect.progress.fingerprint !== state.progressFingerprint) {
       state.progressFingerprint = effect.progress.fingerprint
@@ -83,6 +84,7 @@ export class Monitor {
     if (state.lastProgressAt !== undefined) state.lastProgressAt += elapsed
     if (state.lastEvidenceAt !== undefined) state.lastEvidenceAt += elapsed
     if (state.lastReportedAt !== undefined) state.lastReportedAt += elapsed
+    if (state.idleDeadline !== undefined) state.idleDeadline += elapsed
     state.pausedAt = undefined
     state.lifecycle = 'open'
     state.transitionSeq++
@@ -97,10 +99,10 @@ export function nextCheckAt(snapshot: MonitorSnapshot, applicable: MonitorBudget
   const evidenceBase = Math.max(snapshot.startedAt, snapshot.lastEvidenceAt ?? snapshot.startedAt)
   if (snapshot.liveness === 'dead' && applicable.idleMs !== undefined) deadlines.push(Math.max(snapshot.idleDeadline ?? -Infinity, evidenceBase + applicable.idleMs))
   if (snapshot.liveness === 'unknown' && applicable.unknownMs !== undefined) deadlines.push(Math.max(snapshot.idleDeadline ?? -Infinity, evidenceBase + applicable.unknownMs))
-  if (snapshot.liveness === 'alive' && snapshot.lastEvidenceAt !== undefined) add(snapshot.lastEvidenceAt, applicable.evidenceTtlMs)
+  if (snapshot.liveness === 'alive' && snapshot.lastEvidenceAt !== undefined && applicable.evidenceTtlMs !== undefined) add(snapshot.lastEvidenceAt, Math.max(1, applicable.evidenceTtlMs))
   const progressBase = snapshot.lastProgressAt ?? snapshot.startedAt
   if (snapshot.progress === 'advancing') add(progressBase, applicable.quietMs)
   if (snapshot.progress !== 'stalled') add(progressBase, applicable.stallMs)
-  add(Math.max(snapshot.startedAt, snapshot.lastReportedAt ?? snapshot.startedAt), applicable.heartbeatMs)
+  if (applicable.heartbeatMs !== undefined) add(Math.max(snapshot.startedAt, snapshot.lastReportedAt ?? snapshot.startedAt), Math.max(1, applicable.heartbeatMs))
   return deadlines.length ? Math.min(...deadlines) : undefined
 }

@@ -35,7 +35,7 @@ export const childTaskStrategy = base('child-task', (signal) => {
   const data = record(facts)
   const status = data.status
   const settled = data.settled === true || status === 'done' || status === 'failed' || status === 'cancelled'
-  return { liveness: liveness(data.ownerState), terminal: settled, targetOutcome: status === 'done' ? 'succeeded' : status === 'failed' || status === 'cancelled' ? 'failed' : outcome(data.outcome), inactive: data.callerActive === false }
+  return { liveness: liveness(data.ownerState), terminal: settled, targetOutcome: status === 'done' ? 'succeeded' : status === 'failed' || status === 'cancelled' ? 'failed' : outcome(data.outcome) ?? (settled ? 'lost' : undefined), inactive: data.callerActive === false }
 })
 export const dispatchAckStrategy = base('dispatch-ack', (signal) => signal.kind === 'evidence' && signal.evidence === 'target-result' ? { terminal: { outcome: signal.outcome ?? 'succeeded', evidence: 'target-result' } } : signal.kind === 'terminal' ? terminal(signal) : undefined)
 

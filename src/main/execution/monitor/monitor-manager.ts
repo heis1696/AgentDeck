@@ -10,7 +10,7 @@ export interface TraceSink { write(entry: MonitorTraceEntry): void }
 export interface MonitorHandle { monitorId: string; ended: Promise<MonitorEnd>; snapshot(): MonitorSnapshot; release(reasonCode: MonitorReasonCode): void; pause(): void; resume(): void }
 export interface MonitorOpenOptions { kind: MonitorKind; identity: MonitorIdentity; target: MonitorTargetRef; ownerToken?: string; authority?: 'owner' | 'observer'; waitsOn?: string; budgets?: MonitorBudgets; strategy?: MonitorStrategy; read?: () => unknown; onEnded?: (end: MonitorEnd, handle: MonitorHandle) => void; onHeartbeat?: (snap: MonitorSnapshot) => void }
 export interface MonitorManagerOptions { clock: MonitorClock; hostInstanceId: string; mode: MonitorModeConfig; traceSink?: TraceSink; ringCapacity?: number; onError?: (error: unknown) => void; ids?: () => string }
-interface Entry { monitor: Monitor; mode: MonitorMode; strategy: MonitorStrategy; read?: () => unknown; onEnded?: MonitorOpenOptions['onEnded']; onHeartbeat?: MonitorOpenOptions['onHeartbeat']; resolve: (end: MonitorEnd) => void; handle: MonitorHandle }
+interface Entry { monitor: Monitor; mode: MonitorMode; strategy: MonitorStrategy; read?: () => unknown; onEnded?: MonitorOpenOptions['onEnded']; onHeartbeat?: MonitorOpenOptions['onHeartbeat']; resolve: (end: MonitorEnd) => void; handle: MonitorHandle; backgroundStatusFingerprint?: string }
 const matches = (left: MonitorIdentity, right: MonitorIdentity): boolean => left.taskId === right.taskId && (left.runId === undefined || right.runId === undefined || left.runId === right.runId) && (left.turnId === undefined || right.turnId === undefined || left.turnId === right.turnId) && (left.generation === undefined || right.generation === undefined || left.generation === right.generation)
 const releaseReasons: readonly MonitorReasonCode[] = ['superseded', 'user-stop', 'shutdown', 'disposed']
 
@@ -33,10 +33,23 @@ export class MonitorManager {
     this.port = { deliver: (signal) => { try { this.deliver(signal) } catch (error) { this.error(error) } } }
   }
   modeFor(kind: MonitorKind): MonitorMode { return this.mode.kinds?.[kind] ?? this.mode.default }
-  setMode(mode: MonitorModeConfig): void { this.mode = mode }
+  setMode(mode: MonitorModeConfig): void {
+    const owners = new Set<string>()
+    for (const entry of this.entries.values()) {
+      const state = entry.monitor.state
+      if ((mode.kinds?.[state.kind] ?? mode.default) !== 'enforce' || state.authority !== 'owner' || state.lifecycle === 'ended') continue
+      const key = JSON.stringify([state.kind, state.identity.taskId, state.identity.runId, state.identity.turnId, state.identity.generation, state.target.type, state.target.id, state.target.attempt])
+      if (owners.has(key)) throw new Error('Monitor target already has an owner')
+      owners.add(key)
+    }
+    this.mode = mode
+    for (const entry of this.entries.values()) entry.mode = this.modeFor(entry.monitor.state.kind)
+    this.reschedule()
+  }
   private now(): { monotonic: number; wall: number } { return { monotonic: this.clock.monotonicNow(), wall: this.clock.wallNow() } }
   private error(error: unknown): void { try { this.options.onError?.(error) } catch {} }
   private write(entry: Entry, type: MonitorTraceEntry['type'], detail?: string): void {
+    if (entry.mode === 'off') return
     const item: MonitorTraceEntry = { seq: ++this.sequence, at: this.now(), monitorId: entry.monitor.state.monitorId, kind: entry.monitor.state.kind, type, detail }
     const capacity = Math.max(0, Math.floor(this.options.ringCapacity ?? 1024))
     if (capacity > 0) { if (this.trace.length >= capacity) { this.trace.shift(); entry.monitor.state.traceDropped++ } this.trace.push(item) }
@@ -46,6 +59,13 @@ export class MonitorManager {
   open(options: MonitorOpenOptions): MonitorHandle | undefined {
     const mode = this.modeFor(options.kind)
     if (mode === 'off' || this.disposed) return undefined
+    if (mode === 'enforce' && (options.authority ?? 'owner') === 'owner') {
+      for (const existing of this.entries.values()) {
+        const state = existing.monitor.state
+        const identity = state.identity
+        if (existing.mode === 'enforce' && state.authority === 'owner' && state.lifecycle !== 'ended' && state.kind === options.kind && identity.taskId === options.identity.taskId && identity.runId === options.identity.runId && identity.turnId === options.identity.turnId && identity.generation === options.identity.generation && state.target.type === options.target.type && state.target.id === options.target.id && state.target.attempt === options.target.attempt) throw new Error('Monitor target already has an owner')
+      }
+    }
     const strategy = options.strategy ?? builtInStrategies[options.kind]
     if (!strategy) throw new Error(`No monitor strategy for ${options.kind}`)
     const id = this.options.ids?.() ?? `${this.options.hostInstanceId}:${++this.idSequence}`
@@ -86,7 +106,7 @@ export class MonitorManager {
       if (signal.control === 'pause') this.pause(state.monitorId)
       else if (signal.control === 'resume') this.resume(state.monitorId)
       else if (signal.control === 'release' && signal.releaseReason && releaseReasons.includes(signal.releaseReason)) this.release(state.monitorId, signal.releaseReason)
-      else if (signal.control === 'wake') this.finish(entry, 'woken', 'wake-condition', 'caller')
+      else if (signal.control === 'wake' && !this.checkPriority(entry)) this.finish(entry, 'woken', 'wake-condition', 'caller')
       return
     }
     if (signal.kind === 'verdict') {
@@ -96,6 +116,12 @@ export class MonitorManager {
     }
     if (signal.kind === 'heartbeat') state.heartbeatCount++
     if (signal.kind === 'transport') state.lastTransportAt = now
+    if (signal.kind === 'terminal' && this.checkPriority(entry)) return
+    if (state.kind === 'background-task' && signal.kind === 'evidence' && signal.evidence === 'target-status') {
+      const fingerprint = signal.fingerprint ?? signal.detail ?? ''
+      if (entry.backgroundStatusFingerprint === fingerprint) { state.signalsIgnored++; return }
+      entry.backgroundStatusFingerprint = fingerprint
+    }
     const effect = entry.strategy.accepts(signal) ? entry.strategy.interpret(signal, entry.monitor.snapshot()) : undefined
     if (!effect || entry.monitor.apply(effect, now) === 'ignored') state.signalsIgnored++
     else {
@@ -109,14 +135,24 @@ export class MonitorManager {
     const reason = outcome === 'lost' ? (entry.monitor.state.liveness === 'dead' ? 'target-dead' : 'target-lost') : 'all-terminal'
     this.finish(entry, 'settled', reason, 'target')
   }
+  private checkPriority(entry: Entry): boolean {
+    if (entry.mode !== 'enforce' || entry.monitor.state.lifecycle !== 'open') return false
+    try {
+      const classification = entry.strategy.classify(entry.read?.(), entry.monitor.snapshot())
+      if (classification.inactive) { this.finish(entry, 'inactive', 'caller-inactive', 'ownership'); return true }
+      if (classification.terminal && classification.targetOutcome && isTerminalOutcome(classification.targetOutcome)) {
+        if (entry.monitor.apply({ terminal: { outcome: classification.targetOutcome, evidence: 'target-status' } }, this.clock.monotonicNow()) === 'accepted') { this.finishTarget(entry, classification.targetOutcome); return true }
+      }
+    } catch (error) { this.error(error) }
+    return false
+  }
   private finish(entry: Entry, exit: MonitorEnd['exit'], reasonCode: MonitorReasonCode, endedBy: MonitorEnd['endedBy']): void {
     const end = entry.monitor.end({ exit, reasonCode, endedBy, evidenceKind: entry.monitor.state.evidenceKind }, this.now())
     if (!end) return
     const authoritative = entry.mode === 'enforce' && entry.monitor.state.authority === 'owner'
     this.write(entry, authoritative ? 'ended' : 'would-end', reasonCode)
     if (entry.mode === 'enforce') this.reschedule()
-    entry.resolve(end)
-    if (authoritative) { try { entry.onEnded?.(end, entry.handle) } catch (error) { this.error(error) } }
+    if (authoritative) { entry.resolve(end); try { entry.onEnded?.(end, entry.handle) } catch (error) { this.error(error) } }
   }
   private evaluate(entry: Entry): void {
     const state = entry.monitor.state
@@ -128,14 +164,13 @@ export class MonitorManager {
     try { classification = entry.strategy.classify(facts, entry.monitor.snapshot()) } catch (error) { this.error(error); classification = { liveness: 'unknown' as const } }
     if (classification.inactive) { this.finish(entry, 'inactive', 'caller-inactive', 'ownership'); return }
     if (classification.terminal && classification.targetOutcome && isTerminalOutcome(classification.targetOutcome)) {
-      entry.monitor.apply({ terminal: { outcome: classification.targetOutcome, evidence: 'target-status' } }, now)
-      this.finishTarget(entry, classification.targetOutcome)
-      return
+      if (entry.monitor.apply({ terminal: { outcome: classification.targetOutcome, evidence: 'target-status' } }, now) === 'accepted') { this.finishTarget(entry, classification.targetOutcome); return }
     }
+    if (classification.targetOutcome === 'running') state.targetOutcome = 'running'
     if (state.liveness !== 'dead') {
       if (classification.liveness === 'dead') state.liveness = 'dead'
       else if (classification.liveness === 'alive') { state.liveness = 'alive'; state.lastEvidenceAt = now }
-      else if (state.liveness === 'alive' && state.lastEvidenceAt !== undefined && state.budgets.evidenceTtlMs !== undefined && now >= state.lastEvidenceAt + state.budgets.evidenceTtlMs) state.liveness = 'unknown'
+      else if (state.liveness === 'alive' && state.lastEvidenceAt !== undefined && state.budgets.evidenceTtlMs !== undefined && now >= state.lastEvidenceAt + Math.max(1, state.budgets.evidenceTtlMs)) state.liveness = 'unknown'
     }
     const progressAt = state.lastProgressAt ?? state.startedAt
     if (state.budgets.stallMs !== undefined && now >= progressAt + state.budgets.stallMs) state.progress = 'stalled'
@@ -145,7 +180,7 @@ export class MonitorManager {
     const evidenceAt = Math.max(state.startedAt, state.lastEvidenceAt ?? state.startedAt)
     if (state.liveness === 'dead' && budgets.idleMs !== undefined && now >= Math.max(state.idleDeadline ?? -Infinity, evidenceAt + budgets.idleMs)) { this.finish(entry, 'idle-expired', 'idle-budget', 'manager'); return }
     if (state.liveness === 'unknown' && budgets.unknownMs !== undefined && now >= Math.max(state.idleDeadline ?? -Infinity, evidenceAt + budgets.unknownMs)) { this.finish(entry, 'idle-expired', 'unknown-budget', 'manager'); return }
-    if (budgets.heartbeatMs !== undefined && now >= Math.max(state.startedAt, state.lastReportedAt ?? state.startedAt) + budgets.heartbeatMs) {
+    if (budgets.heartbeatMs !== undefined && now >= Math.max(state.startedAt, state.lastReportedAt ?? state.startedAt) + Math.max(1, budgets.heartbeatMs)) {
       state.lastReportedAt = now
       if (state.authority === 'owner') { try { entry.onHeartbeat?.(entry.monitor.snapshot()) } catch (error) { this.error(error) } }
     }
@@ -175,14 +210,20 @@ export class MonitorManager {
       this.reschedule()
     })
   }
-  release(value: string | MonitorIdentity, reasonCode: MonitorReasonCode): void { if (!releaseReasons.includes(reasonCode)) return; for (const entry of this.find(value)) this.finish(entry, 'released', reasonCode, 'caller') }
+  release(value: string | MonitorIdentity, reasonCode: MonitorReasonCode): void {
+    if (!releaseReasons.includes(reasonCode)) return
+    for (const entry of this.find(value)) {
+      if (entry.mode === 'enforce') this.evaluate(entry)
+      this.finish(entry, 'released', reasonCode, 'caller')
+    }
+  }
   pause(id: string): void { const entry = this.entries.get(id); if (!entry) return; entry.monitor.pause(this.clock.monotonicNow()); if (entry.mode === 'enforce') this.reschedule() }
   resume(id: string): void { const entry = this.entries.get(id); if (!entry) return; entry.monitor.resume(this.clock.monotonicNow()); if (entry.mode === 'enforce') this.reschedule() }
   settleTarget(value: string | MonitorIdentity, outcome: MonitorTargetOutcome): void {
     if (!isTerminalOutcome(outcome)) return
     for (const entry of this.find(value)) {
       if (entry.monitor.state.lifecycle === 'ended') entry.monitor.recordLateOutcome(outcome)
-      else { entry.monitor.apply({ terminal: { outcome, evidence: 'target-result' } }, this.clock.monotonicNow()); this.finishTarget(entry, outcome) }
+      else if (!this.checkPriority(entry) && entry.monitor.apply({ terminal: { outcome, evidence: 'target-result' } }, this.clock.monotonicNow()) === 'accepted') this.finishTarget(entry, outcome)
     }
   }
   takeLateDelivery(id: string): MonitorTargetOutcome | undefined { return this.entries.get(id)?.monitor.takeLateDelivery() }
