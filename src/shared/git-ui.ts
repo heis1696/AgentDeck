@@ -29,7 +29,7 @@ export type GitUiErrorCode =
 
 export type GitUiResult<T> =
   | { ok: true; data: T; outputId?: string }
-  | { ok: false; code: GitUiErrorCode; error: string; outputId?: string; conflictFiles?: string[]; conflictKind?: GitConflictKind; authRequired?: boolean; cancelled?: boolean; backupPath?: string }
+  | { ok: false; code: GitUiErrorCode; error: string; outputId?: string; conflictFiles?: string[]; conflictKind?: GitConflictKind; authRequired?: boolean; authHost?: string; cancelled?: boolean; backupPath?: string }
 
 /** 目录所有权三态（由主进程按 TaskStore 与 worktree 元数据实时判定） */
 export type GitDirOwnership = 'writable-main' | 'readonly-managed' | 'locked-by-task' | 'not-a-repo'
@@ -75,6 +75,8 @@ export interface GitBranchSummary {
   name: string
   current: boolean
   upstream?: string
+  /** 当前分支对应远端的规范化 Origin（protocol://host[:port]，脱敏无凭据/路径），供密码库与登录窗预填 */
+  remoteOrigin?: string
   ahead: number
   behind: number
   isIntegration: boolean
@@ -110,6 +112,8 @@ export interface GitWorkbenchStatus {
   detached: boolean
   unborn: boolean
   upstream?: string
+  /** 当前分支对应远端的规范化 Origin（protocol://host[:port]，脱敏无凭据/路径），供密码库与登录窗预填 */
+  remoteOrigin?: string
   ahead: number
   behind: number
   conflictKind?: GitConflictKind
@@ -264,6 +268,11 @@ export interface GitCommitData {
 
 export type GitPullMode = 'ff-only' | 'merge' | 'rebase'
 
+export interface GitSyncEphemeralCredential {
+  username: string
+  secret: string
+}
+
 export interface GitSyncInput {
   dir: string
   op: 'fetch' | 'pull' | 'push'
@@ -272,8 +281,10 @@ export interface GitSyncInput {
   opId?: string
   expectedHeadSha?: string
   expectedBranch?: string
-  /** 用户在收到 auth-required 后显式点击重试时允许弹出系统 Git Credential Manager 登录窗 */
+  /** 用户在登录弹窗点击「改用系统凭据弹窗」时允许弹出 OS Git Credential Manager 登录窗 */
   allowInteractiveAuth?: boolean
+  /** 仅本次同步使用的一次性凭据（未勾选保存到密码库时传入，绝不落盘、绝不进日志） */
+  ephemeralCredential?: GitSyncEphemeralCredential
 }
 
 export interface GitSyncData {
@@ -572,6 +583,47 @@ export interface GitRevealFileData {
   path: string
 }
 
+export interface GitCredentialEntry {
+  id: string
+  /** 规范化后的远端 Origin（protocol://host[:port]，不含账号密码与仓库路径） */
+  host: string
+  username: string
+  updatedAt: number
+}
+
+export interface GitCredentialListData {
+  entries: GitCredentialEntry[]
+  encryptionAvailable: boolean
+}
+
+export interface GitCredentialSaveInput {
+  /** 支持输入 Origin 或完整 http(s) 仓库地址，主进程统一规范化为 protocol://host[:port] */
+  host: string
+  username: string
+  secret: string
+}
+
+export interface GitCredentialDeleteInput {
+  id: string
+}
+
+/** 将 HTTP(S) Git 远端地址规范化为 protocol://host[:port]（剥离内嵌凭据、路径与查询串；非法地址返回 null） */
+export function normalizeGitCredentialHost(raw: string): string | null {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 2048 || /[\x00-\x1f\x7f\s]/.test(trimmed)) return null
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+    if (!parsed.hostname) return null
+    const defaultPort = parsed.protocol === 'https:' ? '443' : '80'
+    const port = parsed.port && parsed.port !== defaultPort ? `:${parsed.port}` : ''
+    return `${parsed.protocol}//${parsed.hostname.toLowerCase()}${port}`
+  } catch {
+    return null
+  }
+}
+
 export interface GitUiBridge {
   repos: (recentDirs: string[]) => Promise<GitUiResult<GitRepoSummaryItem[]>>
   status: (dir: string) => Promise<GitUiResult<GitWorkbenchStatus>>
@@ -601,6 +653,9 @@ export interface GitUiBridge {
   applyHunk: (input: GitApplyHunkInput) => Promise<GitUiResult<GitApplyHunkData>>
   ignoreFile: (input: GitIgnoreInput) => Promise<GitUiResult<GitIgnoreData>>
   revealFile: (input: GitRevealFileInput) => Promise<GitUiResult<GitRevealFileData>>
+  credentialList?: () => Promise<GitUiResult<GitCredentialListData>>
+  credentialSave?: (input: GitCredentialSaveInput) => Promise<GitUiResult<GitCredentialEntry>>
+  credentialDelete?: (input: GitCredentialDeleteInput) => Promise<GitUiResult<{ deleted: boolean }>>
   onOutput: (cb: (entry: GitOutputEntry) => void) => () => void
   onChanged: (cb: (event: GitChangedEvent) => void) => () => void
 }
@@ -628,6 +683,8 @@ export interface ParsedPorcelainV2 {
   detached: boolean
   unborn: boolean
   upstream?: string
+  /** 当前分支对应远端的规范化 Origin（protocol://host[:port]，脱敏无凭据/路径），供密码库与登录窗预填 */
+  remoteOrigin?: string
   ahead: number
   behind: number
   staged: GitStatusEntry[]

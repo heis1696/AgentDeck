@@ -37,6 +37,8 @@ import type {
   GitCommitOpInput,
   GitConflictActionInput,
   GitConflictResolveSideInput,
+  GitCredentialDeleteInput,
+  GitCredentialSaveInput,
   GitDiscardInput,
   GitDispatchAgentInput,
   GitIgnoreInput,
@@ -494,6 +496,9 @@ const api: AgentDeckApi = {
     applyHunk: (input: GitApplyHunkInput) => invoke('git-ui:apply-hunk', input),
     ignoreFile: (input: GitIgnoreInput) => invoke('git-ui:ignore-file', input),
     revealFile: (input: GitRevealFileInput) => invoke('git-ui:reveal-file', input),
+    credentialList: () => invoke('git-ui:credential-list'),
+    credentialSave: (input: GitCredentialSaveInput) => invoke('git-ui:credential-save', input),
+    credentialDelete: (input: GitCredentialDeleteInput) => invoke('git-ui:credential-delete', input),
     onOutput: (cb: (entry: GitOutputEntry) => void) => {
       const handler = (_event: Electron.IpcRendererEvent, entry: GitOutputEntry) => cb(entry)
       ipcRenderer.on('git-ui:output', handler)

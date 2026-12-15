@@ -4,6 +4,7 @@ import { sanitizeGitOutput } from '../../shared/git-ui'
 import type {
   GitAiCommitMsgInput, GitApplyHunkInput, GitBranchOpInput, GitChangedEvent, GitCommitDetailRequest,
   GitCommitInput, GitCommitOpInput, GitConflictActionInput, GitConflictResolveSideInput,
+  GitCredentialDeleteInput, GitCredentialEntry, GitCredentialListData, GitCredentialSaveInput,
   GitDiscardInput, GitDispatchAgentInput, GitIgnoreInput, GitLogRequest, GitMergeIntegrationData,
   GitMergeIntegrationInput, GitOutputEntry, GitRevealFileInput, GitStageInput, GitStashOpInput,
   GitSyncInput, GitTagOpInput, GitUiBridge, GitUiDiffRequest, GitUiResult
@@ -254,5 +255,14 @@ export class GitWorkbenchService implements GitUiBridge {
   ignoreFile(input: GitIgnoreInput) { return this.write(input, 'ignore-file', write => ignoreFiles(write, input)) }
   revealFile(input: GitRevealFileInput) {
     return this.run(async () => revealFile(await this.context(input.dir), input, this.deps.showItemInFolder, this.deps.openPath))
+  }
+  credentialList(): Promise<GitUiResult<GitCredentialListData>> {
+    return this.run(async () => ({ ok: true, data: { entries: [], encryptionAvailable: false } }))
+  }
+  credentialSave(_input: GitCredentialSaveInput): Promise<GitUiResult<GitCredentialEntry>> {
+    return this.run(async () => ({ ok: false, code: 'unsupported', error: 'Git 凭据库尚未初始化' }))
+  }
+  credentialDelete(_input: GitCredentialDeleteInput): Promise<GitUiResult<{ deleted: boolean }>> {
+    return this.run(async () => ({ ok: false, code: 'unsupported', error: 'Git 凭据库尚未初始化' }))
   }
 }

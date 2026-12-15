@@ -1,0 +1,517 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>AgentDeck 内置 Git 工作台 — v4 视觉与交互基准原型</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --bg-raised: #161922;
+    --bg-inset: #0b0d12;
+    --bg-hover: rgba(255,255,255,.06);
+    --border: rgba(255,255,255,.08);
+    --border-strong: rgba(255,255,255,.15);
+    --border-focus: #6366f1;
+    --text: #e6e9f2;
+    --text-dim: #9aa3b8;
+    --text-faint: #677086;
+    --accent: #6366f1;
+    --accent-hover: #5254e6;
+    --accent-ink: #ffffff;
+    --accent-soft: rgba(99,102,241,.16);
+    --violet: #a78bfa;
+    --violet-soft: rgba(167,139,250,.14);
+    --violet-line: rgba(167,139,250,.32);
+    --ok: #34d399;
+    --ok-bg: rgba(52,211,153,.13);
+    --warn: #fbbf24;
+    --warn-bg: rgba(251,191,36,.13);
+    --err: #f87171;
+    --err-bg: rgba(248,113,113,.13);
+    --err-border: rgba(248,113,113,.32);
+    --shadow-pop: 0 12px 32px rgba(0,0,0,.48);
+    --radius-sm: 6px;
+    --radius-md: 10px;
+    --radius-lg: 14px;
+    --font-sans: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+    --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+  }
+  [data-theme="light"] {
+    --bg: #f6f7fb;
+    --bg-raised: #ffffff;
+    --bg-inset: #eef1f6;
+    --bg-hover: rgba(15,23,42,.05);
+    --border: rgba(15,23,42,.09);
+    --border-strong: rgba(15,23,42,.18);
+    --text: #0f172a;
+    --text-dim: #475569;
+    --text-faint: #8492a6;
+    --accent: #4f46e5;
+    --accent-hover: #4338ca;
+    --accent-soft: rgba(79,70,229,.11);
+    --violet: #7c3aed;
+    --violet-soft: rgba(124,58,237,.10);
+    --violet-line: rgba(124,58,237,.28);
+    --ok: #059669;
+    --ok-bg: rgba(5,150,105,.10);
+    --warn: #b45309;
+    --warn-bg: rgba(217,119,6,.11);
+    --err: #dc2626;
+    --err-bg: rgba(220,38,38,.09);
+    --err-border: rgba(220,38,38,.28);
+    --shadow-pop: 0 12px 32px rgba(15,23,42,.16);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 13px/1.45 var(--font-sans); overflow: hidden; }
+  .demo-bar {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 6px 14px; background: var(--bg-inset); border-bottom: 1px solid var(--border);
+    font-size: 12px; color: var(--text-dim);
+  }
+  .demo-bar strong { color: var(--text); }
+  .shell { display: flex; flex-direction: column; height: calc(100vh - 38px); min-height: 0; }
+
+  /* 1. 顶栏（全中文 + 凭据库按钮 + 完整 busy 锁定） */
+  .topbar {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 8px 14px; background: var(--bg-raised); border-bottom: 1px solid var(--border); flex: none;
+  }
+  .group { display: inline-flex; align-items: center; gap: 5px; }
+  .segmented {
+    display: inline-flex; align-items: center; gap: 2px; padding: 2px;
+    background: var(--bg-inset); border: 1px solid var(--border); border-radius: var(--radius-sm);
+  }
+  .sep { width: 1px; height: 18px; background: var(--border-strong); margin: 0 2px; }
+  .btn, .select {
+    height: 28px; padding: 0 9px; border-radius: var(--radius-sm);
+    border: 1px solid var(--border); background: var(--bg-inset); color: var(--text);
+    font: inherit; font-size: 12px; display: inline-flex; align-items: center; gap: 5px;
+    cursor: pointer; white-space: nowrap; transition: background .12s, border-color .12s, opacity .12s;
+  }
+  .btn:hover:not(:disabled), .select:hover:not(:disabled) { background: var(--bg-hover); border-color: var(--border-strong); }
+  .btn:disabled, .select:disabled { opacity: .42; cursor: not-allowed; }
+  .btn-ghost { background: transparent; border-color: transparent; color: var(--text-dim); }
+  .btn-ghost:hover:not(:disabled) { color: var(--text); background: var(--bg-hover); }
+  .btn-primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; font-weight: 600; }
+  .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+  .btn-danger { color: var(--err); border-color: var(--err-border); background: var(--err-bg); }
+  .btn-sm { height: 24px; padding: 0 8px; font-size: 11.5px; }
+  .segmented .btn, .segmented .select { height: 24px; background: transparent; border-color: transparent; }
+  .branch-pill {
+    display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px;
+    border-radius: var(--radius-sm); background: var(--accent-soft); color: var(--accent);
+    border: 1px solid rgba(99,102,241,.3); font: 600 12px var(--font-mono);
+  }
+  .sync-tag { padding: 1px 6px; border-radius: 99px; background: var(--bg-raised); color: var(--text); font-size: 11px; }
+  .spacer { flex: 1; }
+
+  /* 2. 操作进行中进度条（直观状态 + 耗时 + 锁定说明 + 取消） */
+  .progress-bar {
+    position: relative; overflow: hidden; flex: none;
+    display: flex; align-items: center; gap: 10px; padding: 7px 14px;
+    background: color-mix(in srgb, var(--accent) 12%, var(--bg-raised));
+    border-bottom: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+    font-size: 12px;
+  }
+  .progress-bar::after {
+    content: ""; position: absolute; left: 0; bottom: 0; height: 2px; width: 32%;
+    background: linear-gradient(90deg, transparent, var(--accent), transparent);
+    animation: slide 1.25s ease-in-out infinite;
+  }
+  @keyframes slide { from { transform: translateX(-110%); } to { transform: translateX(340%); } }
+  .spinner {
+    width: 14px; height: 14px; border-radius: 50%;
+    border: 2px solid color-mix(in srgb, var(--accent) 28%, transparent);
+    border-top-color: var(--accent); animation: spin .75s linear infinite; flex: none;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .progress-title { font-weight: 600; color: var(--text); }
+  .progress-meta { color: var(--text-dim); font-variant-numeric: tabular-nums; }
+  .progress-lock {
+    padding: 1px 7px; border-radius: 99px; font-size: 11px;
+    background: var(--bg-inset); color: var(--text-dim); border: 1px solid var(--border);
+  }
+
+  /* 3. 重新设计的错误横幅（默认单行克制，不爆窗；点击展开有界详情框） */
+  .error-banner {
+    flex: none; padding: 8px 14px;
+    background: var(--err-bg); border-bottom: 1px solid var(--err-border);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .error-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .error-pill {
+    flex: none; padding: 2px 8px; border-radius: 99px; font-size: 11.5px; font-weight: 600;
+    background: color-mix(in srgb, var(--err) 22%, transparent); color: var(--err);
+  }
+  .error-summary {
+    flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    color: var(--text); font-size: 12px;
+  }
+  .error-acts { flex: none; display: inline-flex; align-items: center; gap: 6px; }
+  .error-detail {
+    margin: 0; padding: 8px 10px; max-height: 132px; overflow: auto;
+    border-radius: var(--radius-sm); border: 1px solid var(--err-border);
+    background: var(--bg-inset); color: var(--text);
+    font: 11.5px/1.5 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere;
+    user-select: text; cursor: text;
+  }
+
+  /* 主体 */
+  .body { flex: 1; min-height: 0; display: flex; overflow: hidden; }
+  .sidebar {
+    width: 228px; flex: none; padding: 10px 8px; overflow: auto;
+    background: var(--bg-raised); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .tree-card { border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-inset); overflow: hidden; }
+  .tree-head {
+    display: flex; align-items: center; gap: 6px; padding: 7px 9px;
+    font-size: 12px; font-weight: 600; color: var(--text);
+    background: color-mix(in srgb, var(--bg-raised) 70%, transparent);
+    border-bottom: 1px solid var(--border);
+  }
+  .tree-cnt { margin-left: auto; padding: 0 6px; border-radius: 99px; font-size: 11px; background: var(--bg-hover); color: var(--text-dim); }
+  .tree-items { padding: 4px 6px 6px 14px; display: flex; flex-direction: column; gap: 2px; border-left: 1px solid var(--border); margin-left: 12px; }
+  .tree-item { display: flex; align-items: center; gap: 6px; padding: 4px 6px; border-radius: 5px; font-size: 12px; color: var(--text-dim); }
+  .tree-item.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+
+  .workspace { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .modebar {
+    display: flex; align-items: center; gap: 8px; padding: 6px 12px;
+    background: var(--bg-raised); border-bottom: 1px solid var(--border);
+  }
+  .tab {
+    padding: 5px 10px; border-radius: var(--radius-sm); border: 1px solid transparent;
+    background: transparent; color: var(--text-dim); font: inherit; font-size: 12px; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .tab.active { background: var(--accent-soft); color: var(--accent); border-color: rgba(99,102,241,.28); font-weight: 600; }
+  .tab .badge { padding: 0 6px; border-radius: 99px; font-size: 11px; background: var(--bg-inset); color: var(--text-dim); }
+
+  .wt-grid { flex: 1; min-height: 0; display: flex; }
+  .wt-files { flex: 1; min-width: 0; display: flex; flex-direction: column; padding: 10px; gap: 8px; }
+  .pane-box { flex: 1; min-height: 0; display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-raised); overflow: hidden; }
+  .sec-bar { display: flex; align-items: center; gap: 7px; padding: 7px 10px; border-bottom: 1px solid var(--border); font-size: 12px; font-weight: 600; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; }
+  .dot.u { background: var(--warn); }
+  .dot.s { background: var(--ok); }
+  .file-row { display: flex; align-items: center; gap: 8px; padding: 5px 10px; font-size: 12px; border-bottom: 1px solid var(--border); }
+  .file-row:hover { background: var(--bg-hover); }
+  .st-m { width: 16px; text-align: center; font: 700 11px var(--font-mono); color: var(--warn); }
+  .dir-dim { color: var(--text-faint); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .wt-commit { width: 320px; flex: none; border-left: 1px solid var(--border); background: var(--bg-raised); padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+  .commit-card { border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: var(--bg-inset); padding: 8px; display: flex; flex-direction: column; gap: 8px; }
+  .commit-card textarea { width: 100%; height: 90px; resize: none; border: 0; outline: 0; background: transparent; color: var(--text); font: inherit; }
+
+  /* 4. 悬浮提示组件（GitTooltip 基准：portal 定宽、带标题+白话说明、永不裁切） */
+  #tooltip {
+    position: fixed; z-index: 9999; pointer-events: none; opacity: 0; transform: translateY(3px);
+    transition: opacity .12s ease, transform .12s ease;
+    max-width: 260px; padding: 7px 10px; border-radius: var(--radius-sm);
+    background: var(--bg-raised); border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-pop); color: var(--text); font-size: 12px; line-height: 1.45;
+  }
+  #tooltip.show { opacity: 1; transform: none; }
+  #tooltip .tt-title { font-weight: 600; margin-bottom: 2px; }
+  #tooltip .tt-desc { color: var(--text-dim); font-size: 11.5px; }
+
+  /* 5. 有界模态弹窗基准（多文件确认窗 / 远端凭据登录窗 / 密码库管理窗） */
+  .overlay {
+    position: fixed; inset: 0; z-index: 200; background: rgba(0,0,0,.55);
+    display: none; align-items: center; justify-content: center; padding: 16px;
+  }
+  .overlay.open { display: flex; }
+  .modal {
+    width: min(480px, calc(100vw - 32px)); max-height: min(82vh, 560px);
+    display: flex; flex-direction: column; overflow: hidden;
+    background: var(--bg-raised); border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg); box-shadow: var(--shadow-pop);
+  }
+  .modal-head { padding: 14px 16px 10px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 8px; }
+  .modal-head h2 { margin: 0; font-size: 15px; }
+  .modal-body { padding: 14px 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+  .modal-foot { padding: 10px 16px 14px; border-top: 1px solid var(--border); display: flex; justify-content: flex-end; gap: 8px; flex: none; }
+  .file-preview {
+    padding: 8px 10px; border-radius: var(--radius-sm); background: var(--bg-inset); border: 1px solid var(--border);
+    font: 11.5px/1.6 var(--font-mono); color: var(--text-dim); max-height: 150px; overflow-y: auto;
+  }
+  .field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-dim); }
+  .field input {
+    height: 32px; padding: 0 10px; border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong); background: var(--bg-inset); color: var(--text); font: inherit;
+  }
+  .vault-item {
+    display: flex; align-items: center; gap: 10px; padding: 8px 10px;
+    border-radius: var(--radius-sm); border: 1px solid var(--border); background: var(--bg-inset);
+  }
+  .vault-host { font: 600 12px var(--font-mono); color: var(--text); }
+  .vault-user { font-size: 11.5px; color: var(--text-dim); }
+  .lock-badge { padding: 2px 7px; border-radius: 99px; font-size: 11px; background: var(--ok-bg); color: var(--ok); }
+
+  /* 6. 有界 Toast（固定宽度、最大高度、不重复爆窗） */
+  .toast-host { position: fixed; right: 16px; bottom: 16px; z-index: 150; width: min(380px, calc(100vw - 32px)); display: flex; flex-direction: column; gap: 8px; }
+  .toast {
+    display: flex; align-items: flex-start; gap: 9px; padding: 10px 12px;
+    border-radius: var(--radius-md); background: var(--bg-raised);
+    border: 1px solid var(--border-strong); box-shadow: var(--shadow-pop); max-height: 148px;
+  }
+  .toast-text { flex: 1; min-width: 0; max-height: 104px; overflow-y: auto; font-size: 12px; line-height: 1.45; }
+</style>
+</head>
+<body>
+<div class="demo-bar">
+  <strong>v4 视觉原型（悬停任意按钮可看中文悬浮提示）</strong>
+  <button class="btn btn-sm" onclick="toggleTheme()">切换深浅主题</button>
+  <button class="btn btn-sm" onclick="toggleBusy()">切换「拉取中」全锁定态</button>
+  <button class="btn btn-sm" onclick="toggleErrDetail()">切换错误横幅展开/收起</button>
+  <button class="btn btn-sm" onclick="openModal('m-confirm')">预览 42 文件确认弹窗</button>
+  <button class="btn btn-sm" onclick="openModal('m-login')">预览直弹凭据登录窗</button>
+  <button class="btn btn-sm" onclick="openModal('m-vault')">预览密码库管理窗</button>
+</div>
+
+<div class="shell" id="app">
+  <header class="topbar">
+    <div class="group">
+      <select class="select lockable" data-tip-t="切换仓库" data-tip-d="选择要查看和管理的本地 Git 项目目录">
+        <option>nxii (0.1.0.0)</option><option>AgentDeck (main)</option>
+      </select>
+      <button class="btn lockable" data-tip-t="添加本地仓库" data-tip-d="选择本机已有 Git 目录并常驻保存到列表">+ 添加仓库</button>
+    </div>
+    <span class="branch-pill" data-tip-t="当前分支与同步进度" data-tip-d="↑ 表示本地待推送提交数，↓ 表示远端待拉取提交数">🌿 0.1.0.0 <span class="sync-tag">↑0 ↓3</span></span>
+    <div class="sep"></div>
+    <div class="segmented">
+      <button class="btn lockable" data-tip-t="获取 (Fetch)" data-tip-d="仅同步远端最新分支与提交记录，不改动本地工作区代码">⬇ 获取</button>
+      <button class="btn lockable" data-tip-t="拉取 (Pull)" data-tip-d="获取远端更新并按右侧策略合并到当前分支；若需登录将自动弹出凭据窗">⏬ 拉取</button>
+      <select class="select lockable" data-tip-t="拉取合并策略" data-tip-d="仅快进：无分叉才更新；合并：产生合并提交；变基：将本地提交挪到远端之后">
+        <option>仅快进</option><option>合并</option><option>变基</option>
+      </select>
+      <button class="btn lockable" data-tip-t="推送 (Push)" data-tip-d="将本地已提交的历史上传到远端服务器">⬆ 推送</button>
+    </div>
+    <div class="sep"></div>
+    <div class="group">
+      <button class="btn lockable" data-tip-t="新建分支" data-tip-d="基于当前提交创建一个新的本地分支">+ 新建分支</button>
+      <button class="btn lockable" data-tip-t="贮藏 (Stash)" data-tip-d="把当前未提交的改动临时存起来，稍后再恢复">📦 贮藏 ▾</button>
+    </div>
+    <div class="spacer"></div>
+    <div class="group">
+      <button class="btn btn-ghost lockable" onclick="openModal('m-vault')" data-tip-t="密码库（凭据管理）" data-tip-d="使用系统加密保存各 Git 服务器的账号与访问令牌，拉取/推送免重复输入">🔑 凭据</button>
+      <button class="btn btn-ghost lockable" data-tip-t="刷新状态" data-tip-d="重新扫描工作区文件变更、分支和提交图谱">↻ 刷新</button>
+      <button class="btn btn-ghost" data-tip-t="命令日志 (Output)" data-tip-d="查看后台执行过的 Git 原始命令与完整输出，便于排查问题">⌘ 命令日志</button>
+    </div>
+  </header>
+
+  <!-- 操作进行中进度条 -->
+  <div class="progress-bar" id="progressBar" role="status" aria-live="polite">
+    <span class="spinner"></span>
+    <span class="progress-title">正在拉取远端更新（仅快进）…</span>
+    <span class="progress-meta">已耗时 4 秒</span>
+    <span class="progress-lock">执行中已锁定其他写入操作</span>
+    <div class="spacer"></div>
+    <button class="btn btn-sm btn-ghost">查看命令日志</button>
+    <button class="btn btn-sm btn-danger" onclick="toggleBusy()">取消操作</button>
+  </div>
+
+  <!-- 重新设计的错误横幅：默认紧凑单行，可展开有界详情框 -->
+  <div class="error-banner" id="errorBanner" role="alert">
+    <div class="error-head">
+      <span class="error-pill">✕ 丢弃改动失败</span>
+      <span class="error-summary">error: unable to stat just-written file 'client/Assets/YMX/Material/M_smokeflip1 12.mat' 等 22 条错误</span>
+      <div class="error-acts">
+        <button class="btn btn-sm" id="btnToggleDetail" onclick="toggleErrDetail()">展开详情 (22 行)</button>
+        <button class="btn btn-sm">复制报错</button>
+        <button class="btn btn-sm">命令日志</button>
+        <button class="btn btn-sm btn-ghost" onclick="this.closest('.error-banner').style.display='none'">×</button>
+      </div>
+    </div>
+    <pre class="error-detail" id="errDetail" style="display:none">恢复文件失败：
+error: unable to stat just-written file 'client/Assets/YMX/Material/M_smokeflip1 12.mat': No such file or directory
+error: unable to stat just-written file 'client/Assets/YMX/Material/ParticlTrail1 3.mat': No such file or directory
+...（超长报错始终限制在 132px 滚动框内，绝不撑爆窗口）</pre>
+  </div>
+
+  <div class="body">
+    <aside class="sidebar">
+      <div class="tree-card">
+        <div class="tree-head"><span>🤖 AgentDeck 联动</span><span class="tree-cnt">1</span></div>
+        <div class="tree-items"><div class="tree-item">T-42 修复材质导入脚本</div></div>
+      </div>
+      <div class="tree-card">
+        <div class="tree-head"><span>🌿 本地分支</span><span class="tree-cnt">3</span></div>
+        <div class="tree-items">
+          <div class="tree-item active">★ 0.1.0.0</div>
+          <div class="tree-item">main</div>
+          <div class="tree-item">banshu</div>
+        </div>
+      </div>
+      <div class="tree-card">
+        <div class="tree-head"><span>🌐 远端分支</span><span class="tree-cnt">4</span></div>
+        <div class="tree-items"><div class="tree-item">origin/0.1.0.0</div><div class="tree-item">origin/main</div></div>
+      </div>
+      <div class="tree-card">
+        <div class="tree-head"><span>🏷 标签</span><span class="tree-cnt">2</span></div>
+        <div class="tree-items"><div class="tree-item">v0.1.0-alpha</div></div>
+      </div>
+      <div class="tree-card">
+        <div class="tree-head"><span>📦 贮藏</span><span class="tree-cnt">1</span></div>
+        <div class="tree-items"><div class="tree-item">临时材质测试</div></div>
+      </div>
+    </aside>
+
+    <main class="workspace">
+      <div class="modebar">
+        <button class="tab" data-tip-t="提交历史" data-tip-d="以多轨拓扑图查看所有分支提交记录与改动文件">提交历史</button>
+        <button class="tab active" data-tip-t="工作区变更" data-tip-d="筛选待暂存与已暂存文件，编写说明并提交到本地">工作区变更 <span class="badge">42</span></button>
+        <button class="tab" data-tip-t="集成分支审查" data-tip-d="查看 Agent 任务产出的集成分支并一键合入主分支">集成分支审查 <span class="badge">1</span></button>
+      </div>
+      <div class="wt-grid">
+        <div class="wt-files">
+          <div class="pane-box">
+            <div class="sec-bar">
+              <span class="dot u"></span><span>待暂存改动</span><span class="tree-cnt">42</span>
+              <div class="spacer"></div>
+              <button class="btn btn-sm lockable" data-tip-t="暂存选中文件" data-tip-d="将选中的改动加入暂存区，准备纳入下一次提交">暂存选中 (42)</button>
+              <button class="btn btn-sm btn-danger lockable" onclick="openModal('m-confirm')" data-tip-t="丢弃选中改动" data-tip-d="将已跟踪文件还原到暂存区状态；未跟踪文件移入系统回收站">丢弃选中</button>
+              <button class="btn btn-sm lockable">全部暂存</button>
+            </div>
+            <div class="file-row"><span class="st-m">M</span><strong>M_smokeflip1 12.mat</strong><span class="dir-dim">client/Assets/YMX/Material/</span></div>
+            <div class="file-row"><span class="st-m">M</span><strong>Capsule0.5x2_90_FX.prefab</strong><span class="dir-dim">client/Assets/AssetRaw/FX/</span></div>
+            <div class="file-row"><span class="st-m">M</span><strong>Rock_002_1_UP.mat</strong><span class="dir-dim">client/Assets/Art/Level/Terrain/</span></div>
+          </div>
+          <div class="pane-box" style="flex:.7">
+            <div class="sec-bar"><span class="dot s"></span><span>已暂存（待提交）</span><span class="tree-cnt">0</span></div>
+            <div style="padding:18px;text-align:center;color:var(--text-faint)">尚无已暂存文件</div>
+          </div>
+        </div>
+        <aside class="wt-commit">
+          <div class="group"><strong>提交到 0.1.0.0</strong><div class="spacer"></div><button class="btn btn-sm lockable" data-tip-t="AI 起草提交说明" data-tip-d="让内置 Git 助手根据当前改动自动生成规范的中文提交说明">✨ AI 起草</button></div>
+          <div class="commit-card">
+            <textarea class="lockable" placeholder="输入提交说明…（Ctrl+Enter 提交）"></textarea>
+            <div class="group">
+              <label data-tip-t="修正上次提交 (Amend)" data-tip-d="将已暂存改动合并进最近一次本地提交，不产生新提交"><input type="checkbox" class="lockable" /> 修正上次提交</label>
+              <div class="spacer"></div>
+              <button class="btn btn-primary lockable">提交 (0)</button>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </main>
+  </div>
+</div>
+
+<!-- 有界 Toast 示例 -->
+<div class="toast-host">
+  <div class="toast">
+    <span style="color:var(--ok);font-weight:700">✓</span>
+    <div class="toast-text">拉取完成 · 更新 14 个文件（+787142 / -386）</div>
+  </div>
+</div>
+
+<!-- 弹窗 1：多文件确认弹窗（截断摘要，永不爆窗） -->
+<div class="overlay" id="m-confirm" onclick="if(event.target===this)closeModals()">
+  <div class="modal">
+    <div class="modal-head"><h2>丢弃 42 个工作区文件的改动？</h2></div>
+    <div class="modal-body">
+      <div style="color:var(--text-dim)">已跟踪文件将恢复至暂存区版本，未跟踪文件将移入回收站。此操作无法撤销。</div>
+      <div class="file-preview">
+        <div>• client/Assets/YMX/Material/M_smokeflip1 12.mat</div>
+        <div>• client/Assets/YMX/Material/ParticlTrail1 3.mat</div>
+        <div>• client/Assets/YMX/Material/RibbonTrail 4.mat</div>
+        <div>• client/Assets/YMX/Material/RibbonTrail 5.mat</div>
+        <div>• client/Assets/YMX/Material/Trail1 2.mat</div>
+        <div style="color:var(--text-faint);margin-top:4px">… 以及另外 37 个文件（共 42 个）</div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" onclick="closeModals()">取消</button>
+      <button class="btn btn-danger" onclick="closeModals()">确认丢弃 (42)</button>
+    </div>
+  </div>
+</div>
+
+<!-- 弹窗 2：远端仓库直接登录弹窗（自动弹出，无需先点报错条） -->
+<div class="overlay" id="m-login" onclick="if(event.target===this)closeModals()">
+  <div class="modal">
+    <div class="modal-head"><h2>🔑 远端仓库认证登录</h2><span class="lock-badge">系统 DPAPI 加密</span></div>
+    <div class="modal-body">
+      <div style="color:var(--text-dim);font-size:12px">执行「拉取」需要远端服务器身份凭据。输入后将立即自动继续本次拉取。</div>
+      <label class="field"><span>远端服务器</span><input value="http://192.168.70.253:9080" readonly /></label>
+      <label class="field"><span>用户名</span><input placeholder="例如：xbm 或邮箱" value="xbm" /></label>
+      <label class="field"><span>密码 / 访问令牌 (Personal Access Token)</span><input type="password" value="••••••••••" /></label>
+      <label class="group" style="font-size:12px;color:var(--text-dim)"><input type="checkbox" checked /> 记住到 AgentDeck 密码库（使用操作系统加密存储，下次免密）</label>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-ghost" style="margin-right:auto" onclick="closeModals()">改用系统凭据弹窗</button>
+      <button class="btn" onclick="closeModals()">取消</button>
+      <button class="btn btn-primary" onclick="closeModals()">登录并继续拉取</button>
+    </div>
+  </div>
+</div>
+
+<!-- 弹窗 3：Git 凭据密码库管理 -->
+<div class="overlay" id="m-vault" onclick="if(event.target===this)closeModals()">
+  <div class="modal">
+    <div class="modal-head"><h2>🔑 Git 凭据密码库</h2><span class="lock-badge">系统加密已启用</span></div>
+    <div class="modal-body">
+      <div style="color:var(--text-dim);font-size:12px">密码通过 Windows DPAPI / 系统钥匙串加密保存，绝不写入明文或命令日志。</div>
+      <div class="vault-item">
+        <div style="flex:1;min-width:0"><div class="vault-host">http://192.168.70.253:9080</div><div class="vault-user">账号：xbm · 密码已加密保存</div></div>
+        <button class="btn btn-sm">更新</button><button class="btn btn-sm btn-danger">删除</button>
+      </div>
+      <div class="vault-item">
+        <div style="flex:1;min-width:0"><div class="vault-host">https://github.com</div><div class="vault-user">账号：heis1696 · 令牌已加密保存</div></div>
+        <button class="btn btn-sm">更新</button><button class="btn btn-sm btn-danger">删除</button>
+      </div>
+      <div style="border-top:1px solid var(--border);padding-top:10px;display:flex;flex-direction:column;gap:8px">
+        <strong style="font-size:12.5px">新增或更新凭据</strong>
+        <label class="field"><span>服务器地址（支持粘贴完整仓库 URL）</span><input placeholder="http://192.168.70.253:9080" /></label>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+          <label class="field"><span>用户名</span><input placeholder="用户名" /></label>
+          <label class="field"><span>密码 / 令牌</span><input type="password" placeholder="密码或 PAT" /></label>
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" onclick="closeModals()">关闭</button>
+      <button class="btn btn-primary" onclick="closeModals()">加密保存</button>
+    </div>
+  </div>
+</div>
+
+<div id="tooltip"><div class="tt-title"></div><div class="tt-desc"></div></div>
+<script>
+  let busy = true;
+  function applyBusy() {
+    document.getElementById('progressBar').style.display = busy ? 'flex' : 'none';
+    document.querySelectorAll('.lockable').forEach(el => el.disabled = busy);
+  }
+  function toggleBusy() { busy = !busy; applyBusy(); }
+  function toggleTheme() {
+    const h = document.documentElement;
+    h.dataset.theme = h.dataset.theme === 'dark' ? 'light' : 'dark';
+  }
+  function toggleErrDetail() {
+    const d = document.getElementById('errDetail');
+    const b = document.getElementById('btnToggleDetail');
+    const open = d.style.display === 'none';
+    d.style.display = open ? 'block' : 'none';
+    b.textContent = open ? '收起详情' : '展开详情 (22 行)';
+  }
+  function openModal(id) { closeModals(); document.getElementById(id).classList.add('open'); }
+  function closeModals() { document.querySelectorAll('.overlay').forEach(el => el.classList.remove('open')); }
+  const tip = document.getElementById('tooltip');
+  document.addEventListener('mouseover', e => {
+    const el = e.target.closest('[data-tip-t]');
+    if (!el) return;
+    tip.querySelector('.tt-title').textContent = el.dataset.tipT;
+    tip.querySelector('.tt-desc').textContent = el.dataset.tipD || '';
+    const r = el.getBoundingClientRect();
+    tip.style.left = Math.min(window.innerWidth - 272, Math.max(8, r.left)) + 'px';
+    tip.style.top = (r.bottom + 8 + 70 > window.innerHeight ? r.top - 64 : r.bottom + 8) + 'px';
+    tip.classList.add('show');
+  });
+  document.addEventListener('mouseout', e => { if (e.target.closest('[data-tip-t]')) tip.classList.remove('show'); });
+  applyBusy();
+</script>
+</body>
+</html>

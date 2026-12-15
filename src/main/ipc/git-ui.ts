@@ -1,9 +1,11 @@
 import { ipcMain } from 'electron'
 import path from 'node:path'
 import { validDirectoryPath } from '../git-ui/guard'
+import { normalizeGitCredentialHost } from '../../shared/git-ui'
 import type {
-  GitApplyHunkInput, GitBranchOpInput, GitCommitDetailRequest, GitCommitOpInput, GitIgnoreInput,
-  GitLogRequest, GitRevealFileInput, GitStashOpInput, GitTagOpInput,
+  GitApplyHunkInput, GitBranchOpInput, GitCommitDetailRequest, GitCommitOpInput,
+  GitCredentialDeleteInput, GitCredentialSaveInput, GitIgnoreInput,
+  GitLogRequest, GitRevealFileInput, GitStashOpInput, GitSyncEphemeralCredential, GitTagOpInput,
   GitAiCommitMsgInput, GitCommitInput, GitConflictActionInput, GitConflictResolveSideInput,
   GitDiscardInput, GitDispatchAgentInput, GitMergeIntegrationInput, GitStageInput,
   GitSyncInput, GitUiDiffRequest, GitUiResult
@@ -176,6 +178,29 @@ function line(value: unknown): string {
   return parsed
 }
 
+function credentialHost(value: unknown): string {
+  const parsed = text(value, 2048)
+  const normalized = normalizeGitCredentialHost(parsed)
+  if (!normalized) invalid()
+  return normalized
+}
+
+function credentialField(max: number): Validator<string> {
+  return (value) => {
+    const parsed = text(value, max)
+    // 禁止控制字符与换行符，防止 git credential 协议键值对注入
+    if (/[\x00-\x1f\x7f]/.test(parsed)) invalid()
+    return parsed
+  }
+}
+
+function ephemeralCredential(value: unknown): GitSyncEphemeralCredential {
+  return object<GitSyncEphemeralCredential>(value, {
+    username: credentialField(512),
+    secret: credentialField(4096)
+  })
+}
+
 function variants<T extends { op: string }>(schemas: {
   [K in T['op']]: Fields<Omit<Extract<T, { op: K }>, 'op'>>
 }): Validator<T> {
@@ -245,7 +270,8 @@ export function registerGitUiIpc(ctx: IpcContext): void {
   handle('git-ui:sync', (value) => object<GitSyncInput>(value, {
     ...writeFields, op: oneOf(['fetch', 'pull', 'push'] as const),
     pullMode: optional(oneOf(['ff-only', 'merge', 'rebase'] as const)), setUpstream: optional(boolean), opId: optional(id),
-    allowInteractiveAuth: optional(boolean)
+    allowInteractiveAuth: optional(boolean),
+    ephemeralCredential: optional(ephemeralCredential)
   }), (service, input) => service.sync(input))
   ipcMain.handle('git-ui:cancel-op', async (_event, ...args: unknown[]) => {
     let opId: string
@@ -321,4 +347,26 @@ export function registerGitUiIpc(ctx: IpcContext): void {
   handle('git-ui:reveal-file', value => object<GitRevealFileInput>(value, {
     dir: directory, file, open: optional(boolean)
   }), (service, input) => service.revealFile(input))
+  ipcMain.handle('git-ui:credential-list', async (_event, ...args: unknown[]) => {
+    if (args.length !== 0) return { ok: false, code: 'bad-request', error: '无效的 Git 工作台参数' }
+    try {
+      const service = ctx.gitWorkbench
+      if (!service?.credentialList) return { ok: false, code: 'unsupported', error: 'Git 工作台服务不可用' }
+      return await service.credentialList()
+    } catch {
+      return { ok: false, code: 'git-failed', error: 'Git 工作台操作失败' }
+    }
+  })
+  handle('git-ui:credential-save', value => object<GitCredentialSaveInput>(value, {
+    host: credentialHost,
+    username: credentialField(512),
+    secret: credentialField(4096)
+  }), (service, input) => service.credentialSave
+    ? service.credentialSave(input)
+    : Promise.resolve({ ok: false, code: 'unsupported', error: 'Git 凭据库服务不可用' }))
+  handle('git-ui:credential-delete', value => object<GitCredentialDeleteInput>(value, {
+    id
+  }), (service, input) => service.credentialDelete
+    ? service.credentialDelete(input)
+    : Promise.resolve({ ok: false, code: 'unsupported', error: 'Git 凭据库服务不可用' }))
 }
