@@ -84,7 +84,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 独立交付 | `agentdeck_dispatch_worker` 用队员名称 | `pending` 已受理，提交完本批结束回复。仅处置先行回灌的失败单，其余继续执行。 |
 | 查验当前现场 | `agentdeck_investigate` 共享只读工作区 | 调查单不审核、不可追问。办公室仅会议发言回合可用。 |
 | 原单补改或复核 | `agentdeck_followup_worker` 用 `[子单标识]` 的 `childTaskId` | 只选 `delegation.followableChildren` 中 `canFollowUp=true` 的原单。独立需求另派。 |
-| 读完整报告 | `agentdeck_read_report` 传委派单号数字 `seq` | `hasMore=true` 时保留标识，用 `nextOffset` 继续读。 |
+| 读完整报告 | `agentdeck_read_report` 传委派数字 `seq` 或 `readableReports` 的 `reportId`，二选一 | `hasMore=true` 时保留标识，用 `nextOffset` 继续读。 |
 | 审核交付 | `agentdeck_submit_review` 用 `activeReports` 中 `reviewable=true` 的 `seq` | 审核与合入分开判断。检查 `merge.status` 后再报告是否合入当前分支。 |
 | 专项咨询 | `agentdeck_consult_captain` 续聊核对 `consult.activeConsults` 的对象、`consultId` 与 `canContinue` | 默认等待确认，auto 模式直接执行。同一咨询的追问合并提交。 |
 

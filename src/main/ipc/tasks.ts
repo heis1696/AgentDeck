@@ -4,6 +4,7 @@ import { validateMove } from '../../shared/taskflow'
 import { aggregateUsage } from '../usage'
 import { pruneOrphanFamilyNotes } from '../family-notes'
 import { deleteReportCopies, fileDiff, fileDiffFailure, removeWorktree, resolveRepositoryRoot, worktreePathKey } from '../git'
+import { deleteFallbackReportCopies } from '../execution/feedback-store'
 import { parseUserQuestionSubmit, parseCancelReason, parseCompactInstructions, parseContent, parseFollowUpOptions, parseId, parseNonNegativeInteger, parsePendingFollowUpAdd, parsePendingFollowUpRemove, parsePendingFollowUpUpdate, parsePermissionDecision, parseRepoRelativePath, parseSendFollowUpNow, parseTaskCreate, parseTaskStatus } from '../ipc-validation'
 import type { IpcContext } from './context'
 import type { Task } from '../../shared/types'
@@ -252,6 +253,7 @@ export function registerTaskIpc(ctx: IpcContext) {
         } catch { /* 非仓库目录无副本可清 */ }
       }
       deleteReportCopies([...copyRoots], deleted)
+      if (ctx.fallbackReportsDir) deleteFallbackReportCopies(ctx.fallbackReportsDir, deleted)
     }
     projectTasks()
     pruneFamiliesAfterDelete(observed, preById)

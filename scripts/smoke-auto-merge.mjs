@@ -33,12 +33,13 @@ const bundle = async (source, name) => {
   return import(pathToFileURL(outfile).href)
 }
 
-const [{ TaskStore }, { TaskRunner }, gitMod, sharedTypes, ipcVal] = await Promise.all([
+const [{ TaskStore }, { TaskRunner }, gitMod, sharedTypes, ipcVal, councilMod] = await Promise.all([
   bundle('src/main/store.ts', 'store.cjs'),
   bundle('src/main/runner.ts', 'runner.cjs'),
   bundle('src/main/git.ts', 'git.cjs'),
   bundle('src/shared/types.ts', 'types.cjs'),
-  bundle('src/main/ipc-validation.ts', 'ipc-validation.cjs')
+  bundle('src/main/ipc-validation.ts', 'ipc-validation.cjs'),
+  bundle('src/main/inner-council.ts', 'inner-council.cjs')
 ])
 
 let failures = 0
@@ -85,7 +86,15 @@ function makeMcpLeaderBackend(captured, scripts) {
     systemPromptMode: 'native',
     delegationTransport: 'mcp',
     async probe() { return { ok: true, detail: 'mcpfake' } },
-    async start({ systemPrompt, mcpEndpoint, events, turn }) {
+    async start({ taskId, systemPrompt, mcpEndpoint, events, turn }) {
+      const task = captured.env?.store?.get(taskId)
+      if (task?.council) {
+        queueMicrotask(() => {
+          events.onEvent({ ts: Date.now(), kind: 'final', text: '红队结论：建议否决该子单。' }, turn)
+          events.onTurnEnd({ ok: true, response: '红队结论：建议否决该子单。' }, turn)
+        })
+        return { sessionId: `sess_c_${taskId}`, turnScoped: true, async send() {}, async stop() {}, async close() {} }
+      }
       captured.endpoint = mcpEndpoint
       captured.systemPrompt = systemPrompt ?? ''
       captured.nextId = 100
@@ -206,9 +215,37 @@ function makeEnv({ workers, leaderScripts, autoMergeToBase = true, initFiles = {
   const runner = new TaskRunner(
     store,
     backends,
-    () => ({ concurrency: 2, workerConcurrency: 4, mode: 'yolo', notify: false, delegateMaxRounds: 6, autoMergeToBase })
+    () => ({ concurrency: 2, workerConcurrency: 4, mode: 'yolo', notify: false, delegateMaxRounds: 6, autoMergeToBase, maxCouncilsPerTask: 3 })
   )
   runner.attachTeam(() => team)
+  const councilStore = new councilMod.InnerCouncilStore(dataDir)
+  const innerCouncil = new councilMod.InnerCouncilService({
+    store: councilStore,
+    taskStore: store,
+    getAgents: () => team,
+    listBackends: () => [...backends.keys()],
+    createCouncilMemberTask: (input) => store.create({
+      title: input.title,
+      prompt: input.prompt,
+      workdir: input.workdir,
+      backend: input.backend,
+      thinking: input.thinking,
+      thinkingSource: input.thinkingSource,
+      thinkingReason: input.thinkingReason,
+      parentTaskId: input.parentTaskId,
+      suppressIssue: input.suppressIssue,
+      trigger: input.trigger,
+      unavailableReason: input.unavailableReason,
+      council: input.council
+    }),
+    enqueueTask: (t) => runner.enqueue(t),
+    followUpTask: (id, content, opts) => runner.followUp(id, content, opts),
+    cancelTask: (id) => runner.cancel(id),
+    supportsResume: () => true,
+    hasPendingRetry: (id) => runner.hasPendingRetry(id),
+    pollIntervalMs: 20
+  })
+  runner.attachInnerCouncil(innerCouncil)
   const env = { tmpRoot, repo, store, runner, captured, leaderBackendId: leaderBackend.id }
   captured.env = env
   return env
@@ -628,6 +665,117 @@ try {
     check(leader.status === 'done', '领队 done')
     check(fs.existsSync(path.join(env.repo, 'prompt-mode.txt')) && fs.readFileSync(path.join(env.repo, 'prompt-mode.txt'), 'utf8').includes('via prompt review'), 'Prompt 模式审核 pass 合入 main')
     check(leader.integration?.mode === 'merged_to_base', `Prompt 模式 integration.mode=merged_to_base（实际 ${leader.integration?.mode}）`)
+    await env.runner.shutdown()
+  }
+
+  // 9. 脑内会议回灌回合提交 submit_review(fail) 同步到 reviewVerdicts，收尾绝不误合入 main
+  console.log('\n场景 9：脑内会议回灌回合提交 submit_review(fail) 生效，阻止收尾误合并：')
+  {
+    const env = makeEnv({
+      autoMergeToBase: true,
+      workers: [{
+        id: 'cr1', agentId: 'ag_cr1', name: 'CouncilReviewedWorker',
+        onWork: async ({ workdir }) => {
+          fs.writeFileSync(path.join(workdir, 'rejected-after-council.txt'), 'must not merge\n')
+          return '已完成改动'
+        }
+      }],
+      leaderScripts: [
+        async (cap) => {
+          await callTool(cap, 'agentdeck_dispatch_worker', { to: 'CouncilReviewedWorker', prompt: '写 rejected-after-council.txt' })
+          return '已派发。'
+        },
+        async (cap) => {
+          const conv = await callTool(cap, 'agentdeck_convene_council', {
+            topic: '是否允许合并该子单改动',
+            rounds: 1,
+            members: [{ name: '红队', prompt: '给出否决建议。' }]
+          })
+          check(!conv.isError && conv.payload?.accepted === true, '领队在子单报告回合召集脑内会议')
+          return '先开脑内会议评审再决定审核结论。'
+        },
+        async (cap, content) => {
+          check(content.includes('红队结论'), '脑内会议纪要已回灌领队')
+          const rev = await callTool(cap, 'agentdeck_submit_review', { seq: 1, verdict: 'fail', note: '红队评审否决' })
+          check(!rev.isError && rev.payload?.verdict === 'fail', '脑内会议回灌回合成功提交 submit_review(fail)')
+          return '已根据红队结论否决 #1，不合入 main。'
+        }
+      ]
+    })
+    cleanupDirs.push(env.tmpRoot)
+    const leader = await runLeader(env, '会议回灌回合提交 fail')
+    check(leader.status === 'done', '领队 done')
+    check(!fs.existsSync(path.join(env.repo, 'rejected-after-council.txt')), '会议回合 fail 同步生效，被否决改动绝不误合并进 main')
+    await env.runner.shutdown()
+  }
+
+  // 10. 已即时合入的 pass 子单禁止再提交矛盾 verdict=fail
+  console.log('\n场景 10：已即时合入的 pass 子单拒绝后续 verdict=fail：')
+  {
+    const env = makeEnv({
+      autoMergeToBase: true,
+      workers: [{
+        id: 'mf1', agentId: 'ag_mf1', name: 'MergedWorker',
+        onWork: async ({ workdir }) => {
+          fs.writeFileSync(path.join(workdir, 'merged-locked.txt'), 'already merged\n')
+          return '已完成'
+        }
+      }],
+      leaderScripts: [
+        async (cap) => {
+          await callTool(cap, 'agentdeck_dispatch_worker', { to: 'MergedWorker', prompt: '写 merged-locked.txt' })
+          return '已派发。'
+        },
+        async (cap) => {
+          const passRes = await callTool(cap, 'agentdeck_submit_review', { seq: 1, verdict: 'pass' })
+          check(!passRes.isError && passRes.payload?.merge?.status === 'merged', '首次 pass 即时合入 main')
+          const failRes = await callTool(cap, 'agentdeck_submit_review', { seq: 1, verdict: 'fail', note: '反悔' })
+          check(failRes.isError === true && String(failRes.payload?.error ?? '').includes('已合入'), `已合入子单再提交 fail 被拒绝（error=${failRes.payload?.error ?? ''}）`)
+          return '完成。'
+        }
+      ]
+    })
+    cleanupDirs.push(env.tmpRoot)
+    const leader = await runLeader(env, '已合入防矛盾 fail')
+    check(leader.status === 'done', '领队 done')
+    check(fs.existsSync(path.join(env.repo, 'merged-locked.txt')), '已合入文件保持在 main 中')
+    await env.runner.shutdown()
+  }
+
+  // 11. 脑内会议回灌 sendTurn 抛错时，delegate.ts 安全收口并仍完成既有 done 子单 Git 集成
+  console.log('\n场景 11：会议回灌异常中断时仍安全完成既有 done 子单 Git 收尾：')
+  {
+    const env = makeEnv({
+      autoMergeToBase: true,
+      workers: [{
+        id: 'ef1', agentId: 'ag_ef1', name: 'SurvivingWorker',
+        onWork: async ({ workdir }) => {
+          fs.writeFileSync(path.join(workdir, 'surviving-feature.txt'), 'must still integrate\n')
+          return '已完成'
+        }
+      }],
+      leaderScripts: [
+        async (cap) => {
+          await callTool(cap, 'agentdeck_dispatch_worker', { to: 'SurvivingWorker', prompt: '写 surviving-feature.txt' })
+          return '已派发。'
+        },
+        async (cap) => {
+          await callTool(cap, 'agentdeck_convene_council', {
+            topic: '回灌故障恢复测试',
+            rounds: 1,
+            members: [{ name: '顾问', prompt: '回复一句。' }]
+          })
+          return '召集会议。'
+        },
+        async () => {
+          throw new Error('simulated council feedback send failure')
+        }
+      ]
+    })
+    cleanupDirs.push(env.tmpRoot)
+    const leader = await runLeader(env, '会议回灌故障收口')
+    check(leader.status === 'done', `会议回灌异常后领队仍正常收口 done（实际 ${leader.status}）`)
+    check(fs.existsSync(path.join(env.repo, 'surviving-feature.txt')), '既有 done 子单成果未因会议回灌抛错而丢失，仍成功合入 main')
     await env.runner.shutdown()
   }
 

@@ -4,7 +4,7 @@
 // 提示词文案集中在 src/main/prompts/delegation.ts（本文件只保留解析器与循环逻辑）。
 import path from 'node:path'
 import fs from 'node:fs'
-import { isThinkingLevel, type AgentThinking, type IntegrationInfo, type Task, type TaskEvent, type ThinkingLevel } from '../shared/types'
+import { FEEDBACK_BOUNDARY_EVENT_TYPE, isThinkingLevel, type AgentThinking, type FeedbackBoundaryChannel, type IntegrationInfo, type Task, type TaskEvent, type ThinkingLevel } from '../shared/types'
 import {
   RunBaseMergeTracker,
   buildAutoMergeIntegrationInfo,
@@ -72,11 +72,19 @@ import {
 import { clampIssueCommentBytes } from './issue-relay'
 import { waitForChildTasks } from './execution/child-wait'
 import { waitTotalCapMs } from './execution/wait-policy'
+import {
+  countCodepoints,
+  escapeProtocolLiterals,
+  planFeedbackBatches,
+  type FeedbackBudgetItemInput
+} from './execution/feedback-budget'
+import type { PersistedReportCopyInfo } from './execution/feedback-store'
+import { newFeedbackId } from './execution/feedback-pipeline'
 import { currentGitChanges } from '../shared/git-snapshot'
 import type { McpActiveReportEntry } from './mcp-delegation-server'
 
-// 拒因摘录标记与回灌界定义在 prompts/delegation.ts（提示词与组装共用同一处）；此处转出口供 runner/smoke 沿用旧导入路径
-export { DELEGATE_REJECT_EXCERPT_MARK, REPORT_INLINE_MAX }
+// 拒因摘录标记、回灌界与协议字面量转义由提示词/预算纯模块单源定义；此处转出口供 runner/smoke 沿用旧导入路径
+export { DELEGATE_REJECT_EXCERPT_MARK, REPORT_INLINE_MAX, escapeProtocolLiterals }
 
 const stripRejectExcerpt = (reason: string): string => {
   const excerptStart = reason.indexOf(DELEGATE_REJECT_EXCERPT_MARK)
@@ -643,6 +651,24 @@ export interface DelegationContext {
   onWaitStart?: (info: { reason: 'delegating'; waitingCount: number }) => void
   /** 领队等待结束：唤回调度槽并清除 Task.suspended */
   onWaitEnd?: () => void
+  /** 统一无损报告副本落盘端口（Git 可写仓落 .agentdeck-reports/<taskId>[__tN].md，非 Git/只读兜底 userData） */
+  persistReportCopy?: (input: {
+    sourceTaskId: string
+    workdir?: string
+    readOnlyWorkspace?: boolean
+    markdown: string
+    turnSuffix?: string
+  }) => Promise<PersistedReportCopyInfo | null>
+  /** 运行中家族备注增量快照（不提前推进版本；由预算模块封顶 4000 字并在 sendTurn 成功后提交） */
+  peekFamilyNotesDelta?: () => { version: number; deltaText: string } | null
+  /** 仅在回灌 sendTurn 全部批次成功后提交家族备注已见版本 */
+  commitFamilyNotesVersion?: (version: number) => void
+  /** 预算单写模式：由外层 RunFeedbackState 单点写入 Task.roundsUsed 时置 true，finalize 不再直接覆写 roundsUsed */
+  manageRoundsExternally?: boolean
+  /** 通知外层本次委派会话完成了 N 次回灌回合（计入全局 RunFeedbackBudget.feedbackTurns 保险上限） */
+  onFeedbackTurnSent?: (count: number) => void
+  /** 同步仍在途待汇报的子单 ID 集合（供 RunFeedbackState.pendingDelegateChildIds 做 ask_user 受理期互斥） */
+  onPendingChildrenChange?: (pendingIds: readonly string[]) => void
 }
 
 export interface DelegationOutcome {
@@ -651,6 +677,73 @@ export interface DelegationOutcome {
   finalText: string
   /** 各回合标记解析文本（终态全文/流式累计），供 <continue> 接力解析（delegate 与 continue 同源） */
   scanTexts: string[]
+}
+
+/** 单 Run 委派会话跨轮共享状态（由外层 TurnCoordinator 与兼容包装 runDelegationLoop 共同驱动） */
+export interface DelegationLoopState {
+  readonly taskId: string
+  readonly runId?: string
+  readonly depth: number
+  readonly maxDepth: number
+  readonly budget: number
+  readonly hasRepo: boolean
+  readonly baseBranch: string
+  rounds: number
+  deliveredReportSeq: number
+  rejectedFeedbacks: number
+  bailed: boolean
+  budgetTailCollected: boolean
+  finalized: boolean
+  abandoned: boolean
+  readonly allChildren: string[]
+  readonly reportedChildren: Map<string, Task>
+  readonly reviewVerdicts: Map<string, { verdict: 'pass' | 'fail'; note?: string }>
+  readonly pendingChildren: Map<string, DelegateCall>
+}
+
+export interface DelegationAdoptResult {
+  abandoned: boolean
+  bailed: boolean
+  budgetTailHandled: boolean
+  adoptedCount: number
+  hadDelegateIntent: boolean
+  hasPendingChildren: boolean
+  hasRejections: boolean
+  turnOutput?: { response: string; delegationText?: string; scanTexts: string[] }
+}
+
+export interface DelegationWaitResult {
+  handled: boolean
+  abandoned?: boolean
+  halted?: boolean
+  response?: string
+  delegationText?: string
+  scanTexts?: string[]
+}
+
+/** Run 级有状态委派会话：拆出单步收编/拒单回灌/等待回灌/幂等收尾，支持外层统一动作闭环多次重入 */
+export interface DelegationSession {
+  readonly state: DelegationLoopState
+  /** P1：同步本回合产出的 MCP 审核结论与 Prompt 评估注记 */
+  syncTurnFeedback(responseText: string): void
+  /** P2：收编本回合已受理派单/追问（含首次护栏 bail 与预算收尾） */
+  adoptTurn(scanTexts: readonly string[], latestResponse: string): Promise<DelegationAdoptResult>
+  /** P4：零新单/全被拒时的拒单回灌（带在途单摘要） */
+  deliverRejections(): Promise<DelegationWaitResult>
+  /** P5：等待 pendingChildren 并回灌（支持提前失败返回与全部终态汇总） */
+  waitAndDeliver(): Promise<DelegationWaitResult>
+  /** 本 Run 是否已有建出/收编的子任务 */
+  hasChildren(): boolean
+  /** 本 Run 是否仍有尚未最终汇报的在途子任务 */
+  hasPendingChildren(): boolean
+  /** 返回当前在途子单摘要（转义后供拒单/停靠提示复用） */
+  peekPendingSummaries(): PendingChildSummary[]
+  /** 关闭后续流式/MCP 新建派单 */
+  suspendSpawns(): void
+  /** 将最终展示文本按当前通道规则剥离派单/审核/评估标记 */
+  formatFinalText(rawFinal: string): string
+  /** P6：幂等执行唯一一次残余审核同步、遗留拒单落盘与 Git 集成收尾 */
+  finalize(finalResponse: string, scanTexts: readonly string[]): Promise<DelegationOutcome>
 }
 
 const MAX_ROUNDS = 6
@@ -699,20 +792,8 @@ const GIT_REPORT_STAT_MAX_LINES = 50
 const GIT_REPORT_STAT_MAX_CHARS = 800
 const GIT_REPORT_UNTRACKED_MAX = 8
 
-// M4 注入面：小节内容全部来自队员可控的文件/改动文本，可伪造 ###/【系统】/六类协议
-// 标记骗领队当成结构或指令。六个回合解析器全部是非锚定子串正则（行中同样命中），
-// 行首加「\」前缀拦不住——防护用序列内部破坏：对六类标记的开/闭形态、```、行首 ###
-// 与【系统 前缀字面量，在末字符前插一个「\」（如 <delegat\e、##\#），原字面量子串
-// 不再连续出现、人读几乎无损；diff 行的 +/- 前缀只是普通文本，全局替换天然覆盖。
-// 整节再用 ```text 围栏包裹（内容里的 ``` 已被破坏，关不掉围栏）。
-const REPORT_LITERAL_RE = /<\/?(?:delegate|consult|investigate|review|round|continue)\b|```|【系统|###/g
 const REPORT_FENCE_OPEN = '```text'
 const REPORT_FENCE_CLOSE = '```'
-
-/** 序列内部破坏：命中字面量在末字符前插「\」；破坏后的形态不再命中，重复处理幂等 */
-export function escapeProtocolLiterals(text: string): string {
-  return text.replace(REPORT_LITERAL_RE, (m) => `${m.slice(0, -1)}\\${m.slice(-1)}`)
-}
 
 /** 把 worktreeChangeDigest 的原始摘录组装成回灌小节；无任何改动时返回 null（不留空小节） */
 export function buildGitReportSection(digest: WorktreeChangeDigest): string | null {
@@ -781,23 +862,12 @@ export function buildGitReportSection(digest: WorktreeChangeDigest): string | nu
 // 回灌界 REPORT_INLINE_MAX（≤ 此界原文整段进正文；超过则正文不放原文，只回 git 改动小节 + 全文入口指引，
 // 领队可选派单时标 summary 走总结轮）定义在 prompts/delegation.ts，派发协议对领队讲的是同一个数。
 
-/** 码点级计数（O(n) 零分配）：代理对算一个码点 */
-function countCodepoints(text: string): number {
-  let count = 0
-  for (let i = 0; i < text.length; i++, count++) {
-    const code = text.charCodeAt(i)
-    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
-      const next = text.charCodeAt(i + 1)
-      if (next >= 0xdc00 && next <= 0xdfff) i++
-    }
-  }
-  return count
-}
-
 export interface ChildReportBodyInput {
   status: string
   result?: string
   error?: string
+  /** 整批预算降级标志：即使单条 ≤ REPORT_INLINE_MAX 也不内联原文，改放超界注记 + git 摘录 + 全文入口（绝不切原文） */
+  omitOriginalBody?: boolean
   /** git 改动小节（buildGitReportSection 产物；自带围栏与转义） */
   gitSection?: string | null
   /** 全文入口指引行（原文；这里统一过转义防护） */
@@ -840,7 +910,7 @@ export function buildChildReportBody(input: ChildReportBodyInput): string {
     } else {
       const result = (input.result ?? '').trim()
       const chars = countCodepoints(result)
-      if (result && chars <= REPORT_INLINE_MAX) parts.push(escapeProtocolLiterals(result))
+      if (result && !input.omitOriginalBody && chars <= REPORT_INLINE_MAX) parts.push(escapeProtocolLiterals(result))
       else if (result && !input.summaryFallbackNote) parts.push(longResultOmittedNote(chars))
     }
     if (input.summaryFallbackNote) parts.push(input.summaryFallbackNote)
@@ -865,638 +935,70 @@ export function buildChildReportBody(input: ChildReportBodyInput): string {
   return parts.filter((part) => part !== '').join('\n\n')
 }
 
-/**
- * 委派循环：在领队回合结束后执行。
- * session 已就绪；每轮解析 delegate 标记 → 生成子任务 → 等终态 → 结果回灌 session.send。
- * 标记解析用回合文本的全部来源（终态全文/流式累计并集 + 最后一条消息，多源去重——
- * 单一来源可能不含中间消息里的标记）；最终结果只取每轮最后一条 assistant 消息
- * （response），避免中间过程灌进 result/回灌上下文。
- *
- * `expected` 是本次委派所属运行的完整执行归属（发起该回合前捕获）。循环不再从
- * store 重新读取身份：所有事件追加、状态写入和内存状态收编都以它为准，回合终态
- * 之后被替换的运行不会被旧响应、旧轮数或旧集成结果污染。
- */
-export function runDelegationLoop(taskId: string, session: BackendSession, first: BackendTurnResult, ctx: DelegationContext): Promise<DelegationOutcome>
-export function runDelegationLoop(taskId: string, session: BackendSession, first: BackendTurnResult, expected: TaskExpectation, ctx: DelegationContext): Promise<DelegationOutcome>
-export async function runDelegationLoop(
-  taskId: string,
-  session: BackendSession,
-  first: BackendTurnResult,
-  expectedOrContext: TaskExpectation | DelegationContext,
-  context?: DelegationContext
-): Promise<DelegationOutcome> {
-  const ctx = context ?? expectedOrContext as DelegationContext
-  const { store, runner, pushTask, pushEvent } = ctx
-  // Preserve the four-argument entry for direct consumers. Production passes
-  // the expectation captured before the turn, rather than discovering it here.
-  const observed = context ? undefined : store.get(taskId)
-  const expected: TaskExpectation = context ? expectedOrContext as TaskExpectation
-    : { status: 'running', runId: observed?.runId, executionOwner: observed?.executionOwner }
-  const runId = expected.runId
-  const active = () => store.matches(taskId, expected)
-  const abandoned = (): DelegationOutcome => ({ rounds: 0, children: [], finalText: '', scanTexts: [] })
-  if (!active()) return abandoned()
-  const task = store.get(taskId)
-  if (!task) return abandoned()
-  const team = ctx.getTeam()
-  // 共享目录/子单树归属按别名折叠判定（与 git.ts 路径键同源）：共享工作区与自有树
-  // 的等值判断大小写敏感时，别名写法的 child.workdir 会被误判「独占树」或漏判共享，
-  // 回收归属随之出错（共享目录误回收/自有树漏回收）
-  const sharesLeaderWorkspace = (child: Task) => {
-    const agent = team.find((candidate) => candidate.id === child.agentId)
-    return agent?.sharedWorkspace === true && !!task.workdir && !!child.workdir
-      && sameWorktreePath(child.workdir, task.workdir)
-  }
-  const childOwnsWorktree = (child: Task) => !!child.worktree && !!child.workdir
-    && !sharesLeaderWorkspace(child)
-    && child.worktree.ownerTaskId === child.id
-    && sameWorktreePath(child.worktree.path, child.workdir)
-  const me = team.find((a) => a.id === task.agentId)
-  const subs = (me?.subordinates ?? []).map((id) => team.find((a) => a.id === id)).filter(Boolean) as AgentLike[]
+interface DelegateRenderSpec {
+  seq: number
+  childId: string
+  workerLabel: string
+  title: string
+  status: string
+  bodyInput: ChildReportBodyInput
+  followMeta?: { childId?: string; canFollowUp?: boolean; followUpUnavailableReason?: string; followUpTurn?: number }
+}
 
-  const note = (text: string) => {
-    if (!active()) return
-    const e = { ts: Date.now(), kind: 'status' as const, text }
-    // A refused conditional append means this loop no longer owns the Run:
-    // only an accepted event may reach host-side consumers.
-    const full = store.appendEvent(taskId, e, expected)
-    if (full) pushEvent(taskId, full)
-  }
-  const pendingRejections = () => typeof runner.peekDelegateRejections === 'function'
-    ? runner.peekDelegateRejections(taskId, runId)
-    : runner.takeDelegateRejections(taskId, runId)
-  const acknowledgeRejections = (count: number) => {
-    if (typeof runner.acknowledgeDelegateRejections === 'function') runner.acknowledgeDelegateRejections(taskId, runId, count)
-  }
+interface DelegationSessionRuntime {
+  readonly taskId: string
+  readonly session: BackendSession
+  readonly expected: TaskExpectation
+  readonly ctx: DelegationContext
+  readonly runId?: string
+  readonly task: Task
+  readonly team: AgentLike[]
+  readonly subs: AgentLike[]
+  readonly isMcp: boolean
+  readonly hasRepo: boolean
+  readonly baseBranch: string
+  readonly autoMergeToBase: boolean
+  readonly mergeTracker?: RunBaseMergeTracker
+  readonly rosterText: string
+  readonly state: DelegationLoopState
+  scanTexts: string[]
+  finalResponse: string
+  turnNotesAlreadyLogged: boolean
+  readonly active: () => boolean
+  readonly abandonedOutcome: () => DelegationOutcome
+  readonly note: (text: string) => void
+  readonly feedbackNote: (channel: FeedbackBoundaryChannel, text: string, feedbackId?: string) => void
+  readonly sharesLeaderWorkspace: (child: Task) => boolean
+  readonly childOwnsWorktree: (child: Task) => boolean
+  readonly isChildSettled: (id: string) => boolean
+  readonly isSettledFailure: (id: string) => boolean
+  readonly syncMcpRoundReviews: () => ReturnType<NonNullable<DelegationContext['drainMcpRoundActions']>> | undefined
+  readonly syncRound: (nextRound: number) => void
+  readonly notifyPendingChildren: () => void
+  readonly pendingRejections: () => string[]
+  readonly acknowledgeRejections: (count: number) => void
+  readonly buildPendingSummaries: () => PendingChildSummary[]
+  readonly persistChildCopy: (childId: string, markdown: string, turnSuffix: string) => Promise<{ copyAbs: string; copyRel: string; copyLocation?: 'repo' | 'userdata' } | null>
+  readonly sendBudgetedDelegateFeedback: (params: {
+    channel: FeedbackBoundaryChannel
+    boundaryText: string
+    specs: readonly DelegateRenderSpec[]
+    anchor: string
+    assemble: (bodyText: string, batchIndex: number, batchCount: number, anchorText: string, familyNotesDelta: string) => string
+  }) => Promise<BackendTurnResult>
+}
 
-  const hasRepo = subs.length && task.workdir ? await isGitRepo(task.workdir) : false
-  if (!active()) return abandoned()
-  const baseBranch = hasRepo && task.workdir ? await currentBranch(task.workdir) : ''
-  if (!active()) return abandoned()
-  const autoMergeToBase = ctx.opts().autoMergeToBase === true
-  const mergeTracker = autoMergeToBase
-    ? (ctx.mergeTracker ?? new RunBaseMergeTracker(taskId, runId ?? ''))
-    : undefined
-  if (mergeTracker && hasRepo && task.workdir && baseBranch) {
-    if (!mergeTracker.baseBranch) mergeTracker.baseBranch = baseBranch
-    if (!mergeTracker.runBaseSha) {
-      const initialSha = await branchHead(task.workdir, baseBranch)
-      if (!active()) return abandoned()
-      if (initialSha) mergeTracker.runBaseSha = initialSha
-    }
+async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promise<DelegationWaitResult> {
+  const { taskId, session, ctx, runId, task, isMcp, hasRepo, autoMergeToBase, rosterText, state, active, note, isChildSettled, isSettledFailure, notifyPendingChildren, pendingRejections, acknowledgeRejections, buildPendingSummaries, persistChildCopy, sendBudgetedDelegateFeedback } = rt
+  const { store, runner } = ctx
+  const { pendingChildren, reportedChildren, reviewVerdicts, allChildren } = state
+  if (!active()) {
+    state.abandoned = true
+    return { handled: false, abandoned: true }
   }
-
-  // ---- 二层委派的三道闸（0.7.0；建单路径的同类闸在 runner.spawnDelegateChild）----
-  const isMcp = ctx.transport === 'mcp'
-  const { inherited, depth } = ancestorBudget(store, taskId)
-  const maxDepth = ctx.opts().maxDepth ?? MAX_DEPTH
-  const maxRounds = ctx.opts().maxRounds ?? MAX_ROUNDS
-  const maxTotalRounds = ctx.opts().maxTotalRounds ?? MAX_TOTAL_ROUNDS
-  const bail = async (why: string): Promise<DelegationOutcome> => {
-    note(`⚠ ${why}，本任务不再下派`)
-    // 护栏早退即关闭流式建单通道：拒单回灌回复里再流式输出新标记不再建单（有效目标的
-    // 新标记否则会被嗅探建出孤儿单），全部走下方逐单对账具名拒单。
-    runner.suspendDelegateSpawns?.(taskId)
-    // 逐单对账（复核②）：本回合文本里每个派单标记要么已有子单（流式提前建单）、
-    // 要么已有具名拒单、要么此刻补具名拒单。拒单队列非空绝不代表整批已处理——
-    // 实测形态：X 在流式里被拒（队列已有 X）+ Y 只出现在终态文本，旧逻辑见队列非空
-    // 直接跳过解析，Y 既无子单也无拒单、整单无痕。
-    const early = await runner.takeEarlySpawns(taskId, runId)
-    if (!active()) return abandoned()
-    const acceptedKeys = new Set(early.entries.map((entry) => `${entry.call.to}\n${entry.call.prompt}`))
-    if (!isMcp) {
-      const calls = parseDelegatesMerged(first.delegationText ?? '', first.response)
-      for (const call of calls) {
-        const key = `${call.to}\n${call.prompt}`
-        if (acceptedKeys.has(key)) continue
-        if (runner.delegateRejectionRecorded?.(taskId, runId, key)) continue
-        runner.recordDelegateRejection(taskId, `to="${call.to}"：${why}；不要原样重派`, { to: call.to, prompt: call.prompt })
-      }
-      // 残缺开标记同样具名（解析不出派单≠可以无痕）：护栏触发时领队也要知道它们未建单
-      const bailBrokenSeen = new Set<string>()
-      for (const text of [first.delegationText ?? '', first.response]) {
-        for (const broken of findUnmatchedDelegateOpens(text)) {
-          const key = `${broken.to}\n${broken.excerpt}`
-          if (bailBrokenSeen.has(key)) continue
-          bailBrokenSeen.add(key)
-          runner.recordDelegateRejection(taskId, unmatchedDelegateOpenReason(broken, why), { to: broken.to, prompt: broken.excerpt })
-        }
-      }
-    }
-    let rejects = pendingRejections()
-    if (rejects.length) {
-      try {
-        const anchor = ctx.buildTurnAnchor?.({ remainingRounds: 0 }) ?? ''
-        const promptText = isMcp
-          ? buildMcpPolicyRejectionPrompt(rejects, anchor || undefined)
-          : (anchor ? `${policyRejectionPrompt(rejects)}\n\n${anchor}` : policyRejectionPrompt(rejects))
-        const turn = await runner.sendTurn(taskId, session, promptText, runId)
-        if (!active()) return abandoned()
-        if (!turn.ok) throw new Error(turn.error || '拒单回灌失败')
-        acknowledgeRejections(rejects.length)
-        if (isMcp) {
-          ctx.drainMcpRoundActions?.()
-        } else {
-          // 拒单回灌回复若再出新标记，同样逐单对账（建议并入⑤）：已接单/已有具名拒单的
-          // 复述不误拒，真正的新标记此刻补具名拒单——护栏已触发绝不建单；残缺开标记同规。
-          // 此刻已无下一轮回灌通道，新拒单以时间线留痕 + Issue 评论兜底，不再追加回合
-          // （对拒单回灌再做回灌会无界循环）。
-          const bailReconciled = new Set(acceptedKeys)
-          const bailRejectsBefore = pendingRejections().length
-          for (const call of parseDelegatesMerged(turn.delegationText ?? '', turn.response)) {
-            const key = `${call.to}\n${call.prompt}`
-            if (bailReconciled.has(key)) continue
-            if (runner.delegateRejectionRecorded?.(taskId, runId, key)) { bailReconciled.add(key); continue }
-            runner.recordDelegateRejection(taskId, `to="${call.to}"：${why}；不要原样重派`, { to: call.to, prompt: call.prompt })
-            bailReconciled.add(key)
-          }
-          const bailBrokenSeen = new Set<string>()
-          for (const text of [turn.delegationText ?? '', turn.response]) {
-            for (const broken of findUnmatchedDelegateOpens(text)) {
-              const key = `${broken.to}\n${broken.excerpt}`
-              if (bailBrokenSeen.has(key)) continue
-              bailBrokenSeen.add(key)
-              runner.recordDelegateRejection(taskId, unmatchedDelegateOpenReason(broken, why), { to: broken.to, prompt: broken.excerpt })
-            }
-          }
-          const bailNewRejects = pendingRejections().length - bailRejectsBefore
-          if (bailNewRejects > 0) {
-            note(`⚠ 拒单回灌回复仍出现 ${bailNewRejects} 条未受理的新派单/残缺标记（护栏已触发不建单），已具名留痕`)
-            if (task.issueId) ctx.addIssueComment?.(task.issueId, leftoverRejectsComment(pendingRejections()))
-          }
-        }
-        return { rounds: 0, children: [], finalText: isMcp ? turn.response : stripDelegates(turn.response), scanTexts: [turn.delegationText ?? '', turn.response] }
-      } catch (error) {
-        note(`⚠ 政策拒单未送达领队：${error instanceof Error ? error.message : String(error)}`)
-        if (task.issueId) ctx.addIssueComment?.(task.issueId, leftoverRejectsComment(rejects))
-      }
-    }
-    return { rounds: 0, children: [], finalText: isMcp ? first.response : stripDelegates(first.response), scanTexts: [first.delegationText ?? '', first.response] }
-  }
-  if (depth >= maxDepth) return bail(`委派层级已达上限（${maxDepth} 层）`)
-  const budget = Math.min(maxRounds, maxTotalRounds - inherited)
-  if (budget <= 0) return bail('全链委派轮数预算已耗尽')
-
-  /** 标记解析用：回合文本的全部来源（终态全文/流式累计并集 + 最后一条消息） */
-  let scanTexts: string[] = [first.delegationText ?? '', first.response]
-  /** 结果用：每轮最后一条 assistant 消息 */
-  let finalResponse = first.response
-  let allChildren: string[] = []
-  const reportedChildren = new Map<string, Task>()
-  /** 单调递增的已汇报单号计数器（跨提前失败返回、多轮追问与预算收尾绝不撞号） */
-  let deliveredReportSeq = 0
-  /** 子单是否已进入真正终局：挂着自动重试定时器（如 429 60s 退避）的 failed 仍在重试期，绝不提前判败或归池 */
-  const isChildSettled = (id: string): boolean => {
-    const s = store.get(id)?.status
-    if (s === undefined || s === 'done' || s === 'cancelled') return true
-    if (s === 'failed') return !runner.hasPendingRetry?.(id)
-    return false
-  }
-  const isSettledFailure = (id: string): boolean => store.get(id)?.status === 'failed' && !runner.hasPendingRetry?.(id)
-  /** 各子单最新审核结论（pass/fail，随每轮回灌更新）：集成段据此跳过 fail 废弃单
-   *  （不合并、工作分支保留待查）；追问收编该子单时清除旧结论，等追问后的新鲜审核 */
-  const reviewVerdicts = new Map<string, { verdict: 'pass' | 'fail'; note?: string }>()
-  let round = 0
-  if (isMcp) {
-    ctx.drainMcpRoundActions?.()
-  } else {
-    for (const n of parseRoundNotes(first.response)) {
-      note(`领队评估：${n.outcome}${n.reason ? ' — ' + n.reason : ''}`)
-    }
-  }
-
-  // 被拒派单的零新单兜底回灌（有界防循环）：主通道是随每轮报告捎带（下方），这里只接
-  // 「领队没派任何新单」的收尾回合——那种回合没有报告可搭。目标护栏拒单时领队并不知道，
-  // 若不回灌它会在「等回灌」的幻觉里干等（实际事故：派给队长 claude/codex 被跳过，单子永远不出现）。
-  let rejectedFeedbacks = 0
-  const rosterText = subs.map((a) => `${a.name}（${a.backend}）`).join('、') || '当前为空'
-  const feedbackRejections = async (pendingSummaries?: PendingChildSummary[]): Promise<boolean> => {
-    if (!active()) return false
-    const rejects = pendingRejections()
-    const policyOnly = rejects.length > 0 && rejects.every((reason) => /防环拒单|委派层级已达上限|全链委派轮数预算已耗尽/.test(stripRejectExcerpt(reason)))
-    if (!rejects.length || rejectedFeedbacks >= (policyOnly ? 1 : 2)) return false
-    rejectedFeedbacks++
-    note(`⚠ ${rejects.length} 条派单被拒（未建单），原因回灌给领队改派`)
-    try {
-      const anchor = ctx.buildTurnAnchor?.({ remainingRounds: Math.max(0, budget - round) }) ?? ''
-      const promptText = isMcp
-        ? buildMcpRejectionFeedbackPrompt(rejects, rosterText, anchor || undefined, pendingSummaries)
-        : (anchor ? `${buildRejectionFeedbackPrompt(rejects, rosterText, pendingSummaries)}\n\n${anchor}` : buildRejectionFeedbackPrompt(rejects, rosterText, pendingSummaries))
-      const turn = await runner.sendTurn(taskId, session, promptText, runId)
-      if (!active()) return false
-      if (!turn.ok) throw new Error(turn.error || '回灌回合失败')
-      acknowledgeRejections(rejects.length)
-      if (isMcp) {
-        ctx.drainMcpRoundActions?.()
-      } else {
-        for (const n of parseRoundNotes(turn.response)) {
-          note(`领队评估：${n.outcome}${n.reason ? ' — ' + n.reason : ''}`)
-        }
-      }
-      scanTexts = [turn.delegationText ?? '', turn.response]
-      finalResponse = turn.response
-      return true
-    } catch (e) {
-      note(`⚠ 拒单回灌失败: ${e instanceof Error ? e.message : String(e)}`)
-      return false
-    }
-  }
-
-  // ---- 预算收尾（复核④）：最后预算回合的报告回灌若已流式提前建单，循环退出前必须
-  // 收编该单——等待终态、计入集成候选、最后一轮报告回灌；未受理的新标记一律具名拒单。
-  // 循环顶部只在轮首收编提前建单，最后一轮回灌自身流式出来的新单没人收：不在此收口，
-  // 它们就悬空（建了单没人等、没回灌、不进集成），领队与看板都看不到其终局。
-  const collectBudgetTail = async (): Promise<void> => {
-    const tail = await runner.takeEarlySpawns(taskId, runId)
-    if (!active()) return
-    const tailChildren = new Map<string, DelegateCall>()
-    // 提前失败返回残留的在途单先收编（保序并入并清空 pendingChildren），再并入本回合的
-    // 流式提前建单——预算收尾是循环最后的统一回灌点，不允许任何未汇报子单在此漏单。
-    for (const [id, call] of pendingChildren) {
-      if (store.get(id)) tailChildren.set(id, call)
-    }
-    pendingChildren.clear()
-    for (const entry of tail.entries) {
-      if (entry.childId && store.get(entry.childId)) {
-        tailChildren.set(entry.childId, entry.call)
-        if (entry.call.followUpChildId) reviewVerdicts.delete(entry.childId)
-      }
-    }
-    // 未受理的新标记（最后轮文本里解析得出、既未建单也无具名拒单）：预算已尽，具名拒单。
-    // 对账以已接单键为准（seenKeys 含本会话全部已受理/已回执的派单 key）：领队在收尾
-    // 回复里复述已接单标记不得误发拒单；真正的新标记不绕过。
-    const budgetReject = (call: DelegateCall) => {
-      const key = `${call.to}\n${call.prompt}`
-      if (tail.seenKeys.has(key)) return
-      if (runner.delegateRejectionRecorded?.(taskId, runId, key)) return
-      runner.recordDelegateRejection(taskId, `to="${call.to}"：委派轮数预算已耗尽，未建单；不要原样重派`, { to: call.to, prompt: call.prompt })
-    }
-    // 残缺开标记同样不绕过（出口复用具名残缺拒单规则）：解析不出派单≠可以无痕
-    const budgetBrokenSeen = new Set<string>()
-    const budgetRejectBroken = (text: string) => {
-      for (const broken of findUnmatchedDelegateOpens(text)) {
-        const key = `${broken.to}\n${broken.excerpt}`
-        if (budgetBrokenSeen.has(key)) continue
-        budgetBrokenSeen.add(key)
-        runner.recordDelegateRejection(taskId, unmatchedDelegateOpenReason(broken, '委派轮数预算已耗尽'), { to: broken.to, prompt: broken.excerpt })
-      }
-    }
-    if (!isMcp) {
-      for (const call of parseDelegatesMerged(...scanTexts)) budgetReject(call)
-      for (const text of scanTexts) budgetRejectBroken(text)
-    }
-    if (!tailChildren.size) return
-    // 等待收编单全部终态（提前建的单可能早已完成，等待即刻通过）
-    const tailExit = await waitForChildTasks({
-      ids: () => [...tailChildren.keys()],
-      get: (id) => store.get(id),
-      isSettled: (child) => isChildSettled(child.id),
-      active,
-      onWaiting: (live) => (live > 0 ? ctx.onWaitStart?.({ reason: 'delegating', waitingCount: live }) : ctx.onWaitEnd?.())
-    }, { pollMs: 1500 })
-    if (!active()) return
-    // 触顶：仍未终态的收编单下方自然跳过、不回灌；它们仍带来源运行与未送达标记，领队下次被唤起时进恢复对账
-    if (tailExit === 'capped') note('⚠ 等待收编单已超过等待上限：仍未终态的子单本轮不回灌，保留未送达标记；领队下次被唤起时按状态对账')
-    // 队员改动落盘（multica「nothing silently discarded」，与主循环同规）；落盘失败同样
-    // 具名时间线注记 + 报告标记（收编回灌的正文组装在下方带 commitLossNote），绝不静默
-    const tailCommitLosses = new Map<string, string>()
-    let tailIdx = 0
-    for (const id of tailChildren.keys()) {
-      tailIdx++
-      const c = store.get(id)
-      if (!c?.worktree || !c.workdir || (c.status !== 'done' && c.status !== 'failed')) continue
-      const landed = await commitAllDetailed(c.workdir, `agentdeck: ${c.title}`)
-      if (!active()) return
-      if (landed.failed) {
-        tailCommitLosses.set(id, landed.reason)
-        note(`⚠ 收编单 #${tailIdx} 的 worktree 改动落盘失败：${landed.reason}——改动未提交到工作分支，现场保留；已随报告标记`)
-      }
-    }
-    // 全文双落 + 报告组装（与主循环同源文案）；单号顺延已报告子单之后。
-    // 收编单变 cancelled 保留终局回执：状态行进报告，不从回灌与 allChildren 静默消失。
-    const tailEntries: string[] = []
-    const tailMcpReports: McpActiveReportEntry[] = []
-    const tailSeq = new Map<string, number>()
-    // 单号顺延已汇报总次数之后：提前失败返回与多轮追问同单均单调递增，绝不撞号
-    let seq = deliveredReportSeq
-    for (const [id, call] of tailChildren) {
-      const c = store.get(id)
-      // 仍在自动重试退避里的 failed 不算终局，不按失败上报
-      if (!c || !isChildSettled(id)) continue
-      seq++
-      tailSeq.set(id, seq)
-      reportedChildren.set(id, c)
-      const fullBody = c.status === 'done' ? (c.result ?? '').trim() || '（无最终输出）' : `状态 ${c.status}${c.error ? ': ' + c.error : ''}`
-      let copyRel = ''
-      let issueOk = false
-      if (c.status !== 'cancelled' && task.workdir && hasRepo) {
-        // 追问轮副本带轮次后缀（__t2）：首轮 <id>.md 不被覆盖（轮次版本化，GC 按 baseId 清理）
-        const turnSuffix = call?.followUpChildId && (call.followUpTurn ?? 2) >= 2 ? `__t${call.followUpTurn ?? 2}` : ''
-        const written = await writeReportCopy(task.workdir, id, reportCopyMarkdown({ childId: id, title: c.title, seq, status: c.status, runId: c.runId ?? '', finishedAt: Date.now(), body: fullBody }), turnSuffix)
-        if (!active()) return
-        if (written) copyRel = reportCopyRelPath(task.workdir, written)
-        else note(`⚠ 收编单 #${seq} 的报告副本写入失败（领队工作区不可写），全文仅存 Issue 评论`)
-      }
-      if (c.status !== 'cancelled' && task.issueId) {
-        let commentText = workerFullReportComment(c.title, seq, c.status, c.runId ?? '', fullBody)
-        const clamped = clampIssueCommentBytes(commentText)
-        if (clamped.truncated) {
-          commentText = copyRel
-            ? `${clamped.text}\n\n…（评论超出 64KB 通道上限已截断，完整全文以报告副本为准：${copyRel}）`
-            : `${clamped.text}\n\n…（评论超出 64KB 通道上限已截断，且报告副本写入失败，全文未完整留存）`
-        }
-        issueOk = !!ctx.addIssueComment?.(task.issueId, commentText)
-        if (!issueOk) note(`⚠ 收编单 #${seq} 的全文评论未送达（Issue 不存在或已删除），全文以报告副本与任务时间线为准`)
-      }
-      let gitSection: string | null = null
-      if (c.status === 'done' && c.worktree && c.workdir) {
-        const digest = await worktreeChangeDigest(c.workdir, c.worktree, {
-          diffChars: 1200, statLines: GIT_REPORT_STAT_MAX_LINES, statChars: GIT_REPORT_STAT_MAX_CHARS, untrackedNames: GIT_REPORT_UNTRACKED_MAX
-        })
-        if (!active()) return
-        gitSection = buildGitReportSection(digest)
-      }
-      // 追问轮增量 stat（preFollowUpSha..HEAD）：领队直接看到本轮追问新增了什么
-      let followUpDeltaStat: string | undefined
-      if (c.status === 'done' && c.worktree && c.workdir && call?.followUpChildId && call.preFollowUpSha) {
-        const range = await gitRangeStat(c.workdir, call.preFollowUpSha, 'HEAD')
-        if (!active()) return
-        if (range.ok) {
-          followUpDeltaStat = range.stat.trim()
-            ? `【追问增量】本轮追问新增文件改动：\n${range.stat}${range.truncated ? '\n…（增量清单截断）' : ''}`
-            : '【追问增量】本轮追问未产生新增文件改动'
-        }
-      }
-      const body = buildChildReportBody({
-        status: c.status,
-        result: c.result,
-        error: c.error,
-        gitSection,
-        followUpDeltaStat,
-        pointers: fullTextPointerLines(copyRel, issueOk, seq),
-        sparseDirs: c.worktree?.sparseDirs,
-        commitLossNote: tailCommitLosses.has(id) ? commitLossReportNote(tailCommitLosses.get(id)!) : undefined,
-        thinking: c.thinking
-      })
-      const workerLabel = call?.to ?? c.agentId ?? c.backend
-      const followMeta = isMcp && ctx.canFollowUpChild
-        ? (() => {
-            const gate = ctx.canFollowUpChild!(c)
-            return {
-              childId: id,
-              canFollowUp: gate.ok,
-              ...(gate.ok ? {} : (gate.reason ? { followUpUnavailableReason: gate.reason } : { followUpUnavailableReason: '当前状态不可追问' })),
-              ...(call?.followUpTurn && call.followUpTurn >= 2 ? { followUpTurn: call.followUpTurn } : {})
-            }
-          })()
-        : undefined
-      tailMcpReports.push({
-        seq, childId: id, worker: workerLabel, title: c.title, status: c.status, fullText: fullBody,
-        ...(copyRel ? { copyPath: copyRel } : {}),
-        reviewable: c.status === 'done',
-        ...(followMeta ? { canFollowUp: followMeta.canFollowUp, ...(followMeta.followUpUnavailableReason ? { followUpUnavailableReason: followMeta.followUpUnavailableReason } : {}) } : {})
-      })
-      tailEntries.push(childReportEntry(workerLabel, c.status, seq, body, followMeta))
-      if (!allChildren.includes(id)) allChildren.push(id)
-    }
-    deliveredReportSeq = seq
-    if (!tailEntries.length) return
-    // 与主循环同款：预算收尾回灌前先把已终态（done/failed）子单的干净 worktree 提前归池
-    let repoolIdx = 0
-    for (const id of tailChildren.keys()) {
-      repoolIdx++
-      const c = reportedChildren.get(id)
-      if (!c?.worktree || !c.workdir || (c.status !== 'done' && c.status !== 'failed')) continue
-      if (c.status === 'failed' && runner.hasPendingRetry?.(id)) continue
-      const capturedChild: TaskExpectation = {
-        status: c.status, runId: c.runId, executionOwner: c.executionOwner,
-        attempt: c.attempt, startedAt: c.startedAt, phaseIndex: c.phaseIndex,
-        workdir: c.workdir, workVersion: c.workVersion
-      }
-      const operation = store.claimGitOperation([{ id, expected: capturedChild }])
-      if (!operation) continue
-      try {
-        const reclaimed = await reclaimWorktree(c.workdir, {
-          repool: true,
-          expectedOwnerTaskId: c.id,
-          beforeReclaim: runner.releaseWorktreeSessions ? (workdir) => runner.releaseWorktreeSessions(workdir) : undefined,
-          ...(c.worktree?.generationId ? { expectedGenerationId: c.worktree.generationId } : {})
-        })
-        if (!active()) return
-        store.updateIf(id, { ...capturedChild, gitOperationToken: operation.token }, {
-          worktree: {
-            ...c.worktree,
-            cleanupStatus: reclaimed.status,
-            ...(reclaimed.reason ? { cleanupReason: reclaimed.reason } : {}),
-            ...(reclaimed.ok ? { cleanedAt: Date.now() } : {})
-          }
-        })
-        if (reclaimed.ok && reclaimed.status === 'pooled') {
-          note(`收尾单 #${repoolIdx} worktree 已提前归池（下一轮派单可秒级复用）`)
-        }
-      } finally {
-        store.releaseGitOperation(operation)
-      }
-      const current = store.get(id)
-      if (current && store.matches(id, capturedChild)) reportedChildren.set(id, current)
-    }
-    pushTask(taskId)
-    // 最后一轮回灌：拒单随报告捎带；指令明确「预算已尽、新派单不再受理」
-    const rideAlong = pendingRejections()
-    if (rideAlong.length) note(`⚠ ${rideAlong.length} 条派单被拒（未建单），原因随预算收尾报告回灌给领队`)
-    note(`预算收尾：${tailEntries.length} 个流式提前建单的子任务已收编，回灌最后一轮结果`)
-    // 收尾回合关闭流式建单通道（预算收尾护栏）：不守提示的领队在收尾回复里流式输出
-    // 新标记时不再建单——回合末按已接单键对账，新标记具名拒单、复述不误拒、无孤儿子单。
-    runner.suspendDelegateSpawns?.(taskId)
-    ctx.setMcpActiveReports?.(tailMcpReports)
-    const tailAnchor = ctx.buildTurnAnchor?.({ remainingRounds: 0, activeReportSeqs: tailMcpReports.filter((r) => r.reviewable).map((r) => r.seq) }) ?? ''
-    const tailRejectNotice = rideAlong.length ? buildRejectNotice(rideAlong, rosterText, isMcp ? 'mcp' : 'prompt') : ''
-    const tailFeedbackPrompt = isMcp
-      ? buildMcpReportFeedback(tailEntries.join('\n\n'), tailRejectNotice, {
-          mode: 'final', anchor: tailAnchor || undefined, canManageFamilyNotes: ctx.canManageFamilyNotes
-        })
-      : (tailAnchor ? `${budgetTailFeedback(tailEntries.join('\n\n'), tailRejectNotice)}\n\n${tailAnchor}` : budgetTailFeedback(tailEntries.join('\n\n'), tailRejectNotice))
-    try {
-      const turn = await runner.sendTurn(taskId, session, tailFeedbackPrompt, runId)
-      if (!active()) return
-      if (!turn.ok) throw new Error(turn.error || '预算收尾回灌失败')
-      acknowledgeRejections(rideAlong.length)
-      // 只确认本轮真正进了报告的子单：触顶时仍在跑的收编单保留未送达标记，结果出来后再回灌
-      runner.acknowledgeDelegateReceipts?.(taskId, runId, [...tailSeq.keys()])
-      const mcpActions = isMcp ? ctx.drainMcpRoundActions?.() : undefined
-      for (const r of mcpActions?.reviews ?? []) reviewVerdicts.set(r.childId, { verdict: r.verdict, ...(r.note ? { note: r.note } : {}) })
-      if (!isMcp) {
-        for (const n of parseRoundNotes(turn.response)) {
-          note(`领队评估：${n.outcome}${n.reason ? ' — ' + n.reason : ''}`)
-        }
-      }
-      // 审核结论与普通轮同规：MCP 模式已在工具调用时实时落看板，此处仅补记未审核条目
-      const mcpReviewedIds = new Set((mcpActions?.reviews ?? []).map((r) => r.childId))
-      const reviews = isMcp ? [] : parseReviews(turn.response)
-      for (const [id, seqNo] of tailSeq) {
-        const child = store.get(id)
-        if (!child || child.status !== 'done') continue
-        if (mcpReviewedIds.has(id)) continue
-        const call = tailChildren.get(id)
-        const review = reviews.find((r) => r.of === `#${seqNo}`)
-          ?? reviews.find((r) => r.of === call?.to || (child.title && child.title.includes(r.of)))
-        if (!review) {
-          note(`单 #${seqNo} 未出审核结论，保留人工审核`)
-          continue
-        }
-        ctx.applyReview?.(id, review.verdict, review.note)
-        reviewVerdicts.set(id, { verdict: review.verdict, ...(review.note ? { note: review.note } : {}) })
-        note(`单 #${seqNo} 审核${review.verdict === 'pass' ? '通过' : '退回'}${review.note ? `：${review.note}` : ''}`)
-        if (autoMergeToBase && review.verdict === 'pass' && ctx.onReviewPassMerge) {
-          await ctx.onReviewPassMerge(id, seqNo)
-          if (!active()) return
-        }
-      }
-      // 收编回灌回合里出现的新标记：不会再受理（预算已尽、循环即将退出），按已接单键
-      // 对账具名拒单；残缺开标记同规不绕过；未送达部分由循环后的遗留拒单通道兜底
-      const tailTexts = [turn.delegationText ?? '', turn.response]
-      if (!isMcp) {
-        for (const call of parseDelegatesMerged(...tailTexts)) budgetReject(call)
-        for (const text of tailTexts) budgetRejectBroken(text)
-      }
-      scanTexts = tailTexts
-      finalResponse = turn.response
-    } catch (e) {
-      note(`⚠ 预算收尾回灌失败: ${e instanceof Error ? e.message : String(e)}`)
-    }
-  }
-
-  // ---- 提前失败返回状态机 ----
-  // pendingChildren 保序存放所有尚未汇报给领队的子单。批次唤醒后若仍有子单在途而本批
-  // 存在 failed 单，只把失败单先行回灌（附「尚未汇总的其它派单」说明，防误判全部完成、
-  // 误重派在途单或提前输出最终总结）；其余单留在池中等全部终态后统一回灌。
-  // collectBudgetTail 收编残留，保证预算收尾不漏单。
-  const pendingChildren = new Map<string, DelegateCall>()
-  const buildPendingSummaries = (): PendingChildSummary[] => [...pendingChildren.entries()].map(([id, call]) => {
-    const c = store.get(id)
-    const worker = call?.to ?? c?.agentId ?? c?.backend ?? ''
-    // worker 与标题都过协议字面量转义（防 M4 注入面），标题折叠换行成单行
-    const title = (c?.title ?? call?.prompt ?? '').replace(/\s+/g, ' ').trim()
-    return { worker: escapeProtocolLiterals(worker), title: escapeProtocolLiterals(title), status: c?.status ?? 'queued' }
-  })
-
-  for (;;) {
-    if (!active()) return abandoned()
-    if (round >= budget) {
-      await collectBudgetTail()
-      break
-    }
-    const calls = isMcp ? [] : parseDelegatesMerged(...scanTexts)
-    // 收编流式期间提前建的单（等待未决建单完成）。seenKeys 是本会话出现过的全部派单
-    // key（含已交付的）：领队在回灌/评估回合里复述旧派单标记时，绝不能当成新派单再建。
-    const early = await runner.takeEarlySpawns(taskId, runId)
-    if (!active()) return abandoned()
-    const fresh = calls.filter((c) => !early.seenKeys.has(`${c.to}\n${c.prompt}`))
-    // 残缺标记（带 to= 但缺闭合/闭合损坏）具名回执（仅 Prompt 协议模式；MCP 模式不扫正文 XML）
-    if (!isMcp) {
-      const brokenReported = new Set<string>()
-      for (const text of scanTexts) {
-        for (const broken of findUnmatchedDelegateOpens(text)) {
-          const key = `${broken.to}\n${broken.excerpt}`
-          if (brokenReported.has(key)) continue
-          brokenReported.add(key)
-          runner.recordDelegateRejection(taskId, unmatchedDelegateOpenReason(broken), { to: broken.to, prompt: broken.excerpt })
-        }
-      }
-    }
-    if (!fresh.length && !early.entries.length) {
-      // 全部派单已在流式阶段处理且无一建单：把拒单原因回灌，让领队当场改派
-      //（有在途单时附「尚未汇总的其它派单」名单，防止领队误以为全部结束）
-      if (await feedbackRejections(pendingChildren.size ? buildPendingSummaries() : undefined)) continue
-      const councilTurn = await ctx.resolvePendingCouncils?.()
-      if (councilTurn?.handled) {
-        if (!active()) return abandoned()
-        scanTexts = [councilTurn.delegationText ?? '', councilTurn.response ?? '']
-        finalResponse = councilTurn.response ?? finalResponse
-        continue
-      }
-      const consultTurn = await ctx.resolvePendingConsults?.()
-      if (consultTurn?.handled) {
-        if (!active()) return abandoned()
-        scanTexts = [consultTurn.delegationText ?? '', consultTurn.response ?? '']
-        finalResponse = consultTurn.response ?? finalResponse
-        continue
-      }
-      const investigateTurn = await ctx.resolvePendingInvestigates?.()
-      if (investigateTurn?.handled) {
-        if (!active()) return abandoned()
-        scanTexts = [investigateTurn.delegationText ?? '', investigateTurn.response ?? '']
-        finalResponse = investigateTurn.response ?? finalResponse
-        continue
-      }
-      // 零新单但仍有未汇报的在途单：不退出、不计轮，直接进入下方等待
-      if (!pendingChildren.size) break
-    }
-    if (fresh.length || early.entries.length) {
-      const nextRound = round + 1
-      const roundChildren = new Map<string, DelegateCall>()
-      // 已受理（建出子单）的派单 key：扫尾时区分「已受理/已有具名拒单/静默丢失」
-      const acceptedKeys = new Set<string>()
-      for (const entry of early.entries) {
-        if (entry.childId && store.get(entry.childId)) {
-          roundChildren.set(entry.childId, entry.call)
-          acceptedKeys.add(`${entry.call.to}\n${entry.call.prompt}`)
-        }
-      }
-      let lostSpawns = 0
-      if (fresh.length) {
-        note(`第 ${nextRound} 轮派发：${fresh.map((c) => `${c.to}${c.reason ? `（${c.reason}）` : ''}`).join('、')}${early.entries.length ? `（另有 ${early.entries.length} 单已在流式中提前接单）` : ''}`)
-        for (const call of fresh) {
-          let child: Task | null = null
-          try {
-            child = await runner.spawnDelegateChild(taskId, call, runId)
-          } catch (error) {
-            // 建单通道异常不得连累整批：该单具名拒单走回执通道，其余派单照常受理
-            lostSpawns++
-            runner.recordDelegateRejection(taskId, `to="${call.to}"：建单异常（${error instanceof Error ? error.message : String(error)}），本单未执行`, { to: call.to, prompt: call.prompt })
-            continue
-          }
-          if (!active()) return abandoned()
-          if (child) {
-            roundChildren.set(child.id, call)
-            acceptedKeys.add(`${call.to}\n${call.prompt}`)
-          }
-        }
-      } else {
-        note(`第 ${nextRound} 轮：${early.entries.length} 个子任务已在流式中提前接单`)
-      }
-      // 逐单受理扫尾：既没建出子单、又没有具名拒单的派单 = 静默丢失（历史事故：seenKeys
-      // 先登记 + 建单静默失败 → 回合末被「已处理」过滤整单无痕）。补具名拒单走既有回执
-      // 通道，让「每一单要么有报告、要么有拒单」成为不变量。
-      for (const call of fresh) {
-        const key = `${call.to}\n${call.prompt}`
-        if (acceptedKeys.has(key)) continue
-        if (runner.delegateRejectionRecorded?.(taskId, runId, key)) continue
-        lostSpawns++
-        runner.recordDelegateRejection(taskId, `to="${call.to}"：建单未成功且无拒单原因（系统侧异常），本单未执行`, { to: call.to, prompt: call.prompt })
-      }
-      if (lostSpawns) note(`⚠ ${lostSpawns} 条派单未建成单（原因见拒单回灌），已具名回灌领队`)
-      if (!roundChildren.size) {
-        if (round === 0) round = 1
-        // 本轮新建的派单全部被护栏拒绝：回灌原因让领队改派，而不是静默结束这轮
-        if (await feedbackRejections(pendingChildren.size ? buildPendingSummaries() : undefined)) continue
-        // 本批零建单但仍有在途单：不退出，进入下方等待它们的终态
-        if (!pendingChildren.size) break
-      } else {
-        round = nextRound
-        ctx.onRoundChange?.(round)
-        // 追问收编即清旧审核结论：fail 废弃单经追问返工后，集成去留等追问后的新鲜审核再定
-        for (const [id, rc] of roundChildren) {
-          if (rc.followUpChildId) reviewVerdicts.delete(id)
-        }
-        const childIds = [...roundChildren.keys()]
-        // 去重追加：追问轮的子单 id 已在早期轮次入册，重复 push 会让集成段对同一单做两遍
-        for (const id of childIds) if (!allChildren.includes(id)) allChildren.push(id)
-        // 新单登记进未汇报池（保序）
-        for (const id of childIds) pendingChildren.set(id, roundChildren.get(id)!)
-        pushTask(taskId)
-      }
-    }
+  if (!pendingChildren.size) return { handled: false }
+  const round = state.rounds
+  const budget = state.budget
 
     // ---- 等待在途子单（提前失败返回状态机）----
     // 统一子任务等待原语（execution/child-wait）等 pendingChildren（含本批新单与此前尚未汇报的在途单）。
@@ -1513,10 +1015,10 @@ export async function runDelegationLoop(
       active,
       onWaiting: (live) => (live > 0 ? ctx.onWaitStart?.({ reason: 'delegating', waitingCount: live }) : ctx.onWaitEnd?.())
     })
-    if (!active()) return abandoned()
+    if (!active()) { state.abandoned = true; return { handled: false, abandoned: true } }
     if (waitExit === 'capped') {
       note(`⚠ 等待在途派单已超过上限（${Math.round(waitTotalCapMs() / 60_000)} 分钟）：仍有 ${pendingChildren.size} 个在途派单未汇报，保留未送达标记；领队下次被唤起时会看到它们的状态对账`)
-      break
+      return { handled: false, halted: true }
     }
     {
       const pendingIds = [...pendingChildren.keys()]
@@ -1527,16 +1029,17 @@ export async function runDelegationLoop(
       isEarlyFailureReturn = !allTerminal && failedIds.length > 0
       deliverIds = isEarlyFailureReturn ? failedIds : pendingIds
     }
-    if (!deliverIds.length) continue
+    if (!deliverIds.length) return { handled: false }
     const deliverCalls = new Map<string, DelegateCall>()
     for (const id of deliverIds) {
       const call = pendingChildren.get(id)
       if (call) deliverCalls.set(id, call)
       pendingChildren.delete(id)
     }
+    notifyPendingChildren()
     // 单号顺延已汇报总次数之后：提前失败返回与同子单多轮追问均单调递增，绝不撞号
-    const seqBase = deliveredReportSeq
-    deliveredReportSeq += deliverIds.length
+    const seqBase = state.deliveredReportSeq
+    state.deliveredReportSeq += deliverIds.length
 
     // multica「nothing silently discarded」：队员终态（含 failed）即把 worktree 改动 commitAll
     // 落盘到其工作分支，不等集成期——此后即便领队被替换/取消（本循环任何一步早退），
@@ -1550,7 +1053,7 @@ export async function runDelegationLoop(
       const c = store.get(id)
       if (!c?.worktree || !c.workdir || (c.status !== 'done' && c.status !== 'failed')) continue
       const landed = await commitAllDetailed(c.workdir, `agentdeck: ${c.title}`)
-      if (!active()) return abandoned()
+      if (!active()) { state.abandoned = true; return { handled: false, abandoned: true } }
       if (landed.failed) commitLosses.set(id, landed.reason)
     }
     for (const [id, reason] of commitLosses) {
@@ -1562,7 +1065,7 @@ export async function runDelegationLoop(
     // 内写入经 git-common-dir 归位主仓库根）与 ② 领队 Issue 评论（64KB 通道上限：钳制后
     // 持真实副本路径指引回权威层）。副本先行落盘（权威层），评论只是第二通道；
     // 评论未送达（返回 null）必须留痕降级，绝不静默丢弃。
-    const fullTextEntries = new Map<string, { seq: number; issueOk: boolean; copyPath: string; fullBody: string }>()
+    const fullTextEntries = new Map<string, { seq: number; issueOk: boolean; copyPath: string; copyAbs: string; copyLocation?: 'repo' | 'userdata'; fullBody: string }>()
     for (let idx = 0; idx < deliverIds.length; idx++) {
       const id = deliverIds[idx]
       const c = store.get(id)
@@ -1573,30 +1076,39 @@ export async function runDelegationLoop(
         ? (c.result ?? '').trim() || '（无最终输出）'
         : `状态 ${c.status}${c.error ? ': ' + c.error : ''}`
       let copyAbs = ''
-      if (task.workdir && hasRepo) {
+      let copyRel = ''
+      let copyLocation: 'repo' | 'userdata' | undefined
+      if (ctx.persistReportCopy || (task.workdir && hasRepo)) {
         // 追问轮副本带轮次后缀（__t2）：首轮 <id>.md 不被覆盖（轮次版本化，GC 按 baseId 清理）
         const turnSuffix = call?.followUpChildId && (call.followUpTurn ?? 2) >= 2 ? `__t${call.followUpTurn ?? 2}` : ''
-        const written = await writeReportCopy(task.workdir, id, reportCopyMarkdown({
+        const persisted = await persistChildCopy(id, reportCopyMarkdown({
           childId: id, title: c.title, seq, status: c.status, runId: c.runId ?? '', finishedAt: Date.now(), body: fullBody
         }), turnSuffix)
-        if (!active()) return abandoned()
-        if (written) copyAbs = written
-        else note(`⚠ 单 #${seq} 的报告副本写入失败（领队工作区不可写），全文仅存 Issue 评论`)
+        if (!active()) { state.abandoned = true; return { handled: false, abandoned: true } }
+        if (persisted) {
+          copyAbs = persisted.copyAbs
+          copyRel = persisted.copyRel
+          copyLocation = persisted.copyLocation
+        } else if (task.workdir && hasRepo) {
+          note(`⚠ 单 #${seq} 的报告副本写入失败（领队工作区不可写），全文仅存 Issue 评论`)
+        }
       }
       let issueOk = false
       if (task.issueId) {
         let commentText = workerFullReportComment(c.title, seq, c.status, c.runId ?? '', fullBody)
         const clamped = clampIssueCommentBytes(commentText)
         if (clamped.truncated) {
-          commentText = copyAbs
-            ? `${clamped.text}\n\n…（评论超出 64KB 通道上限已截断，完整全文以报告副本为准：${reportCopyRelPath(task.workdir!, copyAbs)}）`
-            : `${clamped.text}\n\n…（评论超出 64KB 通道上限已截断，且报告副本写入失败，全文未完整留存）`
+          commentText = copyRel
+            ? `${clamped.text}\n\n…（评论超出 64KB 通道上限已截断，完整全文以报告副本为准：${copyRel}）`
+            : copyAbs
+              ? `${clamped.text}\n\n…（评论超出 64KB 通道上限已截断，完整全文已持久化留存于托管报告目录）`
+              : `${clamped.text}\n\n…（评论超出 64KB 通道上限已截断，且报告副本写入失败，全文未完整留存）`
         }
         const comment = ctx.addIssueComment?.(task.issueId, commentText) ?? null
         issueOk = !!comment
         if (!issueOk) note(`⚠ 单 #${seq} 的全文评论未送达（Issue 不存在或已删除），全文以报告副本与任务时间线为准`)
       }
-      fullTextEntries.set(id, { seq, issueOk, copyPath: copyAbs ? reportCopyRelPath(task.workdir!, copyAbs) : '', fullBody })
+      fullTextEntries.set(id, { seq, issueOk, copyPath: copyRel, copyAbs, copyLocation, fullBody })
     }
 
     // ---- summary 层（可选）：派单标了 summary 且结果超回灌界时，在全文双落之后向该
@@ -1613,7 +1125,7 @@ export async function runDelegationLoop(
       if (!c || c.status !== 'done' || call?.summary !== true) continue
       const fullResult = (c.result ?? '').trim()
       if (!fullResult || countCodepoints(fullResult) <= REPORT_INLINE_MAX) continue
-      if (!active()) return abandoned()
+      if (!active()) { state.abandoned = true; return { handled: false, abandoned: true } }
       const seq = seqBase + idx + 1
       let turn: BackendTurnResult | null | undefined
       try {
@@ -1621,7 +1133,7 @@ export async function runDelegationLoop(
       } catch {
         turn = null
       }
-      if (!active()) return abandoned()
+      if (!active()) { state.abandoned = true; return { handled: false, abandoned: true } }
       const produced = turn?.ok ? (turn.response ?? '').trim() : ''
       if (produced && countCodepoints(produced) <= REPORT_INLINE_MAX) {
         summaryBodies.set(id, produced)
@@ -1640,13 +1152,21 @@ export async function runDelegationLoop(
     // 改动——digest 只读计算（对 worktree 基线 sha diff + 未跟踪列名），让领队不依赖
     // 集成就能「验收」改动面。
     const childSeqMap = new Map<string, number>()
-    const reportEntries: string[] = []
+    const roundRenderSpecs: DelegateRenderSpec[] = []
     const roundMcpReports: McpActiveReportEntry[] = []
     for (let idx = 0; idx < deliverIds.length; idx++) {
       const id = deliverIds[idx]
       const c = store.get(id)
       if (!c) {
-        reportEntries.push(childReportEntry('worker', 'cancelled', seqBase + idx + 1, 'Task was removed'))
+        const missingSeq = seqBase + idx + 1
+        roundRenderSpecs.push({
+          seq: missingSeq,
+          childId: id,
+          workerLabel: 'worker',
+          title: 'worker',
+          status: 'cancelled',
+          bodyInput: { status: 'cancelled', error: 'Task was removed' }
+        })
         continue
       }
       reportedChildren.set(id, c)
@@ -1658,14 +1178,14 @@ export async function runDelegationLoop(
         const digest = await worktreeChangeDigest(c.workdir, c.worktree, {
           diffChars: 1200, statLines: GIT_REPORT_STAT_MAX_LINES, statChars: GIT_REPORT_STAT_MAX_CHARS, untrackedNames: GIT_REPORT_UNTRACKED_MAX
         })
-        if (!active()) return abandoned()
+        if (!active()) { state.abandoned = true; return { handled: false, abandoned: true } }
         gitSection = buildGitReportSection(digest)
       }
       // 追问轮增量 stat（preFollowUpSha..HEAD）：领队直接看到本轮追问新增了什么
       let followUpDeltaStat: string | undefined
       if (c.status === 'done' && c.worktree && c.workdir && call?.followUpChildId && call.preFollowUpSha) {
         const range = await gitRangeStat(c.workdir, call.preFollowUpSha, 'HEAD')
-        if (!active()) return abandoned()
+        if (!active()) { state.abandoned = true; return { handled: false, abandoned: true } }
         if (range.ok) {
           followUpDeltaStat = range.stat.trim()
             ? `【追问增量】本轮追问新增文件改动：\n${range.stat}${range.truncated ? '\n…（增量清单截断）' : ''}`
@@ -1673,7 +1193,7 @@ export async function runDelegationLoop(
         }
       }
       const full = fullTextEntries.get(id)
-      const body = buildChildReportBody({
+      const bodyInput: ChildReportBodyInput = {
         status: c.status,
         result: c.result,
         error: c.error,
@@ -1685,7 +1205,7 @@ export async function runDelegationLoop(
         sparseDirs: c.worktree?.sparseDirs,
         commitLossNote: commitLosses.has(id) ? commitLossReportNote(commitLosses.get(id)!) : undefined,
         thinking: c.thinking
-      })
+      }
       const workerLabel = call?.to ?? c.agentId ?? c.backend
       // MCP 模式逐单计算「可追问」并随报告/回灌条目暴露（childReportEntry 第 5 参数仅此模式传 meta）
       const followMeta = isMcp && ctx.canFollowUpChild
@@ -1710,7 +1230,7 @@ export async function runDelegationLoop(
         reviewable: c.status === 'done',
         ...(followMeta ? { canFollowUp: followMeta.canFollowUp, ...(followMeta.followUpUnavailableReason ? { followUpUnavailableReason: followMeta.followUpUnavailableReason } : {}) } : {})
       })
-      reportEntries.push(childReportEntry(workerLabel, c.status, seq, body, followMeta))
+      roundRenderSpecs.push({ seq, childId: id, workerLabel, title: c.title, status: c.status, bodyInput, followMeta })
     }
     // ---- 归池时机前移（nxii 根因——多轮派单时每单都等到集成段才归还，逐单付全量建树
     // 全款）：子单终态（commitAll 成功 + 全文双落 + 总结与报告采集之后）即尝试归池，同会话下一轮派单
@@ -1741,7 +1261,7 @@ export async function runDelegationLoop(
           beforeReclaim: runner.releaseWorktreeSessions ? (workdir) => runner.releaseWorktreeSessions(workdir) : undefined,
           ...(c.worktree?.generationId ? { expectedGenerationId: c.worktree.generationId } : {})
         })
-        if (!active()) return abandoned()
+        if (!active()) { state.abandoned = true; return { handled: false, abandoned: true } }
         store.updateIf(id, { ...capturedChild, gitOperationToken: operation.token }, {
           worktree: {
             ...c.worktree,
@@ -1762,7 +1282,6 @@ export async function runDelegationLoop(
       if (current && store.matches(id, capturedChild)) reportedChildren.set(id, current)
     }
 
-    const report = reportEntries.join('\n\n')
     // 拒单随报告捎带：只靠「整轮零新单」兜底送达的话，领队每轮都有新单时永远收不到，
     // 会带着「该单在途」的幻觉继续排计划（iss_t_mu5t2em6_ymbllw 实测：混合轮里一单被拒，
     // 领队连着多轮评估「仍在途等回灌」，该工作项无人领）。take 即清空，兜底通道不会重复送。
@@ -1773,43 +1292,47 @@ export async function runDelegationLoop(
       rejectNotice = buildRejectNotice(rideAlongRejects, rosterText, isMcp ? 'mcp' : 'prompt')
     }
     ctx.setMcpActiveReports?.(roundMcpReports)
-    let feedbackPrompt: string
-    let resultNote: string
-    let roundNotePrefix: string
-    if (isEarlyFailureReturn) {
-      // 提前失败返回：只回灌失败单，附「尚未汇总的其它派单」名单，防止领队误判全部结束、
-      // 误重派在途单或提前输出最终总结；预算已尽时同步关闸（新派单不再受理）
-      const remainingPending = buildPendingSummaries()
-      const budgetExhausted = round >= budget
-      if (budgetExhausted) runner.suspendDelegateSpawns?.(taskId)
-      const earlyAnchor = ctx.buildTurnAnchor?.({
-        remainingRounds: Math.max(0, budget - round),
-        activeReportSeqs: []
-      }) ?? ''
-      feedbackPrompt = isMcp
-        ? buildMcpEarlyFailureFeedback(report, remainingPending, rejectNotice, { budgetExhausted, ...(earlyAnchor ? { anchor: earlyAnchor } : {}) })
-        : (earlyAnchor
-          ? `${buildEarlyFailureFeedback(report, remainingPending, rejectNotice, { budgetExhausted })}\n\n${earlyAnchor}`
-          : buildEarlyFailureFeedback(report, remainingPending, rejectNotice, { budgetExhausted }))
-      resultNote = `⚡ 检测到 ${deliverIds.length} 个派单失败，已先行回灌领队（另有 ${remainingPending.length} 个派单尚未完成，继续等待）`
-      roundNotePrefix = '领队评估'
-    } else {
-      const roundAnchor = ctx.buildTurnAnchor?.({
-        remainingRounds: Math.max(0, budget - round),
-        activeReportSeqs: roundMcpReports.filter((r) => r.reviewable).map((r) => r.seq)
-      }) ?? ''
-      feedbackPrompt = isMcp
-        ? buildMcpReportFeedback(report, rejectNotice, {
-            mode: rejectNotice ? 'rejects' : 'normal', anchor: roundAnchor || undefined, canManageFamilyNotes: ctx.canManageFamilyNotes
-          })
-        : (roundAnchor ? `${buildReportFeedback(report, rejectNotice)}\n\n${roundAnchor}` : buildReportFeedback(report, rejectNotice))
-      resultNote = `第 ${round} 轮结果已回灌，等待领队继续`
-      roundNotePrefix = `第 ${round} 轮评估`
-    }
-    note(resultNote)
+    const remainingPending = isEarlyFailureReturn ? buildPendingSummaries() : []
+    const budgetExhausted = isEarlyFailureReturn && round >= budget
+    if (budgetExhausted) runner.suspendDelegateSpawns?.(taskId)
+    const turnAnchor = ctx.buildTurnAnchor?.({
+      remainingRounds: Math.max(0, budget - round),
+      activeReportSeqs: isEarlyFailureReturn ? [] : roundMcpReports.filter((r) => r.reviewable).map((r) => r.seq)
+    }) ?? ''
+    const resultNote = isEarlyFailureReturn
+      ? `⚡ 检测到 ${deliverIds.length} 个派单失败，已先行回灌领队（另有 ${remainingPending.length} 个派单尚未完成，继续等待）`
+      : `第 ${round} 轮结果已回灌，等待领队继续`
+    const roundNotePrefix = isEarlyFailureReturn ? '领队评估' : `第 ${round} 轮评估`
     try {
-      const turn = await runner.sendTurn(taskId, session, feedbackPrompt, runId)
-      if (!active()) return abandoned()
+      const turn = await sendBudgetedDelegateFeedback({
+        channel: isEarlyFailureReturn ? 'delegate_early_fail' : 'delegate',
+        boundaryText: resultNote,
+        specs: roundRenderSpecs,
+        anchor: turnAnchor,
+        assemble: (bodyText, batchIndex, batchCount, anchorText, familyNotesDelta) => {
+          const isLast = batchIndex === batchCount - 1
+          const rejectForBatch = isLast ? rejectNotice : ''
+          let base: string
+          if (isEarlyFailureReturn) {
+            base = isMcp
+              ? buildMcpEarlyFailureFeedback(bodyText, remainingPending, rejectForBatch, { budgetExhausted, ...(anchorText ? { anchor: anchorText } : {}) })
+              : (anchorText
+                ? `${buildEarlyFailureFeedback(bodyText, remainingPending, rejectForBatch, { budgetExhausted })}\n\n${anchorText}`
+                : buildEarlyFailureFeedback(bodyText, remainingPending, rejectForBatch, { budgetExhausted }))
+          } else {
+            base = isMcp
+              ? buildMcpReportFeedback(bodyText, rejectForBatch, {
+                  mode: rejectForBatch ? 'rejects' : 'normal', anchor: anchorText || undefined, canManageFamilyNotes: ctx.canManageFamilyNotes
+                })
+              : (anchorText ? `${buildReportFeedback(bodyText, rejectForBatch)}\n\n${anchorText}` : buildReportFeedback(bodyText, rejectForBatch))
+          }
+          const withBatchHint = batchCount > 1 && !isLast
+            ? `${base}\n\n（本批为第 ${batchIndex + 1}/${batchCount} 批汇报，后续批次将紧接着送达；请简短确认收到即可。）`
+            : base
+          return familyNotesDelta ? `${withBatchHint}\n\n${familyNotesDelta}` : withBatchHint
+        }
+      })
+      if (!active()) { state.abandoned = true; return { handled: false, abandoned: true } }
       if (!turn.ok) throw new Error(turn.error || '回灌回合失败')
       acknowledgeRejections(rideAlongRejects.length)
       // 仅确认本批 deliverIds 的送达，绝不误标仍在途单的 delegateDeliveredAt
@@ -1820,6 +1343,7 @@ export async function runDelegationLoop(
         for (const n of parseRoundNotes(turn.response)) {
           note(`${roundNotePrefix}：${n.outcome}${n.reason ? ' — ' + n.reason : ''}`)
         }
+        rt.turnNotesAlreadyLogged = true
       }
       // 处理审核结论（MCP 模式已在 agentdeck_submit_review 调用时实时落看板，此处仅补记未审核条目）
       const mcpReviewedIds = new Set((mcpActions?.reviews ?? []).map((r) => r.childId))
@@ -1842,13 +1366,15 @@ export async function runDelegationLoop(
         note(`单 #${seq} 审核${review.verdict === 'pass' ? '通过' : '退回'}${review.note ? `：${review.note}` : ''}`)
         if (autoMergeToBase && review.verdict === 'pass' && ctx.onReviewPassMerge) {
           await ctx.onReviewPassMerge(childId, seq ?? 0)
-          if (!active()) return abandoned()
+          if (!active()) { state.abandoned = true; return { handled: false, abandoned: true } }
         }
       }
-      scanTexts = [turn.delegationText ?? '', turn.response]
-      finalResponse = turn.response
+      rt.scanTexts = [turn.delegationText ?? '', turn.response]
+      rt.finalResponse = turn.response
+      void session
+      return { handled: true, response: turn.response, delegationText: turn.delegationText ?? '', scanTexts: [...rt.scanTexts] }
     } catch (e) {
-      if (!active()) return abandoned()
+      if (!active()) { state.abandoned = true; return { handled: false, abandoned: true } }
       note(`⚠ 回灌失败: ${e instanceof Error ? e.message : String(e)}`)
       // 领队会话已死（如应用重启）时回灌无处可去——把队员报告摘要落到 Issue 评论，
       // 别让成果随领队静默丢失；不自动重启领队，是否续跑留给用户
@@ -1862,12 +1388,36 @@ export async function runDelegationLoop(
         if (!comment) note(`⚠ Issue 评论未送达（Issue 不存在），队员报告摘要转投任务时间线：\n${excerpts}`)
       }
       if (pendingChildren.size) note(`仍有 ${pendingChildren.size} 个在途派单未汇报，保留未送达标记；领队下次被唤起时会看到它们的状态对账`)
-      break
+      return { handled: false, halted: true }
     }
-  }
+}
 
+async function finalizeDelegationSession(
+  rt: DelegationSessionRuntime,
+  latestFinalResponse: string,
+  latestScanTexts: readonly string[]
+): Promise<DelegationOutcome> {
+  const { taskId, expected, ctx, runId, task, isMcp, hasRepo, baseBranch, autoMergeToBase, mergeTracker, state, active, abandonedOutcome, note, childOwnsWorktree, syncMcpRoundReviews, pendingRejections } = rt
+  const { store, runner, pushTask } = ctx
+  const { allChildren, reportedChildren, reviewVerdicts } = state
+  const abandoned = abandonedOutcome
+  const finalResponse = latestFinalResponse || rt.finalResponse
+  const scanTexts = latestScanTexts.length ? [...latestScanTexts] : rt.scanTexts
+  const formatFinal = (raw: string) => (isMcp ? raw.trim() : stripReviews(stripRoundNotes(stripDelegates(raw))))
+
+  if (state.finalized) {
+    const rawFinal = finalResponse || scanTexts[0] || scanTexts[1] || ''
+    return { rounds: state.rounds, children: [...allChildren], finalText: formatFinal(rawFinal), scanTexts }
+  }
+  state.finalized = true
   // 循环结束仍有未送达的拒单（预算耗尽等路径）：留痕 + Issue 评论，不让工作项静默消失
-  if (!active()) return abandoned()
+  if (state.abandoned || !active()) return abandoned()
+  if (state.bailed && !allChildren.length) {
+    const rawFinal = finalResponse || scanTexts[0] || scanTexts[1] || ''
+    return { rounds: state.rounds, children: [], finalText: isMcp ? rawFinal : stripDelegates(rawFinal), scanTexts }
+  }
+  // 收尾前再次同步残余 MCP 审核结论，确保集成段一定感知最新 fail 废弃单
+  syncMcpRoundReviews()
   const leftoverRejects = pendingRejections()
   if (leftoverRejects.length) {
     note(`⚠ 委派结束仍有 ${leftoverRejects.length} 条派单被拒且未回灌：${leftoverRejects.map((r) => r.slice(0, 80)).join('；')}`)
@@ -2296,17 +1846,984 @@ export async function runDelegationLoop(
     mode: integrationNote.startsWith('集成失败') ? 'failed' : 'integration_branch',
     ...(runId ? { runId } : {})
   } : undefined)
-  const updated = store.updateIf(taskId, expected, {
+  const patch: Partial<Task> = {
     ...(resolvedIntegration ? { integration: resolvedIntegration } : {}),
     // M3：本轮没有产生新证据时不带这些键——store.update 走 Object.assign，连 undefined
     // 也会覆盖；显式省略才能保住上一轮的 gitDiff/gitStat/gitSnapshot（如二轮无净新增）。
     ...(gitDiff ? { gitDiff } : {}),
     ...(gitStat ? { gitStat } : {}),
     ...(gitSnapshot ? { gitSnapshot: { ...gitSnapshot, runId, phaseIndex: current?.phaseIndex, startedAt: current?.startedAt } } : {}),
-    roundsUsed: round
-  } as Partial<Task>)
-  if (updated) pushTask(taskId)
+    ...(ctx.manageRoundsExternally ? {} : { roundsUsed: state.rounds })
+  }
+  if (Object.keys(patch).length > 0) {
+    const updated = store.updateIf(taskId, expected, patch)
+    if (updated) pushTask(taskId)
+  }
 
-  const rawFinal = finalResponse || scanTexts[0] || scanTexts[1]
-  return { rounds: round, children: allChildren, finalText: isMcp ? rawFinal.trim() : stripReviews(stripRoundNotes(stripDelegates(rawFinal))), scanTexts }
+  const rawFinal = finalResponse || scanTexts[0] || scanTexts[1] || ''
+  return { rounds: state.rounds, children: [...allChildren], finalText: formatFinal(rawFinal), scanTexts }
+}
+
+/**
+ * 创建单 Run 级有状态委派会话（Batch 3 拆分）：
+ * 将原 runDelegationLoop 内部的跨轮状态（reportedChildren / deliveredReportSeq / reviewVerdicts /
+ * pendingChildren / Git 集成收尾态）显式持有于 DelegationSession，供外层 TurnCoordinator
+ * 在「调查 → 咨询 → 脑内会议 → 派单」闭环中多次重入并在真正退出时执行唯一一次 Git 集成收尾。
+ */
+export async function createDelegationSession(
+  taskId: string,
+  session: BackendSession,
+  expected: TaskExpectation,
+  ctx: DelegationContext
+): Promise<DelegationSession | null> {
+  const { store, runner, pushTask, pushEvent } = ctx
+  const runId = expected.runId
+  const active = () => store.matches(taskId, expected)
+  const abandonedOutcome = (): DelegationOutcome => ({ rounds: 0, children: [], finalText: '', scanTexts: [] })
+  if (!active()) return null
+  const task = store.get(taskId)
+  if (!task) return null
+  const team = ctx.getTeam()
+  // 共享目录/子单树归属按别名折叠判定（与 git.ts 路径键同源）：共享工作区与自有树
+  // 的等值判断大小写敏感时，别名写法的 child.workdir 会被误判「独占树」或漏判共享，
+  // 回收归属随之出错（共享目录误回收/自有树漏回收）
+  const sharesLeaderWorkspace = (child: Task) => {
+    const agent = team.find((candidate) => candidate.id === child.agentId)
+    return agent?.sharedWorkspace === true && !!task.workdir && !!child.workdir
+      && sameWorktreePath(child.workdir, task.workdir)
+  }
+  const childOwnsWorktree = (child: Task) => !!child.worktree && !!child.workdir
+    && !sharesLeaderWorkspace(child)
+    && child.worktree.ownerTaskId === child.id
+    && sameWorktreePath(child.worktree.path, child.workdir)
+  const me = team.find((a) => a.id === task.agentId)
+  const subs = (me?.subordinates ?? []).map((id) => team.find((a) => a.id === id)).filter(Boolean) as AgentLike[]
+
+  const note = (text: string) => {
+    if (!active()) return
+    const e = { ts: Date.now(), kind: 'status' as const, text }
+    // A refused conditional append means this loop no longer owns the Run:
+    // only an accepted event may reach host-side consumers.
+    const full = store.appendEvent(taskId, e, expected)
+    if (full) pushEvent(taskId, full)
+  }
+  const feedbackNote = (channel: FeedbackBoundaryChannel, text: string, feedbackId?: string) => {
+    if (!active()) return
+    const e = {
+      ts: Date.now(),
+      kind: 'status' as const,
+      type: FEEDBACK_BOUNDARY_EVENT_TYPE,
+      text,
+      data: { ...(feedbackId ? { feedbackId } : {}), channel, boundary: 'turn-start' as const }
+    }
+    const full = store.appendEvent(taskId, e, expected)
+    if (full) pushEvent(taskId, full)
+  }
+
+  const hasRepo = subs.length && task.workdir ? await isGitRepo(task.workdir) : false
+  if (!active()) return null
+  const baseBranch = hasRepo && task.workdir ? await currentBranch(task.workdir) : ''
+  if (!active()) return null
+  const autoMergeToBase = ctx.opts().autoMergeToBase === true
+  const mergeTracker = autoMergeToBase
+    ? (ctx.mergeTracker ?? new RunBaseMergeTracker(taskId, runId ?? ''))
+    : undefined
+  if (mergeTracker && hasRepo && task.workdir && baseBranch) {
+    if (!mergeTracker.baseBranch) mergeTracker.baseBranch = baseBranch
+    if (!mergeTracker.runBaseSha) {
+      const initialSha = await branchHead(task.workdir, baseBranch)
+      if (!active()) return null
+      if (initialSha) mergeTracker.runBaseSha = initialSha
+    }
+  }
+
+  const isMcp = ctx.transport === 'mcp'
+  const { inherited, depth } = ancestorBudget(store, taskId)
+  const maxDepth = ctx.opts().maxDepth ?? MAX_DEPTH
+  const maxRounds = ctx.opts().maxRounds ?? MAX_ROUNDS
+  const maxTotalRounds = ctx.opts().maxTotalRounds ?? MAX_TOTAL_ROUNDS
+  const budget = Math.min(maxRounds, maxTotalRounds - inherited)
+
+  const state: DelegationLoopState = {
+    taskId,
+    runId,
+    depth,
+    maxDepth,
+    budget,
+    hasRepo,
+    baseBranch,
+    rounds: 0,
+    deliveredReportSeq: 0,
+    rejectedFeedbacks: 0,
+    bailed: false,
+    budgetTailCollected: false,
+    finalized: false,
+    abandoned: false,
+    allChildren: [],
+    reportedChildren: new Map<string, Task>(),
+    reviewVerdicts: new Map<string, { verdict: 'pass' | 'fail'; note?: string }>(),
+    pendingChildren: new Map<string, DelegateCall>()
+  }
+
+  const persistChildCopy = async (
+    childId: string,
+    markdown: string,
+    turnSuffix: string
+  ): Promise<{ copyAbs: string; copyRel: string; copyLocation?: 'repo' | 'userdata' } | null> => {
+    if (ctx.persistReportCopy) {
+      const persisted = await ctx.persistReportCopy({
+        sourceTaskId: childId,
+        workdir: task.workdir,
+        markdown,
+        turnSuffix
+      })
+      if (!persisted) return null
+      return {
+        copyAbs: persisted.copyAbsPath,
+        copyRel: persisted.copyLocation === 'repo' ? persisted.copyPath : '',
+        copyLocation: persisted.copyLocation
+      }
+    }
+    if (!task.workdir || !hasRepo) return null
+    const written = await writeReportCopy(task.workdir, childId, markdown, turnSuffix)
+    if (!written) return null
+    return {
+      copyAbs: written,
+      copyRel: reportCopyRelPath(task.workdir, written),
+      copyLocation: 'repo'
+    }
+  }
+  const sendBudgetedDelegateFeedback = async (params: {
+    channel: FeedbackBoundaryChannel
+    boundaryText: string
+    specs: readonly DelegateRenderSpec[]
+    anchor: string
+    assemble: (bodyText: string, batchIndex: number, batchCount: number, anchorText: string, familyNotesDelta: string) => string
+  }): Promise<BackendTurnResult> => {
+    const feedbackId = newFeedbackId()
+    const familyDeltaSnap = ctx.peekFamilyNotesDelta?.() ?? null
+    const budgetItems: FeedbackBudgetItemInput[] = params.specs.map((spec): FeedbackBudgetItemInput => ({
+      reportId: `dlg_${spec.seq}`,
+      kind: 'delegate',
+      seq: spec.seq,
+      worker: spec.workerLabel,
+      title: spec.title,
+      status: spec.status,
+      rawText: spec.bodyInput.status === 'done' ? (spec.bodyInput.result ?? '') : '',
+      ...(spec.bodyInput.summary ? { summaryText: spec.bodyInput.summary } : {}),
+      inlineMaxCp: REPORT_INLINE_MAX,
+      allowPreview: false,
+      renderEntry: ({ mode }) => {
+        const body = buildChildReportBody(
+          mode === 'omitted' && spec.bodyInput.status === 'done'
+            ? { ...spec.bodyInput, omitOriginalBody: true }
+            : spec.bodyInput
+        )
+        return childReportEntry(spec.workerLabel, spec.status, spec.seq, body, spec.followMeta)
+      }
+    }))
+    const batches = planFeedbackBatches({
+      items: budgetItems,
+      anchor: params.anchor,
+      familyNotesDelta: familyDeltaSnap?.deltaText ?? '',
+      assemblePrompt: ({ bodyText, batchIndex, batchCount, familyNotesDelta, anchor }) =>
+        params.assemble(bodyText, batchIndex, batchCount, anchor, familyNotesDelta)
+    })
+    let lastTurn: BackendTurnResult = { ok: false, response: '', error: '回灌回合失败' }
+    const delegationTexts: string[] = []
+    for (let i = 0; i < batches.length; i++) {
+      const batch = batches[i]
+      const line = batches.length > 1 ? `${params.boundaryText}（第 ${i + 1}/${batches.length} 批）` : params.boundaryText
+      feedbackNote(params.channel, line, feedbackId)
+      const turn = ctx.peekFamilyNotesDelta
+        ? await runner.sendTurn(taskId, session, batch.prompt, runId, { skipFamilyNotesDelta: true })
+        : await runner.sendTurn(taskId, session, batch.prompt, runId)
+      if (!active()) return { ok: false, response: '', error: 'Task execution is no longer active' }
+      if (!turn.ok) return turn
+      lastTurn = turn
+      if (turn.delegationText) delegationTexts.push(turn.delegationText)
+    }
+    if (familyDeltaSnap !== null) ctx.commitFamilyNotesVersion?.(familyDeltaSnap.version)
+    ctx.onFeedbackTurnSent?.(batches.length)
+    return {
+      ...lastTurn,
+      ...(delegationTexts.length > 1 ? { delegationText: delegationTexts.join('\n') } : {})
+    }
+  }
+
+  const pendingRejections = () => typeof runner.peekDelegateRejections === 'function'
+    ? runner.peekDelegateRejections(taskId, runId)
+    : runner.takeDelegateRejections(taskId, runId)
+  const acknowledgeRejections = (count: number) => {
+    if (typeof runner.acknowledgeDelegateRejections === 'function') runner.acknowledgeDelegateRejections(taskId, runId, count)
+  }
+  const isChildSettled = (id: string): boolean => {
+    const s = store.get(id)?.status
+    if (s === undefined || s === 'done' || s === 'cancelled') return true
+    if (s === 'failed') return !runner.hasPendingRetry?.(id)
+    return false
+  }
+  const isSettledFailure = (id: string): boolean => store.get(id)?.status === 'failed' && !runner.hasPendingRetry?.(id)
+  const syncMcpRoundReviews = () => {
+    if (!isMcp) return undefined
+    const mcpActions = ctx.drainMcpRoundActions?.()
+    for (const r of mcpActions?.reviews ?? []) {
+      state.reviewVerdicts.set(r.childId, { verdict: r.verdict, ...(r.note ? { note: r.note } : {}) })
+    }
+    return mcpActions
+  }
+  const syncRound = (nextRound: number) => {
+    state.rounds = nextRound
+    ctx.onRoundChange?.(nextRound)
+  }
+  const notifyPendingChildren = () => {
+    ctx.onPendingChildrenChange?.([...state.pendingChildren.keys()])
+  }
+  const rosterText = subs.map((a) => `${a.name}（${a.backend}）`).join('、') || '当前为空'
+  const buildPendingSummaries = (): PendingChildSummary[] => [...state.pendingChildren.entries()].map(([id, call]) => {
+    const c = store.get(id)
+    const worker = call?.to ?? c?.agentId ?? c?.backend ?? ''
+    // worker 与标题都过协议字面量转义（防 M4 注入面），标题折叠换行成单行
+    const title = (c?.title ?? call?.prompt ?? '').replace(/\s+/g, ' ').trim()
+    return { worker: escapeProtocolLiterals(worker), title: escapeProtocolLiterals(title), status: c?.status ?? 'queued' }
+  })
+
+  const rt: DelegationSessionRuntime = {
+    taskId,
+    session,
+    expected,
+    ctx,
+    runId,
+    task,
+    team,
+    subs,
+    isMcp,
+    hasRepo,
+    baseBranch,
+    autoMergeToBase,
+    mergeTracker,
+    rosterText,
+    state,
+    scanTexts: [],
+    finalResponse: '',
+    turnNotesAlreadyLogged: false,
+    active,
+    abandonedOutcome,
+    note,
+    feedbackNote,
+    sharesLeaderWorkspace,
+    childOwnsWorktree,
+    isChildSettled,
+    isSettledFailure,
+    syncMcpRoundReviews,
+    syncRound,
+    notifyPendingChildren,
+    pendingRejections,
+    acknowledgeRejections,
+    buildPendingSummaries,
+    persistChildCopy,
+    sendBudgetedDelegateFeedback
+  }
+
+  const bail = async (why: string, sourceScanTexts: readonly string[], sourceResponse: string): Promise<DelegationAdoptResult> => {
+    state.bailed = true
+    note(`⚠ ${why}，本任务不再下派`)
+    // 护栏早退即关闭流式建单通道：拒单回灌回复里再流式输出新标记不再建单（有效目标的
+    // 新标记否则会被嗅探建出孤儿单），全部走下方逐单对账具名拒单。
+    runner.suspendDelegateSpawns?.(taskId)
+    const early = await runner.takeEarlySpawns(taskId, runId)
+    if (!active()) {
+      state.abandoned = true
+      return { abandoned: true, bailed: true, budgetTailHandled: false, adoptedCount: 0, hadDelegateIntent: false, hasPendingChildren: false, hasRejections: false }
+    }
+    const acceptedKeys = new Set(early.entries.map((entry) => `${entry.call.to}\n${entry.call.prompt}`))
+    if (!isMcp) {
+      const calls = parseDelegatesMerged(...sourceScanTexts)
+      for (const call of calls) {
+        const key = `${call.to}\n${call.prompt}`
+        if (acceptedKeys.has(key)) continue
+        if (runner.delegateRejectionRecorded?.(taskId, runId, key)) continue
+        runner.recordDelegateRejection(taskId, `to="${call.to}"：${why}；不要原样重派`, { to: call.to, prompt: call.prompt })
+      }
+      const bailBrokenSeen = new Set<string>()
+      for (const text of sourceScanTexts) {
+        for (const broken of findUnmatchedDelegateOpens(text)) {
+          const key = `${broken.to}\n${broken.excerpt}`
+          if (bailBrokenSeen.has(key)) continue
+          bailBrokenSeen.add(key)
+          runner.recordDelegateRejection(taskId, unmatchedDelegateOpenReason(broken, why), { to: broken.to, prompt: broken.excerpt })
+        }
+      }
+    }
+    const rejects = pendingRejections()
+    if (rejects.length) {
+      try {
+        feedbackNote('delegate_policy_reject', `⚠ ${rejects.length} 条派单被护栏拒绝（未建单），原因回灌给领队`)
+        const anchor = ctx.buildTurnAnchor?.({ remainingRounds: 0 }) ?? ''
+        const promptText = isMcp
+          ? buildMcpPolicyRejectionPrompt(rejects, anchor || undefined)
+          : (anchor ? `${policyRejectionPrompt(rejects)}\n\n${anchor}` : policyRejectionPrompt(rejects))
+        const turn = await runner.sendTurn(taskId, session, promptText, runId)
+        if (!active()) {
+          state.abandoned = true
+          return { abandoned: true, bailed: true, budgetTailHandled: false, adoptedCount: 0, hadDelegateIntent: false, hasPendingChildren: false, hasRejections: false }
+        }
+        if (!turn.ok) throw new Error(turn.error || '拒单回灌失败')
+        ctx.onFeedbackTurnSent?.(1)
+        acknowledgeRejections(rejects.length)
+        if (isMcp) {
+          syncMcpRoundReviews()
+        } else {
+          const bailReconciled = new Set(acceptedKeys)
+          const bailRejectsBefore = pendingRejections().length
+          for (const call of parseDelegatesMerged(turn.delegationText ?? '', turn.response)) {
+            const key = `${call.to}\n${call.prompt}`
+            if (bailReconciled.has(key)) continue
+            if (runner.delegateRejectionRecorded?.(taskId, runId, key)) { bailReconciled.add(key); continue }
+            runner.recordDelegateRejection(taskId, `to="${call.to}"：${why}；不要原样重派`, { to: call.to, prompt: call.prompt })
+            bailReconciled.add(key)
+          }
+          const bailBrokenSeen = new Set<string>()
+          for (const text of [turn.delegationText ?? '', turn.response]) {
+            for (const broken of findUnmatchedDelegateOpens(text)) {
+              const key = `${broken.to}\n${broken.excerpt}`
+              if (bailBrokenSeen.has(key)) continue
+              bailBrokenSeen.add(key)
+              runner.recordDelegateRejection(taskId, unmatchedDelegateOpenReason(broken, why), { to: broken.to, prompt: broken.excerpt })
+            }
+          }
+          const bailNewRejects = pendingRejections().length - bailRejectsBefore
+          if (bailNewRejects > 0) {
+            note(`⚠ 拒单回灌回复仍出现 ${bailNewRejects} 条未受理的新派单/残缺标记（护栏已触发不建单），已具名留痕`)
+            if (task.issueId) ctx.addIssueComment?.(task.issueId, leftoverRejectsComment(pendingRejections()))
+          }
+        }
+        rt.scanTexts = [turn.delegationText ?? '', turn.response]
+        rt.finalResponse = turn.response
+        return {
+          abandoned: false,
+          bailed: true,
+          budgetTailHandled: false,
+          adoptedCount: 0,
+          hadDelegateIntent: false,
+          hasPendingChildren: false,
+          hasRejections: false,
+          turnOutput: { response: turn.response, delegationText: turn.delegationText ?? '', scanTexts: [...rt.scanTexts] }
+        }
+      } catch (error) {
+        note(`⚠ 政策拒单未送达领队：${error instanceof Error ? error.message : String(error)}`)
+        if (task.issueId) ctx.addIssueComment?.(task.issueId, leftoverRejectsComment(rejects))
+      }
+    }
+    rt.scanTexts = [...sourceScanTexts]
+    rt.finalResponse = sourceResponse
+    return { abandoned: false, bailed: true, budgetTailHandled: false, adoptedCount: 0, hadDelegateIntent: false, hasPendingChildren: false, hasRejections: false }
+  }
+
+  const feedbackRejections = async (pendingSummaries?: PendingChildSummary[]): Promise<boolean> => {
+    if (!active()) return false
+    const rejects = pendingRejections()
+    const policyOnly = rejects.length > 0 && rejects.every((reason) => /防环拒单|委派层级已达上限|全链委派轮数预算已耗尽/.test(stripRejectExcerpt(reason)))
+    if (!rejects.length || state.rejectedFeedbacks >= (policyOnly ? 1 : 2)) return false
+    state.rejectedFeedbacks++
+    feedbackNote('delegate_reject', `⚠ ${rejects.length} 条派单被拒（未建单），原因回灌给领队改派`)
+    try {
+      const anchor = ctx.buildTurnAnchor?.({ remainingRounds: Math.max(0, budget - state.rounds) }) ?? ''
+      const promptText = isMcp
+        ? buildMcpRejectionFeedbackPrompt(rejects, rosterText, anchor || undefined, pendingSummaries)
+        : (anchor ? `${buildRejectionFeedbackPrompt(rejects, rosterText, pendingSummaries)}\n\n${anchor}` : buildRejectionFeedbackPrompt(rejects, rosterText, pendingSummaries))
+      const turn = await runner.sendTurn(taskId, session, promptText, runId)
+      if (!active()) return false
+      if (!turn.ok) throw new Error(turn.error || '回灌回合失败')
+      ctx.onFeedbackTurnSent?.(1)
+      acknowledgeRejections(rejects.length)
+      if (isMcp) {
+        syncMcpRoundReviews()
+      } else {
+        for (const n of parseRoundNotes(turn.response)) {
+          note(`领队评估：${n.outcome}${n.reason ? ' — ' + n.reason : ''}`)
+        }
+        rt.turnNotesAlreadyLogged = true
+      }
+      rt.scanTexts = [turn.delegationText ?? '', turn.response]
+      rt.finalResponse = turn.response
+      return true
+    } catch (e) {
+      note(`⚠ 拒单回灌失败: ${e instanceof Error ? e.message : String(e)}`)
+      return false
+    }
+  }
+
+  // ---- 预算收尾（复核④）：最后预算回合的报告回灌若已流式提前建单，循环退出前必须
+  // 收编该单——等待终态、计入集成候选、最后一轮报告回灌；未受理的新标记一律具名拒单。
+  const collectBudgetTail = async (): Promise<boolean> => {
+    const tail = await runner.takeEarlySpawns(taskId, runId)
+    if (!active()) return false
+    const tailChildren = new Map<string, DelegateCall>()
+    for (const [id, call] of state.pendingChildren) {
+      if (store.get(id)) tailChildren.set(id, call)
+    }
+    state.pendingChildren.clear()
+    notifyPendingChildren()
+    for (const entry of tail.entries) {
+      if (entry.childId && store.get(entry.childId)) {
+        tailChildren.set(entry.childId, entry.call)
+        if (entry.call.followUpChildId) state.reviewVerdicts.delete(entry.childId)
+      }
+    }
+    const budgetReject = (call: DelegateCall) => {
+      const key = `${call.to}\n${call.prompt}`
+      if (tail.seenKeys.has(key)) return
+      if (runner.delegateRejectionRecorded?.(taskId, runId, key)) return
+      runner.recordDelegateRejection(taskId, `to="${call.to}"：委派轮数预算已耗尽，未建单；不要原样重派`, { to: call.to, prompt: call.prompt })
+    }
+    const budgetBrokenSeen = new Set<string>()
+    const budgetRejectBroken = (text: string) => {
+      for (const broken of findUnmatchedDelegateOpens(text)) {
+        const key = `${broken.to}\n${broken.excerpt}`
+        if (budgetBrokenSeen.has(key)) continue
+        budgetBrokenSeen.add(key)
+        runner.recordDelegateRejection(taskId, unmatchedDelegateOpenReason(broken, '委派轮数预算已耗尽'), { to: broken.to, prompt: broken.excerpt })
+      }
+    }
+    if (!isMcp) {
+      for (const call of parseDelegatesMerged(...rt.scanTexts)) budgetReject(call)
+      for (const text of rt.scanTexts) budgetRejectBroken(text)
+    }
+    if (!tailChildren.size) return false
+    const tailExit = await waitForChildTasks({
+      ids: () => [...tailChildren.keys()],
+      get: (id) => store.get(id),
+      isSettled: (child) => isChildSettled(child.id),
+      active,
+      onWaiting: (live) => (live > 0 ? ctx.onWaitStart?.({ reason: 'delegating', waitingCount: live }) : ctx.onWaitEnd?.())
+    }, { pollMs: 1500 })
+    if (!active()) return false
+    if (tailExit === 'capped') note('⚠ 等待收编单已超过等待上限：仍未终态的子单本轮不回灌，保留未送达标记；领队下次被唤起时按状态对账')
+    const tailCommitLosses = new Map<string, string>()
+    let tailIdx = 0
+    for (const id of tailChildren.keys()) {
+      tailIdx++
+      const c = store.get(id)
+      if (!c?.worktree || !c.workdir || (c.status !== 'done' && c.status !== 'failed')) continue
+      const landed = await commitAllDetailed(c.workdir, `agentdeck: ${c.title}`)
+      if (!active()) return false
+      if (landed.failed) {
+        tailCommitLosses.set(id, landed.reason)
+        note(`⚠ 收编单 #${tailIdx} 的 worktree 改动落盘失败：${landed.reason}——改动未提交到工作分支，现场保留；已随报告标记`)
+      }
+    }
+    const tailRenderSpecs: DelegateRenderSpec[] = []
+    const tailMcpReports: McpActiveReportEntry[] = []
+    const tailSeq = new Map<string, number>()
+    let seq = state.deliveredReportSeq
+    for (const [id, call] of tailChildren) {
+      const c = store.get(id)
+      if (!c || !isChildSettled(id)) continue
+      seq++
+      tailSeq.set(id, seq)
+      state.reportedChildren.set(id, c)
+      const fullBody = c.status === 'done' ? (c.result ?? '').trim() || '（无最终输出）' : `状态 ${c.status}${c.error ? ': ' + c.error : ''}`
+      let copyRel = ''
+      let issueOk = false
+      if (c.status !== 'cancelled' && (ctx.persistReportCopy || (task.workdir && hasRepo))) {
+        const turnSuffix = call?.followUpChildId && (call.followUpTurn ?? 2) >= 2 ? `__t${call.followUpTurn ?? 2}` : ''
+        const persisted = await persistChildCopy(id, reportCopyMarkdown({ childId: id, title: c.title, seq, status: c.status, runId: c.runId ?? '', finishedAt: Date.now(), body: fullBody }), turnSuffix)
+        if (!active()) return false
+        if (persisted) copyRel = persisted.copyRel
+        else if (task.workdir && hasRepo) note(`⚠ 收编单 #${seq} 的报告副本写入失败（领队工作区不可写），全文仅存 Issue 评论`)
+      }
+      if (c.status !== 'cancelled' && task.issueId) {
+        let commentText = workerFullReportComment(c.title, seq, c.status, c.runId ?? '', fullBody)
+        const clamped = clampIssueCommentBytes(commentText)
+        if (clamped.truncated) {
+          commentText = copyRel
+            ? `${clamped.text}\n\n…（评论超出 64KB 通道上限已截断，完整全文以报告副本为准：${copyRel}）`
+            : `${clamped.text}\n\n…（评论超出 64KB 通道上限已截断，且报告副本写入失败，全文未完整留存）`
+        }
+        issueOk = !!ctx.addIssueComment?.(task.issueId, commentText)
+        if (!issueOk) note(`⚠ 收编单 #${seq} 的全文评论未送达（Issue 不存在或已删除），全文以报告副本与任务时间线为准`)
+      }
+      let gitSection: string | null = null
+      if (c.status === 'done' && c.worktree && c.workdir) {
+        const digest = await worktreeChangeDigest(c.workdir, c.worktree, {
+          diffChars: 1200, statLines: GIT_REPORT_STAT_MAX_LINES, statChars: GIT_REPORT_STAT_MAX_CHARS, untrackedNames: GIT_REPORT_UNTRACKED_MAX
+        })
+        if (!active()) return false
+        gitSection = buildGitReportSection(digest)
+      }
+      let followUpDeltaStat: string | undefined
+      if (c.status === 'done' && c.worktree && c.workdir && call?.followUpChildId && call.preFollowUpSha) {
+        const range = await gitRangeStat(c.workdir, call.preFollowUpSha, 'HEAD')
+        if (!active()) return false
+        if (range.ok) {
+          followUpDeltaStat = range.stat.trim()
+            ? `【追问增量】本轮追问新增文件改动：\n${range.stat}${range.truncated ? '\n…（增量清单截断）' : ''}`
+            : '【追问增量】本轮追问未产生新增文件改动'
+        }
+      }
+      const bodyInput: ChildReportBodyInput = {
+        status: c.status,
+        result: c.result,
+        error: c.error,
+        gitSection,
+        followUpDeltaStat,
+        pointers: fullTextPointerLines(copyRel, issueOk, seq),
+        sparseDirs: c.worktree?.sparseDirs,
+        commitLossNote: tailCommitLosses.has(id) ? commitLossReportNote(tailCommitLosses.get(id)!) : undefined,
+        thinking: c.thinking
+      }
+      const workerLabel = call?.to ?? c.agentId ?? c.backend
+      const followMeta = isMcp && ctx.canFollowUpChild
+        ? (() => {
+            const gate = ctx.canFollowUpChild!(c)
+            return {
+              childId: id,
+              canFollowUp: gate.ok,
+              ...(gate.ok ? {} : (gate.reason ? { followUpUnavailableReason: gate.reason } : { followUpUnavailableReason: '当前状态不可追问' })),
+              ...(call?.followUpTurn && call.followUpTurn >= 2 ? { followUpTurn: call.followUpTurn } : {})
+            }
+          })()
+        : undefined
+      tailMcpReports.push({
+        seq, childId: id, worker: workerLabel, title: c.title, status: c.status, fullText: fullBody,
+        ...(copyRel ? { copyPath: copyRel } : {}),
+        reviewable: c.status === 'done',
+        ...(followMeta ? { canFollowUp: followMeta.canFollowUp, ...(followMeta.followUpUnavailableReason ? { followUpUnavailableReason: followMeta.followUpUnavailableReason } : {}) } : {})
+      })
+      tailRenderSpecs.push({ seq, childId: id, workerLabel, title: c.title, status: c.status, bodyInput, followMeta })
+      if (!state.allChildren.includes(id)) state.allChildren.push(id)
+    }
+    state.deliveredReportSeq = seq
+    if (!tailRenderSpecs.length) return false
+    let repoolIdx = 0
+    for (const id of tailChildren.keys()) {
+      repoolIdx++
+      const c = state.reportedChildren.get(id)
+      if (!c?.worktree || !c.workdir || (c.status !== 'done' && c.status !== 'failed')) continue
+      if (c.status === 'failed' && runner.hasPendingRetry?.(id)) continue
+      const capturedChild: TaskExpectation = {
+        status: c.status, runId: c.runId, executionOwner: c.executionOwner,
+        attempt: c.attempt, startedAt: c.startedAt, phaseIndex: c.phaseIndex,
+        workdir: c.workdir, workVersion: c.workVersion
+      }
+      const operation = store.claimGitOperation([{ id, expected: capturedChild }])
+      if (!operation) continue
+      try {
+        const reclaimed = await reclaimWorktree(c.workdir, {
+          repool: true,
+          expectedOwnerTaskId: c.id,
+          beforeReclaim: runner.releaseWorktreeSessions ? (workdir) => runner.releaseWorktreeSessions(workdir) : undefined,
+          ...(c.worktree?.generationId ? { expectedGenerationId: c.worktree.generationId } : {})
+        })
+        if (!active()) return false
+        store.updateIf(id, { ...capturedChild, gitOperationToken: operation.token }, {
+          worktree: {
+            ...c.worktree,
+            cleanupStatus: reclaimed.status,
+            ...(reclaimed.reason ? { cleanupReason: reclaimed.reason } : {}),
+            ...(reclaimed.ok ? { cleanedAt: Date.now() } : {})
+          }
+        })
+        if (reclaimed.ok && reclaimed.status === 'pooled') {
+          note(`收尾单 #${repoolIdx} worktree 已提前归池（下一轮派单可秒级复用）`)
+        }
+      } finally {
+        store.releaseGitOperation(operation)
+      }
+      const current = store.get(id)
+      if (current && store.matches(id, capturedChild)) state.reportedChildren.set(id, current)
+    }
+    pushTask(taskId)
+    const rideAlong = pendingRejections()
+    if (rideAlong.length) note(`⚠ ${rideAlong.length} 条派单被拒（未建单），原因随预算收尾报告回灌给领队`)
+    runner.suspendDelegateSpawns?.(taskId)
+    ctx.setMcpActiveReports?.(tailMcpReports)
+    const tailAnchor = ctx.buildTurnAnchor?.({ remainingRounds: 0, activeReportSeqs: tailMcpReports.filter((r) => r.reviewable).map((r) => r.seq) }) ?? ''
+    const tailRejectNotice = rideAlong.length ? buildRejectNotice(rideAlong, rosterText, isMcp ? 'mcp' : 'prompt') : ''
+    try {
+      const turn = await sendBudgetedDelegateFeedback({
+        channel: 'delegate_budget_tail',
+        boundaryText: `预算收尾：${tailRenderSpecs.length} 个流式提前建单的子任务已收编，回灌最后一轮结果`,
+        specs: tailRenderSpecs,
+        anchor: tailAnchor,
+        assemble: (bodyText, batchIndex, batchCount, anchorText, familyNotesDelta) => {
+          const isLast = batchIndex === batchCount - 1
+          const rejectForBatch = isLast ? tailRejectNotice : ''
+          const base = isMcp
+            ? buildMcpReportFeedback(bodyText, rejectForBatch, {
+                mode: 'final', anchor: anchorText || undefined, canManageFamilyNotes: ctx.canManageFamilyNotes
+              })
+            : (anchorText ? `${budgetTailFeedback(bodyText, rejectForBatch)}\n\n${anchorText}` : budgetTailFeedback(bodyText, rejectForBatch))
+          const withBatchHint = batchCount > 1 && !isLast
+            ? `${base}\n\n（本批为第 ${batchIndex + 1}/${batchCount} 批收尾汇报，后续批次将紧接着送达。）`
+            : base
+          return familyNotesDelta ? `${withBatchHint}\n\n${familyNotesDelta}` : withBatchHint
+        }
+      })
+      if (!active()) return false
+      if (!turn.ok) throw new Error(turn.error || '预算收尾回灌失败')
+      acknowledgeRejections(rideAlong.length)
+      runner.acknowledgeDelegateReceipts?.(taskId, runId, [...tailSeq.keys()])
+      const mcpActions = isMcp ? ctx.drainMcpRoundActions?.() : undefined
+      for (const r of mcpActions?.reviews ?? []) state.reviewVerdicts.set(r.childId, { verdict: r.verdict, ...(r.note ? { note: r.note } : {}) })
+      if (!isMcp) {
+        for (const n of parseRoundNotes(turn.response)) {
+          note(`领队评估：${n.outcome}${n.reason ? ' — ' + n.reason : ''}`)
+        }
+        rt.turnNotesAlreadyLogged = true
+      }
+      const mcpReviewedIds = new Set((mcpActions?.reviews ?? []).map((r) => r.childId))
+      const reviews = isMcp ? [] : parseReviews(turn.response)
+      for (const [id, seqNo] of tailSeq) {
+        const child = store.get(id)
+        if (!child || child.status !== 'done') continue
+        if (mcpReviewedIds.has(id)) continue
+        const call = tailChildren.get(id)
+        const review = reviews.find((r) => r.of === `#${seqNo}`)
+          ?? reviews.find((r) => r.of === call?.to || (child.title && child.title.includes(r.of)))
+        if (!review) {
+          note(`单 #${seqNo} 未出审核结论，保留人工审核`)
+          continue
+        }
+        ctx.applyReview?.(id, review.verdict, review.note)
+        state.reviewVerdicts.set(id, { verdict: review.verdict, ...(review.note ? { note: review.note } : {}) })
+        note(`单 #${seqNo} 审核${review.verdict === 'pass' ? '通过' : '退回'}${review.note ? `：${review.note}` : ''}`)
+        if (autoMergeToBase && review.verdict === 'pass' && ctx.onReviewPassMerge) {
+          await ctx.onReviewPassMerge(id, seqNo)
+          if (!active()) return false
+        }
+      }
+      const tailTexts = [turn.delegationText ?? '', turn.response]
+      if (!isMcp) {
+        for (const call of parseDelegatesMerged(...tailTexts)) budgetReject(call)
+        for (const text of tailTexts) budgetRejectBroken(text)
+      }
+      rt.scanTexts = tailTexts
+      rt.finalResponse = turn.response
+      return true
+    } catch (e) {
+      note(`⚠ 预算收尾回灌失败: ${e instanceof Error ? e.message : String(e)}`)
+      return false
+    }
+  }
+
+  return {
+    state,
+    syncTurnFeedback(responseText: string) {
+      if (isMcp) {
+        syncMcpRoundReviews()
+        return
+      }
+      if (rt.turnNotesAlreadyLogged) {
+        rt.turnNotesAlreadyLogged = false
+        return
+      }
+      for (const n of parseRoundNotes(responseText)) {
+        note(`领队评估：${n.outcome}${n.reason ? ' — ' + n.reason : ''}`)
+      }
+    },
+    async adoptTurn(currentScanTexts: readonly string[], latestResponse: string): Promise<DelegationAdoptResult> {
+      rt.scanTexts = [...currentScanTexts]
+      rt.finalResponse = latestResponse
+      if (!active()) {
+        state.abandoned = true
+        return { abandoned: true, bailed: state.bailed, budgetTailHandled: state.budgetTailCollected, adoptedCount: 0, hadDelegateIntent: false, hasPendingChildren: state.pendingChildren.size > 0, hasRejections: false }
+      }
+      if (!state.bailed) {
+        if (depth >= maxDepth) return bail(`委派层级已达上限（${maxDepth} 层）`, currentScanTexts, latestResponse)
+        if (budget <= 0) return bail('全链委派轮数预算已耗尽', currentScanTexts, latestResponse)
+      }
+      if (state.bailed) {
+        return { abandoned: false, bailed: true, budgetTailHandled: false, adoptedCount: 0, hadDelegateIntent: false, hasPendingChildren: state.pendingChildren.size > 0, hasRejections: false }
+      }
+      if (state.rounds >= budget) {
+        if (!state.budgetTailCollected) {
+          state.budgetTailCollected = true
+          const sent = await collectBudgetTail()
+          if (!active()) {
+            state.abandoned = true
+            return { abandoned: true, bailed: false, budgetTailHandled: true, adoptedCount: 0, hadDelegateIntent: false, hasPendingChildren: false, hasRejections: false }
+          }
+          return {
+            abandoned: false,
+            bailed: false,
+            budgetTailHandled: true,
+            adoptedCount: 0,
+            hadDelegateIntent: false,
+            hasPendingChildren: state.pendingChildren.size > 0,
+            hasRejections: false,
+            ...(sent ? { turnOutput: { response: rt.finalResponse, delegationText: rt.scanTexts[0] ?? '', scanTexts: [...rt.scanTexts] } } : {})
+          }
+        }
+        return { abandoned: false, bailed: false, budgetTailHandled: true, adoptedCount: 0, hadDelegateIntent: false, hasPendingChildren: state.pendingChildren.size > 0, hasRejections: false }
+      }
+
+      const calls = isMcp ? [] : parseDelegatesMerged(...rt.scanTexts)
+      const early = await runner.takeEarlySpawns(taskId, runId)
+      if (!active()) {
+        state.abandoned = true
+        return { abandoned: true, bailed: false, budgetTailHandled: false, adoptedCount: 0, hadDelegateIntent: false, hasPendingChildren: state.pendingChildren.size > 0, hasRejections: false }
+      }
+      const fresh = calls.filter((c) => !early.seenKeys.has(`${c.to}\n${c.prompt}`))
+      if (!isMcp) {
+        const brokenReported = new Set<string>()
+        for (const text of rt.scanTexts) {
+          for (const broken of findUnmatchedDelegateOpens(text)) {
+            const key = `${broken.to}\n${broken.excerpt}`
+            if (brokenReported.has(key)) continue
+            brokenReported.add(key)
+            runner.recordDelegateRejection(taskId, unmatchedDelegateOpenReason(broken), { to: broken.to, prompt: broken.excerpt })
+          }
+        }
+      }
+      if (!fresh.length && !early.entries.length) {
+        return {
+          abandoned: false,
+          bailed: false,
+          budgetTailHandled: false,
+          adoptedCount: 0,
+          hadDelegateIntent: false,
+          hasPendingChildren: state.pendingChildren.size > 0,
+          hasRejections: pendingRejections().length > 0
+        }
+      }
+
+      const nextRound = state.rounds + 1
+      const roundChildren = new Map<string, DelegateCall>()
+      const acceptedKeys = new Set<string>()
+      for (const entry of early.entries) {
+        if (entry.childId && store.get(entry.childId)) {
+          roundChildren.set(entry.childId, entry.call)
+          acceptedKeys.add(`${entry.call.to}\n${entry.call.prompt}`)
+        }
+      }
+      let lostSpawns = 0
+      if (fresh.length) {
+        note(`第 ${nextRound} 轮派发：${fresh.map((c) => `${c.to}${c.reason ? `（${c.reason}）` : ''}`).join('、')}${early.entries.length ? `（另有 ${early.entries.length} 单已在流式中提前接单）` : ''}`)
+        for (const call of fresh) {
+          let child: Task | null = null
+          try {
+            child = await runner.spawnDelegateChild(taskId, call, runId)
+          } catch (error) {
+            lostSpawns++
+            runner.recordDelegateRejection(taskId, `to="${call.to}"：建单异常（${error instanceof Error ? error.message : String(error)}），本单未执行`, { to: call.to, prompt: call.prompt })
+            continue
+          }
+          if (!active()) {
+            state.abandoned = true
+            return { abandoned: true, bailed: false, budgetTailHandled: false, adoptedCount: 0, hadDelegateIntent: true, hasPendingChildren: state.pendingChildren.size > 0, hasRejections: false }
+          }
+          if (child) {
+            roundChildren.set(child.id, call)
+            acceptedKeys.add(`${call.to}\n${call.prompt}`)
+          }
+        }
+      } else {
+        note(`第 ${nextRound} 轮：${early.entries.length} 个子任务已在流式中提前接单`)
+      }
+      for (const call of fresh) {
+        const key = `${call.to}\n${call.prompt}`
+        if (acceptedKeys.has(key)) continue
+        if (runner.delegateRejectionRecorded?.(taskId, runId, key)) continue
+        lostSpawns++
+        runner.recordDelegateRejection(taskId, `to="${call.to}"：建单未成功且无拒单原因（系统侧异常），本单未执行`, { to: call.to, prompt: call.prompt })
+      }
+      if (lostSpawns) note(`⚠ ${lostSpawns} 条派单未建成单（原因见拒单回灌），已具名回灌领队`)
+
+      if (!roundChildren.size) {
+        if (state.rounds === 0) syncRound(1)
+        return {
+          abandoned: false,
+          bailed: false,
+          budgetTailHandled: false,
+          adoptedCount: 0,
+          hadDelegateIntent: true,
+          hasPendingChildren: state.pendingChildren.size > 0,
+          hasRejections: pendingRejections().length > 0
+        }
+      }
+      syncRound(nextRound)
+      for (const [id, rc] of roundChildren) {
+        if (rc.followUpChildId) state.reviewVerdicts.delete(id)
+      }
+      const childIds = [...roundChildren.keys()]
+      for (const id of childIds) if (!state.allChildren.includes(id)) state.allChildren.push(id)
+      for (const id of childIds) state.pendingChildren.set(id, roundChildren.get(id)!)
+      notifyPendingChildren()
+      pushTask(taskId)
+      return {
+        abandoned: false,
+        bailed: false,
+        budgetTailHandled: false,
+        adoptedCount: childIds.length,
+        hadDelegateIntent: true,
+        hasPendingChildren: state.pendingChildren.size > 0,
+        hasRejections: pendingRejections().length > 0
+      }
+    },
+    async deliverRejections(): Promise<DelegationWaitResult> {
+      if (!active()) {
+        state.abandoned = true
+        return { handled: false, abandoned: true }
+      }
+      const handled = await feedbackRejections(state.pendingChildren.size ? buildPendingSummaries() : undefined)
+      if (!active()) {
+        state.abandoned = true
+        return { handled: false, abandoned: true }
+      }
+      if (!handled) return { handled: false }
+      return { handled: true, response: rt.finalResponse, delegationText: rt.scanTexts[0] ?? '', scanTexts: [...rt.scanTexts] }
+    },
+    waitAndDeliver() {
+      return runDelegationWaitStep(rt)
+    },
+    hasChildren() {
+      return state.allChildren.length > 0
+    },
+    hasPendingChildren() {
+      return state.pendingChildren.size > 0
+    },
+    peekPendingSummaries() {
+      return buildPendingSummaries()
+    },
+    suspendSpawns() {
+      runner.suspendDelegateSpawns?.(taskId)
+    },
+    formatFinalText(rawFinal: string) {
+      return isMcp ? rawFinal.trim() : stripReviews(stripRoundNotes(stripDelegates(rawFinal)))
+    },
+    finalize(finalResponse: string, scanTexts: readonly string[]) {
+      return finalizeDelegationSession(rt, finalResponse, scanTexts)
+    }
+  }
+}
+
+/**
+ * 委派循环（兼容公开入口，smoke 直连消费签名冻结）：
+ * 内部复用 createDelegationSession 状态对象，在 finally 中保证唯一一次 Git 集成收尾。
+ */
+export function runDelegationLoop(taskId: string, session: BackendSession, first: BackendTurnResult, ctx: DelegationContext): Promise<DelegationOutcome>
+export function runDelegationLoop(taskId: string, session: BackendSession, first: BackendTurnResult, expected: TaskExpectation, ctx: DelegationContext): Promise<DelegationOutcome>
+export async function runDelegationLoop(
+  taskId: string,
+  session: BackendSession,
+  first: BackendTurnResult,
+  expectedOrContext: TaskExpectation | DelegationContext,
+  context?: DelegationContext
+): Promise<DelegationOutcome> {
+  const ctx = context ?? expectedOrContext as DelegationContext
+  const { store, pushEvent } = ctx
+  const observed = context ? undefined : store.get(taskId)
+  const expected: TaskExpectation = context ? expectedOrContext as TaskExpectation
+    : { status: 'running', runId: observed?.runId, executionOwner: observed?.executionOwner }
+  const active = () => store.matches(taskId, expected)
+  const abandoned = (): DelegationOutcome => ({ rounds: 0, children: [], finalText: '', scanTexts: [] })
+  const note = (text: string) => {
+    if (!active()) return
+    const full = store.appendEvent(taskId, { ts: Date.now(), kind: 'status' as const, text }, expected)
+    if (full) pushEvent(taskId, full)
+  }
+
+  const dlg = await createDelegationSession(taskId, session, expected, ctx)
+  if (!dlg) return abandoned()
+
+  let scanTexts: string[] = [first.delegationText ?? '', first.response]
+  let finalResponse = first.response
+  let loopAbandoned = false
+
+  try {
+    for (;;) {
+      if (!active()) { loopAbandoned = true; return abandoned() }
+      dlg.syncTurnFeedback(finalResponse)
+      const adopted = await dlg.adoptTurn(scanTexts, finalResponse)
+      if (adopted.abandoned || !active()) { loopAbandoned = true; return abandoned() }
+      if (adopted.bailed) {
+        if (adopted.turnOutput) {
+          finalResponse = adopted.turnOutput.response
+          scanTexts = adopted.turnOutput.scanTexts
+        }
+        break
+      }
+      if (adopted.budgetTailHandled) {
+        if (adopted.turnOutput) {
+          finalResponse = adopted.turnOutput.response
+          scanTexts = adopted.turnOutput.scanTexts
+        }
+        break
+      }
+      if (adopted.adoptedCount === 0) {
+        if (adopted.hasRejections) {
+          const rej = await dlg.deliverRejections()
+          if (rej.abandoned || !active()) { loopAbandoned = true; return abandoned() }
+          if (rej.handled) {
+            finalResponse = rej.response ?? finalResponse
+            scanTexts = rej.scanTexts ?? [rej.delegationText ?? '', finalResponse]
+            continue
+          }
+        }
+        if (!adopted.hadDelegateIntent) {
+          try {
+            const councilTurn = await ctx.resolvePendingCouncils?.()
+            if (councilTurn?.handled) {
+              if (!active()) { loopAbandoned = true; return abandoned() }
+              dlg.syncTurnFeedback(councilTurn.response ?? '')
+              scanTexts = [councilTurn.delegationText ?? '', councilTurn.response ?? '']
+              finalResponse = councilTurn.response ?? finalResponse
+              continue
+            }
+          } catch (e) {
+            if (!active()) { loopAbandoned = true; return abandoned() }
+            dlg.syncTurnFeedback('')
+            note(`⚠ 脑内会议纪要回灌失败: ${e instanceof Error ? e.message : String(e)}`)
+            break
+          }
+          try {
+            const consultTurn = await ctx.resolvePendingConsults?.()
+            if (consultTurn?.handled) {
+              if (!active()) { loopAbandoned = true; return abandoned() }
+              dlg.syncTurnFeedback(consultTurn.response ?? '')
+              scanTexts = [consultTurn.delegationText ?? '', consultTurn.response ?? '']
+              finalResponse = consultTurn.response ?? finalResponse
+              continue
+            }
+          } catch (e) {
+            if (!active()) { loopAbandoned = true; return abandoned() }
+            dlg.syncTurnFeedback('')
+            note(`⚠ 咨询回灌失败: ${e instanceof Error ? e.message : String(e)}`)
+            break
+          }
+          try {
+            const investigateTurn = await ctx.resolvePendingInvestigates?.()
+            if (investigateTurn?.handled) {
+              if (!active()) { loopAbandoned = true; return abandoned() }
+              dlg.syncTurnFeedback(investigateTurn.response ?? '')
+              scanTexts = [investigateTurn.delegationText ?? '', investigateTurn.response ?? '']
+              finalResponse = investigateTurn.response ?? finalResponse
+              continue
+            }
+          } catch (e) {
+            if (!active()) { loopAbandoned = true; return abandoned() }
+            dlg.syncTurnFeedback('')
+            note(`⚠ 调查结果回灌失败: ${e instanceof Error ? e.message : String(e)}`)
+            break
+          }
+        }
+        if (!dlg.hasPendingChildren()) break
+      }
+      const waitRes = await dlg.waitAndDeliver()
+      if (waitRes.abandoned || !active()) { loopAbandoned = true; return abandoned() }
+      if (waitRes.halted) break
+      if (waitRes.handled) {
+        finalResponse = waitRes.response ?? finalResponse
+        scanTexts = waitRes.scanTexts ?? [waitRes.delegationText ?? '', finalResponse]
+      }
+    }
+  } finally {
+    if (!loopAbandoned && !dlg.state.finalized && active()) {
+      await dlg.finalize(finalResponse, scanTexts)
+    }
+  }
+  if (loopAbandoned || dlg.state.abandoned || !active()) return abandoned()
+  return dlg.finalize(finalResponse, scanTexts)
 }

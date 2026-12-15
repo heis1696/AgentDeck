@@ -115,7 +115,7 @@ export interface TurnEventsPorts {
  * 改写它——给旧回调"重新授权"的唯一途径因此消失。
  */
 export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest) => BackendSessionEvents {
-  return ({ taskId, router, claim, token, stamp, onTurnEnd, onRevokeRegister }: TurnEventsRequest): BackendSessionEvents => {
+  return ({ taskId, router, claim, token, stamp, onTurnEnd, onRevokeRegister, onObservedEvent }: TurnEventsRequest): BackendSessionEvents => {
     const life = deps.lifecycle(taskId)
     const active = (kind?: string, terminal = false) => {
       if (deps.claimOf(taskId) !== claim) return false
@@ -241,6 +241,7 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
         // ordinary text is merged without changing its persistence semantics.
         let e = { ...incoming, ...(meetingExecution ? { execution: meetingExecution } : {}) }
         if (!active(e.kind)) return
+        onObservedEvent?.(e)
         if (e.kind === 'tool') {
           // The runner owns the live PermissionBroker decision in production.
           // Mark the forwarded event so GoalController does not run a second

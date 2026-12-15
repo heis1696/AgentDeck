@@ -48,6 +48,7 @@ import type { AgentBackend } from './backends/types'
 import { DEFAULT_SETTINGS, type AppSettings, type Task, type RunTrigger } from '../shared/types'
 import { ensureSharedDir } from './skills'
 import { deleteReportCopies, evictIdlePoolEntries, listWorktreeMetadata, reclaimWorktree, removeWorktree, resolveRepositoryRoot, sameWorktreePath, shouldKeepTaskWorktree, setWorktreeOwner, sweepReportCopies, sweepWorktrees, uniquePathsByKey, worktreePathKey } from './git'
+import { buildFeedbackCopyMarkdown, deleteFallbackReportCopies, FALLBACK_REPORTS_SUBDIR, formatReportTurnSuffix, sweepFallbackReportCopies } from './execution/feedback-store'
 import { collectWorktreeReclaims } from './ipc/tasks'
 import { relayIssueCommentOrEvent, type IssueRelayChannels } from './issue-relay'
 import { registerIpcHandlers, type CreateTaskInput } from './ipc/register'
@@ -484,6 +485,7 @@ const initMain = async (): Promise<void> => {
   })
   quotaWidget.applyTheme(resolveWindowTheme(settings?.theme))
   createTray()
+  const fallbackReportsDir = path.join(app.getPath('userData'), FALLBACK_REPORTS_SUBDIR)
   try {
     // Claim raw orphan runs before TaskStore performs restart migration. The
     // sidecar is the durable owner of this boundary; otherwise the compatibility
@@ -593,8 +595,15 @@ const initMain = async (): Promise<void> => {
       newId: newAgentId
     })
 
+    const isReadOnlyParentOf = (childTaskId: string): boolean => {
+      const child = store.get(childTaskId)
+      const parent = child?.parentTaskId ? store.get(child.parentTaskId) : undefined
+      const parentAgent = parent?.agentId ? agents.find((a) => a.id === parent.agentId) : undefined
+      return parentAgent?.sharedWorkspace === true
+    }
     runner.attachTeam(() => agents)
     runner.attachSharedDir(() => resolveSharedDir())
+    runner.attachFallbackReportsDir(fallbackReportsDir)
     runner.attachTeamEvolution(teamEvolution)
     runner.attachTaskService(taskService)
     const innerCouncilStore = new InnerCouncilStore(app.getPath('userData'))
@@ -621,11 +630,30 @@ const initMain = async (): Promise<void> => {
       enqueueTask: (task) => runner.enqueue(task),
       followUpTask: (taskId, content, opts) => runner.followUp(taskId, content, opts),
       cancelTask: (taskId) => runner.cancel(taskId),
+      hasPendingRetry: (taskId) => runner.hasPendingRetry(taskId),
       supportsResume: (backendId) => backends.get(backendId)?.supportsResume === true,
       supportsMemoryTools: (backendId, workdir) => backends.get(backendId)?.delegationTransport === 'mcp'
         && process.env.AGENTDECK_DELEGATION_TRANSPORT?.trim().toLowerCase() !== 'prompt'
         && !!resolveSharedDir()
         && !!workdir.trim(),
+      persistReportCopy: (input) => runner.persistFeedbackCopy({
+        sourceTaskId: input.sourceTaskId,
+        workdir: input.workdir,
+        readOnlyWorkspace: isReadOnlyParentOf(input.sourceTaskId),
+        turnSuffix: formatReportTurnSuffix(input.round),
+        markdown: buildFeedbackCopyMarkdown({
+          kind: 'council',
+          sourceTaskId: input.sourceTaskId,
+          title: input.title,
+          worker: input.worker,
+          status: input.status,
+          runId: input.runId,
+          groupId: input.councilId,
+          round: input.round,
+          finishedAt: input.finishedAt,
+          body: input.body
+        })
+      }),
       onUpdated: (council) => mainWindow?.webContents.send('councils:updated', council),
       onDeleted: (councilId) => mainWindow?.webContents.send('councils:deleted', councilId)
     })
@@ -655,8 +683,27 @@ const initMain = async (): Promise<void> => {
       enqueueTask: (task) => runner.enqueue(task),
       followUpTask: (taskId, content, opts) => runner.followUp(taskId, content, opts),
       cancelTask: (taskId) => runner.cancel(taskId),
+      hasPendingRetry: (taskId) => runner.hasPendingRetry(taskId),
       supportsResume: (backendId) => backends.get(backendId)?.supportsResume === true,
       hasUiClient: () => Boolean(mainWindow && !mainWindow.isDestroyed()),
+      persistReportCopy: (input) => runner.persistFeedbackCopy({
+        sourceTaskId: input.sourceTaskId,
+        workdir: input.workdir,
+        readOnlyWorkspace: isReadOnlyParentOf(input.sourceTaskId),
+        turnSuffix: formatReportTurnSuffix(input.round),
+        markdown: buildFeedbackCopyMarkdown({
+          kind: 'consult',
+          sourceTaskId: input.sourceTaskId,
+          title: input.title,
+          worker: input.worker,
+          status: input.status,
+          runId: input.runId,
+          groupId: input.consultId,
+          round: input.round,
+          finishedAt: input.finishedAt,
+          body: input.body
+        })
+      }),
       onUpdated: (record) => mainWindow?.webContents.send('consults:updated', record),
       onDeleted: (consultId) => mainWindow?.webContents.send('consults:deleted', consultId),
       onConfirmRequest: (batch) => mainWindow?.webContents.send('consults:confirm-request', batch),
@@ -749,6 +796,7 @@ const initMain = async (): Promise<void> => {
           (current) => current.every((task) => tasks.some((captured) => captured.id === task.id && matchesStoppedTask(captured))))
         if (!deleted) return { ok: false, error: '会议任务状态或归属已变化，请重试删除' }
         deleteReportCopies([...roots], deleted)
+        deleteFallbackReportCopies(fallbackReportsDir, deleted)
         for (const taskId of deleted) mainWindow?.webContents.send('task:deleted', taskId)
         return { ok: true }
       },
@@ -848,6 +896,9 @@ const initMain = async (): Promise<void> => {
           if (startup) {
             void sweepReportCopies(dir, (id) => !!store.get(id)).catch(() => {})
           }
+        }
+        if (startup) {
+          try { sweepFallbackReportCopies(fallbackReportsDir, (id) => !!store.get(id)) } catch {}
         }
       } finally {
         worktreeMaintenanceBusy = false
@@ -1216,6 +1267,7 @@ const initMain = async (): Promise<void> => {
       consultService: consultService ?? undefined,
       familyNoteStore: familyNoteStore ?? undefined,
       onFamilyNotesDeleted: (familyId) => mainWindow?.webContents.send('family-notes:deleted', familyId),
+      fallbackReportsDir,
       get agents() { return agents },
       set agents(value) { agents = value },
       get presets() { return presets },
@@ -1250,6 +1302,7 @@ const initMain = async (): Promise<void> => {
       }
     },
     eventLog: new EventLog(path.join(app.getPath('userData'), 'issues', 'retention.jsonl')),
+    fallbackReportsDir,
     onTaskDeleted: (id) => {
       innerCouncil?.deleteForTasks([id])
       consultService?.deleteForTasks([id])

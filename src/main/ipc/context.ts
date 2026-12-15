@@ -64,6 +64,8 @@ export interface IpcContext {
   readonly rememberPickedWorkspace?: (dir: string) => void | Promise<void>
   /** 家族备注库物理回收后的删除广播（tasks:delete/retention 清空家族时触发） */
   readonly onFamilyNotesDeleted?: (familyId: string) => void
+  /** 非 Git / 只读 / 不可写工作区的托管报告副本兜底目录（userData/reports，供删单回收） */
+  readonly fallbackReportsDir?: string
   /** 免安装热更（updates:* IPC 背后的状态机） */
   readonly updates: HotUpdater
   get agents(): Agent[]

@@ -636,6 +636,78 @@ try {
     // 级联删除
     const deletedIds = svc.deleteForTasks([parent.id])
     check(deletedIds.includes(ok1.council.id) && svc.list(parent.id).length === 0, 'deleteForTasks 级联清理关联会议记录')
+
+    // Batch 1：自动重试退避（hasPendingRetry）不提前判败、父取消禁启第 2 轮、删除防复活
+    const retryDir = path.join(tmpDir, 'batch1-guards')
+    fs.mkdirSync(retryDir, { recursive: true })
+    const rStore = new TaskStore(retryDir)
+    const rCouncilStore = new councilMod.InnerCouncilStore(retryDir)
+    const retryingSet = new Set()
+    let round2Launched = 0
+    const rSvc = new councilMod.InnerCouncilService({
+      store: rCouncilStore,
+      taskStore: rStore,
+      getAgents: () => [],
+      listBackends: () => ['claude'],
+      createCouncilMemberTask: (input) => rStore.create(input),
+      enqueueTask: () => {},
+      followUpTask: async () => { round2Launched++; return { ok: true, finalText: 'r2' } },
+      cancelTask: async (id) => { rStore.updateIf(id, {}, { status: 'cancelled', endedAt: Date.now() }) },
+      hasPendingRetry: (id) => retryingSet.has(id),
+      supportsResume: () => true,
+      pollIntervalMs: 20
+    })
+    const pRetry = rStore.create({ title: '重试宿主', prompt: 'p', workdir: tmpDir, backend: 'claude' })
+    rStore.update(pRetry.id, { status: 'running', runId: 'run_retry_1' })
+    const startRetry = rSvc.startCouncil({
+      parentTaskId: pRetry.id,
+      parentRunId: 'run_retry_1',
+      request: { topic: '重试感知', members: [{ name: '审视', prompt: 'p' }] }
+    })
+    const memTaskId = startRetry.ok ? startRetry.council.members[0].taskId : ''
+    retryingSet.add(memTaskId)
+    rStore.update(memTaskId, { status: 'failed', error: 'HTTP 429' })
+    await wait(70)
+    check(rSvc.get(startRetry.council.id)?.status === 'running', 'Batch 1：参会者 429 自动重试退避期间不被误判终局失败')
+    retryingSet.delete(memTaskId)
+    rStore.update(memTaskId, { status: 'done', result: '重试后成功产出观点', error: undefined })
+    const settledRetry = await rSvc.awaitCouncil(startRetry.council.id, () => true)
+    check(settledRetry?.status === 'done' && settledRetry.summaryText?.includes('重试后成功产出观点'), 'Batch 1：参会者重试成功后正常汇总回灌')
+
+    // 父任务在召集当回合被取消（且已有 2 成员先完成第 1 轮）：严禁继续启动第 2 轮交叉质询
+    const pCancel = rStore.create({ title: '取消宿主', prompt: 'p', workdir: tmpDir, backend: 'claude' })
+    rStore.update(pCancel.id, { status: 'running', runId: 'run_cancel_1' })
+    const startCancel = rSvc.startCouncil({
+      parentTaskId: pCancel.id,
+      parentRunId: 'run_cancel_1',
+      request: {
+        topic: '取消禁启次轮',
+        rounds: 2,
+        members: [{ name: '甲', prompt: 'p1' }, { name: '乙', prompt: 'p2' }]
+      }
+    })
+    const mA = startCancel.council.members[0].taskId
+    const mB = startCancel.council.members[1].taskId
+    rStore.update(mA, { status: 'done', sessionId: 's_a', result: '甲观点' })
+    rStore.update(pCancel.id, { status: 'cancelled' })
+    await rSvc.cancelForParent(pCancel.id, 'run_cancel_1')
+    rStore.update(mB, { status: 'done', sessionId: 's_b', result: '乙观点' })
+    await wait(80)
+    check(round2Launched === 0 && rSvc.get(startCancel.council.id)?.status === 'cancelled', 'Batch 1：cancelForParent 后即使 2 成员完成首轮也不启动第 2 轮且状态落为 cancelled')
+
+    // 删除防复活：运行中删除记录后，成员异步完成不得将已删记录重新 upsert 写活
+    const pDel = rStore.create({ title: '删除宿主', prompt: 'p', workdir: tmpDir, backend: 'claude' })
+    rStore.update(pDel.id, { status: 'running', runId: 'run_del_1' })
+    const startDel = rSvc.startCouncil({
+      parentTaskId: pDel.id,
+      parentRunId: 'run_del_1',
+      request: { topic: '删除防复活', members: [{ name: '丙', prompt: 'p' }] }
+    })
+    const mDel = startDel.council.members[0].taskId
+    rSvc.deleteForTasks([pDel.id])
+    rStore.update(mDel, { status: 'done', result: '晚到结果' })
+    await wait(80)
+    check(!rSvc.get(startDel.council.id) && rSvc.list(pDel.id).length === 0, 'Batch 1：deleteForTasks 后异步回调不会将已删脑内会议重新写活')
   }
 
   // ================= 5. IPC 白名单与 TaskStore 迁移校验 =================

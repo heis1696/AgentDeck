@@ -4,6 +4,7 @@ import type { IssueStore } from './issue-store'
 import type { TaskService } from './task-service'
 import type { EventLog } from './event-log'
 import { deleteReportCopies, resolveRepositoryRoot } from './git'
+import { deleteFallbackReportCopies } from './execution/feedback-store'
 
 const DAY = 86_400_000
 const TERMINAL = new Set(['done', 'failed', 'cancelled'])
@@ -19,6 +20,8 @@ export interface RetentionDeps {
   /** 每组过期 Issue/Task 删除落定后回调：候选 familyId 交给家族备注回收检查（全清空才物理删文件） */
   onFamilyNotesPrune?(candidateFamilyIds: readonly string[]): void
   reclaimWorktrees?(tasks: readonly Task[]): void | Promise<void>
+  /** 非 Git / 只读 / 不可写工作区的托管报告副本兜底目录（userData/reports，随过期任务级联清理） */
+  fallbackReportsDir?: string
   now?(): number
 }
 export interface RetentionReport { deletedIssues: number; deletedTasks: number; deletedComments: number; deletedRuns: number }
@@ -120,6 +123,7 @@ export async function sweepExpiredIssues(deps: RetentionDeps, maxAgeDays = 30): 
         if (issueStore.deleteIssue(item.id)) report.deletedIssues++
       }
       deleteReportCopies([...copyRoots], deleted)
+      if (deps.fallbackReportsDir) deleteFallbackReportCopies(deps.fallbackReportsDir, deleted)
       if (deps.reclaimWorktrees) {
         const deletedSet = new Set(deleted)
         const reclaimedTasks = plan.tasks.filter((task) => deletedSet.has(task.id))

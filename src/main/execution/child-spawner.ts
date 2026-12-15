@@ -86,6 +86,8 @@ export interface ChildSpawnerPorts {
   readonly ancestorBudget: (taskId: string) => { inherited: number; depth: number; ancestors: Set<string> }
   /** 委派台账（批次 4a）：同键互斥窄面 + seenKeys 登记 + 具名拒单落账 + worker 编号预留 */
   readonly ledger: DelegateLedger
+  /** 单写记账钩子：只读调查扣减父任务预算（注入时由 runner 经 RunFeedbackState 单点更新 roundsUsed） */
+  readonly onInvestigationRound?: (taskId: string, claim: RunClaim) => void
 }
 
 export class ChildSpawner {
@@ -573,7 +575,8 @@ export class ChildSpawner {
     const { inherited } = this.ports.ancestorBudget(taskId)
     const budget = this.opts().delegateMaxTotalRounds ?? MAX_TOTAL_ROUNDS
     if (budget - inherited <= 0) { this.note(taskId, '⚠ 全链委派轮数预算已耗尽，拒绝调查', expected); return null }
-    this.store.updateIf(taskId, expected, { roundsUsed: (task.roundsUsed ?? 0) + 1 })
+    if (this.ports.onInvestigationRound) this.ports.onInvestigationRound(taskId, claim)
+    else this.store.updateIf(taskId, expected, { roundsUsed: (task.roundsUsed ?? 0) + 1 })
     if (call.invalidThinking) {
       this.note(taskId, `⚠ investigate 的 thinking 属性值无效（${call.invalidThinking}），已按队员默认处理`, expected)
     }

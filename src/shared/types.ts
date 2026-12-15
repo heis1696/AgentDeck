@@ -721,6 +721,33 @@ export interface ToolEditMeta {
 /** AgentDeck MCP 协议动作事件的 `TaskEvent.type` 标识（附在 `kind: 'status'` 持久化事件上，供渲染层卡片化） */
 export const PROTOCOL_ACTION_EVENT_TYPE = 'agentdeck.action' as const
 
+/** 编排层向父会话回灌结果开启新逻辑回合的结构化边界事件标识（附在 `kind: 'status'` 持久化事件上，供 TurnTimeline 精准切分回合） */
+export const FEEDBACK_BOUNDARY_EVENT_TYPE = 'agentdeck.feedback' as const
+
+export type FeedbackBoundaryChannel =
+  | 'delegate'
+  | 'delegate_early_fail'
+  | 'delegate_budget_tail'
+  | 'delegate_reject'
+  | 'delegate_policy_reject'
+  | 'council'
+  | 'consult'
+  | 'investigate'
+  | 'investigate_notice'
+
+export interface FeedbackBoundaryEventData {
+  feedbackId?: string
+  channel: FeedbackBoundaryChannel
+  boundary: 'turn-start'
+}
+
+/** 判断一条任务事件是否为结构化回灌回合边界事件（与历史中文正则双轨兼容） */
+export function isFeedbackBoundaryEvent(event: Pick<TaskEvent, 'kind' | 'type' | 'data'>): boolean {
+  if (event.kind !== 'status' || event.type !== FEEDBACK_BOUNDARY_EVENT_TYPE) return false
+  const rec = taskEventDataRecord(event)
+  return rec?.boundary === 'turn-start'
+}
+
 /** MCP 结构化协作动作快照：主进程落盘于 `event.data.action`，渲染层按与 XML 相同的特殊卡片/芯片渲染 */
 export type ProtocolActionData =
   | { kind: 'ask_user'; questionId: string; title?: string; description?: string; questions: Array<{ question: string; options: string[]; multiSelect?: boolean; allowCustom?: boolean }> }

@@ -24,12 +24,13 @@ import {
   type TaskConsultMeta
 } from '../shared/consult'
 import { escapeProtocolLiterals, type AgentLike, type ConsultCall } from './delegate'
+import { waitForChildTasks } from './execution/child-wait'
+import { waitTotalCapMs } from './execution/wait-policy'
 import { atomicWriteJson, readJsonFile } from './persistence'
 import { consultFollowUpPrompt, consultTaskPrompt, resolveConsultTargets } from './prompts/delegation'
 
 const CONSULT_SCHEMA_VERSION = 1 as const
 const DEFAULT_POLL_INTERVAL_MS = 200
-const DEFAULT_ROUND_TIMEOUT_MS = 10 * 60 * 1000
 const BROKER_MIN_FALLBACK_MS = 90_000
 const BROKER_PAUSED_SAFETY_MS = 10 * 60 * 1000
 
@@ -70,8 +71,23 @@ export interface ConsultServicePorts {
     opts?: { collectFinal?: boolean; thinking?: ThinkingLevel }
   ) => Promise<{ ok: boolean; error?: string; finalText?: string }>
   readonly cancelTask: (taskId: string) => Promise<unknown>
+  /** 子任务是否挂着自动重试退避（如 429 60s 退避）：重试期内的 failed 不算终局，防止误判咨询失败 */
+  readonly hasPendingRetry?: (taskId: string) => boolean
   readonly supportsResume: (backendId: string) => boolean
   readonly hasUiClient?: () => boolean
+  /** 可选：在 clampForStore 之前捕获并落盘咨询原始全文（沿用真实子单 Task.id + __tN，非 Git/只读兜底 userData） */
+  readonly persistReportCopy?: (input: {
+    sourceTaskId: string
+    workdir: string
+    title: string
+    worker: string
+    status: string
+    runId?: string
+    consultId: string
+    round: number
+    body: string
+    finishedAt: number
+  }) => Promise<{ copyPath?: string; copyAbsPath?: string; copyLocation?: 'repo' | 'userdata' } | null>
   readonly onUpdated?: (record: ConsultRecord) => void
   readonly onDeleted?: (consultId: string) => void
   readonly onConfirmRequest?: (batch: PendingConsultBatch) => void
@@ -99,14 +115,23 @@ export interface ConsultBatchInput {
   consultMode: ConsultMode
   confirmSeconds?: number
   maxConsultsPerTask?: number
+  /** 调用方运行归属是否仍有效（确认等待或子单等待期间若父 Run 已失效，立即取消不启动新咨询） */
+  isStillActive?: () => boolean
 }
 
 export interface ConsultAnswerItem {
   from: string
   text: string
+  /** 未经 clampForStore/clampForFeedback 截断的完整原始答复（供统一回灌管线与 agentdeck_read_report 使用） */
+  fullText?: string
+  childTaskId?: string
+  sourceRunId?: string
   consultId?: string
   round?: number
   skipped?: boolean
+  copyPath?: string
+  copyAbsPath?: string
+  copyLocation?: 'repo' | 'userdata'
 }
 
 function newId(prefix: 'cns' | 'cbt' | 'cit'): string {
@@ -415,13 +440,14 @@ export class ConsultService {
   private readonly ports: ConsultServicePorts
   private readonly broker: ConsultConfirmBroker
   private readonly cancelledConsults = new Set<string>()
+  private readonly deletedConsults = new Set<string>()
   private readonly pollIntervalMs: number
-  private readonly roundTimeoutMs: number
+  private readonly roundTimeoutMs?: number
 
   constructor(ports: ConsultServicePorts) {
     this.ports = ports
     this.pollIntervalMs = Math.max(10, ports.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS)
-    this.roundTimeoutMs = Math.max(1000, ports.roundTimeoutMs ?? DEFAULT_ROUND_TIMEOUT_MS)
+    this.roundTimeoutMs = ports.roundTimeoutMs !== undefined ? Math.max(1000, ports.roundTimeoutMs) : undefined
     this.broker = new ConsultConfirmBroker({
       hasUiClient: ports.hasUiClient,
       onRequest: ports.onConfirmRequest,
@@ -524,12 +550,35 @@ export class ConsultService {
     const active = this.ports.store
       .list(parentTaskId)
       .filter((c) => c.status === 'running' || c.status === 'pending_confirm')
-    await Promise.all(active.map((c) => this.cancelConsult(c.id)))
+    await Promise.allSettled(active.map((c) => this.cancelConsult(c.id)))
   }
 
   deleteForTasks(taskIds: readonly string[]): string[] {
+    if (!taskIds.length) return []
+    const set = new Set(taskIds)
+    const matching = this.ports.store.list().filter((c) => set.has(c.parentTaskId) || (c.childTaskId && set.has(c.childTaskId)))
+    for (const rec of matching) {
+      this.deletedConsults.add(rec.id)
+      this.cancelledConsults.add(rec.id)
+      this.broker.cancelConsultItem(rec.id)
+      if (rec.childTaskId) {
+        const child = this.ports.taskStore.get(rec.childTaskId)
+        if (child && (child.status === 'queued' || child.status === 'running')) {
+          void this.ports.cancelTask(rec.childTaskId).catch(() => {})
+        }
+      }
+    }
     const removed = this.ports.store.deleteForTasks(taskIds)
-    for (const id of removed) this.ports.onDeleted?.(id)
+    for (const id of removed) {
+      this.deletedConsults.add(id)
+      this.cancelledConsults.add(id)
+      this.ports.onDeleted?.(id)
+    }
+    if (this.deletedConsults.size > CONSULT_STORED_CAP * 4) {
+      const keep = [...this.deletedConsults].slice(-CONSULT_STORED_CAP * 2)
+      this.deletedConsults.clear()
+      for (const id of keep) this.deletedConsults.add(id)
+    }
     return removed
   }
 
@@ -704,13 +753,32 @@ export class ConsultService {
       }
       const resolution = await this.broker.requestBatch(batch)
       approvedIds = new Set(resolution.approvedItemIds)
+      if (input.isStillActive && !input.isStillActive()) {
+        const now = Date.now()
+        for (const item of planned) {
+          this.cancelledConsults.add(item.record.id)
+          const latest = this.ports.store.get(item.record.id) ?? item.record
+          const rounds = latest.rounds.map((r) => (
+            r.round === item.roundNumber ? { ...r, status: 'cancelled' as const, endedAt: now } : r
+          ))
+          const hasDone = rounds.some((r) => r.status === 'done')
+          this.saveAndEmit({
+            ...latest,
+            status: hasDone ? 'done' : 'cancelled',
+            rounds,
+            updatedAt: now,
+            endedAt: now
+          })
+        }
+        return []
+      }
     }
 
     const rejectedAnswers: ConsultAnswerItem[] = []
     const toRun: PlannedItem[] = []
     for (const item of planned) {
-      if (this.cancelledConsults.has(item.record.id) || !approvedIds.has(item.itemId)) {
-        const skippedByCancel = this.cancelledConsults.has(item.record.id)
+      if (this.cancelledConsults.has(item.record.id) || this.deletedConsults.has(item.record.id) || !approvedIds.has(item.itemId)) {
+        const skippedByCancel = this.cancelledConsults.has(item.record.id) || this.deletedConsults.has(item.record.id)
         const latest = this.ports.store.get(item.record.id) ?? item.record
         const now = Date.now()
         const rounds = latest.rounds.map((r) => (
@@ -741,7 +809,7 @@ export class ConsultService {
     }
 
     const executedAnswers = await Promise.all(
-      toRun.map((item) => this.runSingleConsult(parent, sourceName, item))
+      toRun.map((item) => this.runSingleConsult(parent, sourceName, item, input.isStillActive))
     )
 
     return [...immediateReplies, ...rejectedAnswers, ...executedAnswers]
@@ -758,9 +826,19 @@ export class ConsultService {
       isContinue: boolean
       sanitizedPrompt: string
       sanitizedReason?: string
-    }
+    },
+    isStillActive?: () => boolean
   ): Promise<ConsultAnswerItem> {
     const consultId = item.record.id
+    if (this.cancelledConsults.has(consultId) || this.deletedConsults.has(consultId) || (isStillActive && !isStillActive())) {
+      return {
+        from: item.target.name,
+        consultId,
+        round: item.roundNumber,
+        skipped: true,
+        text: '用户中止了本次咨询，请基于现有信息自行推进。'
+      }
+    }
     const now = Date.now()
     let rec = this.ports.store.get(consultId) ?? item.record
     rec = this.saveAndEmit({
@@ -779,13 +857,14 @@ export class ConsultService {
 
     try {
       let answerText: string | undefined
+      let sourceRunId: string | undefined
       if (canFollowUpExisting && rec.childTaskId) {
         const res = await this.ports.followUpTask(
           rec.childTaskId,
           consultFollowUpPrompt(sourceName, item.sanitizedPrompt, item.roundNumber),
           { collectFinal: true, ...(item.call.thinking ? { thinking: item.call.thinking } : {}) }
         )
-        if (this.cancelledConsults.has(consultId)) {
+        if (this.cancelledConsults.has(consultId) || this.deletedConsults.has(consultId) || (isStillActive && !isStillActive())) {
           return {
             from: item.target.name,
             consultId,
@@ -795,6 +874,7 @@ export class ConsultService {
           }
         }
         if (!res.ok) throw new Error(res.error || '咨询续聊执行失败')
+        sourceRunId = this.ports.taskStore.get(rec.childTaskId)?.runId
         answerText = res.finalText?.trim() || '（对方未返回文字意见）'
       } else {
         const prevSummary = item.isContinue ? this.buildPreviousSummary(rec) : undefined
@@ -830,8 +910,8 @@ export class ConsultService {
           updatedAt: Date.now()
         })
         this.ports.enqueueTask(childTask)
-        const terminal = await this.waitForChildTerminal(childTask.id, consultId)
-        if (this.cancelledConsults.has(consultId) || terminal?.status === 'cancelled') {
+        const terminal = await this.waitForChildTerminal(childTask.id, consultId, isStillActive)
+        if (this.cancelledConsults.has(consultId) || this.deletedConsults.has(consultId) || terminal?.status === 'cancelled' || (isStillActive && !isStillActive())) {
           return {
             from: item.target.name,
             consultId,
@@ -842,11 +922,30 @@ export class ConsultService {
         }
         if (!terminal) throw new Error('咨询子任务超时或已消失')
         if (terminal.status === 'failed') throw new Error(terminal.error || '咨询子任务执行失败')
+        sourceRunId = terminal.runId
         answerText = terminal.result?.trim() || '（对方未返回文字意见）'
       }
 
+      // 在 clampForStore（24k UI 存储界限）与 clampForFeedback 之前先捕获原始全文并无损落盘
+      const rawFullText = answerText
       const finishedAt = Date.now()
-      const storedAnswer = clampForStore(answerText)
+      let copyInfo: { copyPath?: string; copyAbsPath?: string; copyLocation?: 'repo' | 'userdata' } | null = null
+      if (this.ports.persistReportCopy && rec.childTaskId && rawFullText.trim()) {
+        copyInfo = await this.ports.persistReportCopy({
+          sourceTaskId: rec.childTaskId,
+          workdir: parent.workdir,
+          title: `咨询 · ${item.target.name}${item.sanitizedReason ? `：${item.sanitizedReason}` : ''}`,
+          worker: item.target.name,
+          status: 'done',
+          ...(sourceRunId ? { runId: sourceRunId } : {}),
+          consultId,
+          round: item.roundNumber,
+          body: rawFullText,
+          finishedAt
+        }).catch(() => null)
+      }
+
+      const storedAnswer = clampForStore(rawFullText)
       const latest = this.ports.store.get(consultId) ?? rec
       this.saveAndEmit({
         ...latest,
@@ -865,11 +964,17 @@ export class ConsultService {
         from: item.target.name,
         consultId,
         round: item.roundNumber,
-        text: clampForFeedback(answerText) ?? '（对方未返回文字意见）'
+        ...(rec.childTaskId ? { childTaskId: rec.childTaskId } : {}),
+        ...(sourceRunId ? { sourceRunId } : {}),
+        text: clampForFeedback(rawFullText) ?? '（对方未返回文字意见）',
+        fullText: rawFullText,
+        ...(copyInfo?.copyPath ? { copyPath: copyInfo.copyPath } : {}),
+        ...(copyInfo?.copyAbsPath ? { copyAbsPath: copyInfo.copyAbsPath } : {}),
+        ...(copyInfo?.copyLocation ? { copyLocation: copyInfo.copyLocation } : {})
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
-      if (this.cancelledConsults.has(consultId)) {
+      if (this.cancelledConsults.has(consultId) || this.deletedConsults.has(consultId) || (isStillActive && !isStillActive())) {
         return {
           from: item.target.name,
           consultId,
@@ -903,23 +1008,30 @@ export class ConsultService {
     }
   }
 
-  private async waitForChildTerminal(childTaskId: string, consultId: string): Promise<Task | null> {
-    const deadline = Date.now() + this.roundTimeoutMs
-    for (;;) {
-      if (this.cancelledConsults.has(consultId)) {
-        return this.ports.taskStore.get(childTaskId) ?? null
-      }
-      const task = this.ports.taskStore.get(childTaskId)
-      if (!task) return null
-      if (task.status === 'done' || task.status === 'failed' || task.status === 'cancelled') {
-        return task
-      }
-      if (Date.now() >= deadline) {
-        await this.ports.cancelTask(childTaskId).catch(() => {})
-        return null
-      }
-      await new Promise((resolve) => setTimeout(resolve, this.pollIntervalMs))
+  private isChildSettled(task: Task): boolean {
+    if (task.status === 'done' || task.status === 'cancelled') return true
+    if (task.status === 'failed') return !(this.ports.hasPendingRetry?.(task.id) ?? false)
+    return false
+  }
+
+  private async waitForChildTerminal(childTaskId: string, consultId: string, isStillActive?: () => boolean): Promise<Task | null> {
+    const exit = await waitForChildTasks({
+      ids: () => [childTaskId],
+      get: (id) => this.ports.taskStore.get(id),
+      isSettled: (task) => this.isChildSettled(task),
+      active: () => !this.cancelledConsults.has(consultId) && !this.deletedConsults.has(consultId) && (!isStillActive || isStillActive())
+    }, {
+      pollMs: this.pollIntervalMs,
+      totalCapMs: this.roundTimeoutMs ?? waitTotalCapMs()
+    })
+    if (exit === 'capped') {
+      await this.ports.cancelTask(childTaskId).catch(() => {})
+      return null
     }
+    if (exit === 'inactive' && isStillActive && !isStillActive()) {
+      await this.ports.cancelTask(childTaskId).catch(() => {})
+    }
+    return this.ports.taskStore.get(childTaskId) ?? null
   }
 
   private buildPreviousSummary(rec: ConsultRecord): string | undefined {
@@ -945,6 +1057,7 @@ export class ConsultService {
   }
 
   private saveAndEmit(record: ConsultRecord): ConsultRecord {
+    if (this.deletedConsults.has(record.id)) return record
     const saved = this.ports.store.upsert(record)
     this.ports.onUpdated?.(saved)
     return saved
