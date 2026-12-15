@@ -1,0 +1,121 @@
+/* Match the reading column. Keep the panel and its help in the same gutter. */
+.wb-stage-compose.chat-composer {
+  min-width: 0;
+  padding-block: var(--space-2) var(--space-3);
+  background: transparent;
+}
+
+.chat-composer.wb-stage-compose .followup {
+  max-width: var(--chat-reading-max);
+  min-width: 0;
+  container-type: inline-size;
+}
+
+.chat-composer.wb-stage-compose .followup .followup-row {
+  box-sizing: border-box;
+  padding: var(--space-1) var(--space-2) var(--space-2);
+  overflow: visible;
+}
+
+.chat-composer.wb-stage-compose .followup textarea {
+  min-height: 52px;
+  margin: 0;
+  padding: var(--space-2);
+}
+
+.chat-composer.wb-stage-compose .followup .wb-compose-bar {
+  position: relative;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-2);
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.chat-composer .chat-composer-tools,
+.chat-composer .wb-compose-bar .followup-actions {
+  display: flex;
+  flex: 0 1 auto;
+  align-items: center;
+  flex-wrap: wrap;
+  min-width: 0;
+  gap: var(--space-1);
+}
+
+.chat-composer .wb-compose-bar .followup-actions {
+  justify-content: flex-end;
+  margin-inline-start: auto;
+}
+
+.chat-composer .wb-compose-bar .chat-composer-tools .btn,
+.chat-composer .wb-compose-bar .followup-actions .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-height: 28px;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-sm);
+  white-space: nowrap;
+  font-size: var(--text-caption);
+}
+
+.chat-composer .wb-compose-bar .chat-composer-tools .btn:is(:hover, [aria-expanded='true']):not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--accent);
+}
+
+.chat-composer .wb-compose-bar .followup-actions .followup-send {
+  margin-inline-start: auto;
+  padding-inline: var(--space-3);
+}
+
+.chat-composer .wb-compose-bar .followup-actions .followup-send:not(:disabled) {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.chat-composer .wb-compose-bar .followup-actions .followup-send:hover:not(:disabled) {
+  background: var(--accent-hover);
+  color: var(--accent-ink);
+}
+
+.chat-composer .followup > .followup-hint {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-2);
+  padding: var(--space-1) var(--space-2) 0;
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+}
+
+.chat-composer .followup-hint > span {
+  white-space: nowrap;
+}
+
+.chat-composer .followup-hint .is-live {
+  color: var(--status-running-fg);
+  font-weight: var(--weight-medium);
+}
+
+.chat-composer .wb-compose-bar .ctx-wrap {
+  position: static;
+}
+
+.chat-composer .ctx-popover {
+  width: min(356px, 100%);
+}
+
+.chat-composer .skill-menu-list {
+  max-height: min(260px, 34vh);
+}
+
+@container (max-width: 440px) {
+  .chat-composer .wb-compose-bar .followup-actions {
+    flex: 1 1 100%;
+  }
+
+  .chat-composer .ctx-frac {
+    display: none;
+  }
+}
