@@ -1,5 +1,13 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { CONCURRENCY_MAX, CONCURRENCY_MIN, DEFAULT_SETTINGS, type AppSettings, type ChatPalette } from '../../../shared/types'
+import {
+  DEFAULT_CONSULT_CONFIRM_SECONDS,
+  DEFAULT_MAX_CONSULTS_PER_TASK,
+  MAX_CONSULT_CONFIRM_SECONDS,
+  MIN_CONSULT_CONFIRM_SECONDS,
+  resolveConsultMode,
+  type ConsultMode
+} from '../../../shared/consult'
 import { bridge, useSettings, worktreesInspect, worktreesPrune, type WorktreeInspectReport } from '../api'
 import { FolderCog, FolderOpen, LoaderCircle, PlugZap, RefreshCw, Save, Settings } from 'lucide-react'
 import { Menu, type MenuItem } from '../ui/Menu'
@@ -260,13 +268,14 @@ export function validateTuningValue(raw: string, min: number, max: number): stri
   return null
 }
 
-function TuningNumber({ label, value, min, max, unit, hint, onCommit }: {
+function TuningNumber({ label, value, min, max, unit, hint, disabled, onCommit }: {
   label: string
   value: number
   min: number
   max: number
   unit?: string
   hint?: string
+  disabled?: boolean
   onCommit: (v: number) => void
 }) {
   const [draft, setDraft] = useState(String(value))
@@ -287,6 +296,7 @@ function TuningNumber({ label, value, min, max, unit, hint, onCommit }: {
       <input
         id={fieldId}
         type="number" min={min} max={max} step={1} value={draft}
+        disabled={disabled}
         aria-invalid={error ? 'true' : undefined}
         aria-describedby={error ? `${fieldId}-error` : hint ? `${fieldId}-hint` : undefined}
         onChange={(e) => {
@@ -316,6 +326,7 @@ function AdvancedSection() {
   const [wtReport, setWtReport] = useState<WorktreeInspectReport | null>(null)
   const [wtScanning, setWtScanning] = useState(false)
   const [wtPruning, setWtPruning] = useState<'normal' | 'deep' | null>(null)
+  const consultModeLabelId = useId()
   if (!settings && error) return <SettingsState loading={false} error={error} onRetry={() => { void refresh() }} />
   if (!settings) return <EmptyState title="设置加载中" />
   const scanWorktrees = async () => {
@@ -347,9 +358,15 @@ function AdvancedSection() {
     }
   }
   const num = (v: number | undefined, d: number) => v ?? d
+  const consultMode = resolveConsultMode(settings)
   const save = (patch: Partial<AppSettings>) => {
     update(patch).catch((e) => ui.toast.error(e instanceof Error ? e.message : String(e)))
   }
+  const consultModeOptions: Array<{ value: ConsultMode; label: string; desc: string }> = [
+    { value: 'off', label: '关闭', desc: '禁用 1v1 专项咨询工具' },
+    { value: 'confirm', label: '倒计时确认（默认）', desc: '发起前右上角倒计时，悬停暂停，归零默许' },
+    { value: 'auto', label: '自动直跑', desc: '跳过确认条，直接启动可见只读子单' }
+  ]
   return (
     <div className="settings-stack">
       <section className="settings-card">
@@ -436,14 +453,46 @@ function AdvancedSection() {
           />
           <span>队员审核 pass 后自动合入当前分支（默认开启；收尾兜底未标 fail 的 done 子单；关闭时仅合入隔离集成分支）</span>
         </label>
-        <label className="field row-field toggle-field">
-          <input
-            type="checkbox"
-            checked={Boolean(settings.consultEnabled)}
-            onChange={(e) => save({ consultEnabled: e.target.checked })}
-          />
-          <span>启用旧版跨队长静默咨询（默认关闭；已被可见脑内会议替代）</span>
-        </label>
+        <div className="field">
+          <span className="field-label" id={consultModeLabelId}>1v1 专项咨询触发模式</span>
+          <div className="consult-mode-seg" role="radiogroup" aria-labelledby={consultModeLabelId}>
+            {consultModeOptions.map((opt) => {
+              const active = consultMode === opt.value
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  className={`consult-mode-opt${active ? ' is-active' : ''}`}
+                  data-consult-mode={opt.value}
+                  onClick={() => save({ consultMode: opt.value, consultEnabled: opt.value !== 'off' })}
+                >
+                  <span className="consult-mode-opt-title">{opt.label}</span>
+                  <span className="consult-mode-opt-desc">{opt.desc}</span>
+                </button>
+              )
+            })}
+          </div>
+          <span className="hint">仅向 Agent 显式配置的「可咨询专员」发起共享只读讨论，不修改代码；支持同任务多轮续聊与单次中止。</span>
+        </div>
+        <TuningNumber
+          label="咨询确认条倒计时（秒）"
+          min={MIN_CONSULT_CONFIRM_SECONDS}
+          max={MAX_CONSULT_CONFIRM_SECONDS}
+          value={num(settings.consultConfirmSeconds, DEFAULT_CONSULT_CONFIRM_SECONDS)}
+          disabled={consultMode !== 'confirm'}
+          hint="仅「倒计时确认」模式生效（2–30 秒，默认 5 秒）；鼠标悬停在确认条上时自动暂停。"
+          onCommit={(v) => save({ consultConfirmSeconds: v })}
+        />
+        <TuningNumber
+          label="单任务咨询次数上限"
+          min={0}
+          max={10}
+          value={num(settings.maxConsultsPerTask, DEFAULT_MAX_CONSULTS_PER_TASK)}
+          hint="单个任务内领队最多可发起几次 1v1 专项咨询（含续聊轮次；0 = 禁用，默认 3 次）"
+          onCommit={(v) => save({ maxConsultsPerTask: v })}
+        />
       </section>
 
       <section className="settings-card">

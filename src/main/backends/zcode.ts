@@ -64,7 +64,8 @@ export { isReasoningLevelRejection, modelLevelAdjustment, modelLevelFallbacks, z
 
 const asString = zcodeString
 
-/** 回合裁决硬上限：send 之后服务端迟迟不给终态时的兜底（测试用 AGENTDECK_TURN_CAP_MS 缩短） */
+/** 回合裁决上限：send 之后服务端静默此时长仍不给终态的兜底（测试用 AGENTDECK_TURN_CAP_MS 缩短）。
+ *  按「静默」计而不是按回合总时长——回合期间每条事件都会重置它（见 settleCapRenewers）。 */
 function turnSettleCapMs(): number {
   const env = Number(process.env.AGENTDECK_TURN_CAP_MS)
   return Number.isFinite(env) && env > 0 ? env : 30 * 60 * 1000
@@ -435,9 +436,21 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
       const setTurn = (stamp?: BackendTurnStamp) => {
         active = stamp ? bindTurn(rawEvents, stamp) : rawEvents
       }
-      const emit = (e: Omit<TaskEvent, 'seq' | 'ts'>) => channel()?.onEvent({ ...e, ts: Date.now() })
+      /** 回合裁决计时的续命登记：在飞回合（send / 后台回调回合）各登记一个「收到事件就重置」的句柄，
+       *  emit 每吐一条事件就调用一遍。回合上限因此按「静默」判停而不是按总时长——此前是 send 起算的
+       *  30 分钟硬上限，一个持续干活超过 30 分钟的回合会被从中间掐断（事件一直在流，计时器不看）。 */
+      const settleCapRenewers = new Set<() => void>()
+      const renewSettleCaps = () => { for (const renew of settleCapRenewers) renew() }
+      const emit = (e: Omit<TaskEvent, 'seq' | 'ts'>) => {
+        channel()?.onEvent({ ...e, ts: Date.now() })
+        renewSettleCaps()
+      }
 
       let turnResolver: ((v: { response: string; ok: boolean; error?: string }) => void) | null = null
+      /** 在飞回合的静默计时释放函数：新回合起步时撤掉旧回合的计时 */
+      let releaseSendSettleCap: (() => void) | undefined
+      /** 回合身份令牌：每次 send 递增；异步回写共享状态前先核对，旧回合的迟到结果不动新回合 */
+      let turnToken = 0
       let currentText = ''
       /** 最后一条 assistant 消息：自上一次工具活动以来累计的文本增量 */
       let lastSegment = ''
@@ -548,6 +561,8 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
       let bgKeepaliveTimer: NodeJS.Timeout | undefined
       let bgWaitCapTimer: NodeJS.Timeout | undefined
       let callbackCapTimer: NodeJS.Timeout | undefined
+      /** 后台回调回合的裁决计时续命句柄（同一时刻至多一个回调回合在飞） */
+      let callbackCapRenew: (() => void) | undefined
       /** 竞态 1 宽限定时器：回合刚结束、台账已空，短等 CLI 的回调回合开口再收尾 */
       let bgGraceTimer: NodeJS.Timeout | undefined
       let bgGraceEnded: { response: string; ok: boolean; error?: string; delegationText?: string } | null = null
@@ -562,7 +577,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
         bgGraceEnded = null
         if (bgKeepaliveTimer) { clearInterval(bgKeepaliveTimer); bgKeepaliveTimer = undefined }
         if (bgWaitCapTimer) { clearTimeout(bgWaitCapTimer); bgWaitCapTimer = undefined }
-        if (callbackCapTimer) { clearTimeout(callbackCapTimer); callbackCapTimer = undefined }
+        clearCallbackCap()
         if (bgGraceTimer) { clearTimeout(bgGraceTimer); bgGraceTimer = undefined }
         if (bgDrainTimer) { clearTimeout(bgDrainTimer); bgDrainTimer = undefined }
         if (bgStaleTimer) { clearTimeout(bgStaleTimer); bgStaleTimer = undefined }
@@ -649,8 +664,14 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
       }
 
       /** 进入后台等待：不发 final、不调 onTurnEnd、不 resolve runner 的等待。 */
-      const enterBgWait = () => {
+      const clearCallbackCap = () => {
         if (callbackCapTimer) { clearTimeout(callbackCapTimer); callbackCapTimer = undefined }
+        // 续命句柄随定时器一起退订，不留只对失效定时器空转的句柄
+        if (callbackCapRenew) { settleCapRenewers.delete(callbackCapRenew); callbackCapRenew = undefined }
+      }
+      /** 进入后台等待：不发 final、不调 onTurnEnd、不 resolve runner 的等待。 */
+      const enterBgWait = () => {
+        clearCallbackCap()
         waitingBg = true
         turnInFlight = false
         bgWaitSince = Date.now()
@@ -704,19 +725,32 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
         channel()?.onBackgroundWait?.(null)
         emit({ kind: 'status', text: '▶ 后台任务跑完了，继续执行' })
         const capMs = turnSettleCapMs()
-        callbackCapTimer = setTimeout(() => {
+        // 按静默判停：回调回合期间每条事件都重置计时，静默满上限才裁决
+        const onCallbackCapIdle = () => {
+          callbackCapTimer = undefined
+          settleCapRenewers.delete(renewCallbackCap)
           if (!turnInFlight || lastTurnEnd || waitingBg) return
           const budget = capMs >= 120_000 ? `${Math.round(capMs / 60000)} 分钟` : `${Math.round(capMs / 1000)} 秒`
           const failed = {
             response: currentText,
             ok: false,
-            error: `后台回调回合超时（${budget}）未结束`,
+            error: `后台回调回合超时（${budget}无事件）未结束`,
             delegationText: delegationScanAccum || undefined
           }
           // 记下本段终态：之后迟到的 turn.completed 会被去重挡住，不会再收尾一次
           lastTurnEnd = failed
           finalizeLogicalTurn(failed)
-        }, capMs)
+        }
+        const renewCallbackCap = () => {
+          // 定时器已被别处清掉（等待态收场 / 回合收尾）就不再续：句柄随之失效
+          if (!callbackCapTimer) return
+          clearTimeout(callbackCapTimer)
+          callbackCapTimer = setTimeout(onCallbackCapIdle, capMs)
+        }
+        if (callbackCapRenew) settleCapRenewers.delete(callbackCapRenew)
+        callbackCapRenew = renewCallbackCap
+        settleCapRenewers.add(renewCallbackCap)
+        callbackCapTimer = setTimeout(onCallbackCapIdle, capMs)
       }
 
       /** 压平空白后比较，容忍服务端拼接消息时的换行差异 */
@@ -765,6 +799,9 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
         // 任何线级消息都是进展信号（含被静默的思考增量/遥测/资源采样）：
         // 模型长时间思考、子代理在后台跑等静默阶段靠它给上层看门狗续命，避免误判超时
         channel()?.onHeartbeat?.()
+        // 与上层看门狗同一口径的进展信号：静默判停也在这里续命，不依赖「恰好有事件发给 UI」
+        // （如 tool_input_delta 只累积入参、不 emit）
+        renewSettleCaps()
         // 连接层合成的进程退出通知：回合仍在途时以错误收尾（lastTurnEnd 已置则本就无人在等）
         if (m.method === 'zcode.exit') {
           const exitError = `zcode app-server 进程退出${zcodeRecord(m.params).code != null ? ` (code ${zcodeRecord(m.params).code})` : ''}${zcodeRecord(m.params).stderr ? `：${String(zcodeRecord(m.params).stderr).slice(0, 300)}` : ''}`
@@ -1208,7 +1245,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
           const continuingBgWait = waitingBg
           // 本回合 supersedes 一切未决的回调回合段与竞态定时器：清掉它们的超时，
           // 避免宽限/排水/静默孤儿定时器误杀新回合
-          if (callbackCapTimer) { clearTimeout(callbackCapTimer); callbackCapTimer = undefined }
+          clearCallbackCap()
           lastBgTerminalAt = 0
           if (bgGraceTimer) { clearTimeout(bgGraceTimer); bgGraceTimer = undefined }
           bgGraceEnded = null
@@ -1273,16 +1310,37 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
           logicalOpen = true
           let timer: NodeJS.Timeout | undefined
           const capMs = turnSettleCapMs()
+          let rejectSettle: (error: Error) => void = () => {}
+          const myToken = ++turnToken
+          // 新回合 supersedes 旧回合：撤掉旧回合的静默计时，它之后触发时会误清本回合的裁决句柄
+          releaseSendSettleCap?.()
+          // 按静默判停：回合期间每条事件都重置计时，静默满上限才裁决（服务端半死 / 响应帧丢失）
+          const releaseSettleCap = () => {
+            if (timer) { clearTimeout(timer); timer = undefined }
+            settleCapRenewers.delete(renewSettleCap)
+          }
+          const renewSettleCap = () => {
+            if (!timer) return
+            clearTimeout(timer)
+            timer = setTimeout(onSettleCapIdle, capMs)
+          }
+          const onSettleCapIdle = () => {
+            releaseSettleCap()
+            turnResolver = null
+            turnActive = false
+            flushTurnEndWaiters()
+            const budget = capMs >= 120_000 ? `${Math.round(capMs / 60000)} 分钟` : `${Math.round(capMs / 1000)} 秒`
+            rejectSettle(new Error(`等待回合结束超时（${budget}无事件）`))
+          }
           const p = new Promise<void>((resolve, reject) => {
-            timer = setTimeout(() => {
-              turnResolver = null
-              turnActive = false
-              flushTurnEndWaiters()
-              const budget = capMs >= 120_000 ? `${Math.round(capMs / 60000)} 分钟` : `${Math.round(capMs / 1000)} 秒`
-              reject(new Error(`等待回合结束超时（${budget}）`))
-            }, capMs)
+            rejectSettle = reject
+            timer = setTimeout(onSettleCapIdle, capMs)
+            settleCapRenewers.add(renewSettleCap)
+            releaseSendSettleCap = releaseSettleCap
+            // 只裁决本回合：stop 后放行的新回合已接管 turnResolver 时，旧回合的终态不再染指共享状态
             turnResolver = (r) => {
-              clearTimeout(timer)
+              if (turnToken !== myToken) return
+              releaseSettleCap()
               turnActive = false
               flushTurnEndWaiters()
               r.ok ? resolve() : reject(new Error(r.error || '回合失败'))
@@ -1310,12 +1368,15 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
             // winner === 'turn'：回合已有裁决（正常结束或超时），ack 的迟到结果不再左右
             // 本回合结论——回合终态是权威，send 请求此后的失败留给下一回合暴露
           } catch (e) {
-            // send 请求本身失败或回合超时：撤掉本回合的等待句柄——悬挂的定时器
-            // 之后触发时会误杀新回合的 turnResolver
-            if (timer) clearTimeout(timer)
-            turnResolver = null
-            turnActive = false
-            flushTurnEndWaiters()
+            // send 请求本身失败或回合超时：撤掉本回合的等待句柄与裁决计时——悬挂的定时器
+            // 之后触发时会误杀新回合的 turnResolver；裁决权已被新回合接走时，本回合的迟到失败不动共享状态
+            releaseSettleCap()
+            if (releaseSendSettleCap === releaseSettleCap) releaseSendSettleCap = undefined
+            if (turnToken === myToken) {
+              turnResolver = null
+              turnActive = false
+              flushTurnEndWaiters()
+            }
             throw e
           }
         },

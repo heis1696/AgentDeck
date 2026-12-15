@@ -70,7 +70,12 @@ const cpShimPlugin = {
           slow.pid = 4242
           slow.stdout = new EventEmitter()
           slow.stderr = new EventEmitter()
+          slow.stdout.setEncoding = () => {}
+          slow.stderr.setEncoding = () => {}
           fakes.set(slow.pid, slow)
+          if (typeof globalThis.__cpShimOnWorktreeAdd === 'function') {
+            globalThis.__cpShimOnWorktreeAdd(slow, { args, opts })
+          }
           return slow
         }
         return real.spawn(file, args, opts)
@@ -113,7 +118,15 @@ try {
   assert.equal(git.worktreeAddTimeoutFor(10_000), 150_000, '每 1 万文件 +90s')
   assert.equal(git.worktreeAddTimeoutFor(80_000), 780_000, '8 万文件 ≈ 13 分钟（9 分钟档位在磁盘争用下仍会被击穿成残尸）')
   assert.equal(git.worktreeAddTimeoutFor(10_000_000), 1_800_000, '上限封顶 30 分钟')
+  const GiB = 1024 * 1024 * 1024
+  assert.equal(git.worktreeAddTimeoutFor(104_203, Math.round(88.42 * GiB)), 1_800_000, '88.4 GiB 大二进制仓按体量升至 30 分钟基础档（不再停在 960s）')
+  assert.equal(git.worktreeAddTimeoutFor(500, 20 * GiB), 460_000, '低文件数但 20 GiB 大仓同样按体量放大超时')
+  assert.equal(git.worktreeAddTimeoutFor(104_203, 500 * 1024 * 1024), 960_000, '不足 1 GiB 仍由文件数档位主导')
   assert.ok(git.WORKTREE_FILE_COUNT_TTL_MS > 0 && git.WORKTREE_FILE_COUNT_TTL_MS <= 15 * 60_000, '计数缓存 TTL 有界')
+  if (process.platform === 'win32') {
+    assert.ok(git.gitPerfArgs(true).includes('core.fscache=true'), 'Windows 只读命令保留 core.fscache=true')
+    assert.ok(git.gitPerfArgs(false).includes('core.fscache=false'), 'Windows 写命令显式关闭 core.fscache=false 规避并发 stat 负缓存 ENOENT')
+  }
 
   const counted = makeRepo('counted')
   for (let i = 0; i < 12; i++) fs.writeFileSync(path.join(counted.dir, `t${i}.txt`), 'x')
@@ -397,6 +410,139 @@ try {
   assert.ok(fs.existsSync(nestedRegistration) && !fs.existsSync(nestedPath), '重启清扫保留无 owner 元数据的注册现场')
   assert.ok(!await git.branchExists(nestedResidueRepo.dir, nestedBranch), '重启清扫不伪造或误删外部 branch')
   console.log('  OK ⑤ 嵌套失败 add 解析 common Git dir；注册-only 残留可见且不清外部资源')
+
+  // ---- ⑥ 进度活性看门狗：活跃检出不误杀、停滞/封顶/无进展按期击杀、进度帧不淹没真实错误 ----
+  const progRepo = makeRepo('progress-watch')
+  // ⑥a 单调推进跨过基础超时并顺利完成（含 GIT_PROGRESS_DELAY=1 注入校验）
+  {
+    const seen = []
+    let seenDelay = ''
+    globalThis.__cpShimOnWorktreeAdd = (child, { opts }) => {
+      seenDelay = opts?.env?.GIT_PROGRESS_DELAY ?? ''
+      let step = 0
+      const iv = setInterval(() => {
+        if (child.__closed) { clearInterval(iv); return }
+        step++
+        child.stderr.emit('data', `Updating files:  ${step * 20}% (${step * 200}/1000)\r`)
+        if (step >= 5) {
+          clearInterval(iv)
+          child.stderr.emit('data', 'Updating files: 100% (1000/1000), done.\n')
+          child.__closed = true
+          child.emit('close', 0, null)
+        }
+      }, 70)
+    }
+    try {
+      const okRes = await gitShim.runGit(progRepo.dir, ['worktree', 'add', '-b', 'agentdeck/prog-ok', path.join(temp, 'prog-ok')], 180, undefined, true, {
+        stallTimeoutMs: 260,
+        maxTimeoutMs: 1500,
+        onProgress: (p) => seen.push(p.percent)
+      })
+      assert.equal(okRes.ok, true, `活跃单调推进应跨过基础超时顺利完成：${okRes.stderr}`)
+      assert.equal(okRes.timedOut, false)
+      assert.equal(seenDelay, '1', '启用 progressWatch 自动注入 GIT_PROGRESS_DELAY=1')
+      assert.deepEqual(seen, [20, 40, 60, 80, 100], '单调进度按序回调')
+    } finally {
+      globalThis.__cpShimOnWorktreeAdd = undefined
+    }
+  }
+  // ⑥b 推进中途停滞 → 超过基础超时 + stallTimeoutMs 击杀，并携带最后进度诊断
+  {
+    globalThis.__cpShimOnWorktreeAdd = (child) => {
+      setTimeout(() => {
+        if (!child.__closed) child.stderr.emit('data', 'Updating files:  42% (420/1000)\r')
+      }, 80)
+    }
+    try {
+      const t0 = Date.now()
+      const stalled = await gitShim.runGit(progRepo.dir, ['worktree', 'add', '-b', 'agentdeck/prog-stall', path.join(temp, 'prog-stall')], 160, undefined, true, {
+        stallTimeoutMs: 220,
+        maxTimeoutMs: 2000
+      })
+      const elapsed = Date.now() - t0
+      assert.equal(stalled.ok, false)
+      assert.equal(stalled.timedOut, true, '进度停滞必须判超时击杀')
+      assert.equal(stalled.lastProgress?.percent, 42, '记录最后推进进度')
+      assert.ok(stalled.stderr.includes('42%') && stalled.stderr.includes('420/1000'), `超时诊断含停滞进度：${stalled.stderr}`)
+      assert.ok(elapsed < 1200, `停滞应在 stall 窗口内收口（实际 ${elapsed}ms）`)
+    } finally {
+      globalThis.__cpShimOnWorktreeAdd = undefined
+    }
+  }
+  // ⑥c 无限推进触及绝对硬封顶 maxTimeoutMs → 强制击杀
+  {
+    let iv
+    globalThis.__cpShimOnWorktreeAdd = (child) => {
+      let n = 0
+      iv = setInterval(() => {
+        if (child.__closed) { clearInterval(iv); return }
+        n++
+        child.stderr.emit('data', `Updating files:  ${Math.min(99, n)}% (${n}/100000)\r`)
+      }, 45)
+    }
+    try {
+      const t0 = Date.now()
+      const capped = await gitShim.runGit(progRepo.dir, ['worktree', 'add', '-b', 'agentdeck/prog-cap', path.join(temp, 'prog-cap')], 150, undefined, true, {
+        stallTimeoutMs: 400,
+        maxTimeoutMs: 360
+      })
+      const elapsed = Date.now() - t0
+      assert.equal(capped.timedOut, true, '触及 maxTimeoutMs 绝对上限必须击杀')
+      assert.ok(elapsed < 1200, `硬封顶及时收口（实际 ${elapsed}ms）`)
+    } finally {
+      if (iv) clearInterval(iv)
+      globalThis.__cpShimOnWorktreeAdd = undefined
+    }
+  }
+  // ⑥d 重复刷相同进度（非单调推进）不得无限续期
+  {
+    let iv
+    globalThis.__cpShimOnWorktreeAdd = (child) => {
+      iv = setInterval(() => {
+        if (child.__closed) { clearInterval(iv); return }
+        child.stderr.emit('data', 'Updating files:  10% (100/1000)\r')
+      }, 40)
+    }
+    try {
+      const t0 = Date.now()
+      const stuck = await gitShim.runGit(progRepo.dir, ['worktree', 'add', '-b', 'agentdeck/prog-stuck', path.join(temp, 'prog-stuck')], 160, undefined, true, {
+        stallTimeoutMs: 180,
+        maxTimeoutMs: 2000
+      })
+      const elapsed = Date.now() - t0
+      assert.equal(stuck.timedOut, true, '相同进度重复输出不得无限续期')
+      assert.ok(elapsed < 1000, `非单调进度在 stall 窗口内击杀（实际 ${elapsed}ms）`)
+    } finally {
+      if (iv) clearInterval(iv)
+      globalThis.__cpShimOnWorktreeAdd = undefined
+    }
+  }
+  // ⑥e 海量 \r 进度帧不淹没尾部真实错误
+  {
+    globalThis.__cpShimOnWorktreeAdd = (child) => {
+      setImmediate(() => {
+        let spam = 'Preparing worktree (new branch)\n'
+        for (let i = 1; i <= 300; i++) spam += `Updating files:  ${Math.min(99, i % 100)}% (${i}/10000)\r`
+        spam += 'fatal: unable to create file very/long/path: Filename too long\n'
+        child.stderr.emit('data', spam)
+        child.__closed = true
+        child.emit('close', 128, null)
+      })
+    }
+    try {
+      const failed = await gitShim.runGit(progRepo.dir, ['worktree', 'add', '-b', 'agentdeck/prog-err', path.join(temp, 'prog-err')], 500, undefined, true, {
+        stallTimeoutMs: 200,
+        maxTimeoutMs: 1000
+      })
+      assert.equal(failed.ok, false)
+      assert.equal(failed.timedOut, false)
+      assert.ok(failed.stderr.includes('Filename too long'), `真实错误未被进度帧淹没：${failed.stderr}`)
+      assert.ok(!failed.stderr.includes('Updating files:'), `纯进度帧已过滤，不污染错误摘录：${failed.stderr}`)
+    } finally {
+      globalThis.__cpShimOnWorktreeAdd = undefined
+    }
+  }
+  console.log('  OK ⑥ 进度活性看门狗：活跃续期/停滞击杀/硬封顶/非单调防刷/错误不被进度帧淹没')
 
   console.log('\nWORKTREE TIMEOUT SMOKE PASSED')
 } finally {

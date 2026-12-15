@@ -23,6 +23,8 @@ export interface Agent {
   systemPrompt?: string
   /** 可驱使的队员（agent id 列表）——领队运行时可自行派发子任务 */
   subordinates?: string[]
+  /** 可咨询的专员（agent id 列表）——1v1 专项讨论、共享只读查码给设计建议 */
+  consultants?: string[]
   /** 传给后端的模型（可空 = 后端默认） */
   model?: string
   /** API 预设 id（连接覆盖：baseURL/apiKey 按会话内存注入；可空 = 平台默认连接） */
@@ -72,6 +74,9 @@ export function normalizeAgent(value: unknown, fallback?: Agent): Agent | null {
   const subordinates = Array.isArray(raw.subordinates)
     ? [...new Set(raw.subordinates.filter((item): item is string => typeof item === 'string' && Boolean(item.trim()) && item.trim() !== id).map((item) => item.trim()))]
     : undefined
+  const consultants = Array.isArray(raw.consultants)
+    ? [...new Set(raw.consultants.filter((item): item is string => typeof item === 'string' && Boolean(item.trim()) && item.trim() !== id).map((item) => item.trim()))]
+    : undefined
   const workspaceKeys = Array.isArray(raw.workspaceKeys)
     ? [...new Set(raw.workspaceKeys.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())).map((item) => sharedPathKey(item.trim())).filter(Boolean))]
     : undefined
@@ -91,6 +96,7 @@ export function normalizeAgent(value: unknown, fallback?: Agent): Agent | null {
     ...(typeof raw.role === 'string' && raw.role.trim() ? { role: raw.role.trim() } : {}),
     ...(typeof raw.systemPrompt === 'string' && raw.systemPrompt.trim() ? { systemPrompt: raw.systemPrompt.trim() } : {}),
     ...(subordinates?.length ? { subordinates } : {}),
+    ...(consultants?.length ? { consultants } : {}),
     ...(typeof raw.model === 'string' && raw.model.trim() ? { model: raw.model.trim() } : {}),
     ...(typeof raw.presetId === 'string' && raw.presetId.trim() ? { presetId: raw.presetId.trim() } : {}),
     ...(typeof raw.thinking === 'string' && THINKING_SET.has(raw.thinking) ? { thinking: raw.thinking as AgentThinking } : {}),
@@ -137,6 +143,9 @@ export function normalizeAgents(values: unknown): Agent[] {
 
   const normalized = out.map((agent) => {
     const subs = agent.subordinates?.filter((id) => id !== agent.id && ids.has(id) && !systemIds.has(id))
+    const cons = isSystemAgent(agent)
+      ? undefined
+      : agent.consultants?.filter((id) => id !== agent.id && ids.has(id) && !systemIds.has(id))
     const derivedFrom = isSystemAgent(agent) ? undefined : resolveRootPrototype(agent.derivedFrom, agent.id)
     const ownerLeaderId = derivedFrom && agent.ownerLeaderId && agent.ownerLeaderId !== agent.id && ids.has(agent.ownerLeaderId) && !systemIds.has(agent.ownerLeaderId)
       ? agent.ownerLeaderId
@@ -144,6 +153,8 @@ export function normalizeAgents(values: unknown): Agent[] {
     const next: Agent = { ...agent }
     if (subs?.length) next.subordinates = subs
     else delete next.subordinates
+    if (cons?.length) next.consultants = cons
+    else delete next.consultants
     if (derivedFrom) next.derivedFrom = derivedFrom
     else delete next.derivedFrom
     if (ownerLeaderId) next.ownerLeaderId = ownerLeaderId

@@ -236,6 +236,7 @@ export function registerTaskIpc(ctx: IpcContext) {
     // 仅回收不再被任何留存任务（如阶段接力/转接的兄弟阶段）引用的 worktree
     const worktrees = collectWorktreeReclaims(observed, ctx.store.list())
     ctx.innerCouncil?.deleteForTasks(deleted)
+    ctx.consultService?.deleteForTasks(deleted)
     for (const childId of deleted) await Promise.resolve(ctx.runner.forget?.(childId))
     // 回收该任务（含子任务）的委派 worktree，防累积；失败不阻塞删除，留待启动清扫兜底
     for (const item of worktrees) void removeWorktree(item.worktreePath, item.ownerTaskId, (workdir) => ctx.runner.releaseWorktreeSessions(workdir)).catch(() => {})

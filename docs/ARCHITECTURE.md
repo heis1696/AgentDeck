@@ -301,6 +301,18 @@ delegate 标记 → 目标解析（限 subordinates，名字/平台 id 忽略大
 
 建树失败若无法证明目录、注册或分支归本次尝试所有，一律保留现场并具名留痕，不接管或清理并发创建的资源；启动清扫遇到缺失/不匹配的 owner metadata 时同样只报告，不以目录名、终态租约或“干净”状态推断归属。此类遗留需人工先用 `git worktree list --porcelain` 对照目录、注册与分支确认归属；确认是失效注册后再执行 `git worktree prune`，确认是可丢弃目录后再显式 `git worktree remove`，不得对未知分支自动删除。普通非 Git 工作区允许共享降级，现存但损坏的 .git 元数据按探测错误拒单。
 
+#### 4.2.1 领队等子任务：统一等待原语（`execution/child-wait.ts`）
+
+领队等自己派出的子任务到终态，只有这一个出口（`waitForChildTasks`）：委派循环等队员子单、只读调查等报告都从这里走。此前它们各写一个轮询、策略互不相同——普通派单无上限，只读调查写死 10 分钟、到期把「超时」当报告回灌，子单却继续跑完，结果再也送不回领队（2026-12-15 现场 `iss_t_mxodj7wi`：审码 13 分 46 秒出完整审查，领队已被唤醒并自查收场）。
+
+- **不设固定时限**：子任务没到终态就一直等。子任务真卡死由它自己的回合空转看门狗判成终态，等待方自然被唤醒；等待方另设固定时限，只会在子任务仍在正常推进时提前收场。
+- **总上限只做兜底**：`execution/wait-policy.ts` 的 `waitTotalCapMs`（默认 4 小时，`AGENTDECK_BG_WAIT_CAP_MS`）与 CLI 后台任务等待同源。到点以 `capped` 结束，调用方如实告知领队并安排迟到回灌，绝不伪装成结果。
+- **出口带类型**：`settled` / `woken`（提前唤醒，如任一终局失败先行回灌）/ `capped` / `inactive`（运行归属已失效）。`onWaiting` 在进入等待、在途数量变化和结束时回调，挂起态（`Task.suspended`）与让出调度槽都挂在这里。
+- **调查回执带类型**（`InvestigateReceipt`）：`report` / `failed` / `pending` 分流，时间线只有真拿到报告才写「调查结果已回灌」；生产处理器是 `runner.createInvestigateHandler`（`index.ts` 只留一行接线，smoke 可直接覆盖）。
+- **迟到回灌**：调查子单建单时落 `investigation` 标记，报告送达领队后写 `delegateDeliveredAt`。带标记、已终态却从未送达的调查，在领队下一次续聊时整篇随消息送达（`lateInvestigationNotice`），只送一次。标记只由 `spawnInvestigateChild` 写入——不能按「`suppressIssue` + `trigger=meeting`」的形状猜：专项咨询子单形状相同，升级前的旧调查也没有送达记录。
+
+同一原则的另外两处各自留在原层、不并入本原语：回合空转看门狗按「有事件续命」判停（`execution/execution-kernel.ts`）；zcode 适配器的回合裁决上限按「静默」判停——回合期间每条事件重置计时，静默满上限才裁决（`backends/zcode.ts`）。
+
 ### 4.3 权限确认（非 yolo 模式）
 
 ```
@@ -529,8 +541,54 @@ TaskStore/IssueStore 的读路径不再是「每次全量读盘重解析」：�
 ### 14.6 当前存量（2026-10-03 首次基线）
 
 - `check:architecture` **已还清至零**（2026-10-03）：唯一存量 `src/main/pet/packs.ts` import 渲染层 `pet.json` 已修复——清单移至 `src/shared/pet-assets/default/pet.json`（主进程与渲染层共同指向单一来源，帧 PNG 仍走渲染层资产管线），`scripts/baselines/architecture.baseline.json` 已删除，验证门改为全量 `npm run check:architecture`。
-- `check:design` **39 条**：`color-hardcoded` 25（`styles.css` 7：`#fff` 与 `rgba()` 阴影/遮罩；`labels.ts` 7：状态色表；`UsageView.tsx` 7：后端色环；`AgentsView.tsx` 2、`RuntimeView.tsx` 1、`pet.css` 1）+ `font-size-raw-px` 14（`meeting-detail.css` 6 条 `10px`、`board/detail/dock` 4 条 `11px`、`usage.css` `10px`/`24px`、`team.css` `14px`、`styles.css` `40px`——全部脱离六步字阶）。
+- `check:design` **已还清至零**（2026-12-15）：初始 39 条存量已分批全部还清——最后 2 条存量（`AgentsView.tsx` 主题色常量）随 AgentStudio 重构迁入 `src/shared/forge.ts`（`DEFAULT_AGENT_COLOR` / `AGENT_SWATCH_COLORS`），`scripts/baselines/design-tokens.baseline.json` 已收缩为 **0 条**（`entries: []`），全量 `npm run check:design` 与 `npm run check:design -- --check-baseline` 均 0 违例通过。
 
 ### 14.7 不在本版范围
 
 `src/shared` 反向纯净性（shared 不得反向依赖三域）、模块环检测、IPC channel 清单与 `docs/API.md` 的一致性——留待后续批次，起步版不一次吞太多规则。
+
+---
+
+## 15. 新版 1v1 专项咨询（Consult 2.0）与 Agent 设计工作台（AgentStudio）
+
+> 2026-12-15 上线。设计方案见 `docs/plan/consult-redesign-and-agents-studio.md`，视觉基准见 `docs/plan/consult-redesign-and-agents-studio-prototype.html`。
+
+### 15.1 1v1 专项咨询引擎（Consult 2.0）
+
+彻底替代旧版基于全局隐藏办公室会话的黑盒跨队长静默咨询（旧 `AgentSessionRegistry` 保留继续服务多人会议 `Meeting` 与历史回归），改为**显式授权、倒计时默许确认、挂在主任务下的共享只读子单、支持同任务多轮讨论、透明可围观可单次中止**的 1v1 专项讨论通道：
+
+- **显式关系与策略配置**：
+  - `Agent.consultants?: string[]` 与 `subordinates` 并列显式配置（不依赖 `isCaptainLike` 隐式猜队长、允许与 `subordinates` 重叠、`normalizeAgents` 剔除自引用/系统 Agent/已删 ID）；
+  - `AppSettings` 新增 `consultMode`（`'off' | 'confirm' | 'auto'`，默认 `'confirm'`）、`consultConfirmSeconds`（2–30，默认 5）、`maxConsultsPerTask`（0–10，默认 3；0 = 禁用），通过 `src/shared/consult.ts` 的 `resolveConsultMode` 向后兼容旧布尔字段 `consultEnabled`。
+- **主进程三件套（`src/main/consult-service.ts`，纯 Node 零 Electron 依赖）**：
+  - `ConsultStore`：原子持久化 `userData/consults.json`（上限 200 条，优先保留活跃记录），随主任务删除联动回收（`deleteForTasks`），应用重启时将残留 `pending_confirm` / `running` 收口为 `cancelled`（已有完成轮次的记为 `done`）。
+  - `ConsultConfirmBroker`：**零偷跑**确认闸——`confirm` 模式下先建 `pending_confirm` 记录并经 `consults:confirm-request` 推送合并批次（同回合多条合并单批，逐项复选放行或跳过），批准前不建子单不耗模型 token；前端鼠标悬停经 `consults:confirm-pause` 将主进程兜底安全超时延长至 10 分钟（常规兜底 `max(timeoutMs + 60s, 90s)`）；`auto` 模式或无 UI 客户端环境（如无头冒烟）自动放行，绝不永久挂死。
+  - `ConsultService`：校验 `resolveConsultTargets(..., { explicitOnly: true })` 与单任务预算；批准后创建挂在 `parentTaskId` 下的共享只读子单（`suppressIssue: true`、`workdir = parent.workdir`、`consult: TaskConsultMeta`、完整继承目标专员人设/模型/预设/思考配置、`HostRoleKind = 'consult'`、`workspaceKind = 'shared-readonly'`、MCP 仅开放 `agentdeck_context` 与只读工作区记忆、禁用 `canReadParentTask` 与任何写/派单/再咨询/接力）；同任务传 `consultId` 时，支持 `resume` 且有 `sessionId` 的子单走 `followUpTask` 原会话线性续聊，否则降级新开只读子单并附前两轮精简摘要；单次中止（`consults:cancel`）仅停该子单不杀主任务，主任务取消时级联取消所有在途确认与运行中子单；答复经 `escapeProtocolLiterals` 转义后回灌领队。
+- **IPC 与透明前端界面**：
+  - `src/main/ipc/consults.ts` 注册 `consults:*` 10 个通道（6 invoke + 4 推送，详见 `docs/API.md` §11）；
+  - `src/renderer/src/tokens.css` 新增亮/暗双主题天青咨询令牌（`--consult-soft` / `--consult-border` / `--consult-fg`）；
+  - `ui/consult-confirm-flow.ts` + `ui/ConsultConfirmBar.tsx` + `polish/consult-bar.css` 实现右上角悬浮倒计时确认条（与 `TriageBar` 纵向堆叠不重叠，支持悬停暂停、批量勾选、展开原文、多批 FIFO 排队与启动 `listPending` 水合）；
+  - `components/task/ConsultCard.tsx`（绑定 `ConsultRecord` 实时状态、多轮 Q&A 内联 Markdown、查看过程/分屏/停止）、`components/task/ConsultPane.tsx` + `ui/SideDock.tsx`（`kind: 'consult'`：讨论纪要 Q&A 与 `WorkerPane` 过程实况双视角）、`TaskDetail.tsx` / `TurnTimeline.tsx` / `MissionTree.tsx` / `missionTreeModel.ts` 活跃芯片与节点归属、`SettingsView.tsx` 三档策略面板。
+
+### 15.2 Agent 管理主页重构与全页 AgentStudio 工作台
+
+将原 1235 行单体 `src/renderer/src/components/AgentsView.tsx` 拆分为编排入口（保留 `AgentsView` / `canPersistList` / `ListLoadState` 公共导出，删除 Agent 时前端级联清理 `subordinates` / `consultants` / `mutedPrototypes`）+ 9 个职责单一子模块（`src/renderer/src/components/agents/`）：
+
+| 模块 | 职责 |
+|---|---|
+| `constants.ts` | 6 大 CLI 平台元数据、8 档思考选项、思考协议下拉与 `isAgentDirty` 脏检查 |
+| `AgentListPanel.tsx` / `AgentCard.tsx` | 顶部分段 Tab（`团队编制`/`系统引擎`/`API 预设`）、4 格可点击 KPI 条、多维筛选栏；升级版分层卡片（单行引擎条、`⚡ 可驱使` & `💬 可咨询` 双行胶囊、审核健康度进度条与工作区模式标注） |
+| `AgentStudio.tsx` | 全页双栏设计工作台（替代旧窄弹窗）：黏性面包屑顶栏与未保存提示、左侧 4 张结构化设计卡，显式直出 `只读共享工作区（sharedWorkspace）` 开关、6 平台卡片、8 档思考分段条、宽大提示词编辑器与可折叠思考协议；系统内置引擎自动裁剪适用项 |
+| `RelationPicker.tsx` | `subordinates` 与 `consultants` 并列双栏配置、独立搜索、置顶已选胶囊与「同为队员/同为专员」重叠提示 |
+| `AgentTopologyRail.tsx` | 右侧常驻实时名片预览与上下游双向协作拓扑微图 |
+| `ForgeAssistRail.tsx` | 右侧内嵌三合一 Tabs：锻造师 AI 打磨（字段级 Diff 勾选回填/保存）、审核战绩与一键转工作区避坑记忆、修订历史快照回滚 |
+| `DraftWizardModal.tsx` | 锻造师从描述生成 / 导入 `.md` / 路由评测向导弹窗 |
+| `PresetsPanel.tsx` | 独立 API 预设 Tab（含绑定 Agent 计数、模型目录连通性测试状态）与预设编辑弹窗 |
+
+配套将持久化色盘常量移入 `src/shared/forge.ts`（`DEFAULT_AGENT_COLOR` / `AGENT_SWATCH_COLORS`），新增 `src/renderer/src/polish/agent-studio.css` 并在 `main.tsx` 注册、全面升级 `team.css`，同步完成全仓 `check:design` 存量归零。
+
+### 15.3 专项回归
+
+- `npm run smoke:consult`（`scripts/smoke-consult.mjs`，已纳入 `smoke:all`）：覆盖 `consultants` 权限隔离、倒计时确认零偷跑/悬停续期/批量单选跳过、只读子单绑定 `workdir` 与继承人设、同任务续聊多轮与无 resume 降级、单次中止不杀主任务、重启收口及旧 `consultEnabled: false` 兼容；
+- `npm run smoke:consult-ui`（`scripts/smoke-consult-ui.mjs`，已纳入 `smoke:ui` / `smoke:all`）：覆盖确认条状态机、悬停暂停、`listPending` 水合、`SideDock(kind='consult')` 与 `MissionTree` 咨询节点；
+- `npm run smoke:agent-studio`（`scripts/smoke-ui-agent-studio.mjs`，已纳入 `smoke:ui` / `smoke:all`）：jsdom 覆盖分段 Tab/KPI/筛选、全页工作台 4 卡、`sharedWorkspace` 开关、`subordinates`/`consultants` 双栏与重叠提示、实时名片与双向拓扑、内嵌锻造师打磨与历史回滚、系统内置角色裁剪、删除级联清理。

@@ -70,6 +70,8 @@ import {
   type WorktreeChangeDigest
 } from './git'
 import { clampIssueCommentBytes } from './issue-relay'
+import { waitForChildTasks } from './execution/child-wait'
+import { waitTotalCapMs } from './execution/wait-policy'
 import { currentGitChanges } from '../shared/git-snapshot'
 import type { McpActiveReportEntry } from './mcp-delegation-server'
 
@@ -266,6 +268,10 @@ export interface ConsultCall {
   to: string
   prompt: string
   reason?: string
+  /** 可选：同任务内续聊既有咨询 ID（由新版 ConsultService 支持） */
+  consultId?: string
+  /** 可选：显式覆盖被咨询专员本次思考强度 */
+  thinking?: ThinkingLevel
 }
 
 /** 解析 consult 标记（与 delegate 同构：开标签必须带 to 避免裸标记吞掉后方真实咨询；
@@ -504,6 +510,8 @@ export interface AgentLike {
   role?: string
   systemPrompt?: string
   subordinates?: string[]
+  /** 可咨询的专员（agent id 列表）——1v1 专项讨论、共享只读查码给设计建议 */
+  consultants?: string[]
   /** agent 钉死的模型覆盖（Agent.model 透传给 backend.start） */
   model?: string
   /** API 预设 id（连接覆盖，runner 解析为 connection 传入 backend.start） */
@@ -623,6 +631,8 @@ export interface DelegationContext {
   onRoundChange?: (round: number) => void
   /** 本轮领队未发起新派单但存在脑内会议请求时：等会议完成后回灌纪要并继续下一回合 */
   resolvePendingCouncils?: () => Promise<{ handled: boolean; response?: string; delegationText?: string }>
+  /** 本轮领队未发起新派单但存在专项咨询请求时：执行咨询并回灌意见后继续委派循环 */
+  resolvePendingConsults?: () => Promise<{ handled: boolean; response?: string; delegationText?: string }>
   /** 自动合入模式：与 MCP submit_review 共享的本轮合并状态追踪器 */
   mergeTracker?: RunBaseMergeTracker
   /** Prompt 模式审核 pass 后的即时合入回调（MCP 模式在 submitReview 工具内即时触发） */
@@ -1135,33 +1145,16 @@ export async function runDelegationLoop(
     }
     if (!tailChildren.size) return
     // 等待收编单全部终态（提前建的单可能早已完成，等待即刻通过）
-    const tailIds = [...tailChildren.keys()]
-    const tailLiveCount = () => tailIds.filter((id) => !isChildSettled(id)).length
-    let liveCount = tailLiveCount()
-    const waitingForTail = active() && liveCount > 0
-    if (waitingForTail) ctx.onWaitStart?.({ reason: 'delegating', waitingCount: liveCount })
-    const tailWait = new Promise<void>((resolve) => {
-      const check = () => {
-        if (!active() || [...tailChildren.keys()].every(isChildSettled)) resolve()
-        else {
-          if (waitingForTail) {
-            const nextLive = tailLiveCount()
-            if (nextLive !== liveCount) {
-              liveCount = nextLive
-              ctx.onWaitStart?.({ reason: 'delegating', waitingCount: liveCount })
-            }
-          }
-          setTimeout(check, 1500)
-        }
-      }
-      check()
-    })
-    try {
-      await tailWait
-    } finally {
-      if (waitingForTail) ctx.onWaitEnd?.()
-    }
+    const tailExit = await waitForChildTasks({
+      ids: () => [...tailChildren.keys()],
+      get: (id) => store.get(id),
+      isSettled: (child) => isChildSettled(child.id),
+      active,
+      onWaiting: (live) => (live > 0 ? ctx.onWaitStart?.({ reason: 'delegating', waitingCount: live }) : ctx.onWaitEnd?.())
+    }, { pollMs: 1500 })
     if (!active()) return
+    // 触顶：仍未终态的收编单下方自然跳过、不回灌；它们仍带来源运行与未送达标记，领队下次被唤起时进恢复对账
+    if (tailExit === 'capped') note('⚠ 等待收编单已超过等待上限：仍未终态的子单本轮不回灌，保留未送达标记；领队下次被唤起时按状态对账')
     // 队员改动落盘（multica「nothing silently discarded」，与主循环同规）；落盘失败同样
     // 具名时间线注记 + 报告标记（收编回灌的正文组装在下方带 commitLossNote），绝不静默
     const tailCommitLosses = new Map<string, string>()
@@ -1186,7 +1179,8 @@ export async function runDelegationLoop(
     let seq = deliveredReportSeq
     for (const [id, call] of tailChildren) {
       const c = store.get(id)
-      if (!c || (c.status !== 'done' && c.status !== 'failed' && c.status !== 'cancelled')) continue
+      // 仍在自动重试退避里的 failed 不算终局，不按失败上报
+      if (!c || !isChildSettled(id)) continue
       seq++
       tailSeq.set(id, seq)
       reportedChildren.set(id, c)
@@ -1325,7 +1319,8 @@ export async function runDelegationLoop(
       if (!active()) return
       if (!turn.ok) throw new Error(turn.error || '预算收尾回灌失败')
       acknowledgeRejections(rideAlong.length)
-      runner.acknowledgeDelegateReceipts?.(taskId, runId, [...tailChildren.keys()])
+      // 只确认本轮真正进了报告的子单：触顶时仍在跑的收编单保留未送达标记，结果出来后再回灌
+      runner.acknowledgeDelegateReceipts?.(taskId, runId, [...tailSeq.keys()])
       const mcpActions = isMcp ? ctx.drainMcpRoundActions?.() : undefined
       for (const r of mcpActions?.reviews ?? []) reviewVerdicts.set(r.childId, { verdict: r.verdict, ...(r.note ? { note: r.note } : {}) })
       if (!isMcp) {
@@ -1418,6 +1413,13 @@ export async function runDelegationLoop(
         finalResponse = councilTurn.response ?? finalResponse
         continue
       }
+      const consultTurn = await ctx.resolvePendingConsults?.()
+      if (consultTurn?.handled) {
+        if (!active()) return abandoned()
+        scanTexts = [consultTurn.delegationText ?? '', consultTurn.response ?? '']
+        finalResponse = consultTurn.response ?? finalResponse
+        continue
+      }
       // 零新单但仍有未汇报的在途单：不退出、不计轮，直接进入下方等待
       if (!pendingChildren.size) break
     }
@@ -1488,42 +1490,25 @@ export async function runDelegationLoop(
     }
 
     // ---- 等待在途子单（提前失败返回状态机）----
-    // 500ms 轮询 pendingChildren（含本批新单与此前尚未汇报的在途单）。唤醒条件：
-    // ① 全部终态 → 完整回灌；② 任一单 failed 且仍有在途 → 只把失败单提前回灌；
-    // ③ 运行已不再归属本循环 → active() 早退。
+    // 统一子任务等待原语（execution/child-wait）等 pendingChildren（含本批新单与此前尚未汇报的在途单）。
+    // 唤醒条件：① 全部终态 → 完整回灌；② 任一单 failed 且仍有在途 → 只把失败单提前回灌；
+    // ③ 等待触顶 → 不回灌未终态单，留痕后收场（它们仍带来源运行与未送达标记，领队下次被唤起时进恢复对账）；
+    // ④ 运行已不再归属本循环 → abandoned 早退。
     let deliverIds: string[] = []
     let isEarlyFailureReturn = false
-    const waitIds = [...pendingChildren.keys()]
-    const waitingForChildren = active() && waitIds.length > 0
-      && !waitIds.every(isChildSettled)
-      && !waitIds.some(isSettledFailure)
-    let liveCount = waitingForChildren ? waitIds.filter((id) => !isChildSettled(id)).length : 0
-    if (waitingForChildren) ctx.onWaitStart?.({ reason: 'delegating', waitingCount: liveCount })
-    const pendingWait = new Promise<void>((resolve) => {
-      const check = () => {
-        const pendingIds = [...pendingChildren.keys()]
-        if (!active() || !pendingIds.length
-          || pendingIds.every(isChildSettled)
-          || pendingIds.some(isSettledFailure)) resolve()
-        else {
-          if (waitingForChildren) {
-            const nextLive = pendingIds.filter((id) => !isChildSettled(id)).length
-            if (nextLive !== liveCount) {
-              liveCount = nextLive
-              ctx.onWaitStart?.({ reason: 'delegating', waitingCount: liveCount })
-            }
-          }
-          setTimeout(check, 500)
-        }
-      }
-      check()
+    const waitExit = await waitForChildTasks({
+      ids: () => [...pendingChildren.keys()],
+      get: (id) => store.get(id),
+      isSettled: (child) => isChildSettled(child.id),
+      wakeIf: (ids) => ids.some(isSettledFailure),
+      active,
+      onWaiting: (live) => (live > 0 ? ctx.onWaitStart?.({ reason: 'delegating', waitingCount: live }) : ctx.onWaitEnd?.())
     })
-    try {
-      await pendingWait
-    } finally {
-      if (waitingForChildren) ctx.onWaitEnd?.()
-    }
     if (!active()) return abandoned()
+    if (waitExit === 'capped') {
+      note(`⚠ 等待在途派单已超过上限（${Math.round(waitTotalCapMs() / 60_000)} 分钟）：仍有 ${pendingChildren.size} 个在途派单未汇报，保留未送达标记；领队下次被唤起时会看到它们的状态对账`)
+      break
+    }
     {
       const pendingIds = [...pendingChildren.keys()]
       const allTerminal = pendingIds.every(isChildSettled)
@@ -1867,7 +1852,7 @@ export async function runDelegationLoop(
         const comment = ctx.addIssueComment?.(issueId, undeliveredReportComment(excerpts)) ?? null
         if (!comment) note(`⚠ Issue 评论未送达（Issue 不存在），队员报告摘要转投任务时间线：\n${excerpts}`)
       }
-      if (pendingChildren.size) note(`仍有 ${pendingChildren.size} 个在途派单未汇报，其结果将在全部终态后统一回灌`)
+      if (pendingChildren.size) note(`仍有 ${pendingChildren.size} 个在途派单未汇报，保留未送达标记；领队下次被唤起时会看到它们的状态对账`)
       break
     }
   }

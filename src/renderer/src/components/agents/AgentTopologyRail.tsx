@@ -1,0 +1,146 @@
+import type { AgentInfo, ApiPresetInfo } from '../../api'
+import { isSystemAgent } from '../../../../shared/triage'
+import { THINKING_LABELS } from './constants'
+
+export interface AgentTopologyRailProps {
+  draft: AgentInfo
+  allAgents: AgentInfo[]
+  preset?: ApiPresetInfo
+}
+
+export function AgentTopologyRail({ draft, allAgents, preset }: AgentTopologyRailProps) {
+  const isSys = isSystemAgent(draft)
+  const thinkLabel = draft.thinking ? (THINKING_LABELS[draft.thinking] ?? draft.thinking) : '默认'
+  const byId = new Map(allAgents.map((a) => [a.id, a]))
+
+  const outboundSubs = (draft.subordinates ?? [])
+    .map((id) => byId.get(id))
+    .filter((a): a is AgentInfo => Boolean(a))
+  const outboundCons = (draft.consultants ?? [])
+    .map((id) => byId.get(id))
+    .filter((a): a is AgentInfo => Boolean(a))
+  const inboundLeaders = allAgents.filter(
+    (a) => a.id !== draft.id && !isSystemAgent(a) && (a.subordinates ?? []).includes(draft.id)
+  )
+  const inboundConsult = allAgents.filter(
+    (a) => a.id !== draft.id && !isSystemAgent(a) && (a.consultants ?? []).includes(draft.id)
+  )
+
+  return (
+    <>
+      {/* 实时名片预览 */}
+      <div className="as-rail-card">
+        <div className="as-rail-title">
+          <span>名片实时预览</span>
+          <span className="as-live-dot">● 同步</span>
+        </div>
+
+        <div className="as-preview-head">
+          <div className="as-avatar-lg" style={{ background: draft.color }}>
+            {(draft.name.trim() || '?').slice(0, 1)}
+          </div>
+          <div className="as-preview-id">
+            <div className="as-preview-name">{draft.name.trim() || '未命名 Agent'}</div>
+            <div className="as-preview-role">{draft.role?.trim() || '未设定位'}</div>
+          </div>
+        </div>
+
+        <div className="tm-engine-strip as-preview-strip">
+          <span className="tm-eng-chip"><strong>{draft.backend}</strong></span>
+          <span className="tm-eng-sep">·</span>
+          <span className="tm-eng-chip tm-mono">{draft.model?.trim() || '平台默认'}</span>
+          <span className="tm-eng-sep">·</span>
+          <span className="tm-eng-chip">思考 <strong>{thinkLabel}</strong></span>
+          {preset && (
+            <>
+              <span className="tm-eng-sep">·</span>
+              <span className="tm-eng-chip">预设 <strong>{preset.name}</strong></span>
+            </>
+          )}
+          {!isSys && draft.sharedWorkspace && (
+            <>
+              <span className="tm-eng-sep">·</span>
+              <span className="tm-eng-chip is-readonly">共享只读</span>
+            </>
+          )}
+        </div>
+
+        <p className="as-preview-note">{draft.note?.trim() || '（暂无列表简介）'}</p>
+      </div>
+
+      {/* 双向协作拓扑微图（非系统内置角色展示） */}
+      {!isSys && (
+        <div className="as-rail-card">
+          <div className="as-rail-title">
+            <span>双向关系拓扑</span>
+          </div>
+          <div className="as-topo-box">
+            <div className="as-topo-row">
+              <span className="as-topo-dir">⚡ 我可驱使</span>
+              <div className="as-topo-nodes">
+                {outboundSubs.length > 0 ? (
+                  outboundSubs.map((a) => (
+                    <span key={a.id} className="as-topo-node">
+                      <span className="tm-rel-dot" style={{ background: a.color }} />
+                      {a.name}
+                    </span>
+                  ))
+                ) : (
+                  <span className="tm-rel-empty">无</span>
+                )}
+              </div>
+            </div>
+
+            <div className="as-topo-row">
+              <span className="as-topo-dir">💬 我可咨询</span>
+              <div className="as-topo-nodes">
+                {outboundCons.length > 0 ? (
+                  outboundCons.map((a) => (
+                    <span key={a.id} className="as-topo-node is-con">
+                      <span className="tm-rel-dot" style={{ background: a.color }} />
+                      {a.name}
+                    </span>
+                  ))
+                ) : (
+                  <span className="tm-rel-empty">无</span>
+                )}
+              </div>
+            </div>
+
+            <div className="as-topo-row">
+              <span className="as-topo-dir">← 谁驱使我</span>
+              <div className="as-topo-nodes">
+                {inboundLeaders.length > 0 ? (
+                  inboundLeaders.map((a) => (
+                    <span key={a.id} className="as-topo-node">
+                      <span className="tm-rel-dot" style={{ background: a.color }} />
+                      {a.name}
+                    </span>
+                  ))
+                ) : (
+                  <span className="tm-rel-empty">暂无</span>
+                )}
+              </div>
+            </div>
+
+            <div className="as-topo-row">
+              <span className="as-topo-dir">← 谁咨询我</span>
+              <div className="as-topo-nodes">
+                {inboundConsult.length > 0 ? (
+                  inboundConsult.map((a) => (
+                    <span key={a.id} className="as-topo-node is-con">
+                      <span className="tm-rel-dot" style={{ background: a.color }} />
+                      {a.name}
+                    </span>
+                  ))
+                ) : (
+                  <span className="tm-rel-empty">暂无</span>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  )
+}

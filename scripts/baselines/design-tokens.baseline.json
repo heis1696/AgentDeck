@@ -18,33 +18,14 @@
     "color-hardcoded": "硬编码色值（#hex / rgb() / rgba() / hsl() / hsla()）——改用 tokens.css 令牌",
     "font-size-raw-px": "非令牌 font-size 裸 px——改用 var(--text-micro/caption/label/body/title-sm/title)"
   },
-  "generatedAt": "2026-11-29T08:36:01.780Z",
+  "generatedAt": "2026-12-15T10:11:34.935Z",
   "summary": {
-    "files": 103,
-    "scanned": 102,
-    "css": 16,
-    "code": 87,
-    "violations": 2,
-    "byRule": {
-      "color-hardcoded": 2
-    }
+    "files": 171,
+    "scanned": 170,
+    "css": 25,
+    "code": 146,
+    "violations": 0,
+    "byRule": {}
   },
-  "entries": [
-    {
-      "key": "b6758da4b6ace020",
-      "rule": "color-hardcoded",
-      "file": "src/renderer/src/components/AgentsView.tsx",
-      "line": 256,
-      "match": "#4f8cff",
-      "text": "canWriteAgents && setEditing({ id: `ag_${Date.now().toString(36)}`, name: '', backend: 'zcode', color: '#4f8cff', note: '', role: '', systemPrompt: '', subordin"
-    },
-    {
-      "key": "28ca253be6c2fe61",
-      "rule": "color-hardcoded",
-      "file": "src/renderer/src/components/AgentsView.tsx",
-      "line": 311,
-      "match": "#4f8cff",
-      "text": "color: draftPicked.color ? d.color : '#4f8cff',"
-    }
-  ]
+  "entries": []
 }

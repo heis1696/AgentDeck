@@ -21,6 +21,7 @@ import { QuickCreateModal } from './components/QuickCreateModal'
 import { ToastHost } from './ui/Toasts'
 import { ConfirmHost } from './ui/Confirm'
 import { TriageBar } from './ui/TriageBar'
+import { ConsultConfirmBar } from './ui/ConsultConfirmBar'
 import { Palette, type PaletteCommand } from './ui/Palette'
 import { PageHeader } from './ui/PageHeader'
 import { ui, rootTabsOf, UI_VIEWS, type UiView } from './ui/interaction-center'
@@ -384,7 +385,7 @@ export function App() {
       : selected ? <TaskDetail task={selected} tasks={tasks} onSelect={openTask} /> : null
 
   return <div className="app" data-view={view} data-platform={platform}>
-    <ToastHost /><ConfirmHost /><TriageBar /><Palette open={paletteOpen} onClose={() => ui.palette.close()} commands={commands} />
+    <ToastHost /><ConfirmHost /><div className="floating-confirm-stack"><TriageBar /><ConsultConfirmBar /></div><Palette open={paletteOpen} onClose={() => ui.palette.close()} commands={commands} />
     <QuickCreateModal
       open={quickCreateOpen}
       onClose={() => ui.quickCreate.close()}

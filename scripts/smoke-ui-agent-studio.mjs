@@ -1,0 +1,301 @@
+// Agent 管理主页与全页 AgentStudio 设计工作台专项 UI 冒烟：
+// 覆盖：分段 Tab / KPI / 角色筛选、全页工作台 4 卡、sharedWorkspace 显式开关、
+//       subordinates & consultants 双栏并行配置与重叠提示、右侧实时名片/双向拓扑、
+//       内嵌锻造师打磨回填与修订历史回滚、系统内置角色视图裁剪、删除级联清理引用。
+import assert from 'node:assert/strict'
+import path from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { build } from 'esbuild'
+import { JSDOM } from 'jsdom'
+
+const root = path.resolve(import.meta.dirname, '..')
+const dom = new JSDOM('<!doctype html><div id="app"></div>', { url: 'http://localhost', pretendToBeVisual: true })
+const { window } = dom
+for (const key of [
+  'document',
+  'HTMLElement',
+  'HTMLInputElement',
+  'HTMLTextAreaElement',
+  'HTMLSelectElement',
+  'HTMLButtonElement',
+  'Node',
+  'Element',
+  'Event',
+  'MouseEvent',
+  'KeyboardEvent',
+  'FocusEvent',
+  'localStorage'
+]) {
+  globalThis[key] = window[key]
+}
+globalThis.window = window
+globalThis.getComputedStyle = window.getComputedStyle.bind(window)
+globalThis.requestAnimationFrame = window.requestAnimationFrame.bind(window)
+globalThis.cancelAnimationFrame = window.cancelAnimationFrame.bind(window)
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+window.matchMedia = (media) => ({ matches: false, media, addEventListener() {}, removeEventListener() {} })
+window.HTMLElement.prototype.getClientRects = function () { return [{ width: 100, height: 24 }] }
+
+const outfile = path.join(root, 'out/smoke-ui-agent-studio.cjs')
+await build({
+  stdin: {
+    contents: "import './scripts/fixtures/ui-visual-bridge'; export { act, createElement, Fragment } from 'react'; export { createRoot } from 'react-dom/client'; export { AgentsView } from './src/renderer/src/components/AgentsView'; export { ConfirmHost } from './src/renderer/src/ui/Confirm';",
+    resolveDir: root,
+    loader: 'tsx'
+  },
+  outfile,
+  bundle: true,
+  platform: 'node',
+  format: 'cjs',
+  jsx: 'automatic',
+  external: ['react', 'react/jsx-runtime', 'react-dom', 'react-dom/client', 'lucide-react'],
+  logLevel: 'silent'
+})
+
+const { act, createElement, Fragment, createRoot, AgentsView, ConfirmHost } = await import(pathToFileURL(outfile).href)
+const api = window.agentdeck
+const host = document.getElementById('app')
+let reactRoot = null
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+const click = (node) => act(async () => {
+  assert(node, 'click target exists')
+  node.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }))
+  await sleep(10)
+})
+const fill = (node, value) => act(async () => {
+  assert(node, 'fill target exists')
+  const proto = node.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype
+  Object.getOwnPropertyDescriptor(proto, 'value').set.call(node, value)
+  node.dispatchEvent(new window.Event('input', { bubbles: true }))
+  await sleep(10)
+})
+
+const seedAgents = () => [
+  {
+    id: 'ag_lead',
+    name: 'Antigravity',
+    role: '开发领队',
+    backend: 'agy',
+    model: 'gemini-2.5-pro',
+    thinking: 'xhigh',
+    color: '#5c72f5',
+    subordinates: ['ag_worker'],
+    consultants: ['ag_advisor'],
+    sharedWorkspace: false,
+    systemPrompt: '你是开发领队。\n把控整体交付质量。',
+    note: '统筹与拆解'
+  },
+  {
+    id: 'ag_worker',
+    name: 'Codex',
+    role: '全栈开发',
+    backend: 'codex',
+    model: 'gpt-5.4',
+    thinking: 'high',
+    color: '#0ea5e9',
+    subordinates: [],
+    consultants: ['ag_lead'],
+    sharedWorkspace: false,
+    systemPrompt: '系统实现专家',
+    note: '复杂后端实现'
+  },
+  {
+    id: 'ag_advisor',
+    name: '审码判官',
+    role: '代码审查专员',
+    backend: 'claude',
+    model: 'sonnet-4.6',
+    thinking: 'high',
+    color: '#f59e0b',
+    subordinates: [],
+    consultants: [],
+    sharedWorkspace: true,
+    derivedFrom: 'ag_worker',
+    locked: true,
+    systemPrompt: '只读审码',
+    note: '只读代码审查'
+  },
+  {
+    id: 'ag_forge',
+    name: '锻造师',
+    role: '锻造师',
+    backend: 'claude',
+    model: 'sonnet-4.6',
+    thinking: 'medium',
+    color: '#8b5cf6'
+  }
+]
+
+let currentAgents = seedAgents()
+const savedSnapshots = []
+let revisionCalls = 0
+let rollbackCalled = false
+
+api.agents.list = async () => currentAgents.map((a) => ({ ...a }))
+api.agents.save = async (list) => {
+  savedSnapshots.push(list)
+  currentAgents = list.map((a) => ({ ...a }))
+  return currentAgents
+}
+api.agents.models = async () => ({ source: 'catalog', default: 'gemini-2.5-pro', models: ['gemini-2.5-pro', 'gemini-2.5-flash'] })
+api.agents.reviews = async () => ({
+  ok: true,
+  summaries: {
+    ag_lead: {
+      total: 10,
+      passed: 9,
+      failed: 1,
+      passRate: 0.9,
+      highFailureAlert: false,
+      recentFailures: [{ ts: Date.now(), childTitle: '子单 #12', note: '提交前请跑设计令牌检查' }]
+    }
+  }
+})
+api.agents.improve = async (_id, _feedback) => ({
+  ok: true,
+  outcome: {
+    changes: ['强调了设计令牌检查纪律'],
+    draft: {
+      name: 'Antigravity',
+      role: '开发领队 · 架构统筹',
+      systemPrompt: '你是开发领队。\n把控整体交付质量与设计令牌检查。',
+      note: '统筹与拆解',
+      color: '#5c72f5',
+      model: 'gemini-2.5-pro'
+    }
+  }
+})
+api.agents.revisions = async () => {
+  revisionCalls++
+  return {
+    ok: true,
+    revisions: [
+      {
+        id: 'rev_1',
+        ts: Date.now() - 60_000,
+        actor: { kind: 'user', label: '用户' },
+        reason: '新增审码专员',
+        before: { name: 'Antigravity', role: '旧领队定位', systemPrompt: '旧提示词' }
+      }
+    ]
+  }
+}
+api.agents.rollback = async (agentId, revId) => {
+  rollbackCalled = revId === 'rev_1'
+  currentAgents = currentAgents.map((a) => (a.id === agentId ? { ...a, role: '旧领队定位' } : a))
+  return { ok: true, agents: currentAgents }
+}
+api.presets.list = async () => [{ id: 'p1', name: '智谱官方', baseURL: 'https://api.z.ai', apiKey: 'sk-test-9999', protocol: 'anthropic', createdAt: 1 }]
+api.presets.models = async () => ({ source: 'catalog', models: ['glm-5', 'glm-4.5-air'] })
+
+try {
+  await act(async () => {
+    reactRoot = createRoot(host)
+    reactRoot.render(createElement(Fragment, null, createElement(AgentsView), createElement(ConfirmHost)))
+    await sleep(30)
+  })
+
+  // 1. 主页 KPI、分段 Tab、双行关系卡与角色筛选
+  const kpiVals = [...host.querySelectorAll('.tm-kpi-val')].map((n) => n.textContent)
+  assert.deepEqual(kpiVals, ['1', '2', '2', '1'], 'KPI 统计：1 领队 / 2 已配咨询 / 2 底座 / 1 派生分身')
+  assert.equal(host.querySelectorAll('.tm-section:first-of-type .tm-card').length, 3, '团队编制展示 3 名执行 Agent')
+
+  const consultPill = [...host.querySelectorAll('.tm-filter-pill')].find((b) => b.textContent.includes('已配咨询'))
+  await click(consultPill)
+  assert.equal(host.querySelectorAll('.tm-section:first-of-type .tm-card').length, 2, '按已配咨询筛选出 2 名 Agent')
+
+  const readonlyPill = [...host.querySelectorAll('.tm-filter-pill')].find((b) => b.textContent.includes('只读专员'))
+  await click(readonlyPill)
+  assert.equal(host.querySelectorAll('.tm-section:first-of-type .tm-card').length, 1, '按只读专员筛选出审码判官')
+  assert(host.querySelector('.tm-section:first-of-type .tm-card').textContent.includes('审码判官'))
+
+  const allPill = [...host.querySelectorAll('.tm-filter-pill')].find((b) => b.textContent.startsWith('全部'))
+  await click(allPill)
+
+  // 2. 点击 Antigravity 卡片切入全页 AgentStudio
+  const leadCard = [...host.querySelectorAll('.tm-section:first-of-type .tm-card')].find((c) => c.querySelector('.tm-name')?.textContent === 'Antigravity')
+  await click(leadCard)
+  assert(host.querySelector('.as-studio.dialog'), '切入全页 AgentStudio 工作台')
+  assert.equal(host.querySelectorAll('.as-card').length, 4, '左侧渲染 4 张结构化设计卡')
+
+  // 显式只读共享工作区开关必须直显并可切换
+  const sharedSwitch = host.querySelector('button[aria-label="切换只读共享工作区"]')
+  assert(sharedSwitch, '工作台显式渲染 sharedWorkspace 开关')
+  assert.equal(sharedSwitch.getAttribute('aria-checked'), 'false')
+  await click(sharedSwitch)
+  assert.equal(sharedSwitch.getAttribute('aria-checked'), 'true', 'sharedWorkspace 开关成功切为开启')
+  assert(host.querySelector('.as-dirty-dot'), '修改后顶部亮出未保存状态提示')
+
+  // 双栏协作关系：在可咨询专员栏勾选 Codex（同时也是队员）→ 出现「同为队员 / 同为专员」重叠标注
+  const consultPanel = host.querySelector('.as-rel-panel.is-consult')
+  const codexConsultBtn = [...consultPanel.querySelectorAll('.as-cand-item')].find((b) => b.textContent.includes('Codex'))
+  await click(codexConsultBtn)
+  assert(codexConsultBtn.classList.contains('is-picked-con'), 'Codex 加入可咨询专员列表')
+  assert(codexConsultBtn.textContent.includes('同为队员'), '重叠成员标注「同为队员」')
+  const subPanel = host.querySelector('.as-rel-panel:not(.is-consult)')
+  const codexSubBtn = [...subPanel.querySelectorAll('.as-cand-item')].find((b) => b.textContent.includes('Codex'))
+  assert(codexSubBtn.textContent.includes('同为专员'), '左侧同步标注「同为专员」')
+
+  // 右侧双向拓扑实时同步：我可咨询包含 Codex + 审码判官，谁咨询我包含 Codex
+  const topoText = host.querySelector('.as-topo-box').textContent
+  assert(topoText.includes('Codex') && topoText.includes('审码判官'), '双向拓扑实时同步出站与入站关系')
+
+  // 3. 右侧内嵌辅助三合一 Tabs：审核战绩 -> 一键填入打磨 -> 生成 Diff -> 回填表单
+  const reviewsTab = [...host.querySelectorAll('.as-rail-tab')].find((b) => b.textContent.includes('审核战绩'))
+  await click(reviewsTab)
+  assert(host.textContent.includes('90% (9/10)'), '审核战绩页显示通过率')
+  const fillFailureBtn = [...host.querySelectorAll('.as-link-btn')].find((b) => b.textContent.includes('一键填入打磨'))
+  await click(fillFailureBtn)
+  const diffBtn = [...host.querySelectorAll('.as-rail-pane button')].find((b) => b.textContent.includes('生成字段 Diff'))
+  await click(diffBtn)
+  assert(host.querySelector('.as-diff-preview'), '锻造师返回字段级 Diff 预览')
+  const applyDraftBtn = [...host.querySelectorAll('.as-diff-foot button')].find((b) => b.textContent.includes('回填表单'))
+  await click(applyDraftBtn)
+  assert(host.querySelector('.as-prompt-editor').value.includes('设计令牌检查'), '勾选改动回填进提示词编辑器')
+
+  // 保存配置并验证落盘数据包含 sharedWorkspace: true 与 consultants: ['ag_advisor', 'ag_worker']
+  const saveBtn = host.querySelector('.as-topbar-actions .primary')
+  await click(saveBtn)
+  assert.equal(host.querySelector('.as-studio'), null, '保存后返回列表主页')
+  const savedLead = savedSnapshots.at(-1).find((a) => a.id === 'ag_lead')
+  assert.equal(savedLead.sharedWorkspace, true, '保存透传 sharedWorkspace=true')
+  assert.deepEqual(savedLead.consultants, ['ag_advisor', 'ag_worker'], '保存透传完整 consultants 列表')
+  assert.equal(savedLead.role, '开发领队 · 架构统筹', '保存包含锻造师回填的角色字段')
+
+  // 4. 修订历史回滚联调
+  const leadCardAfter = [...host.querySelectorAll('.tm-section:first-of-type .tm-card')].find((c) => c.querySelector('.tm-name')?.textContent === 'Antigravity')
+  const historyBtn = leadCardAfter.querySelector('button[title="修订历史与回滚"]')
+  await click(historyBtn)
+  assert(revisionCalls >= 1, '从卡片直达工作台修订历史 Tab 并加载快照')
+  const rollbackBtn = [...host.querySelectorAll('.as-rev-actions button')].find((b) => b.textContent.includes('回滚至此版'))
+  await click(rollbackBtn)
+  assert.equal(rollbackCalled, true, '触发修订历史回滚')
+  assert.equal(host.querySelector('.as-preview-role').textContent, '旧领队定位', '回滚后工作台实时刷新为历史快照')
+  await click(host.querySelector('.as-crumb button'))
+
+  // 5. 系统内置引擎编辑视图裁剪（隐藏关系配置、sharedWorkspace 与辅助 Rail）
+  const sysTab = [...host.querySelectorAll('.tm-seg-tab')].find((b) => b.textContent.includes('系统引擎'))
+  await click(sysTab)
+  const forgeCard = host.querySelector('.tm-system-section .tm-card')
+  await click(forgeCard)
+  assert.equal(host.querySelector('button[aria-label="切换只读共享工作区"]'), null, '系统引擎隐藏 sharedWorkspace 开关')
+  assert.equal(host.querySelector('.as-rel-columns'), null, '系统引擎隐藏协作关系配置')
+  assert(host.querySelector('.as-system-callout'), '系统引擎展示专属技能说明卡')
+  await click(host.querySelector('.as-crumb button'))
+
+  // 6. 删除 Agent 级联清理其他 Agent 的 subordinates 与 consultants 引用
+  const teamTab = [...host.querySelectorAll('.tm-seg-tab')].find((b) => b.textContent.includes('团队编制'))
+  await click(teamTab)
+  const advisorCard = [...host.querySelectorAll('.tm-section:first-of-type .tm-card')].find((c) => c.querySelector('.tm-name')?.textContent === '审码判官')
+  await click(advisorCard.querySelector('.tm-act-danger'))
+  assert(host.querySelector('.confirm-dialog').textContent.includes('1 个 Agent'), '删除确认明确告知将被清理的引用数')
+  await click(host.querySelector('.confirm-dialog .btn.danger'))
+  const leadAfterDelete = savedSnapshots.at(-1).find((a) => a.id === 'ag_lead')
+  assert.deepEqual(leadAfterDelete.consultants, ['ag_worker'], '删除审码判官后级联清理了领队的 consultants 引用')
+
+  console.log('AGENT STUDIO UI SMOKE PASSED')
+} finally {
+  if (host.hasChildNodes()) await act(async () => reactRoot?.unmount())
+  dom.window.close()
+}

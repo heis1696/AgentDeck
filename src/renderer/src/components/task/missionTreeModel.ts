@@ -1,9 +1,10 @@
+import type { ConsultRecord } from '../../../../shared/consult'
 import type { InnerCouncilRecord } from '../../../../shared/inner-council'
 import type { Meeting } from '../../../../shared/meeting'
 import type { Task } from '../../../../shared/types'
 import { isSuspendedRunning, SUSPENDED_RUNNING_LABEL } from '../../labels'
 
-export type MissionNodeKind = 'task' | 'round' | 'council' | 'council_member' | 'meeting'
+export type MissionNodeKind = 'task' | 'round' | 'council' | 'council_member' | 'consult' | 'meeting'
 
 export interface MissionTreeNode {
   id: string
@@ -14,6 +15,7 @@ export interface MissionTreeNode {
   suspended?: boolean
   taskId?: string
   councilId?: string
+  consultId?: string
   meetingId?: string
   depth: number
   children: MissionTreeNode[]
@@ -72,11 +74,12 @@ export function buildMissionTree(
   rootTask: Task,
   tasks: readonly Task[],
   councils: readonly InnerCouncilRecord[],
-  attachedMeetings: readonly Meeting[]
+  attachedMeetings: readonly Meeting[],
+  consults: readonly ConsultRecord[] = []
 ): MissionTreeNode {
   const byParent = new Map<string, Task[]>()
   for (const item of tasks) {
-    if (!item.parentTaskId || item.council || item.officeAgentId || item.meetingTaskRole === 'member' || item.meetingTaskRole === 'investigation') continue
+    if (!item.parentTaskId || item.council || item.consult || item.officeAgentId || item.meetingTaskRole === 'member' || item.meetingTaskRole === 'investigation') continue
     const list = byParent.get(item.parentTaskId) ?? []
     list.push(item)
     byParent.set(item.parentTaskId, list)
@@ -86,6 +89,12 @@ export function buildMissionTree(
     const list = councilsByParent.get(council.parentTaskId) ?? []
     list.push(council)
     councilsByParent.set(council.parentTaskId, list)
+  }
+  const consultsByParent = new Map<string, ConsultRecord[]>()
+  for (const consult of consults) {
+    const list = consultsByParent.get(consult.parentTaskId) ?? []
+    list.push(consult)
+    consultsByParent.set(consult.parentTaskId, list)
   }
 
   const visited = new Set<string>()
@@ -120,6 +129,42 @@ export function buildMissionTree(
         depth: depth + 1,
         children: memberNodes,
         parentId: task.id
+      })
+    }
+
+    const nodeConsults = (consultsByParent.get(task.id) ?? []).slice().sort((a, b) => a.createdAt - b.createdAt)
+    for (const consult of nodeConsults) {
+      const consultNodeId = `consult:${consult.id}`
+      const normalizedStatus = consult.status === 'pending_confirm'
+        ? 'queued'
+        : consult.status === 'rejected'
+          ? 'cancelled'
+          : consult.status
+      const statusHint = consult.status === 'pending_confirm'
+        ? '待确认'
+        : consult.status === 'running'
+          ? '讨论中'
+          : consult.status === 'done'
+            ? `${consult.rounds.length} 轮 · 已回复`
+            : consult.status === 'rejected'
+              ? '已跳过'
+              : consult.status === 'cancelled'
+                ? '已中止'
+                : '失败'
+      children.push({
+        id: consultNodeId,
+        kind: 'consult',
+        title: `专项咨询 · ${consult.targetAgentName}`,
+        subtitle: `${consult.targetModel || consult.targetBackend} · ${statusHint}`,
+        status: normalizedStatus,
+        consultId: consult.id,
+        ...(consult.childTaskId ? { taskId: consult.childTaskId } : {}),
+        depth: depth + 1,
+        children: [],
+        parentId: task.id,
+        backend: consult.targetBackend,
+        startedAt: consult.createdAt,
+        endedAt: consult.endedAt
       })
     }
 

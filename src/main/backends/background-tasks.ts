@@ -3,6 +3,7 @@
 // - 通用后台任务台账与进展感知（区分「持续产生输出的长跑任务」与「零输出死循环孤儿进程」）
 // - 生成面向 UI 的 TaskBackgroundWait 快照（供 TaskDetail / WorkerPane 实时展示与一键跳过等待）
 import type { BackgroundTaskItem, BackgroundTaskKind, TaskBackgroundWait } from '../../shared/types'
+import { waitTotalCapMs } from '../execution/wait-policy'
 
 /** 等待期看门狗续命间隔：runner 空转看门狗默认 10 分钟无信号即杀，20 秒续命绰绰有余 */
 export function bgKeepaliveMs(): number {
@@ -10,11 +11,9 @@ export function bgKeepaliveMs(): number {
   return Number.isFinite(env) && env > 0 ? env : 20_000
 }
 
-/** 有进展时的等待总上限：默认 4 小时；到点发超时状态并按正常收尾结束本逻辑回合 */
-export function bgWaitCapMs(): number {
-  const env = Number(process.env.AGENTDECK_BG_WAIT_CAP_MS)
-  return Number.isFinite(env) && env > 0 ? env : 4 * 60 * 60 * 1000
-}
+/** 有进展时的等待总上限：默认 4 小时；到点发超时状态并按正常收尾结束本逻辑回合。
+ *  数值与领队等子任务共用 execution/wait-policy（同一兜底口径，不各写一份）。 */
+export const bgWaitCapMs = waitTotalCapMs
 
 /**
  * 静默孤儿后台任务的无进展自动收尾上限：默认 20 分钟（AGENTDECK_BG_STALE_CAP_MS 可覆盖）。

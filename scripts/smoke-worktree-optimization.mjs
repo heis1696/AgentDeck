@@ -314,6 +314,8 @@ try {
   {
     assert.equal(gitOpTimeoutFor(0, 'remove'), 60_000)
     assert.ok(gitOpTimeoutFor(80_000, 'remove') >= 420_000, '⑤ large-repo remove timeout scales with repo size')
+    assert.ok(gitOpTimeoutFor(500, 'remove', 80 * 1024 ** 3) >= 860_000, '⑤ large byte-size repo remove timeout scales with GiB')
+    assert.ok(gitOpTimeoutFor(500, 'merge', 80 * 1024 ** 3) >= 460_000, '⑤ large byte-size repo merge timeout scales with GiB')
     assert.ok(gitOpTimeoutFor(80_000, 'status') > 30_000)
 
     const bigRepo = initRepo('repo-large-hint')
@@ -328,6 +330,7 @@ try {
     assert.equal(await isLargeRepo(bigRepo), true, '⑤ >=10k tracked files triggers isLargeRepo')
     const hint = await inspectLargeRepoHint(bigRepo)
     assert.ok(hint && hint.fileCount >= 10_050 && hint.topDirs.length > 0, `⑤ inspectLargeRepoHint reports fileCount and topDirs: ${JSON.stringify(hint)}`)
+    assert.ok(typeof hint.totalBytes === 'number' && hint.totalBytes > 0, `⑤ inspectLargeRepoHint captures HEAD totalBytes: ${JSON.stringify(hint)}`)
 
     // Sparse miss preserves warm full tree in pool; TTL evicts expired pool entry
     const smallRepo = initRepo('repo-pool-ttl', { 'src/a.ts': '1\n', 'docs/b.md': '2\n' })

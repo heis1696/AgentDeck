@@ -1,6 +1,7 @@
 import { AGENT_THINKING_VALUES, BACKEND_IDS, CHAT_PALETTES, CONCURRENCY_MAX, CONCURRENCY_MIN, MAX_PENDING_FOLLOWUP_CONTENT, THINKING_LEVELS, THINKING_SOURCES, type AgentThinking, type AppSettings, type Automation, type GoalAcceptancePatch, type GoalEvolutionPatch, type GoalPatchProvenance, type IssuePriority, type IssueStatus, type RunTrigger, type TaskStatus, type ThinkingLevel, type ThinkingSource } from '../shared/types'
 import type { GoalCheckpointInput, GoalCreateInput, GoalEvolveInput, IssueCreateInput, IssueForkInput, IssueTransferInput, IssueUpdatePatch, PendingFollowUpAddInput, SendFollowUpNowInput, TaskCreateInput } from '../shared/contracts'
 import type { FamilyNoteAddInput, FamilyNoteDeleteInput, FamilyNoteToggleLockInput, FamilyNoteUpdateInput } from '../shared/family'
+import { CONSULT_MODES, MAX_CONSULT_CONFIRM_SECONDS, MIN_CONSULT_CONFIRM_SECONDS } from '../shared/consult'
 import type { Agent } from './agents'
 import type { ApiPreset } from './presets'
 
@@ -12,7 +13,7 @@ const backendIds = new Set<string>(BACKEND_IDS)
 const thinkingLevels = new Set<string>(THINKING_LEVELS)
 const agentThinkingValues = new Set<string>(AGENT_THINKING_VALUES)
 const thinkingSources = new Set<string>(THINKING_SOURCES)
-const settingsKeys = new Set<keyof AppSettings>(['theme', 'uiFontSize', 'chatPalette', 'zcodePath', 'dshPath', 'nodePath', 'concurrency', 'notifyOnDone', 'mode', 'workerConcurrency', 'sharedDir', 'turnIdleTimeoutMs', 'permissionTimeoutMs', 'triageTimeoutMs', 'maxRetryAttempts', 'retryBackoffMs', 'maxHandoffChain', 'delegateMaxRounds', 'delegateMaxTotalRounds', 'delegateMaxDepth', 'doomLoopThreshold', 'worktreeMaxAgeDays', 'autoMergeToBase', 'consultEnabled', 'maxGlobalClonesPerLeader', 'maxWorkspaceClonesPerLeader', 'maxCouncilsPerTask', 'updateFeedUrl'])
+const settingsKeys = new Set<keyof AppSettings>(['theme', 'uiFontSize', 'chatPalette', 'zcodePath', 'dshPath', 'nodePath', 'concurrency', 'notifyOnDone', 'mode', 'workerConcurrency', 'sharedDir', 'turnIdleTimeoutMs', 'permissionTimeoutMs', 'triageTimeoutMs', 'maxRetryAttempts', 'retryBackoffMs', 'maxHandoffChain', 'delegateMaxRounds', 'delegateMaxTotalRounds', 'delegateMaxDepth', 'doomLoopThreshold', 'worktreeMaxAgeDays', 'autoMergeToBase', 'consultMode', 'consultConfirmSeconds', 'maxConsultsPerTask', 'consultEnabled', 'maxGlobalClonesPerLeader', 'maxWorkspaceClonesPerLeader', 'maxCouncilsPerTask', 'updateFeedUrl'])
 
 /** 调优参数的合法区间：越界直接拒绝，防止手滑值把看门狗/预算打穿 */
 const settingsIntRanges: Partial<Record<keyof AppSettings, [min: number, max: number]>> = {
@@ -28,6 +29,8 @@ const settingsIntRanges: Partial<Record<keyof AppSettings, [min: number, max: nu
   delegateMaxDepth: [1, 10],
   doomLoopThreshold: [2, 100],
   worktreeMaxAgeDays: [1, 365],
+  consultConfirmSeconds: [MIN_CONSULT_CONFIRM_SECONDS, MAX_CONSULT_CONFIRM_SECONDS],
+  maxConsultsPerTask: [0, 10],
   maxGlobalClonesPerLeader: [0, 30],
   maxWorkspaceClonesPerLeader: [0, 20],
   maxCouncilsPerTask: [0, 10]
@@ -426,6 +429,7 @@ export function parseSettingsPatch(value: unknown): Partial<AppSettings> {
   }
   if (input.notifyOnDone !== undefined && typeof input.notifyOnDone !== 'boolean') throw new Error('notifyOnDone 必须是布尔值')
   if (input.autoMergeToBase !== undefined && typeof input.autoMergeToBase !== 'boolean') throw new Error('autoMergeToBase 必须是布尔值')
+  if (input.consultMode !== undefined && !(CONSULT_MODES as readonly string[]).includes(String(input.consultMode))) throw new Error('consultMode 无效')
   if (input.consultEnabled !== undefined && typeof input.consultEnabled !== 'boolean') throw new Error('consultEnabled 必须是布尔值')
   return input as Partial<AppSettings>
 }
@@ -464,16 +468,19 @@ export function parseAgents(value: unknown): Agent[] {
   const ids = new Set<string>()
   return value.map((item, index) => {
     const input = record(item, `agent[${index}]`)
-    assertKeys(input, ['id', 'name', 'backend', 'role', 'systemPrompt', 'subordinates', 'model', 'presetId', 'thinking', 'sharedWorkspace', 'note', 'color', 'derivedFrom', 'ownerLeaderId', 'workspaceKeys', 'locked', 'mutedPrototypes'], `agent[${index}]`)
+    assertKeys(input, ['id', 'name', 'backend', 'role', 'systemPrompt', 'subordinates', 'consultants', 'model', 'presetId', 'thinking', 'thinkingProtocol', 'sharedWorkspace', 'note', 'color', 'derivedFrom', 'ownerLeaderId', 'workspaceKeys', 'locked', 'mutedPrototypes'], `agent[${index}]`)
     const id = stringValue(input.id, `agent[${index}].id`)!
     const backend = stringValue(input.backend, `agent[${index}].backend`)!
     if (ids.has(id)) throw new Error(`agent id 重复: ${id}`)
     if (!backendIds.has(backend)) throw new Error(`agent backend 无效: ${backend}`)
     ids.add(id)
     const subordinates = input.subordinates === undefined ? undefined : stringArrayValue(input.subordinates, `agent[${index}].subordinates`)
+    const consultants = input.consultants === undefined ? undefined : stringArrayValue(input.consultants, `agent[${index}].consultants`)
     const workspaceKeys = input.workspaceKeys === undefined ? undefined : stringArrayValue(input.workspaceKeys, `agent[${index}].workspaceKeys`)
     const mutedPrototypes = input.mutedPrototypes === undefined ? undefined : stringArrayValue(input.mutedPrototypes, `agent[${index}].mutedPrototypes`)
     if (input.locked !== undefined && typeof input.locked !== 'boolean') throw new Error(`agent[${index}].locked 必须是布尔值`)
+    if (input.sharedWorkspace !== undefined && typeof input.sharedWorkspace !== 'boolean') throw new Error(`agent[${index}].sharedWorkspace 必须是布尔值`)
+    const thinkingProtocol = optionalString(input.thinkingProtocol, `agent[${index}].thinkingProtocol`)
     const derivedFrom = optionalString(input.derivedFrom, `agent[${index}].derivedFrom`)
     const ownerLeaderId = optionalString(input.ownerLeaderId, `agent[${index}].ownerLeaderId`)
     return {
@@ -484,9 +491,11 @@ export function parseAgents(value: unknown): Agent[] {
       ...(optionalString(input.role, `agent[${index}].role`) ? { role: optionalString(input.role, `agent[${index}].role`) } : {}),
       ...(optionalString(input.systemPrompt, `agent[${index}].systemPrompt`) ? { systemPrompt: optionalString(input.systemPrompt, `agent[${index}].systemPrompt`) } : {}),
       ...(subordinates ? { subordinates } : {}),
+      ...(consultants ? { consultants } : {}),
       ...(optionalString(input.model, `agent[${index}].model`) ? { model: optionalString(input.model, `agent[${index}].model`) } : {}),
       ...(optionalString(input.presetId, `agent[${index}].presetId`) ? { presetId: optionalString(input.presetId, `agent[${index}].presetId`) } : {}),
       ...(optionalAgentThinking(input.thinking, `agent[${index}].thinking`) ? { thinking: optionalAgentThinking(input.thinking, `agent[${index}].thinking`) } : {}),
+      ...(thinkingProtocol ? { thinkingProtocol } : {}),
       ...(input.sharedWorkspace === true ? { sharedWorkspace: true } : {}),
       ...(optionalString(input.note, `agent[${index}].note`) ? { note: optionalString(input.note, `agent[${index}].note`) } : {}),
       ...(derivedFrom ? { derivedFrom } : {}),

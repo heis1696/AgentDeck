@@ -1,6 +1,8 @@
 import { AlertCircle, ArrowDown, Check, ChevronDown, ChevronRight, ChevronUp, Copy, Search, Terminal, Undo2, X, Zap } from 'lucide-react'
 import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react'
-import { ConsultCard, ContinueCard, CouncilCard, DelegateCard, FamilyNoteChip, FollowUpCard, InvestigateCard, Markdown, RelayConclusionCard, ReviewChip, RoundChip, renderStreamingMarkers } from '../Markdown'
+import { ContinueCard, CouncilCard, DelegateCard, FamilyNoteChip, FollowUpCard, InvestigateCard, Markdown, RelayConclusionCard, ReviewChip, RoundChip, renderStreamingMarkers } from '../Markdown'
+import { ConsultCard } from './ConsultCard'
+import type { ConsultRecord } from '../../../../shared/consult'
 import { bridge, fmtClockTime, fmtDuration, fmtFullTime, fmtTime } from '../../api'
 import { PARKED_QUEUED_LABEL } from '../../labels'
 import type { ProtocolActionData, Task, TaskEvent } from '../../../../shared/types'
@@ -14,8 +16,11 @@ interface TimelineOptions {
   dockRootId?: string
   snapshotOnly: boolean
   childTasks?: readonly Task[]
+  consults?: readonly ConsultRecord[]
+  pinnedSplitId?: string | null
   onFocusNode?: (nodeId: string) => void
   onPinSplit?: (taskId: string, title: string) => void
+  onPinConsultSplit?: (consultId: string, parentTaskId: string, title: string) => void
 }
 
 const TimelineOptionsContext = createContext<TimelineOptions>({ taskId: '', snapshotOnly: false })
@@ -144,7 +149,7 @@ function matchChildForAction(childTasks: readonly Task[] | undefined, prompt: st
 
 /** MCP 结构化协作动作渲染（与 Markdown XML 通道共用同一套特殊卡片/芯片视觉） */
 const ProtocolActionCard = memo(function ProtocolActionCard({ action }: { action: ProtocolActionData }) {
-  const { taskId, dockRootId, childTasks, onFocusNode, onPinSplit } = useContext(TimelineOptionsContext)
+  const { taskId, dockRootId, childTasks, consults, pinnedSplitId, onFocusNode, onPinSplit, onPinConsultSplit } = useContext(TimelineOptionsContext)
   switch (action.kind) {
     case 'ask_user':
       return <div className="uq-history">
@@ -192,15 +197,46 @@ const ProtocolActionCard = memo(function ProtocolActionCard({ action }: { action
     case 'review':
       return <ReviewChip of={action.of} verdict={action.verdict} note={action.note} />
     case 'consult': {
-      const child = matchChildForAction(childTasks, action.prompt, action.to)
+      const lookupId = action.consultId || action.continueConsultId
+      const record = lookupId ? consults?.find((item) => item.id === lookupId) : undefined
+      const child = matchChildForAction(childTasks, action.prompt, action.to, action.childTaskId ?? record?.childTaskId)
+      const handleEnter = record && onFocusNode
+        ? () => onFocusNode(`consult:${record.id}`)
+        : child && onFocusNode
+          ? () => onFocusNode(child.id)
+          : undefined
+      const handleSplit = record
+        ? () => {
+            const title = `咨询 · ${record.targetAgentName}`
+            if (onPinConsultSplit) {
+              onPinConsultSplit(record.id, record.parentTaskId, title)
+              return
+            }
+            const item = {
+              id: `consult:${record.id}`,
+              kind: 'consult' as const,
+              title,
+              payload: { taskId: record.parentTaskId, consultId: record.id }
+            }
+            if (dockRootId) ui.dock.open(item, { rootId: dockRootId })
+            else ui.dock.open(item)
+          }
+        : child && onPinSplit
+          ? () => onPinSplit(child.id, child.title)
+          : undefined
       return (
         <ConsultCard
           to={action.to}
           reason={action.reason}
           prompt={action.prompt}
-          status={child?.status}
-          onEnter={child && onFocusNode ? () => onFocusNode(child.id) : undefined}
-          onSplit={child && onPinSplit ? () => onPinSplit(child.id, child.title) : undefined}
+          consultId={action.consultId}
+          continueConsultId={action.continueConsultId}
+          round={action.round}
+          record={record}
+          fallbackStatus={child?.status}
+          isSplitActive={Boolean(record && pinnedSplitId === `consult:${record.id}`)}
+          onEnter={handleEnter}
+          onSplit={handleSplit}
         />
       )
     }
@@ -552,7 +588,7 @@ function turnSearchText(turn: Turn): string {
  * - 回合窗口化：只渲染最近 WINDOW_STEP 个回合；.turn 带 data-turn-idx（全局索引），
  *   宿主 activeNav 判定以它为准；跳到未渲染回合先扩窗再走宿主 onNavigate。
  */
-export const TurnTimeline = memo(function TurnTimeline({ task, turns, activeNav, following, onFollowLatest, onNavigate, onRewind, logRef, onScroll, dockRootId, snapshotOnly = false, contextLabel, childTasks, onFocusNode, onPinSplit }: { task: Task; turns: Turn[]; activeNav: number; following: boolean; onFollowLatest: () => void; onNavigate: (index: number) => void; onRewind: (index: number) => void; logRef: RefObject<HTMLDivElement>; onScroll: () => void; dockRootId?: string; snapshotOnly?: boolean; contextLabel?: string; childTasks?: readonly Task[]; onFocusNode?: (nodeId: string) => void; onPinSplit?: (taskId: string, title: string) => void }) {
+export const TurnTimeline = memo(function TurnTimeline({ task, turns, activeNav, following, onFollowLatest, onNavigate, onRewind, logRef, onScroll, dockRootId, snapshotOnly = false, contextLabel, childTasks, consults, pinnedSplitId, onFocusNode, onPinSplit, onPinConsultSplit }: { task: Task; turns: Turn[]; activeNav: number; following: boolean; onFollowLatest: () => void; onNavigate: (index: number) => void; onRewind: (index: number) => void; logRef: RefObject<HTMLDivElement>; onScroll: () => void; dockRootId?: string; snapshotOnly?: boolean; contextLabel?: string; childTasks?: readonly Task[]; consults?: readonly ConsultRecord[]; pinnedSplitId?: string | null; onFocusNode?: (nodeId: string) => void; onPinSplit?: (taskId: string, title: string) => void; onPinConsultSplit?: (consultId: string, parentTaskId: string, title: string) => void }) {
   const active = !snapshotOnly && task.status === 'running'
   const [visibleCount, setVisibleCount] = useState(WINDOW_STEP)
   // 切任务/换会话重置窗口：新会话从最近回合起步
@@ -643,8 +679,8 @@ export const TurnTimeline = memo(function TurnTimeline({ task, turns, activeNav,
       ? true
       : !hasStructuredActions
   const contextOptions = useMemo<TimelineOptions>(
-    () => ({ taskId: task.id, dockRootId, snapshotOnly, childTasks, onFocusNode, onPinSplit }),
-    [task.id, dockRootId, snapshotOnly, childTasks, onFocusNode, onPinSplit]
+    () => ({ taskId: task.id, dockRootId, snapshotOnly, childTasks, consults, pinnedSplitId, onFocusNode, onPinSplit, onPinConsultSplit }),
+    [task.id, dockRootId, snapshotOnly, childTasks, consults, pinnedSplitId, onFocusNode, onPinSplit, onPinConsultSplit]
   )
   const gotoMatch = (delta: number) => {
     if (!searchMatches.length) return

@@ -4,6 +4,8 @@
 //                        payload 无 response/usage 字段）；后续 send 同样收尾
 //   send-ack-hang      : 首回合正常收尾；第二个 session/send 既不 ack 也不发任何事件
 //                        （复现响应帧丢失——旧实现会永久悬挂）
+//   long-active-turn   : 首回合正常收尾；第二个 session/send 正常 ack，但事件每 120ms 一条持续流出、
+//                        约 1.3s 后才给终态（回合上限必须按「静默」判停，不得掐断一直在出活的回合）
 //   reasoning-level    : 仿 3.19 注册表对 session/setModel 的档位校验（拒绝文案照抄 zcode.cjs）——
 //                        GLM-5.4 必须带档位（词表 low/high/max）、GLM-5.1 只认 disabled/high、
 //                        GLM-9.9 不存在；每次 setModel 的 model 追加写入 $FAKE_SETMODEL_LOG（设了才写）
@@ -147,6 +149,26 @@ rl.on('line', (line) => {
       sendCount++
       if (scenario === 'send-ack-hang' && sendCount >= 2) return // 不 ack、不吐事件：模拟响应帧丢失
       write({ id: msg.id, result: {} })
+      if (scenario === 'long-active-turn' && sendCount >= 2) {
+        // 事件持续流出的长回合：每 120ms 一条增量，约 1.3s 后才给终态——远超冒烟里缩到 700ms 的回合上限
+        let beats = 0
+        const timer = setInterval(() => {
+          beats++
+          if (beats < 11) {
+            write({ method: 'session/event', params: { type: 'model.streaming', payload: { kind: 'text_delta', delta: `beat ${beats} ` } } })
+            return
+          }
+          clearInterval(timer)
+          write({
+            method: 'session/event',
+            params: {
+              type: 'turn.completed',
+              payload: { kind: 'turn.terminal', status: 'success', resultType: 'finish', durationMs: 1300, tokenCount: 42, toolCallCount: 0 }
+            }
+          })
+        }, 120)
+        return
+      }
       if (scenario === 'permission-choice') {
         write({ id: 'permission-fixture', method: 'interaction/requestPermission', params: {
           toolName: 'Fixture', reason: 'Protocol regression', riskLevel: 'low',

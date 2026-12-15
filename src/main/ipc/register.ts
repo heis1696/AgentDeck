@@ -7,6 +7,7 @@ import { registerGoalIpc } from './goals'
 import { registerGitUiIpc } from './git-ui'
 import { registerMeetingIpc } from './meetings'
 import { registerCouncilIpc } from './councils'
+import { registerConsultIpc } from './consults'
 import { registerIssueIpc } from './issues'
 import { registerSkillsIpc } from './skills'
 import { registerSubscriptionsIpc } from './subscriptions'
@@ -22,6 +23,7 @@ export function registerIpcHandlers(ctx: IpcContext) {
   registerGitUiIpc(ctx)
   registerMeetingIpc(ctx)
   registerCouncilIpc(ctx)
+  registerConsultIpc(ctx)
   registerTaskIpc(ctx)
   registerIssueIpc(ctx)
   registerFamilyNoteIpc(ctx)

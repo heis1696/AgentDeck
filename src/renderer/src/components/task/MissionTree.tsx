@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { BrainCircuit, ChevronDown, ChevronRight, FileCode2, GitFork, MessagesSquare, PanelRight, Target, Waypoints, ChevronsDownUp, ChevronsUpDown } from 'lucide-react'
+import { BrainCircuit, ChevronDown, ChevronRight, FileCode2, GitFork, MessageSquare, MessagesSquare, PanelRight, Target, Waypoints, ChevronsDownUp, ChevronsUpDown } from 'lucide-react'
 import type { Goal, Task } from '../../../../shared/types'
 import { GOAL_STATUS_LABELS, isParkedQueued, PARKED_QUEUED_LABEL, SUSPENDED_RUNNING_LABEL, TASK_STATUS_LABELS } from '../../labels'
 import { countDescendantStats, flattenMissionNodes, type MissionTreeNode, type RelayChainEntry } from './missionTreeModel'
@@ -139,12 +139,16 @@ export const MissionTree = memo(function MissionTree({
     const hasChildren = node.children.length > 0
     const isExpanded = isNodeExpanded(node)
     const isActive = focusedNodeId === node.id
-    const isPinned = pinnedSplitId === node.id || (node.taskId != null && pinnedSplitId === `task:${node.taskId}`) || (node.councilId != null && pinnedSplitId === `council:${node.councilId}`)
-    const canSplit = node.kind === 'task' || node.kind === 'council_member' || node.kind === 'council'
+    const isPinned = pinnedSplitId === node.id
+      || (node.taskId != null && pinnedSplitId === `task:${node.taskId}`)
+      || (node.councilId != null && pinnedSplitId === `council:${node.councilId}`)
+      || (node.consultId != null && pinnedSplitId === `consult:${node.consultId}`)
+    const canSplit = node.kind === 'task' || node.kind === 'council_member' || node.kind === 'council' || node.kind === 'consult'
     const onCaretClick = (event: React.MouseEvent) => { event.stopPropagation(); toggleExpand(node) }
     const icon = node.kind === 'council' ? <BrainCircuit size={13} aria-hidden="true" />
-      : node.kind === 'meeting' ? <MessagesSquare size={13} aria-hidden="true" />
-        : <span className={`dot dot-${node.suspended ? 'suspended' : nodeStatusDot(node.status)}`} aria-hidden="true" />
+      : node.kind === 'consult' ? <MessageSquare size={13} aria-hidden="true" />
+        : node.kind === 'meeting' ? <MessagesSquare size={13} aria-hidden="true" />
+          : <span className={`dot dot-${node.suspended ? 'suspended' : nodeStatusDot(node.status)}`} aria-hidden="true" />
     const stats = node.roundStats
     const roundLabel = stats ? stats.running ? `${stats.running} 跑 · ${stats.done}/${stats.total}`
       : stats.failed ? `${stats.failed} 失败 · ${stats.total}`

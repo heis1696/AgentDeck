@@ -140,10 +140,10 @@ export function sanitizeRuleText(text: unknown, maxChars: number, singleLine = f
 /** 判定条目的 target 是否命中当前 HostRoleKind */
 export function ruleMatchesRole(
   target: RuleTarget,
-  roleKind: 'leader' | 'worker' | 'solo' | 'office' | 'council'
+  roleKind: 'leader' | 'worker' | 'solo' | 'office' | 'council' | 'consult'
 ): boolean {
   if (target === 'all') return true
-  if (roleKind === 'office') return false
+  if (roleKind === 'office' || roleKind === 'consult') return false
   return target === roleKind
 }
 
@@ -152,7 +152,7 @@ export function resolveEffectiveRules(
   globalRules: ReadonlyArray<WorkspaceRuleEntry>,
   workspaceRules: ReadonlyArray<WorkspaceRuleEntry>,
   mutedGlobalIds: ReadonlyArray<string>,
-  roleKind?: 'leader' | 'worker' | 'solo' | 'office' | 'council'
+  roleKind?: 'leader' | 'worker' | 'solo' | 'office' | 'council' | 'consult'
 ): EffectiveWorkspaceRule[] {
   const muted = new Set(mutedGlobalIds)
   const effective: EffectiveWorkspaceRule[] = []

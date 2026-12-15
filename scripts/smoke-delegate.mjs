@@ -3166,6 +3166,95 @@ process.env.AGENTDECK_TURN_IDLE_MS = '60000'
   assert(execSync(`git show ${ibT}:t2.txt`, { cwd: repoT, encoding: 'utf8' }).includes('t2.txt v2'), '场景 T：慢单改动经预算收尾合入集成分支')
 }
 
+// ================= 场景 T2：预算收尾等待触顶——仍在跑的收编单不进报告、也不被盖「已送达」 =================
+// 现场由统一等待原语引入（触顶不再死等）：收尾确认若按收编清单全量盖戳，仍在跑的 B 会被当成已回灌，
+// 它之后的结果永远进不了恢复对账。
+{
+  const repoT = fs.mkdtempSync(path.join(os.tmpdir(), 'dele-t2-repo-'))
+  fs.writeFileSync(path.join(repoT, 't1.txt'), 't1 v1\n')
+  fs.writeFileSync(path.join(repoT, 't2.txt'), 't2 v1\n')
+  execSync('git init -q -b main && git add -A && git -c user.email=t@t -c user.name=t commit -qm init', { cwd: repoT })
+  const teamT = [
+    { id: 'LT2', name: 'BossT2', backend: 'leadT2', role: '领队', systemPrompt: '', subordinates: ['WTF2', 'WTS2'] },
+    { id: 'WTF2', name: 'FastT2', backend: 'wtf2', role: '快队员', systemPrompt: '' },
+    { id: 'WTS2', name: 'SlowT2', backend: 'wts2', role: '慢队员', systemPrompt: '' }
+  ]
+  const tailFeedbacksT = []
+  const leaderT = {
+    id: 'leadT2', label: 'leadT2',
+    async probe() { return { ok: true, detail: '' } },
+    async start({ events: rawEvents, turn }) {
+      const scoped = scopedCallbacks(rawEvents, turn)
+      const events = scoped.events
+      setTimeout(() => {
+        const text = '并行派两单。\n<delegate to="FastT2">把 t1.txt 升级到 v2</delegate>\n<delegate to="SlowT2">把 t2.txt 升级到 v2</delegate>'
+        events.onEvent({ ts: Date.now(), kind: 'final', text })
+        events.onTurnEnd({ response: '已派活。', delegationText: text, ok: true })
+      }, 30)
+      return {
+        sessionId: 's_leadT2', turnScoped: true,
+        async send(content, nextTurn) {
+          scoped.setTurn(nextTurn)
+          setTimeout(() => {
+            const text = content.includes('预算收尾') ? (tailFeedbacksT.push(content), '最终总结：预算收尾完成。') : '预算已尽，等待收尾。'
+            events.onEvent({ ts: Date.now(), kind: 'final', text })
+            events.onTurnEnd({ response: text, ok: true })
+          }, 30)
+          await new Promise((r) => setTimeout(r, 50))
+        },
+        async stop() {}, async close() {}
+      }
+    }
+  }
+  const runnerT = new TaskRunner(store, new Map([
+    ['leadT2', leaderT],
+    ['wtf2', {
+      id: 'wtf2', label: 'wtf2',
+      async probe() { return { ok: true, detail: '' } },
+      async start({ workdir, events }) {
+        setTimeout(() => {
+          fs.writeFileSync(path.join(workdir, 't1.txt'), 't1.txt v2\n')
+          events.onTurnEnd({ response: 't1.txt 改完但收尾失败', ok: false, error: 'boom: fast fail' })
+        }, 60)
+        return { sessionId: 's_wtf2', async send() {}, async stop() {}, async close() {} }
+      }
+    }],
+    ['wts2', {
+      id: 'wts2', label: 'wts2',
+      async probe() { return { ok: true, detail: '' } },
+      async start() {
+        return { sessionId: 's_wts2', async send() {}, async stop() {}, async close() {} }
+      }
+    }]
+  ]), () => ({ concurrency: 1, mode: 'yolo', notify: false, workerConcurrency: 2, maxRetryAttempts: 0, delegateMaxRounds: 1 }))
+  runnerT.attachTeam(() => teamT)
+  const prevCap = process.env.AGENTDECK_BG_WAIT_CAP_MS
+  process.env.AGENTDECK_BG_WAIT_CAP_MS = '600'
+  let leaderTaskT
+  try {
+    leaderTaskT = store.create({ title: '预算收尾等待触顶', prompt: '升级 t1/t2', workdir: repoT, backend: 'leadT2', agentId: 'LT2' })
+    runnerT.enqueue(leaderTaskT)
+    const tT = Date.now()
+    while (Date.now() - tT < 30000) {
+      const t = store.get(leaderTaskT.id)
+      if (t.status === 'done' || t.status === 'failed') break
+      await new Promise((r) => setTimeout(r, 150))
+    }
+    const finT = store.get(leaderTaskT.id)
+    assert(finT.status === 'done', `场景 T2：等待触顶后领队照常收场（${finT.status}${finT.error ? ' ' + finT.error : ''}）`)
+    assert(tailFeedbacksT.length === 1 && tailFeedbacksT[0].includes('FastT2'), `场景 T2：预算收尾只回灌已终态的收编单（回灌 ${tailFeedbacksT.length} 次）`)
+    // 仍在跑的收编单只出现在途状态行，不出现「### 队员 … 的结果」区块
+    assert(!tailFeedbacksT[0].includes('### 队员 SlowT2 的结果') && tailFeedbacksT[0].includes('SlowT2（执行中）'), '场景 T2：仍在跑的收编单只列在途状态行，不进收尾报告')
+    const slowT = store.list().find((t) => t.parentTaskId === leaderTaskT.id && t.agentId === 'WTS2')
+    assert(!!slowT && slowT.status === 'running', `场景 T2：仍在跑的收编单未被取消（${slowT?.status}）`)
+    assert(slowT?.delegateDeliveredAt === undefined, '场景 T2：仍在跑的收编单不被盖「已送达」——结果出来后仍可回灌')
+  } finally {
+    if (prevCap === undefined) delete process.env.AGENTDECK_BG_WAIT_CAP_MS
+    else process.env.AGENTDECK_BG_WAIT_CAP_MS = prevCap
+    await runnerT.shutdown?.()
+  }
+}
+
 // ================= 场景 U（P1-1 回归）：可重试失败（429 退避挂重试定时器）不触发提前失败回报也不提前归池 =================
 {
   const prevRetryDelay = process.env.AGENTDECK_RETRY_DELAY_MS

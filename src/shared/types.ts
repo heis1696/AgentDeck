@@ -1,5 +1,13 @@
 // 共享类型：主进程与渲染层之间的数据契约
 import type { TaskCouncilMeta } from './inner-council'
+import {
+  DEFAULT_CONSULT_CONFIRM_SECONDS,
+  DEFAULT_CONSULT_MODE,
+  DEFAULT_MAX_CONSULTS_PER_TASK,
+  type ConsultMode,
+  type TaskConsultMeta
+} from './consult'
+export type { ConsultMode, TaskConsultMeta } from './consult'
 import type { PendingUserQuestion } from './user-question'
 import type { RelayConclusion, RelayConclusionStatus } from './family'
 import type { TaskContextUsage } from './context-usage'
@@ -34,10 +42,10 @@ export interface TaskBackgroundWait {
   canCompleteNow: boolean
 }
 
-export type TaskSuspendedReason = 'delegating' | 'council'
+export type TaskSuspendedReason = 'delegating' | 'council' | 'consult' | 'investigating'
 
 export interface TaskSuspendedState {
-  /** 挂起原因：delegating=等待委派队员回报；council=等待脑内会议纪要 */
+  /** 挂起原因：delegating=等待委派队员回报；council=等待脑内会议纪要；investigating=等待只读调查结果 */
   reason: TaskSuspendedReason
   /** 进入挂起态的时间戳（ms） */
   since: number
@@ -608,6 +616,12 @@ export interface Task {
   officeAgentId?: string
   /** 脑内会议（Inner Council）参会者只读元数据：由 InnerCouncilService 写入（不走公开建单入口） */
   council?: TaskCouncilMeta
+  /** 新版 1v1 专项咨询只读元数据：由 ConsultService 写入（不走公开建单入口） */
+  consult?: TaskConsultMeta
+  /** 只读调查子单标记：只由 ChildSpawner.spawnInvestigateChild 写入（不走公开建单入口）。
+   *  迟到调查回灌只认它，不按「suppressIssue + trigger=meeting」的形状猜——专项咨询子单形状相同，
+   *  升级前的旧调查子单也没有送达记录。 */
+  investigation?: boolean
   /** Set only by an explicit start action; scoped to this task, not tool permissions. */
   manualStartConfirmedAt?: number
   /** Background work is still running; Goal evaluation must defer. */
@@ -623,6 +637,8 @@ export interface Task {
   /** Durable idempotency key for replayed creation requests. */
   dedupeKey?: string
   delegateSourceRunId?: string
+  /** 报告送达领队的时间：委派子单由回灌确认写入；只读调查子单在调查结果回灌成功或迟到回灌送达后写入。
+   *  带调查标记却始终没有送达时间的终态调查子单，就是待迟到回灌的那一张。 */
   delegateDeliveredAt?: number
   /** Dispatch identity `${to}\n${prompt}`; legacy records without a key dedupe by reason. */
   delegateRejections?: Array<{ runId: string; reason: string; key?: string; deliveredAt?: number }>
@@ -760,9 +776,14 @@ export type ProtocolActionData =
     }
   | {
       kind: 'consult'
+      consultId?: string
+      childTaskId?: string
+      targetAgentId?: string
       to: string
       reason?: string
       prompt: string
+      continueConsultId?: string
+      round?: number
     }
   | {
       kind: 'investigate'
@@ -877,11 +898,17 @@ export function extractProtocolAction(event: Pick<TaskEvent, 'type' | 'data'>): 
     }
     case 'consult': {
       if (typeof a.to !== 'string' || !a.to || typeof a.prompt !== 'string') return null
+      const round = typeof a.round === 'number' && Number.isInteger(a.round) && a.round > 0 ? a.round : undefined
       return {
         kind: 'consult',
         to: a.to,
         prompt: a.prompt,
-        ...(optStr(a.reason) ? { reason: optStr(a.reason) } : {})
+        ...(optStr(a.consultId) ? { consultId: optStr(a.consultId) } : {}),
+        ...(optStr(a.childTaskId) ? { childTaskId: optStr(a.childTaskId) } : {}),
+        ...(optStr(a.targetAgentId) ? { targetAgentId: optStr(a.targetAgentId) } : {}),
+        ...(optStr(a.reason) ? { reason: optStr(a.reason) } : {}),
+        ...(optStr(a.continueConsultId) ? { continueConsultId: optStr(a.continueConsultId) } : {}),
+        ...(round !== undefined ? { round } : {})
       }
     }
     case 'investigate': {
@@ -1014,7 +1041,13 @@ export interface AppSettings {
   worktreeMaxAgeDays: number // 委派 worktree 回收年龄（天），手动清理时超过即回收
   /** 委派子单审核 pass 后自动合入当前工作分支（如 main），收尾时兜底合入未标 fail 的 done 子单；关闭时仅合入隔离集成分支 agentdeck/task-<id>；默认 true */
   autoMergeToBase?: boolean
-  /** 是否启用旧版跨队长静默咨询（agentdeck_consult_captain / <consult>）；默认 false（待第三批脑内会议替代） */
+  /** 咨询触发模式：off=关闭；confirm=发起前弹倒计时确认条（默认，超时默许）；auto=透明直跑无需确认 */
+  consultMode?: ConsultMode
+  /** 咨询倒计时确认条默认秒数（2–30，默认 5） */
+  consultConfirmSeconds?: number
+  /** 单任务允许发起咨询的次数上限（0–10，默认 3；0 = 禁用） */
+  maxConsultsPerTask?: number
+  /** @deprecated 旧开关，向后兼容归一化（仅当 consultMode 未显式指定时生效） */
   consultEnabled?: boolean
   /** 单领队允许 Copy 派生的全局专职分身上限（默认 6） */
   maxGlobalClonesPerLeader?: number
@@ -1049,7 +1082,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   doomLoopThreshold: 3,
   worktreeMaxAgeDays: 30,
   autoMergeToBase: true,
-  consultEnabled: false,
+  consultMode: DEFAULT_CONSULT_MODE,
+  consultConfirmSeconds: DEFAULT_CONSULT_CONFIRM_SECONDS,
+  maxConsultsPerTask: DEFAULT_MAX_CONSULTS_PER_TASK,
   maxGlobalClonesPerLeader: 6,
   maxWorkspaceClonesPerLeader: 4,
   maxCouncilsPerTask: 3

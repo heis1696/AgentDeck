@@ -171,3 +171,15 @@ api.quotaWidget = {
   onState: (cb) => { quotaWidgetListeners.add(cb); return () => { quotaWidgetListeners.delete(cb) } }
 }
 api.onNavigate = () => () => {}
+api.consults = {
+  list: async () => [],
+  get: async () => null,
+  cancel: async () => ({ ok: true }),
+  listPending: async () => [],
+  resolveConfirm: async () => ({ ok: true }),
+  pauseConfirm: async () => ({ ok: true }),
+  onUpdated: () => () => {},
+  onDeleted: () => () => {},
+  onConfirmRequest: () => () => {},
+  onConfirmClosed: () => () => {}
+}

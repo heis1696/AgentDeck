@@ -82,7 +82,8 @@
 
 除第 4、6 节的规模自适应超时、`checkout.workers` 与 cone `sparse` 派单外，现已进一步补齐以下大仓减负与自动回收闭环：
 
-1. **大仓自动侦测与提示注入**：首次估算追踪文件数 ≥ 10,000（`WORKTREE_LARGE_REPO_FILE_THRESHOLD`）即判定为大仓，`inspectLargeRepoHint()` 按追踪路径聚合主要顶层/二级目录与文件数，自动注入领队 Host Framing 与 `agentdeck_context`，引导优先使用 `sparse` 稀疏检出。
+1. **大仓自动侦测与提示注入**：首次估算追踪文件数 ≥ 10,000（`WORKTREE_LARGE_REPO_FILE_THRESHOLD`）或 HEAD 追踪总字节 ≥ 2 GiB（`WORKTREE_LARGE_REPO_BYTES_THRESHOLD`）即判定为大仓，`inspectLargeRepoHint()` 并行运行 `ls-tree -r -l -z HEAD` 聚合主要目录文件数与字节体量，同时注入领队 Host Framing、`buildFallbackMcpBrief`（修复 zcode 等 fallback MCP 后端首轮缺失）与 `agentdeck_context`，引导纯只读审查走 `agentdeck_investigate`（零建树）、局部改代码走 `sparse`。
+2. **双维度超时 + 进度活性看门狗 + Windows 写命令 fscache 隔离**：`worktreeAddTimeoutFor(fileCount, totalBytes)` 同时按每 1 万文件 +90s 与每 1 GiB +20s 取大值（上限 30 分钟）；`runGitTreeKilled` 启用 `progressWatch`（`GIT_PROGRESS_DELAY=1` + `--progress`）解析单调推进的 `Updating files: P% (D/T)` 进度流，超过基础超时仍持续推进时平滑延至 60 分钟硬上限、连续停滞 3 分钟才整树击杀，并过滤 `\r` 进度帧防淹没真实错误、节流落时间线进度；`gitPerfArgs(false)` 对所有写命令显式传 `-c core.fscache=false` 规避 Windows Git 2.50 + `checkout.workers>1` 并发 stat 负缓存竞态。
 2. **稀疏索引加速**：`sparse-checkout set --cone --sparse-index` 默认启用 `--sparse-index`（不支持时自动降级兼容），并与只读环境变量 `GIT_OPTIONAL_LOCKS=0`、Windows `core.fscache=true` / `core.longpaths=true` / `core.preloadindex=true` 配合消除 `index.lock` 争用。
 3. **重型冷检出串行门与规模自适应删除/合并超时**：`withRepoCheckoutGate` 串行化同仓库的重型冷检出与建树，避免多路并发 checkout 互相打架或触发 `index.lock`；`gitOpTimeoutFor` 按每 1 万文件放大 `status`（30s+15s/10k）、`merge`（60s+30s/10k）、`remove`（60s+45s/10k）超时，并对 Windows 文件句柄滞后做退避重试。
 4. **对象库零检出合并 + 大仓延迟集成检出**：`mergeBranchInto` 与 `mergeIntoManagedWorktreeDetached` 优先使用 `git merge-tree --write-tree --messages` 完成零检出合并；大仓首次集成后不再立刻创建全量 `task-<id>-integrated` 目录，而是先保存 `agentdeck/task-<id>` 分支，仅在追问 `followUp` 时按需检出并优先复用空闲复用池。

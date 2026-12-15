@@ -54,6 +54,20 @@ check(['默认不写', '3 类值得写 1 条', '不必过度保守', 'pitfall', 
 const brief = p.buildFallbackMcpBrief(hostInput)
 check(['【你的身份】', '你是开发领队', 'AgentDeck 协作团队中的领队', '工作区', '硬规则', 'agentdeck_dispatch_worker', '默认不写', '改动流水'].every((part) => brief.includes(part)), 'fallback MCP 简报：身份、工作区、规则及分工和记忆红线')
 check(!p.buildFallbackMcpBrief({ ...hostInput, roleKind: 'worker' }).includes('记忆红线'), 'fallback MCP 简报：只读队员无记忆写入红线')
+const largeHint = {
+  repoDir: '/repo',
+  fileCount: 104203,
+  totalBytes: Math.round(88.4 * 1024 * 1024 * 1024),
+  topDirs: [
+    { dir: 'client/Assets/Art', files: 34285, bytes: Math.round(47.4 * 1024 * 1024 * 1024) },
+    { dir: 'client/Assets/GameMain', files: 8431, bytes: 29 * 1024 * 1024 }
+  ]
+}
+const largeBrief = p.buildFallbackMcpBrief({ ...hostInput, largeRepoHint: largeHint })
+check(['【大仓检出提示（自动探测）】', '104203', '88.4 GiB', '47.4 GiB', '29 MiB', 'agentdeck_investigate', 'sparse'].every((part) => largeBrief.includes(part)), 'fallback MCP 简报：大仓领队含体量、只读快通道与稀疏检出指引')
+check(!p.buildFallbackMcpBrief({ ...hostInput, roleKind: 'worker', largeRepoHint: largeHint }).includes('【大仓检出提示'), 'fallback MCP 简报：队员不注入大仓派单提示')
+const largeFraming = p.buildHostFraming({ ...hostInput, largeRepoHint: largeHint })
+check(['88.4 GiB', '47.4 GiB', '29 MiB', 'agentdeck_investigate', 'sparse'].every((part) => largeFraming.includes(part)), 'Host Framing：大仓提示含体量与纯只读审查零建树引导')
 const mcpDelegation = p.buildMcpDelegationBlock(leader, team)
 check(['不再自动附带', 'background', 'agentdeck_read_parent_task', '自包含'].every((part) => mcpDelegation.includes(part)), 'MCP 派发：自包含指令、精简背景与按需查询')
 const workerFraming = p.buildHostFraming({ ...hostInput, roleKind: 'worker', canReadParentTask: true, familyNotePermission: 'readonly' })

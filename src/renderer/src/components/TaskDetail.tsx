@@ -14,6 +14,7 @@ import {
   GitFork,
   GitMerge,
   Info,
+  MessageSquare,
   MessagesSquare,
   PanelLeft,
   PanelLeftClose,
@@ -32,6 +33,7 @@ import {
 import type { Goal, PendingFollowUp, Task } from '../../../shared/types'
 import type { AgentInfo } from '../../../shared/contracts'
 import type { Meeting } from '../../../shared/meeting'
+import type { ConsultRecord } from '../../../shared/consult'
 import type { InnerCouncilRecord } from '../../../shared/inner-council'
 import type { FamilyNote } from '../../../shared/family'
 import { RELAY_CHECK_REMAINING_PROMPT, buildTaskLookup, collectFamilyTaskIds, resolveFamilyId } from '../../../shared/family'
@@ -57,6 +59,7 @@ import { MeetingPanel } from './meeting/MeetingPanel'
 import { ActionMenu, type ActionMenuItem } from './task/ActionMenu'
 import { BackgroundWaitBanner } from './task/BackgroundWaitBanner'
 import { CouncilPane } from './task/CouncilPane'
+import { ConsultPane } from './task/ConsultPane'
 import { GoalStage } from './task/GoalStage'
 import { InterruptDialog } from './task/InterruptDialog'
 import { MissionTree } from './task/MissionTree'
@@ -106,6 +109,8 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const familyKey = familyIds.join(',')
 
   const [councils, setCouncils] = useState<InnerCouncilRecord[]>([])
+  const [consults, setConsults] = useState<ConsultRecord[]>([])
+  const [cancellingConsultId, setCancellingConsultId] = useState<string | null>(null)
   const [goals, setGoals] = useState<Goal[]>([])
   const [meetings, setMeetings] = useState<Meeting[]>([])
   const [agents, setAgents] = useState<AgentInfo[]>([])
@@ -193,6 +198,45 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     })
     const offDelete = api.onDeleted((deletedId) => {
       if (alive) setCouncils((prev) => prev.filter((c) => c.id !== deletedId))
+    })
+    return () => {
+      alive = false
+      offUpdate()
+      offDelete()
+    }
+  }, [familyKey, rootId])
+
+  useEffect(() => {
+    let alive = true
+    const api = bridge.consults
+    if (!api) {
+      setConsults([])
+      return () => {}
+    }
+    const ids = familyKey ? familyKey.split(',') : [rootId]
+    const idSet = new Set(ids)
+    void Promise.all(ids.map((id) => api.list(id).catch(() => [] as ConsultRecord[]))).then((lists) => {
+      if (!alive) return
+      const seen = new Map<string, ConsultRecord>()
+      for (const list of lists) {
+        for (const item of list) seen.set(item.id, item)
+      }
+      setConsults([...seen.values()].sort((a, b) => a.createdAt - b.createdAt))
+    })
+    const offUpdate = api.onUpdated((next) => {
+      if (!alive || !idSet.has(next.parentTaskId)) return
+      setConsults((prev) => {
+        const idx = prev.findIndex((c) => c.id === next.id)
+        if (idx >= 0) {
+          const copy = prev.slice()
+          copy[idx] = next
+          return copy
+        }
+        return [...prev, next].sort((a, b) => a.createdAt - b.createdAt)
+      })
+    })
+    const offDelete = api.onDeleted((deletedId) => {
+      if (alive) setConsults((prev) => prev.filter((c) => c.id !== deletedId))
     })
     return () => {
       alive = false
@@ -333,8 +377,8 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   )
 
   const tree = useMemo(
-    () => buildMissionTree(rootTask, tasks, councils, attachedMeetings),
-    [attachedMeetings, councils, rootTask, tasks]
+    () => buildMissionTree(rootTask, tasks, councils, attachedMeetings, consults),
+    [attachedMeetings, consults, councils, rootTask, tasks]
   )
   const treeNodes = useMemo(() => flattenMissionNodes(tree), [tree])
   const hasTopology = tree.children.length > 0 || relays.length > 1 || !!forkParent || forkedChildren.length > 0 || !!activeGoal
@@ -368,9 +412,10 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   }, [candidateFocus, tree, treeNodes])
   const focusedNodeId = candidateFocus === 'goal' ? 'goal' : (focusedNode?.id ?? rootId)
   const focusedTask = useMemo(() => {
+    if (focusedNode?.kind === 'consult') return rootTask
     if (focusedNode?.taskId) return tasks.find((t) => t.id === focusedNode.taskId) ?? rootTask
     return rootTask
-  }, [focusedNode?.taskId, rootTask, tasks])
+  }, [focusedNode?.kind, focusedNode?.taskId, rootTask, tasks])
 
   // 接力链定位：activeRelayIndex = 当前根任务在链中的棒次；顶栏胶囊仅多棒时显示，
   // 链尾收官横幅仅「最后一棒 + 根任务已完结」时显示（未申报收官也以兜底态呈现）。
@@ -387,6 +432,9 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   )
   const activeCouncil = focusedNode?.kind === 'council' && focusedNode.councilId
     ? councils.find((c) => c.id === focusedNode.councilId) ?? null
+    : null
+  const activeConsult = focusedNode?.kind === 'consult' && focusedNode.consultId
+    ? consults.find((c) => c.id === focusedNode.consultId) ?? null
     : null
   const activeMeeting = focusedNode?.kind === 'meeting' && focusedNode.meetingId
     ? attachedMeetings.find((m) => m.id === focusedNode.meetingId) ?? null
@@ -484,6 +532,17 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
         { id: `council:${node.councilId}`, kind: 'council', title: node.title, payload: { councilId: node.councilId, taskId: rootId } },
         { rootId: dockRootId }
       )
+    } else if (node.kind === 'consult' && node.consultId) {
+      const targetConsult = consults.find((c) => c.id === node.consultId)
+      ui.dock.open(
+        {
+          id: `consult:${node.consultId}`,
+          kind: 'consult',
+          title: targetConsult ? `咨询 · ${targetConsult.targetAgentName}` : node.title,
+          payload: { consultId: node.consultId, taskId: targetConsult?.parentTaskId ?? rootId }
+        },
+        { rootId: dockRootId }
+      )
     } else if (node.taskId) {
       ui.dock.open(
         { id: `task:${node.taskId}`, kind: 'task', title: node.title, payload: { taskId: node.taskId } },
@@ -492,7 +551,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     }
     setDrawerTab('split')
     if (viewportWidth <= 960) setNarrowTreeCollapsed(true)
-  }, [dockRootId, rootId, viewportWidth])
+  }, [consults, dockRootId, rootId, viewportWidth])
 
   const pinWorkerSplit = useCallback((workerTaskId: string, title: string) => {
     ui.dock.open(
@@ -502,6 +561,28 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     setDrawerTab('split')
     if (viewportWidth <= 960) setNarrowTreeCollapsed(true)
   }, [dockRootId, viewportWidth])
+
+  const pinConsultSplit = useCallback((consultId: string, parentTaskId: string, title: string) => {
+    ui.dock.open(
+      { id: `consult:${consultId}`, kind: 'consult', title, payload: { consultId, taskId: parentTaskId } },
+      { rootId: dockRootId }
+    )
+    setDrawerTab('split')
+    if (viewportWidth <= 960) setNarrowTreeCollapsed(true)
+  }, [dockRootId, viewportWidth])
+
+  const handleCancelConsult = useCallback(async (consultId: string) => {
+    if (cancellingConsultId || !bridge?.consults?.cancel) return
+    setCancellingConsultId(consultId)
+    try {
+      const res = await bridge.consults.cancel(consultId)
+      if (!res.ok) ui.toast.error(res.error ?? '停止咨询失败')
+    } catch (err) {
+      ui.toast.error(err instanceof Error ? err.message : '停止咨询失败')
+    } finally {
+      setCancellingConsultId(null)
+    }
+  }, [cancellingConsultId])
 
   // Ctrl+1..5 快捷打开/切换右侧抽屉并将焦点移入抽屉页签（与键盘契约一致）
   useEffect(() => {
@@ -880,7 +961,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
 
   const isChildView = focusedNode?.kind === 'task' && focusedTask.id !== rootId
   const isMemberView = focusedNode?.kind === 'council_member'
-  const showTaskContext = focusedNodeId !== 'goal' && !activeCouncil && !activeMeeting
+  const showTaskContext = focusedNodeId !== 'goal' && !activeCouncil && !activeConsult && !activeMeeting
   const canTransferRoot = showTaskContext && !isChildView && !isMemberView && !rootTask.parentTaskId && !rootTask.officeAgentId && !rootTask.council && !rootTask.meetingId
 
   const moreActions: ActionMenuItem[] = [
@@ -964,20 +1045,24 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const breadcrumb = useMemo(() => findBreadcrumb(tree, focusedNodeId), [focusedNodeId, tree])
   const statusLabel = activeCouncil
     ? (activeCouncil.status === 'running' ? '讨论中' : activeCouncil.status === 'done' ? '已收束' : activeCouncil.status === 'failed' ? '失败' : '已中止')
-    : activeMeeting
-      ? (activeMeeting.status === 'active' ? '会议中' : activeMeeting.status === 'concluded' ? '已结案' : activeMeeting.status)
-      : focusedNodeId === 'goal'
-        ? (activeGoal ? '目标模式' : '未开启')
-        : taskDisplayStatusLabel(focusedTask)
+    : activeConsult
+      ? (activeConsult.status === 'running' ? '讨论中' : activeConsult.status === 'pending_confirm' ? '待确认' : activeConsult.status === 'done' ? '已回复' : activeConsult.status === 'rejected' ? '已跳过' : activeConsult.status === 'failed' ? '失败' : '已中止')
+      : activeMeeting
+        ? (activeMeeting.status === 'active' ? '会议中' : activeMeeting.status === 'concluded' ? '已结案' : activeMeeting.status)
+        : focusedNodeId === 'goal'
+          ? (activeGoal ? '目标模式' : '未开启')
+          : taskDisplayStatusLabel(focusedTask)
   const statusTone = activeCouncil
     ? nodeStatusTone(activeCouncil.status)
-    : activeMeeting
-      ? nodeStatusTone(activeMeeting.status)
-      : focusedNodeId === 'goal'
-        ? nodeStatusTone(activeGoal?.status ?? 'queued')
-        : isSuspendedRunning(focusedTask)
-          ? 'suspended'
-          : focusedTask.status
+    : activeConsult
+      ? nodeStatusTone(activeConsult.status === 'pending_confirm' ? 'queued' : activeConsult.status === 'rejected' ? 'cancelled' : activeConsult.status)
+      : activeMeeting
+        ? nodeStatusTone(activeMeeting.status)
+        : focusedNodeId === 'goal'
+          ? nodeStatusTone(activeGoal?.status ?? 'queued')
+          : isSuspendedRunning(focusedTask)
+            ? 'suspended'
+            : focusedTask.status
 
   const compactOverlayOpen = (drawerTab !== null && viewportWidth <= 1160) || (!treeCollapsed && viewportWidth <= 700)
   const showFollowUpComposer = showTaskContext && !isChildView && !isMemberView
@@ -1011,12 +1096,22 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   }, [events])
   const lastEventAt = events.length ? events[events.length - 1].ts : 0
   const runningWorkersCount = useMemo(
-    () => tasks.filter((item) => item.parentTaskId === rootId && item.status === 'running').length,
+    () => tasks.filter((item) => item.parentTaskId === rootId && !item.consult && !item.council && item.status === 'running').length,
     [rootId, tasks]
   )
   const runningCouncil = useMemo(
     () => councils.find((item) => item.status === 'running') ?? null,
     [councils]
+  )
+  const focusedConsults = useMemo(
+    () => consults.filter((item) => item.parentTaskId === focusedTask.id),
+    [consults, focusedTask.id]
+  )
+  const runningConsult = useMemo(
+    () => focusedConsults.find((item) => item.status === 'running' || item.status === 'pending_confirm')
+      ?? consults.find((item) => item.status === 'running')
+      ?? null,
+    [consults, focusedConsults]
   )
   const showRunRail = showTaskContext && (focusedTask.status === 'running' || focusedTask.status === 'queued')
   const showErrorBanner = showTaskContext && focusedTask.status === 'failed' && Boolean(focusedTask.error)
@@ -1159,7 +1254,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
 
           <div className="wb-stage-actions">
             {canTransferRoot && <button type="button" className="btn mini" onClick={() => setTransferOpen(true)}><ArrowRightLeft size={12} aria-hidden="true" /> 转接队长</button>}
-            {focusedNodeId !== 'goal' && !activeCouncil && !activeMeeting && (
+            {focusedNodeId !== 'goal' && !activeCouncil && !activeConsult && !activeMeeting && (
               <>
                 {isParkedQueued(focusedTask) && (
                   <button type="button" className="btn mini primary" onClick={() => { void handleStartTask(focusedTask) }}>
@@ -1297,8 +1392,73 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
                   </button>
                 </>
               )}
+              {runningConsult && (
+                <>
+                  <span className="run-rail-sep" aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    className="run-rail-item is-squad"
+                    onClick={() => pinConsultSplit(runningConsult.id, runningConsult.parentTaskId, `咨询 · ${runningConsult.targetAgentName}`)}
+                    title={`打开右侧分屏查看向「${runningConsult.targetAgentName}」的专项咨询实况`}
+                  >
+                    <MessageSquare size={11} aria-hidden="true" />
+                    {runningConsult.status === 'pending_confirm' ? `待确认咨询 ${runningConsult.targetAgentName}` : `正在咨询 ${runningConsult.targetAgentName}`}
+                  </button>
+                </>
+              )}
             </div>
             <span className="run-rail-bar" aria-hidden="true"><i /></span>
+          </div>
+        )}
+
+        {showTaskContext && focusedConsults.length > 0 && (
+          <div className="wb-consult-strip" role="region" aria-label="本任务专项咨询记录">
+            <span className="wb-consult-strip-label">专项咨询</span>
+            {focusedConsults.map((item) => {
+              const pinned = pinnedSplitId === `consult:${item.id}`
+              const isLive = item.status === 'running'
+              const isPending = item.status === 'pending_confirm'
+              const toneCls = isLive ? 'is-running' : isPending ? 'is-pending' : `is-${item.status}`
+              return (
+                <span key={item.id} className="wb-consult-chip-group">
+                  <button
+                    type="button"
+                    className={`wb-consult-chip ${toneCls}${pinned ? ' is-pinned' : ''}`}
+                    title={item.reason ? `${item.targetAgentName} · ${item.reason}（点击分屏查看）` : `点击分屏查看与 ${item.targetAgentName} 的咨询`}
+                    onClick={() => pinConsultSplit(item.id, item.parentTaskId, `咨询 · ${item.targetAgentName}`)}
+                  >
+                    {isLive && <span className="consult-pulse-dot" aria-hidden="true" />}
+                    <MessageSquare size={11} aria-hidden="true" />
+                    <span>
+                      {isLive
+                        ? <>正在咨询 {item.targetAgentName} · <ElapsedTime startedAt={item.createdAt} running fallback="0s" /></>
+                        : isPending
+                          ? `${item.targetAgentName} · 待确认`
+                          : item.status === 'done'
+                            ? `${item.targetAgentName} · 已回复（${item.rounds.length} 轮）`
+                            : item.status === 'rejected'
+                              ? `${item.targetAgentName} · 已跳过`
+                              : item.status === 'cancelled'
+                                ? `${item.targetAgentName} · 已中止`
+                                : `${item.targetAgentName} · 失败`}
+                    </span>
+                    {pinned && <span className="wb-consult-chip-flag">分屏中</span>}
+                  </button>
+                  {(isLive || isPending) && (
+                    <button
+                      type="button"
+                      className="wb-consult-chip-stop"
+                      disabled={cancellingConsultId === item.id}
+                      title={`中止向 ${item.targetAgentName} 的咨询（不停止主任务）`}
+                      aria-label={`停止咨询 ${item.targetAgentName}`}
+                      onClick={() => void handleCancelConsult(item.id)}
+                    >
+                      <Square size={9} aria-hidden="true" />
+                    </button>
+                  )}
+                </span>
+              )
+            })}
           </div>
         )}
 
@@ -1423,6 +1583,16 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
               variant="stage"
               onPinMember={pinWorkerSplit}
             />
+          ) : activeConsult ? (
+            <ConsultPane
+              consultId={activeConsult.id}
+              taskId={activeConsult.parentTaskId}
+              tasks={tasks}
+              onOpen={onSelect}
+              dockRootId={dockRootId}
+              variant="stage"
+              onPinLive={pinWorkerSplit}
+            />
           ) : activeMeeting ? (
             <MeetingDetail
               meeting={activeMeeting}
@@ -1443,8 +1613,11 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
               onScroll={handleLogScroll}
               dockRootId={dockRootId}
               childTasks={childTasksOfFocused}
+              consults={consults}
+              pinnedSplitId={pinnedSplitId}
               onFocusNode={handleFocusNode}
               onPinSplit={pinWorkerSplit}
+              onPinConsultSplit={pinConsultSplit}
             />
           )}
         </div>

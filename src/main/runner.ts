@@ -5,6 +5,7 @@ import { mergeContextUsage, sameContextUsage } from '../shared/context-usage'
 import { nextEscalatedThinkingLevel, type TriageAssessInput, type TriageAssessResult } from '../shared/triage'
 import { deriveWorkspaceKeySync, isSubordinateActiveForLeader } from '../shared/team-evolution'
 import { DEFAULT_MAX_COUNCILS_PER_TASK } from '../shared/inner-council'
+import { DEFAULT_CONSULT_CONFIRM_SECONDS, DEFAULT_MAX_CONSULTS_PER_TASK, resolveConsultMode, type ConsultMode } from '../shared/consult'
 import { WORKSPACE_MEMORY_MAX_CREATES_PER_RUN } from '../shared/workspace-memory'
 import { ruleMatchesRole, type EffectiveWorkspaceRule } from '../shared/workspace-rules'
 import { buildTaskLookup, normalizeRelayConclusion, resolveFamilyId, type FamilyMeetingLike, type FamilyNoteActor, type FamilyNoteMutationResult, type FamilyNoteRunnerPort } from '../shared/family'
@@ -14,7 +15,7 @@ import { sameExecutionOwner, type TaskExpectation, type TaskStore } from './stor
 import { createExecutionOwner } from './persistence'
 import type { AgentBackend, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnStamp, DelegationTransport, PermissionRequest, BackendTurnResult, SystemPromptMode } from './backends/types'
 import { runDelegationLoop, parseContinueMerged, stripContinue, parseDelegates, stripDelegates, stripRoundNotes, stripReviews, parseConsultsMerged, stripConsults, parseInvestigatesMerged, stripInvestigates, ancestorBudget, escapeProtocolLiterals, findUnmatchedConsultOpens, findUnmatchedInvestigateOpens, unmatchedConsultOpenReason, unmatchedInvestigateOpenReason, MAX_DEPTH, MAX_TOTAL_ROUNDS, type AgentLike, type DelegateCall, type ConsultCall, type InvestigateCall, type IssueCommentLike } from './delegate'
-import { buildAgentPrompt, buildChildFollowUpPrompt, buildDelegationBlock, buildForkNativePrompt, buildForkSnapshotPrompt, buildHostFraming, buildFallbackMcpBrief, buildMcpDelegationBlock, buildTurnAnchor, buildWorkspaceMemoryIndexBlock, buildFamilyNotesBlock, buildFamilyNotesDeltaBlock, buildRelayOriginContextBlock, isCaptainLike, handoffNoteBlock, transferContextBlock, buildTransferReceiveCue, delegateRecoveryNotice, consultReplyFeedback, investigationFeedback, CONTINUE_BLOCK, MCP_CONTINUE_BLOCK, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type HostRoleKind, type HostWorkspaceKind } from './prompts'
+import { buildAgentPrompt, buildChildFollowUpPrompt, buildDelegationBlock, buildForkNativePrompt, buildForkSnapshotPrompt, buildHostFraming, buildFallbackMcpBrief, buildMcpDelegationBlock, buildTurnAnchor, buildWorkspaceMemoryIndexBlock, buildFamilyNotesBlock, buildFamilyNotesDeltaBlock, buildRelayOriginContextBlock, resolveConsultTargets, handoffNoteBlock, transferContextBlock, buildTransferReceiveCue, delegateRecoveryNotice, consultReplyFeedback, investigationFeedback, investigationNoticeFeedback, lateInvestigationNotice, CONTINUE_BLOCK, MCP_CONTINUE_BLOCK, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type HostRoleKind, type HostWorkspaceKind } from './prompts'
 import { parseRelayConclusionMerged, relayConclusionTimelineText, stripRelayConclusion } from './relay-conclusion'
 import { McpDelegationServer, isAgentDeckMcpToolName, readTextPage, type McpRunBinding } from './mcp-delegation-server'
 import {
@@ -31,6 +32,7 @@ import { deleteWorkspaceMemory, getWorkspaceMemoryIndex, readWorkspaceMemories, 
 import { getActiveWorkspaceRules } from './workspace-rules'
 import type { TeamEvolutionService } from './team-evolution'
 import type { InnerCouncilService } from './inner-council'
+import type { ConsultService } from './consult-service'
 import { isOfficeTask } from './agent-sessions'
 import { findHandoffSuccessor, prepareManualTaskStart, repeatsHandoffPhase } from './handoff'
 import { branchExists, branchHead, createWorktreeAtBranch, inspectLargeRepoHint, reclaimWorktree, reopenWorktreeForBranch, resolveRepositoryRoot, sameWorktreePath, type GitRepositoryProbeResult, type LargeRepoHint } from './git'
@@ -45,6 +47,8 @@ import { EventPump } from './execution/event-pump'
 import { DelegateLedger } from './execution/delegate-ledger'
 import { ChildSpawner, type TaskCreator } from './execution/child-spawner'
 import { raceDispatchAck } from './execution/dispatch-ack'
+import { waitForChildTasks, type ChildWaitTuning } from './execution/child-wait'
+import { waitTotalCapMs } from './execution/wait-policy'
 import { TerminationCoordinator } from './execution/termination'
 import { DoomWindow } from './execution/doom-window'
 
@@ -88,7 +92,14 @@ export function resolveStaticThinking(task: Pick<Task, 'thinking'>, agent?: Pick
 /** Cross-leader consultation hook. The runner owns source-session turn order;
  * the host resolves the target office session and returns its final answer. */
 export type ConsultHandler = (input: { sourceTaskId: string; call: ConsultCall; depth: number }) => Promise<string | null>
-export type InvestigateHandler = (input: { sourceTaskId: string; call: InvestigateCall; depth: number }) => Promise<string | null>
+/** 调查处理器回执。字符串 = 调查报告正文（既有接线与 smoke 桩的兼容形态）；对象 = 带子单标识的结构化回执：
+ *  report 报告 / failed 未产出结果 / pending 等待已结束但子单仍在跑。后两者绝不进「调查结果」正文。 */
+export type InvestigateReceipt =
+  | string
+  | { kind: 'report'; childId: string; text: string; runId?: string }
+  | { kind: 'failed'; childId?: string; text: string; runId?: string }
+  | { kind: 'pending'; childId: string; text: string }
+export type InvestigateHandler = (input: { sourceTaskId: string; call: InvestigateCall; depth: number }) => Promise<InvestigateReceipt | null>
 
 /** Maximum source-session consultation回合 per turn; target depth is capped separately. */
 export const MAX_CONSULT_ROUNDS = 2
@@ -97,6 +108,10 @@ export const MAX_CONSULT_ROUNDS = 2
 
 /** 同一 Issue 上 <continue> 自继链上限（防无限自我接力） */
 const MAX_HANDOFF_CHAIN = 8
+
+/** 迟到调查回灌随消息附带的篇幅上限：单篇字符数与条数（超出截断并注明，全文仍在子单里） */
+const LATE_INVESTIGATION_MAX_CHARS = 12_000
+const LATE_INVESTIGATION_MAX_REPORTS = 5
 import { classifyFailure } from './failure'
 import { canTransition } from '../shared/taskflow'
 import { Scheduler } from './scheduler'
@@ -148,6 +163,9 @@ export class TaskRunner {
     doomLoopThreshold?: number
     autoMergeToBase?: boolean
     terminationTimeoutMs?: number
+    consultMode?: ConsultMode
+    consultConfirmSeconds?: number
+    maxConsultsPerTask?: number
     consultEnabled?: boolean
     maxGlobalClonesPerLeader?: number
     maxWorkspaceClonesPerLeader?: number
@@ -387,7 +405,11 @@ export class TaskRunner {
       pushTask: (taskId) => this.pushTask(taskId),
       enqueue: (task) => this.enqueue(task),
       getTeam: () => this.getTeam?.() ?? [],
-      opts: () => ({ delegateMaxDepth: this.opts().delegateMaxDepth, delegateMaxTotalRounds: this.opts().delegateMaxTotalRounds, consultEnabled: this.opts().consultEnabled }),
+      opts: () => ({
+        delegateMaxDepth: this.opts().delegateMaxDepth,
+        delegateMaxTotalRounds: this.opts().delegateMaxTotalRounds,
+        consultEnabled: resolveConsultMode({ consultMode: this.opts().consultMode, consultEnabled: this.opts().consultEnabled }) !== 'off'
+      }),
       taskCreator: () => this.taskCreator,
       // 变异红测红1/红5 的「旧代码直接撤销」经 spawner 的 this.cancel 触达此端口
       cancel: (childId) => this.cancel(childId),
@@ -795,6 +817,45 @@ export class TaskRunner {
     this.innerCouncil = service
   }
 
+  private consultService: ConsultService | null = null
+  /** 新版 1v1 专项咨询服务（显式 Agent.consultants + 倒计时确认 + 任务下挂只读子单） */
+  attachConsultService(service: ConsultService) {
+    this.consultService = service
+  }
+
+  /** 供 ConsultService 在创建/续聊咨询记录后记录带 consultId 的时间线协议卡片 */
+  recordConsultAction(input: {
+    parentTaskId: string
+    consultId: string
+    childTaskId?: string
+    targetAgentId: string
+    to: string
+    reason?: string
+    prompt: string
+    continueConsultId?: string
+    round: number
+  }) {
+    const claim = this.kernel.claimOf(input.parentTaskId)
+    const expected = claim ? runCondition(claim) : undefined
+    const prefix = input.continueConsultId ? `续聊咨询（第 ${input.round} 轮）` : '专项咨询'
+    this.emitProtocolAction(
+      input.parentTaskId,
+      {
+        kind: 'consult',
+        consultId: input.consultId,
+        ...(input.childTaskId ? { childTaskId: input.childTaskId } : {}),
+        targetAgentId: input.targetAgentId,
+        to: input.to,
+        ...(input.reason ? { reason: input.reason } : {}),
+        prompt: input.prompt,
+        ...(input.continueConsultId ? { continueConsultId: input.continueConsultId } : {}),
+        round: input.round
+      },
+      `${prefix} → ${input.to}${input.reason ? `（${input.reason}）` : ''}：${input.prompt.slice(0, 80).replace(/\n/g, ' ')}`,
+      expected
+    )
+  }
+
   private getPresets: (() => PresetLike[]) | null = null
   /** API 预设提供者（agent 引用的连接覆盖） */
   attachPresets(getPresets: () => PresetLike[]) {
@@ -999,6 +1060,66 @@ export class TaskRunner {
   async spawnInvestigateChild(taskId: string, call: InvestigateCall): Promise<Task | null> {
     return this.childSpawner.spawnInvestigateChild(taskId, call)
   }
+  /** 生产调查处理器（index.ts 接线；smoke 经 wait 注入调参）：建只读调查子单 → 经统一子任务等待原语
+   *  等其终态 → 带类型回执。不设固定时限：子单在推进就一直等；等待期间让出调度槽（挂起态 investigating）
+   *  并按心跳把「仍在等」落到领队时间线。触顶或子单失败一律如实回执，绝不伪装成调查报告。 */
+  createInvestigateHandler(wait: ChildWaitTuning = {}): InvestigateHandler {
+    return async ({ sourceTaskId, call, depth }) => {
+      if (depth >= 1) return { kind: 'failed', text: '调查深度已达上限；请基于已有信息判断。' }
+      const child = await this.spawnInvestigateChild(sourceTaskId, call)
+      if (!child) return { kind: 'failed', text: `调查未能接单：${call.to}` }
+      const claim = this.kernel.claimOf(sourceTaskId)
+      const exit = await waitForChildTasks({
+        ids: () => [child.id],
+        get: (id) => this.store.get(id),
+        isSettled: (task) => this.isInvestigationSettled(task),
+        active: () => !!claim && this.isCurrentRun(claim),
+        onWaiting: (live) => {
+          if (!claim) return
+          if (live > 0) this.suspendForWait(sourceTaskId, claim, { reason: 'investigating', waitingCount: live })
+          else this.resumeFromWait(sourceTaskId, claim)
+        },
+        onHeartbeat: ({ elapsedMs }) => {
+          const latest = this.store.get(child.id)
+          const waited = elapsedMs < 60_000 ? `${Math.max(1, Math.round(elapsedMs / 1000))} 秒` : `${Math.round(elapsedMs / 60_000)} 分钟`
+          this.note(sourceTaskId, `⏳ 等待只读调查（${call.to}）：已 ${waited}，子单${latest ? (latest.status === 'queued' ? '排队中' : '运行中') : '已消失'}`,
+            claim ? runCondition(claim) : {})
+        }
+      }, wait)
+      if (exit === 'inactive') return null
+      const current = this.store.get(child.id)
+      if (!current) return { kind: 'failed', childId: child.id, text: `调查任务已消失：${child.id}` }
+      // 只认终局快照：回执里的 runId 是报告所属的运行；等回灌期间子单若被续聊成新一轮，旧报告的确认不能盖到新运行上
+      if (current.status === 'done') {
+        const text = current.result?.trim()
+        return text ? { kind: 'report', childId: child.id, text, runId: current.runId }
+          : { kind: 'failed', childId: child.id, text: '调查任务已结束但没有返回文字', runId: current.runId }
+      }
+      if (this.isInvestigationSettled(current)) {
+        return { kind: 'failed', childId: child.id, text: `调查任务 ${current.status}：${current.error ?? '无最终报告'}`, runId: current.runId }
+      }
+      // 走到这里只会是触顶（子单仍在运行，或 failed 后还在自动重试退避里）：子单未被取消，结果由 followUp 的迟到调查回灌整篇送达
+      const capMs = wait.totalCapMs ?? waitTotalCapMs()
+      const capLabel = capMs < 120_000 ? `${Math.max(1, Math.round(capMs / 1000))} 秒` : `${Math.round(capMs / 60_000)} 分钟`
+      return {
+        kind: 'pending',
+        childId: child.id,
+        text: `等待已超过上限（${capLabel}），子单 ${child.id} 仍在运行、未被取消。`
+      }
+    }
+  }
+  /** 调查子单是否已到终局：failed 但仍挂着自动重试（如 429 退避）的不算——与委派循环同一口径，
+   *  否则会把「正在重试」报成失败，还会让重试成功后的报告被送达标记挡掉。 */
+  private isInvestigationSettled(task: Task): boolean {
+    return task.status === 'done' || task.status === 'cancelled'
+      || (task.status === 'failed' && !this.hasPendingRetry(task.id))
+  }
+
+  /** 迟到调查回灌是否适用于本会话（办公室/会议会话的调查只在发言回合内有意义） */
+  private supportsLateInvestigationDelivery(task: Task): boolean {
+    return !task.parentTaskId && !isOfficeTask(task) && !task.council
+  }
+
   /** facade：worker 编号预留已迁 ledger（批次 4a） */
   private reserveWorkerIndex(taskId: string) {
     return this.delegateLedger.reserveWorkerIndex(taskId)
@@ -1057,7 +1178,7 @@ export class TaskRunner {
   /** 探测领队任务的主工作区是否为大仓并缓存提示（仅主领队且未锁定 sparseDirs 时探测；失败/小仓清空） */
   private async refreshTaskLargeRepoHint(task: Task): Promise<void> {
     const workdir = (task.workdir ?? '').trim()
-    if (!workdir || task.parentTaskId || task.council || isOfficeTask(task) || task.worktree?.sparseDirs?.length) {
+    if (!workdir || task.parentTaskId || task.council || task.consult || isOfficeTask(task) || task.worktree?.sparseDirs?.length) {
       this.taskLargeRepoHints.delete(task.id)
       return
     }
@@ -1071,7 +1192,7 @@ export class TaskRunner {
   }
 
   private readableParentTasks(task: Task) {
-    if (!task.parentTaskId || task.parentTaskId === task.id) return undefined
+    if (!task.parentTaskId || task.parentTaskId === task.id || task.council || task.consult) return undefined
     const parent = this.store.get(task.parentTaskId)
     if (!parent || isOfficeTask(parent) || !parent.prompt.trim()) return undefined
     const visited = new Set([task.id, parent.id])
@@ -1086,7 +1207,7 @@ export class TaskRunner {
   }
 
   private familyNotePermission(task: Task): 'manage' | 'readonly' {
-    return task.council || isOfficeTask(task) || task.parentTaskId ? 'readonly' : 'manage'
+    return task.council || task.consult || isOfficeTask(task) || task.parentTaskId ? 'readonly' : 'manage'
   }
 
   /** 计算任务的 AgentDeck 平台认知上下文（角色、工作区契约、可派名单、咨询对象与协议通道） */
@@ -1094,32 +1215,40 @@ export class TaskRunner {
     const team = this.getTeam?.() ?? []
     const me = team.find((a) => a.id === task.agentId)
     const isCouncil = !!task.council
-    const office = !isCouncil && isOfficeTask(task)
+    const isConsult = !!task.consult
+    const office = !isCouncil && !isConsult && isOfficeTask(task)
     const isWorker = !!task.parentTaskId
-    const isInvestigation = !isCouncil && !!task.suppressIssue && !!task.parentTaskId
+    const isInvestigation = !isCouncil && !isConsult && !!task.suppressIssue && !!task.parentTaskId
     const workspaceKey = this.taskWorkspaceKeys.get(task.id) ?? deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir)
-    const subs = isCouncil
+    const subs = (isCouncil || isConsult)
       ? []
       : (me?.subordinates ?? [])
         .map((id) => team.find((a) => a.id === id))
         .filter((a): a is AgentLike => !!a && isSubordinateActiveForLeader(me, a, workspaceKey))
-    const subIds = new Set([...(me?.subordinates ?? []), ...subs.map((s) => s.id)])
-    const consultEnabled = !isCouncil && this.opts().consultEnabled !== false
-    const peers = (me && consultEnabled)
-      ? team.filter((a) => a.id !== me.id && a.backend.toLowerCase() !== 'dsh' && !subIds.has(a.id) && isCaptainLike(a))
+    const consultMode = resolveConsultMode({
+      consultMode: this.opts().consultMode,
+      consultEnabled: this.opts().consultEnabled
+    })
+    const consultLimit = Math.max(0, this.opts().maxConsultsPerTask ?? DEFAULT_MAX_CONSULTS_PER_TASK)
+    const explicitConsultantsOnly = !!this.consultService
+    const consultEnabled = !isCouncil && !isConsult && consultMode !== 'off' && (!explicitConsultantsOnly || consultLimit > 0)
+    const peers = (me && consultEnabled && !office && !isWorker)
+      ? resolveConsultTargets(me, team, { subs, explicitOnly: explicitConsultantsOnly })
       : []
-    const isLeader = !isCouncil && !office && !isInvestigation && task.backend !== 'dsh'
+    const isLeader = !isCouncil && !isConsult && !office && !isInvestigation && task.backend !== 'dsh'
       && (subs.length > 0 || (!!task.agentId && (!me || (!!me.role && /队长|领队|captain|leader/i.test(me.role)))))
     const roleKind: HostRoleKind = isCouncil
       ? 'council'
-      : office
+      : isConsult
+        ? 'consult'
+        : office
         ? 'office'
         : (subs.length > 0 && !isInvestigation && task.backend !== 'dsh')
           ? 'leader'
           : isWorker
             ? 'worker'
             : 'solo'
-    const workspaceKind: HostWorkspaceKind = (isCouncil || me?.sharedWorkspace || isInvestigation)
+    const workspaceKind: HostWorkspaceKind = (isCouncil || isConsult || me?.sharedWorkspace || isInvestigation)
       ? 'shared-readonly'
       : task.worktree
         ? 'isolated-worktree'
@@ -1137,7 +1266,7 @@ export class TaskRunner {
       : me
     const transport = this.resolveDelegationTransport(backend)
     const sysMode = this.resolveSystemPromptMode(backend)
-    const canHandoff = !isCouncil && !isWorker && !office && !!task.issueId
+    const canHandoff = !isCouncil && !isConsult && !isWorker && !office && !!task.issueId
     // 阶段接力显式收官只对接力后继棒暴露（首棒/委派子单/会议零噪音）
     const canConcludeRelay = canHandoff && !!task.continuesFrom
     const familyNotePermission = this.familyNotePermission(task)
@@ -1147,7 +1276,7 @@ export class TaskRunner {
     const maxDepth = this.opts().delegateMaxDepth ?? MAX_DEPTH
     const canConveneCouncil = !!this.innerCouncil && (roleKind === 'leader' || roleKind === 'solo') && task.backend !== 'dsh' && (this.opts().maxCouncilsPerTask ?? DEFAULT_MAX_COUNCILS_PER_TASK) > 0
     const activeRules = (this.taskWorkspaceRules.get(task.id) ?? []).filter((r) => ruleMatchesRole(r.target, roleKind))
-    return { me, framingAgent, team, isCouncil, office, isWorker, isInvestigation, isLeader, roleKind, workspaceKind, workspaceKey, consultEnabled, canConveneCouncil, activeRules, transport, sysMode, subs, peers, canHandoff, canConcludeRelay, familyNotePermission, parents, maxRounds, maxTotalRounds, maxDepth }
+    return { me, framingAgent, team, isCouncil, isConsult, office, isWorker, isInvestigation, isLeader, roleKind, workspaceKind, workspaceKey, consultEnabled, explicitConsultantsOnly, canConveneCouncil, activeRules, transport, sysMode, subs, peers, canHandoff, canConcludeRelay, familyNotePermission, parents, maxRounds, maxTotalRounds, maxDepth }
   }
 
   /**
@@ -1234,9 +1363,10 @@ export class TaskRunner {
       maxRounds: ctx.maxRounds,
       workspaceKey: ctx.workspaceKey,
       consultEnabled: ctx.consultEnabled,
+      explicitConsultantsOnly: ctx.explicitConsultantsOnly,
       hasWorkspaceMemory: !!this.getSharedDir && !!task.workdir.trim(),
       hasTeamEvolution: !!this.teamEvolution,
-      hasAskUser: ctx.transport === 'mcp' && backend.supportsResume && (ctx.roleKind === 'leader' || ctx.roleKind === 'solo') && !task.parentTaskId && !isOfficeTask(task) && !task.council,
+      hasAskUser: ctx.transport === 'mcp' && backend.supportsResume && (ctx.roleKind === 'leader' || ctx.roleKind === 'solo') && !task.parentTaskId && !isOfficeTask(task) && !task.council && !task.consult,
       hasInnerCouncil: ctx.canConveneCouncil,
       userRules: ctx.activeRules,
       includePersona: true,
@@ -1349,9 +1479,10 @@ export class TaskRunner {
           maxRounds: live.host.maxRounds,
           workspaceKey: live.host.workspaceKey,
           consultEnabled: live.host.consultEnabled,
+          explicitConsultantsOnly: live.host.explicitConsultantsOnly,
           hasWorkspaceMemory: !!this.getSharedDir && !!live.task.workdir.trim(),
           hasTeamEvolution: !!this.teamEvolution,
-          hasAskUser: live.host.transport === 'mcp' && backend.supportsResume && (live.host.roleKind === 'leader' || live.host.roleKind === 'solo') && !live.task.parentTaskId && !isOfficeTask(live.task) && !live.task.council,
+          hasAskUser: live.host.transport === 'mcp' && backend.supportsResume && (live.host.roleKind === 'leader' || live.host.roleKind === 'solo') && !live.task.parentTaskId && !isOfficeTask(live.task) && !live.task.council && !live.task.consult,
           hasInnerCouncil: live.host.canConveneCouncil,
           userRules: live.host.activeRules,
           includePersona: true,
@@ -1391,6 +1522,9 @@ export class TaskRunner {
         const meetingTurn = this.activeMeetingTurns.get(taskId) === true
         const investigateAllowed = !host.office || meetingTurn
         const councilLimit = Math.max(0, this.opts().maxCouncilsPerTask ?? DEFAULT_MAX_COUNCILS_PER_TASK)
+        const consultLimit = Math.max(0, this.opts().maxConsultsPerTask ?? DEFAULT_MAX_CONSULTS_PER_TASK)
+        const consultUsed = this.consultService ? this.consultService.usedRoundsForParent(taskId) : 0
+        const activeConsults = this.consultService ? this.consultService.listActiveForParent(taskId) : undefined
         const councilUsed = (host.roleKind === 'leader' || host.roleKind === 'solo') && this.innerCouncil
           ? this.innerCouncil.list(taskId).length
           : 0
@@ -1415,10 +1549,14 @@ export class TaskRunner {
           currentDepth: depth,
           maxDepth: host.maxDepth,
           spawnsSuspended: this.delegateLedger.isSpawnsSuspended(taskId),
-          canConsult: !!this.onConsult && !host.office && !host.isCouncil && host.peers.length > 0,
-          canInvestigate: !!this.onInvestigate && !host.isCouncil && investigateAllowed && host.subs.length > 0,
-          hasInvestigateTool: !!this.onInvestigate && !host.isCouncil && host.subs.length > 0,
-          canAskUser: host.transport === 'mcp' && backend.supportsResume && (host.roleKind === 'leader' || host.roleKind === 'solo') && !current.parentTaskId && !isOfficeTask(current) && !current.council,
+          canConsult: (!!this.consultService || !!this.onConsult) && !host.office && !host.isCouncil && !host.isConsult && !host.isWorker && host.peers.length > 0,
+          ...(this.consultService ? {
+            activeConsults,
+            consultBudget: { used: consultUsed, limit: consultLimit, remaining: Math.max(0, consultLimit - consultUsed) }
+          } : {}),
+          canInvestigate: !!this.onInvestigate && !host.isCouncil && !host.isConsult && investigateAllowed && host.subs.length > 0,
+          hasInvestigateTool: !!this.onInvestigate && !host.isCouncil && !host.isConsult && host.subs.length > 0,
+          canAskUser: host.transport === 'mcp' && backend.supportsResume && (host.roleKind === 'leader' || host.roleKind === 'solo') && !current.parentTaskId && !isOfficeTask(current) && !current.council && !current.consult,
           canHandoff: host.canHandoff,
           canConcludeRelay: host.canConcludeRelay,
           canReadParentTask: !!host.parents,
@@ -1842,6 +1980,8 @@ export class TaskRunner {
       },
       onConsult: (call) => {
         if (!this.isCurrentRun(claim)) return
+        // 新版 ConsultService 会在创建/续聊 ConsultRecord 后发射携带 consultId 的协议动作，避免重复卡片
+        if (this.consultService) return
         this.emitProtocolAction(
           taskId,
           {
@@ -2078,7 +2218,7 @@ export class TaskRunner {
       let finalText = r.response
       /** <continue> 与 delegate 同源解析：领队用委派循环的全部回合文本，普通任务用首回合两源 */
       let scanTexts: string[] = [r.delegationText ?? '', r.response]
-      if (isOfficeTask(task) || task.council) {
+      if (isOfficeTask(task) || task.council || task.consult) {
         // 办公室会话与脑内会议参会会话不受理派单与咨询：
         // 越界输出的派单/评估/审核/咨询/接力标记一律只剥离展示并留痕，绝不建单、绝不发起咨询或接力。
         if (!isMcp) {
@@ -2087,7 +2227,7 @@ export class TaskRunner {
           const ignoredConsults = texts.reduce((max, text) => Math.max(max, parseConsultsMerged(text).length), 0)
           if (ignoredDelegates || ignoredConsults) {
             const parts = [ignoredDelegates ? `派单 ${ignoredDelegates} 个` : '', ignoredConsults ? `咨询 ${ignoredConsults} 个` : ''].filter(Boolean)
-            const label = task.council ? '脑内会议参会会话' : '办公室会话'
+            const label = task.council ? '脑内会议参会会话' : task.consult ? '专项咨询会话' : '办公室会话'
             this.note(taskId, `⚠ ${label}不受理${ignoredDelegates ? '派单' : ''}${ignoredDelegates && ignoredConsults ? '与' : ''}${ignoredConsults ? '咨询' : ''}标记（已忽略 ${parts.join('、')}）`, runCondition(claim))
           }
           finalText = stripContinue(stripConsults(stripReviews(stripRoundNotes(stripDelegates(finalText)))))
@@ -2139,7 +2279,8 @@ export class TaskRunner {
           ...(isMcp ? {
             setMcpActiveReports: (reports) => this.mcpServer.setActiveReports(taskId, claim.runId, reports),
             drainMcpRoundActions: () => this.mcpServer.drainRoundFeedbackActions(taskId, claim.runId),
-            ...(this.innerCouncil ? { resolvePendingCouncils: () => this.resolvePendingCouncilsTurn(taskId, session, claim) } : {})
+            ...(this.innerCouncil ? { resolvePendingCouncils: () => this.resolvePendingCouncilsTurn(taskId, session, claim) } : {}),
+            ...(this.consultService ? { resolvePendingConsults: () => this.resolvePendingConsultsTurn(taskId, session, claim) } : {})
           } : {}),
           onRoundChange: (round) => { this.runRoundCounters.set(taskId, round) },
           buildTurnAnchor: ({ remainingRounds, activeReportSeqs }) => {
@@ -2168,7 +2309,7 @@ export class TaskRunner {
       // meeting-controller 的 speak）——办公室身份同时承载「会议发言」与「咨询应答」，
       // 拿身份当放行条件会让顾问把咨询当会议、真的发出调查。普通领队任务照旧（会议外的
       // 调查是既有能力，有独立 smoke 与预算记账），不受此闸约束。
-      if (this.isCurrentRun(claim) && isMcp && this.innerCouncil && !isOfficeTask(task) && !task.council && !task.parentTaskId) {
+      if (this.isCurrentRun(claim) && isMcp && this.innerCouncil && !isOfficeTask(task) && !task.council && !task.consult && !task.parentTaskId) {
         const councilLoopCap = Math.max(1, (this.opts().maxCouncilsPerTask ?? DEFAULT_MAX_COUNCILS_PER_TASK) + 1)
         for (let ci = 0; ci < councilLoopCap; ci++) {
           const councilTurn = await this.resolvePendingCouncilsTurn(taskId, session, claim)
@@ -2178,7 +2319,7 @@ export class TaskRunner {
         }
       }
       if (!this.isCurrentRun(claim)) return finalText
-      const investigateAllowed = !task.council && (!isOfficeTask(task) || meetingTurn)
+      const investigateAllowed = !task.council && !task.consult && (!isOfficeTask(task) || meetingTurn)
       if (this.onInvestigate && investigateAllowed) {
         const investigation = await this.completeInvestigates(taskId, session, finalText, scanTexts, task.parentTaskId ? 1 : 0, claim)
         finalText = investigation.finalText
@@ -2199,7 +2340,7 @@ export class TaskRunner {
       }
       if (!this.isCurrentRun(claim)) return finalText
       // 办公室会话与脑内会议参会会话不发起咨询
-      if (this.onConsult && !isOfficeTask(task) && !task.council) {
+      if ((this.consultService || this.onConsult) && !isOfficeTask(task) && !task.council && !task.consult) {
         const consultation = await this.completeConsults(taskId, session, finalText, scanTexts, consultDepth, claim)
         finalText = consultation.finalText
         scanTexts = consultation.scanTexts
@@ -2215,6 +2356,52 @@ export class TaskRunner {
       }
       await this.finalizeDone(taskId, finalText, claim)
     return finalText
+  }
+
+  private async resolvePendingConsultsTurn(
+    taskId: string,
+    session: BackendSession,
+    claim: RunClaim
+  ): Promise<{ handled: boolean; response?: string; delegationText?: string }> {
+    if (!this.consultService || !this.mcpServer.hasRun(taskId, claim.runId)) {
+      return { handled: false }
+    }
+    const calls = this.mcpServer.drainConsults(taskId, claim.runId)
+    if (!calls.length) return { handled: false }
+    const expected = runCondition(claim)
+    const consultMode = resolveConsultMode({
+      consultMode: this.opts().consultMode,
+      consultEnabled: this.opts().consultEnabled
+    })
+    if (consultMode === 'off') {
+      this.note(taskId, '⚠ 专项咨询已在设置中关闭', expected)
+      return { handled: false }
+    }
+    const task = this.store.get(taskId)
+    let answers: Awaited<ReturnType<ConsultService['executeBatch']>> = []
+    try {
+      this.suspendForWait(taskId, claim, { reason: 'consult', waitingCount: calls.length })
+      answers = await this.consultService.executeBatch({
+        sourceTaskId: taskId,
+        sourceAgentId: task?.agentId,
+        calls,
+        consultMode,
+        confirmSeconds: this.opts().consultConfirmSeconds ?? DEFAULT_CONSULT_CONFIRM_SECONDS,
+        maxConsultsPerTask: this.opts().maxConsultsPerTask ?? DEFAULT_MAX_CONSULTS_PER_TASK
+      })
+    } finally {
+      this.resumeFromWait(taskId, claim)
+    }
+    if (!this.isCurrentRun(claim) || !answers.length) return { handled: false }
+    this.note(taskId, '咨询回复已回灌，等待继续', expected)
+    const turn = await this.sendTurn(taskId, session, consultReplyFeedback(answers), claim)
+    if (!this.isCurrentRun(claim)) return { handled: false }
+    if (!turn.ok) throw new Error(turn.error || '咨询回灌回合失败')
+    return {
+      handled: true,
+      response: turn.response,
+      delegationText: turn.delegationText ?? ''
+    }
   }
 
   private async resolvePendingCouncilsTurn(
@@ -2308,22 +2495,82 @@ export class TaskRunner {
       }
       return { finalText: isMcp ? finalText : stripInvestigates(finalText), scanTexts }
     }
-    const reports: Array<{ to: string; text: string }> = []
+    const reports: Array<{ to: string; text: string; childId?: string; runId?: string }> = []
+    const notices: Array<{ to: string; text: string; pending?: boolean; childId?: string; runId?: string }> = []
     for (const call of calls) {
       if (!this.isCurrentRun(claim)) return { finalText, scanTexts }
-      const report = await this.onInvestigate?.({ sourceTaskId: taskId, call, depth })
+      const receipt = await this.onInvestigate?.({ sourceTaskId: taskId, call, depth })
       if (!this.isCurrentRun(claim)) return { finalText, scanTexts }
-      if (report?.trim()) reports.push({ to: call.to, text: report.trim() })
+      // 字符串回执 = 调查报告（既有接线与 smoke 桩的兼容形态）；结构化回执按类型分流。
+      // 正文来自队员可控的子单输出：与其它回灌同规，先破坏协议字面量再进领队提示词
+      const safe = (text: string) => escapeProtocolLiterals(text.trim())
+      if (typeof receipt === 'string') {
+        if (receipt.trim()) reports.push({ to: call.to, text: safe(receipt) })
+      } else if (receipt?.kind === 'report') {
+        if (receipt.text.trim()) reports.push({ to: call.to, text: safe(receipt.text), childId: receipt.childId, runId: receipt.runId })
+      } else if (receipt?.kind === 'pending' || receipt?.kind === 'failed') {
+        notices.push({ to: call.to, text: safe(receipt.text), ...(receipt.kind === 'pending' ? { pending: true } : { childId: receipt.childId, runId: receipt.runId }) })
+      }
     }
-    if (!reports.length) return { finalText: isMcp ? finalText : stripInvestigates(finalText), scanTexts }
-    this.note(taskId, '调查结果已回灌，等待继续', expected)
-    const turn = await this.sendTurn(taskId, session, investigationFeedback(reports), claim)
+    if (!reports.length && !notices.length) return { finalText: isMcp ? finalText : stripInvestigates(finalText), scanTexts }
+    // 时间线口径如实：只有真拿到报告才叫「调查结果已回灌」
+    const hasPending = notices.some((notice) => notice.pending)
+    this.note(taskId, reports.length && !notices.length ? '调查结果已回灌，等待继续'
+      : reports.length ? '调查结果已回灌（另有调查未产出结果，原因一并告知），等待继续'
+        : hasPending ? '调查尚未完成：子单仍在运行，已如实告知领队'
+          : '调查未产出结果，原因已告知领队', expected)
+    const feedback = [
+      reports.length ? investigationFeedback(reports) : '',
+      notices.length ? investigationNoticeFeedback(notices, { lateDelivery: !!this.store.get(taskId) && this.supportsLateInvestigationDelivery(this.store.get(taskId)!) }) : ''
+    ].filter(Boolean).join('\n\n')
+    const turn = await this.sendTurn(taskId, session, feedback, claim)
     if (!this.isCurrentRun(claim)) return { finalText, scanTexts }
     if (!turn.ok) throw new Error(turn.error || '调查结果回灌回合失败')
+    // 报告与终局失败都已如实送达领队：按回执里的运行身份落送达标记，此后不再进迟到调查回灌
+    // （pending 不盖戳——子单还在跑，结果出来后要补送）
+    for (const item of [...reports, ...notices]) {
+      if (item.childId) this.markChildReportDelivered(item.childId, item.runId)
+    }
     finalText = turn.response
     scanTexts = [turn.delegationText ?? '', turn.response]
     drainBrokenInvestigates()
     return { finalText: isMcp ? finalText : stripInvestigates(finalText), scanTexts }
+  }
+
+  /** 记下子单报告送达领队的时间。带上报告所属的 runId 时按它条件写：等回灌期间子单若已被
+   *  续聊成新一轮，旧报告的送达标记不能盖到新运行上（新运行的报告仍需送达）。 */
+  private markChildReportDelivered(childId: string, runId?: string): void {
+    const child = this.store.get(childId)
+    if (!child || child.delegateDeliveredAt) return
+    if (runId !== undefined && child.runId !== runId) return
+    // 没有运行身份的子单（从未真正跑起来）条件写无处落脚，直接写
+    if (child.runId) this.store.updateIf(childId, { runId: child.runId }, { delegateDeliveredAt: Date.now() })
+    else this.store.update(childId, { delegateDeliveredAt: Date.now() })
+  }
+
+  /** 迟到调查回灌的候选：本领队名下带调查标记、现已终局却从未送达的只读调查子单（失败/取消同样如实告知）。
+   *  办公室/会议会话不适用——它们的调查只在发言回合内有意义。 */
+  private undeliveredInvestigations(task: Task): Task[] {
+    if (!this.supportsLateInvestigationDelivery(task)) return []
+    return this.store.list().filter((child) => child.investigation === true && child.parentTaskId === task.id
+      && !child.delegateDeliveredAt
+      && this.isInvestigationSettled(child))
+  }
+
+  /** 迟到调查回灌的单篇正文：结果整篇（超长截断并注明），失败/取消如实写原因 */
+  private lateInvestigationText(child: Task): string {
+    const text = child.status === 'done'
+      ? (child.result?.trim() ? child.result : '（调查没有返回文字）')
+      : `调查任务 ${child.status}：${child.error ?? '无最终报告'}`
+    return text.length > LATE_INVESTIGATION_MAX_CHARS
+      ? `${text.slice(0, LATE_INVESTIGATION_MAX_CHARS)}\n…（报告过长已截断，全文见该子单）`
+      : text
+  }
+
+  private workerNameOf(child: Task): string {
+    return (this.getTeam?.() ?? []).find((agent) => agent.id === child.agentId)?.name
+      || child.title.split(':')[0]?.trim()
+      || child.backend
   }
 
   /**
@@ -2361,24 +2608,46 @@ export class TaskRunner {
     for (;;) {
       const rawCalls = isMcp ? this.mcpServer.drainConsults(taskId, claim.runId) : parseConsultsMerged(...scanTexts)
       const calls = rawCalls.filter((call) => {
-        const key = `${call.to}\n${call.prompt}`
+        const key = `${call.to}\n${call.consultId ?? ''}\n${call.prompt}`
         if (seen.has(key)) return false
         seen.add(key)
         return true
       })
       if (!calls.length) return { finalText: isMcp ? finalText : stripConsults(finalText), scanTexts }
-      if (this.opts().consultEnabled === false) {
-        this.note(taskId, '⚠ 跨队长静默咨询已在设置中禁用', expected)
+      const consultMode = resolveConsultMode({
+        consultMode: this.opts().consultMode,
+        consultEnabled: this.opts().consultEnabled
+      })
+      if (consultMode === 'off') {
+        this.note(taskId, '⚠ 专项咨询已在设置中关闭', expected)
         return { finalText: isMcp ? finalText : stripConsults(finalText), scanTexts }
       }
       if (rounds >= MAX_CONSULT_ROUNDS) return { finalText: isMcp ? finalText : stripConsults(finalText), scanTexts }
       rounds++
-      const answers: Array<{ from: string; text: string }> = []
-      for (const call of calls) {
+      let answers: Array<{ from: string; text: string; consultId?: string; round?: number; skipped?: boolean }> = []
+      if (this.consultService) {
+        const task = this.store.get(taskId)
+        try {
+          this.suspendForWait(taskId, claim, { reason: 'consult', waitingCount: calls.length })
+          answers = await this.consultService.executeBatch({
+            sourceTaskId: taskId,
+            sourceAgentId: task?.agentId,
+            calls,
+            consultMode,
+            confirmSeconds: this.opts().consultConfirmSeconds ?? DEFAULT_CONSULT_CONFIRM_SECONDS,
+            maxConsultsPerTask: this.opts().maxConsultsPerTask ?? DEFAULT_MAX_CONSULTS_PER_TASK
+          })
+        } finally {
+          this.resumeFromWait(taskId, claim)
+        }
         if (!this.isCurrentRun(claim)) return { finalText, scanTexts }
-        const answer = await this.onConsult?.({ sourceTaskId: taskId, call, depth: consultDepth })
-        if (!this.isCurrentRun(claim)) return { finalText, scanTexts }
-        if (answer?.trim()) answers.push({ from: call.to, text: answer.trim() })
+      } else {
+        for (const call of calls) {
+          if (!this.isCurrentRun(claim)) return { finalText, scanTexts }
+          const answer = await this.onConsult?.({ sourceTaskId: taskId, call, depth: consultDepth })
+          if (!this.isCurrentRun(claim)) return { finalText, scanTexts }
+          if (answer?.trim()) answers.push({ from: call.to, text: answer.trim() })
+        }
       }
       if (!answers.length) return { finalText: isMcp ? finalText : stripConsults(finalText), scanTexts }
       this.note(taskId, '咨询回复已回灌，等待继续', expected)
@@ -2579,7 +2848,7 @@ export class TaskRunner {
     const ports: ExecutionPorts<IsolatedState> = {
       start: async () => {
         if (this.getSharedDir) await this.refreshTaskWorkspaceContext(taskId, task.workdir)
-        if ((task.workdir ?? '').trim() && !task.parentTaskId && !task.council && !isOfficeTask(task) && !task.worktree?.sparseDirs?.length) {
+        if ((task.workdir ?? '').trim() && !task.parentTaskId && !task.council && !task.consult && !isOfficeTask(task) && !task.worktree?.sparseDirs?.length) {
           await this.refreshTaskLargeRepoHint(task)
         } else {
           this.taskLargeRepoHints.delete(taskId)
@@ -2870,7 +3139,7 @@ export class TaskRunner {
     if (this.getSharedDir) {
       await this.refreshTaskWorkspaceContext(taskId, task.workdir)
     }
-    if ((task.workdir ?? '').trim() && !task.parentTaskId && !task.council && !isOfficeTask(task) && !task.worktree?.sparseDirs?.length) {
+    if ((task.workdir ?? '').trim() && !task.parentTaskId && !task.council && !task.consult && !isOfficeTask(task) && !task.worktree?.sparseDirs?.length) {
       await this.refreshTaskLargeRepoHint(task)
     } else {
       this.taskLargeRepoHints.delete(taskId)
@@ -2885,7 +3154,7 @@ export class TaskRunner {
       try {
         const memoryItems = await getWorkspaceMemoryIndex(this.getSharedDir(), task.workdir)
         memoryBlock = buildWorkspaceMemoryIndexBlock(memoryItems, hostCtx.transport, {
-          readOnly: hostCtx.roleKind === 'worker' || hostCtx.roleKind === 'council'
+          readOnly: hostCtx.roleKind === 'worker' || hostCtx.roleKind === 'council' || hostCtx.roleKind === 'consult'
         })
       } catch (err) {
         console.warn('[TaskRunner] Failed to load workspace memory index', err)
@@ -2902,7 +3171,8 @@ export class TaskRunner {
           agent: hostCtx.framingAgent, team, roleKind: hostCtx.roleKind,
           workspaceKind: hostCtx.workspaceKind, transport: 'mcp', workspaceKey: hostCtx.workspaceKey,
           canReadParentTask: !!hostCtx.parents,
-          hasWorkspaceMemory: !!this.getSharedDir && !!task.workdir.trim(), userRules: hostCtx.activeRules
+          hasWorkspaceMemory: !!this.getSharedDir && !!task.workdir.trim(), userRules: hostCtx.activeRules,
+          largeRepoHint: this.taskLargeRepoHints.get(taskId)
         })
         assembled = `${brief}\n\n${taskBody}`
       } else {
@@ -2919,6 +3189,7 @@ export class TaskRunner {
           maxRounds: hostCtx.maxRounds,
           workspaceKey: hostCtx.workspaceKey,
           consultEnabled: hostCtx.consultEnabled,
+          explicitConsultantsOnly: hostCtx.explicitConsultantsOnly,
           hasWorkspaceMemory: !!this.getSharedDir && !!task.workdir.trim(),
           hasTeamEvolution: !!this.teamEvolution,
           hasInnerCouncil: hostCtx.canConveneCouncil,
@@ -2934,8 +3205,8 @@ export class TaskRunner {
       if (task.handoff) assembled = `${assembled}\n\n${task.transfer ? transferContextBlock(task.handoff) : handoffNoteBlock(task.handoff)}`
       if (!office && me?.subordinates?.length && task.backend !== 'dsh' && !(task.suppressIssue && task.parentTaskId)) {
         const block = hostCtx.transport === 'mcp'
-          ? buildMcpDelegationBlock(me, team, { workspaceKey: hostCtx.workspaceKey, consultEnabled: hostCtx.consultEnabled })
-          : buildDelegationBlock(me, team, { workspaceKey: hostCtx.workspaceKey, consultEnabled: hostCtx.consultEnabled })
+          ? buildMcpDelegationBlock(me, team, { workspaceKey: hostCtx.workspaceKey, consultEnabled: hostCtx.consultEnabled, explicitConsultantsOnly: hostCtx.explicitConsultantsOnly })
+          : buildDelegationBlock(me, team, { workspaceKey: hostCtx.workspaceKey, consultEnabled: hostCtx.consultEnabled, explicitConsultantsOnly: hostCtx.explicitConsultantsOnly })
         if (block) assembled = `${assembled}\n\n${block}`
       }
       // 阶段接力协议（仅支持接力的任务注入，即非子单、非办公室且关联了 Issue）
@@ -3004,6 +3275,7 @@ export class TaskRunner {
     const needsTriage = !(task.thinking && isThinkingLevel(task.thinking))
       && !task.skipTriage
       && !task.council
+      && !task.consult
       && !office
       && me?.thinking === 'auto'
       && !!backend.thinkingSwitchMode
@@ -3373,14 +3645,23 @@ export class TaskRunner {
     if (!this.kernel.sessionOf(taskId) && !task.sessionId) return { ok: false, error: '无会话可恢复' }
     const pendingChildren = this.store.list().filter((child) => child.parentTaskId === taskId && child.delegateSourceRunId && !child.delegateDeliveredAt)
     const pendingRejects = (task.delegateRejections ?? []).filter((entry) => !entry.deliveredAt)
+    // 迟到调查回灌：此前等待结束时仍未完成、此后才出结果的只读调查，整篇随本次消息送达
+    const lateInvestigations = this.undeliveredInvestigations(task).sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
+    const lateBatch = lateInvestigations.slice(0, LATE_INVESTIGATION_MAX_REPORTS)
     const safeReceipt = (value: string, limit: number) => escapeProtocolLiterals(value.slice(0, limit).replace(/[\r\n]+/g, ' '))
     const recoveryLines = [
       ...pendingChildren.map((child) => `- 已接单 ${child.id}（${child.status}）：${safeReceipt(child.title, 100)}${child.result ? `；结果：${safeReceipt(child.result, 400)}` : ''}`),
       ...pendingRejects.map((entry) => `- 未建单（运行 ${entry.runId}）：${safeReceipt(entry.reason, 600)}`)
     ].slice(0, 30)
     const recoveryNotice = recoveryLines.length ? delegateRecoveryNotice(recoveryLines) : ''
+    const lateNotice = lateInvestigations.length
+      ? lateInvestigationNotice(lateBatch.map((child) => ({
+        to: escapeProtocolLiterals(this.workerNameOf(child)),
+        text: escapeProtocolLiterals(this.lateInvestigationText(child))
+      })), lateInvestigations.length - lateBatch.length)
+      : ''
     const hostCtx = this.resolveHostContext(task, backend)
-    const turnContent = (wantsHandoff ? `${hostCtx.transport === 'mcp' ? MCP_HANDOFF_CUE : HANDOFF_CUE}\n（用户原话：${message}）` : message) + recoveryNotice
+    const turnContent = (wantsHandoff ? `${hostCtx.transport === 'mcp' ? MCP_HANDOFF_CUE : HANDOFF_CUE}\n（用户原话：${message}）` : message) + recoveryNotice + lateNotice
     // 领队续聊同样武装台账（Prompt 模式开正文嗅探，MCP 模式仅初始化台账）；办公室会话不武装
     const me = hostCtx.me
     if (hostCtx.isLeader) this.armDelegateSniffer(taskId, { sniffText: hostCtx.transport !== 'mcp' })
@@ -3449,7 +3730,9 @@ export class TaskRunner {
     if (!claim) return { ok: false, error: '任务已开始新的执行，本次追问未生效' }
     if (opts?.onExecution) this.kernel.registerTurnStartObserver(claim.runId, opts.onExecution)
     const acknowledgeRecovery = () => {
-      if (!recoveryNotice || !this.isCurrentRun(claim)) return
+      if (!this.isCurrentRun(claim)) return
+      for (const child of lateBatch) this.markChildReportDelivered(child.id, child.runId)
+      if (!recoveryNotice) return
       for (const child of pendingChildren.slice(0, recoveryLines.length)) {
         if (!child.delegateDeliveredAt) this.store.updateIf(child.id, { runId: child.runId }, { delegateDeliveredAt: Date.now() })
       }
@@ -3484,7 +3767,7 @@ export class TaskRunner {
         this.note(taskId, `思考强度：${THINKING_LABEL[resolvedFollowUpThinking]}${opts?.thinkingReason ? `（${opts.thinkingReason}）` : ''}`, runCondition(claim))
       } else if (this.doomEscalatedTasks.delete(taskId)) {
         resolvedFollowUpThinking = resolveStaticThinking(this.store.get(taskId) ?? task, me)
-      } else if (!opts?.skipTriage && !opts?.meetingTurn && !isOfficeTask(task) && !task.council && me?.thinking === 'auto' && backend.thinkingSwitchMode === 'per-turn' && this.triageAssessor) {
+      } else if (!opts?.skipTriage && !opts?.meetingTurn && !isOfficeTask(task) && !task.council && !task.consult && me?.thinking === 'auto' && backend.thinkingSwitchMode === 'per-turn' && this.triageAssessor) {
         const latest = this.store.get(taskId) ?? task
         let res: TriageAssessResult
         try {
@@ -3562,7 +3845,7 @@ export class TaskRunner {
         }
       }
       if (this.getSharedDir) await this.refreshTaskWorkspaceContext(taskId, activeTask.workdir)
-      if ((activeTask.workdir ?? '').trim() && !activeTask.parentTaskId && !activeTask.council && !isOfficeTask(activeTask) && !activeTask.worktree?.sparseDirs?.length) {
+      if ((activeTask.workdir ?? '').trim() && !activeTask.parentTaskId && !activeTask.council && !activeTask.consult && !isOfficeTask(activeTask) && !activeTask.worktree?.sparseDirs?.length) {
         await this.refreshTaskLargeRepoHint(activeTask)
       } else {
         this.taskLargeRepoHints.delete(taskId)
@@ -3850,6 +4133,7 @@ export class TaskRunner {
     if (task.parentTaskId) return { ok: false, error: '子任务不支持待发送追问，请在领队任务上操作' }
     if (isOfficeTask(task)) return { ok: false, error: '办公室会话不支持待发送追问' }
     if (task.council) return { ok: false, error: '脑内会议成员不支持待发送追问' }
+    if (task.consult) return { ok: false, error: '专项咨询会话不支持待发送追问' }
     if (!this.enforceMeetingGuard(task)) return { ok: false, error: '会议已停止或删除，会话不再恢复' }
     const text = content.trim()
     // done 快路径：点击瞬间任务恰好已完成（队列空、无待答选项栏、无接力后继）→ 不排队，直接续聊
@@ -3967,6 +4251,7 @@ export class TaskRunner {
     if (task.parentTaskId) return { ok: false, error: '子任务不支持待发送追问，请在领队任务上操作' }
     if (isOfficeTask(task)) return { ok: false, error: '办公室会话不支持待发送追问' }
     if (task.council) return { ok: false, error: '脑内会议成员不支持待发送追问' }
+    if (task.consult) return { ok: false, error: '专项咨询会话不支持待发送追问' }
     if (!this.enforceMeetingGuard(task)) return { ok: false, error: '会议已停止或删除，会话不再恢复' }
     // 解析待发正文与 relay：itemId 从队列取，content 直接取输入
     let targetContent = ''
@@ -4063,7 +4348,7 @@ export class TaskRunner {
     if (!latest?.pendingFollowUps?.length) return
     if (latest.pendingQuestion?.status === 'pending') return
     if (findHandoffSuccessor(this.store.list(), latest)) return
-    if (latest.parentTaskId || isOfficeTask(latest) || latest.council) return
+    if (latest.parentTaskId || isOfficeTask(latest) || latest.council || latest.consult) return
     if (!this.enforceMeetingGuard(latest)) return
     // finalizeDone 落库后到下一回合 claim 之间无缝保活 isIdle() === false
     this.pendingFollowUpDrains.add(taskId)
@@ -4253,6 +4538,8 @@ export class TaskRunner {
   async cancel(taskId: string, note?: { reason?: string; preserveProviderSession?: boolean; customNote?: string }): Promise<{ ok: boolean; error?: string; warning?: string }> {
     const task = this.store.get(taskId)
     if (!task) return { ok: false, error: '任务不存在' }
+    // 联动中止本任务在途的咨询确认与只读咨询子单（不阻断当前取消流程）
+    void this.consultService?.cancelForParent(taskId).catch(() => {})
     const preserveProviderSession = note?.preserveProviderSession === true
     if (task.pendingQuestion?.status === 'pending') {
       this.store.updateIf(taskId, { status: task.status, runId: task.runId, executionOwner: task.executionOwner }, { pendingQuestion: { ...task.pendingQuestion, status: 'cancelled', answeredAt: Date.now() } })
@@ -4372,10 +4659,12 @@ export class TaskRunner {
     const reasons: string[] = []
     for (const task of this.store.list()) {
       if (task.status !== 'running') continue
-      const tag = task.parentTaskId
-        ? '（子任务）'
-        : task.council
-          ? '（脑内会议）'
+      const tag = task.consult
+        ? '（专项咨询）'
+        : task.parentTaskId
+          ? '（子任务）'
+          : task.council
+            ? '（脑内会议）'
           : task.meetingId
             ? '（会议）'
             : isOfficeTask(task)

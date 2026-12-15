@@ -177,6 +177,9 @@ export interface McpContextSnapshot {
   maxDepth: number
   spawnsSuspended: boolean
   canConsult: boolean
+  /** 本任务已有可续聊咨询清单与剩余预算（新版 ConsultService 提供） */
+  activeConsults?: Array<{ consultId: string; targetName: string; targetBackend: string; status: string; rounds: number; canContinue: boolean }>
+  consultBudget?: { used: number; limit: number; remaining: number }
   canInvestigate: boolean
   /** 领队追问面：当前 Run 下归属本领队的子单及各自能否被 agentdeck_followup_worker 追问 */
   followableChildren?: Array<{ childTaskId: string; worker: string; backend: string; title: string; status: string; sharedWorkspace: boolean; canFollowUp: boolean; reason?: string }>
@@ -488,13 +491,15 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
     const peerDesc = snap.consultPeers.map((p) => `${p.name}（${p.backend}${p.role ? '，' + p.role : ''}）`).join('；')
     tools.push({
       name: AGENTDECK_MCP_TOOLS.consultCaptain,
-      description: `向其他队长咨询专业意见或复核（只拿意见不派活；提交后请结束当前回复，系统会在下一回合回灌对方意见）。可咨询队长：${peerDesc}。`,
+      description: `向已配置的可咨询专员/队长发起 1v1 只读专项讨论（共享当前工作区查码、只拿设计意见不派活改代码；若对本任务已有咨询需继续追问细节，可传 consultId 续聊；提交后请结束当前回复，系统会在确认后执行并回灌对方意见）。可咨询对象：${peerDesc}。`,
       inputSchema: {
         type: 'object',
         properties: {
-          to: { type: 'string', enum: peerNames, description: `目标队长名称：${peerDesc}` },
-          prompt: { type: 'string', description: '自包含的咨询问题（背景 + 需要对方确认什么）' },
-          reason: { type: 'string', description: '可选：一句话说明咨询原因' }
+          to: { type: 'string', enum: peerNames, description: `目标专员/队长名称：${peerDesc}` },
+          prompt: { type: 'string', description: '自包含的咨询问题或追问内容（背景 + 需要对方确认的设计细节）' },
+          reason: { type: 'string', description: '可选：一句话说明讨论议题（展示在确认条与卡片头部）' },
+          consultId: { type: 'string', description: '可选：传入本任务既有咨询 ID（见回灌回复或 agentdeck_context.consult.activeConsults）以复用原会话继续多轮讨论' },
+          thinking: { type: 'string', enum: ['off', 'low', 'medium', 'high', 'xhigh', 'max'], description: '可选：覆盖本次咨询思考强度' }
         },
         required: ['to', 'prompt'],
         additionalProperties: false
@@ -506,7 +511,7 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
     const workerNames = snap.subordinates.map((s) => s.name)
     tools.push({
       name: AGENTDECK_MCP_TOOLS.investigate,
-      description: '派发只读调查任务给名下队员（共享工作区只读检查，不修改文件；办公室会话仅在会议发言回合可用，非会议咨询回合调用将被拒绝；提交后结束回复等待调查结果回灌）。',
+      description: '派发只读调查/代码审查任务给名下队员（共享当前工作区只读检查，不创建 worktree、不修改文件；大仓纯只读审码/核查未提交改动优先用它零建树秒级启动；办公室会话仅在会议发言回合可用，非会议咨询回合调用将被拒绝；提交后结束回复等待结果回灌）。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -628,7 +633,7 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
         additionalProperties: false
       }
     })
-    if (snap.roleKind !== 'worker' && snap.roleKind !== 'council') {
+    if (snap.roleKind !== 'worker' && snap.roleKind !== 'council' && snap.roleKind !== 'consult') {
       tools.push({
         name: AGENTDECK_MCP_TOOLS.memoryUpsert,
         description: `新建或更新工作区避坑记忆。默认不写：常规任务写 0 条，不作为收尾例行动作。命中以下 3 类值得写 1 条，不必过度保守：真实排查出的踩坑/报错/返工（pitfall）；源码推断不出的外部环境、联调或保留原因等硬约束（decision）；用户本次会话明确纠正或强调的偏好（preference）。严禁写架构介绍、模块职责、源码一眼可见的常规事实或改动流水；context 仅用户维护。单次最多新建 ${WORKSPACE_MEMORY_MAX_CREATES_PER_RUN} 条，同类优先传旧 id 更新；用户 pinned 条目不可覆盖。`,
@@ -886,6 +891,18 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
           canHandoff: snap.canHandoff,
           ...(snap.largeRepoHint ? { largeRepoHint: snap.largeRepoHint } : {}),
           ...(snap.userRules?.length ? { userRules: snap.userRules } : {}),
+          ...(snap.canConsult || snap.activeConsults?.length ? {
+            consult: {
+              enabled: snap.canConsult,
+              peers: snap.consultPeers.map((p) => ({ name: p.name, backend: p.backend, role: p.role ?? '' })),
+              ...(snap.consultBudget ? {
+                usedConsults: snap.consultBudget.used,
+                maxConsultsPerTask: snap.consultBudget.limit,
+                remainingConsults: snap.consultBudget.remaining
+              } : {}),
+              ...(snap.activeConsults?.length ? { activeConsults: snap.activeConsults } : {})
+            }
+          } : {}),
           ...((snap.roleKind === 'leader' || snap.roleKind === 'solo') && entry.binding.innerCouncil ? {
             innerCouncil: {
               enabled: !!snap.canConveneCouncil,
@@ -1167,10 +1184,18 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
         }
       }
       const reason = typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : undefined
-      const key = `${peer.name}\n${prompt}`
-      const duplicate = entry.turnConsults.some((c) => `${c.to}\n${c.prompt}` === key)
+      const consultId = typeof args.consultId === 'string' && args.consultId.trim() ? args.consultId.trim() : undefined
+      const thinking = typeof args.thinking === 'string' && isThinkingLevel(args.thinking) ? args.thinking : undefined
+      const key = `${peer.name}\n${consultId ?? ''}\n${prompt}`
+      const duplicate = entry.turnConsults.some((c) => `${c.to}\n${c.consultId ?? ''}\n${c.prompt}` === key)
       if (!duplicate) {
-        const call: ConsultCall = { to: peer.name, prompt, ...(reason ? { reason } : {}) }
+        const call: ConsultCall = {
+          to: peer.name,
+          prompt,
+          ...(reason ? { reason } : {}),
+          ...(consultId ? { consultId } : {}),
+          ...(thinking ? { thinking } : {})
+        }
         entry.turnConsults.push(call)
         entry.binding.onConsult?.(call)
       }
@@ -1180,7 +1205,8 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
           accepted: true,
           ...(duplicate ? { deduplicated: true } : {}),
           to: peer.name,
-          nextStep: '咨询请求已登记。请结束当前回复，AgentDeck 会向对方队长转达问题并在下一回合回灌对方意见。'
+          ...(consultId ? { consultId } : {}),
+          nextStep: '咨询请求已登记。请结束当前回复，AgentDeck 会在确认后拉起专员只读讨论并在下一回合回灌对方意见。'
         }
       }
     }
@@ -1403,7 +1429,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       if (!entry.binding.workspaceMemory) {
         return { isError: true, payload: { ok: false, error: '当前任务未挂载工作区记忆端口。' } }
       }
-      if (snap.roleKind === 'worker' || snap.roleKind === 'council') {
+      if (snap.roleKind === 'worker' || snap.roleKind === 'council' || snap.roleKind === 'consult') {
         return { isError: true, payload: { ok: false, error: '只读协作角色（队员/脑内会议参会者）对工作区记忆仅拥有只读权限；请把建议写入交付意见，由领队决定是否录入。' } }
       }
       if (args.category === 'context') {
@@ -1443,7 +1469,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       if (!entry.binding.workspaceMemory) {
         return { isError: true, payload: { ok: false, error: '当前任务未挂载工作区记忆端口。' } }
       }
-      if (snap.roleKind === 'worker' || snap.roleKind === 'council') {
+      if (snap.roleKind === 'worker' || snap.roleKind === 'council' || snap.roleKind === 'consult') {
         return { isError: true, payload: { ok: false, error: '只读协作角色（队员/脑内会议参会者）对工作区记忆仅拥有只读权限，不能删除工作区记忆。' } }
       }
       const id = typeof args.id === 'string' ? args.id.trim() : ''

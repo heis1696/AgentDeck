@@ -310,6 +310,9 @@ export class ChildSpawner {
         this.store.noteWorktreeCleanupFailure(leaderDir, { name, reason: detail, ownerTaskId: taskId })
         this.note(taskId, `⚠ ${detail}`)
       }
+      let lastProgressPercent = -1
+      let lastProgressNoteAt = 0
+      const addStartedAt = Date.now()
       for (let attempt = 0; attempt < 3 && !wt; attempt++) {
         if (attempt) await new Promise((r) => setTimeout(r, 500))
         if (!active()) return null
@@ -319,6 +322,17 @@ export class ChildSpawner {
           onCleanupResidue: (failure) => { this.store.noteWorktreeCleanupFailure(leaderDir, failure) },
           // 取池未命中带原因上时间线（归池可观测性）：「这次为什么没省时间」可查
           onPoolMiss: (reason) => { guardedNote(`↘ 池未命中（${reason}），走全量建树`) },
+          // 大仓冷检出进度节流落时间线（耗时超 20s 后每推进 ≥20% 或每 60s 报一次，避免长时间黑盒）
+          onCheckoutProgress: ({ percent, done, total }) => {
+            if (!active() || total < 1_000) return
+            const now = Date.now()
+            if (now - addStartedAt < 20_000) return
+            if (percent < 100 && lastProgressPercent >= 0 && percent - lastProgressPercent < 20 && now - lastProgressNoteAt < 60_000) return
+            if (percent === 100 && lastProgressPercent === 100) return
+            lastProgressPercent = percent
+            lastProgressNoteAt = now
+            guardedNote(`↘ 隔离工作树检出中（${target.name}）：${percent}%（${done}/${total}）`)
+          },
           // 稀疏检出（声明 sparse 属性时）：建树侧目录校验/设置失败自行回落全量，
           // 结果带 sparse 观测面——成功/回落都在下方落时间线注记
           ...(sparseDirs.length ? { sparseDirs } : {})
@@ -383,7 +397,10 @@ export class ChildSpawner {
         // fail-closed：建树重试 3 次仍失败不再降级共享工作区——队员会在旧基线上白写、
         // 并行队员互相踩，隔离破了等于白派单。具名拒单走既有回灌通道（报首次 git 错误，
         // 重试余波不顶替）；仅 workdir 非 git 仓库/只读共享的环境性共享降级（上方分支）保留。
-        const why = `worktree 建立失败，请稍后重派${lastWtError ? `——${lastWtError}` : ''}`
+        const largeTimeoutHint = !sparseDirs.length && /超时/.test(lastWtError)
+          ? '（大仓提示：纯只读代码审查/核查请改用 agentdeck_investigate 零建树秒启；局部改代码请传 sparse 限定目录前缀）'
+          : ''
+        const why = `worktree 建立失败，请稍后重派${lastWtError ? `——${lastWtError}` : ''}${largeTimeoutHint}`
         guardedNote(`⚠ 拒绝派给 ${call.to}：${why}（不降级共享工作区）`)
         this.recordDelegateRejection(taskId, `to="${call.to}"：${why}`, { to: call.to, prompt: call.prompt })
         return null
@@ -571,6 +588,8 @@ export class ChildSpawner {
       workerIndex: this.workerCount(taskId) + 1,
       suppressIssue: true,
       trigger: 'meeting' as const,
+      // 明确的调查子单标记：迟到调查回灌只认它（形状与专项咨询子单相同，不能靠形状猜）
+      investigation: true,
       unavailableReason: '调查模式：共享工作区只读，不创建 worktree'
     }
     const child = this.taskCreator

@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { app } from 'electron'
 import { CHAT_PALETTES, CONCURRENCY_MAX, CONCURRENCY_MIN, DEFAULT_SETTINGS, type AppSettings } from '../shared/types'
+import { CONSULT_MODES, MAX_CONSULT_CONFIRM_SECONDS, MIN_CONSULT_CONFIRM_SECONDS } from '../shared/consult'
 import { atomicWriteJson } from './persistence'
 
 const file = () => path.join(app.getPath('userData'), 'settings.json')
@@ -29,6 +30,17 @@ export function loadSettings(): AppSettings {
     }
     if (!Number.isInteger(merged.workerConcurrency) || merged.workerConcurrency < CONCURRENCY_MIN || merged.workerConcurrency > CONCURRENCY_MAX) {
       merged.workerConcurrency = DEFAULT_SETTINGS.workerConcurrency
+    }
+    // 新版咨询设置归一化：旧版 settings.json 可能残留 consultEnabled=false，
+    // 升级后默认进入 'confirm'（且仅显式配置了 Agent.consultants 才会触发，绝不静默偷跑）
+    if (!merged.consultMode || !(CONSULT_MODES as readonly string[]).includes(merged.consultMode)) {
+      merged.consultMode = DEFAULT_SETTINGS.consultMode
+    }
+    if (!Number.isInteger(merged.consultConfirmSeconds) || (merged.consultConfirmSeconds ?? 0) < MIN_CONSULT_CONFIRM_SECONDS || (merged.consultConfirmSeconds ?? 0) > MAX_CONSULT_CONFIRM_SECONDS) {
+      merged.consultConfirmSeconds = DEFAULT_SETTINGS.consultConfirmSeconds
+    }
+    if (!Number.isInteger(merged.maxConsultsPerTask) || (merged.maxConsultsPerTask ?? -1) < 0 || (merged.maxConsultsPerTask ?? 0) > 10) {
+      merged.maxConsultsPerTask = DEFAULT_SETTINGS.maxConsultsPerTask
     }
     return merged
   } catch {

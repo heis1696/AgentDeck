@@ -35,6 +35,7 @@ import { loadPresets, type ApiPreset } from './presets'
 import { deriveWorkspaceKeySync } from '../shared/team-evolution'
 import { AgentRevisionStore, TeamEvolutionService, WorkerReviewStore } from './team-evolution'
 import { InnerCouncilService, InnerCouncilStore } from './inner-council'
+import { ConsultService, ConsultStore } from './consult-service'
 import { FamilyNoteStore, pruneOrphanFamilyNotes } from './family-notes'
 import { createZcodeBackend } from './backends/zcode'
 import { createClaudeBackend } from './backends/claude'
@@ -80,6 +81,7 @@ let taskService: TaskService
 let agentSessions!: AgentSessionRegistry
 let meetingController!: MeetingController
 let innerCouncil: InnerCouncilService | null = null
+let consultService: ConsultService | null = null
 let familyNoteStore: FamilyNoteStore | null = null
 let sidecarManager: SidecarManager
 let triageBroker: TriageBroker | null = null
@@ -545,6 +547,9 @@ const initMain = async (): Promise<void> => {
       delegateMaxDepth: settings.delegateMaxDepth,
       doomLoopThreshold: settings.doomLoopThreshold,
       autoMergeToBase: settings.autoMergeToBase ?? DEFAULT_SETTINGS.autoMergeToBase,
+      consultMode: settings.consultMode ?? DEFAULT_SETTINGS.consultMode,
+      consultConfirmSeconds: settings.consultConfirmSeconds ?? DEFAULT_SETTINGS.consultConfirmSeconds,
+      maxConsultsPerTask: settings.maxConsultsPerTask ?? DEFAULT_SETTINGS.maxConsultsPerTask,
       consultEnabled: settings.consultEnabled,
       maxGlobalClonesPerLeader: settings.maxGlobalClonesPerLeader,
       maxWorkspaceClonesPerLeader: settings.maxWorkspaceClonesPerLeader,
@@ -626,6 +631,40 @@ const initMain = async (): Promise<void> => {
     })
     innerCouncil.recover()
     runner.attachInnerCouncil(innerCouncil)
+    const consultStore = new ConsultStore(app.getPath('userData'))
+    consultService = new ConsultService({
+      store: consultStore,
+      taskStore: store,
+      getAgents: () => agents,
+      createConsultTask: (input) => taskService.createTask({
+        title: input.title,
+        prompt: input.prompt,
+        workdir: input.workdir,
+        backend: input.backend,
+        agentId: input.agentId,
+        ...(input.thinking ? { thinking: input.thinking } : {}),
+        ...(input.thinkingSource ? { thinkingSource: input.thinkingSource } : {}),
+        ...(input.thinkingReason ? { thinkingReason: input.thinkingReason } : {}),
+        parentTaskId: input.parentTaskId,
+        ...(input.familyId ? { familyId: input.familyId } : {}),
+        suppressIssue: input.suppressIssue,
+        trigger: input.trigger,
+        unavailableReason: input.unavailableReason,
+        consult: input.consult
+      }, 'meeting'),
+      enqueueTask: (task) => runner.enqueue(task),
+      followUpTask: (taskId, content, opts) => runner.followUp(taskId, content, opts),
+      cancelTask: (taskId) => runner.cancel(taskId),
+      supportsResume: (backendId) => backends.get(backendId)?.supportsResume === true,
+      hasUiClient: () => Boolean(mainWindow && !mainWindow.isDestroyed()),
+      onUpdated: (record) => mainWindow?.webContents.send('consults:updated', record),
+      onDeleted: (consultId) => mainWindow?.webContents.send('consults:deleted', consultId),
+      onConfirmRequest: (batch) => mainWindow?.webContents.send('consults:confirm-request', batch),
+      onConfirmClosed: (batchId) => mainWindow?.webContents.send('consults:confirm-closed', batchId),
+      onActionRecorded: (action) => runner.recordConsultAction(action)
+    })
+    consultService.recover()
+    runner.attachConsultService(consultService)
     agentSessions = new AgentSessionRegistry({ store, taskService, runner, getAgents: () => agents })
     runner.attachConsult(async ({ sourceTaskId, call, depth }) => {
       const source = store.get(sourceTaskId)
@@ -638,20 +677,8 @@ const initMain = async (): Promise<void> => {
         { collectFinal: true, consultDepth: depth + 1 })
       return result.ok ? (result.finalText ?? '（对方未返回文字意见）') : `咨询失败：${result.error ?? '未知错误'}`
     })
-    runner.attachInvestigate(async ({ sourceTaskId, call, depth }) => {
-      if (depth >= 1) return '调查深度已达上限；请基于已有信息判断。'
-      const child = await runner.spawnInvestigateChild(sourceTaskId, call)
-      if (!child) return `调查未能接单：${call.to}`
-      const deadline = Date.now() + 10 * 60 * 1000
-      for (;;) {
-        const current = store.get(child.id)
-        if (!current) return `调查任务已消失：${child.id}`
-        if (current.status === 'done') return current.result ?? '（调查没有返回文字）'
-        if (current.status === 'failed' || current.status === 'cancelled') return `调查任务 ${current.status}：${current.error ?? '无最终报告'}`
-        if (Date.now() >= deadline) return `调查任务超时：${child.id}`
-        await new Promise((resolve) => setTimeout(resolve, 500))
-      }
-    })
+    // 只读调查：建调查子单后经统一子任务等待原语等其终态（不设固定时限；等待期间挂起并让出调度槽）
+    runner.attachInvestigate(runner.createInvestigateHandler())
     const resolveBackendTransport = (backendId?: string): 'mcp' | 'prompt' => {
       const override = process.env.AGENTDECK_DELEGATION_TRANSPORT?.trim().toLowerCase()
       if (override === 'prompt') return 'prompt'
@@ -1186,6 +1213,7 @@ const initMain = async (): Promise<void> => {
       teamEvolution,
       broadcastAgents,
       innerCouncil: innerCouncil ?? undefined,
+      consultService: consultService ?? undefined,
       familyNoteStore: familyNoteStore ?? undefined,
       onFamilyNotesDeleted: (familyId) => mainWindow?.webContents.send('family-notes:deleted', familyId),
       get agents() { return agents },
@@ -1224,6 +1252,7 @@ const initMain = async (): Promise<void> => {
     eventLog: new EventLog(path.join(app.getPath('userData'), 'issues', 'retention.jsonl')),
     onTaskDeleted: (id) => {
       innerCouncil?.deleteForTasks([id])
+      consultService?.deleteForTasks([id])
       mainWindow?.webContents.send('task:deleted', id)
     }
   })
@@ -1271,6 +1300,8 @@ app.on('before-quit', (event) => {
     // 空闲门控挂起的载荷在退出时补应用（§5.1 autoInstallOnAppQuit 语义；翻转指针 + relaunch 已排程）
     if (hotUpdater?.hasStagedPayload()) await hotUpdater.applyStagedOnQuit()
     await runner?.shutdown()
+    consultService?.shutdown()
+    consultService = null
     triageBroker?.shutdown()
     triageBroker = null
     subscriptionManager?.dispose()

@@ -163,3 +163,30 @@ export function investigationFeedback(reports: Array<{ to: string; text: string 
   return `【系统·调查结果】\n${reports.map((report) => `### 调查 ${report.to} 的结果\n${report.text}`).join('\n\n')}\n\n` +
     '以上是只读调查的结果。请据此继续完成本回合原本的要求：原来的格式要求（例如会议发言最后一行的表态标记）仍然有效。'
 }
+
+/** 调查未产出结果的回灌（smoke-meeting-investigate / smoke-prompts 以「调查未完成」「尚未完成」断言）。
+ *  pending=等待已结束但子单仍在跑（未被取消，结果走迟到回灌）；其余为接单失败或子单失败。
+ *  lateDelivery=本会话是否具备迟到回灌（办公室/会议会话没有，不能承诺「出结果会自动送达」）。
+ *  正文绝不套用「调查结果」口径——没拿到结果不能被领队读成「查过了、没问题」。 */
+export function investigationNoticeFeedback(
+  notices: Array<{ to: string; text: string; pending?: boolean }>,
+  opts: { lateDelivery: boolean } = { lateDelivery: true }
+): string {
+  const blocks = notices.map((notice) => `### 调查 ${notice.to}：${notice.pending ? '尚未完成' : '未产出结果'}\n${notice.text}`)
+  const head = '以上调查没有拿到结果：这不是审查结论，既不代表通过，也不代表有问题。'
+  if (!notices.some((notice) => notice.pending)) {
+    return `【系统·调查未完成】\n${blocks.join('\n\n')}\n\n${head}请继续完成本回合原本的要求：可以先做完不依赖这些结果的部分，并在结论里如实写明该调查未完成；原来的格式要求（例如会议发言最后一行的表态标记）仍然有效。`
+  }
+  const tail = opts.lateDelivery
+    ? '标「尚未完成」的子单仍在运行、没有被取消，出结果后会随你下一次被唤起时的消息整篇送达。'
+    : '标「尚未完成」的子单仍在运行、没有被取消，但本会话不会自动补送它的结果；如仍需要，请另行发起调查。'
+  return `【系统·调查未完成】\n${blocks.join('\n\n')}\n\n${head}${tail}请继续完成本回合原本的要求：可以先做完不依赖这份结果的部分，并在结论里如实写明该调查仍在等待；原来的格式要求（例如会议发言最后一行的表态标记）仍然有效。`
+}
+
+/** 迟到调查回灌：领队续聊时随消息送达——此前等待结束后才出结果的只读调查，整篇补送（正文已过协议字面量转义）。
+ *  remaining=本批之外还有几项没补送（随下次续聊继续）。 */
+export function lateInvestigationNotice(reports: Array<{ to: string; text: string }>, remaining = 0): string {
+  return `\n\n【系统·调查结果·迟到回灌】\n以下只读调查在此前的等待结束之后才出结果，现整篇补送：\n\n${reports.map((report) => `### 调查 ${report.to} 的结果\n${report.text}`).join('\n\n')}\n\n` +
+    (remaining > 0 ? `另有 ${remaining} 项调查结果本批未补送，将随你下一次被唤起时的消息继续送达。\n\n` : '') +
+    '请把它与上面的消息一并处理。'
+}

@@ -1,0 +1,360 @@
+/* ============================================================
+   新版专项咨询（Consult 2.0）右上角悬浮倒计时确认条（ConsultConfirmBar）
+   与 TriageBar 同级挂入 .floating-confirm-stack，同屏时自动纵向错开不重叠；
+   严格取自 tokens.css，零硬编码色值与裸 px 字号。
+   ============================================================ */
+
+.floating-confirm-stack {
+  position: fixed;
+  top: calc(var(--titlebar-h) + var(--space-3));
+  right: var(--space-4);
+  z-index: 70;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: var(--space-2);
+  pointer-events: none;
+  max-width: calc(100vw - var(--space-8));
+}
+
+.floating-confirm-stack > .triage-bar,
+.floating-confirm-stack > .consult-confirm-bar {
+  position: static;
+  top: auto;
+  right: auto;
+  pointer-events: auto;
+}
+
+.consult-confirm-bar {
+  position: fixed;
+  top: calc(var(--titlebar-h) + var(--space-3));
+  right: var(--space-4);
+  z-index: 70;
+  width: min(460px, calc(100vw - var(--space-8)));
+  border: 1px solid var(--consult-border);
+  border-radius: var(--radius-md);
+  background: var(--bg-overlay);
+  box-shadow: var(--shadow-panel), 0 0 0 1px var(--consult-soft);
+  color: var(--text);
+  overflow: hidden;
+  animation: consult-bar-in var(--duration-base) var(--ease-out);
+}
+
+.cc-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+}
+
+.cc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.cc-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  flex: 1;
+}
+
+.cc-icon {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-sm);
+  background: var(--consult-soft);
+  color: var(--consult-fg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.cc-title {
+  font-size: var(--text-label);
+  font-weight: var(--weight-bold);
+  color: var(--text);
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cc-queue-badge {
+  flex: none;
+  padding: 1px var(--space-1);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--consult-border);
+  background: var(--consult-soft);
+  color: var(--consult-fg);
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+}
+
+.cc-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex: none;
+}
+
+.cc-countdown {
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--consult-soft);
+  color: var(--consult-fg);
+  min-width: 44px;
+  text-align: center;
+}
+
+.cc-countdown.is-paused {
+  background: var(--status-queued-bg);
+  color: var(--status-queued-fg);
+}
+
+.cc-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: background var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out);
+}
+
+.cc-close:hover {
+  background: var(--status-failed-bg);
+  color: var(--status-failed);
+}
+
+.cc-task-source {
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cc-item-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.cc-item {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  padding: var(--space-2) var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  transition: opacity var(--duration-quick) var(--ease-in-out), border-color var(--duration-quick) var(--ease-in-out);
+}
+
+.cc-item.is-unchecked {
+  opacity: var(--disabled-opacity);
+}
+
+.cc-item-top {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cc-item-check {
+  accent-color: var(--chat-proto-consult-accent);
+  cursor: pointer;
+  flex: none;
+}
+
+.cc-avatar {
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-xs);
+  color: var(--avatar-ink);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-bold);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.cc-item-name {
+  font-size: var(--text-caption);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+  flex: none;
+}
+
+.cc-item-model {
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+  flex: none;
+}
+
+.cc-round-tag {
+  flex: none;
+  padding: 1px var(--space-1);
+  border-radius: var(--radius-xs);
+  background: var(--tint-indigo-bg);
+  color: var(--tint-indigo-fg);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+}
+
+.cc-item-reason {
+  font-size: var(--text-caption);
+  color: var(--text-dim);
+  min-width: 0;
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cc-item-prompt {
+  margin: 0;
+  font-size: var(--text-caption);
+  line-height: var(--leading-tight);
+  color: var(--text-dim);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cc-item-prompt.is-expanded {
+  display: block;
+  -webkit-line-clamp: unset;
+}
+
+.cc-expand-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--consult-fg);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+}
+
+.cc-expand-btn:hover {
+  text-decoration: underline;
+}
+
+.cc-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.cc-hint {
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+}
+
+.cc-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-left: auto;
+}
+
+.cc-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  height: 28px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-raised);
+  color: var(--text);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--duration-quick) var(--ease-in-out), border-color var(--duration-quick) var(--ease-in-out);
+}
+
+.cc-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.cc-btn.primary {
+  border-color: var(--consult-border);
+  background: var(--consult-soft);
+  color: var(--consult-fg);
+  font-weight: var(--weight-semibold);
+}
+
+.cc-btn.primary:hover:not(:disabled) {
+  border-color: var(--chat-proto-consult-accent);
+  background: color-mix(in srgb, var(--chat-proto-consult-accent) 22%, transparent);
+}
+
+.cc-btn:disabled {
+  opacity: var(--disabled-opacity);
+  cursor: not-allowed;
+}
+
+.cc-progress {
+  height: 3px;
+  width: 100%;
+  background: var(--border-subtle);
+}
+
+.cc-progress-fill {
+  width: 100%;
+  height: 100%;
+  background: var(--chat-proto-consult-accent);
+  transform-origin: left center;
+  transition: transform 80ms linear;
+}
+
+@keyframes consult-bar-in {
+  from {
+    opacity: 0;
+    transform: translateY(-8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .consult-confirm-bar {
+    animation: none;
+  }
+  .cc-progress-fill {
+    transition: none;
+  }
+}

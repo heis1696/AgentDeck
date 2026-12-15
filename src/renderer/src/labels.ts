@@ -11,7 +11,7 @@ export const isParkedQueued = (task: Pick<Task, 'status' | 'parked'>): boolean =
 /** parked 任务统一口径文案（主进程侧新指引/评论同口径，勿用「待启动」） */
 export const PARKED_QUEUED_LABEL = '⏸ 等你启动'
 
-/** running 且带 suspended：已让出并发槽、静待队员回报 / 脑内会议收束的领队任务 */
+/** running 且带 suspended：已让出并发槽、静待队员回报 / 脑内会议收束 / 只读调查结果的领队任务 */
 export const isSuspendedRunning = (task: Pick<Task, 'status' | 'suspended'>): boolean => task.status === 'running' && task.suspended != null
 
 /** 挂起任务统一口径文案 */
@@ -24,8 +24,14 @@ export function suspendedDetailLabel(task: Pick<Task, 'status' | 'suspended'>): 
   if (task.suspended.reason === 'council') {
     return count > 1 ? `等待 ${count} 场脑内会议 · 已让出并发槽` : '等待脑内会议 · 已让出并发槽'
   }
+  if (task.suspended.reason === 'consult') {
+    return count > 1 ? `等待 ${count} 位专员咨询回复 · 已让出并发槽` : '等待专员咨询回复 · 已让出并发槽'
+  }
   if (task.suspended.reason === 'delegating') {
     return count > 0 ? `等待 ${count} 队员回报 · 已让出并发槽` : '等待队员回报 · 已让出并发槽'
+  }
+  if (task.suspended.reason === 'investigating') {
+    return count > 1 ? `等待 ${count} 项只读调查 · 已让出并发槽` : '等待只读调查结果 · 已让出并发槽'
   }
   return ''
 }

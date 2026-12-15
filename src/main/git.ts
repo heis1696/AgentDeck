@@ -9,6 +9,21 @@ import type { FileDiffErrorCode, FileDiffResult, WorkspaceGitSummary, WorktreeIn
 import type { Task, TaskGitSnapshot, WorktreeCleanupStatus, WorktreeInfo } from '../shared/types'
 import { currentProcessIdentity, processOwnerState } from './persistence'
 
+export interface GitCheckoutProgress {
+  percent: number
+  done: number
+  total: number
+}
+
+export interface GitProgressWatchOptions {
+  /** 收到单调推进的 git 进度输出时，允许延期到的绝对上限（ms，必须 >= timeout） */
+  maxTimeoutMs: number
+  /** 超过基础超时后，连续多久没有任何新进度推进即判卡死并击杀（ms） */
+  stallTimeoutMs: number
+  /** 可选进度回调（仅在进度单调推进时触发） */
+  onProgress?: (progress: GitCheckoutProgress) => void
+}
+
 export interface GitCommandResult {
   ok: boolean
   stdout: string
@@ -17,6 +32,10 @@ export interface GitCommandResult {
   /** 超时击杀特征（execFile 的 killed/SIGTERM，或树杀通道的定时器触发）。
    *  调用方（createWorktree 等）凭它判失败，绝不允许落入「目录像合法就当成功」的容错。 */
   timedOut?: boolean
+  /** 启用 progressWatch 时最后观测到的单调检出进度（供超时诊断与日志展示） */
+  lastProgress?: GitCheckoutProgress
+  /** 树杀通道实际耗时（ms；包含进度延期后的真实等待时长） */
+  elapsedMs?: number
 }
 
 export interface WorktreeCreateResult {
@@ -27,6 +46,8 @@ export interface WorktreeCreateResult {
   addTimeoutMs?: number
   /** 规模估计的文件数（缓存命中/注入时一并带回；计数失败缺省时不带） */
   fileCount?: number
+  /** HEAD 追踪文件总字节数（ls-tree -r -l 估算；无法获取时省略） */
+  totalBytes?: number
   /** true = 从复用池换基线获得（秒级，未走全量 worktree add）——观测出口，语义无差别 */
   pooled?: boolean
   /** 稀疏检出结果观测面（调用方落时间线注记用）；无此字段 = 未声明稀疏，全量原行为 */
@@ -68,6 +89,8 @@ const AGENT_GIT_IDENTITY = ['-c', 'user.email=agentdeck@local', '-c', 'user.name
 
 /** 大仓阈值（HEAD 追踪+未跟踪文件总数 ≥ 此值）：启用延迟检出集成树、重检出串行门与更短空闲池 TTL */
 export const WORKTREE_LARGE_REPO_FILE_THRESHOLD = 10_000
+/** 大仓体量阈值（HEAD 追踪文件总字节 ≥ 2 GiB）：低文件数大二进制仓同样按大仓处理 */
+export const WORKTREE_LARGE_REPO_BYTES_THRESHOLD = 2 * 1024 * 1024 * 1024
 /** 普通仓进程内复用池空闲逐出阈值（4 小时） */
 export const WORKTREE_POOL_IDLE_TTL_MS = 4 * 60 * 60 * 1000
 /** 大仓进程内复用池空闲逐出阈值（60 分钟，避免 68 GiB 热树长期占盘） */
@@ -146,56 +169,144 @@ function killProcessTree(child: ChildProcess): Promise<void> {
   })
 }
 
+const GIT_PROGRESS_FRAME_RE = /(?:Updating files|Checking out files|Filtering content):\s*(\d+)%\s*\((\d+)\/(\d+)\)(?:,\s*done\.)?/g
+const GIT_PROGRESS_LINE_RE = /^\s*(?:Updating files|Checking out files|Filtering content):\s*\d+%\s*\(\d+\/\d+\)(?:,\s*done\.)?\s*$/
+const MAX_PROGRESS_STDERR_LINES = 200
+
 /** 树杀通道的 spawn 实现：无 maxBuffer 上限（大仓 ls-files 全量输出装得下），超时整树击杀。
- *  仅 killTree 调用方使用；普通短命令继续走 execFile（行为零变化）。 */
-function runGitTreeKilled(workdir: string, args: string[], timeout: number, env?: NodeJS.ProcessEnv): Promise<GitCommandResult> {
+ *  仅 killTree 调用方使用；普通短命令继续走 execFile（行为零变化）。
+ *  可选 progressWatch（worktree add / checkout / switch / reset 等重检出命令启用）：
+ *  - 注入 GIT_PROGRESS_DELAY=1 让 git 在非 TTY 管道上照常输出 `Updating files: P% (D/T)` 进度；
+ *  - 仅在进度单调推进（done/percent 真实增长）时续期，超过基础超时后只要仍在推进可平滑延至
+ *    maxTimeoutMs，一旦停滞超过 stallTimeoutMs 或触及绝对上限立刻整树击杀；
+ *  - 过滤 `\r` 覆盖刷新的纯进度帧，避免大仓数千条进度行淹没尾部真实 fatal/error 报错。 */
+function runGitTreeKilled(
+  workdir: string,
+  args: string[],
+  timeout: number,
+  env?: NodeJS.ProcessEnv,
+  progressWatch?: GitProgressWatchOptions
+): Promise<GitCommandResult> {
   return new Promise((resolve) => {
+    const spawnEnv = progressWatch && env?.GIT_PROGRESS_DELAY === undefined
+      ? { ...(env ?? {}), GIT_PROGRESS_DELAY: '1' }
+      : env
     const child = spawn('git', ['-C', workdir, ...args], {
       windowsHide: true,
-      env,
+      env: spawnEnv,
       // posix：独立进程组，超时可整组击杀；win32 靠 taskkill /T 按树杀
       detached: process.platform !== 'win32',
       stdio: ['ignore', 'pipe', 'pipe']
     })
+    const startedAt = Date.now()
+    const hardDeadline = progressWatch && timeout > 0
+      ? startedAt + Math.max(timeout, progressWatch.maxTimeoutMs)
+      : startedAt + Math.max(0, timeout)
     let stdout = ''
     let stderr = ''
+    const stderrLines: string[] = []
+    let stderrTail = ''
+    let progressCarry = ''
+    let lastProgressAt = 0
+    let lastProgress: GitCheckoutProgress | undefined
     let settled = false
     let timedOut = false
     let timer: NodeJS.Timeout | undefined
     let forced: NodeJS.Timeout | undefined
+    const pushStderrSegment = (segment: string) => {
+      const trimmed = segment.trim()
+      if (!trimmed || GIT_PROGRESS_LINE_RE.test(trimmed)) return
+      stderrLines.push(segment)
+      if (stderrLines.length > MAX_PROGRESS_STDERR_LINES) stderrLines.shift()
+    }
     const finish = (ok: boolean, code: number | null) => {
       if (settled) return
       settled = true
       if (timer) clearTimeout(timer)
       if (forced) clearTimeout(forced)
+      const elapsedMs = Date.now() - startedAt
+      if (progressWatch && stderrTail) {
+        pushStderrSegment(stderrTail)
+        stderrTail = ''
+      }
+      const cleanStderr = progressWatch ? stderrLines.join('\n').trim() : stderr
+      const progressNote = lastProgress ? `，停滞于 ${lastProgress.percent}% (${lastProgress.done}/${lastProgress.total})` : ''
+      const timeoutMsg = `git 命令超时（${Math.max(1, Math.round(elapsedMs / 1000))}s${progressNote}），已发起进程树击杀`
       resolve({
         ok,
         stdout,
-        stderr: stderr || (timedOut ? `git 命令超时（${timeout}ms），已发起进程树击杀` : ''),
+        stderr: timedOut
+          ? (cleanStderr ? `${cleanStderr}\n${timeoutMsg}` : timeoutMsg)
+          : cleanStderr,
         code,
-        timedOut
+        timedOut,
+        ...(lastProgress ? { lastProgress } : {}),
+        elapsedMs
       })
     }
+    const triggerKill = () => {
+      timedOut = true
+      void killProcessTree(child).then(() => {
+        // 二次 deadline：树杀通道限时收口后 child 仍可能因击杀失败而存活（close 永不来）
+        // ——强制 finish，超时路径绝不 pending（否则派单链整条挂死）
+        forced = setTimeout(() => finish(false, null), TREE_KILL_CLOSE_GRACE_MS)
+        forced.unref?.()
+      })
+    }
+    const onTimeoutCheck = () => {
+      if (settled) return
+      const now = Date.now()
+      if (
+        progressWatch
+        && lastProgressAt > 0
+        && now < hardDeadline
+        && now - lastProgressAt < progressWatch.stallTimeoutMs
+      ) {
+        const nextCheckAt = Math.min(lastProgressAt + progressWatch.stallTimeoutMs, hardDeadline)
+        timer = setTimeout(onTimeoutCheck, Math.max(10, nextCheckAt - now))
+        return
+      }
+      triggerKill()
+    }
     if (timeout > 0) {
-      timer = setTimeout(() => {
-        timedOut = true
-        void killProcessTree(child).then(() => {
-          // 二次 deadline：树杀通道限时收口后 child 仍可能因击杀失败而存活（close 永不来）
-          // ——强制 finish，超时路径绝不 pending（否则派单链整条挂死）
-          forced = setTimeout(() => finish(false, null), TREE_KILL_CLOSE_GRACE_MS)
-          forced.unref?.()
-        })
-      }, timeout)
+      timer = setTimeout(onTimeoutCheck, timeout)
     }
     child.stdout?.setEncoding?.('utf8')
     child.stdout?.on('data', (chunk) => { stdout += chunk })
-    child.stderr?.on('data', (chunk) => { stderr += chunk })
+    child.stderr?.setEncoding?.('utf8')
+    child.stderr?.on('data', (rawChunk) => {
+      const chunk = typeof rawChunk === 'string' ? rawChunk : String(rawChunk)
+      if (!progressWatch) {
+        stderr += chunk
+        return
+      }
+      const scanText = progressCarry + chunk
+      GIT_PROGRESS_FRAME_RE.lastIndex = 0
+      let match: RegExpExecArray | null
+      while ((match = GIT_PROGRESS_FRAME_RE.exec(scanText)) !== null) {
+        const percent = Number.parseInt(match[1], 10)
+        const done = Number.parseInt(match[2], 10)
+        const total = Number.parseInt(match[3], 10)
+        if (!Number.isFinite(percent) || !Number.isFinite(done) || !Number.isFinite(total)) continue
+        const advanced = !lastProgress || done > lastProgress.done || percent > lastProgress.percent
+        if (advanced) {
+          lastProgress = { percent, done, total }
+          lastProgressAt = Date.now()
+          try { progressWatch.onProgress?.(lastProgress) } catch { /* 观测回调失败不中断检出 */ }
+        }
+      }
+      progressCarry = scanText.length > 120 ? scanText.slice(-120) : scanText
+      const combined = stderrTail + chunk
+      const parts = combined.split(/\r\n|\n|\r/)
+      stderrTail = parts.pop() ?? ''
+      for (const part of parts) pushStderrSegment(part)
+    })
     child.on('error', (err) => {
       timedOut = false
       if (timer) clearTimeout(timer)
       if (settled) return
       settled = true
-      resolve({ ok: false, stdout, stderr: String(err), code: -1, timedOut })
+      resolve({ ok: false, stdout, stderr: String(err), code: -1, timedOut, elapsedMs: Date.now() - startedAt })
     })
     child.on('close', (code) => finish(!timedOut && code === 0, timedOut ? null : code))
   })
@@ -204,9 +315,16 @@ function runGitTreeKilled(workdir: string, args: string[], timeout: number, env?
 /** Preserve process exit status and stderr. Empty stdout is a valid result.
  *  killTree（默认 false，仅 worktree add 等长超时命令启用）：超时路径走 spawn+进程树击杀——
  *  只杀 git 父进程会让 checkout 孤儿继续持锁，是那台机锁连环的根因（见 killProcessTree）。 */
-export function runGit(workdir: string, args: string[], timeout = 15000, env?: NodeJS.ProcessEnv, killTree = false): Promise<GitCommandResult> {
+export function runGit(
+  workdir: string,
+  args: string[],
+  timeout = 15000,
+  env?: NodeJS.ProcessEnv,
+  killTree = false,
+  progressWatch?: GitProgressWatchOptions
+): Promise<GitCommandResult> {
   const gitEnv = env ?? repoProbeEnv()
-  if (killTree) return runGitTreeKilled(workdir, args, timeout, gitEnv)
+  if (killTree) return runGitTreeKilled(workdir, args, timeout, gitEnv, progressWatch)
   return new Promise((resolve) => {
     execFile('git', ['-C', workdir, ...args], { timeout, windowsHide: true, env: gitEnv }, (err, stdout, stderr) => {
       const error = err as (NodeJS.ErrnoException & { killed?: boolean; signal?: string }) | null
@@ -231,10 +349,16 @@ function readOnlyGitEnv(env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return { ...repoProbeEnv(env), GIT_OPTIONAL_LOCKS: '0' }
 }
 
-function gitPerfArgs(): string[] {
+/** Git 性能参数：Windows Git 2.50 的系统 etc/gitconfig 默认开启 core.fscache=true，
+ *  配合 checkout.workers>1 执行写操作（worktree add / checkout / switch / reset / merge）
+ *  会触发 "unable to stat just-written file: No such file or directory"；写命令必须显式
+ *  传 core.fscache=false 覆盖系统配置，仅只读命令（status/diff）保留 core.fscache=true 提速。 */
+export function gitPerfArgs(readOnly = true): string[] {
   return [
     '-c', 'core.preloadindex=true',
-    ...(process.platform === 'win32' ? ['-c', 'core.fscache=true', '-c', 'core.longpaths=true'] : [])
+    ...(process.platform === 'win32'
+      ? ['-c', `core.fscache=${readOnly ? 'true' : 'false'}`, '-c', 'core.longpaths=true']
+      : [])
   ]
 }
 
@@ -1093,20 +1217,45 @@ async function currentWorktreeGeneration(repoDir: string, wtPath: string): Promi
 
 // ---- worktree add 超时自适应（规模档位） ----
 
-/** worktree add 超时自适应：完整 checkout 耗时随仓库规模线性放大——那台 8.2 万文件 Unity 仓
- *  完整检出要 5-6 分钟，磁盘争用（并行建树/Unity 编辑器同跑）下更久，实测 9 分钟档位仍会被
- *  击穿成 locked=initializing 残尸。60s 基线 + 每 1 万文件 +90s（8 万文件 ≈ 13 分钟），上限
- *  封顶 30 分钟。createWorktree 与集成/合并链路的建树共用；其他 git 调用不动。 */
+/** worktree add 超时自适应：完整 checkout 耗时随仓库文件数与总字节体量共同放大——那台
+ *  10.4 万文件 / 88.4 GiB Unity 仓（7300+ 大纹理）在 NVMe SLC 缓存耗尽后持续写入仅 ~3.5-4.5 GiB/min，
+ *  单看文件数的 960s（16 分钟）档位仍会在 87% 进度处击穿成 locked=initializing 残尸。
+ *  文件数维度：60s 基线 + 每 1 万文件 +90s；体量维度：60s 基线 + 每 1 GiB +20s（取两者较大值），
+ *  基础档位上限封顶 30 分钟；配合进度活性看门狗（有单调 `Updating files:` 推进时可平滑续期至 60 分钟，
+ *  无进展停滞 3 分钟才击杀），createWorktree 与集成/合并链路的建树共用；其他 git 调用不动。 */
 export const WORKTREE_ADD_BASE_TIMEOUT_MS = 60_000
 export const WORKTREE_ADD_TIMEOUT_PER_10K_FILES_MS = 90_000
+export const WORKTREE_ADD_TIMEOUT_PER_GIB_MS = 20_000
 export const WORKTREE_ADD_MAX_TIMEOUT_MS = 30 * 60_000
+/** 检出进度活性看门狗：超过基础超时后连续无单调进度推进的停滞判定窗口（3 分钟） */
+export const WORKTREE_ADD_PROGRESS_STALL_MS = 180_000
+/** 检出进度活性看门狗：有持续单调进展时允许延长的绝对硬封顶（60 分钟） */
+export const WORKTREE_ADD_PROGRESS_MAX_TIMEOUT_MS = 60 * 60_000
 /** 每仓库文件计数缓存 TTL：派单重试/连续派单不重复 ls-files 数一遍 */
 export const WORKTREE_FILE_COUNT_TTL_MS = 10 * 60_000
 
-export function worktreeAddTimeoutFor(fileCount: number): number {
+export function worktreeAddTimeoutFor(fileCount: number, totalBytes = 0): number {
   // 每**满** 1 万文件加一档（floor）：几十个文件的小仓不吃 90s 额外加档，维持基线
-  const tiers = Math.floor(Math.max(0, fileCount) / 10_000)
-  return Math.min(WORKTREE_ADD_BASE_TIMEOUT_MS + tiers * WORKTREE_ADD_TIMEOUT_PER_10K_FILES_MS, WORKTREE_ADD_MAX_TIMEOUT_MS)
+  const fileTiers = Math.floor(Math.max(0, fileCount) / 10_000)
+  const byFiles = WORKTREE_ADD_BASE_TIMEOUT_MS + fileTiers * WORKTREE_ADD_TIMEOUT_PER_10K_FILES_MS
+  const gibTiers = Math.floor(Math.max(0, totalBytes) / (1024 * 1024 * 1024))
+  const byBytes = gibTiers > 0
+    ? WORKTREE_ADD_BASE_TIMEOUT_MS + gibTiers * WORKTREE_ADD_TIMEOUT_PER_GIB_MS
+    : WORKTREE_ADD_BASE_TIMEOUT_MS
+  return Math.min(Math.max(byFiles, byBytes), WORKTREE_ADD_MAX_TIMEOUT_MS)
+}
+
+function checkoutProgressWatch(
+  baseTimeoutMs: number,
+  enabled: boolean,
+  onProgress?: (progress: GitCheckoutProgress) => void
+): GitProgressWatchOptions | undefined {
+  if (!enabled) return undefined
+  return {
+    maxTimeoutMs: Math.max(baseTimeoutMs, WORKTREE_ADD_PROGRESS_MAX_TIMEOUT_MS),
+    stallTimeoutMs: WORKTREE_ADD_PROGRESS_STALL_MS,
+    ...(onProgress ? { onProgress } : {})
+  }
 }
 
 // ---- worktree 检出并行化（大仓建树提速） ----
@@ -1127,18 +1276,38 @@ export function checkoutWorkersArgs(cpus = os.cpus().length, env: NodeJS.Process
 export interface LargeRepoHint {
   repoDir: string
   fileCount: number
-  topDirs: Array<{ dir: string; files: number }>
+  /** HEAD 追踪文件总字节数（ls-tree -r -l 估算；无法获取或空提交时省略） */
+  totalBytes?: number
+  topDirs: Array<{ dir: string; files: number; bytes?: number }>
 }
 
-export function gitOpTimeoutFor(fileCount: number, kind: 'status' | 'merge' | 'remove'): number {
+export function gitOpTimeoutFor(fileCount: number, kind: 'status' | 'merge' | 'remove', totalBytes = 0): number {
   const tiers = Math.floor(Math.max(0, fileCount) / 10_000)
+  const gibTiers = Math.floor(Math.max(0, totalBytes) / (1024 * 1024 * 1024))
   if (kind === 'status') return Math.min(30_000 + tiers * 15_000, 5 * 60_000)
-  if (kind === 'merge') return Math.min(60_000 + tiers * 30_000, 10 * 60_000)
-  return Math.min(60_000 + tiers * 45_000, 15 * 60_000)
+  if (kind === 'merge') {
+    const byFiles = 60_000 + tiers * 30_000
+    const byBytes = gibTiers > 0 ? 60_000 + gibTiers * 5_000 : 60_000
+    return Math.min(Math.max(byFiles, byBytes), gibTiers > 0 ? 15 * 60_000 : 10 * 60_000)
+  }
+  const byFiles = 60_000 + tiers * 45_000
+  const byBytes = gibTiers > 0 ? 60_000 + gibTiers * 10_000 : 60_000
+  return Math.min(Math.max(byFiles, byBytes), gibTiers > 0 ? 20 * 60_000 : 15 * 60_000)
 }
 
-const worktreeFileCountCache = new Map<string, { count: number; at: number; topDirs?: Array<{ dir: string; files: number }> }>()
-const worktreeFileCountInFlight = new Map<string, Promise<{ count: number; topDirs: Array<{ dir: string; files: number }> } | null>>()
+function isLargeRepoScale(fileCount: number, totalBytes = 0): boolean {
+  return fileCount >= WORKTREE_LARGE_REPO_FILE_THRESHOLD || totalBytes >= WORKTREE_LARGE_REPO_BYTES_THRESHOLD
+}
+
+interface WorktreeScaleCacheEntry {
+  count: number
+  totalBytes?: number
+  at: number
+  topDirs?: Array<{ dir: string; files: number; bytes?: number }>
+}
+
+const worktreeFileCountCache = new Map<string, WorktreeScaleCacheEntry>()
+const worktreeFileCountInFlight = new Map<string, Promise<{ count: number; totalBytes?: number; topDirs: Array<{ dir: string; files: number; bytes?: number }> } | null>>()
 
 /** 测试/故障排查出口：清空每仓计数缓存 */
 export function clearWorktreeFileCountCache(): void {
@@ -1146,7 +1315,37 @@ export function clearWorktreeFileCountCache(): void {
   worktreeFileCountInFlight.clear()
 }
 
-function computeTopDirsFromTracked(trackedStdout: string, totalTracked: number): Array<{ dir: string; files: number }> {
+function parseLsTreeSizes(lsTreeStdout: string): { totalBytes: number; prefixBytes: Map<string, number> } {
+  let totalBytes = 0
+  const prefixBytes = new Map<string, number>()
+  if (!lsTreeStdout) return { totalBytes, prefixBytes }
+  for (const entry of lsTreeStdout.split('\0')) {
+    if (!entry) continue
+    const tab = entry.indexOf('\t')
+    if (tab < 0) continue
+    const space = entry.lastIndexOf(' ', tab - 1)
+    if (space < 0) continue
+    const size = Number.parseInt(entry.slice(space + 1, tab), 10)
+    if (!Number.isFinite(size) || size <= 0) continue
+    totalBytes += size
+    const rel = entry.slice(tab + 1)
+    const parts = rel.split('/')
+    if (parts.length < 2) continue
+    let prefix = ''
+    const maxDepth = Math.min(3, parts.length - 1)
+    for (let depth = 0; depth < maxDepth; depth++) {
+      prefix = prefix ? `${prefix}/${parts[depth]}` : parts[depth]
+      prefixBytes.set(prefix, (prefixBytes.get(prefix) ?? 0) + size)
+    }
+  }
+  return { totalBytes, prefixBytes }
+}
+
+function computeTopDirsFromTracked(
+  trackedStdout: string,
+  totalTracked: number,
+  prefixBytes?: Map<string, number>
+): Array<{ dir: string; files: number; bytes?: number }> {
   if (!totalTracked) return []
   const prefixCounts = new Map<string, number>()
   const childrenByParent = new Map<string, Set<string>>()
@@ -1169,7 +1368,7 @@ function computeTopDirsFromTracked(trackedStdout: string, totalTracked: number):
     }
   }
   const drillThreshold = Math.max(2_000, Math.floor(totalTracked * 0.35))
-  const collected: Array<{ dir: string; files: number }> = []
+  const collected: Array<{ dir: string; files: number; bytes?: number }> = []
   const visit = (parent: string, depth: number) => {
     const children = childrenByParent.get(parent)
     if (!children) return
@@ -1179,31 +1378,37 @@ function computeTopDirsFromTracked(trackedStdout: string, totalTracked: number):
       if (depth < 3 && files >= drillThreshold && grandChildren && grandChildren.size > 1) {
         visit(child, depth + 1)
       } else {
-        collected.push({ dir: child, files })
+        const bytes = prefixBytes?.get(child)
+        collected.push({ dir: child, files, ...(bytes && bytes > 0 ? { bytes } : {}) })
       }
     }
   }
   visit('', 1)
-  return collected.sort((a, b) => b.files - a.files).slice(0, 8)
+  return collected.sort((a, b) => b.files - a.files || (b.bytes ?? 0) - (a.bytes ?? 0)).slice(0, 8)
 }
 
-async function estimateWorktreeFileCountDetailed(workdir: string): Promise<{ count: number; topDirs: Array<{ dir: string; files: number }> } | null> {
+async function estimateWorktreeFileCountDetailed(
+  workdir: string
+): Promise<{ count: number; totalBytes?: number; topDirs: Array<{ dir: string; files: number; bytes?: number }> } | null> {
   const root = (await repositoryRoot(workdir)) ?? workdir
   const key = worktreePathKey(root)
   const inflight = worktreeFileCountInFlight.get(key)
   if (inflight) return inflight
   const promise = (async () => {
     const roEnv = readOnlyGitEnv()
-    const [tracked, untracked] = await Promise.all([
+    const [tracked, untracked, treeSizes] = await Promise.all([
       runGitWithLockRetry(root, ['ls-files', '-z'], 30_000, roEnv, true),
-      runGitWithLockRetry(root, ['ls-files', '--others', '--exclude-standard', '-z'], 30_000, roEnv, true)
+      runGitWithLockRetry(root, ['ls-files', '--others', '--exclude-standard', '-z'], 30_000, roEnv, true),
+      runGitWithLockRetry(root, ['ls-tree', '-r', '-l', '-z', 'HEAD'], 30_000, roEnv, true)
     ])
     if (!tracked.ok) return null
     const trackedCount = tracked.stdout.split('\0').filter(Boolean).length
     const untrackedCount = untracked.ok ? untracked.stdout.split('\0').filter(Boolean).length : 0
+    const parsedSizes = treeSizes.ok ? parseLsTreeSizes(treeSizes.stdout) : undefined
     return {
       count: trackedCount + untrackedCount,
-      topDirs: computeTopDirsFromTracked(tracked.stdout, trackedCount)
+      ...(parsedSizes && parsedSizes.totalBytes > 0 ? { totalBytes: parsedSizes.totalBytes } : {}),
+      topDirs: computeTopDirsFromTracked(tracked.stdout, trackedCount, parsedSizes?.prefixBytes)
     }
   })().finally(() => {
     worktreeFileCountInFlight.delete(key)
@@ -1226,12 +1431,22 @@ export async function estimateWorktreeFileCount(workdir: string): Promise<number
  *  计数起点与缓存键都先归一到仓库根：否则子目录调用的低值会以根为键缓存 10 分钟，
  *  重派继续撞超时——归一后子目录调用与根调用同键同值。缓存键再走 worktreePathKey
  *  折叠别名：同一仓库按别名写法调用必须命中同一份缓存，绝不重复计数。 */
-async function planWorktreeAddTimeout(repoRoot: string, countFrom: string, injected?: (repoRoot: string) => Promise<number>): Promise<{ timeoutMs: number; fileCount?: number }> {
+async function planWorktreeAddTimeout(
+  repoRoot: string,
+  countFrom: string,
+  injected?: (repoRoot: string) => Promise<number>
+): Promise<{ timeoutMs: number; fileCount?: number; totalBytes?: number }> {
   const root = (await repositoryRoot(countFrom || repoRoot)) ?? path.resolve(repoRoot)
   const key = worktreePathKey(root)
   const now = Date.now()
   const hit = worktreeFileCountCache.get(key)
-  if (hit && now - hit.at < WORKTREE_FILE_COUNT_TTL_MS) return { timeoutMs: worktreeAddTimeoutFor(hit.count), fileCount: hit.count }
+  if (hit && now - hit.at < WORKTREE_FILE_COUNT_TTL_MS) {
+    return {
+      timeoutMs: worktreeAddTimeoutFor(hit.count, hit.totalBytes),
+      fileCount: hit.count,
+      ...(hit.totalBytes !== undefined ? { totalBytes: hit.totalBytes } : {})
+    }
+  }
   if (injected) {
     const count = await injected(path.resolve(root))
     if (count === null) return { timeoutMs: worktreeAddTimeoutFor(0) }
@@ -1240,8 +1455,17 @@ async function planWorktreeAddTimeout(repoRoot: string, countFrom: string, injec
   }
   const detailed = await estimateWorktreeFileCountDetailed(root)
   if (!detailed) return { timeoutMs: worktreeAddTimeoutFor(0) }
-  worktreeFileCountCache.set(key, { count: detailed.count, at: now, topDirs: detailed.topDirs })
-  return { timeoutMs: worktreeAddTimeoutFor(detailed.count), fileCount: detailed.count }
+  worktreeFileCountCache.set(key, {
+    count: detailed.count,
+    ...(detailed.totalBytes !== undefined ? { totalBytes: detailed.totalBytes } : {}),
+    at: now,
+    topDirs: detailed.topDirs
+  })
+  return {
+    timeoutMs: worktreeAddTimeoutFor(detailed.count, detailed.totalBytes),
+    fileCount: detailed.count,
+    ...(detailed.totalBytes !== undefined ? { totalBytes: detailed.totalBytes } : {})
+  }
 }
 
 async function planGitOpTimeout(workdir: string, kind: 'status' | 'merge' | 'remove'): Promise<number> {
@@ -1250,11 +1474,16 @@ async function planGitOpTimeout(workdir: string, kind: 'status' | 'merge' | 'rem
   const key = worktreePathKey(root)
   const now = Date.now()
   const hit = worktreeFileCountCache.get(key)
-  if (hit && now - hit.at < WORKTREE_FILE_COUNT_TTL_MS) return gitOpTimeoutFor(hit.count, kind)
+  if (hit && now - hit.at < WORKTREE_FILE_COUNT_TTL_MS) return gitOpTimeoutFor(hit.count, kind, hit.totalBytes)
   const detailed = await estimateWorktreeFileCountDetailed(root)
   if (!detailed) return gitOpTimeoutFor(0, kind)
-  worktreeFileCountCache.set(key, { count: detailed.count, at: now, topDirs: detailed.topDirs })
-  return gitOpTimeoutFor(detailed.count, kind)
+  worktreeFileCountCache.set(key, {
+    count: detailed.count,
+    ...(detailed.totalBytes !== undefined ? { totalBytes: detailed.totalBytes } : {}),
+    at: now,
+    topDirs: detailed.topDirs
+  })
+  return gitOpTimeoutFor(detailed.count, kind, detailed.totalBytes)
 }
 
 export async function isLargeRepo(workdir: string): Promise<boolean> {
@@ -1265,12 +1494,17 @@ export async function isLargeRepo(workdir: string): Promise<boolean> {
   const now = Date.now()
   const hit = worktreeFileCountCache.get(key)
   if (hit && now - hit.at < WORKTREE_FILE_COUNT_TTL_MS) {
-    return hit.count >= WORKTREE_LARGE_REPO_FILE_THRESHOLD
+    return isLargeRepoScale(hit.count, hit.totalBytes)
   }
   const detailed = await estimateWorktreeFileCountDetailed(root)
   if (!detailed) return false
-  worktreeFileCountCache.set(key, { count: detailed.count, at: now, topDirs: detailed.topDirs })
-  return detailed.count >= WORKTREE_LARGE_REPO_FILE_THRESHOLD
+  worktreeFileCountCache.set(key, {
+    count: detailed.count,
+    ...(detailed.totalBytes !== undefined ? { totalBytes: detailed.totalBytes } : {}),
+    at: now,
+    topDirs: detailed.topDirs
+  })
+  return isLargeRepoScale(detailed.count, detailed.totalBytes)
 }
 
 export async function inspectLargeRepoHint(workdir: string): Promise<LargeRepoHint | null> {
@@ -1283,15 +1517,29 @@ export async function inspectLargeRepoHint(workdir: string): Promise<LargeRepoHi
   if (!hit || now - hit.at >= WORKTREE_FILE_COUNT_TTL_MS) {
     const detailed = await estimateWorktreeFileCountDetailed(root)
     if (!detailed) return null
-    hit = { count: detailed.count, at: now, topDirs: detailed.topDirs }
+    hit = {
+      count: detailed.count,
+      ...(detailed.totalBytes !== undefined ? { totalBytes: detailed.totalBytes } : {}),
+      at: now,
+      topDirs: detailed.topDirs
+    }
     worktreeFileCountCache.set(key, hit)
-  } else if (hit.count >= WORKTREE_LARGE_REPO_FILE_THRESHOLD && hit.topDirs === undefined) {
+  } else if (isLargeRepoScale(hit.count, hit.totalBytes) && hit.topDirs === undefined) {
     const detailed = await estimateWorktreeFileCountDetailed(root)
-    hit = { ...hit, topDirs: detailed?.topDirs ?? [] }
+    hit = {
+      ...hit,
+      ...(detailed?.totalBytes !== undefined ? { totalBytes: detailed.totalBytes } : {}),
+      topDirs: detailed?.topDirs ?? []
+    }
     worktreeFileCountCache.set(key, hit)
   }
-  if (hit.count < WORKTREE_LARGE_REPO_FILE_THRESHOLD) return null
-  return { repoDir: root, fileCount: hit.count, topDirs: hit.topDirs ?? [] }
+  if (!isLargeRepoScale(hit.count, hit.totalBytes)) return null
+  return {
+    repoDir: root,
+    fileCount: hit.count,
+    ...(hit.totalBytes !== undefined ? { totalBytes: hit.totalBytes } : {}),
+    topDirs: hit.topDirs ?? []
+  }
 }
 
 export interface WorktreeCreateOptions {
@@ -1304,6 +1552,8 @@ export interface WorktreeCreateOptions {
   /** 取池未命中原因出口（归池可观测性）：池内有条目但全部不可复用、或池空，逐次带回
    *  具名原因（runner 落时间线注记，让「这次为什么没省时间」可查） */
   onPoolMiss?: (reason: string) => void
+  /** 大仓冷检出进度回调（仅在 git 进度单调推进时触发，供调用方按需节流落时间线） */
+  onCheckoutProgress?: (progress: GitCheckoutProgress) => void
   runAddForTest?: (run: () => Promise<GitCommandResult>) => Promise<GitCommandResult>
   /** 稀疏检出的目录前缀列表（cone 模式，`/` 分隔）：§6.2 三步建树（add --no-checkout →
    *  set --cone → checkout）。任一目录在基线中不存在、或设置/检出失败 → 回落全量并在结果
@@ -1556,11 +1806,11 @@ async function sparseCheckoutList(wtPath: string): Promise<string[] | null> {
 }
 
 async function runSparseSetCone(wtPath: string, dirs: readonly string[], timeoutMs: number): Promise<GitCommandResult> {
-  const withSparseIndex = await runGit(wtPath, [...gitPerfArgs(), 'sparse-checkout', 'set', '--cone', '--sparse-index', '--', ...dirs], timeoutMs, undefined, true)
+  const withSparseIndex = await runGit(wtPath, [...gitPerfArgs(false), 'sparse-checkout', 'set', '--cone', '--sparse-index', '--', ...dirs], timeoutMs, undefined, true)
   if (withSparseIndex.ok || withSparseIndex.timedOut) return withSparseIndex
   const detail = `${withSparseIndex.stderr}\n${withSparseIndex.stdout}`
   if (!/unknown option|sparse-index/i.test(detail)) return withSparseIndex
-  return runGit(wtPath, [...gitPerfArgs(), 'sparse-checkout', 'set', '--cone', '--', ...dirs], timeoutMs, undefined, true)
+  return runGit(wtPath, [...gitPerfArgs(false), 'sparse-checkout', 'set', '--cone', '--', ...dirs], timeoutMs, undefined, true)
 }
 
 /** 从池里取一棵复用：clean -ffdx（保留系统目录）→ switch -c <新分支> <基线>（只重写差异文件）
@@ -1647,7 +1897,7 @@ async function acquirePooledWorktree(
       }
       // 项5：清理豁免只保托管资产（managedAssetPathspecExcludes）——上一任务的
       // .agentdeck-reports 内容随 clean -x 离场，不随树泄入新子单
-      const cleaned = await runGit(wtPath, [...gitPerfArgs(), 'clean', '-ffd', '-x', '--', ...managedAssetPathspecExcludes()], removeTimeout, undefined, true)
+      const cleaned = await runGit(wtPath, [...gitPerfArgs(false), 'clean', '-ffd', '-x', '--', ...managedAssetPathspecExcludes()], removeTimeout, undefined, true)
       if (!cleaned.ok) { await evict(); misses.push(`${path.basename(wtPath)} 清理失败`); return null }
       // 报告目录本身清后重建保约定（目录在、内容空）；清建失败不阻塞复用——报告
       // 写入侧按需建目录，路径上的旧内容已由 clean 带走
@@ -1655,7 +1905,7 @@ async function acquirePooledWorktree(
         fs.rmSync(path.join(wtPath, REPORTS_DIR_NAME), { recursive: true, force: true })
         fs.mkdirSync(path.join(wtPath, REPORTS_DIR_NAME), { recursive: true })
       } catch { /* 非阻塞：clean 已兜底带走旧内容 */ }
-      const switched = await runGit(wtPath, [...gitPerfArgs(), ...checkoutWorkersArgs(), 'switch', '-c', branch, baseSha], timeoutMs, undefined, true)
+      const switched = await runGit(wtPath, [...gitPerfArgs(false), ...checkoutWorkersArgs(), 'switch', '--progress', '-c', branch, baseSha], timeoutMs, undefined, true, checkoutProgressWatch(timeoutMs, true))
       if (!switched.ok) { await evict(); misses.push(`${path.basename(wtPath)} 换基线失败`); return null }
       // 稀疏条目：换基线后 cone 对表请求范围——异范围复用/范围外漂移都在此重设
       // （sparse-checkout set 语义是整体替换+增量物化：只写新增目录、只删移除目录）
@@ -1668,7 +1918,7 @@ async function acquirePooledWorktree(
       }
       let settled = await runGit(wtPath, [...gitPerfArgs(), 'status', '--porcelain'], statusTimeout, readOnlyGitEnv())
       if (!settled.ok || settled.stdout.trim()) {
-        await runGit(wtPath, [...gitPerfArgs(), ...checkoutWorkersArgs(), 'reset', '--hard', baseSha], timeoutMs, undefined, true)
+        await runGit(wtPath, [...gitPerfArgs(false), ...checkoutWorkersArgs(), 'reset', '--hard', baseSha], timeoutMs, undefined, true, checkoutProgressWatch(timeoutMs, true))
         settled = await runGit(wtPath, [...gitPerfArgs(), 'status', '--porcelain'], statusTimeout, readOnlyGitEnv())
         if (!settled.ok || settled.stdout.trim()) { await evict(true); misses.push(`${path.basename(wtPath)} 换基线后状态不自洽`); return null }
       }
@@ -1791,17 +2041,17 @@ async function acquirePooledTreeForBranch(
       const evict = async () => {
         await reclaimWorktreeUnlocked(wtPath, { force: true, expectedGenerationId: generationId }).catch(() => {})
       }
-      const cleaned = await runGit(wtPath, [...gitPerfArgs(), 'clean', '-ffd', '-x', '--', ...managedAssetPathspecExcludes()], removeTimeout, undefined, true)
+      const cleaned = await runGit(wtPath, [...gitPerfArgs(false), 'clean', '-ffd', '-x', '--', ...managedAssetPathspecExcludes()], removeTimeout, undefined, true)
       if (!cleaned.ok) { await evict(); return null }
       try {
         fs.rmSync(path.join(wtPath, REPORTS_DIR_NAME), { recursive: true, force: true })
         fs.mkdirSync(path.join(wtPath, REPORTS_DIR_NAME), { recursive: true })
       } catch {}
-      const switched = await runGit(wtPath, [...gitPerfArgs(), ...checkoutWorkersArgs(), 'switch', branch], timeoutMs, undefined, true)
+      const switched = await runGit(wtPath, [...gitPerfArgs(false), ...checkoutWorkersArgs(), 'switch', '--progress', branch], timeoutMs, undefined, true, checkoutProgressWatch(timeoutMs, true))
       if (!switched.ok) { await evict(); return null }
       let settled = await runGit(wtPath, [...gitPerfArgs(), 'status', '--porcelain'], statusTimeout, readOnlyGitEnv())
       if (!settled.ok || settled.stdout.trim()) {
-        await runGit(wtPath, [...gitPerfArgs(), ...checkoutWorkersArgs(), 'reset', '--hard', baseSha], timeoutMs, undefined, true)
+        await runGit(wtPath, [...gitPerfArgs(false), ...checkoutWorkersArgs(), 'reset', '--hard', baseSha], timeoutMs, undefined, true, checkoutProgressWatch(timeoutMs, true))
         settled = await runGit(wtPath, [...gitPerfArgs(), 'status', '--porcelain'], statusTimeout, readOnlyGitEnv())
         if (!settled.ok || settled.stdout.trim()) { await evict(); return null }
       }
@@ -1850,18 +2100,18 @@ async function isSparseWorktree(wtPath: string): Promise<boolean> {
 /** §6.2 三步的后两步：cone 模式设稀疏范围 → 正常检出（照常注入 checkout.workers）。
  *  任一步失败 → 回落全量：sparse-checkout disable 恢复全目录物化，reset --hard 兜底；
  *  回落也失败时 recovered=false，调用方按建树失败清残肢。 */
-async function runSparseCheckoutSteps(wtPath: string, dirs: string[], checkoutTimeoutMs: number): Promise<{ ok: true } | { ok: false; recovered: boolean; reason: string }> {
+async function runSparseCheckoutSteps(wtPath: string, dirs: string[], checkoutTimeoutMs: number, progressWatch?: GitProgressWatchOptions): Promise<{ ok: true } | { ok: false; recovered: boolean; reason: string }> {
   const set = await runSparseSetCone(wtPath, dirs, checkoutTimeoutMs)
   let checkout: GitCommandResult | null = null
   if (set.ok) {
-    checkout = await runGit(wtPath, [...gitPerfArgs(), ...checkoutWorkersArgs(), 'checkout'], checkoutTimeoutMs, undefined, true)
+    checkout = await runGit(wtPath, [...gitPerfArgs(false), ...checkoutWorkersArgs(), 'checkout', '--progress'], checkoutTimeoutMs, undefined, true, progressWatch)
     if (!checkout.timedOut && checkout.ok) return { ok: true }
   }
   const reason = !set.ok
     ? `git sparse-checkout set 失败：${(set.stderr || set.stdout).trim().slice(0, 300) || `exit ${set.code}`}`
     : `稀疏检出${checkout!.timedOut ? `超时（${Math.round(checkoutTimeoutMs / 1000)}s）` : '失败'}：${(checkout!.stderr || checkout!.stdout).trim().slice(0, 300) || `exit ${checkout!.code}`}`
-  await runGit(wtPath, [...gitPerfArgs(), 'sparse-checkout', 'disable'], checkoutTimeoutMs, undefined, true)
-  const recoveredRun = await runGit(wtPath, [...gitPerfArgs(), ...checkoutWorkersArgs(), 'reset', '--hard'], checkoutTimeoutMs, undefined, true)
+  await runGit(wtPath, [...gitPerfArgs(false), 'sparse-checkout', 'disable'], checkoutTimeoutMs, undefined, true)
+  const recoveredRun = await runGit(wtPath, [...gitPerfArgs(false), ...checkoutWorkersArgs(), 'reset', '--hard'], checkoutTimeoutMs, undefined, true, progressWatch)
   return { ok: false, recovered: !recoveredRun.timedOut && recoveredRun.ok, reason }
 }
 
@@ -1905,7 +2155,7 @@ async function createWorktreeUnlocked(
     return null
   }
   const planned = options.addTimeoutMs !== undefined
-    ? { timeoutMs: options.addTimeoutMs, fileCount: undefined as number | undefined }
+    ? { timeoutMs: options.addTimeoutMs, fileCount: undefined as number | undefined, totalBytes: undefined as number | undefined }
     : await planWorktreeAddTimeout(root, repoDir, options.estimateFileCount)
   if (rejectOccupiedTarget(await branchExists(repoDir, branch), pathEntryExists(wtPath))) return null
   // 建树成功的收尾尾段（系统目录排除/代际/元数据/结果装配）：全量 add 与稀疏三步共用同一出口
@@ -1945,7 +2195,7 @@ async function createWorktreeUnlocked(
       branch,
       metadata,
       addTimeoutMs: planned.timeoutMs,
-      ...(planned.fileCount !== undefined ? { fileCount: planned.fileCount } : {}),
+      ...(planned.fileCount !== undefined ? { fileCount: planned.fileCount } : {}), ...(planned.totalBytes !== undefined ? { totalBytes: planned.totalBytes } : {}),
       ...(extra.sparse ? { sparse: extra.sparse } : {})
     }
   }
@@ -1975,7 +2225,7 @@ async function createWorktreeUnlocked(
           : `${detail}${cleaned.residue.length ? `；归属无法核验，现场保留：${cleaned.residue.join('、')}` : ''}`)
         return null
       }
-      const sparseRun = await runSparseCheckoutSteps(wtPath, check.dirs, planned.timeoutMs)
+      const sparseRun = await runSparseCheckoutSteps(wtPath, check.dirs, planned.timeoutMs, checkoutProgressWatch(planned.timeoutMs, options.addTimeoutMs === undefined, options.onCheckoutProgress))
       if (!sparseRun.ok && !sparseRun.recovered) {
         // 三步连回落全量都不成：add 已成功，目录/分支/注册确属本次尝试，按归属清残肢
         const cleaned = await inspectWorktreeAddResidue(repoDir, gitDir, wtPath, branch, !branchPreexisting, !dirPreexisting)
@@ -1998,8 +2248,8 @@ async function createWorktreeUnlocked(
   const pooled = await acquirePooledWorktree(root, name, branch, baseSha, ownerTaskId, planned.timeoutMs, options.onCleanupResidue, options.onPoolMiss)
   if (pooled) return sparseOutcome ? { ...pooled, sparse: sparseOutcome } : pooled
   if (rejectOccupiedTarget(await branchExists(repoDir, branch), pathEntryExists(wtPath))) return null
-  const heavyFullCheckout = (planned.fileCount ?? 0) >= WORKTREE_LARGE_REPO_FILE_THRESHOLD
-  const runAdd = () => runGit(repoDir, [...gitPerfArgs(), ...checkoutWorkersArgs(), 'worktree', 'add', '-b', branch, wtPath, ...(baseBranch ? [baseBranch] : [])], planned.timeoutMs, undefined, true)
+  const heavyFullCheckout = isLargeRepoScale(planned.fileCount ?? 0, planned.totalBytes)
+  const runAdd = () => runGit(repoDir, [...gitPerfArgs(false), ...checkoutWorkersArgs(), 'worktree', 'add', '-b', branch, wtPath, ...(baseBranch ? [baseBranch] : [])], planned.timeoutMs, undefined, true, checkoutProgressWatch(planned.timeoutMs, options.addTimeoutMs === undefined, options.onCheckoutProgress))
   const out = await withRepoCheckoutGate(root, heavyFullCheckout, () => options.runAddForTest ? options.runAddForTest(runAdd) : runAdd())
   if (out.timedOut) {
     // 超时绝不当成功：树杀前的 checkout 可能写了一半，孤儿残留的 index.lock 会卡死后续
@@ -2013,7 +2263,7 @@ async function createWorktreeUnlocked(
     const cleanupNote = cleaned.residue.length
       ? `；归属无法核验，现场保留：${cleaned.residue.join('、')}`
       : '；未发现可确认归属的残留，未执行清理'
-    fail(`git worktree add 超时（${Math.round(planned.timeoutMs / 1000)}s）${cleanupNote}；请重派`)
+    fail(`git worktree add 超时（${Math.round(Math.max(planned.timeoutMs, out.elapsedMs ?? 0) / 1000)}s${out.lastProgress ? `，停滞于 ${out.lastProgress.percent}% (${out.lastProgress.done}/${out.lastProgress.total})` : ''}）${cleanupNote}；请重派`)
     return null
   }
   if (!out.ok) {
@@ -2077,9 +2327,9 @@ export async function createWorktreeAtBranch(
     const pooled = await acquirePooledTreeForBranch(root, branch, baseSha, ownerTaskId, planned.timeoutMs)
     if (pooled) return pooled
   }
-  const heavyCheckout = (planned.fileCount ?? 0) >= WORKTREE_LARGE_REPO_FILE_THRESHOLD
+  const heavyCheckout = isLargeRepoScale(planned.fileCount ?? 0, planned.totalBytes)
   const added = await withRepoCheckoutGate(root, heavyCheckout, () =>
-    runGit(root, [...gitPerfArgs(), ...checkoutWorkersArgs(), 'worktree', 'add', wtPath, branch], planned.timeoutMs, undefined, true)
+    runGit(root, [...gitPerfArgs(false), ...checkoutWorkersArgs(), 'worktree', 'add', wtPath, branch], planned.timeoutMs, undefined, true, checkoutProgressWatch(planned.timeoutMs, true))
   )
   if (added.timedOut) {
     // 与 createWorktree 同一吞错封死：超时绝不当成功；集成分支绝不删（集成结果都在分支上）。
@@ -2137,27 +2387,27 @@ async function addWorktreeAtExistingBranch(
   branch: string,
   effectiveBaseSha: string,
   ownerTaskId: string,
-  planned: { timeoutMs: number; fileCount?: number },
+  planned: { timeoutMs: number; fileCount?: number; totalBytes?: number },
   sparseDirs?: string[],
   replay?: WorktreeInfo['replay']
 ): Promise<{ ok: true; path: string; branch: string; metadata: WorktreeInfo } | { ok: false; reason: string }> {
-  const heavyCheckout = !sparseDirs?.length && (planned.fileCount ?? 0) >= WORKTREE_LARGE_REPO_FILE_THRESHOLD
+  const heavyCheckout = !sparseDirs?.length && isLargeRepoScale(planned.fileCount ?? 0, planned.totalBytes)
   const addArgs = sparseDirs?.length
     ? [...checkoutWorkersArgs(), 'worktree', 'add', '--no-checkout', wtPath, branch]
-    : [...gitPerfArgs(), ...checkoutWorkersArgs(), 'worktree', 'add', wtPath, branch]
+    : [...gitPerfArgs(false), ...checkoutWorkersArgs(), 'worktree', 'add', wtPath, branch]
   const added = await withRepoCheckoutGate(root, heavyCheckout, () =>
-    runGit(root, addArgs, planned.timeoutMs, undefined, true)
+    runGit(root, addArgs, planned.timeoutMs, undefined, true, sparseDirs?.length ? undefined : checkoutProgressWatch(planned.timeoutMs, true))
   )
   if (added.timedOut || !added.ok) {
     const cleaned = await inspectWorktreeAddResidue(root, gitDir, wtPath, branch, false)
     const detail = added.timedOut
-      ? `git worktree add 超时（${Math.round(planned.timeoutMs / 1000)}s）`
+      ? `git worktree add 超时（${Math.round(Math.max(planned.timeoutMs, added.elapsedMs ?? 0) / 1000)}s${added.lastProgress ? `，停滞于 ${added.lastProgress.percent}% (${added.lastProgress.done}/${added.lastProgress.total})` : ''}）`
       : ((added.stderr || added.stdout).trim().slice(0, 240) || `git worktree add exit ${added.code}`)
     return { ok: false, reason: `重开子单工作树失败：${detail}${cleaned.residue.length ? `（残留：${cleaned.residue.join('、')}）` : ''}` }
   }
   let appliedSparse: string[] | undefined
   if (sparseDirs?.length) {
-    const sparseRun = await runSparseCheckoutSteps(wtPath, sparseDirs, planned.timeoutMs)
+    const sparseRun = await runSparseCheckoutSteps(wtPath, sparseDirs, planned.timeoutMs, checkoutProgressWatch(planned.timeoutMs, true))
     if (!sparseRun.ok && !sparseRun.recovered) {
       await inspectWorktreeAddResidue(root, gitDir, wtPath, branch, false)
       return { ok: false, reason: `重开稀疏工作树失败且回落全量失败：${sparseRun.reason}` }
@@ -2294,7 +2544,7 @@ export async function reopenWorktreeForBranch(
           // 稀疏形态不匹配：逐出后释放原路径给下方 Path 2 重建（绝不删成果分支）
           await evictPoolTree()
         } else {
-          const cleaned = await runGit(resolvedPreferred, [...gitPerfArgs(), 'clean', '-ffd', '-x', '--', ...managedAssetPathspecExcludes()], removeTimeout, undefined, true)
+          const cleaned = await runGit(resolvedPreferred, [...gitPerfArgs(false), 'clean', '-ffd', '-x', '--', ...managedAssetPathspecExcludes()], removeTimeout, undefined, true)
           if (!cleaned.ok) {
             await evictPoolTree()
           } else {
@@ -2302,7 +2552,7 @@ export async function reopenWorktreeForBranch(
               fs.rmSync(path.join(resolvedPreferred, REPORTS_DIR_NAME), { recursive: true, force: true })
               fs.mkdirSync(path.join(resolvedPreferred, REPORTS_DIR_NAME), { recursive: true })
             } catch {}
-            const switched = await runGit(resolvedPreferred, [...gitPerfArgs(), ...checkoutWorkersArgs(), 'switch', branch], planned.timeoutMs, undefined, true)
+            const switched = await runGit(resolvedPreferred, [...gitPerfArgs(false), ...checkoutWorkersArgs(), 'switch', '--progress', branch], planned.timeoutMs, undefined, true, checkoutProgressWatch(planned.timeoutMs, true))
             if (!switched.ok) {
               await evictPoolTree()
             } else {
@@ -2318,7 +2568,7 @@ export async function reopenWorktreeForBranch(
                 ? await runGit(resolvedPreferred, [...gitPerfArgs(), 'status', '--porcelain'], statusTimeout, readOnlyGitEnv())
                 : null
               if (sparseOk && (!settled?.ok || settled.stdout.trim())) {
-                await runGit(resolvedPreferred, [...gitPerfArgs(), ...checkoutWorkersArgs(), 'reset', '--hard', branchTipSha], planned.timeoutMs, undefined, true)
+                await runGit(resolvedPreferred, [...gitPerfArgs(false), ...checkoutWorkersArgs(), 'reset', '--hard', branchTipSha], planned.timeoutMs, undefined, true, checkoutProgressWatch(planned.timeoutMs, true))
                 settled = await runGit(resolvedPreferred, [...gitPerfArgs(), 'status', '--porcelain'], statusTimeout, readOnlyGitEnv())
               }
               if (!sparseOk || !settled?.ok || settled.stdout.trim()) {
@@ -4040,9 +4290,9 @@ export async function mergeBranchInto(
   fs.mkdirSync(managedRoot(root), { recursive: true })
   // 合并建树与 worker 建树同一规模档位（60s 固定超时在大仓必被检出击穿）
   const planned = await planWorktreeAddTimeout(root, repoDir)
-  const heavyCheckout = (planned.fileCount ?? 0) >= WORKTREE_LARGE_REPO_FILE_THRESHOLD
+  const heavyCheckout = isLargeRepoScale(planned.fileCount ?? 0, planned.totalBytes)
   const added = await withRepoCheckoutGate(root, heavyCheckout, () =>
-    runGit(root, [...gitPerfArgs(), ...checkoutWorkersArgs(), 'worktree', 'add', wtPath, targetBranch], planned.timeoutMs, undefined, true)
+    runGit(root, [...gitPerfArgs(false), ...checkoutWorkersArgs(), 'worktree', 'add', wtPath, targetBranch], planned.timeoutMs, undefined, true, checkoutProgressWatch(planned.timeoutMs, true))
   )
   if (!added.ok) return { ok: false, conflict: false, message: `cannot create merge worktree: ${gitError(added)}` }
   const generationId = await registerWorktreeGeneration(root, wtPath)
@@ -4074,7 +4324,7 @@ export async function mergeBranchInto(
   let outcome = { ok: false, conflict: false, message: 'merge did not complete' }
   const mergeTimeout = await planGitOpTimeout(root, 'merge')
   try {
-    const merged = await runGitWithLockRetry(wtPath, [...gitPerfArgs(), ...AGENT_GIT_IDENTITY, 'merge', '--no-ff', '-m', `merge ${sourceBranch} into ${targetBranch}`, sourceBranch], mergeTimeout, undefined, true)
+    const merged = await runGitWithLockRetry(wtPath, [...gitPerfArgs(false), ...AGENT_GIT_IDENTITY, 'merge', '--no-ff', '-m', `merge ${sourceBranch} into ${targetBranch}`, sourceBranch], mergeTimeout, undefined, true)
     const detail = `${merged.stderr}\n${merged.stdout}`.trim()
     const conflict = /conflict|automatic merge failed/i.test(detail)
     if (conflict) {
@@ -4135,7 +4385,7 @@ export async function mergeIntoManagedWorktree(
     return { ok: true, conflict: false, message: '' }
   }
   const mergeTimeout = await planGitOpTimeout(repoDir, 'merge')
-  const merged = await runGitWithLockRetry(wtDir, [...gitPerfArgs(), ...AGENT_GIT_IDENTITY, 'merge', '--no-ff', '-m', `merge ${sourceBranch} (chain continuation)`, sourceBranch], mergeTimeout, undefined, true)
+  const merged = await runGitWithLockRetry(wtDir, [...gitPerfArgs(false), ...AGENT_GIT_IDENTITY, 'merge', '--no-ff', '-m', `merge ${sourceBranch} (chain continuation)`, sourceBranch], mergeTimeout, undefined, true)
   const detail = `${merged.stderr}\n${merged.stdout}`.trim()
   const conflict = /conflict|automatic merge failed/i.test(detail)
   if (conflict) {
@@ -4248,7 +4498,7 @@ export async function realignCleanWorktreeToHead(wtDir: string, expectedOldHeadS
   if (currentHeadTree !== headTree || !currentIndex.ok || currentIndex.stdout !== indexTree.stdout) {
     return { ok: false, reason: 'HEAD or index changed during verification; scene preserved' }
   }
-  const reset = await runGitWithLockRetry(wtDir, [...perf, 'reset', '--hard', 'HEAD'], mergeTimeout, undefined, true)
+  const reset = await runGitWithLockRetry(wtDir, [...gitPerfArgs(false), 'reset', '--hard', 'HEAD'], mergeTimeout, undefined, true)
   if (!reset.ok) return { ok: false, reason: `reset failed: ${gitError(reset)}` }
   const verify = await statusOnce()
   if (!verify.ok) return { ok: false, reason: 'worktree not clean after realignment' }
@@ -4308,9 +4558,9 @@ export async function mergeIntoManagedWorktreeDetached(
   const wtPath = path.join(managedRoot(repoDir), tmpName)
   // 合并建树与 worker 建树同一规模档位（60s 固定超时在大仓必被检出击穿）
   const planned = await planWorktreeAddTimeout(repoDir, repoDir)
-  const heavyCheckout = (planned.fileCount ?? 0) >= WORKTREE_LARGE_REPO_FILE_THRESHOLD
+  const heavyCheckout = isLargeRepoScale(planned.fileCount ?? 0, planned.totalBytes)
   const added = await withRepoCheckoutGate(repoDir, heavyCheckout, () =>
-    runGit(repoDir, [...gitPerfArgs(), ...checkoutWorkersArgs(), 'worktree', 'add', '--detach', wtPath, head], planned.timeoutMs, undefined, true)
+    runGit(repoDir, [...gitPerfArgs(false), ...checkoutWorkersArgs(), 'worktree', 'add', '--detach', wtPath, head], planned.timeoutMs, undefined, true, checkoutProgressWatch(planned.timeoutMs, true))
   )
   if (!added.ok) return refuse(`cannot create detached merge worktree: ${gitError(added)}`)
   const generationId = await registerWorktreeGeneration(repoDir, wtPath)
@@ -4343,7 +4593,7 @@ export async function mergeIntoManagedWorktreeDetached(
   let mergedOk = false
   const mergeTimeout = await planGitOpTimeout(repoDir, 'merge')
   try {
-    const merged = await runGitWithLockRetry(wtPath, [...gitPerfArgs(), ...AGENT_GIT_IDENTITY, 'merge', '--no-ff', '-m', `merge ${sourceBranch} into ${branch} (detached)`, sourceBranch], mergeTimeout, undefined, true)
+    const merged = await runGitWithLockRetry(wtPath, [...gitPerfArgs(false), ...AGENT_GIT_IDENTITY, 'merge', '--no-ff', '-m', `merge ${sourceBranch} into ${branch} (detached)`, sourceBranch], mergeTimeout, undefined, true)
     const detail = `${merged.stderr}\n${merged.stdout}`.trim()
     const conflict = /conflict|automatic merge failed/i.test(detail)
     if (conflict) {
@@ -4476,7 +4726,7 @@ export async function mergeBranchIntoWorkdir(
     }
     const merged = await runGitWithLockRetry(
       targetDir,
-      [...gitPerfArgs(), ...AGENT_GIT_IDENTITY, 'merge', '--no-ff', '--no-overwrite-ignore', '-m', commitMsg, sourceHead],
+      [...gitPerfArgs(false), ...AGENT_GIT_IDENTITY, 'merge', '--no-ff', '--no-overwrite-ignore', '-m', commitMsg, sourceHead],
       mergeTimeout,
       undefined,
       true

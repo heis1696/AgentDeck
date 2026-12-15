@@ -4,6 +4,19 @@ export const FORGE_SKILL_NAME = 'agent-crafter'
 /** 技能内容版本：内置正文升级时 +1（同时把旧正文追加进 prompts/forge.ts 的 FORGE_SKILL_BODIES_PREVIOUS）；共享目录里用户编辑过的旧版不强制覆盖 */
 export const FORGE_SKILL_VERSION = 5
 
+/** Agent 头像持久化默认色与工作台主题色盘（供 Agent 配置落盘与 <input type="color"> 消费） */
+export const DEFAULT_AGENT_COLOR = '#4f8cff'
+export const AGENT_SWATCH_COLORS = [
+  '#5c72f5',
+  '#0ea5e9',
+  '#10b981',
+  '#f59e0b',
+  '#ec4899',
+  '#8b5cf6',
+  '#ef4444',
+  '#14b8a6'
+] as const
+
 /** 草稿/改进产物字段（白名单；backend/presetId/subordinates 永不生成） */
 export interface AgentDraft {
   name: string

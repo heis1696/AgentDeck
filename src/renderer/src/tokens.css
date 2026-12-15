@@ -111,6 +111,9 @@
   --violet-line: rgba(167, 139, 250, 0.36);
   --violet-ink: #170f2b;
   --type-meeting: #38bdf8;
+  --consult-soft: rgba(56, 189, 248, 0.14);
+  --consult-border: rgba(56, 189, 248, 0.32);
+  --consult-fg: #7dd3fc;
 
   /* Issue 人工工作流状态色（看板三处联动：列头状态点 / 卡片左状态条+状态徽章 / 子单行状态点）。
      全部为既有主题令牌的语义别名，light/dark 两套值随引用令牌自动切换，无需在此重复两份。 */
@@ -570,6 +573,9 @@ html.light {
   --violet-line: rgba(124, 58, 237, 0.32);
   --violet-ink: #ffffff;
   --type-meeting: #0284c7;
+  --consult-soft: rgba(2, 132, 199, 0.11);
+  --consult-border: rgba(2, 132, 199, 0.28);
+  --consult-fg: #0369a1;
 
   --card-bg: linear-gradient(180deg, #ffffff 0%, #fcfcfa 100%);
   --hero-card-bg: linear-gradient(180deg, #ffffff 0%, #f7f7f3 100%);

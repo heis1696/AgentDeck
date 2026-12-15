@@ -338,7 +338,9 @@ export function RightDrawer({
     ? activeDock.payload.taskId
     : activeDock?.kind === 'council'
       ? `council:${activeDock.payload.councilId}`
-      : null
+      : activeDock?.kind === 'consult'
+        ? `consult:${activeDock.payload.consultId}`
+        : null
 
   return (
     <aside id="wb-right-drawer" ref={layerRef} className="wb-right-drawer" style={{ width }} aria-label="上下文检视区">
@@ -472,7 +474,7 @@ export function RightDrawer({
                   }}
                 >
                   <option value="">选择节点钉到右侧分屏…</option>
-                  {treeNodes.filter((n) => n.id !== focusedTask.id && (n.kind === 'task' || n.kind === 'council' || n.kind === 'council_member')).map((n) => (
+                  {treeNodes.filter((n) => n.id !== focusedTask.id && (n.kind === 'task' || n.kind === 'council' || n.kind === 'council_member' || n.kind === 'consult')).map((n) => (
                     <option key={n.id} value={n.id}>{n.title}</option>
                   ))}
                 </select>

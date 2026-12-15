@@ -104,6 +104,43 @@ console.log('[2] send 请求 ack 丢失（响应帧丢失）...')
   }
   assert(!!failed, `send 以失败收场（${Math.round(Date.now() - started)}ms）`)
   assert(/超时/.test(String(failed?.message ?? '')), `失败原因是回合上限裁决 (got ${String(failed?.message).slice(0, 60)})`)
+  assert(/无事件/.test(String(failed?.message ?? '')), '超时文案说明是「无事件」到点，而不是回合跑了多久')
+  await session.close()
+}
+
+// ---- [3] 一直在出活的长回合：回合上限按「静默」判停，不按总时长 ----
+// 现场（2026-12-15）：领队一个回合持续干活超过 30 分钟，事件一直在流，仍被 send 起算的硬上限掐断。
+console.log('[3] 持续吐事件的长回合不被回合上限掐断...')
+{
+  process.env.FAKE_SCENARIO = 'long-active-turn'
+  const backend = createZcodeBackend(() => ({ nodePath: process.execPath, zcodePath: fixture }))
+  let session
+  const turnEnds = []
+  const turnEnd = new Promise((resolve) => {
+    let done = false
+    backend.start({
+      prompt: 'hi',
+      workdir,
+      mode: 'yolo',
+      events: {
+        onEvent: () => {},
+        onTurnEnd: (r) => { turnEnds.push(r); if (!done) { done = true; resolve(r) } }
+      }
+    }).then((s) => { session = s }).catch((e) => { if (!done) { done = true; resolve({ ok: false, error: String(e) }) } })
+  })
+  const r = await Promise.race([turnEnd, wait(5000).then(() => ({ ok: false, error: 'first-turn timeout' }))])
+  assert(r.ok, '首回合正常收尾')
+  const started = Date.now()
+  // send 成功时 resolve 为 undefined：成败与耗时分别记，终态内容从 onTurnEnd 取
+  let outcome = 'pending'
+  await Promise.race([
+    session.send('这回合要跑很久，但一直在出活').then(() => { outcome = 'resolved' }, (e) => { outcome = `rejected: ${String(e?.message ?? e)}` }),
+    wait(6000).then(() => { if (outcome === 'pending') outcome = 'still pending after 6s' })
+  ])
+  const elapsed = Date.now() - started
+  assert(outcome === 'resolved', `上限（700ms）过去后仍在出活的回合等到终态并成功收场（${elapsed}ms，got ${outcome}）`)
+  assert(elapsed >= 1200, `回合确实跑过了上限时长（${elapsed}ms）`)
+  assert(turnEnds.at(-1)?.ok === true && (turnEnds.at(-1)?.response ?? '').includes('beat'), '终态正常收尾，response 取流式累计文本')
   await session.close()
 }
 

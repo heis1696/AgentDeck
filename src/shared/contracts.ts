@@ -8,6 +8,7 @@ import type { WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, Workspac
 import type { RuleScope, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult } from './workspace-rules'
 import type { AgentRevisionRecord, WorkerReviewRecord, WorkerReviewSummary } from './team-evolution'
 import type { InnerCouncilRecord } from './inner-council'
+import type { ConsultConfirmResolution, ConsultRecord, PendingConsultBatch } from './consult'
 import type {
   FamilyNoteAddInput,
   FamilyNoteDeleteInput,
@@ -141,6 +142,8 @@ export interface AgentInfo {
   role?: string
   systemPrompt?: string
   subordinates?: string[]
+  /** 可咨询的专员（agent id 列表）——1v1 专项讨论、共享只读查码给设计建议 */
+  consultants?: string[]
   /** 源通用原型 ID（非空表示由领队 Copy 派生的专职队员） */
   derivedFrom?: string
   /** 派生此队员的领队 ID */
@@ -627,6 +630,18 @@ export interface AgentDeckApi {
     cancel: (councilId: string) => Promise<IpcResult>
     onUpdated: (cb: (council: InnerCouncilRecord) => void) => () => void
     onDeleted: (cb: (councilId: string) => void) => () => void
+  }
+  consults?: {
+    list: (parentTaskId?: string) => Promise<ConsultRecord[]>
+    get: (consultId: string) => Promise<ConsultRecord | null>
+    cancel: (consultId: string) => Promise<IpcResult>
+    listPending: () => Promise<PendingConsultBatch[]>
+    resolveConfirm: (resolution: ConsultConfirmResolution) => Promise<{ ok: boolean; error?: string }>
+    pauseConfirm: (batchId: string, paused: boolean) => Promise<{ ok: boolean }>
+    onUpdated: (cb: (record: ConsultRecord) => void) => () => void
+    onDeleted: (cb: (consultId: string) => void) => () => void
+    onConfirmRequest: (cb: (batch: PendingConsultBatch) => void) => () => void
+    onConfirmClosed: (cb: (batchId: string) => void) => () => void
   }
   automations: {
     list: () => Promise<Automation[]>

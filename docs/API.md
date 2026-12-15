@@ -81,10 +81,12 @@ preload 以 `contextBridge` 暴露，全部经 `ipcRenderer.invoke/on` 与主进
 | `presets.newId` | `() => Promise<string>` | 生成预设 id |
 | `presets.models` | `(presetId) => Promise<AgentModelCatalog>` | 经预设连通探测拉模型目录 |
 
-`AgentInfo`：`{ id, name, backend, model?, presetId?, thinking?, thinkingProtocol?, note?, color, role?, systemPrompt?, subordinates?: string[] }`
+`AgentInfo`：`{ id, name, backend, model?, presetId?, thinking?, thinkingProtocol?, sharedWorkspace?, note?, color, role?, systemPrompt?, subordinates?: string[], consultants?: string[], derivedFrom?, ownerLeaderId?, workspaceKeys?: string[], locked?: boolean, mutedPrototypes?: string[] }`
 
 - `backend ∈ { zcode, claude, codex, opencode, dsh, agy }`
 - `subordinates` 非空 → 领队（获得委派能力）；`model` 钉死模型覆盖；`presetId` 绑定 API 预设连接
+- `consultants` 可咨询的专员 id 列表（1v1 专项讨论、共享只读查码获取设计建议）：不再依赖 `isCaptainLike` 隐式推断，任意非系统 Agent 均可配置；允许与 `subordinates` 重叠；保存时经 `normalizeAgents` 去重并剔除自引用、系统内置 Agent 与已删除 id（详见 §11）
+- `sharedWorkspace` 只读共享工作区标记：`true` 时派发不建隔离 worktree，直接在当前工作区只读检查与汇报（常用于专职审码/调查队员）
 - `thinking` 思考强度档位（`auto | off | low | medium | high | xhigh | max`，空 = 平台默认）；`auto` 由系统内置分诊师（`ag_triage`）按任务难度动态定档（`opencode` 暂不支持，走其配置文件 variants）
 - `thinkingProtocol` 思考协议（该模型/CLI 的思考档位词表，见 `src/shared/thinking.ts` 协议表）：空/`'auto'` = 按后端与模型名自动判断（CLI/注册表公布的档位 > 协议表模型名推断）；协议表 id（`glm-5.4` / `glm-5.2` / `glm-legacy` / `openai-gpt6` / `openai-gpt5` / `claude-effort` / `gemini` / `agy-effort` / `deepseek` / `kimi` / `openai-compatible`）；或 `'custom:low,high'` 自定义档位列表（逗号/斜杠/竖线分隔或 JSON 数组，从低到高）。档位下发前经通用换算器就近换算（只降不升；请求关而协议无关闭档时落到最低思考档）
 - `bridge.triage`：动态思考强度评估域，含 `triage.assess(input: TriageAssessInput) => Promise<TriageAssessResult>` 与 `triage.cancel(requestId: string) => Promise<{ ok: boolean }>`（前端两道 2s 悬浮确认条在阶段 1 到期或点击「立即评估」后显式调用，阶段 1 严禁偷跑）
@@ -212,8 +214,9 @@ interface Task {
   gitOperation?: { token, owner, createdAt } // 异步 Git 集成占用；重试、启动、删除及清扫需等待释放
   goalId?: string; phaseIndex?: number   // 目标模式阶段标记
   failure?: FailureInfo         // 失败分类：code/title/hint/retryable（11 类稳定 code）
-  parentTaskId?: string         // 委派产生的子任务指向领队
+  parentTaskId?: string         // 委派/专项咨询产生的子任务指向父任务
   workerIndex?: number
+  consult?: TaskConsultMeta     // 新版 1v1 专项咨询只读元数据（由 ConsultService 写入，不走公开建单白名单，详见 §11）
   integration?: { branch?, note? }  // 领队任务的 git 集成结果
   attempt?: number              // 自动重试计数（仅 retryable 失败 +1，上限 2）
   roundsUsed?: number           // 委派已用轮数（全链共享预算记账）
@@ -375,6 +378,10 @@ interface AppSettings {
   notifyOnDone: boolean
   mode: 'yolo'|'build'|'edit'|'plan'    // 权限模式，非 yolo 时交互确认
   sharedDir: string                     // 共享目录；空串 = 默认 ~/.agentdeck
+  consultMode?: 'off'|'confirm'|'auto'  // 专项咨询触发模式（默认 'confirm'，见 §11）
+  consultConfirmSeconds?: number        // 倒计时确认条秒数（2–30，默认 5）
+  maxConsultsPerTask?: number           // 单任务咨询次数上限（0–10，默认 3；0 = 禁用）
+  consultEnabled?: boolean              // @deprecated 旧开关，仅当 consultMode 缺省时归一（false→'off'，true→'confirm'）
 }
 
 // shared/skills.ts
@@ -397,6 +404,7 @@ goals/index.json                 # Goal/GoalRun/GoalCheckpoint
 automations/index.json           # 定时自动化
 agents.json                      # 队伍
 api-presets.json                 # API 预设
+consults.json                    # 1v1 专项咨询记录（上限 200 条，随主任务删除回收）
 settings.json                    # 设置
 ```
 
@@ -809,3 +817,73 @@ usage、`session.error`、compaction/fork 状态是 durable 事件。若 server 
 - 拒因：`任务不存在` / `任务不在运行中` / `执行归属不在当前运行器` / `当前任务不在后台任务等待中，或该后端不支持跳过等待`（后端未暴露 `completeBackgroundWait` 逃生舱时）。
 - 逃生舱按「会话 `completeBackgroundWait` → 启动句柄 `completeBackgroundWait`」顺序取用；目前由 `backends/{zcode,claude,agy}.ts` 注册（`codex` / `opencode-server` / `dsh` 无此能力，调用返回上述最后一条拒因）。
 - 取消、失败落库、终态收口与新回合开工都会清掉 `backgroundWait`，等待横幅不会挂在前一回合的残留快照上。
+
+---
+
+## 11. 新版 1v1 专项咨询（Consult 2.0：`consults:*`）与 Agent 关系契约
+
+> 2026-12-15 增补：替代旧版全局黑盒办公室咨询，将 1v1 专项咨询改为挂在主任务下的共享只读子单（绑定当前 `workdir`、保留目标专员真实人设与模型、支持同任务多轮续聊与倒计时默许确认、单次中止不杀主任务）。类型定义见 `src/shared/consult.ts`、`src/shared/contracts.ts` 与 `src/shared/types.ts`；主进程实现见 `src/main/consult-service.ts` 与 `src/main/ipc/consults.ts`。
+
+### 11.1 `bridge.consults` IPC 通道（共 10 个：6 invoke + 4 广播事件）
+
+| 通道 | preload 方法 | 方向 | 入参 / 返回 | 说明 |
+|---|---|---|---|---|
+| `consults:list` | `consults.list(parentTaskId?)` | renderer → main | `parentTaskId?: string` → `ConsultRecord[]` | 列出咨询记录（按创建时间倒序）；传 `parentTaskId` 时仅返回该主任务名下记录 |
+| `consults:get` | `consults.get(consultId)` | renderer → main | `consultId: string` → `ConsultRecord \| null` | 获取单条咨询记录（含全部 `rounds` Q&A 历史） |
+| `consults:cancel` | `consults.cancel(consultId)` | renderer → main | `consultId: string` → `IpcResult` | 中止 `pending_confirm` 或 `running` 的单次咨询：仅撤确认项或停其只读子单，**不杀主任务**，并向领队回灌中止提示 |
+| `consults:confirm-pending` | `consults.listPending()` | renderer → main | — → `PendingConsultBatch[]` | 查询主进程当前在途的待确认咨询批次（用于窗口刷新/重开时水合倒计时确认条） |
+| `consults:confirm-resolve` | `consults.resolveConfirm(resolution)` | renderer → main | `ConsultConfirmResolution` → `{ ok: boolean; error?: string }` | 提交确认条决议：`{ batchId, approvedItemIds, rejectedItemIds?, reason?: 'manual'\|'timeout'\|'reject_all' }`（白名单严格校验，id 列表最多 50 项） |
+| `consults:confirm-pause` | `consults.pauseConfirm(batchId, paused)` | renderer → main | `{ batchId: string, paused: boolean }` → `{ ok: boolean }` | 前端鼠标悬停暂停/恢复倒计时时同步主进程，暂停期间延长主进程保底超时（至 10 分钟安全上限）防止误放行 |
+| `consults:updated` | `consults.onUpdated(cb)` | main → renderer | `(record: ConsultRecord)` | 咨询记录创建、状态推进、轮次答复落盘或重启收口时实时推送 |
+| `consults:deleted` | `consults.onDeleted(cb)` | main → renderer | `(consultId: string)` | 主任务删除联动清理咨询记录时推送 |
+| `consults:confirm-request` | `consults.onConfirmRequest(cb)` | main → renderer | `(batch: PendingConsultBatch)` | 领队在 `consultMode='confirm'` 下发起咨询时推送合并批次（**零偷跑**：确认前不建子单不耗模型 token）；批次内单项被取消时原位重播剩余项 |
+| `consults:confirm-closed` | `consults.onConfirmClosed(cb)` | main → renderer | `(batchId: string)` | 批次已决议、主任务取消或兜底结束时通知前端关闭确认条 |
+
+### 11.2 领域类型（`src/shared/consult.ts` & `src/shared/types.ts`）
+
+```ts
+type ConsultMode = 'off' | 'confirm' | 'auto'
+type ConsultStatus = 'pending_confirm' | 'running' | 'done' | 'rejected' | 'cancelled' | 'failed'
+
+interface ConsultRoundRecord {
+  round: number
+  question: string
+  reason?: string
+  answer?: string
+  status: ConsultStatus
+  error?: string
+  startedAt: number
+  endedAt?: number
+}
+
+interface ConsultRecord {
+  id: string; parentTaskId: string; familyId?: string
+  sourceAgentId?: string; sourceAgentName: string
+  targetAgentId: string; targetAgentName: string
+  targetBackend: string; targetModel?: string; targetColor: string
+  reason?: string; status: ConsultStatus
+  childTaskId?: string                  // 批准后挂在 parentTaskId 下的只读咨询子任务 ID
+  rounds: ConsultRoundRecord[]
+  createdAt: number; updatedAt: number; endedAt?: number; error?: string
+}
+
+interface TaskConsultMeta {
+  consultId: string; targetAgentId: string; targetName: string; reason?: string
+}
+
+interface PendingConsultBatch {
+  batchId: string; parentTaskId: string; parentTaskTitle: string
+  sourceAgentName: string; timeoutMs: number; createdAt: number
+  items: PendingConsultItem[]           // 每项含 itemId/consultId/target*/reason/prompt/continueConsultId?/round
+}
+```
+
+- `ProtocolActionData`（`kind: 'consult'`）：扩展字段 `consultId?`、`childTaskId?`、`targetAgentId?`、`continueConsultId?`、`round?`，供时间线 `ConsultCard` 直接绑定 `ConsultRecord` 与历史静态回落。
+- `resolveConsultMode({ consultMode?, consultEnabled? })`：统一解析有效咨询模式——显式合法 `consultMode` 优先；否则 `consultEnabled === false → 'off'`、`true → 'confirm'`；均缺省返回 `'confirm'`。
+- `settings:set` 校验：`consultMode ∈ {'off','confirm','auto'}`、`consultConfirmSeconds ∈ [2, 30]`、`maxConsultsPerTask ∈ [0, 10]`（0 = 禁用），并继续接受弃用字段 `consultEnabled: boolean`。
+- `agents:save` 校验：`agent[i]` 白名单包含 `consultants?: string[]` 与 `sharedWorkspace?: boolean`；落盘前规范化剔除自引用、系统 Agent 与已删除 ID，系统 Agent 自身不保留 `consultants`。
+
+### 11.3 MCP 工具契约（`agentdeck_consult_captain` / `agentdeck_context`）
+
+- `agentdeck_consult_captain`（保持工具名向下兼容）：参数 `{ to, prompt, reason?, consultId?, thinking? }`（`to` / `prompt` 必填；`to` 限当前 Agent 显式配置的 `consultants` 范围；传本任务既有 `consultId` 可复用原只读子单会话多轮续聊，不支持 `resume` 的后端自动降级新开只读子单并附前两轮精简摘要）。
+- `agentdeck_context` 返回增补 `consult` 块：`{ enabled, peers: [{ name, backend, role }], usedConsults?, maxConsultsPerTask?, remainingConsults?, activeConsults?: [{ consultId, targetName, targetBackend, status, rounds, canContinue }] }`。

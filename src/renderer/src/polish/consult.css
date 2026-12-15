@@ -1,0 +1,833 @@
+/* ============================================================
+   新版 1v1 专项咨询（Consult 2.0）时间线问答卡 / 分屏面板 / 顶部芯片 / 设置三档控件
+   视觉基准：docs/plan/consult-redesign-and-agents-studio-prototype.html 场景 4
+   严格引用 tokens.css，零硬编码色值与裸 px 字号。
+   ============================================================ */
+
+/* ---- 共用脉动状态点与头像 ---- */
+.consult-pulse-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--status-running);
+  box-shadow: 0 0 8px var(--status-running-glow);
+  flex: none;
+  animation: consult-pulse var(--duration-pulse) var(--ease-in-out) infinite;
+}
+
+@keyframes consult-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.4; }
+}
+
+.consult-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-xs);
+  color: var(--avatar-ink);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-bold);
+  flex: none;
+}
+
+.consult-avatar.is-md {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  font-size: var(--text-caption);
+}
+
+/* ---- 顶部活跃/历史咨询芯片条（TaskDetail 阶段头下方） ---- */
+.wb-consult-strip {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  padding: 6px 18px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-raised);
+}
+
+.wb-consult-strip-label {
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  color: var(--text-faint);
+  flex: none;
+}
+
+.wb-consult-chip-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.wb-consult-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg-inset);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  transition: border-color var(--duration-quick) var(--ease-in-out), background var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out);
+}
+
+.wb-consult-chip:hover {
+  border-color: var(--consult-border);
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.wb-consult-chip.is-running {
+  border-color: var(--consult-border);
+  background: var(--consult-soft);
+  color: var(--consult-fg);
+  font-weight: var(--weight-semibold);
+}
+
+.wb-consult-chip.is-pending {
+  border-color: color-mix(in srgb, var(--status-queued) 42%, var(--border));
+  background: var(--status-queued-bg);
+  color: var(--status-queued-fg);
+}
+
+.wb-consult-chip.is-rejected,
+.wb-consult-chip.is-cancelled {
+  opacity: 0.68;
+}
+
+.wb-consult-chip.is-failed {
+  border-color: color-mix(in srgb, var(--status-failed) 40%, var(--border));
+  color: var(--status-failed-fg);
+}
+
+.wb-consult-chip.is-pinned {
+  box-shadow: 0 0 0 1px var(--chat-proto-consult-accent);
+}
+
+.wb-consult-chip-flag {
+  font-weight: var(--weight-semibold);
+  text-decoration: underline;
+  opacity: 0.88;
+}
+
+.wb-consult-chip-stop {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 1px solid color-mix(in srgb, var(--status-failed) 35%, var(--border));
+  border-radius: var(--radius-pill);
+  background: var(--status-failed-bg);
+  color: var(--status-failed-fg);
+  cursor: pointer;
+  transition: background var(--duration-quick) var(--ease-in-out), border-color var(--duration-quick) var(--ease-in-out);
+}
+
+.wb-consult-chip-stop:hover:not(:disabled) {
+  border-color: var(--status-failed);
+  background: color-mix(in srgb, var(--status-failed) 24%, transparent);
+}
+
+/* ---- 升级版时间线问答卡（ConsultCard） ---- */
+.consult-card {
+  border: 1px solid var(--border);
+  border-left: var(--chat-proto-bar-w) solid var(--chat-proto-consult-accent);
+  border-radius: var(--radius-md);
+  background: var(--card-bg);
+  box-shadow: var(--card-shadow);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.consult-card.is-rejected,
+.consult-card.is-cancelled {
+  border-left-color: var(--status-cancelled);
+  opacity: 0.82;
+}
+
+.consult-card.status-failed {
+  border-left-color: var(--status-failed);
+}
+
+.consult-card-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  padding: 9px 13px;
+  background: var(--chat-proto-consult-bg);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.consult-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
+  background: var(--consult-soft);
+  border: 1px solid var(--consult-border);
+  color: var(--consult-fg);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-bold);
+  flex: none;
+}
+
+.consult-tag.is-muted {
+  background: var(--status-cancelled-bg);
+  border-color: var(--border);
+  color: var(--status-cancelled-fg);
+}
+
+.consult-target-name {
+  font-size: var(--text-label);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+}
+
+.consult-model-meta {
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+}
+
+.consult-reason {
+  font-size: var(--text-caption);
+  color: var(--text-dim);
+  min-width: 0;
+  max-width: 340px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.consult-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  white-space: nowrap;
+}
+
+.consult-status-pill.is-running {
+  background: var(--status-running-bg);
+  color: var(--status-running-fg);
+}
+
+.consult-status-pill.is-done {
+  background: var(--status-done-bg);
+  color: var(--status-done-fg);
+}
+
+.consult-status-pill.is-pending {
+  background: var(--status-queued-bg);
+  color: var(--status-queued-fg);
+}
+
+.consult-status-pill.is-rejected,
+.consult-status-pill.is-cancelled {
+  background: var(--status-cancelled-bg);
+  color: var(--status-cancelled-fg);
+}
+
+.consult-status-pill.is-failed {
+  background: var(--status-failed-bg);
+  color: var(--status-failed-fg);
+}
+
+.consult-card-acts {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.consult-act-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-raised);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--duration-quick) var(--ease-in-out), border-color var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out);
+}
+
+.consult-act-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.consult-act-btn.is-consult {
+  border-color: var(--consult-border);
+  background: var(--consult-soft);
+  color: var(--consult-fg);
+  font-weight: var(--weight-semibold);
+}
+
+.consult-act-btn.is-consult:hover:not(:disabled),
+.consult-act-btn.is-consult.is-active {
+  border-color: var(--chat-proto-consult-accent);
+  background: color-mix(in srgb, var(--chat-proto-consult-accent) 22%, transparent);
+}
+
+.consult-act-btn.is-danger {
+  border-color: color-mix(in srgb, var(--status-failed) 38%, var(--border));
+  background: var(--status-failed-bg);
+  color: var(--status-failed-fg);
+  font-weight: var(--weight-semibold);
+}
+
+.consult-act-btn.is-danger:hover:not(:disabled) {
+  border-color: var(--status-failed);
+}
+
+.consult-act-btn:disabled {
+  opacity: var(--disabled-opacity);
+  cursor: not-allowed;
+}
+
+/* ---- 问答轮次区 ---- */
+.consult-rounds {
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.consult-rounds-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+}
+
+.consult-rounds-hint {
+  color: var(--text-faint);
+}
+
+.consult-round-block {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  overflow: hidden;
+}
+
+.consult-round-q {
+  padding: 8px 11px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  font-size: var(--text-caption);
+  color: var(--text);
+}
+
+.consult-round-q-body {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.consult-round-q-reason {
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+  font-weight: var(--weight-semibold);
+}
+
+.consult-round-q-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: var(--leading-normal);
+}
+
+.consult-round-q-text.is-clamped {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.consult-qa-badge {
+  font-size: var(--text-micro);
+  font-weight: var(--weight-bold);
+  font-family: var(--font-mono);
+  padding: 1px 6px;
+  border-radius: var(--radius-xs);
+  flex: none;
+  margin-top: 2px;
+}
+
+.consult-qa-badge.is-q {
+  background: var(--tint-indigo-bg);
+  color: var(--tint-indigo-fg);
+}
+
+.consult-qa-badge.is-a {
+  background: var(--consult-soft);
+  color: var(--consult-fg);
+}
+
+.consult-round-a {
+  padding: 10px 11px;
+  background: var(--bg-raised);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.consult-round-a-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.consult-round-a-meta {
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+}
+
+.consult-round-a-content {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.consult-round-a-md {
+  font-size: var(--text-caption);
+  line-height: var(--leading-relaxed);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.consult-round-a-md.is-clamped {
+  position: relative;
+  max-height: 260px;
+  overflow: hidden;
+}
+
+.consult-round-a-md.is-clamped::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 52px;
+  background: linear-gradient(180deg, transparent 0%, var(--bg-raised) 92%);
+  pointer-events: none;
+}
+
+.consult-text-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--consult-fg);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  cursor: pointer;
+}
+
+.consult-text-toggle:hover {
+  text-decoration: underline;
+}
+
+.consult-round-live {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  font-size: var(--text-caption);
+  color: var(--text-dim);
+}
+
+.consult-inline-link {
+  padding: 1px 7px;
+  border: 1px solid var(--consult-border);
+  border-radius: var(--radius-pill);
+  background: var(--consult-soft);
+  color: var(--consult-fg);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  cursor: pointer;
+}
+
+.consult-round-note {
+  font-size: var(--text-caption);
+  color: var(--text-dim);
+}
+
+.consult-round-error {
+  font-size: var(--text-caption);
+  color: var(--status-failed-fg);
+}
+
+/* ---- 兼容折叠体（旧事件或已跳过单轮） ---- */
+.consult-legacy-details {
+  padding: 7px 13px;
+  font-size: var(--text-caption);
+}
+
+.consult-legacy-details summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  color: var(--text-dim);
+  list-style: none;
+}
+
+.consult-legacy-details summary::-webkit-details-marker {
+  display: none;
+}
+
+.consult-legacy-details[open] .consult-legacy-caret {
+  transform: rotate(90deg);
+}
+
+.consult-legacy-caret {
+  flex: none;
+  transition: transform var(--duration-quick) var(--ease-out);
+}
+
+.consult-legacy-label {
+  font-weight: var(--weight-semibold);
+  color: var(--text-dim);
+  flex: none;
+}
+
+.consult-legacy-excerpt {
+  color: var(--text-faint);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.consult-legacy-pre {
+  margin: 8px 0 2px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  color: var(--text);
+  font-size: var(--text-caption);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ---- 右侧分屏 / 主舞台面板（ConsultPane） ---- */
+.consult-pane {
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+.consult-pane.is-stage {
+  max-width: 1020px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 16px 24px 28px;
+  gap: 12px;
+}
+
+.consult-pane.is-stage .consult-pane-head {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+}
+
+.consult-pane.is-stage .consult-pane-qa {
+  padding: 4px 0;
+}
+
+.consult-pane.is-stage .consult-pane-live {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+}
+
+.consult-pane-empty {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-6);
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+  text-align: center;
+}
+
+.consult-switcher {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-raised);
+  flex: none;
+}
+
+.consult-switch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 180px;
+  padding: 3px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--bg);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.consult-switch-pill.is-active {
+  border-color: var(--consult-border);
+  background: var(--consult-soft);
+  color: var(--consult-fg);
+  font-weight: var(--weight-semibold);
+}
+
+.consult-pane-head {
+  flex: none;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-raised);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.consult-pane-head-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.consult-pane-identity {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  flex: 1;
+}
+
+.consult-pane-titles {
+  min-width: 0;
+  flex: 1;
+}
+
+.consult-pane-title-line {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.consult-pane-title-line h2 {
+  margin: 0;
+  font-size: var(--text-label);
+  font-weight: var(--weight-bold);
+  color: var(--text);
+}
+
+.consult-pane-sub {
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+  margin-top: 2px;
+}
+
+.consult-pane-head-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.consult-pane-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: var(--text-micro);
+  color: var(--text-dim);
+}
+
+.consult-pane-meta-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.consult-pane-reason {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-faint);
+}
+
+.consult-pane-subtabs {
+  display: flex;
+  gap: 3px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+}
+
+.consult-pane-subtab {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  transition: background var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out);
+}
+
+.consult-pane-subtab:hover {
+  color: var(--text);
+  background: var(--bg-hover);
+}
+
+.consult-pane-subtab.is-active {
+  background: var(--bg-raised);
+  color: var(--consult-fg);
+  font-weight: var(--weight-semibold);
+  box-shadow: var(--seg-active-shadow);
+}
+
+.consult-pane-error {
+  flex: none;
+  padding: 8px 14px;
+  background: var(--status-failed-bg);
+  color: var(--status-failed-fg);
+  font-size: var(--text-caption);
+}
+
+.consult-pane-live {
+  display: flex;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.consult-pane-qa {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 14px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* ---- 设置页：咨询触发模式三段选择器 ---- */
+.consult-mode-seg {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+}
+
+.consult-mode-opt {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-dim);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--duration-quick) var(--ease-in-out), border-color var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out);
+}
+
+.consult-mode-opt:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+
+.consult-mode-opt.is-active {
+  background: var(--bg-raised);
+  border-color: var(--consult-border);
+  color: var(--text);
+  box-shadow: var(--seg-active-shadow);
+}
+
+.consult-mode-opt-title {
+  font-size: var(--text-caption);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+}
+
+.consult-mode-opt.is-active .consult-mode-opt-title {
+  color: var(--consult-fg);
+}
+
+.consult-mode-opt-desc {
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+  line-height: var(--leading-tight);
+}
+
+@media (max-width: 640px) {
+  .consult-mode-seg {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .consult-pulse-dot {
+    animation: none;
+  }
+}

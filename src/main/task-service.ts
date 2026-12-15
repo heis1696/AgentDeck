@@ -1,6 +1,7 @@
 import type { Task, RunTrigger, WorktreeInfo, ThinkingLevel, ThinkingSource, TaskForkMode, TaskTransferMeta } from '../shared/types'
 import { resolveFamilyId } from '../shared/family'
 import type { TaskCouncilMeta } from '../shared/inner-council'
+import type { TaskConsultMeta } from '../shared/consult'
 import { sameExecutionOwner, type TaskStore } from './store'
 import type { IssueStore } from './issue-store'
 import { findHandoffSuccessor, repeatsHandoffPhase } from './handoff'
@@ -51,6 +52,9 @@ export interface TaskCreateInput {
   meetingId?: string
   meetingTaskRole?: Task['meetingTaskRole']
   council?: TaskCouncilMeta
+  consult?: TaskConsultMeta
+  /** 只读调查子单标记：仅 ChildSpawner.spawnInvestigateChild 传入（不暴露在公开建单 IPC 白名单里） */
+  investigation?: boolean
   /** Durable idempotency key for replayed creation requests. */
   dedupeKey?: string
   /** Public request id accepted by the Task IPC boundary. */
@@ -80,6 +84,8 @@ export interface ChildTaskCreateInput {
   dispatchHold?: boolean
   suppressIssue?: boolean
   council?: TaskCouncilMeta
+  consult?: TaskConsultMeta
+  investigation?: boolean
   trigger?: RunTrigger
 }
 
@@ -246,6 +252,8 @@ export class TaskService {
         ...(input.meetingId ? { meetingId: input.meetingId } : {}),
         ...(input.meetingTaskRole ? { meetingTaskRole: input.meetingTaskRole } : {}),
         ...(input.council ? { council: input.council } : {}),
+        ...(input.consult ? { consult: input.consult } : {}),
+        ...(input.investigation ? { investigation: true } : {}),
         ...(dedupeKey ? { dedupeKey } : {}),
         ...(delegateSourceRunId ? { delegateSourceRunId } : {}),
         ...(input.familyId?.trim() ? { familyId: input.familyId.trim() } : {})
@@ -296,6 +304,8 @@ export class TaskService {
       dispatchHold: input.dispatchHold,
       suppressIssue: parent?.meetingId ? true : input.suppressIssue,
       ...(input.council ? { council: input.council } : {}),
+      ...(input.consult ? { consult: input.consult } : {}),
+      ...(input.investigation ? { investigation: true } : {}),
       ...(parent?.meetingId ? { meetingId: parent.meetingId, meetingTaskRole: 'investigation' as const } : {})
     }, input.trigger ?? 'assignment', input.delegateSourceRunId)
   }

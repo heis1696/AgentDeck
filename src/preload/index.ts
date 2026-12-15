@@ -235,6 +235,34 @@ const api: AgentDeckApi = {
       return () => ipcRenderer.removeListener('councils:deleted', h)
     }
   },
+  consults: {
+    list: (parentTaskId?: string): Promise<import('../shared/consult').ConsultRecord[]> => invoke('consults:list', parentTaskId),
+    get: (consultId: string): Promise<import('../shared/consult').ConsultRecord | null> => invoke('consults:get', consultId),
+    cancel: (consultId: string) => invoke('consults:cancel', consultId) as Promise<IpcResult>,
+    listPending: (): Promise<import('../shared/consult').PendingConsultBatch[]> => invoke('consults:confirm-pending'),
+    resolveConfirm: (resolution: import('../shared/consult').ConsultConfirmResolution) => invoke('consults:confirm-resolve', resolution) as Promise<{ ok: boolean; error?: string }>,
+    pauseConfirm: (batchId: string, paused: boolean) => invoke('consults:confirm-pause', { batchId, paused }) as Promise<{ ok: boolean }>,
+    onUpdated: (cb: (record: import('../shared/consult').ConsultRecord) => void) => {
+      const h = (_e: unknown, record: import('../shared/consult').ConsultRecord) => cb(record)
+      ipcRenderer.on('consults:updated', h)
+      return () => ipcRenderer.removeListener('consults:updated', h)
+    },
+    onDeleted: (cb: (consultId: string) => void) => {
+      const h = (_e: unknown, consultId: string) => cb(consultId)
+      ipcRenderer.on('consults:deleted', h)
+      return () => ipcRenderer.removeListener('consults:deleted', h)
+    },
+    onConfirmRequest: (cb: (batch: import('../shared/consult').PendingConsultBatch) => void) => {
+      const h = (_e: unknown, batch: import('../shared/consult').PendingConsultBatch) => cb(batch)
+      ipcRenderer.on('consults:confirm-request', h)
+      return () => ipcRenderer.removeListener('consults:confirm-request', h)
+    },
+    onConfirmClosed: (cb: (batchId: string) => void) => {
+      const h = (_e: unknown, batchId: string) => cb(batchId)
+      ipcRenderer.on('consults:confirm-closed', h)
+      return () => ipcRenderer.removeListener('consults:confirm-closed', h)
+    }
+  },
   automations: {
     list: (): Promise<Automation[]> => invoke('automations:list'),
     create: (input: Omit<Automation, 'id' | 'createdAt' | 'lastRunAt' | 'nextRunAt'>): Promise<Automation> => invoke('automations:create', input),
