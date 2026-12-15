@@ -4,14 +4,18 @@
 
 ## [Unreleased]
 
+## [0.41.0] - 2026-12-16
+
 ### 新增
 
+- **内置 Git 工作台阶段 3 完整能力**（`src/main/git-ui/patch.ts`、`log.ts`、`index.ts`、`src/renderer/src/components/git/GitDiffViewer.tsx`、`GitComparePane.tsx`、`GitBlameView.tsx`、`GitMultiRepoPane.tsx`）：支持 Diff 行级精准暂存/撤回/丢弃、双引用差异对比、文件追踪历史与逐行 Blame 视图、多仓总览与批量状态检查；同步升级傻瓜式一键拉取推送与可选冲突自动解决引导（`smoke:git-workbench` 补齐回归）。
 - **新版咨询（Consult）**（`src/main/consult-service.ts`、`src/main/ipc/consults.ts`、`src/shared/consult.ts`、`src/renderer/src/ui/ConsultConfirmBar.tsx`、`src/renderer/src/components/task/ConsultPane.tsx`、`ConsultCard.tsx`）：替代旧版复用全局隐藏办公室单的黑盒路径——旧版没有可见界面与入口、领队回合末静默触发且无法打断、答复只作为内部消息喂回、不带工作区导致跨项目串味。现在咨询绑定当前工作区，经右上角悬浮确认条倒计时确认（与思考分诊条堆叠不重叠），可单独中止；时间线卡片同时展示提问与对方答复；同一任务支持多轮讨论。新增 `smoke-consult`、`smoke-consult-ui`。
 - **Agent 管理主页与设计工作台**（`AgentsView` 重构、`src/renderer/src/components/agents/`）：管理主页按分段导航拆分为子组件；点击任意 Agent 或「新建 Agent」进入全页双栏设计工作台（身份与外观等分组编辑），替代原窄弹窗。视觉以 `docs/plan/consult-redesign-and-agents-studio-prototype.html` 为基准。新增 `smoke-ui-agent-studio`。
 - **大仓建树：自动侦测、双维度超时与进度活性看门狗**（`src/main/git.ts`、`src/main/execution/child-spawner.ts`）：追踪文件数 ≥ 10,000 或 HEAD 追踪总字节 ≥ 2 GiB 判定为大仓并注入提示；`worktree add` 的超时按文件数与体量双维度计算（基础上限 30 分钟），持续有进度时平滑延长、停滞才判超时；Windows 写命令启用 fscache 隔离。详见 `docs/WORKTREE-BIG-REPO-PERF.md`。
 
 ### 修复
 
+- **修复 Git 工作台分支胶囊计数重叠**（`GitWorkbenchView.tsx`、`git-workbench.css`）：优化分支胶囊同步计数排布，避免窄宽下计数重叠。
 - **只读调查/审码超过 10 分钟被静默丢弃**：`agentdeck_investigate` 的等待此前写死 10 分钟，到期把「调查任务超时」当报告回灌并让领队继续，调查子单却不取消、照常跑完，结果再无通道送回领队（现场：审码判官 13 分 46 秒出完整审查，领队已被唤醒并自查收场）。现在等子任务统一走 `src/main/execution/child-wait.ts`：不设固定时限，子单在推进就一直等；触顶（4 小时，与 CLI 后台任务等待同源）如实告知「尚未完成」且不取消子单。调查处理器回执带类型（`report` / `failed` / `pending`），时间线只有真拿到报告才写「调查结果已回灌」；等待期间领队挂起为「调查中」并让出调度槽，按心跳把「仍在等」落到时间线；等待结束后才出结果的调查随领队下一条消息整篇补送（迟到回灌，只送一次）。调查子单新增 `investigation` 标记用于识别，委派循环的两处等待同迁到该原语。新增 `smoke-meeting-investigate` 对生产调查处理器的直接覆盖。委派预算收尾只确认本轮真正回灌的子单（触顶时仍在跑的保留未送达标记）；重试退避中的失败不算终局；报告与队员名进入领队提示词前转义协议字面量。
 - **一直在出活的长回合被「等待回合结束超时（30 分钟）」掐断**：zcode 适配器的回合裁决上限按 send 起算的总时长计，一个持续产出事件超过 30 分钟的回合会被从中间掐断。现改为按「静默」判停——回合期间每条协议消息（含不发给界面的事件）都重置计时，静默满上限才裁决（后台回调回合同改），超时文案注明「无事件」；新回合起步时撤掉旧回合的静默计时，旧回合的迟到结果不再染指新回合。`smoke-zcode-protocol` 新增「持续吐事件的长回合」场景。
 
