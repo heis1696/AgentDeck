@@ -22,12 +22,31 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   write({ id: message.id, result })
   if (message.method !== 'session/send') return
   const content = String(message.params?.content ?? '')
+  if (content.includes('继续') && process.env.INTURN_LATE === '1') {
+    let lateSent = false
+    const latePoll = setInterval(() => {
+      const command = fs.existsSync(control) ? fs.readFileSync(control, 'utf8') : ''
+      if (command === 'late' && !lateSent) {
+        lateSent = true
+        fs.appendFileSync(log, 'LATE_SENT\n')
+        event('session.updated', { taskId: 'exec_inturn', toolCallId: 'call_bash', toolName: 'Bash', taskKind: 'bash', status: 'completed' })
+        event('turn.started', { inputSource: 'background_task', input: '<task-notification>exec_inturn</task-notification>' })
+        event('model.request.status', { status: 'LATE-BARRIER' })
+      }
+      if (command === 'release') {
+        clearInterval(latePoll)
+        terminal('FOLLOWUP-REPLY')
+      }
+    }, 20)
+    return
+  }
   if (!content.includes('WAIT-IN-TURN')) {
     terminal('READY')
     return
   }
   event('model.streaming', { kind: 'tool_input_start', toolCallId: 'call_bash', toolName: 'Bash' })
   event('model.streaming', { kind: 'tool_input_delta', toolCallId: 'call_bash', delta: JSON.stringify({ command: 'fixture', run_in_background: true }) })
+  event('tool.updated', { kind: 'started', toolCallId: 'call_bash', toolName: 'Bash' })
   event('tool.updated', { kind: 'result', toolCallId: 'call_bash', toolName: 'Bash', result: { success: true, content: 'Command running in background with ID: exec_inturn' } })
   event('session.updated', { taskId: 'exec_inturn', toolCallId: 'call_bash', toolName: 'Bash', taskKind: 'bash', status: 'running', description: 'fixture background' })
   event('model.streaming', { kind: 'tool_input_start', toolCallId: 'call_wait', toolName: 'TaskOutput' })
