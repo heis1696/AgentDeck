@@ -244,7 +244,8 @@ export function registerGitUiIpc(ctx: IpcContext): void {
   }), (service, input) => service.commit(input))
   handle('git-ui:sync', (value) => object<GitSyncInput>(value, {
     ...writeFields, op: oneOf(['fetch', 'pull', 'push'] as const),
-    pullMode: optional(oneOf(['ff-only', 'merge', 'rebase'] as const)), setUpstream: optional(boolean), opId: optional(id)
+    pullMode: optional(oneOf(['ff-only', 'merge', 'rebase'] as const)), setUpstream: optional(boolean), opId: optional(id),
+    allowInteractiveAuth: optional(boolean)
   }), (service, input) => service.sync(input))
   ipcMain.handle('git-ui:cancel-op', async (_event, ...args: unknown[]) => {
     let opId: string
@@ -300,7 +301,7 @@ export function registerGitUiIpc(ctx: IpcContext): void {
     delete: branchFields
   }), (service, input) => service.tagOp(input))
   handle('git-ui:stash-op', variants<GitStashOpInput>({
-    save: { ...writeFields, message: optional(content(16 * 1024)), includeUntracked: optional(boolean) },
+    save: { ...writeFields, message: optional(content(16 * 1024)), includeUntracked: optional(boolean), files: optional(files) },
     apply: { ...writeFields, ref: stashRef, expectedSha: sha },
     pop: { ...writeFields, ref: stashRef, expectedSha: sha },
     drop: { ...writeFields, ref: stashRef, expectedSha: sha },
@@ -308,6 +309,7 @@ export function registerGitUiIpc(ctx: IpcContext): void {
   }), (service, input) => service.stashOp(input))
   handle('git-ui:commit-op', variants<GitCommitOpInput>({
     checkout: commitFields,
+    'checkout-file': { ...commitFields, file },
     'cherry-pick': { ...commitFields, mainline: optional(integer(1, 32)) },
     revert: { ...commitFields, mainline: optional(integer(1, 32)) },
     reset: { ...commitFields, resetMode: oneOf(['soft', 'mixed', 'hard'] as const) }
@@ -317,6 +319,6 @@ export function registerGitUiIpc(ctx: IpcContext): void {
     dir: directory, patterns: items => list(items, line, MAX_FILES, false)
   }), (service, input) => service.ignoreFile(input))
   handle('git-ui:reveal-file', value => object<GitRevealFileInput>(value, {
-    dir: directory, file
+    dir: directory, file, open: optional(boolean)
   }), (service, input) => service.revealFile(input))
 }

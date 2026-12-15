@@ -139,13 +139,18 @@ export async function getCommitDetail(ctx: RepoContext, input: GitCommitDetailRe
 
 export async function commitOp(write: WriteContext, input: GitCommitOpInput): Promise<GitUiResult<GitCommitOpData>> {
   try {
-    if (!['checkout', 'cherry-pick', 'revert', 'reset'].includes(input.op)) throw new LogError('bad-request', '无效的提交操作')
+    if (!['checkout', 'checkout-file', 'cherry-pick', 'revert', 'reset'].includes(input.op)) throw new LogError('bad-request', '无效的提交操作')
     if (input.op === 'reset' && !['soft', 'mixed', 'hard'].includes(input.resetMode)) throw new LogError('bad-request', '无效的重置模式')
     const sha = await resolveCommit(write, input.commitSha)
     if (input.expectedHeadSha !== undefined && (await headSha(write)) !== input.expectedHeadSha.toLowerCase()) throw new LogError('stale-ref', 'HEAD 已变化，请刷新后重试')
     let args: string[]
     if (input.op === 'checkout') args = ['checkout', '--detach', sha]
-    else if (input.op === 'reset') args = ['reset', `--${input.resetMode}`, sha]
+    else if (input.op === 'checkout-file') {
+      if (typeof input.file !== 'string' || !input.file || /[\x00-\x1f\x7f\\:]/.test(input.file) || input.file.startsWith('/') || input.file.split('/').some((part) => !part || part === '.' || part === '..' || part.toLowerCase() === '.git')) {
+        throw new LogError('bad-request', '无效的文件路径')
+      }
+      args = ['checkout', sha, '--', `:(top,literal)${input.file}`]
+    } else if (input.op === 'reset') args = ['reset', `--${input.resetMode}`, sha]
     else {
       const parents = checked(await write.git(['rev-list', '--parents', '-n', '1', sha]), '读取提交父节点').trim().split(/\s+/)
       const parentCount = parents.length - 1

@@ -1,0 +1,684 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>AgentDeck Git 工作台 v3 视觉与交互基准原型</title>
+<style>
+  :root {
+    --bg: #0c0d11;
+    --bg-raised: #12141b;
+    --bg-inset: #090a0e;
+    --bg-hover: rgba(255, 255, 255, 0.055);
+    --bg-selected: rgba(116, 143, 252, 0.16);
+    --bg-overlay: #181b25;
+    --border: rgba(255, 255, 255, 0.085);
+    --border-subtle: rgba(255, 255, 255, 0.048);
+    --border-strong: rgba(255, 255, 255, 0.15);
+    --text: #eef1f7;
+    --text-dim: #9aa3b5;
+    --text-faint: #667085;
+    --accent: #748ffc;
+    --accent-hover: #8ca3ff;
+    --accent-soft: rgba(116, 143, 252, 0.16);
+    --accent-ink: #0b0e18;
+    --nav-active-border: rgba(116, 143, 252, 0.34);
+    --violet: #a78bfa;
+    --violet-soft: rgba(167, 139, 250, 0.15);
+    --violet-line: rgba(167, 139, 250, 0.36);
+    --status-done-bg: rgba(74, 222, 128, 0.14);
+    --status-done-fg: #4ade80;
+    --status-queued-bg: rgba(245, 158, 11, 0.14);
+    --status-queued-fg: #fbbf24;
+    --status-running-bg: rgba(56, 189, 248, 0.14);
+    --status-running-fg: #38bdf8;
+    --status-failed-bg: rgba(248, 113, 113, 0.14);
+    --status-failed-fg: #f87171;
+    --tok-diff-add-bg: rgba(74, 222, 128, 0.11);
+    --tok-diff-add-fg: #6ee7b7;
+    --tok-diff-del-bg: rgba(248, 113, 113, 0.12);
+    --tok-diff-del-fg: #fca5a5;
+    --tint-teal-fg: #2dd4bf;
+    --git-lane-0: #748ffc;
+    --git-lane-1: #2dd4bf;
+    --git-lane-2: #f59e0b;
+    --git-lane-3: #a78bfa;
+    --shadow-pop: 0 22px 54px rgba(0, 0, 0, 0.62), 0 4px 14px rgba(0, 0, 0, 0.36);
+    --radius-sm: 7px;
+    --radius-md: 10px;
+    --font-ui: 'Segoe UI', 'Microsoft YaHei UI', system-ui, sans-serif;
+    --font-mono: 'Cascadia Code', Consolas, monospace;
+    --text-micro: 11px;
+    --text-caption: 12px;
+    --text-label: 13px;
+    --text-body: 14px;
+  }
+
+  html.light {
+    --bg: #f6f7fb;
+    --bg-raised: #ffffff;
+    --bg-inset: #eff1f6;
+    --bg-hover: rgba(15, 23, 42, 0.05);
+    --bg-selected: rgba(74, 94, 230, 0.12);
+    --bg-overlay: #ffffff;
+    --border: rgba(15, 23, 42, 0.09);
+    --border-subtle: rgba(15, 23, 42, 0.05);
+    --border-strong: rgba(15, 23, 42, 0.16);
+    --text: #111827;
+    --text-dim: #4b5563;
+    --text-faint: #8492a6;
+    --accent: #4a5ee6;
+    --accent-hover: #3b4ed6;
+    --accent-soft: rgba(74, 94, 230, 0.11);
+    --accent-ink: #ffffff;
+    --nav-active-border: rgba(74, 94, 230, 0.28);
+    --violet: #7c3aed;
+    --violet-soft: rgba(124, 58, 237, 0.1);
+    --violet-line: rgba(124, 58, 237, 0.28);
+    --status-done-bg: rgba(21, 128, 61, 0.1);
+    --status-done-fg: #15803d;
+    --status-queued-bg: rgba(217, 119, 6, 0.12);
+    --status-queued-fg: #b45309;
+    --status-running-bg: rgba(2, 132, 199, 0.11);
+    --status-running-fg: #0369a1;
+    --status-failed-bg: rgba(220, 38, 38, 0.1);
+    --status-failed-fg: #b91c1c;
+    --tok-diff-add-bg: rgba(21, 128, 61, 0.09);
+    --tok-diff-add-fg: #166534;
+    --tok-diff-del-bg: rgba(220, 38, 38, 0.09);
+    --tok-diff-del-fg: #991b1b;
+    --tint-teal-fg: #0f766e;
+    --shadow-pop: 0 18px 42px rgba(15, 23, 42, 0.14), 0 4px 12px rgba(15, 23, 42, 0.08);
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; background: var(--bg); color: var(--text); font-family: var(--font-ui); font-size: var(--text-label); overflow: hidden; }
+
+  .gw { height: 100vh; display: flex; flex-direction: column; background: var(--bg); }
+
+  /* 1. 顶部工具栏：分段胶囊 + 克制层级 */
+  .gw-topbar {
+    display: flex; align-items: center; gap: 10px;
+    padding: 8px 14px;
+    background: var(--bg-raised);
+    border-bottom: 1px solid var(--border);
+    box-shadow: inset 0 -1px 0 var(--border-subtle);
+    flex: none;
+  }
+  .gw-group { display: inline-flex; align-items: center; gap: 5px; }
+  .gw-segmented {
+    display: inline-flex; align-items: center;
+    background: var(--bg-inset);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 2px;
+    gap: 2px;
+  }
+  .gw-segmented .gw-btn { border-color: transparent; background: transparent; height: 24px; border-radius: 5px; }
+  .gw-segmented .gw-btn:hover { background: var(--bg-hover); }
+  .gw-segmented .gw-select { border-color: transparent; background: transparent; height: 24px; padding: 0 6px; font-size: var(--text-caption); color: var(--text-dim); }
+  .gw-sep { width: 1px; height: 18px; background: var(--border-strong); opacity: 0.7; }
+  .gw-spacer { flex: 1; }
+
+  .gw-btn, .gw-select {
+    font: inherit; color: var(--text); background: var(--bg-inset);
+    border: 1px solid var(--border); border-radius: var(--radius-sm);
+    height: 29px; padding: 0 10px;
+    display: inline-flex; align-items: center; gap: 6px;
+    cursor: pointer; white-space: nowrap;
+    transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+  }
+  .gw-btn:hover, .gw-select:hover { background: var(--bg-hover); border-color: var(--border-strong); }
+  .gw-btn-ghost { background: transparent; border-color: transparent; color: var(--text-dim); }
+  .gw-btn-ghost:hover { background: var(--bg-hover); color: var(--text); }
+  .gw-btn-primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; font-weight: 600; }
+  .gw-btn-primary:hover { background: var(--accent-hover); }
+  .gw-btn-ai { background: var(--violet-soft); color: var(--violet); border-color: var(--violet-line); font-weight: 500; }
+  .gw-btn-danger { color: var(--status-failed-fg); border-color: color-mix(in srgb, var(--status-failed-fg) 26%, transparent); background: transparent; }
+  .gw-btn-danger:hover { background: var(--status-failed-bg); }
+  .gw-btn-sm { height: 24px; padding: 0 8px; font-size: var(--text-caption); border-radius: 5px; }
+
+  .gw-repo-select { min-width: 170px; font-weight: 600; background: var(--bg-inset); }
+  .gw-pin-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--status-done-fg); display: inline-block; }
+
+  .gw-branch-pill {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 0 10px; height: 29px; border-radius: var(--radius-sm);
+    background: var(--accent-soft); color: var(--accent);
+    border: 1px solid var(--nav-active-border);
+    font-family: var(--font-mono); font-size: var(--text-caption); font-weight: 600;
+  }
+  .gw-sync-tag {
+    padding: 1px 6px; border-radius: 99px;
+    background: var(--bg-raised); color: var(--text-dim);
+    font-size: var(--text-micro); font-variant-numeric: tabular-nums;
+  }
+  .gw-dot-err { width: 7px; height: 7px; border-radius: 50%; background: var(--status-failed-fg); }
+
+  /* 2. 可选中、可一键复制、带认证重试的持久化错误条 */
+  .gw-error-banner {
+    display: flex; align-items: flex-start; gap: 10px;
+    padding: 8px 14px;
+    background: var(--status-failed-bg);
+    border-bottom: 1px solid color-mix(in srgb, var(--status-failed-fg) 28%, transparent);
+    color: var(--status-failed-fg);
+    font-size: var(--text-caption);
+    flex: none;
+  }
+  .gw-error-banner-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+  .gw-error-banner-head { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+  .gw-error-code { padding: 1px 6px; border-radius: 4px; background: color-mix(in srgb, var(--status-failed-fg) 18%, transparent); font-family: var(--font-mono); font-size: var(--text-micro); }
+  .gw-error-banner-text {
+    font-family: var(--font-mono); font-size: var(--text-micro); color: var(--text);
+    white-space: pre-wrap; word-break: break-word; max-height: 76px; overflow: auto;
+    user-select: text; cursor: text; line-height: 1.5;
+  }
+  .gw-error-banner-acts { display: flex; align-items: center; gap: 6px; flex: none; }
+
+  /* 主体 */
+  .gw-body { flex: 1; min-height: 0; display: flex; overflow: hidden; }
+
+  /* 3. 左侧导航树：清晰分区卡片 + 彩色类别图标 + 子项引导竖线 */
+  .gw-sidebar {
+    width: 264px; flex: none;
+    background: var(--bg-raised);
+    overflow-y: auto;
+    padding: 10px 8px 16px;
+    display: flex; flex-direction: column; gap: 10px;
+    user-select: none;
+  }
+  .gw-tree-section {
+    background: color-mix(in srgb, var(--bg-inset) 65%, transparent);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    overflow: hidden;
+  }
+  .gw-tree-head {
+    display: flex; align-items: center; gap: 7px;
+    padding: 7px 10px;
+    background: color-mix(in srgb, var(--bg-raised) 85%, var(--bg-inset));
+    font-size: var(--text-micro); font-weight: 700;
+    color: var(--text-dim); letter-spacing: 0.04em; text-transform: uppercase;
+    cursor: pointer; list-style: none;
+    border-bottom: 1px solid transparent;
+  }
+  .gw-tree-section[open] > .gw-tree-head { border-bottom-color: var(--border-subtle); }
+  .gw-tree-head:hover { color: var(--text); background: var(--bg-hover); }
+  .gw-tree-chev { font-size: 10px; color: var(--text-faint); width: 12px; text-align: center; transition: transform 140ms ease; }
+  .gw-tree-section[open] > .gw-tree-head .gw-tree-chev { transform: rotate(90deg); }
+  .gw-tree-cat-icon { width: 14px; height: 14px; display: inline-flex; align-items: center; justify-content: center; border-radius: 4px; font-size: 11px; flex: none; }
+  .cat-agent { color: var(--violet); }
+  .cat-local { color: var(--accent); }
+  .cat-remote { color: var(--tint-teal-fg); }
+  .cat-tag { color: var(--status-queued-fg); }
+  .cat-stash { color: var(--text-dim); }
+  .gw-tree-head .cnt {
+    margin-left: auto; padding: 1px 6px; border-radius: 99px;
+    background: var(--bg-hover); color: var(--text-dim);
+    font-size: var(--text-micro); font-weight: 600; font-variant-numeric: tabular-nums;
+  }
+  .gw-tree-items {
+    padding: 4px 6px 6px 12px;
+    margin-left: 14px;
+    border-left: 1px solid var(--border);
+    display: flex; flex-direction: column; gap: 2px;
+  }
+  .gw-tree-empty { padding: 6px 8px; color: var(--text-faint); font-size: var(--text-caption); }
+  .gw-tree-item {
+    display: flex; align-items: center; gap: 7px;
+    width: 100%; padding: 5px 8px; border: 0; border-radius: 6px;
+    background: transparent; color: var(--text-dim); font: inherit; font-size: var(--text-caption);
+    text-align: left; cursor: pointer; position: relative;
+  }
+  .gw-tree-item:hover { background: var(--bg-hover); color: var(--text); }
+  .gw-tree-item.active {
+    background: var(--accent-soft); color: var(--accent); font-weight: 600;
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+  .gw-tree-item .meta { margin-left: auto; font-family: var(--font-mono); font-size: var(--text-micro); color: var(--text-faint); }
+  .gw-pill { padding: 1px 6px; border-radius: 4px; font-size: var(--text-micro); font-weight: 600; }
+  .gw-pill-warn { background: var(--status-queued-bg); color: var(--status-queued-fg); }
+
+  /* 拖拽分割条（带中间抓手圆条，视觉明确可拖拽） */
+  .gw-splitter-v {
+    width: 6px; cursor: col-resize; background: transparent;
+    border-left: 1px solid var(--border); flex: none; position: relative;
+    transition: background 120ms ease, border-color 120ms ease;
+  }
+  .gw-splitter-v::after {
+    content: ''; position: absolute; left: 1px; top: 50%; transform: translateY(-50%);
+    width: 3px; height: 28px; border-radius: 99px; background: var(--border-strong); opacity: 0; transition: opacity 120ms ease;
+  }
+  .gw-splitter-v:hover, .gw-splitter-v.dragging { background: var(--accent-soft); border-left-color: var(--accent); }
+  .gw-splitter-v:hover::after, .gw-splitter-v.dragging::after { opacity: 1; background: var(--accent); }
+
+  .gw-splitter-h {
+    height: 7px; cursor: row-resize; background: var(--bg-raised);
+    border-top: 1px solid var(--border); border-bottom: 1px solid var(--border-subtle);
+    flex: none; position: relative;
+    transition: background 120ms ease, border-color 120ms ease;
+  }
+  .gw-splitter-h::after {
+    content: ''; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+    width: 36px; height: 3px; border-radius: 99px; background: var(--border-strong); opacity: 0.65; transition: all 120ms ease;
+  }
+  .gw-splitter-h:hover, .gw-splitter-h.dragging { background: var(--accent-soft); border-top-color: var(--accent); }
+  .gw-splitter-h:hover::after, .gw-splitter-h.dragging::after { opacity: 1; width: 48px; background: var(--accent); }
+
+  /* 右侧主工作区 */
+  .gw-workspace { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+  .gw-modebar {
+    display: flex; align-items: center; gap: 6px;
+    padding: 6px 12px;
+    background: var(--bg-raised);
+    border-bottom: 1px solid var(--border);
+    flex: none;
+  }
+  .gw-tabs {
+    display: inline-flex; align-items: center; gap: 3px;
+    background: var(--bg-inset); padding: 3px; border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+  }
+  .gw-tab {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 12px; border-radius: 5px; border: 1px solid transparent;
+    background: transparent; color: var(--text-dim); font: inherit; font-size: var(--text-caption); font-weight: 600;
+    cursor: pointer; transition: all 120ms ease;
+  }
+  .gw-tab:hover { color: var(--text); }
+  .gw-tab.active { background: var(--bg-raised); color: var(--accent); border-color: var(--nav-active-border); box-shadow: 0 1px 3px rgba(0,0,0,0.22); }
+  .gw-tab .badge {
+    padding: 0 6px; border-radius: 99px; background: var(--bg-hover); color: var(--text-dim);
+    font-size: var(--text-micro); font-variant-numeric: tabular-nums;
+  }
+  .gw-tab.active .badge { background: var(--accent); color: var(--accent-ink); }
+  .gw-filter-chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 8px; border-radius: 99px;
+    background: var(--accent-soft); color: var(--accent); border: 1px solid var(--nav-active-border);
+    font-family: var(--font-mono); font-size: var(--text-micro);
+  }
+
+  /* 4. Working Tree：未暂存 vs 已暂存可上下拖拽调高 + 右侧精致 Commit 卡片 */
+  .gw-content { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+  .gw-upper { height: 52%; min-height: 200px; display: flex; overflow: hidden; flex: none; }
+  .gw-wt-files { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; background: var(--bg); }
+  .gw-file-section { display: flex; flex-direction: column; min-height: 76px; overflow: hidden; }
+  .gw-file-section.top { height: 56%; flex: none; }
+  .gw-file-section.bottom { flex: 1; min-height: 76px; }
+  .gw-sec-bar {
+    display: flex; align-items: center; gap: 8px;
+    padding: 5px 12px;
+    background: var(--bg-raised);
+    border-bottom: 1px solid var(--border);
+    font-size: var(--text-caption); font-weight: 600; color: var(--text);
+    flex: none;
+  }
+  .gw-sec-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+  .gw-sec-dot.unstaged { background: var(--status-queued-fg); }
+  .gw-sec-dot.staged { background: var(--status-done-fg); }
+  .gw-sec-cnt { padding: 0 6px; border-radius: 99px; background: var(--bg-hover); color: var(--text-dim); font-size: var(--text-micro); font-variant-numeric: tabular-nums; }
+  .gw-file-list { flex: 1; overflow-y: auto; padding: 4px 6px; user-select: none; }
+  .gw-file-row {
+    display: grid; grid-template-columns: 22px minmax(0, 1fr) auto auto;
+    align-items: center; gap: 8px;
+    height: 30px; padding: 0 8px; border-radius: 6px;
+    cursor: pointer; transition: background 100ms ease;
+  }
+  .gw-file-row:hover { background: var(--bg-hover); }
+  .gw-file-row.selected { background: var(--bg-selected); box-shadow: inset 2px 0 0 var(--accent); }
+  .gw-status-code {
+    width: 19px; height: 19px; border-radius: 5px;
+    display: inline-flex; align-items: center; justify-content: center;
+    font-family: var(--font-mono); font-size: var(--text-micro); font-weight: 700;
+  }
+  .st-M { background: var(--status-queued-bg); color: var(--status-queued-fg); }
+  .st-A, .st-Q { background: var(--status-done-bg); color: var(--status-done-fg); }
+  .st-D, .st-U { background: var(--status-failed-bg); color: var(--status-failed-fg); }
+  .gw-file-name { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+  .gw-file-name b { font-weight: 600; color: var(--text); white-space: nowrap; }
+  .gw-file-name span { color: var(--text-faint); font-size: var(--text-caption); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .gw-stat-mini { font-family: var(--font-mono); font-size: var(--text-micro); display: inline-flex; gap: 5px; }
+  .gw-stat-mini .add { color: var(--tok-diff-add-fg); }
+  .gw-stat-mini .del { color: var(--tok-diff-del-fg); }
+
+  /* Commit 面板 */
+  .gw-wt-commit {
+    width: 344px; flex: none; background: var(--bg-raised);
+    padding: 12px 14px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .gw-commit-card {
+    flex: 1; display: flex; flex-direction: column; gap: 8px;
+    background: var(--bg-inset); border: 1px solid var(--border); border-radius: var(--radius-md);
+    padding: 10px;
+  }
+  .gw-commit-card textarea {
+    flex: 1; min-height: 76px; background: transparent; border: 0; outline: none;
+    color: var(--text); font: inherit; line-height: 1.55; resize: none;
+  }
+  .gw-commit-card:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+
+  /* Diff 预览区 */
+  .gw-diff-pane { flex: 1; min-height: 140px; display: flex; flex-direction: column; background: var(--bg-inset); overflow: hidden; }
+  .gw-diff-bar {
+    display: flex; align-items: center; gap: 8px; padding: 6px 12px;
+    background: var(--bg-raised); border-bottom: 1px solid var(--border); flex: none;
+  }
+  .gw-diff-table { flex: 1; overflow: auto; font-family: var(--font-mono); font-size: var(--text-caption); line-height: 1.65; }
+  .gw-diff-hunk {
+    display: flex; align-items: center; gap: 8px;
+    padding: 4px 12px; background: var(--accent-soft); color: var(--accent);
+    border-top: 1px solid var(--border); border-bottom: 1px solid var(--border);
+  }
+  .gw-diff-grid { display: grid; grid-template-columns: 1fr 1fr; }
+  .gw-diff-cell { padding: 1px 10px; border-right: 1px solid var(--border); white-space: pre; }
+  .gw-diff-cell.del { background: var(--tok-diff-del-bg); color: var(--tok-diff-del-fg); }
+  .gw-diff-cell.add { background: var(--tok-diff-add-bg); color: var(--tok-diff-add-fg); }
+  .gw-ln { display: inline-block; min-width: 3em; text-align: right; padding-right: 10px; color: var(--text-faint); user-select: none; }
+
+  /* 5. 丰富右键上下文菜单展示 */
+  .gw-ctx-menu {
+    position: fixed; right: 374px; top: 186px; width: 256px;
+    background: var(--bg-overlay); border: 1px solid var(--border-strong);
+    border-radius: 10px; padding: 5px; box-shadow: var(--shadow-pop); z-index: 20;
+  }
+  .gw-ctx-item {
+    display: flex; align-items: center; justify-content: space-between;
+    width: 100%; padding: 6px 10px; border: 0; border-radius: 6px;
+    background: transparent; color: var(--text); font: inherit; font-size: var(--text-caption);
+    text-align: left; cursor: pointer;
+  }
+  .gw-ctx-item:hover { background: var(--bg-hover); }
+  .gw-ctx-item.danger { color: var(--status-failed-fg); }
+  .gw-ctx-item.ai { color: var(--violet); }
+  .gw-ctx-divider { height: 1px; background: var(--border); margin: 4px 4px; }
+  .gw-ctx-kbd { color: var(--text-faint); font-family: var(--font-mono); font-size: var(--text-micro); }
+
+  /* 底部 Output 抽屉 */
+  .gw-output-bar {
+    display: flex; align-items: center; gap: 8px; padding: 5px 14px;
+    background: var(--bg-raised); border-top: 1px solid var(--border-strong);
+    font-size: var(--text-caption); color: var(--text-dim); flex: none;
+  }
+</style>
+</head>
+<body>
+<div class="gw">
+  <!-- 顶栏：常驻工作区 + 分段同步组 -->
+  <header class="gw-topbar">
+    <div class="gw-group">
+      <select class="gw-select gw-repo-select" aria-label="选择仓库">
+        <option selected>nxii (0.1.0.0)</option>
+        <option>AgentDeck (main)</option>
+      </select>
+      <button class="gw-btn">+ 添加</button>
+    </div>
+    <span class="gw-branch-pill">
+      <span>⎇ 0.1.0.0</span>
+      <span class="gw-sync-tag">↑0 ↓0</span>
+    </span>
+    <div class="gw-sep"></div>
+    <div class="gw-segmented">
+      <button class="gw-btn">☁ Fetch</button>
+      <button class="gw-btn">↓ Pull</button>
+      <select class="gw-select"><option>ff-only</option><option>merge</option><option>rebase</option></select>
+      <button class="gw-btn">↑ Push</button>
+    </div>
+    <div class="gw-sep"></div>
+    <div class="gw-group">
+      <button class="gw-btn">+ 分支</button>
+      <button class="gw-btn">📦 Stash ▾</button>
+    </div>
+    <div class="gw-spacer"></div>
+    <div class="gw-group">
+      <button class="gw-btn gw-btn-ghost" onclick="document.documentElement.classList.toggle('light')">◐ 暗/浅预览</button>
+      <button class="gw-btn gw-btn-ghost">↻ 刷新</button>
+      <button class="gw-btn gw-btn-ghost"><span class="gw-dot-err"></span> Output</button>
+    </div>
+  </header>
+
+  <!-- 持久化、可选中、可一键复制、带认证弹窗重试的错误栏 -->
+  <div class="gw-error-banner" role="alert">
+    <div class="gw-error-banner-body">
+      <div class="gw-error-banner-head">
+        <span>✕ 拉取失败</span>
+        <span class="gw-error-code">auth-required</span>
+        <span style="font-weight:400; color:var(--text-dim)">Git 凭据管理器中尚未保存该远端凭据（SmartGit 密码库不共享）</span>
+      </div>
+      <div class="gw-error-banner-text">fatal: could not read Username for 'http://192.168.70.253:9080': terminal prompts disabled</div>
+    </div>
+    <div class="gw-error-banner-acts">
+      <button class="gw-btn gw-btn-sm gw-btn-primary">🔑 凭据弹窗登录并重试</button>
+      <button class="gw-btn gw-btn-sm">📋 复制错误</button>
+      <button class="gw-btn gw-btn-sm">查看 Output</button>
+      <button class="gw-btn gw-btn-sm gw-btn-ghost">✕</button>
+    </div>
+  </div>
+
+  <div class="gw-body">
+    <!-- 左侧导航树：清晰分块 + 彩色类别图标 + 子树竖线引导 -->
+    <aside class="gw-sidebar">
+      <details open class="gw-tree-section">
+        <summary class="gw-tree-head">
+          <span class="gw-tree-chev">▸</span>
+          <span class="gw-tree-cat-icon cat-agent">◈</span>
+          <span>AgentDeck 联动</span>
+          <span class="cnt">1</span>
+        </summary>
+        <div class="gw-tree-items">
+          <button class="gw-tree-item"><span>AD-42 feat-git</span><span class="gw-pill gw-pill-warn" style="margin-left:auto">待合入</span></button>
+        </div>
+      </details>
+
+      <details open class="gw-tree-section">
+        <summary class="gw-tree-head">
+          <span class="gw-tree-chev">▸</span>
+          <span class="gw-tree-cat-icon cat-local">⎇</span>
+          <span>本地分支</span>
+          <span class="cnt">3</span>
+        </summary>
+        <div class="gw-tree-items">
+          <button class="gw-tree-item active"><span>★ 0.1.0.0</span><span class="meta">↑0 ↓0</span></button>
+          <button class="gw-tree-item"><span>main</span><span class="meta">↑2</span></button>
+          <button class="gw-tree-item"><span>MapEditor</span></button>
+        </div>
+      </details>
+
+      <details open class="gw-tree-section">
+        <summary class="gw-tree-head">
+          <span class="gw-tree-chev">▸</span>
+          <span class="gw-tree-cat-icon cat-remote">☁</span>
+          <span>远端分支</span>
+          <span class="cnt">2</span>
+        </summary>
+        <div class="gw-tree-items">
+          <button class="gw-tree-item"><span>origin/0.1.0.0</span></button>
+          <button class="gw-tree-item"><span>origin/main</span></button>
+        </div>
+      </details>
+
+      <details class="gw-tree-section">
+        <summary class="gw-tree-head">
+          <span class="gw-tree-chev">▸</span>
+          <span class="gw-tree-cat-icon cat-tag">⚑</span>
+          <span>Tags</span>
+          <span class="cnt">0</span>
+        </summary>
+        <div class="gw-tree-items"><div class="gw-tree-empty">暂无标签</div></div>
+      </details>
+
+      <details open class="gw-tree-section">
+        <summary class="gw-tree-head">
+          <span class="gw-tree-chev">▸</span>
+          <span class="gw-tree-cat-icon cat-stash">◫</span>
+          <span>Stashes</span>
+          <span class="cnt">2</span>
+        </summary>
+        <div class="gw-tree-items">
+          <button class="gw-tree-item"><span>WIP: 特效材质微调</span><span class="meta">stash@{0}</span></button>
+          <button class="gw-tree-item"><span>临时测试配置</span><span class="meta">stash@{1}</span></button>
+        </div>
+      </details>
+    </aside>
+
+    <div class="gw-splitter-v" title="拖动调整侧栏宽度（双击复位）"></div>
+
+    <!-- 主工作区 -->
+    <main class="gw-workspace">
+      <div class="gw-modebar">
+        <div class="gw-tabs">
+          <button class="gw-tab">提交图谱 (Log Graph)</button>
+          <button class="gw-tab active">工作区变更 <span class="badge">15</span></button>
+          <button class="gw-tab">集成分支审查 <span class="badge">1</span></button>
+        </div>
+        <span class="gw-spacer"></span>
+        <span class="gw-filter-chip" title="File Log 模式示例">📄 Capsule0.5x2_90_FX.prefab ×</span>
+      </div>
+
+      <div class="gw-content">
+        <section class="gw-upper">
+          <!-- 未暂存 / 已暂存：中间新增可拖拽水平分割条 -->
+          <div class="gw-wt-files">
+            <div class="gw-file-section top" id="unstaged-sec">
+              <div class="gw-sec-bar">
+                <span class="gw-sec-dot unstaged"></span>
+                <span>未暂存 / 未跟踪</span>
+                <span class="gw-sec-cnt">15</span>
+                <span style="color:var(--text-faint); font-weight:400">已选 1 项</span>
+                <div class="gw-spacer"></div>
+                <button class="gw-btn gw-btn-sm">暂存选中 (1)</button>
+                <button class="gw-btn gw-btn-sm gw-btn-danger">丢弃选中</button>
+                <button class="gw-btn gw-btn-sm">全部暂存</button>
+              </div>
+              <div class="gw-file-list">
+                <div class="gw-file-row selected">
+                  <span class="gw-status-code st-M">M</span>
+                  <div class="gw-file-name"><b>Capsule0.5x2_90_FX.prefab</b><span>client/Assets/AssetRaw/FX</span></div>
+                  <span class="gw-stat-mini"><span class="add">+1</span><span class="del">-1</span></span>
+                  <span></span>
+                </div>
+                <div class="gw-file-row">
+                  <span class="gw-status-code st-M">M</span>
+                  <div class="gw-file-name"><b>Rock_002.mat</b><span>client/Assets/Art/Level/Terrain/Mesh_Terrain_Materials</span></div>
+                  <span class="gw-stat-mini" style="color:var(--text-faint)">CRLF</span>
+                  <span></span>
+                </div>
+                <div class="gw-file-row">
+                  <span class="gw-status-code st-M">M</span>
+                  <div class="gw-file-name"><b>Layser 6.mat</b><span>client/Assets/YMX/Material</span></div>
+                  <span class="gw-stat-mini" style="color:var(--text-faint)">CRLF</span>
+                  <span></span>
+                </div>
+              </div>
+            </div>
+
+            <!-- 关键新增：未暂存 vs 已暂存可上下拖拽分割条 -->
+            <div class="gw-splitter-h" title="拖动调整未暂存与已暂存高度（双击复位）"></div>
+
+            <div class="gw-file-section bottom">
+              <div class="gw-sec-bar">
+                <span class="gw-sec-dot staged"></span>
+                <span>已暂存 Index</span>
+                <span class="gw-sec-cnt">0</span>
+                <div class="gw-spacer"></div>
+                <button class="gw-btn gw-btn-sm" disabled>取消暂存选中 (0)</button>
+                <button class="gw-btn gw-btn-sm" disabled>全部取消暂存</button>
+              </div>
+              <div class="gw-file-list" style="display:flex;align-items:center;justify-content:center;color:var(--text-faint);font-size:var(--text-caption)">
+                尚无已暂存文件 · 可右键或拖拽分割线调整上下区域高度
+              </div>
+            </div>
+          </div>
+
+          <div class="gw-splitter-v" title="拖动调整提交区宽度（双击复位）"></div>
+
+          <!-- Commit 卡片 -->
+          <aside class="gw-wt-commit">
+            <div class="gw-group" style="justify-content:space-between">
+              <strong style="font-size:var(--text-label)">提交到 0.1.0.0</strong>
+              <button class="gw-btn gw-btn-sm gw-btn-ai">✨ AI 起草</button>
+            </div>
+            <div class="gw-commit-card">
+              <textarea placeholder="输入提交说明…（Ctrl+Enter 提交）"></textarea>
+              <div class="gw-group" style="justify-content:space-between; border-top:1px solid var(--border-subtle); padding-top:8px">
+                <label style="display:inline-flex;align-items:center;gap:5px;color:var(--text-dim);font-size:var(--text-caption)"><input type="checkbox" /> Amend</label>
+                <button class="gw-btn gw-btn-primary">提交 (0 个已暂存)</button>
+              </div>
+            </div>
+            <div class="gw-group" style="flex-wrap:wrap">
+              <button class="gw-btn gw-btn-sm gw-btn-ai">✨ Agent 审查改动</button>
+              <button class="gw-btn gw-btn-sm gw-btn-ai">✨ Agent 按逻辑拆提交</button>
+            </div>
+          </aside>
+        </section>
+
+        <div class="gw-splitter-h" title="拖动调整主区和 Diff 高度（双击复位）"></div>
+
+        <!-- Diff 预览区 -->
+        <section class="gw-diff-pane">
+          <div class="gw-diff-bar">
+            <strong style="font-family:var(--font-mono); font-size:var(--text-caption)">client/Assets/AssetRaw/FX/Capsule0.5x2_90_FX.prefab</strong>
+            <span class="gw-stat-mini"><span class="add">+1</span><span class="del">-1</span></span>
+            <div class="gw-spacer"></div>
+            <div class="gw-segmented">
+              <button class="gw-btn gw-btn-sm" style="background:var(--accent-soft);color:var(--accent)">左右分栏</button>
+              <button class="gw-btn gw-btn-sm">统一内联</button>
+            </div>
+            <button class="gw-btn gw-btn-sm">复制 Diff</button>
+          </div>
+          <div class="gw-diff-table">
+            <div class="gw-diff-hunk">
+              <code>@@ -26,7 +26,7 @@ Transform:</code>
+              <span class="gw-spacer"></span>
+              <button class="gw-btn gw-btn-sm">暂存此块</button>
+              <button class="gw-btn gw-btn-sm gw-btn-danger">丢弃此块</button>
+            </div>
+            <div class="gw-diff-grid">
+              <div class="gw-diff-cell"><span class="gw-ln">28</span>  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}</div>
+              <div class="gw-diff-cell"><span class="gw-ln">28</span>  m_LocalRotation: {x: 0, y: 0, z: 0, w: 1}</div>
+              <div class="gw-diff-cell del"><span class="gw-ln">29</span>  m_LocalPosition: {x: 10.275, y: 0.00442, z: 6.374}</div>
+              <div class="gw-diff-cell add"><span class="gw-ln">29</span>  m_LocalPosition: {x: 0, y: 0, z: 0}</div>
+              <div class="gw-diff-cell"><span class="gw-ln">30</span>  m_LocalScale: {x: 1, y: 1, z: 1}</div>
+              <div class="gw-diff-cell"><span class="gw-ln">30</span>  m_LocalScale: {x: 1, y: 1, z: 1}</div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- 底部 Output 抽屉 -->
+  <footer class="gw-output-bar">
+    <span>▸ Output</span>
+    <span class="gw-dot-err"></span>
+    <code style="font-family:var(--font-mono); color:var(--text)">git -C C:\Projects\nxii pull --progress --ff-only</code>
+    <span class="gw-spacer"></span>
+    <span>412 ms</span>
+    <button class="gw-btn gw-btn-sm">复制输出</button>
+  </footer>
+
+  <!-- 右键文件上下文菜单基准展示 -->
+  <div class="gw-ctx-menu" role="menu">
+    <button class="gw-ctx-item"><span>暂存选中项</span><span class="gw-ctx-kbd">S</span></button>
+    <button class="gw-ctx-item"><span>仅贮藏选中文件…</span></button>
+    <button class="gw-ctx-item danger"><span>丢弃改动（恢复工作区）</span></button>
+    <div class="gw-ctx-divider"></div>
+    <button class="gw-ctx-item"><span>打开文件（默认程序）</span></button>
+    <button class="gw-ctx-item"><span>在资源管理器中定位</span></button>
+    <button class="gw-ctx-item"><span>查看此文件提交历史 (Log)</span></button>
+    <div class="gw-ctx-divider"></div>
+    <button class="gw-ctx-item"><span>复制相对路径</span><span class="gw-ctx-kbd">Ctrl+C</span></button>
+    <button class="gw-ctx-item"><span>复制绝对路径</span></button>
+    <button class="gw-ctx-item"><span>复制文件名</span></button>
+    <button class="gw-ctx-item"><span>复制文件 Diff 补丁</span></button>
+    <div class="gw-ctx-divider"></div>
+    <button class="gw-ctx-item"><span>加入 .gitignore</span></button>
+    <button class="gw-ctx-item"><span>按扩展名忽略 (*.prefab)</span></button>
+    <button class="gw-ctx-item"><span>按目录忽略 (client/.../FX/)</span></button>
+    <div class="gw-ctx-divider"></div>
+    <button class="gw-ctx-item ai"><span>✨ 让 Agent 审查选中文件</span></button>
+    <button class="gw-ctx-item ai"><span>✨ 让 Agent 按逻辑拆提交</span></button>
+  </div>
+</div>
+</body>
+</html>

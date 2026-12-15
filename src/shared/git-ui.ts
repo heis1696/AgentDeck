@@ -272,6 +272,8 @@ export interface GitSyncInput {
   opId?: string
   expectedHeadSha?: string
   expectedBranch?: string
+  /** 用户在收到 auth-required 后显式点击重试时允许弹出系统 Git Credential Manager 登录窗 */
+  allowInteractiveAuth?: boolean
 }
 
 export interface GitSyncData {
@@ -499,7 +501,7 @@ export interface GitTagOpData {
 }
 
 export type GitStashOpInput =
-  | { dir: string; op: 'save'; message?: string; includeUntracked?: boolean; expectedHeadSha?: string; expectedBranch?: string }
+  | { dir: string; op: 'save'; message?: string; includeUntracked?: boolean; files?: string[]; expectedHeadSha?: string; expectedBranch?: string }
   | { dir: string; op: 'apply'; ref: string; expectedSha?: string; expectedHeadSha?: string; expectedBranch?: string }
   | { dir: string; op: 'pop'; ref: string; expectedSha?: string; expectedHeadSha?: string; expectedBranch?: string }
   | { dir: string; op: 'drop'; ref: string; expectedSha?: string; expectedHeadSha?: string; expectedBranch?: string }
@@ -516,6 +518,7 @@ export interface GitStashOpData {
 
 export type GitCommitOpInput =
   | { dir: string; op: 'checkout'; commitSha: string; expectedHeadSha?: string; expectedBranch?: string }
+  | { dir: string; op: 'checkout-file'; commitSha: string; file: string; expectedHeadSha?: string; expectedBranch?: string }
   | { dir: string; op: 'cherry-pick'; commitSha: string; mainline?: number; expectedHeadSha?: string; expectedBranch?: string }
   | { dir: string; op: 'revert'; commitSha: string; mainline?: number; expectedHeadSha?: string; expectedBranch?: string }
   | { dir: string; op: 'reset'; commitSha: string; resetMode: 'soft' | 'mixed' | 'hard'; expectedHeadSha?: string; expectedBranch?: string }
@@ -561,6 +564,8 @@ export interface GitIgnoreData {
 export interface GitRevealFileInput {
   dir: string
   file: string
+  /** false（默认）在资源管理器中定位；true 用系统默认应用打开该文件（拦截可执行脚本/程序） */
+  open?: boolean
 }
 
 export interface GitRevealFileData {
