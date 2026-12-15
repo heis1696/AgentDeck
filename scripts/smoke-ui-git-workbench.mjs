@@ -642,25 +642,39 @@ assert.equal(last('commit').dir, dir)
 assert.equal(last('commit').message, '提交草稿')
 assert.equal(last('commit').expectedHeadSha, head)
 assert.equal(last('commit').expectedBranch, 'main')
+const syncMoreBtn = () => button(/同步选项/, query('.gw-topbar'))
+async function triggerFetch() {
+  await click(syncMoreBtn())
+  await click(menuItem(/仅检查远端更新/))
+}
 await click(button(/首次推送|推送/, query('.gw-topbar')))
 assert.equal(last('sync').op, 'push')
 assert.equal(last('sync').setUpstream, true)
 assert.equal(last('sync').expectedHeadSha, head)
 assert.equal(last('sync').expectedBranch, 'main')
-await input(findText('select', /拉取策略/, host), 'rebase')
+// 默认拉取模式必须是智能合并 (merge)，无需手动选模式
+await click(button(/^拉取$/, query('.gw-topbar')))
+assert.equal(last('sync').op, 'pull')
+assert.equal(last('sync').pullMode, 'merge')
+assert.equal(last('sync').expectedHeadSha, head)
+assert.equal(last('sync').expectedBranch, 'main')
+// 在同步选项菜单切换为变基模式后再拉取
+await click(syncMoreBtn())
+await click(menuItem(/变基更新/))
 await click(button(/^拉取$/, query('.gw-topbar')))
 assert.equal(last('sync').op, 'pull')
 assert.equal(last('sync').pullMode, 'rebase')
-assert.equal(last('sync').expectedHeadSha, head)
-assert.equal(last('sync').expectedBranch, 'main')
+// 切回默认智能合并
+await click(syncMoreBtn())
+await click(menuItem(/智能合并/))
 syncMode = 'pending'
-await click(button(/^获取$/, query('.gw-topbar')))
-await waitFor(() => !!query('.gw-progress-bar'), '获取期间应显示进度条')
+await triggerFetch()
+await waitFor(() => !!query('.gw-progress-bar'), '检查远端更新期间应显示进度条')
 await click(button(/取消操作/, query('.gw-progress-bar')))
 assert.equal(last('cancel'), last('sync').opId)
 await act(async () => { releaseSync({ ok: false, code: 'cancelled', error: 'cancelled' }) })
 syncMode = 'success'
-assert.equal(button(/^获取$/, query('.gw-topbar')).disabled, false)
+assert.equal(syncMoreBtn().disabled, false)
 
 const writesBeforeSwitch = count('branchOp')
 await click(button(/\+ 新建分支/))
@@ -686,7 +700,7 @@ await act(async () => { ui.confirmHost.respond(false) })
 assert.equal(count('stashOp'), stashBeforeCancel, '取消确认不得应用贮藏')
 assert.ok(query('.gw-soft-banner .gw-dot-live'))
 assert.match(query('.gw-soft-banner').textContent, /AD-99|后台任务/)
-for (const label of [/^获取$/, /^拉取$/, /首次推送|推送/, /全部暂存/, /AI 起草/]) assert.equal(button(label).disabled, false, `${label} 不应被普通任务锁死`)
+for (const label of [/^拉取$/, /首次推送|推送/, /同步选项/, /全部暂存/, /AI 起草/]) assert.equal(button(label).disabled, false, `${label} 不应被普通任务锁死`)
 async function confirmActiveTask(name, before, description) {
   assert.equal(count(name), before, `${description} 确认前不得执行`)
   const activeConfirmation = ui.getState().confirm
@@ -794,7 +808,7 @@ async function staleStashPreview(select, description) {
   await select()
   await act(async () => { releasePreview(ok({ op: 'show-diff', ref: 'stash@{0}', summary: '完成',
     diff: { ...patch, file: 'stale-stash.patch', scope: 'range' } })) })
-  await waitFor(() => !button(/^获取$/, query('.gw-topbar')).disabled, `${description} 慢速预览结束`)
+  await waitFor(() => !syncMoreBtn().disabled, `${description} 慢速预览结束`)
   assert.notEqual(query('.gw-diffbar strong')?.getAttribute('title'), 'stale-stash.patch', `${description} 后过期贮藏预览不得覆盖`)
 }
 await staleStashPreview(async () => {
@@ -837,9 +851,9 @@ for (const ownership of ['locked-by-task', 'readonly-managed']) {
   await open({ dir, mode: 'working-tree' })
   assert.match(host.textContent, /保护原因/)
   for (const label of [/^拉取$/, /首次推送|推送/, /全部暂存/, /全部取消暂存/]) assert.equal(button(label).disabled, true, `${ownership}: ${label}`)
-  assert.equal(button(/^获取$/, query('.gw-topbar')).disabled, false)
+  assert.equal(syncMoreBtn().disabled, false)
   const syncBefore = count('sync')
-  await click(button(/^获取$/, query('.gw-topbar')))
+  await triggerFetch()
   assert.equal(count('sync'), syncBefore + 1)
   assert.equal(last('sync').op, 'fetch')
   assert.equal(last('sync').dir, dir)
@@ -1211,7 +1225,7 @@ assert.deepEqual(added, ['/picked-repo'])
   // 1) 认证失败时直接自动弹出远端登录窗，输入账号密码保存密码库后立即自动重跑同步
   savedCredentials = []
   await act(async () => { ui.toast.clear() })
-  await click(button(/^获取$/, query('.gw-topbar')))
+  await triggerFetch()
   await waitFor(() => !!query('.gw-cred-dialog[role=dialog]', document), '认证失败应直接自动弹出登录窗')
   const loginDialog = query('.gw-cred-dialog[role=dialog]', document)
   assert.equal(query('input[aria-label="远端服务器地址"]', loginDialog).value, 'http://192.168.70.253:9080')
@@ -1241,7 +1255,7 @@ assert.deepEqual(added, ['/picked-repo'])
   assert.equal(count('credentialSave'), savesBeforeEphemeral, '未勾选记住时不应写入密码库')
 
   // 3) 登录窗取消后，紧凑错误横幅默认折叠，展开可查看并划选复制完整脱敏报错，且支持从横幅再次打开登录窗或改用系统弹窗
-  await click(button(/^获取$/, query('.gw-topbar')))
+  await triggerFetch()
   await waitFor(() => !!query('.gw-cred-dialog[role=dialog]', document), '再次弹登录窗')
   await click(button(/^取消$/, query('.gw-cred-dialog', document)))
   await waitFor(() => !!query('.gw-error-banner[role=alert]'), '取消登录后保留紧凑错误横幅')
@@ -1298,7 +1312,8 @@ assert.deepEqual(added, ['/picked-repo'])
   assert.equal(last('sync').dir, dir)
   assert.equal(last('sync').allowInteractiveAuth, true)
   await waitFor(() => !query('.gw-error-banner[role=alert]'), '成功后清除错误横幅')
-  await input(findText('select', /拉取策略/, host), 'rebase')
+  await click(syncMoreBtn())
+  await click(menuItem(/变基更新/))
   for (const [operation, label] of [['pull', /^拉取$/], ['push', /首次推送|推送/]]) {
     await click(button(label, query('.gw-topbar')))
     await waitFor(() => !!query('.gw-cred-dialog[role=dialog]', document), `${operation} 认证失败直弹登录窗`)
@@ -1310,6 +1325,8 @@ assert.deepEqual(added, ['/picked-repo'])
     if (operation === 'push') assert.equal(last('sync').setUpstream, originalRequest.setUpstream)
     await waitFor(() => !query('.gw-error-banner[role=alert]'), `${operation} 重试成功`)
   }
+  await click(syncMoreBtn())
+  await click(menuItem(/智能合并/))
   // 4) 密码库管理弹窗（顶栏 🔑 凭据：新增、展示、删除）
   await click(button(/^凭据$/, query('.gw-topbar')))
   await waitFor(() => !!query('.gw-vault-dialog[role=dialog]', document), '打开密码库管理弹窗')
@@ -1326,7 +1343,7 @@ assert.deepEqual(added, ['/picked-repo'])
   await click(button(/^关闭$/, vaultDialog))
 
   syncResult = 'git-failed'
-  await click(button(/^获取$/, query('.gw-topbar')))
+  await triggerFetch()
   await waitFor(() => !!query('.gw-error-banner[role=alert]'), '普通失败错误横幅')
   errorBanner = query('.gw-error-banner[role=alert]')
   await click(button(/展开详情/, errorBanner))
@@ -1335,21 +1352,73 @@ assert.deepEqual(added, ['/picked-repo'])
   await click(button(/关闭|×|✕|✖/, errorBanner))
   assert.ok(!query('.gw-error-banner[role=alert]'))
   syncResult = 'cancelled'
-  await click(button(/^获取$/, query('.gw-topbar')))
+  await triggerFetch()
   assert.ok(!query('.gw-error-banner[role=alert]'), '取消操作不应显示错误横幅')
   syncResult = 'throw'
-  await click(button(/^获取$/, query('.gw-topbar')))
+  await triggerFetch()
   await waitFor(() => /同步连接异常/.test(query('.gw-error-banner')?.textContent || ''), '异常错误横幅')
   await click(button(/关闭|×|✕|✖/, query('.gw-error-banner[role=alert]')))
   syncResult = 'git-failed'
-  await click(button(/^获取$/, query('.gw-topbar')))
+  await triggerFetch()
   await waitFor(() => !!query('.gw-error-banner[role=alert]'), '切换仓库前的错误横幅')
   await open({ dir: '/error-other-repo', mode: 'working-tree' })
   assert.ok(!query('.gw-error-banner[role=alert]'), '切换仓库应清除旧仓库错误')
   await open({ dir, mode: 'working-tree' })
   api.sync = originalSync
 
-  // 5) 执行拉取期间：进度条直显 + 全控件禁用锁（含仓库下拉、添加仓库、凭据、刷新、工作区按钮），仅命令日志和取消可用
+  // 4.5) 傻瓜式推送（远端领先 non-fast-forward 时自动先拉取再重推）+ 可选冲突自动派 Agent 解决 + 分支胶囊不重叠布局核验
+  const branchPill = query('.gw-branch-pill')
+  assert.ok(branchPill && query('.gw-sync-up', branchPill) && query('.gw-sync-down', branchPill), '分支胶囊应分列展示上传与下载计数')
+  const pillRules = [...workbenchStyles.sheet.cssRules].filter(rule => rule.selectorText === '.gw-branch-pill')
+  assert.ok(pillRules.every(rule => !/%/.test(rule.style.getPropertyValue('max-width') || '')), '分支胶囊位于 tooltip 包裹内时不得设百分比 max-width 导致重叠')
+  const syncTagRule = [...workbenchStyles.sheet.cssRules].find(rule => rule.selectorText === '.gw-sync-tag')
+  assert.equal(syncTagRule?.style.getPropertyValue('flex'), 'none', '上传下载胶囊必须 flex: none 防挤压重叠')
+
+  const mergedHead = 'f'.repeat(40)
+  let pushAttempt = 0
+  api.sync = async request => {
+    remember('sync', request)
+    if (request.op === 'push' && pushAttempt === 0) {
+      pushAttempt++
+      return { ok: false, code: 'git-failed', error: '! [rejected] main -> main (non-fast-forward)\nhint: Updates were rejected because the remote contains work that you do not have locally.' }
+    }
+    if (request.op === 'pull') {
+      status = { ...dirty, headSha: mergedHead }
+      return ok({ op: 'pull', summary: '拉取完成 · 更新 2 个文件' })
+    }
+    return ok({ op: request.op, summary: '推送完成' })
+  }
+  const syncStart = count('sync')
+  await click(button(/首次推送|推送/, query('.gw-topbar')))
+  await waitFor(() => count('sync') === syncStart + 3, '推送遇 non-fast-forward 应自动拉取并重试推送')
+  assert.deepEqual(calls.filter(([name]) => name === 'sync').slice(-3).map(([, req]) => req.op), ['push', 'pull', 'push'])
+  assert.equal(last('sync').expectedHeadSha, mergedHead, '自动拉取后重试推送应携带最新 HEAD SHA')
+  status = dirty
+  await refresh()
+
+  // 冲突自动派 Agent 解决开关：默认关闭不自动派单；开启后拉取遇冲突自动派发 resolve-conflict
+  api.sync = async request => {
+    remember('sync', request)
+    return { ok: false, code: 'conflict', error: 'CONFLICT in src/a.txt', conflictKind: 'merge', conflictFiles: ['src/a.txt'] }
+  }
+  const dispatchBeforeConflict = count('dispatch')
+  await click(button(/^拉取$/, query('.gw-topbar')))
+  await waitFor(() => !!query('.gw-error-banner[role=alert]'), '默认关闭自动解冲突时仅提示不自动派发')
+  assert.equal(count('dispatch'), dispatchBeforeConflict, '未开启开关时不得自动派发解冲突任务')
+  await click(button(/关闭|×|✕|✖/, query('.gw-error-banner[role=alert]')))
+  await click(syncMoreBtn())
+  await click(menuItem(/遇冲突时自动派 Agent 智能解决/))
+  assert.ok(query('.gw-auto-resolve-badge'), '开启自动解冲突后同步选项按钮应展示状态点')
+  await click(button(/^拉取$/, query('.gw-topbar')))
+  await waitFor(() => count('dispatch') === dispatchBeforeConflict + 1, '开启开关后拉取遇冲突应自动派发 Agent 解冲突')
+  assert.equal(last('dispatch').action, 'resolve-conflict')
+  assert.deepEqual(last('dispatch').files, ['src/a.txt'])
+  assert.equal(last('dispatch').conflictKind, 'merge')
+  await click(syncMoreBtn())
+  await click(menuItem(/遇冲突时自动派 Agent 智能解决/))
+  api.sync = originalSync
+
+  // 5) 执行拉取期间：进度条直显 + 全控件禁用锁（含仓库下拉、添加仓库、同步选项、凭据、刷新、工作区按钮），仅命令日志和取消可用
   syncMode = 'pending'
   await click(button(/^拉取$/, query('.gw-topbar')))
   await waitFor(() => !!query('.gw-progress-bar'), '拉取期间显示操作进度条')
@@ -1357,7 +1426,7 @@ assert.deepEqual(added, ['/picked-repo'])
   assert.match(query('.gw-progress-bar').textContent, /已锁定/)
   assert.equal(findText('select', /选择仓库/, host).disabled, true, '拉取中应禁用仓库切换下拉')
   assert.equal(button(/\+ 添加仓库/, query('.gw-topbar')).disabled, true, '拉取中应禁用添加仓库')
-  assert.equal(button(/^获取$/, query('.gw-topbar')).disabled, true, '拉取中应禁用获取')
+  assert.equal(syncMoreBtn().disabled, true, '拉取中应禁用同步选项')
   assert.equal(button(/^拉取$/, query('.gw-topbar')).disabled, true, '拉取中应禁用拉取')
   assert.equal(button(/首次推送|推送/, query('.gw-topbar')).disabled, true, '拉取中应禁用推送')
   assert.equal(button(/\+ 新建分支/, query('.gw-topbar')).disabled, true, '拉取中应禁用新建分支')
@@ -1393,14 +1462,14 @@ assert.deepEqual(added, ['/picked-repo'])
   status = dirty
   await refresh()
 
-  // 7) Portal 悬浮提示（GitTooltip）：悬停顶栏获取按钮展示标题与中文白话解释
-  const fetchAnchor = button(/^获取$/, query('.gw-topbar')).closest('.gw-tip-wrap')
-  assert.ok(fetchAnchor, '获取按钮应包裹 GitTooltip')
-  await act(async () => { fetchAnchor.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true })) })
+  // 7) Portal 悬浮提示（GitTooltip）：悬停顶栏拉取按钮展示标题与中文白话解释
+  const pullAnchor = button(/^拉取$/, query('.gw-topbar')).closest('.gw-tip-wrap')
+  assert.ok(pullAnchor, '拉取按钮应包裹 GitTooltip')
+  await act(async () => { pullAnchor.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true })) })
   await waitFor(() => !!query('.gw-tooltip[role=tooltip]', document), '悬停后展示中文悬浮提示')
-  assert.match(query('.gw-tooltip', document).textContent, /获取 \(Fetch\)/)
-  assert.match(query('.gw-tooltip', document).textContent, /不改动本地工作区/)
-  await act(async () => { fetchAnchor.dispatchEvent(new window.MouseEvent('mouseout', { bubbles: true })) })
+  assert.match(query('.gw-tooltip', document).textContent, /拉取最新代码/)
+  assert.match(query('.gw-tooltip', document).textContent, /一步拉取远端更新/)
+  await act(async () => { pullAnchor.dispatchEvent(new window.MouseEvent('mouseout', { bubbles: true })) })
   await waitFor(() => !query('.gw-tooltip[role=tooltip]', document), '移出后隐藏悬浮提示')
 
   const originalStage = api.stage

@@ -6,11 +6,13 @@ interface Props {
   status: GitWorkbenchStatus
   actions: GitActions
   onPreview: (file: string) => void
+  autoResolveConflict?: boolean
+  onToggleAutoResolve?: (enabled: boolean) => void
 }
 
 const CONFLICT_LABELS = { merge: '合并', rebase: '变基', 'cherry-pick': '拣选', revert: '撤销' } as const
 
-export function ConflictBanner({ status, actions, onPreview }: Props) {
+export function ConflictBanner({ status, actions, onPreview, autoResolveConflict = false, onToggleAutoResolve }: Props) {
   const { conflictKind: kind, conflictFiles: files, dir } = status
   const { api, choice, run, dispatch } = actions
   if (!kind && !files.length) return null
@@ -35,6 +37,10 @@ export function ConflictBanner({ status, actions, onPreview }: Props) {
       <strong>{kindLabel}{kind ? ` (${kind})` : ''} · {files.length ? `${files.length} 个冲突文件` : '已全部解决，可继续'}</strong>
       <AgentSelect choice={choice} disabled={disabled} />
       <button className="gw-btn gw-btn-sm gw-btn-ai" disabled={disabled || !files.length} title="派发 Agent 结合上下文智能合并所有冲突文件" onClick={() => void dispatch({ action: 'resolve-conflict', files, conflictKind: kind })}>✨ 派 Agent 智能解冲突</button>
+      {onToggleAutoResolve && <label className="gw-auto-resolve-opt" title="开启后，拉取或推送合并遇到冲突时将自动派发 Agent 解决">
+        <input type="checkbox" checked={autoResolveConflict} onChange={event => onToggleAutoResolve(event.target.checked)} />
+        <span>遇冲突自动派 Agent</span>
+      </label>}
       <button className="gw-btn gw-btn-sm gw-btn-primary" disabled={disabled || !kind || !!files.length} title="所有冲突文件标记已解决后，继续完成当前流程" onClick={() => void finish(false)}>完成并继续</button>
       <button className="gw-btn gw-btn-sm gw-btn-danger" disabled={disabled || !kind} title="放弃本次操作并恢复到冲突前的状态" onClick={() => void finish(true)}>中止并恢复</button>
     </div>

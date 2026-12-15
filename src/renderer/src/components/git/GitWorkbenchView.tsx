@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { ArrowDownToLine, ArrowUpFromLine, ChevronDown, ChevronRight, CloudDownload, GitBranch, KeyRound, LoaderCircle, RefreshCw, Terminal } from 'lucide-react'
-import type { GitIntegrationWorktreeItem, GitIntegrationsData, GitOpenTarget, GitOutputEntry, GitPullMode,
+import { ArrowDownToLine, ArrowUpFromLine, ChevronDown, ChevronRight, GitBranch, KeyRound, LoaderCircle, RefreshCw, Terminal } from 'lucide-react'
+import type { GitConflictKind, GitIntegrationWorktreeItem, GitIntegrationsData, GitOpenTarget, GitOutputEntry, GitPullMode,
   GitRepoSummaryItem, GitSyncEphemeralCredential, GitSyncInput, GitUiBridge, GitUiDiffData, GitUiDiffRequest, GitWorkbenchStatus } from '../../../../shared/git-ui'
 import type { Task } from '../../../../shared/types'
 import { sharedPathKey } from '../../../../shared/path-key'
@@ -43,13 +43,31 @@ interface AuthPromptState {
 const targetSequence = () => ui.getState().gitTargetSeq
 const selectedRepoKey = 'agentdeck:git-workbench:selected-repo'
 const addedReposKey = 'agentdeck:git-workbench:added-repos'
+const pullModeKey = 'agentdeck:git-workbench:pull-mode'
+const autoResolveKey = 'agentdeck:git-workbench:auto-resolve-conflict'
 const repoModes = new Map<string, NonNullable<GitOpenTarget['mode']>>()
 let lastConsumedTargetSeq = 0
 
 const PULL_STRATEGY_LABEL: Record<GitPullMode, string> = {
-  'ff-only': '仅快进',
-  merge: '合并',
-  rebase: '变基'
+  merge: '智能合并',
+  rebase: '变基更新',
+  'ff-only': '仅快进'
+}
+
+const PUSH_BEHIND_PATTERN = /non-fast-forward|fetch first|contains work that you do not have locally|tip of your current branch is behind|\[rejected\]/i
+
+function readPullMode(): GitPullMode {
+  try {
+    const saved = window.localStorage.getItem(pullModeKey)
+    if (saved === 'merge' || saved === 'rebase' || saved === 'ff-only') return saved
+  } catch {}
+  return 'merge'
+}
+
+function readAutoResolve(): boolean {
+  try {
+    return window.localStorage.getItem(autoResolveKey) === '1'
+  } catch { return false }
 }
 
 function readAddedRepos(): string[] {
@@ -310,7 +328,8 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
   const [selected, setSelected] = useState<WorkingFile>()
   const [reviewId, setReviewId] = useState('')
   const [reviewFile, setReviewFile] = useState(location.focusFile)
-  const [pullMode, setPullMode] = useState<GitPullMode>('ff-only')
+  const [pullMode, setPullMode] = useState<GitPullMode>(readPullMode)
+  const [autoResolveConflict, setAutoResolveConflict] = useState<boolean>(readAutoResolve)
   const [output, setOutput] = useState(false)
   const [authPrompt, setAuthPrompt] = useState<AuthPromptState | null>(null)
   const [vaultOpen, setVaultOpen] = useState(false)
@@ -320,6 +339,18 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
   const lastRefresh = useRef(0)
   const repoDir = status?.repoDir || dir
   const entries = useOutput(api, repoDir)
+
+  function updatePullMode(next: GitPullMode) {
+    setPullMode(next)
+    try { window.localStorage.setItem(pullModeKey, next) } catch {}
+    ui.toast.info(`拉取方式已切换为：${PULL_STRATEGY_LABEL[next]}`)
+  }
+
+  function updateAutoResolve(next: boolean) {
+    setAutoResolveConflict(next)
+    try { window.localStorage.setItem(autoResolveKey, next ? '1' : '0') } catch {}
+    ui.toast.info(next ? '已开启：遇合并冲突时自动派 Agent 智能解决' : '已关闭：遇冲突时改由手动确认或一键派发')
+  }
 
   const refresh = useCallback(async () => {
     const id = ++sequence.current
@@ -351,11 +382,12 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
     if (!running.current && sharedPathKey(event.repoDir) === sharedPathKey(repoDir)) void refresh()
   }), [api, repoDir, refresh])
 
-  const run: GitActions['run'] = async (call, { readOnly, label = '正在执行 Git 操作…', opId, onFailure } = {}) => {
+  const run: GitActions['run'] = async (call, { readOnly, label = '正在执行 Git 操作…', opId, expectedStatus, onFailure } = {}) => {
     const current = latestStatus.current
+    const baseline = expectedStatus ?? status
     if (!mounted.current || running.current || !current || current.ownership === 'not-a-repo') return
     if (!readOnly && current.ownership !== 'writable-main') return
-    if (!readOnly && (!status || !sameRevision(current, status))) { ui.toast.error('当前分支或提交已变化，请重新操作'); return }
+    if (!readOnly && (!baseline || !sameRevision(current, baseline))) { ui.toast.error('当前分支或提交已变化，请重新操作'); return }
     if (!readOnly) invalidateStash()
     running.current = true
     setActiveOp({ label, opId, startedAt: Date.now() })
@@ -387,15 +419,112 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
   })
   const actions: GitActions = { ...commands, api, busy, busyLabel: activeOp?.label, choice, run, dispatch, onOpenTask }
 
+  async function pullAndMaybeResolve(
+    options?: {
+      retry?: GitSyncInput
+      allowInteractiveAuth?: boolean
+      ephemeralCredential?: GitSyncEphemeralCredential
+      label?: string
+      expectedStatus?: GitWorkbenchStatus
+      skipConfirm?: boolean
+    }
+  ): Promise<'ok' | 'failed'> {
+    const strategy = options?.retry?.pullMode ?? pullMode
+    if (!options?.retry && !options?.skipConfirm && !await commands.confirmIfActive('拉取远端改动？', `拉取（${PULL_STRATEGY_LABEL[strategy]}）将更新当前分支和工作区。`, '拉取')) {
+      return 'failed'
+    }
+    const opId = crypto.randomUUID()
+    const snapshot = options?.expectedStatus ?? latestStatus.current
+    const writeGuard = !snapshot ? {} : {
+      expectedHeadSha: snapshot.headSha,
+      expectedBranch: snapshot.detached ? '' : snapshot.branch
+    }
+    const baseInput: GitSyncInput = options?.retry
+      ? {
+        dir: options.retry.dir,
+        op: 'pull',
+        opId,
+        ...writeGuard,
+        pullMode: strategy
+      }
+      : { dir, op: 'pull', opId, ...writeGuard, pullMode: strategy }
+    const input: GitSyncInput = {
+      ...baseInput,
+      ...(options?.allowInteractiveAuth ? { allowInteractiveAuth: true } : {}),
+      ...(options?.ephemeralCredential ? { ephemeralCredential: options.ephemeralCredential } : {})
+    }
+    let conflictFound: { files?: string[]; kind?: GitConflictKind } | undefined
+    const result = await run(() => api.sync(input), {
+      readOnly: false,
+      label: options?.label ?? `正在拉取远端更新（${PULL_STRATEGY_LABEL[strategy]}）…`,
+      opId,
+      expectedStatus: options?.expectedStatus,
+      onFailure: failed => {
+        const targetHost = failed.authHost || latestStatus.current?.remoteOrigin || ''
+        if (failed.code === 'auth-required' && targetHost && !options?.allowInteractiveAuth) {
+          setAuthPrompt({ retry: baseInput, host: targetHost })
+        } else if (failed.code === 'conflict') {
+          conflictFound = { files: failed.conflictFiles, kind: failed.conflictKind }
+        }
+      }
+    })
+    if (result) {
+      setAuthPrompt(null)
+      ui.toast.success(summarizeGitMessage(result.summary, 140) || '拉取完成')
+      return 'ok'
+    }
+    if (conflictFound && mounted.current) {
+      setMode('working-tree')
+      if (autoResolveConflict) {
+        const files = conflictFound.files?.length ? conflictFound.files : undefined
+        ui.toast.info(`检测到合并冲突${files ? `（${files.length} 个文件）` : ''}，正在自动派发 Agent 智能解决…`)
+        const latest = await api.status(dir).catch(() => null)
+        if (latest?.ok && mounted.current) {
+          latestStatus.current = latest.data
+          setStatus(latest.data)
+          const task = await run(() => api.dispatchAgent({
+            dir,
+            action: 'resolve-conflict',
+            agentId: choice.agentId || undefined,
+            files,
+            conflictKind: conflictFound?.kind || 'merge'
+          }), { label: '正在自动派发 Agent 智能解冲突…', expectedStatus: latest.data })
+          if (task) { ui.toast.success(`已自动派发解冲突任务：${task.title}`); onOpenTask(task.taskId) }
+        }
+      }
+    }
+    return 'failed'
+  }
+
   async function sync(
     op: GitSyncInput['op'],
     retry?: GitSyncInput,
-    options?: { allowInteractiveAuth?: boolean; ephemeralCredential?: GitSyncEphemeralCredential }
+    options?: { allowInteractiveAuth?: boolean; ephemeralCredential?: GitSyncEphemeralCredential; allowAutoPull?: boolean; expectedStatus?: GitWorkbenchStatus }
   ) {
-    const strategy = retry?.pullMode ?? pullMode
-    if (!retry && op === 'pull' && !await commands.confirmIfActive('拉取远端改动？', `拉取（${PULL_STRATEGY_LABEL[strategy]}）将更新当前分支和工作区。`, '拉取')) return
+    if (op === 'pull') {
+      await pullAndMaybeResolve({
+        retry,
+        allowInteractiveAuth: options?.allowInteractiveAuth,
+        ephemeralCredential: options?.ephemeralCredential,
+        expectedStatus: options?.expectedStatus
+      })
+      return
+    }
+    const allowAutoPull = options?.allowAutoPull !== false
+    // 傻瓜式推送：已知远端领先时直接先拉取合并再推送，无需用户手动点 Fetch / Pull
+    if (op === 'push' && !retry && allowAutoPull && (latestStatus.current?.behind ?? 0) > 0) {
+      ui.toast.info('检测到远端有新提交，先自动拉取合并后再推送…')
+      const pulled = await pullAndMaybeResolve({ label: '远端有新提交，正在自动拉取合并…' })
+      if (pulled !== 'ok' || !mounted.current) return
+      const fresh = await api.status(dir).catch(() => null)
+      if (!fresh?.ok || !mounted.current) return
+      latestStatus.current = fresh.data
+      setStatus(fresh.data)
+      await sync('push', undefined, { ...options, allowAutoPull: false, expectedStatus: fresh.data })
+      return
+    }
     const opId = crypto.randomUUID()
-    const snapshot = latestStatus.current
+    const snapshot = options?.expectedStatus ?? latestStatus.current
     const writeGuard = op === 'fetch' || !snapshot ? {} : {
       expectedHeadSha: snapshot.headSha,
       expectedBranch: snapshot.detached ? '' : snapshot.branch
@@ -406,7 +535,6 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
         op: retry.op,
         opId,
         ...writeGuard,
-        ...(retry.pullMode ? { pullMode: retry.pullMode } : {}),
         ...(retry.setUpstream !== undefined ? { setUpstream: retry.setUpstream } : {})
       }
       : {
@@ -414,7 +542,6 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
         op,
         opId,
         ...writeGuard,
-        ...(op === 'pull' ? { pullMode } : {}),
         ...(op === 'push' ? { setUpstream: !snapshot?.upstream } : {})
       }
     const input: GitSyncInput = {
@@ -422,17 +549,19 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
       ...(options?.allowInteractiveAuth ? { allowInteractiveAuth: true } : {}),
       ...(options?.ephemeralCredential ? { ephemeralCredential: options.ephemeralCredential } : {})
     }
-    const opLabel = op === 'fetch' ? '正在获取远端更新…'
-      : op === 'pull' ? `正在拉取远端更新（${PULL_STRATEGY_LABEL[strategy]}）…`
-        : '正在推送提交到远端…'
+    const opLabel = op === 'fetch' ? '正在检查远端更新…' : '正在推送提交到远端…'
+    let pushRejectedBehind = false
     const result = await run(() => api.sync(input), {
       readOnly: op === 'fetch',
       label: opLabel,
       opId,
+      expectedStatus: options?.expectedStatus,
       onFailure: failed => {
         const targetHost = failed.authHost || latestStatus.current?.remoteOrigin || ''
         if (failed.code === 'auth-required' && targetHost && !options?.allowInteractiveAuth) {
           setAuthPrompt({ retry: baseInput, host: targetHost })
+        } else if (op === 'push' && allowAutoPull && failed.code === 'git-failed' && PUSH_BEHIND_PATTERN.test(failed.error)) {
+          pushRejectedBehind = true
         }
       }
     })
@@ -440,7 +569,35 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
     if (result) {
       setAuthPrompt(null)
       ui.toast.success(summarizeGitMessage(result.summary, 140) || '同步完成')
+      return
     }
+    // 推送被远端拒绝（non-fast-forward / fetch first）时，自动拉取合并并重试推送一次
+    if (pushRejectedBehind && mounted.current) {
+      dismiss()
+      ui.toast.info('远端有新提交，正在自动拉取合并并重新推送…')
+      const pulled = await pullAndMaybeResolve({
+        label: '远端有新提交，正在自动拉取合并…',
+        allowInteractiveAuth: options?.allowInteractiveAuth,
+        ephemeralCredential: options?.ephemeralCredential
+      })
+      if (pulled !== 'ok' || !mounted.current) return
+      const fresh = await api.status(dir).catch(() => null)
+      if (!fresh?.ok || !mounted.current) return
+      latestStatus.current = fresh.data
+      setStatus(fresh.data)
+      await sync('push', undefined, { ...options, allowAutoPull: false, expectedStatus: fresh.data })
+    }
+  }
+
+  async function smartSyncAll() {
+    const pulled = await pullAndMaybeResolve({ label: `一键同步：正在拉取更新（${PULL_STRATEGY_LABEL[pullMode]}）…` })
+    if (pulled !== 'ok' || !mounted.current) return
+    const fresh = await api.status(dir).catch(() => null)
+    if (!fresh?.ok || !mounted.current) return
+    latestStatus.current = fresh.data
+    setStatus(fresh.data)
+    if (fresh.data.detached || fresh.data.unborn) return
+    await sync('push', undefined, { allowAutoPull: false, expectedStatus: fresh.data })
   }
 
   async function openBackups() {
@@ -506,25 +663,34 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
         </GitTooltip>
       </div>
       {status && <GitTooltip title={`当前分支：${status.branch || status.headSha.slice(0, 8)}`} desc={`提交 ${status.headSha.slice(0, 8)} · ↑ 表示本地待推送提交数，↓ 表示远端待拉取提交数`}>
-        <span className="gw-branch-pill"><GitBranch size={14} /><span className="gw-clip">{status.branch || status.headSha.slice(0, 8)}</span><span className="gw-sync-tag">↑{status.ahead} ↓{status.behind}</span></span>
+        <span className="gw-branch-pill">
+          <GitBranch size={14} />
+          <span className="gw-clip">{status.branch || status.headSha.slice(0, 8)}</span>
+          <span className="gw-sync-tag">
+            <span className="gw-sync-up">↑{status.ahead}</span>
+            <span className="gw-sync-down">↓{status.behind}</span>
+          </span>
+        </span>
       </GitTooltip>}
       <div className="gw-sep" />
       <div className="gw-segmented" role="group" aria-label="远端同步">
-        <GitTooltip title="获取 (Fetch)" desc="仅同步远端最新分支与提交记录，不改动本地工作区代码">
-          <button className="gw-btn" disabled={busy || !status || status.ownership === 'not-a-repo'} onClick={() => void sync('fetch')}><CloudDownload size={14} />获取</button>
-        </GitTooltip>
-        <GitTooltip title="拉取 (Pull)" desc="获取远端更新并按右侧策略合并到当前分支；若需认证将自动弹出登录窗">
+        <GitTooltip title="拉取最新代码" desc={`一步拉取远端更新并自动合并到本地（当前策略：${PULL_STRATEGY_LABEL[pullMode]}）${autoResolveConflict ? ' · 已开启冲突自动派 Agent 解决' : ''}`}>
           <button className="gw-btn" disabled={disabled || !!status?.conflictKind} onClick={() => void sync('pull')}><ArrowDownToLine size={14} />拉取</button>
         </GitTooltip>
-        <GitTooltip title="拉取策略" desc="仅快进：无分叉才更新；合并：保留分叉并生成合并提交；变基：把本地提交重放到远端之后">
-          <select className="gw-select" aria-label="拉取策略" disabled={disabled} value={pullMode} onChange={event => setPullMode(event.target.value as GitPullMode)}>
-            <option value="ff-only">仅快进</option>
-            <option value="merge">合并</option>
-            <option value="rebase">变基</option>
-          </select>
-        </GitTooltip>
-        <GitTooltip title="推送 (Push)" desc="将本地已提交的历史上传到远端服务器">
+        <GitTooltip title="推送到远端" desc="把本地提交上传到远端；若远端有新提交，会自动先拉取合并再推送">
           <button className="gw-btn" disabled={disabled || status?.detached || status?.unborn} onClick={() => void sync('push')}><ArrowUpFromLine size={14} />{status && !status.upstream ? '首次推送' : '推送'}</button>
+        </GitTooltip>
+        <GitTooltip title="更多同步与冲突选项" desc="一键同步、仅检查远端更新（不改本地）、开关「遇冲突自动派 Agent 解决」及切换拉取方式">
+          <button className="gw-btn gw-sync-more" aria-label="同步选项" disabled={busy || !status || status.ownership === 'not-a-repo'} onClick={event => open(event, [
+            { label: '一键同步（先拉取再推送）', title: '一步拉取远端更新并推送本地提交', disabled: disabled || !!status?.conflictKind || status?.detached || status?.unborn, action: () => void smartSyncAll() },
+            { label: '仅检查远端更新（不改本地代码）', title: '仅查询服务器有没有新提交并刷新 ↑↓ 计数，不改动你本地任何文件 (Fetch)', disabled: busy || !status || status.ownership === 'not-a-repo', action: () => void sync('fetch') },
+            { divider: true },
+            { label: `${autoResolveConflict ? '✓ ' : ''}遇冲突时自动派 Agent 智能解决`, title: '开启后，拉取或推送合并发生冲突时会自动派发 Agent 智能处理', ai: true, action: () => updateAutoResolve(!autoResolveConflict) },
+            { divider: true },
+            { label: `${pullMode === 'merge' ? '● ' : '○ '}拉取方式：智能合并（推荐）`, title: '能快进就快进，有分叉时自动合并，避免误报无法快进', action: () => updatePullMode('merge') },
+            { label: `${pullMode === 'rebase' ? '● ' : '○ '}拉取方式：变基更新（线性历史）`, title: '将本地提交重放到远端最新提交之后 (Rebase)', action: () => updatePullMode('rebase') },
+            { label: `${pullMode === 'ff-only' ? '● ' : '○ '}拉取方式：仅快进（分叉时中止）`, title: '仅当本地未分叉时更新，分叉时报错中止 (ff-only)', action: () => updatePullMode('ff-only') }
+          ])}>{autoResolveConflict && <span className="gw-auto-resolve-badge" aria-label="已开启自动解冲突" />}<ChevronDown size={14} /></button>
         </GitTooltip>
       </div>
       <div className="gw-sep" />
@@ -578,7 +744,8 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
         </div>
         {reviewError && <div className="gw-notice">{reviewError}</div>}
         {status ? <>
-          <ConflictBanner status={status} actions={actions} onPreview={workingTree} />
+          <ConflictBanner status={status} actions={actions} onPreview={workingTree}
+            autoResolveConflict={autoResolveConflict} onToggleAutoResolve={updateAutoResolve} />
           <div className="gw-content">
             <section className="gw-upper" style={{ height: `${upper.size}%` }}>
               {mode === 'log' && <LogGraphPane status={status} actions={actions} branches={refs.localBranches}

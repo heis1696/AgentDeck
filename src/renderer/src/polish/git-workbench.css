@@ -160,6 +160,9 @@
   gap: 6px;
   padding: 0 10px;
   height: 28px;
+  min-width: 0;
+  max-width: 260px;
+  overflow: hidden;
   border-radius: var(--radius-sm);
   background: var(--accent-soft);
   border: 1px solid var(--nav-active-border);
@@ -168,13 +171,37 @@
   font-size: var(--text-caption);
   font-weight: 600;
 }
+.gw-branch-pill > .gw-clip { flex: 0 1 auto; }
 .gw-sync-tag {
-  padding: 1px 6px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 7px;
   border-radius: 99px;
   background: var(--bg-raised);
   color: var(--text);
   font-variant-numeric: tabular-nums;
   font-size: var(--text-micro);
+  white-space: nowrap;
+}
+.gw-sync-up, .gw-sync-down { display: inline-flex; align-items: center; white-space: nowrap; }
+.gw-sync-more { padding: 0 6px; }
+.gw-auto-resolve-badge {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--violet);
+  flex: none;
+}
+.gw-auto-resolve-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--text-caption);
+  color: var(--text-dim);
+  cursor: pointer;
 }
 .gw-spacer { flex: 1; }
 .gw-dot-err { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--status-failed-fg); flex: none; }
@@ -804,8 +831,7 @@
 .gw-ctx-item.ai { color: var(--violet); }
 .gw-ctx-divider { height: 1px; background: var(--border); margin: 4px 2px; }
 .gw-ctx-kbd { color: var(--text-faint); font-family: var(--font-mono); font-size: var(--text-micro); flex: none; }
-.gw-topbar [aria-label="选择仓库"] { width: clamp(100px, 15vw, 235px); min-width: 0; max-width: calc(100% - 68px); font-weight: 600; }
-.gw-branch-pill { min-width: 0; max-width: min(260px, 50%); }
+.gw-topbar [aria-label="选择仓库"] { width: clamp(120px, 15vw, 220px); min-width: 0; max-width: 240px; font-weight: 600; }
 .gw-sync-tag, .gw-tab { white-space: nowrap; }
 .gw-soft-banner { overflow: auto; max-height: 15%; overflow-wrap: anywhere; }
 @media (prefers-reduced-motion: no-preference) {
