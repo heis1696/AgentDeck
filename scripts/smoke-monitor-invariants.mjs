@@ -237,7 +237,7 @@ try {
     assert(failed.length > 0, `${mutant.id}: no invariant went red`)
     console.log(`MUTATION ${mutant.id} -> ${failed.join(', ')}`)
   }
-  console.log('deferred: usage-before-close -> M6 turn-events; dispatch-ack cancel -> M2; slot-restore -> M2 child-wait')
+  console.log('deferred: usage-before-close \u2192 M6 turn-events\uff1bdispatch-ack cancel \u2192 M2\uff1bslot-restore \u2192 M2 child-wait')
 } finally {
   await rm(temp, { recursive: true, force: true })
 }
