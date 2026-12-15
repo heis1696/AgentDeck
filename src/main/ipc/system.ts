@@ -2,6 +2,7 @@ import { BrowserWindow, dialog, ipcMain, Notification } from 'electron'
 import fs from 'node:fs'
 import path from 'node:path'
 import { createBillingReconciler } from '../billing'
+import { openWebPreview } from '../web-preview'
 import { buildAnalytics } from '../analytics'
 import { parseAnalyticsRange, parseRuntimeSnapshotOpts, parseRuntimeInstallBackend, parseContent, parseNotification, parseSettingsPatch } from '../ipc-validation'
 import { probeRuntimes, installRuntimeBackend, RUNTIME_INSTALL_SPECS } from '../runtime'
@@ -198,6 +199,11 @@ export function registerSystemIpc(ctx: IpcContext) {
     const picked = result.canceled ? '' : result.filePaths[0] ?? ''
     if (picked) await ctx.rememberPickedWorkspace?.(picked)
     return picked
+  })
+  ipcMain.handle('web-preview:open', async (event, url: unknown) => {
+    const window = ctx.getWindow()
+    if (!window || window.isDestroyed() || event.sender !== window.webContents) throw new Error('主窗口不可用')
+    await openWebPreview(window, url)
   })
   ipcMain.handle('shell:open', async (_e, target: unknown) => {
     const value = parseContent(target, 'target')
