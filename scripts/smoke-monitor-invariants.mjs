@@ -56,6 +56,8 @@ test('R4-fingerprint', [], (m) => {
   clock.advance(3); send(manager, handle); clock.advance(2); send(manager, handle)
   assert.equal(handle.snapshot().lastProgressAt, 3); assert.equal(handle.snapshot().signalsIgnored, 1)
   send(manager, handle, { fingerprint: 'two' }); assert.equal(handle.snapshot().lastProgressAt, 5)
+  send(manager, handle, { kind: 'evidence', evidence: 'tool-phase', detail: 'call:started' }); clock.advance(2)
+  send(manager, handle, { kind: 'evidence', evidence: 'tool-phase', detail: 'call:started' }); assert.equal(handle.snapshot().lastEvidenceAt, 5); assert.equal(handle.snapshot().signalsIgnored, 2)
 })
 test('R5-no-self-evidence', ['heartbeat'], (m) => {
   const { manager, clock, open } = setup(m); const handle = open({ budgets: { unknownMs: 10 } })

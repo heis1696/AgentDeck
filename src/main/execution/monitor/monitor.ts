@@ -27,7 +27,7 @@ export class Monitor {
     const state = this.state
     if (state.lifecycle === 'ended') return 'ignored'
     if (state.liveness === 'dead' && effect.terminal?.outcome === 'succeeded') return 'ignored'
-    if (effect.progress && effect.progress.fingerprint === state.progressFingerprint && !effect.evidence && !effect.terminal && !effect.lease && !effect.wake) return 'ignored'
+    if (effect.progress && effect.progress.fingerprint === state.progressFingerprint) return 'ignored'
     if (effect.progress && effect.progress.fingerprint !== state.progressFingerprint) {
       state.progressFingerprint = effect.progress.fingerprint
       state.lastProgressAt = now
