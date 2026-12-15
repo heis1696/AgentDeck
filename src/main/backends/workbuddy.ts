@@ -1,0 +1,659 @@
+// WorkBuddy Code（原 CodeBuddy CLI，@tencent-ai/codebuddy-code）适配器（一次性进程模型）
+// 无头：codebuddy -p --output-format stream-json --verbose --permission-mode bypassPermissions -y
+// 事件：system/init(session_id) → assistant(text|tool_use) → user(tool_result) → result(终态+费用)
+// 续聊：--resume <sessionId>；原生分叉：--resume <id> --fork-session（产出新 sessionId）
+// 思考：--effort <minimal|low|medium|high|xhigh|max>；关闭思考经 --settings <file> 写 alwaysThinkingEnabled=false
+// prompt 走 stdin 传纯文本，绝不放 argv：规避 Windows CreateProcess 32767 字符命令行上限。
+// 系统提示走 --append-system-prompt（无 -file 参数，按 20,000 字符安全上限截断）；MCP 端点走临时 --mcp-config JSON。
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { randomBytes } from 'node:crypto'
+import { execFile } from 'node:child_process'
+import type { AgentBackend, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnResult, BackendTurnStamp } from './types'
+import { bindTurn } from './types'
+import type { ContextUsagePatch, TaskEvent, ThinkingLevel, ToolEditMeta } from '../../shared/types'
+import { explicitThinkingLadder, resolveThinkingLevel } from '../../shared/thinking'
+import { isJsonObject, jsonNumber, jsonObject, jsonString, runCliJsonl, sameExecutablePath, toolEvent, type CliJsonlRunner } from './cli-common'
+import { parseEditMeta, stringifyToolArgs } from './edit-meta'
+import { resolveCli, type ResolvedCli } from './cli-locator'
+
+/** WorkBuddy Code CLI 原生 --effort 支持的 6 档（@tencent-ai/codebuddy-code 2.191.3 实测） */
+const WORKBUDDY_EFFORT_VALUES: readonly string[] = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+/** 默认完整 7 档梯子：off 经 --settings alwaysThinkingEnabled=false 关闭，其余 6 档走 --effort */
+const WORKBUDDY_DEFAULT_THINKING_LADDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+/** --append-system-prompt 走 argv：超长会撞 Windows 命令行上限，按 20,000 字符截断并附提示 */
+const WORKBUDDY_SYSTEM_PROMPT_MAX_CHARS = 20_000
+/** WorkBuddy 原生压缩的硬超时：120s 无结果即干净 kill 进程并按失败回执 */
+const WORKBUDDY_COMPACT_TIMEOUT_MS = 120_000
+
+/**
+ * 思考档位 → WorkBuddy Code 下发参数：
+ * - 关思考 → `{ disableThinking: true }`（经 --settings 写 alwaysThinkingEnabled=false）
+ * - 其余 → `{ effort: <minimal|low|medium|high|xhigh|max> }`（--effort）
+ * 显式协议/自定义梯子优先；产出档位不在 CLI 词表（如自定义 lite/standard/heavy）时回退默认 7 档梯子重算。
+ */
+export function workbuddyThinkingConfig(thinking: ThinkingLevel, thinkingProtocol?: string): { effort?: string; disableThinking?: boolean } {
+  const explicit = explicitThinkingLadder(thinkingProtocol)
+  const ladder = explicit?.length ? explicit : WORKBUDDY_DEFAULT_THINKING_LADDER
+  const resolved = resolveThinkingLevel(ladder, thinking, { canDisable: true })
+  if (resolved.value === 'off') return { disableThinking: true }
+  if (WORKBUDDY_EFFORT_VALUES.includes(resolved.value)) return { effort: resolved.value }
+  const fallback = resolveThinkingLevel(WORKBUDDY_DEFAULT_THINKING_LADDER, thinking, { canDisable: true })
+  if (fallback.value === 'off') return { disableThinking: true }
+  if (WORKBUDDY_EFFORT_VALUES.includes(fallback.value)) return { effort: fallback.value }
+  return {}
+}
+
+/**
+ * 解析 WorkBuddy Code 可执行文件：优先 PATH（codebuddy → workbuddy → cbc），
+ * 找不到时兜底检查常见原生安装落点（Windows: ~/.local/bin、%LOCALAPPDATA%\CodeBuddy、~/.codebuddy/bin；
+ * POSIX: ~/.local/bin、~/.codebuddy/bin），避免 Electron 先于安装启动、未继承新 PATH 时误报未安装。
+ */
+export function resolveWorkbuddy(options?: { disableFallback?: boolean }): ResolvedCli | null {
+  for (const name of ['codebuddy', 'workbuddy', 'cbc']) {
+    const onPath = resolveCli(name)
+    if (onPath) return onPath
+  }
+  if (options?.disableFallback || process.env.AGENTDECK_WORKBUDDY_DISABLE_FALLBACK === '1') return null
+  const candidates = process.platform === 'win32'
+    ? [
+        path.join(os.homedir(), '.local', 'bin', 'codebuddy.exe'),
+        path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'CodeBuddy', 'codebuddy.exe'),
+        path.join(os.homedir(), '.codebuddy', 'bin', 'codebuddy.exe')
+      ]
+    : [
+        path.join(os.homedir(), '.local', 'bin', 'codebuddy'),
+        path.join(os.homedir(), '.codebuddy', 'bin', 'codebuddy')
+      ]
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate)) return { command: candidate, prefixArgs: [], origin: candidate }
+    } catch {}
+  }
+  return null
+}
+
+/** 解析 `codebuddy --help` 中的 "Currently supported: (a, b, c)" 模型清单为去重保序列表 */
+export function parseWorkbuddyHelpModels(helpText: string): string[] {
+  const text = typeof helpText === 'string' ? helpText : ''
+  const matched = /Currently supported:\s*\(([^)]+)\)/i.exec(text)
+  if (!matched) return []
+  const seen = new Set<string>()
+  const models: string[] = []
+  for (const raw of matched[1].split(',')) {
+    const id = raw.trim()
+    if (!id || seen.has(id)) continue
+    seen.add(id)
+    models.push(id)
+  }
+  return models
+}
+
+/** 读取 models.json / product.json 里的 `models[].id`（缺失/损坏静默返回空表） */
+function readWorkbuddyModelIds(file: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(file, 'utf8'))
+    if (!isJsonObject(parsed)) return []
+    const list = parsed.models
+    if (!Array.isArray(list)) return []
+    const ids: string[] = []
+    for (const item of list) {
+      const id = jsonString(jsonObject(item).id).trim()
+      if (id) ids.push(id)
+    }
+    return ids
+  } catch {
+    return []
+  }
+}
+
+/** 从 CLI 入口（npm 垫片解析出的脚本路径）向上最多找两层目录定位 product.json */
+function findWorkbuddyProductJson(resolved: ResolvedCli): string | null {
+  const base = resolved.prefixArgs[0] || resolved.command
+  let dir = path.dirname(path.resolve(base))
+  for (let depth = 0; depth <= 2; depth++) {
+    const candidate = path.join(dir, 'product.json')
+    try {
+      if (fs.existsSync(candidate)) return candidate
+    } catch {}
+    const parent = path.dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  return null
+}
+
+/** 运行 `<cli> --help` 取 stdout（10s 超时；失败返回空串由调用方静默跳过） */
+function captureWorkbuddyHelp(resolved: ResolvedCli): Promise<string> {
+  return new Promise((resolve) => {
+    const env: NodeJS.ProcessEnv = { ...process.env }
+    if (process.versions.electron && sameExecutablePath(resolved.command, process.execPath)) env.ELECTRON_RUN_AS_NODE = '1'
+    execFile(resolved.command, [...resolved.prefixArgs, '--help'], { timeout: 10_000, windowsHide: true, env }, (err, stdout) => {
+      if (err) return resolve('')
+      resolve(typeof stdout === 'string' ? stdout : '')
+    })
+  })
+}
+
+/**
+ * 合并发现 WorkBuddy Code 可用模型目录（按顺序合并去重，单项异常静默跳过）：
+ * 1) 用户配置 $CODEBUDDY_CONFIG_DIR|~/.codebuddy 下 models.json 的 models[].id；
+ * 2) CLI 包根目录 product.json 的内置 models[].id；
+ * 3) 尚未拿到内置模型列表时，解析 `--help` 的 "Currently supported: (...)"。
+ */
+export async function listWorkbuddyModels(): Promise<{ models: string[] }> {
+  const seen = new Set<string>()
+  const models: string[] = []
+  const add = (ids: string[]) => {
+    for (const id of ids) {
+      const trimmed = id.trim()
+      if (!trimmed || seen.has(trimmed)) continue
+      seen.add(trimmed)
+      models.push(trimmed)
+    }
+  }
+  try {
+    const configDir = process.env.CODEBUDDY_CONFIG_DIR || path.join(os.homedir(), '.codebuddy')
+    add(readWorkbuddyModelIds(path.join(configDir, 'models.json')))
+  } catch {}
+  const resolved = resolveWorkbuddy()
+  if (!resolved) return { models }
+  let gotBuiltin = false
+  try {
+    const productJson = findWorkbuddyProductJson(resolved)
+    if (productJson) {
+      const builtin = readWorkbuddyModelIds(productJson)
+      if (builtin.length) {
+        gotBuiltin = true
+        add(builtin)
+      }
+    }
+  } catch {}
+  if (!gotBuiltin) {
+    try {
+      add(parseWorkbuddyHelpModels(await captureWorkbuddyHelp(resolved)))
+    } catch {}
+  }
+  return { models }
+}
+
+/** 宿主系统提示走 argv（--append-system-prompt 无 -file 变体）：按 20,000 字符上限截断并附提示 */
+function truncateWorkbuddySystemPrompt(text: string): string {
+  if (text.length <= WORKBUDDY_SYSTEM_PROMPT_MAX_CHARS) return text
+  const suffix = '\n…（宿主系统提示超过 WorkBuddy 命令行 20,000 字符上限，已截断；完整实时状态请调用 agentdeck_context）'
+  const budget = Math.max(0, WORKBUDDY_SYSTEM_PROMPT_MAX_CHARS - suffix.length)
+  let end = budget
+  const code = text.charCodeAt(end - 1)
+  if (code >= 0xd800 && code <= 0xdbff) end -= 1
+  return text.slice(0, end) + suffix
+}
+
+/**
+ * Anthropic 协议的 usage 是**独占口径**：`input_tokens` 不含缓存读写，
+ * 当步真实上下文占用 = input + cache_read + cache_creation + output。
+ * 四项全缺或全 0 时返回 null（没有可上报的上下文占用）。
+ */
+function anthropicContextUsage(rawUsage: unknown): {
+  usedTokens: number
+  inputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  outputTokens: number
+} | null {
+  const u = jsonObject(rawUsage)
+  if (!Object.keys(u).length) return null
+  const input = jsonNumber(u.input_tokens)
+  const output = jsonNumber(u.output_tokens)
+  const cacheRead = jsonNumber(u.cache_read_input_tokens)
+  const cacheWrite = jsonNumber(u.cache_creation_input_tokens)
+  if (input === undefined && output === undefined && cacheRead === undefined && cacheWrite === undefined) return null
+  const cacheReadTokens = cacheRead ?? 0
+  const cacheWriteTokens = cacheWrite ?? 0
+  const totalInput = (input ?? 0) + cacheReadTokens + cacheWriteTokens
+  const outputTokens = output ?? 0
+  const usedTokens = totalInput + outputTokens
+  if (usedTokens <= 0) return null
+  return { usedTokens, inputTokens: totalInput, cacheReadTokens, cacheWriteTokens, outputTokens }
+}
+
+/**
+ * 解析 `result.modelUsage`（`modelId -> { contextWindow, ... }`）：
+ * 优先精确命中当前活跃模型（大小写不敏感），否则取首条含正整数 contextWindow 的条目。
+ * 返回真实 provider 上报的窗口上限；无命中返回 null（交给上层推断/目录兜底）。
+ */
+function modelContextWindow(rawModelUsage: unknown, activeModel: string): { maxTokens: number; model?: string } | null {
+  const wanted = activeModel.trim().toLowerCase()
+  let fallback: { maxTokens: number; modelId: string } | undefined
+  for (const [modelId, rawEntry] of Object.entries(jsonObject(rawModelUsage))) {
+    const window = jsonNumber(jsonObject(rawEntry).contextWindow)
+    if (window === undefined || !Number.isFinite(window)) continue
+    const maxTokens = Math.round(window)
+    if (maxTokens <= 0) continue
+    if (wanted && modelId.trim().toLowerCase() === wanted) return { maxTokens, model: modelId }
+    if (!fallback) fallback = { maxTokens, modelId }
+  }
+  return fallback ? { maxTokens: fallback.maxTokens, model: fallback.modelId } : null
+}
+
+export function createWorkbuddyBackend(): AgentBackend {
+  /** 跑一次（新会话或 resume）；resolve 于回合终态（result 或进程退出） */
+  const runOnce = (
+    prompt: string,
+    workdir: string,
+    resumeSessionId: string | undefined,
+    events: BackendSessionEvents,
+    model?: string,
+    thinking?: ThinkingLevel,
+    thinkingProtocol?: string,
+    /** 本会话当前进程句柄落点：stop/close 只杀自己会话的进程，多任务并发不再串杀/漏杀 */
+    onSpawn?: (runner: Pick<CliJsonlRunner, 'kill'>) => void,
+    systemPrompt?: string,
+    mcpEndpoint?: BackendMcpEndpoint,
+    forkSession = false,
+    idleTimeoutMs?: number
+  ): Promise<{ sessionId: string } & BackendTurnResult> => {
+    const emit = (e: Omit<TaskEvent, 'seq' | 'ts'>) => events.onEvent({ ...e, ts: Date.now() })
+    const resolved = resolveWorkbuddy()
+    if (!resolved) return Promise.reject(new Error('PATH 或默认安装路径上找不到 workbuddy'))
+    const trimmedModel = model?.trim() || ''
+    const trimmedSysPrompt = systemPrompt?.trim() ? truncateWorkbuddySystemPrompt(systemPrompt.trim()) : ''
+    const thinkingCfg = thinking ? workbuddyThinkingConfig(thinking, thinkingProtocol) : undefined
+    // MCP 端点与关闭思考设置均经临时文件传入（规避 Windows 命令行上限与引号转义）；
+    // 不传 --strict-mcp-config 以完整保留用户自身 MCP 服务器；回合退出后立即清理临时文件。
+    const tempFiles: string[] = []
+    const cleanupTempFiles = () => {
+      for (const file of tempFiles.splice(0)) {
+        try { fs.rmSync(file, { force: true }) } catch {}
+      }
+    }
+    let mcpConfigFile: string | undefined
+    let settingsFile: string | undefined
+    try {
+      if (mcpEndpoint) {
+        mcpConfigFile = path.join(os.tmpdir(), `agentdeck-workbuddy-mcp-${randomBytes(8).toString('hex')}.json`)
+        fs.writeFileSync(mcpConfigFile, JSON.stringify({
+          mcpServers: {
+            [mcpEndpoint.serverName]: {
+              type: 'http',
+              url: mcpEndpoint.url,
+              headers: { Authorization: `Bearer ${mcpEndpoint.token}` }
+            }
+          }
+        }), 'utf8')
+        tempFiles.push(mcpConfigFile)
+      }
+      if (thinkingCfg?.disableThinking) {
+        settingsFile = path.join(os.tmpdir(), `agentdeck-workbuddy-settings-${randomBytes(8).toString('hex')}.json`)
+        fs.writeFileSync(settingsFile, JSON.stringify({ alwaysThinkingEnabled: false }), 'utf8')
+        tempFiles.push(settingsFile)
+      }
+    } catch (err) {
+      cleanupTempFiles()
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)))
+    }
+    const args = [
+      '-p',
+      '--output-format', 'stream-json',
+      '--verbose',
+      '--permission-mode', 'bypassPermissions',
+      '-y',
+      '--max-turns', '80',
+      ...(trimmedSysPrompt ? ['--append-system-prompt', trimmedSysPrompt] : []),
+      ...(mcpConfigFile ? ['--mcp-config', mcpConfigFile] : []),
+      ...(settingsFile ? ['--settings', settingsFile] : []),
+      ...(thinkingCfg?.effort ? ['--effort', thinkingCfg.effort] : []),
+      ...(trimmedModel ? ['--model', trimmedModel] : []),
+      ...(resumeSessionId ? ['--resume', resumeSessionId, ...(forkSession ? ['--fork-session'] : [])] : [])
+    ]
+    /** tool_result 里没有入参：started 时按 tool_use id 存好编辑元数据，result 时补挂上 */
+    const pendingEdits = new Map<string, ToolEditMeta>()
+    /** 主会话（非子代理）各段发言：跨段累加，保住 <delegate> 标记 */
+    const delegationSegments: string[] = []
+    const pushDelegation = (text: string) => {
+      const trimmed = text.trim()
+      if (trimmed && trimmed !== (delegationSegments[delegationSegments.length - 1] ?? '').trim()) delegationSegments.push(text)
+    }
+    let sessionId = forkSession ? '' : (resumeSessionId ?? '')
+    /** 当前活跃模型（init / 主会话 assistant / model 入参兜底）：供窗口上限命中与压缩事件标注 */
+    let activeModel = trimmedModel
+    /** 本回合是否已收到主会话 assistant 的 usage（无则用 result.usage 兜底补发上下文占用） */
+    let sawAssistantUsage = false
+    const turnStartedAt = Date.now()
+    let settled = false
+    let settle!: (v: { sessionId: string } & BackendTurnResult) => void
+    const done = new Promise<{ sessionId: string } & BackendTurnResult>((r) => (settle = r))
+    const finish = (ok: boolean, response: string, error?: string) => {
+      if (settled) return
+      settled = true
+      const delegationText = delegationSegments.map((s) => s.trim()).filter(Boolean).join('\n')
+      const durationMs = Math.max(0, Date.now() - turnStartedAt)
+      if (forkSession && ok && (!sessionId || sessionId === resumeSessionId)) {
+        sessionId = ''
+        const forkErr = 'workbuddy --fork-session 未返回新会话 ID'
+        events.onTurnEnd({ response, ok: false, error: forkErr, durationMs, ...(delegationText ? { delegationText } : {}) })
+        settle({ sessionId: '', response, ok: false, error: forkErr, durationMs, ...(delegationText ? { delegationText } : {}) })
+        return
+      }
+      events.onTurnEnd({ response, ok, error, durationMs, ...(delegationText ? { delegationText } : {}) })
+      settle({ sessionId, response, ok, error, durationMs, ...(delegationText ? { delegationText } : {}) })
+    }
+
+    const runner = runCliJsonl({
+      idleTimeoutMs,
+      onStderr: () => events.onHeartbeat?.(),
+      command: resolved.command,
+      prefixArgs: resolved.prefixArgs,
+      args,
+      cwd: workdir,
+      stdin: prompt,
+      onLine: (obj) => {
+        if (!isJsonObject(obj)) return
+        const j = obj
+        events.onHeartbeat?.() // 进程有任何协议行输出即进展：看门狗续命
+        if (j.type === 'system' && j.subtype === 'init') {
+          const initSid = jsonString(j.session_id)
+          if (initSid) sessionId = initSid
+          if (sessionId) events.onSessionId?.(sessionId)
+          const initModel = jsonString(j.model).trim()
+          if (initModel) activeModel = initModel
+          emit({ kind: 'status', text: `workbuddy ${jsonString(j.model)}` })
+        } else if (j.type === 'system' && j.subtype === 'keepalive') {
+          // 仅续命（上面已调用 onHeartbeat），不刷时间线
+        } else if (j.type === 'system' && j.subtype === 'compact_boundary') {
+          emit({ kind: 'status', text: '✦ WorkBuddy 已自动压缩会话上下文' })
+          events.onContextUsage?.({ compactEvent: true, ...(activeModel ? { model: activeModel } : {}) })
+        } else if (j.type === 'assistant') {
+          // 子代理内部发言（parent_tool_use_id 指向主会话工具调用）不进主时间线/委派文本，
+          // 其 usage 也属于子代理自身的请求，不能计入当前主会话上下文占用
+          if (j.parent_tool_use_id != null && j.parent_tool_use_id !== '') return
+          const message = jsonObject(j.message)
+          const msgModel = jsonString(message.model).trim()
+          if (msgModel) activeModel = msgModel
+          const contextUsage = anthropicContextUsage(message.usage)
+          if (contextUsage) {
+            sawAssistantUsage = true
+            events.onContextUsage?.({ ...contextUsage, ...(msgModel ? { model: msgModel } : {}) })
+          }
+          if (!Array.isArray(message.content)) return
+          for (const value of message.content as unknown[]) {
+            const part = jsonObject(value)
+            if (part.type === 'text' && part.text) {
+              emit({ kind: 'text', text: jsonString(part.text) })
+              pushDelegation(jsonString(part.text))
+            } else if (part.type === 'tool_use') {
+              const name = jsonString(part.name)
+              // 编辑元数据用**未截断**的原始入参算；args 字段仍只给 200 字预览
+              const rawArgs = stringifyToolArgs(part.input)
+              const edit = parseEditMeta(name, rawArgs)
+              const toolUseId = jsonString(part.id)
+              if (edit && toolUseId) pendingEdits.set(toolUseId, edit)
+              let toolArgs = ''
+              try {
+                toolArgs = JSON.stringify(part.input).slice(0, 200)
+              } catch {}
+              emit(toolEvent('started', name, { args: toolArgs, toolId: toolUseId }, edit))
+            }
+          }
+        } else if (j.type === 'user') {
+          if (j.parent_tool_use_id != null && j.parent_tool_use_id !== '') return
+          const content = jsonObject(j.message).content
+          if (!Array.isArray(content)) return
+          for (const value of content as unknown[]) {
+            const part = jsonObject(value)
+            if (part.type === 'tool_result') {
+              const preview = typeof part.content === 'string'
+                ? part.content.slice(0, 300)
+                : Array.isArray(part.content)
+                  ? part.content.map(jsonObject).filter((c) => c.type === 'text').map((c) => jsonString(c.text)).join('\n').slice(0, 300)
+                  : ''
+              const toolUseId = jsonString(part.tool_use_id)
+              const edit = toolUseId ? pendingEdits.get(toolUseId) ?? null : null
+              if (toolUseId) pendingEdits.delete(toolUseId)
+              emit(toolEvent('result', '', { ok: !part.is_error, preview, toolId: toolUseId }, edit))
+            }
+          }
+        } else if (j.type === 'result') {
+          const response = jsonString(j.result)
+          const isError = j.is_error === true
+          const costUsd = jsonNumber(j.total_cost_usd)
+          const numTurns = jsonNumber(j.num_turns)
+          const resultDurationMs = jsonNumber(j.duration_ms)
+          const rawUsage = jsonObject(j.usage)
+          pushDelegation(response)
+          // 上下文窗口：result.modelUsage 是 provider 直报的真实上限（优先命中活跃模型）；
+          // 若本回合没收到主会话 assistant usage，用 result.usage 兜底补发一次占用快照。
+          const providerWindow = modelContextWindow(j.modelUsage, activeModel)
+          if (providerWindow) {
+            events.onContextUsage?.({
+              maxTokens: providerWindow.maxTokens,
+              maxTokensSource: 'provider',
+              ...(providerWindow.model ? { model: providerWindow.model } : {})
+            })
+          }
+          if (!sawAssistantUsage) {
+            const fallbackUsage = anthropicContextUsage(rawUsage)
+            if (fallbackUsage) {
+              events.onContextUsage?.({ ...fallbackUsage, ...(activeModel ? { model: activeModel } : {}) })
+            }
+          }
+          emit({
+            kind: 'usage',
+            data: {
+              costUsd,
+              numTurns,
+              durationMs: resultDurationMs,
+              ...rawUsage,
+              usageSessionId: sessionId,
+              modelUsage: j.modelUsage
+            }
+          })
+          emit({ kind: 'final', text: response })
+          const error = isError ? (response || 'WorkBuddy 回合失败') : undefined
+          finish(!isError, response, error)
+        }
+      }
+    })
+    onSpawn?.(runner)
+    events.onLaunch?.({ stop: () => runner.kill() })
+
+    void runner.exited.then((exitInfo) => {
+      cleanupTempFiles()
+      if (!settled) {
+        finish(
+          exitInfo.code === 0,
+          '',
+          `workbuddy 退出 code=${exitInfo.code}${exitInfo.stderrTail ? ': ' + exitInfo.stderrTail.slice(0, 200) : ''}`
+        )
+      }
+    })
+    return done
+  }
+
+  /**
+   * 原生压缩（离线/跨连接可用）：起 `codebuddy --resume <sessionId>` 一次性进程，
+   * stdin 投 `/compact [instructions]`，实时解析 compact_boundary / assistant usage / result，
+   * 把上下文用量经 onContextUsage 回传。120s 硬超时干净 kill 进程。
+   */
+  const runCompact = async (opts: {
+    sessionId: string
+    workdir: string
+    model?: string
+    instructions?: string
+    onContextUsage?: (usage: ContextUsagePatch) => void
+  }): Promise<{ ok: boolean; error?: string; contextUsage?: ContextUsagePatch }> => {
+    const resolved = resolveWorkbuddy()
+    if (!resolved) return { ok: false, error: 'PATH 或默认安装路径上找不到 workbuddy' }
+    const sessionId = opts.sessionId?.trim()
+    if (!sessionId) return { ok: false, error: '缺少可恢复的会话 ID' }
+    const compactModel = opts.model?.trim() || ''
+    let activeModel = compactModel
+    let sawAssistantUsage = false
+    let compacted = false
+    let turnError: string | undefined
+    let latestUsage: ContextUsagePatch | undefined
+    const report = (patch: ContextUsagePatch) => {
+      latestUsage = { ...(latestUsage ?? {}), ...patch }
+      opts.onContextUsage?.(patch)
+    }
+    const runner = runCliJsonl({
+      idleTimeoutMs: WORKBUDDY_COMPACT_TIMEOUT_MS,
+      command: resolved.command,
+      prefixArgs: resolved.prefixArgs,
+      args: [
+        '-p',
+        '--output-format', 'stream-json',
+        '--verbose',
+        '--permission-mode', 'bypassPermissions',
+        '-y',
+        '--resume', sessionId,
+        ...(compactModel ? ['--model', compactModel] : [])
+      ],
+      cwd: opts.workdir || process.cwd(),
+      stdin: opts.instructions?.trim() ? `/compact ${opts.instructions.trim()}` : '/compact',
+      onLine: (obj) => {
+        if (!isJsonObject(obj)) return
+        const j = obj
+        if (j.type === 'system' && j.subtype === 'compact_boundary') {
+          compacted = true
+          report({ compactEvent: true, ...(activeModel ? { model: activeModel } : {}) })
+          return
+        }
+        if (j.type === 'assistant') {
+          if (j.parent_tool_use_id != null && j.parent_tool_use_id !== '') return
+          const message = jsonObject(j.message)
+          const msgModel = jsonString(message.model).trim()
+          if (msgModel) activeModel = msgModel
+          const usage = anthropicContextUsage(message.usage)
+          if (usage) {
+            sawAssistantUsage = true
+            report({ ...usage, ...(msgModel ? { model: msgModel } : {}) })
+          }
+          return
+        }
+        if (j.type === 'result') {
+          const window = modelContextWindow(j.modelUsage, activeModel)
+          if (window) {
+            if (!activeModel && window.model) activeModel = window.model
+            report({ maxTokens: window.maxTokens, maxTokensSource: 'provider', ...(window.model ? { model: window.model } : {}) })
+          }
+          if (!sawAssistantUsage) {
+            const fallback = anthropicContextUsage(j.usage)
+            if (fallback) report({ ...fallback, ...(activeModel ? { model: activeModel } : {}) })
+          }
+          if (j.is_error === true) turnError = jsonString(j.result) || 'workbuddy /compact 失败'
+        }
+      }
+    })
+    let timedOut = false
+    const hardTimer = setTimeout(() => {
+      timedOut = true
+      void runner.kill().catch(() => {})
+    }, WORKBUDDY_COMPACT_TIMEOUT_MS)
+    try {
+      const exitInfo = await runner.exited
+      if (timedOut || exitInfo.timedOut) return { ok: false, error: '上下文压缩超时（120s 未完成）' }
+      if (turnError) return { ok: false, error: turnError }
+      if (!compacted && !latestUsage) {
+        return {
+          ok: false,
+          error: exitInfo.code === 0
+            ? 'workbuddy 未返回压缩结果'
+            : `workbuddy 退出 code=${exitInfo.code}${exitInfo.stderrTail ? ': ' + exitInfo.stderrTail.slice(0, 200) : ''}`
+        }
+      }
+      return { ok: true, ...(latestUsage ? { contextUsage: latestUsage } : {}) }
+    } finally {
+      clearTimeout(hardTimer)
+      void runner.kill().catch(() => {})
+    }
+  }
+
+  return {
+    id: 'workbuddy',
+    label: 'WorkBuddy',
+    thinkingSwitchMode: 'per-turn',
+    systemPromptMode: 'native',
+    delegationTransport: 'mcp',
+    // resumeSessionId 走 `codebuddy --resume <id>`：每回合独立进程按 provider 落盘的会话恢复
+    supportsResume: true,
+    // CodeBuddy 按 cwd 编码会话目录：恢复既有会话必须复用原工作目录
+    resumeRequiresSameCwd: true,
+    // forkFromSessionId 走 `--resume <id> --fork-session`：克隆会话并产出新 sessionId
+    supportsFork: true,
+    // 原生压缩：`--resume <id>` + stdin `/compact`
+    supportsCompact: true,
+    async compactSession({ sessionId, workdir, model, instructions, onContextUsage }) {
+      return runCompact({ sessionId, workdir, model, instructions, onContextUsage })
+    },
+    async probe() {
+      const resolved = resolveWorkbuddy()
+      if (!resolved) return { ok: false, detail: 'PATH 或默认安装路径上找不到 workbuddy' }
+      return new Promise((resolve) => {
+        const env: NodeJS.ProcessEnv = { ...process.env }
+        if (process.versions.electron && sameExecutablePath(resolved.command, process.execPath)) env.ELECTRON_RUN_AS_NODE = '1'
+        execFile(resolved.command, [...resolved.prefixArgs, '--version'], { timeout: 15_000, windowsHide: true, env }, (err, stdout) => {
+          if (err) return resolve({ ok: false, detail: String(err.message).slice(0, 120) })
+          const ver = stdout.trim().split('\n')[0]?.slice(0, 60) ?? ''
+          resolve({ ok: true, detail: ver ? `workbuddy ${ver}` : 'workbuddy' })
+        })
+      })
+    },
+    async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, thinking, thinkingProtocol, systemPrompt, mcpEndpoint, turn, idleTimeoutMs }) {
+      const dir = workdir || process.cwd()
+      let own: Pick<CliJsonlRunner, 'kill'> | null = null
+      // 每个回合都是独立进程：把它自己的回合身份绑到该进程的所有回调上，
+      // 被杀掉的旧进程再吐终态也只会带着旧身份，被运行器丢弃。
+      const runTurn = (
+        turnPrompt: string,
+        resumeId?: string,
+        turnStamp?: BackendTurnStamp,
+        turnThinking?: ThinkingLevel,
+        turnProtocol?: string,
+        forkSession = false,
+        turnIdleTimeoutMs = idleTimeoutMs
+      ) => runOnce(
+        turnPrompt,
+        dir,
+        resumeId,
+        bindTurn(rawEvents, turnStamp),
+        model,
+        turnThinking ?? thinking,
+        turnProtocol ?? thinkingProtocol,
+        (runner) => { own = runner },
+        systemPrompt,
+        mcpEndpoint,
+        forkSession,
+        turnIdleTimeoutMs
+      )
+      const isForkStart = !resumeSessionId && !!forkFromSessionId
+      const r = await runTurn(prompt, isForkStart ? forkFromSessionId : resumeSessionId, turn, undefined, undefined, isForkStart)
+      if (!r.ok && r.error) throw new Error(r.error)
+      const sid = r.sessionId
+      const session: BackendSession = {
+        sessionId: sid,
+        turnScoped: true,
+        // 存活会话原生压缩：复用同一 resume 通路跑 `/compact`
+        compact: (instructions) => runCompact({
+          sessionId: sid,
+          workdir: dir,
+          model,
+          instructions,
+          ...(rawEvents.onContextUsage ? { onContextUsage: rawEvents.onContextUsage } : {})
+        }),
+        async send(content, turnStamp, opts) {
+          const res = await runTurn(content, sid, turnStamp, opts?.thinking, opts?.thinkingProtocol, false, opts?.idleTimeoutMs)
+          if (!res.ok) throw new Error(res.error || '回合失败')
+        },
+        async stop() {
+          await Promise.resolve(own?.kill())
+        },
+        async close() {
+          const result = await own?.kill()
+          if (result && !result.ok) throw new Error(result.error || 'WorkBuddy process cleanup failed')
+        }
+      }
+      return session
+    }
+  }
+}
