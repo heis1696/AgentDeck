@@ -14,10 +14,11 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | `handoff.ts` | 阶段接力协议 `CONTINUE_BLOCK`、接力按钮指令、接手/手动启动确认、标题重命名 | `runner.ts` |
 | `fork.ts` | 会话分叉（Fork）首轮边界提示词：`buildForkNativePrompt`（防继续推进原任务未完事项）与 `buildForkSnapshotPrompt`（逐行引用参考摘要） | `runner.ts` |
 | `meeting.ts` | 会议优先规则、汇报/质疑/答辩/综合/强制综合五类发言、纪要 schema、主席插话、办公室会话引导、只读调查的派单与回灌 | `meeting-controller.ts`、`agent-sessions.ts`、`runner.ts` |
-| `forge.ts` | 锻造师技能正文（v5 现行 + V1–V4 升级比对基准）、SKILL.md、生成/改进/评测三模式 prompt | `agent-forge.ts` |
-| `triage.ts` | 分诊师技能正文（`thinking-triage`，v1 现行 + 升级比对基准）、SKILL.md、任务/追问分诊上下文与 HTTP/CLI 双通路 prompt | `thinking-triage.ts` |
+| `forge.ts` | 锻造师技能 `agent-crafter`（v6，保留 v1–v5 升级基准）、SKILL.md、生成/改进/评测三种模式 | `agent-forge.ts` |
+| `triage.ts` | 分诊师技能 `thinking-triage`（v2，保留 v1 升级基准）、SKILL.md、HTTP/CLI 共用的分诊上下文 | `thinking-triage.ts` |
 | `council.ts` | 脑内会议（Inner Council）首轮开题（`councilRound1Prompt`）、次轮交叉质询（`councilRound2Prompt`）与回灌纪要（`innerCouncilFeedback`） | `inner-council.ts` |
-| `git.ts` | 内置 Git 工作台 AI Commit Message 起草提示词（`buildGitCommitMessages`）与 4 类派单任务提示词（`buildGitTaskPrompt`：解冲突 / 审查改动 / 解释提交 / 拆提交） | `git-ui/ai.ts` |
+| `git.ts` | Git 助手起草提交信息（`buildGitCommitMessages`）与工作台交给执行 Agent 的五类任务（`buildGitTaskPrompt`，涵盖解冲突、审查改动、解释提交、拆提交、总结对比） | `git-ui/ai.ts` |
+| `quoted-data.ts` | 用 `> ` 逐行引用输入，转义特殊行分隔符。锻造师和分诊师的内置模板使用单行 JSON，自定义技能保留分段标题，Git 助手保留 Diff 行结构 | `forge.ts`、`triage.ts`、`git.ts` |
 | `personas.ts` | 预置队伍的默认人设（只影响新装/迁移补缺） | `agents.ts` |
 
 本目录只放纯字符串与纯模板函数：不 import electron、不放解析器与业务逻辑。解析器在 `delegate.ts`（委派/咨询/调查/接力/评估/审核）、`meeting-controller.ts`（表态/反对/纪要）、`goal-controller.ts`（checkpoint）。
@@ -172,9 +173,19 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 - 专项咨询（Consult 2.0）：`【系统·专项咨询】`、`【系统·专项咨询追问（第`、`【系统·咨询回复】`、`### 队长 `、`agentdeck_consult_captain`、`consultId`（`HostRoleKind='consult'` 与 `workspaceKind='shared-readonly'` 组合文案）
 - 回灌消息结构：队员可控段在 `\n\n【下一步】` 之前结束（smoke-delegate 以此截取黑盒断言范围）
 
-## 7. 锻造师技能的升级规则
+## 7. 系统 Agent 提示词与技能升级
 
-共享目录的 `skills/agent-crafter/SKILL.md` 可以被用户编辑。`ensureForgeSkill` 只升级「未经编辑的旧版」：文件版本低于 `FORGE_SKILL_VERSION`，且正文与 `FORGE_SKILL_BODIES_PREVIOUS` 中某一代逐字相同。所以改内置正文必须：
+三个系统 Agent 的提示词由专用入口组装。修改普通队员的默认人设不会改变这些入口。
+
+- **锻造师**在首次读取技能前检查升级。仅首次生成且核心职责不明时允许澄清。跳过或留空后应直接返回六字段草稿，重复提问会提示重试。改进只传六个可编辑字段与反馈。内置评测仅传 `role` 和 `systemPrompt`，自定义评测额外保留 `name`、`note` 和 `model`。用三条应接、两条不应接的任务检验分工。应用按实际判定复算命中率，判定缺失或类型错误时拒绝计分。
+- **分诊师**按本轮待交付内容从 `off / low / medium / high / max` 选档。任务和交接分别保留最多 3000、800 个字符，超长时保留首尾并标记省略。HTTP 和 CLI 共用同一份输入，追问的缓存取舍仍由 `applyFollowUpHysteresis` 处理。
+- **Git 助手**只起草一条提交信息。优先使用暂存区，空时回退到未暂存改动。最近提交仅供参考写法，统计与裁剪片段只支持有限结论。工作台另行派发的审查、解释和对比任务保持只读，解冲突与拆提交各有独立的写入范围。
+
+修改后运行 `npm run smoke:prompts`、`npm run smoke:dynamic-thinking` 和 `npm run smoke:git-ui-ai`，分别覆盖锻造模式与升级、分诊双通路与技能保护、Git 取材和操作边界。
+
+`ensureForgeSkill` 和 `ensureTriageSkill` 共用 `skills.ts` 的 `ensureBuiltinSkill`。仅当版本较旧或未标版本，且正文与某一版内置旧正文匹配时，才更新正文和版本号。保留用户的描述、注释和其他 frontmatter 字段。用户改过的正文继续生效。自定义锻造技能保留 `【澄清回答】` 段头，自定义分诊技能保留 `【待评估任务正文】` 和 `【交接备注】` 段头。
+
+更新 `skills/agent-crafter/SKILL.md` 内置正文时须完成两步。
 
 1. `src/shared/forge.ts` 的 `FORGE_SKILL_VERSION` +1；
 2. 把当前正文逐字追加进 `FORGE_SKILL_BODIES_PREVIOUS`。
