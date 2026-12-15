@@ -34,7 +34,7 @@ export interface GitStreamResult {
 const DEFAULT_MAX_BYTES = 4 * 1024 * 1024
 const DEFAULT_TIMEOUT_MS = 120_000
 const LOCK_RETRY_DELAYS_MS = [300, 600, 1000, 1400, 1800]
-const LOCK_CONFLICT = /^(?:(?:fatal|error):\s*)?(?:Unable to create '.*\.lock': File exists|Another git process seems to be running|(?:[^\r\n]*[\\/])?index\.lock(?:$|: File exists))/i
+const LOCK_CONFLICT = /^(?:(?:fatal|error):\s*)?(?:Unable to create '[^\r\n']*\.lock': File exists|Another git process seems to be running|(?:[^\r\n]*[\\/])?index\.lock(?:\r?$|: File exists))/im
 const MAX_LOG_BYTES = 32 * 1024
 const KILL_DEADLINE_MS = 3_000
 const CLOSE_GRACE_MS = 500

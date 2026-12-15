@@ -171,6 +171,14 @@ try {
   assert.equal(partial.ok, false)
   assert.equal(read('attempts').trim(), 'written')
   fs.unlinkSync(path.join(dir, 'attempts'))
+  // Regression: CRLF warning on stderr line 1 followed by fatal index.lock on line 2 must still trigger retry.
+  const multilineLock = await runGitStream(dir, [
+    '-c', 'alias.mlock=!if [ -f mlock-tried ]; then echo retried-ok; exit 0; fi; : > mlock-tried; printf "warning: LF will be replaced by CRLF\\r\\nfatal: Unable to create \'.git/index.lock\': File exists.\\r\\n" >&2; exit 128',
+    'mlock'
+  ], { readOnly: false, lockRetryDelaysMs: [1] })
+  assert.equal(multilineLock.ok, true)
+  assert.equal(multilineLock.stdout.trim(), 'retried-ok')
+  fs.unlinkSync(path.join(dir, 'mlock-tried'))
   code(await service.commit({ dir, message: 'no identity' }), 'no-git-identity')
   git('config', 'user.name', 'Local User')
   git('config', 'user.email', 'local@example.invalid')
