@@ -1,19 +1,24 @@
 import { useEffect, useRef, useState, type HTMLAttributes, type MouseEvent } from 'react'
 
-type SplitKey = 'sidebar' | 'upper' | 'commit' | 'log' | 'output'
+type SplitKey = 'sidebar' | 'upper' | 'commit' | 'log' | 'output' | 'staged'
 
 const splits = {
   sidebar: { initial: 248, min: 180, max: 420, axis: 'x', invert: false, label: '调整侧栏宽度' },
   upper: { initial: 48, min: 20, max: 80, axis: 'y', invert: false, label: '调整主区和 Diff 高度' },
+  staged: { initial: 55, min: 20, max: 80, axis: 'y', invert: false, label: '调整未暂存与已暂存高度' },
   commit: { initial: 340, min: 260, max: 480, axis: 'x', invert: true, label: '调整提交区宽度' },
   log: { initial: 340, min: 240, max: 520, axis: 'x', invert: true, label: '调整提交详情宽度' },
   output: { initial: 160, min: 80, max: 600, axis: 'y', invert: true, label: '调整 Output 高度' }
 } as const
 
+function isPercentSplit(key: SplitKey): boolean {
+  return key === 'upper' || key === 'staged'
+}
+
 function clampSize(key: SplitKey, value: number): number {
   const { min, max } = splits[key]
   const clamped = Math.min(max, Math.max(min, value))
-  return key === 'upper' ? Math.round(clamped * 10) / 10 : Math.round(clamped)
+  return isPercentSplit(key) ? Math.round(clamped * 10) / 10 : Math.round(clamped)
 }
 
 function readSize(key: SplitKey): number {
@@ -59,8 +64,8 @@ export function useSplitSize(key: SplitKey): { size: number; splitter: HTMLAttri
     const onMove = (move: globalThis.MouseEvent) => {
       const position = config.axis === 'x' ? move.clientX : move.clientY
       const delta = (position - start) * (config.invert ? -1 : 1)
-      if (key === 'upper' && parentHeight <= 0) return
-      update(size + (key === 'upper' ? delta * 100 / parentHeight : delta))
+      if (isPercentSplit(key) && parentHeight <= 0) return
+      update(size + (isPercentSplit(key) ? delta * 100 / parentHeight : delta))
     }
     const stop = () => {
       cleanupRef.current?.()
@@ -103,7 +108,7 @@ export function useSplitSize(key: SplitKey): { size: number; splitter: HTMLAttri
         if (event.key !== previous && event.key !== next) return
         event.preventDefault()
         const direction = (event.key === next ? 1 : -1) * (config.invert ? -1 : 1)
-        update(size + direction * (key === 'upper' ? 2 : 10))
+        update(size + direction * (isPercentSplit(key) ? 2 : 10))
       }
     }
   }
