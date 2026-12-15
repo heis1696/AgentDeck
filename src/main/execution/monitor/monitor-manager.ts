@@ -94,6 +94,7 @@ export class MonitorManager {
     }
     if (!entry) return
     const state = entry.monitor.state
+    if (signal.target && (signal.target.type !== state.target.type || signal.target.id !== state.target.id || (signal.target.attempt !== undefined && state.target.attempt !== undefined && signal.target.attempt !== state.target.attempt))) { state.signalsIgnored++; return }
     if (!matches(state.identity, signal.identity) || (signal.monitorId !== undefined && signal.monitorId !== state.monitorId) || (state.ownerToken !== undefined && signal.ownerToken !== undefined && state.ownerToken !== signal.ownerToken)) { state.signalsIgnored++; return }
     if (state.lifecycle === 'ended') {
       if (signal.kind === 'terminal' && signal.outcome) { entry.monitor.recordLateOutcome(signal.outcome); state.signalsAccepted++ } else state.signalsIgnored++

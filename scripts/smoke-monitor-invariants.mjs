@@ -34,6 +34,7 @@ test('R2-identity', ['identity'], (m) => {
   const { manager, open } = setup(m); const handle = open({ ownerToken: 'owner' })
   for (const identity of [{ taskId: 'other' }, { taskId: 'task', runId: 'old' }, { taskId: 'task', turnId: 'old' }, { taskId: 'task', generation: 2 }]) send(manager, handle, { kind: 'terminal', outcome: 'failed', identity })
   send(manager, handle, { kind: 'terminal', outcome: 'failed', ownerToken: 'wrong' })
+  send(manager, handle, { kind: 'terminal', outcome: 'failed', target: { type: 'turn', id: 'other' } })
   assert.equal(handle.snapshot().lifecycle, 'open')
   send(manager, handle, { kind: 'terminal', outcome: 'succeeded', ownerToken: 'owner' })
   assert.equal(handle.snapshot().end.targetOutcome, 'succeeded')
