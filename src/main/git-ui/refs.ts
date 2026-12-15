@@ -1,14 +1,16 @@
 import path from 'node:path'
 import { constants } from 'node:fs'
-import { lstat, open, realpath } from 'node:fs/promises'
+import { lstat, open, realpath, unlink } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
 import { sanitizeGitOutput } from '../../shared/git-ui'
 import type { GitBranchOpData, GitBranchOpInput, GitConflictKind, GitIgnoreData, GitIgnoreInput, GitRefsData, GitRevealFileData, GitRevealFileInput, GitStashOpData, GitStashOpInput, GitTagOpData, GitTagOpInput, GitUiErrorCode, GitUiResult } from '../../shared/git-ui'
-import type { WriteContext } from './commit'
+import { validateFiles, type WriteContext } from './commit'
 import type { RepoContext } from './guard'
 
 type Git = RepoContext['git']
 type Result = Awaited<ReturnType<Git>>
 type Failure = Extract<GitUiResult<never>, { ok: false }>
+const BLOCKED_OPEN_EXTENSIONS = new Set(['.exe', '.bat', '.cmd', '.com', '.msi', '.msp', '.ps1', '.psm1', '.psd1', '.vbs', '.vbe', '.js', '.jse', '.wsf', '.wsh', '.scr', '.hta', '.lnk', '.reg', '.pif', '.msc', '.cpl', '.jar', '.app', '.sh', '.command'])
 class RefError extends Error {
   constructor(message: string, readonly code: GitUiErrorCode = 'git-failed', readonly outputId?: string) { super(message) }
 }
@@ -139,6 +141,44 @@ export async function tagOp(write: WriteContext, input: GitTagOpInput): Promise<
   } catch (error) { return fail(error) }
 }
 
+async function stashSelected(git: WriteContext['git'], args: string[], requested: string[], includeUntracked: boolean) {
+  let files: string[]
+  try { files = validateFiles(requested) } catch (error) { throw new RefError(error instanceof Error ? error.message : String(error), 'bad-request') }
+  const root = await git(['rev-parse', '--show-toplevel'])
+  check(root, '获取仓库根目录')
+  const dir = root.stdout.replace(/\r?\n$/, '')
+  for (const file of files) await safePath(dir, file, true)
+  const paths = files.map(file => `:(top,literal)${file}`)
+  const status = await git(['status', '--porcelain=v1', '--no-renames', '-z', `--untracked-files=${includeUntracked ? 'all' : 'no'}`, '--', ...paths])
+  check(status, '检查文件更改')
+  if (!status.stdout) throw new RefError('没有可保存的更改', 'bad-request')
+  const changes = status.stdout.split('\0').filter(Boolean)
+  const staged = changes.filter(line => line[0] !== ' ' && line[0] !== '?').map(line => `:(top,literal)${line.slice(3)}`)
+  const other = await git(['diff', '--cached', '--quiet', '--', ...files.map(file => `:(top,literal,exclude)${file}`)])
+  if (other.code !== 1) check(other, '检查其他暂存文件')
+  const push = [...args, '--', ...paths]
+  if (other.ok && !changes.some(line => line.startsWith('D '))) return git(push, { readOnly: false })
+
+  const gitDir = await git(['rev-parse', '--absolute-git-dir'])
+  check(gitDir, '获取 Git 目录')
+  const temporaryIndex = path.join(gitDir.stdout.trimEnd(), `agentdeck-stash-${randomUUID()}`)
+  const isolated = { readOnly: false, temporaryIndex }
+  try {
+    check(await git(['read-tree', 'HEAD'], isolated), '准备贮藏索引')
+    const entries = await git(['ls-files', '--stage', '-z', '--', ...paths])
+    check(entries, '读取选中文件索引')
+    if (entries.stdout) check(await git(['update-index', '-z', '--index-info'], { ...isolated, input: entries.stdout }), '准备选中文件索引')
+    const result = await git(push, isolated)
+    if (result.ok && staged.length && !/no local changes to save/i.test(result.stdout)) {
+      const current = await git(['ls-files', '--stage', '-z', '--', ...paths])
+      check(current, '复核选中文件索引')
+      if (current.stdout !== entries.stdout) throw new RefError('贮藏已保存，但暂存区已变化，未清理暂存内容', 'stale-ref')
+      check(await git(['restore', '--staged', '--', ...staged], { readOnly: false }), '贮藏已保存，但清理暂存内容')
+    }
+    return result
+  } finally { await unlink(temporaryIndex).catch(() => {}) }
+}
+
 export async function stashOp(ctx: Pick<WriteContext, 'git'> | RepoContext, input: GitStashOpInput): Promise<GitUiResult<GitStashOpData>> {
   try {
     const git = ctx.git as WriteContext['git']
@@ -170,7 +210,9 @@ export async function stashOp(ctx: Pick<WriteContext, 'git'> | RepoContext, inpu
       if (actualSha.toLowerCase() !== input.expectedSha.toLowerCase()) throw new RefError('stash 已变化，请刷新后重试', 'stale-ref')
     }
     const args = input.op === 'save' ? ['stash', 'push', ...(input.includeUntracked ? ['-u'] : []), ...(input.message !== undefined ? ['-m', input.message] : [])] : input.op === 'drop' ? ['stash', 'drop', input.ref] : ['stash', 'apply', actualSha]
-    const result = await git(args, { readOnly: false })
+    const result = input.op === 'save' && input.files?.length
+      ? await stashSelected(git, args, input.files, !!input.includeUntracked)
+      : await git(args, { readOnly: false })
     if (!result.ok && (input.op === 'apply' || input.op === 'pop')) return await conflict(git, result)
     check(result, 'stash 操作')
     if (input.op === 'pop') {
@@ -192,15 +234,22 @@ export async function stashOp(ctx: Pick<WriteContext, 'git'> | RepoContext, inpu
 function validatePath(file: string): void {
   if (typeof file !== 'string' || !file || /[\x00-\x1f\x7f\\:]/.test(file) || path.posix.isAbsolute(file) || path.win32.isAbsolute(file) || file.split('/').some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git' || (process.platform === 'win32' && (/[. ]$/.test(part) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part))))) throw new RefError('不安全的文件路径', 'bad-request')
 }
-async function safePath(root: string, file: string): Promise<string> {
+export async function safePath(root: string, file: string, allowMissing = false): Promise<string> {
   validatePath(file)
   const canonicalRoot = await realpath(root); let target = canonicalRoot
-  for (const part of file.split('/')) {
-    target = path.join(target, part)
-    const stat = await lstat(target)
+  const parts = file.split('/')
+  for (let index = 0; index < parts.length; index++) {
+    target = path.join(target, parts[index])
+    let stat
+    try { stat = await lstat(target) } catch (error) {
+      if (allowMissing && (error as NodeJS.ErrnoException).code === 'ENOENT') return path.join(target, ...parts.slice(index + 1))
+      throw error
+    }
     if (stat.isSymbolicLink()) throw new RefError('不允许符号链接', 'bad-request')
+    if (allowMissing && index === parts.length - 1 && !stat.isFile()) throw new RefError('仅支持普通文件', 'bad-request')
     const canonical = await realpath(target); const relative = path.relative(canonicalRoot, canonical)
     if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative) || relative.split(path.sep).some(segment => segment.toLowerCase() === '.git')) throw new RefError('路径逃逸仓库', 'bad-request')
+    if (index < parts.length - 1 && !stat.isDirectory()) throw new RefError('文件的父路径不是目录', 'bad-request')
   }
   return target
 }
@@ -248,9 +297,17 @@ export async function ignoreFiles(write: WriteContext, input: GitIgnoreInput): P
     } finally { await handle.close() }
   } catch (error) { return fail(error) }
 }
-export async function revealFile(ctx: RepoContext, input: GitRevealFileInput, showItemInFolder: (absPath: string) => void): Promise<GitUiResult<GitRevealFileData>> {
+export async function revealFile(ctx: RepoContext, input: GitRevealFileInput, showItemInFolder: (absPath: string) => void, openPath?: (absPath: string) => Promise<string>): Promise<GitUiResult<GitRevealFileData>> {
   try {
-    const target = await safePath(ctx.dir, input.file); showItemInFolder(target)
+    const target = await safePath(ctx.dir, input.file)
+    if (input.open === true) {
+      if (!(await lstat(target)).isFile()) throw new RefError('仅支持打开普通文件', 'bad-request')
+      const filename = path.basename(target).toLowerCase()
+      if (BLOCKED_OPEN_EXTENSIONS.has(path.extname(filename)) || BLOCKED_OPEN_EXTENSIONS.has(filename)) throw new RefError('出于安全限制，不支持直接运行可执行文件或脚本，请在资源管理器中定位', 'unsupported')
+      if (!openPath) throw new RefError('当前环境不支持打开文件', 'unsupported')
+      const error = await openPath(target)
+      if (error) throw new RefError(error, 'git-failed')
+    } else showItemInFolder(target)
     return { ok: true, data: { path: target } }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return fail(new RefError('文件不存在', 'not-found'))

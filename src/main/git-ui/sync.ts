@@ -13,7 +13,7 @@ function commandFailure(result: GitResult, signal?: AbortSignal): Failure {
   if (result.cancelled || signal?.aborted) return cancelled(result.outputId)
   const text = sanitizeGitOutput(result.stderr.trim() || result.stdout.trim() || 'Git 同步失败')
   const authRequired = /authentication failed|authorization failed|access denied|permission denied \(publickey|could not read (?:username|password)|terminal prompts? disabled|(?:http|status|error|returned error)[^\r\n]*\b(?:401|403)\b|invalid (?:username|password|credentials)|repository not found.*authentication/i.test(text)
-  if (authRequired) return { ok: false, code: 'auth-required', error: text, authRequired: true, ...(result.outputId ? { outputId: result.outputId } : {}) }
+  if (authRequired) return { ok: false, code: 'auth-required', error: `远端认证失败，请检查凭据和仓库访问权限。\n${text}`, authRequired: true, ...(result.outputId ? { outputId: result.outputId } : {}) }
   return { ok: false, code: /\btimed?\s*out\b|\btimeout\b/i.test(text) ? 'timeout' : 'git-failed', error: text, ...(result.outputId ? { outputId: result.outputId } : {}) }
 }
 
@@ -96,7 +96,10 @@ export async function sync(ctx: WriteContext, input: GitSyncInput, signal?: Abor
       if (!Array.isArray(result)) return result
       args = result
     }
-    const result = await ctx.git(args, { readOnly: false, signal, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true' } })
+    const result = await ctx.git(args, { readOnly: false, signal, env: {
+      GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: input.allowInteractiveAuth === true ? 'always' : 'never',
+      GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true'
+    } })
     if (result.ok && !result.cancelled) {
       return { ok: true, data: { op: input.op, summary: sanitizeGitOutput((result.stdout.trim() || result.stderr.trim() || '同步完成')) }, ...(result.outputId ? { outputId: result.outputId } : {}) }
     }

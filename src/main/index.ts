@@ -1044,6 +1044,7 @@ const initMain = async (): Promise<void> => {
     subscriptionManager = createElectronSubscriptionManager()
 
     const knownFile = path.join(app.getPath('userData'), 'git-known-workspaces.json')
+    const legacyAllowedFile = path.join(app.getPath('userData'), 'git-allowed-workspaces.json')
     const pickedWorkspaces = new Map<string, { dir: string; realDir: string }>()
     const addDirs = (dirs: Map<string, string>, values: unknown) => {
       if (!Array.isArray(values)) return
@@ -1051,21 +1052,44 @@ const initMain = async (): Promise<void> => {
         if (typeof dir === 'string' && path.isAbsolute(dir)) dirs.set(sharedPathKey(dir), dir)
       }
     }
-    try {
-      const saved = readJsonFile<unknown>(knownFile, [])
-      if (Array.isArray(saved)) {
-        for (const item of saved) {
-          const dir = typeof item === 'string' ? item : item && typeof item === 'object' && typeof (item as { dir?: unknown }).dir === 'string' ? (item as { dir: string }).dir : ''
-          const recordedReal = item && typeof item === 'object' && typeof (item as { realDir?: unknown }).realDir === 'string' ? (item as { realDir: string }).realDir : ''
-          if (!dir || !path.isAbsolute(dir)) continue
-          try {
-            const currentReal = fs.realpathSync(dir)
-            if (recordedReal && sharedPathKey(currentReal) !== sharedPathKey(recordedReal)) continue
-            pickedWorkspaces.set(sharedPathKey(dir), { dir, realDir: currentReal })
-          } catch {}
-        }
+    const addVerifiedDirs = (dirs: Map<string, string>, values: unknown) => {
+      if (!Array.isArray(values)) return false
+      let found = false
+      for (const dir of values) {
+        if (typeof dir !== 'string' || !path.isAbsolute(dir)) continue
+        try { fs.realpathSync(dir) } catch { continue }
+        dirs.set(sharedPathKey(dir), dir)
+        found = true
       }
-    } catch {}
+      return found
+    }
+    const loadWorkspaceFile = (file: string) => {
+      let saved: unknown
+      try {
+        saved = readJsonFile<unknown>(file, [])
+      } catch { return 0 }
+      if (!Array.isArray(saved)) return 0
+      let accepted = 0
+      for (const item of saved) {
+        const dir = typeof item === 'string' ? item : item?.dir
+        if (typeof dir !== 'string' || !path.isAbsolute(dir)) continue
+        const recordedReal = typeof item === 'string' ? undefined : item.realDir
+        if (recordedReal !== undefined && (typeof recordedReal !== 'string' || !path.isAbsolute(recordedReal))) continue
+        const key = sharedPathKey(dir)
+        if (pickedWorkspaces.has(key)) continue
+        try {
+          const currentReal = fs.realpathSync(dir)
+          if (recordedReal && sharedPathKey(currentReal) !== sharedPathKey(recordedReal)) continue
+          pickedWorkspaces.set(key, { dir, realDir: currentReal })
+          accepted++
+        } catch {}
+      }
+      return accepted
+    }
+    loadWorkspaceFile(knownFile)
+    if (loadWorkspaceFile(legacyAllowedFile) > 0) {
+      try { atomicWriteJson(knownFile, [...pickedWorkspaces.values()]) } catch {}
+    }
     const rememberPickedWorkspace = async (dir: string) => {
       if (!dir || !path.isAbsolute(dir)) return
       try {
@@ -1084,17 +1108,21 @@ const initMain = async (): Promise<void> => {
         } catch {}
       }
       if (mainWindow && !mainWindow.isDestroyed()) {
+        const contents = mainWindow.webContents
+        const script = `(() => {
+          const current = localStorage.getItem('agentdeck:workspace-dir')
+          let recent = []
+          try { recent = JSON.parse(localStorage.getItem('agentdeck:recent-workspaces') || '[]') } catch {}
+          return [current, ...(Array.isArray(recent) ? recent : [])]
+        })()`
+        let isolatedValid = false
         try {
-          const saved = await mainWindow.webContents.executeJavaScriptInIsolatedWorld(1001, [{
-            code: `(() => {
-              const current = localStorage.getItem('agentdeck:workspace-dir')
-              let recent = []
-              try { recent = JSON.parse(localStorage.getItem('agentdeck:recent-workspaces') || '[]') } catch {}
-              return [current, ...(Array.isArray(recent) ? recent : [])]
-            })()`
-          }])
-          addDirs(dirs, saved)
+          const saved = await contents.executeJavaScriptInIsolatedWorld(1001, [{ code: script }])
+          isolatedValid = addVerifiedDirs(dirs, saved)
         } catch {}
+        if (!isolatedValid) {
+          try { addVerifiedDirs(dirs, await contents.executeJavaScript(script)) } catch {}
+        }
       }
       addDirs(dirs, goalStore.list().map(goal => goal.workdir))
       addDirs(dirs, automationStore.list().map(automation => automation.workdir))
