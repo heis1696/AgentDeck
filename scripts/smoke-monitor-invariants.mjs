@@ -25,12 +25,13 @@ const send = (manager, handle, fields = {}) => manager.port.deliver({ kind: 'pro
 test('R1-once', ['identity'], (m) => {
   const { manager, open } = setup(m); let count = 0
   const handle = open({ onEnded: () => count++ })
+  send(manager, handle, { kind: 'terminal', outcome: 'failed', identity: { taskId: 'old' } }); assert.equal(count, 0)
   send(manager, handle, { kind: 'terminal', outcome: 'succeeded' })
   send(manager, handle, { kind: 'terminal', outcome: 'failed' })
   manager.release(handle.monitorId, 'user-stop'); manager.dispose('disposed')
   assert.equal(count, 1); assert.equal(handle.snapshot().end.targetOutcome, 'succeeded')
 })
-test('R2-identity', ['identity'], (m) => {
+test('R2-identity', ['identity', 'revision'], (m) => {
   const { manager, open } = setup(m); const handle = open({ ownerToken: 'owner' })
   for (const identity of [{ taskId: 'other' }, { taskId: 'task', runId: 'old' }, { taskId: 'task', turnId: 'old' }, { taskId: 'task', generation: 2 }]) send(manager, handle, { kind: 'terminal', outcome: 'failed', identity })
   send(manager, handle, { kind: 'terminal', outcome: 'failed', ownerToken: 'wrong' })
@@ -38,10 +39,16 @@ test('R2-identity', ['identity'], (m) => {
   assert.equal(handle.snapshot().lifecycle, 'open')
   send(manager, handle, { kind: 'terminal', outcome: 'succeeded', ownerToken: 'owner' })
   assert.equal(handle.snapshot().end.targetOutcome, 'succeeded')
+  const manual = m.createManualMonitorClock(); const callbacks = []; let offset = 0
+  const clock = { monotonicNow: () => manual.monotonicNow() + offset, wallNow: () => manual.wallNow(), schedule: (delay, callback) => { callbacks.push(callback); return manual.schedule(delay, callback) } }
+  const isolated = setup(m, { clock }); isolated.open({ budgets: { totalMs: 20 } }); const stale = callbacks[0]
+  const successor = isolated.open({ target: { type: 'turn', id: 'successor' }, budgets: { totalMs: 10 } })
+  offset = 100; stale(); assert.equal(successor.snapshot().lifecycle, 'open')
 })
 test('R3-total-cap', ['heartbeat'], (m) => {
   const { manager, clock, open } = setup(m); const handle = open({ budgets: { totalMs: 20, unknownMs: 15 } })
   clock.advance(10); send(manager, handle); clock.advance(9); assert.equal(handle.snapshot().lifecycle, 'open')
+  send(manager, handle, { kind: 'heartbeat' }); assert.equal(handle.snapshot().lastProgressAt, 10)
   clock.advance(1); assert.equal(handle.snapshot().end.reasonCode, 'total-cap')
 })
 test('R4-fingerprint', [], (m) => {
@@ -61,7 +68,7 @@ test('R6-unknown-outcome', ['unknown-dead', 'idle-success'], (m) => {
   assert.equal(handle.snapshot().liveness, 'unknown'); clock.advance(5)
   assert.equal(handle.snapshot().end.exit, 'idle-expired'); assert.equal(handle.snapshot().end.liveness, 'unknown'); assert.equal(handle.snapshot().end.targetOutcome, 'unknown'); assert.equal(manager.markDelivered(handle.monitorId), false)
 })
-test('R7-delivery', ['delivery-running'], (m) => {
+test('R7-delivery', ['delivery-running', 'idle-success'], (m) => {
   const { manager, open } = setup(m); const handle = open()
   assert.equal(manager.markDelivered(handle.monitorId), false)
   manager.settleTarget(handle.monitorId, 'running'); assert.equal(manager.markDelivered(handle.monitorId), false)
@@ -69,6 +76,8 @@ test('R7-delivery', ['delivery-running'], (m) => {
   const bare = new m.Monitor({ monitorId: 'bare', kind: 'turn', hostInstanceId: 'host', identity: { taskId: 'bare' }, target: { type: 'turn', id: 'bare' }, startedAt: 0, authority: 'owner', budgets: {} })
   bare.state.targetOutcome = 'running'; bare.end({ exit: 'released', reasonCode: 'disposed', endedBy: 'caller', evidenceKind: 'none' }, { monotonic: 0, wall: 0 })
   assert.equal(bare.markDelivered(0), false)
+  const expired = setup(m); const waiting = expired.open({ budgets: { unknownMs: 1 } }); expired.clock.advance(1)
+  assert.equal(expired.manager.markDelivered(waiting.monitorId), false)
 })
 test('R8-late', [], (m) => {
   const { manager, clock, open } = setup(m); const handle = open({ budgets: { totalMs: 5 } })
