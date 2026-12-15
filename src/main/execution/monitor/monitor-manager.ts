@@ -56,7 +56,8 @@ export class MonitorManager {
     else entry.monitor.state.traceDropped++
     try { this.options.traceSink?.write(item) } catch (error) { this.error(error) }
   }
-  open(options: MonitorOpenOptions): MonitorHandle | undefined {
+  open(options: MonitorOpenOptions): MonitorHandle | undefined { return this.openRecord(options) }
+  private openRecord(options: MonitorOpenOptions, monitorId?: string): MonitorHandle | undefined {
     const mode = this.modeFor(options.kind)
     if (mode === 'off' || this.disposed) return undefined
     if (mode === 'enforce' && (options.authority ?? 'owner') === 'owner') {
@@ -68,7 +69,7 @@ export class MonitorManager {
     }
     const strategy = options.strategy ?? builtInStrategies[options.kind]
     if (!strategy) throw new Error(`No monitor strategy for ${options.kind}`)
-    const id = this.options.ids?.() ?? `${this.options.hostInstanceId}:${++this.idSequence}`
+    const id = monitorId ?? this.options.ids?.() ?? `${this.options.hostInstanceId}:${++this.idSequence}`
     if (this.entries.has(id)) throw new Error(`Duplicate monitor ID: ${id}`)
     const monitor = new Monitor({ monitorId: id, kind: options.kind, hostInstanceId: this.options.hostInstanceId, identity: options.identity, target: options.target, ownerToken: options.ownerToken, authority: options.authority ?? 'owner', waitsOn: options.waitsOn, budgets: options.budgets ?? {}, startedAt: this.clock.monotonicNow() })
     let resolve!: (end: MonitorEnd) => void
@@ -88,8 +89,8 @@ export class MonitorManager {
     const kind = signal.target?.type ?? (signal.monitorId ? this.entries.get(signal.monitorId)?.monitor.state.kind : undefined) ?? 'turn'
     if (this.modeFor(kind) === 'off' || this.disposed) return
     let entry = signal.monitorId ? this.entries.get(signal.monitorId) : [...this.entries.values()].find((item) => matches(item.monitor.state.identity, signal.identity) && item.monitor.state.kind === kind && (!signal.target || (item.monitor.state.target.type === signal.target.type && item.monitor.state.target.id === signal.target.id && item.monitor.state.target.attempt === signal.target.attempt)))
-    if (!entry && !signal.monitorId && this.modeFor(kind) === 'shadow') {
-      const handle = this.open({ kind, identity: signal.identity, target: signal.target ?? { type: kind, id: signal.identity.taskId }, authority: 'observer', ownerToken: signal.ownerToken })
+    if (!entry && this.modeFor(kind) === 'shadow') {
+      const handle = this.openRecord({ kind, identity: signal.identity, target: signal.target ?? { type: kind, id: signal.identity.taskId }, authority: 'observer', ownerToken: signal.ownerToken }, signal.monitorId)
       if (handle) entry = this.entries.get(handle.monitorId)
     }
     if (!entry) return

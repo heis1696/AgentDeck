@@ -112,6 +112,8 @@ test('shadow-lazy-verdict', [], (m) => {
   manager.open({ kind: 'turn', identity: { taskId: 'other' }, target: { type: 'turn', id: 'other' }, budgets: { totalMs: 1, heartbeatMs: 1 }, onEnded: () => ended++, onHeartbeat: () => ended++ })
   const identity = { taskId: 'lazy' }; const target = { type: 'turn', id: 'lazy' }
   manager.port.deliver({ kind: 'control', control: 'armed', identity, target }); assert.equal(manager.list().length, 2)
+  manager.port.deliver({ kind: 'control', control: 'armed', identity: { taskId: 'directed' }, monitorId: 'directed-monitor' })
+  assert.equal(manager.get('directed-monitor').authority, 'observer')
   manager.port.deliver({ kind: 'verdict', identity, target, verdict: { exit: 'idle-expired', reasonCode: 'idle-budget' } })
   assert.equal(manager.findByIdentity(identity)[0].end.exit, 'idle-expired'); clock.advance(100)
   assert.equal(clock.scheduleCount, 0); assert.equal(ended, 0); assert.equal(manager.isIdle(), true)
