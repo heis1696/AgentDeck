@@ -1,0 +1,1289 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AgentDeck 开屏合成预览原型 · 极光指挥甲板 (Aurora Command Deck)</title>
+  <style>
+    :root, [data-theme="dark"] {
+      color-scheme: dark;
+      --app-shell: #070709;
+      --bg: #0b0b0e;
+      --bg-raised: #111115;
+      --bg-hover: #1b1b22;
+      --bg-inset: #09090c;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --text: #f3f4f7;
+      --text-dim: #9ca3b3;
+      --text-faint: #6b7282;
+      --accent: #748ffc;
+      --accent-soft: rgba(116, 143, 252, 0.15);
+      --teal: #2dd4bf;
+      --teal-fg: #5eead4;
+      --violet: #a78bfa;
+      --amber: #f59e0b;
+      --done: #34d399;
+      --cta-bg: linear-gradient(180deg, #5c72f5 0%, #4a5ee6 100%);
+      --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      --font-mono: "Cascadia Code", "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
+    }
+
+    [data-theme="light"] {
+      color-scheme: light;
+      --app-shell: #efefe9;
+      --bg: #fafaf7;
+      --bg-raised: #ffffff;
+      --bg-hover: #f0f0ea;
+      --bg-inset: #f2f2ed;
+      --border: rgba(22, 22, 26, 0.09);
+      --border-strong: rgba(22, 22, 26, 0.18);
+      --text: #18181b;
+      --text-dim: #52535e;
+      --text-faint: #848694;
+      --accent: #4c6ef5;
+      --accent-soft: rgba(76, 110, 245, 0.12);
+      --teal: #0d9488;
+      --teal-fg: #0f766e;
+      --violet: #7c3aed;
+      --amber: #d97706;
+      --done: #059669;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: #070709;
+      font-family: var(--font-ui);
+      color: var(--text);
+      -webkit-font-smoothing: antialiased;
+      user-select: none;
+    }
+
+    /* =========================================================================
+       LAYER 0 · 模拟真实 AgentDeck 工作台（验证从开屏无痕推镜揭幕到工作台的质感）
+       ========================================================================= */
+    .mock-app {
+      position: fixed; inset: 0;
+      display: flex; flex-direction: column;
+      background: var(--app-shell);
+      transform: scale(0.972);
+      opacity: 0.4;
+      filter: blur(8px);
+      transition: transform 0.9s cubic-bezier(0.16, 1, 0.3, 1),
+                  opacity 0.75s ease,
+                  filter 0.85s cubic-bezier(0.16, 1, 0.3, 1);
+      will-change: transform, opacity, filter;
+    }
+    .mock-app.revealed {
+      transform: scale(1);
+      opacity: 1;
+      filter: blur(0);
+    }
+
+    .mock-titlebar {
+      height: 38px; flex-shrink: 0;
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 14px;
+      background: var(--app-shell);
+      border-bottom: 1px solid var(--border);
+    }
+    .mock-brand { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; }
+    .mock-brand-mark {
+      width: 22px; height: 22px; border-radius: 6px;
+      background: var(--cta-bg); color: #fff;
+      display: grid; place-items: center; font-size: 12px; font-weight: 700;
+      box-shadow: inset 0 1px 0 rgba(255,255,255,0.22);
+    }
+    .mock-cmd {
+      height: 25px; width: 290px; border-radius: 7px;
+      background: var(--bg-raised); border: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 10px; font-size: 12px; color: var(--text-faint);
+    }
+    .mock-cmd kbd {
+      font-family: var(--font-mono); font-size: 10px;
+      padding: 1px 5px; border-radius: 4px;
+      background: var(--bg-hover); color: var(--text-dim);
+      border: 1px solid var(--border);
+    }
+    .mock-body { flex: 1; display: flex; min-height: 0; }
+    .mock-rail {
+      width: 56px; flex-shrink: 0;
+      background: var(--app-shell); border-right: 1px solid var(--border);
+      display: flex; flex-direction: column; align-items: center;
+      padding: 10px 0; gap: 8px;
+    }
+    .rail-plus {
+      width: 34px; height: 34px; border-radius: 9px;
+      background: var(--cta-bg); color: #fff;
+      display: grid; place-items: center; font-size: 18px; font-weight: 400;
+      margin-bottom: 4px;
+    }
+    .rail-item {
+      width: 38px; height: 38px; border-radius: 9px;
+      display: grid; place-items: center;
+      color: var(--text-dim); font-size: 11px; position: relative;
+      border: 1px solid transparent;
+    }
+    .rail-item.active {
+      background: var(--accent-soft);
+      border-color: rgba(116, 143, 252, 0.28);
+      color: var(--accent);
+    }
+    .rail-dot {
+      position: absolute; top: 6px; right: 6px;
+      width: 6px; height: 6px; border-radius: 50%;
+      background: var(--teal);
+      box-shadow: 0 0 8px rgba(45, 212, 191, 0.8);
+    }
+    .mock-main {
+      flex: 1; background: var(--bg);
+      padding: 24px 32px; overflow: hidden;
+      display: flex; flex-direction: column; gap: 18px;
+    }
+    .mock-page-head {
+      display: flex; align-items: center; justify-content: space-between;
+      border-bottom: 1px solid var(--border); padding-bottom: 14px;
+    }
+    .mock-page-head h1 { font-size: 17px; font-weight: 600; display: flex; align-items: center; gap: 10px; }
+    .mock-pill {
+      font-size: 11px; font-weight: 500; padding: 3px 9px; border-radius: 999px;
+      background: rgba(45, 212, 191, 0.14); color: var(--teal-fg);
+      border: 1px solid rgba(45, 212, 191, 0.26);
+    }
+    .mock-grid {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px;
+    }
+    .mock-col {
+      background: var(--bg-raised); border: 1px solid var(--border);
+      border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 10px;
+    }
+    .mock-col-head {
+      font-size: 12px; font-weight: 600; color: var(--text-dim);
+      display: flex; justify-content: space-between; align-items: center;
+    }
+    .mock-card {
+      background: var(--bg-inset); border: 1px solid var(--border);
+      border-radius: 9px; padding: 12px; display: flex; flex-direction: column; gap: 7px;
+      position: relative;
+    }
+    .mock-card.running {
+      border-color: rgba(45, 212, 191, 0.34);
+      box-shadow: 0 0 18px rgba(45, 212, 191, 0.08);
+    }
+    .mock-card b { font-size: 13px; font-weight: 600; }
+    .mock-card p { font-size: 12px; color: var(--text-dim); line-height: 1.5; }
+    .mock-tags { display: flex; gap: 6px; flex-wrap: wrap; }
+    .mock-tag {
+      font-size: 10.5px; padding: 2px 7px; border-radius: 5px;
+      background: var(--bg-hover); color: var(--text-dim);
+      border: 1px solid var(--border); font-family: var(--font-mono);
+    }
+    .mock-tag.run { background: rgba(45, 212, 191, 0.14); color: var(--teal-fg); border-color: rgba(45, 212, 191, 0.28); }
+    .mock-tag.accent { background: var(--accent-soft); color: var(--accent); border-color: rgba(116, 143, 252, 0.26); }
+
+    .mock-replay-banner {
+      margin-top: auto;
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 12px 16px; border-radius: 10px;
+      background: var(--bg-raised); border: 1px dashed var(--border-strong);
+      font-size: 12.5px; color: var(--text-dim);
+    }
+    .mock-replay-banner button {
+      padding: 6px 14px; border-radius: 7px; border: 1px solid rgba(255,255,255,0.16);
+      background: var(--cta-bg); color: #fff; font-size: 12px; font-weight: 600;
+      cursor: pointer;
+    }
+
+    /* =========================================================================
+       LAYER 1 + 2 · AURORA COMMAND DECK 开屏核心层（可直接移植至 index.html）
+       ========================================================================= */
+    #splash {
+      position: fixed; inset: 0; z-index: 1000;
+      background: #070709;
+      display: flex; align-items: center; justify-content: center;
+      overflow: hidden;
+      cursor: pointer;
+      opacity: 1;
+      transform: scale(1);
+      filter: blur(0px);
+      transition:
+        opacity 0.72s cubic-bezier(0.22, 1, 0.36, 1),
+        transform 0.82s cubic-bezier(0.22, 1, 0.36, 1),
+        filter 0.72s cubic-bezier(0.22, 1, 0.36, 1);
+      will-change: opacity, transform, filter;
+    }
+
+    #splash.splash-revealing {
+      opacity: 0;
+      transform: scale(1.065);
+      filter: blur(10px);
+      pointer-events: none;
+    }
+    #splash.splash-hidden {
+      display: none;
+    }
+
+    /* 视频基底 & 程序化极光画布 */
+    #splash-canvas,
+    #splash-video {
+      position: absolute; inset: 0;
+      width: 100%; height: 100%;
+      object-fit: cover;
+      pointer-events: none;
+    }
+    #splash-video {
+      opacity: 0;
+      transition: opacity 0.35s ease;
+    }
+    #splash.use-video #splash-video { opacity: 1; }
+    #splash.use-video #splash-canvas { opacity: 0.28; mix-blend-mode: screen; }
+
+    /* 四周极暗暗角融合层：确保任何外部视频边缘都自然融入 #070709 无切边 */
+    .splash-vignette {
+      position: absolute; inset: 0; pointer-events: none;
+      background:
+        radial-gradient(ellipse 68% 64% at 50% 48%, rgba(7, 7, 9, 0.06) 0%, rgba(7, 7, 9, 0.56) 66%, rgba(7, 7, 9, 0.94) 100%),
+        linear-gradient(180deg, rgba(7, 7, 9, 0.45) 0%, transparent 18%, transparent 78%, rgba(7, 7, 9, 0.78) 100%);
+    }
+
+    /* 高潮变形宽银幕水平光束（Climax Anamorphic Flare） */
+    .splash-flare {
+      position: absolute; left: 50%; top: 46%;
+      width: 110vmax; height: 2px;
+      transform: translate(-50%, -50%) scaleX(0.06);
+      background: linear-gradient(90deg,
+        transparent 0%,
+        rgba(116, 143, 252, 0.08) 20%,
+        rgba(116, 143, 252, 0.72) 42%,
+        rgba(232, 248, 255, 0.98) 50%,
+        rgba(45, 212, 191, 0.78) 58%,
+        rgba(45, 212, 191, 0.08) 80%,
+        transparent 100%);
+      box-shadow: 0 0 28px 4px rgba(45, 212, 191, 0.45), 0 0 60px 8px rgba(116, 143, 252, 0.35);
+      opacity: 0;
+      pointer-events: none;
+    }
+    #splash.phase-climax .splash-flare {
+      animation: anamorphicFlare 1.25s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+    }
+    @keyframes anamorphicFlare {
+      0%   { opacity: 0; transform: translate(-50%, -50%) scaleX(0.04); }
+      18%  { opacity: 0.95; transform: translate(-50%, -50%) scaleX(0.82); }
+      55%  { opacity: 0.42; transform: translate(-50%, -50%) scaleX(1.08); }
+      100% { opacity: 0; transform: translate(-50%, -50%) scaleX(1.22); }
+    }
+
+    /* 高潮径向冲击波双环 */
+    .splash-shockwave {
+      position: absolute; left: 50%; top: 46%;
+      width: 120px; height: 120px; border-radius: 50%;
+      transform: translate(-50%, -50%) scale(0.35);
+      border: 1.5px solid rgba(94, 234, 212, 0.85);
+      box-shadow:
+        0 0 32px rgba(45, 212, 191, 0.48),
+        inset 0 0 26px rgba(116, 143, 252, 0.36);
+      opacity: 0; pointer-events: none;
+    }
+    .splash-shockwave.ring-2 {
+      border-color: rgba(116, 143, 252, 0.65);
+      border-width: 1px;
+    }
+    #splash.phase-climax .splash-shockwave.ring-1 {
+      animation: shockRing 1.35s cubic-bezier(0.12, 0.85, 0.22, 1) forwards;
+    }
+    #splash.phase-climax .splash-shockwave.ring-2 {
+      animation: shockRing 1.55s cubic-bezier(0.12, 0.85, 0.22, 1) 0.12s forwards;
+    }
+    @keyframes shockRing {
+      0%   { opacity: 0; transform: translate(-50%, -50%) scale(0.45); }
+      14%  { opacity: 0.92; }
+      100% { opacity: 0; transform: translate(-50%, -50%) scale(11.5); }
+    }
+
+    /* 品牌主体舞台（居中偏上 4%，预留下方遥测条呼吸空间） */
+    .splash-stage {
+      position: relative; z-index: 3;
+      display: flex; flex-direction: column; align-items: center;
+      transform: translateY(-2.5vh);
+      pointer-events: none;
+    }
+
+    /* 定制矢量舰桥徽标 */
+    .emblem-wrap {
+      position: relative;
+      width: 98px; height: 98px;
+      display: grid; place-items: center;
+      margin-bottom: 22px;
+      opacity: 0;
+      transform: scale(0.86);
+      transition: opacity 0.7s ease, transform 1.1s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    #splash.phase-awaken .emblem-wrap,
+    #splash.phase-climax .emblem-wrap {
+      opacity: 1;
+      transform: scale(1);
+    }
+    .emblem-halo {
+      position: absolute; inset: -24px; border-radius: 50%;
+      background: radial-gradient(circle, rgba(116, 143, 252, 0.26) 0%, rgba(45, 212, 191, 0.14) 38%, transparent 72%);
+      opacity: 0; transform: scale(0.7);
+      transition: opacity 0.8s ease, transform 0.9s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    #splash.phase-climax .emblem-halo {
+      opacity: 1; transform: scale(1.18);
+      animation: haloBreathe 2.8s ease-in-out 0.8s infinite;
+    }
+    @keyframes haloBreathe {
+      0%, 100% { opacity: 0.88; transform: scale(1.14); }
+      50%      { opacity: 0.52; transform: scale(1.04); }
+    }
+
+    .emblem-svg {
+      width: 92px; height: 92px;
+      overflow: visible;
+      filter: drop-shadow(0 0 18px rgba(116, 143, 252, 0.25));
+      transition: filter 0.6s ease;
+    }
+    #splash.phase-climax .emblem-svg {
+      filter: drop-shadow(0 0 24px rgba(45, 212, 191, 0.48)) drop-shadow(0 0 42px rgba(116, 143, 252, 0.36));
+    }
+
+    .emblem-orbit {
+      stroke-dasharray: 270;
+      stroke-dashoffset: 270;
+      transition: stroke-dashoffset 1.45s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    #splash.phase-awaken .emblem-orbit,
+    #splash.phase-climax .emblem-orbit {
+      stroke-dashoffset: 0;
+    }
+    .emblem-frame {
+      stroke-dasharray: 220;
+      stroke-dashoffset: 220;
+      transition: stroke-dashoffset 1.25s cubic-bezier(0.22, 1, 0.36, 1) 0.18s;
+    }
+    #splash.phase-awaken .emblem-frame,
+    #splash.phase-climax .emblem-frame {
+      stroke-dashoffset: 0;
+    }
+    .emblem-chevron {
+      stroke-dasharray: 160;
+      stroke-dashoffset: 160;
+      fill-opacity: 0;
+      transition: stroke-dashoffset 1.05s cubic-bezier(0.16, 1, 0.3, 1) 0.38s, fill-opacity 0.55s ease 0.1s;
+    }
+    #splash.phase-awaken .emblem-chevron,
+    #splash.phase-climax .emblem-chevron {
+      stroke-dashoffset: 0;
+    }
+    #splash.phase-climax .emblem-chevron {
+      fill-opacity: 1;
+    }
+    .emblem-core {
+      opacity: 0.22;
+      transform-origin: 48px 56px;
+      transform: scale(0.6);
+      transition: opacity 0.45s ease, transform 0.65s cubic-bezier(0.16, 1, 0.3, 1);
+    }
+    #splash.phase-climax .emblem-core {
+      opacity: 1;
+      transform: scale(1);
+    }
+
+    /* 主标题：字距收敛 + 金属微光掠影 */
+    .brand-title-wrap {
+      position: relative;
+      display: inline-block;
+      overflow: hidden;
+      padding: 4px 12px;
+    }
+    .brand-title {
+      font-size: clamp(32px, 4.4vw, 46px);
+      font-weight: 700;
+      letter-spacing: 0.42em;
+      text-indent: 0.42em;
+      line-height: 1.15;
+      color: #f3f6fc;
+      opacity: 0;
+      transform: translateY(10px);
+      text-shadow: 0 4px 32px rgba(7, 7, 9, 0.9);
+      background: linear-gradient(115deg, #d8e1ff 0%, #ffffff 42%, #8ef6e7 78%, #9fb4ff 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      -webkit-text-fill-color: transparent;
+      transition:
+        opacity 0.85s ease 0.35s,
+        transform 1.05s cubic-bezier(0.16, 1, 0.3, 1) 0.35s,
+        letter-spacing 1.25s cubic-bezier(0.16, 1, 0.3, 1) 0.35s,
+        text-indent 1.25s cubic-bezier(0.16, 1, 0.3, 1) 0.35s;
+    }
+    #splash.phase-awaken .brand-title,
+    #splash.phase-climax .brand-title {
+      opacity: 1;
+      transform: translateY(0);
+      letter-spacing: 0.20em;
+      text-indent: 0.20em;
+    }
+    #splash.phase-climax .brand-title {
+      filter: drop-shadow(0 0 22px rgba(116, 143, 252, 0.35)) drop-shadow(0 0 12px rgba(45, 212, 191, 0.28));
+    }
+
+    /* 扫光高光带 */
+    .brand-shimmer {
+      position: absolute; inset: 0;
+      background: linear-gradient(108deg, transparent 30%, rgba(255, 255, 255, 0.55) 49%, rgba(94, 234, 212, 0.65) 53%, transparent 70%);
+      transform: translateX(-130%);
+      mix-blend-mode: overlay;
+      pointer-events: none;
+    }
+    #splash.phase-climax .brand-shimmer {
+      animation: shimmerSweep 1.1s cubic-bezier(0.22, 1, 0.36, 1) 0.05s forwards;
+    }
+    @keyframes shimmerSweep {
+      0%   { transform: translateX(-130%); }
+      100% { transform: translateX(130%); }
+    }
+
+    /* 副标题 + 细激光分割线 */
+    .brand-divider {
+      width: 0px; height: 1px;
+      margin: 12px 0 13px;
+      background: linear-gradient(90deg, transparent, rgba(116, 143, 252, 0.72), rgba(45, 212, 191, 0.85), transparent);
+      opacity: 0;
+      transition: width 1.05s cubic-bezier(0.16, 1, 0.3, 1) 0.55s, opacity 0.6s ease 0.55s;
+    }
+    #splash.phase-awaken .brand-divider,
+    #splash.phase-climax .brand-divider {
+      width: 220px; opacity: 1;
+    }
+    #splash.phase-climax .brand-divider {
+      width: 280px;
+      box-shadow: 0 0 12px rgba(45, 212, 191, 0.45);
+    }
+
+    .brand-sub {
+      display: flex; align-items: center; gap: 10px;
+      font-size: 12.5px; font-weight: 500;
+      letter-spacing: 0.34em; text-indent: 0.34em;
+      color: rgba(214, 224, 240, 0.74);
+      opacity: 0; transform: translateY(6px);
+      transition: opacity 0.75s ease 0.72s, transform 0.85s cubic-bezier(0.16, 1, 0.3, 1) 0.72s;
+      text-shadow: 0 2px 14px rgba(7, 7, 9, 0.95);
+    }
+    #splash.phase-awaken .brand-sub,
+    #splash.phase-climax .brand-sub {
+      opacity: 1; transform: translateY(0);
+    }
+    .brand-sub-en {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      letter-spacing: 0.24em; text-indent: 0.24em;
+      color: rgba(156, 174, 206, 0.52);
+      margin-top: 6px;
+      opacity: 0;
+      transition: opacity 0.7s ease 0.9s;
+    }
+    #splash.phase-awaken .brand-sub-en,
+    #splash.phase-climax .brand-sub-en {
+      opacity: 1;
+    }
+
+    /* 底部极简真实遥测轨道（非花哨假进度条） */
+    .splash-telemetry {
+      position: absolute; bottom: 34px; left: 50%; transform: translateX(-50%);
+      z-index: 4;
+      display: flex; flex-direction: column; align-items: center; gap: 9px;
+      pointer-events: none;
+      opacity: 0; transition: opacity 0.6s ease 0.45s;
+    }
+    #splash.phase-awaken .splash-telemetry,
+    #splash.phase-climax .splash-telemetry { opacity: 1; }
+
+    .telemetry-track {
+      width: 186px; height: 2px; border-radius: 2px;
+      background: rgba(255, 255, 255, 0.08);
+      overflow: hidden; position: relative;
+    }
+    .telemetry-fill {
+      height: 100%; width: 0%;
+      background: linear-gradient(90deg, #748ffc 0%, #2dd4bf 100%);
+      box-shadow: 0 0 10px rgba(45, 212, 191, 0.75);
+      transition: width 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+    .telemetry-row {
+      display: flex; align-items: center; gap: 8px;
+      font-family: var(--font-mono); font-size: 11px;
+      color: rgba(190, 202, 224, 0.62);
+      letter-spacing: 0.04em;
+    }
+    .telemetry-dot {
+      width: 6px; height: 6px; border-radius: 50%;
+      background: #2dd4bf;
+      box-shadow: 0 0 10px rgba(45, 212, 191, 0.9);
+      animation: dotPulse 1.1s ease-in-out infinite;
+    }
+    @keyframes dotPulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.75); }
+    }
+
+    /* 跳出提示 */
+    .splash-skip {
+      position: absolute; right: 24px; bottom: 22px; z-index: 4;
+      font-size: 11px; color: rgba(180, 192, 214, 0.42);
+      letter-spacing: 0.06em;
+      padding: 5px 10px; border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.07);
+      background: rgba(12, 13, 18, 0.45);
+      backdrop-filter: blur(8px);
+      opacity: 0; transition: opacity 0.6s ease 0.75s, color 0.2s ease, border-color 0.2s ease;
+    }
+    #splash.phase-awaken .splash-skip,
+    #splash.phase-climax .splash-skip { opacity: 1; }
+    #splash:hover .splash-skip { color: rgba(226, 234, 248, 0.78); border-color: rgba(255, 255, 255, 0.16); }
+
+    /* 拖拽导入视频高亮遮罩 */
+    .drop-overlay {
+      position: fixed; inset: 18px; z-index: 3000;
+      border-radius: 18px;
+      border: 2px dashed rgba(45, 212, 191, 0.75);
+      background: rgba(7, 10, 16, 0.82);
+      backdrop-filter: blur(10px);
+      display: none; flex-direction: column; align-items: center; justify-content: center; gap: 10px;
+      color: #e8f4f8; pointer-events: none;
+    }
+    .drop-overlay.active { display: flex; }
+    .drop-overlay b { font-size: 18px; letter-spacing: 0.06em; }
+    .drop-overlay span { font-size: 13px; color: #9ca3b3; }
+
+    /* =========================================================================
+       STUDIO 调试控制台（仅预览原型使用 · 按 H 键彻底隐藏进入纯净影院模式）
+       ========================================================================= */
+    .studio-dock {
+      position: fixed; top: 14px; right: 14px; z-index: 2000;
+      width: 318px;
+      background: rgba(14, 15, 20, 0.84);
+      backdrop-filter: blur(16px);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 13px;
+      padding: 12px 14px;
+      box-shadow: 0 18px 46px rgba(0, 0, 0, 0.55);
+      color: #e8ecf5;
+      font-size: 12px;
+      display: flex; flex-direction: column; gap: 10px;
+      transition: opacity 0.25s ease, transform 0.25s ease;
+    }
+    .studio-dock.hidden { opacity: 0; pointer-events: none; transform: translateY(-8px); }
+    .studio-head {
+      display: flex; align-items: center; justify-content: space-between;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      padding-bottom: 8px;
+    }
+    .studio-head strong { font-size: 12.5px; display: flex; align-items: center; gap: 7px; }
+    .studio-badge {
+      font-family: var(--font-mono); font-size: 10px; padding: 2px 6px; border-radius: 5px;
+      background: rgba(45, 212, 191, 0.14); color: #5eead4; border: 1px solid rgba(45, 212, 191, 0.28);
+    }
+    .studio-status {
+      font-family: var(--font-mono); font-size: 10.5px; color: #9ca3b3;
+      display: flex; justify-content: space-between; align-items: center;
+      background: rgba(255, 255, 255, 0.04); padding: 5px 8px; border-radius: 7px;
+    }
+    .studio-row { display: flex; gap: 6px; flex-wrap: wrap; }
+    .s-btn {
+      flex: 1; min-width: 78px;
+      height: 29px; padding: 0 9px; border-radius: 7px;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      background: rgba(255, 255, 255, 0.05);
+      color: #e4e9f2; font-size: 11.5px; font-weight: 500;
+      cursor: pointer; transition: background 0.15s ease, border-color 0.15s ease;
+      white-space: nowrap;
+    }
+    .s-btn:hover { background: rgba(255, 255, 255, 0.1); border-color: rgba(255, 255, 255, 0.22); }
+    .s-btn.primary {
+      background: linear-gradient(180deg, #5c72f5 0%, #4a5ee6 100%);
+      border-color: rgba(255, 255, 255, 0.18); color: #fff; font-weight: 600;
+    }
+    .s-btn.active {
+      background: rgba(116, 143, 252, 0.2);
+      border-color: rgba(116, 143, 252, 0.55);
+      color: #b4c5ff;
+    }
+    .studio-field { display: flex; flex-direction: column; gap: 5px; }
+    .studio-field label {
+      display: flex; justify-content: space-between;
+      font-size: 11px; color: #9ca3b3;
+    }
+    .studio-field input[type="range"] { width: 100%; accent-color: #2dd4bf; }
+    .studio-hint {
+      font-size: 10.5px; color: #7e8799; line-height: 1.45;
+      border-top: 1px solid rgba(255, 255, 255, 0.07); padding-top: 7px;
+    }
+    .studio-pill-btn {
+      position: fixed; top: 14px; right: 14px; z-index: 1999;
+      padding: 6px 11px; border-radius: 999px;
+      background: rgba(14, 15, 20, 0.72); border: 1px solid rgba(255, 255, 255, 0.12);
+      color: #b8c2d8; font-size: 11px; cursor: pointer; display: none;
+    }
+    .studio-pill-btn.visible { display: block; }
+  </style>
+</head>
+<body>
+  <!-- =======================================================================
+       LAYER 0: 模拟 AgentDeck 主工作台（测试无缝揭幕转场效果）
+       ======================================================================= -->
+  <div class="mock-app" id="mockApp">
+    <header class="mock-titlebar">
+      <div class="mock-brand">
+        <span class="mock-brand-mark">A</span>
+        <span>AgentDeck</span>
+      </div>
+      <div class="mock-cmd">
+        <span>搜索任务、Issue 或命令…</span>
+        <kbd>Ctrl+K</kbd>
+      </div>
+      <div style="width:86px"></div>
+    </header>
+    <div class="mock-body">
+      <aside class="mock-rail">
+        <div class="rail-plus">+</div>
+        <div class="rail-item active">台<span class="rail-dot"></span></div>
+        <div class="rail-item">板</div>
+        <div class="rail-item">区</div>
+        <div class="rail-item">Git</div>
+        <div class="rail-item">队</div>
+        <div class="rail-item">自</div>
+        <div class="rail-item">扩</div>
+      </aside>
+      <main class="mock-main">
+        <div class="mock-page-head">
+          <h1>指挥甲板 · 工作台 <span class="mock-pill">● 2 个智能体并行中</span></h1>
+          <span style="font-size:12px;color:var(--text-faint)">Obsidian Studio · 揭幕衔接验证层</span>
+        </div>
+        <div class="mock-grid">
+          <div class="mock-col">
+            <div class="mock-col-head"><span>运行中</span><span>2</span></div>
+            <div class="mock-card running">
+              <b>AD-142 · 自动化剧本与智能值班引擎</b>
+              <p>领队「N基米」已并行派发主进程变动门控与 UI 运行历史面板，预计 2 分钟合入。</p>
+              <div class="mock-tags"><span class="mock-tag run">运行中 · 2 队员</span><span class="mock-tag">agy</span></div>
+            </div>
+            <div class="mock-card running">
+              <b>AD-143 · 能力资产中心 6 后端矩阵</b>
+              <p>正在校验 skills.sh 在线搜索与全 6 后端配置同步器。</p>
+              <div class="mock-tags"><span class="mock-tag run">运行中</span><span class="mock-tag">codex</span></div>
+            </div>
+          </div>
+          <div class="mock-col">
+            <div class="mock-col-head"><span>待复核</span><span>1</span></div>
+            <div class="mock-card">
+              <b>AD-141 · 极光指挥甲板开屏合成层</b>
+              <p>双层合成时序与解码器零泄漏探针已准备完毕，等待接入电影级视频底片。</p>
+              <div class="mock-tags"><span class="mock-tag accent">视觉原型已就绪</span><span class="mock-tag">renderer</span></div>
+            </div>
+          </div>
+          <div class="mock-col">
+            <div class="mock-col-head"><span>最近完成</span><span>1</span></div>
+            <div class="mock-card">
+              <b>AD-138 · 内置 Git 工作台阶段 3</b>
+              <p>行级暂存、双引用对比、Blame 与多仓批量巡检已发布 v0.41.0。</p>
+              <div class="mock-tags"><span class="mock-tag">v0.41.0</span><span class="mock-tag">merged</span></div>
+            </div>
+          </div>
+        </div>
+        <div class="mock-replay-banner">
+          <span>开屏已无缝揭幕进入工作台（点击下方按钮或按 <b>R</b> 键随时重播，或直接把你的新视频拖进窗口合成）。</span>
+          <button type="button" id="bannerReplayBtn">↻ 重播开屏动画 (R)</button>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- =======================================================================
+       LAYER 1 + 2: 极光指挥甲板开屏层（Aurora Command Deck）
+       ======================================================================= -->
+  <div id="splash" role="presentation" title="点击或按 Esc / Space 跳过开屏">
+    <canvas id="splash-canvas"></canvas>
+    <video id="splash-video" muted playsinline preload="auto"></video>
+    <div class="splash-vignette"></div>
+    <div class="splash-flare"></div>
+    <div class="splash-shockwave ring-1"></div>
+    <div class="splash-shockwave ring-2"></div>
+
+    <div class="splash-stage">
+      <div class="emblem-wrap">
+        <div class="emblem-halo"></div>
+        <!-- 定制 AgentDeck 精密几何舰桥徽标（纯矢量 60fps 激光描边 + 核心点燃） -->
+        <svg class="emblem-svg" viewBox="0 0 96 96" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+          <defs>
+            <linearGradient id="adArc" x1="12" y1="14" x2="84" y2="82" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#8ca4ff" />
+              <stop offset="52%" stop-color="#748ffc" />
+              <stop offset="100%" stop-color="#2dd4bf" />
+            </linearGradient>
+            <linearGradient id="adFill" x1="28" y1="22" x2="68" y2="74" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#eef2ff" stop-opacity="0.96" />
+              <stop offset="58%" stop-color="#a8beff" stop-opacity="0.92" />
+              <stop offset="100%" stop-color="#5eead4" stop-opacity="0.96" />
+            </linearGradient>
+            <radialGradient id="adCore" cx="50%" cy="50%" r="50%">
+              <stop offset="0%" stop-color="#ffffff" />
+              <stop offset="45%" stop-color="#5eead4" />
+              <stop offset="100%" stop-color="#748ffc" stop-opacity="0" />
+            </radialGradient>
+          </defs>
+          <!-- 外轨精密仪表弧 -->
+          <circle class="emblem-orbit" cx="48" cy="48" r="42" stroke="url(#adArc)" stroke-width="1.15" stroke-opacity="0.72" />
+          <!-- 精密切角六边甲板外框 -->
+          <polygon class="emblem-frame" points="48,11 79,28.5 79,67.5 48,85 17,67.5 17,28.5"
+            stroke="url(#adArc)" stroke-width="1.5" stroke-linejoin="round" fill="rgba(12,14,22,0.48)" />
+          <!-- 舰桥 A 字锐利折翼 -->
+          <path class="emblem-chevron"
+            d="M48 23 L68 67 L58.5 67 L48 43.2 L37.5 67 L28 67 Z"
+            stroke="url(#adArc)" stroke-width="1.5" stroke-linejoin="round" fill="url(#adFill)" />
+          <!-- 甲板核心电弧能量晶核 -->
+          <g class="emblem-core">
+            <polygon points="48,50 56,57.5 48,65 40,57.5" fill="url(#adCore)" />
+            <circle cx="48" cy="57.5" r="3.2" fill="#ffffff" />
+          </g>
+        </svg>
+      </div>
+
+      <div class="brand-title-wrap">
+        <div class="brand-title">AgentDeck</div>
+        <div class="brand-shimmer"></div>
+      </div>
+      <div class="brand-divider"></div>
+      <div class="brand-sub">多智能体协同指挥台</div>
+      <div class="brand-sub-en">MULTI-AGENT COMMAND DECK</div>
+    </div>
+
+    <div class="splash-telemetry">
+      <div class="telemetry-track"><div class="telemetry-fill" id="telemetryFill"></div></div>
+      <div class="telemetry-row">
+        <span class="telemetry-dot"></span>
+        <span id="telemetryText">01 / 挂载本地编排引擎…</span>
+      </div>
+    </div>
+
+    <div class="splash-skip">点击或按 Esc / Space 跳过</div>
+  </div>
+
+  <!-- 拖拽提示层 -->
+  <div class="drop-overlay" id="dropOverlay">
+    <b>松开即可合成预览你的 AI 开屏视频</b>
+    <span>支持 .mp4 / .webm（自动叠加极光指挥甲板矢量徽标、光学标题与揭幕转场）</span>
+  </div>
+
+  <!-- =======================================================================
+       STUDIO 调试浮窗（按 H 隐藏，方便纯净预览或拖入自己生成的视频调高潮卡点）
+       ======================================================================= -->
+  <button type="button" class="studio-pill-btn" id="studioShowBtn">⚙ 展开预览控制台 (H)</button>
+  <aside class="studio-dock" id="studioDock" aria-label="开屏合成预览控制台">
+    <div class="studio-head">
+      <strong>Aurora 开屏合成台 <span class="studio-badge">v1 原型</span></strong>
+      <button type="button" class="s-btn" style="flex:0;min-width:auto;height:24px;padding:0 8px" id="hideDockBtn" title="按 H 键切换">隐藏 (H)</button>
+    </div>
+
+    <div class="studio-status">
+      <span id="sourceLabel">基底：程序化极光示范</span>
+      <span id="clockLabel">t = 0.00s</span>
+    </div>
+
+    <div class="studio-row">
+      <button type="button" class="s-btn primary" id="replayBtn">↻ 重播 (R)</button>
+      <button type="button" class="s-btn" id="pickVideoBtn">导入我的视频…</button>
+      <input type="file" id="videoFileInput" accept="video/mp4,video/webm,video/*" hidden />
+    </div>
+
+    <div class="studio-row">
+      <button type="button" class="s-btn active" id="srcProceduralBtn">程序化示范</button>
+      <button type="button" class="s-btn" id="srcExistingBtn">对比现存 splash.mp4</button>
+    </div>
+
+    <div class="studio-row">
+      <button type="button" class="s-btn active" data-mode="full">完整 (2.9s)</button>
+      <button type="button" class="s-btn" data-mode="fast">极速 (0.9s)</button>
+      <button type="button" class="s-btn" data-mode="slow">慢数据等待</button>
+    </div>
+
+    <div class="studio-field">
+      <label>
+        <span>视频高潮卡点（Climax Beat）</span>
+        <span id="climaxVal" style="font-family:var(--font-mono);color:#5eead4">2.35s</span>
+      </label>
+      <input type="range" id="climaxRange" min="1.0" max="3.8" step="0.05" value="2.35" />
+    </div>
+
+    <div class="studio-row">
+      <button type="button" class="s-btn active" data-theme-pick="dark">工作台：暗色夜舱</button>
+      <button type="button" class="s-btn" data-theme-pick="light">工作台：浅色</button>
+    </div>
+
+    <div class="studio-hint">
+      💡 把你用视频模型生成的 <code>.mp4 / .webm</code> 直接拖入本页面，拖动上方「高潮卡点」滑块即可让矢量徽标点燃 & 冲击波精准踩在你的视频爆发帧上！
+    </div>
+  </aside>
+
+  <script>
+    (() => {
+      const splash = document.getElementById('splash');
+      const canvas = document.getElementById('splash-canvas');
+      const ctx = canvas.getContext('2d');
+      const video = document.getElementById('splash-video');
+      const mockApp = document.getElementById('mockApp');
+      const telemetryFill = document.getElementById('telemetryFill');
+      const telemetryText = document.getElementById('telemetryText');
+      const clockLabel = document.getElementById('clockLabel');
+      const sourceLabel = document.getElementById('sourceLabel');
+      const dropOverlay = document.getElementById('dropOverlay');
+      const studioDock = document.getElementById('studioDock');
+      const studioShowBtn = document.getElementById('studioShowBtn');
+      const climaxRange = document.getElementById('climaxRange');
+      const climaxVal = document.getElementById('climaxVal');
+
+      // ---- 状态 ----
+      let sourceKind = 'procedural'; // 'procedural' | 'existing' | 'custom'
+      let customVideoUrl = null;
+      let playMode = 'full';         // 'full' | 'fast' | 'slow'
+      let climaxSec = 2.35;
+      let startTs = 0;
+      let rafId = 0;
+      let state = 'idle';            // 'playing' | 'revealing' | 'done'
+      let climaxTriggered = false;
+      let dataReadyTimer = 0;
+      let dataReady = false;
+      let revealTimer = 0;
+
+      // ---- 高 DPI 画布初始化 ----
+      let W = 0, H = 0, DPR = 1;
+      function resize() {
+        DPR = Math.min(window.devicePixelRatio || 1, 2);
+        W = window.innerWidth;
+        H = window.innerHeight;
+        canvas.width = Math.floor(W * DPR);
+        canvas.height = Math.floor(H * DPR);
+        ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+      }
+      window.addEventListener('resize', resize);
+      resize();
+
+      // ---- 确定性星尘粒子（微视差景深） ----
+      const STARS = Array.from({ length: 130 }, (_, i) => {
+        const seed = (i * 9301 + 49297) % 233280;
+        const r1 = seed / 233280;
+        const r2 = ((seed * 17 + 131) % 233280) / 233280;
+        const r3 = ((seed * 31 + 911) % 233280) / 233280;
+        return {
+          angle: r1 * Math.PI * 2,
+          dist: 0.12 + r2 * 0.85,
+          size: 0.6 + r3 * 1.6,
+          speed: 0.04 + r3 * 0.14,
+          hue: i % 3 === 0 ? '45,212,191' : i % 3 === 1 ? '116,143,252' : '216,226,255',
+          alpha: 0.16 + r2 * 0.52
+        };
+      });
+
+      // ---- 6 道代表多智能体后端的极光汇聚能量流 ----
+      const STREAMS = [
+        { baseAngle: -2.45, color: [116, 143, 252], width: 2.3, swirl: 1.05, delay: 0.05 },
+        { baseAngle: -1.35, color: [45, 212, 191],  width: 2.1, swirl: -0.95, delay: 0.16 },
+        { baseAngle: -0.30, color: [56, 189, 248],  width: 1.8, swirl: 1.15, delay: 0.24 },
+        { baseAngle:  0.75, color: [167, 139, 250], width: 1.9, swirl: -1.10, delay: 0.10 },
+        { baseAngle:  1.82, color: [45, 212, 191],  width: 2.2, swirl: 0.92, delay: 0.20 },
+        { baseAngle:  2.85, color: [116, 143, 252], width: 2.0, swirl: -1.02, delay: 0.14 }
+      ];
+
+      function clamp01(v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+      function easeOutCubic(x) { return 1 - Math.pow(1 - x, 3); }
+      function easeInOutQuart(x) { return x < 0.5 ? 8*x*x*x*x : 1 - Math.pow(-2*x + 2, 4)/2; }
+
+      // ---- 程序化极光指挥甲板渲染引擎（60fps） ----
+      function renderProcedural(t) {
+        ctx.clearRect(0, 0, W, H);
+        const cx = W * 0.5;
+        const cy = H * 0.46;
+        const maxR = Math.hypot(W, H) * 0.62;
+        const climaxT = playMode === 'fast' ? 0.55 : climaxSec;
+        const buildP = clamp01(t / Math.max(0.4, climaxT));
+        const postT = Math.max(0, t - climaxT);
+        const flashP = postT > 0 ? Math.exp(-postT * 3.1) : 0;
+        const breathe = postT > 0 ? 0.82 + 0.18 * Math.sin(postT * 2.1) : 0;
+
+        // 1) 深空曜石底色 + 缓慢浮现的极光大气底晕
+        const bgGrad = ctx.createRadialGradient(cx, cy, 10, cx, cy, maxR);
+        const ambientGain = 0.12 + 0.22 * easeInOutQuart(buildP) + 0.28 * flashP + 0.08 * breathe;
+        bgGrad.addColorStop(0, `rgba(26, 36, 66, ${ambientGain.toFixed(3)})`);
+        bgGrad.addColorStop(0.36, `rgba(14, 24, 34, ${(ambientGain * 0.58).toFixed(3)})`);
+        bgGrad.addColorStop(0.75, 'rgba(7, 7, 10, 0.96)');
+        bgGrad.addColorStop(1, '#070709');
+        ctx.fillStyle = bgGrad;
+        ctx.fillRect(0, 0, W, H);
+
+        // 2) 视差深空微星尘（随时间缓慢向镜头推进）
+        ctx.save();
+        for (const s of STARS) {
+          const push = 1 + t * s.speed * 0.52 + flashP * 0.08;
+          const r = s.dist * maxR * push;
+          const ang = s.angle + t * 0.035;
+          const x = cx + Math.cos(ang) * r;
+          const y = cy + Math.sin(ang) * r;
+          if (x < -10 || x > W + 10 || y < -10 || y > H + 10) continue;
+          const fade = clamp01(t / 0.9) * s.alpha * (0.7 + 0.5 * flashP);
+          ctx.fillStyle = `rgba(${s.hue}, ${fade.toFixed(3)})`;
+          ctx.beginPath();
+          ctx.arc(x, y, s.size, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+
+        // 3) 精密微光战术甲板轨道发丝环（极克制 0.5px）
+        ctx.save();
+        ctx.translate(cx, cy);
+        const hudFade = clamp01((t - 0.2) / 1.1) * (0.34 + 0.35 * flashP);
+        for (let i = 0; i < 3; i++) {
+          const rad = (118 + i * 76) * (0.92 + 0.08 * easeOutCubic(buildP));
+          ctx.save();
+          ctx.rotate((i % 2 === 0 ? 1 : -1) * t * (0.14 - i * 0.03));
+          ctx.strokeStyle = i === 1
+            ? `rgba(45, 212, 191, ${(hudFade * 0.42).toFixed(3)})`
+            : `rgba(116, 143, 252, ${(hudFade * 0.36).toFixed(3)})`;
+          ctx.lineWidth = 0.75;
+          ctx.setLineDash(i === 0 ? [38, 18, 8, 18] : i === 1 ? [64, 28] : [14, 24]);
+          ctx.beginPath();
+          ctx.arc(0, 0, rad, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.restore();
+        }
+        ctx.restore();
+
+        // 4) 六道极光能量流丝沿引力弧线高速汇聚向中心棱镜
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        for (const st of STREAMS) {
+          const localP = clamp01((t - st.delay) / Math.max(0.45, climaxT - st.delay));
+          if (localP <= 0) continue;
+          const [r, g, b] = st.color;
+          const fadeOut = postT > 0 ? Math.max(0.16, Math.exp(-postT * 1.1)) : 1;
+
+          // 绘制多段极光拖尾弧
+          const segs = 34;
+          const headT = easeInOutQuart(localP);
+          const tailT = Math.max(0, headT - 0.58);
+          ctx.beginPath();
+          let started = false;
+          for (let k = 0; k <= segs; k++) {
+            const u = tailT + (headT - tailT) * (k / segs);
+            const dist = (1 - u) * maxR * 0.96 + 34 * (1 - u * 0.5);
+            const ang = st.baseAngle + st.swirl * (1 - u) * 1.35 + t * 0.24;
+            const px = cx + Math.cos(ang) * dist;
+            const py = cy + Math.sin(ang) * dist * 0.78;
+            if (!started) { ctx.moveTo(px, py); started = true; }
+            else ctx.lineTo(px, py);
+          }
+
+          const headDist = (1 - headT) * maxR * 0.96 + 34 * (1 - headT * 0.5);
+          const headAng = st.baseAngle + st.swirl * (1 - headT) * 1.35 + t * 0.24;
+          const hx = cx + Math.cos(headAng) * headDist;
+          const hy = cy + Math.sin(headAng) * headDist * 0.78;
+
+          const grad = ctx.createLinearGradient(
+            cx + Math.cos(st.baseAngle + st.swirl) * maxR * 0.7,
+            cy + Math.sin(st.baseAngle + st.swirl) * maxR * 0.5,
+            hx, hy
+          );
+          grad.addColorStop(0, `rgba(${r},${g},${b},0)`);
+          grad.addColorStop(0.55, `rgba(${r},${g},${b},${(0.42 * fadeOut).toFixed(3)})`);
+          grad.addColorStop(1, `rgba(235,250,255,${(0.92 * fadeOut).toFixed(3)})`);
+
+          // 外层柔和光晕
+          ctx.strokeStyle = grad;
+          ctx.lineWidth = st.width * 5.2;
+          ctx.lineCap = 'round';
+          ctx.globalAlpha = 0.16 * fadeOut;
+          ctx.stroke();
+
+          // 内层锋利电弧丝
+          ctx.lineWidth = st.width;
+          ctx.globalAlpha = 0.88 * fadeOut;
+          ctx.stroke();
+
+          // 能量前锋亮核
+          if (localP < 0.99) {
+            const tipG = ctx.createRadialGradient(hx, hy, 0, hx, hy, 18);
+            tipG.addColorStop(0, 'rgba(255,255,255,0.95)');
+            tipG.addColorStop(0.35, `rgba(${r},${g},${b},0.65)`);
+            tipG.addColorStop(1, `rgba(${r},${g},${b},0)`);
+            ctx.fillStyle = tipG;
+            ctx.globalAlpha = 0.9 * fadeOut;
+            ctx.beginPath();
+            ctx.arc(hx, hy, 18, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+
+        // 5) 中心棱镜蓄能与高潮体积光爆发
+        const coreR = 72 + 190 * flashP + 26 * breathe;
+        const coreAlpha = 0.14 * buildP + 0.62 * flashP + 0.16 * breathe;
+        const coreGrad = ctx.createRadialGradient(cx, cy, 0, cx, cy, coreR);
+        coreGrad.addColorStop(0, `rgba(240, 252, 255, ${(coreAlpha * 0.95).toFixed(3)})`);
+        coreGrad.addColorStop(0.28, `rgba(45, 212, 191, ${(coreAlpha * 0.62).toFixed(3)})`);
+        coreGrad.addColorStop(0.62, `rgba(116, 143, 252, ${(coreAlpha * 0.34).toFixed(3)})`);
+        coreGrad.addColorStop(1, 'rgba(7, 7, 9, 0)');
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = coreGrad;
+        ctx.beginPath();
+        ctx.arc(cx, cy, coreR, 0, Math.PI * 2);
+        ctx.fill();
+
+        // 6) 高潮后柔和极光波纹余韵（平滑流动，慢加载等待期也极具电影感）
+        if (postT > 0) {
+          for (let w = 0; w < 2; w++) {
+            ctx.beginPath();
+            const yBase = cy + (w === 0 ? -42 : 48);
+            for (let x = 0; x <= W; x += 24) {
+              const norm = (x - cx) / (W * 0.5);
+              const env = Math.exp(-norm * norm * 2.2);
+              const y = yBase + Math.sin(norm * 3.4 + t * (1.2 + w * 0.4) + w * 2) * 34 * env;
+              if (x === 0) ctx.moveTo(x, y);
+              else ctx.lineTo(x, y);
+            }
+            ctx.strokeStyle = w === 0
+              ? `rgba(116, 143, 252, ${(0.12 * breathe).toFixed(3)})`
+              : `rgba(45, 212, 191, ${(0.14 * breathe).toFixed(3)})`;
+            ctx.lineWidth = 42;
+            ctx.lineCap = 'round';
+            ctx.stroke();
+          }
+        }
+        ctx.restore();
+      }
+
+      // ---- 真实启动阶段模拟（对应主进程 Electron 启动与 useTasks ready 信号） ----
+      function updateTelemetry(t) {
+        const fast = playMode === 'fast';
+        const slow = playMode === 'slow';
+        const cT = fast ? 0.55 : climaxSec;
+
+        if (t < cT * 0.35) {
+          telemetryFill.style.width = '28%';
+          telemetryText.textContent = '01 / 挂载本地编排引擎与侧车链路…';
+        } else if (t < cT * 0.85) {
+          telemetryFill.style.width = '66%';
+          telemetryText.textContent = '02 / 同步工作区规则、记忆与团队编制…';
+        } else if (!dataReady && slow) {
+          telemetryFill.style.width = '88%';
+          telemetryText.textContent = '03 / 正在同步大仓任务目录（等待就绪）…';
+        } else {
+          telemetryFill.style.width = '100%';
+          telemetryText.textContent = '03 / 指挥甲板上线 · READY';
+        }
+      }
+
+      // ---- 触发揭幕退场（核心转场） ----
+      function triggerReveal() {
+        if (state !== 'playing') return;
+        state = 'revealing';
+        splash.classList.add('splash-revealing');
+        mockApp.classList.add('revealed');
+        clearTimeout(revealTimer);
+        revealTimer = window.setTimeout(() => {
+          state = 'done';
+          cancelAnimationFrame(rafId);
+          video.pause();
+          splash.classList.add('splash-hidden');
+        }, 780);
+      }
+
+      // ---- 主时间线循环 ----
+      function tick(now) {
+        if (state === 'done') return;
+        const elapsedWall = (now - startTs) / 1000;
+        const useRealVideo = sourceKind !== 'procedural' && !video.paused && Number.isFinite(video.currentTime);
+        const t = useRealVideo && video.currentTime > 0 ? video.currentTime : elapsedWall;
+
+        clockLabel.textContent = `t = ${t.toFixed(2)}s`;
+
+        renderProcedural(t);
+        updateTelemetry(t);
+
+        const targetClimax = playMode === 'fast' ? 0.55 : climaxSec;
+        if (!climaxTriggered && t >= targetClimax) {
+          climaxTriggered = true;
+          splash.classList.add('phase-climax');
+        }
+
+        const minShowSec = playMode === 'fast' ? 0.92 : Math.max(climaxSec + 0.55, 2.85);
+        if (state === 'playing' && dataReady && t >= minShowSec) {
+          triggerReveal();
+        }
+
+        rafId = requestAnimationFrame(tick);
+      }
+
+      // ---- 重播全流程 ----
+      function playSplash() {
+        cancelAnimationFrame(rafId);
+        clearTimeout(dataReadyTimer);
+        clearTimeout(revealTimer);
+
+        state = 'playing';
+        climaxTriggered = false;
+        dataReady = false;
+
+        mockApp.classList.remove('revealed');
+        splash.classList.remove('splash-hidden', 'splash-revealing', 'phase-awaken', 'phase-climax');
+        void splash.offsetWidth; // 强制重排以重置 SVG stroke 动画
+
+        if (sourceKind !== 'procedural') {
+          splash.classList.add('use-video');
+          try {
+            video.currentTime = 0;
+            video.play().catch(() => {});
+          } catch {}
+        } else {
+          splash.classList.remove('use-video');
+          video.pause();
+        }
+
+        // 启动觉醒阶段（略延 40ms 保障首帧极黑不闪）
+        requestAnimationFrame(() => splash.classList.add('phase-awaken'));
+
+        // 模拟数据面就绪时刻：本地通常 ~260ms；慢加载模拟 4.3s 检验后段平稳呼吸
+        const dataDelayMs = playMode === 'slow' ? 4300 : 280;
+        dataReadyTimer = window.setTimeout(() => { dataReady = true; }, dataDelayMs);
+
+        startTs = performance.now();
+        rafId = requestAnimationFrame(tick);
+      }
+
+      // ---- 载入外部视频 ----
+      function loadVideoSource(url, label, kind) {
+        if (customVideoUrl && customVideoUrl !== url) {
+          URL.revokeObjectURL(customVideoUrl);
+          customVideoUrl = null;
+        }
+        if (kind === 'custom') customVideoUrl = url;
+        sourceKind = kind;
+        sourceLabel.textContent = `基底：${label}`;
+        document.getElementById('srcProceduralBtn').classList.toggle('active', false);
+        document.getElementById('srcExistingBtn').classList.toggle('active', kind === 'existing');
+
+        video.src = url;
+        video.loop = true;
+        video.muted = true;
+        video.onloadedmetadata = () => {
+          // 如果视频短于当前高潮点，自动贴合到 65% 处
+          if (video.duration && Number.isFinite(video.duration) && video.duration < climaxSec + 0.4) {
+            climaxSec = Math.max(1.0, +(video.duration * 0.62).toFixed(2));
+            climaxRange.value = String(climaxSec);
+            climaxVal.textContent = `${climaxSec.toFixed(2)}s`;
+          }
+          playSplash();
+        };
+        video.onerror = () => {
+          sourceKind = 'procedural';
+          sourceLabel.textContent = '加载视频失败（已回退程序化示范）';
+          document.getElementById('srcProceduralBtn').classList.add('active');
+          document.getElementById('srcExistingBtn').classList.remove('active');
+          playSplash();
+        };
+        video.load();
+      }
+
+      // ---- 交互事件绑定 ----
+      splash.addEventListener('click', () => {
+        if (state === 'playing') triggerReveal();
+      });
+
+      window.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' || e.key === ' ' || e.key === 'Enter') {
+          if (state === 'playing') { e.preventDefault(); triggerReveal(); }
+        } else if (e.key === 'r' || e.key === 'R') {
+          e.preventDefault(); playSplash();
+        } else if (e.key === 'h' || e.key === 'H') {
+          const nextHidden = !studioDock.classList.contains('hidden');
+          studioDock.classList.toggle('hidden', nextHidden);
+          studioShowBtn.classList.toggle('visible', nextHidden);
+        }
+      });
+
+      document.getElementById('replayBtn').addEventListener('click', playSplash);
+      document.getElementById('bannerReplayBtn').addEventListener('click', playSplash);
+      document.getElementById('hideDockBtn').addEventListener('click', () => {
+        studioDock.classList.add('hidden');
+        studioShowBtn.classList.add('visible');
+      });
+      studioShowBtn.addEventListener('click', () => {
+        studioDock.classList.remove('hidden');
+        studioShowBtn.classList.remove('visible');
+      });
+
+      document.getElementById('srcProceduralBtn').addEventListener('click', () => {
+        sourceKind = 'procedural';
+        sourceLabel.textContent = '基底：程序化极光示范';
+        document.getElementById('srcProceduralBtn').classList.add('active');
+        document.getElementById('srcExistingBtn').classList.remove('active');
+        playSplash();
+      });
+
+      document.getElementById('srcExistingBtn').addEventListener('click', () => {
+        loadVideoSource('../../src/renderer/public/splash.mp4', '现存 splash.mp4', 'existing');
+      });
+
+      const fileInput = document.getElementById('videoFileInput');
+      document.getElementById('pickVideoBtn').addEventListener('click', () => fileInput.click());
+      fileInput.addEventListener('change', () => {
+        const file = fileInput.files && fileInput.files[0];
+        if (!file) return;
+        loadVideoSource(URL.createObjectURL(file), file.name, 'custom');
+        fileInput.value = '';
+      });
+
+      document.querySelectorAll('[data-mode]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          playMode = btn.dataset.mode;
+          document.querySelectorAll('[data-mode]').forEach((b) => b.classList.toggle('active', b === btn));
+          playSplash();
+        });
+      });
+
+      document.querySelectorAll('[data-theme-pick]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          document.documentElement.dataset.theme = btn.dataset.themePick;
+          document.querySelectorAll('[data-theme-pick]').forEach((b) => b.classList.toggle('active', b === btn));
+        });
+      });
+
+      climaxRange.addEventListener('input', () => {
+        climaxSec = parseFloat(climaxRange.value);
+        climaxVal.textContent = `${climaxSec.toFixed(2)}s`;
+      });
+      climaxRange.addEventListener('change', playSplash);
+
+      // 拖拽本地视频直接合成
+      let dragDepth = 0;
+      window.addEventListener('dragenter', (e) => {
+        e.preventDefault(); dragDepth++; dropOverlay.classList.add('active');
+      });
+      window.addEventListener('dragover', (e) => { e.preventDefault(); });
+      window.addEventListener('dragleave', () => {
+        dragDepth = Math.max(0, dragDepth - 1);
+        if (dragDepth === 0) dropOverlay.classList.remove('active');
+      });
+      window.addEventListener('drop', (e) => {
+        e.preventDefault(); dragDepth = 0; dropOverlay.classList.remove('active');
+        const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+        if (file && file.type.startsWith('video/')) {
+          loadVideoSource(URL.createObjectURL(file), file.name, 'custom');
+        }
+      });
+
+      // 自动开播
+      playSplash();
+    })();
+  </script>
+</body>
+</html>
