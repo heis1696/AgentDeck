@@ -16,6 +16,7 @@ export const shikiLanguages = {
   go: () => import('shiki/langs/go.mjs'),
   markdown: () => import('shiki/langs/markdown.mjs'),
   shellscript: () => import('shiki/langs/shellscript.mjs'),
+  powershell: () => import('shiki/langs/powershell.mjs'),
   yaml: () => import('shiki/langs/yaml.mjs'),
   toml: () => import('shiki/langs/toml.mjs'),
   sql: () => import('shiki/langs/sql.mjs'),
@@ -31,7 +32,7 @@ const EXTENSIONS: Record<string, ShikiLanguage> = {
   js: 'javascript', mjs: 'javascript', cjs: 'javascript', jsx: 'jsx',
   json: 'json', jsonc: 'jsonc', css: 'css', scss: 'scss', html: 'html', htm: 'html',
   py: 'python', pyw: 'python', rs: 'rust', go: 'go', md: 'markdown', mdx: 'markdown',
-  sh: 'shellscript', bash: 'shellscript', zsh: 'shellscript', yaml: 'yaml', yml: 'yaml',
+  sh: 'shellscript', bash: 'shellscript', zsh: 'shellscript', ps1: 'powershell', psm1: 'powershell', yaml: 'yaml', yml: 'yaml',
   toml: 'toml', sql: 'sql', java: 'java', c: 'c', h: 'c', cpp: 'cpp', hpp: 'cpp', cc: 'cpp'
 }
 

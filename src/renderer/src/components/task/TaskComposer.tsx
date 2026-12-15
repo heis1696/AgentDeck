@@ -1,5 +1,5 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
-import { Clock, GitFork, Send, Zap } from 'lucide-react'
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { ArrowUp, AtSign, Clock, GitFork, Slash, Zap } from 'lucide-react'
 import type { PendingFollowUp, Task, TaskContextUsage, TaskUsage } from '../../../../shared/types'
 import type { AgentInfo } from '../../../../shared/contracts'
 import type { SkillMeta } from '../../../../shared/skills'
@@ -9,11 +9,11 @@ import { isComposingKey, ui } from '../../ui/interaction-center'
 import { shouldPromptTriage } from '../../ui/triage-flow'
 import { textareaWheelDelta } from '../../ui/textareaScroll'
 import { useInteractionLayer } from '../../hooks/useInteractionLayer'
-import { useFileReferenceMenu } from '../../hooks/useFileReferenceMenu'
+import { useComposerFilePicker } from '../../hooks/useComposerFilePicker'
 import { usePromptHistory } from '../../hooks/usePromptHistory'
 import { useTextareaAutosize } from '../../hooks/useTextareaAutosize'
-import { taskDraftSlot, useTaskDraftField } from '../../hooks/taskDrafts'
-import { FILE_MENU_LISTBOX_ID, WorkspaceFileMenu, fileMenuOptionId } from '../WorkspaceFileMenu'
+import { patchTaskDraft, taskDraftSlot, useTaskDraftField } from '../../hooks/taskDrafts'
+import { FILE_MENU_LISTBOX_ID, WorkspaceFileMenu, fileMenuOptionId, type FileMenuItem } from '../WorkspaceFileMenu'
 import {
   SKILL_MENU_LISTBOX_ID,
   SkillMenu,
@@ -63,7 +63,12 @@ function resolveComposerContent(raw: string, skills: SkillMeta[]): string {
   return parsed ? wrapSkillDirective(parsed.skill, parsed.rest) : raw
 }
 
-export const TaskComposer = memo(function TaskComposer({
+export const TaskComposer = memo(function TaskComposer(props: TaskComposerProps) {
+  // Draft, history and busy live in the task slot. Menus and composition belong to this input session.
+  return <TaskComposerInput key={props.rootId} {...props} />
+})
+
+function TaskComposerInput({
   rootId,
   rootWorkdir,
   rootStatus,
@@ -92,29 +97,55 @@ export const TaskComposer = memo(function TaskComposer({
   const composerRef = useRef<HTMLTextAreaElement>(null)
   const followupRef = useRef<HTMLDivElement>(null)
   const promptHistory = usePromptHistory(rootId)
-  const fileMenu = useFileReferenceMenu({ workdir: rootWorkdir, textareaRef: composerRef, containerRef: followupRef })
-
-  const [skillAllowed, setSkillAllowed] = useState(false)
-  const slashMatch = skillAllowed && prompt.startsWith('/') && !prompt.includes('\n') && !/\s/.test(prompt.slice(1))
-  const slashQuery = slashMatch ? prompt.slice(1) : ''
-  const menuItems = useMemo(
-    () => (slashMatch ? buildMenuItems(skills, slashQuery, true) : []),
-    [skills, slashMatch, slashQuery]
-  )
-  const skillOpen = slashMatch && menuItems.length > 0
+  const helpId = useId()
+  const composing = useRef(false)
+  const fileMenu = useComposerFilePicker(rootWorkdir)
+  const [skillMode, setSkillMode] = useState<'text' | 'button' | null>(null)
   const [skillActive, setSkillActive] = useState(0)
-  useEffect(() => { setSkillActive(0) }, [slashQuery])
-  useEffect(() => { setSkillAllowed(false) }, [rootId])
+  const slashQuery = skillMode === 'text' ? prompt.slice(1) : ''
+  const menuItems = useMemo(
+    () => skillMode ? buildMenuItems(skills, slashQuery, true) : [],
+    [skills, skillMode, slashQuery]
+  )
+  const skillOpen = menuItems.length > 0
+  const activeSkill = Math.min(skillActive, menuItems.length - 1)
+  const activeFile = Math.min(fileMenu.active, fileMenu.items.length - 1)
+
+  function closePickers() {
+    setSkillMode(null)
+    fileMenu.close()
+  }
+
   useInteractionLayer<HTMLDivElement>({
-    open: skillOpen,
-    onClose: () => { setSkillAllowed(false); setPrompt('') },
+    open: skillOpen || fileMenu.open,
+    onClose: closePickers,
     kind: 'popover',
-    name: 'skill-menu',
+    name: 'composer-picker',
     closeOnOutside: true,
     autoFocus: false,
     restoreFocus: false,
     layerRef: followupRef
   })
+
+  function updatePickers(value: string, caret: number) {
+    const slash = /^\/[^\s]*$/.test(value)
+    setSkillMode(slash ? 'text' : null)
+    setSkillActive(0)
+    if (slash) fileMenu.close()
+    else fileMenu.updateText(value, caret)
+  }
+
+  function applyEdit(value: string, caret: number) {
+    setPrompt(value)
+    promptHistory.exitBrowse()
+    const revision = taskDraftSlot(rootId).promptRevision
+    const input = composerRef.current
+    input?.focus()
+    requestAnimationFrame(() => {
+      if (input && composerRef.current === input && document.activeElement === input
+        && taskDraftSlot(rootId).promptRevision === revision) input.setSelectionRange(caret, caret)
+    })
+  }
 
   useTextareaAutosize(composerRef, prompt, { maxHeight: 240 })
 
@@ -129,14 +160,37 @@ export const TaskComposer = memo(function TaskComposer({
     return () => el.removeEventListener('wheel', preventNativeScroll)
   }, [])
 
-  const sendFollowUp = useCallback(async (relay = false) => {
-    const raw = prompt.trim()
-    if (!raw || busy || rootStatus === 'running') return
-    const submittedRevision = taskDraftSlot(rootId).promptRevision
-    const parsed = parseSkillDirective(raw, skills)
-    const content = parsed ? wrapSkillDirective(parsed.skill, parsed.rest) : raw
-    const agent = agents.find((a) => a.id === rootAgentId) ?? null
+  const acceptSubmission = (raw: string, revision: number) => {
+    const current = taskDraftSlot(rootId)
+    const canClear = current.promptRevision === revision
+    const browsing = canClear ? undefined : current.history[current.historyIndex]
+    promptHistory.push(raw)
+    if (canClear) {
+      setPrompt('')
+      if (composerRef.current) closePickers()
+    } else if (browsing !== undefined) {
+      // A late response can reorder history while the user is browsing it.
+      patchTaskDraft(rootId, {
+        historyIndex: taskDraftSlot(rootId).history.indexOf(browsing),
+        browseDraft: current.browseDraft
+      })
+    }
+  }
+
+  function beginSubmission() {
+    const draft = taskDraftSlot(rootId)
+    const raw = draft.prompt.trim()
+    if (!raw || draft.busy || composing.current) return null
     setBusy(true)
+    return { raw, revision: draft.promptRevision, content: resolveComposerContent(raw, skills) }
+  }
+
+  async function sendFollowUp(relay = false) {
+    if (rootStatus === 'running' || rootStatus === 'queued') return
+    const submission = beginSubmission()
+    if (!submission) return
+    const { raw, revision, content } = submission
+    const agent = agents.find((a) => a.id === rootAgentId) ?? null
     try {
       // wait:false：IPC 在回合开跑即返回，发送后立即清空输入框且 busy 不锁整轮追问
       let opts: { relay?: boolean; wait?: boolean; thinking?: Task['thinking']; thinkingSource?: Task['thinkingSource']; thinkingReason?: string; skipTriage?: boolean } = { relay, wait: false }
@@ -152,10 +206,7 @@ export const TaskComposer = memo(function TaskComposer({
           cancel: bridge.triage.cancel,
           onFallbackToast: (msg) => ui.toast.info(msg)
         })
-        if (outcome.action !== 'proceed') {
-          setBusy(false)
-          return
-        }
+        if (outcome.action !== 'proceed') return
         opts = {
           ...opts,
           thinking: outcome.thinking,
@@ -166,22 +217,19 @@ export const TaskComposer = memo(function TaskComposer({
       }
       const res = await taskService.followUp(rootId, content, opts)
       if (res.ok) {
-        promptHistory.push(raw)
-        if (taskDraftSlot(rootId).promptRevision === submittedRevision) {
-          setPrompt('')
-          promptHistory.exitBrowse()
-        }
-        fileMenu.clear()
+        acceptSubmission(raw, revision)
         onSentFollowUp()
         if (relay) ui.toast.info('已发起接力请求，交接简报生成后将创建或启动下一阶段')
         void onRefreshEvents()
       } else {
         ui.toast.error(`发送失败：${res.error ?? '未知错误'}`)
       }
+    } catch (error) {
+      ui.toast.error(`发送失败：${error instanceof Error ? error.message : String(error)}`)
     } finally {
       setBusy(false)
     }
-  }, [agents, busy, fileMenu, onRefreshEvents, onSentFollowUp, prompt, promptHistory, rootAgentId, rootId, rootStatus, rootThinking, rootWorkdir, setBusy, setPrompt, skills])
+  }
 
   // 立即发送门禁：排队中不可打断；运行中 dsh 不支持打断续聊、会话未就绪也不允许；终态托盘暂停条目可手动直发
   const immediateGate = useMemo<{ ok: boolean; reason: string }>(() => {
@@ -204,21 +252,14 @@ export const TaskComposer = memo(function TaskComposer({
   }, [rootHasHandoff, rootHasPendingQuestion, rootStatus])
 
   /** 运行/排队中：完成后发送（加入待发送队列，完成后由主进程按 FIFO 自动发出） */
-  const enqueuePending = useCallback(async () => {
-    const raw = prompt.trim()
-    if (!raw || busy) return
-    const submittedRevision = taskDraftSlot(rootId).promptRevision
-    const content = resolveComposerContent(raw, skills)
-    setBusy(true)
+  async function enqueuePending() {
+    const submission = beginSubmission()
+    if (!submission) return
+    const { raw, revision, content } = submission
     try {
       const res = await taskService.enqueueFollowUp(rootId, { content })
       if (res.ok) {
-        promptHistory.push(raw)
-        if (taskDraftSlot(rootId).promptRevision === submittedRevision) {
-          setPrompt('')
-          promptHistory.exitBrowse()
-          fileMenu.clear()
-        }
+        acceptSubmission(raw, revision)
         // 提交瞬间任务恰好已可续聊：主进程直接发起追问而非排队
         if (res.dispatched) {
           onSentFollowUp()
@@ -227,10 +268,12 @@ export const TaskComposer = memo(function TaskComposer({
       } else {
         ui.toast.error(`加入待发送失败：${res.error ?? '未知错误'}`)
       }
+    } catch (error) {
+      ui.toast.error(`加入待发送失败：${error instanceof Error ? error.message : String(error)}`)
     } finally {
       setBusy(false)
     }
-  }, [busy, fileMenu, onRefreshEvents, onSentFollowUp, prompt, promptHistory, rootId, setBusy, setPrompt, skills])
+  }
 
   /** 立即发送前的分诊（与既有 followUp 同一套评估流） */
   const triageForImmediate = useCallback(async (content: string) => {
@@ -257,37 +300,33 @@ export const TaskComposer = memo(function TaskComposer({
   }, [agents, rootAgentId, rootThinking, rootWorkdir])
 
   /** 输入框直发：运行中直接中断并立即续聊（不弹阻塞分诊窗，由主进程后台静默分诊）；终态可走分诊 */
-  const sendNow = useCallback(async () => {
-    const raw = prompt.trim()
-    if (!raw || busy || !immediateGate.ok) return
-    const submittedRevision = taskDraftSlot(rootId).promptRevision
-    const content = resolveComposerContent(raw, skills)
-    setBusy(true)
+  async function sendNow() {
+    if (!immediateGate.ok) return
+    const submission = beginSubmission()
+    if (!submission) return
+    const { raw, revision, content } = submission
     try {
       const triage = rootStatus === 'running' ? null : await triageForImmediate(content)
       if (triage === 'cancel') return
       const res = await taskService.sendFollowUpNow(rootId, { content, ...triage })
       if (res.ok) {
-        promptHistory.push(raw)
-        if (taskDraftSlot(rootId).promptRevision === submittedRevision) {
-          setPrompt('')
-          promptHistory.exitBrowse()
-          fileMenu.clear()
-        }
+        acceptSubmission(raw, revision)
         onSentFollowUp()
         if (res.interrupted) ui.toast.success('已中断当前回合，正在发送新追问')
         void onRefreshEvents()
       } else {
         ui.toast.error(`立即发送失败：${res.error ?? '未知错误'}`)
       }
+    } catch (error) {
+      ui.toast.error(`立即发送失败：${error instanceof Error ? error.message : String(error)}`)
     } finally {
       setBusy(false)
     }
-  }, [busy, fileMenu, immediateGate.ok, onRefreshEvents, onSentFollowUp, prompt, promptHistory, rootId, rootStatus, setBusy, setPrompt, skills, triageForImmediate])
+  }
 
   /** 托盘单条立即发送（含终态暂停条目的手动补发） */
   const sendTrayItemNow = useCallback(async (itemId: string) => {
-    if (busy) return
+    if (taskDraftSlot(rootId).busy) return
     setBusy(true)
     try {
       const res = await taskService.sendFollowUpNow(rootId, { itemId })
@@ -301,7 +340,7 @@ export const TaskComposer = memo(function TaskComposer({
     } finally {
       setBusy(false)
     }
-  }, [busy, rootId, onRefreshEvents, onSentFollowUp, setBusy])
+  }, [rootId, onRefreshEvents, onSentFollowUp, setBusy])
 
   const updateTrayItem = useCallback(async (itemId: string, content: string) => {
     const res = await taskService.updatePendingFollowUp(rootId, itemId, content)
@@ -319,100 +358,132 @@ export const TaskComposer = memo(function TaskComposer({
     if (!res.ok) ui.toast.error(`清空失败：${res.error ?? '未知错误'}`)
   }, [rootId])
 
-  const onPickCommand = useCallback((key: LocalCommandKey) => {
-    setSkillAllowed(false)
-    setPrompt('')
+  function toggleFiles() {
+    if (composing.current) return
+    setSkillMode(null)
+    if (fileMenu.open) fileMenu.close()
+    else fileMenu.openButton(composerRef.current?.selectionEnd ?? prompt.length)
+    composerRef.current?.focus()
+  }
+
+  function toggleSkills() {
+    if (composing.current) return
+    fileMenu.close()
+    setSkillActive(0)
+    setSkillMode(skillOpen ? null : 'button')
+    composerRef.current?.focus()
+  }
+
+  function onPickCommand(key: LocalCommandKey) {
+    setSkillMode(null)
+    if (skillMode === 'text') {
+      setPrompt('')
+      promptHistory.exitBrowse()
+    }
     if (key === 'goal') onOpenGoalCreate()
     else if (key === 'meeting') onOpenMeeting()
-  }, [onOpenGoalCreate, onOpenMeeting, setPrompt])
+  }
 
-  const onPickSkill = useCallback((skill: SkillMeta) => {
-    setSkillAllowed(false)
-    setPrompt(`/${skill.name} `)
-    requestAnimationFrame(() => composerRef.current?.focus())
-  }, [setPrompt])
+  function onPickSkill(skill: SkillMeta) {
+    setSkillMode(null)
+    const prefix = `/${skill.name} `
+    if (skillMode === 'button' && parseSkillDirective(prompt.trim(), skills)?.skill === skill) return
+    const draft = skillMode === 'button' ? prompt : ''
+    const caret = skillMode === 'button' ? composerRef.current?.selectionEnd ?? draft.length : 0
+    applyEdit(prefix + draft, prefix.length + caret)
+  }
+
+  function onPickFile(item: FileMenuItem) {
+    const edit = fileMenu.pick(item, prompt, composerRef.current?.selectionStart ?? prompt.length)
+    if (edit) applyEdit(edit.value, edit.caret)
+  }
 
   const onComposerKeyDown = (event: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-    if (isComposingKey(event.nativeEvent)) return
-    if (skillOpen) {
-      if (event.key === 'ArrowDown') { event.preventDefault(); setSkillActive((i) => Math.min(menuItems.length - 1, i + 1)); return }
-      if (event.key === 'ArrowUp') { event.preventDefault(); setSkillActive((i) => Math.max(0, i - 1)); return }
-      if (event.key === 'Enter' || event.key === 'Tab') {
+    if (event.defaultPrevented || composing.current || isComposingKey(event.nativeEvent)) return
+    const { key, ctrlKey, metaKey, altKey, shiftKey, repeat } = event
+    const modified = ctrlKey || metaKey || altKey || shiftKey
+    if (key === 'Enter' && repeat && !shiftKey) {
+      event.preventDefault()
+      return
+    }
+    if (skillOpen || fileMenu.open) {
+      const count = skillOpen ? menuItems.length : fileMenu.items.length
+      const setActive = skillOpen ? setSkillActive : fileMenu.setActive
+      if (!modified && count && (key === 'ArrowDown' || key === 'ArrowUp')) {
         event.preventDefault()
-        const picked = menuItems[Math.min(skillActive, menuItems.length - 1)]
-        if (picked?.kind === 'command') onPickCommand(picked.key)
-        else if (picked?.kind === 'skill') onPickSkill(picked.skill)
+        setActive((index) => Math.max(0, Math.min(count - 1, index + (key === 'ArrowDown' ? 1 : -1))))
         return
       }
-      if (event.key === 'Escape') { event.preventDefault(); setSkillAllowed(false); setPrompt(''); return }
+      if ((key === 'Enter' && !shiftKey) || (key === 'Tab' && !modified && count > 0)) {
+        event.preventDefault()
+        if (modified) return
+        if (skillOpen) {
+          const picked = menuItems[activeSkill]
+          if (picked?.kind === 'command') onPickCommand(picked.key)
+          else if (picked?.kind === 'skill') onPickSkill(picked.skill)
+        } else if (activeFile >= 0) onPickFile(fileMenu.items[activeFile])
+      } else if (key === 'Tab') closePickers()
+      return
     }
-    if (fileMenu.handleKeyDown(event, prompt, (next) => {
-      setPrompt(next.value)
-      requestAnimationFrame(() => {
-        const el = composerRef.current
-        if (el) { el.focus(); el.setSelectionRange(next.caret, next.caret) }
-      })
-    })) return
 
-    if (event.key === 'ArrowUp' && (event.currentTarget.selectionStart ?? 0) === 0 && !prompt.includes('\n')) {
-      const prevVal = promptHistory.navigate(-1)
-      if (prevVal !== null) { event.preventDefault(); setPrompt(prevVal) }
-      return
-    }
-    if (event.key === 'ArrowDown' && promptHistory.index >= 0 && !prompt.includes('\n')) {
-      const nextVal = promptHistory.navigate(1)
-      if (nextVal !== null) { event.preventDefault(); setPrompt(nextVal) }
-      return
-    }
-    if (event.key === 'Enter' && !event.shiftKey) {
-      event.preventDefault()
-      if (rootStatus === 'running') {
-        // 安全默认：Enter 只入待发送队列，避免误打断；Ctrl/Cmd+Enter 才立即发送
-        if (event.ctrlKey || event.metaKey) void sendNow()
-        else void enqueuePending()
-      } else if (rootStatus === 'queued') {
-        void enqueuePending()
-      } else {
-        void sendFollowUp(false)
+    const { selectionStart, selectionEnd } = event.currentTarget
+    if (!modified && selectionStart === selectionEnd) {
+      const older = key === 'ArrowUp' && selectionStart === 0 && !prompt.includes('\n')
+      const newer = key === 'ArrowDown' && promptHistory.index >= 0 && !prompt.slice(selectionEnd).includes('\n')
+      if (older || newer) {
+        const { history, historyIndex, browseDraft } = taskDraftSlot(rootId)
+        const index = older ? Math.min(history.length - 1, historyIndex + 1) : historyIndex - 1
+        if (index !== historyIndex) {
+          event.preventDefault()
+          patchTaskDraft(rootId, {
+            historyIndex: index,
+            browseDraft: historyIndex < 0 ? prompt : browseDraft,
+            prompt: index < 0 ? browseDraft : history[index]
+          })
+        }
+        return
       }
     }
+    if (key !== 'Enter' || shiftKey || altKey) return
+    event.preventDefault()
+    if (ctrlKey || metaKey) {
+      if (rootStatus === 'running' && ctrlKey !== metaKey) void sendNow()
+    } else if (rootStatus === 'running' || rootStatus === 'queued') void enqueuePending()
+    else void sendFollowUp()
   }
 
   const composerPlaceholder = rootStatus === 'running'
-    ? '执行中也可输入追问…（Enter 完成后发送 · Ctrl+Enter 立即发送 · Shift+Enter 换行 · / 技能 · @ 文件）'
+    ? immediateGate.ok ? '执行中也可输入追问…（Ctrl+Enter 立即发送）' : '执行中也可输入追问…'
     : rootStatus === 'queued'
-      ? '排队中也可预先输入追问…（Enter 加入待发送 · Shift+Enter 换行）'
-      : '继续追问领队…（Enter 发送 · Shift+Enter 换行 · / 调用技能或命令 · @ 引用文件）'
+      ? '排队中也可预先输入追问…'
+      : '继续对话，或用 @ 引用工作区文件…'
+  const activeMenuId = skillOpen ? SKILL_MENU_LISTBOX_ID : fileMenu.open ? FILE_MENU_LISTBOX_ID : undefined
 
   return (
-    <footer className="wb-stage-compose">
+    <footer className="wb-stage-compose chat-composer">
       <div className="followup" ref={followupRef}>
         {skillOpen && (
           <SkillMenu
             items={menuItems}
-            activeIndex={Math.min(skillActive, menuItems.length - 1)}
+            activeIndex={activeSkill}
             onHover={setSkillActive}
             onPickCommand={onPickCommand}
             onPickSkill={onPickSkill}
           />
         )}
-        {fileMenu.open && (
+        {fileMenu.open && (fileMenu.items.length > 0 ? (
           <WorkspaceFileMenu
             items={fileMenu.items}
-            activeIndex={fileMenu.active}
+            activeIndex={activeFile}
             onHover={fileMenu.setActive}
-            onPick={(item) => {
-              const res = fileMenu.pick(item, prompt)
-              if (res) {
-                setPrompt(res.value)
-                requestAnimationFrame(() => {
-                  const el = composerRef.current
-                  if (el) { el.focus(); el.setSelectionRange(res.caret, res.caret) }
-                })
-              }
-            }}
+            onPick={onPickFile}
           />
-        )}
+        ) : (
+          <div className="skill-menu file-menu">
+            <div id={FILE_MENU_LISTBOX_ID} role="listbox" aria-label="文件引用候选" />
+            <div className="skill-menu-head" role="status">{fileMenu.status}</div>
+          </div>
+        ))}
         {rootPendingFollowUps.length > 0 && (
           <PendingFollowUpTray
             taskId={rootId}
@@ -435,23 +506,32 @@ export const TaskComposer = memo(function TaskComposer({
             value={prompt}
             placeholder={composerPlaceholder}
             role="combobox"
+            aria-label="追问内容"
+            aria-describedby={helpId}
             aria-haspopup="listbox"
             aria-autocomplete="list"
-            aria-expanded={skillOpen || fileMenu.open}
-            aria-controls={skillOpen ? SKILL_MENU_LISTBOX_ID : fileMenu.open ? FILE_MENU_LISTBOX_ID : undefined}
-            aria-activedescendant={
-              skillOpen
-                ? skillMenuOptionId(Math.min(skillActive, menuItems.length - 1))
-                : fileMenu.open && fileMenu.items.length
-                  ? fileMenuOptionId(Math.min(fileMenu.active, fileMenu.items.length - 1))
-                  : undefined
-            }
-            onChange={(e) => {
-              const val = e.target.value
-              setSkillAllowed(val.startsWith('/'))
-              setPrompt(val)
+            aria-expanded={Boolean(activeMenuId)}
+            aria-controls={activeMenuId}
+            aria-activedescendant={skillOpen ? skillMenuOptionId(activeSkill) : activeFile >= 0 ? fileMenuOptionId(activeFile) : undefined}
+            onChange={(event) => {
+              const input = event.currentTarget
+              setPrompt(input.value)
               promptHistory.exitBrowse()
-              fileMenu.onTextChange(val, e.target.selectionStart ?? val.length)
+              if (!composing.current) updatePickers(input.value, input.selectionStart)
+            }}
+            onCompositionStart={() => {
+              composing.current = true
+              const current = taskDraftSlot(rootId)
+              // A reply can resolve before the IME produces its first input event.
+              if (current.busy) setPrompt(current.prompt)
+            }}
+            onCompositionEnd={(event) => {
+              composing.current = false
+              updatePickers(event.currentTarget.value, event.currentTarget.selectionStart)
+            }}
+            onBlur={(event) => {
+              composing.current = false
+              if (!followupRef.current?.contains(event.relatedTarget)) closePickers()
             }}
             onWheel={(event) => {
               if (event.nativeEvent.defaultPrevented) {
@@ -461,28 +541,32 @@ export const TaskComposer = memo(function TaskComposer({
             onKeyDown={onComposerKeyDown}
           />
           <div className="wb-compose-bar">
-            <div className="followup-hint">
-              {rootStatus === 'running' || busy ? (
-                <>
-                  <span className="is-live">执行中</span>
-                  {/* 烟测断言 .is-live 文本必须精确为「执行中」：快捷键提示放兄弟节点，且只在真运行中显示 */}
-                  {rootStatus === 'running' && (
-                    <span className="wb-compose-running-tip">
-                      <kbd>Enter</kbd> 完成后发送 · <kbd>Ctrl+Enter</kbd> 立即发送
-                    </span>
-                  )}
-                </>
-              ) : rootStatus === 'queued' ? (
-                <span>
-                  <kbd>Enter</kbd> 加入待发送 · <kbd>Shift+Enter</kbd> 换行
-                </span>
-              ) : (
-                <span>
-                  <kbd>Enter</kbd> 发送 · <kbd>Shift+Enter</kbd> 换行 · <kbd>/</kbd> 技能 · <kbd>@</kbd> 文件
-                </span>
-              )}
+            <div className="chat-composer-tools" role="group" aria-label="输入工具">
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={toggleFiles}
+                disabled={!rootWorkdir.trim()}
+                title="插入工作区文件引用"
+                aria-haspopup="listbox"
+                aria-expanded={fileMenu.open}
+                aria-controls={fileMenu.open ? FILE_MENU_LISTBOX_ID : undefined}
+              >
+                <AtSign size={13} aria-hidden="true" /> 文件
+              </button>
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={toggleSkills}
+                title="选择技能或命令"
+                aria-haspopup="listbox"
+                aria-expanded={skillOpen}
+                aria-controls={skillOpen ? SKILL_MENU_LISTBOX_ID : undefined}
+              >
+                <Slash size={13} aria-hidden="true" /> 技能
+              </button>
             </div>
-            <div className="followup-actions">
+            <div className="followup-actions" role="group" aria-label="上下文、分叉和发送">
               <ContextWindowTrigger
                 contextUsage={rootContextUsage}
                 cumulativeUsage={rootUsage}
@@ -550,7 +634,7 @@ export const TaskComposer = memo(function TaskComposer({
                     disabled={busy || !prompt.trim()}
                     onClick={() => { void sendFollowUp(false) }}
                   >
-                    <Send size={13} aria-hidden="true" />
+                    <ArrowUp size={13} aria-hidden="true" />
                     <span>发送</span>
                   </button>
                 </>
@@ -558,7 +642,19 @@ export const TaskComposer = memo(function TaskComposer({
             </div>
           </div>
         </div>
+        <div className="followup-hint" id={helpId}>
+          {(rootStatus === 'running' || busy) && <span className="is-live">执行中</span>}
+          {rootStatus === 'running' ? (
+            <>
+              <span><kbd>Enter</kbd> 完成后发送</span>
+              {immediateGate.ok && <span className="wb-compose-running-tip"><kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>Enter</kbd> 立即发送</span>}
+            </>
+          ) : (
+            <span><kbd>Enter</kbd> {rootStatus === 'queued' ? '加入待发送' : '发送'}</span>
+          )}
+          <span><kbd>Shift</kbd> + <kbd>Enter</kbd> 换行</span>
+        </div>
       </div>
     </footer>
   )
-})
+}

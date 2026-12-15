@@ -1,6 +1,6 @@
 {
   "name": "agentdeck",
-  "version": "0.41.0",
+  "version": "0.42.0",
   "description": "本地任务看板 — 把任务派给本地 agent 执行",
   "main": "./out/main/bootstrap.js",
   "author": "agentdeck",
@@ -158,6 +158,7 @@
     "ship": "node scripts/ship.mjs",
     "smoke:hot-feed": "node scripts/smoke-hot-feed.mjs",
     "smoke:turn-window": "node scripts/smoke-turn-window.mjs",
+    "smoke:chat": "node scripts/smoke-markdown.mjs && node scripts/smoke-turn-window.mjs && node scripts/smoke-ui-chat-composer.mjs && node scripts/smoke-workspace-preview.mjs && node scripts/smoke-workspace-preview-ui.mjs && node scripts/smoke-chat-studio.mjs && node scripts/smoke-web-preview.mjs",
     "smoke:workspace-git": "node scripts/smoke-workspace-git.mjs",
     "smoke:workspace-files": "node scripts/smoke-workspace-files.mjs",
     "smoke:usage-subscriptions": "node scripts/smoke-usage-subscriptions.mjs",

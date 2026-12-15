@@ -255,7 +255,8 @@ html.light .code-token { color: var(--shiki-light); font-style: var(--shiki-ligh
 .code-change-bar i { display: block; height: 100%; min-width: 2px; }
 .code-change-bar i.is-add { background: var(--ok); }
 .code-change-bar i.is-del { background: var(--err); }
-.code-goto { display: inline-flex; align-items: center; gap: 4px; }
+.code-goto { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.code-goto input { flex: 0 0 64px; min-width: 0; }
 .code-goto input { width: 64px; padding: 5px 7px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg-inset); color: var(--text); font: inherit; }
 .code-goto input:focus { outline: none; border-color: var(--focus-ring-color); box-shadow: var(--focus-halo); }
 /* diff 跳转的新/旧文件侧选择器：与行号输入框同一套外观（审查项 4） */
@@ -263,7 +264,6 @@ html.light .code-token { color: var(--shiki-light); font-style: var(--shiki-ligh
 .code-goto-side:focus { outline: none; border-color: var(--focus-ring-color); box-shadow: var(--focus-halo); }
 /* 行号/符号列横向吸附：横向滚动时始终知道读到第几行 */
 .code-viewer .code-line-number { position: sticky; z-index: 2; left: 0; background: var(--bg); }
-.code-viewer .code-line-number:not(.code-line-number-old) { left: 50px; }
 .code-viewer.is-diff .code-line-number:not(.code-line-number-old) { left: 42px; }
 .code-viewer .code-line-sign { position: sticky; z-index: 2; left: 50px; background: var(--bg); }
 .code-viewer.is-diff .code-line-sign { left: 84px; }

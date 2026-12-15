@@ -2,6 +2,7 @@ import { memo, useMemo } from 'react'
 import { Copy, FolderTree, GitBranch } from 'lucide-react'
 import { DiffView, parseDiff } from '../DiffView'
 import { ui } from '../../ui/interaction-center'
+import { previewDirectory, worktreeReclaimed } from '../../ui/openWorkspacePreview'
 import { WorkspaceGitCard } from '../WorkspaceGitCard'
 import type { Task } from '../../../../shared/types'
 import { currentGitChanges, currentGitSnapshot } from '../../../../shared/git-snapshot'
@@ -46,7 +47,8 @@ export const GitSummary = memo(function GitSummary({ task, onBrowseFiles }: { ta
       ui.toast.success('diff 已复制')
     } catch { ui.toast.error('复制失败') }
   }
-  const hasWorkdir = Boolean(task.worktree?.path?.trim() || task.workdir)
+  const dir = previewDirectory(task)
+  const hasWorkdir = Boolean(dir)
   const hasSummary = state === 'available' || state === 'historical' || historical
   return (
     <div className="git-pane" tabIndex={0} aria-label="Git 改动" data-snapshot-state={state}>
@@ -56,10 +58,10 @@ export const GitSummary = memo(function GitSummary({ task, onBrowseFiles }: { ta
               workdir 定位与 tasks:fileDiff 同规则：优先委派 worktree 真实目录，否则任务绑定目录。 */}
           {hasWorkdir && (
             <div className="git-pane-live">
-              <span className="git-pane-live-label">当前工作区</span>
-              <WorkspaceGitCard dir={task.worktree?.path?.trim() || task.workdir} />
+              <span className="git-pane-live-label">{worktreeReclaimed(task) ? '主仓库当前内容' : '当前工作区'}</span>
+              <WorkspaceGitCard dir={dir} />
               <button type="button" className="btn detail-btn-ghost git-pane-browse" onClick={() => ui.openGit({
-                dir: task.integration ? task.worktree?.repoDir || task.workdir : task.worktree?.path?.trim() || task.workdir,
+                dir: task.integration ? task.worktree?.repoDir || dir : dir,
                 mode: task.integration ? 'integrations' : 'working-tree', focusTaskId: task.id, focusBranch: task.integration?.branch
               })}><GitBranch size={13} aria-hidden="true" /> Git 工作台</button>
               <button type="button" className="btn detail-btn-ghost git-pane-browse" title={onBrowseFiles ? '切换到工作区文件树' : '在侧栏分页里浏览工作区文件树（任务产物不出应用）'} onClick={() => {
@@ -67,7 +69,6 @@ export const GitSummary = memo(function GitSummary({ task, onBrowseFiles }: { ta
                   onBrowseFiles()
                   return
                 }
-                const dir = task.worktree?.path?.trim() || task.workdir
                 const name = dir.split(/[\\/]/).filter(Boolean).pop() ?? dir
                 ui.dock.open({ id: `files:${task.id}`, kind: 'files', title: `文件 · ${name}`, payload: { taskId: task.id, workdir: dir } })
               }}><FolderTree size={13} aria-hidden="true" /> 浏览文件</button>

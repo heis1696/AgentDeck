@@ -454,6 +454,7 @@ export interface WorkspaceFileRead {
   content?: string
   truncated?: boolean
   size?: number
+  image?: { mime: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp'; base64: string }
 }
 
 /** Renderer-safe snapshot of the optional business-brain sidecar. */
@@ -658,6 +659,7 @@ export interface AgentDeckApi {
   }
   pickDir: () => Promise<string>
   openPath: (target: string) => Promise<void>
+  openWebPreview: (url: string) => Promise<void>
   workspace: {
     /** 目录 git 概览（分支/领先落后/未提交计数/最近提交）；非仓库返回 ok:false code:'not-a-repo' */
     gitSummary: (dir: string) => Promise<WorkspaceGitSummary>

@@ -3,9 +3,11 @@
 //   <delegate to reason>派单</delegate>、<continue start>硬切简报</continue>、
 //   <round outcome reason/>自评、<review of verdict note/>审核
 // 围栏代码块走内置高亮器（零依赖）+ 语言标签 + 一键复制卡片
-import { cloneElement, isValidElement, memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Children, cloneElement, isValidElement, memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { ChatImage, ChatLink, ChatText, InlineCode, SplitCode } from './ChatResources'
+import { ui } from '../ui/interaction-center'
 import { AlertTriangle, BrainCircuit, Check, CheckCircle2, ChevronRight, CornerDownRight, Copy, FastForward, Info, Lightbulb, MessageSquare, PauseCircle, RotateCcw, Search, ShieldAlert, Sparkles, StickyNote, Zap } from 'lucide-react'
-import ReactMarkdown from 'react-markdown'
+import ReactMarkdown, { defaultUrlTransform } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type { RelayConclusionStatus } from '../../../shared/family'
 import { codeRangeAt, collectCodeRanges, type CodeRange } from '../utils/markdownCodeRanges'
@@ -671,7 +673,7 @@ function CodeCard({ code, lang }: { code: string; lang?: string }) {
         copyTimerRef.current = undefined
         setCopied(false)
       }, 1400)
-    })
+    }).catch(() => ui.toast.error('复制代码失败'))
   }
   return (
     <div className="md-code" data-lang-tone={langToneOf(lang)}>
@@ -681,6 +683,7 @@ function CodeCard({ code, lang }: { code: string; lang?: string }) {
           <span className="md-code-lang">{lang || 'text'}</span>
           {lineCount > 1 && <span className="md-code-lines">{lineCount} 行</span>}
         </span>
+        <SplitCode code={code} lang={lang} />
         <button type="button" className={copied ? 'md-code-copy ok' : 'md-code-copy'} onClick={copy}>
           {copied ? <><Check size={11} aria-hidden="true" /> 已复制</> : <><Copy size={11} aria-hidden="true" /> 复制</>}
         </button>
@@ -776,20 +779,27 @@ function calloutView(children: ReactNode): ReactNode | null {
   )
 }
 
+function linkedText(children: ReactNode) {
+  return Children.map(children, (child) => typeof child === 'string' ? <ChatText text={child} /> : child)
+}
+
+function resourceUrl(url: string) {
+  return /^(?:file:\/\/\/|[a-z]:(?:[\\/]|%5c)|[^/:]+\.\w+:\d+(?::\d+)?$)/i.test(url) ? url : defaultUrlTransform(url)
+}
+
 const MD_COMPONENTS = {
   pre: preOverride,
+  code: InlineCode,
+  p: ({ children }: { children?: ReactNode }) => <p>{linkedText(children)}</p>,
+  li: ({ children, className }: { children?: ReactNode; className?: string }) => <li className={className}>{linkedText(children)}</li>,
   blockquote: ({ children }: { children?: ReactNode }) => calloutView(children) ?? <blockquote>{children}</blockquote>,
   table: ({ children }: { children?: ReactNode }) => (
     <div className="md-table-wrap">
       <table>{children}</table>
     </div>
   ),
-  a: ({ href, children }: { href?: string; children?: ReactNode }) => (
-    <a href={href} target="_blank" rel="noreferrer">
-      {children}
-      {href && /^https?:\/\//.test(href) && <span className="md-link-ext" aria-hidden="true">↗</span>}
-    </a>
-  )
+  a: ChatLink,
+  img: ChatImage
 }
 
 // 未闭合标记的正文边界：到下一个协议标签或第一个空行为止（对齐 CommonMark HTML block 的终止条件），
@@ -913,7 +923,7 @@ function pushMarkdown(mdText: string, nodes: ReactNode[]) {
 function pushRawMarkdown(mdText: string, nodes: ReactNode[]) {
   if (!mdText) return
   nodes.push(
-    <ReactMarkdown key={nodes.length} remarkPlugins={REMARK_PLUGINS} components={MD_COMPONENTS}>
+    <ReactMarkdown key={nodes.length} remarkPlugins={REMARK_PLUGINS} components={MD_COMPONENTS} urlTransform={resourceUrl}>
       {mdText}
     </ReactMarkdown>
   )
