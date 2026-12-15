@@ -67,12 +67,12 @@ export function GitInputDialog({ kind, initial = '', onClose, onSubmit }: GitInp
           <label className="field">
             <span>重置模式</span>
             <select className="gw-select" value={resetMode} onChange={(event) => setResetMode(event.target.value as GitInputValue['resetMode'])} autoFocus>
-              <option value="soft">Soft — 保留暂存区和工作区</option>
-              <option value="mixed">Mixed — 保留工作区，重置暂存区</option>
-              <option value="hard">Hard — 丢弃已跟踪文件的暂存和工作区改动</option>
+              <option value="soft">软重置 (Soft) — 保留暂存区和工作区改动</option>
+              <option value="mixed">混合重置 (Mixed) — 保留工作区，清空暂存区</option>
+              <option value="hard">硬重置 (Hard) — 丢弃已跟踪文件的全部改动</option>
             </select>
           </label>
-          {resetMode === 'hard' && <p className="hint gw-input-dialog-warning" role="alert">Hard 会丢弃已跟踪文件的改动，执行前需要再次确认。</p>}
+          {resetMode === 'hard' && <p className="hint gw-input-dialog-warning" role="alert">硬重置会丢弃已跟踪文件的所有改动，执行前需要再次确认。</p>}
         </>}
         <div className="dialog-footer">
           <button className="btn gw-btn" type="button" onClick={onClose}>取消</button>

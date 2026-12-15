@@ -306,6 +306,7 @@ let syncMode = 'success'
 let releaseSync
 let pendingStashPreview
 let reads = 0
+let savedCredentials = []
 const api = window.agentdeck.gitUi = {
   repos: async dirs => {
     remember('repos', dirs)
@@ -365,6 +366,23 @@ const api = window.agentdeck.gitUi = {
   conflictResolveSide: command('adopt', { file: 'src/a.txt', side: 'ours', staged: true }),
   conflictAbort: command('abort', { kind: 'merge', completed: true, message: '恢复' }),
   outputList: command('outputList', []), openBackupsDir: command('backups', { dir: '/backup' }),
+  credentialList: async () => {
+    remember('credentialList', undefined)
+    return ok({ entries: savedCredentials.map(({ id, host, username, updatedAt }) => ({ id, host, username, updatedAt })), encryptionAvailable: true })
+  },
+  credentialSave: async input => {
+    remember('credentialSave', input)
+    const existing = savedCredentials.find(item => item.host === input.host)
+    const entry = { id: existing?.id || `cred_${savedCredentials.length + 1}`, host: input.host, username: input.username, updatedAt: Date.now() }
+    savedCredentials = existing ? savedCredentials.map(item => item.id === entry.id ? entry : item) : [entry, ...savedCredentials]
+    return ok(entry)
+  },
+  credentialDelete: async input => {
+    remember('credentialDelete', input)
+    const before = savedCredentials.length
+    savedCredentials = savedCredentials.filter(item => item.id !== input.id)
+    return ok({ deleted: savedCredentials.length !== before })
+  },
   onOutput: subscribe('output'), onChanged: subscribe('changed')
 }
 const refresh = () => act(async () => { emit('changed', { repoDir: dir, reason: 'test', ts: Date.now() }) })
@@ -381,11 +399,11 @@ const selectedTab = node => node.classList.contains('active') || node.classList.
 await render(GitWorkbenchView, props)
 await waitFor(() => all('.gw-tab').length === 3 && !!query('.gw-commit-row'), '干净工作区默认图谱')
 assert.deepEqual(last('repos'), [dir, '/task'])
-assert.deepEqual(all('.gw-tab').map(node => node.textContent.trim().replace(/\s+/g, ' ')).map(text => text.match(/提交图谱|工作区变更|集成分支审查/)?.[0]),
-  ['提交图谱', '工作区变更', '集成分支审查'])
-assert.ok(selectedTab(tab(/提交图谱/)))
+assert.deepEqual(all('.gw-tab').map(node => node.textContent.trim().replace(/\s+/g, ' ')).map(text => text.match(/提交历史|工作区变更|集成分支审查/)?.[0]),
+  ['提交历史', '工作区变更', '集成分支审查'])
+assert.ok(selectedTab(tab(/提交历史/)))
 assert.equal(last('refs'), dir)
-for (const label of [/AgentDeck 联动/, /本地分支/, /远端分支/, /Tags/i, /Stashes/i]) assert.match(host.textContent, label)
+for (const label of [/AgentDeck 联动/, /本地分支/, /远端分支/, /标签/, /贮藏/]) assert.match(host.textContent, label)
 assert.ok(all('.gw-commit-row svg').length >= 2)
 assert.ok(query('.gw-commit-row svg circle'))
 assert.match(query('.gw-commit-row').innerHTML, /--git-lane-[0-7]/)
@@ -406,10 +424,10 @@ assert.equal(last('log').snapshotTips, undefined, '刷新不应沿用分页快�
 assert.equal(commits[0].parents.length, 2)
 await context(commitRow(/合并提交/))
 assert.equal(menuItem(/Cherry.Pick|拣选/i).disabled, true, '合并提交右键不应允许 Cherry-Pick')
-assert.equal(menuItem(/Revert|还原/i).disabled, true, '合并提交右键不应允许 Revert')
+assert.equal(menuItem(/Revert|还原|撤销/i).disabled, true, '合并提交右键不应允许 Revert')
 await waitFor(() => last('commitDetail')?.commitSha === head && !!query('.gw-commit-actions'), '合并提交详情')
 assert.equal(button(/Cherry.Pick|拣选/i, query('.gw-commit-actions')).disabled, true, '合并提交详情不应允许 Cherry-Pick')
-assert.equal(button(/Revert|还原/i, query('.gw-commit-actions')).disabled, true, '合并提交详情不应允许 Revert')
+assert.equal(button(/Revert|还原|撤销/i, query('.gw-commit-actions')).disabled, true, '合并提交详情不应允许 Revert')
 await closeMenu()
 const logSearch = query('.gw-log-filter input')
 await input(logSearch, 'Alice')
@@ -430,7 +448,7 @@ await click(commitRow(/搜索/))
 await waitFor(() => last('commitDetail')?.commitSha === firstParent, '提交详情')
 assert.deepEqual(last('commitDetail'), { dir, commitSha: firstParent })
 assert.equal(button(/Cherry.Pick|拣选/i, query('.gw-commit-actions')).disabled, false, '普通提交仍可 Cherry-Pick')
-assert.equal(button(/Revert|还原/i, query('.gw-commit-actions')).disabled, false, '普通提交仍可 Revert')
+assert.equal(button(/Revert|还原|撤销/i, query('.gw-commit-actions')).disabled, false, '普通提交仍可 Revert')
 assert.match(host.textContent, /完整正文/)
 await click(fileRow(/history\.txt/))
 await waitFor(() => last('diff')?.scope === 'commit', '历史文件 Diff')
@@ -447,7 +465,7 @@ for (const label of [/复制.*路径/, /定位/]) menuItem(label)
 await click(menuItem(/定位/))
 assert.deepEqual(last('revealFile'), { dir, file: 'history-three.txt' })
 await context(commitRow(/搜索/))
-for (const label of [/检出|Checkout/i, /新建分支/, /标签|Tag/i, /Cherry.Pick|拣选/i, /Revert|还原/i, /重置|Reset/i, /Hash/, /Agent.*解释/]) menuItem(label)
+for (const label of [/检出|Checkout/i, /新建分支/, /标签|Tag/i, /Cherry.Pick|拣选/i, /Revert|还原|撤销/i, /重置|Reset/i, /Hash/, /Agent.*解释/]) menuItem(label)
 await click(menuItem(/Agent.*解释/))
 await waitFor(() => last('dispatch')?.action === 'explain-commit', '解释提交派发')
 assert.equal(last('dispatch').dir, dir)
@@ -477,13 +495,13 @@ await input(tagFields[0], 'v2.0')
 await input(tagFields[1], '发布说明')
 await submitDialog()
 assert.deepEqual(last('tagOp'), { dir, op: 'create', name: 'v2.0', target: firstParent, message: '发布说明', expectedHeadSha: head, expectedBranch: 'main' })
-await click(button(/\+ 分支/))
+await click(button(/\+ 新建分支/))
 await input(query('.gw-input-dialog input'), 'new-topic')
 await submitDialog()
 assert.equal(last('branchOp').name, 'new-topic')
 assert.equal(last('branchOp').op, 'create')
 assert.equal(last('branchOp').expectedBranch, 'main')
-await click(button(/Stash ▾/))
+await click(button(/贮藏 ▾/))
 await click(menuItem(/保存贮藏/))
 await input(query('.gw-input-dialog input[type=text]'), '保留进行中的工作')
 await click(query('.gw-input-dialog input[type=checkbox]'))
@@ -624,27 +642,28 @@ assert.equal(last('commit').dir, dir)
 assert.equal(last('commit').message, '提交草稿')
 assert.equal(last('commit').expectedHeadSha, head)
 assert.equal(last('commit').expectedBranch, 'main')
-await click(button(/Push/))
+await click(button(/首次推送|推送/, query('.gw-topbar')))
 assert.equal(last('sync').op, 'push')
 assert.equal(last('sync').setUpstream, true)
 assert.equal(last('sync').expectedHeadSha, head)
 assert.equal(last('sync').expectedBranch, 'main')
-await input(findText('select', /Pull 策略/, host), 'rebase')
-await click(button(/Pull/))
+await input(findText('select', /拉取策略/, host), 'rebase')
+await click(button(/^拉取$/, query('.gw-topbar')))
 assert.equal(last('sync').op, 'pull')
 assert.equal(last('sync').pullMode, 'rebase')
 assert.equal(last('sync').expectedHeadSha, head)
 assert.equal(last('sync').expectedBranch, 'main')
 syncMode = 'pending'
-await click(button(/Fetch/))
-await click(button(/取消/))
+await click(button(/^获取$/, query('.gw-topbar')))
+await waitFor(() => !!query('.gw-progress-bar'), '获取期间应显示进度条')
+await click(button(/取消操作/, query('.gw-progress-bar')))
 assert.equal(last('cancel'), last('sync').opId)
 await act(async () => { releaseSync({ ok: false, code: 'cancelled', error: 'cancelled' }) })
 syncMode = 'success'
-assert.equal(button(/Fetch/).disabled, false)
+assert.equal(button(/^获取$/, query('.gw-topbar')).disabled, false)
 
 const writesBeforeSwitch = count('branchOp')
-await click(button(/\+ 分支/))
+await click(button(/\+ 新建分支/))
 await input(query('.gw-input-dialog input'), 'stale-topic')
 status = { ...dirty, branch: 'other' }
 await refresh()
@@ -657,7 +676,7 @@ await refresh()
 await confirm()
 assert.equal(count('branchOp'), writesBeforeSwitch, '同一 SHA 切分支后不得执行旧确认框的写操作')
 
-await click(button(/Stash ▾/))
+await click(button(/贮藏 ▾/))
 status = { ...dirty, activeTasks: [{ taskId: 'active', issueIdentifier: 'AD-99', title: '后台任务', status: 'running' }] }
 await refresh()
 const stashBeforeCancel = count('stashOp')
@@ -667,7 +686,7 @@ await act(async () => { ui.confirmHost.respond(false) })
 assert.equal(count('stashOp'), stashBeforeCancel, '取消确认不得应用贮藏')
 assert.ok(query('.gw-soft-banner .gw-dot-live'))
 assert.match(query('.gw-soft-banner').textContent, /AD-99|后台任务/)
-for (const label of [/Fetch/, /Pull/, /Push/, /全部暂存/, /AI 起草/]) assert.equal(button(label).disabled, false, `${label} 不应被普通任务锁死`)
+for (const label of [/^获取$/, /^拉取$/, /首次推送|推送/, /全部暂存/, /AI 起草/]) assert.equal(button(label).disabled, false, `${label} 不应被普通任务锁死`)
 async function confirmActiveTask(name, before, description) {
   assert.equal(count(name), before, `${description} 确认前不得执行`)
   const activeConfirmation = ui.getState().confirm
@@ -677,18 +696,18 @@ async function confirmActiveTask(name, before, description) {
   await waitFor(() => count(name) === before + 1, `${description} 确认后执行`)
 }
 let beforeWrite = count('sync')
-await click(button(/Pull/))
+await click(button(/^拉取$/, query('.gw-topbar')))
 await confirmActiveTask('sync', beforeWrite, 'Pull')
 assert.equal(last('sync').op, 'pull')
 
 await input(query('.gw-wt-commit textarea'), '修订提交')
 await click(query('.gw-wt-commit input[type=checkbox]'))
 beforeWrite = count('commit')
-await click(button(/修改提交/, query('.gw-wt-commit')))
+await click(button(/修正提交/, query('.gw-wt-commit')))
 await confirmActiveTask('commit', beforeWrite, 'Amend')
 assert.deepEqual(last('commit'), { dir, message: '修订提交', amend: true, expectedHeadSha: head, expectedBranch: 'main' })
 
-await click(button(/Stash ▾/))
+await click(button(/贮藏 ▾/))
 await click(menuItem(/保存贮藏/))
 await input(query('.gw-input-dialog input[type=text]'), '活跃任务期间的贮藏')
 beforeWrite = count('stashOp')
@@ -741,7 +760,7 @@ assert.equal(last('tagOp').expectedBranch, 'main')
 
 for (const [op, label] of [['apply', /应用最新贮藏/], ['pop', /弹出最新贮藏/]]) {
   beforeWrite = count('stashOp')
-  await click(button(/Stash ▾/))
+  await click(button(/贮藏 ▾/))
   await click(menuItem(label))
   await confirmActiveTask('stashOp', beforeWrite, `顶部 Stash ${op}`)
   assert.deepEqual(last('stashOp'), { dir, op, ref: 'stash@{0}', expectedSha: secondParent,
@@ -775,14 +794,14 @@ async function staleStashPreview(select, description) {
   await select()
   await act(async () => { releasePreview(ok({ op: 'show-diff', ref: 'stash@{0}', summary: '完成',
     diff: { ...patch, file: 'stale-stash.patch', scope: 'range' } })) })
-  await waitFor(() => !button(/Fetch/).disabled, `${description} 慢速预览结束`)
+  await waitFor(() => !button(/^获取$/, query('.gw-topbar')).disabled, `${description} 慢速预览结束`)
   assert.notEqual(query('.gw-diffbar strong')?.getAttribute('title'), 'stale-stash.patch', `${description} 后过期贮藏预览不得覆盖`)
 }
 await staleStashPreview(async () => {
-  await click(tab(/提交图谱/))
-  assert.ok(selectedTab(tab(/提交图谱/)))
+  await click(tab(/提交历史/))
+  assert.ok(selectedTab(tab(/提交历史/)))
 }, '切换 Tab')
-assert.ok(selectedTab(tab(/提交图谱/)))
+assert.ok(selectedTab(tab(/提交历史/)))
 await waitFor(() => !!query('.gw-commit-actions'), '提交详情就绪')
 await staleStashPreview(() => click(commitRow(/合并提交/)), '重复点击当前提交')
 await staleStashPreview(() => click(fileRow(/history-two\.txt/)), '选择提交文件')
@@ -817,10 +836,10 @@ for (const ownership of ['locked-by-task', 'readonly-managed']) {
   status = { ...dirty, ownership, readOnlyReason: '保护原因', activeTasks: [{ taskId: 'active', title: '后台任务', status: 'running' }] }
   await open({ dir, mode: 'working-tree' })
   assert.match(host.textContent, /保护原因/)
-  for (const label of [/Pull/, /Push/, /全部暂存/, /全部取消暂存/]) assert.equal(button(label).disabled, true, `${ownership}: ${label}`)
-  assert.equal(button(/Fetch/).disabled, false)
+  for (const label of [/^拉取$/, /首次推送|推送/, /全部暂存/, /全部取消暂存/]) assert.equal(button(label).disabled, true, `${ownership}: ${label}`)
+  assert.equal(button(/^获取$/, query('.gw-topbar')).disabled, false)
   const syncBefore = count('sync')
-  await click(button(/Fetch/))
+  await click(button(/^获取$/, query('.gw-topbar')))
   assert.equal(count('sync'), syncBefore + 1)
   assert.equal(last('sync').op, 'fetch')
   assert.equal(last('sync').dir, dir)
@@ -838,7 +857,7 @@ for (const ownership of ['locked-by-task', 'readonly-managed']) {
   assert.deepEqual(last('revealFile'), { dir, file: 'src/a.txt' })
   await click(treeItem(/stash@\{0\}|WIP: 保存修改/))
   assert.deepEqual(last('stashOp'), { dir, op: 'show-diff', ref: 'stash@{0}', expectedSha: secondParent })
-  await click(tab(/提交图谱/))
+  await click(tab(/提交历史/))
   await waitFor(() => !!query('.gw-commit-row'), `${ownership} 日志`)
   await context(commitRow(/合并提交/))
   await click(menuItem(/Agent.*解释/))
@@ -909,7 +928,7 @@ const splitCases = [
 async function prepareSplit(test) {
   await open({ dir, mode: test.mode })
   await waitFor(() => test.mode === 'log' ? !!query('.gw-commit-row') : !!query('.gw-wt-commit'), `${test.name} 布局`)
-  if (test.output) await click(button(/Output/))
+  if (test.output) await click(button(/命令日志/, query('.gw-topbar')))
   const node = query(test.selector)
   assert.ok(node, `缺少分割条：${test.name}`)
   return node
@@ -963,7 +982,7 @@ await open({ dir, mode: 'working-tree' })
 assert.ok(selectedTab(tab(/工作区变更/)), '显式工作区模式不应被干净状态覆盖')
 status = dirty
 await open({ dir, mode: 'log' })
-assert.ok(selectedTab(tab(/提交图谱/)), '显式图谱模式不应被脏状态覆盖')
+assert.ok(selectedTab(tab(/提交历史/)), '显式图谱模式不应被脏状态覆盖')
 await open({ dir, mode: 'working-tree' })
 draftMode = 'pending'
 await click(button(/AI 起草/, commitPane()))
@@ -1012,7 +1031,7 @@ await open({ dir, mode: 'working-tree', focusFile: 'src/a.txt' })
 assert.match(query('.gw-conflict').textContent, /merge.*a\.txt/)
 await click(button(/采用己方/))
 assert.deepEqual(last('adopt'), { dir, file: 'src/a.txt', side: 'ours', markResolved: true })
-await click(button(/中止恢复/))
+await click(button(/中止并恢复/))
 await confirm()
 assert.deepEqual(last('abort'), { dir, kind: 'merge' })
 status = dirty
@@ -1030,7 +1049,7 @@ const entry = { repoDir: dir, id: 'output-1', ts: 2, cmd: 'git status', ok: true
   stdout: 'hello', stderr: 'Authorization: Basic secret' }
 await act(async () => { emit('output', entry) })
 assert.match(query('.gw-output').textContent, /git status/)
-await click(button(/Output/))
+await click(button(/命令日志/, query('.gw-topbar')))
 assert.doesNotMatch(query('.gw-output').textContent, /secret/)
 assert.match(query('.gw-output').textContent, /hello/)
 
@@ -1083,8 +1102,8 @@ assert.deepEqual(added, ['/picked-repo'])
     [/AgentDeck 联动/, 'agent', 'layers', 1],
     [/本地分支/, 'local', 'git-branch', 2],
     [/远端分支/, 'remote', 'globe', 1],
-    [/Tags/i, 'tag', 'tag', 1],
-    [/Stashes/i, 'stash', 'archive', 1]
+    [/标签/, 'tag', 'tag', 1],
+    [/贮藏/, 'stash', 'archive', 1]
   ]
   await waitFor(() => all('.gw-sidebar .gw-tree-section').length === 5 && all('.gw-tree-item').some(node => /origin\/main/.test(textOf(node))), '五个导航分组')
   for (const [label, category, iconName, expectedCount] of groupCases) {
@@ -1107,7 +1126,7 @@ assert.deepEqual(added, ['/picked-repo'])
   refs.stashes = []
   await refresh()
   await waitFor(() => /暂无标签/.test(host.textContent) && /暂无贮藏/.test(host.textContent), '空标签及贮藏占位')
-  for (const label of [/Tags/i, /Stashes/i]) {
+  for (const label of [/标签/, /贮藏/]) {
     const section = findText('.gw-sidebar .gw-tree-section', label, host)
     assert.equal(query('.cnt', section)?.textContent.trim(), '0')
     assert.ok(query('.gw-tree-items', section))
@@ -1143,7 +1162,7 @@ assert.deepEqual(added, ['/picked-repo'])
   assert.equal(stagedBar.getAttribute('aria-valuemax'), '80')
   assert.ok(stagedBar.previousElementSibling?.matches('.gw-file-section'))
   assert.ok(stagedBar.nextElementSibling?.matches('.gw-file-section'))
-  assert.match(stagedBar.previousElementSibling.textContent, /未暂存/)
+  assert.match(stagedBar.previousElementSibling.textContent, /待暂存/)
   assert.match(stagedBar.nextElementSibling.textContent, /已暂存/)
   assert.equal(stagedHeight(), 55)
   assert.equal(stagedBar.previousElementSibling.style.flex, '0 0 auto')
@@ -1182,21 +1201,59 @@ assert.deepEqual(added, ['/picked-repo'])
   let syncResult = 'auth-required'
   api.sync = async request => {
     remember('sync', request)
-    if (request.allowInteractiveAuth) return ok({ op: request.op, summary: '同步完成' })
+    if (request.allowInteractiveAuth || request.ephemeralCredential || savedCredentials.some(item => item.host === 'http://192.168.70.253:9080')) {
+      return ok({ op: request.op, summary: '同步完成' })
+    }
     if (syncResult === 'throw') throw new Error('同步连接异常')
     if (syncResult === 'cancelled') return { ok: false, code: 'cancelled', error: 'cancelled' }
-    return { ok: false, code: syncResult, error: authError }
+    return { ok: false, code: syncResult, error: authError, ...(syncResult === 'auth-required' ? { authRequired: true, authHost: 'http://192.168.70.253:9080' } : {}) }
   }
-  await click(button(/Fetch/, query('.gw-topbar')))
-  await waitFor(() => !!query('.gw-error-banner[role=alert]'), '认证失败错误横幅')
+  // 1) 认证失败时直接自动弹出远端登录窗，输入账号密码保存密码库后立即自动重跑同步
+  savedCredentials = []
+  await act(async () => { ui.toast.clear() })
+  await click(button(/^获取$/, query('.gw-topbar')))
+  await waitFor(() => !!query('.gw-cred-dialog[role=dialog]', document), '认证失败应直接自动弹出登录窗')
+  const loginDialog = query('.gw-cred-dialog[role=dialog]', document)
+  assert.equal(query('input[aria-label="远端服务器地址"]', loginDialog).value, 'http://192.168.70.253:9080')
+  assert.equal(ui.getState().toasts.filter(t => t.kind === 'error').length, 0, '已被横幅/登录窗承接的失败不应同时弹巨型错误 Toast')
+  await input(query('input[aria-label="用户名"]', loginDialog), 'xbm')
+  await input(query('input[aria-label="密码或访问令牌"]', loginDialog), 'top-secret')
+  const syncBeforeCred = count('sync')
+  await click(query('button[type=submit]', loginDialog))
+  await waitFor(() => count('sync') > syncBeforeCred && !query('.gw-cred-dialog', document), '保存凭据并自动重试获取')
+  assert.equal(last('credentialSave').host, 'http://192.168.70.253:9080')
+  assert.equal(last('credentialSave').username, 'xbm')
+  assert.equal(last('sync').op, 'fetch')
+  assert.ok(!query('.gw-error-banner[role=alert]'), '重试成功后清除错误横幅')
+
+  // 2) 取消勾选记住密码时走 ephemeralCredential 不落盘
+  savedCredentials = []
+  const savesBeforeEphemeral = count('credentialSave')
+  await click(button(/^拉取$/, query('.gw-topbar')))
+  await waitFor(() => !!query('.gw-cred-dialog[role=dialog]', document), '拉取认证失败自动弹登录窗')
+  const ephDialog = query('.gw-cred-dialog[role=dialog]', document)
+  await input(query('input[aria-label="用户名"]', ephDialog), 'temp-user')
+  await input(query('input[aria-label="密码或访问令牌"]', ephDialog), 'once-pass')
+  await click(query('input[type=checkbox]', ephDialog))
+  await click(query('button[type=submit]', ephDialog))
+  await waitFor(() => !query('.gw-cred-dialog', document) && !!last('sync')?.ephemeralCredential, '一次性凭据重试拉取')
+  assert.deepEqual(last('sync').ephemeralCredential, { username: 'temp-user', secret: 'once-pass' })
+  assert.equal(count('credentialSave'), savesBeforeEphemeral, '未勾选记住时不应写入密码库')
+
+  // 3) 登录窗取消后，紧凑错误横幅默认折叠，展开可查看并划选复制完整脱敏报错，且支持从横幅再次打开登录窗或改用系统弹窗
+  await click(button(/^获取$/, query('.gw-topbar')))
+  await waitFor(() => !!query('.gw-cred-dialog[role=dialog]', document), '再次弹登录窗')
+  await click(button(/^取消$/, query('.gw-cred-dialog', document)))
+  await waitFor(() => !!query('.gw-error-banner[role=alert]'), '取消登录后保留紧凑错误横幅')
   let errorBanner = query('.gw-error-banner[role=alert]')
+  assert.ok(!query('.gw-error-banner-text', errorBanner), '多行错误横幅默认应折叠收起，不爆窗')
+  await click(button(/展开详情/, errorBanner))
+  await waitFor(() => !!query('.gw-error-banner-text', errorBanner), '点击展开查看完整错误详情')
   const errorText = query('.gw-error-banner-text', errorBanner)
   assert.equal(query('.gw-error-code', errorBanner)?.textContent.trim(), 'auth-required')
   assert.equal(errorText?.textContent, sanitizeGitOutput(authError), '显示完整脱敏错误')
   assert.equal(window.getComputedStyle(errorText).userSelect, 'text', '错误正文样式应允许用户选中')
-  assert.match(errorBanner.textContent, /Fetch|获取|抓取/i, '错误横幅应展示失败操作')
-  assert.match(errorBanner.textContent, /凭据管理器/)
-  assert.match(errorBanner.textContent, /SmartGit/)
+  assert.match(errorBanner.textContent, /获取失败/, '错误横幅应展示中文失败操作')
   const selection = window.getSelection()
   const textRange = document.createRange()
   textRange.selectNodeContents(errorText)
@@ -1205,19 +1262,19 @@ assert.deepEqual(added, ['/picked-repo'])
   assert.equal(selection.toString(), sanitizeGitOutput(authError), '错误正文应可选中')
   selection.removeAllRanges()
   await navigator.clipboard.writeText('clipboard-before-error')
-  await click(button(/复制错误/, errorBanner))
+  await click(button(/复制报错/, errorBanner))
   const copiedError = await navigator.clipboard.readText()
   assert.match(copiedError, /auth-required/)
   assert.ok(copiedError.includes(sanitizeGitOutput(authError)), '应复制完整错误正文')
   assert.doesNotMatch(copiedError, /secret/)
-  assert.ok(ui.getState().toasts.some(toast => toast.kind === 'success' && /复制/.test(toast.text)), '复制错误应提示成功')
+  assert.ok(ui.getState().toasts.some(toast => toast.kind === 'success' && /复制/.test(toast.text)), '复制报错应提示成功')
   const failedOutput = { repoDir: dir, id: 'output-auth-failure', ts: Date.now(), cmd: 'git fetch origin', ok: false, code: 17, durationMs: 42,
     stdout: 'fetch stdout sentinel', stderr: 'fetch stderr sentinel\nAuthorization: Basic secret' }
   await act(async () => { emit('output', failedOutput) })
-  assert.ok(query('.gw-topbar .gw-dot-err'), '最近命令失败时 Output 应显示红点')
-  await click(button(/查看 Output/, errorBanner))
-  await waitFor(() => !!query('.gw-output details'), '从错误横幅展开 Output')
-  assert.ok(query('.gw-error-banner[role=alert]'), '打开 Output 不应关闭错误横幅')
+  assert.ok(query('.gw-topbar .gw-dot-err'), '最近命令失败时命令日志应显示红点')
+  await click(button(/命令日志/, errorBanner))
+  await waitFor(() => !!query('.gw-output details'), '从错误横幅展开命令日志')
+  assert.ok(query('.gw-error-banner[role=alert]'), '打开命令日志不应关闭错误横幅')
   const outputDetail = findText('.gw-output details', /git fetch origin/, host)
   if (!outputDetail.open) await click(query('summary', outputDetail))
   async function assertOutputCopy(copyButton) {
@@ -1233,59 +1290,130 @@ assert.deepEqual(added, ['/picked-repo'])
   await assertOutputCopy(button(/复制/, outputDetail))
   await assertOutputCopy(button(/复制/, query('.gw-output-bar')))
   const syncBeforeRetry = count('sync')
-  await click(button(/凭据弹窗登录并重试/, errorBanner))
-  await waitFor(() => count('sync') > syncBeforeRetry, '认证弹窗重试同步')
+  await click(button(/凭据登录/, errorBanner))
+  await waitFor(() => !!query('.gw-cred-dialog[role=dialog]', document), '从错误横幅重新打开登录窗')
+  await click(button(/改用系统凭据弹窗/, query('.gw-cred-dialog', document)))
+  await waitFor(() => count('sync') > syncBeforeRetry, '改用系统凭据弹窗重试同步')
   assert.equal(last('sync').op, 'fetch')
   assert.equal(last('sync').dir, dir)
   assert.equal(last('sync').allowInteractiveAuth, true)
   await waitFor(() => !query('.gw-error-banner[role=alert]'), '成功后清除错误横幅')
-  await input(findText('select', /Pull 策略/, host), 'rebase')
-  for (const [operation, label] of [['pull', /Pull/], ['push', /Push/]]) {
+  await input(findText('select', /拉取策略/, host), 'rebase')
+  for (const [operation, label] of [['pull', /^拉取$/], ['push', /首次推送|推送/]]) {
     await click(button(label, query('.gw-topbar')))
-    await waitFor(() => !!query('.gw-error-banner[role=alert]'), `${operation} 认证失败`)
+    await waitFor(() => !!query('.gw-cred-dialog[role=dialog]', document), `${operation} 认证失败直弹登录窗`)
     const originalRequest = last('sync')
-    await click(button(/凭据弹窗登录并重试/, query('.gw-error-banner[role=alert]')))
+    await click(button(/改用系统凭据弹窗/, query('.gw-cred-dialog', document)))
     assert.equal(last('sync').op, operation)
     assert.equal(last('sync').allowInteractiveAuth, true)
     if (operation === 'pull') assert.equal(last('sync').pullMode, originalRequest.pullMode)
     if (operation === 'push') assert.equal(last('sync').setUpstream, originalRequest.setUpstream)
     await waitFor(() => !query('.gw-error-banner[role=alert]'), `${operation} 重试成功`)
   }
+  // 4) 密码库管理弹窗（顶栏 🔑 凭据：新增、展示、删除）
+  await click(button(/^凭据$/, query('.gw-topbar')))
+  await waitFor(() => !!query('.gw-vault-dialog[role=dialog]', document), '打开密码库管理弹窗')
+  const vaultDialog = query('.gw-vault-dialog[role=dialog]', document)
+  await input(query('input[aria-label="服务器地址"]', vaultDialog), 'http://192.168.70.253:9080/GaryQK/nxii.git')
+  await input(query('input[aria-label="用户名"]', vaultDialog), 'vault-user')
+  await input(query('input[aria-label="密码或访问令牌"]', vaultDialog), 'vault-pass')
+  await click(button(/加密保存/, vaultDialog))
+  await waitFor(() => !!query('.gw-vault-item', vaultDialog), '密码库保存后展示条目')
+  assert.match(query('.gw-vault-item', vaultDialog).textContent, /192\.168\.70\.253:9080/)
+  assert.doesNotMatch(vaultDialog.textContent, /vault-pass/, '密码库界面绝不可回显明文密码')
+  await click(button(/删除/, query('.gw-vault-item', vaultDialog)))
+  await waitFor(() => !query('.gw-vault-item', vaultDialog), '密码库删除条目')
+  await click(button(/^关闭$/, vaultDialog))
+
   syncResult = 'git-failed'
-  await click(button(/Fetch/, query('.gw-topbar')))
+  await click(button(/^获取$/, query('.gw-topbar')))
   await waitFor(() => !!query('.gw-error-banner[role=alert]'), '普通失败错误横幅')
   errorBanner = query('.gw-error-banner[role=alert]')
+  await click(button(/展开详情/, errorBanner))
   assert.equal(query('.gw-error-code', errorBanner)?.textContent.trim(), 'git-failed')
-  assert.ok(!all('button', errorBanner).some(node => /凭据弹窗登录并重试/.test(textOf(node))), '非认证错误不应显示登录重试')
+  assert.ok(!all('button', errorBanner).some(node => /凭据登录/.test(textOf(node))), '非认证错误不应显示凭据登录')
   await click(button(/关闭|×|✕|✖/, errorBanner))
   assert.ok(!query('.gw-error-banner[role=alert]'))
   syncResult = 'cancelled'
-  await click(button(/Fetch/, query('.gw-topbar')))
+  await click(button(/^获取$/, query('.gw-topbar')))
   assert.ok(!query('.gw-error-banner[role=alert]'), '取消操作不应显示错误横幅')
   syncResult = 'throw'
-  await click(button(/Fetch/, query('.gw-topbar')))
-  await waitFor(() => /同步连接异常/.test(query('.gw-error-banner-text')?.textContent || ''), '异常错误横幅')
+  await click(button(/^获取$/, query('.gw-topbar')))
+  await waitFor(() => /同步连接异常/.test(query('.gw-error-banner')?.textContent || ''), '异常错误横幅')
   await click(button(/关闭|×|✕|✖/, query('.gw-error-banner[role=alert]')))
   syncResult = 'git-failed'
-  await click(button(/Fetch/, query('.gw-topbar')))
+  await click(button(/^获取$/, query('.gw-topbar')))
   await waitFor(() => !!query('.gw-error-banner[role=alert]'), '切换仓库前的错误横幅')
   await open({ dir: '/error-other-repo', mode: 'working-tree' })
   assert.ok(!query('.gw-error-banner[role=alert]'), '切换仓库应清除旧仓库错误')
   await open({ dir, mode: 'working-tree' })
   api.sync = originalSync
 
+  // 5) 执行拉取期间：进度条直显 + 全控件禁用锁（含仓库下拉、添加仓库、凭据、刷新、工作区按钮），仅命令日志和取消可用
+  syncMode = 'pending'
+  await click(button(/^拉取$/, query('.gw-topbar')))
+  await waitFor(() => !!query('.gw-progress-bar'), '拉取期间显示操作进度条')
+  assert.match(query('.gw-progress-bar').textContent, /正在拉取远端更新/)
+  assert.match(query('.gw-progress-bar').textContent, /已锁定/)
+  assert.equal(findText('select', /选择仓库/, host).disabled, true, '拉取中应禁用仓库切换下拉')
+  assert.equal(button(/\+ 添加仓库/, query('.gw-topbar')).disabled, true, '拉取中应禁用添加仓库')
+  assert.equal(button(/^获取$/, query('.gw-topbar')).disabled, true, '拉取中应禁用获取')
+  assert.equal(button(/^拉取$/, query('.gw-topbar')).disabled, true, '拉取中应禁用拉取')
+  assert.equal(button(/首次推送|推送/, query('.gw-topbar')).disabled, true, '拉取中应禁用推送')
+  assert.equal(button(/\+ 新建分支/, query('.gw-topbar')).disabled, true, '拉取中应禁用新建分支')
+  assert.equal(button(/贮藏 ▾/, query('.gw-topbar')).disabled, true, '拉取中应禁用贮藏')
+  assert.equal(button(/^凭据$/, query('.gw-topbar')).disabled, true, '拉取中应禁用凭据')
+  assert.equal(button(/^刷新$/, query('.gw-topbar')).disabled, true, '拉取中应禁用刷新')
+  assert.equal(button(/全部暂存/).disabled, true, '拉取中应禁用工作区写操作')
+  assert.equal(button(/命令日志/, query('.gw-topbar')).disabled, false, '拉取中仍可查看命令日志')
+  assert.equal(button(/取消操作/, query('.gw-progress-bar')).disabled, false, '拉取中可取消操作')
+  await click(button(/取消操作/, query('.gw-progress-bar')))
+  await act(async () => { releaseSync({ ok: false, code: 'cancelled', error: 'cancelled' }) })
+  syncMode = 'success'
+  await waitFor(() => !query('.gw-progress-bar'), '取消后隐藏进度条')
+
+  // 6) 多选 42 个文件批量丢弃时，二次确认框截断为前 5 项 + 剩余统计，绝不爆窗
+  const manyUnstaged = Array.from({ length: 42 }, (_, i) => ({ path: `client/Assets/YMX/Material/mat_${i + 1}.mat`, unstaged: 'M' }))
+  status = { ...dirty, unstaged: manyUnstaged, untracked: [], totalEntries: 42 }
+  await refresh()
+  await waitFor(() => all('.gw-file-row').some(node => node.getAttribute('data-path') === 'client/Assets/YMX/Material/mat_42.mat'), '加载 42 个待暂存文件')
+  const firstMany = fileRow(/mat_1\.mat/)
+  await click(firstMany)
+  firstMany.focus()
+  await key(firstMany, 'a', { ctrlKey: true })
+  await click(button(/丢弃选中/))
+  const batchConfirm = ui.getState().confirm
+  assert.ok(batchConfirm, '42 个文件丢弃应弹确认框')
+  assert.match(batchConfirm.title, /42 个/)
+  assert.match(batchConfirm.body, /mat_1\.mat/)
+  assert.match(batchConfirm.body, /mat_5\.mat/)
+  assert.ok(!batchConfirm.body.includes('mat_6.mat'), '多文件确认框不应列出第 6 个以后的全部文件名')
+  assert.match(batchConfirm.body, /另外 37 个文件（共 42 个）/)
+  await act(async () => { ui.confirmHost.respond(false) })
+  status = dirty
+  await refresh()
+
+  // 7) Portal 悬浮提示（GitTooltip）：悬停顶栏获取按钮展示标题与中文白话解释
+  const fetchAnchor = button(/^获取$/, query('.gw-topbar')).closest('.gw-tip-wrap')
+  assert.ok(fetchAnchor, '获取按钮应包裹 GitTooltip')
+  await act(async () => { fetchAnchor.dispatchEvent(new window.MouseEvent('mouseover', { bubbles: true })) })
+  await waitFor(() => !!query('.gw-tooltip[role=tooltip]', document), '悬停后展示中文悬浮提示')
+  assert.match(query('.gw-tooltip', document).textContent, /获取 \(Fetch\)/)
+  assert.match(query('.gw-tooltip', document).textContent, /不改动本地工作区/)
+  await act(async () => { fetchAnchor.dispatchEvent(new window.MouseEvent('mouseout', { bubbles: true })) })
+  await waitFor(() => !query('.gw-tooltip[role=tooltip]', document), '移出后隐藏悬浮提示')
+
   const originalStage = api.stage
   api.stage = async request => { remember('stage', request); return { ok: false, code: 'stale-ref', error: '暂存引用已变化' } }
   await click(button(/全部暂存/))
-  await waitFor(() => /暂存引用已变化/.test(query('.gw-error-banner-text')?.textContent || ''), '写操作失败错误横幅')
-  assert.equal(query('.gw-error-banner .gw-error-code')?.textContent.trim(), 'stale-ref')
+  await waitFor(() => /暂存引用已变化/.test(query('.gw-error-banner')?.textContent || ''), '写操作失败错误横幅')
   await click(button(/关闭|×|✕|✖/, query('.gw-error-banner[role=alert]')))
   api.stage = originalStage
 
   const originalReadDiff = api.diff
   api.diff = async request => { remember('diff', request); return { ok: false, code: 'git-failed', error: '读取差异失败' } }
   await click(thirdFile())
-  await waitFor(() => /读取差异失败/.test(query('.gw-error-banner-text')?.textContent || ''), '只读操作失败错误横幅')
+  await waitFor(() => /读取差异失败/.test(query('.gw-error-banner')?.textContent || ''), '只读操作失败错误横幅')
   await click(button(/关闭|×|✕|✖/, query('.gw-error-banner[role=alert]')))
   api.diff = originalReadDiff
 
@@ -1293,7 +1421,7 @@ assert.deepEqual(added, ['/picked-repo'])
   await click(firstFile())
   await context(firstFile())
   for (const label of [/暂存选中/, /仅贮藏选中文件/, /丢弃改动/, /打开文件.*默认程序/, /资源管理器.*定位/,
-    /查看此文件提交历史/, /复制相对路径/, /复制绝对路径/, /复制文件名/, /复制文件 Diff 补丁/i,
+    /查看此文件提交历史/, /复制相对路径/, /复制绝对路径/, /复制文件名/, /复制文件差异补丁/,
     /加入 .gitignore/, /按扩展名忽略/, /按目录忽略/, /Agent.*审查选中文件/, /Agent.*按逻辑拆提交/]) menuItem(label)
   await click(menuItem(/打开文件.*默认程序/))
   assert.deepEqual(last('revealFile'), { dir, file: 'src/a.txt', open: true })
@@ -1306,7 +1434,7 @@ assert.deepEqual(added, ['/picked-repo'])
   await context(firstFile())
   await navigator.clipboard.writeText('clipboard-before-diff')
   const diffBeforeCopy = count('diff')
-  await click(menuItem(/复制文件 Diff 补丁/i))
+  await click(menuItem(/复制文件差异补丁/))
   await waitFor(() => count('diff') > diffBeforeCopy && clipboard !== 'clipboard-before-diff', '复制文件 Diff')
   assert.equal(last('diff').dir, dir)
   assert.equal(last('diff').file, 'src/a.txt')
@@ -1318,7 +1446,7 @@ assert.deepEqual(added, ['/picked-repo'])
   await act(async () => { ui.toast.clear() })
   await navigator.clipboard.writeText('clipboard-before-empty-diff')
   await context(firstFile())
-  await click(menuItem(/复制文件 Diff 补丁/i))
+  await click(menuItem(/复制文件差异补丁/))
   await waitFor(() => ui.getState().toasts.some(toast => /二进制|无.*差异|空/.test(toast.text)), '空或二进制 Diff 的友好提示')
   assert.equal(await navigator.clipboard.readText(), 'clipboard-before-empty-diff')
   api.diff = originalDiff
@@ -1397,7 +1525,7 @@ assert.deepEqual(added, ['/picked-repo'])
 
   await context(firstFile())
   await click(menuItem(/查看此文件提交历史/))
-  await waitFor(() => selectedTab(tab(/提交图谱/)) && last('log')?.path === 'src/a.txt', '按文件查看提交历史')
+  await waitFor(() => selectedTab(tab(/提交历史/)) && last('log')?.path === 'src/a.txt', '按文件查看提交历史')
   assert.equal(last('log').dir, dir)
   const filterChip = query('.gw-log-filter .gw-filter-chip')
   assert.ok(filterChip, '文件历史应展示筛选胶囊')
@@ -1463,9 +1591,9 @@ assert.deepEqual(added, ['/picked-repo'])
   assert.ok(Array.isArray(storedAddedRepos) && storedAddedRepos.includes(repoB), '持久化添加的仓库列表')
   assert.equal(ui.getState().gitTargetSeq, consumedTargetSequence)
   assert.equal(ui.getState().gitTarget?.dir, dir, '旧定向目标仍指向仓库 A')
-  await click(tab(/提交图谱/))
+  await click(tab(/提交历史/))
   await remountWorkbench()
-  await waitFor(() => selectedRepo().value === repoB && selectedTab(tab(/提交图谱/)), '普通重挂载恢复仓库 B 与图谱模式')
+  await waitFor(() => selectedRepo().value === repoB && selectedTab(tab(/提交历史/)), '普通重挂载恢复仓库 B 与图谱模式')
   assert.equal(storedRepo(), repoB)
   assert.equal(ui.getState().gitTargetSeq, consumedTargetSequence)
   assert.equal(ui.getState().gitTarget?.dir, dir, '旧目标不得抢回仓库 A')
@@ -1473,7 +1601,7 @@ assert.deepEqual(added, ['/picked-repo'])
   await input(selectedRepo(), dir)
   await waitFor(() => selectedRepo().value === dir && selectedTab(tab(/工作区变更/)), '仓库 A 的模式缓存')
   await input(selectedRepo(), repoB)
-  await waitFor(() => selectedRepo().value === repoB && selectedTab(tab(/提交图谱/)), '仓库 B 的独立模式缓存')
+  await waitFor(() => selectedRepo().value === repoB && selectedTab(tab(/提交历史/)), '仓库 B 的独立模式缓存')
   await open({ dir, mode: 'working-tree' })
   await waitFor(() => selectedRepo().value === dir && storedRepo() === dir, '新的定向跳转优先于常驻仓库')
   await input(selectedRepo(), repoB)

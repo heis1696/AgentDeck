@@ -9,7 +9,8 @@ import { ui } from '../../ui/interaction-center'
 import { expectedRevision, type GitActions } from './controls'
 import { useGitMenu, type GitMenuItem } from './GitContextMenu'
 import { GitFileList } from './GitFileList'
-import { absoluteGitFilePath, copyGitText, gitFileName, revealGitFile } from './gitFileActions'
+import { GitTooltip } from './GitTooltip'
+import { absoluteGitFilePath, copyGitText, formatFileConfirmBody, gitFileName, revealGitFile } from './gitFileActions'
 import { useSplitSize } from './useSplitSizes'
 
 interface Props {
@@ -89,7 +90,7 @@ function CommitGraph({ lane, width, head }: { lane: CommitLaneRow; width: number
 export function LogGraphPane({ status, actions, branches, reload, onSelect, onPreview, onFileHistory, pathFilter, onClearPathFilter }: Props) {
   const { api } = actions
   const { size, splitter } = useSplitSize('log')
-  const { open, menu } = useGitMenu()
+  const { open, menu } = useGitMenu(actions.busy)
   const [query, setQuery] = useState('')
   const [scope, setScope] = useState('all')
   const [revision, setRevision] = useState(0)
@@ -277,11 +278,16 @@ export function LogGraphPane({ status, actions, branches, reload, onSelect, onPr
       'cherry-pick': ['拣选此提交？', `将 ${shortHash} 拣选到当前分支，可能产生冲突。`, '拣选'],
       revert: ['还原此提交？', `将创建还原 ${shortHash} 的新提交，可能产生冲突。`, '还原']
     }
+    const opLabels = {
+      checkout: `正在检出提交 ${shortHash}…`,
+      'cherry-pick': `正在拣选提交 ${shortHash}…`,
+      revert: `正在撤销提交 ${shortHash}…`
+    } as const
     const [title, body, confirmText] = prompts[op]
     if (!await actions.confirm(title, body, confirmText)) return
     const result = await actions.run(() => api.commitOp({
       dir: status.dir, op, commitSha: commit.hash, ...expectedRevision(status)
-    }))
+    }), { label: opLabels[op] })
     if (result) ui.toast.success(result.summary)
   }
 
@@ -291,26 +297,26 @@ export function LogGraphPane({ status, actions, branches, reload, onSelect, onPr
 
   async function checkoutFile(commitSha: string, file: string) {
     if (disabled) return
-    if (!await actions.confirm('还原此文件到此提交版本？', `将使用 ${commitSha.slice(0, 7)} 中的版本覆盖工作区和暂存区文件，当前改动可能丢失：\n${file}`, '还原文件')) return
+    if (!await actions.confirm('还原此文件到此提交版本？', formatFileConfirmBody(`将使用 ${commitSha.slice(0, 7)} 中的版本覆盖工作区和暂存区文件，当前改动可能丢失：`, [file]), '还原文件')) return
     const result = await actions.run(() => api.commitOp({
       dir: status.dir, op: 'checkout-file', commitSha, file, ...expectedRevision(status)
-    }))
+    }), { label: '正在还原历史文件版本…' })
     if (result) ui.toast.success(result.summary)
   }
 
   function commitMenu(commit: GitLogCommit): GitMenuItem[] {
     const mergeHint = commit.parents.length > 1 ? MERGE_HINT : undefined
     return [
-      { label: `检出提交 ${commit.shortHash || commit.hash.slice(0, 7)} (Checkout)`, disabled, action: () => void commitOp('checkout', commit) },
+      { label: `检出提交 ${commit.shortHash || commit.hash.slice(0, 7)}`, title: '检出此提交到工作区（分离 HEAD 状态，Checkout）', disabled, action: () => void commitOp('checkout', commit) },
       { label: '在此提交新建分支…', disabled, action: () => actions.createBranch(commit.hash) },
-      { label: '在此提交打标签 (Tag)…', disabled, action: () => actions.createTag(commit.hash) },
+      { label: '在此提交打标签…', title: '为此提交创建版本标签 (Tag)', disabled, action: () => actions.createTag(commit.hash) },
       { divider: true },
-      { label: '拣选到当前分支 (Cherry-Pick)', disabled: disabled || !!mergeHint, title: mergeHint, action: () => void commitOp('cherry-pick', commit) },
-      { label: '还原此提交 (Revert)', disabled: disabled || !!mergeHint, title: mergeHint, action: () => void commitOp('revert', commit) },
-      { label: '重置当前分支到此提交 (Soft / Mixed / Hard)…', disabled, danger: true, action: () => actions.reset(commit.hash) },
+      { label: '拣选到当前分支', title: mergeHint || '把此提交的改动复制到当前分支 (Cherry-Pick)', disabled: disabled || !!mergeHint, action: () => void commitOp('cherry-pick', commit) },
+      { label: '撤销此提交（新建还原提交）', title: mergeHint || '生成一条反向提交来抵消此提交改动 (Revert)', disabled: disabled || !!mergeHint, action: () => void commitOp('revert', commit) },
+      { label: '重置当前分支到此提交…', title: '将当前分支指针回退到此提交，支持软/混合/硬重置 (Reset)', disabled, danger: true, action: () => actions.reset(commit.hash) },
       { divider: true },
-      { label: '复制完整 Hash', action: () => void copy(commit.hash, 'Hash') },
-      { label: '✨ 让 Agent 解释此次提交', ai: true, action: () => explain(commit) }
+      { label: '复制完整提交哈希 (Hash)', action: () => void copy(commit.hash, 'Hash') },
+      { label: '✨ 让 Agent 解释此次提交', ai: true, disabled: actions.busy, action: () => explain(commit) }
     ]
   }
 
@@ -318,9 +324,9 @@ export function LogGraphPane({ status, actions, branches, reload, onSelect, onPr
     const commit = detail?.hash === selected ? detail : undefined
     const files = paths.length ? paths : [path]
     return [
-      { label: '还原此文件到此提交版本', danger: true, disabled: disabled || !commit, action: () => { if (commit) void checkoutFile(commit.hash, path) } },
+      { label: '还原此文件到此提交版本', title: '用当前历史提交中的文件内容覆盖工作区', danger: true, disabled: disabled || !commit, action: () => { if (commit) void checkoutFile(commit.hash, path) } },
       { divider: true },
-      { label: '查看此文件提交历史 (Log)', disabled: !onFileHistory, action: () => onFileHistory?.(path) },
+      { label: '查看此文件提交历史', title: '在提交历史中筛选仅修改过此文件的提交', disabled: !onFileHistory, action: () => onFileHistory?.(path) },
       { label: '打开文件（默认程序）', disabled: typeof api.revealFile !== 'function', action: () => void revealGitFile(api, status.dir, path, true) },
       { label: '在资源管理器中定位', disabled: typeof api.revealFile !== 'function', action: () => void revealGitFile(api, status.dir, path) },
       { divider: true },
@@ -392,17 +398,29 @@ export function LogGraphPane({ status, actions, branches, reload, onSelect, onPr
           <div className="gw-dim" title={currentCommit.authorEmail}>{currentCommit.author} · {currentCommit.authorDate}</div>
           <div className="gw-mono gw-faint" title={currentCommit.hash}>{currentCommit.hash}</div>
           <div className="gw-commit-actions">
-            <button className="gw-btn gw-btn-sm gw-btn-ai" onClick={() => explain(currentCommit)}>✨ 让 Agent 解释提交</button>
-            <button className="gw-btn gw-btn-sm" disabled={disabled || !!mergeHint} title={mergeHint} onClick={() => void commitOp('cherry-pick', currentCommit)}>Cherry-Pick</button>
-            <button className="gw-btn gw-btn-sm" disabled={disabled || !!mergeHint} title={mergeHint} onClick={() => void commitOp('revert', currentCommit)}>Revert</button>
-            <button className="gw-btn gw-btn-sm" disabled={disabled} onClick={() => actions.createBranch(currentCommit.hash)}>建分支</button>
-            <button className="gw-btn gw-btn-sm" disabled={disabled} onClick={() => actions.createTag(currentCommit.hash)}>打 Tag</button>
-            <button className="gw-btn gw-btn-sm" disabled={disabled} onClick={() => actions.reset(currentCommit.hash)}>Reset ▾</button>
+            <GitTooltip title="Agent 解释提交" desc="派发 Agent 结合改动内容通俗总结本次提交的目的与影响">
+              <button className="gw-btn gw-btn-sm gw-btn-ai" disabled={actions.busy} onClick={() => explain(currentCommit)}>✨ 让 Agent 解释提交</button>
+            </GitTooltip>
+            <GitTooltip title="拣选 (Cherry-Pick)" desc={mergeHint || '把这条提交的改动单独复制到当前分支'}>
+              <button className="gw-btn gw-btn-sm" disabled={disabled || !!mergeHint} onClick={() => void commitOp('cherry-pick', currentCommit)}>拣选</button>
+            </GitTooltip>
+            <GitTooltip title="撤销提交 (Revert)" desc={mergeHint || '创建一条新的反向提交来抵消本次改动'}>
+              <button className="gw-btn gw-btn-sm" disabled={disabled || !!mergeHint} onClick={() => void commitOp('revert', currentCommit)}>还原提交</button>
+            </GitTooltip>
+            <GitTooltip title="新建分支" desc="以此提交为起点创建一个新分支">
+              <button className="gw-btn gw-btn-sm" disabled={disabled} onClick={() => actions.createBranch(currentCommit.hash)}>新建分支</button>
+            </GitTooltip>
+            <GitTooltip title="创建标签 (Tag)" desc="为这条提交打上版本标记">
+              <button className="gw-btn gw-btn-sm" disabled={disabled} onClick={() => actions.createTag(currentCommit.hash)}>打标签</button>
+            </GitTooltip>
+            <GitTooltip title="重置分支 (Reset)" desc="把当前分支回退到此提交（可选软/混合/硬重置）">
+              <button className="gw-btn gw-btn-sm" disabled={disabled} onClick={() => actions.reset(currentCommit.hash)}>重置 ▾</button>
+            </GitTooltip>
           </div>
         </div>
         <div className="gw-sec-bar"><span>提交改动文件</span><span className="gw-spacer" />
           <span>{currentCommit.files.length} 个文件{currentCommit.truncatedFiles ? '（已截断）' : ''}</span></div>
-        <GitFileList key={currentCommit.hash} files={currentCommit.files}
+        <GitFileList key={currentCommit.hash} files={currentCommit.files} busy={actions.busy}
           onPreview={path => {
             onSelect()
             onPreview({ dir: status.dir, scope: 'commit', baseRef: currentCommit.hash, file: path })

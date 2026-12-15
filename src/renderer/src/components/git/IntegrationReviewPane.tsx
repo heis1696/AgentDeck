@@ -36,7 +36,7 @@ export function IntegrationReviewPane({ status, actions, item, mainDirty, file, 
       ? `将强制删除分支 ${branch}（含 ${aheadCount} 个尚未合入 ${targetBranch} 的提交），操作无法撤销。`
       : `将删除分支 ${branch}。`, '删除分支')) return
     const data = await run(() => api.branchOp({ dir: status.dir, op: 'delete', name: branch, force: aheadCount > 0,
-      ...expectedRevision(status) }), { onFailure: setFailure })
+      ...expectedRevision(status) }), { label: `正在删除分支 ${branch}…`, onFailure: setFailure })
     if (!data) return
     ui.toast.success(`已删除分支 ${branch}`)
   }
@@ -47,7 +47,7 @@ export function IntegrationReviewPane({ status, actions, item, mainDirty, file, 
     const data = await run(() => api.mergeIntegration({ taskId, expectedSourceSha: sourceSha, expectedTargetSha: targetSha,
       expectedSourceBranch: branch, expectedTargetBranch: targetBranch,
       ...(keep && choice.agentId ? { conflictAgentId: choice.agentId } : {}),
-      strategy: keep ? 'keep-conflict-for-agent' : 'abort-on-conflict' }), { onFailure: setFailure })
+      strategy: keep ? 'keep-conflict-for-agent' : 'abort-on-conflict' }), { label: `正在将 ${branch} 合入 ${targetBranch}…`, onFailure: setFailure })
     if (!data) return
     if (data.dispatchedTaskId) {
       ui.toast.success(`已派发：${data.dispatchedTaskTitle || data.dispatchedTaskId}`)

@@ -22,6 +22,7 @@ interface Props {
   rowActions?: (file: GitFileListEntry) => ReactNode
   emptyText?: string
   label?: string
+  busy?: boolean
 }
 
 function fileNameParts(path: string): { name: string; parent: string } {
@@ -31,10 +32,10 @@ function fileNameParts(path: string): { name: string; parent: string } {
   return { name: path.endsWith('/') && trimmed ? `${name}/` : name, parent: separator < 0 ? '' : trimmed.slice(0, separator) }
 }
 
-export function GitFileList({ files, onPreview, menuItems, selectedPaths, onSelectionChange, onCopy, onShortcut, rowActions, emptyText = '没有文件', label = '改动文件' }: Props) {
+export function GitFileList({ files, onPreview, menuItems, selectedPaths, onSelectionChange, onCopy, onShortcut, rowActions, emptyText = '没有文件', label = '改动文件', busy = false }: Props) {
   const [internalSelection, setInternalSelection] = useState<string[]>([])
   const anchor = useRef<string>()
-  const { open, menu } = useGitMenu()
+  const { open, menu } = useGitMenu(busy)
   const paths = files.map(file => file.path)
   const pathsKey = JSON.stringify(paths)
   const available = new Set(paths)

@@ -32,11 +32,11 @@ export function GitOutputDrawer({ entries, open, onToggle, onBackups }: Props) {
   return <section className="gw-output" style={open ? { height: output.size } : undefined}>
     {open && <div {...output.splitter} />}
     <div className="gw-output-bar">
-      <button className="gw-path" aria-expanded={open} onClick={onToggle}><Terminal size={14} /> Output
+      <button className="gw-path" aria-expanded={open} onClick={onToggle}><Terminal size={14} /> 命令日志
         {latest ? <Command entry={latest} latest /> : <span>暂无命令记录</span>}<Chevron size={14} />
       </button>
-      <button type="button" className="gw-btn gw-btn-sm gw-output-copy" aria-label="复制最新输出" disabled={!latest} onClick={() => { if (latest) void copyOutput(latest) }}>复制输出</button>
-      {open && <button onClick={onBackups}>打开备份补丁目录</button>}
+      <button type="button" className="gw-btn gw-btn-sm gw-output-copy" aria-label="复制最新输出" disabled={!latest} onClick={() => { if (latest) void copyOutput(latest) }}>复制日志</button>
+      {open && <button className="gw-btn gw-btn-sm" onClick={onBackups}>打开备份补丁目录</button>}
     </div>
     {open && <div className="gw-scroll">{entries.map(entry => <details key={entry.id}>
       <summary className="gw-row"><time>{new Date(entry.ts).toLocaleTimeString()}</time><Command entry={entry} /></summary>

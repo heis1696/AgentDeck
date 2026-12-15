@@ -6,6 +6,24 @@ export function gitFileName(path: string): string {
   return path.replace(/\/+$/, '').split('/').pop() || path
 }
 
+/** 将多文件确认列表截断为简洁预览（默认最多展示 5 项），防止二次确认弹窗被长列表撑爆 */
+export function formatFileConfirmBody(consequence: string, files: string[], maxPreview = 5): string {
+  if (!files.length) return consequence
+  const preview = files.slice(0, maxPreview).map(file => `• ${file}`).join('\n')
+  const rest = files.length - maxPreview
+  const summary = rest > 0 ? `\n… 以及另外 ${rest} 个文件（共 ${files.length} 个）` : ''
+  return `${consequence}\n${preview}${summary}`
+}
+
+/** 将多行 Git 输出或错误压缩为单行可读摘要，防止横幅或悬浮 Toast 撑爆视口 */
+export function summarizeGitMessage(text: string, maxChars = 140): string {
+  const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+  if (!lines.length) return ''
+  const first = lines[0].replace(/\s+/g, ' ')
+  const clipped = first.length > maxChars ? `${first.slice(0, maxChars - 1)}…` : first
+  return lines.length > 1 ? `${clipped}（共 ${lines.length} 行）` : clipped
+}
+
 export function absoluteGitFilePath(dir: string, file: string): string {
   const windows = /^[a-z]:/i.test(dir) || dir.startsWith('\\\\') || dir.startsWith('//') || (!dir.startsWith('/') && dir.includes('\\'))
   if (windows) return `${dir.replace(/\//g, '\\').replace(/\\+$/, '')}\\${file.replace(/\//g, '\\')}`

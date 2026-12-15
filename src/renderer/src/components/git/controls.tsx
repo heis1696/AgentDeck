@@ -13,8 +13,9 @@ export interface AgentChoice {
 export interface GitActions {
   api: GitUiBridge
   busy: boolean
+  busyLabel?: string
   choice: AgentChoice
-  run: <T>(call: () => Promise<GitUiResult<T>>, options?: { readOnly?: boolean; onFailure?: (result: GitFailure) => void }) => Promise<T | undefined>
+  run: <T>(call: () => Promise<GitUiResult<T>>, options?: { readOnly?: boolean; label?: string; opId?: string; silentToast?: boolean; onFailure?: (result: GitFailure) => void }) => Promise<T | undefined>
   confirm: (title: string, body: string, confirmText: string) => Promise<boolean>
   confirmIfActive: GitActions['confirm']
   createBranch: (startPoint?: string) => void
@@ -41,21 +42,30 @@ export function AgentSelect({ choice, disabled }: { choice: AgentChoice; disable
 }
 
 export function Protection({ status }: { status: GitWorkbenchStatus }) {
-  if (status.ownership === 'writable-main') return status.activeTasks.length ? <div className="gw-soft-banner" role="status">
-    <span className="gw-dot-live" />
-    <span>当前仓库有 {status.activeTasks.length} 个运行中任务（<b>{status.activeTasks.map(task =>
-      `${task.issueIdentifier || task.issueId || task.taskId} ${task.title}`).join('、')}</b>）· 只读浏览 / Fetch / AI 起草均正常可用；破坏性写入将二次确认</span>
-  </div> : null
+  if (status.ownership === 'writable-main') {
+    if (!status.activeTasks.length) return null
+    const names = status.activeTasks.map(task => `${task.issueIdentifier || task.issueId || task.taskId} ${task.title}`)
+    const preview = names.length > 2 ? `${names.slice(0, 2).join('、')} 等 ${names.length} 个任务` : names.join('、')
+    return <div className="gw-soft-banner" role="status" title={names.join('\n')}>
+      <span className="gw-dot-live" />
+      <span className="gw-clip">当前仓库有 {status.activeTasks.length} 个运行中任务（<b>{preview}</b>）· 浏览 / 获取 / AI 起草均可用；破坏性操作会二次确认</span>
+    </div>
+  }
   if (status.ownership === 'not-a-repo') return <div className="gw-notice">此目录不是 Git 仓库</div>
   return <div className="gw-notice" role="status">
     <strong>{status.ownership === 'locked-by-task' ? '任务运行中 · 写入已锁定' : '托管工作树 · 只读'}</strong>
     {status.readOnlyReason} {status.managedTask?.title}
-    {status.activeTasks.map(task => <span key={task.taskId}>{task.issueIdentifier} {task.title} · {task.status}</span>)}
+    {status.activeTasks.slice(0, 2).map(task => <span key={task.taskId}>{task.issueIdentifier} {task.title} · {task.status}</span>)}
+    {status.activeTasks.length > 2 && <span>等 {status.activeTasks.length} 个任务</span>}
   </div>
 }
 
 export function showError(error: unknown) {
-  ui.toast.error(error instanceof Error ? error.message : String(error))
+  const raw = error instanceof Error ? error.message : String(error)
+  const lines = raw.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+  const first = (lines[0] || raw).replace(/\s+/g, ' ')
+  const clipped = first.length > 140 ? `${first.slice(0, 139)}…` : first
+  ui.toast.error(lines.length > 1 ? `${clipped}（共 ${lines.length} 行）` : clipped)
 }
 
 export async function cancel(api: GitUiBridge, opId: string) {

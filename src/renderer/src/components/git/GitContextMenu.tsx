@@ -12,8 +12,12 @@ interface MenuState {
   items: GitMenuItem[]
 }
 
-export function useGitMenu(): { open: (event: MouseEvent, items: GitMenuItem[]) => void; menu: ReactNode } {
+export function useGitMenu(busy = false): { open: (event: MouseEvent, items: GitMenuItem[]) => void; close: () => void; menu: ReactNode } {
   const [state, setState] = useState<MenuState | null>(null)
+  useEffect(() => {
+    if (busy) setState(null)
+  }, [busy])
+  const close = useCallback(() => setState(null), [])
   const menuRef = useInteractionLayer<HTMLDivElement>({
     open: state !== null,
     onClose: () => setState(null),
@@ -98,5 +102,5 @@ export function useGitMenu(): { open: (event: MouseEvent, items: GitMenuItem[]) 
     document.body
   ) : null
 
-  return { open, menu }
+  return { open, close, menu }
 }

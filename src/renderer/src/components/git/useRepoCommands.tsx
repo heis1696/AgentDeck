@@ -29,19 +29,20 @@ export function useRepoCommands(status: GitWorkbenchStatus | undefined, api: Git
     const { kind, target } = dialog
     if (kind === 'branch') {
       if (checkout && !await confirm('切换到新分支？', `创建并切换到 ${name}。`, '创建并切换')) return
-      await run(() => api.branchOp({ ...head, op: 'create', name, startPoint: target, checkout }))
+      await run(() => api.branchOp({ ...head, op: 'create', name, startPoint: target, checkout }), { label: checkout ? `正在创建并切换到分支 ${name}…` : `正在创建分支 ${name}…` })
     } else if (kind === 'rename' && target) {
-      await run(() => api.branchOp({ ...head, op: 'rename', name: target, newName: name }))
+      await run(() => api.branchOp({ ...head, op: 'rename', name: target, newName: name }), { label: `正在重命名分支 ${target}…` })
     } else if (kind === 'tag') {
-      await run(() => api.tagOp({ ...head, op: 'create', name, target, message: message || undefined }))
+      await run(() => api.tagOp({ ...head, op: 'create', name, target, message: message || undefined }), { label: `正在创建标签 ${name}…` })
     } else if (kind === 'stash') {
       if (!await confirmIfActive('保存贮藏？', '将当前改动保存到贮藏，并从工作区移除。', '保存')) return
-      await run(() => api.stashOp({ ...head, op: 'save', message: message || undefined, includeUntracked }))
+      await run(() => api.stashOp({ ...head, op: 'save', message: message || undefined, includeUntracked }), { label: '正在保存贮藏…' })
     } else if (kind === 'reset' && target) {
+      const modeNames = { soft: '软重置', mixed: '混合重置', hard: '硬重置' } as const
       const consequence = resetMode === 'hard' ? '将丢弃暂存区和工作区中已跟踪文件的改动，无法撤销！'
         : resetMode === 'mixed' ? '将重置暂存区，保留工作区改动。' : '保留暂存区和工作区改动。'
-      if (!await confirm(`Reset --${resetMode}？`, `将当前分支重置到 ${target}。${consequence}`, `Reset --${resetMode}`)) return
-      await run(() => api.commitOp({ ...head, op: 'reset', commitSha: target, resetMode }))
+      if (!await confirm(`${modeNames[resetMode]}（--${resetMode}）？`, `将当前分支重置到 ${target}。${consequence}`, `确认${modeNames[resetMode]}`)) return
+      await run(() => api.commitOp({ ...head, op: 'reset', commitSha: target, resetMode }), { label: `正在${modeNames[resetMode]}到 ${target.slice(0, 7)}…` })
     }
   }
   async function stash(op: 'show-diff' | 'apply' | 'pop' | 'drop', ref: string, expectedSha: string) {
@@ -57,7 +58,8 @@ export function useRepoCommands(status: GitWorkbenchStatus | undefined, api: Git
     if (op === 'apply' && !await confirmIfActive('应用贮藏？', `将 ${ref} 应用到当前工作区，可能产生冲突。`, '应用')) return
     if (op === 'drop' && !await confirm('删除贮藏？', `永久删除 ${ref}，此操作无法撤销。`, '删除')) return
     if (op === 'pop' && !await confirm('弹出贮藏？', `将 ${ref} 应用到工作区，成功后删除该条贮藏。`, '弹出')) return
-    await run(() => api.stashOp({ ...head, op, ref, expectedSha }))
+    const opLabels = { apply: '正在应用贮藏…', pop: '正在弹出贮藏…', drop: '正在删除贮藏…' } as const
+    await run(() => api.stashOp({ ...head, op, ref, expectedSha }), { label: opLabels[op] })
   }
   return {
     confirm, confirmIfActive, stash, open,

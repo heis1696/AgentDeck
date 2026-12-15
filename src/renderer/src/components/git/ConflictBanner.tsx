@@ -8,34 +8,43 @@ interface Props {
   onPreview: (file: string) => void
 }
 
+const CONFLICT_LABELS = { merge: '合并', rebase: '变基', 'cherry-pick': '拣选', revert: '撤销' } as const
+
 export function ConflictBanner({ status, actions, onPreview }: Props) {
   const { conflictKind: kind, conflictFiles: files, dir } = status
   const { api, choice, run, dispatch } = actions
   if (!kind && !files.length) return null
   const disabled = actions.busy || status.ownership !== 'writable-main'
+  const kindLabel = kind ? CONFLICT_LABELS[kind] : '索引'
 
   async function finish(abort: boolean) {
     if (!kind) return
-    if (abort && !await ui.confirm({ title: `中止 ${kind} 并恢复？`, danger: true, confirmText: '中止恢复',
+    if (abort && !await ui.confirm({ title: `中止${kindLabel}并恢复？`, danger: true, confirmText: '中止恢复',
       body: '本次冲突处理过程中尚未提交的修改可能丢失。' })) return
-    const result = await run(() => abort ? api.conflictAbort({ dir, kind }) : api.conflictContinue({ dir, kind }))
+    const result = await run(() => abort ? api.conflictAbort({ dir, kind }) : api.conflictContinue({ dir, kind }), {
+      label: abort ? `正在中止${kindLabel}并恢复…` : `正在继续完成${kindLabel}…`
+    })
     if (result) ui.toast.info(result.message)
   }
 
-  const adopt = (file: string, side: 'ours' | 'theirs') => run(() => api.conflictResolveSide({ dir, file, side, markResolved: true }))
-  return <section className="gw-conflict gw-scroll" aria-label="冲突处理">
+  const adopt = (file: string, side: 'ours' | 'theirs') => run(() => api.conflictResolveSide({ dir, file, side, markResolved: true }), {
+    label: `正在采用${side === 'ours' ? '己方' : '对方'}冲突版本…`
+  })
+  return <section className="gw-conflict" aria-label="冲突处理">
     <div className="gw-row gw-wrap">
-      <strong>{kind || '索引'} · {files.length ? `${files.length} 个冲突` : '可继续'}</strong>
+      <strong>{kindLabel}{kind ? ` (${kind})` : ''} · {files.length ? `${files.length} 个冲突文件` : '已全部解决，可继续'}</strong>
       <AgentSelect choice={choice} disabled={disabled} />
-      <button className="gw-primary" disabled={disabled || !files.length} onClick={() => void dispatch({ action: 'resolve-conflict', files, conflictKind: kind })}>✨ 派 Agent 智能解冲突</button>
-      <button disabled={disabled || !kind || !!files.length} onClick={() => void finish(false)}>完成继续（Continue）</button>
-      <button className="gw-danger" disabled={disabled || !kind} onClick={() => void finish(true)}>中止恢复（Abort）</button>
+      <button className="gw-btn gw-btn-sm gw-btn-ai" disabled={disabled || !files.length} title="派发 Agent 结合上下文智能合并所有冲突文件" onClick={() => void dispatch({ action: 'resolve-conflict', files, conflictKind: kind })}>✨ 派 Agent 智能解冲突</button>
+      <button className="gw-btn gw-btn-sm gw-btn-primary" disabled={disabled || !kind || !!files.length} title="所有冲突文件标记已解决后，继续完成当前流程" onClick={() => void finish(false)}>完成并继续</button>
+      <button className="gw-btn gw-btn-sm gw-btn-danger" disabled={disabled || !kind} title="放弃本次操作并恢复到冲突前的状态" onClick={() => void finish(true)}>中止并恢复</button>
     </div>
-    {kind === 'rebase' && <div>Rebase 中 Ours 是变基目标，Theirs 是正在重放的提交。</div>}
-    {files.map(file => <div key={file} className="gw-row gw-file">
-      <button className="gw-path" title={file} onClick={() => onPreview(file)}><b data-code="U">U</b><span className="gw-clip">{file}</span></button>
-      <button disabled={disabled} onClick={() => void adopt(file, 'ours')}>采用己方（Ours）</button>
-      <button disabled={disabled} onClick={() => void adopt(file, 'theirs')}>采用对方（Theirs）</button>
-    </div>)}
+    {kind === 'rebase' && <div className="gw-dim">变基中「己方」指变基目标分支，「对方」指正在重放的提交。</div>}
+    {!!files.length && <div className="gw-conflict-list">
+      {files.map(file => <div key={file} className="gw-row gw-file">
+        <button className="gw-path" title={file} onClick={() => onPreview(file)}><b data-code="U">U</b><span className="gw-clip">{file}</span></button>
+        <button className="gw-btn gw-btn-sm" disabled={disabled} title="保留当前分支的内容并标记已解决" onClick={() => void adopt(file, 'ours')}>采用己方</button>
+        <button className="gw-btn gw-btn-sm" disabled={disabled} title="采用传入分支的内容并标记已解决" onClick={() => void adopt(file, 'theirs')}>采用对方</button>
+      </div>)}
+    </div>}
   </section>
 }

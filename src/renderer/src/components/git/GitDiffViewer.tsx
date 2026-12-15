@@ -4,6 +4,7 @@ import type { ThemedToken } from 'shiki'
 import { buildSideBySideDiff, splitDiffLines, type GitHunkAction, type GitUiDiffData, type SideBySideCellKind } from '../../../../shared/git-ui'
 import { ensureShikiLanguage, fileShikiLanguage, getSharedHighlighter } from '../../ui/shiki'
 import { ui } from '../../ui/interaction-center'
+import { GitTooltip } from './GitTooltip'
 
 type Cell = { kind: SideBySideCellKind | 'meta'; text: string; number?: number }
 type Row = { cells: Cell[]; hunk?: boolean; hunkIndex?: number }
@@ -117,7 +118,7 @@ export function GitDiffViewer({ data, hint, initialSplit = true, canApplyHunk = 
     onApplyHunk(action, row.hunkIndex, row.cells[0].text, hash)
   }
   async function copy() {
-    try { await navigator.clipboard.writeText(diff); ui.toast.success('Diff 已复制') }
+    try { await navigator.clipboard.writeText(diff); ui.toast.success('差异内容已复制') }
     catch { ui.toast.error('复制失败') }
   }
   function content(cell: Cell, selected: boolean) {
@@ -128,16 +129,20 @@ export function GitDiffViewer({ data, hint, initialSplit = true, canApplyHunk = 
     return <>{!split && cell.text[0]}{tokens.map((token, index) => <span className="code-token" style={token.htmlStyle as CSSProperties} key={index}>{token.content}</span>)}</>
   }
 
-  return <section className="gw-diff gw-diff-pane" aria-label="Diff">
+  return <section className="gw-diff gw-diff-pane" aria-label="差异对比">
     <div className="gw-row gw-diffbar gw-diff-bar gw-wrap">
-      <strong className="gw-clip gw-mono" title={data?.file}>{data?.file || 'Diff'}</strong>
+      <strong className="gw-clip gw-mono" title={data?.file}>{data?.file || '差异对比'}</strong>
       {data && <span className="gw-stat-mini"><span className="gw-good add">+{data.additions}</span><span className="gw-danger del">−{data.deletions}</span></span>}
-      <div className="gw-row gw-end gw-segmented" role="group" aria-label="Diff 展示模式">
-        <button className={`gw-btn gw-btn-sm${split ? '' : ' gw-btn-ghost'}`} aria-pressed={split} data-selected={split} disabled={combined} title={combined ? '合并冲突的多父提交差异使用原始内联格式' : undefined} onClick={() => setPreferSplit(true)}>左右分栏</button>
-        <button className={`gw-btn gw-btn-sm${split ? ' gw-btn-ghost' : ''}`} aria-pressed={!split} data-selected={!split} onClick={() => setPreferSplit(false)}>统一内联</button>
+      <div className="gw-row gw-end gw-segmented" role="group" aria-label="差异展示模式">
+        <GitTooltip title="左右分栏对比" desc={combined ? '合并冲突的多父提交差异仅支持统一内联格式' : '左侧旧版本、右侧新版本并排对照查看'}>
+          <button className={`gw-btn gw-btn-sm${split ? '' : ' gw-btn-ghost'}`} aria-pressed={split} data-selected={split} disabled={combined} onClick={() => setPreferSplit(true)}>左右分栏</button>
+        </GitTooltip>
+        <GitTooltip title="统一内联视图" desc="在同一列中逐行展示删除与新增的代码行">
+          <button className={`gw-btn gw-btn-sm${split ? ' gw-btn-ghost' : ''}`} aria-pressed={!split} data-selected={!split} onClick={() => setPreferSplit(false)}>统一内联</button>
+        </GitTooltip>
       </div>
       <div className="gw-row gw-find">
-        <input className="gw-input" type="search" ref={input} aria-label="查找 Diff" placeholder="查找 /" value={query}
+        <input className="gw-input" type="search" ref={input} aria-label="查找差异" placeholder="查找差异 /" value={query}
           onChange={event => { setQuery(event.target.value); setHit(0); setBlock(-1) }}
           onKeyDown={event => {
             if (event.key === 'Enter' || event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -149,17 +154,17 @@ export function GitDiffViewer({ data, hint, initialSplit = true, canApplyHunk = 
         <button className="gw-btn gw-btn-sm gw-btn-ghost" title="下一匹配" disabled={!matches.length} onClick={() => move(1)}><ChevronDown size={14} /></button>
       </div>
       <div className="gw-row">
-        <button className="gw-btn gw-btn-sm gw-btn-ghost" title="上一改动" disabled={!hunks.length} onClick={() => jump(-1)}><ArrowUp size={14} /></button>
-        <button className="gw-btn gw-btn-sm gw-btn-ghost" title="下一改动" disabled={!hunks.length} onClick={() => jump(1)}><ArrowDown size={14} /></button>
-        <button className="gw-btn gw-btn-sm gw-btn-ghost" title="自动换行" aria-pressed={wrap} onClick={() => setWrap(!wrap)}><WrapText size={14} /></button>
-        <button className="gw-btn gw-btn-sm gw-btn-ghost" title="复制 Diff" disabled={!diff} onClick={() => void copy()}><Copy size={14} />复制 Diff</button>
+        <GitTooltip title="上一改动块" desc="跳转到上一个代码变更区域"><button className="gw-btn gw-btn-sm gw-btn-ghost" aria-label="上一改动" disabled={!hunks.length} onClick={() => jump(-1)}><ArrowUp size={14} /></button></GitTooltip>
+        <GitTooltip title="下一改动块" desc="跳转到下一个代码变更区域"><button className="gw-btn gw-btn-sm gw-btn-ghost" aria-label="下一改动" disabled={!hunks.length} onClick={() => jump(1)}><ArrowDown size={14} /></button></GitTooltip>
+        <GitTooltip title="自动换行" desc="切换长代码行是否折行显示"><button className="gw-btn gw-btn-sm gw-btn-ghost" aria-label="自动换行" aria-pressed={wrap} onClick={() => setWrap(!wrap)}><WrapText size={14} /></button></GitTooltip>
+        <GitTooltip title="复制差异补丁" desc="复制当前文件的原始 Diff 文本到剪贴板"><button className="gw-btn gw-btn-sm gw-btn-ghost" disabled={!diff} onClick={() => void copy()}><Copy size={14} />复制差异</button></GitTooltip>
       </div>
     </div>
-    {data?.truncated && <div role="status" className="gw-notice">Diff 已截断，仅显示前 256 KB。</div>}
+    {data?.truncated && <div role="status" className="gw-notice">差异内容过长已截断，仅显示前 256 KB。</div>}
     {data?.note && <div className="gw-note">{data.note}</div>}
     <div ref={viewport} className="gw-scroll gw-code gw-diff-scroll" data-wrap={wrap}>
       {!data || data.binary || data.empty || !rows.length ? <div className="gw-empty">
-        {hint || (!data ? '选择文件查看 Diff' : data.binary ? '二进制文件，无法显示文本差异'
+        {hint || (!data ? '选择任意文件即可在此查看差异对比' : data.binary ? '二进制文件，无法显示文本差异'
           : data.empty && data.scope === 'unstaged' ? '无文本内容差异（可能是换行符 CRLF/LF 或文件权限变更，可直接暂存或丢弃）'
             : '没有可显示的改动')}
       </div>

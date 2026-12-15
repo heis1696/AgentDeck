@@ -6,7 +6,8 @@ import { ui } from '../../ui/interaction-center'
 import { AgentSelect, cancel, expectedRevision, showError, type GitActions } from './controls'
 import { GitFileList, type GitFileListEntry } from './GitFileList'
 import type { GitMenuItem } from './GitContextMenu'
-import { absoluteGitFilePath, copyGitDiff, copyGitText, gitFileName, revealGitFile } from './gitFileActions'
+import { absoluteGitFilePath, copyGitDiff, copyGitText, formatFileConfirmBody, gitFileName, revealGitFile } from './gitFileActions'
+import { GitTooltip } from './GitTooltip'
 import { useSplitSize } from './useSplitSizes'
 
 export type WorkingFile = { file: string; scope: 'unstaged' | 'untracked' | 'staged' }
@@ -109,8 +110,8 @@ export function WorkingTreePane({ status, actions, selected, onSelect, onFileHis
 
   async function submit() {
     if (!canCommit) return
-    if (amend && !await actions.confirmIfActive('修改上次提交？', 'Amend 将改写上一次提交。', '继续提交')) return
-    const result = await run(() => api.commit({ ...head, message, amend }))
+    if (amend && !await actions.confirmIfActive('修正上次提交？', '将本次已暂存改动合并进最近一次本地提交。', '继续提交')) return
+    const result = await run(() => api.commit({ ...head, message, amend }), { label: amend ? '正在修正上次提交…' : '正在提交改动…' })
     if (result) {
       setMessage(''); setAmend(false)
       ui.toast.success(`已提交 ${result.shortSha} · ${result.summary}`)
@@ -120,21 +121,26 @@ export function WorkingTreePane({ status, actions, selected, onSelect, onFileHis
   async function discard(files: string[], entries: GitStatusEntry[], index: boolean) {
     if (disabled || !files.length || entries.some(entry => entry.conflicted)) return
     const untracked = !index && entries.some(entry => entry.untracked)
-    const consequence = index ? '将同时丢弃所选文件的暂存区和工作区改动。新暂存但尚未提交的文件将移入回收站。'
-      : untracked ? '已跟踪文件将恢复至暂存区版本，未跟踪文件将移入回收站；回收站不可用时将直接删除。'
-        : '所选文件将恢复至暂存区版本。'
+    const consequence = index ? '将同时丢弃所选文件的暂存区和工作区改动，新暂存但尚未提交的文件将移入回收站。'
+      : untracked ? '已跟踪文件将恢复至暂存区版本，未跟踪文件将移入回收站（回收站不可用时直接删除）。'
+        : '所选文件将恢复至暂存区版本，此操作无法撤销。'
     const displayFiles = index
       ? entries.map(entry => entry.origPath ? `${entry.origPath} → ${entry.path}` : entry.path)
       : files
-    if (!await actions.confirm(index ? '丢弃全部改动？' : '丢弃工作区改动？', `${consequence}\n${displayFiles.join('\n')}`, '丢弃')) return
-    const result = await run(() => api.discard({ ...head, files, includeUntracked: untracked, ...(index ? { includeStaged: true } : {}) }))
+    const title = index
+      ? (displayFiles.length > 1 ? `丢弃 ${displayFiles.length} 个文件的全部改动？` : '丢弃全部改动？')
+      : (displayFiles.length > 1 ? `丢弃 ${displayFiles.length} 个工作区文件的改动？` : '丢弃工作区改动？')
+    if (!await actions.confirm(title, formatFileConfirmBody(consequence, displayFiles), displayFiles.length > 1 ? `丢弃 (${displayFiles.length})` : '丢弃')) return
+    const result = await run(() => api.discard({ ...head, files, includeUntracked: untracked, ...(index ? { includeStaged: true } : {}) }), {
+      label: `正在丢弃 ${files.length} 个文件的改动…`
+    })
     if (result) ui.toast.success('已丢弃选中文件的改动')
   }
 
   async function ignore(files: string[], patterns = files.map(ignorePattern)) {
     if (disabled || !files.length) return
     if (files.some(file => /[\0\r\n]/.test(file))) { ui.toast.error('包含换行的文件名无法加入 .gitignore'); return }
-    const result = await run(() => api.ignoreFile({ dir: status.dir, patterns }))
+    const result = await run(() => api.ignoreFile({ dir: status.dir, patterns }), { label: '正在写入 .gitignore…' })
     if (result) ui.toast.success(`已将 ${result.added.length} 项加入 .gitignore`)
   }
 
@@ -156,7 +162,9 @@ export function WorkingTreePane({ status, actions, selected, onSelect, onFileHis
       const selected = selectedEntries(paths)
       const files = operationPaths(selected)
       if (disabled || !files.length || selected.some(entry => entry.conflicted)) return
-      await run(() => index ? api.unstage({ ...head, files }) : api.stage({ ...head, files }))
+      await run(() => index ? api.unstage({ ...head, files }) : api.stage({ ...head, files }), {
+        label: index ? `正在取消暂存 ${files.length} 个文件…` : `正在暂存 ${files.length} 个文件…`
+      })
     }
     function discardSelected(paths: string[]) {
       const selected = selectedEntries(paths)
@@ -167,18 +175,22 @@ export function WorkingTreePane({ status, actions, selected, onSelect, onFileHis
       const files = operationPaths(selected)
       if (disabled || !files.length || selected.some(entry => entry.conflicted)) return
       const includeUntracked = selected.some(entry => entry.untracked)
-      if (!await actions.confirmIfActive('贮藏选中文件？', `将所选文件的改动保存到贮藏并从工作区移除：\n${paths.join('\n')}`, '保存贮藏')) return
-      const result = await run(() => api.stashOp({ ...head, op: 'save', files, includeUntracked }))
+      if (!await actions.confirmIfActive('贮藏选中文件？', formatFileConfirmBody('将所选文件的改动保存到贮藏并从工作区移除：', paths), '保存贮藏')) return
+      const result = await run(() => api.stashOp({ ...head, op: 'save', files, includeUntracked }), {
+        label: `正在贮藏 ${files.length} 个文件…`
+      })
       if (result) ui.toast.success(result.summary)
     }
     async function resolveSelected(paths: string[], side: 'ours' | 'theirs', markResolved: boolean) {
       const files = paths.filter(path => entriesByPath.get(path)?.conflicted)
       if (disabled || !files.length) return
       const sideName = side === 'ours' ? '己方' : '对方'
-      const rebaseHint = status.conflictKind === 'rebase' ? '\nRebase 中己方是变基目标，对方是正在重放的提交。' : ''
-      if (!await actions.confirm(`采用${sideName}冲突版本？`, `将覆盖所选冲突文件的工作区内容${markResolved ? '并标记已解决' : ''}：\n${files.join('\n')}${rebaseHint}`, '采用版本')) return
+      const rebaseHint = status.conflictKind === 'rebase' ? '（变基中己方为目标分支，对方为重放提交）' : ''
+      if (!await actions.confirm(`采用${sideName}冲突版本？`, formatFileConfirmBody(`将覆盖所选冲突文件的工作区内容${markResolved ? '并标记已解决' : ''}${rebaseHint}：`, files), '采用版本')) return
       for (const file of files) {
-        const result = await run(() => api.conflictResolveSide({ dir: status.dir, file, side, markResolved }))
+        const result = await run(() => api.conflictResolveSide({ dir: status.dir, file, side, markResolved }), {
+          label: `正在采用${sideName}冲突版本…`
+        })
         if (!result) return
       }
       ui.toast.success(`已采用${sideName}版本${markResolved ? '并标记已解决' : ''}`)
@@ -203,28 +215,28 @@ export function WorkingTreePane({ status, actions, selected, onSelect, onFileHis
       const scope = index ? 'staged' : entriesByPath.get(path)?.untracked ? 'untracked' : 'unstaged'
       return [
         ...(hasConflict ? [
-          { label: '采用己方版本 (Ours)', disabled, action: () => void resolveSelected(paths, 'ours', false) },
-          { label: '采用对方版本 (Theirs)', disabled, action: () => void resolveSelected(paths, 'theirs', false) },
-          { label: '采用己方并标记已解决', disabled, action: () => void resolveSelected(paths, 'ours', true) },
-          { label: '采用对方并标记已解决', disabled, action: () => void resolveSelected(paths, 'theirs', true) },
+          { label: '采用己方版本', title: '保留当前分支的版本内容 (Ours)', disabled, action: () => void resolveSelected(paths, 'ours', false) },
+          { label: '采用对方版本', title: '采用传入分支的版本内容 (Theirs)', disabled, action: () => void resolveSelected(paths, 'theirs', false) },
+          { label: '采用己方并标记已解决', title: '保留己方内容并加入暂存区', disabled, action: () => void resolveSelected(paths, 'ours', true) },
+          { label: '采用对方并标记已解决', title: '采用对方内容并加入暂存区', disabled, action: () => void resolveSelected(paths, 'theirs', true) },
           { label: '✨ 让 Agent 智能解决冲突', ai: true, disabled, action: () => void dispatch({ action: 'resolve-conflict', files: conflictFiles, conflictKind: status.conflictKind }) },
           { divider: true as const }
         ] : []),
-        { label: index ? '取消暂存 (Unstage)' : '暂存选中项', kbd: index ? 'U' : 'S', disabled: disabled || hasConflict, action: () => void change(paths) },
-        { label: '仅贮藏选中文件…', disabled: disabled || hasConflict || typeof api.stashOp !== 'function', action: () => void stashSelected(paths) },
-        { label: index ? '丢弃全部改动' : '丢弃改动（恢复工作区）', danger: true, disabled: disabled || hasConflict, action: () => void discardSelected(paths) },
+        { label: index ? '取消暂存' : '暂存选中项', title: index ? '移出暂存区，保留工作区修改 (Unstage)' : '加入暂存区准备提交 (Stage)', kbd: index ? 'U' : 'S', disabled: disabled || hasConflict, action: () => void change(paths) },
+        { label: '仅贮藏选中文件…', title: '只把选中的文件临时存进贮藏，不影响其他改动', disabled: disabled || hasConflict || typeof api.stashOp !== 'function', action: () => void stashSelected(paths) },
+        { label: index ? '丢弃全部改动' : '丢弃改动（恢复工作区）', title: '不可撤销地还原改动（未跟踪文件移入回收站）', danger: true, disabled: disabled || hasConflict, action: () => void discardSelected(paths) },
         { divider: true },
-        { label: '打开文件（默认程序）', disabled: typeof api.revealFile !== 'function', action: () => void revealGitFile(api, status.dir, path, true) },
-        { label: '在资源管理器中定位', disabled: typeof api.revealFile !== 'function', action: () => void revealGitFile(api, status.dir, path) },
-        { label: '查看此文件提交历史 (Log)', disabled: !onFileHistory, action: () => onFileHistory?.(path) },
+        { label: '打开文件（默认程序）', title: '使用系统默认软件打开此文件', disabled: typeof api.revealFile !== 'function', action: () => void revealGitFile(api, status.dir, path, true) },
+        { label: '在资源管理器中定位', title: '在系统文件管理器中选中此文件', disabled: typeof api.revealFile !== 'function', action: () => void revealGitFile(api, status.dir, path) },
+        { label: '查看此文件提交历史', title: '在提交历史中筛选仅包含此文件的历史记录', disabled: !onFileHistory, action: () => onFileHistory?.(path) },
         { divider: true },
         { label: '复制相对路径', kbd: 'Ctrl+C', action: () => void copy(paths) },
         { label: '复制绝对路径', action: () => void copyGitText(paths.map(file => absoluteGitFilePath(status.dir, file)).join('\n'), '绝对路径') },
         { label: '复制文件名', action: () => void copyGitText(paths.map(gitFileName).join('\n'), '文件名') },
-        { label: '复制文件 Diff 补丁', disabled: typeof api.diff !== 'function', action: () => void copyGitDiff(api, { dir: status.dir, file: path, scope }) },
+        { label: '复制文件差异补丁', title: '复制当前文件的统一差异补丁文本 (Diff)', disabled: typeof api.diff !== 'function', action: () => void copyGitDiff(api, { dir: status.dir, file: path, scope }) },
         ...(!index ? [
           { divider: true as const },
-          { label: '加入 .gitignore', disabled: disabled || typeof api.ignoreFile !== 'function', action: () => void ignore(paths) },
+          { label: '加入 .gitignore', title: '让 Git 忽略所选文件路径', disabled: disabled || typeof api.ignoreFile !== 'function', action: () => void ignore(paths) },
           ...(extension ? [{ label: `按扩展名忽略 (*${extension})`, disabled: disabled || typeof api.ignoreFile !== 'function', action: () => void ignore([path], [`*${ignorePattern(extension).slice(1)}`]) }] : []),
           ...(parent ? [{ label: `按目录忽略 (${parent})`, disabled: disabled || typeof api.ignoreFile !== 'function', action: () => void ignore([path], [`${ignorePattern(parent.slice(0, -1))}/`]) }] : [])
         ] : []),
@@ -234,7 +246,7 @@ export function WorkingTreePane({ status, actions, selected, onSelect, onFileHis
       ]
     }
     const shortcut = (event: KeyboardEvent<HTMLDivElement>, paths: string[]) => {
-      if (!event.ctrlKey && !event.metaKey && paths.length && !paths.some(path => entriesByPath.get(path)?.conflicted) && event.key.toLowerCase() === (index ? 'u' : 's')) {
+      if (!disabled && !event.ctrlKey && !event.metaKey && paths.length && !paths.some(path => entriesByPath.get(path)?.conflicted) && event.key.toLowerCase() === (index ? 'u' : 's')) {
         event.preventDefault()
         void change(paths)
       }
@@ -242,22 +254,30 @@ export function WorkingTreePane({ status, actions, selected, onSelect, onFileHis
     return <div className="gw-file-section" style={index ? { flex: 1, minHeight: 0 } : { height: `${stagedSplit.size}%`, flex: 'none', minHeight: 0 }}>
       <div className="gw-sec-bar">
         <span className={`gw-sec-dot ${index ? 'staged' : 'unstaged'}`} />
-        <span>{index ? '已暂存 Index' : '未暂存 / 未跟踪'}</span>
+        <GitTooltip title={index ? '已暂存（待提交）' : '待暂存改动'} desc={index ? '已加入暂存区、将在下次点击「提交」时写入历史的文件' : '工作区中已修改或新建、尚未加入暂存区的文件'}>
+          <span>{index ? '已暂存（待提交）' : '待暂存改动'}</span>
+        </GitTooltip>
         <span className="gw-sec-cnt">{entries.length}</span>
         {!!currentSelection.length && <span className="gw-faint">已选 {currentSelection.length} 项</span>}
         <div className="gw-spacer" />
-        <button className="gw-btn gw-btn-sm" disabled={disabled || !currentSelection.length || selectionHasConflict} onClick={() => void change(currentSelection)}>{label}选中 ({currentSelection.length})</button>
-        {!index && <button className="gw-btn gw-btn-sm gw-btn-danger" disabled={disabled || !currentSelection.length || selectionHasConflict} onClick={() => void discardSelected(currentSelection)}>丢弃选中</button>}
-        <button className="gw-btn gw-btn-sm" disabled={disabled || !all.length || status.truncated || entries.some(entry => entry.conflicted)} onClick={() => void change(all)}>全部{label}</button>
+        <GitTooltip title={`${label}选中文件`} desc={index ? '把选中文件移回待暂存区，保留文件内容' : '把选中文件加入暂存区准备提交'}>
+          <button className="gw-btn gw-btn-sm" disabled={disabled || !currentSelection.length || selectionHasConflict} onClick={() => void change(currentSelection)}>{label}选中 ({currentSelection.length})</button>
+        </GitTooltip>
+        {!index && <GitTooltip title="丢弃选中改动" desc="将已跟踪文件恢复到暂存区状态；未跟踪文件移入回收站">
+          <button className="gw-btn gw-btn-sm gw-btn-danger" disabled={disabled || !currentSelection.length || selectionHasConflict} onClick={() => void discardSelected(currentSelection)}>丢弃选中</button>
+        </GitTooltip>}
+        <GitTooltip title={`全部${label}`} desc={index ? '取消暂存当前列表中的全部文件' : '将当前列表中的全部文件加入暂存区'}>
+          <button className="gw-btn gw-btn-sm" disabled={disabled || !all.length || status.truncated || entries.some(entry => entry.conflicted)} onClick={() => void change(all)}>全部{label}</button>
+        </GitTooltip>
       </div>
-      <GitFileList files={files} label={index ? '已暂存文件' : '未暂存和未跟踪文件'} emptyText={index ? '尚无已暂存文件' : '没有未暂存改动'}
+      <GitFileList files={files} label={index ? '已暂存文件' : '未暂存和未跟踪文件'} emptyText={index ? '尚无已暂存文件' : '没有待暂存改动'} busy={actions.busy}
         selectedPaths={currentSelection} onSelectionChange={index ? setStagedSelection : setPendingSelection}
         onPreview={preview} menuItems={menuItems} onCopy={paths => void copy(paths)} onShortcut={shortcut}
         rowActions={file => {
           const entry = entriesByPath.get(file.path)
           return <>
             <button className="gw-btn gw-btn-sm gw-btn-ghost" title={label} aria-label={`${label} ${file.path}`} disabled={disabled || entry?.conflicted} onClick={() => void change([file.path])}><Icon size={14} /></button>
-            {!index && <button className="gw-btn gw-btn-sm gw-btn-ghost gw-btn-danger" title={entry?.untracked ? '移入回收站' : '丢弃'} aria-label={`丢弃 ${file.path}`} disabled={disabled || entry?.conflicted} onClick={() => void discardSelected([file.path])}><RotateCcw size={13} /></button>}
+            {!index && <button className="gw-btn gw-btn-sm gw-btn-ghost gw-btn-danger" title={entry?.untracked ? '移入回收站' : '丢弃改动'} aria-label={`丢弃 ${file.path}`} disabled={disabled || entry?.conflicted} onClick={() => void discardSelected([file.path])}><RotateCcw size={13} /></button>}
           </>
         }} />
     </div>
@@ -276,26 +296,39 @@ export function WorkingTreePane({ status, actions, selected, onSelect, onFileHis
         <div className="gw-row"><strong>提交到 {status.branch || status.headSha.slice(0, 8)}</strong>
           <div className="gw-spacer" />
           {draft ? <button className="gw-btn gw-btn-sm" onClick={() => { activeDraft.current = ''; setDraft(''); void cancel(api, draft) }}>停止</button>
-            : <button className="gw-btn gw-btn-sm gw-btn-ai" disabled={!hasChanges} onClick={() => void generate()}>✨ AI 起草</button>}
-          <button className="gw-btn gw-btn-sm gw-btn-ghost" title="配置 Git 助手" aria-label="配置 Git 助手" onClick={() => ui.navigate('agents')}><Settings2 size={14} /></button>
+            : <GitTooltip title="AI 起草提交说明" desc="让 Git 助手分析当前改动并自动生成中文提交说明">
+              <button className="gw-btn gw-btn-sm gw-btn-ai" disabled={actions.busy || !hasChanges} onClick={() => void generate()}>✨ AI 起草</button>
+            </GitTooltip>}
+          <GitTooltip title="配置 Git 助手" desc="前往 Agent 管理页配置 Git 助手使用的模型预设">
+            <button className="gw-btn gw-btn-sm gw-btn-ghost" aria-label="配置 Git 助手" onClick={() => ui.navigate('agents')}><Settings2 size={14} /></button>
+          </GitTooltip>
         </div>
         {needsConfig && <div className="gw-notice" role="status">Git 助手尚未配置可用的 API 预设。
           <button className="gw-btn gw-btn-sm" onClick={() => ui.navigate('agents')}>前往 Agent 管理配置 Git 助手</button>
         </div>}
         <div className="gw-commit-card">
-          <textarea aria-label="Commit Message" maxLength={16384} disabled={disabled || !!draft} placeholder={draft ? 'Git 助手正在起草…' : '输入提交说明…（Ctrl+Enter 提交）'} value={message}
+          <textarea aria-label="提交说明" maxLength={16384} disabled={disabled || !!draft} placeholder={draft ? 'Git 助手正在起草…' : '输入提交说明…（Ctrl+Enter 提交）'} value={message}
             onChange={event => setMessage(event.target.value)} onKeyDown={event => {
-              if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing) { event.preventDefault(); void submit() }
+              if (!disabled && event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing) { event.preventDefault(); void submit() }
             }} />
-          <div className="gw-row"><label title="修改上一次本地提交"><input type="checkbox" disabled={disabled || status.unborn} checked={amend} onChange={event => setAmend(event.target.checked)} /> Amend</label>
+          <div className="gw-row">
+            <GitTooltip title="修正上次提交 (Amend)" desc="把已暂存改动合并进最近一次本地提交，而非新建提交">
+              <label><input type="checkbox" disabled={disabled || status.unborn} checked={amend} onChange={event => setAmend(event.target.checked)} /> 修正上次提交</label>
+            </GitTooltip>
             <div className="gw-spacer" />
-            <button className="gw-btn gw-btn-primary" disabled={!canCommit} onClick={() => void submit()}>{amend ? '修改提交' : `提交 (${status.staged.length} 个已暂存)`}</button>
+            <GitTooltip title={amend ? '修正上次提交' : '提交到本地仓库'} desc="将已暂存的文件变更写入本地提交历史">
+              <button className="gw-btn gw-btn-primary" disabled={!canCommit} onClick={() => void submit()}>{amend ? '修正提交' : `提交 (${status.staged.length} 个已暂存)`}</button>
+            </GitTooltip>
           </div>
         </div>
         <div className="gw-row gw-wrap gw-tools">
           <AgentSelect choice={choice} disabled={actions.busy} />
-          <button className="gw-btn gw-btn-sm gw-btn-ai" disabled={actions.busy || !hasChanges} onClick={() => void dispatch({ action: 'review-changes' })}>✨ Agent 审查改动</button>
-          <button className="gw-btn gw-btn-sm gw-btn-ai" disabled={disabled || !hasChanges} onClick={() => void dispatch({ action: 'split-commits' })}>✨ Agent 按逻辑拆提交</button>
+          <GitTooltip title="Agent 审查改动" desc="派发 Agent 检查当前改动的逻辑漏洞、边界问题与风格风险">
+            <button className="gw-btn gw-btn-sm gw-btn-ai" disabled={actions.busy || !hasChanges} onClick={() => void dispatch({ action: 'review-changes' })}>✨ Agent 审查改动</button>
+          </GitTooltip>
+          <GitTooltip title="Agent 按逻辑拆提交" desc="让 Agent 将混在一起的多处改动按功能拆分为清晰的多次提交">
+            <button className="gw-btn gw-btn-sm gw-btn-ai" disabled={disabled || !hasChanges} onClick={() => void dispatch({ action: 'split-commits' })}>✨ Agent 按逻辑拆提交</button>
+          </GitTooltip>
         </div>
       </aside>
     </div>
