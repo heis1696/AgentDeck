@@ -25,6 +25,7 @@ globalThis.ResizeObserver = ResizeObserverStub
 try { Object.defineProperty(globalThis, 'navigator', { value: window.navigator, configurable: true }) } catch {}
 
 const bridgeCalls = []
+const bridgeCallRecords = []
 window.agentdeck = {
   settings: { get: async () => ({}), set: async (patch) => patch, onUpdated: () => () => {} },
   tasks: {
@@ -34,7 +35,7 @@ window.agentdeck = {
     onPermission: () => () => {},
     pendingPermissions: async () => [],
     respondPermission: async () => ({ ok: true }),
-    completeBackgroundWait: async (id) => { bridgeCalls.push(id); return { ok: true } },
+    completeBackgroundWait: async (id, opts) => { bridgeCalls.push(id); bridgeCallRecords.push({ id, opts }); return { ok: true } },
     fileDiff: async () => null
   },
   sidecar: { onStatus: () => () => {} }
@@ -189,7 +190,7 @@ await click(paneBanner.querySelector('.bg-wait-actions .btn'))
 assert.ok(ui.getState().toasts.some((t) => t.text.includes('残留进程清理失败')), '失败经 toast.error 透出')
 
 // ==================== M3 三态与时间线监测回归 ====================
-window.agentdeck.tasks.completeBackgroundWait = async (id) => { bridgeCalls.push(id); return { ok: true } }
+window.agentdeck.tasks.completeBackgroundWait = async (id, opts) => { bridgeCalls.push(id); bridgeCallRecords.push({ id, opts }); return { ok: true } }
 
 // 9) 态 A：phase === 'in-turn', canCompleteNow: false（严禁出现跳过按钮与静默预警）
 await unmount()
@@ -277,9 +278,11 @@ assert.equal(host.querySelector('.bg-wait-clue-tail'), null, '文件不存在时
 // 11) 非 running（如 status: 'failed'）的 WorkerPane：带 phase: 'orphaned' 展示横幅，带 post-turn 绝不展示横幅
 await unmount()
 bridgeCalls.length = 0
+bridgeCallRecords.length = 0
 const failedOrphanTask = {
   ...paneTask,
   id: 'failed-orphan-task',
+  runId: 'run-orphan-1',
   status: 'failed',
   backgroundWait: wait({
     phase: 'orphaned',
@@ -292,6 +295,11 @@ const failedOrphanBanner = host.querySelector('.worker-pane .bg-wait-banner.is-o
 assert.ok(failedOrphanBanner, '非 running 的 WorkerPane 带 phase: orphaned 时展示横幅')
 await click(failedOrphanBanner.querySelector('.bg-wait-actions .btn'))
 assert.deepEqual(bridgeCalls, ['failed-orphan-task'], '非 running 失管 WorkerPane 点击收起走 completeBackgroundWait 全链路')
+assert.deepEqual(bridgeCallRecords.at(-1)?.opts, {
+  action: 'dismiss-orphaned',
+  runId: 'run-orphan-1',
+  since: failedOrphanTask.backgroundWait.since
+}, 'WorkerPane 失管按钮必须携带 action=dismiss-orphaned + runId + since 防跨运行误触')
 
 await unmount()
 const failedPostTurnTask = {
@@ -438,9 +446,9 @@ const manyTurns = Array.from({ length: 35 }, (_, i) => ({
   items: [{ type: 'final', text: `A${i}` }]
 }))
 const windowedDetached = [
-  { afterTurnIndex: -1, group: timelineModel.detachedMonitors[0].group },
-  { afterTurnIndex: 2, group: { ...timelineModel.detachedMonitors[0].group, monitorId: 'mon-old-hidden' } },
-  { afterTurnIndex: 34, group: { ...timelineModel.detachedMonitors[0].group, monitorId: 'mon-recent-tail' } }
+  { afterTurnIndex: -1, group: { ...timelineModel.detachedMonitors[0].group, monitorId: 'mon-leading-hidden', target: { ...timelineModel.detachedMonitors[0].group.target, label: '前置隐藏记录' } } },
+  { afterTurnIndex: 2, group: { ...timelineModel.detachedMonitors[0].group, monitorId: 'mon-old-hidden', target: { ...timelineModel.detachedMonitors[0].group.target, label: '旧窗口隐藏记录' } } },
+  { afterTurnIndex: 34, group: { ...timelineModel.detachedMonitors[0].group, monitorId: 'mon-recent-tail', target: { ...timelineModel.detachedMonitors[0].group.target, label: '当前窗口尾部记录' } } }
 ]
 await render(createElement(TurnTimeline, {
   task: { id: 'tl-window', title: '长会话', status: 'done', prompt: '', workdir: '', backend: 'zcode' },
@@ -454,9 +462,21 @@ await render(createElement(TurnTimeline, {
   logRef: { current: null },
   onScroll: () => {}
 }))
-assert.equal(host.querySelectorAll('.monitor-detached-strip').length, 1, '窗口化后仅渲染窗口内的 1 条 detached，旧窗口外记录不泄漏')
+const visibleStrips = [...host.querySelectorAll('.monitor-detached-strip')]
+assert.equal(visibleStrips.length, 1, '窗口化后仅渲染窗口内的 1 条 detached，旧窗口外记录不泄漏')
+assert.ok(visibleStrips[0].textContent.includes('当前窗口尾部记录'), '窗口化后渲染的必须是窗口内目标记录 mon-recent-tail')
+assert.equal(visibleStrips[0].textContent.includes('旧窗口隐藏记录'), false)
+const expandWindowBtn = host.querySelector('.turn-window-expand')
+if (expandWindowBtn) {
+  await click(expandWindowBtn)
+  const expandedStrips = [...host.querySelectorAll('.monitor-detached-strip')]
+  assert.equal(expandedStrips.length, 3, '展开全部回合后显示全部 3 条 detached 记录')
+  assert.ok(expandedStrips[0].textContent.includes('前置隐藏记录'))
+  assert.ok(expandedStrips[1].textContent.includes('旧窗口隐藏记录'))
+  assert.ok(expandedStrips[2].textContent.includes('当前窗口尾部记录'))
+}
 
-// 13) useTurnTimeline 增量缓存与 buildTurnTimeline 全量构建逐字等价（含 4 回合 + 尾部追加 monitor）
+// 13) useTurnTimeline 增量缓存与 buildTurnTimeline 全量构建逐字等价（追加 / 同 seq 中间替换 / 冻结前缀替换+追加 / prepend / 结构化动作去重翻转）
 await unmount()
 const cacheSnapshots = []
 function CacheProbe({ events, prompt }) {
@@ -479,11 +499,66 @@ const progressiveEvents = [
 await render(createElement(CacheProbe, { events: progressiveEvents, prompt: 'p' }))
 const appendedEvents = [
   ...progressiveEvents,
-  { seq: 11, ts: 11, kind: 'monitor', text: 'mon-r1 迟到终态', data: { schema: 1, monitorId: 'mon-r1', monitorKind: 'background-task', phase: 'ended', target: { type: 'background-task', id: 'bg-r1' }, liveness: 'dead', progress: 'advancing', evidenceKind: 'target-result', elapsedMs: 9000, exit: 'settled', reasonCode: 'all-terminal', targetOutcome: 'succeeded' } },
+  { seq: 11, ts: 11, kind: 'monitor', text: 'mon-r1 迟到终态', data: { schema: 1, monitorId: 'mon-r1', monitorKind: 'background-task', phase: 'ended', target: { type: 'background-task', id: 'bg-r1' }, liveness: 'alive', progress: 'quiet', evidenceKind: 'exit', elapsedMs: 9000, exit: 'settled', reasonCode: 'all-terminal', targetOutcome: 'succeeded' } },
   { seq: 12, ts: 12, kind: 'text', text: '继续' }
 ]
 await render(createElement(CacheProbe, { events: appendedEvents, prompt: 'p' }))
 assert.deepEqual(cacheSnapshots.at(-1), buildTurnTimeline(appendedEvents, 'p'), 'useTurnTimeline 增量缓存切片后与全量构建 100% 一致')
+
+// 13b) 同 seq 等长中间替换（eventMerge 真实场景）：[user, monitor(started), text] 中间替换为 reconciled/orphaned
+const interiorBase = [
+  { seq: 1, ts: 1, kind: 'user', text: 'Q1' },
+  { seq: 2, ts: 2, kind: 'monitor', text: '启动', data: { schema: 1, monitorId: 'mon-mid', monitorKind: 'background-task', phase: 'started', target: { type: 'background-task', id: 'bg-mid' }, liveness: 'alive', progress: 'advancing', evidenceKind: 'target-status', elapsedMs: 0 } },
+  { seq: 3, ts: 3, kind: 'text', text: '流式正文' }
+]
+await render(createElement(CacheProbe, { events: interiorBase, prompt: 'p' }))
+const interiorReplaced = [
+  interiorBase[0],
+  { seq: 2, ts: 2, kind: 'monitor', text: '重启对账', data: { schema: 1, monitorId: 'mon-mid', monitorKind: 'background-task', phase: 'changed', target: { type: 'background-task', id: 'bg-mid' }, liveness: 'unknown', progress: 'quiet', evidenceKind: 'process-identity', elapsedMs: 0, reconciled: true, orphaned: true } },
+  interiorBase[2]
+]
+await render(createElement(CacheProbe, { events: interiorReplaced, prompt: 'p' }))
+assert.deepEqual(cacheSnapshots.at(-1), buildTurnTimeline(interiorReplaced, 'p'), '同 seq 等长中间替换必须刷新缓存并转入 detachedMonitors')
+assert.equal(cacheSnapshots.at(-1).detachedMonitors.length, 1)
+
+// 13c) 冻结前缀中间替换 + 尾部追加：不得复用旧冻结前缀
+const prefixReplacedAndAppended = [
+  appendedEvents[0],
+  appendedEvents[1],
+  { seq: 3, ts: 3, kind: 'monitor', text: 'R1 对账', data: { schema: 1, monitorId: 'mon-r1', monitorKind: 'background-task', phase: 'changed', target: { type: 'background-task', id: 'bg-r1' }, liveness: 'unknown', progress: 'quiet', evidenceKind: 'process-identity', elapsedMs: 0, reconciled: true, orphaned: true } },
+  ...appendedEvents.slice(3),
+  { seq: 13, ts: 13, kind: 'final', text: 'R4 结束' }
+]
+await render(createElement(CacheProbe, { events: appendedEvents, prompt: 'p' }))
+await render(createElement(CacheProbe, { events: prefixReplacedAndAppended, prompt: 'p' }))
+assert.deepEqual(cacheSnapshots.at(-1), buildTurnTimeline(prefixReplacedAndAppended, 'p'), '冻结前缀中间替换并尾部追加必须与全量构建一致')
+
+// 13d) prepend 更早历史事件：必须回退全量并与全量构建一致
+const prepended = [
+  { seq: 0, ts: 0, kind: 'user', text: 'R0 历史' },
+  ...appendedEvents
+]
+await render(createElement(CacheProbe, { events: prepended, prompt: 'p' }))
+assert.deepEqual(cacheSnapshots.at(-1), buildTurnTimeline(prepended, 'p'), 'prepend 历史事件后必须与全量构建一致')
+
+// 13e) 缺省 dedupeXmlDelegates 模式下，前 4 轮含重复 XML 后首次追加结构化 action，整表与全量构建一致
+const xmlTurns = [
+  { seq: 1, ts: 1, kind: 'user', text: 'T1' },
+  { seq: 2, ts: 2, kind: 'final', text: '<delegate to="W">same</delegate>' },
+  { seq: 3, ts: 3, kind: 'user', text: 'T2' },
+  { seq: 4, ts: 4, kind: 'final', text: '<delegate to="W">same</delegate>' },
+  { seq: 5, ts: 5, kind: 'user', text: 'T3' },
+  { seq: 6, ts: 6, kind: 'final', text: 'T3 done' },
+  { seq: 7, ts: 7, kind: 'user', text: 'T4' },
+  { seq: 8, ts: 8, kind: 'text', text: 'T4 streaming' }
+]
+await render(createElement(CacheProbe, { events: xmlTurns, prompt: 'p' }))
+const xmlWithAction = [
+  ...xmlTurns,
+  { seq: 9, ts: 9, kind: 'status', type: 'agentdeck.action', text: '⚡ 委派', data: { action: { kind: 'delegate', to: 'W', prompt: 'go', childId: 'c1' } } }
+]
+await render(createElement(CacheProbe, { events: xmlWithAction, prompt: 'p' }))
+assert.deepEqual(cacheSnapshots.at(-1), buildTurnTimeline(xmlWithAction, 'p'), '首次追加结构化 action 触发去重口径翻转时必须与全量构建一致')
 
 await act(async () => { reactRoot.unmount() })
 dom.window.close()

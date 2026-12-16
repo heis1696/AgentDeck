@@ -866,14 +866,21 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
       setInterruptBusy(false)
     }
   }
-  // 后台任务等待：一键跳过等待并按当前回复完成，或确认失管孤儿状态并收起提示
+  // 后台任务等待：一键跳过等待并按当前回复完成，或确认失管孤儿状态并收起提示（带动作与快照守卫防跨运行误触）
   const [bgCompleteBusy, setBgCompleteBusy] = useState(false)
   const handleCompleteBgWait = async () => {
     if (bgCompleteBusy) return
-    const orphaned = focusedTask.backgroundWait?.phase === 'orphaned'
+    const wait = focusedTask.backgroundWait
+    if (!wait) return
+    const orphaned = wait.phase === 'orphaned'
+    const opts = {
+      action: (orphaned ? 'dismiss-orphaned' : 'skip') as 'dismiss-orphaned' | 'skip',
+      ...(focusedTask.runId ? { runId: focusedTask.runId } : {}),
+      since: wait.since
+    }
     setBgCompleteBusy(true)
     try {
-      const res = await taskService.completeBackgroundWait(focusedTask.id)
+      const res = await taskService.completeBackgroundWait(focusedTask.id, opts)
       if (res.ok) ui.toast.success(orphaned ? '已确认失管状态并收起提示' : '已跳过等待，按当前回复完成本回合')
       else ui.toast.error(`${orphaned ? '收起提示' : '跳过等待'}失败：${res.error ?? '未知错误'}`)
     } catch (error) {
@@ -1118,8 +1125,9 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const showErrorBanner = showTaskContext && focusedTask.status === 'failed' && Boolean(focusedTask.error)
   const showHandoffSuccessorBanner = showTaskContext && !isChildView && !isMemberView && Boolean(handoffSuccessor)
   const showIntegrationBanner = showTaskContext && Boolean(currentIntegration?.note)
-  // 后台任务等待态（running 且仍有后台任务，或重启对账后的 orphaned 孤儿未知态）：复用 BackgroundWaitBanner 三态呈现
-  const bgWait = focusedTask.backgroundWait?.tasks?.length
+  // 后台任务等待态（仅任务视图上下文；running 且仍有后台任务，或重启对账后的 orphaned 孤儿未知态）：复用 BackgroundWaitBanner 三态呈现
+  const bgWait = showTaskContext
+    && focusedTask.backgroundWait?.tasks?.length
     && (focusedTask.status === 'running' || focusedTask.backgroundWait.phase === 'orphaned')
     ? focusedTask.backgroundWait
     : null

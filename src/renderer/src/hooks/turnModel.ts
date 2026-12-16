@@ -415,11 +415,10 @@ export function useTurnTimeline(events: TaskEvent[], prompt: string, opts?: Turn
   const dedupeXmlDelegates = opts?.dedupeXmlDelegates
   const cacheRef = useRef<{
     events: TaskEvent[]
-    firstEvent: TaskEvent | undefined
-    lastEvent: TaskEvent | undefined
     eventLength: number
     prompt: string
     dedupeXmlDelegates: boolean | undefined
+    hasStructuredAction: boolean
     model: TurnTimelineModel
     starts: number[]
   } | null>(null)
@@ -430,62 +429,88 @@ export function useTurnTimeline(events: TaskEvent[], prompt: string, opts?: Turn
       prev
       && prev.prompt === prompt
       && prev.dedupeXmlDelegates === dedupeXmlDelegates
-      && prev.eventLength > 0
-      && events.length >= prev.eventLength
-      && events[0] === prev.firstEvent
-      && events[prev.eventLength - 1] === prev.lastEvent
     ) {
-      if (events.length === prev.eventLength) {
+      if (events === prev.events) {
         return prev.model
       }
-      const prefixEnd = Math.max(0, prev.model.turns.length - 2)
-      const tailEventStart = prefixEnd > 0 ? (prev.starts[prefixEnd] ?? 0) : 0
-      const prefix = prefixEnd > 0 ? prev.model.turns.slice(0, prefixEnd) : []
-      const prefixDetached = prefixEnd > 0
-        ? prev.model.detachedMonitors.filter((item) => item.afterTurnIndex < prefixEnd)
-        : []
-      const prefixHasAction = prefix.some((turn) => turn.items.some((item) => item.type === 'action'))
-      const effectiveDedupe = dedupeXmlDelegates !== undefined ? dedupeXmlDelegates : (prefixHasAction ? false : undefined)
-      const seenDelegates = prefix.length > 0 && effectiveDedupe !== false ? collectSeenDelegates(prefix) : undefined
-      const priorMonitorIds = prefixEnd > 0 ? collectMonitorIds(prefix, prefixDetached) : undefined
-      const { turns: tailTurns, starts: tailStarts, detachedMonitors: tailDetached } = buildTurnsIndexed(
-        events.slice(tailEventStart),
-        prefixEnd === 0 ? prompt : '',
-        seenDelegates,
-        effectiveDedupe,
-        prefixEnd,
-        priorMonitorIds
-      )
-      const mergedTurns = prefix.length > 0 ? [...prefix, ...tailTurns] : tailTurns
-      const mergedStarts = prefixEnd > 0
-        ? [...prev.starts.slice(0, prefixEnd), ...tailStarts.map((idx) => idx + tailEventStart)]
-        : tailStarts
-      const mergedDetached = prefixEnd > 0
-        ? [...prefixDetached, ...tailDetached]
-        : tailDetached
-      const model: TurnTimelineModel = { turns: mergedTurns, detachedMonitors: mergedDetached }
-      cacheRef.current = {
-        events,
-        firstEvent: events[0],
-        lastEvent: events[events.length - 1],
-        eventLength: events.length,
-        prompt,
-        dedupeXmlDelegates,
-        model,
-        starts: mergedStarts
+      if (prev.eventLength > 0 && events.length >= prev.eventLength) {
+        // 严格核对前 prev.eventLength 项逐项引用一致：eventMerge 同 seq 替换中间事件（如 monitor 升格 reconciled/orphaned）
+        // 时绝不复用旧模型或旧冻结 prefix，确保与全量 buildTurnTimeline 100% 等价
+        let prefixIntact = true
+        for (let i = 0; i < prev.eventLength; i++) {
+          if (events[i] !== prev.events[i]) {
+            prefixIntact = false
+            break
+          }
+        }
+        if (prefixIntact) {
+          if (events.length === prev.eventLength) {
+            cacheRef.current = { ...prev, events }
+            return prev.model
+          }
+          // 缺省 dedupeXmlDelegates 模式下若新追加事件首次出现结构化协议动作，需整表重建以对齐全量口径
+          let appendedActionFlip = false
+          if (dedupeXmlDelegates === undefined && !prev.hasStructuredAction) {
+            for (let i = prev.eventLength; i < events.length; i++) {
+              if (extractProtocolAction(events[i])) {
+                appendedActionFlip = true
+                break
+              }
+            }
+          }
+          if (!appendedActionFlip) {
+            const prefixEnd = Math.max(0, prev.model.turns.length - 2)
+            const tailEventStart = prefixEnd > 0 ? (prev.starts[prefixEnd] ?? 0) : 0
+            const prefix = prefixEnd > 0 ? prev.model.turns.slice(0, prefixEnd) : []
+            const prefixDetached = prefixEnd > 0
+              ? prev.model.detachedMonitors.filter((item) => item.afterTurnIndex < prefixEnd)
+              : []
+            const prefixHasAction = prefix.some((turn) => turn.items.some((item) => item.type === 'action'))
+            const effectiveDedupe = dedupeXmlDelegates !== undefined ? dedupeXmlDelegates : (prefixHasAction ? false : undefined)
+            const seenDelegates = prefix.length > 0 && effectiveDedupe !== false ? collectSeenDelegates(prefix) : undefined
+            const priorMonitorIds = prefixEnd > 0 ? collectMonitorIds(prefix, prefixDetached) : undefined
+            const { turns: tailTurns, starts: tailStarts, detachedMonitors: tailDetached } = buildTurnsIndexed(
+              events.slice(tailEventStart),
+              prefixEnd === 0 ? prompt : '',
+              seenDelegates,
+              effectiveDedupe,
+              prefixEnd,
+              priorMonitorIds
+            )
+            const mergedTurns = prefix.length > 0 ? [...prefix, ...tailTurns] : tailTurns
+            const mergedStarts = prefixEnd > 0
+              ? [...prev.starts.slice(0, prefixEnd), ...tailStarts.map((idx) => idx + tailEventStart)]
+              : tailStarts
+            const mergedDetached = prefixEnd > 0
+              ? [...prefixDetached, ...tailDetached]
+              : tailDetached
+            const hasStructuredAction = prev.hasStructuredAction
+              || tailTurns.some((turn) => turn.items.some((item) => item.type === 'action'))
+            const model: TurnTimelineModel = { turns: mergedTurns, detachedMonitors: mergedDetached }
+            cacheRef.current = {
+              events,
+              eventLength: events.length,
+              prompt,
+              dedupeXmlDelegates,
+              hasStructuredAction,
+              model,
+              starts: mergedStarts
+            }
+            return model
+          }
+        }
       }
-      return model
     }
 
     const built = buildTurnsIndexed(events, prompt, undefined, dedupeXmlDelegates)
     const model: TurnTimelineModel = { turns: built.turns, detachedMonitors: built.detachedMonitors }
+    const hasStructuredAction = built.turns.some((turn) => turn.items.some((item) => item.type === 'action'))
     cacheRef.current = {
       events,
-      firstEvent: events[0],
-      lastEvent: events[events.length - 1],
       eventLength: events.length,
       prompt,
       dedupeXmlDelegates,
+      hasStructuredAction,
       model,
       starts: built.starts
     }

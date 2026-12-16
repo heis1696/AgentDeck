@@ -208,14 +208,16 @@ export class MonitorEventThrottle {
     const labelChanged = next.label !== last.label
     const fileClueChanged = !sameFileClue(next.fileClue, last.fileClue)
     if (livenessChanged || progressChanged || labelChanged || fileClueChanged) {
-      // 存活轴变化去重后立即持久；真实状态变化按节流窗放行
+      // 存活轴变化去重后立即持久；真实状态变化按节流窗放行；仅在真正落盘时刷新锚点，
+      // 避免被节流拦下的状态覆盖锚点导致后续窗口到期时误判为「无变化」
       const due = livenessChanged || at - last.lastPersistedAt >= this.throttleMs
-      if (due) next.lastPersistedAt = at
-      this.lastByMonitor.set(monitorId, next)
+      if (due) {
+        next.lastPersistedAt = at
+        this.lastByMonitor.set(monitorId, next)
+      }
       return due
     }
-    // 高频心跳（仅 elapsedMs 增长、关键态无变化）：刷新比较锚点但不持久落盘
-    this.lastByMonitor.set(monitorId, next)
+    // 高频心跳（仅 elapsedMs 增长、关键态无变化）：不持久落盘，保留上次落盘锚点
     return false
   }
 

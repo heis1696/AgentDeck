@@ -8,6 +8,7 @@ import { isTerminalTaskStatus } from '../shared/taskflow'
 import fs from 'node:fs'
 import path from 'node:path'
 import { TaskStore } from './store'
+import { BackgroundTaskStore } from './background-task-store'
 import { TaskRunner } from './runner'
 import { IssueStore } from './issue-store'
 import { GoalStore } from './goal-store'
@@ -72,6 +73,7 @@ let quitting = false
 let trayHintShown = false
 let settings: AppSettings
 let store: TaskStore
+let backgroundTaskStore: BackgroundTaskStore | null = null
 let runner: TaskRunner
 let gitWorkbench: GitWorkbenchService | undefined
 let issueStore: IssueStore
@@ -501,6 +503,7 @@ const initMain = async (): Promise<void> => {
     try { await sidecarManager.reconnect() } catch { /* compatibility fallback keeps main-process execution available */ }
     store = new TaskStore(app.getPath('userData'))
     store.recoverDeadGitOperations()
+    backgroundTaskStore = new BackgroundTaskStore(app.getPath('userData'))
     issueStore = new IssueStore(app.getPath('userData'), {
       taskDocument: () => store.documentForProjection(),
       noteTaskIndexWritten: () => store.noteIndexWrittenExternally()
@@ -564,6 +567,7 @@ const initMain = async (): Promise<void> => {
       maxCouncilsPerTask: settings.maxCouncilsPerTask
     }), (task) => notifyTaskChanged(task), {
       monitorManager,
+      backgroundTaskStore,
       send: (channel, payload) => {
         mainWindow?.webContents.send(channel, payload)
         if (channel === 'task:updated') {
@@ -787,6 +791,8 @@ const initMain = async (): Promise<void> => {
     try {
       await reconcileStartupTasks({
         store,
+        backgroundTaskStore: backgroundTaskStore ?? undefined,
+        hostInstanceId: 'electron-main',
         pushEvent: (taskId, event) => runner.pushEvent(taskId, event),
         enqueue: (task) => runner.enqueue(task),
         notifyTaskChanged,
@@ -1318,6 +1324,8 @@ app.on('before-quit', (event) => {
     try { quotaWidget?.dispose() } catch { /* 清理失败不阻断退出 */ }
     quotaWidget = null
     await sidecarManager?.stop()
+    try { backgroundTaskStore?.dispose() } catch {}
+    backgroundTaskStore = null
     store?.flush()
   })().finally(() => {
     quitReady = true

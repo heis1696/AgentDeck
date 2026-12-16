@@ -24,9 +24,10 @@ import {
   isJsonObject,
   processOwnerState,
   readJsonFile,
-  withStorageTransaction,
+  withFileLock,
   type OwnerState,
-  type ProcessProbe
+  type ProcessProbe,
+  type SynchronousAction
 } from './persistence'
 import type { TaskStore } from './store'
 
@@ -97,6 +98,7 @@ export interface RegisterBackgroundTaskInput {
 }
 
 export interface BackgroundProgressPatch {
+  label?: string
   lastEvidenceAt?: number
   lastProgressAt?: number
   lastOutputBytes?: number
@@ -421,6 +423,7 @@ function isProtectedRecord(record: PersistedBackgroundTaskRecord): boolean {
 export class BackgroundTaskStore {
   private readonly userDataDir: string
   private readonly file: string
+  private readonly lockFile: string
   private readonly progressFlushMs: number
   private readonly maxRetainedRecords: number
   private cachedDocument: BackgroundTaskLedgerDocument | undefined
@@ -433,12 +436,18 @@ export class BackgroundTaskStore {
   constructor(userDataDir: string, options: { progressFlushMs?: number; maxRetainedRecords?: number } = {}) {
     this.userDataDir = userDataDir
     this.file = path.join(userDataDir, 'background-tasks.json')
+    this.lockFile = path.join(userDataDir, '.background-tasks.lock')
     this.progressFlushMs = options.progressFlushMs !== undefined && Number.isFinite(options.progressFlushMs) && options.progressFlushMs >= 0
       ? options.progressFlushMs
       : DEFAULT_PROGRESS_FLUSH_MS
     this.maxRetainedRecords = options.maxRetainedRecords !== undefined && Number.isFinite(options.maxRetainedRecords) && options.maxRetainedRecords >= 0
       ? Math.floor(options.maxRetainedRecords)
       : DEFAULT_MAX_RETAINED_RECORDS
+  }
+
+  /** 独立台账文件锁（不与 TaskStore 的 .storage.lock 争用）；热路径使用短超时避免卡死适配器回调栈 */
+  private withLedgerLock<T>(action: SynchronousAction<T>, timeoutMs?: number): T {
+    return withFileLock<T>(this.lockFile, action, { kind: 'storage', ...(timeoutMs !== undefined ? { timeoutMs } : {}) })
   }
 
   private fileIdentity(): string | undefined {
@@ -491,6 +500,7 @@ export class BackgroundTaskStore {
       }
       records[i] = {
         ...records[i],
+        ...(pending.label ? { label: pending.label } : {}),
         ...(pending.lastEvidenceAt !== undefined ? { lastEvidenceAt: pending.lastEvidenceAt } : {}),
         ...(pending.lastProgressAt !== undefined ? { lastProgressAt: pending.lastProgressAt } : {}),
         ...(pending.lastOutputBytes !== undefined ? { lastOutputBytes: pending.lastOutputBytes } : {}),
@@ -605,7 +615,7 @@ export class BackgroundTaskStore {
     const backgroundRecordId = nonEmptyString(input.backgroundRecordId, 512)
       ?? backgroundRecordKey(backend, taskId, runId, providerTaskId)
 
-    return withStorageTransaction(this.userDataDir, () => {
+    return this.withLedgerLock(() => {
       const doc = this.readDiskDocument()
       this.overlayPendingProgress(doc.records)
       const index = doc.records.findIndex((entry) =>
@@ -719,7 +729,7 @@ export class BackgroundTaskStore {
         this.writeDocumentLocked(doc)
       }
       return { record: cloneRecord(updated), created: false }
-    })
+    }, 150)
   }
 
   recordProgress(backgroundRecordId: string, patch: BackgroundProgressPatch): PersistedBackgroundTaskRecord | undefined {
@@ -732,6 +742,13 @@ export class BackgroundTaskStore {
     let changed = false
     const next = cloneRecord(existing)
 
+    if (patch.label !== undefined) {
+      const sanitizedLabel = sanitizeBackgroundLabel(patch.label)
+      if (sanitizedLabel && sanitizedLabel !== existing.label) {
+        next.label = sanitizedLabel
+        changed = true
+      }
+    }
     if (isPositiveFinite(patch.lastEvidenceAt) && patch.lastEvidenceAt > (existing.lastEvidenceAt ?? 0)) {
       next.lastEvidenceAt = patch.lastEvidenceAt
       changed = true
@@ -779,7 +796,7 @@ export class BackgroundTaskStore {
     if (!TERMINAL_RECORD_STATUSES.has(input.status)) return undefined
     if (!VALID_TARGET_OUTCOMES.has(input.outcome)) return undefined
 
-    return withStorageTransaction(this.userDataDir, () => {
+    return this.withLedgerLock(() => {
       const doc = this.readDiskDocument()
       this.overlayPendingProgress(doc.records)
       const index = doc.records.findIndex((entry) => entry.backgroundRecordId === backgroundRecordId)
@@ -789,10 +806,13 @@ export class BackgroundTaskStore {
       if (input.expectedRevision !== undefined && existing.revision !== input.expectedRevision) return undefined
 
       const at = isPositiveFinite(input.at) ? input.at : Date.now()
+      // §11.4：lost / unknown 严禁捏造成 dead；仅明确失败/中止才标 dead
       const liveness: MonitorEventLiveness =
-        input.outcome === 'failed' || input.outcome === 'lost' || input.status !== 'completed'
-          ? 'dead'
-          : existing.liveness === 'unknown' ? 'alive' : existing.liveness
+        input.outcome === 'lost' || input.outcome === 'unknown' || input.status === 'lost'
+          ? 'unknown'
+          : input.outcome === 'failed' || input.status !== 'completed'
+            ? 'dead'
+            : existing.liveness === 'unknown' ? 'alive' : existing.liveness
 
       const updated: PersistedBackgroundTaskRecord = {
         ...cloneRecord(existing),
@@ -812,7 +832,7 @@ export class BackgroundTaskStore {
   markOrphaned(backgroundRecordId: string, input: MarkOrphanedInput): PersistedBackgroundTaskRecord | undefined {
     if (!isPositiveFinite(input.reconciledAt)) return undefined
 
-    return withStorageTransaction(this.userDataDir, () => {
+    return this.withLedgerLock(() => {
       const doc = this.readDiskDocument()
       this.overlayPendingProgress(doc.records)
       const index = doc.records.findIndex((entry) => entry.backgroundRecordId === backgroundRecordId)
@@ -847,7 +867,7 @@ export class BackgroundTaskStore {
   ): PersistedBackgroundTaskRecord | undefined {
     if (!VALID_NOTIFICATION_STATES.has(state)) return undefined
 
-    return withStorageTransaction(this.userDataDir, () => {
+    return this.withLedgerLock(() => {
       const doc = this.readDiskDocument()
       this.overlayPendingProgress(doc.records)
       const index = doc.records.findIndex((entry) => entry.backgroundRecordId === backgroundRecordId)
@@ -890,7 +910,7 @@ export class BackgroundTaskStore {
     }
     if (collected.size === 0) return []
 
-    return withStorageTransaction(this.userDataDir, () => {
+    return this.withLedgerLock(() => {
       const doc = this.readDiskDocument()
       this.overlayPendingProgress(doc.records)
       const changed: PersistedBackgroundTaskRecord[] = []
@@ -924,12 +944,12 @@ export class BackgroundTaskStore {
       this.flushTimer = undefined
     }
     if (this.pendingProgress.size === 0) return
-    withStorageTransaction(this.userDataDir, () => {
+    this.withLedgerLock(() => {
       const doc = this.readDiskDocument()
       const applied = this.overlayPendingProgress(doc.records)
       if (applied) this.writeDocumentLocked(doc)
       else this.pendingProgress.clear()
-    })
+    }, 150)
   }
 
   dispose(): void {
@@ -997,16 +1017,44 @@ export function buildOrphanedBackgroundWait(
   }
 }
 
-function isTaskActiveRunning(
+function peekTaskRunningStatus(
   task: Task,
   deadRunIds: ReadonlySet<string> | undefined,
-  getOwnerState: (owner: ExecutionOwner | undefined) => OwnerState,
+  peekOwnerState: (owner: ExecutionOwner | undefined) => OwnerState | undefined,
   expectedRunId?: string
-): boolean {
-  if (task.status !== 'running') return false
-  if (expectedRunId !== undefined && task.runId !== expectedRunId) return true
-  if (task.runId && deadRunIds?.has(task.runId)) return false
-  return getOwnerState(task.executionOwner) !== 'dead'
+): { active: boolean; needProbeOwner?: ExecutionOwner } {
+  if (task.status !== 'running') return { active: false }
+  if (expectedRunId !== undefined && task.runId !== expectedRunId) return { active: true }
+  if (task.runId && deadRunIds?.has(task.runId)) return { active: false }
+  const cached = peekOwnerState(task.executionOwner)
+  if (cached === undefined && task.executionOwner) {
+    // 锁内遇到未预热的新 executionOwner：绝不在锁内同步探活，交由锁外探测后重试
+    return { active: true, needProbeOwner: task.executionOwner }
+  }
+  return { active: cached !== 'dead' }
+}
+
+function buildOrphanMonitorData(record: PersistedBackgroundTaskRecord, at: number, fileClue?: MonitorEventFileClue): MonitorEventData {
+  return {
+    schema: MONITOR_EVENT_SCHEMA_VERSION,
+    monitorId: `bg:${record.runId}:${record.providerTaskId}`,
+    monitorKind: 'background-task',
+    phase: 'changed',
+    target: {
+      type: 'background-task',
+      id: record.providerTaskId,
+      ...(record.runId ? { runId: record.runId } : {}),
+      label: record.label,
+      kind: record.kind
+    },
+    liveness: 'unknown',
+    progress: 'quiet',
+    evidenceKind: 'process-identity',
+    elapsedMs: Math.max(0, at - record.startedAt),
+    reconciled: true,
+    orphaned: true,
+    ...(fileClue ? { fileClue } : {})
+  }
 }
 
 function buildOrphanReconcileEventText(record: PersistedBackgroundTaskRecord, fileClue?: MonitorEventFileClue): string {
@@ -1021,30 +1069,98 @@ function buildOrphanReconcileEventText(record: PersistedBackgroundTaskRecord, fi
 
 /**
  * 重启后对账后台任务持久化台账（§12 + §19.2）：
- * - 锁外按 (pid, instance) 去重探活原执行宿主；
+ * - 锁外按 (pid, instance) 去重探活原执行宿主，锁内零同步进程探测（遇到未捕获新 owner 时锁外探测后重试）；
  * - 原宿主仍存活（live）：只读观察不接管不写事件；
- * - 原宿主未知（unknown）且不在 deadRunIds：保守跳过不伪造；
+ * - 原宿主未知（unknown）且不在 deadRunIds：保守跳过不伪造；缺 executionOwner 时仅允许借用同 runId 任务的 owner；
  * - 原宿主已死（dead 或在 deadRunIds）：标 orphaned/unknown、采文件尾线索、写幂等 kind:'monitor' 事件并更新非活跃 running 任务的 backgroundWait 投影；
- * - 对先前已留存的未处置 orphaned 记录：刷新文件尾线索并补全缺失的 backgroundWait 投影，绝不重复发对账事件。
+ * - 对先前已留存的未处置 orphaned 记录：刷新文件尾线索、按稳定 eventId 幂等补写缺失的对账审计事件（容忍 markOrphaned 与事件落盘之间的崩溃）并补全 backgroundWait 投影。
  */
 export function reconcileBackgroundTasksOnStartup(deps: BackgroundReconcileDeps): BackgroundReconcileResult {
   const { store, backgroundStore, deadRunIds, pushEvent, notifyTaskChanged, hostInstanceId, probe } = deps
   const now = deps.now ?? (() => Date.now())
 
   const ownerStateCache = new Map<string, OwnerState>()
-  const getOwnerState = (owner: ExecutionOwner | undefined): OwnerState => {
+  const ownerKeyOf = (owner: ExecutionOwner | undefined): string | undefined => {
     if (!owner || !Number.isSafeInteger(owner.pid) || owner.pid <= 0 || typeof owner.instance !== 'string' || !owner.instance) {
-      return 'unknown'
+      return undefined
     }
-    const cacheKey = `${owner.pid}:${owner.instance}`
-    const cached = ownerStateCache.get(cacheKey)
+    return `${owner.pid}:${owner.instance}`
+  }
+  const peekOwnerState = (owner: ExecutionOwner | undefined): OwnerState | undefined => {
+    const key = ownerKeyOf(owner)
+    if (!key) return 'unknown'
+    return ownerStateCache.get(key)
+  }
+  const getOwnerState = (owner: ExecutionOwner | undefined): OwnerState => {
+    const key = ownerKeyOf(owner)
+    if (!key || !owner) return 'unknown'
+    const cached = ownerStateCache.get(key)
     if (cached !== undefined) return cached
     const state = processOwnerState(owner, probe)
-    ownerStateCache.set(cacheKey, state)
+    ownerStateCache.set(key, state)
     return state
   }
 
+  /** 带锁外探活重试的事务提交：确保 store.transaction 内绝不执行同步 processOwnerState */
+  const commitOrphanAuditAndWait = (
+    taskId: string,
+    recordsToAudit: readonly PersistedBackgroundTaskRecord[],
+    nextWait: TaskBackgroundWait | undefined,
+    expectedRunId?: string
+  ): { events: TaskEvent[]; task?: Task } => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let needProbe: ExecutionOwner | undefined
+      const res = store.transaction((tx) => {
+        const currentTask = tx.get(taskId)
+        if (!currentTask) return undefined
+        const addedEvents: TaskEvent[] = []
+        for (const record of recordsToAudit) {
+          const eventId = `monitor:reconcile:${record.backgroundRecordId}:orphaned`
+          const at = record.reconciledAt ?? now()
+          const prevCount = tx.get(taskId)?.eventCount ?? currentTask.eventCount
+          const event = tx.appendEvent(taskId, {
+            eventId,
+            ts: at,
+            kind: 'monitor',
+            ...(record.runId ? { execution: { runId: record.runId } } : {}),
+            text: buildOrphanReconcileEventText(record, record.fileClue),
+            data: buildOrphanMonitorData(record, at, record.fileClue)
+          })
+          const postCount = tx.get(taskId)?.eventCount ?? prevCount
+          if (event && postCount > prevCount) addedEvents.push(event)
+        }
+        const runningStatus = peekTaskRunningStatus(currentTask, deadRunIds, peekOwnerState, expectedRunId)
+        if (runningStatus.needProbeOwner) {
+          needProbe = runningStatus.needProbeOwner
+          return { events: addedEvents, task: undefined }
+        }
+        let updatedTask: Task | undefined
+        if (!runningStatus.active) {
+          const latestTask = tx.get(taskId) ?? currentTask
+          if (JSON.stringify(latestTask.backgroundWait ?? null) !== JSON.stringify(nextWait ?? null)) {
+            updatedTask = tx.update(taskId, { backgroundWait: nextWait })
+          }
+        }
+        return { events: addedEvents, task: updatedTask }
+      })
+      if (needProbe && attempt === 0) {
+        // 先推本轮已落盘事件，再锁外探活并重试更新 backgroundWait
+        if (res?.events.length) {
+          for (const ev of res.events) pushEvent?.(taskId, ev)
+        }
+        getOwnerState(needProbe)
+        continue
+      }
+      return res ?? { events: [] }
+    }
+    return { events: [] }
+  }
+
   const tasksById = new Map(store.list().map((task) => [task.id, task]))
+  // 在进入任何存储锁前预热所有 running 任务的 executionOwner 探活缓存，确保锁内零同步进程探测
+  for (const task of tasksById.values()) {
+    if (task.status === 'running' && task.executionOwner) getOwnerState(task.executionOwner)
+  }
   const runningRecords = backgroundStore.list({ statuses: ['running'] })
 
   const observedLive: PersistedBackgroundTaskRecord[] = []
@@ -1052,7 +1168,10 @@ export function reconcileBackgroundTasksOnStartup(deps: BackgroundReconcileDeps)
   const skippedUnknown: PersistedBackgroundTaskRecord[] = []
 
   for (const record of runningRecords) {
-    const owner = record.executionOwner ?? tasksById.get(record.taskId)?.executionOwner
+    const matchingTask = tasksById.get(record.taskId)
+    // 严禁把新 run 的 executionOwner 借给缺 owner 的旧 run 记录：必须同 runId 才能回退
+    const owner = record.executionOwner
+      ?? (matchingTask && matchingTask.runId === record.runId ? matchingTask.executionOwner : undefined)
     const ownerState = getOwnerState(owner)
     if (ownerState === 'live') {
       observedLive.push(record)
@@ -1094,56 +1213,14 @@ export function reconcileBackgroundTasksOnStartup(deps: BackgroundReconcileDeps)
 
     const allOrphanedForTask = backgroundStore.list({ taskId: orphanedRecord.taskId, statuses: ['orphaned'] })
     const nextWait = buildOrphanedBackgroundWait(allOrphanedForTask)
-    const monitorData: MonitorEventData = {
-      schema: MONITOR_EVENT_SCHEMA_VERSION,
-      monitorId: `bg:${orphanedRecord.runId}:${orphanedRecord.providerTaskId}`,
-      monitorKind: 'background-task',
-      phase: 'changed',
-      target: {
-        type: 'background-task',
-        id: orphanedRecord.providerTaskId,
-        ...(orphanedRecord.runId ? { runId: orphanedRecord.runId } : {}),
-        label: orphanedRecord.label,
-        kind: orphanedRecord.kind
-      },
-      liveness: 'unknown',
-      progress: 'quiet',
-      evidenceKind: 'process-identity',
-      elapsedMs: Math.max(0, at - orphanedRecord.startedAt),
-      reconciled: true,
-      orphaned: true,
-      ...(fileClue ? { fileClue } : {})
-    }
-    const eventId = `monitor:reconcile:${orphanedRecord.backgroundRecordId}:orphaned`
-    const committed = store.transaction((tx) => {
-      const currentTask = tx.get(orphanedRecord.taskId)
-      if (!currentTask) return undefined
-      const prevCount = currentTask.eventCount
-      const event = tx.appendEvent(orphanedRecord.taskId, {
-        eventId,
-        ts: at,
-        kind: 'monitor',
-        ...(orphanedRecord.runId ? { execution: { runId: orphanedRecord.runId } } : {}),
-        text: buildOrphanReconcileEventText(orphanedRecord, fileClue),
-        data: monitorData
-      })
-      const postCount = tx.get(orphanedRecord.taskId)?.eventCount ?? prevCount
-      const eventAdded = !!event && postCount > prevCount
-      let updatedTask: Task | undefined
-      if (!isTaskActiveRunning(currentTask, deadRunIds, getOwnerState, orphanedRecord.runId)) {
-        if (JSON.stringify(currentTask.backgroundWait ?? null) !== JSON.stringify(nextWait ?? null)) {
-          updatedTask = tx.update(orphanedRecord.taskId, { backgroundWait: nextWait })
-        }
-      }
-      return { event: eventAdded ? event : null, task: updatedTask }
-    })
-
-    if (committed?.event) pushEvent?.(orphanedRecord.taskId, committed.event)
-    if (committed?.task) notifyTaskChanged?.(committed.task)
+    const committed = commitOrphanAuditAndWait(orphanedRecord.taskId, [orphanedRecord], nextWait, orphanedRecord.runId)
+    for (const ev of committed.events) pushEvent?.(orphanedRecord.taskId, ev)
+    if (committed.task) notifyTaskChanged?.(committed.task)
     reconciledOrphaned.push(orphanedRecord)
   }
 
-  // 对先前重启遗留的未处置 orphaned 记录：刷新输出文件尾线索并补全缺失的 backgroundWait 投影（绝不重复发对账事件）
+  // 对先前重启遗留的未处置 orphaned 记录：刷新输出文件尾线索、按稳定 eventId 幂等补写缺失审计事件
+  // （容忍 markOrphaned 提交后、events.jsonl 落盘前崩溃）并补全缺失的 backgroundWait 投影
   const newlyOrphanedIds = new Set(reconciledOrphaned.map((record) => record.backgroundRecordId))
   const existingOrphanTaskIds = new Set<string>()
   for (const record of backgroundStore.list({ statuses: ['orphaned'] })) {
@@ -1155,17 +1232,13 @@ export function reconcileBackgroundTasksOnStartup(deps: BackgroundReconcileDeps)
   for (const taskId of existingOrphanTaskIds) {
     backgroundStore.refreshOrphanedClues(taskId, { excludeRecordIds: newlyOrphanedIds })
     const allOrphanedForTask = backgroundStore.list({ taskId, statuses: ['orphaned'] })
+    const unDismissedExisting = allOrphanedForTask.filter(
+      (record) => record.notificationState !== 'dismissed' && !newlyOrphanedIds.has(record.backgroundRecordId)
+    )
     const expectedWait = buildOrphanedBackgroundWait(allOrphanedForTask)
-    const updatedTask = store.transaction((tx) => {
-      const currentTask = tx.get(taskId)
-      if (!currentTask) return undefined
-      if (isTaskActiveRunning(currentTask, deadRunIds, getOwnerState)) return undefined
-      if (JSON.stringify(currentTask.backgroundWait ?? null) === JSON.stringify(expectedWait ?? null)) {
-        return undefined
-      }
-      return tx.update(taskId, { backgroundWait: expectedWait })
-    })
-    if (updatedTask) notifyTaskChanged?.(updatedTask)
+    const committed = commitOrphanAuditAndWait(taskId, unDismissedExisting, expectedWait)
+    for (const ev of committed.events) pushEvent?.(taskId, ev)
+    if (committed.task) notifyTaskChanged?.(committed.task)
   }
 
   return {

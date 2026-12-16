@@ -4,7 +4,7 @@ import { validateMove } from '../../shared/taskflow'
 import { aggregateUsage } from '../usage'
 import { pruneOrphanFamilyNotes } from '../family-notes'
 import { deleteReportCopies, fileDiff, fileDiffFailure, removeWorktree, resolveRepositoryRoot, worktreePathKey } from '../git'
-import { parseUserQuestionSubmit, parseCancelReason, parseCompactInstructions, parseContent, parseFollowUpOptions, parseId, parseNonNegativeInteger, parsePendingFollowUpAdd, parsePendingFollowUpRemove, parsePendingFollowUpUpdate, parsePermissionDecision, parseRepoRelativePath, parseSendFollowUpNow, parseTaskCreate, parseTaskStatus } from '../ipc-validation'
+import { parseUserQuestionSubmit, parseCancelReason, parseCompactInstructions, parseCompleteBackgroundWaitOptions, parseContent, parseFollowUpOptions, parseId, parseNonNegativeInteger, parsePendingFollowUpAdd, parsePendingFollowUpRemove, parsePendingFollowUpUpdate, parsePermissionDecision, parseRepoRelativePath, parseSendFollowUpNow, parseTaskCreate, parseTaskStatus } from '../ipc-validation'
 import type { IpcContext } from './context'
 import type { Task } from '../../shared/types'
 import { sameExecutionOwner } from '../store'
@@ -135,9 +135,10 @@ export function registerTaskIpc(ctx: IpcContext) {
     projectTasks()
     return result
   })
-  ipcMain.handle('tasks:complete-bg-wait', async (_e, id: unknown) => {
+  ipcMain.handle('tasks:complete-bg-wait', async (_e, id: unknown, opts?: unknown) => {
     const taskId = parseId(id)
-    const result = await ctx.runner.completeBackgroundWait(taskId)
+    const parsedOpts = parseCompleteBackgroundWaitOptions(opts)
+    const result = await ctx.runner.completeBackgroundWait(taskId, parsedOpts)
     projectTasks()
     return result
   })

@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { DEFAULT_SETTINGS, type AgentThinking, type AppSettings, type Issue, type RunTrigger, type Task } from '../shared/types'
 import { TaskStore } from './store'
+import { BackgroundTaskStore, reconcileBackgroundTasksOnStartup } from './background-task-store'
 import { IssueStore } from './issue-store'
 import { FamilyNoteStore } from './family-notes'
 import { GoalStore } from './goal-store'
@@ -50,6 +51,7 @@ function loadAgents(userDataDir: string): SidecarAgent[] {
  */
 export class SidecarRuntime {
   readonly store: TaskStore
+  readonly backgroundTaskStore: BackgroundTaskStore
   readonly issueStore: IssueStore
   readonly goalStore: GoalStore
   readonly taskService: TaskService
@@ -68,6 +70,7 @@ export class SidecarRuntime {
     this.agents = loadAgents(userDataDir)
     this.store = new TaskStore(userDataDir, { recoverRunning: false })
     this.store.recoverDeadGitOperations()
+    this.backgroundTaskStore = new BackgroundTaskStore(userDataDir)
     this.issueStore = new IssueStore(userDataDir, {
       taskDocument: () => this.store.documentForProjection(),
       noteTaskIndexWritten: () => this.store.noteIndexWrittenExternally()
@@ -111,6 +114,7 @@ export class SidecarRuntime {
       autoMergeToBase: this.settings.autoMergeToBase ?? true
     }), (task) => this.onTaskChanged(task), {
       monitorManager: this.monitorManager,
+      backgroundTaskStore: this.backgroundTaskStore,
       send: () => {},
       notify: () => {},
       onTaskEvent: (taskId, event) => this.goalController?.onTaskEvent(taskId, event)
@@ -216,7 +220,24 @@ export class SidecarRuntime {
    */
   takeoverRuns(ids?: readonly string[]): Task[] {
     const adopted = this.store.recoverDeadRuns('queued', ids)
-    if (adopted.length) this.refreshAfterTakeover()
+    let reconciledOrphans = 0
+    try {
+      const deadRunIds = new Set(
+        adopted.map((task) => task.runId).filter((runId): runId is string => typeof runId === 'string' && runId.length > 0)
+      )
+      const result = reconcileBackgroundTasksOnStartup({
+        store: this.store,
+        backgroundStore: this.backgroundTaskStore,
+        ...(deadRunIds.size > 0 ? { deadRunIds } : {}),
+        hostInstanceId: 'sidecar',
+        pushEvent: (taskId, event) => this.runner.pushEvent(taskId, event),
+        notifyTaskChanged: (task) => this.onTaskChanged(task)
+      })
+      reconciledOrphans = result.reconciledOrphaned.length
+    } catch (error) {
+      console.error('[SidecarRuntime] 后台任务启动对账失败（不阻断接管）', error)
+    }
+    if (adopted.length || reconciledOrphans > 0) this.refreshAfterTakeover()
     return adopted
   }
 
@@ -229,5 +250,10 @@ export class SidecarRuntime {
     if (!this.started) this.refreshAfterTakeover()
   }
 
-  async close() { await this.runner.shutdown(); this.store.flush(); this.issueStore.close() }
+  async close() {
+    await this.runner.shutdown()
+    try { this.backgroundTaskStore.dispose() } catch {}
+    this.store.flush()
+    this.issueStore.close()
+  }
 }

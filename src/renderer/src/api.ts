@@ -578,11 +578,14 @@ export function answerUserQuestion(taskId: string, input: import('../../shared/u
   return typeof fn === 'function' ? fn(taskId, input) : Promise.resolve({ ok: false, error: '当前运行环境暂不支持提交选项，请重启应用以加载新版组件' })
 }
 
-/** 一键跳过后台任务等待（tasks:complete-bg-wait）：按当前已有回复正常完成本回合；兼容旧版 preload */
-export function completeBackgroundWait(id: string): Promise<{ ok: boolean; error?: string }> {
+/** 一键跳过后台任务等待或确认收起失管提示（tasks:complete-bg-wait）；兼容旧版 preload */
+export function completeBackgroundWait(
+  id: string,
+  opts?: import('../../shared/contracts').CompleteBackgroundWaitOptions
+): Promise<{ ok: boolean; error?: string }> {
   const fn = bridge?.tasks?.completeBackgroundWait
   return typeof fn === 'function'
-    ? fn(id)
+    ? fn(id, opts)
     : Promise.resolve({ ok: false, error: '当前运行版本暂不支持跳过后台等待，请重启应用后重试' })
 }
 

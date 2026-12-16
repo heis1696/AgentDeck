@@ -1,5 +1,5 @@
 import { AGENT_THINKING_VALUES, BACKEND_IDS, CHAT_PALETTES, CONCURRENCY_MAX, CONCURRENCY_MIN, MAX_PENDING_FOLLOWUP_CONTENT, THINKING_LEVELS, THINKING_SOURCES, type AgentThinking, type AppSettings, type Automation, type GoalAcceptancePatch, type GoalEvolutionPatch, type GoalPatchProvenance, type IssuePriority, type IssueStatus, type RunTrigger, type TaskStatus, type ThinkingLevel, type ThinkingSource } from '../shared/types'
-import type { GoalCheckpointInput, GoalCreateInput, GoalEvolveInput, IssueCreateInput, IssueForkInput, IssueTransferInput, IssueUpdatePatch, PendingFollowUpAddInput, SendFollowUpNowInput, TaskCreateInput } from '../shared/contracts'
+import type { CompleteBackgroundWaitOptions, GoalCheckpointInput, GoalCreateInput, GoalEvolveInput, IssueCreateInput, IssueForkInput, IssueTransferInput, IssueUpdatePatch, PendingFollowUpAddInput, SendFollowUpNowInput, TaskCreateInput } from '../shared/contracts'
 import type { FamilyNoteAddInput, FamilyNoteDeleteInput, FamilyNoteToggleLockInput, FamilyNoteUpdateInput } from '../shared/family'
 import { CONSULT_MODES, MAX_CONSULT_CONFIRM_SECONDS, MIN_CONSULT_CONFIRM_SECONDS } from '../shared/consult'
 import type { Agent } from './agents'
@@ -121,6 +121,29 @@ export function parseCompactInstructions(value: unknown): string | undefined {
   if (typeof value !== 'string') throw new Error('instructions 必须是字符串')
   const trimmed = value.trim().slice(0, 2000)
   return trimmed || undefined
+}
+
+/** tasks:complete-bg-wait 可选动作与身份守卫（旧版 preload 不传时返回 undefined） */
+export function parseCompleteBackgroundWaitOptions(value: unknown): CompleteBackgroundWaitOptions | undefined {
+  if (value === undefined || value === null) return undefined
+  const obj = record(value, 'completeBackgroundWait options')
+  const out: CompleteBackgroundWaitOptions = {}
+  if (obj.action !== undefined) {
+    if (obj.action !== 'skip' && obj.action !== 'dismiss-orphaned') {
+      throw new Error('action 必须是 skip 或 dismiss-orphaned')
+    }
+    out.action = obj.action
+  }
+  if (obj.runId !== undefined) {
+    if (typeof obj.runId !== 'string' || !obj.runId.trim()) throw new Error('runId 必须是非空字符串')
+    out.runId = obj.runId.trim().slice(0, 160)
+  }
+  if (obj.since !== undefined) {
+    const since = finiteNumber(obj.since, 'since')
+    if (since === undefined || since < 0) throw new Error('since 必须是非负有限数字')
+    out.since = since
+  }
+  return Object.keys(out).length > 0 ? out : undefined
 }
 
 export function parseContent(value: unknown, label = '内容') {

@@ -376,7 +376,7 @@ export function createAgyBackend(): AgentBackend {
     }
     /** 移除真实存在的后台任务并发 terminal 观测（终态信号：step_update DONE/ERROR、transcript
      *  DONE/ERROR/FAILED、SYSTEM_MESSAGE finished、kill 等才允许走到这里）；
-     *  缺省按 completed/succeeded（既有「正常归还」口径），绝不把 finish() 的整轮 clear() 伪装成终态 */
+     *  无确证结果（如启发式弹出或未带退出码的通知）绝不捏造 completed/succeeded，保留未知 outcome */
     const removeBgTask = (taskId: string, terminal?: { status?: string; outcome?: 'succeeded' | 'failed' | 'lost' }) => {
       const removed = bgTasks.get(taskId)
       bgTasks.delete(taskId)
@@ -384,8 +384,14 @@ export function createAgyBackend(): AgentBackend {
       for (const [step, mapped] of bgTasksByStep.entries()) {
         if (mapped === taskId) bgTasksByStep.delete(step)
       }
-      if (removed) emitBgSignal(removed, 'terminal', { status: terminal?.status ?? 'completed', outcome: terminal?.outcome ?? 'succeeded' })
+      if (removed) {
+        emitBgSignal(removed, 'terminal', {
+          ...(terminal?.status ? { status: terminal.status } : {}),
+          ...(terminal?.outcome ? { outcome: terminal.outcome } : {})
+        })
+      }
     }
+    /** 启发式出队最老任务（保留既有唤醒/收尾行为，M3 观测绝不把启发式弹出伪造成 succeeded） */
     const popOldestBgTask = () => {
       const oldest = bgTasks.keys().next().value
       if (oldest !== undefined) removeBgTask(oldest)
@@ -670,8 +676,19 @@ export function createAgyBackend(): AgentBackend {
               }
             }
           } else if (sig.kind === 'finished') {
-            if (sig.taskId && bgTasks.has(sig.taskId)) removeBgTask(sig.taskId)
-            else if (!sig.taskId) popOldestBgTask()
+            if (sig.taskId && bgTasks.has(sig.taskId)) {
+              const content = r.content ?? ''
+              const explicitSucceeded = /\bexited with code 0\b/i.test(content)
+              const explicitFailed = /\bexited with code [1-9]\d*\b|\b(?:failed|was cancelled|terminated)\b/i.test(content)
+              removeBgTask(
+                sig.taskId,
+                explicitSucceeded
+                  ? { status: 'completed', outcome: 'succeeded' }
+                  : explicitFailed
+                    ? { status: 'failed', outcome: 'failed' }
+                    : undefined
+              )
+            } else if (!sig.taskId) popOldestBgTask()
             if (bgWaiting) wakeBg('▶ 后台回调已到达，继续执行')
           }
           continue

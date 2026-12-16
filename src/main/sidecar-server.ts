@@ -10,6 +10,7 @@ import { SIDECAR_PROTOCOL } from './sidecar/protocol'
 import { EventLog } from './event-log'
 import type { ExecutionOwner, TaskEvent, TaskStatus } from '../shared/types'
 import type { TaskExpectation } from './store'
+import { parseCompleteBackgroundWaitOptions } from './ipc-validation'
 import { SidecarRuntime } from './sidecar-runtime'
 import { jsonObject } from './backends/cli-common'
 
@@ -229,7 +230,8 @@ export function startSidecarServer(options: SidecarServerOptions): SidecarServer
         result = await runtime.runner.cancel(params.id)
       } else if (method === 'tasks.completeBackgroundWait') {
         if (typeof params.id !== 'string') throw new Error('task id is required')
-        result = await runtime.runner.completeBackgroundWait(params.id)
+        const options = parseCompleteBackgroundWaitOptions(params.options)
+        result = await runtime.runner.completeBackgroundWait(params.id, options)
       } else if (method === 'tasks.compact') {
         if (typeof params.id !== 'string') throw new Error('task id is required')
         const instructions = typeof params.instructions === 'string' && params.instructions.trim()

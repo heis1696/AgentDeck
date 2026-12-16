@@ -504,7 +504,9 @@ function monitorSummaryPill(group: MonitorTimelineGroup): { text: string; cls: s
   if (data.phase === 'ended') {
     if (data.targetOutcome === 'succeeded') return { text: '已结束 · 成功', cls: 'is-done' }
     if (data.targetOutcome === 'failed') return { text: '已结束 · 失败', cls: 'is-dead' }
-    if (data.targetOutcome === 'lost') return { text: '已停 · 失联', cls: 'is-dead' }
+    if (data.targetOutcome === 'lost') {
+      return data.liveness === 'dead' ? { text: '已停 · 确认退出', cls: 'is-dead' } : { text: '失联 · 存活未知', cls: 'is-unknown' }
+    }
     if (data.targetOutcome === 'running') return { text: '已结束 · 仍在跑', cls: 'is-warn' }
     if (data.liveness === 'dead') return { text: '已停', cls: 'is-dead' }
     if (data.liveness === 'alive') return { text: '已结束 · 存活', cls: 'is-warn' }

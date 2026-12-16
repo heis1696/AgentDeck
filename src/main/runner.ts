@@ -125,6 +125,8 @@ import { RouteThinkingNode, StartNode, RunningNode, FinalizeNode, type Execution
 import { decideRetry } from './retry-policy'
 import { DSH_TURN_BUDGET_MS } from './backends/dsh'
 import { createTurnEvents, type RunnerEvent } from './execution/turn-events'
+import type { BackgroundTaskStore } from './background-task-store'
+import { BackgroundTaskObserver } from './execution/background-observer'
 
 /** Main-process task creation dependency（批次 4b 随建单器迁 execution/child-spawner.ts，
  *  这里按原名 re-export——调用方与类型消费零改动）。 */
@@ -134,6 +136,8 @@ export interface RunnerPorts {
   monitorSignal?: MonitorSignalPort
   /** 宿主统一监测器（组合根注入；缺省时由 TaskRunner 按当前宿主实例自建，仅对 M2 已交权种类 enforce） */
   monitorManager?: MonitorManager
+  /** 独立轻量后台任务持久化台账（M3 可见性；缺省时只维护内存观察态与时间线事件，不落盘台账） */
+  backgroundTaskStore?: BackgroundTaskStore
   send: (channel: string, payload: unknown) => void
   notify: (task: Task, what: string, body: string) => void
   onTaskEvent?: (taskId: string, event: Omit<TaskEvent, 'seq'>) => void
@@ -192,6 +196,10 @@ export class TaskRunner {
   readonly flowEngine: FlowEngine
   /** 宿主统一监测器（M2：child-task / dispatch-ack 走 enforce，未交权种类保持 off） */
   readonly monitorManager: MonitorManager
+  /** 独立后台任务持久化台账（由组合根注入，供 M3 观测落盘与重启对账共享） */
+  readonly backgroundTaskStore?: BackgroundTaskStore
+  /** M3 后台任务统一观察协调器（窄端口注入：消费 onMonitorSignal / onBackgroundWait / 回合收尾与孤儿人工处置） */
+  private readonly backgroundObserver: BackgroundTaskObserver
   /** B3 明确继承关系的自动重试谱系（taskId → 触发自动重试的失败 runId），仅允许自动重试换绑原调查监测 */
   private readonly pendingAutoRetryFromRun = new Map<string, string>()
   /** B3 调查子单首次排队待启动登记：仅建单时尚未运行、未经取消/移动/重跑的原调查单可在首次 runTask 绑定到原监测，防人工重跑冒领 */
@@ -266,11 +274,27 @@ export class TaskRunner {
     this.onTaskChanged = onTaskChanged
     const send = ports.send ?? (() => {})
     const notify = ports.notify ?? (() => {})
-    this.ports = { send, notify, onTaskEvent: ports.onTaskEvent, monitorSignal: ports.monitorSignal, monitorManager: ports.monitorManager }
+    this.ports = {
+      send,
+      notify,
+      onTaskEvent: ports.onTaskEvent,
+      monitorSignal: ports.monitorSignal,
+      monitorManager: ports.monitorManager,
+      backgroundTaskStore: ports.backgroundTaskStore
+    }
+    this.backgroundTaskStore = ports.backgroundTaskStore
     this.monitorManager = ports.monitorManager ?? new MonitorManager({
       clock: createSystemMonitorClock(),
       hostInstanceId: 'runner',
       mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce' } }
+    })
+    this.backgroundObserver = new BackgroundTaskObserver({
+      backgroundStore: ports.backgroundTaskStore,
+      taskOf: (taskId) => this.store.get(taskId),
+      isCurrentRun: (claim) => this.kernel.isCurrentRun(claim),
+      updateIf: (taskId, expected, patch) => this.store.updateIf(taskId, expected, patch),
+      emitHostMonitorEvent: (taskId, event, expected) => this.emitHostMonitorEvent(taskId, event, expected),
+      pushTask: (taskId) => this.pushTask(taskId)
     })
     // 委派台账（批次 4a）先于回合事件工厂装配：turnEvents 的嗅探端口 4a 起直连 ledger
     // （§6.3）；其余端口回调引用 runner 编排面（惰性调用，构造期不触发）
@@ -337,6 +361,10 @@ export class TaskRunner {
       onTaskEvent: (taskId, event) => this.ports.onTaskEvent?.(taskId, event),
       pushTask: (taskId) => this.pushTask(taskId),
       askPermission: (taskId, req) => this.askPermission(taskId, req),
+      // M3 可见性：后台任务观测信号、三相等待投影与回合清扫统一经 BackgroundTaskObserver 收口
+      onMonitorSignal: (taskId, signal, claim, stamp) => this.backgroundObserver.onMonitorSignal(taskId, signal, claim, stamp),
+      onBackgroundWait: (taskId, wait, claim, stamp) => this.backgroundObserver.onAdapterBackgroundWait(taskId, wait, claim, stamp),
+      onTurnEndCleanup: (taskId, claim) => this.backgroundObserver.onTurnEnd(taskId, claim),
       // 只读探针（取消/关机编排态）
       isCancelling: (taskId) => this.cancellationDrains.has(taskId),
       isShuttingDown: () => this.shuttingDown,
@@ -540,6 +568,21 @@ export class TaskRunner {
     this.ports.send('task:event', { taskId, event: e })
   }
 
+  /**
+   * 独立宿主监测事件写入口（docs/plan/unified-monitor.md §10 / I05）：
+   * 条件写入 events.jsonl 并推 UI——严禁经 BackendSessionEvents.onEvent 伪装提供方事件，
+   * 绝不续命看门狗、绝不触发委派嗅探、绝不参与工具计数与 doom-loop 追踪。
+   */
+  emitHostMonitorEvent(
+    taskId: string,
+    event: Omit<TaskEvent, 'seq'>,
+    expected: TaskExpectation = {}
+  ): TaskEvent | null {
+    const full = this.store.appendEvent(taskId, event, expected)
+    if (full) this.pushEvent(taskId, full)
+    return full
+  }
+
   /** facade：事件批台账已迁 EventPump（批次 3a），drain/作废只留委托；调用方与签名不变 */
   private async closeEventBatches(taskId?: string, timeoutMs = 5_000): Promise<boolean> {
     return this.eventPump.close(taskId, timeoutMs)
@@ -716,6 +759,7 @@ export class TaskRunner {
     }
     if (scope.delegationLedger) {
       this.mcpServer.unregisterTask(taskId)
+      this.backgroundObserver.clearRun(taskId)
       this.runRoundCounters.delete(taskId)
       this.runMergeTrackers.delete(taskId)
       this.runMemoryCreates.delete(taskId)
@@ -4802,11 +4846,50 @@ export class TaskRunner {
     return reason ? `用户打断：${reason}` : '用户打断（未填写原因）'
   }
 
-  /** 处于后台任务等待态时，跳过等待（并尝试取消残留后台任务）按当前已有回复正常完成回合，不把任务判为 cancelled。 */
-  async completeBackgroundWait(taskId: string): Promise<{ ok: boolean; error?: string }> {
+  /**
+   * 处于后台任务等待态时，跳过等待（并尝试取消残留后台任务）按当前已有回复正常完成回合，不把任务判为 cancelled。
+   * M3 语义扩展：
+   * - phase === 'orphaned'：重启对账后的失管未知态，允许人工确认并收起提示（绝不伪造终态）；
+   * - phase === 'in-turn'：回合内工具执行期关联后台任务，严禁提前跳过（I10）；
+   * - expected 动作与快照身份守卫：旧孤儿横幅点击「确认已知悉」时若新运行已进入 post-turn，严格拒绝对新运行执行跳过/取消。
+   */
+  async completeBackgroundWait(
+    taskId: string,
+    expected?: import('../shared/contracts').CompleteBackgroundWaitOptions
+  ): Promise<{ ok: boolean; error?: string }> {
     const task = this.store.get(taskId)
     if (!task) return { ok: false, error: '任务不存在' }
+    const wait = task.backgroundWait
+    if (expected?.action === 'dismiss-orphaned') {
+      if (wait?.phase !== 'orphaned') {
+        return { ok: false, error: '失管提示已失效或任务已进入新运行，未触发跳过等待' }
+      }
+      if (expected.runId !== undefined && task.runId !== expected.runId) {
+        return { ok: false, error: '任务运行身份已变化，请确认最新状态后重试' }
+      }
+      if (expected.since !== undefined && wait.since !== expected.since) {
+        return { ok: false, error: '失管提示快照已更新，请刷新后重试' }
+      }
+      return this.backgroundObserver.dismissOrphaned(taskId)
+    }
+    if (expected?.action === 'skip') {
+      if (wait?.phase === 'orphaned') {
+        return { ok: false, error: '当前处于重启后失管未知态，请使用「确认已知悉」而非跳过等待' }
+      }
+      if (expected.runId !== undefined && task.runId !== expected.runId) {
+        return { ok: false, error: '任务运行身份已变化，本次跳过未生效' }
+      }
+      if (expected.since !== undefined && wait && wait.since !== expected.since) {
+        return { ok: false, error: '后台任务等待快照已更新，请重试' }
+      }
+    }
+    if (wait?.phase === 'orphaned') {
+      return this.backgroundObserver.dismissOrphaned(taskId)
+    }
     if (task.status !== 'running') return { ok: false, error: '任务不在运行中' }
+    if (wait?.phase === 'in-turn' || this.backgroundObserver.isInTurnWait(taskId)) {
+      return { ok: false, error: '当前处于回合内工具执行期，关联后台任务不可提前跳过，请待本回合结束后再操作' }
+    }
     const claim = this.kernel.claimOf(taskId)
     if (!claim || !this.isCurrentRun(claim)) return { ok: false, error: '执行归属不在当前运行器' }
     const handler = this.kernel.sessionOf(taskId)?.completeBackgroundWait
@@ -5115,6 +5198,8 @@ export class TaskRunner {
     // —— 执行态半部在内核 shutdownExecutionState 单点收口（F2）；runner 只清
     // 自己持有的工作流态与 executor/permissionBroker。
     this.monitorManager.dispose('shutdown')
+    this.backgroundObserver.clearAll()
+    try { this.backgroundTaskStore?.flush() } catch (error) { console.error('[TaskRunner] Failed to flush background task ledger on shutdown', error) }
     this.pendingAutoRetryFromRun.clear()
     this.pendingInitialInvestigationRun.clear()
     this.cancelledRetryLineage.clear()

@@ -1,6 +1,6 @@
 # 统一监测器（Monitor）：等待、超时与存活监测的统一方案
 
-> 状态：**M0、M1 已施工验收并提交（`2044dff`，2026-12-16）**；用户已拍板放行 **M2 前置收口与 M2 交权**，并确认暂停期间 `totalMs` 冻结、恢复时顺延；**M2 前置收口与交权（`child-task` 三处 + `dispatch-ack` 两处切 `enforce`，其余保持 `off`）已完成六轮独立红队/复裁闭环（`ccl_mxpn66g2_abca55` / `ccl_mxpo79us_4c195f` / `ccl_mxppc47w_025bb4` / `cns_mxpqaikt_5bff7e` 第 1–3 轮）与五项强制验收门全部闭环，41 组不变量断言（含 16 项真实 Runner E2E）+ 31 项真实源码变异红证及全套验证门全绿，正式提交收口**。M3 及后续阶段待用户授权后启动。施工基线 `main @ 53c48c9`（v0.41.0）。
+> 状态：**M0、M1 已施工验收并提交（`2044dff`，2026-12-16）**；用户已拍板放行 **M2 前置收口与 M2 交权**，并确认暂停期间 `totalMs` 冻结、恢复时顺延；**M2 前置收口与交权（`child-task` 三处 + `dispatch-ack` 两处切 `enforce`，其余保持 `off`，提交 `c3d5521`）已完成六轮独立红队/复裁闭环（`ccl_mxpn66g2_abca55` / `ccl_mxpo79us_4c195f` / `ccl_mxppc47w_025bb4` / `cns_mxpqaikt_5bff7e` 第 1–3 轮）与五项强制验收门全部闭环**；**M3 可见性（`kind: 'monitor'` 结构化事件 + 独立宿主写入口、后台任务回合内登记即观察与三相等待栏、独立后台任务持久化台账与双组合根重启对账、时间线折叠与文件尾线索分离）已完成独立双视角红队复核闭环（`ccl_mxpvuhnr_dbe7c7`，审码判官 + Astra大人），45 组不变量断言 + 40 项真实源码变异红证及全套验证门全绿，正式提交收口**；随后依次推进 M4（后台静默裁决）→ M5 → M6 → M7。施工基线 `main @ 53c48c9`（v0.41.0）。
 > M1 内核经审码判官独立复核后按 §13「独立复核与处置」修正。复核的总体结论（**不能据此交出 M2 裁决权**）不变，M2 的前置条件同见 §13。
 > M0 查清结论见 §19；契约定稿见 §5.5、§10、§11.4；不变量覆盖情况见 §14.5；M1 的范围决定见 §13。
 > 决策：2026-12-16 与用户逐条确认（§2.1）。
@@ -542,6 +542,24 @@ expireByIdleBudget()       // 真正的空转裁决
 
 验收：回合内干等在界面可见且时间线有记录；重启后未确认的后台任务显示为未知，不伪造终态。
 
+**完成情况（2026-12-16）**：
+
+- **共享契约与独立台账**：`src/shared/types.ts` 新增 `kind: 'monitor'`、`MONITOR_EVENT_SCHEMA_VERSION`、`MonitorEvent*` / `extractMonitorEventData`、放宽 `TaskEvent.execution.turnId?`、扩展 `TaskBackgroundWait.phase`（`in-turn` / `post-turn` / `orphaned`）与 `BackgroundTaskItem`（`liveness` / `orphaned` / `outputPath` / `fileClue`）；`src/main/store.ts` 把 `backgroundWait` 纳入 `TASK_INDEX_FIELDS` 并在 `migrateTaskRecord` 中校验清洗（非运行态仅保留 `phase: 'orphaned'`）；新增零 Electron 依赖的 `src/main/background-task-store.ts`（`userData/background-tasks.json` + 独立 `.background-tasks.lock` 文件锁、`readBackgroundOutputClue`、`buildOrphanedBackgroundWait`、`reconcileBackgroundTasksOnStartup`）。
+- **结构化事件、独立宿主写入口与后台观察（I05 / I10）**：新增 `src/main/execution/monitor-events.ts`（`buildMonitorTaskEvent`、`projectMonitorSnapshotToEvent`、`MonitorEventThrottle`）与 `src/main/execution/background-observer.ts`（`BackgroundTaskObserver`）；ZCode / Claude / AGY 三大适配器经可选 `onMonitorSignal` 上报 `registered` / `updated` / `terminal`（不改任何 M4 归属的静默取消/收尾裁决）；`TaskRunner.emitHostMonitorEvent` 提供独立宿主写入口（绝不经 `onEvent`、不续命看门狗、不触委派嗅探、不计工具）；`TaskRunner` + Electron（`src/main/index.ts`）+ Sidecar（`src/main/sidecar-runtime.ts`）双组合根接线；`completeBackgroundWait` 拒绝 `in-turn` 提前跳过、复用支持 `orphaned` 人工确认收起，并新增可选动作与运行/快照守卫 `CompleteBackgroundWaitOptions`（IPC/Preload/Sidecar 全链路前向兼容）。
+- **界面投影与渲染层（§17.3 + 美术派单须知）**：先产出单文件 HTML 视觉原型，再落地 `turnModel.ts`（严守 §10 全部 7 条规则、`buildTurnTimeline` / `useTurnTimeline` 全量等价增量缓存）、`TurnTimeline.tsx`（折叠 `MonitorGroupRow` + 窗口安全 `DetachedMonitorStrip` + 文件尾线索独立区）、`BackgroundWaitBanner.tsx`（三态呈现：回合内无跳过按钮 / 回合后跳过 / 重启失管人工确认且文件线索与存活未知严格分离）、`TaskDetail.tsx`（受 `showTaskContext` 门禁约束）与 `WorkerPane.tsx`；会议隔离（`workerExecution.ts`）零放松，设计令牌检查 0 新增违例。
+- **独立双视角红队复核与闭环（`ccl_mxpvuhnr_dbe7c7`，审码判官 + Astra大人）**：针对首轮复核指出的全部 Blocker/High/Medium 缺陷逐条修正并补齐确定性反例与 9 项 M3 真实源码变异红证：
+
+| 编号 | 红队复核发现 | 处置 |
+|---|---|---|
+| 判官 Blocker-1 / Astra M3 | AGY 启发式弹出默认 `succeeded`、ZCode 无 status 的 `phase:stopped` 判成功、Claude 缺/未知 status 捏造成功/失败、观察器把 `lost` 判 `dead` | 已修：三适配器仅对明确终态状态映射 `outcome`，无确证保留 `undefined`/`unknown`；观察器对无确证终态不写伪造 `completed` 进台账，`lost` 与未知按 §11.4 统一投影 `liveness: 'unknown'`，`TurnTimeline` 区分「失联 · 存活未知」 |
+| 判官 Blocker-2 / Astra H3 | `markOrphaned` 提交与事件落盘间崩溃后重启不再补写对账事件；`dismissOrphaned` 吞错并忽略 `markNotificationState` CAS 失败仍假收起 | 已修：既有孤儿分支按稳定 `eventId` 幂等补写缺失审计事件（容忍中间崩溃）；`dismissOrphaned` 不吞读错、仅对 CAS 成功提交的记录写确认事件，失败时按剩余记录重建 `backgroundWait` 并返回 `ok: false`（新增 `m3-dismiss-ignores-cas` 变异红证） |
+| 判官 H1 | 锁内遇到未预热新 `executionOwner` 仍可能同步探活；旧记录缺 `executionOwner` 未核对 `runId` 直接借任务当前 owner | 已修：借用 `task.executionOwner` 严格要求 `task.runId === record.runId`；锁内改走纯缓存 `peekOwnerState`，遇未命中新 owner 退出事务锁外探活后重试（补锁内零探活反例测试） |
+| 判官 H2 | ZCode `send()` 切回合后旧后台终态贴新 `turnId`；Claude `background_tasks_changed` 补 `outputPath` 未发 `updated`；post-turn 期间 `updated` 未即时合并横幅 | 已修：观察器记录 `registeredTurnId`，跨回合事件不贴新 `turnId`；Claude 快照比对前值在元数据/`outputPath` 变化时发 `updated`（补真实 Claude 适配器回归）；post-turn 期间 `updated` 即时调用 `mergeIntoPostTurnWait` |
+| 判官 H3 | 后台台账共用 `.storage.lock` 在适配器回调栈可能被长锁阻塞；重复 `registered` 重复发 `started`；终态清 `transitionSeqs` 导致同 ID 重现撞车 | 已修：台账改用独立 `.background-tasks.lock`（热路径 150ms 短超时，不与 `TaskStore` 争锁）；重复 `registered` 按幂等更新处理；`transitionSeqs` 仅在 `clearRun`/`clearAll` 清空保单调 |
+| Astra H1 / M2 | `useTurnTimeline` 仅比首尾引用与长度，`eventMerge` 同 seq 中间替换会返回旧模型；缺省去重模式追加结构化 action 时冻结前缀未翻转 | 已修：`useTurnTimeline` 改为逐项核对前缀引用一致并检测缺省去重下的 action 翻转（回退全量重建），补齐 5 组缓存等价回归与 `m3-turnmodel-cache-skips-interior` 变异红证 |
+| Astra H2 / M1 | 旧孤儿横幅迟到点击「已知晓」仅传 `taskId`，新运行已进 post-turn 时会误触跳过/取消；`TaskDetail` `bgWait` 缺 `showTaskContext` 门禁 | 已修：IPC/Preload/Sidecar/Runner/UI 全链路透传可选 `CompleteBackgroundWaitOptions`（`action`/`runId`/`since`），`dismiss-orphaned` 严禁落入 post-turn 跳过（新增 `m3-stale-dismiss-triggers-skip` 变异红证）；`TaskDetail` `bgWait` 接入 `showTaskContext` 门禁 |
+| 判官 M2 | Sidecar `takeoverRuns` 与 Electron 启动对账需独立验证 | 已修：新增真实 `SidecarRuntime.takeoverRuns()` 孤儿对账回归测试 |
+
 ### M4 后台静默裁决
 
 - ZCode、Claude、AGY：静默只判 `quiet / stalled`，不判死亡；取消「静默到期按成功收尾」；总上限到期输出 `capped`，目标结果保持未确认。
@@ -612,7 +630,10 @@ expireByIdleBudget()       // 真正的空转裁决
 
 至少证明以下错误实现会变红：删除身份比较、把未知改判为死亡、把静默到期改为成功、把平台心跳算作真实进展、把报告确认条件从终态放宽到运行中、在用量事件前关闭回合、把快答窗口超时改成取消执行、让旧计时器能删除新记录、删除等待结束后的槽位恢复。
 
-M1/M2 已落地 **31 项真实源码变异红证**（`scripts/smoke-monitor-invariants.mjs`，41 组断言含 16 项真实 Runner E2E 反例；每项指定必须变红的测试，不再把任意异常算作红证）：删除身份比较、只有 taskId 就算可归因、把未知改判为死亡、把静默到期改为成功、把平台心跳算作真实进展、剥掉证据门禁、迟到终态绕过证据门禁（`late-evidence-gate`）、已绑定在途监测接受匿名终态（`inflight-anon-terminal`）、`targetDiffers` 漏比 `target.runId`（`target-run-differs`）、重试排队取消结算放行匿名成功采样（`retry-cancel-anon-success`）、采样 dead 拒绝真实终态、lost 一律记成 target-dead、观察记录被先到的裁决遮住、指纹只比上一条、dispose 不分两步、去掉入口判定、把报告确认条件从终态放宽到运行中、绕过送达凭据直接盖章（`delivery-bypass`）、忽略目标 runId 换代或消失核验（`delivery-run-mismatch`）、无 `runId` 凭据放行人工重跑新 `runId`（`confirm-undef-allows-run`）、发送失败释放后丢迟到结果（`late-retry-lost`）、删除等待结束后的槽位恢复（`slot-restore`）、去掉 `evaluate` 内 `release` 重入守卫（`release-reentry`）、撤掉业务与观察淘汰分桶隔离（`shadow-evicts-business`）、切换无关种类模式仍重排在途 `enforce` 定时器（`setmode-reschedules-unrelated`）、历史 shadow owner 升权绕过领证门禁（`shadow-promotion-bypass`）、在途历史 shadow 记录随 `setMode(enforce)` 升权执行业务定时器与回调（`open-shadow-promotes`）、非定向迟到终态被历史 shadow 截胡（`shadow-steals-late-terminal`）、迟到批次先截断前 5 条饿死有效报告（`late-batch-starvation`，真源码变异 `runner.ts` 并限定精确饥饿断言）、快答窗口超时取消原建单工作（`dispatch-ack-cancel`）、旧 revision 的回调仍生效。九项原清单里仅剩「在用量事件前关闭回合（`usage-before-close → M6 turn-events`）」按 §13 归属延后。
+M1/M2/M3 已落地 **40 项真实源码变异红证**（`scripts/smoke-monitor-invariants.mjs`，45 组断言含 16 项 M2 真实 Runner E2E 与 4 组 M3 端到端/红队闭环；每项指定必须变红的测试，不再把任意异常算作红证）：
+- M1/M2（31 项）：删除身份比较、只有 taskId 就算可归因、把未知改判为死亡、把静默到期改为成功、把平台心跳算作真实进展、剥掉证据门禁、迟到终态绕过证据门禁（`late-evidence-gate`）、已绑定在途监测接受匿名终态（`inflight-anon-terminal`）、`targetDiffers` 漏比 `target.runId`（`target-run-differs`）、重试排队取消结算放行匿名成功采样（`retry-cancel-anon-success`）、采样 dead 拒绝真实终态、lost 一律记成 target-dead、观察记录被先到的裁决遮住、指纹只比上一条、dispose 不分两步、去掉入口判定、把报告确认条件从终态放宽到运行中、绕过送达凭据直接盖章（`delivery-bypass`）、忽略目标 runId 换代或消失核验（`delivery-run-mismatch`）、无 `runId` 凭据放行人工重跑新 `runId`（`confirm-undef-allows-run`）、发送失败释放后丢迟到结果（`late-retry-lost`）、删除等待结束后的槽位恢复（`slot-restore`）、去掉 `evaluate` 内 `release` 重入守卫（`release-reentry`）、撤掉业务与观察淘汰分桶隔离（`shadow-evicts-business`）、切换无关种类模式仍重排在途 `enforce` 定时器（`setmode-reschedules-unrelated`）、历史 shadow owner 升权绕过领证门禁（`shadow-promotion-bypass`）、在途历史 shadow 记录随 `setMode(enforce)` 升权执行业务定时器与回调（`open-shadow-promotes`）、非定向迟到终态被历史 shadow 截胡（`shadow-steals-late-terminal`）、迟到批次先截断前 5 条饿死有效报告（`late-batch-starvation`，真源码变异 `runner.ts` 并限定精确饥饿断言）、快答窗口超时取消原建单工作（`dispatch-ack-cancel`）、旧 revision 的回调仍生效。
+- M3（9 项）：`onMonitorSignal` 违规调用 `touchWatchdog`（`m3-monitor-touches-watchdog`）、`buildBackgroundWaitSnapshot` 取消回合内 `canCompleteNow=false` 护栏（`m3-inturn-snapshot-can-complete`）、`completeBackgroundWait` 去掉回合内禁跳过护栏（`m3-inturn-allows-skip`）、`markOrphaned` 把重启孤儿伪造成 `dead/failed`（`m3-orphan-fabricates-dead`）、重启对账忽略原宿主存活只读保护（`m3-reconcile-ignores-live-host`）、`turnModel` 遇 `monitor` 事件切断流式文本（`m3-monitor-splits-text`）、`dismissOrphaned` 忽略台账 CAS 冲突（`m3-dismiss-ignores-cas`）、`completeBackgroundWait` 去掉旧 `dismiss-orphaned` 跨运行守卫（`m3-stale-dismiss-triggers-skip`）、`useTurnTimeline` 缓存退回仅比首尾引用漏判同 seq 中间替换（`m3-turnmodel-cache-skips-interior`）。
+九项原清单里仅剩「在用量事件前关闭回合（`usage-before-close → M6 turn-events`）」按 §13 归属延后。
 
 ### 14.4 现有冒烟里锁定了旧行为的断言
 
@@ -633,8 +654,9 @@ M1/M2 已落地 **31 项真实源码变异红证**（`scripts/smoke-monitor-inva
 |---|---|
 | 运行路径层直接覆盖（基线 `53c48c9`，8 条） | I01、I02、I04、I07、I08、I09、I12、I13 |
 | 运行路径层部分覆盖（基线，6 条） | I03、I06、I10、I11、I14、I16 |
-| 运行路径层完全未覆盖（2 条） | I05、I15 |
-| M0 新增补到的部分 | I10：`smoke-zcode-inturn-bg-wait.mjs:91`、`:92` 在原回合仍阻塞时检查「后台任务已启动」落盘与台账登记；仍不是等待横幅的断言 |
+| 运行路径层完全未覆盖（基线 2 条 → M3 已清零） | 基线 I05、I15 → M3 已全部补齐运行路径层直接覆盖与源码变异红证 |
+| M0 新增补到的部分 | I10：`smoke-zcode-inturn-bg-wait.mjs:91`、`:92` 在原回合仍阻塞时检查「后台任务已启动」落盘与台账登记 |
+| M3 新增补到的部分（运行路径层） | I05（`smoke-monitor-invariants.mjs` `m3-i05`：真实 `TaskRunner` 看门狗不续命/委派不嗅探/高频心跳节流）、I10（`m3-i10` + `m3-redteam-counterexamples` + `smoke-ui-background-wait.mjs`：回合内登记即观察、等待横幅三相投影与禁提前跳过、真实 Claude 适配器观测信号）、I15（`m3-i15` + `m3-redteam-counterexamples`：Electron `reconcileStartupTasks` 与 Sidecar `takeoverRuns` 重启孤儿未知态对账、崩溃补写审计、锁内零探活、ZCode 文件尾线索分离、人工确认 CAS 与跨运行守卫） |
 | 内核层已覆盖（`smoke-monitor-invariants.mjs`） | I01–I08、I12、I14；复核后另补同一毫秒排列、指纹重放、证据门禁、采样 dead 之后的真实终态 |
 | 内核层无对应断言 | I09、I11、I13、I15、I16 |
 

@@ -1,13 +1,13 @@
 import type { Task, ThinkingLevel, ThinkingSource } from '../../shared/types'
-import type { PendingFollowUpAddInput, SendFollowUpNowInput } from '../../shared/contracts'
+import type { CompleteBackgroundWaitOptions, PendingFollowUpAddInput, SendFollowUpNowInput } from '../../shared/contracts'
 import type { UserQuestionSubmitInput } from '../../shared/user-question'
 import { answerUserQuestion, bridge, compactTaskSession, completeBackgroundWait, enqueueTaskFollowUp, removeTaskPendingFollowUp, sendTaskFollowUpNow, updateTaskPendingFollowUp } from './api'
 
 /** Renderer task commands. Components pass domain values, not IPC payloads. */
 export const taskService = {
   answerQuestion: (taskId: string, input: UserQuestionSubmitInput) => answerUserQuestion(taskId, input),
-  /** 处于后台任务等待态时一键跳过：按当前回复正常完成（旧版 preload 无通道时回执 ok:false） */
-  completeBackgroundWait: (taskId: string) => completeBackgroundWait(taskId),
+  /** 处于后台任务等待态时一键跳过或确认收起失管提示（旧版 preload 无通道时回执 ok:false） */
+  completeBackgroundWait: (taskId: string, opts?: CompleteBackgroundWaitOptions) => completeBackgroundWait(taskId, opts),
   /** 对支持原生压缩的后端会话触发上下文压缩（旧版 preload 无通道时回执 ok:false） */
   compactSession: (taskId: string, instructions?: string) => compactTaskSession(taskId, instructions),
   start: (taskId: string) => bridge.tasks.start(taskId),

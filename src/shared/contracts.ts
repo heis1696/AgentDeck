@@ -127,6 +127,16 @@ export interface PermissionRequest {
   options: Array<{ optionId: string; name: string; description?: string; response: { decision: string } }>
 }
 
+/** 后台等待操作（tasks:complete-bg-wait）的乐观身份守卫，防旧横幅误触新运行的跳过/取消 */
+export interface CompleteBackgroundWaitOptions {
+  /** 显式动作类型：dismiss-orphaned 只允许收起孤儿未知态，绝不落入 post-turn 跳过；skip 只允许跳过在跑等待 */
+  action?: 'skip' | 'dismiss-orphaned'
+  /** 触发点击时观测到的 task.runId（可选） */
+  runId?: string
+  /** 触发点击时观测到的 backgroundWait.since（可选） */
+  since?: number
+}
+
 export interface AgentInfo {
   id: string
   name: string
@@ -539,7 +549,7 @@ export interface AgentDeckApi {
      *  ——回执文案（「用户打断：<原因>」/「用户打断（未填写原因）」）落任务时间线与 error 字段，随委派报告回灌领队 */
     cancel: (id: string, reason?: string) => Promise<IpcResult>
     /** 处于后台任务等待态时，跳过等待（并尝试清理残留后台任务），按已有回复正常完成本回合。热更兼容旧 preload 设为可选。 */
-    completeBackgroundWait?: (id: string) => Promise<IpcResult>
+    completeBackgroundWait?: (id: string, opts?: CompleteBackgroundWaitOptions) => Promise<IpcResult>
     /** 对支持原生压缩的后端会话触发上下文压缩（空闲态可用，更新 Task.contextUsage）。热更兼容旧 preload 设为可选。 */
     compactSession?: (id: string, instructions?: string) => Promise<ContextCompactResult>
     followUp: (id: string, content: string, opts?: { relay?: boolean; collectFinal?: boolean; wait?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean }) => Promise<IpcResult>

@@ -365,7 +365,7 @@ export function migrateTaskRecord(raw: unknown, sourceVersion = 0, now = Date.no
 
   if (Object.prototype.hasOwnProperty.call(out, 'backgroundWait')) {
     const normalizedWait = normalizeTaskBackgroundWait(out.backgroundWait)
-    if (normalizedWait && ((out.status !== 'done' && out.status !== 'cancelled') || normalizedWait.phase === 'orphaned')) {
+    if (normalizedWait && (out.status === 'running' || normalizedWait.phase === 'orphaned')) {
       out.backgroundWait = normalizedWait
     } else {
       delete out.backgroundWait

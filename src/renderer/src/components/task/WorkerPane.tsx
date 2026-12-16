@@ -83,13 +83,20 @@ function WorkerDetail({ task, onOpen, readOnly, dockRootId, execution }: { task:
       setInterrupting(false)
     }
   }
-  // 后台任务等待：Dock 内一键跳过子单的孤儿后台等待，不必取消整单丢交付
+  // 后台任务等待：Dock 内一键跳过子单的孤儿后台等待或收起失管提示（带动作与快照守卫防跨运行误触）
   const [bgCompleteBusy, setBgCompleteBusy] = useState(false)
   const handleCompleteBgWait = async () => {
     if (bgCompleteBusy) return
+    const wait = task.backgroundWait
+    if (!wait) return
+    const opts = {
+      action: (wait.phase === 'orphaned' ? 'dismiss-orphaned' : 'skip') as 'dismiss-orphaned' | 'skip',
+      ...(task.runId ? { runId: task.runId } : {}),
+      since: wait.since
+    }
     setBgCompleteBusy(true)
     try {
-      const result = await taskService.completeBackgroundWait(task.id)
+      const result = await taskService.completeBackgroundWait(task.id, opts)
       if (!result.ok && result.error) ui.toast.error(result.error)
     } catch (e) {
       ui.toast.error(e instanceof Error ? e.message : String(e))

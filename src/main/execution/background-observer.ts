@@ -10,6 +10,7 @@
 import type { MonitorEventLiveness, MonitorEventTargetOutcome, Task, TaskBackgroundWait, TaskEvent } from '../../shared/types'
 import {
   backgroundRecordKey,
+  buildOrphanedBackgroundWait,
   type BackgroundRecordStatus,
   type BackgroundTaskStore,
   type PersistedBackgroundTaskRecord
@@ -51,11 +52,16 @@ interface ActiveBackgroundEntry {
   status?: string
   toolCallId?: string
   providerSessionId?: string
+  /** 首次登记所属回合 ID：后续 updated/terminal 仅在回合未切换时附带该 turnId，防 ZCode send() 切回合后错贴新回合 ID */
+  registeredTurnId?: string
   liveness: MonitorEventLiveness
 }
 
 /** 观测信号 → 内存条目（缺省键不带） */
-function entryFromObservation(observation: Extract<BackendMonitorSignal, { type: 'background-task' }>['observation']): ActiveBackgroundEntry {
+function entryFromObservation(
+  observation: Extract<BackendMonitorSignal, { type: 'background-task' }>['observation'],
+  registeredTurnId?: string
+): ActiveBackgroundEntry {
   return {
     providerTaskId: observation.providerTaskId,
     kind: observation.kind,
@@ -69,6 +75,7 @@ function entryFromObservation(observation: Extract<BackendMonitorSignal, { type:
     ...(observation.status ? { status: observation.status } : {}),
     ...(observation.toolCallId ? { toolCallId: observation.toolCallId } : {}),
     ...(observation.providerSessionId ? { providerSessionId: observation.providerSessionId } : {}),
+    ...(registeredTurnId ? { registeredTurnId } : {}),
     liveness: 'alive'
   }
 }
@@ -91,16 +98,21 @@ function entryAsRecord(entry: ActiveBackgroundEntry): BackgroundTaskRecord {
 
 const LEDGER_TERMINAL_STATUSES = new Set<string>(['completed', 'failed', 'cancelled', 'timed_out', 'lost'])
 
-/** 观测终态 → 台账终态：原始 status 命中台账枚举优先，否则按 outcome 兜底 */
-function mapTerminalInput(
+/** 观测终态 → 台账终态：仅当有明确终态状态或明确 outcome（succeeded/failed/lost）才返回；无确证绝不捏造 completed */
+function mapConfirmedTerminalInput(
   status: string | undefined,
   outcome: MonitorEventTargetOutcome | undefined
-): { status: Exclude<BackgroundRecordStatus, 'running' | 'orphaned'>; outcome: MonitorEventTargetOutcome } {
-  const raw = status?.toLowerCase()
-  const ledgerStatus = raw && LEDGER_TERMINAL_STATUSES.has(raw)
+): { status: Exclude<BackgroundRecordStatus, 'running' | 'orphaned'>; outcome: MonitorEventTargetOutcome } | undefined {
+  const raw = status?.trim().toLowerCase()
+  const hasExplicitStatus = Boolean(raw && LEDGER_TERMINAL_STATUSES.has(raw))
+  const hasConfirmedOutcome = outcome === 'succeeded' || outcome === 'failed' || outcome === 'lost'
+  if (!hasExplicitStatus && !hasConfirmedOutcome) return undefined
+  const ledgerStatus = hasExplicitStatus
     ? raw as Exclude<BackgroundRecordStatus, 'running' | 'orphaned'>
     : outcome === 'lost' ? 'lost' : outcome === 'failed' ? 'failed' : 'completed'
-  const ledgerOutcome = outcome ?? (raw === 'lost' ? 'lost' : raw && raw !== 'completed' ? 'failed' : 'unknown')
+  const ledgerOutcome: MonitorEventTargetOutcome = hasConfirmedOutcome
+    ? outcome
+    : raw === 'lost' ? 'lost' : raw === 'completed' ? 'succeeded' : 'failed'
   return { status: ledgerStatus, outcome: ledgerOutcome }
 }
 
@@ -112,8 +124,10 @@ export class BackgroundTaskObserver {
   private readonly active = new Map<string, Map<string, Map<string, ActiveBackgroundEntry>>>()
   /** taskId → 当前处于 post-turn 回调等待的 runId */
   private readonly postTurn = new Map<string, string>()
-  /** monitorId → 过渡序号（eventId 幂等源） */
+  /** monitorId → 过渡序号（eventId 幂等源；仅在 clearRun/clearAll 清空，同 run 内单调不回退防 eventId 冲突） */
   private readonly transitionSeqs = new Map<string, number>()
+  /** 本 run 内已持久化 started 相事件的 monitorId 集合（重复 registered 不重复发 started） */
+  private readonly startedMonitors = new Set<string>()
 
   constructor(ports: BackgroundObserverPorts) {
     this.ports = ports
@@ -205,6 +219,9 @@ export class BackgroundTaskObserver {
       const existing = items[index]
       items[index] = {
         ...existing,
+        label: item.label || existing.label,
+        lastActivityAt: Math.max(existing.lastActivityAt, item.lastActivityAt),
+        ...(item.outputBytes !== undefined ? { outputBytes: item.outputBytes } : {}),
         ...(item.outputPath ? { outputPath: item.outputPath } : {}),
         ...(item.liveness ? { liveness: item.liveness } : {})
       }
@@ -235,15 +252,23 @@ export class BackgroundTaskObserver {
     const ts = this.nowFn()
 
     if (observation.event === 'registered') {
-      const entry = entryFromObservation(observation)
+      const existingInMemory = table.get(observation.providerTaskId)
+      if (existingInMemory) {
+        // 重复 registered 视为幂等更新：绝不重复生成新的 started 事件与 eventId
+        this.applyUpdatedObservation(taskId, claim, stamp, runId, table, monitorId, recordId, postTurnRun, ts, observation, existingInMemory)
+        return
+      }
+      const entry = entryFromObservation(observation, stamp.id)
       table.set(observation.providerTaskId, entry)
+      let ledgerCreated = true
       try {
         if (backend && this.ports.backgroundStore) {
-          this.ports.backgroundStore.register({
+          const registered = this.ports.backgroundStore.register({
             backend,
             taskId,
             runId,
             turnId: stamp.id,
+            executionOwner: claim.owner,
             providerTaskId: observation.providerTaskId,
             providerSessionId: observation.providerSessionId,
             providerInstanceId: observation.providerInstanceId,
@@ -257,25 +282,42 @@ export class BackgroundTaskObserver {
             lastProgressAt: observation.lastActivityAt > 0 ? observation.lastActivityAt : undefined,
             liveness: 'alive'
           })
+          ledgerCreated = registered.created
         }
       } catch {}
-      // 登记即观察（I10）：持久 started 相事件
-      this.emitMonitor(taskId, claim, {
-        monitorId,
-        phase: 'started',
-        text: `后台任务已登记：${observation.label}`,
-        ts,
-        liveness: 'alive',
-        progress: 'advancing',
-        evidenceKind: 'target-status',
-        elapsedMs: 0,
-        runId,
-        turnId: stamp.id,
-        targetId: observation.providerTaskId,
-        targetLabel: observation.label,
-        targetKind: observation.kind,
-        transitionSeq: this.nextTransition(monitorId)
-      })
+      // 登记即观察（I10）：仅首次登记持久 started 相事件，并锚定节流基线；重复登记跳过 started
+      if (!this.startedMonitors.has(monitorId) && ledgerCreated) {
+        this.startedMonitors.add(monitorId)
+        const startedFileClue = observation.outputPath
+          ? {
+              outputPath: observation.outputPath,
+              exists: true,
+              ...(observation.outputBytes !== undefined ? { bytes: observation.outputBytes } : {})
+            }
+          : undefined
+        const startedInput: MonitorEventProjectionInput = {
+          monitorId,
+          phase: 'started',
+          text: `后台任务已登记：${observation.label}`,
+          ts,
+          liveness: 'alive',
+          progress: 'advancing',
+          evidenceKind: 'target-status',
+          elapsedMs: 0,
+          runId,
+          turnId: stamp.id,
+          targetId: observation.providerTaskId,
+          targetLabel: observation.label,
+          targetKind: observation.kind,
+          transitionSeq: this.nextTransition(monitorId),
+          ...(startedFileClue ? { fileClue: startedFileClue } : {})
+        }
+        const startedEvent = buildMonitorTaskEvent(startedInput)
+        this.throttle.shouldPersist(monitorId, startedEvent.data as import('../../shared/types').MonitorEventData, ts)
+        try {
+          this.ports.emitHostMonitorEvent(taskId, startedEvent, runIdentity(claim))
+        } catch {}
+      }
       if (postTurnRun === runId) this.mergeIntoPostTurnWait(taskId, claim, entry)
       else this.writeBackgroundWait(taskId, claim, this.projectInTurnWait(taskId, runId))
       return
@@ -283,91 +325,123 @@ export class BackgroundTaskObserver {
 
     if (observation.event === 'updated') {
       const previous = table.get(observation.providerTaskId)
-      const visibleChanged = !previous
-        || (observation.outputBytes !== undefined && observation.outputBytes !== previous.outputBytes)
-        || (!!observation.outputPath && observation.outputPath !== previous.outputPath)
-        || (!!observation.outputSignature && observation.outputSignature !== previous.outputSignature)
-        || observation.label !== previous.label
-        || (!!observation.status && observation.status !== previous.status)
-      const entry: ActiveBackgroundEntry = {
-        ...(previous ?? entryFromObservation(observation)),
-        label: observation.label || previous?.label || observation.providerTaskId,
-        lastActivityAt: Math.max(previous?.lastActivityAt ?? 0, observation.lastActivityAt),
-        ...(observation.outputPath ? { outputPath: observation.outputPath } : {}),
-        ...(observation.outputBytes !== undefined ? { outputBytes: observation.outputBytes } : {}),
-        ...(observation.outputSignature !== undefined ? { outputSignature: observation.outputSignature } : {}),
-        ...(observation.cancellable !== undefined ? { cancellable: observation.cancellable } : {}),
-        ...(observation.status ? { status: observation.status } : {}),
-        ...(observation.providerSessionId ? { providerSessionId: observation.providerSessionId } : {}),
-        liveness: 'alive'
-      }
-      table.set(observation.providerTaskId, entry)
-      try {
-        if (recordId && this.ports.backgroundStore) {
-          this.ports.backgroundStore.recordProgress(recordId, {
-            lastEvidenceAt: observation.lastActivityAt > 0 ? observation.lastActivityAt : undefined,
-            lastProgressAt: observation.lastActivityAt > 0 ? observation.lastActivityAt : undefined,
-            lastOutputBytes: observation.outputBytes,
-            outputPath: observation.outputPath,
-            liveness: 'alive'
-          })
-        }
-      } catch {}
-      // 仅真实状态/阶段变化经节流落盘；高频心跳（仅 elapsedMs 增长）被 MonitorEventThrottle 拦下
-      const elapsedMs = Math.max(0, ts - entry.startedAt)
-      this.emitChangedThroughThrottle(taskId, claim, monitorId, entry, elapsedMs, ts)
-      if (postTurnRun !== runId && visibleChanged) {
-        this.writeBackgroundWait(taskId, claim, this.projectInTurnWait(taskId, runId))
-      }
+      this.applyUpdatedObservation(taskId, claim, stamp, runId, table, monitorId, recordId, postTurnRun, ts, observation, previous)
       return
     }
 
     // terminal：真实终态信号（仅适配器确认的终态走到这里；finish() 清台账绝不经过本路径）
     const previous = table.get(observation.providerTaskId)
     table.delete(observation.providerTaskId)
-    const outcome = observation.outcome
+    const confirmedTerminal = mapConfirmedTerminalInput(observation.status, observation.outcome)
     let terminalRecord: PersistedBackgroundTaskRecord | undefined
     try {
-      if (recordId && this.ports.backgroundStore && (outcome || observation.status)) {
-        const mapped = mapTerminalInput(observation.status, outcome)
-        terminalRecord = this.ports.backgroundStore.markTerminal(recordId, mapped)
+      if (recordId && this.ports.backgroundStore && confirmedTerminal) {
+        terminalRecord = this.ports.backgroundStore.markTerminal(recordId, confirmedTerminal)
       }
     } catch {}
     // 重复终态（内存与台账都已终态）：不再重复发 monitor 事件
     if (!previous && !terminalRecord) return
     const startedAt = previous?.startedAt ?? observation.startedAt
+    const effectiveOutcome = confirmedTerminal?.outcome
+    // §11.4：lost / unknown 严禁判成 dead；仅 confirmed failed 才投影 dead
+    const terminalLiveness: MonitorEventLiveness = effectiveOutcome === 'succeeded'
+      ? 'alive'
+      : effectiveOutcome === 'failed'
+        ? 'dead'
+        : 'unknown'
+    // 仅当本次终态与首次登记属同一回合时才附带 turnId；跨回合迟到终态不伪造新回合身份
+    const attributedTurnId = previous?.registeredTurnId && previous.registeredTurnId === stamp.id
+      ? stamp.id
+      : undefined
     this.emitMonitor(taskId, claim, {
       monitorId,
       phase: 'ended',
-      text: outcome === 'succeeded'
+      text: effectiveOutcome === 'succeeded'
         ? `后台任务已完成：${observation.label}`
-        : outcome === 'lost'
-          ? `后台任务失去跟踪：${observation.label}`
-          : outcome === 'failed'
+        : effectiveOutcome === 'lost'
+          ? `后台任务失联（存活未知）：${observation.label}`
+          : effectiveOutcome === 'failed'
             ? `后台任务失败：${observation.label}`
-            : `后台任务已结束（结果未确认）：${observation.label}`,
+            : `后台任务等待已解除（结果未确认）：${observation.label}`,
       ts,
-      liveness: outcome === 'succeeded' ? 'alive' : 'dead',
+      liveness: terminalLiveness,
       progress: 'quiet',
-      evidenceKind: 'exit',
+      evidenceKind: confirmedTerminal ? 'exit' : 'target-status',
       elapsedMs: Math.max(0, ts - startedAt),
       runId,
-      turnId: stamp.id,
+      ...(attributedTurnId ? { turnId: attributedTurnId } : {}),
       targetId: observation.providerTaskId,
       targetLabel: observation.label,
       targetKind: observation.kind,
-      exit: 'settled',
-      reasonCode: outcome === 'lost' ? 'target-lost' : 'all-terminal',
-      endedBy: 'target',
-      ...(outcome ? { targetOutcome: outcome } : {}),
+      exit: confirmedTerminal ? 'settled' : 'woken',
+      reasonCode: effectiveOutcome === 'lost'
+        ? 'target-lost'
+        : confirmedTerminal
+          ? 'all-terminal'
+          : 'disposed',
+      endedBy: confirmedTerminal ? 'target' : 'caller',
+      targetOutcome: effectiveOutcome ?? 'unknown',
       transitionSeq: this.nextTransition(monitorId)
     })
     this.throttle.forget(monitorId)
-    this.transitionSeqs.delete(monitorId)
+    // 注意：此处绝不删除 transitionSeqs(monitorId)，防同 run 同 ID 重现时 eventId 回退撞车
     if (postTurnRun !== runId) {
       const tableNow = this.active.get(taskId)?.get(runId)
       this.writeBackgroundWait(taskId, claim, tableNow && tableNow.size > 0 ? this.projectInTurnWait(taskId, runId) : undefined)
-      this.ports.pushTask(taskId)
+    }
+  }
+
+  private applyUpdatedObservation(
+    taskId: string,
+    claim: RunClaim,
+    stamp: BackendTurnStamp,
+    runId: string,
+    table: Map<string, ActiveBackgroundEntry>,
+    monitorId: string,
+    recordId: string,
+    postTurnRun: string | undefined,
+    ts: number,
+    observation: Extract<BackendMonitorSignal, { type: 'background-task' }>['observation'],
+    previous: ActiveBackgroundEntry | undefined
+  ): void {
+    const visibleChanged = !previous
+      || (observation.outputBytes !== undefined && observation.outputBytes !== previous.outputBytes)
+      || (!!observation.outputPath && observation.outputPath !== previous.outputPath)
+      || (!!observation.outputSignature && observation.outputSignature !== previous.outputSignature)
+      || observation.label !== previous.label
+      || (!!observation.status && observation.status !== previous.status)
+    const entry: ActiveBackgroundEntry = {
+      ...(previous ?? entryFromObservation(observation, stamp.id)),
+      label: observation.label || previous?.label || observation.providerTaskId,
+      lastActivityAt: Math.max(previous?.lastActivityAt ?? 0, observation.lastActivityAt),
+      ...(observation.outputPath ? { outputPath: observation.outputPath } : {}),
+      ...(observation.outputBytes !== undefined ? { outputBytes: observation.outputBytes } : {}),
+      ...(observation.outputSignature !== undefined ? { outputSignature: observation.outputSignature } : {}),
+      ...(observation.cancellable !== undefined ? { cancellable: observation.cancellable } : {}),
+      ...(observation.status ? { status: observation.status } : {}),
+      ...(observation.providerSessionId ? { providerSessionId: observation.providerSessionId } : {}),
+      liveness: 'alive'
+    }
+    table.set(observation.providerTaskId, entry)
+    try {
+      if (recordId && this.ports.backgroundStore) {
+        this.ports.backgroundStore.recordProgress(recordId, {
+          ...(entry.label ? { label: entry.label } : {}),
+          lastEvidenceAt: observation.lastActivityAt > 0 ? observation.lastActivityAt : undefined,
+          lastProgressAt: observation.lastActivityAt > 0 ? observation.lastActivityAt : undefined,
+          lastOutputBytes: observation.outputBytes,
+          outputPath: observation.outputPath,
+          liveness: 'alive'
+        })
+      }
+    } catch {}
+    // 仅真实状态/阶段变化经节流落盘；高频心跳（仅 elapsedMs 增长）被 MonitorEventThrottle 拦下
+    const elapsedMs = Math.max(0, ts - entry.startedAt)
+    const attributedTurnId = entry.registeredTurnId && entry.registeredTurnId === stamp.id ? stamp.id : undefined
+    this.emitChangedThroughThrottle(taskId, claim, attributedTurnId, monitorId, entry, elapsedMs, ts)
+    if (visibleChanged) {
+      if (postTurnRun === runId) this.mergeIntoPostTurnWait(taskId, claim, entry)
+      else this.writeBackgroundWait(taskId, claim, this.projectInTurnWait(taskId, runId))
     }
   }
 
@@ -378,6 +452,7 @@ export class BackgroundTaskObserver {
   private emitChangedThroughThrottle(
     taskId: string,
     claim: RunClaim,
+    turnId: string | undefined,
     monitorId: string,
     entry: ActiveBackgroundEntry,
     elapsedMs: number,
@@ -391,7 +466,12 @@ export class BackgroundTaskObserver {
       monitorId,
       monitorKind: 'background-task',
       phase: 'changed',
-      target: { type: 'background-task', id: entry.providerTaskId, ...(entry.kind ? { kind: entry.kind } : {}) },
+      target: {
+        type: 'background-task',
+        id: entry.providerTaskId,
+        ...(entry.label ? { label: entry.label } : {}),
+        ...(entry.kind ? { kind: entry.kind } : {})
+      },
       liveness: entry.liveness,
       progress: 'advancing',
       evidenceKind: 'target-status',
@@ -409,6 +489,7 @@ export class BackgroundTaskObserver {
       evidenceKind: 'target-status',
       elapsedMs,
       runId: claim.runId,
+      ...(turnId ? { turnId } : {}),
       targetId: entry.providerTaskId,
       targetLabel: entry.label,
       targetKind: entry.kind,
@@ -465,7 +546,6 @@ export class BackgroundTaskObserver {
     const task = this.ports.taskOf(taskId)
     if (task?.backgroundWait && task.backgroundWait.phase !== 'orphaned') {
       this.writeBackgroundWait(taskId, claim, undefined)
-      this.ports.pushTask(taskId)
     }
   }
 
@@ -477,6 +557,7 @@ export class BackgroundTaskObserver {
         const monitorId = this.monitorIdOf(run, providerTaskId)
         this.throttle.forget(monitorId)
         this.transitionSeqs.delete(monitorId)
+        this.startedMonitors.delete(monitorId)
       }
     }
     if (byTask) {
@@ -490,14 +571,35 @@ export class BackgroundTaskObserver {
         if (byTask.size === 0) this.active.delete(taskId)
       }
     }
+    if (runId !== undefined) {
+      // 同步清理该 run 下已终态但仍保留单调序号/已启动标记的 monitorId
+      const prefix = `bg:${runId}:`
+      for (const monitorId of [...this.transitionSeqs.keys()]) {
+        if (monitorId.startsWith(prefix)) {
+          this.transitionSeqs.delete(monitorId)
+          this.startedMonitors.delete(monitorId)
+          this.throttle.forget(monitorId)
+        }
+      }
+    }
     if (runId === undefined || this.postTurn.get(taskId) === runId) this.postTurn.delete(taskId)
+  }
+
+  /** 关机清扫全部内存观察态与节流态；不影响持久台账（未确认 running 留给下次启动对账） */
+  clearAll(): void {
+    this.active.clear()
+    this.postTurn.clear()
+    this.transitionSeqs.clear()
+    this.startedMonitors.clear()
+    this.throttle.clear()
   }
 
   /**
    * 人工确认并收起重启后的孤儿未知态提示（供 TaskRunner.completeBackgroundWait 在
-   * phase === 'orphaned' 时调用）：台账未处置孤儿全部标 dismissed，逐条写人工处置
-   * monitor 事件（liveness/targetOutcome 保持 unknown，绝不伪造成功或死亡），
-   * 并条件清空仍为 orphaned 相的 backgroundWait。
+   * phase === 'orphaned' 时调用）：
+   * - 读取/提交失败绝不吞错假成功；
+   * - 仅对 CAS 真正提交成功（markNotificationState 返回更新后记录）的孤儿写人工确认事件（liveness/targetOutcome 保持 unknown）；
+   * - 发生 CAS 冲突或写盘失败时按最新剩余未处置记录重建 backgroundWait 并返回失败，绝不假收起。
    */
   dismissOrphaned(taskId: string): { ok: boolean; error?: string } {
     const task = this.ports.taskOf(taskId)
@@ -506,17 +608,28 @@ export class BackgroundTaskObserver {
       try {
         orphans = this.ports.backgroundStore.list({ taskId, statuses: ['orphaned'] })
           .filter((record) => record.notificationState !== 'dismissed')
-      } catch {}
+      } catch (error) {
+        return { ok: false, error: `读取后台任务台账失败：${error instanceof Error ? error.message : String(error)}` }
+      }
     }
     if (orphans.length === 0 && task?.backgroundWait?.phase !== 'orphaned') {
       return { ok: false, error: '当前没有待处置的失管后台任务' }
     }
     const ts = this.nowFn()
+    let failedCount = 0
     for (const record of orphans) {
       const monitorId = this.monitorIdOf(record.runId, record.providerTaskId)
+      let committed: PersistedBackgroundTaskRecord | undefined
       try {
-        this.ports.backgroundStore?.markNotificationState(record.backgroundRecordId, 'dismissed', record.revision)
-      } catch {}
+        committed = this.ports.backgroundStore?.markNotificationState(record.backgroundRecordId, 'dismissed', record.revision)
+      } catch {
+        failedCount++
+        continue
+      }
+      if (!committed) {
+        failedCount++
+        continue
+      }
       this.emitMonitor(taskId, undefined, {
         monitorId,
         phase: 'ended',
@@ -537,18 +650,48 @@ export class BackgroundTaskObserver {
         targetOutcome: 'unknown',
         reconciled: true,
         orphaned: true,
-        ...(record.fileClue ? { fileClue: record.fileClue } : {}),
-        // 独立幂等 eventId：重复点击不产生第二条对账事件
-        eventId: `${monitorId}:manual-dismiss:${record.backgroundRecordId}`
+        ...(committed.fileClue ? { fileClue: committed.fileClue } : record.fileClue ? { fileClue: record.fileClue } : {}),
+        // 独立幂等 eventId（统一带 monitor: 前缀）：重复点击不产生第二条对账事件
+        eventId: `monitor:${monitorId}:manual-dismiss:${record.backgroundRecordId}`
       })
       this.throttle.forget(monitorId)
       this.transitionSeqs.delete(monitorId)
+      this.startedMonitors.delete(monitorId)
     }
-    // 条件清空：仅当仍为 orphaned 相（并发处置/新对账落地时不误清）
+
+    if (failedCount > 0) {
+      // CAS 冲突或部分写盘失败：按最新剩余未处置记录重建横幅投影，绝不伪造成功清空
+      let remainingWait: TaskBackgroundWait | undefined
+      if (this.ports.backgroundStore) {
+        try {
+          const remaining = this.ports.backgroundStore.list({ taskId, statuses: ['orphaned'] })
+          remainingWait = buildOrphanedBackgroundWait(remaining)
+        } catch {}
+      }
+      const latest = this.ports.taskOf(taskId)
+      if (latest?.backgroundWait?.phase === 'orphaned' && remainingWait) {
+        try {
+          const expected: TaskExpectation = {
+            status: latest.status,
+            runId: latest.runId,
+            executionOwner: latest.executionOwner
+          }
+          if (this.ports.updateIf(taskId, expected, { backgroundWait: remainingWait })) this.ports.pushTask(taskId)
+        } catch {}
+      }
+      return { ok: false, error: '后台任务台账已被其他操作更新，部分记录未确认，请重试' }
+    }
+
+    // 条件清空：仅当仍为同一观察快照且仍为 orphaned 相（并发启动新运行时绝不误清）
     const latest = this.ports.taskOf(taskId)
     if (latest?.backgroundWait?.phase === 'orphaned') {
       try {
-        if (this.ports.updateIf(taskId, {}, { backgroundWait: undefined })) this.ports.pushTask(taskId)
+        const expected: TaskExpectation = {
+          status: latest.status,
+          runId: latest.runId,
+          executionOwner: latest.executionOwner
+        }
+        if (this.ports.updateIf(taskId, expected, { backgroundWait: undefined })) this.ports.pushTask(taskId)
       } catch {}
     }
     return { ok: true }

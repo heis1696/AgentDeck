@@ -613,13 +613,21 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
             : entry.toolName === 'Workflow' ? 'workflow'
               : entry.toolName === 'Bash' ? 'bash'
                 : entry.toolName === 'Timer' ? 'timer' : 'other')
-      /** 终态 status → 观测 outcome：completed → succeeded；lost → lost；其余终态（failed/killed/
-       *  cancelled/timed_out/timeout/expired/aborted/spawn_error）→ failed；无 status（如
-       *  phase:'stopped'）按既有「后台任务已完成」状态行口径视为 succeeded */
-      const bgOutcomeForStatus = (status: string | undefined): 'succeeded' | 'failed' | 'lost' => {
-        if (!status || status === 'completed') return 'succeeded'
-        if (status === 'lost') return 'lost'
-        return 'failed'
+      /** 终态 status → 观测 outcome：仅对明确终态状态映射（completed/succeeded/ok → succeeded；
+       *  lost → lost；显式失败态 → failed）；缺省（如无 status 的 phase:'stopped'）或未识别状态
+       *  返回 undefined（保持 unknown，绝不把不确定终态捏造成成功或失败） */
+      const ZCODE_SUCCESS_STATUSES = new Set(['completed', 'succeeded', 'ok'])
+      const ZCODE_FAILED_STATUSES = new Set([
+        'failed', 'error', 'killed', 'cancelled', 'canceled',
+        'timed_out', 'timeout', 'expired', 'aborted', 'spawn_error'
+      ])
+      const bgOutcomeForStatus = (status: string | undefined): 'succeeded' | 'failed' | 'lost' | undefined => {
+        const normalized = status?.trim().toLowerCase()
+        if (!normalized) return undefined
+        if (ZCODE_SUCCESS_STATUSES.has(normalized)) return 'succeeded'
+        if (normalized === 'lost') return 'lost'
+        if (ZCODE_FAILED_STATUSES.has(normalized)) return 'failed'
+        return undefined
       }
       /** 台账条目 → 观测信号正文（缺省键不带） */
       const bgObservation = (
@@ -1026,9 +1034,15 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
               if (update.terminal) {
                 const removed = bgLedger.remove(update.entry.taskId)
                 if (removed) {
+                  const terminalEntry = {
+                    ...removed,
+                    ...(update.entry.status ? { status: update.entry.status } : {}),
+                    ...(update.entry.outputPath ? { outputPath: update.entry.outputPath } : {}),
+                    ...(update.entry.outputBytes !== undefined ? { outputBytes: update.entry.outputBytes } : {})
+                  }
                   emit({ kind: 'status', text: `后台任务已完成: ${backgroundTaskLabel(removed)}` })
-                  // M3 观测：真实终态推送 → terminal（outcome 按 status 映射；不改既有收尾裁决）
-                  emitBgMonitorSignal(bgObservation(removed, 'terminal', bgOutcomeForStatus(removed.status)))
+                  // M3 观测：真实终态推送 → terminal（必须以本次终态推送的 update.entry.status 映射 outcome，而非登记时的旧 status；不改既有收尾裁决）
+                  emitBgMonitorSignal(bgObservation(terminalEntry, 'terminal', bgOutcomeForStatus(update.entry.status)))
                   // 竞态 1：回合还在飞时任务刚终态 → 记宽限锚点（回合结束前回调回合可能已在排队）
                   if (turnInFlight) lastBgTerminalAt = Date.now()
                   if (waitingBg) {
