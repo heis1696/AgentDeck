@@ -7,7 +7,11 @@ export type MonitorMode = 'off' | 'shadow' | 'enforce'
 export interface MonitorModeConfig { default: MonitorMode; kinds?: Partial<Record<MonitorKind, MonitorMode>> }
 export interface MonitorTraceEntry { seq: number; at: { monotonic: number; wall: number }; monitorId: string; kind: MonitorKind; type: 'opened' | 'signal' | 'liveness' | 'progress' | 'ended' | 'would-end' | 'verdict' | 'error'; detail?: string }
 export interface TraceSink { write(entry: MonitorTraceEntry): void }
-export interface MonitorHandle { monitorId: string; ended: Promise<MonitorEnd>; snapshot(): MonitorSnapshot; release(reasonCode: MonitorReasonCode): void; pause(): void; resume(): void }
+export interface MonitorReleaseOptions {
+  /** 跳过释放前求值（用于回合主动取消/立即发送/拆除/关机等调用方显式退场，避免事件循环晚到时把取消错裁成 idle-expired/capped） */
+  skipEvaluation?: boolean
+}
+export interface MonitorHandle { monitorId: string; ended: Promise<MonitorEnd>; snapshot(): MonitorSnapshot; release(reasonCode: MonitorReasonCode, options?: MonitorReleaseOptions): void; pause(): void; resume(): void }
 export interface MonitorOpenOptions { kind: MonitorKind; identity: MonitorIdentity; target: MonitorTargetRef; ownerToken?: string; authority?: 'owner' | 'observer'; waitsOn?: string; deliveryObligation?: boolean; deferInitialBudgets?: boolean; budgets?: MonitorBudgets; strategy?: MonitorStrategy; read?: () => unknown; onEnded?: (end: MonitorEnd, handle: MonitorHandle) => void; onHeartbeat?: (snap: MonitorSnapshot) => void; onStateChange?: (snap: MonitorSnapshot, prev: { liveness: MonitorLiveness; progress: MonitorProgress }) => void }
 /** 按身份与目标定位一条记录：目标终态、释放这类写操作必须给出完整目标键，不能只凭 taskId / runId 写给一次运行里的所有监测 */
 export interface MonitorTargetKey { identity: MonitorIdentity; target: MonitorTargetRef }
@@ -97,6 +101,8 @@ export class MonitorManager {
   modeFor(kind: MonitorKind): MonitorMode { return this.mode.kinds?.[kind] ?? this.mode.default }
   /** 暴露只读单调时钟供宿主协调器与内核共享单一单调时间域（R11 / §14.2） */
   monotonicNow(): number { return this.clock.monotonicNow() }
+  /** 暴露当前唯一物理定时器句柄（只读兼容投影用，绝不建第二套定时器） */
+  activeTimerHandle(): unknown { return this.timer?.timer }
   setMode(mode: MonitorModeConfig): void {
     const owners: TargetKey[] = []
     for (const entry of this.entries.values()) {
@@ -169,7 +175,7 @@ export class MonitorManager {
     const monitor = new Monitor({ monitorId: id, kind: options.kind, hostInstanceId: this.options.hostInstanceId, identity: options.identity, target: options.target, ownerToken: options.ownerToken, authority, waitsOn: options.waitsOn, deliveryObligation: options.deliveryObligation === true, budgets: normalizeBudgets(options.budgets ?? {}), startedAt: this.clock.monotonicNow() })
     let resolve!: (end: MonitorEnd) => void
     const ended = new Promise<MonitorEnd>((done) => { resolve = done })
-    const handle: MonitorHandle = { monitorId: id, ended, snapshot: () => monitor.snapshot(), release: (reason) => this.release(id, reason), pause: () => this.pause(id), resume: () => this.resume(id) }
+    const handle: MonitorHandle = { monitorId: id, ended, snapshot: () => monitor.snapshot(), release: (reason, releaseOpts) => this.release(id, reason, releaseOpts), pause: () => this.pause(id), resume: () => this.resume(id) }
     // H3-R：shadow 下创建的记录不保留任何业务回调/采样闭包，且永久锁定在纯观察态（openedMode='shadow'），绝不因后续升权执行业务副作用
     const isShadow = mode === 'shadow'
     const entry: Entry = { monitor, mode, openedMode: mode, openedAuthoritative: mode === 'enforce' && authority === 'owner', deferInitialBudgets: options.deferInitialBudgets === true, strategy, read: isShadow ? undefined : options.read, onEnded: isShadow ? undefined : options.onEnded, onHeartbeat: isShadow ? undefined : options.onHeartbeat, onStateChange: isShadow ? undefined : options.onStateChange, resolve, handle, wouldEndKeys: new Set(), version: 0, evaluatedVersion: -1, evaluatedAt: -Infinity, evaluating: false }
@@ -592,11 +598,12 @@ export class MonitorManager {
   private evictEnded(keepId?: string): number {
     return this.evictBucket('business', keepId) + this.evictBucket('observer', keepId)
   }
-  release(value: string | MonitorTargetKey | MonitorIdentity, reasonCode: MonitorReasonCode): void {
+  release(value: string | MonitorTargetKey | MonitorIdentity, reasonCode: MonitorReasonCode, options?: MonitorReleaseOptions): void {
     if (!releaseReasons.includes(reasonCode)) return
     for (const entry of this.find(value)) {
-      // H4：runEvaluation 入口自带 entry.evaluating 防重入守卫，evaluate 回调内触发 release 不会递归栈溢出
-      if (entry.mode === 'enforce') this.runEvaluation(entry)
+      // H4：runEvaluation 入口自带 entry.evaluating 防重入守卫，evaluate 回调内触发 release 不会递归栈溢出；
+      // 调用方显式指定 skipEvaluation（如回合层 releaseWaiter/disarm/shutdown）时直接按调用方原因释放，不让逾期预算覆写取消原因
+      if (entry.mode === 'enforce' && !options?.skipEvaluation) this.runEvaluation(entry)
       this.finish(entry, 'released', reasonCode, 'caller')
     }
   }

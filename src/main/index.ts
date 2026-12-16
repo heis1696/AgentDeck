@@ -536,11 +536,11 @@ const initMain = async (): Promise<void> => {
       getAgent: (agentId) => agents.find((agent) => agent.id === agentId)
     })
 
-    // Electron 主进程宿主统一监测器（§2.3 一宿主一管理器；M2/M4 已对 child-task / dispatch-ack / background-task 交权，其余种类保持 off）
+    // Electron 主进程宿主统一监测器（§2.3 一宿主一管理器；M2/M4/M6 已对 child-task / dispatch-ack / background-task / turn / tool-call 交权，worktree-build 保持 off 留待 M7）
     const monitorManager = new MonitorManager({
       clock: createSystemMonitorClock(),
       hostInstanceId: 'electron-main',
-      mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce' } }
+      mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'enforce', 'tool-call': 'enforce' } }
     })
 
     runner = new TaskRunner(store, backends, () => ({

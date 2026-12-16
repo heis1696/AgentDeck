@@ -47,8 +47,8 @@ export function createRunner(TaskRunner, store, backends, opts, onTaskChanged, p
     : activeModules
       ? new activeModules.MonitorManager({
           clock: activeModules.createSystemMonitorClock(),
-          hostInstanceId: 'monitor-baseline-off-host',
-          mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce' } }
+          hostInstanceId: 'monitor-baseline-host',
+          mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'enforce', 'tool-call': 'enforce' } }
         })
       : undefined
   return new TaskRunner(store, backends, opts, onTaskChanged, {

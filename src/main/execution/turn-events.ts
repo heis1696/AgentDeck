@@ -16,7 +16,7 @@
 import type { ContextUsagePatch, Task, TaskBackgroundWait, TaskEvent } from '../../shared/types'
 import { mergeContextUsage, sameContextUsage } from '../../shared/context-usage'
 import type { TaskExpectation } from '../store'
-import type { BackendMonitorSignal, BackendSessionEvents, BackendTurnEndReason, BackendTurnResult, BackendTurnStamp, BackgroundWaitController, BackgroundWaitMonitorRequest, PermissionRequest } from '../backends/types'
+import type { BackendMonitorSignal, BackendSessionEvents, BackendTurnEndReason, BackendTurnResult, BackendTurnStamp, BackgroundWaitController, BackgroundWaitMonitorRequest, PermissionRequest, TurnMonitorController, TurnMonitorRequest } from '../backends/types'
 import type { EventGateToken, TurnLifecycle } from '../turn-lifecycle'
 import { BoundedEventBatcher } from '../event-batcher'
 import { runCondition, type RunClaim } from './identity'
@@ -89,7 +89,11 @@ export interface TurnEventsPorts {
   isCurrentRun(claim: RunClaim | undefined): boolean
   claimOf(taskId: string): RunClaim | undefined
   touchWatchdog(taskId: string): void
+  /** M6（I03/I05）：平台/连接心跳入口——只记 heartbeatCount，绝不刷新空转截止或绝对上限 */
+  onWatchdogHeartbeat?(taskId: string): void
   observeWatchdogTool?(taskId: string, data: Record<string, unknown>): void
+  /** M6 回合静默裁决挂接：适配器经宿主唯一 MonitorManager('turn') 裁决回合静默判停 */
+  onTurnMonitorStart?(taskId: string, request: TurnMonitorRequest, claim: RunClaim, stamp: BackendTurnStamp): TurnMonitorController | undefined
   // ── runner 编排回调（业务裁决留在 runner，经端口回调）
   sniffDelegates(taskId: string, delta?: string): void
   observeToolCall(taskId: string, event: RunnerEvent, claim: RunClaim): void
@@ -145,6 +149,15 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
     let persistenceProblem = ''
     /** 本回合已触发的后台等待结构化退场原因：即使紧随其后的事件落盘/批提交失败也必须独立保留，防止 runner 走 closeSession 树杀后台子进程或自动重试 */
     let bgWaitEndReason: BackendTurnEndReason | undefined
+    /** 本回合适配器挂载的回合静默监测句柄：回合作废或终态时兜底释放，结构性杜绝 activeOwnerCount 泄漏（I13） */
+    const activeTurnMonitors = new Set<TurnMonitorController>()
+    const releaseTurnMonitors = (reason: 'superseded' | 'disposed' = 'disposed') => {
+      if (!activeTurnMonitors.size) return
+      for (const ctrl of [...activeTurnMonitors]) {
+        activeTurnMonitors.delete(ctrl)
+        try { ctrl.finish('released', reason) } catch {}
+      }
+    }
     let stagedClean = false
     let stagedProtected = false
     const turnOpenedAt = Date.now()
@@ -243,7 +256,10 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
     deps.register(batcher, taskId)
     // 回合作废即作废本批：路由器 revoke（新回合顶替/放弃/退役）触发。
     // 向后兼容：smoke-usage-subscriptions 直连消费本工厂时不传该钩子。
-    onRevokeRegister?.(() => { deps.revoke(batcher) })
+    onRevokeRegister?.(() => {
+      releaseTurnMonitors('superseded')
+      deps.revoke(batcher)
+    })
     return {
       onEvent: (incoming: RunnerEvent) => {
         // Legacy zcode, dsh ACP, and OpenCode CLI fallback text events are
@@ -276,10 +292,34 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
           life.resolveResume(token, failure)
         }
       },
-      onHeartbeat: () => { if (durableActive(undefined, false, 1_000)) deps.touchWatchdog(taskId) },
+      // M6（I03/I05）：平台心跳绝不刷新回合空转预算或绝对上限，只记入 heartbeatCount
+      onHeartbeat: () => { if (durableActive(undefined, false, 1_000)) deps.onWatchdogHeartbeat?.(taskId) },
+      // M6（§5.4）：仅明确归属本回合的静默协议活动（思考增量/tool_input_delta/有归属帧）才推进回合空转证据
+      onTurnActivity: () => { if (durableActive(undefined, false, 1_000)) deps.touchWatchdog(taskId) },
+      onTurnMonitorStart: deps.onTurnMonitorStart
+        ? (request: TurnMonitorRequest) => {
+            if (!active()) return undefined
+            const raw = deps.onTurnMonitorStart?.(taskId, request, claim, stamp)
+            if (!raw) return undefined
+            const wrapped: TurnMonitorController = {
+              monitorId: raw.monitorId,
+              noteActivity: (evidenceKind, detail) => raw.noteActivity(evidenceKind, detail),
+              noteHeartbeat: (detail) => raw.noteHeartbeat(detail),
+              pause: () => raw.pause(),
+              resume: () => raw.resume(),
+              finish: (outcome, releaseReason) => {
+                activeTurnMonitors.delete(wrapped)
+                raw.finish(outcome, releaseReason)
+              }
+            }
+            activeTurnMonitors.add(wrapped)
+            return wrapped
+          }
+        : undefined,
       onTurnEnd: (r: BackendTurnResult) => {
         if (terminalStarted) return
         terminalStarted = true
+        releaseTurnMonitors('disposed')
         if (!durableActive('final', true)) {
           deps.revoke(batcher)
           // 终态没被接受（运行器已换代/任务已终态）：本回合就此作废，回调不再可投递

@@ -440,7 +440,8 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
   }
 
   conn.onNotification = (method, params) => {
-    channel()?.onHeartbeat?.() // 任何协议消息都是进展：看门狗续命
+    if (method === 'session/update') channel()?.onTurnActivity?.(method)
+    else channel()?.onHeartbeat?.()
     if (method !== 'session/update') return
     const update = (params.update ?? {}) as Record<string, unknown>
     if (update.sessionUpdate !== 'agent_message_chunk') return

@@ -41,8 +41,10 @@ import type { RunClaim, TurnRecord } from './execution/identity'
 import { SessionTurnRouter } from './execution/session-turn-router'
 import { awaitCleanup } from './execution/cleanup'
 import { gitRepositoryProbe } from './execution/git-probe-cache'
-import { ExecutionKernel, turnTimeoutError, toolIdleBudgetMs } from './execution/execution-kernel'
+import { ExecutionKernel, turnTimeoutError, toolIdleBudgetMs, type WatchdogReleaseCause } from './execution/execution-kernel'
 import { MonitorManager, createSystemMonitorClock, isTerminalOutcome, type MonitorDeliveryReceipt, type MonitorSignalPort } from './execution/monitor'
+import { projectMonitorSnapshotToEvent } from './execution/monitor-events'
+import { openTurnSettleMonitor } from './execution/turn-settle-monitor'
 import { aggregateUsage, fmtTokens } from './usage'
 import { EventPump } from './execution/event-pump'
 import { DelegateLedger } from './execution/delegate-ledger'
@@ -286,7 +288,7 @@ export class TaskRunner {
     this.monitorManager = ports.monitorManager ?? new MonitorManager({
       clock: createSystemMonitorClock(),
       hostInstanceId: 'runner',
-      mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce' } }
+      mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'enforce', 'tool-call': 'enforce' } }
     })
     this.backgroundObserver = new BackgroundTaskObserver({
       backgroundStore: ports.backgroundTaskStore,
@@ -295,7 +297,9 @@ export class TaskRunner {
       isCurrentRun: (claim) => this.kernel.isCurrentRun(claim),
       updateIf: (taskId, expected, patch) => this.store.updateIf(taskId, expected, patch),
       emitHostMonitorEvent: (taskId, event, expected) => this.emitHostMonitorEvent(taskId, event, expected),
-      pushTask: (taskId) => this.pushTask(taskId)
+      pushTask: (taskId) => this.pushTask(taskId),
+      pauseWatchdog: (taskId, reason) => this.kernel.pauseWatchdog(taskId, reason),
+      resumeWatchdog: (taskId, reason, runId) => this.kernel.resumeWatchdog(taskId, reason, runId)
     })
     // 委派台账（批次 4a）先于回合事件工厂装配：turnEvents 的嗅探端口 4a 起直连 ledger
     // （§6.3）；其余端口回调引用 runner 编排面（惰性调用，构造期不触发）
@@ -342,6 +346,7 @@ export class TaskRunner {
     })
     // 回合事件工厂（批次 3b）先于内核装配：端口回调引用 runner 编排面（惰性调用，
     // 构造期不触发）；store/kernel/pump 的访问全部经窄端口注入（§6.3 3b 端口清单）
+    let hostedTurnProxySeq = 0
     this.turnEvents = createTurnEvents({
       // store 持久化写路径
       stagePendingEvents: (taskId, turnId, runId, events, expected, openedAt) => this.store.stagePendingEvents(taskId, turnId, runId, events, expected, openedAt),
@@ -355,7 +360,71 @@ export class TaskRunner {
       isCurrentRun: (claim) => this.kernel.isCurrentRun(claim),
       claimOf: (taskId) => this.kernel.claimOf(taskId),
       touchWatchdog: (taskId) => this.kernel.touchWatchdog(taskId),
+      onWatchdogHeartbeat: (taskId) => this.kernel.recordWatchdogHeartbeat(taskId),
       observeWatchdogTool: (taskId, data) => this.kernel.observeWatchdogTool(taskId, data),
+      onTurnMonitorStart: (taskId, request, claim, stamp) => {
+        // M6 单裁决者铁律（§13 M6）：宿主 TaskRunner 托管回合由 ExecutionKernel.idleSentinel 持有唯一
+        // MonitorManager('turn') owner；适配器申请回合监测时仅获得非裁决托管代理，把有归属活动、心跳与暂停/恢复
+        // 转交宿主唯一看门狗，绝不以 adapter:* 改名另开第二个 owner 或独立判停同一逻辑回合。
+        if (!this.kernel.isCurrentRun(claim)) return undefined
+        if (this.kernel.hasActiveWatchdog(taskId)) {
+          const proxyId = ++hostedTurnProxySeq
+          const pauseReason = `adapter:${request.scope}:${stamp.id}:${proxyId}`
+          const monitorId = this.kernel.watchdogMonitorId(taskId) ?? `hosted:${request.scope}:${stamp.id}`
+          let proxyClosed = false
+          let proxyPaused = false
+          let lastTouchMono = -Infinity
+          return {
+            monitorId,
+            noteActivity: (evidenceKind, detail) => {
+              if (proxyClosed || !this.kernel.isCurrentRun(claim)) return
+              const nowMono = this.monitorManager.monotonicNow()
+              if (evidenceKind !== 'tool-phase' && detail === undefined && nowMono === lastTouchMono) return
+              lastTouchMono = nowMono
+              this.kernel.touchWatchdog(taskId)
+            },
+            noteHeartbeat: () => {
+              if (proxyClosed || !this.kernel.isCurrentRun(claim)) return
+              this.kernel.recordWatchdogHeartbeat(taskId)
+            },
+            pause: () => {
+              if (proxyClosed || proxyPaused || !this.kernel.isCurrentRun(claim)) return
+              proxyPaused = true
+              this.kernel.pauseWatchdog(taskId, pauseReason)
+            },
+            resume: () => {
+              if (!proxyPaused) return
+              proxyPaused = false
+              this.kernel.resumeWatchdog(taskId, pauseReason)
+            },
+            finish: () => {
+              if (proxyClosed) return
+              proxyClosed = true
+              if (proxyPaused) {
+                proxyPaused = false
+                this.kernel.resumeWatchdog(taskId, pauseReason)
+              }
+            }
+          }
+        }
+        return openTurnSettleMonitor({
+          scope: request.scope,
+          idleMs: request.idleMs,
+          totalMs: request.totalMs,
+          onTimeout: (end) => {
+            if (end.exit === 'idle-expired' || end.exit === 'capped') {
+              request.onTimeout({ exit: end.exit, reasonCode: end.reasonCode, elapsedMs: end.elapsedMs })
+            }
+          },
+          ...(request.onReleased ? { onReleased: request.onReleased } : {})
+        }, {
+          manager: this.monitorManager,
+          identity: { taskId, runId: claim.runId, turnId: stamp.id },
+          targetId: `adapter:${request.scope}:${stamp.id}`,
+          ownerToken: claim.owner?.token,
+          isCallerActive: () => this.kernel.isCurrentRun(claim)
+        })
+      },
       // runner 编排回调（业务裁决留在 runner）
       sniffDelegates: (taskId, delta) => this.delegateLedger.sniffDelegates(taskId, delta),
       observeToolCall: (taskId, event, claim) => this.doomWindows.observeToolCall(taskId, event, claim),
@@ -378,8 +447,27 @@ export class TaskRunner {
     })
     // 执行内核先于一切编排组件装配：端口回调引用 runner 编排面（惰性调用，构造期不触发）
     this.kernel = new ExecutionKernel({
-      // 观察端口原样转交（内核侧已保证缺省零开销、异常不外传）；适配器与 runner 都不持有管理器实例
+      // 观察端口原样转交（内核侧已保证缺省零开销、异常不外传）；M6 注入宿主唯一 MonitorManager 接管 turn / tool-call 裁决权
       monitorSignal: ports.monitorSignal,
+      monitorManager: this.monitorManager,
+      backgroundWaitHandoverState: (taskId, runId) => this.backgroundObserver.backgroundWaitHandoverState(taskId, runId),
+      onTurnMonitorEnd: (taskId, end, snapshot, claim) => {
+        if (this.monitorManager.modeFor('turn') !== 'enforce') return
+        const text = end.exit === 'idle-expired'
+          ? '回合空转预算已到期，已停止当前回合'
+          : end.exit === 'capped'
+            ? '回合达到总时长上限，已停止当前回合'
+            : end.reasonCode === 'superseded'
+              ? '当前回合已被新追问取代'
+              : end.reasonCode === 'user-stop'
+                ? '当前回合已由用户主动停止'
+                : '当前回合等待已结束'
+        const event = projectMonitorSnapshotToEvent(snapshot, 'ended', text, { wallNow: end.atWall })
+        const expected: TaskExpectation = claim
+          ? { runId: claim.runId, executionOwner: claim.owner }
+          : {}
+        this.emitHostMonitorEvent(taskId, event, expected)
+      },
       matches: (taskId, expected) => this.store.matches(taskId, expected),
       status: (taskId) => this.store.get(taskId)?.status,
       taskSnapshot: (taskId) => {
@@ -873,6 +961,7 @@ export class TaskRunner {
   }
 
   enqueue(task: Task) {
+    if (this.shuttingDown) return
     if (!this.enforceMeetingGuard(task)) return
     this.pushTask(task.id)
     this.scheduler.enqueue()
@@ -3169,6 +3258,7 @@ export class TaskRunner {
    * 任何既有回合的身份对象，旧回调因此不可能被"续命"成新回合的回调。
    */
   private async startIsolatedTurn(taskId: string, content: string | (() => string | null), claim: RunClaim, turnOpts?: { thinking?: ThinkingLevel }): Promise<BackendTurnResult> {
+    if (this.shuttingDown) return { ok: false, response: '', error: '运行器正在关闭' }
     const task = this.store.get(taskId)
     const backend = task && this.backends.get(task.backend)
     if (!task || !backend || !this.isCurrentRun(claim)) return { ok: false, response: '', error: 'Task execution is no longer active' }
@@ -3223,6 +3313,13 @@ export class TaskRunner {
           return
         }
         const prompt = this.appendFamilyNotesDeltaIfNeeded(taskId, rawPrompt)
+        if (this.shuttingDown || !this.isCurrentRun(claim)) {
+          throw new Error('Task execution was cancelled')
+        }
+        if (!this.kernel.hasActiveWatchdog(taskId)) {
+          const expired = await sentinel.timeout
+          throw new Error(expired.error || '回合超时')
+        }
         const session = await this.executor.start(
           () => backend.start({
             idleTimeoutMs: this.backendIdleBudgetMs(taskId),
@@ -3241,7 +3338,7 @@ export class TaskRunner {
             events: channel
           }),
           sentinel.timeout,
-          () => this.isCurrentRun(claim) && life.accepts(turn.token) && this.meetingGuardAllows(task),
+          () => !this.shuttingDown && this.isCurrentRun(claim) && life.accepts(turn.token) && this.meetingGuardAllows(task),
           `${taskId}:${claim.runId}`
         )
         let bound: Task | undefined
@@ -3285,6 +3382,9 @@ export class TaskRunner {
   }
 
   async sendTurn(taskId: string, session: BackendSession, content: string | (() => string | null), expected?: string | RunClaim, turnOpts?: { thinking?: ThinkingLevel; thinkingProtocol?: string }): Promise<BackendTurnResult> {
+    if (this.shuttingDown) {
+      return { ok: false, response: '', error: '运行器正在关闭' }
+    }
     const claim = typeof expected === 'object' && expected !== null ? expected : this.claimForRun(taskId, expected)
     const installed = this.kernel.sessionOf(taskId)
     if (!claim || !this.store.matches(taskId, runCondition(claim)) || !installed) {
@@ -3331,6 +3431,12 @@ export class TaskRunner {
     let idleFired: number | undefined
     const { timeout, cancel } = this.idleSentinel(taskId, (budget) => { idleFired = budget })
     try {
+      // 零预算（budgetMs=0 / totalMs=0）在 idleSentinel 武装期同步到期或关机/失效时，
+      // 严禁在 stop 之后继续调用 session.send（杜绝 stop → send 倒序）
+      if (this.shuttingDown || idleFired !== undefined || !this.kernel.hasActiveWatchdog(taskId) || !life.accepts(turn.token)) {
+        const result = await Promise.race([timeout, settled])
+        return result ?? { ok: false, response: '', error: '回合已失效' }
+      }
       // send 不阻塞裁决：立即失败（连接已死等）要马上浮出，不能干等空转上限；
       // 看门狗触发的 stop 会让 send 以 reject 收尾，统一按超时语义上报
       void session.send(outbound, turn.stamp, { ...effectiveTurnOpts, idleTimeoutMs: this.backendIdleBudgetMs(taskId) }).catch((e) => {
@@ -3381,7 +3487,9 @@ export class TaskRunner {
       id: `turn_summary_${childId}_${this.kernel.nextTurnSeq()}_${Math.random().toString(36).slice(2, 8)}`
     })
     let settle: (r: BackendTurnResult) => void = () => {}
+    let summarySettled = false
     const settled = new Promise<BackendTurnResult>((resolve) => { settle = resolve })
+    let summaryMonitor: ReturnType<typeof openTurnSettleMonitor> | undefined
     const record: TurnRecord = {
       taskId: childId,
       seq,
@@ -3391,51 +3499,83 @@ export class TaskRunner {
       token: Object.freeze({ generation: -1, sessionOwner: session.sessionId }),
       events: {
         onEvent: () => {},
-        onTurnEnd: (r) => { router.closeTurn(stamp.id); settle(r) }
+        onTurnActivity: () => { summaryMonitor?.noteActivity('attributed-message') },
+        onHeartbeat: () => { summaryMonitor?.noteHeartbeat() },
+        // 总结回合同样遵守单裁决者：适配器申请回合监测时直接代理到 summaryMonitor，零第二套局部定时器
+        onTurnMonitorStart: () => ({
+          monitorId: summaryMonitor?.monitorId ?? `summary:${childId}:${stamp.id}`,
+          noteActivity: (evidenceKind, detail) => summaryMonitor?.noteActivity(evidenceKind, detail),
+          noteHeartbeat: (detail) => summaryMonitor?.noteHeartbeat(detail),
+          pause: () => summaryMonitor?.pause(),
+          resume: () => summaryMonitor?.resume(),
+          finish: () => {}
+        }),
+        onTurnEnd: (r) => { summarySettled = true; router.closeTurn(stamp.id); settle(r) }
       },
       // 被顶掉（后继回合接管/连接退役）时立即落败等待方：撤销不等预算兜底
-      onRevoked: () => settle({ ok: false, response: '', error: '总结回合被撤销：会话被后继回合接管' }),
+      onRevoked: () => { summarySettled = true; settle({ ok: false, response: '', error: '总结回合被撤销：会话被后继回合接管' }) },
       // 辅助回合：子单已 done、claim 已释放，绝不继承运行归属（否则 onLaunch 会被
       // 误判孤儿而强杀总结轮进程/泄漏 executorCleanups）
       auxiliary: true
     }
     // 入口检查到 openTurn 之间零 await：同会话单在飞回合的互斥在这个同步段内闭合
     router.openTurn(record)
-    // 预算计时与发起 send 同时启动：终态、发送失败、预算三者竞速——send 悬挂（既不
-    // resolve 也不 reject、终态也永不到达）同样必然在预算内返回；超时收口见 finally。
+    // 预算计时与发起 send 同时启动：M6 接入宿主统一 MonitorManager('turn')，零手写定时器——
+    // 终态、发送失败、预算、关机/降级四者竞速；超时收口见 finally。
     const budget = Math.min(this.turnBudgetMs(childId), SUMMARY_TURN_BUDGET_MS)
-    let timer: NodeJS.Timeout | undefined
     let timedOut = false
-    const timeout = new Promise<BackendTurnResult>((resolve) => {
-      timer = setTimeout(() => { timedOut = true; resolve(turnTimeoutError(budget)) }, budget)
+    let summaryReleased = false
+    let resolveSummaryTimeout: (r: BackendTurnResult) => void = () => {}
+    const timeout = new Promise<BackendTurnResult>((resolve) => { resolveSummaryTimeout = resolve })
+    summaryMonitor = openTurnSettleMonitor({
+      scope: 'summary-turn',
+      idleMs: budget,
+      totalMs: budget,
+      onTimeout: () => {
+        timedOut = true
+        resolveSummaryTimeout(turnTimeoutError(budget))
+      },
+      onReleased: () => {
+        summaryReleased = true
+        resolveSummaryTimeout({ ok: false, response: '', error: '总结回合等待已释放' })
+      }
+    }, {
+      manager: this.monitorManager,
+      identity: { taskId: childId, ...(record.claim.runId ? { runId: record.claim.runId } : {}), turnId: stamp.id },
+      targetId: `summary:${childId}:${stamp.id}`,
+      hostInstanceId: 'summary-turn-local'
     })
     try {
+      if (this.shuttingDown || timedOut || summaryReleased) {
+        return await Promise.race([timeout, settled])
+      }
       // send 不阻塞裁决：立即失败先 settle（失败原因直达调用方）再撤销本回合记录；
       // 悬挂/慢速 resolve 不得拖住预算竞速，迟到的 reject 只作废仍在表中的自己
       // 总结轮属于压缩辅助回合，强制 low 档提速省费
       void session.send(content, stamp, { thinking: 'low' }).catch((e) => {
+        summarySettled = true
         settle({ ok: false, response: '', error: e instanceof Error ? e.message : String(e) })
         router.abandonTurn(stamp.id)
       })
       return await Promise.race([settled, timeout])
     } finally {
-      // 超时收场（双保险）：适配器是单槽在飞请求（如 dsh-acp 的 session/prompt + 当前槽裁决），
-      // 只撤路由记录挡不住迟到响应——旧请求的迟到终态会顶着「当前回合」的通道身份投递，
-      // 同连接上的下个回合将收到旧回合的响应、自己的响应反被槽丢弃，旧 send 也悬而无收口。
-      // ①取消在飞请求：BackendSession.stop 的契约即「中止当前回合」（dsh-acp 走
-      //   session/cancel 通知，连接保活），旧请求尽快落终态、旧 send 得到收口；
-      // ②退役连接（标记不可复用）：followUp 的复用门禁 sessionMayOpenNewTurn 据此拒绝旧
-      //   连接，下个追问走既有 resume 重建通路，旧连接上的迟到消息随会话关闭无人接收。
-      if (timedOut) {
+      // 超时或非关机外部降级/释放（summaryReleased 且回合尚未正常收口）均必须收口在飞请求并清理路由槽：
+      // ① 摘除 router.openTurn（否则 hasOpenTurn 永久为 true，阻塞复用与工作树会话释放）；
+      // ② 取消在飞请求（session.stop）并退役连接（router.retire('replaced')），防迟到响应污染下个回合。
+      if (timedOut || (summaryReleased && !summarySettled)) {
+        router.abandonTurn(stamp.id)
         void session.stop().catch(() => {})
         router.retire('replaced')
+      } else {
+        router.abandonTurn(stamp.id)
       }
-      if (timer) clearTimeout(timer)
+      summaryMonitor.finish(timedOut || summaryReleased ? 'released' : 'settled', 'disposed')
     }
   }
 
   /** 执行一个任务（首回合） */
   private async run(taskId: string) {
+    if (this.shuttingDown) return
     const task = this.store.get(taskId)
     if (!task || task.status !== 'queued') return
     if (!this.enforceMeetingGuard(task)) return
@@ -3766,8 +3906,15 @@ export class TaskRunner {
               }
             }
           : channel
-        const startSession = (promptText: string, forkSid: string | undefined, turnRecord: TurnRecord, events: BackendSessionEvents) =>
-          this.executor.start(
+        const startSession = async (promptText: string, forkSid: string | undefined, turnRecord: TurnRecord, events: BackendSessionEvents) => {
+          if (this.shuttingDown || !this.isCurrentRun(claim)) {
+            throw new Error('Task execution was cancelled')
+          }
+          if (!this.kernel.hasActiveWatchdog(taskId)) {
+            const expired = await sentinel.timeout
+            throw new Error(expired.error || '回合超时')
+          }
+          return this.executor.start(
             () => backend.start({
               idleTimeoutMs: this.backendIdleBudgetMs(taskId),
               prompt: promptText,
@@ -3791,10 +3938,11 @@ export class TaskRunner {
             // The accept check captures this Run's claim: a start that resolves
             // after an external replacement (another instance, explicit cancel)
             // must be rejected, not installed under the newer Run.
-            () => this.isCurrentRun(claim)
+            () => !this.shuttingDown && this.isCurrentRun(claim)
               && this.lifecycle(taskId).accepts(turnRecord.token) && this.meetingGuardAllows(task),
             `${taskId}:${claim.runId}`
           )
+        }
         let session: BackendSession
         try {
           session = await startSession(launchPrompt, usedNativeFork ? task.forkFromSessionId : undefined, firstTurnState.turnRecord, attemptEvents)
@@ -4027,6 +4175,7 @@ export class TaskRunner {
   /** 续聊：在已完成任务的会话上追加消息，任务回到 running。
    *  opts.relay 仅由「⇥ 接力下一阶段」按钮传入（显式人工入口）；自由追问不再按关键词猜测接力意图。 */
   async followUp(taskId: string, content: string, opts?: { relay?: boolean; collectFinal?: boolean; consultDepth?: number; wait?: boolean; meetingTurn?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean; onExecution?: (identity: { taskId: string; runId: string; turnId: string }) => void }): Promise<{ ok: boolean; error?: string; finalText?: string }> {
+    if (this.shuttingDown) return { ok: false, error: '运行器正在关闭' }
     const task = this.store.get(taskId)
     if (!task) return { ok: false, error: '任务不存在' }
     const message = content.trim()
@@ -4070,6 +4219,7 @@ export class TaskRunner {
 
     const runId = this.newRunId(taskId)
     const beginRun = async (): Promise<RunClaim | null> => {
+      if (this.shuttingDown) return null
       this.doomWindows.forget(taskId)
       // Claim exactly the record this follow-up was built from. Only a
       // committed claim may start the backend; a Task that already moved on
@@ -4440,7 +4590,7 @@ export class TaskRunner {
           if (hostCtx.transport === 'mcp') await this.prepareMcpEndpoint(taskId, claim, backend, 'rebind')
           // B4：把同步复验/领证/组包延迟到 sendTurn（含 startIsolatedTurn 异步清理建连后）真正调用后端前零 await 执行
           const r = await this.sendTurn(taskId, liveSession, prepareLateDeliveryAndOutbound, claim, resolvedFollowUpThinking ? { thinking: resolvedFollowUpThinking } : undefined)
-          if (!this.isCurrentRun(claim)) return { ok: false, error: '回合已失效' }
+          if (this.shuttingDown || !this.isCurrentRun(claim)) return { ok: false, error: '回合已失效' }
           if (!r.ok) throw turnErrorWithReason(r.error || '续聊回合失败', r.endReason)
           acknowledgeRecovery()
           const finalText = await this.completeTurn(taskId, liveSession, r, claim, opts?.consultDepth ?? 0, opts?.meetingTurn === true, wantsHandoff)
@@ -4449,7 +4599,7 @@ export class TaskRunner {
           return opts?.collectFinal ? { ok: true, finalText } : { ok: true }
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e)
-          if (!this.isCurrentRun(claim)) return { ok: false, error: msg }
+          if (this.shuttingDown || !this.isCurrentRun(claim)) return { ok: false, error: msg }
           const endReason = readTurnEndReason(e)
           const preserveBgSession = endReason === 'background-wait-capped' || endReason === 'background-wait-degraded'
           if (preserveBgSession || (!SESSION_DEAD_RE.test(msg) && msg !== TURN_ISOLATION_REQUIRED)) {
@@ -4468,7 +4618,7 @@ export class TaskRunner {
           // 后端连接已死（进程退出/管道断开）：丢弃内存会话，走下面的 resume 重建——
           // 以前这种情况只能重启应用，现在等价于把重启后的恢复路径内置
           await this.closeSession(taskId, runIdentity(claim), true)
-          if (!this.isCurrentRun(claim)) return { ok: false, error: '回合已失效' }
+          if (this.shuttingDown || !this.isCurrentRun(claim)) return { ok: false, error: '回合已失效' }
           liveSession = undefined
         }
       }
@@ -4526,6 +4676,13 @@ export class TaskRunner {
             : undefined
           // B4：在真正启动 resume 会话前同步复验迟到调查、领取 H2 凭据并组装最终消息
           const resumeOutboundContent = prepareLateDeliveryAndOutbound()
+          if (this.shuttingDown || !this.isCurrentRun(claim)) {
+            throw new Error('Task execution was cancelled')
+          }
+          if (!this.kernel.hasActiveWatchdog(taskId)) {
+            const expired = await sentinel.timeout
+            throw new Error(expired.error || '回合超时')
+          }
           const resumeSession = await this.executor.start(
             () => backend.start({
               idleTimeoutMs: this.backendIdleBudgetMs(taskId),
@@ -4545,7 +4702,7 @@ export class TaskRunner {
             sentinel.timeout,
             // Same captured-claim accept as the first run: a resume that resolves
             // after a replacement is closed instead of installed.
-            () => this.isCurrentRun(claim)
+            () => !this.shuttingDown && this.isCurrentRun(claim)
               && this.lifecycle(taskId).accepts(turnRecord.token) && this.meetingGuardAllows(task),
             `${taskId}:${claim.runId}`
           )
@@ -4827,6 +4984,7 @@ export class TaskRunner {
    *  支持正文直发（input.content）或从待发送队列挑指定条目（input.itemId），二选一。
    *  已知不可续聊（不支持 resume / 会话未建立 / 尚在排队）时绝不中断正在跑的任务。 */
   async sendFollowUpNow(taskId: string, input: import('../shared/contracts').SendFollowUpNowInput): Promise<import('../shared/contracts').SendFollowUpNowResult> {
+    if (this.shuttingDown) return { ok: false, error: '运行器正在关闭' }
     if (this.immediateFollowUps.has(taskId)) return { ok: false, error: '正在中断当前回合，请稍候' }
     const task = this.store.get(taskId)
     if (!task) return { ok: false, error: '任务不存在' }
@@ -4883,7 +5041,7 @@ export class TaskRunner {
         // 捕获旧在途执行，等 cancel 与旧回合 finally 收尾完毕再开新回合，
         // 防旧回合的清理逻辑反手误清即将启动的新追问状态
         const activeWork = [this.activeRunsMap.get(taskId), this.activeTurns.get(taskId)].filter(Boolean)
-        const cancelled = await this.cancel(taskId, { reason: '立即发送新追问', preserveProviderSession: true, customNote: '⚡ 已中断当前回合，立即发送新追问' })
+        const cancelled = await this.cancel(taskId, { reason: '立即发送新追问', preserveProviderSession: true, customNote: '⚡ 已中断当前回合，立即发送新追问', releaseCause: 'superseded' })
         // cancel 的 settle 收尾会 endScope 清掉本方法的在途账；立刻补回（在等旧回合收尾之前），
         // 保证中断→等旧回合→续聊全程 isIdle 绝不闪烁为 true
         if (!this.pipeline.has(pipelineKey)) this.pipeline.begin(pipelineKey)
@@ -5156,7 +5314,7 @@ export class TaskRunner {
 
   /** note.preserveProviderSession = 中断后立刻续聊（立即发送）专用：保留服务端可恢复会话
    *  （有 detach 的适配器走 detach 而非 close），并确保 sessionId 已落盘供紧随的 followUp 取到。 */
-  async cancel(taskId: string, note?: { reason?: string; preserveProviderSession?: boolean; customNote?: string }): Promise<{ ok: boolean; error?: string; warning?: string }> {
+  async cancel(taskId: string, note?: { reason?: string; preserveProviderSession?: boolean; customNote?: string; releaseCause?: WatchdogReleaseCause }): Promise<{ ok: boolean; error?: string; warning?: string }> {
     const task = this.store.get(taskId)
     if (!task) {
       this.pendingAutoRetryFromRun.delete(taskId)
@@ -5245,9 +5403,10 @@ export class TaskRunner {
       // 归属核验与取消提交均已落盘：现在按原运行身份精准联动中止该运行发起的咨询与脑内会议
       cascadeBusinessCancel(claim.runId)
       if (interrupt) this.note(taskId, interrupt, runIdentity(claim, { status: 'cancelled' }))
-      // Resolve start/send races immediately. Waiting for the idle timeout would
-      // keep a scheduler slot occupied after cancellation.
-      this.kernel.sweepTaskExecutionState(taskId, { retry: true, claim: true, watchdog: 'expire' })
+      // Resolve start/send races immediately via releaseWaiter(cause) (§11.2 / I09):
+      // never borrow expire() so cancellation / sendNow produce no false idle timeout or onFire.
+      const releaseCause: WatchdogReleaseCause = note?.releaseCause ?? (preserveProviderSession ? 'superseded' : 'user-stop')
+      this.kernel.sweepTaskExecutionState(taskId, { retry: true, claim: true, invalidateTurns: true, watchdog: 'release', watchdogReleaseCause: releaseCause })
       // 终点处理走管线单点（取消源）：级联取消子任务已挂横切收尾钩子，此处只销账
       void this.pipeline.settle(taskId, 'cancelled', { actor: 'runner', source: 'cancel', runId: claim.runId, ...(interrupt ? { reason: interrupt } : {}) }).catch(() => {})
       // Detach the cancelled Run before awaiting provider cleanup: a retry may
@@ -5384,6 +5543,7 @@ export class TaskRunner {
   }
 
   async answerUserQuestion(taskId: string, input: UserQuestionSubmitInput): Promise<{ ok: boolean; error?: string }> {
+    if (this.shuttingDown) return { ok: false, error: '运行器正在关闭' }
     const task = this.store.get(taskId)
     if (!task) return { ok: false, error: '任务不存在' }
     if (task.status === 'running') return { ok: false, error: '任务正在执行中，暂不可提交选项' }

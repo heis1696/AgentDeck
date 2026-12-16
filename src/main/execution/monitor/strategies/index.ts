@@ -104,9 +104,12 @@ export const turnStrategy = base('turn', (signal) => {
 export const toolCallStrategy = base('tool-call', (signal, snapshot) => {
   if (signal.kind === 'terminal') return terminal(signal)
   if (signal.kind !== 'evidence' || signal.evidence !== 'tool-phase' || !signal.detail) return undefined
-  const parts = signal.detail.split(':')
-  if (parts[0] !== snapshot.target.id) return undefined
-  if (parts[1] === 'result' || parts[1] === 'completed' || parts[1] === 'failed') return { terminal: { outcome: parts[1] === 'failed' ? 'failed' : 'succeeded', evidence: 'tool-phase' } }
+  const sep = signal.detail.lastIndexOf(':')
+  if (sep <= 0) return undefined
+  const id = signal.detail.slice(0, sep)
+  const phase = signal.detail.slice(sep + 1)
+  if (id !== snapshot.target.id) return undefined
+  if (phase === 'result' || phase === 'completed' || phase === 'failed') return { terminal: { outcome: phase === 'failed' ? 'failed' : 'succeeded', evidence: 'tool-phase' } }
   return { evidence: 'tool-phase', progress: { fingerprint: signal.detail } }
 })
 export const builtInStrategies: Partial<Record<MonitorKind, MonitorStrategy>> = { 'child-task': childTaskStrategy, 'dispatch-ack': dispatchAckStrategy, 'background-task': backgroundTaskStrategy, turn: turnStrategy, 'tool-call': toolCallStrategy }

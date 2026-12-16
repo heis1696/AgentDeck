@@ -1,4 +1,4 @@
-import type { BackendSession, BackendTurnResult } from './backends/types'
+import { turnErrorWithReason, type BackendSession, type BackendTurnResult } from './backends/types'
 
 function settleWithin(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
   return new Promise((resolve) => {
@@ -54,7 +54,8 @@ export class Executor {
     ])
     if ('error' in outcome) {
       this.closeLateSession(starting, key)
-      throw new Error(outcome.error.error || '回合失败')
+      const msg = outcome.error.error || '回合失败'
+      throw outcome.error.endReason ? turnErrorWithReason(msg, outcome.error.endReason) : new Error(msg)
     }
     if (!accept()) {
       await settleWithin(this.closeLateSession(Promise.resolve(outcome.session), key), 2_000)

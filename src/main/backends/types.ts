@@ -121,14 +121,39 @@ export interface BackgroundWaitController {
   monotonicNow?: () => number
 }
 
+/** M6 回合/进程静默监测请求：适配器经此向宿主申请唯一 MonitorManager('turn') 裁决，绝不保留手写定时器 */
+export interface TurnMonitorRequest {
+  scope: string
+  idleMs: number | (() => number)
+  totalMs?: number
+  onTimeout: (end: { exit: 'idle-expired' | 'capped'; reasonCode: string; elapsedMs: number }) => void
+  onReleased?: (reason: 'disposed' | 'shutdown' | 'caller-inactive') => void
+}
+
+/** M6 回合/进程静默监测窄句柄（适配器不持有 MonitorManager 实例，只喂有归属活动/心跳与收口） */
+export interface TurnMonitorController {
+  readonly monitorId: string
+  noteActivity(evidenceKind?: 'attributed-message' | 'tool-phase', detail?: string): void
+  noteHeartbeat(detail?: string): void
+  pause(): void
+  resume(): void
+  finish(outcome: 'settled' | 'released', releaseReason?: 'superseded' | 'user-stop' | 'shutdown' | 'disposed'): void
+}
+
 export interface BackendSessionEvents {
   onEvent: (e: Omit<TaskEvent, 'seq'>, turn?: BackendTurnStamp) => void
   /**
-   * 线级进展信号：连接上有任何消息（含未映射成事件的思考增量/遥测/资源采样）即回调。
-   * 供上层空转看门狗续命——模型长时间思考、子代理在后台跑等"静默但仍在工作"的
-   * 阶段不该被误判超时。不落日志、不推 UI。
+   * 平台/传输级心跳信号（如 process/resourceSample）：只计心跳次数，受 I03/I05 硬约束，
+   * 绝不刷新回合空转预算或绝对总上限。不落日志、不推 UI。
    */
   onHeartbeat?: (turn?: BackendTurnStamp) => void
+  /**
+   * 有明确回合归属的静默协议活动（如未映射为 UI 事件的思考增量、tool_input_delta、有归属协议行、CLI stderr 进展）：
+   * 属 §5.4 attributed-message 证据，可把回合空转截止往后推，绝不移动绝对总上限 totalMs。
+   */
+  onTurnActivity?: (detail?: string, turn?: BackendTurnStamp) => void
+  /** M6 回合静默裁决挂接：经宿主唯一 MonitorManager('turn') 裁决，绝不保留第二套独立定时器 */
+  onTurnMonitorStart?: (request: TurnMonitorRequest, turn?: BackendTurnStamp) => TurnMonitorController | undefined
   /** 回合结束（一轮 prompt → 完整回复） */
   onTurnEnd: (result: BackendTurnResult, turn?: BackendTurnStamp) => void
   /** 权限确认；返回所选 optionId；未提供时自动放行 */
@@ -136,6 +161,8 @@ export interface BackendSessionEvents {
   /** 进程/会话启动即回调（一次性 CLI 在 start resolve 前就要能被取消）；属于会话，不属于某个回合 */
   onLaunch?: (handle: {
     stop: () => void | Promise<unknown>
+    /** 在途监测降级时无损释放逻辑回合（detach 而不树杀子/孙进程） */
+    detach?: (reason?: string) => void | Promise<unknown>
     /** 处于后台任务等待态时，跳过等待（并尝试清理残留后台任务）按已有回复正常完成逻辑回合 */
     completeBackgroundWait?: () => Promise<{ ok: boolean; error?: string }>
   }) => void
@@ -160,6 +187,8 @@ export function bindTurn(events: BackendSessionEvents, turn?: BackendTurnStamp):
   return {
     onEvent: (e) => events.onEvent(e, turn),
     onHeartbeat: events.onHeartbeat ? () => events.onHeartbeat?.(turn) : undefined,
+    onTurnActivity: events.onTurnActivity ? (detail) => events.onTurnActivity?.(detail, turn) : undefined,
+    onTurnMonitorStart: events.onTurnMonitorStart ? (request) => events.onTurnMonitorStart?.(request, turn) : undefined,
     onTurnEnd: (r) => events.onTurnEnd(r, turn),
     onPermission: events.onPermission ? (req) => events.onPermission?.(req, turn) ?? Promise.resolve({ decision: 'deny' as const }) : undefined,
     onLaunch: events.onLaunch,
@@ -322,6 +351,11 @@ export interface BackendSession {
   compact?: (instructions?: string) => Promise<{ ok: boolean; error?: string; contextUsage?: ContextUsagePatch }>
   /** Disconnect local transport while preserving a resumable provider session. */
   detach?: () => Promise<void>
+  /**
+   * M6 监测降级时的逻辑回合无损释放：仅结束当前逻辑回合等待（以 endReason:'background-wait-degraded' 收口），
+   * 绝不调用 conn.kill()/runner.kill() 树杀子进程或后台孙进程，也不拆毁会话传输连接。
+   */
+  detachDegradedTurn?: (reason?: string) => void | Promise<unknown>
   /** 关闭会话并释放进程 */
   close: () => Promise<void>
 }

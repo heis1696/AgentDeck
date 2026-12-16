@@ -23,7 +23,7 @@ import { ladderFor, resolveThinkingLevel } from '../../shared/thinking'
 import { isJsonObject, jsonNumber, jsonObject, jsonString, runCliJsonl, toolEvent, type CliJsonlRunner, type JsonObject } from './cli-common'
 import { parseEditMeta, stringifyToolArgs } from './edit-meta'
 import { resolveCli, probeCli } from './cli-locator'
-import { attachBackgroundWaitMonitor, bgDrainGraceMs, bgKeepaliveMs, bgStaleCapMs, bgWaitCapMs, buildBackgroundWaitSnapshot, formatBgDuration, type BackgroundTaskRecord } from './background-tasks'
+import { attachBackgroundWaitMonitor, bgDrainGraceMs, bgStaleCapMs, bgWaitCapMs, buildBackgroundWaitSnapshot, formatBgDuration, type BackgroundTaskRecord } from './background-tasks'
 
 /** 思考档位 → Claude Code 的思考预算 env（off 显式 0 关闭思考；max=31999 是协议上限；xhigh 介于 high 与 max 之间） */
 const MAX_THINKING_TOKENS: Record<ThinkingLevel, number> = { off: 0, low: 4000, medium: 10000, high: 20000, xhigh: 26000, max: 31999 }
@@ -106,8 +106,8 @@ export function createClaudeBackend(): AgentBackend {
     model?: string,
     connection?: { name: string; baseURL: string; apiKey: string },
     thinking?: ThinkingLevel,
-    /** 本会话当前进程句柄落点：stop/close 只杀自己会话的进程，多任务并发不再串杀/漏杀；escape 供会话透传 completeBackgroundWait 逃生舱 */
-    onSpawn?: (runner: Pick<CliJsonlRunner, 'kill' | 'isDetached'>, escape: () => Promise<{ ok: boolean; error?: string }>) => void,
+    /** 本会话当前进程句柄落点：stop/close 只杀自己会话的进程，多任务并发不再串杀/漏杀；escape 供会话透传 completeBackgroundWait 逃生舱；detachDegraded 供监测降级无损释放逻辑回合 */
+    onSpawn?: (runner: Pick<CliJsonlRunner, 'kill' | 'isDetached'>, escape: () => Promise<{ ok: boolean; error?: string }>, detachDegraded?: (reason?: string) => void) => void,
     systemPrompt?: string,
     mcpEndpoint?: BackendMcpEndpoint,
     forkSession?: boolean,
@@ -181,7 +181,6 @@ export function createClaudeBackend(): AgentBackend {
     let sawBackgroundTask = false
     let bgWaiting = false
     let bgWaitSince = 0
-    let heartbeatTimer: NodeJS.Timeout | undefined
     let drainTimer: NodeJS.Timeout | undefined
     /** 排水窗代次令牌：每次撤销或重新武装递增，防旧回调在台账重新非空后误收口 */
     let drainGen = 0
@@ -223,7 +222,6 @@ export function createClaudeBackend(): AgentBackend {
       outcome: 'settled' | 'manual-complete' | 'released' = 'released',
       releaseReason: 'superseded' | 'user-stop' | 'shutdown' | 'disposed' = 'disposed'
     ) => {
-      if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = undefined }
       clearDrainTimer()
       bgWaitProgress = undefined
       bgWaitTaskLiveness = undefined
@@ -241,6 +239,7 @@ export function createClaudeBackend(): AgentBackend {
       if (!bgWaiting) return
       bgWaiting = false
       clearBgTimers(outcome, releaseReason)
+      runner.resumeIdle()
       events.onBackgroundWait?.(null)
     }
     const bgSnapshot = () =>
@@ -418,7 +417,13 @@ export function createClaudeBackend(): AgentBackend {
           }
         },
         onCapped: () => {
-          if (settled || !bgWaiting || bgTasks.size === 0) return
+          if (settled || !bgWaiting) return
+          if (bgTasks.size === 0) {
+            // 兜底防线：台账已空时触顶绝不得静默吞掉导致 CLI/宿主看门狗永久冻结
+            exitBgWait('released')
+            finishWithLatest(false)
+            return
+          }
           // I06/I07：总上限到期绝不按 ok:true 成功收尾，绝不调用 runner.kill() 树杀后台子进程（改走 runner.detach() 释放逻辑回合与空闲看门狗），
           // 不把首回合半截回复发成 final，保留已累加用量，并经结构化 endReason 禁止自动重试
           const capError = `等待后台任务达到总上限（${formatBgDuration(bgWaitCapMs())}），结果尚未确认（未取消后台任务：${bgLabels()}）`
@@ -467,10 +472,9 @@ export function createClaudeBackend(): AgentBackend {
       bgWaitTaskLiveness = undefined
       emit({ kind: 'status', text: `⏳ 后台任务还在跑（${bgTasks.size} 个：${bgLabels()}），跑完会自动继续` })
       events.onBackgroundWait?.(bgSnapshot())
-      heartbeatTimer = setInterval(() => {
-        events.onHeartbeat?.()
-        runner.touchIdle()
-      }, bgKeepaliveMs())
+      // M6（I05 / §2.2）：进入 post-turn 后台等待时冻结一次性 CLI 进程空转监测（宿主同步冻结回合看门狗），
+      // 彻底撤除靠 heartbeatTimer 伪造心跳续命看门狗的旧机制，由 background-task 监测器唯一裁决。
+      runner.pauseIdle()
       attachBgWaitController()
     }
     /** 台账已清空但进程未退：等 runner.exited 收口；宽限兜底防异常挂死（收到回调新事件或台账重非空即取消） */
@@ -497,7 +501,8 @@ export function createClaudeBackend(): AgentBackend {
 
     const runner = runCliJsonl({
       idleTimeoutMs,
-      onStderr: () => events.onHeartbeat?.(),
+      onTurnMonitorStart: events.onTurnMonitorStart,
+      onStderr: () => events.onTurnActivity?.('stderr'),
       command: resolved.command,
       prefixArgs: resolved.prefixArgs,
       args,
@@ -516,7 +521,7 @@ export function createClaudeBackend(): AgentBackend {
       onLine: (obj) => {
         if (!isJsonObject(obj)) return
         const j = obj
-        events.onHeartbeat?.() // 进程有任何输出即进展（含未映射成事件的行）：看门狗续命
+        events.onTurnActivity?.() // 进程有真实协议行输出属有归属回合活动（attributed-message）
         if (j.type === 'system' && j.subtype === 'init') {
           clearDrainTimer()
           cliVersion = jsonString(j.claude_code_version)
@@ -631,10 +636,12 @@ export function createClaudeBackend(): AgentBackend {
           }
         } else if (j.type === 'system' && j.subtype === 'task_started') {
           if (j.is_backgrounded === false) return // 前台任务走主时间线 tool 事件，不进后台台账
+          const taskId = jsonString(j.task_id)
+          // 缺失或空 task_id 的畸形帧不得撤排水窗或空挂载后台监测器（防后续空台账触顶/静默永久冻结）
+          if (!taskId) return
           clearDrainTimer()
           sawBackgroundTask = true
           const now = Date.now()
-          const taskId = jsonString(j.task_id)
           const taskType = jsonString(j.task_type)
           const label = jsonString(j.description) || taskType || taskId
           if (taskId) {
@@ -763,6 +770,12 @@ export function createClaudeBackend(): AgentBackend {
           }
           if (!Array.isArray(message.content)) return
           clearDrainTimer()
+          // 排水窗交权后未收到 init/task_notification 而直接迎来主助手发言：
+          // 必须对称退出后台等待态，恢复 CLI 进程与宿主回合看门狗预算，杜绝永久冻结
+          if (bgWaiting && bgTasks.size === 0) {
+            emit({ kind: 'status', text: '▶ 后台任务跑完了，继续执行' })
+            exitBgWait('settled')
+          }
           for (const value of message.content as unknown[]) {
             const part = jsonObject(value)
             if (part.type === 'text' && part.text) {
@@ -784,6 +797,11 @@ export function createClaudeBackend(): AgentBackend {
           }
         } else if (j.type === 'user' && Array.isArray(jsonObject(j.message).content)) {
           if (j.parent_tool_use_id != null && j.parent_tool_use_id !== '') return
+          clearDrainTimer()
+          if (bgWaiting && bgTasks.size === 0) {
+            emit({ kind: 'status', text: '▶ 后台任务跑完了，继续执行' })
+            exitBgWait('settled')
+          }
           for (const value of jsonObject(j.message).content as unknown[]) {
             const part = jsonObject(value)
             if (part.type === 'tool_result') {
@@ -851,8 +869,18 @@ export function createClaudeBackend(): AgentBackend {
         }
       }
     })
-    onSpawn?.(runner, completeBackgroundWait)
-    events.onLaunch?.({ stop: () => (runner.isDetached() ? Promise.resolve({ ok: true }) : runner.kill()), completeBackgroundWait })
+    const detachDegraded = (reason?: string) => {
+      if (settled) return
+      const msg = reason || '回合监测已降级释放，后台任务结果尚未确认（未取消后台进程）'
+      try {
+        emit({ kind: 'status', text: `⚠ ${msg}` })
+        finish(false, latestResult?.response ?? '', msg, { suppressFinal: true, waitOutcome: 'released', endReason: 'background-wait-degraded' })
+      } finally {
+        runner.detach()
+      }
+    }
+    onSpawn?.(runner, completeBackgroundWait, detachDegraded)
+    events.onLaunch?.({ stop: () => (runner.isDetached() ? Promise.resolve({ ok: true }) : runner.kill()), detach: detachDegraded, completeBackgroundWait })
 
     void runner.exited.then((exitInfo) => {
       cleanupTempFiles()
@@ -1011,10 +1039,12 @@ export function createClaudeBackend(): AgentBackend {
       let own: Pick<CliJsonlRunner, 'kill' | 'isDetached'> | null = null
       // 当前回合的逃生舱：会话级 completeBackgroundWait 透传给最近一个回合的进程句柄
       let bgEscape: (() => Promise<{ ok: boolean; error?: string }>) | null = null
+      // 当前回合的监测降级无损释放入口（续聊回合已安装会话时直连 runner.detach()，绝不树杀）
+      let ownDetach: ((reason?: string) => void) | null = null
       // 每个回合都是独立进程：把它自己的回合身份绑到该进程的所有回调上，
       // 被杀掉的旧进程再吐终态也只会带着旧身份，被运行器丢弃。
       const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, turnThinking?: ThinkingLevel, forkSession = false, turnIdleTimeoutMs = idleTimeoutMs) =>
-        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, connection, turnThinking ?? thinking, (r, escape) => { own = r; bgEscape = escape }, systemPrompt, mcpEndpoint, forkSession, turnIdleTimeoutMs, thinkingProtocol)
+        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, connection, turnThinking ?? thinking, (r, escape, detach) => { own = r; bgEscape = escape; ownDetach = detach ?? null }, systemPrompt, mcpEndpoint, forkSession, turnIdleTimeoutMs, thinkingProtocol)
       const isForkStart = !resumeSessionId && !!forkFromSessionId
       const first = runTurn(prompt, isForkStart ? forkFromSessionId : resumeSessionId, turn, undefined, isForkStart)
       const sidPromise = first.then((r) => r.sessionId).catch(() => '')
@@ -1044,6 +1074,9 @@ export function createClaudeBackend(): AgentBackend {
         async stop() {
           if (own?.isDetached()) return
           await Promise.resolve(own?.kill())
+        },
+        detachDegradedTurn(reason?: string) {
+          ownDetach?.(reason)
         },
         async close() {
           if (own?.isDetached()) return

@@ -95,7 +95,7 @@ export class SidecarRuntime {
     this.monitorManager = new MonitorManager({
       clock: createSystemMonitorClock(),
       hostInstanceId: 'sidecar',
-      mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce' } }
+      mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'enforce', 'tool-call': 'enforce' } }
     })
     this.runner = new TaskRunner(this.store, backends, () => ({
       concurrency: this.settings.concurrency,

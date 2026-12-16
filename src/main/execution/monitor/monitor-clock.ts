@@ -1,6 +1,6 @@
 import { performance } from 'node:perf_hooks'
 
-export interface CancelHandle { cancel(): void }
+export interface CancelHandle { cancel(): void; readonly timer?: unknown }
 export interface MonitorClock {
   monotonicNow(): number
   wallNow(): number
@@ -15,7 +15,7 @@ export function createSystemMonitorClock(opts: { unref?: boolean } = {}): Monito
       const clamped = Math.max(0, delayMs)
       const timer = setTimeout(callback, clamped > 0 ? Math.ceil(clamped) : 0)
       if (opts.unref) timer.unref?.()
-      return { cancel: () => clearTimeout(timer) }
+      return { cancel: () => clearTimeout(timer), timer }
     }
   }
 }

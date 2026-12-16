@@ -19,7 +19,7 @@ import { isJsonObject, jsonNumber, jsonObject, jsonString, runCliJsonl, toolEven
 import { parseEditMeta, stringifyToolArgs } from './edit-meta'
 import { resolveCli, type ResolvedCli } from './cli-locator'
 import { AGENTDECK_MCP_TOOLS } from '../mcp-delegation-server'
-import { attachBackgroundWaitMonitor, bgKeepaliveMs, bgStaleCapMs, bgWaitCapMs, buildBackgroundWaitSnapshot, formatBgDuration, type BackgroundTaskRecord } from './background-tasks'
+import { attachBackgroundWaitMonitor, bgStaleCapMs, bgWaitCapMs, buildBackgroundWaitSnapshot, formatBgDuration, type BackgroundTaskRecord } from './background-tasks'
 import {
   agyHolPollMs,
   agyHolProbeDelayMs,
@@ -205,8 +205,8 @@ export function createAgyBackend(): AgentBackend {
     events: BackendSessionEvents,
     model?: string,
     thinking?: ThinkingLevel,
-    /** 本会话当前进程句柄落点：stop/close 只杀自己会话的进程，多任务并发不再串杀/漏杀；escape 供会话透传 completeBackgroundWait 逃生舱 */
-    onSpawn?: (runner: Pick<CliJsonlRunner, 'kill' | 'isDetached' | 'exited'>, escape: () => Promise<{ ok: boolean; error?: string }>) => void,
+    /** 本会话当前进程句柄落点：stop/close 只杀自己会话的进程，多任务并发不再串杀/漏杀；escape 供会话透传 completeBackgroundWait 逃生舱；detachDegraded 供监测降级无损释放逻辑回合 */
+    onSpawn?: (runner: Pick<CliJsonlRunner, 'kill' | 'isDetached' | 'exited'>, escape: () => Promise<{ ok: boolean; error?: string }>, detachDegraded?: (reason?: string) => void) => void,
     systemPrompt?: string,
     mcpEndpoint?: BackendMcpEndpoint,
     overlayDir?: string,
@@ -302,7 +302,6 @@ export function createAgyBackend(): AgentBackend {
     const handledSystemSteps = new Set<number>()
     let bgWaiting = false
     let bgWaitSince = 0
-    let bgHeartbeat: NodeJS.Timeout | undefined
     /** M4 唯一后台等待监测句柄（经宿主 MonitorManager 或独立单次实例裁决，绝不保留双定时器） */
     let bgWaitController: BackgroundWaitController | undefined
     let bgWaitProgress: MonitorEventProgress | undefined
@@ -402,7 +401,6 @@ export function createAgyBackend(): AgentBackend {
       outcome: 'settled' | 'manual-complete' | 'released' = 'released',
       releaseReason: 'superseded' | 'user-stop' | 'shutdown' | 'disposed' = 'disposed'
     ) => {
-      if (bgHeartbeat) { clearInterval(bgHeartbeat); bgHeartbeat = undefined }
       bgWaitProgress = undefined
       bgWaitTaskLiveness = undefined
       const ctrl = bgWaitController
@@ -423,6 +421,7 @@ export function createAgyBackend(): AgentBackend {
       bgWaiting = false
       bgWaitGen++
       clearBgTimers(outcome, releaseReason)
+      runner.resumeIdle()
       if (message) emit({ kind: 'status', text: message })
       events.onBackgroundWait?.(null)
     }
@@ -517,10 +516,9 @@ export function createAgyBackend(): AgentBackend {
       bgWaitTaskLiveness = undefined
       emit({ kind: 'status', text: `⏳ Antigravity 后台任务/子代理运行中（${bgTasks.size} 个：${[...bgTasks.values()].map((t) => t.label).join('、')}），跑完会自动继续` })
       events.onBackgroundWait?.(bgSnapshot())
-      bgHeartbeat = setInterval(() => {
-        events.onHeartbeat?.()
-        runner.touchIdle()
-      }, bgKeepaliveMs())
+      // M6（I05 / §2.2）：进入 post-turn 后台等待时冻结 CLI 进程空转监测（宿主同步冻结回合看门狗），
+      // 撤除 bgHeartbeat 伪造心跳定时器，由 background-task 监测器唯一裁决。
+      runner.pauseIdle()
       const monitorReq: BackgroundWaitMonitorRequest = {
         since: bgWaitSince,
         tasks: () => [...bgTasks.values()].map((t) => ({
@@ -618,8 +616,6 @@ export function createAgyBackend(): AgentBackend {
         if (rec) emitBgSignal(rec, 'updated')
       }
       if (anyProgress && bgWaiting && !settled) {
-        events.onHeartbeat?.()
-        runner.touchIdle()
         for (const taskId of progressedIds) {
           const rec = bgTasks.get(taskId)
           if (rec?.outputSignature) bgWaitController?.noteProgress(`agy:log:${taskId}:${rec.outputSignature}`, 'target-status', taskId)
@@ -796,7 +792,7 @@ export function createAgyBackend(): AgentBackend {
       }
 
       if (sawNewProgress && !settled) {
-        events.onHeartbeat?.()
+        events.onTurnActivity?.('transcript')
         runner.touchIdle()
       }
 
@@ -826,7 +822,8 @@ export function createAgyBackend(): AgentBackend {
 
     const runner = runCliJsonl({
       idleTimeoutMs,
-      onStderr: () => events.onHeartbeat?.(),
+      onTurnMonitorStart: events.onTurnMonitorStart,
+      onStderr: () => events.onTurnActivity?.('stderr'),
       command: resolved.command,
       prefixArgs: resolved.prefixArgs,
       args,
@@ -835,7 +832,7 @@ export function createAgyBackend(): AgentBackend {
       onLine: (obj) => {
         if (!isJsonObject(obj)) return
         const j = obj
-        events.onHeartbeat?.() // 进程有任何协议行输出即进展：看门狗续命
+        events.onTurnActivity?.() // 进程有真实协议行输出属有归属回合活动（attributed-message）
         if (openToolSteps.size > 0 && !holActive) scheduleHolProbe()
         const eventType = jsonString(j.event)
 
@@ -1012,8 +1009,22 @@ export function createAgyBackend(): AgentBackend {
       }
     })
 
-    onSpawn?.(runner, completeBackgroundWait)
-    events.onLaunch?.({ stop: () => (runner.isDetached() ? Promise.resolve({ ok: true }) : runner.kill()), completeBackgroundWait })
+    const detachDegraded = (reason?: string) => {
+      if (settled) return
+      const msg = reason || '回合监测已降级释放，Antigravity 后台任务结果尚未确认（未取消后台进程）'
+      try {
+        emit({ kind: 'status', text: `⚠ ${msg}` })
+        const streamed = streamedSteps()
+        const response = streamed.length ? streamed[streamed.length - 1] : ''
+        const durationMs = Math.max(0, Date.now() - turnStartedAt)
+        const totalTokens = emitStepUsageSums(durationMs)
+        finish(false, response, msg, streamed.length ? streamed.join('\n') : undefined, totalTokens, 'background-wait-degraded')
+      } finally {
+        runner.detach()
+      }
+    }
+    onSpawn?.(runner, completeBackgroundWait, detachDegraded)
+    events.onLaunch?.({ stop: () => (runner.isDetached() ? Promise.resolve({ ok: true }) : runner.kill()), detach: detachDegraded, completeBackgroundWait })
 
     void runner.exited.then((exitInfo) => {
       if (!settled) {
@@ -1077,10 +1088,12 @@ export function createAgyBackend(): AgentBackend {
       let own: Pick<CliJsonlRunner, 'kill' | 'isDetached' | 'exited'> | null = null
       // 当前回合的逃生舱：会话级 completeBackgroundWait 透传给最近一个回合的进程句柄
       let bgEscape: (() => Promise<{ ok: boolean; error?: string }>) | null = null
+      // 当前回合的监测降级无损释放入口（续聊回合已安装会话时直连 runner.detach()，绝不树杀）
+      let ownDetach: ((reason?: string) => void) | null = null
       // 一次性 CLI：每个回合一个进程；回合身份随进程绑定，被杀旧进程的迟到回调带旧身份；
       // 但同一个会话（含 --resume 续聊）复用同一个 overlayDir，保证系统规则路径稳定、不打断 Prompt Cache。
       const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, turnThinking?: ThinkingLevel, turnIdleTimeoutMs = idleTimeoutMs) =>
-        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, turnThinking ?? thinking, (r, escape) => { own = r; bgEscape = escape }, systemPrompt, mcpEndpoint, overlayDir, turnIdleTimeoutMs, thinkingProtocol)
+        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, turnThinking ?? thinking, (r, escape, detach) => { own = r; bgEscape = escape; ownDetach = detach ?? null }, systemPrompt, mcpEndpoint, overlayDir, turnIdleTimeoutMs, thinkingProtocol)
       let r: { sessionId: string } & BackendTurnResult
       try {
         r = await runTurn(prompt, resumeSessionId, turn)
@@ -1108,6 +1121,9 @@ export function createAgyBackend(): AgentBackend {
         async stop() {
           if (own?.isDetached()) return
           await Promise.resolve(own?.kill())
+        },
+        detachDegradedTurn(reason?: string) {
+          ownDetach?.(reason)
         },
         async close() {
           if (own?.isDetached()) {

@@ -10,7 +10,7 @@ import type { TaskEvent, ToolEditMeta } from '../../shared/types'
 import { isJsonObject, jsonNumber, jsonObject, jsonString, runCliJsonl, toolEvent, killProcessTree, type CliJsonlRunner } from './cli-common'
 import { parseEditMeta, stringifyToolArgs } from './edit-meta'
 import { resolveCli, probeCli, type ResolvedCli } from './cli-locator'
-import { createOpencodeServerBackend, OpencodeServerClient, OpencodeServerVersionError, OpencodeServerUnavailableError, type FetchLike } from './opencode-server'
+import { createOpencodeServerBackend, findUnconfirmedOpencodeAbort, OpencodeServerClient, OpencodeServerVersionError, OpencodeServerUnavailableError, type FetchLike } from './opencode-server'
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createServer } from 'node:net'
 
@@ -95,7 +95,8 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
 
     const runner = runCliJsonl({
       idleTimeoutMs,
-      onStderr: () => events.onHeartbeat?.(),
+      onTurnMonitorStart: events.onTurnMonitorStart,
+      onStderr: () => events.onTurnActivity?.('stderr'),
       command: resolved.command,
       prefixArgs: resolved.prefixArgs,
       args,
@@ -104,7 +105,7 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
       onLine: (obj) => {
         if (!isJsonObject(obj)) return
         const j = obj
-        events.onHeartbeat?.() // 进程有任何输出即进展（含未映射成事件的行）：看门狗续命
+        events.onTurnActivity?.() // 进程有真实协议行输出属有归属回合活动（attributed-message）
         if (!sessionId && j.sessionID) {
           sessionId = jsonString(j.sessionID)
           events.onSessionId?.(sessionId)
@@ -376,7 +377,11 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
       return cli.ok ? { ...cli, detail: `${cli.detail}; OpenCode server unavailable (using CLI fallback)` } : cli
     },
     async start(options) {
-      if (disabled) return cliBackend.start(options)
+      if (disabled) {
+        const abortPoison = findUnconfirmedOpencodeAbort(options.resumeSessionId)
+        if (abortPoison) throw new Error(abortPoison)
+        return cliBackend.start(options)
+      }
       try {
         const state = await ensureServer()
         const resumeLease = state.child && options.resumeSessionId ? sessionLeases.get(options.resumeSessionId) : undefined
@@ -432,6 +437,8 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
         // side effects and must fail loudly instead of being re-executed with
         // permission bypass flags.
         if (required || error instanceof OpencodeServerVersionError || !(error instanceof OpencodeServerUnavailableError)) throw error
+        const abortPoison = findUnconfirmedOpencodeAbort(options.resumeSessionId)
+        if (abortPoison) throw new Error(abortPoison)
         // Keep the old adapter as a deliberate fallback for an unavailable
         // sidecar. The original error remains diagnostic in probe output.
         return cliBackend.start(options)

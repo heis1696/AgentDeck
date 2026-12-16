@@ -61,7 +61,7 @@ async function scenario(name) {
   process.env.INTURN_CONTROL = control
   process.env.INTURN_LATE = name === 'R0' || name === 'R1' ? '1' : '0'
   process.env.INTURN_MODE = name === 'R1b' || name === 'R0' ? 'samples' : 'silent'
-  process.env.AGENTDECK_TURN_CAP_MS = name === 'R4' ? '5000' : '800'
+  process.env.AGENTDECK_TURN_CAP_MS = name === 'R4' ? '5000' : name === 'R0' ? '800' : '200'
   process.env.AGENTDECK_TURN_IDLE_MS = '3000'
   process.env.AGENTDECK_RETRY_DELAY_MS = '0'
   globalThis.__inturnWireHandlers = []
@@ -84,7 +84,7 @@ async function scenario(name) {
   try {
     runner.enqueue(task)
     await waitUntil(() => store.get(task.id)?.status === 'done', `${name}: initial`)
-    process.env.AGENTDECK_TURN_IDLE_MS = name === 'R4' ? '250' : name === 'R1b' ? '500' : '3000'
+    process.env.AGENTDECK_TURN_IDLE_MS = name === 'R4' ? '250' : (name === 'R1' || name === 'R1b') ? '300' : '3000'
     const before = events().length
     check((await runner.followUp(task.id, 'WAIT-IN-TURN', { wait: false })).ok, `${name}: 接受测试续聊`)
     await waitUntil(() => events().slice(before).some((event) => event.kind === 'tool' && event.text === 'TaskOutput'), `${name}: TaskOutput started`)
@@ -100,9 +100,9 @@ async function scenario(name) {
     if (name === 'R2') await runner.sendFollowUpNow(task.id, { content: '继续' })
     if (name === 'R3') await runner.cancel(task.id)
     if (name === 'R1b') {
-      await waitUntil(() => requests().filter((entry) => entry === 'SAMPLE').length >= 10, `${name}: samples`)
-      check(store.get(task.id).status === 'running', `${name}: 多次采样跨过回合上限仍运行`)
-      fs.writeFileSync(control, 'complete')
+      // M6（§14.5 有意识更新，I03/I05）：process/resourceSample 属连接层无关遥测，绝不续命内核看门狗或 ZCode 回合静默判停，
+      // 持续采样期间到达回合预算后必须正常按回合超时判败（不再无限拖延）
+      await waitUntil(() => requests().filter((entry) => entry === 'SAMPLE').length >= 2, `${name}: samples`)
     }
     await waitUntil(() => store.get(task.id)?.status !== 'running', `${name}: settled`)
     store.flushEvents(task.id)
@@ -113,20 +113,33 @@ async function scenario(name) {
       check(!snapshot.requests.includes('session/cancelBackgroundTask'), `${name}: 失败未请求取消后台任务`)
       check(!snapshot.events.some((event) => event.text?.includes('⚡ 已中断')), `${name}: 失败回合无立即发送留痕`)
     }
-    if (name === 'R1') check(snapshot.task.error === '等待回合结束超时（1 秒无事件）', 'R1: 当前适配器静默上限错误原文落盘')
-    if (name === 'R1b') check(fired === 0, 'R1b: 采样期间内核看门狗未触发')
+    if (name === 'R1') {
+      // M6（§13 M6 / §14.5 有意识更新，单裁决者交权）：托管 ZCode 回合不再由适配器 cap(200ms) 抢跑独立结算，
+      // 唯一裁决权归宿主 ExecutionKernel('turn')，经工具宽限（3x=900ms）后统一判超时并落 kind:'monitor'，且超时与 closeSession 共享单次 session/stop
+      check(fired === 1 && snapshot.task.error === '回合超时（0 分钟无进展，已停止本回合）', 'R1(M6 单裁决者): 托管 ZCode 由宿主统一看门狗唯一裁决，不被适配器 200ms cap 抢跑')
+      check(snapshot.events.some((event) => event.kind === 'monitor' && event.data?.exit === 'idle-expired'), 'R1(M6 单裁决者): 落盘统一 idle-expired 结构化监测事件')
+      check(snapshot.requests.filter((r) => r === 'session/stop').length === 1, `R1(M6 单次 stop): 超时与关闭会话共享唯一 session/stop RPC (got ${snapshot.requests.filter((r) => r === 'session/stop').length})`)
+    }
+    if (name === 'R1b') {
+      check(snapshot.requests.filter((entry) => entry === 'SAMPLE').length >= 2, 'R1b(M6 I03/I05): 期间持续收到 process/resourceSample')
+      check(fired === 1 && snapshot.task.error === '回合超时（0 分钟无进展，已停止本回合）', 'R1b(M6 I03/I05 + 单裁决者): 纯采样不续命宿主看门狗，也不被适配器 200ms cap 抢跑')
+      check(snapshot.events.some((event) => event.kind === 'monitor' && event.data?.exit === 'idle-expired'), 'R1b(M6 单裁决者): 落盘统一 idle-expired 结构化监测事件')
+      check(snapshot.requests.filter((r) => r === 'session/stop').length === 1 && snapshot.requests.includes('session/close'), 'R1b(M6 I03/I05): 超时后发出唯一 session/stop 和 session/close')
+    }
     if (name === 'R4') {
       check(fired === 1 && snapshot.task.error === '回合超时（0 分钟无进展，已停止本回合）', 'R4: 真空转持久化内核超时原文')
-      check(snapshot.requests.includes('session/stop'), 'R4: 真空转发送 stop')
+      check(snapshot.requests.filter((r) => r === 'session/stop').length === 1, 'R4(M6 单次 stop): 真空转与关会话共享唯一 session/stop')
     }
     if (name === 'R2') {
-      check(fired === 1, 'R2: 取消借道 expire 调用 onFire')
+      // M6（§11.2 / §14.5 有意识更新，I09）：sendFollowUpNow 走 releaseWaiter('superseded')，不再借道 expire 调 onFire 或返回虚假回合超时
+      check(fired === 0, 'R2(M6 §11.2): 立即发送走 releaseWaiter，绝不调 onFire')
       check(!transitions.some((entry) => entry.error?.includes('回合超时')), 'R2: 虚假超时未持久化为任务 error')
-      check(turnResults.some((result) => result.error?.includes('回合超时')), 'R2: sendTurn 返回超时结果')
+      check(!turnResults.some((result) => result.error?.includes('回合超时')), 'R2(M6 §11.2): sendTurn 返回非超时释放结果')
       check(snapshot.events.some((event) => event.text?.includes('⚡ 已中断')), 'R2: 持久化立即发送留痕')
+      check(snapshot.events.some((event) => event.kind === 'monitor' && event.data?.reasonCode === 'superseded'), 'R2(M6 I09): 落盘 superseded 结构化监测事件')
       check(!snapshot.events.some((event) => event.text?.includes('回合超时')), 'R2: 旧回合超时文案未落入事件')
     }
-    if (['R0', 'R1', 'R3', 'R4'].includes(name)) {
+    if (['R0', 'R1', 'R1b', 'R3', 'R4'].includes(name)) {
       check(!snapshot.events.some((event) => event.kind === 'final' || event.kind === 'usage'), `${name}: 旧回合没有 final 或 usage`)
       if (name === 'R0' || name === 'R1') check(globalThis.__inturnLedgers[0]?.size() === 0, '关闭旧连接时清空旧适配器台账')
       const followStart = events().length
@@ -160,8 +173,7 @@ async function scenario(name) {
       check(snapshot.requests.filter((entry) => entry === 'SAMPLE').length >= 2, 'R0: 采样持续时旧硬上限仍到期')
       check(snapshot.task.error === '等待回合结束超时（1 秒）', 'R0: 旧硬上限文案原样落盘')
     }
-    if (name === 'R1' || name === 'R4' || name === 'R0') check(snapshot.task.status === 'failed', `${name}: 回合被判失败`)
-    if (name === 'R1b') check(snapshot.task.status === 'done' && snapshot.task.result === 'CALLBACK-DONE', 'R1b: 后台回调正常完成回合')
+    if (name === 'R1' || name === 'R1b' || name === 'R4' || name === 'R0') check(snapshot.task.status === 'failed', `${name}: 回合被判失败`)
     if (name === 'R3') check(snapshot.task.status === 'cancelled', `${name}: 主动停止保持 cancelled`)
   } finally {
     await runner.shutdown()

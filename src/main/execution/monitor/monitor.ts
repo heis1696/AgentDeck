@@ -73,6 +73,8 @@ export class Monitor {
     if (effect.evidence && !['platform-heartbeat', 'transport', 'lease', 'none'].includes(effect.evidence)) {
       state.lastEvidenceAt = at
       state.evidenceKind = effect.evidence
+      // 工具阶段变迁（如工具完成撤销 3x 宽限）开启全新动态窗口，清除旧 idleDeadline 棘轮以便按当前策略预算回落
+      if (effect.evidence === 'tool-phase') state.idleDeadline = undefined
       if (state.liveness === 'unknown') state.liveness = 'alive'
       if (effect.targetRunning) state.targetOutcome = 'running'
     }

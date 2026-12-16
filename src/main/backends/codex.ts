@@ -268,7 +268,8 @@ export function createCodexBackend(): AgentBackend {
 
     const runner = runCliJsonl({
       idleTimeoutMs,
-      onStderr: () => events.onHeartbeat?.(),
+      onTurnMonitorStart: events.onTurnMonitorStart,
+      onStderr: () => events.onTurnActivity?.('stderr'),
       command: resolved.command,
       prefixArgs: resolved.prefixArgs,
       args,
@@ -278,7 +279,7 @@ export function createCodexBackend(): AgentBackend {
       onLine: (obj) => {
         if (!isJsonObject(obj)) return
         const j = obj
-        events.onHeartbeat?.() // 进程有任何输出即进展（含未映射成事件的行）：看门狗续命
+        events.onTurnActivity?.() // 进程有真实协议行输出属有归属回合活动（attributed-message）
         if (j.type === 'thread.started') {
           sessionId = jsonString(j.thread_id, sessionId)
           if (sessionId) events.onSessionId?.(sessionId)

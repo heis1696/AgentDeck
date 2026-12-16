@@ -19,9 +19,10 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import type { BackgroundTaskKind, ContextUsagePatch, ContextBreakdownItem, MonitorEventLiveness, MonitorEventProgress, TaskEvent, ThinkingLevel } from '../../shared/types'
-import type { AgentBackend, BackendBackgroundObservation, BackendSession, BackendSessionEvents, BackendTurnEndReason, BackendTurnStamp, BackgroundTaskQueryResult, BackgroundWaitController, BackgroundWaitMonitorRequest } from './types'
-import { bindTurn } from './types'
+import type { AgentBackend, BackendBackgroundObservation, BackendSession, BackendSessionEvents, BackendTurnEndReason, BackendTurnStamp, BackgroundTaskQueryResult, BackgroundWaitController, BackgroundWaitMonitorRequest, TurnMonitorController, TurnMonitorRequest } from './types'
+import { bindTurn, turnErrorWithReason } from './types'
 import { attachBackgroundWaitMonitor } from './background-tasks'
+import { openTurnSettleMonitor } from '../execution/turn-settle-monitor'
 import { isJsonObject, type JsonObject } from './cli-common'
 import { ZcodeConnection, type ZcodeWireMessage } from './zcode-transport'
 import { compactToolArgs, mergeTurnTexts as mergeTexts, runtimePreferences, sessionEvent, zcodeRecord, zcodeString } from './zcode-protocol'
@@ -31,7 +32,6 @@ import {
   backgroundTaskLabel,
   bgCallbackGraceMs,
   bgDrainGraceMs,
-  bgKeepaliveMs,
   bgStaleCapMs,
   bgWaitCapMs,
   createZcodeBackgroundLedger,
@@ -439,19 +439,28 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
       const setTurn = (stamp?: BackendTurnStamp) => {
         active = stamp ? bindTurn(rawEvents, stamp) : rawEvents
       }
-      /** 回合裁决计时的续命登记：在飞回合（send / 后台回调回合）各登记一个「收到事件就重置」的句柄，
-       *  emit 每吐一条事件就调用一遍。回合上限因此按「静默」判停而不是按总时长——此前是 send 起算的
-       *  30 分钟硬上限，一个持续干活超过 30 分钟的回合会被从中间掐断（事件一直在流，计时器不看）。 */
-      const settleCapRenewers = new Set<() => void>()
-      const renewSettleCaps = () => { for (const renew of settleCapRenewers) renew() }
+      /** M6 回合静默判停统一监测句柄：send / 后台回调回合均交权给 MonitorManager('turn')，彻底移除手写定时器与双裁决者。
+       *  仅接收有归属的协议消息（attributed-message / tool-phase），无关遥测（如 process/resourceSample）仅记心跳绝不续命（I03/I05）。 */
+      let sendTurnMonitor: TurnMonitorController | undefined
+      let callbackTurnMonitor: TurnMonitorController | undefined
+      const startTurnMonitor = (request: TurnMonitorRequest): TurnMonitorController =>
+        channel()?.onTurnMonitorStart?.(request) ?? openTurnSettleMonitor(request, { hostInstanceId: 'zcode-turn-local' })
+      const noteTurnActivity = (evidenceKind: 'attributed-message' | 'tool-phase' = 'attributed-message', detail?: string) => {
+        sendTurnMonitor?.noteActivity(evidenceKind, detail)
+        callbackTurnMonitor?.noteActivity(evidenceKind, detail)
+      }
+      const noteTurnHeartbeat = (detail?: string) => {
+        sendTurnMonitor?.noteHeartbeat(detail)
+        callbackTurnMonitor?.noteHeartbeat(detail)
+      }
       const emit = (e: Omit<TaskEvent, 'seq' | 'ts'>) => {
         channel()?.onEvent({ ...e, ts: Date.now() })
-        renewSettleCaps()
+        noteTurnActivity(e.kind === 'tool' ? 'tool-phase' : 'attributed-message')
       }
 
-      let turnResolver: ((v: { response: string; ok: boolean; error?: string }) => void) | null = null
-      /** 在飞回合的静默计时释放函数：新回合起步时撤掉旧回合的计时 */
-      let releaseSendSettleCap: (() => void) | undefined
+      let turnResolver: ((v: { response: string; ok: boolean; error?: string; endReason?: BackendTurnEndReason }) => void) | null = null
+      /** 在飞回合的静默监测释放函数：新回合起步/会话关闭时撤掉旧回合的监测器 */
+      let releaseSendSettleCap: ((outcome?: 'settled' | 'released', reason?: 'superseded' | 'user-stop' | 'shutdown' | 'disposed') => void) | undefined
       /** 回合身份令牌：每次 send 递增；异步回写共享状态前先核对，旧回合的迟到结果不动新回合 */
       let turnToken = 0
       let currentText = ''
@@ -561,10 +570,6 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
       let lastBgTerminalAt = 0
       /** 本次进入后台等待态的时间戳（等待快照 since 锚点） */
       let bgWaitSince = 0
-      let bgKeepaliveTimer: NodeJS.Timeout | undefined
-      let callbackCapTimer: NodeJS.Timeout | undefined
-      /** 后台回调回合的裁决计时续命句柄（同一时刻至多一个回调回合在飞） */
-      let callbackCapRenew: (() => void) | undefined
       /** 竞态 1 宽限定时器：回合刚结束、台账已空，短等 CLI 的回调回合开口再收尾 */
       let bgGraceTimer: NodeJS.Timeout | undefined
       let bgGraceEnded: { response: string; ok: boolean; error?: string; delegationText?: string } | null = null
@@ -579,7 +584,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
       let bgWaitDrainStartedMono: number | undefined
       let bgWaitDrainClock: (() => number) | undefined
 
-      /** 清掉等待态全部定时器并收口唯一监测句柄（续命 interval、回调段超时、宽限/排水、监测器） */
+      /** 清掉等待态全部定时器并收口唯一监测句柄（回调段监测、宽限/排水、后台等待监测） */
       const clearBgWaitTimers = (
         outcome: 'settled' | 'manual-complete' | 'released' = 'released',
         releaseReason: 'superseded' | 'user-stop' | 'shutdown' | 'disposed' = 'disposed'
@@ -591,8 +596,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
         bgWaitRemainingBudgetMs = undefined
         bgWaitDrainStartedMono = undefined
         bgWaitDrainClock = undefined
-        if (bgKeepaliveTimer) { clearInterval(bgKeepaliveTimer); bgKeepaliveTimer = undefined }
-        clearCallbackCap()
+        clearCallbackCap(outcome === 'settled' ? 'settled' : 'released', releaseReason)
         if (bgGraceTimer) { clearTimeout(bgGraceTimer); bgGraceTimer = undefined }
         if (bgDrainTimer) { clearTimeout(bgDrainTimer); bgDrainTimer = undefined }
         const ctrl = bgWaitController
@@ -760,11 +764,14 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
         channel()?.onTurnEnd(ended)
       }
 
-      /** 进入后台等待：不发 final、不调 onTurnEnd、不 resolve runner 的等待。 */
-      const clearCallbackCap = () => {
-        if (callbackCapTimer) { clearTimeout(callbackCapTimer); callbackCapTimer = undefined }
-        // 续命句柄随定时器一起退订，不留只对失效定时器空转的句柄
-        if (callbackCapRenew) { settleCapRenewers.delete(callbackCapRenew); callbackCapRenew = undefined }
+      /** 释放回调回合静默监测器 */
+      const clearCallbackCap = (
+        outcome: 'settled' | 'released' = 'released',
+        releaseReason: 'superseded' | 'user-stop' | 'shutdown' | 'disposed' = 'disposed'
+      ) => {
+        const mon = callbackTurnMonitor
+        callbackTurnMonitor = undefined
+        mon?.finish(outcome, releaseReason)
       }
       /** 挂载唯一后台等待监测句柄（首次进入等待或排水窗期间新增后台任务时复用） */
       const attachBgWaitController = () => {
@@ -885,10 +892,9 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
         const names = bgLedger.list().map(backgroundTaskLabel)
         emit({ kind: 'status', text: `⏳ 后台任务还在跑（${names.length} 个：${names.join('、')}），跑完会自动继续` })
         pushBgWaitSnapshot()
-        // 等待期服务端完全静默：定时心跳给 runner 空转看门狗续命（turn-events onHeartbeat → touchWatchdog），
-        // 否则 10 分钟无信号被判超时、回合被误杀（M6 回合层再统一）
-        if (bgKeepaliveTimer) { clearInterval(bgKeepaliveTimer); bgKeepaliveTimer = undefined }
-        bgKeepaliveTimer = setInterval(() => { channel()?.onHeartbeat?.() }, bgKeepaliveMs())
+        // M6（I05）：撤除靠 bgKeepaliveTimer 伪造心跳续命看门狗的旧机制——
+        // 宿主 BackgroundTaskObserver 在进入 post-turn 后台等待时同步 pauseWatchdog 冻结回合看门狗，
+        // 把唯一裁决权交给 MonitorManager('background-task')，回调回合开始时恢复看门狗。
         attachBgWaitController()
       }
 
@@ -925,32 +931,46 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
         channel()?.onBackgroundWait?.(null)
         emit({ kind: 'status', text: '▶ 后台任务跑完了，继续执行' })
         const capMs = turnSettleCapMs()
-        // 按静默判停：回调回合期间每条事件都重置计时，静默满上限才裁决
-        const onCallbackCapIdle = () => {
-          callbackCapTimer = undefined
-          settleCapRenewers.delete(renewCallbackCap)
-          if (!turnInFlight || lastTurnEnd || waitingBg) return
-          const budget = capMs >= 120_000 ? `${Math.round(capMs / 60000)} 分钟` : `${Math.round(capMs / 1000)} 秒`
-          const failed = {
-            response: currentText,
-            ok: false,
-            error: `后台回调回合超时（${budget}无事件）未结束`,
-            delegationText: delegationScanAccum || undefined
+        // M6：回调回合静默判停交权给统一 MonitorManager('turn')，仅被有归属回合协议消息续命，绝不被资源采样续命
+        clearCallbackCap('released', 'superseded')
+        let callbackEnded = false
+        let nextCallbackMonitor: TurnMonitorController | undefined
+        nextCallbackMonitor = startTurnMonitor({
+          scope: 'zcode-callback',
+          idleMs: capMs,
+          onTimeout: () => {
+            callbackEnded = true
+            if (callbackTurnMonitor === nextCallbackMonitor) callbackTurnMonitor = undefined
+            if (!turnInFlight || lastTurnEnd || waitingBg) return
+            const budget = capMs >= 120_000 ? `${Math.round(capMs / 60000)} 分钟` : `${Math.round(capMs / 1000)} 秒`
+            const failed = {
+              response: currentText,
+              ok: false,
+              error: `后台回调回合超时（${budget}无事件）未结束`,
+              delegationText: delegationScanAccum || undefined
+            }
+            // 记下本段终态：之后迟到的 turn.completed 会被去重挡住，不会再收尾一次
+            lastTurnEnd = failed
+            finalizeLogicalTurn(failed)
+          },
+          onReleased: (reason) => {
+            if (reason === 'shutdown') return
+            callbackEnded = true
+            if (callbackTurnMonitor === nextCallbackMonitor) callbackTurnMonitor = undefined
+            if (!turnInFlight || lastTurnEnd || waitingBg) return
+            const failed = {
+              response: currentText,
+              ok: false,
+              error: '后台回调回合监测已释放',
+              delegationText: delegationScanAccum || undefined
+            }
+            lastTurnEnd = failed
+            finalizeLogicalTurn(failed)
           }
-          // 记下本段终态：之后迟到的 turn.completed 会被去重挡住，不会再收尾一次
-          lastTurnEnd = failed
-          finalizeLogicalTurn(failed)
+        })
+        if (!callbackEnded && turnInFlight && !lastTurnEnd && !waitingBg) {
+          callbackTurnMonitor = nextCallbackMonitor
         }
-        const renewCallbackCap = () => {
-          // 定时器已被别处清掉（等待态收场 / 回合收尾）就不再续：句柄随之失效
-          if (!callbackCapTimer) return
-          clearTimeout(callbackCapTimer)
-          callbackCapTimer = setTimeout(onCallbackCapIdle, capMs)
-        }
-        if (callbackCapRenew) settleCapRenewers.delete(callbackCapRenew)
-        callbackCapRenew = renewCallbackCap
-        settleCapRenewers.add(renewCallbackCap)
-        callbackCapTimer = setTimeout(onCallbackCapIdle, capMs)
       }
 
       /** 压平空白后比较，容忍服务端拼接消息时的换行差异 */
@@ -996,12 +1016,6 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
       }
 
       conn.onMessage((m) => {
-        // 任何线级消息都是进展信号（含被静默的思考增量/遥测/资源采样）：
-        // 模型长时间思考、子代理在后台跑等静默阶段靠它给上层看门狗续命，避免误判超时
-        channel()?.onHeartbeat?.()
-        // 与上层看门狗同一口径的进展信号：静默判停也在这里续命，不依赖「恰好有事件发给 UI」
-        // （如 tool_input_delta 只累积入参、不 emit）
-        renewSettleCaps()
         // 连接层合成的进程退出通知：回合仍在途时以错误收尾（lastTurnEnd 已置则本就无人在等）
         if (m.method === 'zcode.exit') {
           const exitError = `zcode app-server 进程退出${zcodeRecord(m.params).code != null ? ` (code ${zcodeRecord(m.params).code})` : ''}${zcodeRecord(m.params).stderr ? `：${String(zcodeRecord(m.params).stderr).slice(0, 300)}` : ''}`
@@ -1017,18 +1031,27 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
           }
           return
         }
-        // 服务端 → 客户端 请求
+        // 服务端 → 客户端 请求（有归属的协议控制帧）
         if (m.method === 'session/requestRuntimePreferences' && m.id !== undefined) {
+          noteTurnActivity('attributed-message', m.method)
+          channel()?.onTurnActivity?.(m.method)
           conn.respond(m.id, runtimePreferences())
           return
         }
         if (m.method && m.id !== undefined && String(m.id).startsWith('server-')) {
+          // 通用未知 server-* 控制请求仅作协议应答，不视为有归属回合进展证据（I03/I05）
           conn.respond(m.id, {})
           return
         }
         const event = sessionEvent(m)
         if (event) {
           const { type, payload } = event
+          // §5.4 / I03 / I05：仅真实回合协议消息刷新回合空转证据；标题更新/流恢复噪音、心跳及 process/resourceSample 绝不续命
+          const isNoisySessionEvent = type === 'session.titleUpdated' || type === 'streamRecovery.updated' || /heartbeat|ping/i.test(type)
+          if (!isNoisySessionEvent) {
+            noteTurnActivity(type === 'tool.updated' ? 'tool-phase' : 'attributed-message', type)
+            channel()?.onTurnActivity?.(type)
+          }
           // 实时上下文占用：任一 session/event 载荷带 contextUsage 即解析上报
           if (payload.contextUsage !== undefined) {
             const parsed = parseZcodeContextUsage(payload.contextUsage, currentModelLabel())
@@ -1267,6 +1290,12 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
           const patch = zcodeRecord(params.patch)
           const reason = asString(params.reason)
           const compacted = reason === 'session_compacted'
+          const status = patch.status
+          // 空 state.updated 补丁不算回合进展；仅含真实状态/上下文/压缩变化时才刷新空转证据
+          if (compacted || patch.contextUsage !== undefined || Boolean(status)) {
+            noteTurnActivity('attributed-message', 'state.updated')
+            channel()?.onTurnActivity?.('state.updated')
+          }
           // state.updated 的 patch.contextUsage 是实时占用主通道
           if (patch.contextUsage !== undefined) {
             const parsed = parseZcodeContextUsage(patch.contextUsage, currentModelLabel())
@@ -1277,7 +1306,6 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
           }
           // 压缩成功终态：唤醒等待中的手动压缩（无论有没有上下文快照）
           if (compacted) wakeCompactWaiter({ ok: true })
-          const status = patch.status
           if (status) emit({ kind: 'status', text: `session:${status}` })
           return
         }
@@ -1321,6 +1349,8 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
           return
         }
         if (m.method === 'interaction/requestPermission' && m.id !== undefined) {
+          noteTurnActivity('attributed-message', 'interaction/requestPermission')
+          channel()?.onTurnActivity?.('interaction/requestPermission')
           const p = zcodeRecord(m.params)
           const options: Array<{ optionId: string; name: string; description?: string; response: { decision: string } }> =
             (isJsonObject(p) && Array.isArray(p.options) ? p.options : []).filter(isJsonObject).map((o) => ({
@@ -1369,14 +1399,38 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
           }
           return
         }
-        // 其余通知忽略（process/resourceSample 等）
+        // 其余无关遥测通知（如每 60s 的 process/resourceSample，§19.2 实测仅属 app-server transport）：
+        // 严格遵守 I03/I05——只记作 heartbeat，绝不刷新 ZCode 回合静默判停或上层看门狗！
+        noteTurnHeartbeat(m.method)
+        channel()?.onHeartbeat?.()
       })
 
       // 启动即注册硬停句柄：session/create 等握手请求挂死时（进程半死/连接无响应），
       // 调用方在 start 返回前也有手段杀掉进程，不会永久占住任务与并发槽。
       // completeBackgroundWait 同柄注册：等待态里 UI 可一键跳过后台等待
       // （runner.completeBackgroundWait → kernel.launchHandleOf；BackendSession 上另有同名出口）
-      rawEvents.onLaunch?.({ stop: () => conn.kill(), completeBackgroundWait })
+      const detachDegraded = (reason?: string) => {
+        if (!logicalOpen) return
+        const msg = reason || '回合监测已降级释放，后台任务结果尚未确认（未取消后台进程）'
+        emit({ kind: 'status', text: `⚠ ${msg}` })
+        const prev = lastTurnEnd
+        bgLedger.clear()
+        releaseSendSettleCap?.('released', 'disposed')
+        const ended = {
+          response: prev?.response ?? currentText,
+          ok: false,
+          error: msg,
+          endReason: 'background-wait-degraded' as const,
+          delegationText: delegationScanAccum || undefined
+        }
+        finalizeLogicalTurn(ended, { suppressFinal: true, waitOutcome: 'released' })
+        if (turnResolver) {
+          const resolveSend = turnResolver
+          turnResolver = null
+          resolveSend(ended)
+        }
+      }
+      rawEvents.onLaunch?.({ stop: () => conn.kill(), detach: detachDegraded, completeBackgroundWait })
       emit({ kind: 'status', text: 'starting app-server' })
       // 会话级隔离 MCP（ZCode 协议原生支持 type:'http' + isolation:'session' + alwaysLoad:true，零污染全局配置）
       const mcpServers = mcpEndpoint
@@ -1495,7 +1549,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
           const continuingBgWait = waitingBg
           // 本回合 supersedes 一切未决的回调回合段与竞态定时器：清掉它们的超时，
           // 避免宽限/排水/静默孤儿定时器误杀新回合
-          clearCallbackCap()
+          clearCallbackCap('released', 'superseded')
           lastBgTerminalAt = 0
           if (bgGraceTimer) { clearTimeout(bgGraceTimer); bgGraceTimer = undefined }
           bgGraceEnded = null
@@ -1557,24 +1611,30 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
           turnActive = true
           turnInFlight = true
           logicalOpen = true
-          let timer: NodeJS.Timeout | undefined
           const capMs = turnSettleCapMs()
           let rejectSettle: (error: Error) => void = () => {}
           const myToken = ++turnToken
-          // 新回合 supersedes 旧回合：撤掉旧回合的静默计时，它之后触发时会误清本回合的裁决句柄
-          releaseSendSettleCap?.()
-          // 按静默判停：回合期间每条事件都重置计时，静默满上限才裁决（服务端半死 / 响应帧丢失）
-          const releaseSettleCap = () => {
-            if (timer) { clearTimeout(timer); timer = undefined }
-            settleCapRenewers.delete(renewSettleCap)
-          }
-          const renewSettleCap = () => {
-            if (!timer) return
-            clearTimeout(timer)
-            timer = setTimeout(onSettleCapIdle, capMs)
+          // 新回合 supersedes 旧回合：撤掉旧回合的静默监测，它之后触发时会误清本回合的裁决句柄
+          releaseSendSettleCap?.('released', 'superseded')
+          // M6：按静默判停交权给统一 MonitorManager('turn')，仅被有归属回合协议消息续命（绝不被 process/resourceSample 续命）
+          let sendMonitor: TurnMonitorController | undefined
+          let sendReleased = false
+          const releaseSettleCap = (
+            outcome: 'settled' | 'released' = 'released',
+            reason: 'superseded' | 'user-stop' | 'shutdown' | 'disposed' = 'disposed'
+          ) => {
+            if (sendReleased) return
+            sendReleased = true
+            const mon = sendMonitor
+            sendMonitor = undefined
+            if (sendTurnMonitor === mon) sendTurnMonitor = undefined
+            mon?.finish(outcome, reason)
           }
           const onSettleCapIdle = () => {
-            releaseSettleCap()
+            sendReleased = true
+            if (sendTurnMonitor === sendMonitor) sendTurnMonitor = undefined
+            sendMonitor = undefined
+            if (turnToken !== myToken) return
             turnResolver = null
             turnActive = false
             flushTurnEndWaiters()
@@ -1583,16 +1643,34 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
           }
           const p = new Promise<void>((resolve, reject) => {
             rejectSettle = reject
-            timer = setTimeout(onSettleCapIdle, capMs)
-            settleCapRenewers.add(renewSettleCap)
             releaseSendSettleCap = releaseSettleCap
             // 只裁决本回合：stop 后放行的新回合已接管 turnResolver 时，旧回合的终态不再染指共享状态
             turnResolver = (r) => {
               if (turnToken !== myToken) return
-              releaseSettleCap()
+              releaseSettleCap(r.ok ? 'settled' : 'released', 'disposed')
               turnActive = false
               flushTurnEndWaiters()
-              r.ok ? resolve() : reject(new Error(r.error || '回合失败'))
+              r.ok ? resolve() : reject(turnErrorWithReason(r.error || '回合失败', r.endReason))
+            }
+            const openedMonitor = startTurnMonitor({
+              scope: 'zcode-send',
+              idleMs: capMs,
+              onTimeout: onSettleCapIdle,
+              onReleased: (reason) => {
+                if (reason === 'shutdown') return
+                sendReleased = true
+                if (sendTurnMonitor === sendMonitor) sendTurnMonitor = undefined
+                sendMonitor = undefined
+                if (turnToken !== myToken) return
+                turnResolver = null
+                turnActive = false
+                flushTurnEndWaiters()
+                rejectSettle(new Error('回合监测已释放'))
+              }
+            })
+            if (!sendReleased) {
+              sendMonitor = openedMonitor
+              sendTurnMonitor = openedMonitor
             }
           })
           // 调用方可能已放弃等待（runner 超时/连接死亡时 send 提前失败或被中断），
@@ -1617,9 +1695,9 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
             // winner === 'turn'：回合已有裁决（正常结束或超时），ack 的迟到结果不再左右
             // 本回合结论——回合终态是权威，send 请求此后的失败留给下一回合暴露
           } catch (e) {
-            // send 请求本身失败或回合超时：撤掉本回合的等待句柄与裁决计时——悬挂的定时器
+            // send 请求本身失败或回合超时：撤掉本回合的等待句柄与裁决监测——悬挂的监测
             // 之后触发时会误杀新回合的 turnResolver；裁决权已被新回合接走时，本回合的迟到失败不动共享状态
-            releaseSettleCap()
+            releaseSettleCap('released', 'disposed')
             if (releaseSendSettleCap === releaseSettleCap) releaseSendSettleCap = undefined
             if (turnToken === myToken) {
               turnResolver = null
@@ -1634,9 +1712,13 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
             await conn.request('session/stop', { sessionId })
           } catch {}
         },
+        detachDegradedTurn(reason?: string) {
+          detachDegraded(reason)
+        },
         async detach() {
           // 等待中被上层收走会话：逻辑回合随会话一起作废（之后的进程退出通知不再收尾）
           if (waitingBg) logicalOpen = false
+          releaseSendSettleCap?.('released', 'disposed')
           clearBgWaitTimers()
           bgLedger.clear()
           channel()?.onBackgroundWait?.(null)
@@ -1645,6 +1727,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
         },
         async close() {
           if (waitingBg) logicalOpen = false
+          releaseSendSettleCap?.('released', 'disposed')
           clearBgWaitTimers()
           bgLedger.clear()
           channel()?.onBackgroundWait?.(null)

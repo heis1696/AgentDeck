@@ -51,6 +51,9 @@ export interface BackgroundObserverPorts {
   updateIf(taskId: string, expected: TaskExpectation, patch: Partial<Task>): Task | undefined
   emitHostMonitorEvent(taskId: string, event: Omit<TaskEvent, 'seq'>, expected?: TaskExpectation): TaskEvent | null
   pushTask(taskId: string): void
+  /** M6：进入 post-turn 后台等待时冻结回合看门狗（把唯一裁决权让给 background-task 监测器，彻底替代心跳续命），退出时恢复 */
+  pauseWatchdog?(taskId: string, reason?: string): void
+  resumeWatchdog?(taskId: string, reason?: string, runId?: string): void
   /** 时钟注入（缺省 Date.now）；changeThrottleMs 覆盖 'changed' 相节流窗（缺省 5s） */
   now?: () => number
   changeThrottleMs?: number
@@ -141,13 +144,15 @@ export class BackgroundTaskObserver {
   /** taskId → runId → providerTaskId → 条目 */
   private readonly active = new Map<string, Map<string, Map<string, ActiveBackgroundEntry>>>()
   /** taskId → 当前处于 post-turn 回调等待的 runId */
-  private readonly postTurn = new Map<string, string>()
+  private readonly postTurn = new Map<string, { runId: string; attempt?: number }>()
   /** monitorId → 过渡序号（eventId 幂等源；仅在 clearRun/clearAll 清空，同 run 内单调不回退防 eventId 冲突） */
   private readonly transitionSeqs = new Map<string, number>()
   /** 本 run 内已持久化 started 相事件的 monitorId 集合（重复 registered 不重复发 started） */
   private readonly startedMonitors = new Set<string>()
   /** M4：每个 (taskId, runId) 当前在途的 post-turn 等待监测句柄（按 attempt 精准标识身份，防同步重入新等待被旧句柄误删） */
-  private readonly activeWaits = new Map<string, { runId: string; attempt: number; controller: BackgroundWaitController; progress: MonitorEventProgress }>()
+  private readonly activeWaits = new Map<string, { runId: string; attempt: number; authoritative: boolean; controller: BackgroundWaitController; progress: MonitorEventProgress; superseded?: boolean }>()
+  /** M6：权威 background-task 监测器刚因在途降级触发 onReleased 接手退场的任务记录（供 ExecutionKernel 零猜测核验交接身份） */
+  private readonly recentDowngradedWaits = new Map<string, { runId: string; attempt: number }>()
   /** 每次进入 post-turn 等待递增 attempt，防同 run 内多轮回调等待在 MonitorManager 撞车（§5.5） */
   private waitAttemptSeq = 0
 
@@ -270,7 +275,7 @@ export class BackgroundTaskObserver {
     const monitorId = this.monitorIdOf(runId, observation.providerTaskId)
     const backend = this.backendOf(taskId)
     const recordId = backend ? backgroundRecordKey(backend, taskId, runId, observation.providerTaskId) : ''
-    const postTurnRun = this.postTurn.get(taskId)
+    const postTurnRun = this.postTurn.get(taskId)?.runId
     const ts = this.nowFn()
 
     if (observation.event === 'registered') {
@@ -527,7 +532,9 @@ export class BackgroundTaskObserver {
     if (!this.ports.isCurrentRun(claim)) return
     const runId = claim.runId
     if (wait && wait.tasks.length > 0) {
-      this.postTurn.set(taskId, runId)
+      const existingPost = this.postTurn.get(taskId)
+      this.postTurn.set(taskId, { runId, ...(existingPost?.runId === runId && existingPost.attempt !== undefined ? { attempt: existingPost.attempt } : {}) })
+      this.ports.pauseWatchdog?.(taskId, 'bg-wait')
       const backend = this.backendOf(taskId)
       const items = wait.tasks.map((item) => {
         const entry = this.active.get(taskId)?.get(runId)?.get(item.taskId)
@@ -553,8 +560,13 @@ export class BackgroundTaskObserver {
       this.writeBackgroundWait(taskId, claim, { ...wait, tasks: items, phase: 'post-turn', ...(waitProgress ? { progress: waitProgress } : {}) })
       return
     }
-    // wait === null：退出 post-turn；同 runId 下仍有活跃内存任务则回切 in-turn 投影，否则清空
-    if (this.postTurn.get(taskId) === runId) this.postTurn.delete(taskId)
+    // wait === null：退出 post-turn；仅当该 run 已无在途等待监测句柄时恢复 'bg-wait' 暂停，
+    // 防止旧等待 attempt 迟到 null 提前解冻同 run 下新开启的后台等待；同 runId 下仍有活跃内存任务则回切 in-turn 投影
+    const liveWait = this.activeWaits.get(taskId)
+    if (this.postTurn.get(taskId)?.runId === runId && (!liveWait || liveWait.runId !== runId)) {
+      this.postTurn.delete(taskId)
+      this.ports.resumeWatchdog?.(taskId, 'bg-wait', runId)
+    }
     const remaining = this.active.get(taskId)?.get(runId)
     this.writeBackgroundWait(taskId, claim, remaining && remaining.size > 0 ? this.projectInTurnWait(taskId, runId) : undefined)
   }
@@ -577,11 +589,16 @@ export class BackgroundTaskObserver {
     // 同一任务重新进入 post-turn 等待前，释放可能残留的旧等待监测句柄（保证同一时刻只有一个裁决者）
     const previousWait = this.activeWaits.get(taskId)
     if (previousWait) {
+      previousWait.superseded = true
       this.activeWaits.delete(taskId)
       try { previousWait.controller.finish('released', 'superseded') } catch {}
     }
 
     const attempt = ++this.waitAttemptSeq
+    const authoritative = !this.ports.monitorManager || this.ports.monitorManager.modeFor('background-task') === 'enforce'
+    this.recentDowngradedWaits.delete(taskId)
+    this.postTurn.set(taskId, { runId, attempt })
+    this.ports.pauseWatchdog?.(taskId, 'bg-wait')
     const targetList = () => {
       const fromRequest = request.tasks()
       if (fromRequest.length > 0) return fromRequest
@@ -689,14 +706,30 @@ export class BackgroundTaskObserver {
     }
 
     let waitReleased = false
+    let removedSelf = false
+    let waitEntry: { runId: string; attempt: number; authoritative: boolean; controller: BackgroundWaitController; progress: MonitorEventProgress; superseded?: boolean } | undefined
     /** 仅删除属于本次 attempt 自身登记的 activeWait，绝不在同步重入开启同 runId 新等待后误删新句柄 */
-    const deleteOwnWait = () => {
+    const deleteOwnWait = (): boolean => {
       const current = this.activeWaits.get(taskId)
-      if (current && current.attempt === attempt) this.activeWaits.delete(taskId)
+      if (current && current.attempt === attempt) {
+        this.activeWaits.delete(taskId)
+        removedSelf = true
+        return true
+      }
+      return false
+    }
+    /** 仅在仍属本次 attempt 时对称解除 'bg-wait' 暂停（正常排水交权 finish('settled') 与被新等待取代 'superseded' 不提前解冻） */
+    const releaseOwnPostTurnPause = () => {
+      const cur = this.postTurn.get(taskId)
+      if (cur && cur.runId === runId && (cur.attempt === undefined || cur.attempt === attempt)) {
+        this.postTurn.delete(taskId)
+        this.ports.resumeWatchdog?.(taskId, 'bg-wait', runId)
+      }
     }
     const handleBeforeCapped = (decision: BackgroundWaitCappedDecision) => {
       waitReleased = true
       deleteOwnWait()
+      releaseOwnPostTurnPause()
       const ts = this.nowFn()
       const table = this.active.get(taskId)?.get(runId)
       const tasks = targetList()
@@ -771,6 +804,7 @@ export class BackgroundTaskObserver {
     const handleManualComplete = () => {
       waitReleased = true
       deleteOwnWait()
+      releaseOwnPostTurnPause()
       const ts = this.nowFn()
       const table = this.active.get(taskId)?.get(runId)
       const tasks = targetList()
@@ -820,7 +854,13 @@ export class BackgroundTaskObserver {
       },
       onReleased: () => {
         waitReleased = true
-        deleteOwnWait()
+        // 外部降级释放时 background-wait-monitor 先调 onSettled 摘除 activeWaits 再调 onReleased：
+        // 用 removedSelf + !waitEntry?.superseded + !activeWaits.has(taskId) 精确识别真实外部降级，绝不漏记，也不被旧 attempt 污染
+        const owned = deleteOwnWait() || removedSelf
+        if (owned && authoritative && !waitEntry?.superseded && !this.activeWaits.has(taskId)) {
+          this.recentDowngradedWaits.set(taskId, { runId, attempt })
+        }
+        releaseOwnPostTurnPause()
       },
       ...(emitFormalDecisions
         ? {
@@ -837,15 +877,40 @@ export class BackgroundTaskObserver {
       finish: (outcome, releaseReason) => {
         waitReleased = true
         deleteOwnWait()
+        // 非 superseded 的显式释放（如 disposed / shutdown / user-stop）或人工跳过须对称解除 'bg-wait' 暂停；
+        // finish('settled') 保留给排水宽限交权（由随后 onBackgroundWait(null) 或 onTurnEnd/clearRun 恢复）
+        if ((outcome === 'released' && releaseReason !== 'superseded') || outcome === 'manual-complete') {
+          releaseOwnPostTurnPause()
+        }
         rawController.finish(outcome, releaseReason)
       },
       ...(rawController.remainingTotalMs ? { remainingTotalMs: () => rawController.remainingTotalMs!() } : {}),
       ...(rawController.monotonicNow ? { monotonicNow: () => rawController.monotonicNow!() } : {})
     }
     if (!waitReleased) {
-      this.activeWaits.set(taskId, { runId, attempt, controller: wrappedController, progress: 'advancing' })
+      waitEntry = { runId, attempt, authoritative, controller: wrappedController, progress: 'advancing' }
+      this.activeWaits.set(taskId, waitEntry)
     }
     return wrappedController
+  }
+
+  /**
+   * M6 显式交接探针（按 taskId + runId + 权威 owner 精确核验，零 50ms 墙钟猜测）：
+   * - 'active'：本 (taskId, runId) 当前有在途权威 background-task owner 且后台监测仍处于 enforce（仅 turn 单降场景）；
+   * - 'downgraded'：本 (taskId, runId) 的权威 background-task owner 刚随双降进入 onReleased 接手优雅退场；
+   * - 'none'：无权威后台等待（含 shadow 观察者、历史旧 run 或已正常退出），turn 降级必须由 ExecutionKernel 立即兑现。
+   */
+  backgroundWaitHandoverState(taskId: string, runId?: string): 'active' | 'downgraded' | 'none' {
+    const active = this.activeWaits.get(taskId)
+    if (active && active.authoritative && (runId === undefined || active.runId === runId)) {
+      const bgStillEnforce = !this.ports.monitorManager || this.ports.monitorManager.modeFor('background-task') === 'enforce'
+      return bgStillEnforce ? 'active' : 'downgraded'
+    }
+    const recent = this.recentDowngradedWaits.get(taskId)
+    if (recent && (runId === undefined || recent.runId === runId)) {
+      return 'downgraded'
+    }
+    return 'none'
   }
 
   // ---------------------------------------------------------------- 清扫与人工处置
@@ -895,9 +960,18 @@ export class BackgroundTaskObserver {
         }
       }
     }
-    if (runId === undefined || this.postTurn.get(taskId) === runId) this.postTurn.delete(taskId)
+    const prevPost = this.postTurn.get(taskId)
+    if (prevPost && (runId === undefined || prevPost.runId === runId)) {
+      this.postTurn.delete(taskId)
+      this.ports.resumeWatchdog?.(taskId, 'bg-wait', prevPost.runId)
+    }
+    const recentDowngraded = this.recentDowngradedWaits.get(taskId)
+    if (recentDowngraded && (runId === undefined || recentDowngraded.runId === runId)) {
+      this.recentDowngradedWaits.delete(taskId)
+    }
     const activeWait = this.activeWaits.get(taskId)
     if (activeWait && (runId === undefined || activeWait.runId === runId)) {
+      activeWait.superseded = true
       this.activeWaits.delete(taskId)
       try { activeWait.controller.finish('released', 'disposed') } catch {}
     }
@@ -906,11 +980,15 @@ export class BackgroundTaskObserver {
   /** 关机清扫全部内存观察态与节流态；不影响持久台账（未确认 running 留给下次启动对账） */
   clearAll(): void {
     for (const activeWait of [...this.activeWaits.values()]) {
+      activeWait.superseded = true
       try { activeWait.controller.finish('released', 'shutdown') } catch {}
     }
     this.activeWaits.clear()
+    this.recentDowngradedWaits.clear()
     this.active.clear()
+    const postTurnEntries = [...this.postTurn.entries()]
     this.postTurn.clear()
+    for (const [taskId, entry] of postTurnEntries) this.ports.resumeWatchdog?.(taskId, 'bg-wait', entry.runId)
     this.transitionSeqs.clear()
     this.startedMonitors.clear()
     this.throttle.clear()

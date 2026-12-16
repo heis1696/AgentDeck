@@ -166,14 +166,14 @@ const mixed = {
       // 首回合静默挂死 → 看门狗判败
       return { sessionId: 's_a', async send() {}, async stop() { mixedStop.push('a') }, async close() {} }
     }
-    // B 首回合心跳续命后正常收尾
-    const beats = setInterval(() => events.onHeartbeat?.(), 60)
+    // B 首回合以有归属回合活动（M6 I03/I05：纯平台心跳不再续命，改发 onTurnActivity）推进后正常收尾
+    const ticks = setInterval(() => events.onTurnActivity?.('thinking'), 60)
     setTimeout(() => {
-      clearInterval(beats)
+      clearInterval(ticks)
       events.onEvent({ ts: Date.now(), kind: 'final', text: 'B-DONE' })
       events.onTurnEnd({ response: 'B-DONE', ok: true })
     }, 500)
-    return { sessionId: 's_b', async send() {}, async stop() { mixedStop.push('b') }, async close() {} }
+    return { sessionId: 's_b', async send() {}, async stop() { clearInterval(ticks); mixedStop.push('b') }, async close() { clearInterval(ticks) } }
   }
 }
 const runner4 = new TaskRunner(store, new Map([['mixed', mixed]]), () => ({ concurrency: 2, mode: 'yolo', notify: false }))
@@ -184,7 +184,7 @@ runner4.enqueue(t4a)
 runner4.enqueue(t4b)
 await until(() => store.get(t4a.id)?.status === 'failed' && store.get(t4b.id)?.status === 'done')
 assert(store.get(t4a.id).status === 'failed' && (store.get(t4a.id).error ?? '').includes('回合超时'), '并发 A 静默回合超时判败')
-assert(store.get(t4b.id).status === 'done' && store.get(t4b.id).result === 'B-DONE', '并发 B 心跳续命照常完成且结果完整')
+assert(store.get(t4b.id).status === 'done' && store.get(t4b.id).result === 'B-DONE', '并发 B 有归属活动推进照常完成且结果完整')
 assert(mixedStop.includes('a') && !mixedStop.includes('b'), '超时只停 A 的会话，不波及 B')
 mixedEmitters.b.onEvent({ ts: Date.now(), kind: 'text', text: 'post-done-noise' })
 const countB = store.readEvents(t4b.id).length

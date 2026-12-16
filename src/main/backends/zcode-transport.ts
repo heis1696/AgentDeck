@@ -67,6 +67,7 @@ export class ZcodeConnection {
       this.pending.clear()
       for (const handler of [...this.handlers]) handler({ method: 'zcode.exit', params: { code, stderr: detail.slice(-400) } })
     }
+    this.child.stdin?.on('error', () => {})
     this.child.on('exit', (code) => finish(code))
     this.child.on('error', (error) => finish(-1, error.message))
   }
@@ -126,12 +127,27 @@ export class ZcodeConnection {
         opts.signal.addEventListener('abort', onAbort, { once: true })
       }
       this.pending.set(id, { resolve: (value) => resolve(value as T), reject, cleanup })
-      this.child.stdin!.write(`${JSON.stringify({ id, method, params })}\n`)
+      try {
+        this.child.stdin!.write(`${JSON.stringify({ id, method, params })}\n`, (err) => {
+          if (!err) return
+          if (!this.pending.delete(id)) return
+          cleanup()
+          reject(err)
+        })
+      } catch (err) {
+        if (this.pending.delete(id)) {
+          cleanup()
+          reject(err instanceof Error ? err : new Error(String(err)))
+        }
+      }
     })
   }
 
   respond(id: number | string, result: unknown) {
-    this.child.stdin!.write(`${JSON.stringify({ id, result })}\n`)
+    if (this.exited || this.child.stdin?.destroyed) return
+    try {
+      this.child.stdin!.write(`${JSON.stringify({ id, result })}\n`, () => {})
+    } catch {}
   }
 
   kill(): Promise<KillProcessResult> {

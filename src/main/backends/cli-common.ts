@@ -4,6 +4,9 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import path from 'node:path'
 import type { TaskEvent, ToolEditMeta } from '../../shared/types'
+import { openTurnSettleMonitor, type TurnSettleController } from '../execution/turn-settle-monitor'
+import type { MonitorClock, MonitorIdentity, MonitorManager } from '../execution/monitor'
+import type { TurnMonitorController, TurnMonitorRequest } from './types'
 
 export type JsonPrimitive = string | number | boolean | null
 /** Parsed JSON is intentionally unknown at the transport boundary; adapters validate fields. */
@@ -123,6 +126,9 @@ export interface CliJsonlRunner {
   isDetached: () => boolean
   /** 刷新进程级空闲超时定时器（适配器在明确等待后台任务回调时续命，避免 10 分钟静默看门狗误杀） */
   touchIdle: () => void
+  /** M6：暂停/恢复一次性 CLI 进程的空转监测（进入 post-turn 后台等待时冻结进程看门狗，把唯一裁决权让给 background-task 监测器） */
+  pauseIdle: () => void
+  resumeIdle: () => void
 }
 
 /** 可执行路径等值判定：win32 路径大小写不敏感，同一可执行文件的别名写法（大小写
@@ -152,6 +158,13 @@ export function runCliJsonl(opts: {
   /** 投喂到子进程 stdin 的载荷（写完即关）。超长 prompt 必须走这里：
    *  argv 版在 Windows 撞 CreateProcess 32767 字符命令行上限（spawn ENAMETOOLONG）。 */
   stdin?: string
+  /** M6：优先复用回合事件通道的宿主 MonitorManager 挂载入口；未提供时再看 monitorManager 或作用域局部管理器 */
+  onTurnMonitorStart?: (request: TurnMonitorRequest) => TurnMonitorController | undefined
+  /** M6：可选注入宿主唯一 MonitorManager 与身份/时钟（未提供时使用作用域局部 MonitorManager 并在退出/脱离时 dispose） */
+  monitorManager?: MonitorManager
+  monitorIdentity?: MonitorIdentity
+  monitorTargetId?: string
+  clock?: MonitorClock
 }): CliJsonlRunner {
   // 兜底场景 command = process.execPath（electron 充当 node，见 cli-locator）：
   // 不带 ELECTRON_RUN_AS_NODE 打包版会忽略脚本参数把自己再启动一遍
@@ -183,7 +196,9 @@ export function runCliJsonl(opts: {
       kill: () => Promise.resolve({ ok: true, code: -1 }),
       detach: () => {},
       isDetached: () => false,
-      touchIdle: () => {}
+      touchIdle: () => {},
+      pauseIdle: () => {},
+      resumeIdle: () => {}
     }
   }
   if (opts.stdin !== undefined && child.stdin) {
@@ -201,10 +216,19 @@ export function runCliJsonl(opts: {
   let lineCount = 0
   let parseErrors = 0
   let killPromise: Promise<KillProcessResult> | undefined
+  let idleMonitor: TurnSettleController | TurnMonitorController | undefined
+  let monitorClosed = false
+  const finishIdleMonitor = (outcome: 'settled' | 'released', releaseReason: 'superseded' | 'user-stop' | 'shutdown' | 'disposed' = 'disposed') => {
+    monitorClosed = true
+    const mon = idleMonitor
+    idleMonitor = undefined
+    mon?.finish(outcome, releaseReason)
+  }
   /** 杀整棵进程树：CLI 会再起自己的子进程（shell/工具进程），只 kill 直接子进程会留下
    *  继续打 API 的孤儿（429 残留来源之一）。Windows 用 taskkill /T /F 走 PID 树。 */
-  const killTree = () => {
+  const killTree = (releaseReason: 'user-stop' | 'disposed' = 'user-stop') => {
     killed = true
+    finishIdleMonitor('released', releaseReason)
     if (!killPromise) {
       const pending = killProcessTree(child)
       killPromise = pending
@@ -214,23 +238,38 @@ export function runCliJsonl(opts: {
     }
     return killPromise
   }
-  const idleTimer = setTimeout(() => {
-    if (detached || killed) return
-    timedOut = true
-    killTree()
-  }, opts.idleTimeoutMs ?? 10 * 60 * 1000)
+  const idleTimeoutMs = opts.idleTimeoutMs ?? 10 * 60 * 1000
+  // M6 回合层交权：一次性 CLI 无输出空转超时统一由 MonitorManager('turn') 驱动，零手写 setTimeout 双裁决者
+  const turnMonitorReq: TurnMonitorRequest = {
+    scope: 'cli-jsonl',
+    idleMs: idleTimeoutMs,
+    onTimeout: () => {
+      if (detached || killed) return
+      timedOut = true
+      void killTree('disposed')
+    },
+    onReleased: (reason) => {
+      if (reason === 'shutdown' || detached || killed) return
+      void killTree('disposed')
+    }
+  }
+  const openedMonitor = opts.onTurnMonitorStart?.(turnMonitorReq) ?? openTurnSettleMonitor(turnMonitorReq, {
+    manager: opts.monitorManager,
+    identity: opts.monitorIdentity,
+    targetId: opts.monitorTargetId ? `cli:${opts.monitorTargetId}` : undefined,
+    clock: opts.clock,
+    hostInstanceId: 'cli-jsonl'
+  })
+  if (!monitorClosed && !detached && !killed) idleMonitor = openedMonitor
 
   child.stdout!.setEncoding('utf8')
   child.stdout!.on('data', (chunk: string) => {
     if (detached) return
-    // 续命只能在未 clear 的定时器上 refresh：clearTimeout 之后的 refresh() 不会复活
-    // 定时器（Node 22 实测）——原先先 clear 再 refresh，首个输出分片后看门狗永久缴械，
-    // 挂死的 CLI 只能等 5MB 上限兜底
-    if (killed) clearTimeout(idleTimer)
-    else idleTimer.refresh()
+    if (killed) finishIdleMonitor('released', 'disposed')
+    else idleMonitor?.noteActivity('attributed-message')
     total += chunk.length
     if (total > (opts.maxTotalBytes ?? 5 * 1024 * 1024)) {
-      killTree()
+      void killTree('disposed')
       return
     }
     buffer += chunk
@@ -250,11 +289,11 @@ export function runCliJsonl(opts: {
   })
   child.stderr!.on('data', (c: Buffer) => {
     if (detached) return
-    if (!killed) idleTimer.refresh()
+    if (!killed) idleMonitor?.noteActivity('attributed-message')
     const chunk = c.toString()
     stderrTail = (stderrTail + chunk).slice(-1500)
     const now = Date.now()
-    const heartbeatInterval = Math.min(1000, (opts.idleTimeoutMs ?? 600_000) / 10)
+    const heartbeatInterval = Math.min(1000, idleTimeoutMs / 10)
     if (now - lastStderrHeartbeat >= heartbeatInterval) {
       lastStderrHeartbeat = now
       opts.onStderr?.(chunk)
@@ -263,7 +302,7 @@ export function runCliJsonl(opts: {
 
   const exited = new Promise<CliJsonlRunner['exited'] extends Promise<infer T> ? T : never>((resolve) => {
     child.on('exit', (code, signal) => {
-      clearTimeout(idleTimer)
+      finishIdleMonitor('settled')
       const trailing = detached ? '' : buffer.trim()
       if (trailing) {
         lineCount++
@@ -274,10 +313,10 @@ export function runCliJsonl(opts: {
           opts.onRaw?.(trailing)
         }
       }
-      resolve({ code, signal, stderrTail: timedOut ? `CLI idle timeout (${opts.idleTimeoutMs ?? 600000}ms)${stderrTail.trim() ? ': ' + stderrTail.trim() : ''}` : stderrTail.trim(), timedOut, stdoutBytes: total, lineCount, parseErrors })
+      resolve({ code, signal, stderrTail: timedOut ? `CLI idle timeout (${idleTimeoutMs}ms)${stderrTail.trim() ? ': ' + stderrTail.trim() : ''}` : stderrTail.trim(), timedOut, stdoutBytes: total, lineCount, parseErrors })
     })
     child.on('error', (err) => {
-      clearTimeout(idleTimer)
+      finishIdleMonitor('released', 'disposed')
       resolve({ code: -1, signal: null, stderrTail: String(err), stdoutBytes: total, lineCount, parseErrors })
     })
   })
@@ -286,12 +325,12 @@ export function runCliJsonl(opts: {
     child,
     exited,
     kill() {
-      return killTree()
+      return killTree('user-stop')
     },
     detach() {
       if (detached || killed) return
       detached = true
-      clearTimeout(idleTimer)
+      finishIdleMonitor('released', 'disposed')
       buffer = ''
       try { (child.stdin as { unref?: () => void } | null)?.unref?.() } catch {}
       try { (child.stdout as { unref?: () => void } | null)?.unref?.() } catch {}
@@ -302,7 +341,13 @@ export function runCliJsonl(opts: {
       return detached
     },
     touchIdle() {
-      if (!killed && !detached) idleTimer.refresh()
+      if (!killed && !detached) idleMonitor?.noteActivity('attributed-message')
+    },
+    pauseIdle() {
+      if (!killed && !detached) idleMonitor?.pause()
+    },
+    resumeIdle() {
+      if (!killed && !detached) idleMonitor?.resume()
     }
   }
 }

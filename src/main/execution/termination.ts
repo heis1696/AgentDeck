@@ -105,10 +105,10 @@ export class TerminationCoordinator {
   }
 
   /** 终止前的执行态退役：单点 sweep（内核执行态半部；工作流半部经 sweep→
-   *  purgeTaskWorkflowState 端口回调 runner 清，I6.3 成对语义保持） */
+   *  purgeTaskWorkflowState 端口回调 runner 清，I6.3 成对语义保持；M6 改用 watchdog:'release' 解除等待，绝不借道超时） */
   private retireExecutionState(taskId: string) {
     this.ports.sweepTaskExecutionState(taskId, {
-      watchdog: 'expire', invalidateTurns: true, retry: true, claim: true, launch: true,
+      watchdog: 'release', watchdogReleaseCause: 'disposed', invalidateTurns: true, retry: true, claim: true, launch: true,
       session: 'retireOnly', workflow: { permissions: true, delegationLedger: true },
       lifecycle: 'dispose'
     })

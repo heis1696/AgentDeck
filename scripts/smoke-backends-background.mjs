@@ -358,7 +358,7 @@ try {
     ok(events.some((e) => e.kind === 'status' && e.text === '后台任务已完成: npm run build'), 'task_notification 打「后台任务已完成」状态行')
     ok(bgWaits.length >= 2 && !!bgWaits[0] && bgWaits.at(-1) === null, 'onBackgroundWait 首次非空、收尾归 null（task_updated 刷新可多次非空）')
     ok(bgWaits[0]?.tasks.length === 1 && bgWaits[0].tasks[0].taskId === 'bg-1' && bgWaits[0].tasks[0].kind === 'bash' && bgWaits[0].canCompleteNow === true, '等待快照含后台任务台账（bash）且 canCompleteNow=true')
-    ok(waitHeartbeats >= 1, `等待期持续心跳续命（${waitHeartbeats} 次）`)
+    ok(waitHeartbeats === 0, `M6 I05：等待期零伪造续命心跳（改由 runner.pauseIdle + 宿主 pauseWatchdog 冻结看门狗，got ${waitHeartbeats} 次）`)
     const usage = events.find((e) => e.kind === 'usage')?.data
     ok(usage?.inputTokens === 300 && usage?.outputTokens === 30 && usage?.costUsd === 0.02, `多段 result token 累加 (300/30)、cost 取进程最新 (0.02)`)
     ok(usage?.input_tokens === 200 && usage?.output_tokens === 20, '原始 snake_case usage 保留最新段值')

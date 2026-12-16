@@ -348,13 +348,13 @@ await scenario('bg-then-exit', {}, async (run) => {
   assert(run.turnEnds.length === 1, `onTurnEnd 恰好一次（got ${run.turnEnds.length}）`)
 })
 
-// ---- [8] keepalive ----
+// ---- [8] keepalive（M6 §14.5 有意识更新，I05：撤除伪造心跳定时器，等待期零伪造心跳，宿主通过 pauseWatchdog 冻结回合看门狗） ----
 await scenario('bg-callback', { AGENTDECK_BG_KEEPALIVE_MS: '40' }, async (run) => {
   await waitUntil(() => run.state.heartbeatsAtWait >= 0, 6000, '等待状态出现')
   const at = run.state.heartbeatsAtWait
   const r = await withTimeout(run.firstTurnEnd, 8000, '回调后收尾')
   assert(r.ok, '回调后正常收尾')
-  assert(run.heartbeats.length >= at + 2, `等待期看门狗被续命（等待期心跳 ${run.heartbeats.length - at} 次）`)
+  assert(run.heartbeats.length === at, `M6 I05：等待期零伪造续命心跳（等待期心跳 ${run.heartbeats.length - at} 次）`)
 })
 
 // ---- [9] bg-timed-out ----

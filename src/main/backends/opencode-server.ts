@@ -1,7 +1,8 @@
 import type { PermissionRequest } from '../../shared/contracts'
 import type { TaskEvent } from '../../shared/types'
-import type { AgentBackend, BackendSession, BackendSessionEvents, BackendTurnStamp } from './types'
+import type { AgentBackend, BackendSession, BackendSessionEvents, BackendTurnStamp, TurnMonitorController } from './types'
 import { bindTurn } from './types'
+import { openTurnSettleMonitor } from '../execution/turn-settle-monitor'
 import { jsonObject } from './cli-common'
 import { parseEditMeta, stringifyToolArgs } from './edit-meta'
 
@@ -64,7 +65,16 @@ function responseJson(response: Response, timeoutMs = 15_000): Promise<unknown> 
 }
 function payloadOf(value: RecordValue): RecordValue { return jsonObject(value.properties ?? value.payload ?? value.data ?? value) }
 function eventType(value: RecordValue): string { return stringValue(value.type ?? value.event ?? value.name) }
-function eventSession(value: RecordValue, payload: RecordValue): string { return stringValue(value.sessionID ?? value.sessionId ?? payload.sessionID ?? payload.sessionId) }
+function eventSession(value: RecordValue, payload: RecordValue): string {
+  const part = jsonObject(payload.part ?? value.part)
+  const info = jsonObject(payload.info ?? value.info)
+  return stringValue(
+    value.sessionID ?? value.sessionId
+    ?? payload.sessionID ?? payload.sessionId
+    ?? part.sessionID ?? part.sessionId
+    ?? info.sessionID ?? info.sessionId
+  )
+}
 function eventSequence(value: RecordValue, payload: RecordValue): number | undefined { return numberValue(value.seq) ?? numberValue(value.sequence) ?? numberValue(payload.seq) ?? numberValue(payload.sequence) }
 
 export class OpencodeServerVersionError extends Error {
@@ -107,14 +117,32 @@ export class OpencodeServerClient {
     if (!headers.has('accept')) headers.set('accept', 'application/json')
     if (init.body && !headers.has('content-type')) headers.set('content-type', 'application/json')
     if (this.directory) headers.set('x-opencode-directory', this.directory)
-    const request = this.fetchFn(new URL(path, this.baseUrl), { ...init, headers })
     // Health/command calls must not leave a TaskRunner blocked forever while
     // a sidecar is half-started. SSE is intentionally excluded because its
     // response remains open until the caller aborts it.
-    if (headers.get('accept') === 'text/event-stream') return request
+    if (headers.get('accept') === 'text/event-stream') {
+      return this.fetchFn(new URL(path, this.baseUrl), { ...init, headers })
+    }
+    const controller = new AbortController()
+    const parentSignal = init.signal
+    const onParentAbort = () => controller.abort(parentSignal?.reason)
+    if (parentSignal) {
+      if (parentSignal.aborted) controller.abort(parentSignal.reason)
+      else parentSignal.addEventListener('abort', onParentAbort, { once: true })
+    }
+    const request = this.fetchFn(new URL(path, this.baseUrl), { ...init, headers, signal: controller.signal })
+    request.catch(() => {})
     let timer: ReturnType<typeof setTimeout> | undefined
-    const timeout = new Promise<Response>((_, reject) => { timer = setTimeout(() => reject(new OpencodeServerUnavailableError(`OpenCode request timed out: ${path}`)), this.requestTimeoutMs) })
-    try { return await Promise.race([request, timeout]) } finally { if (timer) clearTimeout(timer) }
+    const timeout = new Promise<Response>((_, reject) => {
+      timer = setTimeout(() => {
+        controller.abort()
+        reject(new OpencodeServerUnavailableError(`OpenCode request timed out: ${path}`))
+      }, this.requestTimeoutMs)
+    })
+    try { return await Promise.race([request, timeout]) } finally {
+      if (timer) clearTimeout(timer)
+      if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort)
+    }
   }
   private query(path: string, directory?: string): string { return directory ? `${path}${path.includes('?') ? '&' : '?'}directory=${encodeURIComponent(directory)}` : path }
   async version(): Promise<{ ok: true; version: string } | { ok: false; error: string }> {
@@ -349,6 +377,95 @@ function usageData(payload: RecordValue): { total?: number; data: RecordValue } 
 
 export interface OpencodeServerBackendOptions extends OpencodeServerClientOptions { required?: boolean }
 
+interface OpencodeRemoteSessionGuard {
+  readonly baseUrlKey: string
+  readonly sessionId: string
+  readonly inFlightAborts: Set<Promise<void>>
+  abortPoisonError?: string
+  readonly priorAssistantMessageIds: Set<string>
+  readonly priorPartIds: Set<string>
+  readonly priorPartSignatures: Map<string, string>
+  lastTurnEndedAt?: number
+}
+
+const MAX_REMOTE_SESSION_GUARDS = 256
+/** 跨适配器实例共享的远端会话安全态（按规范化服务端地址 + sessionId 隔离）：
+ *  保留在途 /abort 集合、未确认中止毒化标志与历史已结助手消息 ID，防止 detach → resumeSessionId 绕过防护或误吃旧回合历史回复 */
+const remoteSessionGuards = new Map<string, OpencodeRemoteSessionGuard>()
+
+function normalizeServerBaseUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '')
+  try {
+    const parsed = new URL(trimmed)
+    return `${parsed.protocol}//${parsed.host}${parsed.pathname.replace(/\/+$/, '')}`
+  } catch {
+    return trimmed
+  }
+}
+
+function remoteSessionGuardKey(baseUrl: string, sessionId: string): string {
+  return `${normalizeServerBaseUrl(baseUrl)}::${sessionId}`
+}
+
+function getOrCreateRemoteSessionGuard(baseUrl: string, sessionId: string): { key: string; guard: OpencodeRemoteSessionGuard } {
+  const baseUrlKey = normalizeServerBaseUrl(baseUrl)
+  const key = `${baseUrlKey}::${sessionId}`
+  let guard = remoteSessionGuards.get(key)
+  if (!guard) {
+    guard = {
+      baseUrlKey,
+      sessionId,
+      inFlightAborts: new Set(),
+      priorAssistantMessageIds: new Set(),
+      priorPartIds: new Set(),
+      priorPartSignatures: new Map()
+    }
+    remoteSessionGuards.set(key, guard)
+    if (remoteSessionGuards.size > MAX_REMOTE_SESSION_GUARDS) {
+      let evictKey: string | undefined
+      for (const [candidateKey, candidate] of remoteSessionGuards) {
+        if (candidateKey === key) continue
+        if (candidate.inFlightAborts.size === 0 && !candidate.abortPoisonError) {
+          evictKey = candidateKey
+          break
+        }
+      }
+      if (!evictKey) {
+        for (const candidateKey of remoteSessionGuards.keys()) {
+          if (candidateKey !== key) { evictKey = candidateKey; break }
+        }
+      }
+      if (evictKey) remoteSessionGuards.delete(evictKey)
+    }
+  }
+  return { key, guard }
+}
+
+function clearRemoteSessionGuard(key: string, guard: OpencodeRemoteSessionGuard): void {
+  if (remoteSessionGuards.get(key) === guard && guard.inFlightAborts.size === 0) {
+    remoteSessionGuards.delete(key)
+  }
+}
+
+/** 跨实例查询某远端 sessionId 是否存在未确认或仍在途的 /abort（供 opencode.ts CLI 回退门禁拦截绕过） */
+export function findUnconfirmedOpencodeAbort(sessionId: string | undefined, baseUrl?: string): string | undefined {
+  const trimmed = sessionId?.trim()
+  if (!trimmed) return undefined
+  if (baseUrl) {
+    const guard = remoteSessionGuards.get(remoteSessionGuardKey(baseUrl, trimmed))
+    if (!guard) return undefined
+    if (guard.abortPoisonError) return guard.abortPoisonError
+    if (guard.inFlightAborts.size > 0) return 'OpenCode session abort still in flight; session cannot be safely reused'
+    return undefined
+  }
+  for (const guard of remoteSessionGuards.values()) {
+    if (guard.sessionId !== trimmed) continue
+    if (guard.abortPoisonError) return guard.abortPoisonError
+    if (guard.inFlightAborts.size > 0) return 'OpenCode session abort still in flight; session cannot be safely reused'
+  }
+  return undefined
+}
+
 export function createOpencodeServerBackend(options: OpencodeServerBackendOptions): AgentBackend {
   return {
     id: 'opencode', label: 'OpenCode', thinkingSwitchMode: 'none',
@@ -372,7 +489,13 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
         const result = await client.version()
         if (!result.ok) throw new OpencodeServerUnavailableError(result.error)
       }
+      const isResumedSession = !!resumeSessionId || !!forkFromSessionId
       const sessionId = resumeSessionId || (forkFromSessionId ? await client.forkSession(forkFromSessionId, directory) : await client.createSession(directory, model))
+      const { key: guardKey, guard } = getOrCreateRemoteSessionGuard(options.baseUrl, sessionId)
+      // 跨实例恢复门禁：若原实例在同一远端会话上发生未确认 /abort（超时/失败/拒认），重建新适配器不得绕过毒化继续发 prompt
+      if (guard.abortPoisonError) {
+        throw new Error(guard.abortPoisonError)
+      }
       /** 当前活跃模型（model 入参兜底；message.updated / poll 的 info.providerID+modelID 覆盖） */
       let activeModel = model?.trim() || ''
       const noteModel = (providerId: string, modelId: string) => {
@@ -426,33 +549,85 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
        * 常驻 server 连接上"在飞回合"的发射通道：每回合一个不可变通道（bindTurn 固定身份），
        * 换回合只换指针；没有回合身份时退回会话级通道（老调用方零变化）。
        */
-      let turnEvents: BackendSessionEvents = turn ? bindTurn(rawEvents, turn) : rawEvents
+      let turnEvents: BackendSessionEvents | undefined = turn ? bindTurn(rawEvents, turn) : rawEvents
       const setTurn = (stamp?: BackendTurnStamp) => { turnEvents = stamp ? bindTurn(rawEvents, stamp) : rawEvents }
       turnEvents.onSessionId?.(sessionId)
       const abort = new AbortController()
       let closed = false
-      let idleTimer: ReturnType<typeof setTimeout> | undefined
+      let turnMonitor: TurnMonitorController | undefined
       let turnIdleTimeout: number | undefined
       let turnGeneration = 0
+      let stoppedGeneration = 0
+      /** 全部在途会话级 /abort 集合（跨实例共享，涵盖 session.stop / 本地超时 / onLaunch.stop），新回合 prompt 必须全部排空后再开放事件通道与发送 */
+      const inFlightAborts = guard.inFlightAborts
+      const requestAbort = (): Promise<void> => {
+        const raw = client.interrupt(sessionId, directory)
+        const tracked = raw.then(
+          () => {},
+          (error) => {
+            const detail = error instanceof Error ? error.message : String(error)
+            if (!guard.abortPoisonError) {
+              guard.abortPoisonError = `OpenCode session abort unconfirmed (${detail}); session cannot be safely reused`
+            }
+          }
+        ).finally(() => {
+          inFlightAborts.delete(tracked)
+        })
+        inFlightAborts.add(tracked)
+        return raw
+      }
+      const waitForPendingAborts = async (): Promise<void> => {
+        while (inFlightAborts.size > 0) {
+          await Promise.allSettled([...inFlightAborts])
+        }
+      }
       const activeTools = new Set<string>()
       let anonymousTools = 0
       /** 最近一次工具启动之后是否又流出了新的助手文本：有 → server 在工具之后继续了回合，
        *  后续 idle 即权威终态（即使个别工具 part 永缺完成事件）；无 → idle 更可能是工具启动间隙的过渡态 */
       let textAfterToolStart = false
-      const armIdleTimer = () => {
-        if (idleTimer) clearTimeout(idleTimer)
-        if (!active) return
+      const currentIdleBudgetMs = () => {
         const base = turnIdleTimeout ?? 10 * 60 * 1000
         // The runner also enforces its own (usually shorter) tool budget.
-        const budget = activeTools.size || anonymousTools
-          ? (base < 60_000 ? base * 3 : Math.max(base * 3, 30 * 60 * 1000)) : base
-        idleTimer = setTimeout(() => {
-          finish(false, 'OpenCode session prompt timed out')
-          void client.interrupt(sessionId, directory).catch(() => {})
-        }, budget)
+        return activeTools.size || anonymousTools
+          ? (base < 60_000 ? base * 3 : Math.max(base * 3, 30 * 60 * 1000))
+          : base
+      }
+      const finishTurnMonitor = (outcome: 'settled' | 'released', reason: 'superseded' | 'user-stop' | 'shutdown' | 'disposed' = 'disposed') => {
+        const mon = turnMonitor
+        turnMonitor = undefined
+        mon?.finish(outcome, reason)
+      }
+      const startTurnIdleMonitor = (generation: number) => {
+        finishTurnMonitor('released', 'superseded')
+        if (!active || turnGeneration !== generation) return
+        const req = {
+          scope: 'opencode-server',
+          idleMs: currentIdleBudgetMs,
+          onTimeout: () => {
+            if (turnGeneration !== generation || !active) return
+            finish(false, 'OpenCode session prompt timed out')
+            void requestAbort().catch(() => {})
+          },
+          onReleased: (reason: 'disposed' | 'shutdown' | 'caller-inactive') => {
+            if (reason === 'shutdown' || turnGeneration !== generation || !active) return
+            finish(false, 'OpenCode session monitor released')
+          }
+        }
+        const opened = turnEvents?.onTurnMonitorStart?.(req)
+          ?? openTurnSettleMonitor(req, { hostInstanceId: 'opencode-server-local' })
+        if (turnGeneration === generation && active && !active.ended) {
+          turnMonitor = opened
+        } else {
+          opened.finish('released', 'disposed')
+        }
       }
       let cursor = 0
-      let active: { startedAt: number; text: Map<string, string>; reasoning: Map<string, string>; tokens?: number; resolve: (r: { ok: boolean; response: string; error?: string; tokenCount?: number; durationMs?: number }) => void; ended: boolean } | undefined
+      type ActiveTurn = { startedAt: number; text: Map<string, string>; reasoning: Map<string, string>; messageIds: Set<string>; partIds: Set<string>; promptSent: boolean; tokens?: number; resolve: (r: { ok: boolean; response: string; error?: string; tokenCount?: number; durationMs?: number }) => void; ended: boolean }
+      let active: ActiveTurn | undefined
+      /** 跨实例共享的历史已结回合消息/分片 ID 集合：防止跨回合或 detach→resume 后轮询或 SSE 重放把旧消息冒充新回合回复 */
+      const priorAssistantMessageIds = guard.priorAssistantMessageIds
+      const priorPartIds = guard.priorPartIds
       const seen = new Set<string>()
       const accountedSteps = new Set<string>()
       const emit = (event: Omit<TaskEvent, 'seq' | 'ts'>) => {
@@ -463,7 +638,7 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
           else if (data.phase === 'result' || data.phase === 'completed' || data.phase === 'failed') {
             if (id) activeTools.delete(id); else anonymousTools = Math.max(0, anonymousTools - 1)
           }
-          armIdleTimer()
+          turnMonitor?.noteActivity('tool-phase', `${id ?? ''}:${String(data.phase)}`)
         } else if (event.kind === 'text') {
           textAfterToolStart = true
         }
@@ -473,29 +648,93 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
         const turn = active
         if (!turn || turn.ended) return
         turn.ended = true; active = undefined
+        for (const mid of turn.messageIds) priorAssistantMessageIds.add(mid)
+        for (const pid of turn.partIds) priorPartIds.add(pid)
+        guard.lastTurnEndedAt = Date.now()
+        finishTurnMonitor(ok ? 'settled' : 'released', 'disposed')
         const explicit = [...turn.text.entries()].filter(([id, value]) => id !== '__stream' && value).map(([, value]) => value)
         const allText = explicit.join('\n').trim()
         const response = responseOverride ?? (explicit.length ? explicit[explicit.length - 1].trim() : (turn.text.get('__stream') ?? '').trim())
         if (response) emit({ kind: 'final', type: 'text.ended', durability: 'durable', durable: true, text: response })
         const durationMs = Date.now() - turn.startedAt
         // 收口用本回合自己的通道：终态带着本回合身份发出，随后到达的旧回合事件不会被记到新回合
-        turnEvents.onTurnEnd({ ok, response, error, tokenCount: turn.tokens, durationMs, delegationText: allText && allText !== response ? allText : undefined })
+        turnEvents?.onTurnEnd({ ok, response, error, tokenCount: turn.tokens, durationMs, delegationText: allText && allText !== response ? allText : undefined })
         turn.resolve({ ok, response, error, tokenCount: turn.tokens, durationMs })
       }
       const handleEvent = async (value: unknown) => {
         const raw = jsonObject(value); const type = eventType(raw); const payload = payloadOf(raw); const sid = eventSession(raw, payload)
         const seq = eventSequence(raw, payload)
         cursor = Math.max(cursor, seq ?? cursor + 1)
-        if (sid && sid !== sessionId) return
+        // I03/I05 归属白名单：全局 SSE 流必须携带与当前 sessionId 严格匹配的归属字段才可推进空转预算或进入事件管道；
+        // 无 sessionID 帧（如 server.heartbeat / server.connected / global.*）与显式心跳帧绝不续命也不回落为 raw 事件
+        if (!sid) {
+          if (/heartbeat|ping/i.test(type)) {
+            if (active) turnMonitor?.noteHeartbeat(type)
+            turnEvents?.onHeartbeat?.()
+          }
+          return
+        }
+        if (sid !== sessionId) return
         const id = stringValue(raw.id ?? payload.eventId)
         if (id) { if (seen.has(id)) return; seen.add(id); if (seen.size > 5000) seen.delete(seen.values().next().value as string) }
         if (type === 'server.connected') return
+        if (/heartbeat|ping/i.test(type)) {
+          if (active) turnMonitor?.noteHeartbeat(type)
+          turnEvents?.onHeartbeat?.()
+          return
+        }
+        // 在途旧 /abort 排空隔离窗期间 turnEvents === undefined：丢弃全部旧回合迟到事件（error / text / tool / idle），绝不提前结算或污染新回合
+        if (!turnEvents) return
+        // 统一历史消息/分片归属过滤（前移至公共 handleEvent 入口，覆盖 message.updated / message.part.updated / message.part / message.part.delta 等）：
+        // 在活动续命（noteActivity / onTurnActivity）、文本累积及工具状态变更之前直接拒绝已知历史消息与旧 part 的 SSE 重放
+        const isMessageOrPartEvent =
+          type === 'message.updated' ||
+          type === 'message.part.updated' ||
+          type === 'message.part' ||
+          type === 'message.part.delta' ||
+          type === 'session.next.text.delta' ||
+          type === 'session.next.reasoning.delta' ||
+          type === 'session.next.tool.input.delta' ||
+          type === 'session.next.step.ended' ||
+          type === 'step-finish' ||
+          type === 'step_finish'
+        if (isMessageOrPartEvent) {
+          const infoObj = type === 'message.updated' ? jsonObject(payload.info ?? raw.info) : undefined
+          const partObj = jsonObject(payload.part ?? raw.part)
+          const eventMsgId = stringValue(
+            infoObj?.id ??
+            partObj.messageID ??
+            partObj.messageId ??
+            payload.messageID ??
+            payload.messageId ??
+            raw.messageID ??
+            raw.messageId
+          )
+          const eventPartId = stringValue(
+            partObj.id ??
+            payload.partID ??
+            payload.partId ??
+            raw.partID ??
+            raw.partId
+          )
+          if (eventMsgId && priorAssistantMessageIds.has(eventMsgId)) return
+          if (eventPartId && (priorPartIds.has(eventPartId) || guard.priorPartSignatures.has(eventPartId))) return
+          if (type === 'message.updated' && Array.isArray(payload.parts) && payload.parts.length > 0) {
+            const allPartsHistorical = payload.parts.every((item) => {
+              const p = jsonObject(item)
+              const pMid = stringValue(p.messageID ?? p.messageId)
+              const pId = stringValue(p.id)
+              return (!!pMid && priorAssistantMessageIds.has(pMid)) || (!!pId && (priorPartIds.has(pId) || guard.priorPartSignatures.has(pId)))
+            })
+            if (allPartsHistorical) return
+          }
+        }
         // 非增量压缩事件（如 session.compacted / compaction）：显式标记一次上下文压缩
         if (/(?:compaction|compacted)/i.test(type) && !type.endsWith('delta')) {
           turnEvents?.onContextUsage?.({ compactEvent: true })
         }
-        if (active) armIdleTimer()
-        turnEvents?.onHeartbeat?.()
+        if (active) turnMonitor?.noteActivity('attributed-message', type)
+        turnEvents?.onTurnActivity?.(type)
         if (type === 'permission.asked' || type === 'permission.ask') {
           const request = permissionRequest(payload); if (!request) return
           const choice = mode === 'yolo'
@@ -509,6 +748,10 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
           return
         }
         if (type === 'message.part.delta') {
+          const deltaMid = stringValue(payload.messageID ?? payload.messageId ?? raw.messageID ?? raw.messageId)
+          const deltaPid = stringValue(payload.partID ?? payload.partId ?? raw.partID ?? raw.partId)
+          if (deltaMid) active?.messageIds.add(deltaMid)
+          if (deltaPid) active?.partIds.add(deltaPid)
           const field = stringValue(payload.field).toLowerCase(); const delta = stringValue(payload.delta); if (!delta) return
           const mapped = field.includes('reason') ? 'reasoning.delta' : field.includes('compaction') ? 'compaction.delta' : field.includes('input') || field.includes('tool') ? 'tool.input.delta' : 'text.delta'
           if (mapped === 'text.delta' && active) active.text.set('__stream', (active.text.get('__stream') ?? '') + delta)
@@ -518,6 +761,8 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
           // assistant info 直报 providerID/modelID：更新活跃模型（供窗口上限命中与上报标注）
           const info = jsonObject(payload.info ?? raw.info)
           noteModel(stringValue(info.providerID ?? info.providerId), stringValue(info.modelID ?? info.modelId))
+          const mid = stringValue(info.id)
+          if (mid && stringValue(info.role) !== 'user') active?.messageIds.add(mid)
         }
         if (type === 'message.updated' && Array.isArray(payload.parts)) {
           for (const part of payload.parts) await handleEvent({ id: `part:${stringValue(jsonObject(part).id)}`, type: 'message.part.updated', properties: { sessionID: sessionId, part } })
@@ -525,6 +770,10 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
         }
         const part = jsonObject(payload.part ?? raw.part); const partType = stringValue(part.type)
         if (type === 'message.part.updated' || type === 'message.part' || (type === 'message.part.delta' && Object.keys(part).length)) {
+          const partMid = stringValue(part.messageID ?? part.messageId ?? payload.messageID ?? payload.messageId)
+          const partId = stringValue(part.id ?? payload.partID ?? payload.partId)
+          if (partMid) active?.messageIds.add(partMid)
+          if (partId) active?.partIds.add(partId)
           if (partType === 'text' && typeof part.text === 'string') {
             const id = stringValue(part.id, `text-${active?.text.size ?? 0}`); const previous = active?.text.get(id) ?? ''; active?.text.set(id, part.text)
             if (part.text.length > previous.length && part.text.startsWith(previous)) emit({ kind: 'text', type: 'text.delta', durability: 'live', durable: false, text: part.text.slice(previous.length) })
@@ -598,75 +847,188 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
       // net; discovered parts go through handleEvent, so replay/idempotency
       // and durable/live classification remain identical.
       const poll = (async () => {
-        const delivered = new Map<string, string>()
+        const delivered = new Map<string, string>(guard.priorPartSignatures)
         while (!abort.signal.aborted && !closed) {
           try {
+            // 发起轮询前捕获当前回合实例与代次：无活跃回合、尚未发 prompt 或处于 /abort 排空隔离窗期间绝不发起用于结算的轮询；
+            // 每次异步返回、逐条投递及合成 idle 前均复检归属，杜绝跨窗轮询把旧回合回复判成新回合成功
+            const pollTurn = active
+            const pollGen = turnGeneration
+            const stillSameTurn = () =>
+              !abort.signal.aborted &&
+              !closed &&
+              turnGeneration === pollGen &&
+              !!pollTurn &&
+              active === pollTurn &&
+              !pollTurn.ended &&
+              pollTurn.promptSent &&
+              !!turnEvents &&
+              inFlightAborts.size === 0
+            if (!stillSameTurn()) {
+              await new Promise((resolve) => setTimeout(resolve, 250))
+              continue
+            }
             // Session ids are globally addressable. Prefer an unscoped read:
             // some versions pin sessions to the server project and block or
             // ignore a mismatching directory query on the message endpoint.
             let messages = await client.messages(sessionId, '')
-            if (!messages.length && directory) messages = await client.messages(sessionId, directory)
-            const turn = active
-            if (turn) {
-              let latestCompleted: string | undefined
-              let latestCreated = -Infinity
-              for (const item of messages) {
-                const message = jsonObject(item)
-                const info = jsonObject(message.info ?? message)
-                if (stringValue(info.role) !== 'assistant') continue
-                noteModel(stringValue(info.providerID ?? info.providerId), stringValue(info.modelID ?? info.modelId))
-                const created = numberValue(info.time && jsonObject(info.time).created)
-                if (created !== undefined && created + 1000 < turn.startedAt) continue
-                const parts = Array.isArray(message.parts) ? message.parts : []
-                const hasText = parts.some((part) => stringValue(jsonObject(part).type) === 'text' && !!stringValue(jsonObject(part).text))
-                if (hasText && info.time && jsonObject(info.time).completed !== undefined && (created ?? 0) >= latestCreated) { latestCreated = created ?? 0; latestCompleted = stringValue(info.id) }
-                for (const part of parts) {
-                  const id = stringValue(jsonObject(part).id)
-                  if (!id) continue
-                  let signature = ''
-                  try { signature = JSON.stringify(part) } catch { signature = String(jsonObject(part).type) }
-                  if (delivered.get(id) === signature) continue
-                  delivered.set(id, signature)
-                  await handleEvent({ id: `poll:${id}`, type: 'message.part.updated', properties: { sessionID: sessionId, part } })
-                }
+            if (!stillSameTurn()) { await new Promise((resolve) => setTimeout(resolve, 250)); continue }
+            if (!messages.length && directory) {
+              messages = await client.messages(sessionId, directory)
+              if (!stillSameTurn()) { await new Promise((resolve) => setTimeout(resolve, 250)); continue }
+            }
+            const hasPriorHistory = isResumedSession || pollGen > 1 || priorAssistantMessageIds.size > 0 || guard.lastTurnEndedAt !== undefined
+            let latestCompleted: string | undefined
+            let latestCreated = -Infinity
+            for (const item of messages) {
+              if (!stillSameTurn()) break
+              const message = jsonObject(item)
+              const info = jsonObject(message.info ?? message)
+              if (stringValue(info.role) !== 'assistant') continue
+              const msgId = stringValue(info.id)
+              if (msgId && priorAssistantMessageIds.has(msgId)) continue
+              const timeObj = info.time ? jsonObject(info.time) : undefined
+              const created = numberValue(timeObj?.created)
+              const completed = numberValue(timeObj?.completed)
+              // 历史消息归属收紧：区分「全新会话首轮」与「续聊/恢复已有会话」——
+              // 恢复会话（resumeSessionId/fork）或续聊（pollGen > 1）均严禁享受 1000ms 向后容差，
+              // 且结合恢复前服务端消息 ID 快照（priorAssistantMessageIds）防止服务端时钟略快时误吞旧回复
+              const staleByTime =
+                (completed !== undefined && (completed < pollTurn!.startedAt || (hasPriorHistory && guard.lastTurnEndedAt !== undefined && completed <= guard.lastTurnEndedAt))) ||
+                (hasPriorHistory
+                  ? ((created !== undefined && created < pollTurn!.startedAt) || (created === undefined && completed === undefined && (!msgId || !pollTurn!.messageIds.has(msgId))))
+                  : (created !== undefined && created + 1000 < pollTurn!.startedAt))
+              if (staleByTime) {
+                if (msgId) priorAssistantMessageIds.add(msgId)
+                continue
               }
-              if (latestCompleted) await handleEvent({ id: `poll:idle:${latestCompleted}`, type: 'session.idle', properties: { sessionID: sessionId } })
+              noteModel(stringValue(info.providerID ?? info.providerId), stringValue(info.modelID ?? info.modelId))
+              if (msgId) pollTurn!.messageIds.add(msgId)
+              const parts = Array.isArray(message.parts) ? message.parts : []
+              const hasText = parts.some((part) => stringValue(jsonObject(part).type) === 'text' && !!stringValue(jsonObject(part).text))
+              if (hasText && completed !== undefined && (created ?? 0) >= latestCreated) { latestCreated = created ?? 0; latestCompleted = msgId }
+              for (const part of parts) {
+                if (!stillSameTurn()) break
+                const id = stringValue(jsonObject(part).id)
+                if (!id) continue
+                let signature = ''
+                try { signature = JSON.stringify(part) } catch { signature = String(jsonObject(part).type) }
+                if (delivered.get(id) === signature || guard.priorPartSignatures.get(id) === signature || priorPartIds.has(id)) continue
+                delivered.set(id, signature)
+                await handleEvent({ id: `poll:${id}`, type: 'message.part.updated', properties: { sessionID: sessionId, part } })
+              }
+            }
+            if (latestCompleted && stillSameTurn()) {
+              await handleEvent({ id: `poll:idle:${latestCompleted}`, type: 'session.idle', properties: { sessionID: sessionId } })
             }
           } catch {}
           await new Promise((resolve) => setTimeout(resolve, 250))
         }
       })()
+      const snapshotPriorMessages = async () => {
+        try {
+          let existing = await client.messages(sessionId, '')
+          if (!existing.length && directory) existing = await client.messages(sessionId, directory)
+          for (const item of existing) {
+            const message = jsonObject(item)
+            const info = jsonObject(message.info ?? message)
+            const msgId = stringValue(info.id)
+            // 本轮 prompt 尚未发出，恢复前已存在的全部服务端消息与分片均属历史回合
+            if (msgId) priorAssistantMessageIds.add(msgId)
+            const parts = Array.isArray(message.parts) ? message.parts : []
+            for (const part of parts) {
+              const pid = stringValue(jsonObject(part).id)
+              if (!pid) continue
+              priorPartIds.add(pid)
+              let sig = ''
+              try { sig = JSON.stringify(part) } catch { sig = String(jsonObject(part).type) }
+              guard.priorPartSignatures.set(pid, sig)
+            }
+          }
+        } catch {}
+      }
+      const abortErrorForPrePrompt = (generation: number): string | undefined => {
+        if (guard.abortPoisonError) return guard.abortPoisonError
+        if (closed) return 'OpenCode session is closed'
+        if (turnGeneration !== generation) return 'OpenCode turn superseded'
+        if (stoppedGeneration >= generation) return 'OpenCode session interrupted'
+        if (inFlightAborts.size > 0) return 'OpenCode session abort still in flight'
+        return undefined
+      }
       const runTurn = async (content: string, stamp?: BackendTurnStamp, turnIdleTimeoutMs = idleTimeoutMs) => {
         if (closed) throw new Error('OpenCode session is closed')
+        if (guard.abortPoisonError) return { ok: false, response: '', error: guard.abortPoisonError }
         if (active && !active.ended) finish(false, 'OpenCode turn superseded')
-        // 新回合先立新通道：旧通道连同身份作废，旧回合的迟到事件带不回新回合
+        // 新回合先占代次并隔离事件归属（turnEvents = undefined, active = undefined），
+        // 等全部在途会话级 /abort（含并发 stop / 超时 / onLaunch.stop / 跨实例原会话在途 abort）排空后再开放新回合通道与发送 prompt，
+        // 避免等待期内旧回合迟到 session.error 或 text+idle 污染/提前结算 B
         const generation = ++turnGeneration
-        if (idleTimer) clearTimeout(idleTimer)
-        idleTimer = undefined
-        setTurn(stamp)
+        finishTurnMonitor('released', 'superseded')
+        turnEvents = undefined
+        active = undefined
         turnIdleTimeout = turnIdleTimeoutMs
         activeTools.clear()
         anonymousTools = 0
         textAfterToolStart = false
-        const result = new Promise<{ ok: boolean; response: string; error?: string; tokenCount?: number; durationMs?: number }>((resolve) => { active = { startedAt: Date.now(), text: new Map(), reasoning: new Map(), resolve, ended: false } })
+        if (inFlightAborts.size > 0) {
+          await waitForPendingAborts()
+        }
+        const preSnapshotErr = abortErrorForPrePrompt(generation)
+        if (preSnapshotErr) {
+          return { ok: false, response: '', error: preSnapshotErr }
+        }
+        // 恢复已有远端会话的首回合在发送 prompt 前抓取服务端已有消息 ID 快照，
+        // 即使远端时钟略快（completed > 本地 now）也绝不把历史消息误判为本轮新回复
+        if (isResumedSession && generation === 1) {
+          await snapshotPriorMessages()
+          // 快照异步期间可能新增了在途 /abort（如 onLaunch.stop 或跨实例中断），必须重新排空并执行发送前最终门禁
+          if (inFlightAborts.size > 0) {
+            await waitForPendingAborts()
+          }
+          const postSnapshotErr = abortErrorForPrePrompt(generation)
+          if (postSnapshotErr) {
+            return { ok: false, response: '', error: postSnapshotErr }
+          }
+        }
+        setTurn(stamp)
+        let currentTurn!: ActiveTurn
+        const result = new Promise<{ ok: boolean; response: string; error?: string; tokenCount?: number; durationMs?: number }>((resolve) => {
+          currentTurn = { startedAt: Date.now(), text: new Map(), reasoning: new Map(), messageIds: new Set(), partIds: new Set(), promptSent: true, resolve, ended: false }
+          active = currentTurn
+        })
         try { await client.prompt(sessionId, directory, content, model) }
         catch (error) {
           if (turnGeneration === generation) {
-            if (idleTimer) clearTimeout(idleTimer)
-            idleTimer = undefined
-            active?.resolve({ ok: false, response: '', error: error instanceof Error ? error.message : String(error) })
-            active = undefined
+            finishTurnMonitor('released', 'disposed')
+            if (!currentTurn.ended) {
+              currentTurn.ended = true
+              currentTurn.resolve({ ok: false, response: '', error: error instanceof Error ? error.message : String(error) })
+            }
+            if (active === currentTurn) active = undefined
           }
           return result
         }
-        if (turnGeneration === generation) armIdleTimer()
+        if (turnGeneration === generation && !currentTurn.ended) startTurnIdleMonitor(generation)
         try { return await result } finally {
-          if (turnGeneration === generation) { if (idleTimer) clearTimeout(idleTimer); idleTimer = undefined }
+          if (turnGeneration === generation) finishTurnMonitor('released', 'disposed')
         }
       }
-      rawEvents.onLaunch?.({ stop: () => client.interrupt(sessionId, directory) })
+      rawEvents.onLaunch?.({
+        stop: async () => {
+          const myGen = Math.max(1, turnGeneration)
+          stoppedGeneration = Math.max(stoppedGeneration, myGen)
+          const targetTurn = active
+          const interruptP = requestAbort()
+          try { await interruptP }
+          finally {
+            if (turnGeneration === myGen && targetTurn && active === targetTurn) {
+              finish(false, 'OpenCode session interrupted')
+            }
+          }
+        }
+      })
       const first = await runTurn(prompt, turn)
-      if (!first.ok) { abort.abort(); throw new Error(first.error || 'OpenCode server turn failed') }
+      if (!first.ok) { closed = true; abort.abort(); throw new Error(first.error || 'OpenCode server turn failed') }
       let deleted = false
       const disconnect = async () => {
         if (closed) return
@@ -684,9 +1046,21 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
           return { ok: true, contextUsage: { compactEvent: true as const } }
         },
         async send(content, stamp, opts) { const result = await runTurn(content, stamp, opts?.idleTimeoutMs); if (!result.ok) throw new Error(result.error || 'OpenCode server turn failed') },
-        async stop() { try { await client.interrupt(sessionId, directory) } finally { finish(false, 'OpenCode session interrupted') } },
+        async stop() {
+          const myGen = turnGeneration
+          stoppedGeneration = Math.max(stoppedGeneration, myGen)
+          const targetTurn = active
+          const interruptP = requestAbort()
+          try { await interruptP }
+          finally {
+            // 仅在仍属发起 stop 的原回合代次与实例时本地收口，防止延迟返回的旧 /abort 误杀后继回合
+            if (turnGeneration === myGen && targetTurn && active === targetTurn) {
+              finish(false, 'OpenCode session interrupted')
+            }
+          }
+        },
         detach: disconnect,
-        async close() { await disconnect(); if (!deleted) { await client.close(sessionId, directory); deleted = true } }
+        async close() { await disconnect(); if (!deleted) { await client.close(sessionId, directory); deleted = true; clearRemoteSessionGuard(guardKey, guard) } }
       }
       return session
     }

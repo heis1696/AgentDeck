@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -4114,14 +4114,15 @@ try {
             M4_CHILD_PID_FILE: childPidFile,
             AGENTDECK_BG_QUIET_MS: '60',
             AGENTDECK_BG_STALE_CAP_MS: '140',
-            AGENTDECK_BG_WAIT_CAP_MS: '350',
+            // waitTotalCapMs() 共用 AGENTDECK_BG_WAIT_CAP_MS：取 >=1100ms 给委派 waitForChildTasks 至少两轮轮询，避免 Windows git 探测抖动在 500ms 首轮误触 capped
+            AGENTDECK_BG_WAIT_CAP_MS: '1100',
             AGENTDECK_BG_KEEPALIVE_MS: '1000',
             AGENTDECK_BG_QUERY_POLL_MS: '60000'
           }, async () => {
             try {
               const leaderTask = store.create({ title: 'm4-del-leader', prompt: 'delegate then wait', workdir: dir, backend: 'zcode', agentId: 'ag_leader' })
               runner.enqueue(leaderTask)
-              await waitUntil('m4 delegate feedback post-turn', () => store.get(leaderTask.id)?.backgroundWait?.phase === 'post-turn', 6000)
+              await waitUntil('m4 delegate feedback post-turn', () => store.get(leaderTask.id)?.backgroundWait?.phase === 'post-turn', 6000, () => JSON.stringify({ status: store.get(leaderTask.id)?.status, error: store.get(leaderTask.id)?.error, bgWait: store.get(leaderTask.id)?.backgroundWait, rpcs: readRpcs().map((r) => r.method) }))
               childPid = Number(fsSyncForM4.readFileSync(childPidFile, 'utf8').trim())
               assert.equal(isPidAlive(childPid), true)
               await waitUntil('m4 delegate leader terminal', () => {
@@ -4200,14 +4201,14 @@ try {
             M4_CHILD_PID_FILE: childPidFile,
             AGENTDECK_BG_QUIET_MS: '60',
             AGENTDECK_BG_STALE_CAP_MS: '140',
-            AGENTDECK_BG_WAIT_CAP_MS: '320',
+            AGENTDECK_BG_WAIT_CAP_MS: '1100',
             AGENTDECK_BG_KEEPALIVE_MS: '1000',
             AGENTDECK_BG_QUERY_POLL_MS: '60000'
           }, async () => {
             try {
               const leaderTask = store.create({ title: 'm4-r3-del-eio', prompt: 'delegate then wait', workdir: dir, backend: 'zcode', agentId: 'ag_leader', issueId: 'iss_r3_eio' })
               runner.enqueue(leaderTask)
-              await waitUntil('m4 r3 delegate post-turn', () => store.get(leaderTask.id)?.backgroundWait?.phase === 'post-turn', 6000)
+              await waitUntil('m4 r3 delegate post-turn', () => store.get(leaderTask.id)?.backgroundWait?.phase === 'post-turn', 6000, () => JSON.stringify({ status: store.get(leaderTask.id)?.status, error: store.get(leaderTask.id)?.error, bgWait: store.get(leaderTask.id)?.backgroundWait, rpcs: readRpcs().map((r) => r.method) }))
               childPid = Number(fsSyncForM4.readFileSync(childPidFile, 'utf8').trim())
               assert.equal(isPidAlive(childPid), true)
               failNoteEvent = true
@@ -4293,7 +4294,7 @@ try {
             M4_CHILD_PID_FILE: childPidFile,
             AGENTDECK_BG_QUIET_MS: '60',
             AGENTDECK_BG_STALE_CAP_MS: '140',
-            AGENTDECK_BG_WAIT_CAP_MS: '320',
+            AGENTDECK_BG_WAIT_CAP_MS: '1100',
             AGENTDECK_BG_KEEPALIVE_MS: '1000',
             AGENTDECK_BG_QUERY_POLL_MS: '60000'
           }, async () => {
@@ -4310,7 +4311,7 @@ try {
                 return res
               }
               runner.enqueue(leaderTask)
-              await waitUntil('m4 r3 read-eio post-turn', () => origGet(leaderTask.id)?.backgroundWait?.phase === 'post-turn', 6000)
+              await waitUntil('m4 r3 read-eio post-turn', () => origGet(leaderTask.id)?.backgroundWait?.phase === 'post-turn', 6000, () => JSON.stringify({ status: origGet(leaderTask.id)?.status, error: origGet(leaderTask.id)?.error, bgWait: origGet(leaderTask.id)?.backgroundWait, rpcs: readRpcs().map((r) => r.method) }))
               childPid = Number(fsSyncForM4.readFileSync(childPidFile, 'utf8').trim())
               assert.equal(isPidAlive(childPid), true)
               await waitUntil('m4 r3 read-eio terminal', () => {
@@ -5260,7 +5261,7 @@ try {
           entryPoints: [path.resolve('src/main/backends/claude.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
           plugins: [makeMultiFileMutator('m4-claude-empty-list-keeps-cap', 'claude.ts', [
             ["              // 幂等守卫：重复收到空列表时绝不重置已有排水锚点与注入时钟，防止反复空列表延长原总预算截止点\n              const ctrl = bgWaitController\n              bgWaitController = undefined", "              // 幂等守卫：重复收到空列表时绝不重置已有排水锚点与注入时钟，防止反复空列表延长原总预算截止点\n              const ctrl = undefined"],
-            ["        onCapped: () => {\n          if (settled || !bgWaiting || bgTasks.size === 0) return", "        onCapped: () => {\n          if (settled || !bgWaiting) return"]
+            ["        onCapped: () => {\n          if (settled || !bgWaiting) return\n          if (bgTasks.size === 0) {\n            // 兜底防线：台账已空时触顶绝不得静默吞掉导致 CLI/宿主看门狗永久冻结\n            exitBgWait('released')\n            finishWithLatest(false)\n            return\n          }", "        onCapped: () => {\n          if (settled || !bgWaiting) return"]
           ])]
         })
         const mutClaude = (await import(pathToFileURL(out).href)).default
@@ -8270,6 +8271,3599 @@ try {
         console.log(`MUTATION ${mut.id} -> ${mut.suite}`)
       }
       }
+
+      // =========================================================================
+      // M6 回合层交权运行路径回归与真实源码变异红证（§11.2 / §13 M6 / I03 / I05 / I09 / I11 / I13 / I14）
+      // =========================================================================
+      {
+      const flushMicrotasks = async (n = 12) => {
+        for (let i = 0; i < n; i++) await Promise.resolve()
+      }
+      const m6KernelOut = path.join(temp, 'm6-execution-kernel.cjs')
+      const m6TurnEventsOut = path.join(temp, 'm6-turn-events.cjs')
+      const m6EventPumpOut = path.join(temp, 'm6-event-pump.cjs')
+      const m6RouterOut = path.join(temp, 'm6-router.cjs')
+      const m6CliCommonOut = path.join(temp, 'm6-cli-common.cjs')
+      const m6TurnSettleOut = path.join(temp, 'm6-turn-settle-monitor.cjs')
+      const m6ZcodeOut = path.join(temp, 'm6-zcode.cjs')
+      const m6ClaudeOut = path.join(temp, 'm6-claude.cjs')
+      const m6OpencodeOut = path.join(temp, 'm6-opencode-server.cjs')
+      const m6BgObsOut = path.join(temp, 'm6-bg-observer.cjs')
+      const m6AgyOut = path.join(temp, 'm6-agy.cjs')
+      await Promise.all([
+        build({ entryPoints: [path.resolve('src/main/execution/execution-kernel.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: m6KernelOut, logLevel: 'silent' }),
+        build({ entryPoints: [path.resolve('src/main/execution/turn-events.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: m6TurnEventsOut, logLevel: 'silent' }),
+        build({ entryPoints: [path.resolve('src/main/execution/event-pump.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: m6EventPumpOut, logLevel: 'silent' }),
+        build({ entryPoints: [path.resolve('src/main/execution/session-turn-router.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: m6RouterOut, logLevel: 'silent' }),
+        build({ entryPoints: [path.resolve('src/main/backends/cli-common.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: m6CliCommonOut, logLevel: 'silent' }),
+        build({ entryPoints: [path.resolve('src/main/execution/turn-settle-monitor.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: m6TurnSettleOut, logLevel: 'silent' }),
+        build({ entryPoints: [path.resolve('src/main/backends/zcode.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: m6ZcodeOut, logLevel: 'silent' }),
+        build({ entryPoints: [path.resolve('src/main/backends/claude.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: m6ClaudeOut, logLevel: 'silent' }),
+        build({ entryPoints: [path.resolve('src/main/backends/agy.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: m6AgyOut, logLevel: 'silent' }),
+        build({ entryPoints: [path.resolve('src/main/backends/opencode-server.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: m6OpencodeOut, logLevel: 'silent' }),
+        build({ entryPoints: [path.resolve('src/main/execution/background-observer.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: m6BgObsOut, logLevel: 'silent' })
+      ])
+      const m6KernelMod = (await import(pathToFileURL(m6KernelOut).href)).default
+      const m6TurnEventsMod = (await import(pathToFileURL(m6TurnEventsOut).href)).default
+      const m6EventPumpMod = (await import(pathToFileURL(m6EventPumpOut).href)).default
+      const m6RouterMod = (await import(pathToFileURL(m6RouterOut).href)).default
+      const m6CliCommonMod = (await import(pathToFileURL(m6CliCommonOut).href)).default
+      const m6TurnSettleMod = (await import(pathToFileURL(m6TurnSettleOut).href)).default
+      const m6ZcodeMod = (await import(pathToFileURL(m6ZcodeOut).href)).default
+      const m6ClaudeMod = (await import(pathToFileURL(m6ClaudeOut).href)).default
+      const m6AgyMod = (await import(pathToFileURL(m6AgyOut).href)).default
+      const m6OpencodeMod = (await import(pathToFileURL(m6OpencodeOut).href)).default
+      const m6BgObsMod = (await import(pathToFileURL(m6BgObsOut).href)).default
+
+      // M6-1（§11.2 / I09 / I13）：拆解 releaseWaiter(cause) 与 expireByIdleBudget()——
+      // 正常排队零中断、立即发送(superseded)与主动停止(user-stop)原因不同且零虚假超时/零 onFire、真超时落 kind:'monitor'
+      const runM6I09SplitReleaseVsExpire = async (RunnerCtor = TaskRunner) => {
+        const prevIdle = process.env.AGENTDECK_TURN_IDLE_MS
+        const prevCap = process.env.AGENTDECK_TURN_TOTAL_CAP_MS
+        delete process.env.AGENTDECK_TURN_TOTAL_CAP_MS
+        process.env.AGENTDECK_TURN_IDLE_MS = '220'
+        const dir = await mkdtemp(path.join(temp, 'm6-i09-'))
+        try {
+          const store = new TaskStore(dir)
+          const emitters = []
+          const stops = []
+          const backend = {
+            id: 'm6-i09', label: 'm6-i09', supportsResume: true,
+            async probe() { return { ok: true, detail: '' } },
+            async start({ prompt, events: raw, turn }) {
+              let active = turn
+              const idx = emitters.length
+              const ctrl = {
+                prompt,
+                finish: (text) => {
+                  raw.onEvent({ ts: Date.now(), kind: 'final', text }, active)
+                  raw.onTurnEnd({ ok: true, response: text }, active)
+                }
+              }
+              emitters.push(ctrl)
+              return {
+                sessionId: `m6_sess_${idx}`,
+                turnScoped: true,
+                async send(content, nextTurn) { active = nextTurn; ctrl.prompt = content },
+                async stop() { stops.push(idx) },
+                async close() {},
+                async detach() {}
+              }
+            }
+          }
+          const mgr = new clean.MonitorManager({
+            clock: clean.createSystemMonitorClock(),
+            hostInstanceId: 'm6-i09-host',
+            mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'enforce', 'tool-call': 'enforce' } }
+          })
+          const runner = new RunnerCtor(store, new Map([[backend.id, backend]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }), undefined, { monitorManager: mgr })
+          let fireCount = 0
+          const origSentinel = runner.kernel.idleSentinel.bind(runner.kernel)
+          runner.kernel.idleSentinel = (id, onFire) => origSentinel(id, (budget) => { fireCount++; onFire?.(budget) })
+          try {
+            // 1) 正常排队不打断执行（I09）
+            const tQueue = store.create({ title: 'm6-queue', prompt: 'p1', workdir: dir, backend: backend.id })
+            runner.enqueue(tQueue)
+            await waitUntil('m6-queue started', () => emitters.length === 1 && store.get(tQueue.id)?.sessionId)
+            const queued = await runner.enqueuePendingFollowUp(tQueue.id, 'queued-next')
+            assert.equal(queued.ok && queued.queued, true, 'M6-I09 正常排队应入队')
+            const openTurnBefore = mgr.list('turn').find((s) => s.identity.taskId === tQueue.id && s.lifecycle === 'open')
+            assert.ok(openTurnBefore, 'M6-I09 正常排队不得中断在途 turn 监测')
+            assert.equal(fireCount, 0, 'M6-I09 正常排队不得触发 onFire')
+            emitters[0].finish('p1-done')
+            await waitUntil('m6-queue drained', () => emitters[0].prompt === 'queued-next')
+            emitters[0].finish('queued-done')
+            await waitUntil('m6-queue done', () => store.get(tQueue.id)?.status === 'done' && runner.isIdle())
+            assert.equal(mgr.activeOwnerCount(), 0, 'M6-I09 排队完成后 activeOwnerCount 必归零')
+
+            // 2) 立即发送（sendFollowUpNow）→ releaseWaiter('superseded')：零 onFire、零虚假超时、时间线落 superseded
+            fireCount = 0
+            process.env.AGENTDECK_TURN_IDLE_MS = '5000'
+            const tNow = store.create({ title: 'm6-sendnow', prompt: 'run-slow', workdir: dir, backend: backend.id })
+            runner.enqueue(tNow)
+            await waitUntil('m6-sendnow started', () => emitters.length === 2 && store.get(tNow.id)?.sessionId)
+            const resNow = await runner.sendFollowUpNow(tNow.id, { content: 'urgent-override' })
+            assert.equal(resNow.ok && resNow.interrupted, true, 'M6-I09 立即发送应成功中断并续聊')
+            assert.equal(fireCount, 0, 'M6-I09-CancelNoFalseTimeout 违例：立即发送借道 expire 误调了 onFire')
+            const nowMonitors = mgr.list('turn').filter((s) => s.identity.taskId === tNow.id && s.lifecycle === 'ended')
+            const supersededEnd = nowMonitors.find((s) => s.end?.exit === 'released' && s.end?.reasonCode === 'superseded')
+            assert.ok(supersededEnd, 'M6-I09-DistinctReleaseCause 违例：立即发送旧回合必须以 released/superseded 结束')
+            assert.equal(nowMonitors.some((s) => s.end?.exit === 'idle-expired'), false, 'M6-I09-CancelNoFalseTimeout 违例：立即发送绝不得产生 idle-expired')
+            const nowEvents = store.readEvents(tNow.id, 0, Number.MAX_SAFE_INTEGER)
+            assert.equal(nowEvents.some((e) => e.kind === 'monitor' && e.data?.reasonCode === 'superseded'), true, 'M6-I09-DistinctReleaseCause 违例：时间线必须落 superseded monitor 事件')
+            assert.equal(nowEvents.some((e) => (e.text ?? '').includes('回合超时')), false, 'M6-I09-CancelNoFalseTimeout 违例：立即发送不得写入回合超时文案')
+            await waitUntil('m6-sendnow replacement', () => emitters.length === 3)
+            emitters[2].finish('urgent-done')
+            await waitUntil('m6-sendnow done', () => store.get(tNow.id)?.status === 'done' && runner.isIdle())
+
+            // 3) 主动停止（cancel）→ releaseWaiter('user-stop')：零 onFire、与 superseded 原因严格区分
+            fireCount = 0
+            const tStop = store.create({ title: 'm6-stop', prompt: 'run-stop', workdir: dir, backend: backend.id })
+            runner.enqueue(tStop)
+            await waitUntil('m6-stop started', () => emitters.length === 4 && store.get(tStop.id)?.sessionId)
+            const stopRes = await runner.cancel(tStop.id)
+            assert.equal(stopRes.ok, true)
+            assert.equal(fireCount, 0, 'M6-I09-CancelNoFalseTimeout 违例：主动停止借道 expire 误调了 onFire')
+            const stopMonitors = mgr.list('turn').filter((s) => s.identity.taskId === tStop.id && s.lifecycle === 'ended')
+            const userStopEnd = stopMonitors.find((s) => s.end?.exit === 'released' && s.end?.reasonCode === 'user-stop')
+            assert.ok(userStopEnd, 'M6-I09-DistinctReleaseCause 违例：主动停止必须以 released/user-stop 结束')
+            assert.equal(stopMonitors.some((s) => s.end?.exit === 'idle-expired'), false, 'M6-I09-CancelNoFalseTimeout 违例：主动停止绝不得产生 idle-expired')
+            assert.equal(store.readEvents(tStop.id, 0, Number.MAX_SAFE_INTEGER).some((e) => e.kind === 'monitor' && e.data?.reasonCode === 'user-stop'), true, 'M6-I09-DistinctReleaseCause 违例：时间线必须落 user-stop monitor 事件')
+            await waitUntil('m6-stop idle', () => runner.isIdle())
+
+            // 4) 真正空转超时 → expireByIdleBudget()：onFire===1、MonitorEnd 为 idle-expired、时间线落 kind:'monitor'
+            fireCount = 0
+            process.env.AGENTDECK_TURN_IDLE_MS = '120'
+            const tExpire = store.create({ title: 'm6-expire', prompt: 'hang-turn', workdir: dir, backend: backend.id })
+            runner.enqueue(tExpire)
+            await waitUntil('m6-expire failed', () => store.get(tExpire.id)?.status === 'failed' && runner.isIdle())
+            assert.equal(fireCount, 1, 'M6-I09 真正空转超时必须调用一次 onFire')
+            assert.equal(store.get(tExpire.id)?.failure?.code, 'timeout')
+            const expireMon = mgr.list('turn').find((s) => s.identity.taskId === tExpire.id && s.end?.exit === 'idle-expired')
+            assert.ok(expireMon, 'M6-I09 真正空转超时必须以 idle-expired 结束')
+            assert.equal(store.readEvents(tExpire.id, 0, Number.MAX_SAFE_INTEGER).some((e) => e.kind === 'monitor' && e.data?.exit === 'idle-expired'), true, 'M6-I09 回合空转判死必须落 kind:monitor 结构化事件（§19.1）')
+            assert.equal(mgr.activeOwnerCount(), 0)
+          } finally {
+            await runner.shutdown()
+            mgr.dispose('shutdown')
+          }
+        } finally {
+          if (prevIdle === undefined) delete process.env.AGENTDECK_TURN_IDLE_MS
+          else process.env.AGENTDECK_TURN_IDLE_MS = prevIdle
+          if (prevCap === undefined) delete process.env.AGENTDECK_TURN_TOTAL_CAP_MS
+          else process.env.AGENTDECK_TURN_TOTAL_CAP_MS = prevCap
+          await rm(dir, { recursive: true, force: true }).catch(() => {})
+        }
+      }
+      await runM6I09SplitReleaseVsExpire()
+      console.log('PASS m6-i09-split-release-waiter-vs-expire')
+
+      // M6-2（I03 / I05 / §5.4 / §19.2）：平台心跳与 ZCode process/resourceSample 绝不续命回合预算或绝对上限；
+      // 真实进展可跨过空转预算但受 totalMs 绝对总上限约束（pause 冻结、resume 顺延）；post-turn 后台等待自动暂停看门狗不被误杀
+      const runM6I03I05HeartbeatAndTotalCap = async ({ RunnerCtor = TaskRunner, ZcodeMod = m6ZcodeMod } = {}) => {
+        const prevIdle = process.env.AGENTDECK_TURN_IDLE_MS
+        const prevTotal = process.env.AGENTDECK_TURN_TOTAL_CAP_MS
+        const prevTurnCap = process.env.AGENTDECK_TURN_CAP_MS
+        const prevBgCap = process.env.AGENTDECK_BG_WAIT_CAP_MS
+        const dir = await mkdtemp(path.join(temp, 'm6-i03-i05-'))
+        try {
+          const store = new TaskStore(dir)
+          const mgr = new clean.MonitorManager({
+            clock: clean.createSystemMonitorClock(),
+            hostInstanceId: 'm6-i03-host',
+            mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'enforce', 'tool-call': 'enforce' } }
+          })
+          // 1) 纯 onHeartbeat() 绝不续命空转看门狗
+          const hbBackend = {
+            id: 'm6-hb-only', label: 'hb-only', supportsResume: false,
+            async probe() { return { ok: true, detail: '' } },
+            async start({ events: raw, turn }) {
+              const t = setInterval(() => raw.onHeartbeat?.(turn), 30)
+              return {
+                sessionId: 'hb_only_sess', turnScoped: true,
+                async send() {},
+                async stop() { clearInterval(t) },
+                async close() { clearInterval(t) }
+              }
+            }
+          }
+          // 2) 持续有归属进展（onTurnActivity）可跨过 idleMs，但撞到 totalMs 绝对总上限必须 capped
+          const activeBackend = {
+            id: 'm6-active-cap', label: 'active-cap', supportsResume: false,
+            async probe() { return { ok: true, detail: '' } },
+            async start({ events: raw, turn }) {
+              const t = setInterval(() => raw.onTurnActivity?.('thinking', turn), 35)
+              return {
+                sessionId: 'active_cap_sess', turnScoped: true,
+                async send() {},
+                async stop() { clearInterval(t) },
+                async close() { clearInterval(t) }
+              }
+            }
+          }
+          // 3) 模拟 post-turn 后台等待（零 onHeartbeat，等待 > 3 倍 turnBudgetMs）验证 pauseWatchdog 冻结回合看门狗不被误杀
+          const postTurnBackend = {
+            id: 'm6-postturn-pause', label: 'postturn-pause', supportsResume: false,
+            async probe() { return { ok: true, detail: '' } },
+            async start({ events: raw, turn }) {
+              let bgCtrl
+              setTimeout(() => {
+                raw.onBackgroundWait?.({
+                  since: Date.now(), canCompleteNow: true, phase: 'post-turn',
+                  tasks: [{ taskId: 'bg_pause_1', label: 'long-bg', kind: 'bash', startedAt: Date.now(), lastActivityAt: Date.now() }]
+                }, turn)
+                bgCtrl = raw.onBackgroundWaitStart?.({
+                  since: Date.now(),
+                  totalMs: 60_000,
+                  tasks: () => [{ taskId: 'bg_pause_1', label: 'long-bg', kind: 'bash', startedAt: Date.now(), lastActivityAt: Date.now() }],
+                  onCapped: () => {}
+                }, turn)
+              }, 20)
+              setTimeout(() => {
+                bgCtrl?.finish('settled')
+                raw.onBackgroundWait?.(null, turn)
+                raw.onEvent({ ts: Date.now(), kind: 'final', text: 'POST-TURN-SURVIVED' }, turn)
+                raw.onTurnEnd({ ok: true, response: 'POST-TURN-SURVIVED' }, turn)
+              }, 420)
+              return { sessionId: 'pt_sess', turnScoped: true, async send() {}, async stop() { bgCtrl?.finish('released', 'user-stop') }, async close() {} }
+            }
+          }
+          const zcodeFixture = path.resolve('scripts/fixtures/fake-zcode-app-server-inturn.mjs')
+          const zcodeLog = path.join(dir, 'zcode-req.log')
+          const zcodeControl = path.join(dir, 'zcode-ctrl')
+          process.env.INTURN_REQUEST_LOG = zcodeLog
+          process.env.INTURN_CONTROL = zcodeControl
+          process.env.INTURN_LATE = '0'
+          process.env.INTURN_MODE = 'samples'
+          const zcodeBackend = ZcodeMod.createZcodeBackend(() => ({ nodePath: process.execPath, zcodePath: zcodeFixture }))
+
+          const runner = new RunnerCtor(store, new Map([
+            [hbBackend.id, hbBackend],
+            [activeBackend.id, activeBackend],
+            [postTurnBackend.id, postTurnBackend],
+            ['zcode', zcodeBackend]
+          ]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }), undefined, { monitorManager: mgr })
+          try {
+            // 1) 纯 onHeartbeat() → 绝不续命
+            delete process.env.AGENTDECK_TURN_TOTAL_CAP_MS
+            process.env.AGENTDECK_TURN_IDLE_MS = '160'
+            const tHb = store.create({ title: 'm6-hb', prompt: 'hb', workdir: dir, backend: hbBackend.id })
+            runner.enqueue(tHb)
+            const hbSettled = await Promise.race([
+              waitUntil('m6-hb timeout', () => store.get(tHb.id)?.status !== 'running' && runner.isIdle(), 1200).then(() => true, () => false),
+              sleep(700).then(() => false)
+            ])
+            assert.equal(hbSettled, true, 'M6-I05-HeartbeatNoRenew 违例：纯 onHeartbeat 续命了回合看门狗导致未超时')
+            assert.equal(store.get(tHb.id)?.status, 'failed', 'M6-I05-HeartbeatNoRenew 违例：纯心跳回合必须超时判败')
+            const hbMon = mgr.list('turn').find((s) => s.identity.taskId === tHb.id)
+            assert.ok(hbMon && hbMon.end?.exit === 'idle-expired', 'M6-I05-HeartbeatNoRenew 违例：纯心跳回合必须以 idle-expired 结束')
+
+            // 2) 持续进展撞上绝对总上限 totalMs → capped（且 pause 冻结、resume 顺延在内核假时钟直测）
+            process.env.AGENTDECK_TURN_IDLE_MS = '120'
+            process.env.AGENTDECK_TURN_TOTAL_CAP_MS = '260'
+            const tCap = store.create({ title: 'm6-total-cap', prompt: 'active', workdir: dir, backend: activeBackend.id })
+            runner.enqueue(tCap)
+            await waitUntil('m6-total-cap capped', () => store.get(tCap.id)?.status === 'failed' && runner.isIdle(), 2000)
+            const capMon = mgr.list('turn').find((s) => s.identity.taskId === tCap.id)
+            assert.equal(capMon?.end?.exit, 'capped', 'M6-I03-TotalCapAndPause 违例：持续进展触顶绝对总上限必须以 capped 结束')
+            assert.equal(capMon?.end?.reasonCode, 'total-cap')
+
+            // 假时钟验证 pauseWatchdog 冻结 totalMs、resumeWatchdog 顺延（§5.5 / §13 M4）
+            {
+              const fakeClock = clean.createManualMonitorClock()
+              const fakeMgr = new clean.MonitorManager({ clock: fakeClock, hostInstanceId: 'm6-pause-cap', mode: { default: 'enforce' } })
+              const k = new m6KernelMod.ExecutionKernel({
+                monitorManager: fakeMgr,
+                matches: () => true,
+                status: () => 'running',
+                taskSnapshot: () => ({ status: 'running' }),
+                turnBudgetMs: () => 50,
+                turnTotalCapMs: () => 100,
+                onSessionInstalled: () => {},
+                purgeTaskWorkflowState: () => {},
+                drainEvents: async () => true,
+                composeTurnEvents: () => ({ onEvent() {}, onTurnEnd() {} }),
+                retainRetiredSession: () => {},
+                registerOrphanLaunchCleanup: async () => {}
+              })
+              const s = k.idleSentinel('pause-cap')
+              let resolved = false
+              void s.timeout.then(() => { resolved = true })
+              fakeClock.advance(40)
+              k.touchWatchdog('pause-cap')
+              fakeClock.advance(40)
+              k.touchWatchdog('pause-cap')
+              k.pauseWatchdog('pause-cap', 'bg-wait')
+              fakeClock.advance(500)
+              await Promise.resolve()
+              assert.equal(resolved, false, 'M6-I03-TotalCapAndPause 违例：pauseWatchdog 期间必须冻结 totalMs')
+              k.resumeWatchdog('pause-cap', 'bg-wait')
+              fakeClock.advance(19)
+              await Promise.resolve()
+              assert.equal(resolved, false, 'M6-I03-TotalCapAndPause 违例：resumeWatchdog 必须顺延剩余 20ms totalMs')
+              fakeClock.advance(1)
+              const r = await s.timeout
+              assert.equal(r.ok, false)
+              assert.equal(r.error?.includes('总时长上限'), true, 'M6-I03-TotalCapAndPause 违例：恢复顺延后必须在精确总上限触顶')
+              fakeMgr.dispose('shutdown')
+            }
+
+            // 3) post-turn 后台等待零心跳 > 3 倍 turnBudgetMs 绝不被回合看门狗误杀
+            delete process.env.AGENTDECK_TURN_TOTAL_CAP_MS
+            process.env.AGENTDECK_TURN_IDLE_MS = '120'
+            const tPost = store.create({ title: 'm6-postturn', prompt: 'pt', workdir: dir, backend: postTurnBackend.id })
+            runner.enqueue(tPost)
+            await waitUntil('m6-postturn done', () => store.get(tPost.id)?.status !== 'running' && runner.isIdle(), 3000)
+            assert.equal(store.get(tPost.id)?.status, 'done', `M6-I05-PostTurnPauseNoKill 违例：post-turn 等待期回合看门狗未暂停导致误杀 (got ${store.get(tPost.id)?.status}: ${store.get(tPost.id)?.error})`)
+            assert.equal(store.get(tPost.id)?.result, 'POST-TURN-SURVIVED')
+
+            // 4) ZCode process/resourceSample 持续推送绝不续命宿主看门狗，且托管回合由宿主唯一裁决（200ms 适配器 cap 不得抢跑）
+            process.env.AGENTDECK_TURN_CAP_MS = '200'
+            process.env.AGENTDECK_TURN_IDLE_MS = '320'
+            process.env.AGENTDECK_BG_WAIT_CAP_MS = '5000'
+            const tZcode = store.create({ title: 'm6-zcode-sample', prompt: 'INITIAL', workdir: dir, backend: 'zcode' })
+            runner.enqueue(tZcode)
+            await waitUntil('m6-zcode initial done', () => store.get(tZcode.id)?.status === 'done' && runner.isIdle(), 8000)
+            const fu = await runner.followUp(tZcode.id, 'WAIT-IN-TURN', { wait: false })
+            assert.equal(fu.ok, true)
+            const zSettled = await Promise.race([
+              waitUntil('m6-zcode sample timeout', () => store.get(tZcode.id)?.status === 'failed' && runner.isIdle(), 3000).then(() => true, () => false),
+              sleep(2500).then(() => false)
+            ])
+            assert.equal(zSettled, true, 'M6-I05-ZcodeResourceSampleNoRenew 违例：process/resourceSample 续命了宿主回合看门狗')
+            assert.equal(store.get(tZcode.id)?.error?.includes('回合超时'), true, `M6-I05-ZcodeResourceSampleNoRenew 违例：托管 ZCode 应由宿主统一裁决超时而非适配器抢跑 (got ${store.get(tZcode.id)?.error})`)
+            assert.equal(mgr.list('turn').filter((s) => s.identity.taskId === tZcode.id && s.target.id.startsWith('adapter:')).length, 0, 'M6-RT-SingleAdjudicator 违例：托管 ZCode 不得开第二个 adapter:* owner')
+            assert.equal(mgr.activeOwnerCount(), 0)
+          } finally {
+            await runner.shutdown()
+            mgr.dispose('shutdown')
+          }
+        } finally {
+          if (prevIdle === undefined) delete process.env.AGENTDECK_TURN_IDLE_MS
+          else process.env.AGENTDECK_TURN_IDLE_MS = prevIdle
+          if (prevTotal === undefined) delete process.env.AGENTDECK_TURN_TOTAL_CAP_MS
+          else process.env.AGENTDECK_TURN_TOTAL_CAP_MS = prevTotal
+          if (prevTurnCap === undefined) delete process.env.AGENTDECK_TURN_CAP_MS
+          else process.env.AGENTDECK_TURN_CAP_MS = prevTurnCap
+          if (prevBgCap === undefined) delete process.env.AGENTDECK_BG_WAIT_CAP_MS
+          else process.env.AGENTDECK_BG_WAIT_CAP_MS = prevBgCap
+          delete process.env.INTURN_REQUEST_LOG
+          delete process.env.INTURN_CONTROL
+          delete process.env.INTURN_LATE
+          delete process.env.INTURN_MODE
+          await rm(dir, { recursive: true, force: true }).catch(() => {})
+        }
+      }
+      await runM6I03I05HeartbeatAndTotalCap()
+      console.log('PASS m6-i03-i05-heartbeat-and-total-cap')
+
+      // M6-3（I11 / §15 唯一延后项 usage-before-close 正式闭环）：
+      // ① createTurnEvents 终态四步顺序（① 批提交落盘 usage→final → ② router.closeTurn → ③ onTurnEnd → ④ resolveResume）
+      // ② 真实 ZCode 适配器 usage 必须在 handleTurnEnd 关门之前发出并完整落盘
+      const runM6I11UsageBeforeClose = async ({ TurnEventsMod = m6TurnEventsMod, ZcodeMod = m6ZcodeMod, RunnerCtor = TaskRunner } = {}) => {
+        const dir = await mkdtemp(path.join(temp, 'm6-i11-'))
+        try {
+          // 1) createTurnEvents 四步顺序与 usage 持久提交先于关闭回合路由
+          {
+            const store = new TaskStore(dir)
+            const task = store.create({ title: 'm6-i11-te', prompt: 'p', workdir: dir, backend: 'fake' })
+            const claim = { taskId: task.id, runId: 'run_i11_1', owner: { pid: process.pid, instance: 'm6-i11', token: 'tok_i11' } }
+            store.update(task.id, { status: 'running', runId: claim.runId, executionOwner: claim.owner })
+            const pump = new m6EventPumpMod.EventPump()
+            const router = new m6RouterMod.SessionTurnRouter()
+            const kernel = new m6KernelMod.ExecutionKernel({
+              matches: (id, expected) => store.matches(id, expected),
+              status: (id) => store.get(id)?.status,
+              taskSnapshot: (id) => { const t = store.get(id); return t ? { status: t.status, runId: t.runId, executionOwner: t.executionOwner } : undefined },
+              turnBudgetMs: () => 5_000,
+              onSessionInstalled: () => {},
+              purgeTaskWorkflowState: () => {},
+              drainEvents: (id, ms) => pump.close(id, ms),
+              composeTurnEvents: TurnEventsMod.createTurnEvents({
+                stagePendingEvents: (id, turnId, runId, events, expected, openedAt) => store.stagePendingEvents(id, turnId, runId, events, expected, openedAt),
+                appendEvents: (id, events, expected) => store.appendEvents(id, events, expected),
+                clearPendingEvents: (id, turnId) => store.clearPendingEvents(id, turnId),
+                taskOf: (id) => store.get(id),
+                updateIf: (id, expected, patch) => store.updateIf(id, expected, patch),
+                lifecycle: (id) => kernel.lifecycle(id),
+                isCurrentRun: (c) => kernel.isCurrentRun(c),
+                claimOf: (id) => kernel.claimOf(id),
+                touchWatchdog: (id) => kernel.touchWatchdog(id),
+                onWatchdogHeartbeat: (id) => kernel.recordWatchdogHeartbeat(id),
+                sniffDelegates: () => {},
+                observeToolCall: () => {},
+                pushEvent: () => {},
+                pushTask: () => {},
+                askPermission: async () => ({ decision: 'deny' }),
+                isCancelling: () => false,
+                isShuttingDown: () => false,
+                register: (b, id) => pump.register(b, id),
+                revoke: (b) => pump.revoke(b),
+                forget: (b) => pump.forget(b)
+              }),
+              retainRetiredSession: () => {},
+              registerOrphanLaunchCleanup: async () => {}
+            })
+            kernel.setClaim(task.id, claim)
+            const order = []
+            const origCloseTurn = router.closeTurn.bind(router)
+            router.closeTurn = (id) => { order.push('2:closeTurn'); return origCloseTurn(id) }
+            let onTurnEndEvents = []
+            let onTurnEndHasOpen = true
+            const gen = kernel.bumpTurnGen(task.id)
+            const turn = kernel.openTurn(task.id, router, claim, gen, undefined, () => {
+              order.push('3:onTurnEnd')
+              onTurnEndHasOpen = router.hasOpenTurn()
+              onTurnEndEvents = store.readEvents(task.id, 0, Number.MAX_SAFE_INTEGER)
+            })
+            const life = kernel.lifecycle(task.id)
+            const resumeP = new Promise((resolve) => {
+              life.registerResume(turn.token, (res) => { order.push('4:resolveResume'); resolve(res) })
+            })
+            const origAppend = store.appendEvents.bind(store)
+            store.appendEvents = (...args) => {
+              const committed = origAppend(...args)
+              if (committed.some((e) => e.kind === 'usage')) order.push('1:commit-usage')
+              return committed
+            }
+            // 在 100ms batcher 尚未 flush 前连续入队 usage → final 并立即 onTurnEnd
+            turn.events.onEvent({ ts: Date.now(), kind: 'usage', data: { inputTokens: 120, outputTokens: 30, totalTokens: 150 } })
+            turn.events.onEvent({ ts: Date.now(), kind: 'final', text: 'FOUR-STEP-OK' })
+            turn.events.onTurnEnd({ ok: true, response: 'FOUR-STEP-OK' })
+            const res = await resumeP
+            assert.equal(res.ok, true)
+            assert.equal(onTurnEndHasOpen, false, 'M6-I11-TurnEventsFourStepOrder 违例：onTurnEnd 投递前必须先关闭回合路由')
+            const usageIdx = onTurnEndEvents.findIndex((e) => e.kind === 'usage')
+            const finalIdx = onTurnEndEvents.findIndex((e) => e.kind === 'final')
+            assert.equal(usageIdx >= 0 && finalIdx >= 0 && onTurnEndEvents[usageIdx].seq < onTurnEndEvents[finalIdx].seq, true,
+              `M6-I11-TurnEventsFourStepOrder 违例：onTurnEnd 投递前 usage 必须先于 final 持久落盘 (events=${JSON.stringify(onTurnEndEvents.map((e) => [e.seq, e.kind]))})`)
+            assert.deepEqual(order.slice(0, 4), ['1:commit-usage', '2:closeTurn', '3:onTurnEnd', '4:resolveResume'],
+              `M6-I11-TurnEventsFourStepOrder 违例：终态四步顺序被破坏 (got ${order.join(' -> ')})`)
+          }
+
+          // 2) 真实 ZCode 适配器（turn.terminal）+ TaskRunner：usage 必须在 handleTurnEnd 前发射并落盘在 final 之前
+          {
+            const prevScenario = process.env.FAKE_SCENARIO
+            const prevTurnCap = process.env.AGENTDECK_TURN_CAP_MS
+            process.env.FAKE_SCENARIO = 'terminal-new-shape'
+            process.env.AGENTDECK_TURN_CAP_MS = '3000'
+            const zDir = await mkdtemp(path.join(dir, 'zcode-i11-'))
+            try {
+              const store = new TaskStore(zDir)
+              const fixture = path.resolve('scripts/fixtures/fake-zcode-app-server.mjs')
+              const backend = ZcodeMod.createZcodeBackend(() => ({ nodePath: process.execPath, zcodePath: fixture }))
+              const runner = new RunnerCtor(store, new Map([['zcode', backend]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }))
+              try {
+                const task = store.create({ title: 'm6-i11-zcode', prompt: 'hi', workdir: zDir, backend: 'zcode' })
+                runner.enqueue(task)
+                await waitUntil('m6-i11-zcode done', () => store.get(task.id)?.status === 'done' && runner.isIdle(), 8000)
+                const evs = store.readEvents(task.id, 0, Number.MAX_SAFE_INTEGER)
+                const uIdx = evs.findIndex((e) => e.kind === 'usage')
+                const fIdx = evs.findIndex((e) => e.kind === 'final')
+                assert.equal(uIdx >= 0 && fIdx >= 0 && evs[uIdx].seq < evs[fIdx].seq, true,
+                  `M6-I11-ZcodeUsageBeforeClose 违例：ZCode 终态必须在关门/final 前完整落盘 usage (events=${JSON.stringify(evs.map((e) => [e.seq, e.kind]))})`)
+                assert.equal((store.get(task.id)?.usage?.totalTokens ?? 0) >= 42, true,
+                  `M6-I11-ZcodeUsageBeforeClose 违例：任务用量聚合丢失 (got ${JSON.stringify(store.get(task.id)?.usage)})`)
+              } finally {
+                await runner.shutdown()
+              }
+            } finally {
+              if (prevScenario === undefined) delete process.env.FAKE_SCENARIO
+              else process.env.FAKE_SCENARIO = prevScenario
+              if (prevTurnCap === undefined) delete process.env.AGENTDECK_TURN_CAP_MS
+              else process.env.AGENTDECK_TURN_CAP_MS = prevTurnCap
+            }
+          }
+        } finally {
+          await rm(dir, { recursive: true, force: true }).catch(() => {})
+        }
+      }
+      await runM6I11UsageBeforeClose()
+      console.log('PASS m6-i11-usage-before-close-and-four-steps')
+
+      // M6-4（I13 / §2.2 / §8）：单裁决者、tool-call 子监测清理、在途降级、totalMs=0 同步到期、cli-common pause/detach、
+      // sendChildSummaryTurn 与 ZCode 回合静默监测零泄漏
+      const runM6I13SingleAdjudicatorAndZeroLeak = async ({
+        KernelMod = m6KernelMod,
+        CliCommonMod = m6CliCommonMod,
+        TurnEventsMod = m6TurnEventsMod,
+        RunnerCtor = TaskRunner,
+        ZcodeMod = m6ZcodeMod
+      } = {}) => {
+        const dir = await mkdtemp(path.join(temp, 'm6-i13-'))
+        try {
+          // 1) ExecutionKernel：具名工具（含冒号 id）启动未结束时遭遇取消 / 在途降级 / totalMs=0 同步到期，activeOwnerCount 必归零
+          {
+            const clock = clean.createManualMonitorClock()
+            const mgr = new clean.MonitorManager({
+              clock, hostInstanceId: 'm6-i13-kernel',
+              mode: { default: 'off', kinds: { turn: 'enforce', 'tool-call': 'enforce' } }
+            })
+            const k = new KernelMod.ExecutionKernel({
+              monitorManager: mgr,
+              matches: () => true,
+              status: () => 'running',
+              taskSnapshot: () => ({ status: 'running' }),
+              turnBudgetMs: (id) => id === 'sync-zero' ? 0 : 100,
+              turnTotalCapMs: (id) => id === 'sync-zero' ? 0 : 1000,
+              onSessionInstalled: () => {},
+              purgeTaskWorkflowState: () => {},
+              drainEvents: async () => true,
+              composeTurnEvents: () => ({ onEvent() {}, onTurnEnd() {} }),
+              retainRetiredSession: () => {},
+              registerOrphanLaunchCleanup: async () => {}
+            })
+            // 1a) 带冒号 toolId 正常 started → result 结算 + 遗留未结束工具随 releaseWaiter 归零
+            const s1 = k.idleSentinel('t1')
+            k.observeWatchdogTool('t1', { phase: 'started', toolId: 'mcp:agentdeck:1' })
+            k.observeWatchdogTool('t1', { phase: 'started', toolId: 'mcp:agentdeck:2' })
+            assert.equal(mgr.activeOwnerCount(), 3, 'turn + 2 tool-call 均在途')
+            k.observeWatchdogTool('t1', { phase: 'result', toolId: 'mcp:agentdeck:1' })
+            assert.equal(mgr.activeOwnerCount(), 2, '带冒号 toolId 结算后归还 1 槽')
+            k.releaseWaiter('t1', 'user-stop')
+            await s1.timeout
+            assert.equal(mgr.activeOwnerCount(), 0, 'M6-I13-ToolsAndDowngradeNoLeak 违例：回合释放后遗留 tool-call owner 泄漏')
+            assert.equal(clock.pending(), 0)
+
+            // 1b) 在途 setMode 降级（turn: enforce → shadow）不仅清理投影与 tool-call owner，更必须以非超时结果兑现 sentinel.timeout（防永挂漏槽）；
+            // 而关机 dispose('shutdown') 保持不兑现裸 sentinel 的基线契约（S03-shutdown / I2.3）
+            let downgradeFired = 0
+            const s2 = k.idleSentinel('t2', () => { downgradeFired++ })
+            k.observeWatchdogTool('t2', { phase: 'started', toolId: 'tool-hanging' })
+            assert.equal(mgr.activeOwnerCount(), 2)
+            mgr.setMode({ default: 'off', kinds: { turn: 'shadow', 'tool-call': 'enforce' } })
+            await flushMicrotasks(8)
+            assert.equal(k.turnWatchdogs.has('t2'), false, 'M6-I13-ToolsAndDowngradeNoLeak 违例：turn 降级后 turnWatchdogs 残留死记录')
+            assert.equal(mgr.activeOwnerCount(), 0, 'M6-I13-ToolsAndDowngradeNoLeak 违例：turn 降级后未释放关联 tool-call owner')
+            const r2 = await Promise.race([s2.timeout, sleep(250).then(() => null)])
+            assert.ok(r2 && r2.ok === false && r2.error === '回合等待已释放', `M6-RT-DowngradeResolvesWaiter 违例：在途降级未以非超时结果兑现 sentinel.timeout (got ${JSON.stringify(r2)})`)
+            assert.equal(downgradeFired, 0, 'M6-RT-DowngradeResolvesWaiter 违例：在途降级不得调 onFire')
+
+            // 1c) totalMs=0 同步到期不反插死记录进 turnWatchdogs
+            mgr.setMode({ default: 'off', kinds: { turn: 'enforce', 'tool-call': 'enforce' } })
+            const sZero = k.idleSentinel('sync-zero')
+            assert.equal(k.turnWatchdogs.has('sync-zero'), false, 'M6-I13-ToolsAndDowngradeNoLeak 违例：同步到期反插死记录')
+            assert.equal((await sZero.timeout).ok, false)
+            assert.equal(mgr.activeOwnerCount(), 0)
+
+            // 1d) 外部 dispose('shutdown') 清理投影与 owner，但不兑现裸 sentinel（维持 S03-shutdown / I2.3 基线）
+            const sShut = k.idleSentinel('t-shut')
+            let shutResolved = false
+            void sShut.timeout.then(() => { shutResolved = true })
+            mgr.dispose('shutdown')
+            await flushMicrotasks(8)
+            assert.equal(k.turnWatchdogs.has('t-shut'), false)
+            assert.equal(shutResolved, false, 'S03-shutdown / I2.3：shutdown 边界不得兑现裸 sentinel')
+          }
+
+          // 2) cli-common.ts runCliJsonl：接入 MonitorManager，pauseIdle 冻结空转、resumeIdle 恢复后精确触发超时；detach 释放监测且绝不杀子进程
+          {
+            const cliClock = clean.createManualMonitorClock()
+            const cliMgr = new clean.MonitorManager({
+              clock: cliClock,
+              hostInstanceId: 'm6-i13-cli',
+              mode: { default: 'off', kinds: { turn: 'enforce' } }
+            })
+            try {
+            const cliPause = CliCommonMod.runCliJsonl({
+              command: process.execPath, prefixArgs: [],
+              args: ['-e', 'setInterval(() => {}, 1000)'],
+              cwd: dir, idleTimeoutMs: 120, onLine() {},
+              monitorManager: cliMgr,
+              monitorIdentity: { taskId: 'cli-pause-task', runId: 'cli-pause-run' },
+              monitorTargetId: 'pause-case'
+            })
+            try {
+              let exitedEarly = false
+              void cliPause.exited.then(() => { exitedEarly = true })
+              assert.equal(cliMgr.activeOwnerCount(), 1, 'M6-I13-CliJsonlPauseDetach 违例：runCliJsonl 未在宿主 MonitorManager 登记 owner')
+              cliPause.pauseIdle()
+              cliClock.advance(500)
+              assert.equal(cliMgr.activeOwnerCount(), 1, 'M6-I13-CliJsonlPauseDetach 违例：pauseIdle 未冻结一次性 CLI 空转监测')
+              assert.equal(exitedEarly, false, 'M6-I13-CliJsonlPauseDetach 违例：pauseIdle 冻结期间进程不应退出')
+              cliPause.resumeIdle()
+              cliClock.advance(119)
+              assert.equal(cliMgr.activeOwnerCount(), 1, 'M6-I13-CliJsonlPauseDetach 违例：resumeIdle 顺延预算未满前不应触发')
+              cliClock.advance(1)
+              assert.equal(cliMgr.activeOwnerCount(), 0, 'M6-I13-CliJsonlPauseDetach 违例：resumeIdle 后预算到期未结算 owner')
+              const pauseRes = await Promise.race([cliPause.exited, sleep(3000).then(() => null)])
+              assert.ok(pauseRes && pauseRes.timedOut === true, 'M6-I13-CliJsonlPauseDetach 违例：resumeIdle 后未在预算到期触发空转超时')
+            } finally {
+              await cliPause.kill().catch(() => {})
+            }
+
+            const cliDetach = CliCommonMod.runCliJsonl({
+              command: process.execPath, prefixArgs: [],
+              args: ['-e', 'setInterval(() => {}, 1000)'],
+              cwd: dir, idleTimeoutMs: 120, onLine() {},
+              monitorManager: cliMgr,
+              monitorIdentity: { taskId: 'cli-detach-task', runId: 'cli-detach-run' },
+              monitorTargetId: 'detach-case'
+            })
+            const pid = cliDetach.child.pid
+            assert.ok(pid && pid > 0)
+            assert.equal(cliMgr.activeOwnerCount(), 1)
+            try {
+              cliDetach.detach()
+              assert.equal(cliDetach.isDetached(), true)
+              assert.equal(cliMgr.activeOwnerCount(), 0, 'M6-I13-CliJsonlPauseDetach 违例：detach 后泄漏了 CLI 监测 owner')
+              cliClock.advance(500)
+              const detachExitedEarly = await Promise.race([
+                cliDetach.exited.then(() => true),
+                sleep(600).then(() => false)
+              ])
+              assert.equal(detachExitedEarly, false, 'M6-I13-CliJsonlPauseDetach 违例：detach 违规杀死了后台子进程')
+              let alive = false
+              try { process.kill(pid, 0); alive = true } catch { alive = false }
+              assert.equal(alive, true, 'M6-I13-CliJsonlPauseDetach 违例：detach 违规杀死了后台子进程')
+            } finally {
+              try { process.kill(pid, 'SIGKILL') } catch {}
+            }
+            } finally {
+              cliMgr.dispose('shutdown')
+            }
+          }
+
+          // 3) turn-events.ts onRevokeRegister 兜底释放适配器回合监测 + ZCode send() 经宿主 MonitorManager 裁决零泄漏
+          {
+            const store = new TaskStore(dir)
+            const clock = clean.createManualMonitorClock()
+            const mgr = new clean.MonitorManager({
+              clock, hostInstanceId: 'm6-i13-revoke',
+              mode: { default: 'off', kinds: { turn: 'enforce' } }
+            })
+            const task = store.create({ title: 'm6-revoke-mon', prompt: 'p', workdir: dir, backend: 'fake' })
+            const claim = { taskId: task.id, runId: 'run_rev_1' }
+            store.update(task.id, { status: 'running', runId: claim.runId })
+            const pump = new m6EventPumpMod.EventPump()
+            const router = new m6RouterMod.SessionTurnRouter()
+            const kernel = new KernelMod.ExecutionKernel({
+              monitorManager: mgr,
+              matches: (id, expected) => store.matches(id, expected),
+              status: (id) => store.get(id)?.status,
+              taskSnapshot: (id) => { const t = store.get(id); return t ? { status: t.status, runId: t.runId, executionOwner: t.executionOwner } : undefined },
+              turnBudgetMs: () => 5000,
+              onSessionInstalled: () => {},
+              purgeTaskWorkflowState: () => {},
+              drainEvents: (id, ms) => pump.close(id, ms),
+              composeTurnEvents: TurnEventsMod.createTurnEvents({
+                stagePendingEvents: (id, turnId, runId, events, expected, openedAt) => store.stagePendingEvents(id, turnId, runId, events, expected, openedAt),
+                appendEvents: (id, events, expected) => store.appendEvents(id, events, expected),
+                clearPendingEvents: (id, turnId) => store.clearPendingEvents(id, turnId),
+                taskOf: (id) => store.get(id),
+                updateIf: (id, expected, patch) => store.updateIf(id, expected, patch),
+                lifecycle: (id) => kernel.lifecycle(id),
+                isCurrentRun: (c) => kernel.isCurrentRun(c),
+                claimOf: (id) => kernel.claimOf(id),
+                touchWatchdog: (id) => kernel.touchWatchdog(id),
+                onWatchdogHeartbeat: (id) => kernel.recordWatchdogHeartbeat(id),
+                onTurnMonitorStart: (taskId, req, c, stamp) => m6TurnSettleMod.openTurnSettleMonitor(req, {
+                  manager: mgr, identity: { taskId, runId: c.runId, turnId: stamp.id }, targetId: `adapter:${req.scope}:${stamp.id}`
+                }),
+                sniffDelegates: () => {},
+                observeToolCall: () => {},
+                pushEvent: () => {},
+                pushTask: () => {},
+                askPermission: async () => ({ decision: 'deny' }),
+                isCancelling: () => false,
+                isShuttingDown: () => false,
+                register: (b, id) => pump.register(b, id),
+                revoke: (b) => pump.revoke(b),
+                forget: (b) => pump.forget(b)
+              }),
+              retainRetiredSession: () => {},
+              registerOrphanLaunchCleanup: async () => {}
+            })
+            kernel.setClaim(task.id, claim)
+            const gen = kernel.bumpTurnGen(task.id)
+            const turn = kernel.openTurn(task.id, router, claim, gen, undefined)
+            const ctrl = turn.events.onTurnMonitorStart?.({ scope: 'zcode-send', idleMs: 500, onTimeout: () => {} })
+            assert.ok(ctrl, 'M6-I13-ZcodeTurnMonitor 违例：onTurnMonitorStart 应挂载宿主监测器')
+            assert.equal(mgr.activeOwnerCount(), 1)
+            router.abandonTurn(turn.stamp.id)
+            assert.equal(mgr.activeOwnerCount(), 0, 'M6-I13-ZcodeTurnMonitor 违例：回合作废未兜底释放适配器回合监测导致 owner 泄漏')
+            mgr.dispose('shutdown')
+          }
+
+          // 4) sendChildSummaryTurn 接入宿主 MonitorManager：正常收口与超时收口均零泄漏
+          {
+            const sDir = await mkdtemp(path.join(dir, 'summary-'))
+            const store = new TaskStore(sDir)
+            const mgr = new clean.MonitorManager({
+              clock: clean.createSystemMonitorClock(),
+              hostInstanceId: 'm6-i13-summary',
+              mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'enforce', 'tool-call': 'enforce' } }
+            })
+            const backend = {
+              id: 'm6-sum', label: 'sum', supportsResume: true,
+              async probe() { return { ok: true, detail: '' } },
+              async start({ events: raw, turn }) {
+                setTimeout(() => {
+                  raw.onEvent({ ts: Date.now(), kind: 'final', text: 'CHILD-DONE' }, turn)
+                  raw.onTurnEnd({ ok: true, response: 'CHILD-DONE' }, turn)
+                }, 10)
+                return {
+                  sessionId: 'sum_sess_1', turnScoped: true,
+                  async send(_c, nextTurn) {
+                    setTimeout(() => raw.onTurnEnd({ ok: true, response: 'SUMMARY-OK' }, nextTurn), 10)
+                  },
+                  async stop() {},
+                  async close() {}
+                }
+              }
+            }
+            const runner = new RunnerCtor(store, new Map([[backend.id, backend]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }), undefined, { monitorManager: mgr })
+            try {
+              const child = store.create({ title: 'sum-child', prompt: 'work', workdir: sDir, backend: backend.id })
+              runner.enqueue(child)
+              await waitUntil('sum-child done', () => store.get(child.id)?.status === 'done' && runner.isIdle())
+              const sumRes = await runner.sendChildSummaryTurn(child.id, 'summarize')
+              assert.equal(sumRes?.ok && sumRes.response === 'SUMMARY-OK', true)
+              assert.equal(mgr.activeOwnerCount(), 0, 'M6-I13-SummaryTurnMonitor 违例：sendChildSummaryTurn 结束后泄漏了监测 owner')
+              assert.equal(runner.isIdle(), true, 'M6-I13-SummaryTurnMonitor 违例：sendChildSummaryTurn 结束后 runner.isIdle() 卡死为 false')
+            } finally {
+              await runner.shutdown()
+              mgr.dispose('shutdown')
+            }
+          }
+
+          // 5) ZCode 真实 send() 经宿主 MonitorManager 正常结束与静默超时均零 owner 泄漏
+          {
+            const prevScenario = process.env.FAKE_SCENARIO
+            const prevCap = process.env.AGENTDECK_TURN_CAP_MS
+            process.env.FAKE_SCENARIO = 'terminal-new-shape'
+            process.env.AGENTDECK_TURN_CAP_MS = '2000'
+            const zDir = await mkdtemp(path.join(dir, 'zcode-mon-'))
+            try {
+              const store = new TaskStore(zDir)
+              const mgr = new clean.MonitorManager({
+                clock: clean.createSystemMonitorClock(),
+                hostInstanceId: 'm6-i13-zcode',
+                mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'enforce', 'tool-call': 'enforce' } }
+              })
+              const backend = ZcodeMod.createZcodeBackend(() => ({ nodePath: process.execPath, zcodePath: path.resolve('scripts/fixtures/fake-zcode-app-server.mjs') }))
+              const runner = new RunnerCtor(store, new Map([['zcode', backend]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }), undefined, { monitorManager: mgr })
+              try {
+                const task = store.create({ title: 'm6-zcode-mon', prompt: 'hi', workdir: zDir, backend: 'zcode' })
+                runner.enqueue(task)
+                await waitUntil('m6-zcode-mon first done', () => store.get(task.id)?.status === 'done' && runner.isIdle(), 8000)
+                const fu = await runner.followUp(task.id, 'second turn')
+                assert.equal(fu.ok, true)
+                assert.equal(mgr.activeOwnerCount(), 0, 'M6-I13-ZcodeTurnMonitor 违例：ZCode send() 完成后泄漏了监测 owner')
+                assert.equal(mgr.list('turn').filter((s) => s.identity.taskId === task.id && s.target.id.startsWith('adapter:')).length, 0, 'M6-RT-SingleAdjudicator 违例：托管 ZCode send() 不得另开 adapter:* 第二个 owner')
+                assert.equal(mgr.list('turn').filter((s) => s.identity.taskId === task.id && s.target.id === task.id).length >= 2, true, 'M6-I13-ZcodeTurnMonitor 违例：托管 ZCode 回合应由宿主唯一 turn owner 护送')
+              } finally {
+                await runner.shutdown()
+                mgr.dispose('shutdown')
+              }
+            } finally {
+              if (prevScenario === undefined) delete process.env.FAKE_SCENARIO
+              else process.env.FAKE_SCENARIO = prevScenario
+              if (prevCap === undefined) delete process.env.AGENTDECK_TURN_CAP_MS
+              else process.env.AGENTDECK_TURN_CAP_MS = prevCap
+            }
+          }
+        } finally {
+          await rm(dir, { recursive: true, force: true }).catch(() => {})
+        }
+      }
+      await runM6I13SingleAdjudicatorAndZeroLeak()
+      console.log('PASS m6-i13-single-adjudicator-cli-zcode-tools-slots')
+
+      // M6-5（I14 运行路径同毫秒排列组合，正式补齐 §14.2 缺的那一半）：
+      // 1) 真实终态 → 看门狗截止；2) 看门狗截止 → 迟到终态；3) 取消 → 旧终态 → 新回合启动；4) 新看门狗已武装 → 旧 sentinel.cancel()
+      const runM6I14RuntimeSameMsPermutations = async ({ KernelMod = m6KernelMod } = {}) => {
+        const dir = await mkdtemp(path.join(temp, 'm6-i14-'))
+        try {
+          const store = new TaskStore(dir)
+          const makeEnv = () => {
+            const clock = clean.createManualMonitorClock()
+            const mgr = new clean.MonitorManager({ clock, hostInstanceId: 'm6-i14', mode: { default: 'enforce' } })
+            const pump = new m6EventPumpMod.EventPump()
+            const stops = []
+            const kernel = new KernelMod.ExecutionKernel({
+              monitorManager: mgr,
+              matches: (id, expected) => store.matches(id, expected),
+              status: (id) => store.get(id)?.status,
+              taskSnapshot: (id) => { const t = store.get(id); return t ? { status: t.status, runId: t.runId, executionOwner: t.executionOwner } : undefined },
+              turnBudgetMs: () => 100,
+              turnTotalCapMs: () => 1000,
+              onSessionInstalled: () => {},
+              purgeTaskWorkflowState: () => {},
+              drainEvents: (id, ms) => pump.close(id, ms),
+              composeTurnEvents: m6TurnEventsMod.createTurnEvents({
+                stagePendingEvents: (id, turnId, runId, events, expected, openedAt) => store.stagePendingEvents(id, turnId, runId, events, expected, openedAt),
+                appendEvents: (id, events, expected) => store.appendEvents(id, events, expected),
+                clearPendingEvents: (id, turnId) => store.clearPendingEvents(id, turnId),
+                taskOf: (id) => store.get(id),
+                updateIf: (id, expected, patch) => store.updateIf(id, expected, patch),
+                lifecycle: (id) => kernel.lifecycle(id),
+                isCurrentRun: (c) => kernel.isCurrentRun(c),
+                claimOf: (id) => kernel.claimOf(id),
+                touchWatchdog: (id) => kernel.touchWatchdog(id),
+                onWatchdogHeartbeat: (id) => kernel.recordWatchdogHeartbeat(id),
+                sniffDelegates: () => {},
+                observeToolCall: () => {},
+                pushEvent: () => {},
+                pushTask: () => {},
+                askPermission: async () => ({ decision: 'deny' }),
+                isCancelling: () => false,
+                isShuttingDown: () => false,
+                register: (b, id) => pump.register(b, id),
+                revoke: (b) => pump.revoke(b),
+                forget: (b) => pump.forget(b)
+              }),
+              retainRetiredSession: () => {},
+              registerOrphanLaunchCleanup: async () => {}
+            })
+            return { clock, mgr, pump, kernel, stops }
+          }
+
+          // 排列 1：同毫秒 t=100 真实终态 → 截止：终态胜出、零 onFire、零 stop
+          {
+            const { clock, mgr, kernel, stops } = makeEnv()
+            const task = store.create({ title: 'p1', prompt: 'p', workdir: dir, backend: 'fake' })
+            const claim = { taskId: task.id, runId: 'r_p1' }
+            store.update(task.id, { status: 'running', runId: claim.runId })
+            kernel.setClaim(task.id, claim)
+            const router = new m6RouterMod.SessionTurnRouter()
+            const gen = kernel.bumpTurnGen(task.id)
+            let onFire = 0
+            const sentinel = kernel.idleSentinel(task.id, () => { onFire++ })
+            kernel.installSession({
+              taskId: task.id, router, generation: gen, workdir: dir,
+              session: { sessionId: 's_p1', turnScoped: true, async send() {}, async stop() { stops.push('p1') }, async close() {} }
+            })
+            let turnResult
+            const turn = kernel.openTurn(task.id, router, claim, gen, 's_p1', (r) => { turnResult = r; sentinel.cancel() })
+            clock.advance(99)
+            turn.events.onEvent({ ts: 99, kind: 'usage', data: { totalTokens: 7 } })
+            turn.events.onEvent({ ts: 100, kind: 'final', text: 'TERMINAL-WINS' })
+            turn.events.onTurnEnd({ ok: true, response: 'TERMINAL-WINS' })
+            await flushMicrotasks(12)
+            clock.advance(1)
+            assert.equal(turnResult?.ok && turnResult.response === 'TERMINAL-WINS', true, 'M6-I14 排列 1 终态应胜出')
+            assert.equal(onFire, 0, 'M6-I14 排列 1 不得触发 onFire')
+            assert.equal(stops.length, 0, 'M6-I14 排列 1 不得停会话')
+            assert.equal(mgr.activeOwnerCount(), 0)
+            mgr.dispose('shutdown')
+          }
+
+          // 排列 2：同毫秒 t=100 截止 → 迟到终态：截止胜出、迟到终态被换代门禁丢弃
+          {
+            const { clock, mgr, kernel, stops } = makeEnv()
+            const task = store.create({ title: 'p2', prompt: 'p', workdir: dir, backend: 'fake' })
+            const claim = { taskId: task.id, runId: 'r_p2' }
+            store.update(task.id, { status: 'running', runId: claim.runId })
+            kernel.setClaim(task.id, claim)
+            const router = new m6RouterMod.SessionTurnRouter()
+            const gen = kernel.bumpTurnGen(task.id)
+            let onFire = 0
+            const sentinel = kernel.idleSentinel(task.id, () => { onFire++ })
+            kernel.installSession({
+              taskId: task.id, router, generation: gen, workdir: dir,
+              session: { sessionId: 's_p2', turnScoped: true, async send() {}, async stop() { stops.push('p2') }, async close() {} }
+            })
+            let turnResult
+            const turn = kernel.openTurn(task.id, router, claim, gen, 's_p2', (r) => { turnResult = r })
+            clock.advance(100)
+            // 同毫秒迟到终态到达：已被 bumpTurnGen 隔离
+            turn.events.onEvent({ ts: 100, kind: 'final', text: 'LATE-TERMINAL' })
+            turn.events.onTurnEnd({ ok: true, response: 'LATE-TERMINAL' })
+            const res = await sentinel.timeout
+            await flushMicrotasks(12)
+            assert.equal(res.ok, false)
+            assert.equal(res.error?.includes('回合超时'), true, 'M6-I14 排列 2 截止应胜出')
+            assert.equal(onFire, 1)
+            assert.equal(stops.length, 1)
+            assert.equal(turnResult, undefined, 'M6-I14 排列 2 迟到终态不得投递')
+            assert.equal(mgr.activeOwnerCount(), 0)
+            mgr.dispose('shutdown')
+          }
+
+          // 排列 3：同毫秒 t=50 取消（releaseWaiter）→ 旧终态 → 新回合启动：取消胜出、旧终态被隔离、新看门狗保持武装
+          {
+            const { clock, mgr, kernel } = makeEnv()
+            const task = store.create({ title: 'p3', prompt: 'p', workdir: dir, backend: 'fake' })
+            const claim1 = { taskId: task.id, runId: 'r_p3_1' }
+            store.update(task.id, { status: 'running', runId: claim1.runId })
+            kernel.setClaim(task.id, claim1)
+            const router = new m6RouterMod.SessionTurnRouter()
+            const gen1 = kernel.bumpTurnGen(task.id)
+            let oldFired = 0
+            const s1 = kernel.idleSentinel(task.id, () => { oldFired++ })
+            let oldTurnEndCalled = false
+            const turn1 = kernel.openTurn(task.id, router, claim1, gen1, undefined, () => { oldTurnEndCalled = true })
+            clock.advance(50)
+            kernel.sweepTaskExecutionState(task.id, { watchdog: 'release', watchdogReleaseCause: 'user-stop', invalidateTurns: true, claim: true })
+            turn1.events.onTurnEnd({ ok: true, response: 'STALE-P3' })
+            // 同毫秒启动新回合
+            const claim2 = { taskId: task.id, runId: 'r_p3_2' }
+            store.update(task.id, { status: 'running', runId: claim2.runId })
+            kernel.setClaim(task.id, claim2)
+            let newFired = 0
+            const s2 = kernel.idleSentinel(task.id, () => { newFired++ })
+            const r1 = await s1.timeout
+            await flushMicrotasks(12)
+            assert.equal(r1.ok, false)
+            assert.equal(r1.error?.includes('回合超时'), false, 'M6-I14 排列 3 取消释放不得返回回合超时')
+            assert.equal(oldFired, 0)
+            assert.equal(oldTurnEndCalled, false, 'M6-I14 排列 3 旧终态必须被隔离')
+            assert.equal(kernel.turnWatchdogs.has(task.id), true, 'M6-I14 排列 3 新回合看门狗必须保持武装')
+            clock.advance(100)
+            assert.equal((await s2.timeout).error?.includes('回合超时'), true)
+            assert.equal(newFired, 1)
+            assert.equal(mgr.activeOwnerCount(), 0)
+            mgr.dispose('shutdown')
+          }
+
+          // 排列 4：同毫秒新看门狗已武装 → 旧回合 finally sentinel.cancel() 绝不得误拆新看门狗
+          {
+            const { clock, mgr, kernel } = makeEnv()
+            const sOld = kernel.idleSentinel('p4')
+            clock.advance(50)
+            let newFired = 0
+            const sNew = kernel.idleSentinel('p4', () => { newFired++ })
+            // 同毫秒旧回合收尾调用 sOld.cancel()
+            sOld.cancel()
+            assert.equal(kernel.turnWatchdogs.has('p4'), true, 'M6-I14-OldCancelKeepsNewWatchdog 违例：旧 sentinel.cancel 误拆了新看门狗')
+            assert.equal(mgr.activeOwnerCount(), 1, 'M6-I14-OldCancelKeepsNewWatchdog 违例：新看门狗被旧 cancel 释放')
+            clock.advance(100)
+            await sNew.timeout
+            assert.equal(newFired, 1, 'M6-I14-OldCancelKeepsNewWatchdog 违例：新看门狗在旧 cancel 后未按期裁决')
+            assert.equal(mgr.activeOwnerCount(), 0)
+            mgr.dispose('shutdown')
+          }
+        } finally {
+          await rm(dir, { recursive: true, force: true }).catch(() => {})
+        }
+      }
+      await runM6I14RuntimeSameMsPermutations()
+      console.log('PASS m6-i14-runtime-same-ms-permutations')
+
+      // M6-6（§9 模式隔离）：宿主对 turn 设为 shadow（调度即抛错）或 off 时零调度、零正式 monitor 裁决事件（改用显式计数与真实日志断言，不依赖被吞异常）
+      {
+        const prevIdle = process.env.AGENTDECK_TURN_IDLE_MS
+        const dir = await mkdtemp(path.join(temp, 'm6-shadow-'))
+        try {
+          process.env.AGENTDECK_TURN_IDLE_MS = '60'
+          let shadowSchedules = 0
+          const strictShadowClock = {
+            monotonicNow: () => performance.now(),
+            wallNow: () => Date.now(),
+            schedule() { shadowSchedules++; throw new Error('Shadow turn manager must never schedule') }
+          }
+          for (const turnMode of ['shadow', 'off']) {
+            let formalEndCalls = 0
+            const mgr = new clean.MonitorManager({
+              clock: strictShadowClock,
+              hostInstanceId: `m6-${turnMode}`,
+              mode: { default: turnMode }
+            })
+            const k = new m6KernelMod.ExecutionKernel({
+              monitorManager: mgr,
+              monitorSignal: turnMode === 'shadow' ? mgr.port : undefined,
+              matches: () => true,
+              status: () => 'running',
+              taskSnapshot: () => ({ status: 'running' }),
+              turnBudgetMs: () => 40,
+              onTurnMonitorEnd: () => { formalEndCalls++ },
+              onSessionInstalled: () => {},
+              purgeTaskWorkflowState: () => {},
+              drainEvents: async () => true,
+              composeTurnEvents: () => ({ onEvent() {}, onTurnEnd() {} }),
+              retainRetiredSession: () => {},
+              registerOrphanLaunchCleanup: async () => {}
+            })
+            const s = k.idleSentinel(`task-${turnMode}`)
+            const r = await s.timeout
+            assert.equal(r.ok, false)
+            assert.equal(r.error?.includes('回合超时'), true)
+            assert.equal(formalEndCalls, 0, `${turnMode} 模式下绝不得触发 onTurnMonitorEnd`)
+            assert.equal(shadowSchedules, 0, `${turnMode} 模式下宿主管理器绝不得调度定时器`)
+            assert.equal(mgr.activeOwnerCount(), 0)
+
+            // 真实 TaskRunner 端到端校验：事件日志里零 turn monitor 正式裁决事件
+            const modeDir = await mkdtemp(path.join(dir, `runner-${turnMode}-`))
+            const store = new TaskStore(modeDir)
+            const silentBackend = {
+              id: `m6-silent-${turnMode}`, label: 'silent', supportsResume: false,
+              async probe() { return { ok: true, detail: '' } },
+              async start() { return { sessionId: `s-${turnMode}`, turnScoped: true, async send() {}, async stop() {}, async close() {} } }
+            }
+            const runner = new TaskRunner(store, new Map([[silentBackend.id, silentBackend]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }), undefined, { monitorManager: mgr })
+            try {
+              const t = store.create({ title: `mode-${turnMode}`, prompt: 'hang', workdir: modeDir, backend: silentBackend.id })
+              runner.enqueue(t)
+              await waitUntil(`mode-${turnMode} failed`, () => store.get(t.id)?.status === 'failed' && runner.isIdle(), 3000)
+              const turnMonitorEvents = store.readEvents(t.id, 0, Number.MAX_SAFE_INTEGER).filter((e) => e.kind === 'monitor' && e.data?.monitorKind === 'turn')
+              assert.equal(turnMonitorEvents.length, 0, `${turnMode} 模式下不得向正式事件日志写 turn 裁决事件`)
+              assert.equal(shadowSchedules, 0, `${turnMode} 模式下真实 Runner 不得调度宿主定时器`)
+            } finally {
+              await runner.shutdown()
+            }
+            mgr.dispose('shutdown')
+          }
+        } finally {
+          if (prevIdle === undefined) delete process.env.AGENTDECK_TURN_IDLE_MS
+          else process.env.AGENTDECK_TURN_IDLE_MS = prevIdle
+          await rm(dir, { recursive: true, force: true }).catch(() => {})
+        }
+      }
+      console.log('PASS m6-shadow-off-zero-interference')
+
+      // M6-7（红队闭环①）：真单裁决者、在途降级兑现真实 sendTurn/run、同截止取消竞态、零预算防 stop→send、关机排水期拒新工作、多原因暂停嵌套/匿名工具宽限/shadow→off 零残留
+      const runM6RtCoreFixes = async ({ RunnerCtor = TaskRunner, KernelMod = m6KernelMod, TurnSettleMod = m6TurnSettleMod } = {}) => {
+        const prevIdle = process.env.AGENTDECK_TURN_IDLE_MS
+        const dir = await mkdtemp(path.join(temp, 'm6-rt-core-'))
+        try {
+          // 1) 真单裁决者：托管回合适配器调用 onTurnMonitorStart(idleMs:15) 不得另开 owner 或抢先裁决，仅宿主唯一看门狗按宿主预算判停且只停一次
+          {
+            const d1 = await mkdtemp(path.join(dir, 'single-'))
+            const store = new TaskStore(d1)
+            const mgr = new clean.MonitorManager({
+              clock: clean.createSystemMonitorClock(),
+              hostInstanceId: 'm6-rt-single',
+              mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'enforce', 'tool-call': 'enforce' } }
+            })
+            let adapterTimeoutCalls = 0
+            let midTurnOwners = -1
+            let stopCalls = 0
+            const backend = {
+              id: 'm6-rt-single-be', label: 'single', supportsResume: false,
+              async probe() { return { ok: true, detail: '' } },
+              async start({ events: raw, turn }) {
+                const ctrl = raw.onTurnMonitorStart?.({
+                  scope: 'zcode-send',
+                  idleMs: 15,
+                  onTimeout: () => {
+                    adapterTimeoutCalls++
+                    raw.onTurnEnd({ ok: false, response: '', error: 'ADAPTER-HIJACKED' }, turn)
+                  }
+                }, turn)
+                midTurnOwners = mgr.activeOwnerCount()
+                return {
+                  sessionId: 'single_s1', turnScoped: true,
+                  async send() {},
+                  async stop() { stopCalls++; ctrl?.finish('released', 'user-stop') },
+                  async close() { ctrl?.finish('released', 'disposed') }
+                }
+              }
+            }
+            process.env.AGENTDECK_TURN_IDLE_MS = '180'
+            const runner = new RunnerCtor(store, new Map([[backend.id, backend]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }), undefined, { monitorManager: mgr })
+            try {
+              const t = store.create({ title: 'single-adj', prompt: 'go', workdir: d1, backend: backend.id })
+              runner.enqueue(t)
+              await waitUntil('single-adj failed', () => store.get(t.id)?.status === 'failed' && runner.isIdle(), 3000)
+              assert.equal(midTurnOwners, 1, `M6-RT-SingleAdjudicator 违例：同一逻辑回合存在多个 turn owner (got ${midTurnOwners})`)
+              assert.equal(adapterTimeoutCalls, 0, 'M6-RT-SingleAdjudicator 违例：适配器抢先独立裁决了托管回合')
+              assert.equal(mgr.list('turn').filter((s) => s.target.id.startsWith('adapter:')).length, 0, 'M6-RT-SingleAdjudicator 违例：托管回合另开了 adapter:* owner')
+              assert.equal(store.get(t.id)?.error?.includes('回合超时'), true, `M6-RT-SingleAdjudicator 违例：未走宿主统一超时出口 (got ${store.get(t.id)?.error})`)
+              assert.equal(stopCalls >= 1, true)
+              assert.equal(mgr.activeOwnerCount(), 0)
+            } finally {
+              await runner.shutdown()
+              mgr.dispose('shutdown')
+            }
+          }
+
+          // 2) 在途 setMode 降级必须兑现真实 TaskRunner.sendTurn 等待，绝不永挂漏槽
+          {
+            const d2 = await mkdtemp(path.join(dir, 'downgrade-'))
+            const store = new TaskStore(d2)
+            const mgr = new clean.MonitorManager({
+              clock: clean.createSystemMonitorClock(),
+              hostInstanceId: 'm6-rt-downgrade',
+              mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'enforce', 'tool-call': 'enforce' } }
+            })
+            let sendStarted = false
+            const backend = {
+              id: 'm6-rt-dg-be', label: 'dg', supportsResume: true,
+              async probe() { return { ok: true, detail: '' } },
+              async start({ events: raw, turn }) {
+                setTimeout(() => raw.onTurnEnd({ ok: true, response: 'INIT-OK' }, turn), 10)
+                return {
+                  sessionId: 'dg_s1', turnScoped: true,
+                  async send() { sendStarted = true; return new Promise(() => {}) },
+                  async stop() {},
+                  async close() {}
+                }
+              }
+            }
+            process.env.AGENTDECK_TURN_IDLE_MS = '30000'
+            const runner = new RunnerCtor(store, new Map([[backend.id, backend]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }), undefined, { monitorManager: mgr })
+            try {
+              const t = store.create({ title: 'dg-turn', prompt: 'init', workdir: d2, backend: backend.id })
+              runner.enqueue(t)
+              await waitUntil('dg init done', () => store.get(t.id)?.status === 'done' && runner.isIdle(), 3000)
+              const fuP = runner.followUp(t.id, 'hang-after-downgrade', { wait: true })
+              await waitUntil('dg send started', () => sendStarted && mgr.activeOwnerCount() === 1, 2000)
+              mgr.setMode({ default: 'off', kinds: { turn: 'off', 'tool-call': 'enforce' } })
+              const fuRes = await Promise.race([fuP, sleep(1000).then(() => null)])
+              assert.ok(fuRes && fuRes.ok === false, `M6-RT-DowngradeResolvesWaiter 违例：在途降级后真实 sendTurn 永挂未退出 (got ${JSON.stringify(fuRes)})`)
+              assert.equal(fuRes.error?.includes('回合超时'), false, 'M6-RT-DowngradeResolvesWaiter 违例：在途降级不得造假超时')
+              await waitUntil('dg runner idle', () => runner.isIdle(), 1500)
+              assert.equal(mgr.activeOwnerCount(), 0)
+            } finally {
+              await runner.shutdown()
+              mgr.dispose('shutdown')
+            }
+          }
+
+          // 3) 同截止取消与超时竞态（Astra R2 #1）：事件循环卡过 deadline、物理计时器尚未执行时调用 releaseWaiter，绝不落成 idle-expired/capped
+          {
+            for (const cause of ['user-stop', 'superseded']) {
+              let nowMono = 0
+              const pendingCbs = []
+              const stalledClock = {
+                monotonicNow: () => nowMono,
+                wallNow: () => 1_700_000_000_000 + nowMono,
+                schedule(_delay, cb) {
+                  let cancelled = false
+                  pendingCbs.push(() => { if (!cancelled) cb() })
+                  return { cancel() { cancelled = true } }
+                }
+              }
+              const mgr = new clean.MonitorManager({ clock: stalledClock, hostInstanceId: `m6-rt-race-${cause}`, mode: { default: 'enforce' } })
+              const endedEvents = []
+              let stopCount = 0
+              let fireCount = 0
+              const k = new KernelMod.ExecutionKernel({
+                monitorManager: mgr,
+                onTurnMonitorEnd: (_taskId, end) => endedEvents.push(end),
+                matches: () => true,
+                status: () => 'running',
+                taskSnapshot: () => ({ status: 'running' }),
+                turnBudgetMs: () => 100,
+                turnTotalCapMs: () => 1000,
+                onSessionInstalled: () => {},
+                purgeTaskWorkflowState: () => {},
+                drainEvents: async () => true,
+                composeTurnEvents: () => ({ onEvent() {}, onTurnEnd() {} }),
+                retainRetiredSession: () => {},
+                registerOrphanLaunchCleanup: async () => {}
+              })
+              const router = new m6RouterMod.SessionTurnRouter()
+              k.installSession({
+                taskId: 'race-t', router, generation: 1, workdir: dir,
+                session: { sessionId: 'race-s', turnScoped: true, async send() {}, async stop() { stopCount++ }, async close() {} }
+              })
+              const s = k.idleSentinel('race-t', () => { fireCount++ })
+              // 推进单调时间超过截止（150 >= 100）但不执行定时器回调，模拟事件循环阻塞后用户取消先进入 releaseWaiter
+              nowMono = 150
+              assert.equal(k.releaseWaiter('race-t', cause), true)
+              // 即使滞后的旧定时器回调随后触发，也不得再次裁决
+              for (const cb of pendingCbs) cb()
+              const res = await s.timeout
+              assert.equal(fireCount, 0, 'M6-RT-SameDeadlineCancelRace 违例：逾期前取消触发了 onFire')
+              assert.equal(stopCount, 0, 'M6-RT-SameDeadlineCancelRace 违例：逾期前取消误调了看门狗 stop')
+              assert.equal(res.error?.includes('回合超时'), false, 'M6-RT-SameDeadlineCancelRace 违例：取消返回了超时错误')
+              assert.equal(endedEvents.length, 1, 'M6-RT-SameDeadlineCancelRace 违例：未回调 onTurnMonitorEnd')
+              assert.equal(endedEvents[0].exit, 'released', `M6-RT-SameDeadlineCancelRace 违例：逾期取消被错裁成 ${endedEvents[0].exit}`)
+              assert.equal(endedEvents[0].reasonCode, cause, `M6-RT-SameDeadlineCancelRace 违例：取消原因被覆盖为 ${endedEvents[0].reasonCode}`)
+              assert.equal(mgr.activeOwnerCount(), 0)
+              mgr.dispose('shutdown')
+            }
+          }
+
+          // 4) 零预算同步超时绝不得在 stop 之后继续调用 session.send（防 stop → send 倒序）
+          {
+            const d4 = await mkdtemp(path.join(dir, 'zero-budget-'))
+            const store = new TaskStore(d4)
+            const mgr = new clean.MonitorManager({
+              clock: clean.createSystemMonitorClock(),
+              hostInstanceId: 'm6-rt-zero',
+              mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'enforce', 'tool-call': 'enforce' } }
+            })
+            const callOrder = []
+            const backend = {
+              id: 'm6-rt-zero-be', label: 'zero', supportsResume: true,
+              async probe() { return { ok: true, detail: '' } },
+              async start({ events: raw, turn }) {
+                setTimeout(() => raw.onTurnEnd({ ok: true, response: 'INIT' }, turn), 10)
+                return {
+                  sessionId: 'zero_s1', turnScoped: true,
+                  async send() { callOrder.push('send') },
+                  async stop() { callOrder.push('stop') },
+                  async close() {}
+                }
+              }
+            }
+            process.env.AGENTDECK_TURN_IDLE_MS = '5000'
+            const runner = new RunnerCtor(store, new Map([[backend.id, backend]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }), undefined, { monitorManager: mgr })
+            try {
+              const t = store.create({ title: 'zero-t', prompt: 'init', workdir: d4, backend: backend.id })
+              runner.enqueue(t)
+              await waitUntil('zero init done', () => store.get(t.id)?.status === 'done' && runner.isIdle(), 3000)
+              const session = runner.kernel.sessionOf(t.id)
+              const claim = { taskId: t.id, runId: 'run_zero_manual' }
+              store.update(t.id, { status: 'running', runId: claim.runId, executionOwner: undefined })
+              runner.kernel.setClaim(t.id, claim)
+              runner.turnBudgetMs = () => 0
+              const sendRes = await runner.sendTurn(t.id, session, 'must-not-send', claim)
+              assert.equal(sendRes.ok, false)
+              assert.equal(callOrder.includes('stop'), true, 'M6-RT-ZeroBudgetNoSend 违例：零预算未停止会话')
+              assert.equal(callOrder.includes('send'), false, `M6-RT-ZeroBudgetNoSend 违例：零预算超时后仍调用了 session.send (order=${callOrder.join('->')})`)
+              assert.equal(mgr.activeOwnerCount(), 0)
+            } finally {
+              await runner.shutdown()
+              mgr.dispose('shutdown')
+            }
+          }
+
+          // 5) 关机排水期间立即拒绝 followUp 与 sendFollowUpNow，绝不提交新 Run
+          {
+            const d5 = await mkdtemp(path.join(dir, 'shut-gate-'))
+            const store = new TaskStore(d5)
+            const backend = {
+              id: 'm6-rt-shut-be', label: 'shut', supportsResume: true,
+              async probe() { return { ok: true, detail: '' } },
+              async start({ events: raw, turn }) {
+                setTimeout(() => raw.onTurnEnd({ ok: true, response: 'DONE' }, turn), 10)
+                return { sessionId: 'shut_s1', turnScoped: true, async send() {}, async stop() {}, async close() {} }
+              }
+            }
+            const runner = new RunnerCtor(store, new Map([[backend.id, backend]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }))
+            let releaseDrain
+            const drainGate = new Promise((resolve) => { releaseDrain = resolve })
+            try {
+              const t = store.create({ title: 'shut-t', prompt: 'init', workdir: d5, backend: backend.id })
+              runner.enqueue(t)
+              await waitUntil('shut init done', () => store.get(t.id)?.status === 'done' && runner.isIdle(), 3000)
+              const beforeRunId = store.get(t.id)?.runId
+              const origClose = runner.eventPump.close.bind(runner.eventPump)
+              runner.eventPump.close = async (...args) => { await drainGate; return origClose(...args) }
+              const shutP = runner.shutdown()
+              const fuRes = await runner.followUp(t.id, 'late-followup')
+              const nowRes = await runner.sendFollowUpNow(t.id, { content: 'late-now' })
+              assert.equal(fuRes.ok, false, 'M6-RT-ShutdownGate 违例：关机排水期间仍受理了 followUp')
+              assert.equal(nowRes.ok, false, 'M6-RT-ShutdownGate 违例：关机排水期间仍受理了 sendFollowUpNow')
+              assert.equal(store.get(t.id)?.runId, beforeRunId, 'M6-RT-ShutdownGate 违例：关机排水期间提交了新 Run')
+              releaseDrain()
+              await shutP
+            } finally {
+              releaseDrain?.()
+            }
+          }
+
+          // 6) 多原因 pauseWatchdog 嵌套 + 匿名工具宽限 + shadow → off 观察记录零残留
+          {
+            const clock = clean.createManualMonitorClock()
+            const mgr = new clean.MonitorManager({ clock, hostInstanceId: 'm6-rt-nest', mode: { default: 'enforce' } })
+            const k = new KernelMod.ExecutionKernel({
+              monitorManager: mgr,
+              matches: () => true,
+              status: () => 'running',
+              taskSnapshot: () => ({ status: 'running' }),
+              turnBudgetMs: () => 100,
+              turnTotalCapMs: () => 1000,
+              onSessionInstalled: () => {},
+              purgeTaskWorkflowState: () => {},
+              drainEvents: async () => true,
+              composeTurnEvents: () => ({ onEvent() {}, onTurnEnd() {} }),
+              retainRetiredSession: () => {},
+              registerOrphanLaunchCleanup: async () => {}
+            })
+            let fired = 0
+            const s = k.idleSentinel('nest-t', () => { fired++ })
+            k.pauseWatchdog('nest-t', 'bg-wait')
+            k.pauseWatchdog('nest-t', 'manual')
+            clock.advance(400)
+            assert.equal(fired, 0)
+            k.resumeWatchdog('nest-t', 'manual')
+            clock.advance(400)
+            assert.equal(fired, 0, 'M6-RT-PauseNestingAndShadowOff 违例：仅恢复 manual 不得解除 bg-wait 暂停')
+            k.resumeWatchdog('nest-t', 'bg-wait')
+            clock.advance(100)
+            await s.timeout
+            assert.equal(fired, 1)
+
+            // 匿名工具宽限 started → 延至 3x → result → 回到 1x 到期
+            let anonFired = 0
+            const sAnon = k.idleSentinel('anon-t', () => { anonFired++ })
+            k.observeWatchdogTool('anon-t', { phase: 'started' })
+            clock.advance(150)
+            assert.equal(anonFired, 0, '匿名工具宽限应跨过 1x 预算')
+            k.observeWatchdogTool('anon-t', { phase: 'result' })
+            clock.advance(100)
+            await sAnon.timeout
+            assert.equal(anonFired, 1, '匿名工具完成后应按正常 1x 预算到期')
+
+            // shadow → off → finish('settled') 零残留 open 观察记录
+            const extMgr = new clean.MonitorManager({ clock, hostInstanceId: 'm6-rt-so', mode: { default: 'shadow' } })
+            const ctrl = TurnSettleMod.openTurnSettleMonitor({ scope: 'shadow-off', idleMs: 200, onTimeout: () => {} }, { manager: extMgr, clock })
+            assert.equal(extMgr.list('turn').filter((x) => x.lifecycle === 'open').length, 1)
+            extMgr.setMode({ default: 'off' })
+            ctrl.finish('settled')
+            assert.equal(extMgr.list('turn').filter((x) => x.lifecycle === 'open').length, 0, 'M6-RT-PauseNestingAndShadowOff 违例：shadow→off 后残留 open 观察记录')
+            extMgr.dispose('shutdown')
+            mgr.dispose('shutdown')
+          }
+        } finally {
+          if (prevIdle === undefined) delete process.env.AGENTDECK_TURN_IDLE_MS
+          else process.env.AGENTDECK_TURN_IDLE_MS = prevIdle
+          await rm(dir, { recursive: true, force: true }).catch(() => {})
+        }
+      }
+      await runM6RtCoreFixes()
+      console.log('PASS m6-rt-single-adjudicator-cancel-race-downgrade-zero-shutdown')
+
+      // M6-8（红队闭环②）：Claude 排水窗后主 assistant 到达恢复两层看门狗防永久冻结 + BackgroundTaskObserver 暂停对称性
+      const runM6RtClaudeDrainAndBgObserver = async ({ ClaudeMod = m6ClaudeMod, BgObsMod = m6BgObsMod } = {}) => {
+        const prevIdle = process.env.AGENTDECK_TURN_IDLE_MS
+        const prevDrain = process.env.AGENTDECK_BG_DRAIN_GRACE_MS
+        const prevBgCap = process.env.AGENTDECK_BG_WAIT_CAP_MS
+        const prevPath = process.env.PATH ?? ''
+        const dir = await mkdtemp(path.join(temp, 'm6-rt-claude-'))
+        try {
+          // 1) 真实 Claude 适配器：进入后台等待 → 空 background_tasks_changed 切排水窗 → 主 assistant 到达（无 init/task_notification）→ 随后进程静默，宿主看门狗必须恢复并在预算内判超时（绝不永久冻结）
+          {
+            const fakeBinDir = path.join(dir, 'bin')
+            const fakePkgDir = path.join(fakeBinDir, 'node_modules', 'fake-m6-claude')
+            await mkdir(fakePkgDir, { recursive: true })
+            const claudeJs = path.join(fakePkgDir, 'claude.js')
+            await writeFile(claudeJs, [
+              '#!/usr/bin/env node',
+              `import readline from 'node:readline';`,
+              `const emit = (o) => process.stdout.write(JSON.stringify(o) + '\\n');`,
+              `const rl = readline.createInterface({ input: process.stdin });`,
+              `rl.on('line', (line) => {`,
+              `  if (!line.trim()) return;`,
+              `  emit({ type: 'system', subtype: 'init', session_id: 'sess_m6_drain', claude_code_version: '2.1.286', model: 'fake-drain' });`,
+              `  emit({ type: 'system', subtype: 'task_started', task_id: 'bg_d1', task_type: 'local_bash', description: 'short bg', is_backgrounded: true });`,
+              `  emit({ type: 'result', result: 'STARTED', is_error: false, duration_ms: 10, num_turns: 1, total_cost_usd: 0.01, usage: { input_tokens: 10, output_tokens: 5 } });`,
+              `  setTimeout(() => emit({ type: 'system', subtype: 'background_tasks_changed', tasks: [] }), 40);`,
+              `  setTimeout(() => emit({ type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'text', text: 'MAIN_ASSISTANT_RESUMED' }] } }), 90);`,
+              `  setTimeout(() => process.exit(0), 30000);`,
+              `});`
+            ].join('\n'), 'utf8')
+            if (process.platform === 'win32') {
+              await writeFile(path.join(fakeBinDir, 'claude.cmd'), `@ECHO OFF\r\nnode "%~dp0\\node_modules\\fake-m6-claude\\claude.js" %*\r\n`, 'utf8')
+            } else {
+              await writeFile(path.join(fakeBinDir, 'claude'), `#!/bin/sh\nexec node "${claudeJs}" "$@"\n`, { mode: 0o755 })
+            }
+            process.env.PATH = `${fakeBinDir}${path.delimiter}${prevPath}`
+            process.env.AGENTDECK_TURN_IDLE_MS = '220'
+            process.env.AGENTDECK_BG_DRAIN_GRACE_MS = '60000'
+            process.env.AGENTDECK_BG_WAIT_CAP_MS = '60000'
+            const cDir = await mkdtemp(path.join(dir, 'store-'))
+            const store = new TaskStore(cDir)
+            const mgr = new clean.MonitorManager({
+              clock: clean.createSystemMonitorClock(),
+              hostInstanceId: 'm6-rt-claude-drain',
+              mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'enforce', 'tool-call': 'enforce' } }
+            })
+            const claude = ClaudeMod.createClaudeBackend()
+            const runner = new TaskRunner(store, new Map([['claude', claude]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }), undefined, { monitorManager: mgr })
+            try {
+              const t = store.create({ title: 'claude-drain-freeze', prompt: 'go', workdir: cDir, backend: 'claude' })
+              runner.enqueue(t)
+              const finished = await Promise.race([
+                waitUntil('claude drain resume timeout', () => store.get(t.id)?.status === 'failed' && runner.isIdle(), 2500).then(() => true, () => false),
+                sleep(2200).then(() => false)
+              ])
+              assert.equal(finished, true, 'M6-RT-ClaudeDrainAssistantResumes 违例：排水窗后主 assistant 到达未退出后台等待导致看门狗永久冻结')
+              assert.equal(store.get(t.id)?.error?.includes('回合超时'), true, `M6-RT-ClaudeDrainAssistantResumes 违例：预期恢复看门狗后回合超时 (got ${store.get(t.id)?.error})`)
+              assert.equal(mgr.activeOwnerCount(), 0)
+            } finally {
+              await runner.shutdown()
+              mgr.dispose('shutdown')
+            }
+          }
+
+          // 2) BackgroundTaskObserver 暂停对称性：finish('released','disposed') 立即恢复、旧 null 不抢恢复新等待、finish('settled') 保留排水窗暂停
+          {
+            const clock = clean.createManualMonitorClock(1000, 1000)
+            const mgr = new clean.MonitorManager({ clock, hostInstanceId: 'm6-rt-bgobs', mode: { default: 'enforce' } })
+            let pauseCalls = 0
+            let resumeCalls = 0
+            const pausedReasons = new Set()
+            const obs = new BgObsMod.BackgroundTaskObserver({
+              isCurrentRun: () => true,
+              taskOf: () => ({ id: 't_obs', runId: 'r_obs', status: 'running' }),
+              updateIf: () => true,
+              pushTask: () => {},
+              emitHostMonitorEvent: () => true,
+              pauseWatchdog: (_id, reason) => { pauseCalls++; pausedReasons.add(reason ?? 'bg-wait') },
+              resumeWatchdog: (_id, reason) => { resumeCalls++; pausedReasons.delete(reason ?? 'bg-wait') },
+              monitorManager: mgr,
+              now: () => clock.wallNow()
+            })
+            const claim = { taskId: 't_obs', runId: 'r_obs' }
+            const stamp = { id: 'turn_1', seq: 1 }
+            const ctrl1 = obs.onBackgroundWaitStart('t_obs', { since: 1000, totalMs: 5000, tasks: () => [{ taskId: 'b1', label: 'b1', startedAt: 1000, lastActivityAt: 1000 }], onCapped: () => {} }, claim, stamp)
+            assert.equal(pausedReasons.has('bg-wait'), true)
+            ctrl1.finish('released', 'disposed')
+            assert.equal(pausedReasons.has('bg-wait'), false, 'M6-RT-BgObserverPauseSymmetry 违例：controller.finish(released, disposed) 未对称恢复 bg-wait 暂停')
+
+            // superseded 新等待开启期间，迟到 onAdapterBackgroundWait(null) 不得提前解冻；finish('settled') 移交排水窗保持暂停直到 null 到达
+            const ctrlA = obs.onBackgroundWaitStart('t_obs', { since: 1000, totalMs: 5000, tasks: () => [{ taskId: 'bA', label: 'bA', startedAt: 1000, lastActivityAt: 1000 }], onCapped: () => {} }, claim, stamp)
+            const ctrlB = obs.onBackgroundWaitStart('t_obs', { since: 1000, totalMs: 5000, tasks: () => [{ taskId: 'bB', label: 'bB', startedAt: 1000, lastActivityAt: 1000 }], onCapped: () => {} }, claim, stamp)
+            void ctrlA
+            assert.equal(pausedReasons.has('bg-wait'), true)
+            obs.onAdapterBackgroundWait('t_obs', null, claim, stamp)
+            assert.equal(pausedReasons.has('bg-wait'), true, 'M6-RT-BgObserverPauseSymmetry 违例：活跃等待仍在途时迟到 null 提前解冻了看门狗')
+            ctrlB.finish('settled')
+            assert.equal(pausedReasons.has('bg-wait'), true, 'M6-RT-BgObserverPauseSymmetry 违例：drain 移交 finish(settled) 提前解冻了看门狗')
+            obs.onAdapterBackgroundWait('t_obs', null, claim, stamp)
+            assert.equal(pausedReasons.has('bg-wait'), false, 'M6-RT-BgObserverPauseSymmetry 违例：drain 结束后 onAdapterBackgroundWait(null) 未恢复看门狗')
+            assert.equal(pauseCalls >= 2 && resumeCalls >= 2, true)
+            mgr.dispose('shutdown')
+          }
+        } finally {
+          process.env.PATH = prevPath
+          if (prevIdle === undefined) delete process.env.AGENTDECK_TURN_IDLE_MS
+          else process.env.AGENTDECK_TURN_IDLE_MS = prevIdle
+          if (prevDrain === undefined) delete process.env.AGENTDECK_BG_DRAIN_GRACE_MS
+          else process.env.AGENTDECK_BG_DRAIN_GRACE_MS = prevDrain
+          if (prevBgCap === undefined) delete process.env.AGENTDECK_BG_WAIT_CAP_MS
+          else process.env.AGENTDECK_BG_WAIT_CAP_MS = prevBgCap
+          await rm(dir, { recursive: true, force: true }).catch(() => {})
+        }
+      }
+      await runM6RtClaudeDrainAndBgObserver()
+      console.log('PASS m6-rt-claude-drain-resume-and-bg-observer-symmetry')
+
+      // M6-9（红队闭环③）：OpenCode Server 归属白名单/延迟 stop 串轮/3x 动态工具宽限与收缩无棘轮 + ZCode 独立 startCallbackTurn 与噪音屏蔽
+      const runM6RtOpencodeAndZcodeCallback = async ({
+        OpencodeMod = m6OpencodeMod,
+        ZcodeMod = m6ZcodeMod,
+        TurnSettleMod = m6TurnSettleMod,
+        MonitorMod = clean
+      } = {}) => {
+        const prevCap = process.env.AGENTDECK_TURN_CAP_MS
+        const dir = await mkdtemp(path.join(temp, 'm6-rt-oc-zc-'))
+        try {
+          // 1) OpenCode Server：无 sessionID 的 server.heartbeat / global.noise 绝不续命空转预算、绝不发 raw，只计 heartbeat
+          {
+            let hbInterval
+            const fakeFetch = async (input, init = {}) => {
+              const u = new URL(input)
+              if (u.pathname === '/session' && init.method === 'POST') return Response.json({ id: 'oc_attr_1' })
+              if (u.pathname === '/session/oc_attr_1/prompt_async') return new Response(null, { status: 204 })
+              if (u.pathname === '/session/oc_attr_1/message') return Response.json([])
+              if (u.pathname === '/session/oc_attr_1/abort' || u.pathname === '/session/oc_attr_1') return Response.json(true)
+              if (u.pathname === '/event') {
+                const stream = new ReadableStream({
+                  start(controller) {
+                    const enc = new TextEncoder()
+                    hbInterval = setInterval(() => {
+                      try {
+                        controller.enqueue(enc.encode(`data: ${JSON.stringify({ type: 'server.heartbeat', properties: {} })}\n\n`))
+                        controller.enqueue(enc.encode(`data: ${JSON.stringify({ type: 'global.noise', properties: { tick: Date.now() } })}\n\n`))
+                      } catch {}
+                    }, 35)
+                    init.signal?.addEventListener('abort', () => { clearInterval(hbInterval); try { controller.close() } catch {} }, { once: true })
+                  },
+                  cancel() { clearInterval(hbInterval) }
+                })
+                return new Response(stream, { headers: { 'content-type': 'text/event-stream' } })
+              }
+              throw new Error(`Unexpected ${u.pathname}`)
+            }
+            const oc = OpencodeMod.createOpencodeServerBackend({ baseUrl: 'http://fake', fetch: fakeFetch, skipVersionProbe: true })
+            let hbCount = 0
+            let activityCount = 0
+            const emittedEvents = []
+            let startErr = ''
+            try {
+              const s = await Promise.race([
+                oc.start({
+                  prompt: 'silent with heartbeats', workdir: dir, mode: 'build', idleTimeoutMs: 160,
+                  events: {
+                    onEvent: (e) => emittedEvents.push(e),
+                    onHeartbeat: () => { hbCount++ },
+                    onTurnActivity: () => { activityCount++ },
+                    onTurnEnd: () => {}
+                  }
+                }),
+                sleep(900).then(() => { throw new Error('M6-RT-OpencodeAttribution 违例：无归属 server.heartbeat 续命了 OpenCode 回合导致未超时') })
+              ])
+              await s.close().catch(() => {})
+            } catch (err) {
+              startErr = err instanceof Error ? err.message : String(err)
+            } finally {
+              clearInterval(hbInterval)
+            }
+            assert.equal(startErr.includes('OpenCode session prompt timed out'), true, `M6-RT-OpencodeAttribution 违例：预期超时错误 (got ${startErr})`)
+            assert.equal(emittedEvents.some((e) => e.kind === 'raw'), false, 'M6-RT-OpencodeAttribution 违例：无归属帧泄漏为 raw 事件')
+            assert.equal(activityCount, 0, 'M6-RT-OpencodeAttribution 违例：无归属帧触发了 onTurnActivity')
+            assert.equal(hbCount >= 2, true, `M6-RT-OpencodeAttribution 违例：server.heartbeat 未路由至 onHeartbeat (got ${hbCount})`)
+          }
+
+          // 2) OpenCode Server：回合 A 的延迟 /abort 在回合 B 启动后返回，绝不得误杀回合 B
+          {
+            let sseController
+            let promptCount = 0
+            let releaseAbort
+            const abortGate = new Promise((resolve) => { releaseAbort = resolve })
+            const pushSse = (obj) => sseController?.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(obj)}\n\n`))
+            const fakeFetch = async (input, init = {}) => {
+              const u = new URL(input)
+              if (u.pathname === '/session' && init.method === 'POST') return Response.json({ id: 'oc_stale_stop' })
+              if (u.pathname === '/session/oc_stale_stop/prompt_async') {
+                promptCount++
+                return new Response(null, { status: 204 })
+              }
+              if (u.pathname === '/session/oc_stale_stop/message') return Response.json([])
+              if (u.pathname === '/session/oc_stale_stop/abort') {
+                await abortGate
+                return Response.json(true)
+              }
+              if (u.pathname === '/session/oc_stale_stop') return Response.json(true)
+              if (u.pathname === '/event') {
+                const stream = new ReadableStream({
+                  start(controller) {
+                    sseController = controller
+                    init.signal?.addEventListener('abort', () => { try { controller.close() } catch {} }, { once: true })
+                  }
+                })
+                return new Response(stream, { headers: { 'content-type': 'text/event-stream' } })
+              }
+              throw new Error(`Unexpected ${u.pathname}`)
+            }
+            const oc = OpencodeMod.createOpencodeServerBackend({ baseUrl: 'http://fake', fetch: fakeFetch, skipVersionProbe: true })
+            const turnEnds = []
+            const startP = oc.start({
+              prompt: 'turn A', workdir: dir, mode: 'build', idleTimeoutMs: 2000,
+              events: { onEvent: () => {}, onTurnEnd: (r) => turnEnds.push(r) }
+            })
+            await waitUntil('oc turn A prompted', () => promptCount === 1 && !!sseController, 2000)
+            // 先完成回合 A 获取 session，再测试回合 A2 发起延迟 stop → A2 自然结束 → 启动回合 B → 放行旧 abort
+            pushSse({ id: 'init-t', type: 'message.part.delta', properties: { sessionID: 'oc_stale_stop', field: 'text', delta: 'INIT' } })
+            pushSse({ id: 'init-i', type: 'session.idle', properties: { sessionID: 'oc_stale_stop' } })
+            const session = await startP
+            try {
+              const turnA2P = session.send('turn A2')
+              await waitUntil('oc turn A2 prompted', () => promptCount === 2, 2000)
+              const staleStopP = session.stop()
+              pushSse({ id: 'a2-t', type: 'message.part.delta', properties: { sessionID: 'oc_stale_stop', field: 'text', delta: 'A2-OK' } })
+              pushSse({ id: 'a2-i', type: 'session.idle', properties: { sessionID: 'oc_stale_stop' } })
+              await turnA2P
+              let turnBFailed = null
+              const turnBP = session.send('turn B').catch((err) => { turnBFailed = err })
+              // M6-R2：在旧 /abort 尚未收口前，新回合 B 绝不得抢先发 prompt_async（避免远端延迟执行的旧 /abort 命中 B）
+              await sleep(45)
+              assert.equal(promptCount, 2, `M6-R2-OpencodeRemoteAbortOrder 违例：旧 /abort 仍在途时回合 B 提前发出了 prompt_async (promptCount=${promptCount})`)
+              releaseAbort()
+              await staleStopP
+              await waitUntil('oc turn B prompted after abort', () => promptCount === 3 || turnBFailed !== null, 2000)
+              assert.equal(turnBFailed, null, `M6-RT-OpencodeStaleStop 违例：旧回合延迟 /abort 误杀了新回合 B (${turnBFailed})`)
+              pushSse({ id: 'b-t', type: 'message.part.delta', properties: { sessionID: 'oc_stale_stop', field: 'text', delta: 'TURN-B-OK' } })
+              pushSse({ id: 'b-i', type: 'session.idle', properties: { sessionID: 'oc_stale_stop' } })
+              await turnBP
+              assert.equal(turnBFailed, null, `M6-RT-OpencodeStaleStop 违例：回合 B 被旧 stop 中断 (${turnBFailed})`)
+              assert.equal(turnEnds[turnEnds.length - 1]?.ok && turnEnds[turnEnds.length - 1]?.response === 'TURN-B-OK', true, 'M6-RT-OpencodeStaleStop 违例：回合 B 未正常完成')
+            } finally {
+              releaseAbort?.()
+              await session.close().catch(() => {})
+            }
+          }
+
+          // 3) OpenCode Server 3x 工具宽限 + 动态预算工具结束收缩无 idleDeadline 棘轮
+          {
+            const fakeFetch = async (input, init = {}) => {
+              const u = new URL(input)
+              if (u.pathname === '/session' && init.method === 'POST') return Response.json({ id: 'oc_grace_1' })
+              if (u.pathname === '/session/oc_grace_1/prompt_async') return new Response(null, { status: 204 })
+              if (u.pathname === '/session/oc_grace_1/message') return Response.json([])
+              if (u.pathname === '/session/oc_grace_1/abort' || u.pathname === '/session/oc_grace_1') return Response.json(true)
+              if (u.pathname === '/event') {
+                const timers = []
+                const stream = new ReadableStream({
+                  start(controller) {
+                    const enc = new TextEncoder()
+                    const sendEv = (ev) => controller.enqueue(enc.encode(`data: ${JSON.stringify(ev)}\n\n`))
+                    timers.push(setTimeout(() => sendEv({ id: 'g1', type: 'message.part.updated', properties: { sessionID: 'oc_grace_1', part: { id: 'p1', callID: 'c1', type: 'tool', tool: 'Bash', state: { status: 'running' } } } }), 25))
+                    timers.push(setTimeout(() => sendEv({ id: 'g2', type: 'message.part.updated', properties: { sessionID: 'oc_grace_1', part: { id: 'p1', callID: 'c1', type: 'tool', tool: 'Bash', state: { status: 'completed', output: 'ok' } } } }), 240))
+                    timers.push(setTimeout(() => sendEv({ id: 'g3', type: 'message.part.delta', properties: { sessionID: 'oc_grace_1', field: 'text', delta: 'GRACE-OK' } }), 260))
+                    timers.push(setTimeout(() => sendEv({ id: 'g4', type: 'session.idle', properties: { sessionID: 'oc_grace_1' } }), 270))
+                    init.signal?.addEventListener('abort', () => { for (const t of timers) clearTimeout(t); try { controller.close() } catch {} }, { once: true })
+                  },
+                  cancel() { for (const t of timers) clearTimeout(t) }
+                })
+                return new Response(stream, { headers: { 'content-type': 'text/event-stream' } })
+              }
+              throw new Error(`Unexpected ${u.pathname}`)
+            }
+            const oc = OpencodeMod.createOpencodeServerBackend({ baseUrl: 'http://fake', fetch: fakeFetch, skipVersionProbe: true })
+            let endRes
+            let graceErr = ''
+            try {
+              const s = await oc.start({
+                prompt: 'tool grace', workdir: dir, mode: 'build', idleTimeoutMs: 130,
+                events: { onEvent: () => {}, onTurnEnd: (r) => { endRes = r } }
+              })
+              await s.close().catch(() => {})
+            } catch (err) {
+              graceErr = err instanceof Error ? err.message : String(err)
+            }
+            assert.equal(endRes?.ok && endRes.response === 'GRACE-OK', true, `M6-RT-OpencodeDynamicBudget 违例：OpenCode 工具 3x 宽限失效 (err=${graceErr})`)
+
+            // 假时钟验证：以 300ms 工具宽限开单，10ms 收到 tool-phase 结束恢复 100ms，必须在 t=110 触发而非棘轮拖到 t=300
+            const mc = MonitorMod.createManualMonitorClock()
+            const mgr = new MonitorMod.MonitorManager({ clock: mc, hostInstanceId: 'm6-rt-shrink', mode: { default: 'enforce' } })
+            let toolActive = true
+            let shrunkTimeoutAt = -1
+            const ctrl = TurnSettleMod.openTurnSettleMonitor({
+              scope: 'opencode-shrink',
+              idleMs: () => (toolActive ? 300 : 100),
+              onTimeout: () => { shrunkTimeoutAt = mc.monotonicNow() }
+            }, { manager: mgr, clock: mc })
+            mc.advance(10)
+            toolActive = false
+            ctrl.noteActivity('tool-phase', 'c1:result')
+            mc.advance(100)
+            assert.equal(shrunkTimeoutAt, 110, `M6-RT-OpencodeDynamicBudget 违例：工具结束后 idleDeadline 棘轮未回落至 1x 预算 (got timeoutAt=${shrunkTimeoutAt})`)
+            assert.equal(mgr.activeOwnerCount(), 0)
+            mgr.dispose('shutdown')
+          }
+
+          // 4) ZCode 独立 startCallbackTurn()：挂载 zcode-callback 监测、过滤 session.titleUpdated / 空 state.updated / server-* 噪音、静默超时且迟到终态不双发
+          {
+            const zDir = await mkdtemp(path.join(dir, 'zcode-cb-'))
+            const fakeZcodeCb = path.join(zDir, 'fake-zcode-cb.mjs')
+            await writeFile(fakeZcodeCb, [
+              `import readline from 'node:readline';`,
+              `const write = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');`,
+              `const rl = readline.createInterface({ input: process.stdin });`,
+              `let sid = 'zc_cb_1';`,
+              `let noiseTimer;`,
+              `rl.on('line', (line) => {`,
+              `  if (!line.trim()) return;`,
+              `  const m = JSON.parse(line);`,
+              `  if (m.method === 'session/create') return write({ jsonrpc: '2.0', id: m.id, result: { session: { sessionId: sid } } });`,
+              `  if (m.method === 'session/subscribe') return write({ jsonrpc: '2.0', id: m.id, result: {} });`,
+              `  if (m.method === 'session/send') {`,
+              `    write({ jsonrpc: '2.0', id: m.id, result: {} });`,
+              `    write({ jsonrpc: '2.0', method: 'session/event', params: { sessionId: sid, type: 'session.updated', payload: { taskId: 'bg_cb_1', toolCallId: 'c_bg', toolName: 'Bash', taskKind: 'bash', status: 'running', description: 'cb bg' } } });`,
+              `    write({ jsonrpc: '2.0', method: 'session/event', params: { sessionId: sid, type: 'turn.completed', payload: { kind: 'turn.terminal', status: 'success', resultType: 'finish', tokenCount: 10, durationMs: 10 } } });`,
+              `    setTimeout(() => {`,
+              `      write({ jsonrpc: '2.0', method: 'session/event', params: { sessionId: sid, type: 'session.updated', payload: { taskId: 'bg_cb_1', toolCallId: 'c_bg', toolName: 'Bash', taskKind: 'bash', status: 'completed' } } });`,
+              `      write({ jsonrpc: '2.0', method: 'session/event', params: { sessionId: sid, type: 'turn.started', payload: { backgroundSource: 'bash', inputSource: 'background_task', input: '<task-notification>bg_cb_1</task-notification>' } } });`,
+              `      let n = 0;`,
+              `      noiseTimer = setInterval(() => {`,
+              `        n++;`,
+              `        write({ jsonrpc: '2.0', method: 'session/event', params: { sessionId: sid, type: 'session.titleUpdated', payload: { title: 't' + n } } });`,
+              `        write({ jsonrpc: '2.0', method: 'state.updated', params: { patch: {} } });`,
+              `        write({ jsonrpc: '2.0', id: 'server-' + n, method: 'server/noop', params: {} });`,
+              `      }, 35);`,
+              `      setTimeout(() => {`,
+              `        clearInterval(noiseTimer);`,
+              `        write({ jsonrpc: '2.0', method: 'session/event', params: { sessionId: sid, type: 'turn.completed', payload: { kind: 'turn.terminal', status: 'success', resultType: 'finish', tokenCount: 5, durationMs: 5 } } });`,
+              `      }, 750);`,
+              `    }, 40);`,
+              `    return;`,
+              `  }`,
+              `  if (m.method === 'session/stop' || m.method === 'session/close') {`,
+              `    clearInterval(noiseTimer);`,
+              `    return write({ jsonrpc: '2.0', id: m.id, result: {} });`,
+              `  }`,
+              `});`
+            ].join('\n'), 'utf8')
+            process.env.AGENTDECK_TURN_CAP_MS = '220'
+            const mgr = new clean.MonitorManager({
+              clock: clean.createSystemMonitorClock(),
+              hostInstanceId: 'm6-rt-zcode-cb',
+              mode: { default: 'enforce' }
+            })
+            const openedScopes = []
+            const turnEnds = []
+            const backend = ZcodeMod.createZcodeBackend(() => ({ nodePath: process.execPath, zcodePath: fakeZcodeCb }))
+            const session = await backend.start({
+              prompt: 'trigger callback turn', workdir: zDir, mode: 'yolo',
+              events: {
+                onEvent: () => {},
+                onTurnEnd: (r) => turnEnds.push(r),
+                onTurnMonitorStart: (req) => {
+                  openedScopes.push(req.scope)
+                  return TurnSettleMod.openTurnSettleMonitor(req, { manager: mgr, identity: { taskId: 'zc-cb', runId: 'r1' }, targetId: `standalone:${req.scope}` })
+                }
+              }
+            })
+            try {
+              const timedOut = await Promise.race([
+                waitUntil('zcode callback timeout', () => turnEnds.length >= 1, 1400).then(() => true, () => false),
+                sleep(1000).then(() => false)
+              ])
+              assert.equal(openedScopes.includes('zcode-callback'), true, `M6-RT-ZcodeCallbackAndNoise 违例：startCallbackTurn 未通过统一监测器挂载 zcode-callback (scopes=${openedScopes.join(',')})`)
+              assert.equal(timedOut, true, 'M6-RT-ZcodeCallbackAndNoise 违例：噪音帧续命或缺失回调监测导致回调回合未按期超时')
+              assert.equal(turnEnds[0]?.ok, false, 'M6-RT-ZcodeCallbackAndNoise 违例：噪音帧续命导致回调回合未超时反而按迟到终态成功')
+              assert.equal(turnEnds[0]?.error?.includes('后台回调回合超时'), true, `M6-RT-ZcodeCallbackAndNoise 违例：预期回调超时文案 (got ${turnEnds[0]?.error})`)
+              // 等迟到 turn.completed 抵达后确认绝不双发 onTurnEnd 且零 owner 泄漏
+              await sleep(200)
+              assert.equal(turnEnds.length, 1, 'M6-RT-ZcodeCallbackAndNoise 违例：迟到 turn.completed 导致双发 onTurnEnd')
+              assert.equal(mgr.activeOwnerCount(), 0)
+            } finally {
+              await session.close().catch(() => {})
+              mgr.dispose('shutdown')
+            }
+          }
+        } finally {
+          if (prevCap === undefined) delete process.env.AGENTDECK_TURN_CAP_MS
+          else process.env.AGENTDECK_TURN_CAP_MS = prevCap
+          await rm(dir, { recursive: true, force: true }).catch(() => {})
+        }
+      }
+      await runM6RtOpencodeAndZcodeCallback()
+      console.log('PASS m6-rt-opencode-server-and-zcode-callback')
+
+      // M6-10（红队二轮闭环 ccl_mxqgtve8_8889cf）：分种单降 turn（后台仍 enforce）后回调静默必解阻 + shadow 观察者不冒充交接、
+      // 总结轮降级必清路由 openTurn 并退役连接、看门狗超时与 closeSession 共享单次 session.stop()、Claude 空 task_id 不撤排水窗
+      const runM6R2Closure = async ({ RunnerCtor = TaskRunner, ClaudeMod = m6ClaudeMod } = {}) => {
+        const prevIdle = process.env.AGENTDECK_TURN_IDLE_MS
+        const prevDrain = process.env.AGENTDECK_BG_DRAIN_GRACE_MS
+        const prevBgCap = process.env.AGENTDECK_BG_WAIT_CAP_MS
+        const prevPath = process.env.PATH ?? ''
+        const dir = await mkdtemp(path.join(temp, 'm6-r2-closure-'))
+        try {
+          // 1) 分种单降（仅 turn→off、background-task 保持 enforce）：后台正常完成交还前台后若回调静默，必须经 degradedBgWaitWaiters 有界兜底
+          //    无损 detach 解阻（绝不用树杀解阻，真实孙进程仍存活），绝不永久占槽；
+          //    并覆盖 shadow 观察者隔离、双降跨 50ms、旧 attempt / 旧 runId 干扰
+          {
+            const isPidAlive = (pid) => {
+              if (!Number.isFinite(pid) || pid <= 0) return false
+              try { process.kill(pid, 0); return true } catch { return false }
+            }
+            const killPidQuiet = (pid) => {
+              if (!Number.isFinite(pid) || pid <= 0) return
+              try { process.kill(pid, 'SIGKILL') } catch {}
+            }
+            const fakeBinDir = path.join(dir, 'bin-partial')
+            const fakePkgDir = path.join(fakeBinDir, 'node_modules', 'fake-m6-r2-partial')
+            await mkdir(fakePkgDir, { recursive: true })
+            const claudeJs = path.join(fakePkgDir, 'claude.js')
+            const triggerFile = path.join(dir, 'partial-bg-complete')
+            const pidFile = path.join(dir, 'partial-pids.json')
+            await writeFile(claudeJs, [
+              '#!/usr/bin/env node',
+              `import fs from 'node:fs';`,
+              `import cp from 'node:child_process';`,
+              `import readline from 'node:readline';`,
+              `const emit = (o) => process.stdout.write(JSON.stringify(o) + '\\n');`,
+              `const rl = readline.createInterface({ input: process.stdin });`,
+              `rl.on('line', (line) => {`,
+              `  if (!line.trim()) return;`,
+              `  const bgChild = cp.spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore', windowsHide: true });`,
+              `  fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ cliPid: process.pid, childPid: bgChild.pid }), 'utf8');`,
+              `  emit({ type: 'system', subtype: 'init', session_id: 'sess_m6_r2_p', claude_code_version: '2.1.286', model: 'fake-r2' });`,
+              `  emit({ type: 'system', subtype: 'task_started', task_id: 'bg_p1', task_type: 'local_bash', description: 'partial bg', is_backgrounded: true });`,
+              `  emit({ type: 'result', result: 'STARTED', is_error: false, duration_ms: 10, num_turns: 1, total_cost_usd: 0.01, usage: { input_tokens: 10, output_tokens: 5 } });`,
+              `  const t = setInterval(() => {`,
+              `    if (fs.existsSync(${JSON.stringify(triggerFile)})) {`,
+              `      clearInterval(t);`,
+              `      emit({ type: 'system', subtype: 'background_tasks_changed', tasks: [] });`,
+              `      emit({ type: 'system', subtype: 'init', session_id: 'sess_m6_r2_p', claude_code_version: '2.1.286', model: 'fake-r2' });`,
+              `    }`,
+              `  }, 20);`,
+              `  setTimeout(() => process.exit(0), 30000);`,
+              `});`
+            ].join('\n'), 'utf8')
+            if (process.platform === 'win32') {
+              await writeFile(path.join(fakeBinDir, 'claude.cmd'), `@ECHO OFF\r\nnode "%~dp0\\node_modules\\fake-m6-r2-partial\\claude.js" %*\r\n`, 'utf8')
+            } else {
+              await writeFile(path.join(fakeBinDir, 'claude'), `#!/bin/sh\nexec node "${claudeJs}" "$@"\n`, { mode: 0o755 })
+            }
+            process.env.PATH = `${fakeBinDir}${path.delimiter}${prevPath}`
+            process.env.AGENTDECK_TURN_IDLE_MS = '25000'
+            process.env.AGENTDECK_BG_DRAIN_GRACE_MS = '60000'
+            process.env.AGENTDECK_BG_WAIT_CAP_MS = '60000'
+            const cDir = await mkdtemp(path.join(dir, 'store-partial-'))
+            const store = new TaskStore(cDir)
+            const mgr = new clean.MonitorManager({
+              clock: clean.createSystemMonitorClock(),
+              hostInstanceId: 'm6-r2-partial',
+              mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'enforce', 'tool-call': 'enforce' } }
+            })
+            const claude = ClaudeMod.createClaudeBackend()
+            const runner = new RunnerCtor(store, new Map([['claude', claude]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }), undefined, { monitorManager: mgr })
+            let spawnedPids = null
+            try {
+              const t = store.create({ title: 'partial-downgrade', prompt: 'go', workdir: cDir, backend: 'claude' })
+              runner.enqueue(t)
+              await waitUntil('r2 partial post-turn', () => store.get(t.id)?.backgroundWait?.phase === 'post-turn' && mgr.activeOwnerCount() === 2, 4000)
+              spawnedPids = JSON.parse(await readFile(pidFile, 'utf8'))
+              assert.equal(isPidAlive(spawnedPids.childPid), true, '前置：真实后台孙进程应处于存活态')
+              // 仅将 turn 降级为 off，保持 background-task: enforce
+              mgr.setMode({ default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'off', 'tool-call': 'enforce' } })
+              await sleep(60)
+              assert.equal(store.get(t.id)?.status, 'running', '仅降级 turn 时仍在跑的 background-task 等待不得被提前终止')
+              // 放行后台任务正常完成并进入静默回调回合
+              await writeFile(triggerFile, 'done', 'utf8')
+              const unblocked = await Promise.race([
+                waitUntil('r2 partial callback unblocked', () => store.get(t.id)?.status === 'failed' && runner.isIdle(), 2500).then(() => true, () => false),
+                sleep(2200).then(() => false)
+              ])
+              assert.equal(unblocked, true, 'M6-R2-PartialDowngrade 违例：仅降级 turn 后后台正常完成进入静默回调时永久占槽挂死')
+              assert.equal(mgr.activeOwnerCount(), 0)
+              await sleep(80)
+              assert.equal(isPidAlive(spawnedPids.childPid), true, 'M6-R2-PartialDowngrade-NoTreeKill 违例：单降有界兜底不得用树杀解阻（真实孙进程被误杀）')
+            } finally {
+              await runner.shutdown()
+              mgr.dispose('shutdown')
+              if (spawnedPids) {
+                killPidQuiet(spawnedPids.childPid)
+                killPidQuiet(spawnedPids.cliPid)
+              }
+            }
+
+            // 1b) shadow 观察者不得冒充权威 background-task 接手方
+            const shMgr = new clean.MonitorManager({
+              clock: clean.createManualMonitorClock(),
+              hostInstanceId: 'm6-r2-shadow-obs',
+              mode: { default: 'off', kinds: { 'background-task': 'shadow', turn: 'enforce' } }
+            })
+            const obs = new m6BgObsMod.BackgroundTaskObserver({
+              isCurrentRun: () => true,
+              taskOf: () => ({ id: 't_sh', runId: 'r_sh', status: 'running' }),
+              updateIf: () => true,
+              pushTask: () => {},
+              emitHostMonitorEvent: () => true,
+              monitorManager: shMgr
+            })
+            const shCtrl = obs.onBackgroundWaitStart('t_sh', { since: 1000, totalMs: 5000, tasks: () => [{ taskId: 'b1', label: 'b1', startedAt: 1000, lastActivityAt: 1000 }], onCapped: () => {} }, { taskId: 't_sh', runId: 'r_sh' }, { id: 'turn_sh', seq: 1 })
+            assert.equal(obs.backgroundWaitHandoverState('t_sh', 'r_sh'), 'none', 'M6-R2-PartialDowngrade 违例：shadow 观察者不得被判作权威接手方')
+            shCtrl?.finish('released', 'disposed')
+            shMgr.dispose('shutdown')
+
+            // 1c) 双降跨 50ms（先降 turn，80ms 后再降 background-task）：必须无损 detach 退场、零挂起、零树杀
+            const cDir2 = await mkdtemp(path.join(dir, 'store-dual50-'))
+            await rm(triggerFile, { force: true }).catch(() => {})
+            await rm(pidFile, { force: true }).catch(() => {})
+            const store2 = new TaskStore(cDir2)
+            const mgr2 = new clean.MonitorManager({
+              clock: clean.createSystemMonitorClock(),
+              hostInstanceId: 'm6-r2-dual50',
+              mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'enforce', 'tool-call': 'enforce' } }
+            })
+            const runner2 = new RunnerCtor(store2, new Map([['claude', ClaudeMod.createClaudeBackend()]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }), undefined, { monitorManager: mgr2 })
+            let spawnedPids2 = null
+            try {
+              const t2 = store2.create({ title: 'dual-downgrade-over-50ms', prompt: 'go', workdir: cDir2, backend: 'claude' })
+              runner2.enqueue(t2)
+              await waitUntil('r2 dual50 post-turn', () => store2.get(t2.id)?.backgroundWait?.phase === 'post-turn' && mgr2.activeOwnerCount() === 2, 4000)
+              spawnedPids2 = JSON.parse(await readFile(pidFile, 'utf8'))
+              assert.equal(isPidAlive(spawnedPids2.childPid), true)
+              mgr2.setMode({ default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'off', 'tool-call': 'enforce' } })
+              await sleep(80)
+              assert.equal(store2.get(t2.id)?.status, 'running', '双降跨 50ms 中间态不得提前中止仍在 enforce 的后台等待')
+              mgr2.setMode({ default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'off', turn: 'off', 'tool-call': 'enforce' } })
+              const dualUnblocked = await Promise.race([
+                waitUntil('r2 dual50 unblocked', () => store2.get(t2.id)?.status === 'failed' && runner2.isIdle(), 2500).then(() => true, () => false),
+                sleep(2200).then(() => false)
+              ])
+              assert.equal(dualUnblocked, true, 'M6-R2-PartialDowngrade 违例：双降跨 50ms 未能优雅退场或泄漏运行槽')
+              assert.equal(mgr2.activeOwnerCount(), 0)
+              await sleep(80)
+              assert.equal(isPidAlive(spawnedPids2.childPid), true, 'M6-R2-PartialDowngrade-NoTreeKill 违例：双降跨 50ms 误杀后台孙进程')
+            } finally {
+              await runner2.shutdown()
+              mgr2.dispose('shutdown')
+              if (spawnedPids2) {
+                killPidQuiet(spawnedPids2.childPid)
+                killPidQuiet(spawnedPids2.cliPid)
+              }
+            }
+
+            // 1d) 旧 attempt / 旧 runId 干扰隔离：旧 attempt 释放不污染新等待交接态，旧 runId 的 resumeWatchdog 不得误触发新 run 兜底
+            {
+              const intMgr = new clean.MonitorManager({
+                clock: clean.createManualMonitorClock(),
+                hostInstanceId: 'm6-r2-stale-interference',
+                mode: { default: 'off', kinds: { 'background-task': 'enforce', turn: 'enforce' } }
+              })
+              let resumeCount = 0
+              const intObs = new m6BgObsMod.BackgroundTaskObserver({
+                isCurrentRun: () => true,
+                taskOf: () => ({ id: 't_int', runId: 'r_int', status: 'running' }),
+                updateIf: () => true,
+                pushTask: () => {},
+                emitHostMonitorEvent: () => true,
+                monitorManager: intMgr,
+                resumeWatchdog: () => { resumeCount++ }
+              })
+              const reqInt = { since: 1000, totalMs: 5000, tasks: () => [{ taskId: 'b1', label: 'b1', startedAt: 1000, lastActivityAt: 1000 }], onCapped: () => {} }
+              const c1 = intObs.onBackgroundWaitStart('t_int', reqInt, { taskId: 't_int', runId: 'r_int' }, { id: 'turn_1', seq: 1 })
+              const c2 = intObs.onBackgroundWaitStart('t_int', reqInt, { taskId: 't_int', runId: 'r_int' }, { id: 'turn_2', seq: 2 })
+              c1?.finish('released', 'disposed')
+              assert.equal(resumeCount, 0, '旧 attempt 释放不得提前恢复新 attempt 的 bg-wait 暂停')
+              assert.equal(intObs.backgroundWaitHandoverState('t_int', 'r_int'), 'active', '新 attempt 权威等待仍应处于 active')
+              assert.equal(intObs.backgroundWaitHandoverState('t_int', 'r_other'), 'none', '旧 run 的权威等待不得被另一 run 误认接手')
+              c2?.finish('settled')
+              intMgr.dispose('shutdown')
+
+              // ExecutionKernel runId 匹配守卫：旧 runId 的 resumeWatchdog 不得提前武装新 run 的 degradedBgWaitWaiters
+              const kMgr = new clean.MonitorManager({
+                clock: clean.createSystemMonitorClock(),
+                hostInstanceId: 'm6-r2-stale-run-resume',
+                mode: { default: 'off', kinds: { 'background-task': 'enforce', turn: 'enforce' } }
+              })
+              let kHandover = 'active'
+              const kKernel = new m6KernelMod.ExecutionKernel({
+                turnBudgetMs: () => 40,
+                status: () => 'running',
+                taskSnapshot: () => ({ id: 't_k', status: 'running', runId: 'r_new' }),
+                isCurrentRun: () => true,
+                drainEvents: async () => {},
+                registerOrphanLaunchCleanup: (_k, fn) => fn(),
+                retainRetiredSession: () => {},
+                purgeTaskWorkflowState: () => {},
+                monitorManager: kMgr,
+                backgroundWaitHandoverState: (_tid, rid) => (rid === 'r_new' ? kHandover : 'none')
+              })
+              kKernel.claims.set('t_k', { taskId: 't_k', runId: 'r_new' })
+              const sent = kKernel.idleSentinel('t_k')
+              kKernel.pauseWatchdog('t_k', 'bg-wait')
+              let resolvedRes = null
+              void sent.timeout.then((r) => { resolvedRes = r })
+              kMgr.setMode({ default: 'off', kinds: { 'background-task': 'enforce', turn: 'off' } })
+              await sleep(30)
+              // 旧 runId 触发 resumeWatchdog（即便后台交接态此时放行也不得被旧 runId 误武装）：必须被忽略
+              kHandover = 'none'
+              kKernel.resumeWatchdog('t_k', 'bg-wait', 'r_old')
+              await sleep(100)
+              assert.equal(resolvedRes, null, '旧 runId 的 resumeWatchdog(' + "'bg-wait'" + ') 不得误触发新 run 的单降兜底')
+              // 匹配的新 runId 触发：在有界窗口内解阻并带 background-wait-degraded
+              kKernel.resumeWatchdog('t_k', 'bg-wait', 'r_new')
+              await waitUntil('stale-run matched resume unblocks', () => resolvedRes !== null, 600)
+              assert.equal(resolvedRes?.endReason, 'background-wait-degraded')
+              kMgr.dispose('shutdown')
+            }
+          }
+
+          // 2) 总结轮在途降级：不仅兑现 Promise，还必须清理 SessionTurnRouter.openTurn、调 session.stop() 并退役连接（不阻工作树会话释放）
+          {
+            const sDir = await mkdtemp(path.join(dir, 'summary-dg-'))
+            const store = new TaskStore(sDir)
+            const mgr = new clean.MonitorManager({
+              clock: clean.createSystemMonitorClock(),
+              hostInstanceId: 'm6-r2-sum-dg',
+              mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'enforce', 'tool-call': 'enforce' } }
+            })
+            let summarySendStarted = false
+            let summaryStopCalls = 0
+            const backend = {
+              id: 'm6-r2-sum-be', label: 'sum-dg', supportsResume: true,
+              async probe() { return { ok: true, detail: '' } },
+              async start({ events: raw, turn }) {
+                setTimeout(() => {
+                  raw.onEvent({ ts: Date.now(), kind: 'final', text: 'CHILD-OK' }, turn)
+                  raw.onTurnEnd({ ok: true, response: 'CHILD-OK' }, turn)
+                }, 10)
+                return {
+                  sessionId: 'sum_dg_sess', turnScoped: true,
+                  async send() { summarySendStarted = true; return new Promise(() => {}) },
+                  async stop() { summaryStopCalls++ },
+                  async close() {}
+                }
+              }
+            }
+            process.env.AGENTDECK_TURN_IDLE_MS = '30000'
+            const runner = new RunnerCtor(store, new Map([[backend.id, backend]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }), undefined, { monitorManager: mgr })
+            try {
+              const child = store.create({ title: 'sum-dg-child', prompt: 'work', workdir: sDir, backend: backend.id })
+              runner.enqueue(child)
+              await waitUntil('sum-dg child done', () => store.get(child.id)?.status === 'done' && runner.isIdle(), 3000)
+              const session = runner.kernel.sessionOf(child.id)
+              const router = runner.kernel.routerOf(session)
+              const sumP = runner.sendChildSummaryTurn(child.id, 'summarize silently')
+              await waitUntil('sum-dg send started', () => summarySendStarted && mgr.activeOwnerCount() === 1, 2000)
+              mgr.setMode({ default: 'off', kinds: { turn: 'off' } })
+              const sumRes = await Promise.race([sumP, sleep(1000).then(() => null)])
+              assert.ok(sumRes && sumRes.ok === false, 'M6-R2-SummaryDowngradeRouter 违例：总结轮降级未兑现等待')
+              assert.equal(router.hasOpenTurn(), false, 'M6-R2-SummaryDowngradeRouter 违例：总结轮降级后残留 router.openTurn 阻塞工作树释放')
+              assert.equal(router.mayOpenNewTurn(), false, 'M6-R2-SummaryDowngradeRouter 违例：总结轮降级后未退役连接')
+              assert.equal(summaryStopCalls >= 1, true, 'M6-R2-SummaryDowngradeRouter 违例：总结轮降级后未调用 session.stop()')
+              assert.equal(await runner.kernel.releaseWorktreeSessions(sDir), true, 'M6-R2-SummaryDowngradeRouter 违例：残留 openTurn 阻断了 releaseWorktreeSessions')
+              assert.equal(mgr.activeOwnerCount(), 0)
+            } finally {
+              await runner.shutdown()
+              mgr.dispose('shutdown')
+            }
+          }
+
+          // 3) 单次 stop 契约：已安装会话回合超时时，expireByIdleBudget 与失败收尾 closeSession 共享同一次 session.stop()，只发 1 次 stop
+          {
+            const d3 = await mkdtemp(path.join(dir, 'single-stop-'))
+            const store = new TaskStore(d3)
+            const mgr = new clean.MonitorManager({
+              clock: clean.createSystemMonitorClock(),
+              hostInstanceId: 'm6-r2-single-stop',
+              mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'enforce', 'tool-call': 'enforce' } }
+            })
+            let stopCalls = 0
+            const backend = {
+              id: 'm6-r2-stop-be', label: 'single-stop', supportsResume: false,
+              async probe() { return { ok: true, detail: '' } },
+              async start() {
+                return {
+                  sessionId: 'single_stop_sess', turnScoped: true,
+                  async send() {},
+                  async stop() { stopCalls++ },
+                  async close() {}
+                }
+              }
+            }
+            process.env.AGENTDECK_TURN_IDLE_MS = '120'
+            const runner = new RunnerCtor(store, new Map([[backend.id, backend]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }), undefined, { monitorManager: mgr })
+            try {
+              const t = store.create({ title: 'single-stop-t', prompt: 'hang', workdir: d3, backend: backend.id })
+              runner.enqueue(t)
+              await waitUntil('r2 single-stop failed', () => store.get(t.id)?.status === 'failed' && runner.isIdle(), 3000)
+              assert.equal(stopCalls, 1, `M6-R2-SingleStopOnTimeout 违例：超时与 closeSession 重复调用了 session.stop() (got ${stopCalls})`)
+              assert.equal(mgr.activeOwnerCount(), 0)
+            } finally {
+              await runner.shutdown()
+              mgr.dispose('shutdown')
+            }
+          }
+
+          // 4) Claude 排水窗收到空 task_id 的 task_started 畸形帧绝不得撤排水窗或空挂监测器导致永久冻结
+          {
+            const fakeBinDir = path.join(dir, 'bin-empty-id')
+            const fakePkgDir = path.join(fakeBinDir, 'node_modules', 'fake-m6-r2-emptyid')
+            await mkdir(fakePkgDir, { recursive: true })
+            const claudeJs = path.join(fakePkgDir, 'claude.js')
+            await writeFile(claudeJs, [
+              '#!/usr/bin/env node',
+              `import readline from 'node:readline';`,
+              `const emit = (o) => process.stdout.write(JSON.stringify(o) + '\\n');`,
+              `const rl = readline.createInterface({ input: process.stdin });`,
+              `rl.on('line', (line) => {`,
+              `  if (!line.trim()) return;`,
+              `  emit({ type: 'system', subtype: 'init', session_id: 'sess_m6_empty_id', claude_code_version: '2.1.286', model: 'fake-empty' });`,
+              `  emit({ type: 'system', subtype: 'task_started', task_id: 'bg_valid', task_type: 'local_bash', description: 'valid bg', is_backgrounded: true });`,
+              `  emit({ type: 'result', result: 'STARTED_EMPTY_TEST', is_error: false, duration_ms: 10, num_turns: 1, total_cost_usd: 0.01, usage: { input_tokens: 10, output_tokens: 5 } });`,
+              `  setTimeout(() => emit({ type: 'system', subtype: 'background_tasks_changed', tasks: [] }), 40);`,
+              `  setTimeout(() => emit({ type: 'system', subtype: 'task_started', task_id: '', task_type: 'local_bash', description: 'malformed', is_backgrounded: true }), 80);`,
+              `  setTimeout(() => process.exit(0), 30000);`,
+              `});`
+            ].join('\n'), 'utf8')
+            if (process.platform === 'win32') {
+              await writeFile(path.join(fakeBinDir, 'claude.cmd'), `@ECHO OFF\r\nnode "%~dp0\\node_modules\\fake-m6-r2-emptyid\\claude.js" %*\r\n`, 'utf8')
+            } else {
+              await writeFile(path.join(fakeBinDir, 'claude'), `#!/bin/sh\nexec node "${claudeJs}" "$@"\n`, { mode: 0o755 })
+            }
+            process.env.PATH = `${fakeBinDir}${path.delimiter}${prevPath}`
+            process.env.AGENTDECK_TURN_IDLE_MS = '25000'
+            process.env.AGENTDECK_BG_DRAIN_GRACE_MS = '180'
+            process.env.AGENTDECK_BG_WAIT_CAP_MS = '60000'
+            const cDir = await mkdtemp(path.join(dir, 'store-emptyid-'))
+            const store = new TaskStore(cDir)
+            const mgr = new clean.MonitorManager({
+              clock: clean.createSystemMonitorClock(),
+              hostInstanceId: 'm6-r2-emptyid',
+              mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'enforce', 'tool-call': 'enforce' } }
+            })
+            const claude = ClaudeMod.createClaudeBackend()
+            const runner = new RunnerCtor(store, new Map([['claude', claude]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }), undefined, { monitorManager: mgr })
+            try {
+              const t = store.create({ title: 'claude-empty-taskid', prompt: 'go', workdir: cDir, backend: 'claude' })
+              runner.enqueue(t)
+              const finished = await Promise.race([
+                waitUntil('r2 empty taskid drained', () => store.get(t.id)?.status !== 'running' && runner.isIdle(), 2000).then(() => true, () => false),
+                sleep(1800).then(() => false)
+              ])
+              assert.equal(finished, true, 'M6-R2-ClaudeEmptyTaskIdDrain 违例：空 task_id 的 task_started 撤销了排水窗并空挂监测器导致永久冻结')
+              assert.equal(mgr.activeOwnerCount(), 0)
+            } finally {
+              await runner.shutdown()
+              mgr.dispose('shutdown')
+            }
+          }
+        } finally {
+          process.env.PATH = prevPath
+          if (prevIdle === undefined) delete process.env.AGENTDECK_TURN_IDLE_MS
+          else process.env.AGENTDECK_TURN_IDLE_MS = prevIdle
+          if (prevDrain === undefined) delete process.env.AGENTDECK_BG_DRAIN_GRACE_MS
+          else process.env.AGENTDECK_BG_DRAIN_GRACE_MS = prevDrain
+          if (prevBgCap === undefined) delete process.env.AGENTDECK_BG_WAIT_CAP_MS
+          else process.env.AGENTDECK_BG_WAIT_CAP_MS = prevBgCap
+          await rm(dir, { recursive: true, force: true }).catch(() => {})
+        }
+      }
+      await runM6R2Closure()
+      console.log('PASS m6-r2-partial-downgrade-summary-stop-claude-taskid')
+
+      // M6-11（红队三轮闭环 ccl_mxqj6cik_e27d6b）：
+      // 1) 已安装会话 ZCode / Claude 续聊 / AGY 续聊全链分种单降走专用 detachDegradedTurn（真实孙进程保活、零树杀、零 session/stop、健康回调自然完成对照）；
+      // 2) BackgroundTaskObserver 外部降级 onSettled→onReleased 真实写入 recentDowngradedWaits + 同回合 A 交还兜底窗口内再入权威后台等待 B 不被 A 计时器提前截断；
+      // 3) OpenCode Server 全部中止入口（双并发逆序 stop / 本地超时）统一排空 + 在途 /abort 隔离窗期间丢弃迟到 session.error 与 text+idle 绝不误结 B。
+      const runM6R3Closure = async ({
+        RunnerCtor = TaskRunner,
+        KernelMod = m6KernelMod,
+        BgObsMod = m6BgObsMod,
+        ZcodeMod = m6ZcodeMod,
+        ClaudeMod = m6ClaudeMod,
+        AgyMod = m6AgyMod,
+        OpencodeMod = m6OpencodeMod,
+        only
+      } = {}) => {
+        const prevIdle = process.env.AGENTDECK_TURN_IDLE_MS
+        const prevDrain = process.env.AGENTDECK_BG_DRAIN_GRACE_MS
+        const prevBgCap = process.env.AGENTDECK_BG_WAIT_CAP_MS
+        const prevPath = process.env.PATH ?? ''
+        const isPidAlive = (pid) => {
+          if (!Number.isFinite(pid) || pid <= 0) return false
+          try { process.kill(pid, 0); return true } catch { return false }
+        }
+        const killPidQuiet = (pid) => {
+          if (!Number.isFinite(pid) || pid <= 0) return
+          try { process.kill(pid, 'SIGKILL') } catch {}
+        }
+        const dir = await mkdtemp(path.join(temp, 'm6-r3-closure-'))
+        try {
+          // 1) ZCode 已安装会话续聊分种单降：走 session.detachDegradedTurn（绝不走 session.detach()/conn.kill() 树杀），真实孙进程与 server 均保活且零 session/stop
+          if (!only || only === 'zcode') {
+            const zDir = await mkdtemp(path.join(dir, 'zcode-installed-'))
+            const triggerFile = path.join(zDir, 'z-bg-done')
+            const pidFile = path.join(zDir, 'z-pids.json')
+            const stopLogFile = path.join(zDir, 'z-stops.log')
+            const fakeZcode = path.join(zDir, 'fake-zcode-r3.mjs')
+            await writeFile(fakeZcode, [
+              `import fs from 'node:fs';`,
+              `import cp from 'node:child_process';`,
+              `import readline from 'node:readline';`,
+              `const write = (o) => process.stdout.write(JSON.stringify(o) + '\\n');`,
+              `let sid = 'z_r3_sess'; let sendCount = 0;`,
+              `const rl = readline.createInterface({ input: process.stdin });`,
+              `rl.on('line', (line) => {`,
+              `  if (!line.trim()) return;`,
+              `  let m; try { m = JSON.parse(line); } catch { return; }`,
+              `  if (m.method === 'session/create') { write({ jsonrpc: '2.0', id: 'p1', method: 'session/requestRuntimePreferences', params: {} }); return write({ jsonrpc: '2.0', id: m.id, result: { session: { sessionId: sid } } }); }`,
+              `  if (m.method === 'session/subscribe' || m.method === 'session/setModel') return write({ jsonrpc: '2.0', id: m.id, result: {} });`,
+              `  if (m.method === 'session/send') {`,
+              `    sendCount++;`,
+              `    write({ jsonrpc: '2.0', id: m.id, result: { ok: true } });`,
+              `    if (sendCount === 1) {`,
+              `      write({ jsonrpc: '2.0', method: 'session/event', params: { sessionId: sid, type: 'model.streaming', payload: { text: 'Z-INIT-OK' } } });`,
+              `      write({ jsonrpc: '2.0', method: 'session/event', params: { sessionId: sid, type: 'turn.completed', payload: { kind: 'turn.terminal', status: 'success', resultType: 'finish', tokenCount: 5, durationMs: 5 } } });`,
+              `      return;`,
+              `    }`,
+              `    const bgChild = cp.spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore', windowsHide: true });`,
+              `    fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ serverPid: process.pid, childPid: bgChild.pid }), 'utf8');`,
+              `    write({ jsonrpc: '2.0', method: 'session/event', params: { sessionId: sid, type: 'session.updated', payload: { taskId: 'z_bg_1', toolCallId: 'zc1', toolName: 'Bash', taskKind: 'bash', status: 'running', command: 'sleep 30' } } });`,
+              `    write({ jsonrpc: '2.0', method: 'session/event', params: { sessionId: sid, type: 'model.streaming', payload: { text: 'Z-BG-STARTED' } } });`,
+              `    write({ jsonrpc: '2.0', method: 'session/event', params: { sessionId: sid, type: 'turn.completed', payload: { kind: 'turn.terminal', status: 'success', resultType: 'finish', tokenCount: 5, durationMs: 5 } } });`,
+              `    const t = setInterval(() => {`,
+              `      if (fs.existsSync(${JSON.stringify(triggerFile)})) {`,
+              `        clearInterval(t);`,
+              `        write({ jsonrpc: '2.0', method: 'session/event', params: { sessionId: sid, type: 'session.updated', payload: { taskId: 'z_bg_1', toolCallId: 'zc1', toolName: 'Bash', taskKind: 'bash', status: 'completed' } } });`,
+              `        write({ jsonrpc: '2.0', method: 'session/event', params: { sessionId: sid, type: 'turn.started', payload: { backgroundSource: 'bash', inputSource: 'background_task', input: '<task-notification>z_bg_1</task-notification>' } } });`,
+              `      }`,
+              `    }, 20);`,
+              `    return;`,
+              `  }`,
+              `  if (m.method === 'session/stop') { fs.appendFileSync(${JSON.stringify(stopLogFile)}, 'stop\\n', 'utf8'); return write({ jsonrpc: '2.0', id: m.id, result: {} }); }`,
+              `  if (m.method === 'session/close') return write({ jsonrpc: '2.0', id: m.id, result: {} });`,
+              `});`
+            ].join('\n'), 'utf8')
+            process.env.AGENTDECK_TURN_IDLE_MS = '25000'
+            process.env.AGENTDECK_BG_DRAIN_GRACE_MS = '60000'
+            process.env.AGENTDECK_BG_WAIT_CAP_MS = '60000'
+            const store = new TaskStore(zDir)
+            const mgr = new clean.MonitorManager({
+              clock: clean.createSystemMonitorClock(),
+              hostInstanceId: 'm6-r3-zcode',
+              mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'enforce', 'tool-call': 'enforce' } }
+            })
+            const zcode = ZcodeMod.createZcodeBackend(() => ({ nodePath: process.execPath, zcodePath: fakeZcode }))
+            const runner = new RunnerCtor(store, new Map([['zcode', zcode]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }), undefined, { monitorManager: mgr })
+            let pids = null
+            try {
+              const t = store.create({ title: 'zcode-installed-partial', prompt: 'turn 1', workdir: zDir, backend: 'zcode' })
+              runner.enqueue(t)
+              await waitUntil('r3 zcode turn1 done', () => store.get(t.id)?.status === 'done' && !!runner.kernel.sessionOf(t.id), 4000)
+              // 发起已安装会话上的续聊（进入 post-turn bg-wait）
+              const fuP = runner.followUp(t.id, 'turn 2 bg', { wait: false })
+              await fuP
+              await waitUntil('r3 zcode post-turn', () => store.get(t.id)?.backgroundWait?.phase === 'post-turn' && mgr.activeOwnerCount() === 2, 4000)
+              pids = JSON.parse(await readFile(pidFile, 'utf8'))
+              assert.equal(isPidAlive(pids.childPid), true, '前置：ZCode 真实孙进程应存活')
+              mgr.setMode({ default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'off', 'tool-call': 'enforce' } })
+              await sleep(60)
+              assert.equal(store.get(t.id)?.status, 'running')
+              await writeFile(triggerFile, 'done', 'utf8')
+              const unblocked = await Promise.race([
+                waitUntil('r3 zcode unblocked', () => store.get(t.id)?.status === 'failed' && runner.isIdle(), 2500).then(() => true, () => false),
+                sleep(2200).then(() => false)
+              ])
+              assert.equal(unblocked, true, 'M6-R3-ZcodeInstalledNoTreeKill 违例：ZCode 已安装会话单降后回调静默未解阻')
+              assert.equal(mgr.activeOwnerCount(), 0)
+              await sleep(600)
+              assert.equal(isPidAlive(pids.serverPid) && isPidAlive(pids.childPid), true, 'M6-R3-ZcodeInstalledNoTreeKill 违例：ZCode 已安装会话单降误走 session.detach()/conn.kill() 树杀真实孙进程')
+              const stopSent = await readFile(stopLogFile, 'utf8').catch(() => '')
+              assert.equal(stopSent.trim(), '', `M6-R3-ZcodeInstalledNoTreeKill 违例：无损 detach 不得发 session/stop (got ${stopSent})`)
+            } finally {
+              await runner.shutdown()
+              mgr.dispose('shutdown')
+              if (pids) { killPidQuiet(pids.childPid); killPidQuiet(pids.serverPid) }
+            }
+          }
+
+          // 2) Claude 已安装会话续聊分种单降（真实孙进程保活）+ 健康回调自然完成对照
+          if (!only || only === 'claude') {
+            const fakeBinDir = path.join(dir, 'bin-claude-r3')
+            const fakePkgDir = path.join(fakeBinDir, 'node_modules', 'fake-m6-r3-claude')
+            await mkdir(fakePkgDir, { recursive: true })
+            const claudeJs = path.join(fakePkgDir, 'claude.js')
+            const triggerFile = path.join(dir, 'claude-r3-bg-done')
+            const pidFile = path.join(dir, 'claude-r3-pids.json')
+            await writeFile(claudeJs, [
+              '#!/usr/bin/env node',
+              `import fs from 'node:fs';`,
+              `import cp from 'node:child_process';`,
+              `const emit = (o) => process.stdout.write(JSON.stringify(o) + '\\n');`,
+              `const chunks = [];`,
+              `process.stdin.setEncoding('utf8');`,
+              `process.stdin.on('data', (c) => chunks.push(c));`,
+              `process.stdin.on('end', () => {`,
+              `  const msg = chunks.join('');`,
+              `  if (msg.includes('PLAIN_TURN1')) {`,
+              `    emit({ type: 'system', subtype: 'init', session_id: 'sess_cl_r3', claude_code_version: '2.1.286', model: 'fake-r3' });`,
+              `    emit({ type: 'result', result: 'CL-TURN1-OK', is_error: false, duration_ms: 5, num_turns: 1, total_cost_usd: 0.01, usage: { input_tokens: 5, output_tokens: 2 } });`,
+              `    return process.exit(0);`,
+              `  }`,
+              `  const healthy = msg.includes('HEALTHY_CB');`,
+              `  const bgChild = healthy ? null : cp.spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore', windowsHide: true });`,
+              `  if (bgChild) fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ cliPid: process.pid, childPid: bgChild.pid }), 'utf8');`,
+              `  emit({ type: 'system', subtype: 'init', session_id: 'sess_cl_r3', claude_code_version: '2.1.286', model: 'fake-r3' });`,
+              `  emit({ type: 'system', subtype: 'task_started', task_id: 'bg_cl_r3', task_type: 'local_bash', description: 'followup bg', is_backgrounded: true });`,
+              `  emit({ type: 'result', result: 'BG-STARTED', is_error: false, duration_ms: 10, num_turns: 1, total_cost_usd: 0.01, usage: { input_tokens: 10, output_tokens: 5 } });`,
+              `  const t = setInterval(() => {`,
+              `    if (fs.existsSync(${JSON.stringify(triggerFile)})) {`,
+              `      clearInterval(t);`,
+              `      emit({ type: 'system', subtype: 'background_tasks_changed', tasks: [] });`,
+              `      emit({ type: 'system', subtype: 'init', session_id: 'sess_cl_r3', claude_code_version: '2.1.286', model: 'fake-r3' });`,
+              `      if (healthy) {`,
+              `        setTimeout(() => {`,
+              `          emit({ type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'text', text: 'HEALTHY_CB_OK' }] } });`,
+              `          emit({ type: 'result', result: 'HEALTHY_CB_OK', is_error: false, duration_ms: 15, num_turns: 2, total_cost_usd: 0.02, usage: { input_tokens: 12, output_tokens: 6 } });`,
+              `          setTimeout(() => process.exit(0), 30);`,
+              `        }, 25);`,
+              `      }`,
+              `    }`,
+              `  }, 20);`,
+              `  setTimeout(() => process.exit(0), 30000);`,
+              `});`
+            ].join('\n'), 'utf8')
+            if (process.platform === 'win32') {
+              await writeFile(path.join(fakeBinDir, 'claude.cmd'), `@ECHO OFF\r\nnode "%~dp0\\node_modules\\fake-m6-r3-claude\\claude.js" %*\r\n`, 'utf8')
+            } else {
+              await writeFile(path.join(fakeBinDir, 'claude'), `#!/bin/sh\nexec node "${claudeJs}" "$@"\n`, { mode: 0o755 })
+            }
+            process.env.PATH = `${fakeBinDir}${path.delimiter}${prevPath}`
+            process.env.AGENTDECK_TURN_IDLE_MS = '25000'
+            process.env.AGENTDECK_BG_DRAIN_GRACE_MS = '60000'
+            process.env.AGENTDECK_BG_WAIT_CAP_MS = '60000'
+            const cDir = await mkdtemp(path.join(dir, 'store-claude-r3-'))
+            const store = new TaskStore(cDir)
+            const mgr = new clean.MonitorManager({
+              clock: clean.createSystemMonitorClock(),
+              hostInstanceId: 'm6-r3-claude-fu',
+              mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'enforce', 'tool-call': 'enforce' } }
+            })
+            const runner = new RunnerCtor(store, new Map([['claude', ClaudeMod.createClaudeBackend()]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }), undefined, { monitorManager: mgr })
+            let pids = null
+            try {
+              const t = store.create({ title: 'claude-fu-partial', prompt: 'PLAIN_TURN1', workdir: cDir, backend: 'claude' })
+              runner.enqueue(t)
+              await waitUntil('r3 claude turn1 done', () => store.get(t.id)?.status === 'done' && !!runner.kernel.sessionOf(t.id), 4000)
+              await runner.followUp(t.id, 'FOLLOWUP_SILENT_BG', { wait: false })
+              await waitUntil('r3 claude fu post-turn', () => store.get(t.id)?.backgroundWait?.phase === 'post-turn' && mgr.activeOwnerCount() === 2, 4000)
+              pids = JSON.parse(await readFile(pidFile, 'utf8'))
+              assert.equal(isPidAlive(pids.childPid), true)
+              mgr.setMode({ default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'off', 'tool-call': 'enforce' } })
+              await sleep(60)
+              await writeFile(triggerFile, 'done', 'utf8')
+              const unblocked = await Promise.race([
+                waitUntil('r3 claude fu unblocked', () => store.get(t.id)?.status === 'failed' && runner.isIdle(), 2500).then(() => true, () => false),
+                sleep(2200).then(() => false)
+              ])
+              assert.equal(unblocked, true, 'M6-R3-ClaudeFollowUpNoTreeKill 违例：Claude 续聊单降后静默回调未解阻')
+              assert.equal(mgr.activeOwnerCount(), 0)
+              await sleep(400)
+              assert.equal(isPidAlive(pids.childPid), true, 'M6-R3-ClaudeFollowUpNoTreeKill 违例：Claude 续聊单降误杀真实孙进程')
+            } finally {
+              await runner.shutdown()
+              mgr.dispose('shutdown')
+              if (pids) { killPidQuiet(pids.childPid); killPidQuiet(pids.cliPid) }
+            }
+
+            // 2b) 对照组：单降后后台完成且健康回调在有界窗口（300ms）内自然收尾 → 正常 done 且交付回调全文
+            await rm(triggerFile, { force: true }).catch(() => {})
+            const cDirH = await mkdtemp(path.join(dir, 'store-claude-healthy-'))
+            const storeH = new TaskStore(cDirH)
+            const mgrH = new clean.MonitorManager({
+              clock: clean.createSystemMonitorClock(),
+              hostInstanceId: 'm6-r3-claude-healthy',
+              mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'enforce', 'tool-call': 'enforce' } }
+            })
+            const runnerH = new RunnerCtor(storeH, new Map([['claude', ClaudeMod.createClaudeBackend()]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }), undefined, { monitorManager: mgrH })
+            try {
+              const th = storeH.create({ title: 'claude-healthy-cb', prompt: 'HEALTHY_CB', workdir: cDirH, backend: 'claude' })
+              runnerH.enqueue(th)
+              await waitUntil('r3 healthy post-turn', () => storeH.get(th.id)?.backgroundWait?.phase === 'post-turn' && mgrH.activeOwnerCount() === 2, 4000)
+              mgrH.setMode({ default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'off', 'tool-call': 'enforce' } })
+              await sleep(50)
+              await writeFile(triggerFile, 'done', 'utf8')
+              await waitUntil('r3 healthy cb done', () => storeH.get(th.id)?.status === 'done' && runnerH.isIdle(), 3000, () => `status=${storeH.get(th.id)?.status} err=${storeH.get(th.id)?.error}`)
+              assert.equal(storeH.get(th.id)?.result, 'HEALTHY_CB_OK', '健康回调在有界窗口内自然完成时不得被单降兜底误截断')
+              assert.equal(mgrH.activeOwnerCount(), 0)
+            } finally {
+              await runnerH.shutdown()
+              mgrH.dispose('shutdown')
+            }
+          }
+
+          // 3) AGY 已安装会话续聊分种单降：走 session.detachDegradedTurn，真实孙进程保活且 runner.isIdle()
+          if (!only || only === 'agy') {
+            const fakeBinDir = path.join(dir, 'bin-agy-r3')
+            const fakePkgDir = path.join(fakeBinDir, 'node_modules', 'fake-m6-r3-agy')
+            await mkdir(fakePkgDir, { recursive: true })
+            const agyJs = path.join(fakePkgDir, 'agy.js')
+            const triggerFile = path.join(dir, 'agy-r3-bg-done')
+            const pidFile = path.join(dir, 'agy-r3-pids.json')
+            await writeFile(agyJs, [
+              '#!/usr/bin/env node',
+              `import fs from 'node:fs';`,
+              `import cp from 'node:child_process';`,
+              `const emit = (o) => process.stdout.write(JSON.stringify(o) + '\\n');`,
+              `const su = (u) => emit({ event: 'step_update', step_update: u });`,
+              `if (process.argv.includes('--version')) { process.stdout.write('agy 1.5.32\\n'); process.exit(0); }`,
+              `let buf = '';`,
+              `process.stdin.on('data', (c) => { buf += c.toString(); });`,
+              `process.stdin.on('end', () => {`,
+              `  if (buf.includes('AGY_TURN1')) {`,
+              `    emit({ event: 'init', conversation_id: 'conv_agy_r3', init: { model: 'gemini-fake' } });`,
+              `    emit({ event: 'result', result: { conversation_id: 'conv_agy_r3', status: 'SUCCESS', response: 'AGY-T1-OK', duration_seconds: 0.1, num_turns: 1, usage: { input_tokens: 5, output_tokens: 2, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 7 } } });`,
+              `    return process.exit(0);`,
+              `  }`,
+              `  const bgChild = cp.spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore', windowsHide: true });`,
+              `  fs.writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ cliPid: process.pid, childPid: bgChild.pid }), 'utf8');`,
+              `  emit({ event: 'init', conversation_id: 'conv_agy_r3', init: { model: 'gemini-fake' } });`,
+              `  su({ conversation_id: 'conv_agy_r3', step_index: 2, state: 'ACTIVE', step_type: 'subagent', tool_name: 'invoke_subagent', tool_info: { name: 'invoke_subagent', parameters: { Role: 'Worker' } } });`,
+              `  su({ conversation_id: 'conv_agy_r3', step_index: 2, state: 'DONE', step_type: 'subagent', duration_seconds: 0.1, tool_info: { name: 'invoke_subagent', parameters: { Role: 'Worker' }, output: 'launched' } });`,
+              `  su({ conversation_id: 'conv_agy_r3', step_index: 3, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'AGY-BG-WAIT' });`,
+              `  su({ conversation_id: 'conv_agy_r3', step_index: 3, state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 10, output_tokens: 2, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 12 } });`,
+              `  const t = setInterval(() => {`,
+              `    if (fs.existsSync(${JSON.stringify(triggerFile)})) {`,
+              `      clearInterval(t);`,
+              `      su({ conversation_id: 'conv_agy_r3', step_index: 4, state: 'DONE', step_type: 'system_message', text_delta: 'subagent done' });`,
+              `    }`,
+              `  }, 20);`,
+              `  setTimeout(() => process.exit(0), 30000);`,
+              `});`
+            ].join('\n'), 'utf8')
+            if (process.platform === 'win32') {
+              await writeFile(path.join(fakeBinDir, 'agy.cmd'), `@ECHO OFF\r\nnode "%~dp0\\node_modules\\fake-m6-r3-agy\\agy.js" %*\r\n`, 'utf8')
+            } else {
+              await writeFile(path.join(fakeBinDir, 'agy'), `#!/bin/sh\nexec node "${agyJs}" "$@"\n`, { mode: 0o755 })
+            }
+            process.env.PATH = `${fakeBinDir}${path.delimiter}${prevPath}`
+            process.env.AGENTDECK_TURN_IDLE_MS = '25000'
+            process.env.AGENTDECK_BG_WAIT_CAP_MS = '60000'
+            const aDir = await mkdtemp(path.join(dir, 'store-agy-r3-'))
+            const store = new TaskStore(aDir)
+            const mgr = new clean.MonitorManager({
+              clock: clean.createSystemMonitorClock(),
+              hostInstanceId: 'm6-r3-agy-fu',
+              mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'enforce', 'tool-call': 'enforce' } }
+            })
+            const runner = new RunnerCtor(store, new Map([['agy', AgyMod.createAgyBackend()]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }), undefined, { monitorManager: mgr })
+            let pids = null
+            try {
+              const t = store.create({ title: 'agy-fu-partial', prompt: 'AGY_TURN1', workdir: aDir, backend: 'agy' })
+              runner.enqueue(t)
+              await waitUntil('r3 agy turn1 done', () => store.get(t.id)?.status === 'done' && !!runner.kernel.sessionOf(t.id), 4000)
+              await runner.followUp(t.id, 'AGY_FU_BG', { wait: false })
+              await waitUntil('r3 agy fu post-turn', () => store.get(t.id)?.backgroundWait?.phase === 'post-turn' && mgr.activeOwnerCount() === 2, 4000)
+              pids = JSON.parse(await readFile(pidFile, 'utf8'))
+              assert.equal(isPidAlive(pids.childPid), true)
+              mgr.setMode({ default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'off', 'tool-call': 'enforce' } })
+              await sleep(60)
+              await writeFile(triggerFile, 'done', 'utf8')
+              const unblocked = await Promise.race([
+                waitUntil('r3 agy fu unblocked', () => store.get(t.id)?.status === 'failed' && runner.isIdle(), 2500).then(() => true, () => false),
+                sleep(2200).then(() => false)
+              ])
+              assert.equal(unblocked, true, 'M6-R3-AgyFollowUpNoTreeKill 违例：AGY 续聊单降后静默回调未解阻')
+              assert.equal(mgr.activeOwnerCount(), 0)
+              await sleep(400)
+              assert.equal(isPidAlive(pids.childPid), true, 'M6-R3-AgyFollowUpNoTreeKill 违例：AGY 续聊单降误杀真实孙进程')
+            } finally {
+              await runner.shutdown()
+              mgr.dispose('shutdown')
+              if (pids) { killPidQuiet(pids.childPid); killPidQuiet(pids.cliPid) }
+            }
+          }
+
+          // 4) 后台交接代次竞态：
+          //    4a) 外部降级时 background-wait-monitor 先调 onSettled 再调 onReleased，recentDowngradedWaits 必须真实写入 'downgraded'
+          //    4b) 同回合 A 交还武装兜底计时器后，在窗口内重入权威后台等待 B → pauseWatchdog('bg-wait') 必须撤销 A 的计时器，绝不提前截断 B
+          if (!only || only === 'handover') {
+            // 4a
+            const hoMgr = new clean.MonitorManager({
+              clock: clean.createManualMonitorClock(),
+              hostInstanceId: 'm6-r3-ho-downgraded',
+              mode: { default: 'off', kinds: { 'background-task': 'enforce', turn: 'enforce' } }
+            })
+            const hoObs = new BgObsMod.BackgroundTaskObserver({
+              isCurrentRun: () => true,
+              taskOf: () => ({ id: 't_ho', runId: 'r_ho', status: 'running' }),
+              updateIf: () => true,
+              pushTask: () => {},
+              emitHostMonitorEvent: () => true,
+              monitorManager: hoMgr
+            })
+            hoObs.onBackgroundWaitStart(
+              't_ho',
+              { since: 1000, totalMs: 5000, tasks: () => [{ taskId: 'b1', label: 'b1', startedAt: 1000, lastActivityAt: 1000 }], onCapped: () => {}, onReleased: () => {} },
+              { taskId: 't_ho', runId: 'r_ho' },
+              { id: 'turn_ho', seq: 1 }
+            )
+            assert.equal(hoObs.backgroundWaitHandoverState('t_ho', 'r_ho'), 'active')
+            hoMgr.setMode({ default: 'off', kinds: { 'background-task': 'off', turn: 'enforce' } })
+            await sleep(20)
+            assert.equal(
+              hoObs.backgroundWaitHandoverState('t_ho', 'r_ho'),
+              'downgraded',
+              'M6-R3-HandoverDowngradedState 违例：外部降级 onSettled→onReleased 后未写入 recentDowngradedWaits'
+            )
+            assert.equal(hoObs.backgroundWaitHandoverState('t_ho', 'r_other'), 'none')
+            hoMgr.dispose('shutdown')
+
+            // 4b
+            const bMgr = new clean.MonitorManager({
+              clock: clean.createSystemMonitorClock(),
+              hostInstanceId: 'm6-r3-same-turn-b',
+              mode: { default: 'off', kinds: { 'background-task': 'enforce', turn: 'enforce' } }
+            })
+            let handoverMode = 'active'
+            const bKernel = new KernelMod.ExecutionKernel({
+              turnBudgetMs: () => 80,
+              status: () => 'running',
+              taskSnapshot: () => ({ id: 't_ab', status: 'running', runId: 'r_ab' }),
+              isCurrentRun: () => true,
+              drainEvents: async () => {},
+              registerOrphanLaunchCleanup: (_k, fn) => fn(),
+              retainRetiredSession: () => {},
+              purgeTaskWorkflowState: () => {},
+              monitorManager: bMgr,
+              backgroundWaitHandoverState: (_tid, rid) => (rid === 'r_ab' ? handoverMode : 'none')
+            })
+            bKernel.claims.set('t_ab', { taskId: 't_ab', runId: 'r_ab' })
+            const sent = bKernel.idleSentinel('t_ab')
+            bKernel.pauseWatchdog('t_ab', 'bg-wait')
+            let resolved = null
+            void sent.timeout.then((r) => { resolved = r })
+            bMgr.setMode({ default: 'off', kinds: { 'background-task': 'enforce', turn: 'off' } })
+            await sleep(25)
+            // 后台 A 完成 → 交还并武装 80ms 兜底
+            handoverMode = 'none'
+            bKernel.resumeWatchdog('t_ab', 'bg-wait', 'r_ab')
+            await sleep(20)
+            // 同一回合在 80ms 兜底到期前重新进入权威后台等待 B
+            handoverMode = 'active'
+            bKernel.pauseWatchdog('t_ab', 'bg-wait')
+            await sleep(150)
+            assert.equal(resolved, null, 'M6-R3-SameTurnBgBNotAborted 违例：A 的兜底计时器未撤销，提前截断了同回合新进入的权威后台等待 B')
+            // B 最终完成交还 → 静默回调在有界兜底内解阻
+            handoverMode = 'none'
+            bKernel.resumeWatchdog('t_ab', 'bg-wait', 'r_ab')
+            await waitUntil('r3 bg B fallback resolves', () => resolved !== null, 600)
+            assert.equal(resolved?.endReason, 'background-wait-degraded')
+            bMgr.dispose('shutdown')
+          }
+
+          // 5) OpenCode Server：双并发逆序 /abort 排空 + 本地超时 /abort 纳入追踪 + 等待期内旧 session.error / text+idle 完全隔离
+          if (!only || only === 'opencode') {
+            // 5a) 双并发逆序 stop + 等待期旧 session.error / text+idle 隔离
+            let sseController
+            let promptCount = 0
+            let abortCount = 0
+            const abortGates = []
+            const pushSse = (obj) => sseController?.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(obj)}\n\n`))
+            const fakeFetch = async (input, init = {}) => {
+              const u = new URL(input)
+              if (u.pathname === '/session' && init.method === 'POST') return Response.json({ id: 'oc_r3_sess' })
+              if (u.pathname === '/session/oc_r3_sess/prompt_async') { promptCount++; return new Response(null, { status: 204 }) }
+              if (u.pathname === '/session/oc_r3_sess/message') return Response.json([])
+              if (u.pathname === '/session/oc_r3_sess/abort') {
+                abortCount++
+                let release
+                const gate = new Promise((resolve) => { release = resolve })
+                abortGates.push(release)
+                await gate
+                return Response.json(true)
+              }
+              if (u.pathname === '/session/oc_r3_sess') return Response.json(true)
+              if (u.pathname === '/event') {
+                const stream = new ReadableStream({
+                  start(controller) {
+                    sseController = controller
+                    init.signal?.addEventListener('abort', () => { try { controller.close() } catch {} }, { once: true })
+                  }
+                })
+                return new Response(stream, { headers: { 'content-type': 'text/event-stream' } })
+              }
+              throw new Error(`Unexpected ${u.pathname}`)
+            }
+            const oc = OpencodeMod.createOpencodeServerBackend({ baseUrl: 'http://fake', fetch: fakeFetch, skipVersionProbe: true })
+            const turnEnds = []
+            const startP = oc.start({ prompt: 'init', workdir: dir, mode: 'build', idleTimeoutMs: 2000, events: { onEvent: () => {}, onTurnEnd: (r) => turnEnds.push(r) } })
+            await waitUntil('oc r3 init', () => promptCount === 1 && !!sseController, 2000)
+            pushSse({ id: 'r3-i1', type: 'message.part.delta', properties: { sessionID: 'oc_r3_sess', field: 'text', delta: 'INIT' } })
+            pushSse({ id: 'r3-i2', type: 'session.idle', properties: { sessionID: 'oc_r3_sess' } })
+            const session = await startP
+            try {
+              // 发起两枚并发 stop（abort #1 慢、abort #2 快，逆序返回）+ 等待期间投递迟到 session.error
+              const s1 = session.stop()
+              const s2 = session.stop()
+              await waitUntil('oc r3 dual aborts sent', () => abortCount === 2, 1000)
+              let turnBErr = null
+              const turnBP = session.send('turn B after err').catch((e) => { turnBErr = e })
+              await sleep(30)
+              // 逆序先放行 abort #2，此时 abort #1 仍在途 → 绝不能提前发 prompt_async！
+              abortGates[1]()
+              await s2
+              await sleep(40)
+              assert.equal(promptCount, 1, `M6-R3-OpencodeDualAbortOrder 违例：后发 abort 先返回即放行新 prompt，未等全部在途 abort 排空 (promptCount=${promptCount})`)
+              // 在 abort #1 仍在途期间推入旧回合迟到 session.error → 绝不得提前结算 B！
+              pushSse({ id: 'r3-stale-err', type: 'session.error', properties: { sessionID: 'oc_r3_sess', error: { message: 'stale turn A aborted' } } })
+              await sleep(30)
+              assert.equal(turnBErr, null, `M6-R3-OpencodePendingAbortIsolation 违例：等待旧 /abort 期间迟到 session.error 提前杀死了尚未发送的 B (${turnBErr})`)
+              // 放行 abort #1 → 现在 B 才发 prompt #2 并正常完成
+              abortGates[0]()
+              await s1
+              await waitUntil('oc r3 turn B prompted', () => promptCount === 2 || turnBErr !== null, 2000)
+              assert.equal(turnBErr, null, `M6-R3-OpencodePendingAbortIsolation 违例：B 在 /abort 收口前被错误结算 (${turnBErr})`)
+              pushSse({ id: 'r3-bt', type: 'message.part.delta', properties: { sessionID: 'oc_r3_sess', field: 'text', delta: 'B-AFTER-ERR' } })
+              pushSse({ id: 'r3-bi', type: 'session.idle', properties: { sessionID: 'oc_r3_sess' } })
+              await turnBP
+              assert.equal(turnEnds[turnEnds.length - 1]?.ok && turnEnds[turnEnds.length - 1]?.response === 'B-AFTER-ERR', true, 'M6-R3-OpencodePendingAbortIsolation 违例：B 未收到干净回复')
+
+              // 5b) 等待旧 /abort 期间推入迟到 text + session.idle → 绝不得把旧文本当 B 的成功结果提前收口！
+              const s3 = session.stop()
+              await waitUntil('oc r3 abort 3 sent', () => abortCount === 3, 1000)
+              const turnCP = session.send('turn C after text+idle')
+              turnCP.catch(() => {})
+              await sleep(30)
+              pushSse({ id: 'r3-stale-txt', type: 'message.part.delta', properties: { sessionID: 'oc_r3_sess', field: 'text', delta: 'STALE-A-TEXT' } })
+              pushSse({ id: 'r3-stale-idle', type: 'session.idle', properties: { sessionID: 'oc_r3_sess' } })
+              await sleep(40)
+              assert.equal(promptCount, 2, 'M6-R3-OpencodePendingAbortIsolation 违例：等待期未阻断 prompt 或提前退出')
+              abortGates[2]()
+              await s3
+              await waitUntil('oc r3 turn C prompted', () => promptCount === 3, 2000)
+              pushSse({ id: 'r3-ct', type: 'message.part.delta', properties: { sessionID: 'oc_r3_sess', field: 'text', delta: 'C-CLEAN' } })
+              pushSse({ id: 'r3-ci', type: 'session.idle', properties: { sessionID: 'oc_r3_sess' } })
+              await turnCP
+              assert.equal(turnEnds[turnEnds.length - 1]?.response, 'C-CLEAN', `M6-R3-OpencodePendingAbortIsolation 违例：迟到 text+idle 污染或误结了 C (got ${turnEnds[turnEnds.length - 1]?.response})`)
+
+              // 5c) 本地超时 onTimeout 发出的 /abort 必须纳入 inFlightAborts 追踪：紧随其后的新回合必须等它收口再发 prompt
+              const turnTimeoutErr = await session.send('turn D timeout', undefined, { idleTimeoutMs: 60 }).then(() => null, (e) => e)
+              assert.equal(String(turnTimeoutErr?.message ?? '').includes('timed out'), true)
+              await waitUntil('oc r3 timeout abort sent', () => abortCount === 4, 1000)
+              const promptBeforeE = promptCount
+              const turnEP = session.send('turn E after timeout', undefined, { idleTimeoutMs: 2000 })
+              turnEP.catch(() => {})
+              await sleep(45)
+              assert.equal(promptCount, promptBeforeE, `M6-R3-OpencodeTimeoutAbortTracked 违例：本地超时触发的 /abort 绕过追踪，新回合 E 抢先发了 prompt_async`)
+              abortGates[3]()
+              await waitUntil('oc r3 turn E prompted', () => promptCount === promptBeforeE + 1, 2000)
+              pushSse({ id: 'r3-et', type: 'message.part.delta', properties: { sessionID: 'oc_r3_sess', field: 'text', delta: 'E-AFTER-TO' } })
+              pushSse({ id: 'r3-ei', type: 'session.idle', properties: { sessionID: 'oc_r3_sess' } })
+              await turnEP
+              assert.equal(turnEnds[turnEnds.length - 1]?.response, 'E-AFTER-TO')
+            } finally {
+              for (const rel of abortGates) rel?.()
+              await session.close().catch(() => {})
+            }
+
+            // 5d) Astra大人终审 High-1：跨 /abort 隔离窗的迟到 /message 轮询 & 续聊期间历史旧消息（<1s 容差内）绝不得把 A 的旧回复判成 B 成功；且新回合 B 的合法轮询仍可正常收口
+            {
+              let sseCtrl2
+              let promptCount2 = 0
+              let pollCalls = 0
+              let releaseSlowPoll
+              let slowPollStarted = false
+              let releaseAbort2
+              const abortGate2 = new Promise((resolve) => { releaseAbort2 = resolve })
+              let staleMsgA = null
+              let legitMsgB = null
+              const pushSse2 = (obj) => sseCtrl2?.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(obj)}\n\n`))
+              const fakeFetch2 = async (input, init = {}) => {
+                const u = new URL(input)
+                if (u.pathname === '/session' && init.method === 'POST') return Response.json({ id: 'oc_r4_poll' })
+                if (u.pathname === '/session/oc_r4_poll/prompt_async') { promptCount2++; return new Response(null, { status: 204 }) }
+                if (u.pathname === '/session/oc_r4_poll/abort') { await abortGate2; return Response.json(true) }
+                if (u.pathname === '/session/oc_r4_poll') return Response.json(true)
+                if (u.pathname === '/session/oc_r4_poll/message') {
+                  pollCalls++
+                  // 第 1 次轮询在回合 A 期间发出并挂起，跨越 /abort 隔离窗到回合 B 启动后才返回 A 的已完成旧消息
+                  if (pollCalls === 1) {
+                    slowPollStarted = true
+                    await new Promise((resolve) => { releaseSlowPoll = resolve })
+                    return Response.json(staleMsgA ? [staleMsgA] : [])
+                  }
+                  const list = []
+                  if (staleMsgA) list.push(staleMsgA)
+                  if (legitMsgB) list.push(legitMsgB)
+                  return Response.json(list)
+                }
+                if (u.pathname === '/event') {
+                  const stream = new ReadableStream({
+                    start(controller) {
+                      sseCtrl2 = controller
+                      init.signal?.addEventListener('abort', () => { try { controller.close() } catch {} }, { once: true })
+                    }
+                  })
+                  return new Response(stream, { headers: { 'content-type': 'text/event-stream' } })
+                }
+                throw new Error(`Unexpected ${u.pathname}`)
+              }
+              const oc2 = OpencodeMod.createOpencodeServerBackend({ baseUrl: 'http://fake', fetch: fakeFetch2, skipVersionProbe: true })
+              const ends2 = []
+              const startP2 = oc2.start({ prompt: 'turn A', workdir: dir, mode: 'build', idleTimeoutMs: 4000, events: { onEvent: () => {}, onTurnEnd: (r) => ends2.push(r) } })
+              await waitUntil('oc r4 poll started in A', () => promptCount2 === 1 && slowPollStarted && !!sseCtrl2, 2000)
+              const aTs = Date.now()
+              staleMsgA = {
+                info: { id: 'msg_stale_A', role: 'assistant', time: { created: aTs, completed: aTs } },
+                parts: [{ id: 'part_stale_A', type: 'text', text: 'STALE_A_POLL' }]
+              }
+              pushSse2({ id: 'r4-a1', type: 'message.part.delta', properties: { sessionID: 'oc_r4_poll', field: 'text', delta: 'A_SSE_OK' } })
+              pushSse2({ id: 'r4-a2', type: 'session.idle', properties: { sessionID: 'oc_r4_poll' } })
+              const sess2 = await startP2
+              try {
+                // 发起 stop 阻塞 /abort，再发 B 进入排空隔离窗
+                const stopP2 = sess2.stop()
+                let bSettledEarly = false
+                const turnB2 = sess2.send('turn B').then(() => { bSettledEarly = true }, () => { bSettledEarly = true })
+                turnB2.catch(() => {})
+                await sleep(30)
+                releaseAbort2()
+                await stopP2
+                await waitUntil('oc r4 turn B prompted', () => promptCount2 === 2, 2000)
+                // 放行跨窗的旧轮询 #1（返回 STALE_A_POLL），并等待至少一次新轮询 #2（在旧 1s 容差内也返回 staleMsgA）
+                releaseSlowPoll?.()
+                await sleep(340)
+                assert.equal(bSettledEarly, false, `M6-R4-OpencodePollCrossTurn 违例：跨窗或历史 /message 轮询误将旧回合回复判为 B 成功 (ends=${JSON.stringify(ends2)})`)
+                assert.equal(ends2.length, 1, `M6-R4-OpencodePollCrossTurn 违例：B 未收到任何自身回复却已提前产生终态 (ends=${JSON.stringify(ends2)})`)
+                // 正向对照：服务端现在出现属于 B 的新已完成消息（晚于 B startedAt），轮询应正常收口 B
+                const bTs = Date.now()
+                legitMsgB = {
+                  info: { id: 'msg_legit_B', role: 'assistant', time: { created: bTs, completed: bTs } },
+                  parts: [{ id: 'part_legit_B', type: 'text', text: 'POLL_B_CLEAN' }]
+                }
+                await waitUntil('oc r4 turn B settled by legit poll', () => ends2.length === 2, 2000)
+                await turnB2
+                assert.equal(ends2[1]?.ok && ends2[1]?.response === 'POLL_B_CLEAN', true, `M6-R4-OpencodePollCrossTurn 违例：合法 B 轮询收口异常 (got ${JSON.stringify(ends2[1])})`)
+              } finally {
+                releaseAbort2?.()
+                releaseSlowPoll?.()
+                await sess2.close().catch(() => {})
+              }
+            }
+
+            // 5e) Astra大人终审 High-2：/abort 请求超时（底层传输仍在途、结果未确认）后永久毒化本会话，绝不允许在同一会话发送新 prompt
+            {
+              let sseCtrl3
+              let promptCount3 = 0
+              let abortTransportResolved = false
+              const pushSse3 = (obj) => sseCtrl3?.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(obj)}\n\n`))
+              const fakeFetch3 = async (input, init = {}) => {
+                const u = new URL(input)
+                if (u.pathname === '/session' && init.method === 'POST') return Response.json({ id: 'oc_r4_poison' })
+                if (u.pathname === '/session/oc_r4_poison/prompt_async') { promptCount3++; return new Response(null, { status: 204 }) }
+                if (u.pathname === '/session/oc_r4_poison/message') return Response.json([])
+                if (u.pathname === '/session/oc_r4_poison/abort') {
+                  // 模拟远端 /abort 传输挂起超过 requestTimeoutMs（即使收到 signal 也不代表远端未执行）
+                  await new Promise(() => {})
+                  abortTransportResolved = true
+                  return Response.json(true)
+                }
+                if (u.pathname === '/session/oc_r4_poison') return Response.json(true)
+                if (u.pathname === '/event') {
+                  const stream = new ReadableStream({
+                    start(controller) {
+                      sseCtrl3 = controller
+                      init.signal?.addEventListener('abort', () => { try { controller.close() } catch {} }, { once: true })
+                    }
+                  })
+                  return new Response(stream, { headers: { 'content-type': 'text/event-stream' } })
+                }
+                throw new Error(`Unexpected ${u.pathname}`)
+              }
+              const oc3 = OpencodeMod.createOpencodeServerBackend({ baseUrl: 'http://fake', fetch: fakeFetch3, skipVersionProbe: true, requestTimeoutMs: 80 })
+              const startP3 = oc3.start({ prompt: 'turn A', workdir: dir, mode: 'build', idleTimeoutMs: 2000, events: { onEvent: () => {}, onTurnEnd: () => {} } })
+              await waitUntil('oc r4 poison init', () => promptCount3 === 1 && !!sseCtrl3, 2000)
+              pushSse3({ id: 'r4-p1', type: 'message.part.delta', properties: { sessionID: 'oc_r4_poison', field: 'text', delta: 'A_OK' } })
+              pushSse3({ id: 'r4-p2', type: 'session.idle', properties: { sessionID: 'oc_r4_poison' } })
+              const sess3 = await startP3
+              try {
+                const stopP3 = sess3.stop().catch((e) => e)
+                // 同时在途发起 B：等 80ms /abort 超时后，B 必须被拒且绝不能发 prompt #2
+                const bDuringAbortErr = await sess3.send('turn B during timed-out abort').then(() => null, (e) => e)
+                const stopErr = await stopP3
+                assert.equal(String(stopErr?.message ?? '').includes('timed out'), true)
+                assert.equal(abortTransportResolved, false)
+                assert.equal(promptCount3, 1, `M6-R4-OpencodeAbortTimeoutPoison 违例：/abort 超时未确认仍放行了同会话新 prompt (promptCount=${promptCount3})`)
+                assert.equal(/abort unconfirmed/i.test(String(bDuringAbortErr?.message ?? '')), true, `M6-R4-OpencodeAbortTimeoutPoison 违例：在途超时的 B 未按 abort unconfirmed 拒接 (got ${bDuringAbortErr})`)
+                // 后续再次尝试复用该毒化会话发 C，同样必须拒绝且不发 prompt
+                const cAfterPoisonErr = await sess3.send('turn C after poison').then(() => null, (e) => e)
+                assert.equal(promptCount3, 1, 'M6-R4-OpencodeAbortTimeoutPoison 违例：毒化会话后续仍发出了 prompt')
+                assert.equal(/abort unconfirmed/i.test(String(cAfterPoisonErr?.message ?? '')), true)
+              } finally {
+                await sess3.close().catch(() => {})
+              }
+            }
+
+            // 5f) Astra大人终审 R2 High-1：跨实例 detach → 同 sessionId resumeSessionId 绝不得绕过未确认/在途 /abort 毒化，且 CLI fallback 门禁拦截
+            {
+              const crossSid = `oc_cross_poison_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+              let sse1
+              let promptCountF = 0
+              const pushSse1 = (obj) => sse1?.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(obj)}\n\n`))
+              const fakeFetchF = async (input, init = {}) => {
+                const u = new URL(input)
+                if (u.pathname === '/session' && init.method === 'POST') return Response.json({ id: crossSid })
+                if (u.pathname === `/session/${crossSid}/prompt_async`) { promptCountF++; return new Response(null, { status: 204 }) }
+                if (u.pathname === `/session/${crossSid}/message`) return Response.json([])
+                if (u.pathname === `/session/${crossSid}/abort`) {
+                  // 模拟底层 /abort 挂起超过 80ms requestTimeoutMs（模拟 runner.ts:5423 awaitCleanup 提前返回后 detach → resume）
+                  await new Promise(() => {})
+                  return Response.json(true)
+                }
+                if (u.pathname === `/session/${crossSid}`) return Response.json(true)
+                if (u.pathname === '/event') {
+                  const stream = new ReadableStream({
+                    start(controller) {
+                      sse1 = controller
+                      init.signal?.addEventListener('abort', () => { try { controller.close() } catch {} }, { once: true })
+                    }
+                  })
+                  return new Response(stream, { headers: { 'content-type': 'text/event-stream' } })
+                }
+                throw new Error(`Unexpected ${u.pathname}`)
+              }
+              const ocInst1 = OpencodeMod.createOpencodeServerBackend({ baseUrl: 'http://fake-cross/', fetch: fakeFetchF, skipVersionProbe: true, requestTimeoutMs: 80 })
+              const startP1 = ocInst1.start({ prompt: 'A', workdir: dir, mode: 'build', idleTimeoutMs: 2000, events: { onEvent: () => {}, onTurnEnd: () => {} } })
+              await waitUntil('oc r5 cross inst1 init', () => promptCountF === 1 && !!sse1, 2000)
+              pushSse1({ id: 'r5-f1', type: 'message.part.delta', properties: { sessionID: crossSid, field: 'text', delta: 'A_OK' } })
+              pushSse1({ id: 'r5-f2', type: 'session.idle', properties: { sessionID: crossSid } })
+              const sessInst1 = await startP1
+              // 发起挂起的 stop()，20ms 后（在 80ms 超时前，模拟 runner awaitCleanup 超时）直接 detach 并换新实例 resumeSessionId
+              const stopInFlightP = sessInst1.stop().catch((e) => e)
+              await sleep(20)
+              await sessInst1.detach()
+              // URL 大小写/尾斜杠规范化一致性验证
+              const ocInst2 = OpencodeMod.createOpencodeServerBackend({ baseUrl: 'HTTP://fake-cross', fetch: fakeFetchF, skipVersionProbe: true, requestTimeoutMs: 80 })
+              const inst2Err = await ocInst2.start({ prompt: 'D during cross-instance abort', resumeSessionId: crossSid, workdir: dir, mode: 'build', idleTimeoutMs: 300, events: { onEvent: () => {}, onTurnEnd: () => {} } }).then(async (s) => { await s.close().catch(() => {}); return null }, (e) => e)
+              await stopInFlightP
+              assert.equal(promptCountF, 1, `M6-R5-OpencodeCrossInstanceAbortPoison 违例：跨实例 detach→resume 绕过在途/超时 /abort 毒化发出了新 prompt (promptCount=${promptCountF})`)
+              assert.equal(/abort unconfirmed/i.test(String(inst2Err?.message ?? '')), true, `M6-R5-OpencodeCrossInstanceAbortPoison 违例：跨实例恢复未报 abort unconfirmed (got ${inst2Err})`)
+              // 毒化已锁存后，第三个实例再 resume 同样立即拒接且零 prompt
+              const ocInst3 = OpencodeMod.createOpencodeServerBackend({ baseUrl: 'http://fake-cross', fetch: fakeFetchF, skipVersionProbe: true, requestTimeoutMs: 80 })
+              const inst3Err = await ocInst3.start({ prompt: 'E after cross-instance poison', resumeSessionId: crossSid, workdir: dir, mode: 'build', idleTimeoutMs: 2000, events: { onEvent: () => {}, onTurnEnd: () => {} } }).then(async (s) => { await s.close().catch(() => {}); return null }, (e) => e)
+              assert.equal(promptCountF, 1, 'M6-R5-OpencodeCrossInstanceAbortPoison 违例：跨实例二次恢复发出了 prompt')
+              assert.equal(/abort unconfirmed/i.test(String(inst3Err?.message ?? '')), true)
+              assert.equal(/abort unconfirmed/i.test(String(OpencodeMod.findUnconfirmedOpencodeAbort?.(crossSid) ?? '')), true, 'M6-R5-OpencodeCrossInstanceAbortPoison 违例：findUnconfirmedOpencodeAbort 未拦截 CLI fallback')
+            }
+
+            // 5g) Astra大人终审 R2 High-2：成功 /abort 后 detach → 同 ID resumeSessionId，绝不接受旧历史回复（即使服务端时钟略快 completed > B.startedAt），且合法新回复正常完成
+            {
+              const histSid = `oc_cross_hist_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+              let sseH
+              let promptCountH = 0
+              let historyMessages = []
+              const pushSseH = (obj) => sseH?.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(obj)}\n\n`))
+              const fakeFetchH = async (input, init = {}) => {
+                const u = new URL(input)
+                if (u.pathname === '/session' && init.method === 'POST') return Response.json({ id: histSid })
+                if (u.pathname === `/session/${histSid}/prompt_async`) { promptCountH++; return new Response(null, { status: 204 }) }
+                if (u.pathname === `/session/${histSid}/message`) return Response.json(historyMessages)
+                if (u.pathname === `/session/${histSid}/abort`) return Response.json(true)
+                if (u.pathname === `/session/${histSid}`) return Response.json(true)
+                if (u.pathname === '/event') {
+                  const stream = new ReadableStream({
+                    start(controller) {
+                      sseH = controller
+                      init.signal?.addEventListener('abort', () => { try { controller.close() } catch {} }, { once: true })
+                    }
+                  })
+                  return new Response(stream, { headers: { 'content-type': 'text/event-stream' } })
+                }
+                throw new Error(`Unexpected ${u.pathname}`)
+              }
+              // 实例 1 经 SSE 完成回合 A（SSE 帧不带 info.id），再成功 /abort + detach
+              const ocH1 = OpencodeMod.createOpencodeServerBackend({ baseUrl: 'http://fake-resume-hist', fetch: fakeFetchH, skipVersionProbe: true })
+              const endsH = []
+              const startPH1 = ocH1.start({ prompt: 'A', workdir: dir, mode: 'build', idleTimeoutMs: 4000, events: { onEvent: () => {}, onTurnEnd: (r) => endsH.push(r) } })
+              await waitUntil('oc r5 hist inst1 init', () => promptCountH === 1 && !!sseH, 2000)
+              pushSseH({ id: 'r5-h1', type: 'message.part.delta', properties: { sessionID: histSid, field: 'text', delta: 'OLD_A' } })
+              pushSseH({ id: 'r5-h2', type: 'session.idle', properties: { sessionID: histSid } })
+              const sessH1 = await startPH1
+              await sessH1.stop()
+              await sessH1.detach()
+              // 模拟服务端时钟略快：旧历史消息 created 相对 B 约 -484ms、completed 相对 B 约 +216ms
+              const nowRef = Date.now()
+              historyMessages = [{
+                info: { id: 'msg_old_resume_A', role: 'assistant', time: { created: nowRef - 484, completed: nowRef + 216 } },
+                parts: [{ id: 'part_old_resume_A', type: 'text', text: 'OLD_A_FAST_CLOCK' }]
+              }]
+              // 实例 2 用同一 sessionId 恢复并发送 B（不推任何 B SSE）
+              const ocH2 = OpencodeMod.createOpencodeServerBackend({ baseUrl: 'http://fake-resume-hist', fetch: fakeFetchH, skipVersionProbe: true })
+              let resumedSettledEarly = false
+              let resolvedSessH2 = null
+              const startPH2 = ocH2.start({ prompt: 'B resumed', resumeSessionId: histSid, workdir: dir, mode: 'build', idleTimeoutMs: 4000, events: { onEvent: () => {}, onTurnEnd: (r) => endsH.push(r) } })
+              startPH2.then((s) => { resolvedSessH2 = s; resumedSettledEarly = true }, () => { resumedSettledEarly = true })
+              try {
+                await waitUntil('oc r5 hist inst2 prompted', () => promptCountH === 2, 2000)
+                await sleep(340)
+                assert.equal(resumedSettledEarly, false, `M6-R5-OpencodeResumedHistoryIsolation 违例：恢复会话首轮把时钟略快的历史旧回复误判为 B 成功 (ends=${JSON.stringify(endsH)})`)
+                assert.equal(endsH.length, 1, `M6-R5-OpencodeResumedHistoryIsolation 违例：恢复会话无新回复却产生终态 (ends=${JSON.stringify(endsH)})`)
+                // 正向对照：服务端产出合法 B 新回复，恢复会话应正常完成并交付新文本
+                const bNow = Date.now() + 300
+                historyMessages = [
+                  ...historyMessages,
+                  {
+                    info: { id: 'msg_new_resume_B', role: 'assistant', time: { created: bNow, completed: bNow + 50 } },
+                    parts: [{ id: 'part_new_resume_B', type: 'text', text: 'RESUMED_B_CLEAN' }]
+                  }
+                ]
+                const sessH2 = await startPH2
+                resolvedSessH2 = sessH2
+                assert.equal(endsH.length, 2)
+                assert.equal(endsH[1]?.ok && endsH[1]?.response === 'RESUMED_B_CLEAN', true, `M6-R5-OpencodeResumedHistoryIsolation 违例：恢复会话合法新回复未正常完成 (got ${JSON.stringify(endsH[1])})`)
+              } finally {
+                if (resolvedSessH2) await resolvedSessH2.close().catch(() => {})
+                else await Promise.race([startPH2.then((s) => s.close().catch(() => {}), () => {}), sleep(100)])
+              }
+            }
+
+            // 5h) Astra大人终审 R3 High-1：恢复快照异步期间通过 onLaunch.stop 取消，必须同步登记停止意图、快照返回后重新排空新增 /abort，
+            // 无论 /abort 挂起、成功返回还是超时毒化，均绝不得继续发送 prompt
+            {
+              const snapSid = `oc_snap_cancel_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+              let sseS
+              let promptCountS = 0
+              let snapshotStarted = false
+              let releaseSnapshot
+              let releaseAbortS
+              let abortShouldHangForever = false
+              let abortStarted = false
+              const pushSseS = (obj) => { try { sseS?.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(obj)}\n\n`)) } catch {} }
+              const fakeFetchS = async (input, init = {}) => {
+                const u = new URL(input)
+                if (u.pathname === '/session' && init.method === 'POST') return Response.json({ id: snapSid })
+                if (u.pathname === `/session/${snapSid}/prompt_async`) { promptCountS++; return new Response(null, { status: 204 }) }
+                if (u.pathname === `/session/${snapSid}/message`) {
+                  if (promptCountS >= 1) {
+                    snapshotStarted = true
+                    await new Promise((resolve) => { releaseSnapshot = resolve })
+                  }
+                  return Response.json([{ info: { id: 'msg_snap_A', role: 'assistant', time: { created: Date.now() - 500, completed: Date.now() - 100 } }, parts: [{ id: 'part_snap_A', type: 'text', text: 'A_SNAP' }] }])
+                }
+                if (u.pathname === `/session/${snapSid}/abort`) {
+                  abortStarted = true
+                  if (abortShouldHangForever) {
+                    await new Promise(() => {})
+                  } else if (releaseAbortS !== 'instant') {
+                    await new Promise((resolve) => { releaseAbortS = resolve })
+                  }
+                  return Response.json(true)
+                }
+                if (u.pathname === `/session/${snapSid}`) return Response.json(true)
+                if (u.pathname === '/event') {
+                  const stream = new ReadableStream({
+                    start(controller) {
+                      sseS = controller
+                      init.signal?.addEventListener('abort', () => { try { controller.close() } catch {} }, { once: true })
+                    }
+                  })
+                  return new Response(stream, { headers: { 'content-type': 'text/event-stream' } })
+                }
+                throw new Error(`Unexpected ${u.pathname}`)
+              }
+              const ocS1 = OpencodeMod.createOpencodeServerBackend({ baseUrl: 'http://fake-snap-cancel', fetch: fakeFetchS, skipVersionProbe: true, requestTimeoutMs: 120 })
+              const startPS1 = ocS1.start({ prompt: 'A', workdir: dir, mode: 'build', idleTimeoutMs: 2000, events: { onEvent: () => {}, onTurnEnd: () => {} } })
+              await waitUntil('oc r6 snap A init', () => promptCountS === 1 && !!sseS, 2000)
+              pushSseS({ id: 'r6-s1', type: 'message.part.delta', properties: { sessionID: snapSid, field: 'text', delta: 'A_OK' } })
+              pushSseS({ id: 'r6-s2', type: 'session.idle', properties: { sessionID: snapSid } })
+              const sessS1 = await startPS1
+              releaseAbortS = 'instant'
+              await sessS1.stop()
+              await sessS1.detach()
+              releaseAbortS = undefined
+              abortStarted = false
+
+              // 5h-1：恢复 B → 挂起快照 → 调用 onLaunch.stop（挂起 /abort）→ 放行快照 → 放行 /abort 成功返回 → 仍必须拒发 B（零 prompt）
+              let launchS2 = null
+              let resolvedSessS2 = null
+              const ocS2 = OpencodeMod.createOpencodeServerBackend({ baseUrl: 'http://fake-snap-cancel', fetch: fakeFetchS, skipVersionProbe: true, requestTimeoutMs: 2000 })
+              const startPS2 = ocS2.start({
+                prompt: 'B cancelled during snapshot',
+                resumeSessionId: snapSid,
+                workdir: dir,
+                mode: 'build',
+                idleTimeoutMs: 400,
+                events: { onLaunch: (h) => { launchS2 = h }, onEvent: () => {}, onTurnEnd: () => {} }
+              })
+              const startPS2Handled = startPS2.then((s) => { resolvedSessS2 = s; return null }, (e) => e)
+              try {
+                await waitUntil('oc r6 snap B started', () => snapshotStarted && !!launchS2, 2000)
+                const stopLaunchP = launchS2.stop().catch((e) => e)
+                await waitUntil('oc r6 abort started during snap', () => abortStarted, 2000)
+                // 在 /abort 仍在途时放行快照：绝不得抢先发 prompt_async
+                releaseSnapshot?.()
+                await sleep(45)
+                assert.equal(promptCountS, 1, `M6-R6-OpencodeSnapshotCancelNoSend 违例：快照期间取消且 /abort 仍在途时放行快照仍发出了 B 的 prompt (promptCount=${promptCountS})`)
+                assert.equal(/still in flight/i.test(String(OpencodeMod.findUnconfirmedOpencodeAbort?.(snapSid, 'http://fake-snap-cancel') ?? '')), true)
+                // 放行 /abort 令其正常成功返回：被取消的启动依然绝不得继续发 prompt
+                releaseAbortS?.()
+                await stopLaunchP
+                const bErr = await startPS2Handled
+                assert.equal(promptCountS, 1, `M6-R6-OpencodeSnapshotCancelNoSend 违例：快照期间取消的 /abort 成功后仍继续发出了 B 的 prompt (promptCount=${promptCountS})`)
+                assert.equal(/interrupted/i.test(String(bErr?.message ?? '')), true, `M6-R6-OpencodeSnapshotCancelNoSend 违例：快照取消未返回 interrupted (got ${bErr})`)
+              } finally {
+                releaseSnapshot?.()
+                releaseAbortS?.()
+                if (resolvedSessS2) await resolvedSessS2.close().catch(() => {})
+                else {
+                  pushSseS({ id: 'r6-cleanup-err', type: 'session.error', properties: { sessionID: snapSid, message: 'cleanup' } })
+                  await Promise.race([startPS2Handled, sleep(150)])
+                }
+              }
+
+              // 5h-2：快照期间取消且 /abort 超时未确认：必须报 abort unconfirmed 且零 prompt
+              snapshotStarted = false
+              abortStarted = false
+              abortShouldHangForever = true
+              let launchS3 = null
+              let resolvedSessS3 = null
+              const ocS3 = OpencodeMod.createOpencodeServerBackend({ baseUrl: 'http://fake-snap-cancel', fetch: fakeFetchS, skipVersionProbe: true, requestTimeoutMs: 80 })
+              const startPS3 = ocS3.start({
+                prompt: 'B2 cancelled with timed-out abort',
+                resumeSessionId: snapSid,
+                workdir: dir,
+                mode: 'build',
+                idleTimeoutMs: 400,
+                events: { onLaunch: (h) => { launchS3 = h }, onEvent: () => {}, onTurnEnd: () => {} }
+              })
+              const startPS3Handled = startPS3.then((s) => { resolvedSessS3 = s; return null }, (e) => e)
+              try {
+                await waitUntil('oc r6 snap B2 started', () => snapshotStarted && !!launchS3, 2000)
+                const stopLaunchP3 = launchS3.stop().catch((e) => e)
+                await waitUntil('oc r6 abort B2 started', () => abortStarted, 2000)
+                releaseSnapshot?.()
+                const b2Err = await startPS3Handled
+                await stopLaunchP3
+                assert.equal(promptCountS, 1, `M6-R6-OpencodeSnapshotCancelNoSend 违例：快照取消且 /abort 超时仍发出了 B2 的 prompt (promptCount=${promptCountS})`)
+                assert.equal(/abort unconfirmed/i.test(String(b2Err?.message ?? '')), true, `M6-R6-OpencodeSnapshotCancelNoSend 违例：/abort 超时取消未报 abort unconfirmed (got ${b2Err})`)
+              } finally {
+                releaseSnapshot?.()
+                if (resolvedSessS3) await resolvedSessS3.close().catch(() => {})
+                else {
+                  pushSseS({ id: 'r6-cleanup-err2', type: 'session.error', properties: { sessionID: snapSid, message: 'cleanup' } })
+                  await Promise.race([startPS3Handled, sleep(150)])
+                }
+              }
+            }
+
+            // 5i) Astra大人终审 R3 High-2：历史快照已知消息/分片经 SSE 重放（message.updated / message.part.updated / message.part.delta + session.idle），
+            // 必须在 handleEvent 公共入口前置拦截（零活动续命、零文本累积、零工具变更、零假成功），且合法 B 回复正常完成
+            {
+              const replaySid = `oc_sse_replay_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+              let sseR
+              let promptCountR = 0
+              const nowR = Date.now()
+              const replayHistory = [{
+                info: { id: 'msg_old_sse_A', role: 'assistant', time: { created: nowR - 400, completed: nowR - 100 } },
+                parts: [
+                  { id: 'part_old_sse_A', messageID: 'msg_old_sse_A', type: 'text', text: 'OLD_A' },
+                  { id: 'part_old_sse_tool_A', messageID: 'msg_old_sse_A', type: 'tool', tool: 'Bash', state: { status: 'completed', output: 'done' } }
+                ]
+              }]
+              const pushSseR = (obj) => { try { sseR?.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(obj)}\n\n`)) } catch {} }
+              const fakeFetchR = async (input, init = {}) => {
+                const u = new URL(input)
+                if (u.pathname === '/session' && init.method === 'POST') return Response.json({ id: replaySid })
+                if (u.pathname === `/session/${replaySid}/prompt_async`) { promptCountR++; return new Response(null, { status: 204 }) }
+                if (u.pathname === `/session/${replaySid}/message`) return Response.json(replayHistory)
+                if (u.pathname === `/session/${replaySid}/abort`) return Response.json(true)
+                if (u.pathname === `/session/${replaySid}`) return Response.json(true)
+                if (u.pathname === '/event') {
+                  const stream = new ReadableStream({
+                    start(controller) {
+                      sseR = controller
+                      init.signal?.addEventListener('abort', () => { try { controller.close() } catch {} }, { once: true })
+                    }
+                  })
+                  return new Response(stream, { headers: { 'content-type': 'text/event-stream' } })
+                }
+                throw new Error(`Unexpected ${u.pathname}`)
+              }
+              const ocR1 = OpencodeMod.createOpencodeServerBackend({ baseUrl: 'http://fake-sse-replay', fetch: fakeFetchR, skipVersionProbe: true })
+              const endsR = []
+              const startPR1 = ocR1.start({ prompt: 'A', workdir: dir, mode: 'build', idleTimeoutMs: 4000, events: { onEvent: () => {}, onTurnEnd: (r) => endsR.push(r) } })
+              await waitUntil('oc r6 replay A init', () => promptCountR === 1 && !!sseR, 2000)
+              pushSseR({ id: 'r6-ra1', type: 'message.part.delta', properties: { sessionID: replaySid, field: 'text', delta: 'A_ok' } })
+              pushSseR({ id: 'r6-ra2', type: 'session.idle', properties: { sessionID: replaySid } })
+              const sessR1 = await startPR1
+              await sessR1.stop()
+              await sessR1.detach()
+              sseR = undefined
+
+              const ocR2 = OpencodeMod.createOpencodeServerBackend({ baseUrl: 'http://fake-sse-replay', fetch: fakeFetchR, skipVersionProbe: true })
+              const bActivities = []
+              const bEvents = []
+              let replaySettledEarly = false
+              let resolvedSessR2 = null
+              const startPR2 = ocR2.start({
+                prompt: 'B resumed sse replay',
+                resumeSessionId: replaySid,
+                workdir: dir,
+                mode: 'build',
+                idleTimeoutMs: 4000,
+                events: {
+                  onEvent: (ev) => bEvents.push(ev),
+                  onTurnActivity: (kind) => bActivities.push(kind),
+                  onTurnEnd: (r) => endsR.push(r)
+                }
+              })
+              startPR2.then((s) => { resolvedSessR2 = s; replaySettledEarly = true }, () => { replaySettledEarly = true })
+              try {
+                await waitUntil('oc r6 replay B prompted', () => promptCountR === 2 && !!sseR, 2000)
+                // 先等一轮 poll 确认轮询未误结算 B
+                await sleep(320)
+                assert.equal(replaySettledEarly, false)
+                assert.equal(endsR.length, 1)
+                // 通过 SSE 重放快照中已知的旧 message.updated、旧 message.part.updated（含无 messageID 变体与工具变体）和旧 message.part.delta，再发 session.idle
+                pushSseR({ id: 'r6-rep-1', type: 'message.updated', properties: { sessionID: replaySid, info: { id: 'msg_old_sse_A', role: 'assistant' }, parts: [{ id: 'part_old_sse_A', type: 'text', text: 'OLD_A' }] } })
+                pushSseR({ id: 'r6-rep-2', type: 'message.part.updated', properties: { sessionID: replaySid, part: { id: 'part_old_sse_A', messageID: 'msg_old_sse_A', type: 'text', text: 'OLD_A' } } })
+                pushSseR({ id: 'r6-rep-3', type: 'message.part.updated', properties: { sessionID: replaySid, part: { id: 'part_old_sse_A', type: 'text', text: 'OLD_A_NO_MID' } } })
+                pushSseR({ id: 'r6-rep-4', type: 'message.part.updated', properties: { sessionID: replaySid, part: { id: 'part_old_sse_tool_A', type: 'tool', tool: 'Bash', state: { status: 'running' } } } })
+                pushSseR({ id: 'r6-rep-5', type: 'message.part.delta', properties: { sessionID: replaySid, messageID: 'msg_old_sse_A', partID: 'part_old_sse_A', field: 'text', delta: 'OLD_A_DELTA' } })
+                pushSseR({ id: 'r6-rep-6', type: 'message.part.delta', properties: { sessionID: replaySid, partID: 'part_old_sse_A', field: 'text', delta: 'OLD_A_PID_ONLY' } })
+                pushSseR({ id: 'r6-rep-idle', type: 'session.idle', properties: { sessionID: replaySid } })
+                await sleep(120)
+                assert.equal(replaySettledEarly, false, `M6-R6-OpencodeSseReplayHistoryBlocked 违例：旧历史 SSE 重放 + session.idle 伪造了 B 成功 (ends=${JSON.stringify(endsR)})`)
+                assert.equal(endsR.length, 1, `M6-R6-OpencodeSseReplayHistoryBlocked 违例：旧历史 SSE 重放产生了终态 (ends=${JSON.stringify(endsR)})`)
+                assert.equal(bActivities.filter((k) => k !== 'session.idle').length, 0, `M6-R6-OpencodeSseReplayHistoryBlocked 违例：旧历史 SSE 帧不应续命 onTurnActivity (got ${bActivities.join(',')})`)
+                assert.equal(bEvents.length, 0, `M6-R6-OpencodeSseReplayHistoryBlocked 违例：旧历史 SSE 帧泄漏了事件 (got ${bEvents.length})`)
+                // 正向对照：推入属于 B 的合法新 SSE 消息与分片 + session.idle，B 必须正常完成
+                pushSseR({ id: 'r6-b-msg', type: 'message.updated', properties: { sessionID: replaySid, info: { id: 'msg_new_sse_B', role: 'assistant' } } })
+                pushSseR({ id: 'r6-b-part', type: 'message.part.updated', properties: { sessionID: replaySid, part: { id: 'part_new_sse_B', messageID: 'msg_new_sse_B', type: 'text', text: 'SSE_B_CLEAN' } } })
+                pushSseR({ id: 'r6-b-idle', type: 'session.idle', properties: { sessionID: replaySid } })
+                const sessR2 = await startPR2
+                resolvedSessR2 = sessR2
+                assert.equal(endsR.length, 2)
+                assert.equal(endsR[1]?.ok && endsR[1]?.response === 'SSE_B_CLEAN', true, `M6-R6-OpencodeSseReplayHistoryBlocked 违例：合法 B SSE 未正常完成 (got ${JSON.stringify(endsR[1])})`)
+              } finally {
+                if (resolvedSessR2) await resolvedSessR2.close().catch(() => {})
+                else {
+                  pushSseR({ id: 'r6-rep-cleanup', type: 'session.error', properties: { sessionID: replaySid, message: 'cleanup' } })
+                  await Promise.race([startPR2.then((s) => s.close().catch(() => {}), () => {}), sleep(150)])
+                }
+              }
+            }
+          }
+        } finally {
+          process.env.PATH = prevPath
+          if (prevIdle === undefined) delete process.env.AGENTDECK_TURN_IDLE_MS
+          else process.env.AGENTDECK_TURN_IDLE_MS = prevIdle
+          if (prevDrain === undefined) delete process.env.AGENTDECK_BG_DRAIN_GRACE_MS
+          else process.env.AGENTDECK_BG_DRAIN_GRACE_MS = prevDrain
+          if (prevBgCap === undefined) delete process.env.AGENTDECK_BG_WAIT_CAP_MS
+          else process.env.AGENTDECK_BG_WAIT_CAP_MS = prevBgCap
+          await rm(dir, { recursive: true, force: true }).catch(() => {})
+        }
+      }
+      await runM6R3Closure()
+      console.log('PASS m6-r3-installed-detach-handover-races-and-opencode-abort')
+
+      // M6 真实源码变异红证（45 项：全部精准指定必须变红的断言文案，含 §14.3 唯一延后项 usage-before-close 与一至六轮红队/终审闭环项）
+      const m6Mutations = [
+        {
+          id: 'm6-cancel-borrows-expire',
+          entry: 'src/main/runner.ts',
+          file: 'runner.ts',
+          find: "      this.kernel.sweepTaskExecutionState(taskId, { retry: true, claim: true, invalidateTurns: true, watchdog: 'release', watchdogReleaseCause: releaseCause })",
+          replacement: "      this.kernel.sweepTaskExecutionState(taskId, { retry: true, claim: true, invalidateTurns: true, watchdog: 'expire' })",
+          expect: 'M6-I09-CancelNoFalseTimeout 违例',
+          suite: 'm6-i09-split-release-waiter-vs-expire',
+          run: (mod) => runM6I09SplitReleaseVsExpire(mod.TaskRunner)
+        },
+        {
+          id: 'm6-sendnow-same-cause-as-stop',
+          entry: 'src/main/runner.ts',
+          file: 'runner.ts',
+          find: "      const releaseCause: WatchdogReleaseCause = note?.releaseCause ?? (preserveProviderSession ? 'superseded' : 'user-stop')",
+          replacement: "      const releaseCause: WatchdogReleaseCause = 'user-stop'",
+          expect: 'M6-I09-DistinctReleaseCause 违例',
+          suite: 'm6-i09-split-release-waiter-vs-expire',
+          run: (mod) => runM6I09SplitReleaseVsExpire(mod.TaskRunner)
+        },
+        {
+          id: 'm6-heartbeat-touches-watchdog',
+          entry: 'src/main/runner.ts',
+          file: 'turn-events.ts',
+          find: '      onHeartbeat: () => { if (durableActive(undefined, false, 1_000)) deps.onWatchdogHeartbeat?.(taskId) },',
+          replacement: '      onHeartbeat: () => { if (durableActive(undefined, false, 1_000)) deps.touchWatchdog(taskId) },',
+          expect: 'M6-I05-HeartbeatNoRenew 违例',
+          suite: 'm6-i03-i05-heartbeat-and-total-cap',
+          run: (mod) => runM6I03I05HeartbeatAndTotalCap({ RunnerCtor: mod.TaskRunner })
+        },
+        {
+          id: 'm6-zcode-sample-renews-turn',
+          entry: 'src/main/backends/zcode.ts',
+          file: 'zcode.ts',
+          find: '        noteTurnHeartbeat(m.method)\n        channel()?.onHeartbeat?.()',
+          replacement: "        noteTurnActivity('attributed-message', m.method)\n        channel()?.onTurnActivity?.(m.method)",
+          expect: 'M6-I05-ZcodeResourceSampleNoRenew 违例',
+          suite: 'm6-i03-i05-heartbeat-and-total-cap',
+          run: (mod) => runM6I03I05HeartbeatAndTotalCap({ ZcodeMod: mod })
+        },
+        {
+          id: 'm6-postturn-drops-pause-watchdog',
+          entry: 'src/main/runner.ts',
+          file: 'background-observer.ts',
+          plugins: [{
+            name: 'mutate-m6-postturn-drops-pause-watchdog',
+            setup(builder) {
+              builder.onLoad({ filter: /background-observer\.ts$/ }, async (args) => {
+                const src = (await readFile(args.path, 'utf8')).replace(/\r\n/g, '\n')
+                const target = "this.ports.pauseWatchdog?.(taskId, 'bg-wait')"
+                const parts = src.split(target)
+                if (parts.length !== 3) throw new Error(`变异过期: m6-postturn-drops-pause-watchdog (${parts.length - 1} matches)`)
+                return { contents: parts.join('void taskId'), loader: 'ts' }
+              })
+            }
+          }],
+          expect: 'M6-I05-PostTurnPauseNoKill 违例',
+          suite: 'm6-i03-i05-heartbeat-and-total-cap',
+          run: (mod) => runM6I03I05HeartbeatAndTotalCap({ RunnerCtor: mod.TaskRunner })
+        },
+        {
+          id: 'm6-usage-before-close-turn-events',
+          entry: 'src/main/execution/turn-events.ts',
+          file: 'turn-events.ts',
+          find: '        void batcher.close(5_000).then((committed) => {\n          // 批已 close（提交完成或失败已 dispose）：此处只摘台账登记，不重复 dispose——对齐 3a 的 forget 语义\n          deps.forget(batcher)',
+          replacement: '        router.closeTurn(stamp.id)\n        onTurnEnd?.(r)\n        life.resolveResume(token, r)\n        void batcher.close(5_000).then((committed) => {\n          deps.forget(batcher)',
+          expect: 'M6-I11-TurnEventsFourStepOrder 违例',
+          suite: 'm6-i11-usage-before-close-and-four-steps',
+          run: (mod) => runM6I11UsageBeforeClose({ TurnEventsMod: mod })
+        },
+        {
+          id: 'm6-usage-before-close-zcode',
+          entry: 'src/main/backends/zcode.ts',
+          file: 'zcode.ts',
+          find: "            if (!alreadyEnded && !swallowingStaleTurnEnd && (payload.tokenCount !== undefined || payload.durationMs !== undefined)) {\n              emit({ kind: 'usage', data: { tokenCount: payload.tokenCount, durationMs: payload.durationMs, toolCallCount: payload.toolCallCount } })\n            }\n            if (payload.usage !== undefined) maybeEmitUsageFallback(payload.usage)\n            handleTurnEnd({\n              response: currentText,\n              ok: !failed && !interrupted,\n              error: failed\n                ? (asString(payload.errorMessage) || asString(payload.errorCode) || lastTurnError || `turn ended: ${type}`)\n                : interrupted\n                  ? `turn interrupted: ${asString(payload.resultType) || 'user stopped'}`\n                  : undefined\n            })",
+          replacement: "            handleTurnEnd({\n              response: currentText,\n              ok: !failed && !interrupted,\n              error: failed\n                ? (asString(payload.errorMessage) || asString(payload.errorCode) || lastTurnError || `turn ended: ${type}`)\n                : interrupted\n                  ? `turn interrupted: ${asString(payload.resultType) || 'user stopped'}`\n                  : undefined\n            })\n            if (!alreadyEnded && !swallowingStaleTurnEnd && (payload.tokenCount !== undefined || payload.durationMs !== undefined)) {\n              emit({ kind: 'usage', data: { tokenCount: payload.tokenCount, durationMs: payload.durationMs, toolCallCount: payload.toolCallCount } })\n            }\n            if (payload.usage !== undefined) maybeEmitUsageFallback(payload.usage)",
+          expect: 'M6-I11-ZcodeUsageBeforeClose 违例',
+          suite: 'm6-i11-usage-before-close-and-four-steps',
+          run: (mod) => runM6I11UsageBeforeClose({ ZcodeMod: mod })
+        },
+        {
+          id: 'm6-kernel-leaks-tool-monitors',
+          entry: 'src/main/execution/execution-kernel.ts',
+          file: 'execution-kernel.ts',
+          find: '    for (const toolHandle of w.toolMonitors.values()) {\n      try { toolHandle.release(reason, { skipEvaluation: true }) } catch {}\n    }',
+          replacement: '    void reason',
+          expect: 'M6-I13-ToolsAndDowngradeNoLeak 违例',
+          suite: 'm6-i13-single-adjudicator-cli-zcode-tools-slots',
+          run: (mod) => runM6I13SingleAdjudicatorAndZeroLeak({ KernelMod: mod })
+        },
+        {
+          id: 'm6-kernel-downgrade-leaks-record',
+          entry: 'src/main/execution/execution-kernel.ts',
+          file: 'execution-kernel.ts',
+          find: '        void handle.ended.then((end) => {\n          if (record.localClosing || record.settled) return',
+          replacement: '        void handle.ended.then((end) => {\n          void end; return',
+          expect: 'M6-I13-ToolsAndDowngradeNoLeak 违例',
+          suite: 'm6-i13-single-adjudicator-cli-zcode-tools-slots',
+          run: (mod) => runM6I13SingleAdjudicatorAndZeroLeak({ KernelMod: mod })
+        },
+        {
+          id: 'm6-turn-events-revoke-leaks-monitor',
+          entry: 'src/main/execution/turn-events.ts',
+          file: 'turn-events.ts',
+          find: "    onRevokeRegister?.(() => {\n      releaseTurnMonitors('superseded')\n      deps.revoke(batcher)\n    })",
+          replacement: '    onRevokeRegister?.(() => {\n      deps.revoke(batcher)\n    })',
+          expect: 'M6-I13-ZcodeTurnMonitor 违例',
+          suite: 'm6-i13-single-adjudicator-cli-zcode-tools-slots',
+          run: (mod) => runM6I13SingleAdjudicatorAndZeroLeak({ TurnEventsMod: mod })
+        },
+        {
+          id: 'm6-cli-detach-kills-child',
+          entry: 'src/main/backends/cli-common.ts',
+          file: 'cli-common.ts',
+          find: "      detached = true\n      finishIdleMonitor('released', 'disposed')",
+          replacement: "      detached = true\n      void killTree('disposed')",
+          expect: 'M6-I13-CliJsonlPauseDetach 违例',
+          suite: 'm6-i13-single-adjudicator-cli-zcode-tools-slots',
+          run: (mod) => runM6I13SingleAdjudicatorAndZeroLeak({ CliCommonMod: mod })
+        },
+        {
+          id: 'm6-cli-pause-no-freeze',
+          entry: 'src/main/backends/cli-common.ts',
+          file: 'cli-common.ts',
+          find: '    pauseIdle() {\n      if (!killed && !detached) idleMonitor?.pause()\n    },',
+          replacement: '    pauseIdle() {},',
+          expect: 'M6-I13-CliJsonlPauseDetach 违例',
+          suite: 'm6-i13-single-adjudicator-cli-zcode-tools-slots',
+          run: (mod) => runM6I13SingleAdjudicatorAndZeroLeak({ CliCommonMod: mod })
+        },
+        {
+          id: 'm6-summary-turn-leaks-monitor',
+          entry: 'src/main/runner.ts',
+          file: 'runner.ts',
+          find: "      summaryMonitor.finish(timedOut || summaryReleased ? 'released' : 'settled', 'disposed')",
+          replacement: '      void summaryMonitor',
+          expect: 'M6-I13-SummaryTurnMonitor 违例',
+          suite: 'm6-i13-single-adjudicator-cli-zcode-tools-slots',
+          run: (mod) => runM6I13SingleAdjudicatorAndZeroLeak({ RunnerCtor: mod.TaskRunner })
+        },
+        {
+          id: 'm6-old-cancel-disarms-new-watchdog',
+          entry: 'src/main/execution/execution-kernel.ts',
+          file: 'execution-kernel.ts',
+          find: "      cancel: () => {\n        cancelledByCaller = true\n        const pendingDegraded = this.degradedBgWaitWaiters.get(taskId)\n        if (pendingDegraded && pendingDegraded.runId === record.runId) {\n          pendingDegraded.clearTimer()\n          this.degradedBgWaitWaiters.delete(taskId)\n        }\n        if (this.turnWatchdogs.get(taskId) !== record || record.settled) return\n        this.disarmWatchdog(taskId, 'disposed')\n      }",
+          replacement: "      cancel: () => {\n        cancelledByCaller = true\n        this.disarmWatchdog(taskId, 'disposed')\n      }",
+          expect: 'M6-I14-OldCancelKeepsNewWatchdog 违例',
+          suite: 'm6-i14-runtime-same-ms-permutations',
+          run: (mod) => runM6I14RuntimeSameMsPermutations({ KernelMod: mod })
+        },
+        {
+          id: 'm6-rt-dual-adjudicator-adapter-owner',
+          entry: 'src/main/runner.ts',
+          file: 'runner.ts',
+          find: '        if (this.kernel.hasActiveWatchdog(taskId)) {\n          const proxyId = ++hostedTurnProxySeq',
+          replacement: '        if (false) {\n          const proxyId = ++hostedTurnProxySeq',
+          expect: 'M6-RT-SingleAdjudicator 违例',
+          suite: 'm6-rt-single-adjudicator-cancel-race-downgrade-zero-shutdown',
+          run: (mod) => runM6RtCoreFixes({ RunnerCtor: mod.TaskRunner })
+        },
+        {
+          id: 'm6-rt-downgrade-hangs-waiter',
+          entry: 'src/main/runner.ts',
+          file: 'execution-kernel.ts',
+          find: "              } else if (handover === 'none') {\n                const released: BackendTurnResult = wasBgWaitPaused\n                  ? { ...turnReleasedResult(releaseCause), endReason: 'background-wait-degraded' }\n                  : turnReleasedResult(releaseCause)\n                const t = setTimeout(() => {\n                  if (cancelledByCaller || promiseSettled) return\n                  if (wasBgWaitPaused) detachActiveHandleForDegrade()\n                  else stopActiveHandleForDegrade()\n                  resolveOnce(released)\n                }, 0)\n                t.unref?.()\n              }",
+          replacement: "              } else if (handover === 'none') {\n                void releaseCause\n              }",
+          expect: 'M6-RT-DowngradeResolvesWaiter 违例',
+          suite: 'm6-rt-single-adjudicator-cancel-race-downgrade-zero-shutdown',
+          run: (mod) => runM6RtCoreFixes({ RunnerCtor: mod.TaskRunner })
+        },
+        {
+          id: 'm6-rt-cancel-past-deadline-fake-timeout',
+          entry: 'src/main/execution/execution-kernel.ts',
+          file: 'execution-kernel.ts',
+          find: '        // skipEvaluation:true 防止事件循环晚到（now >= deadline 但计时器未执行）时取消/立即发送被覆写成 idle-expired/capped\n        try { record.handle?.release(cause, { skipEvaluation: true }) } catch {}',
+          replacement: '        try { record.handle?.release(cause) } catch {}',
+          expect: 'M6-RT-SameDeadlineCancelRace 违例',
+          suite: 'm6-rt-single-adjudicator-cancel-race-downgrade-zero-shutdown',
+          run: (mod) => runM6RtCoreFixes({ KernelMod: mod })
+        },
+        {
+          id: 'm6-rt-zero-budget-calls-send',
+          entry: 'src/main/runner.ts',
+          file: 'runner.ts',
+          find: "      if (this.shuttingDown || idleFired !== undefined || !this.kernel.hasActiveWatchdog(taskId) || !life.accepts(turn.token)) {\n        const result = await Promise.race([timeout, settled])\n        return result ?? { ok: false, response: '', error: '回合已失效' }\n      }",
+          replacement: '      void idleFired',
+          expect: 'M6-RT-ZeroBudgetNoSend 违例',
+          suite: 'm6-rt-single-adjudicator-cancel-race-downgrade-zero-shutdown',
+          run: (mod) => runM6RtCoreFixes({ RunnerCtor: mod.TaskRunner })
+        },
+        {
+          id: 'm6-rt-shutdown-accepts-followup',
+          entry: 'src/main/runner.ts',
+          file: 'runner.ts',
+          plugins: [makeMultiFileMutator('m6-rt-shutdown-accepts-followup', 'runner.ts', [
+            [
+              "  async followUp(taskId: string, content: string, opts?: { relay?: boolean; collectFinal?: boolean; consultDepth?: number; wait?: boolean; meetingTurn?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean; onExecution?: (identity: { taskId: string; runId: string; turnId: string }) => void }): Promise<{ ok: boolean; error?: string; finalText?: string }> {\n    if (this.shuttingDown) return { ok: false, error: '运行器正在关闭' }",
+              "  async followUp(taskId: string, content: string, opts?: { relay?: boolean; collectFinal?: boolean; consultDepth?: number; wait?: boolean; meetingTurn?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean; onExecution?: (identity: { taskId: string; runId: string; turnId: string }) => void }): Promise<{ ok: boolean; error?: string; finalText?: string }> {"
+            ],
+            [
+              '    const beginRun = async (): Promise<RunClaim | null> => {\n      if (this.shuttingDown) return null',
+              '    const beginRun = async (): Promise<RunClaim | null> => {'
+            ]
+          ])],
+          expect: 'M6-RT-ShutdownGate 违例',
+          suite: 'm6-rt-single-adjudicator-cancel-race-downgrade-zero-shutdown',
+          run: (mod) => runM6RtCoreFixes({ RunnerCtor: mod.TaskRunner })
+        },
+        {
+          id: 'm6-rt-pause-single-reason-resumes',
+          entry: 'src/main/execution/execution-kernel.ts',
+          file: 'execution-kernel.ts',
+          find: '    if (w.pauseReasons.size > 0 || w.pausedAt === undefined) return',
+          replacement: '    if (w.pausedAt === undefined) return',
+          expect: 'M6-RT-PauseNestingAndShadowOff 违例',
+          suite: 'm6-rt-single-adjudicator-cancel-race-downgrade-zero-shutdown',
+          run: (mod) => runM6RtCoreFixes({ KernelMod: mod })
+        },
+        {
+          id: 'm6-rt-claude-drain-assistant-freezes',
+          entry: 'src/main/backends/claude.ts',
+          file: 'claude.ts',
+          find: "          // 排水窗交权后未收到 init/task_notification 而直接迎来主助手发言：\n          // 必须对称退出后台等待态，恢复 CLI 进程与宿主回合看门狗预算，杜绝永久冻结\n          if (bgWaiting && bgTasks.size === 0) {\n            emit({ kind: 'status', text: '▶ 后台任务跑完了，继续执行' })\n            exitBgWait('settled')\n          }",
+          replacement: '          void bgWaiting',
+          expect: 'M6-RT-ClaudeDrainAssistantResumes 违例',
+          suite: 'm6-rt-claude-drain-resume-and-bg-observer-symmetry',
+          run: (mod) => runM6RtClaudeDrainAndBgObserver({ ClaudeMod: mod })
+        },
+        {
+          id: 'm6-rt-bg-observer-finish-leaks-pause',
+          entry: 'src/main/execution/background-observer.ts',
+          file: 'background-observer.ts',
+          find: "        if ((outcome === 'released' && releaseReason !== 'superseded') || outcome === 'manual-complete') {\n          releaseOwnPostTurnPause()\n        }",
+          replacement: '        void releaseReason',
+          expect: 'M6-RT-BgObserverPauseSymmetry 违例',
+          suite: 'm6-rt-claude-drain-resume-and-bg-observer-symmetry',
+          run: (mod) => runM6RtClaudeDrainAndBgObserver({ BgObsMod: mod })
+        },
+        {
+          id: 'm6-rt-opencode-unattributed-renews',
+          entry: 'src/main/backends/opencode-server.ts',
+          file: 'opencode-server.ts',
+          find: "        if (!sid) {\n          if (/heartbeat|ping/i.test(type)) {\n            if (active) turnMonitor?.noteHeartbeat(type)\n            turnEvents?.onHeartbeat?.()\n          }\n          return\n        }",
+          replacement: '        void sid',
+          expect: 'M6-RT-OpencodeAttribution 违例',
+          suite: 'm6-rt-opencode-server-and-zcode-callback',
+          run: (mod) => runM6RtOpencodeAndZcodeCallback({ OpencodeMod: mod })
+        },
+        {
+          id: 'm6-r3-opencode-dual-abort-overwrites-slot',
+          entry: 'src/main/backends/opencode-server.ts',
+          file: 'opencode-server.ts',
+          find: '        inFlightAborts.add(tracked)',
+          replacement: '        inFlightAborts.clear(); inFlightAborts.add(tracked)',
+          expect: 'M6-R3-OpencodeDualAbortOrder 违例',
+          suite: 'm6-r3-installed-detach-handover-races-and-opencode-abort',
+          run: (mod) => runM6R3Closure({ OpencodeMod: mod, only: 'opencode' })
+        },
+        {
+          id: 'm6-rt-opencode-tool-grace-removed',
+          entry: 'src/main/backends/opencode-server.ts',
+          file: 'opencode-server.ts',
+          find: '        return activeTools.size || anonymousTools\n          ? (base < 60_000 ? base * 3 : Math.max(base * 3, 30 * 60 * 1000))\n          : base',
+          replacement: '        return base',
+          expect: 'M6-RT-OpencodeDynamicBudget 违例',
+          suite: 'm6-rt-opencode-server-and-zcode-callback',
+          run: (mod) => runM6RtOpencodeAndZcodeCallback({ OpencodeMod: mod })
+        },
+        {
+          id: 'm6-rt-tool-phase-ratchet-no-shrink',
+          entry: 'src/main/execution/monitor/index.ts',
+          file: 'monitor.ts',
+          find: "      if (effect.evidence === 'tool-phase') state.idleDeadline = undefined",
+          replacement: '      void effect.evidence',
+          expect: 'M6-RT-OpencodeDynamicBudget 违例',
+          suite: 'm6-rt-opencode-server-and-zcode-callback',
+          run: (mod) => runM6RtOpencodeAndZcodeCallback({ MonitorMod: mod })
+        },
+        {
+          id: 'm6-rt-zcode-noise-renews',
+          entry: 'src/main/backends/zcode.ts',
+          file: 'zcode.ts',
+          find: "          const isNoisySessionEvent = type === 'session.titleUpdated' || type === 'streamRecovery.updated' || /heartbeat|ping/i.test(type)",
+          replacement: '          const isNoisySessionEvent = false',
+          expect: 'M6-RT-ZcodeCallbackAndNoise 违例',
+          suite: 'm6-rt-opencode-server-and-zcode-callback',
+          run: (mod) => runM6RtOpencodeAndZcodeCallback({ ZcodeMod: mod })
+        },
+        {
+          id: 'm6-rt-zcode-callback-monitor-removed',
+          entry: 'src/main/backends/zcode.ts',
+          file: 'zcode.ts',
+          find: "        nextCallbackMonitor = startTurnMonitor({\n          scope: 'zcode-callback',",
+          replacement: "        nextCallbackMonitor = undefined; if (false) startTurnMonitor({\n          scope: 'zcode-callback',",
+          expect: 'M6-RT-ZcodeCallbackAndNoise 违例',
+          suite: 'm6-rt-opencode-server-and-zcode-callback',
+          run: (mod) => runM6RtOpencodeAndZcodeCallback({ ZcodeMod: mod })
+        },
+        {
+          id: 'm6-r2-partial-downgrade-hangs',
+          entry: 'src/main/runner.ts',
+          file: 'execution-kernel.ts',
+          find: "      if (reason === 'bg-wait') {\n        const pendingDegraded = this.degradedBgWaitWaiters.get(taskId)\n        if (pendingDegraded && (runId === undefined || pendingDegraded.runId === undefined || pendingDegraded.runId === runId)) {\n          pendingDegraded.armFallback()\n        }\n      }",
+          replacement: '      void reason',
+          expect: 'M6-R2-PartialDowngrade 违例',
+          suite: 'm6-r2-partial-downgrade-summary-stop-claude-taskid',
+          run: (mod) => runM6R2Closure({ RunnerCtor: mod.TaskRunner })
+        },
+        {
+          id: 'm6-r2-partial-downgrade-kills-tree',
+          entry: 'src/main/runner.ts',
+          file: 'execution-kernel.ts',
+          find: '                    if (!overrideCause) detachActiveHandleForDegrade()',
+          replacement: '                    if (!overrideCause) stopActiveHandleForDegrade()',
+          expect: 'M6-R2-PartialDowngrade-NoTreeKill 违例',
+          suite: 'm6-r2-partial-downgrade-summary-stop-claude-taskid',
+          run: (mod) => runM6R2Closure({ RunnerCtor: mod.TaskRunner })
+        },
+        {
+          id: 'm6-r2-summary-downgrade-leaks-router',
+          entry: 'src/main/runner.ts',
+          file: 'runner.ts',
+          find: "      if (timedOut || (summaryReleased && !summarySettled)) {\n        router.abandonTurn(stamp.id)\n        void session.stop().catch(() => {})\n        router.retire('replaced')\n      } else {\n        router.abandonTurn(stamp.id)\n      }",
+          replacement: "      if (timedOut) {\n        void session.stop().catch(() => {})\n        router.retire('replaced')\n      }",
+          expect: 'M6-R2-SummaryDowngradeRouter 违例',
+          suite: 'm6-r2-partial-downgrade-summary-stop-claude-taskid',
+          run: (mod) => runM6R2Closure({ RunnerCtor: mod.TaskRunner })
+        },
+        {
+          id: 'm6-r2-timeout-double-stop',
+          entry: 'src/main/runner.ts',
+          file: 'execution-kernel.ts',
+          find: '      if (reuseTimeoutStop && priorTimeoutStop) {\n        await awaitCleanup(() => priorTimeoutStop.promise)\n      } else {\n        await awaitCleanup(() => s.stop())\n      }',
+          replacement: '      await awaitCleanup(() => s.stop())',
+          expect: 'M6-R2-SingleStopOnTimeout 违例',
+          suite: 'm6-r2-partial-downgrade-summary-stop-claude-taskid',
+          run: (mod) => runM6R2Closure({ RunnerCtor: mod.TaskRunner })
+        },
+        {
+          id: 'm6-r2-claude-empty-taskid-cancels-drain',
+          entry: 'src/main/backends/claude.ts',
+          file: 'claude.ts',
+          find: '          const taskId = jsonString(j.task_id)\n          // 缺失或空 task_id 的畸形帧不得撤排水窗或空挂载后台监测器（防后续空台账触顶/静默永久冻结）\n          if (!taskId) return\n          clearDrainTimer()',
+          replacement: '          const taskId = jsonString(j.task_id)\n          clearDrainTimer()',
+          expect: 'M6-R2-ClaudeEmptyTaskIdDrain 违例',
+          suite: 'm6-r2-partial-downgrade-summary-stop-claude-taskid',
+          run: (mod) => runM6R2Closure({ ClaudeMod: mod })
+        },
+        {
+          id: 'm6-r2-opencode-prompt-races-abort',
+          entry: 'src/main/backends/opencode-server.ts',
+          file: 'opencode-server.ts',
+          plugins: [makeMultiFileMutator('m6-r2-opencode-prompt-races-abort', 'opencode-server.ts', [
+            ['        if (inFlightAborts.size > 0) {\n          await waitForPendingAborts()', '        if (false && inFlightAborts.size > 0) {\n          await waitForPendingAborts()'],
+            ["        if (inFlightAborts.size > 0) return 'OpenCode session abort still in flight'", '        void inFlightAborts']
+          ])],
+          expect: 'M6-R2-OpencodeRemoteAbortOrder 违例',
+          suite: 'm6-rt-opencode-server-and-zcode-callback',
+          run: (mod) => runM6RtOpencodeAndZcodeCallback({ OpencodeMod: mod })
+        },
+        {
+          id: 'm6-r3-zcode-degrade-uses-session-detach',
+          entry: 'src/main/runner.ts',
+          file: 'execution-kernel.ts',
+          find: '      if (session?.detachDegradedTurn) {\n        void Promise.resolve(session.detachDegradedTurn(reason)).catch(() => {})\n        return\n      }',
+          replacement: '      if (session) {\n        void Promise.resolve(session.detach?.()).catch(() => {})\n        return\n      }',
+          expect: 'M6-R3-ZcodeInstalledNoTreeKill 违例',
+          suite: 'm6-r3-installed-detach-handover-races-and-opencode-abort',
+          run: (mod) => runM6R3Closure({ RunnerCtor: mod.TaskRunner, only: 'zcode' })
+        },
+        {
+          id: 'm6-r3-bg-observer-onreleased-misses-downgraded',
+          entry: 'src/main/execution/background-observer.ts',
+          file: 'background-observer.ts',
+          find: '        const owned = deleteOwnWait() || removedSelf',
+          replacement: '        const owned = deleteOwnWait()',
+          expect: 'M6-R3-HandoverDowngradedState 违例',
+          suite: 'm6-r3-installed-detach-handover-races-and-opencode-abort',
+          run: (mod) => runM6R3Closure({ BgObsMod: mod, only: 'handover' })
+        },
+        {
+          id: 'm6-r3-same-turn-bg-b-aborted-by-a-timer',
+          entry: 'src/main/execution/execution-kernel.ts',
+          file: 'execution-kernel.ts',
+          plugins: [makeMultiFileMutator('m6-r3-same-turn-bg-b-aborted-by-a-timer', 'execution-kernel.ts', [
+            ['      if (pendingDegraded) pendingDegraded.clearTimer()', '      void pendingDegraded'],
+            ["                      if (this.ports.backgroundWaitHandoverState?.(taskId, record.runId) === 'active') return", '                      void taskId']
+          ])],
+          expect: 'M6-R3-SameTurnBgBNotAborted 违例',
+          suite: 'm6-r3-installed-detach-handover-races-and-opencode-abort',
+          run: (mod) => runM6R3Closure({ KernelMod: mod, only: 'handover' })
+        },
+        {
+          id: 'm6-r3-opencode-abort-window-leaks-events',
+          entry: 'src/main/backends/opencode-server.ts',
+          file: 'opencode-server.ts',
+          find: "        turnEvents = undefined\n        active = undefined\n        turnIdleTimeout = turnIdleTimeoutMs\n        activeTools.clear()\n        anonymousTools = 0\n        textAfterToolStart = false\n        if (inFlightAborts.size > 0) {\n          await waitForPendingAborts()\n        }\n        const preSnapshotErr = abortErrorForPrePrompt(generation)\n        if (preSnapshotErr) {\n          return { ok: false, response: '', error: preSnapshotErr }\n        }\n        // 恢复已有远端会话的首回合在发送 prompt 前抓取服务端已有消息 ID 快照，\n        // 即使远端时钟略快（completed > 本地 now）也绝不把历史消息误判为本轮新回复\n        if (isResumedSession && generation === 1) {\n          await snapshotPriorMessages()\n          // 快照异步期间可能新增了在途 /abort（如 onLaunch.stop 或跨实例中断），必须重新排空并执行发送前最终门禁\n          if (inFlightAborts.size > 0) {\n            await waitForPendingAborts()\n          }\n          const postSnapshotErr = abortErrorForPrePrompt(generation)\n          if (postSnapshotErr) {\n            return { ok: false, response: '', error: postSnapshotErr }\n          }\n        }\n        setTurn(stamp)\n        let currentTurn!: ActiveTurn\n        const result = new Promise<{ ok: boolean; response: string; error?: string; tokenCount?: number; durationMs?: number }>((resolve) => {\n          currentTurn = { startedAt: Date.now(), text: new Map(), reasoning: new Map(), messageIds: new Set(), partIds: new Set(), promptSent: true, resolve, ended: false }\n          active = currentTurn\n        })",
+          replacement: "        setTurn(stamp)\n        turnIdleTimeout = turnIdleTimeoutMs\n        activeTools.clear()\n        anonymousTools = 0\n        textAfterToolStart = false\n        let currentTurn!: ActiveTurn\n        const result = new Promise<{ ok: boolean; response: string; error?: string; tokenCount?: number; durationMs?: number }>((resolve) => {\n          currentTurn = { startedAt: Date.now(), text: new Map(), reasoning: new Map(), messageIds: new Set(), partIds: new Set(), promptSent: true, resolve, ended: false }\n          active = currentTurn\n        })\n        if (inFlightAborts.size > 0) {\n          await waitForPendingAborts()\n          if (closed || turnGeneration !== generation) {\n            return result\n          }\n        }",
+          expect: 'M6-R3-OpencodePendingAbortIsolation 违例',
+          suite: 'm6-r3-installed-detach-handover-races-and-opencode-abort',
+          run: (mod) => runM6R3Closure({ OpencodeMod: mod, only: 'opencode' })
+        },
+        {
+          id: 'm6-r3-opencode-timeout-bypasses-abort-set',
+          entry: 'src/main/backends/opencode-server.ts',
+          file: 'opencode-server.ts',
+          find: '            void requestAbort().catch(() => {})',
+          replacement: '            void client.interrupt(sessionId, directory).catch(() => {})',
+          expect: 'M6-R3-OpencodeTimeoutAbortTracked 违例',
+          suite: 'm6-r3-installed-detach-handover-races-and-opencode-abort',
+          run: (mod) => runM6R3Closure({ OpencodeMod: mod, only: 'opencode' })
+        },
+        {
+          id: 'm6-r4-opencode-poll-cross-turn-contamination',
+          entry: 'src/main/backends/opencode-server.ts',
+          file: 'opencode-server.ts',
+          plugins: [makeMultiFileMutator('m6-r4-opencode-poll-cross-turn-contamination', 'opencode-server.ts', [
+            ['              turnGeneration === pollGen &&\n              !!pollTurn &&\n              active === pollTurn &&', '              !!active &&'],
+            ['              const staleByTime =\n                (completed !== undefined && (completed < pollTurn!.startedAt || (hasPriorHistory && guard.lastTurnEndedAt !== undefined && completed <= guard.lastTurnEndedAt))) ||\n                (hasPriorHistory\n                  ? ((created !== undefined && created < pollTurn!.startedAt) || (created === undefined && completed === undefined && (!msgId || !pollTurn!.messageIds.has(msgId))))\n                  : (created !== undefined && created + 1000 < pollTurn!.startedAt))', '              const staleByTime = created !== undefined && created + 1000 < (active?.startedAt ?? 0)']
+          ])],
+          expect: 'M6-R4-OpencodePollCrossTurn 违例',
+          suite: 'm6-r3-installed-detach-handover-races-and-opencode-abort',
+          run: (mod) => runM6R3Closure({ OpencodeMod: mod, only: 'opencode' })
+        },
+        {
+          id: 'm6-r4-opencode-abort-timeout-reuses-session',
+          entry: 'src/main/backends/opencode-server.ts',
+          file: 'opencode-server.ts',
+          find: "            if (!guard.abortPoisonError) {\n              guard.abortPoisonError = `OpenCode session abort unconfirmed (${detail}); session cannot be safely reused`\n            }",
+          replacement: '            void detail',
+          expect: 'M6-R4-OpencodeAbortTimeoutPoison 违例',
+          suite: 'm6-r3-installed-detach-handover-races-and-opencode-abort',
+          run: (mod) => runM6R3Closure({ OpencodeMod: mod, only: 'opencode' })
+        },
+        {
+          id: 'm6-r5-opencode-cross-instance-bypasses-poison',
+          entry: 'src/main/backends/opencode-server.ts',
+          file: 'opencode-server.ts',
+          find: '  let guard = remoteSessionGuards.get(key)',
+          replacement: '  let guard: OpencodeRemoteSessionGuard | undefined = undefined',
+          expect: 'M6-R5-OpencodeCrossInstanceAbortPoison 违例',
+          suite: 'm6-r3-installed-detach-handover-races-and-opencode-abort',
+          run: (mod) => runM6R3Closure({ OpencodeMod: mod, only: 'opencode' })
+        },
+        {
+          id: 'm6-r5-opencode-resumed-accepts-stale-history',
+          entry: 'src/main/backends/opencode-server.ts',
+          file: 'opencode-server.ts',
+          plugins: [makeMultiFileMutator('m6-r5-opencode-resumed-accepts-stale-history', 'opencode-server.ts', [
+            ['        if (isResumedSession && generation === 1) {\n          await snapshotPriorMessages()', '        if (false && isResumedSession && generation === 1) {\n          await snapshotPriorMessages()'],
+            ['            const hasPriorHistory = isResumedSession || pollGen > 1 || priorAssistantMessageIds.size > 0 || guard.lastTurnEndedAt !== undefined', '            const hasPriorHistory = pollGen > 1']
+          ])],
+          expect: 'M6-R5-OpencodeResumedHistoryIsolation 违例',
+          suite: 'm6-r3-installed-detach-handover-races-and-opencode-abort',
+          run: (mod) => runM6R3Closure({ OpencodeMod: mod, only: 'opencode' })
+        },
+        {
+          id: 'm6-r6-opencode-snapshot-cancel-sends-prompt',
+          entry: 'src/main/backends/opencode-server.ts',
+          file: 'opencode-server.ts',
+          plugins: [makeMultiFileMutator('m6-r6-opencode-snapshot-cancel-sends-prompt', 'opencode-server.ts', [
+            [
+              "          // 快照异步期间可能新增了在途 /abort（如 onLaunch.stop 或跨实例中断），必须重新排空并执行发送前最终门禁\n          if (inFlightAborts.size > 0) {\n            await waitForPendingAborts()\n          }\n          const postSnapshotErr = abortErrorForPrePrompt(generation)",
+              "          const postSnapshotErr = (closed || turnGeneration !== generation || stoppedGeneration >= generation || guard.abortPoisonError) ? (guard.abortPoisonError ?? 'OpenCode session interrupted') : undefined"
+            ],
+            [
+              "      rawEvents.onLaunch?.({\n        stop: async () => {\n          const myGen = Math.max(1, turnGeneration)\n          stoppedGeneration = Math.max(stoppedGeneration, myGen)\n          const targetTurn = active\n          const interruptP = requestAbort()\n          try { await interruptP }\n          finally {\n            if (turnGeneration === myGen && targetTurn && active === targetTurn) {\n              finish(false, 'OpenCode session interrupted')\n            }\n          }\n        }\n      })",
+              "      rawEvents.onLaunch?.({ stop: () => requestAbort() })"
+            ]
+          ])],
+          expect: 'M6-R6-OpencodeSnapshotCancelNoSend 违例',
+          suite: 'm6-r3-installed-detach-handover-races-and-opencode-abort',
+          run: (mod) => runM6R3Closure({ OpencodeMod: mod, only: 'opencode' })
+        },
+        {
+          id: 'm6-r6-opencode-sse-replays-stale-history',
+          entry: 'src/main/backends/opencode-server.ts',
+          file: 'opencode-server.ts',
+          find: '        if (isMessageOrPartEvent) {',
+          replacement: '        if (false && isMessageOrPartEvent) {',
+          expect: 'M6-R6-OpencodeSseReplayHistoryBlocked 违例',
+          suite: 'm6-r3-installed-detach-handover-races-and-opencode-abort',
+          run: (mod) => runM6R3Closure({ OpencodeMod: mod, only: 'opencode' })
+        }
+      ]
+      for (const mut of m6Mutations) {
+        const out = path.join(temp, `m6-mut-${mut.id}.cjs`)
+        await build({
+          entryPoints: [path.resolve(mut.entry)], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
+          plugins: mut.plugins ?? [makeSingleFileMutator(mut.id, mut.file, mut.find, mut.replacement)]
+        })
+        const mod = (await import(pathToFileURL(out).href)).default
+        let msg = ''
+        try { await mut.run(mod) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes(mut.expect), true, `${mut.id} expected "${mut.expect}", got: ${msg}`)
+        console.log(`MUTATION ${mut.id} -> ${mut.suite}`)
+      }
+      }
     }
   }
   // mustFail：指定的测试必须变红才算红证——只看「有测试失败」会把无关异常也算成变异被杀死
@@ -8330,7 +11924,6 @@ try {
     assert(missed.length === 0, `${mutant.id}: expected invariants did not go red: ${missed.join(', ')}`)
     console.log(`MUTATION ${mutant.id} -> ${failed.join(', ')}`)
   }
-  console.log('deferred: usage-before-close \u2192 M6 turn-events')
 } finally {
   await rm(temp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }).catch(() => {})
 }

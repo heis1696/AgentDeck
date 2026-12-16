@@ -207,19 +207,36 @@ const slowBackend = {
     }
   }
 }
-// 心跳后端：整轮不发任何事件，只发线级心跳，超过空转上限后正常收尾
+// 纯平台心跳后端（M6 I03/I05）：整轮不发任何归属事件，只发无进展 onHeartbeat，绝不得无限续命看门狗
 const hbBackend = {
   id: 'hb',
   label: 'HB',
   async probe() { return { ok: true, detail: '' } },
   async start({ events }) {
     const beats = setInterval(() => events.onHeartbeat?.(), 80)
-    setTimeout(() => {
+    const doneTimer = setTimeout(() => {
       clearInterval(beats)
+      events.onEvent({ ts: Date.now(), kind: 'final', text: '不应该靠纯心跳活下来' })
+      events.onTurnEnd({ response: '不应该靠纯心跳活下来', ok: true })
+    }, 600)
+    const cleanup = () => { clearInterval(beats); clearTimeout(doneTimer) }
+    return { sessionId: 'sess_hb', async send() {}, async stop() { cleanup() }, async close() { cleanup() } }
+  }
+}
+// 静默但有归属进展后端（M6 §5.4）：整轮发有归属的 onTurnActivity（如思考增量/协议帧），跨过空转上限后正常收尾
+const activeTurnBackend = {
+  id: 'active-turn',
+  label: 'ActiveTurn',
+  async probe() { return { ok: true, detail: '' } },
+  async start({ events }) {
+    const ticks = setInterval(() => events.onTurnActivity?.('thinking'), 80)
+    const doneTimer = setTimeout(() => {
+      clearInterval(ticks)
       events.onEvent({ ts: Date.now(), kind: 'final', text: '沉默但活着' })
       events.onTurnEnd({ response: '沉默但活着', ok: true })
     }, 600)
-    return { sessionId: 'sess_hb', async send() {}, async stop() {}, async close() {} }
+    const cleanup = () => { clearInterval(ticks); clearTimeout(doneTimer) }
+    return { sessionId: 'sess_active_turn', async send() {}, async stop() { cleanup() }, async close() { cleanup() } }
   }
 }
 // 挂死后端：backend.start 永不返回，但注册了启动停止句柄
@@ -283,7 +300,7 @@ const shutdownLateBackend = {
   }
 }
 const runner3 = new TaskRunner(store, new Map([
-  ['slow', slowBackend], ['hb', hbBackend], ['hang', hangBackend], ['late', lateBackend], ['fake', backend]
+  ['slow', slowBackend], ['hb', hbBackend], ['active-turn', activeTurnBackend], ['hang', hangBackend], ['late', lateBackend], ['fake', backend]
 ]), () => ({ concurrency: 1, mode: 'yolo', notify: false }))
 
 // 预置 attempt=2 关掉自动重试，让断言只看单次看门狗裁决
@@ -303,14 +320,21 @@ await wait(100)
 assert(!fu5.ok && !(fu5.error ?? '').includes('任务正在运行'), `失败后追问不被运行态卡死 (got ${fu5.error})`)
 assert(store.get(t5.id).status === 'failed', '追问超时后回到 failed（终态可操作）')
 
-// 7. 心跳续命：静默但有线级活动的回合不被误杀
-const t6 = store.create({ title: '任务6', prompt: 'thinking', workdir: '', backend: 'hb' })
+// 7. M6（§14.5 有意识更新，I03/I05）：纯 onHeartbeat 绝不续命看门狗；真正有归属的 onTurnActivity 活动照常跨过空转预算完成
+const t6 = store.create({ title: '任务6', prompt: 'hb-only', workdir: '', backend: 'hb' })
 store.update(t6.id, { attempt: 2 })
 runner3.enqueue(t6)
-await wait(900)
+await wait(500)
 cur = store.get(t6.id)
-assert(cur.status === 'done', `心跳续命回合完成 (got ${cur.status})`)
-assert(cur.result === '沉默但活着', '心跳回合结果正确')
+assert(cur.status === 'failed' && cur.failure?.code === 'timeout' && (cur.error ?? '').includes('回合超时'), `纯心跳不续命看门狗，应超时判败 (got ${cur.status}: ${cur.error})`)
+
+const t6b = store.create({ title: '任务6b', prompt: 'thinking', workdir: '', backend: 'active-turn' })
+store.update(t6b.id, { attempt: 2 })
+runner3.enqueue(t6b)
+await wait(900)
+cur = store.get(t6b.id)
+assert(cur.status === 'done', `有归属静默进展回合完成 (got ${cur.status})`)
+assert(cur.result === '沉默但活着', '有归属静默进展回合结果正确')
 
 // 8. backend.start 挂死 → 看门狗判败 + 硬杀启动句柄 + 并发槽释放（后续任务照常执行）
 const t7 = store.create({ title: '任务7', prompt: 'hang', workdir: '', backend: 'hang' })
