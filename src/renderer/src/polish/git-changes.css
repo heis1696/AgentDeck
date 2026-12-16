@@ -1,0 +1,165 @@
+/* Imported after git-workbench.css. These rules follow the Git panels' own sizes. */
+.gw-changes-pane { container: gw-changes / size; }
+.gw-changes-pane .gw-wt-files { overflow: auto; }
+
+.gw-changes-pane .gw-changes-filter {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  background: var(--bg-raised);
+  color: var(--text-dim);
+}
+.gw-changes-pane .gw-changes-filter .gw-input { flex: 1 1 6rem; min-width: 0; cursor: text; }
+.gw-changes-pane .gw-changes-filter-count { font-size: var(--text-caption); white-space: nowrap; }
+
+.gw-changes-pane .gw-changes-lists {
+  display: flex;
+  flex: 1 0 15rem;
+  flex-direction: column;
+  min-block-size: 15rem;
+}
+.gw-changes-pane .gw-file-section { min-block-size: 0; overflow-y: auto; }
+.gw-changes-pane .gw-changes-pending { min-block-size: 6rem; max-block-size: calc(100% - 7rem); }
+.gw-changes-pane .gw-changes-lists .gw-splitter-h { border-block-end: 0; }
+.gw-changes-pane .gw-sec-bar {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--space-1) var(--space-2);
+  padding: var(--space-1) var(--space-3);
+  border: 0;
+  overflow: visible;
+  white-space: normal;
+}
+.gw-changes-pane .gw-changes-section-title,
+.gw-changes-pane .gw-changes-section-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.gw-changes-pane .gw-changes-section-title { gap: var(--space-2); }
+.gw-changes-pane .gw-changes-selected-count { font-size: var(--text-caption); font-weight: 400; color: var(--text-dim); }
+.gw-changes-pane .gw-sec-cnt { border-radius: var(--radius-pill); }
+.gw-changes-pane .gw-file-list { min-block-size: var(--control-sm); }
+.gw-changes-pane .gw-file-row {
+  height: auto;
+  min-block-size: var(--control-sm);
+  gap: var(--space-1) var(--space-2);
+  padding-inline: var(--space-2);
+  border-radius: var(--radius-sm);
+}
+.gw-changes-pane .gw-file-row.selected {
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+.gw-changes-pane .gw-file-row[aria-current="true"] b { color: var(--accent); }
+.gw-changes-pane .gw-file-name b { flex: 0 1 auto; min-width: 0; }
+.gw-changes-pane .gw-file-name span { flex: 0 1 auto; min-width: 0; color: var(--text-dim); }
+.gw-changes-pane .gw-stat-mini { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.gw-changes-pane .gw-row-hover-acts { opacity: 1; }
+@media (hover: hover) {
+  .gw-changes-pane .gw-file-row:not(:hover, :focus-within, .selected) .gw-row-hover-acts .gw-btn-danger { opacity: 0; }
+}
+
+.gw-changes-pane .gw-wt-commit {
+  width: clamp(17rem, var(--gw-commit-width), 46%);
+  min-width: 0;
+  max-width: none;
+  gap: var(--space-2);
+  padding: var(--space-3);
+}
+.gw-changes-pane .gw-wt-commit > * { flex-shrink: 0; }
+.gw-changes-pane .gw-changes-commit-head,
+.gw-changes-pane .gw-changes-commit-footer,
+.gw-changes-pane .gw-changes-commit-tools,
+.gw-changes-pane .gw-changes-submit { flex-wrap: wrap; gap: var(--space-1) var(--space-2); }
+.gw-changes-pane .gw-changes-commit-head strong { flex: 1 1 8rem; min-width: 0; }
+.gw-changes-pane .gw-changes-commit-head code { color: var(--accent); font-family: var(--font-mono); }
+.gw-changes-pane .gw-commit-card {
+  flex: 1 0 auto;
+  min-height: 6rem;
+  padding: var(--space-2);
+  border-color: var(--border-subtle);
+}
+.gw-changes-pane .gw-commit-card:focus-within { border-color: var(--border-focus); box-shadow: var(--focus-halo); }
+.gw-changes-pane .gw-commit-card textarea { box-sizing: border-box; min-height: 5rem; }
+.gw-changes-pane .gw-changes-commit-note { margin: 0; color: var(--text-dim); font-size: var(--text-caption); }
+.gw-changes-pane .gw-changes-commit-footer label { font-size: var(--text-caption); }
+.gw-changes-pane .gw-changes-submit { justify-content: flex-end; margin-inline-start: auto; }
+.gw-changes-pane .gw-changes-submit kbd { color: var(--text-dim); font: var(--text-micro) var(--font-mono); }
+.gw-changes-pane .gw-wt-commit .gw-tools select { min-width: 0; max-width: 100%; }
+.gw-changes-pane .gw-wt-commit .gw-notice { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); margin: 0; }
+.gw-changes-pane .gw-wt-commit .gw-notice button { max-width: 100%; white-space: normal; height: auto; min-height: var(--control-sm); }
+
+@container gw-changes (max-width: 39rem) {
+  .gw-changes-pane .gw-wt-wrap { flex-direction: column; overflow: auto; }
+  .gw-changes-pane .gw-wt-files { flex: none; overflow: visible; }
+  .gw-changes-pane .gw-changes-lists { flex: none; block-size: clamp(15rem, 75cqh, 23rem); }
+  .gw-changes-pane .gw-wt-wrap > .gw-splitter-v { display: none; }
+  .gw-changes-pane .gw-wt-commit { width: 100%; overflow: visible; border-block-start: 1px solid var(--border-subtle); }
+}
+@container gw-changes (max-width: 26rem) {
+  .gw-changes-pane .gw-file-row { gap: var(--space-1); }
+  .gw-changes-pane .gw-file-name { flex-direction: column; align-items: stretch; gap: 0; }
+}
+
+.gw-changes-diff { container: gw-changes-diff / inline-size; overflow: auto; }
+.gw-changes-diff .gw-diff-bar {
+  gap: var(--space-1) var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-color: var(--border-subtle);
+}
+.gw-changes-diff .gw-changes-diff-file,
+.gw-changes-diff .gw-changes-diff-path,
+.gw-changes-diff .gw-changes-diff-controls {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.gw-changes-diff .gw-changes-diff-file { flex: 1 1 10rem; }
+.gw-changes-diff .gw-changes-diff-path strong { flex: 0 1 auto; min-width: 0; }
+.gw-changes-diff .gw-changes-diff-path > span { color: var(--text-dim); font-size: var(--text-caption); }
+.gw-changes-diff .gw-changes-diff-controls { flex-wrap: wrap; justify-content: flex-end; }
+.gw-changes-diff .gw-segmented { padding: var(--space-1); border-radius: var(--radius-sm); background: var(--bg-inset); }
+.gw-changes-diff .gw-segmented .gw-btn { border-color: transparent; }
+.gw-changes-diff .gw-segmented [aria-pressed="true"],
+.gw-changes-diff .gw-changes-diff-actions [aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); }
+.gw-changes-diff .gw-find { gap: var(--space-1); color: var(--text-dim); }
+.gw-changes-diff .gw-find svg { flex: none; }
+.gw-changes-diff .gw-find input[type=search] { width: 8rem; min-width: 5rem; }
+.gw-changes-diff .gw-changes-match-count { font: var(--text-micro) var(--font-mono); white-space: nowrap; }
+.gw-changes-diff .gw-diff-scroll { flex: 1 0 6rem; overscroll-behavior: auto; }
+.gw-changes-diff .gw-code td + td { border-color: var(--border-subtle); }
+.gw-changes-diff .gw-diff-hunk { border-color: var(--border-subtle); }
+.gw-changes-diff .gw-hunk-bar {
+  position: sticky;
+  inset-inline-start: var(--space-2);
+  max-width: calc(100cqi - var(--space-6));
+  flex-wrap: wrap;
+  padding-block: var(--space-1);
+  gap: var(--space-1) var(--space-2);
+}
+.gw-changes-diff .gw-hunk-bar > code { flex: 1 1 13rem; min-width: 0; color: var(--text-dim); }
+.gw-changes-diff .gw-hunk-acts { margin-inline-start: 0; }
+.gw-changes-diff .gw-hunk-acts .gw-btn:not(.gw-btn-primary) { background: transparent; border-color: transparent; }
+.gw-changes-diff .gw-hunk-acts .gw-btn:not(.gw-btn-primary):hover { background: var(--bg-hover); }
+.gw-changes-diff .gw-changes-diff-more { margin: var(--space-2); }
+@container gw-changes-diff (max-width: 45rem) {
+  .gw-changes-diff .gw-changes-diff-file { flex-basis: 100%; }
+  .gw-changes-diff .gw-changes-diff-controls { justify-content: flex-start; }
+}
+@container gw-changes-diff (max-width: 24rem) {
+  .gw-changes-diff .gw-find { order: -1; flex-basis: 100%; }
+  .gw-changes-diff .gw-find input[type=search] { flex: 1; }
+}
+
+.gw-changes-pane :is(.gw-file-list, .gw-file-row, .gw-btn, .gw-input, select, [role="separator"], input[type="checkbox"]):focus-visible,
+.gw-changes-diff :is(.gw-btn, .gw-input, .gw-diff-scroll, .gw-line-select):focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-inset);
+}

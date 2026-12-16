@@ -1,0 +1,110 @@
+/* ============================================================
+   Git 提交历史 & 双引用对比视觉层（LogGraphPane / GitComparePane 专属）
+   视觉基准：docs/preview/git-workbench-v6.html —— 选中行「软底 + 内嵌 3px 强调条」、
+   图谱 HEAD 节点光环、状态块（加载/空态/错误重试）、详情侧栏排版、
+   对比方向标签与互换按钮、容器窄屏折叠。
+   取色与字阶一律走 tokens.css 令牌（亮暗自适应）；由 main.tsx 导入，
+   需排在 polish/git-workbench.css 之后以覆盖同特异性规则。
+   ============================================================ */
+
+/* ---------- 提交历史：过滤行与提示 ---------- */
+.gw-log-left { container-type: inline-size; }
+.gw-log-left .gw-log-filter { gap: var(--space-2); padding: 6px 10px; }
+.gw-log-left .gw-log-filter input { border-radius: var(--radius-xs); transition: border-color 120ms ease; }
+.gw-log-left .gw-log-filter input:focus-visible { border-color: var(--accent); outline: 2px solid var(--accent-soft); outline-offset: -1px; }
+.gw-log-hint {
+  margin-left: auto;
+  flex: none;
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+  white-space: nowrap;
+}
+
+/* ---------- 提交行：软底选中 + 内嵌强调条（原型 .selected） ---------- */
+.gw-commit-row { transition: background-color 100ms ease; }
+.gw-commit-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; z-index: 1; }
+.gw-commit-row.selected { background: var(--bg-selected); box-shadow: inset 3px 0 0 var(--accent); }
+.gw-commit-row.selected .gw-commit-msg { color: var(--text); font-weight: 600; }
+.gw-commit-row.compare-picked.selected { box-shadow: inset 3px 0 0 var(--accent); }
+.gw-graph-list:focus-visible { outline: none; }
+
+/* ---------- 图谱：HEAD 节点光环 ---------- */
+.gw-head-ring { pointer-events: none; }
+
+/* ---------- 状态块：加载 / 空态 / 错误重试（提交历史与对比面板共用） ---------- */
+.gw-log-state {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  max-width: min(92%, 460px);
+  margin: var(--space-3) auto;
+  padding: var(--space-2) var(--space-3);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.gw-log-state > .gw-empty { padding: 0; }
+.gw-log-state.is-error { flex-direction: column; border-style: solid; border-color: color-mix(in srgb, var(--status-failed-fg) 40%, transparent); color: var(--status-failed-fg); }
+.gw-log-state.is-error .gw-btn { flex: none; }
+.gw-log-spin {
+  width: 12px;
+  height: 12px;
+  flex: none;
+  border: 2px solid var(--border-strong);
+  border-top-color: var(--accent);
+  border-radius: var(--radius-pill);
+  animation: gw-rotate 800ms linear infinite;
+}
+@keyframes gw-rotate { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: reduce) { .gw-log-spin { animation: none; } }
+
+/* ---------- 提交详情侧栏 ---------- */
+.gw-log-right { container-type: inline-size; }
+.gw-log-right .gw-commit-meta { gap: 6px; padding: 12px 14px; }
+.gw-log-right .gw-commit-title { font-size: var(--text-title-sm); line-height: 1.4; overflow-wrap: anywhere; }
+.gw-commit-refs { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
+.gw-commit-refs .gw-ref-chip { max-width: 100%; overflow: hidden; }
+.gw-commit-body {
+  padding: 6px 8px;
+  border-left: 2px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+  background: var(--bg-inset);
+  font-size: var(--text-caption);
+  line-height: 1.6;
+}
+.gw-commit-sha-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.gw-commit-sha { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; user-select: text; }
+.gw-copy-sha { flex: none; font-size: var(--text-micro); }
+
+/* ---------- 双引用对比：方向标签与互换按钮 ---------- */
+.gw-compare-pane { container-type: inline-size; }
+.gw-compare-ref { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.gw-compare-tag {
+  flex: none;
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+  letter-spacing: 0.08em;
+}
+.gw-compare-pane .gw-compare-swap { flex: none; border: 1px solid var(--border); border-radius: var(--radius-pill); padding-inline: 7px; }
+.gw-compare-pane .gw-compare-swap:hover { border-color: var(--nav-active-border); color: var(--accent); background: var(--accent-soft); }
+.gw-compare-pane .gw-sec-bar { gap: 6px; }
+
+/* ---------- 容器窄屏折叠（就近容器：.gw-log-left / .gw-compare-pane） ---------- */
+@container (max-width: 520px) {
+  .gw-log-hint { display: none; }
+}
+@container (max-width: 300px) {
+  .gw-log-right .gw-commit-title { font-size: var(--text-body); }
+}
+@container (max-width: 560px) {
+  .gw-compare-ref { flex: 1 1 100%; }
+  .gw-compare-input { flex: 1; width: auto; }
+}
+@container (max-width: 360px) {
+  .gw-commit-row .gw-ref-chip { max-width: 38%; }
+}

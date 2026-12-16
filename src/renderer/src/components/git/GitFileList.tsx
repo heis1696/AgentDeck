@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react'
+import { useLayoutEffect, useRef, useState, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react'
 import type { GitCommitFileChange } from '../../../../shared/git-ui'
 import { useGitMenu, type GitMenuItem } from './GitContextMenu'
 
@@ -16,6 +16,8 @@ interface Props {
   onPreview: (path: string) => void
   menuItems?: (paths: string[], path: string) => GitMenuItem[]
   selectedPaths?: readonly string[]
+  previewedPath?: string
+  menuRevision?: object
   onSelectionChange?: (paths: string[]) => void
   onCopy?: (paths: string[]) => void
   onShortcut?: (event: KeyboardEvent<HTMLDivElement>, paths: string[]) => void
@@ -32,17 +34,20 @@ function fileNameParts(path: string): { name: string; parent: string } {
   return { name: path.endsWith('/') && trimmed ? `${name}/` : name, parent: separator < 0 ? '' : trimmed.slice(0, separator) }
 }
 
-export function GitFileList({ files, onPreview, menuItems, selectedPaths, onSelectionChange, onCopy, onShortcut, rowActions, emptyText = '没有文件', label = '改动文件', busy = false }: Props) {
+export function GitFileList({ files, onPreview, menuItems, selectedPaths, previewedPath, menuRevision, onSelectionChange, onCopy, onShortcut, rowActions, emptyText = '没有文件', label = '改动文件', busy = false }: Props) {
   const [internalSelection, setInternalSelection] = useState<string[]>([])
   const anchor = useRef<string>()
-  const { open, menu } = useGitMenu(busy)
+  const [focusedPath, setFocusedPath] = useState<string>()
+  const { open, close, menu } = useGitMenu(busy)
   const paths = files.map(file => file.path)
   const pathsKey = JSON.stringify(paths)
   const available = new Set(paths)
   const selection = (selectedPaths ?? internalSelection).filter(path => available.has(path))
   const selected = new Set(selection)
 
-  useEffect(() => {
+  const tabStop = focusedPath && available.has(focusedPath) ? focusedPath : selection[0] ?? paths[0]
+
+  useLayoutEffect(() => {
     const present = new Set(JSON.parse(pathsKey) as string[])
     setInternalSelection(previous => {
       const next = previous.filter(path => present.has(path))
@@ -50,6 +55,8 @@ export function GitFileList({ files, onPreview, menuItems, selectedPaths, onSele
     })
     if (anchor.current && !present.has(anchor.current)) anchor.current = undefined
   }, [pathsKey])
+
+  useLayoutEffect(() => { close() }, [pathsKey, menuRevision, close])
 
   function updateSelection(next: string[]) {
     if (selectedPaths === undefined) setInternalSelection(next)
@@ -91,13 +98,16 @@ export function GitFileList({ files, onPreview, menuItems, selectedPaths, onSele
   }
 
   function keyboard(event: KeyboardEvent<HTMLDivElement>) {
-    if (event.nativeEvent.isComposing || event.altKey) return
-    if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && paths.length) {
+    if (event.defaultPrevented || event.nativeEvent.isComposing || event.altKey) return
+    const target = event.target as HTMLElement
+    if (target.closest('button')) return
+    const focused = target.getAttribute('data-path') ?? tabStop
+    if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key) && paths.length) {
       event.preventDefault()
-      const focused = (event.target as HTMLElement).getAttribute('data-path') ?? selection.at(-1)
       const current = focused ? paths.indexOf(focused) : -1
-      const next = current < 0 ? 0 : Math.max(0, Math.min(paths.length - 1, current + (event.key === 'ArrowDown' ? 1 : -1)))
-      select(paths[next], event)
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? paths.length - 1
+        : current < 0 ? 0 : Math.max(0, Math.min(paths.length - 1, current + (event.key === 'ArrowDown' ? 1 : -1)))
+      if (!(event.ctrlKey || event.metaKey) || event.shiftKey) select(paths[next], event)
       event.currentTarget.querySelectorAll<HTMLElement>('[role="option"]')[next]?.focus()
     } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
       event.preventDefault()
@@ -112,19 +122,27 @@ export function GitFileList({ files, onPreview, menuItems, selectedPaths, onSele
   }
 
   return <>
-    <div className="gw-file-list" role="listbox" aria-label={label} aria-multiselectable="true" tabIndex={0} onKeyDown={keyboard}>
+    <div className="gw-file-list" role="listbox" aria-label={label} aria-multiselectable="true" tabIndex={paths.length ? -1 : 0} onKeyDown={keyboard}>
       {!files.length && <div className="gw-empty">{emptyText}</div>}
       {files.map(file => {
         const { name, parent } = fileNameParts(file.path)
         const code = file.status?.charAt(0) || 'M'
         return <div key={file.path} className={`gw-file-row${selected.has(file.path) ? ' selected' : ''}`}
-          role="option" aria-selected={selected.has(file.path)} data-path={file.path} tabIndex={-1} title={file.origPath ? `${file.origPath} → ${file.path}` : file.path}
+          role="option" aria-selected={selected.has(file.path)} aria-current={previewedPath === file.path || undefined}
+          data-path={file.path} tabIndex={file.path === tabStop ? 0 : -1} onFocus={() => setFocusedPath(file.path)} title={file.origPath ? `${file.origPath} → ${file.path}` : file.path}
           onClick={event => { event.currentTarget.focus(); select(file.path, event) }}
           onContextMenu={event => { event.currentTarget.focus(); contextMenu(event, file.path) }}
           onKeyDown={event => {
-            if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
+            if (event.target !== event.currentTarget || event.nativeEvent.isComposing) return
+            if (event.key === 'Enter' || event.key === ' ') {
               event.preventDefault()
               select(file.path, event)
+            } else if (menuItems && (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10'))) {
+              event.preventDefault()
+              const rect = event.currentTarget.getBoundingClientRect()
+              event.currentTarget.dispatchEvent(new window.MouseEvent('contextmenu', {
+                bubbles: true, cancelable: true, clientX: rect.left, clientY: rect.bottom
+              }))
             }
           }}>
           <span className={`gw-status-code st-${code === '?' ? 'Q' : code}`}>{code}</span>

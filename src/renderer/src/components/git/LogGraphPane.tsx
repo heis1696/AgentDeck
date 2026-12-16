@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { computeCommitLanes } from '../../../../shared/git-ui'
 import type {
   CommitLaneEdge, CommitLaneRow, GitBranchSummary, GitCommitDetail, GitCommitRef,
@@ -82,10 +82,13 @@ function LaneEdge({ edge, incoming }: { edge: CommitLaneEdge; incoming: boolean 
 }
 
 function CommitGraph({ lane, width, head }: { lane: CommitLaneRow; width: number; head: boolean }) {
+  const cx = LANE_START + lane.col * LANE_GAP
   return <svg width={width} height={ROW_HEIGHT} viewBox={`0 0 ${width} ${ROW_HEIGHT}`} aria-hidden="true">
     {lane.incoming.map((edge, index) => <LaneEdge key={`in-${index}`} edge={edge} incoming />)}
     {lane.outgoing.map((edge, index) => <LaneEdge key={`out-${index}`} edge={edge} incoming={false} />)}
-    <circle cx={LANE_START + lane.col * LANE_GAP} cy={ROW_HEIGHT / 2} r={head ? 4.5 : 4}
+    {head && <circle className="gw-head-ring" cx={cx} cy={ROW_HEIGHT / 2} r={7.5}
+      fill="none" stroke={`var(--git-lane-${lane.colorIndex})`} strokeWidth="1.5" opacity="0.45" />}
+    <circle cx={cx} cy={ROW_HEIGHT / 2} r={head ? 4.5 : 4}
       fill={`var(--git-lane-${lane.colorIndex})`} stroke="var(--bg)" strokeWidth="1.5" />
   </svg>
 }
@@ -114,6 +117,9 @@ export function LogGraphPane({
   const loadingRef = useRef(false)
   const lastSearchKey = useRef('')
   const currentSearchKey = useRef('')
+  const knownDirRef = useRef(status.dir)
+  const focusConsumed = useRef('')
+  const focusScrollPending = useRef(false)
   previewRef.current = onPreview
   selectedRef.current = selected
 
@@ -152,14 +158,75 @@ export function LogGraphPane({
     }
   }
 
-  useEffect(() => {
-    if (!focusCommitSha) return
-    selectCommit(focusCommitSha)
-    const idx = log.commits.findIndex(item => item.hash === focusCommitSha)
-    if (idx >= 0 && listRef.current) {
-      listRef.current.scrollTop = Math.max(0, idx * ROW_HEIGHT - ROW_HEIGHT * 3)
+  function scrollCommitIntoView(index: number) {
+    const element = listRef.current
+    if (!element) return
+    const top = index * ROW_HEIGHT
+    if (top < element.scrollTop) element.scrollTop = top
+    else if (top + ROW_HEIGHT > element.scrollTop + element.clientHeight) element.scrollTop = top + ROW_HEIGHT - element.clientHeight
+  }
+
+  function focusCommitRow(hash: string) {
+    // rAF 等待虚拟列表按新滚动位置重渲染后再查找目标行；行被虚拟化裁剪时找不到属正常。
+    window.requestAnimationFrame(() => {
+      listRef.current?.querySelector<HTMLElement>(`[data-sha="${hash}"]`)?.focus()
+    })
+  }
+
+  // 键盘导航：↑/↓ 移动选中提交，Home/End 跳到首/尾；事件绑在列表容器上，
+  // 焦点行被虚拟化卸载后仍可继续导航。
+  function handleListKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
+    const commits = log.commits
+    if (!commits.length) return
+    const currentIdx = commits.findIndex(item => item.hash === selectedRef.current)
+    let nextIdx = -1
+    if (event.key === 'ArrowDown') nextIdx = Math.min(commits.length - 1, currentIdx + 1)
+    else if (event.key === 'ArrowUp') nextIdx = Math.max(0, currentIdx < 0 ? 0 : currentIdx - 1)
+    else if (event.key === 'Home') nextIdx = 0
+    else if (event.key === 'End') nextIdx = commits.length - 1
+    else return
+    event.preventDefault()
+    const target = commits[nextIdx]
+    if (!target) return
+    if (target.hash !== selectedRef.current) {
+      chooseCommit(target.hash)
+      scrollCommitIntoView(nextIdx)
     }
+    focusCommitRow(target.hash)
+  }
+
+  // 定位提交：每个 focusCommitSha 只消费一次（选中 + 滚动定位），
+  // 避免分页追加等 commits 变化把用户后续的手动选择反复拉回定位提交。
+  useEffect(() => {
+    if (!focusCommitSha) {
+      focusConsumed.current = ''
+      focusScrollPending.current = false
+      return
+    }
+    if (focusConsumed.current === focusCommitSha) return
+    focusConsumed.current = focusCommitSha
+    focusScrollPending.current = true
+    selectCommit(focusCommitSha)
+  }, [focusCommitSha])
+
+  useEffect(() => {
+    if (!focusCommitSha || !focusScrollPending.current) return
+    const idx = log.commits.findIndex(item => item.hash === focusCommitSha)
+    if (idx < 0) return
+    focusScrollPending.current = false
+    if (listRef.current) listRef.current.scrollTop = Math.max(0, idx * ROW_HEIGHT - ROW_HEIGHT * 3)
   }, [focusCommitSha, log.commits])
+
+  // 切换仓库后，旧仓库的预览请求、双提交对比选择与文件筛选都已过期，立即清理，
+  // 防止旧 diff 预览残留到新仓库视图上（logFile 由父组件持有，只能经 onPreview 清除）。
+  useEffect(() => {
+    if (knownDirRef.current === status.dir) return
+    knownDirRef.current = status.dir
+    setComparePick([])
+    previewRef.current(undefined)
+    if (pathFilter && onClearPathFilter) onClearPathFilter()
+  }, [status.dir, pathFilter, onClearPathFilter])
 
   function invalidateSearch() {
     onSelect()
@@ -411,6 +478,7 @@ export function LogGraphPane({
           <option value="current">仅当前分支{status.branch ? ` (${status.branch})` : ''}</option>
           {branches.map(branch => <option key={branch.name} value={`refs/heads/${branch.name}`}>{branch.name}</option>)}
         </select>
+        {onCompareRefs && <span className="gw-log-hint">Ctrl 选择两条对比</span>}
       </div>
       {comparePick.length === 2 && onCompareRefs && <div className="gw-compare-pick-bar" role="status">
         <span>已选 2 个提交：<code className="gw-mono">{comparePick[0].slice(0, 7)}</code> ↔ <code className="gw-mono">{comparePick[1].slice(0, 7)}</code></span>
@@ -418,7 +486,7 @@ export function LogGraphPane({
         <button type="button" className="gw-btn gw-btn-sm gw-btn-primary" onClick={() => onCompareRefs(comparePick[0], comparePick[1])}>对比这两次提交</button>
         <button type="button" className="gw-btn gw-btn-sm gw-btn-ghost" onClick={() => setComparePick([])}>取消</button>
       </div>}
-      <div className="gw-graph-list" ref={listRef} onScroll={event => {
+      <div className="gw-graph-list" ref={listRef} tabIndex={-1} onKeyDown={handleListKeyDown} onScroll={event => {
         const element = event.currentTarget
         setScrollTop(element.scrollTop)
         if (element.clientHeight > 0 && element.scrollHeight - element.scrollTop - element.clientHeight <= ROW_HEIGHT * OVERSCAN) void loadMore()
@@ -429,7 +497,7 @@ export function LogGraphPane({
           const isSelected = commit.hash === selected
           const isComparePicked = comparePick.includes(commit.hash)
           const isHead = commit.refs.some(ref => ref.isHead || ref.kind === 'head') || commit.hash === status.headSha
-          return <div key={commit.hash} className={`gw-commit-row${isSelected ? ' selected' : ''}${isComparePicked ? ' compare-picked' : ''}`}
+          return <div key={commit.hash} data-sha={commit.hash} className={`gw-commit-row${isSelected ? ' selected' : ''}${isComparePicked ? ' compare-picked' : ''}`}
             role="button" tabIndex={0} aria-pressed={isSelected || isComparePicked}
             style={{ height: ROW_HEIGHT, gridTemplateColumns: `${graphWidth}px minmax(180px, 1fr) var(--gw-log-meta, 112px 72px 86px)` }}
             onClick={event => chooseCommit(commit.hash, event.ctrlKey || event.metaKey)} onKeyDown={event => {
@@ -451,11 +519,13 @@ export function LogGraphPane({
           </div>
         })}
         <div aria-hidden="true" style={{ height: Math.max(0, log.commits.length - end) * ROW_HEIGHT }} />
-        {log.error && <div className="gw-empty" role="alert">{log.error}</div>}
-        {!log.commits.length && !log.loading && !log.error && <div className="gw-empty">没有符合条件的提交</div>}
-        {log.loading && <div className="gw-empty" role="status">正在读取提交…</div>}
-        {log.hasMore && <button className="gw-btn gw-btn-sm" disabled={log.loading} onClick={() => void loadMore()}>加载更多</button>}
-        {log.error && !log.hasMore && <button className="gw-btn gw-btn-sm" onClick={() => setRevision(value => value + 1)}>重试</button>}
+        {log.error && <div className="gw-log-state is-error">
+          <div className="gw-empty" role="alert">{log.error}</div>
+          <button className="gw-btn gw-btn-sm" onClick={() => setRevision(value => value + 1)}>重试</button>
+        </div>}
+        {!log.commits.length && !log.loading && !log.error && <div className="gw-log-state gw-empty">没有符合条件的提交</div>}
+        {log.loading && <div className="gw-log-state gw-empty" role="status"><span className="gw-log-spin" aria-hidden="true" />正在读取提交…</div>}
+        {log.hasMore && !log.error && <button className="gw-btn gw-btn-sm" disabled={log.loading} onClick={() => void loadMore()}>加载更多</button>}
       </div>
     </div>
     <div {...splitter} className={['gw-splitter-v', splitter.className].filter(Boolean).join(' ')} title="拖动调整详情栏宽度（双击复位）" />
@@ -463,9 +533,16 @@ export function LogGraphPane({
       {currentCommit ? <>
         <div className="gw-commit-meta">
           <div className="gw-commit-title">{currentCommit.subject}</div>
+          {!!currentCommit.refs.length && <div className="gw-commit-refs">
+            {currentCommit.refs.map((ref, index) => <span key={`${ref.kind}-${ref.name}-${index}`} className={`gw-ref-chip ${refClass(ref)}`} title={refLabel(ref)}>{refLabel(ref)}</span>)}
+          </div>}
           {currentCommit.body && <div className="gw-commit-body gw-dim" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{currentCommit.body}</div>}
-          <div className="gw-dim" title={currentCommit.authorEmail}>{currentCommit.author} · {currentCommit.authorDate}</div>
-          <div className="gw-mono gw-faint" title={currentCommit.hash}>{currentCommit.hash}</div>
+          <div className="gw-dim" title={currentCommit.authorEmail}>{currentCommit.author} · {currentCommit.authorDate}<span className="gw-faint">（{formatRelativeTime(currentCommit.authorDate)}）</span></div>
+          <div className="gw-commit-sha-row">
+            <span className="gw-mono gw-faint gw-commit-sha" title={currentCommit.hash}>{currentCommit.hash}</span>
+            <button type="button" className="gw-btn gw-btn-sm gw-copy-sha" title="复制完整提交哈希 (Hash)"
+              onClick={() => void copy(currentCommit.hash, 'Hash')}>复制哈希</button>
+          </div>
           <div className="gw-commit-actions">
             <GitTooltip title="Agent 解释提交" desc="派发 Agent 结合改动内容通俗总结本次提交的目的与影响">
               <button className="gw-btn gw-btn-sm gw-btn-ai" disabled={actions.busy} onClick={() => explain(currentCommit)}>✨ 让 Agent 解释提交</button>
@@ -495,7 +572,10 @@ export function LogGraphPane({
             onPreview({ dir: status.dir, scope: 'commit', baseRef: currentCommit.hash, file: path })
           }}
           menuItems={fileMenu} onCopy={paths => void copy(paths.join('\n'), '路径')} />
-      </> : <div className="gw-empty" role={detailError ? 'alert' : 'status'}>{detailError || (selected ? '正在读取提交详情…' : '选择提交以查看详情')}</div>}
+      </> : <div className="gw-log-state gw-empty" role={detailError ? 'alert' : 'status'}>
+        {selected && !detailError && <span className="gw-log-spin" aria-hidden="true" />}
+        {detailError || (selected ? '正在读取提交详情…' : '选择提交以查看详情')}
+      </div>}
     </div>
     {menu}
   </div>

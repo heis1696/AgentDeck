@@ -95,6 +95,7 @@ export interface GitRepoSummaryItem {
   untracked: number
   conflicted: number
   pendingIntegrationCount: number
+  pendingIntegrationUnknown?: boolean
   activeTaskCount: number
   conflictKind?: GitConflictKind
 }
@@ -191,6 +192,11 @@ export interface GitIntegrationWorktreeItem {
   changedFiles: GitChangedFileSummary[]
   /** 是否需要用户手动点击合入主分支 */
   needsMerge: boolean
+  preflight?: 'clean' | 'conflict' | 'identical' | 'merged' | 'unknown'
+  preflightConflicts?: string[]
+  mergeBaseSha?: string
+  preflightReason?: string
+  worktreeDirty?: boolean
   readOnly: true
 }
 

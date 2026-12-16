@@ -1,5 +1,8 @@
 import { randomUUID } from 'node:crypto'
-import { realpath } from 'node:fs/promises'
+import { execFile } from 'node:child_process'
+import { mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import { promisify } from 'node:util'
 import path from 'node:path'
 import {
   parsePorcelainV2Z,
@@ -22,6 +25,75 @@ import type { TaskRunner } from '../runner'
 import type { TaskStore } from '../store'
 import { runGitStream } from './exec'
 import type { GitOutput } from './output'
+
+type Preflight = Pick<GitIntegrationWorktreeItem, 'preflight' | 'preflightReason' | 'preflightConflicts' | 'mergeBaseSha'>
+const PREFLIGHT_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i
+const preflightExec = promisify(execFile)
+
+/** Runs merge-tree in a disposable object store, with no repository or user merge drivers. */
+export async function inspectIntegrationHistory(root: string, target: string, source: string): Promise<Preflight> {
+  const unknown: Preflight = { preflight: 'unknown', preflightReason: '无法可靠预检该合并' }
+  if (!PREFLIGHT_OID.test(target) || !PREFLIGHT_OID.test(source)) return unknown
+  const options = { timeoutMs: 5000, maxBytes: 1024 * 1024 }
+  const base = await runGitStream(root, ['merge-base', '--all', target, source], options)
+  const bases = base.ok && !base.truncated ? base.stdout.trim().split(/\s+/) : []
+  if (bases.length !== 1 || !PREFLIGHT_OID.test(bases[0])) return unknown
+  const mergeBaseSha = bases[0].toLowerCase()
+  const ancestor = await runGitStream(root, ['merge-base', '--is-ancestor', source, target], options)
+  if (ancestor.ok) return { preflight: 'merged', mergeBaseSha }
+  if (ancestor.code !== 1 || ancestor.truncated) return { ...unknown, mergeBaseSha }
+  const trees = await Promise.all([target, source].map(ref => runGitStream(root, ['rev-parse', `${ref}^{tree}`], options)))
+  if (trees.some(result => !result.ok || result.truncated || !PREFLIGHT_OID.test(result.stdout.trim()))) return { ...unknown, mergeBaseSha }
+  if (trees[0].stdout.trim() === trees[1].stdout.trim()) return { preflight: 'identical', mergeBaseSha, preflightReason: '源与目标树相同，但提交历史尚未合入' }
+  // Attributes can select custom merge drivers or change merge semantics. Do not simulate them.
+  const files = await Promise.all([target, source, mergeBaseSha].map(ref => runGitStream(root, ['ls-tree', '-r', '--name-only', '-z', ref], options)))
+  if (files.some(result => !result.ok || result.truncated || result.stdout.split('\0').some(name => name === '.gitattributes' || name.endsWith('/.gitattributes')))) return { ...unknown, mergeBaseSha, preflightReason: '仓库包含合并属性，无法安全模拟' }
+  const config = await runGitStream(root, ['config', '--get-regexp', '^(merge\\.|core\\.attributesfile$)'], options)
+  if (config.ok || config.code !== 1 || config.truncated) return { ...unknown, mergeBaseSha, preflightReason: '合并配置需人工核对，无法可靠模拟' }
+  const common = await runGitStream(root, ['rev-parse', '--path-format=absolute', '--git-common-dir'], options)
+  if (!common.ok || common.truncated || !path.isAbsolute(common.stdout.trim())) return { ...unknown, mergeBaseSha }
+  const commonDir = common.stdout.trim()
+  if (await stat(path.join(commonDir, 'info', 'attributes')).then(() => true, (error: NodeJS.ErrnoException) => error.code !== 'ENOENT')) return { ...unknown, mergeBaseSha, preflightReason: '仓库包含本地合并属性，无法安全模拟' }
+  let temporary = ''
+  try {
+    temporary = await mkdtemp(path.join(os.tmpdir(), 'agentdeck-preflight-'))
+    const emptyConfig = path.join(temporary, 'empty-config')
+    await writeFile(emptyConfig, '')
+    const env: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)))
+    Object.assign(env, { GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: emptyConfig, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' })
+    const run = (args: string[]) => preflightExec('git', args, { cwd: temporary, env, timeout: 5000, maxBuffer: 1024 * 1024, windowsHide: true })
+    const format = target.length === 64 ? ['--object-format=sha256'] : []
+    await run(['init', '--bare', ...format, '.'])
+    await mkdir(path.join(temporary, 'objects', 'info'), { recursive: true })
+    await writeFile(path.join(temporary, 'objects', 'info', 'alternates'), path.join(commonDir, 'objects') + '\n')
+    try {
+      const result = await run(['-c', `core.attributesFile=${emptyConfig}`, 'merge-tree', '--write-tree', '-z', target, source])
+      const tree = result.stdout.split('\0')[0].trim()
+      if (!PREFLIGHT_OID.test(tree)) return { ...unknown, mergeBaseSha }
+      return tree === trees[0].stdout.trim()
+        ? { preflight: 'identical', mergeBaseSha, preflightReason: '模拟合并结果与目标树相同，但提交历史尚未合入' }
+        : { preflight: 'clean', mergeBaseSha }
+    } catch (error) {
+      const failure = error as { code?: number | string; stdout?: string; killed?: boolean }
+      // merge-tree -z prints tree, then conflict stage records, then an empty field.
+      if (failure.code !== 1 || failure.killed || typeof failure.stdout !== 'string') return { ...unknown, mergeBaseSha }
+      const fields = failure.stdout.split('\0')
+      if (!PREFLIGHT_OID.test(fields[0] || '')) return { ...unknown, mergeBaseSha }
+      const conflicts = new Set<string>()
+      for (const field of fields.slice(1)) {
+        if (!field) break
+        const match = /^[0-7]+ [0-9a-f]+ [123]\t([\s\S]+)$/i.exec(field)
+        if (!match) return { ...unknown, mergeBaseSha }
+        conflicts.add(match[1])
+      }
+      return conflicts.size ? { preflight: 'conflict', mergeBaseSha, preflightConflicts: [...conflicts] } : { ...unknown, mergeBaseSha }
+    }
+  } catch {
+    return { ...unknown, mergeBaseSha }
+  } finally {
+    if (temporary) await rm(temporary, { recursive: true, force: true }).catch(() => {})
+  }
+}
 
 export interface IntegrationDeps {
   store: Pick<TaskStore, 'list' | 'get'>
@@ -188,6 +260,39 @@ function isPreferredIntegrationTask(candidate: Task, current: Task): boolean {
   return candidate.continuesFrom === current.id && current.continuesFrom !== candidate.id
 }
 
+function pendingSources(task: Task): string[] {
+  const record = task.integration
+  if (!record) return []
+  if (record.pendingBranches?.length) return record.pendingBranches.filter(Boolean)
+  return record.mode !== 'merged_to_base' && record.branch && isIntegrationBranch(record.branch) ? [record.branch] : []
+}
+
+export async function countPendingIntegrations(root: string, common: string, tasks: readonly Task[]) {
+  const candidates = tasks.filter(task => pendingSources(task).length)
+  if (!candidates.length) return 0
+  const head = (await readFile(path.join(common, 'HEAD'), 'utf8')).trim().match(/^ref: refs\/heads\/(.+)$/)?.[1]
+  if (!head || isIntegrationBranch(head)) return 0
+  const refs = await runGitStream(root, ['for-each-ref', '--no-merged', 'HEAD', '--format=%(refname:strip=2)', 'refs/heads/'], { maxBytes: READ_LIMIT })
+  if (!refs.ok || refs.truncated) return undefined
+  const unmerged = new Set(refs.stdout.split(/\r?\n/).filter(Boolean))
+  const dirs = new Map<string, string[]>()
+  for (const task of candidates) {
+    const sources = pendingSources(task).filter(branch => unmerged.has(branch))
+    const dir = task.worktree?.repoDir || task.workdir
+    if (!dir || !sources.length) continue
+    if (!dirs.has(dir)) dirs.set(dir, [])
+    dirs.get(dir)!.push(...sources)
+  }
+  const branches = new Set<string>()
+  await mapLimited([...dirs], async ([dir, sources]) => {
+    const actual = await realpath(dir).catch(() => path.resolve(dir))
+    if (sharedPathKey(actual) === sharedPathKey(root) || await commonDirKey(dir) === sharedPathKey(common)) {
+      for (const branch of sources) branches.add(branch)
+    }
+  })
+  return branches.size
+}
+
 export async function getIntegrations(deps: IntegrationDeps, repoDir: string): Promise<GitUiResult<GitIntegrationsData>> {
   if (typeof repoDir !== 'string' || !repoDir.trim()) {
     return { ok: false, code: 'bad-request', error: '仓库目录不能为空' }
@@ -263,14 +368,7 @@ export async function getIntegrations(deps: IntegrationDeps, repoDir: string): P
     type Candidate = { taskId: string; branch: string; task?: Task; pending: boolean }
     const candidatesByBranch = new Map<string, Candidate>()
     for (const task of repoTasks.values()) {
-      const integration = task.integration
-      if (!integration) continue
-      if (integration.mode === 'merged_to_base' && !integration.pendingBranches?.length) continue
-      const sources = integration.pendingBranches?.length
-        ? integration.pendingBranches
-        : isIntegrationBranch(integration.branch) && integration.branch ? [integration.branch] : []
-      for (const branch of new Set(sources)) {
-        if (!branch || !branches.has(branch)) continue
+      for (const branch of new Set(pendingSources(task))) {
         const existing = candidatesByBranch.get(branch)
         if (!existing?.task || isPreferredIntegrationTask(task, existing.task)) {
           candidatesByBranch.set(branch, { taskId: task.id, branch, task, pending: true })
@@ -304,7 +402,9 @@ export async function getIntegrations(deps: IntegrationDeps, repoDir: string): P
       }
       const activeTask = isActiveTask(candidate.task) || (matchingTree?.ownerTaskId ? isActiveTask(repoTasks.get(matchingTree.ownerTaskId)) : false)
       const hasWorktreeDirty = Boolean(treeStatus && (isDirty(treeStatus) || treeStatus.conflictFiles.length > 0))
-      if (targetSha && summary.aheadCount === 0 && !hasWorktreeDirty && !activeTask) return undefined
+      if ((!sourceSha || (targetSha && summary.aheadCount === 0)) && !hasWorktreeDirty && !activeTask) return undefined
+      const preflight: Preflight = sourceSha && targetSha && summary.aheadCount === 0 ? { preflight: 'merged' }
+        : candidate.pending ? await inspectIntegrationHistory(root, targetSha, sourceSha) : {}
       const changedFiles = treeStatus ? withWorktreeChanges(summary.changedFiles, treeStatus) : summary.changedFiles
       const note = appendNote(
         candidate.task?.integration?.note,
@@ -322,11 +422,13 @@ export async function getIntegrations(deps: IntegrationDeps, repoDir: string): P
         targetSha,
         aheadCount: summary.aheadCount,
         changedFiles,
+        ...preflight,
+        ...(treeStatus ? { worktreeDirty: hasWorktreeDirty } : {}),
         ...(matchingTree ? { worktreePath: matchingTree.path } : {}),
         ...(candidate.task?.integration?.mode ? { mode: candidate.task.integration.mode } : {}),
         ...(note ? { note } : {}),
         ...(treeStatus?.conflictFiles.length ? { conflictFiles: treeStatus.conflictFiles } : {}),
-        needsMerge: candidate.pending && !!sourceSha && !!targetSha && !!status.branch && !isIntegrationBranch(status.branch) && summary.aheadCount > 0,
+        needsMerge: candidate.pending && !!sourceSha && !!targetSha && !!status.branch && !isIntegrationBranch(status.branch) && preflight.preflight !== 'merged' && summary.aheadCount > 0,
         readOnly: true
       }
       return { item, priority: candidate.pending ? 0 : 3 }

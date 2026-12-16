@@ -39,7 +39,7 @@ try {
   })
   const outfile = path.join(temp, 'core.cjs')
   await build({
-    stdin: { contents: ['index', 'lock', 'exec', 'output', 'sync', 'credentials'].map(name => `export * from './src/main/git-ui/${name}'`).join('\n') + `
+    stdin: { contents: ['index', 'lock', 'exec', 'output', 'sync', 'credentials', 'integration', 'guard'].map(name => `export * from './src/main/git-ui/${name}'`).join('\n') + `
       export * from './src/shared/git-ui'
       export * from './src/main/ipc/git-ui'
       export { handlers } from 'electron'`, resolveDir: root },
@@ -632,6 +632,72 @@ try {
     assert.ok(cancelledBatch.cancelled >= 1, '取消批量检查应至少中止未完成仓库')
   } finally {
     batchService.dispose()
+  }
+
+  // Verify integration preflight and pending counts in a disposable repository.
+  {
+    const { inspectIntegrationHistory, getIntegrations, guardDirectory } = createRequire(import.meta.url)(outfile)
+    const repo = path.join(temp, 'preflight-repo')
+    fs.mkdirSync(repo)
+    const g = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', stdio: 'pipe' }).trimEnd()
+    const put = (name, value) => fs.writeFileSync(path.join(repo, name), value)
+    g('init', '-b', 'main'); g('config', 'user.name', 'Test'); g('config', 'user.email', 'test@example.com')
+    put('shared', 'base\n'); g('add', '.'); g('commit', '-m', 'base')
+    const base = g('rev-parse', 'HEAD')
+    g('checkout', '-b', 'agentdeck/task-one'); put('source', 'source\n'); g('add', '.'); g('commit', '-m', 'source')
+    const source = g('rev-parse', 'HEAD')
+    g('checkout', 'main'); put('target', 'target\n'); g('add', '.'); g('commit', '-m', 'target')
+    const target = g('rev-parse', 'HEAD')
+    put('uncommitted', 'preserve\n')
+    const beforeStatus = g('status', '--porcelain=v1', '-z')
+    const beforeRefs = g('show-ref')
+    const beforeIndex = fs.readFileSync(path.join(repo, '.git', 'index'))
+    const clean = await inspectIntegrationHistory(repo, target, source)
+    assert.equal(clean.preflight, 'clean', JSON.stringify(clean))
+    assert.equal((await inspectIntegrationHistory(repo, source, base)).preflight, 'merged')
+    g('checkout', '-b', 'identical', base); put('source', 'source\n'); g('add', 'source'); g('commit', '-m', 'same tree different commit')
+    const identical = g('rev-parse', 'HEAD')
+    assert.equal((await inspectIntegrationHistory(repo, source, identical)).preflight, 'identical')
+    g('checkout', '-b', 'conflicting', base); put('shared', 'source change\n'); g('add', 'shared'); g('commit', '-m', 'conflict source')
+    const conflictSource = g('rev-parse', 'HEAD')
+    g('checkout', 'main'); put('shared', 'target change\n'); g('add', 'shared'); g('commit', '-m', 'conflict target')
+    const conflictTarget = g('rev-parse', 'HEAD')
+    g('checkout', '-b', 'equivalent', conflictTarget); put('source', 'source\n'); g('add', 'source'); g('commit', '-m', 'same change')
+    const equivalent = g('rev-parse', 'HEAD')
+    const simulatedIdentical = await inspectIntegrationHistory(repo, equivalent, source)
+    assert.equal(simulatedIdentical.preflight, 'identical')
+    assert.match(simulatedIdentical.preflightReason, /\u6a21\u62df/)
+    g('checkout', 'main')
+    const conflict = await inspectIntegrationHistory(repo, conflictTarget, conflictSource)
+    assert.equal(conflict.preflight, 'conflict')
+    assert.deepEqual(conflict.preflightConflicts, ['shared'])
+    assert.equal(conflict.mergeBaseSha, base)
+    const orphan = execFileSync('git', ['-C', repo, 'commit-tree', g('rev-parse', `${source}^{tree}`)], { input: 'orphan\n', encoding: 'utf8' }).trim()
+    g('branch', 'agentdeck/task-orphan', orphan)
+    assert.equal((await inspectIntegrationHistory(repo, conflictTarget, orphan)).preflight, 'unknown')
+    const snapshotStatus = g('status', '--porcelain=v1', '-z')
+    const snapshotRefs = g('show-ref')
+    const snapshotIndex = fs.readFileSync(path.join(repo, '.git', 'index'))
+    const task = { id: 'one', title: 'one', status: 'done', workdir: repo, integration: { mode: 'fallback_dirty', branch: 'agentdeck/task-one' } }
+    const duplicate = { ...task, id: 'two', title: 'two' }
+    const missing = { ...task, id: 'missing', integration: { mode: 'fallback_dirty', branch: 'agentdeck/task-missing' } }
+    const orphanTask = { ...task, id: 'orphan', integration: { mode: 'fallback_dirty', branch: 'agentdeck/task-orphan' } }
+    const taskList = [task, duplicate, missing, orphanTask]
+    const deps = { store: { list: () => taskList, get: id => taskList.find(item => item.id === id) }, issueStore: { get: () => undefined }, runner: {}, output: new GitOutput(temp) }
+    const detail = data(await getIntegrations(deps, repo))
+    const guarded = await guardDirectory(deps, repo)
+    assert.equal(detail.items.filter(item => item.needsMerge).length, 2)
+    assert.equal(guarded.pendingIntegrationCount, 2)
+    assert.equal(detail.items.some(item => item.taskId === 'missing'), false)
+    assert.equal((await inspectIntegrationHistory(repo, target, '')).preflight, 'unknown')
+    assert.equal(detail.items.find(item => item.taskId === 'orphan').preflight, 'unknown')
+    assert.equal(detail.mainDirty, true)
+    assert.equal(g('status', '--porcelain=v1', '-z'), snapshotStatus)
+    assert.equal(g('show-ref'), snapshotRefs)
+    assert.deepEqual(fs.readFileSync(path.join(repo, '.git', 'index')), snapshotIndex)
+    assert.ok(beforeStatus.includes('uncommitted'))
+    assert.ok(beforeRefs.includes('agentdeck/task-one'))
+    assert.ok(beforeIndex.length > 0)
   }
 
   console.log('Git UI core smoke passed')
