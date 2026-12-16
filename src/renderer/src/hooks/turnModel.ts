@@ -1,5 +1,11 @@
 import { useMemo, useRef } from 'react'
-import { extractProtocolAction, type ProtocolActionData, type Task, type TaskEvent } from '../../../shared/types'
+import {
+  extractMonitorEventData,
+  extractProtocolAction,
+  type MonitorEventData,
+  type ProtocolActionData,
+  type TaskEvent
+} from '../../../shared/types'
 import { codeRangeAt, collectCodeRanges } from '../utils/markdownCodeRanges'
 
 export type TurnItem =
@@ -7,6 +13,37 @@ export type TurnItem =
   | { type: 'final'; text: string }
   | { type: 'work'; work: TaskEvent[] }
   | { type: 'action'; action: ProtocolActionData; seq: number; ts: number }
+
+export interface MonitorTimelineEntry {
+  seq: number
+  ts: number
+  text: string
+  data: MonitorEventData
+  execution?: TaskEvent['execution']
+}
+
+export interface MonitorTimelineGroup {
+  monitorId: string
+  monitorKind: MonitorEventData['monitorKind']
+  target: MonitorEventData['target']
+  firstSeq: number
+  lastSeq: number
+  latest: MonitorTimelineEntry
+  entries: MonitorTimelineEntry[]
+  reconciled: boolean
+  orphaned: boolean
+}
+
+export interface DetachedMonitorGroup {
+  /** 位于第几个回合之后（-1 表示所有回合之前；0 表示第 1 回合之后，以此类推） */
+  afterTurnIndex: number
+  group: MonitorTimelineGroup
+}
+
+export interface TurnTimelineModel {
+  turns: Turn[]
+  detachedMonitors: DetachedMonitorGroup[]
+}
 
 export interface Turn {
   userText: string | null
@@ -18,6 +55,8 @@ export interface Turn {
   usage: Record<string, unknown> | null
   done: boolean
   streamed: string
+  /** 该回合内的折叠监测记录（仅在存在回合内 monitor 事件时设置） */
+  monitors?: MonitorTimelineGroup[]
 }
 
 const SYS_NOTE_RE = /(第\s*\d+\s*轮|拒绝派给|未找到可驱使|自动重试|不再下派|回灌|集成|提前归池|脑内会议)/
@@ -119,14 +158,53 @@ export interface TurnModelOptions {
   dedupeXmlDelegates?: boolean
 }
 
+function createMonitorGroup(entry: MonitorTimelineEntry): MonitorTimelineGroup {
+  return {
+    monitorId: entry.data.monitorId,
+    monitorKind: entry.data.monitorKind,
+    target: { ...entry.data.target },
+    firstSeq: entry.seq,
+    lastSeq: entry.seq,
+    latest: entry,
+    entries: [entry],
+    reconciled: entry.data.reconciled === true,
+    orphaned: entry.data.orphaned === true
+  }
+}
+
+function appendMonitorEntry(group: MonitorTimelineGroup, entry: MonitorTimelineEntry): void {
+  group.monitorKind = entry.data.monitorKind
+  group.target = { ...group.target, ...entry.data.target }
+  group.firstSeq = Math.min(group.firstSeq, entry.seq)
+  group.lastSeq = Math.max(group.lastSeq, entry.seq)
+  if (entry.seq >= group.latest.seq) group.latest = entry
+  group.entries.push(entry)
+  if (entry.data.reconciled === true) group.reconciled = true
+  if (entry.data.orphaned !== undefined) {
+    group.orphaned = entry.data.orphaned
+  } else if (
+    entry.data.phase === 'ended'
+    && (entry.data.targetOutcome === 'succeeded' || entry.data.targetOutcome === 'failed')
+  ) {
+    group.orphaned = false
+  }
+}
+
 function buildTurnsIndexed(
   events: readonly TaskEvent[],
   prompt = '',
   seenDelegates?: Set<string>,
-  dedupeXmlDelegates?: boolean
-): { turns: Turn[]; starts: number[] } {
+  dedupeXmlDelegates?: boolean,
+  turnIndexOffset = 0,
+  priorMonitorIds?: ReadonlySet<string>
+): { turns: Turn[]; starts: number[]; detachedMonitors: DetachedMonitorGroup[] } {
   const list: Turn[] = []
   const starts: number[] = []
+  const detachedMonitors: DetachedMonitorGroup[] = []
+  const inTurnOwners = new Map<string, number>()
+  const detachedOwners = new Set<string>()
+  const detachedByKey = new Map<string, DetachedMonitorGroup>()
+  const inTurnGroupsByTurn = new WeakMap<Turn, Map<string, MonitorTimelineGroup>>()
   let current: Turn | null = null
   const open = (userText: string | null, firstSeq: number, eventIndex: number, startedAt?: number) => {
     current = { userText, firstSeq, ...(startedAt ? { startedAt } : {}), items: [], sysNotes: [], usage: null, done: false, streamed: '' }
@@ -162,6 +240,54 @@ function buildTurnsIndexed(
   }
   for (let eventIndex = 0; eventIndex < events.length; eventIndex++) {
     const event = events[eventIndex]
+    if (event.kind === 'monitor') {
+      const data = extractMonitorEventData(event)
+      if (!data) continue
+      const entry: MonitorTimelineEntry = {
+        seq: event.seq,
+        ts: event.ts,
+        text: event.text ?? '',
+        data,
+        ...(event.execution !== undefined ? { execution: event.execution } : {})
+      }
+      const monitorId = data.monitorId
+      const currentTurnIndex = turnIndexOffset + list.length - 1
+      const ownerTurnIndex = inTurnOwners.get(monitorId)
+      const ownedByEarlierTurn =
+        priorMonitorIds?.has(monitorId) === true
+        || detachedOwners.has(monitorId)
+        || (ownerTurnIndex !== undefined && ownerTurnIndex !== currentTurnIndex)
+
+      if (current !== null && !current.done && data.reconciled !== true && !ownedByEarlierTurn) {
+        inTurnOwners.set(monitorId, currentTurnIndex)
+        let groupMap = inTurnGroupsByTurn.get(current)
+        if (!groupMap) {
+          groupMap = new Map<string, MonitorTimelineGroup>()
+          inTurnGroupsByTurn.set(current, groupMap)
+        }
+        const existing = groupMap.get(monitorId)
+        if (existing) {
+          appendMonitorEntry(existing, entry)
+        } else {
+          const group = createMonitorGroup(entry)
+          groupMap.set(monitorId, group)
+          if (!current.monitors) current.monitors = [group]
+          else current.monitors.push(group)
+        }
+      } else {
+        detachedOwners.add(monitorId)
+        const key = `${currentTurnIndex}\0${monitorId}`
+        const existing = detachedByKey.get(key)
+        if (existing) {
+          appendMonitorEntry(existing.group, entry)
+        } else {
+          const detached: DetachedMonitorGroup = { afterTurnIndex: currentTurnIndex, group: createMonitorGroup(entry) }
+          detachedByKey.set(key, detached)
+          detachedMonitors.push(detached)
+        }
+      }
+      continue
+    }
     if (event.kind === 'user') {
       open(event.text ?? '', event.seq, eventIndex, validTs(event.ts))
       continue
@@ -240,16 +366,31 @@ function buildTurnsIndexed(
   const hasStructuredAction = list.some((t) => t.items.some((item) => item.type === 'action'))
   const shouldDedupeXml = dedupeXmlDelegates !== undefined ? dedupeXmlDelegates : !hasStructuredAction
   if (shouldDedupeXml) dedupeDelegateCards(list, seenDelegates)
-  if (list.length && list[0].userText == null) list[0].userText = prompt || null
-  if (!list.length && prompt) {
+  if (turnIndexOffset === 0 && list.length && list[0].userText == null) list[0].userText = prompt || null
+  if (turnIndexOffset === 0 && !list.length && prompt) {
     list.push({ userText: prompt, firstSeq: 0, items: [], sysNotes: [], usage: null, done: false, streamed: '' })
     starts.push(0)
   }
-  return { turns: list, starts }
+  return { turns: list, starts, detachedMonitors }
+}
+
+export function buildTurnTimeline(events: TaskEvent[], prompt = '', opts?: TurnModelOptions): TurnTimelineModel {
+  const { turns, detachedMonitors } = buildTurnsIndexed(events, prompt, undefined, opts?.dedupeXmlDelegates)
+  return { turns, detachedMonitors }
 }
 
 export function buildTurns(events: TaskEvent[], prompt = '', opts?: TurnModelOptions): Turn[] {
-  return buildTurnsIndexed(events, prompt, undefined, opts?.dedupeXmlDelegates).turns
+  return buildTurnTimeline(events, prompt, opts).turns
+}
+
+function collectMonitorIds(turns: readonly Turn[], detached: readonly DetachedMonitorGroup[]): Set<string> {
+  const ids = new Set<string>()
+  for (const turn of turns) {
+    if (!turn.monitors) continue
+    for (const group of turn.monitors) ids.add(group.monitorId)
+  }
+  for (const entry of detached) ids.add(entry.group.monitorId)
+  return ids
 }
 
 function collectSeenDelegates(turns: readonly Turn[]): Set<string> {
@@ -270,7 +411,7 @@ function collectSeenDelegates(turns: readonly Turn[]): Set<string> {
   return seen
 }
 
-export function useTurnModel(events: TaskEvent[], prompt: string, opts?: TurnModelOptions) {
+export function useTurnTimeline(events: TaskEvent[], prompt: string, opts?: TurnModelOptions): TurnTimelineModel {
   const dedupeXmlDelegates = opts?.dedupeXmlDelegates
   const cacheRef = useRef<{
     events: TaskEvent[]
@@ -279,7 +420,7 @@ export function useTurnModel(events: TaskEvent[], prompt: string, opts?: TurnMod
     eventLength: number
     prompt: string
     dedupeXmlDelegates: boolean | undefined
-    turns: Turn[]
+    model: TurnTimelineModel
     starts: number[]
   } | null>(null)
 
@@ -294,28 +435,35 @@ export function useTurnModel(events: TaskEvent[], prompt: string, opts?: TurnMod
       && events[0] === prev.firstEvent
       && events[prev.eventLength - 1] === prev.lastEvent
     ) {
-      if (events.length === prev.eventLength && events === prev.events) {
-        return prev.turns
-      }
       if (events.length === prev.eventLength) {
-        return prev.turns
+        return prev.model
       }
-      const prefixEnd = Math.max(0, prev.turns.length - 2)
-      const tailEventStart = prev.starts[prefixEnd] ?? 0
-      const prefix = prefixEnd > 0 ? prev.turns.slice(0, prefixEnd) : []
+      const prefixEnd = Math.max(0, prev.model.turns.length - 2)
+      const tailEventStart = prefixEnd > 0 ? (prev.starts[prefixEnd] ?? 0) : 0
+      const prefix = prefixEnd > 0 ? prev.model.turns.slice(0, prefixEnd) : []
+      const prefixDetached = prefixEnd > 0
+        ? prev.model.detachedMonitors.filter((item) => item.afterTurnIndex < prefixEnd)
+        : []
       const prefixHasAction = prefix.some((turn) => turn.items.some((item) => item.type === 'action'))
       const effectiveDedupe = dedupeXmlDelegates !== undefined ? dedupeXmlDelegates : (prefixHasAction ? false : undefined)
       const seenDelegates = prefix.length > 0 && effectiveDedupe !== false ? collectSeenDelegates(prefix) : undefined
-      const { turns: tailTurns, starts: tailStarts } = buildTurnsIndexed(
+      const priorMonitorIds = prefixEnd > 0 ? collectMonitorIds(prefix, prefixDetached) : undefined
+      const { turns: tailTurns, starts: tailStarts, detachedMonitors: tailDetached } = buildTurnsIndexed(
         events.slice(tailEventStart),
         prefixEnd === 0 ? prompt : '',
         seenDelegates,
-        effectiveDedupe
+        effectiveDedupe,
+        prefixEnd,
+        priorMonitorIds
       )
       const mergedTurns = prefix.length > 0 ? [...prefix, ...tailTurns] : tailTurns
       const mergedStarts = prefixEnd > 0
         ? [...prev.starts.slice(0, prefixEnd), ...tailStarts.map((idx) => idx + tailEventStart)]
         : tailStarts
+      const mergedDetached = prefixEnd > 0
+        ? [...prefixDetached, ...tailDetached]
+        : tailDetached
+      const model: TurnTimelineModel = { turns: mergedTurns, detachedMonitors: mergedDetached }
       cacheRef.current = {
         events,
         firstEvent: events[0],
@@ -323,13 +471,14 @@ export function useTurnModel(events: TaskEvent[], prompt: string, opts?: TurnMod
         eventLength: events.length,
         prompt,
         dedupeXmlDelegates,
-        turns: mergedTurns,
+        model,
         starts: mergedStarts
       }
-      return mergedTurns
+      return model
     }
 
     const built = buildTurnsIndexed(events, prompt, undefined, dedupeXmlDelegates)
+    const model: TurnTimelineModel = { turns: built.turns, detachedMonitors: built.detachedMonitors }
     cacheRef.current = {
       events,
       firstEvent: events[0],
@@ -337,11 +486,15 @@ export function useTurnModel(events: TaskEvent[], prompt: string, opts?: TurnMod
       eventLength: events.length,
       prompt,
       dedupeXmlDelegates,
-      turns: built.turns,
+      model,
       starts: built.starts
     }
-    return built.turns
+    return model
   }, [events, prompt, dedupeXmlDelegates])
+}
+
+export function useTurnModel(events: TaskEvent[], prompt: string, opts?: TurnModelOptions): Turn[] {
+  return useTurnTimeline(events, prompt, opts).turns
 }
 
 export function navSummary(turn: Turn, index: number): string {
