@@ -2,7 +2,11 @@
 import type { ThinkingLevel } from './types'
 
 export const INNER_COUNCIL_MIN_MEMBERS = 1 as const
+/** 默认单场脑内会议最大分身人数（保持旧常量导出兼容直连脚本） */
 export const INNER_COUNCIL_MAX_MEMBERS = 4 as const
+export const DEFAULT_INNER_COUNCIL_MAX_MEMBERS = INNER_COUNCIL_MAX_MEMBERS
+export const INNER_COUNCIL_MAX_MEMBERS_MIN = 1 as const
+export const INNER_COUNCIL_MAX_MEMBERS_MAX = 10 as const
 export const INNER_COUNCIL_MAX_ROUNDS = 2 as const
 export const INNER_COUNCIL_DEFAULT_ROUNDS = 1 as const
 export const DEFAULT_MAX_COUNCILS_PER_TASK = 3 as const
@@ -13,19 +17,20 @@ export const INNER_COUNCIL_MEMBER_PROMPT_MAX_CHARS = 4000 as const
 export const INNER_COUNCIL_MEMBER_RESPONSE_MAX_CHARS = 3500 as const
 export const INNER_COUNCIL_STORED_CAP = 200 as const
 
+export function clampMaxCouncilMembers(value: number | undefined): number {
+  if (typeof value !== 'number' || !Number.isInteger(value)) return DEFAULT_INNER_COUNCIL_MAX_MEMBERS
+  return Math.max(INNER_COUNCIL_MAX_MEMBERS_MIN, Math.min(INNER_COUNCIL_MAX_MEMBERS_MAX, value))
+}
+
 export type InnerCouncilStatus = 'running' | 'done' | 'failed' | 'cancelled'
 export type InnerCouncilMemberStatus = 'pending' | 'running' | 'done' | 'failed' | 'cancelled'
 
 export interface InnerCouncilMemberInput {
-  /** 本次会议参会角色展示名（唯一，如「严格红队」「架构审查」） */
+  /** 本次会议分身角色展示名（唯一，如「严格红队」「架构审视」） */
   name: string
-  /** 领队为该参会者现场撰写的专属人设与审视视角提示词 */
+  /** 领队为该分身现场撰写的专属人设与审视视角提示词 */
   prompt: string
-  /** 可选：借用现有 Agent 名册成员的 backend/model/preset（名称或 id），仅借模型配置不继承其人设与派单权 */
-  from?: string
-  /** 可选：显式指定后端 id（如 claude / codex / zcode / agy / pi / workbuddy） */
-  backend?: string
-  /** 可选：覆盖本次参会思考强度 */
+  /** 可选：覆盖本次参会思考强度（模型与后端一律继承召集人自身配置） */
   thinking?: ThinkingLevel
 }
 

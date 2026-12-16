@@ -55,6 +55,8 @@ export interface ChannelTurnResult {
   scanTexts?: string[]
   /** 已有派单成果时非派单通道回灌失败：已记录告警并同步审核，终止闭环进入唯一一次 Git 集成收尾 */
   softFailed?: boolean
+  /** 本步未产生新领队回复，但已入队新的子任务（如审批通过的 edit 借调），需回到循环顶部收编并等待 */
+  recheck?: boolean
 }
 
 export interface TurnCoordinatorPorts {
@@ -89,11 +91,13 @@ export interface TurnCoordinatorPorts {
 
   /** P5 待处理探针（用于判断自然退出还是触发 feedbackTurns 保险上限） */
   readonly hasPendingInvestigate?: () => boolean
+  readonly hasPendingBorrow?: () => boolean
   readonly hasPendingConsult?: () => boolean
   readonly hasPendingCouncil?: () => boolean
 
-  /** P5 四通道单步执行（优先级：investigate → consult → council → delegate） */
+  /** P5 五通道单步执行（优先级：investigate → borrow → consult → council → delegate） */
   readonly runInvestigateStep?: () => Promise<ChannelTurnResult>
+  readonly runBorrowStep?: () => Promise<ChannelTurnResult>
   readonly runConsultStep?: () => Promise<ChannelTurnResult>
   readonly runCouncilStep?: () => Promise<ChannelTurnResult>
   readonly runDelegationWaitStep?: () => Promise<ChannelTurnResult>
@@ -214,11 +218,12 @@ export class TurnCoordinator {
 
         const wantRejectFeedback = delegationActive && !delegationHalted && !adoptedNewThisTurn && hasRejections && !!ports.deliverDelegationRejections
         const wantInvestigate = Boolean(ports.hasPendingInvestigate?.())
+        const wantBorrow = Boolean(ports.hasPendingBorrow?.())
         const wantConsult = Boolean(ports.hasPendingConsult?.())
         const wantCouncil = Boolean(ports.hasPendingCouncil?.())
         const wantDelegateWait = Boolean(delegationActive && !delegationHalted && ports.hasPendingDelegationChildren?.() && ports.runDelegationWaitStep)
 
-        if (!wantRejectFeedback && !wantInvestigate && !wantConsult && !wantCouncil && !wantDelegateWait) {
+        if (!wantRejectFeedback && !wantInvestigate && !wantBorrow && !wantConsult && !wantCouncil && !wantDelegateWait) {
           // 全部通道均无待执行动作 → 闭环自然收口
           break
         }
@@ -254,6 +259,22 @@ export class TurnCoordinator {
           if (invRes.softFailed) break
           if (invRes.handled) {
             applyTurn(invRes)
+            continue
+          }
+        }
+
+        if (wantBorrow && ports.runBorrowStep) {
+          const brwRes = await ports.runBorrowStep()
+          if (brwRes.abandoned || !ports.isActive()) {
+            abandoned = true
+            break
+          }
+          if (brwRes.softFailed) break
+          if (brwRes.handled) {
+            applyTurn(brwRes)
+            continue
+          }
+          if (brwRes.recheck) {
             continue
           }
         }

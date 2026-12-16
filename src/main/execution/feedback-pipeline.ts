@@ -642,6 +642,79 @@ export function buildInvestigateFeedbackPlan(opts: {
   }
 }
 
+/** 构造编外借调审批与执行回灌的预算条目与外框拼装器（支持只读报告、被拒说明、授权加编与在途改代码借调混拼） */
+export function buildBorrowFeedbackPlan(opts: {
+  reports: readonly FeedbackReport[]
+  noticeBlock?: string
+  transport: 'mcp' | 'prompt'
+}): {
+  buildBudgetItems: (reports: readonly FeedbackReport[]) => FeedbackBudgetItemInput[]
+  assemblePrompt: DeliverFeedbackSpec['assemblePrompt']
+} {
+  const noticeBlock = (opts.noticeBlock ?? '').trim()
+  const hasReports = opts.reports.length > 0
+  return {
+    buildBudgetItems: (persistedReports) => {
+      const byId = new Map(persistedReports.map((r) => [r.reportId, r]))
+      return opts.reports.map((raw): FeedbackBudgetItemInput => {
+        const live = byId.get(raw.reportId) ?? raw
+        const idTag = opts.transport === 'mcp' ? `（reportId: ${live.reportId}）` : ''
+        const heading = `### 借调「${escapeProtocolLiterals(live.worker)}」结果${idTag}`
+        return {
+          reportId: live.reportId,
+          kind: 'borrow',
+          worker: live.worker,
+          title: live.title,
+          status: live.status,
+          rawText: live.fullText,
+          inlineMaxCp: FEEDBACK_INLINE_MAX_CP.borrow,
+          allowPreview: true,
+          renderEntry: ({ mode, body, totalCp, reason }) => {
+            if (mode === 'full') return `${heading}\n${body}`
+            if (mode === 'preview') {
+              return `${heading}\n${formatNonDelegateExcerptBlock({
+                previewText: body,
+                totalCp,
+                reportId: live.reportId,
+                transport: opts.transport,
+                copyPath: live.copyPath,
+                copyLocation: live.copyLocation
+              })}`
+            }
+            return `${heading}\n${formatNonDelegateOmittedBlock({
+              totalCp,
+              reportId: live.reportId,
+              transport: opts.transport,
+              reason: reason ?? 'over_batch_budget',
+              copyPath: live.copyPath,
+              copyLocation: live.copyLocation
+            })}`
+          }
+        }
+      })
+    },
+    assemblePrompt: ({ bodyText, batchIndex, batchCount, familyNotesDelta, anchor }) => {
+      const isLast = batchIndex === batchCount - 1
+      const batchTag = batchCount > 1 ? `（第 ${batchIndex + 1}/${batchCount} 批）` : ''
+      const reportSection = hasReports
+        ? [
+            `【系统·编外借调结果】${batchTag}`,
+            bodyText,
+            isLast
+              ? '以上是经用户审批通过的编外借调执行结果。请据此继续推进当前任务。'
+              : `（本批为第 ${batchIndex + 1}/${batchCount} 批借调结果，后续批次将紧接着送达；请简短确认收到即可。）`
+          ].filter(Boolean).join('\n\n')
+        : ''
+      return [
+        reportSection,
+        isLast ? noticeBlock : '',
+        anchor,
+        familyNotesDelta
+      ].filter(Boolean).join('\n\n')
+    }
+  }
+}
+
 /**
  * 迟到只读调查附送块（与 followUp 用户原始追问拼接；绝不裁切用户原始追问）：
  * 复用统一预算算法（单条 inlineMax=3500、超界 600 码点前后节选 + agentdeck_read_report({ reportId })），

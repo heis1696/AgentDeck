@@ -2,6 +2,7 @@ import type { Task, RunTrigger, WorktreeInfo, ThinkingLevel, ThinkingSource, Tas
 import { resolveFamilyId } from '../shared/family'
 import type { TaskCouncilMeta } from '../shared/inner-council'
 import type { TaskConsultMeta } from '../shared/consult'
+import type { TaskBorrowMeta } from '../shared/borrow'
 import { sameExecutionOwner, type TaskStore } from './store'
 import type { IssueStore } from './issue-store'
 import { findHandoffSuccessor, repeatsHandoffPhase } from './handoff'
@@ -53,6 +54,7 @@ export interface TaskCreateInput {
   meetingTaskRole?: Task['meetingTaskRole']
   council?: TaskCouncilMeta
   consult?: TaskConsultMeta
+  borrow?: TaskBorrowMeta
   /** 只读调查子单标记：仅 ChildSpawner.spawnInvestigateChild 传入（不暴露在公开建单 IPC 白名单里） */
   investigation?: boolean
   /** Durable idempotency key for replayed creation requests. */
@@ -85,6 +87,7 @@ export interface ChildTaskCreateInput {
   suppressIssue?: boolean
   council?: TaskCouncilMeta
   consult?: TaskConsultMeta
+  borrow?: TaskBorrowMeta
   investigation?: boolean
   trigger?: RunTrigger
 }
@@ -253,6 +256,7 @@ export class TaskService {
         ...(input.meetingTaskRole ? { meetingTaskRole: input.meetingTaskRole } : {}),
         ...(input.council ? { council: input.council } : {}),
         ...(input.consult ? { consult: input.consult } : {}),
+      ...(input.borrow ? { borrow: input.borrow } : {}),
         ...(input.investigation ? { investigation: true } : {}),
         ...(dedupeKey ? { dedupeKey } : {}),
         ...(delegateSourceRunId ? { delegateSourceRunId } : {}),
@@ -305,6 +309,7 @@ export class TaskService {
       suppressIssue: parent?.meetingId ? true : input.suppressIssue,
       ...(input.council ? { council: input.council } : {}),
       ...(input.consult ? { consult: input.consult } : {}),
+      ...(input.borrow ? { borrow: input.borrow } : {}),
       ...(input.investigation ? { investigation: true } : {}),
       ...(parent?.meetingId ? { meetingId: parent.meetingId, meetingTaskRole: 'investigation' as const } : {})
     }, input.trigger ?? 'assignment', input.delegateSourceRunId)

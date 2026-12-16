@@ -6,10 +6,11 @@
 import { Children, cloneElement, isValidElement, memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ChatImage, ChatLink, ChatText, InlineCode, SplitCode } from './ChatResources'
 import { ui } from '../ui/interaction-center'
-import { AlertTriangle, BrainCircuit, Check, CheckCircle2, ChevronRight, CornerDownRight, Copy, FastForward, Info, Lightbulb, MessageSquare, PauseCircle, RotateCcw, Search, ShieldAlert, Sparkles, StickyNote, Zap } from 'lucide-react'
+import { AlertTriangle, BrainCircuit, Check, CheckCircle2, ChevronRight, CornerDownRight, Copy, FastForward, FileEdit, Info, Lightbulb, Lock, MessageSquare, PauseCircle, RotateCcw, Search, ShieldAlert, ShieldCheck, Sparkles, StickyNote, Zap } from 'lucide-react'
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type { RelayConclusionStatus } from '../../../shared/family'
+import type { BorrowGrant, BorrowMode } from '../../../shared/borrow'
 import { codeRangeAt, collectCodeRanges, type CodeRange } from '../utils/markdownCodeRanges'
 
 const REMARK_PLUGINS = [remarkGfm]
@@ -283,6 +284,62 @@ export function InvestigateCard({ to, reason, prompt, status, onEnter, onSplit }
         <summary>
           <ChevronRight size={12} className="protocol-card-caret" aria-hidden="true" />
           <span className="delegate-card-summary-label">调查指令</span>
+          {excerpt ? <span className="delegate-card-excerpt">{excerpt}</span> : null}
+        </summary>
+        <pre>{body || '（无内容）'}</pre>
+      </details>
+    </div>
+  )
+}
+
+// 编外借调卡片：MCP agentdeck_borrow_worker 申请与审批结果留痕
+export function BorrowCard({ to, mode, reason, prompt, status, grant, onEnter, onSplit }: {
+  to: string
+  mode: BorrowMode
+  reason?: string
+  prompt: string
+  status?: 'pending_approval' | 'approved' | 'rejected'
+  grant?: BorrowGrant
+  onEnter?: () => void
+  onSplit?: () => void
+}) {
+  const body = prompt.trim()
+  const excerpt = excerptOf(body)
+  const isEdit = mode === 'edit'
+  const isRejected = status === 'rejected'
+  const statusLabel = status === 'rejected'
+    ? '已拒绝'
+    : status === 'approved'
+      ? grant === 'add_subordinate'
+        ? '已批准并加入队员'
+        : grant === 'add_consultant'
+          ? '已批准并加入顾问'
+          : '已批准（仅本次）'
+      : '待人工审批'
+  return (
+    <div className={`delegate-card delegate-card-borrow${isEdit ? ' is-edit' : ''}${isRejected ? ' is-rejected' : ''}`}>
+      <div className="delegate-card-head">
+        <span className="delegate-card-icon">
+          {isEdit ? <FileEdit size={12} aria-hidden="true" /> : status === 'approved' ? <ShieldCheck size={12} aria-hidden="true" /> : <Lock size={12} aria-hidden="true" />}
+        </span>
+        <span className="delegate-card-tag">借调</span>
+        <span className="delegate-card-to">{to}</span>
+        <span className="borrow-card-mode-pill">{isEdit ? '可改代码' : '只读'}</span>
+        {reason ? <span className="delegate-card-reason">· {reason}</span> : null}
+        <span className={`proto-live-status status-${isRejected ? 'failed' : status === 'approved' ? 'done' : 'queued'}`}>
+          {statusLabel}
+        </span>
+        {(onEnter || onSplit) && (
+          <span className="proto-live-actions">
+            {onEnter && <button type="button" className="council-card-open" onClick={onEnter}>进入</button>}
+            {onSplit && <button type="button" className="council-card-open" onClick={onSplit}>分屏</button>}
+          </span>
+        )}
+      </div>
+      <details className="delegate-card-body">
+        <summary>
+          <ChevronRight size={12} className="protocol-card-caret" aria-hidden="true" />
+          <span className="delegate-card-summary-label">借调指令</span>
           {excerpt ? <span className="delegate-card-excerpt">{excerpt}</span> : null}
         </summary>
         <pre>{body || '（无内容）'}</pre>

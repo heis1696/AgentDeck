@@ -9,6 +9,7 @@ import type { RuleScope, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, Wor
 import type { AgentRevisionRecord, WorkerReviewRecord, WorkerReviewSummary } from './team-evolution'
 import type { InnerCouncilRecord } from './inner-council'
 import type { ConsultConfirmResolution, ConsultRecord, PendingConsultBatch } from './consult'
+import type { BorrowApprovalResolution, BorrowRecord, PendingBorrowBatch } from './borrow'
 import type {
   FamilyNoteAddInput,
   FamilyNoteDeleteInput,
@@ -650,6 +651,16 @@ export interface AgentDeckApi {
     onDeleted: (cb: (consultId: string) => void) => () => void
     onConfirmRequest: (cb: (batch: PendingConsultBatch) => void) => () => void
     onConfirmClosed: (cb: (batchId: string) => void) => () => void
+  }
+  borrows?: {
+    list: (parentTaskId?: string) => Promise<BorrowRecord[]>
+    get: (borrowId: string) => Promise<BorrowRecord | null>
+    listPending: () => Promise<PendingBorrowBatch[]>
+    resolveApproval: (resolution: BorrowApprovalResolution) => Promise<{ ok: boolean; error?: string }>
+    onUpdated: (cb: (record: BorrowRecord) => void) => () => void
+    onDeleted: (cb: (borrowId: string) => void) => () => void
+    onApprovalRequest: (cb: (batch: PendingBorrowBatch) => void) => () => void
+    onApprovalClosed: (cb: (batchId: string) => void) => () => void
   }
   automations: {
     list: () => Promise<Automation[]>

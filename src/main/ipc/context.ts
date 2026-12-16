@@ -19,6 +19,7 @@ import type { QuotaWidgetController } from '../quota-widget'
 import type { AgentRevisionStore, TeamEvolutionService, WorkerReviewStore } from '../team-evolution'
 import type { InnerCouncilService } from '../inner-council'
 import type { ConsultService } from '../consult-service'
+import type { BorrowService } from '../borrow-service'
 import type { FamilyNoteStore } from '../family-notes'
 import type { GitWorkbenchService } from '../git-ui'
 
@@ -57,6 +58,8 @@ export interface IpcContext {
   readonly innerCouncil?: InnerCouncilService
   /** Optional 1v1 specialist consult orchestrator (explicit Agent.consultants + confirm countdown + read-only child tasks). */
   readonly consultService?: ConsultService
+  /** Optional borrow-worker manual approval orchestrator (cross-roster readonly/edit requests). */
+  readonly borrowService?: BorrowService
   /** Optional family-notes store (family-notes:* IPC；轻量 IPC fixture 可省略) */
   readonly familyNoteStore?: FamilyNoteStore
   readonly gitWorkbench?: GitWorkbenchService

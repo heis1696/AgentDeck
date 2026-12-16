@@ -2,6 +2,8 @@ import { AGENT_THINKING_VALUES, BACKEND_IDS, CHAT_PALETTES, CONCURRENCY_MAX, CON
 import type { GoalCheckpointInput, GoalCreateInput, GoalEvolveInput, IssueCreateInput, IssueForkInput, IssueTransferInput, IssueUpdatePatch, PendingFollowUpAddInput, SendFollowUpNowInput, TaskCreateInput } from '../shared/contracts'
 import type { FamilyNoteAddInput, FamilyNoteDeleteInput, FamilyNoteToggleLockInput, FamilyNoteUpdateInput } from '../shared/family'
 import { CONSULT_MODES, MAX_CONSULT_CONFIRM_SECONDS, MIN_CONSULT_CONFIRM_SECONDS } from '../shared/consult'
+import { INNER_COUNCIL_MAX_MEMBERS_MAX, INNER_COUNCIL_MAX_MEMBERS_MIN } from '../shared/inner-council'
+import { MAX_BORROWS_PER_TASK_LIMIT } from '../shared/borrow'
 import type { Agent } from './agents'
 import type { ApiPreset } from './presets'
 
@@ -13,7 +15,7 @@ const backendIds = new Set<string>(BACKEND_IDS)
 const thinkingLevels = new Set<string>(THINKING_LEVELS)
 const agentThinkingValues = new Set<string>(AGENT_THINKING_VALUES)
 const thinkingSources = new Set<string>(THINKING_SOURCES)
-const settingsKeys = new Set<keyof AppSettings>(['theme', 'uiFontSize', 'chatPalette', 'zcodePath', 'dshPath', 'nodePath', 'concurrency', 'notifyOnDone', 'mode', 'workerConcurrency', 'sharedDir', 'turnIdleTimeoutMs', 'permissionTimeoutMs', 'triageTimeoutMs', 'maxRetryAttempts', 'retryBackoffMs', 'maxHandoffChain', 'delegateMaxRounds', 'delegateMaxTotalRounds', 'delegateMaxDepth', 'doomLoopThreshold', 'worktreeMaxAgeDays', 'autoMergeToBase', 'consultMode', 'consultConfirmSeconds', 'maxConsultsPerTask', 'consultEnabled', 'maxGlobalClonesPerLeader', 'maxWorkspaceClonesPerLeader', 'maxCouncilsPerTask', 'updateFeedUrl'])
+const settingsKeys = new Set<keyof AppSettings>(['theme', 'uiFontSize', 'chatPalette', 'zcodePath', 'dshPath', 'nodePath', 'concurrency', 'notifyOnDone', 'mode', 'workerConcurrency', 'sharedDir', 'turnIdleTimeoutMs', 'permissionTimeoutMs', 'triageTimeoutMs', 'maxRetryAttempts', 'retryBackoffMs', 'maxHandoffChain', 'delegateMaxRounds', 'delegateMaxTotalRounds', 'delegateMaxDepth', 'doomLoopThreshold', 'worktreeMaxAgeDays', 'autoMergeToBase', 'consultMode', 'consultConfirmSeconds', 'maxConsultsPerTask', 'consultEnabled', 'maxGlobalClonesPerLeader', 'maxWorkspaceClonesPerLeader', 'maxCouncilsPerTask', 'maxCouncilMembers', 'borrowEnabled', 'maxBorrowsPerTask', 'updateFeedUrl'])
 
 /** 调优参数的合法区间：越界直接拒绝，防止手滑值把看门狗/预算打穿 */
 const settingsIntRanges: Partial<Record<keyof AppSettings, [min: number, max: number]>> = {
@@ -33,7 +35,9 @@ const settingsIntRanges: Partial<Record<keyof AppSettings, [min: number, max: nu
   maxConsultsPerTask: [0, 10],
   maxGlobalClonesPerLeader: [0, 30],
   maxWorkspaceClonesPerLeader: [0, 20],
-  maxCouncilsPerTask: [0, 10]
+  maxCouncilsPerTask: [0, 10],
+  maxCouncilMembers: [INNER_COUNCIL_MAX_MEMBERS_MIN, INNER_COUNCIL_MAX_MEMBERS_MAX],
+  maxBorrowsPerTask: [0, MAX_BORROWS_PER_TASK_LIMIT]
 }
 
 /** IPC 入参边界校验（抛错版，与 persistence.isJsonObject 的布尔守卫不是同义谓词）：
@@ -431,6 +435,7 @@ export function parseSettingsPatch(value: unknown): Partial<AppSettings> {
   if (input.autoMergeToBase !== undefined && typeof input.autoMergeToBase !== 'boolean') throw new Error('autoMergeToBase 必须是布尔值')
   if (input.consultMode !== undefined && !(CONSULT_MODES as readonly string[]).includes(String(input.consultMode))) throw new Error('consultMode 无效')
   if (input.consultEnabled !== undefined && typeof input.consultEnabled !== 'boolean') throw new Error('consultEnabled 必须是布尔值')
+  if (input.borrowEnabled !== undefined && typeof input.borrowEnabled !== 'boolean') throw new Error('borrowEnabled 必须是布尔值')
   return input as Partial<AppSettings>
 }
 

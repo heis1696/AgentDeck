@@ -268,6 +268,32 @@ const api: AgentDeckApi = {
       return () => ipcRenderer.removeListener('consults:confirm-closed', h)
     }
   },
+  borrows: {
+    list: (parentTaskId?: string): Promise<import('../shared/borrow').BorrowRecord[]> => invoke('borrows:list', parentTaskId),
+    get: (borrowId: string): Promise<import('../shared/borrow').BorrowRecord | null> => invoke('borrows:get', borrowId),
+    listPending: (): Promise<import('../shared/borrow').PendingBorrowBatch[]> => invoke('borrows:approval-pending'),
+    resolveApproval: (resolution: import('../shared/borrow').BorrowApprovalResolution) => invoke('borrows:approval-resolve', resolution) as Promise<{ ok: boolean; error?: string }>,
+    onUpdated: (cb: (record: import('../shared/borrow').BorrowRecord) => void) => {
+      const h = (_e: unknown, record: import('../shared/borrow').BorrowRecord) => cb(record)
+      ipcRenderer.on('borrows:updated', h)
+      return () => ipcRenderer.removeListener('borrows:updated', h)
+    },
+    onDeleted: (cb: (borrowId: string) => void) => {
+      const h = (_e: unknown, borrowId: string) => cb(borrowId)
+      ipcRenderer.on('borrows:deleted', h)
+      return () => ipcRenderer.removeListener('borrows:deleted', h)
+    },
+    onApprovalRequest: (cb: (batch: import('../shared/borrow').PendingBorrowBatch) => void) => {
+      const h = (_e: unknown, batch: import('../shared/borrow').PendingBorrowBatch) => cb(batch)
+      ipcRenderer.on('borrows:approval-request', h)
+      return () => ipcRenderer.removeListener('borrows:approval-request', h)
+    },
+    onApprovalClosed: (cb: (batchId: string) => void) => {
+      const h = (_e: unknown, batchId: string) => cb(batchId)
+      ipcRenderer.on('borrows:approval-closed', h)
+      return () => ipcRenderer.removeListener('borrows:approval-closed', h)
+    }
+  },
   automations: {
     list: (): Promise<Automation[]> => invoke('automations:list'),
     create: (input: Omit<Automation, 'id' | 'createdAt' | 'lastRunAt' | 'nextRunAt'>): Promise<Automation> => invoke('automations:create', input),

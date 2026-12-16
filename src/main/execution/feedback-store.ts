@@ -3,11 +3,12 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { FeedbackBoundaryChannel, ThinkingLevel } from '../../shared/types'
+import type { BorrowCall } from '../../shared/borrow'
 import type { RelayConclusionInput } from '../../shared/family'
 import type { ConsultCall, ContinueCall, InvestigateCall, ReviewCall, RoundNote } from '../delegate'
 import type { McpActiveReportEntry } from '../mcp-delegation-server'
 
-export type FeedbackReportKind = 'delegate' | 'consult' | 'council' | 'investigate'
+export type FeedbackReportKind = 'delegate' | 'consult' | 'council' | 'investigate' | 'borrow'
 export type ReportCopyLocation = 'repo' | 'userdata'
 
 /** 统一回灌报告载体（四通道共源：派单 / 咨询 / 脑内会议 / 只读调查） */
@@ -51,6 +52,8 @@ export type FeedbackNoticeKind =
   | 'investigate_pending'
   | 'investigate_failed'
   | 'consult_skipped'
+  | 'borrow_rejected'
+  | 'borrow_info'
   | 'warning'
   | 'info'
 
@@ -164,6 +167,19 @@ export interface RegisterInvestigateReportInput {
   copyLocation?: ReportCopyLocation
 }
 
+export interface RegisterBorrowReportInput {
+  sourceTaskId: string
+  sourceRunId?: string
+  borrowId?: string
+  title: string
+  worker: string
+  status: string
+  fullText: string
+  copyPath?: string
+  copyAbsPath?: string
+  copyLocation?: ReportCopyLocation
+}
+
 /**
  * Run 级统一回灌报告索引：
  * - 一张统一可读索引（reportsById + delegateBySeq）：本 Run 内登记的全部报告均持续可读；
@@ -181,6 +197,7 @@ export class FeedbackRegistry {
   private nextConsultNum = 1
   private nextCouncilNum = 1
   private nextInvestigateNum = 1
+  private nextBorrowNum = 1
 
   /** 登记一轮派单报告；默认刷新当前派单审核窗口，同时保留历史派单全文可读 */
   registerDelegateBatch(
@@ -346,6 +363,30 @@ export class FeedbackRegistry {
     return report
   }
 
+  /** 登记编外借调报告（短别名 brw_<n>；绝不触动派单审核窗口） */
+  registerBorrowReport(input: RegisterBorrowReportInput): FeedbackReport {
+    const num = this.nextBorrowNum++
+    const reportId = `brw_${num}`
+    const report: FeedbackReport = {
+      reportId,
+      kind: 'borrow',
+      sourceTaskId: input.sourceTaskId,
+      ...(input.sourceRunId ? { sourceRunId: input.sourceRunId } : {}),
+      ...(input.borrowId ? { groupId: input.borrowId } : {}),
+      title: input.title,
+      worker: input.worker,
+      status: input.status,
+      fullText: input.fullText,
+      ...(input.copyPath ? { copyPath: input.copyPath } : {}),
+      ...(input.copyAbsPath ? { copyAbsPath: input.copyAbsPath } : {}),
+      ...(input.copyLocation ? { copyLocation: input.copyLocation } : {}),
+      reviewable: false,
+      createdAt: Date.now()
+    }
+    this.reportsById.set(reportId, report)
+    return report
+  }
+
   getByReportId(reportId: string): FeedbackReport | undefined {
     return this.reportsById.get(reportId)
   }
@@ -449,6 +490,7 @@ export class FeedbackRegistry {
     this.nextConsultNum = 1
     this.nextCouncilNum = 1
     this.nextInvestigateNum = 1
+    this.nextBorrowNum = 1
   }
 }
 
@@ -459,6 +501,7 @@ export interface TurnActionInbox {
   roundNotes: RoundNote[]
   consults: ConsultCall[]
   investigates: InvestigateCall[]
+  borrows: BorrowCall[]
   handoff: ContinueCall | null
   councils: string[]
   relayConclusion: RelayConclusionInput | null
@@ -469,6 +512,7 @@ export interface RunFeedbackBudget {
   investigationCount: number
   consultRounds: number
   councilCount: number
+  borrowCount: number
   feedbackTurns: number
 }
 
@@ -502,6 +546,7 @@ export function createTurnActionInbox(): TurnActionInbox {
     roundNotes: [],
     consults: [],
     investigates: [],
+    borrows: [],
     handoff: null,
     councils: [],
     relayConclusion: null
@@ -514,6 +559,7 @@ export function createRunFeedbackBudget(): RunFeedbackBudget {
     investigationCount: 0,
     consultRounds: 0,
     councilCount: 0,
+    borrowCount: 0,
     feedbackTurns: 0
   }
 }
@@ -541,6 +587,7 @@ export function drainTurnActionInbox(inbox: TurnActionInbox): {
   roundNotes: RoundNote[]
   consults: ConsultCall[]
   investigates: InvestigateCall[]
+  borrows: BorrowCall[]
   handoff: ContinueCall | null
 } {
   const snapshot = {
@@ -548,12 +595,14 @@ export function drainTurnActionInbox(inbox: TurnActionInbox): {
     roundNotes: [...inbox.roundNotes],
     consults: [...inbox.consults],
     investigates: [...inbox.investigates],
+    borrows: [...inbox.borrows],
     handoff: inbox.handoff
   }
   inbox.reviews = []
   inbox.roundNotes = []
   inbox.consults = []
   inbox.investigates = []
+  inbox.borrows = []
   inbox.handoff = null
   inbox.relayConclusion = null
   return snapshot
@@ -578,6 +627,12 @@ export function drainConsultInbox(inbox: TurnActionInbox): ConsultCall[] {
 export function drainInvestigateInbox(inbox: TurnActionInbox): InvestigateCall[] {
   const out = [...inbox.investigates]
   inbox.investigates = []
+  return out
+}
+
+export function drainBorrowInbox(inbox: TurnActionInbox): BorrowCall[] {
+  const out = [...inbox.borrows]
+  inbox.borrows = []
   return out
 }
 
@@ -636,7 +691,8 @@ const KIND_TITLE_LABEL: Record<FeedbackReportKind, string> = {
   delegate: '队员报告',
   consult: '专项咨询回复',
   council: '脑内会议发言',
-  investigate: '只读调查报告'
+  investigate: '只读调查报告',
+  borrow: '编外借调报告'
 }
 
 /** 生成统一无损报告副本 Markdown（文件头带完整身份元信息，正文零截断原样落盘） */

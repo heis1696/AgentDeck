@@ -6,7 +6,7 @@
 // - 派单超界绝不切片原文；
 // - 三步整批预算分配（① 预留元信息与协议 → ② 非派单公平分预览 → ③ 剩余额度短优先升级全文）+ 自动拆批 + 组装后 8k/12k 硬顶复核。
 
-export type FeedbackReportKind = 'delegate' | 'consult' | 'council' | 'investigate'
+export type FeedbackReportKind = 'delegate' | 'consult' | 'council' | 'investigate' | 'borrow'
 export type BudgetItemRenderMode = 'full' | 'preview' | 'omitted' | 'summary'
 
 /** 单批报告正文硬顶（码点） */
@@ -25,7 +25,8 @@ export const FEEDBACK_INLINE_MAX_CP: Readonly<Record<FeedbackReportKind, number>
   delegate: 2_000,
   consult: 4_000,
   investigate: 3_500,
-  council: 2_000
+  council: 2_000,
+  borrow: 3_500
 }
 
 /** 协议字面量破坏正则（与 delegate.ts 同源：七类标记开/闭、围栏、系统头、三级标题） */

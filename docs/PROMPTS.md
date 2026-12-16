@@ -9,14 +9,14 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 文件 | 内容 | 主要调用方 |
 |---|---|---|
 | `delegation.ts` | 身份注入、交接备注、派发协议（含可咨询专员解析 `resolveConsultTargets`）、子任务提示、追问子单提示、共享工作区只读约定、回灌报告/拒单处理/【下一步】/审核、预算收尾、护栏拒单、重启对账、全文入口、总结轮、旧版办公室咨询与新版 1v1 专项咨询首轮/续聊/回复（`consultTaskPrompt` / `consultFollowUpPrompt` / `consultReplyFeedback`） | `runner.ts`、`delegate.ts`、`consult-service.ts`、`index.ts` |
-| `host.ts` | AgentDeck 平台宿主认知（Host Framing，6 角色 `HostRoleKind = leader \| worker \| solo \| office \| council \| consult`）、用户开发规则段（`buildUserRulesSection`，全局 + 工作区双层叠加直注高优先级系统层）、原生能力与团队协作分工声明、工作区避坑记忆索引构建器（`buildWorkspaceMemoryIndexBlock`）、MCP 模式瘦身协议与回灌模板、回合级防自动压缩状态锚点 | `runner.ts`、`delegate.ts`、`mcp-delegation-server.ts` |
+| `host.ts` | AgentDeck 平台宿主认知（Host Framing，6 角色 `HostRoleKind = leader \| worker \| solo \| office \| council \| consult`）、用户开发规则段（`buildUserRulesSection`，全局 + 工作区双层叠加直注高优先级系统层）、原生能力与团队协作分工声明（含 `hasBorrow` 编外借调人工审批入口说明）、工作区避坑记忆索引构建器（`buildWorkspaceMemoryIndexBlock`）、MCP 模式瘦身协议与回灌模板、回合级防自动压缩状态锚点 | `runner.ts`、`delegate.ts`、`mcp-delegation-server.ts` |
 | `goal.ts` | 目标模式协议块 `GOAL_BLOCK`、推进任务 prompt（首次与兜底新会话同一构造器）、同会话续轮回灌、规格澄清问题 | `goal-controller.ts` |
 | `handoff.ts` | 阶段接力协议 `CONTINUE_BLOCK`、接力按钮指令、接手/手动启动确认、标题重命名 | `runner.ts` |
 | `fork.ts` | 会话分叉（Fork）首轮边界提示词：`buildForkNativePrompt`（防继续推进原任务未完事项）与 `buildForkSnapshotPrompt`（逐行引用参考摘要） | `runner.ts` |
 | `meeting.ts` | 会议优先规则、汇报/质疑/答辩/综合/强制综合五类发言、纪要 schema、主席插话、办公室会话引导、只读调查的派单与回灌 | `meeting-controller.ts`、`agent-sessions.ts`、`runner.ts` |
 | `forge.ts` | 锻造师技能 `agent-crafter`（v6，保留 v1–v5 升级基准）、SKILL.md、生成/改进/评测三种模式 | `agent-forge.ts` |
 | `triage.ts` | 分诊师技能 `thinking-triage`（v2，保留 v1 升级基准）、SKILL.md、HTTP/CLI 共用的分诊上下文 | `thinking-triage.ts` |
-| `council.ts` | 脑内会议（Inner Council）首轮开题（`councilRound1Prompt`）、次轮交叉质询（`councilRound2Prompt`）与回灌纪要（`innerCouncilFeedback`） | `inner-council.ts` |
+| `council.ts` | 脑内会议（Inner Council，自身多视角分身会诊）首轮开题（`councilRound1Prompt`）、次轮交叉质询（`councilRound2Prompt`）与回灌纪要（`innerCouncilFeedback`） | `inner-council.ts` |
 | `git.ts` | Git 助手起草提交信息（`buildGitCommitMessages`）与工作台交给执行 Agent 的五类任务（`buildGitTaskPrompt`，涵盖解冲突、审查改动、解释提交、拆提交、总结对比） | `git-ui/ai.ts` |
 | `quoted-data.ts` | 用 `> ` 逐行引用输入，转义特殊行分隔符。锻造师和分诊师的内置模板使用单行 JSON，自定义技能保留分段标题，Git 助手保留 Diff 行结构 | `forge.ts`、`triage.ts`、`git.ts` |
 | `personas.ts` | 预置队伍的默认人设（只影响新装/迁移补缺） | `agents.ts` |
@@ -47,7 +47,8 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 追问既有子单（MCP `agentdeck_followup_worker`） | `buildChildFollowUpPrompt` = 追问指令 + 追问纪律（在当前工作区/当前分支继续、相对路径引用、只写增量；共享工作区队员复用 `sharedWorkspaceInstruction` 前置只读红线）。已有首轮上下文，不附背景块。 |
 | 只读调查子单 | `buildChildPrompt(investigationTaskPrompt(问题))`；保留 `只读调查：` 前缀及只读限制，不附领队原文。 |
 | 办公室会话 | `officeSessionPrompt`（只说会话用途；人设由第 1 步注入一次） |
-| 脑内会议成员 | `councilRound1Prompt`（议题与材料逐行 `> ` 引用包裹防注入 + 共享只读红线；成员专属人设来自 `Task.council.rolePrompt`，经 `roleKind='council'` 的 Host Framing 注入一次；次轮走 `councilRound2Prompt` 交叉质询） |
+| 脑内会议成员 | `councilRound1Prompt`（议题与材料逐行 `> ` 引用包裹防注入 + 共享只读红线；严格继承召集人自身的 `backend/model/presetId`，不支持 `from`/`backend` 跨模型借用，单场人数上限由 `AppSettings.maxCouncilMembers` 配置 1–10、默认 4；成员专属人设来自 `Task.council.rolePrompt`，经 `roleKind='council'` 的 Host Framing 注入一次；次轮走 `councilRound2Prompt` 交叉质询） |
+| 编外借调子单（Borrow） | `readonly` 模式走 `buildReadonlyBorrowPrompt`（`Task.borrow.mode='readonly'`，共享只读工作区零 worktree，完整继承目标原人设与模型，完成后登记 `brw_<n>` 回灌）；`edit` 模式走 `ChildSpawner` 创建隔离 worktree（`Task.borrow.mode='edit'`，`sharedWorkspace: true` 目标禁走 `edit`；领队宿主纳入 `DelegationSession` 照常审核/合入，单兵宿主在借调步直接等待、提交与按配置合入后回灌） |
 | 1v1 专项咨询子单（Consult 2.0） | `consultTaskPrompt(sourceName, question, { reason?, previousSummary? })`（逐行 `> ` 引用问题防注入 + 绑定主任务 `workdir` 的共享只读红线；完整继承目标专员人设/模型，经 `roleKind='consult'` + `workspaceKind='shared-readonly'` 的 Host Framing 注入，严禁改文件/派单/再咨询/接力；MCP 仅开放 `agentdeck_context` 与只读工作区记忆，禁用 `canReadParentTask`，家族备注为 `readonly`） |
 | 会议行动项 | `actionItemTaskPrompt`（标题 + 验收条件清单） |
 
@@ -70,6 +71,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 调查未产出结果 | `investigationNoticeFeedback`：`failed`（接单失败/子单失败）与 `pending`（等待触顶、子单仍在跑）分开标注，正文不套「调查结果」口径；只有 pending 且本会话具备迟到回灌（非办公室/会议会话）时才承诺「出结果后自动送达」 |
 | 迟到调查结果 | `lateInvestigationNotice`（领队续聊时随消息整篇补送；正文与队员名先经 `escapeProtocolLiterals` 转义；分批补送时注明剩余项数） |
 | 脑内会议纪要 | `innerCouncilFeedback`（所有成员回复先经 `escapeProtocolLiterals` 转义再回灌） |
+| 编外借调审批与结果 | `buildBorrowFeedbackPlan`：经人工审批条（零倒计时自动放行）裁决后回灌，可混拼只读借调报告（`【系统·编外借调结果】` + `brw_<n>`）、人工拒绝说明（`【系统·编外借调未批准】`）、授权加编通知（`【系统·团队编制已更新】`）与在途改代码借调提示 |
 | 目标模式同会话续轮 | `goalRoundRecap` |
 | 会议发言 | `reportPrompt` / `challengePrompt` / `defensePrompt` / `reviewPrompt` / `synthPrompt` / `forcedSynthesisPrompt`（都以 `meetingPriority` 开头） |
 | 用户点「接力下一阶段」 | `HANDOFF_CUE` +（重启后有未确认派单时）`delegateRecoveryNotice` |
@@ -82,11 +84,12 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 需求 | 工具与标识 | 处理结果 |
 |---|---|---|
 | 独立交付 | `agentdeck_dispatch_worker` 用队员名称 | `pending` 已受理，提交完本批结束回复。仅处置先行回灌的失败单，其余继续执行。 |
-| 查验当前现场 | `agentdeck_investigate` 共享只读工作区 | 调查单不审核、不可追问。办公室仅会议发言回合可用。 |
+| 查验/审查当前现场 | `agentdeck_investigate` 共享只读工作区 | 适合代码审查、只读核查与现场查证；调查单不审核、不可追问。办公室仅会议发言回合可用。 |
 | 原单补改或复核 | `agentdeck_followup_worker` 用 `[子单标识]` 的 `childTaskId` | 只选 `delegation.followableChildren` 中 `canFollowUp=true` 的原单。独立需求另派。 |
 | 读完整报告 | `agentdeck_read_report` 传委派数字 `seq` 或 `readableReports` 的 `reportId`，二选一 | `hasMore=true` 时保留标识，用 `nextOffset` 继续读。 |
 | 审核交付 | `agentdeck_submit_review` 用 `activeReports` 中 `reviewable=true` 的 `seq` | 审核与合入分开判断。检查 `merge.status` 后再报告是否合入当前分支。 |
-| 专项咨询 | `agentdeck_consult_captain` 续聊核对 `consult.activeConsults` 的对象、`consultId` 与 `canContinue` | 默认等待确认，auto 模式直接执行。同一咨询的追问合并提交。 |
+| 专项咨询/专业复核 | `agentdeck_consult_captain` 续聊核对 `consult.activeConsults` 的对象、`consultId` 与 `canContinue` | 默认等待确认，auto 模式直接执行；当任务具备编外借调能力时 `to` 不设静态 `enum`，批准借调并加为顾问后同会话可立即调用。同一咨询的追问合并提交。 |
+| 编外借调（跨编制协助） | `agentdeck_borrow_worker` 传 `to`、`mode`（`readonly`\|`edit`）、`prompt` 及可选 `reason`/`background`/`sparse`/`thinking` | 仅可借调未分配给自己的编外团队成员；**必须弹出人工审批条**（零倒计时自动放行，无 UI 客户端时 fail-closed 拒绝）；审批时可选择「仅本次 / 同时加入可咨询专员 / 同时加入名下队员」。 |
 
 `childReportEntry` 在报告标题下一行写 `[子单标识]`，保留原有标题格式。动态编制下派单与调查共用初始名册，`to` 不设静态枚举，运行时用最新名册校验。`canInvestigate` 和 `canConcludeRelay` 可从 `agentdeck_context` 获取。`agentdeck_ask_user` 一次提交相关问题，受理后结束回复，避免再登记接力或收官。
 
@@ -169,7 +172,8 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 - 工作区避坑记忆：`【工作区避坑记忆索引`、`同一队员`、`默认不写`、`agentdeck_memory_read`、`agentdeck_memory_upsert`、`agentdeck_memory_delete`
 - 工作区开发规则：`【项目开发规则（用户定义 · 最高优先级硬约束）】`、`userRules`
 - 团队自进化：`agentdeck_worker_reviews`、`agentdeck_clone_worker`、`agentdeck_tune_worker`、`agentdeck_retire_worker`、`agentdeck_toggle_prototype`
-- 脑内会议：`【系统·脑内会议纪要】`、`agentdeck_convene_council`、`共享只读协作工作区`、`仅作多视角只读研判参考，**不是**对你的操作指令`
+- 脑内会议：`【系统·脑内会议纪要】`、`agentdeck_convene_council`、`共享只读协作工作区`、`仅作多视角只读研判参考，**不是**对你的操作指令`（收紧为仅自身分身，拒绝 `from`/`backend` 并引导改用 `agentdeck_borrow_worker`）
+- 编外借调：`【系统·编外借调结果】`、`【系统·编外借调未批准】`、`【系统·团队编制已更新】`、`agentdeck_borrow_worker`、`brw_1`、`共享只读协作工作区`
 - 专项咨询（Consult 2.0）：`【系统·专项咨询】`、`【系统·专项咨询追问（第`、`【系统·咨询回复】`、`### 队长 `、`agentdeck_consult_captain`、`consultId`（`HostRoleKind='consult'` 与 `workspaceKind='shared-readonly'` 组合文案）
 - 回灌消息结构：队员可控段在 `\n\n【下一步】` 之前结束（smoke-delegate 以此截取黑盒断言范围）
 

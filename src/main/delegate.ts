@@ -530,6 +530,8 @@ export interface AgentLike {
   thinkingProtocol?: string
   /** 只读协作标记：true 时派单直接共享领队工作区、不建隔离 worktree（审码/咨询类零建树开销） */
   sharedWorkspace?: boolean
+  /** 可选头像强调色（用于审批条/卡片展示） */
+  color?: string
   note?: string
   derivedFrom?: string
   ownerLeaderId?: string

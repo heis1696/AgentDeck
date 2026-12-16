@@ -42,6 +42,7 @@ export interface HostFramingInput {
   hasAskUser?: boolean
   hasInvestigation?: boolean
   hasInnerCouncil?: boolean
+  hasBorrow?: boolean
   userRules?: ReadonlyArray<Pick<EffectiveWorkspaceRule, 'scope' | 'title' | 'content'>>
   /** true（默认）时把【你的身份】人设并入本块（适合原生 systemPrompt 层与 MCP initialize.instructions）；
    *  false 时跳过人设，由 buildAgentPrompt 在首条消息注入，避免双份人设。 */
@@ -239,12 +240,12 @@ export function buildHostFraming(input: HostFramingInput): string {
       const rosterBrief = subs.map((sub) => `${sub.name}${sub.sharedWorkspace ? '（只读共享）' : ''}`).join('、')
       toolLines.push(`- 初始队员有${rosterBrief}。${maxRounds ? `委派上限 ${maxRounds} 轮。` : ''}名单变化后查 \`agentdeck_context\`。`)
       toolLines.push('- 独立交付用 `agentdeck_dispatch_worker`，可向同一队员并行派发不同子单。pending 已受理。本批派完结束回复，不轮询。失败单会先行回灌，其余在途单继续执行。')
-      if (input.hasInvestigation !== false) toolLines.push('- 只读核查现场用 `agentdeck_investigate`，不修改文件、不审核、不追问。')
+      if (input.hasInvestigation !== false) toolLines.push('- 只读核查或代码审查现场用 `agentdeck_investigate`，不修改文件、不审核、不追问。')
       toolLines.push('- 原单补改用 `agentdeck_followup_worker`，仅选 canFollowUp=true 的 childTaskId。保留 fail 的废弃单集成时会自动跳过合入。返工后重新审核。')
       toolLines.push('- 按需用 `agentdeck_read_report` 读全文，再用 `agentdeck_submit_review` 审核本批可审核的 done 子单。可选用 `agentdeck_record_round` 记录评估。')
     }
     if (peers.length > 0) {
-      toolLines.push(`- 需要 1v1 专业意见时调用 \`agentdeck_consult_captain\`，对象有${peers.map((peer) => peer.name).join('、')}。续聊须核对 consultId 和对象。受理后结束回复等回灌。`)
+      toolLines.push(`- 需要 1v1 专业意见或复核时调用 \`agentdeck_consult_captain\`，对象有${peers.map((peer) => peer.name).join('、')}。续聊须核对 consultId 和对象。受理后结束回复等回灌。`)
     }
     if (canHandoff && roleKind !== 'worker' && roleKind !== 'office' && roleKind !== 'council' && roleKind !== 'consult') {
       toolLines.push('- 分阶段长任务到达明确阶段边界、需要硬切新会话推进下一阶段时，调用 `agentdeck_handoff_phase` 登记自包含简报。')
@@ -267,7 +268,10 @@ export function buildHostFraming(input: HostFramingInput): string {
       }
     }
     if ((roleKind === 'leader' || roleKind === 'solo') && hasInnerCouncil) {
-      toolLines.push('- 高不确定性决策需要多视角研判时调用 `agentdeck_convene_council`。参会者看不到原任务，写清待决问题、约束和文件路径。同回合不派单，受理后结束回复等纪要。')
+      toolLines.push('- 需要自己分裂为多个独立立场进行只读多视角研判或自我红队挑刺时调用 `agentdeck_convene_council`（仅继承你自身的模型，不借编外人员；单场人数上限查 `agentdeck_context`）。分身看不到原任务，写清待决问题、约束和文件路径。同回合不派单，受理后结束回复等纪要。')
+    }
+    if ((roleKind === 'leader' || roleKind === 'solo') && input.hasBorrow) {
+      toolLines.push('- 名下队员缺少所需专长时，可调用 `agentdeck_borrow_worker` 申请借用编外团队成员（可借调名单与剩余次数查 `agentdeck_context.borrow`）；支持 `readonly`（只读审码/调研）与 `edit`（隔离 worktree 改代码），每次均须用户人工审批放行，受理后结束回复等待审批与回灌。')
     }
     if (roleKind === 'leader' && hasTeamEvolution) {
       toolLines.push('- 用 `agentdeck_worker_reviews` 复盘，`agentdeck_clone_worker` 派生专职队员。仅可用 `agentdeck_tune_worker` / `agentdeck_retire_worker` 调整或退役未锁定分身。通用原型须有全局替代者才可用 `agentdeck_toggle_prototype` 停用。')
@@ -331,9 +335,9 @@ export function buildMcpDelegationBlock(
     .join('\n')
   const peers = opts.consultEnabled === false ? [] : resolveConsultPeers(agent, team, subs, opts.explicitConsultantsOnly)
   const consultSection = peers.length
-    ? `\n- 只需专业意见时调用 \`agentdeck_consult_captain\`，可选${peers.map((peer) => peer.name).join('、')}。受理后结束回复等回灌。`
+    ? `\n- 只需专业意见或复核时调用 \`agentdeck_consult_captain\`，可选${peers.map((peer) => peer.name).join('、')}。受理后结束回复等回灌。`
     : ''
-  const investigation = opts.hasInvestigation === false ? '' : '\n- 只读核查当前工作区或未提交改动用 `agentdeck_investigate`。调查结果不审核，调查单不可追问。'
+  const investigation = opts.hasInvestigation === false ? '' : '\n- 只读核查或代码审查当前工作区及未提交改动用 `agentdeck_investigate`。调查结果不审核，调查单不可追问。'
 
   return `【你可驱使的队员】
 ${roster}

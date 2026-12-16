@@ -4,6 +4,8 @@ import path from 'node:path'
 import { app } from 'electron'
 import { CHAT_PALETTES, CONCURRENCY_MAX, CONCURRENCY_MIN, DEFAULT_SETTINGS, type AppSettings } from '../shared/types'
 import { CONSULT_MODES, MAX_CONSULT_CONFIRM_SECONDS, MIN_CONSULT_CONFIRM_SECONDS } from '../shared/consult'
+import { INNER_COUNCIL_MAX_MEMBERS_MAX, INNER_COUNCIL_MAX_MEMBERS_MIN } from '../shared/inner-council'
+import { MAX_BORROWS_PER_TASK_LIMIT } from '../shared/borrow'
 import { atomicWriteJson } from './persistence'
 
 const file = () => path.join(app.getPath('userData'), 'settings.json')
@@ -41,6 +43,18 @@ export function loadSettings(): AppSettings {
     }
     if (!Number.isInteger(merged.maxConsultsPerTask) || (merged.maxConsultsPerTask ?? -1) < 0 || (merged.maxConsultsPerTask ?? 0) > 10) {
       merged.maxConsultsPerTask = DEFAULT_SETTINGS.maxConsultsPerTask
+    }
+    if (!Number.isInteger(merged.maxCouncilsPerTask) || (merged.maxCouncilsPerTask ?? -1) < 0 || (merged.maxCouncilsPerTask ?? 0) > 10) {
+      merged.maxCouncilsPerTask = DEFAULT_SETTINGS.maxCouncilsPerTask
+    }
+    if (!Number.isInteger(merged.maxCouncilMembers) || (merged.maxCouncilMembers ?? 0) < INNER_COUNCIL_MAX_MEMBERS_MIN || (merged.maxCouncilMembers ?? 0) > INNER_COUNCIL_MAX_MEMBERS_MAX) {
+      merged.maxCouncilMembers = DEFAULT_SETTINGS.maxCouncilMembers
+    }
+    if (typeof merged.borrowEnabled !== 'boolean') {
+      merged.borrowEnabled = DEFAULT_SETTINGS.borrowEnabled
+    }
+    if (!Number.isInteger(merged.maxBorrowsPerTask) || (merged.maxBorrowsPerTask ?? -1) < 0 || (merged.maxBorrowsPerTask ?? 0) > MAX_BORROWS_PER_TASK_LIMIT) {
+      merged.maxBorrowsPerTask = DEFAULT_SETTINGS.maxBorrowsPerTask
     }
     return merged
   } catch {

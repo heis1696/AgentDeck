@@ -38,7 +38,7 @@ export function meetingPriority(investigators: string[] | null, transport: 'mcp'
         : `- 需要补充证据时，可以让自己的队员做只读调查：<investigate to="队员名" reason="一句话">调查指令（自包含：要查什么、为什么查、查到什么程度）</investigate>。可调查的队员：${investigators.join('、')}。只读调查不算派发工作，系统会派该队员调查并把报告回灌给你，你收到后继续本回合发言。`
       : '- 你名下没有可调查的队员，直接基于已有材料发言。'
   const dailyRule = transport === 'mcp'
-    ? '- 日常协作工具（`agentdeck_dispatch_worker`、`agentdeck_consult_captain`、`agentdeck_submit_review`、`agentdeck_record_round`、`agentdeck_handoff_phase`、`agentdeck_convene_council`）本回合一律不要调用，也不要输出旧版 XML 协议标记。'
+    ? '- 日常协作工具（`agentdeck_dispatch_worker`、`agentdeck_consult_captain`、`agentdeck_submit_review`、`agentdeck_record_round`、`agentdeck_handoff_phase`、`agentdeck_convene_council`、`agentdeck_borrow_worker`）本回合一律不要调用，也不要输出旧版 XML 协议标记。'
     : '- 日常协议标记 <delegate>、<consult>、<round>、<review>、<continue> 本回合一律不要输出。'
   return `【会议优先】本回合是结构化会议发言，会议规则优先于你平时的协议：
 ${dailyRule}

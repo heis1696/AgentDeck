@@ -6,6 +6,7 @@ import { MAX_PENDING_FOLLOWUPS, MAX_PENDING_FOLLOWUP_CONTENT, isTaskEventDurable
 import { normalizeRelayConclusion } from '../shared/family'
 import { isTaskCouncilMeta } from '../shared/inner-council'
 import { isTaskConsultMeta } from '../shared/consult'
+import { isTaskBorrowMeta } from '../shared/borrow'
 import { normalizeUserQuestionRequest } from '../shared/user-question'
 import { executionRecordFromTask } from '../shared/taskflow'
 import { worktreePathKey } from './git'
@@ -37,7 +38,7 @@ const TASK_INDEX_FIELDS = [
   'createdAt', 'startedAt', 'endedAt', 'result', 'error', 'failure', 'attempt',
   'roundsUsed', 'handoff', 'transfer', 'continuesFrom', 'familyId', 'relayConclusion', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked', 'dispatchHold', 'manualStartConfirmedAt', 'backgroundRunning', 'sessionId',
   'gitDiff', 'gitStat', 'gitSnapshot', 'usage', 'eventCount', 'unavailableReason', 'worktree', 'workVersion', 'dedupeKey',
-  'delegateSourceRunId', 'delegateDeliveredAt', 'delegateRejections', 'officeAgentId', 'meetingId', 'meetingTaskRole', 'council', 'consult', 'investigation', 'terminatedRunId', 'pendingQuestion', 'pendingFollowUps'
+  'delegateSourceRunId', 'delegateDeliveredAt', 'delegateRejections', 'officeAgentId', 'meetingId', 'meetingTaskRole', 'council', 'consult', 'borrow', 'investigation', 'terminatedRunId', 'pendingQuestion', 'pendingFollowUps'
 ] as const
 
 /**
@@ -119,6 +120,7 @@ export function migrateTaskRecord(raw: unknown, sourceVersion = 0, now = Date.no
   } else delete out.delegateRejections
   if (out.council !== undefined && !isTaskCouncilMeta(out.council)) delete out.council
   if (out.consult !== undefined && !isTaskConsultMeta(out.consult)) delete out.consult
+  if (out.borrow !== undefined && !isTaskBorrowMeta(out.borrow)) delete out.borrow
   if (out.investigation !== true) delete out.investigation
 
   // 统一家族 ID：只保留合法非空字符串（trim 后仍非空、钳制 160 字符），无效一律删除，
@@ -281,7 +283,7 @@ export type TaskCreateRecord = Pick<Task, 'title' | 'prompt' | 'workdir' | 'back
   'parentTaskId' | 'workerIndex' | 'integration' | 'agentId' | 'thinking' | 'thinkingSource' | 'thinkingReason' | 'skipTriage' | 'handoff' | 'transfer' | 'continuesFrom' | 'forkedFromTaskId' | 'forkedFromIssueId' | 'forkFromSessionId' | 'forkMode' | 'parked' |
   'backgroundRunning' | 'suppressIssue' | 'trigger' | 'issueId' | 'goalId' | 'phaseIndex' |
   'unavailableReason' | 'worktree' | 'workVersion' | 'dedupeKey' | 'delegateSourceRunId' | 'dispatchHold' | 'officeAgentId' |
-  'meetingId' | 'meetingTaskRole' | 'council' | 'consult' | 'investigation' | 'familyId' | 'relayConclusion'>>
+  'meetingId' | 'meetingTaskRole' | 'council' | 'consult' | 'borrow' | 'investigation' | 'familyId' | 'relayConclusion'>>
 
 export interface TaskExpectation {
   status?: TaskStatus | readonly TaskStatus[]
@@ -627,7 +629,7 @@ export class TaskStore {
           const fields = ['parentTaskId', 'workerIndex', 'integration', 'agentId', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'handoff', 'transfer', 'continuesFrom', 'familyId', 'relayConclusion', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked',
             'backgroundRunning', 'suppressIssue', 'trigger', 'issueId', 'goalId', 'phaseIndex',
             'unavailableReason', 'worktree', 'workVersion', 'dedupeKey', 'delegateSourceRunId', 'dispatchHold',
-            'officeAgentId', 'meetingId', 'meetingTaskRole', 'council', 'consult', 'investigation'] as const
+            'officeAgentId', 'meetingId', 'meetingTaskRole', 'council', 'consult', 'borrow', 'investigation'] as const
           for (const field of fields) {
             const value = input[field]
             if (value || typeof value === 'number') Object.assign(task, { [field]: value })

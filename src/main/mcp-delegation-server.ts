@@ -47,8 +47,9 @@ import {
   type WorkspaceMemoryUpsertInput
 } from '../shared/workspace-memory'
 import {
+  DEFAULT_INNER_COUNCIL_MAX_MEMBERS,
   INNER_COUNCIL_CONTEXT_MAX_CHARS,
-  INNER_COUNCIL_MAX_MEMBERS,
+  INNER_COUNCIL_MAX_MEMBERS_MAX,
   INNER_COUNCIL_MAX_ROUNDS,
   INNER_COUNCIL_MEMBER_NAME_MAX_CHARS,
   INNER_COUNCIL_MEMBER_PROMPT_MAX_CHARS,
@@ -58,6 +59,14 @@ import {
   type InnerCouncilRecord,
   type InnerCouncilRequest
 } from '../shared/inner-council'
+import {
+  BORROW_MODES,
+  BORROW_PROMPT_MAX_CHARS,
+  BORROW_REASON_MAX_CHARS,
+  isBorrowMode,
+  type BorrowCall,
+  type BorrowMode
+} from '../shared/borrow'
 import type { AgentLike, ConsultCall, ContinueCall, DelegateCall, InvestigateCall, ReviewCall, RoundNote } from './delegate'
 import type { ReviewMergeOutcome } from './auto-merge'
 import type { LargeRepoHint } from './git'
@@ -65,6 +74,7 @@ import type { HostRoleKind, HostWorkspaceKind } from './prompts/host'
 import { REPORT_INLINE_MAX } from './prompts/delegation'
 import {
   createRunFeedbackState,
+  drainBorrowInbox,
   drainConsultInbox,
   drainCouncilInbox,
   drainHandoffInbox,
@@ -107,6 +117,7 @@ export const AGENTDECK_MCP_TOOLS = {
   recordRound: 'agentdeck_record_round',
   consultCaptain: 'agentdeck_consult_captain',
   investigate: 'agentdeck_investigate',
+  borrowWorker: 'agentdeck_borrow_worker',
   handoffPhase: 'agentdeck_handoff_phase',
   memoryRead: 'agentdeck_memory_read',
   memorySearch: 'agentdeck_memory_search',
@@ -214,8 +225,10 @@ export interface McpContextSnapshot {
   stageLabel?: string
   canConveneCouncil?: boolean
   innerCouncilBudget?: { used: number; limit: number; remaining: number }
-  availableBackends?: string[]
-  availableAgentRuntimes?: Array<{ name: string; backend: string; model?: string; role?: string }>
+  innerCouncilMaxMembers?: number
+  canBorrow?: boolean
+  borrowBudget?: { used: number; limit: number; remaining: number }
+  borrowableAgents?: Array<{ name: string; backend: string; model?: string; role?: string; sharedWorkspace: boolean; note?: string; alreadyConsultant?: boolean }>
   userRules?: Array<{ id: string; scope: 'global' | 'workspace'; title: string; content: string }>
   largeRepoHint?: LargeRepoHint
 }
@@ -272,6 +285,8 @@ export interface McpRunBinding {
   onConsult?(call: ConsultCall): void
   /** 只读调查登记后的即时留痕钩子（供渲染层输出调查卡片） */
   onInvestigate?(call: InvestigateCall): void
+  /** 编外借调申请登记后的即时留痕钩子（供渲染层输出借调申请卡片） */
+  onBorrow?(call: BorrowCall): void
   /** 工作区避坑记忆读写端口（全员可读；仅 leader/solo/office 可写删） */
   workspaceMemory?: {
     getIndex(): Promise<WorkspaceMemoryIndexItem[]>
@@ -296,7 +311,7 @@ export interface McpRunBinding {
   innerCouncil?: {
     convene(request: InnerCouncilRequest): Promise<
       | { ok: true; council: InnerCouncilRecord }
-      | { ok: false; error: string; validAgents?: string[]; validBackends?: string[] }
+      | { ok: false; error: string; maxMembers?: number }
     >
   }
   /** 阶段接力收官申报即时留痕钩子（供渲染层输出收官卡片；接力优先，同回合 handoff 会被 runner 忽略） */
@@ -476,17 +491,18 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
     || ((snap.roleKind === 'leader' || snap.roleKind === 'solo') && (
       (snap.canConsult && snap.consultPeers.length > 0)
       || (snap.canConveneCouncil === true && !!entry.binding.innerCouncil)
+      || snap.canBorrow === true
     ))
     || hasInvestigation
   if (hasFeedbackCapability) {
     tools.push({
       name: AGENTDECK_MCP_TOOLS.readReport,
-      description: '分页读完整报告。委派用数字 seq，咨询、会议或调查用 reportId，二选一。编号来自回灌或 agentdeck_context 的 readableReports。hasMore 为真时沿用编号，将 nextOffset 传给 offset。',
+      description: '分页读完整报告。委派用数字 seq，咨询、会议、调查或借调用 reportId，二选一。编号来自回灌或 agentdeck_context 的 readableReports。hasMore 为真时沿用编号，将 nextOffset 传给 offset。',
       inputSchema: {
         type: 'object',
         properties: {
           seq: { type: 'integer', minimum: 1, description: '可选（与 reportId 二选一）：委派子单号数字（例如单号 #1 传 1）' },
-          reportId: { type: 'string', description: '可选（与 seq 二选一）：回灌报告编号（如咨询 cns_1_r1、脑内会议 ccl_1_m1_r2、只读调查 inv_1）' },
+          reportId: { type: 'string', description: '可选（与 seq 二选一）：回灌报告编号（如咨询 cns_1_r1、脑内会议 ccl_1_m1_r2、只读调查 inv_1、编外借调 brw_1）' },
           offset: { type: 'integer', minimum: 0, description: '可选：起始字符偏移，默认 0' },
           limit: { type: 'integer', minimum: 200, maximum: MAX_REPORT_CHUNK_CHARS, description: `可选：本次读取字符数，默认 ${DEFAULT_REPORT_CHUNK_CHARS}，上限 ${MAX_REPORT_CHUNK_CHARS}` }
         },
@@ -514,13 +530,16 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
   if (snap.canConsult && snap.consultPeers.length > 0) {
     const peerNames = snap.consultPeers.map((p) => p.name)
     const peerDesc = snap.consultPeers.map((p) => `${p.name}（${p.backend}${p.role ? '，' + p.role : ''}）`).join('；')
+    const dynamicConsult = snap.canBorrow === true
     tools.push({
       name: AGENTDECK_MCP_TOOLS.consultCaptain,
-      description: `向指定专员发起 1v1 只读咨询，只取意见。对象有${peerDesc}。受理后结束回复等回灌，默认等确认，auto 模式直接执行。`,
+      description: `向指定专员发起 1v1 只读咨询或专业复核，只取意见。${dynamicConsult ? '初始对象' : '对象'}有${peerDesc}${dynamicConsult ? '（审批新增顾问后查 agentdeck_context.consult.peers）' : ''}。受理后结束回复等回灌，默认等确认，auto 模式直接执行。`,
       inputSchema: {
         type: 'object',
         properties: {
-          to: { type: 'string', enum: peerNames, description: '咨询对象名称，续聊须与原对象一致' },
+          to: dynamicConsult
+            ? { type: 'string', description: `咨询对象名称（初始有${peerNames.join('、')}；新增顾问后查 agentdeck_context.consult.peers），续聊须与原对象一致` }
+            : { type: 'string', enum: peerNames, description: '咨询对象名称，续聊须与原对象一致' },
           prompt: { type: 'string', description: '自包含的咨询问题或追问内容（背景 + 需要对方确认的设计细节）' },
           reason: { type: 'string', description: '可选：一句话说明讨论议题（展示在确认条与卡片头部）' },
           consultId: { type: 'string', description: '新议题省略。续聊从 agentdeck_context 的 consult.activeConsults 选同一对象且 canContinue=true 的 consultId。同一 ID 不并发，失效时可能另开咨询' },
@@ -535,7 +554,7 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
   if (hasInvestigation) {
     tools.push({
       name: AGENTDECK_MCP_TOOLS.investigate,
-      description: '只读核查当前工作区及未提交改动。共享现场，不建 worktree、不改文件。调查单不审核、不可追问。办公室仅会议发言时可用。一次列全问题，提交完本批结束回复等回灌。',
+      description: '向名下队员派发只读调查或代码审查，核查当前工作区及未提交改动。共享现场，不建 worktree、不改文件。调查单不审核、不可追问。办公室仅会议发言时可用。一次列全问题，提交完本批结束回复等回灌。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -783,10 +802,32 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
     })
   }
 
+  if ((snap.roleKind === 'leader' || snap.roleKind === 'solo') && snap.canBorrow === true) {
+    tools.push({
+      name: AGENTDECK_MCP_TOOLS.borrowWorker,
+      description: '申请借用未分配给你的团队成员（编外队员），每次均须用户人工审批放行（不自动通过）。可借调名单与剩余次数查 agentdeck_context.borrow。mode="readonly"（默认）共享工作区只读审码/核查，不改文件；mode="edit" 建隔离 worktree 改代码（仅限非只读共享成员）。可同回合批量申请，受理后结束回复等待用户审批与结果回灌。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          to: { type: 'string', description: '要借调的编外成员名称或 id（从 agentdeck_context.borrow.availableAgents 中选择）' },
+          mode: { type: 'string', enum: [...BORROW_MODES], description: 'readonly=共享工作区只读审码/调研（默认，不改文件）；edit=隔离 worktree 可改代码（仅限非只读共享成员，审批条将醒目标注高权限）' },
+          prompt: { type: 'string', maxLength: BORROW_PROMPT_MAX_CHARS, description: '自包含的任务指令（目标、范围、约束与验收；文件用仓库相对路径）' },
+          background: { type: 'string', description: '可选：补充必要背景，执行要求写入 prompt' },
+          reason: { type: 'string', maxLength: BORROW_REASON_MAX_CHARS, description: '可选：一句话说明为何需要借调该成员（展示在人工审批条，便于用户拍板）' },
+          sparse: { type: 'array', items: { type: 'string' }, description: '可选（仅 edit 模式有效）：大仓稀疏检出目录前缀列表' },
+          summary: { type: 'boolean', description: `预计报告超过 ${REPORT_INLINE_MAX} 字且需要压缩结论时设为 true` },
+          thinking: { type: 'string', enum: [...THINKING_LEVELS], description: '仅覆盖本次借调的思考强度' }
+        },
+        required: ['to', 'prompt'],
+        additionalProperties: false
+      }
+    })
+  }
+
   if ((snap.roleKind === 'leader' || snap.roleKind === 'solo') && snap.canConveneCouncil && entry.binding.innerCouncil) {
     tools.push({
       name: AGENTDECK_MCP_TOOLS.conveneCouncil,
-      description: '仅在复杂决策需要多视角交叉审查时召集只读会议。成员看不到原任务，topic 和 context 须自包含。常规改动直接执行。同回合不派单，受理后结束回复等纪要。可用模型和预算查 agentdeck_context。',
+      description: '自己分裂为 1 至多角色分身进行只读脑内会诊（全部分身一律继承你自身的后端与模型配置，用于自我红队挑刺或多视角交叉研判；单场人数上限与剩余次数查 agentdeck_context.innerCouncil）。如需借用编外团队成员请改用 agentdeck_borrow_worker。分身看不到原任务，topic 和 context 须自包含。常规改动直接执行。同回合不派单，受理后结束回复等纪要。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -798,7 +839,7 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
           context: {
             type: 'string',
             maxLength: INNER_COUNCIL_CONTEXT_MAX_CHARS,
-            description: '所有成员需要的背景、约束与关键文件路径'
+            description: '所有分身需要的背景、约束与关键文件路径'
           },
           rounds: {
             type: 'integer',
@@ -809,16 +850,14 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
           members: {
             type: 'array',
             minItems: INNER_COUNCIL_MIN_MEMBERS,
-            maxItems: INNER_COUNCIL_MAX_MEMBERS,
-            description: `参会成员列表（${INNER_COUNCIL_MIN_MEMBERS}–${INNER_COUNCIL_MAX_MEMBERS} 位）；每位成员的 name 不可重复`,
+            maxItems: INNER_COUNCIL_MAX_MEMBERS_MAX,
+            description: `分身列表（至少 ${INNER_COUNCIL_MIN_MEMBERS} 位，单场实际人数上限见 agentdeck_context.innerCouncil.maxMembersPerCouncil）；每位分身的 name 不可重复`,
             items: {
               type: 'object',
               properties: {
-                name: { type: 'string', maxLength: INNER_COUNCIL_MEMBER_NAME_MAX_CHARS, description: '会内角色名称' },
-                prompt: { type: 'string', maxLength: INNER_COUNCIL_MEMBER_PROMPT_MAX_CHARS, description: '分配给该成员的独立视角、核查重点和证据要求' },
-                from: { type: 'string', description: '填 Agent 名称或 id，仅借用模型配置。与 backend 择一，都省略则继承召集人配置' },
-                backend: { type: 'string', description: '指定后端 id。若同时填 from，以 from 为准' },
-                thinking: { type: 'string', enum: [...THINKING_LEVELS], description: '该成员的思考强度' }
+                name: { type: 'string', maxLength: INNER_COUNCIL_MEMBER_NAME_MAX_CHARS, description: '分身角色名称（如「架构审视」「严格红队」，代表你自己分裂出的独立立场）' },
+                prompt: { type: 'string', maxLength: INNER_COUNCIL_MEMBER_PROMPT_MAX_CHARS, description: '分配给该分身的独立视角、核查重点和证据要求' },
+                thinking: { type: 'string', enum: [...THINKING_LEVELS], description: '该分身的思考强度' }
               },
               required: ['name', 'prompt'],
               additionalProperties: false
@@ -863,6 +902,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
   const collectPendingAsyncReasons = (): string[] => {
     const reasons: string[] = []
     if (runState.actions.investigates.length > 0) reasons.push(`只读调查(${runState.actions.investigates.length})`)
+    if (runState.actions.borrows.length > 0) reasons.push(`编外借调(${runState.actions.borrows.length})`)
     if (runState.actions.consults.length > 0) reasons.push(`专项咨询(${runState.actions.consults.length})`)
     if (runState.actions.councils.length > 0) reasons.push(`脑内会议(${runState.actions.councils.length})`)
     if (runState.actions.handoff) reasons.push('阶段接力')
@@ -985,8 +1025,19 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
                 maxCouncilsPerTask: snap.innerCouncilBudget.limit,
                 remainingCouncils: snap.innerCouncilBudget.remaining
               } : {}),
-              availableBackends: snap.availableBackends ?? [],
-              availableAgentRuntimes: snap.availableAgentRuntimes ?? []
+              maxMembersPerCouncil: snap.innerCouncilMaxMembers ?? DEFAULT_INNER_COUNCIL_MAX_MEMBERS,
+              selfOnly: true
+            }
+          } : {}),
+          ...((snap.roleKind === 'leader' || snap.roleKind === 'solo') && snap.canBorrow !== undefined ? {
+            borrow: {
+              enabled: snap.canBorrow,
+              ...(snap.borrowBudget ? {
+                usedBorrows: snap.borrowBudget.used,
+                maxBorrowsPerTask: snap.borrowBudget.limit,
+                remainingBorrows: snap.borrowBudget.remaining
+              } : {}),
+              availableAgents: snap.borrowableAgents ?? []
             }
           } : {})
         }
@@ -1826,14 +1877,24 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       if (!topic) {
         return { isError: true, payload: { accepted: false, error: 'topic（会议议题）必须为非空字符串。' } }
       }
+      const maxMembers = snap.innerCouncilMaxMembers ?? DEFAULT_INNER_COUNCIL_MAX_MEMBERS
       if (!Array.isArray(args.members) || args.members.length === 0) {
-        return { isError: true, payload: { accepted: false, error: 'members（参会成员列表）必须为非空数组（1–4 位）。' } }
+        return { isError: true, payload: { accepted: false, error: `members（分身列表）必须为非空数组（${INNER_COUNCIL_MIN_MEMBERS}–${maxMembers} 位）。`, maxMembers } }
       }
       const members: InnerCouncilMemberInput[] = []
       for (let i = 0; i < args.members.length; i++) {
         const raw = asRecord(args.members[i])
         if (!raw) {
           return { isError: true, payload: { accepted: false, error: `members[${i}] 必须是对象。` } }
+        }
+        if ((typeof raw.from === 'string' && raw.from.trim()) || (typeof raw.backend === 'string' && raw.backend.trim())) {
+          return {
+            isError: true,
+            payload: {
+              accepted: false,
+              error: '脑内会议仅支持自己分裂分身（一律继承召集人自身的后端与模型，不支持指定 from 或 backend）。如需借用编外团队成员，请改用 agentdeck_borrow_worker 发起人工借调审批。'
+            }
+          }
         }
         const mName = typeof raw.name === 'string' ? raw.name.trim() : ''
         const mPrompt = typeof raw.prompt === 'string' ? raw.prompt.trim() : ''
@@ -1844,15 +1905,13 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
         if (raw.thinking !== undefined) {
           const parsed = parseThinkingArg(raw.thinking)
           if (!parsed.thinking) {
-            return { isError: true, payload: { accepted: false, error: `成员「${mName}」的 thinking 无效：${parsed.invalidThinking ?? String(raw.thinking)}` } }
+            return { isError: true, payload: { accepted: false, error: `分身「${mName}」的 thinking 无效：${parsed.invalidThinking ?? String(raw.thinking)}` } }
           }
           mThinking = parsed.thinking
         }
         members.push({
           name: mName,
           prompt: mPrompt,
-          ...(typeof raw.from === 'string' && raw.from.trim() ? { from: raw.from.trim() } : {}),
-          ...(typeof raw.backend === 'string' && raw.backend.trim() ? { backend: raw.backend.trim() } : {}),
           ...(mThinking ? { thinking: mThinking } : {})
         })
       }
@@ -1880,8 +1939,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
           payload: {
             accepted: false,
             error: res.error,
-            ...(res.validAgents ? { validAgents: res.validAgents } : {}),
-            ...(res.validBackends ? { validBackends: res.validBackends } : {})
+            ...(res.maxMembers !== undefined ? { maxMembers: res.maxMembers } : {})
           }
         }
       }
@@ -1902,10 +1960,96 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
             name: m.name,
             backend: m.backend,
             ...(m.model ? { model: m.model } : {}),
-            ...(m.sourceAgentName ? { sourceAgentName: m.sourceAgentName } : {}),
             taskId: m.taskId
           })),
           nextStep: '脑内会议已建立并开始并发只读研判。请勿在本回合同时调用 agentdeck_dispatch_worker 派单，也不要轮询等待；请直接结束当前回复，系统会在全部讨论轮次完成后自动把会诊纪要回灌给你。'
+        }
+      }
+    }
+
+    case AGENTDECK_MCP_TOOLS.borrowWorker: {
+      if (runState.awaitingUserQuestion) return awaitingUserQuestionError('编外借调')
+      if ((snap.roleKind !== 'leader' && snap.roleKind !== 'solo') || snap.canBorrow !== true) {
+        return { isError: true, payload: { accepted: false, error: '当前任务未启用编外借调通道（子任务、办公室会话、会议/咨询会话或设置禁用时不可借调）。' } }
+      }
+      if (snap.borrowBudget && snap.borrowBudget.remaining <= 0) {
+        return { isError: true, payload: { accepted: false, error: `本任务编外借调次数已达上限（${snap.borrowBudget.limit} 次），无法继续申请借调。` } }
+      }
+      const to = typeof args.to === 'string' ? args.to.trim() : ''
+      const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : ''
+      if (!to || !prompt) {
+        return {
+          isError: true,
+          payload: {
+            accepted: false,
+            error: '参数缺失：to 与 prompt 均必须为非空字符串。',
+            availableAgents: snap.borrowableAgents ?? []
+          }
+        }
+      }
+      let mode: BorrowMode = 'readonly'
+      if (args.mode !== undefined) {
+        if (!isBorrowMode(args.mode)) {
+          return { isError: true, payload: { accepted: false, error: `mode 无效：仅支持 ${BORROW_MODES.join(' / ')}。` } }
+        }
+        mode = args.mode
+      }
+      const borrowPool = snap.borrowableAgents ?? []
+      const target = borrowPool.find((a) => a.name.toLowerCase() === to.toLowerCase())
+      if (!target) {
+        const isOwnSub = snap.subordinates.some((s) => s.name.toLowerCase() === to.toLowerCase())
+        return {
+          isError: true,
+          payload: {
+            accepted: false,
+            error: isOwnSub
+              ? `「${to}」已经是你的直属队员，无需借调，请直接调用 agentdeck_dispatch_worker 或 agentdeck_investigate。`
+              : `「${to}」不在可借调编外名单中。`,
+            availableAgents: borrowPool
+          }
+        }
+      }
+      if (mode === 'edit' && target.sharedWorkspace) {
+        return {
+          isError: true,
+          payload: {
+            accepted: false,
+            error: `「${target.name}」被配置为只读共享协作，不允许以 edit（改代码）模式借调；请改为 mode: "readonly"。`
+          }
+        }
+      }
+      const reason = typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : undefined
+      const background = typeof args.background === 'string' && args.background.trim() ? args.background.trim() : undefined
+      const sparse = mode === 'edit' ? parseSparseArg(args.sparse) : undefined
+      const summary = args.summary === true
+      const { thinking, invalidThinking } = parseThinkingArg(args.thinking)
+      const key = `${target.name}\n${mode}\n${prompt}`
+      const duplicate = runState.actions.borrows.some((b) => `${b.to}\n${b.mode}\n${b.prompt}` === key)
+      if (!duplicate) {
+        const call: BorrowCall = {
+          to: target.name,
+          mode,
+          prompt,
+          ...(background ? { background } : {}),
+          ...(reason ? { reason } : {}),
+          ...(sparse ? { sparse } : {}),
+          ...(summary ? { summary: true } : {}),
+          ...(thinking ? { thinking } : {}),
+          ...(invalidThinking ? { invalidThinking } : {})
+        }
+        runState.actions.borrows.push(call)
+        runState.mcpMutationSeq++
+        entry.binding.onBorrow?.(call)
+      }
+      return {
+        isError: false,
+        payload: {
+          accepted: true,
+          ...(duplicate ? { deduplicated: true } : {}),
+          to: target.name,
+          mode,
+          requiresApproval: true,
+          nextStep: '编外借调申请已登记，将向用户弹出人工审批条（绝不自动放行）。请继续提交同回合其余借调（如有），然后立即结束当前回复等待用户审批与结果回灌。'
         }
       }
     }
@@ -2073,6 +2217,13 @@ export class McpDelegationServer {
     const entry = this.getEntry(taskId, runId)
     if (!entry) return []
     return drainInvestigateInbox(stateOf(entry).actions)
+  }
+
+  /** 只取出并清空本回合编外借调申请 */
+  drainBorrows(taskId: string, runId?: string): BorrowCall[] {
+    const entry = this.getEntry(taskId, runId)
+    if (!entry) return []
+    return drainBorrowInbox(stateOf(entry).actions)
   }
 
   /** 只取出并清空本回合阶段接力请求 */

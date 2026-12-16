@@ -1,5 +1,15 @@
 // 共享类型：主进程与渲染层之间的数据契约
-import type { TaskCouncilMeta } from './inner-council'
+import { DEFAULT_INNER_COUNCIL_MAX_MEMBERS, type TaskCouncilMeta } from './inner-council'
+import {
+  DEFAULT_BORROW_ENABLED,
+  DEFAULT_MAX_BORROWS_PER_TASK,
+  isBorrowGrant,
+  isBorrowMode,
+  type BorrowGrant,
+  type BorrowMode,
+  type TaskBorrowMeta
+} from './borrow'
+export type { BorrowGrant, BorrowMode, TaskBorrowMeta } from './borrow'
 import {
   DEFAULT_CONSULT_CONFIRM_SECONDS,
   DEFAULT_CONSULT_MODE,
@@ -42,7 +52,7 @@ export interface TaskBackgroundWait {
   canCompleteNow: boolean
 }
 
-export type TaskSuspendedReason = 'delegating' | 'council' | 'consult' | 'investigating'
+export type TaskSuspendedReason = 'delegating' | 'council' | 'consult' | 'investigating' | 'borrowing'
 
 export interface TaskSuspendedState {
   /** 挂起原因：delegating=等待委派队员回报；council=等待脑内会议纪要；investigating=等待只读调查结果 */
@@ -708,6 +718,8 @@ export interface Task {
   council?: TaskCouncilMeta
   /** 新版 1v1 专项咨询只读元数据：由 ConsultService 写入（不走公开建单入口） */
   consult?: TaskConsultMeta
+  /** 编外借调子单元数据（仅经用户人工审批放行后由 BorrowService / ChildSpawner 写入） */
+  borrow?: TaskBorrowMeta
   /** 只读调查子单标记：只由 ChildSpawner.spawnInvestigateChild 写入（不走公开建单入口）。
    *  迟到调查回灌只认它，不按「suppressIssue + trigger=meeting」的形状猜——专项咨询子单形状相同，
    *  升级前的旧调查子单也没有送达记录。 */
@@ -824,6 +836,7 @@ export type FeedbackBoundaryChannel =
   | 'consult'
   | 'investigate'
   | 'investigate_notice'
+  | 'borrow'
 
 export interface FeedbackBoundaryEventData {
   feedbackId?: string
@@ -915,6 +928,19 @@ export type ProtocolActionData =
       topic: string
       rounds: 1 | 2
       members: Array<{ name: string; backend: string; rolePrompt: string; taskId?: string }>
+    }
+  | {
+      kind: 'borrow'
+      borrowId?: string
+      to: string
+      mode: BorrowMode
+      prompt: string
+      reason?: string
+      sparse?: string
+      thinking?: ThinkingLevel
+      status?: 'pending_approval' | 'approved' | 'rejected'
+      grant?: BorrowGrant
+      childTaskId?: string
     }
 
 /** 从任务事件中安全提取结构化 MCP 协议动作；普通状态事件返回 null */
@@ -1060,6 +1086,23 @@ export function extractProtocolAction(event: Pick<TaskEvent, 'type' | 'data'>): 
         members
       }
     }
+    case 'borrow': {
+      if (typeof a.to !== 'string' || !a.to || typeof a.prompt !== 'string' || !isBorrowMode(a.mode)) return null
+      const status = a.status === 'pending_approval' || a.status === 'approved' || a.status === 'rejected' ? a.status : undefined
+      return {
+        kind: 'borrow',
+        to: a.to,
+        mode: a.mode,
+        prompt: a.prompt,
+        ...(optStr(a.borrowId) ? { borrowId: optStr(a.borrowId) } : {}),
+        ...(optStr(a.reason) ? { reason: optStr(a.reason) } : {}),
+        ...(optStr(a.sparse) ? { sparse: optStr(a.sparse) } : {}),
+        ...(optThinking(a.thinking) ? { thinking: optThinking(a.thinking) } : {}),
+        ...(status ? { status } : {}),
+        ...(isBorrowGrant(a.grant) ? { grant: a.grant } : {}),
+        ...(optStr(a.childTaskId) ? { childTaskId: optStr(a.childTaskId) } : {})
+      }
+    }
     default:
       return null
   }
@@ -1172,6 +1215,12 @@ export interface AppSettings {
   maxWorkspaceClonesPerLeader?: number
   /** 单任务允许发起脑内会议次数上限（0 = 禁用，默认 3） */
   maxCouncilsPerTask?: number
+  /** 单场脑内会议允许分裂的最大分身人数上限（1–10，默认 4；不限最少人数） */
+  maxCouncilMembers?: number
+  /** 是否允许领队申请借用未分配的编外队员（必须人工审批放行，默认 true） */
+  borrowEnabled?: boolean
+  /** 单任务允许发起编外借调审批的次数上限（0–10，默认 3；0 = 禁用） */
+  maxBorrowsPerTask?: number
   updateFeedUrl?: string // 热更 feed 基址；空 = 内置 DEFAULT_FEED_BASE
 }
 
@@ -1204,5 +1253,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   maxConsultsPerTask: DEFAULT_MAX_CONSULTS_PER_TASK,
   maxGlobalClonesPerLeader: 6,
   maxWorkspaceClonesPerLeader: 4,
-  maxCouncilsPerTask: 3
+  maxCouncilsPerTask: 3,
+  maxCouncilMembers: DEFAULT_INNER_COUNCIL_MAX_MEMBERS,
+  borrowEnabled: DEFAULT_BORROW_ENABLED,
+  maxBorrowsPerTask: DEFAULT_MAX_BORROWS_PER_TASK
 }

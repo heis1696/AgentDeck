@@ -571,4 +571,51 @@ export class TeamEvolutionService {
       return { ok: true, agents: committed }
     })
   }
+
+  /**
+   * 审批通过编外借调时同步将目标 Agent 加入发起方的直属队员（subordinates）或可咨询专员（consultants）。
+   * 走同一串行 writeChain，与 clone/tune/retire 无写竞态；若加入的是曾被静音的通用原型则一并解除静音。
+   */
+  async grantRelation(
+    leaderId: string,
+    targetId: string,
+    relation: 'subordinate' | 'consultant'
+  ): Promise<EvolutionResult<{ agents: Agent[]; added: boolean }>> {
+    return this.serialize(() => {
+      const team = this.opts.getAgents()
+      const leader = team.find((a) => a.id === leaderId)
+      if (!leader) return { ok: false, error: '发起方 Agent 不存在' }
+      const target = team.find((a) => a.id === targetId)
+      if (!target) return { ok: false, error: '目标 Agent 不存在' }
+      if (leader.id === target.id) return { ok: false, error: '不能将自己加入自己的编制' }
+      if (isSystemAgent(target)) return { ok: false, error: '系统内置角色不可加入队员或顾问编制' }
+
+      let added = false
+      const nextTeam = team.map((a) => {
+        if (a.id !== leader.id) return a
+        const copy: Agent = { ...a }
+        if (relation === 'subordinate') {
+          const prev = copy.subordinates ?? []
+          if (!prev.includes(target.id)) {
+            copy.subordinates = [...prev, target.id]
+            added = true
+          }
+          if (copy.mutedPrototypes?.includes(target.id)) {
+            const rest = copy.mutedPrototypes.filter((id) => id !== target.id)
+            if (rest.length) copy.mutedPrototypes = rest
+            else delete copy.mutedPrototypes
+          }
+        } else {
+          const prev = copy.consultants ?? []
+          if (!prev.includes(target.id)) {
+            copy.consultants = [...prev, target.id]
+            added = true
+          }
+        }
+        return copy
+      })
+      const committed = this.opts.commitAgents(nextTeam)
+      return { ok: true, agents: committed, added }
+    })
+  }
 }
