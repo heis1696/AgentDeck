@@ -434,23 +434,93 @@ export function parseSettingsPatch(value: unknown): Partial<AppSettings> {
   return input as Partial<AppSettings>
 }
 
-export type AutomationCreateInput = Pick<Automation, 'name' | 'prompt' | 'workdir' | 'scheduleMinutes' | 'output'> & Partial<Pick<Automation, 'agentId' | 'enabled'>>
-export type AutomationUpdateInput = Partial<Pick<Automation, 'name' | 'prompt' | 'workdir' | 'agentId' | 'scheduleMinutes' | 'output' | 'enabled'>>
+export type AutomationCreateInput = Pick<Automation, 'name' | 'prompt' | 'workdir' | 'scheduleMinutes' | 'output'>
+  & Partial<Pick<Automation, 'agentId' | 'enabled' | 'kind' | 'description' | 'thinking' | 'variables' | 'pinned' | 'schedule' | 'missedPolicy' | 'changeGate' | 'quotaGuard' | 'outputMode'>>
+export type AutomationUpdateInput = Partial<AutomationCreateInput>
+
+function parsePlaybookVariables(value: unknown): Automation['variables'] {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || value.length > 20) throw new Error('variables 必须是最多 20 项的数组')
+  return value.map((item, idx) => {
+    const rec = record(item, `variables[${idx}]`)
+    assertKeys(rec, ['key', 'label', 'defaultValue', 'placeholder', 'options', 'required'], `variables[${idx}]`)
+    const key = stringValue(rec.key, `variables[${idx}].key`)!
+    if (!/^[a-zA-Z0-9_-]{1,40}$/.test(key)) throw new Error(`variables[${idx}].key 格式非法`)
+    const label = stringValue(rec.label, `variables[${idx}].label`)!
+    const defaultValue = optionalString(rec.defaultValue, `variables[${idx}].defaultValue`)
+    const placeholder = optionalString(rec.placeholder, `variables[${idx}].placeholder`)
+    const options = rec.options === undefined ? undefined : stringArrayValue(rec.options, `variables[${idx}].options`)
+    if (rec.required !== undefined && typeof rec.required !== 'boolean') throw new Error(`variables[${idx}].required 必须是布尔值`)
+    return {
+      key,
+      label,
+      ...(defaultValue !== undefined ? { defaultValue } : {}),
+      ...(placeholder !== undefined ? { placeholder } : {}),
+      ...(options?.length ? { options } : {}),
+      ...(rec.required === true ? { required: true } : {})
+    }
+  })
+}
+
+function parsePatrolSchedule(value: unknown): Automation['schedule'] {
+  if (value === undefined) return undefined
+  const rec = record(value, 'schedule')
+  assertKeys(rec, ['mode', 'minutes', 'hour', 'minute'], 'schedule')
+  const mode = rec.mode
+  if (mode === 'interval') {
+    const minutes = finiteNumber(rec.minutes, 'schedule.minutes', true)!
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > 525_600) throw new Error('schedule.minutes 必须是 1-525600 的整数')
+    return { mode: 'interval', minutes }
+  }
+  if (mode === 'daily' || mode === 'weekdays') {
+    const hour = finiteNumber(rec.hour, 'schedule.hour', true)!
+    const minute = finiteNumber(rec.minute, 'schedule.minute', true)!
+    if (!Number.isInteger(hour) || hour < 0 || hour > 23) throw new Error('schedule.hour 必须是 0-23 的整数')
+    if (!Number.isInteger(minute) || minute < 0 || minute > 59) throw new Error('schedule.minute 必须是 0-59 的整数')
+    return { mode, hour, minute }
+  }
+  throw new Error('schedule.mode 无效')
+}
 
 function parseAutomationFields(value: unknown, partial: boolean): AutomationCreateInput | AutomationUpdateInput {
   const input = record(value, partial ? 'Automation 更新' : 'Automation 参数')
-  assertKeys(input, ['name', 'prompt', 'workdir', 'agentId', 'scheduleMinutes', 'output', 'enabled'], partial ? 'Automation 更新' : 'Automation 参数')
-  const schedule = finiteNumber(input.scheduleMinutes, 'scheduleMinutes', !partial)
+  assertKeys(
+    input,
+    ['name', 'prompt', 'workdir', 'agentId', 'scheduleMinutes', 'output', 'enabled', 'kind', 'description', 'thinking', 'variables', 'pinned', 'schedule', 'missedPolicy', 'changeGate', 'quotaGuard', 'outputMode'],
+    partial ? 'Automation 更新' : 'Automation 参数'
+  )
+  const kind = input.kind
+  if (kind !== undefined && kind !== 'playbook' && kind !== 'patrol') throw new Error('kind 无效')
+  const scheduleObj = parsePatrolSchedule(input.schedule)
+  const scheduleRequired = !partial && kind !== 'playbook' && scheduleObj === undefined
+  const schedule = finiteNumber(input.scheduleMinutes, 'scheduleMinutes', scheduleRequired)
   if (schedule !== undefined && (!Number.isInteger(schedule) || schedule < 1 || schedule > 525_600)) throw new Error('scheduleMinutes 必须是 1-525600 的整数')
-  if (!partial && input.output === undefined) throw new Error('output 不能为空')
+  const outputMode = input.outputMode
+  if (outputMode !== undefined && outputMode !== 'always_issue' && outputMode !== 'issue_on_alert' && outputMode !== 'log_only') throw new Error('outputMode 无效')
+  if (!partial && input.output === undefined && outputMode === undefined && kind !== 'playbook') throw new Error('output 不能为空')
   if (input.output !== undefined && input.output !== 'issue' && input.output !== 'run_only') throw new Error('output 无效')
+  if (input.missedPolicy !== undefined && input.missedPolicy !== 'skip' && input.missedPolicy !== 'run_once') throw new Error('missedPolicy 无效')
+  if (input.changeGate !== undefined && input.changeGate !== 'always' && input.changeGate !== 'git_new_commit' && input.changeGate !== 'git_dirty_or_commit') throw new Error('changeGate 无效')
+  if (input.quotaGuard !== undefined && input.quotaGuard !== 'off' && input.quotaGuard !== 'tier2' && input.quotaGuard !== 'tier3') throw new Error('quotaGuard 无效')
   const result: AutomationUpdateInput = {}
   if (!partial || input.name !== undefined) result.name = stringValue(input.name, 'name', !partial) ?? ''
   if (!partial || input.prompt !== undefined) result.prompt = stringValue(input.prompt, 'prompt', !partial) ?? ''
   if (!partial || input.workdir !== undefined) result.workdir = stringValue(input.workdir, 'workdir', false) ?? ''
   if (input.agentId !== undefined) result.agentId = optionalString(input.agentId, 'agentId')
+  if (kind !== undefined) result.kind = kind
+  if (input.description !== undefined) result.description = optionalString(input.description, 'description') ?? ''
+  if (input.thinking !== undefined) result.thinking = optionalAgentThinking(input.thinking, 'thinking')
+  if (input.variables !== undefined) result.variables = parsePlaybookVariables(input.variables)
+  if (input.pinned !== undefined) result.pinned = booleanValue(input.pinned, 'pinned')
+  if (scheduleObj !== undefined) result.schedule = scheduleObj
   if (schedule !== undefined) result.scheduleMinutes = schedule
+  else if (!partial) result.scheduleMinutes = scheduleObj?.mode === 'interval' ? scheduleObj.minutes : 60
+  if (input.missedPolicy !== undefined) result.missedPolicy = input.missedPolicy
+  if (input.changeGate !== undefined) result.changeGate = input.changeGate
+  if (input.quotaGuard !== undefined) result.quotaGuard = input.quotaGuard
+  if (outputMode !== undefined) result.outputMode = outputMode
   if (input.output !== undefined) result.output = input.output
+  else if (!partial) result.output = outputMode === 'log_only' ? 'run_only' : 'issue'
   if (input.enabled !== undefined) result.enabled = booleanValue(input.enabled, 'enabled')
   return result
 }
@@ -468,7 +538,7 @@ export function parseAgents(value: unknown): Agent[] {
   const ids = new Set<string>()
   return value.map((item, index) => {
     const input = record(item, `agent[${index}]`)
-    assertKeys(input, ['id', 'name', 'backend', 'role', 'systemPrompt', 'subordinates', 'consultants', 'model', 'presetId', 'thinking', 'thinkingProtocol', 'sharedWorkspace', 'note', 'color', 'derivedFrom', 'ownerLeaderId', 'workspaceKeys', 'locked', 'mutedPrototypes'], `agent[${index}]`)
+    assertKeys(input, ['id', 'name', 'backend', 'role', 'systemPrompt', 'subordinates', 'consultants', 'model', 'presetId', 'thinking', 'thinkingProtocol', 'sharedWorkspace', 'note', 'color', 'derivedFrom', 'ownerLeaderId', 'workspaceKeys', 'locked', 'mutedPrototypes', 'attachedMcpServers'], `agent[${index}]`)
     const id = stringValue(input.id, `agent[${index}].id`)!
     const backend = stringValue(input.backend, `agent[${index}].backend`)!
     if (ids.has(id)) throw new Error(`agent id 重复: ${id}`)
@@ -478,6 +548,7 @@ export function parseAgents(value: unknown): Agent[] {
     const consultants = input.consultants === undefined ? undefined : stringArrayValue(input.consultants, `agent[${index}].consultants`)
     const workspaceKeys = input.workspaceKeys === undefined ? undefined : stringArrayValue(input.workspaceKeys, `agent[${index}].workspaceKeys`)
     const mutedPrototypes = input.mutedPrototypes === undefined ? undefined : stringArrayValue(input.mutedPrototypes, `agent[${index}].mutedPrototypes`)
+    const attachedMcpServers = input.attachedMcpServers === undefined ? undefined : stringArrayValue(input.attachedMcpServers, `agent[${index}].attachedMcpServers`)
     if (input.locked !== undefined && typeof input.locked !== 'boolean') throw new Error(`agent[${index}].locked 必须是布尔值`)
     if (input.sharedWorkspace !== undefined && typeof input.sharedWorkspace !== 'boolean') throw new Error(`agent[${index}].sharedWorkspace 必须是布尔值`)
     const thinkingProtocol = optionalString(input.thinkingProtocol, `agent[${index}].thinkingProtocol`)
@@ -502,7 +573,8 @@ export function parseAgents(value: unknown): Agent[] {
       ...(ownerLeaderId ? { ownerLeaderId } : {}),
       ...(workspaceKeys?.length ? { workspaceKeys } : {}),
       ...(input.locked === true ? { locked: true } : {}),
-      ...(mutedPrototypes?.length ? { mutedPrototypes } : {})
+      ...(mutedPrototypes?.length ? { mutedPrototypes } : {}),
+      ...(attachedMcpServers?.length ? { attachedMcpServers } : {})
     }
   })
 }

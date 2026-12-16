@@ -1,4 +1,4 @@
-import type { AcceptanceCriterion, AgentThinking, Automation, AppSettings, AnalyticsSummary, Comment, ContextCompactResult, Goal, GoalApprovalSnapshot, GoalCheckpoint, GoalEvolutionPatch, GoalSpecDecision, GoalSpecSnapshot, GoalRun, GoalStatus, Issue, IssuePriority, IssueStatus, PendingFollowUp, Run, RunTrigger, RuntimeSnapshot, Task, TaskEvent, TaskForkMode, TaskStatus, TaskTransferMeta, ThinkingLevel, ThinkingSource } from './types'
+import type { AcceptanceCriterion, AgentThinking, Automation, AutomationDryRunResult, AutomationRunRecord, AppSettings, AnalyticsSummary, Comment, ContextCompactResult, Goal, GoalApprovalSnapshot, GoalCheckpoint, GoalEvolutionPatch, GoalSpecDecision, GoalSpecSnapshot, GoalRun, GoalStatus, Issue, IssuePriority, IssueStatus, PendingFollowUp, Run, RunTrigger, RuntimeSnapshot, Task, TaskEvent, TaskForkMode, TaskStatus, TaskTransferMeta, ThinkingLevel, ThinkingSource } from './types'
 import type { SkillDetail, SkillMeta, SkillTarget, SyncState } from './skills'
 import type { AgentDraft, DraftResult, ExportResult, ImproveResult, ImportResult, EvaluateResult } from './forge'
 import type { TriageAssessInput, TriageAssessResult } from './triage'
@@ -82,6 +82,9 @@ export type {
 } from './workspace-memory'
 import type {
   CatalogEntry,
+  CliImportItemInput,
+  CliImportResult,
+  CliScanResult,
   DiscoveredAsset,
   ExtSourceMeta,
   HookDetail,
@@ -91,7 +94,9 @@ import type {
   MarketplacePluginInfo,
   MarketplaceRegisterResult,
   MarketplaceStatus,
+  McpImportJsonResult,
   McpMeta,
+  McpProbeResult,
   McpTarget,
   McpTransport,
   PluginCliResult,
@@ -154,6 +159,8 @@ export interface AgentInfo {
   locked?: boolean
   /** 领队已停用的通用原型 ID 列表（需存在全局替代者才允许停用） */
   mutedPrototypes?: string[]
+  /** 按需会话级挂载的 MCP 服务器名称列表 */
+  attachedMcpServers?: string[]
 }
 
 export interface AgentModelCatalog {
@@ -649,7 +656,10 @@ export interface AgentDeckApi {
     create: (input: Omit<Automation, 'id' | 'createdAt' | 'lastRunAt' | 'nextRunAt'>) => Promise<Automation>
     update: (id: string, patch: Partial<Automation>) => Promise<Automation | null>
     delete: (id: string) => Promise<{ ok: boolean }>
-    runNow: (id: string) => Promise<{ ok: boolean; error?: string; task?: Task }>
+    runNow: (id: string) => Promise<{ ok: boolean; error?: string; task?: Task; run?: AutomationRunRecord }>
+    runs?: (automationId?: string, limit?: number) => Promise<AutomationRunRecord[]>
+    dryRun?: (id: string) => Promise<AutomationDryRunResult>
+    runPlaybook?: (id: string, input?: { workdir?: string; variables?: Record<string, string>; agentId?: string; thinking?: AgentThinking }) => Promise<{ ok: boolean; error?: string; task?: Task; run?: AutomationRunRecord }>
   }
   settings: {
     get: () => Promise<AppSettings>
@@ -787,6 +797,8 @@ export interface AgentDeckApi {
     targets: () => Promise<{ targets: McpTarget[]; states: Record<string, Record<string, SyncState>> }>
     install: (name: string, targetId: string) => Promise<IpcResult>
     uninstall: (name: string, targetId: string) => Promise<IpcResult>
+    probe?: (name: string) => Promise<McpProbeResult>
+    importJson?: (rawJson: string) => Promise<McpImportJsonResult>
   }
   hooks: {
     list: () => Promise<{ hooks: HookMeta[] }>
@@ -826,6 +838,8 @@ export interface AgentDeckApi {
     /** 聚合所有已添加源的技能资产（技能 tab「发现」区，按源分组） */
     listSkills: () => Promise<{ groups: SkillDiscoveryGroup[] }>
     importSkill: (id: string, relPath: string) => Promise<{ name: string }>
+    scanLocal?: () => Promise<CliScanResult>
+    importLocal?: (items: CliImportItemInput[]) => Promise<CliImportResult>
   }
   updates: {
     getState: () => Promise<UpdateStateSnapshot>

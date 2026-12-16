@@ -19,6 +19,7 @@ import { ui } from '../ui/interaction-center'
 import { PageHeader } from '../ui/PageHeader'
 import { DEFAULT_AGENT_COLOR } from '../../../shared/forge'
 import { isSystemAgent } from '../../../shared/triage'
+import type { McpMeta } from '../../../shared/extensions'
 import { AgentListPanel } from './agents/AgentListPanel'
 import { AgentStudio } from './agents/AgentStudio'
 import { DraftWizardModal } from './agents/DraftWizardModal'
@@ -41,6 +42,7 @@ export function canPersistList<T>(state: ListLoadState, list: T[] | null, refres
 export function AgentsView() {
   const [agents, setAgents] = useState<Agent[]>([])
   const [presets, setPresets] = useState<Preset[]>([])
+  const [mcpServers, setMcpServers] = useState<McpMeta[]>([])
   const [agentsLoadState, setAgentsLoadState] = useState<ListLoadState>('loading')
   const [presetsLoadState, setPresetsLoadState] = useState<ListLoadState>('loading')
   const [agentsError, setAgentsError] = useState<string | null>(null)
@@ -73,6 +75,7 @@ export function AgentsView() {
   const presetsSnapshotRef = useRef<Preset[] | null>(null)
   const agentsRequestRef = useRef(0)
   const presetsRequestRef = useRef(0)
+  const mcpRequestRef = useRef(0)
   const modelRequestRef = useRef(0)
   const catalogBusyRef = useRef(false)
   const presetModelRequestRef = useRef(new Map<string, number>())
@@ -150,9 +153,20 @@ export function AgentsView() {
     }
   }
 
+  const loadMcpServers = async () => {
+    const fn = bridge?.mcp?.list
+    if (typeof fn !== 'function') return
+    const request = ++mcpRequestRef.current
+    try {
+      const next = await fn()
+      if (request === mcpRequestRef.current && Array.isArray(next)) setMcpServers(next)
+    } catch {}
+  }
+
   useEffect(() => {
     void loadAgents()
     void loadPresets()
+    void loadMcpServers()
     const unsub = subscribeAgentsUpdated((next) => {
       agentsSnapshotRef.current = next
       setAgents(next)
@@ -163,6 +177,7 @@ export function AgentsView() {
     return () => {
       agentsRequestRef.current++
       presetsRequestRef.current++
+      mcpRequestRef.current++
       unsub()
     }
   }, [])
@@ -270,6 +285,7 @@ export function AgentsView() {
     setEditing({ ...agent })
     setEditingOriginal({ ...agent })
     setStudioRailTab(initialTab)
+    void loadMcpServers()
   }
 
   const addAgent = () => {
@@ -710,6 +726,7 @@ export function AgentsView() {
           isNew={!agents.some((a) => a.id === editing.id)}
           allAgents={agents}
           presets={presets}
+          mcpServers={mcpServers}
           catalog={catalog}
           fetchingCatalog={fetching}
           review={reviewSummaries[editing.id]}

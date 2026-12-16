@@ -188,6 +188,13 @@ api.agents.rollback = async (agentId, revId) => {
 }
 api.presets.list = async () => [{ id: 'p1', name: '智谱官方', baseURL: 'https://api.z.ai', apiKey: 'sk-test-9999', protocol: 'anthropic', createdAt: 1 }]
 api.presets.models = async () => ({ source: 'catalog', models: ['glm-5', 'glm-4.5-air'] })
+api.mcp = {
+  ...(api.mcp ?? {}),
+  list: async () => [
+    { name: 'chrome-devtools', description: '浏览器调试', transport: { type: 'stdio', command: 'npx', args: ['-y', 'chrome-devtools-mcp'] }, file: '/tmp/chrome-devtools.mcp.json', updatedAt: 1 },
+    { name: 'linear-bridge', description: 'Linear 同步', transport: { type: 'http', url: 'https://linear.example.com/mcp' }, file: '/tmp/linear-bridge.mcp.json', updatedAt: 2 }
+  ]
+}
 
 try {
   await act(async () => {
@@ -227,6 +234,15 @@ try {
   assert.equal(sharedSwitch.getAttribute('aria-checked'), 'true', 'sharedWorkspace 开关成功切为开启')
   assert(host.querySelector('.as-dirty-dot'), '修改后顶部亮出未保存状态提示')
 
+  // 会话级 MCP 装配：勾选 chrome-devtools，右侧实时预览同步显示 MCP 1 并随保存落盘
+  const mcpChips = [...host.querySelectorAll('.as-mcp-chip')]
+  assert.equal(mcpChips.length, 2, '工作台展示共享库中的 2 个可挂载 MCP')
+  const chromeMcpBtn = mcpChips.find((b) => b.textContent.includes('chrome-devtools'))
+  await click(chromeMcpBtn)
+  assert.equal(chromeMcpBtn.getAttribute('aria-pressed'), 'true', 'chrome-devtools 成功勾选为已挂载')
+  assert(host.querySelector('.as-preview-strip').textContent.includes('MCP 1'), '右侧名片实时预览同步展示 MCP 1')
+  assert(host.querySelector('.as-topo-box').textContent.includes('chrome-devtools'), '右侧拓扑同步列出已挂载 MCP')
+
   // 双栏协作关系：在可咨询专员栏勾选 Codex（同时也是队员）→ 出现「同为队员 / 同为专员」重叠标注
   const consultPanel = host.querySelector('.as-rel-panel.is-consult')
   const codexConsultBtn = [...consultPanel.querySelectorAll('.as-cand-item')].find((b) => b.textContent.includes('Codex'))
@@ -260,6 +276,7 @@ try {
   assert.equal(host.querySelector('.as-studio'), null, '保存后返回列表主页')
   const savedLead = savedSnapshots.at(-1).find((a) => a.id === 'ag_lead')
   assert.equal(savedLead.sharedWorkspace, true, '保存透传 sharedWorkspace=true')
+  assert.deepEqual(savedLead.attachedMcpServers, ['chrome-devtools'], '保存透传 attachedMcpServers 列表')
   assert.deepEqual(savedLead.consultants, ['ag_advisor', 'ag_worker'], '保存透传完整 consultants 列表')
   assert.equal(savedLead.role, '开发领队 · 架构统筹', '保存包含锻造师回填的角色字段')
 
@@ -280,6 +297,7 @@ try {
   const forgeCard = host.querySelector('.tm-system-section .tm-card')
   await click(forgeCard)
   assert.equal(host.querySelector('button[aria-label="切换只读共享工作区"]'), null, '系统引擎隐藏 sharedWorkspace 开关')
+  assert.equal(host.querySelector('.as-mcp-section'), null, '系统引擎隐藏会话级 MCP 装配区')
   assert.equal(host.querySelector('.as-rel-columns'), null, '系统引擎隐藏协作关系配置')
   assert(host.querySelector('.as-system-callout'), '系统引擎展示专属技能说明卡')
   await click(host.querySelector('.as-crumb button'))

@@ -1,11 +1,14 @@
 // preload：向渲染层暴露类型安全的 IPC 桥
 import { contextBridge, ipcRenderer } from 'electron'
-import type { Task, TaskEvent, AppSettings, Issue, Run, Comment, ContextCompactResult, Automation, RuntimeSnapshot, AnalyticsSummary, IssuePriority, IssueStatus, RunTrigger, ThinkingLevel, ThinkingSource } from '../shared/types'
+import type { Task, TaskEvent, AppSettings, Issue, Run, Comment, ContextCompactResult, AgentThinking, Automation, AutomationDryRunResult, AutomationRunRecord, RuntimeSnapshot, AnalyticsSummary, IssuePriority, IssueStatus, RunTrigger, ThinkingLevel, ThinkingSource } from '../shared/types'
 import type { SkillDetail, SkillMeta, SkillTarget, SyncState } from '../shared/skills'
 import type { AgentDraft, DraftResult, ExportResult, ImproveResult, ImportResult, EvaluateResult } from '../shared/forge'
 import type { TriageAssessInput, TriageAssessResult } from '../shared/triage'
 import type {
   CatalogEntry,
+  CliImportItemInput,
+  CliImportResult,
+  CliScanResult,
   DiscoveredAsset,
   ExtSourceMeta,
   HookDetail,
@@ -15,7 +18,9 @@ import type {
   MarketplacePluginInfo,
   MarketplaceRegisterResult,
   MarketplaceStatus,
+  McpImportJsonResult,
   McpMeta,
+  McpProbeResult,
   McpTarget,
   McpTransport,
   PluginCliResult,
@@ -268,7 +273,10 @@ const api: AgentDeckApi = {
     create: (input: Omit<Automation, 'id' | 'createdAt' | 'lastRunAt' | 'nextRunAt'>): Promise<Automation> => invoke('automations:create', input),
     update: (id: string, patch: Partial<Automation>): Promise<Automation | null> => invoke('automations:update', id, patch),
     delete: (id: string): Promise<{ ok: boolean }> => invoke('automations:delete', id),
-    runNow: (id: string): Promise<{ ok: boolean; error?: string; task?: Task }> => invoke('automations:run-now', id)
+    runNow: (id: string): Promise<{ ok: boolean; error?: string; task?: Task; run?: AutomationRunRecord }> => invoke('automations:run-now', id),
+    runs: (automationId?: string, limit?: number): Promise<AutomationRunRecord[]> => invoke('automations:runs', automationId, limit),
+    dryRun: (id: string): Promise<AutomationDryRunResult> => invoke('automations:dry-run', id),
+    runPlaybook: (id: string, input?: { workdir?: string; variables?: Record<string, string>; agentId?: string; thinking?: AgentThinking }): Promise<{ ok: boolean; error?: string; task?: Task; run?: AutomationRunRecord }> => invoke('automations:run-playbook', id, input)
   },
   settings: {
     get: (): Promise<AppSettings> => invoke('settings:get'),
@@ -446,7 +454,9 @@ const api: AgentDeckApi = {
     delete: (name: string): Promise<{ ok: boolean }> => invoke('mcp:delete', name),
     targets: (): Promise<{ targets: McpTarget[]; states: Record<string, Record<string, SyncState>> }> => invoke('mcp:targets'),
     install: (name: string, targetId: string): Promise<{ ok: boolean }> => invoke('mcp:install', name, targetId),
-    uninstall: (name: string, targetId: string): Promise<{ ok: boolean }> => invoke('mcp:uninstall', name, targetId)
+    uninstall: (name: string, targetId: string): Promise<{ ok: boolean }> => invoke('mcp:uninstall', name, targetId),
+    probe: (name: string): Promise<McpProbeResult> => invoke('mcp:probe', name),
+    importJson: (rawJson: string): Promise<McpImportJsonResult> => invoke('mcp:import-json', rawJson)
   },
   hooks: {
     list: (): Promise<{ hooks: HookMeta[] }> => invoke('hooks:list'),
@@ -486,7 +496,9 @@ const api: AgentDeckApi = {
     sync: (id: string): Promise<ExtSourceMeta> => invoke('sources:sync', id),
     browse: (id: string): Promise<{ assets: DiscoveredAsset[] }> => invoke('sources:browse', id),
     listSkills: (): Promise<{ groups: SkillDiscoveryGroup[] }> => invoke('sources:list-skills'),
-    importSkill: (id: string, relPath: string): Promise<{ name: string }> => invoke('sources:import-skill', id, relPath)
+    importSkill: (id: string, relPath: string): Promise<{ name: string }> => invoke('sources:import-skill', id, relPath),
+    scanLocal: (): Promise<CliScanResult> => invoke('extensions:scan-local'),
+    importLocal: (items: CliImportItemInput[]): Promise<CliImportResult> => invoke('extensions:import-local', items)
   },
   quotaWidget: {
     getState: (): Promise<QuotaWidgetState> => invoke('quota-widget:state'),

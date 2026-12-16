@@ -53,9 +53,8 @@ export function AddMarketplaceBlock() {
   </div>
 }
 
-/** 扩展源管理器（§8.7：原仓库 tab，现整体迁入插件 tab「+ 添加市场」折叠块——仓库 tab 移除后能力一个不少）：
- *  内置精选目录一键添加 + 自定义 git/本地源 + 已添加源的浏览/导入/注册市场/同步/移除。 */
-function SourceManager() {
+/** 扩展源管理器（§8.7）：内置精选目录一键添加 + 自定义 git/本地源 + 已添加源的浏览/导入/注册市场/同步/移除。 */
+export function SourceManager({ onAssetsChanged }: { onAssetsChanged?: () => void } = {}) {
   const [entries, setEntries] = useState<CatalogEntry[]>([])
   const [sources, setSources] = useState<ExtSourceMeta[]>([])
   const [customRef, setCustomRef] = useState('')
@@ -110,6 +109,7 @@ function SourceManager() {
     try {
       const meta = await bridge.sources.add(trimmed, name)
       await load()
+      onAssetsChanged?.()
       if (!name) setCustomRef('')
       ui.toast.success(`已添加扩展源「${meta.name}」`)
     } catch (e) {
@@ -142,6 +142,7 @@ function SourceManager() {
       setPluginPath(null)
       if (!name) setCustomRef('')
       await load()
+      onAssetsChanged?.()
       const skills = result.assets.filter((asset) => asset.kind === 'skill').length
       const markets = result.assets.filter((asset) => asset.kind === 'marketplace').length
       ui.toast.success(`发现 ${skills} 技能 / ${markets} 市场`)
@@ -202,6 +203,7 @@ function SourceManager() {
       await bridge.sources.remove(source.id)
       if (browsingId === source.id) setBrowsingId(null)
       await load()
+      onAssetsChanged?.()
       ui.toast.success(`已移除「${source.name}」`)
     } catch (e) {
       ui.toast.error('移除失败: ' + errText(e))
@@ -212,6 +214,7 @@ function SourceManager() {
     try {
       const result = await bridge.sources.importSkill(sourceId, asset.path)
       await refreshBrowse(sourceId)
+      onAssetsChanged?.()
       ui.toast.success(`已导入技能「${result.name}」`)
     } catch (e) {
       ui.toast.error('导入失败: ' + errText(e))
@@ -236,6 +239,7 @@ function SourceManager() {
         }
       }
       await refreshBrowse(sourceId)
+      if (imported > 0) onAssetsChanged?.()
       const summary = `导入 ${imported} / 跳过 ${skipped}`
       if (failures.length > 0) {
         const detail = failures.slice(0, 3).join('；') + (failures.length > 3 ? `…等 ${failures.length} 项` : '')

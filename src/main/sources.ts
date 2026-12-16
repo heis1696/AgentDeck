@@ -2,8 +2,9 @@
 // 浏览发现可导入资产（SKILL.md / marketplace.json / 根 README）；纯 Node，git 走 spawnSync（Windows shell:true + 手工引号），不联网才能测——smoke 用本地 fixture 仓库
 import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
-import type { DiscoveredAsset, ExtSourceMeta, MarketplacePluginInfo, MarketplaceRegisterResult, SkillDiscoveryGroup, SkillsFromUrlResult, SourceKind } from '../shared/extensions'
+import type { DiscoveredAsset, ExtSourceMeta, MarketplacePluginInfo, MarketplaceRegisterResult, SkillDiscoveryGroup, SkillsFromUrlResult, SkillsShEntry, SourceKind } from '../shared/extensions'
 import { claudeSettingsFile, readJsonSafe, registerMarketplaceToClaude, registerMarketplaceToZcode } from './config-editor'
 import { assertInside, importSkill, isValidSkillName, parseFrontmatter, skillsDir } from './skills'
 
@@ -464,6 +465,186 @@ export function mapMarketplacePlugins(entries: unknown, marketName: string, inst
 export function listMarketplacePlugins(root: string, home: string, id: string, assetPath: string): MarketplacePluginInfo[] {
   const { parsed, name: marketName } = readMarketplaceJson(root, id, assetPath)
   return mapMarketplacePlugins(parsed.plugins, marketName, claudePluginKeys(home))
+}
+
+// === skills.sh 在线目录：搜索 + 在线安装（扩展 v2） ===
+
+const SKILLS_SH_SEARCH_URL = 'https://skills.sh/api/search'
+const SKILLS_SH_TIMEOUT_MS = 10_000
+
+function asLooseRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined
+}
+
+function pickLooseString(...values: unknown[]): string {
+  for (const value of values) if (typeof value === 'string' && value.trim()) return value.trim()
+  return ''
+}
+
+/** 宽松解析 skills.sh 搜索响应：兼容 skills/entries/results/data 数组包裹，条目缺字段跳过（不抛错） */
+function parseSkillsShEntries(payload: unknown): { entries: SkillsShEntry[]; total: number } {
+  const root = asLooseRecord(payload)
+  let list: unknown[] = []
+  if (Array.isArray(payload)) list = payload
+  else if (root) {
+    for (const key of ['skills', 'entries', 'results', 'data']) {
+      if (Array.isArray(root[key])) {
+        list = root[key] as unknown[]
+        break
+      }
+    }
+  }
+  const entries: SkillsShEntry[] = []
+  for (const item of list) {
+    const record = asLooseRecord(item)
+    if (!record) continue
+    let skillId = pickLooseString(record.skillId, record.skill_id, record.name, record.slug)
+    let owner = pickLooseString(record.owner, record.ownerName, record.owner_name, record.author, record.user)
+    let repo = pickLooseString(record.repo, record.repository, record.repoName, record.repo_name)
+    const full = pickLooseString(record.source, record.fullName, record.full_name, record.id)
+    if (full) {
+      const parts = full.split('/').filter(Boolean)
+      if (parts.length >= 2) {
+        if (!owner) owner = parts[0]
+        if (!repo) repo = parts[1]
+        if (!skillId && parts.length >= 3) skillId = parts[2]
+      }
+    }
+    if (!owner && repo.includes('/')) {
+      const parts = repo.split('/').filter(Boolean)
+      if (parts.length >= 2) {
+        owner = parts[0]
+        repo = parts[1]
+      }
+    }
+    if (skillId.includes('/')) skillId = skillId.split('/').filter(Boolean).pop() ?? skillId
+    if (!skillId || !owner || !repo) continue
+    const entry: SkillsShEntry = { skillId, owner, repo }
+    if (typeof record.description === 'string') entry.description = record.description
+    const rawInstalls = record.installs ?? record.installCount ?? record.install_count
+    if (typeof rawInstalls === 'number' && Number.isFinite(rawInstalls)) entry.installs = rawInstalls
+    else if (typeof rawInstalls === 'string' && /^\d+$/.test(rawInstalls.trim())) entry.installs = Number(rawInstalls.trim())
+    entries.push(entry)
+  }
+  let total = entries.length
+  if (root) {
+    const rawTotal = root.total ?? root.totalCount ?? root.count
+    if (typeof rawTotal === 'number' && Number.isFinite(rawTotal) && rawTotal >= 0) total = rawTotal
+  }
+  return { entries, total }
+}
+
+/** 在线搜索 skills.sh 公共技能目录：GET /api/search（10s 超时）；离线/非 200/坏 JSON 静默返回空 */
+export async function searchOnlineSkills(
+  query: string,
+  limit = 20,
+  offset = 0,
+  fetchImpl: typeof fetch = globalThis.fetch
+): Promise<{ entries: SkillsShEntry[]; total: number }> {
+  const empty = () => ({ entries: [] as SkillsShEntry[], total: 0 })
+  if (typeof fetchImpl !== 'function') return empty()
+  const q = typeof query === 'string' ? query.trim() : ''
+  const safeLimit = Number.isInteger(limit) && limit > 0 ? limit : 20
+  const safeOffset = Number.isInteger(offset) && offset >= 0 ? offset : 0
+  const url = `${SKILLS_SH_SEARCH_URL}?q=${encodeURIComponent(q)}&limit=${safeLimit}&offset=${safeOffset}`
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), SKILLS_SH_TIMEOUT_MS)
+  timer.unref?.()
+  try {
+    const response = await fetchImpl(url, { method: 'GET', signal: controller.signal, headers: { Accept: 'application/json' } })
+    if (!response) return empty()
+    const status = (response as { status?: unknown }).status
+    const statusOk = typeof status === 'number' ? status === 200 : response.ok === true
+    if (!statusOk) return empty()
+    let payload: unknown
+    try {
+      payload = await response.json()
+    } catch {
+      return empty()
+    }
+    return parseSkillsShEntries(payload)
+  } catch {
+    return empty()
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** 在线安装条目各段字符集：同技能名风格，禁止路径分隔符 / .. 逃逸 */
+const ONLINE_SEGMENT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+
+function assertOnlineSegment(value: unknown, label: string): string {
+  if (typeof value !== 'string' || !ONLINE_SEGMENT_PATTERN.test(value)) throw new Error(`${label} 非法: ${String(value)}`)
+  return value
+}
+
+/** 在克隆目录内定位技能：按序 <id>/SKILL.md、skills/<id>/SKILL.md、.agents/skills/<id>/SKILL.md，
+ *  再 ≤3 层深度匹配目录名等于 skillId 的 SKILL.md；找不到返回 null */
+function locateOnlineSkill(cloneDir: string, skillId: string): string | null {
+  const candidates = [
+    path.join(cloneDir, skillId),
+    path.join(cloneDir, 'skills', skillId),
+    path.join(cloneDir, '.agents', 'skills', skillId)
+  ]
+  for (const dir of candidates) {
+    try {
+      if (fs.statSync(path.join(dir, 'SKILL.md')).isFile()) return path.join(dir, 'SKILL.md')
+    } catch {
+      // 候选位缺失继续下一个
+    }
+  }
+  const maxDepth = 3
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: cloneDir, depth: 0 }]
+  while (queue.length > 0) {
+    const current = queue.shift()!
+    if (current.depth >= maxDepth) continue
+    let entries: fs.Dirent[]
+    try {
+      entries = fs.readdirSync(current.dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name === '.git' || entry.name === 'node_modules') continue
+      const nextDir = path.join(current.dir, entry.name)
+      const nextDepth = current.depth + 1
+      if (entry.name === skillId) {
+        try {
+          if (fs.statSync(path.join(nextDir, 'SKILL.md')).isFile()) return path.join(nextDir, 'SKILL.md')
+        } catch {
+          // 目录同名但缺 SKILL.md：继续搜索其它候选
+        }
+      }
+      if (nextDepth < maxDepth) queue.push({ dir: nextDir, depth: nextDepth })
+    }
+  }
+  return null
+}
+
+/** 从 skills.sh 条目在线安装：浅克隆 owner/repo.git 到临时目录 → 定位 skillId 的 SKILL.md → importSkill；
+ *  无论成败 finally 清理临时目录；找不到技能/非法字符/克隆失败均抛明确错误 */
+export function installOnlineSkill(
+  root: string,
+  entry: { skillId: string; owner: string; repo: string },
+  repoBaseUrl = 'https://github.com'
+): { name: string } {
+  if (!entry || typeof entry !== 'object') throw new Error('在线技能条目无效')
+  const skillId = assertOnlineSegment(entry.skillId, 'skillId')
+  const owner = assertOnlineSegment(entry.owner, 'owner')
+  const repo = assertOnlineSegment(entry.repo, 'repo')
+  if (typeof repoBaseUrl !== 'string' || !repoBaseUrl.trim()) throw new Error('repoBaseUrl 不能为空')
+  const cloneUrl = `${repoBaseUrl.replace(/\/+$/, '')}/${owner}/${repo}.git`
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-skill-online-'))
+  try {
+    const cloneDir = path.join(tmpDir, 'repo')
+    runGit(['clone', '--depth', '1', cloneUrl, cloneDir])
+    const skillMd = locateOnlineSkill(cloneDir, skillId)
+    if (!skillMd) throw new Error(`仓库 ${owner}/${repo} 中未找到技能 ${skillId} 的 SKILL.md`)
+    const meta = importSkill(root, path.dirname(skillMd))
+    return { name: meta.name }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
 }
 
 /** 一键注册为插件市场：claude/zcode 各自成败独立返回；已注册 = 该侧幂等成功不覆盖 */

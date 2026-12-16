@@ -9,7 +9,7 @@ import type { TaskRunner } from '../runner'
 import type { TaskStore } from '../store'
 import type { CreateTaskInput } from '../task-service'
 import type { AgentBackend } from '../backends/types'
-import type { AppSettings, RunTrigger, Task } from '../../shared/types'
+import type { AgentThinking, AppSettings, AutomationDryRunResult, AutomationRunRecord, RunTrigger, Task } from '../../shared/types'
 import type { SidecarManager } from '../sidecar'
 import type { HotUpdater } from '../hot/updater'
 import type { TriageBroker } from '../thinking-triage'
@@ -74,5 +74,8 @@ export interface IpcContext {
   set presets(value: ApiPreset[])
   createTask: (input: CreateTaskInput, trigger?: RunTrigger) => Task
   runAutomation: (id: string) => Task | null
+  listAutomationRuns?: (automationId?: string, limit?: number) => AutomationRunRecord[]
+  dryRunAutomation?: (id: string) => Promise<AutomationDryRunResult>
+  runPlaybook?: (id: string, input?: { workdir?: string; variables?: Record<string, string>; agentId?: string; thinking?: AgentThinking }) => Promise<{ ok: boolean; error?: string; task?: Task; run?: AutomationRunRecord }>
   publishIssueUpdate: (task: Task | null) => void
 }

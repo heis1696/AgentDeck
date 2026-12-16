@@ -48,6 +48,8 @@ export interface Agent {
   locked?: boolean
   /** 领队已停用的通用原型 ID 列表（需存在全局替代者才允许停用） */
   mutedPrototypes?: string[]
+  /** 按需会话级挂载的 MCP 服务器名称列表（引用共享目录 mcp/<name>.mcp.json） */
+  attachedMcpServers?: string[]
 }
 
 const BACKEND_SET = new Set<string>(BACKEND_IDS)
@@ -83,6 +85,9 @@ export function normalizeAgent(value: unknown, fallback?: Agent): Agent | null {
   const mutedPrototypes = Array.isArray(raw.mutedPrototypes)
     ? [...new Set(raw.mutedPrototypes.filter((item): item is string => typeof item === 'string' && Boolean(item.trim()) && item.trim() !== id).map((item) => item.trim()))]
     : undefined
+  const attachedMcpServers = Array.isArray(raw.attachedMcpServers)
+    ? [...new Set(raw.attachedMcpServers.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())).map((item) => item.trim()))]
+    : undefined
   const derivedFrom = typeof raw.derivedFrom === 'string' && raw.derivedFrom.trim() && raw.derivedFrom.trim() !== id
     ? raw.derivedFrom.trim()
     : undefined
@@ -108,7 +113,8 @@ export function normalizeAgent(value: unknown, fallback?: Agent): Agent | null {
     ...(ownerLeaderId ? { ownerLeaderId } : {}),
     ...(workspaceKeys?.length ? { workspaceKeys } : {}),
     ...(raw.locked === true ? { locked: true } : {}),
-    ...(mutedPrototypes?.length ? { mutedPrototypes } : {})
+    ...(mutedPrototypes?.length ? { mutedPrototypes } : {}),
+    ...(attachedMcpServers?.length ? { attachedMcpServers } : {})
   }
 }
 

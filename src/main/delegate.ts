@@ -536,6 +536,8 @@ export interface AgentLike {
   workspaceKeys?: string[]
   locked?: boolean
   mutedPrototypes?: string[]
+  /** 按需会话级挂载的外部 MCP 服务器名称清单 */
+  attachedMcpServers?: string[]
 }
 
 /** 把子任务指令里的主仓库绝对路径改写成相对路径（队员在隔离副本工作，绝对路径会改错地方） */

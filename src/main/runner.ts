@@ -2,7 +2,7 @@
 // 状态机：queued → running → done | failed | cancelled
 import { extractProtocolAction, FEEDBACK_BOUNDARY_EVENT_TYPE, isThinkingLevel, MAX_PENDING_FOLLOWUPS, MAX_PENDING_FOLLOWUP_CONTENT, PROTOCOL_ACTION_EVENT_TYPE, type ContextCompactResult, type ContextUsagePatch, type ExecutionOwner, type FeedbackBoundaryChannel, type PendingFollowUp, type ProtocolActionData, type Task, type TaskEvent, type TaskSuspendedReason, type TaskSuspendedState, type ThinkingLevel, type ThinkingSource } from '../shared/types'
 import { mergeContextUsage, sameContextUsage } from '../shared/context-usage'
-import { nextEscalatedThinkingLevel, type TriageAssessInput, type TriageAssessResult } from '../shared/triage'
+import { isSystemAgent, nextEscalatedThinkingLevel, type TriageAssessInput, type TriageAssessResult } from '../shared/triage'
 import { deriveWorkspaceKeySync, isSubordinateActiveForLeader } from '../shared/team-evolution'
 import { DEFAULT_MAX_COUNCILS_PER_TASK } from '../shared/inner-council'
 import { DEFAULT_CONSULT_CONFIRM_SECONDS, DEFAULT_MAX_CONSULTS_PER_TASK, resolveConsultMode, type ConsultMode } from '../shared/consult'
@@ -13,7 +13,8 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import { sameExecutionOwner, type TaskExpectation, type TaskStore } from './store'
 import { createExecutionOwner } from './persistence'
-import type { AgentBackend, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnStamp, DelegationTransport, PermissionRequest, BackendTurnResult, SystemPromptMode } from './backends/types'
+import type { AgentBackend, BackendExtraMcpServer, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnStamp, DelegationTransport, PermissionRequest, BackendTurnResult, SystemPromptMode } from './backends/types'
+import { resolveAttachedMcpServers } from './backends/mcp-injection'
 import { createDelegationSession, parseContinueMerged, stripContinue, parseDelegates, stripDelegates, stripRoundNotes, stripReviews, parseConsultsMerged, stripConsults, parseInvestigatesMerged, stripInvestigates, ancestorBudget, escapeProtocolLiterals, findUnmatchedConsultOpens, findUnmatchedInvestigateOpens, unmatchedConsultOpenReason, unmatchedInvestigateOpenReason, MAX_DEPTH, MAX_TOTAL_ROUNDS, type AgentLike, type DelegateCall, type DelegationSession, type ConsultCall, type InvestigateCall, type IssueCommentLike } from './delegate'
 import { buildAgentPrompt, buildChildFollowUpPrompt, buildDelegationBlock, buildForkNativePrompt, buildForkSnapshotPrompt, buildHostFraming, buildFallbackMcpBrief, buildMcpDelegationBlock, buildTurnAnchor, buildWorkspaceMemoryIndexBlock, buildFamilyNotesBlock, buildFamilyNotesDeltaBlock, buildRelayOriginContextBlock, resolveConsultTargets, handoffNoteBlock, transferContextBlock, buildTransferReceiveCue, delegateRecoveryNotice, investigationNoticeFeedback, CONTINUE_BLOCK, buildMcpContinueBlock, MCP_HANDOFF_RECEIVE_CUE, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type HostRoleKind, type HostWorkspaceKind } from './prompts'
 import { parseRelayConclusionMerged, relayConclusionTimelineText, stripRelayConclusion } from './relay-conclusion'
@@ -2494,6 +2495,37 @@ export class TaskRunner {
       : this.mcpServer.registerRun(binding)
   }
 
+  /** 同步解析 agent 挂载的会话级外部 MCP 服务器（零 await，保持 claimRun → backend.start 同 tick 启动时序） */
+  private resolveSessionExtraMcp(
+    taskId: string,
+    task: Task,
+    me: AgentLike | undefined,
+    backend: AgentBackend,
+    expected: TaskExpectation,
+    emitNotes: boolean
+  ): BackendExtraMcpServer[] | undefined {
+    if (task.council || !me || isSystemAgent(me) || !me.attachedMcpServers?.length) return undefined
+    const { servers, missing, reserved } = resolveAttachedMcpServers(this.getSharedDir?.(), me.attachedMcpServers)
+    if (emitNotes) {
+      if (reserved.length > 0) {
+        this.note(taskId, `⚠ 已跳过内置保留 MCP 名称（${reserved.join('、')}）：agentdeck 为平台内置协作端点保留名，不可覆写`, expected)
+      }
+      if (missing.length > 0) {
+        this.note(taskId, `⚠ 已跳过缺失或无效的 MCP 配置：${missing.join('、')}`, expected)
+      }
+      if (servers.length > 0 && backend.supportsSessionMcp !== true) {
+        this.note(taskId, `⚠ 当前后端（${backend.label}）不支持会话级 MCP 注入，已跳过 ${servers.map((s) => s.name).join('、')}；请在「扩展」矩阵改为全局同步`, expected)
+        return undefined
+      }
+      if (servers.length > 0 && backend.supportsSessionMcp === true) {
+        this.note(taskId, `🔌 会话级挂载 MCP：${servers.map((s) => s.name).join('、')}`, expected)
+        return servers
+      }
+      return undefined
+    }
+    return servers.length > 0 && backend.supportsSessionMcp === true ? servers : undefined
+  }
+
   /** Finish one successful turn via TurnCoordinator unified outer action loop (investigate → consult → council → delegate → handoff/conclude_relay). */
   private async completeTurn(taskId: string, session: BackendSession, r: BackendTurnResult, claim: RunClaim, consultDepth = 0, meetingTurn = false, relayRequested = false): Promise<string> {
     const task = this.store.get(taskId)!
@@ -3461,6 +3493,7 @@ export class TaskRunner {
         const mcpEndpoint = this.resolveDelegationTransport(backend) === 'mcp'
           ? await this.prepareMcpEndpoint(taskId, claim, backend, 'new')
           : undefined
+        const extraMcpServers = this.resolveSessionExtraMcp(taskId, task, me, backend, runCondition(claim), false)
         const session = await this.executor.start(
           () => backend.start({
             idleTimeoutMs: this.backendIdleBudgetMs(taskId),
@@ -3473,6 +3506,7 @@ export class TaskRunner {
             connection: this.resolveConnection(task.agentId, task.council ? { model: task.council.model, presetId: task.council.presetId } : undefined),
             ...(systemPrompt ? { systemPrompt } : {}),
             ...(mcpEndpoint ? { mcpEndpoint } : {}),
+            ...(extraMcpServers ? { extraMcpServers } : {}),
             taskId,
             resumeSessionId,
             turn: turn.stamp,
@@ -4020,6 +4054,7 @@ export class TaskRunner {
         const mcpEndpoint = hostCtx.transport === 'mcp'
           ? await this.prepareMcpEndpoint(taskId, claim, backend, 'new')
           : undefined
+        const extraMcpServers = this.resolveSessionExtraMcp(taskId, task, me, backend, runCondition(claim), true)
         // 带 sessionId 的自动重试：仅当上一轮已有真实模型输出/工具进展时才改发精简续跑指令，
         // 若零进展即失败（如首调即 429）仍发完整 prompt 确保任务指令不丢失。
         const isResumingRetry = !!task.sessionId && (task.attempt ?? 0) >= 1 && backend.supportsResume
@@ -4054,6 +4089,7 @@ export class TaskRunner {
               connection: this.resolveConnection(task.agentId, task.council ? { model: task.council.model, presetId: task.council.presetId } : undefined),
               ...(nativeSystemPrompt ? { systemPrompt: nativeSystemPrompt } : {}),
               ...(mcpEndpoint ? { mcpEndpoint } : {}),
+              ...(extraMcpServers ? { extraMcpServers } : {}),
               taskId,
               // 自动重试第 1 次带会话续跑（maybeAutoRetry 故意保留 sessionId）：从失败处接着干，
               // 不再整任务从头重来；新建分叉任务首回合走 forkFromSessionId（与 resumeSessionId 互斥）
@@ -4710,6 +4746,7 @@ export class TaskRunner {
           const resumeMcpEndpoint = hostCtx.transport === 'mcp'
             ? await this.prepareMcpEndpoint(taskId, claim, backend, 'new')
             : undefined
+          const extraMcpServers = this.resolveSessionExtraMcp(taskId, activeTask, me, backend, runCondition(claim), false)
           const resumeSession = await this.executor.start(
             () => backend.start({
               idleTimeoutMs: this.backendIdleBudgetMs(taskId),
@@ -4721,6 +4758,7 @@ export class TaskRunner {
               connection: this.resolveConnection(task.agentId, task.council ? { model: task.council.model, presetId: task.council.presetId } : undefined),
               ...(resumeSystemPrompt ? { systemPrompt: resumeSystemPrompt } : {}),
               ...(resumeMcpEndpoint ? { mcpEndpoint: resumeMcpEndpoint } : {}),
+              ...(extraMcpServers ? { extraMcpServers } : {}),
               taskId,
               resumeSessionId: task.sessionId,
               turn: turnRecord.stamp,

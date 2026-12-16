@@ -16,8 +16,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { randomBytes } from 'node:crypto'
-import type { AgentBackend, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnResult, BackendTurnStamp } from './types'
+import type { AgentBackend, BackendExtraMcpServer, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnResult, BackendTurnStamp } from './types'
 import { bindTurn } from './types'
+import { buildClaudeMcpConfig } from './mcp-injection'
 import type { BackgroundTaskKind, ContextUsagePatch, TaskEvent, ThinkingLevel, ToolEditMeta } from '../../shared/types'
 import { ladderFor, resolveThinkingLevel } from '../../shared/thinking'
 import { isJsonObject, jsonNumber, jsonObject, jsonString, runCliJsonl, toolEvent, type CliJsonlRunner } from './cli-common'
@@ -112,7 +113,8 @@ export function createClaudeBackend(): AgentBackend {
     mcpEndpoint?: BackendMcpEndpoint,
     forkSession?: boolean,
     idleTimeoutMs?: number,
-    thinkingProtocol?: string
+    thinkingProtocol?: string,
+    extraMcpServers?: readonly BackendExtraMcpServer[]
   ): Promise<{ sessionId: string } & BackendTurnResult> => {
     const emit = (e: Omit<TaskEvent, 'seq' | 'ts'>) => events.onEvent({ ...e, ts: Date.now() })
     /** tool_result 里没有入参：started 时按 tool_use id 存好编辑元数据，result 时补挂上 */
@@ -135,17 +137,10 @@ export function createClaudeBackend(): AgentBackend {
         fs.writeFileSync(sysPromptFile, systemPrompt, 'utf8')
         tempFiles.push(sysPromptFile)
       }
-      if (mcpEndpoint) {
+      const mcpConfig = buildClaudeMcpConfig(mcpEndpoint, extraMcpServers)
+      if (mcpConfig) {
         mcpConfigFile = path.join(os.tmpdir(), `agentdeck-claude-mcp-${randomBytes(8).toString('hex')}.json`)
-        fs.writeFileSync(mcpConfigFile, JSON.stringify({
-          mcpServers: {
-            [mcpEndpoint.serverName]: {
-              type: 'http',
-              url: mcpEndpoint.url,
-              headers: { Authorization: `Bearer ${mcpEndpoint.token}` }
-            }
-          }
-        }), 'utf8')
+        fs.writeFileSync(mcpConfigFile, JSON.stringify(mcpConfig), { encoding: 'utf8', mode: 0o600 })
         tempFiles.push(mcpConfigFile)
       }
     } catch (err) {
@@ -690,6 +685,7 @@ export function createClaudeBackend(): AgentBackend {
     thinkingSwitchMode: 'per-turn',
     systemPromptMode: 'native',
     delegationTransport: 'mcp',
+    supportsSessionMcp: true,
     // resumeSessionId 走 `claude --resume <id>`：每回合独立进程按 provider 落盘的会话恢复
     supportsResume: true,
     // Claude Code 按编码后的 cwd 组织 ~/.claude/projects/<cwd>/<sessionId>.jsonl，换目录无法定位原会话
@@ -705,7 +701,7 @@ export function createClaudeBackend(): AgentBackend {
       const p = await probeCli('claude')
       return p.ok ? { ok: true, detail: `claude ${p.version}` } : { ok: false, detail: p.error ?? '未安装' }
     },
-    async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, connection, thinking, thinkingProtocol, systemPrompt, mcpEndpoint, turn, idleTimeoutMs }) {
+    async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, connection, thinking, thinkingProtocol, systemPrompt, mcpEndpoint, extraMcpServers, turn, idleTimeoutMs }) {
       const dir = workdir || process.cwd()
       let own: Pick<CliJsonlRunner, 'kill'> | null = null
       // 当前回合的逃生舱：会话级 completeBackgroundWait 透传给最近一个回合的进程句柄
@@ -713,7 +709,7 @@ export function createClaudeBackend(): AgentBackend {
       // 每个回合都是独立进程：把它自己的回合身份绑到该进程的所有回调上，
       // 被杀掉的旧进程再吐终态也只会带着旧身份，被运行器丢弃。
       const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, turnThinking?: ThinkingLevel, forkSession = false, turnIdleTimeoutMs = idleTimeoutMs) =>
-        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, connection, turnThinking ?? thinking, (r, escape) => { own = r; bgEscape = escape }, systemPrompt, mcpEndpoint, forkSession, turnIdleTimeoutMs, thinkingProtocol)
+        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, connection, turnThinking ?? thinking, (r, escape) => { own = r; bgEscape = escape }, systemPrompt, mcpEndpoint, forkSession, turnIdleTimeoutMs, thinkingProtocol, extraMcpServers)
       const isForkStart = !resumeSessionId && !!forkFromSessionId
       const first = runTurn(prompt, isForkStart ? forkFromSessionId : resumeSessionId, turn, undefined, isForkStart)
       const sidPromise = first.then((r) => r.sessionId).catch(() => '')

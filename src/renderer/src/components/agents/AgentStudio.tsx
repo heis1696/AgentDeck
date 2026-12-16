@@ -8,6 +8,7 @@ import {
   Lock,
   Maximize2,
   Minimize2,
+  Plug,
   RefreshCw,
   RotateCcw,
   Sparkles,
@@ -21,6 +22,7 @@ import type {
   WorkerReviewSummary
 } from '../../api'
 import { BACKEND_IDS } from '../../../../shared/types'
+import type { McpMeta } from '../../../../shared/extensions'
 import { AGENT_SWATCH_COLORS, isForgeAgent } from '../../../../shared/forge'
 import { isGitAgent } from '../../../../shared/git-ui'
 import { isSystemAgent, isTriageAgent } from '../../../../shared/triage'
@@ -29,6 +31,7 @@ import {
   BACKEND_META,
   CONNECTION_BACKENDS,
   PROTOCOL_OPTIONS,
+  SESSION_MCP_BACKENDS,
   THINKING_OPTIONS,
   isAgentDirty,
   type StudioRailTab
@@ -43,6 +46,7 @@ export interface AgentStudioProps {
   isNew: boolean
   allAgents: AgentInfo[]
   presets: ApiPresetInfo[]
+  mcpServers?: McpMeta[]
   catalog: AgentModelCatalog | null
   fetchingCatalog: boolean
   review?: WorkerReviewSummary
@@ -71,6 +75,7 @@ export function AgentStudio({
   isNew,
   allAgents,
   presets,
+  mcpServers = [],
   catalog,
   fetchingCatalog,
   review,
@@ -134,6 +139,16 @@ export function AgentStudio({
                   : '选「动态」时由分诊师在发送前自动定档；留空则跟随平台默认'
 
   const byId = new Map(allAgents.map((a) => [a.id, a]))
+  const attachedMcp = draft.attachedMcpServers ?? []
+  const knownMcpNames = new Set(mcpServers.map((m) => m.name))
+  const missingAttachedMcp = attachedMcp.filter((name) => !knownMcpNames.has(name))
+  const supportsSessionMcp = SESSION_MCP_BACKENDS.includes(draft.backend)
+  const toggleAttachedMcp = (name: string) => {
+    const next = attachedMcp.includes(name)
+      ? attachedMcp.filter((item) => item !== name)
+      : [...attachedMcp, name]
+    onChange({ attachedMcpServers: next.length > 0 ? next : undefined })
+  }
 
   return (
     /* 保留 dialog 与 dialog-footer 语义类，确保全页工作台 100% 兼容 smoke-ui-reliability 提交防重测试 */
@@ -440,6 +455,63 @@ export function AgentStudio({
                     className={`as-switch ${draft.sharedWorkspace ? 'is-on' : ''}`}
                     onClick={() => onChange({ sharedWorkspace: !draft.sharedWorkspace })}
                   />
+                </div>
+              )}
+
+              {/* 会话级 MCP 装配（attachedMcpServers） */}
+              {!isSys && (
+                <div className="as-mcp-section">
+                  <div className="as-mcp-head">
+                    <span className="as-mcp-title">
+                      <Plug size={13} />
+                      <span>会话级 MCP 装配</span>
+                      {attachedMcp.length > 0 && (
+                        <span className="as-mcp-count">已挂载 {attachedMcp.length}</span>
+                      )}
+                    </span>
+                    <span className="as-field-hint">
+                      {supportsSessionMcp
+                        ? '会话启动时零污染按需注入，不改写本机 CLI 全局配置'
+                        : '当前平台暂不支持会话级注入，勾选会保留并在切回 claude / agy / codex 后生效'}
+                    </span>
+                  </div>
+                  {mcpServers.length > 0 || missingAttachedMcp.length > 0 ? (
+                    <div className="as-mcp-chips" role="group" aria-label="会话级 MCP 工具选择">
+                      {mcpServers.map((mcp) => {
+                        const active = attachedMcp.includes(mcp.name)
+                        return (
+                          <button
+                            key={mcp.name}
+                            type="button"
+                            aria-pressed={active}
+                            title={mcp.description || `${mcp.name} (${mcp.transport.type})`}
+                            className={`as-mcp-chip ${active ? 'is-active' : ''}`}
+                            onClick={() => toggleAttachedMcp(mcp.name)}
+                          >
+                            <span className="as-mono">{mcp.name}</span>
+                            <span className="as-mcp-transport">{mcp.transport.type}</span>
+                          </button>
+                        )
+                      })}
+                      {missingAttachedMcp.map((name) => (
+                        <button
+                          key={`missing:${name}`}
+                          type="button"
+                          aria-pressed={true}
+                          title="该 MCP 在共享目录中已缺失，点击移除失效引用"
+                          className="as-mcp-chip is-missing"
+                          onClick={() => toggleAttachedMcp(name)}
+                        >
+                          <span className="as-mono">{name}</span>
+                          <span className="as-mcp-transport">已缺失 ×</span>
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="as-mcp-empty">
+                      共享库暂无 MCP 工具，可前往「扩展」添加或扫描本机 CLI 导入后在此按需装配。
+                    </div>
+                  )}
                 </div>
               )}
 

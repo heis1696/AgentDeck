@@ -56,6 +56,7 @@
     "smoke:delegate-reject": "node scripts/smoke-delegate-reject.mjs",
     "smoke:delegate-mutation": "node scripts/smoke-delegate-mutation.mjs",
     "smoke:mcp-delegation": "node scripts/smoke-mcp-delegation.mjs",
+    "smoke:session-mcp": "node scripts/smoke-session-mcp.mjs",
     "smoke:delegate-followup": "node scripts/smoke-delegate-followup.mjs",
     "smoke:dispatch-ack": "node scripts/smoke-dispatch-ack.mjs",
     "smoke:workspace-memory": "node scripts/smoke-workspace-memory.mjs",

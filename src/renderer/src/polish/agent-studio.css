@@ -1291,6 +1291,93 @@
   margin-top: 4px;
 }
 
+/* ---- 会话级 MCP 装配区（Card 02） ---- */
+.as-mcp-section {
+  margin-top: var(--space-3);
+  margin-bottom: var(--space-3);
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.as-mcp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.as-mcp-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-caption);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+}
+
+.as-mcp-count {
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+}
+
+.as-mcp-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.as-mcp-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--bg-raised);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  cursor: pointer;
+  transition: border-color var(--duration-quick) var(--ease-in-out), background var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out);
+}
+
+.as-mcp-chip:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.as-mcp-chip.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: var(--weight-semibold);
+}
+
+.as-mcp-chip.is-missing {
+  border-color: var(--status-failed-fg);
+  background: var(--status-failed-bg);
+  color: var(--status-failed-fg);
+}
+
+.as-mcp-transport {
+  font-size: var(--text-micro);
+  opacity: 0.78;
+}
+
+.as-mcp-empty {
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+}
+
 /* ---- 响应式（基于 .as-body 容器宽） ---- */
 @container studio (max-width: 1080px) {
   .as-layout {

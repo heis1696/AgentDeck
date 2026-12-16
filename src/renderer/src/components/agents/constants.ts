@@ -4,6 +4,9 @@ import { THINKING_PROTOCOLS } from '../../../../shared/thinking'
 /** v1 支持预设注入执行的后端面（Agent 表单的预设提示文案据此区分，非预设归属）：zcode（runtimeModel）/ claude（spawn env） */
 export const CONNECTION_BACKENDS = ['zcode', 'claude']
 
+/** 支持按会话零污染注入外部 MCP（Agent.attachedMcpServers）的后端面 */
+export const SESSION_MCP_BACKENDS = ['claude', 'agy', 'codex']
+
 export interface BackendMeta {
   label: string
   sub: string
@@ -94,6 +97,7 @@ export function isAgentDirty(draft: AgentInfo, original: AgentInfo | null): bool
     Boolean(draft.sharedWorkspace) !== Boolean(original.sharedWorkspace) ||
     (draft.systemPrompt ?? '') !== (original.systemPrompt ?? '') ||
     !sameList(draft.subordinates, original.subordinates) ||
-    !sameList(draft.consultants, original.consultants)
+    !sameList(draft.consultants, original.consultants) ||
+    !sameList(draft.attachedMcpServers, original.attachedMcpServers)
   )
 }

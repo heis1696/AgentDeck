@@ -278,6 +278,17 @@ export function AgentCard({
             <span className="tm-eng-chip is-readonly">只读共享</span>
           </>
         )}
+        {(agent.attachedMcpServers?.length ?? 0) > 0 && (
+          <>
+            <span className="tm-eng-sep">·</span>
+            <span
+              className="tm-eng-chip"
+              title={`会话级挂载 MCP：${agent.attachedMcpServers!.join('、')}`}
+            >
+              MCP <strong>{agent.attachedMcpServers!.length}</strong>
+            </span>
+          </>
+        )}
       </div>
 
       {/* 双行协作关系区：⚡ 可驱使 + 💬 可咨询 */}

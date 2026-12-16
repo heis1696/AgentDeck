@@ -13,7 +13,7 @@ import { pathToFileURL } from 'node:url'
 const root = path.resolve(import.meta.dirname, '..')
 const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-ext-smoke-'))
 const bundles = {}
-for (const name of ['mcp-store', 'hook-store', 'config-editor', 'plugin-inventory', 'plugin-cli', 'sources', 'extension-catalog']) {
+for (const name of ['mcp-store', 'hook-store', 'config-editor', 'plugin-inventory', 'plugin-cli', 'sources', 'extension-catalog', 'skill-targets', 'cli-scanner']) {
   const file = path.join(outDir, `${name}.cjs`)
   await build({ entryPoints: [path.join(root, 'src/main', `${name}.ts`)], outfile: file, bundle: true, platform: 'node', format: 'cjs', target: 'node18' })
   bundles[name] = await import(pathToFileURL(file).href)
@@ -25,6 +25,8 @@ const plugins = bundles['plugin-inventory']
 const pluginCli = bundles['plugin-cli']
 const sources = bundles['sources']
 const catalog = bundles['extension-catalog']
+const skillTargets = bundles['skill-targets']
+const scanner = bundles['cli-scanner']
 
 let failed = 0
 const ok = (condition, label) => {
@@ -629,6 +631,380 @@ ok(!!lsLocalGroup && lsLocalGroup.source.kind === 'local' && lsLocalGroup.source
 ok(!!lsLocalGroup && lsLocalGroup.skills.length === 1 && lsLocalGroup.skills[0].name === 'local-skill' && lsLocalGroup.skills[0].description === 'local 技能', 'local 组技能过滤正确')
 ok(!lsGroups.some((group) => group.source.id === 'ls-broken' || group.source.id === 'ls-empty-src'), '坏源与空源都不出组')
 ok(sources.listSkillGroups(path.join(outDir, 'no-such-ls-root')).length === 0, '注册表缺失容错（空数组不抛错）')
+
+// === 场景 12：OpenCode 目标（技能目标 + MCP 配置读写/状态/.agentdeck-bak） ===
+console.log('场景 12：OpenCode 目标（技能目标 + MCP 配置）')
+const ocSkillTargets = skillTargets.resolveAllSkillTargets(home)
+ok(skillTargets.resolveSkillTargets(home).length === 4 && ocSkillTargets.length === 5 && ocSkillTargets[4].id === 'opencode', 'resolveAllSkillTargets 追加 opencode 且保留前四项')
+const ocSkillTarget = ocSkillTargets.find((target) => target.id === 'opencode')
+ok(ocSkillTarget.dir === path.join(home, '.config', 'opencode', 'skills') && ocSkillTarget.hint === '~/.config/opencode/skills' && ocSkillTarget.label === 'OpenCode', 'opencode 技能目标路径/hint/label')
+skillTargets.installSkill(shared, 'opencode', 'url-skill-a', home)
+ok(fs.existsSync(path.join(home, '.config', 'opencode', 'skills', 'url-skill-a', 'SKILL.md')), 'opencode 目标 install 整目录拷贝')
+ok(skillTargets.skillSyncState(path.join(shared, 'skills', 'url-skill-a'), ocSkillTarget.dir, 'url-skill-a') === 'in-sync', 'opencode 目标安装后 in-sync')
+skillTargets.uninstallSkill('opencode', 'url-skill-a', home)
+ok(skillTargets.skillSyncState(path.join(shared, 'skills', 'url-skill-a'), ocSkillTarget.dir, 'url-skill-a') === 'missing', 'opencode 目标卸载后 missing')
+expectReject(() => skillTargets.installSkill(shared, 'opencode', '../evil', home), 'opencode 目标仍拒绝 .. 逃逸')
+
+const ocHome = path.join(outDir, 'opencode-home')
+const ocConfig = path.join(ocHome, '.config', 'opencode', 'opencode.json')
+ok(editor.opencodeConfigFile(ocHome) === ocConfig, 'opencodeConfigFile 指向 ~/.config/opencode/opencode.json')
+fs.mkdirSync(path.dirname(ocConfig), { recursive: true })
+fs.writeFileSync(ocConfig, JSON.stringify({ $schema: 'keep', theme: 'dark', mcp: { existing: { type: 'local', command: ['keep'], enabled: true } } }))
+editor.installMcpToOpencode(ocHome, 'oc-stdio', stdio)
+const ocAfterStdio = JSON.parse(fs.readFileSync(ocConfig, 'utf8'))
+const ocEntry = ocAfterStdio.mcp['oc-stdio']
+ok(ocAfterStdio.$schema === 'keep' && ocAfterStdio.theme === 'dark' && ocAfterStdio.mcp.existing.command[0] === 'keep', 'opencode 装入保留其它顶层/已有 mcp 键')
+ok(ocEntry.type === 'local' && Array.isArray(ocEntry.command) && ocEntry.command.join(',') === 'uvx,mcp-server-git' && ocEntry.environment.RUST_LOG === 'info' && ocEntry.enabled === true, 'opencode stdio → local（command argv 数组 + environment + enabled）')
+const ocBak = ocConfig + '.agentdeck-bak'
+ok(fs.existsSync(ocBak) && !JSON.parse(fs.readFileSync(ocBak, 'utf8')).mcp['oc-stdio'], 'opencode .agentdeck-bak 首次备份生成且为装入前状态')
+editor.installMcpToOpencode(ocHome, 'oc-http', { type: 'http', url: 'https://mcp.example/oc', headers: { Authorization: 'Bearer oc-token' } })
+editor.installMcpToOpencode(ocHome, 'oc-sse', { type: 'sse', url: 'https://mcp.example/sse' })
+const ocAfterRemote = JSON.parse(fs.readFileSync(ocConfig, 'utf8'))
+const ocHttp = ocAfterRemote.mcp['oc-http']
+const ocSse = ocAfterRemote.mcp['oc-sse']
+ok(ocHttp.type === 'remote' && ocHttp.url === 'https://mcp.example/oc' && ocHttp.headers.Authorization === 'Bearer oc-token' && ocHttp.enabled === true, 'opencode http → remote（url/headers/enabled）')
+ok(ocSse.type === 'remote' && ocSse.url === 'https://mcp.example/sse' && !('headers' in ocSse) && ocSse.enabled === true, 'opencode sse → remote（无 headers 不写键）')
+ok(!JSON.parse(fs.readFileSync(ocBak, 'utf8')).mcp['oc-http'], '已存在 .bak 不被后续装入覆盖')
+ok(editor.mcpState(ocHome, 'opencode', 'oc-stdio', stdio) === 'in-sync', 'opencode stdio 状态 in-sync')
+ok(editor.mcpState(ocHome, 'opencode', 'oc-http', { type: 'http', url: 'https://mcp.example/oc', headers: { Authorization: 'Bearer oc-token' } }) === 'in-sync', 'opencode http 状态 in-sync')
+ok(editor.mcpState(ocHome, 'opencode', 'oc-sse', { type: 'sse', url: 'https://mcp.example/sse' }) === 'in-sync', 'opencode sse 状态 in-sync')
+ok(editor.mcpState(ocHome, 'opencode', 'oc-stdio', { ...stdio, args: ['changed'] }) === 'outdated', 'opencode 改动后 outdated')
+ok(editor.mcpState(ocHome, 'opencode', 'absent', stdio) === 'missing', 'opencode 未安装为 missing')
+const ocBatch = editor.batchMcpStates(ocHome, ['claude', 'zcode', 'codex', 'opencode'], [
+  { name: 'oc-stdio', transport: stdio },
+  { name: 'oc-http', transport: { type: 'http', url: 'https://mcp.example/oc', headers: { Authorization: 'Bearer oc-token' } } }
+])
+ok(ocBatch['oc-stdio'].opencode === 'in-sync' && ocBatch['oc-http'].opencode === 'in-sync' && ocBatch['oc-stdio'].claude === 'missing', 'batchMcpStates 支持 opencode 且其它目标互不干扰')
+ok(editor.uninstallMcpFromOpencode(ocHome, 'oc-stdio'), 'uninstallMcpFromOpencode 发生删除')
+const ocAfterUninstall = JSON.parse(fs.readFileSync(ocConfig, 'utf8'))
+ok(!('oc-stdio' in ocAfterUninstall.mcp) && ocAfterUninstall.mcp.existing && ocAfterUninstall.mcp['oc-http'] && ocAfterUninstall.theme === 'dark', 'opencode 卸载只删自己的键保留其余键')
+ok(editor.uninstallMcpFromOpencode(ocHome, 'no-such') === false, 'opencode 卸载不存在的键无害返回 false')
+
+// === 场景 13：skills.sh 在线搜索 + 在线安装（本地 fixture git 仓库） ===
+console.log('场景 13：skills.sh 在线搜索与在线安装')
+const searchCalls = []
+const stubFetch = (payload, status = 200) => async (url, init) => {
+  searchCalls.push({ url, init })
+  return { status, ok: status === 200, json: async () => payload }
+}
+const searchRes = await sources.searchOnlineSkills(
+  'code review',
+  5,
+  10,
+  stubFetch({ skills: [{ skillId: 'code-review', owner: 'acme', repo: 'skills-repo', description: '审查', installs: 42 }], total: 7 })
+)
+ok(
+  searchRes.entries.length === 1 && searchRes.entries[0].skillId === 'code-review' && searchRes.entries[0].owner === 'acme' &&
+    searchRes.entries[0].repo === 'skills-repo' && searchRes.entries[0].description === '审查' && searchRes.entries[0].installs === 42 && searchRes.total === 7,
+  'searchOnlineSkills 解析 skills 数组与 total'
+)
+const searchUrl = new URL(searchCalls[0].url)
+ok(
+  searchUrl.origin + searchUrl.pathname === 'https://skills.sh/api/search' && searchUrl.searchParams.get('q') === 'code review' &&
+    searchUrl.searchParams.get('limit') === '5' && searchUrl.searchParams.get('offset') === '10',
+  'searchOnlineSkills 请求 URL 参数正确'
+)
+ok(searchCalls[0].init && searchCalls[0].init.method === 'GET' && searchCalls[0].init.signal instanceof AbortSignal, 'searchOnlineSkills 带 GET 与 AbortSignal（10s 超时）')
+for (const key of ['entries', 'results', 'data']) {
+  const shapeRes = await sources.searchOnlineSkills('x', 20, 0, stubFetch({ [key]: [{ name: `${key}-skill`, owner: 'o', repo: 'r' }] }))
+  ok(shapeRes.entries.length === 1 && shapeRes.entries[0].skillId === `${key}-skill` && shapeRes.total === 1, `searchOnlineSkills 宽松兼容 ${key} 字段`)
+}
+const non200Res = await sources.searchOnlineSkills('x', 20, 0, stubFetch({ skills: [{ skillId: 'x', owner: 'o', repo: 'r' }] }, 503))
+ok(non200Res.entries.length === 0 && non200Res.total === 0, 'searchOnlineSkills 非 200 静默空结果')
+const offlineRes = await sources.searchOnlineSkills('x', 20, 0, async () => { throw new Error('offline') })
+ok(offlineRes.entries.length === 0 && offlineRes.total === 0, 'searchOnlineSkills 离线异常静默空结果')
+const badJsonRes = await sources.searchOnlineSkills('x', 20, 0, async () => ({ status: 200, json: async () => { throw new SyntaxError('bad json') } }))
+ok(badJsonRes.entries.length === 0 && badJsonRes.total === 0, 'searchOnlineSkills 坏 JSON 静默空结果')
+const timeoutRes = await sources.searchOnlineSkills('x', 20, 0, async (_url, init) => {
+  return await new Promise((_resolve, reject) => {
+    const err = new Error('The operation was aborted')
+    err.name = 'AbortError'
+    if (init && init.signal) init.signal.addEventListener('abort', () => reject(err))
+    reject(err)
+  })
+})
+ok(timeoutRes.entries.length === 0 && timeoutRes.total === 0, 'searchOnlineSkills 超时/中断静默空结果')
+
+// 本地 fixture remotes：remotes/<owner>/<repo>.git
+const remotes = path.join(outDir, 'remotes')
+const repoA = path.join(remotes, 'acme', 'skills.git')
+fs.mkdirSync(path.join(repoA, 'nested', 'online-demo'), { recursive: true })
+fs.writeFileSync(path.join(repoA, 'nested', 'online-demo', 'SKILL.md'), '---\nname: ignored\ndescription: 在线技能\n---\nbody')
+fs.writeFileSync(path.join(repoA, 'nested', 'online-demo', 'extra.txt'), 'x')
+git(['init', repoA])
+git(['-C', repoA, 'add', '-A'])
+git(['-C', repoA, '-c', 'user.name=fixture', '-c', 'user.email=fixture@local', 'commit', '-m', 'init'])
+const repoB = path.join(remotes, 'acme', 'layouts.git')
+fs.mkdirSync(path.join(repoB, 'skills', 'layout-skills'), { recursive: true })
+fs.mkdirSync(path.join(repoB, '.agents', 'skills', 'layout-agents'), { recursive: true })
+fs.mkdirSync(path.join(repoB, 'layout-root'), { recursive: true })
+for (const [dir, name] of [
+  [['skills', 'layout-skills'], 'layout-skills'],
+  [['.agents', 'skills', 'layout-agents'], 'layout-agents'],
+  [['layout-root'], 'layout-root']
+]) {
+  fs.writeFileSync(path.join(repoB, ...dir, 'SKILL.md'), `---\nname: ${name}\ndescription: ${name}\n---\nbody`)
+}
+git(['init', repoB])
+git(['-C', repoB, 'add', '-A'])
+git(['-C', repoB, '-c', 'user.name=fixture', '-c', 'user.email=fixture@local', 'commit', '-m', 'init'])
+const tmpBefore = new Set(fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith('agentdeck-skill-online-')))
+const online1 = sources.installOnlineSkill(shared, { skillId: 'online-demo', owner: 'acme', repo: 'skills' }, remotes)
+ok(online1.name === 'online-demo' && fs.existsSync(path.join(shared, 'skills', 'online-demo', 'SKILL.md')), 'installOnlineSkill 定位嵌套目录并导入共享库')
+ok(fs.readFileSync(path.join(shared, 'skills', 'online-demo', 'SKILL.md'), 'utf8').includes('在线技能'), 'installOnlineSkill 导入内容正确')
+const online2 = sources.installOnlineSkill(shared, { skillId: 'layout-skills', owner: 'acme', repo: 'layouts' }, remotes)
+const online3 = sources.installOnlineSkill(shared, { skillId: 'layout-agents', owner: 'acme', repo: 'layouts' }, remotes)
+const online4 = sources.installOnlineSkill(shared, { skillId: 'layout-root', owner: 'acme', repo: 'layouts' }, remotes)
+ok(online2.name === 'layout-skills' && online3.name === 'layout-agents' && online4.name === 'layout-root', 'installOnlineSkill 支持 skills/<id>、.agents/skills/<id>、根 <id> 布局')
+expectReject(() => sources.installOnlineSkill(shared, { skillId: 'missing-skill', owner: 'acme', repo: 'layouts' }, remotes), 'installOnlineSkill 找不到技能抛明确错误')
+for (const [label, badEntry] of [
+  ['skillId 路径逃逸', { skillId: '../evil', owner: 'acme', repo: 'layouts' }],
+  ['skillId 含分隔符', { skillId: 'a/b', owner: 'acme', repo: 'layouts' }],
+  ['owner 非法', { skillId: 'x', owner: 'bad owner', repo: 'layouts' }],
+  ['repo 路径逃逸', { skillId: 'x', owner: 'acme', repo: '..' }]
+]) {
+  expectReject(() => sources.installOnlineSkill(shared, badEntry, remotes), `installOnlineSkill 拒绝${label}`)
+}
+const tmpAfter = fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith('agentdeck-skill-online-'))
+ok(tmpAfter.every((name) => tmpBefore.has(name)), 'installOnlineSkill 结束后临时目录已彻底清理')
+
+// === 场景 14：本机 CLI 反向扫描 + 纳管导入（假 home） ===
+console.log('场景 14：本机 CLI 反向扫描与纳管')
+const scanHome = path.join(outDir, 'scan-home')
+const scanShared = path.join(outDir, 'scan-shared')
+const seedSkill = (base, cliDirs, name, description) => {
+  const dir = path.join(base, ...cliDirs, name)
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\nname: ${name}\ndescription: ${description}\n---\nbody`)
+}
+seedSkill(scanHome, ['.claude', 'skills'], 'scan-claude', '来自 claude')
+seedSkill(scanHome, ['.codex', 'skills'], 'scan-codex', '来自 codex')
+seedSkill(scanHome, ['.zcode', 'skills'], 'scan-zcode', '来自 zcode')
+seedSkill(scanHome, ['.agents', 'skills'], 'scan-agents', '来自 agents')
+seedSkill(scanHome, ['.config', 'opencode', 'skills'], 'scan-opencode', '来自 opencode')
+fs.mkdirSync(path.join(scanHome, '.claude', 'skills', 'no-skill-file'), { recursive: true })
+fs.writeFileSync(path.join(scanHome, '.claude', 'skills', 'stray.txt'), 'not a skill')
+fs.mkdirSync(path.join(scanShared, 'skills', 'scan-claude'), { recursive: true })
+fs.writeFileSync(path.join(scanShared, 'skills', 'scan-claude', 'SKILL.md'), '---\nname: scan-claude\ndescription: 已纳管\n---\n')
+mcp.saveMcp(scanShared, { name: 'shared-mcp', description: '已纳管', transport: { type: 'stdio', command: 'keep' } })
+fs.writeFileSync(
+  path.join(scanHome, '.claude.json'),
+  JSON.stringify({
+    mcpServers: {
+      'claude-stdio': { type: 'stdio', command: 'npx', args: ['-y', 'pkg'], env: { API_TOKEN: 'secret-claude' } },
+      'shared-mcp': { command: 'keep2', args: [] }
+    }
+  })
+)
+fs.mkdirSync(path.join(scanHome, '.zcode', 'cli'), { recursive: true })
+fs.writeFileSync(
+  path.join(scanHome, '.zcode', 'cli', 'config.json'),
+  JSON.stringify({ mcp: { servers: { 'zcode-http': { type: 'http', url: 'https://zcode.example/mcp', headers: { Authorization: 'Bearer secret-zcode' } } } } })
+)
+fs.mkdirSync(path.join(scanHome, '.codex'), { recursive: true })
+fs.writeFileSync(
+  path.join(scanHome, '.codex', 'config.toml'),
+  ['[mcp_servers.codex-stdio]', 'command = "uvx"', 'args = ["mcp-codex"]', '', '[mcp_servers.codex-stdio.env]', 'CODEX_KEY = "secret-codex"', ''].join('\n')
+)
+fs.writeFileSync(
+  path.join(scanHome, '.config', 'opencode', 'opencode.json'),
+  JSON.stringify({
+    mcp: {
+      'opencode-local': { type: 'local', command: ['node', 'server.js'], environment: { OC_KEY: 'secret-oc' }, enabled: true },
+      'opencode-remote': { type: 'remote', url: 'https://opencode.example/mcp', headers: { X: 'secret-remote' }, enabled: true }
+    }
+  })
+)
+const scan = scanner.scanLocalCliAssets(scanShared, scanHome)
+ok(
+  Array.isArray(scan.scannedClis) && ['claude', 'codex', 'zcode', 'agents', 'opencode'].every((cli) => scan.scannedClis.includes(cli)),
+  'scanLocalCliAssets 返回 scannedClis'
+)
+const scanSkills = scan.items.filter((item) => item.kind === 'skill')
+ok(scanSkills.length === 5, '扫描到 5 个本机技能（缺 SKILL.md/非目录被忽略）')
+const scanSkill = (name) => scanSkills.find((item) => item.name === name)
+const scanMcp = (name) => scan.items.find((item) => item.kind === 'mcp' && item.name === name)
+ok(
+  scanSkill('scan-claude')?.alreadyManaged === true && scanSkill('scan-claude')?.sourceCli === 'claude' &&
+    scanSkill('scan-claude')?.description === '来自 claude' && scanSkill('scan-claude')?.sourcePath === path.join(scanHome, '.claude', 'skills', 'scan-claude'),
+  '技能项字段完整且 alreadyManaged 交叉命中'
+)
+ok(
+  scanSkill('scan-codex')?.alreadyManaged === false && scanSkill('scan-opencode')?.sourceCli === 'opencode' && scanSkill('scan-agents')?.sourceCli === 'agents',
+  '各 CLI 技能来源标记正确（未纳管 false）'
+)
+const claudeStdioItem = scanMcp('claude-stdio')
+ok(
+  claudeStdioItem?.sourceCli === 'claude' && claudeStdioItem?.transport.type === 'stdio' && claudeStdioItem.transport.command === 'npx' &&
+    claudeStdioItem.transport.args.join(',') === '-y,pkg' && claudeStdioItem.transport.env.API_TOKEN === 'secret-claude' && claudeStdioItem.alreadyManaged === false,
+  '扫描 claude 配置 MCP（stdio + env）'
+)
+ok(
+  scanMcp('shared-mcp')?.alreadyManaged === true && scanMcp('shared-mcp')?.sourceCli === 'claude' &&
+    scanMcp('shared-mcp')?.transport.type === 'stdio' && scanMcp('shared-mcp')?.transport.command === 'keep2',
+  '扫描 claude 扁平 command MCP 且 alreadyManaged 交叉命中'
+)
+ok(
+  scanMcp('zcode-http')?.transport.type === 'http' && scanMcp('zcode-http')?.transport.url === 'https://zcode.example/mcp' &&
+    scanMcp('zcode-http')?.transport.headers.Authorization === 'Bearer secret-zcode' && scanMcp('zcode-http')?.sourceCli === 'zcode',
+  '扫描 zcode 配置 MCP（http + headers）'
+)
+ok(
+  scanMcp('codex-stdio')?.sourceCli === 'codex' && scanMcp('codex-stdio')?.transport.type === 'stdio' && scanMcp('codex-stdio')?.transport.command === 'uvx' &&
+    scanMcp('codex-stdio')?.transport.args.join(',') === 'mcp-codex' && scanMcp('codex-stdio')?.transport.env.CODEX_KEY === 'secret-codex',
+  '扫描 codex TOML MCP（含 env 子表）'
+)
+ok(
+  scanMcp('opencode-local')?.sourceCli === 'opencode' && scanMcp('opencode-local')?.transport.type === 'stdio' &&
+    scanMcp('opencode-local')?.transport.command === 'node' && scanMcp('opencode-local')?.transport.args.join(',') === 'server.js',
+  '扫描 opencode local MCP → stdio'
+)
+ok(
+  scanMcp('opencode-remote')?.transport.type === 'http' && scanMcp('opencode-remote')?.transport.url === 'https://opencode.example/mcp' &&
+    scanMcp('opencode-remote')?.transport.headers.X === 'secret-remote',
+  '扫描 opencode remote MCP → http'
+)
+// 坏文件/缺目录静默容错
+const badScanHome = path.join(outDir, 'bad-scan-home')
+fs.mkdirSync(path.join(badScanHome, '.claude'), { recursive: true })
+fs.writeFileSync(path.join(badScanHome, '.claude.json'), '{oops')
+fs.mkdirSync(path.join(badScanHome, '.zcode', 'cli'), { recursive: true })
+fs.writeFileSync(path.join(badScanHome, '.zcode', 'cli', 'config.json'), '{oops')
+fs.mkdirSync(path.join(badScanHome, '.codex'), { recursive: true })
+fs.writeFileSync(path.join(badScanHome, '.codex', 'config.toml'), '[mcp_servers.broken\ncommand = "x"\n')
+fs.mkdirSync(path.join(badScanHome, '.config', 'opencode'), { recursive: true })
+fs.writeFileSync(path.join(badScanHome, '.config', 'opencode', 'opencode.json'), 'not-json')
+const badScan = scanner.scanLocalCliAssets(path.join(outDir, 'bad-shared'), badScanHome)
+ok(Array.isArray(badScan.items) && badScan.items.length === 0, '坏配置文件/缺目录静默容错（空清单不抛错）')
+const emptyScan = scanner.scanLocalCliAssets(path.join(outDir, 'empty-shared'), path.join(outDir, 'no-such-home'))
+ok(emptyScan.items.length === 0, '空家目录扫描容错')
+// 纳管导入
+const importResult = scanner.importLocalCliAssets(scanShared, [
+  { kind: 'skill', name: 'scan-codex', sourcePath: path.join(scanHome, '.codex', 'skills', 'scan-codex'), description: '来自 codex' },
+  { kind: 'skill', name: 'scan-claude', sourcePath: path.join(scanHome, '.claude', 'skills', 'scan-claude') },
+  { kind: 'mcp', name: 'zcode-http', transport: scanMcp('zcode-http').transport, description: 'zcode http' },
+  { kind: 'mcp', name: 'shared-mcp', transport: { type: 'stdio', command: 'dup' } },
+  { kind: 'skill', name: 'missing-source', sourcePath: path.join(scanHome, 'no-such-dir') },
+  { kind: 'mcp', name: 'Bad Name', transport: { type: 'stdio', command: 'x' } }
+])
+ok(
+  importResult.imported.some((item) => item.kind === 'skill' && item.name === 'scan-codex') && fs.existsSync(path.join(scanShared, 'skills', 'scan-codex', 'SKILL.md')),
+  'importLocalCliAssets 导入技能落共享库'
+)
+ok(
+  importResult.imported.some((item) => item.kind === 'mcp' && item.name === 'zcode-http') && mcp.readMcp(scanShared, 'zcode-http')?.transport.url === 'https://zcode.example/mcp',
+  'importLocalCliAssets 导入 MCP 复用 saveMcp'
+)
+ok(importResult.skipped.includes('scan-claude') && importResult.skipped.includes('shared-mcp'), '重名技能/MCP 跳过记入 skipped')
+ok(!fs.existsSync(path.join(scanShared, 'skills', 'scan-claude-2')) && !fs.existsSync(path.join(scanShared, 'skills', 'scan-codex-2')), '重名跳过不产生 -2 副本')
+ok(
+  importResult.errors.length === 2 && importResult.errors.some((item) => item.includes('missing-source')) && importResult.errors.some((item) => item.includes('Bad Name')),
+  '坏项（缺源路径/非法名）记入 errors 不中断整批'
+)
+const rescan = scanner.scanLocalCliAssets(scanShared, scanHome)
+ok(
+  rescan.items.find((item) => item.kind === 'skill' && item.name === 'scan-codex')?.alreadyManaged === true &&
+    rescan.items.find((item) => item.kind === 'mcp' && item.name === 'zcode-http')?.alreadyManaged === true,
+  '纳管后再次扫描 alreadyManaged 交叉命中'
+)
+
+// === 场景 15：标准 MCP JSON 片段解析 ===
+console.log('场景 15：标准 MCP JSON 片段解析')
+const snippet1 = scanner.parseMcpJsonSnippet(JSON.stringify({
+  mcpServers: {
+    'snippet-stdio': { command: 'npx', args: ['-y', 'pkg'], env: { K: 'V' } },
+    'snippet-http': { type: 'http', url: 'https://snippet.example/mcp', headers: { H: '1' } }
+  }
+}))
+ok(snippet1.errors.length === 0 && snippet1.defs.length === 2, '解析 mcpServers 片段（2 项无错）')
+const sn1 = snippet1.defs.find((item) => item.name === 'snippet-stdio')
+const sn2 = snippet1.defs.find((item) => item.name === 'snippet-http')
+ok(sn1?.transport.type === 'stdio' && sn1.transport.command === 'npx' && sn1.transport.args.join(',') === '-y,pkg' && sn1.transport.env.K === 'V', '缺 type 含 command 归 stdio')
+ok(sn2?.transport.type === 'http' && sn2.transport.url === 'https://snippet.example/mcp' && sn2.transport.headers.H === '1', 'http 显式 type 保留 headers')
+const snippet2 = scanner.parseMcpJsonSnippet(JSON.stringify({ mcp: { servers: { 'nested-http': { url: 'https://nested.example/mcp' } } } }))
+ok(
+  snippet2.errors.length === 0 && snippet2.defs.length === 1 && snippet2.defs[0].name === 'nested-http' && snippet2.defs[0].transport.type === 'http',
+  '解析 mcp.servers 嵌套片段（缺 type 含 url 归 http）'
+)
+const snippet3 = scanner.parseMcpJsonSnippet(JSON.stringify({ 'flat-sse': { type: 'sse', url: 'https://flat.example/sse' } }))
+ok(snippet3.errors.length === 0 && snippet3.defs.length === 1 && snippet3.defs[0].transport.type === 'sse', '解析扁平 <name> 片段（sse 保留）')
+const snippetBad = scanner.parseMcpJsonSnippet(JSON.stringify({
+  mcpServers: {
+    'Bad Name': { command: 'x' },
+    'no-transport': { description: '缺 command/url' },
+    'bad-env': { command: 'x', env: { K: 1 } },
+    'ok-one': { command: 'ok' }
+  }
+}))
+ok(snippetBad.defs.length === 1 && snippetBad.defs[0].name === 'ok-one' && snippetBad.errors.length === 3, '坏项进 errors 且不影响好项')
+ok(scanner.parseMcpJsonSnippet('{oops').defs.length === 0 && scanner.parseMcpJsonSnippet('{oops').errors.length === 1, '坏 JSON 片段返回 errors')
+ok(scanner.parseMcpJsonSnippet('').errors.length === 1, '空片段返回 errors')
+
+// === 场景 16：MCP 脱敏连通性探测 ===
+console.log('场景 16：MCP 脱敏连通性探测')
+let headCall = null
+const okProbe = await scanner.probeMcpServer(
+  { name: 'remote', description: '', transport: { type: 'http', url: 'https://probe.example/mcp', headers: { Authorization: 'Bearer super-secret-header' } } },
+  async (url, init) => {
+    headCall = { url, init }
+    return { status: 200 }
+  }
+)
+ok(
+  okProbe.ok === true && headCall.url === 'https://probe.example/mcp' && headCall.init.method === 'HEAD' &&
+    typeof okProbe.latencyMs === 'number' && okProbe.latencyMs >= 0,
+  'http 探测 HEAD 200 → ok'
+)
+ok(!okProbe.detail.includes('super-secret-header') && !okProbe.detail.includes('Bearer'), 'http 探测 detail 不泄漏 headers 密钥')
+const probe405 = await scanner.probeMcpServer(
+  { name: 'remote', description: '', transport: { type: 'sse', url: 'https://probe.example/sse' } },
+  async () => ({ status: 405 })
+)
+ok(probe405.ok === true && probe405.detail.includes('405'), '端点 405 亦视可达')
+const probe500 = await scanner.probeMcpServer(
+  { name: 'remote', description: '', transport: { type: 'http', url: 'https://probe.example/err' } },
+  async () => ({ status: 500 })
+)
+ok(probe500.ok === false && probe500.detail.includes('500'), '5xx 视为探测失败')
+const probeSecretErr = await scanner.probeMcpServer(
+  { name: 'remote', description: '', transport: { type: 'http', url: 'https://probe.example/x', headers: { 'X-Api-Key': 'leak-me-token' } } },
+  async () => { throw new Error('upstream rejected leak-me-token') }
+)
+ok(probeSecretErr.ok === false && !probeSecretErr.detail.includes('leak-me-token') && probeSecretErr.detail.includes('***'), '连接异常 detail 也脱敏（密钥替换为 ***）')
+const probeAbort = await scanner.probeMcpServer(
+  { name: 'remote', description: '', transport: { type: 'http', url: 'https://probe.example/timeout' } },
+  async (_url, init) => {
+    if (!init?.signal) throw new Error('missing signal')
+    const err = new Error('aborted')
+    err.name = 'AbortError'
+    throw err
+  }
+)
+ok(probeAbort.ok === false && probeAbort.detail.includes('超时'), '超时/AbortError → ok:false 超时 detail')
+const stdioOk = await scanner.probeMcpServer({
+  name: 'local',
+  description: '',
+  transport: { type: 'stdio', command: process.execPath, args: ['x'], env: { SECRET_KEY: 'env-secret-value' } }
+})
+ok(stdioOk.ok === true && !stdioOk.detail.includes('env-secret-value'), 'stdio 绝对路径可执行 → ok 且不泄漏 env 密钥')
+const stdioPathEnv = process.env.PATH
+process.env.PATH = path.dirname(process.execPath) + path.delimiter + (stdioPathEnv ?? '')
+let stdioPathOk
+try {
+  stdioPathOk = await scanner.probeMcpServer({ name: 'local', description: '', transport: { type: 'stdio', command: 'node' } })
+} finally {
+  if (stdioPathEnv === undefined) delete process.env.PATH
+  else process.env.PATH = stdioPathEnv
+}
+ok(stdioPathOk.ok === true, 'stdio PATH 中可执行 → ok')
+const stdioMissing = await scanner.probeMcpServer({ name: 'local', description: '', transport: { type: 'stdio', command: 'definitely-not-a-real-command-xyz' } })
+ok(stdioMissing.ok === false && stdioMissing.detail.includes('PATH'), 'stdio 不存在的命令 → ok:false')
+const stdioMissingAbs = await scanner.probeMcpServer({
+  name: 'local',
+  description: '',
+  transport: { type: 'stdio', command: path.join(outDir, 'no-such-executable') }
+})
+ok(stdioMissingAbs.ok === false, 'stdio 绝对路径不存在 → ok:false')
 
 fs.rmSync(outDir, { recursive: true, force: true })
 if (failed > 0) {

@@ -22,6 +22,9 @@ export function zcodeConfigFile(home: string): string {
 export function codexConfigFile(home: string): string {
   return path.join(home, '.codex', 'config.toml')
 }
+export function opencodeConfigFile(home: string): string {
+  return path.join(home, '.config', 'opencode', 'opencode.json')
+}
 
 /** 非对象安全取对象：非对象回退 undefined（调用侧据此区分「字段缺失」）。导出供 plugin-inventory 等同语义消费方复用。 */
 export function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -130,6 +133,44 @@ export function claudeMcpContainer(config: Record<string, unknown>): unknown {
 /** 容器取值器：zcode mcp.servers（嵌套两级） */
 export function zcodeMcpContainer(config: Record<string, unknown>): unknown {
   return asRecord(config.mcp)?.servers
+}
+
+// === MCP：opencode（~/.config/opencode/opencode.json 顶层 mcp[name]） ===
+
+/** opencode 目标期望值：stdio → local（command 拼 argv 数组，env → environment）；http/sse → remote；恒带 enabled:true */
+function opencodeMcpValue(transport: McpTransport): Record<string, unknown> {
+  if (transport.type === 'stdio') {
+    const value: Record<string, unknown> = {
+      type: 'local',
+      command: [transport.command, ...(transport.args ?? [])]
+    }
+    if (transport.env !== undefined) value.environment = transport.env
+    value.enabled = true
+    return value
+  }
+  const value: Record<string, unknown> = { type: 'remote', url: transport.url }
+  if (transport.headers !== undefined) value.headers = transport.headers
+  value.enabled = true
+  return value
+}
+
+/** 容器取值器：opencode 顶层 mcp（导出供 IPC/状态判定复用） */
+export function opencodeMcpContainer(config: Record<string, unknown>): unknown {
+  return config.mcp
+}
+
+/** 装到 opencode：~/.config/opencode/opencode.json 顶层 mcp[name]；只增删自己的键，其余原样保留 */
+export function installMcpToOpencode(home: string, name: string, transport: McpTransport): void {
+  const file = opencodeConfigFile(home)
+  const config = readJsonSafe(file)
+  const container = asRecord(config.mcp) ?? (config.mcp = {})
+  container[name] = stripUndefined(opencodeMcpValue(transport))
+  writeJsonWithBackup(file, config)
+}
+
+/** 从 opencode 卸载：只删 mcp[name]，文件/键缺失则不动 */
+export function uninstallMcpFromOpencode(home: string, name: string): boolean {
+  return uninstallMcpFromJson(opencodeConfigFile(home), opencodeMcpContainer, name)
 }
 
 /** JSON 配置卸 MCP：删除后容器为空对象则保留空对象（不删键，避免惊扰其它工具）；文件/容器/键不存在则不动 */
@@ -340,6 +381,7 @@ export function readCodexMcpBlock(home: string, name: string): Record<string, un
 export function mcpState(home: string, targetId: string, name: string, transport: McpTransport): SyncState {
   if (targetId === 'claude') return mcpJsonState(claudeConfigFile(home), claudeMcpContainer, name, claudeMcpValue(transport))
   if (targetId === 'zcode') return mcpJsonState(zcodeConfigFile(home), zcodeMcpContainer, name, zcodeMcpValue(transport))
+  if (targetId === 'opencode') return mcpJsonState(opencodeConfigFile(home), opencodeMcpContainer, name, opencodeMcpValue(transport))
   if (targetId === 'codex') {
     const installed = readCodexMcpBlock(home, name)
     if (!installed) return 'missing'
@@ -361,13 +403,15 @@ export function batchMcpStates(
   const hasClaude = targetIds.includes('claude')
   const hasZcode = targetIds.includes('zcode')
   const hasCodex = targetIds.includes('codex')
+  const hasOpencode = targetIds.includes('opencode')
   const claudeContainer = hasClaude ? readContainer(claudeConfigFile(home), claudeMcpContainer) : undefined
   const zcodeContainer = hasZcode ? readContainer(zcodeConfigFile(home), zcodeMcpContainer) : undefined
+  const opencodeContainer = hasOpencode ? readContainer(opencodeConfigFile(home), opencodeMcpContainer) : undefined
   const codexLines = hasCodex && fs.existsSync(codexConfigFile(home))
     ? fs.readFileSync(codexConfigFile(home), 'utf8').split('\n')
     : null
   for (const id of targetIds) {
-    if (id !== 'claude' && id !== 'zcode' && id !== 'codex') throw new Error(`未知 MCP 安装目标: ${id}`)
+    if (id !== 'claude' && id !== 'zcode' && id !== 'codex' && id !== 'opencode') throw new Error(`未知 MCP 安装目标: ${id}`)
   }
   const states: Record<string, Record<string, SyncState>> = {}
   for (const server of servers) {
@@ -379,6 +423,9 @@ export function batchMcpStates(
       } else if (targetId === 'zcode') {
         const installed = zcodeContainer?.[server.name]
         row.zcode = installed === undefined ? 'missing' : deepEqual(stripUndefined(installed), stripUndefined(zcodeMcpValue(server.transport))) ? 'in-sync' : 'outdated'
+      } else if (targetId === 'opencode') {
+        const installed = opencodeContainer?.[server.name]
+        row.opencode = installed === undefined ? 'missing' : deepEqual(stripUndefined(installed), stripUndefined(opencodeMcpValue(server.transport))) ? 'in-sync' : 'outdated'
       } else {
         const installed = codexLines ? parseCodexMcpBlockLines(codexLines, server.name) : null
         row.codex = !installed ? 'missing' : deepEqual(stripUndefined(installed), codexMcpValue(server.transport)) ? 'in-sync' : 'outdated'

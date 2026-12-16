@@ -21,6 +21,7 @@ import { prepareManualTaskStart, reconcileStartupTasks } from './handoff'
 import { EventLog } from './event-log'
 import { startIssueRetention } from './retention'
 import { AutomationStore } from './automation-store'
+import { AutomationEngine } from './automation-engine'
 import { loadSettings, saveSettings } from './settings'
 import {
   loadWindowState,
@@ -45,7 +46,7 @@ import { createDshBackend } from './backends/dsh'
 import { resolveDshCredentialsBridge } from './backends/dsh-credentials'
 import { createAgyBackend } from './backends/agy'
 import type { AgentBackend } from './backends/types'
-import { DEFAULT_SETTINGS, type AppSettings, type Task, type RunTrigger } from '../shared/types'
+import { DEFAULT_SETTINGS, type AgentThinking, type AppSettings, type Task, type RunTrigger } from '../shared/types'
 import { ensureSharedDir } from './skills'
 import { deleteReportCopies, evictIdlePoolEntries, listWorktreeMetadata, reclaimWorktree, removeWorktree, resolveRepositoryRoot, sameWorktreePath, shouldKeepTaskWorktree, setWorktreeOwner, sweepReportCopies, sweepWorktrees, uniquePathsByKey, worktreePathKey } from './git'
 import { buildFeedbackCopyMarkdown, deleteFallbackReportCopies, FALLBACK_REPORTS_SUBDIR, formatReportTurnSuffix, sweepFallbackReportCopies } from './execution/feedback-store'
@@ -78,6 +79,7 @@ let issueStore: IssueStore
 let goalStore: GoalStore
 let goalController!: GoalController
 let automationStore: AutomationStore
+let automationEngine: AutomationEngine | undefined
 let taskService: TaskService
 let agentSessions!: AgentSessionRegistry
 let meetingController!: MeetingController
@@ -189,6 +191,7 @@ function notifyTaskChanged(task: Task | null) {
   if (!task) return
   publishIssueUpdate(task)
   goalController?.onTaskChanged(task)
+  automationEngine?.onTaskChanged(task)
 }
 
 /** 集成标题栏总高 38px；Windows 原生控制按钮叠加层占 37px，让底部 1px 分割发丝线贯通左右不被遮断 */
@@ -1051,32 +1054,41 @@ const initMain = async (): Promise<void> => {
       return task
     })
 
-    // 【待定】自动化功能未经完整设计（照搬实现后未迭代），已知缺口：
-    // 1) workdir 为空/失效时 zcode 后端兜底到 os.tmpdir()，Agent 在空目录里空跑（表单却标注"可选"）
-    // 2) output='run_only' 带 suppressIssue，渲染层无任何界面展示这类任务，结果不可见
-    // 3) Automation 只存 lastRunAt/nextRunAt，无运行历史、无上次成功/失败状态，运行记录与自动化脱钩
-    // 4) update 改间隔不重算 nextRunAt（tick 已加单自动化重叠保护，跳过仍在排队/运行中的轮次）
-    // 修复方向：workdir 必填校验、run_only 结果回写自动化、task 加 automationId 归组历史
-    const activeAutomationTasks = new Map<string, string>()
-    const runAutomation = (id: string) => {
-      const automation = automationStore.get(id)
-      if (!automation || !automation.enabled || !automation.prompt.trim()) return null
-      const prevTaskId = activeAutomationTasks.get(id)
-      const prevTask = prevTaskId ? store.get(prevTaskId) : undefined
-      if (prevTask && (prevTask.status === 'queued' || prevTask.status === 'running')) return null
-      const agent = agents.find((item) => item.id === automation.agentId)
-      const task = createTask({ title: automation.name, prompt: automation.prompt, workdir: automation.workdir, backend: agent?.backend, ...(agent ? { agentId: agent.id } : {}), ...(automation.output === 'run_only' ? { suppressIssue: true } : {}) }, 'autopilot')
-      activeAutomationTasks.set(id, task.id)
-      automationStore.markRun(id)
-      runner.enqueue(store.get(task.id)!)
-      return store.get(task.id) ?? null
-    }
+    // 自动化 v2：任务剧本（Playbooks）+ 智能值班（Patrols）统一由 AutomationEngine 调度，
+    // 运行历史、Git 变动门控、配额熔断、Dry-Run 与 PATROL_VERDICT 终态回写全部在引擎内闭环。
+    automationEngine = new AutomationEngine({
+      automationStore,
+      store,
+      issueStore,
+      runner: { enqueue: (task) => runner.enqueue(task) },
+      createTask,
+      getAgent: (agentId) => agents.find((agent) => agent.id === agentId),
+      getAgents: () => agents,
+      getSubscriptionAccounts: () => subscriptionManager?.list() ?? [],
+      getAlertTiers: () => subscriptionManager?.getAlertTiers?.(),
+      notify: ({ title, body, taskId }) => {
+        try {
+          if (!Notification.isSupported()) return
+          const notification = new Notification({ title, body: (body || '').slice(0, 180) })
+          notification.on('click', () => {
+            mainWindow?.show()
+            mainWindow?.focus()
+            if (taskId) mainWindow?.webContents.send('task:focus', taskId)
+          })
+          notification.show()
+        } catch {}
+      },
+      notifyTaskChanged: (task) => notifyTaskChanged(task)
+    })
+    const runAutomation = (id: string) => automationEngine?.runNow(id).task ?? null
+    const listAutomationRuns = (automationId?: string, limit?: number) => automationStore.listRuns(automationId, limit)
+    const dryRunAutomation = async (id: string) => automationEngine!.dryRun(id)
+    const runPlaybook = async (id: string, input?: { workdir?: string; variables?: Record<string, string>; agentId?: string; thinking?: AgentThinking }) => automationEngine!.runPlaybook(id, input)
     let automationBusy = false
     const automationTick = () => {
       automationBusy = true
       try {
-        const now = Date.now()
-        for (const automation of automationStore.list()) if (automation.enabled && (automation.nextRunAt ?? now) <= now) runAutomation(automation.id)
+        automationEngine?.tick()
       } finally {
         automationBusy = false
       }
@@ -1274,6 +1286,9 @@ const initMain = async (): Promise<void> => {
       set presets(value) { presets = value },
       createTask,
       runAutomation,
+      listAutomationRuns,
+      dryRunAutomation,
+      runPlaybook,
       publishIssueUpdate
     })
   } finally {

@@ -11,14 +11,14 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import type { AgentBackend, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnResult, BackendTurnStamp } from './types'
+import type { AgentBackend, BackendExtraMcpServer, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnResult, BackendTurnStamp } from './types'
 import { bindTurn } from './types'
+import { buildAgyMcpConfig } from './mcp-injection'
 import type { BackgroundTaskKind, TaskEvent, ThinkingLevel, ToolEditMeta } from '../../shared/types'
 import { explicitThinkingLadder, resolveThinkingLevel } from '../../shared/thinking'
 import { isJsonObject, jsonNumber, jsonObject, jsonString, runCliJsonl, toolEvent, type CliJsonlRunner } from './cli-common'
 import { parseEditMeta, stringifyToolArgs } from './edit-meta'
 import { resolveCli, type ResolvedCli } from './cli-locator'
-import { AGENTDECK_MCP_TOOLS } from '../mcp-delegation-server'
 import { bgDrainGraceMs, bgKeepaliveMs, bgStaleCapMs, bgWaitCapMs, buildBackgroundWaitSnapshot, formatBgDuration, type BackgroundTaskRecord } from './background-tasks'
 import {
   agyHolPollMs,
@@ -62,30 +62,21 @@ function resolveAgyOverlayDir(stableKey?: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-agy-ctx-'))
 }
 
-function syncAgyOverlayDir(dir: string, systemPrompt?: string, mcpEndpoint?: BackendMcpEndpoint): void {
+function syncAgyOverlayDir(
+  dir: string,
+  systemPrompt?: string,
+  mcpEndpoint?: BackendMcpEndpoint,
+  extraMcpServers?: readonly BackendExtraMcpServer[]
+): void {
   const hasPrompt = !!systemPrompt?.trim()
+  const mcpConfig = buildAgyMcpConfig(mcpEndpoint, extraMcpServers)
   const agentsDir = path.join(dir, '.agents')
   fs.mkdirSync(agentsDir, { recursive: true })
-  if (mcpEndpoint) {
-    const eagerTools: Record<string, { eager: true }> = {}
-    const exposedTools = mcpEndpoint.toolNames?.length
-      ? mcpEndpoint.toolNames
-      : Object.values(AGENTDECK_MCP_TOOLS)
-    for (const toolName of exposedTools) {
-      eagerTools[toolName] = { eager: true }
-    }
+  if (mcpConfig) {
     fs.writeFileSync(
       path.join(agentsDir, 'mcp_config.json'),
-      JSON.stringify({
-        mcpServers: {
-          [mcpEndpoint.serverName]: {
-            serverUrl: mcpEndpoint.url,
-            headers: { Authorization: `Bearer ${mcpEndpoint.token}` },
-            tools: eagerTools
-          }
-        }
-      }, null, 2),
-      'utf8'
+      JSON.stringify(mcpConfig, null, 2),
+      { encoding: 'utf8', mode: 0o600 }
     )
   }
   if (hasPrompt) {
@@ -211,14 +202,15 @@ export function createAgyBackend(): AgentBackend {
     mcpEndpoint?: BackendMcpEndpoint,
     overlayDir?: string,
     idleTimeoutMs?: number,
-    thinkingProtocol?: string
+    thinkingProtocol?: string,
+    extraMcpServers?: readonly BackendExtraMcpServer[]
   ): Promise<{ sessionId: string } & BackendTurnResult> => {
     const emit = (e: Omit<TaskEvent, 'seq' | 'ts'>) => events.onEvent({ ...e, ts: Date.now() })
     const resolved = resolveAgy()
     if (!resolved) return Promise.reject(new Error('PATH 或默认安装路径上找不到 agy'))
     if (overlayDir) {
       try {
-        syncAgyOverlayDir(overlayDir, systemPrompt, mcpEndpoint)
+        syncAgyOverlayDir(overlayDir, systemPrompt, mcpEndpoint, extraMcpServers)
       } catch (err) {
         return Promise.reject(err instanceof Error ? err : new Error(String(err)))
       }
@@ -900,6 +892,7 @@ export function createAgyBackend(): AgentBackend {
     thinkingSwitchMode: 'per-turn',
     systemPromptMode: 'native',
     delegationTransport: 'mcp',
+    supportsSessionMcp: true,
     // resumeSessionId 走 `agy --resume <conversationId>`：每回合独立进程按 provider 落盘会话恢复
     supportsResume: true,
     async probe() {
@@ -913,9 +906,9 @@ export function createAgyBackend(): AgentBackend {
         })
       })
     },
-    async start({ prompt, workdir, events: rawEvents, resumeSessionId, model, thinking, thinkingProtocol, systemPrompt, mcpEndpoint, taskId, turn, idleTimeoutMs }) {
+    async start({ prompt, workdir, events: rawEvents, resumeSessionId, model, thinking, thinkingProtocol, systemPrompt, mcpEndpoint, extraMcpServers, taskId, turn, idleTimeoutMs }) {
       const dir = workdir || process.cwd()
-      const hasOverlay = !!systemPrompt?.trim() || !!mcpEndpoint
+      const hasOverlay = !!systemPrompt?.trim() || !!mcpEndpoint || (extraMcpServers?.length ?? 0) > 0
       let overlayDir = hasOverlay ? resolveAgyOverlayDir(taskId || resumeSessionId) : undefined
       const cleanupOverlay = () => {
         if (!overlayDir) return
@@ -929,7 +922,7 @@ export function createAgyBackend(): AgentBackend {
       // 一次性 CLI：每个回合一个进程；回合身份随进程绑定，被杀旧进程的迟到回调带旧身份；
       // 但同一个会话（含 --resume 续聊）复用同一个 overlayDir，保证系统规则路径稳定、不打断 Prompt Cache。
       const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, turnThinking?: ThinkingLevel, turnIdleTimeoutMs = idleTimeoutMs) =>
-        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, turnThinking ?? thinking, (r, escape) => { own = r; bgEscape = escape }, systemPrompt, mcpEndpoint, overlayDir, turnIdleTimeoutMs, thinkingProtocol)
+        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, turnThinking ?? thinking, (r, escape) => { own = r; bgEscape = escape }, systemPrompt, mcpEndpoint, overlayDir, turnIdleTimeoutMs, thinkingProtocol, extraMcpServers)
       let r: { sessionId: string } & BackendTurnResult
       try {
         r = await runTurn(prompt, resumeSessionId, turn)
