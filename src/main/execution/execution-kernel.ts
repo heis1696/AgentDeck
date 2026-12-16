@@ -532,7 +532,10 @@ export class ExecutionKernel {
   observeWatchdogTool(taskId: string, data: Record<string, unknown>) {
     const w = this.turnWatchdogs.get(taskId)
     if (!w || this.ports.toolGraceEnabled?.(taskId) === false) return
-    const id = typeof data.toolId === 'string' && data.toolId ? data.toolId : undefined
+    // 工具身份字段两种写法都认：其余后端发 toolId，ZCode 适配器发 toolCallId。
+    // 只认一种时 ZCode 工具会落到匿名计数，重复 started 只配到一个 result 就留下退不掉的宽限
+    const rawId = data.toolId ?? data.toolCallId
+    const id = typeof rawId === 'string' && rawId ? rawId : undefined
     if (data.phase === 'started') {
       if (id) w.tools.add(id)
       else w.anonymousTools++

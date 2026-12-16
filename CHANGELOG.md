@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### 修复
+
+- **ZCode 的工具事件没有被回合看门狗按工具配对**（`src/main/execution/execution-kernel.ts`）：ZCode 适配器发出的工具事件带的是 `toolCallId`，其余后端是 `toolId`，而看门狗只认后者，于是 ZCode 的工具一律落入匿名计数——同一工具重复出现 started 只配到一个结果时，工具在途宽限就退不掉，回合之后的空转要等放宽后的上限才判停。现在两种字段都认。`smoke-long-running-timeout`（此前没有脚本入口，现挂进 `smoke:all`）新增 ZCode 形状的回归。
+
 ## [0.42.0] - 2026-12-16
 
 ### 新增

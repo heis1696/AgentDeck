@@ -32,6 +32,30 @@ assert.equal(finished, false, 'second tool remains in flight')
 kernel.observeWatchdogTool('a', { phase: 'failed', toolId: 'two' })
 await first.timeout
 assert.equal(finished, true, 'normal idle timeout resumes when last tool completes')
+// ZCode 适配器发出的工具事件带 toolCallId（其余后端是 toolId）：内核两种都要认，
+// 否则 ZCode 工具只能走匿名计数——同一工具重复 started 只配到一个 result 时宽限永远退不掉
+const zcode = kernel.idleSentinel('z')
+let zcodeDone = false
+zcode.timeout.then(() => { zcodeDone = true })
+kernel.observeWatchdogTool('z', { phase: 'started', toolCallId: 'call_a' })
+kernel.observeWatchdogTool('z', { phase: 'started', toolCallId: 'call_a' })
+await sleep(250)
+assert.equal(zcodeDone, false, 'zcode-shaped in-flight tool receives grace')
+const zcodeResultAt = Date.now()
+kernel.observeWatchdogTool('z', { phase: 'result', toolCallId: 'call_a' })
+await zcode.timeout
+assert(Date.now() - zcodeResultAt < 420, 'a duplicated zcode tool start leaves no phantom grace after its only result')
+const zcodePair = kernel.idleSentinel('z2')
+let zcodePairDone = false
+zcodePair.timeout.then(() => { zcodePairDone = true })
+kernel.observeWatchdogTool('z2', { phase: 'started', toolCallId: 'call_long' })
+kernel.observeWatchdogTool('z2', { phase: 'started', toolCallId: 'call_short' })
+await sleep(250)
+kernel.observeWatchdogTool('z2', { phase: 'result', toolCallId: 'call_short' })
+await sleep(220)
+assert.equal(zcodePairDone, false, 'the still-running zcode tool keeps grace after its sibling completes')
+kernel.observeWatchdogTool('z2', { phase: 'failed', toolCallId: 'call_long' })
+await zcodePair.timeout
 const second = kernel.idleSentinel('b')
 let pausedExpired = false
 second.timeout.then(() => { pausedExpired = true })
