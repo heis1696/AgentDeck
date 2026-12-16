@@ -32,11 +32,14 @@ async function bundle(entry, name) {
 const { TaskRunner } = await bundle('src/main/runner.ts', 'smoke-inturn-runner')
 const { TaskStore } = await bundle('src/main/store.ts', 'smoke-inturn-store')
 const { createZcodeBackend } = await bundle('src/main/backends/zcode.ts', 'smoke-inturn-zcode')
+// 旧版源码只用 git 检出到临时目录（临时索引文件，不碰仓库真实索引，也不依赖 PATH 上的 tar：
+// npm run 走 cmd 时 tar 会解析到 Windows 自带的 bsdtar，处理不了这种路径）
 const oldRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-zcode-040-'))
-const archive = spawnSync('git', ['archive', '3d57ff5', 'src/main', 'src/shared'], { cwd: root, maxBuffer: 100 * 1024 * 1024 })
-assert.equal(archive.status, 0, `git archive failed: ${archive.stderr}`)
-const extracted = spawnSync('tar', ['-x', '-C', oldRoot], { input: archive.stdout })
-assert.equal(extracted.status, 0, `tar failed: ${extracted.stderr}`)
+const oldEnv = { ...process.env, GIT_INDEX_FILE: path.join(oldRoot, '.git-index') }
+for (const args of [['read-tree', '3d57ff5'], ['checkout-index', '-a', `--prefix=${oldRoot.replace(/\\/g, '/')}/`]]) {
+  const step = spawnSync('git', args, { cwd: root, env: oldEnv, maxBuffer: 100 * 1024 * 1024 })
+  assert.equal(step.status, 0, `git ${args.join(' ')} failed: ${step.stderr}`)
+}
 const oldOut = path.join(oldRoot, 'zcode-040.cjs')
 await build({ absWorkingDir: oldRoot, entryPoints: ['src/main/backends/zcode.ts'], outfile: oldOut, bundle: true, platform: 'node', format: 'cjs', target: 'node18', external: ['electron'], plugins: [wireTap] })
 const { createZcodeBackend: createOldBackend } = await import(pathToFileURL(oldOut).href)

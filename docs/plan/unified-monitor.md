@@ -1,6 +1,8 @@
 # 统一监测器（Monitor）：等待、超时与存活监测的统一方案
 
-> 状态：设计稿，待确认后施工。基线 `main @ 85f8d2e`（v0.41.0）。
+> 状态：**M0、M1 已施工验收完成（2026-12-16）**；用户已拍板放行 **M2 前置收口与 M2 交权**，并确认暂停期间 `totalMs` 冻结、恢复时顺延。施工基线 `main @ 53c48c9`（v0.41.0）。
+> M1 内核经审码判官独立复核后按 §13「独立复核与处置」修正。复核的总体结论（**不能据此交出 M2 裁决权**）不变，M2 的前置条件同见 §13。
+> M0 查清结论见 §19；契约定稿见 §5.5、§10、§11.4；不变量覆盖情况见 §14.5；M1 的范围决定见 §13。
 > 决策：2026-12-16 与用户逐条确认（§2.1）。
 > 设计把关：Astra大人（咨询 `cns_mxp5yo6m_51608e`，结论「有条件通过」，建议 M0、M1 先行）。
 > 本稿中标注「已核实」的事实均由领队对照源码逐条确认过。
@@ -152,6 +154,48 @@ ownerToken           内部校验用，不原样推给界面
 
 - **执行租约不能当心跳。** 创建执行归属时会写入 30 秒的 `leaseExpiresAt`，但代码里没有按周期续约的链路。沿用 `persistence.ts` 的 `processOwnerState()` 三态判断和 `store.ts` 的 `recoverDeadRuns()` 条件提交。Windows 上的探测会同步启动 PowerShell，必须按进程实例合并、限频、缓存。
 - **未知状态必须有兜底预算。** 允许长期 `unknown` 的等待都要有一个不可被自身心跳刷新的最终处置预算；终态已明确、连接明确退出、调用方归属失效时不再空等。否则握手彻底挂死会从 10 分钟变成 4 小时。
+- **ZCode 后台任务的证据等级（协议实测，§19.2）。** `running` 推送只在登记瞬间出现一次，静默期零推送，不能当存活证据；每 60 秒的 `process/resourceSample` 只证明 app-server 活着，属 `transport`；同实例查询 `v4/conversation/backgroundBashOutput` 是可用的主动存活证据（`target-query`），但它是新增协议请求，只能由 enforce 模式的采样器发起，shadow 不发；跨实例没有查询，resume 不回放在跑任务。
+
+### 5.5 定稿契约（M1 已落地，`src/main/execution/monitor/`）
+
+**身份**：`monitorId`（不能用 taskId 代替）、`hostInstanceId`、`identity { taskId, runId?, turnId?, generation? }`、`target { type, id, attempt? }`、`ownerToken?`、`authority: 'owner' | 'observer'`、`waitsOn?`（因果等待链，指向被等待的 monitorId：回合 → 工具调用 → 后台任务；只记录与检索，**不传播存活**）。`attempt` 每次武装递增：同一运行内重新武装看门狗不得与上一次的观察记录相撞。
+**可归因规则（R2 的落地口径）**：「不符」才无效，缺字段不当成不符；但只有 `taskId` 不足以定位一条记录——按身份投递 / 释放必须对得上一个区分键：定向 `monitorId`；目标带 `attempt` 时必须是同一个 `attempt`；否则 `runId` / `turnId` / `generation` 之一。`settleTarget` 按身份结算必须给出完整目标键 `{ identity, target }`（终态只属于一个目标）；只有 `findByIdentity` 是展示用的只读查询，允许模糊匹配。
+
+三条轴与五个时间戳按 §5.2、§5.3；另有 `lastLeaseAt`（租约不能当心跳）。
+
+**证据种类**（`evidenceKind`）：`target-status` / `target-result` / `target-query` / `attributed-message` / `tool-phase` / `process-identity` / `checkout-progress` / `exit` / `progress` / `transport` / `platform-heartbeat` / `lease` / `none`。后四种只计数或只刷新对应的传输、租约时间戳，不构成存活证据。
+
+**信号分类**（`MonitorSignalKind`）：`progress`（有效业务进展，刷新 `lastProgressAt` 与 `lastEvidenceAt`）、`evidence`（只刷新 `lastEvidenceAt`）、`transport`（只刷新 `lastTransportAt`）、`heartbeat`（只计数）、`lease`（只刷新 `lastLeaseAt`）、`terminal`（目标终态）、`verdict`（旧路径的真实裁决，仅 shadow 采集）、`control`（`armed` / `pause` / `resume` / `release` / `owner-changed` / `wake`，由管理器直接处理，不经过策略）。
+
+**结束记录**：`MonitorEnd = { exit, reasonCode, endedBy, liveness, progress, targetOutcome, elapsedMs, atWall, evidenceKind, detail? }`（`detail` 保留结束来源，如看门狗的 `timer` / `sweep`，只读快照不必回查 trace），`endedBy ∈ { target, caller, manager, ownership }`，`targetOutcome ∈ { unknown, running, succeeded, failed, lost }`（取值见 §11.4）。
+
+**预算**：`totalMs`（绝对上限，起算于 `startedAt`；进展、心跳、证据都不能移动它。暂停期间冻结、恢复时顺延——2026-12-16 已由用户拍板确认，见 §13 M4）、`idleMs`（仅 liveness=dead 时生效）、`unknownMs`（仅 liveness=unknown 时生效，起算点 `max(startedAt, lastEvidenceAt)`，不可被 heartbeat / transport / 自身 trace 刷新）、`evidenceTtlMs`（alive → unknown 的衰减）、`quietMs` / `stallMs`（进展轴）、`heartbeatMs`（周期报告）。alive 的目标只受 `totalMs` 约束；空转截止只许后移。非有限值（`NaN` / `Infinity`）视为未配置，负数按 0 计（`normalizeBudgets`）。
+
+**模式**：`off`（`open()` 返回 undefined，端口空操作，零记录零定时器）、`shadow`（建记录、写环形缓冲与 `TraceSink`；**零定时器、零业务回调**；按信号惰性建立 `authority: 'observer'` 的观察记录；`verdict` 信号结束观察记录）、`enforce`（调度并经唯一出口回调）。可按监测种类单独覆盖（`mode.kinds`）。**M1 不接线组合根，生产等价于 `off`。**
+
+**端口**：内核、运行器、管理器统一用 `MonitorSignalPort { deliver(signal) }`（带 `deliver` 的对象）；`deliver` 永不抛，异常只进 `onError` 与 trace。内核的看门狗观察点经 `ExecutionKernelPorts.monitorSignal`，运行器经 `RunnerPorts.monitorSignal` 原样转交；适配器不持有管理器实例。
+
+**基类与管理器硬性保证（策略不可覆盖）**：
+
+- R1/I01 结束至多一次，结束回调至多投递一次。
+- R2/I02 已结束、`monitorId` 不符、`ownerToken` 不符、`turnId` / `generation` 不符、旧 `revision` 的回调一律无效；按身份匹配时优先未结束的记录，且必须满足上面的可归因规则。
+- R3/I03 进展只能把空转截止往后推；普通心跳不能刷新绝对上限。
+- R4/I04 相同进展指纹不算新进展（每条监测保留最近 128 个指纹，`A → B → 重放 A` 同样不算）。
+- R5/I05 heartbeat、lease、管理器自己的 trace 不作为目标证据或进展。这是内核硬约束、策略不可覆盖：heartbeat / transport / lease 种类的信号，以及自带非证据种类的信号，经策略解释后得到的进展、终态、存活证据一律剥掉，只保留租约时间戳。
+- R6/I06 unknown / quiet 不会自行变成 dead 或成功；dead 只能来自终态（failed / lost）、exit 证据或采样分类；管理器裁决（`capped` / `idle-expired`）不写 succeeded / failed。采样得到的 dead 是推断，随后的真实终态照常写入并结束。
+- R7/I07 `markDelivered` 仅目标终态可盖，且只盖一次。
+- R8/I08 结束后的迟到终态按原监测身份记录，`takeLateDelivery` 只取一次。
+- R9/I12 `authority: 'observer'` 的记录在 enforce 下也不被管理器裁决结束、不回调，只记一条「本该裁决」的预测（`would-end`）并继续观察。
+- R10/I13 `dispose` 后全部 released、零残留定时器、每个结束回调至多一次。
+- R11/I14 同一次求值的优先级：已结束 → 忽略；caller inactive → inactive；目标终态 → settled；wake → woken；总上限 → capped；空转 / 未知预算 → idle-expired；调用方 release → released。信号按到达顺序处理。信号终态、策略给出的终态、唤醒，所有出口都过同一套优先级；enforce 下 `open()` 当场做一次入口判定（调用方已失活或目标已终态则不进入等待）；观察记录一轮记完所有到期的裁决，不被先到的一个遮住。暂停的记录不计时、不裁决，终态与释放信号照常生效，失活在下一次恢复后的检查发现。
+
+**调度器**：一个逻辑调度器，任何时刻最多一个物理定时器，只为最近的下次检查时间设；每次重算 `revision++`；装定时器前复查 `revision`，同步重入时不覆盖已装上的定时器。求值与调度用同一份有效预算（策略按存活状态筛选），否则策略排出的截止到了却没有状态会变。**空转防护**：上次求值之后没有任何变化的记录，它已到期的截止再求值也不会有结果（观察记录记过预测的裁决即属此类），调度时跳过这些只看更晚的；求值改了状态才允许零延迟再求值一轮。调度异常只进 `onError`，不传回业务调用栈，也不吞已提交的结束（结束事实与回调先交付，再重排）。
+
+**唯一裁决者**：enforce 下对同一身份与目标重复创建 owner 记录会抛错。比较按「可能是同一目标」失败即拒——两边都给出的字段不符才算不同目标，缺字段的记录不能靠省略字段绕过；创建与切模式共用同一规则。监测种类必须等于目标类型。**裁决权必须显式给出**：enforce 下 `open()` 省略 `authority` 即抛错（shadow 下缺省为观察者）。`control: owner-changed`（运行归属换手）按 `inactive / caller-inactive / ownership` 结束。跨宿主的归属校验由组合根提供（M2）。
+
+**策略**（纯函数对象，集中在 `strategies/index.ts`）：M1 实现 `child-task`、`dispatch-ack`、`background-task`、`turn`、`tool-call` 五种；`worktree-build`、`external-process` 留给 M7。**结束定性不交给策略**：exit / reasonCode / targetOutcome 的组合规则写死在基类与管理器里，策略只回答「什么算证据、什么算进展、存活怎么分类、预算怎么取」。`dispatch-ack` 到期只会得到 `capped`，管理器没有任何取消能力。
+
+**看门狗观察点**（唯一接管点）：武装 `control: armed`、续命 `transport`、工具阶段 `evidence: tool-phase`、到期 `verdict`（`detail` 区分 `timer` 真超时与 `sweep` 被取消 / 立即发送借道，并保留在结束记录的 `detail` 上）、解除 `control: release`（`disposed` 或 `shutdown`）。**端口缺省零开销**：不构造信号、不调用任何业务探针（信号正文在确认端口存在之后才构造）；观察异常一律不外传。`runId` 在武装时冻结（运行归属先于武装建立），通知时不重读当前归属。
 
 ---
 
@@ -178,6 +222,8 @@ interface MonitorStrategy<T> {
 | `tool-call` | 单个工具调用 | `execution-kernel.ts` 的 `observeWatchdogTool` |
 | `worktree-build` | 建工作树 | `git.ts` 的 `worktreeAddTimeoutFor` 与进度看门狗、`child-spawner.ts` 进度报告 |
 | `external-process` | 外部进程 | `persistence.ts` 的 `processOwnerState`（只读探测，不新增轮询） |
+
+落地的接口与上图略有出入（见 §5.5）：策略的 `sample` 与 `classify(record, trigger)` 不再由各策略自行实现——存活分类统一为 `classify(facts, snapshot)`（`facts` 由 `open().read()` 注入，策略不碰存储），结束定性收归基类与管理器，策略不能发明「成功」。
 
 两类等待不要混：
 
@@ -234,6 +280,8 @@ shadow 的记录走有界内存环形缓冲区和独立的 `TraceSink`，按需�
 
 **如何证明不改变行为**：固定时间、固定随机 ID、固定输入流的双运行差分。比较 `events.jsonl` 原始字节、任务索引、任务快照、返回结果、后端调用顺序、取消次数、回灌正文、队列内容。另需人为让 shadow 的记录端抛异常、满容量、重复收信号，原输出仍须一致。可证明的目标是确定性环境下逐字节一致，真实环境下无新增业务副作用且时序扰动有上限。
 
+**M1 的证据**（夹具 `scripts/smoke-monitor-baseline.mjs`，说明见 `scripts/monitor-baseline/README.md`）：业务汇总哈希 `8a86e5de…` 在 off、shadow 与三种故障注入（`sink-throw`、`ring-full`、`duplicate-signal`）下完全一致，且与仓库内基线清单一致；shadow 连跑三次 trace 哈希一致；shadow 的调度次数用「一调度就抛错」的时钟兜底为 0；看门狗相关场景的 trace 非空，证明接管点确实在观察。覆盖范围与未覆盖项见 §13 的 M0 完成情况。
+
 ---
 
 ## 10. 结构化事件
@@ -247,10 +295,12 @@ shadow 的记录走有界内存环形缓冲区和独立的 `TraceSink`，按需�
   execution: { runId, turnId? },
   text: '等待后台任务达到总上限，结果尚未确认',
   data: { schema: 1, monitorId, monitorKind, phase: 'started' | 'changed' | 'ended',
-          target, liveness, evidenceKind, elapsedMs, exit?, reasonCode?, targetOutcome? }
+          target, liveness, progress, evidenceKind, elapsedMs,
+          exit?, reasonCode?, endedBy?, targetOutcome? }   // 后四项仅 phase:'ended' 带，取值见 §11.4
 }
 ```
 
+- 载荷字段是内核 `MonitorSnapshot` / `MonitorEnd` 的投影（§5.5），不另造一套词；没有的字段省略，不捏造。
 - 没有回合身份的监测不捏造 `execution.turnId`。
 - 不经 `BackendSessionEvents.onEvent` 伪装成提供方事件。走独立的宿主事件写入口：条件写入并推界面，不续命看门狗，不参与委派嗅探。
 - 渲染层（`hooks/turnModel.ts:165`、`TurnTimeline.tsx:421`）必须明确处理：monitor 事件不开启新回合、不充当最终回复、不参与用量统计、不切断正在流式生成的文本、不参与工具计数和委派识别；同一监测的进展折叠展示；回合结束后的迟到对账不归入最新回合。会议面板的运行与回合隔离不得为此放松。
@@ -302,6 +352,26 @@ expireByIdleBudget()       // 真正的空转裁决
 
 `child-wait.ts` 现有的出口顺序 `inactive → settled → woken → capped` 和「入口即全部终态则不进入等待、不回调 `onWaiting(0)`」的契约，首批迁移必须保持。调用方需要更细的原因时通过 `reasonCode` 表达，不改原返回值。
 
+### 11.4 结束原因码定稿（M1 已落地）
+
+| exit | reasonCode | endedBy | 含义 | 目标结果 |
+|---|---|---|---|---|
+| `settled` | `all-terminal` | target | 目标到终态（succeeded / failed） | 终态 |
+| `settled` | `target-lost` | target | 查无此单（兼容按 settled 计） | `lost` |
+| `settled` | `target-dead` | target | 确认死亡且无结果（liveness=dead 时的 `lost`） | `lost` |
+| `woken` | `wake-condition` | caller | 调用方的提前唤醒条件成立 | 保持原值 |
+| `woken` | `manual-complete` | caller | 跳过后台等待 | 保持原值 |
+| `capped` | `total-cap` | manager | 总上限到期 | 保持 `unknown` / `running`，不盖送达 |
+| `idle-expired` | `idle-budget` | manager | liveness=dead，空转时限到期 | 同上 |
+| `idle-expired` | `unknown-budget` | manager | liveness=unknown 的最终处置预算到期 | 同上 |
+| `inactive` | `caller-inactive` | ownership | 调用方运行归属失效 | 保持原值 |
+| `released` | `superseded` | caller | 立即发送替换旧回合 | 保持原值 |
+| `released` | `user-stop` | caller | 主动停止 | 保持原值 |
+| `released` | `shutdown` | caller | 关机 / 生命周期边界 | 保持原值 |
+| `released` | `disposed` | caller | 等待句柄解除、任务被遗忘或终止协调 | 保持原值 |
+
+管理器裁决只产生 `capped` 与 `idle-expired` 两种出口，二者都不携带目标成功结果，也不盖送达（R6、R7）。
+
 ---
 
 ## 12. 重启对账
@@ -326,6 +396,8 @@ expireByIdleBudget()       // 真正的空转裁决
 7. 后续唤醒时通过独立、幂等的通知机制补送。
 
 孤儿只表示失去管理关系，不表示目标已死，也不表示还活着。
+
+**协议实测对这一节的影响（§19.2）**：ZCode 上第 4 步「有可靠的提供方查询能力时才重新对账」不成立——同实例查询走进程内 Map，重启后查不到，resume 也不回放在跑任务。重启后在跑的后台任务只能按第 3 步标 `orphaned / unknown`。可做的降级对账只有一条：台账里存下推送自带的 `outputPath`，重启后读文件尾判断「有没有新输出」——这是文件级线索，判不了进程死活，界面上要和「状态未知」分开显示。
 
 ---
 
@@ -354,12 +426,44 @@ expireByIdleBudget()       // 真正的空转裁决
 
 验收：差分夹具对未改动的代码能稳定重放并逐字节一致。
 
+**完成情况（2026-12-16）**：夹具 `scripts/smoke-monitor-baseline.mjs`（`npm run smoke:monitor-baseline`，不进 `smoke:all`，作为各监测器阶段的专项门）。已覆盖：`child-wait` 五种出口与心跳节流、`dispatch-ack` 三种结果、`ExecutionKernel` 看门狗直连七种情形、`TaskRunner` 的完成 / 取消 / 空转重试 / 立即发送 / 队列自动消费与暂停守卫、只读调查的及时与迟到回灌、ZCode 适配器的回调 / 静默孤儿 / 等待上限 / 人工跳过 / 回合内登记。八项输出面在 `TaskRunner` 场景全采；直连纯函数与适配器的场景没有任务索引等面，如实标注。
+未覆盖：真正的 `<delegate>` 委派回灌（需 worktree 与合并）、Claude / AGY 的静默成功收尾、运行中续聊失败并回滚。这些仍由现有专项冒烟各自把守，但不在差分清单里。
+顺带固化的一个旧行为：立即发送期间，`cancelled` 通知那一刻可观察到 `runner.isIdle() === true`，新回合运行后恢复 `false`——与「全程不闪烁」的预期不符，和 I09 / I13 直接相关，未修。
+
 ### M1 内核（无行为变化）
 
 - `monitor/` 模块、时钟、纯策略、内存环形缓冲与 `TraceSink`、`off / shadow / enforce` 开关。
 - 新增 `scripts/smoke-monitor-invariants.mjs`，用假时钟覆盖纯内核的不变量；登记进 `package.json`、`smoke:all`，并在 `docs/graph/INVENTORY.md` 附录 A 补一条直连映射。
 
 验收：`off` 与 `shadow` 下差分与基线逐字节一致；记录端抛异常、满容量、重复收信号不影响业务输出。
+
+**完成情况与范围决定（2026-12-16）**：
+
+- 已交付：`src/main/execution/monitor/`（时钟、信号、基类、管理器、五种策略、`createMonitorTap`）、`scripts/smoke-monitor-invariants.mjs`（34 组断言：32 组假时钟 + 2 组看门狗观察点；14 项真实源码变异红证，每项指定必须变红的测试；已登记 `smoke:monitor-invariants` 并挂进 `smoke:all`）、唯一的看门狗观察接管点（`ExecutionKernelPorts.monitorSignal`、`RunnerPorts.monitorSignal`）。契约见 §5.5。
+- **不接线组合根**：M1 不在生产里创建管理器，生产等价于 `off`；shadow 只由夹具与冒烟驱动。生产环境的 shadow 接线应在五项验收门过后单独放行。
+- **只实现五种策略**：`worktree-build`、`external-process` 随 M7 落地。
+- §14.3 的九项变异里，纯内核能表达的六项先做，独立复核后扩到 14 项（清单见 §14.3）；`usage` 前关回合（归 M6 `turn-events`）、快答窗口超时改成取消执行（归 M2 `dispatch-ack`）、删除等待结束后的槽位恢复（归 M2 `child-wait`）三项明确延后，脚本输出里逐条打印归属，不假装覆盖。
+- 验收证据见 §9「M1 的证据」。
+
+**独立复核与处置（2026-12-16）**：审码判官以 `HEAD = 64ef0e5` 加领队未提交修正为对象做了只读复核，结论是**不建议当时的 M1 直接作为 M2 的 enforce 基线，不能交出 M2 裁决权**。领队逐条对照源码核实后处置如下（编号沿用判官的）：
+
+| 编号 | 复核发现 | 处置 |
+|---|---|---|
+| B1 | 身份匹配把缺失字段当成相符；`settleTarget` 不筛目标，会把终态写给一次运行里的所有监测；看门狗通知时重读当前归属 | 已修：可归因规则、完整目标键、武装时冻结 `runId`（§5.5） |
+| B2 | 唯一裁决者的两处检查口径不一，可被缺字段绕过；裁决权可靠默认值获得；`owner-changed` 没有处理分支 | 已修：统一「可能是同一目标」失败即拒、种类必须等于目标类型、enforce 必须显式 `authority`、`owner-changed` → `inactive` |
+| B3 | 求值用原始预算、调度用策略预算，纯策略可让单定时器零延迟空转；非有限预算能进调度器；先重排再决议，重排异常会丢结束通知 | 已修：求值与调度同一份有效预算、预算归一化、空转防护、先交付结束再重排且重排异常隔离 |
+| B4 | 端口缺省时仍多调一次业务探针 `toolGraceEnabled`，且在 `try` 之外；信号构造与端口读取也在 `try` 之外 | 已修（领队上一轮引入的回归）：去掉多余探针，信号正文在确认端口后才构造；冒烟比对有无端口时的探针调用次数 |
+| H1 | 优先级没有覆盖所有出口；`open` 没有入口判定；采样得到的 dead 会拒绝随后的真实终态 | 内核部分已修（所有出口同一套优先级、入口判定、真实终态覆盖采样 dead）。`evaluate` 不采样 wake；`child-wait` 的入口快返与调用方槽位的 `finally` 收口归 M2 |
+| H2 | 送达标记可绕过实际送达；迟到结果先取后发送失败无法再取 | **未修**，列为 M2 / M5 前置：业务层持有按目标运行核验的送达凭据，内核区分领取、发送成功确认与失败重试 |
+| H3 | 模式切换、`dispose` 遇到回调重入时，结束原因与隔离可能失真 | 已修：裁决权在 trace 之后判定；读事实后复查关停与生命周期；`dispose` 先把全部记录落成 released 再逐条通知；装定时器前复查 `revision` |
+| H4 | 证据等级不是内核硬约束，策略可把 heartbeat 转成进展 | 已修：只计数信号与非证据种类经策略解释后剥掉进展、终态与存活证据 |
+| M1 | 观察记录会漏预测：被先到的裁决遮住；`totalMs: 0` 可能一次都不求值 | 已修：观察记录一轮记完所有到期裁决；空转防护替代按记录跳过 |
+| M2 | 记录不淘汰；结束后仍持有回调与采样器；`isIdle()` 的口径不明确 | 部分修：结束后释放业务闭包。淘汰与 `isIdle()` 的消费者、口径归 M2 |
+| M3 | `sweep` 只在 trace 里，`MonitorEnd` 丢失来源；`lost` 永远记成 `target-dead`，§11.4 的 `target-lost` 走不到 | 已修：`MonitorEnd.detail`；`target-lost` / `target-dead` 按 §11.4 区分 |
+| M4 | 暂停顺延 `startedAt`，与「永不移动」不一致；指纹只比上一条 | 指纹已修（有界去重）。暂停口径已于 2026-12-16 由用户拍板确认：**暂停期间冻结、恢复时顺延**（保持现行实现） |
+| 低 | 变异把任意异常算作红证；四组断言容易给出假信心 | 已修：每项变异指定必须变红的测试；`shadow-lazy-verdict` 的回调装到会结束的记录上；观察点隔离扩到端口缺省 / 正常 / 抛错 / 读取即抛并比对探针次数；补同一毫秒的四种排列与取消 → 旧终态 → 新记录 |
+
+复核结论里仍然成立的部分：**M2 接手前必须完成的前置条件**——(1) H2 的送达凭据；(2) M2 的句柄淘汰与 `isIdle()` 口径；(3) M4 的暂停口径（已由用户拍板：暂停冻结、恢复顺延）；(4) 统一求值与 `child-wait` 契约逐条对齐（入口快返、`onWaiting(0)`、槽位 `finally`）；(5) 用干净包补齐每个出口恰好释放一次槽位。M2 放行后先补齐上述前置项，再完成 `child-wait` 与 `dispatch-ack` 交权。
 
 ### M2 子单等待交权
 
@@ -447,6 +551,8 @@ expireByIdleBudget()       // 真正的空转裁决
 
 至少证明以下错误实现会变红：删除身份比较、把未知改判为死亡、把静默到期改为成功、把平台心跳算作真实进展、把报告确认条件从终态放宽到运行中、在用量事件前关闭回合、把快答窗口超时改成取消执行、让旧计时器能删除新记录、删除等待结束后的槽位恢复。
 
+纯内核已做 14 项（`scripts/smoke-monitor-invariants.mjs`；每项指定必须变红的测试，不再把任意异常算作红证）：删除身份比较、只有 taskId 就算可归因、把未知改判为死亡、把静默到期改为成功、把平台心跳算作真实进展、剥掉证据门禁、采样 dead 拒绝真实终态、lost 一律记成 target-dead、观察记录被先到的裁决遮住、指纹只比上一条、dispose 不分两步、去掉入口判定、把报告确认条件从终态放宽到运行中、旧 revision 的回调仍生效。九项里的后三项仍按 §13 的归属延后。
+
 ### 14.4 现有冒烟里锁定了旧行为的断言
 
 施工时不能以「统一重构」为由直接删除：
@@ -457,6 +563,29 @@ expireByIdleBudget()       // 真正的空转裁决
 - `scripts/smoke-meeting-investigate.mjs:146`：直接消费 `waitForChildTasks` 及其返回契约。
 
 处理方式分三步：shadow 阶段原测试原样全绿；交权阶段保留旧策略兼容场景并增加新策略期望；正式切换后有意识地更新已被产品决策废止的旧断言，并保留变异红证。
+
+### 14.5 现有冒烟覆盖情况（M0 初版）
+
+完整表格（逐条带文件行号与断言原文）在 `docs/plan/monitor-m0/invariant-coverage.md`。口径：**运行路径层**指会驱动真实 runner / 后端 / 适配器 / 存储 / Git 的断言；**内核层**指 `smoke-monitor-invariants.mjs` 的假时钟断言。两层分开算，不能互相顶替。
+
+| 口径 | 编号 |
+|---|---|
+| 运行路径层直接覆盖（基线 `53c48c9`，8 条） | I01、I02、I04、I07、I08、I09、I12、I13 |
+| 运行路径层部分覆盖（基线，6 条） | I03、I06、I10、I11、I14、I16 |
+| 运行路径层完全未覆盖（2 条） | I05、I15 |
+| M0 新增补到的部分 | I10：`smoke-zcode-inturn-bg-wait.mjs:91`、`:92` 在原回合仍阻塞时检查「后台任务已启动」落盘与台账登记；仍不是等待横幅的断言 |
+| 内核层已覆盖（`smoke-monitor-invariants.mjs`） | I01–I08、I12、I14；复核后另补同一毫秒排列、指纹重放、证据门禁、采样 dead 之后的真实终态 |
+| 内核层无对应断言 | I09、I11、I13、I15、I16 |
+
+需要留意的三点：
+
+- **有断言锁住了与新不变量方向相反的旧行为。** `smoke-runner.mjs:312`、`smoke-zcode-background.mjs:342`、`smoke-zcode-inturn-bg-wait.mjs:101/:114` 目前验证的是「心跳 / 资源采样给看门狗续命」。I05 要求平台心跳不算目标证据，I03 要求普通心跳不能无限刷新绝对上限。这些断言现在必须保持全绿，交权时要有意识地更新，不能当成「统一重构」顺手删掉。
+- **静默到期按成功收尾被三处断言锁定**（§14.4）。违反 I06 时它们仍然绿，所以 I06 在运行路径层没有守卫，M4 必须先补红证再改。
+- **缺的那一半**：I11 没有 `usage` 与 `final` 的相对顺序断言；I14 没有同一虚拟毫秒的终态 / 截止 / 取消排列（内核层已补，运行路径层仍缺）；I16 有取消后拒删他人现场的直测（`smoke-delegate.mjs:712` 取消回归③），缺「建树零进度时也有周期性可见状态」的断言。
+
+口径说明：初版把 M0 新增的 `smoke-zcode-inturn-bg-wait.mjs` 也算进了「直接覆盖」，I10 因此被记成直接；审码判官以 `53c48c9` 为基线复核后，I10 在基线上是部分覆盖（基线只钉住进入回调等待态之后的快照），上表按基线口径列出，M0 新增的部分单列。I16 同理：取消侧有直测，缺的是零进度周期可见。
+
+§14.4 的五处行号经两次独立核实（大D老师、审码判官）全部未漂移。两点补充：`smoke-backends-background.mjs:642` 的布尔条件只锁「恰好一次 `ok=true` 且保留已有回复」，断言文案提到的清理进程并没有被条件检查；`smoke-meeting-investigate.mjs:146` 是直接消费导出而不是断言，返回契约从 `:171` 起验证。
 
 ---
 
@@ -486,11 +615,11 @@ expireByIdleBudget()       // 真正的空转裁决
 2. **把解阻操作误认为超时裁决。** 取消本身会调用看门狗的 `expire()`（§11.2）。
 3. **监测器产生的事件反过来给监测对象续命。** 在现有事件管道下最容易引入，也最难从表面发现。
 
-待实测或复现才能定论的：
+原待实测或复现才能定论的三件事，M0 已查清（结论与证据见 §19）：
 
-- 静默后台任务的状态推送频率、是否有查询接口。M4 依赖它。
-- 「回合内干等被按 10 分钟判死」的真实触发链。它决定 I10 和工具身份字段错位的修法。
-- 验证门子命令退出 127 的来源。
+- 静默后台任务的状态推送频率、查询接口：**已实测**。静默期零推送；同实例有查询，跨实例没有。M4 据此定预算（§19.2）。
+- 「回合内干等被判死」的真实触发链：**已复现**。是 v0.40.0 的硬上限先判死，不是发送引发中断，也与工具身份字段错位无关（§19.1）。
+- 验证门子命令退出 127 的来源：**未查明**，线索已尽，改进清单见 §19.3。
 
 ---
 
@@ -502,13 +631,15 @@ expireByIdleBudget()       // 真正的空转裁决
 4. **首批只做 M0、M1。** 五项验收门通过后再逐段放行。
 5. **施工方式**：交接给新会话，按本稿从 M0 开始。
 
-### 17.1 写给 M0 的一条新线索（2026-12-16 核实）
+### 17.1 「回合内干等被判死」的触发链（M0 已查清，结论见 §19.1）
+
+> 以下第一段是施工前基于**当前源码**做的推测，M0 已证明它不是这次事故的原因，保留作对照。
 
 任务运行中在输入框直接发送，走的是 `TaskComposer` 的 `sendNow`：先中断当前回合再立即续聊。中断经由 `sendFollowUpNow` → `cancel()` → `sweepTaskExecutionState(..., { watchdog: 'expire' })`，而 `expire()` 给旧回合的结果就是「回合超时（N 分钟无进展，已停止本回合）」。
 
-所以用户在运行中发消息后看到的超时报错，很可能是发送动作自己产生的，而不是计时器先到点。按现有源码，当时场景里没有任何一条时钟能在用户发消息之前到期。但那一时段时间线上没有任何事件，顺序无法从日志证明。
+**修正（2026-12-16）**：这条链路在源码里真实存在，复现脚本也跑得出来，但它会留下「⚡ 已中断当前回合，立即发送新追问」的持久化留痕，而事故现场没有。事发时线上是 v0.40.0，zcode 适配器有一条「`send` 后 30 分钟、不续命」的硬上限；出事的回灌回合 20:17:49.72 发出，20:47:49.7 到期，用户的「继续」20:51:07 才到，是发给一个已经失败的任务的普通续聊。当初「没有任何一条时钟能在用户发消息之前到期」是按当前源码得出的，对当时的版本不成立。证据链见 §19.1。
 
-M0 需要用真实后端复现这条链路并给出确定结论：区分「平台先判死」与「发送引发中断并显示超时」两种情况。无论结论如何，§11.2 的拆分（`releaseWaiter(cause)` 与 `expireByIdleBudget()`）都要做。
+无论结论如何，§11.2 的拆分（`releaseWaiter(cause)` 与 `expireByIdleBudget()`）都要做：复现确认取消借道 `expire()` 时 `onFire` 同样会被调用，这个回调不能当作「真超时」的证据。
 
 另：修复字段错位后，单次工具调用的宽限不受影响（匿名计数对成对事件同样生效）；错位实际影响的是重复 started、乱序、缺 result 时宽限退不掉或提前丢失。
 
@@ -518,3 +649,82 @@ M0 需要用真实后端复现这条链路并给出确定结论：区分「平�
 
 `npm run typecheck`、`npm run build`、`npm run smoke:stage6`；改到编排、委派、sidecar、worktree 时加跑对应专项；改到提示词拼装点时跑 `smoke:prompts`；改到界面样式时跑 `check:design -- --check-baseline`；改到跨进程边界时跑 `check:architecture`；M1 起新增 `smoke:monitor-invariants`。
 新增被冒烟直连消费的导出，都要在 `docs/graph/INVENTORY.md` 附录 A 登记。
+
+M0 / M1 新增的专项门：`npm run smoke:monitor-invariants`（已进 `smoke:all`）、`npm run smoke:monitor-baseline`（off；加 `--mode shadow` 跑差分，再加 `--faults sink-throw|ring-full|duplicate-signal` 跑故障注入）、`npm run smoke:zcode-inturn-bg-wait`（依赖 git 历史里的 `3d57ff5`；旧版源码经 git 临时索引检出到临时目录，不依赖系统 tar；stdout 因 R0 采样与 `session/stop` 的先后竞态不能逐字节复现，断言不看先后）。`npm run probe:zcode-background` 是真机协议探测，需本机 ZCode 已登录，不是门。跑 `smoke:prompts`（以及包含它的 `smoke:stage6`）前设 `ELECTRON_OVERRIDE_DIST_PATH` 指向只含空 `electron.exe` 的目录。
+
+---
+
+## 19. M0 查清结论（2026-12-16）
+
+三份原始报告在 `docs/plan/monitor-m0/`：`inturn-bg-wait-repro.md`、`zcode-protocol-probe.md`、`invariant-coverage.md`。
+
+### 19.1 「回合内干等被判死」：平台先判死
+
+**结论**：是平台先判死，不是发送引发中断。凶手是 v0.40.0 zcode 适配器的硬上限（`turnSettleCapMs`，`send` 之后 30 分钟、不因线级消息续命）。内核的 10 分钟空转看门狗没有参与，工具身份字段错位也与此无关。
+
+现场证据（`t_mxogs5ca_f553974ff451/events.jsonl`，本地时间）：
+
+| 时刻 | 事实 |
+|---|---|
+| 20:17:49.711 | 「调查结果已回灌，等待继续」，12 毫秒后 `session:running`——回灌回合在此 `send` |
+| 20:46:28.850 | 「后台任务已启动」——台账登记 |
+| 20:47:03.086 | `TaskOutput(block=true, timeout=600000)` started，此后该回合再无事件 |
+| **20:47:49.7** | v0.40.0 硬上限到期：`send` + 30 分钟，不续命 |
+| 20:51:07.781 | 用户「继续」落盘，**之前没有「⚡ 已中断当前回合」留痕** |
+| 20:51:08.680 | `starting app-server`——普通续聊重启进程并 resume |
+| 之后 | 旧回合在时间线上没有任何终态 / 错误事件；首批后台任务再无「已完成」通知 |
+
+判别依据：内核看门狗最早 20:57:03 才到期（工具在途时宽限到 30 分钟）；立即发送路径在同一天 03:53 的一次真实操作里留下了中断留痕，而这次没有，说明「继续」是发给已失败任务的普通 followUp；同版本在 18:14 的另一次硬上限事故签名完全一致（无终态事件 → 用户消息 → `starting app-server`）。
+
+复现（`npm run smoke:zcode-inturn-bg-wait`，六场景特征矩阵见报告）：
+
+| 场景 | 旧回合终态 | 中断留痕 | 任务 error |
+|---|---|---|---|
+| R0 真实 v0.40.0 适配器 + 采样持续 | 无 | 无 | `等待回合结束超时（…）` |
+| R1 当前代码、完全无帧 | 无 | 无 | `等待回合结束超时（… 无事件）` |
+| R1b 当前代码 + 60 秒采样 | 正常收尾 | 无 | 无 |
+| R2 立即发送 | 无 | **有 ⚡** | 取消瞬间为 ⚡ 原文 |
+| R3 主动停止 | 无 | 无 | 无 |
+| R4 内核空转看门狗 | 无 | 无 | `回合超时（… 分钟无进展，已停止本回合）` |
+
+只有 R0 与现场吻合。
+
+**当前代码在同样输入下**：任何线级消息都会同时续命适配器上限与内核看门狗，而真实 app-server 即使任务静默也每 60 秒推一条采样（§19.2）。所以只要 app-server 还在线，v0.41.0 之后同样的输入不会再被这两条时钟判死；若从最后一帧起完全无帧且 `TaskOutput` 一直在途，两者都在约 30 分钟后到期。
+
+仍然成立的问题：回合被判死不落时间线；旧后台任务成孤儿、完成通知被静默丢弃；取消借道 `expire()` 时 `onFire` 同样被调用。
+
+### 19.2 ZCode 协议：静默期零推送；同实例可查，跨实例不可查
+
+方法与原始数据见 `zcode-protocol-probe.md`（静态枚举带字节偏移；720 秒真实 app-server 实测；第二实例 resume）。ZCode 3.19.1.10833，`zcode.cjs` 15,841,953 字节。
+
+- **静默后台任务不周期性推送 `running`。** 720 秒 `sleep` 全程只有 3 次 `session.updated`：起跑同秒双推 `running`，721 秒后一次 `completed`。静默期该任务推送数为 0；线路上只有每 60 秒一条 `process/resourceSample`（进程 CPU/RSS，不含任务字段）。推送是纯事件驱动，没有周期采样器。
+- **同实例有查询**：`v4/conversation/backgroundBashOutput { sessionId, workId }` 返回 `{ kind: "output", status, output, truncated, outputPath }`，实现是进程内 Map 加读输出文件尾。清单类方法全部 `-32601`。
+- **跨实例没有**：第二实例 resume 同一会话不回放在跑任务，对同一任务查询返回 `{ kind: "unavailable" }`。
+
+对后续阶段的约束：
+
+- M4：静默是常态，`quiet / stalled` 只能靠主动查询区分，不能靠推送指纹；同实例查询属新增协议请求，只能由 enforce 模式的采样器发起；总上限到期时若查到仍在 `running`，结论写「仍在运行、被预算截断」，不取消任务。
+- §12：重启后协议层无法对账，只能标 `orphaned / unknown`。
+- 未实测：`lost` 状态的产生条件；子代理与工作流族的推送节奏；第二实例能否收到终态推送。
+
+### 19.3 验证门退出 127：未查明
+
+已确认的事实（2026-12-15 20:46 那批验证门）：
+
+- `smoke_stage6.log` 共 134 行，最后一行是 `SMOKE PERSISTENCE: all checks passed`；下一条 `npm run smoke:run-ownership` 连 npm 横幅都没打出来。
+- 外层 `timeout 1500 bash -c "npm run smoke:stage6"` 返回 127，耗时 71 秒；同一命令在 20:51 的重跑里 226 秒通过。
+- Windows 的 Application / System / Resource-Exhaustion 日志在 20:46–20:49 没有任何记录。
+- npm 调试日志只剩最近 11 份，全是次日凌晨的，事发那份已被轮掉。
+- 那批验证门所在的 ZCode 后台任务 `exec_b2bbfede` 输出文件为 0 字节、mtime 停在 20:46:28，且始终没有完成通知——app-server 在 20:51 被重启后它成了孤儿。
+- 链上这几个冒烟脚本里没有任何显式的 127、`process.exit` 或 `taskkill`。
+
+推断与边界：127 可能来自链上某个 node / npm / cmd 进程的静默退出，也可能是壳层；现有证据不足以区分，也无法排除一次性环境因素。
+
+以后能留下线索的改进点：
+
+1. 跑门的脚本在每条命令结束后立即记录退出码、起止时间与 PID，非零退出单独落一份 stderr 与 `set -x` 轨迹。当时只取了 `$?` 和日志最后一行。
+2. 开发机把 npm 调试日志保留数调高（默认 `logs-max=10`）。
+3. AgentDeck 的工具事件里 `args` 被 `compactArgs` 截断，后台命令的完整入参（是否后台、沙箱选项）事后无法核对，至少完整保留这些开关。
+4. 验证门入口改成结构化执行：逐门记录 exit code、signal、耗时、日志路径，不再靠 shell 链 `&&` 加 `tail -1` 汇总。
+5. 后台任务台账落盘（M3）时一并记录输出文件路径与归属，app-server 重启后不再成无人认领的孤儿。
+6. 任何结束等待的裁决都写结构化事件（M3），回合被判死不再不落时间线。

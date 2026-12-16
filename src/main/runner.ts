@@ -331,7 +331,8 @@ export class TaskRunner {
     })
     // 执行内核先于一切编排组件装配：端口回调引用 runner 编排面（惰性调用，构造期不触发）
     this.kernel = new ExecutionKernel({
-      monitorSignal: ports.monitorSignal ? (signal) => { try { ports.monitorSignal?.deliver(signal) } catch {} } : undefined,
+      // 观察端口原样转交（内核侧已保证缺省零开销、异常不外传）；适配器与 runner 都不持有管理器实例
+      monitorSignal: ports.monitorSignal,
       matches: (taskId, expected) => this.store.matches(taskId, expected),
       status: (taskId) => this.store.get(taskId)?.status,
       taskSnapshot: (taskId) => {

@@ -11,7 +11,7 @@ import { SessionTurnRouter } from './session-turn-router'
 import { awaitCleanup, checkedCleanup } from './cleanup'
 import { TurnLifecycle, type EventGateToken } from '../turn-lifecycle'
 import { sameWorktreePath } from '../git'
-import type { MonitorSignal } from './monitor/monitor-signal'
+import type { MonitorSignal, MonitorSignalPort } from './monitor/monitor-signal'
 
 /** 回合事件组装请求（批次 2 由 runner 的 makeTurnEvents 提供，批次 3 后由 turn-events 模块提供） */
 export interface TurnEventsRequest {
@@ -58,6 +58,11 @@ export const toolIdleBudgetMs = (budgetMs: number): number =>
 
 interface WatchdogRecord {
   timer: NodeJS.Timeout
+  /** 观察信号的身份：taskId + 每次武装递增的 attempt（同一运行内重新武装不得与上一次的观察记录相撞）；
+   *  runId 在武装时冻结（运行归属先于武装建立），通知时不重读当前归属，旧记录的信号不会带上新运行的 runId */
+  taskId: string
+  attempt: number
+  runId?: string
   expire: (cause: 'timer' | 'sweep') => void
   budgetMs: number
   lastActivity: number
@@ -72,7 +77,8 @@ interface WatchdogRecord {
  * execution/* → runner.ts 反向 import 严禁；需要回调一律经此注入（§5.2）。
  */
 export interface ExecutionKernelPorts {
-  monitorSignal?: (signal: MonitorSignal) => void
+  /** 看门狗观察端口（只读观察，缺省零开销）：与 RunnerPorts / 适配器用同一个 MonitorSignalPort 形状，调用方直接传 manager.port */
+  monitorSignal?: MonitorSignalPort
   /** 持久层只读探针：isCurrentRun 与 bumpTurnGen 的状态同步（不持有 TaskStore 引用） */
   matches(taskId: string, expected: TaskExpectation): boolean
   status(taskId: string): TaskStatus | undefined
@@ -138,6 +144,8 @@ export class ExecutionKernel {
   readonly sessionTurns = new WeakMap<BackendSession, SessionTurnRouter>()
   /** Turn sequence for stamp ids (monotonic across sessions of one runner). */
   private turnSeq = 0
+  /** 看门狗武装序号：只用于观察信号的 target.attempt，不参与任何裁决 */
+  private watchdogAttempt = 0
   readonly turnStartObservers = new Map<string, (identity: { taskId: string; runId: string; turnId: string }) => void>()
   /** 启动即注册的中止与后台等待控制句柄（一次性 CLI 在 session 返回前就要能取消或跳过后台等待） */
   readonly launchHandles = new Map<string, { stop: () => void | Promise<unknown>; completeBackgroundWait?: () => Promise<{ ok: boolean; error?: string }> }>()
@@ -399,6 +407,7 @@ export class ExecutionKernel {
     if (!w) return
     clearTimeout(w.timer)
     this.turnWatchdogs.delete(taskId)
+    this.emitWatchdogSignal(w, () => ({ kind: 'control', control: 'release', releaseReason: 'disposed' }))
   }
 
   /** 按超时裁决当前看门狗（若仍是武装的那条）：换代 → 停会话/启动句柄 → 决议等待方 */
@@ -463,6 +472,9 @@ export class ExecutionKernel {
     // 否则会误删后继回合的定时器——后继回合从此无人看护，永久卡在 running。（I3.1）
     const record: WatchdogRecord = {
       timer: undefined as unknown as NodeJS.Timeout,
+      taskId,
+      attempt: ++this.watchdogAttempt,
+      runId: this.claims.get(taskId)?.runId,
       budgetMs,
       lastActivity: Date.now(),
       tools: new Set(),
@@ -484,24 +496,32 @@ export class ExecutionKernel {
           void Promise.resolve(this.launchHandles.get(taskId)?.stop()).catch(() => {})
         }
         fire(effectiveBudget)
-        if (this.ports.monitorSignal) {
-          try { this.ports.monitorSignal({ kind: 'verdict', identity: { taskId, runId: this.claims.get(taskId)?.runId }, target: { type: 'turn', id: taskId }, verdict: { exit: 'idle-expired', reasonCode: 'idle-budget', detail: cause }, detail: cause }) } catch {}
-        }
+        // cause 区分计时器到点（timer）与被 sweepTaskExecutionState 借道解阻（sweep，即取消/立即发送）：后者不是真超时
+        this.emitWatchdogSignal(record, () => ({ kind: 'verdict', verdict: { exit: 'idle-expired', reasonCode: 'idle-budget', detail: cause }, detail: cause }))
       }
     }
     this.turnWatchdogs.set(taskId, record)
     this.scheduleWatchdog(taskId, record)
-    if (this.ports.monitorSignal) {
-      try { this.ports.monitorSignal({ kind: 'control', control: 'armed', identity: { taskId, runId: this.claims.get(taskId)?.runId }, target: { type: 'turn', id: taskId }, detail: `budgetMs=${budgetMs};toolGrace=${this.ports.toolGraceEnabled?.(taskId) !== false}` }) } catch {}
-    }
+    this.emitWatchdogSignal(record, () => ({ kind: 'control', control: 'armed', detail: `budgetMs=${budgetMs}` }))
     return {
       timeout,
       cancel: () => {
         if (this.turnWatchdogs.get(taskId) !== record) return
         clearTimeout(record.timer)
         this.turnWatchdogs.delete(taskId)
+        this.emitWatchdogSignal(record, () => ({ kind: 'control', control: 'release', releaseReason: 'disposed' }))
       }
     }
+  }
+
+  /** 看门狗观察信号（只读观察）：端口缺省零开销——不构造信号、不调用任何业务探针；观察异常一律吞掉，绝不传回业务调用栈。
+   *  信号正文经 thunk 传入，确认端口存在之后才构造 */
+  private emitWatchdogSignal(w: WatchdogRecord, build: () => Omit<MonitorSignal, 'identity' | 'target'>) {
+    try {
+      const port = this.ports.monitorSignal
+      if (!port) return
+      port.deliver({ ...build(), identity: { taskId: w.taskId, runId: w.runId }, target: { type: 'turn', id: w.taskId, attempt: w.attempt } })
+    } catch {}
   }
 
   /** 任务有新事件（任何种类）即视为有进展：看门狗重新计时（I3.1：只重置当前记录） */
@@ -531,9 +551,7 @@ export class ExecutionKernel {
     if (!w) return
     w.lastActivity = w.pausedAt ?? Date.now()
     this.scheduleWatchdog(taskId, w)
-    if (this.ports.monitorSignal) {
-      try { this.ports.monitorSignal({ kind: 'transport', evidence: 'transport', identity: { taskId, runId: this.claims.get(taskId)?.runId }, target: { type: 'turn', id: taskId } }) } catch {}
-    }
+    this.emitWatchdogSignal(w, () => ({ kind: 'transport', evidence: 'transport' }))
   }
 
   observeWatchdogTool(taskId: string, data: Record<string, unknown>) {
@@ -551,9 +569,7 @@ export class ExecutionKernel {
       else w.anonymousTools = Math.max(0, w.anonymousTools - 1)
     } else return
     this.touchWatchdog(taskId)
-    if (this.ports.monitorSignal) {
-      try { this.ports.monitorSignal({ kind: 'evidence', evidence: 'tool-phase', identity: { taskId, runId: this.claims.get(taskId)?.runId }, target: { type: 'turn', id: taskId }, detail: `${id ?? ''}:${String(data.phase)}` }) } catch {}
-    }
+    this.emitWatchdogSignal(w, () => ({ kind: 'evidence', evidence: 'tool-phase', detail: `${id ?? ''}:${String(data.phase)}` }))
   }
 
   pauseWatchdog(taskId: string) {
@@ -722,6 +738,7 @@ export class ExecutionKernel {
     for (const [taskId, watchdog] of this.turnWatchdogs) {
       this.bumpTurnGen(taskId)
       clearTimeout(watchdog.timer)
+      this.emitWatchdogSignal(watchdog, () => ({ kind: 'control', control: 'release', releaseReason: 'shutdown' }))
     }
     this.turnWatchdogs.clear()
     for (const [, s] of this.sessions) {

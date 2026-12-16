@@ -1,0 +1,188 @@
+{
+  "meta": {
+    "version": 1,
+    "scope": "partial: child-wait, dispatch-ack, execution-kernel, runner done/cancel"
+  },
+  "scenarios": {
+    "S01-entry-settled": {
+      "result": "128e0919c86d58c8373c79286864ca3e00f09b2f7f515dac65b231723a8a268c"
+    },
+    "S01-entry-inactive": {
+      "result": "6291a25d81c8a551ea24bb1c46e416b5828673abfc687b11ed27aafbce846b38"
+    },
+    "S01-settled": {
+      "result": "d65a5ba3579a1674408dc869cb644b097b8cc3edc844b54d3f6a24fb95c12a7c"
+    },
+    "S01-woken": {
+      "result": "6447cfe616621a4f914c63b0cce81a0d890ae9176ce12f4a1b731b9818b2cfeb"
+    },
+    "S01-capped": {
+      "result": "b5ed4d44bbcedb2fecc37f18173824188700b6e1669855d12a538545f2bb1ed4"
+    },
+    "S01-heartbeat": {
+      "result": "17b922fe0d8b0c2bb01a4109f11991c2c0902005cc1aa152a6a2eeb5f53fb1e7"
+    },
+    "S01-heartbeat-throttle": {
+      "result": "2d0df2e80d5882536ce7e22037f30ad8a91d6bb50802e46edd9accbaae127e02"
+    },
+    "S02-complete": {
+      "result": "bac4ebb12f2c1690e666e95f9a8595e8cc127600e0933a77d54d244571796b64"
+    },
+    "S02-late": {
+      "result": "bb31033e7393d9036875f8273c896de6b974c0f33b53fb38d42fe67be69f0009"
+    },
+    "S02-error": {
+      "result": "5929f574a41f6f7fd545f095cf02644c7f090dc34e93705ff9925f69ad0554ca"
+    },
+    "S03-expire": {
+      "result": "62c37279859cbdab28784381cafb7186e2ac2f2a7c13127cace7e3c4fa8f0469"
+    },
+    "S03-tool-grace-expire": {
+      "result": "3606d30f9e4532c2bf966aa94202dd153d5b7464099224891ef9e1526121bf72"
+    },
+    "S03-replacement": {
+      "result": "c2353083dd40ded15d2243490104904a313e8cdb9c549bcf2f1fd0002ea563af"
+    },
+    "S03-toolId": {
+      "result": "e67d18a3a75eb56ed0c8d2031212d109635f5131bc35266ef5765c6e2a5ec980"
+    },
+    "S03-toolCallId": {
+      "result": "e67d18a3a75eb56ed0c8d2031212d109635f5131bc35266ef5765c6e2a5ec980"
+    },
+    "S03-pause-resume": {
+      "result": "c2353083dd40ded15d2243490104904a313e8cdb9c549bcf2f1fd0002ea563af"
+    },
+    "S03-shutdown": {
+      "result": "68bb0acf26687a43a7cfbdc8c2f6287f9082d6728afea3a7e975c73415db2830"
+    },
+    "S04-done": {
+      "events": "bc72294a453bba675831f7c2a474fbf315577b69027170a6d9313efab4a36e13",
+      "index": "954e028f2e48d9f765a21ce0d453861dc15f4ffc62629d4fd8dba78f14ba2534",
+      "snapshot": "973c927af5381d9f3b81f881692e170b1388c38f945c8184008efbe0a7cc3acd",
+      "result": "3991ca42166cd70a2e30af4518fc8f323279d1b61452ed723b8a4eadfda4a117",
+      "calls": "3e0074d9b494d4822d4efba2b9e92ed1067ede4bedd21d442206b3d43e811ab4",
+      "cancellations": "7f958e88315abd52386152521324c3f4b1b0aa557c4e620522d1862ca1e4c10f",
+      "prompts": "dd8d4526fc2dace0427bc9e077cd5fe18e4607c394886dcc1f65932400d693b9",
+      "queue": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570"
+    },
+    "S04-cancel-queued": {
+      "events": "6003c12bacd092f9717afa999def26ac358edd0a4264e1e59dec78d73156602b",
+      "index": "daf8ac5d5bff7013bad0f98f6315e67b491436711f2118ff08c1a7f86d06fd86",
+      "snapshot": "fa7eb134aba7e8e64b68aaae7b4c7aa30fdd39dfac45f26bc1d48fabfeb79dde",
+      "result": "b9a72744d97f4f6b890f856d1be2e11c611765427662f2be5ae7a4c4da6356e8",
+      "calls": "283d8458c1509611d60b34c9219d5ae5f1542d664628d5eaf0d96648868ce20d",
+      "cancellations": "61a8ea6542b04fff44fa9415786d6fe5eef373b238df4fe229cd1dda283084cb",
+      "prompts": "75b831ee0fae183d3ef713c894d7a00f0520fc7da87b7922e2d9670bf11cc26a",
+      "queue": "e5da9f52995b67b5c0b194fde940bed1e517d28ccae7608a62a44f906aecef9b"
+    },
+    "S04-idle-retry": {
+      "events": "040f0a3db2ff79c64011d4cbc18a5ecf02d90e10f961450b648ef168f1116dc5",
+      "index": "b0d9d6967e8dd76843e161f3297d4b21ba85c5a0ed582dbaa28d48a47fb14dde",
+      "snapshot": "e81f1226d7a431981e90d6da5052ff67895babba4b6b1f7323e35a7b378df0c9",
+      "result": "1499de1d0b0a6305eee7c7ce67cd891a3c0ec5dc996d8f0232ee966145dba0a3",
+      "calls": "84949d74c5d43c7e471e6bb2c28ccaa7ad277715cd36dded3d98166fd62c0955",
+      "cancellations": "fb8a7064e4b7bfc6e0e028210bd91827e9c22c5ed1b525dd99a46455fa5b62d5",
+      "prompts": "c245398c9b5859fc5b42baeb2d923adef014f3da6a334e61467e6e10d6054eed",
+      "queue": "bea0fc10bd85ce418f1b22842e785d55c3701e6652b1ebd43ef28b3356488e2f"
+    },
+    "S04-sendnow-ok": {
+      "events": "1082fdfc91a7baa4152b250fcb6bbd0feb024bba9123202af82cb4b6110b6b07",
+      "index": "1ca3daa3a2b91b5092defd36029c2654acdd20625f5bdf9d523ab4fbb7400e03",
+      "snapshot": "da08ed65780a65bac9fd40698aafde313417b3ec1bf274351208ec6eac76668f",
+      "result": "674796a03a378ab885a58dffe99e3bc00137f8675b98fd04bde6421fcc2f4c68",
+      "calls": "3750551d9095381a5a5d3e18124192e5d6cc6d340209d77411727d02e45d0b9b",
+      "cancellations": "fdd50b0ee3c73fce9658954e041d6077edafe090520cef69d1ccf7e7594ad6cb",
+      "prompts": "0035466d7f79188a9a8fbcb1f8be94b300d79d773422996aadf3ed7fe3513ae8",
+      "queue": "bea0fc10bd85ce418f1b22842e785d55c3701e6652b1ebd43ef28b3356488e2f"
+    },
+    "S04-sendnow-rollback": {
+      "events": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "index": "5abca9b1c5f32bce787c6054b7525d39fc1e7cf9978e2736861d1010a11fa1a8",
+      "snapshot": "76bb3352b8cd69b4d4e5eced602684a781b3f76529dcbb05c0a609d42f8d3603",
+      "result": "31279080ec8693a0a6854e4b4095fef20168e45b43b5ec843bfa41b945379dc4",
+      "calls": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+      "cancellations": "ee6b71e33fe2f11c2c41e01698695fd3745605031ac02f246661b782cb180de4",
+      "prompts": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570",
+      "queue": "c45e6e55a8eb406a5bc2958a4c866e56b3942f034a6e93459a38a329ae87dbf7"
+    },
+    "S04-queue-autodrain": {
+      "events": "e8f7d7593ef9b90fe14a4bfbfa0221caad565c08350752793f53cc4e0e3f1fbb",
+      "index": "593700133c94b8fc2fe5d8982fa0a4e9c36da416a9cd031950ed734dfc845984",
+      "snapshot": "cd67589e4970649da41857b9ec784d482e2816d837f0a0998dfcae6048bff6fb",
+      "result": "de8c4a0b147cddca83b166e22e40970992ad0e106cc13720f22a8f2493255f91",
+      "calls": "d4753aa7e7eb4f3589fd7287754caa0778b9907ed9d41dc9128092a4ae58d99d",
+      "cancellations": "7f958e88315abd52386152521324c3f4b1b0aa557c4e620522d1862ca1e4c10f",
+      "prompts": "a1ac895800df09caa888a76e50de71e6d9744821d648f80e362330bb2b57cdf8",
+      "queue": "496fc3b51bdc9b6855542631ce7b5dd0825c27daca8cba568959e6ccaf2e2973"
+    },
+    "S04-queue-paused": {
+      "events": "7eae32550108373dde58aba479f888727f55349b0ec0f37ff586e4c53a8c09bc",
+      "index": "edb9792444bc133bf0a2d7a0877196f32ab78848037e64c20cb67f7148e1bc64",
+      "snapshot": "3460c5dff04e411d7709f31d8fbc4db69596b03e14d030e491a945f5ef0165ae",
+      "result": "560370d024a018e875ed86d3ad918f13337ce8c7cbc74edaeca38b52703a8e45",
+      "calls": "3e0074d9b494d4822d4efba2b9e92ed1067ede4bedd21d442206b3d43e811ab4",
+      "cancellations": "7f958e88315abd52386152521324c3f4b1b0aa557c4e620522d1862ca1e4c10f",
+      "prompts": "a47ffb81b347c7b8c7b58213778b5af6d1dab51d6fbc14315e35189381f4ec43",
+      "queue": "2f1c3e3b7340223c88430b43a87a1100eb7fdc3410194076c11d5b5723f8c530"
+    },
+    "S05-callback": {
+      "events": "e862eb1d574572687391613f4b93285f87d8c6af596d83be87e280a91d67ad44",
+      "result": "2ab88b2c89f63c9b72969fa24989386d1d6a92076e7df2d30e2b7d4da6500bcc",
+      "calls": "3d2cd5e7aa5fbd2db1f67d85a25f69205718e00b240539c0bbd29d21b9fc42db",
+      "cancellations": "ee6b71e33fe2f11c2c41e01698695fd3745605031ac02f246661b782cb180de4",
+      "prompts": "d39e3152a84253ff581d027661dc840a3975c2193040926f7b83c127e423a840"
+    },
+    "S05-stale-orphan": {
+      "events": "20b990ee93778a5bfbb5c5f359b8b48066f0a1bc4e11cbdd2cb6cf33a94fcf4a",
+      "result": "24b030040cfb3d735d90ca931e924c2b25bc2beb641f965383a355a2ffdd4050",
+      "calls": "e82d0f6e3060863c27d2aa5681264719874cf4184a41b286a81c7704396022ea",
+      "cancellations": "3344284371f4f461ec862fa538ced74506d600bb7cd6b236ec1a8c4635fe5230",
+      "prompts": "d39e3152a84253ff581d027661dc840a3975c2193040926f7b83c127e423a840"
+    },
+    "S05-wait-cap": {
+      "events": "b79034d122a515b0c5db255e843b2c339007e45a063e9faafee9acb2fb360a6e",
+      "result": "45e389184a5b4cab766d96c9aa97a10b16bc11fe2a1744ebb2f84267bf765031",
+      "calls": "076a09351f674424c911bd67bc779e3bceed893e120167dd81bf8ef557e4f4f4",
+      "cancellations": "3344284371f4f461ec862fa538ced74506d600bb7cd6b236ec1a8c4635fe5230",
+      "prompts": "d39e3152a84253ff581d027661dc840a3975c2193040926f7b83c127e423a840"
+    },
+    "S05-manual-complete": {
+      "events": "8ac93f9308d1f9ac8f648b7f7b8fbaef60ff58daa97a2768522ef080fcd41c22",
+      "result": "65ed2f313b11d5e0384ca08d34989d019d4e6a8dec7f3bbb6b96587c6b9e23cb",
+      "calls": "3260329902104e02dc86b9666c1df9b1ddca71a769ea35f820e51fbc481f5d08",
+      "cancellations": "3344284371f4f461ec862fa538ced74506d600bb7cd6b236ec1a8c4635fe5230",
+      "prompts": "d39e3152a84253ff581d027661dc840a3975c2193040926f7b83c127e423a840"
+    },
+    "S05-in-turn": {
+      "events": "30ac0fe8133daacf269e4c9202f499638ee78d1dd3942a453999818fce96f764",
+      "result": "83318e13223a8a3d57c87b6b0ef02f986022aadcfe3496f5e3207f2e75b7ac80",
+      "calls": "3291e45f10c6bee4ea4b032bd29fb7d326a96d5a87f547aa1fd8974cec524dd0",
+      "cancellations": "4af0d5446aa28d4f0fc8473b9380450e4fc3f314006d35f328f94ebd5726d9de",
+      "prompts": "adfb7eefb9939726d113f40bef3739a634ee1d5213c26cfa95cfe57f9ae8b595"
+    },
+    "S04-investigation-feedback": {
+      "events": "3ea13e9249a7f939ffbf58c9dcf01addd23140f35c20f6d93bcd0957076b93c7",
+      "childEvents": "241555ad1483bfc05e79353fd3fa4965a22c8610d066eee5c73cce77245677fa",
+      "index": "fd22742ff5e7b7382d8f7e6811fc23e4cafcc5a0eb681221bcbc5d3018fc97d3",
+      "snapshot": "fdc82bf657c2469c0eee1a0008096470a6375950bbe22ffb987315fa93314d7f",
+      "childSnapshot": "bb93ceff4f8dff9c64a0a43c5631a0e4ae0b47c2968231c48cc97f12d7fba3ac",
+      "result": "8c9c48b76f6f4978196c4a25f7baac7b8e2c044249aa4e34fc31c417af1bf61e",
+      "calls": "553277d4cfd0280b149f8704103c070b74f332f868199a7ec1977d321d5e332f",
+      "cancellations": "115fb2aee59abe4880b9248dd702ba80d821f6a7ab156d30f072f1892137958e",
+      "prompts": "4d07fc01447933c704ee5c4c554ff543911bc964f26ea80a2bd09df57a3687d9",
+      "queue": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570"
+    },
+    "S04-late-investigation-feedback": {
+      "events": "ced34adf82fc95cb2082bf540536862a2a969d98dc7ad14c0c03d63bc50dfdef",
+      "childEvents": "e7258f1bd9c2588d8b4b88a2c97807c753342a4d9b0d036aead9f87501b30f06",
+      "index": "fa9744fff1a97ce9ecd6790fb7eb736e48ec4b629891860a5b9a783d68517a30",
+      "snapshot": "ce3b2e5b58d1c09f4af9be714591da614738e0284cc594351433d37a59da6a57",
+      "childSnapshot": "0c25d752b9cd1bff460f64ee032ef5aa784ee13d0064e14bc659d7301b525275",
+      "result": "194b695cd6a20afc5a1f3367d053c1deacbfd9e9abc085dd8fdc02c2dddce41e",
+      "calls": "68301b6222670e3c950bf45b48d13cdb1784b0a4aa84fda88e6b7a3f1e62e71a",
+      "cancellations": "115fb2aee59abe4880b9248dd702ba80d821f6a7ab156d30f072f1892137958e",
+      "prompts": "36edeff7e6c43c8d50435d9e55254acb6c5fb2b09bf4b77dd03d2315e05d5ef5",
+      "queue": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570"
+    }
+  }
+}
