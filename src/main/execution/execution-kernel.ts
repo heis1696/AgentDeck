@@ -298,6 +298,7 @@ export class ExecutionKernel {
       },
       onSessionId: (sessionId, stamp) => { pick(stamp)?.events.onSessionId?.(sessionId) },
       onBackgroundWait: (wait, stamp) => { pick(stamp)?.events.onBackgroundWait?.(wait) },
+      onMonitorSignal: (signal, stamp) => { pick(stamp)?.events.onMonitorSignal?.(signal) },
       onContextUsage: (usage, stamp) => { pick(stamp)?.events.onContextUsage?.(usage) },
       onLaunch: (handle) => {
         const record = router.current()

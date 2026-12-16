@@ -16,11 +16,11 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { randomBytes } from 'node:crypto'
-import type { AgentBackend, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnResult, BackendTurnStamp } from './types'
+import type { AgentBackend, BackendBackgroundObservation, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnResult, BackendTurnStamp } from './types'
 import { bindTurn } from './types'
 import type { BackgroundTaskKind, ContextUsagePatch, TaskEvent, ThinkingLevel, ToolEditMeta } from '../../shared/types'
 import { ladderFor, resolveThinkingLevel } from '../../shared/thinking'
-import { isJsonObject, jsonNumber, jsonObject, jsonString, runCliJsonl, toolEvent, type CliJsonlRunner } from './cli-common'
+import { isJsonObject, jsonNumber, jsonObject, jsonString, runCliJsonl, toolEvent, type CliJsonlRunner, type JsonObject } from './cli-common'
 import { parseEditMeta, stringifyToolArgs } from './edit-meta'
 import { resolveCli, probeCli } from './cli-locator'
 import { bgDrainGraceMs, bgKeepaliveMs, bgStaleCapMs, bgWaitCapMs, buildBackgroundWaitSnapshot, formatBgDuration, type BackgroundTaskRecord } from './background-tasks'
@@ -225,6 +225,70 @@ export function createClaudeBackend(): AgentBackend {
     const bgSnapshot = () =>
       buildBackgroundWaitSnapshot({ since: bgWaitSince, tasks: [...bgTasks.values()], canCompleteNow: true })
     const bgLabels = () => [...bgTasks.values()].map((t) => t.label).join('、')
+
+    // ---- M3 观测信号（只增发可选 onMonitorSignal；调用方未提供时零开销，不改任何静默/上限裁决）----
+    /** 已发过 terminal 的任务（exactly-once）：background_tasks_changed 与 task_notification
+     *  背靠背（同一 task_id）只发一次终态，先到者赢 */
+    const bgTerminalEmitted = new Set<string>()
+    /** 最后已知原始 status（changed/task_started/task_notification 均刷新）：静默对账移除时定性用 */
+    const bgStatusById = new Map<string, string>()
+    /** 显式终态通知（task_notification 必然是终态）的 outcome 映射：completed→succeeded / lost→lost / 其余→failed */
+    const bgNotificationOutcome = (status: string): 'succeeded' | 'failed' | 'lost' =>
+      status === 'completed' ? 'succeeded' : status === 'lost' ? 'lost' : 'failed'
+    /** 静默对账移除时的定性：仅当最后已知 status 明确终态才给 outcome，未知/在跑一律不捏造 */
+    const BG_TERMINAL_STATUS_OUTCOMES: Record<string, 'succeeded' | 'failed' | 'lost'> = {
+      completed: 'succeeded', succeeded: 'succeeded', ok: 'succeeded',
+      failed: 'failed', error: 'failed', killed: 'failed', cancelled: 'failed', canceled: 'failed',
+      timed_out: 'failed', timeout: 'failed', expired: 'failed', aborted: 'failed', spawn_error: 'failed',
+      lost: 'lost'
+    }
+    const bgKnownOutcome = (status: string | undefined): BackendBackgroundObservation['outcome'] | undefined =>
+      status ? BG_TERMINAL_STATUS_OUTCOMES[status.toLowerCase()] : undefined
+    /** 载荷输出文件路径线索（output_file / outputPath / log_path 任一非空字符串） */
+    const bgOutputPathOf = (rec: JsonObject): string | undefined => {
+      for (const key of ['output_file', 'outputPath', 'log_path']) {
+        const value = jsonString(rec[key])
+        if (value) return value
+      }
+      return undefined
+    }
+    /** 台账条目 → 观测信号正文（缺省键不带；inTurn=回合内与否、sessionId 随当前会话） */
+    const bgObservation = (
+      rec: BackgroundTaskRecord,
+      event: BackendBackgroundObservation['event'],
+      extra?: { status?: string; outcome?: BackendBackgroundObservation['outcome'] }
+    ): BackendBackgroundObservation => ({
+      event,
+      providerTaskId: rec.taskId,
+      providerSessionId: sessionId || undefined,
+      kind: rec.kind ?? 'other',
+      label: rec.label,
+      ...(rec.toolName ? { toolName: rec.toolName } : {}),
+      ...(rec.command ? { command: rec.command } : {}),
+      ...(rec.outputPath ? { outputPath: rec.outputPath } : {}),
+      ...(rec.outputBytes !== undefined ? { outputBytes: rec.outputBytes } : {}),
+      ...(rec.outputSignature !== undefined ? { outputSignature: rec.outputSignature } : {}),
+      ...(rec.cancellable !== undefined ? { cancellable: rec.cancellable } : {}),
+      startedAt: rec.startedAt,
+      lastActivityAt: rec.lastActivityAt,
+      ...(extra?.status ? { status: extra.status } : {}),
+      ...(extra?.outcome ? { outcome: extra.outcome } : {}),
+      inTurn: !bgWaiting
+    })
+    const emitBgSignal = (
+      rec: BackgroundTaskRecord,
+      event: BackendBackgroundObservation['event'],
+      extra?: { status?: string; outcome?: BackendBackgroundObservation['outcome'] }
+    ) => events.onMonitorSignal?.({ type: 'background-task', observation: bgObservation(rec, event, extra) })
+    /** task_notification / 静默移除共用的 terminal 发射入口（exactly-once） */
+    const emitBgTerminal = (
+      rec: BackgroundTaskRecord,
+      extra: { status?: string; outcome?: BackendBackgroundObservation['outcome'] }
+    ) => {
+      if (bgTerminalEmitted.has(rec.taskId)) return
+      bgTerminalEmitted.add(rec.taskId)
+      emitBgSignal(rec, 'terminal', extra)
+    }
     const finish = (ok: boolean, response: string, error?: string) => {
       if (settled) return
       settled = true
@@ -367,7 +431,9 @@ export function createClaudeBackend(): AgentBackend {
         } else if (j.type === 'system' && j.subtype === 'background_tasks_changed') {
           // 权威全量同步：以本行 tasks 为准重建台账
           const now = Date.now()
+          const prevIds = new Set(bgTasks.keys())
           const prevKey = [...bgTasks.keys()].sort().join(',')
+          const nextIds = new Set<string>()
           const list = Array.isArray(j.tasks) ? j.tasks : []
           bgTasks.clear()
           for (const item of list) {
@@ -377,6 +443,9 @@ export function createClaudeBackend(): AgentBackend {
             const taskType = jsonString(rec.task_type)
             const kind: BackgroundTaskKind = taskType === 'local_agent' ? 'subagent' : taskType === 'local_bash' ? 'bash' : 'other'
             const label = jsonString(rec.description) || taskType || taskId
+            const outputPath = bgOutputPathOf(rec)
+            const status = jsonString(rec.status)
+            if (status) bgStatusById.set(taskId, status)
             bgLabelsById.set(taskId, label)
             bgTasks.set(taskId, {
               taskId,
@@ -384,11 +453,27 @@ export function createClaudeBackend(): AgentBackend {
               kind,
               ...(taskType ? { toolName: taskType } : {}),
               startedAt: bgFirstSeen.get(taskId) ?? now,
-              lastActivityAt: now
+              lastActivityAt: now,
+              ...(outputPath ? { outputPath } : {})
             })
             if (!bgFirstSeen.has(taskId)) bgFirstSeen.set(taskId, now)
+            nextIds.add(taskId)
           }
           if (list.length > 0) sawBackgroundTask = true
+          // M3 观测：对新增发 registered；对移除发 terminal 仅当尚未经 task_notification 移除
+          // （exactly-once：先到的显式通知/对账移除赢，另一路不再重复发）
+          for (const taskId of nextIds) {
+            if (prevIds.has(taskId) || bgTerminalEmitted.has(taskId)) continue
+            const rec = bgTasks.get(taskId)
+            if (rec) emitBgSignal(rec, 'registered', { status: bgStatusById.get(taskId) ?? 'running' })
+          }
+          for (const taskId of prevIds) {
+            if (nextIds.has(taskId) || bgTerminalEmitted.has(taskId)) continue
+            const rec = bgTasks.get(taskId)
+            if (!rec) continue
+            const status = bgStatusById.get(taskId)
+            emitBgTerminal(rec, { ...(status ? { status } : {}), ...(bgKnownOutcome(status) ? { outcome: bgKnownOutcome(status) } : {}) })
+          }
           if (bgWaiting) {
             if (bgTasks.size > 0) {
               events.onBackgroundWait?.(bgSnapshot())
@@ -408,6 +493,9 @@ export function createClaudeBackend(): AgentBackend {
           const label = jsonString(j.description) || taskType || taskId
           if (taskId) {
             const kind: BackgroundTaskKind = taskType === 'local_agent' ? 'subagent' : taskType === 'local_bash' ? 'bash' : 'other'
+            const outputPath = bgOutputPathOf(j)
+            const status = jsonString(j.status)
+            if (status) bgStatusById.set(taskId, status)
             const prev = bgTasks.get(taskId)
             bgLabelsById.set(taskId, label)
             bgTasks.set(taskId, {
@@ -416,9 +504,23 @@ export function createClaudeBackend(): AgentBackend {
               kind,
               ...(taskType ? { toolName: taskType } : {}),
               startedAt: prev?.startedAt ?? bgFirstSeen.get(taskId) ?? now,
-              lastActivityAt: now
+              lastActivityAt: now,
+              ...(outputPath ? { outputPath } : {})
             })
             if (!bgFirstSeen.has(taskId)) bgFirstSeen.set(taskId, now)
+            // M3 观测：首次登记发 registered；已存在（background_tasks_changed 背靠背先登记过）
+            // 仅在元数据/label/outputPath 有变化时发 updated，绝不重复发两次 registered
+            const merged = bgTasks.get(taskId)
+            if (merged && !bgTerminalEmitted.has(taskId)) {
+              if (!prev) {
+                emitBgSignal(merged, 'registered', { status: status || 'running' })
+              } else {
+                const metaChanged = merged.label !== prev.label
+                  || merged.kind !== prev.kind
+                  || (!!merged.outputPath && merged.outputPath !== prev.outputPath)
+                if (metaChanged) emitBgSignal(merged, 'updated', { status: status || bgStatusById.get(taskId) })
+              }
+            }
           }
           emit({ kind: 'status', text: `后台任务已启动: ${label}` })
           if (bgWaiting) {
@@ -430,6 +532,18 @@ export function createClaudeBackend(): AgentBackend {
           const rec = taskId ? bgTasks.get(taskId) : undefined
           if (!rec) return
           rec.lastActivityAt = Date.now()
+          // M3 观测：仅在可见字段（输出路径/字节）真实变化时发 updated——重复无变化快照不发冗余信号
+          const outputPath = bgOutputPathOf(j)
+          const outputBytes = jsonNumber(j.output_bytes) ?? jsonNumber(j.outputBytes)
+          const outputChanged = (!!outputPath && outputPath !== rec.outputPath)
+            || (outputBytes !== undefined && outputBytes !== rec.outputBytes)
+          if (outputPath && outputPath !== rec.outputPath) rec.outputPath = outputPath
+          if (outputBytes !== undefined && outputBytes !== rec.outputBytes) rec.outputBytes = outputBytes
+          if (outputChanged && !bgTerminalEmitted.has(taskId)) {
+            const status = jsonString(j.status)
+            if (status) bgStatusById.set(taskId, status)
+            emitBgSignal(rec, 'updated', { status: status || bgStatusById.get(taskId) })
+          }
           if (bgWaiting) {
             armStaleTimer()
             events.onBackgroundWait?.(bgSnapshot())
@@ -443,6 +557,15 @@ export function createClaudeBackend(): AgentBackend {
           const label = rec?.label ?? bgLabelsById.get(taskId) ?? taskId
           const status = jsonString(j.status) || 'completed'
           if (rec) rec.lastActivityAt = Date.now()
+          bgStatusById.set(taskId, status)
+          // M3 观测：显式终态通知 → terminal（completed→succeeded / lost→lost / 其余→failed）；
+          // 台账可能已被 background_tasks_changed 提前移除：回退 bgFirstSeen/bgLabelsById 组装条目
+          emitBgTerminal(rec ?? {
+            taskId,
+            label,
+            startedAt: bgFirstSeen.get(taskId) ?? Date.now(),
+            lastActivityAt: Date.now()
+          }, { status, outcome: bgNotificationOutcome(status) })
           if (status === 'failed') emit({ kind: 'status', text: `后台任务失败: ${label}` })
           else emit({ kind: 'status', text: `后台任务已完成: ${label}` })
           if (status === 'completed' || status === 'failed') bgTasks.delete(taskId)

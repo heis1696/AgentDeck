@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import type { AgentBackend, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnResult, BackendTurnStamp } from './types'
+import type { AgentBackend, BackendBackgroundObservation, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnResult, BackendTurnStamp } from './types'
 import { bindTurn } from './types'
 import type { BackgroundTaskKind, TaskEvent, ThinkingLevel, ToolEditMeta } from '../../shared/types'
 import { explicitThinkingLadder, resolveThinkingLevel } from '../../shared/thinking'
@@ -312,6 +312,32 @@ export function createAgyBackend(): AgentBackend {
     let transcriptCursorStep = baseMaxStepIndex
     const pendingTranscriptToolCalls: Array<{ name: string; rawArgs: string; label: string; killTaskId?: string }> = []
     let anonymousBgSeq = 0
+    // ---- M3 观测信号（只增发可选 onMonitorSignal；调用方未提供时零开销，不改任何静默/上限裁决）----
+    const bgObservation = (
+      rec: BackgroundTaskRecord,
+      event: BackendBackgroundObservation['event'],
+      extra?: { status?: string; outcome?: BackendBackgroundObservation['outcome'] }
+    ): BackendBackgroundObservation => ({
+      event,
+      providerTaskId: rec.taskId,
+      providerSessionId: sessionId || undefined,
+      kind: rec.kind ?? 'other',
+      label: rec.label,
+      ...(rec.command ? { command: rec.command } : {}),
+      ...(rec.outputPath ? { outputPath: rec.outputPath } : {}),
+      ...(rec.outputBytes !== undefined ? { outputBytes: rec.outputBytes } : {}),
+      ...(rec.outputSignature !== undefined ? { outputSignature: rec.outputSignature } : {}),
+      startedAt: rec.startedAt,
+      lastActivityAt: rec.lastActivityAt,
+      ...(extra?.status ? { status: extra.status } : {}),
+      ...(extra?.outcome ? { outcome: extra.outcome } : {}),
+      inTurn: !bgWaiting
+    })
+    const emitBgSignal = (
+      rec: BackgroundTaskRecord,
+      event: BackendBackgroundObservation['event'],
+      extra?: { status?: string; outcome?: BackendBackgroundObservation['outcome'] }
+    ) => events.onMonitorSignal?.({ type: 'background-task', observation: bgObservation(rec, event, extra) })
     const registerBg = (
       stepIndex: number | undefined,
       kind: BackgroundTaskKind,
@@ -330,18 +356,35 @@ export function createAgyBackend(): AgentBackend {
         kind,
         startedAt,
         lastActivityAt: lastActivityAt || now,
+        // M3：输出文件路径线索（本进程后台日志）；已有线索不丢
+        outputPath: opts?.logPath ?? prev?.outputPath,
         ...(logStat ? { outputBytes: logStat.size, outputSignature: logStat.signature } : prev?.outputBytes !== undefined ? { outputBytes: prev.outputBytes, outputSignature: prev.outputSignature } : {})
       })
       if (stepIndex !== undefined) bgTasksByStep.set(stepIndex, id)
       if (opts?.logPath) bgLogPaths.set(id, opts.logPath)
+      // M3 观测：首次登记发 registered；已知条目仅在输出路径新增/字节指纹变化时发 updated
+      const merged = bgTasks.get(id)
+      if (merged) {
+        if (!prev) emitBgSignal(merged, 'registered', { status: 'running' })
+        else {
+          const outputPathAdded = !!merged.outputPath && merged.outputPath !== prev.outputPath
+          const outputChanged = merged.outputBytes !== undefined && merged.outputBytes !== prev.outputBytes
+          if (outputPathAdded || outputChanged) emitBgSignal(merged, 'updated')
+        }
+      }
       return id
     }
-    const removeBgTask = (taskId: string) => {
+    /** 移除真实存在的后台任务并发 terminal 观测（终态信号：step_update DONE/ERROR、transcript
+     *  DONE/ERROR/FAILED、SYSTEM_MESSAGE finished、kill 等才允许走到这里）；
+     *  缺省按 completed/succeeded（既有「正常归还」口径），绝不把 finish() 的整轮 clear() 伪装成终态 */
+    const removeBgTask = (taskId: string, terminal?: { status?: string; outcome?: 'succeeded' | 'failed' | 'lost' }) => {
+      const removed = bgTasks.get(taskId)
       bgTasks.delete(taskId)
       bgLogPaths.delete(taskId)
       for (const [step, mapped] of bgTasksByStep.entries()) {
         if (mapped === taskId) bgTasksByStep.delete(step)
       }
+      if (removed) emitBgSignal(removed, 'terminal', { status: terminal?.status ?? 'completed', outcome: terminal?.outcome ?? 'succeeded' })
     }
     const popOldestBgTask = () => {
       const oldest = bgTasks.keys().next().value
@@ -475,6 +518,7 @@ export function createAgyBackend(): AgentBackend {
     }
     const refreshBgLogActivity = (): boolean => {
       let anyProgress = false
+      const progressedIds: string[] = []
       for (const [taskId, logPath] of bgLogPaths.entries()) {
         const rec = bgTasks.get(taskId)
         if (!rec) continue
@@ -485,11 +529,18 @@ export function createAgyBackend(): AgentBackend {
           rec.outputSignature = st.signature
           rec.lastActivityAt = Math.max(Date.now(), st.mtimeMs)
           anyProgress = true
+          progressedIds.push(taskId)
         } else if (rec.outputSignature === undefined) {
           rec.outputBytes = st.size
           rec.outputSignature = st.signature
           if (st.mtimeMs > rec.lastActivityAt) rec.lastActivityAt = st.mtimeMs
+          progressedIds.push(taskId)
         }
+      }
+      // M3 观测：日志活性感知到真实输出的条目发 updated（首次补指纹也算可见变化）
+      for (const taskId of progressedIds) {
+        const rec = bgTasks.get(taskId)
+        if (rec) emitBgSignal(rec, 'updated')
       }
       if (anyProgress && bgWaiting && !settled) {
         events.onHeartbeat?.()
@@ -595,8 +646,10 @@ export function createAgyBackend(): AgentBackend {
             const ok = r.status === 'DONE' && (r.exitCode === undefined || r.exitCode === 0)
             emit(toolEvent('result', toolName, { ok, preview: r.content.slice(0, 300), toolId: String(r.stepIndex) }, edit))
             const mappedBg = bgTasksByStep.get(r.stepIndex)
-            if (mappedBg) removeBgTask(mappedBg)
-            if (queuedCall?.killTaskId) removeBgTask(queuedCall.killTaskId)
+            if (mappedBg) {
+              removeBgTask(mappedBg, { status: ok ? 'completed' : 'failed', outcome: ok ? 'succeeded' : 'failed' })
+            }
+            if (queuedCall?.killTaskId) removeBgTask(queuedCall.killTaskId, { status: 'cancelled', outcome: 'failed' })
           }
           continue
         }
@@ -782,7 +835,7 @@ export function createAgyBackend(): AgentBackend {
               openToolSteps.delete(stepIndex)
               const mappedBg = bgTasksByStep.get(stepIndex)
               if (mappedBg) {
-                removeBgTask(mappedBg)
+                removeBgTask(mappedBg, { status: state === 'DONE' ? 'completed' : 'failed', outcome: state === 'DONE' ? 'succeeded' : 'failed' })
                 if (bgWaiting && bgTasks.size === 0) wakeBg('▶ 后台任务已完成，继续执行')
               }
             }
