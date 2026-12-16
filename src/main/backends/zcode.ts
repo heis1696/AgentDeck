@@ -18,8 +18,8 @@
 //     档位理由拒绝时按回退序列重试（setModelWithLevelFallback）
 import fs from 'node:fs'
 import os from 'node:os'
-import type { ContextUsagePatch, ContextBreakdownItem, TaskEvent, ThinkingLevel } from '../../shared/types'
-import type { AgentBackend, BackendSession, BackendSessionEvents, BackendTurnStamp } from './types'
+import type { BackgroundTaskKind, ContextUsagePatch, ContextBreakdownItem, TaskEvent, ThinkingLevel } from '../../shared/types'
+import type { AgentBackend, BackendBackgroundObservation, BackendSession, BackendSessionEvents, BackendTurnStamp } from './types'
 import { bindTurn } from './types'
 import { isJsonObject, type JsonObject } from './cli-common'
 import { ZcodeConnection, type ZcodeWireMessage } from './zcode-transport'
@@ -34,12 +34,14 @@ import {
   bgStaleCapMs,
   bgWaitCapMs,
   createZcodeBackgroundLedger,
+  extractBackgroundOutputPathFromToolResult,
   extractBackgroundTaskIdFromToolResult,
   formatBgDuration,
   isBackgroundCallbackTurnStart,
   isZcodeBackgroundUpdate,
   toZcodeBackgroundWait,
-  zcodeBackgroundHasProgress
+  zcodeBackgroundHasProgress,
+  type ZcodeBackgroundEntry
 } from './zcode-background'
 import { isAgentDeckMcpToolName } from '../mcp-delegation-server'
 import {
@@ -602,6 +604,50 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
         channel()?.onBackgroundWait?.(toZcodeBackgroundWait(bgWaitSince, bgLedger, true))
       }
 
+      // ── M3 观测信号（只增发可选 onMonitorSignal，调用方未提供时零开销）：
+      //    这里只描述「目标发生了什么」，不改变任何既有静默/上限/取消裁决。
+      /** 台账条目 → 观测信号 kind（兜底登记条目无 kind 时按 toolName 归一，与 normalizeBackgroundKind 同映射） */
+      const bgKindOf = (entry: ZcodeBackgroundEntry): BackgroundTaskKind =>
+        entry.kind
+          ?? (entry.toolName === 'Agent' ? 'subagent'
+            : entry.toolName === 'Workflow' ? 'workflow'
+              : entry.toolName === 'Bash' ? 'bash'
+                : entry.toolName === 'Timer' ? 'timer' : 'other')
+      /** 终态 status → 观测 outcome：completed → succeeded；lost → lost；其余终态（failed/killed/
+       *  cancelled/timed_out/timeout/expired/aborted/spawn_error）→ failed；无 status（如
+       *  phase:'stopped'）按既有「后台任务已完成」状态行口径视为 succeeded */
+      const bgOutcomeForStatus = (status: string | undefined): 'succeeded' | 'failed' | 'lost' => {
+        if (!status || status === 'completed') return 'succeeded'
+        if (status === 'lost') return 'lost'
+        return 'failed'
+      }
+      /** 台账条目 → 观测信号正文（缺省键不带） */
+      const bgObservation = (
+        entry: ZcodeBackgroundEntry,
+        event: BackendBackgroundObservation['event'],
+        outcome?: BackendBackgroundObservation['outcome']
+      ): BackendBackgroundObservation => ({
+        event,
+        providerTaskId: entry.taskId,
+        providerSessionId: sessionIdHolder.value || undefined,
+        ...(entry.toolCallId ? { toolCallId: entry.toolCallId } : {}),
+        kind: bgKindOf(entry),
+        label: backgroundTaskLabel(entry),
+        ...(entry.command ? { command: entry.command } : {}),
+        ...(entry.outputPath ? { outputPath: entry.outputPath } : {}),
+        ...(entry.outputBytes !== undefined ? { outputBytes: entry.outputBytes } : {}),
+        ...(entry.outputSignature !== undefined ? { outputSignature: entry.outputSignature } : {}),
+        ...(entry.cancellable !== undefined ? { cancellable: entry.cancellable } : {}),
+        startedAt: entry.startedAt ?? Date.now(),
+        lastActivityAt: entry.lastActivityAt ?? Date.now(),
+        ...(entry.status ? { status: entry.status } : {}),
+        ...(outcome ? { outcome } : {}),
+        inTurn: !waitingBg
+      })
+      const emitBgMonitorSignal = (observation: BackendBackgroundObservation) => {
+        channel()?.onMonitorSignal?.({ type: 'background-task', observation })
+      }
+
       /** 重置静默孤儿计时（任一真实进展——登记或指纹变化——都会续命）。
        *  持续 bgStaleCapMs 无进展：疑似残留/常驻进程（如死循环轮询），取消残留并按已有回复收尾 */
       const resetBgStaleTimer = () => {
@@ -920,7 +966,13 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
               // 兜底登记：result 内容宣告后台任务而台账里没有（session.updated 登记乱序/丢失）。
               // 不在这里报「已启动」：紧随其后的 session.updated 才带 description/command，状态行由它发
               const bgId = typeof res.content === 'string' ? extractBackgroundTaskIdFromToolResult(res.content) : null
-              if (bgId && !bgLedger.has(bgId)) bgLedger.register({ taskId: bgId, toolCallId, toolName: toolName || 'Bash' })
+              if (bgId && !bgLedger.has(bgId)) {
+                // M3：顺手提取输出文件路径线索记入台账（文件线索不等于进程存活）
+                const bgOutputPath = typeof res.content === 'string' ? extractBackgroundOutputPathFromToolResult(res.content) : null
+                bgLedger.register({ taskId: bgId, toolCallId, toolName: toolName || 'Bash', ...(bgOutputPath ? { outputPath: bgOutputPath } : {}) })
+                const registered = bgLedger.get(bgId)
+                if (registered) emitBgMonitorSignal(bgObservation(registered, 'registered'))
+              }
             }
             // scheduled 阶段静默
           } else if (payload.response !== undefined && payload.usage !== undefined) {
@@ -975,6 +1027,8 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
                 const removed = bgLedger.remove(update.entry.taskId)
                 if (removed) {
                   emit({ kind: 'status', text: `后台任务已完成: ${backgroundTaskLabel(removed)}` })
+                  // M3 观测：真实终态推送 → terminal（outcome 按 status 映射；不改既有收尾裁决）
+                  emitBgMonitorSignal(bgObservation(removed, 'terminal', bgOutcomeForStatus(removed.status)))
                   // 竞态 1：回合还在飞时任务刚终态 → 记宽限锚点（回合结束前回调回合可能已在排队）
                   if (turnInFlight) lastBgTerminalAt = Date.now()
                   if (waitingBg) {
@@ -988,6 +1042,20 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
                 bgLedger.register(update.entry)
                 if (!known || !(known.description || known.command)) {
                   emit({ kind: 'status', text: `后台任务已启动: ${backgroundTaskLabel(update.entry)}` })
+                }
+                // M3 观测：首次登记发 registered；已知条目仅在真实变化（进展指纹/文案/输出路径）
+                // 时发 updated——重复无变化快照不发冗余信号
+                const merged = bgLedger.get(update.entry.taskId)
+                if (merged) {
+                  if (!known) {
+                    emitBgMonitorSignal(bgObservation(merged, 'registered'))
+                  } else {
+                    const labelChanged = backgroundTaskLabel(update.entry) !== backgroundTaskLabel(known)
+                    const outputPathAdded = !!update.entry.outputPath && update.entry.outputPath !== known.outputPath
+                    if (progressed || labelChanged || outputPathAdded) {
+                      emitBgMonitorSignal(bgObservation(merged, 'updated'))
+                    }
+                  }
                 }
                 if (waitingBg) {
                   // 等待态里又有任务登记（回调回合外新起/子代理繁殖）：作废排水窗（台账非空了）

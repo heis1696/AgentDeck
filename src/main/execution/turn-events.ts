@@ -16,7 +16,7 @@
 import type { ContextUsagePatch, Task, TaskBackgroundWait, TaskEvent } from '../../shared/types'
 import { mergeContextUsage, sameContextUsage } from '../../shared/context-usage'
 import type { TaskExpectation } from '../store'
-import type { BackendSessionEvents, BackendTurnResult, BackendTurnStamp, PermissionRequest } from '../backends/types'
+import type { BackendMonitorSignal, BackendSessionEvents, BackendTurnResult, BackendTurnStamp, PermissionRequest } from '../backends/types'
 import type { EventGateToken, TurnLifecycle } from '../turn-lifecycle'
 import { BoundedEventBatcher } from '../event-batcher'
 import { runCondition, type RunClaim } from './identity'
@@ -97,6 +97,12 @@ export interface TurnEventsPorts {
   onTaskEvent?(taskId: string, event: RunnerEvent): void
   pushTask(taskId: string): void
   askPermission(taskId: string, req: PermissionRequest): Promise<{ optionId?: string; decision: 'allow' | 'deny' }>
+  // ── M3 可见性窄端口（缺省时保留原有默认行为，直接消费本工厂的旧 smoke 零回归）：
+  //    结构化监测信号交后台任务观察协调器；后台等待快照与回合终态清扫可被接管。
+  //    onMonitorSignal 绝不续命看门狗、不触委派嗅探、不计工具（I05 硬红线）。
+  onMonitorSignal?(taskId: string, signal: BackendMonitorSignal, claim: RunClaim, stamp: BackendTurnStamp): void
+  onBackgroundWait?(taskId: string, wait: TaskBackgroundWait | null, claim: RunClaim, stamp: BackendTurnStamp): void
+  onTurnEndCleanup?(taskId: string, claim: RunClaim, stamp: BackendTurnStamp): void
   // ── 只读探针（取消/关机编排态，runner 持有；I2.2/I2.3 分支的裁决输入）
   isCancelling(taskId: string): boolean
   isShuttingDown(): boolean
@@ -271,8 +277,10 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
           router.abandonTurn(stamp.id)
           return
         }
-        // 回合收尾即退出后台任务等待态（非持久运行态字段，立即清空以便 UI 在 git 快照期间先撤下横幅）
-        if (deps.taskOf(taskId)?.backgroundWait !== undefined) {
+        // 回合收尾即退出后台任务等待态（非持久运行态字段，立即清空以便 UI 在 git 快照期间先撤下横幅）；
+        // 提供了 onTurnEndCleanup 端口时交给观察协调器收口（区分 in-turn/orphaned 投影），否则保留原逻辑
+        if (deps.onTurnEndCleanup) deps.onTurnEndCleanup(taskId, claim, stamp)
+        else if (deps.taskOf(taskId)?.backgroundWait !== undefined) {
           if (deps.updateIf(taskId, runCondition(claim), { backgroundWait: undefined })) {
             deps.pushTask(taskId)
           }
@@ -319,12 +327,23 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
       },
       onBackgroundWait: (wait: TaskBackgroundWait | null) => {
         if (!active()) return
+        // M3：提供了观察协调器端口时交权（协调器区分 in-turn/post-turn 投影）；否则保留原有默认写入行为
+        if (deps.onBackgroundWait) {
+          deps.onBackgroundWait(taskId, wait, claim, stamp)
+          return
+        }
         const task = deps.taskOf(taskId)
         if (!task) return
         const next = wait && wait.tasks.length > 0 ? wait : undefined
         if (JSON.stringify(task.backgroundWait ?? null) === JSON.stringify(next ?? null)) return
         if (!deps.updateIf(taskId, runCondition(claim), { backgroundWait: next })) return
         deps.pushTask(taskId)
+      },
+      // 结构化监测信号（I05 硬红线）：只按回合身份投递给观察协调器——严禁在这里续命看门狗、
+      // 嗅探委派、观察工具或计数，监测器自己的信号绝不是目标证据
+      onMonitorSignal: (signal: BackendMonitorSignal) => {
+        if (!active()) return
+        deps.onMonitorSignal?.(taskId, signal, claim, stamp)
       },
       onContextUsage: (patch: ContextUsagePatch) => {
         if (!active()) return

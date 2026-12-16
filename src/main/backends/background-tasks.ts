@@ -2,7 +2,7 @@
 // - 统一时间预算（续命心跳 / 静默孤儿自动收尾上限 / 有进展总上限 / 竞态宽限窗）
 // - 通用后台任务台账与进展感知（区分「持续产生输出的长跑任务」与「零输出死循环孤儿进程」）
 // - 生成面向 UI 的 TaskBackgroundWait 快照（供 TaskDetail / WorkerPane 实时展示与一键跳过等待）
-import type { BackgroundTaskItem, BackgroundTaskKind, TaskBackgroundWait } from '../../shared/types'
+import type { BackgroundTaskItem, BackgroundTaskKind, MonitorEventFileClue, MonitorEventLiveness, TaskBackgroundWait } from '../../shared/types'
 import { waitTotalCapMs } from '../execution/wait-policy'
 
 /** 等待期看门狗续命间隔：runner 空转看门狗默认 10 分钟无信号即杀，20 秒续命绰绰有余 */
@@ -67,15 +67,25 @@ export interface BackgroundTaskRecord {
   outputBytes?: number
   outputSignature?: string
   cancellable?: boolean
+  /** 输出文件路径线索（M3）：文件线索不等于进程存活 */
+  outputPath?: string
+  /** 观察侧存活轴投影（M3）：alive/dead/unknown */
+  liveness?: MonitorEventLiveness
+  /** 重启对账后的孤儿未知态标记（M3）：与 fileClue 配合展示 */
+  orphaned?: boolean
+  fileClue?: MonitorEventFileClue
 }
 
 export interface BackgroundWaitSnapshotOptions {
   since: number
   tasks: readonly BackgroundTaskRecord[]
   canCompleteNow: boolean
+  /** 等待阶段（M3）：in-turn/orphaned 强制 canCompleteNow=false（回合内与未知态不可一键跳过） */
+  phase?: TaskBackgroundWait['phase']
 }
 
-/** 把当前活跃后台任务台账投影为推给 UI 的不可变等待快照（空列表返回 null） */
+/** 把当前活跃后台任务台账投影为推给 UI 的不可变等待快照（空列表返回 null）。
+ *  缺省可选字段一律不写入键：既有调用方输出逐字段不变。 */
 export function buildBackgroundWaitSnapshot(opts: BackgroundWaitSnapshotOptions): TaskBackgroundWait | null {
   if (!opts.tasks.length) return null
   let lastActivityAt = opts.since
@@ -90,13 +100,18 @@ export function buildBackgroundWaitSnapshot(opts: BackgroundWaitSnapshotOptions)
       startedAt: task.startedAt,
       lastActivityAt: task.lastActivityAt,
       ...(task.outputBytes !== undefined ? { outputBytes: task.outputBytes } : {}),
-      ...(task.cancellable !== undefined ? { cancellable: task.cancellable } : {})
+      ...(task.cancellable !== undefined ? { cancellable: task.cancellable } : {}),
+      ...(task.outputPath ? { outputPath: task.outputPath } : {}),
+      ...(task.liveness ? { liveness: task.liveness } : {}),
+      ...(task.orphaned ? { orphaned: true } : {}),
+      ...(task.fileClue ? { fileClue: task.fileClue } : {})
     }
   })
   return {
     since: opts.since,
     tasks: items,
     lastActivityAt,
-    canCompleteNow: opts.canCompleteNow
+    canCompleteNow: opts.phase === 'in-turn' || opts.phase === 'orphaned' ? false : opts.canCompleteNow,
+    ...(opts.phase ? { phase: opts.phase } : {})
   }
 }

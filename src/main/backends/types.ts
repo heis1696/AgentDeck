@@ -1,6 +1,6 @@
 // AgentBackend：执行后端适配器接口。
 // 新增后端（claude / codex …）时实现此接口并在 registry 注册即可。
-import type { ContextUsagePatch, TaskBackgroundWait, TaskEvent, ThinkingLevel } from '../../shared/types'
+import type { BackgroundTaskKind, ContextUsagePatch, TaskBackgroundWait, TaskEvent, ThinkingLevel } from '../../shared/types'
 import type { PermissionRequest } from '../../shared/contracts'
 export type { PermissionRequest } from '../../shared/contracts'
 
@@ -18,6 +18,36 @@ export interface BackendTurnStamp {
   /** 唯一且永不复用的关联 id：协议自带回合标识时由适配器据它生成，否则由运行器生成。 */
   readonly id: string
 }
+
+/**
+ * 适配器侧后台任务观测信号（M3 可见性，§7/§13 M3）：适配器只描述「目标发生了什么」，
+ * 不持有管理器实例、不做任何裁决。结构与 execution/monitor 解耦（此处绝不反向 import），
+ * 由上层协调器（execution/background-observer）投影为 kind:'monitor' 事件与持久台账。
+ */
+export interface BackendBackgroundObservation {
+  event: 'registered' | 'updated' | 'terminal'
+  providerTaskId: string
+  providerSessionId?: string
+  providerInstanceId?: string
+  toolCallId?: string
+  kind: BackgroundTaskKind
+  label: string
+  command?: string
+  outputPath?: string
+  outputBytes?: number
+  outputSignature?: string
+  cancellable?: boolean
+  startedAt: number
+  lastActivityAt: number
+  status?: string
+  outcome?: 'succeeded' | 'failed' | 'lost'
+  /** true=提供方回合仍在进行中（回合内）；false=回合已暂结进入回调等待（回合后） */
+  inTurn: boolean
+}
+
+/** 适配器 → 宿主的结构化监测信号（当前仅后台任务一族；后续按 §7 扩展） */
+export type BackendMonitorSignal =
+  | { type: 'background-task'; observation: BackendBackgroundObservation }
 
 export interface BackendSessionEvents {
   onEvent: (e: Omit<TaskEvent, 'seq'>, turn?: BackendTurnStamp) => void
@@ -41,6 +71,8 @@ export interface BackendSessionEvents {
   onSessionId?: (sessionId: string, turn?: BackendTurnStamp) => void
   /** 后台任务等待态变更（非空 = 正等待 CLI 后台任务回调；null = 已退出等待态，如回调已开始或已收尾） */
   onBackgroundWait?: (wait: TaskBackgroundWait | null, turn?: BackendTurnStamp) => void
+  /** 结构化监测信号（§7）：只增发观测，不改变任何裁决；调用方未提供时零开销 */
+  onMonitorSignal?: (signal: BackendMonitorSignal, turn?: BackendTurnStamp) => void
   /** 会话上下文窗口实时占用快照更新（最新单步输入+缓存+输出、模型窗口上限、压缩事件等） */
   onContextUsage?: (usage: ContextUsagePatch, turn?: BackendTurnStamp) => void
 }
@@ -59,6 +91,7 @@ export function bindTurn(events: BackendSessionEvents, turn?: BackendTurnStamp):
     onLaunch: events.onLaunch,
     onSessionId: events.onSessionId ? (sessionId) => events.onSessionId?.(sessionId, turn) : undefined,
     onBackgroundWait: events.onBackgroundWait ? (wait) => events.onBackgroundWait?.(wait, turn) : undefined,
+    onMonitorSignal: events.onMonitorSignal ? (signal) => events.onMonitorSignal?.(signal, turn) : undefined,
     onContextUsage: events.onContextUsage ? (usage) => events.onContextUsage?.(usage, turn) : undefined
   }
 }

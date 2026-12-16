@@ -51,6 +51,10 @@ export interface ZcodeBackgroundEntry {
   /** 进展指纹 outputBytes|outputTail|stderrTail|stdoutTail|status：重复推同一快照不刷新 lastActivityAt */
   outputSignature?: string
   cancellable?: boolean
+  /** 输出文件路径线索（M3）：载荷 outputPath / logPath / outputFile 任一非空即记 */
+  outputPath?: string
+  /** 提供方原始 status（M3 观测信号用）：缺省不带键 */
+  status?: string
 }
 
 const BG_TERMINAL_STATUSES = new Set([
@@ -61,6 +65,11 @@ const BG_TERMINAL_STATUSES = new Set([
 
 const numberField = (value: unknown): number | undefined =>
   typeof value === 'number' && Number.isFinite(value) ? value : undefined
+
+/** 载荷输出文件路径线索（优先 outputPath，其次 logPath / outputFile）；缺省 undefined */
+function backgroundOutputPath(payload: JsonObject): string | undefined {
+  return zcodeString(payload.outputPath) || zcodeString(payload.logPath) || zcodeString(payload.outputFile) || undefined
+}
 
 /** 载荷字段 → 进展元数据（字节聚合 + 指纹 + 可取消 + 开始时间）；缺省键不带 */
 function backgroundProgressMeta(payload: JsonObject, status: string): Pick<ZcodeBackgroundEntry, 'outputBytes' | 'outputSignature' | 'cancellable' | 'startedAt'> {
@@ -122,6 +131,7 @@ export function backgroundEntryFromUpdate(payload: JsonObject): { entry: ZcodeBa
   if (runId !== '' && (eventType !== '' || status !== '')) {
     const name = zcodeString(payload.name)
     const description = name || zcodeString(payload.description) || runId
+    const outputPath = backgroundOutputPath(payload)
     return {
       entry: {
         taskId: runId,
@@ -129,6 +139,8 @@ export function backgroundEntryFromUpdate(payload: JsonObject): { entry: ZcodeBa
         toolName: 'Workflow',
         kind: 'workflow',
         description,
+        ...(status ? { status } : {}),
+        ...(outputPath ? { outputPath } : {}),
         ...backgroundProgressMeta(payload, status)
       },
       terminal: eventType === 'run-settled' || backgroundStatusIsTerminal(status)
@@ -141,6 +153,7 @@ export function backgroundEntryFromUpdate(payload: JsonObject): { entry: ZcodeBa
     const toolName = zcodeString(payload.toolName)
     const command = zcodeString(payload.command)
     const description = zcodeString(payload.description)
+    const outputPath = backgroundOutputPath(payload)
     return {
       entry: {
         taskId,
@@ -150,6 +163,8 @@ export function backgroundEntryFromUpdate(payload: JsonObject): { entry: ZcodeBa
         ...(command ? { command } : {}),
         ...(description ? { description } : {}),
         kind: normalizeBackgroundKind(taskKind, toolName),
+        ...(status ? { status } : {}),
+        ...(outputPath ? { outputPath } : {}),
         ...backgroundProgressMeta(payload, status)
       },
       terminal: backgroundStatusIsTerminal(status)
@@ -158,6 +173,7 @@ export function backgroundEntryFromUpdate(payload: JsonObject): { entry: ZcodeBa
   // ② He.SubagentSpawned：background === true 且有 taskId/agentId 但无 status → 在跑子代理登记
   if (payload.background === true && status === '' && (taskId !== '' || agentId !== '')) {
     const description = zcodeString(payload.description) || zcodeString(payload.prompt)
+    const outputPath = backgroundOutputPath(payload)
     return {
       entry: {
         taskId: taskId || agentId,
@@ -166,6 +182,7 @@ export function backgroundEntryFromUpdate(payload: JsonObject): { entry: ZcodeBa
         taskKind: 'subagent',
         ...(description ? { description } : {}),
         kind: 'subagent',
+        ...(outputPath ? { outputPath } : {}),
         ...backgroundProgressMeta(payload, '')
       },
       terminal: false
@@ -174,6 +191,7 @@ export function backgroundEntryFromUpdate(payload: JsonObject): { entry: ZcodeBa
   // ③ He.SubagentStopped / 子代理生命周期：agentId 且有 status（或 phase:'stopped'）
   if (agentId !== '' && (status !== '' || phase === 'stopped')) {
     const description = zcodeString(payload.description)
+    const outputPath = backgroundOutputPath(payload)
     return {
       entry: {
         taskId: taskId || agentId,
@@ -182,6 +200,8 @@ export function backgroundEntryFromUpdate(payload: JsonObject): { entry: ZcodeBa
         taskKind: 'subagent',
         ...(description ? { description } : {}),
         kind: 'subagent',
+        ...(status ? { status } : {}),
+        ...(outputPath ? { outputPath } : {}),
         ...backgroundProgressMeta(payload, status)
       },
       terminal: backgroundStatusIsTerminal(status) || phase === 'stopped'
@@ -204,6 +224,18 @@ const BG_TOOL_RESULT_ID =
 export function extractBackgroundTaskIdFromToolResult(content: string): string | null {
   const match = BG_TOOL_RESULT_ID.exec(content)
   return match ? match[1] : null
+}
+
+const BG_OUTPUT_PATH_CLUE = /Output is being written to:[ \t]*(\S+)/i
+
+/** tool.updated result 内容里的输出文件路径线索（M3 文件尾线索源）；无匹配返回 null。
+ *  路径取首个空白前的 token，再剥掉句尾标点/空白（实测 content 是 "…written to: log."，
+ *  尾随句号是句子标点不是路径的一部分） */
+export function extractBackgroundOutputPathFromToolResult(content: string): string | null {
+  const match = BG_OUTPUT_PATH_CLUE.exec(content)
+  if (!match) return null
+  const cleaned = match[1].replace(/[.\s]+$/, '')
+  return cleaned || null
 }
 
 /** turn.started 载荷是否为后台任务回调回合（无 origin 字段，靠 backgroundSource/inputSource 识别） */
@@ -234,7 +266,8 @@ export function toZcodeBackgroundWait(since: number, ledger: ZcodeBackgroundLedg
       startedAt: entry.startedAt ?? since,
       lastActivityAt: entry.lastActivityAt ?? since,
       ...(entry.outputBytes !== undefined ? { outputBytes: entry.outputBytes } : {}),
-      ...(entry.cancellable !== undefined ? { cancellable: entry.cancellable } : {})
+      ...(entry.cancellable !== undefined ? { cancellable: entry.cancellable } : {}),
+      ...(entry.outputPath ? { outputPath: entry.outputPath } : {})
     }))
   })
 }
