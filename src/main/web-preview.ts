@@ -12,6 +12,7 @@ button{border:0;border-radius:8px;background:none;color:inherit;padding:5px 9px;
 button:hover,button:focus-visible{background:#f0f2f6;color:#4855ca}button:disabled{opacity:.35;cursor:default}
 #url{flex:1;min-width:0;background:#f0f2f6;border-radius:7px;padding:5px 10px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:12px;color:#667085}
 #error{display:none;padding:36px;color:#667085}#error button{background:#4855ca;color:white}
+@media(prefers-color-scheme:dark){body{background:#1e2128;color:#e4e8ef}nav{border-color:#353a45}#url,button:hover,button:focus-visible{background:#292d35;color:#c7d0e3}#error{color:#c7d0e3}}
 </style><nav><button id="back" title="后退" aria-label="后退">←</button><button id="forward" title="前进" aria-label="前进">→</button><button id="reload" title="刷新" aria-label="刷新">↻</button><span id="url"></span><button id="external" title="在外部浏览器打开" aria-label="在外部浏览器打开">↗</button></nav>
 <div id="error"><p>网页加载失败，请检查地址或网络连接。</p><button id="retry">重试</button></div>
 <script>

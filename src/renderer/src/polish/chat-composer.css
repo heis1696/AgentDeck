@@ -102,6 +102,11 @@
   position: static;
 }
 
+.chat-composer .ctx-trigger.is-empty {
+  background: transparent;
+  color: var(--text-dim);
+}
+
 .chat-composer .ctx-popover {
   width: min(356px, 100%);
 }

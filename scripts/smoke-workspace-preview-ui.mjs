@@ -24,9 +24,14 @@ await build({ stdin: { contents: [
   "export { createRoot } from 'react-dom/client'",
   "export { WorkspacePreview } from './src/renderer/src/ui/WorkspacePreview'",
   "export { FilesPane } from './src/renderer/src/components/task/FilesPane'",
+  "export { previewDirectory } from './src/renderer/src/ui/openWorkspacePreview'",
   "export { ui } from './src/renderer/src/ui/interaction-center'"
 ].join('\n'), resolveDir: root, loader: 'tsx' }, outfile, bundle: true, platform: 'node', format: 'cjs', jsx: 'automatic', external: ['react', 'react/jsx-runtime', 'react-dom', 'react-dom/client', 'lucide-react'], logLevel: 'silent' })
-const { act, createElement, createRoot, WorkspacePreview, FilesPane, ui } = await import(pathToFileURL(outfile).href)
+const { act, createElement, createRoot, WorkspacePreview, FilesPane, ui, previewDirectory } = await import(pathToFileURL(outfile).href)
+for (const cleanupStatus of ['active', 'pooled', 'removed', 'retained']) {
+  const task = { workdir: 'worker', worktree: { path: 'worker', repoDir: 'repo', cleanupStatus } }
+  assert.equal(previewDirectory(task), ['pooled', 'removed'].includes(cleanupStatus) ? 'repo' : 'worker')
+}
 const host = document.getElementById('app')
 const app = createRoot(host)
 const render = (name) => act(async () => { app.render(createElement(WorkspacePreview, { workdir: 'root', path: name })) })

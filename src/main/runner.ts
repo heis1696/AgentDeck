@@ -1422,14 +1422,15 @@ export class TaskRunner {
           : port.remove(live.family.familyId, noteId ?? '', actor)
       if (res.ok) {
         if (res.snapshot) this.injectedFamilyNoteVersion.set(taskId, res.snapshot.version)
-        const preview = (content ?? '').replace(/\s+/g, ' ').slice(0, 80)
+        const savedContent = res.note?.content ?? content
+        const preview = (savedContent ?? '').replace(/\s+/g, ' ').slice(0, 80)
         this.emitProtocolAction(
           taskId,
           {
             kind: 'family_note',
             op: op === 'remove' ? 'delete' : op,
             ...(res.note?.id ? { noteId: res.note.id } : (noteId ? { noteId } : {})),
-            ...(content ? { content } : {}),
+            ...(savedContent ? { content: savedContent } : {}),
             authorName: actor.name
           },
           op === 'add'

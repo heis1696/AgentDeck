@@ -1,4 +1,15 @@
 import { ui } from './interaction-center'
+import type { Task } from '../../../shared/types'
+
+export function worktreeReclaimed(task: Task): boolean {
+  const tree = task.worktree
+  return Boolean(tree && (tree.cleanupStatus === 'pooled' || tree.cleanupStatus === 'removed' || tree.cleanedAt))
+}
+
+export function previewDirectory(task: Task): string {
+  if (worktreeReclaimed(task)) return task.worktree?.repoDir?.trim() || ''
+  return task.worktree?.path?.trim() || task.workdir || ''
+}
 
 export interface WorkspacePreviewInput {
   taskId: string

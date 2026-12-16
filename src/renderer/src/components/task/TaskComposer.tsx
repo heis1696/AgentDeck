@@ -524,7 +524,6 @@ function TaskComposerInput({
               const current = taskDraftSlot(rootId)
               // A reply can resolve before the IME produces its first input event.
               if (current.busy) setPrompt(current.prompt)
-              closePickers()
             }}
             onCompositionEnd={(event) => {
               composing.current = false
@@ -566,16 +565,8 @@ function TaskComposerInput({
               >
                 <Slash size={13} aria-hidden="true" /> 技能
               </button>
-              <button
-                type="button"
-                className="btn ghost"
-                onClick={onOpenFork}
-                title="从当前会话横向分叉出一个独立的新 Issue"
-              >
-                <GitFork size={13} aria-hidden="true" /> Fork
-              </button>
             </div>
-            <div className="followup-actions" role="group" aria-label="上下文和发送">
+            <div className="followup-actions" role="group" aria-label="上下文、分叉和发送">
               <ContextWindowTrigger
                 contextUsage={rootContextUsage}
                 cumulativeUsage={rootUsage}
@@ -587,6 +578,14 @@ function TaskComposerInput({
                 onCompact={onCompactSession}
                 onRelay={onRelayFromContext}
               />
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={onOpenFork}
+                title="从当前会话横向分叉出一个独立的新 Issue"
+              >
+                <GitFork size={13} aria-hidden="true" /> Fork
+              </button>
               {rootStatus === 'running' || rootStatus === 'queued' ? (
                 <>
                   {rootStatus === 'running' && (

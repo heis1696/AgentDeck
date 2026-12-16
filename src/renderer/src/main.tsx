@@ -28,6 +28,9 @@ import './polish/quota-widget.css'
 import './polish/chat-render.css'
 import './polish/context-monitor.css'
 import './polish/git-workbench.css'
+import './polish/chat-stream.css'
+import './polish/chat-composer.css'
+import './polish/chat-preview.css'
 
 // 渲染页没有 process：平台语义（sharedPathKey 的 win32 折叠/posix 精确分支）只能
 // 用 preload 白名单注入的字面量，必须在首次渲染前落位

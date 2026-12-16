@@ -177,7 +177,8 @@ Goal 是绑定**真实 Issue** 的持久长时程目标（v2 起不再创建独�
 | `bridge.pickDir()` | 系统目录选择框，取消返回 `''` |
 | `bridge.workspace.gitSummary(dir)` | 目录 git 概览（`WorkspaceGitSummary`：分支/领先落后/暂存·未暂存·未跟踪计数/最近提交）；非仓库 `ok:false code:'not-a-repo'` 灰态，坏目录 `bad-dir`，git 失败 `git-failed`，一律不 reject。派单页与任务详情「当前工作区」状态卡的数据源 |
 | `bridge.workspace.listEntries(dir, subdir)` | 目录清单（`WorkspaceEntriesResult`：@ 文件引用补全数据源）——subdir 必须相对且不越出 base（`..`/绝对路径/盘符差异全拒）；重目录名单跳过（node_modules/.git/dist/out 等）、单目录上限 500 截断；目录在前文件在后、不区分大小写字典序 |
-| `bridge.workspace.readFile(dir, path)` | 读文件（`WorkspaceFileRead`：文件浏览 tab 内容通道）——相对路径、realpath 双向解析防符号链接逃逸、512KB 上限（`too-large`）、NUL 嗅探判二进制（`ok:true code:'binary'` 带大小）；失败 `bad-path`/`missing`/`escapes-root`，不 reject |
+| `bridge.workspace.readFile(dir, path)` | 只读工作区相对路径，校验 realpath。文本上限 512 KiB。按文件签名识别的 PNG、JPEG、GIF、WebP 上限 10 MiB，返回 `image: { mime, base64 }`。其他二进制返回 `ok:true code:'binary'`，超限返回 `too-large`。 |
+| `bridge.openWebPreview(url)` | 通过 `web-preview:open` 在应用内独立窗口打开 HTTP(S) 网页。仅主窗口可调用。首次加载失败时 Promise 拒绝，窗口保留重试入口。 |
 | `bridge.openPath(target)` | 只放行 http(s) URL 与本地已存在路径 |
 | `bridge.notify(title, body)` | 主进程系统通知（点击聚焦窗口并广播 `task:focus`） |
 
@@ -776,14 +777,14 @@ usage、`session.error`、compaction/fork 状态是 durable 事件。若 server 
 | 通道 | 入参 | 返回 | 说明 |
 |---|---|---|---|
 | `family-notes:list` | `familyId: string` | `FamilyNotesListResult` | `{ ok, familyId, version, notes, error? }`；未知家族返回空快照（`version: 0`）且不落盘；备注库未就绪返回 `ok:false, version:0, notes:[]` |
-| `family-notes:add` | `FamilyNoteAddInput` = `{ familyId, content, locked? }` | `FamilyNoteMutationResult` | 正文按 `FAMILY_NOTE_MAX_CHARS`=500 截断并归一 `\r\n`；`locked` 缺省 `true`；超 `FAMILY_NOTES_MAX`=30 条返回 `code:'limit-reached'` |
+| `family-notes:add` | `FamilyNoteAddInput` = `{ familyId, content, locked? }` | `FamilyNoteMutationResult` | 正文归一 `\r\n` 并修剪，空内容或超过 `FAMILY_NOTE_MAX_CHARS`=2000 字返回 `code:'invalid-input'` 拒写（附 `actualLength`/`maxLength`，绝不静默截断）；`locked` 缺省 `true`；超 `FAMILY_NOTES_MAX`=30 条返回 `code:'limit-reached'` |
 | `family-notes:update` | `{ familyId, noteId, content }` | 同上 | 改正文；用户锁定条目对队长返回 `code:'locked'`，队员侧（MCP）一律 `'forbidden'` |
 | `family-notes:delete` | `{ familyId, noteId }` | 同上 | 删除单条（不删家族库文件；家族回收走 store 层物理清理）；锁定/越权同上 |
 | `family-notes:toggle-lock` | `{ familyId, noteId, locked: boolean }` | 同上 | 锁定/解锁 |
 
 - 返回码：`FamilyNoteMutationErrorCode = 'invalid-input' | 'limit-reached' | 'not-found' | 'forbidden' | 'locked' | 'io-failed'`；成功为 `{ ok: true, note?, snapshot? }`。备注库未就绪时写入口返回 `{ ok:false, code:'io-failed' }`。
 - 推送事件：`family-notes:updated`（payload `FamilyNotesSnapshot` = `{ familyId, version, updatedAt, notes }`）、`family-notes:deleted`（payload `familyId: string`）。preload 侧 `bridge.familyNotes.onUpdated/onDeleted` 返回取消函数。
-- 注入侧上限 `FAMILY_NOTES_INJECT_MAX_CHARS`=4000（进提示词的家族备注总长上限）。
+- 注入侧上限 `FAMILY_NOTES_INJECT_MAX_CHARS`=8000（首条消息与运行中增量块共用进提示词的家族备注总长上限）。
 
 ### 10.4 待发送追问队列 `tasks:followup-queue-*`
 

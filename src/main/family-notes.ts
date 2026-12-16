@@ -9,10 +9,11 @@ import path from 'node:path'
 import { createHash, randomBytes } from 'node:crypto'
 import {
   FAMILY_NOTES_MAX,
+  FAMILY_NOTE_MAX_CHARS,
   buildTaskLookup,
   normalizeFamilyNote,
+  normalizeFamilyNoteContent,
   resolveFamilyId,
-  sanitizeFamilyNoteContent,
   type FamilyMeetingLike,
   type FamilyNote,
   type FamilyNoteActor,
@@ -40,6 +41,21 @@ export interface FamilyNoteListeners {
 
 function emptySnapshot(familyId: string): FamilyNotesSnapshot {
   return { familyId, version: 0, updatedAt: 0, notes: [] }
+}
+
+function validateWriteContent(content: unknown): { ok: true; content: string } | (FamilyNoteMutationResult & { ok: false }) {
+  const clean = normalizeFamilyNoteContent(content)
+  if (!clean) return { ok: false, code: 'invalid-input', error: '备注内容不能为空' }
+  if (clean.length > FAMILY_NOTE_MAX_CHARS) {
+    return {
+      ok: false,
+      code: 'invalid-input',
+      actualLength: clean.length,
+      maxLength: FAMILY_NOTE_MAX_CHARS,
+      error: `备注正文超长（当前 ${clean.length} 字，单条上限 ${FAMILY_NOTE_MAX_CHARS} 字），已拒绝写入以避免静默截断。请精简内容、按阶段/主题拆分为多条备注分别写入，或将详细方案落仓库计划文档后仅在备注记路径与核心阶段清单。`
+    }
+  }
+  return { ok: true, content: clean }
 }
 
 /**
@@ -183,8 +199,9 @@ export class FamilyNoteStore implements FamilyNoteRunnerPort {
     if (actor.type === 'worker') return { ok: false, code: 'forbidden', error: '队员无权写入家族临时备注（只读参考，请在交付报告中说明由队长决定是否沉淀）' }
     const id = typeof familyId === 'string' ? familyId.trim() : ''
     if (!id) return { ok: false, code: 'invalid-input', error: 'familyId 不能为空' }
-    const clean = sanitizeFamilyNoteContent(content)
-    if (!clean) return { ok: false, code: 'invalid-input', error: '备注内容不能为空' }
+    const validated = validateWriteContent(content)
+    if (!validated.ok) return validated
+    const clean = validated.content
     const name = typeof actor.name === 'string' && actor.name.trim()
       ? actor.name.trim().slice(0, 64)
       : (actor.type === 'user' ? '用户' : '队长')
@@ -227,8 +244,9 @@ export class FamilyNoteStore implements FamilyNoteRunnerPort {
     const key = typeof noteId === 'string' ? noteId.trim() : ''
     if (!id || !key) return { ok: false, code: 'invalid-input', error: 'familyId 与 noteId 不能为空' }
     if (actor.type === 'worker') return { ok: false, code: 'forbidden', error: '队员无权修改家族临时备注（只读参考，请在交付报告中说明由队长决定是否沉淀）' }
-    const clean = sanitizeFamilyNoteContent(content)
-    if (!clean) return { ok: false, code: 'invalid-input', error: '备注内容不能为空' }
+    const validated = validateWriteContent(content)
+    if (!validated.ok) return validated
+    const clean = validated.content
     let broadcast: FamilyNotesSnapshot | undefined
     const result = withFileLock(this.lockFileFor(id), (): FamilyNoteMutationResult => {
       const snapshot = this.load(id)

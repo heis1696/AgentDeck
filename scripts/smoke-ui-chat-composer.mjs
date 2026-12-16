@@ -105,6 +105,8 @@ try {
   assert.equal(input().value, '前文 @docs/guide.md 后文')
   await type('@do-old 后文', 3)
   assert.ok(option('docs'))
+  await act(async () => loadRoot(entries(['dir', 'docs'], ['file', 'download.ts'])))
+  assert.ok(option('download.ts'))
   await key('Enter')
   assert.equal(input().value, '@docs/ 后文')
   await type('@docs/gui 后文', 9)

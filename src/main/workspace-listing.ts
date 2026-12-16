@@ -103,7 +103,7 @@ export function readWorkspaceFile(baseDir: string, relative: string): WorkspaceF
       : undefined
     const cap = mime ? WORKSPACE_IMAGE_READ_CAP : WORKSPACE_READ_CAP
     if (stat.size > cap) return badRead('too-large', `文件超过 ${mime ? '10MB' : '512KB'} 上限`, rel)
-    const buffer = Buffer.alloc(cap + 1)
+    const buffer = Buffer.alloc(stat.size + 1)
     let length = 0
     while (length < buffer.length) {
       const n = fs.readSync(fd, buffer, length, buffer.length - length, length)
@@ -112,7 +112,7 @@ export function readWorkspaceFile(baseDir: string, relative: string): WorkspaceF
     }
     if (length > cap) return badRead('too-large', '文件超过预览大小上限', rel)
     const data = buffer.subarray(0, length)
-    if (mime && !data.subarray(0, h.length).equals(h)) return badRead('read-failed', '文件超过预览大小上限???', rel)
+    if (length !== stat.size || !data.subarray(0, h.length).equals(h)) return badRead('read-failed', '文件正在变化，请刷新重试', rel)
     if (mime) return { ok: true, path: rel, size: length, image: { mime, base64: data.toString('base64') } }
     if (data.subarray(0, BINARY_SNIFF).includes(0)) return { ok: true, code: 'binary', path: rel, size: length }
     return { ok: true, path: rel, content: data.toString('utf8'), size: length }

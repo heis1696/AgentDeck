@@ -24,6 +24,7 @@ import { BrainCircuit, FileCode2, FolderTree, ListTodo, MessageSquare, X, XCircl
 import type { Task } from '../../../shared/types'
 import { CodeViewer } from './CodeViewer'
 import { WorkspacePreview } from './WorkspacePreview'
+import { previewDirectory, worktreeReclaimed } from './openWorkspacePreview'
 import { WorkerPane } from '../components/task/WorkerPane'
 import { CouncilPane } from '../components/task/CouncilPane'
 import { ConsultPane } from '../components/task/ConsultPane'
@@ -173,6 +174,8 @@ export function SideDock({ taskId, tasks, onOpen, renderTask, embedded = false }
 
   if (!active) return null
   const taskOf = (id: string) => tasks.find((item) => item.id === id)
+  const owner = taskOf(active.payload.taskId)
+  const staleDirectory = owner && (active.kind === 'preview' || active.kind === 'files') && active.payload.workdir !== previewDirectory(owner)
   return <aside className={`side-dock${embedded ? ' is-embedded' : ''}`} aria-label="子任务与文件预览" style={embedded ? undefined : { width }}>
     {!embedded && <div
       ref={stripRef}
@@ -236,10 +239,10 @@ export function SideDock({ taskId, tasks, onOpen, renderTask, embedded = false }
         </div>})}
       </div>
       <div className="dock-panel" role="tabpanel" id={`${prefix}-panel`} aria-labelledby={`${prefix}-tab-${activeIndex < 0 ? 0 : activeIndex}`}>
-        {active.kind === 'file'
+        {staleDirectory ? <div className="workspace-preview-message" role="status">任务工作区已更换，请从对话或文件树重新打开。</div> : active.kind === 'file'
           ? <CodeViewer key={active.id} {...active.payload} />
           : active.kind === 'preview'
-            ? <WorkspacePreview key={`${active.id}:${active.token}`} {...active.payload} />
+            ? <WorkspacePreview key={`${active.id}:${active.token}`} {...active.payload} reclaimed={owner && worktreeReclaimed(owner)} />
             : active.kind === 'files'
             ? <FilesPane key={`${active.id}:${active.payload.workdir}`} taskId={active.payload.taskId} workdir={active.payload.workdir} dockRootId={rootId} />
             : active.kind === 'council'

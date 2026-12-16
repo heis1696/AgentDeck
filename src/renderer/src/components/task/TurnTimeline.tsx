@@ -2,6 +2,8 @@ import { AlertCircle, ArrowDown, Check, ChevronDown, ChevronRight, ChevronUp, Co
 import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react'
 import { ContinueCard, CouncilCard, DelegateCard, FamilyNoteChip, FollowUpCard, InvestigateCard, Markdown, RelayConclusionCard, ReviewChip, RoundChip, renderStreamingMarkers } from '../Markdown'
 import { ConsultCard } from './ConsultCard'
+import { ChatResources, ChatText, OpenResource } from '../ChatResources'
+import { previewDirectory, worktreeReclaimed } from '../../ui/openWorkspacePreview'
 import type { ConsultRecord } from '../../../../shared/consult'
 import { bridge, fmtClockTime, fmtDuration, fmtFullTime, fmtTime } from '../../api'
 import { PARKED_QUEUED_LABEL } from '../../labels'
@@ -65,7 +67,7 @@ const ToolChips = memo(function ToolChips({ work }: { work: TaskEvent[] }) {
     counts[classifyTool(event.text || '')]++
   }
   const parts = Object.entries(counts)
-    .filter(([, count]) => count > 0)
+    .filter(([kind, count]) => count > 0 && (kind !== 'other' || counts.reads + counts.commands + counts.edits > 0))
     .map(([kind, count]) => ({
       key: kind,
       label: `${kind === 'reads' ? '读取' : kind === 'commands' ? '命令' : kind === 'edits' ? '编辑' : '调用'} ${count}`
@@ -428,7 +430,7 @@ function LogLineComponent({ event }: { event: TaskEvent }) {
           <span className="ts" title={fmtFullTime(event.ts) || undefined}>{time}</span>
           <Terminal size={11} className="log-ico is-start" aria-hidden="true" />
           <b className="log-name">{event.text}</b>
-          {data.args ? <span className="mono dim log-arg">{firstLine(data.args)}</span> : null}
+          {data.args ? <span className="mono dim log-arg"><ChatText text={firstLine(data.args)} /></span> : null}
         </div>
       )
     }
@@ -439,7 +441,7 @@ function LogLineComponent({ event }: { event: TaskEvent }) {
           {data.ok === false ? <X size={11} className="log-ico err" aria-hidden="true" /> : <Check size={11} className="log-ico ok" aria-hidden="true" />}
           <b className="log-name">{event.text}</b>
           {data.durationMs != null && <span className="log-dur">{Math.round(data.durationMs)}ms</span>}
-          {data.preview ? <span className="mono dim preview">{firstLine(data.preview)}</span> : null}
+          {data.preview ? <span className="mono dim preview"><ChatText text={firstLine(data.preview)} /></span> : null}
           {data.edit && <EditBadge edit={data.edit} seq={event.seq} />}
         </div>
       )
@@ -536,7 +538,7 @@ const TurnRow = memo(function TurnRow({
         <span className="turn-rule" aria-hidden="true" />
         {!snapshotOnly && index > 0 && <button className="turn-rewind-inline" type="button" title="回退到这里（删除本回合及其之后的记录）" onClick={() => onRewind(index)}><Undo2 size={12} aria-hidden="true" /> 回退</button>}
       </div>
-      {turn.userText != null && <div className="bubble user"><pre>{turn.userText}</pre><BubbleTools text={turn.userText} label="提问" /></div>}
+      {turn.userText != null && <div className="bubble user"><pre><ChatText text={turn.userText} /></pre><BubbleTools text={turn.userText} label="提问" /></div>}
       {turn.sysNotes.length > 0 && <div className="sys-strip">{turn.sysNotes.map((note, noteIndex) => <div key={noteIndex} className="sys-note"><Zap size={11} aria-hidden="true" /> {note}</div>)}</div>}
       {(turn.items.length > 0 || streaming || pending) && <div className="chat-stream-identity"><span className="chat-stream-mark" aria-hidden="true">&#10022;</span><strong>{agentLabel}</strong>{startedAt > 0 && <time title={fmtFullTime(startedAt) || undefined}>{fmtClockTime(startedAt)}</time>}{turn.done && <Check size={13} aria-label="已完成" />}</div>}
       {turn.items.map((item, itemIndex) => {
@@ -602,11 +604,9 @@ function turnSearchText(turn: Turn): string {
  * - 回合窗口化：只渲染最近 WINDOW_STEP 个回合；.turn 带 data-turn-idx（全局索引），
  *   宿主 activeNav 判定以它为准；跳到未渲染回合先扩窗再走宿主 onNavigate。
  */
-export const TurnTimeline = memo(function TurnTimeline({ task, turns, activeNav, following, onFollowLatest, onNavigate, onRewind, logRef, onScroll, dockRootId, snapshotOnly = false, contextLabel, childTasks, consults, pinnedSplitId, onFocusNode, onPinSplit, onPinConsultSplit }: { task: Task; turns: Turn[]; activeNav: number; following: boolean; onFollowLatest: () => void; onNavigate: (index: number) => void; onRewind: (index: number) => void; logRef: RefObject<HTMLDivElement>; onScroll: () => void; dockRootId?: string; snapshotOnly?: boolean; contextLabel?: string; childTasks?: readonly Task[]; consults?: readonly ConsultRecord[]; pinnedSplitId?: string | null; onFocusNode?: (nodeId: string) => void; onPinSplit?: (taskId: string, title: string) => void; onPinConsultSplit?: (consultId: string, parentTaskId: string, title: string) => void }) {
+export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns, activeNav, following, onFollowLatest, onNavigate, onRewind, logRef, onScroll, dockRootId, snapshotOnly = false, contextLabel, childTasks, consults, pinnedSplitId, onFocusNode, onPinSplit, onPinConsultSplit }: { task: Task; agentName?: string; turns: Turn[]; activeNav: number; following: boolean; onFollowLatest: () => void; onNavigate: (index: number) => void; onRewind: (index: number) => void; logRef: RefObject<HTMLDivElement>; onScroll: () => void; dockRootId?: string; snapshotOnly?: boolean; contextLabel?: string; childTasks?: readonly Task[]; consults?: readonly ConsultRecord[]; pinnedSplitId?: string | null; onFocusNode?: (nodeId: string) => void; onPinSplit?: (taskId: string, title: string) => void; onPinConsultSplit?: (consultId: string, parentTaskId: string, title: string) => void }) {
   const active = !snapshotOnly && task.status === 'running'
   const [visibleCount, setVisibleCount] = useState(WINDOW_STEP)
-  // 切任务/换会话重置窗口：新会话从最近回合起步
-  useEffect(() => { setVisibleCount(WINDOW_STEP) }, [task.id])
   const firstVisible = Math.max(0, turns.length - visibleCount)
   const hiddenBefore = firstVisible
   const sentinelRef = useRef<HTMLDivElement>(null)
@@ -721,6 +721,7 @@ export const TurnTimeline = memo(function TurnTimeline({ task, turns, activeNav,
   }
 
   return (
+    <ChatResources taskId={task.id} dockRootId={dockRootId} workdir={snapshotOnly ? undefined : previewDirectory(task)}>
     <TimelineOptionsContext.Provider value={contextOptions}><div className={`chat-wrap chat-stream${following ? ' is-following' : ' is-reading'}`}>
       <TurnMinimap key={task.id} turns={turns} activeNav={activeNav} onNavigate={navigateTo} />
       <div
@@ -735,6 +736,7 @@ export const TurnTimeline = memo(function TurnTimeline({ task, turns, activeNav,
         </div>}
         {/* 页内搜索：吸顶不随内容滚动；命中按回合计数，↑↓/Enter 循环跳转（数据层匹配，含未渲染回合） */}
         <div className="chat-search">
+          {!searchOpen && <OpenResource key={task.id} />}
           {searchOpen && <div className="chat-search-bar" role="search">
             <Search size={12} className="chat-search-icon" aria-hidden="true" />
             <input
@@ -756,6 +758,7 @@ export const TurnTimeline = memo(function TurnTimeline({ task, turns, activeNav,
           </div>}
           {!searchOpen && <button type="button" className="icon-btn chat-search-trigger" ref={searchTriggerRef} onClick={() => setSearchOpen(true)} title="在执行记录中查找" aria-label="在执行记录中查找"><Search size={13} aria-hidden="true" /></button>}
         </div>
+        {!snapshotOnly && worktreeReclaimed(task) && <div className="chat-workspace-note">子任务目录已回收，文件预览显示主仓库当前内容。</div>}
         {turns.slice(firstVisible).map((turn, offset) => {
           const index = firstVisible + offset
           const streaming = index === turns.length - 1 && active
@@ -768,7 +771,7 @@ export const TurnTimeline = memo(function TurnTimeline({ task, turns, activeNav,
             <TurnRow
               key={`${task.id}:${index}`}
               taskId={task.id}
-              agentLabel={task.backend || '助手'}
+              agentLabel={agentName || task.backend || '助手'}
               turn={turn}
               index={index}
               streaming={streaming}
@@ -790,5 +793,6 @@ export const TurnTimeline = memo(function TurnTimeline({ task, turns, activeNav,
         <span className="chat-latest-hint"><ChevronDown size={11} aria-hidden="true" /></span>
       </button>}
     </div></TimelineOptionsContext.Provider>
+    </ChatResources>
   )
 })

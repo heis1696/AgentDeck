@@ -161,8 +161,8 @@ export function normalizeRelayConclusion(raw: unknown): RelayConclusion | null {
 // ---- 家族临时备注库（FamilyNote） ----
 
 export const FAMILY_NOTES_MAX = 30 as const
-export const FAMILY_NOTE_MAX_CHARS = 500 as const
-export const FAMILY_NOTES_INJECT_MAX_CHARS = 4000 as const
+export const FAMILY_NOTE_MAX_CHARS = 2000 as const
+export const FAMILY_NOTES_INJECT_MAX_CHARS = 8000 as const
 export const FAMILY_NOTE_AUTHOR_TYPES = ['user', 'leader', 'worker'] as const
 export type FamilyNoteAuthorType = (typeof FAMILY_NOTE_AUTHOR_TYPES)[number]
 
@@ -242,6 +242,9 @@ export interface FamilyNoteMutationResult {
   ok: boolean
   code?: FamilyNoteMutationErrorCode
   error?: string
+  /** 超长拒写时返回规范化后的实际字数与单条上限，便于调用方精准压缩或拆条 */
+  actualLength?: number
+  maxLength?: number
   note?: FamilyNote
   snapshot?: FamilyNotesSnapshot
 }
@@ -260,9 +263,15 @@ export function isFamilyNoteAuthorType(value: unknown): value is FamilyNoteAutho
   return typeof value === 'string' && AUTHOR_TYPE_SET.has(value)
 }
 
-export function sanitizeFamilyNoteContent(raw: unknown): string {
+/** 写入口专用规范化：仅做 `\r\n` 归一与首尾修剪，绝不截断正文（由写入口显式校验上限并拒写超长内容） */
+export function normalizeFamilyNoteContent(raw: unknown): string {
   if (typeof raw !== 'string') return ''
-  return raw.replace(/\r\n/g, '\n').trim().slice(0, FAMILY_NOTE_MAX_CHARS)
+  return raw.replace(/\r\n/g, '\n').trim()
+}
+
+/** 读盘容错清洗：换行归一、修剪并按单条上限钳制（防损坏或外部篡改 JSON 撑爆内存；写入口不得依赖此函数静默截断） */
+export function sanitizeFamilyNoteContent(raw: unknown): string {
+  return normalizeFamilyNoteContent(raw).slice(0, FAMILY_NOTE_MAX_CHARS)
 }
 
 export function normalizeFamilyNote(raw: unknown, fallbackFamilyId?: string): FamilyNote | null {

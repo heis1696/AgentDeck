@@ -18,9 +18,13 @@ export function useComposerFilePicker(workdir: string) {
   useEffect(() => {
     if (!open) return
     const entries = cache.current.get(key)
-    if (entries) { setResult({ key, entries }); return }
+    if (entries) setResult({ key, entries })
     let current = true
-    const fail = () => { if (current) setResult({ key, entries: null }) }
+    const fail = () => {
+      if (!current) return
+      cache.current.delete(key)
+      setResult({ key, entries: null })
+    }
     void workspaceListEntries(workdir.trim(), subdir).then((response) => {
       if (!current) return
       if (!response.ok) { fail(); return }
