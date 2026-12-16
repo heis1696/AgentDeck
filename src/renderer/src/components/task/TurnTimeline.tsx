@@ -1,12 +1,13 @@
 import { AlertCircle, ArrowDown, Check, ChevronDown, ChevronRight, ChevronUp, Copy, Search, Terminal, Undo2, X, Zap } from 'lucide-react'
-import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react'
+import { Fragment, createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react'
 import { ContinueCard, CouncilCard, DelegateCard, FamilyNoteChip, FollowUpCard, InvestigateCard, Markdown, RelayConclusionCard, ReviewChip, RoundChip, renderStreamingMarkers } from '../Markdown'
+import { BackgroundFileClue } from './BackgroundWaitBanner'
 import { ConsultCard } from './ConsultCard'
 import type { ConsultRecord } from '../../../../shared/consult'
 import { bridge, fmtClockTime, fmtDuration, fmtFullTime, fmtTime } from '../../api'
 import { PARKED_QUEUED_LABEL } from '../../labels'
-import type { ProtocolActionData, Task, TaskEvent } from '../../../../shared/types'
-import type { Turn } from '../../hooks/turnModel'
+import type { MonitorEventData, MonitorEventKind, ProtocolActionData, Task, TaskEvent } from '../../../../shared/types'
+import type { DetachedMonitorGroup, MonitorTimelineEntry, MonitorTimelineGroup, Turn } from '../../hooks/turnModel'
 import { classifyTool, navSummary } from '../../hooks/turnModel'
 import { isComposingKey, ui, type DockEditMetadata } from '../../ui/interaction-center'
 import { useInteractionLayer } from '../../hooks/useInteractionLayer'
@@ -483,6 +484,117 @@ const WorkLog = memo(function WorkLog({ work, autoOpen }: { work: TaskEvent[]; a
   </details>
 })
 
+const MONITOR_KIND_LABELS: Record<MonitorEventKind, string> = {
+  'background-task': '后台任务',
+  'child-task': '子单等待',
+  'dispatch-ack': '派单回执',
+  turn: '回合',
+  'tool-call': '工具调用',
+  'worktree-build': '建工作树',
+  'external-process': '外部进程'
+}
+
+function monitorSummaryPill(group: MonitorTimelineGroup): { text: string; cls: string } {
+  const data = group.latest.data
+  if (group.orphaned || data.orphaned) {
+    if (data.phase === 'ended' && data.targetOutcome === 'succeeded') return { text: '已结束 · 成功', cls: 'is-done' }
+    if (data.phase === 'ended' && data.targetOutcome === 'failed') return { text: '已结束 · 失败', cls: 'is-dead' }
+    return { text: '失管 · 存活未知', cls: 'is-unknown' }
+  }
+  if (data.phase === 'ended') {
+    if (data.targetOutcome === 'succeeded') return { text: '已结束 · 成功', cls: 'is-done' }
+    if (data.targetOutcome === 'failed') return { text: '已结束 · 失败', cls: 'is-dead' }
+    if (data.targetOutcome === 'lost') return { text: '已停 · 失联', cls: 'is-dead' }
+    if (data.targetOutcome === 'running') return { text: '已结束 · 仍在跑', cls: 'is-warn' }
+    if (data.liveness === 'dead') return { text: '已停', cls: 'is-dead' }
+    if (data.liveness === 'alive') return { text: '已结束 · 存活', cls: 'is-warn' }
+    return { text: '已结束 · 存活未知', cls: 'is-unknown' }
+  }
+  if (data.liveness === 'alive') {
+    if (data.progress === 'stalled') return { text: '存活 · 停滞', cls: 'is-warn' }
+    if (data.progress === 'quiet') return { text: '存活 · 静默', cls: 'is-alive' }
+    return { text: '存活', cls: 'is-alive' }
+  }
+  if (data.liveness === 'dead') return { text: '已停', cls: 'is-dead' }
+  return { text: '存活未知', cls: 'is-unknown' }
+}
+
+function monitorPhaseLabel(entry: MonitorTimelineEntry): string {
+  if (entry.data.reconciled) return '重启对账'
+  if (entry.data.phase === 'started') return '开始'
+  if (entry.data.phase === 'changed') return '状态变化'
+  return '结束'
+}
+
+function formatMonitorEvidence(data: MonitorEventData): string {
+  const parts = [data.evidenceKind]
+  if (data.phase === 'ended') {
+    if (data.reasonCode) parts.push(data.reasonCode)
+    else if (data.exit) parts.push(data.exit)
+    if (data.targetOutcome && data.targetOutcome !== 'unknown') parts.push(data.targetOutcome)
+    else parts.push(data.liveness)
+  } else {
+    parts.push(data.liveness)
+    if (data.progress !== 'advancing') parts.push(data.progress)
+  }
+  return parts.join(' · ')
+}
+
+/** 轻量折叠监测条：同 monitorId 折叠为单行摘要，展开后按时间线列出全部阶段与独立文件线索 */
+const MonitorGroupRow = memo(function MonitorGroupRow({ group }: { group: MonitorTimelineGroup }) {
+  const kindLabel = MONITOR_KIND_LABELS[group.monitorKind] ?? group.monitorKind
+  const targetLabel = group.target.label || group.target.id
+  const pill = monitorSummaryPill(group)
+  const elapsedText = group.latest.data.elapsedMs > 0 ? fmtDuration(group.latest.data.elapsedMs) : ''
+  const metaText = elapsedText || fmtClockTime(group.latest.ts)
+  return (
+    <details className="monitor-group">
+      <summary>
+        <ChevronRight size={12} className="monitor-caret" aria-hidden="true" />
+        <span className="monitor-kind-badge">{kindLabel}</span>
+        <span className="monitor-target-label" title={targetLabel}>{targetLabel}</span>
+        <span className={`monitor-pill ${pill.cls}`}>{pill.text}</span>
+        {metaText && <span className="monitor-meta">{metaText}</span>}
+        <span className="monitor-steps-count">{group.entries.length} 条记录</span>
+      </summary>
+      <div className="monitor-body">
+        {group.entries.map((entry, idx) => {
+          const time = fmtClockTime(entry.ts)
+          const phaseLabel = monitorPhaseLabel(entry)
+          const evidence = formatMonitorEvidence(entry.data)
+          return (
+            <Fragment key={`${entry.seq}:${idx}`}>
+              <div className="monitor-entry">
+                <span className="monitor-entry-ts" title={fmtFullTime(entry.ts) || undefined}>{time || '—'}</span>
+                <span className="monitor-entry-phase">{phaseLabel}</span>
+                <span className="monitor-entry-text">{entry.text || `${kindLabel} · ${phaseLabel}`}</span>
+                <span className="monitor-entry-evidence">{evidence}</span>
+              </div>
+              {entry.data.fileClue && <BackgroundFileClue clue={entry.data.fileClue} />}
+            </Fragment>
+          )
+        })}
+      </div>
+    </details>
+  )
+})
+
+const DetachedMonitorStrip = memo(function DetachedMonitorStrip({ groups }: { groups: readonly MonitorTimelineGroup[] }) {
+  if (!groups.length) return null
+  const hasReconciled = groups.some((group) => group.reconciled)
+  return (
+    <div className="monitor-detached-strip" role="note" aria-label={hasReconciled ? '重启对账回合外监测记录' : '回合外监测记录'}>
+      <div className="monitor-detached-head">
+        <span className="monitor-detached-badge">{hasReconciled ? '重启对账 · 回合外' : '回合外监测'}</span>
+        <span>{hasReconciled ? '不归属最新对话回合' : '回合外监测 · 不归属最新回合'}</span>
+      </div>
+      {groups.map((group) => (
+        <MonitorGroupRow key={`${group.monitorId}:${group.firstSeq}`} group={group} />
+      ))}
+    </div>
+  )
+})
+
 const TurnRow = memo(function TurnRow({
   taskId,
   turn,
@@ -539,6 +651,9 @@ const TurnRow = memo(function TurnRow({
         if (item.type === 'final') return <div className="bubble agent is-final" key={itemIndex}><BubbleTools text={item.text} label="回复" /><Markdown text={item.text} parseProtocolTags={parseProtocolTags} />{turn.usage && <UsageBadge usage={turn.usage} />}</div>
         return <div className="bubble agent" key={itemIndex}>{item.closed && <BubbleTools text={item.text} label="回复" />}{item.closed ? <Markdown text={item.text} parseProtocolTags={parseProtocolTags} /> : <pre className="streaming">{renderStreamingMarkers(item.text, parseProtocolTags)}</pre>}{streaming && !item.closed && <div className="log-running"><span className="dots"><i /><i /><i /></span>回复中…</div>}{turn.usage && finalIndex < 0 && itemIndex === lastBubbleIndex && <UsageBadge usage={turn.usage} />}</div>
       })}
+      {turn.monitors && turn.monitors.length > 0 && turn.monitors.map((group) => (
+        <MonitorGroupRow key={`${group.monitorId}:${group.firstSeq}`} group={group} />
+      ))}
       {turn.usage && finalIndex < 0 && lastBubbleIndex < 0 && <UsageBadge usage={turn.usage} />}
       {streaming && !endsWithOpenText && finalIndex < 0 && <div className="bubble agent"><div className="log-running"><span className="dots"><i /><i /><i /></span>回复中…</div></div>}
       {pending && <div className="bubble agent"><div className="log-running">{parked ? PARKED_QUEUED_LABEL : <><span className="dots"><i /><i /><i /></span>排队等待执行…</>}</div></div>}
@@ -575,6 +690,12 @@ function turnSearchText(turn: Turn): string {
       }
     } else for (const event of item.work) if (event.text) parts.push(event.text)
   }
+  if (turn.monitors?.length) {
+    for (const group of turn.monitors) {
+      parts.push(group.target.label ?? group.target.id)
+      for (const entry of group.entries) if (entry.text) parts.push(entry.text)
+    }
+  }
   return parts.join('\n')
 }
 
@@ -588,7 +709,7 @@ function turnSearchText(turn: Turn): string {
  * - 回合窗口化：只渲染最近 WINDOW_STEP 个回合；.turn 带 data-turn-idx（全局索引），
  *   宿主 activeNav 判定以它为准；跳到未渲染回合先扩窗再走宿主 onNavigate。
  */
-export const TurnTimeline = memo(function TurnTimeline({ task, turns, activeNav, following, onFollowLatest, onNavigate, onRewind, logRef, onScroll, dockRootId, snapshotOnly = false, contextLabel, childTasks, consults, pinnedSplitId, onFocusNode, onPinSplit, onPinConsultSplit }: { task: Task; turns: Turn[]; activeNav: number; following: boolean; onFollowLatest: () => void; onNavigate: (index: number) => void; onRewind: (index: number) => void; logRef: RefObject<HTMLDivElement>; onScroll: () => void; dockRootId?: string; snapshotOnly?: boolean; contextLabel?: string; childTasks?: readonly Task[]; consults?: readonly ConsultRecord[]; pinnedSplitId?: string | null; onFocusNode?: (nodeId: string) => void; onPinSplit?: (taskId: string, title: string) => void; onPinConsultSplit?: (consultId: string, parentTaskId: string, title: string) => void }) {
+export const TurnTimeline = memo(function TurnTimeline({ task, turns, detachedMonitors, activeNav, following, onFollowLatest, onNavigate, onRewind, logRef, onScroll, dockRootId, snapshotOnly = false, contextLabel, childTasks, consults, pinnedSplitId, onFocusNode, onPinSplit, onPinConsultSplit }: { task: Task; turns: Turn[]; detachedMonitors?: readonly DetachedMonitorGroup[]; activeNav: number; following: boolean; onFollowLatest: () => void; onNavigate: (index: number) => void; onRewind: (index: number) => void; logRef: RefObject<HTMLDivElement>; onScroll: () => void; dockRootId?: string; snapshotOnly?: boolean; contextLabel?: string; childTasks?: readonly Task[]; consults?: readonly ConsultRecord[]; pinnedSplitId?: string | null; onFocusNode?: (nodeId: string) => void; onPinSplit?: (taskId: string, title: string) => void; onPinConsultSplit?: (consultId: string, parentTaskId: string, title: string) => void }) {
   const active = !snapshotOnly && task.status === 'running'
   const [visibleCount, setVisibleCount] = useState(WINDOW_STEP)
   // 切任务/换会话重置窗口：新会话从最近回合起步
@@ -682,6 +803,25 @@ export const TurnTimeline = memo(function TurnTimeline({ task, turns, activeNav,
     () => ({ taskId: task.id, dockRootId, snapshotOnly, childTasks, consults, pinnedSplitId, onFocusNode, onPinSplit, onPinConsultSplit }),
     [task.id, dockRootId, snapshotOnly, childTasks, consults, pinnedSplitId, onFocusNode, onPinSplit, onPinConsultSplit]
   )
+  const { preTurnDetached, postTurnDetached, trailingDetached } = useMemo(() => {
+    const pre: MonitorTimelineGroup[] = []
+    const byTurn = new Map<number, MonitorTimelineGroup[]>()
+    const trailing: MonitorTimelineGroup[] = []
+    if (detachedMonitors?.length) {
+      for (const item of detachedMonitors) {
+        if (item.afterTurnIndex < 0) {
+          pre.push(item.group)
+        } else if (item.afterTurnIndex >= turns.length) {
+          trailing.push(item.group)
+        } else {
+          const bucket = byTurn.get(item.afterTurnIndex)
+          if (bucket) bucket.push(item.group)
+          else byTurn.set(item.afterTurnIndex, [item.group])
+        }
+      }
+    }
+    return { preTurnDetached: pre, postTurnDetached: byTurn, trailingDetached: trailing }
+  }, [detachedMonitors, turns.length])
   const gotoMatch = (delta: number) => {
     if (!searchMatches.length) return
     const next = searchPos < 0 ? (delta > 0 ? 0 : searchMatches.length - 1) : (searchPos + delta + searchMatches.length) % searchMatches.length
@@ -725,33 +865,38 @@ export const TurnTimeline = memo(function TurnTimeline({ task, turns, activeNav,
           </div>}
           {!searchOpen && <button type="button" className="icon-btn chat-search-trigger" onClick={() => setSearchOpen(true)} title="在执行记录中查找" aria-label="在执行记录中查找"><Search size={13} aria-hidden="true" /></button>}
         </div>
+        {firstVisible === 0 && preTurnDetached.length > 0 && <DetachedMonitorStrip groups={preTurnDetached} />}
         {turns.slice(firstVisible).map((turn, offset) => {
           const index = firstVisible + offset
           const streaming = index === turns.length - 1 && active
           const pending = !snapshotOnly && index === turns.length - 1 && task.status === 'queued'
           const isSearchHit = searchMatchSet.has(index)
           const isSearchCurrent = searchPos >= 0 && searchMatches[searchPos] === index
+          const afterGroups = postTurnDetached.get(index)
           // key 带任务身份：切任务时回合子树整体重挂，worklog「显示全部」等本地状态
           // 不跨任务继承（否则 A 展开的第 70 回合会把 B 的第 70 回合也顶成全量渲染）
           return (
-            <TurnRow
-              key={`${task.id}:${index}`}
-              taskId={task.id}
-              turn={turn}
-              index={index}
-              streaming={streaming}
-              pending={pending}
-              parked={Boolean(task.parked)}
-              snapshotOnly={snapshotOnly}
-              contextLabel={contextLabel}
-              parseProtocolTags={parseProtocolTags}
-              isSearchHit={isSearchHit}
-              isSearchCurrent={isSearchCurrent}
-              onRewind={onRewind}
-            />
+            <Fragment key={`${task.id}:${index}`}>
+              <TurnRow
+                taskId={task.id}
+                turn={turn}
+                index={index}
+                streaming={streaming}
+                pending={pending}
+                parked={Boolean(task.parked)}
+                snapshotOnly={snapshotOnly}
+                contextLabel={contextLabel}
+                parseProtocolTags={parseProtocolTags}
+                isSearchHit={isSearchHit}
+                isSearchCurrent={isSearchCurrent}
+                onRewind={onRewind}
+              />
+              {afterGroups && afterGroups.length > 0 && <DetachedMonitorStrip groups={afterGroups} />}
+            </Fragment>
           )
         })}
-        {turns.length === 0 && <div className="list-empty">（无对话内容）</div>}
+        {trailingDetached.length > 0 && <DetachedMonitorStrip groups={trailingDetached} />}
+        {turns.length === 0 && (firstVisible > 0 || preTurnDetached.length === 0) && trailingDetached.length === 0 && <div className="list-empty">（无对话内容）</div>}
       </div>
       {!following && turns.length > 0 && <button type="button" className="chat-latest" onClick={onFollowLatest} title="回到最新内容（End）">
         <ArrowDown size={13} aria-hidden="true" /> 回到最新

@@ -18,7 +18,7 @@ import { ui } from '../../ui/interaction-center'
 import { taskService } from '../../task-service'
 import { TASK_STATUS_LABELS, taskDisplayStatusLabel } from '../../labels'
 import { useTaskEvents } from '../../hooks/useTaskEvents'
-import { useTurnModel } from '../../hooks/turnModel'
+import { useTurnTimeline } from '../../hooks/turnModel'
 import { scrollElementTo } from '../../ui/motion'
 import { FOLLOW_EPSILON, TurnTimeline } from './TurnTimeline'
 import { BackgroundWaitBanner } from './BackgroundWaitBanner'
@@ -50,7 +50,7 @@ function WorkerDetail({ task, onOpen, readOnly, dockRootId, execution }: { task:
   const { events: taskEvents, permission, permissionBusy, permissionError, permissionNotice, refreshPermissions, answerPermission } = useTaskEvents(task.id)
   const executionView = useMemo(() => (readOnly ? resolveWorkerExecution(taskEvents, execution) : null), [readOnly, taskEvents, execution])
   const events = readOnly ? executionView!.events : taskEvents
-  const turns = useTurnModel(events, readOnly ? '' : task.prompt, { dedupeXmlDelegates: task.delegationTransport !== 'mcp' })
+  const { turns, detachedMonitors } = useTurnTimeline(events, readOnly ? '' : task.prompt, { dedupeXmlDelegates: task.delegationTransport !== 'mcp' })
   const logRef = useRef<HTMLDivElement>(null)
   const followRef = useRef(true)
   const navFrameRef = useRef(0)
@@ -170,7 +170,9 @@ function WorkerDetail({ task, onOpen, readOnly, dockRootId, execution }: { task:
     ? status ? TASK_STATUS_LABELS[status] : '状态未记录'
     : taskDisplayStatusLabel(task)
   const stoppable = !readOnly && (running || task.status === 'queued')
-  const bgWait = !readOnly && running && task.backgroundWait?.tasks?.length ? task.backgroundWait : null
+  const bgWait = !readOnly && task.backgroundWait?.tasks?.length && (running || task.backgroundWait.phase === 'orphaned')
+    ? task.backgroundWait
+    : null
   const error = readOnly ? executionView?.error : task.error ? task.failure?.title ?? task.error : undefined
   return <section className={`worker-pane status-${status ?? 'unknown'}${running ? ' is-live' : ''}`} aria-label={readOnly ? '会议执行详情' : '子任务详情'}>
     <header className="worker-pane-header">
@@ -209,7 +211,7 @@ function WorkerDetail({ task, onOpen, readOnly, dockRootId, execution }: { task:
     {readOnly && !executionView?.locatable && <div className="data-state-banner" role="status">未提供有效的 Run 标识，无法安全定位会议执行记录；为避免显示其他历史日志，已隐藏日志。</div>}
     {readOnly && executionView?.locatable && executionView.missingAssociationCount > 0 && <div className="data-state-banner" role="status">有 {executionView.missingAssociationCount} 条事件缺少可验证的执行关联，未纳入本次记录。</div>}
     {readOnly && executionView?.locatable && events.length === 0 && executionView.missingAssociationCount === 0 && <div className="data-state-banner" role="status">所选 Run/Turn 没有可验证的事件记录。</div>}
-    {executionView?.locatable !== false && <div className="worker-pane-timeline"><TurnTimeline task={task} turns={turns} activeNav={activeNav} following={following} onFollowLatest={followLatest} onNavigate={navigate} onRewind={noRewind} logRef={logRef} onScroll={onScroll} dockRootId={dockRootId} snapshotOnly={readOnly} contextLabel={readOnly ? execution?.contextLabel : undefined} /></div>}
+    {executionView?.locatable !== false && <div className="worker-pane-timeline"><TurnTimeline task={task} turns={turns} detachedMonitors={detachedMonitors} activeNav={activeNav} following={following} onFollowLatest={followLatest} onNavigate={navigate} onRewind={noRewind} logRef={logRef} onScroll={onScroll} dockRootId={dockRootId} snapshotOnly={readOnly} contextLabel={readOnly ? execution?.contextLabel : undefined} /></div>}
     {!readOnly && interrupting && <InterruptDialog title={task.title} busy={stopBusy} onConfirm={(reason) => void confirmInterrupt(reason)} onClose={() => setInterrupting(false)} />}
   </section>
 }

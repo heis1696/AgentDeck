@@ -8,6 +8,7 @@ const root = path.resolve(import.meta.dirname, '..')
 const outfile = path.join(root, 'out', 'smoke-turn-model.cjs')
 const mergeOutfile = path.join(root, 'out', 'smoke-event-merge.cjs')
 const typesOutfile = path.join(root, 'out', 'smoke-shared-types.cjs')
+const workerExecOutfile = path.join(root, 'out', 'smoke-turn-model-worker-exec.cjs')
 await build({
   entryPoints: [path.join(root, 'src/renderer/src/hooks/turnModel.ts')],
   outfile,
@@ -33,9 +34,18 @@ await build({
   format: 'cjs',
   target: 'node18'
 })
-const { buildTurns } = await import(pathToFileURL(outfile).href)
+await build({
+  entryPoints: [path.join(root, 'src/renderer/src/components/task/workerExecution.ts')],
+  outfile: workerExecOutfile,
+  bundle: true,
+  platform: 'node',
+  format: 'cjs',
+  target: 'node18'
+})
+const { buildTurns, buildTurnTimeline } = await import(pathToFileURL(outfile).href)
 const { mergeTaskEvents } = await import(pathToFileURL(mergeOutfile).href)
-const { extractProtocolAction, PROTOCOL_ACTION_EVENT_TYPE } = await import(pathToFileURL(typesOutfile).href)
+const { extractProtocolAction, extractMonitorEventData, PROTOCOL_ACTION_EVENT_TYPE } = await import(pathToFileURL(typesOutfile).href)
+const { filterWorkerExecutionEvents, resolveWorkerExecution } = await import(pathToFileURL(workerExecOutfile).href)
 const ok = (condition, label) => {
   console.log(`  ${condition ? '✓' : '✗'} ${label}`)
   if (!condition) process.exitCode = 1
@@ -331,5 +341,120 @@ const promptCodeTurns = buildTurns([
 ], 'x')
 const promptCodeCount = promptCodeTurns.flatMap((t) => t.items).filter((i) => i.type === 'final').reduce((n, i) => n + i.text.split('<delegate to="zcode"').length - 1, 0)
 ok(promptCodeCount === 2, 'Prompt mode dedupe skips <delegate> inside inline code and fenced code blocks')
+
+// ==================== M3 结构化 monitor 事件回归断言（§10 全部 7 条规则） ====================
+const monitorData = (over = {}) => ({
+  schema: 1,
+  monitorId: 'mon-1',
+  monitorKind: 'background-task',
+  phase: 'started',
+  target: { type: 'background-task', id: 'bg-1', label: '全量验证门', kind: 'bash' },
+  liveness: 'alive',
+  progress: 'advancing',
+  evidenceKind: 'target-status',
+  elapsedMs: 0,
+  ...over
+})
+const monitorEvent = (seq, overData = {}, text = '后台任务开始观察', extra = {}) => ({
+  seq,
+  ts: 1_700_000_000_000 + seq * 1000,
+  kind: 'monitor',
+  text,
+  data: monitorData(overData),
+  ...extra
+})
+
+// 1) monitor 不开启新回合：首事件为 monitor 且无 prompt 时 turns=0；done 后为 monitor 不开新回合
+const preTurnMonitor = buildTurnTimeline([monitorEvent(1, { monitorId: 'mon-pre' })], '')
+ok(preTurnMonitor.turns.length === 0, 'leading monitor event without prompt does not open a turn')
+ok(preTurnMonitor.detachedMonitors.length === 1 && preTurnMonitor.detachedMonitors[0].afterTurnIndex === -1, 'leading monitor event lands in detachedMonitors with afterTurnIndex=-1')
+
+const postDoneMonitor = buildTurnTimeline([
+  event(1, 'user', '首轮'),
+  event(2, 'final', '已完成'),
+  monitorEvent(3, { monitorId: 'mon-post', phase: 'ended', liveness: 'dead', targetOutcome: 'succeeded', exit: 'settled', reasonCode: 'all-terminal', elapsedMs: 12_000 }, '后台任务已结束')
+], 'fallback')
+ok(postDoneMonitor.turns.length === 1, 'monitor event after turn.done does not open a new turn')
+ok(postDoneMonitor.turns[0].monitors === undefined, 'post-done monitor event stays out of turn.monitors')
+ok(postDoneMonitor.detachedMonitors.length === 1 && postDoneMonitor.detachedMonitors[0].afterTurnIndex === 0, 'post-done monitor event lands in detachedMonitors after turn 0')
+
+// 2) monitor 插入流式 text 之间绝不切断流式文本气泡、不干扰 XML <delegate>、不进 work/usage/sysNotes/final
+const streamInterleaved = buildTurnTimeline([
+  event(1, 'user', '执行验证并派单'),
+  event(2, 'text', '准备派单 <delegate to="zcode"'),
+  monitorEvent(3, { monitorId: 'mon-stream', phase: 'started' }, '登记进入观察'),
+  monitorEvent(4, { monitorId: 'mon-stream', phase: 'changed', elapsedMs: 42_000 }, '持续推进中'),
+  event(5, 'text', ' reason="r">实现 A</delegate> 正在等待。')
+], 'x')
+ok(streamInterleaved.turns.length === 1, 'in-turn monitor events keep everything in the active turn')
+ok(streamInterleaved.turns[0].items.length === 1 && streamInterleaved.turns[0].items[0].type === 'text' && streamInterleaved.turns[0].items[0].closed === false, 'monitor events never close or split an open streaming text bubble')
+ok(streamInterleaved.turns[0].items[0].text === '准备派单 <delegate to="zcode" reason="r">实现 A</delegate> 正在等待。', 'streaming text segments across monitor events merge into one continuous text item')
+ok(streamInterleaved.turns[0].usage === null && streamInterleaved.turns[0].sysNotes.length === 0, 'monitor events do not touch usage or sysNotes')
+ok(streamInterleaved.turns[0].items.every((item) => item.type !== 'work' && item.type !== 'final'), 'monitor events do not enter work blocks or act as final reply')
+ok(streamInterleaved.turns[0].monitors?.length === 1 && streamInterleaved.turns[0].monitors[0].entries.length === 2, 'same monitorId collapses into 1 MonitorTimelineGroup inside turn.monitors')
+
+// 3) monitor 不干扰跨回合 XML <delegate> 去重，且自身正文不被 dedupeDelegateCards 误删
+const foldedWithRestated = buildTurnTimeline([
+  event(1, 'user', '带队'),
+  event(2, 'text', '第一轮 <delegate to="zcode" reason="r">实现 A</delegate>'),
+  monitorEvent(3, { monitorId: 'mon-fold', phase: 'started' }, '观测 <delegate to="zcode" reason="r">实现 A</delegate>'),
+  monitorEvent(4, { monitorId: 'mon-fold', phase: 'changed', progress: 'quiet', elapsedMs: 15_000 }, '静默观察中'),
+  monitorEvent(5, { monitorId: 'mon-fold', phase: 'ended', liveness: 'dead', targetOutcome: 'succeeded', exit: 'settled', reasonCode: 'all-terminal', elapsedMs: 78_000 }, '后台任务已结束'),
+  event(6, 'final', '第一轮 <delegate to="zcode" reason="r">实现 A</delegate>'),
+  event(7, 'user', '第二轮复述'),
+  event(8, 'final', '复述 <delegate to="zcode" reason="r">实现 A</delegate>')
+], 'x')
+ok(foldedWithRestated.turns[0].monitors?.length === 1, 'started/changed/ended with same monitorId fold into 1 group')
+const foldedGroup = foldedWithRestated.turns[0].monitors[0]
+ok(foldedGroup.firstSeq === 3 && foldedGroup.lastSeq === 5 && foldedGroup.entries.length === 3 && foldedGroup.latest.seq === 5, 'folded group tracks firstSeq, lastSeq, latest and all 3 entries')
+ok(foldedGroup.entries[0].text.includes('<delegate to="zcode"'), 'monitor entry text is not stripped by dedupeDelegateCards')
+const delegateBubbleCount = foldedWithRestated.turns.flatMap((t) => t.items).filter((i) => i.type !== 'work').reduce((n, i) => n + i.text.split('<delegate to="zcode"').length - 1, 0)
+ok(delegateBubbleCount === 1, 'XML delegate dedupe across turns works normally alongside monitor events')
+
+// 4) 回合结束后迟到对账与 reconciled:true 进入 detachedMonitors，绝不归入最新回合
+const fileClue = { outputPath: 'C:\\temp\\zcode-bg.log', exists: true, bytes: 18637, hasNewOutput: true, tailPreview: 'PASS smoke:persistence' }
+const lateAndReconciled = buildTurnTimeline([
+  event(1, 'user', '回合 1'),
+  monitorEvent(2, { monitorId: 'mon-late', phase: 'started' }, '回合 1 内开始'),
+  event(3, 'final', '回合 1 结束'),
+  monitorEvent(4, { monitorId: 'mon-late', phase: 'changed', elapsedMs: 10_000 }, '回合 1 结束后迟到进展'),
+  event(5, 'user', '回合 2（续聊）'),
+  event(6, 'text', '回合 2 正在回复…'),
+  monitorEvent(7, { monitorId: 'mon-reconciled', phase: 'changed', liveness: 'unknown', progress: 'quiet', evidenceKind: 'process-identity', reconciled: true, orphaned: true, fileClue }, '重启后失管'),
+  monitorEvent(8, { monitorId: 'mon-late', phase: 'ended', liveness: 'dead', targetOutcome: 'succeeded', exit: 'settled', reasonCode: 'all-terminal', elapsedMs: 30_000 }, '旧监测迟到终态')
+], 'x')
+ok(lateAndReconciled.turns.length === 2, 'late and reconciled monitor events do not create extra turns')
+ok(lateAndReconciled.turns[0].monitors?.length === 1 && lateAndReconciled.turns[0].monitors[0].entries.length === 1, 'turn 0 keeps only its own in-turn entry')
+ok(lateAndReconciled.turns[1].monitors === undefined, 'latest active turn 2 stays clean (no reconciled or prior-turn late monitor)')
+ok(lateAndReconciled.detachedMonitors.length === 3, 'post-done late event, reconciled event, and cross-turn late event all stay in detachedMonitors')
+ok(lateAndReconciled.detachedMonitors[0].afterTurnIndex === 0 && lateAndReconciled.detachedMonitors[0].group.monitorId === 'mon-late', 'post-done late event anchors after turn 0')
+ok(lateAndReconciled.detachedMonitors[1].afterTurnIndex === 1 && lateAndReconciled.detachedMonitors[1].group.reconciled === true && lateAndReconciled.detachedMonitors[1].group.orphaned === true, 'reconciled orphaned monitor stays detached and preserves flags')
+ok(lateAndReconciled.detachedMonitors[1].group.latest.data.fileClue?.tailPreview === 'PASS smoke:persistence', 'fileClue is preserved on detached monitor entry')
+ok(lateAndReconciled.detachedMonitors[2].afterTurnIndex === 1 && lateAndReconciled.detachedMonitors[2].group.monitorId === 'mon-late', 'cross-turn late terminal for earlier monitorId stays detached')
+
+// 5) 损坏载荷的 monitor 事件安全忽略不报错
+const corrupted = buildTurnTimeline([
+  event(1, 'user', '测试损坏 monitor'),
+  { seq: 2, ts: 2, kind: 'monitor', text: 'bad-no-data' },
+  { seq: 3, ts: 3, kind: 'monitor', text: 'bad-schema', data: { schema: 99, monitorId: 'x' } },
+  { seq: 4, ts: 4, kind: 'monitor', text: 'bad-target', data: { schema: 1, monitorId: 'x', monitorKind: 'background-task', phase: 'started', target: { type: 'background-task', id: '' }, liveness: 'alive', progress: 'advancing', evidenceKind: 'x', elapsedMs: 0 } },
+  event(5, 'final', '正常结束')
+], 'x')
+ok(extractMonitorEventData({ kind: 'monitor', data: { schema: 99 } }) === null, 'extractMonitorEventData rejects invalid schema')
+ok(corrupted.turns.length === 1 && corrupted.turns[0].monitors === undefined && corrupted.detachedMonitors.length === 0, 'corrupted monitor events are safely ignored')
+ok(corrupted.turns[0].items.filter((i) => i.type === 'work').length === 0, 'corrupted monitor events never leak into work blocks')
+
+// 6) 会议面板 workerExecution.ts 回归验证：无 turnId 的重启对账 monitor 事件（execution: { runId }）绝不被放行进会议成员发言视图
+const meetingEvents = [
+  { seq: 1, ts: 1000, kind: 'user', text: 'MEMBER PROMPT', execution: { runId: 'run-meet', turnId: 'turn-meet' } },
+  { seq: 2, ts: 2000, kind: 'final', text: 'MEMBER REPLY', execution: { runId: 'run-meet', turnId: 'turn-meet' } },
+  monitorEvent(3, { monitorId: 'mon-reconcile-meet', reconciled: true, orphaned: true, liveness: 'unknown' }, '重启对账', { execution: { runId: 'run-meet' } })
+]
+const exactMemberEvents = filterWorkerExecutionEvents(meetingEvents, { runId: 'run-meet', turnId: 'turn-meet' })
+ok(exactMemberEvents.length === 2 && !exactMemberEvents.some((e) => e.kind === 'monitor'), 'meeting turn execution excludes monitor event missing turnId')
+const runOnlyMemberEvents = filterWorkerExecutionEvents(meetingEvents, { runId: 'run-meet' })
+ok(runOnlyMemberEvents.length === 2 && !runOnlyMemberEvents.some((e) => e.kind === 'monitor'), 'meeting run-only execution also excludes monitor event missing turnId')
+const resolvedMember = resolveWorkerExecution(meetingEvents, { runId: 'run-meet', turnId: 'turn-meet' })
+ok(resolvedMember.events.length === 2 && resolvedMember.missingAssociationCount === 1, 'resolveWorkerExecution keeps un-turnId monitor event isolated and counted as unattributed')
 
 if (!process.exitCode) console.log('\n✅ TURN MODEL SMOKE PASSED')

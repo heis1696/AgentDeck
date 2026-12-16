@@ -26,6 +26,7 @@ try { Object.defineProperty(globalThis, 'navigator', { value: window.navigator, 
 
 const bridgeCalls = []
 window.agentdeck = {
+  settings: { get: async () => ({}), set: async (patch) => patch, onUpdated: () => () => {} },
   tasks: {
     events: async () => [],
     onEvent: () => () => {},
@@ -33,7 +34,8 @@ window.agentdeck = {
     onPermission: () => () => {},
     pendingPermissions: async () => [],
     respondPermission: async () => ({ ok: true }),
-    completeBackgroundWait: async (id) => { bridgeCalls.push(id); return { ok: true } }
+    completeBackgroundWait: async (id) => { bridgeCalls.push(id); return { ok: true } },
+    fileDiff: async () => null
   },
   sidecar: { onStatus: () => () => {} }
 }
@@ -46,6 +48,8 @@ await build({
       "export { createRoot } from 'react-dom/client'",
       "export { BackgroundWaitBanner } from './src/renderer/src/components/task/BackgroundWaitBanner'",
       "export { WorkerPane } from './src/renderer/src/components/task/WorkerPane'",
+      "export { TurnTimeline } from './src/renderer/src/components/task/TurnTimeline'",
+      "export { buildTurnTimeline, useTurnTimeline } from './src/renderer/src/hooks/turnModel'",
       "export { taskService } from './src/renderer/src/task-service'",
       "export { completeBackgroundWait } from './src/renderer/src/api'",
       "export { ui } from './src/renderer/src/ui/interaction-center'"
@@ -62,7 +66,7 @@ await build({
   logLevel: 'silent'
 })
 
-const { act, createElement, createRoot, BackgroundWaitBanner, WorkerPane, taskService, completeBackgroundWait, ui } = await import(pathToFileURL(outfile).href)
+const { act, createElement, createRoot, BackgroundWaitBanner, WorkerPane, TurnTimeline, buildTurnTimeline, useTurnTimeline, taskService, completeBackgroundWait, ui } = await import(pathToFileURL(outfile).href)
 const host = document.getElementById('app')
 let reactRoot = createRoot(host)
 const render = async (el) => { await act(async () => { reactRoot.render(el); await new Promise((resolve) => setTimeout(resolve, 25)) }) }
@@ -183,6 +187,303 @@ assert.deepEqual(bridgeCalls, ['pane-task'], '一键跳过走 taskService → br
 window.agentdeck.tasks.completeBackgroundWait = async () => ({ ok: false, error: '残留进程清理失败' })
 await click(paneBanner.querySelector('.bg-wait-actions .btn'))
 assert.ok(ui.getState().toasts.some((t) => t.text.includes('残留进程清理失败')), '失败经 toast.error 透出')
+
+// ==================== M3 三态与时间线监测回归 ====================
+window.agentdeck.tasks.completeBackgroundWait = async (id) => { bridgeCalls.push(id); return { ok: true } }
+
+// 9) 态 A：phase === 'in-turn', canCompleteNow: false（严禁出现跳过按钮与静默预警）
+await unmount()
+let inTurnClicks = 0
+await render(createElement(BackgroundWaitBanner, {
+  wait: wait({
+    phase: 'in-turn',
+    canCompleteNow: false,
+    since: NOW - 42_000,
+    lastActivityAt: NOW - 10 * 60_000,
+    tasks: [bgTask({ liveness: 'alive', outputBytes: 12698, label: '运行 stage6 全量验证门' })]
+  }),
+  onCompleteNow: () => { inTurnClicks += 1 }
+}))
+const inTurnBanner = host.querySelector('.bg-wait-banner.is-in-turn')
+assert.ok(inTurnBanner, '态 A 渲染 .is-in-turn')
+assert.equal(host.querySelector('.bg-wait-banner.is-stale'), null, '态 A 不触发 .is-stale 静默预警')
+assert.ok(inTurnBanner.textContent.includes('工具执行中 · 关联后台任务运行中'), '态 A 标题正确')
+assert.ok(inTurnBanner.textContent.includes('回合结束后可操作跳过'), '态 A 副提示正确')
+assert.match(inTurnBanner.querySelector('.bg-wait-elapsed').textContent, /已观测 42s/)
+assert.equal(inTurnBanner.querySelector('.bg-wait-liveness.is-alive')?.textContent, '存活')
+assert.equal(inTurnBanner.querySelector('.bg-wait-bytes')?.textContent, '12.4 KB')
+assert.equal(host.querySelector('.bg-wait-actions'), null, '态 A 严禁渲染 .bg-wait-actions 跳过按钮')
+assert.equal(inTurnClicks, 0)
+
+// 10) 态 C：phase === 'orphaned', canCompleteNow: false + fileClue（存活未知与文件线索分离 + 人工处置按钮）
+let orphanDismissals = 0
+const fullLogPath = 'C:\\Users\\admin\\AppData\\Local\\Temp\\zcode-bg-exec_9f2a.log'
+await render(createElement(BackgroundWaitBanner, {
+  wait: wait({
+    phase: 'orphaned',
+    canCompleteNow: false,
+    tasks: [bgTask({
+      label: '运行 stage6 全量验证门',
+      liveness: 'unknown',
+      orphaned: true,
+      fileClue: {
+        outputPath: fullLogPath,
+        exists: true,
+        bytes: 18637,
+        hasNewOutput: true,
+        tailPreview: 'PASS smoke:persistence (34/34)'
+      }
+    })]
+  }),
+  onCompleteNow: () => { orphanDismissals += 1 }
+}))
+const orphanBanner = host.querySelector('.bg-wait-banner.is-orphaned')
+assert.ok(orphanBanner, '态 C 渲染 .is-orphaned')
+assert.equal(host.querySelector('.bg-wait-banner.is-stale'), null, '态 C 不触发 .is-stale')
+assert.ok(orphanBanner.textContent.includes('重启后失管 · 后台任务状态未知'))
+assert.ok(orphanBanner.textContent.includes('1 个失管'))
+const unknownPill = orphanBanner.querySelector('.bg-wait-liveness.is-unknown')
+const clueBox = orphanBanner.querySelector('.bg-wait-clue')
+assert.equal(unknownPill?.textContent, '存活未知', '态 C 显示存活未知胶囊')
+assert.ok(clueBox, '态 C 渲染独立 .bg-wait-clue 区')
+assert.equal(unknownPill.contains(clueBox), false, '文件线索区不在存活未知胶囊内部')
+assert.equal(clueBox.contains(unknownPill), false, '存活未知胶囊不在文件线索区内部')
+assert.ok(clueBox.textContent.includes('输出文件线索（不代表进程存活）'))
+assert.ok(clueBox.textContent.includes('检测到新增输出'))
+assert.equal(clueBox.querySelector('.bg-wait-bytes')?.textContent, '18.2 KB')
+assert.equal(clueBox.querySelector('.bg-wait-clue-path')?.getAttribute('title'), fullLogPath, '路径完整 title 保留')
+assert.equal(clueBox.querySelector('.bg-wait-clue-tail')?.textContent, 'PASS smoke:persistence (34/34)')
+const orphanBtn = buttonByText('已知晓，收起提示')
+assert.ok(orphanBtn, '态 C 渲染人工处置按钮「已知晓，收起提示」')
+assert.equal(orphanBtn.getAttribute('aria-label'), '确认已知晓并收起失管后台任务提示')
+await click(orphanBtn)
+assert.equal(orphanDismissals, 1, '点击「已知晓，收起提示」触发 onCompleteNow')
+
+// 10b) 态 C 文件不存在分支
+await render(createElement(BackgroundWaitBanner, {
+  wait: wait({
+    phase: 'orphaned',
+    canCompleteNow: false,
+    tasks: [bgTask({
+      label: '缺失文件任务',
+      fileClue: { outputPath: fullLogPath, exists: false }
+    })]
+  }),
+  onCompleteNow: () => {}
+}))
+assert.ok(host.querySelector('.bg-wait-clue').textContent.includes('文件不存在或不可读'), '文件不存在时显示不可读提示')
+assert.equal(host.querySelector('.bg-wait-clue-tail'), null, '文件不存在时不渲染 tailPreview')
+
+// 11) 非 running（如 status: 'failed'）的 WorkerPane：带 phase: 'orphaned' 展示横幅，带 post-turn 绝不展示横幅
+await unmount()
+bridgeCalls.length = 0
+const failedOrphanTask = {
+  ...paneTask,
+  id: 'failed-orphan-task',
+  status: 'failed',
+  backgroundWait: wait({
+    phase: 'orphaned',
+    canCompleteNow: false,
+    tasks: [bgTask({ label: '失管测试任务', liveness: 'unknown', orphaned: true })]
+  })
+}
+await render(createElement(WorkerPane, { taskId: failedOrphanTask.id, tasks: [failedOrphanTask], onOpen: () => {} }))
+const failedOrphanBanner = host.querySelector('.worker-pane .bg-wait-banner.is-orphaned')
+assert.ok(failedOrphanBanner, '非 running 的 WorkerPane 带 phase: orphaned 时展示横幅')
+await click(failedOrphanBanner.querySelector('.bg-wait-actions .btn'))
+assert.deepEqual(bridgeCalls, ['failed-orphan-task'], '非 running 失管 WorkerPane 点击收起走 completeBackgroundWait 全链路')
+
+await unmount()
+const failedPostTurnTask = {
+  ...paneTask,
+  id: 'failed-post-turn-task',
+  status: 'failed',
+  backgroundWait: wait({ phase: 'post-turn', canCompleteNow: true })
+}
+await render(createElement(WorkerPane, { taskId: failedPostTurnTask.id, tasks: [failedPostTurnTask], onOpen: () => {} }))
+assert.equal(host.querySelector('.worker-pane .bg-wait-banner'), null, '非 running 的 WorkerPane 带普通 post-turn 时绝不展示横幅')
+
+// 11b) readOnly 会议视图即使任务带 phase: 'orphaned' 也绝不展示横幅
+await unmount()
+await render(createElement(WorkerPane, {
+  taskId: failedOrphanTask.id,
+  tasks: [failedOrphanTask],
+  onOpen: () => {},
+  readOnly: true,
+  execution: { runId: 'run-1', turnId: 'turn-1' }
+}))
+assert.equal(host.querySelector('.worker-pane .bg-wait-banner'), null, 'readOnly 会议视图绝不展示后台等待横幅')
+
+// 12) TurnTimeline 真实 JSX 渲染：回合内折叠 monitor + 回合外 detachedMonitors（含窗口截断隔离与文件线索分离）
+await unmount()
+const timelineEvents = [
+  { seq: 1, ts: NOW - 120_000, kind: 'user', text: '第 1 轮问题' },
+  {
+    seq: 2,
+    ts: NOW - 110_000,
+    kind: 'monitor',
+    text: '后台任务开始观察',
+    data: {
+      schema: 1,
+      monitorId: 'mon-in-turn',
+      monitorKind: 'background-task',
+      phase: 'started',
+      target: { type: 'background-task', id: 'bg-in', label: '回合内验证命令', kind: 'bash' },
+      liveness: 'alive',
+      progress: 'advancing',
+      evidenceKind: 'target-status',
+      elapsedMs: 0
+    }
+  },
+  {
+    seq: 3,
+    ts: NOW - 60_000,
+    kind: 'monitor',
+    text: '后台任务已完成',
+    data: {
+      schema: 1,
+      monitorId: 'mon-in-turn',
+      monitorKind: 'background-task',
+      phase: 'ended',
+      target: { type: 'background-task', id: 'bg-in', label: '回合内验证命令', kind: 'bash' },
+      liveness: 'dead',
+      progress: 'advancing',
+      evidenceKind: 'target-result',
+      elapsedMs: 50_000,
+      exit: 'settled',
+      reasonCode: 'all-terminal',
+      targetOutcome: 'succeeded'
+    }
+  },
+  { seq: 4, ts: NOW - 55_000, kind: 'final', text: '第 1 轮答复完成' },
+  {
+    seq: 5,
+    ts: NOW - 10_000,
+    kind: 'monitor',
+    text: '重启后未确认终态，标记为失管',
+    data: {
+      schema: 1,
+      monitorId: 'mon-reconciled',
+      monitorKind: 'background-task',
+      phase: 'changed',
+      target: { type: 'background-task', id: 'bg-orphan', label: '重启前后台脚本', kind: 'bash' },
+      liveness: 'unknown',
+      progress: 'quiet',
+      evidenceKind: 'process-identity',
+      elapsedMs: 0,
+      reconciled: true,
+      orphaned: true,
+      fileClue: {
+        outputPath: fullLogPath,
+        exists: true,
+        bytes: 18637,
+        hasNewOutput: true,
+        tailPreview: 'PASS smoke:persistence (34/34)'
+      }
+    }
+  },
+  { seq: 6, ts: NOW - 5_000, kind: 'user', text: '续聊第 2 轮' },
+  { seq: 7, ts: NOW - 1_000, kind: 'final', text: '续聊正常回复' }
+]
+const timelineModel = buildTurnTimeline(timelineEvents, '')
+await render(createElement(TurnTimeline, {
+  task: { id: 'tl-task', title: '时间线监测', status: 'done', prompt: '', workdir: '', backend: 'zcode' },
+  turns: timelineModel.turns,
+  detachedMonitors: timelineModel.detachedMonitors,
+  activeNav: 1,
+  following: true,
+  onFollowLatest: () => {},
+  onNavigate: () => {},
+  onRewind: () => {},
+  logRef: { current: null },
+  onScroll: () => {}
+}))
+const inTurnDetails = host.querySelector('#turn-0 .monitor-group')
+assert.ok(inTurnDetails, '回合 #1 内渲染 .monitor-group')
+assert.equal(inTurnDetails.hasAttribute('open'), false, '时间线监测组默认折叠（无 open 属性）')
+assert.ok(inTurnDetails.querySelector('summary').textContent.includes('后台任务'))
+assert.ok(inTurnDetails.querySelector('summary').textContent.includes('回合内验证命令'))
+assert.ok(inTurnDetails.querySelector('summary').textContent.includes('已结束 · 成功'))
+assert.ok(inTurnDetails.querySelector('summary').textContent.includes('2 条记录'))
+assert.equal(host.querySelector('#turn-0 .worklog'), null, 'monitor 不产生 .worklog')
+assert.equal(host.querySelector('#turn-1 .monitor-group'), null, '续聊回合 #2 不含迟到或重启对账监测记录')
+
+const detachedStrip = host.querySelector('.monitor-detached-strip')
+assert.ok(detachedStrip, '渲染回合外独立区 .monitor-detached-strip')
+assert.ok(detachedStrip.querySelector('.monitor-detached-badge')?.textContent.includes('重启对账 · 回合外'))
+const detachedDetails = detachedStrip.querySelector('details.monitor-group')
+assert.ok(detachedDetails && !detachedDetails.hasAttribute('open'), '回合外监测条同样默认折叠')
+const detachedPill = detachedDetails.querySelector('.monitor-pill.is-unknown')
+assert.ok(detachedPill?.textContent.includes('失管 · 存活未知'))
+await act(async () => {
+  detachedDetails.setAttribute('open', '')
+  await Promise.resolve()
+})
+const detachedBody = detachedDetails.querySelector('.monitor-body')
+const detachedEntry = detachedBody.querySelector('.monitor-entry')
+const detachedClue = detachedBody.querySelector('.bg-wait-clue')
+assert.ok(detachedEntry && detachedClue, '展开后包含条目与独立输出文件线索区')
+assert.equal(detachedEntry.contains(detachedClue), false, '文件线索区作为兄弟节点严格独立于存活未知条目')
+assert.ok(detachedClue.textContent.includes('输出文件线索（不代表进程存活）'))
+assert.ok(detachedClue.textContent.includes('PASS smoke:persistence (34/34)'))
+
+// 12b) 窗口化越界保护：afterTurnIndex < firstVisible 的旧 detached 不泄漏进最近 30 回合窗口
+const manyTurns = Array.from({ length: 35 }, (_, i) => ({
+  userText: `Q${i}`,
+  firstSeq: i * 10 + 1,
+  sysNotes: [],
+  usage: null,
+  done: true,
+  streamed: '',
+  items: [{ type: 'final', text: `A${i}` }]
+}))
+const windowedDetached = [
+  { afterTurnIndex: -1, group: timelineModel.detachedMonitors[0].group },
+  { afterTurnIndex: 2, group: { ...timelineModel.detachedMonitors[0].group, monitorId: 'mon-old-hidden' } },
+  { afterTurnIndex: 34, group: { ...timelineModel.detachedMonitors[0].group, monitorId: 'mon-recent-tail' } }
+]
+await render(createElement(TurnTimeline, {
+  task: { id: 'tl-window', title: '长会话', status: 'done', prompt: '', workdir: '', backend: 'zcode' },
+  turns: manyTurns,
+  detachedMonitors: windowedDetached,
+  activeNav: 34,
+  following: true,
+  onFollowLatest: () => {},
+  onNavigate: () => {},
+  onRewind: () => {},
+  logRef: { current: null },
+  onScroll: () => {}
+}))
+assert.equal(host.querySelectorAll('.monitor-detached-strip').length, 1, '窗口化后仅渲染窗口内的 1 条 detached，旧窗口外记录不泄漏')
+
+// 13) useTurnTimeline 增量缓存与 buildTurnTimeline 全量构建逐字等价（含 4 回合 + 尾部追加 monitor）
+await unmount()
+const cacheSnapshots = []
+function CacheProbe({ events, prompt }) {
+  const model = useTurnTimeline(events, prompt)
+  cacheSnapshots.push(model)
+  return null
+}
+const progressiveEvents = [
+  { seq: 1, ts: 1, kind: 'monitor', text: '前置对账', data: { schema: 1, monitorId: 'mon-0', monitorKind: 'background-task', phase: 'changed', target: { type: 'background-task', id: 'bg-0' }, liveness: 'unknown', progress: 'quiet', evidenceKind: 'process-identity', elapsedMs: 0, reconciled: true, orphaned: true } },
+  { seq: 2, ts: 2, kind: 'user', text: 'R1' },
+  { seq: 3, ts: 3, kind: 'monitor', text: 'R1 观察', data: { schema: 1, monitorId: 'mon-r1', monitorKind: 'background-task', phase: 'started', target: { type: 'background-task', id: 'bg-r1' }, liveness: 'alive', progress: 'advancing', evidenceKind: 'target-status', elapsedMs: 0 } },
+  { seq: 4, ts: 4, kind: 'final', text: 'R1 done' },
+  { seq: 5, ts: 5, kind: 'user', text: 'R2' },
+  { seq: 6, ts: 6, kind: 'final', text: 'R2 done' },
+  { seq: 7, ts: 7, kind: 'user', text: 'R3' },
+  { seq: 8, ts: 8, kind: 'final', text: 'R3 done' },
+  { seq: 9, ts: 9, kind: 'user', text: 'R4' },
+  { seq: 10, ts: 10, kind: 'text', text: 'R4 流式' }
+]
+await render(createElement(CacheProbe, { events: progressiveEvents, prompt: 'p' }))
+const appendedEvents = [
+  ...progressiveEvents,
+  { seq: 11, ts: 11, kind: 'monitor', text: 'mon-r1 迟到终态', data: { schema: 1, monitorId: 'mon-r1', monitorKind: 'background-task', phase: 'ended', target: { type: 'background-task', id: 'bg-r1' }, liveness: 'dead', progress: 'advancing', evidenceKind: 'target-result', elapsedMs: 9000, exit: 'settled', reasonCode: 'all-terminal', targetOutcome: 'succeeded' } },
+  { seq: 12, ts: 12, kind: 'text', text: '继续' }
+]
+await render(createElement(CacheProbe, { events: appendedEvents, prompt: 'p' }))
+assert.deepEqual(cacheSnapshots.at(-1), buildTurnTimeline(appendedEvents, 'p'), 'useTurnTimeline 增量缓存切片后与全量构建 100% 一致')
 
 await act(async () => { reactRoot.unmount() })
 dom.window.close()

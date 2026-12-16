@@ -48,7 +48,7 @@ import { scrollBehavior, scrollElementTo } from '../ui/motion'
 import { useInteractionSelector } from '../hooks/useInteraction'
 import { useInteractionLayer } from '../hooks/useInteractionLayer'
 import { useTaskEvents } from '../hooks/useTaskEvents'
-import { useTurnModel } from '../hooks/turnModel'
+import { useTurnTimeline } from '../hooks/turnModel'
 import { useIssueDetails } from '../hooks/useIssueDetails'
 import { Markdown } from './Markdown'
 import { ForkIssueModal } from './ForkIssueModal'
@@ -441,7 +441,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     : null
 
   const { events, refreshEvents, permission, permissionBusy, permissionError, permissionNotice, answerPermission } = useTaskEvents(focusedTask.id)
-  const turns = useTurnModel(events, focusedTask.prompt, { dedupeXmlDelegates: focusedTask.delegationTransport !== 'mcp' })
+  const { turns, detachedMonitors } = useTurnTimeline(events, focusedTask.prompt, { dedupeXmlDelegates: focusedTask.delegationTransport !== 'mcp' })
   const issueRefreshKey = `${rootTask.status}:${rootTask.endedAt ?? ''}:${rootTask.result?.length ?? 0}`
   const { issue, comments, runs, loading: issueLoading, error: issueError, refreshIssue, updateWorkflow } = useIssueDetails(issueId, issueRefreshKey)
 
@@ -866,17 +866,18 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
       setInterruptBusy(false)
     }
   }
-  // 后台任务等待：一键跳过等待并按当前回复完成（聚焦节点可以是主任务或子单，不必取消整单丢交付）
+  // 后台任务等待：一键跳过等待并按当前回复完成，或确认失管孤儿状态并收起提示
   const [bgCompleteBusy, setBgCompleteBusy] = useState(false)
   const handleCompleteBgWait = async () => {
     if (bgCompleteBusy) return
+    const orphaned = focusedTask.backgroundWait?.phase === 'orphaned'
     setBgCompleteBusy(true)
     try {
       const res = await taskService.completeBackgroundWait(focusedTask.id)
-      if (res.ok) ui.toast.success('已跳过等待，按当前回复完成本回合')
-      else ui.toast.error(`跳过等待失败：${res.error ?? '未知错误'}`)
+      if (res.ok) ui.toast.success(orphaned ? '已确认失管状态并收起提示' : '已跳过等待，按当前回复完成本回合')
+      else ui.toast.error(`${orphaned ? '收起提示' : '跳过等待'}失败：${res.error ?? '未知错误'}`)
     } catch (error) {
-      ui.toast.error(`跳过等待失败：${error instanceof Error ? error.message : String(error)}`)
+      ui.toast.error(`${orphaned ? '收起提示' : '跳过等待'}失败：${error instanceof Error ? error.message : String(error)}`)
     } finally {
       setBgCompleteBusy(false)
     }
@@ -1117,8 +1118,11 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const showErrorBanner = showTaskContext && focusedTask.status === 'failed' && Boolean(focusedTask.error)
   const showHandoffSuccessorBanner = showTaskContext && !isChildView && !isMemberView && Boolean(handoffSuccessor)
   const showIntegrationBanner = showTaskContext && Boolean(currentIntegration?.note)
-  // 后台任务等待态（running 且仍有后台任务在等回调）：横幅常驻 + 可一键跳过
-  const bgWait = focusedTask.status === 'running' && focusedTask.backgroundWait?.tasks?.length ? focusedTask.backgroundWait : null
+  // 后台任务等待态（running 且仍有后台任务，或重启对账后的 orphaned 孤儿未知态）：复用 BackgroundWaitBanner 三态呈现
+  const bgWait = focusedTask.backgroundWait?.tasks?.length
+    && (focusedTask.status === 'running' || focusedTask.backgroundWait.phase === 'orphaned')
+    ? focusedTask.backgroundWait
+    : null
   const showHandoffBrief = showTaskContext && (isChildView || isMemberView || Boolean(focusedTask.handoff) || Boolean(focusedTask.transfer) || turns.length > 2)
 
   return (
@@ -1604,6 +1608,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
             <TurnTimeline
               task={focusedTask}
               turns={turns}
+              detachedMonitors={detachedMonitors}
               activeNav={activeNav}
               following={following}
               onFollowLatest={followLatest}

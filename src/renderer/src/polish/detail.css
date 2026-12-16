@@ -42,7 +42,7 @@
   overflow: visible;
 }
 /* 用户消息与后续工作过程/回复之间留出明确呼吸间距与浅分隔线 */
-.log.chat .turn > .bubble.user + :is(.sys-strip, .worklog, .turn-action, .bubble.agent) {
+.log.chat .turn > .bubble.user + :is(.sys-strip, .worklog, .turn-action, .monitor-group, .bubble.agent) {
   margin-top: 10px;
   padding-top: 14px;
   border-top: 1px solid color-mix(in srgb, var(--border-subtle) 85%, transparent);
@@ -1315,7 +1315,7 @@ button.run-rail-item.is-squad:hover { filter: brightness(1.08); }
 .permission-actions { flex: 0 1 auto; display: flex; flex-wrap: wrap; max-width: 100%; gap: 8px; }
 .detail .permission-actions .btn { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 
-/* ---------- F2. 后台任务等待横幅：把「还在等什么」说清 + 一键跳过（排队琥珀语义） ---------- */
+/* ---------- F2. 后台任务等待横幅：三态复用（回合内观察 / 回合后回调等待 / 重启孤儿未知态+文件线索） ---------- */
 .bg-wait-banner {
   display: flex;
   align-items: flex-start;
@@ -1331,7 +1331,25 @@ button.run-rail-item.is-squad:hover { filter: brightness(1.08); }
   border-color: color-mix(in srgb, var(--status-queued) 54%, var(--border));
   background: color-mix(in srgb, var(--status-queued-bg) 82%, var(--bg-raised));
 }
-.bg-wait-info { display: flex; flex: 1 1 220px; flex-direction: column; gap: 5px; min-width: 0; overflow-wrap: anywhere; }
+.bg-wait-banner.is-in-turn {
+  border-color: color-mix(in srgb, var(--status-running) 30%, var(--border));
+  border-left-color: var(--status-running);
+  background: color-mix(in srgb, var(--status-running-bg) 42%, var(--bg-raised));
+}
+.bg-wait-banner.is-in-turn .bg-wait-count {
+  color: var(--status-running-fg);
+  background: var(--status-running-bg);
+}
+.bg-wait-banner.is-orphaned {
+  border-color: color-mix(in srgb, var(--status-cancelled) 45%, var(--border));
+  border-left-color: var(--status-cancelled);
+  background: color-mix(in srgb, var(--status-cancelled-bg) 48%, var(--bg-raised));
+}
+.bg-wait-banner.is-orphaned .bg-wait-count {
+  color: var(--status-cancelled-fg);
+  background: var(--status-cancelled-bg);
+}
+.bg-wait-info { display: flex; flex: 1 1 220px; flex-direction: column; gap: 6px; min-width: 0; overflow-wrap: anywhere; }
 .bg-wait-head { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
 .bg-wait-title { display: inline-flex; align-items: center; gap: 5px; color: var(--text); font-size: var(--text-label); font-weight: var(--weight-semibold); }
 .bg-wait-count {
@@ -1344,8 +1362,10 @@ button.run-rail-item.is-squad:hover { filter: brightness(1.08); }
 }
 .bg-wait-elapsed { color: var(--text-faint); font: var(--text-micro) var(--mono); font-variant-numeric: tabular-nums; }
 .bg-wait-stale-note { color: var(--status-queued-fg); font-size: var(--text-micro); }
-.bg-wait-list { display: flex; flex-direction: column; gap: 3px; margin: 0; padding: 0; list-style: none; }
-.bg-wait-item { display: flex; align-items: baseline; gap: 6px; min-width: 0; color: var(--text-dim); font-size: var(--text-caption); }
+.bg-wait-phase-note { color: var(--text-faint); font-size: var(--text-micro); }
+.bg-wait-list { display: flex; flex-direction: column; gap: 5px; margin: 0; padding: 0; list-style: none; }
+.bg-wait-item { display: flex; flex-direction: column; gap: 4px; min-width: 0; color: var(--text-dim); font-size: var(--text-caption); }
+.bg-wait-item-main { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .bg-wait-kind {
   flex: none;
   padding: 0 5px;
@@ -1355,7 +1375,85 @@ button.run-rail-item.is-squad:hover { filter: brightness(1.08); }
   color: var(--text-faint);
   font: var(--text-micro)/1.6 var(--mono);
 }
-.bg-wait-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bg-wait-label { flex: 1 1 140px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bg-wait-bytes { flex: none; color: var(--text-faint); font: var(--text-micro) var(--mono); font-variant-numeric: tabular-nums; }
+.bg-wait-liveness {
+  flex: none;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+}
+.bg-wait-liveness.is-unknown {
+  color: var(--status-cancelled-fg);
+  background: var(--status-cancelled-bg);
+  border: 1px solid color-mix(in srgb, var(--status-cancelled) 36%, transparent);
+}
+.bg-wait-liveness.is-alive {
+  color: var(--status-running-fg);
+  background: var(--status-running-bg);
+}
+.bg-wait-liveness.is-dead {
+  color: var(--status-failed-fg);
+  background: var(--status-failed-bg);
+}
+/* 输出文件线索独立副区：视觉与结构上严格独立于「存活未知」 */
+.bg-wait-clue {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-left: 14px;
+  padding: 5px 8px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-xs);
+  background: var(--bg-inset);
+  font-size: var(--text-micro);
+}
+.bg-wait-clue-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  color: var(--text-faint);
+}
+.bg-wait-clue-tag {
+  color: var(--consult-fg);
+  font-weight: var(--weight-medium);
+}
+.bg-wait-clue-path {
+  color: var(--text-dim);
+  font-family: var(--mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.bg-wait-clue-fresh {
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
+  color: var(--status-done-fg);
+  background: var(--status-done-bg);
+  font-weight: var(--weight-medium);
+}
+.bg-wait-clue-stale {
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
+  color: var(--text-faint);
+  background: var(--worklog-chip-bg);
+}
+.bg-wait-clue-missing {
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
+  color: var(--status-cancelled-fg);
+  background: var(--status-cancelled-bg);
+}
+.bg-wait-clue-tail {
+  color: var(--text-dim);
+  font: var(--text-micro)/1.4 var(--mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .bg-wait-actions { display: flex; flex: none; align-items: center; gap: 6px; margin-left: auto; }
 .bg-wait-actions .btn { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 
@@ -1607,7 +1705,7 @@ html:root :is(.detail-body, .result, .git-pane, .issue-timeline, .float-window)
 .log.chat {
   padding: 20px 32px 36px 46px;
 }
-.log.chat > :is(.turn, .log-more, .chat-search, .list-empty) {
+.log.chat > :is(.turn, .log-more, .chat-search, .list-empty, .monitor-detached-strip) {
   width: 100%;
   max-width: var(--chat-reading-max);
   margin-inline: auto;
@@ -1693,7 +1791,7 @@ html:root :is(.detail-body, .result, .git-pane, .issue-timeline, .float-window)
   overflow: visible;
 }
 /* 用户消息与后续工作过程/回复之间留出明确呼吸间距与浅分隔线 */
-.log.chat .turn > .bubble.user + :is(.sys-strip, .worklog, .turn-action, .bubble.agent) {
+.log.chat .turn > .bubble.user + :is(.sys-strip, .worklog, .turn-action, .monitor-group, .bubble.agent) {
   margin-top: 10px;
   padding-top: 14px;
   border-top: 1px solid color-mix(in srgb, var(--border-subtle) 85%, transparent);
@@ -1866,6 +1964,138 @@ html:root :is(.detail-body, .result, .git-pane, .issue-timeline, .float-window)
   font-size: var(--text-micro);
 }
 .log.chat .sys-note svg { color: var(--text-faint); flex: 0 0 auto; }
+
+/* 时间线监测折叠条（与 .worklog 同家族单行轻披露 + 1px 左侧细线轨迹树） */
+.monitor-group {
+  width: 100%;
+  margin: 2px 0;
+  border: 0;
+  background: transparent;
+}
+.monitor-group > summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: var(--radius-xs);
+  color: var(--text-dim);
+  font-size: var(--text-caption);
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+  transition: background var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out);
+}
+.monitor-group > summary::-webkit-details-marker { display: none; }
+.monitor-group > summary:hover {
+  background: var(--chat-card-bg);
+  color: var(--text);
+}
+.monitor-caret {
+  color: var(--text-faint);
+  flex: 0 0 auto;
+  transition: transform var(--duration-quick) var(--ease-out);
+}
+.monitor-group[open] .monitor-caret { transform: rotate(90deg); color: var(--text-dim); }
+.monitor-kind-badge {
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--bg-inset);
+  color: var(--text-faint);
+  font: var(--weight-medium) var(--text-micro)/1.55 var(--font-ui);
+}
+.monitor-target-label {
+  color: var(--text);
+  font-weight: var(--weight-medium);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: min(320px, 100%);
+}
+.monitor-pill {
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+}
+.monitor-pill.is-alive { color: var(--status-running-fg); background: var(--status-running-bg); }
+.monitor-pill.is-unknown { color: var(--status-cancelled-fg); background: var(--status-cancelled-bg); }
+.monitor-pill.is-dead { color: var(--status-failed-fg); background: var(--status-failed-bg); }
+.monitor-pill.is-done { color: var(--status-done-fg); background: var(--status-done-bg); }
+.monitor-pill.is-warn { color: var(--status-queued-fg); background: var(--status-queued-bg); }
+.monitor-meta {
+  color: var(--text-faint);
+  font: var(--text-micro) var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.monitor-steps-count {
+  margin-left: auto;
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+  font-variant-numeric: tabular-nums;
+}
+.monitor-body {
+  margin: 3px 0 6px 11px;
+  padding: 3px 0 3px 13px;
+  border-left: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.monitor-entry {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 6px;
+  border-radius: var(--radius-xs);
+  color: var(--text-dim);
+  font: var(--text-micro)/1.45 var(--mono);
+}
+.monitor-entry:hover { background: var(--chat-card-bg); }
+.monitor-entry-ts { color: var(--text-faint); font-variant-numeric: tabular-nums; }
+.monitor-entry-phase {
+  padding: 0 4px;
+  border-radius: var(--radius-xs);
+  background: var(--worklog-chip-bg);
+  color: var(--text-dim);
+  font-family: var(--font-ui);
+}
+.monitor-entry-text { color: var(--text-dim); font-family: var(--font-ui); flex: 1 1 180px; min-width: 0; }
+.monitor-entry-evidence { color: var(--text-faint); font-size: var(--text-micro); }
+
+/* 回合外 / 重启对账独立监测区：明确与对话回合隔离，不归属最新回合 */
+.monitor-detached-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 4px 0;
+  padding: 6px 10px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--chat-card-bg);
+}
+.log.chat .monitor-detached-strip + .turn {
+  margin-top: 16px;
+  padding-top: 18px;
+  border-top: 1px solid var(--border-subtle);
+}
+.monitor-detached-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+}
+.monitor-detached-badge {
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
+  background: var(--status-cancelled-bg);
+  color: var(--status-cancelled-fg);
+  font-weight: var(--weight-medium);
+}
 
 /* 编辑感 Markdown 排版 + 极简表格 + 哑光代码块 */
 .md,
