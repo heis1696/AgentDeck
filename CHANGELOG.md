@@ -4,6 +4,30 @@
 
 ## [Unreleased]
 
+## [0.42.0] - 2026-12-16
+
+### 新增
+
+- **接入 Pi 与 WorkBuddy Code CLI 后端全链路**（`src/main/backends/pi.ts`、`workbuddy.ts`、`mcp-injection.ts`、`src/shared/types.ts`、`thinking.ts`、`context-usage.ts`、`src/main/runtime.ts`、`agents.ts`、`ipc/catalog.ts`、`src/renderer/src/components/agents/`、`extensions/`）：
+  - **Pi Agent CLI（`@earendil-works/pi-coding-agent`）**：长驻 `--mode rpc` 双向 JSONL 适配器（严格 LF 分帧、Windows `pi.cmd` + `pi-launcher.js` 定位、逐回合思考深度切换、`--extension` 隔离注入 MCP 与 API 预设、原生 `resume`/`--fork`/`compact` 与上下文占用监测）。
+  - **腾讯 WorkBuddy Code（`@tencent-ai/codebuddy-code`）**：一次性 `stream-json` 适配器（支持 `codebuddy`/`workbuddy`/`cbc` 定位与多源模型目录、`--effort` / `--settings` 思考控制、`--mcp-config` 隔离注入、子代理流过滤与原生 `resume`/`--fork-session`/`/compact`）。
+  - 同步补齐能力资产矩阵 8 后端展示、Agent 设计工作台 2×4 网格，并新增确定性离线冒烟 `smoke:pi` / `smoke:workbuddy` 纳入 `smoke:all`。
+- **自动化 Deck v2、能力资产中心（Capability Hub v2）与 Agent 会话级 MCP 注入**（`src/main/automation-engine.ts`、`cli-scanner.ts`、`backends/mcp-injection.ts`、`src/renderer/src/components/automation/`、`extensions/`、`agents/AgentStudio.tsx`）：
+  - 自动化升级为单画布 Automation Deck v2（任务剧本启动台 + 可回放 5 节点智能值班管线），补齐 `AutomationEngine`（Cron/日程计算、`{{var}}` 模板插值、Git 变动门控、配额熔断、零消耗预演与 JSONL 运行史）。
+  - 扩展升级为能力资产中心 Capability Hub v2：跨 CLI 装配矩阵、按需详情抽屉、`skills.sh` 在线搜索与一键安装、本机 CLI 反向扫描纳管、MCP JSON 导入与脱敏连通性探测、独立扩展源抽屉与收拢式 CLI 高级管理。
+  - 打通 Phase 2 会话级 MCP 运行时注入（`Agent.attachedMcpServers` → `runner.ts` 同步解析 → `claude` / `agy` / `codex` / `pi` / `workbuddy` 按会话隔离注入，含保留名防护与 Bearer 环境变量隔离）及 `AgentStudio` 装配联动；新增 `smoke:session-mcp` 等全套回归。
+- **统一回灌管线、外层动作闭环与断链安全恢复**（`src/main/execution/feedback-budget.ts`、`feedback-store.ts`、`feedback-pipeline.ts`、`turn-coordinator.ts`、`src/main/delegate.ts`、`runner.ts`）：新增结构化 `agentdeck.feedback` 边界事件与四类回灌无损落盘（泛化 `agentdeck_read_report(seq | reportId)`、8k/12k 硬顶、公平升级与自动拆批）；引入纯 Node `turn-coordinator` 统一外层闭环（`investigate` → `consult` → `council` → `delegate` 零孤儿单）、`ask_user` 受理期双向互斥与 `sendTurn` 断链单次安全恢复，新增 4 套 `smoke-feedback-*` 专项回归。
+- **对话工作台升级与应用内网页、代码和图片预览**（`src/main/web-preview.ts`、`src/renderer/src/components/task/TaskComposer.tsx`、`TurnTimeline.tsx`、`FilesPane.tsx`、`ChatResources.tsx`、`src/renderer/src/ui/WorkspacePreview.tsx`）：全面换代任务详情聊天消息流与输入区，支持应用内网页浏览及文件/代码/图片分屏预览；新增 `smoke:chat` 回归集。
+- **普通领队只读调查子单公开展示与同回合多项并行**（`src/main/execution/child-wait.ts`、`delegate.ts`、`TurnTimeline.tsx`）：普通领队发起的只读调查自动投影 Issue 并在看板、子单列表、命令面板与执行拓扑透明展示（会议内部调查保持隔离）；支持同回合批量建单与单次并行等待（`runInvestigateBatch`）及审查回灌后继续派单。
+
+### 变更
+
+- **提示词与 MCP 工具指引精简**（`src/main/prompts/`、`src/main/mcp-delegation-server.ts`）：优化锻造师、分诊师与 Git 助手提示词并保留自定义技能；精简 MCP 工具说明并统一角色权限、追问与接力指引。
+
+### 修复
+
+- **家族备注上限升级与超长硬拒写**（`src/shared/family.ts`、`src/main/family-notes.ts`、`mcp-delegation-server.ts`、`prompts/host.ts`）：单条上限提升至 2000 字、总注入上限提升至 8000 字；`add`/`update` 超长返回 `invalid-input` 与实际/上限字数及拆条指引，杜绝静默截断。
+
 ## [0.41.0] - 2026-12-16
 
 ### 新增
