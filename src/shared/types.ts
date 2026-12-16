@@ -54,9 +54,9 @@ export interface TaskSuspendedState {
 }
 
 /** Backends shipped by the main process. Keep string compatibility at IPC boundaries. */
-export type BackendId = 'zcode' | 'claude' | 'codex' | 'opencode' | 'dsh' | 'agy'
-export const BACKEND_IDS: readonly BackendId[] = ['zcode', 'claude', 'codex', 'opencode', 'dsh', 'agy']
-export const NATIVE_FORK_BACKENDS: readonly BackendId[] = ['claude', 'codex', 'zcode', 'opencode']
+export type BackendId = 'zcode' | 'claude' | 'codex' | 'opencode' | 'dsh' | 'agy' | 'pi' | 'workbuddy'
+export const BACKEND_IDS: readonly BackendId[] = ['zcode', 'claude', 'codex', 'opencode', 'dsh', 'agy', 'pi', 'workbuddy']
+export const NATIVE_FORK_BACKENDS: readonly BackendId[] = ['claude', 'codex', 'zcode', 'opencode', 'pi', 'workbuddy']
 export function backendSupportsNativeFork(backend: string | undefined): boolean {
   return typeof backend === 'string' && (NATIVE_FORK_BACKENDS as readonly string[]).includes(backend)
 }

@@ -26,7 +26,7 @@ const SYS_NOTE_RE = /(第\s*\d+\s*轮|拒绝派给|未找到可驱使|自动重�
 // 避免回灌后的工具与审核回执续进上一轮已折叠的工作记录。
 // 新事件优先识别结构化 type='agentdeck.feedback' + boundary='turn-start'，历史日志继续由正则兜底。
 const FEEDBACK_TURN_RE = /(结果已回灌|回灌最后一轮结果|已先行回灌领队|原因回灌给领队改派|原因回灌给领队|调查结果已回灌|调查尚未完成|调查未产出结果|咨询回复已回灌|脑内会议纪要已回灌)/
-const CLI_TURN_INIT_RE = /^(?:claude|codex|agy|zcode|opencode|dsh)\s+/i
+const CLI_TURN_INIT_RE = /^(?:claude|codex|agy|zcode|opencode|dsh|pi|workbuddy)\s+/i
 const squashText = (value: string) => value.replace(/\s+/g, ' ').trim()
 
 /** 有限正数才可作为回合起始时间戳（历史/手造事件的 ts 可能缺省或无效） */

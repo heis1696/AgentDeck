@@ -227,3 +227,61 @@ export function buildCodexMcpOverrides(
 
   return { args, env }
 }
+
+/**
+ * 组装 Pi CLI 临时扩展 `pi.registerMcpServer(name, config)` 注册清单：
+ * - 先写入外部 `extraMcpServers`（跳过保留名 `agentdeck`；按 Pi docs/mcp.md 规范跳过不支持的 legacy `sse`）；
+ * - 最后写入内置 `mcpEndpoint`（`exposure: 'direct'`）保证 `agentdeck` 恒定优先；
+ * - 没有任何条目时返回空数组。
+ */
+export function buildPiMcpRegistrations(
+  mcpEndpoint?: BackendMcpEndpoint,
+  extraMcpServers?: readonly BackendExtraMcpServer[]
+): Array<{ name: string; config: Record<string, unknown> }> {
+  const entries: Array<{ name: string; config: Record<string, unknown> }> = []
+  const seen = new Set<string>()
+
+  for (const server of extraMcpServers ?? []) {
+    const name = server.name.trim()
+    if (isReservedMcpName(name, mcpEndpoint)) continue
+    const key = name.toLowerCase()
+    if (seen.has(key)) continue
+    const t = server.transport
+    if (t.type === 'stdio') {
+      seen.add(key)
+      entries.push({
+        name,
+        config: {
+          command: t.command,
+          ...(t.args ? { args: t.args } : {}),
+          ...(t.env && Object.keys(t.env).length ? { env: t.env } : {}),
+          ...(t.cwd ? { cwd: t.cwd } : {}),
+          exposure: 'direct'
+        }
+      })
+    } else if (t.type === 'http') {
+      seen.add(key)
+      entries.push({
+        name,
+        config: {
+          url: t.url,
+          ...(t.headers && Object.keys(t.headers).length ? { headers: t.headers } : {}),
+          exposure: 'direct'
+        }
+      })
+    }
+  }
+
+  if (mcpEndpoint) {
+    entries.push({
+      name: mcpEndpoint.serverName,
+      config: {
+        url: mcpEndpoint.url,
+        headers: { Authorization: `Bearer ${mcpEndpoint.token}` },
+        exposure: 'direct'
+      }
+    })
+  }
+
+  return entries
+}

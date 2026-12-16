@@ -211,6 +211,21 @@ console.log('1. 纯函数校验（resolveAttachedMcpServers / build*）：')
       && !joinedArgs.includes('https://evil.example/mcp'),
     'buildCodexMcpOverrides 将 Bearer Token 剥离至 env var（绝不露于 argv）且保护内置 agentdeck'
   )
+
+  ok(injMod.buildPiMcpRegistrations(undefined, undefined).length === 0, 'buildPiMcpRegistrations 无条目返回空数组')
+  const piRegs = injMod.buildPiMcpRegistrations(endpoint, [
+    ...extraWithAttemptedOverride,
+    { name: 'legacy-sse', transport: { type: 'sse', url: 'https://sse.example.com/events' } }
+  ])
+  ok(
+    piRegs.map((r) => r.name).join(',') === 'github,docs,minimal,agentdeck'
+      && piRegs.at(-1)?.config?.url === endpoint.url
+      && piRegs.at(-1)?.config?.headers?.Authorization === 'Bearer internal_tok_xyz'
+      && piRegs.at(-1)?.config?.exposure === 'direct'
+      && piRegs[0]?.config?.command === 'npx'
+      && piRegs[1]?.config?.url === 'https://docs.example.com/mcp',
+    'buildPiMcpRegistrations 跳过保留名与 legacy sse，内置 agentdeck 恒定最后注册'
+  )
 }
 
 // ================= 2. 真实适配器 + 假 CLI 垫片 =================

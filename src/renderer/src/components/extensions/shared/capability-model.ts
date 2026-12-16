@@ -7,11 +7,11 @@ import type { McpMeta, McpTarget, McpTransport } from '../../../../../shared/ext
 import type { SkillMeta, SkillTarget, SyncState } from '../../../../../shared/skills'
 import { isSystemAgent } from '../../../../../shared/triage'
 
-export type MatrixBackendId = 'claude' | 'zcode' | 'codex' | 'agy' | 'opencode' | 'dsh'
+export type MatrixBackendId = 'claude' | 'zcode' | 'codex' | 'agy' | 'opencode' | 'dsh' | 'pi' | 'workbuddy'
 
 export interface MatrixBackendDef {
   id: MatrixBackendId
-  short: 'CC' | 'ZC' | 'CX' | 'AGY' | 'OC' | 'DSH'
+  short: 'CC' | 'ZC' | 'CX' | 'AGY' | 'OC' | 'DSH' | 'PI' | 'WB'
   label: string
   /** 是否经由 ~/.agents/skills 跨工具共享位消费技能 */
   usesSharedAgentsSkills: boolean
@@ -25,7 +25,9 @@ export const MATRIX_BACKENDS: readonly MatrixBackendDef[] = [
   { id: 'codex', short: 'CX', label: 'Codex', usesSharedAgentsSkills: false, supportsSessionMcp: true },
   { id: 'agy', short: 'AGY', label: 'Antigravity', usesSharedAgentsSkills: true, supportsSessionMcp: true },
   { id: 'opencode', short: 'OC', label: 'OpenCode', usesSharedAgentsSkills: true, supportsSessionMcp: false },
-  { id: 'dsh', short: 'DSH', label: 'DeepSeek Harness', usesSharedAgentsSkills: true, supportsSessionMcp: false }
+  { id: 'dsh', short: 'DSH', label: 'DeepSeek Harness', usesSharedAgentsSkills: true, supportsSessionMcp: false },
+  { id: 'pi', short: 'PI', label: 'Pi Agent', usesSharedAgentsSkills: true, supportsSessionMcp: true },
+  { id: 'workbuddy', short: 'WB', label: 'WorkBuddy', usesSharedAgentsSkills: true, supportsSessionMcp: true }
 ]
 
 export type CellVisualState = 'synced' | 'missing' | 'outdated' | 'shared' | 'session' | 'none'
@@ -134,11 +136,11 @@ export function resolveMcpCell(
   mcpStates: TargetStateMap,
   targetsLoaded: boolean
 ): MatrixCellInfo {
-  if (backend.id === 'agy') {
+  if (backend.id === 'agy' || backend.id === 'pi' || backend.id === 'workbuddy') {
     return {
       visualState: 'session',
       targetId: null,
-      tooltip: 'Antigravity 仅支持会话级零污染注入（点击前往最右列绑定 Agent）'
+      tooltip: `${backend.label} 仅支持会话级零污染注入（点击前往最右列绑定 Agent）`
     }
   }
   if (backend.id === 'dsh') {

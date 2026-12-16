@@ -45,6 +45,8 @@ import { createOpencodeBackend } from './backends/opencode'
 import { createDshBackend } from './backends/dsh'
 import { resolveDshCredentialsBridge } from './backends/dsh-credentials'
 import { createAgyBackend } from './backends/agy'
+import { createPiBackend } from './backends/pi'
+import { createWorkbuddyBackend } from './backends/workbuddy'
 import type { AgentBackend } from './backends/types'
 import { DEFAULT_SETTINGS, type AgentThinking, type AppSettings, type Task, type RunTrigger } from '../shared/types'
 import { ensureSharedDir } from './skills'
@@ -529,6 +531,8 @@ const initMain = async (): Promise<void> => {
       () => resolveDshCredentialsBridge({ dir: app.getPath('userData') })
     ))
     backends.set('agy', createAgyBackend())
+    backends.set('pi', createPiBackend())
+    backends.set('workbuddy', createWorkbuddyBackend())
     agents = loadAgents()
 
     taskService = new TaskService({

@@ -39,15 +39,27 @@ const agyCommand = process.platform === 'win32'
   ? 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm https://antigravity.google/cli/install.ps1 | iex"'
   : 'sh -lc "curl -fsSL https://antigravity.google/cli/install.sh | bash"'
 
+const piCommand = process.platform === 'win32'
+  ? 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "irm https://pi.dev/install.ps1 | iex"'
+  : 'sh -lc "curl -fsSL https://pi.dev/install.sh | sh"'
+
 export const RUNTIME_INSTALL_SPECS: Readonly<Record<BackendId, RuntimeInstallSpecInfo>> = {
   claude: { backend: 'claude', mode: 'command', command: 'npm install -g @anthropic-ai/claude-code', docsUrl: 'https://docs.anthropic.com/en/docs/claude-code/overview', note: '需要 Node.js，安装后首次使用需在终端运行 claude 登录授权' },
   codex: { backend: 'codex', mode: 'command', command: 'npm install -g @openai/codex', docsUrl: 'https://github.com/openai/codex', note: '需要 Node.js，安装后需登录或配置 OpenAI 凭据' },
   opencode: { backend: 'opencode', mode: 'command', command: 'npm install -g opencode-ai@1', docsUrl: 'https://opencode.ai', note: '锁定 v1 主版本以兼容本地 Server 协议' },
   dsh: { backend: 'dsh', mode: 'command', command: 'npm install -g @deepseek-ai/dsh', docsUrl: 'https://github.com/deepseek-ai/deepseek-harness', note: '亦可从源码构建并在上方手动指定 dshPath' },
   agy: { backend: 'agy', mode: 'command', command: agyCommand, docsUrl: 'https://antigravity.google', note: '原生独立安装，无需 Node.js' },
+  pi: { backend: 'pi', mode: 'command', command: piCommand, docsUrl: 'https://pi.dev', note: '官方安装脚本（含 Node 22.19+ 管理），亦可 npm install -g --ignore-scripts @earendil-works/pi-coding-agent；安装后在终端运行 pi /login 授权' },
+  workbuddy: { backend: 'workbuddy', mode: 'command', command: 'npm install -g @tencent-ai/codebuddy-code', docsUrl: 'https://www.codebuddy.cn', note: '腾讯 WorkBuddy Code（原 CodeBuddy CLI，命令 codebuddy / cbc）；需要 Node.js 18.20+，安装后首次运行 codebuddy 登录' },
   zcode: { backend: 'zcode', mode: 'manual', docsUrl: 'https://zcode.z.ai', note: 'ZCode 为桌面端应用，请从官网下载安装并登录，或在上方手动指定 zcodePath' }
 }
-const npmPackages: Partial<Record<BackendId, string>> = { claude: '@anthropic-ai/claude-code', codex: '@openai/codex', opencode: 'opencode-ai@1', dsh: '@deepseek-ai/dsh' }
+const npmPackages: Partial<Record<BackendId, string>> = {
+  claude: '@anthropic-ai/claude-code',
+  codex: '@openai/codex',
+  opencode: 'opencode-ai@1',
+  dsh: '@deepseek-ai/dsh',
+  workbuddy: '@tencent-ai/codebuddy-code'
+}
 const installs = new Map<BackendId, Promise<RuntimeInstallResult>>()
 
 function runInstaller(command: string, args: string[], windowsVerbatimArguments = false): Promise<{ output: string; error?: string }> {
@@ -97,6 +109,9 @@ export function installRuntimeBackend(backendId: BackendId, backends: Iterable<A
     if (backendId === 'agy') {
       command = process.platform === 'win32' ? 'powershell.exe' : 'sh'
       args = process.platform === 'win32' ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'irm https://antigravity.google/cli/install.ps1 | iex'] : ['-lc', 'curl -fsSL https://antigravity.google/cli/install.sh | bash']
+    } else if (backendId === 'pi') {
+      command = process.platform === 'win32' ? 'powershell.exe' : 'sh'
+      args = process.platform === 'win32' ? ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'irm https://pi.dev/install.ps1 | iex'] : ['-lc', 'curl -fsSL https://pi.dev/install.sh | sh']
     } else {
       const npm = resolveCli('npm')
       const npmShim = process.platform === 'win32' ? findOnPath('npm') : null

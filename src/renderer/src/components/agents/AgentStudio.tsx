@@ -353,7 +353,7 @@ export function AgentStudio({
                   <span className="as-field-hint">
                     {CONNECTION_BACKENDS.includes(draft.backend)
                       ? '会话级内存注入，不改全局配置；预设须搭配模型使用'
-                      : '当前平台暂不支持预设注入，绑定会保留并在切回 zcode / claude 后生效'}
+                      : '当前平台暂不支持预设注入，绑定会保留并在切回 zcode / claude / pi 后生效'}
                   </span>
                 </label>
 
@@ -472,7 +472,7 @@ export function AgentStudio({
                     <span className="as-field-hint">
                       {supportsSessionMcp
                         ? '会话启动时零污染按需注入，不改写本机 CLI 全局配置'
-                        : '当前平台暂不支持会话级注入，勾选会保留并在切回 claude / agy / codex 后生效'}
+                        : '当前平台暂不支持会话级注入，勾选会保留并在切回 claude / agy / codex / pi / workbuddy 后生效'}
                     </span>
                   </div>
                   {mcpServers.length > 0 || missingAttachedMcp.length > 0 ? (

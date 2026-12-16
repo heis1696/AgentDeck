@@ -21,7 +21,7 @@ import type { TriageAssessInput, TriageAssessResult, TriageDecision } from '../.
 export const TRIAGE_CONFIRM_MS = 2000
 
 /** 支持同会话回合级热切思考强度的后端（追问场景可触发分诊确认条） */
-const PER_TURN_THINKING_BACKENDS = new Set(['claude', 'codex', 'zcode', 'agy'])
+const PER_TURN_THINKING_BACKENDS = new Set(['claude', 'codex', 'zcode', 'agy', 'pi', 'workbuddy'])
 
 export interface TriagePromptAgentLike {
   backend: string

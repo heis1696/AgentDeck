@@ -338,10 +338,10 @@
   cursor: pointer;
 }
 
-/* ---- 6 平台卡片选择器 ---- */
+/* ---- 8 平台卡片选择器（2 行 × 4 列） ---- */
 .as-backend-grid {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: var(--space-2);
 }
 

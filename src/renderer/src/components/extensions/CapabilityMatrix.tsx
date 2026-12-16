@@ -16,7 +16,7 @@ import {
   type MatrixCellInfo
 } from './shared/capability-model'
 
-const SESSION_MCP_BACKENDS = new Set(['claude', 'codex', 'agy'])
+const SESSION_MCP_BACKENDS = new Set(['claude', 'codex', 'agy', 'pi', 'workbuddy'])
 
 interface AttachPopoverState {
   mcpName: string
@@ -144,7 +144,7 @@ export function CapabilityMatrix({
         <EmptyState
           icon={Layers}
           title="还没有能力资产"
-          description="技能（SKILL.md）与 MCP 服务器将统一汇入此 6 后端装配矩阵，一键分发到 CC / ZC / CX / AGY / OC / DSH 或按需装配给 Agent。"
+          description="技能（SKILL.md）与 MCP 服务器将统一汇入此多后端装配矩阵，一键分发到 CC / ZC / CX / AGY / OC / DSH / PI / WB 或按需装配给 Agent。"
           action={
             <>
               <button type="button" className="btn primary" disabled={skillWritesBlocked} onClick={onCreateSkill}>
@@ -173,7 +173,7 @@ export function CapabilityMatrix({
   return (
     <>
       <div className="ch-matrix-wrap">
-        <table className="ch-matrix-table" aria-label="6 后端能力装配矩阵">
+        <table className="ch-matrix-table" aria-label="多后端能力装配矩阵">
           <colgroup>
             <col className="ch-col-cap" />
             {MATRIX_BACKENDS.map((b) => <col key={b.id} className="ch-col-backend" />)}
@@ -182,7 +182,7 @@ export function CapabilityMatrix({
           <thead>
             <tr className="ch-matrix-group-row">
               <th aria-hidden="true" />
-              <th colSpan={6} className="col-div">全局分发（CLI 用户级配置同步）</th>
+              <th colSpan={MATRIX_BACKENDS.length} className="col-div">全局分发（CLI 用户级配置同步）</th>
               <th className="col-div">按需装配（会话注入）</th>
             </tr>
             <tr className="ch-matrix-head-row">

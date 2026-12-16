@@ -2,6 +2,8 @@ import { ipcMain, dialog, app } from 'electron'
 import fs from 'node:fs'
 import { listZcodeModels } from '../backends/zcode-config'
 import { listAgyModels } from '../backends/agy'
+import { listPiModels } from '../backends/pi'
+import { listWorkbuddyModels } from '../backends/workbuddy'
 import { newAgentId, saveAgents } from '../agents'
 import { draftAgent, improveAgent, evaluateDraft } from '../agent-forge'
 import { parseAgentMarkdown, serializeAgentMarkdown } from '../agent-exchange'
@@ -147,7 +149,23 @@ export function registerCatalogIpc(ctx: IpcContext) {
       const catalog = await listAgyModels()
       if (catalog.models.length) return { backend: id, source: 'catalog', models: catalog.models }
     }
-    const common: Record<string, string[]> = { claude: ['sonnet', 'opus', 'haiku'], codex: ['gpt-5.5', 'gpt-5.2-codex'], opencode: [], dsh: [], agy: [] }
+    if (id === 'pi') {
+      const catalog = await listPiModels()
+      if (catalog.models.length) return { backend: id, source: 'catalog', models: catalog.models }
+    }
+    if (id === 'workbuddy') {
+      const catalog = await listWorkbuddyModels()
+      if (catalog.models.length) return { backend: id, source: 'catalog', models: catalog.models }
+    }
+    const common: Record<string, string[]> = {
+      claude: ['sonnet', 'opus', 'haiku'],
+      codex: ['gpt-5.5', 'gpt-5.2-codex'],
+      opencode: [],
+      dsh: [],
+      agy: [],
+      pi: [],
+      workbuddy: ['default-model', 'fast-model', 'balanced-model', 'primary-model', 'deep-model']
+    }
     return { backend: id, source: 'freeform', models: common[id] ?? [] }
   })
   // 锻造师·生成：一句描述 → 草稿或澄清问题（answers 提供即强制出稿；失败走 {ok:false,error}，不抛异常）

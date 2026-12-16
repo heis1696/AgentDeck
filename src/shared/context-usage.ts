@@ -68,7 +68,7 @@ export interface ContextCompactResult {
 }
 
 /** 原生支持会话内上下文压缩的后端 id 清单 */
-export const NATIVE_COMPACT_BACKENDS: readonly string[] = ['zcode', 'opencode', 'claude']
+export const NATIVE_COMPACT_BACKENDS: readonly string[] = ['zcode', 'opencode', 'claude', 'pi', 'workbuddy']
 
 export function backendSupportsNativeCompact(backend?: string): boolean {
   return typeof backend === 'string' && NATIVE_COMPACT_BACKENDS.includes(backend)
@@ -162,17 +162,20 @@ export function inferModelContextWindow(
     if (/^deepseek-(?:v4|flash|pro)/.test(key)) return { maxTokens: 1_000_000, source: 'inferred' }
     if (/^deepseek/.test(key)) return { maxTokens: 128_000, source: 'inferred' }
 
-    // Kimi / Qwen / MiniMax 常见模型
+    // Kimi / Qwen / MiniMax / 腾讯混元常见模型
     if (/^kimi-k[23]/.test(key)) return { maxTokens: 256_000, source: 'inferred' }
     if (/^qwen3/.test(key)) return { maxTokens: 262_144, source: 'inferred' }
     if (/^qwen/.test(key)) return { maxTokens: 128_000, source: 'inferred' }
     if (/^minimax-m2/.test(key)) return { maxTokens: 200_000, source: 'inferred' }
+    if (/^hy4/.test(key)) return { maxTokens: 200_000, source: 'inferred' }
+    if (/^hy3/.test(key)) return { maxTokens: 192_000, source: 'inferred' }
   }
 
   // 尚无模型名时的保守后端默认兜底（一旦收到真实 model 或 provider maxTokens 立即覆盖）
   if (backend === 'claude') return { maxTokens: 200_000, source: 'inferred' }
   if (backend === 'agy') return { maxTokens: 1_000_000, source: 'inferred' }
   if (backend === 'dsh') return { maxTokens: 1_000_000, source: 'inferred' }
+  if (backend === 'workbuddy') return { maxTokens: 200_000, source: 'inferred' }
   return null
 }
 
