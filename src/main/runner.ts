@@ -307,7 +307,8 @@ export class TaskRunner {
       cancelTask: (childId) => { void this.cancel(childId) },
       pushTask: (taskId) => this.pushTask(taskId),
       spawnDelegateChild: (taskId, call) => this.spawnDelegateChild(taskId, call),
-      listChildTasks: (parentTaskId) => this.store.list().filter((task) => task.parentTaskId === parentTaskId)
+      listChildTasks: (parentTaskId) => this.store.list().filter((task) => task.parentTaskId === parentTaskId),
+      hasPendingRetry: (taskId) => this.hasPendingRetry(taskId)
     })
     // doom 窗（批次 5）先于回合事件工厂装配：observeToolCall 端口直连（惰性调用，
     // 构造期不触发）；askPermission/isCurrentRun 经端口注入（§6.5）
@@ -1124,9 +1125,14 @@ export class TaskRunner {
     return this.delegateLedger.takeDelegateRejections(taskId, expectedRunId)
   }
 
-  /** facade：委派回执确认已迁 ledger（批次 4a；smoke 直连，签名冻结） */
-  acknowledgeDelegateReceipts(taskId: string, runId: string | undefined, childIds: readonly string[]): void {
-    this.delegateLedger.acknowledgeDelegateReceipts(taskId, runId, childIds)
+  /** facade：委派回执确认已迁 ledger（批次 4a；smoke 直连，签名向后兼容扩展） */
+  acknowledgeDelegateReceipts(
+    taskId: string,
+    runId: string | undefined,
+    childIds: readonly string[],
+    expectedByChild?: ReadonlyMap<string, TaskExpectation>
+  ): void {
+    this.delegateLedger.acknowledgeDelegateReceipts(taskId, runId, childIds, expectedByChild)
   }
 
   /** facade：诊断面（冒烟用）嗅探缓冲字符数已迁 ledger（批次 4a；smoke 直连，签名冻结） */
@@ -2093,8 +2099,11 @@ export class TaskRunner {
         }
         return ack
       },
-      submitReview: async ({ childId, seq, verdict, note }) => {
+      submitReview: async ({ childId, seq, verdict, note, expected: childExpected }) => {
         if (!this.isCurrentRun(claim)) return { ok: false, error: '当前运行已失效' }
+        if (childExpected && !this.store.matches(childId, childExpected)) {
+          return { ok: false, error: `子单 #${seq} 在报告发出后已进入新运行，禁止把基于旧报告的审核结论写入新版子单` }
+        }
         const child = this.store.get(childId)
         if (!child || child.status !== 'done') return { ok: false, error: `子单 #${seq} 当前状态不可审核` }
         this.applyChildReview(childId, verdict, note)
@@ -2128,18 +2137,23 @@ export class TaskRunner {
         }
         let merge: ReviewMergeOutcome | undefined
         if (verdict === 'pass' && this.opts().autoMergeToBase === true) {
+          if (childExpected && !this.store.matches(childId, childExpected)) {
+            return { ok: false, error: `子单 #${seq} 在审核合入前已进入新运行，取消自动合入` }
+          }
           const tracker = this.getOrCreateMergeTracker(taskId, claim.runId)
           merge = await mergeChildToBase(this.autoMergePorts(), tracker, {
             leaderTaskId: taskId,
             childId,
             seq,
             expectedLeader: expected,
+            ...(childExpected ? { expectedChild: childExpected } : {}),
             trigger: 'review_pass',
             isActive: () => this.isCurrentRun(claim)
           })
         }
         return { ok: true, ...(workerReview ? { workerReview } : {}), ...(merge ? { merge } : {}) }
       },
+      matchesChildVersion: (childId, childExpected) => this.store.matches(childId, childExpected),
       recordRound: (roundNote) => {
         if (!this.isCurrentRun(claim)) return
         const outcome: 'action' | 'no_action' | 'failed' =
@@ -2380,6 +2394,7 @@ export class TaskRunner {
             const res = this.innerCouncil!.startCouncil({
               parentTaskId: taskId,
               parentRunId: claim.runId,
+              isParentActive: () => this.isCurrentRun(claim),
               request,
               maxCouncilsPerTask: this.opts().maxCouncilsPerTask
             })
@@ -2465,13 +2480,14 @@ export class TaskRunner {
           }),
           ...(this.opts().autoMergeToBase === true ? {
             mergeTracker: this.getOrCreateMergeTracker(taskId, claim.runId),
-            onReviewPassMerge: (childId: string, seq: number) => {
+            onReviewPassMerge: (childId: string, seq: number, expectedChild?: TaskExpectation) => {
               const tracker = this.getOrCreateMergeTracker(taskId, claim.runId)
               return mergeChildToBase(this.autoMergePorts(), tracker, {
                 leaderTaskId: taskId,
                 childId,
                 seq,
                 expectedLeader: runCondition(claim),
+                ...(expectedChild ? { expectedChild } : {}),
                 trigger: 'review_pass',
                 isActive: () => this.isCurrentRun(claim)
               })
@@ -2595,7 +2611,10 @@ export class TaskRunner {
       this.suspendForWait(taskId, claim, { reason: 'consult', waitingCount: calls.length })
       answers = await this.consultService.executeBatch({
         sourceTaskId: taskId,
+        sourceRunId: claim.runId,
+        sourceOwnerToken: claim.owner?.instance,
         sourceAgentId: task?.agentId,
+        isCallerActive: () => this.isCurrentRun(claim),
         calls,
         consultMode,
         confirmSeconds: this.opts().consultConfirmSeconds ?? DEFAULT_CONSULT_CONFIRM_SECONDS,
@@ -2642,6 +2661,9 @@ export class TaskRunner {
       if (!this.isCurrentRun(claim)) return { handled: false }
       if (settled?.summaryText?.trim()) {
         feedbacks.push(settled.summaryText.trim())
+      } else {
+        // 活跃父任务绝不静默跳过已召集的脑内会议（等待触顶或异常均须明确告知未确认）
+        feedbacks.push(`【系统·脑内会议未确认】脑内会议（${cid}）未能产出纪要（可能已达等待总上限或编排异常，仍在运行的参会任务未被取消），请基于现有信息自行判断。`)
       }
     }
     if (!feedbacks.length) return { handled: false }
@@ -2741,8 +2763,10 @@ export class TaskRunner {
       if (item.childId) {
         const latest = this.store.get(item.childId)
         if (item.expected) {
-          if (!latest || !this.store.matches(item.childId, item.expected)) return { allowed: false }
-        } else if (item.runId !== undefined && (!latest || latest.runId !== item.runId)) {
+          if (!latest || !this.isChildTerminalSettled(latest) || !this.store.matches(item.childId, item.expected)) return { allowed: false }
+        } else if (item.runId !== undefined) {
+          if (!latest || !this.isChildTerminalSettled(latest) || latest.runId !== item.runId) return { allowed: false }
+        } else if (latest && !this.isChildTerminalSettled(latest)) {
           return { allowed: false }
         }
         if (latest?.delegateDeliveredAt) return { allowed: false }
@@ -2853,14 +2877,29 @@ export class TaskRunner {
     return { finalText: isMcp ? finalText : stripInvestigates(finalText), scanTexts }
   }
 
-  /** 记下子单报告送达领队的时间。始终按条件期望落盘（无 runId 的排队取消回执同样绑定版本期望或 runId=undefined），
-   *  等回灌期间子单若已被续聊或人工重跑成新一轮，旧回执绝不把送达标记盖到新运行上。 */
-  private markChildReportDelivered(childId: string, runId?: string, expected?: TaskExpectation): void {
+  /** 子单是否已到真实终局（§11.2 / §17.2）：queued/running 以及挂着自动重试退避的 failed 均仍在途，严禁盖送达戳 */
+  private isChildTerminalSettled(child: Task): boolean {
+    return child.status === 'done' || child.status === 'cancelled'
+      || (child.status === 'failed' && !this.hasPendingRetry(child.id))
+  }
+
+  /** 记下子单报告送达领队的时间。始终核验子单处于真实终局（§17.2 绝不给 queued/running/重试中盖戳）并按条件期望落盘
+   *  （无 runId 的排队取消回执同样绑定完整版本期望），发送期间子单若已被续聊或重跑成新一轮，旧回执绝不盖到新运行上。 */
+  private markChildReportDelivered(childId: string, runId?: string, expected?: TaskExpectation): boolean {
     const child = this.store.get(childId)
-    if (!child || child.delegateDeliveredAt) return
-    const condition: TaskExpectation = expected ?? { runId }
-    if (!this.store.matches(childId, condition)) return
-    this.store.updateIf(childId, condition, { delegateDeliveredAt: Date.now() })
+    if (!child || child.delegateDeliveredAt || !this.isChildTerminalSettled(child)) return false
+    const condition: TaskExpectation = expected
+      ? { ...expected, status: expected.status ?? child.status }
+      : {
+          status: child.status,
+          runId,
+          executionOwner: child.executionOwner,
+          attempt: child.attempt,
+          endedAt: child.endedAt
+        }
+    if (condition.status !== 'done' && condition.status !== 'failed' && condition.status !== 'cancelled') return false
+    if (!this.store.matches(childId, condition)) return false
+    return !!this.store.updateIf(childId, condition, { delegateDeliveredAt: Date.now() })
   }
 
   /** 迟到调查回灌的候选：本领队名下带调查标记、现已终局却从未送达的只读调查子单（失败/取消同样如实告知）。
@@ -2946,7 +2985,10 @@ export class TaskRunner {
           this.suspendForWait(taskId, claim, { reason: 'consult', waitingCount: calls.length })
           answers = await this.consultService.executeBatch({
             sourceTaskId: taskId,
+            sourceRunId: claim.runId,
+            sourceOwnerToken: claim.owner?.instance,
             sourceAgentId: task?.agentId,
+            isCallerActive: () => this.isCurrentRun(claim),
             calls,
             consultMode,
             confirmSeconds: this.opts().consultConfirmSeconds ?? DEFAULT_CONSULT_CONFIRM_SECONDS,
@@ -3426,6 +3468,8 @@ export class TaskRunner {
       ...(task.backgroundWait ? { backgroundWait: undefined } : {}),
       // 防御性清残留挂起态（中断/恢复残留不得带入新回合）
       ...(task.suspended ? { suspended: undefined } : {}),
+      // §17.2：子单重新进入运行态时清除旧运行残留的送达戳，确保在途运行绝不带送达戳
+      ...(task.parentTaskId && task.delegateDeliveredAt !== undefined ? { delegateDeliveredAt: undefined } : {}),
       ...(!task.delegationTransport ? { delegationTransport: initialTransport } : {})
     })
     if (!claimed) {
@@ -4018,16 +4062,8 @@ export class TaskRunner {
     const backend = this.backends.get(task.backend)
     if (!backend) return { ok: false, error: '后端不可用' }
     if (!this.kernel.sessionOf(taskId) && !task.sessionId) return { ok: false, error: '无会话可恢复' }
-    const pendingChildren = this.store.list().filter((child) => child.parentTaskId === taskId && child.delegateSourceRunId && !child.delegateDeliveredAt)
-    const pendingRejects = (task.delegateRejections ?? []).filter((entry) => !entry.deliveredAt)
-    const safeReceipt = (value: string, limit: number) => escapeProtocolLiterals(value.slice(0, limit).replace(/[\r\n]+/g, ' '))
-    const recoveryLines = [
-      ...pendingChildren.map((child) => `- 已接单 ${child.id}（${child.status}）：${safeReceipt(child.title, 100)}${child.result ? `；结果：${safeReceipt(child.result, 400)}` : ''}`),
-      ...pendingRejects.map((entry) => `- 未建单（运行 ${entry.runId}）：${safeReceipt(entry.reason, 600)}`)
-    ].slice(0, 30)
-    const recoveryNotice = recoveryLines.length ? delegateRecoveryNotice(recoveryLines) : ''
     const hostCtx = this.resolveHostContext(task, backend)
-    const baseFollowUpContent = (wantsHandoff ? `${hostCtx.transport === 'mcp' ? MCP_HANDOFF_CUE : HANDOFF_CUE}\n（用户原话：${message}）` : message) + recoveryNotice
+    const baseFollowUpContent = wantsHandoff ? `${hostCtx.transport === 'mcp' ? MCP_HANDOFF_CUE : HANDOFF_CUE}\n（用户原话：${message}）` : message
     // 领队续聊同样武装台账（Prompt 模式开正文嗅探，MCP 模式仅初始化台账）；办公室会话不武装
     const me = hostCtx.me
     if (hostCtx.isLeader) this.armDelegateSniffer(taskId, { sniffText: hostCtx.transport !== 'mcp' })
@@ -4101,7 +4137,10 @@ export class TaskRunner {
     // 发送失败在 live→resume 回落及 executeTurn.finally 统一释放凭据允许下次追问重试。
     const lateMonitorReceipts = new Map<string, MonitorDeliveryReceipt[]>()
     let deliverableLateBatch: Array<{ child: Task; expected: TaskExpectation; hasMonitor: boolean; confirmRunId?: string }> = []
+    let recoveryChildrenToAck: Array<{ childId: string; runId?: string; delegateSourceRunId: string; expected: TaskExpectation }> = []
+    let recoveryRejectsToAck: NonNullable<Task['delegateRejections']> = []
     let familyNotesSuffix: string | undefined
+    const safeReceipt = (value: string, limit: number) => escapeProtocolLiterals(value.slice(0, limit).replace(/[\r\n]+/g, ' '))
     const releaseLateMonitorReceipts = () => {
       for (const receipts of lateMonitorReceipts.values()) {
         for (const receipt of receipts) this.monitorManager.releaseDelivery(receipt)
@@ -4111,7 +4150,48 @@ export class TaskRunner {
     const prepareLateDeliveryAndOutbound = (): string => {
       releaseLateMonitorReceipts()
       deliverableLateBatch = []
+      recoveryChildrenToAck = []
+      recoveryRejectsToAck = []
       const liveParent = this.store.get(taskId) ?? task
+      // §11.2 / §17.2：历史派单恢复对账在发送前零 await 现采现组——
+      // 终局与在途子单均列入状态对账提示，但仅对本批确实送出终局结果的终态子单登记版本期望，
+      // 严禁把 queued / running / 自动重试退避中的子单当成最终报告盖 delegateDeliveredAt。
+      const allPendingChildren = this.store.list().filter((child) =>
+        child.parentTaskId === taskId && child.delegateSourceRunId && child.investigation !== true && !child.delegateDeliveredAt
+      )
+      const settledPendingChildren = allPendingChildren.filter((child) => this.isChildTerminalSettled(child))
+      const inFlightPendingChildren = allPendingChildren.filter((child) => !this.isChildTerminalSettled(child))
+      const orderedPendingChildren = [...settledPendingChildren, ...inFlightPendingChildren]
+      const freshPendingRejects = (liveParent.delegateRejections ?? []).filter((entry) => !entry.deliveredAt)
+      const recoveryLines: string[] = []
+      for (const child of orderedPendingChildren) {
+        if (recoveryLines.length >= 30) break
+        const settled = this.isChildTerminalSettled(child)
+        const statusLabel = child.status === 'failed' && !settled ? 'failed，自动重试中' : child.status
+        // H1a：恢复正文严格按状态取值——仅 done 读 result；failed/cancelled 仅读 error（绝不复用上代成功 result）；在途只报状态
+        const detail = !settled
+          ? ''
+          : child.status === 'done'
+            ? (child.result ? `；结果：${safeReceipt(child.result, 400)}` : '')
+            : child.status === 'failed'
+              ? (child.error ? `；错误：${safeReceipt(child.error, 400)}` : '；执行失败（无详细错误）')
+              : (child.error ? `；原因：${safeReceipt(child.error, 400)}` : '')
+        recoveryLines.push(`- 已接单 ${child.id}（${statusLabel}）：${safeReceipt(child.title, 100)}${detail}`)
+        if (settled) {
+          recoveryChildrenToAck.push({
+            childId: child.id,
+            runId: child.runId,
+            delegateSourceRunId: child.delegateSourceRunId!,
+            expected: this.childVersionExpectation(child)
+          })
+        }
+      }
+      for (const entry of freshPendingRejects) {
+        if (recoveryLines.length >= 30) break
+        recoveryLines.push(`- 未建单（运行 ${entry.runId}）：${safeReceipt(entry.reason, 600)}`)
+        recoveryRejectsToAck.push(entry)
+      }
+      const recoveryNotice = recoveryLines.length ? delegateRecoveryNotice(recoveryLines) : ''
       const freshLate = this.undeliveredInvestigations(liveParent).sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
       const enforceChildMonitors = this.monitorManager.modeFor('child-task') === 'enforce'
       let overflowEligible = 0
@@ -4185,7 +4265,7 @@ export class TaskRunner {
       if (familyNotesSuffix === undefined) {
         familyNotesSuffix = this.appendFamilyNotesDeltaIfNeeded(taskId, '')
       }
-      return baseFollowUpContent + lateNotice + familyNotesSuffix
+      return baseFollowUpContent + recoveryNotice + lateNotice + familyNotesSuffix
     }
     const acknowledgeRecovery = () => {
       if (!this.isCurrentRun(claim)) return
@@ -4210,14 +4290,14 @@ export class TaskRunner {
           this.markChildReportDelivered(child.id, child.runId, childExpected)
         }
       }
-      if (!recoveryNotice) return
-      for (const child of pendingChildren.slice(0, recoveryLines.length)) {
-        if (!child.delegateDeliveredAt) this.store.updateIf(child.id, { runId: child.runId }, { delegateDeliveredAt: Date.now() })
+      for (const item of recoveryChildrenToAck) {
+        const latest = this.store.get(item.childId)
+        if (!latest || latest.parentTaskId !== taskId || latest.delegateSourceRunId !== item.delegateSourceRunId) continue
+        this.markChildReportDelivered(item.childId, item.runId, item.expected)
       }
-      const acknowledgedRejects = pendingRejects.slice(0, Math.max(0, recoveryLines.length - pendingChildren.length))
-      if (acknowledgedRejects.length) {
+      if (recoveryRejectsToAck.length) {
         const current = this.store.get(taskId)
-        const keys = new Set(acknowledgedRejects.map((entry) => JSON.stringify([entry.runId, entry.key ?? '', entry.reason])))
+        const keys = new Set(recoveryRejectsToAck.map((entry) => JSON.stringify([entry.runId, entry.key ?? '', entry.reason])))
         if (current?.delegateRejections) this.store.updateIf(taskId, runCondition(claim), { delegateRejections: current.delegateRejections.map((entry) =>
           !entry.deliveredAt && keys.has(JSON.stringify([entry.runId, entry.key ?? '', entry.reason])) ? { ...entry, deliveredAt: Date.now() } : entry) })
       }
@@ -5083,8 +5163,16 @@ export class TaskRunner {
       this.pendingInitialInvestigationRun.delete(taskId)
       return { ok: false, error: '任务不存在' }
     }
-    // 联动中止本任务在途的咨询确认与只读咨询子单（不阻断当前取消流程）
-    void this.consultService?.cancelForParent(taskId).catch(() => {})
+    // I12：在任何异步排水或联动取消之前先冻结本次观察到的执行归属；
+    // 非当前运行器归属的运行中任务立即拒停，绝不越权联动取消其咨询/脑内会议或待答选项栏。
+    const initialClaim = this.kernel.claimOf(taskId)
+    if (task.status === 'running' && (!initialClaim || !this.isCurrentRun(initialClaim))) {
+      return { ok: false, error: '执行归属不在当前运行器，未取消任务' }
+    }
+    const cascadeBusinessCancel = (parentRunId?: string) => {
+      void this.consultService?.cancelForParent(taskId, parentRunId).catch(() => {})
+      void this.innerCouncil?.cancelForParent(taskId, parentRunId).catch(() => {})
+    }
     const preserveProviderSession = note?.preserveProviderSession === true
     if (task.pendingQuestion?.status === 'pending') {
       this.store.updateIf(taskId, { status: task.status, runId: task.runId, executionOwner: task.executionOwner }, { pendingQuestion: { ...task.pendingQuestion, status: 'cancelled', answeredAt: Date.now() } })
@@ -5099,6 +5187,7 @@ export class TaskRunner {
     const retryPending = this.kernel.hasRetryTimer(taskId)
     if (task.status === 'failed' && retryPending) {
       if (!cancelObserved()) return { ok: false, error: '任务状态已变化，取消未生效' }
+      cascadeBusinessCancel(task.runId)
       this.pendingAutoRetryFromRun.delete(taskId)
       this.pendingInitialInvestigationRun.delete(taskId)
       // 状态已翻转为 cancelled：事件期望身份必须匹配翻转后的库内状态，写错会静默不落
@@ -5111,6 +5200,7 @@ export class TaskRunner {
     }
     if (task.status === 'queued') {
       if (!cancelObserved(undefined)) return { ok: false, error: '任务状态已变化，取消未生效' }
+      cascadeBusinessCancel(task.runId)
       // 尚未获得 runId 或自动重试排队中被取消的调查子单：消费重试谱系并统一封口监测（H1 / B3）
       if (task.investigation === true) {
         this.sealInvestigationTask(taskId, { settleCancelled: true })
@@ -5137,7 +5227,8 @@ export class TaskRunner {
       const launchHandle = this.kernel.launchHandleOf(taskId)
       const sessionWorkdir = this.kernel.workdirOf(taskId) ?? task.workdir
       const claim = this.kernel.claimOf(taskId)
-      if (!claim || !this.isCurrentRun(claim)) return { ok: false, error: '执行归属不在当前运行器，未取消任务' }
+      // 排水后必须复验仍是最初观察到的那一笔 claim（防止异步间隙换代后误杀新运行）
+      if (!claim || claim !== initialClaim || !this.isCurrentRun(claim)) return { ok: false, error: '执行归属不在当前运行器，未取消任务' }
       const usage = aggregateUsage(this.store.readEvents(taskId, 0, Number.MAX_SAFE_INTEGER), this.store.get(taskId)?.backend)
       // 立即发送路径：会话常在内存里、索引 sessionId 尚未回写（首回合未结束）——在同一
       // 条件写中顺带落盘，保证紧随其后的 followUp 能拿到 sessionId 续聊
@@ -5151,6 +5242,8 @@ export class TaskRunner {
         ...persistSessionId
       })
       if (!cancelled) return { ok: false, error: '任务状态已变化，取消未生效' }
+      // 归属核验与取消提交均已落盘：现在按原运行身份精准联动中止该运行发起的咨询与脑内会议
+      cascadeBusinessCancel(claim.runId)
       if (interrupt) this.note(taskId, interrupt, runIdentity(claim, { status: 'cancelled' }))
       // Resolve start/send races immediately. Waiting for the idle timeout would
       // keep a scheduler slot occupied after cancellation.

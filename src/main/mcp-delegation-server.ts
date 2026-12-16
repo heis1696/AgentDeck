@@ -55,6 +55,7 @@ import {
   type InnerCouncilRequest
 } from '../shared/inner-council'
 import type { AgentLike, ConsultCall, ContinueCall, DelegateCall, InvestigateCall, ReviewCall, RoundNote } from './delegate'
+import type { TaskExpectation } from './store'
 import type { ReviewMergeOutcome } from './auto-merge'
 import type { LargeRepoHint } from './git'
 import type { HostRoleKind, HostWorkspaceKind } from './prompts/host'
@@ -151,6 +152,8 @@ export interface McpActiveReportEntry {
   /** MCP 追问面：该子单当前是否可被 agentdeck_followup_worker 追问（随报告逐单计算） */
   canFollowUp?: boolean
   followUpUnavailableReason?: string
+  /** 内存级版本期望（零新增持久化字段）：供 readReport / submitReview 实时核验，防止发中换代后读旧全文或把旧审核写到新版子单 */
+  expected?: TaskExpectation
 }
 
 /** 单个回合内经 MCP 通道收集的结构化动作台账（回合末由 runner / runDelegationLoop 消费） */
@@ -235,13 +238,15 @@ export interface McpRunBinding {
     | { ok: false; error: string }
   >
   /** 审核已完成子单：立刻落看板状态；开启自动合入且 verdict=pass 时同步合入当前分支并返回合并结果 */
-  submitReview(input: { childId: string; seq: number; verdict: 'pass' | 'fail'; note?: string }):
+  submitReview(input: { childId: string; seq: number; verdict: 'pass' | 'fail'; note?: string; expected?: TaskExpectation }):
     | Promise<
         | { ok: true; workerReview?: { total: number; failed: number; highFailureAlert: boolean }; merge?: ReviewMergeOutcome }
         | { ok: false; error: string }
       >
     | { ok: true; workerReview?: { total: number; failed: number; highFailureAlert: boolean }; merge?: ReviewMergeOutcome }
     | { ok: false; error: string }
+  /** 实时核验子单是否仍匹配报告发出时的版本快照（防止发中换代后读旧全文或跨代审核） */
+  matchesChildVersion?(childId: string, expected: TaskExpectation): boolean
   /** 记录领队本轮评估 */
   recordRound(note: RoundNote): void
   /** 校验阶段接力是否允许（防重复阶段或超接力链上限） */
@@ -1079,7 +1084,10 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       if (!verdict) {
         return { isError: true, payload: { ok: false, error: 'verdict 必须为 "pass" 或 "fail"。' } }
       }
-      const res = await entry.binding.submitReview({ childId: target.childId, seq, verdict, note })
+      if (target.expected && entry.binding.matchesChildVersion && !entry.binding.matchesChildVersion(target.childId, target.expected)) {
+        return { isError: true, payload: { ok: false, error: `单号 #${seq} 在报告发出后已进入新运行，旧版报告已失效，禁止把基于旧报告的审核结论写入新版子单。` } }
+      }
+      const res = await entry.binding.submitReview({ childId: target.childId, seq, verdict, note, ...(target.expected ? { expected: target.expected } : {}) })
       if (!res.ok) return { isError: true, payload: { ok: false, error: res.error } }
       entry.turnReviews = entry.turnReviews.filter((r) => r.childId !== target.childId)
       entry.turnReviews.push({ of: `#${seq}`, seq, childId: target.childId, verdict, ...(note ? { note } : {}) })
@@ -1134,6 +1142,15 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       if (!target) {
         const available = [...entry.activeReports.values()].map((r) => ({ seq: r.seq, worker: r.worker, status: r.status }))
         return { isError: true, payload: { ok: false, error: `未找到单号 #${Number.isFinite(seq) ? seq : String(args.seq ?? '')} 的报告。`, availableReports: available } }
+      }
+      if (target.expected && entry.binding.matchesChildVersion && !entry.binding.matchesChildVersion(target.childId, target.expected)) {
+        return {
+          isError: true,
+          payload: {
+            ok: false,
+            error: `单号 #${seq} 在报告发出后已进入新运行，旧版报告全文已作废，请等待最新结果对账。`
+          }
+        }
       }
       return {
         isError: false,

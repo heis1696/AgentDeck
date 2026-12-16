@@ -636,8 +636,8 @@ export interface DelegationContext {
   resolvePendingConsults?: () => Promise<{ handled: boolean; response?: string; delegationText?: string }>
   /** 自动合入模式：与 MCP submit_review 共享的本轮合并状态追踪器 */
   mergeTracker?: RunBaseMergeTracker
-  /** Prompt 模式审核 pass 后的即时合入回调（MCP 模式在 submitReview 工具内即时触发） */
-  onReviewPassMerge?: (childId: string, seq: number) => Promise<ReviewMergeOutcome | undefined>
+  /** Prompt 模式审核 pass 后的即时合入回调（MCP 模式在 submitReview 工具内即时触发；透传已送达子单版本期望） */
+  onReviewPassMerge?: (childId: string, seq: number, expectedChild?: TaskExpectation) => Promise<ReviewMergeOutcome | undefined>
   /** 领队等待委派子单终态开始/刷新：让出调度槽并同步 Task.suspended（纯状态字段，不发时间线事件） */
   onWaitStart?: (info: { reason: 'delegating'; waitingCount: number }) => void
   /** 领队等待结束：唤回调度槽并清除 Task.suspended */
@@ -1068,6 +1068,8 @@ export async function runDelegationLoop(
   let finalResponse = first.response
   let allChildren: string[] = []
   const reportedChildren = new Map<string, Task>()
+  /** 已实际送出并确认送达的子单版本期望（供循环收尾兜底自动合入端到端同版复验，绝不合入未送达/发中换代的新版本） */
+  const deliveredChildExpectations = new Map<string, TaskExpectation>()
   /** 单调递增的已汇报单号计数器（跨提前失败返回、多轮追问与预算收尾绝不撞号） */
   let deliveredReportSeq = 0
   /** 子单是否已进入真正终局：挂着自动重试定时器（如 429 60s 退避）的 failed 仍在重试期，绝不提前判败或归池 */
@@ -1129,6 +1131,20 @@ export async function runDelegationLoop(
       return false
     }
   }
+
+  const childVersionExpectation = (c: Task): TaskExpectation => ({
+    status: c.status,
+    runId: c.runId,
+    executionOwner: c.executionOwner,
+    attempt: c.attempt,
+    endedAt: c.endedAt
+  })
+  const sameChildVersion = (a: TaskExpectation, b: TaskExpectation): boolean =>
+    a.status === b.status
+    && a.runId === b.runId
+    && a.executionOwner === b.executionOwner
+    && a.attempt === b.attempt
+    && a.endedAt === b.endedAt
 
   // ---- 预算收尾（复核④）：最后预算回合的报告回灌若已流式提前建单，循环退出前必须
   // 收编该单——等待终态、计入集成候选、最后一轮报告回灌；未受理的新标记一律具名拒单。
@@ -1213,13 +1229,16 @@ export async function runDelegationLoop(
     // 收编单变 cancelled 保留终局回执：状态行进报告，不从回灌与 allChildren 静默消失。
     const tailEntries: string[] = []
     const tailMcpReports: McpActiveReportEntry[] = []
+    const tailEntryIndex = new Map<string, { entryIdx: number; mcpIdx: number; workerLabel: string; seq: number }>()
     const tailSeq = new Map<string, number>()
+    const tailExpectations = new Map<string, TaskExpectation>()
     // 单号顺延已汇报总次数之后：提前失败返回与多轮追问同单均单调递增，绝不撞号
     let seq = deliveredReportSeq
     for (const [id, call] of tailChildren) {
       const c = store.get(id)
       // 仍在自动重试退避里的 failed 不算终局，不按失败上报
       if (!c || !isChildSettled(id)) continue
+      const capturedExpected = childVersionExpectation(c)
       seq++
       tailSeq.set(id, seq)
       reportedChildren.set(id, c)
@@ -1234,7 +1253,7 @@ export async function runDelegationLoop(
         if (written) copyRel = reportCopyRelPath(task.workdir, written)
         else note(`⚠ 收编单 #${seq} 的报告副本写入失败（领队工作区不可写），全文仅存 Issue 评论`)
       }
-      if (c.status !== 'cancelled' && task.issueId) {
+      if (c.status !== 'cancelled' && task.issueId && store.matches(id, capturedExpected)) {
         let commentText = workerFullReportComment(c.title, seq, c.status, c.runId ?? '', fullBody)
         const clamped = clampIssueCommentBytes(commentText)
         if (clamped.truncated) {
@@ -1264,6 +1283,20 @@ export async function runDelegationLoop(
             : '【追问增量】本轮追问未产生新增文件改动'
         }
       }
+      const stillSame = isChildSettled(id) && store.matches(id, capturedExpected)
+      const workerLabel = call?.to ?? c.agentId ?? c.backend
+      if (!stillSame) {
+        // H1b：异步采集期间子单已换代或重启——绝不用旧正文冒充新运行盖戳，保留未送达待后续对账
+        const driftNote = '状态已变化：组装收尾报告期间该子单已进入新运行，本次不确认送达，最新结果留待后续对账'
+        tailMcpReports.push({
+          seq, childId: id, worker: workerLabel, title: c.title, status: store.get(id)?.status ?? c.status, fullText: driftNote,
+          reviewable: false
+        })
+        tailEntries.push(childReportEntry(workerLabel, store.get(id)?.status ?? c.status, seq, driftNote))
+        if (!allChildren.includes(id)) allChildren.push(id)
+        continue
+      }
+      tailExpectations.set(id, capturedExpected)
       const body = buildChildReportBody({
         status: c.status,
         result: c.result,
@@ -1275,7 +1308,6 @@ export async function runDelegationLoop(
         commitLossNote: tailCommitLosses.has(id) ? commitLossReportNote(tailCommitLosses.get(id)!) : undefined,
         thinking: c.thinking
       })
-      const workerLabel = call?.to ?? c.agentId ?? c.backend
       const followMeta = isMcp && ctx.canFollowUpChild
         ? (() => {
             const gate = ctx.canFollowUpChild!(c)
@@ -1287,13 +1319,17 @@ export async function runDelegationLoop(
             }
           })()
         : undefined
+      const mcpIdx = tailMcpReports.length
       tailMcpReports.push({
         seq, childId: id, worker: workerLabel, title: c.title, status: c.status, fullText: fullBody,
         ...(copyRel ? { copyPath: copyRel } : {}),
         reviewable: c.status === 'done',
+        expected: capturedExpected,
         ...(followMeta ? { canFollowUp: followMeta.canFollowUp, ...(followMeta.followUpUnavailableReason ? { followUpUnavailableReason: followMeta.followUpUnavailableReason } : {}) } : {})
       })
+      const entryIdx = tailEntries.length
       tailEntries.push(childReportEntry(workerLabel, c.status, seq, body, followMeta))
+      tailEntryIndex.set(id, { entryIdx, mcpIdx, workerLabel, seq })
       if (!allChildren.includes(id)) allChildren.push(id)
     }
     deliveredReportSeq = seq
@@ -1345,22 +1381,52 @@ export async function runDelegationLoop(
     // 收尾回合关闭流式建单通道（预算收尾护栏）：不守提示的领队在收尾回复里流式输出
     // 新标记时不再建单——回合末按已接单键对账，新标记具名拒单、复述不误拒、无孤儿子单。
     runner.suspendDelegateSpawns?.(taskId)
-    ctx.setMcpActiveReports?.(tailMcpReports)
-    const tailAnchor = ctx.buildTurnAnchor?.({ remainingRounds: 0, activeReportSeqs: tailMcpReports.filter((r) => r.reviewable).map((r) => r.seq) }) ?? ''
     const tailRejectNotice = rideAlong.length ? buildRejectNotice(rideAlong, rosterText, isMcp ? 'mcp' : 'prompt') : ''
-    const tailFeedbackPrompt = isMcp
-      ? buildMcpReportFeedback(tailEntries.join('\n\n'), tailRejectNotice, {
-          mode: 'final', anchor: tailAnchor || undefined, canManageFamilyNotes: ctx.canManageFamilyNotes
-        })
-      : (tailAnchor ? `${budgetTailFeedback(tailEntries.join('\n\n'), tailRejectNotice)}\n\n${tailAnchor}` : budgetTailFeedback(tailEntries.join('\n\n'), tailRejectNotice))
+    // H1b：延迟至 sendTurn / startIsolatedTurn 真正发包前零 await 同步复验——
+    // 归池或隔离回合异步清理/建连期间子单若已换代，同步替换正文、MCP 全文/路径/追问资格并剔除送达期望，
+    // 绝不把旧版正文发给领队或允许 readReport/submitReview 读取旧版全文/审核新版子单。
+    const buildTailOutboundPrompt = (): string => {
+      const driftNote = '状态已变化：发送收尾报告前该子单已进入新运行，本次不确认送达，最新结果留待后续对账'
+      for (const [id, expected] of [...tailExpectations.entries()]) {
+        if (!isChildSettled(id) || !store.matches(id, expected)) {
+          tailExpectations.delete(id)
+          const live = store.get(id)
+          const idxInfo = tailEntryIndex.get(id)
+          if (idxInfo) {
+            const liveStatus = live?.status ?? 'cancelled'
+            tailEntries[idxInfo.entryIdx] = childReportEntry(idxInfo.workerLabel, liveStatus, idxInfo.seq, driftNote)
+            const prev = tailMcpReports[idxInfo.mcpIdx]
+            tailMcpReports[idxInfo.mcpIdx] = {
+              seq: idxInfo.seq,
+              childId: id,
+              worker: idxInfo.workerLabel,
+              title: live?.title ?? prev?.title ?? id,
+              status: liveStatus,
+              fullText: driftNote,
+              reviewable: false
+            }
+          }
+        }
+      }
+      ctx.setMcpActiveReports?.(tailMcpReports)
+      const tailAnchor = ctx.buildTurnAnchor?.({ remainingRounds: 0, activeReportSeqs: tailMcpReports.filter((r) => r.reviewable).map((r) => r.seq) }) ?? ''
+      return isMcp
+        ? buildMcpReportFeedback(tailEntries.join('\n\n'), tailRejectNotice, {
+            mode: 'final', anchor: tailAnchor || undefined, canManageFamilyNotes: ctx.canManageFamilyNotes
+          })
+        : (tailAnchor ? `${budgetTailFeedback(tailEntries.join('\n\n'), tailRejectNotice)}\n\n${tailAnchor}` : budgetTailFeedback(tailEntries.join('\n\n'), tailRejectNotice))
+    }
     try {
-      const turn = await runner.sendTurn(taskId, session, tailFeedbackPrompt, runId)
+      const turn = await runner.sendTurn(taskId, session, buildTailOutboundPrompt, runId)
       const structuredTurnErr = !turn.ok && turn.endReason ? turnErrorWithReason(turn.error || '预算收尾回灌失败', turn.endReason) : undefined
       if (!checkActive(structuredTurnErr)) return
       if (!turn.ok) throw structuredTurnErr ?? turnErrorWithReason(turn.error || '预算收尾回灌失败', turn.endReason)
       acknowledgeRejections(rideAlong.length)
-      // 只确认本轮真正进了报告的子单：触顶时仍在跑的收编单保留未送达标记，结果出来后再回灌
-      runner.acknowledgeDelegateReceipts?.(taskId, runId, [...tailSeq.keys()])
+      // 只确认本轮真正进了报告的终局子单（按组装快照版本核验）：触顶时仍在跑的收编单或发中换代的单绝不被误盖送达戳
+      runner.acknowledgeDelegateReceipts?.(taskId, runId, [...tailExpectations.keys()], tailExpectations)
+      for (const [cid, exp] of tailExpectations) {
+        if (store.matches(cid, exp)) deliveredChildExpectations.set(cid, exp)
+      }
       const mcpActions = isMcp ? ctx.drainMcpRoundActions?.() : undefined
       for (const r of mcpActions?.reviews ?? []) reviewVerdicts.set(r.childId, { verdict: r.verdict, ...(r.note ? { note: r.note } : {}) })
       if (!isMcp) {
@@ -1372,6 +1438,8 @@ export async function runDelegationLoop(
       const mcpReviewedIds = new Set((mcpActions?.reviews ?? []).map((r) => r.childId))
       const reviews = isMcp ? [] : parseReviews(turn.response)
       for (const [id, seqNo] of tailSeq) {
+        const sentExpected = tailExpectations.get(id)
+        if (!sentExpected || !store.matches(id, sentExpected)) continue
         const child = store.get(id)
         if (!child || child.status !== 'done') continue
         if (mcpReviewedIds.has(id)) continue
@@ -1386,7 +1454,8 @@ export async function runDelegationLoop(
         reviewVerdicts.set(id, { verdict: review.verdict, ...(review.note ? { note: review.note } : {}) })
         note(`单 #${seqNo} 审核${review.verdict === 'pass' ? '通过' : '退回'}${review.note ? `：${review.note}` : ''}`)
         if (autoMergeToBase && review.verdict === 'pass' && ctx.onReviewPassMerge) {
-          await ctx.onReviewPassMerge(id, seqNo)
+          if (!store.matches(id, sentExpected)) continue
+          await ctx.onReviewPassMerge(id, seqNo, sentExpected)
           if (!active()) return
         }
       }
@@ -1596,16 +1665,28 @@ export async function runDelegationLoop(
       note(`⚠ 单 #${seqBase + deliverIds.indexOf(id) + 1} 的 worktree 改动落盘失败：${reason}——改动未提交到工作分支，现场保留；已随报告标记`)
     }
 
+    // H1b：全文双落、总结轮、报告正文、MCP 全文与送达期望必须绑定同一子单运行快照，
+    // 任一异步间隙子单换代或重跑均不得拿旧版摘要/全文给新版运行盖 delegateDeliveredAt。
+    const initialSnapshots = new Map<string, { child: Task; expected: TaskExpectation }>()
+    for (const id of deliverIds) {
+      const c = store.get(id)
+      if (c && isChildSettled(id)) {
+        initialSnapshots.set(id, { child: c, expected: childVersionExpectation(c) })
+      }
+    }
+
     // ---- 全文双落（队员终态即执行，不随摘要回灌的成败）：完整 result 同时落到
     // ① 领队主仓库根 .agentdeck-reports/<单号>.md（info/exclude 忽略，零污染；worktree
     // 内写入经 git-common-dir 归位主仓库根）与 ② 领队 Issue 评论（64KB 通道上限：钳制后
     // 持真实副本路径指引回权威层）。副本先行落盘（权威层），评论只是第二通道；
     // 评论未送达（返回 null）必须留痕降级，绝不静默丢弃。
-    const fullTextEntries = new Map<string, { seq: number; issueOk: boolean; copyPath: string; fullBody: string }>()
+    const fullTextEntries = new Map<string, { seq: number; issueOk: boolean; copyPath: string; fullBody: string; expected: TaskExpectation }>()
     for (let idx = 0; idx < deliverIds.length; idx++) {
       const id = deliverIds[idx]
-      const c = store.get(id)
-      if (!c || (c.status !== 'done' && c.status !== 'failed' && c.status !== 'cancelled')) continue
+      const snap = initialSnapshots.get(id)
+      if (!snap || !store.matches(id, snap.expected)) continue
+      const c = snap.child
+      if (c.status !== 'done' && c.status !== 'failed' && c.status !== 'cancelled') continue
       const call = deliverCalls.get(id)
       const seq = seqBase + idx + 1
       const fullBody = c.status === 'done'
@@ -1622,6 +1703,7 @@ export async function runDelegationLoop(
         if (written) copyAbs = written
         else note(`⚠ 单 #${seq} 的报告副本写入失败（领队工作区不可写），全文仅存 Issue 评论`)
       }
+      if (!store.matches(id, snap.expected)) continue
       let issueOk = false
       if (task.issueId) {
         let commentText = workerFullReportComment(c.title, seq, c.status, c.runId ?? '', fullBody)
@@ -1635,7 +1717,7 @@ export async function runDelegationLoop(
         issueOk = !!comment
         if (!issueOk) note(`⚠ 单 #${seq} 的全文评论未送达（Issue 不存在或已删除），全文以报告副本与任务时间线为准`)
       }
-      fullTextEntries.set(id, { seq, issueOk, copyPath: copyAbs ? reportCopyRelPath(task.workdir!, copyAbs) : '', fullBody })
+      fullTextEntries.set(id, { seq, issueOk, copyPath: copyAbs ? reportCopyRelPath(task.workdir!, copyAbs) : '', fullBody, expected: snap.expected })
     }
 
     // ---- summary 层（可选）：派单标了 summary 且结果超回灌界时，在全文双落之后向该
@@ -1643,14 +1725,15 @@ export async function runDelegationLoop(
     // 时序契约：commitAll 与全文双落已在上方完成且行为不变；总结轮不改子单终态；
     // 领队反馈等总结回合完成后才发出（下方回灌组装在此之后）。失败/不支持续轮/
     // 总结仍超长都只按 C 行为回退并注明原因，绝不循环重试。
-    const summaryBodies = new Map<string, string>()
-    const summaryFallbackNotes = new Map<string, string>()
+    const summaryBodies = new Map<string, { expected: TaskExpectation; text: string }>()
+    const summaryFallbackNotes = new Map<string, { expected: TaskExpectation; text: string }>()
     for (let idx = 0; idx < deliverIds.length; idx++) {
       const id = deliverIds[idx]
-      const c = store.get(id)
+      const snap = initialSnapshots.get(id)
       const call = deliverCalls.get(id)
-      if (!c || c.status !== 'done' || call?.summary !== true) continue
-      const fullResult = (c.result ?? '').trim()
+      if (!snap || snap.child.status !== 'done' || call?.summary !== true) continue
+      if (!store.matches(id, snap.expected)) continue
+      const fullResult = (snap.child.result ?? '').trim()
       if (!fullResult || countCodepoints(fullResult) <= REPORT_INLINE_MAX) continue
       if (!active()) return abandoned()
       const seq = seqBase + idx + 1
@@ -1661,13 +1744,15 @@ export async function runDelegationLoop(
         turn = null
       }
       if (!active()) return abandoned()
+      // 总结轮期间子单已换代则丢弃陈旧摘要，绝不跨代复用
+      if (!store.matches(id, snap.expected)) continue
       const produced = turn?.ok ? (turn.response ?? '').trim() : ''
       if (produced && countCodepoints(produced) <= REPORT_INLINE_MAX) {
-        summaryBodies.set(id, produced)
+        summaryBodies.set(id, { expected: snap.expected, text: produced })
         note(`单 #${seq} 总结轮已产出（${countCodepoints(produced)} 字），作为回灌体`)
       } else {
         const why = produced ? '总结仍超长' : '总结轮未产出'
-        summaryFallbackNotes.set(id, summaryFallbackNote(why))
+        summaryFallbackNotes.set(id, { expected: snap.expected, text: summaryFallbackNote(why) })
         note(`单 #${seq} ${why}，回灌按全文入口指引回退`)
       }
     }
@@ -1679,22 +1764,43 @@ export async function runDelegationLoop(
     // 改动——digest 只读计算（对 worktree 基线 sha diff + 未跟踪列名），让领队不依赖
     // 集成就能「验收」改动面。
     const childSeqMap = new Map<string, number>()
+    const deliverExpectations = new Map<string, TaskExpectation>()
     const reportEntries: string[] = []
     const roundMcpReports: McpActiveReportEntry[] = []
+    const roundEntryIndex = new Map<string, { entryIdx: number; mcpIdx: number; workerLabel: string; seq: number }>()
     for (let idx = 0; idx < deliverIds.length; idx++) {
       const id = deliverIds[idx]
       const c = store.get(id)
-      if (!c) {
-        reportEntries.push(childReportEntry('worker', 'cancelled', seqBase + idx + 1, 'Task was removed'))
-        continue
-      }
-      reportedChildren.set(id, c)
-      const call = deliverCalls.get(id)
       const seq = seqBase + idx + 1
       childSeqMap.set(id, seq)
+      if (!c) {
+        reportEntries.push(childReportEntry('worker', 'cancelled', seq, 'Task was removed'))
+        continue
+      }
+      const call = deliverCalls.get(id)
+      const workerLabel = call?.to ?? c.agentId ?? c.backend
+      const snap = initialSnapshots.get(id)
+      const versionAligned = !!snap && isChildSettled(id) && store.matches(id, snap.expected)
+      if (!versionAligned) {
+        // H1b：全文/总结采集之后子单已换代或进入新运行——绝不拿旧版缓存拼正文/MCP 全文，
+        // 亦绝不给新运行盖 delegateDeliveredAt，保留未送达以便后续按新版本干净回灌。
+        const driftNote = '状态已变化：组装报告期间该子单已进入新运行，本次不确认送达，最新结果留待后续对账'
+        roundMcpReports.push({
+          seq,
+          childId: id,
+          worker: workerLabel,
+          title: c.title,
+          status: c.status,
+          fullText: driftNote,
+          reviewable: false
+        })
+        reportEntries.push(childReportEntry(workerLabel, c.status, seq, driftNote))
+        continue
+      }
+      const snapChild = snap.child
       let gitSection: string | null = null
-      if (c.status === 'done' && c.worktree && c.workdir) {
-        const digest = await worktreeChangeDigest(c.workdir, c.worktree, {
+      if (snapChild.status === 'done' && snapChild.worktree && snapChild.workdir) {
+        const digest = await worktreeChangeDigest(snapChild.workdir, snapChild.worktree, {
           diffChars: 1200, statLines: GIT_REPORT_STAT_MAX_LINES, statChars: GIT_REPORT_STAT_MAX_CHARS, untrackedNames: GIT_REPORT_UNTRACKED_MAX
         })
         if (!active()) return abandoned()
@@ -1702,8 +1808,8 @@ export async function runDelegationLoop(
       }
       // 追问轮增量 stat（preFollowUpSha..HEAD）：领队直接看到本轮追问新增了什么
       let followUpDeltaStat: string | undefined
-      if (c.status === 'done' && c.worktree && c.workdir && call?.followUpChildId && call.preFollowUpSha) {
-        const range = await gitRangeStat(c.workdir, call.preFollowUpSha, 'HEAD')
+      if (snapChild.status === 'done' && snapChild.worktree && snapChild.workdir && call?.followUpChildId && call.preFollowUpSha) {
+        const range = await gitRangeStat(snapChild.workdir, call.preFollowUpSha, 'HEAD')
         if (!active()) return abandoned()
         if (range.ok) {
           followUpDeltaStat = range.stat.trim()
@@ -1711,25 +1817,46 @@ export async function runDelegationLoop(
             : '【追问增量】本轮追问未产生新增文件改动'
         }
       }
-      const full = fullTextEntries.get(id)
+      if (!isChildSettled(id) || !store.matches(id, snap.expected)) {
+        const liveAfterGit = store.get(id)
+        const driftNote = '状态已变化：组装报告期间该子单已进入新运行，本次不确认送达，最新结果留待后续对账'
+        roundMcpReports.push({
+          seq,
+          childId: id,
+          worker: workerLabel,
+          title: liveAfterGit?.title ?? snapChild.title,
+          status: liveAfterGit?.status ?? snapChild.status,
+          fullText: driftNote,
+          reviewable: false
+        })
+        reportEntries.push(childReportEntry(workerLabel, liveAfterGit?.status ?? snapChild.status, seq, driftNote))
+        continue
+      }
+      deliverExpectations.set(id, snap.expected)
+      reportedChildren.set(id, snapChild)
+      const fullCandidate = fullTextEntries.get(id)
+      const full = fullCandidate && sameChildVersion(fullCandidate.expected, snap.expected) ? fullCandidate : undefined
+      const summaryCandidate = summaryBodies.get(id)
+      const matchedSummary = summaryCandidate && sameChildVersion(summaryCandidate.expected, snap.expected) ? summaryCandidate.text : undefined
+      const fallbackCandidate = summaryFallbackNotes.get(id)
+      const matchedFallback = fallbackCandidate && sameChildVersion(fallbackCandidate.expected, snap.expected) ? fallbackCandidate.text : undefined
       const body = buildChildReportBody({
-        status: c.status,
-        result: c.result,
-        error: c.error,
+        status: snapChild.status,
+        result: snapChild.result,
+        error: snapChild.error,
         gitSection,
         followUpDeltaStat,
         pointers: full ? fullTextPointerLines(full.copyPath, full.issueOk, full.seq) : [],
-        summary: summaryBodies.get(id),
-        summaryFallbackNote: summaryFallbackNotes.get(id),
-        sparseDirs: c.worktree?.sparseDirs,
+        summary: matchedSummary,
+        summaryFallbackNote: matchedFallback,
+        sparseDirs: snapChild.worktree?.sparseDirs,
         commitLossNote: commitLosses.has(id) ? commitLossReportNote(commitLosses.get(id)!) : undefined,
-        thinking: c.thinking
+        thinking: snapChild.thinking
       })
-      const workerLabel = call?.to ?? c.agentId ?? c.backend
       // MCP 模式逐单计算「可追问」并随报告/回灌条目暴露（childReportEntry 第 5 参数仅此模式传 meta）
       const followMeta = isMcp && ctx.canFollowUpChild
         ? (() => {
-            const gate = ctx.canFollowUpChild!(c)
+            const gate = ctx.canFollowUpChild!(snapChild)
             return {
               childId: id,
               canFollowUp: gate.ok,
@@ -1738,18 +1865,22 @@ export async function runDelegationLoop(
             }
           })()
         : undefined
+      const mcpIdx = roundMcpReports.length
       roundMcpReports.push({
         seq,
         childId: id,
         worker: workerLabel,
-        title: c.title,
-        status: c.status,
-        fullText: full?.fullBody ?? (c.status === 'done' ? (c.result ?? '').trim() || '（无最终输出）' : `状态 ${c.status}${c.error ? ': ' + c.error : ''}`),
+        title: snapChild.title,
+        status: snapChild.status,
+        fullText: full?.fullBody ?? (snapChild.status === 'done' ? (snapChild.result ?? '').trim() || '（无最终输出）' : `状态 ${snapChild.status}${snapChild.error ? ': ' + snapChild.error : ''}`),
         ...(full?.copyPath ? { copyPath: full.copyPath } : {}),
-        reviewable: c.status === 'done',
+        reviewable: snapChild.status === 'done',
+        expected: snap.expected,
         ...(followMeta ? { canFollowUp: followMeta.canFollowUp, ...(followMeta.followUpUnavailableReason ? { followUpUnavailableReason: followMeta.followUpUnavailableReason } : {}) } : {})
       })
-      reportEntries.push(childReportEntry(workerLabel, c.status, seq, body, followMeta))
+      const entryIdx = reportEntries.length
+      reportEntries.push(childReportEntry(workerLabel, snapChild.status, seq, body, followMeta))
+      roundEntryIndex.set(id, { entryIdx, mcpIdx, workerLabel, seq })
     }
     // ---- 归池时机前移（nxii 根因——多轮派单时每单都等到集成段才归还，逐单付全量建树
     // 全款）：子单终态（commitAll 成功 + 全文双落 + 总结与报告采集之后）即尝试归池，同会话下一轮派单
@@ -1801,7 +1932,6 @@ export async function runDelegationLoop(
       if (current && store.matches(id, capturedChild)) reportedChildren.set(id, current)
     }
 
-    const report = reportEntries.join('\n\n')
     // 拒单随报告捎带：只靠「整轮零新单」兜底送达的话，领队每轮都有新单时永远收不到，
     // 会带着「该单在途」的幻觉继续排计划（iss_t_mu5t2em6_ymbllw 实测：混合轮里一单被拒，
     // 领队连着多轮评估「仍在途等回灌」，该工作项无人领）。take 即清空，兜底通道不会重复送。
@@ -1811,49 +1941,74 @@ export async function runDelegationLoop(
       note(`⚠ ${rideAlongRejects.length} 条派单被拒（未建单），原因随报告回灌给领队改派`)
       rejectNotice = buildRejectNotice(rideAlongRejects, rosterText, isMcp ? 'mcp' : 'prompt')
     }
-    ctx.setMcpActiveReports?.(roundMcpReports)
-    let feedbackPrompt: string
-    let resultNote: string
-    let roundNotePrefix: string
-    if (isEarlyFailureReturn) {
-      // 提前失败返回：只回灌失败单，附「尚未汇总的其它派单」名单，防止领队误判全部结束、
-      // 误重派在途单或提前输出最终总结；预算已尽时同步关闸（新派单不再受理）
-      const remainingPending = buildPendingSummaries()
-      const budgetExhausted = round >= budget
-      if (budgetExhausted) runner.suspendDelegateSpawns?.(taskId)
-      const earlyAnchor = ctx.buildTurnAnchor?.({
-        remainingRounds: Math.max(0, budget - round),
-        activeReportSeqs: []
-      }) ?? ''
-      feedbackPrompt = isMcp
-        ? buildMcpEarlyFailureFeedback(report, remainingPending, rejectNotice, { budgetExhausted, ...(earlyAnchor ? { anchor: earlyAnchor } : {}) })
-        : (earlyAnchor
-          ? `${buildEarlyFailureFeedback(report, remainingPending, rejectNotice, { budgetExhausted })}\n\n${earlyAnchor}`
-          : buildEarlyFailureFeedback(report, remainingPending, rejectNotice, { budgetExhausted }))
-      resultNote = `⚡ 检测到 ${deliverIds.length} 个派单失败，已先行回灌领队（另有 ${remainingPending.length} 个派单尚未完成，继续等待）`
-      roundNotePrefix = '领队评估'
-    } else {
+    const remainingPending = isEarlyFailureReturn ? buildPendingSummaries() : []
+    const budgetExhausted = isEarlyFailureReturn && round >= budget
+    if (budgetExhausted) runner.suspendDelegateSpawns?.(taskId)
+    const resultNote = isEarlyFailureReturn
+      ? `⚡ 检测到 ${deliverIds.length} 个派单失败，已先行回灌领队（另有 ${remainingPending.length} 个派单尚未完成，继续等待）`
+      : `第 ${round} 轮结果已回灌，等待领队继续`
+    const roundNotePrefix = isEarlyFailureReturn ? '领队评估' : `第 ${round} 轮评估`
+    // H1b：延迟至 sendTurn / startIsolatedTurn 真正发包前零 await 同步复验并重组正文与 MCP 报告表——
+    // 归池或隔离回合异步清理/建连期间子单若已换代，同步替换正文、MCP 全文/路径/追问资格并剔除送达期望，
+    // 确保发给领队的正文、MCP readReport/submitReview 与最终 delegateDeliveredAt 严格绑定同一版本。
+    const buildRoundOutboundPrompt = (): string => {
+      const driftNote = '状态已变化：发送报告前该子单已进入新运行，本次不确认送达，最新结果留待后续对账'
+      for (const [id, expected] of [...deliverExpectations.entries()]) {
+        if (!isChildSettled(id) || !store.matches(id, expected)) {
+          deliverExpectations.delete(id)
+          const live = store.get(id)
+          const idxInfo = roundEntryIndex.get(id)
+          if (idxInfo) {
+            const liveStatus = live?.status ?? 'cancelled'
+            reportEntries[idxInfo.entryIdx] = childReportEntry(idxInfo.workerLabel, liveStatus, idxInfo.seq, driftNote)
+            const prev = roundMcpReports[idxInfo.mcpIdx]
+            roundMcpReports[idxInfo.mcpIdx] = {
+              seq: idxInfo.seq,
+              childId: id,
+              worker: idxInfo.workerLabel,
+              title: live?.title ?? prev?.title ?? id,
+              status: liveStatus,
+              fullText: driftNote,
+              reviewable: false
+            }
+          }
+        }
+      }
+      ctx.setMcpActiveReports?.(roundMcpReports)
+      const report = reportEntries.join('\n\n')
+      if (isEarlyFailureReturn) {
+        const earlyAnchor = ctx.buildTurnAnchor?.({
+          remainingRounds: Math.max(0, budget - round),
+          activeReportSeqs: []
+        }) ?? ''
+        return isMcp
+          ? buildMcpEarlyFailureFeedback(report, remainingPending, rejectNotice, { budgetExhausted, ...(earlyAnchor ? { anchor: earlyAnchor } : {}) })
+          : (earlyAnchor
+            ? `${buildEarlyFailureFeedback(report, remainingPending, rejectNotice, { budgetExhausted })}\n\n${earlyAnchor}`
+            : buildEarlyFailureFeedback(report, remainingPending, rejectNotice, { budgetExhausted }))
+      }
       const roundAnchor = ctx.buildTurnAnchor?.({
         remainingRounds: Math.max(0, budget - round),
         activeReportSeqs: roundMcpReports.filter((r) => r.reviewable).map((r) => r.seq)
       }) ?? ''
-      feedbackPrompt = isMcp
+      return isMcp
         ? buildMcpReportFeedback(report, rejectNotice, {
             mode: rejectNotice ? 'rejects' : 'normal', anchor: roundAnchor || undefined, canManageFamilyNotes: ctx.canManageFamilyNotes
           })
         : (roundAnchor ? `${buildReportFeedback(report, rejectNotice)}\n\n${roundAnchor}` : buildReportFeedback(report, rejectNotice))
-      resultNote = `第 ${round} 轮结果已回灌，等待领队继续`
-      roundNotePrefix = `第 ${round} 轮评估`
     }
     note(resultNote)
     try {
-      const turn = await runner.sendTurn(taskId, session, feedbackPrompt, runId)
+      const turn = await runner.sendTurn(taskId, session, buildRoundOutboundPrompt, runId)
       const structuredTurnErr = !turn.ok && turn.endReason ? turnErrorWithReason(turn.error || '回灌回合失败', turn.endReason) : undefined
       if (!checkActive(structuredTurnErr)) return abandoned()
       if (!turn.ok) throw structuredTurnErr ?? turnErrorWithReason(turn.error || '回灌回合失败', turn.endReason)
       acknowledgeRejections(rideAlongRejects.length)
-      // 仅确认本批 deliverIds 的送达，绝不误标仍在途单的 delegateDeliveredAt
-      runner.acknowledgeDelegateReceipts?.(taskId, runId, deliverIds)
+      // 仅确认本批已终局且按组装快照版本核验通过的子单送达，绝不误标仍在途或发送期间换代单的 delegateDeliveredAt
+      runner.acknowledgeDelegateReceipts?.(taskId, runId, [...deliverExpectations.keys()], deliverExpectations)
+      for (const [cid, exp] of deliverExpectations) {
+        if (store.matches(cid, exp)) deliveredChildExpectations.set(cid, exp)
+      }
       const mcpActions = isMcp ? ctx.drainMcpRoundActions?.() : undefined
       for (const r of mcpActions?.reviews ?? []) reviewVerdicts.set(r.childId, { verdict: r.verdict, ...(r.note ? { note: r.note } : {}) })
       if (!isMcp) {
@@ -1865,6 +2020,9 @@ export async function runDelegationLoop(
       const mcpReviewedIds = new Set((mcpActions?.reviews ?? []).map((r) => r.childId))
       const reviews = isMcp ? [] : parseReviews(turn.response)
       for (const childId of deliverIds) {
+        const sentExpected = deliverExpectations.get(childId)
+        // H1b：文本审核与自动合入必须与发出的报告同版本，发中换代的子单绝不落旧版审核结论
+        if (!sentExpected || !store.matches(childId, sentExpected)) continue
         const child = store.get(childId)
         if (!child || child.status !== 'done') continue
         if (mcpReviewedIds.has(childId)) continue
@@ -1881,7 +2039,8 @@ export async function runDelegationLoop(
         reviewVerdicts.set(childId, { verdict: review.verdict, ...(review.note ? { note: review.note } : {}) })
         note(`单 #${seq} 审核${review.verdict === 'pass' ? '通过' : '退回'}${review.note ? `：${review.note}` : ''}`)
         if (autoMergeToBase && review.verdict === 'pass' && ctx.onReviewPassMerge) {
-          await ctx.onReviewPassMerge(childId, seq ?? 0)
+          if (!store.matches(childId, sentExpected)) continue
+          await ctx.onReviewPassMerge(childId, seq ?? 0, sentExpected)
           if (!active()) return abandoned()
         }
       }
@@ -1899,7 +2058,17 @@ export async function runDelegationLoop(
         try {
           const excerpts = allChildren.slice(0, 5).map((id) => {
             const child = store.get(id)
-            return `- **${child?.title ?? id}**（${child?.status ?? '?'}）：${(child?.result ?? '').slice(0, 400) || '（无最终输出）'}`
+            const settled = child ? isChildSettled(id) : false
+            const summary = !child
+              ? '（任务已不存在）'
+              : !settled
+                ? `（${child.status === 'failed' ? '自动重试中' : '运行中'}，尚未终局）`
+                : child.status === 'done'
+                  ? ((child.result ?? '').slice(0, 400) || '（无最终输出）')
+                  : child.status === 'failed'
+                    ? (child.error ? `错误：${child.error.slice(0, 400)}` : '（执行失败）')
+                    : (child.error ? `原因：${child.error.slice(0, 400)}` : '（已取消）')
+            return `- **${child?.title ?? id}**（${child?.status ?? '?'}）：${summary}`
           }).join('\n')
           const comment = safeAddIssueComment(issueId, undeliveredReportComment(excerpts))
           if (!comment) safeNote(`⚠ Issue 评论未送达（Issue 不存在），队员报告摘要转投任务时间线：\n${excerpts}`)
@@ -1960,11 +2129,18 @@ export async function runDelegationLoop(
         note(`单 #${idx} 状态为 ${c.status}，不自动合入当前分支 ${baseBranch}：工作分支 ${c.worktree?.branch || '（无元数据）'} 保留待查`)
         continue
       }
+      // H1b：收尾兜底自动合入必须与实际送达的子单版本一致，绝不合入未送达或发中换代的新版子单
+      const deliveredExpected = deliveredChildExpectations.get(cid)
+      if (!deliveredExpected || !store.matches(cid, deliveredExpected)) {
+        note(`单 #${idx} 已进入新运行或尚未确认送达，跳过收尾自动合入当前分支 ${baseBranch}`)
+        continue
+      }
       await mergeChildToBase(autoMergePorts, mergeTracker, {
         leaderTaskId: taskId,
         childId: cid,
         seq: idx,
         expectedLeader: expected,
+        expectedChild: deliveredExpected,
         trigger: 'loop_end',
         isActive: active
       })

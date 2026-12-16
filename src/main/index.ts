@@ -640,7 +640,13 @@ const initMain = async (): Promise<void> => {
         && !!resolveSharedDir()
         && !!workdir.trim(),
       onUpdated: (council) => mainWindow?.webContents.send('councils:updated', council),
-      onDeleted: (councilId) => mainWindow?.webContents.send('councils:deleted', councilId)
+      onDeleted: (councilId) => mainWindow?.webContents.send('councils:deleted', councilId),
+      monitorManager,
+      hasPendingRetry: (taskId) => runner.hasPendingRetry(taskId),
+      emitMonitorEvent: (taskId, event, expectedRunId) => {
+        if (monitorManager.modeFor('child-task') !== 'enforce') return
+        runner.emitHostMonitorEvent(taskId, event, expectedRunId ? { runId: expectedRunId } : {})
+      }
     })
     innerCouncil.recover()
     runner.attachInnerCouncil(innerCouncil)
@@ -674,11 +680,28 @@ const initMain = async (): Promise<void> => {
       onDeleted: (consultId) => mainWindow?.webContents.send('consults:deleted', consultId),
       onConfirmRequest: (batch) => mainWindow?.webContents.send('consults:confirm-request', batch),
       onConfirmClosed: (batchId) => mainWindow?.webContents.send('consults:confirm-closed', batchId),
-      onActionRecorded: (action) => runner.recordConsultAction(action)
+      onActionRecorded: (action) => runner.recordConsultAction(action),
+      monitorManager,
+      hasPendingRetry: (taskId) => runner.hasPendingRetry(taskId),
+      emitMonitorEvent: (taskId, event, expectedRunId) => {
+        if (monitorManager.modeFor('child-task') !== 'enforce') return
+        runner.emitHostMonitorEvent(taskId, event, expectedRunId ? { runId: expectedRunId } : {})
+      }
     })
     consultService.recover()
     runner.attachConsultService(consultService)
-    agentSessions = new AgentSessionRegistry({ store, taskService, runner, getAgents: () => agents })
+    agentSessions = new AgentSessionRegistry({
+      store,
+      taskService,
+      runner,
+      getAgents: () => agents,
+      monitorManager,
+      hasPendingRetry: (taskId) => runner.hasPendingRetry(taskId),
+      emitMonitorEvent: (taskId, event, expectedRunId) => {
+        if (monitorManager.modeFor('child-task') !== 'enforce') return
+        runner.emitHostMonitorEvent(taskId, event, expectedRunId ? { runId: expectedRunId } : {})
+      }
+    })
     runner.attachConsult(async ({ sourceTaskId, call, depth }) => {
       const source = store.get(sourceTaskId)
       const target = agentSessions.resolve(call.to, source?.agentId)
@@ -1314,9 +1337,12 @@ app.on('before-quit', (event) => {
   void (async () => {
     // 空闲门控挂起的载荷在退出时补应用（§5.1 autoInstallOnAppQuit 语义；翻转指针 + relaunch 已排程）
     if (hotUpdater?.hasStagedPayload()) await hotUpdater.applyStagedOnQuit()
-    await runner?.shutdown()
     consultService?.shutdown()
     consultService = null
+    innerCouncil?.shutdown()
+    innerCouncil = null
+    agentSessions?.dispose()
+    await runner?.shutdown()
     triageBroker?.shutdown()
     triageBroker = null
     subscriptionManager?.dispose()

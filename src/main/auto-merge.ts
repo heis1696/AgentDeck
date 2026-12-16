@@ -228,6 +228,8 @@ export function mergeChildToBase(
     childId: string
     seq: number
     expectedLeader: TaskExpectation
+    /** 内存级子单报告版本期望（零持久化字段）：加锁后及申请 Git 租约前复验，阻断排队期间换代跨代合入 */
+    expectedChild?: TaskExpectation
     trigger: 'review_pass' | 'loop_end'
     isActive: () => boolean
   }
@@ -249,13 +251,14 @@ async function mergeChildToBaseExclusive(
     childId: string
     seq: number
     expectedLeader: TaskExpectation
+    expectedChild?: TaskExpectation
     trigger: 'review_pass' | 'loop_end'
     isActive: () => boolean
   },
   lockedDir: string
 ): Promise<ReviewMergeOutcome> {
   const { store, pushTask, note, releaseWorktreeSessions } = ports
-  const { leaderTaskId, childId, seq, expectedLeader, trigger, isActive } = input
+  const { leaderTaskId, childId, seq, expectedLeader, expectedChild, trigger, isActive } = input
 
   if (!isActive()) return { status: 'failed', message: '领队运行已失效，跳过合并' }
   const leader = store.get(leaderTaskId)
@@ -263,6 +266,11 @@ async function mergeChildToBaseExclusive(
   if (!leader || !leader.workdir) return { status: 'no_changes', message: '领队无工作目录，跳过合并' }
   if (leader.workdir !== lockedDir) return { status: 'failed', message: '领队工作目录已变化，取消合并' }
   if (!child) return { status: 'failed', message: `子单 #${seq} 不存在` }
+  if (expectedChild && !store.matches(childId, expectedChild)) {
+    const msg = `子单 #${seq} 已进入新运行，跳过基于旧版报告的自动合入`
+    note(leaderTaskId, `⚠ ${msg}`, expectedLeader)
+    return { status: 'failed', message: msg }
+  }
   if (child.status !== 'done') return { status: 'no_changes', message: `子单 #${seq} 状态为 ${child.status}，不自动合入主分支` }
   if (tracker.mergedChildIds.has(childId) || child.worktree?.mergedIntoBranch) {
     return {
@@ -304,7 +312,9 @@ async function mergeChildToBaseExclusive(
     return { status: 'no_changes', targetBranch: baseBranch, message: `单 #${seq} 无独立工作分支改动` }
   }
 
-  const capturedChild = childIdentityOf(child)
+  const capturedChild: TaskExpectation = expectedChild
+    ? { ...childIdentityOf(child), ...expectedChild }
+    : childIdentityOf(child)
   const latestLeader = store.get(leaderTaskId)
   if (!latestLeader || latestLeader.workdir !== lockedDir || !isActive()) return { status: 'failed', message: '领队运行已失效，跳过合并' }
   const leaderClaimExpected: TaskExpectation = {

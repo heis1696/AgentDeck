@@ -4,7 +4,7 @@
 //   创建隔离只读会话任务、编排 1–2 轮并发讨论与交叉质询，并生成转义后的回灌纪要。
 import path from 'node:path'
 import { randomBytes } from 'node:crypto'
-import { isThinkingLevel, type Task, type ThinkingLevel, type ThinkingSource } from '../shared/types'
+import { isThinkingLevel, type Task, type TaskEvent, type ThinkingLevel, type ThinkingSource } from '../shared/types'
 import { resolveFamilyId } from '../shared/family'
 import {
   DEFAULT_MAX_COUNCILS_PER_TASK,
@@ -27,11 +27,18 @@ import {
 import { escapeProtocolLiterals, type AgentLike } from './delegate'
 import { atomicWriteJson, readJsonFile } from './persistence'
 import { councilRound1Prompt, councilRound2Prompt, innerCouncilFeedback } from './prompts'
+import { waitForChildPromise, waitForChildTasks } from './execution/child-wait'
+import { waitTotalCapMs } from './execution/wait-policy'
+import type { MonitorClock, MonitorManager, MonitorSnapshot } from './execution/monitor'
+import { projectMonitorSnapshotToEvent } from './execution/monitor-events'
 
 const COUNCIL_SCHEMA_VERSION = 1 as const
 const DEFAULT_POLL_INTERVAL_MS = 250
-const DEFAULT_ROUND_TIMEOUT_MS = 10 * 60 * 1000
 const UI_STORED_RESPONSE_MAX_CHARS = 24_000
+
+function formatCapLabel(capMs: number): string {
+  return capMs < 120_000 ? `${Math.max(1, Math.round(capMs / 1000))} 秒` : `${Math.round(capMs / 60_000)} 分钟`
+}
 
 interface PersistedCouncilDoc {
   schemaVersion: number
@@ -75,7 +82,12 @@ export interface InnerCouncilServicePorts {
   readonly onUpdated?: (council: InnerCouncilRecord) => void
   readonly onDeleted?: (councilId: string) => void
   readonly pollIntervalMs?: number
+  /** 可选显式总上限覆盖（测试/调参用）；缺省走统一等待总上限 waitTotalCapMs()，不再写死 10 分钟 */
   readonly roundTimeoutMs?: number
+  readonly monitorManager?: MonitorManager
+  readonly clock?: MonitorClock
+  readonly hasPendingRetry?: (taskId: string) => boolean
+  readonly emitMonitorEvent?: (taskId: string, event: Omit<TaskEvent, 'seq'>, expectedRunId?: string) => void
 }
 
 export type StartCouncilOutcome =
@@ -228,13 +240,21 @@ export class InnerCouncilService {
   private readonly ports: InnerCouncilServicePorts
   private readonly inFlight = new Map<string, Promise<InnerCouncilRecord>>()
   private readonly cancelledIds = new Set<string>()
+  private readonly deletedIds = new Set<string>()
+  private readonly parentActiveChecks = new Map<string, () => boolean>()
+  private readonly activeWaitAborts = new Map<string, Set<AbortController>>()
+  private readonly activeAwaitAborts = new Set<AbortController>()
   private readonly pollIntervalMs: number
-  private readonly roundTimeoutMs: number
+  private readonly roundTimeoutMsOverride?: number
+  private awaitSeq = 0
+  private disposed = false
 
   constructor(ports: InnerCouncilServicePorts) {
     this.ports = ports
     this.pollIntervalMs = Math.max(20, ports.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS)
-    this.roundTimeoutMs = Math.max(1000, ports.roundTimeoutMs ?? DEFAULT_ROUND_TIMEOUT_MS)
+    this.roundTimeoutMsOverride = ports.roundTimeoutMs !== undefined && Number.isFinite(ports.roundTimeoutMs) && ports.roundTimeoutMs > 0
+      ? Math.max(1, ports.roundTimeoutMs)
+      : undefined
   }
 
   list(parentTaskId?: string): InnerCouncilRecord[] {
@@ -252,15 +272,37 @@ export class InnerCouncilService {
   deleteForTasks(taskIds: readonly string[]): string[] {
     const deleted = this.ports.store.deleteByParentTasks(taskIds)
     for (const id of deleted) {
+      this.deletedIds.add(id)
       this.cancelledIds.add(id)
+      this.parentActiveChecks.delete(id)
+      this.abortCouncilWaits(id)
       this.ports.onDeleted?.(id)
     }
     return deleted
   }
 
+  shutdown(): void {
+    this.disposed = true
+    for (const controllers of this.activeWaitAborts.values()) {
+      for (const controller of controllers) controller.abort()
+    }
+    this.activeWaitAborts.clear()
+    for (const controller of this.activeAwaitAborts) controller.abort()
+    this.activeAwaitAborts.clear()
+  }
+
+  async cancelForParent(parentTaskId: string, parentRunId?: string): Promise<void> {
+    // I12：传入明确 parentRunId 时严格相等，未绑定 parentRunId 的记录绝不放行误杀；省略时为显式全量取消
+    const active = this.ports.store.list(parentTaskId).filter((c) =>
+      c.status === 'running' && (parentRunId === undefined || c.parentRunId === parentRunId)
+    )
+    await Promise.allSettled(active.map((c) => this.cancelCouncil(c.id)))
+  }
+
   startCouncil(input: {
     parentTaskId: string
     parentRunId?: string
+    isParentActive?: () => boolean
     request: InnerCouncilRequest
     maxCouncilsPerTask?: number
   }): StartCouncilOutcome {
@@ -496,9 +538,11 @@ export class InnerCouncilService {
       this.ports.enqueueTask(task)
     }
 
+    if (input.isParentActive) this.parentActiveChecks.set(councilId, input.isParentActive)
     const runPromise = this.orchestrate(councilId).finally(() => {
       this.inFlight.delete(councilId)
       this.cancelledIds.delete(councilId)
+      this.parentActiveChecks.delete(councilId)
     })
     this.inFlight.set(councilId, runPromise)
     return { ok: true, council: record }
@@ -507,51 +551,134 @@ export class InnerCouncilService {
   async awaitCouncil(councilId: string, isStillActive: () => boolean): Promise<InnerCouncilRecord | null> {
     const running = this.inFlight.get(councilId)
     if (!running) {
-      return isStillActive() ? (this.ports.store.get(councilId) ?? null) : null
+      return !this.disposed && isStillActive() ? (this.ports.store.get(councilId) ?? null) : null
     }
-    let settled = false
-    const tracked = running.then((record) => { settled = true; return record })
-    while (!settled) {
-      if (!isStillActive()) {
-        await this.cancelCouncil(councilId)
+    if (this.disposed || !isStillActive()) {
+      // I12：调用方失活/换代仅释放等待，绝不越权破坏性取消仍在运行的参会成员；
+      // 显式取消统一走 runner.cancel → cancelForParent(taskId, runId) 或用户 cancelCouncil。
+      return null
+    }
+    const existing = this.ports.store.get(councilId)
+    const roundCapMs = this.resolveTotalCapMs(true)
+    const outerCapMs = roundCapMs * Math.max(2, (existing?.plannedRounds ?? 2) + 1)
+    // awaitCouncil 自己的中止句柄只响应 shutdown()，不随 cancelCouncil 提前掐断——
+    // 这样用户手动中止会议时 orchestrate 立即结算并返回含「已中止 + 已有观点」纪要的记录给仍活跃的父任务。
+    const awaitController = new AbortController()
+    this.activeAwaitAborts.add(awaitController)
+    const awaitSeq = ++this.awaitSeq
+    let endSnapshot: MonitorSnapshot | undefined
+    const buildUnconfirmedView = (reasonText: string): InnerCouncilRecord | null => {
+      const base = this.ports.store.get(councilId) ?? existing
+      if (!base) return null
+      const now = Date.now()
+      const members = base.members.map((m) => {
+        if (m.status !== 'pending' && m.status !== 'running') return m
+        return {
+          ...m,
+          status: 'failed' as const,
+          error: reasonText,
+          rounds: m.rounds.map((r) => (r.status === 'running' ? { ...r, status: 'failed' as const, error: reasonText, endedAt: now } : r))
+        }
+      })
+      const view: InnerCouncilRecord = {
+        ...base,
+        status: 'failed',
+        error: reasonText,
+        members,
+        updatedAt: now,
+        endedAt: now
+      }
+      return {
+        ...view,
+        summaryText: `【系统·脑内会议未确认】${reasonText}\n\n${this.buildSummaryText(view, 'failed')}`
+      }
+    }
+    try {
+      const waited = await waitForChildPromise(
+        running,
+        {
+          active: () => !this.disposed && isStillActive(),
+          outcomeOf: (rec) => (rec.status === 'done' ? 'succeeded' : 'failed')
+        },
+        {
+          pollMs: this.pollIntervalMs,
+          totalCapMs: outerCapMs,
+          clock: this.ports.clock,
+          signal: awaitController.signal,
+          onMonitorEnd: (snap) => { endSnapshot = snap },
+          ...(this.ports.monitorManager && existing ? {
+            monitor: {
+              manager: this.ports.monitorManager,
+              identity: { taskId: existing.parentTaskId, ...(existing.parentRunId ? { runId: existing.parentRunId } : {}) },
+              targetId: `council-await:${councilId}:${awaitSeq}`
+            }
+          } : {})
+        }
+      )
+      if (waited.exit === 'settled') {
+        if (this.disposed || !isStillActive()) return null
+        if (waited.hasError) {
+          const errMsg = waited.error instanceof Error ? waited.error.message : String(waited.error ?? '未知错误')
+          return buildUnconfirmedView(`脑内会议编排异常（${errMsg}），仍在运行的参会任务未被取消，结果尚未确认`)
+        }
+        return waited.value ?? null
+      }
+      if (waited.exit === 'capped') {
+        // I07：等待触顶绝不取消仍在运行的脑内会议成员、绝不伪造成功结果；向仍活跃的父任务如实反馈未确认状态
+        const capLabel = formatCapLabel(outerCapMs)
+        if (existing && !this.disposed && isStillActive()) {
+          this.emitCappedMonitorEvent(existing.parentTaskId, endSnapshot ?? waited.snapshot, existing.topic, capLabel, 0, existing.parentRunId)
+          return buildUnconfirmedView(`等待脑内会议已达总上限（${capLabel}），参会任务仍在运行、未被取消，结果尚未确认`)
+        }
         return null
       }
-      await Promise.race([
-        tracked,
-        new Promise<void>((resolve) => setTimeout(resolve, this.pollIntervalMs))
-      ])
+      // inactive / released（I12）：仅释放等待，绝不因调用方失活/模式降级越权取消成员
+      return null
+    } finally {
+      this.activeAwaitAborts.delete(awaitController)
     }
-    return isStillActive() ? (await tracked) : null
   }
 
   async cancelCouncil(councilId: string): Promise<{ ok: boolean; error?: string }> {
     const existing = this.ports.store.get(councilId)
     if (!existing) return { ok: false, error: '脑内会议记录不存在' }
     if (existing.status !== 'running') return { ok: true }
+    // 单一终结者（H2）：先于任何 await 判定编排是否仍在运行；若 orchestrate 在途，
+    // 取消只负责设标志、唤醒等待与取消全部活跃/退避成员，由 orchestrate 单方收口并保留已产出观点，
+    // 绝不在慢取消返回后用旧快照覆写最终纪要，亦绝不复活已删记录。
+    const ownedByOrchestrate = this.inFlight.has(councilId)
     this.cancelledIds.add(councilId)
+    this.abortCouncilWaits(councilId)
     await Promise.allSettled(
       existing.members.map(async (member) => {
         const task = this.ports.taskStore.get(member.taskId)
-        if (task && (task.status === 'queued' || task.status === 'running')) {
+        const shouldCancel = !!task && (
+          task.status === 'queued'
+          || task.status === 'running'
+          || (task.status === 'failed' && this.ports.hasPendingRetry?.(member.taskId) === true)
+        )
+        if (shouldCancel) {
           await this.ports.cancelTask(member.taskId)
         }
       })
     )
-    if (!this.inFlight.has(councilId)) {
-      const now = Date.now()
-      const next: InnerCouncilRecord = {
-        ...existing,
-        status: 'cancelled',
-        updatedAt: now,
-        endedAt: now,
-        members: existing.members.map((m) => ({
-          ...m,
-          status: m.status === 'pending' || m.status === 'running' ? 'cancelled' : m.status,
-          rounds: m.rounds.map((r) => (r.status === 'running' ? { ...r, status: 'cancelled', endedAt: now } : r))
-        }))
+    if (!ownedByOrchestrate) {
+      const latest = this.ports.store.get(councilId)
+      if (latest && latest.status === 'running' && !this.deletedIds.has(councilId)) {
+        const now = Date.now()
+        const next: InnerCouncilRecord = {
+          ...latest,
+          status: 'cancelled',
+          updatedAt: now,
+          endedAt: now,
+          members: latest.members.map((m) => ({
+            ...m,
+            status: m.status === 'pending' || m.status === 'running' ? 'cancelled' : m.status,
+            rounds: m.rounds.map((r) => (r.status === 'running' ? { ...r, status: 'cancelled', endedAt: now } : r))
+          }))
+        }
+        this.persistExisting(next)
       }
-      this.ports.store.upsert(next)
-      this.emitUpdate(next)
     }
     return { ok: true }
   }
@@ -560,13 +687,143 @@ export class InnerCouncilService {
     this.ports.onUpdated?.(council)
   }
 
-  private async orchestrate(councilId: string): Promise<InnerCouncilRecord> {
-    let record = this.ports.store.get(councilId)!
-    const round1Deadline = Date.now() + this.roundTimeoutMs
-    let timedOut = false
+  /** 仅当记录仍存在且未被删除时落盘并推送更新，彻底阻断迟到回调复活已删会议记录。 */
+  private persistExisting(record: InnerCouncilRecord): boolean {
+    if (this.deletedIds.has(record.id) || !this.ports.store.get(record.id)) return false
+    this.ports.store.upsert(record)
+    this.emitUpdate(record)
+    return true
+  }
 
-    // ---- 第 1 轮：并行等待全部参会者产出独立观点 ----
-    for (;;) {
+  private buildSummaryText(record: InnerCouncilRecord, finalStatus: 'done' | 'failed' | 'cancelled'): string {
+    const team = this.ports.getAgents()
+    const parentTask = this.ports.taskStore.get(record.parentTaskId)
+    const leaderAgent = record.leaderAgentId ? team.find((a) => a.id === record.leaderAgentId) : undefined
+    const canDispatchWorker = !!leaderAgent?.subordinates?.length && (parentTask?.backend.toLowerCase() ?? '') !== 'dsh'
+    return innerCouncilFeedback({
+      councilId: record.id,
+      topic: record.topic,
+      plannedRounds: record.plannedRounds,
+      status: finalStatus,
+      canDispatchWorker,
+      members: record.members.map((m) => ({
+        name: m.name,
+        backend: m.backend,
+        status: m.status,
+        round1: clampForFeedback(m.rounds[0]?.response),
+        round2: clampForFeedback(m.rounds[1]?.response),
+        ...(m.error ? { error: escapeProtocolLiterals(m.error) } : {})
+      }))
+    })
+  }
+
+  private resolveTotalCapMs(clampToPoll = true): number {
+    const raw = this.roundTimeoutMsOverride ?? waitTotalCapMs()
+    return clampToPoll ? Math.max(this.pollIntervalMs, raw) : Math.max(0, raw)
+  }
+
+  private registerWaitAbort(councilId: string): { controller: AbortController; dispose: () => void } {
+    const controller = new AbortController()
+    let set = this.activeWaitAborts.get(councilId)
+    if (!set) {
+      set = new Set()
+      this.activeWaitAborts.set(councilId, set)
+    }
+    set.add(controller)
+    return {
+      controller,
+      dispose: () => {
+        const cur = this.activeWaitAborts.get(councilId)
+        if (!cur) return
+        cur.delete(controller)
+        if (cur.size === 0) this.activeWaitAborts.delete(councilId)
+      }
+    }
+  }
+
+  private abortCouncilWaits(councilId: string): void {
+    const set = this.activeWaitAborts.get(councilId)
+    if (!set) return
+    for (const controller of [...set]) controller.abort()
+  }
+
+  private isMemberTaskSettled(task: Task): boolean {
+    return task.status === 'done' || task.status === 'cancelled'
+      || (task.status === 'failed' && !this.ports.hasPendingRetry?.(task.id))
+  }
+
+  private emitCappedMonitorEvent(
+    parentTaskId: string,
+    snapshot: MonitorSnapshot | undefined,
+    topic: string,
+    capLabel: string,
+    round: 0 | 1 | 2,
+    expectedRunId?: string
+  ): void {
+    if (!this.ports.emitMonitorEvent || !snapshot || snapshot.end?.exit !== 'capped') return
+    if (this.ports.monitorManager && this.ports.monitorManager.modeFor('child-task') !== 'enforce') return
+    try {
+      const roundLabel = round === 1 ? '第 1 轮' : round === 2 ? '第 2 轮' : ''
+      const event = projectMonitorSnapshotToEvent(
+        snapshot,
+        'ended',
+        `等待脑内会议${roundLabel}已达总上限（${capLabel}），仍有参会任务在运行且未被取消，结果尚未确认`,
+        { label: `脑内会议 · ${topic.slice(0, 32)}` }
+      )
+      this.ports.emitMonitorEvent(parentTaskId, event, expectedRunId)
+    } catch {}
+  }
+
+  private async orchestrate(councilId: string): Promise<InnerCouncilRecord> {
+    const state = { record: this.ports.store.get(councilId)! }
+    try {
+      return await this.runOrchestrate(councilId, state)
+    } catch (err) {
+      // 编排过程任何未预期异常（如读库/同步/更新回调抛错）必收口记录，绝不把 running 永久悬在库中，亦不取消参会任务
+      const now = Date.now()
+      const errMsg = err instanceof Error ? err.message : String(err)
+      const errText = `脑内会议编排异常（${errMsg}），仍在运行的参会任务未被取消，结果尚未确认`
+      const sealed: InnerCouncilRecord = {
+        ...state.record,
+        error: errText,
+        updatedAt: now,
+        members: state.record.members.map((m) => {
+          const unresolvedMember = m.status === 'pending' || m.status === 'running'
+          const hasRunningRound = m.rounds.some((r) => r.status === 'running')
+          if (!unresolvedMember && !hasRunningRound) return m
+          return {
+            ...m,
+            status: 'failed' as const,
+            error: errText,
+            rounds: m.rounds.map((r) => (r.status === 'running' ? { ...r, status: 'failed' as const, error: errText, endedAt: now } : r))
+          }
+        })
+      }
+      const finalStatus: 'done' | 'failed' | 'cancelled' = this.cancelledIds.has(councilId) || this.disposed ? 'cancelled' : 'failed'
+      const finalized: InnerCouncilRecord = {
+        ...sealed,
+        status: finalStatus,
+        summaryText: this.buildSummaryText(sealed, finalStatus),
+        updatedAt: now,
+        endedAt: now
+      }
+      try { this.persistExisting(finalized) } catch {}
+      return finalized
+    }
+  }
+
+  private async runOrchestrate(councilId: string, state: { record: InnerCouncilRecord }): Promise<InnerCouncilRecord> {
+    let record = state.record
+    const setRecord = (next: InnerCouncilRecord) => {
+      record = next
+      state.record = next
+    }
+    let round1Capped = false
+    let round2Capped = false
+    let waitInterrupted = false
+    const isParentAlive = () => !this.disposed && !(this.parentActiveChecks.get(councilId)?.() === false)
+
+    const syncRound1Members = () => {
       let dirty = false
       const now = Date.now()
       const updatedMembers = record.members.map((member) => {
@@ -583,15 +840,16 @@ export class InnerCouncilService {
           }
           return member
         }
+        const retrying = task.status === 'failed' && this.ports.hasPendingRetry?.(task.id) === true
         const mappedStatus: InnerCouncilMemberRecord['status'] = task.status === 'queued'
           ? 'pending'
-          : task.status === 'running'
+          : (task.status === 'running' || retrying)
             ? 'running'
             : task.status
         if (mappedStatus !== member.status) {
           dirty = true
           const r1 = member.rounds[0]
-          const nextR1 = (task.status === 'done' || task.status === 'failed' || task.status === 'cancelled')
+          const nextR1 = (!retrying && (task.status === 'done' || task.status === 'failed' || task.status === 'cancelled'))
             ? {
                 ...r1,
                 status: task.status as InnerCouncilMemberRecord['rounds'][number]['status'],
@@ -603,66 +861,125 @@ export class InnerCouncilService {
           return {
             ...member,
             status: mappedStatus,
-            ...(task.error ? { error: task.error } : {}),
+            ...(!retrying && task.error ? { error: task.error } : {}),
             rounds: [nextR1, ...member.rounds.slice(1)]
           }
         }
         return member
       })
       if (dirty) {
-        record = { ...record, members: updatedMembers, updatedAt: now }
-        this.ports.store.upsert(record)
-        this.emitUpdate(record)
+        setRecord({ ...record, members: updatedMembers, updatedAt: now })
+        this.persistExisting(record)
       }
-
-      const allTerminal = record.members.every((m) => m.status === 'done' || m.status === 'failed' || m.status === 'cancelled')
-      if (allTerminal || this.cancelledIds.has(councilId)) break
-      if (Date.now() >= round1Deadline) {
-        timedOut = true
-        break
-      }
-      await new Promise((resolve) => setTimeout(resolve, this.pollIntervalMs))
     }
 
-    if (timedOut && !this.cancelledIds.has(councilId)) {
-      const now = Date.now()
-      await Promise.allSettled(
-        record.members
-          .filter((m) => m.status === 'pending' || m.status === 'running')
-          .map((m) => this.ports.cancelTask(m.taskId))
+    // ---- 第 1 轮：经统一等待出口并行等待全部参会者产出独立观点（无 10 分钟硬截止） ----
+    const round1CapMs = this.resolveTotalCapMs(true)
+    const round1Abort = this.registerWaitAbort(councilId)
+    let round1Snapshot: MonitorSnapshot | undefined
+    let round1Exit: 'settled' | 'woken' | 'capped' | 'inactive'
+    try {
+      round1Exit = await waitForChildTasks(
+        {
+          ids: () => {
+            syncRound1Members()
+            return record.members.map((m) => m.taskId)
+          },
+          get: (id) => this.ports.taskStore.get(id),
+          isSettled: (task) => this.isMemberTaskSettled(task),
+          active: () => isParentAlive() && !this.cancelledIds.has(councilId) && !this.deletedIds.has(councilId)
+        },
+        {
+          pollMs: this.pollIntervalMs,
+          totalCapMs: round1CapMs,
+          clock: this.ports.clock,
+          signal: round1Abort.controller.signal,
+          onMonitorEnd: (snap) => { round1Snapshot = snap },
+          ...(this.ports.monitorManager ? {
+            monitor: {
+              manager: this.ports.monitorManager,
+              identity: { taskId: record.parentTaskId, ...(record.parentRunId ? { runId: record.parentRunId } : {}) },
+              targetId: `council:${councilId}:r1`
+            }
+          } : {})
+        }
       )
-      record = {
+    } finally {
+      round1Abort.dispose()
+    }
+    syncRound1Members()
+
+    if (round1Exit === 'capped' && !this.cancelledIds.has(councilId) && !this.disposed) {
+      // I07：触顶绝不取消仍在运行的参会任务，亦绝不伪造成功结果
+      round1Capped = true
+      const capLabel = formatCapLabel(round1CapMs)
+      if (isParentAlive() && !this.deletedIds.has(councilId)) {
+        this.emitCappedMonitorEvent(record.parentTaskId, round1Snapshot, record.topic, capLabel, 1, record.parentRunId)
+      }
+      const now = Date.now()
+      const capError = `脑内会议第 1 轮等待已达总上限（${capLabel}），参会任务仍在运行、未被取消，结果尚未确认`
+      setRecord({
         ...record,
+        error: `脑内会议第 1 轮等待已达总上限（${capLabel}），仍有参会任务在运行且未被取消，结果尚未确认`,
+        updatedAt: now,
+        members: record.members.map((m) => {
+          const r1 = m.status === 'pending' || m.status === 'running'
+            ? { ...m.rounds[0], status: 'failed' as const, error: `等待已达总上限（${capLabel}，仍在运行、未被取消）`, endedAt: now }
+            : m.rounds[0]
+          const nextRounds = record.plannedRounds === 2
+            ? [r1, { round: 2 as const, status: 'skipped' as const, error: '首轮等待触顶，跳过次轮', startedAt: now, endedAt: now }]
+            : [r1]
+          if (m.status !== 'pending' && m.status !== 'running') {
+            return { ...m, rounds: nextRounds }
+          }
+          return {
+            ...m,
+            status: 'failed' as const,
+            error: capError,
+            rounds: nextRounds
+          }
+        })
+      })
+      this.persistExisting(record)
+    } else if (round1Exit === 'inactive' && !this.cancelledIds.has(councilId) && !this.disposed) {
+      waitInterrupted = true
+      const now = Date.now()
+      const errText = !isParentAlive()
+        ? '父任务运行已切换，脑内会议第 1 轮停止等待（仍在运行的参会任务未被取消）'
+        : '脑内会议第 1 轮等待被外部监测释放，仍有参会任务未确认终态（未被取消）'
+      setRecord({
+        ...record,
+        error: errText,
         updatedAt: now,
         members: record.members.map((m) => {
           if (m.status !== 'pending' && m.status !== 'running') return m
           return {
             ...m,
-            status: 'failed',
-            error: '脑内会议第 1 轮执行超时',
-            rounds: m.rounds.map((r) => (r.round === 1 ? { ...r, status: 'failed', error: '执行超时', endedAt: now } : r))
+            status: 'failed' as const,
+            error: errText,
+            rounds: m.rounds.map((r) => (r.round === 1 ? { ...r, status: 'failed' as const, error: errText, endedAt: now } : r))
           }
         })
-      }
-      this.ports.store.upsert(record)
-      this.emitUpdate(record)
+      })
+      this.persistExisting(record)
     }
 
-    if (this.cancelledIds.has(councilId)) {
+    if (this.cancelledIds.has(councilId) || this.disposed) {
       const now = Date.now()
-      record = {
+      setRecord({
         ...record,
         status: 'cancelled',
         updatedAt: now,
         endedAt: now,
+        ...(this.disposed && !this.cancelledIds.has(councilId) ? { error: '应用关闭导致脑内会议停止等待' } : {}),
         members: record.members.map((m) => ({
           ...m,
           status: m.status === 'pending' || m.status === 'running' ? 'cancelled' : m.status,
           rounds: m.rounds.map((r) => (r.status === 'running' ? { ...r, status: 'cancelled', endedAt: now } : r))
         }))
-      }
-    } else if (record.plannedRounds === 2) {
-      // ---- 第 2 轮：首轮产出 >= 2 位有效观点时发起并行交叉质询 ----
+      })
+    } else if (!round1Capped && !waitInterrupted && isParentAlive() && !this.deletedIds.has(councilId) && record.plannedRounds === 2) {
+      // ---- 第 2 轮：首轮产出 >= 2 位有效观点时发起并行交叉质询（推进前复验父运行有效） ----
       const round1Peers = record.members
         .filter((m) => m.status === 'done' && (m.rounds[0]?.response?.trim() ?? '') !== '')
         .map((m) => ({
@@ -673,7 +990,7 @@ export class InnerCouncilService {
 
       if (round1Peers.length >= 2) {
         const round2Start = Date.now()
-        record = {
+        setRecord({
           ...record,
           currentRound: 2,
           updatedAt: round2Start,
@@ -697,92 +1014,187 @@ export class InnerCouncilService {
               rounds: [m.rounds[0], { round: 2, status: 'running', startedAt: round2Start }]
             }
           })
-        }
-        this.ports.store.upsert(record)
-        this.emitUpdate(record)
+        })
+        this.persistExisting(record)
 
         const targets = record.members.filter((m) => m.rounds[1]?.status === 'running')
-        await Promise.all(
-          targets.map(async (member) => {
-            const peers = round1Peers
-              .filter((p) => p.id !== member.id)
-              .map((p) => ({ name: p.name, text: p.text }))
-            const prompt2 = councilRound2Prompt({
-              topic: record.topic,
-              memberName: member.name,
-              peerStatements: peers
-            })
-            let outcome: { ok: boolean; error?: string; finalText?: string }
-            try {
-              outcome = await this.ports.followUpTask(member.taskId, prompt2, { collectFinal: true })
-            } catch (err) {
-              outcome = { ok: false, error: err instanceof Error ? err.message : String(err) }
-            }
-            const endAt = Date.now()
-            const cancelled = this.cancelledIds.has(councilId)
-            record = {
-              ...record,
-              updatedAt: endAt,
-              members: record.members.map((m) => {
-                if (m.id !== member.id) return m
-                const r1 = m.rounds[0]
-                if (cancelled) {
-                  return {
-                    ...m,
-                    status: 'cancelled',
-                    rounds: [r1, { ...m.rounds[1], status: 'cancelled', endedAt: endAt }]
+        if (targets.length) {
+          let round2Closed = false
+          const round2CapMs = this.resolveTotalCapMs(false)
+          const round2Abort = this.registerWaitAbort(councilId)
+          let round2Snapshot: MonitorSnapshot | undefined
+          const round2Promise = Promise.all(
+            targets.map(async (member) => {
+              const peers = round1Peers
+                .filter((p) => p.id !== member.id)
+                .map((p) => ({ name: p.name, text: p.text }))
+              const prompt2 = councilRound2Prompt({
+                topic: record.topic,
+                memberName: member.name,
+                peerStatements: peers
+              })
+              let outcome: { ok: boolean; error?: string; finalText?: string }
+              try {
+                outcome = await this.ports.followUpTask(member.taskId, prompt2, { collectFinal: true })
+              } catch (err) {
+                outcome = { ok: false, error: err instanceof Error ? err.message : String(err) }
+              }
+              if (round2Closed || this.deletedIds.has(councilId) || !isParentAlive()) return
+              const endAt = Date.now()
+              const cancelled = this.cancelledIds.has(councilId) || this.disposed
+              setRecord({
+                ...record,
+                updatedAt: endAt,
+                members: record.members.map((m) => {
+                  if (m.id !== member.id) return m
+                  const r1 = m.rounds[0]
+                  if (cancelled) {
+                    return {
+                      ...m,
+                      status: 'cancelled',
+                      rounds: [r1, { ...m.rounds[1], status: 'cancelled', endedAt: endAt }]
+                    }
                   }
-                }
-                if (outcome.ok) {
+                  if (outcome.ok) {
+                    return {
+                      ...m,
+                      status: 'done',
+                      rounds: [r1, { ...m.rounds[1], status: 'done', response: clampForStore(outcome.finalText) ?? '', endedAt: endAt }]
+                    }
+                  }
+                  // 第 1 轮已经完成时，第 2 轮失败只标记第 2 轮失败，不丢弃第 1 轮已有观点
                   return {
                     ...m,
                     status: 'done',
-                    rounds: [r1, { ...m.rounds[1], status: 'done', response: clampForStore(outcome.finalText) ?? '', endedAt: endAt }]
+                    error: outcome.error || '第 2 轮交叉质询失败',
+                    rounds: [r1, { ...m.rounds[1], status: 'failed', error: outcome.error || '第 2 轮交叉质询失败', endedAt: endAt }]
                   }
-                }
-                // 第 1 轮已经完成时，第 2 轮失败只标记第 2 轮失败，不丢弃第 1 轮已有观点
+                })
+              })
+              this.persistExisting(record)
+            })
+          )
+          let round2Wait: Awaited<ReturnType<typeof waitForChildPromise<void[]>>>
+          try {
+            round2Wait = await waitForChildPromise(
+              round2Promise,
+              {
+                active: () => isParentAlive() && !this.cancelledIds.has(councilId) && !this.deletedIds.has(councilId)
+              },
+              {
+                pollMs: this.pollIntervalMs,
+                totalCapMs: round2CapMs,
+                clock: this.ports.clock,
+                signal: round2Abort.controller.signal,
+                onMonitorEnd: (snap) => { round2Snapshot = snap },
+                ...(this.ports.monitorManager ? {
+                  monitor: {
+                    manager: this.ports.monitorManager,
+                    identity: { taskId: record.parentTaskId, ...(record.parentRunId ? { runId: record.parentRunId } : {}) },
+                    targetId: `council:${councilId}:r2`
+                  }
+                } : {})
+              }
+            )
+          } finally {
+            round2Closed = true
+            round2Abort.dispose()
+          }
+          if (round2Wait.exit === 'settled' && round2Wait.hasError) {
+            // 第 2 轮聚合异常（如某成员更新回调抛错导致 Promise.all 拒绝）：
+            // 保留已有观点、把所有尚未完结的第 2 轮收口为 failed（绝不标 done、绝不遗留 running、绝不取消成员）。
+            waitInterrupted = true
+            const now = Date.now()
+            const errMsg = round2Wait.error instanceof Error ? round2Wait.error.message : String(round2Wait.error ?? '未知错误')
+            const errText = `脑内会议第 2 轮执行异常（${errMsg}），未完成成员结果尚未确认（未被取消）`
+            setRecord({
+              ...record,
+              error: errText,
+              updatedAt: now,
+              members: record.members.map((m) => {
+                if (m.rounds[1]?.status !== 'running') return m
                 return {
                   ...m,
-                  status: 'done',
-                  error: outcome.error || '第 2 轮交叉质询失败',
-                  rounds: [r1, { ...m.rounds[1], status: 'failed', error: outcome.error || '第 2 轮交叉质询失败', endedAt: endAt }]
+                  status: 'failed' as const,
+                  error: errText,
+                  rounds: [m.rounds[0], { ...m.rounds[1], status: 'failed' as const, error: errText, endedAt: now }]
                 }
               })
+            })
+            try { this.persistExisting(record) } catch {}
+          } else if (round2Wait.exit === 'capped' && !this.cancelledIds.has(councilId) && !this.disposed) {
+            // I07：第 2 轮等待触顶绝不取消仍在运行的参会任务，亦绝不伪造成功结果
+            round2Capped = true
+            const capLabel = formatCapLabel(round2CapMs)
+            if (isParentAlive() && !this.deletedIds.has(councilId)) {
+              this.emitCappedMonitorEvent(record.parentTaskId, round2Snapshot ?? round2Wait.snapshot, record.topic, capLabel, 2, record.parentRunId)
             }
-            this.ports.store.upsert(record)
-            this.emitUpdate(record)
-          })
-        )
+            const now = Date.now()
+            const capError = `脑内会议第 2 轮等待已达总上限（${capLabel}），参会任务仍在运行、未被取消，结果尚未确认`
+            setRecord({
+              ...record,
+              error: capError,
+              updatedAt: now,
+              members: record.members.map((m) => {
+                if (m.rounds[1]?.status !== 'running') return m
+                return {
+                  ...m,
+                  status: 'failed' as const,
+                  error: capError,
+                  rounds: [m.rounds[0], { ...m.rounds[1], status: 'failed' as const, error: `等待已达总上限（${capLabel}，仍在运行、未被取消）`, endedAt: now }]
+                }
+              })
+            })
+            this.persistExisting(record)
+          } else if (round2Wait.exit === 'inactive') {
+            const now = Date.now()
+            if (this.cancelledIds.has(councilId) || this.disposed) {
+              setRecord({
+                ...record,
+                status: 'cancelled',
+                updatedAt: now,
+                endedAt: now,
+                ...(this.disposed && !this.cancelledIds.has(councilId) ? { error: '应用关闭导致脑内会议停止等待' } : {}),
+                members: record.members.map((m) => ({
+                  ...m,
+                  status: m.status === 'pending' || m.status === 'running' ? 'cancelled' : m.status,
+                  rounds: m.rounds.map((r) => (r.status === 'running' ? { ...r, status: 'cancelled', endedAt: now } : r))
+                }))
+              })
+            } else {
+              waitInterrupted = true
+              const errText = !isParentAlive()
+                ? '父任务运行已切换，脑内会议第 2 轮停止等待（仍在运行的参会任务未被取消）'
+                : '脑内会议第 2 轮等待被外部监测释放，仍有参会任务未确认终态（未被取消）'
+              setRecord({
+                ...record,
+                error: errText,
+                updatedAt: now,
+                members: record.members.map((m) => {
+                  if (m.rounds[1]?.status !== 'running') return m
+                  return {
+                    ...m,
+                    status: 'failed' as const,
+                    error: errText,
+                    rounds: [m.rounds[0], { ...m.rounds[1], status: 'failed' as const, error: errText, endedAt: now }]
+                  }
+                })
+              })
+            }
+          }
+        }
       }
     }
 
     const finalAt = Date.now()
-    const hasCancelled = this.cancelledIds.has(councilId)
+    const hasCancelled = this.cancelledIds.has(councilId) || this.disposed
+    const cappedOrInterrupted = round1Capped || round2Capped || waitInterrupted
     const hasAnySuccess = record.members.some((m) => m.rounds.some((r) => r.status === 'done' && (r.response?.trim() ?? '') !== ''))
       || record.members.some((m) => m.status === 'done')
-    const finalStatus: InnerCouncilRecord['status'] = hasCancelled ? 'cancelled' : hasAnySuccess ? 'done' : 'failed'
+    // I07：等待触顶或被外部释放时绝不标为 done（保留已产出观点于纪要，但整体状态如实落 failed）
+    const finalStatus: 'done' | 'failed' | 'cancelled' = hasCancelled ? 'cancelled' : cappedOrInterrupted ? 'failed' : hasAnySuccess ? 'done' : 'failed'
 
-    const team = this.ports.getAgents()
-    const parentTask = this.ports.taskStore.get(record.parentTaskId)
-    const leaderAgent = record.leaderAgentId ? team.find((a) => a.id === record.leaderAgentId) : undefined
-    const canDispatchWorker = !!leaderAgent?.subordinates?.length && (parentTask?.backend.toLowerCase() ?? '') !== 'dsh'
-
-    const summaryText = innerCouncilFeedback({
-      councilId: record.id,
-      topic: record.topic,
-      plannedRounds: record.plannedRounds,
-      status: finalStatus,
-      canDispatchWorker,
-      members: record.members.map((m) => ({
-        name: m.name,
-        backend: m.backend,
-        status: m.status,
-        round1: clampForFeedback(m.rounds[0]?.response),
-        round2: clampForFeedback(m.rounds[1]?.response),
-        ...(m.error ? { error: escapeProtocolLiterals(m.error) } : {})
-      }))
-    })
-
+    const summaryText = this.buildSummaryText(record, finalStatus)
     const finalized: InnerCouncilRecord = {
       ...record,
       status: finalStatus,
@@ -791,8 +1203,7 @@ export class InnerCouncilService {
       endedAt: finalAt,
       ...(finalStatus === 'failed' && !record.error ? { error: '所有参会者均未产出有效意见' } : {})
     }
-    this.ports.store.upsert(finalized)
-    this.emitUpdate(finalized)
+    this.persistExisting(finalized)
     return finalized
   }
 }

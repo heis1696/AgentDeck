@@ -608,7 +608,7 @@ console.log('--- container projection failure cannot skip member termination ---
     ]
   })
   meetingStore.update(meeting.id, { ownsIssue: true, containerTaskId: container.id })
-  store.update(container.id, { meetingId: meeting.id, meetingTaskRole: 'container' })
+  store.update(container.id, { meetingId: meeting.id, meetingTaskRole: 'container', parked: true })
   cfg.turnGates.alpha = defer()
   const started = controller.start(meeting.id)
   await waitFor(() => store.list().some((t) => t.meetingId === meeting.id && t.status === 'running'), 'member execution in flight')

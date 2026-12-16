@@ -247,7 +247,8 @@ export function migrateTaskRecord(raw: unknown, sourceVersion = 0, now = Date.no
   if (!isTaskStatus(out.status)) out.status = 'queued'
   if (typeof out.manualStartConfirmedAt !== 'number' || !Number.isFinite(out.manualStartConfirmedAt) || out.manualStartConfirmedAt <= 0) delete out.manualStartConfirmedAt
   if (typeof out.delegateSourceRunId !== 'string' || !out.delegateSourceRunId) delete out.delegateSourceRunId
-  if (typeof out.delegateDeliveredAt !== 'number' || !Number.isFinite(out.delegateDeliveredAt) || out.delegateDeliveredAt <= 0) delete out.delegateDeliveredAt
+  if (typeof out.delegateDeliveredAt !== 'number' || !Number.isFinite(out.delegateDeliveredAt) || out.delegateDeliveredAt <= 0
+    || out.status === 'queued' || out.status === 'running') delete out.delegateDeliveredAt
   if (Array.isArray(out.delegateRejections)) {
     out.delegateRejections = out.delegateRejections.filter((entry): entry is { runId: string; reason: string; key?: string; deliveredAt?: number } =>
       isJsonObject(entry) && typeof entry.runId === 'string' && !!entry.runId && typeof entry.reason === 'string' && !!entry.reason)

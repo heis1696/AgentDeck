@@ -14,7 +14,8 @@ import {
   type MonitorClock,
   type MonitorExit,
   type MonitorHandle,
-  type MonitorIdentity
+  type MonitorIdentity,
+  type MonitorSnapshot
 } from './monitor'
 
 /**
@@ -61,7 +62,30 @@ export interface ChildWaitTuning {
   heartbeatMs?: number
   /** 确定性假时钟注入（仅用于未传外部 manager 时的局部管理器） */
   clock?: MonitorClock
+  /** 外部中止信号（取消/关机时立刻释放等待，不需等下一轮 pollMs；且遵守 I14 调用方失活优先序） */
+  signal?: AbortSignal
+  /** 监测结束时的冻结快照回调（仅在外部 manager 处于 enforce 或未传外部 manager 时触发，shadow/off 静默跳过） */
+  onMonitorEnd?: (snapshot: MonitorSnapshot) => void
   monitor?: ChildWaitMonitorBinding
+}
+
+export interface ChildPromiseWaitSpec<T> {
+  /** 调用方归属/会话是否仍有效 */
+  active: () => boolean
+  /** 将正常返回值映射为目标终态结果（默认 succeeded） */
+  outcomeOf?: (value: T) => 'succeeded' | 'failed'
+  /** 进入等待回调 1，任意出口归零回调 0（至多一次） */
+  onWaiting?: (live: number) => void
+  /** 节流心跳 */
+  onHeartbeat?: (info: { elapsedMs: number }) => void
+}
+
+export interface ChildPromiseWaitResult<T> {
+  exit: 'settled' | 'capped' | 'inactive'
+  value?: T
+  error?: unknown
+  hasError?: boolean
+  snapshot?: MonitorSnapshot
 }
 
 export const CHILD_WAIT_POLL_MS = 500
@@ -85,6 +109,7 @@ export async function waitForChildTasks(spec: ChildWaitSpec, tuning: ChildWaitTu
 
   const external = tuning.monitor?.manager
   const useExternal = !!external && external.modeFor('child-task') === 'enforce'
+  const allowMonitorEnd = !external || useExternal
   const manager = useExternal
     ? external
     : new MonitorManager({
@@ -105,6 +130,7 @@ export async function waitForChildTasks(spec: ChildWaitSpec, tuning: ChildWaitTu
   let hasCallbackError = false
   let callbackError: unknown
   let handle: MonitorHandle | undefined
+  let onAbort: (() => void) | undefined
   const captureError = (error: unknown) => {
     if (hasCallbackError) return
     hasCallbackError = true
@@ -119,6 +145,13 @@ export async function waitForChildTasks(spec: ChildWaitSpec, tuning: ChildWaitTu
     } else {
       spec.onWaiting?.(0)
     }
+  }
+  const emitMonitorEnd = () => {
+    if (!allowMonitorEnd || !tuning.onMonitorEnd || !handle) return
+    if (external && external.modeFor('child-task') !== 'enforce') return
+    const snap = handle.snapshot()
+    if (!snap.end) return
+    try { tuning.onMonitorEnd(snap) } catch {}
   }
 
   const summarizeSettled = (ids: string[]): { outcome: 'succeeded' | 'failed' | 'lost'; targetRunId?: string } => {
@@ -137,7 +170,7 @@ export async function waitForChildTasks(spec: ChildWaitSpec, tuning: ChildWaitTu
     if (hasCallbackError) return { callerActive: false }
     try {
       // 入口与每轮轮询同一裁决顺序：inactive → settled → woken → capped（入口不查 wakeIf，与既有契约一致）
-      if (!spec.active()) return { callerActive: false }
+      if (tuning.signal?.aborted || !spec.active()) return { callerActive: false }
       const ids = spec.ids()
       const live = ids.flatMap((id) => {
         const task = spec.get(id)
@@ -208,20 +241,206 @@ export async function waitForChildTasks(spec: ChildWaitSpec, tuning: ChildWaitTu
     if (useExternal) tuning.monitor?.onOpened?.(handle.monitorId)
     // 入口即 inactive 或全部终态：不进入等待、不回调 onWaiting（保持契约）
     const initial = handle.snapshot().end
-    if (initial) return mapMonitorExit(initial.exit)
+    if (initial) {
+      emitMonitorEnd()
+      return mapMonitorExit(initial.exit)
+    }
+    if (tuning.signal) {
+      onAbort = () => handle?.release('user-stop')
+      if (tuning.signal.aborted) onAbort()
+      else tuning.signal.addEventListener('abort', onAbort, { once: true })
+    }
     enteredWait = true
     // H4：调用首次 onWaiting(liveCount) 前即登记归零责任，即使首次 onWaiting 部分生效后抛错也保证 finally 归槽
     waitingNotified = true
     spec.onWaiting?.(liveCount)
     const end = await handle.ended
     if (hasCallbackError) throw callbackError
+    emitMonitorEnd()
     return mapMonitorExit(end.exit)
   } catch (error) {
     exitingWithError = true
     throw error
   } finally {
+    if (onAbort && tuning.signal) tuning.signal.removeEventListener('abort', onAbort)
     handle.release('disposed')
     releaseWaitingOnce(exitingWithError)
     if (ownedLocal) manager.dispose('disposed')
+  }
+}
+
+/** 统一异步子任务 Promise 等待原语（咨询/脑内会议续轮与等待协调共用）：
+ *  共享 MonitorManager('child-task')、waitTotalCapMs() 总上限、AbortSignal 立即释放与 I13/I14 优先级，
+ *  触顶只返回 capped，绝不取消仍在运行的底层任务，亦不伪造成功结果。 */
+export async function waitForChildPromise<T>(
+  promise: Promise<T>,
+  spec: ChildPromiseWaitSpec<T>,
+  tuning: ChildWaitTuning = {}
+): Promise<ChildPromiseWaitResult<T>> {
+  const finiteOr = (value: number | undefined, fallback: number): number => (value !== undefined && Number.isFinite(value) ? value : fallback)
+  const pollMs = Math.max(1, finiteOr(tuning.pollMs, CHILD_WAIT_POLL_MS))
+  const totalCapMs = Math.max(0, finiteOr(tuning.totalCapMs, waitTotalCapMs()))
+  const heartbeatMs = Math.max(pollMs, finiteOr(tuning.heartbeatMs, CHILD_WAIT_HEARTBEAT_MS))
+
+  const external = tuning.monitor?.manager
+  const useExternal = !!external && external.modeFor('child-task') === 'enforce'
+  const allowMonitorEnd = !external || useExternal
+  const manager = useExternal
+    ? external
+    : new MonitorManager({
+        clock: tuning.clock ?? createSystemMonitorClock(),
+        hostInstanceId: 'child-wait',
+        mode: { default: 'enforce' }
+      })
+  const ownedLocal = !useExternal
+  const attempt = ++waitAttempt
+  const identity: MonitorIdentity = tuning.monitor?.identity ?? { taskId: `child-wait-promise:${attempt}` }
+  const targetId = tuning.monitor?.targetId ?? `child-wait-promise:${attempt}`
+  const targetRunId = tuning.monitor?.targetRunId
+
+  let promiseSettled = false
+  let settledValue: T | undefined
+  let promiseError: unknown
+  let hasPromiseError = false
+  let settledOutcome: 'succeeded' | 'failed' = 'succeeded'
+  let waitingNotified = false
+  let waitingReleased = false
+  let hasCallbackError = false
+  let callbackError: unknown
+  let handle: MonitorHandle | undefined
+  let onAbort: (() => void) | undefined
+  let disposedLocal = false
+
+  const captureError = (error: unknown) => {
+    if (hasCallbackError) return
+    hasCallbackError = true
+    callbackError = error
+    handle?.release('disposed')
+  }
+  const releasePromiseWaitOnce = (suppressThrow = false) => {
+    if (!waitingNotified || waitingReleased) return
+    waitingReleased = true
+    if (suppressThrow) {
+      try { spec.onWaiting?.(0) } catch {}
+    } else {
+      spec.onWaiting?.(0)
+    }
+  }
+  const captureSnapshot = (): MonitorSnapshot | undefined => {
+    if (!allowMonitorEnd || !handle) return undefined
+    if (external && external.modeFor('child-task') !== 'enforce') return undefined
+    const snap = handle.snapshot()
+    if (snap.end && tuning.onMonitorEnd) {
+      try { tuning.onMonitorEnd(snap) } catch {}
+    }
+    return snap
+  }
+
+  // 预先挂载完成监听：既能 0ms 微任务唤醒，又能吸收触顶/取消后的迟到 rejection 防止 unhandledRejection
+  void promise.then(
+    (value) => {
+      promiseSettled = true
+      settledValue = value
+      try {
+        settledOutcome = spec.outcomeOf ? spec.outcomeOf(value) : 'succeeded'
+      } catch {
+        settledOutcome = 'succeeded'
+      }
+      if (handle && !disposedLocal) manager.settleTarget(handle.monitorId, settledOutcome, targetRunId)
+    },
+    (error) => {
+      promiseSettled = true
+      hasPromiseError = true
+      promiseError = error
+      settledOutcome = 'failed'
+      if (handle && !disposedLocal) manager.settleTarget(handle.monitorId, 'failed', targetRunId)
+    }
+  )
+
+  const read = () => {
+    if (hasCallbackError) return { callerActive: false }
+    try {
+      if (tuning.signal?.aborted || !spec.active()) return { callerActive: false }
+      if (promiseSettled) {
+        return { callerActive: true, settled: true, outcome: settledOutcome, ...(targetRunId !== undefined ? { targetRunId } : {}) }
+      }
+      return { callerActive: true, settled: false, outcome: 'running' as const, ...(targetRunId !== undefined ? { targetRunId } : {}) }
+    } catch (error) {
+      captureError(error)
+      return { callerActive: false }
+    }
+  }
+
+  handle = manager.open({
+    kind: 'child-task',
+    identity,
+    target: { type: 'child-task', id: targetId, attempt, ...(tuning.monitor?.targetRunId ? { runId: tuning.monitor.targetRunId } : {}) },
+    ownerToken: tuning.monitor?.ownerToken,
+    waitsOn: tuning.monitor?.waitsOn,
+    deliveryObligation: tuning.monitor?.deliveryObligation,
+    ...(totalCapMs === 0 ? { deferInitialBudgets: true } : {}),
+    authority: 'owner',
+    budgets: {
+      totalMs: totalCapMs,
+      pollMs,
+      ...(spec.onHeartbeat ? { heartbeatMs } : {})
+    },
+    read,
+    onHeartbeat: spec.onHeartbeat
+      ? (snap) => {
+          try {
+            spec.onHeartbeat?.({
+              elapsedMs: Math.max(0, (snap.lastReportedAt ?? snap.startedAt) - snap.startedAt)
+            })
+          } catch (error) {
+            captureError(error)
+          }
+        }
+      : undefined
+  })
+  if (!handle) {
+    if (ownedLocal) { disposedLocal = true; manager.dispose('disposed') }
+    if (hasCallbackError) throw callbackError
+    return { exit: 'inactive' }
+  }
+
+  let exitingWithError = false
+  try {
+    if (hasCallbackError) throw callbackError
+    if (useExternal) tuning.monitor?.onOpened?.(handle.monitorId)
+    const initial = handle.snapshot().end
+    if (initial) {
+      const snapshot = captureSnapshot()
+      const mapped = mapMonitorExit(initial.exit)
+      return {
+        exit: mapped === 'settled' ? 'settled' : mapped === 'capped' ? 'capped' : 'inactive',
+        ...(mapped === 'settled' ? (hasPromiseError ? { hasError: true, error: promiseError } : { value: settledValue }) : {}),
+        ...(snapshot ? { snapshot } : {})
+      }
+    }
+    if (tuning.signal) {
+      onAbort = () => handle?.release('user-stop')
+      if (tuning.signal.aborted) onAbort()
+      else tuning.signal.addEventListener('abort', onAbort, { once: true })
+    }
+    waitingNotified = true
+    spec.onWaiting?.(1)
+    const end = await handle.ended
+    if (hasCallbackError) throw callbackError
+    const snapshot = captureSnapshot()
+    const mapped = mapMonitorExit(end.exit)
+    return {
+      exit: mapped === 'settled' ? 'settled' : mapped === 'capped' ? 'capped' : 'inactive',
+      ...(mapped === 'settled' ? (hasPromiseError ? { hasError: true, error: promiseError } : { value: settledValue }) : {}),
+      ...(snapshot ? { snapshot } : {})
+    }
+  } catch (error) {
+    exitingWithError = true
+    throw error
+  } finally {
+    if (onAbort && tuning.signal) tuning.signal.removeEventListener('abort', onAbort)
+    handle.release('disposed')
+    releasePromiseWaitOnce(exitingWithError)
+    if (ownedLocal) { disposedLocal = true; manager.dispose('disposed') }
   }
 }

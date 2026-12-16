@@ -30,6 +30,8 @@ export interface DelegateLedgerPorts {
   spawnDelegateChild(taskId: string, call: DelegateCall): Promise<Task | null>
   /** 同父任务的现存子单快照（reserveWorkerIndex 的编号下限来源） */
   listChildTasks(parentTaskId: string): Task[]
+  /** 可选：检查子单是否仍挂有待触发自动重试（failed + 重试退避中不算终局，严禁盖送达戳） */
+  hasPendingRetry?(taskId: string): boolean
 }
 
 export class DelegateLedger {
@@ -331,13 +333,36 @@ export class DelegateLedger {
     this.acknowledgeDelegateRejections(taskId, expectedRunId, list.length)
     return list
   }
-  acknowledgeDelegateReceipts(taskId: string, runId: string | undefined, childIds: readonly string[]): void {
+  acknowledgeDelegateReceipts(
+    taskId: string,
+    runId: string | undefined,
+    childIds: readonly string[],
+    expectedByChild?: ReadonlyMap<string, TaskExpectation>
+  ): void {
     if (!runId || this.ports.claimOf(taskId)?.runId !== runId) return
     for (const childId of childIds) {
       const child = this.ports.taskOf(childId)
-      if (child?.parentTaskId === taskId && child.delegateSourceRunId === runId && !child.delegateDeliveredAt) {
-        this.ports.updateIf(childId, { runId: child.runId }, { delegateDeliveredAt: Date.now() })
+      if (!child || child.parentTaskId !== taskId || child.delegateSourceRunId !== runId || child.delegateDeliveredAt) continue
+      // §11.2 / §17.2：永远只给确实终局且不再挂自动重试的子单运行盖送达戳，严禁给在途（queued/running/重试退避）盖戳
+      const settled = child.status === 'done' || child.status === 'cancelled'
+        || (child.status === 'failed' && !this.ports.hasPendingRetry?.(childId))
+      if (!settled) continue
+      if (expectedByChild) {
+        const provided = expectedByChild.get(childId)
+        if (!provided) continue
+        const expectedStatus = provided.status
+        if (expectedStatus !== 'done' && expectedStatus !== 'failed' && expectedStatus !== 'cancelled') continue
+        this.ports.updateIf(childId, provided, { delegateDeliveredAt: Date.now() })
+        continue
       }
+      const strictExpected: TaskExpectation = {
+        status: child.status,
+        runId: child.runId,
+        executionOwner: child.executionOwner,
+        attempt: child.attempt,
+        endedAt: child.endedAt
+      }
+      this.ports.updateIf(childId, strictExpected, { delegateDeliveredAt: Date.now() })
     }
   }
   /** 逐条 text 事件增量扫描：闭合一个 <delegate to="...">...</delegate> 即提前建单 */

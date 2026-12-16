@@ -1,9 +1,17 @@
-import type { RunTrigger, Task } from '../shared/types'
+import type { RunTrigger, Task, TaskEvent } from '../shared/types'
 import type { AgentLike } from './delegate'
 import type { TaskCreateInput, TaskService } from './task-service'
 import type { TaskStore } from './store'
 import { officeSessionPrompt } from './prompts/meeting'
 import { isCaptainLike } from './prompts/delegation'
+import { waitForChildTasks } from './execution/child-wait'
+import { waitTotalCapMs } from './execution/wait-policy'
+import type { MonitorClock, MonitorManager, MonitorSnapshot } from './execution/monitor'
+import { projectMonitorSnapshotToEvent } from './execution/monitor-events'
+
+function formatCapLabel(capMs: number): string {
+  return capMs < 120_000 ? `${Math.max(1, Math.round(capMs / 1000))} 秒` : `${Math.round(capMs / 60_000)} 分钟`
+}
 
 /** 旧办公室会话的键前缀（仅用于识别与迁移历史单，不作运行期建键） */
 export const OFFICE_TASK_KEY_PREFIX = 'office_'
@@ -100,7 +108,12 @@ export interface AgentSessionRegistryOptions {
   /** Override the first-turn prompt in tests or a host-specific integration. */
   officePrompt?: (agent: AgentLike) => string
   waitPollMs?: number
+  /** 可选显式总上限覆盖（测试/调参用）；缺省走统一等待总上限 waitTotalCapMs()，不再写死 10 分钟 */
   waitTimeoutMs?: number
+  monitorManager?: MonitorManager
+  clock?: MonitorClock
+  hasPendingRetry?: (taskId: string) => boolean
+  emitMonitorEvent?: (taskId: string, event: Omit<TaskEvent, 'seq'>, expectedRunId?: string) => void
 }
 
 /**
@@ -115,8 +128,13 @@ export class AgentSessionRegistry {
   private readonly getAgents: () => AgentLike[]
   private readonly officePrompt: (agent: AgentLike) => string
   private readonly waitPollMs: number
-  private readonly waitTimeoutMs: number
+  private readonly waitTimeoutMsOverride?: number
+  private readonly monitorManager?: MonitorManager
+  private readonly clock?: MonitorClock
+  private readonly hasPendingRetry?: (taskId: string) => boolean
+  private readonly emitMonitorEvent?: (taskId: string, event: Omit<TaskEvent, 'seq'>, expectedRunId?: string) => void
   private readonly locks = new Map<string, Promise<void>>()
+  private readonly activeWaits = new Set<AbortController>()
   private disposed = false
 
   constructor(options: AgentSessionRegistryOptions) {
@@ -127,7 +145,13 @@ export class AgentSessionRegistry {
     // 身份（定位 + 人设）由 runner 的 buildAgentPrompt 统一注入，引导正文只说明会话用途，不重复拼人设
     this.officePrompt = options.officePrompt ?? ((agent) => officeSessionPrompt(agent.name))
     this.waitPollMs = Math.max(5, options.waitPollMs ?? 100)
-    this.waitTimeoutMs = Math.max(this.waitPollMs, options.waitTimeoutMs ?? 10 * 60 * 1000)
+    this.waitTimeoutMsOverride = options.waitTimeoutMs !== undefined && Number.isFinite(options.waitTimeoutMs) && options.waitTimeoutMs > 0
+      ? Math.max(this.waitPollMs, options.waitTimeoutMs)
+      : undefined
+    this.monitorManager = options.monitorManager
+    this.clock = options.clock
+    this.hasPendingRetry = options.hasPendingRetry
+    this.emitMonitorEvent = options.emitMonitorEvent
   }
 
   /** 身份核验：这张记录是否确实是该队长的**共享办公室**会话。
@@ -271,11 +295,12 @@ export class AgentSessionRegistry {
       }
     }
 
-    // 首回合没建立过会话的终态任务（bootstrap 在 sessionId 落库前失败/被取消）：
+    // 首回合没建立过会话的真正终态任务（bootstrap 在 sessionId 落库前失败/被取消，且不再挂自动重试退避）：
     // followUp 会以「无会话可恢复」拒绝，这张会话单就永久废了——会议重试永远起不来。
-    // 终态且无 sessionId 时重新引导既有任务（同一任务身份、新会话）；有 sessionId 的
+    // 真正终态且无 sessionId 时重新引导既有任务（同一任务身份、新会话）；仍在自动重试退避的
+    // failed 单绝不绕过退避清 runId 重入队，直接进入统一等待出口等待重试收敛；有 sessionId 的
     // 终态单照旧走续聊，绝不走这条重建路径。
-    const needsBootstrap = (task.status === 'done' || task.status === 'failed' || task.status === 'cancelled') && !task.sessionId
+    const needsBootstrap = this.isBootstrapSettled(task) && !task.sessionId
     if (task.status === 'queued' || needsBootstrap) {
       throwIfAborted(signal, `会话操作已取消（${agent.name}）`)
       if (needsBootstrap) {
@@ -334,7 +359,12 @@ export class AgentSessionRegistry {
 
   officeTask(agentId: string): Task | null { return this.get(agentId) }
   pendingTurns(agentId: string): number { return this.locks.has(agentId) ? 1 : 0 }
-  dispose() { this.disposed = true; this.locks.clear() }
+  dispose() {
+    this.disposed = true
+    for (const controller of [...this.activeWaits]) controller.abort()
+    this.activeWaits.clear()
+    this.locks.clear()
+  }
 
   /** Resolve a displayed team name/backend/id to an office session target.
    *  受理条件与 buildDelegationBlock 的「可咨询的队长」名单一致：排除发起人本人**与其直属队员**。
@@ -388,15 +418,91 @@ export class AgentSessionRegistry {
     return agent
   }
 
+  private isBootstrapSettled(task: Task): boolean {
+    return task.status === 'done' || task.status === 'cancelled'
+      || (task.status === 'failed' && !this.hasPendingRetry?.(task.id))
+  }
+
+  /** 统一首回合等待出口（M5）：走 child-wait / MonitorManager('child-task') / waitTotalCapMs()，
+   *  撤除固定 10 分钟截止；触顶绝不取消仍在运行的会话任务、绝不伪造成功，AbortSignal / dispose 立刻释放。 */
   private async waitForTerminal(taskId: string, signal?: AbortSignal): Promise<Task> {
-    const deadline = Date.now() + this.waitTimeoutMs
-    for (;;) {
+    if (this.disposed) throw new Error('办公室会话注册表已关闭')
+    throwIfAborted(signal, `会话首回合等待已取消: ${taskId}`)
+    const capMs = Math.max(this.waitPollMs, this.waitTimeoutMsOverride ?? waitTotalCapMs())
+    const waitAbort = new AbortController()
+    this.activeWaits.add(waitAbort)
+    const forwardAbort = () => waitAbort.abort()
+    if (signal) {
+      if (signal.aborted) waitAbort.abort()
+      else signal.addEventListener('abort', forwardAbort, { once: true })
+    }
+    let settledSnapshot: Task | undefined
+    let endSnapshot: MonitorSnapshot | undefined
+    // M1：锁定本次等待对应的运行身份（首帧未分配 runId 时仅在首次观测到运行期 runId 锁存一次），
+    // 触顶时核验 liveTask.runId === observedRunId，绝不把旧等待的触顶事件写到已切换的新运行上；
+    // 首次读盘置于 try 内，确保 EIO 抛错时 finally 仍清理 activeWaits 与 abort 监听。
+    let observedRunId: string | undefined
+    try {
+      observedRunId = this.store.get(taskId)?.runId
+      const exit = await waitForChildTasks(
+        {
+          ids: () => [taskId],
+          get: (id) => {
+            const t = this.store.get(id)
+            if (observedRunId === undefined && t?.runId) observedRunId = t.runId
+            return t
+          },
+          isSettled: (task) => {
+            const settled = this.isBootstrapSettled(task)
+            if (settled) settledSnapshot = { ...task }
+            return settled
+          },
+          active: () => !this.disposed && !signal?.aborted
+        },
+        {
+          pollMs: this.waitPollMs,
+          totalCapMs: capMs,
+          clock: this.clock,
+          signal: waitAbort.signal,
+          onMonitorEnd: (snap) => { endSnapshot = snap },
+          ...(this.monitorManager ? {
+            monitor: {
+              manager: this.monitorManager,
+              identity: { taskId },
+              targetId: `office-bootstrap:${taskId}`
+            }
+          } : {})
+        }
+      )
       throwIfAborted(signal, `会话首回合等待已取消: ${taskId}`)
-      const task = this.store.get(taskId)
+      if (this.disposed) throw new Error('办公室会话注册表已关闭')
+      if (exit === 'capped') {
+        const capLabel = formatCapLabel(capMs)
+        const modeAllowsEvent = !this.monitorManager || this.monitorManager.modeFor('child-task') === 'enforce'
+        const liveTask = this.store.get(taskId)
+        const sameRun = liveTask?.runId === observedRunId
+        if (modeAllowsEvent && sameRun && this.emitMonitorEvent && endSnapshot?.end?.exit === 'capped') {
+          try {
+            const event = projectMonitorSnapshotToEvent(
+              endSnapshot,
+              'ended',
+              `等待办公室首回合已达总上限（${capLabel}），会话任务 ${taskId} 仍在运行、未被取消`,
+              { label: `办公室首回合 · ${taskId}` }
+            )
+            this.emitMonitorEvent(taskId, event, observedRunId)
+          } catch {}
+        }
+        throw new Error(`办公室首回合等待已达总上限（${capLabel}），会话任务 ${taskId} 仍在运行、未被取消`)
+      }
+      if (exit === 'inactive') {
+        throw new Error(`会话首回合等待已中止: ${taskId}`)
+      }
+      const task = settledSnapshot ?? this.store.get(taskId)
       if (!task) throw new Error(`办公室任务已消失: ${taskId}`)
-      if (task.status === 'done' || task.status === 'failed' || task.status === 'cancelled') return task
-      if (Date.now() >= deadline) throw new Error(`办公室首回合超时: ${taskId}`)
-      await new Promise((resolve) => setTimeout(resolve, this.waitPollMs))
+      return task
+    } finally {
+      if (signal) signal.removeEventListener('abort', forwardAbort)
+      this.activeWaits.delete(waitAbort)
     }
   }
 

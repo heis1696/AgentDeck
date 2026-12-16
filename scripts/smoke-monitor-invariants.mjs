@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -2331,7 +2333,9 @@ try {
         name: `mutate-${id}`,
         setup(builder) {
           builder.onLoad({ filter: /[.]ts$/ }, async (args) => {
-            if (path.basename(args.path) !== fileName) return undefined
+            const norm = args.path.replace(/\\/g, '/')
+            const matched = fileName.includes('/') ? norm.endsWith(`/${fileName}`) : path.basename(args.path) === fileName
+            if (!matched) return undefined
             const src = (await readFile(args.path, 'utf8')).replace(/\r\n/g, '\n')
             const parts = src.split(find)
             if (parts.length !== 2) throw new Error(`变异过期: ${id} (${parts.length - 1} matches in ${fileName})`)
@@ -5493,6 +5497,2778 @@ try {
         try { await runM4Round3Closure(TaskRunner, zcodeMod.createZcodeBackend, claudeMod, agyMod, bgWaitMonMod, mutObs, clean) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
         assert.equal(msg.includes('R3-H1-ReadEio 违例'), true, `m4-read-throw-reuses-stale-eval expected R3-H1-ReadEio failure, got: ${msg}`)
         console.log('MUTATION m4-read-throw-reuses-stale-eval -> m4-r3-redteam-closure')
+      }
+
+      // ===== M5 业务层等待与送达确认（§5.5 / §11.2 / §11.4 / §13 M5 / §17.2）：运行路径回归 + 12 项真实源码变异红证 =====
+      {
+      const consultOut = path.join(temp, 'm5-consult-service.cjs')
+      const councilOut = path.join(temp, 'm5-inner-council.cjs')
+      const sessionsOut = path.join(temp, 'm5-agent-sessions.cjs')
+      const ledgerOut = path.join(temp, 'm5-delegate-ledger.cjs')
+      const delegateOut = path.join(temp, 'm5-delegate.cjs')
+      const childWaitOut = path.join(temp, 'm5-child-wait.cjs')
+      const mcpServerOut = path.join(temp, 'm5-mcp-server.cjs')
+      const autoMergeOut = path.join(temp, 'm5-auto-merge.cjs')
+      await Promise.all([
+        build({ entryPoints: [path.resolve('src/main/consult-service.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: consultOut, logLevel: 'silent' }),
+        build({ entryPoints: [path.resolve('src/main/inner-council.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: councilOut, logLevel: 'silent' }),
+        build({ entryPoints: [path.resolve('src/main/agent-sessions.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: sessionsOut, logLevel: 'silent' }),
+        build({ entryPoints: [path.resolve('src/main/execution/delegate-ledger.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: ledgerOut, logLevel: 'silent' }),
+        build({ entryPoints: [path.resolve('src/main/delegate.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: delegateOut, logLevel: 'silent' }),
+        build({ entryPoints: [path.resolve('src/main/execution/child-wait.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: childWaitOut, logLevel: 'silent' }),
+        build({ entryPoints: [path.resolve('src/main/mcp-delegation-server.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: mcpServerOut, logLevel: 'silent' }),
+        build({ entryPoints: [path.resolve('src/main/auto-merge.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: autoMergeOut, logLevel: 'silent' })
+      ])
+      const consultMod = (await import(pathToFileURL(consultOut).href)).default
+      const councilMod = (await import(pathToFileURL(councilOut).href)).default
+      const sessionsMod = (await import(pathToFileURL(sessionsOut).href)).default
+      const ledgerMod = (await import(pathToFileURL(ledgerOut).href)).default
+      const delegateMod = (await import(pathToFileURL(delegateOut).href)).default
+      const childWaitMod = (await import(pathToFileURL(childWaitOut).href)).default
+      const mcpServerMod = (await import(pathToFileURL(mcpServerOut).href)).default
+      const autoMergeMod = (await import(pathToFileURL(autoMergeOut).href)).default
+      const flushMicrotasks = async (n = 12) => {
+        for (let i = 0; i < n; i++) await Promise.resolve()
+      }
+
+      // M5-1：咨询（ConsultService）统一等待出口——撤除 10 分钟硬截止、触顶零取消零假成功 + kind:'monitor'、调用方失活/续轮触顶/关机闭环
+      const runM5ConsultUnifiedWait = async (ConsultMod) => {
+        const prevCap = process.env.AGENTDECK_BG_WAIT_CAP_MS
+        delete process.env.AGENTDECK_BG_WAIT_CAP_MS
+        const dir = await mkdtemp(path.join(temp, 'm5-consult-'))
+        try {
+          const store = new TaskStore(dir)
+          const parent = store.create({ title: 'consult-parent', prompt: 'p', workdir: '', backend: 'mock', agentId: 'lead' })
+          store.update(parent.id, { status: 'running', runId: 'run_parent_1' })
+          const team = [
+            { id: 'lead', name: 'Lead', backend: 'mock', consultants: ['spec'] },
+            { id: 'spec', name: 'Spec', backend: 'mock', sharedWorkspace: true }
+          ]
+          // 1a) 超过 10 分钟（15 分钟）仍正常等待不误杀，第 16 分钟完成后正常拿回真实结果
+          {
+            const clock = clean.createManualMonitorClock()
+            const mgr = new clean.MonitorManager({ clock, hostInstanceId: 'm5-consult-a', mode: { default: 'off', kinds: { 'child-task': 'enforce' } } })
+            const cancelled = []
+            let createdChildId = ''
+            const cStore = new ConsultMod.ConsultStore(path.join(dir, 'c-15m'))
+            const svc = new ConsultMod.ConsultService({
+              store: cStore,
+              taskStore: store,
+              getAgents: () => team,
+              createConsultTask: (input) => {
+                const t = store.create({ ...input, status: 'running' })
+                store.update(t.id, { status: 'running', runId: 'run_c_15m', sessionId: 'sess_c_15m' })
+                createdChildId = t.id
+                return store.get(t.id)
+              },
+              enqueueTask: () => {},
+              followUpTask: async () => ({ ok: true, finalText: 'unused' }),
+              cancelTask: async (id) => { cancelled.push(id) },
+              supportsResume: () => true,
+              pollIntervalMs: 1000,
+              monitorManager: mgr,
+              clock
+            })
+            let resolved = false
+            const batchPromise = svc.executeBatch({
+              sourceTaskId: parent.id,
+              sourceRunId: 'run_parent_1',
+              sourceAgentId: 'lead',
+              isCallerActive: () => true,
+              consultMode: 'auto',
+              calls: [{ to: 'Spec', prompt: 'deep review' }]
+            }).then((ans) => { resolved = true; return ans })
+            await flushMicrotasks()
+            assert.ok(createdChildId, 'consult child task created')
+            assert.equal(mgr.isIdle(), false, 'consult wait active on host MonitorManager')
+            // 推进 15 分钟（900_000ms > 旧 10 分钟固定上限）：绝不得超时或取消
+            clock.advance(15 * 60 * 1000)
+            await flushMicrotasks()
+            assert.equal(resolved, false, 'M5-Consult-No10m 违例：活跃咨询超过 10 分钟仍必须继续等待，不得被 10 分钟硬截止打断')
+            assert.equal(cancelled.length, 0, 'M5-Consult-No10m 违例：超过 10 分钟不得取消在跑咨询子单')
+            // 第 16 分钟子单真实完成
+            store.update(createdChildId, { status: 'done', result: 'DEEP_CONSULT_ANSWER_16M', endedAt: Date.now() })
+            clock.advance(1000)
+            await flushMicrotasks()
+            const answers = await batchPromise
+            assert.equal(answers.length, 1)
+            assert.equal(answers[0].skipped, undefined)
+            assert.equal(answers[0].text.includes('DEEP_CONSULT_ANSWER_16M'), true, '16 分钟后完成的咨询必须返回真实答复')
+            assert.equal(cancelled.length, 0)
+            assert.equal(mgr.isIdle(), true, 'M5-Consult-Slot 违例：咨询结束后必须释放监测占位')
+            mgr.dispose('shutdown')
+          }
+          // 1b) 触顶（4 小时总上限）：绝不取消子单、绝不伪造 done、落 kind:'monitor' 结束事件、释放占位
+          {
+            const clock = clean.createManualMonitorClock()
+            const mgr = new clean.MonitorManager({ clock, hostInstanceId: 'm5-consult-cap', mode: { default: 'off', kinds: { 'child-task': 'enforce' } } })
+            const cancelled = []
+            const emitted = []
+            let createdChildId = ''
+            const cStore = new ConsultMod.ConsultStore(path.join(dir, 'c-cap'))
+            const svc = new ConsultMod.ConsultService({
+              store: cStore,
+              taskStore: store,
+              getAgents: () => team,
+              createConsultTask: (input) => {
+                const t = store.create({ ...input })
+                store.update(t.id, { status: 'running', runId: 'run_c_cap', sessionId: 'sess_c_cap' })
+                createdChildId = t.id
+                return store.get(t.id)
+              },
+              enqueueTask: () => {},
+              followUpTask: async () => new Promise(() => {}),
+              cancelTask: async (id) => { cancelled.push(id) },
+              supportsResume: () => true,
+              pollIntervalMs: 1000,
+              monitorManager: mgr,
+              clock,
+              emitMonitorEvent: (tid, ev) => emitted.push({ tid, ev })
+            })
+            const batchPromise = svc.executeBatch({
+              sourceTaskId: parent.id,
+              sourceRunId: 'run_parent_1',
+              sourceAgentId: 'lead',
+              isCallerActive: () => true,
+              consultMode: 'auto',
+              calls: [{ to: 'Spec', prompt: 'very slow consult' }]
+            })
+            await flushMicrotasks()
+            clock.advance(4 * 60 * 60 * 1000)
+            await flushMicrotasks()
+            const answers = await batchPromise
+            assert.equal(cancelled.length, 0, 'M5-Consult-Cap-NoKill 违例：咨询等待触顶绝不得取消仍在运行的子单')
+            assert.equal(store.get(createdChildId)?.status, 'running', 'M5-Consult-Cap-NoKill 违例：触顶后咨询子单必须仍保持 running')
+            const rec = cStore.list(parent.id)[0]
+            assert.equal(rec?.status, 'failed', 'M5-Consult-Cap-NoFakeDone 违例：触顶咨询绝不得标为 done')
+            assert.equal(rec?.rounds[0]?.status, 'failed', 'M5-Consult-Cap-NoFakeDone 违例：触顶咨询轮次绝不得标为 done')
+            assert.equal(rec?.rounds[0]?.answer, undefined, 'M5-Consult-Cap-NoFakeDone 违例：触顶咨询绝不得伪造答复')
+            assert.equal(answers[0]?.skipped, true)
+            assert.equal(answers[0]?.text.includes('未被取消'), true)
+            assert.equal(emitted.length, 1, '触顶必须发射 1 条结构化 kind:monitor 事件')
+            const mData = sharedTypesMod.extractMonitorEventData(emitted[0].ev)
+            assert.ok(mData && mData.monitorKind === 'child-task' && mData.phase === 'ended' && mData.exit === 'capped' && mData.reasonCode === 'total-cap' && mData.endedBy === 'manager' && mData.targetOutcome === 'running', 'kind:monitor 载荷必须严格符合 §10/§11.4 契约')
+            assert.equal(mgr.isIdle(), true, '触顶退出后 MonitorManager 必须空闲')
+            // 1c) 第 2 轮续聊同样走统一等待出口：15 分钟不中断，触顶零取消零假成功
+            const cStore2 = new ConsultMod.ConsultStore(path.join(dir, 'c-r2'))
+            const seedChild = store.create({ title: 'r2-child', prompt: 'p', workdir: '', backend: 'mock', parentTaskId: parent.id })
+            store.update(seedChild.id, { status: 'done', sessionId: 'sess_r2', result: 'R1_OK' })
+            cStore2.upsert({
+              id: 'cns_r2_cap',
+              parentTaskId: parent.id,
+              sourceAgentName: 'Lead',
+              targetAgentId: 'spec',
+              targetAgentName: 'Spec',
+              targetBackend: 'mock',
+              targetColor: '#0ea5e9',
+              status: 'done',
+              childTaskId: seedChild.id,
+              rounds: [{ round: 1, question: 'q1', answer: 'R1_OK', status: 'done', startedAt: 1, endedAt: 2 }],
+              createdAt: 1,
+              updatedAt: 2,
+              endedAt: 2
+            })
+            const emitted2 = []
+            const svc2 = new ConsultMod.ConsultService({
+              store: cStore2,
+              taskStore: store,
+              getAgents: () => team,
+              createConsultTask: () => seedChild,
+              enqueueTask: () => {},
+              followUpTask: () => new Promise(() => {}),
+              cancelTask: async (id) => { cancelled.push(id) },
+              supportsResume: () => true,
+              pollIntervalMs: 1000,
+              monitorManager: mgr,
+              clock,
+              emitMonitorEvent: (tid, ev) => emitted2.push({ tid, ev })
+            })
+            let r2Done = false
+            const r2Promise = svc2.executeBatch({
+              sourceTaskId: parent.id,
+              sourceRunId: 'run_parent_1',
+              sourceAgentId: 'lead',
+              isCallerActive: () => true,
+              consultMode: 'auto',
+              calls: [{ to: 'Spec', consultId: 'cns_r2_cap', prompt: 'round 2 hang' }]
+            }).then((r) => { r2Done = true; return r })
+            await flushMicrotasks()
+            clock.advance(15 * 60 * 1000)
+            await flushMicrotasks()
+            assert.equal(r2Done, false, 'M5-Consult-No10m 违例：第 2 轮续聊超过 10 分钟仍不得被硬截止打断')
+            clock.advance(4 * 60 * 60 * 1000)
+            await flushMicrotasks()
+            const r2Ans = await r2Promise
+            assert.equal(cancelled.length, 0, 'M5-Consult-Cap-NoKill 违例：续聊触顶绝不得取消子单')
+            assert.equal(r2Ans[0]?.skipped, true)
+            assert.equal(cStore2.get('cns_r2_cap')?.rounds[1]?.status, 'failed', 'M5-Consult-Cap-NoFakeDone 违例：续聊触顶第 2 轮绝不得标为 done')
+            assert.equal(emitted2.length, 1)
+            assert.equal(mgr.isIdle(), true)
+            // 1d) 调用方失活（isCallerActive=false）：不取消子单、不伪造 done、立即释放监测
+            let active = true
+            let inactiveChildId = ''
+            const cStore3 = new ConsultMod.ConsultStore(path.join(dir, 'c-inactive'))
+            const svc3 = new ConsultMod.ConsultService({
+              store: cStore3,
+              taskStore: store,
+              getAgents: () => team,
+              createConsultTask: (input) => {
+                const t = store.create({ ...input })
+                store.update(t.id, { status: 'running', runId: 'run_c_inact' })
+                inactiveChildId = t.id
+                return store.get(t.id)
+              },
+              enqueueTask: () => {},
+              followUpTask: async () => ({ ok: true, finalText: '' }),
+              cancelTask: async (id) => { cancelled.push(id) },
+              supportsResume: () => true,
+              pollIntervalMs: 500,
+              monitorManager: mgr,
+              clock
+            })
+            const inactPromise = svc3.executeBatch({
+              sourceTaskId: parent.id,
+              sourceRunId: 'run_parent_1',
+              sourceAgentId: 'lead',
+              isCallerActive: () => active,
+              consultMode: 'auto',
+              calls: [{ to: 'Spec', prompt: 'caller goes inactive' }]
+            })
+            await flushMicrotasks()
+            active = false
+            clock.advance(500)
+            await flushMicrotasks()
+            const inactAns = await inactPromise
+            assert.equal(cancelled.length, 0, '调用方失活（非用户显式取消）不得直接取消子单')
+            assert.equal(store.get(inactiveChildId)?.status, 'running')
+            assert.equal(inactAns[0]?.skipped, true)
+            assert.equal(cStore3.list(parent.id)[0]?.status, 'cancelled')
+            assert.equal(mgr.isIdle(), true)
+            mgr.dispose('shutdown')
+          }
+        } finally {
+          if (prevCap === undefined) delete process.env.AGENTDECK_BG_WAIT_CAP_MS
+          else process.env.AGENTDECK_BG_WAIT_CAP_MS = prevCap
+          await rm(dir, { recursive: true, force: true }).catch(() => {})
+        }
+      }
+
+      // M5-2：脑内会议（InnerCouncilService）统一等待出口——撤除 10 分钟硬截止、第 1/2 轮触顶零取消零假成功 + kind:'monitor'、awaitCouncil 优先级与关机释放
+      const runM5CouncilUnifiedWait = async (CouncilMod) => {
+        const prevCap = process.env.AGENTDECK_BG_WAIT_CAP_MS
+        delete process.env.AGENTDECK_BG_WAIT_CAP_MS
+        const dir = await mkdtemp(path.join(temp, 'm5-council-'))
+        try {
+          const store = new TaskStore(dir)
+          const parent = store.create({ title: 'council-parent', prompt: 'p', workdir: '', backend: 'claude', agentId: 'lead' })
+          store.update(parent.id, { status: 'running', runId: 'run_council_p1' })
+          const team = [{ id: 'lead', name: 'Lead', backend: 'claude', subordinates: ['w1'] }]
+          // 2a) 第 1 轮超过 10 分钟（15 分钟）仍继续等待，第 16 分钟完成后正常收尾 done
+          {
+            const clock = clean.createManualMonitorClock()
+            const mgr = new clean.MonitorManager({ clock, hostInstanceId: 'm5-council-a', mode: { default: 'off', kinds: { 'child-task': 'enforce' } } })
+            const cancelled = []
+            const cStore = new CouncilMod.InnerCouncilStore(path.join(dir, 'cl-15m'))
+            const svc = new CouncilMod.InnerCouncilService({
+              store: cStore,
+              taskStore: store,
+              getAgents: () => team,
+              listBackends: () => ['mock', 'claude'],
+              createCouncilMemberTask: (input) => {
+                const t = store.create(input)
+                store.update(t.id, { status: 'running', runId: `run_${t.id}`, sessionId: `sess_${t.id}` })
+                return store.get(t.id)
+              },
+              enqueueTask: () => {},
+              followUpTask: async () => ({ ok: true, finalText: 'r2' }),
+              cancelTask: async (id) => { cancelled.push(id) },
+              supportsResume: () => true,
+              pollIntervalMs: 1000,
+              monitorManager: mgr,
+              clock
+            })
+            const started = svc.startCouncil({
+              parentTaskId: parent.id,
+              parentRunId: 'run_council_p1',
+              request: { topic: 'long analysis', rounds: 1, members: [{ name: 'A', prompt: 'pA' }, { name: 'B', prompt: 'pB' }] }
+            })
+            assert.equal(started.ok, true)
+            let awaited = false
+            const awaitP = svc.awaitCouncil(started.council.id, () => true).then((r) => { awaited = true; return r })
+            await flushMicrotasks()
+            assert.equal(mgr.isIdle(), false)
+            clock.advance(15 * 60 * 1000)
+            await flushMicrotasks()
+            assert.equal(awaited, false, 'M5-Council-No10m 违例：脑内会议第 1 轮超过 10 分钟仍必须继续等待')
+            assert.equal(cancelled.length, 0, 'M5-Council-No10m 违例：超过 10 分钟不得取消参会成员任务')
+            for (const m of started.council.members) {
+              store.update(m.taskId, { status: 'done', result: `OPINION_${m.name}`, endedAt: Date.now() })
+            }
+            clock.advance(1000)
+            await flushMicrotasks()
+            const rec = await awaitP
+            assert.equal(rec?.status, 'done')
+            assert.equal(rec?.summaryText?.includes('OPINION_A') && rec?.summaryText?.includes('OPINION_B'), true)
+            assert.equal(cancelled.length, 0)
+            assert.equal(mgr.isIdle(), true)
+            mgr.dispose('shutdown')
+          }
+          // 2b) 第 1 轮触顶（成员 A 已完成、成员 B 仍在运行）：绝不取消 B、会议整体绝不标 done、保留 A 观点、落 kind:'monitor'
+          {
+            const clock = clean.createManualMonitorClock()
+            const mgr = new clean.MonitorManager({ clock, hostInstanceId: 'm5-council-cap', mode: { default: 'off', kinds: { 'child-task': 'enforce' } } })
+            const cancelled = []
+            const emitted = []
+            const cStore = new CouncilMod.InnerCouncilStore(path.join(dir, 'cl-cap'))
+            const svc = new CouncilMod.InnerCouncilService({
+              store: cStore,
+              taskStore: store,
+              getAgents: () => team,
+              listBackends: () => ['mock', 'claude'],
+              createCouncilMemberTask: (input) => {
+                const t = store.create(input)
+                store.update(t.id, { status: 'running', runId: `run_${t.id}`, sessionId: `sess_${t.id}` })
+                return store.get(t.id)
+              },
+              enqueueTask: () => {},
+              followUpTask: async () => ({ ok: true, finalText: 'should-not-run' }),
+              cancelTask: async (id) => { cancelled.push(id) },
+              supportsResume: () => true,
+              pollIntervalMs: 1000,
+              monitorManager: mgr,
+              clock,
+              emitMonitorEvent: (tid, ev) => emitted.push({ tid, ev })
+            })
+            const started = svc.startCouncil({
+              parentTaskId: parent.id,
+              parentRunId: 'run_council_p1',
+              request: { topic: 'partial cap', rounds: 2, members: [{ name: 'A', prompt: 'pA' }, { name: 'B', prompt: 'pB' }] }
+            })
+            assert.equal(started.ok, true)
+            const awaitP = svc.awaitCouncil(started.council.id, () => true)
+            await flushMicrotasks()
+            const [mA, mB] = started.council.members
+            store.update(mA.taskId, { status: 'done', result: 'MEMBER_A_REAL_OPINION', endedAt: Date.now() })
+            clock.advance(4 * 60 * 60 * 1000)
+            await flushMicrotasks()
+            const rec = await awaitP
+            assert.equal(cancelled.length, 0, 'M5-Council-Cap-NoKill 违例：脑内会议第 1 轮触顶绝不得取消仍在运行的参会任务')
+            assert.equal(store.get(mB.taskId)?.status, 'running', 'M5-Council-Cap-NoKill 违例：未完成参会任务 B 必须保持 running')
+            assert.equal(rec?.status, 'failed', 'M5-Council-Cap-NoFakeDone 违例：触顶脑内会议即便已有部分成员产出也绝不得标为 done')
+            assert.equal(rec?.members.find((m) => m.name === 'B')?.status, 'failed')
+            assert.equal(rec?.members.find((m) => m.name === 'B')?.rounds[1]?.status, 'skipped')
+            assert.equal(rec?.summaryText?.includes('MEMBER_A_REAL_OPINION'), true, '已完成成员 A 的真实观点仍须保留在纪要中')
+            assert.equal(emitted.length, 1, '触顶必须发射 1 条 kind:monitor 事件')
+            const mData = sharedTypesMod.extractMonitorEventData(emitted[0].ev)
+            assert.ok(mData && mData.monitorKind === 'child-task' && mData.exit === 'capped' && mData.reasonCode === 'total-cap' && mData.targetOutcome === 'running')
+            assert.equal(mgr.isIdle(), true)
+            mgr.dispose('shutdown')
+          }
+          // 2c) 第 2 轮触顶：绝不取消成员任务、不标 done、迟到 resolve 不覆盖已落盘记录
+          {
+            const clock = clean.createManualMonitorClock()
+            const mgr = new clean.MonitorManager({ clock, hostInstanceId: 'm5-council-r2cap', mode: { default: 'off', kinds: { 'child-task': 'enforce' } } })
+            const cancelled = []
+            const emitted = []
+            const r2Resolvers = []
+            const cStore = new CouncilMod.InnerCouncilStore(path.join(dir, 'cl-r2cap'))
+            const svc = new CouncilMod.InnerCouncilService({
+              store: cStore,
+              taskStore: store,
+              getAgents: () => team,
+              listBackends: () => ['mock', 'claude'],
+              createCouncilMemberTask: (input) => {
+                const t = store.create(input)
+                store.update(t.id, { status: 'done', runId: `run_${t.id}`, sessionId: `sess_${t.id}`, result: `R1_${input.council.memberName}`, endedAt: Date.now() })
+                return store.get(t.id)
+              },
+              enqueueTask: () => {},
+              followUpTask: () => new Promise((resolve) => { r2Resolvers.push(resolve) }),
+              cancelTask: async (id) => { cancelled.push(id) },
+              supportsResume: () => true,
+              pollIntervalMs: 1000,
+              monitorManager: mgr,
+              clock,
+              emitMonitorEvent: (tid, ev) => emitted.push({ tid, ev })
+            })
+            const started = svc.startCouncil({
+              parentTaskId: parent.id,
+              parentRunId: 'run_council_p1',
+              request: { topic: 'r2 cap', rounds: 2, members: [{ name: 'A', prompt: 'pA' }, { name: 'B', prompt: 'pB' }] }
+            })
+            const awaitP = svc.awaitCouncil(started.council.id, () => true)
+            await flushMicrotasks()
+            assert.equal(r2Resolvers.length, 2, '第 2 轮应并发向 2 位成员发起续聊')
+            clock.advance(4 * 60 * 60 * 1000)
+            await flushMicrotasks()
+            const rec = await awaitP
+            assert.equal(cancelled.length, 0, '第 2 轮触顶绝不得取消成员任务')
+            assert.equal(rec?.status, 'failed', '第 2 轮触顶整体绝不得标为 done')
+            assert.equal(emitted.length, 1)
+            // 迟到 resolve 不得覆写已封口的会议记录
+            for (const res of r2Resolvers) res({ ok: true, finalText: 'LATE_R2_SHOULD_NOT_OVERWRITE' })
+            await flushMicrotasks()
+            assert.equal(cStore.get(started.council.id)?.status, 'failed')
+            assert.equal(cStore.get(started.council.id)?.members.some((m) => m.rounds[1]?.response?.includes('LATE_R2')), false)
+            assert.equal(mgr.isIdle(), true)
+            mgr.dispose('shutdown')
+          }
+          // 2d) shutdown() 立刻释放等待且不取消成员任务；用户手动 cancelCouncil 时活跃父仍拿到已中止纪要
+          {
+            const clock = clean.createManualMonitorClock()
+            const mgr = new clean.MonitorManager({ clock, hostInstanceId: 'm5-council-life', mode: { default: 'off', kinds: { 'child-task': 'enforce' } } })
+            const cancelled = []
+            const cStore = new CouncilMod.InnerCouncilStore(path.join(dir, 'cl-life'))
+            const svc = new CouncilMod.InnerCouncilService({
+              store: cStore,
+              taskStore: store,
+              getAgents: () => team,
+              listBackends: () => ['mock', 'claude'],
+              createCouncilMemberTask: (input) => {
+                const t = store.create(input)
+                store.update(t.id, { status: 'running', runId: `run_${t.id}` })
+                return store.get(t.id)
+              },
+              enqueueTask: () => {},
+              followUpTask: async () => ({ ok: true, finalText: '' }),
+              cancelTask: async (id) => { cancelled.push(id); store.update(id, { status: 'cancelled', endedAt: Date.now() }) },
+              supportsResume: () => true,
+              pollIntervalMs: 1000,
+              monitorManager: mgr,
+              clock
+            })
+            const c1 = svc.startCouncil({ parentTaskId: parent.id, parentRunId: 'run_council_p1', request: { topic: 'manual cancel', rounds: 1, members: [{ name: 'X', prompt: 'pX' }] } })
+            const await1 = svc.awaitCouncil(c1.council.id, () => true)
+            await flushMicrotasks()
+            await svc.cancelCouncil(c1.council.id)
+            await flushMicrotasks()
+            const rec1 = await await1
+            assert.equal(rec1?.status, 'cancelled', '用户手动 cancelCouncil 时活跃父任务应立即收到 cancelled 会议纪要')
+            assert.equal(mgr.isIdle(), true)
+            const c2 = svc.startCouncil({ parentTaskId: parent.id, parentRunId: 'run_council_p1', request: { topic: 'shutdown release', rounds: 1, members: [{ name: 'Y', prompt: 'pY' }] } })
+            const await2 = svc.awaitCouncil(c2.council.id, () => true)
+            await flushMicrotasks()
+            const cancelsBeforeShutdown = cancelled.length
+            svc.shutdown()
+            await flushMicrotasks()
+            const rec2 = await await2
+            assert.equal(rec2, null, 'shutdown() 必须立即释放 awaitCouncil')
+            assert.equal(cancelled.length, cancelsBeforeShutdown, 'shutdown() 不得通过 cancelTask 强杀任务')
+            assert.equal(mgr.isIdle(), true)
+            mgr.dispose('shutdown')
+          }
+        } finally {
+          if (prevCap === undefined) delete process.env.AGENTDECK_BG_WAIT_CAP_MS
+          else process.env.AGENTDECK_BG_WAIT_CAP_MS = prevCap
+          await rm(dir, { recursive: true, force: true }).catch(() => {})
+        }
+      }
+
+      // M5-3：办公室/会议会话（AgentSessionRegistry）统一等待出口——撤除 10 分钟硬截止、触顶零取消 + 锁释放 + kind:'monitor'、shadow 零正式事件
+      const runM5OfficeUnifiedWait = async (SessionsMod) => {
+        const prevCap = process.env.AGENTDECK_BG_WAIT_CAP_MS
+        delete process.env.AGENTDECK_BG_WAIT_CAP_MS
+        const dir = await mkdtemp(path.join(temp, 'm5-office-'))
+        try {
+          const store = new TaskStore(dir)
+          const service = new TaskService({ store })
+          const agents = [{ id: 'cap1', name: 'Cap1', backend: 'claude', role: '队长' }]
+          // 3a) 默认省略 waitTimeoutMs：15 分钟不超时，16 分钟完成后正常返回
+          {
+            const clock = clean.createManualMonitorClock()
+            const mgr = new clean.MonitorManager({ clock, hostInstanceId: 'm5-office-a', mode: { default: 'off', kinds: { 'child-task': 'enforce' } } })
+            let bootTaskId = ''
+            const reg = new SessionsMod.AgentSessionRegistry({
+              store,
+              taskService: service,
+              runner: {
+                enqueue: (t) => { bootTaskId = t.id; store.update(t.id, { status: 'running', runId: 'run_off_1' }) },
+                followUp: async () => ({ ok: true, finalText: 'ok' })
+              },
+              getAgents: () => agents,
+              waitPollMs: 1000,
+              monitorManager: mgr,
+              clock
+            })
+            let settled = false
+            let rejectedErr = null
+            const p = reg.ensure('cap1', { meetingId: 'mtg_15m' }).then(
+              (t) => { settled = true; return t },
+              (e) => { settled = true; rejectedErr = e; return null }
+            )
+            await flushMicrotasks()
+            assert.ok(bootTaskId)
+            assert.equal(mgr.isIdle(), false)
+            clock.advance(15 * 60 * 1000)
+            await flushMicrotasks()
+            assert.equal(settled, false, `M5-Office-No10m 违例：办公室/会议首回合超过 10 分钟仍必须继续等待，不得被 10 分钟硬截止打断（err=${rejectedErr?.message ?? 'none'}）`)
+            store.update(bootTaskId, { status: 'done', sessionId: 'sess_off_1', endedAt: Date.now() })
+            clock.advance(1000)
+            await flushMicrotasks()
+            const task = await p
+            assert.equal(rejectedErr, null)
+            assert.equal(task?.status, 'done')
+            assert.equal(mgr.isIdle(), true)
+            mgr.dispose('shutdown')
+          }
+          // 3b) 触顶（4 小时）：不取消任务、发射 kind:'monitor'、释放锁与监测器
+          {
+            const clock = clean.createManualMonitorClock()
+            const mgr = new clean.MonitorManager({ clock, hostInstanceId: 'm5-office-cap', mode: { default: 'off', kinds: { 'child-task': 'enforce' } } })
+            const emitted = []
+            let bootTaskId = ''
+            const reg = new SessionsMod.AgentSessionRegistry({
+              store,
+              taskService: service,
+              runner: {
+                enqueue: (t) => { bootTaskId = t.id; store.update(t.id, { status: 'running', runId: 'run_off_cap' }) },
+                followUp: async () => ({ ok: true, finalText: 'after-cap-ok' })
+              },
+              getAgents: () => agents,
+              waitPollMs: 1000,
+              monitorManager: mgr,
+              clock,
+              emitMonitorEvent: (tid, ev) => emitted.push({ tid, ev })
+            })
+            let errMsg = ''
+            const p = reg.followUp('cap1', 'hello', { meetingId: 'mtg_cap' }).catch((e) => { errMsg = e instanceof Error ? e.message : String(e) })
+            await flushMicrotasks()
+            clock.advance(4 * 60 * 60 * 1000)
+            await flushMicrotasks()
+            await p
+            assert.equal(errMsg.includes('总上限') && errMsg.includes('未被取消'), true, `办公室首回合触顶文案应如实告知未取消，实得：${errMsg}`)
+            assert.equal(store.get(bootTaskId)?.status, 'running', '办公室触顶绝不得取消仍在运行的会话任务')
+            assert.equal(emitted.length, 1, '办公室触顶必须发射 1 条 kind:monitor 事件')
+            const mData = sharedTypesMod.extractMonitorEventData(emitted[0].ev)
+            assert.ok(mData && mData.monitorKind === 'child-task' && mData.exit === 'capped' && mData.reasonCode === 'total-cap')
+            assert.equal(mgr.isIdle(), true, '触顶后 MonitorManager 必须释放')
+            // 验证锁已释放：完成后再次 followUp 立即成功
+            store.update(bootTaskId, { status: 'done', sessionId: 'sess_off_cap', endedAt: Date.now() })
+            const next = await reg.followUp('cap1', 'after', { meetingId: 'mtg_cap' })
+            assert.equal(next.ok && next.finalText === 'after-cap-ok', true, '触顶后会话锁必须已释放，后续 followUp 可正常进入')
+            mgr.dispose('shutdown')
+          }
+          // 3c) shadow 模式下触顶绝不发射正式 kind:'monitor' 事件（§9 约束），且 dispose() 立即释放等待
+          {
+            const clock = clean.createManualMonitorClock()
+            const shadowMgr = new clean.MonitorManager({ clock, hostInstanceId: 'm5-office-shadow', mode: { default: 'shadow' } })
+            const emitted = []
+            const reg = new SessionsMod.AgentSessionRegistry({
+              store,
+              taskService: service,
+              runner: {
+                enqueue: (t) => { store.update(t.id, { status: 'running', runId: 'run_off_shadow' }) },
+                followUp: async () => ({ ok: true, finalText: 'ok' })
+              },
+              getAgents: () => agents,
+              waitPollMs: 1000,
+              monitorManager: shadowMgr,
+              clock,
+              emitMonitorEvent: (tid, ev) => emitted.push({ tid, ev })
+            })
+            let shadowErr = ''
+            const p = reg.ensure('cap1', { meetingId: 'mtg_shadow' }).catch((e) => { shadowErr = e instanceof Error ? e.message : String(e) })
+            await flushMicrotasks()
+            clock.advance(4 * 60 * 60 * 1000)
+            await flushMicrotasks()
+            await p
+            assert.equal(shadowErr.includes('总上限'), true)
+            assert.equal(emitted.length, 0, 'M5-Office-Shadow-Event 违例：shadow 模式下绝不得写入任何正式 kind:monitor 事件')
+            // dispose() 立即释放等待
+            let dispErr = ''
+            const p2 = reg.ensure('cap1', { meetingId: 'mtg_dispose' }).catch((e) => { dispErr = e instanceof Error ? e.message : String(e) })
+            await flushMicrotasks()
+            reg.dispose()
+            await flushMicrotasks()
+            await p2
+            assert.equal(dispErr.includes('关闭'), true, 'dispose() 必须立即释放等待中的办公室首回合')
+            shadowMgr.dispose('shutdown')
+          }
+        } finally {
+          if (prevCap === undefined) delete process.env.AGENTDECK_BG_WAIT_CAP_MS
+          else process.env.AGENTDECK_BG_WAIT_CAP_MS = prevCap
+          await rm(dir, { recursive: true, force: true }).catch(() => {})
+        }
+      }
+
+      // M5-4：真实 TaskRunner + ConsultService / InnerCouncilService 端到端闭环（触顶释放 suspended 与槽位、kind:'monitor' 落盘且零误杀）
+      const runM5RunnerBusinessWaitE2E = async (RunnerCtor, ConsultMod, CouncilMod) => {
+        const dir = await mkdtemp(path.join(temp, 'm5-runner-biz-'))
+        try {
+          const store = new TaskStore(dir)
+          const service = new TaskService({ store })
+          const team = [
+            { id: 'lead', name: 'Lead', backend: 'mock', role: '领队', subordinates: ['worker'], consultants: ['spec'] },
+            { id: 'spec', name: 'Spec', backend: 'mock', role: '顾问', sharedWorkspace: true },
+            { id: 'worker', name: 'Worker', backend: 'mock', role: '队员' }
+          ]
+          const leaderReplies = []
+          const mockBackend = {
+            id: 'mock',
+            label: 'Mock',
+            supportsResume: true,
+            delegationTransport: 'prompt',
+            async probe() { return { ok: true, detail: 'ok' } },
+            async start({ taskId, events, turn }) {
+              const t = store.get(taskId)
+              if (t?.consult || t?.council) {
+                // 保持咨询/会议子任务一直运行，触发统一等待总上限
+                return { sessionId: `s_${taskId}`, turnScoped: true, async send() {}, async stop() {}, async close() {} }
+              }
+              queueMicrotask(() => {
+                const txt = '<consult to="Spec">slow check</consult>'
+                events.onEvent({ ts: Date.now(), kind: 'final', text: txt }, turn)
+                events.onTurnEnd({ ok: true, response: txt }, turn)
+              })
+              return {
+                sessionId: `s_${taskId}`,
+                turnScoped: true,
+                async send(content, nextTurn) {
+                  leaderReplies.push(content)
+                  queueMicrotask(() => {
+                    events.onEvent({ ts: Date.now(), kind: 'final', text: 'LEADER_CONTINUED_AFTER_CAPPED_CONSULT' }, nextTurn)
+                    events.onTurnEnd({ ok: true, response: 'LEADER_CONTINUED_AFTER_CAPPED_CONSULT' }, nextTurn)
+                  })
+                },
+                async stop() {},
+                async close() {}
+              }
+            }
+          }
+          const runner = new RunnerCtor(
+            store,
+            new Map([['mock', mockBackend]]),
+            () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false, consultMode: 'auto', maxConsultsPerTask: 3, maxCouncilsPerTask: 2 }),
+            undefined,
+            { send: () => {} }
+          )
+          runner.attachTeam(() => team)
+          runner.attachTaskService(service)
+          const cStore = new ConsultMod.ConsultStore(path.join(dir, 'consults'))
+          const consultSvc = new ConsultMod.ConsultService({
+            store: cStore,
+            taskStore: store,
+            getAgents: () => team,
+            createConsultTask: (input) => service.createTask({ ...input }, 'meeting'),
+            enqueueTask: (t) => runner.enqueue(t),
+            followUpTask: (id, content, opts) => runner.followUp(id, content, opts),
+            cancelTask: (id) => runner.cancel(id),
+            supportsResume: () => true,
+            pollIntervalMs: 20,
+            roundTimeoutMs: 80,
+            monitorManager: runner.monitorManager,
+            hasPendingRetry: (id) => runner.hasPendingRetry(id),
+            emitMonitorEvent: (tid, ev) => { runner.emitHostMonitorEvent(tid, ev) }
+          })
+          runner.attachConsultService(consultSvc)
+          const lead = service.createTask({ title: 'm5-e2e-consult-cap', prompt: 'start', workdir: '', backend: 'mock', agentId: 'lead' })
+          runner.enqueue(lead)
+          await waitUntil('m5 runner lead done after capped consult', () => store.get(lead.id)?.status === 'done')
+          const finLead = store.get(lead.id)
+          assert.equal(finLead?.result, 'LEADER_CONTINUED_AFTER_CAPPED_CONSULT')
+          assert.equal(finLead?.suspended, undefined, 'I13 违例：咨询触顶退出后必须清除父任务 suspended 挂起态')
+          assert.equal(leaderReplies[0]?.includes('未被取消'), true)
+          const consultChild = store.list().find((t) => t.parentTaskId === lead.id && t.consult)
+          assert.equal(consultChild?.status, 'running', 'I07 违例：真实 Runner E2E 下咨询触顶绝不得取消子任务')
+          const leadEvents = store.readEvents(lead.id, 0, Number.MAX_SAFE_INTEGER)
+          const monEv = leadEvents.find((e) => e.kind === 'monitor' && e.data?.exit === 'capped')
+          assert.ok(monEv && sharedTypesMod.extractMonitorEventData(monEv)?.monitorKind === 'child-task', '真实 Runner E2E 咨询触顶必须落盘 kind:monitor 事件')
+          // 验证 CouncilService 接入同一宿主 MonitorManager + emitHostMonitorEvent 也正常走完
+          const clStore = new CouncilMod.InnerCouncilStore(path.join(dir, 'councils'))
+          const councilSvc = new CouncilMod.InnerCouncilService({
+            store: clStore,
+            taskStore: store,
+            getAgents: () => team,
+            listBackends: () => ['mock'],
+            createCouncilMemberTask: (input) => service.createTask({ ...input }, 'meeting'),
+            enqueueTask: (t) => runner.enqueue(t),
+            followUpTask: (id, content, opts) => runner.followUp(id, content, opts),
+            cancelTask: (id) => runner.cancel(id),
+            supportsResume: () => true,
+            pollIntervalMs: 20,
+            roundTimeoutMs: 80,
+            monitorManager: runner.monitorManager,
+            hasPendingRetry: (id) => runner.hasPendingRetry(id),
+            emitMonitorEvent: (tid, ev) => { runner.emitHostMonitorEvent(tid, ev) }
+          })
+          const clStart = councilSvc.startCouncil({ parentTaskId: lead.id, request: { topic: 'e2e cap', rounds: 1, members: [{ name: 'Red', prompt: 'audit' }] } })
+          assert.equal(clStart.ok, true)
+          const clFin = await councilSvc.awaitCouncil(clStart.council.id, () => true)
+          assert.equal(clFin?.status, 'failed')
+          assert.equal(store.get(clStart.council.members[0].taskId)?.status, 'running', 'I07 违例：真实 Runner E2E 脑内会议触顶绝不得取消参会子单')
+          const monEventsAfter = store.readEvents(lead.id, 0, Number.MAX_SAFE_INTEGER).filter((e) => e.kind === 'monitor' && e.data?.exit === 'capped')
+          assert.equal(monEventsAfter.length, 2, '咨询与脑内会议两次触顶应各落盘一条结构化 kind:monitor 事件')
+          consultSvc.shutdown()
+          councilSvc.shutdown()
+          await runner.shutdown()
+        } finally {
+          await rm(dir, { recursive: true, force: true }).catch(() => {})
+        }
+      }
+
+      // M5-5：收紧 delegateDeliveredAt 送达确认语义（§11.2 / §17.2，零新增字段）：
+      // 恢复清单、发中完结 TOCTOU、发中换代、发送失败、DelegateLedger.acknowledgeDelegateReceipts 与 TaskStore 迁移全链路验证
+      const runM5DeliveryTightening = async (RunnerCtor, StoreCtor, LedgerCtor) => {
+        const dir = await mkdtemp(path.join(temp, 'm5-delivery-'))
+        try {
+          const store = new StoreCtor(dir)
+          const team = [
+            { id: 'lead', name: 'Lead', backend: 'mock', role: '领队', subordinates: ['w1'] },
+            { id: 'w1', name: 'Worker', backend: 'mock', role: '队员' }
+          ]
+          const receivedPrompts = []
+          let onLeadSendHook = null
+          let failNextTurn = false
+          const mockBackend = {
+            id: 'mock',
+            label: 'Mock',
+            supportsResume: true,
+            async probe() { return { ok: true, detail: 'ok' } },
+            async start({ prompt, events, turn }) {
+              receivedPrompts.push(prompt)
+              if (onLeadSendHook) { const fn = onLeadSendHook; onLeadSendHook = null; fn() }
+              const shouldFail = failNextTurn
+              failNextTurn = false
+              queueMicrotask(() => {
+                if (shouldFail) {
+                  events.onTurnEnd({ ok: false, response: '', error: 'send failed' }, turn)
+                } else {
+                  events.onEvent({ ts: Date.now(), kind: 'final', text: 'ACK_OK' }, turn)
+                  events.onTurnEnd({ ok: true, response: 'ACK_OK' }, turn)
+                }
+              })
+              return {
+                sessionId: 'sess_lead_m5',
+                turnScoped: true,
+                async send(content, nextTurn) {
+                  receivedPrompts.push(content)
+                  if (onLeadSendHook) { const fn = onLeadSendHook; onLeadSendHook = null; fn() }
+                  const shouldFail2 = failNextTurn
+                  failNextTurn = false
+                  queueMicrotask(() => {
+                    if (shouldFail2) {
+                      events.onTurnEnd({ ok: false, response: '', error: 'send failed' }, nextTurn)
+                    } else {
+                      events.onEvent({ ts: Date.now(), kind: 'final', text: 'ACK_OK' }, nextTurn)
+                      events.onTurnEnd({ ok: true, response: 'ACK_OK' }, nextTurn)
+                    }
+                  })
+                },
+                async stop() {},
+                async close() {}
+              }
+            }
+          }
+          const runner = new RunnerCtor(store, new Map([['mock', mockBackend]]), () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false, maxRetryAttempts: 0 }))
+          runner.attachTeam(() => team)
+
+          const parent = store.create({ title: 'lead-m5', prompt: 'go', workdir: '', backend: 'mock', agentId: 'lead' })
+          store.update(parent.id, { status: 'done', runId: 'run_lead_old', sessionId: 'sess_lead_m5', endedAt: Date.now() })
+          const mkChild = (title, status, patch = {}) => {
+            const c = store.create({ title, prompt: 'p', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id, delegateSourceRunId: 'run_lead_old' })
+            store.update(c.id, { status, ...patch })
+            return store.get(c.id)
+          }
+          const cDone = mkChild('done-child', 'done', { runId: 'r_done_1', result: 'DONE_RESULT_1', endedAt: 1001 })
+          const cRunning = mkChild('running-child', 'running', { runId: 'r_running_1' })
+          const cQueued = mkChild('queued-child', 'queued')
+          const cMidTurn = mkChild('midturn-child', 'running', { runId: 'r_mid_1' })
+          const cSwapped = mkChild('swapped-child', 'done', { runId: 'r_swap_v1', result: 'SWAP_V1_RESULT', endedAt: 1002 })
+
+          // 5a) 发送失败绝不盖送达戳
+          failNextTurn = true
+          const failedFu = await runner.followUp(parent.id, 'first-fail')
+          assert.equal(failedFu.ok, false)
+          assert.equal(store.get(cDone.id)?.delegateDeliveredAt, undefined, '发送失败时绝不得盖 delegateDeliveredAt')
+
+          // 5b) 成功追问：恢复清单含终态与在途单；发中 cMidTurn 变成 done 且 cSwapped 换成 v2
+          onLeadSendHook = () => {
+            store.update(cMidTurn.id, { status: 'done', result: 'MIDTURN_REAL_RESULT', endedAt: 2001 })
+            store.update(cSwapped.id, { status: 'done', runId: 'r_swap_v2', result: 'SWAP_V2_RESULT', endedAt: 2002 })
+          }
+          const fu1 = await runner.followUp(parent.id, 'recover-round-1')
+          assert.equal(fu1.ok, true)
+          const p1 = receivedPrompts.at(-1)
+          assert.equal(p1.includes('DONE_RESULT_1') && p1.includes(cRunning.id) && p1.includes(cQueued.id), true, '第 1 次恢复对账应包含终态与在途状态行')
+          assert.equal(typeof store.get(cDone.id)?.delegateDeliveredAt, 'number', '已送出真实终局结果的 cDone 必须盖送达戳')
+          assert.equal(store.get(cRunning.id)?.delegateDeliveredAt, undefined, 'M5-Delivery-Recovery-InFlight 违例：仍在 running 的子单绝不得被恢复对账误盖 delegateDeliveredAt')
+          assert.equal(store.get(cQueued.id)?.delegateDeliveredAt, undefined, 'M5-Delivery-Recovery-InFlight 违例：仍在 queued 的子单绝不得被恢复对账误盖 delegateDeliveredAt')
+          assert.equal(store.get(cMidTurn.id)?.delegateDeliveredAt, undefined, 'M5-Delivery-Recovery-MidTurn 违例：组装对账时仍在 running、发中才完结的子单绝不得被旧状态行误盖送达戳')
+          assert.equal(store.get(cSwapped.id)?.delegateDeliveredAt, undefined, 'M5-Delivery-Recovery-MidTurn 违例：发送期间已换代成 r_swap_v2 的子单绝不得被 v1 对账误盖送达戳')
+
+          // 5c) cRunning 迟到完成后再次追问：cRunning / cMidTurn / cSwapped(v2) 的真实终局结果都必须顺利补送并盖戳，cDone 不重复送
+          store.update(cRunning.id, { status: 'done', result: 'LATE_RUNNING_DONE_RESULT', endedAt: 3001 })
+          const fu2 = await runner.followUp(parent.id, 'recover-round-2')
+          assert.equal(fu2.ok, true)
+          const p2 = receivedPrompts.at(-1)
+          assert.equal(p2.includes('LATE_RUNNING_DONE_RESULT'), true, '原在途子单完结后必须能经后续对账补送真实结果')
+          assert.equal(p2.includes('MIDTURN_REAL_RESULT'), true, '发中完结子单的真实终局结果必须能补送')
+          assert.equal(p2.includes('SWAP_V2_RESULT'), true, '换代后的 v2 真实终局结果必须能补送')
+          assert.equal(p2.includes('DONE_RESULT_1'), false, '已确认送达的 cDone 不得重复回灌')
+          assert.equal(typeof store.get(cRunning.id)?.delegateDeliveredAt, 'number')
+          assert.equal(typeof store.get(cMidTurn.id)?.delegateDeliveredAt, 'number')
+          assert.equal(typeof store.get(cSwapped.id)?.delegateDeliveredAt, 'number')
+          assert.equal(store.get(cQueued.id)?.delegateDeliveredAt, undefined, '仍处于 queued 的子单仍不得被盖送达戳')
+
+          // 5d) DelegateLedger.acknowledgeDelegateReceipts 直接调用硬约束验证（绝不盲信调用方名单）
+          {
+            const retryingIds = new Set()
+            const ledger = new LedgerCtor({
+              taskOf: (id) => store.get(id),
+              updateIf: (id, expected, patch) => store.updateIf(id, expected, patch),
+              claimOf: (id) => (id === parent.id ? { taskId: parent.id, runId: 'run_ledger_1', owner: { pid: 1, instance: 'i', token: 't', startedAt: 1 } } : undefined),
+              note: () => {},
+              cancelTask: () => {},
+              pushTask: () => {},
+              spawnDelegateChild: async () => null,
+              listChildTasks: (pid) => store.list().filter((t) => t.parentTaskId === pid),
+              hasPendingRetry: (id) => retryingIds.has(id)
+            })
+            const mkL = (title, status, extra = {}) => {
+              const t = store.create({ title, prompt: 'p', workdir: '', backend: 'mock', parentTaskId: parent.id, delegateSourceRunId: 'run_ledger_1' })
+              store.update(t.id, { status, ...extra })
+              return store.get(t.id)
+            }
+            const lRun = mkL('l-run', 'running', { runId: 'lr_1' })
+            const lQ = mkL('l-q', 'queued')
+            const lRetry = mkL('l-retry', 'failed', { runId: 'lr_2', error: '429' })
+            retryingIds.add(lRetry.id)
+            const lWrongRun = store.create({ title: 'l-wrong', prompt: 'p', workdir: '', backend: 'mock', parentTaskId: parent.id, delegateSourceRunId: 'other_run' })
+            store.update(lWrongRun.id, { status: 'done', runId: 'lr_3' })
+            const lDone = mkL('l-done', 'done', { runId: 'lr_4', endedAt: 4001 })
+            const lSwap = mkL('l-swap', 'done', { runId: 'lr_5_new', endedAt: 4002 })
+
+            ledger.acknowledgeDelegateReceipts(parent.id, 'run_ledger_1', [lRun.id, lQ.id, lRetry.id, lWrongRun.id, lDone.id])
+            assert.equal(store.get(lRun.id)?.delegateDeliveredAt, undefined, 'M5-Delivery-Ledger-InFlight 违例：DelegateLedger 严禁给 running 子单盖 delegateDeliveredAt')
+            assert.equal(store.get(lQ.id)?.delegateDeliveredAt, undefined, 'M5-Delivery-Ledger-InFlight 违例：DelegateLedger 严禁给 queued 子单盖 delegateDeliveredAt')
+            assert.equal(store.get(lRetry.id)?.delegateDeliveredAt, undefined, 'M5-Delivery-Ledger-InFlight 违例：DelegateLedger 严禁给挂自动重试退避的 failed 子单盖 delegateDeliveredAt')
+            assert.equal(store.get(lWrongRun.id)?.delegateDeliveredAt, undefined, 'delegateSourceRunId 不匹配不得盖戳')
+            assert.equal(typeof store.get(lDone.id)?.delegateDeliveredAt, 'number', '已终局且归属匹配的 lDone 必须成功盖戳')
+
+            // 显式 expectedByChild 版本不匹配或非终态期望必须拒签
+            const badExpected = new Map([
+              [lSwap.id, { status: 'done', runId: 'lr_5_old', endedAt: 4000 }],
+              [lRun.id, { status: 'running', runId: 'lr_1' }]
+            ])
+            ledger.acknowledgeDelegateReceipts(parent.id, 'run_ledger_1', [lSwap.id, lRun.id], badExpected)
+            assert.equal(store.get(lSwap.id)?.delegateDeliveredAt, undefined, 'expectedByChild 的 runId 不匹配必须拒签')
+            const goodExpected = new Map([[lSwap.id, { status: 'done', runId: 'lr_5_new', endedAt: 4002 }]])
+            ledger.acknowledgeDelegateReceipts(parent.id, 'run_ledger_1', [lSwap.id], goodExpected)
+            assert.equal(typeof store.get(lSwap.id)?.delegateDeliveredAt, 'number', '匹配终态版本期望时必须成功盖戳')
+          }
+
+          // 5e) TaskStore.migrateTaskRecord 清洗在途态残留的非法 delegateDeliveredAt
+          {
+            const migDir = await mkdtemp(path.join(temp, 'm5-store-mig-'))
+            try {
+              const tasksDir = path.join(migDir, 'tasks')
+              const fsSync = await import('node:fs')
+              fsSync.mkdirSync(tasksDir, { recursive: true })
+              fsSync.writeFileSync(path.join(tasksDir, 'tasks.json'), JSON.stringify({
+                schemaVersion: 1,
+                tasks: [
+                  { id: 't_q_bad', title: 'q', prompt: 'p', workdir: '', backend: 'mock', status: 'queued', createdAt: 1, eventCount: 0, delegateDeliveredAt: 12345 },
+                  { id: 't_r_bad', title: 'r', prompt: 'p', workdir: '', backend: 'mock', status: 'running', createdAt: 2, eventCount: 0, delegateDeliveredAt: 23456 },
+                  { id: 't_d_ok', title: 'd', prompt: 'p', workdir: '', backend: 'mock', status: 'done', createdAt: 3, eventCount: 0, delegateDeliveredAt: 34567 }
+                ]
+              }))
+              const migStore = new StoreCtor(migDir)
+              assert.equal(migStore.get('t_q_bad')?.delegateDeliveredAt, undefined, 'M5-Delivery-Store-Migrate 违例：queued 任务残留的非法 delegateDeliveredAt 必须在加载迁移时剥除')
+              assert.equal(migStore.get('t_r_bad')?.delegateDeliveredAt, undefined, 'M5-Delivery-Store-Migrate 违例：running 任务残留的非法 delegateDeliveredAt 必须在加载迁移时剥除')
+              assert.equal(migStore.get('t_d_ok')?.delegateDeliveredAt, 34567, '终态 done 任务的合法 delegateDeliveredAt 必须完整保留')
+            } finally {
+              await rm(migDir, { recursive: true, force: true }).catch(() => {})
+            }
+          }
+
+          await runner.shutdown()
+        } finally {
+          await rm(dir, { recursive: true, force: true }).catch(() => {})
+        }
+      }
+
+      // M5-6：红队闭环（ccl_mxq5k1j5_d74f62 全部 High + Medium 发现端到端回归）
+      const runM5RedteamClosure = async ({
+        RunnerCtor = TaskRunner,
+        DelegateMod = delegateMod,
+        ConsultMod = consultMod,
+        CouncilMod = councilMod,
+        SessionsMod = sessionsMod,
+        ChildWaitMod = childWaitMod
+      } = {}) => {
+        const dir = await mkdtemp(path.join(temp, 'm5-rt-'))
+        try {
+          // RT-H1a：恢复正文严格按状态取值——子单 v1 曾成功保留旧 result，追问 v2 失败/取消或在途绝不得把旧答案当本代交付
+          {
+            const store = new TaskStore(path.join(dir, 'h1a'))
+            const team = [
+              { id: 'lead', name: 'Lead', backend: 'mock', role: '领队', subordinates: ['w1'] },
+              { id: 'w1', name: 'Worker', backend: 'mock', role: '队员' }
+            ]
+            const sentPrompts = []
+            const mockBackend = {
+              id: 'mock', label: 'Mock', supportsResume: true,
+              async probe() { return { ok: true, detail: 'ok' } },
+              async start({ prompt, events, turn }) {
+                sentPrompts.push(prompt)
+                queueMicrotask(() => {
+                  events.onEvent({ ts: Date.now(), kind: 'final', text: 'OK' }, turn)
+                  events.onTurnEnd({ ok: true, response: 'OK' }, turn)
+                })
+                return {
+                  sessionId: 'sess_h1a', turnScoped: true,
+                  async send(content, nextTurn) {
+                    sentPrompts.push(content)
+                    queueMicrotask(() => {
+                      events.onEvent({ ts: Date.now(), kind: 'final', text: 'OK' }, nextTurn)
+                      events.onTurnEnd({ ok: true, response: 'OK' }, nextTurn)
+                    })
+                  },
+                  async stop() {}, async close() {}
+                }
+              }
+            }
+            const runner = new RunnerCtor(store, new Map([['mock', mockBackend]]), () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false, maxRetryAttempts: 0 }))
+            runner.attachTeam(() => team)
+            const parent = store.create({ title: 'h1a-lead', prompt: 'p', workdir: '', backend: 'mock', agentId: 'lead' })
+            store.update(parent.id, { status: 'done', runId: 'run_h1a_p', sessionId: 'sess_h1a', endedAt: 100 })
+            const cFail = store.create({ title: 'c-fail-after-v1', prompt: 'p', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id, delegateSourceRunId: 'run_h1a_p' })
+            store.update(cFail.id, { status: 'failed', runId: 'r_v2_fail', result: 'STALE_V1_SUCCESS_RESULT', error: 'V2_REAL_FAILURE_REASON', endedAt: 200 })
+            const cCancel = store.create({ title: 'c-cancel-after-v1', prompt: 'p', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id, delegateSourceRunId: 'run_h1a_p' })
+            store.update(cCancel.id, { status: 'cancelled', runId: 'r_v2_cancel', result: 'STALE_V1_CANCEL_RESULT', error: 'V2_USER_STOPPED', endedAt: 201 })
+            const cRun = store.create({ title: 'c-running-after-v1', prompt: 'p', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id, delegateSourceRunId: 'run_h1a_p' })
+            store.update(cRun.id, { status: 'running', runId: 'r_v2_run', result: 'STALE_V1_RUNNING_RESULT' })
+            const fu = await runner.followUp(parent.id, 'check-recovery')
+            assert.equal(fu.ok, true)
+            const prompt = sentPrompts.at(-1) ?? ''
+            assert.equal(prompt.includes('STALE_V1_SUCCESS_RESULT'), false, 'M5-RT-H1a-OldResult 违例：追问失败的子单恢复对账绝不得复用上一代成功 result')
+            assert.equal(prompt.includes('STALE_V1_CANCEL_RESULT'), false, 'M5-RT-H1a-OldResult 违例：追问取消的子单恢复对账绝不得复用上一代成功 result')
+            assert.equal(prompt.includes('STALE_V1_RUNNING_RESULT'), false, 'M5-RT-H1a-OldResult 违例：在途重跑中的子单恢复对账绝不得复用上一代成功 result')
+            assert.equal(prompt.includes('V2_REAL_FAILURE_REASON'), true, 'M5-RT-H1a-OldResult 违例：追问失败的子单必须如实上报本次失败原因')
+            assert.equal(typeof store.get(cFail.id)?.delegateDeliveredAt, 'number')
+            assert.equal(typeof store.get(cCancel.id)?.delegateDeliveredAt, 'number')
+            assert.equal(store.get(cRun.id)?.delegateDeliveredAt, undefined)
+            await runner.shutdown()
+          }
+
+          // RT-H1b：委派循环总结/全文跨代污染——子单 A 产出 v1 总结后、等待 B 总结期间被重跑至 v2，绝不得发 v1 摘要或给 v2 盖送达戳
+          {
+            const store = new TaskStore(path.join(dir, 'h1b'))
+            const parent = store.create({ title: 'h1b-lead', prompt: 'p', workdir: '', backend: 'mock', agentId: 'lead' })
+            store.update(parent.id, { status: 'running', runId: 'run_h1b_p' })
+            const longA1 = 'A_V1_LONG_BODY_'.repeat(220)
+            const longB1 = 'B_V1_LONG_BODY_'.repeat(220)
+            const childA = store.create({ title: 'child-A', prompt: 'do A', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id, delegateSourceRunId: 'run_h1b_p' })
+            const childB = store.create({ title: 'child-B', prompt: 'do B', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id, delegateSourceRunId: 'run_h1b_p' })
+            store.update(childA.id, { status: 'done', runId: 'r_a_v1', result: longA1, endedAt: 1000 })
+            store.update(childB.id, { status: 'done', runId: 'r_b_v1', result: longB1, endedAt: 1001 })
+            const ledger = new ledgerMod.DelegateLedger({
+              taskOf: (id) => store.get(id),
+              updateIf: (id, expected, patch) => store.updateIf(id, expected, patch),
+              claimOf: (id) => (id === parent.id ? { taskId: parent.id, runId: 'run_h1b_p', owner: { pid: 1, instance: 'i', token: 't', startedAt: 1 } } : undefined),
+              note: () => {},
+              cancelTask: () => {},
+              pushTask: () => {},
+              spawnDelegateChild: async () => null,
+              listChildTasks: (pid) => store.list().filter((t) => t.parentTaskId === pid)
+            })
+            const sentFeedbacks = []
+            let capturedMcpReports = []
+            const initialResponse = '<delegate to="W1" summary="true">do A</delegate>\n<delegate to="W1" summary="true">do B</delegate>'
+            let earlyTaken = false
+            const fakeRunner = {
+              async takeEarlySpawns() {
+                if (earlyTaken) return { entries: [], seenKeys: new Set(['W1\ndo A', 'W1\ndo B']) }
+                earlyTaken = true
+                return {
+                  entries: [
+                    { childId: childA.id, call: { to: 'W1', prompt: 'do A', summary: true } },
+                    { childId: childB.id, call: { to: 'W1', prompt: 'do B', summary: true } }
+                  ],
+                  seenKeys: new Set(['W1\ndo A', 'W1\ndo B'])
+                }
+              },
+              async spawnDelegateChild() { return null },
+              recordDelegateRejection() {},
+              peekDelegateRejections() { return [] },
+              acknowledgeDelegateRejections() {},
+              acknowledgeDelegateReceipts(tid, rid, ids, expectedByChild) {
+                ledger.acknowledgeDelegateReceipts(tid, rid, ids, expectedByChild)
+              },
+              async sendTurn(_tid, _sess, prompt) {
+                const resolved = typeof prompt === 'function' ? prompt() : prompt
+                sentFeedbacks.push(resolved ?? '')
+                return { ok: true, response: 'ALL_DONE' }
+              }
+            }
+            const res = await DelegateMod.runDelegationLoop(
+              parent.id,
+              { sessionId: 's_p', send: async () => {}, stop: async () => {}, close: async () => {} },
+              { ok: true, response: initialResponse },
+              { status: 'running', runId: 'run_h1b_p' },
+              {
+                store,
+                runner: fakeRunner,
+                getTeam: () => [
+                  { id: 'lead', name: 'Lead', backend: 'mock', role: '领队', subordinates: ['w1'] },
+                  { id: 'w1', name: 'W1', backend: 'mock', role: '队员' }
+                ],
+                opts: () => ({ mode: 'yolo', notify: false, maxParallel: 4, maxRounds: 2, maxTotalRounds: 4, maxDepth: 2 }),
+                pushTask: () => {},
+                pushEvent: () => {},
+                setMcpActiveReports: (reports) => { capturedMcpReports = reports },
+                sendChildSummaryTurn: async (cid) => {
+                  if (cid === childA.id) return { ok: true, response: 'STALE_V1_SUMMARY_FOR_A' }
+                  // 在 B 做总结期间，A 被重跑并完成了 v2！
+                  store.update(childA.id, { status: 'done', runId: 'r_a_v2', result: 'FRESH_V2_ANSWER_FOR_A', endedAt: 2000, delegateDeliveredAt: undefined })
+                  return { ok: true, response: 'VALID_V1_SUMMARY_FOR_B' }
+                }
+              }
+            )
+            assert.equal(res.finalText, 'ALL_DONE')
+            const fb = sentFeedbacks[0] ?? ''
+            assert.equal(fb.includes('STALE_V1_SUMMARY_FOR_A'), false, 'M5-RT-H1b-StaleSummary 违例：子单 A 换代至 v2 后绝不得在回灌正文里发送 v1 摘要')
+            assert.equal(fb.includes('VALID_V1_SUMMARY_FOR_B'), true, '未换代的子单 B 摘要应正常回灌')
+            const mcpA = capturedMcpReports.find((r) => r.childId === childA.id)
+            assert.equal(mcpA?.reviewable, false, 'M5-RT-H1b-StaleSummary 违例：跨代子单 A 在 MCP 报告中不得可审')
+            assert.equal(mcpA?.fullText?.includes('A_V1_LONG_BODY_'), false, 'M5-RT-H1b-StaleSummary 违例：跨代子单 A 的 MCP 全文绝不得残留 v1 正文')
+            assert.equal(store.get(childA.id)?.delegateDeliveredAt, undefined, 'M5-RT-H1b-StaleSummary 违例：绝不得把 v1 摘要/报告盖戳到 A 的 v2 运行上')
+            assert.equal(typeof store.get(childB.id)?.delegateDeliveredAt, 'number', '未换代的子单 B 必须正常盖送达戳')
+          }
+
+          // RT-H2：脑内会议单一终结者（慢取消不覆写纪要、删除不复活、取消覆盖退避成员、R2 异常不假 done、R1 抛错收口、并发 awaitCouncil 无冲突、外层触顶反馈）
+          {
+            const store = new TaskStore(path.join(dir, 'h2-tasks'))
+            const parent = store.create({ title: 'h2-parent', prompt: 'p', workdir: '', backend: 'claude', agentId: 'lead' })
+            store.update(parent.id, { status: 'running', runId: 'run_h2_p' })
+            const team = [{ id: 'lead', name: 'Lead', backend: 'claude', role: '领队' }]
+
+            // H2a) 慢取消绝不覆写 orchestrate 已保留的 A 观点纪要，且覆盖挂自动重试退避的成员
+            {
+              const cStore = new CouncilMod.InnerCouncilStore(path.join(dir, 'h2-slowcancel'))
+              const retryingIds = new Set()
+              const cancelledTaskIds = []
+              let releaseSlowCancel = null
+              const slowCancelGate = new Promise((r) => { releaseSlowCancel = r })
+              const created = []
+              const svc = new CouncilMod.InnerCouncilService({
+                store: cStore,
+                taskStore: store,
+                getAgents: () => team,
+                listBackends: () => ['claude'],
+                createCouncilMemberTask: (input) => {
+                  const t = store.create(input)
+                  created.push(t)
+                  if (created.length === 1) {
+                    store.update(t.id, { status: 'done', runId: 'r_a', result: 'A_PRESERVED_FINDING', endedAt: Date.now() })
+                  } else if (created.length === 2) {
+                    store.update(t.id, { status: 'running', runId: 'r_b' })
+                  } else {
+                    store.update(t.id, { status: 'failed', runId: 'r_c', error: '429' })
+                    retryingIds.add(t.id)
+                  }
+                  return store.get(t.id)
+                },
+                enqueueTask: () => {},
+                followUpTask: async () => ({ ok: true, finalText: '' }),
+                cancelTask: async (id) => {
+                  cancelledTaskIds.push(id)
+                  if (id === created[1].id) await slowCancelGate
+                  retryingIds.delete(id)
+                  store.update(id, { status: 'cancelled', endedAt: Date.now() })
+                },
+                supportsResume: () => true,
+                pollIntervalMs: 10,
+                hasPendingRetry: (id) => retryingIds.has(id)
+              })
+              const started = svc.startCouncil({
+                parentTaskId: parent.id,
+                parentRunId: 'run_h2_p',
+                request: { topic: 'slow cancel', rounds: 1, members: [{ name: 'A', prompt: 'pA' }, { name: 'B', prompt: 'pB' }, { name: 'C', prompt: 'pC' }] }
+              })
+              assert.equal(started.ok, true)
+              // 并发两个 awaitCouncil 不得撞 owner
+              const await1 = svc.awaitCouncil(started.council.id, () => true)
+              const await2 = svc.awaitCouncil(started.council.id, () => true)
+              await new Promise((r) => setTimeout(r, 25))
+              const cancelP = svc.cancelCouncil(started.council.id)
+              const [r1, r2] = await Promise.all([await1, await2])
+              assert.equal(r1?.status, 'cancelled')
+              assert.equal(r2?.status, 'cancelled')
+              assert.equal(r1?.summaryText?.includes('A_PRESERVED_FINDING'), true, '编排收口应保留 A 已产出观点')
+              // 现在放行 B 的慢取消，验证 cancelCouncil 绝不用旧快照覆写 A 的观点与纪要
+              releaseSlowCancel()
+              await cancelP
+              const stored = cStore.get(started.council.id)
+              assert.equal(stored?.members[0]?.status, 'done', 'M5-RT-H2-SlowCancelOverwrite 违例：慢取消返回后绝不得把已完成的 A 覆写为 cancelled')
+              assert.equal(stored?.summaryText?.includes('A_PRESERVED_FINDING'), true, 'M5-RT-H2-SlowCancelOverwrite 违例：慢取消返回后绝不得抹掉已落盘纪要')
+              assert.equal(cancelledTaskIds.includes(created[2].id), true, 'M5-RT-H2-CancelRetryMember 违例：cancelCouncil 必须同时取消处于自动重试退避期的 failed 成员')
+              svc.shutdown()
+            }
+
+            // H2b) 删除运行中会议后，编排收尾绝不得把记录复活写回 store
+            {
+              const cStore = new CouncilMod.InnerCouncilStore(path.join(dir, 'h2-delete'))
+              const created = []
+              const svc = new CouncilMod.InnerCouncilService({
+                store: cStore,
+                taskStore: store,
+                getAgents: () => team,
+                listBackends: () => ['claude'],
+                createCouncilMemberTask: (input) => {
+                  const t = store.create(input)
+                  created.push(t)
+                  store.update(t.id, { status: 'running', runId: 'r_del' })
+                  return store.get(t.id)
+                },
+                enqueueTask: () => {},
+                followUpTask: async () => ({ ok: true, finalText: '' }),
+                cancelTask: async () => {},
+                supportsResume: () => true,
+                pollIntervalMs: 10
+              })
+              const started = svc.startCouncil({
+                parentTaskId: parent.id,
+                parentRunId: 'run_h2_p',
+                request: { topic: 'del check', rounds: 1, members: [{ name: 'D1', prompt: 'p' }] }
+              })
+              await flushMicrotasks()
+              const removed = svc.deleteForTasks([parent.id])
+              assert.equal(removed.includes(started.council.id), true)
+              store.update(created[0].id, { status: 'done', result: 'LATE_DONE', endedAt: Date.now() })
+              await new Promise((r) => setTimeout(r, 30))
+              assert.equal(cStore.get(started.council.id), undefined, 'M5-RT-H2-DeleteResurrect 违例：已删除的会议记录绝不得被编排迟到写入复活')
+              svc.shutdown()
+            }
+
+            // H2c) R2 某成员更新回调抛错致 Promise.all 拒绝时，整体绝不得标为 done、B 不得残留 running、且零取消
+            {
+              const cStore = new CouncilMod.InnerCouncilStore(path.join(dir, 'h2-r2reject'))
+              const cancelled = []
+              let resolveB = null
+              let throwOnAUpdate = true
+              const svc = new CouncilMod.InnerCouncilService({
+                store: cStore,
+                taskStore: store,
+                getAgents: () => team,
+                listBackends: () => ['claude'],
+                createCouncilMemberTask: (input) => {
+                  const t = store.create(input)
+                  store.update(t.id, { status: 'done', runId: `r_${t.id}`, sessionId: `s_${t.id}`, result: `R1_${input.council.memberName}`, endedAt: Date.now() })
+                  return store.get(t.id)
+                },
+                enqueueTask: () => {},
+                followUpTask: (taskId) => {
+                  const t = store.get(taskId)
+                  if (t?.council?.memberName === 'A') return Promise.resolve({ ok: true, finalText: 'R2_A_OK' })
+                  return new Promise((r) => { resolveB = r })
+                },
+                cancelTask: async (id) => { cancelled.push(id) },
+                supportsResume: () => true,
+                onUpdated: (rec) => {
+                  if (throwOnAUpdate && rec.currentRound === 2 && rec.members[0]?.rounds[1]?.status === 'done') {
+                    throwOnAUpdate = false
+                    throw new Error('injected onUpdated boom')
+                  }
+                },
+                pollIntervalMs: 10
+              })
+              const started = svc.startCouncil({
+                parentTaskId: parent.id,
+                parentRunId: 'run_h2_p',
+                request: { topic: 'r2 reject', rounds: 2, members: [{ name: 'A', prompt: 'pA' }, { name: 'B', prompt: 'pB' }] }
+              })
+              const rec = await svc.awaitCouncil(started.council.id, () => true)
+              assert.equal(cancelled.length, 0, 'R2 异常不得取消仍在运行的成员任务')
+              assert.equal(rec?.status, 'failed', 'M5-RT-H2-R2RejectDone 违例：R2 聚合异常时绝不得将整场会议标为 done')
+              assert.equal(rec?.members[1]?.rounds[1]?.status, 'failed', 'M5-RT-H2-R2RejectDone 违例：R2 聚合异常后未完成成员 B 不得残留 running')
+              resolveB?.({ ok: true, finalText: 'LATE_B' })
+              await flushMicrotasks()
+              svc.shutdown()
+            }
+
+            // H2d) R1 读库/同步抛错时，orchestrate catch 必把记录收口为 failed（绝不滞留 running）
+            {
+              const cStore = new CouncilMod.InnerCouncilStore(path.join(dir, 'h2-r1throw'))
+              let calls = 0
+              const svc = new CouncilMod.InnerCouncilService({
+                store: cStore,
+                taskStore: {
+                  get: (id) => {
+                    if (id === parent.id) return store.get(id)
+                    calls++
+                    if (calls >= 2) throw new Error('injected taskStore read boom')
+                    return store.get(id)
+                  }
+                },
+                getAgents: () => team,
+                listBackends: () => ['claude'],
+                createCouncilMemberTask: (input) => {
+                  const t = store.create(input)
+                  store.update(t.id, { status: 'running', runId: 'r_throw' })
+                  return store.get(t.id)
+                },
+                enqueueTask: () => {},
+                followUpTask: async () => ({ ok: true, finalText: '' }),
+                cancelTask: async () => {},
+                supportsResume: () => true,
+                pollIntervalMs: 10
+              })
+              const started = svc.startCouncil({
+                parentTaskId: parent.id,
+                parentRunId: 'run_h2_p',
+                request: { topic: 'r1 throw', rounds: 1, members: [{ name: 'E1', prompt: 'p' }] }
+              })
+              const rec = await svc.awaitCouncil(started.council.id, () => true)
+              assert.equal(rec?.status, 'failed', 'R1 编排异常必须返回 failed 记录给活跃父任务')
+              assert.equal(cStore.get(started.council.id)?.status, 'failed', 'R1 编排异常必须收口库内记录，绝不永久滞留 running')
+              svc.shutdown()
+            }
+
+            // H2e) 父运行失活/换代（I12）：awaitCouncil 与 orchestrate 仅释放等待，绝不越权取消成员、绝不启动 R2、绝不发 monitor 事件
+            {
+              const cStore = new CouncilMod.InnerCouncilStore(path.join(dir, 'h2-parent-inactive'))
+              const clock = clean.createManualMonitorClock()
+              const mgr = new clean.MonitorManager({ clock, hostInstanceId: 'm5-h2e', mode: { default: 'off', kinds: { 'child-task': 'enforce' } } })
+              let parentAlive = true
+              const cancelled = []
+              const followUps = []
+              const emitted = []
+              const created = []
+              const svc = new CouncilMod.InnerCouncilService({
+                store: cStore,
+                taskStore: store,
+                getAgents: () => team,
+                listBackends: () => ['claude'],
+                createCouncilMemberTask: (input) => {
+                  const t = store.create(input)
+                  created.push(t)
+                  store.update(t.id, { status: 'running', runId: `r_${t.id}`, sessionId: `s_${t.id}` })
+                  return store.get(t.id)
+                },
+                enqueueTask: () => {},
+                followUpTask: async (id) => { followUps.push(id); return { ok: true, finalText: 'R2' } },
+                cancelTask: async (id) => { cancelled.push(id) },
+                supportsResume: () => true,
+                pollIntervalMs: 1000,
+                monitorManager: mgr,
+                clock,
+                emitMonitorEvent: (tid, ev) => emitted.push({ tid, ev })
+              })
+              const started = svc.startCouncil({
+                parentTaskId: parent.id,
+                parentRunId: 'run_h2_p',
+                isParentActive: () => parentAlive,
+                request: { topic: 'parent replaced', rounds: 2, members: [{ name: 'P1', prompt: 'p1' }, { name: 'P2', prompt: 'p2' }] }
+              })
+              const awaitP = svc.awaitCouncil(started.council.id, () => parentAlive)
+              await flushMicrotasks()
+              parentAlive = false
+              clock.advance(1000)
+              await flushMicrotasks()
+              const res = await awaitP
+              assert.equal(res, null, '父运行失活后 awaitCouncil 应返回 null 释放等待')
+              assert.equal(cancelled.length, 0, 'I12 违例：父运行换代/失活绝不得越权取消仍在运行的会议成员')
+              assert.equal(followUps.length, 0, 'I12 违例：父运行失效后绝不得继续推进 R2 续聊')
+              assert.equal(emitted.length, 0, '父运行失效后绝不得向旧父写 monitor 事件')
+              svc.shutdown()
+              mgr.dispose('shutdown')
+            }
+          }
+
+          // RT-H3：非 owner 取消门禁 + 按 parentRunId 精准联动 + 真实单槽（concurrency=1）挂起释放回归
+          {
+            const store = new TaskStore(path.join(dir, 'h3'))
+            const service = new TaskService({ store })
+            const team = [
+              { id: 'lead', name: 'Lead', backend: 'mock', role: '领队', consultants: ['spec'] },
+              { id: 'spec', name: 'Spec', backend: 'mock', role: '顾问', sharedWorkspace: true }
+            ]
+            const mockBackend = {
+              id: 'mock', label: 'Mock', supportsResume: true, delegationTransport: 'prompt',
+              async probe() { return { ok: true, detail: 'ok' } },
+              async start({ taskId, events, turn }) {
+                const t = store.get(taskId)
+                queueMicrotask(() => {
+                  const text = t?.consult ? 'SPEC_SINGLE_SLOT_ANSWER' : '<consult to="Spec">need advice</consult>'
+                  events.onEvent({ ts: Date.now(), kind: 'final', text }, turn)
+                  events.onTurnEnd({ ok: true, response: text }, turn)
+                })
+                return {
+                  sessionId: `s_${taskId}`, turnScoped: true,
+                  async send(_content, nextTurn) {
+                    queueMicrotask(() => {
+                      events.onEvent({ ts: Date.now(), kind: 'final', text: 'LEAD_SINGLE_SLOT_DONE' }, nextTurn)
+                      events.onTurnEnd({ ok: true, response: 'LEAD_SINGLE_SLOT_DONE' }, nextTurn)
+                    })
+                  },
+                  async stop() {}, async close() {}
+                }
+              }
+            }
+            // 单并发槽位（concurrency=1, workerConcurrency=1）：父任务挂起咨询必须释放槽位让子任务跑完，否则必然死锁
+            const runner = new RunnerCtor(
+              store,
+              new Map([['mock', mockBackend]]),
+              () => ({ concurrency: 1, workerConcurrency: 1, mode: 'yolo', notify: false, consultMode: 'auto', maxConsultsPerTask: 3 }),
+              undefined,
+              { send: () => {} }
+            )
+            runner.attachTeam(() => team)
+            runner.attachTaskService(service)
+            const cStore = new ConsultMod.ConsultStore(path.join(dir, 'h3-consults'))
+            const consultSvc = new ConsultMod.ConsultService({
+              store: cStore,
+              taskStore: store,
+              getAgents: () => team,
+              createConsultTask: (input) => service.createTask({ ...input }, 'meeting'),
+              enqueueTask: (t) => runner.enqueue(t),
+              followUpTask: (id, content, opts) => runner.followUp(id, content, opts),
+              cancelTask: (id) => runner.cancel(id),
+              supportsResume: () => true,
+              pollIntervalMs: 10,
+              monitorManager: runner.monitorManager,
+              hasPendingRetry: (id) => runner.hasPendingRetry(id)
+            })
+            runner.attachConsultService(consultSvc)
+            const lead = service.createTask({ title: 'single-slot-lead', prompt: 'go', workdir: '', backend: 'mock', agentId: 'lead' })
+            runner.enqueue(lead)
+            await waitUntil('single-slot consult completes', () => store.get(lead.id)?.status === 'done')
+            assert.equal(store.get(lead.id)?.result, 'LEAD_SINGLE_SLOT_DONE', '单槽位下咨询等待必须释放槽位并在返回后干净收尾')
+            assert.equal(store.get(lead.id)?.suspended, undefined)
+
+            // 非 owner 调用 runner.cancel 绝不得越权联动 cancelForParent
+            const foreign = store.create({ title: 'foreign-running', prompt: 'p', workdir: '', backend: 'mock', agentId: 'lead' })
+            store.update(foreign.id, {
+              status: 'running',
+              runId: 'run_foreign_1',
+              executionOwner: { pid: 999999, instance: 'other-host', token: 'tok_other', startedAt: Date.now() }
+            })
+            let foreignConsultCancelled = 0
+            let foreignCouncilCancelled = 0
+            runner.attachConsultService({
+              ...consultSvc,
+              cancelForParent: async () => { foreignConsultCancelled++ }
+            })
+            runner.attachInnerCouncil({
+              cancelForParent: async () => { foreignCouncilCancelled++ }
+            })
+            const cancelRes = await runner.cancel(foreign.id)
+            assert.equal(cancelRes.ok, false, '非 owner 取消必须被拒绝')
+            assert.equal(foreignConsultCancelled, 0, 'M5-RT-H3-OwnerCancelGate 违例：非 owner 取消绝不得越权联动取消咨询')
+            assert.equal(foreignCouncilCancelled, 0, 'M5-RT-H3-OwnerCancelGate 违例：非 owner 取消绝不得越权联动取消脑内会议')
+            assert.equal(store.get(foreign.id)?.status, 'running')
+            consultSvc.shutdown()
+            await runner.shutdown()
+          }
+
+          // RT-M1：在途降级 & 触顶同微任务降级零回调泄漏 + waitForChildPromise 透传 targetRunId 零预算不误判 inactive
+          {
+            const clock = clean.createManualMonitorClock()
+            const mgr = new clean.MonitorManager({ clock, hostInstanceId: 'm5-m1-downgrade', mode: { default: 'off', kinds: { 'child-task': 'enforce' } } })
+            const leakedCallbacks = []
+            // 1a) waitForChildTasks 在途从 enforce 切 shadow：退出 inactive 且绝不触发 onMonitorEnd
+            const p1 = ChildWaitMod.waitForChildTasks(
+              {
+                ids: () => ['c_mid'],
+                get: () => ({ id: 'c_mid', status: 'running' }),
+                isSettled: () => false,
+                active: () => true
+              },
+              {
+                pollMs: 1000,
+                totalCapMs: 60_000,
+                clock,
+                onMonitorEnd: (snap) => leakedCallbacks.push(snap),
+                monitor: { manager: mgr, identity: { taskId: 'p_mid' }, targetId: 't_mid' }
+              }
+            )
+            await flushMicrotasks()
+            mgr.setMode('child-task', 'shadow')
+            const exit1 = await p1
+            assert.equal(exit1, 'inactive')
+            assert.equal(leakedCallbacks.length, 0, 'M5-RT-M1-DowngradeLeak 违例：waitForChildTasks 在途降级为 shadow 时绝不得触发 onMonitorEnd')
+
+            // 1b) waitForChildTasks 触顶已兑现、微任务续体执行前切 shadow：同样绝不触发 onMonitorEnd
+            mgr.setMode('child-task', 'enforce')
+            const p2 = ChildWaitMod.waitForChildTasks(
+              {
+                ids: () => ['c_cap_race'],
+                get: () => ({ id: 'c_cap_race', status: 'running' }),
+                isSettled: () => false,
+                active: () => true
+              },
+              {
+                pollMs: 1000,
+                totalCapMs: 5_000,
+                clock,
+                onMonitorEnd: (snap) => leakedCallbacks.push(snap),
+                monitor: { manager: mgr, identity: { taskId: 'p_cap_race' }, targetId: 't_cap_race' }
+              }
+            )
+            await flushMicrotasks()
+            clock.advance(5_000)
+            // 同同步回合（p2 的 await handle.ended 续体尚未跑）立刻降级为 shadow
+            mgr.setMode('child-task', 'shadow')
+            const exit2 = await p2
+            assert.equal(exit2, 'capped')
+            assert.equal(leakedCallbacks.length, 0, 'M5-RT-M1-DowngradeLeak 违例：触顶后微任务续体前降级为 shadow 绝不得回调 onMonitorEnd')
+
+            // 1c) waitForChildPromise 绑定 targetRunId 且 totalCapMs=0，已兑现 Promise 必须判 settled 而非 inactive
+            mgr.setMode('child-task', 'enforce')
+            const p3 = await ChildWaitMod.waitForChildPromise(
+              Promise.resolve('RUN_ID_OK'),
+              { active: () => true },
+              {
+                pollMs: 1000,
+                totalCapMs: 0,
+                clock,
+                monitor: { manager: mgr, identity: { taskId: 'p_runid' }, targetId: 't_runid', targetRunId: 'run_target_9' }
+              }
+            )
+            assert.equal(p3.exit, 'settled', 'waitForChildPromise 透传 targetRunId 时零预算已兑现 Promise 必须判 settled')
+            assert.equal(p3.value, 'RUN_ID_OK')
+            mgr.dispose('shutdown')
+          }
+
+          // RT-M2：确认期调用方失活立刻释放 + 续轮触顶子单在途时 canContinue=false + 办公室退避重引导不绕过退避
+          {
+            const store = new TaskStore(path.join(dir, 'm2-store'))
+            const service = new TaskService({ store })
+            const parent = store.create({ title: 'm2-parent', prompt: 'p', workdir: '', backend: 'mock', agentId: 'lead' })
+            store.update(parent.id, { status: 'running', runId: 'run_m2_p' })
+            const team = [
+              { id: 'lead', name: 'Lead', backend: 'mock', role: '领队', consultants: ['spec'] },
+              { id: 'spec', name: 'Spec', backend: 'mock', role: '顾问', sharedWorkspace: true }
+            ]
+            // 2a) confirm 模式下调用方失活立刻撤回确认栏，绝不悬挂到 10 分钟兜底
+            {
+              const clock = clean.createManualMonitorClock()
+              const cStore = new ConsultMod.ConsultStore(path.join(dir, 'm2-confirm'))
+              let closedBatches = 0
+              let spawned = 0
+              let callerAlive = true
+              const svc = new ConsultMod.ConsultService({
+                store: cStore,
+                taskStore: store,
+                getAgents: () => team,
+                createConsultTask: (input) => { spawned++; return store.create(input) },
+                enqueueTask: () => {},
+                followUpTask: async () => ({ ok: true, finalText: '' }),
+                cancelTask: async () => {},
+                supportsResume: () => true,
+                hasUiClient: () => true,
+                onConfirmRequest: () => {},
+                onConfirmClosed: () => { closedBatches++ },
+                pollIntervalMs: 500,
+                confirmFallbackMs: 600_000,
+                clock
+              })
+              let batchSettled = false
+              try {
+                const bp = svc.executeBatch({
+                  sourceTaskId: parent.id,
+                  sourceRunId: 'run_m2_p',
+                  sourceAgentId: 'lead',
+                  isCallerActive: () => callerAlive,
+                  calls: [{ to: 'Spec', prompt: 'confirm me' }],
+                  consultMode: 'confirm',
+                  confirmSeconds: 30
+                }).then((r) => { batchSettled = true; return r })
+                await flushMicrotasks()
+                assert.equal(batchSettled, false)
+                callerAlive = false
+                clock.advance(500)
+                await flushMicrotasks()
+                assert.equal(batchSettled, true, 'M5-RT-M2-ConfirmInactive 违例：确认等待期调用方失活必须立刻撤回确认栏并结束等待')
+                const res = await bp
+                assert.equal(closedBatches, 1)
+                assert.equal(spawned, 0, '失活撤回确认后绝不得继续创建咨询子单')
+                assert.equal(res[0]?.skipped, true)
+              } finally {
+                svc.shutdown()
+              }
+            }
+
+            // 2b) 首轮 done + 续轮触顶子单仍在跑：listActiveForParent 必须返回 canContinue=false，待子单终态后再恢复 true
+            {
+              const clock = clean.createManualMonitorClock()
+              const mgr = new clean.MonitorManager({ clock, hostInstanceId: 'm5-m2-cont', mode: { default: 'off', kinds: { 'child-task': 'enforce' } } })
+              const cStore = new ConsultMod.ConsultStore(path.join(dir, 'm2-cont'))
+              let childId = ''
+              const svc = new ConsultMod.ConsultService({
+                store: cStore,
+                taskStore: store,
+                getAgents: () => team,
+                createConsultTask: (input) => {
+                  const t = store.create(input)
+                  childId = t.id
+                  store.update(t.id, { status: 'done', runId: 'r_c1', sessionId: 'sess_c1', result: 'R1_OK', endedAt: Date.now() })
+                  return store.get(t.id)
+                },
+                enqueueTask: () => {},
+                followUpTask: () => {
+                  store.update(childId, { status: 'running', runId: 'r_c2' })
+                  return new Promise(() => {})
+                },
+                cancelTask: async () => {},
+                supportsResume: () => true,
+                pollIntervalMs: 1000,
+                roundTimeoutMs: 5000,
+                monitorManager: mgr,
+                clock
+              })
+              const r1 = await svc.executeBatch({ sourceTaskId: parent.id, sourceRunId: 'run_m2_p', sourceAgentId: 'lead', calls: [{ to: 'Spec', prompt: 'r1' }], consultMode: 'auto' })
+              const cid = r1[0].consultId
+              const r2P = svc.executeBatch({ sourceTaskId: parent.id, sourceRunId: 'run_m2_p', sourceAgentId: 'lead', calls: [{ to: 'Spec', consultId: cid, prompt: 'r2' }], consultMode: 'auto' })
+              await flushMicrotasks()
+              clock.advance(5000)
+              await flushMicrotasks()
+              const r2 = await r2P
+              assert.equal(r2[0]?.text.includes('历史轮次有效观点保留'), true)
+              const activeWhileRunning = svc.listActiveForParent(parent.id).find((x) => x.consultId === cid)
+              assert.equal(activeWhileRunning?.canContinue, false, '触顶后子单仍在运行时 listActiveForParent 绝不得标 canContinue=true')
+              store.update(childId, { status: 'done', result: 'R2_LATE_DONE', endedAt: Date.now() })
+              const activeAfterDone = svc.listActiveForParent(parent.id).find((x) => x.consultId === cid)
+              assert.equal(activeAfterDone?.canContinue, true, '子单终态后应恢复可续聊')
+              svc.shutdown()
+              mgr.dispose('shutdown')
+            }
+
+            // 2c) AgentSessionRegistry.ensure 面对处于自动重试退避期的无会话 failed 单，绝不得清 runId 绕过退避重入队
+            {
+              const clock = clean.createManualMonitorClock()
+              const mgr = new clean.MonitorManager({ clock, hostInstanceId: 'm5-m2-retry', mode: { default: 'off', kinds: { 'child-task': 'enforce' } } })
+              const agents = [{ id: 'cap_rt', name: 'CapRT', backend: 'claude', role: '队长' }]
+              let enqueuedCount = 0
+              let retrying = true
+              const reg = new SessionsMod.AgentSessionRegistry({
+                store,
+                taskService: service,
+                runner: {
+                  enqueue: () => { enqueuedCount++ },
+                  followUp: async () => ({ ok: true, finalText: 'ok' })
+                },
+                getAgents: () => agents,
+                waitPollMs: 1000,
+                monitorManager: mgr,
+                clock,
+                hasPendingRetry: () => retrying
+              })
+              const existing = service.createTask({
+                title: 'CapRT·办公室', prompt: 'boot', workdir: '', backend: 'claude', agentId: 'cap_rt',
+                trigger: 'meeting', suppressIssue: true, officeAgentId: 'cap_rt',
+                dedupeKey: SessionsMod.officeTaskKeyCandidates('cap_rt')[0]
+              }, 'meeting')
+              store.update(existing.id, { status: 'failed', runId: 'run_retry_backoff', error: '429' })
+              const ensP = reg.ensure('cap_rt')
+              await flushMicrotasks()
+              assert.equal(enqueuedCount, 0, 'M5-RT-M2-OfficeRetryBypass 违例：自动重试退避中的无会话 failed 单绝不得被清 runId 并绕过退避立即重入队')
+              assert.equal(store.get(existing.id)?.runId, 'run_retry_backoff', 'M5-RT-M2-OfficeRetryBypass 违例：退避中不得抹掉原 runId')
+              retrying = false
+              store.update(existing.id, { status: 'done', sessionId: 'sess_retry_ok', endedAt: Date.now() })
+              clock.advance(1000)
+              await flushMicrotasks()
+              const doneTask = await ensP
+              assert.equal(doneTask.status, 'done')
+              assert.equal(doneTask.sessionId, 'sess_retry_ok')
+              mgr.dispose('shutdown')
+            }
+          }
+        } finally {
+          await rm(dir, { recursive: true, force: true }).catch(() => {})
+        }
+      }
+
+      // M5-7：红队二审闭环（ccl_mxq7hlq7_957839 全部 High + Medium 发现端到端回归）
+      const runM5RedteamR2Closure = async ({
+        DelegateMod = delegateMod,
+        McpServerMod = mcpServerMod,
+        ConsultMod = consultMod,
+        CouncilMod = councilMod,
+        SessionsMod = sessionsMod
+      } = {}) => {
+        const dir = await mkdtemp(path.join(temp, 'm5-rt2-'))
+        try {
+          const team = [
+            { id: 'lead', name: 'Lead', backend: 'mock', role: '领队', subordinates: ['w1'], consultants: ['spec'] },
+            { id: 'w1', name: 'W1', backend: 'mock', role: '队员' },
+            { id: 'spec', name: 'Spec', backend: 'mock', role: '顾问', sharedWorkspace: true }
+          ]
+          // R2-H1b-1：普通轮发前换代（模拟归池/startIsolatedTurn 异步清理建连期间子单换代）——同步替换正文与 MCP 全文，禁止旧正文发出与旧审核落新单
+          {
+            const store = new TaskStore(path.join(dir, 'r2-presend'))
+            const parent = store.create({ title: 'r2-lead', prompt: 'p', workdir: '', backend: 'mock', agentId: 'lead' })
+            store.update(parent.id, { status: 'running', runId: 'run_r2_p' })
+            const childA = store.create({ title: 'A-presend', prompt: 'do A', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id, delegateSourceRunId: 'run_r2_p' })
+            const childB = store.create({ title: 'B-midsend', prompt: 'do B', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id, delegateSourceRunId: 'run_r2_p' })
+            store.update(childA.id, { status: 'done', runId: 'r_a_v1', result: 'V1_PRESEND_BODY_SHOULD_VANISH', endedAt: 1001 })
+            store.update(childB.id, { status: 'done', runId: 'r_b_v1', result: 'V1_MIDSEND_BODY_VALID_AT_SEND', endedAt: 1002 })
+            const ledger = new ledgerMod.DelegateLedger({
+              taskOf: (id) => store.get(id),
+              updateIf: (id, expected, patch) => store.updateIf(id, expected, patch),
+              claimOf: (id) => (id === parent.id ? { taskId: parent.id, runId: 'run_r2_p', owner: { pid: 1, instance: 'i', token: 't', startedAt: 1 } } : undefined),
+              note: () => {}, cancelTask: () => {}, pushTask: () => {},
+              spawnDelegateChild: async () => null,
+              listChildTasks: (pid) => store.list().filter((t) => t.parentTaskId === pid)
+            })
+            let taken = false
+            let sentPrompt = ''
+            let latestMcpReports = []
+            const appliedReviews = []
+            const mergedChildren = []
+            const fakeRunner = {
+              async takeEarlySpawns() {
+                if (taken) return { entries: [], seenKeys: new Set(['W1\ndo A', 'W1\ndo B']) }
+                taken = true
+                return {
+                  entries: [
+                    { childId: childA.id, call: { to: 'W1', prompt: 'do A' } },
+                    { childId: childB.id, call: { to: 'W1', prompt: 'do B' } }
+                  ],
+                  seenKeys: new Set(['W1\ndo A', 'W1\ndo B'])
+                }
+              },
+              async spawnDelegateChild() { return null },
+              recordDelegateRejection() {},
+              peekDelegateRejections() { return [] },
+              acknowledgeDelegateRejections() {},
+              acknowledgeDelegateReceipts(tid, rid, ids, expectedByChild) {
+                ledger.acknowledgeDelegateReceipts(tid, rid, ids, expectedByChild)
+              },
+              async sendTurn(_tid, _sess, prompt) {
+                // 模拟 startIsolatedTurn 异步停旧连/建 MCP 期间 A 换代成 v2（发生在调用 prompt() 之前）
+                store.update(childA.id, { status: 'done', runId: 'r_a_v2', result: 'V2_FRESH_A', endedAt: 2001, delegateDeliveredAt: undefined })
+                sentPrompt = typeof prompt === 'function' ? (prompt() ?? '') : prompt
+                // 模拟发包之后、领队回合执行期间 B 换代成 v2（发中换代）
+                store.update(childB.id, { status: 'done', runId: 'r_b_v2', result: 'V2_FRESH_B', endedAt: 2002, delegateDeliveredAt: undefined })
+                return { ok: true, response: '<review of="#1" verdict="pass" note="ok"/><review of="#2" verdict="pass" note="ok"/>\nDONE' }
+              }
+            }
+            await DelegateMod.runDelegationLoop(
+              parent.id,
+              { sessionId: 's_r2', send: async () => {}, stop: async () => {}, close: async () => {} },
+              { ok: true, response: '<delegate to="W1">do A</delegate>\n<delegate to="W1">do B</delegate>' },
+              { status: 'running', runId: 'run_r2_p' },
+              {
+                store,
+                runner: fakeRunner,
+                getTeam: () => team,
+                opts: () => ({ mode: 'yolo', notify: false, maxParallel: 4, maxRounds: 2, maxTotalRounds: 4, maxDepth: 2, autoMergeToBase: true }),
+                pushTask: () => {},
+                pushEvent: () => {},
+                setMcpActiveReports: (reports) => { latestMcpReports = reports.map((r) => ({ ...r })) },
+                applyReview: (cid, verdict) => { appliedReviews.push({ cid, verdict }) },
+                onReviewPassMerge: async (cid) => { mergedChildren.push(cid); return undefined }
+              }
+            )
+            assert.equal(sentPrompt.includes('V1_PRESEND_BODY_SHOULD_VANISH'), false, 'M5-R2-H1b-PreSendBody 违例：发前换代的子单 A 旧正文必须被同步替换，绝不得发给领队')
+            const mcpA = latestMcpReports.find((r) => r.childId === childA.id)
+            assert.equal(mcpA?.reviewable, false)
+            assert.equal(mcpA?.fullText?.includes('V1_PRESEND_BODY_SHOULD_VANISH'), false, 'M5-R2-H1b-PreSendBody 违例：发前换代的子单 A 在 MCP 全文表中也必须同步替换')
+            assert.equal(appliedReviews.length, 0, 'M5-R2-H1b-MidSendReview 违例：发前/发中换代的子单绝不得被写入基于旧报告的文本审核结论')
+            assert.equal(mergedChildren.length, 0, 'M5-R2-H1b-MidSendReview 违例：发前/发中换代的子单绝不得触发基于旧报告的自动合入')
+            assert.equal(store.get(childA.id)?.delegateDeliveredAt, undefined)
+            assert.equal(store.get(childB.id)?.delegateDeliveredAt, undefined)
+
+            // 真实 MCP Server readReport + submitReview 核验：B 发中换代至 v2 后，MCP readReport 绝不吐旧全文、submitReview 绝不给 v2 落审
+            const mcpServer = new McpServerMod.McpDelegationServer()
+            let mcpSubmitted = 0
+            try {
+              const ep = await mcpServer.registerRun({
+                taskId: parent.id,
+                runId: 'run_r2_p',
+                isActive: () => true,
+                getInstructions: () => '',
+                getContextSnapshot: () => ({
+                  taskId: parent.id, title: parent.title, roleKind: 'leader', workspaceKind: 'main', workdir: '',
+                  subordinates: [team[1]], consultPeers: [], remainingRounds: 1, currentDepth: 0, maxDepth: 2,
+                  spawnsSuspended: false, canConsult: false, canInvestigate: false, canHandoff: false
+                }),
+                dispatchWorker: async () => ({ ok: false, error: 'no' }),
+                submitReview: () => { mcpSubmitted++; return { ok: true } },
+                matchesChildVersion: (cid, exp) => store.matches(cid, exp),
+                recordRound: () => {},
+                validateHandoff: () => ({ ok: false, error: 'no' })
+              })
+              mcpServer.setActiveReports(parent.id, 'run_r2_p', latestMcpReports)
+              const rpc = async (name, args, id) => {
+                const resp = await fetch(ep.url, {
+                  method: 'POST',
+                  headers: { Authorization: `Bearer ${ep.token}`, 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } })
+                })
+                const json = await resp.json()
+                return json.result
+              }
+              const readB = await rpc('agentdeck_read_report', { seq: 2 }, 1)
+              assert.equal(readB?.isError, true, 'M5-R2-H1b-McpStaleReport 违例：发中换代后 MCP readReport 必须拒绝吐出旧版全文')
+              assert.equal(JSON.stringify(readB).includes('已作废'), true, 'M5-R2-H1b-McpStaleReport 违例：MCP readReport 必须因版本换代作废拒绝而非漏注册')
+              assert.equal(JSON.stringify(readB).includes('V1_MIDSEND_BODY_VALID_AT_SEND'), false, 'M5-R2-H1b-McpStaleReport 违例：MCP readReport 绝不得返回已作废的旧版全文')
+              const revB = await rpc('agentdeck_submit_review', { seq: 2, verdict: 'pass', note: 'stale' }, 2)
+              assert.equal(revB?.isError, true, 'M5-R2-H1b-McpStaleReport 违例：发中换代后 MCP submitReview 必须拒绝审核')
+              assert.equal(JSON.stringify(revB).includes('已失效'), true, 'M5-R2-H1b-McpStaleReport 违例：MCP submitReview 必须因旧报告失效拒绝审核')
+              assert.equal(mcpSubmitted, 0)
+            } finally {
+              await mcpServer.close()
+            }
+          }
+
+          // R2-H1b-2：预算收尾（collectBudgetTail）发前换代——同样替换旧正文/MCP 全文、禁审禁盖戳
+          {
+            const store = new TaskStore(path.join(dir, 'r2-tail'))
+            const parent = store.create({ title: 'r2-tail-lead', prompt: 'p', workdir: '', backend: 'mock', agentId: 'lead' })
+            store.update(parent.id, { status: 'running', runId: 'run_tail_p' })
+            const child1 = store.create({ title: 'C1', prompt: 'do 1', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id, delegateSourceRunId: 'run_tail_p' })
+            const childT = store.create({ title: 'Tail-T', prompt: 'do T', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id, delegateSourceRunId: 'run_tail_p' })
+            store.update(child1.id, { status: 'done', runId: 'r_c1', result: 'C1_OK', endedAt: 100 })
+            store.update(childT.id, { status: 'done', runId: 'r_t_v1', result: 'TAIL_V1_BODY_MUST_NOT_SEND', endedAt: 200 })
+            const ledger = new ledgerMod.DelegateLedger({
+              taskOf: (id) => store.get(id),
+              updateIf: (id, expected, patch) => store.updateIf(id, expected, patch),
+              claimOf: (id) => (id === parent.id ? { taskId: parent.id, runId: 'run_tail_p', owner: { pid: 1, instance: 'i', token: 't', startedAt: 1 } } : undefined),
+              note: () => {}, cancelTask: () => {}, pushTask: () => {},
+              spawnDelegateChild: async () => null,
+              listChildTasks: (pid) => store.list().filter((t) => t.parentTaskId === pid)
+            })
+            let takeCount = 0
+            let sendCount = 0
+            let tailPrompt = ''
+            let tailMcp = []
+            const tailReviews = []
+            const fakeRunner = {
+              async takeEarlySpawns() {
+                takeCount++
+                if (takeCount === 1) {
+                  return { entries: [{ childId: child1.id, call: { to: 'W1', prompt: 'do 1' } }], seenKeys: new Set(['W1\ndo 1']) }
+                }
+                return { entries: [{ childId: childT.id, call: { to: 'W1', prompt: 'do T' } }], seenKeys: new Set(['W1\ndo 1', 'W1\ndo T']) }
+              },
+              async spawnDelegateChild() { return null },
+              recordDelegateRejection() {},
+              peekDelegateRejections() { return [] },
+              acknowledgeDelegateRejections() {},
+              acknowledgeDelegateReceipts(tid, rid, ids, expectedByChild) {
+                ledger.acknowledgeDelegateReceipts(tid, rid, ids, expectedByChild)
+              },
+              async sendTurn(_tid, _sess, prompt) {
+                sendCount++
+                if (sendCount === 1) {
+                  if (typeof prompt === 'function') prompt()
+                  return { ok: true, response: '<delegate to="W1">do T</delegate>' }
+                }
+                // 预算收尾发前换代：T 在调用 prompt() 前已切到 r_t_v2
+                store.update(childT.id, { status: 'done', runId: 'r_t_v2', result: 'TAIL_V2_FRESH', endedAt: 300, delegateDeliveredAt: undefined })
+                tailPrompt = typeof prompt === 'function' ? (prompt() ?? '') : prompt
+                return { ok: true, response: '<review of="#2" verdict="pass" note="stale"/>\nTAIL_DONE' }
+              }
+            }
+            await DelegateMod.runDelegationLoop(
+              parent.id,
+              { sessionId: 's_tail', send: async () => {}, stop: async () => {}, close: async () => {} },
+              { ok: true, response: '<delegate to="W1">do 1</delegate>' },
+              { status: 'running', runId: 'run_tail_p' },
+              {
+                store,
+                runner: fakeRunner,
+                getTeam: () => team,
+                opts: () => ({ mode: 'yolo', notify: false, maxParallel: 4, maxRounds: 1, maxTotalRounds: 4, maxDepth: 2 }),
+                pushTask: () => {},
+                pushEvent: () => {},
+                setMcpActiveReports: (reports) => { tailMcp = reports.map((r) => ({ ...r })) },
+                applyReview: (cid, v) => { tailReviews.push({ cid, v }) }
+              }
+            )
+            assert.equal(sendCount, 2, '应进入预算收尾第 2 次 sendTurn')
+            assert.equal(tailPrompt.includes('TAIL_V1_BODY_MUST_NOT_SEND'), false, 'M5-R2-H1b-TailPreSend 违例：预算收尾发前换代必须替换旧正文')
+            assert.equal(tailMcp.find((r) => r.childId === childT.id)?.fullText?.includes('TAIL_V1_BODY_MUST_NOT_SEND'), false)
+            assert.equal(tailReviews.some((r) => r.cid === childT.id), false)
+            assert.equal(store.get(childT.id)?.delegateDeliveredAt, undefined)
+          }
+
+          // R2-H1b-3：主循环回灌失败兜底摘录（delegate.ts:2002）严格按状态取值，失败/在途单绝不复用旧 result
+          {
+            const store = new TaskStore(path.join(dir, 'r2-fallback'))
+            const parent = store.create({ title: 'r2-fb-lead', prompt: 'p', workdir: '', backend: 'mock', agentId: 'lead', issueId: 'iss_fb_1' })
+            store.update(parent.id, { status: 'running', runId: 'run_fb_p' })
+            const cFail = store.create({ title: 'FB-fail', prompt: 'do fb', workdir: '', backend: 'mock', agentId: 'w1', parentTaskId: parent.id, delegateSourceRunId: 'run_fb_p' })
+            store.update(cFail.id, { status: 'failed', runId: 'r_fb_2', result: 'STALE_V1_FALLBACK_SHOULD_NOT_LEAK', error: 'REAL_FAIL_EXCERPT_ERR', endedAt: 500 })
+            let taken = false
+            const comments = []
+            const fakeRunner = {
+              async takeEarlySpawns() {
+                if (taken) return { entries: [], seenKeys: new Set(['W1\ndo fb']) }
+                taken = true
+                return { entries: [{ childId: cFail.id, call: { to: 'W1', prompt: 'do fb' } }], seenKeys: new Set(['W1\ndo fb']) }
+              },
+              async spawnDelegateChild() { return null },
+              recordDelegateRejection() {},
+              peekDelegateRejections() { return [] },
+              acknowledgeDelegateRejections() {},
+              async sendTurn() {
+                return { ok: false, response: '', error: 'session dead' }
+              }
+            }
+            await DelegateMod.runDelegationLoop(
+              parent.id,
+              { sessionId: 's_fb', send: async () => {}, stop: async () => {}, close: async () => {} },
+              { ok: true, response: '<delegate to="W1">do fb</delegate>' },
+              { status: 'running', runId: 'run_fb_p' },
+              {
+                store,
+                runner: fakeRunner,
+                getTeam: () => team,
+                opts: () => ({ mode: 'yolo', notify: false, maxParallel: 4, maxRounds: 2, maxTotalRounds: 4, maxDepth: 2 }),
+                pushTask: () => {},
+                pushEvent: () => {},
+                addIssueComment: (_iss, text) => { comments.push(text); return { id: `cm_${comments.length}` } }
+              }
+            )
+            assert.equal(comments.length >= 2, true, '回灌失败应同时落全文评论与未送达兜底摘要评论')
+            const fbComment = comments.at(-1) ?? ''
+            assert.equal(fbComment.includes('STALE_V1_FALLBACK_SHOULD_NOT_LEAK'), false, 'M5-R2-H1b-FallbackExcerpt 违例：回灌失败兜底摘录绝不得泄露失败子单的旧成功 result')
+            assert.equal(fbComment.includes('REAL_FAIL_EXCERPT_ERR'), true, 'M5-R2-H1b-FallbackExcerpt 违例：回灌失败兜底摘录应展示真实失败原因')
+          }
+
+          // R2-I12：cancelForParent(parentTaskId, parentRunId) 严格相等匹配——同父、异代、无绑定三组隔离（ConsultService + Broker + InnerCouncilService）
+          {
+            const store = new TaskStore(path.join(dir, 'r2-strict-runid'))
+            const parent = store.create({ title: 'r2-runid-p', prompt: 'p', workdir: '', backend: 'claude', agentId: 'lead' })
+            store.update(parent.id, { status: 'running', runId: 'run_1' })
+
+            // ConsultService（含 running 咨询与 confirm 确认栏）
+            const cStore = new ConsultMod.ConsultStore(path.join(dir, 'r2-cs'))
+            const cancelledTasks = []
+            const svc = new ConsultMod.ConsultService({
+              store: cStore,
+              taskStore: store,
+              getAgents: () => team,
+              createConsultTask: (input) => {
+                const t = store.create(input)
+                store.update(t.id, { status: 'running', runId: `rc_${t.id}` })
+                return store.get(t.id)
+              },
+              enqueueTask: () => {},
+              followUpTask: async () => ({ ok: true, finalText: '' }),
+              cancelTask: async (id) => { cancelledTasks.push(id); store.update(id, { status: 'cancelled', endedAt: Date.now() }) },
+              supportsResume: () => true,
+              hasUiClient: () => true,
+              onConfirmRequest: () => {},
+              pollIntervalMs: 1000
+            })
+            const bRun1 = svc.executeBatch({ sourceTaskId: parent.id, sourceRunId: 'run_1', sourceAgentId: 'lead', calls: [{ to: 'Spec', prompt: 'from run 1' }], consultMode: 'auto' })
+            const bRun2 = svc.executeBatch({ sourceTaskId: parent.id, sourceRunId: 'run_2', sourceAgentId: 'lead', calls: [{ to: 'Spec', prompt: 'from run 2' }], consultMode: 'auto' })
+            const bUnbound = svc.executeBatch({ sourceTaskId: parent.id, sourceAgentId: 'lead', calls: [{ to: 'Spec', prompt: 'from unbound' }], consultMode: 'auto' })
+            await flushMicrotasks()
+            await svc.cancelForParent(parent.id, 'run_1')
+            await flushMicrotasks()
+            const allConsults = cStore.list(parent.id)
+            const recR1 = allConsults.find((c) => c.rounds[0]?.question.includes('from run 1'))
+            const recR2 = allConsults.find((c) => c.rounds[0]?.question.includes('from run 2'))
+            const recUnbound = allConsults.find((c) => c.rounds[0]?.question.includes('from unbound'))
+            assert.equal(recR1?.status, 'cancelled', '匹配 run_1 的咨询应被取消')
+            assert.equal(recR2?.status, 'running', 'M5-R2-I12-StrictRunId 违例：异代 run_2 的咨询绝不得被 run_1 取消波及')
+            assert.equal(recUnbound?.status, 'running', 'M5-R2-I12-StrictRunId 违例：未绑定 parentRunId 的咨询绝不得被指定 run_1 取消放行误杀')
+            // 显式全量取消（省略 parentRunId）应取消剩余全部
+            await svc.cancelForParent(parent.id)
+            await Promise.all([bRun1, bRun2, bUnbound])
+            assert.equal(cStore.get(recR2.id)?.status, 'cancelled')
+            assert.equal(cStore.get(recUnbound.id)?.status, 'cancelled')
+            svc.shutdown()
+
+            // InnerCouncilService（同父、异代、无绑定三组隔离）
+            const clStore = new CouncilMod.InnerCouncilStore(path.join(dir, 'r2-cl'))
+            const clSvc = new CouncilMod.InnerCouncilService({
+              store: clStore,
+              taskStore: store,
+              getAgents: () => team,
+              listBackends: () => ['mock', 'claude'],
+              createCouncilMemberTask: (input) => {
+                const t = store.create(input)
+                store.update(t.id, { status: 'running', runId: `rm_${t.id}` })
+                return store.get(t.id)
+              },
+              enqueueTask: () => {},
+              followUpTask: async () => ({ ok: true, finalText: '' }),
+              cancelTask: async (id) => { store.update(id, { status: 'cancelled', endedAt: Date.now() }) },
+              supportsResume: () => true,
+              pollIntervalMs: 1000
+            })
+            const c1 = clSvc.startCouncil({ parentTaskId: parent.id, parentRunId: 'run_1', maxCouncilsPerTask: 5, request: { topic: 't1', rounds: 1, members: [{ name: 'M1', prompt: 'p' }] } })
+            const c2 = clSvc.startCouncil({ parentTaskId: parent.id, parentRunId: 'run_2', maxCouncilsPerTask: 5, request: { topic: 't2', rounds: 1, members: [{ name: 'M2', prompt: 'p' }] } })
+            const cUnbound = clSvc.startCouncil({ parentTaskId: parent.id, maxCouncilsPerTask: 5, request: { topic: 't0', rounds: 1, members: [{ name: 'M0', prompt: 'p' }] } })
+            assert.equal(c1.ok && c2.ok && cUnbound.ok, true)
+            await flushMicrotasks()
+            await clSvc.cancelForParent(parent.id, 'run_1')
+            await flushMicrotasks()
+            assert.equal(clStore.get(c1.council.id)?.status, 'cancelled', '匹配 run_1 的脑内会议应被取消')
+            assert.equal(clStore.get(c2.council.id)?.status, 'running', 'M5-R2-I12-StrictRunId 违例：异代 run_2 的脑内会议绝不得被 run_1 取消波及')
+            assert.equal(clStore.get(cUnbound.council.id)?.status, 'running', 'M5-R2-I12-StrictRunId 违例：未绑定 parentRunId 的脑内会议绝不得被指定 run_1 取消误杀')
+            await clSvc.cancelForParent(parent.id)
+            clSvc.shutdown()
+          }
+
+          // R2-M2：咨询续聊受理闸——历史 done 但子任务仍在跑（上轮触顶未取消）时，显式传 consultId 必须拒接、不增轮、不扣额度、不调 followUpTask
+          {
+            const store = new TaskStore(path.join(dir, 'r2-cont-gate'))
+            const parent = store.create({ title: 'r2-cg-p', prompt: 'p', workdir: '', backend: 'mock', agentId: 'lead' })
+            store.update(parent.id, { status: 'running', runId: 'run_cg_1' })
+            const clock = clean.createManualMonitorClock()
+            const mgr = new clean.MonitorManager({ clock, hostInstanceId: 'm5-r2-cg', mode: { default: 'off', kinds: { 'child-task': 'enforce' } } })
+            const cStore = new ConsultMod.ConsultStore(path.join(dir, 'r2-cg-store'))
+            let childId = ''
+            let followUpCalls = 0
+            const svc = new ConsultMod.ConsultService({
+              store: cStore,
+              taskStore: store,
+              getAgents: () => team,
+              createConsultTask: (input) => {
+                const t = store.create(input)
+                childId = t.id
+                store.update(t.id, { status: 'done', runId: 'r_cg_1', sessionId: 's_cg', result: 'R1_DONE', endedAt: Date.now() })
+                return store.get(t.id)
+              },
+              enqueueTask: () => {},
+              followUpTask: () => {
+                followUpCalls++
+                store.update(childId, { status: 'running', runId: `r_cg_${followUpCalls + 1}` })
+                return new Promise(() => {})
+              },
+              cancelTask: async () => {},
+              supportsResume: () => true,
+              pollIntervalMs: 1000,
+              roundTimeoutMs: 5000,
+              monitorManager: mgr,
+              clock
+            })
+            const r1 = await svc.executeBatch({ sourceTaskId: parent.id, sourceRunId: 'run_cg_1', sourceAgentId: 'lead', calls: [{ to: 'Spec', prompt: 'r1' }], consultMode: 'auto', maxConsultsPerTask: 5 })
+            const cid = r1[0].consultId
+            const r2P = svc.executeBatch({ sourceTaskId: parent.id, sourceRunId: 'run_cg_1', sourceAgentId: 'lead', calls: [{ to: 'Spec', consultId: cid, prompt: 'r2' }], consultMode: 'auto', maxConsultsPerTask: 5 })
+            await flushMicrotasks()
+            clock.advance(5000)
+            await flushMicrotasks()
+            await r2P
+            assert.equal(store.get(childId)?.status, 'running')
+            const roundsBefore = cStore.get(cid)?.rounds.length
+            const usedBefore = svc.usedRoundsForParent(parent.id)
+            const followUpsBefore = followUpCalls
+            // 显式传 consultId 尝试再次续聊仍在运行的触顶子单
+            let r3Settled = false
+            const r3P = svc.executeBatch({ sourceTaskId: parent.id, sourceRunId: 'run_cg_1', sourceAgentId: 'lead', calls: [{ to: 'Spec', consultId: cid, prompt: 'r3 should reject' }], consultMode: 'auto', maxConsultsPerTask: 5 })
+              .then((res) => { r3Settled = true; return res })
+            await flushMicrotasks()
+            try {
+              assert.equal(r3Settled, true, 'M5-R2-M2-ConsultContinueGate 违例：子任务仍在途的咨询必须立即拒绝续聊，绝不得进入等待')
+              const r3 = await r3P
+              assert.equal(r3[0]?.skipped, true, 'M5-R2-M2-ConsultContinueGate 违例：子任务仍在途的咨询必须直接拒绝续聊')
+              assert.equal(cStore.get(cid)?.rounds.length, roundsBefore, 'M5-R2-M2-ConsultContinueGate 违例：拒接续聊绝不得追加新轮次')
+              assert.equal(svc.usedRoundsForParent(parent.id), usedBefore, 'M5-R2-M2-ConsultContinueGate 违例：拒接续聊绝不得消耗咨询预算')
+              assert.equal(followUpCalls, followUpsBefore, 'M5-R2-M2-ConsultContinueGate 违例：拒接续聊绝不得调用 followUpTask')
+            } finally {
+              svc.shutdown()
+              mgr.dispose('shutdown')
+            }
+          }
+
+          // R2-H2：R2 续聊在父失活后（poll 尚未采样前）兑现不得写库 + 外层 awaitCouncil 触顶视图 summaryText 显式包含未确认原因
+          {
+            const store = new TaskStore(path.join(dir, 'r2-council-h2'))
+            const parent = store.create({ title: 'r2-cl-p', prompt: 'p', workdir: '', backend: 'claude', agentId: 'lead' })
+            store.update(parent.id, { status: 'running', runId: 'run_cl_p' })
+            const clock = clean.createManualMonitorClock()
+            const mgr = new clean.MonitorManager({ clock, hostInstanceId: 'm5-r2-cl', mode: { default: 'off', kinds: { 'child-task': 'enforce' } } })
+            const cStore = new CouncilMod.InnerCouncilStore(path.join(dir, 'r2-cl-inactive'))
+            let parentAlive = true
+            let resolveA = null
+            const svc = new CouncilMod.InnerCouncilService({
+              store: cStore,
+              taskStore: store,
+              getAgents: () => team,
+              listBackends: () => ['mock', 'claude'],
+              createCouncilMemberTask: (input) => {
+                const t = store.create(input)
+                store.update(t.id, { status: 'done', runId: `r_${t.id}`, sessionId: `s_${t.id}`, result: `R1_${input.council.memberName}`, endedAt: Date.now() })
+                return store.get(t.id)
+              },
+              enqueueTask: () => {},
+              followUpTask: (taskId) => {
+                const t = store.get(taskId)
+                if (t?.council?.memberName === 'A') return new Promise((r) => { resolveA = r })
+                return new Promise(() => {})
+              },
+              cancelTask: async () => {},
+              supportsResume: () => true,
+              pollIntervalMs: 1000,
+              monitorManager: mgr,
+              clock
+            })
+            const started = svc.startCouncil({
+              parentTaskId: parent.id,
+              parentRunId: 'run_cl_p',
+              isParentActive: () => parentAlive,
+              request: { topic: 'r2 inactive write', rounds: 2, members: [{ name: 'A', prompt: 'pA' }, { name: 'B', prompt: 'pB' }] }
+            })
+            try {
+              await flushMicrotasks()
+              // 父运行切为失活，且尚未推进 poll（round2Closed 仍为 false）时 A 的续聊兑现
+              parentAlive = false
+              resolveA({ ok: true, finalText: 'LATE_INACTIVE_R2_SHOULD_NOT_PERSIST' })
+              await flushMicrotasks()
+              const rec = cStore.get(started.council.id)
+              assert.equal(Boolean(rec?.members[0]?.rounds[1]?.response?.includes('LATE_INACTIVE_R2_SHOULD_NOT_PERSIST')), false, 'M5-R2-H2-R2InactiveWrite 违例：父运行失活后兑现的 R2 续聊绝不得写入会议记录')
+            } finally {
+              svc.shutdown()
+              mgr.dispose('shutdown')
+            }
+
+            // 外层 awaitCouncil 触顶（成员均已 done，但编排尚未返回时外层触顶）：summaryText 仍必须显式包含未确认原因
+            const cStore2 = new CouncilMod.InnerCouncilStore(path.join(dir, 'r2-cl-outer'))
+            const clock2 = clean.createManualMonitorClock()
+            const mgr2 = new clean.MonitorManager({ clock: clock2, hostInstanceId: 'm5-r2-outer', mode: { default: 'off', kinds: { 'child-task': 'enforce' } } })
+            const svc2 = new CouncilMod.InnerCouncilService({
+              store: cStore2,
+              taskStore: store,
+              getAgents: () => team,
+              listBackends: () => ['mock', 'claude'],
+              createCouncilMemberTask: (input) => {
+                const t = store.create(input)
+                store.update(t.id, { status: 'done', runId: `ro_${t.id}`, sessionId: `so_${t.id}`, result: 'R1_OK', endedAt: Date.now() })
+                return store.get(t.id)
+              },
+              enqueueTask: () => {},
+              followUpTask: () => new Promise(() => {}),
+              cancelTask: async () => {},
+              supportsResume: () => true,
+              pollIntervalMs: 1000,
+              roundTimeoutMs: 5000,
+              monitorManager: mgr2,
+              clock: clock2
+            })
+            const s2 = svc2.startCouncil({
+              parentTaskId: parent.id,
+              parentRunId: 'run_cl_p',
+              request: { topic: 'outer reason', rounds: 1, members: [{ name: 'A', prompt: 'p' }] }
+            })
+            // 强制将 inFlight 替换为一个永不兑现的 Promise，使外层 awaitCouncil 在成员已 done 时触顶
+            svc2.inFlight.set(s2.council.id, new Promise(() => {}))
+            const awaitOuterP = svc2.awaitCouncil(s2.council.id, () => true)
+            await flushMicrotasks()
+            clock2.advance(5000 * 3)
+            await flushMicrotasks()
+            const outerView = await awaitOuterP
+            assert.equal(outerView?.status, 'failed')
+            assert.equal(outerView?.summaryText?.includes('已达总上限'), true, 'M5-R2-H2-OuterReason 违例：外层 awaitCouncil 未确认视图即使无在途成员也必须在 summaryText 中显式传达未确认原因')
+            svc2.shutdown()
+            mgr2.dispose('shutdown')
+          }
+
+          // R2-M1：办公室触顶时若会话任务已切入新 runId（r2 !== observedRunId），绝不得把旧等待的触顶 monitor 事件写给新运行
+          {
+            const store = new TaskStore(path.join(dir, 'r2-office-runid'))
+            const service = new TaskService({ store })
+            const clock = clean.createManualMonitorClock()
+            const mgr = new clean.MonitorManager({ clock, hostInstanceId: 'm5-r2-off', mode: { default: 'off', kinds: { 'child-task': 'enforce' } } })
+            const emitted = []
+            let bootId = ''
+            const reg = new SessionsMod.AgentSessionRegistry({
+              store,
+              taskService: service,
+              runner: {
+                enqueue: (t) => { bootId = t.id; store.update(t.id, { status: 'running', runId: 'run_off_v1' }) },
+                followUp: async () => ({ ok: true, finalText: 'ok' })
+              },
+              getAgents: () => [{ id: 'cap_r2', name: 'CapR2', backend: 'claude', role: '队长' }],
+              waitPollMs: 1000,
+              waitTimeoutMs: 5000,
+              monitorManager: mgr,
+              clock,
+              emitMonitorEvent: (tid, ev, expectedRunId) => emitted.push({ tid, ev, expectedRunId })
+            })
+            let errText = ''
+            const ensP = reg.ensure('cap_r2', { meetingId: 'mtg_runid' }).catch((e) => { errText = e instanceof Error ? e.message : String(e) })
+            await flushMicrotasks()
+            assert.ok(bootId)
+            // 触发触顶并同步将任务切到新运行 run_off_v2（模拟恢复续体前任务已换代）
+            clock.advance(5000)
+            store.update(bootId, { status: 'running', runId: 'run_off_v2' })
+            await flushMicrotasks()
+            await ensP
+            assert.equal(errText.includes('总上限'), true)
+            assert.equal(emitted.length, 0, 'M5-R2-M1-OfficeCappedRunId 违例：办公室任务已切至 run_off_v2 时，绝不得把 run_off_v1 的触顶 monitor 事件写到新运行上')
+            mgr.dispose('shutdown')
+          }
+        } finally {
+          await rm(dir, { recursive: true, force: true }).catch(() => {})
+        }
+      }
+
+      // M5-8：红队终审 R3 闭环回归（真实 Git 仓库排队换代合入阻断、真实 TaskRunner MCP 审核排队换代阻断、真实 Git 循环收尾换代阻断、办公室首读 EIO 清理）
+      const runM5RedteamR3Closure = async ({
+        AutoMergeMod = autoMergeMod,
+        RunnerCtor = TaskRunner,
+        DelegateMod = delegateMod,
+        SessionsMod = sessionsMod
+      } = {}) => {
+        const dir = await mkdtemp(path.join(temp, 'm5-r3-'))
+        const git = (cwd, args) => execFileSync('git', ['-c', 'core.fscache=false', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+        const initRepo = async (repoDir, branches) => {
+          await writeFile(path.join(repoDir, 'base.txt'), 'base\n', 'utf8')
+          git(repoDir, ['init', '-b', 'main'])
+          git(repoDir, ['config', 'user.email', 'm5-test@example.com'])
+          git(repoDir, ['config', 'user.name', 'M5 Test'])
+          git(repoDir, ['add', 'base.txt'])
+          git(repoDir, ['commit', '-m', 'init main'])
+          for (const br of branches) {
+            git(repoDir, ['checkout', '-b', br.name, 'main'])
+            for (const f of br.files) {
+              await writeFile(path.join(repoDir, f.path), f.content, 'utf8')
+              git(repoDir, ['add', f.path])
+              git(repoDir, ['commit', '-m', f.msg])
+            }
+            git(repoDir, ['checkout', 'main'])
+          }
+        }
+        try {
+          // R3-1：真实 Git 仓库 mergeChildToBase 排队期间换代（v1 审核入队 → 排队中子单换代完成 v2 → 释放队列后拒绝合入 v2，正对照组版本一致正常合入）
+          {
+            const repoDir = await mkdtemp(path.join(dir, 'repo-q-'))
+            await initRepo(repoDir, [
+              { name: 'agentdeck/r3q_c1', files: [{ path: 'v1.txt', content: 'v1\n', msg: 'v1' }, { path: 'v2_unreviewed.txt', content: 'v2\n', msg: 'v2' }] },
+              { name: 'agentdeck/r3q_c2', files: [{ path: 'ok_match.txt', content: 'ok\n', msg: 'ok' }] }
+            ])
+            const store = new TaskStore(path.join(dir, 'store-r3q'))
+            const leader = store.create({ title: 'r3q-lead', prompt: 'p', workdir: repoDir, backend: 'mock', agentId: 'lead' })
+            store.update(leader.id, { status: 'running', runId: 'run_r3q_lead' })
+            const c1 = store.create({
+              title: 'r3q-c1', prompt: 'p', workdir: path.join(dir, 'wt-gone-c1'), backend: 'mock',
+              parentTaskId: leader.id, workerIndex: 1, delegateSourceRunId: 'run_r3q_lead',
+              worktree: { path: path.join(dir, 'wt-gone-c1'), branch: 'agentdeck/r3q_c1', baseBranch: 'main', cleanupStatus: 'removed' }
+            })
+            store.update(c1.id, { status: 'done', runId: 'run_c1_v1', attempt: 1, endedAt: 1001, result: 'V1_OK' })
+            const c2 = store.create({
+              title: 'r3q-c2', prompt: 'p', workdir: path.join(dir, 'wt-gone-c2'), backend: 'mock',
+              parentTaskId: leader.id, workerIndex: 2, delegateSourceRunId: 'run_r3q_lead',
+              worktree: { path: path.join(dir, 'wt-gone-c2'), branch: 'agentdeck/r3q_c2', baseBranch: 'main', cleanupStatus: 'removed' }
+            })
+            store.update(c2.id, { status: 'done', runId: 'run_c2_v1', attempt: 1, endedAt: 1002, result: 'C2_OK' })
+            const v1Expected = { status: 'done', runId: 'run_c1_v1', attempt: 1, endedAt: 1001 }
+            const c2Expected = { status: 'done', runId: 'run_c2_v1', attempt: 1, endedAt: 1002 }
+            const tracker = new AutoMergeMod.RunBaseMergeTracker(leader.id, 'run_r3q_lead')
+            const notes = []
+            const ports = { store, pushTask: () => {}, note: (_id, text) => notes.push(text) }
+            let releaseGate
+            const gateSignal = new Promise((r) => { releaseGate = r })
+            const gateP = tracker.enqueue(() => gateSignal)
+            const mergeDriftP = AutoMergeMod.mergeChildToBase(ports, tracker, {
+              leaderTaskId: leader.id,
+              childId: c1.id,
+              seq: 1,
+              expectedLeader: { status: 'running', runId: 'run_r3q_lead' },
+              expectedChild: v1Expected,
+              trigger: 'review_pass',
+              isActive: () => true
+            })
+            await flushMicrotasks()
+            // 排队期间子单换代并以 v2 完成（v2_unreviewed.txt 在工作分支上）
+            store.update(c1.id, { status: 'done', runId: 'run_c1_v2', attempt: 2, endedAt: 2002, result: 'V2_UNREVIEWED' })
+            releaseGate()
+            await gateP
+            const driftOutcome = await mergeDriftP
+            assert.equal(driftOutcome.status, 'failed', 'M5-R3-AutoMerge-QueuedDrift 违例：合入排队期间子单换代至 v2 时必须拒绝合入')
+            assert.equal(existsSync(path.join(repoDir, 'v2_unreviewed.txt')), false, 'M5-R3-AutoMerge-QueuedDrift 违例：排队期间换代的 v2 提交绝不得合入 main')
+            assert.equal(tracker.mergedChildIds.has(c1.id), false, 'M5-R3-AutoMerge-QueuedDrift 违例：被拒合入的换代子单绝不得计入 mergedChildIds')
+            // 正对照：版本一致的 c2 在同一真实 Git 仓库正常合入 main
+            const okOutcome = await AutoMergeMod.mergeChildToBase(ports, tracker, {
+              leaderTaskId: leader.id,
+              childId: c2.id,
+              seq: 2,
+              expectedLeader: { status: 'running', runId: 'run_r3q_lead' },
+              expectedChild: c2Expected,
+              trigger: 'review_pass',
+              isActive: () => true
+            })
+            assert.equal(okOutcome.status, 'merged', '版本一致的正对照组子单必须正常合入 main')
+            assert.equal(existsSync(path.join(repoDir, 'ok_match.txt')), true, '正对照组改动必须真实落到 main')
+          }
+
+          // R3-2：真实 TaskRunner MCP submitReview 排队期间换代——expectedChild 必须透传进 mergeChildToBase，排队中换代绝不合入 v2
+          {
+            const repoDir = await mkdtemp(path.join(dir, 'repo-mcp-'))
+            await initRepo(repoDir, [
+              { name: 'agentdeck/r3m_c1', files: [{ path: 'v1.txt', content: 'v1\n', msg: 'v1' }, { path: 'v2_mcp_unreviewed.txt', content: 'v2\n', msg: 'v2' }] }
+            ])
+            const store = new TaskStore(path.join(dir, 'store-r3m'))
+            const mockBackend = { id: 'mock', label: 'Mock', supportsResume: true, async probe() { return { ok: true, detail: 'ok' } }, async start() { throw new Error('unused') } }
+            const runner = new RunnerCtor(
+              store,
+              new Map([['mock', mockBackend]]),
+              () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false, autoMergeToBase: true }),
+              undefined,
+              { send: () => {} }
+            )
+            const leader = store.create({ title: 'r3m-lead', prompt: 'p', workdir: repoDir, backend: 'mock', agentId: 'lead' })
+            const owner = { pid: process.pid, instance: 'm5-r3', token: 'tok-r3' }
+            const claim = { taskId: leader.id, runId: 'run_r3m_lead', owner }
+            store.update(leader.id, { status: 'running', runId: claim.runId, executionOwner: owner })
+            const c1 = store.create({
+              title: 'r3m-c1', prompt: 'p', workdir: path.join(dir, 'wt-gone-m1'), backend: 'mock',
+              parentTaskId: leader.id, workerIndex: 1, delegateSourceRunId: claim.runId,
+              worktree: { path: path.join(dir, 'wt-gone-m1'), branch: 'agentdeck/r3m_c1', baseBranch: 'main', cleanupStatus: 'removed' }
+            })
+            store.update(c1.id, { status: 'done', runId: 'run_m1_v1', attempt: 1, endedAt: 3001, result: 'V1_MCP' })
+            const v1Expected = { status: 'done', runId: 'run_m1_v1', attempt: 1, endedAt: 3001 }
+            const tracker = runner.getOrCreateMergeTracker(leader.id, claim.runId)
+            let releaseGate
+            const gateSignal = new Promise((r) => { releaseGate = r })
+            const gateP = tracker.enqueue(() => gateSignal)
+            const binding = runner.buildMcpRunBinding(leader.id, claim, mockBackend)
+            const reviewP = binding.submitReview({ childId: c1.id, seq: 1, verdict: 'pass', expected: v1Expected })
+            await flushMicrotasks()
+            // submitReview 已将合入排进 tracker 队列；排队期间子单换代并以 v2 完成
+            store.update(c1.id, { status: 'done', runId: 'run_m1_v2', attempt: 2, endedAt: 4002, result: 'V2_MCP_UNREVIEWED' })
+            releaseGate()
+            await gateP
+            const reviewRes = await reviewP
+            assert.equal(reviewRes.merge?.status, 'failed', 'M5-R3-Runner-ReviewQueuedDrift 违例：MCP submitReview 必须把 expectedChild 透传进 mergeChildToBase，排队期间换代不得合入 v2')
+            assert.equal(existsSync(path.join(repoDir, 'v2_mcp_unreviewed.txt')), false, 'M5-R3-Runner-ReviewQueuedDrift 违例：MCP 审核排队期间换代产生的 v2 提交绝不得合入 main')
+            await runner.shutdown()
+          }
+
+          // R3-3：真实 Git 仓库 runDelegationLoop（autoMergeToBase: true）发中换代为未送达 v2，循环收尾兜底绝不得按旧快照合入 v2
+          {
+            const repoDir = await mkdtemp(path.join(dir, 'repo-le-'))
+            await initRepo(repoDir, [
+              { name: 'agentdeck/r3le_c1', files: [{ path: 'v1.txt', content: 'v1\n', msg: 'v1' }, { path: 'v2_loopend_unreviewed.txt', content: 'v2\n', msg: 'v2' }] }
+            ])
+            const store = new TaskStore(path.join(dir, 'store-r3le'))
+            const leader = store.create({ title: 'r3le-lead', prompt: 'p', workdir: repoDir, backend: 'mock', agentId: 'lead' })
+            store.update(leader.id, { status: 'running', runId: 'run_r3le_lead' })
+            const c1 = store.create({
+              title: 'r3le-c1', prompt: 'p', workdir: path.join(dir, 'wt-gone-le1'), backend: 'mock',
+              parentTaskId: leader.id, workerIndex: 1, delegateSourceRunId: 'run_r3le_lead',
+              worktree: { path: path.join(dir, 'wt-gone-le1'), branch: 'agentdeck/r3le_c1', baseBranch: 'main', cleanupStatus: 'removed' }
+            })
+            store.update(c1.id, { status: 'done', runId: 'run_le_v1', attempt: 1, endedAt: 5001, result: 'V1_LE_DONE' })
+            const mergeTracker = new AutoMergeMod.RunBaseMergeTracker(leader.id, 'run_r3le_lead')
+            let took = false
+            const events = []
+            const team = [
+              { id: 'lead', name: 'Lead', backend: 'mock', role: '领队', subordinates: ['w1'] },
+              { id: 'w1', name: 'Worker', backend: 'mock', role: '队员' }
+            ]
+            await DelegateMod.runDelegationLoop(
+              leader.id,
+              'sess_r3le',
+              { ok: true, response: 'round1' },
+              { status: 'running', runId: 'run_r3le_lead' },
+              {
+                store,
+                runner: {
+                  spawnDelegateChild: async () => null,
+                  sendTurn: async (_tid, _sess, promptOrBuilder) => {
+                    if (typeof promptOrBuilder === 'function') promptOrBuilder()
+                    // 发中换代：v1 报告发出后、领队回合返回前，子单换代并以 v2 完成（未送达、未审核）
+                    store.update(c1.id, { status: 'done', runId: 'run_le_v2', attempt: 2, endedAt: 6002, result: 'V2_LE_UNREVIEWED' })
+                    return { ok: true, response: 'no review tags, finishing loop' }
+                  },
+                  takeEarlySpawns: async () => {
+                    if (took) return { entries: [], seenKeys: new Set() }
+                    took = true
+                    return { entries: [{ childId: c1.id, call: { to: 'Worker', prompt: 'work' } }], seenKeys: new Set(['Worker\nwork']) }
+                  },
+                  takeDelegateRejections: () => [],
+                  recordDelegateRejection: () => {},
+                  acknowledgeDelegateReceipts: () => {},
+                  hasPendingRetry: () => false
+                },
+                getTeam: () => team,
+                opts: () => ({ mode: 'auto', notify: 'none', maxParallel: 2, maxRounds: 2, maxTotalRounds: 2, maxDepth: 2, autoMergeToBase: true }),
+                mergeTracker,
+                pushTask: () => {},
+                pushEvent: (_id, ev) => events.push(ev)
+              }
+            )
+            assert.equal(existsSync(path.join(repoDir, 'v2_loopend_unreviewed.txt')), false, 'M5-R3-AutoMerge-LoopEndDrift 违例：发中换代为未送达 v2 的子单绝不得经循环收尾兜底自动合入 main')
+            assert.equal(mergeTracker.mergedChildIds.has(c1.id), false, 'M5-R3-AutoMerge-LoopEndDrift 违例：未送达的换代子单绝不得计入 mergedChildIds')
+            assert.equal(events.some((e) => typeof e?.text === 'string' && e.text.includes('跳过收尾自动合入')), true, 'M5-R3-AutoMerge-LoopEndDrift 违例：循环收尾跳过换代子单合入时必须留痕')
+          }
+
+          // R3-4：AgentSessionRegistry 首读 store.get 抛 EIO 时，finally 仍必须清理 activeWaits 与 AbortSignal 监听
+          {
+            const store = new TaskStore(path.join(dir, 'store-r3-eio'))
+            const service = new TaskService({ store })
+            let bootId = ''
+            let failNextGet = false
+            const origGet = store.get.bind(store)
+            store.get = (id) => {
+              if (failNextGet && id === bootId) {
+                failNextGet = false
+                throw new Error('EIO: injected initial waitForTerminal read failure')
+              }
+              return origGet(id)
+            }
+            const reg = new SessionsMod.AgentSessionRegistry({
+              store,
+              taskService: service,
+              runner: {
+                enqueue: (t) => {
+                  bootId = t.id
+                  store.update(t.id, { status: 'running', runId: 'run_eio_1' })
+                  failNextGet = true
+                },
+                followUp: async () => ({ ok: true, finalText: 'ok' })
+              },
+              getAgents: () => [{ id: 'cap_eio', name: 'CapEio', backend: 'claude', role: '队长' }],
+              waitPollMs: 1000
+            })
+            const ac = new AbortController()
+            let addedListeners = 0
+            let removedListeners = 0
+            const origAdd = ac.signal.addEventListener.bind(ac.signal)
+            const origRemove = ac.signal.removeEventListener.bind(ac.signal)
+            ac.signal.addEventListener = (...args) => { addedListeners++; return origAdd(...args) }
+            ac.signal.removeEventListener = (...args) => { removedListeners++; return origRemove(...args) }
+            let caughtErr = ''
+            try {
+              await reg.ensure('cap_eio', { signal: ac.signal })
+            } catch (err) {
+              caughtErr = err instanceof Error ? err.message : String(err)
+            }
+            assert.equal(caughtErr.includes('EIO: injected initial waitForTerminal read failure'), true, '首读 EIO 必须透传给调用方')
+            assert.equal(reg.activeWaits.size, 0, 'M5-R3-Office-InitReadCleanup 违例：首读抛 EIO 时 finally 必须清理 activeWaits 登记')
+            assert.equal(addedListeners > 0 && removedListeners === addedListeners, true, `M5-R3-Office-InitReadCleanup 违例：首读抛 EIO 时 finally 必须移除 abort 监听（added=${addedListeners}, removed=${removedListeners}）`)
+            reg.dispose()
+          }
+        } finally {
+          await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }).catch(() => {})
+        }
+      }
+
+      await runM5ConsultUnifiedWait(consultMod)
+      console.log('PASS m5-consult-unified-wait')
+      await runM5CouncilUnifiedWait(councilMod)
+      console.log('PASS m5-inner-council-unified-wait')
+      await runM5OfficeUnifiedWait(sessionsMod)
+      console.log('PASS m5-office-session-unified-wait')
+      await runM5RunnerBusinessWaitE2E(TaskRunner, consultMod, councilMod)
+      console.log('PASS m5-runner-slot-release-and-consult-council-e2e')
+      await runM5DeliveryTightening(TaskRunner, TaskStore, ledgerMod.DelegateLedger)
+      console.log('PASS m5-delivery-tightening-recovery-and-ledger')
+      await runM5RedteamClosure()
+      console.log('PASS m5-redteam-closure')
+      await runM5RedteamR2Closure()
+      console.log('PASS m5-redteam-r2-closure')
+      await runM5RedteamR3Closure()
+      console.log('PASS m5-redteam-r3-closure')
+
+      // M5 真实源码变异红证（36 项：首轮 12 项 + 红队一审 10 项 + 红队二审 10 项 + 红队三审 4 项，每项精准命中目标 M5 不变量断言）
+      const m5Mutations = [
+        {
+          id: 'm5-consult-10m-cutoff',
+          entry: 'src/main/consult-service.ts',
+          file: 'consult-service.ts',
+          find: '  private resolveTotalCapMs(clampToPoll = true): number {\n    const raw = this.roundTimeoutMsOverride ?? waitTotalCapMs()',
+          replacement: '  private resolveTotalCapMs(clampToPoll = true): number {\n    const raw = this.roundTimeoutMsOverride ?? (10 * 60 * 1000)',
+          expect: 'M5-Consult-No10m 违例',
+          suite: 'm5-consult-unified-wait',
+          run: (mod) => runM5ConsultUnifiedWait(mod)
+        },
+        {
+          id: 'm5-consult-capped-cancels',
+          entry: 'src/main/consult-service.ts',
+          file: 'consult-service.ts',
+          find: "        if (waited.exit === 'capped') {\n          // I07：等待触顶绝不取消仍在运行的咨询子单、绝不伪造成功结果",
+          replacement: "        if (waited.exit === 'capped') {\n          await this.ports.cancelTask(childTask.id).catch(() => {})\n          // I07：等待触顶绝不取消仍在运行的咨询子单、绝不伪造成功结果",
+          expect: 'M5-Consult-Cap-NoKill 违例',
+          suite: 'm5-consult-unified-wait',
+          run: (mod) => runM5ConsultUnifiedWait(mod)
+        },
+        {
+          id: 'm5-consult-capped-fabricates-done',
+          entry: 'src/main/consult-service.ts',
+          file: 'consult-service.ts',
+          find: "            ? { ...r, status: 'failed' as const, error: errMsg, endedAt: cappedAt }",
+          replacement: "            ? { ...r, status: 'done' as const, answer: 'fake', endedAt: cappedAt }",
+          expect: 'M5-Consult-Cap-NoFakeDone 违例',
+          suite: 'm5-consult-unified-wait',
+          run: (mod) => runM5ConsultUnifiedWait(mod)
+        },
+        {
+          id: 'm5-council-10m-cutoff',
+          entry: 'src/main/inner-council.ts',
+          file: 'main/inner-council.ts',
+          find: '  private resolveTotalCapMs(clampToPoll = true): number {\n    const raw = this.roundTimeoutMsOverride ?? waitTotalCapMs()',
+          replacement: '  private resolveTotalCapMs(clampToPoll = true): number {\n    const raw = this.roundTimeoutMsOverride ?? (10 * 60 * 1000)',
+          expect: 'M5-Council-No10m 违例',
+          suite: 'm5-inner-council-unified-wait',
+          run: (mod) => runM5CouncilUnifiedWait(mod)
+        },
+        {
+          id: 'm5-council-capped-cancels',
+          entry: 'src/main/inner-council.ts',
+          file: 'main/inner-council.ts',
+          find: "    if (round1Exit === 'capped' && !this.cancelledIds.has(councilId) && !this.disposed) {\n      // I07：触顶绝不取消仍在运行的参会任务，亦绝不伪造成功结果",
+          replacement: "    if (round1Exit === 'capped' && !this.cancelledIds.has(councilId) && !this.disposed) {\n      await Promise.allSettled(record.members.filter((m) => m.status === 'pending' || m.status === 'running').map((m) => this.ports.cancelTask(m.taskId)))\n      // I07：触顶绝不取消仍在运行的参会任务，亦绝不伪造成功结果",
+          expect: 'M5-Council-Cap-NoKill 违例',
+          suite: 'm5-inner-council-unified-wait',
+          run: (mod) => runM5CouncilUnifiedWait(mod)
+        },
+        {
+          id: 'm5-council-capped-fabricates-done',
+          entry: 'src/main/inner-council.ts',
+          file: 'main/inner-council.ts',
+          find: "    const finalStatus: 'done' | 'failed' | 'cancelled' = hasCancelled ? 'cancelled' : cappedOrInterrupted ? 'failed' : hasAnySuccess ? 'done' : 'failed'",
+          replacement: "    const finalStatus: 'done' | 'failed' | 'cancelled' = hasCancelled ? 'cancelled' : hasAnySuccess ? 'done' : 'failed'",
+          expect: 'M5-Council-Cap-NoFakeDone 违例',
+          suite: 'm5-inner-council-unified-wait',
+          run: (mod) => runM5CouncilUnifiedWait(mod)
+        },
+        {
+          id: 'm5-office-10m-cutoff',
+          entry: 'src/main/agent-sessions.ts',
+          file: 'agent-sessions.ts',
+          find: '    const capMs = Math.max(this.waitPollMs, this.waitTimeoutMsOverride ?? waitTotalCapMs())',
+          replacement: '    const capMs = Math.max(this.waitPollMs, this.waitTimeoutMsOverride ?? (10 * 60 * 1000))',
+          expect: 'M5-Office-No10m 违例',
+          suite: 'm5-office-session-unified-wait',
+          run: (mod) => runM5OfficeUnifiedWait(mod)
+        },
+        {
+          id: 'm5-office-shadow-emits-event',
+          entry: 'src/main/agent-sessions.ts',
+          plugins: [
+            makeSingleFileMutator(
+              'm5-office-shadow-emits-event-cw',
+              'child-wait.ts',
+              "  const emitMonitorEnd = () => {\n    if (!allowMonitorEnd || !tuning.onMonitorEnd || !handle) return\n    if (external && external.modeFor('child-task') !== 'enforce') return",
+              "  const emitMonitorEnd = () => {\n    if (!tuning.onMonitorEnd || !handle) return"
+            ),
+            makeSingleFileMutator(
+              'm5-office-shadow-emits-event-as',
+              'agent-sessions.ts',
+              "        const modeAllowsEvent = !this.monitorManager || this.monitorManager.modeFor('child-task') === 'enforce'",
+              '        const modeAllowsEvent = true'
+            )
+          ],
+          expect: 'M5-Office-Shadow-Event 违例',
+          suite: 'm5-office-session-unified-wait',
+          run: (mod) => runM5OfficeUnifiedWait(mod)
+        },
+        {
+          id: 'm5-recovery-stamps-inflight',
+          entry: 'src/main/runner.ts',
+          file: 'runner.ts',
+          find: '      for (const item of recoveryChildrenToAck) {\n        const latest = this.store.get(item.childId)\n        if (!latest || latest.parentTaskId !== taskId || latest.delegateSourceRunId !== item.delegateSourceRunId) continue\n        this.markChildReportDelivered(item.childId, item.runId, item.expected)\n      }',
+          replacement: '      for (const child of this.store.list().filter((c) => c.parentTaskId === taskId && c.delegateSourceRunId && !c.delegateDeliveredAt)) {\n        this.store.updateIf(child.id, { runId: child.runId }, { delegateDeliveredAt: Date.now() })\n      }',
+          expect: 'M5-Delivery-Recovery-InFlight 违例',
+          suite: 'm5-delivery-tightening-recovery-and-ledger',
+          run: (mod) => runM5DeliveryTightening(mod.TaskRunner, TaskStore, ledgerMod.DelegateLedger)
+        },
+        {
+          id: 'm5-recovery-stamps-midturn',
+          entry: 'src/main/runner.ts',
+          file: 'runner.ts',
+          find: '        if (settled) {\n          recoveryChildrenToAck.push({\n            childId: child.id,\n            runId: child.runId,\n            delegateSourceRunId: child.delegateSourceRunId!,\n            expected: this.childVersionExpectation(child)\n          })\n        }',
+          replacement: '        recoveryChildrenToAck.push({\n          childId: child.id,\n          runId: child.runId,\n          delegateSourceRunId: child.delegateSourceRunId!,\n          expected: { runId: child.runId }\n        })',
+          expect: 'M5-Delivery-Recovery-MidTurn 违例',
+          suite: 'm5-delivery-tightening-recovery-and-ledger',
+          run: (mod) => runM5DeliveryTightening(mod.TaskRunner, TaskStore, ledgerMod.DelegateLedger)
+        },
+        {
+          id: 'm5-ledger-stamps-running',
+          entry: 'src/main/execution/delegate-ledger.ts',
+          file: 'delegate-ledger.ts',
+          find: "      const settled = child.status === 'done' || child.status === 'cancelled'\n        || (child.status === 'failed' && !this.ports.hasPendingRetry?.(childId))\n      if (!settled) continue",
+          replacement: '      const settled = true\n      if (!settled) continue',
+          expect: 'M5-Delivery-Ledger-InFlight 违例',
+          suite: 'm5-delivery-tightening-recovery-and-ledger',
+          run: (mod) => runM5DeliveryTightening(TaskRunner, TaskStore, mod.DelegateLedger)
+        },
+        {
+          id: 'm5-store-keeps-running-delivered',
+          entry: 'src/main/store.ts',
+          file: 'store.ts',
+          find: "  if (typeof out.delegateDeliveredAt !== 'number' || !Number.isFinite(out.delegateDeliveredAt) || out.delegateDeliveredAt <= 0\n    || out.status === 'queued' || out.status === 'running') delete out.delegateDeliveredAt",
+          replacement: "  if (typeof out.delegateDeliveredAt !== 'number' || !Number.isFinite(out.delegateDeliveredAt) || out.delegateDeliveredAt <= 0) delete out.delegateDeliveredAt",
+          expect: 'M5-Delivery-Store-Migrate 违例',
+          suite: 'm5-delivery-tightening-recovery-and-ledger',
+          run: (mod) => runM5DeliveryTightening(TaskRunner, mod.TaskStore, ledgerMod.DelegateLedger)
+        },
+        {
+          id: 'm5-rt-recovery-old-result',
+          entry: 'src/main/runner.ts',
+          file: 'runner.ts',
+          find: "        const detail = !settled\n          ? ''\n          : child.status === 'done'\n            ? (child.result ? `；结果：${safeReceipt(child.result, 400)}` : '')\n            : child.status === 'failed'\n              ? (child.error ? `；错误：${safeReceipt(child.error, 400)}` : '；执行失败（无详细错误）')\n              : (child.error ? `；原因：${safeReceipt(child.error, 400)}` : '')",
+          replacement: "        const detail = child.result ? `；结果：${safeReceipt(child.result, 400)}` : (settled && child.status === 'failed' && child.error ? `；错误：${safeReceipt(child.error, 400)}` : '')",
+          expect: 'M5-RT-H1a-OldResult 违例',
+          suite: 'm5-redteam-closure',
+          run: (mod) => runM5RedteamClosure({ RunnerCtor: mod.TaskRunner })
+        },
+        {
+          id: 'm5-rt-delegate-stale-summary',
+          entry: 'src/main/delegate.ts',
+          file: 'delegate.ts',
+          find: '      const snap = initialSnapshots.get(id)\n      const versionAligned = !!snap && isChildSettled(id) && store.matches(id, snap.expected)',
+          replacement: '      const snap = { child: c, expected: childVersionExpectation(c) }\n      const versionAligned = isChildSettled(id)',
+          expect: 'M5-RT-H1b-StaleSummary 违例',
+          suite: 'm5-redteam-closure',
+          run: (mod) => runM5RedteamClosure({ DelegateMod: mod })
+        },
+        {
+          id: 'm5-rt-council-slow-cancel-overwrite',
+          entry: 'src/main/inner-council.ts',
+          file: 'main/inner-council.ts',
+          find: '    if (!ownedByOrchestrate) {\n      const latest = this.ports.store.get(councilId)',
+          replacement: '    if (!this.inFlight.has(councilId)) {\n      const latest = existing',
+          expect: 'M5-RT-H2-SlowCancelOverwrite 违例',
+          suite: 'm5-redteam-closure',
+          run: (mod) => runM5RedteamClosure({ CouncilMod: mod })
+        },
+        {
+          id: 'm5-rt-council-delete-resurrect',
+          entry: 'src/main/inner-council.ts',
+          file: 'main/inner-council.ts',
+          find: '  private persistExisting(record: InnerCouncilRecord): boolean {\n    if (this.deletedIds.has(record.id) || !this.ports.store.get(record.id)) return false',
+          replacement: '  private persistExisting(record: InnerCouncilRecord): boolean {\n    if (false) return false',
+          expect: 'M5-RT-H2-DeleteResurrect 违例',
+          suite: 'm5-redteam-closure',
+          run: (mod) => runM5RedteamClosure({ CouncilMod: mod })
+        },
+        {
+          id: 'm5-rt-council-cancel-misses-retry',
+          entry: 'src/main/inner-council.ts',
+          file: 'main/inner-council.ts',
+          find: "          || (task.status === 'failed' && this.ports.hasPendingRetry?.(member.taskId) === true)",
+          replacement: '          || false',
+          expect: 'M5-RT-H2-CancelRetryMember 违例',
+          suite: 'm5-redteam-closure',
+          run: (mod) => runM5RedteamClosure({ CouncilMod: mod })
+        },
+        {
+          id: 'm5-rt-council-r2-reject-done',
+          entry: 'src/main/inner-council.ts',
+          file: 'main/inner-council.ts',
+          find: "          if (round2Wait.exit === 'settled' && round2Wait.hasError) {",
+          replacement: '          if (false) {',
+          expect: 'M5-RT-H2-R2RejectDone 违例',
+          suite: 'm5-redteam-closure',
+          run: (mod) => runM5RedteamClosure({ CouncilMod: mod })
+        },
+        {
+          id: 'm5-rt-runner-cancel-no-owner-gate',
+          entry: 'src/main/runner.ts',
+          file: 'runner.ts',
+          find: "    if (task.status === 'running' && (!initialClaim || !this.isCurrentRun(initialClaim))) {\n      return { ok: false, error: '执行归属不在当前运行器，未取消任务' }\n    }",
+          replacement: "    if (task.status === 'running' && (!initialClaim || !this.isCurrentRun(initialClaim))) {\n      void this.consultService?.cancelForParent(taskId).catch(() => {})\n      void this.innerCouncil?.cancelForParent(taskId).catch(() => {})\n      return { ok: false, error: '执行归属不在当前运行器，未取消任务' }\n    }",
+          expect: 'M5-RT-H3-OwnerCancelGate 违例',
+          suite: 'm5-redteam-closure',
+          run: (mod) => runM5RedteamClosure({ RunnerCtor: mod.TaskRunner })
+        },
+        {
+          id: 'm5-rt-childwait-downgrade-leak',
+          entry: 'src/main/execution/child-wait.ts',
+          file: 'child-wait.ts',
+          find: "    if (external && external.modeFor('child-task') !== 'enforce') return\n    const snap = handle.snapshot()",
+          replacement: '    const snap = handle.snapshot()',
+          expect: 'M5-RT-M1-DowngradeLeak 违例',
+          suite: 'm5-redteam-closure',
+          run: (mod) => runM5RedteamClosure({ ChildWaitMod: mod })
+        },
+        {
+          id: 'm5-rt-consult-confirm-hangs-inactive',
+          entry: 'src/main/consult-service.ts',
+          file: 'consult-service.ts',
+          find: '      const stopConfirmWatch = this.watchConfirmCallerActive(batch.batchId, input.isCallerActive)',
+          replacement: '      const stopConfirmWatch = () => {}',
+          expect: 'M5-RT-M2-ConfirmInactive 违例',
+          suite: 'm5-redteam-closure',
+          run: (mod) => runM5RedteamClosure({ ConsultMod: mod })
+        },
+        {
+          id: 'm5-rt-office-retry-bypass',
+          entry: 'src/main/agent-sessions.ts',
+          file: 'agent-sessions.ts',
+          find: '    const needsBootstrap = this.isBootstrapSettled(task) && !task.sessionId',
+          replacement: "    const needsBootstrap = (task.status === 'done' || task.status === 'failed' || task.status === 'cancelled') && !task.sessionId",
+          expect: 'M5-RT-M2-OfficeRetryBypass 违例',
+          suite: 'm5-redteam-closure',
+          run: (mod) => runM5RedteamClosure({ SessionsMod: mod })
+        },
+        {
+          id: 'm5-r2-presend-keeps-old-body',
+          entry: 'src/main/delegate.ts',
+          file: 'delegate.ts',
+          find: '            reportEntries[idxInfo.entryIdx] = childReportEntry(idxInfo.workerLabel, liveStatus, idxInfo.seq, driftNote)',
+          replacement: '            void liveStatus',
+          expect: 'M5-R2-H1b-PreSendBody 违例',
+          suite: 'm5-redteam-r2-closure',
+          run: (mod) => runM5RedteamR2Closure({ DelegateMod: mod })
+        },
+        {
+          id: 'm5-r2-midsend-review-applies',
+          entry: 'src/main/delegate.ts',
+          file: 'delegate.ts',
+          find: '        const sentExpected = deliverExpectations.get(childId)\n        // H1b：文本审核与自动合入必须与发出的报告同版本，发中换代的子单绝不落旧版审核结论\n        if (!sentExpected || !store.matches(childId, sentExpected)) continue',
+          replacement: '        const sentExpected = deliverExpectations.get(childId)\n        void sentExpected',
+          expect: 'M5-R2-H1b-MidSendReview 违例',
+          suite: 'm5-redteam-r2-closure',
+          run: (mod) => runM5RedteamR2Closure({ DelegateMod: mod })
+        },
+        {
+          id: 'm5-r2-mcp-readreport-stale',
+          entry: 'src/main/mcp-delegation-server.ts',
+          file: 'mcp-delegation-server.ts',
+          find: "      if (target.expected && entry.binding.matchesChildVersion && !entry.binding.matchesChildVersion(target.childId, target.expected)) {\n        return {\n          isError: true,\n          payload: {\n            ok: false,\n            error: `单号 #${seq} 在报告发出后已进入新运行，旧版报告全文已作废，请等待最新结果对账。`\n          }\n        }\n      }",
+          replacement: '      if (false) return { isError: true, payload: { ok: false } }',
+          expect: 'M5-R2-H1b-McpStaleReport 违例',
+          suite: 'm5-redteam-r2-closure',
+          run: (mod) => runM5RedteamR2Closure({ McpServerMod: mod })
+        },
+        {
+          id: 'm5-r2-tail-presend-old-body',
+          entry: 'src/main/delegate.ts',
+          file: 'delegate.ts',
+          find: '            tailEntries[idxInfo.entryIdx] = childReportEntry(idxInfo.workerLabel, liveStatus, idxInfo.seq, driftNote)',
+          replacement: '            void liveStatus',
+          expect: 'M5-R2-H1b-TailPreSend 违例',
+          suite: 'm5-redteam-r2-closure',
+          run: (mod) => runM5RedteamR2Closure({ DelegateMod: mod })
+        },
+        {
+          id: 'm5-r2-fallback-excerpt-old-result',
+          entry: 'src/main/delegate.ts',
+          file: 'delegate.ts',
+          find: "            const settled = child ? isChildSettled(id) : false\n            const summary = !child\n              ? '（任务已不存在）'\n              : !settled\n                ? `（${child.status === 'failed' ? '自动重试中' : '运行中'}，尚未终局）`\n                : child.status === 'done'\n                  ? ((child.result ?? '').slice(0, 400) || '（无最终输出）')\n                  : child.status === 'failed'\n                    ? (child.error ? `错误：${child.error.slice(0, 400)}` : '（执行失败）')\n                    : (child.error ? `原因：${child.error.slice(0, 400)}` : '（已取消）')",
+          replacement: "            const summary = (child?.result ?? '').slice(0, 400) || '（无最终输出）'",
+          expect: 'M5-R2-H1b-FallbackExcerpt 违例',
+          suite: 'm5-redteam-r2-closure',
+          run: (mod) => runM5RedteamR2Closure({ DelegateMod: mod })
+        },
+        {
+          id: 'm5-r2-strict-runid-unbound-consult',
+          entry: 'src/main/consult-service.ts',
+          file: 'consult-service.ts',
+          find: '        if (parentRunId !== undefined && this.consultSourceRun.get(c.id) !== parentRunId) return false',
+          replacement: '        if (parentRunId && this.consultSourceRun.get(c.id) && this.consultSourceRun.get(c.id) !== parentRunId) return false',
+          expect: 'M5-R2-I12-StrictRunId 违例',
+          suite: 'm5-redteam-r2-closure',
+          run: (mod) => runM5RedteamR2Closure({ ConsultMod: mod })
+        },
+        {
+          id: 'm5-r2-strict-runid-unbound-council',
+          entry: 'src/main/inner-council.ts',
+          file: 'main/inner-council.ts',
+          find: "      c.status === 'running' && (parentRunId === undefined || c.parentRunId === parentRunId)",
+          replacement: "      c.status === 'running' && (!parentRunId || !c.parentRunId || c.parentRunId === parentRunId)",
+          expect: 'M5-R2-I12-StrictRunId 违例',
+          suite: 'm5-redteam-r2-closure',
+          run: (mod) => runM5RedteamR2Closure({ CouncilMod: mod })
+        },
+        {
+          id: 'm5-r2-consult-continue-live-child',
+          entry: 'src/main/consult-service.ts',
+          file: 'consult-service.ts',
+          find: "          if (found.status === 'running' || found.status === 'pending_confirm' || childStillLive) {",
+          replacement: "          if (found.status === 'running' || found.status === 'pending_confirm') {",
+          expect: 'M5-R2-M2-ConsultContinueGate 违例',
+          suite: 'm5-redteam-r2-closure',
+          run: (mod) => runM5RedteamR2Closure({ ConsultMod: mod })
+        },
+        {
+          id: 'm5-r2-council-r2-inactive-write',
+          entry: 'src/main/inner-council.ts',
+          file: 'main/inner-council.ts',
+          find: '              if (round2Closed || this.deletedIds.has(councilId) || !isParentAlive()) return',
+          replacement: '              if (round2Closed || this.deletedIds.has(councilId)) return',
+          expect: 'M5-R2-H2-R2InactiveWrite 违例',
+          suite: 'm5-redteam-r2-closure',
+          run: (mod) => runM5RedteamR2Closure({ CouncilMod: mod })
+        },
+        {
+          id: 'm5-r2-office-capped-wrong-runid',
+          entry: 'src/main/agent-sessions.ts',
+          file: 'agent-sessions.ts',
+          find: '        const sameRun = liveTask?.runId === observedRunId',
+          replacement: '        const sameRun = true',
+          expect: 'M5-R2-M1-OfficeCappedRunId 违例',
+          suite: 'm5-redteam-r2-closure',
+          run: (mod) => runM5RedteamR2Closure({ SessionsMod: mod })
+        },
+        {
+          id: 'm5-r3-automerge-ignores-expected',
+          entry: 'src/main/auto-merge.ts',
+          plugins: [{
+            name: 'mutate-m5-r3-automerge-ignores-expected',
+            setup(builder) {
+              builder.onLoad({ filter: /[.]ts$/ }, async (args) => {
+                if (path.basename(args.path) !== 'auto-merge.ts') return undefined
+                let src = (await readFile(args.path, 'utf8')).replace(/\r\n/g, '\n')
+                const reps = [
+                  [
+                    "  if (expectedChild && !store.matches(childId, expectedChild)) {\n    const msg = `子单 #${seq} 已进入新运行，跳过基于旧版报告的自动合入`\n    note(leaderTaskId, `⚠ ${msg}`, expectedLeader)\n    return { status: 'failed', message: msg }\n  }",
+                    '  void expectedChild'
+                  ],
+                  [
+                    '  const capturedChild: TaskExpectation = expectedChild\n    ? { ...childIdentityOf(child), ...expectedChild }\n    : childIdentityOf(child)',
+                    '  const capturedChild: TaskExpectation = childIdentityOf(child)'
+                  ]
+                ]
+                for (const [find, rep] of reps) {
+                  const parts = src.split(find)
+                  if (parts.length !== 2) throw new Error(`变异过期: m5-r3-automerge-ignores-expected (${parts.length - 1} matches)`)
+                  src = parts.join(rep)
+                }
+                return { contents: src, loader: 'ts' }
+              })
+            }
+          }],
+          expect: 'M5-R3-AutoMerge-QueuedDrift 违例',
+          suite: 'm5-redteam-r3-closure',
+          run: (mod) => runM5RedteamR3Closure({ AutoMergeMod: mod })
+        },
+        {
+          id: 'm5-r3-runner-review-drops-expected',
+          entry: 'src/main/runner.ts',
+          file: 'runner.ts',
+          find: "            ...(childExpected ? { expectedChild: childExpected } : {}),\n            trigger: 'review_pass',",
+          replacement: "            trigger: 'review_pass',",
+          expect: 'M5-R3-Runner-ReviewQueuedDrift 违例',
+          suite: 'm5-redteam-r3-closure',
+          run: (mod) => runM5RedteamR3Closure({ RunnerCtor: mod.TaskRunner })
+        },
+        {
+          id: 'm5-r3-loopend-skips-delivered-check',
+          entry: 'src/main/delegate.ts',
+          file: 'delegate.ts',
+          find: '      // H1b：收尾兜底自动合入必须与实际送达的子单版本一致，绝不合入未送达或发中换代的新版子单\n      const deliveredExpected = deliveredChildExpectations.get(cid)\n      if (!deliveredExpected || !store.matches(cid, deliveredExpected)) {\n        note(`单 #${idx} 已进入新运行或尚未确认送达，跳过收尾自动合入当前分支 ${baseBranch}`)\n        continue\n      }\n      await mergeChildToBase(autoMergePorts, mergeTracker, {\n        leaderTaskId: taskId,\n        childId: cid,\n        seq: idx,\n        expectedLeader: expected,\n        expectedChild: deliveredExpected,\n        trigger: \'loop_end\',\n        isActive: active\n      })',
+          replacement: '      await mergeChildToBase(autoMergePorts, mergeTracker, {\n        leaderTaskId: taskId,\n        childId: cid,\n        seq: idx,\n        expectedLeader: expected,\n        trigger: \'loop_end\',\n        isActive: active\n      })',
+          expect: 'M5-R3-AutoMerge-LoopEndDrift 违例',
+          suite: 'm5-redteam-r3-closure',
+          run: (mod) => runM5RedteamR3Closure({ DelegateMod: mod })
+        },
+        {
+          id: 'm5-r3-office-init-read-outside-try',
+          entry: 'src/main/agent-sessions.ts',
+          file: 'agent-sessions.ts',
+          find: '    let observedRunId: string | undefined\n    try {\n      observedRunId = this.store.get(taskId)?.runId',
+          replacement: '    let observedRunId = this.store.get(taskId)?.runId\n    try {',
+          expect: 'M5-R3-Office-InitReadCleanup 违例',
+          suite: 'm5-redteam-r3-closure',
+          run: (mod) => runM5RedteamR3Closure({ SessionsMod: mod })
+        }
+      ]
+      for (const mut of m5Mutations) {
+        const out = path.join(temp, `m5-mut-${mut.id}.cjs`)
+        await build({
+          entryPoints: [path.resolve(mut.entry)], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
+          plugins: mut.plugins ?? [makeSingleFileMutator(mut.id, mut.file, mut.find, mut.replacement)]
+        })
+        const mod = (await import(pathToFileURL(out).href)).default
+        let msg = ''
+        try { await mut.run(mod) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes(mut.expect), true, `${mut.id} expected "${mut.expect}", got: ${msg}`)
+        console.log(`MUTATION ${mut.id} -> ${mut.suite}`)
+      }
       }
     }
   }
