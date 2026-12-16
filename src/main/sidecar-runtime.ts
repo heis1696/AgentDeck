@@ -9,6 +9,7 @@ import { GoalController } from './goal-controller'
 import { TaskService } from './task-service'
 import type { TaskCreateInput } from './task-service'
 import { TaskRunner } from './runner'
+import { MonitorManager, createSystemMonitorClock } from './execution/monitor'
 import type { AgentBackend } from './backends/types'
 import { prepareManualTaskStart } from './handoff'
 import { relayIssueCommentOrEvent, type IssueRelayChannels } from './issue-relay'
@@ -52,6 +53,8 @@ export class SidecarRuntime {
   readonly issueStore: IssueStore
   readonly goalStore: GoalStore
   readonly taskService: TaskService
+  /** Sidecar 宿主统一监测器（§2.3 一宿主一管理器；M2 仅对 child-task / dispatch-ack 交权，其余种类保持 off） */
+  readonly monitorManager: MonitorManager
   readonly runner: TaskRunner
   readonly goalController: GoalController
   readonly agents: SidecarAgent[]
@@ -86,6 +89,11 @@ export class SidecarRuntime {
       ['zcode', createZcodeBackend(() => ({ nodePath: this.settings.nodePath, zcodePath: this.settings.zcodePath }))]
     ])
     this.taskService = new TaskService({ store: this.store, issueStore: this.issueStore, getAgent: (id) => this.agents.find((agent) => agent.id === id) })
+    this.monitorManager = new MonitorManager({
+      clock: createSystemMonitorClock(),
+      hostInstanceId: 'sidecar',
+      mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce' } }
+    })
     this.runner = new TaskRunner(this.store, backends, () => ({
       concurrency: this.settings.concurrency,
       mode: this.settings.mode,
@@ -102,6 +110,7 @@ export class SidecarRuntime {
       doomLoopThreshold: this.settings.doomLoopThreshold,
       autoMergeToBase: this.settings.autoMergeToBase ?? true
     }), (task) => this.onTaskChanged(task), {
+      monitorManager: this.monitorManager,
       send: () => {},
       notify: () => {},
       onTaskEvent: (taskId, event) => this.goalController?.onTaskEvent(taskId, event)

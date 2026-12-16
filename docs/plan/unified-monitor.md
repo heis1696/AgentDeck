@@ -1,6 +1,6 @@
 # 统一监测器（Monitor）：等待、超时与存活监测的统一方案
 
-> 状态：**M0、M1 已施工验收完成（2026-12-16）**；用户已拍板放行 **M2 前置收口与 M2 交权**，并确认暂停期间 `totalMs` 冻结、恢复时顺延。施工基线 `main @ 53c48c9`（v0.41.0）。
+> 状态：**M0、M1 已施工验收并提交（`2044dff`，2026-12-16）**；用户已拍板放行 **M2 前置收口与 M2 交权**，并确认暂停期间 `totalMs` 冻结、恢复时顺延；**M2 前置收口与交权（`child-task` 三处 + `dispatch-ack` 两处切 `enforce`，其余保持 `off`）已完成六轮独立红队/复裁闭环（`ccl_mxpn66g2_abca55` / `ccl_mxpo79us_4c195f` / `ccl_mxppc47w_025bb4` / `cns_mxpqaikt_5bff7e` 第 1–3 轮）与五项强制验收门全部闭环，41 组不变量断言（含 16 项真实 Runner E2E）+ 31 项真实源码变异红证及全套验证门全绿，正式提交收口**。M3 及后续阶段待用户授权后启动。施工基线 `main @ 53c48c9`（v0.41.0）。
 > M1 内核经审码判官独立复核后按 §13「独立复核与处置」修正。复核的总体结论（**不能据此交出 M2 裁决权**）不变，M2 的前置条件同见 §13。
 > M0 查清结论见 §19；契约定稿见 §5.5、§10、§11.4；不变量覆盖情况见 §14.5；M1 的范围决定见 §13。
 > 决策：2026-12-16 与用户逐条确认（§2.1）。
@@ -183,11 +183,12 @@ ownerToken           内部校验用，不原样推给界面
 - R4/I04 相同进展指纹不算新进展（每条监测保留最近 128 个指纹，`A → B → 重放 A` 同样不算）。
 - R5/I05 heartbeat、lease、管理器自己的 trace 不作为目标证据或进展。这是内核硬约束、策略不可覆盖：heartbeat / transport / lease 种类的信号，以及自带非证据种类的信号，经策略解释后得到的进展、终态、存活证据一律剥掉，只保留租约时间戳。
 - R6/I06 unknown / quiet 不会自行变成 dead 或成功；dead 只能来自终态（failed / lost）、exit 证据或采样分类；管理器裁决（`capped` / `idle-expired`）不写 succeeded / failed。采样得到的 dead 是推断，随后的真实终态照常写入并结束。
-- R7/I07 `markDelivered` 仅目标终态可盖，且只盖一次。
-- R8/I08 结束后的迟到终态按原监测身份记录，`takeLateDelivery` 只取一次。
-- R9/I12 `authority: 'observer'` 的记录在 enforce 下也不被管理器裁决结束、不回调，只记一条「本该裁决」的预测（`would-end`）并继续观察。
-- R10/I13 `dispose` 后全部 released、零残留定时器、每个结束回调至多一次。
-- R11/I14 同一次求值的优先级：已结束 → 忽略；caller inactive → inactive；目标终态 → settled；wake → woken；总上限 → capped；空转 / 未知预算 → idle-expired；调用方 release → released。信号按到达顺序处理。信号终态、策略给出的终态、唤醒，所有出口都过同一套优先级；enforce 下 `open()` 当场做一次入口判定（调用方已失活或目标已终态则不进入等待）；观察记录一轮记完所有到期的裁决，不被先到的一个遮住。暂停的记录不计时、不裁决，终态与释放信号照常生效，失活在下一次恢复后的检查发现。
+- R7/I07 H2 送达凭据闭环：仅 `enforce + owner` 在存在真实终态或迟到终态时签发 `MonitorDeliveryReceipt`（`claimDelivery` / `takeLateDelivery`）；同一记录并发领取互斥；发送失败调 `releaseDelivery` 释放后可重领重试；`confirmDelivery`（及收紧后的 `markDelivered`）必须凭当前有效凭据且对已绑定的 `targetRunId` 严格相等（`undefined`/消失/换代一律拒签），至多盖章一次。业务层先按子单与目标 `runId` 验身并领证，再组装发送正文（`followUp` 迟到回灌延后至实际调用后端 `send`/`start` 前同步复验、领证并组装，杜绝异步分诊/建连期间目标换代或删除仍发出旧正文），发送并核验成功后才盖 `delegateDeliveredAt` 与落「已回灌」留痕；单目标子单监测绑定首个实际子运行 `target.runId`（`bindTargetRunId`），仅明确继承关系的自动重试可按原 `runId` 换绑（`rebindTargetRunId`），独立换代运行或匿名（`undefined`）信号均不得补记或领证；明确区分「确无宿主 owner 监测记录（如跨重启或非 enforce 降级）」与「有 owner 记录但拒领」，后者禁止发送与盖章，shadow/observer 观察记录绝不阻断或介入业务回灌。
+- R8/I08 结束后的迟到终态与在途路径共用策略与 R5/I05 证据门禁并严格核验已绑定的 `target.runId`（已绑定时拒绝 `undefined` 或不同 `runId`），按原监测身份记录；`takeLateDelivery` 返回可释放重试的凭据，确认送达后至多一次。
+- R9/I12 `authority: 'observer'` 的记录在 enforce 下也不被管理器裁决结束、不回调、不可领发送达凭据，只记一条「本该裁决」的预测（`would-end`）并继续观察。
+- R10/I13 `dispose` 后全部 released、零残留定时器、每个结束回调至多一次；`runEvaluation` 内置 `entry.evaluating` 重入守卫（回调内触发 `release` 零递归栈溢出）；在途 `enforce + owner` 记录因 `setMode` 降级到 `shadow`/`off` 时立即以 `released/disposed` 兑现 `handle.ended`（不调 `onEnded`），防止挂起等待漏槽；`child-wait` 在首次 `onWaiting(liveCount)` 调用前即登记归零责任，且局部 fallback 管理器绝不向宿主 `onOpened` 泄漏局部 ID。
+- R11/I14 同一次求值的优先级：已结束 → 忽略；caller inactive → inactive；目标终态 → settled；wake → woken；总上限 → capped；空转 / 未知预算 → idle-expired；心跳 → heartbeat；调用方 release → released。信号按到达顺序处理。调度、预算、轮询（`pollMs`）与结束耗时共用单一单调时间域（`clock.monotonicNow()`），系统钟早醒按 `isDueAt` 重挂不提前到期；`deferInitialBudgets` 供 `dispatch-ack` 等零窗口契约走宏任务定时触发（保证已兑现/已拒绝 Promise 优先胜出）。暂停期间有效预算时间冻结在 `pausedAt`（暂停中结束不累计暂停时长，暂停中写入证据恢复后不飘到未来），终态与释放信号照常生效，失活在恢复后的检查发现。
+- 句柄淘汰与 `isIdle()`（M2）：惰性淘汰已结束记录（零额外定时器），默认保留上限 `512`、保留时长 `30 分钟`；**业务桶（`enforce + owner`）与观察桶（`shadow`/`off`/`observer`）配额完全独立**，shadow 观察流量与模式降级淘汰永不挤掉业务记录；保护在途领取凭据（`deliveryClaimed`）及明确登记了送达义务（`deliveryObligation: true`）且未送达的全部终态/触顶/空转/迟到记录（含正常 `settled`），硬上限 `max(limit*4, limit+16)` 兜底（硬上限只驱逐非在途领取记录）；无送达义务的快答等记录正常淘汰不挤占调查记录。`activeOwnerCount()` 仅计 `enforce + owner + 未结束（open/paused）`，`isIdle() === (activeOwnerCount() === 0)`，已作为具名在途源 `monitors` 挂入 `TaskRunner.pipeline` 与 `describeBusyReasons()`。
 
 **调度器**：一个逻辑调度器，任何时刻最多一个物理定时器，只为最近的下次检查时间设；每次重算 `revision++`；装定时器前复查 `revision`，同步重入时不覆盖已装上的定时器。求值与调度用同一份有效预算（策略按存活状态筛选），否则策略排出的截止到了却没有状态会变。**空转防护**：上次求值之后没有任何变化的记录，它已到期的截止再求值也不会有结果（观察记录记过预测的裁决即属此类），调度时跳过这些只看更晚的；求值改了状态才允许零延迟再求值一轮。调度异常只进 `onError`，不传回业务调用栈，也不吞已提交的结束（结束事实与回调先交付，再重排）。
 
@@ -467,10 +468,70 @@ expireByIdleBudget()       // 真正的空转裁决
 
 ### M2 子单等待交权
 
-- `child-wait.ts` 的三处调用改走 `enforce`，保持返回契约。
-- `dispatch-ack.ts`：到期只结束快答窗口，绝不取消仍在执行的建单工作。
+- `child-wait.ts` 的三处调用（`delegate.ts` 收编尾等与主循环等 + `runner.ts` `createInvestigateHandler`）改走 `MonitorManager`（`enforce`），保持返回契约与「入口快返零 `onWaiting`、进入等待后任意出口 `onWaiting(0)` 恰好一次」。
+- `dispatch-ack.ts`（`runner.ts` `dispatchWorker` 与 `followupWorker` 两处）改走 `MonitorManager`（`enforce`）：到期只结束快答窗口，绝不取消仍在执行的建单工作；零窗口保持 Promise 微任务优先兼容。
+- 组合根接线（`index.ts` Electron 主进程、`sidecar-runtime.ts` Sidecar）：按「一宿主一管理器」（§2.3）各建 `MonitorManager`，仅对 `child-task` 与 `dispatch-ack` 启用 `enforce`，其余未交权种类保持 `off`；`TaskRunner.pipeline` 挂入 `monitors` 在途源，`shutdown()` 统一 `dispose('shutdown')`。
 
-验收：调查、委派全家族冒烟全绿，加上变异红证。
+验收：调查、委派全家族冒烟全绿，加上 41 组不变量断言（含 16 项真实 Runner E2E 反例）与 31 项真实源码变异红证，以及组合根同构 shadow/off 故障差分（含 `endedRetentionLimit: 1` 混合模式淘汰压测）。
+
+**首轮独立红队复核与处置（2026-12-16，`ccl_mxpn66g2_abca55`）**：审码判官对 M2 全部 13 个改动文件做只读复核，初判阻断并指出 9 项真实缺陷（B1–B2、H1–H3、M1–M4）。领队逐条核实并全部落地修正：
+
+| 编号 | 复核发现 | 处置 |
+|---|---|---|
+| B1 | H2 只约束盖章 API 没约束发送；`followUp` 领证被拒仍可发送并直写送达戳；`confirmDelivery` 把目标消失 `undefined` 当免核验；失败发送前已写「已回灌」 | 已修：`confirmDelivery` 对已绑定 `targetRunId` 严格判等（fail-closed）；`completeInvestigates` 与 `followUp` 均先验身领证再组包，明确区分「无记录」与「有记录拒领」（后者禁发禁盖章），「已回灌」留痕移至 `sendTurn` 与核验确认成功后写入 |
+| B2 | `wakeAt` 与冻结 `mono` 混用时间域导致短轮询饿死长轮询与自身上限；系统钟早醒被当到期 | 已修：彻底移除 `wakeAt`，调度/求值/`lastPollAt`/耗时统一用 `clock.monotonicNow()`；系统钟早醒按 `isDueAt` 跳过并 `Math.ceil` 重挂；差分夹具显式推进逻辑单调时钟（二轮确认闭环） |
+| H1 | 调查 `claim` 在 `await spawnInvestigateChild` 后才取，父换代可被旧调用借壳挂起；`settled` 后重读 `store` 可能串新 `runId` | 已修：建单前冻结父 `claim` 并复查归属、`ownerToken` 绑定；`settled` 严格使用等待裁决瞬间冻结的同一子单快照；二轮移除 `sawPendingRetry` 改用 `pendingAutoRetryFromRun` 谱系换绑 |
+| H2 | 迟到终态分支在证据门禁之前写入，可被 `platform-heartbeat` 伪造 `lateTargetOutcome` 并领证 | 已修：迟到路径与在途路径共用 `strategy.accepts` / `interpret` / `withoutCountedEvidence`（R5/I05）并严格核验已绑定 `target.runId`（门 2 二轮确认通过）；二轮补齐子运行绑定闭环 |
+| H3 | 采样/心跳异常被管理器吞掉导致一直占槽到触顶；在途 `setMode→shadow` 停表且关机不兑现 `ended`；`onOpened` 在 `try/finally` 外 | 已修：`child-wait` 捕获 `read`/`onHeartbeat` 异常立刻 `release` 并重抛归槽、`onOpened` 纳入 `try/finally`；`setMode` 降级在途 `enforce+owner` 立即以 `released/disposed` 兑现 `handle.ended`（不调 `onEnded`）；二轮补齐防递归与首次 `onWaiting` 归槽 |
+| M1 | `isProtectedEnded` 保护所有 `capped`（含无送达义务的快答），容量紧张时挤掉待回灌调查记录 | 已修：引入 `deliveryObligation?: boolean`（仅调查开启），二轮扩展保护至未送达的正常 `settled` 并分桶隔离业务与观察记录 |
+| M2 | `pause()` 仅在 `resume()` 补偿，暂停中结束仍计暂停时长，暂停中写入证据恢复后飘到未来 | 已修：`Monitor.effectiveNow()` 在暂停期冻结在 `pausedAt`，暂停中结束 `elapsedMs` 不含暂停时长，暂停中写入证据恢复后对齐当前 `now`（二轮确认闭环） |
+| M3 | `dispatch-ack` 零窗口（`windowMs=0`）在 `open()` 同步触顶，破坏已兑现/已拒绝 Promise 优先契约 | 已修：新增 `deferInitialBudgets` 让 `dispatch-ack` 零窗口经宏任务定时触发，且 `execution.then` 先于 `handle.ended.then` 注册（二轮确认闭环） |
+| M4 | 缺少真实 Runner H2/H1 端到端闭环、`dispatch-ack-cancel` 变异未实际取消原工作、差分夹具未覆盖 M2 组合根接线 | 已修：`smoke-monitor-invariants` 补齐 `runner-h1-b1-e2e` 全链路测试，强化 `dispatch-ack-cancel` 变异为真正中止原工作；`smoke-monitor-baseline` 注入 M2 同构宿主管理器与故障注入（二轮补齐 B3/B4/H4/H5/H6 端到端回归与 2 项新变异） |
+
+**二轮独立红队复核与处置（2026-12-16，`ccl_mxpo79us_4c195f`）**：审码判官确认 B2、M2、M3 已闭环、门 2（证据等级）通过，同时指出 5 项残留缺口（B3/B4/H4/H5/H6）。领队逐条落实修正并补齐专项端到端测试与真实源码变异红证：
+
+| 编号 | 复核发现 | 处置 |
+|---|---|---|
+| B3 | 生产调查监测未绑定首个实际子运行 `runId`，原运行触顶后独立换代新运行可反填历史监测并领证送达；`sawPendingRetry` 无法区分自动重试与独立换代 | 已修：`Monitor` 新增 `bindTargetRunId` / `rebindTargetRunId`；单目标子单监测（`ids[0] === targetId`）在首次观察到子运行或 `runTask` 首启时冻结 `target.runId`（委派批量等待不绑定单子单，防单队员重试误触发 `superseded`）；`maybeAutoRetry` 经 `pendingAutoRetryFromRun` 仅对明确自动重试显式换绑；排队态取消封口未绑定 `capped` 监测；`recordLateOutcome`/`settleTarget` 对已绑定监测拒绝匿名（`undefined`）或异代 `runId`；`followUp` 严格比对已绑定 `boundRunId === latestChild.runId` 绝不反填历史监测；补齐独立换代拦截 + 合法自动重试 E2E |
+| B4 | `followUp` 在异步分诊 / 建树 / 建连之前就组装并冻结迟到正文，若期间子单换代或删除仍会把旧正文发出 | 已修：提取同步函数 `prepareLateDeliveryAndOutbound()`，延后至真正调用 `sendTurn(...)`（live 路径）与 `backend.start(...)`（resume 路径）前零 `await` 同步复验存储、领取 H2 凭据并组装正文；回落与 `finally` 统一释放未确认凭据；补齐分诊异步换代拦截 E2E |
+| H4 | `read()` 异常调用 `handle.release()` 会同步重入 `runEvaluation` 触发逾千次读取与 `RangeError`；首次 `onWaiting(1)` 部分生效后抛错漏调 `onWaiting(0)` | 已修：`MonitorManager.runEvaluation` 增加 `entry.evaluating` 重入守卫；`child-wait` 的 `read()` 入口检查 `hasCallbackError` 防重入，并在调用首次 `onWaiting(liveCount)` 之前即登记 `waitingNotified = true`（出错时 `finally` 保护原异常并归零退槽）；补齐零递归 + 首次 `onWaiting(1)` 抛错归零测试与 `release-reentry` 源码变异红证 |
+| H5 | 混合模式下 shadow 观察记录与业务记录共用保留配额，容量紧张时 shadow 流量可淘汰待送达的业务调查记录（含正常 `settled`）；shadow 观察记录可干扰 `followUp` 迟到回灌查询 | 已修：`MonitorManager` 彻底分桶隔离 `business`（`enforce+owner`）与 `observer`（`shadow`/`off`/`observer`）淘汰配额，`setMode` 降级仅淘汰 `observer` 桶；`isProtectedEnded` 补齐对未送达正常 `settled`（`deliveryObligation: true`）的保护；`followUp` 仅在 `modeFor('child-task') === 'enforce'` 时认领 `authority === 'owner'` 记录；差分夹具 `ring-full` 下对混合模式 `hostManager` 启用 `endedRetentionLimit: 1` 压测；补齐 `off`/`shadow` 混合容量隔离测试、shadow 观察零阻断 E2E 与 `shadow-evicts-business` 源码变异红证 |
+| H6 | 宿主管理器降级为 `off`/`shadow` 后，`child-wait` / `dispatch-ack` 走局部 fallback 却仍把局部 `monitorId` 回传给宿主 `onOpened`，导致 Runner 向宿主领证查无记录而吞掉正常回灌 | 已修：`child-wait` 仅在 `useExternal === true` 时回调 `onOpened`（`dispatch-ack` 仅在 `useExternal || !external` 时回调），绝不向宿主泄漏局部 fallback ID；补齐单测与降级后完整 Runner 调查回灌照常送达 E2E |
+
+**三轮独立红队复核与处置（2026-12-16，`ccl_mxppc47w_025bb4`）**：审码判官确认 H1/H2/H3/H4/H6/M1 与门 2（证据等级）全部闭环，同时给出 6 个精准反例（在途匿名终态、无 `runId` 取消回执盖戳新运行、触顶前取消/看板移动重跑、`startIsolatedTurn` 异步间隙、发中降级拒签导致重发、切无关种类重挂快答定时器）。领队逐条落实并补齐对应端到端反例与 3 项新增源码变异红证（共 25 项）：
+
+| 编号 | 三轮复核反例 | 处置 |
+|---|---|---|
+| 门 1 / 门 3 | 已绑定 `target.runId` 的在途监测收到匿名（无 `targetRunId`）终态信号时，`apply` 仍接受并补记为 `settled/succeeded` | 已修：`Monitor.apply()` 对已绑定 `target.runId` 的在途终态与 `recordLateOutcome` 同口径严格判等，拒绝 `undefined` 或异代 `runId`；`strategies/index.ts` 与 `MonitorManager`（`deliver` / `checkPriority` / `evaluate`）同步收紧；新增 `inflight-anon-terminal` 变异红证 |
+| 门 4 | 子单未启动即取消形成无 `runId` 失败回执，发送期间人工重跑后，`confirmDelivery` 放行且 `markChildReportDelivered` 反取新 `runId` 盖戳 | 已修：`TaskExpectation` 新增 `endedAt`，`InvestigateReceipt` 与 `followUp` 迟到批次一律携带完整版本期望（`status`/`runId`/`executionOwner`/`attempt`/`endedAt`）；`claimDelivery` 与 `confirmDelivery` 对 `targetRunId` 双向严格判等（无 `runId` 拒绝新 `runId`，有 `runId` 拒绝 `undefined`）；`markChildReportDelivered` 全部改走条件 `updateIf`（绝不无条件写）；补齐端到端反例与 `confirm-undef-allows-run` 变异红证 |
+| B3 | 触顶前取消并在下次轮询前人工重跑（含看板 `tasks:move` / `tasks:retry` / sidecar 重跑清零 `attempt`）绕过封口，人工运行被当首跑绑定 | 已修：引入 `pendingInitialInvestigationRun` 一次性登记与统一入口 `TaskRunner.sealInvestigationTask()`，撤销 `(task.attempt ?? 0) === 0` 猜测；`runner.cancel`、`enforceMeetingGuard`、`ipc/tasks.ts`（`tasks:move`/`tasks:retry`）、`ipc/issues.ts` 与 `sidecar-server.ts` 全部接入统一封口，触顶前取消立即封口在途与已触顶未绑定监测；补齐双通道端到端反例 |
+| B4 | `sendTurn` 转入 `startIsolatedTurn` 时，在异步清理/建连后仍使用旧正文 | 已修：`sendTurn` / `startIsolatedTurn` 支持惰性同步组包函数 `() => string \| null`，`completeInvestigates` 与 `followUp` 均在 `startIsolatedTurn` 异步清理与 MCP 建连完成后、调用 `backend.start` 前零 `await` 同步复验领证组包；补齐 `startIsolatedTurn` 异步换代拦截 E2E |
+| 门 5a | 已领证发出的报告在发送期间遭遇 `setMode` 降级，`confirmDelivery` 拒签并释放，后续追问重复发送 | 已修：`confirmDelivery` 对 `openedAuthoritative && authority === 'owner'` 的已签发在途凭据允许在降级后按实确认送达（降级后仍禁止新签发凭据）；补齐发中降级单测与 Runner E2E（验证仅送一次不重发） |
+| 门 5b | 切换其他无关种类的 `off ↔ shadow` 触发 `reschedule()`，取消并重挂仍在 `enforce` 的快答定时器 | 已修：`setMode` 仅在存在实际进出 `enforce` 的在途条目时才重排定时器（`enforceAffected`），切换其他种类的 `off ↔ shadow` 对仍在 `enforce` 的定时器零取消、零重挂；补齐时钟零扰动断言与 `setmode-reschedules-unrelated` 变异红证 |
+
+**四轮独立复裁与处置（2026-12-16，Astra大人 `cns_mxpqaikt_5bff7e`）**：Astra大人逐项确认三轮 6 个原始反例全部闭环，同时用内存探针给出 5 项新反例（B1/B2/H1/H2/H3）作为最小收口范围。领队逐条落实并补齐全部确定性回归与 3 项新增源码变异红证（共 28 项）：
+
+| 编号 | 四轮复裁反例 | 处置 |
+|---|---|---|
+| B1 | `targetDiffers()` 未比较 `target.runId`，导致异代 `control:wake` / `control:release` / `control:owner-changed`、目标键 `release()` 及冲突参数的 `settleTarget()` 可越权结束当前监测 | 已修：`targetDiffers` 纳入 `differs(left.runId, right.runId)`；`deliver()` 在全部控制分支前统一拒收冲突的 `signal.targetRunId`；`settleTarget()` 拒绝 `value.target.runId` 与第三参数冲突；补齐 6 组异代控制反例与 `target-run-differs` 变异红证 |
+| B2 | `followUp` 先对未送达候选做 `slice(0, 5)` 再核验领证，导致前 5 条异代拒领记录持续饿死第 6 条有效迟到报告 | 已修：遍历全部未送达候选，拒领/异代跳过且不计入 5 篇限额，仅对实际可发送的有效报告施加 5 篇上限并只读计数剩余合法条数作 `overflow`；补齐 5 拒领 + 1 有效 E2E 与 `runner.ts` 真源码变异红证 `late-batch-starvation` |
+| H1 | 自动重试重新排队（`queued` + `runId: undefined`）尚未启动新运行即被取消，`cancel` 先删重试谱系且 `sealInvestigationTask` 跳过已绑定监测，导致父调查被误判 `superseded` 静默吞掉 | 已修：`cancel` 不再提前删 `pendingAutoRetryFromRun`；`sealInvestigationTask` 消费 `retryOriginRunId` 登记 `cancelledRetryLineage`（绑定原 `originRunId` + 取消快照版本期望）并以精确 `originRunId` 结算监测（`checkPriority` 协同不误判 `superseded`）；父任务收到如实取消回执并按版本条件盖戳，不放宽匿名终态规则、后续人工重跑不冒领；补齐完整 Runner E2E |
+| H2 | 已绑定调查目标运行中从库中消失，监测记 `target-lost` + `settledTargetRunId`，但失败回执未带 `runId` 导致发送门禁拒领吞掉通知 | 已修：将「目标已从库消失的事实通知」与「原目标报告送达」明确拆离（不附 `childId`/`monitorId`、不回写送达戳），领队如实收到「调查任务已消失」通知，同时保留已删除子单旧报告禁发禁盖戳保护；补齐完整 Runner E2E |
+| H3 | `shadow` 下创建的显式 `owner` 记录经 `setMode(enforce)` 升权后，`claimDelivery` 成功但 `confirmDelivery` 因 `!openedAuthoritative` 拒签，引发重复回灌 | 已修：新增 `MonitorManager.isAuthoritativeOwner()`，统一 `claimDelivery` / `takeLateDelivery` / `confirmDelivery` / `bindTargetRunId` / `rebindTargetRunId` / `bucketOf` / `isProtectedEnded` / `activeOwnerCount` 与 `TaskRunner` 候选筛选全部以 `openedAuthoritative` 为准，历史 shadow 记录升权后绝不追溯获得业务送达权也不阻断业务兜底（发中降级仍允许按实确认已签发凭据）；补齐单测、Runner E2E 与 `shadow-promotion-bypass` 变异红证 |
+
+**五轮独立复裁与处置（2026-12-16，Astra大人 `cns_mxpqaikt_5bff7e` 第 2 轮）**：Astra大人确认 B1、B2、H2、H1 原反例、H3 已结束升权均已闭环，指出剩余两处内核边界（H1-R 与 H3-R）及 1 项变异断言精确度建议。领队逐条落实并新增 2 项源码变异红证（共 30 项）：
+
+| 编号 | 五轮复裁反例 | 处置 |
+|---|---|---|
+| H1-R | `checkPriority()` 的 `verifiedTargetRunId` 补偿范围过宽，显式调用 `settleTarget(id, 'failed', 'r1')` 时若采样变为匿名 `{ status: 'done' }`，会把匿名成功归因为 `r1` 成功并可领证 | 已修：彻底撤除通用 `checkPriority()` 的匿名终态补偿参数；新增专用入口 `MonitorManager.settleCancelledRetry(id, expectedTargetRunId)`（仅 `sealInvestigationTask` 明确重试谱系取消调用），采样到匿名非 `failed` 终态或异代 `runId` 一律按 `released/superseded` 收口绝不产生成功凭据；补齐 `settleTarget` + `settleCancelledRetry` 双路径回归与 `retry-cancel-anon-success` 变异红证 |
+| H3-R | 仍处于 `open` 的历史 `shadow` `owner` 记录在 `setMode(enforce)` 后虽 `isAuthoritativeOwner=false`/`isIdle=true`，仍占 owner 名额、启动定时器并触发 `read`/`onHeartbeat`/`onEnded` | 已修：`Entry` 冻结 `openedMode`，`shadow` 创建的记录不保留 `read`/`onEnded`/`onHeartbeat` 闭包并在 `setMode(enforce)` 时永久保持纯观察 `shadow`（零定时器、零回调、零 owner 占位、不抢走同目标真实 `enforce+owner` 的信号）；补齐 `open-shadow-owner-promotion` 回归与 `open-shadow-promotes` 变异红证 |
+| 测试质量 | `late-batch-starvation` 变异原以捕获任意异常判红 | 已修：限定为精确命中「前 5 条拒领记录绝不得饿死第 6 条有效迟到报告」断言失败才算红证成立 |
+
+**六轮独立复裁与最终闭环（2026-12-16，Astra大人 `cns_mxpqaikt_5bff7e` 第 3 轮）**：Astra大人确认 H1-R、H3-R 原始反例与变异断言精确度全部通过，且**门 1（身份）、门 2（证据等级）、门 3（结束原因）均已正式裁决通过**，仅余最后一处非定向迟到终态候选优先级边界（`monitor-manager.ts:195`：历史在途 Shadow 排在已触顶业务监测之前）。领队随即完成最小精准修正并补齐四组对照回归与第 31 项真实源码变异红证（`shadow-steals-late-terminal`）：
+
+| 编号 | 六轮复裁唯一剩余反例 | 处置 |
+|---|---|---|
+| 门 4 / 门 5 | `deliver()` 非定向候选优先级中「任意在途记录（含历史 Shadow）」排在「已结束授权业务记录」之前，导致历史 Shadow 截胡已触顶业务监测的迟到终态 | 已修：`deliver()` 拆出 `pickCandidate()`——在 `modeFor(kind) === 'enforce'` 下严格按「在途授权业务 owner → 等待迟到终态的已结束授权业务 owner → 在途 enforce observer → 其余 enforce 记录」路由，历史 Shadow 绝不截胡真实业务迟到终态（显式 `monitorId` 定向投递与 `shadow` 模式原路径不变）；补齐 `shadow-does-not-steal-late-terminal` 四组对照回归与 `shadow-steals-late-terminal` 变异红证，五项强制验收门全部闭环 |
 
 ### M3 可见性
 
@@ -551,7 +612,7 @@ expireByIdleBudget()       // 真正的空转裁决
 
 至少证明以下错误实现会变红：删除身份比较、把未知改判为死亡、把静默到期改为成功、把平台心跳算作真实进展、把报告确认条件从终态放宽到运行中、在用量事件前关闭回合、把快答窗口超时改成取消执行、让旧计时器能删除新记录、删除等待结束后的槽位恢复。
 
-纯内核已做 14 项（`scripts/smoke-monitor-invariants.mjs`；每项指定必须变红的测试，不再把任意异常算作红证）：删除身份比较、只有 taskId 就算可归因、把未知改判为死亡、把静默到期改为成功、把平台心跳算作真实进展、剥掉证据门禁、采样 dead 拒绝真实终态、lost 一律记成 target-dead、观察记录被先到的裁决遮住、指纹只比上一条、dispose 不分两步、去掉入口判定、把报告确认条件从终态放宽到运行中、旧 revision 的回调仍生效。九项里的后三项仍按 §13 的归属延后。
+M1/M2 已落地 **31 项真实源码变异红证**（`scripts/smoke-monitor-invariants.mjs`，41 组断言含 16 项真实 Runner E2E 反例；每项指定必须变红的测试，不再把任意异常算作红证）：删除身份比较、只有 taskId 就算可归因、把未知改判为死亡、把静默到期改为成功、把平台心跳算作真实进展、剥掉证据门禁、迟到终态绕过证据门禁（`late-evidence-gate`）、已绑定在途监测接受匿名终态（`inflight-anon-terminal`）、`targetDiffers` 漏比 `target.runId`（`target-run-differs`）、重试排队取消结算放行匿名成功采样（`retry-cancel-anon-success`）、采样 dead 拒绝真实终态、lost 一律记成 target-dead、观察记录被先到的裁决遮住、指纹只比上一条、dispose 不分两步、去掉入口判定、把报告确认条件从终态放宽到运行中、绕过送达凭据直接盖章（`delivery-bypass`）、忽略目标 runId 换代或消失核验（`delivery-run-mismatch`）、无 `runId` 凭据放行人工重跑新 `runId`（`confirm-undef-allows-run`）、发送失败释放后丢迟到结果（`late-retry-lost`）、删除等待结束后的槽位恢复（`slot-restore`）、去掉 `evaluate` 内 `release` 重入守卫（`release-reentry`）、撤掉业务与观察淘汰分桶隔离（`shadow-evicts-business`）、切换无关种类模式仍重排在途 `enforce` 定时器（`setmode-reschedules-unrelated`）、历史 shadow owner 升权绕过领证门禁（`shadow-promotion-bypass`）、在途历史 shadow 记录随 `setMode(enforce)` 升权执行业务定时器与回调（`open-shadow-promotes`）、非定向迟到终态被历史 shadow 截胡（`shadow-steals-late-terminal`）、迟到批次先截断前 5 条饿死有效报告（`late-batch-starvation`，真源码变异 `runner.ts` 并限定精确饥饿断言）、快答窗口超时取消原建单工作（`dispatch-ack-cancel`）、旧 revision 的回调仍生效。九项原清单里仅剩「在用量事件前关闭回合（`usage-before-close → M6 turn-events`）」按 §13 归属延后。
 
 ### 14.4 现有冒烟里锁定了旧行为的断言
 

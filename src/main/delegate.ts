@@ -71,6 +71,7 @@ import {
 } from './git'
 import { clampIssueCommentBytes } from './issue-relay'
 import { waitForChildTasks } from './execution/child-wait'
+import type { MonitorManager } from './execution/monitor'
 import { waitTotalCapMs } from './execution/wait-policy'
 import { currentGitChanges } from '../shared/git-snapshot'
 import type { McpActiveReportEntry } from './mcp-delegation-server'
@@ -641,6 +642,8 @@ export interface DelegationContext {
   onWaitStart?: (info: { reason: 'delegating'; waitingCount: number }) => void
   /** 领队等待结束：唤回调度槽并清除 Task.suspended */
   onWaitEnd?: () => void
+  /** 宿主统一监测器（M2：委派子单等待交权，enforce 模式） */
+  monitorManager?: MonitorManager
 }
 
 export interface DelegationOutcome {
@@ -1151,7 +1154,16 @@ export async function runDelegationLoop(
       isSettled: (child) => isChildSettled(child.id),
       active,
       onWaiting: (live) => (live > 0 ? ctx.onWaitStart?.({ reason: 'delegating', waitingCount: live }) : ctx.onWaitEnd?.())
-    }, { pollMs: 1500 })
+    }, {
+      pollMs: 1500,
+      ...(ctx.monitorManager ? {
+        monitor: {
+          manager: ctx.monitorManager,
+          identity: { taskId, ...(runId ? { runId } : {}) },
+          targetId: `delegate-tail:${taskId}`
+        }
+      } : {})
+    })
     if (!active()) return
     // 触顶：仍未终态的收编单下方自然跳过、不回灌；它们仍带来源运行与未送达标记，领队下次被唤起时进恢复对账
     if (tailExit === 'capped') note('⚠ 等待收编单已超过等待上限：仍未终态的子单本轮不回灌，保留未送达标记；领队下次被唤起时按状态对账')
@@ -1503,7 +1515,13 @@ export async function runDelegationLoop(
       wakeIf: (ids) => ids.some(isSettledFailure),
       active,
       onWaiting: (live) => (live > 0 ? ctx.onWaitStart?.({ reason: 'delegating', waitingCount: live }) : ctx.onWaitEnd?.())
-    })
+    }, ctx.monitorManager ? {
+      monitor: {
+        manager: ctx.monitorManager,
+        identity: { taskId, ...(runId ? { runId } : {}) },
+        targetId: `delegate-wait:${taskId}`
+      }
+    } : undefined)
     if (!active()) return abandoned()
     if (waitExit === 'capped') {
       note(`⚠ 等待在途派单已超过上限（${Math.round(waitTotalCapMs() / 60_000)} 分钟）：仍有 ${pendingChildren.size} 个在途派单未汇报，保留未送达标记；领队下次被唤起时会看到它们的状态对账`)

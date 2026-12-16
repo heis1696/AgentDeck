@@ -42,7 +42,7 @@ import { SessionTurnRouter } from './execution/session-turn-router'
 import { awaitCleanup } from './execution/cleanup'
 import { gitRepositoryProbe } from './execution/git-probe-cache'
 import { ExecutionKernel, turnTimeoutError, toolIdleBudgetMs } from './execution/execution-kernel'
-import type { MonitorSignalPort } from './execution/monitor/monitor-signal'
+import { MonitorManager, createSystemMonitorClock, isTerminalOutcome, type MonitorDeliveryReceipt, type MonitorSignalPort } from './execution/monitor'
 import { aggregateUsage, fmtTokens } from './usage'
 import { EventPump } from './execution/event-pump'
 import { DelegateLedger } from './execution/delegate-ledger'
@@ -97,9 +97,9 @@ export type ConsultHandler = (input: { sourceTaskId: string; call: ConsultCall; 
  *  report 报告 / failed 未产出结果 / pending 等待已结束但子单仍在跑。后两者绝不进「调查结果」正文。 */
 export type InvestigateReceipt =
   | string
-  | { kind: 'report'; childId: string; text: string; runId?: string }
-  | { kind: 'failed'; childId?: string; text: string; runId?: string }
-  | { kind: 'pending'; childId: string; text: string }
+  | { kind: 'report'; childId: string; text: string; runId?: string; expected?: TaskExpectation; monitorId?: string }
+  | { kind: 'failed'; childId?: string; text: string; runId?: string; expected?: TaskExpectation; monitorId?: string; retryQueuedCancel?: boolean }
+  | { kind: 'pending'; childId: string; text: string; monitorId?: string }
 export type InvestigateHandler = (input: { sourceTaskId: string; call: InvestigateCall; depth: number }) => Promise<InvestigateReceipt | null>
 
 /** Maximum source-session consultation回合 per turn; target depth is capped separately. */
@@ -132,6 +132,8 @@ export type { ChildTaskCreator, TaskCreationRequest, TaskCreator } from './execu
 
 export interface RunnerPorts {
   monitorSignal?: MonitorSignalPort
+  /** 宿主统一监测器（组合根注入；缺省时由 TaskRunner 按当前宿主实例自建，仅对 M2 已交权种类 enforce） */
+  monitorManager?: MonitorManager
   send: (channel: string, payload: unknown) => void
   notify: (task: Task, what: string, body: string) => void
   onTaskEvent?: (taskId: string, event: Omit<TaskEvent, 'seq'>) => void
@@ -188,6 +190,15 @@ export class TaskRunner {
   readonly pipeline: IssuePipeline<Task>
   /** 执行流引擎：实际运行为 FlowNode 组合（见 src/main/pipeline/flow.ts），节点在途账接管线 */
   readonly flowEngine: FlowEngine
+  /** 宿主统一监测器（M2：child-task / dispatch-ack 走 enforce，未交权种类保持 off） */
+  readonly monitorManager: MonitorManager
+  /** B3 明确继承关系的自动重试谱系（taskId → 触发自动重试的失败 runId），仅允许自动重试换绑原调查监测 */
+  private readonly pendingAutoRetryFromRun = new Map<string, string>()
+  /** B3 调查子单首次排队待启动登记：仅建单时尚未运行、未经取消/移动/重跑的原调查单可在首次 runTask 绑定到原监测，防人工重跑冒领 */
+  private readonly pendingInitialInvestigationRun = new Set<string>()
+  /** H1 自动重试重新排队但尚未启动新运行即被取消的明确谱系（monitorId → 原绑定 runId + 取消快照版本期望），
+   *  确保父调查收到如实取消回执而非被误判 superseded，且绝不放宽匿名终态规则或让后续人工重跑冒领 */
+  private readonly cancelledRetryLineage = new Map<string, { taskId: string; originRunId: string; expected: TaskExpectation }>()
   private ports: RunnerPorts
   /** Pending provider batches are flushed at turn and process lifecycle boundaries.
    *  批 → taskId 台账已迁 EventPump（批次 3a，唯一所有者，§6.3）；runner 只留门面委托。 */
@@ -255,7 +266,12 @@ export class TaskRunner {
     this.onTaskChanged = onTaskChanged
     const send = ports.send ?? (() => {})
     const notify = ports.notify ?? (() => {})
-    this.ports = { send, notify, onTaskEvent: ports.onTaskEvent }
+    this.ports = { send, notify, onTaskEvent: ports.onTaskEvent, monitorSignal: ports.monitorSignal, monitorManager: ports.monitorManager }
+    this.monitorManager = ports.monitorManager ?? new MonitorManager({
+      clock: createSystemMonitorClock(),
+      hostInstanceId: 'runner',
+      mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce' } }
+    })
     // 委派台账（批次 4a）先于回合事件工厂装配：turnEvents 的嗅探端口 4a 起直连 ledger
     // （§6.3）；其余端口回调引用 runner 编排面（惰性调用，构造期不触发）
     this.delegateLedger = new DelegateLedger({
@@ -434,7 +450,8 @@ export class TaskRunner {
         { label: 'launchHandles', size: () => this.kernel.launchCount() },
         { label: 'eventBatchers', size: () => this.eventPump.size },
         { label: 'terminationTargets', size: () => this.termination.targetCount },
-        { label: 'executorCleanups', size: () => (this.executor.isIdle() ? 0 : 1) }
+        { label: 'executorCleanups', size: () => (this.executor.isIdle() ? 0 : 1) },
+        { label: 'monitors', size: () => this.monitorManager.activeOwnerCount() }
       ]
     })
     this.pipeline
@@ -922,6 +939,7 @@ export class TaskRunner {
     }
     if (current?.meetingId && current.status === 'queued'
       && this.store.updateIf(current.id, { status: 'queued', runId: current.runId, executionOwner: current.executionOwner }, { status: 'cancelled', endedAt: Date.now() })) {
+      if (current.investigation === true) this.sealInvestigationTask(current.id, { settleCancelled: true })
       this.kernel.sweepTaskExecutionState(current.id, { retry: true, claim: true, lifecycle: 'dispose' })
       this.pushTask(current.id)
     }
@@ -1064,22 +1082,86 @@ export class TaskRunner {
   async spawnInvestigateChild(taskId: string, call: InvestigateCall): Promise<Task | null> {
     return this.childSpawner.spawnInvestigateChild(taskId, call)
   }
+  /** 统一封口调查子单的监测绑定权（供 runner.cancel / enforceMeetingGuard / IPC tasks:move & tasks:retry / sidecar 共用）：
+   *  1) 未启动即取消/移动/重跑：撤销首次绑定资格并封口未绑定在途/触顶监测，防止后续人工运行冒领旧监测；
+   *  2) H1 明确继承的自动重试已重新排队、尚未启动新运行即被取消：消费 retryOriginRunId 精确结算原绑定监测并登记版本期望，
+   *     让父调查收到如实取消回执而非误判 superseded（不放宽匿名终态规则，人工重跑仍不可冒领）。 */
+  sealInvestigationTask(taskId: string, opts: { settleCancelled?: boolean } = {}): void {
+    this.pendingInitialInvestigationRun.delete(taskId)
+    const retryOriginRunId = this.pendingAutoRetryFromRun.get(taskId)
+    this.pendingAutoRetryFromRun.delete(taskId)
+    if (!opts.settleCancelled) {
+      for (const [monId, entry] of this.cancelledRetryLineage) {
+        if (entry.taskId === taskId) this.cancelledRetryLineage.delete(monId)
+      }
+    }
+    const cur = opts.settleCancelled ? this.store.get(taskId) : undefined
+    for (const snap of this.monitorManager.list('child-task')) {
+      if (!this.monitorManager.isAuthoritativeOwner(snap.monitorId) || snap.target.id !== taskId) continue
+      if (snap.lifecycle === 'ended' && snap.end?.exit !== 'capped') continue
+      if (snap.target.runId === undefined) {
+        if (opts.settleCancelled) {
+          this.monitorManager.settleTarget(snap.monitorId, 'failed')
+        } else if (snap.lifecycle !== 'ended') {
+          this.monitorManager.release(snap.monitorId, 'superseded')
+        }
+        continue
+      }
+      if (opts.settleCancelled && retryOriginRunId !== undefined && snap.target.runId === retryOriginRunId) {
+        const hasLineage = !!(cur && this.isInvestigationSettled(cur) && cur.runId === undefined)
+        if (hasLineage) {
+          this.cancelledRetryLineage.set(snap.monitorId, {
+            taskId,
+            originRunId: retryOriginRunId,
+            expected: this.childVersionExpectation(cur!)
+          })
+        }
+        const settled = this.monitorManager.settleCancelledRetry(snap.monitorId, retryOriginRunId)
+        if (!settled && hasLineage) this.cancelledRetryLineage.delete(snap.monitorId)
+      }
+    }
+  }
+
+  /** 为调查子单终局快照生成条件核验期望（含无 runId 的排队取消态），防发送期间人工重跑后被旧回执盖戳 */
+  private childVersionExpectation(snap: Task): TaskExpectation {
+    return {
+      status: snap.status,
+      runId: snap.runId,
+      executionOwner: snap.executionOwner,
+      attempt: snap.attempt,
+      endedAt: snap.endedAt
+    }
+  }
+
   /** 生产调查处理器（index.ts 接线；smoke 经 wait 注入调参）：建只读调查子单 → 经统一子任务等待原语
    *  等其终态 → 带类型回执。不设固定时限：子单在推进就一直等；等待期间让出调度槽（挂起态 investigating）
    *  并按心跳把「仍在等」落到领队时间线。触顶或子单失败一律如实回执，绝不伪装成调查报告。 */
   createInvestigateHandler(wait: ChildWaitTuning = {}): InvestigateHandler {
     return async ({ sourceTaskId, call, depth }) => {
       if (depth >= 1) return { kind: 'failed', text: '调查深度已达上限；请基于已有信息判断。' }
-      const child = await this.spawnInvestigateChild(sourceTaskId, call)
-      if (!child) return { kind: 'failed', text: `调查未能接单：${call.to}` }
+      // H1：建单前先冻结父运行归属，防止异步建单期间父任务换代后旧调查借新运行挂起/抢槽
       const claim = this.kernel.claimOf(sourceTaskId)
+      if (!claim || !this.isCurrentRun(claim)) return null
+      const child = await this.spawnInvestigateChild(sourceTaskId, call)
+      if (!this.isCurrentRun(claim)) return null
+      if (!child) return { kind: 'failed', text: `调查未能接单：${call.to}` }
+      const freshChild = this.store.get(child.id) ?? child
+      const initialTargetRunId = freshChild.runId ?? child.runId
+      if (!initialTargetRunId && freshChild.status === 'queued') {
+        this.pendingInitialInvestigationRun.add(child.id)
+      }
+      let monitorId: string | undefined
+      let settledSnapshot: Task | undefined
       const exit = await waitForChildTasks({
         ids: () => [child.id],
         get: (id) => this.store.get(id),
-        isSettled: (task) => this.isInvestigationSettled(task),
-        active: () => !!claim && this.isCurrentRun(claim),
+        isSettled: (task) => {
+          const settled = this.isInvestigationSettled(task)
+          if (settled) settledSnapshot = { ...task }
+          return settled
+        },
+        active: () => this.isCurrentRun(claim),
         onWaiting: (live) => {
-          if (!claim) return
           if (live > 0) this.suspendForWait(sourceTaskId, claim, { reason: 'investigating', waitingCount: live })
           else this.resumeFromWait(sourceTaskId, claim)
         },
@@ -1087,20 +1169,74 @@ export class TaskRunner {
           const latest = this.store.get(child.id)
           const waited = elapsedMs < 60_000 ? `${Math.max(1, Math.round(elapsedMs / 1000))} 秒` : `${Math.round(elapsedMs / 60_000)} 分钟`
           this.note(sourceTaskId, `⏳ 等待只读调查（${call.to}）：已 ${waited}，子单${latest ? (latest.status === 'queued' ? '排队中' : '运行中') : '已消失'}`,
-            claim ? runCondition(claim) : {})
+            runCondition(claim))
         }
-      }, wait)
-      if (exit === 'inactive') return null
-      const current = this.store.get(child.id)
-      if (!current) return { kind: 'failed', childId: child.id, text: `调查任务已消失：${child.id}` }
-      // 只认终局快照：回执里的 runId 是报告所属的运行；等回灌期间子单若被续聊成新一轮，旧报告的确认不能盖到新运行上
-      if (current.status === 'done') {
-        const text = current.result?.trim()
-        return text ? { kind: 'report', childId: child.id, text, runId: current.runId }
-          : { kind: 'failed', childId: child.id, text: '调查任务已结束但没有返回文字', runId: current.runId }
+      }, {
+        ...wait,
+        monitor: {
+          manager: this.monitorManager,
+          identity: { taskId: sourceTaskId, runId: claim.runId },
+          targetId: child.id,
+          ...(initialTargetRunId ? { targetRunId: initialTargetRunId } : {}),
+          ownerToken: claim.owner?.instance,
+          deliveryObligation: true,
+          onOpened: (id) => { monitorId = id }
+        }
+      })
+      if (exit === 'inactive' || !this.isCurrentRun(claim)) return null
+      const boundRunId = monitorId ? this.monitorManager.get(monitorId)?.target.runId : undefined
+      const receiptFromSettled = (snap: Task): InvestigateReceipt => {
+        const expected = this.childVersionExpectation(snap)
+        if (snap.status === 'done') {
+          const text = snap.result?.trim()
+          return text ? { kind: 'report', childId: child.id, text, runId: snap.runId, expected, ...(monitorId ? { monitorId } : {}) }
+            : { kind: 'failed', childId: child.id, text: '调查任务已结束但没有返回文字', runId: snap.runId, expected, ...(monitorId ? { monitorId } : {}) }
+        }
+        return { kind: 'failed', childId: child.id, text: `调查任务 ${snap.status}：${snap.error ?? '无最终报告'}`, runId: snap.runId, expected, ...(monitorId ? { monitorId } : {}) }
       }
-      if (this.isInvestigationSettled(current)) {
-        return { kind: 'failed', childId: child.id, text: `调查任务 ${current.status}：${current.error ?? '无最终报告'}`, runId: current.runId }
+      // H1 / B3：settled 分支严格从等待裁决瞬间冻结的同一快照取正文、runId 与版本期望，且须与监测器已绑定的子运行一致
+      if (exit === 'settled') {
+        const cur = this.store.get(child.id)
+        const retryCancelled = monitorId ? this.cancelledRetryLineage.get(monitorId) : undefined
+        if (retryCancelled && cur && this.store.matches(child.id, retryCancelled.expected)) {
+          return {
+            kind: 'failed',
+            childId: child.id,
+            text: `调查任务 ${cur.status}：${cur.error ?? '无最终报告'}`,
+            runId: retryCancelled.originRunId,
+            expected: retryCancelled.expected,
+            ...(monitorId ? { monitorId } : {}),
+            retryQueuedCancel: true
+          }
+        }
+        // 排队未启动即经 sealInvestigationTask 外部提前封口时，settledSnapshot 可能尚未在轮询采样中捕获，按当前已终局快照补采
+        const snap = settledSnapshot ?? (() => {
+          return cur && this.isInvestigationSettled(cur) && (boundRunId === undefined ? cur.runId === undefined : cur.runId === boundRunId)
+            ? { ...cur }
+            : undefined
+        })()
+        if (!snap) {
+          // 若子单仍在库中（说明在恢复前已被移回排队或人工重跑，不再属于原取消快照），绝不带 childId/monitorId 回写新任务送达戳
+          if (cur) return { kind: 'failed', text: `调查任务已取消（子单 ${child.id} 已进入后续状态）` }
+          // H2：目标已从库中消失——作为独立事实通知告知领队，不附 childId/monitorId、不盖送达戳，保留目标消失拒签保护
+          return { kind: 'failed', text: `调查任务已消失：${child.id}` }
+        }
+        if (boundRunId !== undefined && snap.runId !== boundRunId) return null
+        return receiptFromSettled(snap)
+      }
+      const current = this.store.get(child.id)
+      if (!current) {
+        if (exit === 'capped' && monitorId) this.monitorManager.settleTarget(monitorId, 'lost', boundRunId)
+        return { kind: 'failed', text: `调查任务已消失：${child.id}` }
+      }
+      // B3：capped 边界补记严格核验目标子运行身份（仅已绑定的原运行或经自动重试显式换绑的运行可补记，绝不反填独立换代运行）
+      const sameInvestigationRun = current.parentTaskId === sourceTaskId && current.investigation === true && !current.delegateDeliveredAt
+        && (monitorId ? boundRunId === current.runId : true)
+      if (this.isInvestigationSettled(current) && sameInvestigationRun) {
+        if (exit === 'capped' && monitorId) {
+          this.monitorManager.settleTarget(monitorId, current.status === 'done' ? 'succeeded' : 'failed', current.runId)
+        }
+        return receiptFromSettled(current)
       }
       // 走到这里只会是触顶（子单仍在运行，或 failed 后还在自动重试退避里）：子单未被取消，结果由 followUp 的迟到调查回灌整篇送达
       const capMs = wait.totalCapMs ?? waitTotalCapMs()
@@ -1108,7 +1244,8 @@ export class TaskRunner {
       return {
         kind: 'pending',
         childId: child.id,
-        text: `等待已超过上限（${capLabel}），子单 ${child.id} 仍在运行、未被取消。`
+        text: `等待已超过上限（${capLabel}），子单 ${child.id} 仍在运行、未被取消。`,
+        ...(monitorId ? { monitorId } : {})
       }
     }
   }
@@ -1642,7 +1779,11 @@ export class TaskRunner {
           })
           .then((child) => (child ? this.registerExternalSpawn(taskId, call, child, expected) : null))
         this.delegateLedger.trackPendingExternalSpawn(taskId, settled)
-        const spawned = await raceDispatchAck(settled)
+        const spawned = await raceDispatchAck(settled, undefined, {
+          manager: this.monitorManager,
+          identity: { taskId, runId: claim.runId },
+          targetId: `dispatch:${call.to}`
+        })
         if (spawned === undefined) {
           this.note(taskId, `⚡ 已受理：${call.to} ← ${call.prompt.slice(0, 50).replace(/\n/g, ' ')}${call.prompt.length > 50 ? '…' : ''}（隔离工作树建立中，大仓可能需要数分钟；建单后自动入队，结果照常回灌）`, expected)
           return { ok: true, pending: true, worker: call.to, status: 'preparing', isolatedWorktree: true }
@@ -1876,7 +2017,11 @@ export class TaskRunner {
             return { ok: false, error: err }
           })
         this.delegateLedger.trackPendingExternalSpawn(taskId, guarded)
-        const ack = await raceDispatchAck(guarded)
+        const ack = await raceDispatchAck(guarded, undefined, {
+          manager: this.monitorManager,
+          identity: { taskId, runId: claim.runId },
+          targetId: `followup:${child.id}`
+        })
         if (ack === undefined) {
           this.note(taskId, `⚡ 已受理追问：${workerName} ← ${call.prompt.slice(0, 50).replace(/\n/g, ' ')}${call.prompt.length > 50 ? '…' : ''}（工作树重开中，稍后自动在原单会话续聊）`, expected)
           return { ok: true, pending: true, childId: child.id, worker: workerName, status: 'preparing', isolatedWorktree: isolated }
@@ -2274,6 +2419,7 @@ export class TaskRunner {
           pushEvent: (id, e) => this.pushEvent(id, e),
           onWaitStart: (info) => this.suspendForWait(taskId, claim, info),
           onWaitEnd: () => this.resumeFromWait(taskId, claim),
+          monitorManager: this.monitorManager,
           applyReview: (childId, verdict, note) => this.applyChildReview(childId, verdict, note),
           addIssueComment: (issueId, text) => this.addIssueComment(issueId, text),
           sendChildSummaryTurn: (childId, content) => this.sendChildSummaryTurn(childId, content),
@@ -2499,8 +2645,8 @@ export class TaskRunner {
       }
       return { finalText: isMcp ? finalText : stripInvestigates(finalText), scanTexts }
     }
-    const reports: Array<{ to: string; text: string; childId?: string; runId?: string }> = []
-    const notices: Array<{ to: string; text: string; pending?: boolean; childId?: string; runId?: string }> = []
+    const reports: Array<{ to: string; text: string; childId?: string; runId?: string; expected?: TaskExpectation; monitorId?: string }> = []
+    const notices: Array<{ to: string; text: string; pending?: boolean; childId?: string; runId?: string; expected?: TaskExpectation; monitorId?: string; retryQueuedCancel?: boolean }> = []
     for (const call of calls) {
       if (!this.isCurrentRun(claim)) return { finalText, scanTexts }
       const receipt = await this.onInvestigate?.({ sourceTaskId: taskId, call, depth })
@@ -2511,29 +2657,133 @@ export class TaskRunner {
       if (typeof receipt === 'string') {
         if (receipt.trim()) reports.push({ to: call.to, text: safe(receipt) })
       } else if (receipt?.kind === 'report') {
-        if (receipt.text.trim()) reports.push({ to: call.to, text: safe(receipt.text), childId: receipt.childId, runId: receipt.runId })
+        if (receipt.text.trim()) reports.push({ to: call.to, text: safe(receipt.text), childId: receipt.childId, runId: receipt.runId, expected: receipt.expected, monitorId: receipt.monitorId })
       } else if (receipt?.kind === 'pending' || receipt?.kind === 'failed') {
-        notices.push({ to: call.to, text: safe(receipt.text), ...(receipt.kind === 'pending' ? { pending: true } : { childId: receipt.childId, runId: receipt.runId }) })
+        notices.push({ to: call.to, text: safe(receipt.text), ...(receipt.kind === 'pending' ? { pending: true } : { childId: receipt.childId, runId: receipt.runId, expected: receipt.expected, monitorId: receipt.monitorId, retryQueuedCancel: receipt.retryQueuedCancel }) })
       }
     }
     if (!reports.length && !notices.length) return { finalText: isMcp ? finalText : stripInvestigates(finalText), scanTexts }
-    // 时间线口径如实：只有真拿到报告才叫「调查结果已回灌」
-    const hasPending = notices.some((notice) => notice.pending)
-    this.note(taskId, reports.length && !notices.length ? '调查结果已回灌，等待继续'
-      : reports.length ? '调查结果已回灌（另有调查未产出结果，原因一并告知），等待继续'
-        : hasPending ? '调查尚未完成：子单仍在运行，已如实告知领队'
-          : '调查未产出结果，原因已告知领队', expected)
-    const feedback = [
-      reports.length ? investigationFeedback(reports) : '',
-      notices.length ? investigationNoticeFeedback(notices, { lateDelivery: !!this.store.get(taskId) && this.supportsLateInvestigationDelivery(this.store.get(taskId)!) }) : ''
-    ].filter(Boolean).join('\n\n')
-    const turn = await this.sendTurn(taskId, session, feedback, claim)
-    if (!this.isCurrentRun(claim)) return { finalText, scanTexts }
-    if (!turn.ok) throw new Error(turn.error || '调查结果回灌回合失败')
-    // 报告与终局失败都已如实送达领队：按回执里的运行身份落送达标记，此后不再进迟到调查回灌
+    // H2 送达凭据闭环（B1 / B4）：先按子单与版本期望（含无 runId 排队取消态）验身并领取送达凭据，再组装回灌正文；
+    // 经 prepareFeedback 延迟到 sendTurn（含 startIsolatedTurn 重建后）真正投递后端前零 await 同步执行；
+    // 有监测记录但拒领（已送达 / 并发已领 / 目标换代或消失）一律禁止发送与盖章；
+    // 发送失败或归属失效立即释放凭据且不写「已回灌」留痕，成功后核验版本与凭据确认盖章再落时间线口径。
+    type DeliverableReport = { to: string; text: string; childId?: string; runId?: string; expected?: TaskExpectation; monitorId?: string; receipt?: MonitorDeliveryReceipt }
+    type DeliverableNotice = { to: string; text: string; pending?: boolean; childId?: string; runId?: string; expected?: TaskExpectation; monitorId?: string; retryQueuedCancel?: boolean; receipt?: MonitorDeliveryReceipt }
+    const claimed: MonitorDeliveryReceipt[] = []
+    const releaseClaimed = () => {
+      for (const receipt of claimed) this.monitorManager.releaseDelivery(receipt)
+      claimed.length = 0
+    }
+    const admitItem = (item: { childId?: string; runId?: string; expected?: TaskExpectation; monitorId?: string; pending?: boolean }): { allowed: boolean; receipt?: MonitorDeliveryReceipt } => {
+      if (item.pending) return { allowed: true }
+      if (item.childId) {
+        const latest = this.store.get(item.childId)
+        if (item.expected) {
+          if (!latest || !this.store.matches(item.childId, item.expected)) return { allowed: false }
+        } else if (item.runId !== undefined && (!latest || latest.runId !== item.runId)) {
+          return { allowed: false }
+        }
+        if (latest?.delegateDeliveredAt) return { allowed: false }
+      }
+      if (!item.monitorId) return { allowed: true }
+      const receipt = this.monitorManager.claimDelivery(item.monitorId, item.runId)
+      if (!receipt) return { allowed: false }
+      claimed.push(receipt)
+      return { allowed: true, receipt }
+    }
+    const deliverableReports: DeliverableReport[] = []
+    const deliverableNotices: DeliverableNotice[] = []
+    let skippedEmptySend = false
+    const prepareFeedback = (): string | null => {
+      releaseClaimed()
+      deliverableReports.length = 0
+      deliverableNotices.length = 0
+      for (const item of reports) {
+        const admitted = admitItem(item)
+        if (admitted.allowed) deliverableReports.push({ ...item, receipt: admitted.receipt })
+      }
+      for (const item of notices) {
+        const admitted = admitItem(item)
+        if (admitted.allowed) deliverableNotices.push({ ...item, receipt: admitted.receipt })
+      }
+      if (!deliverableReports.length && !deliverableNotices.length) {
+        releaseClaimed()
+        skippedEmptySend = true
+        return null
+      }
+      skippedEmptySend = false
+      return [
+        deliverableReports.length ? investigationFeedback(deliverableReports) : '',
+        deliverableNotices.length ? investigationNoticeFeedback(deliverableNotices, { lateDelivery: !!this.store.get(taskId) && this.supportsLateInvestigationDelivery(this.store.get(taskId)!) }) : ''
+      ].filter(Boolean).join('\n\n')
+    }
+    let turn: BackendTurnResult
+    try {
+      turn = await this.sendTurn(taskId, session, prepareFeedback, claim)
+    } catch (error) {
+      releaseClaimed()
+      throw error
+    }
+    if (skippedEmptySend) {
+      releaseClaimed()
+      return { finalText: isMcp ? finalText : stripInvestigates(finalText), scanTexts }
+    }
+    if (!this.isCurrentRun(claim)) {
+      releaseClaimed()
+      return { finalText, scanTexts }
+    }
+    if (!turn.ok) {
+      releaseClaimed()
+      throw new Error(turn.error || '调查结果回灌回合失败')
+    }
+    // 报告与终局失败都已如实送达领队：经版本期望与送达凭据双向严格核验目标 runId 后落送达标记，此后不再进迟到调查回灌
     // （pending 不盖戳——子单还在跑，结果出来后要补送）
-    for (const item of [...reports, ...notices]) {
-      if (item.childId) this.markChildReportDelivered(item.childId, item.runId)
+    let confirmedReports = 0
+    let confirmedTerminalNotices = 0
+    let pendingNotices = 0
+    for (const item of deliverableReports) {
+      const latestRunId = item.childId ? this.store.get(item.childId)?.runId : undefined
+      const stillSameTarget = !item.childId || !item.expected || this.store.matches(item.childId, item.expected)
+      if (item.receipt) {
+        if (stillSameTarget && this.monitorManager.confirmDelivery(item.receipt, { currentTargetRunId: latestRunId })) {
+          confirmedReports++
+          if (item.childId) this.markChildReportDelivered(item.childId, item.runId, item.expected)
+        } else {
+          this.monitorManager.releaseDelivery(item.receipt)
+        }
+      } else if (stillSameTarget) {
+        confirmedReports++
+        if (item.childId) this.markChildReportDelivered(item.childId, item.runId, item.expected)
+      }
+    }
+    for (const item of deliverableNotices) {
+      if (item.pending) {
+        pendingNotices++
+        continue
+      }
+      const latestRunId = item.childId ? this.store.get(item.childId)?.runId : undefined
+      const stillSameTarget = !item.childId || !item.expected || this.store.matches(item.childId, item.expected)
+      if (item.receipt) {
+        const confirmRunId = item.retryQueuedCancel ? item.runId : latestRunId
+        if (stillSameTarget && this.monitorManager.confirmDelivery(item.receipt, { currentTargetRunId: confirmRunId })) {
+          confirmedTerminalNotices++
+          this.cancelledRetryLineage.delete(item.receipt.monitorId)
+          if (item.childId) this.markChildReportDelivered(item.childId, item.retryQueuedCancel ? undefined : item.runId, item.expected)
+        } else {
+          this.monitorManager.releaseDelivery(item.receipt)
+        }
+      } else if (stillSameTarget) {
+        confirmedTerminalNotices++
+        if (item.childId) this.markChildReportDelivered(item.childId, item.runId, item.expected)
+      }
+    }
+    // 时间线口径如实：只在发送并核验成功后才落「调查结果已回灌」，不因失败发送留假留痕
+    const hasNotice = confirmedTerminalNotices > 0 || pendingNotices > 0
+    if (confirmedReports > 0 || hasNotice) {
+      this.note(taskId, confirmedReports > 0 && !hasNotice ? '调查结果已回灌，等待继续'
+        : confirmedReports > 0 ? '调查结果已回灌（另有调查未产出结果，原因一并告知），等待继续'
+          : pendingNotices > 0 ? '调查尚未完成：子单仍在运行，已如实告知领队'
+            : '调查未产出结果，原因已告知领队', expected)
     }
     finalText = turn.response
     scanTexts = [turn.delegationText ?? '', turn.response]
@@ -2541,15 +2791,14 @@ export class TaskRunner {
     return { finalText: isMcp ? finalText : stripInvestigates(finalText), scanTexts }
   }
 
-  /** 记下子单报告送达领队的时间。带上报告所属的 runId 时按它条件写：等回灌期间子单若已被
-   *  续聊成新一轮，旧报告的送达标记不能盖到新运行上（新运行的报告仍需送达）。 */
-  private markChildReportDelivered(childId: string, runId?: string): void {
+  /** 记下子单报告送达领队的时间。始终按条件期望落盘（无 runId 的排队取消回执同样绑定版本期望或 runId=undefined），
+   *  等回灌期间子单若已被续聊或人工重跑成新一轮，旧回执绝不把送达标记盖到新运行上。 */
+  private markChildReportDelivered(childId: string, runId?: string, expected?: TaskExpectation): void {
     const child = this.store.get(childId)
     if (!child || child.delegateDeliveredAt) return
-    if (runId !== undefined && child.runId !== runId) return
-    // 没有运行身份的子单（从未真正跑起来）条件写无处落脚，直接写
-    if (child.runId) this.store.updateIf(childId, { runId: child.runId }, { delegateDeliveredAt: Date.now() })
-    else this.store.update(childId, { delegateDeliveredAt: Date.now() })
+    const condition: TaskExpectation = expected ?? { runId }
+    if (!this.store.matches(childId, condition)) return
+    this.store.updateIf(childId, condition, { delegateDeliveredAt: Date.now() })
   }
 
   /** 迟到调查回灌的候选：本领队名下带调查标记、现已终局却从未送达的只读调查子单（失败/取消同样如实告知）。
@@ -2815,7 +3064,7 @@ export class TaskRunner {
    * 每个回合在这里拿到**自己的**不可变身份（新 generation + 新 stamp）；不会去改写
    * 任何既有回合的身份对象，旧回调因此不可能被"续命"成新回合的回调。
    */
-  private async startIsolatedTurn(taskId: string, content: string, claim: RunClaim, turnOpts?: { thinking?: ThinkingLevel }): Promise<BackendTurnResult> {
+  private async startIsolatedTurn(taskId: string, content: string | (() => string | null), claim: RunClaim, turnOpts?: { thinking?: ThinkingLevel }): Promise<BackendTurnResult> {
     const task = this.store.get(taskId)
     const backend = task && this.backends.get(task.backend)
     if (!task || !backend || !this.isCurrentRun(claim)) return { ok: false, response: '', error: 'Task execution is no longer active' }
@@ -2850,7 +3099,7 @@ export class TaskRunner {
     type IsolatedState = FlowState & { turnResult?: BackendTurnResult }
     const state: IsolatedState = {}
     const ports: ExecutionPorts<IsolatedState> = {
-      start: async () => {
+      start: async (ctx) => {
         if (this.getSharedDir) await this.refreshTaskWorkspaceContext(taskId, task.workdir)
         if ((task.workdir ?? '').trim() && !task.parentTaskId && !task.council && !task.consult && !isOfficeTask(task) && !task.worktree?.sparseDirs?.length) {
           await this.refreshTaskLargeRepoHint(task)
@@ -2862,10 +3111,18 @@ export class TaskRunner {
         const mcpEndpoint = this.resolveDelegationTransport(backend) === 'mcp'
           ? await this.prepareMcpEndpoint(taskId, claim, backend, 'new')
           : undefined
+        // B4：在异步清理/建连完成后、调用 backend.start 前零 await 同步复验并组装最终正文
+        const rawPrompt = typeof content === 'function' ? content() : content
+        if (rawPrompt === null) {
+          state.turnResult = { ok: true, response: '' }
+          ctx.interrupted = { reason: 'empty-content' }
+          return
+        }
+        const prompt = this.appendFamilyNotesDeltaIfNeeded(taskId, rawPrompt)
         const session = await this.executor.start(
           () => backend.start({
             idleTimeoutMs: this.backendIdleBudgetMs(taskId),
-            prompt: content,
+            prompt,
             workdir: task.workdir,
             mode: this.opts().mode,
             model: task.council?.model ?? me?.model,
@@ -2917,7 +3174,7 @@ export class TaskRunner {
     return { ok: false, response: '', error: flow.error ?? 'Task execution is no longer active' }
   }
 
-  async sendTurn(taskId: string, session: BackendSession, content: string, expected?: string | RunClaim, turnOpts?: { thinking?: ThinkingLevel; thinkingProtocol?: string }): Promise<BackendTurnResult> {
+  async sendTurn(taskId: string, session: BackendSession, content: string | (() => string | null), expected?: string | RunClaim, turnOpts?: { thinking?: ThinkingLevel; thinkingProtocol?: string }): Promise<BackendTurnResult> {
     const claim = typeof expected === 'object' && expected !== null ? expected : this.claimForRun(taskId, expected)
     const installed = this.kernel.sessionOf(taskId)
     if (!claim || !this.store.matches(taskId, runCondition(claim)) || !installed) {
@@ -2942,11 +3199,16 @@ export class TaskRunner {
       const protocol = (this.getTeam?.() ?? []).find((agent) => agent.id === this.store.get(taskId)?.agentId)?.thinkingProtocol
       if (protocol) effectiveTurnOpts = { ...effectiveTurnOpts, thinkingProtocol: protocol }
     }
-    // 运行中家族备注热同步：版本递增后本回合消息末尾附增量同步块（回灌/续轮统一入口；startIsolatedTurn 重建路同样覆盖）
-    content = this.appendFamilyNotesDeltaIfNeeded(taskId, content)
     if (!this.sessionMayOpenNewTurn(session)) {
       return this.startIsolatedTurn(taskId, content, claim, effectiveTurnOpts)
     }
+    // B4：在真正调用 session.send 前零 await 同步复验并组装最终正文；无内容可发时直接返回不启动回合
+    const rawPrompt = typeof content === 'function' ? content() : content
+    if (rawPrompt === null) {
+      return { ok: true, response: '' }
+    }
+    // 运行中家族备注热同步：版本递增后本回合消息末尾附增量同步块（回灌/续轮统一入口；startIsolatedTurn 重建路同样覆盖）
+    const outbound = this.appendFamilyNotesDeltaIfNeeded(taskId, rawPrompt)
     // 换代先作废在飞回合（含"没有终态就被放弃"的判定），再开启已证明可复用的连接。
     const gen = this.bumpTurnGen(taskId)
     const turn = this.openTurn(taskId, router, claim, gen, router.owner)
@@ -2961,7 +3223,7 @@ export class TaskRunner {
     try {
       // send 不阻塞裁决：立即失败（连接已死等）要马上浮出，不能干等空转上限；
       // 看门狗触发的 stop 会让 send 以 reject 收尾，统一按超时语义上报
-      void session.send(content, turn.stamp, { ...effectiveTurnOpts, idleTimeoutMs: this.backendIdleBudgetMs(taskId) }).catch((e) => {
+      void session.send(outbound, turn.stamp, { ...effectiveTurnOpts, idleTimeoutMs: this.backendIdleBudgetMs(taskId) }).catch((e) => {
         // 只有这一回合自己的失败才作废它；迟到的 reject 不得连累后继回合
         router.abandonTurn(turn.stamp.id)
         settleTurn(idleFired !== undefined ? turnTimeoutError(idleFired) : { ok: false, response: '', error: e instanceof Error ? e.message : String(e) })
@@ -3101,6 +3363,24 @@ export class TaskRunner {
     }
     const claim: RunClaim = { taskId, runId, owner }
     this.kernel.setClaim(taskId, claim)
+    // B3 调查子单运行绑定：自动重试经 pendingAutoRetryFromRun 显式换绑；
+    // 首次实际启动仅认领经 pendingInitialInvestigationRun 登记且未经取消/移动/重跑的原排队调查单
+    const retryParentRunId = this.pendingAutoRetryFromRun.get(taskId)
+    if (retryParentRunId) {
+      this.pendingAutoRetryFromRun.delete(taskId)
+      this.pendingInitialInvestigationRun.delete(taskId)
+      for (const snap of this.monitorManager.list('child-task')) {
+        if (this.monitorManager.isAuthoritativeOwner(snap.monitorId) && (snap.lifecycle !== 'ended' || snap.end?.exit === 'capped') && snap.target.id === taskId && snap.target.runId === retryParentRunId && !snap.delivered) {
+          this.monitorManager.rebindTargetRunId(snap.monitorId, retryParentRunId, runId)
+        }
+      }
+    } else if (this.pendingInitialInvestigationRun.delete(taskId) && task.investigation === true && !task.delegateDeliveredAt) {
+      for (const snap of this.monitorManager.list('child-task')) {
+        if (this.monitorManager.isAuthoritativeOwner(snap.monitorId) && (snap.lifecycle !== 'ended' || snap.end?.exit === 'capped') && snap.target.id === taskId && snap.target.runId === undefined && !snap.delivered) {
+          this.monitorManager.bindTargetRunId(snap.monitorId, runId)
+        }
+      }
+    }
     // 重新进入执行：终态收尾登记重置（重跑后再终态，收尾钩子照常执行）
     this.pipeline.reopen(taskId)
     this.pushTask(taskId)
@@ -3570,6 +3850,8 @@ export class TaskRunner {
       })
       // 退避等待期间用户可能已取消/手动处理：不再是原失败运行就放弃重试
       if (!requeued) return
+      // B3：记录明确继承关系的自动重试来源 runId，供下次 runTask 认领时换绑原调查监测
+      if (failedRun.runId) this.pendingAutoRetryFromRun.set(taskId, failedRun.runId)
       if (claim) this.kernel.dropClaim(taskId)
       const full = this.store.appendEvent(taskId, {
         ts: Date.now(),
@@ -3649,23 +3931,14 @@ export class TaskRunner {
     if (!this.kernel.sessionOf(taskId) && !task.sessionId) return { ok: false, error: '无会话可恢复' }
     const pendingChildren = this.store.list().filter((child) => child.parentTaskId === taskId && child.delegateSourceRunId && !child.delegateDeliveredAt)
     const pendingRejects = (task.delegateRejections ?? []).filter((entry) => !entry.deliveredAt)
-    // 迟到调查回灌：此前等待结束时仍未完成、此后才出结果的只读调查，整篇随本次消息送达
-    const lateInvestigations = this.undeliveredInvestigations(task).sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
-    const lateBatch = lateInvestigations.slice(0, LATE_INVESTIGATION_MAX_REPORTS)
     const safeReceipt = (value: string, limit: number) => escapeProtocolLiterals(value.slice(0, limit).replace(/[\r\n]+/g, ' '))
     const recoveryLines = [
       ...pendingChildren.map((child) => `- 已接单 ${child.id}（${child.status}）：${safeReceipt(child.title, 100)}${child.result ? `；结果：${safeReceipt(child.result, 400)}` : ''}`),
       ...pendingRejects.map((entry) => `- 未建单（运行 ${entry.runId}）：${safeReceipt(entry.reason, 600)}`)
     ].slice(0, 30)
     const recoveryNotice = recoveryLines.length ? delegateRecoveryNotice(recoveryLines) : ''
-    const lateNotice = lateInvestigations.length
-      ? lateInvestigationNotice(lateBatch.map((child) => ({
-        to: escapeProtocolLiterals(this.workerNameOf(child)),
-        text: escapeProtocolLiterals(this.lateInvestigationText(child))
-      })), lateInvestigations.length - lateBatch.length)
-      : ''
     const hostCtx = this.resolveHostContext(task, backend)
-    const turnContent = (wantsHandoff ? `${hostCtx.transport === 'mcp' ? MCP_HANDOFF_CUE : HANDOFF_CUE}\n（用户原话：${message}）` : message) + recoveryNotice + lateNotice
+    const baseFollowUpContent = (wantsHandoff ? `${hostCtx.transport === 'mcp' ? MCP_HANDOFF_CUE : HANDOFF_CUE}\n（用户原话：${message}）` : message) + recoveryNotice
     // 领队续聊同样武装台账（Prompt 模式开正文嗅探，MCP 模式仅初始化台账）；办公室会话不武装
     const me = hostCtx.me
     if (hostCtx.isLeader) this.armDelegateSniffer(taskId, { sniffText: hostCtx.transport !== 'mcp' })
@@ -3709,6 +3982,7 @@ export class TaskRunner {
         ...(task.suspended ? { suspended: undefined } : {})
       })
       if (!claimed) return null
+      this.sealInvestigationTask(taskId)
       const claim: RunClaim = { taskId, runId, owner }
       this.kernel.setClaim(taskId, claim)
       this.pipeline.reopen(taskId)
@@ -3733,9 +4007,120 @@ export class TaskRunner {
     catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) } }
     if (!claim) return { ok: false, error: '任务已开始新的执行，本次追问未生效' }
     if (opts?.onExecution) this.kernel.registerTurnStartObserver(claim.runId, opts.onExecution)
+    // B3 / B4 迟到调查监测凭据对账：延迟到真正调用后端 send / start 前同步复验、领证并组装正文，
+    // 避免异步分诊 / 建树 / 建连期间目标换代或删除仍把旧正文发出；严格比对已绑定 target.runId（绝不反填历史身份）；
+    // 发送失败在 live→resume 回落及 executeTurn.finally 统一释放凭据允许下次追问重试。
+    const lateMonitorReceipts = new Map<string, MonitorDeliveryReceipt[]>()
+    let deliverableLateBatch: Array<{ child: Task; expected: TaskExpectation; hasMonitor: boolean; confirmRunId?: string }> = []
+    let familyNotesSuffix: string | undefined
+    const releaseLateMonitorReceipts = () => {
+      for (const receipts of lateMonitorReceipts.values()) {
+        for (const receipt of receipts) this.monitorManager.releaseDelivery(receipt)
+      }
+      lateMonitorReceipts.clear()
+    }
+    const prepareLateDeliveryAndOutbound = (): string => {
+      releaseLateMonitorReceipts()
+      deliverableLateBatch = []
+      const liveParent = this.store.get(taskId) ?? task
+      const freshLate = this.undeliveredInvestigations(liveParent).sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
+      const enforceChildMonitors = this.monitorManager.modeFor('child-task') === 'enforce'
+      let overflowEligible = 0
+      // B2：5 篇限额仅施加于通过身份核验并实际可发送的有效报告，拒领/异代记录跳过且绝不挤占有效报告配额
+      for (const child of freshLate) {
+        const latestChild = this.store.get(child.id)
+        if (!latestChild || latestChild.delegateDeliveredAt || !this.isInvestigationSettled(latestChild)) continue
+        const childExpected = this.childVersionExpectation(latestChild)
+        // H5 / H6 / H3：仅在 child-task 处于 enforce 时认领经 enforce+owner 授权创建的监测；
+        // shadow/observer 及历史 shadow 升权记录绝不介入或阻断业务迟到回灌
+        const allMonitors = enforceChildMonitors
+          ? this.monitorManager.list('child-task').filter(
+            (snap) => this.monitorManager.isAuthoritativeOwner(snap.monitorId) && snap.identity.taskId === taskId && snap.target.id === latestChild.id
+          )
+          : []
+        if (!allMonitors.length) {
+          if (deliverableLateBatch.length < LATE_INVESTIGATION_MAX_REPORTS) {
+            deliverableLateBatch.push({ child: latestChild, expected: childExpected, hasMonitor: false })
+          } else {
+            overflowEligible++
+          }
+          continue
+        }
+        const alreadyDeliveredForRun = allMonitors.some((snap) => {
+          if (!snap.delivered) return false
+          const deliveredRunId = snap.settledTargetRunId ?? snap.lateTargetRunId ?? snap.target.runId
+          return deliveredRunId === latestChild.runId
+        })
+        if (alreadyDeliveredForRun) continue
+        const outcome = latestChild.status === 'done' ? 'succeeded' : 'failed'
+        const eligibleMonitors: Array<{ snap: (typeof allMonitors)[number]; claimRunId: string | undefined; confirmRunId: string | undefined }> = []
+        for (const snap of allMonitors) {
+          if (snap.lifecycle !== 'ended' || snap.delivered || snap.deliveryClaimed) continue
+          const boundRunId = snap.target.runId ?? snap.settledTargetRunId ?? snap.lateTargetRunId
+          const retryCancelled = this.cancelledRetryLineage.get(snap.monitorId)
+          if (retryCancelled && this.store.matches(latestChild.id, retryCancelled.expected) && boundRunId === retryCancelled.originRunId) {
+            eligibleMonitors.push({ snap, claimRunId: retryCancelled.originRunId, confirmRunId: retryCancelled.originRunId })
+            continue
+          }
+          // B3：严格核对监测已绑定的子运行身份，绝不用当前运行反填未绑定的历史监测，也绝不允许旧监测认领新替换运行
+          if (boundRunId !== latestChild.runId) continue
+          eligibleMonitors.push({ snap, claimRunId: latestChild.runId, confirmRunId: undefined })
+        }
+        if (!eligibleMonitors.length) continue
+        if (deliverableLateBatch.length >= LATE_INVESTIGATION_MAX_REPORTS) {
+          overflowEligible++
+          continue
+        }
+        const claimedForChild: MonitorDeliveryReceipt[] = []
+        let batchConfirmRunId: string | undefined
+        for (const { snap, claimRunId, confirmRunId } of eligibleMonitors) {
+          if (!isTerminalOutcome(snap.end?.targetOutcome) && !snap.lateTargetOutcome) {
+            this.monitorManager.settleTarget(snap.monitorId, outcome, claimRunId)
+          }
+          const receipt = this.monitorManager.claimDelivery(snap.monitorId, claimRunId)
+          if (receipt) {
+            claimedForChild.push(receipt)
+            if (confirmRunId !== undefined) batchConfirmRunId = confirmRunId
+          }
+        }
+        if (!claimedForChild.length) continue
+        lateMonitorReceipts.set(latestChild.id, claimedForChild)
+        deliverableLateBatch.push({ child: latestChild, expected: childExpected, hasMonitor: true, ...(batchConfirmRunId !== undefined ? { confirmRunId: batchConfirmRunId } : {}) })
+      }
+      const lateNotice = deliverableLateBatch.length
+        ? lateInvestigationNotice(deliverableLateBatch.map(({ child }) => ({
+          to: escapeProtocolLiterals(this.workerNameOf(child)),
+          text: escapeProtocolLiterals(this.lateInvestigationText(child))
+        })), overflowEligible)
+        : ''
+      if (familyNotesSuffix === undefined) {
+        familyNotesSuffix = this.appendFamilyNotesDeltaIfNeeded(taskId, '')
+      }
+      return baseFollowUpContent + lateNotice + familyNotesSuffix
+    }
     const acknowledgeRecovery = () => {
       if (!this.isCurrentRun(claim)) return
-      for (const child of lateBatch) this.markChildReportDelivered(child.id, child.runId)
+      for (const { child, expected: childExpected, hasMonitor, confirmRunId } of deliverableLateBatch) {
+        const latestRunId = this.store.get(child.id)?.runId
+        const stillSameTarget = this.store.matches(child.id, childExpected)
+        if (hasMonitor) {
+          const receipts = lateMonitorReceipts.get(child.id) ?? []
+          let confirmed = false
+          for (const receipt of receipts) {
+            const targetRunForConfirm = confirmRunId ?? latestRunId
+            if (stillSameTarget && this.monitorManager.confirmDelivery(receipt, { currentTargetRunId: targetRunForConfirm })) {
+              confirmed = true
+              this.cancelledRetryLineage.delete(receipt.monitorId)
+            } else {
+              this.monitorManager.releaseDelivery(receipt)
+            }
+          }
+          lateMonitorReceipts.delete(child.id)
+          if (confirmed) this.markChildReportDelivered(child.id, child.runId, childExpected)
+        } else if (stillSameTarget) {
+          this.markChildReportDelivered(child.id, child.runId, childExpected)
+        }
+      }
       if (!recoveryNotice) return
       for (const child of pendingChildren.slice(0, recoveryLines.length)) {
         if (!child.delegateDeliveredAt) this.store.updateIf(child.id, { runId: child.runId }, { delegateDeliveredAt: Date.now() })
@@ -3762,8 +4147,6 @@ export class TaskRunner {
         this.pushTask(taskId)
         return { ok: false, error: '会议执行已终止' }
       }
-      // 运行中家族备注热同步：备注版本递增后，本轮追问消息末尾附带增量同步块（live 续聊与 resume 重建两条路共用）
-      const outboundContent = this.appendFamilyNotesDeltaIfNeeded(taskId, turnContent)
       // 追问思考强度解析：显式传入 > doom-loop 待消费升档 > 后台静默分诊（auto + per-turn） > 沿用原档
       let resolvedFollowUpThinking: ThinkingLevel | undefined = opts?.thinking
       if (resolvedFollowUpThinking) {
@@ -3886,7 +4269,8 @@ export class TaskRunner {
           this.activeMeetingTurns.set(taskId, opts?.meetingTurn === true)
           // 常驻会话（如 zcode）续聊复用既有 MCP Token 并重绑到本次新 Run
           if (hostCtx.transport === 'mcp') await this.prepareMcpEndpoint(taskId, claim, backend, 'rebind')
-          const r = await this.sendTurn(taskId, liveSession, outboundContent, claim, resolvedFollowUpThinking ? { thinking: resolvedFollowUpThinking } : undefined)
+          // B4：把同步复验/领证/组包延迟到 sendTurn（含 startIsolatedTurn 异步清理建连后）真正调用后端前零 await 执行
+          const r = await this.sendTurn(taskId, liveSession, prepareLateDeliveryAndOutbound, claim, resolvedFollowUpThinking ? { thinking: resolvedFollowUpThinking } : undefined)
           if (!this.isCurrentRun(claim)) return { ok: false, error: '回合已失效' }
           if (!r.ok) throw new Error(r.error || '续聊回合失败')
           acknowledgeRecovery()
@@ -3964,10 +4348,12 @@ export class TaskRunner {
           const resumeMcpEndpoint = hostCtx.transport === 'mcp'
             ? await this.prepareMcpEndpoint(taskId, claim, backend, 'new')
             : undefined
+          // B4：在真正启动 resume 会话前同步复验迟到调查、领取 H2 凭据并组装最终消息
+          const resumeOutboundContent = prepareLateDeliveryAndOutbound()
           const resumeSession = await this.executor.start(
             () => backend.start({
               idleTimeoutMs: this.backendIdleBudgetMs(taskId),
-              prompt: outboundContent,
+              prompt: resumeOutboundContent,
               workdir: activeTask.workdir,
               mode: this.opts().mode,
               model: task.council?.model ?? me?.model,
@@ -4081,6 +4467,7 @@ export class TaskRunner {
         }
         return { ok: false, error: msg }
       } finally {
+        releaseLateMonitorReceipts()
         this.kernel.dropTurnStartObserver(claim.runId)
         this.runRoundCounters.delete(taskId)
         this.runMergeTrackers.delete(taskId)
@@ -4541,7 +4928,11 @@ export class TaskRunner {
    *  （有 detach 的适配器走 detach 而非 close），并确保 sessionId 已落盘供紧随的 followUp 取到。 */
   async cancel(taskId: string, note?: { reason?: string; preserveProviderSession?: boolean; customNote?: string }): Promise<{ ok: boolean; error?: string; warning?: string }> {
     const task = this.store.get(taskId)
-    if (!task) return { ok: false, error: '任务不存在' }
+    if (!task) {
+      this.pendingAutoRetryFromRun.delete(taskId)
+      this.pendingInitialInvestigationRun.delete(taskId)
+      return { ok: false, error: '任务不存在' }
+    }
     // 联动中止本任务在途的咨询确认与只读咨询子单（不阻断当前取消流程）
     void this.consultService?.cancelForParent(taskId).catch(() => {})
     const preserveProviderSession = note?.preserveProviderSession === true
@@ -4558,6 +4949,8 @@ export class TaskRunner {
     const retryPending = this.kernel.hasRetryTimer(taskId)
     if (task.status === 'failed' && retryPending) {
       if (!cancelObserved()) return { ok: false, error: '任务状态已变化，取消未生效' }
+      this.pendingAutoRetryFromRun.delete(taskId)
+      this.pendingInitialInvestigationRun.delete(taskId)
       // 状态已翻转为 cancelled：事件期望身份必须匹配翻转后的库内状态，写错会静默不落
       if (interrupt) this.note(taskId, interrupt, { ...observed, status: 'cancelled' })
       this.kernel.sweepTaskExecutionState(taskId, { retry: true, invalidateTurns: true, claim: true, launch: true, lifecycle: 'dispose' })
@@ -4568,6 +4961,13 @@ export class TaskRunner {
     }
     if (task.status === 'queued') {
       if (!cancelObserved(undefined)) return { ok: false, error: '任务状态已变化，取消未生效' }
+      // 尚未获得 runId 或自动重试排队中被取消的调查子单：消费重试谱系并统一封口监测（H1 / B3）
+      if (task.investigation === true) {
+        this.sealInvestigationTask(taskId, { settleCancelled: true })
+      } else {
+        this.pendingAutoRetryFromRun.delete(taskId)
+        this.pendingInitialInvestigationRun.delete(taskId)
+      }
       if (interrupt) this.note(taskId, interrupt, { ...observed, status: 'cancelled' })
       this.kernel.sweepTaskExecutionState(taskId, { retry: true, invalidateTurns: true, claim: true, launch: true, lifecycle: 'dispose' })
       this.pushTask(taskId)
@@ -4575,6 +4975,8 @@ export class TaskRunner {
       return { ok: true }
     }
     if (task.status !== 'running') return { ok: false, error: '任务不在运行中' }
+    this.pendingAutoRetryFromRun.delete(taskId)
+    this.pendingInitialInvestigationRun.delete(taskId)
     this.cancellationDrains.set(taskId, (this.cancellationDrains.get(taskId) ?? 0) + 1)
     try {
       // The Run claim is still valid here, so buffered provider data can be
@@ -4693,6 +5095,8 @@ export class TaskRunner {
         reasons.push(`执行器清理未完成 ${source.size} 组（孤儿进程或晚到会话仍在回收）`)
       } else if (source.label === 'automation') {
         reasons.push(`自动化任务在途 ${source.size} 个`)
+      } else if (source.label === 'monitors') {
+        reasons.push(`统一监测器在途 ${source.size} 个`)
       } else {
         reasons.push(`在途来源「${source.label}」${source.size} 项未收口`)
       }
@@ -4710,6 +5114,10 @@ export class TaskRunner {
     // Executor start races that resolve late and still need closing.
     // —— 执行态半部在内核 shutdownExecutionState 单点收口（F2）；runner 只清
     // 自己持有的工作流态与 executor/permissionBroker。
+    this.monitorManager.dispose('shutdown')
+    this.pendingAutoRetryFromRun.clear()
+    this.pendingInitialInvestigationRun.clear()
+    this.cancelledRetryLineage.clear()
     await this.kernel.shutdownExecutionState()
     this.activeRunsMap.clear()
     this.activeTurns.clear()

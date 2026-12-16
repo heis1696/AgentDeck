@@ -1,7 +1,7 @@
 import type { MonitorBudgets, MonitorSnapshot, StrategyEffect } from '../monitor'
 import type { MonitorKind, MonitorLiveness, MonitorSignal, MonitorTargetOutcome } from '../monitor-signal'
 
-export interface MonitorClassification { liveness: MonitorLiveness; targetOutcome?: MonitorTargetOutcome; terminal?: boolean; inactive?: boolean }
+export interface MonitorClassification { liveness: MonitorLiveness; targetOutcome?: MonitorTargetOutcome; terminal?: boolean; inactive?: boolean; wake?: 'wake-condition' | 'manual-complete'; targetRunId?: string }
 export interface MonitorStrategy {
   readonly kind: MonitorKind
   accepts(signal: MonitorSignal): boolean
@@ -10,19 +10,31 @@ export interface MonitorStrategy {
   budgets(snapshot: MonitorSnapshot): MonitorBudgets
 }
 export function applicableBudgets(snapshot: MonitorSnapshot): MonitorBudgets {
-  const { totalMs, idleMs, unknownMs, evidenceTtlMs, quietMs, stallMs, heartbeatMs } = snapshot.budgets
-  if (snapshot.liveness === 'alive') return { totalMs, evidenceTtlMs, quietMs, stallMs, heartbeatMs }
-  if (snapshot.liveness === 'dead') return { totalMs, idleMs, heartbeatMs }
-  return { totalMs, unknownMs, quietMs, stallMs, heartbeatMs }
+  const { totalMs, idleMs, unknownMs, evidenceTtlMs, quietMs, stallMs, heartbeatMs, pollMs } = snapshot.budgets
+  if (snapshot.liveness === 'alive') return { totalMs, evidenceTtlMs, quietMs, stallMs, heartbeatMs, pollMs }
+  if (snapshot.liveness === 'dead') return { totalMs, idleMs, heartbeatMs, pollMs }
+  return { totalMs, unknownMs, quietMs, stallMs, heartbeatMs, pollMs }
 }
 const record = (facts: unknown): Record<string, unknown> => facts && typeof facts === 'object' ? facts as Record<string, unknown> : {}
 const outcome = (value: unknown): MonitorTargetOutcome | undefined => value === 'unknown' || value === 'running' || value === 'succeeded' || value === 'failed' || value === 'lost' ? value : undefined
 const liveness = (value: unknown): MonitorLiveness => value === 'alive' || value === 'dead' ? value : 'unknown'
+const wakeReason = (value: unknown): 'wake-condition' | 'manual-complete' | undefined => value === 'wake-condition' || value === 'manual-complete' ? value : undefined
 const classify = (facts: unknown): MonitorClassification => {
   const data = record(facts)
-  return { liveness: liveness(data.liveness), targetOutcome: outcome(data.outcome), terminal: data.terminal === true, inactive: data.callerActive === false }
+  return {
+    liveness: liveness(data.liveness),
+    targetOutcome: outcome(data.outcome),
+    terminal: data.terminal === true,
+    inactive: data.callerActive === false,
+    ...(wakeReason(data.wake) ? { wake: wakeReason(data.wake) } : {}),
+    ...(typeof data.targetRunId === 'string' ? { targetRunId: data.targetRunId } : {})
+  }
 }
-const terminal = (signal: MonitorSignal): StrategyEffect | undefined => signal.outcome ? { terminal: { outcome: signal.outcome, evidence: signal.evidence ?? 'target-result' } } : undefined
+const terminal = (signal: MonitorSignal): StrategyEffect | undefined => {
+  if (!signal.outcome) return undefined
+  const targetRunId = signal.targetRunId ?? signal.target?.runId
+  return { terminal: { outcome: signal.outcome, evidence: signal.evidence ?? 'target-result', ...(targetRunId === undefined ? {} : { targetRunId }) } }
+}
 const base = (kind: MonitorKind, interpret: MonitorStrategy['interpret'], classifyFacts: MonitorStrategy['classify'] = classify): MonitorStrategy => ({ kind, accepts: (signal) => !signal.target || signal.target.type === kind, interpret, classify: classifyFacts, budgets: applicableBudgets })
 
 export const childTaskStrategy = base('child-task', (signal) => {
@@ -35,7 +47,15 @@ export const childTaskStrategy = base('child-task', (signal) => {
   const data = record(facts)
   const status = data.status
   const settled = data.settled === true || status === 'done' || status === 'failed' || status === 'cancelled'
-  return { liveness: liveness(data.ownerState), terminal: settled, targetOutcome: status === 'done' ? 'succeeded' : status === 'failed' || status === 'cancelled' ? 'failed' : outcome(data.outcome) ?? (settled ? 'lost' : undefined), inactive: data.callerActive === false }
+  const wake = wakeReason(data.wake) ?? (data.woken === true ? 'wake-condition' : undefined)
+  return {
+    liveness: liveness(data.ownerState),
+    terminal: settled,
+    targetOutcome: status === 'done' ? 'succeeded' : status === 'failed' || status === 'cancelled' ? 'failed' : outcome(data.outcome) ?? (settled ? 'lost' : undefined),
+    inactive: data.callerActive === false,
+    ...(wake ? { wake } : {}),
+    ...(typeof data.targetRunId === 'string' ? { targetRunId: data.targetRunId } : {})
+  }
 })
 export const dispatchAckStrategy = base('dispatch-ack', (signal) => signal.kind === 'evidence' && signal.evidence === 'target-result' ? { terminal: { outcome: signal.outcome ?? 'succeeded', evidence: 'target-result' } } : signal.kind === 'terminal' ? terminal(signal) : undefined)
 

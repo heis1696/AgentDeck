@@ -292,6 +292,7 @@ export interface TaskExpectation {
   attempt?: number
   phaseIndex?: number
   startedAt?: number
+  endedAt?: number
   gitOperationToken?: string
   workdir?: string
   workVersion?: string

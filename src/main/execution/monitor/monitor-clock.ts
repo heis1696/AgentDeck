@@ -7,12 +7,14 @@ export interface MonitorClock {
   schedule(delayMs: number, callback: () => void): CancelHandle
 }
 
-export function createSystemMonitorClock(): MonitorClock {
+export function createSystemMonitorClock(opts: { unref?: boolean } = {}): MonitorClock {
   return {
     monotonicNow: () => performance.now(),
     wallNow: () => Date.now(),
     schedule(delayMs, callback) {
-      const timer = setTimeout(callback, Math.max(0, delayMs))
+      const clamped = Math.max(0, delayMs)
+      const timer = setTimeout(callback, clamped > 0 ? Math.ceil(clamped) : 0)
+      if (opts.unref) timer.unref?.()
       return { cancel: () => clearTimeout(timer) }
     }
   }

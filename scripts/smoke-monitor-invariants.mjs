@@ -7,9 +7,23 @@ import { build } from 'esbuild'
 
 const temp = await mkdtemp(path.join(os.tmpdir(), 'agentdeck-monitor-'))
 const entry = path.resolve('src/main/execution/monitor/index.ts')
+const m2EntrySource = [
+  "export * from './src/main/execution/monitor/index.ts'",
+  "export * from './src/main/execution/child-wait.ts'",
+  "export * from './src/main/execution/dispatch-ack.ts'"
+].join('\n')
 async function bundle(name, plugins = []) {
   const outfile = path.join(temp, `${name}.mjs`)
-  await build({ entryPoints: [entry], bundle: true, platform: 'node', format: 'esm', outfile, plugins, logLevel: 'silent' })
+  await build({
+    stdin: { contents: m2EntrySource, resolveDir: process.cwd(), loader: 'ts' },
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    external: ['electron'],
+    outfile,
+    plugins,
+    logLevel: 'silent'
+  })
   return import(`${pathToFileURL(outfile).href}?${Date.now()}`)
 }
 const tests = []
@@ -70,24 +84,62 @@ test('R5-no-self-evidence', ['heartbeat'], (m) => {
 test('R6-unknown-outcome', ['unknown-dead', 'idle-success'], (m) => {
   const { manager, clock, open } = setup(m); const handle = open({ budgets: { unknownMs: 5 } })
   assert.equal(handle.snapshot().liveness, 'unknown'); clock.advance(5)
-  assert.equal(handle.snapshot().end.exit, 'idle-expired'); assert.equal(handle.snapshot().end.liveness, 'unknown'); assert.equal(handle.snapshot().end.targetOutcome, 'unknown'); assert.equal(manager.markDelivered(handle.monitorId), false)
+  assert.equal(handle.snapshot().end.exit, 'idle-expired'); assert.equal(handle.snapshot().end.liveness, 'unknown'); assert.equal(handle.snapshot().end.targetOutcome, 'unknown')
+  assert.equal(manager.claimDelivery(handle.monitorId), undefined); assert.equal(manager.markDelivered(handle.monitorId), false)
 })
-test('R7-delivery', ['delivery-running', 'idle-success'], (m) => {
+test('R7-delivery', ['delivery-running', 'idle-success', 'delivery-bypass', 'delivery-run-mismatch', 'confirm-undef-allows-run', 'late-retry-lost'], (m) => {
   const { manager, open } = setup(m); const handle = open()
+  assert.equal(manager.claimDelivery(handle.monitorId), undefined); assert.equal(manager.markDelivered(handle.monitorId), false)
+  manager.settleTarget(handle.monitorId, 'running'); assert.equal(manager.claimDelivery(handle.monitorId), undefined); assert.equal(manager.markDelivered(handle.monitorId), false)
+  manager.settleTarget(handle.monitorId, 'failed', 'child-run-1')
+  // H2：无凭据、伪造凭据、不匹配 targetRunId 一律不得绕过实际送达盖章
   assert.equal(manager.markDelivered(handle.monitorId), false)
-  manager.settleTarget(handle.monitorId, 'running'); assert.equal(manager.markDelivered(handle.monitorId), false)
-  manager.settleTarget(handle.monitorId, 'failed'); assert.equal(manager.markDelivered(handle.monitorId), true); assert.equal(manager.markDelivered(handle.monitorId), false)
+  assert.equal(manager.confirmDelivery({ monitorId: handle.monitorId, token: 'forged', target: handle.snapshot().target, targetRunId: 'child-run-1', outcome: 'failed', late: false }), false)
+  assert.equal(manager.claimDelivery(handle.monitorId, 'other-run'), undefined)
+  // H2：领取 → 并发互斥 → 目标换代拒签 → 发送失败释放 → 重领成功确认 → 至多一次
+  const firstClaim = manager.claimDelivery(handle.monitorId, 'child-run-1')
+  assert.ok(firstClaim && firstClaim.outcome === 'failed' && firstClaim.targetRunId === 'child-run-1' && firstClaim.late === false)
+  assert.equal(manager.claimDelivery(handle.monitorId, 'child-run-1'), undefined)
+  assert.equal(manager.confirmDelivery(firstClaim, { currentTargetRunId: 'child-run-2' }), false)
+  assert.equal(manager.releaseDelivery(firstClaim), true)
+  assert.equal(manager.confirmDelivery(firstClaim, { currentTargetRunId: 'child-run-1' }), false)
+  const retryClaim = manager.claimDelivery(handle.monitorId, 'child-run-1')
+  assert.ok(retryClaim && retryClaim.token !== firstClaim.token)
+  assert.equal(manager.markDelivered(handle.monitorId, retryClaim, { currentTargetRunId: 'child-run-1' }), true)
+  assert.equal(manager.markDelivered(handle.monitorId, retryClaim, { currentTargetRunId: 'child-run-1' }), false)
+  assert.equal(manager.claimDelivery(handle.monitorId, 'child-run-1'), undefined)
   const bare = new m.Monitor({ monitorId: 'bare', kind: 'turn', hostInstanceId: 'host', identity: { taskId: 'bare' }, target: { type: 'turn', id: 'bare' }, startedAt: 0, authority: 'owner', budgets: {} })
   bare.state.targetOutcome = 'running'; bare.end({ exit: 'released', reasonCode: 'disposed', endedBy: 'caller', evidenceKind: 'none' }, { monotonic: 0, wall: 0 })
-  assert.equal(bare.markDelivered(0), false)
+  assert.equal(bare.claimDelivery('tok'), undefined); assert.equal(bare.markDelivered(0), false)
   const expired = setup(m); const waiting = expired.open({ budgets: { unknownMs: 1 } }); expired.clock.advance(1)
-  assert.equal(expired.manager.markDelivered(waiting.monitorId), false)
+  assert.equal(expired.manager.claimDelivery(waiting.monitorId), undefined); assert.equal(expired.manager.markDelivered(waiting.monitorId), false)
+  // 门 4：无 runId 的终态回执（如未启动即取消）双向严格判等——人工重跑产生了新 runId 时必须拒领、拒签
+  const unstarted = setup(m)
+  const uHandle = unstarted.open({ kind: 'child-task', target: { type: 'child-task', id: 'unstarted-c' } })
+  unstarted.manager.settleTarget(uHandle.monitorId, 'failed')
+  assert.equal(unstarted.manager.claimDelivery(uHandle.monitorId, 'manual-run-1'), undefined, '无 runId 终态记录不得被带新 runId 的请求领取')
+  const uClaim = unstarted.manager.claimDelivery(uHandle.monitorId, undefined)
+  assert.ok(uClaim && uClaim.targetRunId === undefined)
+  assert.equal(unstarted.manager.confirmDelivery(uClaim, { currentTargetRunId: 'manual-run-1' }), false, '无 runId 凭据不得对人工重跑的新 runId 确认送达')
+  assert.equal(unstarted.manager.confirmDelivery(uClaim, { currentTargetRunId: undefined }), true)
 })
-test('R8-late', [], (m) => {
+test('R8-late', ['delivery-run-mismatch', 'late-retry-lost'], (m) => {
   const { manager, clock, open } = setup(m); const handle = open({ budgets: { totalMs: 5 } })
   clock.advance(5); assert.equal(manager.takeLateDelivery(handle.monitorId), undefined)
-  manager.settleTarget(handle.monitorId, 'succeeded'); assert.equal(manager.takeLateDelivery(handle.monitorId), 'succeeded'); assert.equal(manager.takeLateDelivery(handle.monitorId), undefined)
-  assert.equal(manager.markDelivered(handle.monitorId), true)
+  manager.settleTarget(handle.monitorId, 'succeeded', 'late-run-1')
+  const first = manager.takeLateDelivery(handle.monitorId)
+  assert.ok(first && first.outcome === 'succeeded' && first.late === true && first.targetRunId === 'late-run-1')
+  // 并发互斥：未释放前不能被重复领取
+  assert.equal(manager.takeLateDelivery(handle.monitorId), undefined)
+  // 发送失败释放后可重新领取重试，不再永久丢结果
+  assert.equal(manager.releaseDelivery(first), true)
+  const retry = manager.takeLateDelivery(handle.monitorId)
+  assert.ok(retry && retry.outcome === 'succeeded' && retry.token !== first.token)
+  // 目标换代后拒绝盖章，原 run 核验通过才盖章且只盖一次
+  assert.equal(manager.confirmDelivery(retry, { currentTargetRunId: 'late-run-2' }), false)
+  assert.equal(manager.confirmDelivery(retry, { currentTargetRunId: 'late-run-1' }), true)
+  assert.equal(manager.confirmDelivery(retry, { currentTargetRunId: 'late-run-1' }), false)
+  assert.equal(manager.takeLateDelivery(handle.monitorId), undefined)
 })
 test('R9-observer', [], (m) => {
   const { manager, clock, open } = setup(m); let calls = 0
@@ -96,8 +148,9 @@ test('R9-observer', [], (m) => {
   // 没有运行归属的宿主只能观察：管理器裁决不结束观察记录、不回调，只留一条「本该裁决」的预测
   assert.equal(calls, 0); assert.equal(handle.snapshot().lifecycle, 'open'); assert.equal(handle.snapshot().end, undefined)
   const trace = manager.drainTrace(); assert.equal(trace.filter((item) => item.type === 'would-end').length, 1); assert.equal(trace.filter((item) => item.type === 'ended').length, 0)
-  // 目标真的到终态时观察记录照常结束，但仍不回调
+  // 目标真的到终态时观察记录照常结束，但仍不回调且不得签发送达凭据
   manager.settleTarget(handle.monitorId, 'succeeded'); assert.equal(handle.snapshot().end.exit, 'settled'); assert.equal(calls, 0)
+  assert.equal(manager.claimDelivery(handle.monitorId), undefined)
 })
 test('R10-dispose', [], (m) => {
   const { manager, clock, open } = setup(m); let calls = 0
@@ -189,12 +242,149 @@ test('shadow-promise-isolation', [], async (m) => {
   const handle = open(); handle.ended.then(() => { called = true }); manager.release(handle.monitorId, 'disposed')
   await Promise.resolve(); assert.equal(called, false)
 })
-test('mode-switch-isolation', [], (m) => {
+test('mode-switch-isolation', ['setmode-reschedules-unrelated', 'shadow-promotion-bypass', 'open-shadow-promotes', 'shadow-steals-late-terminal'], (m) => {
   const { manager, clock, open } = setup(m); let calls = 0
   const handle = open({ budgets: { totalMs: 5 }, onEnded: () => calls++ })
   assert.equal(clock.pending(), 1); manager.setMode({ default: 'shadow' }); assert.equal(clock.pending(), 0)
   clock.advance(10); manager.release(handle.monitorId, 'disposed'); assert.equal(calls, 0)
   manager.setMode({ default: 'off' }); assert.equal(clock.pending(), 0)
+  // 门 5a：在途已签发的送达凭据，发送期间降级仍允许按实确认送达（防已发报告漏盖戳重发），但降级后禁止签发新凭据
+  {
+    const { manager: mgr, open: openD } = setup(m)
+    const inv = openD({ kind: 'child-task', target: { type: 'child-task', id: 'c-down', runId: 'r-down' }, deliveryObligation: true })
+    mgr.settleTarget(inv.monitorId, 'succeeded', 'r-down')
+    const inFlightReceipt = mgr.claimDelivery(inv.monitorId, 'r-down')
+    assert.ok(inFlightReceipt)
+    mgr.setMode({ default: 'shadow' })
+    assert.equal(mgr.confirmDelivery(inFlightReceipt, { currentTargetRunId: 'r-down' }), true, '降级前已签发的在途凭据在发送成功后必须仍可确认')
+    assert.equal(mgr.get(inv.monitorId).delivered, true)
+    const inv2 = openD({ kind: 'child-task', target: { type: 'child-task', id: 'c-down-2' } })
+    assert.equal(mgr.claimDelivery(inv2.monitorId), undefined, '降级后不得签发新凭据')
+  }
+  // 门 5c / H3：shadow 下创建的显式 owner 记录即使随后 setMode 升权到 enforce，也绝不得追溯获得领证/确认/绑定权
+  {
+    const { manager: mgr, open: openS } = setup(m, { mode: { default: 'shadow' } })
+    const shadowOwner = openS({ kind: 'child-task', target: { type: 'child-task', id: 'c-promo', runId: 'r-promo' }, authority: 'owner', deliveryObligation: true })
+    mgr.settleTarget(shadowOwner.monitorId, 'succeeded', 'r-promo')
+    mgr.setMode({ default: 'enforce' })
+    assert.equal(mgr.isAuthoritativeOwner(shadowOwner.monitorId), false, 'shadow 下创建的记录升权后绝不得成为授权业务 owner')
+    assert.equal(mgr.claimDelivery(shadowOwner.monitorId, 'r-promo'), undefined, '历史 shadow owner 升权后绝不得领证')
+    assert.equal(mgr.takeLateDelivery(shadowOwner.monitorId, 'r-promo'), undefined)
+  }
+  // 门 5d / H3-R（open-shadow-owner-promotion）：在途（open）历史 shadow owner 升权到 enforce 后，
+  // 绝不得占据 owner 名额、启动业务定时器、采样/心跳/回调或抢走同目标真实 owner 的信号
+  {
+    const { manager: mgr, clock: clk } = setup(m, { mode: { default: 'shadow' } })
+    const callbacks = []
+    const shadowOpen = mgr.open({
+      kind: 'child-task',
+      identity: { taskId: 'lead-p', runId: 'r-lead' },
+      target: { type: 'child-task', id: 'c-open-promo', runId: 'r-real' },
+      authority: 'owner',
+      budgets: { pollMs: 5, heartbeatMs: 5, totalMs: 10 },
+      read: () => { callbacks.push('read'); return { callerActive: true, settled: false, outcome: 'running' } },
+      onHeartbeat: () => callbacks.push('heartbeat'),
+      onEnded: (end) => callbacks.push(end.reasonCode)
+    })
+    mgr.setMode({ default: 'enforce' })
+    assert.equal(mgr.isAuthoritativeOwner(shadowOpen.monitorId), false)
+    assert.equal(mgr.isIdle(), true, '历史在途 shadow owner 升权后不计忙')
+    assert.equal(clk.pending(), 0, '历史在途 shadow owner 升权后不得启动业务定时器')
+    clk.advance(50)
+    assert.deepEqual(callbacks, [], '历史在途 shadow owner 升权后不得执行 read/heartbeat/onEnded 任何业务回调')
+    // 同目标创建真实 enforce+owner 必须成功不被历史 shadow 阻断，且非定向信号准确投递给真实 owner
+    const realOwner = mgr.open({
+      kind: 'child-task',
+      identity: { taskId: 'lead-p', runId: 'r-lead' },
+      target: { type: 'child-task', id: 'c-open-promo', runId: 'r-real' },
+      authority: 'owner',
+      deliveryObligation: true,
+      budgets: { totalMs: 100 }
+    })
+    assert.equal(mgr.isAuthoritativeOwner(realOwner.monitorId), true)
+    assert.throws(() => mgr.open({
+      kind: 'child-task',
+      identity: { taskId: 'lead-p', runId: 'r-lead' },
+      target: { type: 'child-task', id: 'c-open-promo' },
+      authority: 'owner'
+    }), /owner/)
+    mgr.port.deliver({
+      kind: 'terminal',
+      identity: { taskId: 'lead-p', runId: 'r-lead' },
+      target: { type: 'child-task', id: 'c-open-promo', runId: 'r-real' },
+      outcome: 'succeeded',
+      evidence: 'target-result'
+    })
+    assert.equal(realOwner.snapshot().end?.exit, 'settled', '同目标信号必须投递给真实 enforce owner 而非历史 shadow 记录')
+    assert.equal(shadowOpen.snapshot().lifecycle, 'open')
+  }
+  // 门 4 / 门 5（shadow-does-not-steal-late-terminal）：历史在途 Shadow 绝不得抢走已触顶业务监测的迟到终态（四组对照）
+  {
+    const runLateControl = (variant) => {
+      const { manager: mgr, clock: clk } = setup(m, { mode: { default: variant === 'no-shadow' ? 'enforce' : 'shadow' } })
+      const identity = { taskId: 'lead-late', runId: 'r-lead' }
+      const target = { type: 'child-task', id: 'c-late-steal', attempt: 1, runId: 'r-late' }
+      let shadowOpen
+      if (variant !== 'no-shadow') {
+        shadowOpen = mgr.open({ kind: 'child-task', identity, target, authority: 'owner', deliveryObligation: true, budgets: { totalMs: 500 } })
+        mgr.setMode({ default: 'enforce' })
+      }
+      const business = mgr.open({ kind: 'child-task', identity, target, authority: 'owner', deliveryObligation: true, budgets: { totalMs: 10 } })
+      clk.advance(10)
+      assert.equal(business.snapshot().end?.exit, 'capped')
+      if (variant === 'directed-monitorId') {
+        mgr.port.deliver({ kind: 'terminal', monitorId: business.monitorId, identity, target, outcome: 'succeeded', evidence: 'target-result', targetRunId: 'r-late' })
+      } else if (variant === 'settleTarget') {
+        mgr.settleTarget(business.monitorId, 'succeeded', 'r-late')
+      } else {
+        mgr.port.deliver({ kind: 'terminal', identity, target, outcome: 'succeeded', evidence: 'target-result', targetRunId: 'r-late' })
+      }
+      assert.equal(business.snapshot().lateTargetOutcome, 'succeeded', `${variant}: 真实业务监测必须收到迟到终态`)
+      const receipt = mgr.takeLateDelivery(business.monitorId, 'r-late')
+      assert.ok(receipt && receipt.late === true && receipt.targetRunId === 'r-late', `${variant}: 必须能领取迟到凭据`)
+      assert.equal(mgr.confirmDelivery(receipt, { currentTargetRunId: 'r-late' }), true, `${variant}: 必须能确认迟到送达`)
+      assert.equal(mgr.takeLateDelivery(business.monitorId, 'r-late'), undefined, `${variant}: 迟到送达至多一次`)
+      if (shadowOpen) assert.equal(shadowOpen.snapshot().lifecycle, 'open', `${variant}: 历史 Shadow 不得截胡迟到终态`)
+    }
+    runLateControl('no-shadow')
+    runLateControl('with-shadow-undirected')
+    runLateControl('directed-monitorId')
+    runLateControl('settleTarget')
+  }
+  // 门 5b：切换其他无关种类的 off↔shadow 绝不得取消或重挂仍在 enforce 的快答定时器
+  {
+    const baseClock = m.createManualMonitorClock()
+    let cancelCount = 0
+    const spyClock = {
+      monotonicNow: () => baseClock.monotonicNow(),
+      wallNow: () => baseClock.wallNow(),
+      schedule(delayMs, cb) {
+        const h = baseClock.schedule(delayMs, cb)
+        return { cancel() { cancelCount++; h.cancel() } }
+      }
+    }
+    const mgr = new m.MonitorManager({
+      clock: spyClock,
+      hostInstanceId: 'mix-timer',
+      mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce' } }
+    })
+    const ack = mgr.open({
+      kind: 'dispatch-ack',
+      identity: { taskId: 'lead', runId: 'r1' },
+      target: { type: 'dispatch-ack', id: 'da-1', attempt: 1 },
+      authority: 'owner',
+      deferInitialBudgets: true,
+      budgets: { totalMs: 50 }
+    })
+    assert.equal(baseClock.scheduleCount, 1); assert.equal(cancelCount, 0)
+    mgr.setMode({ default: 'shadow', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce' } })
+    mgr.port.deliver({ kind: 'control', control: 'armed', identity: { taskId: 'lead', runId: 'r1' }, target: { type: 'turn', id: 'lead', attempt: 1 } })
+    mgr.setMode({ default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce' } })
+    assert.equal(baseClock.scheduleCount, 1, '切换其他种类的 off↔shadow 不得重挂仍在 enforce 的快答定时器')
+    assert.equal(cancelCount, 0, '切换其他种类的 off↔shadow 不得取消仍在 enforce 的快答定时器')
+    baseClock.advance(50)
+    assert.equal(ack.snapshot().end?.exit, 'capped')
+  }
 })
 test('background-evidence-and-strategies', [], (m) => {
   const { manager, clock, open } = setup(m)
@@ -241,10 +431,15 @@ test('owner-uniqueness-fail-closed', [], (m) => {
   // 监测种类与目标类型必须一致；enforce 下裁决权必须显式给出
   assert.throws(() => manager.open({ kind: 'turn', identity: { taskId: 'task' }, target: { type: 'child-task', id: 'x' }, authority: 'owner' }), /does not match kind/)
   assert.throws(() => manager.open({ kind: 'turn', identity: { taskId: 'task' }, target: { type: 'turn', id: 'y' } }), /explicit/)
-  // 切到 enforce 时同样检查：两个可能是同一目标的 owner 不能同时存在
+  // 历史 shadow 记录切到 enforce 时不追溯升权（H3-R），不阻断新建真实 owner；但再建第二个真实 owner 必拒
   const switched = setup(m, { mode: { default: 'shadow' } })
-  switched.open({ identity: { taskId: 'task', generation: 1 }, target: { type: 'turn', id: 'target' } }); switched.open({ identity: { taskId: 'task' }, target: { type: 'turn', id: 'target' } })
-  assert.throws(() => switched.manager.setMode({ default: 'enforce' }), /owner/)
+  switched.open({ identity: { taskId: 'task', generation: 1 }, target: { type: 'turn', id: 'target' } })
+  switched.open({ identity: { taskId: 'task' }, target: { type: 'turn', id: 'target' } })
+  switched.manager.setMode({ default: 'enforce' })
+  assert.equal(switched.clock.pending(), 0)
+  const real1 = switched.open({ identity: { taskId: 'task', generation: 1 }, target: { type: 'turn', id: 'target' } })
+  assert.equal(switched.manager.isAuthoritativeOwner(real1.monitorId), true)
+  assert.throws(() => switched.open({ identity: { taskId: 'task' }, target: { type: 'turn', id: 'target' } }), /owner/)
 })
 test('budget-consistency-no-spin', [], (m) => {
   // 策略排出的截止到了却没有任何状态会变：求值与调度必须用同一份有效预算，且不得零延迟空转
@@ -298,9 +493,10 @@ test('same-instant-priority', ['idle-success'], (m) => {
   // 同一虚拟毫秒的排列：真实终态 → 截止；截止 → 真实终态；唤醒 → 截止；截止 → 唤醒；取消 → 旧终态 → 新记录
   const terminalFirst = setup(m); const a = terminalFirst.open({ budgets: { totalMs: 5 } })
   terminalFirst.manager.settleTarget(a.monitorId, 'succeeded'); terminalFirst.clock.advance(5)
-  assert.equal(a.snapshot().end.exit, 'settled'); assert.equal(terminalFirst.manager.markDelivered(a.monitorId), true)
+  const aReceipt = terminalFirst.manager.claimDelivery(a.monitorId)
+  assert.equal(a.snapshot().end.exit, 'settled'); assert.ok(aReceipt); assert.equal(terminalFirst.manager.confirmDelivery(aReceipt), true)
   const capFirst = setup(m); const b = capFirst.open({ budgets: { totalMs: 5 } })
-  capFirst.clock.advance(5); assert.equal(capFirst.manager.markDelivered(b.monitorId), false)
+  capFirst.clock.advance(5); assert.equal(capFirst.manager.claimDelivery(b.monitorId), undefined); assert.equal(capFirst.manager.markDelivered(b.monitorId), false)
   capFirst.manager.settleTarget(b.monitorId, 'succeeded')
   assert.equal(b.snapshot().end.exit, 'capped'); assert.equal(b.snapshot().end.targetOutcome, 'unknown'); assert.equal(b.snapshot().lateTargetOutcome, 'succeeded')
   const wakeFirst = setup(m); const c = wakeFirst.open({ budgets: { totalMs: 5 } })
@@ -356,6 +552,445 @@ test('fingerprint-replay', ['fingerprint-replay'], (m) => {
   clock.advance(3); send(manager, handle, { fingerprint: 'A' }); clock.advance(2); send(manager, handle, { fingerprint: 'B' }); clock.advance(2)
   send(manager, handle, { fingerprint: 'A' })
   assert.equal(handle.snapshot().lastProgressAt, 5); assert.equal(handle.snapshot().signalsIgnored, 1)
+})
+// ---- M2 前置收口与交权不变量（干净包 + 假时钟）----
+test('eviction-and-isIdle', ['shadow-evicts-business'], (m) => {
+  const { manager, clock, open } = setup(m, { endedRetentionLimit: 2, endedRetentionMs: 100 })
+  assert.equal(manager.isIdle(), true); assert.equal(manager.activeOwnerCount(), 0)
+  // observer 在 enforce 下不计忙；owner 在 open / paused 均计忙，ended 归零
+  const observer = open({ authority: 'observer', target: { type: 'turn', id: 'obs' }, budgets: { totalMs: 50 } })
+  assert.equal(manager.isIdle(), true); assert.equal(manager.activeOwnerCount(), 0)
+  const owner = open({ target: { type: 'turn', id: 'own' }, budgets: { totalMs: 50 } })
+  assert.equal(manager.isIdle(), false); assert.equal(manager.activeOwnerCount(), 1)
+  manager.pause(owner.monitorId); assert.equal(manager.isIdle(), false); assert.equal(manager.activeOwnerCount(), 1)
+  manager.resume(owner.monitorId); manager.release(owner.monitorId, 'user-stop')
+  assert.equal(manager.isIdle(), true); assert.equal(manager.activeOwnerCount(), 0)
+  manager.release(observer.monitorId, 'disposed')
+  // 淘汰保护：仅明确登记送达义务（deliveryObligation）的未送达记录与在途领取凭据受普通容量淘汰保护，且零额外定时器
+  const waitingLate = open({ target: { type: 'turn', id: 'late-protected' }, deliveryObligation: true, budgets: { totalMs: 5 } })
+  clock.advance(5); assert.equal(waitingLate.snapshot().end.exit, 'capped')
+  const claimed = open({ target: { type: 'turn', id: 'claimed-protected' } })
+  manager.settleTarget(claimed.monitorId, 'succeeded', 'r-claimed')
+  const receipt = manager.claimDelivery(claimed.monitorId, 'r-claimed')
+  assert.ok(receipt); assert.equal(manager.forget(claimed.monitorId), false)
+  const d1 = open({ target: { type: 'turn', id: 'd1' } }); manager.release(d1.monitorId, 'disposed')
+  const d2 = open({ target: { type: 'turn', id: 'd2' } }); manager.release(d2.monitorId, 'disposed')
+  const d3 = open({ target: { type: 'turn', id: 'd3' } }); manager.release(d3.monitorId, 'disposed')
+  assert.ok(manager.get(waitingLate.monitorId), 'capped 待迟到记录受淘汰保护')
+  assert.ok(manager.get(claimed.monitorId), '在途送达凭据记录受淘汰保护')
+  assert.equal(manager.get(owner.monitorId), undefined, '最老可回收记录已被淘汰')
+  assert.equal(clock.pending(), 0, '惰性淘汰不建立额外定时器')
+  // 确认送达并越过保留时长后，可回收记录在 prune 时清理
+  assert.equal(manager.confirmDelivery(receipt, { currentTargetRunId: 'r-claimed' }), true)
+  clock.advance(200)
+  const pruned = manager.prune()
+  assert.ok(pruned >= 1); assert.equal(manager.get(claimed.monitorId), undefined)
+  assert.ok(manager.get(waitingLate.monitorId), '未送达迟到记录即使过期仍受保护直至送达或硬上限')
+  // M1：容量=1 时，17 条无送达义务的 capped 快答绝不得挤掉 1 条登记了送达义务的未送达调查记录
+  const m1 = setup(m, { endedRetentionLimit: 1, endedRetentionMs: 1000 })
+  const inv = m1.open({ kind: 'child-task', target: { type: 'child-task', id: 'inv-1' }, deliveryObligation: true, budgets: { totalMs: 5 } })
+  m1.clock.advance(5); assert.equal(inv.snapshot().end.exit, 'capped')
+  for (let i = 0; i < 17; i++) {
+    const ack = m1.open({ kind: 'dispatch-ack', target: { type: 'dispatch-ack', id: `ack-${i}` }, budgets: { totalMs: 5 } })
+    m1.clock.advance(5); assert.equal(ack.snapshot().end.exit, 'capped')
+  }
+  assert.ok(m1.manager.get(inv.monitorId), '17 条无送达义务的快答记录不得挤掉未送达调查记录')
+  // H5 / M1：混合模式（default:shadow + child-task:enforce）容量=1 时，shadow 观察记录绝不得挤掉未送达的正常 settled 调查或普通业务记录
+  for (const bgMode of ['off', 'shadow']) {
+    const hm = setup(m, { mode: { default: bgMode, kinds: { 'child-task': 'enforce' } }, endedRetentionLimit: 1, endedRetentionMs: 1000 })
+    const settledInv = hm.open({ kind: 'child-task', target: { type: 'child-task', id: 'inv-settled', runId: 'r-s1' }, deliveryObligation: true })
+    hm.manager.settleTarget(settledInv.monitorId, 'succeeded', 'r-s1')
+    const plainBiz = hm.open({ kind: 'child-task', target: { type: 'child-task', id: 'plain-biz' }, budgets: { totalMs: 5 } })
+    hm.clock.advance(5)
+    for (let i = 0; i < 5; i++) {
+      const id = { taskId: `obs-${i}`, runId: `obs-r-${i}` }
+      const tgt = { type: 'turn', id: `obs-${i}`, attempt: i + 1 }
+      hm.manager.port.deliver({ kind: 'control', control: 'armed', identity: id, target: tgt })
+      hm.manager.port.deliver({ kind: 'verdict', identity: id, target: tgt, verdict: { exit: 'idle-expired', reasonCode: 'idle-budget', detail: 'timer' } })
+    }
+    assert.ok(hm.manager.get(settledInv.monitorId), `${bgMode}: 正常 settled 且登记送达义务的调查不得被淘汰`)
+    assert.ok(hm.manager.get(plainBiz.monitorId), `${bgMode}: shadow 观察记录不得挤掉业务桶记录`)
+    const r = hm.manager.claimDelivery(settledInv.monitorId, 'r-s1')
+    assert.ok(r, `${bgMode}: 未送达调查在观察风暴后仍可正常领证`)
+    assert.equal(hm.manager.confirmDelivery(r, { currentTargetRunId: 'r-s1' }), true)
+  }
+})
+test('pause-freezes-all-budgets', [], (m) => {
+  // 2026-12-16 用户拍板 + M2：暂停期间冻结预算时间，暂停中结束不含暂停时长，暂停中写入证据恢复后不飘到未来
+  const { manager, clock, open } = setup(m)
+  let callerActive = true
+  const polled = open({ kind: 'child-task', target: { type: 'child-task', id: 'p1' }, budgets: { totalMs: 20, pollMs: 5 }, read: () => ({ callerActive, settled: false, outcome: 'running' }) })
+  clock.advance(5); manager.pause(polled.monitorId)
+  clock.advance(100); assert.equal(polled.snapshot().lifecycle, 'paused')
+  callerActive = false
+  manager.resume(polled.monitorId); clock.advance(5)
+  assert.equal(polled.snapshot().end.exit, 'inactive')
+  // M2-a：暂停中结束，elapsedMs 不计入暂停时长（5ms 暂停后等 100ms 结算，elapsedMs 须为 5 而非 105）
+  const pausedEnd = setup(m)
+  const term = pausedEnd.open({ target: { type: 'turn', id: 'p2' }, budgets: { totalMs: 20 } })
+  pausedEnd.clock.advance(5); pausedEnd.manager.pause(term.monitorId); pausedEnd.clock.advance(100)
+  pausedEnd.manager.settleTarget(term.monitorId, 'succeeded')
+  assert.equal(term.snapshot().end.exit, 'settled')
+  assert.equal(term.snapshot().end.elapsedMs, 5, '暂停中结束耗时不得累计暂停时长')
+  assert.equal(term.snapshot().pausedTotalMs, 100)
+  // M2-b：暂停中收到证据，恢复时时间戳不得平移到未来（t=5 暂停，t=25 写证据，t=27 恢复 → lastEvidenceAt 须为 27 而非 47）
+  const pausedEvidence = setup(m)
+  const ev = pausedEvidence.open({ target: { type: 'turn', id: 'p3' }, budgets: { totalMs: 100 } })
+  pausedEvidence.clock.advance(5); pausedEvidence.manager.pause(ev.monitorId)
+  pausedEvidence.clock.advance(20) // t=25
+  send(pausedEvidence.manager, ev, { kind: 'evidence', evidence: 'attributed-message' })
+  pausedEvidence.clock.advance(2) // t=27
+  pausedEvidence.manager.resume(ev.monitorId)
+  assert.equal(ev.snapshot().lastEvidenceAt, 27, '暂停中写入的证据恢复后应冻结在当前时刻，不得飘到未来')
+})
+test('poll-wake-and-multi-monitor-isolation', [], (m) => {
+  // 单定时器服务多监测：短超时触发时绝不误轮询长周期监测；B2：多轮询与总上限同时间域不互相饿死，早醒重挂不提前到期
+  const { manager, clock, open } = setup(m)
+  let reads = 0
+  const slow = open({ kind: 'child-task', target: { type: 'child-task', id: 'slow' }, budgets: { pollMs: 500, totalMs: 5000 }, read: () => { reads++; return { callerActive: true, settled: false, outcome: 'running' } } })
+  assert.equal(reads, 1)
+  const fast = open({ kind: 'dispatch-ack', target: { type: 'dispatch-ack', id: 'fast' }, budgets: { totalMs: 10 } })
+  clock.advance(10)
+  assert.equal(fast.snapshot().end.exit, 'capped')
+  assert.equal(slow.snapshot().lifecycle, 'open')
+  assert.equal(reads, 1, '快答窗口到期不得提前误轮询 500ms 的子任务等待')
+  clock.advance(490)
+  assert.equal(reads, 2, '到 500ms 才准确轮询一次')
+  manager.release(slow.monitorId, 'disposed')
+  // B2-a：5ms 与 7ms 两个轮询 + 20ms 上限，不饿死长轮询也不饿死自身上限
+  const b2 = setup(m)
+  let r5 = 0; let r7 = 0
+  const m5 = b2.open({ kind: 'child-task', target: { type: 'child-task', id: 'm5' }, budgets: { pollMs: 5, totalMs: 20 }, read: () => { r5++; return { callerActive: true, settled: false, outcome: 'running' } } })
+  const m7 = b2.open({ kind: 'child-task', target: { type: 'child-task', id: 'm7' }, budgets: { pollMs: 7, totalMs: 20 }, read: () => { r7++; return { callerActive: true, settled: false, outcome: 'running' } } })
+  b2.clock.advance(5); assert.deepEqual([r5, r7], [2, 1])
+  b2.clock.advance(2); assert.deepEqual([r5, r7], [2, 2])
+  b2.clock.advance(3); assert.deepEqual([r5, r7], [3, 2])
+  b2.clock.advance(4); assert.deepEqual([r5, r7], [3, 3])
+  b2.clock.advance(1); assert.deepEqual([r5, r7], [4, 3])
+  b2.clock.advance(5)
+  assert.equal(m5.snapshot().end.exit, 'capped'); assert.equal(m7.snapshot().end.exit, 'capped')
+  assert.equal(m5.snapshot().end.elapsedMs, 20); assert.equal(m7.snapshot().end.elapsedMs, 20)
+  // B2-b：系统钟早醒（定时器在到期前回调）不得误判到期，应重挂直至单调时钟真正到点
+  let now = 0; let scheduledCb; let scheduleCount = 0
+  const earlyClock = {
+    monotonicNow: () => now, wallNow: () => now,
+    schedule: (_delay, cb) => { scheduleCount++; scheduledCb = cb; return { cancel: () => { if (scheduledCb === cb) scheduledCb = undefined } } }
+  }
+  const early = setup(m, { clock: earlyClock })
+  let earlyReads = 0
+  const em = early.open({ kind: 'child-task', target: { type: 'child-task', id: 'early' }, budgets: { pollMs: 10, totalMs: 20 }, read: () => { earlyReads++; return { callerActive: true, settled: false, outcome: 'running' } } })
+  assert.equal(earlyReads, 1)
+  now = 9.6; scheduledCb(); assert.equal(earlyReads, 1, '早醒不得提前轮询'); assert.equal(em.snapshot().lifecycle, 'open'); assert.ok(scheduledCb, '早醒后须重挂定时器')
+  now = 10; scheduledCb(); assert.equal(earlyReads, 2, '单调时钟到 10ms 才真正轮询')
+  now = 19.5; scheduledCb(); assert.equal(em.snapshot().lifecycle, 'open', '早醒不得提前触顶')
+  now = 20; scheduledCb(); assert.equal(em.snapshot().end.exit, 'capped')
+  // R11 采样优先级：settled 压过 wake，wake 压过 capped
+  const settleBeatsWake = setup(m)
+  let phase = 'wait'
+  const sw = settleBeatsWake.open({ kind: 'child-task', target: { type: 'child-task', id: 'sw' }, budgets: { pollMs: 5, totalMs: 5 }, read: () => phase === 'wait' ? { callerActive: true, settled: false } : { callerActive: true, settled: true, outcome: 'succeeded', wake: 'wake-condition' } })
+  phase = 'both'; settleBeatsWake.clock.advance(5)
+  assert.equal(sw.snapshot().end.exit, 'settled')
+  const wakeBeatsCap = setup(m)
+  let wakeNow = false
+  const wc = wakeBeatsCap.open({ kind: 'child-task', target: { type: 'child-task', id: 'wc' }, budgets: { pollMs: 5, totalMs: 5 }, read: () => ({ callerActive: true, settled: false, ...(wakeNow ? { wake: 'wake-condition' } : {}) }) })
+  wakeNow = true; wakeBeatsCap.clock.advance(5)
+  assert.equal(wc.snapshot().end.exit, 'woken')
+})
+test('late-terminal-evidence-gate', ['late-evidence-gate', 'inflight-anon-terminal', 'target-run-differs', 'retry-cancel-anon-success'], (m) => {
+  // 门 1 / 门 3：已绑定 target.runId 的在途监测同样拒绝匿名（缺少 targetRunId）终态信号，不得提前裁成 settled 或签发凭据；
+  // 且异代 target.runId 的控制信号（wake / release / owner-changed）、目标键 release() 与冲突参数的 settleTarget() 一律拒绝（B1）
+  {
+    const { manager, open } = setup(m)
+    const live = open({ kind: 'child-task', target: { type: 'child-task', id: 'c-inflight', attempt: 1, runId: 'r-bound' }, deliveryObligation: true, budgets: { totalMs: 50 } })
+    const id = live.snapshot().identity
+    manager.port.deliver({ kind: 'terminal', identity: id, target: { type: 'child-task', id: 'c-inflight', attempt: 1 }, outcome: 'succeeded', evidence: 'target-result' })
+    assert.equal(live.snapshot().lifecycle, 'open', '已绑定 runId 的在途监测不得接受匿名终态')
+    assert.equal(live.snapshot().end, undefined)
+    assert.equal(manager.claimDelivery(live.monitorId), undefined)
+    // B1：异代 control:wake / control:release / control:owner-changed / targetKey release() / 冲突 settleTarget() 全部拒绝
+    manager.port.deliver({ kind: 'control', control: 'wake', identity: id, target: { type: 'child-task', id: 'c-inflight', attempt: 1, runId: 'r-old' } })
+    assert.equal(live.snapshot().lifecycle, 'open', '异代 control:wake 不得唤醒当前监测')
+    manager.port.deliver({ kind: 'control', control: 'release', releaseReason: 'user-stop', identity: id, target: { type: 'child-task', id: 'c-inflight', attempt: 1, runId: 'r-old' } })
+    assert.equal(live.snapshot().lifecycle, 'open', '异代 control:release 不得结束当前监测')
+    manager.port.deliver({ kind: 'control', control: 'owner-changed', identity: id, target: { type: 'child-task', id: 'c-inflight', attempt: 1, runId: 'r-old' } })
+    assert.equal(live.snapshot().lifecycle, 'open', '异代 control:owner-changed 不得结束当前监测')
+    manager.port.deliver({ kind: 'control', control: 'wake', identity: id, target: { type: 'child-task', id: 'c-inflight', attempt: 1 }, targetRunId: 'r-old' })
+    assert.equal(live.snapshot().lifecycle, 'open', '带异代 targetRunId 的控制信号不得结束当前监测')
+    manager.release({ identity: id, target: { type: 'child-task', id: 'c-inflight', attempt: 1, runId: 'r-old' } }, 'user-stop')
+    assert.equal(live.snapshot().lifecycle, 'open', '异代目标键 release() 不得结束当前监测')
+    manager.settleTarget({ identity: id, target: { type: 'child-task', id: 'c-inflight', attempt: 1, runId: 'r-old' } }, 'succeeded', 'r-bound')
+    assert.equal(live.snapshot().lifecycle, 'open', '异代目标键配当前第三参数 settleTarget() 必须拒绝冲突')
+    manager.port.deliver({ kind: 'terminal', identity: id, target: { type: 'child-task', id: 'c-inflight', attempt: 1 }, outcome: 'succeeded', evidence: 'target-result', targetRunId: 'r-bound' })
+    assert.equal(live.snapshot().end?.exit, 'settled')
+    assert.equal(live.snapshot().settledTargetRunId, 'r-bound')
+  }
+  // H1-R（verified-failure-vs-anonymous-success）：明确请求失败结算或重试排队取消结算，绝不得把匿名成功采样认领为原运行成功
+  {
+    for (const mode of ['settleTarget', 'settleCancelledRetry']) {
+      const { manager, open } = setup(m)
+      let sampled = { callerActive: true, settled: false, outcome: 'running', targetRunId: 'r1' }
+      const h = open({
+        kind: 'child-task',
+        target: { type: 'child-task', id: `c-anon-succ-${mode}` },
+        deliveryObligation: true,
+        budgets: { pollMs: 50, totalMs: 500 },
+        read: () => sampled
+      })
+      assert.equal(h.snapshot().target.runId, 'r1', '首次采样已绑定 r1')
+      // 后续采样变成匿名 succeeded（无 targetRunId）
+      sampled = { callerActive: true, status: 'done' }
+      if (mode === 'settleTarget') {
+        manager.settleTarget(h.monitorId, 'failed', 'r1')
+      } else {
+        assert.equal(manager.settleCancelledRetry(h.monitorId, 'r1'), false)
+      }
+      assert.equal(h.snapshot().end?.exit, 'released', `${mode}: 匿名成功采样绝不得在失败结算下变成 settled/succeeded`)
+      assert.equal(h.snapshot().end?.reasonCode, 'superseded')
+      assert.equal(manager.claimDelivery(h.monitorId), undefined, `${mode}: 绝不得产生可领证的成功凭据`)
+      assert.equal(manager.claimDelivery(h.monitorId, 'r1'), undefined)
+    }
+    // 对照：采样结果与取消一致（匿名 cancelled/failed）时，专用 settleCancelledRetry 精确结算为 failed + r1
+    const { manager: mgr2, open: open2 } = setup(m)
+    let sampled2 = { callerActive: true, settled: false, outcome: 'running', targetRunId: 'r1' }
+    const h2 = open2({
+      kind: 'child-task',
+      target: { type: 'child-task', id: 'c-retry-cancel-ok' },
+      deliveryObligation: true,
+      budgets: { pollMs: 50, totalMs: 500 },
+      read: () => sampled2
+    })
+    sampled2 = { callerActive: true, status: 'cancelled' }
+    assert.equal(mgr2.settleCancelledRetry(h2.monitorId, 'r1'), true)
+    assert.equal(h2.snapshot().end?.exit, 'settled')
+    assert.equal(h2.snapshot().end?.reasonCode, 'all-terminal')
+    assert.equal(h2.snapshot().end?.targetOutcome, 'failed')
+    assert.equal(h2.snapshot().settledTargetRunId, 'r1')
+  }
+  // H2：迟到终态必须过 R5/I05 证据门禁并核验 targetRunId；非证据标签不得伪造迟到终态或领取凭据
+  const { manager, clock, open } = setup(m)
+  const capped = open({ kind: 'child-task', target: { type: 'child-task', id: 'c-late', runId: 'r-expected' }, deliveryObligation: true, budgets: { totalMs: 5 } })
+  clock.advance(5); assert.equal(capped.snapshot().end.exit, 'capped')
+  send(manager, capped, { kind: 'terminal', outcome: 'succeeded', evidence: 'platform-heartbeat', targetRunId: 'r-expected' })
+  assert.equal(capped.snapshot().lateTargetOutcome, undefined, 'platform-heartbeat 终态不得写入迟到结果')
+  assert.equal(manager.claimDelivery(capped.monitorId, 'r-expected'), undefined)
+  send(manager, capped, { kind: 'terminal', outcome: 'succeeded', evidence: 'target-result', targetRunId: 'r-wrong' })
+  assert.equal(capped.snapshot().lateTargetOutcome, undefined, 'targetRunId 不符不得写入迟到结果')
+  send(manager, capped, { kind: 'terminal', outcome: 'succeeded', evidence: 'target-result', targetRunId: 'r-expected' })
+  assert.equal(capped.snapshot().lateTargetOutcome, 'succeeded')
+  const receipt = manager.takeLateDelivery(capped.monitorId, 'r-expected')
+  assert.ok(receipt && receipt.targetRunId === 'r-expected')
+  // B1：目标消失（currentTargetRunId: undefined）不得被当成免核验放行
+  assert.equal(manager.confirmDelivery(receipt, { currentTargetRunId: undefined }), false, '已绑定 targetRunId 的凭据不得接受 undefined 绕过核验')
+  assert.equal(manager.confirmDelivery(receipt, { currentTargetRunId: 'r-expected' }), true)
+})
+test('child-wait-all-exits-and-slots', ['slot-restore', 'release-reentry'], async (m) => {
+  // 干净包 + 假时钟覆盖 child-wait 全部出口：入口快返不调 onWaiting，进入等待后每个出口恰好释放一次槽位（onWaiting(0)）
+  const makeMgr = () => {
+    const clock = m.createManualMonitorClock()
+    const manager = new m.MonitorManager({ clock, hostInstanceId: 'cw', mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce' } } })
+    return { clock, manager }
+  }
+  const makeTask = (id, status, runId = `run_${id}`) => ({ id, status, runId })
+  const isSettled = (task) => task.status === 'done' || task.status === 'failed' || task.status === 'cancelled'
+  // 1) 入口即 inactive / settled（含查无此单）：零次 onWaiting
+  {
+    const { clock, manager } = makeMgr(); const calls = []
+    const r1 = await m.waitForChildTasks({ ids: () => ['a'], get: () => makeTask('a', 'running'), isSettled, active: () => false, onWaiting: (n) => calls.push(n) }, { pollMs: 5, totalCapMs: 50, monitor: { manager, identity: { taskId: 'lead', runId: 'r1' }, targetId: 't1' } })
+    const r2 = await m.waitForChildTasks({ ids: () => ['a'], get: () => makeTask('a', 'done'), isSettled, active: () => true, onWaiting: (n) => calls.push(n) }, { pollMs: 5, totalCapMs: 50, monitor: { manager, identity: { taskId: 'lead', runId: 'r1' }, targetId: 't2' } })
+    const r3 = await m.waitForChildTasks({ ids: () => ['missing'], get: () => undefined, isSettled, active: () => true, onWaiting: (n) => calls.push(n) }, { pollMs: 5, totalCapMs: 50, monitor: { manager, identity: { taskId: 'lead', runId: 'r1' }, targetId: 't3' } })
+    assert.deepEqual([r1, r2, r3], ['inactive', 'settled', 'settled'])
+    assert.deepEqual(calls, []); assert.equal(manager.isIdle(), true); assert.equal(clock.pending(), 0)
+  }
+  // 2) 等待后 settled（缩减 2 -> 1 -> 0）+ 单子单送达凭据闭环
+  {
+    const { clock, manager } = makeMgr(); const calls = []; let monId
+    const map = new Map([['a', makeTask('a', 'running', 'ra1')], ['b', makeTask('b', 'running', 'rb1')]])
+    const p = m.waitForChildTasks({ ids: () => [...map.keys()], get: (id) => map.get(id), isSettled, active: () => true, onWaiting: (n) => calls.push(n) }, { pollMs: 5, totalCapMs: 100, monitor: { manager, identity: { taskId: 'lead', runId: 'r1' }, targetId: 'batch', onOpened: (id) => { monId = id } } })
+    assert.equal(manager.isIdle(), false); assert.deepEqual(calls, [2])
+    map.set('b', makeTask('b', 'done', 'rb1')); clock.advance(5); assert.deepEqual(calls, [2, 1])
+    map.set('a', makeTask('a', 'done', 'ra1')); clock.advance(5)
+    assert.equal(await p, 'settled'); assert.deepEqual(calls, [2, 1, 0])
+    assert.equal(manager.isIdle(), true); assert.equal(clock.pending(), 0); assert.ok(monId)
+  }
+  // 3) 等待后 woken / capped / inactive / shutdown 各出口均恰好释放一次槽位，且同毫秒优先级不误发多余心跳
+  for (const mode of ['woken', 'capped', 'inactive', 'shutdown']) {
+    const { clock, manager } = makeMgr(); const calls = []; const beats = []; let active = true; let wake = false; let monId
+    const map = new Map([['c', makeTask('c', 'running', 'rc1')]])
+    const p = m.waitForChildTasks({
+      ids: () => ['c'], get: (id) => map.get(id), isSettled, active: () => active,
+      wakeIf: () => wake, onWaiting: (n) => calls.push(n), onHeartbeat: (info) => beats.push(info.elapsedMs)
+    }, { pollMs: 5, totalCapMs: 20, heartbeatMs: 20, monitor: { manager, identity: { taskId: 'lead', runId: `r_${mode}` }, targetId: `c_${mode}`, onOpened: (id) => { monId = id } } })
+    assert.equal(manager.isIdle(), false)
+    if (mode === 'woken') { wake = true; clock.advance(5) }
+    else if (mode === 'capped') { clock.advance(20) }
+    else if (mode === 'inactive') { active = false; clock.advance(5) }
+    else { manager.dispose('shutdown') }
+    const exit = await p
+    assert.equal(exit, mode === 'shutdown' ? 'inactive' : mode)
+    assert.deepEqual(calls, [1, 0], `${mode}: onWaiting 必须为 [1, 0] 恰好释放一次`)
+    assert.equal(calls.filter((n) => n === 0).length, 1, `${mode}: 槽位恰好释放一次`)
+    assert.equal(manager.isIdle(), true); assert.equal(clock.pending(), 0)
+    if (mode === 'capped') {
+      assert.deepEqual(beats, [], '触顶当轮不发多余心跳')
+      assert.equal(manager.claimDelivery(monId), undefined, '触顶不生成送达凭据')
+    }
+  }
+  // 4) 单子单终态自动绑定 targetRunId → H2 凭据核验闭环；以及 capped 后迟到终态补记与 NaN 预算防御
+  {
+    const { clock, manager } = makeMgr(); let monId
+    const map = new Map([['inv', makeTask('inv', 'running', 'inv_run_1')]])
+    const p = m.waitForChildTasks({ ids: () => ['inv'], get: (id) => map.get(id), isSettled, active: () => true }, { pollMs: 5, totalCapMs: Number.NaN, monitor: { manager, identity: { taskId: 'lead', runId: 'r_inv' }, targetId: 'inv', onOpened: (id) => { monId = id } } })
+    map.set('inv', makeTask('inv', 'done', 'inv_run_1')); clock.advance(5)
+    assert.equal(await p, 'settled')
+    const receipt = manager.claimDelivery(monId, 'inv_run_1')
+    assert.ok(receipt && receipt.targetRunId === 'inv_run_1')
+    assert.equal(manager.confirmDelivery(receipt, { currentTargetRunId: 'inv_run_2' }), false)
+    assert.equal(manager.confirmDelivery(receipt, { currentTargetRunId: 'inv_run_1' }), true)
+    // B3：运行中自动绑定首个实际子运行 runId，触顶后独立换代 runId 不得补记/领证；仅明确自动重试换绑可承接
+    let capId
+    const pCap = m.waitForChildTasks({ ids: () => ['slow'], get: () => makeTask('slow', 'running', 'slow_run_1'), isSettled, active: () => true }, { pollMs: 5, totalCapMs: 10, monitor: { manager, identity: { taskId: 'lead', runId: 'r_cap' }, targetId: 'slow', deliveryObligation: true, onOpened: (id) => { capId = id } } })
+    clock.advance(10); assert.equal(await pCap, 'capped')
+    assert.equal(manager.get(capId).target.runId, 'slow_run_1', '运行中首次观察到的子运行必须绑定到 target.runId')
+    manager.settleTarget(capId, 'succeeded')
+    assert.equal(manager.get(capId).lateTargetOutcome, undefined, '已绑定 target.runId 的监测拒绝匿名（undefined）迟到终态')
+    manager.settleTarget(capId, 'succeeded', 'independent_replacement')
+    assert.equal(manager.get(capId).lateTargetOutcome, undefined, '独立换代 runId 不得补记到已绑定 original 的旧监测')
+    assert.equal(manager.claimDelivery(capId, 'independent_replacement'), undefined)
+    assert.equal(manager.rebindTargetRunId(capId, 'wrong_prev', 'slow_run_retry'), false)
+    assert.equal(manager.rebindTargetRunId(capId, 'slow_run_1', 'slow_run_retry'), true)
+    manager.settleTarget(capId, 'succeeded', 'slow_run_retry')
+    const lateReceipt = manager.claimDelivery(capId, 'slow_run_retry')
+    assert.ok(lateReceipt && lateReceipt.late === true && lateReceipt.targetRunId === 'slow_run_retry')
+    assert.equal(manager.confirmDelivery(lateReceipt, { currentTargetRunId: 'slow_run_retry' }), true)
+    assert.equal(manager.forget(capId), true)
+    // 委派批量等待（targetId 为批次键而非具体子单 id）：单队员自动重试换 runId 不得误判 superseded
+    let batchRun = 'worker_run_1'; let batchStatus = 'running'
+    const pBatch = m.waitForChildTasks(
+      { ids: () => ['worker_1'], get: () => makeTask('worker_1', batchStatus, batchRun), isSettled, active: () => true },
+      { pollMs: 5, totalCapMs: 100, monitor: { manager, identity: { taskId: 'lead', runId: 'r_batch' }, targetId: 'delegate-wait:lead' } }
+    )
+    batchRun = 'worker_run_2'; clock.advance(5)
+    batchStatus = 'done'; clock.advance(5)
+    assert.equal(await pBatch, 'settled', '委派批量等待不得把单队员 runId 绑定到批次监测并误触 superseded')
+  }
+  // 5) H3 / H4：采样异常零递归重入、首次 onWaiting(1) 部分生效抛错仍归零、心跳异常、onOpened 异常与在途降级均归槽
+  {
+    // 心跳回调抛错 → 立刻退出并归槽
+    const { clock, manager } = makeMgr(); const calls = []
+    const beatErr = new Error('heartbeat-boom')
+    const pBeat = m.waitForChildTasks({
+      ids: () => ['h'], get: () => makeTask('h', 'running'), isSettled, active: () => true,
+      onWaiting: (n) => calls.push(n), onHeartbeat: () => { throw beatErr }
+    }, { pollMs: 5, heartbeatMs: 5, totalCapMs: 1000, monitor: { manager, identity: { taskId: 'lead', runId: 'r_hb' }, targetId: 'h' } })
+    clock.advance(5)
+    let caught
+    try { await pBeat } catch (err) { caught = err }
+    assert.equal(caught, beatErr); assert.deepEqual(calls, [1, 0]); assert.equal(manager.isIdle(), true); assert.equal(clock.pending(), 0)
+    // H4-a：read/wakeIf 抛错 → 立刻终止且零递归重入（不得触发 >2 次读取或 RangeError），并归槽
+    const r2 = makeMgr(); const calls2 = []; let shouldThrow = false; let idReads = 0
+    const readErr = new Error('wake-boom')
+    const pRead = m.waitForChildTasks({
+      ids: () => { idReads++; return ['r'] }, get: () => makeTask('r', 'running'), isSettled, active: () => true,
+      wakeIf: () => { if (shouldThrow) throw readErr; return false }, onWaiting: (n) => calls2.push(n)
+    }, { pollMs: 5, totalCapMs: 1000, monitor: { manager: r2.manager, identity: { taskId: 'lead', runId: 'r_rd' }, targetId: 'r' } })
+    shouldThrow = true; r2.clock.advance(5)
+    let caught2
+    try { await pRead } catch (err) { caught2 = err }
+    assert.equal(caught2, readErr); assert.equal(idReads, 2, '异常释放不得递归重入 read()'); assert.deepEqual(calls2, [1, 0]); assert.equal(r2.manager.isIdle(), true); assert.equal(r2.clock.pending(), 0)
+    // H4-a2：内核级重入守卫直测——不依赖 child-wait 适配层，read() 内同步调用 handle.release() 也不得递归重入
+    {
+      const errors = []; const clockDir = m.createManualMonitorClock()
+      const mgrDir = new m.MonitorManager({ clock: clockDir, hostInstanceId: 'reentry', mode: { default: 'enforce' }, onError: (e) => errors.push(e) })
+      let directReads = 0; let dirHandle
+      dirHandle = mgrDir.open({
+        kind: 'child-task', identity: { taskId: 'lead', runId: 'r_dir' }, target: { type: 'child-task', id: 'dir' }, authority: 'owner',
+        budgets: { pollMs: 5, totalMs: 100 },
+        read: () => { directReads++; if (directReads === 2) { dirHandle.release('disposed'); throw new Error('direct-boom') } return { callerActive: true, settled: false, outcome: 'running' } }
+      })
+      clockDir.advance(5)
+      assert.equal(directReads, 2, '内核 release() 在 evaluate 回调内不得递归重入 runEvaluation')
+      assert.equal(dirHandle.snapshot().end?.exit, 'released')
+      assert.equal(errors.some((e) => e instanceof RangeError), false, '不得出现栈溢出 RangeError')
+    }
+    // H4-b：首次 onWaiting(1) 部分生效后抛错 → finally 必须回调 onWaiting(0) 归零，且保留原始异常
+    const r2b = makeMgr(); const calls2b = []
+    const partialErr = new Error('partial-suspend')
+    let caught2b
+    try {
+      await m.waitForChildTasks({
+        ids: () => ['p'], get: () => makeTask('p', 'running'), isSettled, active: () => true,
+        onWaiting: (n) => { calls2b.push(n); if (n === 1) throw partialErr }
+      }, { pollMs: 5, totalCapMs: 1000, monitor: { manager: r2b.manager, identity: { taskId: 'lead', runId: 'r_p' }, targetId: 'p' } })
+    } catch (err) { caught2b = err }
+    assert.equal(caught2b, partialErr); assert.deepEqual(calls2b, [1, 0], '首次 onWaiting(1) 抛错也必须回调 0 归槽'); assert.equal(r2b.manager.isIdle(), true); assert.equal(r2b.clock.pending(), 0)
+    // onOpened 抛错 → 句柄在 finally 清理，不遗留活跃监测；降级到局部管理器时不向宿主回传局部 ID（H6）
+    const r3 = makeMgr(); const calls3 = []
+    const openErr = new Error('opened-boom')
+    let caught3
+    try {
+      await m.waitForChildTasks({ ids: () => ['o'], get: () => makeTask('o', 'running'), isSettled, active: () => true, onWaiting: (n) => calls3.push(n) },
+        { pollMs: 5, totalCapMs: 1000, monitor: { manager: r3.manager, identity: { taskId: 'lead', runId: 'r_op' }, targetId: 'o', onOpened: () => { throw openErr } } })
+    } catch (err) { caught3 = err }
+    assert.equal(caught3, openErr); assert.deepEqual(calls3, []); assert.equal(r3.manager.isIdle(), true); assert.equal(r3.clock.pending(), 0)
+    // H6：外部管理器处于 off/shadow 降级时，局部 fallback 不得把内部 ID 传给 onOpened
+    r3.manager.setMode({ default: 'off' })
+    let leakedId
+    const fallbackExit = await m.waitForChildTasks({ ids: () => ['f'], get: () => makeTask('f', 'done'), isSettled, active: () => true },
+      { pollMs: 5, totalCapMs: 100, clock: r3.clock, monitor: { manager: r3.manager, identity: { taskId: 'lead', runId: 'r_fb' }, targetId: 'f', onOpened: (id) => { leakedId = id } } })
+    assert.equal(fallbackExit, 'settled'); assert.equal(leakedId, undefined, '局部 fallback 不得把内部 ID 泄漏给宿主 onOpened')
+    // 在途降级 setMode→shadow → 立刻解除等待并归槽（不挂死到关机）
+    const r4 = makeMgr(); const calls4 = []
+    const pDown = m.waitForChildTasks({
+      ids: () => ['d'], get: () => makeTask('d', 'running'), isSettled, active: () => true, onWaiting: (n) => calls4.push(n)
+    }, { pollMs: 5, totalCapMs: 1000, monitor: { manager: r4.manager, identity: { taskId: 'lead', runId: 'r_dn' }, targetId: 'd' } })
+    assert.deepEqual(calls4, [1])
+    r4.manager.setMode({ default: 'shadow' })
+    assert.equal(await pDown, 'inactive')
+    assert.deepEqual(calls4, [1, 0]); assert.equal(r4.manager.isIdle(), true); assert.equal(r4.clock.pending(), 0)
+  }
+})
+test('dispatch-ack-monitor-contract', ['dispatch-ack-cancel'], async (m) => {
+  // 干净包 + 假时钟覆盖 dispatch-ack 全部契约：含 M3 零窗口兼容、超窗绝不取消原执行、迟到终态归原记录
+  const clock = m.createManualMonitorClock()
+  const manager = new m.MonitorManager({ clock, hostInstanceId: 'da', mode: { default: 'off', kinds: { 'dispatch-ack': 'enforce' } } })
+  // 1) 窗口内 resolve（含 null）与 reject 原样返回，不留定时器
+  assert.equal(await m.raceDispatchAck(Promise.resolve('child-1'), 20, { manager, identity: { taskId: 'lead', runId: 'r1' }, targetId: 'd1' }), 'child-1')
+  assert.equal(await m.raceDispatchAck(Promise.resolve(null), 20, { manager, identity: { taskId: 'lead', runId: 'r1' }, targetId: 'd2' }), null)
+  const boom = new Error('boom')
+  let caught
+  try { await m.raceDispatchAck(Promise.reject(boom), 20, { manager, identity: { taskId: 'lead', runId: 'r1' }, targetId: 'd3' }) } catch (err) { caught = err }
+  assert.equal(caught, boom); assert.equal(manager.isIdle(), true); assert.equal(clock.pending(), 0)
+  // 1b) M3：windowMs=0 时已兑现 / 已拒绝 Promise 仍原样返回与抛出；未决 Promise 才按宏任务定时触顶
+  assert.equal(await m.raceDispatchAck(Promise.resolve(42), 0, { manager, identity: { taskId: 'lead', runId: 'r0' }, targetId: 'd0-ok' }), 42)
+  const zeroErr = new Error('zero-reject')
+  let zeroCaught
+  try { await m.raceDispatchAck(Promise.reject(zeroErr), 0, { manager, identity: { taskId: 'lead', runId: 'r0' }, targetId: 'd0-err' }) } catch (err) { zeroCaught = err }
+  assert.equal(zeroCaught, zeroErr)
+  const zeroPending = m.raceDispatchAck(new Promise(() => {}), 0, { manager, identity: { taskId: 'lead', runId: 'r0' }, targetId: 'd0-cap' })
+  clock.advance(0)
+  assert.equal(await zeroPending, undefined)
+  // 2) 超窗返回 undefined 且绝不取消原执行（含可取消柄探测）；事后完成记为迟到终态
+  let finishWork; let abortWork; let workCompleted = false; let workCancelled = false; let monId
+  const slowWork = new Promise((resolve, reject) => { finishWork = resolve; abortWork = reject }).then((v) => { workCompleted = true; return v })
+  slowWork.cancel = () => { workCancelled = true; abortWork(new Error('work-aborted-by-ack-timeout')) }
+  const pendingAck = m.raceDispatchAck(slowWork, 15, { manager, identity: { taskId: 'lead', runId: 'r1' }, targetId: 'd4', onOpened: (id) => { monId = id } })
+  assert.equal(manager.isIdle(), false)
+  clock.advance(15)
+  assert.equal(await pendingAck, undefined)
+  assert.equal(workCancelled, false, '快答触顶绝不得取消原建单工作')
+  assert.equal(workCompleted, false)
+  assert.equal(manager.isIdle(), true); assert.equal(clock.pending(), 0)
+  assert.equal(manager.get(monId).end.exit, 'capped'); assert.equal(manager.get(monId).end.reasonCode, 'total-cap')
+  assert.equal(manager.claimDelivery(monId), undefined)
+  finishWork('created-late')
+  assert.equal(await slowWork, 'created-late')
+  assert.equal(workCompleted, true)
+  assert.equal(manager.get(monId).lateTargetOutcome, 'succeeded')
+  // 3) 关机释放快答窗口返回 undefined，零残留定时器
+  const never = new Promise(() => {})
+  const shutdownAck = m.raceDispatchAck(never, 100, { manager, identity: { taskId: 'lead', runId: 'r1' }, targetId: 'd5' })
+  manager.dispose('shutdown')
+  assert.equal(await shutdownAck, undefined); assert.equal(clock.pending(), 0)
 })
 
 try {
@@ -421,6 +1056,794 @@ try {
     assert.equal(managerClock.scheduleCount, 0)
   }
   console.log('PASS watchdog-rearm-observation')
+  // M4 / B1 / H1：真实 TaskRunner 端到端闭环——拒领禁发禁盖戳、目标换代/消失拒签、发送失败释放后可重试且不写假「已回灌」、父运行换代不劫持新运行挂起
+  {
+    const runnerOut = path.join(temp, 'runner.cjs')
+    const storeOut = path.join(temp, 'store.cjs')
+    const serviceOut = path.join(temp, 'service.cjs')
+    await Promise.all([
+      build({ entryPoints: [path.resolve('src/main/runner.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: runnerOut, logLevel: 'silent' }),
+      build({ entryPoints: [path.resolve('src/main/store.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: storeOut, logLevel: 'silent' }),
+      build({ entryPoints: [path.resolve('src/main/task-service.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: serviceOut, logLevel: 'silent' })
+    ])
+    const { TaskRunner } = (await import(pathToFileURL(runnerOut).href)).default
+    const { TaskStore } = (await import(pathToFileURL(storeOut).href)).default
+    const { TaskService } = (await import(pathToFileURL(serviceOut).href)).default
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+    const waitUntil = async (label, pred, ms = 6000, debug) => {
+      const t0 = Date.now()
+      while (Date.now() - t0 < ms) { const v = pred(); if (v) return v; await sleep(5) }
+      throw new Error(`Runner E2E timeout: ${label}${debug ? ' | ' + debug() : ''}`)
+    }
+    const makeEnv = async (onTurn) => {
+      const dir = await mkdtemp(path.join(temp, 'runner-e2e-'))
+      const store = new TaskStore(dir)
+      const service = new TaskService({ store })
+      const sent = []
+      const backend = {
+        id: 'fake', label: 'fake', supportsResume: true,
+        async probe() { return { ok: true, detail: '' } },
+        async start({ prompt, resumeSessionId, events: raw, turn }) {
+          let active = turn
+          if (resumeSessionId) sent.push(prompt)
+          const fire = (text, ok = true, error) => {
+            if (ok) raw.onEvent({ ts: Date.now(), kind: 'final', text }, active)
+            raw.onTurnEnd(ok ? { ok: true, response: text } : { ok: false, response: '', error: error ?? 'turn-failed' }, active)
+          }
+          setTimeout(() => onTurn({ kind: resumeSessionId ? 'send' : 'start', prompt, fire, sent }), 5)
+          return {
+            sessionId: `sess_${Math.random().toString(36).slice(2, 6)}`, turnScoped: true,
+            async send(content, nextTurn) {
+              active = nextTurn; sent.push(content)
+              setTimeout(() => onTurn({ kind: 'send', prompt: content, fire, sent }), 5)
+            },
+            async stop() {}, async close() {}
+          }
+        }
+      }
+      const runner = new TaskRunner(store, new Map([['fake', backend]]), () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false, maxRetryAttempts: 0 }))
+      runner.attachTeam(() => [
+        { id: 'lead', name: 'Lead', backend: 'fake', role: '领队', subordinates: ['sub'] },
+        { id: 'sub', name: 'Sub', backend: 'fake', role: '队员' }
+      ])
+      runner.attachTaskService({ createChildTask: (input) => service.createChildTask(input) })
+      return { dir, store, service, runner, sent }
+    }
+    // 1) 发送失败释放凭据且不写「调查结果已回灌」，随后 followUp 重试成功并盖戳；并发占证时 followUp 拒发拒盖戳
+    {
+      let failFirstFeedback = true
+      const env = await makeEnv(({ kind, prompt, fire }) => {
+        if (kind === 'start' && prompt.includes('只读调查')) { fire('E2E_REPORT_BODY'); return }
+        if (kind === 'start') { fire('<investigate to="Sub">inspect</investigate>'); return }
+        if (failFirstFeedback && prompt.includes('E2E_REPORT_BODY')) { failFirstFeedback = false; fire('', false, 'injected-send-failure'); return }
+        fire('LEADER_ACK_OK')
+      })
+      env.runner.attachInvestigate(env.runner.createInvestigateHandler({ pollMs: 5, totalCapMs: 5000 }))
+      const lead = env.service.create({ title: 'b1-retry', prompt: 'go', workdir: '', backend: 'fake', agentId: 'lead' })
+      env.runner.enqueue(lead)
+      await waitUntil('first run failed on sendTurn error', () => env.store.get(lead.id)?.status === 'failed')
+      const child = env.store.list().find((t) => t.parentTaskId === lead.id)
+      assert.ok(child && child.status === 'done')
+      assert.equal(child.delegateDeliveredAt, undefined, '回灌发送失败绝不得盖送达戳')
+      assert.equal(env.store.readEvents(lead.id).some((e) => (e.text ?? '').includes('调查结果已回灌')), false, '回灌发送失败绝不得落「调查结果已回灌」留痕')
+      const mon = env.runner.monitorManager.list('child-task').find((s) => s.target.id === child.id)
+      assert.ok(mon && mon.delivered === false && mon.deliveryClaimed === false, '发送失败后凭据必须已释放可重试')
+      // 先人为抢占凭据，验证 followUp 领证被拒时既不发迟到正文也不盖送达戳
+      const stolen = env.runner.monitorManager.claimDelivery(mon.monitorId, child.runId)
+      assert.ok(stolen)
+      const blockedFollow = await env.runner.followUp(lead.id, 'check-while-claimed')
+      assert.equal(blockedFollow.ok, true)
+      assert.equal(env.sent.at(-1).includes('E2E_REPORT_BODY'), false, '领证被拒时禁止发送迟到正文')
+      assert.equal(env.store.get(child.id)?.delegateDeliveredAt, undefined, '领证被拒时禁止写持久送达戳')
+      // 释放凭据后下一次 followUp 成功补送并盖戳
+      assert.equal(env.runner.monitorManager.releaseDelivery(stolen), true)
+      const okFollow = await env.runner.followUp(lead.id, 'retry-after-release')
+      assert.equal(okFollow.ok, true)
+      assert.equal(env.sent.at(-1).includes('E2E_REPORT_BODY'), true, '释放凭据后下次追问成功补送')
+      assert.equal(typeof env.store.get(child.id)?.delegateDeliveredAt, 'number', '补送成功后盖送达戳')
+      assert.equal(env.runner.monitorManager.get(mon.monitorId)?.delivered, true)
+      await env.runner.shutdown()
+    }
+    // 2) B1 目标换代/消失：回灌发送期间子单 runId 变化或记录被删 → confirmDelivery 拒签、绝不把旧报告盖到新运行上
+    {
+      let childIdForMutate
+      const env = await makeEnv(({ kind, prompt, fire }) => {
+        if (kind === 'start' && prompt.includes('只读调查')) { fire('SWAP_REPORT_V1'); return }
+        if (kind === 'start') { fire('<investigate to="Sub">swap</investigate>'); return }
+        // 模拟发送回灌期间子单被续聊成新 runId
+        if (childIdForMutate) env.store.update(childIdForMutate, { runId: 'run_child_v2_new' })
+        fire('LEADER_DONE_AFTER_SWAP')
+      })
+      env.runner.attachInvestigate(env.runner.createInvestigateHandler({ pollMs: 5, totalCapMs: 5000 }))
+      const lead = env.service.create({ title: 'b1-swap', prompt: 'go', workdir: '', backend: 'fake', agentId: 'lead' })
+      env.runner.enqueue(lead)
+      await waitUntil('child created', () => {
+        const c = env.store.list().find((t) => t.parentTaskId === lead.id)
+        if (c) childIdForMutate = c.id
+        return c
+      })
+      await waitUntil('leader done', () => env.store.get(lead.id)?.status === 'done')
+      assert.equal(env.store.get(childIdForMutate)?.runId, 'run_child_v2_new')
+      assert.equal(env.store.get(childIdForMutate)?.delegateDeliveredAt, undefined, '目标换代后绝不得把旧报告盖章到新 runId')
+      assert.equal(env.store.readEvents(lead.id).some((e) => (e.text ?? '').includes('调查结果已回灌')), false, '核验拒签后不得写「调查结果已回灌」')
+      await env.runner.shutdown()
+    }
+    // 2b) B1 目标消失：回灌发送期间子单被删除（latestRunId=undefined）→ confirmDelivery 必须拒签，不得当免核验放行
+    {
+      let childIdToDelete
+      const env = await makeEnv(({ kind, prompt, fire }) => {
+        if (kind === 'start' && prompt.includes('只读调查')) { fire('VANISH_REPORT'); return }
+        if (kind === 'start') { fire('<investigate to="Sub">vanish</investigate>'); return }
+        if (childIdToDelete) env.store.delete(childIdToDelete)
+        fire('LEADER_DONE_AFTER_DELETE')
+      })
+      env.runner.attachInvestigate(env.runner.createInvestigateHandler({ pollMs: 5, totalCapMs: 5000 }))
+      const lead = env.service.create({ title: 'b1-delete', prompt: 'go', workdir: '', backend: 'fake', agentId: 'lead' })
+      env.runner.enqueue(lead)
+      await waitUntil('child created for delete', () => {
+        const c = env.store.list().find((t) => t.parentTaskId === lead.id)
+        if (c) childIdToDelete = c.id
+        return c
+      })
+      await waitUntil('leader done after delete', () => env.store.get(lead.id)?.status === 'done')
+      const mon = env.runner.monitorManager.list('child-task').find((s) => s.target.id === childIdToDelete)
+      assert.ok(mon && mon.delivered === false && mon.deliveryClaimed === false, '目标消失（undefined）不得绕过核验盖章，且凭据必须释放')
+      assert.equal(env.store.readEvents(lead.id).some((e) => (e.text ?? '').includes('调查结果已回灌')), false, '目标消失拒签后不得写「调查结果已回灌」')
+      await env.runner.shutdown()
+    }
+    // 3) H1 父运行换代：建单返回期间父任务已换新运行，旧调查绝不借新运行挂起/写回执
+    {
+      const env = await makeEnv(({ prompt, fire }) => {
+        if (prompt.includes('只读调查')) return // 保持运行
+        // 父运行保持运行，等待测试主动换代
+      })
+      let releaseSpawn
+      const origSpawn = env.runner.spawnInvestigateChild.bind(env.runner)
+      env.runner.spawnInvestigateChild = async (tid, call) => {
+        await new Promise((r) => { releaseSpawn = r })
+        return origSpawn(tid, call)
+      }
+      const lead = env.service.create({ title: 'h1-parent-swap', prompt: 'go', workdir: '', backend: 'fake', agentId: 'lead' })
+      env.runner.enqueue(lead)
+      await waitUntil('lead running', () => env.store.get(lead.id)?.status === 'running')
+      const handler = env.runner.createInvestigateHandler({ pollMs: 5, totalCapMs: 5000 })
+      const stalePromise = handler({ sourceTaskId: lead.id, call: { to: 'Sub', prompt: 'check' }, depth: 0 })
+      await waitUntil('spawn entered', () => !!releaseSpawn)
+      // 取消旧运行并拉起新运行（换代）
+      await env.runner.cancel(lead.id)
+      const secondRun = env.runner.followUp(lead.id, 'new-generation', { wait: false })
+      await waitUntil('second run running', () => env.store.get(lead.id)?.status === 'running')
+      releaseSpawn()
+      const staleReceipt = await stalePromise
+      assert.equal(staleReceipt, null, '建单期间父运行换代，旧调查必须以 null 退出')
+      assert.equal(env.store.get(lead.id)?.suspended, undefined, '旧调查绝不得借新运行挂起')
+      await env.runner.cancel(lead.id); await secondRun; await env.runner.shutdown()
+    }
+    // 4) B3：调查原运行触顶后，独立换代的新运行绝不得借旧监测补记终态、领证发送或盖戳
+    {
+      let finishOriginalChild
+      const env = await makeEnv(({ kind, prompt, fire }) => {
+        if (kind === 'start' && prompt.includes('只读调查')) { finishOriginalChild = fire; return }
+        if (kind === 'start') { fire('<investigate to="Sub">cap-then-replace</investigate>'); return }
+        fire('LEADER_DONE')
+      })
+      env.runner.attachInvestigate(env.runner.createInvestigateHandler({ pollMs: 5, totalCapMs: 25 }))
+      const lead = env.service.create({ title: 'b3-replace', prompt: 'go', workdir: '', backend: 'fake', agentId: 'lead' })
+      env.runner.enqueue(lead)
+      await waitUntil('b3 capped leader done', () => env.store.get(lead.id)?.status === 'done')
+      const child = env.store.list().find((t) => t.parentTaskId === lead.id)
+      assert.ok(child && child.runId)
+      const originalRunId = child.runId
+      const mon = env.runner.monitorManager.list('child-task').find((s) => s.target.id === child.id)
+      assert.ok(mon && mon.end?.exit === 'capped' && mon.target.runId === originalRunId, '触顶监测必须已绑定首个实际子运行')
+      // 模拟原运行被独立新运行替换并产出新结果
+      env.store.update(child.id, { status: 'done', runId: 'run_independent_replacement', result: 'STOLEN_REPLACEMENT_REPORT', endedAt: Date.now() })
+      const fu = await env.runner.followUp(lead.id, 'after-replacement')
+      assert.equal(fu.ok, true)
+      assert.equal(env.sent.at(-1).includes('STOLEN_REPLACEMENT_REPORT'), false, '旧监测绝不得认领并发送独立换代运行的结果')
+      assert.equal(env.store.get(child.id)?.delegateDeliveredAt, undefined, '独立换代运行绝不得被旧监测盖戳')
+      assert.equal(env.runner.monitorManager.get(mon.monitorId)?.delivered, false)
+      void finishOriginalChild
+      await env.runner.shutdown()
+    }
+    // 5) B4：followUp 异步分诊期间子单被删除或换代，发前复验必须拦住旧正文、绝不发给后端
+    {
+      let childFire
+      const dir = await mkdtemp(path.join(temp, 'runner-b4-'))
+      const store = new TaskStore(dir)
+      const service = new TaskService({ store })
+      const sent = []
+      const backend = {
+        id: 'fake', label: 'fake', supportsResume: true, thinkingSwitchMode: 'per-turn',
+        async probe() { return { ok: true, detail: '' } },
+        async start({ prompt, resumeSessionId, events: raw, turn }) {
+          let active = turn
+          if (resumeSessionId) sent.push(prompt)
+          const fire = (text) => { raw.onEvent({ ts: Date.now(), kind: 'final', text }, active); raw.onTurnEnd({ ok: true, response: text }, active) }
+          setTimeout(() => {
+            if (!resumeSessionId && prompt.includes('只读调查')) { childFire = fire; return }
+            if (!resumeSessionId) { fire('<investigate to="Sub">triage-race</investigate>'); return }
+            fire('RESUMED_OK')
+          }, 5)
+          return {
+            sessionId: `sess_b4_${Math.random().toString(36).slice(2, 6)}`, turnScoped: true,
+            async send(content, nextTurn) { active = nextTurn; sent.push(content); setTimeout(() => fire('SENT_OK'), 5) },
+            async stop() {}, async close() {}
+          }
+        }
+      }
+      const runner = new TaskRunner(store, new Map([['fake', backend]]), () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false, maxRetryAttempts: 0 }))
+      runner.attachTeam(() => [
+        { id: 'lead', name: 'Lead', backend: 'fake', role: '领队', thinking: 'auto', subordinates: ['sub'] },
+        { id: 'sub', name: 'Sub', backend: 'fake', role: '队员' }
+      ])
+      runner.attachTaskService({ createChildTask: (input) => service.createChildTask(input) })
+      runner.attachInvestigate(runner.createInvestigateHandler({ pollMs: 5, totalCapMs: 25 }))
+      const lead = service.create({ title: 'b4-triage', prompt: 'go', workdir: '', backend: 'fake', agentId: 'lead' })
+      runner.enqueue(lead)
+      await waitUntil('b4 capped leader done', () => store.get(lead.id)?.status === 'done')
+      const child = store.list().find((t) => t.parentTaskId === lead.id)
+      assert.ok(child && childFire)
+      childFire('LATE_STALE_REPORT_BEFORE_TRIAGE')
+      await waitUntil('b4 child done', () => store.get(child.id)?.status === 'done')
+      // 分诊异步期间将子单换代，验证 send 前同步复验拦截旧正文
+      runner.attachTriage(async () => {
+        store.update(child.id, { runId: 'run_swapped_during_triage' })
+        return { ok: true, decision: { level: 'medium', reason: 'test' } }
+      })
+      const fu = await runner.followUp(lead.id, 'continue-after-triage')
+      assert.equal(fu.ok, true)
+      assert.equal(sent.at(-1).includes('LATE_STALE_REPORT_BEFORE_TRIAGE'), false, '分诊期间换代后，发前复验必须拦住旧迟到正文')
+      assert.equal(store.get(child.id)?.delegateDeliveredAt, undefined)
+      await runner.shutdown()
+    }
+    // 6) H6：宿主管理器降级为 off/shadow 后，局部 fallback 不泄漏 ID，完整 Runner 调查回灌照常送达不被吞
+    {
+      const env = await makeEnv(({ kind, prompt, fire }) => {
+        if (kind === 'start' && prompt.includes('只读调查')) { fire('DOWNGRADED_OK_REPORT'); return }
+        if (kind === 'start') { fire('<investigate to="Sub">downgraded</investigate>'); return }
+        fire('LEADER_USED_DOWNGRADED_REPORT')
+      })
+      env.runner.monitorManager.setMode({ default: 'off' })
+      env.runner.attachInvestigate(env.runner.createInvestigateHandler({ pollMs: 5, totalCapMs: 5000 }))
+      const lead = env.service.create({ title: 'h6-downgrade', prompt: 'go', workdir: '', backend: 'fake', agentId: 'lead' })
+      env.runner.enqueue(lead)
+      await waitUntil('h6 leader done', () => env.store.get(lead.id)?.status === 'done')
+      const child = env.store.list().find((t) => t.parentTaskId === lead.id)
+      assert.equal(env.store.get(lead.id)?.result, 'LEADER_USED_DOWNGRADED_REPORT', '降级后正常调查回灌不得被吞')
+      assert.equal(env.sent.some((p) => p.includes('DOWNGRADED_OK_REPORT')), true)
+      assert.equal(typeof child?.delegateDeliveredAt, 'number')
+      await env.runner.shutdown()
+    }
+    // 7) B3 合法自动重试 E2E：调查子单首跑 429 瞬态失败 → 自动重试换绑 target.runId → 重试成功报告照常送达领队
+    {
+      let childAttempts = 0
+      const dir = await mkdtemp(path.join(temp, 'runner-b3-retry-'))
+      const store = new TaskStore(dir)
+      const service = new TaskService({ store })
+      const sent = []
+      const backend = {
+        id: 'fake', label: 'fake', supportsResume: true,
+        async probe() { return { ok: true, detail: '' } },
+        async start({ prompt, resumeSessionId, events: raw, turn }) {
+          let active = turn
+          const fire = (ok, text, err) => {
+            if (ok) raw.onEvent({ ts: Date.now(), kind: 'final', text }, active)
+            raw.onTurnEnd(ok ? { ok: true, response: text } : { ok: false, response: '', error: err }, active)
+          }
+          setTimeout(() => {
+            if (prompt.includes('只读调查') || resumeSessionId) {
+              if (prompt.includes('只读调查') || childAttempts === 1) {
+                childAttempts++
+                if (childAttempts === 1) { fire(false, '', '429 Too Many Requests'); return }
+                fire(true, 'RETRY_SUCCEEDED_REPORT'); return
+              }
+            }
+            if (!resumeSessionId) { fire(true, '<investigate to="Sub">transient-retry</investigate>'); return }
+            fire(true, 'RESUMED')
+          }, 5)
+          return {
+            sessionId: `sess_retry_${Math.random().toString(36).slice(2, 6)}`, turnScoped: true,
+            async send(content, nextTurn) { active = nextTurn; sent.push(content); setTimeout(() => fire(true, 'LEADER_GOT_RETRY_REPORT'), 5) },
+            async stop() {}, async close() {}
+          }
+        }
+      }
+      const runner = new TaskRunner(store, new Map([['fake', backend]]), () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false, maxRetryAttempts: 1, retryBackoffMs: 10 }))
+      runner.attachTeam(() => [
+        { id: 'lead', name: 'Lead', backend: 'fake', role: '领队', subordinates: ['sub'] },
+        { id: 'sub', name: 'Sub', backend: 'fake', role: '队员' }
+      ])
+      runner.attachTaskService({ createChildTask: (input) => service.createChildTask(input) })
+      runner.attachInvestigate(runner.createInvestigateHandler({ pollMs: 5, totalCapMs: 5000 }))
+      const lead = service.create({ title: 'b3-auto-retry', prompt: 'go', workdir: '', backend: 'fake', agentId: 'lead' })
+      runner.enqueue(lead)
+      await waitUntil('b3 auto-retry leader done', () => store.get(lead.id)?.status === 'done')
+      const child = store.list().find((t) => t.parentTaskId === lead.id)
+      assert.equal(childAttempts, 2, '调查子单应经历首次失败与一次自动重试')
+      assert.equal(store.get(lead.id)?.result, 'LEADER_GOT_RETRY_REPORT', '自动重试换绑后的调查报告必须正常送达领队')
+      assert.equal(sent.some((p) => p.includes('RETRY_SUCCEEDED_REPORT')), true)
+      assert.equal(typeof child?.delegateDeliveredAt, 'number')
+      await runner.shutdown()
+    }
+    // 8) H5 / H6 混合模式 shadow/observer 零干扰：shadow 下的 child-task 观察记录不得阻断 followUp 迟到回灌
+    {
+      let childFire
+      const env = await makeEnv(({ kind, prompt, fire }) => {
+        if (kind === 'start' && prompt.includes('只读调查')) { childFire = fire; return }
+        if (kind === 'start') { fire('<investigate to="Sub">shadow-observer</investigate>'); return }
+        fire('LEADER_AFTER_SHADOW')
+      })
+      env.runner.monitorManager.setMode({ default: 'shadow' })
+      env.runner.attachInvestigate(env.runner.createInvestigateHandler({ pollMs: 5, totalCapMs: 25 }))
+      const lead = env.service.create({ title: 'h5-shadow-late', prompt: 'go', workdir: '', backend: 'fake', agentId: 'lead' })
+      env.runner.enqueue(lead)
+      await waitUntil('h5 shadow capped leader done', () => env.store.get(lead.id)?.status === 'done')
+      const child = env.store.list().find((t) => t.parentTaskId === lead.id)
+      assert.ok(child && childFire)
+      // 注入一条针对同一 child 的 shadow 观察记录，确认它绝不会吞掉或拦截后续迟到回灌
+      env.runner.monitorManager.open({
+        kind: 'child-task',
+        identity: { taskId: lead.id, runId: lead.runId },
+        target: { type: 'child-task', id: child.id },
+        authority: 'observer'
+      })
+      childFire('SHADOW_NON_BLOCKED_LATE_REPORT')
+      await waitUntil('h5 shadow child done', () => env.store.get(child.id)?.status === 'done')
+      const fu = await env.runner.followUp(lead.id, 'continue-under-shadow')
+      assert.equal(fu.ok, true)
+      assert.equal(env.sent.at(-1).includes('SHADOW_NON_BLOCKED_LATE_REPORT'), true, 'shadow 观察记录绝不得吞掉迟到调查回灌')
+      assert.equal(typeof env.store.get(child.id)?.delegateDeliveredAt, 'number')
+      await env.runner.shutdown()
+    }
+    // 9) 门 4 反例：排队未启动子单触顶→取消（无 runId 失败回执）→ 发送期间人工重跑 → 旧凭据拒签，绝不给新运行盖送达戳
+    {
+      const dir = await mkdtemp(path.join(temp, 'runner-g4-unstarted-'))
+      const store = new TaskStore(dir)
+      const service = new TaskService({ store })
+      let releaseFeedbackSend
+      let feedbackSendEntered
+      const feedbackReady = new Promise((r) => { feedbackSendEntered = r })
+      const backend = {
+        id: 'fake', label: 'fake', supportsResume: true,
+        async probe() { return { ok: true, detail: '' } },
+        async start({ prompt, events: raw, turn }) {
+          let active = turn
+          const fire = (text) => { raw.onEvent({ ts: Date.now(), kind: 'final', text }, active); raw.onTurnEnd({ ok: true, response: text }, active) }
+          setTimeout(() => {
+            if (prompt === 'HOLD_WORKER_SLOT' || prompt.includes('只读调查')) return
+            fire('<investigate to="Sub">queued-cancel-race</investigate>')
+          }, 5)
+          return {
+            sessionId: `sess_g4_${Math.random().toString(36).slice(2, 6)}`, turnScoped: true,
+            async send(_content, nextTurn) {
+              active = nextTurn
+              feedbackSendEntered()
+              await new Promise((r) => { releaseFeedbackSend = r })
+              fire('LEADER_AFTER_UNSTARTED_FAIL')
+            },
+            async stop() {}, async close() {}
+          }
+        }
+      }
+      // workerConcurrency: 1 被在途子单占满，使调查子单真实停留在 queued（runId=undefined）
+      const runner = new TaskRunner(store, new Map([['fake', backend]]), () => ({ concurrency: 2, workerConcurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }))
+      runner.attachTeam(() => [
+        { id: 'lead', name: 'Lead', backend: 'fake', role: '领队', subordinates: ['sub'] },
+        { id: 'sub', name: 'Sub', backend: 'fake', role: '队员' }
+      ])
+      runner.attachTaskService({ createChildTask: (input) => service.createChildTask(input) })
+      const lead = service.create({ title: 'g4-unstarted-cancel', prompt: 'go', workdir: '', backend: 'fake', agentId: 'lead' })
+      // 占住唯一的 worker 槽位，使调查子单真实停留在 queued（runId=undefined）
+      const blocker = service.createChildTask({ title: 'slot-blocker', prompt: 'HOLD_WORKER_SLOT', workdir: '', backend: 'fake', agentId: 'sub', parentTaskId: lead.id, workerIndex: 99 })
+      runner.enqueue(blocker)
+      await waitUntil('blocker running', () => store.get(blocker.id)?.status === 'running')
+      runner.attachInvestigate(runner.createInvestigateHandler({ pollMs: 5000, totalCapMs: 5000 }))
+      runner.enqueue(lead)
+      await waitUntil('g4 inv child queued', () => {
+        const inv = store.list().find((t) => t.investigation === true && t.parentTaskId === lead.id)
+        return !!inv && runner.monitorManager.list('child-task').some((s) => s.target.id === inv.id)
+      })
+      const invChild = store.list().find((t) => t.investigation === true && t.parentTaskId === lead.id)
+      assert.equal(invChild.status, 'queued')
+      assert.equal(invChild.runId, undefined)
+      // 取消排队未启动子单 → 形成无 runId 失败回执并进入 completeInvestigates.send
+      await runner.cancel(invChild.id)
+      await feedbackReady
+      const beforeRestart = store.get(invChild.id)
+      assert.equal(beforeRestart.status, 'cancelled')
+      assert.equal(beforeRestart.runId, undefined)
+      // 发送期间人工重跑：子单获得新 runId 并完成
+      runner.sealInvestigationTask(invChild.id)
+      store.update(invChild.id, { status: 'done', runId: 'run_manual_after_cancel', endedAt: Date.now() + 100, result: 'MANUAL_NEW_REPORT' })
+      releaseFeedbackSend()
+      await waitUntil('g4 leader done', () => store.get(lead.id)?.status === 'done')
+      assert.equal(store.get(invChild.id)?.delegateDeliveredAt, undefined, '无 runId 旧取消回执绝不得给发送期间人工重跑的新运行盖送达戳')
+      await runner.cancel(blocker.id)
+      await runner.shutdown()
+    }
+    // 10) B3 反例：触顶前取消（含 runner.cancel 与看板 tasks:move 走 sealInvestigationTask）并在下次轮询前人工重跑，绝不得把人工运行当首跑绑定
+    {
+      for (const via of ['runner-cancel', 'kanban-move']) {
+        const dir = await mkdtemp(path.join(temp, `runner-b3-precap-${via}-`))
+        const store = new TaskStore(dir)
+        const service = new TaskService({ store })
+        const backend = {
+          id: 'fake', label: 'fake', supportsResume: true,
+          async probe() { return { ok: true, detail: '' } },
+          async start({ prompt, events: raw, turn }) {
+            let active = turn
+            const fire = (text) => { raw.onEvent({ ts: Date.now(), kind: 'final', text }, active); raw.onTurnEnd({ ok: true, response: text }, active) }
+            setTimeout(() => {
+              if (prompt === 'HOLD_WORKER_SLOT') return
+              if (prompt.includes('只读调查')) { fire('MANUAL_RESTART_REPORT'); return }
+              fire('<investigate to="Sub">precap-cancel</investigate>')
+            }, 5)
+            return {
+              sessionId: `sess_pc_${Math.random().toString(36).slice(2, 6)}`, turnScoped: true,
+              async send(_c, nextTurn) { active = nextTurn; setTimeout(() => fire('LEADER_DONE'), 5) },
+              async stop() {}, async close() {}
+            }
+          }
+        }
+        const runner = new TaskRunner(store, new Map([['fake', backend]]), () => ({ concurrency: 2, workerConcurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }))
+        runner.attachTeam(() => [
+          { id: 'lead', name: 'Lead', backend: 'fake', role: '领队', subordinates: ['sub'] },
+          { id: 'sub', name: 'Sub', backend: 'fake', role: '队员' }
+        ])
+        runner.attachTaskService({ createChildTask: (input) => service.createChildTask(input) })
+        const lead = service.create({ title: `b3-precap-${via}`, prompt: 'go', workdir: '', backend: 'fake', agentId: 'lead' })
+        const blocker = service.createChildTask({ title: 'slot-blocker', prompt: 'HOLD_WORKER_SLOT', workdir: '', backend: 'fake', agentId: 'sub', parentTaskId: lead.id, workerIndex: 99 })
+        runner.enqueue(blocker)
+        await waitUntil('precap blocker running', () => store.get(blocker.id)?.status === 'running')
+        // 长轮询 5000ms，确保取消发生在触顶与下次轮询之前
+        runner.attachInvestigate(runner.createInvestigateHandler({ pollMs: 5000, totalCapMs: 5000 }))
+        runner.enqueue(lead)
+        await waitUntil('child spawned queued', () => {
+          const inv = store.list().find((t) => t.investigation === true && t.parentTaskId === lead.id)
+          return !!inv && runner.monitorManager.list('child-task').some((s) => s.target.id === inv.id)
+        })
+        const invChild = store.list().find((t) => t.investigation === true && t.parentTaskId === lead.id)
+        assert.equal(invChild.status, 'queued')
+        assert.equal(invChild.runId, undefined)
+        const mon = runner.monitorManager.list('child-task').find((s) => s.target.id === invChild.id)
+        assert.equal(mon.lifecycle, 'open')
+        if (via === 'runner-cancel') {
+          await runner.cancel(invChild.id)
+        } else {
+          store.update(invChild.id, { status: 'cancelled', endedAt: Date.now() })
+          runner.sealInvestigationTask(invChild.id, { settleCancelled: true })
+        }
+        assert.equal(runner.monitorManager.get(mon.monitorId).lifecycle, 'ended', `${via}: 触顶前取消必须立即封口在途未绑定监测`)
+        // 释放 blocker 槽位，并在下次轮询前立即人工移回排队重跑（attempt 重置为 undefined，同 tasks:retry）
+        await runner.cancel(blocker.id)
+        const requeued = store.update(invChild.id, { status: 'queued', startedAt: undefined, endedAt: undefined, attempt: undefined, runId: undefined, executionOwner: undefined })
+        runner.sealInvestigationTask(invChild.id)
+        runner.enqueue(requeued)
+        await waitUntil('manual restart child done', () => store.get(invChild.id)?.status === 'done')
+        await waitUntil('leader done', () => store.get(lead.id)?.status === 'done')
+        assert.equal(runner.monitorManager.get(mon.monitorId).target.runId, undefined, `${via}: 人工重跑绝不得绑定到旧调查监测`)
+        await runner.shutdown()
+      }
+    }
+    // 11) B4 反例：sendTurn 转入 startIsolatedTurn 时，在异步 close/建连期间子单换代，发前同步复验必须拦住旧迟到正文
+    {
+      let childFire
+      const dir = await mkdtemp(path.join(temp, 'runner-b4-iso-'))
+      const store = new TaskStore(dir)
+      const service = new TaskService({ store })
+      const startedPrompts = []
+      let childIdForSwap
+      let swappedDuringClose = false
+      const backend = {
+        id: 'fake', label: 'fake', supportsResume: true,
+        async probe() { return { ok: true, detail: '' } },
+        async start({ prompt, resumeSessionId, events: raw, turn }) {
+          let active = turn
+          if (resumeSessionId) startedPrompts.push(prompt)
+          const fire = (text) => { raw.onEvent({ ts: Date.now(), kind: 'final', text }, active); raw.onTurnEnd({ ok: true, response: text }, active) }
+          setTimeout(() => {
+            if (!resumeSessionId && prompt.includes('只读调查')) { childFire = fire; return }
+            if (!resumeSessionId) { fire('<investigate to="Sub">iso-race</investigate>'); return }
+            fire('ISOLATED_OK')
+          }, 5)
+          return {
+            sessionId: `sess_iso_${Math.random().toString(36).slice(2, 6)}`, turnScoped: true,
+            async send(_c, nextTurn) { active = nextTurn; setTimeout(() => fire('LIVE_OK'), 5) },
+            async stop() {},
+            async close() {
+              await new Promise((r) => setTimeout(r, 10))
+              if (childIdForSwap && !swappedDuringClose) {
+                swappedDuringClose = true
+                store.update(childIdForSwap, { runId: 'run_swapped_during_isolated_close' })
+              }
+            }
+          }
+        }
+      }
+      const runner = new TaskRunner(store, new Map([['fake', backend]]), () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false, maxRetryAttempts: 0 }))
+      runner.attachTeam(() => [
+        { id: 'lead', name: 'Lead', backend: 'fake', role: '领队', subordinates: ['sub'] },
+        { id: 'sub', name: 'Sub', backend: 'fake', role: '队员' }
+      ])
+      runner.attachTaskService({ createChildTask: (input) => service.createChildTask(input) })
+      runner.attachInvestigate(runner.createInvestigateHandler({ pollMs: 5, totalCapMs: 25 }))
+      const lead = service.create({ title: 'b4-isolated', prompt: 'go', workdir: '', backend: 'fake', agentId: 'lead' })
+      runner.enqueue(lead)
+      await waitUntil('b4-iso leader done', () => store.get(lead.id)?.status === 'done')
+      const child = store.list().find((t) => t.parentTaskId === lead.id)
+      assert.ok(child && childFire)
+      childFire('STALE_REPORT_BEFORE_ISOLATED_CLOSE')
+      await waitUntil('b4-iso child done', () => store.get(child.id)?.status === 'done')
+      childIdForSwap = child.id
+      let forcedIsolated = false
+      const origMayOpen = runner.sessionMayOpenNewTurn.bind(runner)
+      runner.sessionMayOpenNewTurn = (s) => {
+        if (!forcedIsolated && origMayOpen(s)) {
+          if (new Error().stack?.includes('sendTurn')) { forcedIsolated = true; return false }
+        }
+        return origMayOpen(s)
+      }
+      const fu = await runner.followUp(lead.id, 'continue-isolated')
+      assert.equal(fu.ok, true)
+      assert.equal(swappedDuringClose, true, '必须实际触发 startIsolatedTurn 异步关闭期间换代')
+      assert.ok(startedPrompts.length >= 1)
+      assert.equal(startedPrompts.at(-1).includes('STALE_REPORT_BEFORE_ISOLATED_CLOSE'), false, 'startIsolatedTurn 必须在异步建连后同步复验并拦截旧迟到正文')
+      assert.equal(store.get(child.id)?.delegateDeliveredAt, undefined)
+      await runner.shutdown()
+    }
+    // 12) 门 5a 反例：已领证发出的迟到报告在发送期间遭遇模式降级，发送成功后仍确认盖戳，后续追问不再重发
+    {
+      let childFire
+      let downgradeOnSend = false
+      const env = await makeEnv(({ kind, prompt, fire }) => {
+        if (kind === 'start' && prompt.includes('只读调查')) { childFire = fire; return }
+        if (kind === 'start') { fire('<investigate to="Sub">mid-send-downgrade</investigate>'); return }
+        if (downgradeOnSend) {
+          downgradeOnSend = false
+          env.runner.monitorManager.setMode({ default: 'shadow' })
+        }
+        fire('LEADER_RECEIVED_ONCE')
+      })
+      env.runner.attachInvestigate(env.runner.createInvestigateHandler({ pollMs: 5, totalCapMs: 25 }))
+      const lead = env.service.create({ title: 'g5a-mid-send-downgrade', prompt: 'go', workdir: '', backend: 'fake', agentId: 'lead' })
+      env.runner.enqueue(lead)
+      await waitUntil('g5a leader done', () => env.store.get(lead.id)?.status === 'done')
+      const child = env.store.list().find((t) => t.parentTaskId === lead.id)
+      assert.ok(child && childFire)
+      childFire('DELIVER_EXACTLY_ONCE_DESPITE_DOWNGRADE')
+      await waitUntil('g5a child done', () => env.store.get(child.id)?.status === 'done')
+      downgradeOnSend = true
+      const fu1 = await env.runner.followUp(lead.id, 'first-followup')
+      assert.equal(fu1.ok, true)
+      assert.equal(env.sent.at(-1).includes('DELIVER_EXACTLY_ONCE_DESPITE_DOWNGRADE'), true)
+      assert.equal(typeof env.store.get(child.id)?.delegateDeliveredAt, 'number', '发送期间降级后已发报告必须照常确认并盖送达戳')
+      const fu2 = await env.runner.followUp(lead.id, 'second-followup')
+      assert.equal(fu2.ok, true)
+      assert.equal(env.sent.at(-1).includes('DELIVER_EXACTLY_ONCE_DESPITE_DOWNGRADE'), false, '已确认报告在后续追问中绝不得重发')
+      await env.runner.shutdown()
+    }
+    // 13) 四轮 B2 反例（late-batch-skip-starvation）：前 5 条异代拒领记录绝不得饿死第 6 条有效迟到报告，且拒领记录仍不盖戳
+    const runLateBatchStarvation = async (RunnerCtor) => {
+      const dir = await mkdtemp(path.join(temp, 'runner-b2-starve-'))
+      const store = new TaskStore(dir)
+      const service = new TaskService({ store })
+      const sent = []
+      const backend = {
+        id: 'fake', label: 'fake', supportsResume: true,
+        async probe() { return { ok: true, detail: '' } },
+        async start({ prompt, resumeSessionId, events: raw, turn }) {
+          let active = turn
+          if (resumeSessionId) sent.push(prompt)
+          const fire = (text) => { raw.onEvent({ ts: Date.now(), kind: 'final', text }, active); raw.onTurnEnd({ ok: true, response: text }, active) }
+          setTimeout(() => fire('LEAD_OK'), 5)
+          return {
+            sessionId: `sess_b2_${Math.random().toString(36).slice(2, 6)}`, turnScoped: true,
+            async send(content, nextTurn) { active = nextTurn; sent.push(content); setTimeout(() => fire('FU_OK'), 5) },
+            async stop() {}, async close() {}
+          }
+        }
+      }
+      const runner = new RunnerCtor(store, new Map([['fake', backend]]), () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false, maxRetryAttempts: 0 }))
+      runner.attachTeam(() => [
+        { id: 'lead', name: 'Lead', backend: 'fake', role: '领队', subordinates: ['sub'] },
+        { id: 'sub', name: 'Sub', backend: 'fake', role: '队员' }
+      ])
+      runner.attachTaskService({ createChildTask: (input) => service.createChildTask(input) })
+      const lead = service.create({ title: 'b2-starvation', prompt: 'go', workdir: '', backend: 'fake', agentId: 'lead' })
+      runner.enqueue(lead)
+      await waitUntil('b2 lead done', () => store.get(lead.id)?.status === 'done')
+      const baseTs = Date.now() - 10_000
+      const mismatchIds = []
+      // 构造 5 条较早创建、已换代（与历史监测 boundRunId 不符）的拒领记录
+      for (let i = 0; i < 5; i++) {
+        const c = service.createChildTask({ title: `stale-${i}`, prompt: 'p', workdir: '', backend: 'fake', agentId: 'sub', parentTaskId: lead.id, workerIndex: i + 1, suppressIssue: true, trigger: 'meeting', investigation: true })
+        store.update(c.id, { status: 'done', runId: `run_replaced_${i}`, result: `MISMATCH_REPORT_${i}`, createdAt: baseTs + i, endedAt: baseTs + i + 1 })
+        const h = runner.monitorManager.open({ kind: 'child-task', identity: { taskId: lead.id, runId: lead.runId }, target: { type: 'child-task', id: c.id, runId: `run_orig_${i}` }, authority: 'owner', deliveryObligation: true, budgets: { totalMs: 1 } })
+        runner.monitorManager.release(h.monitorId, 'disposed')
+        mismatchIds.push(c.id)
+      }
+      // 第 6 条：合法未送达报告（监测绑定的 runId 与当前 runId 一致）
+      const validChild = service.createChildTask({ title: 'valid-6th', prompt: 'p', workdir: '', backend: 'fake', agentId: 'sub', parentTaskId: lead.id, workerIndex: 6, suppressIssue: true, trigger: 'meeting', investigation: true })
+      store.update(validChild.id, { status: 'done', runId: 'run_valid_6', result: 'VALID_SIXTH_REPORT', createdAt: baseTs + 100, endedAt: baseTs + 101 })
+      const hv = runner.monitorManager.open({ kind: 'child-task', identity: { taskId: lead.id, runId: lead.runId }, target: { type: 'child-task', id: validChild.id, runId: 'run_valid_6' }, authority: 'owner', deliveryObligation: true, budgets: { totalMs: 1 } })
+      runner.monitorManager.settleTarget(hv.monitorId, 'succeeded', 'run_valid_6')
+      const fu1 = await runner.followUp(lead.id, 'round-1')
+      assert.equal(fu1.ok, true)
+      assert.equal(sent.at(-1).includes('VALID_SIXTH_REPORT'), true, '前 5 条拒领记录绝不得饿死第 6 条有效迟到报告')
+      for (let i = 0; i < 5; i++) {
+        assert.equal(sent.at(-1).includes(`MISMATCH_REPORT_${i}`), false)
+        assert.equal(store.get(mismatchIds[i])?.delegateDeliveredAt, undefined, '拒领记录绝不得被盖送达戳')
+      }
+      assert.equal(typeof store.get(validChild.id)?.delegateDeliveredAt, 'number', '第 6 条有效报告必须被确认并盖戳')
+      const fu2 = await runner.followUp(lead.id, 'round-2')
+      assert.equal(fu2.ok, true)
+      assert.equal(sent.at(-1).includes('VALID_SIXTH_REPORT'), false, '第 6 条有效报告不得在下次追问中重发')
+      await runner.shutdown()
+    }
+    await runLateBatchStarvation(TaskRunner)
+    // 14) 四轮 H1 反例（retry-requeued-cancel）：自动重试已重新排队、尚未启动新运行即取消 → 父调查收到如实取消回执而非静默 superseded，且后续人工重跑不冒领
+    {
+      const dir = await mkdtemp(path.join(temp, 'runner-h1-retry-cancel-'))
+      const store = new TaskStore(dir)
+      const service = new TaskService({ store })
+      const sent = []
+      let childAttempts = 0
+      let blockRetrySlot = false
+      const backend = {
+        id: 'fake', label: 'fake', supportsResume: true,
+        async probe() { return { ok: true, detail: '' } },
+        async start({ prompt, events: raw, turn }) {
+          let active = turn
+          const fire = (ok, text, err) => {
+            if (ok) raw.onEvent({ ts: Date.now(), kind: 'final', text }, active)
+            raw.onTurnEnd(ok ? { ok: true, response: text } : { ok: false, response: '', error: err }, active)
+          }
+          setTimeout(() => {
+            if (prompt === 'HOLD_RETRY_SLOT') return
+            if (prompt.includes('只读调查')) {
+              childAttempts++
+              if (childAttempts === 1) {
+                // 在首次瞬态失败前先占住 worker 槽位，确保自动重试重新入队后停留在 queued(runId=undefined)
+                blockRetrySlot = true
+                const blocker = service.createChildTask({ title: 'retry-slot-blocker', prompt: 'HOLD_RETRY_SLOT', workdir: '', backend: 'fake', agentId: 'sub', parentTaskId: lead.id, workerIndex: 88 })
+                runner.enqueue(blocker)
+                setTimeout(() => fire(false, '', '429 Too Many Requests'), 15)
+                return
+              }
+              fire(true, 'MANUAL_AFTER_RETRY_CANCEL'); return
+            }
+            fire(true, '<investigate to="Sub">retry-cancel-race</investigate>')
+          }, 5)
+          return {
+            sessionId: `sess_h1rc_${Math.random().toString(36).slice(2, 6)}`, turnScoped: true,
+            async send(content, nextTurn) { active = nextTurn; sent.push(content); setTimeout(() => fire(true, 'LEADER_GOT_RETRY_CANCEL_NOTICE'), 5) },
+            async stop() {}, async close() {}
+          }
+        }
+      }
+      const runner = new TaskRunner(store, new Map([['fake', backend]]), () => ({ concurrency: 2, workerConcurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 1, retryBackoffMs: 10 }))
+      runner.attachTeam(() => [
+        { id: 'lead', name: 'Lead', backend: 'fake', role: '领队', subordinates: ['sub'] },
+        { id: 'sub', name: 'Sub', backend: 'fake', role: '队员' }
+      ])
+      runner.attachTaskService({ createChildTask: (input) => service.createChildTask(input) })
+      runner.attachInvestigate(runner.createInvestigateHandler({ pollMs: 5000, totalCapMs: 5000 }))
+      const lead = service.create({ title: 'h1-retry-requeued-cancel', prompt: 'go', workdir: '', backend: 'fake', agentId: 'lead' })
+      runner.enqueue(lead)
+      // 等自动重试把调查子单重新放回 queued（attempt=1, runId=undefined），且 worker 槽被 blocker 占满
+      await waitUntil('inv child requeued for retry', () => {
+        const inv = store.list().find((t) => t.investigation === true && t.parentTaskId === lead.id)
+        return blockRetrySlot && inv?.status === 'queued' && inv.runId === undefined && (inv.attempt ?? 0) >= 1
+      })
+      const invChild = store.list().find((t) => t.investigation === true && t.parentTaskId === lead.id)
+      const mon = runner.monitorManager.list('child-task').find((s) => s.target.id === invChild.id)
+      assert.ok(mon && mon.target.runId, '监测必须已绑定首跑 r1')
+      const originRunId = mon.target.runId
+      await runner.cancel(invChild.id)
+      await waitUntil('h1 leader done with notice', () => store.get(lead.id)?.status === 'done')
+      assert.equal(runner.monitorManager.get(mon.monitorId).end?.reasonCode, 'all-terminal', '自动重试排队取消不得误判为 superseded')
+      assert.equal(runner.monitorManager.get(mon.monitorId).delivered, true, '取消失败通知必须被领队确认送达')
+      assert.equal(store.get(lead.id)?.result, 'LEADER_GOT_RETRY_CANCEL_NOTICE')
+      assert.equal(sent.some((p) => p.includes('cancelled')), true, '父任务必须收到如实取消回执而非静默吞掉')
+      assert.equal(typeof store.get(invChild.id)?.delegateDeliveredAt, 'number')
+      // 释放 blocker 并验证后续人工重跑无法绑定到原监测
+      const blocker = store.list().find((t) => t.prompt === 'HOLD_RETRY_SLOT')
+      if (blocker) await runner.cancel(blocker.id)
+      const manualRequeued = store.update(invChild.id, { status: 'queued', startedAt: undefined, endedAt: undefined, attempt: undefined, runId: undefined, executionOwner: undefined })
+      runner.sealInvestigationTask(invChild.id)
+      runner.enqueue(manualRequeued)
+      await waitUntil('manual run done', () => store.get(invChild.id)?.status === 'done')
+      assert.equal(runner.monitorManager.get(mon.monitorId).target.runId, originRunId, '后续人工重跑不得改写或冒领已结案的原监测')
+      await runner.shutdown()
+    }
+    // 15) 四轮 H2 反例（lost-notice-without-stamp）：已绑定调查目标运行中从库中消失 → 监测记 target-lost，领队必须收到消失失败通知且不盖送达戳
+    {
+      const env = await makeEnv(({ kind, prompt, fire }) => {
+        if (kind === 'start' && prompt.includes('只读调查')) return // 保持运行待删
+        if (kind === 'start') { fire('<investigate to="Sub">vanish-target</investigate>'); return }
+        fire('LEADER_GOT_LOST_NOTICE')
+      })
+      env.runner.attachInvestigate(env.runner.createInvestigateHandler({ pollMs: 5, totalCapMs: 5000 }))
+      const lead = env.service.create({ title: 'h2-lost-notice', prompt: 'go', workdir: '', backend: 'fake', agentId: 'lead' })
+      env.runner.enqueue(lead)
+      await waitUntil('h2 child running and bound', () => {
+        const inv = env.store.list().find((t) => t.investigation === true && t.parentTaskId === lead.id)
+        return !!inv?.runId && env.runner.monitorManager.list('child-task').some((s) => s.target.id === inv.id && s.target.runId === inv.runId)
+      })
+      const invChild = env.store.list().find((t) => t.investigation === true && t.parentTaskId === lead.id)
+      const boundRunId = invChild.runId
+      const mon = env.runner.monitorManager.list('child-task').find((s) => s.target.id === invChild.id)
+      env.store.delete(invChild.id)
+      await waitUntil('h2 leader done', () => env.store.get(lead.id)?.status === 'done')
+      assert.equal(env.runner.monitorManager.get(mon.monitorId).end?.reasonCode, 'target-lost')
+      assert.equal(env.runner.monitorManager.get(mon.monitorId).settledTargetRunId, boundRunId)
+      assert.equal(env.runner.monitorManager.get(mon.monitorId).delivered, false, '目标消失事实通知不得给原监测盖报告送达戳')
+      assert.equal(env.sent.some((p) => p.includes('调查任务已消失')), true, '领队必须收到目标消失的失败事实通知')
+      assert.equal(env.store.get(lead.id)?.result, 'LEADER_GOT_LOST_NOTICE')
+      await env.runner.shutdown()
+    }
+    // 16) 四轮 H3 反例（shadow-owner-promotion）：shadow 下创建的显式 owner 升权到 enforce 后，绝不得导致迟到报告重复回灌
+    {
+      let childFire
+      const env = await makeEnv(({ kind, prompt, fire }) => {
+        if (kind === 'start' && prompt.includes('只读调查')) { childFire = fire; return }
+        if (kind === 'start') { fire('<investigate to="Sub">shadow-promo</investigate>'); return }
+        fire('LEADER_AFTER_PROMO')
+      })
+      env.runner.monitorManager.setMode({ default: 'shadow' })
+      env.runner.attachInvestigate(env.runner.createInvestigateHandler({ pollMs: 5, totalCapMs: 25 }))
+      const lead = env.service.create({ title: 'h3-shadow-promo', prompt: 'go', workdir: '', backend: 'fake', agentId: 'lead' })
+      env.runner.enqueue(lead)
+      await waitUntil('h3 leader done', () => env.store.get(lead.id)?.status === 'done')
+      const child = env.store.list().find((t) => t.parentTaskId === lead.id)
+      assert.ok(child && childFire)
+      const shadowOwner = env.runner.monitorManager.open({
+        kind: 'child-task',
+        identity: { taskId: lead.id, runId: lead.runId },
+        target: { type: 'child-task', id: child.id, runId: child.runId },
+        authority: 'owner',
+        deliveryObligation: true
+      })
+      childFire('PROMO_DELIVER_ONCE_REPORT')
+      await waitUntil('h3 child done', () => env.store.get(child.id)?.status === 'done')
+      env.runner.monitorManager.settleTarget(shadowOwner.monitorId, 'succeeded', child.runId)
+      // 反向升权到 enforce：历史 shadow owner 记录不得领证失败循环重发，业务兜底恰好送一次并盖戳
+      env.runner.monitorManager.setMode({ default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce' } })
+      const fu1 = await env.runner.followUp(lead.id, 'after-promo-1')
+      assert.equal(fu1.ok, true)
+      assert.equal(env.sent.at(-1).includes('PROMO_DELIVER_ONCE_REPORT'), true)
+      assert.equal(typeof env.store.get(child.id)?.delegateDeliveredAt, 'number', '首次送达后必须盖戳')
+      const fu2 = await env.runner.followUp(lead.id, 'after-promo-2')
+      assert.equal(fu2.ok, true)
+      assert.equal(env.sent.at(-1).includes('PROMO_DELIVER_ONCE_REPORT'), false, '历史 shadow owner 升权绝不得引起重复回灌')
+      await env.runner.shutdown()
+    }
+    console.log('PASS runner-h1-b1-e2e')
+    // 真实源码变异红证（runner.ts）：验证把 B2 改回先 slice(0, 5) 必然让 late-batch-skip-starvation 变红
+    {
+      const runnerMutOut = path.join(temp, 'runner-mut-b2.cjs')
+      const b2Plugin = {
+        name: 'mutate-late-batch-starvation',
+        setup(builder) {
+          builder.onLoad({ filter: /runner[.]ts$/ }, async (args) => {
+            if (path.basename(args.path) !== 'runner.ts') return undefined
+            const src = (await readFile(args.path, 'utf8')).replace(/\r\n/g, '\n')
+            const find = '      for (const child of freshLate) {'
+            const parts = src.split(find)
+            if (parts.length !== 2) throw new Error(`变异过期: late-batch-starvation (${parts.length - 1} matches)`)
+            return { contents: parts.join('      for (const child of freshLate.slice(0, LATE_INVESTIGATION_MAX_REPORTS)) {'), loader: 'ts' }
+          })
+        }
+      }
+      await build({ entryPoints: [path.resolve('src/main/runner.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: runnerMutOut, plugins: [b2Plugin], logLevel: 'silent' })
+      const { TaskRunner: MutatedRunner } = (await import(pathToFileURL(runnerMutOut).href)).default
+      let failedMsg = ''
+      try { await runLateBatchStarvation(MutatedRunner) } catch (err) { failedMsg = err instanceof Error ? err.message : String(err) }
+      assert.equal(failedMsg.includes('前 5 条拒领记录绝不得饿死第 6 条有效迟到报告'), true, `late-batch-starvation: expected starvation assertion failure, got: ${failedMsg}`)
+      console.log('MUTATION late-batch-starvation -> runner-h1-b1-e2e')
+    }
+  }
   // mustFail：指定的测试必须变红才算红证——只看「有测试失败」会把无关异常也算成变异被杀死
   // 匹配串不带换行：工作区是 CRLF 检出，跨行匹配会失效
   const terminalComment = '    // 真实终态是事实，采样得到的 dead 只是推断：终态一律写入（记录已结束时在上方就已忽略，不会改写已定的结果）'
@@ -430,24 +1853,41 @@ try {
     { id: 'unknown-dead', file: 'monitor.ts', mustFail: ['R6-unknown-outcome'], find: `lifecycle: 'open', liveness: 'unknown', progress: 'quiet'`, replacement: `lifecycle: 'open', liveness: 'dead', progress: 'quiet'` },
     { id: 'idle-success', file: 'monitor.ts', mustFail: ['R6-unknown-outcome', 'R7-delivery', 'same-instant-priority'], find: `partial.exit === 'capped' || partial.exit === 'idle-expired' ? (state.targetOutcome === 'running' ? 'running' : 'unknown')`, replacement: `partial.exit === 'capped' || partial.exit === 'idle-expired' ? 'succeeded'` },
     { id: 'heartbeat', file: 'monitor-manager.ts', mustFail: ['R3-total-cap', 'R5-no-self-evidence'], find: `if (signal.kind === 'heartbeat') state.heartbeatCount++`, replacement: `if (signal.kind === 'heartbeat') { state.heartbeatCount++; state.lastProgressAt = now; state.lastEvidenceAt = now }` },
-    { id: 'evidence-gate', file: 'monitor-manager.ts', mustFail: ['evidence-gate'], find: `if (!effect || (!countedSignalKinds.has(signal.kind) && (signal.evidence === undefined || !nonEvidenceKinds.has(signal.evidence)))) return effect`, replacement: 'return effect' },
+    { id: 'evidence-gate', file: 'monitor-manager.ts', mustFail: ['evidence-gate'], find: `const signalBlocked = countedSignalKinds.has(signal.kind) || (signal.evidence !== undefined && nonEvidenceKinds.has(signal.evidence))`, replacement: 'const signalBlocked = false' },
+    { id: 'late-evidence-gate', file: 'monitor-manager.ts', mustFail: ['late-terminal-evidence-gate'], find: `const lateEffect = entry.strategy.accepts(signal) ? this.withoutCountedEvidence(signal, entry.strategy.interpret(signal, entry.monitor.snapshot())) : undefined`, replacement: `const lateEffect = signal.kind === 'terminal' && signal.outcome ? { terminal: { outcome: signal.outcome, evidence: signal.evidence ?? 'target-result', targetRunId: signal.targetRunId } } : undefined` },
+    { id: 'inflight-anon-terminal', file: 'monitor.ts', mustFail: ['late-terminal-evidence-gate'], find: `if (effect.terminal && isTerminalOutcome(effect.terminal.outcome) && state.target.runId !== undefined && effect.terminal.targetRunId !== state.target.runId)`, replacement: `if (effect.terminal && isTerminalOutcome(effect.terminal.outcome) && state.target.runId !== undefined && effect.terminal.targetRunId !== undefined && effect.terminal.targetRunId !== state.target.runId)` },
+    { id: 'target-run-differs', file: 'monitor-manager.ts', mustFail: ['late-terminal-evidence-gate'], find: `const targetDiffers = (left: MonitorTargetRef, right: MonitorTargetRef): boolean => left.type !== right.type || left.id !== right.id || differs(left.attempt, right.attempt) || differs(left.runId, right.runId)`, replacement: `const targetDiffers = (left: MonitorTargetRef, right: MonitorTargetRef): boolean => left.type !== right.type || left.id !== right.id || differs(left.attempt, right.attempt)` },
+    { id: 'retry-cancel-anon-success', file: 'monitor-manager.ts', mustFail: ['late-terminal-evidence-gate'], find: `if (classification.terminal && classification.targetOutcome !== undefined && classification.targetOutcome !== 'failed') {`, replacement: `if (false) {` },
     { id: 'dead-blocks-success', file: 'monitor.ts', mustFail: ['real-terminal-over-sample'], find: terminalComment, replacement: `${terminalComment}\n    if (state.liveness === 'dead' && effect.terminal?.outcome === 'succeeded') return 'ignored'\n` },
     { id: 'lost-reason', file: 'monitor-manager.ts', mustFail: ['real-terminal-over-sample'], find: `outcome !== 'lost' ? 'all-terminal' : wasDead ? 'target-dead' : 'target-lost'`, replacement: `outcome !== 'lost' ? 'all-terminal' : 'target-dead'` },
     { id: 'observer-predictions', file: 'monitor-manager.ts', mustFail: ['observer-predictions-complete'], find: `{ this.verdict(entry, 'capped', 'total-cap'); if (this.ended(entry)) return }`, replacement: `{ this.verdict(entry, 'capped', 'total-cap'); return }` },
     // 只比上一条也能挡住相邻重复（R4），所以这项变异只要求针对重放的断言变红
     { id: 'fingerprint-replay', file: 'monitor.ts', mustFail: ['fingerprint-replay'], find: `if (this.seenFingerprints.has(fingerprint)) return 'ignored'`, replacement: `if (fingerprint === state.progressFingerprint) return 'ignored'` },
     { id: 'dispose-single-phase', file: 'monitor-manager.ts', mustFail: ['dispose-reentrancy'], find: `if (result) ended.push({ entry, result }) }`, replacement: `if (result) this.notify(entry, result) }` },
-    { id: 'entry-check', file: 'monitor-manager.ts', mustFail: ['owner-changed-and-entry-check'], find: `if (mode === 'enforce') { this.evaluate(entry); this.reschedule() }`, replacement: `if (mode === 'enforce') this.reschedule()` },
-    { id: 'delivery-running', file: 'monitor.ts', mustFail: ['R7-delivery'], find: '(!isTerminalOutcome(state.end?.targetOutcome) && !isTerminalOutcome(state.lateTargetOutcome))', replacement: `(!isTerminalOutcome(state.end?.targetOutcome) && state.end?.targetOutcome !== 'running' && !isTerminalOutcome(state.lateTargetOutcome))` },
+    { id: 'entry-check', file: 'monitor-manager.ts', mustFail: ['owner-changed-and-entry-check'], find: `if (mode === 'enforce') { this.runEvaluation(entry, { isEntry: true }); this.reschedule() }`, replacement: `if (mode === 'enforce') this.reschedule()` },
+    { id: 'delivery-running', file: 'monitor.ts', mustFail: ['R7-delivery'], find: 'const settled = isTerminalOutcome(state.end?.targetOutcome)', replacement: `const settled = isTerminalOutcome(state.end?.targetOutcome) || state.end?.targetOutcome === 'running'` },
+    { id: 'delivery-bypass', file: 'monitor.ts', mustFail: ['R7-delivery'], find: '  confirmDelivery(receipt: MonitorDeliveryReceipt | undefined, now: number, currentTargetRunId?: string): boolean {\n    const state = this.state\n    if (!receipt || state.delivered || !this.activeClaim) return false', replacement: '  confirmDelivery(receipt: MonitorDeliveryReceipt | undefined, now: number, currentTargetRunId?: string): boolean {\n    const state = this.state\n    if (state.delivered) return false\n    if (!receipt || !this.activeClaim) { state.delivered = true; return true }' },
+    { id: 'delivery-run-mismatch', file: 'monitor.ts', mustFail: ['R7-delivery', 'R8-late'], find: 'if (currentTargetRunId !== this.activeClaim.targetRunId) return false', replacement: 'void currentTargetRunId' },
+    { id: 'confirm-undef-allows-run', file: 'monitor.ts', mustFail: ['R7-delivery'], find: 'if (currentTargetRunId !== this.activeClaim.targetRunId) return false', replacement: 'if (this.activeClaim.targetRunId !== undefined && currentTargetRunId !== this.activeClaim.targetRunId) return false' },
+    { id: 'late-retry-lost', file: 'monitor.ts', mustFail: ['R7-delivery', 'R8-late'], find: 'this.activeClaim = undefined\n    state.deliveryClaimed = false', replacement: 'void state.deliveryClaimed' },
+    { id: 'slot-restore', file: 'child-wait.ts', mustFail: ['child-wait-all-exits-and-slots'], find: '    releaseWaitingOnce(exitingWithError)', replacement: '    void releaseWaitingOnce' },
+    { id: 'release-reentry', file: 'monitor-manager.ts', mustFail: ['child-wait-all-exits-and-slots'], find: '    if (entry.evaluating) return', replacement: '    void entry.evaluating' },
+    { id: 'shadow-evicts-business', file: 'monitor-manager.ts', mustFail: ['eviction-and-isIdle'], find: 'if (entry.monitor.state.lifecycle === \'ended\' && this.bucketOf(entry) === bucket) endedEntries.push(entry)', replacement: 'if (entry.monitor.state.lifecycle === \'ended\') endedEntries.push(entry)' },
+    { id: 'setmode-reschedules-unrelated', file: 'monitor-manager.ts', mustFail: ['mode-switch-isolation'], find: '    if (enforceAffected) this.reschedule()', replacement: '    this.reschedule()' },
+    { id: 'shadow-promotion-bypass', file: 'monitor-manager.ts', mustFail: ['mode-switch-isolation'], find: '    if (!entry || !entry.openedAuthoritative || entry.mode !== \'enforce\' || entry.monitor.state.authority !== \'owner\') return undefined\n    const token = `${this.options.hostInstanceId}:dlv:${++this.claimSequence}`\n    return entry.monitor.claimDelivery(token, expectedArgs.length ? { expectedTargetRunId: expectedArgs[0] } : {})', replacement: '    if (!entry || entry.monitor.state.authority !== \'owner\') return undefined\n    const token = `${this.options.hostInstanceId}:dlv:${++this.claimSequence}`\n    return entry.monitor.claimDelivery(token, expectedArgs.length ? { expectedTargetRunId: expectedArgs[0] } : {})' },
+    { id: 'open-shadow-promotes', file: 'monitor-manager.ts', mustFail: ['mode-switch-isolation'], find: `const nextMode: MonitorMode = entry.openedMode === 'shadow' && requestedMode === 'enforce' ? 'shadow' : requestedMode`, replacement: `const nextMode: MonitorMode = requestedMode` },
+    { id: 'shadow-steals-late-terminal', file: 'monitor-manager.ts', mustFail: ['mode-switch-isolation'], find: `const awaitingLateOwner = list.find((item) => item.openedAuthoritative && item.mode === 'enforce' && item.monitor.state.lifecycle === 'ended' && !isTerminalOutcome(item.monitor.state.end?.targetOutcome) && !item.monitor.state.lateTargetOutcome)`, replacement: `const awaitingLateOwner = list.find((item) => item.monitor.state.lifecycle !== 'ended')` },
+    { id: 'dispatch-ack-cancel', file: 'dispatch-ack.ts', mustFail: ['dispatch-ack-monitor-contract'], find: '      resolve(undefined)', replacement: `      if (typeof (execution as { cancel?: () => void }).cancel === 'function') (execution as { cancel: () => void }).cancel()\n      resolve(undefined)` },
     { id: 'revision', file: 'monitor-manager.ts', mustFail: ['R2-identity', 'scheduler-one-and-revision'], find: 'if (revision !== this.revision) return', replacement: 'void revision' }
   ]
   for (const mutant of mutants) for (const id of mutant.mustFail) assert(tests.some((item) => item.id === id), `${mutant.id}: unknown mustFail test ${id}`)
   for (const mutant of mutants) {
     const plugin = { name: `mutate-${mutant.id}`, setup(builder) {
-      builder.onLoad({ filter: /monitor.*[.]ts$/ }, async (args) => {
+      builder.onLoad({ filter: /(monitor.*|child-wait|dispatch-ack)[.]ts$/ }, async (args) => {
         if (path.basename(args.path) !== mutant.file) return undefined
         const source = await readFile(args.path, 'utf8')
-        const parts = source.split(mutant.find)
+        const normalized = source.replace(/\r\n/g, '\n')
+        const parts = normalized.split(mutant.find)
         if (parts.length !== 2) throw Error(`\u53d8\u5f02\u8fc7\u671f: ${mutant.id} (${parts.length - 1} matches)`)
         return { contents: parts.join(mutant.replacement), loader: 'ts' }
       })
@@ -462,7 +1902,7 @@ try {
     assert(missed.length === 0, `${mutant.id}: expected invariants did not go red: ${missed.join(', ')}`)
     console.log(`MUTATION ${mutant.id} -> ${failed.join(', ')}`)
   }
-  console.log('deferred: usage-before-close \u2192 M6 turn-events\uff1bdispatch-ack cancel \u2192 M2\uff1bslot-restore \u2192 M2 child-wait')
+  console.log('deferred: usage-before-close \u2192 M6 turn-events')
 } finally {
   await rm(temp, { recursive: true, force: true })
 }

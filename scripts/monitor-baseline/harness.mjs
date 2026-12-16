@@ -10,6 +10,7 @@ import { runRelayScenarios } from './relay-scenarios.mjs'
 
 export function installDeterminism() {
   let now = 1_700_000_000_000
+  let mono = 0
   let state = 0x12345678
   const next = () => {
     state ^= state << 13
@@ -18,7 +19,7 @@ export function installDeterminism() {
     return (state >>> 0) / 0x100000000
   }
   Date.now = () => now
-  Object.defineProperty(performance, 'now', { configurable: true, value: () => now - 1_700_000_000_000 })
+  Object.defineProperty(performance, 'now', { configurable: true, value: () => mono })
   Math.random = next
   crypto.randomBytes = (size) => Buffer.from(Array.from({ length: size }, () => Math.floor(next() * 256)))
   crypto.randomUUID = () => {
@@ -29,13 +30,30 @@ export function installDeterminism() {
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
   }
   syncBuiltinESMExports()
-  return { advance: (ms) => { now += ms } }
+  return {
+    advance: (ms) => { now += ms; mono += ms },
+    advanceMonotonic: (ms) => { mono += ms }
+  }
 }
 
 let monitoring
+let activeModules
 export function beginMonitorScenario(id) { monitoring?.begin(id) }
 export function createRunner(TaskRunner, store, backends, opts, onTaskChanged, ports = {}) {
-  return new TaskRunner(store, backends, opts, onTaskChanged, monitoring ? { ...ports, monitorSignal: monitoring.port() } : ports)
+  const monitorManager = monitoring
+    ? monitoring.hostManager()
+    : activeModules
+      ? new activeModules.MonitorManager({
+          clock: activeModules.createSystemMonitorClock(),
+          hostInstanceId: 'monitor-baseline-off-host',
+          mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce' } }
+        })
+      : undefined
+  return new TaskRunner(store, backends, opts, onTaskChanged, {
+    ...(monitorManager ? { monitorManager } : {}),
+    ...(monitoring ? { monitorSignal: monitoring.port() } : {}),
+    ...ports
+  })
 }
 
 const removeTemporary = (directory, prefix) => {
@@ -47,8 +65,9 @@ const json = (value) => JSON.stringify(value, null, 2) + '\n'
 
 export async function runScenarios(modules, monitorRuntime) {
   monitoring = monitorRuntime
+  activeModules = modules
   const clock = installDeterminism()
-  const { waitForChildTasks, raceDispatchAck, ExecutionKernel } = modules
+  const { waitForChildTasks, raceDispatchAck, ExecutionKernel, createManualMonitorClock } = modules
   const scenarios = {}
   const add = (id, result) => { scenarios[id] = { result: json(result) } }
   const base = (overrides = {}) => ({
@@ -56,14 +75,31 @@ export async function runScenarios(modules, monitorRuntime) {
     isSettled: (task) => task.status === 'done', active: () => true, ...overrides
   })
   let callbacks = []
-  add('S01-entry-settled', { exit: await waitForChildTasks(base({ ids: () => [], onWaiting: (n) => callbacks.push(n) })), callbacks })
+  add('S01-entry-settled', { exit: await waitForChildTasks(base({ ids: () => [], onWaiting: (n) => callbacks.push(n) }), { clock: createManualMonitorClock() }), callbacks })
   assert.deepEqual(callbacks, [])
   callbacks = []
-  add('S01-entry-inactive', { exit: await waitForChildTasks(base({ active: () => false, onWaiting: (n) => callbacks.push(n) })), callbacks })
+  add('S01-entry-inactive', { exit: await waitForChildTasks(base({ active: () => false, onWaiting: (n) => callbacks.push(n) }), { clock: createManualMonitorClock() }), callbacks })
   assert.deepEqual(callbacks, [])
   for (const kind of ['settled', 'woken', 'capped', 'heartbeat']) {
     const waiting = []
     const heartbeats = []
+    let localNow = 0
+    let pendingTimer
+    const steppedClock = {
+      monotonicNow: () => localNow,
+      wallNow: () => Date.now(),
+      schedule(_delay, cb) {
+        const entry = { cb, cancelled: false }
+        pendingTimer = entry
+        return { cancel() { entry.cancelled = true; if (pendingTimer === entry) pendingTimer = undefined } }
+      }
+    }
+    const tick = (delta) => {
+      localNow += delta
+      const current = pendingTimer
+      pendingTimer = undefined
+      if (current && !current.cancelled) current.cb()
+    }
     let polls = 0
     const spec = base({
       get: () => ({ status: kind === 'settled' && polls >= 2 ? 'done' : 'running' }),
@@ -72,14 +108,17 @@ export async function runScenarios(modules, monitorRuntime) {
       onWaiting: (n) => waiting.push(n),
       onHeartbeat: (info) => { heartbeats.push(info.elapsedMs); clock.advance(10) }
     })
-    const pending = waitForChildTasks(spec, { pollMs: 1, totalCapMs: 100, heartbeatMs: 10 })
-    if (kind === 'capped') clock.advance(100)
-    if (kind === 'heartbeat') clock.advance(10)
+    const pending = waitForChildTasks(spec, { pollMs: 1, totalCapMs: 100, heartbeatMs: 10, clock: steppedClock })
+    if (kind === 'settled') { tick(1) }
+    else if (kind === 'woken') { tick(1) }
+    else if (kind === 'capped') { clock.advance(100); tick(100) }
+    else if (kind === 'heartbeat') { clock.advance(10); tick(10); tick(10); tick(10) }
     const exit = await pending
     add(`S01-${kind}`, { exit, waiting, heartbeats })
     assert.equal(exit, kind === 'heartbeat' ? 'woken' : kind)
   }
   {
+    const mc = createManualMonitorClock()
     let polls = 0
     const beats = []
     const checks = []
@@ -91,26 +130,28 @@ export async function runScenarios(modules, monitorRuntime) {
         return polls === 3
       },
       onHeartbeat: (info) => beats.push(info.elapsedMs)
-    }), { pollMs: 1, totalCapMs: 100, heartbeatMs: 10 })
+    }), { pollMs: 5, totalCapMs: 100, heartbeatMs: 10, clock: mc })
     clock.advance(5)
+    mc.advance(15)
     const exit = await pending
     assert.deepEqual(checks, [{ poll: 1, beats: 0 }, { poll: 2, beats: 0 }, { poll: 3, beats: 1 }])
     assert.deepEqual(beats, [10])
     add('S01-heartbeat-throttle', { exit, checks, beats })
   }
-  add('S02-complete', { value: await raceDispatchAck(Promise.resolve('created'), 20) })
+  add('S02-complete', { value: await raceDispatchAck(Promise.resolve('created'), 20, { clock: createManualMonitorClock() }) })
   let finish
   const work = new Promise((resolve) => { finish = resolve })
-  const keepAlive = setInterval(() => {}, 1000)
-  const ack = await raceDispatchAck(work, 1)
+  const ackClock = createManualMonitorClock()
+  const ackPromise = raceDispatchAck(work, 1, { clock: ackClock })
+  ackClock.advance(1)
+  const ack = await ackPromise
   finish('late-created')
   const late = await work
-  clearInterval(keepAlive)
   add('S02-late', { ack: ack === undefined ? 'undefined' : ack, late })
   assert.equal(ack, undefined)
   const original = new Error('creation failed')
   let caught
-  try { await raceDispatchAck(Promise.reject(original), 20) } catch (error) { caught = error }
+  try { await raceDispatchAck(Promise.reject(original), 20, { clock: createManualMonitorClock() }) } catch (error) { caught = error }
   assert.equal(caught, original)
   add('S02-error', { message: caught.message, sameIdentity: caught === original })
   const calls = []
@@ -326,6 +367,7 @@ export async function runScenarios(modules, monitorRuntime) {
   monitoring?.finish()
   if (monitoring) for (const id of Object.keys(scenarios)) monitoring.traces[id] ??= '[]\n'
   monitoring = undefined
+  activeModules = undefined
   return scenarios
 }
 

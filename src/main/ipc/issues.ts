@@ -200,7 +200,9 @@ export function registerIssueIpc(ctx: IpcContext) {
         await ctx.runner.cancel(task.id, { reason: 'Issue 转接新队长' })
         const afterCancel = ctx.store.get(task.id) ?? task
         if (afterCancel.status === 'queued') {
-          ctx.store.updateIf(afterCancel.id, { status: afterCancel.status, runId: afterCancel.runId, executionOwner: afterCancel.executionOwner }, { status: 'cancelled', parked: undefined, endedAt: Date.now(), error: 'Issue 已转接给新队长' })
+          if (ctx.store.updateIf(afterCancel.id, { status: afterCancel.status, runId: afterCancel.runId, executionOwner: afterCancel.executionOwner }, { status: 'cancelled', parked: undefined, endedAt: Date.now(), error: 'Issue 已转接给新队长' })) {
+            if (afterCancel.investigation === true) ctx.runner.sealInvestigationTask?.(afterCancel.id, { settleCancelled: true })
+          }
           ctx.runner.pushTask?.(afterCancel.id)
         }
       }

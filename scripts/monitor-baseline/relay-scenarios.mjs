@@ -81,7 +81,11 @@ export async function runRelayScenarios(modules, clock) {
         assert(prompts.some((prompt) => prompt.includes('迟到回灌') && prompt.includes('LATE CHILD REPORT: complete evidence')))
       } else {
         finish(children[0], 'CHILD REPORT: complete evidence')
-        await until('report sent', () => leaderTurns.length === 2)
+        await until('report sent', () => {
+          if (leaderTurns.length === 2) return true
+          clock.advanceMonotonic(1)
+          return false
+        })
         finish(leaderTurns[1], 'report received')
         await until('leader done', () => store.get(leader.id)?.status === 'done')
         assert(prompts.some((prompt) => prompt.includes('CHILD REPORT: complete evidence')))

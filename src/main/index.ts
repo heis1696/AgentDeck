@@ -60,6 +60,7 @@ import { sweepOldShellDirs } from './hot/shell'
 import { assessTaskThinking, TriageBroker } from './thinking-triage'
 import { createElectronSubscriptionManager } from './ipc/subscriptions'
 import { registerElectronNetFetch } from './net-fetch'
+import { MonitorManager, createSystemMonitorClock } from './execution/monitor'
 import type { SubscriptionManager } from './subscriptions'
 import { createElectronQuotaWidget, type QuotaWidgetController } from './quota-widget'
 import { DEFAULT_QUOTA_WIDGET_SHORTCUT } from '../shared/subscriptions'
@@ -532,6 +533,13 @@ const initMain = async (): Promise<void> => {
       getAgent: (agentId) => agents.find((agent) => agent.id === agentId)
     })
 
+    // Electron 主进程宿主统一监测器（§2.3 一宿主一管理器；M2 仅对 child-task / dispatch-ack 交权，其余种类保持 off）
+    const monitorManager = new MonitorManager({
+      clock: createSystemMonitorClock(),
+      hostInstanceId: 'electron-main',
+      mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce' } }
+    })
+
     runner = new TaskRunner(store, backends, () => ({
       concurrency: settings.concurrency,
       mode: settings.mode,
@@ -555,6 +563,7 @@ const initMain = async (): Promise<void> => {
       maxWorkspaceClonesPerLeader: settings.maxWorkspaceClonesPerLeader,
       maxCouncilsPerTask: settings.maxCouncilsPerTask
     }), (task) => notifyTaskChanged(task), {
+      monitorManager,
       send: (channel, payload) => {
         mainWindow?.webContents.send(channel, payload)
         if (channel === 'task:updated') {
