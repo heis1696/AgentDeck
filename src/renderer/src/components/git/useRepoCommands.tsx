@@ -67,6 +67,7 @@ export function useRepoCommands(status: GitWorkbenchStatus | undefined, api: Git
     createTag: (ref: string) => open('tag', ref),
     reset: (ref: string) => open('reset', ref),
     dialog: dialog && <GitInputDialog kind={dialog.kind} initial={dialog.kind === 'rename' || dialog.kind === 'reset' ? dialog.target : undefined}
+      defaultIncludeUntracked={dialog.kind === 'stash' && !dialog.revision.staged.length && !dialog.revision.unstaged.length && dialog.revision.untracked.length > 0}
       onClose={() => setDialog(undefined)} onSubmit={submit} />
   }
 }

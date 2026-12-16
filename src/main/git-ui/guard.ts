@@ -19,12 +19,20 @@ const inside = (root: string, child: string) => same(root, child) || key(child).
 const managed = (dir: string) => key(dir).split(path.sep).includes('.agentdeck-worktrees')
 
 export async function detectConflict(gitDir: string): Promise<GitConflictKind | undefined> {
-  const markers: [string, GitConflictKind][] = [
-    ['rebase-merge', 'rebase'], ['rebase-apply', 'rebase'], ['REBASE_HEAD', 'rebase'],
-    ['MERGE_HEAD', 'merge'], ['CHERRY_PICK_HEAD', 'cherry-pick'], ['REVERT_HEAD', 'revert']
+  // 与 Git wt-status.c 保持一致：判断 rebase 进行中只认 rebase-merge / rebase-apply 目录，
+  // 忽略历史残留的孤立 REBASE_HEAD 文件，避免误弹冲突横幅并错误锁定拉取与提交操作。
+  const markers: [string, GitConflictKind, 'dir' | 'file'][] = [
+    ['rebase-merge', 'rebase', 'dir'],
+    ['rebase-apply', 'rebase', 'dir'],
+    ['MERGE_HEAD', 'merge', 'file'],
+    ['CHERRY_PICK_HEAD', 'cherry-pick', 'file'],
+    ['REVERT_HEAD', 'revert', 'file']
   ]
-  for (const [name, kind] of markers) {
-    try { await lstat(path.join(gitDir, name)); return kind } catch (error) {
+  for (const [name, kind, expectedType] of markers) {
+    try {
+      const stat = await lstat(path.join(gitDir, name))
+      if (expectedType === 'dir' ? stat.isDirectory() : stat.isFile()) return kind
+    } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     }
   }
@@ -116,7 +124,9 @@ export async function guardDirectory(deps: IntegrationDeps, requested: string, t
     ownership: readOnly ? 'readonly-managed' : activeTasks.some(task => task.gitOperation === true) ? 'locked-by-task' : 'writable-main',
     ...(owner ? { managedTask: { ...badge(owner), branch: owner.worktree?.branch } } : {}),
     conflictKind: await detectConflict(gitDir),
-    git: (args, options) => runGitStream(dir, args, { ...options, repoDir, output: deps.output })
+    // 只读界面探针（status / refs / log / diff）不写入用户可见的 GitOutput 命令日志，
+    // 避免打开或切回页面时底部命令行持续刷屏；显式操作走 WriteContext.git 照常记录。
+    git: (args, options) => runGitStream(dir, args, { ...options, repoDir })
   }
 }
 

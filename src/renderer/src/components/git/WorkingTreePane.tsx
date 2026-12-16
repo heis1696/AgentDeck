@@ -41,7 +41,8 @@ export function WorkingTreePane({ status, actions, selected, onSelect, onFileHis
   const disabled = actions.busy || status.ownership !== 'writable-main'
   const pending = [...status.unstaged, ...status.untracked]
   const hasChanges = !!(pending.length || status.staged.length)
-  const canCommit = !disabled && !draft && !!message.trim() && (!!status.staged.length || amend) && !status.conflictKind && !status.conflictFiles.length
+  const autoStageMode = status.staged.length === 0 && pending.length > 0 && !amend && !status.truncated && !status.conflictFiles.length
+  const canCommit = !disabled && !draft && !!message.trim() && (!!status.staged.length || amend || autoStageMode) && !status.conflictKind && !status.conflictFiles.length
   const head = { dir: status.dir, ...expectedRevision(status) }
   const gitAgent = choice.agents.find(agent => agent.id === 'ag_git') as AgentInfo | undefined
   const needsConfig = configFailure || !!(gitAgent?.backend && gitAgent.backend !== 'zcode' && !gitAgent.presetId?.trim())
@@ -112,6 +113,19 @@ export function WorkingTreePane({ status, actions, selected, onSelect, onFileHis
   async function submit() {
     if (!canCommit) return
     if (amend && !await actions.confirmIfActive('修正上次提交？', '将本次已暂存改动合并进最近一次本地提交。', '继续提交')) return
+    if (autoStageMode) {
+      const files = pending.map(entry => entry.path)
+      const result = await run(async () => {
+        const staged = await api.stage({ ...head, files })
+        if (!staged.ok) return staged
+        return api.commit({ ...head, message, amend: false })
+      }, { label: `正在暂存全部 (${files.length} 个文件) 并提交…` })
+      if (result) {
+        setMessage(''); setAmend(false)
+        ui.toast.success(`已自动暂存 ${files.length} 个文件并提交 ${result.shortSha} · ${result.summary}`)
+      }
+      return
+    }
     const result = await run(() => api.commit({ ...head, message, amend }), { label: amend ? '正在修正上次提交…' : '正在提交改动…' })
     if (result) {
       setMessage(''); setAmend(false)
@@ -214,6 +228,7 @@ export function WorkingTreePane({ status, actions, selected, onSelect, onFileHis
       const extension = dot > 0 && dot < name.length - 1 ? name.slice(dot) : ''
       const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/') + 1) : ''
       const scope = index ? 'staged' : entriesByPath.get(path)?.untracked ? 'untracked' : 'unstaged'
+      const isDirEntry = path.endsWith('/')
       return [
         ...(hasConflict ? [
           { label: '采用己方版本', title: '保留当前分支的版本内容 (Ours)', disabled, action: () => void resolveSelected(paths, 'ours', false) },
@@ -227,15 +242,15 @@ export function WorkingTreePane({ status, actions, selected, onSelect, onFileHis
         { label: '仅贮藏选中文件…', title: '只把选中的文件临时存进贮藏，不影响其他改动', disabled: disabled || hasConflict || typeof api.stashOp !== 'function', action: () => void stashSelected(paths) },
         { label: index ? '丢弃全部改动' : '丢弃改动（恢复工作区）', title: '不可撤销地还原改动（未跟踪文件移入回收站）', danger: true, disabled: disabled || hasConflict, action: () => void discardSelected(paths) },
         { divider: true },
-        { label: '打开文件（默认程序）', title: '使用系统默认软件打开此文件', disabled: typeof api.revealFile !== 'function', action: () => void revealGitFile(api, status.dir, path, true) },
-        { label: '在资源管理器中定位', title: '在系统文件管理器中选中此文件', disabled: typeof api.revealFile !== 'function', action: () => void revealGitFile(api, status.dir, path) },
-        { label: '查看此文件提交历史', title: '在提交历史中筛选仅包含此文件的历史记录（追踪重命名 --follow）', disabled: !onFileHistory, action: () => onFileHistory?.(path) },
-        { label: '查看逐行追溯 (Blame)', title: '查看此文件每一行的最后修改提交、作者与时间', disabled: !onOpenBlame || scope === 'untracked', action: () => onOpenBlame?.(path) },
+        { label: '打开文件（默认程序）', title: isDirEntry ? '目录请使用「在资源管理器中定位」' : '使用系统默认软件打开此文件', disabled: typeof api.revealFile !== 'function' || isDirEntry, action: () => void revealGitFile(api, status.dir, path, true) },
+        { label: '在资源管理器中定位', title: '在系统文件管理器中选中此项', disabled: typeof api.revealFile !== 'function', action: () => void revealGitFile(api, status.dir, path) },
+        { label: '查看此文件提交历史', title: isDirEntry ? '未跟踪目录暂无提交历史' : '在提交历史中筛选仅包含此文件的历史记录（追踪重命名 --follow）', disabled: !onFileHistory || isDirEntry, action: () => onFileHistory?.(path) },
+        { label: '查看逐行追溯 (Blame)', title: isDirEntry ? '未跟踪目录不支持逐行追溯' : '查看此文件每一行的最后修改提交、作者与时间', disabled: !onOpenBlame || scope === 'untracked' || isDirEntry, action: () => onOpenBlame?.(path) },
         { divider: true },
         { label: '复制相对路径', kbd: 'Ctrl+C', action: () => void copy(paths) },
         { label: '复制绝对路径', action: () => void copyGitText(paths.map(file => absoluteGitFilePath(status.dir, file)).join('\n'), '绝对路径') },
         { label: '复制文件名', action: () => void copyGitText(paths.map(gitFileName).join('\n'), '文件名') },
-        { label: '复制文件差异补丁', title: '复制当前文件的统一差异补丁文本 (Diff)', disabled: typeof api.diff !== 'function', action: () => void copyGitDiff(api, { dir: status.dir, file: path, scope }) },
+        { label: '复制文件差异补丁', title: isDirEntry ? '未跟踪目录暂不支持直接复制补丁，暂存后可逐文件复制' : '复制当前文件的统一差异补丁文本 (Diff)', disabled: typeof api.diff !== 'function' || isDirEntry, action: () => void copyGitDiff(api, { dir: status.dir, file: path, scope }) },
         ...(!index ? [
           { divider: true as const },
           { label: '加入 .gitignore', title: '让 Git 忽略所选文件路径', disabled: disabled || typeof api.ignoreFile !== 'function', action: () => void ignore(paths) },
@@ -253,7 +268,11 @@ export function WorkingTreePane({ status, actions, selected, onSelect, onFileHis
         void change(paths)
       }
     }
-    return <div className="gw-file-section" style={index ? { flex: 1, minHeight: 0 } : { height: `${stagedSplit.size}%`, flex: 'none', minHeight: 0 }}>
+    const compactEmptyStaged = index && entries.length === 0 && pending.length > 0
+    const sectionStyle = index
+      ? (compactEmptyStaged ? { flex: 'none', minHeight: 0 } : { flex: 1, minHeight: 0 })
+      : (status.staged.length === 0 && pending.length > 0 ? { flex: 1, minHeight: 0 } : { height: `${stagedSplit.size}%`, flex: 'none', minHeight: 0 })
+    return <div className={`gw-file-section${compactEmptyStaged ? ' gw-file-section-compact' : ''}`} style={sectionStyle}>
       <div className="gw-sec-bar">
         <span className={`gw-sec-dot ${index ? 'staged' : 'unstaged'}`} />
         <GitTooltip title={index ? '已暂存（待提交）' : '待暂存改动'} desc={index ? '已加入暂存区、将在下次点击「提交」时写入历史的文件' : '工作区中已修改或新建、尚未加入暂存区的文件'}>
@@ -272,7 +291,7 @@ export function WorkingTreePane({ status, actions, selected, onSelect, onFileHis
           <button className="gw-btn gw-btn-sm" disabled={disabled || !all.length || status.truncated || entries.some(entry => entry.conflicted)} onClick={() => void change(all)}>全部{label}</button>
         </GitTooltip>
       </div>
-      <GitFileList files={files} label={index ? '已暂存文件' : '未暂存和未跟踪文件'} emptyText={index ? '尚无已暂存文件' : '没有待暂存改动'} busy={actions.busy}
+      <GitFileList files={files} label={index ? '已暂存文件' : '未暂存和未跟踪文件'} emptyText={index ? (pending.length ? '无需手动暂存也可直接右侧提交全部 · 点上方文件「+」可只提交部分' : '尚无已暂存文件') : '没有待暂存改动'} busy={actions.busy}
         selectedPaths={currentSelection} onSelectionChange={index ? setStagedSelection : setPendingSelection}
         onPreview={preview} menuItems={menuItems} onCopy={paths => void copy(paths)} onShortcut={shortcut}
         rowActions={file => {
@@ -318,10 +337,25 @@ export function WorkingTreePane({ status, actions, selected, onSelect, onFileHis
               <label><input type="checkbox" disabled={disabled || status.unborn} checked={amend} onChange={event => setAmend(event.target.checked)} /> 修正上次提交</label>
             </GitTooltip>
             <div className="gw-spacer" />
-            <GitTooltip title={amend ? '修正上次提交' : '提交到本地仓库'} desc="将已暂存的文件变更写入本地提交历史">
-              <button className="gw-btn gw-btn-primary" disabled={!canCommit} onClick={() => void submit()}>{amend ? '修正提交' : `提交 (${status.staged.length} 个已暂存)`}</button>
+            <GitTooltip title={amend ? '修正上次提交' : autoStageMode ? '暂存全部改动并提交' : '提交到本地仓库'} desc={autoStageMode ? `自动暂存全部 ${pending.length} 个改动文件并写入本地提交历史` : '将已暂存的文件变更写入本地提交历史'}>
+              <button className="gw-btn gw-btn-primary" disabled={!canCommit} onClick={() => void submit()}>
+                {amend ? '修正提交' : status.staged.length > 0 ? `提交 (${status.staged.length} 个已暂存)` : autoStageMode ? `提交全部改动 (${pending.length})` : '暂无改动可提交'}
+              </button>
             </GitTooltip>
           </div>
+        </div>
+        <div className="gw-commit-hint" role="note">
+          {status.conflictKind || status.conflictFiles.length
+            ? '当前存在未解决冲突，请先按上方指引处理冲突后再提交。'
+            : !hasChanges && !amend
+              ? '工作区暂无未提交改动。修改文件后，直接在此填写说明即可提交。'
+              : autoStageMode
+                ? (message.trim()
+                  ? <><b>一键提交模式：</b>将自动暂存并提交全部 {pending.length} 个改动；若只想提交部分文件，请先点文件旁「+」。</>
+                  : <>先填写提交说明（或点右上角「✨ AI 起草」），即可直接一键提交全部 {pending.length} 个改动。</>)
+                : !message.trim()
+                  ? <>已暂存 {status.staged.length} 个文件，填写提交说明（或点「✨ AI 起草」）即可提交。</>
+                  : <>将仅提交已暂存的 {status.staged.length} 个文件（按 Ctrl+Enter 快速提交）。</>}
         </div>
         <div className="gw-row gw-wrap gw-tools">
           <AgentSelect choice={choice} disabled={actions.busy} />

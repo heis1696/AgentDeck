@@ -30,10 +30,10 @@ export function useRepoRefs(api: GitUiBridge, status?: GitWorkbenchStatus) {
   }
 }
 
-function Group({ title, desc, count, icon: Icon, iconClass, empty, children }: {
-  title: string; desc: string; count: number; icon: LucideIcon; iconClass: string; empty: string; children: ReactNode
+function Group({ title, desc, count, icon: Icon, iconClass, empty, defaultOpen = false, children }: {
+  title: string; desc: string; count: number; icon: LucideIcon; iconClass: string; empty: string; defaultOpen?: boolean; children: ReactNode
 }) {
-  return <details open className="gw-tree-section">
+  return <details open={defaultOpen || undefined} className="gw-tree-section">
     <summary className="gw-tree-head" title={desc}>
       <ChevronRight className="gw-tree-chev" size={12} aria-hidden="true" />
       <Icon className={`gw-tree-cat-icon ${iconClass}`} size={14} aria-hidden="true" />
@@ -112,8 +112,39 @@ export function GitRepoSidebar({ status, items, active, onReview, onCompareWithC
       { label: `将当前分支变基到 ${name}`, title: '将当前分支的本地提交重放到目标分支之后 (Rebase)', disabled: disabled || current, action: () => void integrate('rebase', name, refKind) }
     ]
   }
+  const isAutoBranch = (name: string) => name.startsWith('agentdeck/')
+  const regularBranches = localBranches.filter(branch => !isAutoBranch(branch.name))
+  const autoBranches = localBranches.filter(branch => isAutoBranch(branch.name))
+  const hasUrgentIntegrations = items.some(item => item.needsMerge || item.taskStatus === 'running' || !!(item.conflictFiles?.length || item.mode === 'fallback_conflict'))
+
+  function localBranchMenu(name: string, current: boolean, checkedOutWorktree?: string): GitMenuItem[] {
+    const occupiedHint = checkedOutWorktree ? `正被其他工作树占用 (${checkedOutWorktree})，暂不可切换或删除` : undefined
+    return [
+      { label: `切换到 ${name}`, title: occupiedHint || '检出并切换到此本地分支 (Checkout)', disabled: disabled || current || !!checkedOutWorktree, action: () => void checkout(name) },
+      { label: `基于 ${name} 新建分支…`, disabled, action: () => actions.createBranch(name) },
+      ...(onCompareWithCurrent ? [{ label: '与当前分支对比', title: `对比当前分支与 ${name} 的改动差异`, disabled: actions.busy || current || !status?.headSha, action: () => onCompareWithCurrent(name) }] : []),
+      ...integrations(name, 'local', current), { divider: true },
+      { label: '重命名分支…', disabled, action: () => commands.open('rename', name) },
+      { label: `删除分支 ${name}`, title: occupiedHint, disabled: disabled || current || !!checkedOutWorktree, danger: true, action: () => void removeBranch(name) }
+    ]
+  }
+
+  function renderLocalBranch({ name, ahead, behind, checkedOutWorktree }: GitRefsData['localBranches'][number]) {
+    const current = !status?.detached && status?.branch === name
+    const itemsMenu = () => localBranchMenu(name, current, checkedOutWorktree)
+    return <button key={name} className={`gw-tree-item${current ? ' active' : ''}`} aria-current={current}
+      title={checkedOutWorktree ? `${name}（正被其他工作树占用：${checkedOutWorktree}）` : `${name}（单击打开操作菜单，双击快速切换）`}
+      onClick={event => open(event, itemsMenu())}
+      onDoubleClick={() => !current && !disabled && !checkedOutWorktree && void checkout(name)}
+      onContextMenu={event => open(event, itemsMenu())}>
+      <span className="gw-clip">{current && '★ '}{checkedOutWorktree && '🔒 '}{name}</span>
+      {!current && !checkedOutWorktree && <span className="gw-tree-switch-hint" aria-hidden="true">操作</span>}
+      {(ahead > 0 || behind > 0) && <span className="meta">{ahead > 0 ? `↑${ahead}` : ''}{ahead > 0 && behind > 0 ? ' ' : ''}{behind > 0 ? `↓${behind}` : ''}</span>}
+    </button>
+  }
+
   return <aside className="gw-sidebar" style={{ width }} aria-label="仓库导航">
-    <Group title="AgentDeck 联动" desc="当前仓库关联的 Agent 任务与待合入集成分支" count={items.length} icon={Layers} iconClass="cat-agent" empty="暂无关联任务">
+    <Group title="AgentDeck 联动" desc="当前仓库关联的 Agent 任务与待合入集成分支" count={items.length} icon={Layers} iconClass="cat-agent" empty="暂无关联任务" defaultOpen={hasUrgentIntegrations}>
       {items.map(item => {
         const running = item.taskStatus === 'running' || !!status?.activeTasks.some(task => task.taskId === item.taskId)
         return <button key={reviewKey(item)} className={`gw-tree-item${active === item ? ' active' : ''}`} aria-pressed={active === item}
@@ -125,39 +156,48 @@ export function GitRepoSidebar({ status, items, active, onReview, onCompareWithC
         </button>
       })}
     </Group>
-    <Group title="本地分支" desc="本机已有的分支，双击切换，右键可新建、合并、变基或删除" count={localBranches.length} icon={GitBranch} iconClass="cat-local" empty="暂无本地分支">
-      {localBranches.map(({ name, ahead, behind }) => {
-        const current = !status?.detached && status?.branch === name
-        return <button key={name} className={`gw-tree-item${current ? ' active' : ''}`} aria-current={current} title={`${name}（双击切换，右键更多操作）`}
-          onDoubleClick={() => !current && !disabled && void checkout(name)} onContextMenu={event => open(event, [
-            { label: `切换到 ${name}`, title: '检出并切换到此本地分支 (Checkout)', disabled: disabled || current, action: () => void checkout(name) },
-            { label: `基于 ${name} 新建分支…`, disabled, action: () => actions.createBranch(name) },
-            ...(onCompareWithCurrent ? [{ label: '与当前分支对比', title: `对比当前分支与 ${name} 的改动差异`, disabled: actions.busy || current || !status?.headSha, action: () => onCompareWithCurrent(name) }] : []),
-            ...integrations(name, 'local', current), { divider: true },
-            { label: '重命名分支…', disabled, action: () => commands.open('rename', name) },
-            { label: `删除分支 ${name}`, disabled: disabled || current, danger: true, action: () => void removeBranch(name) }
-          ])}><span className="gw-clip">{current && '★ '}{name}</span><span className="meta">↑{ahead} ↓{behind}</span></button>
+    <Group title="本地分支" desc="本机已有的分支，单击打开操作菜单，双击快速切换" count={localBranches.length} icon={GitBranch} iconClass="cat-local" empty="暂无本地分支" defaultOpen>
+      {regularBranches.map(renderLocalBranch)}
+      {autoBranches.length > 0 && (
+        <details className="gw-sub-tree">
+          <summary className="gw-sub-tree-head" title="由 AgentDeck 任务自动创建的隔离/集成分支，默认折叠以免干扰常用分支">
+            <ChevronRight className="gw-tree-chev" size={11} aria-hidden="true" />
+            <span>Agent 自动分支</span>
+            <span className="cnt">{autoBranches.length}</span>
+          </summary>
+          <div className="gw-tree-items">{autoBranches.map(renderLocalBranch)}</div>
+        </details>
+      )}
+    </Group>
+    <Group title="远端分支" desc="远端服务器上的跟踪分支，单击或右键可检出到本地或合并" count={remoteBranches.length} icon={Globe} iconClass="cat-remote" empty="暂无远端分支">
+      {remoteBranches.map(({ name, shortName }) => {
+        const remoteMenu = (): GitMenuItem[] => [
+          { label: '检出为本地跟踪分支…', title: '在本地创建同名跟踪分支并切换过去', disabled, action: () => void checkout(name, shortName) },
+          ...(onCompareWithCurrent ? [{ label: '与当前分支对比', title: `对比当前分支与 ${name} 的改动差异`, disabled: actions.busy || !status?.headSha, action: () => onCompareWithCurrent(name) }] : []),
+          ...integrations(name, 'remote'),
+          { label: '复制分支名', action: () => void navigator.clipboard.writeText(name).catch(showError) }
+        ]
+        return <button key={name} className="gw-tree-item" title={`${name}（单击或右键检出/合并）`}
+          onClick={event => open(event, remoteMenu())}
+          onContextMenu={event => open(event, remoteMenu())}><span className="gw-clip">{name}</span></button>
       })}
     </Group>
-    <Group title="远端分支" desc="远端服务器上的跟踪分支，右键可检出到本地或合并" count={remoteBranches.length} icon={Globe} iconClass="cat-remote" empty="暂无远端分支">
-      {remoteBranches.map(({ name, shortName }) => <button key={name} className="gw-tree-item" title={`${name}（右键检出或合并）`} onContextMenu={event => open(event, [
-        { label: '检出为本地跟踪分支…', title: '在本地创建同名跟踪分支并切换过去', disabled, action: () => void checkout(name, shortName) },
-        ...(onCompareWithCurrent ? [{ label: '与当前分支对比', title: `对比当前分支与 ${name} 的改动差异`, disabled: actions.busy || !status?.headSha, action: () => onCompareWithCurrent(name) }] : []),
-        ...integrations(name, 'remote'),
-        { label: '复制分支名', action: () => void navigator.clipboard.writeText(name).catch(showError) }
-      ])}><span className="gw-clip">{name}</span></button>)}
-    </Group>
-    <Group title="标签" desc="版本发布里程碑标记 (Tags)，右键可检出或基于标签建分支" count={tags.length} icon={Tag} iconClass="cat-tag" empty="暂无标签">
-      {tags.map(({ name, sha, shortSha }) => <button key={name} className="gw-tree-item" title={`${name} (${shortSha})`} onContextMenu={event => open(event, [
-        { label: '检出此标签', title: '检出标签对应提交并进入分离 HEAD 状态 (Checkout)', disabled, action: async () => {
-          if (await confirm('检出标签？', `检出 ${name} 后将处于分离 HEAD 状态。`, '检出')) await run(() => api.commitOp({ ...head, op: 'checkout', commitSha: sha }), { label: `正在检出标签 ${name}…` })
-        } },
-        { label: '基于此标签新建分支…', disabled, action: () => actions.createBranch(sha) },
-        ...(onCompareWithCurrent ? [{ label: '与当前分支对比', title: `对比当前分支与标签 ${name} 的改动差异`, disabled: actions.busy || !status?.headSha, action: () => onCompareWithCurrent(name) }] : []),
-        { label: '删除标签', disabled, danger: true, action: async () => {
-          if (await confirm('删除标签？', `删除本地标签 ${name}。`, '删除')) await run(() => api.tagOp({ ...head, op: 'delete', name }), { label: `正在删除标签 ${name}…` })
-        } }
-      ])}><span className="gw-clip">{name}</span><span className="meta">{shortSha}</span></button>)}
+    <Group title="标签" desc="版本发布里程碑标记 (Tags)，单击或右键可检出或基于标签建分支" count={tags.length} icon={Tag} iconClass="cat-tag" empty="暂无标签">
+      {tags.map(({ name, sha, shortSha }) => {
+        const tagMenu = (): GitMenuItem[] => [
+          { label: '检出此标签', title: '检出标签对应提交并进入分离 HEAD 状态 (Checkout)', disabled, action: async () => {
+            if (await confirm('检出标签？', `检出 ${name} 后将处于分离 HEAD 状态。`, '检出')) await run(() => api.commitOp({ ...head, op: 'checkout', commitSha: sha }), { label: `正在检出标签 ${name}…` })
+          } },
+          { label: '基于此标签新建分支…', disabled, action: () => actions.createBranch(sha) },
+          ...(onCompareWithCurrent ? [{ label: '与当前分支对比', title: `对比当前分支与标签 ${name} 的改动差异`, disabled: actions.busy || !status?.headSha, action: () => onCompareWithCurrent(name) }] : []),
+          { label: '删除标签', disabled, danger: true, action: async () => {
+            if (await confirm('删除标签？', `删除本地标签 ${name}。`, '删除')) await run(() => api.tagOp({ ...head, op: 'delete', name }), { label: `正在删除标签 ${name}…` })
+          } }
+        ]
+        return <button key={name} className="gw-tree-item" title={`${name} (${shortSha})`}
+          onClick={event => open(event, tagMenu())}
+          onContextMenu={event => open(event, tagMenu())}><span className="gw-clip">{name}</span><span className="meta">{shortSha}</span></button>
+      })}
     </Group>
     <Group title="贮藏" desc="临时保存的改动快照 (Stashes)，单击预览差异，右键应用、弹出或删除" count={stashes.length} icon={Archive} iconClass="cat-stash" empty="暂无贮藏">
       {stashes.map(({ ref, message, index, sha }) => <button key={ref} className="gw-tree-item" title={`${ref} · ${message}`}

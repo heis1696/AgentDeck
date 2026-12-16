@@ -1,6 +1,6 @@
 import type { GitWorkbenchStatus } from '../../../../shared/git-ui'
 import { ui } from '../../ui/interaction-center'
-import { AgentSelect, type GitActions } from './controls'
+import { AgentSelect, expectedRevision, type GitActions } from './controls'
 
 interface Props {
   status: GitWorkbenchStatus
@@ -32,9 +32,18 @@ export function ConflictBanner({ status, actions, onPreview, autoResolveConflict
   const adopt = (file: string, side: 'ours' | 'theirs') => run(() => api.conflictResolveSide({ dir, file, side, markResolved: true }), {
     label: `正在采用${side === 'ours' ? '己方' : '对方'}冲突版本…`
   })
+  const markResolved = (file: string) => run(() => api.stage({ dir, files: [file], ...expectedRevision(status) }), {
+    label: `正在将 ${file} 标记为已解决…`
+  })
+  const headline = files.length
+    ? `正在${kindLabel}${kind ? ` (${kind})` : ''}，遇到 ${files.length} 个文件冲突`
+    : `${kindLabel}${kind ? ` (${kind})` : ''}冲突已全部解决，可继续`
+  const stepGuide = files.length
+    ? `第 1 步：点「✨ 派 Agent 智能解冲突」，或在下方选「采用己方 / 采用对方」（若已手动改好，点「✓ 标记已解决」）；第 2 步：全部解决后点「完成并继续」（随时可点「中止并恢复」安全退回）。`
+    : `所有冲突文件均已处理完毕，点击「完成并继续」即可结束本次${kindLabel}。`
   return <section className="gw-conflict" aria-label="冲突处理">
     <div className="gw-row gw-wrap">
-      <strong>{kindLabel}{kind ? ` (${kind})` : ''} · {files.length ? `${files.length} 个冲突文件` : '已全部解决，可继续'}</strong>
+      <strong>{headline}</strong>
       <AgentSelect choice={choice} disabled={disabled} />
       <button className="gw-btn gw-btn-sm gw-btn-ai" disabled={disabled || !files.length} title="派发 Agent 结合上下文智能合并所有冲突文件" onClick={() => void dispatch({ action: 'resolve-conflict', files, conflictKind: kind })}>✨ 派 Agent 智能解冲突</button>
       {onToggleAutoResolve && <label className="gw-auto-resolve-opt" title="开启后，拉取或推送合并遇到冲突时将自动派发 Agent 解决">
@@ -44,12 +53,14 @@ export function ConflictBanner({ status, actions, onPreview, autoResolveConflict
       <button className="gw-btn gw-btn-sm gw-btn-primary" disabled={disabled || !kind || !!files.length} title="所有冲突文件标记已解决后，继续完成当前流程" onClick={() => void finish(false)}>完成并继续</button>
       <button className="gw-btn gw-btn-sm gw-btn-danger" disabled={disabled || !kind} title="放弃本次操作并恢复到冲突前的状态" onClick={() => void finish(true)}>中止并恢复</button>
     </div>
-    {kind === 'rebase' && <div className="gw-dim">变基中「己方」指变基目标分支，「对方」指正在重放的提交。</div>}
+    <div className="gw-conflict-steps">{stepGuide}</div>
+    {kind === 'rebase' && <div className="gw-dim">提示：变基中「采用己方（本地）」指目标分支内容，「采用对方」指正在重放的提交内容。</div>}
     {!!files.length && <div className="gw-conflict-list">
       {files.map(file => <div key={file} className="gw-row gw-file">
         <button className="gw-path" title={file} onClick={() => onPreview(file)}><b data-code="U">U</b><span className="gw-clip">{file}</span></button>
-        <button className="gw-btn gw-btn-sm" disabled={disabled} title="保留当前分支的内容并标记已解决" onClick={() => void adopt(file, 'ours')}>采用己方</button>
+        <button className="gw-btn gw-btn-sm" disabled={disabled} title="保留当前分支的内容并标记已解决" onClick={() => void adopt(file, 'ours')}>采用己方（本地）</button>
         <button className="gw-btn gw-btn-sm" disabled={disabled} title="采用传入分支的内容并标记已解决" onClick={() => void adopt(file, 'theirs')}>采用对方</button>
+        <button className="gw-btn gw-btn-sm" disabled={disabled} title="如果你已在编辑器中手动解决此文件冲突，点此直接加入暂存区并标记已解决" onClick={() => void markResolved(file)}>✓ 标记已解决</button>
       </div>)}
     </div>}
   </section>

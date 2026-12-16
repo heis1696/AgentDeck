@@ -389,11 +389,27 @@ async function conflictAction(ctx: WriteContext, input: GitConflictActionInput, 
     if (!['merge', 'rebase', 'cherry-pick', 'revert'].includes(input.kind)) throw new OperationError('无效的冲突类型', 'bad-request')
     const current = await ctx.conflictKind()
     if (current !== input.kind) throw new OperationError(`当前冲突状态不是 ${input.kind}，请刷新后重试`, 'bad-request')
-    const result = await ctx.git([input.kind, `--${action}`], { readOnly: false, env: { ...process.env, GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true' } })
-    const details = await conflictDetails(ctx)
+    const env = { ...process.env, GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true' }
+    let result = await ctx.git(['-c', 'core.editor=true', input.kind, `--${action}`], { readOnly: false, env })
+    let details = await conflictDetails(ctx)
+    // rebase 解决冲突后若本次提交变为无改动（空提交），git rebase --continue 会报 "No changes - did you forget to use 'git add'?"；
+    // 核实确实 0 冲突且暂存区空时自动改走 --skip，避免用户点「完成并继续」莫名失败。
+    if (action === 'continue' && input.kind === 'rebase' && !result.ok && !result.cancelled && !result.truncated
+      && details.conflictKind === 'rebase' && !(details.conflictFiles?.length)
+      && /no changes - did you forget|nothing to commit|empty commit/i.test(`${result.stderr}\n${result.stdout}`)) {
+      const stagedCheck = await ctx.git(['diff', '--cached', '--quiet'])
+      if (stagedCheck.ok && !stagedCheck.truncated) {
+        result = await ctx.git(['-c', 'core.editor=true', 'rebase', '--skip'], { readOnly: false, env })
+        details = await conflictDetails(ctx)
+      }
+    }
     if (result.cancelled) return { ok: false, code: 'cancelled', error: '冲突操作已取消', cancelled: true, ...details, ...(result.outputId ? { outputId: result.outputId } : {}) }
     if (!result.ok || result.truncated || details.conflictKind || details.conflictFiles?.length) {
-      return { ok: false, code: details.conflictKind || details.conflictFiles?.length ? 'conflict' : 'git-failed', error: sanitizeGitOutput(result.stderr.trim() || result.stdout.trim() || '操作后冲突中间态未清除'), ...details, ...(result.outputId ? { outputId: result.outputId } : {}) }
+      const rawMsg = sanitizeGitOutput(result.stderr.trim() || result.stdout.trim() || '操作后冲突中间态未清除')
+      const friendly = action === 'continue' && details.conflictFiles?.length
+        ? `仍有 ${details.conflictFiles.length} 个文件未标记已解决，请先处理并点击「标记已解决」后再继续。\n${rawMsg}`
+        : rawMsg
+      return { ok: false, code: details.conflictKind || details.conflictFiles?.length ? 'conflict' : 'git-failed', error: friendly, ...details, ...(result.outputId ? { outputId: result.outputId } : {}) }
     }
     return { ok: true, data: { kind: input.kind, completed: true, message: action === 'abort' ? '已中止并清除冲突状态' : '已继续并完成操作' }, ...(result.outputId ? { outputId: result.outputId } : {}) }
   } catch (error) {

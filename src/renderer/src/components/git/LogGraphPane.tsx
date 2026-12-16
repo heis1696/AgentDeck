@@ -14,6 +14,7 @@ import { absoluteGitFilePath, copyGitText, formatFileConfirmBody, gitFileName, r
 import { useSplitSize } from './useSplitSizes'
 
 interface Props {
+  active?: boolean
   status: GitWorkbenchStatus
   actions: GitActions
   branches: GitBranchSummary[]
@@ -91,7 +92,7 @@ function CommitGraph({ lane, width, head }: { lane: CommitLaneRow; width: number
 }
 
 export function LogGraphPane({
-  status, actions, branches, reload, onSelect, onPreview, onFileHistory, onCompareRefs, onOpenBlame, focusCommitSha, pathFilter, onClearPathFilter
+  active = true, status, actions, branches, reload, onSelect, onPreview, onFileHistory, onCompareRefs, onOpenBlame, focusCommitSha, pathFilter, onClearPathFilter
 }: Props) {
   const { api } = actions
   const { size, splitter } = useSplitSize('log')
@@ -180,10 +181,24 @@ export function LogGraphPane({
     return () => { observer?.disconnect(); window.removeEventListener('resize', measure) }
   }, [])
 
+  const activeRef = useRef(active)
+  activeRef.current = active
+  const staleWhileHidden = useRef(false)
+
+  useEffect(() => {
+    if (active && staleWhileHidden.current) {
+      staleWhileHidden.current = false
+      logSequence.current++
+      loadingRef.current = true
+      setRevision(value => value + 1)
+    }
+  }, [active])
+
   useEffect(() => {
     if (typeof api.onChanged !== 'function') return
     const unsubscribe = api.onChanged(event => {
       if (sharedPathKey(event.repoDir) === sharedPathKey(status.repoDir)) {
+        if (!activeRef.current) { staleWhileHidden.current = true; return }
         logSequence.current++
         loadingRef.current = true
         setRevision(value => value + 1)

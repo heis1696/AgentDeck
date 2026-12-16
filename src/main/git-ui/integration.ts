@@ -64,8 +64,8 @@ async function mapLimited<Input, Output>(values: readonly Input[], transform: (v
   return results
 }
 
-async function gitRead(deps: IntegrationDeps, repoDir: string, cwd: string, args: string[]): Promise<string> {
-  const result = await runGitStream(cwd, args, { output: deps.output, repoDir, maxBytes: READ_LIMIT })
+async function gitRead(_deps: IntegrationDeps, repoDir: string, cwd: string, args: string[]): Promise<string> {
+  const result = await runGitStream(cwd, args, { repoDir, maxBytes: READ_LIMIT })
   if (!result.ok || result.truncated) {
     const detail = result.truncated ? 'Git 输出超出安全限制' : result.stderr.trim() || result.stdout.trim() || 'Git 命令失败'
     const code: GitUiErrorCode = /not a git repository/i.test(detail) ? 'not-a-repo'
@@ -75,9 +75,9 @@ async function gitRead(deps: IntegrationDeps, repoDir: string, cwd: string, args
   return result.stdout
 }
 
-async function hasMergeHead(deps: IntegrationDeps, repoDir: string): Promise<boolean> {
+async function hasMergeHead(_deps: IntegrationDeps, repoDir: string): Promise<boolean> {
   const result = await runGitStream(repoDir, ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'], {
-    output: deps.output, repoDir, maxBytes: READ_LIMIT
+    repoDir, maxBytes: READ_LIMIT
   })
   if (result.truncated || (!result.ok && result.code !== 1)) {
     const detail = result.truncated ? 'Git 输出超出安全限制' : result.stderr.trim() || '无法检查合并状态'

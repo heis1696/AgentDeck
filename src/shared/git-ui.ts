@@ -80,6 +80,8 @@ export interface GitBranchSummary {
   ahead: number
   behind: number
   isIntegration: boolean
+  /** 若该分支正被同一仓库的其它 worktree 检出，记录其目录路径，供 UI 禁用会必败的切换/删除操作 */
+  checkedOutWorktree?: string
 }
 
 export interface GitRepoSummaryItem {

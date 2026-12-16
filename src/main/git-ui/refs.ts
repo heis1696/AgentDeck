@@ -3,6 +3,7 @@ import { constants } from 'node:fs'
 import { lstat, open, realpath, unlink } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { sanitizeGitOutput } from '../../shared/git-ui'
+import { sharedPathKey } from '../../shared/path-key'
 import type { GitBranchOpData, GitBranchOpInput, GitConflictKind, GitIgnoreData, GitIgnoreInput, GitRefsData, GitRevealFileData, GitRevealFileInput, GitStashOpData, GitStashOpInput, GitTagOpData, GitTagOpInput, GitUiErrorCode, GitUiResult } from '../../shared/git-ui'
 import { validateFiles, type WriteContext } from './commit'
 import type { RepoContext } from './guard'
@@ -57,19 +58,47 @@ async function conflict(git: Git, result: Result, kind?: GitConflictKind): Promi
   return fail(new RefError(result.stderr.trim() || result.stdout.trim() || 'Git 命令失败', 'git-failed', extra.outputId))
 }
 
+function parseWorktreeBranches(raw: string, currentDir: string): Map<string, string> {
+  const occupied = new Map<string, string>()
+  const currentKey = sharedPathKey(currentDir)
+  let worktreePath = ''
+  for (const token of raw.split('\0')) {
+    if (!token) { worktreePath = ''; continue }
+    if (token.startsWith('worktree ')) {
+      worktreePath = token.slice(9)
+    } else if (token.startsWith('branch refs/heads/') && worktreePath) {
+      if (sharedPathKey(worktreePath) !== currentKey) {
+        occupied.set(token.slice('branch refs/heads/'.length), worktreePath)
+      }
+    }
+  }
+  return occupied
+}
+
 export async function getRefs(ctx: RepoContext): Promise<GitUiResult<GitRefsData>> {
   try {
-    const [branches, remotes, tags, stashes] = await Promise.all([
+    const [branches, remotes, tags, stashes, worktrees] = await Promise.all([
       ctx.git(['for-each-ref', '--format=%(refname:strip=2)%00%(HEAD)%00%(upstream:short)%00%(upstream:track)%00%(upstream:trackshort)', 'refs/heads']),
       ctx.git(['for-each-ref', '--format=%(refname:strip=3)%00%(refname:strip=2)%00%(objectname)%00%(symref)', 'refs/remotes']),
       ctx.git(['for-each-ref', '--sort=-creatordate', '--format=%(refname:strip=2)%00%(objectname)%00%(objectname:short)%00%(creatordate:iso-strict)%00%(subject)', 'refs/tags']),
-      ctx.git(['stash', 'list', '--format=%gd%x00%gs%x00%aI%x00%H'])
+      ctx.git(['stash', 'list', '--format=%gd%x00%gs%x00%aI%x00%H']),
+      ctx.git(['worktree', 'list', '--porcelain', '-z']).catch(() => null)
     ])
     for (const result of [branches, remotes, tags, stashes]) check(result, '读取引用')
+    const occupied = worktrees?.ok && !worktrees.truncated ? parseWorktreeBranches(worktrees.stdout, ctx.dir) : new Map<string, string>()
     const localBranches: GitRefsData['localBranches'] = branches.stdout.split('\n').filter(Boolean).map(line => {
       const [name, head, upstream, track, direction] = line.split('\0')
       const nums = (track?.match(/\d+/g) ?? []).map(Number)
-      return { name, current: head === '*', ...(upstream ? { upstream } : {}), ahead: direction === '>' || direction === '<>' ? nums[0] || 0 : 0, behind: direction === '<' ? nums[0] || 0 : direction === '<>' ? nums[1] || 0 : 0, isIntegration: name.startsWith('agentdeck/task-') }
+      const checkedOutWorktree = occupied.get(name)
+      return {
+        name,
+        current: head === '*',
+        ...(upstream ? { upstream } : {}),
+        ahead: direction === '>' || direction === '<>' ? nums[0] || 0 : 0,
+        behind: direction === '<' ? nums[0] || 0 : direction === '<>' ? nums[1] || 0 : 0,
+        isIntegration: name.startsWith('agentdeck/task-'),
+        ...(checkedOutWorktree ? { checkedOutWorktree } : {})
+      }
     })
     const remoteBranches: GitRefsData['remoteBranches'] = remotes.stdout.split('\n').filter(Boolean).flatMap(line => {
       const [shortName, name, sha, symref] = line.split('\0'); const slash = name.indexOf('/')
@@ -120,6 +149,15 @@ export async function branchOp(write: WriteContext, input: GitBranchOpInput): Pr
     }
     const result = await git(args, { readOnly: false, ...(input.op === 'merge' || input.op === 'rebase' ? { env: { GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true' } } : {}) })
     if (!result.ok && (input.op === 'merge' || input.op === 'rebase')) return conflict(git, result, input.op)
+    if (!result.ok && !result.cancelled && !result.truncated) {
+      const raw = `${result.stderr}\n${result.stdout}`
+      if (/already used by worktree|used by worktree at|checked out at/i.test(raw)) {
+        throw new RefError(`分支 ${input.name} 正被其他工作树占用，暂不可切换或删除（请先在「集成分支审查」处理或清理工作树）`, 'git-failed', result.outputId)
+      }
+      if (/would be overwritten by (?:checkout|switch)/i.test(raw)) {
+        throw new RefError(`切换分支失败：本地未提交改动与目标分支冲突，请先提交或点击顶栏「贮藏」暂存后再切换。\n${raw.trim()}`, 'git-failed', result.outputId)
+      }
+    }
     check(result, '分支操作')
     return { ok: true, data: { op: input.op, branch: input.op === 'rename' ? input.newName : input.op === 'checkout' && input.createLocal ? input.createLocal : input.name, summary: sanitizeGitOutput(result.stdout.trim() || result.stderr.trim() || '操作成功') }, ...(result.outputId ? { outputId: result.outputId } : {}) }
   } catch (error) { return fail(error) }
@@ -143,7 +181,21 @@ export async function tagOp(write: WriteContext, input: GitTagOpInput): Promise<
 
 async function stashSelected(git: WriteContext['git'], args: string[], requested: string[], includeUntracked: boolean) {
   let files: string[]
-  try { files = validateFiles(requested) } catch (error) { throw new RefError(error instanceof Error ? error.message : String(error), 'bad-request') }
+  try {
+    const dirs = requested.filter(file => file.endsWith('/'))
+    if (dirs.length && includeUntracked) {
+      validateFiles(dirs.map(dir => dir.slice(0, -1)))
+      const expanded = await git(['ls-files', '--full-name', '--others', '--exclude-standard', '-z', '--', ...dirs.map(dir => `:(top,literal)${dir}`)], { maxBytes: 1024 * 1024 })
+      check(expanded, '展开未跟踪目录')
+      const children = expanded.stdout.split('\0').filter(Boolean)
+      if (!children.length || children.length > 2000 || children.some(child => !dirs.some(dir => child.startsWith(dir)))) {
+        throw new RefError('无法安全展开未跟踪目录，请逐文件操作', 'bad-request')
+      }
+      files = validateFiles([...requested.filter(file => !file.endsWith('/')), ...children])
+    } else {
+      files = validateFiles(requested)
+    }
+  } catch (error) { throw error instanceof RefError ? error : new RefError(error instanceof Error ? error.message : String(error), 'bad-request') }
   const root = await git(['rev-parse', '--show-toplevel'])
   check(root, '获取仓库根目录')
   const dir = root.stdout.replace(/\r?\n$/, '')
@@ -226,7 +278,9 @@ export async function stashOp(ctx: Pick<WriteContext, 'git'> | RepoContext, inpu
       if (!ref) throw new RefError('贮藏已应用到工作区，但贮藏列表已被修改，未自动删除以避免误删', 'stale-ref')
       check(await git(['stash', 'drop', ref], { readOnly: false }), '删除 stash')
     }
-    if (input.op === 'save' && /no local changes to save/i.test(result.stdout)) throw new RefError('没有可保存的更改', 'bad-request')
+    if (input.op === 'save' && /no local changes to save/i.test(result.stdout)) {
+      throw new RefError(input.includeUntracked ? '没有可保存的更改' : '没有可保存的已跟踪改动（如需贮藏新建的未跟踪文件，请勾选「包含未跟踪文件 (-u)」）', 'bad-request')
+    }
     return { ok: true, data: { op: input.op, ref: input.op === 'save' ? 'stash@{0}' : input.ref, summary: sanitizeGitOutput(result.stdout.trim() || result.stderr.trim() || '操作成功') }, ...(result.outputId ? { outputId: result.outputId } : {}) }
   } catch (error) { return fail(error) }
 }
@@ -299,7 +353,8 @@ export async function ignoreFiles(write: WriteContext, input: GitIgnoreInput): P
 }
 export async function revealFile(ctx: RepoContext, input: GitRevealFileInput, showItemInFolder: (absPath: string) => void, openPath?: (absPath: string) => Promise<string>): Promise<GitUiResult<GitRevealFileData>> {
   try {
-    const target = await safePath(ctx.dir, input.file)
+    const normalized = input.file.endsWith('/') ? input.file.replace(/\/+$/, '') : input.file
+    const target = await safePath(ctx.dir, normalized)
     if (input.open === true) {
       if (!(await lstat(target)).isFile()) throw new RefError('仅支持打开普通文件', 'bad-request')
       const filename = path.basename(target).toLowerCase()

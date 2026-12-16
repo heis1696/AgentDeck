@@ -26,6 +26,12 @@ function commandFailure(result: GitResult, signal?: AbortSignal, authHost?: stri
       ...(result.outputId ? { outputId: result.outputId } : {})
     }
   }
+  if (/would be overwritten by merge/i.test(text)) {
+    return { ok: false, code: 'git-failed', error: `拉取失败：本地有未提交改动与远端改动冲突，请先提交或点击「贮藏」暂存后再拉取。\n${text}`, ...(result.outputId ? { outputId: result.outputId } : {}) }
+  }
+  if (/not possible to fast-forward/i.test(text)) {
+    return { ok: false, code: 'git-failed', error: `拉取失败：本地分支与远端已分叉，当前策略为「仅快进」。可在拉取右侧 ▾ 切换为「智能合并」后重试。\n${text}`, ...(result.outputId ? { outputId: result.outputId } : {}) }
+  }
   return { ok: false, code: /\btimed?\s*out\b|\btimeout\b/i.test(text) ? 'timeout' : 'git-failed', error: text, ...(result.outputId ? { outputId: result.outputId } : {}) }
 }
 
@@ -181,7 +187,11 @@ export async function sync(
         preferredRemote = remote
         args.push('--no-tags', '--no-prune-tags', '--', remote, ...byRemote.get(remote)!)
       }
-    } else if (input.op === 'pull') args = ['pull', '--progress', input.pullMode === 'rebase' ? '--rebase' : input.pullMode === 'merge' ? '--no-rebase' : '--ff-only']
+    } else if (input.op === 'pull') args = input.pullMode === 'rebase'
+      ? ['pull', '--progress', '--rebase', '--autostash']
+      : input.pullMode === 'merge'
+        ? ['pull', '--progress', '--no-rebase', '--autostash']
+        : ['pull', '--progress', '--ff-only']
     else {
       const result = await pushArgs(ctx, input, signal)
       if (!Array.isArray(result)) return result

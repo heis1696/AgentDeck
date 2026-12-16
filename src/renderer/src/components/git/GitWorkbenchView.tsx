@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { ArrowDownToLine, ArrowUpFromLine, ChevronDown, ChevronRight, GitBranch, GitCompareArrows, KeyRound, LayoutGrid, LoaderCircle, RefreshCw, Terminal } from 'lucide-react'
+import { ArrowDownToLine, ArrowUpFromLine, ChevronDown, ChevronRight, GitBranch, GitCompareArrows, KeyRound, LayoutGrid, LoaderCircle, PanelLeftClose, PanelLeftOpen, RefreshCw, Terminal, X } from 'lucide-react'
 import type { GitCompareMode, GitConflictKind, GitIntegrationWorktreeItem, GitIntegrationsData, GitOpenTarget, GitOutputEntry, GitPullMode,
   GitRepoSummaryItem, GitSyncEphemeralCredential, GitSyncInput, GitUiBridge, GitUiDiffData, GitUiDiffRequest, GitWorkbenchStatus } from '../../../../shared/git-ui'
 import type { Task } from '../../../../shared/types'
@@ -26,6 +26,7 @@ import { IntegrationReviewPane } from './IntegrationReviewPane'
 import { WorkingTreePane, type WorkingFile } from './WorkingTreePane'
 
 interface Props {
+  active?: boolean
   onAddWorkspace?: (dir: string) => void
   recentWorkspaces: string[]
   tasks: Task[]
@@ -48,6 +49,7 @@ const selectedRepoKey = 'agentdeck:git-workbench:selected-repo'
 const addedReposKey = 'agentdeck:git-workbench:added-repos'
 const pullModeKey = 'agentdeck:git-workbench:pull-mode'
 const autoResolveKey = 'agentdeck:git-workbench:auto-resolve-conflict'
+const sidebarCollapsedKey = 'agentdeck:git-workbench:sidebar-collapsed'
 const repoModes = new Map<string, NonNullable<GitOpenTarget['mode']>>()
 let lastConsumedTargetSeq = 0
 
@@ -70,6 +72,12 @@ function readPullMode(): GitPullMode {
 function readAutoResolve(): boolean {
   try {
     return window.localStorage.getItem(autoResolveKey) === '1'
+  } catch { return false }
+}
+
+function readSidebarCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(sidebarCollapsedKey) === '1'
   } catch { return false }
 }
 
@@ -164,9 +172,15 @@ function ErrorBanner({ failure, dismiss, onOutput, onAuthLogin }: {
   </div>
 }
 
-function Workbench({ recentWorkspaces, tasks, onOpenTask, onAddWorkspace, api: rawApi, target, sequence }: Props & { api: GitUiBridge; target: GitOpenTarget | null; sequence: number }) {
+interface RepoSnapshotCache {
+  status?: GitWorkbenchStatus
+  reviews?: GitIntegrationsData
+}
+
+function Workbench({ active = true, recentWorkspaces, tasks, onOpenTask, onAddWorkspace, api: rawApi, target, sequence }: Props & { api: GitUiBridge; target: GitOpenTarget | null; sequence: number }) {
   const [added, setAdded] = useState(readAddedRepos)
   const [location, setLocation] = useState<GitOpenTarget | null>(() => target ?? restoreRepo())
+  const repoCacheRef = useRef(new Map<string, RepoSnapshotCache>())
   const { api, failure, dismiss } = useGitFeedback(rawApi, location?.dir)
   useLayoutEffect(() => {
     if (target) lastConsumedTargetSeq = sequence
@@ -194,6 +208,7 @@ function Workbench({ recentWorkspaces, tasks, onOpenTask, onAddWorkspace, api: r
   const [reload, setReload] = useState(0)
   const [agents, setAgents] = useState<AgentInfo[]>([])
   const [agentId, setAgentId] = useState('')
+  const lastFetchedReposKey = useRef('')
   const candidates = useMemo(() => {
     const dirs = new Map<string, string>()
     for (const dir of [...added, ...recentWorkspaces, ...tasks.map(task => task.worktree?.repoDir || task.workdir)]) {
@@ -204,17 +219,21 @@ function Workbench({ recentWorkspaces, tasks, onOpenTask, onAddWorkspace, api: r
   }, [added, recentWorkspaces, tasks])
 
   useEffect(() => {
+    if (!active) return
+    const fetchKey = `${candidates}::${reload}`
+    if (lastFetchedReposKey.current === fetchKey) return
     let valid = true
     void api.repos(JSON.parse(candidates)).then(result => {
       if (!valid) return
       if (!result.ok) { setListHint(result.error); return }
+      lastFetchedReposKey.current = fetchKey
       const list = result.data.filter(repo => repo.isRepo)
       setRepos(list)
       setListHint('暂无 Git 仓库，请先点击「添加仓库」或在工作区选择项目')
       if (list.length) setLocation(previous => previous || { dir: list[0].repoDir })
     }).catch(error => { if (valid) setListHint(String(error)) })
     return () => { valid = false }
-  }, [api, candidates, reload])
+  }, [active, api, candidates, reload])
   useEffect(() => {
     let valid = true
     void bridge.agents?.list().then(list => { if (valid) setAgents(list) }).catch(showError)
@@ -227,7 +246,7 @@ function Workbench({ recentWorkspaces, tasks, onOpenTask, onAddWorkspace, api: r
     {failure && <ErrorBanner failure={failure} dismiss={dismiss} />}
     <div className="gw-empty" role="status">{listHint} <button className="btn" onClick={addRepo}>+ 添加仓库</button> <button className="btn" onClick={refreshRepos}>刷新</button></div>
   </div>
-  return <Repository key={location.dir} api={api} location={location} repos={repos} refreshRepos={refreshRepos} reload={reload} addRepo={addRepo}
+  return <Repository key={location.dir} active={active} api={api} location={location} repos={repos} repoCache={repoCacheRef.current} refreshRepos={refreshRepos} reload={reload} addRepo={addRepo}
     failure={failure} dismiss={dismiss}
     onRepo={dir => setLocation({ dir })} onOpenTask={onOpenTask}
     choice={{ agents, agentId: agents.some(agent => agent.id === agentId) ? agentId : '', onAgent: setAgentId }} />
@@ -310,12 +329,14 @@ function Preview({ actions, request, revision, onOpenBlame }: {
 }
 
 interface RepositoryProps {
+  active: boolean
   failure?: GitErrorNotice
   dismiss: () => void
   addRepo: () => void
   api: GitUiBridge
   location: GitOpenTarget
   repos: GitRepoSummaryItem[]
+  repoCache: Map<string, RepoSnapshotCache>
   choice: GitActions['choice']
   onRepo: (dir: string) => void
   onOpenTask: (id: string) => void
@@ -327,16 +348,76 @@ function changeCount(status: GitWorkbenchStatus) {
   return status.staged.length + status.unstaged.length + status.untracked.length + status.conflictFiles.length
 }
 
-function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshRepos, reload, addRepo, failure, dismiss }: RepositoryProps) {
+function SmartGuideBar({ status, mode, pendingIntegrationCount, busy, onGoWorkingTree, onGoIntegrations, onPush, onPull }: {
+  status: GitWorkbenchStatus
+  mode?: GitOpenTarget['mode']
+  pendingIntegrationCount: number
+  busy: boolean
+  onGoWorkingTree: () => void
+  onGoIntegrations: () => void
+  onPush: () => void
+  onPull: () => void
+}) {
+  if (status.ownership !== 'writable-main' || status.conflictKind || status.conflictFiles.length) return null
+  const pendingCount = status.unstaged.length + status.untracked.length
+  const stagedCount = status.staged.length
+  const totalChanges = pendingCount + stagedCount
+  const branchLabel = status.branch || status.headSha.slice(0, 8)
+  let tone: 'info' | 'ok' = 'info'
+  let headline = ''
+  let detail = ''
+  let primaryAction: { label: string; onClick: () => void; disabled?: boolean } | null = null
+
+  if (stagedCount > 0) {
+    headline = `已暂存 ${stagedCount} 个文件准备提交`
+    detail = pendingCount > 0
+      ? `另有 ${pendingCount} 个未暂存改动；在右侧写说明（或点「✨ AI 起草」）即可提交已暂存文件。`
+      : '在右侧填写提交说明（或点「✨ AI 起草」）后点击提交即可。'
+    if (mode !== 'working-tree') primaryAction = { label: '去工作区提交', onClick: onGoWorkingTree }
+  } else if (pendingCount > 0) {
+    headline = `当前有 ${pendingCount} 个文件改动未提交${status.ahead > 0 ? `（另有 ${status.ahead} 个本地提交待推送）` : ''}`
+    detail = '无需手动暂存：在右侧写说明可直接一键提交全部；只想提交部分请先点文件旁「+」。'
+    if (mode !== 'working-tree') primaryAction = { label: '去工作区查看', onClick: onGoWorkingTree }
+    else if (status.ahead > 0 && !status.detached && !status.unborn) primaryAction = { label: `推送待上传 (${status.ahead})`, onClick: onPush, disabled: busy }
+  } else if (status.behind > 0) {
+    headline = `远端分支有 ${status.behind} 个新提交可更新到本地`
+    detail = '工作区很干净，建议先拉取保持最新。'
+    primaryAction = { label: `立即拉取 (↓${status.behind})`, onClick: onPull, disabled: busy }
+  } else if (status.ahead > 0 && !status.detached && !status.unborn) {
+    headline = `工作区干净，本地有 ${status.ahead} 个提交待推送到远端`
+    detail = '点击右侧按钮即可上传到远端仓库。'
+    primaryAction = { label: status.upstream ? `推送 ${status.ahead} 个提交` : '首次推送到远端', onClick: onPush, disabled: busy }
+  } else if (pendingIntegrationCount > 0) {
+    headline = `有 ${pendingIntegrationCount} 个 Agent 任务分支待审查合入`
+    detail = '你可以检查改动并一键合入当前分支。'
+    if (mode !== 'integrations') primaryAction = { label: '去审查合入', onClick: onGoIntegrations }
+  } else {
+    tone = 'ok'
+    headline = `当前分支 ${branchLabel} 工作区干净${status.upstream ? '，已与远端同步' : ''}`
+    detail = totalChanges === 0 ? '可在此浏览提交历史，或点击顶部分支胶囊切换/新建分支。' : ''
+  }
+
+  return <div className={`gw-guide-bar${tone === 'ok' ? ' is-ok' : ''}`} role="status">
+    <span className="gw-guide-dot" aria-hidden="true" />
+    <span className="gw-guide-text"><b>{headline}</b>{detail && <span className="gw-guide-sub">{detail}</span>}</span>
+    <span className="gw-spacer" />
+    {primaryAction && <button type="button" className="gw-btn gw-btn-sm gw-btn-primary" disabled={primaryAction.disabled} onClick={primaryAction.onClick}>{primaryAction.label}</button>}
+  </div>
+}
+
+function Repository({ active, api, location, repos, repoCache, choice, onRepo, onOpenTask, refreshRepos, reload, addRepo, failure, dismiss }: RepositoryProps) {
   const { dir } = location
-  const [status, setStatus] = useState<GitWorkbenchStatus>()
-  const [reviews, setReviews] = useState<GitIntegrationsData>()
+  const dirKey = sharedPathKey(dir)
+  const cached = repoCache.get(dirKey)
+  const [status, setStatus] = useState<GitWorkbenchStatus | undefined>(() => cached?.status)
+  const [reviews, setReviews] = useState<GitIntegrationsData | undefined>(() => cached?.reviews)
   const [error, setError] = useState('')
   const [reviewError, setReviewError] = useState('')
-  const [mode, setMode] = useState(() => location.mode ?? repoModes.get(sharedPathKey(dir)))
+  const [mode, setMode] = useState(() => location.mode ?? repoModes.get(dirKey))
   useLayoutEffect(() => {
-    if (mode) repoModes.set(sharedPathKey(dir), mode)
-  }, [dir, mode])
+    if (mode) repoModes.set(dirKey, mode)
+  }, [dirKey, mode])
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readSidebarCollapsed)
   const [pathFilter, setPathFilter] = useState<string>()
   const [focusCommitSha, setFocusCommitSha] = useState<string>()
   const [logFile, setLogFile] = useState<GitUiDiffRequest>()
@@ -358,6 +439,9 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
   const { open, menu } = useGitMenu(busy)
   const latestStatus = useRef(status)
   latestStatus.current = status
+  const activeRef = useRef(active)
+  activeRef.current = active
+  const staleWhileHidden = useRef(false)
   const [selected, setSelected] = useState<WorkingFile>()
   const [reviewId, setReviewId] = useState('')
   const [reviewFile, setReviewFile] = useState(location.focusFile)
@@ -372,6 +456,14 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
   const lastRefresh = useRef(0)
   const repoDir = status?.repoDir || dir
   const entries = useOutput(api, repoDir)
+
+  function toggleSidebar() {
+    setSidebarCollapsed(previous => {
+      const next = !previous
+      try { window.localStorage.setItem(sidebarCollapsedKey, next ? '1' : '0') } catch {}
+      return next
+    })
+  }
 
   function updatePullMode(next: GitPullMode) {
     setPullMode(next)
@@ -388,31 +480,43 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
   const refresh = useCallback(async () => {
     const id = ++sequence.current
     lastRefresh.current = Date.now()
+    staleWhileHidden.current = false
     try {
       const snapshot = await api.status(dir)
       if (id !== sequence.current) return
       if (!snapshot.ok) { setStatus(undefined); setReviews(undefined); setError(snapshot.error); return }
       setError(''); setStatus(snapshot.data)
+      repoCache.set(dirKey, { ...repoCache.get(dirKey), status: snapshot.data })
       setMode(previous => previous ?? (changeCount(snapshot.data) ? 'working-tree' : 'log'))
       const list = await api.integrations(snapshot.data.repoDir).catch(reason => ({ ok: false as const, error: String(reason) }))
       if (id !== sequence.current) return
-      setReviews(list.ok ? list.data : undefined)
+      const nextReviews = list.ok ? list.data : undefined
+      setReviews(nextReviews)
+      if (nextReviews) repoCache.set(dirKey, { status: snapshot.data, reviews: nextReviews })
       setReviewError(list.ok ? '' : list.error)
       return list.ok
     } catch (reason) {
       if (id === sequence.current) { setError(String(reason)); setStatus(undefined); setReviews(undefined) }
     }
-  }, [api, dir])
+  }, [api, dir, dirKey, repoCache])
 
   useEffect(() => {
     mounted.current = true
     void refresh()
-    const focus = () => { if (!running.current && Date.now() - lastRefresh.current >= 3000) void refresh() }
+    const focus = () => { if (activeRef.current && !running.current && Date.now() - lastRefresh.current >= 3000) void refresh() }
     window.addEventListener('focus', focus)
     return () => { mounted.current = false; sequence.current++; stashPreviewSeq.current++; window.removeEventListener('focus', focus) }
   }, [refresh])
+  useEffect(() => {
+    if (active && staleWhileHidden.current && !running.current) {
+      staleWhileHidden.current = false
+      void refresh()
+    }
+  }, [active, refresh])
   useEffect(() => api.onChanged(event => {
-    if (!running.current && sharedPathKey(event.repoDir) === sharedPathKey(repoDir)) void refresh()
+    if (running.current || sharedPathKey(event.repoDir) !== sharedPathKey(repoDir)) return
+    if (!activeRef.current) { staleWhileHidden.current = true; return }
+    void refresh()
   }), [api, repoDir, refresh])
 
   const run: GitActions['run'] = async (call, { readOnly, label = '正在执行 Git 操作…', opId, expectedStatus, onFailure } = {}) => {
@@ -430,6 +534,7 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
       if (result.ok) return result.data
       onFailure?.(result)
       if (result.code === 'cancelled') ui.toast.info('操作已取消')
+      else if (result.code === 'stale-ref') ui.toast.info('仓库状态刚发生更新，已自动刷新，请确认后再重试')
     } catch (reason) { if (mounted.current) showError(reason) }
     finally {
       running.current = false
@@ -706,15 +811,53 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
       : mode === 'log' ? logFile : working && { dir, ...working }
   const disabled = busy || status?.ownership !== 'writable-main'
   const toggle = () => setOutput(value => !value)
+  const pendingIntegrationCount = items.filter(item => item.needsMerge).length
   const tabs = [
     ['log', '提交历史', undefined, '查看分支拓扑图、提交记录与历史文件差异'],
     ['working-tree', '工作区变更', status ? changeCount(status) : 0, '筛选待暂存与已暂存文件、编写说明并提交'],
     ['integrations', '集成分支审查', items.length, '查看并合入 Agent 任务产出的集成分支改动']
   ] as const
 
+  async function checkoutLocalBranch(name: string) {
+    if (disabled || !status) return
+    if (!await commands.confirm('切换分支？', `切换到本地分支 ${name}。`, '切换')) return
+    await run(() => api.branchOp({ dir: status.dir, ...expectedRevision(status), op: 'checkout', name }), {
+      label: `正在切换到分支 ${name}…`
+    })
+  }
+
+  function openBranchQuickMenu(event: Parameters<typeof open>[0]) {
+    if (!status) return
+    const regular = refs.localBranches.filter(branch => !branch.name.startsWith('agentdeck/'))
+    const autoCount = refs.localBranches.length - regular.length
+    const list = regular.length ? regular : refs.localBranches.slice(0, 12)
+    const branchItems = list.map(branch => {
+      const current = !status.detached && status.branch === branch.name
+      const syncHint = branch.ahead || branch.behind ? ` (${branch.ahead ? `↑${branch.ahead}` : ''}${branch.ahead && branch.behind ? ' ' : ''}${branch.behind ? `↓${branch.behind}` : ''})` : ''
+      const occupied = !!branch.checkedOutWorktree
+      return {
+        label: `${current ? '✓ ' : occupied ? '🔒 ' : ''}${branch.name}${syncHint}`,
+        title: current ? '当前所在分支' : occupied ? `正被其他工作树占用 (${branch.checkedOutWorktree})，暂不可切换` : `切换到本地分支 ${branch.name}`,
+        disabled: disabled || current || occupied,
+        action: () => void checkoutLocalBranch(branch.name)
+      }
+    })
+    open(event, [
+      ...branchItems,
+      ...(autoCount > 0 ? [{ label: `另有 ${autoCount} 个 Agent 自动分支（可在左侧边栏展开）`, disabled: true, action: () => {} }] : []),
+      { divider: true },
+      { label: '+ 新建分支…', title: '基于当前提交创建一个新的本地分支', disabled, action: () => commands.createBranch() }
+    ])
+  }
+
   return <div className="gw gw-shell" aria-label="Git 工作台">
     <header className="gw-topbar">
       <div className="gw-group">
+        <GitTooltip title={sidebarCollapsed ? '展开仓库侧栏' : '收起仓库侧栏'} desc="隐藏或显示左侧分支、标签与任务联动导航树">
+          <button type="button" className="gw-btn gw-btn-ghost gw-icon-only" aria-label={sidebarCollapsed ? '展开仓库侧栏' : '收起仓库侧栏'} aria-pressed={!sidebarCollapsed} disabled={busy} onClick={toggleSidebar}>
+            {sidebarCollapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
+          </button>
+        </GitTooltip>
         <GitTooltip title="切换仓库" desc="选择要管理的本地 Git 项目目录">
           <select className="gw-select gw-repo-select" aria-label="选择仓库" disabled={busy} value={dir} onChange={event => onRepo(event.target.value)}>
             {!repos.some(repo => repo.repoDir === dir) && <option value={dir}>{dir}</option>}
@@ -722,31 +865,36 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
           </select>
         </GitTooltip>
         <GitTooltip title="添加本地仓库" desc="选择本机已有 Git 目录并常驻保存到列表">
-          <button className="gw-btn" disabled={busy} onClick={addRepo}>+ 添加仓库</button>
+          <button className="gw-btn gw-btn-ghost" disabled={busy} onClick={addRepo}>+ 添加仓库</button>
         </GitTooltip>
         <GitTooltip title="多仓库总览" desc="集中查看全部已知仓库的分支、改动、冲突与待合入状态，支持一键批量检查远端更新">
-          <button type="button" className="gw-btn" aria-pressed={multiRepoOpen} disabled={busy} onClick={() => setMultiRepoOpen(value => !value)}>
+          <button type="button" className="gw-btn gw-btn-ghost" aria-pressed={multiRepoOpen} disabled={busy} onClick={() => setMultiRepoOpen(value => !value)}>
             <LayoutGrid size={14} />多仓总览
           </button>
         </GitTooltip>
       </div>
-      {status && <GitTooltip title={`当前分支：${status.branch || status.headSha.slice(0, 8)}`} desc={`提交 ${status.headSha.slice(0, 8)} · ↑ 表示本地待推送提交数，↓ 表示远端待拉取提交数`}>
-        <span className="gw-branch-pill">
+      {status && <GitTooltip title={`当前分支：${status.branch || status.headSha.slice(0, 8)}（点击切换）`} desc={`点击快速切换本地分支或新建分支 · 提交 ${status.headSha.slice(0, 8)} · ↑ 本地待推送 · ↓ 远端待拉取`}>
+        <button type="button" className="gw-branch-pill gw-branch-btn" disabled={busy} onClick={openBranchQuickMenu}>
           <GitBranch size={14} />
           <span className="gw-clip">{status.branch || status.headSha.slice(0, 8)}</span>
           <span className="gw-sync-tag">
             <span className="gw-sync-up">↑{status.ahead}</span>
             <span className="gw-sync-down">↓{status.behind}</span>
           </span>
-        </span>
+          <ChevronDown size={12} aria-hidden="true" />
+        </button>
       </GitTooltip>}
       <div className="gw-sep" />
       <div className="gw-segmented" role="group" aria-label="远端同步">
         <GitTooltip title="拉取最新代码" desc={`一步拉取远端更新并自动合并到本地（当前策略：${PULL_STRATEGY_LABEL[pullMode]}）${autoResolveConflict ? ' · 已开启冲突自动派 Agent 解决' : ''}`}>
-          <button className="gw-btn" disabled={disabled || !!status?.conflictKind} onClick={() => void sync('pull')}><ArrowDownToLine size={14} />拉取</button>
+          <button className={`gw-btn${status && status.behind > 0 ? ' gw-btn-accent-soft' : ''}`} disabled={disabled || !!status?.conflictKind} onClick={() => void sync('pull')}>
+            <ArrowDownToLine size={14} />{status && status.behind > 0 ? <>拉取<span className="gw-sync-badge">↓{status.behind}</span></> : '拉取'}
+          </button>
         </GitTooltip>
         <GitTooltip title="推送到远端" desc="把本地提交上传到远端；若远端有新提交，会自动先拉取合并再推送">
-          <button className="gw-btn" disabled={disabled || status?.detached || status?.unborn} onClick={() => void sync('push')}><ArrowUpFromLine size={14} />{status && !status.upstream ? '首次推送' : '推送'}</button>
+          <button className={`gw-btn${status && status.ahead > 0 ? ' gw-btn-accent-soft' : ''}`} disabled={disabled || status?.detached || status?.unborn} onClick={() => void sync('push')}>
+            <ArrowUpFromLine size={14} />{status && !status.upstream ? '首次推送' : status && status.ahead > 0 ? <>推送<span className="gw-sync-badge">↑{status.ahead}</span></> : '推送'}
+          </button>
         </GitTooltip>
         <GitTooltip title="更多同步与冲突选项" desc="一键同步、仅检查远端更新（不改本地）、开关「遇冲突自动派 Agent 解决」及切换拉取方式">
           <button className="gw-btn gw-sync-more" aria-label="同步选项" disabled={busy || !status || status.ownership === 'not-a-repo'} onClick={event => open(event, [
@@ -761,28 +909,26 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
           ])}>{autoResolveConflict && <span className="gw-auto-resolve-badge" aria-label="已开启自动解冲突" />}<ChevronDown size={14} /></button>
         </GitTooltip>
       </div>
-      <div className="gw-sep" />
+      <div className="gw-spacer" />
       <div className="gw-group">
         <GitTooltip title="新建分支" desc="基于当前提交创建一个新的本地分支">
-          <button className="gw-btn" disabled={disabled} onClick={() => commands.createBranch()}>+ 新建分支</button>
+          <button className="gw-btn gw-btn-ghost" disabled={disabled} onClick={() => commands.createBranch()}>+ 新建分支</button>
         </GitTooltip>
         <GitTooltip title="贮藏 (Stash)" desc="把当前未提交的改动临时存起来，切分支或拉代码后再恢复">
-          <button className="gw-btn" disabled={disabled} onClick={event => open(event, [
+          <button className="gw-btn gw-btn-ghost" disabled={disabled} onClick={event => open(event, [
             { label: '保存贮藏…', title: '将当前工作区与暂存区改动保存到贮藏栈', action: () => commands.open('stash') }, { divider: true },
             { label: '应用最新贮藏', title: '将最近一条贮藏应用回工作区并保留记录', disabled: !refs.stashes.length, action: () => void commands.stash('apply', 'stash@{0}', refs.stashes[0]?.sha) },
             { label: '弹出最新贮藏', title: '将最近一条贮藏应用回工作区并删除该记录', disabled: !refs.stashes.length, action: () => void commands.stash('pop', 'stash@{0}', refs.stashes[0]?.sha) }
           ])}>贮藏 ▾</button>
         </GitTooltip>
-      </div>
-      <div className="gw-spacer" />
-      <div className="gw-group">
+        <div className="gw-sep" />
         <GitTooltip title="凭据密码库" desc="使用系统加密管理各 Git 服务器的账号与访问令牌，拉取/推送免重复输入">
           <button className="gw-btn gw-btn-ghost" disabled={busy} onClick={() => setVaultOpen(true)}><KeyRound size={14} />凭据</button>
         </GitTooltip>
         <GitTooltip title="刷新仓库状态" desc="重新扫描工作区文件变更、分支列表与提交历史">
           <button className="gw-btn gw-btn-ghost" disabled={busy} onClick={() => { void refresh().then(ok => { if (ok) dismiss() }); refreshRepos() }}><RefreshCw size={14} />刷新</button>
         </GitTooltip>
-        <GitTooltip title="命令日志 (Output)" desc="展开或收起后台执行过的 Git 命令与完整输出，便于排查问题">
+        <GitTooltip title="命令日志 (Output)" desc="查看提交、拉取、推送等显式 Git 命令执行记录与输出（后台状态刷新默认静默）">
           <button className="gw-btn gw-btn-ghost" aria-expanded={output} onClick={toggle}>
             {entries[0]?.ok === false && <span className="gw-dot-err" aria-label="最近命令失败" />}<Terminal size={14} />命令日志
           </button>
@@ -797,11 +943,13 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
       }} />}
     {status && <Protection status={status} />}
     <div className="gw-body">
-      <GitRepoSidebar width={sidebar.size} status={status} items={items} active={reviewing && !compareState && !multiRepoOpen ? review : undefined}
-        onReview={selectReview}
-        onCompareWithCurrent={targetRef => openCompare(status?.branch || status?.headSha, targetRef)}
-        actions={actions} commands={commands} refs={refs} />
-      <div {...sidebar.splitter} />
+      {!sidebarCollapsed && <>
+        <GitRepoSidebar width={sidebar.size} status={status} items={items} active={reviewing && !compareState && !multiRepoOpen ? review : undefined}
+          onReview={selectReview}
+          onCompareWithCurrent={targetRef => openCompare(status?.branch || status?.headSha, targetRef)}
+          actions={actions} commands={commands} refs={refs} />
+        <div {...sidebar.splitter} />
+      </>}
       <main className="gw-workspace">
         <div className="gw-modebar">
           <div className="gw-tabs">
@@ -812,14 +960,14 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
             </GitTooltip>)}
           </div>
           <GitTooltip title="对比分支或提交" desc="任意对比两个分支、标签或提交哈希之间的全部文件改动，并可让 Agent 一键总结">
-            <button type="button" className="gw-btn gw-btn-sm" aria-pressed={!!compareState && !multiRepoOpen}
+            <button type="button" className="gw-btn gw-btn-sm gw-btn-ghost" aria-pressed={!!compareState && !multiRepoOpen}
               disabled={busy || !status || status.unborn}
               onClick={() => {
                 if (compareState && !multiRepoOpen) { setCompareState(null); setCompareFile(undefined); return }
                 openCompare()
               }}><GitCompareArrows size={14} />对比分支/提交</button>
           </GitTooltip>
-          <span className="gw-spacer" /><span className="gw-faint gw-clip">提示：Ctrl 点击双提交对比 · 勾选差异行精确暂存 · 右键快捷菜单</span>
+          <span className="gw-spacer" /><span className="gw-faint gw-clip">提示：点击顶部分支快速切换 · 右侧可直接一键提交全部</span>
         </div>
         {reviewError && <div className="gw-notice">{reviewError}</div>}
         {multiRepoOpen ? <GitMultiRepoPane
@@ -834,6 +982,16 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
         /> : status ? <>
           <ConflictBanner status={status} actions={actions} onPreview={workingTree}
             autoResolveConflict={autoResolveConflict} onToggleAutoResolve={updateAutoResolve} />
+          {!compareState && <SmartGuideBar
+            status={status}
+            mode={mode}
+            pendingIntegrationCount={pendingIntegrationCount}
+            busy={busy}
+            onGoWorkingTree={() => workingTree()}
+            onGoIntegrations={() => { invalidateStash(); setCompareState(null); setCompareFile(undefined); setMultiRepoOpen(false); setBlameTarget(null); setMode('integrations') }}
+            onPush={() => void sync('push')}
+            onPull={() => void sync('pull')}
+          />}
           <div className="gw-content">
             <section className="gw-upper" style={{ height: `${upper.size}%` }}>
               {compareState ? <GitComparePane
@@ -847,7 +1005,7 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
                 onPreview={next => { invalidateStash(); setBlameTarget(null); setCompareFile(next) }}
                 onOpenBlame={(filePath, refSha) => openBlame(filePath, refSha, refSha ? refSha.slice(0, 7) : undefined)}
               /> : <>
-                {mode === 'log' && <LogGraphPane status={status} actions={actions} branches={refs.localBranches}
+                {mode === 'log' && <LogGraphPane active={active} status={status} actions={actions} branches={refs.localBranches}
                   pathFilter={pathFilter} focusCommitSha={focusCommitSha}
                   onFileHistory={fileHistory}
                   onCompareRefs={(base, target) => openCompare(base, target)}
@@ -876,7 +1034,14 @@ function Repository({ api, location, repos, choice, onRepo, onOpenTask, refreshR
               onClose={() => setBlameTarget(null)}
               onJumpCommit={jumpToCommit}
               onFileHistory={fileHistory}
-            /> : stashDiff ? <GitDiffViewer data={stashDiff} /> : <Preview actions={actions} request={request} revision={status} onOpenBlame={openBlame} />}
+            /> : stashDiff ? <div className="gw-stash-preview-wrap">
+              <div className="gw-stash-preview-bar" role="status">
+                <span>正在预览贮藏差异</span>
+                <div className="gw-spacer" />
+                <button type="button" className="gw-btn gw-btn-sm gw-btn-ghost" onClick={() => invalidateStash()}><X size={13} />退出贮藏预览</button>
+              </div>
+              <GitDiffViewer data={stashDiff} />
+            </div> : <Preview actions={actions} request={request} revision={status} onOpenBlame={openBlame} />}
           </div>
         </> : <div className="gw-empty" role="status">{error || '正在读取仓库…'}</div>}
       </main>

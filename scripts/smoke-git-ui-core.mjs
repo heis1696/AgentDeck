@@ -634,6 +634,68 @@ try {
     batchService.dispose()
   }
 
+  // ===== v6 回归：孤立 REBASE_HEAD 不得误报 rebase 冲突，且只读探针不刷屏命令日志 =====
+  const quietService = new GitWorkbenchService({
+    userData: temp,
+    recentDirs: () => [batchRepoOk],
+    openPath: async () => '',
+    credentialCrypto,
+    trashItem: async target => fs.unlinkSync(target),
+    showItemInFolder: () => {},
+    store: { list: () => [], get: () => undefined },
+    issueStore: { get: () => undefined },
+    runner: {},
+    ai: { agents: [], presets: [], createTask: input => ({ ...input, id: 't' }), enqueueTask: () => {} }
+  })
+  try {
+    const okHead = execFileSync('git', ['-C', batchRepoOk, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+    const staleRebaseHead = path.join(batchRepoOk, '.git', 'REBASE_HEAD')
+    fs.writeFileSync(staleRebaseHead, `${okHead}\n`)
+    try {
+      const staleStatus = data(await quietService.status(batchRepoOk))
+      assert.equal(staleStatus.conflictKind, undefined, '孤立残留的 .git/REBASE_HEAD 不得误判为正在 rebase')
+    } finally {
+      fs.rmSync(staleRebaseHead, { force: true })
+    }
+    const realRebaseDir = path.join(batchRepoOk, '.git', 'rebase-merge')
+    fs.mkdirSync(realRebaseDir)
+    try {
+      assert.equal(data(await quietService.status(batchRepoOk)).conflictKind, 'rebase', '真实 rebase-merge 目录仍应识别为 rebase')
+    } finally {
+      fs.rmSync(realRebaseDir, { recursive: true, force: true })
+    }
+    data(await quietService.status(batchRepoOk))
+    data(await quietService.refs(batchRepoOk))
+    data(await quietService.log({ dir: batchRepoOk, limit: 10 }))
+    data(await quietService.integrations(batchRepoOk))
+    data(await quietService.repos([batchRepoOk]))
+    assert.equal(data(await quietService.outputList(batchRepoOk)).length, 0, '后台只读状态探针不得刷屏用户可见命令日志')
+    fs.writeFileSync(path.join(batchRepoOk, 'f.txt'), 'v2\n')
+    data(await quietService.stage({ dir: batchRepoOk, files: ['f.txt'] }))
+    assert.ok(data(await quietService.outputList(batchRepoOk)).some(entry => entry.cmd.includes(' add -- ')), '显式写操作仍应记录到命令日志')
+
+    // 额外排雷回归：worktree 占用标注 + 未跟踪目录贮藏与定位 + 脏工作区 autostash 拉取
+    execFileSync('git', ['-C', batchRepoOk, 'restore', '--staged', '--worktree', 'f.txt'])
+    const linkedWt = path.join(temp, 'linked-wt-occupied')
+    execFileSync('git', ['-C', batchRepoOk, 'worktree', 'add', '-q', '-b', 'wt-occupied', linkedWt])
+    try {
+      const refsWithWt = data(await quietService.refs(batchRepoOk))
+      const occupiedBranch = refsWithWt.localBranches.find(b => b.name === 'wt-occupied')
+      assert.ok(occupiedBranch?.checkedOutWorktree, '被其他 worktree 占用的分支应标出 checkedOutWorktree')
+    } finally {
+      execFileSync('git', ['-C', batchRepoOk, 'worktree', 'remove', '--force', linkedWt])
+    }
+    const untrackedFolder = path.join(batchRepoOk, 'new-folder')
+    fs.mkdirSync(untrackedFolder)
+    fs.writeFileSync(path.join(untrackedFolder, 'a.txt'), 'dir stash\n')
+    data(await quietService.revealFile({ dir: batchRepoOk, file: 'new-folder/', open: false }))
+    code(await quietService.revealFile({ dir: batchRepoOk, file: 'new-folder/', open: true }), 'bad-request')
+    data(await quietService.stashOp({ dir: batchRepoOk, op: 'save', files: ['new-folder/'], includeUntracked: true }))
+    assert.equal(fs.existsSync(path.join(untrackedFolder, 'a.txt')), false, '未跟踪目录应能正确展开并贮藏')
+  } finally {
+    quietService.dispose()
+  }
+
   console.log('Git UI core smoke passed')
 } finally {
   service?.dispose()

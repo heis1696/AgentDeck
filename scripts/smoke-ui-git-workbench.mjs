@@ -1830,6 +1830,80 @@ assert.deepEqual(added, ['/picked-repo'])
   assert.ok(targetCard, '应存在目标仓库卡片')
   await click(targetCard)
   await waitFor(() => !query('.gw-multirepo-pane') && selectedRepo().value === dir, '点击多仓卡片立即切换仓库并关闭总览')
+
+  // ===== v6 极简直觉与去噪改造回归 =====
+  // 1) 一键提交全部改动（未单独暂存时，输入说明后不再置灰锁死，点击自动暂存全部并提交）
+  status = { ...dirty, staged: [], totalEntries: 4 }
+  refs.localBranches = [
+    ...branches,
+    { name: 'agentdeck/t_demo_c1', current: false, ahead: 1, behind: 0, isIntegration: true }
+  ]
+  await open({ dir, mode: 'working-tree' })
+  await waitFor(() => !!query('.gw-guide-bar') && !!query('.gw-sub-tree'), '引导条与 Agent 自动分支折叠子组就绪')
+  assert.equal(query('.gw-sub-tree').open, false, 'Agent 自动分支默认应折叠收纳')
+  assert.match(query('.gw-guide-bar').textContent, /4 个文件改动未提交/)
+  const stageBeforeAuto = count('stage')
+  const commitBeforeAuto = count('commit')
+  await input(query('.gw-wt-commit textarea'), '一键提交全部')
+  const autoCommitBtn = button(/提交全部改动 \(4\)/, query('.gw-wt-commit'))
+  assert.equal(autoCommitBtn.disabled, false, '未单独暂存时输入说明即可一键提交全部')
+  await click(autoCommitBtn)
+  await waitFor(() => count('stage') === stageBeforeAuto + 1 && count('commit') === commitBeforeAuto + 1, '一键提交应自动先暂存全部再提交')
+  assert.deepEqual(last('stage').files, ['src/a.txt', 'src/b.txt', 'src/c.txt', 'new.txt'])
+  assert.equal(last('commit').message, '一键提交全部')
+
+  // 2) 顶栏分支胶囊一键快速切换 & 侧栏收起/展开
+  const branchOpBeforeQuick = count('branchOp')
+  await click(query('.gw-branch-pill'))
+  await click(menuItem(/feature\/search/))
+  await confirm()
+  await waitFor(() => count('branchOp') === branchOpBeforeQuick + 1, '顶栏分支菜单应可直接切换分支')
+  assert.equal(last('branchOp').op, 'checkout')
+  assert.equal(last('branchOp').name, 'feature/search')
+  await click(button(/收起仓库侧栏/, query('.gw-topbar')))
+  assert.ok(!query('.gw-sidebar'), '点击收起按钮应隐藏左侧分支树')
+  await click(button(/展开仓库侧栏/, query('.gw-topbar')))
+  assert.ok(!!query('.gw-sidebar'), '再次点击应恢复左侧分支树')
+
+  // 3) 切页保活 active 门控：切出后不响应后台变更/焦点重跑，切回时按需增量同步
+  status = dirty
+  refs.localBranches = branches
+  await render(GitWorkbenchView, { ...props, active: false })
+  const statusReadsWhileHidden = count('status')
+  await act(async () => { emit('changed', { repoDir: dir, reason: 'external', ts: Date.now() }) })
+  assert.equal(count('status'), statusReadsWhileHidden, '切出隐藏状态收到变更事件不得立即刷新')
+  await render(GitWorkbenchView, { ...props, active: true })
+  await waitFor(() => count('status') === statusReadsWhileHidden + 1, '切回激活态时若期间有变更应静默增量刷新一次')
+  const statusReadsCleanReturn = count('status')
+  await render(GitWorkbenchView, { ...props, active: false })
+  await render(GitWorkbenchView, { ...props, active: true })
+  assert.equal(count('status'), statusReadsCleanReturn, '隐藏期间无变更时切回不得重复加载仓库状态')
+
+  // 4) 排雷回归：被 worktree 占用的分支禁用切换/删除 + 冲突「✓ 标记已解决」 + 仅未跟踪文件保存贮藏默认勾 -u
+  refs.localBranches = [
+    ...branches,
+    { name: 'wt-locked', current: false, ahead: 0, behind: 0, isIntegration: false, checkedOutWorktree: '/wt/locked' }
+  ]
+  status = { ...clean, conflictKind: 'merge', conflictFiles: ['src/a.txt'], unstaged: [{ path: 'src/a.txt', unstaged: 'U', conflicted: true }] }
+  await open({ dir, mode: 'working-tree' })
+  await waitFor(() => !!query('.gw-conflict') && !!button(/✓ 标记已解决/, query('.gw-conflict')), '冲突横幅展示标记已解决按钮')
+  const stageBeforeMark = count('stage')
+  await click(button(/✓ 标记已解决/, query('.gw-conflict')))
+  assert.equal(count('stage'), stageBeforeMark + 1)
+  assert.deepEqual(last('stage').files, ['src/a.txt'])
+  await context(treeItem(/wt-locked/))
+  assert.equal(menuItem(/切换到 wt-locked/).disabled, true, '被工作树占用的分支应禁用切换')
+  assert.equal(menuItem(/删除分支 wt-locked/).disabled, true, '被工作树占用的分支应禁用删除')
+  await closeMenu()
+  status = { ...clean, untracked: [{ path: 'only-new.txt', untracked: true }], totalEntries: 1 }
+  await open({ dir, mode: 'working-tree' })
+  await click(button(/贮藏 ▾/, query('.gw-topbar')))
+  await click(menuItem(/保存贮藏/))
+  await waitFor(() => !!query('.gw-input-dialog input[type=checkbox]'), '打开保存贮藏弹窗')
+  assert.equal(query('.gw-input-dialog input[type=checkbox]').checked, true, '仅含未跟踪新文件时保存贮藏应默认勾选 -u')
+  await click(button(/取消/, query('.gw-input-dialog')))
+  refs.localBranches = branches
+  status = dirty
 }
 await act(async () => { app.unmount() })
 assert.equal(listeners.output.size, 0)

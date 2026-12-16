@@ -12,6 +12,7 @@ export interface GitInputValue {
 export interface GitInputDialogProps {
   kind: 'branch' | 'rename' | 'tag' | 'stash' | 'reset'
   initial?: string
+  defaultIncludeUntracked?: boolean
   onClose: () => void
   onSubmit: (value: GitInputValue) => void
 }
@@ -19,10 +20,10 @@ export interface GitInputDialogProps {
 const titles = { branch: '新建分支', rename: '重命名分支', tag: '创建标签', stash: '保存贮藏', reset: '重置当前分支' } as const
 const submitLabels = { branch: '创建分支', rename: '重命名', tag: '创建标签', stash: '保存贮藏', reset: '重置' } as const
 
-export function GitInputDialog({ kind, initial = '', onClose, onSubmit }: GitInputDialogProps) {
+export function GitInputDialog({ kind, initial = '', defaultIncludeUntracked = false, onClose, onSubmit }: GitInputDialogProps) {
   const [name, setName] = useState(kind === 'stash' ? '' : initial)
   const [message, setMessage] = useState(kind === 'stash' ? initial : '')
-  const [includeUntracked, setIncludeUntracked] = useState(false)
+  const [includeUntracked, setIncludeUntracked] = useState(kind === 'stash' && defaultIncludeUntracked)
   const [resetMode, setResetMode] = useState<GitInputValue['resetMode']>('mixed')
   const [checkout, setCheckout] = useState(false)
   const titleId = useId()
@@ -33,10 +34,10 @@ export function GitInputDialog({ kind, initial = '', onClose, onSubmit }: GitInp
   useEffect(() => {
     setName(kind === 'stash' ? '' : initial)
     setMessage(kind === 'stash' ? initial : '')
-    setIncludeUntracked(false)
+    setIncludeUntracked(kind === 'stash' && defaultIncludeUntracked)
     setResetMode('mixed')
     setCheckout(false)
-  }, [kind, initial])
+  }, [kind, initial, defaultIncludeUntracked])
 
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
