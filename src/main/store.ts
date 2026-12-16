@@ -2,7 +2,26 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
-import { MAX_PENDING_FOLLOWUPS, MAX_PENDING_FOLLOWUP_CONTENT, isTaskEventDurable, isTaskStatus, isThinkingLevel, isThinkingSource, type PendingFollowUp, type Task, type TaskEvent, type IntegrationInfo, type ExecutionOwner, type TaskStatus, type TaskGitOperation } from '../shared/types'
+import {
+  MAX_PENDING_FOLLOWUPS,
+  MAX_PENDING_FOLLOWUP_CONTENT,
+  isBackgroundTaskKind,
+  isMonitorEventLiveness,
+  isTaskEventDurable,
+  isTaskStatus,
+  isThinkingLevel,
+  isThinkingSource,
+  type BackgroundTaskItem,
+  type MonitorEventFileClue,
+  type PendingFollowUp,
+  type Task,
+  type TaskBackgroundWait,
+  type TaskEvent,
+  type IntegrationInfo,
+  type ExecutionOwner,
+  type TaskStatus,
+  type TaskGitOperation
+} from '../shared/types'
 import { normalizeRelayConclusion } from '../shared/family'
 import { isTaskCouncilMeta } from '../shared/inner-council'
 import { isTaskConsultMeta } from '../shared/consult'
@@ -35,7 +54,7 @@ const TASK_INDEX_FIELDS = [
   'id', 'title', 'prompt', 'workdir', 'backend', 'delegationTransport', 'agentId', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'trigger', 'issueId',
   'suppressIssue', 'runId', 'executionOwner', 'gitOperation', 'goalId', 'phaseIndex', 'parentTaskId', 'workerIndex', 'integration', 'status',
   'createdAt', 'startedAt', 'endedAt', 'result', 'error', 'failure', 'attempt',
-  'roundsUsed', 'handoff', 'transfer', 'continuesFrom', 'familyId', 'relayConclusion', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked', 'dispatchHold', 'manualStartConfirmedAt', 'backgroundRunning', 'sessionId',
+  'roundsUsed', 'handoff', 'transfer', 'continuesFrom', 'familyId', 'relayConclusion', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked', 'dispatchHold', 'manualStartConfirmedAt', 'backgroundRunning', 'backgroundWait', 'sessionId',
   'gitDiff', 'gitStat', 'gitSnapshot', 'usage', 'eventCount', 'unavailableReason', 'worktree', 'workVersion', 'dedupeKey',
   'delegateSourceRunId', 'delegateDeliveredAt', 'delegateRejections', 'officeAgentId', 'meetingId', 'meetingTaskRole', 'council', 'consult', 'investigation', 'terminatedRunId', 'pendingQuestion', 'pendingFollowUps'
 ] as const
@@ -46,6 +65,121 @@ const TASK_INDEX_FIELDS = [
  * 带非空字符串 id 的对象）；文件缺失/损坏/形状不符一律返回空集——fail-closed：
  * 宁可让真实旧办公室单不被补写（收养降级为重新拉首回合），也不在无可信来源时误补写。
  */
+const MAX_BACKGROUND_WAIT_TASKS = 32
+
+function isPositiveFinite(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+}
+
+function isNonNegativeFinite(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+function cleanSingleLineText(raw: unknown, maxLen: number): string {
+  if (typeof raw !== 'string') return ''
+  return raw
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen)
+    .trim()
+}
+
+function cleanBackgroundFilePath(raw: unknown, maxLen = 512): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f]+/g, '').trim().slice(0, maxLen).trim()
+  return cleaned || undefined
+}
+
+function cleanBackgroundTailPreview(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const cleaned = raw
+    .replace(/\r\n|\r/g, '\n')
+    .replace(/[\u0000-\u0009\u000b-\u001f\u007f]+/g, ' ')
+    .replace(/[^\S\n]+/g, ' ')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join('\n')
+    .slice(0, 240)
+    .trim()
+  return cleaned || undefined
+}
+
+function normalizeBackgroundFileClue(raw: unknown): MonitorEventFileClue | undefined {
+  if (!isJsonObject(raw)) return undefined
+  const outputPath = cleanBackgroundFilePath(raw.outputPath, 512)
+  if (!outputPath || typeof raw.exists !== 'boolean') return undefined
+  const clue: MonitorEventFileClue = {
+    outputPath,
+    exists: raw.exists
+  }
+  if (isNonNegativeFinite(raw.bytes)) clue.bytes = raw.bytes
+  if (isNonNegativeFinite(raw.mtimeMs)) clue.mtimeMs = raw.mtimeMs
+  const tailPreview = cleanBackgroundTailPreview(raw.tailPreview)
+  if (tailPreview) clue.tailPreview = tailPreview
+  if (typeof raw.hasNewOutput === 'boolean') clue.hasNewOutput = raw.hasNewOutput
+  return clue
+}
+
+/** 白名单清洗 Task.backgroundWait（含运行态与重启对账孤儿未知态投影）；非法或清空时返回 undefined */
+export function normalizeTaskBackgroundWait(raw: unknown): TaskBackgroundWait | undefined {
+  if (!isJsonObject(raw)) return undefined
+  if (!isPositiveFinite(raw.since) || !isPositiveFinite(raw.lastActivityAt) || typeof raw.canCompleteNow !== 'boolean') {
+    return undefined
+  }
+  if (!Array.isArray(raw.tasks) || raw.tasks.length === 0) return undefined
+
+  const phase = raw.phase === 'in-turn' || raw.phase === 'post-turn' || raw.phase === 'orphaned'
+    ? raw.phase
+    : undefined
+  const canCompleteNow = phase === 'in-turn' || phase === 'orphaned' ? false : raw.canCompleteNow
+
+  const seenIds = new Set<string>()
+  const cleaned: BackgroundTaskItem[] = []
+  for (const entry of raw.tasks) {
+    if (cleaned.length >= MAX_BACKGROUND_WAIT_TASKS) break
+    if (!isJsonObject(entry)) continue
+    const taskId = typeof entry.taskId === 'string'
+      ? entry.taskId.replace(/[\u0000-\u001f\u007f]+/g, '').trim().slice(0, 160).trim()
+      : ''
+    const label = cleanSingleLineText(entry.label, 200)
+    if (!taskId || !label || !isPositiveFinite(entry.startedAt) || !isPositiveFinite(entry.lastActivityAt)) continue
+    if (seenIds.has(taskId)) continue
+    seenIds.add(taskId)
+
+    const item: BackgroundTaskItem = {
+      taskId,
+      label,
+      startedAt: entry.startedAt,
+      lastActivityAt: entry.lastActivityAt
+    }
+    if (isBackgroundTaskKind(entry.kind)) item.kind = entry.kind
+    const toolName = cleanSingleLineText(entry.toolName, 80)
+    if (toolName) item.toolName = toolName
+    const command = cleanSingleLineText(entry.command, 240)
+    if (command) item.command = command
+    if (isNonNegativeFinite(entry.outputBytes)) item.outputBytes = entry.outputBytes
+    if (typeof entry.cancellable === 'boolean') item.cancellable = entry.cancellable
+    if (isMonitorEventLiveness(entry.liveness)) item.liveness = entry.liveness
+    if (typeof entry.orphaned === 'boolean') item.orphaned = entry.orphaned
+    const outputPath = cleanBackgroundFilePath(entry.outputPath, 512)
+    if (outputPath) item.outputPath = outputPath
+    const fileClue = normalizeBackgroundFileClue(entry.fileClue)
+    if (fileClue) item.fileClue = fileClue
+    cleaned.push(item)
+  }
+
+  if (cleaned.length === 0) return undefined
+  return {
+    since: raw.since,
+    tasks: cleaned,
+    lastActivityAt: raw.lastActivityAt,
+    canCompleteNow,
+    ...(phase ? { phase } : {})
+  }
+}
+
 function readTrustedOfficeAgentIds(userDataDir: string): ReadonlySet<string> {
   try {
     const raw: unknown = readJsonFile(path.join(userDataDir, 'agents.json'), undefined)
@@ -227,6 +361,15 @@ export function migrateTaskRecord(raw: unknown, sourceVersion = 0, now = Date.no
       out.error = hadLegacySquad ? '旧版协同任务在升级后中断，请重新运行' : '应用重启导致任务中断，请重新运行'
     }
     if (typeof out.endedAt !== 'number' || !Number.isFinite(out.endedAt)) out.endedAt = now
+  }
+
+  if (Object.prototype.hasOwnProperty.call(out, 'backgroundWait')) {
+    const normalizedWait = normalizeTaskBackgroundWait(out.backgroundWait)
+    if (normalizedWait && ((out.status !== 'done' && out.status !== 'cancelled') || normalizedWait.phase === 'orphaned')) {
+      out.backgroundWait = normalizedWait
+    } else {
+      delete out.backgroundWait
+    }
   }
 
   // Rebuild in a deterministic key order so the first migration and every
@@ -1023,8 +1166,8 @@ export class TaskStore {
         const expected: TaskExpectation = { status: 'running', runId: stale.runId, executionOwner: stale.executionOwner }
         if (status === 'queued' && !tx.update(stale.id, { status: 'failed', endedAt: Date.now(), error: 'Execution owner process exited; run interrupted' }, expected)) continue
         const patch: Partial<Task> = status === 'queued'
-          ? { status, runId: undefined, executionOwner: undefined, startedAt: undefined, endedAt: undefined, error: undefined, suspended: undefined }
-          : { status, endedAt: Date.now(), error: 'Execution owner process exited; run interrupted', suspended: undefined }
+          ? { status, runId: undefined, executionOwner: undefined, startedAt: undefined, endedAt: undefined, error: undefined, suspended: undefined, backgroundWait: undefined }
+          : { status, endedAt: Date.now(), error: 'Execution owner process exited; run interrupted', suspended: undefined, backgroundWait: undefined }
         const task = tx.update(stale.id, patch, status === 'queued' ? { ...expected, status: 'failed' } : expected)
         if (!task) continue
         tx.appendEvent(stale.id, { eventId: 'owner-recovery-' + stale.id + '-' + stale.runId + '-' + stale.executionOwner?.token,
