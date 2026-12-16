@@ -17,6 +17,69 @@ export { NATIVE_COMPACT_BACKENDS, backendSupportsNativeCompact } from './context
 export type TaskStatus = 'queued' | 'running' | 'done' | 'failed' | 'cancelled'
 
 export type BackgroundTaskKind = 'bash' | 'subagent' | 'workflow' | 'timer' | 'other'
+export const BACKGROUND_TASK_KINDS: readonly BackgroundTaskKind[] = ['bash', 'subagent', 'workflow', 'timer', 'other']
+export function isBackgroundTaskKind(value: unknown): value is BackgroundTaskKind {
+  return typeof value === 'string' && (BACKGROUND_TASK_KINDS as readonly string[]).includes(value)
+}
+
+export const MONITOR_EVENT_SCHEMA_VERSION = 1 as const
+export type MonitorEventKind = 'child-task' | 'dispatch-ack' | 'background-task' | 'turn' | 'tool-call' | 'worktree-build' | 'external-process'
+export type MonitorEventPhase = 'started' | 'changed' | 'ended'
+export type MonitorEventLiveness = 'alive' | 'dead' | 'unknown'
+export type MonitorEventProgress = 'advancing' | 'quiet' | 'stalled'
+export type MonitorEventTargetOutcome = 'unknown' | 'running' | 'succeeded' | 'failed' | 'lost'
+export type MonitorEventExit = 'settled' | 'woken' | 'capped' | 'inactive' | 'idle-expired' | 'released'
+export type MonitorEventReasonCode =
+  | 'all-terminal'
+  | 'target-lost'
+  | 'target-dead'
+  | 'wake-condition'
+  | 'manual-complete'
+  | 'total-cap'
+  | 'idle-budget'
+  | 'unknown-budget'
+  | 'caller-inactive'
+  | 'superseded'
+  | 'user-stop'
+  | 'shutdown'
+  | 'disposed'
+
+export interface MonitorEventTarget {
+  type: MonitorEventKind
+  id: string
+  attempt?: number
+  runId?: string
+  label?: string
+  kind?: BackgroundTaskKind
+}
+
+export interface MonitorEventFileClue {
+  outputPath: string
+  exists: boolean
+  bytes?: number
+  mtimeMs?: number
+  tailPreview?: string
+  hasNewOutput?: boolean
+}
+
+export interface MonitorEventData {
+  schema: typeof MONITOR_EVENT_SCHEMA_VERSION
+  monitorId: string
+  monitorKind: MonitorEventKind
+  phase: MonitorEventPhase
+  target: MonitorEventTarget
+  liveness: MonitorEventLiveness
+  progress: MonitorEventProgress
+  evidenceKind: string
+  elapsedMs: number
+  exit?: MonitorEventExit
+  reasonCode?: MonitorEventReasonCode
+  endedBy?: 'target' | 'caller' | 'manager' | 'ownership'
+  targetOutcome?: MonitorEventTargetOutcome
+  reconciled?: boolean
+  orphaned?: boolean
+  fileClue?: MonitorEventFileClue
+}
 
 export interface BackgroundTaskItem {
   taskId: string
@@ -29,6 +92,10 @@ export interface BackgroundTaskItem {
   lastActivityAt: number
   outputBytes?: number
   cancellable?: boolean
+  liveness?: MonitorEventLiveness
+  orphaned?: boolean
+  outputPath?: string
+  fileClue?: MonitorEventFileClue
 }
 
 export interface TaskBackgroundWait {
@@ -40,6 +107,8 @@ export interface TaskBackgroundWait {
   lastActivityAt: number
   /** 是否支持用户一键跳过等待按当前回复正常完成 */
   canCompleteNow: boolean
+  /** 等待阶段：in-turn=回合内后台任务运行中；post-turn=等待后台回调；orphaned=重启对账后孤儿未知态投影 */
+  phase?: 'in-turn' | 'post-turn' | 'orphaned'
 }
 
 export type TaskSuspendedReason = 'delegating' | 'council' | 'consult' | 'investigating'
@@ -626,7 +695,7 @@ export interface Task {
   manualStartConfirmedAt?: number
   /** Background work is still running; Goal evaluation must defer. */
   backgroundRunning?: boolean
-  /** 运行期后台任务等待状态（CLI 已暂结首回合、正等待其内部后台命令/子代理/工作流回调；非持久态，终态或重启后自动清空） */
+  /** 后台任务等待态投影（运行态与重启对账孤儿未知态投影；已入持久化白名单清洗，非运行中终态自动剥离非孤儿态） */
   backgroundWait?: TaskBackgroundWait
   /** 运行期挂起态（领队已派发队员/脑内会议并主动让出并发调度槽、等待回报；非持久态，恢复/终态或重启后自动清空） */
   suspended?: TaskSuspendedState
@@ -661,7 +730,7 @@ export interface Task {
 export interface TaskEvent {
   seq: number
   ts: number
-  execution?: { runId: string; turnId: string }
+  execution?: { runId: string; turnId?: string }
   /** Persisted event schema version. `v` is the wire/on-disk spelling. */
   v?: number
   /** Read-side alias accepted for callers that use a descriptive name. */
@@ -687,10 +756,98 @@ export interface TaskEvent {
 /** Stable manifest for the compatibility `kind` field. Provider-specific
  * names remain in TASK_EVENT_MANIFEST below, while this list drives legacy
  * event normalization. */
-export const TASK_EVENT_KINDS = ['user', 'status', 'text', 'final', 'tool', 'usage', 'error', 'raw'] as const
+export const TASK_EVENT_KINDS = ['user', 'status', 'text', 'final', 'tool', 'usage', 'error', 'raw', 'monitor'] as const
 export type TaskEventKind = typeof TASK_EVENT_KINDS[number]
 export function isTaskEventKind(value: unknown): value is TaskEventKind {
   return typeof value === 'string' && (TASK_EVENT_KINDS as readonly string[]).includes(value)
+}
+
+export const MONITOR_EVENT_KINDS: readonly MonitorEventKind[] = [
+  'child-task', 'dispatch-ack', 'background-task', 'turn', 'tool-call', 'worktree-build', 'external-process'
+]
+export const MONITOR_EVENT_LIVENESS_VALUES: readonly MonitorEventLiveness[] = ['alive', 'dead', 'unknown']
+
+export function isMonitorEventKind(value: unknown): value is MonitorEventKind {
+  return typeof value === 'string' && (MONITOR_EVENT_KINDS as readonly string[]).includes(value)
+}
+
+export function isMonitorEventLiveness(value: unknown): value is MonitorEventLiveness {
+  return typeof value === 'string' && (MONITOR_EVENT_LIVENESS_VALUES as readonly string[]).includes(value)
+}
+
+const MONITOR_EVENT_PHASES = new Set<string>(['started', 'changed', 'ended'])
+const MONITOR_EVENT_PROGRESS_VALUES = new Set<string>(['advancing', 'quiet', 'stalled'])
+const MONITOR_EVENT_TARGET_OUTCOMES = new Set<string>(['unknown', 'running', 'succeeded', 'failed', 'lost'])
+const MONITOR_EVENT_EXITS = new Set<string>(['settled', 'woken', 'capped', 'inactive', 'idle-expired', 'released'])
+const MONITOR_EVENT_REASON_CODES = new Set<string>([
+  'all-terminal', 'target-lost', 'target-dead', 'wake-condition', 'manual-complete',
+  'total-cap', 'idle-budget', 'unknown-budget', 'caller-inactive', 'superseded',
+  'user-stop', 'shutdown', 'disposed'
+])
+const MONITOR_EVENT_ENDED_BY = new Set<string>(['target', 'caller', 'manager', 'ownership'])
+
+function parseMonitorEventFileClue(raw: unknown): MonitorEventFileClue | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const record = raw as Record<string, unknown>
+  if (typeof record.outputPath !== 'string' || !record.outputPath.trim()) return undefined
+  if (typeof record.exists !== 'boolean') return undefined
+  const clue: MonitorEventFileClue = {
+    outputPath: record.outputPath,
+    exists: record.exists
+  }
+  if (typeof record.bytes === 'number' && Number.isFinite(record.bytes) && record.bytes >= 0) clue.bytes = record.bytes
+  if (typeof record.mtimeMs === 'number' && Number.isFinite(record.mtimeMs) && record.mtimeMs >= 0) clue.mtimeMs = record.mtimeMs
+  if (typeof record.tailPreview === 'string' && record.tailPreview.length > 0) clue.tailPreview = record.tailPreview
+  if (typeof record.hasNewOutput === 'boolean') clue.hasNewOutput = record.hasNewOutput
+  return clue
+}
+
+/** 从任务事件中严格提取结构化监测事件载荷；非 monitor 事件或必填校验失败返回 null */
+export function extractMonitorEventData(event: Pick<TaskEvent, 'kind' | 'data'>): MonitorEventData | null {
+  if (event.kind !== 'monitor') return null
+  const data = taskEventDataRecord(event)
+  if (!data || data.schema !== MONITOR_EVENT_SCHEMA_VERSION) return null
+  if (typeof data.monitorId !== 'string' || !data.monitorId.trim()) return null
+  if (!isMonitorEventKind(data.monitorKind)) return null
+  if (typeof data.phase !== 'string' || !MONITOR_EVENT_PHASES.has(data.phase)) return null
+  if (!data.target || typeof data.target !== 'object' || Array.isArray(data.target)) return null
+  const rawTarget = data.target as Record<string, unknown>
+  if (!isMonitorEventKind(rawTarget.type) || typeof rawTarget.id !== 'string' || !rawTarget.id.trim()) return null
+  if (!isMonitorEventLiveness(data.liveness)) return null
+  if (typeof data.progress !== 'string' || !MONITOR_EVENT_PROGRESS_VALUES.has(data.progress)) return null
+  if (typeof data.evidenceKind !== 'string' || !data.evidenceKind.trim()) return null
+  if (typeof data.elapsedMs !== 'number' || !Number.isFinite(data.elapsedMs) || data.elapsedMs < 0) return null
+
+  const target: MonitorEventTarget = {
+    type: rawTarget.type,
+    id: rawTarget.id,
+    ...(typeof rawTarget.attempt === 'number' && Number.isFinite(rawTarget.attempt) && rawTarget.attempt >= 0 ? { attempt: rawTarget.attempt } : {}),
+    ...(typeof rawTarget.runId === 'string' && rawTarget.runId.trim() ? { runId: rawTarget.runId } : {}),
+    ...(typeof rawTarget.label === 'string' && rawTarget.label.trim() ? { label: rawTarget.label } : {}),
+    ...(isBackgroundTaskKind(rawTarget.kind) ? { kind: rawTarget.kind } : {})
+  }
+
+  const phase = data.phase as MonitorEventPhase
+  const fileClue = data.fileClue !== undefined ? parseMonitorEventFileClue(data.fileClue) : undefined
+
+  return {
+    schema: MONITOR_EVENT_SCHEMA_VERSION,
+    monitorId: data.monitorId,
+    monitorKind: data.monitorKind,
+    phase,
+    target,
+    liveness: data.liveness,
+    progress: data.progress as MonitorEventProgress,
+    evidenceKind: data.evidenceKind,
+    elapsedMs: data.elapsedMs,
+    ...(phase === 'ended' && typeof data.exit === 'string' && MONITOR_EVENT_EXITS.has(data.exit) ? { exit: data.exit as MonitorEventExit } : {}),
+    ...(phase === 'ended' && typeof data.reasonCode === 'string' && MONITOR_EVENT_REASON_CODES.has(data.reasonCode) ? { reasonCode: data.reasonCode as MonitorEventReasonCode } : {}),
+    ...(phase === 'ended' && typeof data.endedBy === 'string' && MONITOR_EVENT_ENDED_BY.has(data.endedBy) ? { endedBy: data.endedBy as MonitorEventData['endedBy'] } : {}),
+    ...(phase === 'ended' && typeof data.targetOutcome === 'string' && MONITOR_EVENT_TARGET_OUTCOMES.has(data.targetOutcome) ? { targetOutcome: data.targetOutcome as MonitorEventTargetOutcome } : {}),
+    ...(typeof data.reconciled === 'boolean' ? { reconciled: data.reconciled } : {}),
+    ...(typeof data.orphaned === 'boolean' ? { orphaned: data.orphaned } : {}),
+    ...(fileClue ? { fileClue } : {})
+  }
 }
 
 /** Event schema version written by the local EventLog. */

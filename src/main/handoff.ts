@@ -1,5 +1,11 @@
 import type { Task, TaskEvent } from '../shared/types'
 import { sameExecutionOwner, type TaskExpectation, type TaskStore } from './store'
+import type { ProcessProbe } from './persistence'
+import {
+  reconcileBackgroundTasksOnStartup,
+  type BackgroundReconcileResult,
+  type BackgroundTaskStore
+} from './background-task-store'
 
 /**
  * The identity of a Task record a decision was made from. Every lifecycle
@@ -71,6 +77,10 @@ export interface StartupReconcileDeps {
     ownerTaskId?: string
     branch?: string
   }) => Promise<boolean>
+  /** 可选独立后台任务台账；传入时在启动对账中补全孤儿未知态投影并落盘 monitor 事件 */
+  backgroundTaskStore?: BackgroundTaskStore
+  hostInstanceId?: string
+  probeProcess?: ProcessProbe
 }
 
 export interface StartupReconcileResult {
@@ -82,6 +92,8 @@ export interface StartupReconcileResult {
   holdingResumed: Task[]
   /** dispatchHold 子单收场：无法核实磁盘归属，转具名终态（现场保留+处置提示）。 */
   holdingTerminated: Task[]
+  /** 后台任务台账启动对账结果（仅传入 backgroundTaskStore 时产出）。 */
+  backgroundReconciled?: BackgroundReconcileResult
 }
 
 /**
@@ -105,7 +117,9 @@ export async function reconcileStartupTasks(deps: StartupReconcileDeps): Promise
     .filter((task) => task.status === 'running')
     .map((task) => [task.id, task]))
   const recovered: Task[] = []
+  const deadRunIds = new Set<string>()
   for (const stale of store.recoverDeadRuns('failed')) {
+    if (stale.runId) deadRunIds.add(stale.runId)
     const snapshot = observed.get(stale.id)
     const sameRun = !!snapshot
       && snapshot.runId === stale.runId
@@ -143,6 +157,23 @@ export async function reconcileStartupTasks(deps: StartupReconcileDeps): Promise
       }
     }
     recovered.push(stale)
+  }
+
+  let backgroundReconciled: BackgroundReconcileResult | undefined
+  if (deps.backgroundTaskStore) {
+    try {
+      backgroundReconciled = reconcileBackgroundTasksOnStartup({
+        store,
+        backgroundStore: deps.backgroundTaskStore,
+        deadRunIds,
+        pushEvent,
+        notifyTaskChanged,
+        hostInstanceId: deps.hostInstanceId,
+        probe: deps.probeProcess
+      })
+    } catch (error) {
+      console.error('[startup-reconcile] 后台任务台账启动对账失败，跳过继续对账', error)
+    }
   }
 
   // 排队启动依赖事件（enqueue / 上一跑落幕触发 pump），重启后事件源全消失，
@@ -253,5 +284,11 @@ export async function reconcileStartupTasks(deps: StartupReconcileDeps): Promise
 
   // 对账写全部落盘后才驱动队列：此时挂起的已挂起、翻面的已翻面，pump 看到的是终态视图
   for (const task of deferredDispatch) enqueue(task)
-  return { recovered, queued, holdingResumed, holdingTerminated }
+  return {
+    recovered,
+    queued,
+    holdingResumed,
+    holdingTerminated,
+    ...(backgroundReconciled !== undefined ? { backgroundReconciled } : {})
+  }
 }
