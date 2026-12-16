@@ -21,6 +21,8 @@ import type { InnerCouncilService } from '../inner-council'
 import type { ConsultService } from '../consult-service'
 import type { FamilyNoteStore } from '../family-notes'
 import type { GitWorkbenchService } from '../git-ui'
+import type { PreviewStaticServer } from '../preview-server'
+import type { DevServerManager } from '../dev-server-manager'
 
 export type { CreateTaskInput } from '../task-service'
 
@@ -60,6 +62,8 @@ export interface IpcContext {
   /** Optional family-notes store (family-notes:* IPC；轻量 IPC fixture 可省略) */
   readonly familyNoteStore?: FamilyNoteStore
   readonly gitWorkbench?: GitWorkbenchService
+  readonly previewServer?: PreviewStaticServer
+  readonly devServerManager?: DevServerManager
   /** 记录用户通过原生目录选择框（dialog:pick-dir）显式授权的工作区路径，供 Git 工作台免重复确认访问 */
   readonly rememberPickedWorkspace?: (dir: string) => void | Promise<void>
   /** 家族备注库物理回收后的删除广播（tasks:delete/retention 清空家族时触发） */

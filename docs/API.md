@@ -178,6 +178,11 @@ Goal 是绑定**真实 Issue** 的持久长时程目标（v2 起不再创建独�
 | `bridge.workspace.gitSummary(dir)` | 目录 git 概览（`WorkspaceGitSummary`：分支/领先落后/暂存·未暂存·未跟踪计数/最近提交）；非仓库 `ok:false code:'not-a-repo'` 灰态，坏目录 `bad-dir`，git 失败 `git-failed`，一律不 reject。派单页与任务详情「当前工作区」状态卡的数据源 |
 | `bridge.workspace.listEntries(dir, subdir)` | 目录清单（`WorkspaceEntriesResult`：@ 文件引用补全数据源）——subdir 必须相对且不越出 base（`..`/绝对路径/盘符差异全拒）；重目录名单跳过（node_modules/.git/dist/out 等）、单目录上限 500 截断；目录在前文件在后、不区分大小写字典序 |
 | `bridge.workspace.readFile(dir, path)` | 只读工作区相对路径，校验 realpath。文本上限 512 KiB。按文件签名识别的 PNG、JPEG、GIF、WebP 上限 10 MiB，返回 `image: { mime, base64 }`。其他二进制返回 `ok:true code:'binary'`，超限返回 `too-large`。 |
+| `bridge.workspace.previewMeta(dir, path)` | 桌面级全类型文件预览元数据（`WorkspacePreviewMeta`）：校验 realpath 防越界，返回文件分类（`html`/`jsx`/`markdown`/`pdf`/`image`/`svg`/`video`/`audio`/`csv`/`json`/`docx`/`xlsx`/`code`/`binary`）、MIME、大小、修改时间、同目录图片列表，以及 `127.0.0.1` 随机端口预览静态服务直出 URL（支持 HTTP Range 206 流式与 HTML 控制台桥）。 |
+| `bridge.workspace.registerSandbox(input)` | 注册单文件沙箱 HTML（含 HTML / SVG / 离线 React 18 JSX/TSX 编译产物）至主进程 `PreviewStaticServer` 隔离回环源（LRU 上限 32 项、4 MiB 上限），返回 `/s/<id>` 跨源沙箱 URL。 |
+| `bridge.workspace.revealFile(dir, path)` / `openExternalFile(dir, path)` | 经 realpath 锁定在 `dir` 内，在系统文件管理器中定位或用系统默认应用打开（`openExternalFile` 拦截 `.exe`/`.bat`/`.cmd`/`.ps1`/`.sh` 等可执行程序与脚本）。 |
+| `bridge.workspace.previewWatch(dir, path)` / `previewUnwatch(watchId)` / `onFileChanged(cb)` | 轻量监听预览中文件的磁盘修改（防抖 250ms 推送 `workspace:file-changed`，窗口销毁自动回收）。 |
+| `bridge.workspace.devServerDetect(dir)` / `devServerStatus(dir)` / `devServerStart(dir, script)` / `devServerStop(dir)` / `onDevServerUpdated(cb)` | 探测工作区 `package.json` 的前端开发脚本（Vite / Next / Nuxt / Astro / CRA / Webpack 等），经用户显式确认后启动受管子进程，实时嗅探本地 `http://localhost:<port>` 地址与日志，停止或应用退出时按整棵进程树清理。 |
 | `bridge.openWebPreview(url)` | 通过 `web-preview:open` 在应用内独立窗口打开 HTTP(S) 网页。仅主窗口可调用。首次加载失败时 Promise 拒绝，窗口保留重试入口。 |
 | `bridge.openPath(target)` | 只放行 http(s) URL 与本地已存在路径 |
 | `bridge.notify(title, body)` | 主进程系统通知（点击聚焦窗口并广播 `task:focus`） |

@@ -1,9 +1,10 @@
 import { createContext, useContext, useId, useMemo, useRef, useState, type ReactNode } from 'react'
-import { ArrowRight, FileCode2, FolderOpen, Globe2, Image as ImageIcon, PanelRightOpen, X } from 'lucide-react'
+import { ArrowRight, FileCode2, FileText, Film, FolderOpen, Globe2, Image as ImageIcon, Music, PanelRightOpen, Play, X } from 'lucide-react'
 import type { AgentDeckApi } from '../../../shared/contracts'
 import { useInteractionLayer } from '../hooks/useInteractionLayer'
 import { ui } from '../ui/interaction-center'
-import { openWorkspacePreview } from '../ui/openWorkspacePreview'
+import { openSnippetInDock, openWebInDock, openWorkspacePreview } from '../ui/openWorkspacePreview'
+import { canPreviewSnippet } from '../../../shared/preview'
 import { chatResource, resourceSpans, type ChatResource } from '../utils/chatResource'
 
 interface Scope { taskId: string; workdir?: string; dockRootId?: string }
@@ -15,15 +16,22 @@ export function ChatResources({ taskId, workdir, dockRootId, children }: Scope &
   return <Resources.Provider value={scope}>{children}</Resources.Provider>
 }
 
-function openResource(resource: ChatResource, scope: Scope | null, external: boolean) {
+function openResource(resource: ChatResource, scope: Scope | null, opts: { external: boolean; popout: boolean }) {
   if (resource.kind === 'file') {
     if (scope?.workdir) openWorkspacePreview({ ...scope, workdir: scope.workdir, path: resource.path, line: resource.line })
     return
   }
   const host = (window as unknown as { agentdeck?: AgentDeckApi }).agentdeck
-  if (!host?.openWebPreview && !external) { ui.toast.error('网页预览暂不可用，请重启 AgentDeck 后再试'); return }
-  const request = external ? host?.openPath(resource.url) : host?.openWebPreview(resource.url)
-  void request?.catch(() => ui.toast.error(external ? '无法打开外部浏览器' : '网页打开失败，请检查地址或网络连接'))
+  if (opts.external) {
+    void host?.openPath(resource.url)?.catch(() => ui.toast.error('无法打开外部浏览器'))
+    return
+  }
+  if (opts.popout || !scope) {
+    if (!host?.openWebPreview) { ui.toast.error('网页预览暂不可用，请重启 AgentDeck 后再试'); return }
+    void host.openWebPreview(resource.url).catch(() => ui.toast.error('网页打开失败，请检查地址或网络连接'))
+    return
+  }
+  openWebInDock({ taskId: scope.taskId, url: resource.url, dockRootId: scope.dockRootId })
 }
 
 export function OpenResource() {
@@ -42,23 +50,34 @@ export function OpenResource() {
     event.preventDefault()
     const target = chatResource(address, scope.workdir, true)
     if (!target) { ui.toast.warn(scope.workdir ? '请输入 HTTP(S) 网址或当前工作区内的文件路径' : '请输入 HTTP(S) 网址'); return }
-    openResource(target, scope, false)
+    openResource(target, scope, { external: false, popout: false })
     setAddress('')
     close()
   }}>
-    <input value={address} aria-label={label} placeholder={scope.workdir ? 'https://… 或 src/app.ts:42' : 'https://…'} onChange={(event) => setAddress(event.target.value)} />
+    <input value={address} aria-label={label} placeholder={scope.workdir ? 'https://… 或 docs/demo.html / src/app.ts:42' : 'https://…'} onChange={(event) => setAddress(event.target.value)} />
     <button className="icon-btn" type="submit" aria-label="确认打开" disabled={!address.trim()}><ArrowRight size={14} /></button>
     <button className="icon-btn" type="button" aria-label="取消打开" onClick={close}><X size={14} /></button>
   </form>
 }
 
+function fileIconFor(filePath: string) {
+  if (/\.(?:jpe?g|png|gif|webp|svg|bmp|ico|avif)$/i.test(filePath)) return ImageIcon
+  if (/\.(?:mp4|m4v|webm|mov|ogv|mkv)$/i.test(filePath)) return Film
+  if (/\.(?:mp3|wav|ogg|flac|m4a|aac|opus)$/i.test(filePath)) return Music
+  if (/\.(?:html?|htm)$/i.test(filePath)) return Globe2
+  if (/\.(?:pdf|docx?|xlsx?|pptx?|mdx?|csv|tsv)$/i.test(filePath)) return FileText
+  return FileCode2
+}
+
 function ResourceButton({ resource, children, icon = false }: { resource: ChatResource; children: ReactNode; icon?: boolean }) {
   const scope = useContext(Resources)
   const web = resource.kind === 'web'
-  const title = web ? `在 AgentDeck 打开 ${resource.url}（Ctrl / ⌘ 点击用系统浏览器打开）` : `分屏预览 ${resource.path}${resource.line ? ` · 第 ${resource.line} 行` : ''}`
-  const Icon = web ? Globe2 : /\.(?:jpe?g|png|gif|webp)$/i.test(resource.path) ? ImageIcon : FileCode2
+  const title = web
+    ? `分屏预览 ${resource.url}（Alt 点击独立窗 · Ctrl / ⌘ 点击系统浏览器）`
+    : `分屏预览 ${resource.path}${resource.line ? ` · 第 ${resource.line} 行` : ''}`
+  const Icon = web ? Globe2 : fileIconFor(resource.path)
   return <button type="button" className={`chat-resource${web ? ' is-web' : ''}`} title={title}
-    onClick={(event) => openResource(resource, scope, event.metaKey || event.ctrlKey)}>
+    onClick={(event) => openResource(resource, scope, { external: event.metaKey || event.ctrlKey, popout: event.altKey })}>
     {icon && <Icon size={13} aria-hidden="true" />}<InsideLink.Provider value={true}>{children}</InsideLink.Provider>
   </button>
 }
@@ -106,8 +125,25 @@ export function SplitCode({ code, lang }: { code: string; lang?: string }) {
   if (!scope || !code) return null
   const extension = lang && /^[\w+#-]{1,20}$/.test(lang) ? (Object.hasOwn(extensions, lang) ? extensions[lang] : lang) : 'txt'
   const file = `代码片段.${extension}`
-  return <button type="button" className="md-code-copy chat-code-open" title="在右侧分屏查看代码" onClick={() => {
-    ui.dock.open({ id: `snippet:${scope.taskId}:${id}`, kind: 'file', title: file,
-      payload: { taskId: scope.taskId, file, content: code, additions: 0, deletions: 0 } }, { rootId: scope.dockRootId })
-  }}><PanelRightOpen size={12} aria-hidden="true" />分屏查看</button>
+  const previewable = canPreviewSnippet(lang)
+  return <button
+    type="button"
+    className="md-code-copy chat-code-open"
+    title={previewable ? '在右侧分屏实时渲染/运行预览（可切源码）' : '在右侧分屏查看代码'}
+    onClick={() => {
+      if (previewable) {
+        openSnippetInDock({ taskId: scope.taskId, id, file, code, lang, workdir: scope.workdir, dockRootId: scope.dockRootId })
+      } else {
+        ui.dock.open({
+          id: `snippet:${scope.taskId}:${id}`,
+          kind: 'file',
+          title: file,
+          payload: { taskId: scope.taskId, file, content: code, additions: 0, deletions: 0 }
+        }, { rootId: scope.dockRootId })
+      }
+    }}
+  >
+    {previewable ? <Play size={12} aria-hidden="true" /> : <PanelRightOpen size={12} aria-hidden="true" />}
+    {previewable ? '分屏预览' : '分屏查看'}
+  </button>
 }

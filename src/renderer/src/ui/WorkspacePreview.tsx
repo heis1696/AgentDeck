@@ -1,71 +1,485 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
-import { workspaceReadFile } from '../api'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import type { AgentDeckApi } from '../../../shared/contracts'
+import {
+  classifyPreviewFile,
+  extOfPath,
+  formatFileSize,
+  previewCategoryLabel,
+  type PreviewCategory,
+  type WorkspacePreviewMeta
+} from '../../../shared/preview'
+import {
+  onWorkspaceFileChanged,
+  workspaceOpenExternalFile,
+  workspacePreviewMeta,
+  workspacePreviewUnwatch,
+  workspacePreviewWatch,
+  workspaceReadFile,
+  workspaceRevealFile
+} from '../api'
 import { CodeViewer } from './CodeViewer'
+import { ui } from './interaction-center'
+import { BinaryInfoPane } from './preview/BinaryInfoPane'
+import { CsvTablePane, JsonTreePane } from './preview/DataPreviewPane'
+import { ImageLightbox } from './preview/ImageLightbox'
+import { MarkdownPreviewPane } from './preview/MarkdownPreviewPane'
+import { MediaPreviewPane, PdfPreviewPane } from './preview/MediaPreviewPane'
+import { DocxPreviewPane, XlsxPreviewPane } from './preview/OfficePreviewPane'
+import { PreviewHeader, type PreviewBadgeTone, type PreviewModeOption } from './preview/PreviewHeader'
+import { compileAndRegisterSandbox } from './preview/sandboxCompiler'
+import { DevServerPreviewPane, WebPreviewPane } from './preview/WebPreviewPane'
 
-type Preview =
-  | { kind: 'loading' }
-  | { kind: 'error'; message: string }
-  | { kind: 'text'; content: string }
-  | { kind: 'image'; url: string; mime: string; size: number }
+type PreviewViewMode = 'preview' | 'source' | 'dev'
 
-export function WorkspacePreview({ workdir, path, line, reclaimed }: { workdir: string; path: string; line?: number; reclaimed?: boolean }) {
+interface LoadedState {
+  status: 'loading' | 'ready' | 'error'
+  error?: string
+  meta?: WorkspacePreviewMeta
+  category: PreviewCategory
+  textContent?: string
+  textError?: string
+  imageUrl?: string
+  imageMime?: string
+  imageSize?: number
+  legacyMode?: boolean
+}
+
+function defaultViewMode(category: PreviewCategory): PreviewViewMode {
+  // .jsx / .tsx 在大型工程中默认先看代码，顶部一键切到「沙箱运行」或「Dev Server」
+  if (category === 'code' || category === 'jsx') return 'source'
+  return 'preview'
+}
+
+function modeOptionsFor(category: PreviewCategory): PreviewModeOption[] | undefined {
+  switch (category) {
+    case 'html':
+      return [{ id: 'preview', label: '网页预览' }, { id: 'source', label: '源码' }]
+    case 'jsx':
+      return [{ id: 'source', label: '源码' }, { id: 'preview', label: '沙箱运行' }, { id: 'dev', label: 'Dev Server' }]
+    case 'markdown':
+      return [{ id: 'preview', label: '阅读' }, { id: 'source', label: '源码' }]
+    case 'svg':
+      return [{ id: 'preview', label: '图形' }, { id: 'source', label: '源码' }]
+    case 'csv':
+      return [{ id: 'preview', label: '表格' }, { id: 'source', label: '源码' }]
+    case 'json':
+      return [{ id: 'preview', label: '结构树' }, { id: 'source', label: '源码' }]
+    default:
+      return undefined
+  }
+}
+
+function toneFor(category: PreviewCategory): PreviewBadgeTone {
+  if (category === 'html' || category === 'jsx') return 'web'
+  if (category === 'markdown' || category === 'pdf' || category === 'csv' || category === 'json' || category === 'docx' || category === 'xlsx') return 'doc'
+  if (category === 'image' || category === 'svg' || category === 'video' || category === 'audio' || category === 'binary') return 'media'
+  return 'code'
+}
+
+function needsTextRead(category: PreviewCategory, mode: PreviewViewMode): boolean {
+  if (mode === 'source') return true
+  return category === 'markdown' || category === 'csv' || category === 'json' || category === 'code' || category === 'jsx'
+}
+
+export function WorkspacePreview({
+  workdir,
+  path,
+  line,
+  reclaimed,
+  fullscreen,
+  onToggleFullscreen
+}: {
+  workdir: string
+  path: string
+  line?: number
+  reclaimed?: boolean
+  fullscreen?: boolean
+  onToggleFullscreen?: () => void
+}) {
+  const [activePath, setActivePath] = useState(path)
   const [version, setVersion] = useState(0)
-  const [preview, setPreview] = useState<Preview>({ kind: 'loading' })
-  const [zoom, setZoom] = useState<number | null>(null)
-  const imageRef = useRef<HTMLImageElement>(null)
-  const [dimensions, setDimensions] = useState<{ width: number; height: number } | null>(null)
+  const [changedNotice, setChangedNotice] = useState(false)
+  const [devServerMode, setDevServerMode] = useState(false)
+  const [devServerUrl, setDevServerUrl] = useState<string | undefined>(undefined)
+
+  useEffect(() => {
+    setActivePath(path)
+    setChangedNotice(false)
+    setDevServerMode(false)
+  }, [workdir, path])
+
+  const initialCategory = useMemo(() => classifyPreviewFile(activePath), [activePath])
+  const [viewMode, setViewMode] = useState<PreviewViewMode>(() => defaultViewMode(initialCategory))
+  const [loaded, setLoaded] = useState<LoadedState>({ status: 'loading', category: initialCategory })
+  const [sandboxState, setSandboxState] = useState<{ status: 'idle' | 'compiling' | 'ready' | 'error'; url?: string; error?: string; durationMs?: number }>({ status: 'idle' })
+
+  useEffect(() => {
+    setViewMode(defaultViewMode(classifyPreviewFile(activePath)))
+    setSandboxState({ status: 'idle' })
+  }, [activePath])
+
+  // 1. 加载文件元数据与按需文本/图片内容（兼容仅有 readFile 的旧测试桥）
   useEffect(() => {
     let cancelled = false
-    let url: string | undefined
-    setPreview({ kind: 'loading' })
-    setZoom(null)
-    setDimensions(null)
-    void workspaceReadFile(workdir, path).then((result) => {
-      if (cancelled) return
-      if (!result.ok) { setPreview({ kind: 'error', message: result.error || '读取失败' }); return }
-      if (result.image) {
-        const decoded = atob(result.image.base64)
-        const bytes = new Uint8Array(decoded.length)
-        for (let index = 0; index < decoded.length; index++) bytes[index] = decoded.charCodeAt(index)
-        url = URL.createObjectURL(new Blob([bytes], { type: result.image.mime }))
-        setPreview({ kind: 'image', url, mime: result.image.mime, size: result.size ?? bytes.length })
-      } else if (result.code === 'binary') setPreview({ kind: 'error', message: '此二进制文件不支持预览。' })
-      else setPreview({ kind: 'text', content: result.content ?? '' })
-    }).catch((error: unknown) => { if (!cancelled) setPreview({ kind: 'error', message: error instanceof Error ? error.message : '读取失败' }) })
-    return () => { cancelled = true; if (url) URL.revokeObjectURL(url) }
-  }, [workdir, path, version])
+    let objectUrl: string | undefined
+    setChangedNotice(false)
+    setLoaded((prev) => ({ status: 'loading', category: prev.category }))
 
-  const refresh = () => setVersion((value) => value + 1)
-  const adjust = (factor: number) => {
-    const image = imageRef.current
-    const fit = image?.naturalWidth && image.naturalHeight ? Math.min(image.clientWidth / image.naturalWidth, image.clientHeight / image.naturalHeight) : 1
-    setZoom((value) => Math.max(0.01, Math.min(8, (value ?? fit) * factor)))
+    void (async () => {
+      try {
+        const meta = await workspacePreviewMeta(workdir, activePath)
+        if (cancelled) return
+
+        // 兼容旧测试夹具：未提供 previewMeta 时回退 workspaceReadFile
+        if (!meta) {
+          const result = await workspaceReadFile(workdir, activePath)
+          if (cancelled) return
+          if (!result.ok) {
+            setLoaded({ status: 'error', error: result.error || '读取失败', category: classifyPreviewFile(activePath), legacyMode: true })
+            return
+          }
+          if (result.image) {
+            const decoded = atob(result.image.base64)
+            const bytes = new Uint8Array(decoded.length)
+            for (let i = 0; i < decoded.length; i++) bytes[i] = decoded.charCodeAt(i)
+            objectUrl = URL.createObjectURL(new Blob([bytes], { type: result.image.mime }))
+            setLoaded({
+              status: 'ready',
+              category: 'image',
+              imageUrl: objectUrl,
+              imageMime: result.image.mime,
+              imageSize: result.size ?? bytes.length,
+              legacyMode: true
+            })
+            return
+          }
+          if (result.code === 'binary') {
+            setLoaded({ status: 'error', error: '此二进制文件不支持预览。', category: 'binary', legacyMode: true })
+            return
+          }
+          const cat = classifyPreviewFile(activePath, undefined, false)
+          setLoaded({
+            status: 'ready',
+            category: cat,
+            textContent: result.content ?? '',
+            legacyMode: true
+          })
+          return
+        }
+
+        if (!meta.ok) {
+          setLoaded({ status: 'error', error: meta.error || '读取失败', category: classifyPreviewFile(activePath) })
+          return
+        }
+        const category = meta.category ?? classifyPreviewFile(activePath, meta.mime, meta.isBinary)
+        setViewMode(defaultViewMode(category))
+        const baseLoaded: LoadedState = {
+          status: 'ready',
+          meta,
+          category,
+          imageUrl: (category === 'image' || category === 'svg') ? meta.url : undefined,
+          imageMime: meta.mime,
+          imageSize: meta.size
+        }
+
+        // 若当前分类需要读取文本内容，或没有静态 URL 兜底
+        if (needsTextRead(category, defaultViewMode(category)) || (!meta.url && category !== 'binary')) {
+          const read = await workspaceReadFile(workdir, activePath)
+          if (cancelled) return
+          if (read.ok && read.image) {
+            const decoded = atob(read.image.base64)
+            const bytes = new Uint8Array(decoded.length)
+            for (let i = 0; i < decoded.length; i++) bytes[i] = decoded.charCodeAt(i)
+            objectUrl = URL.createObjectURL(new Blob([bytes], { type: read.image.mime }))
+            baseLoaded.imageUrl = objectUrl
+            baseLoaded.imageMime = read.image.mime
+            baseLoaded.imageSize = read.size ?? bytes.length
+          } else if (read.ok && read.content !== undefined) {
+            baseLoaded.textContent = read.content
+          } else if (!read.ok) {
+            baseLoaded.textError = read.error || '读取文本失败'
+          }
+        }
+        setLoaded(baseLoaded)
+      } catch (cause) {
+        if (!cancelled) {
+          setLoaded({ status: 'error', error: cause instanceof Error ? cause.message : '读取失败', category: classifyPreviewFile(activePath) })
+        }
+      }
+    })()
+
+    return () => {
+      cancelled = true
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [workdir, activePath, version])
+
+  // 2. 用户切换到「源码」或「沙箱运行」时若尚未读文本，按需补拉
+  useEffect(() => {
+    if (loaded.status !== 'ready') return
+    if (loaded.textContent !== undefined || loaded.textError) return
+    if (!needsTextRead(loaded.category, viewMode)) return
+    let cancelled = false
+    void workspaceReadFile(workdir, activePath).then((res) => {
+      if (cancelled) return
+      if (res.ok && res.content !== undefined) {
+        setLoaded((prev) => ({ ...prev, textContent: res.content }))
+      } else {
+        setLoaded((prev) => ({ ...prev, textError: res.error || '无法读取源码' }))
+      }
+    }).catch((cause: unknown) => {
+      if (!cancelled) {
+        setLoaded((prev) => ({ ...prev, textError: cause instanceof Error ? cause.message : '读取失败' }))
+      }
+    })
+    return () => { cancelled = true }
+  }, [loaded.status, loaded.category, loaded.textContent, loaded.textError, viewMode, workdir, activePath])
+
+  // 3. JSX / TSX 切换到「沙箱运行」或旧模式 HTML 时按需离线编译
+  useEffect(() => {
+    if (loaded.status !== 'ready') return
+    const isJsxSandbox = loaded.category === 'jsx' && viewMode === 'preview'
+    const isHtmlWithoutUrl = loaded.category === 'html' && viewMode === 'preview' && !loaded.meta?.url
+    if (!isJsxSandbox && !isHtmlWithoutUrl) return
+    if (loaded.textContent === undefined) return
+    let cancelled = false
+    setSandboxState({ status: 'compiling' })
+    const ext = extOfPath(activePath)
+    const kind = loaded.category === 'html' ? 'html' : (ext === 'tsx' ? 'tsx' : 'jsx')
+    void compileAndRegisterSandbox({
+      code: loaded.textContent,
+      kind,
+      title: activePath.split('/').pop() || activePath,
+      workdir
+    }).then((res) => {
+      if (cancelled) return
+      if (res.ok && res.url) {
+        setSandboxState({ status: 'ready', url: res.url, durationMs: res.durationMs })
+      } else {
+        setSandboxState({ status: 'error', error: res.error || '编译失败' })
+      }
+    })
+    return () => { cancelled = true }
+  }, [loaded.status, loaded.category, loaded.meta?.url, loaded.textContent, viewMode, activePath, workdir, version])
+
+  // 4. 轻量监听当前预览文件的磁盘改动
+  useEffect(() => {
+    let active = true
+    let watchId: string | undefined
+    const off = onWorkspaceFileChanged((event) => {
+      if (!active || !watchId || event.watchId !== watchId) return
+      setChangedNotice(true)
+    })
+    void workspacePreviewWatch(workdir, activePath).then((res) => {
+      if (!active) {
+        if (res.watchId) void workspacePreviewUnwatch(res.watchId)
+        return
+      }
+      if (res.ok && res.watchId) watchId = res.watchId
+    })
+    return () => {
+      active = false
+      off()
+      if (watchId) void workspacePreviewUnwatch(watchId)
+    }
+  }, [workdir, activePath])
+
+  const refresh = useCallback(() => {
+    setChangedNotice(false)
+    setVersion((v) => v + 1)
+  }, [])
+
+  const reveal = useCallback(() => {
+    void workspaceRevealFile(workdir, activePath).then((res) => {
+      if (!res.ok && res.error) ui.toast.error(res.error)
+    })
+  }, [workdir, activePath])
+
+  const openExternal = useCallback(() => {
+    void workspaceOpenExternalFile(workdir, activePath).then((res) => {
+      if (!res.ok && res.error) ui.toast.error(res.error)
+    })
+  }, [workdir, activePath])
+
+  const popoutUrl = devServerMode
+    ? devServerUrl
+    : loaded.category === 'html'
+      ? (loaded.meta?.url ?? sandboxState.url)
+      : loaded.category === 'jsx' && viewMode === 'preview'
+        ? sandboxState.url
+        : loaded.category === 'pdf'
+          ? loaded.meta?.url
+          : undefined
+
+  const popout = useCallback(() => {
+    if (!popoutUrl) return
+    const host = (window as unknown as { agentdeck?: AgentDeckApi }).agentdeck
+    if (!host?.openWebPreview) { ui.toast.error('独立窗口暂不可用'); return }
+    void host.openWebPreview(popoutUrl).catch(() => ui.toast.error('弹出独立窗口失败'))
+  }, [popoutUrl])
+
+  const ext = loaded.meta?.ext ?? extOfPath(activePath)
+  const category = loaded.category
+  const modes = devServerMode ? undefined : modeOptionsFor(category)
+  const effectiveMode = devServerMode ? 'dev' : viewMode
+  const showDevServerButton = !loaded.legacyMode && (category === 'html' || category === 'jsx' || category === 'code')
+
+  const handleModeChange = (next: string) => {
+    if (next === 'dev') {
+      setDevServerMode(true)
+      return
+    }
+    setDevServerMode(false)
+    setViewMode(next === 'source' ? 'source' : 'preview')
   }
-  const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    if (preview.kind !== 'image' || event.ctrlKey || event.metaKey || event.altKey || event.nativeEvent.isComposing) return
-    if (event.key === '+' || event.key === '=') { event.preventDefault(); adjust(1.25) }
-    if (event.key === '-') { event.preventDefault(); adjust(0.8) }
-    if (event.key === '0') { event.preventDefault(); setZoom(null) }
-  }
-  return <section className="workspace-preview" aria-label={`${path} 只读预览`} onKeyDown={onKeyDown}>
-    <header className="workspace-preview-bar">
-      <span className="workspace-preview-path" title={`${workdir}/${path}`}>{reclaimed ? '主仓库 · ' : ''}{path}</span>
-      {preview.kind === 'image' && <div className="workspace-preview-controls">
-        <button type="button" onClick={() => adjust(0.8)} aria-label="缩小图片">−</button>
-        <button type="button" aria-label="原始尺寸" title="恢复原始尺寸" onClick={() => setZoom(1)}>{zoom === null ? '原图' : `${Math.round(zoom * 100)}%`}</button>
-        <button type="button" onClick={() => adjust(1.25)} aria-label="放大图片">+</button>
-        <button type="button" aria-pressed={zoom === null} onClick={() => setZoom(null)}>适应</button>
-      </div>}
-      <button type="button" onClick={refresh} title="重新读取文件">刷新</button>
-    </header>
-    {preview.kind === 'loading' && <div className="workspace-preview-message" role="status">正在读取…</div>}
-    {preview.kind === 'error' && <div className="workspace-preview-message" role="alert">{preview.message} <button type="button" onClick={refresh}>重试</button></div>}
-    {preview.kind === 'text' && <CodeViewer file={path} content={preview.content} initialLine={line} />}
-    {preview.kind === 'image' && <>
-      <div className="workspace-preview-canvas" tabIndex={0} aria-label="图片预览，使用加减键缩放，0 适应">
-        <img ref={imageRef} src={preview.url} alt={path} style={zoom === null ? undefined : { width: dimensions ? dimensions.width * zoom : undefined, maxWidth: 'none', maxHeight: 'none' }} onLoad={(event) => setDimensions({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })} onError={() => { URL.revokeObjectURL(preview.url); setPreview({ kind: 'error', message: '图片无法解码。' }) }} />
-      </div>
-      <footer className="workspace-preview-status"><span>{preview.mime.slice(6).toUpperCase()}{dimensions ? ` · ${dimensions.width} × ${dimensions.height}` : ''}</span><span>{(preview.size / 1024).toFixed(1)} KB</span></footer>
-    </>}
-  </section>
+
+  return (
+    <section className="workspace-preview" aria-label={`${activePath} 只读预览`}>
+      <PreviewHeader
+        badge={devServerMode ? 'DEV SERVER' : previewCategoryLabel(category, ext)}
+        tone={devServerMode ? 'web' : toneFor(category)}
+        pathLabel={activePath}
+        pathTitle={`${workdir}/${activePath}`}
+        reclaimed={reclaimed}
+        modes={modes}
+        activeMode={effectiveMode}
+        onModeChange={handleModeChange}
+        changedNotice={changedNotice}
+        onRefresh={refresh}
+        onReveal={!loaded.legacyMode ? reveal : undefined}
+        onOpenExternal={!loaded.legacyMode ? openExternal : undefined}
+        onPopout={popoutUrl ? popout : undefined}
+        fullscreen={fullscreen}
+        onToggleFullscreen={onToggleFullscreen}
+        onToggleDevServer={showDevServerButton ? () => setDevServerMode((v) => !v) : undefined}
+        devServerRunning={Boolean(devServerUrl)}
+      />
+
+      {devServerMode ? (
+        <DevServerPreviewPane workdir={workdir} onUrlReady={(u) => setDevServerUrl(u)} />
+      ) : loaded.status === 'loading' ? (
+        <div className="workspace-preview-message" role="status">正在读取…</div>
+      ) : loaded.status === 'error' ? (
+        <div className="workspace-preview-message" role="alert">
+          {loaded.error} <button type="button" onClick={refresh}>重试</button>
+        </div>
+      ) : category === 'binary' ? (
+        <BinaryInfoPane
+          name={loaded.meta?.name ?? (activePath.split('/').pop() || activePath)}
+          path={activePath}
+          ext={ext}
+          mime={loaded.meta?.mime}
+          size={loaded.meta?.size}
+          mtimeMs={loaded.meta?.mtimeMs}
+          onOpenExternal={!loaded.legacyMode ? openExternal : undefined}
+          onReveal={!loaded.legacyMode ? reveal : undefined}
+        />
+      ) : viewMode === 'source' ? (
+        loaded.textError ? (
+          <div className="workspace-preview-message" role="alert">{loaded.textError}</div>
+        ) : loaded.textContent === undefined ? (
+          <div className="workspace-preview-message" role="status">正在加载源码…</div>
+        ) : (
+          <CodeViewer file={activePath} content={loaded.textContent} initialLine={line} />
+        )
+      ) : category === 'html' ? (
+        loaded.meta?.url ? (
+          <WebPreviewPane
+            url={loaded.meta.url}
+            title={activePath}
+            reloadKey={version}
+            statusLeft="本地静态预览服务（127.0.0.1）· 支持相对资源与 ES Module"
+            statusRight={formatFileSize(loaded.meta.size)}
+          />
+        ) : sandboxState.status === 'ready' && sandboxState.url ? (
+          <WebPreviewPane
+            url={sandboxState.url}
+            title={activePath}
+            reloadKey={version}
+            statusLeft="沙箱渲染模式"
+            statusRight={formatFileSize(loaded.textContent?.length)}
+          />
+        ) : (
+          <CodeViewer file={activePath} content={loaded.textContent ?? ''} initialLine={line} />
+        )
+      ) : category === 'jsx' ? (
+        sandboxState.status === 'compiling' || sandboxState.status === 'idle' ? (
+          <div className="workspace-preview-message" role="status">正在离线编译组件沙箱…</div>
+        ) : sandboxState.status === 'error' || !sandboxState.url ? (
+          <div className="workspace-preview-message" role="alert">
+            <div>单文件沙箱编译失败：{sandboxState.error}</div>
+            <div className="pv-inline-actions">
+              <button type="button" onClick={() => setDevServerMode(true)}>改用项目 Dev Server</button>
+              <button type="button" onClick={() => setViewMode('source')}>返回源码</button>
+            </div>
+          </div>
+        ) : (
+          <WebPreviewPane
+            url={sandboxState.url}
+            title={activePath}
+            reloadKey={version}
+            statusLeft={`离线 React 18 沙箱${sandboxState.durationMs != null ? ` · 编译 ${sandboxState.durationMs} ms` : ''}`}
+            statusRight="若依赖工程模块可切「Dev Server」"
+          />
+        )
+      ) : (category === 'image' || category === 'svg') && loaded.imageUrl ? (
+        <ImageLightbox
+          src={loaded.imageUrl}
+          alt={activePath}
+          mime={loaded.imageMime || (category === 'svg' ? 'image/svg+xml' : 'image/png')}
+          size={loaded.imageSize ?? loaded.meta?.size}
+          siblings={loaded.meta?.siblingImages}
+          currentPath={activePath}
+          onSelectSibling={(nextPath) => setActivePath(nextPath)}
+        />
+      ) : category === 'markdown' ? (
+        loaded.textError ? (
+          <div className="workspace-preview-message" role="alert">{loaded.textError}</div>
+        ) : (
+          <MarkdownPreviewPane
+            content={loaded.textContent ?? ''}
+            filePath={activePath}
+            baseUrl={loaded.meta?.baseUrl}
+            size={loaded.meta?.size ?? loaded.textContent?.length}
+          />
+        )
+      ) : category === 'pdf' && loaded.meta?.url ? (
+        <PdfPreviewPane url={loaded.meta.url} title={activePath} size={loaded.meta.size} />
+      ) : (category === 'video' || category === 'audio') && loaded.meta?.url ? (
+        <MediaPreviewPane
+          kind={category}
+          url={loaded.meta.url}
+          name={loaded.meta.name}
+          mime={loaded.meta.mime}
+          size={loaded.meta.size}
+        />
+      ) : category === 'csv' ? (
+        loaded.textError ? (
+          <div className="workspace-preview-message" role="alert">{loaded.textError}</div>
+        ) : (
+          <CsvTablePane
+            content={loaded.textContent ?? ''}
+            isTsv={ext === 'tsv'}
+            size={loaded.meta?.size ?? loaded.textContent?.length}
+          />
+        )
+      ) : category === 'json' ? (
+        loaded.textError ? (
+          <div className="workspace-preview-message" role="alert">{loaded.textError}</div>
+        ) : (
+          <JsonTreePane
+            content={loaded.textContent ?? ''}
+            isJsonl={ext === 'jsonl'}
+            size={loaded.meta?.size ?? loaded.textContent?.length}
+          />
+        )
+      ) : category === 'docx' && loaded.meta?.url ? (
+        <DocxPreviewPane url={loaded.meta.url} size={loaded.meta.size} />
+      ) : category === 'xlsx' && loaded.meta?.url ? (
+        <XlsxPreviewPane url={loaded.meta.url} size={loaded.meta.size} />
+      ) : (
+        <CodeViewer file={activePath} content={loaded.textContent ?? ''} initialLine={line} />
+      )}
+    </section>
+  )
 }

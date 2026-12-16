@@ -30,7 +30,7 @@ import type {
   SkillsFromUrlResult,
   SkillsShEntry
 } from '../shared/extensions'
-import type { AgentDeckApi, AgentInfo, AgentModelCatalog, AgentRevisionRecord, FamilyNoteAddInput, FamilyNoteDeleteInput, FamilyNoteMutationResult, FamilyNotesListResult, FamilyNotesSnapshot, FamilyNoteToggleLockInput, FamilyNoteUpdateInput, FileDiffResult, GoalCheckpointInput, GoalCreateInput, IpcResult, IssueForkInput, IssueForkResult, IssueTransferInput, IssueTransferPreview, IssueTransferResult, MeetingCreateInput, PendingFollowUpAddInput, PendingFollowUpAddResult, PermissionRequest, PresetInfo, RuleScope, SendFollowUpNowInput, SendFollowUpNowResult, SidecarSnapshot, TaskCreateInput, TaskMergeToBaseResult, UpdateChannel, UpdateStateSnapshot, WorkerReviewRecord, WorkerReviewSummary, WorktreePruneOptions, WorkspaceEntriesResult, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult } from '../shared/contracts'
+import type { AgentDeckApi, AgentInfo, AgentModelCatalog, AgentRevisionRecord, DevServerDetection, DevServerState, FamilyNoteAddInput, FamilyNoteDeleteInput, FamilyNoteMutationResult, FamilyNotesListResult, FamilyNotesSnapshot, FamilyNoteToggleLockInput, FamilyNoteUpdateInput, FileDiffResult, GoalCheckpointInput, GoalCreateInput, IpcResult, IssueForkInput, IssueForkResult, IssueTransferInput, IssueTransferPreview, IssueTransferResult, MeetingCreateInput, PendingFollowUpAddInput, PendingFollowUpAddResult, PermissionRequest, PresetInfo, RuleScope, SandboxRegisterInput, SandboxRegisterResult, SendFollowUpNowInput, SendFollowUpNowResult, SidecarSnapshot, TaskCreateInput, TaskMergeToBaseResult, UpdateChannel, UpdateStateSnapshot, WorkerReviewRecord, WorkerReviewSummary, WorktreePruneOptions, WorkspaceEntriesResult, WorkspaceFileChangedEvent, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput, WorkspacePreviewMeta, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult, WorkspaceWatchResult } from '../shared/contracts'
 import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, OAuthStatusResult, PresetProbeResult, QuotaWidgetState, SubscriptionAccountView, SubscriptionProvider } from '../shared/subscriptions'
 import type {
   GitAiCommitMsgInput,
@@ -295,6 +295,26 @@ const api: AgentDeckApi = {
     gitSummary: (dir: string): Promise<WorkspaceGitSummary> => invoke('workspace:gitSummary', dir),
     listEntries: (dir: string, subdir: string): Promise<WorkspaceEntriesResult> => invoke('workspace:listEntries', dir, subdir),
     readFile: (dir: string, file: string): Promise<WorkspaceFileRead> => invoke('workspace:readFile', dir, file),
+    previewMeta: (dir: string, file: string): Promise<WorkspacePreviewMeta> => invoke('workspace:previewMeta', dir, file),
+    registerSandbox: (input: SandboxRegisterInput): Promise<SandboxRegisterResult> => invoke('workspace:registerSandbox', input),
+    revealFile: (dir: string, file: string): Promise<IpcResult> => invoke('workspace:revealFile', dir, file),
+    openExternalFile: (dir: string, file: string): Promise<IpcResult> => invoke('workspace:openExternalFile', dir, file),
+    previewWatch: (dir: string, file: string): Promise<WorkspaceWatchResult> => invoke('workspace:previewWatch', dir, file),
+    previewUnwatch: (watchId: string): Promise<IpcResult> => invoke('workspace:previewUnwatch', watchId),
+    onFileChanged: (cb: (event: WorkspaceFileChangedEvent) => void): (() => void) => {
+      const listener = (_e: unknown, event: WorkspaceFileChangedEvent) => cb(event)
+      ipcRenderer.on('workspace:file-changed', listener)
+      return () => ipcRenderer.removeListener('workspace:file-changed', listener)
+    },
+    devServerDetect: (dir: string): Promise<DevServerDetection> => invoke('workspace:devServerDetect', dir),
+    devServerStatus: (dir: string): Promise<DevServerState> => invoke('workspace:devServerStatus', dir),
+    devServerStart: (dir: string, script: string): Promise<DevServerState> => invoke('workspace:devServerStart', dir, script),
+    devServerStop: (dir: string): Promise<DevServerState> => invoke('workspace:devServerStop', dir),
+    onDevServerUpdated: (cb: (state: DevServerState) => void): (() => void) => {
+      const listener = (_e: unknown, state: DevServerState) => cb(state)
+      ipcRenderer.on('workspace:dev-server-updated', listener)
+      return () => ipcRenderer.removeListener('workspace:dev-server-updated', listener)
+    },
     memoryList: (dir: string): Promise<WorkspaceMemoryListResult> => invoke('workspace:memoryList', dir),
     memoryUpsert: (dir: string, input: WorkspaceMemoryUpsertInput): Promise<WorkspaceMemoryMutationResult> => invoke('workspace:memoryUpsert', dir, input),
     memoryDelete: (dir: string, id: string): Promise<WorkspaceMemoryMutationResult> => invoke('workspace:memoryDelete', dir, id),

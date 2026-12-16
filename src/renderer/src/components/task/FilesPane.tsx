@@ -1,8 +1,20 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { ChevronDown, ChevronRight, FileText, FolderOpen, Folder, RefreshCw } from 'lucide-react'
+import { ChevronDown, ChevronRight, FileCode2, FileSpreadsheet, FileText, Film, Folder, FolderOpen, Globe2, Image as ImageIcon, Music, RefreshCw } from 'lucide-react'
+import { classifyPreviewFile } from '../../../../shared/preview'
 import { workspaceListEntries } from '../../api'
 import { openWorkspacePreview } from '../../ui/openWorkspacePreview'
 import type { WorkspaceEntry } from '../../../../shared/contracts'
+
+function entryFileIcon(name: string) {
+  const cat = classifyPreviewFile(name)
+  if (cat === 'html') return <Globe2 size={13} aria-hidden="true" />
+  if (cat === 'image' || cat === 'svg') return <ImageIcon size={13} aria-hidden="true" />
+  if (cat === 'video') return <Film size={13} aria-hidden="true" />
+  if (cat === 'audio') return <Music size={13} aria-hidden="true" />
+  if (cat === 'csv' || cat === 'xlsx') return <FileSpreadsheet size={13} aria-hidden="true" />
+  if (cat === 'code' || cat === 'jsx' || cat === 'json') return <FileCode2 size={13} aria-hidden="true" />
+  return <FileText size={13} aria-hidden="true" />
+}
 
 export const FilesPane = memo(function FilesPane({ taskId, workdir, dockRootId, onPreview }: { taskId: string; workdir: string; dockRootId?: string; onPreview?: () => void }) {
   const [cache, setCache] = useState(new Map<string, WorkspaceEntry[]>())
@@ -65,7 +77,7 @@ export const FilesPane = memo(function FilesPane({ taskId, workdir, dockRootId, 
             : renderDir(prefix + entry.name, depth + 1))}
         </div>
       : <button type="button" key={entry.name} className="files-row files-file" style={{ paddingLeft: 8 + depth * 14 + 16 }} title={`${prefix}${entry.name}`} onClick={() => { openWorkspacePreview({ taskId, workdir, path: prefix + entry.name, dockRootId }); onPreview?.() }}>
-          <FileText size={13} aria-hidden="true" /><span className="files-name">{entry.name}</span>
+          {entryFileIcon(entry.name)}<span className="files-name">{entry.name}</span>
         </button>)
   }
   const rootEntries = cache.get('')

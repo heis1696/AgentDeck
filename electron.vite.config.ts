@@ -13,6 +13,10 @@ export default defineConfig({
           const file = resolve(__dirname, 'src/main/billing-native.cjs')
           this.addWatchFile(file)
           this.emitFile({ type: 'asset', fileName: 'billing-native.cjs', source: readFileSync(file) })
+          const reactUmd = resolve(__dirname, 'node_modules/react/umd/react.production.min.js')
+          const reactDomUmd = resolve(__dirname, 'node_modules/react-dom/umd/react-dom.production.min.js')
+          this.emitFile({ type: 'asset', fileName: 'preview-vendor/react.production.min.js', source: readFileSync(reactUmd) })
+          this.emitFile({ type: 'asset', fileName: 'preview-vendor/react-dom.production.min.js', source: readFileSync(reactDomUmd) })
         } }],
         input: {
           index: resolve(__dirname, 'src/main/index.ts'),

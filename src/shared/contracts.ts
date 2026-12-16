@@ -7,6 +7,15 @@ import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, OAuthSta
 import type { WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput } from './workspace-memory'
 import type { RuleScope, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult } from './workspace-rules'
 import type { AgentRevisionRecord, WorkerReviewRecord, WorkerReviewSummary } from './team-evolution'
+import type {
+  DevServerDetection,
+  DevServerState,
+  SandboxRegisterInput,
+  SandboxRegisterResult,
+  WorkspaceFileChangedEvent,
+  WorkspacePreviewMeta,
+  WorkspaceWatchResult
+} from './preview'
 import type { InnerCouncilRecord } from './inner-council'
 import type { ConsultConfirmResolution, ConsultRecord, PendingConsultBatch } from './consult'
 import type {
@@ -67,6 +76,17 @@ export type {
   WorkerReviewRecord,
   WorkerReviewSummary
 } from './team-evolution'
+export type {
+  DevServerDetection,
+  DevServerScriptInfo,
+  DevServerState,
+  PreviewCategory,
+  SandboxRegisterInput,
+  SandboxRegisterResult,
+  WorkspaceFileChangedEvent,
+  WorkspacePreviewMeta,
+  WorkspaceWatchResult
+} from './preview'
 export type {
   MemoryActor,
   MemoryCategory,
@@ -677,6 +697,24 @@ export interface AgentDeckApi {
     listEntries: (dir: string, subdir: string) => Promise<WorkspaceEntriesResult>
     /** 读文件（文件浏览 tab）：相对路径、realpath 防越界、512KB 上限、二进制拒绝 */
     readFile: (dir: string, path: string) => Promise<WorkspaceFileRead>
+    /** 桌面级全类型文件预览元数据与本地 127.0.0.1 流式预览 URL */
+    previewMeta?: (dir: string, path: string) => Promise<WorkspacePreviewMeta>
+    /** 注册独立沙箱 HTML（HTML / JSX / TSX 单文件预览） */
+    registerSandbox?: (input: SandboxRegisterInput) => Promise<SandboxRegisterResult>
+    /** 在系统文件管理器中定位工作区文件 */
+    revealFile?: (dir: string, path: string) => Promise<IpcResult>
+    /** 用系统默认应用打开工作区文件（拦截可执行程序与脚本） */
+    openExternalFile?: (dir: string, path: string) => Promise<IpcResult>
+    /** 监听预览中文件的磁盘修改 */
+    previewWatch?: (dir: string, path: string) => Promise<WorkspaceWatchResult>
+    previewUnwatch?: (watchId: string) => Promise<IpcResult>
+    onFileChanged?: (cb: (event: WorkspaceFileChangedEvent) => void) => () => void
+    /** 前端工程 Dev Server 探测与受管启停 */
+    devServerDetect?: (dir: string) => Promise<DevServerDetection>
+    devServerStatus?: (dir: string) => Promise<DevServerState>
+    devServerStart?: (dir: string, script: string) => Promise<DevServerState>
+    devServerStop?: (dir: string) => Promise<DevServerState>
+    onDevServerUpdated?: (cb: (state: DevServerState) => void) => () => void
     /** 工作区避坑记忆：列表（含实时鲜度） */
     memoryList?: (dir: string) => Promise<WorkspaceMemoryListResult>
     /** 工作区避坑记忆：新建或更新 */

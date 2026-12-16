@@ -2,7 +2,7 @@ export type ChatResource =
   | { kind: 'web'; url: string }
   | { kind: 'file'; path: string; line?: number }
 
-const sourceFile = /(?:\.(?:[cm]?[jt]sx?|pyw?|rb|rs|go|java|kt|kts|swift|vue|svelte|php|html?|css|scss|less|sh|fish|zsh|bash|ps1|bat|cmd|c|cpp|cc|h|hpp|cs|fs|lua|r|dart|sql|mdx?|txt|log|jsonc?|jsonl|toml|properties|ya?ml|xml|ini|conf|cfg|csv|svg|png|jpe?g|webp|gif)|(?:^|\/)(?:Makefile|Dockerfile|LICENSE|README|\.gitignore))$/i
+const sourceFile = /(?:\.(?:[cm]?[jt]sx?|pyw?|rb|rs|go|java|kt|kts|swift|vue|svelte|php|html?|css|scss|less|sh|fish|zsh|bash|ps1|bat|cmd|c|cpp|cc|h|hpp|cs|fs|lua|r|dart|sql|mdx?|txt|log|jsonc?|jsonl|toml|properties|ya?ml|xml|ini|conf|cfg|csv|tsv|svg|png|jpe?g|webp|gif|bmp|ico|avif|pdf|docx?|xlsx?|pptx?|mp4|m4v|webm|mov|ogv|mkv|mp3|wav|ogg|flac|m4a|aac|opus|zip|7z|tar|gz|wasm|sqlite|db)|(?:^|\/)(?:Makefile|Dockerfile|LICENSE|README|\.gitignore))$/i
 const locationSuffix = /(?::(\d+)(?::\d+)?|#L(\d+)(?:C\d+)?(?:-L?\d+)?)$/i
 const webAddress = /^https?:\/\//i
 

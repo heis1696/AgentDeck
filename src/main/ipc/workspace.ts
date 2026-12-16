@@ -1,9 +1,17 @@
 // 工作区通道：派单前「看清目录现在长什么样」的只读探测。
 // 权限边界与 dialog:pick-dir / shell:open 同级——目录都来自用户选择或任务绑定，不做任意遍历。
+import crypto from 'node:crypto'
 import fs from 'node:fs'
+import path from 'node:path'
 import { ipcMain, shell } from 'electron'
 import { workspaceGitSummary } from '../git'
-import { listWorkspaceEntries, readWorkspaceFile } from '../workspace-listing'
+import {
+  isBlockedExternalExec,
+  listWorkspaceEntries,
+  readWorkspaceFile,
+  resolveSafeWorkspaceFile,
+  statWorkspaceFile
+} from '../workspace-listing'
 import {
   deleteWorkspaceMemory,
   ensureWorkspaceMemoryDir,
@@ -20,17 +28,23 @@ import {
   upsertWorkspaceRule
 } from '../workspace-rules'
 import type {
+  DevServerDetection,
+  DevServerState,
   IpcResult,
   RuleScope,
+  SandboxRegisterInput,
+  SandboxRegisterResult,
   WorkspaceEntriesResult,
   WorkspaceFileRead,
   WorkspaceGitSummary,
   WorkspaceMemoryListResult,
   WorkspaceMemoryMutationResult,
   WorkspaceMemoryUpsertInput,
+  WorkspacePreviewMeta,
   WorkspaceRuleUpsertInput,
   WorkspaceRulesListResult,
-  WorkspaceRulesMutationResult
+  WorkspaceRulesMutationResult,
+  WorkspaceWatchResult
 } from '../../shared/contracts'
 import type { IpcContext } from './context'
 
@@ -54,7 +68,9 @@ function validBaseDir(dir: unknown): { ok: true; value: string } | { ok: false; 
   return { ok: true, value: target }
 }
 
-export function registerWorkspaceIpc(ctx: Pick<IpcContext, 'sharedDir'>) {
+export function registerWorkspaceIpc(
+  ctx: Pick<IpcContext, 'sharedDir' | 'previewServer' | 'devServerManager'>
+) {
   // 渲染契约：workspace:gitSummary(dir) —— 分支/领先落后/未提交计数（暂存/未暂存/未跟踪）/最近提交。
   //   非仓库 → ok:false code:'not-a-repo'（UI 灰态「非 git 仓库，可正常派单」，不报错）；
   //   目录不存在/不是目录/含空字节/超长 → bad-dir；git 探测失败 → git-failed。一律不 reject。
@@ -201,5 +217,173 @@ export function registerWorkspaceIpc(ctx: Pick<IpcContext, 'sharedDir'>) {
     if (!storageDir) return { ok: false, error: '无法解析规则存储目录' }
     const err = await shell.openPath(storageDir)
     return err ? { ok: false, error: err } : { ok: true }
+  })
+
+  // ── 桌面级全类型文件预览通道 ──────────────────────────────────────────────
+
+  ipcMain.handle('workspace:previewMeta', async (_e, dir: unknown, file: unknown): Promise<WorkspacePreviewMeta> => {
+    const base = validBaseDir(dir)
+    const fallback = typeof file === 'string' ? file : ''
+    const fallbackName = fallback.split(/[\\/]/).pop() || fallback
+    if (!base.ok) {
+      return { ok: false, code: 'bad-dir', error: `工作目录不可用：${base.reason}`, path: fallback, name: fallbackName, ext: '' }
+    }
+    if (typeof file !== 'string') {
+      return { ok: false, code: 'bad-path', error: '文件路径必须是字符串', path: '', name: '', ext: '' }
+    }
+    const meta = statWorkspaceFile(base.value, file)
+    if (!meta.ok) return meta
+    if (ctx.previewServer) {
+      try {
+        const urls = await ctx.previewServer.urlForFile(base.value, meta.path)
+        meta.url = urls.url
+        meta.baseUrl = urls.baseUrl
+      } catch { /* 本地静态服务不可用时回退 IPC 读取 */ }
+    }
+    return meta
+  })
+
+  ipcMain.handle('workspace:registerSandbox', async (_e, input: unknown): Promise<SandboxRegisterResult> => {
+    if (!ctx.previewServer) return { ok: false, error: '本地预览服务不可用' }
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      return { ok: false, error: '沙箱输入参数无效' }
+    }
+    const candidate = input as SandboxRegisterInput
+    let safeWorkdir: string | undefined
+    if (typeof candidate.workdir === 'string' && candidate.workdir.trim()) {
+      const checked = validBaseDir(candidate.workdir)
+      if (checked.ok) safeWorkdir = checked.value
+    }
+    return ctx.previewServer.registerSandbox({
+      html: candidate.html,
+      workdir: safeWorkdir,
+      vendor: candidate.vendor
+    })
+  })
+
+  ipcMain.handle('workspace:revealFile', (_e, dir: unknown, file: unknown): IpcResult => {
+    const base = validBaseDir(dir)
+    if (!base.ok) return { ok: false, error: `工作目录不可用：${base.reason}` }
+    if (typeof file !== 'string') return { ok: false, error: '文件路径必须是字符串' }
+    const resolved = resolveSafeWorkspaceFile(base.value, file)
+    if (!resolved.ok) return { ok: false, error: resolved.error }
+    shell.showItemInFolder(resolved.real)
+    return { ok: true }
+  })
+
+  ipcMain.handle('workspace:openExternalFile', async (_e, dir: unknown, file: unknown): Promise<IpcResult> => {
+    const base = validBaseDir(dir)
+    if (!base.ok) return { ok: false, error: `工作目录不可用：${base.reason}` }
+    if (typeof file !== 'string') return { ok: false, error: '文件路径必须是字符串' }
+    const resolved = resolveSafeWorkspaceFile(base.value, file)
+    if (!resolved.ok) return { ok: false, error: resolved.error }
+    if (isBlockedExternalExec(resolved.rel)) {
+      return { ok: false, error: '安全拦截：不允许直接执行可执行程序或脚本，请使用「在文件夹中定位」' }
+    }
+    const err = await shell.openPath(resolved.real)
+    return err ? { ok: false, error: err } : { ok: true }
+  })
+
+  // ── 轻量文件变更监听（预览中文件被 Agent 修改时自动提示/刷新） ───────────
+  const MAX_WATCHERS = 32
+  const watchers = new Map<string, { close: () => void }>()
+  ipcMain.handle('workspace:previewWatch', (event, dir: unknown, file: unknown): WorkspaceWatchResult => {
+    const base = validBaseDir(dir)
+    if (!base.ok) return { ok: false, error: `工作目录不可用：${base.reason}` }
+    if (typeof file !== 'string') return { ok: false, error: '文件路径必须是字符串' }
+    const resolved = resolveSafeWorkspaceFile(base.value, file)
+    if (!resolved.ok) return { ok: false, error: resolved.error }
+    if (watchers.size >= MAX_WATCHERS) {
+      const oldestKey = watchers.keys().next().value
+      if (oldestKey) {
+        watchers.get(oldestKey)?.close()
+        watchers.delete(oldestKey)
+      }
+    }
+    const watchId = `pw_${crypto.randomBytes(8).toString('hex')}`
+    const targetDir = path.dirname(resolved.real)
+    const targetBase = path.basename(resolved.real)
+    const sender = event.sender
+    let timer: NodeJS.Timeout | undefined
+    let lastMtime = resolved.stat.mtimeMs
+    let closed = false
+    let watcher: fs.FSWatcher
+    const cleanup = () => {
+      if (closed) return
+      closed = true
+      if (timer) { clearTimeout(timer); timer = undefined }
+      try { watcher?.close() } catch { /* ignore */ }
+      watchers.delete(watchId)
+    }
+    try {
+      watcher = fs.watch(targetDir, { persistent: false }, (_ev, changedName) => {
+        if (closed) return
+        if (changedName && (process.platform === 'win32'
+          ? String(changedName).toLowerCase() !== targetBase.toLowerCase()
+          : String(changedName) !== targetBase)) {
+          return
+        }
+        if (timer) clearTimeout(timer)
+        timer = setTimeout(() => {
+          timer = undefined
+          if (closed || sender.isDestroyed()) { cleanup(); return }
+          try {
+            const st = fs.statSync(resolved.real)
+            if (st.mtimeMs !== lastMtime) {
+              lastMtime = st.mtimeMs
+              sender.send('workspace:file-changed', {
+                watchId,
+                workdir: base.value,
+                path: resolved.rel,
+                mtimeMs: st.mtimeMs
+              })
+            }
+          } catch { /* 文件可能正在原子替换或已删除 */ }
+        }, 250)
+      })
+      watcher.on('error', cleanup)
+      sender.once('destroyed', cleanup)
+      watchers.set(watchId, { close: cleanup })
+      return { ok: true, watchId }
+    } catch (cause) {
+      return { ok: false, error: cause instanceof Error ? cause.message : String(cause) }
+    }
+  })
+
+  ipcMain.handle('workspace:previewUnwatch', (_e, watchId: unknown): IpcResult => {
+    if (typeof watchId !== 'string' || !watchId) return { ok: true }
+    watchers.get(watchId)?.close()
+    watchers.delete(watchId)
+    return { ok: true }
+  })
+
+  // ── 前端工程 Dev Server 受管通道（需用户显式点击确认启动） ───────────────
+  ipcMain.handle('workspace:devServerDetect', (_e, dir: unknown): DevServerDetection => {
+    const base = validBaseDir(dir)
+    if (!base.ok) return { ok: false, hasPackageJson: false, packageManager: 'npm', scripts: [], error: `工作目录不可用：${base.reason}` }
+    if (!ctx.devServerManager) return { ok: false, hasPackageJson: false, packageManager: 'npm', scripts: [], error: 'Dev Server 管理器不可用' }
+    return ctx.devServerManager.detect(base.value)
+  })
+
+  ipcMain.handle('workspace:devServerStatus', (_e, dir: unknown): DevServerState => {
+    const base = validBaseDir(dir)
+    if (!base.ok) return { workdir: String(dir ?? ''), status: 'idle', logs: [] }
+    if (!ctx.devServerManager) return { workdir: base.value, status: 'idle', logs: [] }
+    return ctx.devServerManager.status(base.value)
+  })
+
+  ipcMain.handle('workspace:devServerStart', async (_e, dir: unknown, script: unknown): Promise<DevServerState> => {
+    const base = validBaseDir(dir)
+    if (!base.ok) throw new Error(`工作目录不可用：${base.reason}`)
+    if (typeof script !== 'string' || !script.trim()) throw new Error('请指定要运行的脚本名称')
+    if (!ctx.devServerManager) throw new Error('Dev Server 管理器不可用')
+    return ctx.devServerManager.start(base.value, script.trim())
+  })
+
+  ipcMain.handle('workspace:devServerStop', async (_e, dir: unknown): Promise<DevServerState> => {
+    const base = validBaseDir(dir)
+    if (!base.ok) return { workdir: String(dir ?? ''), status: 'idle', logs: [] }
+    if (!ctx.devServerManager) return { workdir: base.value, status: 'idle', logs: [] }
+    return ctx.devServerManager.stop(base.value)
   })
 }

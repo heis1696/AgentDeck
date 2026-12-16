@@ -67,6 +67,8 @@ import { registerElectronNetFetch } from './net-fetch'
 import type { SubscriptionManager } from './subscriptions'
 import { createElectronQuotaWidget, type QuotaWidgetController } from './quota-widget'
 import { DEFAULT_QUOTA_WIDGET_SHORTCUT } from '../shared/subscriptions'
+import { PreviewStaticServer } from './preview-server'
+import { DevServerManager } from './dev-server-manager'
 
 let mainWindow: BrowserWindow | null = null
 let tray: Tray | null = null
@@ -92,6 +94,8 @@ let sidecarManager: SidecarManager
 let triageBroker: TriageBroker | null = null
 let subscriptionManager: SubscriptionManager | null = null
 let quotaWidget: QuotaWidgetController | null = null
+let previewServer: PreviewStaticServer | null = null
+let devServerManager: DevServerManager | null = null
 let automationTimer: NodeJS.Timeout | undefined
 let worktreeMaintenanceTimer: NodeJS.Timeout | undefined
 let hotUpdater: HotUpdater
@@ -1251,8 +1255,18 @@ const initMain = async (): Promise<void> => {
     gitWorkbench.onOutput(entry => mainWindow?.webContents.send('git-ui:output', entry))
     gitWorkbench.onChanged(event => mainWindow?.webContents.send('git-ui:changed', event))
     gitWorkbench.onFetchAllProgress(event => mainWindow?.webContents.send('git-ui:fetch-all-progress', event))
+    previewServer = new PreviewStaticServer()
+    devServerManager = new DevServerManager({
+      onUpdate: (state) => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('workspace:dev-server-updated', state)
+        }
+      }
+    })
     registerIpcHandlers({
       gitWorkbench,
+      previewServer,
+      devServerManager,
       rememberPickedWorkspace,
       getWindow: () => mainWindow,
       get settings() { return settings },
@@ -1380,6 +1394,10 @@ app.on('before-quit', (event) => {
     subscriptionManager = null
     try { quotaWidget?.dispose() } catch { /* 清理失败不阻断退出 */ }
     quotaWidget = null
+    try { await devServerManager?.dispose() } catch { /* 清理失败不阻断退出 */ }
+    devServerManager = null
+    try { await previewServer?.dispose() } catch { /* 清理失败不阻断退出 */ }
+    previewServer = null
     await sidecarManager?.stop()
     store?.flush()
   })().finally(() => {

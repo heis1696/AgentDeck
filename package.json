@@ -162,7 +162,9 @@
     "ship": "node scripts/ship.mjs",
     "smoke:hot-feed": "node scripts/smoke-hot-feed.mjs",
     "smoke:turn-window": "node scripts/smoke-turn-window.mjs",
-    "smoke:chat": "node scripts/smoke-markdown.mjs && node scripts/smoke-turn-window.mjs && node scripts/smoke-ui-chat-composer.mjs && node scripts/smoke-workspace-preview.mjs && node scripts/smoke-workspace-preview-ui.mjs && node scripts/smoke-chat-studio.mjs && node scripts/smoke-web-preview.mjs",
+    "smoke:preview-server": "node scripts/smoke-preview-server.mjs",
+    "smoke:desktop-preview-ui": "node scripts/smoke-desktop-preview-ui.mjs",
+    "smoke:chat": "node scripts/smoke-markdown.mjs && node scripts/smoke-turn-window.mjs && node scripts/smoke-ui-chat-composer.mjs && node scripts/smoke-workspace-preview.mjs && node scripts/smoke-workspace-preview-ui.mjs && node scripts/smoke-preview-server.mjs && node scripts/smoke-desktop-preview-ui.mjs && node scripts/smoke-chat-studio.mjs && node scripts/smoke-web-preview.mjs",
     "smoke:workspace-git": "node scripts/smoke-workspace-git.mjs",
     "smoke:workspace-files": "node scripts/smoke-workspace-files.mjs",
     "smoke:usage-subscriptions": "node scripts/smoke-usage-subscriptions.mjs",
@@ -194,10 +196,13 @@
   },
   "dependencies": {
     "lucide-react": "^1.37.0",
+    "mammoth": "^1.13.1",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-markdown": "^10.1.0",
+    "read-excel-file": "^9.3.28",
     "remark-gfm": "^4.0.1",
-    "shiki": "^4.4.3"
+    "shiki": "^4.4.3",
+    "sucrase": "^3.35.1"
   }
 }

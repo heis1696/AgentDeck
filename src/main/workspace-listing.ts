@@ -3,6 +3,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { WorkspaceEntriesResult, WorkspaceFileRead } from '../shared/contracts'
+import { classifyPreviewFile, extOfPath, isImageExtension, type WorkspacePreviewMeta } from '../shared/preview'
+import { mimeForExt } from './preview-server'
 
 /** 单目录条目上限：超出置 truncated（补全面板照常工作，只是不无限列） */
 export const WORKSPACE_LISTING_CAP = 500
@@ -120,5 +122,141 @@ export function readWorkspaceFile(baseDir: string, relative: string): WorkspaceF
     return badRead('read-failed', cause instanceof Error ? cause.message : String(cause), rel)
   } finally {
     if (fd !== undefined) fs.closeSync(fd)
+  }
+}
+
+/** 禁止通过「系统默认应用打开」直接执行的可执行脚本/程序扩展名 */
+const BLOCKED_EXTERNAL_EXEC_EXTS = new Set([
+  'exe', 'bat', 'cmd', 'com', 'msi', 'msp', 'ps1', 'psm1', 'psd1',
+  'vbs', 'vbe', 'js', 'jse', 'wsf', 'wsh', 'scr', 'pif', 'lnk', 'hta',
+  'reg', 'cpl', 'dll', 'sys', 'sh', 'command', 'app', 'run', 'jar'
+])
+
+export function isBlockedExternalExec(filePath: string): boolean {
+  return BLOCKED_EXTERNAL_EXEC_EXTS.has(extOfPath(filePath))
+}
+
+export type SafeWorkspaceFileResult =
+  | { ok: true; rel: string; real: string; base: string; stat: fs.Stats }
+  | { ok: false; code: 'bad-path' | 'missing' | 'escapes-root'; error: string; rel: string }
+
+/** 校验并解析工作区内普通文件：拒绝绝对路径/空字节/..，经 realpath 双重确认不越出 baseDir */
+export function resolveSafeWorkspaceFile(baseDir: string, relative: string): SafeWorkspaceFileResult {
+  const rel = relative.trim().replace(/\\/g, '/')
+  if (rel.includes('\0')) return { ok: false, code: 'bad-path', error: '文件路径含空字节', rel }
+  if (path.isAbsolute(rel)) return { ok: false, code: 'bad-path', error: '文件路径必须是相对路径', rel }
+  const segments = rel.split('/').filter((segment) => segment.length > 0)
+  if (segments.some((segment) => segment === '..')) return { ok: false, code: 'bad-path', error: '文件路径不允许包含 ..', rel }
+  if (!segments.length) return { ok: false, code: 'bad-path', error: '文件路径为空', rel }
+  let base: string
+  try {
+    base = fs.realpathSync(fs.existsSync(baseDir) ? baseDir : path.resolve(baseDir))
+  } catch {
+    return { ok: false, code: 'missing', error: '工作区目录不可访问', rel }
+  }
+  const joined = path.resolve(base, ...segments)
+  let real: string
+  try {
+    real = fs.realpathSync(joined)
+  } catch {
+    return { ok: false, code: 'missing', error: '文件不存在或不可访问', rel }
+  }
+  const containment = path.relative(base, real)
+  if (containment.startsWith('..') || path.isAbsolute(containment)) {
+    return { ok: false, code: 'escapes-root', error: '文件越出工作区根目录', rel }
+  }
+  let stat: fs.Stats
+  try {
+    stat = fs.statSync(real)
+  } catch {
+    return { ok: false, code: 'missing', error: '文件不可访问', rel }
+  }
+  if (!stat.isFile()) return { ok: false, code: 'bad-path', error: '目标不是普通文件', rel }
+  return { ok: true, rel: segments.join('/'), real, base, stat }
+}
+
+const MAX_SIBLING_IMAGES = 200
+
+/** 轻量读取文件元数据与预览分类（不加载整文件到内存；供桌面全类型预览调度使用） */
+export function statWorkspaceFile(baseDir: string, relative: string): WorkspacePreviewMeta {
+  const resolved = resolveSafeWorkspaceFile(baseDir, relative)
+  const fallbackName = relative.trim().replace(/\\/g, '/').split('/').pop() || relative
+  if (!resolved.ok) {
+    return {
+      ok: false,
+      code: resolved.code,
+      error: resolved.error,
+      path: resolved.rel,
+      name: fallbackName,
+      ext: extOfPath(resolved.rel)
+    }
+  }
+  const { rel, real, stat } = resolved
+  const name = rel.split('/').pop() || rel
+  const ext = extOfPath(rel)
+  let sniffMime: string | undefined
+  let isBinary = false
+  let fd: number | undefined
+  try {
+    fd = fs.openSync(real, 'r')
+    const sampleSize = Math.min(BINARY_SNIFF, stat.size)
+    if (sampleSize > 0) {
+      const sample = Buffer.alloc(sampleSize)
+      const n = fs.readSync(fd, sample, 0, sampleSize, 0)
+      const h = sample.subarray(0, n)
+      sniffMime = h.length >= 8 && h.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])) ? 'image/png'
+        : h.length >= 3 && h[0] === 0xff && h[1] === 0xd8 && h[2] === 0xff ? 'image/jpeg'
+        : h.length >= 6 && (h.subarray(0, 6).toString('ascii') === 'GIF87a' || h.subarray(0, 6).toString('ascii') === 'GIF89a') ? 'image/gif'
+        : h.length >= 12 && h.subarray(0, 4).toString('ascii') === 'RIFF' && h.subarray(8, 12).toString('ascii') === 'WEBP' ? 'image/webp'
+        : h.length >= 5 && h.subarray(0, 5).toString('ascii') === '%PDF-' ? 'application/pdf'
+        : undefined
+      isBinary = h.includes(0)
+    }
+  } catch (cause) {
+    return {
+      ok: false,
+      code: 'read-failed',
+      error: cause instanceof Error ? cause.message : String(cause),
+      path: rel,
+      name,
+      ext
+    }
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd)
+  }
+
+  const category = classifyPreviewFile(rel, sniffMime, isBinary)
+  const mime = sniffMime ?? mimeForExt(ext)
+  let siblingImages: string[] | undefined
+  if (category === 'image' || category === 'svg') {
+    try {
+      const parentRel = rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : ''
+      const parentDir = path.dirname(real)
+      const dirents = fs.readdirSync(parentDir, { withFileTypes: true })
+      const imgs: string[] = []
+      for (const d of dirents) {
+        if (!d.isFile()) continue
+        if (isImageExtension(d.name)) {
+          imgs.push(parentRel ? `${parentRel}/${d.name}` : d.name)
+        }
+      }
+      imgs.sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }))
+      if (imgs.length > 0) siblingImages = imgs.slice(0, MAX_SIBLING_IMAGES)
+    } catch {
+      siblingImages = undefined
+    }
+  }
+
+  return {
+    ok: true,
+    path: rel,
+    name,
+    ext,
+    size: stat.size,
+    mtimeMs: stat.mtimeMs,
+    mime,
+    category,
+    isBinary,
+    siblingImages
   }
 }
