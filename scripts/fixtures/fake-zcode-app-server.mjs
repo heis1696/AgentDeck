@@ -284,11 +284,11 @@ rl.on('line', (line) => {
         }, 300)
         break
       }
-      if (scenario === 'bg-stale-orphan') {
-        bgSessionUpdate('exec_orphan', 'running')
+      if (scenario === 'bg-stale-orphan' || scenario === 'bg-query-running-capped') {
+        bgSessionUpdate('exec_orphan', 'running', { outputPath: '/tmp/exec_orphan.log' })
         bgToolResult('exec_orphan')
         emitTerminal('STARTED')
-        // 之后完全静默（仿死循环 until … sleep 不产生新输出），等静默孤儿上限兜底
+        // 之后完全静默（仿 sleep 720 零推送），等静默提醒与总上限裁决
         break
       }
       if (scenario === 'bg-stale-progress-refresh') {
@@ -375,6 +375,15 @@ rl.on('line', (line) => {
       // 以 model.request.status 状态事件回显取消（smoke 据此断言取消 RPC 已发出）
       write({ method: 'session/event', params: { type: 'model.request.status', payload: { status: `cancelBackgroundTask:${taskId}` } } })
       write({ id: msg.id, result: { cancelled: true, status: 'cancelled', taskId } })
+      break
+    }
+    case 'v4/conversation/backgroundBashOutput': {
+      const workId = String(msg.params?.workId ?? '')
+      if (scenario === 'bg-query-running-capped' && workId === 'exec_orphan') {
+        write({ id: msg.id, result: { kind: 'output', workId, status: 'running', output: '', truncated: false, outputPath: '/tmp/exec_orphan.log' } })
+      } else {
+        write({ id: msg.id, result: { kind: 'unavailable', workId } })
+      }
       break
     }
     case 'session/close':

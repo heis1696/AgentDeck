@@ -78,7 +78,7 @@ export function BackgroundWaitBanner({ wait, onCompleteNow, busy = false, compac
   }, [phase])
 
   const silentMs = Math.max(0, now - wait.lastActivityAt)
-  const stale = phase === 'post-turn' && silentMs >= staleWarnMs
+  const stale = phase === 'post-turn' && (wait.progress === 'stalled' || wait.progress === 'quiet' || silentMs >= staleWarnMs)
   const elapsedMs = Math.max(0, now - wait.since)
   const visible = wait.tasks.slice(0, MAX_VISIBLE_TASKS)
   const overflow = wait.tasks.length - visible.length

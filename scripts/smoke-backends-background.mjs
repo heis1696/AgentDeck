@@ -51,9 +51,15 @@ const withTimeout = (promise, ms, label) =>
     new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} 超时（${ms}ms 未收口）`)), ms))
   ])
 
+const isPidAlive = (pid) => {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try { process.kill(pid, 0); return true } catch (err) { return err && err.code === 'EPERM' }
+}
+
 // ---- 假 CLI 垫片：按 stdin 提示词内容路由到对应脚本场景 ----
 // 注意：内层脚本字符串不使用反引号，且 \n 全部写成 \\n。
 const fakeClaudeJs = [
+  'const fs = require("node:fs")',
   'const chunks = []',
   'process.stdin.setEncoding("utf8")',
   'process.stdin.on("data", (c) => chunks.push(c))',
@@ -112,12 +118,13 @@ const fakeClaudeJs = [
   '    return',
   '  }',
   '  if (prompt.startsWith("BG_STALE") || prompt.startsWith("BG_ESCAPE")) {',
+  '    if (process.env.AGENTDECK_SMOKE_PID_FILE) fs.writeFileSync(process.env.AGENTDECK_SMOKE_PID_FILE, String(process.pid), "utf8")',
   '    const reply = prompt.startsWith("BG_STALE") ? "STALE_REPLY" : "ESCAPE_REPLY"',
   '    emit({ type: "system", subtype: "init", session_id: "ses_bg_" + reply.toLowerCase(), claude_code_version: "2.1.286", model: "fake-model" })',
   '    emit({ type: "assistant", parent_tool_use_id: null, message: { content: [{ type: "text", text: reply }] } })',
   '    emit({ type: "system", subtype: "task_started", task_id: "bg-orphan", tool_use_id: "tu-orphan", description: "永不完成的孤儿后台任务", is_backgrounded: true, task_type: "local_bash" })',
   '    emit({ type: "result", result: reply, is_error: false, duration_ms: 60, num_turns: 1, total_cost_usd: 0.005, usage: { input_tokens: 9, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } })',
-  '    setInterval(() => {}, 1000)',
+  '    setTimeout(() => process.exit(0), 30000)',
   '    return',
   '  }',
   '  // PLAIN：普通无后台任务回合',
@@ -199,6 +206,7 @@ const fakeAgyJs = [
   '    return',
   '  }',
   '  if (content.startsWith("AGY_HOL_ORPHAN_")) {',
+  '    if (process.env.AGENTDECK_SMOKE_PID_FILE) fs.writeFileSync(process.env.AGENTDECK_SMOKE_PID_FILE, String(process.pid), "utf8")',
   '    const cid = content.startsWith("AGY_HOL_ORPHAN_ESC") ? "conv_hol_esc" : "conv_hol_stale"',
   '    emit({ event: "init", conversation_id: cid, init: { model: "gemini-fake" } })',
   '    su({ conversation_id: cid, step_index: 11, state: "ACTIVE", step_type: "tool", tool_name: "run_command", tool_info: { name: "run_command", parameters: { toolSummary: "Broken ssh grep", CommandLine: "ssh host grep -E channel" } } })',
@@ -209,7 +217,7 @@ const fakeAgyJs = [
   '      appendTranscript(cid, { step_index: 13, source: "MODEL", type: "GENERIC", status: "DONE", exit_code: 0, created_at: new Date().toISOString(), content: "Command exited with code 0.\\nSHIPPED_OK" })',
   '      appendTranscript(cid, { step_index: 14, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: new Date().toISOString(), input_tokens: 100, output_tokens: 20, content: "v0.35.0 全流程发包已完成上线" })',
   '    }, 20)',
-  '    setInterval(() => {}, 1000)',
+  '    setTimeout(() => process.exit(0), 30000)',
   '    return',
   '  }',
   '  if (content.startsWith("AGY_HOL_RESUME_TRUNC")) {',
@@ -280,8 +288,10 @@ for (const [name, script] of [['claude', fakeClaudeJs], ['codex', fakeCodexJs], 
 const origPath = process.env.PATH
 const bgEnvKeys = [
   'AGENTDECK_BG_KEEPALIVE_MS',
+  'AGENTDECK_BG_QUIET_MS',
   'AGENTDECK_BG_STALE_CAP_MS',
   'AGENTDECK_BG_WAIT_CAP_MS',
+  'AGENTDECK_BG_QUERY_POLL_MS',
   'AGENTDECK_BG_DRAIN_GRACE_MS',
   'AGENTDECK_BG_CALLBACK_GRACE_MS',
   'AGENTDECK_AGY_BRAIN_DIR',
@@ -381,28 +391,57 @@ try {
     ok(events.some((e) => e.kind === 'status' && e.text === '▶ 后台任务跑完了，继续执行'), 'task_notification 唤醒等待态')
   }
 
-  // —— 场景 3a：孤儿后台静默超时自动收尾 ——
+  // —— 场景 3a（§14.4 有意识更新）：静默跨过 bgStaleCapMs 不误杀/不按成功收尾，仅总上限 capped 以 ok=false 未确认收尾 ——
   {
+    const events = []
     const turnEnds = []
     const bgWaits = []
+    let sawStalledWhileWaiting = false
+    const savedQuiet = process.env.AGENTDECK_BG_QUIET_MS
     const savedStale = process.env.AGENTDECK_BG_STALE_CAP_MS
-    process.env.AGENTDECK_BG_STALE_CAP_MS = '350'
+    const savedCap = process.env.AGENTDECK_BG_WAIT_CAP_MS
+    const pidFile = path.join(tmpRoot, 'claude-3a.pid')
+    process.env.AGENTDECK_BG_QUIET_MS = '100'
+    process.env.AGENTDECK_BG_STALE_CAP_MS = '220'
+    process.env.AGENTDECK_BG_WAIT_CAP_MS = '680'
+    process.env.AGENTDECK_SMOKE_PID_FILE = pidFile
+    let startError = null
+    let cliPid = 0
     try {
       await withTimeout(claudeBackend.start({
         prompt: 'BG_STALE',
         workdir: tmpRoot,
         mode: 'yolo',
         events: {
-          onEvent: () => {},
-          onBackgroundWait: (w) => bgWaits.push(w),
+          onEvent: (e) => events.push(e),
+          onBackgroundWait: (w) => {
+            bgWaits.push(w)
+            if (w?.progress === 'stalled' && turnEnds.length === 0) sawStalledWhileWaiting = true
+          },
           onTurnEnd: (r) => turnEnds.push(r)
         }
       }), 8000, '场景 3a')
+    } catch (err) {
+      startError = err
     } finally {
+      if (savedQuiet === undefined) delete process.env.AGENTDECK_BG_QUIET_MS
+      else process.env.AGENTDECK_BG_QUIET_MS = savedQuiet
       if (savedStale === undefined) delete process.env.AGENTDECK_BG_STALE_CAP_MS
       else process.env.AGENTDECK_BG_STALE_CAP_MS = savedStale
+      if (savedCap === undefined) delete process.env.AGENTDECK_BG_WAIT_CAP_MS
+      else process.env.AGENTDECK_BG_WAIT_CAP_MS = savedCap
+      delete process.env.AGENTDECK_SMOKE_PID_FILE
+      try { cliPid = Number(fs.readFileSync(pidFile, 'utf8').trim()) } catch {}
     }
-    ok(turnEnds.length === 1 && turnEnds[0].ok === true && turnEnds[0].response === 'STALE_REPLY', `静默超时以 ok=true + 首段回复收尾（response=${turnEnds[0]?.response}）`)
+    await new Promise((r) => setTimeout(r, 120))
+    const survivedCap = isPidAlive(cliPid)
+    if (cliPid > 0) { try { process.kill(cliPid, 'SIGKILL') } catch {} }
+    ok(sawStalledWhileWaiting, 'I06：静默跨过 bgStaleCapMs 先进入 stalled 提醒且不提前结束等待')
+    ok(events.some((e) => e.kind === 'status' && /未自动取消/.test(e.text ?? '')), 'I06：静默停滞写入未自动取消提醒状态行')
+    ok(survivedCap, `I06/I07：Claude 总上限 capped 走 runner.detach() 绝不树杀后台进程（pid=${cliPid} 存活=${survivedCap}）`)
+    ok(turnEnds.length === 1 && turnEnds[0].ok === false && turnEnds[0].response === 'STALE_REPLY' && /达到总上限/.test(turnEnds[0].error ?? '') && /结果尚未确认/.test(turnEnds[0].error ?? ''), `I06/I07：仅总上限 capped 以 ok=false + 未确认错误收尾（ok=${turnEnds[0]?.ok}, err=${turnEnds[0]?.error}）`)
+    ok(Boolean(startError), 'Claude start 在 capped 未确认时抛错而非伪造成功')
+    ok(events.some((e) => e.kind === 'usage') && !events.some((e) => e.kind === 'final'), 'I07/I11：capped 保留 usage 且绝不把首段半截回复发成 final')
     ok(bgWaits.at(-1) === null && bgWaits.some((w) => !!w), '收尾时退出等待态（onBackgroundWait(null)）')
   }
 
@@ -614,14 +653,21 @@ try {
     ok(events.some((e) => e.kind === 'usage' && e.data?.totalTokens === 145), '5d-1：累计旁路步骤用量 (25+120=145)')
   }
   {
-    // 5d-2：无人值守下孤儿静默超时自动脱困（不再卡死 30 分钟/4 小时）
+    // 5d-2（§14.4 有意识更新）：孤儿后台静默跨过 bgStaleCapMs 不误杀/不按成功收尾，仅到总上限 bgWaitCapMs 输出 capped（ok=false）
     const events = []
     const turnEnds = []
     const bgWaits = []
+    let sawStalledWhileWaiting = false
+    const savedQuiet = process.env.AGENTDECK_BG_QUIET_MS
     const savedStale = process.env.AGENTDECK_BG_STALE_CAP_MS
-    const savedDrain = process.env.AGENTDECK_BG_DRAIN_GRACE_MS
-    process.env.AGENTDECK_BG_STALE_CAP_MS = '240'
-    process.env.AGENTDECK_BG_DRAIN_GRACE_MS = '50'
+    const savedCap = process.env.AGENTDECK_BG_WAIT_CAP_MS
+    const pidFile = path.join(tmpRoot, 'agy-5d2.pid')
+    process.env.AGENTDECK_BG_QUIET_MS = '100'
+    process.env.AGENTDECK_BG_STALE_CAP_MS = '220'
+    process.env.AGENTDECK_BG_WAIT_CAP_MS = '680'
+    process.env.AGENTDECK_SMOKE_PID_FILE = pidFile
+    let startError = null
+    let cliPid = 0
     try {
       await withTimeout(agyBackend.start({
         prompt: 'AGY_HOL_ORPHAN_STALE',
@@ -629,22 +675,39 @@ try {
         mode: 'yolo',
         events: {
           onEvent: (e) => events.push(e),
-          onBackgroundWait: (w) => bgWaits.push(w),
+          onBackgroundWait: (w) => {
+            bgWaits.push(w)
+            if (w?.progress === 'stalled' && turnEnds.length === 0) sawStalledWhileWaiting = true
+          },
           onTurnEnd: (r) => turnEnds.push(r)
         }
       }), 8000, '场景 5d-2')
+    } catch (err) {
+      startError = err
     } finally {
+      if (savedQuiet === undefined) delete process.env.AGENTDECK_BG_QUIET_MS
+      else process.env.AGENTDECK_BG_QUIET_MS = savedQuiet
       if (savedStale === undefined) delete process.env.AGENTDECK_BG_STALE_CAP_MS
       else process.env.AGENTDECK_BG_STALE_CAP_MS = savedStale
-      if (savedDrain === undefined) delete process.env.AGENTDECK_BG_DRAIN_GRACE_MS
-      else process.env.AGENTDECK_BG_DRAIN_GRACE_MS = savedDrain
+      if (savedCap === undefined) delete process.env.AGENTDECK_BG_WAIT_CAP_MS
+      else process.env.AGENTDECK_BG_WAIT_CAP_MS = savedCap
+      delete process.env.AGENTDECK_SMOKE_PID_FILE
+      try { cliPid = Number(fs.readFileSync(pidFile, 'utf8').trim()) } catch {}
     }
-    ok(turnEnds.length === 1 && turnEnds[0].ok === true && turnEnds[0].response === 'v0.35.0 全流程发包已完成上线', '5d-2：孤儿后台持续静默超限时自动以已有最终回复 ok=true 收口并清理进程')
-    ok(events.some((e) => e.kind === 'status' && e.text?.includes('疑似孤儿后台进程')), '5d-2：时间线写入静默孤儿自动收尾状态行')
-    ok(bgWaits.at(-1) === null, '5d-2：自动收口后退出等待态')
+    await new Promise((r) => setTimeout(r, 120))
+    const survivedCap = isPidAlive(cliPid)
+    if (cliPid > 0) { try { process.kill(cliPid, 'SIGKILL') } catch {} }
+    ok(sawStalledWhileWaiting, '5d-2（I06）：静默跨过 bgStaleCapMs 先进入 stalled 提醒且不提前收口')
+    ok(events.some((e) => e.kind === 'status' && /未自动取消/.test(e.text ?? '')), '5d-2（I06）：时间线写入停滞未自动取消提醒状态行')
+    ok(survivedCap, `5d-2（I06/I07）：AGY 总上限 capped 走 runner.detach() 绝不树杀后台进程（pid=${cliPid} 存活=${survivedCap}）`)
+    ok(turnEnds.length === 1 && turnEnds[0].ok === false && turnEnds[0].response === 'v0.35.0 全流程发包已完成上线' && /达到总上限/.test(turnEnds[0].error ?? '') && /结果尚未确认/.test(turnEnds[0].error ?? ''), `5d-2（I06/I07）：仅总上限 capped 以 ok=false + 未确认错误收口（ok=${turnEnds[0]?.ok}, err=${turnEnds[0]?.error}）`)
+    ok(Boolean(startError), '5d-2：AGY start 在 capped 未确认时抛错而非假成功返回')
+    ok(events.some((e) => e.kind === 'usage') && !events.some((e) => e.kind === 'final'), '5d-2（I07/I11）：capped 保留用量且不把未确认回复发成 final')
+    ok(bgWaits.at(-1) === null, '5d-2：capped 收口后退出等待态')
   }
 
   // —— 5e：--resume 历史步严格隔离 + transcript_full.jsonl 截断内容完整恢复 ——
+  // M4 不再借旧静默成功自动收尾退出循环，改为旁路恢复全文进入等待态后经显式人工逃生舱 completeBackgroundWait() 收口
   {
     const resLogsDir = path.join(agyBrainDir, 'conv_hol_res', '.system_generated', 'logs')
     fs.mkdirSync(resLogsDir, { recursive: true })
@@ -655,28 +718,24 @@ try {
     const events = []
     const turnEnds = []
     const bgWaits = []
-    const savedStale = process.env.AGENTDECK_BG_STALE_CAP_MS
-    const savedDrain = process.env.AGENTDECK_BG_DRAIN_GRACE_MS
-    process.env.AGENTDECK_BG_STALE_CAP_MS = '220'
-    process.env.AGENTDECK_BG_DRAIN_GRACE_MS = '40'
-    try {
-      await withTimeout(agyBackend.start({
-        prompt: 'AGY_HOL_RESUME_TRUNC',
-        resumeSessionId: 'conv_hol_res',
-        workdir: tmpRoot,
-        mode: 'yolo',
-        events: {
-          onEvent: (e) => events.push(e),
-          onBackgroundWait: (w) => bgWaits.push(w),
-          onTurnEnd: (r) => turnEnds.push(r)
-        }
-      }), 8000, '场景 5e')
-    } finally {
-      if (savedStale === undefined) delete process.env.AGENTDECK_BG_STALE_CAP_MS
-      else process.env.AGENTDECK_BG_STALE_CAP_MS = savedStale
-      if (savedDrain === undefined) delete process.env.AGENTDECK_BG_DRAIN_GRACE_MS
-      else process.env.AGENTDECK_BG_DRAIN_GRACE_MS = savedDrain
-    }
+    let launch = null
+    let bgWaitActive = false
+    const sessionPromise = withTimeout(agyBackend.start({
+      prompt: 'AGY_HOL_RESUME_TRUNC',
+      resumeSessionId: 'conv_hol_res',
+      workdir: tmpRoot,
+      mode: 'yolo',
+      events: {
+        onLaunch: (h) => { launch = h },
+        onEvent: (e) => events.push(e),
+        onBackgroundWait: (w) => { bgWaits.push(w); bgWaitActive = !!w },
+        onTurnEnd: (r) => turnEnds.push(r)
+      }
+    }), 8000, '场景 5e')
+    ok(await waitUntil(() => bgWaitActive && events.some((e) => e.kind === 'text' && e.text?.includes('完整未截断的新回合最终交付报告_FULL_BODY'))), '5e：旁路实时恢复全文并进入等待态')
+    const esc = await launch?.completeBackgroundWait?.()
+    ok(esc?.ok === true, '5e：显式人工跳过返回 ok=true')
+    await sessionPromise
     ok(!events.some((e) => e.kind === 'text' && e.text?.includes('OLD_TURN_REPLY')), '5e：--resume 严格隔离历史回合文本，绝不回放旧回复')
     ok(!bgWaits.some((w) => w && w.tasks.some((t) => t.taskId === 'conv_hol_res/task-old-5')), '5e：--resume 绝不误把历史回合的旧 RUNNING 记录当成本轮孤儿')
     ok(turnEnds.length === 1 && turnEnds[0].ok && turnEnds[0].response === '完整未截断的新回合最终交付报告_FULL_BODY', `5e：truncated_fields=['content'] 从 transcript_full.jsonl 无损恢复全文（response=${turnEnds[0]?.response}）`)

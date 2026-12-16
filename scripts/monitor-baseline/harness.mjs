@@ -32,7 +32,9 @@ export function installDeterminism() {
   syncBuiltinESMExports()
   return {
     advance: (ms) => { now += ms; mono += ms },
-    advanceMonotonic: (ms) => { mono += ms }
+    advanceMonotonic: (ms) => { mono += ms },
+    monotonic: () => mono,
+    setMonotonic: (value) => { mono = value }
   }
 }
 
@@ -46,7 +48,7 @@ export function createRunner(TaskRunner, store, backends, opts, onTaskChanged, p
       ? new activeModules.MonitorManager({
           clock: activeModules.createSystemMonitorClock(),
           hostInstanceId: 'monitor-baseline-off-host',
-          mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce' } }
+          mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce' } }
         })
       : undefined
   return new TaskRunner(store, backends, opts, onTaskChanged, {
@@ -362,7 +364,9 @@ export async function runScenarios(modules, monitorRuntime) {
     }
   }
   Object.assign(scenarios, await runRunnerExtras(modules, clock))
-  Object.assign(scenarios, await runZcodeScenarios(modules))
+  const monoBeforeZcode = clock.monotonic()
+  Object.assign(scenarios, await runZcodeScenarios(modules, clock))
+  clock.setMonotonic(monoBeforeZcode)
   Object.assign(scenarios, await runRelayScenarios(modules, clock))
   monitoring?.finish()
   if (monitoring) for (const id of Object.keys(scenarios)) monitoring.traces[id] ??= '[]\n'

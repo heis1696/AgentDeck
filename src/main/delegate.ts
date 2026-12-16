@@ -14,7 +14,7 @@ import {
 } from './auto-merge'
 import type { TaskExpectation, TaskStore } from './store'
 import type { TaskRunner } from './runner'
-import type { BackendSession, BackendTurnResult } from './backends/types'
+import { readTurnEndReason, turnErrorWithReason, type BackendSession, type BackendTurnResult } from './backends/types'
 import {
   childReportEntry,
   buildEarlyFailureFeedback,
@@ -923,6 +923,26 @@ export async function runDelegationLoop(
     const full = store.appendEvent(taskId, e, expected)
     if (full) pushEvent(taskId, full)
   }
+  // 回灌异常兜底留痕：绝不让次生磁盘读写/评论 EIO 覆盖原始结构化退场原因（如 background-wait-capped/degraded）
+  const safeNote = (text: string) => {
+    try { note(text) } catch (err) { console.error('[Delegate] fallback note failed', err) }
+  }
+  const safeAddIssueComment = (issueId: string, body: string) => {
+    try { return ctx.addIssueComment?.(issueId, body) ?? null }
+    catch (err) { console.error('[Delegate] fallback addIssueComment failed', err); return null }
+  }
+  /** 验身（可能经 store.matches() 触发磁盘重读）：若已有结构化退场原因且验身遭遇瞬态读 EIO，绝不得用读异常覆盖原 endReason；正常换代返回 false 照旧让位 */
+  const checkActive = (preserveError?: unknown): boolean => {
+    try {
+      return active()
+    } catch (err) {
+      if (preserveError && readTurnEndReason(preserveError)) {
+        console.error('[Delegate] active check read failed while preserving structured endReason', err)
+        throw preserveError
+      }
+      throw err
+    }
+  }
   const pendingRejections = () => typeof runner.peekDelegateRejections === 'function'
     ? runner.peekDelegateRejections(taskId, runId)
     : runner.takeDelegateRejections(taskId, runId)
@@ -992,8 +1012,9 @@ export async function runDelegationLoop(
           ? buildMcpPolicyRejectionPrompt(rejects, anchor || undefined)
           : (anchor ? `${policyRejectionPrompt(rejects)}\n\n${anchor}` : policyRejectionPrompt(rejects))
         const turn = await runner.sendTurn(taskId, session, promptText, runId)
-        if (!active()) return abandoned()
-        if (!turn.ok) throw new Error(turn.error || '拒单回灌失败')
+        const structuredTurnErr = !turn.ok && turn.endReason ? turnErrorWithReason(turn.error || '拒单回灌失败', turn.endReason) : undefined
+        if (!checkActive(structuredTurnErr)) return abandoned()
+        if (!turn.ok) throw structuredTurnErr ?? turnErrorWithReason(turn.error || '拒单回灌失败', turn.endReason)
         acknowledgeRejections(rejects.length)
         if (isMcp) {
           ctx.drainMcpRoundActions?.()
@@ -1028,8 +1049,11 @@ export async function runDelegationLoop(
         }
         return { rounds: 0, children: [], finalText: isMcp ? turn.response : stripDelegates(turn.response), scanTexts: [turn.delegationText ?? '', turn.response] }
       } catch (error) {
-        note(`⚠ 政策拒单未送达领队：${error instanceof Error ? error.message : String(error)}`)
-        if (task.issueId) ctx.addIssueComment?.(task.issueId, leftoverRejectsComment(rejects))
+        const endReason = readTurnEndReason(error)
+        safeNote(`⚠ 政策拒单未送达领队：${error instanceof Error ? error.message : String(error)}`)
+        if (task.issueId) safeAddIssueComment(task.issueId, leftoverRejectsComment(rejects))
+        // 后台等待触顶/监测降级属结构化未确认退场：留痕失败也绝不得覆盖原始错误，必须原样向上抛出
+        if (endReason) throw error
       }
     }
     return { rounds: 0, children: [], finalText: isMcp ? first.response : stripDelegates(first.response), scanTexts: [first.delegationText ?? '', first.response] }
@@ -1084,8 +1108,9 @@ export async function runDelegationLoop(
         ? buildMcpRejectionFeedbackPrompt(rejects, rosterText, anchor || undefined, pendingSummaries)
         : (anchor ? `${buildRejectionFeedbackPrompt(rejects, rosterText, pendingSummaries)}\n\n${anchor}` : buildRejectionFeedbackPrompt(rejects, rosterText, pendingSummaries))
       const turn = await runner.sendTurn(taskId, session, promptText, runId)
-      if (!active()) return false
-      if (!turn.ok) throw new Error(turn.error || '回灌回合失败')
+      const structuredTurnErr = !turn.ok && turn.endReason ? turnErrorWithReason(turn.error || '回灌回合失败', turn.endReason) : undefined
+      if (!checkActive(structuredTurnErr)) return false
+      if (!turn.ok) throw structuredTurnErr ?? turnErrorWithReason(turn.error || '回灌回合失败', turn.endReason)
       acknowledgeRejections(rejects.length)
       if (isMcp) {
         ctx.drainMcpRoundActions?.()
@@ -1098,7 +1123,9 @@ export async function runDelegationLoop(
       finalResponse = turn.response
       return true
     } catch (e) {
-      note(`⚠ 拒单回灌失败: ${e instanceof Error ? e.message : String(e)}`)
+      const endReason = readTurnEndReason(e)
+      safeNote(`⚠ 拒单回灌失败: ${e instanceof Error ? e.message : String(e)}`)
+      if (endReason) throw e
       return false
     }
   }
@@ -1328,8 +1355,9 @@ export async function runDelegationLoop(
       : (tailAnchor ? `${budgetTailFeedback(tailEntries.join('\n\n'), tailRejectNotice)}\n\n${tailAnchor}` : budgetTailFeedback(tailEntries.join('\n\n'), tailRejectNotice))
     try {
       const turn = await runner.sendTurn(taskId, session, tailFeedbackPrompt, runId)
-      if (!active()) return
-      if (!turn.ok) throw new Error(turn.error || '预算收尾回灌失败')
+      const structuredTurnErr = !turn.ok && turn.endReason ? turnErrorWithReason(turn.error || '预算收尾回灌失败', turn.endReason) : undefined
+      if (!checkActive(structuredTurnErr)) return
+      if (!turn.ok) throw structuredTurnErr ?? turnErrorWithReason(turn.error || '预算收尾回灌失败', turn.endReason)
       acknowledgeRejections(rideAlong.length)
       // 只确认本轮真正进了报告的子单：触顶时仍在跑的收编单保留未送达标记，结果出来后再回灌
       runner.acknowledgeDelegateReceipts?.(taskId, runId, [...tailSeq.keys()])
@@ -1372,7 +1400,9 @@ export async function runDelegationLoop(
       scanTexts = tailTexts
       finalResponse = turn.response
     } catch (e) {
-      note(`⚠ 预算收尾回灌失败: ${e instanceof Error ? e.message : String(e)}`)
+      const endReason = readTurnEndReason(e)
+      safeNote(`⚠ 预算收尾回灌失败: ${e instanceof Error ? e.message : String(e)}`)
+      if (endReason) throw e
     }
   }
 
@@ -1818,8 +1848,9 @@ export async function runDelegationLoop(
     note(resultNote)
     try {
       const turn = await runner.sendTurn(taskId, session, feedbackPrompt, runId)
-      if (!active()) return abandoned()
-      if (!turn.ok) throw new Error(turn.error || '回灌回合失败')
+      const structuredTurnErr = !turn.ok && turn.endReason ? turnErrorWithReason(turn.error || '回灌回合失败', turn.endReason) : undefined
+      if (!checkActive(structuredTurnErr)) return abandoned()
+      if (!turn.ok) throw structuredTurnErr ?? turnErrorWithReason(turn.error || '回灌回合失败', turn.endReason)
       acknowledgeRejections(rideAlongRejects.length)
       // 仅确认本批 deliverIds 的送达，绝不误标仍在途单的 delegateDeliveredAt
       runner.acknowledgeDelegateReceipts?.(taskId, runId, deliverIds)
@@ -1857,20 +1888,28 @@ export async function runDelegationLoop(
       scanTexts = [turn.delegationText ?? '', turn.response]
       finalResponse = turn.response
     } catch (e) {
-      if (!active()) return abandoned()
-      note(`⚠ 回灌失败: ${e instanceof Error ? e.message : String(e)}`)
+      const endReason = readTurnEndReason(e)
+      if (!checkActive(endReason ? e : undefined)) return abandoned()
+      safeNote(`⚠ 回灌失败: ${e instanceof Error ? e.message : String(e)}`)
       // 领队会话已死（如应用重启）时回灌无处可去——把队员报告摘要落到 Issue 评论，
-      // 别让成果随领队静默丢失；不自动重启领队，是否续跑留给用户
+      // 别让成果随领队静默丢失；不自动重启领队，是否续跑留给用户；
+      // 摘要构建（含 store.get 磁盘读）与评论写入统一异常隔离，绝不得覆盖结构化 endReason
       const issueId = task.issueId
       if (issueId && allChildren.length) {
-        const excerpts = allChildren.slice(0, 5).map((id) => {
-          const child = store.get(id)
-          return `- **${child?.title ?? id}**（${child?.status ?? '?'}）：${(child?.result ?? '').slice(0, 400) || '（无最终输出）'}`
-        }).join('\n')
-        const comment = ctx.addIssueComment?.(issueId, undeliveredReportComment(excerpts)) ?? null
-        if (!comment) note(`⚠ Issue 评论未送达（Issue 不存在），队员报告摘要转投任务时间线：\n${excerpts}`)
+        try {
+          const excerpts = allChildren.slice(0, 5).map((id) => {
+            const child = store.get(id)
+            return `- **${child?.title ?? id}**（${child?.status ?? '?'}）：${(child?.result ?? '').slice(0, 400) || '（无最终输出）'}`
+          }).join('\n')
+          const comment = safeAddIssueComment(issueId, undeliveredReportComment(excerpts))
+          if (!comment) safeNote(`⚠ Issue 评论未送达（Issue 不存在），队员报告摘要转投任务时间线：\n${excerpts}`)
+        } catch (err) {
+          console.error('[Delegate] fallback excerpt build failed', err)
+        }
       }
-      if (pendingChildren.size) note(`仍有 ${pendingChildren.size} 个在途派单未汇报，保留未送达标记；领队下次被唤起时会看到它们的状态对账`)
+      if (pendingChildren.size) safeNote(`仍有 ${pendingChildren.size} 个在途派单未汇报，保留未送达标记；领队下次被唤起时会看到它们的状态对账`)
+      // 后台等待触顶/监测降级必须原样重抛（读写 EIO 绝不得覆盖 endReason），禁止 break 回退旧回复进而 finalizeDone 伪造整单成功
+      if (endReason) throw e
       break
     }
   }

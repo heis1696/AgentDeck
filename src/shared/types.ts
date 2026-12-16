@@ -109,6 +109,8 @@ export interface TaskBackgroundWait {
   canCompleteNow: boolean
   /** 等待阶段：in-turn=回合内后台任务运行中；post-turn=等待后台回调；orphaned=重启对账后孤儿未知态投影 */
   phase?: 'in-turn' | 'post-turn' | 'orphaned'
+  /** M4 监测器进展轴投影：advancing=有新进展；quiet=静默中；stalled=持续无新输出停滞提醒（绝不自动取消） */
+  progress?: MonitorEventProgress
 }
 
 export type TaskSuspendedReason = 'delegating' | 'council' | 'consult' | 'investigating'

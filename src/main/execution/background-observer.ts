@@ -7,7 +7,14 @@
 // post-turn（回合后回调等待，保留适配器 canCompleteNow）/ orphaned（重启对账未知态，I15）。
 // 硬红线：绝不伪造终态——clearRun/onTurnEnd 只清内存观察态与节流态，台账中未确认的 running
 // 记录保持 running 等重启对账定性；静默/上限/杀进程裁决权仍在各适配器（M3 不交出）。
-import type { MonitorEventLiveness, MonitorEventTargetOutcome, Task, TaskBackgroundWait, TaskEvent } from '../../shared/types'
+import type {
+  MonitorEventLiveness,
+  MonitorEventProgress,
+  MonitorEventTargetOutcome,
+  Task,
+  TaskBackgroundWait,
+  TaskEvent
+} from '../../shared/types'
 import {
   backgroundRecordKey,
   buildOrphanedBackgroundWait,
@@ -16,9 +23,18 @@ import {
   type PersistedBackgroundTaskRecord
 } from '../background-task-store'
 import { buildBackgroundWaitSnapshot, type BackgroundTaskRecord } from '../backends/background-tasks'
-import type { BackendMonitorSignal, BackendTurnStamp } from '../backends/types'
+import type {
+  BackendMonitorSignal,
+  BackendTurnStamp,
+  BackgroundWaitCappedDecision,
+  BackgroundWaitController,
+  BackgroundWaitMonitorRequest,
+  BackgroundWaitStateUpdate
+} from '../backends/types'
 import type { TaskExpectation } from '../store'
+import { openBackgroundWaitMonitor } from './background-wait-monitor'
 import { runCondition, runIdentity, type RunClaim } from './identity'
+import type { MonitorManager } from './monitor'
 import { buildMonitorTaskEvent, MonitorEventThrottle, type MonitorEventProjectionInput } from './monitor-events'
 
 /**
@@ -28,6 +44,8 @@ import { buildMonitorTaskEvent, MonitorEventThrottle, type MonitorEventProjectio
 export interface BackgroundObserverPorts {
   /** 持久化台账（缺省时只维护内存投影与 Task.backgroundWait，不落盘） */
   backgroundStore?: BackgroundTaskStore
+  /** 宿主唯一 MonitorManager（M4 后台静默/上限裁决交权；缺省时由 openBackgroundWaitMonitor 局部兜底） */
+  monitorManager?: MonitorManager
   taskOf(taskId: string): Task | undefined
   isCurrentRun(claim: RunClaim): boolean
   updateIf(taskId: string, expected: TaskExpectation, patch: Partial<Task>): Task | undefined
@@ -128,6 +146,10 @@ export class BackgroundTaskObserver {
   private readonly transitionSeqs = new Map<string, number>()
   /** 本 run 内已持久化 started 相事件的 monitorId 集合（重复 registered 不重复发 started） */
   private readonly startedMonitors = new Set<string>()
+  /** M4：每个 (taskId, runId) 当前在途的 post-turn 等待监测句柄（按 attempt 精准标识身份，防同步重入新等待被旧句柄误删） */
+  private readonly activeWaits = new Map<string, { runId: string; attempt: number; controller: BackgroundWaitController; progress: MonitorEventProgress }>()
+  /** 每次进入 post-turn 等待递增 attempt，防同 run 内多轮回调等待在 MonitorManager 撞车（§5.5） */
+  private waitAttemptSeq = 0
 
   constructor(ports: BackgroundObserverPorts) {
     this.ports = ports
@@ -526,13 +548,304 @@ export class BackgroundTaskObserver {
           ...(liveness ? { liveness } : {})
         }
       })
-      this.writeBackgroundWait(taskId, claim, { ...wait, tasks: items, phase: 'post-turn' })
+      const activeWait = this.activeWaits.get(taskId)
+      const waitProgress = activeWait && activeWait.runId === runId ? activeWait.progress : undefined
+      this.writeBackgroundWait(taskId, claim, { ...wait, tasks: items, phase: 'post-turn', ...(waitProgress ? { progress: waitProgress } : {}) })
       return
     }
     // wait === null：退出 post-turn；同 runId 下仍有活跃内存任务则回切 in-turn 投影，否则清空
     if (this.postTurn.get(taskId) === runId) this.postTurn.delete(taskId)
     const remaining = this.active.get(taskId)?.get(runId)
     this.writeBackgroundWait(taskId, claim, remaining && remaining.size > 0 ? this.projectInTurnWait(taskId, runId) : undefined)
+  }
+
+  /**
+   * M4 后台等待唯一裁决入口：适配器进入 post-turn 等待时申请挂载宿主 MonitorManager('background-task')。
+   * - 旧运行或归属已失效：直接返回 undefined（不武装任何定时器）；
+   * - 静默期仅通过 onStateProjected 推进 quiet/stalled 与 liveness（零取消、零收尾，I06）；
+   * - 总上限到期先经 onBeforeCapped 落盘结构化 kind:'monitor' 结束事件（exit:'capped', targetOutcome:'running'|'unknown'），
+   *   再交适配器以 ok:false 收尾，绝不伪造成功或修改台账为 completed/dead（I07）。
+   */
+  onBackgroundWaitStart(
+    taskId: string,
+    request: BackgroundWaitMonitorRequest,
+    claim: RunClaim,
+    stamp: BackendTurnStamp
+  ): BackgroundWaitController | undefined {
+    if (!this.ports.isCurrentRun(claim)) return undefined
+    const runId = claim.runId
+    // 同一任务重新进入 post-turn 等待前，释放可能残留的旧等待监测句柄（保证同一时刻只有一个裁决者）
+    const previousWait = this.activeWaits.get(taskId)
+    if (previousWait) {
+      this.activeWaits.delete(taskId)
+      try { previousWait.controller.finish('released', 'superseded') } catch {}
+    }
+
+    const attempt = ++this.waitAttemptSeq
+    const targetList = () => {
+      const fromRequest = request.tasks()
+      if (fromRequest.length > 0) return fromRequest
+      const mem = this.active.get(taskId)?.get(runId)
+      if (!mem) return []
+      return [...mem.values()].map((entry) => ({
+        taskId: entry.providerTaskId,
+        label: entry.label,
+        kind: entry.kind,
+        startedAt: entry.startedAt,
+        lastActivityAt: entry.lastActivityAt,
+        outputPath: entry.outputPath,
+        outputBytes: entry.outputBytes,
+        outputSignature: entry.outputSignature
+      }))
+    }
+
+    const resolveAttributedTurnId = (providerTaskId: string): string | undefined => {
+      const mem = this.active.get(taskId)?.get(runId)?.get(providerTaskId)
+      if (!mem) return stamp.id
+      return mem.registeredTurnId && mem.registeredTurnId === stamp.id ? stamp.id : undefined
+    }
+
+    const handleWaitStateUpdate = (update: BackgroundWaitStateUpdate) => {
+      if (!this.ports.isCurrentRun(claim)) return
+      const current = this.activeWaits.get(taskId)
+      if (current && current.attempt === attempt) current.progress = update.progress
+      const ts = this.nowFn()
+      const table = this.active.get(taskId)?.get(runId)
+      const tasks = targetList()
+      for (const item of tasks) {
+        const taskLiveness: MonitorEventLiveness = update.taskLiveness[item.taskId] ?? update.liveness
+        const mem = table?.get(item.taskId)
+        if (mem) mem.liveness = taskLiveness
+        const recordId = this.recordIdOf(taskId, runId, item.taskId)
+        try {
+          if (recordId && this.ports.backgroundStore) {
+            this.ports.backgroundStore.recordProgress(recordId, { liveness: taskLiveness })
+          }
+        } catch {}
+        const monitorId = this.monitorIdOf(runId, item.taskId)
+        const fileClue = (mem?.outputPath ?? item.outputPath)
+          ? {
+              outputPath: (mem?.outputPath ?? item.outputPath)!,
+              exists: true,
+              ...((mem?.outputBytes ?? item.outputBytes) !== undefined ? { bytes: mem?.outputBytes ?? item.outputBytes } : {})
+            }
+          : undefined
+        const shouldPersist = this.throttle.shouldPersist(monitorId, {
+          schema: 1,
+          monitorId,
+          monitorKind: 'background-task',
+          phase: 'changed',
+          target: {
+            type: 'background-task',
+            id: item.taskId,
+            ...(item.label ? { label: item.label } : {}),
+            ...(item.kind ? { kind: item.kind } : {})
+          },
+          liveness: taskLiveness,
+          progress: update.progress,
+          evidenceKind: update.evidenceKind,
+          elapsedMs: update.elapsedMs,
+          ...(fileClue ? { fileClue } : {})
+        }, ts)
+        if (!shouldPersist) continue
+        const label = mem?.label ?? item.label
+        const text = update.progress === 'stalled'
+          ? `后台任务持续无新输出（停滞提醒，未自动取消）：${label}`
+          : update.progress === 'quiet'
+            ? `后台任务静默运行中（未自动取消）：${label}`
+            : `后台任务恢复进展：${label}`
+        const turnId = resolveAttributedTurnId(item.taskId)
+        this.emitMonitor(taskId, claim, {
+          monitorId,
+          phase: 'changed',
+          text,
+          ts,
+          liveness: taskLiveness,
+          progress: update.progress,
+          evidenceKind: update.evidenceKind,
+          elapsedMs: Math.max(0, ts - (mem?.startedAt ?? item.startedAt)),
+          runId,
+          ...(turnId ? { turnId } : {}),
+          targetId: item.taskId,
+          targetLabel: label,
+          targetKind: mem?.kind ?? item.kind,
+          transitionSeq: this.nextTransition(monitorId),
+          ...(fileClue ? { fileClue } : {})
+        })
+      }
+      // 同步刷新 Task.backgroundWait（progress + 按任务隔离的 liveness），让等待横幅实时可见静默/停滞态
+      const wait = this.ports.taskOf(taskId)?.backgroundWait
+      if (wait && wait.phase === 'post-turn') {
+        const nextTasks = wait.tasks.map((existing) => {
+          const nextLiveness = update.taskLiveness[existing.taskId] ?? existing.liveness
+          return nextLiveness ? { ...existing, liveness: nextLiveness } : existing
+        })
+        this.writeBackgroundWait(taskId, claim, {
+          ...wait,
+          progress: update.progress,
+          tasks: nextTasks
+        })
+      }
+    }
+
+    let waitReleased = false
+    /** 仅删除属于本次 attempt 自身登记的 activeWait，绝不在同步重入开启同 runId 新等待后误删新句柄 */
+    const deleteOwnWait = () => {
+      const current = this.activeWaits.get(taskId)
+      if (current && current.attempt === attempt) this.activeWaits.delete(taskId)
+    }
+    const handleBeforeCapped = (decision: BackgroundWaitCappedDecision) => {
+      waitReleased = true
+      deleteOwnWait()
+      const ts = this.nowFn()
+      const table = this.active.get(taskId)?.get(runId)
+      const tasks = targetList()
+      if (tasks.length === 0) {
+        // 兜底等待级 capped 结束事件：即使目标列表恰好已空，也不允许总上限裁决静默漏写结构化 kind:'monitor' 结束事件
+        const waitMonitorId = this.monitorIdOf(runId, 'bg-wait')
+        this.emitMonitor(taskId, claim, {
+          monitorId: waitMonitorId,
+          phase: 'ended',
+          text: decision.targetOutcome === 'running'
+            ? '等待后台任务达到总上限，任务仍在运行、被预算截断（未取消）'
+            : '等待后台任务达到总上限，结果尚未确认（未取消）',
+          ts,
+          liveness: decision.liveness,
+          progress: decision.progress,
+          evidenceKind: decision.evidenceKind,
+          elapsedMs: decision.elapsedMs,
+          runId,
+          turnId: stamp.id,
+          targetId: 'bg-wait',
+          targetLabel: '后台任务等待',
+          exit: 'capped',
+          reasonCode: 'total-cap',
+          endedBy: 'manager',
+          targetOutcome: decision.targetOutcome,
+          transitionSeq: this.nextTransition(waitMonitorId)
+        })
+        this.throttle.forget(waitMonitorId)
+        return
+      }
+      for (const item of tasks) {
+        const mem = table?.get(item.taskId)
+        const monitorId = this.monitorIdOf(runId, item.taskId)
+        const taskLiveness: MonitorEventLiveness = decision.taskLiveness[item.taskId] ?? decision.liveness
+        const taskOutcome: MonitorEventTargetOutcome = decision.taskOutcomes[item.taskId] ?? 'unknown'
+        const label = mem?.label ?? item.label
+        const turnId = resolveAttributedTurnId(item.taskId)
+        const text = taskOutcome === 'running'
+          ? `等待后台任务达到总上限，任务仍在运行、被预算截断（未取消）：${label}`
+          : `等待后台任务达到总上限，结果尚未确认（未取消）：${label}`
+        // 绝不把台账中未确认任务伪造为 completed/failed/dead（I07/I15），只同步最新已知 liveness
+        const recordId = this.recordIdOf(taskId, runId, item.taskId)
+        try {
+          if (recordId && this.ports.backgroundStore) {
+            this.ports.backgroundStore.recordProgress(recordId, { liveness: taskLiveness })
+          }
+        } catch {}
+        this.emitMonitor(taskId, claim, {
+          monitorId,
+          phase: 'ended',
+          text,
+          ts,
+          liveness: taskLiveness,
+          progress: decision.progress,
+          evidenceKind: decision.evidenceKind,
+          elapsedMs: Math.max(0, ts - (mem?.startedAt ?? item.startedAt)),
+          runId,
+          ...(turnId ? { turnId } : {}),
+          targetId: item.taskId,
+          targetLabel: label,
+          targetKind: mem?.kind ?? item.kind,
+          exit: 'capped',
+          reasonCode: 'total-cap',
+          endedBy: 'manager',
+          targetOutcome: taskOutcome,
+          transitionSeq: this.nextTransition(monitorId)
+        })
+        this.throttle.forget(monitorId)
+      }
+    }
+
+    const handleManualComplete = () => {
+      waitReleased = true
+      deleteOwnWait()
+      const ts = this.nowFn()
+      const table = this.active.get(taskId)?.get(runId)
+      const tasks = targetList()
+      for (const item of tasks) {
+        const mem = table?.get(item.taskId)
+        const monitorId = this.monitorIdOf(runId, item.taskId)
+        const label = mem?.label ?? item.label
+        const turnId = resolveAttributedTurnId(item.taskId)
+        this.emitMonitor(taskId, claim, {
+          monitorId,
+          phase: 'ended',
+          text: `已人工跳过后台任务等待（结果未确认）：${label}`,
+          ts,
+          liveness: 'unknown',
+          progress: 'quiet',
+          evidenceKind: 'attributed-message',
+          elapsedMs: Math.max(0, ts - (mem?.startedAt ?? item.startedAt)),
+          runId,
+          ...(turnId ? { turnId } : {}),
+          targetId: item.taskId,
+          targetLabel: label,
+          targetKind: mem?.kind ?? item.kind,
+          exit: 'woken',
+          reasonCode: 'manual-complete',
+          endedBy: 'caller',
+          targetOutcome: 'unknown',
+          transitionSeq: this.nextTransition(monitorId)
+        })
+        this.throttle.forget(monitorId)
+      }
+    }
+
+    // 仅 enforce 模式（或无宿主模式开关的独立测试）向正式事件日志写裁决/阶段跃迁事件；
+    // shadow/off 严禁向正式事件日志写入监测器裁决事件（§9）
+    const emitFormalDecisions = !this.ports.monitorManager || this.ports.monitorManager.modeFor('background-task') === 'enforce'
+    let wrappedController!: BackgroundWaitController
+    const rawController = openBackgroundWaitMonitor(request, {
+      manager: this.ports.monitorManager,
+      identity: { taskId, runId, turnId: stamp.id },
+      targetId: 'bg-wait',
+      attempt,
+      ownerToken: claim.owner?.token,
+      isCallerActive: () => this.ports.isCurrentRun(claim),
+      onSettled: () => {
+        waitReleased = true
+        deleteOwnWait()
+      },
+      onReleased: () => {
+        waitReleased = true
+        deleteOwnWait()
+      },
+      ...(emitFormalDecisions
+        ? {
+            onStateProjected: (update) => handleWaitStateUpdate(update),
+            onBeforeCapped: (decision) => handleBeforeCapped(decision),
+            onManualComplete: () => handleManualComplete()
+          }
+        : {})
+    })
+
+    wrappedController = {
+      noteProgress: (fingerprint, evidenceKind, providerTaskId) => rawController.noteProgress(fingerprint, evidenceKind, providerTaskId),
+      noteEvidence: (evidenceKind, detail, providerTaskId) => rawController.noteEvidence(evidenceKind, detail, providerTaskId),
+      finish: (outcome, releaseReason) => {
+        waitReleased = true
+        deleteOwnWait()
+        rawController.finish(outcome, releaseReason)
+      },
+      ...(rawController.remainingTotalMs ? { remainingTotalMs: () => rawController.remainingTotalMs!() } : {}),
+      ...(rawController.monotonicNow ? { monotonicNow: () => rawController.monotonicNow!() } : {})
+    }
+    if (!waitReleased) {
+      this.activeWaits.set(taskId, { runId, attempt, controller: wrappedController, progress: 'advancing' })
+    }
+    return wrappedController
   }
 
   // ---------------------------------------------------------------- 清扫与人工处置
@@ -583,10 +896,19 @@ export class BackgroundTaskObserver {
       }
     }
     if (runId === undefined || this.postTurn.get(taskId) === runId) this.postTurn.delete(taskId)
+    const activeWait = this.activeWaits.get(taskId)
+    if (activeWait && (runId === undefined || activeWait.runId === runId)) {
+      this.activeWaits.delete(taskId)
+      try { activeWait.controller.finish('released', 'disposed') } catch {}
+    }
   }
 
   /** 关机清扫全部内存观察态与节流态；不影响持久台账（未确认 running 留给下次启动对账） */
   clearAll(): void {
+    for (const activeWait of [...this.activeWaits.values()]) {
+      try { activeWait.controller.finish('released', 'shutdown') } catch {}
+    }
+    this.activeWaits.clear()
     this.active.clear()
     this.postTurn.clear()
     this.transitionSeqs.clear()

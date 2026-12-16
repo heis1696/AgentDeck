@@ -3,7 +3,7 @@ import type { MonitorEvidenceKind, MonitorExit, MonitorIdentity, MonitorKind, Mo
 export interface MonitorBudgets { totalMs?: number; idleMs?: number; unknownMs?: number; evidenceTtlMs?: number; quietMs?: number; stallMs?: number; heartbeatMs?: number; pollMs?: number }
 /** detail 保留结束来源的结构化说明（如看门狗借道到期的 sweep 与真超时的 timer），只读快照不必回查 trace */
 export interface MonitorEnd { exit: MonitorExit; reasonCode: MonitorReasonCode; endedBy: 'target' | 'caller' | 'manager' | 'ownership'; liveness: MonitorLiveness; progress: MonitorProgress; targetOutcome: MonitorTargetOutcome; elapsedMs: number; atWall: number; evidenceKind: MonitorEvidenceKind; detail?: string }
-export interface StrategyEffect { evidence?: MonitorEvidenceKind; progress?: { fingerprint: string }; terminal?: { outcome: MonitorTargetOutcome; evidence: MonitorEvidenceKind; targetRunId?: string }; wake?: 'wake-condition' | 'manual-complete'; lease?: boolean }
+export interface StrategyEffect { evidence?: MonitorEvidenceKind; progress?: { fingerprint: string }; terminal?: { outcome: MonitorTargetOutcome; evidence: MonitorEvidenceKind; targetRunId?: string }; wake?: 'wake-condition' | 'manual-complete'; lease?: boolean; targetRunning?: boolean; syncState?: { liveness?: MonitorLiveness; targetOutcome?: 'running' | 'unknown' } }
 /** H2 送达凭据：由内核在存在真实终态时签发，业务层发完回灌后凭此确认送达；发送失败可 release 重试，防止绕过实际送达或失败丢结果 */
 export interface MonitorDeliveryReceipt {
   readonly monitorId: string
@@ -74,6 +74,12 @@ export class Monitor {
       state.lastEvidenceAt = at
       state.evidenceKind = effect.evidence
       if (state.liveness === 'unknown') state.liveness = 'alive'
+      if (effect.targetRunning) state.targetOutcome = 'running'
+    }
+    if (effect.syncState) {
+      if (effect.syncState.targetOutcome === 'unknown' && state.targetOutcome === 'running') state.targetOutcome = 'unknown'
+      else if (effect.syncState.targetOutcome === 'running') state.targetOutcome = 'running'
+      if (effect.syncState.liveness && state.liveness !== 'dead') state.liveness = effect.syncState.liveness
     }
     if (effect.lease) state.lastLeaseAt = now
     if (effect.terminal && isTerminalOutcome(effect.terminal.outcome)) {

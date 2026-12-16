@@ -13,7 +13,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import { sameExecutionOwner, type TaskExpectation, type TaskStore } from './store'
 import { createExecutionOwner } from './persistence'
-import type { AgentBackend, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnStamp, DelegationTransport, PermissionRequest, BackendTurnResult, SystemPromptMode } from './backends/types'
+import { readTurnEndReason, turnErrorWithReason, type AgentBackend, type BackendMcpEndpoint, type BackendSession, type BackendSessionEvents, type BackendTurnEndReason, type BackendTurnStamp, type DelegationTransport, type PermissionRequest, type BackendTurnResult, type SystemPromptMode } from './backends/types'
 import { runDelegationLoop, parseContinueMerged, stripContinue, parseDelegates, stripDelegates, stripRoundNotes, stripReviews, parseConsultsMerged, stripConsults, parseInvestigatesMerged, stripInvestigates, ancestorBudget, escapeProtocolLiterals, findUnmatchedConsultOpens, findUnmatchedInvestigateOpens, unmatchedConsultOpenReason, unmatchedInvestigateOpenReason, MAX_DEPTH, MAX_TOTAL_ROUNDS, type AgentLike, type DelegateCall, type ConsultCall, type InvestigateCall, type IssueCommentLike } from './delegate'
 import { buildAgentPrompt, buildChildFollowUpPrompt, buildDelegationBlock, buildForkNativePrompt, buildForkSnapshotPrompt, buildHostFraming, buildFallbackMcpBrief, buildMcpDelegationBlock, buildTurnAnchor, buildWorkspaceMemoryIndexBlock, buildFamilyNotesBlock, buildFamilyNotesDeltaBlock, buildRelayOriginContextBlock, resolveConsultTargets, handoffNoteBlock, transferContextBlock, buildTransferReceiveCue, delegateRecoveryNotice, consultReplyFeedback, investigationFeedback, investigationNoticeFeedback, lateInvestigationNotice, CONTINUE_BLOCK, MCP_CONTINUE_BLOCK, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type HostRoleKind, type HostWorkspaceKind } from './prompts'
 import { parseRelayConclusionMerged, relayConclusionTimelineText, stripRelayConclusion } from './relay-conclusion'
@@ -286,10 +286,11 @@ export class TaskRunner {
     this.monitorManager = ports.monitorManager ?? new MonitorManager({
       clock: createSystemMonitorClock(),
       hostInstanceId: 'runner',
-      mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce' } }
+      mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce' } }
     })
     this.backgroundObserver = new BackgroundTaskObserver({
       backgroundStore: ports.backgroundTaskStore,
+      monitorManager: this.monitorManager,
       taskOf: (taskId) => this.store.get(taskId),
       isCurrentRun: (claim) => this.kernel.isCurrentRun(claim),
       updateIf: (taskId, expected, patch) => this.store.updateIf(taskId, expected, patch),
@@ -361,9 +362,10 @@ export class TaskRunner {
       onTaskEvent: (taskId, event) => this.ports.onTaskEvent?.(taskId, event),
       pushTask: (taskId) => this.pushTask(taskId),
       askPermission: (taskId, req) => this.askPermission(taskId, req),
-      // M3 可见性：后台任务观测信号、三相等待投影与回合清扫统一经 BackgroundTaskObserver 收口
+      // M3/M4 可见性与后台静默裁决：观测信号、三相等待投影、唯一 MonitorManager 裁决与回合清扫统一经 BackgroundTaskObserver 收口
       onMonitorSignal: (taskId, signal, claim, stamp) => this.backgroundObserver.onMonitorSignal(taskId, signal, claim, stamp),
       onBackgroundWait: (taskId, wait, claim, stamp) => this.backgroundObserver.onAdapterBackgroundWait(taskId, wait, claim, stamp),
+      onBackgroundWaitStart: (taskId, request, claim, stamp) => this.backgroundObserver.onBackgroundWaitStart(taskId, request, claim, stamp),
       onTurnEndCleanup: (taskId, claim) => this.backgroundObserver.onTurnEnd(taskId, claim),
       // 只读探针（取消/关机编排态）
       isCancelling: (taskId) => this.cancellationDrains.has(taskId),
@@ -777,8 +779,9 @@ export class TaskRunner {
   }
 
   /** 失败落库：原始错误 + 分类解读（P1）。
-   *  `claim` 是启动该回合前捕获的运行身份；只有它仍是当前运行才允许落终态。 */
-  private failTask(taskId: string, error: string, claim?: RunClaim) {
+   *  `claim` 是启动该回合前捕获的运行身份；只有它仍是当前运行才允许落终态。
+   *  `opts.endReason` 为结构化后台等待退场原因时按协议语义禁重试，绝不让任务标签文案参与错误分类。 */
+  private failTask(taskId: string, error: string, claim?: RunClaim, opts?: { endReason?: BackendTurnEndReason }) {
     const task = this.store.get(taskId)
     if (!task) return false
     // A queued task with an unavailable backend never entered execution, but
@@ -794,8 +797,23 @@ export class TaskRunner {
     // 它就是该 run 的退出证明——不落的话，会议停止的「历史执行退出未确认」守卫
     // 会对这张已终态任务永久拒停（spawn ENAMETOOLONG 实战：会议无法停止也无法删除）。
     const usage = aggregateUsage(this.store.readEvents(taskId, 0, Number.MAX_SAFE_INTEGER), this.store.get(taskId)?.backend)
+    const failure = opts?.endReason === 'background-wait-capped'
+      ? {
+          code: 'unknown' as const,
+          title: '后台任务等待达到上限',
+          hint: '后台任务可能仍在运行且未被自动取消，已禁止自动重试；请核实后台进度后再继续对话或手动重试。',
+          retryable: false
+        }
+      : opts?.endReason === 'background-wait-degraded'
+        ? {
+            code: 'unknown' as const,
+            title: '后台任务监测已降级退出',
+            hint: '监测模式降级或释放导致等待退出，后台任务未被自动取消且结果尚未确认，已禁止自动重试。',
+            retryable: false
+          }
+        : classifyFailure({ error })
     if (!this.store.updateIf(taskId, expected, {
-      status: 'failed', endedAt: Date.now(), error, failure: classifyFailure({ error }),
+      status: 'failed', endedAt: Date.now(), error, failure,
       backgroundWait: undefined,
       suspended: undefined,
       ...(usage ? { usage } : {}),
@@ -2590,7 +2608,7 @@ export class TaskRunner {
     this.note(taskId, '咨询回复已回灌，等待继续', expected)
     const turn = await this.sendTurn(taskId, session, consultReplyFeedback(answers), claim)
     if (!this.isCurrentRun(claim)) return { handled: false }
-    if (!turn.ok) throw new Error(turn.error || '咨询回灌回合失败')
+    if (!turn.ok) throw turnErrorWithReason(turn.error || '咨询回灌回合失败', turn.endReason)
     return {
       handled: true,
       response: turn.response,
@@ -2643,7 +2661,7 @@ export class TaskRunner {
     const feedbackPrompt = anchor ? `${feedbacks.join('\n\n')}\n\n${anchor}` : feedbacks.join('\n\n')
     const turn = await this.sendTurn(taskId, session, feedbackPrompt, claim)
     if (!this.isCurrentRun(claim)) return { handled: false }
-    if (!turn.ok) throw new Error(turn.error || '脑内会议纪要回灌回合失败')
+    if (!turn.ok) throw turnErrorWithReason(turn.error || '脑内会议纪要回灌回合失败', turn.endReason)
     return {
       handled: true,
       response: turn.response,
@@ -2778,7 +2796,7 @@ export class TaskRunner {
     }
     if (!turn.ok) {
       releaseClaimed()
-      throw new Error(turn.error || '调查结果回灌回合失败')
+      throw turnErrorWithReason(turn.error || '调查结果回灌回合失败', turn.endReason)
     }
     // 报告与终局失败都已如实送达领队：经版本期望与送达凭据双向严格核验目标 runId 后落送达标记，此后不再进迟到调查回灌
     // （pending 不盖戳——子单还在跑，结果出来后要补送）
@@ -2950,7 +2968,7 @@ export class TaskRunner {
       this.note(taskId, '咨询回复已回灌，等待继续', expected)
       const turn = await this.sendTurn(taskId, session, consultReplyFeedback(answers), claim)
       if (!this.isCurrentRun(claim)) return { finalText, scanTexts }
-      if (!turn.ok) throw new Error(turn.error || '咨询回灌回合失败')
+      if (!turn.ok) throw turnErrorWithReason(turn.error || '咨询回灌回合失败', turn.endReason)
       finalText = turn.response
       scanTexts = [turn.delegationText ?? '', turn.response]
       drainBrokenConsults()
@@ -3140,7 +3158,7 @@ export class TaskRunner {
     const effectiveThinking = turnOpts?.thinking ?? resolveStaticThinking(task, me)
     // 实际运行走执行流节点（Start→Running）：启动竞态与回合执行各自成节点，节点在途账
     // 接管线账本（`${taskId}:node:*`），流级收尾端口承接原 finally 的全部语义。
-    type IsolatedState = FlowState & { turnResult?: BackendTurnResult }
+    type IsolatedState = FlowState & { turnResult?: BackendTurnResult; errorEndReason?: BackendTurnEndReason }
     const state: IsolatedState = {}
     const ports: ExecutionPorts<IsolatedState> = {
       start: async (ctx) => {
@@ -3204,6 +3222,7 @@ export class TaskRunner {
     }
     const flow = await this.flowEngine.run<IsolatedState>(taskId, [new StartNode(ports), new RunningNode(ports)], state, {
       onFlowEnd: async (ctx, error) => {
+        if (error !== undefined) state.errorEndReason = readTurnEndReason(error)
         sentinel.cancel()
         if (life.generation === generation) unregister()
         // I2.2：回合仍归本运行且没收终态时，先提交待落盘事件再作废回合
@@ -3215,7 +3234,12 @@ export class TaskRunner {
       }
     })
     if (state.turnResult !== undefined) return state.turnResult
-    return { ok: false, response: '', error: flow.error ?? 'Task execution is no longer active' }
+    return {
+      ok: false,
+      response: '',
+      error: flow.error ?? 'Task execution is no longer active',
+      ...(state.errorEndReason ? { endReason: state.errorEndReason } : {})
+    }
   }
 
   async sendTurn(taskId: string, session: BackendSession, content: string | (() => string | null), expected?: string | RunClaim, turnOpts?: { thinking?: ThinkingLevel; thinkingProtocol?: string }): Promise<BackendTurnResult> {
@@ -3270,7 +3294,12 @@ export class TaskRunner {
       void session.send(outbound, turn.stamp, { ...effectiveTurnOpts, idleTimeoutMs: this.backendIdleBudgetMs(taskId) }).catch((e) => {
         // 只有这一回合自己的失败才作废它；迟到的 reject 不得连累后继回合
         router.abandonTurn(turn.stamp.id)
-        settleTurn(idleFired !== undefined ? turnTimeoutError(idleFired) : { ok: false, response: '', error: e instanceof Error ? e.message : String(e) })
+        const endReason = readTurnEndReason(e)
+        settleTurn(
+          idleFired !== undefined
+            ? turnTimeoutError(idleFired)
+            : { ok: false, response: '', error: e instanceof Error ? e.message : String(e), ...(endReason ? { endReason } : {}) }
+        )
       })
       const result = await Promise.race([settled, timeout])
       return result ?? { ok: false, response: '', error: '回合已失效' }
@@ -3450,7 +3479,7 @@ export class TaskRunner {
       const turnRecord = this.openTurn(taskId, router, claim, runGen, undefined, (r) => resolveTurn(r))
       return { turnRecord, turnPromise }
     }
-    type RunState = FlowState & { session?: BackendSession; result?: BackendTurnResult; benign?: boolean; resolvedThinking?: ThinkingLevel; firstTurnPromise: Promise<BackendTurnResult> }
+    type RunState = FlowState & { session?: BackendSession; result?: BackendTurnResult; errorEndReason?: BackendTurnEndReason; benign?: boolean; resolvedThinking?: ThinkingLevel; firstTurnPromise: Promise<BackendTurnResult> }
     let state!: RunState
     let flowNodes!: FlowNode<RunState>[]
     let firstTurnState!: ReturnType<typeof openFirstTurn>
@@ -3785,9 +3814,17 @@ export class TaskRunner {
           const finalText = await this.completeTurn(taskId, session, r, claim)
           if (this.store.matches(taskId, runIdentity(claim, { status: 'done' })) && this.opts().notify) this.notify(task, '完成', finalText)
         } else {
-          await this.closeSession(taskId, runIdentity(claim))
-          if (this.failTask(taskId, r.error || '回合失败', claim)) {
-            this.maybeAutoRetry(taskId, claim)
+          const endReason = r.endReason
+          const preserveBgSession = endReason === 'background-wait-capped' || endReason === 'background-wait-degraded'
+          if (preserveBgSession) {
+            // M4 I06/I07：后台等待触顶或监测降级只释放逻辑等待，绝不走 closeSession/stop/close 树杀仍在跑的后台子进程，也绝不自动重试
+            await this.eventPump.close(taskId)
+            this.kernel.clearRetry(taskId)
+          } else {
+            await this.closeSession(taskId, runIdentity(claim))
+          }
+          if (this.failTask(taskId, r.error || '回合失败', claim, endReason ? { endReason } : undefined)) {
+            if (!preserveBgSession) this.maybeAutoRetry(taskId, claim)
             this.notifyFailure(taskId, task, r.error || '')
           }
         }
@@ -3809,7 +3846,8 @@ export class TaskRunner {
       return
     }
     const flow = await this.flowEngine.run<RunState>(taskId, flowNodes, state, {
-      onFlowEnd: async () => {
+      onFlowEnd: async (_ctx, error) => {
+        if (error !== undefined) state.errorEndReason = readTurnEndReason(error)
         sentinel.cancel()
         this.runRoundCounters.delete(taskId)
         this.runMergeTrackers.delete(taskId)
@@ -3833,12 +3871,19 @@ export class TaskRunner {
     })
     if (state.benign) return
     if (flow.error !== undefined) {
-      // 原 try/catch 的 catch 段：归属不在则静默让位，否则关会话+落败+自动重试+失败通知
+      // 原 try/catch 的 catch 段：归属不在则静默让位，否则关会话+落败+自动重试+失败通知（后台触顶/降级保留会话且禁重试）
       if (!this.isCurrentRun(claim)) return
       const msg = flow.error
-      await this.closeSession(taskId, runIdentity(claim))
-      if (this.failTask(taskId, msg, claim)) {
-        this.maybeAutoRetry(taskId, claim)
+      const endReason = state.errorEndReason ?? readTurnEndReason(state.result)
+      const preserveBgSession = endReason === 'background-wait-capped' || endReason === 'background-wait-degraded'
+      if (preserveBgSession) {
+        await this.eventPump.close(taskId)
+        this.kernel.clearRetry(taskId)
+      } else {
+        await this.closeSession(taskId, runIdentity(claim))
+      }
+      if (this.failTask(taskId, msg, claim, endReason ? { endReason } : undefined)) {
+        if (!preserveBgSession) this.maybeAutoRetry(taskId, claim)
         this.notifyFailure(taskId, task, msg)
       }
     }
@@ -4316,7 +4361,7 @@ export class TaskRunner {
           // B4：把同步复验/领证/组包延迟到 sendTurn（含 startIsolatedTurn 异步清理建连后）真正调用后端前零 await 执行
           const r = await this.sendTurn(taskId, liveSession, prepareLateDeliveryAndOutbound, claim, resolvedFollowUpThinking ? { thinking: resolvedFollowUpThinking } : undefined)
           if (!this.isCurrentRun(claim)) return { ok: false, error: '回合已失效' }
-          if (!r.ok) throw new Error(r.error || '续聊回合失败')
+          if (!r.ok) throw turnErrorWithReason(r.error || '续聊回合失败', r.endReason)
           acknowledgeRecovery()
           const finalText = await this.completeTurn(taskId, liveSession, r, claim, opts?.consultDepth ?? 0, opts?.meetingTurn === true, wantsHandoff)
           if (!this.store.matches(taskId, runIdentity(claim, { status: 'done' }))) return { ok: false, error: '回合已失效' }
@@ -4325,11 +4370,18 @@ export class TaskRunner {
         } catch (e) {
           const msg = e instanceof Error ? e.message : String(e)
           if (!this.isCurrentRun(claim)) return { ok: false, error: msg }
-          if (!SESSION_DEAD_RE.test(msg) && msg !== TURN_ISOLATION_REQUIRED) {
-            // A failed follow-up turn invalidates the provider session as well;
-            // close it before dropping the session-wide delegate ledger.
-            await this.closeSession(taskId, runIdentity(claim))
-            this.failTask(taskId, msg, claim)
+          const endReason = readTurnEndReason(e)
+          const preserveBgSession = endReason === 'background-wait-capped' || endReason === 'background-wait-degraded'
+          if (preserveBgSession || (!SESSION_DEAD_RE.test(msg) && msg !== TURN_ISOLATION_REQUIRED)) {
+            if (preserveBgSession) {
+              await this.eventPump.close(taskId)
+              this.kernel.clearRetry(taskId)
+            } else {
+              // A failed follow-up turn invalidates the provider session as well;
+              // close it before dropping the session-wide delegate ledger.
+              await this.closeSession(taskId, runIdentity(claim))
+            }
+            this.failTask(taskId, msg, claim, endReason ? { endReason } : undefined)
             this.pushTask(taskId)
             return { ok: false, error: msg }
           }
@@ -4364,7 +4416,7 @@ export class TaskRunner {
       // 各自成节点，节点在途账接管线账本；原 try/catch/finally 语义逐条映射到节点
       // enter 与流级 onFlowEnd 端口。良性早退（「回合已失效」）用协作中断表达：
       // 引擎在节点边界停止、不进错误路径（不 failTask）。
-      type ResumeState = FlowState & { outcome?: { ok: boolean; error?: string; finalText?: string } }
+      type ResumeState = FlowState & { errorEndReason?: BackendTurnEndReason; outcome?: { ok: boolean; error?: string; finalText?: string } }
       const state: ResumeState = {}
       const benignExit = (ctx: { interrupted?: { reason: string } }, error: string) => {
         state.outcome = { ok: false, error }
@@ -4446,7 +4498,7 @@ export class TaskRunner {
             benignExit(ctx, '回合已失效')
             return
           }
-          if (!r?.ok) throw new Error(r?.error || '续聊回合失败')
+          if (!r?.ok) throw turnErrorWithReason(r?.error || '续聊回合失败', r?.endReason)
         },
         finalize: async (ctx) => {
           acknowledgeRecovery()
@@ -4461,6 +4513,7 @@ export class TaskRunner {
       }
       const flow = await this.flowEngine.run<ResumeState>(taskId, [new StartNode(ports), new RunningNode(ports), new FinalizeNode(ports)], state, {
         onFlowEnd: async (ctx, error) => {
+          if (error !== undefined) state.errorEndReason = readTurnEndReason(error)
           sentinel.cancel()
           if (error !== undefined) unregisterResume()
           else if (this.lifecycle(taskId).generation === (state.generation as number)) unregisterResume()
@@ -4486,12 +4539,19 @@ export class TaskRunner {
       })
       if (state.outcome) return state.outcome
       const msg = flow.error ?? '续聊回合失败'
-      // 失败出口：会话若已建成先关会话（防后台僵尸），再落失败终态，绝不滞留 running
+      const endReason = state.errorEndReason ?? readTurnEndReason(state.result)
+      const preserveBgSession = endReason === 'background-wait-capped' || endReason === 'background-wait-degraded'
+      // 失败出口：后台触顶/降级只释放逻辑等待、保留活会话；常规失败则先关会话（防后台僵尸）再落失败终态
       if (state.session) {
-        try { await this.closeSession(taskId, runIdentity(claim)) }
-        catch (closeError) { console.error('[TaskRunner] Could not close failed follow-up session', closeError) }
+        if (preserveBgSession) {
+          await this.eventPump.close(taskId)
+          this.kernel.clearRetry(taskId)
+        } else {
+          try { await this.closeSession(taskId, runIdentity(claim)) }
+          catch (closeError) { console.error('[TaskRunner] Could not close failed follow-up session', closeError) }
+        }
       }
-      this.failTask(taskId, msg, claim)
+      this.failTask(taskId, msg, claim, endReason ? { endReason } : undefined)
       this.pushTask(taskId)
       return { ok: false, error: msg }
     }
@@ -4503,10 +4563,17 @@ export class TaskRunner {
         // 包住 wait:false 与 wait!==false 两条路：意外抛出（收尾/持久层异常）也要把本运行
         // 显式收口，不能只靠后台 .catch 或让调用方静默挂 running。
         const msg = error instanceof Error ? error.message : String(error)
+        const endReason = readTurnEndReason(error)
+        const preserveBgSession = endReason === 'background-wait-capped' || endReason === 'background-wait-degraded'
         if (this.isCurrentRun(claim)) {
-          try { await this.closeSession(taskId, runIdentity(claim)) }
-          catch (closeError) { console.error('[TaskRunner] Could not close failed follow-up session', closeError) }
-          this.failTask(taskId, msg, claim)
+          if (preserveBgSession) {
+            await this.eventPump.close(taskId)
+            this.kernel.clearRetry(taskId)
+          } else {
+            try { await this.closeSession(taskId, runIdentity(claim)) }
+            catch (closeError) { console.error('[TaskRunner] Could not close failed follow-up session', closeError) }
+          }
+          this.failTask(taskId, msg, claim, endReason ? { endReason } : undefined)
           this.pushTask(taskId)
         }
         return { ok: false, error: msg }

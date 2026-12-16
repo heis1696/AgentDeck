@@ -2868,6 +2868,2632 @@ try {
         assert.equal(msg.includes('缓存一致性：同 seq 等长中间事件替换绝不得返回过时旧模型'), true, `m3-turnmodel-cache-skips-interior expected cache parity failure, got: ${msg}`)
         console.log('MUTATION m3-turnmodel-cache-skips-interior -> m3-redteam-counterexamples')
       }
+
+      // ---- M4 后台静默裁决与 I06/I07/§9/§19.2 运行路径级回归与真实源码变异红证 ----
+      const zcodeOut = path.join(temp, 'm4-zcode.cjs')
+      const zcodeTransportOut = path.join(temp, 'm4-zcode-transport.cjs')
+      const agyOut = path.join(temp, 'm4-agy.cjs')
+      const bgWaitMonOut = path.join(temp, 'm4-bg-wait-monitor.cjs')
+      await Promise.all([
+        build({ entryPoints: [path.resolve('src/main/backends/zcode.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: zcodeOut, logLevel: 'silent' }),
+        build({ entryPoints: [path.resolve('src/main/backends/zcode-transport.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: zcodeTransportOut, logLevel: 'silent' }),
+        build({ entryPoints: [path.resolve('src/main/backends/agy.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: agyOut, logLevel: 'silent' }),
+        build({ entryPoints: [path.resolve('src/main/execution/background-wait-monitor.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: bgWaitMonOut, logLevel: 'silent' })
+      ])
+      const zcodeMod = (await import(pathToFileURL(zcodeOut).href)).default
+      const zcodeTransportMod = (await import(pathToFileURL(zcodeTransportOut).href)).default
+      const agyMod = (await import(pathToFileURL(agyOut).href)).default
+      const bgWaitMonMod = (await import(pathToFileURL(bgWaitMonOut).href)).default
+      const fsSyncForM4 = await import('node:fs')
+
+      const makeMultiFileMutator = (id, fileName, replacements) => ({
+        name: `mutate-${id}`,
+        setup(builder) {
+          builder.onLoad({ filter: /[.]ts$/ }, async (args) => {
+            if (path.basename(args.path) !== fileName) return undefined
+            let src = (await readFile(args.path, 'utf8')).replace(/\r\n/g, '\n')
+            for (const [find, replacement] of replacements) {
+              const parts = src.split(find)
+              if (parts.length !== 2) throw new Error(`变异过期: ${id} (${parts.length - 1} matches in ${fileName})`)
+              src = parts.join(replacement)
+            }
+            return { contents: src, loader: 'ts' }
+          })
+        }
+      })
+
+      // 构造可控 ZCode 假 app-server（记录全部 RPC，支持真实子进程存活验活、backgroundBashOutput 畸形/正常查询、回调触发与排水窗竞速）
+      const writeM4FakeZcodeServer = async (dir) => {
+        const file = path.join(dir, 'fake-zcode-m4.mjs')
+        await writeFile(file, [
+          'import fs from "node:fs"',
+          'import readline from "node:readline"',
+          'import { spawn } from "node:child_process"',
+          'const logFile = process.env.M4_RPC_LOG',
+          'const mode = process.env.M4_ZCODE_MODE || "silent"',
+          'const childPidFile = process.env.M4_CHILD_PID_FILE',
+          'const controlFile = process.env.M4_CONTROL_FILE',
+          'const write = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n")',
+          'const record = (method, params) => { if (logFile) fs.appendFileSync(logFile, JSON.stringify({ method, params }) + "\\n", "utf8") }',
+          'let spawnedChild = null',
+          'const ensureChild = () => {',
+          '  if (!childPidFile || spawnedChild) return',
+          '  spawnedChild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", windowsHide: true })',
+          '  fs.writeFileSync(childPidFile, String(spawnedChild.pid), "utf8")',
+          '}',
+          'let sendCount = 0',
+          'const rl = readline.createInterface({ input: process.stdin })',
+          'rl.on("line", (line) => {',
+          '  if (!line.trim()) return',
+          '  const msg = JSON.parse(line)',
+          '  record(msg.method, msg.params)',
+          '  if (msg.method === "session/create") {',
+          '    write({ id: msg.id, result: { session: { sessionId: "sess_m4_1" } } })',
+          '    return',
+          '  }',
+          '  if (msg.method === "session/subscribe" || msg.method === "session/setModel" || msg.method === "session/close") {',
+          '    write({ id: msg.id, result: {} })',
+          '    return',
+          '  }',
+          '  if (msg.method === "session/cancelBackgroundTask") {',
+          '    write({ id: msg.id, result: { cancelled: true, status: "cancelled", taskId: msg.params?.taskId || "" } })',
+          '    return',
+          '  }',
+          '  if (msg.method === "v4/conversation/backgroundBashOutput") {',
+          '    if (mode === "query-hang") return',
+          '    if (mode === "query-malformed") {',
+          '      if (msg.params?.workId === "exec_m4_bad_workid") {',
+          '        write({ id: msg.id, result: { kind: "output", workId: "other_task_id", status: "running", output: "" } })',
+          '        return',
+          '      }',
+          '      if (msg.params?.workId === "exec_m4_no_output") {',
+          '        write({ id: msg.id, result: { kind: "output", workId: "exec_m4_no_output", status: "running" } })',
+          '        return',
+          '      }',
+          '    }',
+          '    if (mode === "query-running" && msg.params?.workId === "exec_m4_bash") {',
+          '      write({ id: msg.id, result: { kind: "output", workId: "exec_m4_bash", status: "running", output: "", truncated: false, outputPath: "/tmp/exec_m4_bash.log" } })',
+          '      return',
+          '    }',
+          '    write({ id: msg.id, result: { kind: "unavailable", workId: msg.params?.workId || "" } })',
+          '    return',
+          '  }',
+          '  if (msg.method === "session/send") {',
+          '    sendCount++',
+          '    write({ id: msg.id, result: {} })',
+          '    if (mode === "delegate-leader-capped" && sendCount === 1) {',
+          '      write({ method: "session/event", params: { type: "model.streaming", payload: { kind: "text_delta", delta: "FIRST_LEADER_REPLY <delegate to=\\"worker\\">run work</delegate>" } } })',
+          '      write({ method: "session/event", params: { type: "turn.completed", payload: { response: "FIRST_LEADER_REPLY <delegate to=\\"worker\\">run work</delegate>", usage: { inputTokens: 10, outputTokens: 5 } } } })',
+          '      return',
+          '    }',
+          '    ensureChild()',
+          '    if (mode === "drain-fallback-repop") {',
+          '      write({ method: "session/event", params: { type: "session.updated", payload: { taskId: "exec_m4_drain_1", toolCallId: "tc_1", toolName: "Bash", taskKind: "bash", status: "running", description: "Drain job 1" } } })',
+          '      setTimeout(() => {',
+          '        write({ method: "session/event", params: { type: "session.updated", payload: { taskId: "exec_m4_drain_1", toolName: "Bash", taskKind: "bash", status: "completed", description: "Drain job 1" } } })',
+          '      }, 120)',
+          '      setTimeout(() => {',
+          '        write({ method: "session/event", params: { type: "tool.updated", payload: { kind: "result", toolCallId: "tc_2", toolName: "Bash", result: { success: true, content: "Command moved to the background with ID: exec_m4_fallback_2" } } } })',
+          '      }, 340)',
+          '    } else if (mode === "query-running") {',
+          '      write({ method: "session/event", params: { type: "session.updated", payload: { taskId: "exec_m4_bash", toolCallId: "tc_1", toolName: "Bash", taskKind: "bash", status: "running", description: "Silent bash watcher", outputPath: "/tmp/exec_m4_bash.log" } } })',
+          '      write({ method: "session/event", params: { type: "session.updated", payload: { agentId: "agent_m4_sub", background: true, description: "Silent subagent" } } })',
+          '    } else if (mode === "query-malformed") {',
+          '      write({ method: "session/event", params: { type: "session.updated", payload: { taskId: "exec_m4_bad_workid", toolCallId: "tc_1", toolName: "Bash", taskKind: "bash", status: "running", description: "Bad workId bash" } } })',
+          '      write({ method: "session/event", params: { type: "session.updated", payload: { taskId: "exec_m4_no_output", toolCallId: "tc_2", toolName: "Bash", taskKind: "bash", status: "running", description: "No output field bash" } } })',
+          '    } else if (mode === "silent-429-child") {',
+          '      write({ method: "session/event", params: { type: "session.updated", payload: { taskId: "exec_m4_silent", toolCallId: "tc_1", toolName: "Bash", taskKind: "bash", status: "running", description: "Quiet background job 429 rate_limit timeout" } } })',
+          '    } else if (mode === "drain-handover") {',
+          '      write({ method: "session/event", params: { type: "session.updated", payload: { taskId: "exec_m4_drain", toolCallId: "tc_1", toolName: "Bash", taskKind: "bash", status: "running", description: "Drain handover job" } } })',
+          '      setTimeout(() => {',
+          '        write({ method: "session/event", params: { type: "session.updated", payload: { taskId: "exec_m4_drain", toolName: "Bash", taskKind: "bash", status: "completed", description: "Drain handover job" } } })',
+          '      }, 140)',
+          '      setTimeout(() => {',
+          '        write({ method: "session/event", params: { type: "turn.started", payload: { backgroundSource: "exec_m4_drain" } } })',
+          '        write({ method: "session/event", params: { type: "model.streaming", payload: { kind: "text_delta", delta: "CALLBACK-WON" } } })',
+          '        write({ method: "session/event", params: { type: "turn.completed", payload: { response: "CALLBACK-WON", usage: { inputTokens: 12, outputTokens: 6 } } } })',
+          '      }, 340)',
+          '    } else if (mode === "controlled-callback") {',
+          '      write({ method: "session/event", params: { type: "session.updated", payload: { taskId: "exec_m4_ctrl", toolCallId: "tc_1", toolName: "Bash", taskKind: "bash", status: "running", description: "Controlled callback job" } } })',
+          '      const poll = setInterval(() => {',
+          '        if (controlFile && fs.existsSync(controlFile)) {',
+          '          clearInterval(poll)',
+          '          write({ method: "session/event", params: { type: "session.updated", payload: { taskId: "exec_m4_ctrl", toolName: "Bash", taskKind: "bash", status: "completed", description: "Controlled callback job" } } })',
+          '          write({ method: "session/event", params: { type: "turn.started", payload: { backgroundSource: "exec_m4_ctrl" } } })',
+          '          write({ method: "session/event", params: { type: "model.streaming", payload: { kind: "text_delta", delta: "CALLBACK-DONE" } } })',
+          '          write({ method: "session/event", params: { type: "turn.completed", payload: { response: "CALLBACK-DONE", usage: { inputTokens: 12, outputTokens: 6 } } } })',
+          '        }',
+          '      }, 15)',
+          '    } else {',
+          '      write({ method: "session/event", params: { type: "session.updated", payload: { taskId: "exec_m4_silent", toolCallId: "tc_1", toolName: "Bash", taskKind: "bash", status: "running", description: "Quiet background job" } } })',
+          '    }',
+          '    write({ method: "session/event", params: { type: "model.streaming", payload: { kind: "text_delta", delta: "STARTED_HALFWAY" } } })',
+          '    write({ method: "session/event", params: { type: "turn.completed", payload: { response: "STARTED_HALFWAY", usage: { inputTokens: 10, outputTokens: 5 } } } })',
+          '    return',
+          '  }',
+          '  write({ id: msg.id, result: {} })',
+          '})'
+        ].join('\n'), 'utf8')
+        return file
+      }
+
+      const withBgEnv = async (patch, body) => {
+        const keys = [
+          'AGENTDECK_BG_STALE_CAP_MS', 'AGENTDECK_BG_QUIET_MS', 'AGENTDECK_BG_WAIT_CAP_MS',
+          'AGENTDECK_BG_KEEPALIVE_MS', 'AGENTDECK_BG_QUERY_POLL_MS', 'AGENTDECK_BG_DRAIN_GRACE_MS',
+          'M4_RPC_LOG', 'M4_ZCODE_MODE', 'M4_CHILD_PID_FILE', 'M4_CONTROL_FILE'
+        ]
+        const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]))
+        for (const k of keys) delete process.env[k]
+        Object.assign(process.env, patch)
+        try { return await body() } finally {
+          for (const k of keys) {
+            if (prev[k] === undefined) delete process.env[k]
+            else process.env[k] = prev[k]
+          }
+        }
+      }
+
+      const isPidAlive = (pid) => {
+        if (!Number.isFinite(pid) || pid <= 0) return false
+        try { process.kill(pid, 0); return true } catch { return false }
+      }
+      const killPidQuietly = (pid) => {
+        if (!Number.isFinite(pid) || pid <= 0) return
+        try { process.kill(pid, 'SIGKILL') } catch {}
+      }
+
+      // M4-1：真实 TaskRunner + ZCode 静默不误杀、不按成功收尾、总上限 capped（真实子进程仍存活、isIdle=true、含 429 标签零自动重试、重启 I15 孤儿对账 + dismiss 全链路）
+      const runM4SilentAndCapped = async (RunnerCtor, createZcode) => {
+        const dir = await mkdtemp(path.join(temp, 'm4-silent-'))
+        const rpcLog = path.join(dir, 'rpc.jsonl')
+        const childPidFile = path.join(dir, 'child.pid')
+        const server = await writeM4FakeZcodeServer(dir)
+        const store = new TaskStore(dir)
+        const bgStore = new bgStoreMod.BackgroundTaskStore(dir)
+        const zcode = createZcode(() => ({ nodePath: process.execPath, zcodePath: server }))
+        const runner = new RunnerCtor(store, new Map([['zcode', zcode]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 2, retryBackoffMs: 10 }), undefined, { backgroundTaskStore: bgStore })
+        const readRpcs = () => {
+          try { return fsSyncForM4.readFileSync(rpcLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) } catch { return [] }
+        }
+        let childPid = 0
+        await withBgEnv({
+          M4_RPC_LOG: rpcLog,
+          M4_ZCODE_MODE: 'silent-429-child',
+          M4_CHILD_PID_FILE: childPidFile,
+          AGENTDECK_BG_QUIET_MS: '80',
+          AGENTDECK_BG_STALE_CAP_MS: '180',
+          AGENTDECK_BG_WAIT_CAP_MS: '550',
+          AGENTDECK_BG_KEEPALIVE_MS: '1000',
+          AGENTDECK_BG_QUERY_POLL_MS: '60000'
+        }, async () => {
+          try {
+            const task = store.create({ title: 'm4-silent', prompt: 'run bg', workdir: dir, backend: 'zcode' })
+            runner.enqueue(task)
+            await waitUntil('m4 stalled progress', () => {
+              const t = store.get(task.id)
+              return t?.status === 'running' && t.backgroundWait?.phase === 'post-turn' && t.backgroundWait?.progress === 'stalled'
+            }, 4000)
+            childPid = Number(fsSyncForM4.readFileSync(childPidFile, 'utf8').trim())
+            assert.equal(isPidAlive(childPid), true, 'M4 前置：测试子进程必须已启动存活')
+            // 跨过 stallMs 后：严禁取消、严禁提前收尾
+            assert.equal(readRpcs().filter((r) => r.method === 'session/cancelBackgroundTask').length, 0, 'I06 违例：静默期绝不得发 cancelBackgroundTask')
+            assert.equal(store.get(task.id)?.status, 'running', 'I06 违例：静默期绝不得提前结束任务')
+            assert.equal(runner.monitorManager.activeOwnerCount() >= 1, true, 'M4：等待期宿主 MonitorManager 必须持有在途 owner 记录')
+
+            // 等待到达总上限 bgWaitCapMs
+            await waitUntil('m4 capped terminal', () => {
+              const st = store.get(task.id)?.status
+              return st === 'failed' || st === 'done'
+            }, 6000)
+            // 等待超过 retryBackoffMs（10ms）与短窗口，验证不自动重试且不树杀后台子进程
+            await new Promise((r) => setTimeout(r, 120))
+            const finalTask = store.get(task.id)
+            assert.equal(finalTask?.status, 'failed', 'I07 违例：总上限到期绝不得按 ok=true 伪造成功')
+            assert.equal((finalTask?.error ?? '').includes('达到总上限'), true, 'I07：总上限错误文案必须明确指出达到总上限')
+            assert.equal((finalTask?.error ?? '').includes('结果尚未确认'), true, 'I07：总上限错误文案必须标明结果尚未确认')
+            assert.equal(finalTask?.failure?.retryable, false, 'I07 违例：含 429/timeout 文案标签的后台触顶绝不得标为 retryable')
+            assert.equal(finalTask?.failure?.code === 'rate_limit', false, 'I07 违例：任务标签含 429 不得误归类为 rate_limit')
+            assert.equal(finalTask?.attempt ?? 0, 0, 'I07 违例：含 429 标签的总上限触顶绝不得触发自动重试')
+            assert.equal(readRpcs().filter((r) => r.method === 'session/cancelBackgroundTask').length, 0, '§19.2 违例：总上限到期绝不得取消后台任务')
+            assert.equal(readRpcs().filter((r) => r.method === 'session/close').length, 0, 'Blocker 违例：ZCode 触顶绝不得 closeSession 杀 app-server')
+            assert.equal(isPidAlive(childPid), true, 'Blocker 违例：ZCode 触顶后 app-server 进程树内的后台子进程必须保持存活')
+            assert.equal(runner.isIdle(), true, 'M4：ZCode 触顶保留活会话后 runner.isIdle() 仍必须为 true（不泄漏运行槽）')
+
+            const events = store.readEvents(task.id, 0, Number.MAX_SAFE_INTEGER)
+            assert.equal(events.some((e) => e.kind === 'final'), false, 'I07：总上限到期绝不得把首回合半截回复发成 final')
+            const monEvents = events.filter((e) => e.kind === 'monitor' && e.data?.target?.id === 'exec_m4_silent')
+            assert.equal(monEvents.some((e) => e.data?.phase === 'changed' && e.data?.progress === 'stalled'), true, 'I06：静默必须落盘 progress=stalled 结构化 monitor 事件')
+            assert.equal(monEvents.some((e) => e.data?.liveness === 'dead'), false, 'I06：静默与总上限全过程绝不得将 liveness 判为 dead')
+            const endMon = monEvents.find((e) => e.data?.phase === 'ended')
+            assert.equal(endMon?.data?.exit, 'capped', 'I07：结束 monitor 事件 exit 必须为 capped')
+            assert.equal(endMon?.data?.reasonCode, 'total-cap')
+            assert.equal(endMon?.data?.endedBy, 'manager')
+            assert.equal(endMon?.data?.targetOutcome, 'unknown', 'I07：无主动查询证实 running 时 targetOutcome 必须为 unknown')
+            // 台账绝不伪造 completed/failed/dead
+            const ledgerRec = bgStore.list({ taskId: task.id })[0]
+            assert.equal(ledgerRec?.lastKnownStatus, 'running', 'I07/I15：总上限截断绝不得把台账记录伪造为 completed/failed')
+            assert.equal(runner.monitorManager.activeOwnerCount(), 0, 'I13：总上限收尾后宿主 MonitorManager 在途 owner 必须归零')
+
+            // M4 → 重启 → I15 孤儿对账 → dismiss-orphaned 全链路验证
+            await runner.shutdown()
+            bgStore.dispose()
+            killPidQuietly(childPid)
+            childPid = 0
+            const restartStore = new TaskStore(dir, { recoverRunning: false })
+            const restartBgStore = new bgStoreMod.BackgroundTaskStore(dir)
+            const restartRunner = new RunnerCtor(restartStore, new Map([['zcode', zcode]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }), undefined, { backgroundTaskStore: restartBgStore })
+            try {
+              const recRes = bgStoreMod.reconcileBackgroundTasksOnStartup({
+                store: restartStore,
+                backgroundStore: restartBgStore,
+                hostInstanceId: 'electron-m4-restarted',
+                probe: () => ({ state: 'dead' }),
+                pushEvent: () => {},
+                notifyTaskChanged: () => {}
+              })
+              assert.equal(recRes.reconciledOrphaned.length, 1, 'M4→I15：capped 后重启必须将未确认 running 台账对账为 orphaned')
+              assert.equal(restartStore.get(task.id)?.backgroundWait?.phase, 'orphaned', 'M4→I15：重启后任务必须呈现 orphaned 等待态')
+              const dismiss = await restartRunner.completeBackgroundWait(task.id, { action: 'dismiss-orphaned' })
+              assert.equal(dismiss.ok, true, 'M4→I15：人工 dismiss-orphaned 必须成功收口')
+              assert.equal(restartStore.get(task.id)?.backgroundWait, undefined, 'M4→I15：dismiss-orphaned 后必须清空 backgroundWait')
+            } finally {
+              await restartRunner.shutdown()
+              restartBgStore.dispose()
+            }
+          } finally {
+            killPidQuietly(childPid)
+            await runner.shutdown().catch(() => {})
+            try { bgStore.dispose() } catch {}
+          }
+        })
+      }
+
+      // M4-2：ZCode 同实例主动查询（v4/conversation/backgroundBashOutput）+ 双向跨任务 liveness/running 严格隔离 + 终态查询撤销旧 running + 畸形回包拒认 + 传输层超时/取消零 pending 泄漏
+      const runM4ZcodeQueryAndIsolation = async (RunnerCtor, createZcode, bgWaitMod = bgWaitMonMod) => {
+        // 2a) 真实 TaskRunner + ZCode 同实例主动查询与单任务隔离
+        {
+          const dir = await mkdtemp(path.join(temp, 'm4-query-'))
+          const rpcLog = path.join(dir, 'rpc.jsonl')
+          const server = await writeM4FakeZcodeServer(dir)
+          const store = new TaskStore(dir)
+          const bgStore = new bgStoreMod.BackgroundTaskStore(dir)
+          const zcode = createZcode(() => ({ nodePath: process.execPath, zcodePath: server }))
+          const runner = new RunnerCtor(store, new Map([['zcode', zcode]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }), undefined, { backgroundTaskStore: bgStore })
+          const readRpcs = () => {
+            try { return fsSyncForM4.readFileSync(rpcLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) } catch { return [] }
+          }
+          await withBgEnv({
+            M4_RPC_LOG: rpcLog,
+            M4_ZCODE_MODE: 'query-running',
+            AGENTDECK_BG_QUIET_MS: '90',
+            AGENTDECK_BG_STALE_CAP_MS: '200',
+            AGENTDECK_BG_WAIT_CAP_MS: '600',
+            AGENTDECK_BG_KEEPALIVE_MS: '1000',
+            AGENTDECK_BG_QUERY_POLL_MS: '60'
+          }, async () => {
+            try {
+              const task = store.create({ title: 'm4-query', prompt: 'run both', workdir: dir, backend: 'zcode' })
+              runner.enqueue(task)
+              await waitUntil('m4 query stalled', () => {
+                const t = store.get(task.id)
+                return t?.status === 'running' && t.backgroundWait?.phase === 'post-turn' && t.backgroundWait?.progress === 'stalled'
+              }, 4000)
+              const rpcsNow = readRpcs()
+              assert.equal(rpcsNow.some((r) => r.method === 'v4/conversation/backgroundBashOutput' && r.params?.workId === 'exec_m4_bash'), true, '§19.2：enforce 模式必须对 bash 任务发起同实例 backgroundBashOutput 查询')
+              assert.equal(rpcsNow.some((r) => r.method === 'v4/conversation/backgroundBashOutput' && r.params?.workId === 'agent_m4_sub'), false, '§19.2：非 bash 子代理不得发 backgroundBashOutput')
+              const waitSnap = store.get(task.id)?.backgroundWait
+              assert.equal(waitSnap?.progress, 'stalled', '§19.2 违例：无输出变化的主动查询绝不得刷新 progress 掩盖 stalled')
+              const bashItem = waitSnap?.tasks.find((t) => t.taskId === 'exec_m4_bash')
+              const subItem = waitSnap?.tasks.find((t) => t.taskId === 'agent_m4_sub')
+              assert.equal(bashItem?.liveness, 'alive', '§19.2：主动查询确认 running 的 bash 任务 liveness 必须为 alive')
+              assert.equal(subItem?.liveness, 'unknown', '§16 违例：单任务存活绝不得传染给同回合其他未证实任务')
+
+              await waitUntil('m4 query capped', () => {
+                const st = store.get(task.id)?.status
+                return st === 'failed' || st === 'done'
+              }, 6000)
+              const finalTask = store.get(task.id)
+              assert.equal(finalTask?.status, 'failed', 'I07 违例：总上限到期绝不得按 ok=true 伪造成功')
+              assert.equal((finalTask?.error ?? '').includes('仍在运行、被预算截断'), true, '§19.2：主动查询证实 running 时 capped 文案必须写明「仍在运行、被预算截断」')
+              assert.equal(readRpcs().filter((r) => r.method === 'session/cancelBackgroundTask').length, 0, '§19.2 违例：总上限到期绝不得取消后台任务')
+              const events = store.readEvents(task.id, 0, Number.MAX_SAFE_INTEGER)
+              const bashEnd = events.find((e) => e.kind === 'monitor' && e.data?.phase === 'ended' && e.data?.target?.id === 'exec_m4_bash')
+              const subEnd = events.find((e) => e.kind === 'monitor' && e.data?.phase === 'ended' && e.data?.target?.id === 'agent_m4_sub')
+              assert.equal(bashEnd?.data?.targetOutcome, 'running', '§19.2：bash 任务 capped 结束 targetOutcome 必须为 running')
+              assert.equal(bashEnd?.data?.liveness, 'alive')
+              assert.equal(subEnd?.data?.targetOutcome, 'unknown', '§16 违例：单任务存活绝不得传染给同回合其他未证实任务')
+              assert.equal(subEnd?.data?.liveness, 'unknown')
+              assert.equal(runner.monitorManager.activeOwnerCount(), 0)
+            } finally {
+              await runner.shutdown()
+              bgStore.dispose()
+            }
+          })
+        }
+        // 2b) 畸形 backgroundBashOutput 回包（workId 串任务 / 缺 output 字段）绝不得误判 running
+        {
+          const dir = await mkdtemp(path.join(temp, 'm4-malformed-'))
+          const server = await writeM4FakeZcodeServer(dir)
+          const store = new TaskStore(dir)
+          const zcode = createZcode(() => ({ nodePath: process.execPath, zcodePath: server }))
+          const runner = new RunnerCtor(store, new Map([['zcode', zcode]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }))
+          await withBgEnv({
+            M4_ZCODE_MODE: 'query-malformed',
+            AGENTDECK_BG_QUIET_MS: '70',
+            AGENTDECK_BG_STALE_CAP_MS: '150',
+            AGENTDECK_BG_WAIT_CAP_MS: '420',
+            AGENTDECK_BG_KEEPALIVE_MS: '1000',
+            AGENTDECK_BG_QUERY_POLL_MS: '50'
+          }, async () => {
+            try {
+              const task = store.create({ title: 'm4-malformed', prompt: 'run malformed', workdir: dir, backend: 'zcode' })
+              runner.enqueue(task)
+              await waitUntil('m4 malformed capped', () => store.get(task.id)?.status === 'failed', 4000)
+              const events = store.readEvents(task.id, 0, Number.MAX_SAFE_INTEGER)
+              const endMons = events.filter((e) => e.kind === 'monitor' && e.data?.phase === 'ended')
+              assert.equal(endMons.length >= 2, true)
+              assert.equal(endMons.every((e) => e.data?.targetOutcome === 'unknown'), true, '协议严谨性：workId 不匹配或缺失 output 字段绝不得判定为 running')
+            } finally {
+              await runner.shutdown()
+            }
+          })
+        }
+        // 2c) 双向跨任务存活/running 隔离 + 终态查询撤销旧 running 证据（假时钟确定性验证）
+        {
+          // 方向 A：A 终态时无 taskId 调用 noteProgress，已过 TTL 的 B 绝不得被传染为 alive
+          const mcA = clean.createManualMonitorClock()
+          const mgrA = new clean.MonitorManager({ clock: mcA, hostInstanceId: 'm4-iso-a', mode: { default: 'enforce' } })
+          let activeTasksA = [
+            { taskId: 'task_A', label: 'A', kind: 'bash', startedAt: mcA.wallNow(), lastActivityAt: mcA.wallNow() },
+            { taskId: 'task_B', label: 'B', kind: 'bash', startedAt: mcA.wallNow(), lastActivityAt: mcA.wallNow() }
+          ]
+          const updatesA = []
+          const capsA = []
+          const ctrlA = bgWaitMod.openBackgroundWaitMonitor({
+            since: mcA.wallNow(),
+            tasks: () => activeTasksA,
+            onStateChange: (u) => updatesA.push(u),
+            onCapped: (d) => capsA.push(d)
+          }, { manager: mgrA, identity: { taskId: 't_iso_a', runId: 'r_iso_a' }, targetId: 'bg-wait', attempt: 1, quietMs: 80, stallMs: 160, evidenceTtlMs: 100, totalMs: 300 })
+          mcA.advance(160) // A 和 B 均已过 TTL（100ms）且 stalled
+          assert.equal(updatesA.at(-1)?.taskLiveness?.task_B, 'unknown')
+          // A 终态移除，B 仍挂起，不带 taskId 喂集合进展
+          activeTasksA = [activeTasksA[1]]
+          ctrlA.noteProgress('terminal:task_A', 'target-status')
+          assert.equal(updatesA.at(-1)?.taskLiveness?.task_B, 'unknown', '方向A跨任务传染违例：A 终态无 ID noteProgress 绝不得将已过 TTL 的 B 刷为 alive')
+          assert.equal(updatesA.at(-1)?.liveness, 'unknown', '方向A跨任务传染违例：仅剩已过 TTL 的 B 时聚合 liveness 必须保持 unknown')
+          mcA.advance(140)
+          assert.equal(capsA.length, 1)
+          assert.equal(capsA[0].taskLiveness.task_B, 'unknown')
+          assert.equal(capsA[0].liveness, 'unknown')
+          assert.equal(capsA[0].targetOutcome, 'unknown')
+          mgrA.dispose('disposed')
+
+          // 方向 B：A 曾被查出 running 后过期，B 有普通进展 → 触顶时 runningTaskIds=[] 且 targetOutcome='unknown'
+          const mcB = clean.createManualMonitorClock()
+          const mgrB = new clean.MonitorManager({ clock: mcB, hostInstanceId: 'm4-iso-b', mode: { default: 'enforce' } })
+          const activeTasksB = [
+            { taskId: 'task_A', label: 'A', kind: 'bash', startedAt: mcB.wallNow(), lastActivityAt: mcB.wallNow() },
+            { taskId: 'task_B', label: 'B', kind: 'bash', startedAt: mcB.wallNow(), lastActivityAt: mcB.wallNow() }
+          ]
+          let allowARunning = true
+          const capsB = []
+          const ctrlB = bgWaitMod.openBackgroundWaitMonitor({
+            since: mcB.wallNow(),
+            tasks: () => activeTasksB,
+            queryTask: async (id) => {
+              if (id === 'task_A' && allowARunning) return { kind: 'output', status: 'running', outputBytes: 0, outputSignature: '0||running' }
+              return { kind: 'unavailable' }
+            },
+            onCapped: (d) => capsB.push(d)
+          }, { manager: mgrB, identity: { taskId: 't_iso_b', runId: 'r_iso_b' }, targetId: 'bg-wait', attempt: 1, quietMs: 120, stallMs: 180, evidenceTtlMs: 100, queryPollMs: 40, totalMs: 220 })
+          mcB.advance(40)
+          await new Promise((r) => setImmediate(r))
+          allowARunning = false
+          mcB.advance(100) // t=140：A 的 running 查询证据已过 TTL(100ms)；此时给 B 喂普通进展
+          ctrlB.noteProgress('b:progress', 'target-status', 'task_B')
+          mcB.advance(80) // t=220 触顶
+          assert.equal(capsB.length, 1)
+          assert.deepEqual(capsB[0].runningTaskIds, [], '方向B违例：A 证据已过期后触顶 runningTaskIds 必须为空')
+          assert.equal(capsB[0].targetOutcome, 'unknown', '方向B违例：A 过期 + B 仅普通进展时触顶 targetOutcome 绝不得沿用旧 running')
+          mgrB.dispose('disposed')
+
+          // 终态查询撤销矛盾的旧 running 缓存（TTL 内查到 completed → 立刻撤销 running，不抢回调但触顶不得报 running）
+          const mcC = clean.createManualMonitorClock()
+          const mgrC = new clean.MonitorManager({ clock: mcC, hostInstanceId: 'm4-iso-c', mode: { default: 'enforce' } })
+          let queryPhase = 0
+          const capsC = []
+          bgWaitMod.openBackgroundWaitMonitor({
+            since: mcC.wallNow(),
+            tasks: () => [{ taskId: 'task_C', label: 'C', kind: 'bash', startedAt: mcC.wallNow(), lastActivityAt: mcC.wallNow() }],
+            queryTask: async () => {
+              queryPhase++
+              if (queryPhase === 1) return { kind: 'output', status: 'running', outputBytes: 0, outputSignature: '0||running' }
+              return { kind: 'output', status: 'completed', outputBytes: 4, outputSignature: '4|done|completed' }
+            },
+            onCapped: (d) => capsC.push(d)
+          }, { manager: mgrC, identity: { taskId: 't_iso_c', runId: 'r_iso_c' }, targetId: 'bg-wait', attempt: 1, quietMs: 200, stallMs: 300, evidenceTtlMs: 500, queryPollMs: 40, totalMs: 120 })
+          mcC.advance(40); await new Promise((r) => setImmediate(r))
+          mcC.advance(40); await new Promise((r) => setImmediate(r))
+          assert.equal(queryPhase, 2, '终态查询前置：两次 poll 均须完成')
+          mcC.advance(40)
+          assert.equal(capsC.length, 1)
+          assert.deepEqual(capsC[0].runningTaskIds, [], '终态查询必须撤销矛盾的旧 running 缓存')
+          assert.equal(capsC[0].targetOutcome, 'unknown', '终态查询撤销后触顶绝不得误报仍在运行')
+          mgrC.dispose('disposed')
+
+          // 同任务普通状态/进展绝不得给历史查询的 running 证据续期（判官/Astra 第 2 轮反例）
+          const mcD = clean.createManualMonitorClock()
+          const mgrD = new clean.MonitorManager({ clock: mcD, hostInstanceId: 'm4-iso-d', mode: { default: 'enforce' } })
+          let allowDRunning = true
+          const capsD = []
+          const ctrlD = bgWaitMod.openBackgroundWaitMonitor({
+            since: mcD.wallNow(),
+            tasks: () => [{ taskId: 'task_R', label: 'R', kind: 'bash', startedAt: mcD.wallNow(), lastActivityAt: mcD.wallNow() }],
+            queryTask: async () => allowDRunning
+              ? { kind: 'output', status: 'running', outputBytes: 0, outputSignature: '0||running' }
+              : { kind: 'unavailable' },
+            onCapped: (d) => capsD.push(d)
+          }, { manager: mgrD, identity: { taskId: 't_iso_d', runId: 'r_iso_d' }, targetId: 'bg-wait', attempt: 1, quietMs: 200, stallMs: 300, evidenceTtlMs: 60, queryPollMs: 20, totalMs: 135 })
+          mcD.advance(20); await new Promise((r) => setImmediate(r))
+          allowDRunning = false
+          mcD.advance(50) // t=70（距 t=20 仅 50 < 60，普通进展只刷 livenessAt，绝不刷 runningVerifiedAt）
+          ctrlD.noteProgress('status-70', 'target-status', 'task_R')
+          ctrlD.noteEvidence('target-status', 'ev-70', 'task_R')
+          mcD.advance(50) // t=120（距 t=20 已 100 >= 60）
+          ctrlD.noteProgress('status-120', 'target-status', 'task_R')
+          mcD.advance(15) // t=135 触顶
+          assert.equal(capsD.length, 1)
+          assert.equal(capsD[0].taskLiveness.task_R, 'alive', '普通进展应继续维持同任务存活态')
+          assert.deepEqual(capsD[0].runningTaskIds, [], '同任务续期违例：普通状态/进展绝不得给历史查询 running 证据续期')
+          assert.equal(capsD[0].targetOutcome, 'unknown', '同任务续期违例：查询 running 过期后触顶 targetOutcome 必须归 unknown')
+          mgrD.dispose('disposed')
+        }
+        // 2d) ZcodeConnection.request 超时与 AbortSignal 立即摘除 pending，防查询无响应导致 pending 泄漏
+        {
+          const dir = await mkdtemp(path.join(temp, 'm4-rpc-leak-'))
+          const server = await writeM4FakeZcodeServer(dir)
+          const conn = new zcodeTransportMod.ZcodeConnection(process.execPath, server, dir, { M4_ZCODE_MODE: 'query-hang' })
+          try {
+            await conn.request('session/create', {})
+            assert.equal(conn.pendingCount(), 0)
+            let timedOutErr = null
+            try { await conn.request('v4/conversation/backgroundBashOutput', { sessionId: 's', workId: 'w' }, { timeoutMs: 40 }) } catch (e) { timedOutErr = e }
+            assert.equal(Boolean(timedOutErr), true, 'RPC 超时必须 reject')
+            assert.equal(conn.pendingCount(), 0, '传输层超时必须立即摘除 pending，零泄漏')
+            const ac = new AbortController()
+            const p = conn.request('v4/conversation/backgroundBashOutput', { sessionId: 's', workId: 'w2' }, { signal: ac.signal })
+            assert.equal(conn.pendingCount(), 1)
+            ac.abort()
+            let abortedErr = null
+            try { await p } catch (e) { abortedErr = e }
+            assert.equal(Boolean(abortedErr), true, 'AbortSignal 取消必须 reject')
+            assert.equal(conn.pendingCount(), 0, '传输层取消必须立即摘除 pending，零泄漏')
+          } finally {
+            await conn.kill().catch(() => {})
+          }
+        }
+      }
+
+      // M4-3：真实 TaskRunner + ZCode 的 background-task off vs shadow（含 sink-throw/ring-full/duplicate-signal）全量业务差分 + 假时钟契约 + 人工跳过
+      const runM4ShadowOffDiffAndManual = async (RunnerCtor, createZcode, bgWaitMod = bgWaitMonMod) => {
+        // 3a) 真实 TaskRunner + ZCode：off vs shadow + 3 故障注入，业务事件/RPC/调度次数逐字节一致
+        const runModeCase = async (mode, fault) => {
+          const dir = await mkdtemp(path.join(temp, `m4-diff-${mode}-${fault ?? 'clean'}-`))
+          const rpcLog = path.join(dir, 'rpc.jsonl')
+          const controlFile = path.join(dir, 'continue.flag')
+          const server = await writeM4FakeZcodeServer(dir)
+          const store = new TaskStore(dir)
+          let schedules = 0
+          let sinkWrites = 0
+          let monoNow = 0
+          const spyClock = {
+            monotonicNow: () => monoNow,
+            wallNow: () => Date.now(),
+            schedule() { schedules++; throw new Error(`background-task ${mode} must not schedule timers`) }
+          }
+          const hostManager = new clean.MonitorManager({
+            clock: spyClock,
+            hostInstanceId: `m4-diff-${mode}`,
+            mode: { default: mode },
+            ...(fault === 'ring-full' ? { ringCapacity: 2 } : {}),
+            traceSink: {
+              write() {
+                sinkWrites++
+                if (fault === 'sink-throw') throw new Error('injected shadow sink failure')
+              }
+            }
+          })
+          const zcode = createZcode(() => ({ nodePath: process.execPath, zcodePath: server }))
+          const runner = new RunnerCtor(store, new Map([['zcode', zcode]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }), undefined, { monitorManager: hostManager })
+          const readRpcs = () => {
+            try { return fsSyncForM4.readFileSync(rpcLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) } catch { return [] }
+          }
+          return await withBgEnv({
+            M4_RPC_LOG: rpcLog,
+            M4_ZCODE_MODE: 'controlled-callback',
+            M4_CONTROL_FILE: controlFile,
+            AGENTDECK_BG_QUIET_MS: '40',
+            AGENTDECK_BG_STALE_CAP_MS: '90',
+            AGENTDECK_BG_WAIT_CAP_MS: '180',
+            AGENTDECK_BG_KEEPALIVE_MS: '1000',
+            AGENTDECK_BG_QUERY_POLL_MS: '35'
+          }, async () => {
+            try {
+              const task = store.create({ title: 'm4-diff', prompt: 'run bg', workdir: dir, backend: 'zcode' })
+              runner.enqueue(task)
+              await waitUntil(`m4 diff ${mode} post-turn`, () => store.get(task.id)?.backgroundWait?.phase === 'post-turn', 4000)
+              // 故意跨过 quiet(40)/stall(90)/totalCap(180) 后再投递回调：off 与 shadow 都绝不得触发本地 capped/stalled/query
+              monoNow += 250
+              await new Promise((r) => setTimeout(r, 240))
+              assert.equal(store.get(task.id)?.status, 'running', `§9 违例：${mode} 模式下绝不得触发后台触顶或改写运行状态`)
+              assert.equal(store.get(task.id)?.backgroundWait?.progress, undefined, `§9 违例：${mode} 模式下绝不得向业务快照写入 stalled/quiet`)
+              const waitSnapshotDuringRun = store.get(task.id)?.backgroundWait
+              const normalizedWaitSnap = waitSnapshotDuringRun
+                ? {
+                    phase: waitSnapshotDuringRun.phase,
+                    canCompleteNow: waitSnapshotDuringRun.canCompleteNow,
+                    progress: waitSnapshotDuringRun.progress,
+                    tasks: waitSnapshotDuringRun.tasks.map((t) => ({ taskId: t.taskId, label: t.label, kind: t.kind, liveness: t.liveness }))
+                  }
+                : null
+              if (fault === 'duplicate-signal') {
+                // 重复交付同监控信号验证 shadow 幂等不伤业务
+                for (const rec of hostManager.list('background-task')) {
+                  hostManager.port.deliver({ kind: 'progress', identity: rec.identity, monitorId: rec.monitorId, target: rec.target, evidence: 'target-status', fingerprint: 'dup-fp' })
+                  hostManager.port.deliver({ kind: 'progress', identity: rec.identity, monitorId: rec.monitorId, target: rec.target, evidence: 'target-status', fingerprint: 'dup-fp' })
+                }
+              }
+              fsSyncForM4.writeFileSync(controlFile, 'go', 'utf8')
+              await waitUntil(`m4 diff ${mode} done`, () => store.get(task.id)?.status === 'done', 4000)
+              const rpcs = readRpcs()
+              const trace = hostManager.drainTrace()
+              // 全字段比对正式事件流（仅剥离非确定性 ts / eventId / runId / turnId / monitorId / elapsedMs）
+              const stripVolatile = (obj) => {
+                if (!obj || typeof obj !== 'object') return obj
+                if (Array.isArray(obj)) return obj.map(stripVolatile)
+                const out = {}
+                for (const [k, v] of Object.entries(obj)) {
+                  if (['ts', 'eventId', 'runId', 'turnId', 'monitorId', 'elapsedMs', 'since', 'lastActivityAt', 'startedAt'].includes(k)) continue
+                  out[k] = stripVolatile(v)
+                }
+                return out
+              }
+              const normalizedEvents = store.readEvents(task.id, 0, Number.MAX_SAFE_INTEGER).map(stripVolatile)
+              return {
+                status: store.get(task.id)?.status,
+                result: store.get(task.id)?.result,
+                schedules,
+                sinkWrites,
+                traceCount: trace.length,
+                queryRpcCount: rpcs.filter((r) => r.method === 'v4/conversation/backgroundBashOutput').length,
+                cancelRpcCount: rpcs.filter((r) => r.method === 'session/cancelBackgroundTask').length,
+                waitSnapJson: JSON.stringify(normalizedWaitSnap),
+                eventsJson: JSON.stringify(normalizedEvents)
+              }
+            } finally {
+              await runner.shutdown()
+              hostManager.dispose('disposed')
+            }
+          })
+        }
+
+        const offRes = await runModeCase('off')
+        const shadowClean = await runModeCase('shadow')
+        const shadowSinkThrow = await runModeCase('shadow', 'sink-throw')
+        const shadowRingFull = await runModeCase('shadow', 'ring-full')
+        const shadowDup = await runModeCase('shadow', 'duplicate-signal')
+
+        assert.equal(offRes.schedules, 0, '§9 违例：off 模式绝不得调度监测定时器')
+        assert.equal(offRes.queryRpcCount, 0, '§9 违例：off 模式严禁发起主动查询')
+        assert.equal(offRes.traceCount, 0)
+        for (const [label, res] of [['shadow', shadowClean], ['shadow/sink-throw', shadowSinkThrow], ['shadow/ring-full', shadowRingFull], ['shadow/duplicate-signal', shadowDup]]) {
+          assert.equal(res.schedules, 0, `§9 违例：${label} 绝不得调度监测定时器`)
+          assert.equal(res.queryRpcCount, 0, `§9 违例：${label} 严禁发起主动查询`)
+          assert.equal(res.cancelRpcCount, 0)
+          assert.equal(res.status, 'done')
+          assert.equal(res.result, 'CALLBACK-DONE')
+          assert.equal(res.waitSnapJson, offRes.waitSnapJson, `§9 违例：${label} 与 off 等待期任务快照必须一致`)
+          assert.equal(res.eventsJson, offRes.eventsJson, `§9 违例：${label} 与 off 正式事件流必须逐项全字段一致（零业务副作用）`)
+          assert.equal(res.sinkWrites > 0, true, `${label} 必须真实写入 shadow trace`)
+        }
+        assert.equal(shadowClean.traceCount > 0, true)
+
+        // 3b) 假时钟：quiet→stalled、重复指纹不恢复、新指纹恢复但不延后 totalMs、manual-complete 与 capped 同毫秒只裁决一次
+        {
+          const mc = clean.createManualMonitorClock()
+          const hostManager = new clean.MonitorManager({ clock: mc, hostInstanceId: 'm4-mc', mode: { default: 'enforce' } })
+          const states = []
+          const caps = []
+          const ctrl = bgWaitMod.openBackgroundWaitMonitor({
+            since: mc.wallNow(),
+            tasks: () => [{ taskId: 'bg_mc', label: 'mc-job', kind: 'bash', startedAt: mc.wallNow(), lastActivityAt: mc.wallNow() }],
+            onStateChange: (u) => states.push(u),
+            onCapped: (d) => caps.push(d)
+          }, { manager: hostManager, identity: { taskId: 't_mc', runId: 'r_mc', turnId: 'turn_1' }, targetId: 'bg-wait', attempt: 1, quietMs: 100, stallMs: 250, totalMs: 500 })
+          ctrl.noteProgress('fp-1', 'target-status', 'bg_mc')
+          mc.advance(100)
+          assert.equal(states.at(-1)?.progress, 'quiet')
+          mc.advance(150)
+          assert.equal(states.at(-1)?.progress, 'stalled')
+          assert.equal(caps.length, 0, 'I06：stalled 绝不触发 capped')
+          ctrl.noteProgress('fp-1', 'target-status', 'bg_mc')
+          assert.equal(states.at(-1)?.progress, 'stalled', 'I04：重放相同进展指纹绝不得把 stalled 伪装成 advancing')
+          ctrl.noteProgress('fp-2', 'target-status', 'bg_mc')
+          assert.equal(states.at(-1)?.progress, 'advancing')
+          mc.advance(250)
+          assert.equal(caps.length, 1, 'I03：新进展绝不得刷新绝对总上限 totalMs')
+          assert.equal(caps[0].exit, 'capped')
+          assert.equal(caps[0].targetOutcome, 'unknown')
+          assert.equal(hostManager.activeOwnerCount(), 0)
+
+          let cap2 = 0
+          const ctrl2 = bgWaitMod.openBackgroundWaitMonitor({
+            since: mc.wallNow(),
+            tasks: () => [{ taskId: 'bg_mc2', label: 'mc-job-2', kind: 'bash', startedAt: mc.wallNow(), lastActivityAt: mc.wallNow() }],
+            onCapped: () => { cap2++ }
+          }, { manager: hostManager, identity: { taskId: 't_mc2', runId: 'r_mc2', turnId: 'turn_2' }, targetId: 'bg-wait', attempt: 2, quietMs: 100, stallMs: 200, totalMs: 400 })
+          ctrl2.finish('manual-complete')
+          mc.advance(500)
+          assert.equal(cap2, 0, 'I01/I14：manual-complete 后绝不得再触发 capped')
+          const snap2 = hostManager.list('background-task').find((s) => s.identity.taskId === 't_mc2')
+          assert.equal(snap2?.end?.exit, 'woken')
+          assert.equal(snap2?.end?.reasonCode, 'manual-complete')
+          assert.equal(snap2?.end?.endedBy, 'caller')
+          hostManager.dispose('disposed')
+        }
+
+        // 3c) 真实 TaskRunner + 人工跳过 completeBackgroundWait（post-turn）：允许跳过并写 manual-complete 事件
+        {
+          const dir = await mkdtemp(path.join(temp, 'm4-manual-'))
+          const rpcLog = path.join(dir, 'rpc.jsonl')
+          const server = await writeM4FakeZcodeServer(dir)
+          const store = new TaskStore(dir)
+          const bgStore = new bgStoreMod.BackgroundTaskStore(dir)
+          const zcode = createZcode(() => ({ nodePath: process.execPath, zcodePath: server }))
+          const runner = new RunnerCtor(store, new Map([['zcode', zcode]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }), undefined, { backgroundTaskStore: bgStore })
+          const readRpcs = () => {
+            try { return fsSyncForM4.readFileSync(rpcLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) } catch { return [] }
+          }
+          await withBgEnv({
+            M4_RPC_LOG: rpcLog,
+            M4_ZCODE_MODE: 'silent',
+            AGENTDECK_BG_QUIET_MS: '5000',
+            AGENTDECK_BG_STALE_CAP_MS: '10000',
+            AGENTDECK_BG_WAIT_CAP_MS: '20000'
+          }, async () => {
+            try {
+              const task = store.create({ title: 'm4-manual', prompt: 'run bg', workdir: dir, backend: 'zcode' })
+              runner.enqueue(task)
+              await waitUntil('m4 manual post-turn', () => store.get(task.id)?.backgroundWait?.phase === 'post-turn', 4000)
+              const skip = await runner.completeBackgroundWait(task.id, { action: 'skip', runId: store.get(task.id)?.runId, since: store.get(task.id)?.backgroundWait?.since })
+              assert.equal(skip.ok, true, '人工 post-turn 跳过必须成功')
+              await waitUntil('m4 manual done', () => store.get(task.id)?.status === 'done', 4000)
+              assert.equal(readRpcs().some((r) => r.method === 'session/cancelBackgroundTask' && r.params?.taskId === 'exec_m4_silent'), true, '人工跳过仍尝试清理残留任务')
+              const manualEnd = store.readEvents(task.id, 0, Number.MAX_SAFE_INTEGER).find((e) => e.kind === 'monitor' && e.data?.phase === 'ended' && e.data?.reasonCode === 'manual-complete')
+              assert.equal(manualEnd?.data?.exit, 'woken')
+              assert.equal(manualEnd?.data?.endedBy, 'caller')
+              assert.equal(manualEnd?.data?.targetOutcome, 'unknown')
+              assert.equal(runner.monitorManager.activeOwnerCount(), 0)
+            } finally {
+              await runner.shutdown()
+              bgStore.dispose()
+            }
+          })
+        }
+      }
+
+      // M4-4：在途降级（setMode enforce→shadow）与宿主已 dispose 拒接开单：绝不泄漏运行槽、绝不杀后台子进程、绝不自动重试
+      const runM4InflightDowngrade = async (RunnerCtor, createZcode, bgWaitMod = bgWaitMonMod) => {
+        // 4a) 真实 TaskRunner + ZCode 在途降级
+        const dir = await mkdtemp(path.join(temp, 'm4-downgrade-'))
+        const rpcLog = path.join(dir, 'rpc.jsonl')
+        const childPidFile = path.join(dir, 'child.pid')
+        const server = await writeM4FakeZcodeServer(dir)
+        const store = new TaskStore(dir)
+        const zcode = createZcode(() => ({ nodePath: process.execPath, zcodePath: server }))
+        const runner = new RunnerCtor(store, new Map([['zcode', zcode]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 2, retryBackoffMs: 10 }))
+        const readRpcs = () => {
+          try { return fsSyncForM4.readFileSync(rpcLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) } catch { return [] }
+        }
+        let childPid = 0
+        await withBgEnv({
+          M4_RPC_LOG: rpcLog,
+          M4_ZCODE_MODE: 'silent-429-child',
+          M4_CHILD_PID_FILE: childPidFile,
+          AGENTDECK_BG_QUIET_MS: '5000',
+          AGENTDECK_BG_STALE_CAP_MS: '10000',
+          AGENTDECK_BG_WAIT_CAP_MS: '30000',
+          AGENTDECK_BG_KEEPALIVE_MS: '200'
+        }, async () => {
+          try {
+            const task = store.create({ title: 'm4-downgrade', prompt: 'run bg', workdir: dir, backend: 'zcode' })
+            runner.enqueue(task)
+            await waitUntil('m4 downgrade post-turn', () => store.get(task.id)?.backgroundWait?.phase === 'post-turn', 4000)
+            childPid = Number(fsSyncForM4.readFileSync(childPidFile, 'utf8').trim())
+            assert.equal(isPidAlive(childPid), true)
+            assert.equal(runner.monitorManager.activeOwnerCount() >= 1, true)
+            // 在途强制降级 enforce → shadow
+            runner.monitorManager.setMode({ default: 'shadow' })
+            await waitUntil('m4 downgrade exits wait', () => store.get(task.id)?.status === 'failed', 1500)
+            const finalTask = store.get(task.id)
+            assert.equal((finalTask?.error ?? '').includes('降级'), true, '降级退出必须明确提示监测降级/释放')
+            assert.equal(finalTask?.failure?.retryable, false, '降级退出绝不得触发自动重试')
+            assert.equal(finalTask?.attempt ?? 0, 0)
+            assert.equal(runner.monitorManager.activeOwnerCount(), 0)
+            assert.equal(runner.isIdle(), true, 'High 违例：在途降级后必须释放运行槽（runner.isIdle()===true）')
+            assert.equal(readRpcs().filter((r) => r.method === 'session/cancelBackgroundTask').length, 0)
+            assert.equal(isPidAlive(childPid), true, '在途降级退出不得树杀仍在跑的后台子进程')
+          } finally {
+            killPidQuietly(childPid)
+            await runner.shutdown()
+          }
+        })
+
+        // 4b) 宿主管理器已 dispose 时开单：必须经 onReleased 退场，不得静默挂死
+        const mc = clean.createManualMonitorClock()
+        const disposedMgr = new clean.MonitorManager({ clock: mc, hostInstanceId: 'm4-disposed', mode: { default: 'enforce' } })
+        disposedMgr.dispose('disposed')
+        const releasedReasons = []
+        bgWaitMod.openBackgroundWaitMonitor({
+          since: mc.wallNow(),
+          tasks: () => [{ taskId: 'bg_d', label: 'd', kind: 'bash', startedAt: mc.wallNow(), lastActivityAt: mc.wallNow() }],
+          onCapped: () => {},
+          onReleased: (reason) => releasedReasons.push(reason)
+        }, { manager: disposedMgr, identity: { taskId: 't_d', runId: 'r_d' }, targetId: 'bg-wait', attempt: 1 })
+        await new Promise((r) => setTimeout(r, 20))
+        assert.deepEqual(releasedReasons, ['disposed'], '宿主已 dispose 拒接开单时必须异步通知 onReleased 退场')
+
+        // 4c) opened traceSink 同步 dispose 重入：BackgroundTaskObserver 绝不把已结束句柄登记进 activeWaits，且适配器异步收到 onReleased
+        {
+          const mcSync = clean.createManualMonitorClock()
+          let syncMgr
+          syncMgr = new clean.MonitorManager({
+            clock: mcSync,
+            hostInstanceId: 'm4-sync-dispose',
+            mode: { default: 'enforce' },
+            traceSink: {
+              write(entry) {
+                if (entry.type === 'opened') syncMgr.dispose('disposed')
+              }
+            }
+          })
+          const dirSync = await mkdtemp(path.join(temp, 'm4-sync-disp-'))
+          const stSync = new TaskStore(dirSync, { recoverRunning: false })
+          const tSync = stSync.create({ title: 'sync-disp', prompt: 'p', workdir: dirSync, backend: 'zcode' })
+          const claimSync = { taskId: tSync.id, runId: 'run_sync_1' }
+          const obsSync = new observerMod.BackgroundTaskObserver({
+            monitorManager: syncMgr,
+            taskOf: (id) => stSync.get(id),
+            isCurrentRun: () => true,
+            updateIf: (id, exp, patch) => stSync.updateIf(id, exp, patch),
+            emitHostMonitorEvent: (id, ev, exp) => stSync.appendEvent(id, ev, exp),
+            pushTask: () => {}
+          })
+          const syncAdapterReleased = []
+          obsSync.onBackgroundWaitStart(tSync.id, {
+            since: mcSync.wallNow(),
+            tasks: () => [{ taskId: 'bg_sync', label: 'sync', kind: 'bash', startedAt: mcSync.wallNow(), lastActivityAt: mcSync.wallNow() }],
+            onCapped: () => {},
+            onReleased: (r) => syncAdapterReleased.push(r)
+          }, claimSync, { seq: 1, id: 'turn_sync' })
+          // 同步返回瞬间 activeWaits 不得留有已结束句柄（且 adapter onReleased 延后到微任务，不发生同步重入）
+          assert.equal(obsSync.activeWaits.size, 0, 'High 违例：opened traceSink 同步 dispose 后观察器绝不得登记已结束句柄')
+          assert.equal(syncAdapterReleased.length, 0, '同步初始化期间 onReleased 必须延后至微任务，防适配器同步重入')
+          await new Promise((r) => setImmediate(r))
+          assert.deepEqual(syncAdapterReleased, ['disposed'], '微任务后适配器必须收到 onReleased')
+        }
+
+        // 4d) 在途查询不响应 AbortSignal 时降级：Promise.race 立即随 abort 兑现并清理 3s 计时器（零悬空定时器）
+        {
+          const mcQ = clean.createManualMonitorClock()
+          const mgrQ = new clean.MonitorManager({ clock: mcQ, hostInstanceId: 'm4-abort-q', mode: { default: 'enforce' } })
+          let observedSignal = null
+          const relQ = []
+          const origSetTimeout = globalThis.setTimeout
+          const origClearTimeout = globalThis.clearTimeout
+          const liveQueryTimers = new Set()
+          globalThis.setTimeout = function patchedSetTimeout(fn, ms, ...args) {
+            const handle = origSetTimeout.call(globalThis, fn, ms, ...args)
+            if (ms === 3000) liveQueryTimers.add(handle)
+            return handle
+          }
+          globalThis.clearTimeout = function patchedClearTimeout(handle) {
+            liveQueryTimers.delete(handle)
+            return origClearTimeout.call(globalThis, handle)
+          }
+          try {
+            bgWaitMod.openBackgroundWaitMonitor({
+              since: mcQ.wallNow(),
+              tasks: () => [{ taskId: 'bg_hang', label: 'hang', kind: 'bash', startedAt: mcQ.wallNow(), lastActivityAt: mcQ.wallNow() }],
+              queryTask: (_id, sig) => {
+                observedSignal = sig
+                return new Promise(() => {}) // 故意忽略 abort 永不 resolve
+              },
+              onCapped: () => {},
+              onReleased: (r) => relQ.push(r)
+            }, { manager: mgrQ, identity: { taskId: 't_hq', runId: 'r_hq' }, targetId: 'bg-wait', attempt: 1, quietMs: 200, stallMs: 400, queryPollMs: 30, totalMs: 1000 })
+            mcQ.advance(30)
+            await new Promise((r) => setImmediate(r))
+            assert.equal(Boolean(observedSignal) && !observedSignal.aborted, true, '前置：不响应 abort 的查询必须已在途')
+            assert.equal(liveQueryTimers.size, 1, '前置：3s 查询超时计时器已武装')
+            mgrQ.setMode({ default: 'shadow' })
+            await new Promise((r) => setImmediate(r))
+            assert.equal(observedSignal.aborted, true, '降级必须立即中止在途查询 AbortSignal')
+            assert.deepEqual(relQ, ['disposed'])
+            assert.equal(liveQueryTimers.size, 0, 'High 违例：不响应 abort 的查询在降级后仍必须立即清理 3s 超时计时器')
+            assert.equal(mgrQ.activeOwnerCount(), 0)
+          } finally {
+            globalThis.setTimeout = origSetTimeout
+            globalThis.clearTimeout = origClearTimeout
+            mgrQ.dispose('disposed')
+          }
+        }
+      }
+
+      // M4-5：Claude 静默 capped + 排水窗重非空撤销 + 进程提前退出有未决任务；AGY 静默 capped + 进程提前退出有未决任务
+      const runM4ClaudeAndAgyPaths = async (claudeBackendMod, agyBackendMod) => {
+        const dir = await mkdtemp(path.join(temp, 'm4-cl-agy-'))
+        const fakeBinDir = path.join(dir, 'bin')
+        const fakePkgDir = path.join(fakeBinDir, 'node_modules', 'fake-m4-cli')
+        fsSyncForM4.mkdirSync(fakePkgDir, { recursive: true })
+        const claudeCli = path.join(fakePkgDir, 'claude.js')
+        await writeFile(claudeCli, [
+          '#!/usr/bin/env node',
+          `const emit = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');`,
+          `let buf = ''; process.stdin.setEncoding('utf8');`,
+          `process.stdin.on('data', (c) => { buf += c });`,
+          `process.stdin.on('end', () => {`,
+          `  const prompt = buf.trim();`,
+          `  emit({ type: 'system', subtype: 'init', session_id: 'sess_cl_m4', claude_code_version: '2.1.286', model: 'fake-m4' });`,
+          `  emit({ type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'text', text: 'HALFWAY_CLAUDE' }] } });`,
+          `  emit({ type: 'system', subtype: 'task_started', task_id: 'cl_bg_1', task_type: 'local_bash', description: 'silent claude job', is_backgrounded: true });`,
+          `  emit({ type: 'result', result: 'HALFWAY_CLAUDE', is_error: false, duration_ms: 30, num_turns: 1, total_cost_usd: 0.01, usage: { input_tokens: 40, output_tokens: 8 } });`,
+          `  if (prompt === 'CLAUDE_DRAIN_REPOP') {`,
+          `    setTimeout(() => emit({ type: 'system', subtype: 'background_tasks_changed', tasks: [] }), 20);`,
+          `    setTimeout(() => emit({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'cl_bg_2', task_type: 'local_bash', description: 'repopulated job', status: 'running' }] }), 45);`,
+          `    setTimeout(() => process.exit(0), 5000);`,
+          `    return;`,
+          `  }`,
+          `  if (prompt === 'CLAUDE_EARLY_EXIT') {`,
+          `    setTimeout(() => process.exit(0), 50);`,
+          `    return;`,
+          `  }`,
+          `  if (prompt === 'CLAUDE_EMPTY_DRAIN_HANDOVER') {`,
+          `    setTimeout(() => emit({ type: 'system', subtype: 'background_tasks_changed', tasks: [] }), 120);`,
+          `    setTimeout(() => {`,
+          `      emit({ type: 'system', subtype: 'init', session_id: 'sess_cl_m4', claude_code_version: '2.1.286', model: 'fake-m4' });`,
+          `      emit({ type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'text', text: 'CLAUDE_DRAIN_WON' }] } });`,
+          `      emit({ type: 'result', result: 'CLAUDE_DRAIN_WON', is_error: false, duration_ms: 40, num_turns: 2, total_cost_usd: 0.02, usage: { input_tokens: 20, output_tokens: 6 } });`,
+          `      process.exit(0);`,
+          `    }, 320);`,
+          `    return;`,
+          `  }`,
+          `  if (prompt === 'CLAUDE_NONTERMINAL_NOTIF') {`,
+          `    setTimeout(() => emit({ type: 'system', subtype: 'task_notification', task_id: 'cl_bg_1', status: 'running' }), 30);`,
+          `    setTimeout(() => emit({ type: 'system', subtype: 'task_notification', task_id: 'cl_bg_1', status: 'completed' }), 70);`,
+          `    setTimeout(() => {`,
+          `      emit({ type: 'system', subtype: 'init', session_id: 'sess_cl_m4', claude_code_version: '2.1.286', model: 'fake-m4' });`,
+          `      emit({ type: 'result', result: 'NOTIF_DONE', is_error: false, duration_ms: 40, num_turns: 2, total_cost_usd: 0.02, usage: { input_tokens: 20, output_tokens: 6 } });`,
+          `      process.exit(0);`,
+          `    }, 100);`,
+          `    return;`,
+          `  }`,
+          `  setTimeout(() => process.exit(0), 5000);`,
+          `});`
+        ].join('\n'), 'utf8')
+        const agyCli = path.join(fakePkgDir, 'agy.js')
+        await writeFile(agyCli, [
+          '#!/usr/bin/env node',
+          `import readline from 'node:readline';`,
+          `const emit = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');`,
+          `const su = (payload) => emit({ event: 'step_update', step_update: payload });`,
+          `const rl = readline.createInterface({ input: process.stdin });`,
+          `rl.on('line', (line) => {`,
+          `  if (!line.trim()) return;`,
+          `  const msg = JSON.parse(line);`,
+          `  const content = String(msg?.message?.content ?? '');`,
+          `  emit({ event: 'init', conversation_id: 'conv_agy_m4', init: { model: 'gemini-fake' } });`,
+          `  su({ conversation_id: 'conv_agy_m4', step_index: 2, state: 'ACTIVE', step_type: 'subagent', tool_name: 'invoke_subagent', tool_info: { name: 'invoke_subagent', parameters: { Role: 'SilentWorker' } } });`,
+          `  su({ conversation_id: 'conv_agy_m4', step_index: 2, state: 'DONE', step_type: 'subagent', duration_seconds: 0.1, tool_info: { name: 'invoke_subagent', parameters: { Role: 'SilentWorker' }, output: 'launched' } });`,
+          `  su({ conversation_id: 'conv_agy_m4', step_index: 3, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'HALFWAY_AGY' });`,
+          `  su({ conversation_id: 'conv_agy_m4', step_index: 3, state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 30, output_tokens: 5, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 35 } });`,
+          `  if (content.startsWith('AGY_EARLY_EXIT')) {`,
+          `    setTimeout(() => process.exit(0), 50);`,
+          `    return;`,
+          `  }`,
+          `  setTimeout(() => process.exit(0), 5000);`,
+          `});`
+        ].join('\n'), 'utf8')
+        for (const name of ['claude', 'agy']) {
+          if (process.platform === 'win32') {
+            await writeFile(path.join(fakeBinDir, `${name}.cmd`), `@ECHO OFF\r\nnode "%~dp0\\node_modules\\fake-m4-cli\\${name}.js" %*\r\n`, 'utf8')
+          } else {
+            await writeFile(path.join(fakeBinDir, name), `#!/bin/sh\nexec node "${path.join(fakePkgDir, `${name}.js`)}" "$@"\n`, { mode: 0o755 })
+          }
+        }
+        const prevPath = process.env.PATH ?? ''
+        process.env.PATH = `${fakeBinDir}${path.delimiter}${prevPath}`
+        try {
+          const claude = claudeBackendMod.createClaudeBackend()
+          const agy = agyBackendMod.createAgyBackend()
+          // 5a) Claude 静默 capped
+          await withBgEnv({ AGENTDECK_BG_QUIET_MS: '60', AGENTDECK_BG_STALE_CAP_MS: '140', AGENTDECK_BG_WAIT_CAP_MS: '420', AGENTDECK_BG_KEEPALIVE_MS: '800' }, async () => {
+            const events = [], waits = [], turnEnds = []
+            let caught = null
+            try {
+              await claude.start({
+                prompt: 'SILENT_CLAUDE', workdir: dir, mode: 'yolo', turn: { seq: 1, id: 'cl-m4' },
+                events: { onEvent: (e) => events.push(e), onHeartbeat: () => {}, onBackgroundWait: (w) => waits.push(w), onTurnEnd: (r) => turnEnds.push(r) }
+              })
+            } catch (err) { caught = err }
+            assert.equal(turnEnds.length, 1)
+            assert.equal(turnEnds[0].ok, false, 'I06/I07 违例：Claude 总上限到期绝不得按 ok=true 伪造成功')
+            assert.equal(turnEnds[0].endReason, 'background-wait-capped')
+            assert.equal(caught?.endReason, 'background-wait-capped')
+            assert.equal(waits.some((w) => w && w.progress === 'stalled'), true)
+            assert.equal(events.some((e) => e.kind === 'usage'), true)
+            assert.equal(events.some((e) => e.kind === 'final'), false)
+            assert.equal(waits.at(-1), null)
+          })
+          // 5b) Claude 排水窗在 background_tasks_changed [] → [newTask] 后必须撤销，绝不提前按 ok=true 收尾
+          await withBgEnv({ AGENTDECK_BG_DRAIN_GRACE_MS: '90', AGENTDECK_BG_QUIET_MS: '120', AGENTDECK_BG_STALE_CAP_MS: '220', AGENTDECK_BG_WAIT_CAP_MS: '480', AGENTDECK_BG_KEEPALIVE_MS: '800' }, async () => {
+            const events = [], waits = [], turnEnds = []
+            let caught = null
+            try {
+              await claude.start({
+                prompt: 'CLAUDE_DRAIN_REPOP', workdir: dir, mode: 'yolo', turn: { seq: 2, id: 'cl-drain' },
+                events: { onEvent: (e) => events.push(e), onHeartbeat: () => {}, onBackgroundWait: (w) => waits.push(w), onTurnEnd: (r) => turnEnds.push(r) }
+              })
+            } catch (err) { caught = err }
+            assert.equal(turnEnds.length, 1)
+            assert.equal(turnEnds[0].ok, false, 'High 违例：Claude 列表重非空后旧 drainTimer 绝不得绕过唯一裁决者判成功')
+            assert.equal(turnEnds[0].endReason, 'background-wait-capped')
+            assert.equal(Boolean(caught), true)
+            assert.equal(events.some((e) => e.kind === 'final'), false)
+          })
+          // 5c) Claude 进程提前退出但仍有未决后台任务：绝不复用首段 result 伪造 ok=true 或发 final（保留 usage）
+          await withBgEnv({ AGENTDECK_BG_QUIET_MS: '5000', AGENTDECK_BG_STALE_CAP_MS: '10000', AGENTDECK_BG_WAIT_CAP_MS: '20000' }, async () => {
+            const events = [], turnEnds = []
+            let caught = null
+            try {
+              await claude.start({
+                prompt: 'CLAUDE_EARLY_EXIT', workdir: dir, mode: 'yolo', turn: { seq: 3, id: 'cl-exit' },
+                events: { onEvent: (e) => events.push(e), onHeartbeat: () => {}, onBackgroundWait: () => {}, onTurnEnd: (r) => turnEnds.push(r) }
+              })
+            } catch (err) { caught = err }
+            assert.equal(turnEnds.length, 1)
+            assert.equal(turnEnds[0].ok, false, 'High 违例：Claude 有未决后台任务时进程提前退出绝不得按 ok=true 伪造成功')
+            assert.equal(Boolean(caught), true)
+            assert.equal(events.some((e) => e.kind === 'usage'), true, 'Claude 提前退出仍须保留已累加 usage')
+            assert.equal(events.some((e) => e.kind === 'final'), false, 'High 违例：Claude 有未决后台任务提前退出绝不得发 final')
+          })
+          // 5d) AGY 静默 capped
+          await withBgEnv({ AGENTDECK_BG_QUIET_MS: '60', AGENTDECK_BG_STALE_CAP_MS: '140', AGENTDECK_BG_WAIT_CAP_MS: '420', AGENTDECK_BG_KEEPALIVE_MS: '800' }, async () => {
+            const events = [], waits = [], turnEnds = []
+            let caught = null
+            try {
+              await agy.start({
+                prompt: 'AGY_SILENT_CAP', workdir: dir, mode: 'yolo', turn: { seq: 4, id: 'agy-cap' },
+                events: { onEvent: (e) => events.push(e), onHeartbeat: () => {}, onBackgroundWait: (w) => waits.push(w), onTurnEnd: (r) => turnEnds.push(r) }
+              })
+            } catch (err) { caught = err }
+            assert.equal(turnEnds.length, 1)
+            assert.equal(turnEnds[0].ok, false, 'I06/I07 违例：AGY 总上限到期绝不得按 ok=true 伪造成功')
+            assert.equal(turnEnds[0].endReason, 'background-wait-capped')
+            assert.equal(caught?.endReason, 'background-wait-capped')
+            assert.equal(waits.some((w) => w && w.progress === 'stalled'), true)
+            assert.equal(events.some((e) => e.kind === 'usage'), true)
+            assert.equal(events.some((e) => e.kind === 'final'), false)
+            assert.equal(waits.at(-1), null)
+          })
+          // 5e) AGY 进程提前退出 code=0 但仍有未决后台任务：绝不按已流出文本伪造 ok=true 或发 final（保留 usage）
+          await withBgEnv({ AGENTDECK_BG_QUIET_MS: '5000', AGENTDECK_BG_STALE_CAP_MS: '10000', AGENTDECK_BG_WAIT_CAP_MS: '20000' }, async () => {
+            const events = [], turnEnds = []
+            let caught = null
+            try {
+              await agy.start({
+                prompt: 'AGY_EARLY_EXIT', workdir: dir, mode: 'yolo', turn: { seq: 5, id: 'agy-exit' },
+                events: { onEvent: (e) => events.push(e), onHeartbeat: () => {}, onBackgroundWait: () => {}, onTurnEnd: (r) => turnEnds.push(r) }
+              })
+            } catch (err) { caught = err }
+            assert.equal(turnEnds.length, 1)
+            assert.equal(turnEnds[0].ok, false, 'High 违例：AGY 有未决后台任务时进程提前退出绝不得按 ok=true 伪造成功')
+            assert.equal(Boolean(caught), true)
+            assert.equal(events.some((e) => e.kind === 'usage'), true, 'AGY 提前退出仍须保留步骤 usage')
+            assert.equal(events.some((e) => e.kind === 'final'), false, 'High 违例：AGY 有未决后台任务提前退出绝不得发 final')
+          })
+          // 5f) Claude background_tasks_changed 空列表原子交权给排水窗，不被 totalMs 抢跑判失败
+          await withBgEnv({ AGENTDECK_BG_QUIET_MS: '5000', AGENTDECK_BG_STALE_CAP_MS: '10000', AGENTDECK_BG_WAIT_CAP_MS: '240', AGENTDECK_BG_DRAIN_GRACE_MS: '600', AGENTDECK_BG_KEEPALIVE_MS: '1000' }, async () => {
+            const turnEnds = []
+            const session = await claude.start({
+              prompt: 'CLAUDE_EMPTY_DRAIN_HANDOVER', workdir: dir, mode: 'yolo', turn: { seq: 6, id: 'cl-empty-drain' },
+              events: { onEvent: () => {}, onHeartbeat: () => {}, onBackgroundWait: () => {}, onTurnEnd: (r) => turnEnds.push(r) }
+            })
+            await session.close()
+            assert.equal(turnEnds.length, 1)
+            assert.equal(turnEnds[0].ok, true, 'High 违例：Claude 空列表交权排水窗后不得被原 totalMs 抢跑判失败')
+            assert.equal(turnEnds[0].response, 'CLAUDE_DRAIN_WON')
+          })
+          // 5g) Claude 非终态 task_notification（status:'running'）不得提前锁死 terminal 吞掉后续真实 completed
+          await withBgEnv({ AGENTDECK_BG_QUIET_MS: '5000', AGENTDECK_BG_STALE_CAP_MS: '10000', AGENTDECK_BG_WAIT_CAP_MS: '5000' }, async () => {
+            const signals = []
+            const turnEnds = []
+            const session = await claude.start({
+              prompt: 'CLAUDE_NONTERMINAL_NOTIF', workdir: dir, mode: 'yolo', turn: { seq: 7, id: 'cl-nonterm' },
+              events: { onEvent: () => {}, onHeartbeat: () => {}, onBackgroundWait: () => {}, onMonitorSignal: (s) => signals.push(s), onTurnEnd: (r) => turnEnds.push(r) }
+            })
+            await session.close()
+            assert.equal(turnEnds[0]?.ok, true)
+            const terminals = signals.filter((s) => s.observation.providerTaskId === 'cl_bg_1' && s.observation.event === 'terminal')
+            assert.equal(terminals.length, 1, 'Medium 违例：非终态 task_notification 绝不得提前发 terminal 吞掉真实 completed')
+            assert.equal(terminals[0].observation.outcome, 'succeeded', '真实 completed 通知必须准确映射为 succeeded')
+          })
+        } finally {
+          process.env.PATH = prevPath
+        }
+      }
+
+      // M4-6：ZCode 排水窗交权 + 排水窗内 tool.updated 兜底登记重挂（扣减剩余 totalMs，防永久占槽或无限续预算）
+      const runM4ZcodeDrainHandover = async (RunnerCtor, createZcode) => {
+        // 6a) 最后一个后台任务终态后原子交权给排水窗，绝不被紧随其后的 bgWaitCapMs 抢跑判成 capped
+        {
+          const dir = await mkdtemp(path.join(temp, 'm4-drain-handover-'))
+          const server = await writeM4FakeZcodeServer(dir)
+          const store = new TaskStore(dir)
+          const zcode = createZcode(() => ({ nodePath: process.execPath, zcodePath: server }))
+          const runner = new RunnerCtor(store, new Map([['zcode', zcode]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }))
+          await withBgEnv({
+            M4_ZCODE_MODE: 'drain-handover',
+            AGENTDECK_BG_QUIET_MS: '5000',
+            AGENTDECK_BG_STALE_CAP_MS: '10000',
+            AGENTDECK_BG_WAIT_CAP_MS: '260',
+            AGENTDECK_BG_DRAIN_GRACE_MS: '500',
+            AGENTDECK_BG_KEEPALIVE_MS: '1000'
+          }, async () => {
+            try {
+              const task = store.create({ title: 'm4-drain', prompt: 'run drain', workdir: dir, backend: 'zcode' })
+              runner.enqueue(task)
+              await waitUntil('m4 drain terminal', () => {
+                const st = store.get(task.id)?.status
+                return st === 'done' || st === 'failed'
+              }, 4000)
+              const finalTask = store.get(task.id)
+              assert.equal(finalTask?.status, 'done', 'Medium 违例：最后后台任务已终态交权给排水窗后，不得被 totalMs 抢跑判成 capped 失败')
+              assert.equal(finalTask?.result, 'CALLBACK-WON')
+              assert.equal(runner.monitorManager.activeOwnerCount(), 0)
+            } finally {
+              await runner.shutdown()
+            }
+          })
+        }
+        // 6b) 排水窗内仅经 tool.updated/result 兜底登记新后台任务：必须撤销排水窗、按单调剩余总预算重挂唯一监测器并在原总上限内 capped
+        // （总上限 520ms，340ms 兜底重挂剩余仅 ~180ms；若错重置满 520ms 将拖到 ~860ms+，受 <720ms 严格拦截）
+        {
+          const dir = await mkdtemp(path.join(temp, 'm4-drain-fallback-'))
+          const server = await writeM4FakeZcodeServer(dir)
+          const store = new TaskStore(dir)
+          const zcode = createZcode(() => ({ nodePath: process.execPath, zcodePath: server }))
+          const runner = new RunnerCtor(store, new Map([['zcode', zcode]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 0 }))
+          await withBgEnv({
+            M4_ZCODE_MODE: 'drain-fallback-repop',
+            AGENTDECK_BG_QUIET_MS: '5000',
+            AGENTDECK_BG_STALE_CAP_MS: '10000',
+            AGENTDECK_BG_WAIT_CAP_MS: '520',
+            AGENTDECK_BG_DRAIN_GRACE_MS: '350',
+            AGENTDECK_BG_KEEPALIVE_MS: '1000'
+          }, async () => {
+            try {
+              const task = store.create({ title: 'm4-drain-fb', prompt: 'run drain fallback', workdir: dir, backend: 'zcode' })
+              runner.enqueue(task)
+              await waitUntil('m4 drain fallback enter post-turn', () => store.get(task.id)?.backgroundWait?.phase === 'post-turn', 4000)
+              const tPostTurn = performance.now()
+              await waitUntil('m4 drain fallback capped', () => {
+                const st = store.get(task.id)?.status
+                return st === 'failed' || st === 'done'
+              }, 2000)
+              const elapsed = performance.now() - tPostTurn
+              const finalTask = store.get(task.id)
+              assert.equal(finalTask?.status, 'failed', 'High 违例：排水窗内 tool.updated 兜底登记新任务必须重新挂载监测器并按 capped 退出')
+              assert.equal((finalTask?.error ?? '').includes('达到总上限'), true)
+              assert.equal(elapsed < 720, true, `M2 违例：重挂必须按原截止点扣减剩余总预算，重置满预算必超 720ms（elapsed=${Math.round(elapsed)}ms）`)
+              assert.equal(runner.monitorManager.activeOwnerCount(), 0)
+              assert.equal(runner.isIdle(), true)
+            } finally {
+              await runner.shutdown()
+            }
+          })
+        }
+      }
+
+      // M4-7：第 2 轮红队端到端闭环（事件批提交失败保禁杀/禁重试 + 委派回灌触顶禁伪造 done）
+      const runM4BatcherFailAndDelegateCapped = async (RunnerCtor, createZcode) => {
+        // 7a) Blocker：ZCode 触顶后事件批 batcher.close() 落盘失败，绝不得丢 endReason 升级为 closeSession 树杀子进程或自动重试
+        {
+          const dir = await mkdtemp(path.join(temp, 'm4-batcher-fail-'))
+          const rpcLog = path.join(dir, 'rpc.jsonl')
+          const childPidFile = path.join(dir, 'child.pid')
+          const server = await writeM4FakeZcodeServer(dir)
+          const store = new TaskStore(dir)
+          const origAppendEvents = store.appendEvents.bind(store)
+          let failWrites = false
+          store.appendEvents = (id, events, expected) => {
+            if (failWrites) throw new Error('injected EIO disk failure')
+            return origAppendEvents(id, events, expected)
+          }
+          const zcode = createZcode(() => ({ nodePath: process.execPath, zcodePath: server }))
+          const runner = new RunnerCtor(store, new Map([['zcode', zcode]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 2, retryBackoffMs: 10 }))
+          const readRpcs = () => {
+            try { return fsSyncForM4.readFileSync(rpcLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) } catch { return [] }
+          }
+          let childPid = 0
+          await withBgEnv({
+            M4_RPC_LOG: rpcLog,
+            M4_ZCODE_MODE: 'silent-429-child',
+            M4_CHILD_PID_FILE: childPidFile,
+            AGENTDECK_BG_QUIET_MS: '60',
+            AGENTDECK_BG_STALE_CAP_MS: '140',
+            AGENTDECK_BG_WAIT_CAP_MS: '350',
+            AGENTDECK_BG_KEEPALIVE_MS: '1000',
+            AGENTDECK_BG_QUERY_POLL_MS: '60000'
+          }, async () => {
+            try {
+              const task = store.create({ title: 'm4-batcher-fail', prompt: 'run bg', workdir: dir, backend: 'zcode' })
+              runner.enqueue(task)
+              await waitUntil('m4 batcher post-turn', () => store.get(task.id)?.backgroundWait?.phase === 'post-turn', 4000)
+              childPid = Number(fsSyncForM4.readFileSync(childPidFile, 'utf8').trim())
+              assert.equal(isPidAlive(childPid), true)
+              // 注入磁盘写入失败，使触顶时的 batcher.close() 返回 committed=false
+              failWrites = true
+              await waitUntil('m4 batcher failed terminal', () => store.get(task.id)?.status === 'failed', 8000)
+              await new Promise((r) => setTimeout(r, 120))
+              const finalTask = store.get(task.id)
+              assert.equal(finalTask?.status, 'failed')
+              assert.equal(finalTask?.failure?.retryable, false, 'Blocker 违例：触顶后事件落盘失败仍必须保持禁重试')
+              assert.equal(finalTask?.attempt ?? 0, 0)
+              assert.equal(readRpcs().filter((r) => r.method === 'session/close').length, 0, 'Blocker 违例：触顶后事件落盘失败绝不得恢复 closeSession')
+              assert.equal(isPidAlive(childPid), true, 'Blocker 违例：触顶后事件落盘失败绝不得树杀 app-server 下的后台子进程')
+              assert.equal(runner.isIdle(), true)
+            } finally {
+              failWrites = false
+              killPidQuietly(childPid)
+              await runner.shutdown()
+            }
+          })
+        }
+        // 7b) High：领队首轮成功→委派子单完成→报告回灌轮进入后台等待触顶：绝不得吞错落 done 伪造成功，且保留子进程存活
+        {
+          const dir = await mkdtemp(path.join(temp, 'm4-delegate-capped-'))
+          const rpcLog = path.join(dir, 'rpc.jsonl')
+          const childPidFile = path.join(dir, 'child.pid')
+          const server = await writeM4FakeZcodeServer(dir)
+          const store = new TaskStore(dir)
+          const service = new TaskService({ store })
+          const zcode = { ...createZcode(() => ({ nodePath: process.execPath, zcodePath: server })), delegationTransport: 'prompt' }
+          const fakeWorkerBackend = {
+            id: 'fake-worker',
+            label: 'FakeWorker',
+            supportsResume: false,
+            async start({ events, turn }) {
+              setTimeout(() => {
+                events.onEvent({ ts: Date.now(), kind: 'final', text: 'WORKER_OK' }, turn)
+                events.onTurnEnd({ ok: true, response: 'WORKER_OK' }, turn)
+              }, 10)
+              return {
+                sessionId: 'wk_1',
+                turnScoped: true,
+                async send() {},
+                async stop() {},
+                async close() {}
+              }
+            }
+          }
+          const team = [
+            { id: 'ag_leader', name: 'Leader', backend: 'zcode', role: '领队', subordinates: ['ag_worker'] },
+            { id: 'ag_worker', name: 'worker', backend: 'fake-worker', role: '队员' }
+          ]
+          const runner = new RunnerCtor(
+            store,
+            new Map([['zcode', zcode], ['fake-worker', fakeWorkerBackend]]),
+            () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false, maxRetryAttempts: 0, autoMergeToBase: false })
+          )
+          runner.attachTeam(() => team)
+          runner.attachTaskService({ createChildTask: (input) => service.createChildTask(input) })
+          const readRpcs = () => {
+            try { return fsSyncForM4.readFileSync(rpcLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) } catch { return [] }
+          }
+          let childPid = 0
+          await withBgEnv({
+            M4_RPC_LOG: rpcLog,
+            M4_ZCODE_MODE: 'delegate-leader-capped',
+            M4_CHILD_PID_FILE: childPidFile,
+            AGENTDECK_BG_QUIET_MS: '60',
+            AGENTDECK_BG_STALE_CAP_MS: '140',
+            AGENTDECK_BG_WAIT_CAP_MS: '350',
+            AGENTDECK_BG_KEEPALIVE_MS: '1000',
+            AGENTDECK_BG_QUERY_POLL_MS: '60000'
+          }, async () => {
+            try {
+              const leaderTask = store.create({ title: 'm4-del-leader', prompt: 'delegate then wait', workdir: dir, backend: 'zcode', agentId: 'ag_leader' })
+              runner.enqueue(leaderTask)
+              await waitUntil('m4 delegate feedback post-turn', () => store.get(leaderTask.id)?.backgroundWait?.phase === 'post-turn', 6000)
+              childPid = Number(fsSyncForM4.readFileSync(childPidFile, 'utf8').trim())
+              assert.equal(isPidAlive(childPid), true)
+              await waitUntil('m4 delegate leader terminal', () => {
+                const st = store.get(leaderTask.id)?.status
+                return st === 'failed' || st === 'done'
+              }, 6000)
+              const finalLeader = store.get(leaderTask.id)
+              assert.equal(finalLeader?.status, 'failed', 'High 违例：委派回灌轮后台触顶绝不得被 delegate catch 吞掉落成 done')
+              assert.equal(finalLeader?.failure?.retryable, false)
+              assert.equal(readRpcs().filter((r) => r.method === 'session/close').length, 0)
+              assert.equal(isPidAlive(childPid), true, '委派回灌触顶仍须保留后台子进程存活')
+              assert.equal(runner.isIdle(), true)
+            } finally {
+              killPidQuietly(childPid)
+              await runner.shutdown()
+            }
+          })
+        }
+      }
+
+      // M4-8：第 3 轮红队全项闭环（回灌触顶×留痕EIO、Claude/AGY 真实子进程树存活、MonitorEnd/onCapped/事件三者一致与严格 running 枚举、totalMs=0 同步 capped 零死句柄、单调+暂停冻结+墙钟跳变免疫）
+      const runM4Round3Closure = async (RunnerCtor, createZcode, claudeBackendMod, agyBackendMod, bgWaitMod, observerModOverride, monitorModOverride) => {
+        const obsMod = observerModOverride ?? observerMod
+        const monMod = monitorModOverride ?? clean
+
+        // R3-1 (Blocker)：委派回灌轮触顶 + note()/addIssueComment() 注入 EIO，绝不得覆盖 endReason 恢复 closeSession 树杀或自动重试
+        {
+          const dir = await mkdtemp(path.join(temp, 'm4-r3-delegate-eio-'))
+          const rpcLog = path.join(dir, 'rpc.jsonl')
+          const childPidFile = path.join(dir, 'child.pid')
+          const server = await writeM4FakeZcodeServer(dir)
+          const store = new TaskStore(dir)
+          const service = new TaskService({ store })
+          const origAppendEvent = store.appendEvent.bind(store)
+          let failNoteEvent = false
+          store.appendEvent = (id, event, expected) => {
+            if (failNoteEvent && event?.kind === 'status' && typeof event.text === 'string' && event.text.includes('回灌失败')) {
+              throw new Error('injected note EIO failure')
+            }
+            return origAppendEvent(id, event, expected)
+          }
+          const zcode = { ...createZcode(() => ({ nodePath: process.execPath, zcodePath: server })), delegationTransport: 'prompt' }
+          const fakeWorkerBackend = {
+            id: 'fake-worker',
+            label: 'FakeWorker',
+            supportsResume: false,
+            async start({ events, turn }) {
+              setTimeout(() => {
+                events.onEvent({ ts: Date.now(), kind: 'final', text: 'WORKER_OK' }, turn)
+                events.onTurnEnd({ ok: true, response: 'WORKER_OK' }, turn)
+              }, 10)
+              return { sessionId: 'wk_r3', turnScoped: true, async send() {}, async stop() {}, async close() {} }
+            }
+          }
+          const team = [
+            { id: 'ag_leader', name: 'Leader', backend: 'zcode', role: '领队', subordinates: ['ag_worker'] },
+            { id: 'ag_worker', name: 'worker', backend: 'fake-worker', role: '队员' }
+          ]
+          const runner = new RunnerCtor(
+            store,
+            new Map([['zcode', zcode], ['fake-worker', fakeWorkerBackend]]),
+            () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false, maxRetryAttempts: 2, retryBackoffMs: 10, autoMergeToBase: false })
+          )
+          runner.attachTeam(() => team)
+          runner.attachTaskService({
+            createChildTask: (input) => service.createChildTask(input),
+            addIssueComment: () => { throw new Error('injected issue comment EIO failure') }
+          })
+          const readRpcs = () => {
+            try { return fsSyncForM4.readFileSync(rpcLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) } catch { return [] }
+          }
+          let childPid = 0
+          await withBgEnv({
+            M4_RPC_LOG: rpcLog,
+            M4_ZCODE_MODE: 'delegate-leader-capped',
+            M4_CHILD_PID_FILE: childPidFile,
+            AGENTDECK_BG_QUIET_MS: '60',
+            AGENTDECK_BG_STALE_CAP_MS: '140',
+            AGENTDECK_BG_WAIT_CAP_MS: '320',
+            AGENTDECK_BG_KEEPALIVE_MS: '1000',
+            AGENTDECK_BG_QUERY_POLL_MS: '60000'
+          }, async () => {
+            try {
+              const leaderTask = store.create({ title: 'm4-r3-del-eio', prompt: 'delegate then wait', workdir: dir, backend: 'zcode', agentId: 'ag_leader', issueId: 'iss_r3_eio' })
+              runner.enqueue(leaderTask)
+              await waitUntil('m4 r3 delegate post-turn', () => store.get(leaderTask.id)?.backgroundWait?.phase === 'post-turn', 6000)
+              childPid = Number(fsSyncForM4.readFileSync(childPidFile, 'utf8').trim())
+              assert.equal(isPidAlive(childPid), true)
+              failNoteEvent = true
+              await waitUntil('m4 r3 delegate terminal', () => {
+                const st = store.get(leaderTask.id)?.status
+                return st === 'failed' || st === 'done'
+              }, 6000)
+              await new Promise((r) => setTimeout(r, 120))
+              const finalLeader = store.get(leaderTask.id)
+              assert.equal(finalLeader?.status, 'failed')
+              assert.equal(finalLeader?.failure?.retryable, false, 'R3-Blocker 违例：委派回灌留痕 EIO 绝不得覆盖 endReason 恢复自动重试')
+              assert.equal(finalLeader?.attempt ?? 0, 0)
+              assert.equal(readRpcs().filter((r) => r.method === 'session/close').length, 0, 'R3-Blocker 违例：委派回灌留痕 EIO 绝不得恢复 closeSession')
+              assert.equal(isPidAlive(childPid), true, 'R3-Blocker 违例：委派回灌留痕 EIO 绝不得树杀在跑后台子进程')
+              assert.equal(runner.isIdle(), true)
+            } finally {
+              failNoteEvent = false
+              killPidQuietly(childPid)
+              await runner.shutdown()
+            }
+          })
+        }
+        // R3-1b (B1 读异常闭环)：委派回灌触顶后，store.matches() 与构建 Issue 兜底摘要的 store.get(childId) 遇一次性读 EIO，
+        // 绝不得用读异常覆盖原始 endReason 恢复 closeSession 树杀或自动重试
+        {
+          const dir = await mkdtemp(path.join(temp, 'm4-r3-delegate-read-eio-'))
+          const rpcLog = path.join(dir, 'rpc.jsonl')
+          const childPidFile = path.join(dir, 'child.pid')
+          const server = await writeM4FakeZcodeServer(dir)
+          const store = new TaskStore(dir)
+          const service = new TaskService({ store })
+          const origGet = store.get.bind(store)
+          const origMatches = store.matches.bind(store)
+          let armedReadEio = false
+          let injectedChildGetEio = false
+          let injectedMatchesEio = false
+          let leaderIdRef = ''
+          store.matches = (id, expected) => {
+            if (armedReadEio && !injectedMatchesEio && id === leaderIdRef) {
+              injectedMatchesEio = true
+              throw new Error('injected one-shot store.matches EIO')
+            }
+            return origMatches(id, expected)
+          }
+          store.get = (id) => {
+            if (armedReadEio && !injectedChildGetEio && id !== leaderIdRef) {
+              injectedChildGetEio = true
+              throw new Error('injected one-shot store.get(childId) EIO')
+            }
+            return origGet(id)
+          }
+          const zcode = { ...createZcode(() => ({ nodePath: process.execPath, zcodePath: server })), delegationTransport: 'prompt' }
+          const fakeWorkerBackend = {
+            id: 'fake-worker',
+            label: 'FakeWorker',
+            supportsResume: false,
+            async start({ events, turn }) {
+              setTimeout(() => {
+                events.onEvent({ ts: Date.now(), kind: 'final', text: 'WORKER_OK' }, turn)
+                events.onTurnEnd({ ok: true, response: 'WORKER_OK' }, turn)
+              }, 10)
+              return { sessionId: 'wk_r3_read', turnScoped: true, async send() {}, async stop() {}, async close() {} }
+            }
+          }
+          const team = [
+            { id: 'ag_leader', name: 'Leader', backend: 'zcode', role: '领队', subordinates: ['ag_worker'] },
+            { id: 'ag_worker', name: 'worker', backend: 'fake-worker', role: '队员' }
+          ]
+          const runner = new RunnerCtor(
+            store,
+            new Map([['zcode', zcode], ['fake-worker', fakeWorkerBackend]]),
+            () => ({ concurrency: 2, workerConcurrency: 2, mode: 'yolo', notify: false, maxRetryAttempts: 2, retryBackoffMs: 10, autoMergeToBase: false })
+          )
+          runner.attachTeam(() => team)
+          runner.attachTaskService({ createChildTask: (input) => service.createChildTask(input) })
+          const readRpcs = () => {
+            try { return fsSyncForM4.readFileSync(rpcLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) } catch { return [] }
+          }
+          let childPid = 0
+          await withBgEnv({
+            M4_RPC_LOG: rpcLog,
+            M4_ZCODE_MODE: 'delegate-leader-capped',
+            M4_CHILD_PID_FILE: childPidFile,
+            AGENTDECK_BG_QUIET_MS: '60',
+            AGENTDECK_BG_STALE_CAP_MS: '140',
+            AGENTDECK_BG_WAIT_CAP_MS: '320',
+            AGENTDECK_BG_KEEPALIVE_MS: '1000',
+            AGENTDECK_BG_QUERY_POLL_MS: '60000'
+          }, async () => {
+            try {
+              const leaderTask = store.create({ title: 'm4-r3-del-read-eio', prompt: 'delegate then wait', workdir: dir, backend: 'zcode', agentId: 'ag_leader', issueId: 'iss_r3_read_eio' })
+              leaderIdRef = leaderTask.id
+              // 在入队前挂载 sendTurn 包装，确保反馈回合 sendTurn 返回 capped 瞬间武装一次性读 EIO：
+              // 1) checkActive(store.matches) 命中读 EIO 后仍抛 structuredTurnErr 进入 catch；
+              // 2) catch 内构建 Issue 兜底摘要调用 store.get(childId) 命中读 EIO 后被隔离，最终原样重抛 endReason
+              const origSendTurn = runner.sendTurn.bind(runner)
+              runner.sendTurn = async (...args) => {
+                const res = await origSendTurn(...args)
+                if (!res.ok && res.endReason === 'background-wait-capped') armedReadEio = true
+                return res
+              }
+              runner.enqueue(leaderTask)
+              await waitUntil('m4 r3 read-eio post-turn', () => origGet(leaderTask.id)?.backgroundWait?.phase === 'post-turn', 6000)
+              childPid = Number(fsSyncForM4.readFileSync(childPidFile, 'utf8').trim())
+              assert.equal(isPidAlive(childPid), true)
+              await waitUntil('m4 r3 read-eio terminal', () => {
+                const st = origGet(leaderTask.id)?.status
+                return st === 'failed' || st === 'done'
+              }, 6000)
+              await new Promise((r) => setTimeout(r, 120))
+              const finalLeader = origGet(leaderTask.id)
+              assert.equal(injectedMatchesEio && injectedChildGetEio, true, '前置：store.matches 与 store.get(childId) 两次读 EIO 均须实际命中')
+              assert.equal(finalLeader?.status, 'failed')
+              assert.equal(finalLeader?.failure?.retryable, false, 'R3-B1-Read 违例：委派回灌读 EIO 绝不得覆盖 endReason 恢复自动重试')
+              assert.equal(finalLeader?.attempt ?? 0, 0)
+              assert.equal(readRpcs().filter((r) => r.method === 'session/close').length, 0, 'R3-B1-Read 违例：委派回灌读 EIO 绝不得恢复 closeSession')
+              assert.equal(isPidAlive(childPid), true, 'R3-B1-Read 违例：委派回灌读 EIO 绝不得树杀后台子进程')
+              assert.equal(runner.isIdle(), true)
+            } finally {
+              armedReadEio = false
+              killPidQuietly(childPid)
+              await runner.shutdown()
+            }
+          })
+        }
+
+        // R3-2 (Blocker)：Claude 与 AGY 在真实 TaskRunner 下触顶（capped）与降级（degraded）均不得树杀真实孙进程，同时释放运行槽
+        {
+          const dir = await mkdtemp(path.join(temp, 'm4-r3-cli-tree-'))
+          const fakeBinDir = path.join(dir, 'bin')
+          const fakePkgDir = path.join(fakeBinDir, 'node_modules', 'fake-r3-cli')
+          fsSyncForM4.mkdirSync(fakePkgDir, { recursive: true })
+          const claudeScript = path.join(fakePkgDir, 'claude.js')
+          await writeFile(claudeScript, [
+            '#!/usr/bin/env node',
+            `const fs = require('node:fs');`,
+            `const { spawn } = require('node:child_process');`,
+            `const emit = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');`,
+            `let buf = ''; process.stdin.setEncoding('utf8');`,
+            `process.stdin.on('data', (c) => { buf += c });`,
+            `process.stdin.on('end', () => {`,
+            `  const child = spawn(process.execPath, ['-e', 'setTimeout(()=>process.exit(0), 30000)'], { stdio: 'ignore', windowsHide: true });`,
+            `  if (process.env.M4_R3_PIDS_FILE) fs.writeFileSync(process.env.M4_R3_PIDS_FILE, JSON.stringify({ cliPid: process.pid, childPid: child.pid }), 'utf8');`,
+            `  emit({ type: 'system', subtype: 'init', session_id: 'sess_r3_cl', claude_code_version: '2.1.286', model: 'fake-r3' });`,
+            `  emit({ type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'text', text: 'CLAUDE_BG_STARTED' }] } });`,
+            `  emit({ type: 'system', subtype: 'task_started', task_id: 'cl_r3_bg', task_type: 'local_bash', description: 'long claude bg 429', is_backgrounded: true });`,
+            `  emit({ type: 'result', result: 'CLAUDE_BG_STARTED', is_error: false, duration_ms: 25, num_turns: 1, total_cost_usd: 0.01, usage: { input_tokens: 15, output_tokens: 5 } });`,
+            `  setTimeout(() => process.exit(0), 30000);`,
+            `});`
+          ].join('\n'), 'utf8')
+          const agyScript = path.join(fakePkgDir, 'agy.js')
+          await writeFile(agyScript, [
+            '#!/usr/bin/env node',
+            `import fs from 'node:fs';`,
+            `import readline from 'node:readline';`,
+            `import { spawn } from 'node:child_process';`,
+            `const emit = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');`,
+            `const su = (payload) => emit({ event: 'step_update', step_update: payload });`,
+            `const rl = readline.createInterface({ input: process.stdin });`,
+            `rl.on('line', (line) => {`,
+            `  if (!line.trim()) return;`,
+            `  const child = spawn(process.execPath, ['-e', 'setTimeout(()=>process.exit(0), 30000)'], { stdio: 'ignore', windowsHide: true });`,
+            `  if (process.env.M4_R3_PIDS_FILE) fs.writeFileSync(process.env.M4_R3_PIDS_FILE, JSON.stringify({ cliPid: process.pid, childPid: child.pid }), 'utf8');`,
+            `  emit({ event: 'init', conversation_id: 'conv_r3_agy', init: { model: 'gemini-fake' } });`,
+            `  su({ conversation_id: 'conv_r3_agy', step_index: 2, state: 'ACTIVE', step_type: 'subagent', tool_name: 'invoke_subagent', tool_info: { name: 'invoke_subagent', parameters: { Role: 'LongAgyBg' } } });`,
+            `  su({ conversation_id: 'conv_r3_agy', step_index: 2, state: 'DONE', step_type: 'subagent', duration_seconds: 0.1, tool_info: { name: 'invoke_subagent', parameters: { Role: 'LongAgyBg' }, output: 'launched' } });`,
+            `  su({ conversation_id: 'conv_r3_agy', step_index: 3, state: 'ACTIVE', step_type: 'agent_response', text_delta: 'AGY_BG_STARTED' });`,
+            `  su({ conversation_id: 'conv_r3_agy', step_index: 3, state: 'DONE', step_type: 'agent_response', usage: { input_tokens: 20, output_tokens: 5, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 25 } });`,
+            `  setTimeout(() => process.exit(0), 30000);`,
+            `});`
+          ].join('\n'), 'utf8')
+          for (const name of ['claude', 'agy']) {
+            if (process.platform === 'win32') {
+              await writeFile(path.join(fakeBinDir, `${name}.cmd`), `@ECHO OFF\r\nnode "%~dp0\\node_modules\\fake-r3-cli\\${name}.js" %*\r\n`, 'utf8')
+            } else {
+              await writeFile(path.join(fakeBinDir, name), `#!/bin/sh\nexec node "${path.join(fakePkgDir, `${name}.js`)}" "$@"\n`, { mode: 0o755 })
+            }
+          }
+          const prevPath = process.env.PATH ?? ''
+          process.env.PATH = `${fakeBinDir}${path.delimiter}${prevPath}`
+          try {
+            const runCliTreeCase = async (backendId, backendInstance, modeKind) => {
+              const caseDir = await mkdtemp(path.join(dir, `${backendId}-${modeKind}-`))
+              const pidsFile = path.join(caseDir, 'pids.json')
+              const store = new TaskStore(caseDir)
+              const runner = new RunnerCtor(store, new Map([[backendId, backendInstance]]), () => ({ concurrency: 1, mode: 'yolo', notify: false, maxRetryAttempts: 2, retryBackoffMs: 10 }))
+              const prevPidsEnv = process.env.M4_R3_PIDS_FILE
+              process.env.M4_R3_PIDS_FILE = pidsFile
+              let cliPid = 0
+              let childPid = 0
+              try {
+                await withBgEnv({
+                  AGENTDECK_BG_QUIET_MS: modeKind === 'capped' ? '60' : '5000',
+                  AGENTDECK_BG_STALE_CAP_MS: modeKind === 'capped' ? '140' : '10000',
+                  AGENTDECK_BG_WAIT_CAP_MS: modeKind === 'capped' ? '340' : '15000',
+                  AGENTDECK_BG_KEEPALIVE_MS: '1000'
+                }, async () => {
+                  const task = store.create({ title: `r3-${backendId}-${modeKind}`, prompt: `run ${backendId}`, workdir: caseDir, backend: backendId })
+                  runner.enqueue(task)
+                  await waitUntil(`${backendId} ${modeKind} post-turn`, () => store.get(task.id)?.backgroundWait?.phase === 'post-turn' && fsSyncForM4.existsSync(pidsFile), 6000)
+                  const pids = JSON.parse(fsSyncForM4.readFileSync(pidsFile, 'utf8'))
+                  cliPid = Number(pids.cliPid)
+                  childPid = Number(pids.childPid)
+                  assert.equal(isPidAlive(childPid), true, `前置：${backendId} 孙进程必须已启动`)
+                  if (modeKind === 'degraded') {
+                    runner.monitorManager.setMode({ default: 'shadow' })
+                  }
+                  await waitUntil(`${backendId} ${modeKind} failed`, () => store.get(task.id)?.status === 'failed', 6000)
+                  await new Promise((r) => setTimeout(r, 450))
+                  const finalTask = store.get(task.id)
+                  assert.equal(finalTask?.status, 'failed')
+                  assert.equal(finalTask?.failure?.retryable, false)
+                  assert.equal(finalTask?.attempt ?? 0, 0)
+                  assert.equal(runner.isIdle(), true, `${backendId} ${modeKind} 必须释放运行槽`)
+                  assert.equal(runner.monitorManager.activeOwnerCount(), 0)
+                  assert.equal(isPidAlive(cliPid) && isPidAlive(childPid), true, `R3-Blocker 违例：${backendId} ${modeKind} 绝不得经 runner.kill()/taskkill 树杀在跑后台孙进程（cliPid=${cliPid}, childPid=${childPid}）`)
+                })
+              } finally {
+                if (prevPidsEnv === undefined) delete process.env.M4_R3_PIDS_FILE
+                else process.env.M4_R3_PIDS_FILE = prevPidsEnv
+                killPidQuietly(childPid)
+                killPidQuietly(cliPid)
+                await runner.shutdown()
+              }
+            }
+            const claude = claudeBackendMod.createClaudeBackend()
+            const agy = agyBackendMod.createAgyBackend()
+            await runCliTreeCase('claude', claude, 'capped')
+            await runCliTreeCase('claude', claude, 'degraded')
+            await runCliTreeCase('agy', agy, 'capped')
+            await runCliTreeCase('agy', agy, 'degraded')
+          } finally {
+            process.env.PATH = prevPath
+          }
+        }
+
+        // R3-3 (High + Medium)：MonitorEnd、onCapped 决策与持久化 kind:'monitor' 事件三者 100% 一致 + 严格 running 枚举（queued 绝不算 running）
+        {
+          const runThreeWayCase = async (caseName, opts) => {
+            const mc = monMod.createManualMonitorClock(1000, 1000)
+            const mgr = new monMod.MonitorManager({
+              clock: mc,
+              hostInstanceId: `r3-3way-${caseName}`,
+              mode: { default: 'enforce' },
+              ...(opts.onTrace ? { traceSink: { write: (ev) => opts.onTrace(ev, mc) } } : {})
+            })
+            const persisted = []
+            const obs = new obsMod.BackgroundTaskObserver({
+              isCurrentRun: opts.isCurrentRun ?? (() => true),
+              taskOf: () => ({ id: 't_3way', runId: 'r_3way', status: 'running' }),
+              updateIf: () => true,
+              pushTask: () => {},
+              emitHostMonitorEvent: (_taskId, ev) => { persisted.push(ev); return true },
+              monitorManager: mgr,
+              now: () => mc.wallNow()
+            })
+            let capturedEnd = null
+            let capturedDecision = null
+            const origOpen = mgr.open.bind(mgr)
+            mgr.open = (openReq) => {
+              const h = origOpen(openReq)
+              void h.ended.then((end) => { capturedEnd = end })
+              return h
+            }
+            const ctrl = obs.onBackgroundWaitStart(
+              't_3way',
+              {
+                since: mc.wallNow(),
+                totalMs: opts.totalMs,
+                tasks: () => [{ taskId: 'bg_1', label: 'job 1', kind: 'bash', startedAt: 1000, lastActivityAt: 1000 }],
+                queryTask: opts.queryTask,
+                onCapped: (d) => { capturedDecision = d }
+              },
+              { runId: 'r_3way' },
+              { seq: 1, id: 'turn_3way' }
+            )
+            return { mc, mgr, obs, ctrl, persisted, getEnd: () => capturedEnd, getDecision: () => capturedDecision }
+          }
+          // 3-a: running → completed → capped：三者均为 unknown/unknown
+          await withBgEnv({ AGENTDECK_BG_QUIET_MS: '60', AGENTDECK_BG_STALE_CAP_MS: '120', AGENTDECK_BG_QUERY_POLL_MS: '40', AGENTDECK_BG_WAIT_CAP_MS: '200' }, async () => {
+            let phase = 0
+            const c = await runThreeWayCase('run-to-completed', {
+              totalMs: 200,
+              queryTask: async () => {
+                phase++
+                if (phase === 1) return { kind: 'output', status: 'running', outputBytes: 0, outputSignature: 's0' }
+                return { kind: 'output', status: 'completed', outputBytes: 5, outputSignature: 's1' }
+              }
+            })
+            try {
+              c.mc.advance(40)
+              await new Promise((r) => setImmediate(r))
+              c.mc.advance(40)
+              await new Promise((r) => setImmediate(r))
+              c.mc.advance(120)
+              await new Promise((r) => setImmediate(r))
+              const end = c.getEnd()
+              const dec = c.getDecision()
+              const endedEv = c.persisted.find((e) => e.data?.phase === 'ended' && e.data?.exit === 'capped')
+              assert.equal(Boolean(end && dec && endedEv), true, '前置：running→completed→capped 必须产出三份结束记录')
+              assert.equal(dec.targetOutcome, 'unknown')
+              assert.equal(dec.liveness, 'unknown')
+              assert.equal(end.targetOutcome, 'unknown', `R3-H1 违例：running→completed 后 MonitorEnd.targetOutcome 必须同步撤销为 unknown，实际 ${end.targetOutcome}`)
+              assert.equal(end.liveness, 'unknown', `R3-H1 违例：running→completed 后 MonitorEnd.liveness 必须同步撤销为 unknown，实际 ${end.liveness}`)
+              assert.equal(endedEv.data.targetOutcome, end.targetOutcome)
+              assert.equal(endedEv.data.liveness, end.liveness)
+            } finally {
+              c.mgr.dispose('disposed')
+            }
+          })
+          // 3-e (复裁第 2 轮残余 High)：40ms running → 80ms read() 冻结 running 后异步查询回报 completed 撤销 Monitor running →
+          // 90ms 触顶求值时 isCallerActive() 注入一次性读 EIO：绝不得复用 80ms 旧 lastReadEval，三方必须一致落 unknown/unknown
+          await withBgEnv({ AGENTDECK_BG_QUIET_MS: '100', AGENTDECK_BG_STALE_CAP_MS: '200', AGENTDECK_BG_QUERY_POLL_MS: '40', AGENTDECK_BG_WAIT_CAP_MS: '90' }, async () => {
+            let phase = 0
+            let throwOnActiveCheck = false
+            let injectedActiveEio = false
+            const c = await runThreeWayCase('read-eio-no-stale-eval', {
+              totalMs: 90,
+              isCurrentRun: () => {
+                if (throwOnActiveCheck) {
+                  throwOnActiveCheck = false
+                  injectedActiveEio = true
+                  throw new Error('injected one-shot isCallerActive read EIO')
+                }
+                return true
+              },
+              queryTask: async () => {
+                phase++
+                if (phase === 1) return { kind: 'output', status: 'running', outputBytes: 0, outputSignature: 's0' }
+                return { kind: 'output', status: 'completed', outputBytes: 4, outputSignature: 's1' }
+              }
+            })
+            try {
+              c.mc.advance(40) // 40ms: query 1 -> running
+              await new Promise((r) => setImmediate(r))
+              c.mc.advance(40) // 80ms: read() freezes running, then async query 2 returns completed & revokes Monitor running
+              await new Promise((r) => setImmediate(r))
+              // 90ms 触顶前武装一次性验身读 EIO
+              throwOnActiveCheck = true
+              c.mc.advance(10)
+              await new Promise((r) => setImmediate(r))
+              const end = c.getEnd()
+              const dec = c.getDecision()
+              const endedEv = c.persisted.find((e) => e.data?.phase === 'ended' && e.data?.exit === 'capped')
+              assert.equal(injectedActiveEio, true, '前置：90ms 触顶求值必须实际命中 isCallerActive 读 EIO')
+              assert.equal(Boolean(end && dec && endedEv), true)
+              assert.equal(end.targetOutcome, 'unknown')
+              assert.equal(end.liveness, 'unknown')
+              assert.equal(dec.targetOutcome, 'unknown', `R3-H1-ReadEio 违例：当次 read() 抛异常绝不得复用历史 lastReadEval 报 running（dec=${dec.targetOutcome}）`)
+              assert.equal(dec.liveness, 'unknown')
+              assert.deepEqual(dec.runningTaskIds, [])
+              assert.equal(endedEv.data.targetOutcome, 'unknown')
+              assert.equal(endedEv.data.liveness, 'unknown')
+            } finally {
+              c.mgr.dispose('disposed')
+            }
+          })
+          // 3-b: running → unavailable + 普通进展续存活，旧 running 过 TTL 后触顶：三者均为 targetOutcome:'unknown', liveness:'alive'
+          await withBgEnv({ AGENTDECK_BG_QUIET_MS: '60', AGENTDECK_BG_STALE_CAP_MS: '120', AGENTDECK_BG_QUERY_POLL_MS: '40', AGENTDECK_BG_WAIT_CAP_MS: '150' }, async () => {
+            let phase = 0
+            const c = await runThreeWayCase('run-to-unavail-progress', {
+              totalMs: 150,
+              queryTask: async () => {
+                phase++
+                if (phase === 1) return { kind: 'output', status: 'running', outputBytes: 0, outputSignature: 's0' }
+                return { kind: 'unavailable' }
+              }
+            })
+            try {
+              c.mc.advance(40)
+              await new Promise((r) => setImmediate(r))
+              c.mc.advance(50)
+              await new Promise((r) => setImmediate(r))
+              c.ctrl.noteProgress('ord-prog-1090', 'target-status', 'bg_1')
+              c.mc.advance(60)
+              await new Promise((r) => setImmediate(r))
+              const end = c.getEnd()
+              const dec = c.getDecision()
+              const endedEv = c.persisted.find((e) => e.data?.phase === 'ended' && e.data?.exit === 'capped')
+              assert.equal(Boolean(end && dec && endedEv), true)
+              assert.equal(dec.targetOutcome, 'unknown')
+              assert.equal(dec.liveness, 'alive')
+              assert.equal(end.targetOutcome, 'unknown', `R3-H1 违例：普通进展续存活后旧 running 过期，MonitorEnd.targetOutcome 必须降回 unknown，实际 ${end.targetOutcome}`)
+              assert.equal(end.liveness, 'alive')
+              assert.equal(endedEv.data.targetOutcome, 'unknown')
+              assert.equal(endedEv.data.liveness, 'alive')
+            } finally {
+              c.mgr.dispose('disposed')
+            }
+          })
+          // 3-c: queued / pending / starting / started 绝不得进入 runningTaskIds 或产出 targetOutcome:'running'
+          await withBgEnv({ AGENTDECK_BG_QUIET_MS: '60', AGENTDECK_BG_STALE_CAP_MS: '120', AGENTDECK_BG_QUERY_POLL_MS: '30', AGENTDECK_BG_WAIT_CAP_MS: '110' }, async () => {
+            const c = await runThreeWayCase('queued-not-running', {
+              totalMs: 110,
+              queryTask: async () => ({ kind: 'output', status: 'queued', outputBytes: 0, outputSignature: 'q0' })
+            })
+            try {
+              c.mc.advance(30)
+              await new Promise((r) => setImmediate(r))
+              c.mc.advance(30)
+              await new Promise((r) => setImmediate(r))
+              c.mc.advance(50)
+              await new Promise((r) => setImmediate(r))
+              const end = c.getEnd()
+              const dec = c.getDecision()
+              const endedEv = c.persisted.find((e) => e.data?.phase === 'ended' && e.data?.exit === 'capped')
+              assert.equal(Boolean(end && dec && endedEv), true)
+              assert.deepEqual(dec.runningTaskIds, [], 'R3-Medium 违例：queued 状态绝不得进入 runningTaskIds')
+              assert.equal(dec.targetOutcome, 'unknown', 'R3-Medium 违例：queued 状态绝不得产出 targetOutcome=running')
+              assert.equal(end.targetOutcome, 'unknown', 'R3-Medium 违例：MonitorEnd 对 queued 不得记为 running')
+              assert.equal(endedEv.data.targetOutcome, 'unknown')
+            } finally {
+              c.mgr.dispose('disposed')
+            }
+          })
+          // 3-d (H1 TTL 跨界竞态闭环)：40ms 确认 running（TTL=80ms→120ms 过期）→ 80ms unavailable → 119ms 触顶，
+          // 期间同步 ended trace 推进时钟 +2ms 至 121ms 跨过 TTL 边界：onEnded 必须消费与 MonitorEnd 同源的冻结快照（三者均为 running/alive）
+          await withBgEnv({ AGENTDECK_BG_QUIET_MS: '60', AGENTDECK_BG_STALE_CAP_MS: '100', AGENTDECK_BG_QUERY_POLL_MS: '40', AGENTDECK_BG_WAIT_CAP_MS: '119' }, async () => {
+            let phase = 0
+            let traceAdvanced = false
+            const c = await runThreeWayCase('ttl-boundary-freeze', {
+              totalMs: 119,
+              queryTask: async () => {
+                phase++
+                if (phase === 1) return { kind: 'output', status: 'running', outputBytes: 0, outputSignature: 's0' }
+                return { kind: 'unavailable' }
+              },
+              onTrace: (ev, clock) => {
+                if (ev.type === 'ended' && !traceAdvanced) {
+                  traceAdvanced = true
+                  // 模拟 Monitor.end() 与 onEnded 之间同步写 trace 耗时 2ms（119→121ms，跨越 120ms TTL 边界）
+                  clock.advance(2)
+                }
+              }
+            })
+            try {
+              c.mc.advance(40) // t=1040: query 1 -> running (TTL=80 -> 1120)
+              await new Promise((r) => setImmediate(r))
+              c.mc.advance(40) // t=1080: query 2 -> unavailable
+              await new Promise((r) => setImmediate(r))
+              c.mc.advance(39) // t=1119: capped! read() freezes running (age=79<80), trace advances +2ms to 1121 (age=81>=80)
+              await new Promise((r) => setImmediate(r))
+              const end = c.getEnd()
+              const dec = c.getDecision()
+              const endedEv = c.persisted.find((e) => e.data?.phase === 'ended' && e.data?.exit === 'capped')
+              assert.equal(traceAdvanced, true, '前置：同步 ended trace 必须确实推进了时钟跨过 TTL 边界')
+              assert.equal(Boolean(end && dec && endedEv), true)
+              assert.equal(end.targetOutcome, 'running')
+              assert.equal(end.liveness, 'alive')
+              assert.equal(dec.targetOutcome, end.targetOutcome, `R3-H1-Freeze 违例：onCapped 必须复用冻结快照，绝不得二次取时跨 TTL 分裂（end=${end.targetOutcome}, dec=${dec.targetOutcome}）`)
+              assert.equal(dec.liveness, end.liveness)
+              assert.equal(endedEv.data.targetOutcome, end.targetOutcome)
+              assert.equal(endedEv.data.liveness, end.liveness)
+            } finally {
+              c.mgr.dispose('disposed')
+            }
+          })
+          // 3-e (复裁第 2 轮残余 High)：40ms running → 80ms read() 冻结 running 后异步查询回报 completed 撤销 Monitor running →
+          // 90ms 触顶求值时 isCallerActive() 注入一次性读 EIO：绝不得复用 80ms 旧 lastReadEval，三方必须一致落 unknown/unknown
+          await withBgEnv({ AGENTDECK_BG_QUIET_MS: '100', AGENTDECK_BG_STALE_CAP_MS: '200', AGENTDECK_BG_QUERY_POLL_MS: '40', AGENTDECK_BG_WAIT_CAP_MS: '90' }, async () => {
+            let phase = 0
+            let throwOnActiveCheck = false
+            let injectedActiveEio = false
+            const c = await runThreeWayCase('read-eio-no-stale-eval', {
+              totalMs: 90,
+              isCurrentRun: () => {
+                if (throwOnActiveCheck) {
+                  throwOnActiveCheck = false
+                  injectedActiveEio = true
+                  throw new Error('injected one-shot isCallerActive read EIO')
+                }
+                return true
+              },
+              queryTask: async () => {
+                phase++
+                if (phase === 1) return { kind: 'output', status: 'running', outputBytes: 0, outputSignature: 's0' }
+                return { kind: 'output', status: 'completed', outputBytes: 4, outputSignature: 's1' }
+              }
+            })
+            try {
+              c.mc.advance(40) // 40ms: query 1 -> running
+              await new Promise((r) => setImmediate(r))
+              c.mc.advance(40) // 80ms: read() freezes running, then async query 2 returns completed & revokes Monitor running
+              await new Promise((r) => setImmediate(r))
+              // 90ms 触顶前武装一次性验身读 EIO
+              throwOnActiveCheck = true
+              c.mc.advance(10)
+              await new Promise((r) => setImmediate(r))
+              const end = c.getEnd()
+              const dec = c.getDecision()
+              const endedEv = c.persisted.find((e) => e.data?.phase === 'ended' && e.data?.exit === 'capped')
+              assert.equal(injectedActiveEio, true, '前置：90ms 触顶求值必须实际命中 isCallerActive 读 EIO')
+              assert.equal(Boolean(end && dec && endedEv), true)
+              assert.equal(end.targetOutcome, 'unknown')
+              assert.equal(end.liveness, 'unknown')
+              assert.equal(dec.targetOutcome, 'unknown', `R3-H1-ReadEio 违例：当次 read() 抛异常绝不得复用历史 lastReadEval 报 running（dec=${dec.targetOutcome}）`)
+              assert.equal(dec.liveness, 'unknown')
+              assert.deepEqual(dec.runningTaskIds, [])
+              assert.equal(endedEv.data.targetOutcome, 'unknown')
+              assert.equal(endedEv.data.liveness, 'unknown')
+            } finally {
+              c.mgr.dispose('disposed')
+            }
+          })
+        }
+
+        // R3-4 (High / M1 + H2 重入)：totalMs=0 同步触顶零死句柄 + onSettled 严格一次性且同步重入同 runId 新等待不被旧句柄误删
+        {
+          const mc = monMod.createManualMonitorClock(5000, 5000)
+          const mgr = new monMod.MonitorManager({ clock: mc, hostInstanceId: 'r3-zero-cap', mode: { default: 'enforce' } })
+          const persisted = []
+          const obs = new obsMod.BackgroundTaskObserver({
+            isCurrentRun: () => true,
+            taskOf: () => ({ id: 't_zero', runId: 'r_zero', status: 'running' }),
+            updateIf: () => true,
+            pushTask: () => {},
+            emitHostMonitorEvent: (_taskId, ev) => { persisted.push(ev); return true },
+            monitorManager: mgr,
+            now: () => mc.wallNow()
+          })
+          let cappedCount = 0
+          obs.onBackgroundWaitStart(
+            't_zero',
+            {
+              since: mc.wallNow(),
+              totalMs: 0,
+              tasks: () => [{ taskId: 'bg_z', label: 'zero-budget job', kind: 'bash', startedAt: 5000, lastActivityAt: 5000 }],
+              onCapped: () => {
+                cappedCount++
+                obs.onTurnEnd('t_zero', { runId: 'r_zero' })
+              }
+            },
+            { runId: 'r_zero' },
+            { seq: 1, id: 'turn_zero' }
+          )
+          assert.equal(cappedCount, 1, 'totalMs=0 必须同步触发一次 capped')
+          assert.equal(mgr.activeOwnerCount(), 0, 'totalMs=0 同步 capped 后活跃 owner 必须归 0')
+          assert.equal(obs.activeWaits.size, 0, `R3-H2 违例：totalMs=0 同步 capped 后绝不得反插死句柄进 activeWaits（size=${obs.activeWaits.size}）`)
+          assert.equal(persisted.some((e) => e.data?.phase === 'ended' && e.data?.exit === 'capped'), true)
+
+          // 4b) 严格一次性 onSettled + 同步重入同 runId 新等待：旧控制器退栈绝不得误删新控制器登记
+          let settled1Calls = 0
+          let cappedFirst = 0
+          let cappedSecond = 0
+          bgWaitMod.openBackgroundWaitMonitor({
+            since: mc.wallNow(),
+            totalMs: 0,
+            tasks: () => [{ taskId: 'bg_oneshot', label: 'oneshot', kind: 'bash', startedAt: 5000, lastActivityAt: 5000 }],
+            onCapped: () => {}
+          }, {
+            manager: mgr,
+            identity: { taskId: 't_oneshot', runId: 'r_oneshot' },
+            targetId: 'bg-wait',
+            attempt: 1,
+            onSettled: () => { settled1Calls++ }
+          })
+          assert.equal(settled1Calls, 1, `R3-H2-OneShot 违例：同步 capped 的 onSettled 必须严格一次性（actual=${settled1Calls}）`)
+
+          obs.onBackgroundWaitStart(
+            't_reenter',
+            {
+              since: mc.wallNow(),
+              totalMs: 0,
+              tasks: () => [{ taskId: 'bg_re1', label: 'first sync cap', kind: 'bash', startedAt: 5000, lastActivityAt: 5000 }],
+              onCapped: () => {
+                cappedFirst++
+                // 同步重入开启同一 taskId + 同一 runId 的新等待
+                obs.onBackgroundWaitStart(
+                  't_reenter',
+                  {
+                    since: mc.wallNow(),
+                    totalMs: 500,
+                    tasks: () => [{ taskId: 'bg_re2', label: 'second reentered wait', kind: 'bash', startedAt: 5000, lastActivityAt: 5000 }],
+                    onCapped: () => { cappedSecond++ }
+                  },
+                  { runId: 'r_reenter' },
+                  { seq: 2, id: 'turn_re2' }
+                )
+              }
+            },
+            { runId: 'r_reenter' },
+            { seq: 1, id: 'turn_re1' }
+          )
+          assert.equal(cappedFirst, 1)
+          assert.equal(obs.activeWaits.size, 1, 'R3-H2-Reenter 违例：旧句柄同步退栈绝不得误删同 runId 新重入的 activeWait')
+          assert.equal(mgr.activeOwnerCount(), 1)
+          mc.advance(500)
+          assert.equal(cappedSecond, 1, '同 runId 重入的新等待必须正常到达其总上限')
+          assert.equal(obs.activeWaits.size, 0)
+          mgr.dispose('disposed')
+        }
+
+        // R3-5 (Medium / M2)：单调时钟 + pause()/resume() 冻结 + Date.now() 墙钟跳变免疫（remainingTotalMs 精确按单调有效耗时扣减）
+        {
+          const mc = monMod.createManualMonitorClock(2000, 2000)
+          const mgr = new monMod.MonitorManager({ clock: mc, hostInstanceId: 'r3-mono-pause', mode: { default: 'enforce' } })
+          const origDateNow = Date.now
+          try {
+            let capped1 = 0
+            let capped2 = 0
+            const ctrl1 = bgWaitMod.openBackgroundWaitMonitor({
+              since: mc.wallNow(),
+              totalMs: 500,
+              tasks: () => [{ taskId: 'bg_m1', label: 'mono 1', kind: 'bash', startedAt: 2000, lastActivityAt: 2000 }],
+              onCapped: () => { capped1++ }
+            }, { manager: mgr, identity: { taskId: 't_mono', runId: 'r_mono' }, targetId: 'bg-wait', attempt: 1, quietMs: 200, stallMs: 400 })
+            mc.advance(150)
+            assert.equal(ctrl1.remainingTotalMs(), 350)
+            const monitorId1 = mgr.list()[0].monitorId
+            mgr.pause(monitorId1)
+            mc.advance(1000)
+            assert.equal(ctrl1.remainingTotalMs(), 350, 'pause 期间 remainingTotalMs 必须冻结')
+            mgr.resume(monitorId1)
+            mc.advance(50)
+            assert.equal(ctrl1.remainingTotalMs(), 300)
+            assert.equal(capped1, 0)
+            Date.now = () => origDateNow() + 3_600_000
+            const remAtDrain = ctrl1.remainingTotalMs()
+            const drainStartMono = ctrl1.monotonicNow()
+            ctrl1.finish('settled')
+            mc.advance(100)
+            const drainElapsed = ctrl1.monotonicNow() - drainStartMono
+            const nextBudget = Math.max(0, remAtDrain - drainElapsed)
+            assert.equal(nextBudget, 200, '排水窗重挂必须按单调时钟扣减剩余预算且免疫 Date.now() 墙钟跳变')
+            bgWaitMod.openBackgroundWaitMonitor({
+              since: Date.now(),
+              totalMs: nextBudget,
+              tasks: () => [{ taskId: 'bg_m2', label: 'mono 2', kind: 'bash', startedAt: Date.now(), lastActivityAt: Date.now() }],
+              onCapped: () => { capped2++ }
+            }, { manager: mgr, identity: { taskId: 't_mono', runId: 'r_mono' }, targetId: 'bg-wait', attempt: 2, quietMs: 80, stallMs: 160 })
+            mc.advance(199)
+            assert.equal(capped2, 0, '重挂后 199ms 尚未到达精确剩余截止点 200ms')
+            mc.advance(1)
+            assert.equal(capped2, 1, '重挂后必须在精确剩余截止点 200ms 触发 capped')
+          } finally {
+            Date.now = origDateNow
+            mgr.dispose('disposed')
+          }
+        }
+
+        // R3-5b (M2 Claude 重复空列表幂等)：非空 → [] → [] → 非空 绝不得重置排水锚点延长总预算截止点
+        // （总上限 520ms：60ms 首次 []、340ms 二次重复 []、380ms 新任务重挂；正确剩余 ~140ms 在 ~520ms 触顶，若二次 [] 重置锚点将延至 ~800ms+）
+        {
+          const dir = await mkdtemp(path.join(temp, 'm4-r3-cl-dup-empty-'))
+          const fakeBinDir = path.join(dir, 'bin')
+          const fakePkgDir = path.join(fakeBinDir, 'node_modules', 'fake-r3-dup-cli')
+          fsSyncForM4.mkdirSync(fakePkgDir, { recursive: true })
+          await writeFile(path.join(fakePkgDir, 'claude.js'), [
+            '#!/usr/bin/env node',
+            `const emit = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');`,
+            `let buf = ''; process.stdin.setEncoding('utf8');`,
+            `process.stdin.on('data', (c) => { buf += c });`,
+            `process.stdin.on('end', () => {`,
+            `  emit({ type: 'system', subtype: 'init', session_id: 'sess_cl_dup', claude_code_version: '2.1.286', model: 'fake-dup' });`,
+            `  emit({ type: 'assistant', parent_tool_use_id: null, message: { content: [{ type: 'text', text: 'DUP_EMPTY_START' }] } });`,
+            `  emit({ type: 'system', subtype: 'task_started', task_id: 'cl_dup_1', task_type: 'local_bash', description: 'dup empty job 1', is_backgrounded: true });`,
+            `  emit({ type: 'result', result: 'DUP_EMPTY_START', is_error: false, duration_ms: 20, num_turns: 1, total_cost_usd: 0.01, usage: { input_tokens: 10, output_tokens: 4 } });`,
+            `  setTimeout(() => emit({ type: 'system', subtype: 'background_tasks_changed', tasks: [] }), 60);`,
+            `  setTimeout(() => emit({ type: 'system', subtype: 'background_tasks_changed', tasks: [] }), 340);`,
+            `  setTimeout(() => emit({ type: 'system', subtype: 'background_tasks_changed', tasks: [{ task_id: 'cl_dup_2', task_type: 'local_bash', description: 'dup empty job 2', status: 'running' }] }), 380);`,
+            `  setTimeout(() => process.exit(0), 5000);`,
+            `});`
+          ].join('\n'), 'utf8')
+          if (process.platform === 'win32') {
+            await writeFile(path.join(fakeBinDir, 'claude.cmd'), `@ECHO OFF\r\nnode "%~dp0\\node_modules\\fake-r3-dup-cli\\claude.js" %*\r\n`, 'utf8')
+          } else {
+            await writeFile(path.join(fakeBinDir, 'claude'), `#!/bin/sh\nexec node "${path.join(fakePkgDir, 'claude.js')}" "$@"\n`, { mode: 0o755 })
+          }
+          const prevPath = process.env.PATH ?? ''
+          process.env.PATH = `${fakeBinDir}${path.delimiter}${prevPath}`
+          try {
+            const claude = claudeBackendMod.createClaudeBackend()
+            await withBgEnv({
+              AGENTDECK_BG_QUIET_MS: '5000',
+              AGENTDECK_BG_STALE_CAP_MS: '10000',
+              AGENTDECK_BG_WAIT_CAP_MS: '520',
+              AGENTDECK_BG_DRAIN_GRACE_MS: '450',
+              AGENTDECK_BG_KEEPALIVE_MS: '1000'
+            }, async () => {
+              let tEnterWait = 0
+              const turnEnds = []
+              let caught = null
+              try {
+                await claude.start({
+                  prompt: 'CLAUDE_DUP_EMPTY',
+                  workdir: dir,
+                  mode: 'yolo',
+                  turn: { seq: 1, id: 'cl-dup-empty' },
+                  events: {
+                    onEvent: () => {},
+                    onHeartbeat: () => {},
+                    onBackgroundWait: (w) => { if (w && !tEnterWait) tEnterWait = performance.now() },
+                    onTurnEnd: (r) => turnEnds.push(r)
+                  }
+                })
+              } catch (err) { caught = err }
+              const elapsed = performance.now() - tEnterWait
+              assert.equal(turnEnds.length, 1)
+              assert.equal(turnEnds[0].ok, false)
+              assert.equal(turnEnds[0].endReason, 'background-wait-capped')
+              assert.equal(caught?.endReason, 'background-wait-capped')
+              assert.equal(elapsed < 700, true, `R3-M2-DupEmpty 违例：Claude 重复空列表绝不得重置排水锚点延长原截止点（elapsed=${Math.round(elapsed)}ms）`)
+            })
+          } finally {
+            process.env.PATH = prevPath
+          }
+        }
+      }
+
+      await runM4SilentAndCapped(TaskRunner, zcodeMod.createZcodeBackend)
+      console.log('PASS m4-i06-silent-no-kill-and-capped-contract')
+      await runM4ZcodeQueryAndIsolation(TaskRunner, zcodeMod.createZcodeBackend, bgWaitMonMod)
+      console.log('PASS m4-zcode-query-and-per-task-isolation')
+      await runM4ShadowOffDiffAndManual(TaskRunner, zcodeMod.createZcodeBackend, bgWaitMonMod)
+      console.log('PASS m4-shadow-no-query-and-manual-complete')
+      await runM4InflightDowngrade(TaskRunner, zcodeMod.createZcodeBackend, bgWaitMonMod)
+      console.log('PASS m4-inflight-downgrade-and-host-rejection')
+      await runM4ClaudeAndAgyPaths(claudeMod, agyMod)
+      console.log('PASS m4-claude-agy-drain-and-premature-exit')
+      await runM4ZcodeDrainHandover(TaskRunner, zcodeMod.createZcodeBackend)
+      console.log('PASS m4-zcode-drain-handover-no-cap-race')
+      await runM4BatcherFailAndDelegateCapped(TaskRunner, zcodeMod.createZcodeBackend)
+      console.log('PASS m4-r2-batcher-fail-and-delegate-capped')
+      await runM4Round3Closure(TaskRunner, zcodeMod.createZcodeBackend, claudeMod, agyMod, bgWaitMonMod)
+      console.log('PASS m4-r3-redteam-closure')
+
+      // M4 真实源码变异红证（15 项：覆盖全部 Blocker/High/Medium 及 I06/I07/§9/§16/§19.2 断言）
+      // 变异 M4-1：zcode.ts 静默进入 stalled 时违规调用 cancelResidualBackgroundTasks
+      {
+        const out = path.join(temp, 'm4-mut-zcode-silent-cancel.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/backends/zcode.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
+          plugins: [makeSingleFileMutator(
+            'm4-zcode-silent-cancels',
+            'zcode.ts',
+            "            if (update.progress === 'stalled' && prevProgress !== 'stalled') {",
+            "            if (update.progress === 'stalled' && prevProgress !== 'stalled') {\n              cancelResidualBackgroundTasks(bgLedger.list().map((entry) => entry.taskId))"
+          )]
+        })
+        const mutZcode = (await import(pathToFileURL(out).href)).default
+        let msg = ''
+        try { await runM4SilentAndCapped(TaskRunner, mutZcode.createZcodeBackend) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('I06 违例：静默期绝不得发 cancelBackgroundTask'), true, `m4-zcode-silent-cancels expected I06 cancel failure, got: ${msg}`)
+        console.log('MUTATION m4-zcode-silent-cancels -> m4-i06-silent-no-kill-and-capped-contract')
+      }
+      // 变异 M4-2：zcode.ts 总上限 capped 时把 ok:false 篡改为 ok:true
+      {
+        const out = path.join(temp, 'm4-mut-zcode-capped-ok.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/backends/zcode.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
+          plugins: [makeSingleFileMutator(
+            'm4-zcode-capped-ok-true',
+            'zcode.ts',
+            "            finalizeLogicalTurn({\n              response: prev?.response ?? currentText,\n              ok: false,\n              error: capError,\n              endReason: 'background-wait-capped',",
+            "            finalizeLogicalTurn({\n              response: prev?.response ?? currentText,\n              ok: true,\n              error: undefined,\n              endReason: 'background-wait-capped',"
+          )]
+        })
+        const mutZcode = (await import(pathToFileURL(out).href)).default
+        let msg = ''
+        try { await runM4SilentAndCapped(TaskRunner, mutZcode.createZcodeBackend) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('I07 违例：总上限到期绝不得按 ok=true 伪造成功'), true, `m4-zcode-capped-ok-true expected I07 failure, got: ${msg}`)
+        console.log('MUTATION m4-zcode-capped-ok-true -> m4-i06-silent-no-kill-and-capped-contract')
+      }
+      // 变异 M4-3：zcode.ts 总上限 capped 时违规取消后台任务
+      {
+        const out = path.join(temp, 'm4-mut-zcode-capped-cancel.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/backends/zcode.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
+          plugins: [makeSingleFileMutator(
+            'm4-zcode-capped-cancels',
+            'zcode.ts',
+            "            emit({ kind: 'status', text: `⚠ ${capError}` })\n            const prev = lastTurnEnd",
+            "            cancelResidualBackgroundTasks(entries.map((entry) => entry.taskId))\n            emit({ kind: 'status', text: `⚠ ${capError}` })\n            const prev = lastTurnEnd"
+          )]
+        })
+        const mutZcode = (await import(pathToFileURL(out).href)).default
+        let msg = ''
+        try { await runM4SilentAndCapped(TaskRunner, mutZcode.createZcodeBackend) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('§19.2 违例：总上限到期绝不得取消后台任务'), true, `m4-zcode-capped-cancels expected §19.2 failure, got: ${msg}`)
+        console.log('MUTATION m4-zcode-capped-cancels -> m4-i06-silent-no-kill-and-capped-contract')
+      }
+      // 变异 M4-4：runner.ts 触顶时仍走 closeSession → 必杀 app-server 进程树内的后台子进程（Blocker 红证）
+      {
+        const out = path.join(temp, 'm4-mut-capped-kills-session.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/runner.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
+          plugins: [makeSingleFileMutator(
+            'm4-zcode-capped-kills-session',
+            'runner.ts',
+            "          const preserveBgSession = endReason === 'background-wait-capped' || endReason === 'background-wait-degraded'\n          if (preserveBgSession) {\n            // M4 I06/I07",
+            "          const preserveBgSession = false\n          if (preserveBgSession) {\n            // M4 I06/I07"
+          )]
+        })
+        const { TaskRunner: MutRunner } = (await import(pathToFileURL(out).href)).default
+        let msg = ''
+        try { await runM4SilentAndCapped(MutRunner, zcodeMod.createZcodeBackend) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('Blocker 违例：ZCode 触顶'), true, `m4-zcode-capped-kills-session expected Blocker process-kill failure, got: ${msg}`)
+        console.log('MUTATION m4-zcode-capped-kills-session -> m4-i06-silent-no-kill-and-capped-contract')
+      }
+      // 变异 M4-5：runner.ts 触顶时让展示文案参与分类并允许自动重试（429 标签触发自动重试红证）
+      {
+        const out = path.join(temp, 'm4-mut-capped-retries-429.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/runner.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
+          plugins: [makeSingleFileMutator(
+            'm4-capped-retries-429-label',
+            'runner.ts',
+            "          if (this.failTask(taskId, r.error || '回合失败', claim, endReason ? { endReason } : undefined)) {\n            if (!preserveBgSession) this.maybeAutoRetry(taskId, claim)",
+            "          if (this.failTask(taskId, r.error || '回合失败', claim)) {\n            this.maybeAutoRetry(taskId, claim)"
+          )]
+        })
+        const { TaskRunner: MutRunner } = (await import(pathToFileURL(out).href)).default
+        let msg = ''
+        try { await runM4SilentAndCapped(MutRunner, zcodeMod.createZcodeBackend) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('I07 违例：含 429') || msg.includes('I07 违例：任务标签含 429') || msg.includes('I07 违例：总上限到期'), true, `m4-capped-retries-429-label expected retry failure, got: ${msg}`)
+        console.log('MUTATION m4-capped-retries-429-label -> m4-i06-silent-no-kill-and-capped-contract')
+      }
+      // 变异 M4-6：background-wait-monitor.ts 在途降级不通知 request.onReleased → 永久泄漏运行槽
+      {
+        const out = path.join(temp, 'm4-mut-downgrade-leaks.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/runner.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
+          plugins: [makeSingleFileMutator(
+            'm4-downgrade-leaks-slot',
+            'background-wait-monitor.ts',
+            "    try { options.onReleased?.(reason) } catch {}\n    const notifyAdapter = () => {\n      try { request.onReleased?.(reason) } catch {}\n    }",
+            "    try { options.onReleased?.(reason) } catch {}\n    const notifyAdapter = () => {}"
+          )]
+        })
+        const { TaskRunner: MutRunner } = (await import(pathToFileURL(out).href)).default
+        let msg = ''
+        try { await runM4InflightDowngrade(MutRunner, zcodeMod.createZcodeBackend, bgWaitMonMod) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('m4 downgrade exits wait') || msg.includes('High 违例'), true, `m4-downgrade-leaks-slot expected downgrade failure, got: ${msg}`)
+        console.log('MUTATION m4-downgrade-leaks-slot -> m4-inflight-downgrade-and-host-rejection')
+      }
+      // 变异 M4-7：background-wait-monitor.ts 绕过 shadow 纯旁听分支并退回局部 enforce 管理器（复现红队 1 轮缺陷）
+      {
+        const out = path.join(temp, 'm4-mut-shadow-query.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/runner.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
+          plugins: [makeMultiFileMutator('m4-shadow-runs-query', 'background-wait-monitor.ts', [
+            ["  if (external && externalMode === 'shadow') {", "  if (false && external && externalMode === 'shadow') {"],
+            ["  const useExternal = !!external", "  const useExternal = !!external && externalMode === 'enforce'"]
+          ])]
+        })
+        const { TaskRunner: MutRunner } = (await import(pathToFileURL(out).href)).default
+        let msg = ''
+        try { await runM4ShadowOffDiffAndManual(MutRunner, zcodeMod.createZcodeBackend, bgWaitMonMod) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('§9 违例') || msg.includes('must not schedule'), true, `m4-shadow-runs-query expected §9 failure, got: ${msg}`)
+        console.log('MUTATION m4-shadow-runs-query -> m4-shadow-no-query-and-manual-complete')
+      }
+      // 变异 M4-8：background-wait-monitor.ts 绕过宿主显式 off 分支并退回局部 enforce 管理器（复现红队 1 轮缺陷）
+      {
+        const out = path.join(temp, 'm4-mut-off-query.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/runner.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
+          plugins: [makeMultiFileMutator('m4-off-allows-query', 'background-wait-monitor.ts', [
+            ["  if (external && externalMode === 'off') {\n    return NOOP_CONTROLLER\n  }", "  if (false && external && externalMode === 'off') {\n    return NOOP_CONTROLLER\n  }"],
+            ["  const useExternal = !!external", "  const useExternal = !!external && externalMode === 'enforce'"]
+          ])]
+        })
+        const { TaskRunner: MutRunner } = (await import(pathToFileURL(out).href)).default
+        let msg = ''
+        try { await runM4ShadowOffDiffAndManual(MutRunner, zcodeMod.createZcodeBackend, bgWaitMonMod) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('§9 违例') || msg.includes('must not schedule'), true, `m4-off-allows-query expected §9 off failure, got: ${msg}`)
+        console.log('MUTATION m4-off-allows-query -> m4-shadow-no-query-and-manual-complete')
+      }
+      // 变异 M4-9：background-wait-monitor.ts 无输出变化的 target-query 误刷 progress 掩盖 stalled
+      {
+        const out = path.join(temp, 'm4-mut-query-progress.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/runner.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
+          plugins: [makeSingleFileMutator(
+            'm4-query-resets-progress',
+            'background-wait-monitor.ts',
+            "                manager.port.deliver({\n                  kind: 'evidence',\n                  identity,\n                  monitorId: handle?.monitorId,\n                  target,\n                  ownerToken: options.ownerToken,\n                  evidence: 'target-query',\n                  outcome: 'running'\n                })",
+            "                manager.port.deliver({\n                  kind: 'progress',\n                  identity,\n                  monitorId: handle?.monitorId,\n                  target,\n                  ownerToken: options.ownerToken,\n                  evidence: 'target-query',\n                  fingerprint: `fake-prog:${Date.now()}:${Math.random()}`,\n                  outcome: 'running'\n                })"
+          )]
+        })
+        const { TaskRunner: MutRunner } = (await import(pathToFileURL(out).href)).default
+        let msg = ''
+        try { await runM4ZcodeQueryAndIsolation(MutRunner, zcodeMod.createZcodeBackend, bgWaitMonMod) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('m4 query stalled') || msg.includes('§19.2 违例：无输出变化的主动查询绝不得刷新 progress 掩盖 stalled'), true, `m4-query-resets-progress expected stalled failure, got: ${msg}`)
+        console.log('MUTATION m4-query-resets-progress -> m4-zcode-query-and-per-task-isolation')
+      }
+      // 变异 M4-10：background-wait-monitor.ts 跨任务传染存活态（把 bash 的 alive 传染给未查证 subagent）
+      {
+        const out = path.join(temp, 'm4-mut-liveness-leak.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/runner.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
+          plugins: [makeSingleFileMutator(
+            'm4-liveness-leaks-across-tasks',
+            'background-wait-monitor.ts',
+            "      } else {\n        taskLiveness[task.taskId] = 'unknown'\n        taskOutcomes[task.taskId] = 'unknown'\n      }",
+            "      } else {\n        taskLiveness[task.taskId] = 'alive'\n        taskOutcomes[task.taskId] = 'running'\n      }"
+          )]
+        })
+        const { TaskRunner: MutRunner } = (await import(pathToFileURL(out).href)).default
+        let msg = ''
+        try { await runM4ZcodeQueryAndIsolation(MutRunner, zcodeMod.createZcodeBackend, bgWaitMonMod) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('§16 违例：单任务存活绝不得传染给同回合其他未证实任务'), true, `m4-liveness-leaks-across-tasks expected §16 failure, got: ${msg}`)
+        console.log('MUTATION m4-liveness-leaks-across-tasks -> m4-zcode-query-and-per-task-isolation')
+      }
+      // 变异 M4-11：background-wait-monitor.ts 无 taskId 的 noteProgress 刷新全部剩余任务存活（方向 A 传染红证）
+      {
+        const out = path.join(temp, 'm4-mut-noteprogress-contaminates.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/execution/background-wait-monitor.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
+          plugins: [makeSingleFileMutator(
+            'm4-noteprogress-contaminates-others',
+            'background-wait-monitor.ts',
+            "      if (taskId) {\n        const prev = taskEvidence.get(taskId)\n        taskEvidence.set(taskId, {\n          liveness: 'alive',\n          livenessAt: at,\n          runningVerifiedAt: prev?.runningVerifiedAt ?? -Infinity\n        })\n      }\n      manager.port.deliver({\n        kind: 'progress',",
+            "      if (taskId) {\n        const prev = taskEvidence.get(taskId)\n        taskEvidence.set(taskId, { liveness: 'alive', livenessAt: at, runningVerifiedAt: prev?.runningVerifiedAt ?? -Infinity })\n      } else {\n        for (const task of request.tasks()) {\n          const prev = taskEvidence.get(task.taskId)\n          taskEvidence.set(task.taskId, { liveness: 'alive', livenessAt: at, runningVerifiedAt: prev?.runningVerifiedAt ?? -Infinity })\n        }\n      }\n      manager.port.deliver({\n        kind: 'progress',"
+          )]
+        })
+        const mutBgMon = (await import(pathToFileURL(out).href)).default
+        let msg = ''
+        try { await runM4ZcodeQueryAndIsolation(TaskRunner, zcodeMod.createZcodeBackend, mutBgMon) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('方向A跨任务传染违例'), true, `m4-noteprogress-contaminates-others expected Direction A failure, got: ${msg}`)
+        console.log('MUTATION m4-noteprogress-contaminates-others -> m4-zcode-query-and-per-task-isolation')
+      }
+      // 变异 M4-12：claude.ts 总上限 capped 时把 finish(false, ...) 篡改为 finish(true, ...)
+      {
+        const out = path.join(temp, 'm4-mut-claude-capped-ok.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/backends/claude.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
+          plugins: [makeSingleFileMutator(
+            'm4-claude-capped-ok-true',
+            'claude.ts',
+            "            finish(false, latestResult?.response ?? '', capError, { suppressFinal: true, waitOutcome: 'released', endReason: 'background-wait-capped' })",
+            "            finish(true, latestResult?.response ?? '', undefined, { suppressFinal: true, waitOutcome: 'released', endReason: 'background-wait-capped' })"
+          )]
+        })
+        const mutClaude = (await import(pathToFileURL(out).href)).default
+        let msg = ''
+        try { await runM4ClaudeAndAgyPaths(mutClaude, agyMod) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('I06/I07 违例：Claude 总上限到期绝不得按 ok=true 伪造成功'), true, `m4-claude-capped-ok-true expected I06/I07 failure, got: ${msg}`)
+        console.log('MUTATION m4-claude-capped-ok-true -> m4-claude-agy-drain-and-premature-exit')
+      }
+      // 变异 M4-13：claude.ts background_tasks_changed 重非空不撤 drainTimer 且回调不复查台账（退化回旧缺陷）
+      {
+        const out = path.join(temp, 'm4-mut-claude-drain.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/backends/claude.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
+          plugins: [makeMultiFileMutator('m4-claude-drain-not-cleared', 'claude.ts', [
+            ["          if (bgTasks.size > 0) {\n            clearDrainTimer()\n          }", "          if (false) {\n            clearDrainTimer()\n          }"],
+            ["        if (settled || bgTasks.size > 0 || myGen !== drainGen) return", "        if (settled) return"]
+          ])]
+        })
+        const mutClaude = (await import(pathToFileURL(out).href)).default
+        let msg = ''
+        try { await runM4ClaudeAndAgyPaths(mutClaude, agyMod) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('High 违例：Claude 列表重非空后旧 drainTimer 绝不得绕过唯一裁决者判成功'), true, `m4-claude-drain-not-cleared expected drain failure, got: ${msg}`)
+        console.log('MUTATION m4-claude-drain-not-cleared -> m4-claude-agy-drain-and-premature-exit')
+      }
+      // 变异 M4-14：claude.ts 进程退出时忽略 bgTasks.size > 0 复用首段 result 成功
+      {
+        const out = path.join(temp, 'm4-mut-claude-exit-pending.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/backends/claude.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
+          plugins: [makeSingleFileMutator(
+            'm4-claude-exit-pending-ok',
+            'claude.ts',
+            "        if (bgTasks.size > 0) {\n          // I06/I07：仍有未决后台任务时进程提前退出",
+            "        if (false && bgTasks.size > 0) {\n          // I06/I07：仍有未决后台任务时进程提前退出"
+          )]
+        })
+        const mutClaude = (await import(pathToFileURL(out).href)).default
+        let msg = ''
+        try { await runM4ClaudeAndAgyPaths(mutClaude, agyMod) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('High 违例：Claude 有未决后台任务时进程提前退出绝不得按 ok=true 伪造成功'), true, `m4-claude-exit-pending-ok expected exit failure, got: ${msg}`)
+        console.log('MUTATION m4-claude-exit-pending-ok -> m4-claude-agy-drain-and-premature-exit')
+      }
+      // 变异 M4-15：agy.ts 总上限 capped 时把 finish(false, ...) 篡改为 finish(true, ...)
+      {
+        const out = path.join(temp, 'm4-mut-agy-capped-ok.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/backends/agy.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
+          plugins: [makeSingleFileMutator(
+            'm4-agy-capped-ok-true',
+            'agy.ts',
+            "            finish(false, response, capError, streamed.length ? streamed.join('\\n') : undefined, totalTokens, 'background-wait-capped')",
+            "            finish(true, response, undefined, streamed.length ? streamed.join('\\n') : undefined, totalTokens, 'background-wait-capped')"
+          )]
+        })
+        const mutAgy = (await import(pathToFileURL(out).href)).default
+        let msg = ''
+        try { await runM4ClaudeAndAgyPaths(claudeMod, mutAgy) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('I06/I07 违例：AGY 总上限到期绝不得按 ok=true 伪造成功'), true, `m4-agy-capped-ok-true expected I06/I07 failure, got: ${msg}`)
+        console.log('MUTATION m4-agy-capped-ok-true -> m4-claude-agy-drain-and-premature-exit')
+      }
+      // 变异 M4-16：turn-events.ts batcher.close 失败分支丢弃 endReason → 恢复 closeSession 树杀子进程（第 2 轮 Blocker 红证）
+      {
+        const out = path.join(temp, 'm4-mut-batcher-drops-reason.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/runner.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
+          plugins: [makeSingleFileMutator(
+            'm4-batcher-fail-drops-endreason',
+            'turn-events.ts',
+            "              const effectiveEndReason = r.endReason ?? bgWaitEndReason",
+            "              const effectiveEndReason = undefined"
+          )]
+        })
+        const { TaskRunner: MutRunner } = (await import(pathToFileURL(out).href)).default
+        let msg = ''
+        try { await runM4BatcherFailAndDelegateCapped(MutRunner, zcodeMod.createZcodeBackend) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('Blocker 违例：触顶后事件落盘失败'), true, `m4-batcher-fail-drops-endreason expected Blocker failure, got: ${msg}`)
+        console.log('MUTATION m4-batcher-fail-drops-endreason -> m4-r2-batcher-fail-and-delegate-capped')
+      }
+      // 变异 M4-17：delegate.ts 回灌 catch 吞掉结构化退场原因 break 落 done（第 2 轮 High 红证）
+      {
+        const out = path.join(temp, 'm4-mut-delegate-swallows.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/runner.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
+          plugins: [makeSingleFileMutator(
+            'm4-delegate-swallows-capped',
+            'delegate.ts',
+            "      // 后台等待触顶/监测降级必须原样重抛（读写 EIO 绝不得覆盖 endReason），禁止 break 回退旧回复进而 finalizeDone 伪造整单成功\n      if (endReason) throw e",
+            "      // 后台等待触顶/监测降级必须原样重抛（读写 EIO 绝不得覆盖 endReason），禁止 break 回退旧回复进而 finalizeDone 伪造整单成功\n      void endReason"
+          )]
+        })
+        const { TaskRunner: MutRunner } = (await import(pathToFileURL(out).href)).default
+        let msg = ''
+        try { await runM4BatcherFailAndDelegateCapped(MutRunner, zcodeMod.createZcodeBackend) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('High 违例：委派回灌轮后台触顶绝不得被 delegate catch 吞掉落成 done'), true, `m4-delegate-swallows-capped expected delegate failure, got: ${msg}`)
+        console.log('MUTATION m4-delegate-swallows-capped -> m4-r2-batcher-fail-and-delegate-capped')
+      }
+      // 变异 M4-18：background-wait-monitor.ts 同任务普通进展续期历史查询 running 证据（第 2 轮 High 红证）
+      {
+        const out = path.join(temp, 'm4-mut-progress-renews-running.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/execution/background-wait-monitor.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
+          plugins: [makeSingleFileMutator(
+            'm4-progress-renews-running',
+            'background-wait-monitor.ts',
+            "        taskEvidence.set(taskId, {\n          liveness: 'alive',\n          livenessAt: at,\n          runningVerifiedAt: prev?.runningVerifiedAt ?? -Infinity\n        })\n      }\n      manager.port.deliver({\n        kind: 'progress',",
+            "        taskEvidence.set(taskId, {\n          liveness: 'alive',\n          livenessAt: at,\n          runningVerifiedAt: prev && at - prev.runningVerifiedAt < evidenceTtlMs ? at : -Infinity\n        })\n      }\n      manager.port.deliver({\n        kind: 'progress',"
+          )]
+        })
+        const mutBgMon = (await import(pathToFileURL(out).href)).default
+        let msg = ''
+        try { await runM4ZcodeQueryAndIsolation(TaskRunner, zcodeMod.createZcodeBackend, mutBgMon) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('同任务续期违例'), true, `m4-progress-renews-running expected renewal failure, got: ${msg}`)
+        console.log('MUTATION m4-progress-renews-running -> m4-zcode-query-and-per-task-isolation')
+      }
+      // 变异 M4-19：claude.ts background_tasks_changed 清空列表时不释放 owner，原 totalMs 抢跑排水窗（第 2 轮 High 红证）
+      {
+        const out = path.join(temp, 'm4-mut-claude-empty-cap.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/backends/claude.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
+          plugins: [makeMultiFileMutator('m4-claude-empty-list-keeps-cap', 'claude.ts', [
+            ["              // 幂等守卫：重复收到空列表时绝不重置已有排水锚点与注入时钟，防止反复空列表延长原总预算截止点\n              const ctrl = bgWaitController\n              bgWaitController = undefined", "              // 幂等守卫：重复收到空列表时绝不重置已有排水锚点与注入时钟，防止反复空列表延长原总预算截止点\n              const ctrl = undefined"],
+            ["        onCapped: () => {\n          if (settled || !bgWaiting || bgTasks.size === 0) return", "        onCapped: () => {\n          if (settled || !bgWaiting) return"]
+          ])]
+        })
+        const mutClaude = (await import(pathToFileURL(out).href)).default
+        let msg = ''
+        try { await runM4ClaudeAndAgyPaths(mutClaude, agyMod) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('High 违例：Claude 空列表交权排水窗后不得被原 totalMs 抢跑判失败') || msg.includes('达到总上限'), true, `m4-claude-empty-list-keeps-cap expected drain handover failure, got: ${msg}`)
+        console.log('MUTATION m4-claude-empty-list-keeps-cap -> m4-claude-agy-drain-and-premature-exit')
+      }
+      // 变异 M4-20：zcode.ts tool.updated/result 兜底登记遗漏重挂监测器（第 2 轮 High 红证）
+      {
+        const out = path.join(temp, 'm4-mut-zcode-fb-miss.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/backends/zcode.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
+          plugins: [makeSingleFileMutator(
+            'm4-zcode-fallback-misses-reattach',
+            'zcode.ts',
+            "                onWaitingBgLedgerPopulated(bgId, `${bgId}:tool-result`, true)",
+            "                void bgId"
+          )]
+        })
+        const mutZcode = (await import(pathToFileURL(out).href)).default
+        let msg = ''
+        try { await runM4ZcodeDrainHandover(TaskRunner, mutZcode.createZcodeBackend) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('m4 drain fallback capped') || msg.includes('High 违例'), true, `m4-zcode-fallback-misses-reattach expected fallback reattach failure, got: ${msg}`)
+        console.log('MUTATION m4-zcode-fallback-misses-reattach -> m4-zcode-drain-handover-no-cap-race')
+      }
+      // 变异 M4-21：delegate.ts 回灌 catch 退回裸 note()，留痕 EIO 覆盖 endReason 恢复 closeSession 树杀与自动重试（第 3 轮 Blocker 红证）
+      {
+        const out = path.join(temp, 'm4-mut-delegate-note-eio.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/runner.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
+          plugins: [makeSingleFileMutator(
+            'm4-delegate-note-eio-clobbers-endreason',
+            'delegate.ts',
+            "      if (!checkActive(endReason ? e : undefined)) return abandoned()\n      safeNote(`⚠ 回灌失败: ${e instanceof Error ? e.message : String(e)}`)",
+            "      if (!checkActive(endReason ? e : undefined)) return abandoned()\n      note(`⚠ 回灌失败: ${e instanceof Error ? e.message : String(e)}`)"
+          )]
+        })
+        const { TaskRunner: MutRunner } = (await import(pathToFileURL(out).href)).default
+        let msg = ''
+        try { await runM4Round3Closure(MutRunner, zcodeMod.createZcodeBackend, claudeMod, agyMod, bgWaitMonMod) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('R3-Blocker 违例：委派回灌留痕 EIO'), true, `m4-delegate-note-eio-clobbers-endreason expected R3-Blocker failure, got: ${msg}`)
+        console.log('MUTATION m4-delegate-note-eio-clobbers-endreason -> m4-r3-redteam-closure')
+      }
+      // 变异 M4-22：claude.ts 触顶退回 runner.kill() 树杀真实后台孙进程（第 3 轮 Blocker 红证）
+      {
+        const out = path.join(temp, 'm4-mut-claude-kills-tree.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/backends/claude.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
+          plugins: [makeSingleFileMutator(
+            'm4-claude-capped-kills-tree',
+            'claude.ts',
+            "            finish(false, latestResult?.response ?? '', capError, { suppressFinal: true, waitOutcome: 'released', endReason: 'background-wait-capped' })\n          } finally {\n            runner.detach()",
+            "            finish(false, latestResult?.response ?? '', capError, { suppressFinal: true, waitOutcome: 'released', endReason: 'background-wait-capped' })\n          } finally {\n            void runner.kill().catch(() => {})"
+          )]
+        })
+        const mutClaude = (await import(pathToFileURL(out).href)).default
+        let msg = ''
+        try { await runM4Round3Closure(TaskRunner, zcodeMod.createZcodeBackend, mutClaude, agyMod, bgWaitMonMod) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('R3-Blocker 违例：claude capped 绝不得经 runner.kill()/taskkill 树杀'), true, `m4-claude-capped-kills-tree expected R3-Blocker failure, got: ${msg}`)
+        console.log('MUTATION m4-claude-capped-kills-tree -> m4-r3-redteam-closure')
+      }
+      // 变异 M4-23：agy.ts 触顶退回 runner.kill() 树杀真实后台孙进程（第 3 轮 Blocker 红证）
+      {
+        const out = path.join(temp, 'm4-mut-agy-kills-tree.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/backends/agy.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
+          plugins: [makeSingleFileMutator(
+            'm4-agy-capped-kills-tree',
+            'agy.ts',
+            "            finish(false, response, capError, streamed.length ? streamed.join('\\n') : undefined, totalTokens, 'background-wait-capped')\n          } finally {\n            runner.detach()",
+            "            finish(false, response, capError, streamed.length ? streamed.join('\\n') : undefined, totalTokens, 'background-wait-capped')\n          } finally {\n            void runner.kill().catch(() => {})"
+          )]
+        })
+        const mutAgy = (await import(pathToFileURL(out).href)).default
+        let msg = ''
+        try { await runM4Round3Closure(TaskRunner, zcodeMod.createZcodeBackend, claudeMod, mutAgy, bgWaitMonMod) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('R3-Blocker 违例：agy capped 绝不得经 runner.kill()/taskkill 树杀'), true, `m4-agy-capped-kills-tree expected R3-Blocker failure, got: ${msg}`)
+        console.log('MUTATION m4-agy-capped-kills-tree -> m4-r3-redteam-closure')
+      }
+      // 变异 M4-24：monitor-manager.ts 与 monitor.ts 去掉权威态收敛，导致 MonitorEnd 残留旧 running 与 onCapped 分裂（第 3 轮 High 红证）
+      {
+        const outObs = path.join(temp, 'm4-mut-stale-mon-obs.cjs')
+        const outMon = path.join(temp, 'm4-mut-stale-mon-core.cjs')
+        const mutPlugin = {
+          name: 'm4-monitor-end-stale-running',
+          setup(builder) {
+            builder.onLoad({ filter: /(monitor-manager|monitor)\.ts$/ }, async (args) => {
+              const base = path.basename(args.path)
+              if (base !== 'monitor-manager.ts' && base !== 'monitor.ts') return undefined
+              const source = (await readFile(args.path, 'utf8')).replace(/\r\n/g, '\n')
+              if (base === 'monitor-manager.ts') {
+                const find = '  private syncAuthoritativeState(state: MonitorState, classification: MonitorClassification): void {\n    if (!classification.authoritativeState) return'
+                const parts = source.split(find)
+                if (parts.length !== 2) throw new Error(`变异过期: m4-monitor-end-stale-running(manager) (${parts.length - 1} matches)`)
+                return { contents: parts.join('  private syncAuthoritativeState(_state: MonitorState, _classification: MonitorClassification): void {\n    return'), loader: 'ts' }
+              }
+              const find = '    if (effect.syncState) {'
+              const parts = source.split(find)
+              if (parts.length !== 2) throw new Error(`变异过期: m4-monitor-end-stale-running(monitor) (${parts.length - 1} matches)`)
+              return { contents: parts.join('    if (false && effect.syncState) {'), loader: 'ts' }
+            })
+          }
+        }
+        await build({ entryPoints: [path.resolve('src/main/execution/background-observer.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: outObs, logLevel: 'silent', plugins: [mutPlugin] })
+        await build({ entryPoints: [path.resolve('src/main/execution/monitor/index.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: outMon, logLevel: 'silent', plugins: [mutPlugin] })
+        const mutObs = (await import(pathToFileURL(outObs).href)).default
+        const mutMon = (await import(pathToFileURL(outMon).href)).default
+        let msg = ''
+        try { await runM4Round3Closure(TaskRunner, zcodeMod.createZcodeBackend, claudeMod, agyMod, bgWaitMonMod, mutObs, mutMon) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('R3-H1 违例'), true, `m4-monitor-end-stale-running expected R3-H1 failure, got: ${msg}`)
+        console.log('MUTATION m4-monitor-end-stale-running -> m4-r3-redteam-closure')
+      }
+      // 变异 M4-25：background-wait-monitor.ts 放宽 isRunningQueryStatus 把 queued 认作 running（第 3 轮 Medium 红证）
+      {
+        const outObs = path.join(temp, 'm4-mut-queued-running.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/execution/background-observer.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: outObs, logLevel: 'silent',
+          plugins: [makeSingleFileMutator(
+            'm4-queued-counts-as-running',
+            'background-wait-monitor.ts',
+            "const isRunningQueryStatus = (status: string): boolean => status === 'running'",
+            "const isRunningQueryStatus = (status: string): boolean => status === 'running' || status === 'queued'"
+          )]
+        })
+        const mutObs = (await import(pathToFileURL(outObs).href)).default
+        let msg = ''
+        try { await runM4Round3Closure(TaskRunner, zcodeMod.createZcodeBackend, claudeMod, agyMod, bgWaitMonMod, mutObs, clean) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('R3-Medium 违例：queued 状态绝不得'), true, `m4-queued-counts-as-running expected R3-Medium failure, got: ${msg}`)
+        console.log('MUTATION m4-queued-counts-as-running -> m4-r3-redteam-closure')
+      }
+      // 变异 M4-26：background-observer.ts 去掉 handleBeforeCapped/onSettled 的 waitReleased=true 导致 totalMs=0 反插死句柄（第 3 轮 High 红证）
+      {
+        const outObs = path.join(temp, 'm4-mut-zero-cap-leak.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/execution/background-observer.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: outObs, logLevel: 'silent',
+          plugins: [makeMultiFileMutator('m4-sync-capped-leaks-activewait', 'background-observer.ts', [
+            ["    const handleBeforeCapped = (decision: BackgroundWaitCappedDecision) => {\n      waitReleased = true", "    const handleBeforeCapped = (decision: BackgroundWaitCappedDecision) => {"],
+            ["      onSettled: () => {\n        waitReleased = true", "      onSettled: () => {"]
+          ])]
+        })
+        const mutObs = (await import(pathToFileURL(outObs).href)).default
+        let msg = ''
+        try { await runM4Round3Closure(TaskRunner, zcodeMod.createZcodeBackend, claudeMod, agyMod, bgWaitMonMod, mutObs, clean) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('R3-H2 违例：totalMs=0 同步 capped 后绝不得反插死句柄'), true, `m4-sync-capped-leaks-activewait expected R3-H2 failure, got: ${msg}`)
+        console.log('MUTATION m4-sync-capped-leaks-activewait -> m4-r3-redteam-closure')
+      }
+      // 变异 M4-27：zcode.ts 排水窗重挂重置满额 bgWaitCapMs() 而非扣减单调剩余总预算（第 3 轮 Medium 红证）
+      {
+        const out = path.join(temp, 'm4-mut-reattach-resets-budget.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/backends/zcode.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
+          plugins: [makeSingleFileMutator(
+            'm4-reattach-resets-budget',
+            'zcode.ts',
+            "          since: bgWaitSince,\n          totalMs: remainingTotalMs,",
+            "          since: bgWaitSince,\n          totalMs: bgWaitCapMs(),"
+          )]
+        })
+        const mutZcode = (await import(pathToFileURL(out).href)).default
+        let msg = ''
+        try { await runM4ZcodeDrainHandover(TaskRunner, mutZcode.createZcodeBackend) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('M2 违例：重挂必须按原截止点扣减剩余总预算'), true, `m4-reattach-resets-budget expected M2 failure, got: ${msg}`)
+        console.log('MUTATION m4-reattach-resets-budget -> m4-zcode-drain-handover-no-cap-race')
+      }
+      // 变异 M4-28：delegate.ts 撤掉 Issue 兜底摘要 store.get(childId) 的读异常隔离，使读 EIO 覆盖 endReason（第 3 轮复裁 B1 读异常红证）
+      {
+        const out = path.join(temp, 'm4-mut-delegate-read-eio.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/runner.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
+          plugins: [makeSingleFileMutator(
+            'm4-delegate-read-eio-clobbers-endreason',
+            'delegate.ts',
+            "        } catch (err) {\n          console.error('[Delegate] fallback excerpt build failed', err)\n        }",
+            "        } catch (err) {\n          throw err\n        }"
+          )]
+        })
+        const { TaskRunner: MutRunner } = (await import(pathToFileURL(out).href)).default
+        let msg = ''
+        try { await runM4Round3Closure(MutRunner, zcodeMod.createZcodeBackend, claudeMod, agyMod, bgWaitMonMod) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('R3-B1-Read 违例'), true, `m4-delegate-read-eio-clobbers-endreason expected R3-B1-Read failure, got: ${msg}`)
+        console.log('MUTATION m4-delegate-read-eio-clobbers-endreason -> m4-r3-redteam-closure')
+      }
+      // 变异 M4-29：background-wait-monitor.ts 在 onEnded(capped) 二次取时重算，跨 TTL 边界与 MonitorEnd 分裂（第 3 轮复裁 H1 冻结红证）
+      {
+        const outObs = path.join(temp, 'm4-mut-capped-recomputes.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/execution/background-observer.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: outObs, logLevel: 'silent',
+          plugins: [makeSingleFileMutator(
+            'm4-capped-recomputes-after-freeze',
+            'background-wait-monitor.ts',
+            "          const frozen = lastReadEval ?? (() => {",
+            "          const frozen = (() => {"
+          )]
+        })
+        const mutObs = (await import(pathToFileURL(outObs).href)).default
+        let msg = ''
+        try { await runM4Round3Closure(TaskRunner, zcodeMod.createZcodeBackend, claudeMod, agyMod, bgWaitMonMod, mutObs, clean) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('R3-H1-Freeze 违例'), true, `m4-capped-recomputes-after-freeze expected R3-H1-Freeze failure, got: ${msg}`)
+        console.log('MUTATION m4-capped-recomputes-after-freeze -> m4-r3-redteam-closure')
+      }
+      // 变异 M4-30：claude.ts 重复收到空列表时重置 bgWaitDrainStartedMono 延长原截止点（第 3 轮复裁 M2 幂等红证）
+      {
+        const out = path.join(temp, 'm4-mut-claude-dup-empty.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/backends/claude.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: out, logLevel: 'silent',
+          plugins: [makeSingleFileMutator(
+            'm4-claude-dup-empty-resets-drain',
+            'claude.ts',
+            "              } else if (bgWaitRemainingBudgetMs !== undefined && bgWaitDrainStartedMono === undefined) {\n                bgWaitDrainStartedMono = bgWaitDrainClock ? bgWaitDrainClock() : performance.now()\n              }",
+            "              } else if (bgWaitRemainingBudgetMs !== undefined) {\n                bgWaitDrainStartedMono = performance.now()\n              }"
+          )]
+        })
+        const mutClaude = (await import(pathToFileURL(out).href)).default
+        let msg = ''
+        try { await runM4Round3Closure(TaskRunner, zcodeMod.createZcodeBackend, mutClaude, agyMod, bgWaitMonMod) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('R3-M2-DupEmpty 违例'), true, `m4-claude-dup-empty-resets-drain expected R3-M2-DupEmpty failure, got: ${msg}`)
+        console.log('MUTATION m4-claude-dup-empty-resets-drain -> m4-r3-redteam-closure')
+      }
+      // 变异 M4-31：background-wait-monitor.ts read() 入口不清除上一轮 lastReadEval，当次验身 EIO 后复用旧 running 与 MonitorEnd 分裂（第 3 轮复裁第 2 轮 High 红证）
+      {
+        const outObs = path.join(temp, 'm4-mut-read-eio-stale-eval.cjs')
+        await build({
+          entryPoints: [path.resolve('src/main/execution/background-observer.ts')], bundle: true, platform: 'node', format: 'cjs', external: ['electron'], outfile: outObs, logLevel: 'silent',
+          plugins: [makeSingleFileMutator(
+            'm4-read-throw-reuses-stale-eval',
+            'background-wait-monitor.ts',
+            "        lastReadEval = undefined\n        const callerActive = options.isCallerActive ? options.isCallerActive() : true",
+            "        const callerActive = options.isCallerActive ? options.isCallerActive() : true"
+          )]
+        })
+        const mutObs = (await import(pathToFileURL(outObs).href)).default
+        let msg = ''
+        try { await runM4Round3Closure(TaskRunner, zcodeMod.createZcodeBackend, claudeMod, agyMod, bgWaitMonMod, mutObs, clean) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+        assert.equal(msg.includes('R3-H1-ReadEio 违例'), true, `m4-read-throw-reuses-stale-eval expected R3-H1-ReadEio failure, got: ${msg}`)
+        console.log('MUTATION m4-read-throw-reuses-stale-eval -> m4-r3-redteam-closure')
+      }
     }
   }
   // mustFail：指定的测试必须变红才算红证——只看「有测试失败」会把无关异常也算成变异被杀死

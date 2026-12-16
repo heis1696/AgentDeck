@@ -117,6 +117,10 @@ export interface CliJsonlRunner {
     parseErrors: number
   }>
   kill: () => Promise<KillProcessResult>
+  /** M4 I06/I07：解除本回合对子进程的观察与空闲看门狗且绝不杀进程树（后台等待触顶或监测降级时保留在跑后台子进程） */
+  detach: () => void
+  /** 当前 runner 是否已进入脱离态（已脱离的进程不得再被回合清理误杀） */
+  isDetached: () => boolean
   /** 刷新进程级空闲超时定时器（适配器在明确等待后台任务回调时续命，避免 10 分钟静默看门狗误杀） */
   touchIdle: () => void
 }
@@ -177,6 +181,8 @@ export function runCliJsonl(opts: {
       child: stub,
       exited: Promise.resolve({ code: -1, signal: null, stderrTail: message, stdoutBytes: 0, lineCount: 0, parseErrors: 0 }),
       kill: () => Promise.resolve({ ok: true, code: -1 }),
+      detach: () => {},
+      isDetached: () => false,
       touchIdle: () => {}
     }
   }
@@ -189,6 +195,7 @@ export function runCliJsonl(opts: {
   let total = 0
   let buffer = ''
   let killed = false
+  let detached = false
   let timedOut = false
   let lastStderrHeartbeat = 0
   let lineCount = 0
@@ -208,12 +215,14 @@ export function runCliJsonl(opts: {
     return killPromise
   }
   const idleTimer = setTimeout(() => {
+    if (detached || killed) return
     timedOut = true
     killTree()
   }, opts.idleTimeoutMs ?? 10 * 60 * 1000)
 
   child.stdout!.setEncoding('utf8')
   child.stdout!.on('data', (chunk: string) => {
+    if (detached) return
     // 续命只能在未 clear 的定时器上 refresh：clearTimeout 之后的 refresh() 不会复活
     // 定时器（Node 22 实测）——原先先 clear 再 refresh，首个输出分片后看门狗永久缴械，
     // 挂死的 CLI 只能等 5MB 上限兜底
@@ -240,6 +249,7 @@ export function runCliJsonl(opts: {
     }
   })
   child.stderr!.on('data', (c: Buffer) => {
+    if (detached) return
     if (!killed) idleTimer.refresh()
     const chunk = c.toString()
     stderrTail = (stderrTail + chunk).slice(-1500)
@@ -254,7 +264,7 @@ export function runCliJsonl(opts: {
   const exited = new Promise<CliJsonlRunner['exited'] extends Promise<infer T> ? T : never>((resolve) => {
     child.on('exit', (code, signal) => {
       clearTimeout(idleTimer)
-      const trailing = buffer.trim()
+      const trailing = detached ? '' : buffer.trim()
       if (trailing) {
         lineCount++
         try {
@@ -278,8 +288,21 @@ export function runCliJsonl(opts: {
     kill() {
       return killTree()
     },
+    detach() {
+      if (detached || killed) return
+      detached = true
+      clearTimeout(idleTimer)
+      buffer = ''
+      try { (child.stdin as { unref?: () => void } | null)?.unref?.() } catch {}
+      try { (child.stdout as { unref?: () => void } | null)?.unref?.() } catch {}
+      try { (child.stderr as { unref?: () => void } | null)?.unref?.() } catch {}
+      try { child.unref?.() } catch {}
+    },
+    isDetached() {
+      return detached
+    },
     touchIdle() {
-      if (!killed) idleTimer.refresh()
+      if (!killed && !detached) idleTimer.refresh()
     }
   }
 }

@@ -2,8 +2,15 @@
 // - 统一时间预算（续命心跳 / 静默孤儿自动收尾上限 / 有进展总上限 / 竞态宽限窗）
 // - 通用后台任务台账与进展感知（区分「持续产生输出的长跑任务」与「零输出死循环孤儿进程」）
 // - 生成面向 UI 的 TaskBackgroundWait 快照（供 TaskDetail / WorkerPane 实时展示与一键跳过等待）
-import type { BackgroundTaskItem, BackgroundTaskKind, MonitorEventFileClue, MonitorEventLiveness, TaskBackgroundWait } from '../../shared/types'
+import type { BackgroundTaskItem, BackgroundTaskKind, MonitorEventFileClue, MonitorEventLiveness, MonitorEventProgress, TaskBackgroundWait } from '../../shared/types'
+import {
+  bgQueryPollMs,
+  bgQuietMs,
+  bgStaleCapMs,
+  openBackgroundWaitMonitor
+} from '../execution/background-wait-monitor'
 import { waitTotalCapMs } from '../execution/wait-policy'
+import type { BackgroundWaitController, BackgroundWaitMonitorRequest } from './types'
 
 /** 等待期看门狗续命间隔：runner 空转看门狗默认 10 分钟无信号即杀，20 秒续命绰绰有余 */
 export function bgKeepaliveMs(): number {
@@ -11,19 +18,20 @@ export function bgKeepaliveMs(): number {
   return Number.isFinite(env) && env > 0 ? env : 20_000
 }
 
-/** 有进展时的等待总上限：默认 4 小时；到点发超时状态并按正常收尾结束本逻辑回合。
+/** 有进展时的等待总上限：默认 4 小时；到点输出 capped（结果保持未确认），绝不伪造 ok:true。
  *  数值与领队等子任务共用 execution/wait-policy（同一兜底口径，不各写一份）。 */
 export const bgWaitCapMs = waitTotalCapMs
 
+/** 静默/停滞/主动查询时间预算与统一监测挂接均收口在 execution/background-wait-monitor（唯一裁决者） */
+export { bgQueryPollMs, bgQuietMs, bgStaleCapMs }
+
 /**
- * 静默孤儿后台任务的无进展自动收尾上限：默认 20 分钟（AGENTDECK_BG_STALE_CAP_MS 可覆盖）。
- * 只要任一后台任务产生新输出字节/状态变化就会重置计时；持续零进展则判定为疑似残留/常驻
- * 进程（如忘记关闭的 dev server 或死循环轮询），自动清理并以已有回复 ok=true 收尾，
- * 避免把已交付的回合与父领队无限期锁死。
+ * 独立适配器直跑（未注入宿主 onBackgroundWaitStart 时，如离线冒烟/单测）的后台等待监测入口。
+ * 与宿主 BackgroundTaskObserver 共享同一套 openBackgroundWaitMonitor / MonitorManager 裁决逻辑，
+ * 适配器不持有任何 MonitorManager 实例且绝不保留第二套静默/总上限定时器。
  */
-export function bgStaleCapMs(): number {
-  const env = Number(process.env.AGENTDECK_BG_STALE_CAP_MS)
-  return Number.isFinite(env) && env > 0 ? env : 20 * 60 * 1000
+export function attachBackgroundWaitMonitor(request: BackgroundWaitMonitorRequest): BackgroundWaitController {
+  return openBackgroundWaitMonitor(request)
 }
 
 /**
@@ -82,6 +90,8 @@ export interface BackgroundWaitSnapshotOptions {
   canCompleteNow: boolean
   /** 等待阶段（M3）：in-turn/orphaned 强制 canCompleteNow=false（回合内与未知态不可一键跳过） */
   phase?: TaskBackgroundWait['phase']
+  /** M4 进展轴投影：advancing / quiet / stalled */
+  progress?: MonitorEventProgress
 }
 
 /** 把当前活跃后台任务台账投影为推给 UI 的不可变等待快照（空列表返回 null）。
@@ -112,6 +122,7 @@ export function buildBackgroundWaitSnapshot(opts: BackgroundWaitSnapshotOptions)
     tasks: items,
     lastActivityAt,
     canCompleteNow: opts.phase === 'in-turn' || opts.phase === 'orphaned' ? false : opts.canCompleteNow,
-    ...(opts.phase ? { phase: opts.phase } : {})
+    ...(opts.phase ? { phase: opts.phase } : {}),
+    ...(opts.progress ? { progress: opts.progress } : {})
   }
 }

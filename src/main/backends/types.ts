@@ -49,6 +49,78 @@ export interface BackendBackgroundObservation {
 export type BackendMonitorSignal =
   | { type: 'background-task'; observation: BackendBackgroundObservation }
 
+/** 同实例后台任务主动查询结果（仅 enforce 模式采样器调用，shadow 禁止；§5.4 / §19.2） */
+export interface BackgroundTaskQueryResult {
+  kind: 'output' | 'unavailable' | 'unsupported' | 'read_failed'
+  status?: string
+  outputBytes?: number
+  outputSignature?: string
+  outputPath?: string
+}
+
+/** 后台等待监测状态更新（静默/停滞/存活变化，绝不触发取消或结束等待，I06） */
+export interface BackgroundWaitStateUpdate {
+  progress: 'advancing' | 'quiet' | 'stalled'
+  liveness: 'alive' | 'dead' | 'unknown'
+  evidenceKind: string
+  elapsedMs: number
+  /** 按任务隔离的存活态（绝不把单个任务的存活传染给同回合其他任务） */
+  taskLiveness: Readonly<Record<string, 'alive' | 'dead' | 'unknown'>>
+  runningTaskIds: readonly string[]
+}
+
+/** 总上限裁决通知（exit:'capped' / reasonCode:'total-cap'，目标结果保持 running 或 unknown，绝不伪造成功） */
+export interface BackgroundWaitCappedDecision {
+  exit: 'capped'
+  reasonCode: 'total-cap'
+  endedBy: 'manager'
+  liveness: 'alive' | 'dead' | 'unknown'
+  progress: 'advancing' | 'quiet' | 'stalled'
+  targetOutcome: 'running' | 'unknown'
+  evidenceKind: string
+  elapsedMs: number
+  runningTaskIds: readonly string[]
+  taskLiveness: Readonly<Record<string, 'alive' | 'dead' | 'unknown'>>
+  taskOutcomes: Readonly<Record<string, 'running' | 'unknown'>>
+}
+
+/** 适配器进入 post-turn 后台等待时向宿主申请唯一裁决监测器的请求 */
+export interface BackgroundWaitMonitorRequest {
+  since: number
+  /** 可选覆盖总等待上限（ms）：同一逻辑等待在排水窗重入时传入剩余预算，避免反复清空→新任务无限续总预算 */
+  totalMs?: number
+  tasks: () => readonly {
+    taskId: string
+    label: string
+    kind?: BackgroundTaskKind
+    startedAt: number
+    lastActivityAt: number
+    outputPath?: string
+    outputBytes?: number
+    outputSignature?: string
+  }[]
+  /** 可选同实例主动查询（如 ZCode v4/conversation/backgroundBashOutput）：仅 enforce 下调用，shadow/off 禁止 */
+  queryTask?: (taskId: string, signal?: AbortSignal) => Promise<BackgroundTaskQueryResult | null>
+  onStateChange?: (update: BackgroundWaitStateUpdate) => void
+  onCapped: (decision: BackgroundWaitCappedDecision) => void
+  /** 在途被宿主降级（setMode enforce→shadow/off）、外部 dispose 或调用方失活释放时通知适配器干净退场（绝不泄漏运行槽，绝不取消后台任务） */
+  onReleased?: (reason: 'disposed' | 'shutdown' | 'caller-inactive') => void
+}
+
+/** 后台等待监测句柄（适配器不持有 MonitorManager 实例，只经本窄句柄喂进展/收口） */
+export interface BackgroundWaitController {
+  /** 真实业务进展（新输出/指纹变化/新任务登记）：刷新 quiet/stalled 进展轴，绝不刷新 totalMs */
+  noteProgress(fingerprint: string, evidenceKind?: 'target-status' | 'target-query', taskId?: string): void
+  /** 目标存活证据（状态未变但确证存活）：刷新 liveness=alive 与 lastEvidenceAt，不刷新 lastProgressAt */
+  noteEvidence(evidenceKind: 'target-status' | 'target-query', detail?: string, taskId?: string): void
+  /** 退出等待态：settled=后台终态/回调唤醒；manual-complete=人工跳过；released=停止/取代/退出/关闭 */
+  finish(outcome: 'settled' | 'manual-complete' | 'released', releaseReason?: 'superseded' | 'user-stop' | 'shutdown' | 'disposed'): void
+  /** 返回当前监测在单调时钟与暂停冻结口径下剩余的总等待预算（ms）；供排水窗交权重挂扣减预算，绝不用墙钟 Date.now() */
+  remainingTotalMs?: () => number
+  /** 返回与当前监测器同源的单调时钟读数（ms），用于排水窗无活跃监测器期间扣减单调耗时 */
+  monotonicNow?: () => number
+}
+
 export interface BackendSessionEvents {
   onEvent: (e: Omit<TaskEvent, 'seq'>, turn?: BackendTurnStamp) => void
   /**
@@ -73,6 +145,8 @@ export interface BackendSessionEvents {
   onBackgroundWait?: (wait: TaskBackgroundWait | null, turn?: BackendTurnStamp) => void
   /** 结构化监测信号（§7）：只增发观测，不改变任何裁决；调用方未提供时零开销 */
   onMonitorSignal?: (signal: BackendMonitorSignal, turn?: BackendTurnStamp) => void
+  /** M4 后台等待裁决入口：进入 post-turn 等待时由宿主统一 MonitorManager(background-task) 接管，适配器绝不持有管理器或保留双定时器 */
+  onBackgroundWaitStart?: (request: BackgroundWaitMonitorRequest, turn?: BackendTurnStamp) => BackgroundWaitController | undefined
   /** 会话上下文窗口实时占用快照更新（最新单步输入+缓存+输出、模型窗口上限、压缩事件等） */
   onContextUsage?: (usage: ContextUsagePatch, turn?: BackendTurnStamp) => void
 }
@@ -92,8 +166,28 @@ export function bindTurn(events: BackendSessionEvents, turn?: BackendTurnStamp):
     onSessionId: events.onSessionId ? (sessionId) => events.onSessionId?.(sessionId, turn) : undefined,
     onBackgroundWait: events.onBackgroundWait ? (wait) => events.onBackgroundWait?.(wait, turn) : undefined,
     onMonitorSignal: events.onMonitorSignal ? (signal) => events.onMonitorSignal?.(signal, turn) : undefined,
+    onBackgroundWaitStart: events.onBackgroundWaitStart ? (request) => events.onBackgroundWaitStart?.(request, turn) : undefined,
     onContextUsage: events.onContextUsage ? (usage) => events.onContextUsage?.(usage, turn) : undefined
   }
+}
+
+/** 结构化回合结束原因（供运行器按协议语义区分处置，绝不让展示文案参与故障分类或自动重试） */
+export type BackendTurnEndReason = 'background-wait-capped' | 'background-wait-degraded'
+
+export interface BackendTurnError extends Error {
+  endReason?: BackendTurnEndReason
+}
+
+export function turnErrorWithReason(message: string, endReason?: BackendTurnEndReason): BackendTurnError {
+  const err = new Error(message) as BackendTurnError
+  if (endReason) err.endReason = endReason
+  return err
+}
+
+export function readTurnEndReason(value: unknown): BackendTurnEndReason | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const reason = (value as { endReason?: unknown }).endReason
+  return reason === 'background-wait-capped' || reason === 'background-wait-degraded' ? reason : undefined
 }
 
 /** One complete model turn. delegationText may contain assistant messages emitted before the final one. */
@@ -101,6 +195,7 @@ export interface BackendTurnResult {
   response: string
   ok: boolean
   error?: string
+  endReason?: BackendTurnEndReason
   tokenCount?: number
   durationMs?: number
   delegationText?: string

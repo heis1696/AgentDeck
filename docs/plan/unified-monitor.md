@@ -1,6 +1,6 @@
 # 统一监测器（Monitor）：等待、超时与存活监测的统一方案
 
-> 状态：**M0、M1 已施工验收并提交（`2044dff`，2026-12-16）**；用户已拍板放行 **M2 前置收口与 M2 交权**，并确认暂停期间 `totalMs` 冻结、恢复时顺延；**M2 前置收口与交权（`child-task` 三处 + `dispatch-ack` 两处切 `enforce`，其余保持 `off`，提交 `c3d5521`）已完成六轮独立红队/复裁闭环（`ccl_mxpn66g2_abca55` / `ccl_mxpo79us_4c195f` / `ccl_mxppc47w_025bb4` / `cns_mxpqaikt_5bff7e` 第 1–3 轮）与五项强制验收门全部闭环**；**M3 可见性（`kind: 'monitor'` 结构化事件 + 独立宿主写入口、后台任务回合内登记即观察与三相等待栏、独立后台任务持久化台账与双组合根重启对账、时间线折叠与文件尾线索分离）已完成独立双视角红队复核闭环（`ccl_mxpvuhnr_dbe7c7`，审码判官 + Astra大人），45 组不变量断言 + 40 项真实源码变异红证及全套验证门全绿，正式提交收口**；随后依次推进 M4（后台静默裁决）→ M5 → M6 → M7。施工基线 `main @ 53c48c9`（v0.41.0）。
+> 状态：**M0、M1 已施工验收并提交（`2044dff`，2026-12-16）**；用户已拍板放行 **M2 前置收口与 M2 交权**，并确认暂停期间 `totalMs` 冻结、恢复时顺延；**M2 前置收口与交权（`child-task` 三处 + `dispatch-ack` 两处切 `enforce`，其余保持 `off`，提交 `c3d5521`）已完成六轮独立红队/复裁闭环（`ccl_mxpn66g2_abca55` / `ccl_mxpo79us_4c195f` / `ccl_mxppc47w_025bb4` / `cns_mxpqaikt_5bff7e` 第 1–3 轮）与五项强制验收门全部闭环**；**M3 可见性（`kind: 'monitor'` 结构化事件 + 独立宿主写入口、后台任务回合内登记即观察与三相等待栏、独立后台任务持久化台账与双组合根重启对账、时间线折叠与文件尾线索分离，提交 `6146282`）已完成独立双视角红队复核闭环（`ccl_mxpvuhnr_dbe7c7`，审码判官 + Astra大人）**；**M4 后台静默裁决（`background-task` 切 `enforce`，三大适配器撤双定时器、静默仅标 `quiet/stalled` 不误杀/不按成功收尾、总上限输出 `capped` 保留 ZCode/Claude/AGY 后台子进程且禁重试、同实例主动查询严格按宿主模式授权与双向跨任务存活隔离）已完成多轮独立红队/复裁闭环（`ccl_mxpy6b96_c7b03a` / `ccl_mxpzhnhn_82afa1` / `ccl_mxq0ohui_afedd1` / `cns_mxq22dkc_e6da71` 第 1–2 轮），53 组不变量断言 + 71 项真实源码变异红证与全套验证门全绿**；随后依次推进 M5（业务层等待与送达确认）→ M6 → M7。施工基线 `main @ 53c48c9`（v0.41.0）。
 > M1 内核经审码判官独立复核后按 §13「独立复核与处置」修正。复核的总体结论（**不能据此交出 M2 裁决权**）不变，M2 的前置条件同见 §13。
 > M0 查清结论见 §19；契约定稿见 §5.5、§10、§11.4；不变量覆盖情况见 §14.5；M1 的范围决定见 §13。
 > 决策：2026-12-16 与用户逐条确认（§2.1）。
@@ -17,7 +17,7 @@
 |---|---|---|
 | 只读调查 10 分钟上限 | 到期把超时文字当报告回灌，真结果丢失 | 已修，v0.41.0 已发 |
 | 回合 30 分钟总时长上限 | 一直在出活的回合被从中间掐断 | 已改为按静默判停，v0.41.0 已发 |
-| 后台静默 20 分钟上限 | 安静但活着的监视器被当残留进程取消，并按成功收场、不留痕迹 | 未修 |
+| 后台静默 20 分钟上限 | 安静但活着的监视器被当残留进程取消，并按成功收场、不留痕迹 | 已修（M4，`background-task` 切 `enforce`，静默仅标 `quiet/stalled`、总上限 `capped` 不取消/不树杀/不重试） |
 | 回合内干等后台任务 | 平台的回调等待不启动，界面无状态；回合被判「10 分钟无进展」且不落时间线；用户随后发消息被读成「手动打断」；重启后旧后台任务成孤儿 | 未修 |
 | 建工作树 960 秒超时 | 领队盲等 16 分钟后才收到拒单 | 超时已改进，盲等未解决 |
 
@@ -560,12 +560,24 @@ expireByIdleBudget()       // 真正的空转裁决
 | Astra H2 / M1 | 旧孤儿横幅迟到点击「已知晓」仅传 `taskId`，新运行已进 post-turn 时会误触跳过/取消；`TaskDetail` `bgWait` 缺 `showTaskContext` 门禁 | 已修：IPC/Preload/Sidecar/Runner/UI 全链路透传可选 `CompleteBackgroundWaitOptions`（`action`/`runId`/`since`），`dismiss-orphaned` 严禁落入 post-turn 跳过（新增 `m3-stale-dismiss-triggers-skip` 变异红证）；`TaskDetail` `bgWait` 接入 `showTaskContext` 门禁 |
 | 判官 M2 | Sidecar `takeoverRuns` 与 Electron 启动对账需独立验证 | 已修：新增真实 `SidecarRuntime.takeoverRuns()` 孤儿对账回归测试 |
 
-### M4 后台静默裁决
+### M4 后台静默裁决（已施工验收，多轮红队闭环）
 
-- ZCode、Claude、AGY：静默只判 `quiet / stalled`，不判死亡；取消「静默到期按成功收尾」；总上限到期输出 `capped`，目标结果保持未确认。
-- 依赖 M0 的协议实测结论。
+- **唯一裁决与双组合根交权**：新增纯 Node 统一后台等待监测驱动 `src/main/execution/background-wait-monitor.ts`（`openBackgroundWaitMonitor` / `bgStaleCapMs` / `bgQuietMs` / `bgQueryPollMs`），`BackgroundTaskObserver.onBackgroundWaitStart` 与独立直跑适配器共用同一套 `MonitorManager('background-task')` 裁决逻辑；Electron（`src/main/index.ts`）、Sidecar（`src/main/sidecar-runtime.ts`）与 `TaskRunner` 默认组合根均将 `background-task` 切入 `enforce`（`turn` / `tool-call` / `worktree-build` 保持 `off`），ZCode / Claude / AGY 三大适配器彻底移除旧静默与总上限双定时器（§2.2）。
+- **I06 / I07 / §19.2 语义纠偏**：
+  - 静默仅沿 `advancing → quiet → stalled` 推进并按 TTL 衰减单任务 `liveness` 为 `unknown`，绝不自动发 `session/cancelBackgroundTask`、绝不按 `ok: true` 收尾；`MonitorEventThrottle` 对离散 `progress` / `liveness` 跃迁即时落盘，`BackgroundWaitBanner` 同步反映 `progress: 'quiet' | 'stalled'`（零布局/样式变更）。
+  - 总上限（`totalMs`）到期输出 `exit: 'capped'` / `reasonCode: 'total-cap'` / `endedBy: 'manager'`，`targetOutcome` 严格由未过期且经同实例主动查询证实的 `runningTaskIds` 派生（`running` 或 `unknown`，绝不伪造成功/失败/死亡），保留用量、禁发伪造 `final`、写结构化 `kind: 'monitor'` 结束事件（目标列表已空时由观察器兜底等待级事件），台账保持 `running` 供重启对账（I15）。
+  - 结构化退出原因 `BackendTurnEndReason = 'background-wait-capped' | 'background-wait-degraded'` 全链路穿透 `backends/types.ts`、`zcode.ts`、`claude.ts`、`agy.ts`、`turn-events.ts`（含批提交/落盘失败分支保真）、`delegate.ts`（四处回灌 catch 留痕后重抛，禁止回退旧回复落 `done`）与 `runner.ts`（跳过 `closeSession()` 保住 ZCode `app-server` 与在跑后台子进程树且 `runner.isIdle() === true`，`failTask` 直接落 `retryable: false` 跳过 `maybeAutoRetry`，不让展示文案参与分类）。
+  - 同实例主动查询（ZCode `v4/conversation/backgroundBashOutput`）严格按 `enforce` 授权，校验回包 `workId === taskId` 与 `typeof output === 'string'`；传输层 `ZcodeConnection.request` 支持 `{ timeoutMs, signal }` 即时回收 `pending`；单任务 `livenessAt` 与 `runningVerifiedAt` 彻底解耦，终态查询立即撤销旧 `running` 缓存（不抢回调）。
+  - 人工 `completeBackgroundWait`（`post-turn` 显式 `manual-complete`）完整保留。
+- **独立双视角红队复核与闭环（审码判官 + Astra大人）**：
 
-验收：有意识地更新锁定旧行为的断言（§14.4），并保留变异红证。
+| 轮次 / 编号 | 发现与级别 | 闭环处置 |
+|---|---|---|
+| R1 `ccl_mxpy6b96_c7b03a` Blocker / High | ZCode 触顶走 `closeSession` 树杀子进程；标签含 `429` 触发自动重试；在途 `setMode` 降级泄漏运行槽；`off`/`shadow` 建局部 enforce 且发回调/查询；Claude/AGY 有未决任务进程提前退出假成功；Claude `[]→非空` 未撤 `drainTimer`；双向跨任务存活/running 传染；查询超时泄漏传输层 `pending`；ZCode 排水窗与 `capped` 竞速、AGY `pollTranscript` 重入 | 全部闭环：引入结构化 `endReason` 保活会话与禁重试；新增 `onReleased` 退场；严格拆分 `off`/`shadow`/`enforce`/独立四态；修正 Claude/AGY `runner.exited` 与 `drainGen`；拆分集合进展与单任务证据；传输层下沉 `timeoutMs`/`signal`；ZCode 排水交权与 AGY `bgWaitGen` 守卫 |
+| R2 `ccl_mxpzhnhn_82afa1` Blocker / High / Medium | `turn-events.ts` 批提交失败丢 `endReason` 恢复树杀；`delegate.ts` 四处回灌 catch 吞掉 `endReason` 回退旧回复落 `done`；`opened` trace 同步 `dispose()` 反写死句柄与不响应 abort 查询残留 3s 定时器；同任务普通 `noteProgress` 无限续期 `running`；ZCode `tool.updated` 兜底登记遗漏重挂、排水重入重置完整 `totalMs`、Claude 空列表未释放 owner 与非终态 `task_notification` 提前发 `terminal` | 全部闭环：`turn-events.ts` 捕获 `bgWaitEndReason` 保真穿透；`delegate.ts` 4 处 catch 留痕后重抛；`notifyExternalRelease` 同步清观察器并微任务通知适配器、`runSingleQuery` 将 abort 接入 `Promise.race` 即时清 timer；拆 `livenessAt` / `runningVerifiedAt`；统一 ZCode 登记重挂与 Claude 空列表原子交权并扣减剩余 `totalMs`；Claude `task_notification` 前置区分非终态通知 |
+| R3 `ccl_mxq0ohui_afedd1` + 复裁 `cns_mxq22dkc_e6da71`（2 轮） Blocker / High / Medium | `delegate.ts` 四处 catch 裸 `note()`/`addIssueComment()` 与 `active()`/`store.get(childId)` 读写 EIO 覆盖 `endReason` 恢复树杀与重试；Claude/AGY `onCapped`/`onReleased` 调 `runner.kill()`（Windows `taskkill /T /F`）树杀后台进程；`MonitorEnd` 与 `onCapped`/持久化事件在 `running→completed`、`running→unavailable`+普通进展、`Monitor.end→onEnded` TTL 跨界及当次 `read()` 验身异常复用旧 `lastReadEval` 时分裂且 `queued/pending/starting/started` 误判 `running`；`totalMs=0` 同步 `capped` 反插死句柄及重复 `onSettled` 误删同步重入新等待；重挂预算用墙钟 `Date.now()` 且 Claude 重复空列表重置排水锚点 | 全部闭环：`delegate.ts` 新增 `safeNote`/`safeAddIssueComment`/`checkActive` 并隔离 Issue 摘要 `store.get` 读异常确保原 `endReason` 绝不被读写 EIO 覆盖；`cli-common.ts` 新增 `detach()`/`isDetached()`（撤 `idleTimer`、空排管道防写满并 `unref` 子进程与 stdio、零 `kill`/`taskkill`），Claude/AGY `onCapped`/`onReleased` 全面切换 `runner.detach()` 且 `stop`/`close` 保护已脱离进程；`background-wait-monitor.ts` 严格收紧 `running` 为仅 `'running'`、`read()` 入口先置空旧 `lastReadEval` 再冻结当次 `lastReadEval` 供 `onEnded(capped)` 直接消费（异常缺省时严格对齐 `MonitorEnd` 保守投影）、`strategies/index.ts`+`monitor-manager.ts`+`monitor.ts` 同步 `authoritativeState`/`syncState`；`notifySettledOnce` 严格一次性且 `background-observer.ts` 按 `attempt` 身份隔离删除 `activeWaits`；`BackgroundWaitController` 暴露单调且暂停冻结的 `remainingTotalMs()`/`monotonicNow()` 且 Claude/ZCode 重复空列表排水交权幂等 |
+
+验收：按 §14.4 三步纪律先补齐 I06/I07 运行路径回归与 31 项 M4 源码变异红证（全套 53 组不变量 + 71 项变异红证），再有意识更新 3 处旧断言与 2 项基线场景；全套验证门全绿。
 
 ### M5 业务层等待与送达确认
 
@@ -630,33 +642,36 @@ expireByIdleBudget()       // 真正的空转裁决
 
 至少证明以下错误实现会变红：删除身份比较、把未知改判为死亡、把静默到期改为成功、把平台心跳算作真实进展、把报告确认条件从终态放宽到运行中、在用量事件前关闭回合、把快答窗口超时改成取消执行、让旧计时器能删除新记录、删除等待结束后的槽位恢复。
 
-M1/M2/M3 已落地 **40 项真实源码变异红证**（`scripts/smoke-monitor-invariants.mjs`，45 组断言含 16 项 M2 真实 Runner E2E 与 4 组 M3 端到端/红队闭环；每项指定必须变红的测试，不再把任意异常算作红证）：
+M1/M2/M3/M4 已落地 **71 项真实源码变异红证**（`scripts/smoke-monitor-invariants.mjs`，53 组断言含 16 项 M2 真实 Runner E2E、4 组 M3 端到端/红队闭环与 8 组 M4 端到端/红队闭环；每项指定必须变红的精准目标断言，拒绝任意异常或无关断言代杀）：
 - M1/M2（31 项）：删除身份比较、只有 taskId 就算可归因、把未知改判为死亡、把静默到期改为成功、把平台心跳算作真实进展、剥掉证据门禁、迟到终态绕过证据门禁（`late-evidence-gate`）、已绑定在途监测接受匿名终态（`inflight-anon-terminal`）、`targetDiffers` 漏比 `target.runId`（`target-run-differs`）、重试排队取消结算放行匿名成功采样（`retry-cancel-anon-success`）、采样 dead 拒绝真实终态、lost 一律记成 target-dead、观察记录被先到的裁决遮住、指纹只比上一条、dispose 不分两步、去掉入口判定、把报告确认条件从终态放宽到运行中、绕过送达凭据直接盖章（`delivery-bypass`）、忽略目标 runId 换代或消失核验（`delivery-run-mismatch`）、无 `runId` 凭据放行人工重跑新 `runId`（`confirm-undef-allows-run`）、发送失败释放后丢迟到结果（`late-retry-lost`）、删除等待结束后的槽位恢复（`slot-restore`）、去掉 `evaluate` 内 `release` 重入守卫（`release-reentry`）、撤掉业务与观察淘汰分桶隔离（`shadow-evicts-business`）、切换无关种类模式仍重排在途 `enforce` 定时器（`setmode-reschedules-unrelated`）、历史 shadow owner 升权绕过领证门禁（`shadow-promotion-bypass`）、在途历史 shadow 记录随 `setMode(enforce)` 升权执行业务定时器与回调（`open-shadow-promotes`）、非定向迟到终态被历史 shadow 截胡（`shadow-steals-late-terminal`）、迟到批次先截断前 5 条饿死有效报告（`late-batch-starvation`，真源码变异 `runner.ts` 并限定精确饥饿断言）、快答窗口超时取消原建单工作（`dispatch-ack-cancel`）、旧 revision 的回调仍生效。
 - M3（9 项）：`onMonitorSignal` 违规调用 `touchWatchdog`（`m3-monitor-touches-watchdog`）、`buildBackgroundWaitSnapshot` 取消回合内 `canCompleteNow=false` 护栏（`m3-inturn-snapshot-can-complete`）、`completeBackgroundWait` 去掉回合内禁跳过护栏（`m3-inturn-allows-skip`）、`markOrphaned` 把重启孤儿伪造成 `dead/failed`（`m3-orphan-fabricates-dead`）、重启对账忽略原宿主存活只读保护（`m3-reconcile-ignores-live-host`）、`turnModel` 遇 `monitor` 事件切断流式文本（`m3-monitor-splits-text`）、`dismissOrphaned` 忽略台账 CAS 冲突（`m3-dismiss-ignores-cas`）、`completeBackgroundWait` 去掉旧 `dismiss-orphaned` 跨运行守卫（`m3-stale-dismiss-triggers-skip`）、`useTurnTimeline` 缓存退回仅比首尾引用漏判同 seq 中间替换（`m3-turnmodel-cache-skips-interior`）。
+- M4（31 项）：ZCode 静默 `stalled` 违规取消（`m4-zcode-silent-cancels`）、ZCode 触顶伪造 `ok:true`（`m4-zcode-capped-ok-true`）、ZCode 触顶违规取消（`m4-zcode-capped-cancels`）、`runner.ts` 触顶恢复 `closeSession` 树杀真实子进程（`m4-zcode-capped-kills-session`）、`runner.ts` 触顶让含 `429` 标签文案触发自动重试（`m4-capped-retries-429-label`）、在途 `setMode` 降级不通知适配器泄漏运行槽（`m4-downgrade-leaks-slot`）、`shadow` 退回局部 enforce 发起调度/查询（`m4-shadow-runs-query`）、宿主显式 `off` 退回局部 enforce（`m4-off-allows-query`）、无输出变化 `target-query` 误刷 `progress` 掩盖 `stalled`（`m4-query-resets-progress`）、跨任务存活传染（`m4-liveness-leaks-across-tasks`）、无 `taskId` `noteProgress` 刷新全部剩余任务存活（`m4-noteprogress-contaminates-others`）、Claude 触顶伪造 `ok:true`（`m4-claude-capped-ok-true`）、Claude `[]→非空` 不撤 `drainTimer`（`m4-claude-drain-not-cleared`）、Claude 有未决任务进程提前退出伪造 `ok:true`（`m4-claude-exit-pending-ok`）、AGY 触顶伪造 `ok:true`（`m4-agy-capped-ok-true`）、`turn-events.ts` 批提交失败丢弃 `endReason` 恢复树杀（`m4-batcher-fail-drops-endreason`）、`delegate.ts` 回灌 catch 吞掉 `endReason` 回退落 `done`（`m4-delegate-swallows-capped`）、同任务普通进展给历史 `running` 续期（`m4-progress-renews-running`）、Claude 空列表不释放 owner 被 `totalMs` 抢跑（`m4-claude-empty-list-keeps-cap`）、ZCode `tool.updated/result` 兜底登记遗漏重挂监测器（`m4-zcode-fallback-misses-reattach`）、`delegate.ts` 裸 `note()` 写 EIO 覆盖 `endReason`（`m4-delegate-note-eio-clobbers-endreason`）、Claude 触顶退回 `runner.kill()` 树杀孙进程（`m4-claude-capped-kills-tree`）、AGY 触顶退回 `runner.kill()` 树杀孙进程（`m4-agy-capped-kills-tree`）、`MonitorManager`/`Monitor` 去掉权威态收敛导致 `MonitorEnd` 残留旧 `running`（`m4-monitor-end-stale-running`）、`queued` 状态被放宽认作 `running`（`m4-queued-counts-as-running`）、`totalMs=0` 同步 `capped` 反插死句柄进 `activeWaits`（`m4-sync-capped-leaks-activewait`）、ZCode 排水重挂重置满额 `bgWaitCapMs()` 而非扣减剩余单调预算（`m4-reattach-resets-budget`）、`delegate.ts` 兜底摘要 `store.get(childId)` 读 EIO 覆盖 `endReason`（`m4-delegate-read-eio-clobbers-endreason`）、`onEnded(capped)` 二次取时重算跨越 TTL 边界与 `MonitorEnd` 分裂（`m4-capped-recomputes-after-freeze`）、Claude 重复空列表重置排水锚点延长原截止点（`m4-claude-dup-empty-resets-drain`）、`read()` 验身异常复用历史 `lastReadEval` 与 `MonitorEnd` 分裂（`m4-read-throw-reuses-stale-eval`）。
 九项原清单里仅剩「在用量事件前关闭回合（`usage-before-close → M6 turn-events`）」按 §13 归属延后。
 
 ### 14.4 现有冒烟里锁定了旧行为的断言
 
 施工时不能以「统一重构」为由直接删除：
 
-- `scripts/smoke-zcode-background.mjs:397`：验证静默时确实发送后台取消请求。
-- `scripts/smoke-backends-background.mjs:405`、`:642`：验证 Claude 与 AGY 静默超时按成功收尾。
-- `scripts/smoke-lifecycle.mjs:272`：直接检查替换后的回合看门狗仍在。
-- `scripts/smoke-meeting-investigate.mjs:146`：直接消费 `waitForChildTasks` 及其返回契约。
+- `scripts/smoke-zcode-background.mjs:397`（**M4 已按三步纪律有意识更新**）：旧版断言 `[6] bg-wait-cap` 与 `[12] bg-stale-orphan` 在静默/上限时发送 `session/cancelBackgroundTask` 并按 `ok=true` 收尾；M4 先在 `smoke-monitor-invariants.mjs` 补齐 I06/I07 运行路径回归与 31 项 M4 源码变异红证后，更新为断言静默仅推进 `progress: 'stalled'`（零取消）、总上限输出 `ok=false` + 未确认文案 + `endReason: 'background-wait-capped'` + 零 `final` + 零取消，并新增 `[16] bg-query-running-capped`。
+- `scripts/smoke-backends-background.mjs:405`、`:642`（**M4 已按三步纪律有意识更新**）：旧版断言 Claude 3a 与 AGY 5d-2 静默超时按 `ok=true` + 首段回复收尾；M4 更新为断言静默先进入 `stalled` 提醒、总上限走 `runner.detach()` 保留后台进程存活且按 `ok=false` + 未确认错误 + 保留 `usage` + 零 `final` 收尾，AGY 5e 改由显式人工逃生舱 `completeBackgroundWait()` 收口。
+- `scripts/baselines/monitor-baseline.json`（**M4 已按三步纪律有意识更新 2 项被废止旧行为场景**）：相较 `6146282`，仅 `S05-stale-orphan` 与 `S05-wait-cap` 两场景各更新 `events`、`result`、`calls`、`cancellations` 4 项哈希（`prompts` 与其余 28 项场景及 `scripts/baselines/monitor-shadow.json` 零变更），原因完全对应 I06/I07/§19.2 决策：撤除 `session/cancelBackgroundTask`（`calls`/`cancellations` 归零）、静默发 `stalled` 提醒且不发伪造 `final`（`events`）、总上限按 `ok:false` + `endReason:'background-wait-capped'` 收尾（`result`）。
+- `scripts/smoke-lifecycle.mjs:272`：直接检查替换后的回合看门狗仍在（留待 M6）。
+- `scripts/smoke-meeting-investigate.mjs:146`：直接消费 `waitForChildTasks` 及其返回契约（M2 兼容保留）。
 
 处理方式分三步：shadow 阶段原测试原样全绿；交权阶段保留旧策略兼容场景并增加新策略期望；正式切换后有意识地更新已被产品决策废止的旧断言，并保留变异红证。
 
-### 14.5 现有冒烟覆盖情况（M0 初版）
+### 14.5 现有冒烟覆盖情况（M0 初版 → M4 累计）
 
 完整表格（逐条带文件行号与断言原文）在 `docs/plan/monitor-m0/invariant-coverage.md`。口径：**运行路径层**指会驱动真实 runner / 后端 / 适配器 / 存储 / Git 的断言；**内核层**指 `smoke-monitor-invariants.mjs` 的假时钟断言。两层分开算，不能互相顶替。
 
 | 口径 | 编号 |
 |---|---|
 | 运行路径层直接覆盖（基线 `53c48c9`，8 条） | I01、I02、I04、I07、I08、I09、I12、I13 |
-| 运行路径层部分覆盖（基线，6 条） | I03、I06、I10、I11、I14、I16 |
+| 运行路径层部分覆盖（基线，6 条 → M4 后剩 4 条） | 基线 I03、I06、I10、I11、I14、I16 → M3 已补齐 I10、M4 已补齐 I06（剩余 I03 回合层/I11 用量终态顺序/I14 运行路径同毫秒/I16 建树零进度留待 M6/M7） |
 | 运行路径层完全未覆盖（基线 2 条 → M3 已清零） | 基线 I05、I15 → M3 已全部补齐运行路径层直接覆盖与源码变异红证 |
 | M0 新增补到的部分 | I10：`smoke-zcode-inturn-bg-wait.mjs:91`、`:92` 在原回合仍阻塞时检查「后台任务已启动」落盘与台账登记 |
 | M3 新增补到的部分（运行路径层） | I05（`smoke-monitor-invariants.mjs` `m3-i05`：真实 `TaskRunner` 看门狗不续命/委派不嗅探/高频心跳节流）、I10（`m3-i10` + `m3-redteam-counterexamples` + `smoke-ui-background-wait.mjs`：回合内登记即观察、等待横幅三相投影与禁提前跳过、真实 Claude 适配器观测信号）、I15（`m3-i15` + `m3-redteam-counterexamples`：Electron `reconcileStartupTasks` 与 Sidecar `takeoverRuns` 重启孤儿未知态对账、崩溃补写审计、锁内零探活、ZCode 文件尾线索分离、人工确认 CAS 与跨运行守卫） |
+| M4 新增补到的部分（运行路径层） | **I06 / I07 / §8 / §9 / §16 / §19.2**（`smoke-monitor-invariants.mjs` 8 组 M4 端到端回归 + 31 项源码变异红证，`smoke-zcode-background.mjs`，`smoke-backends-background.mjs`，`smoke-ui-background-wait.mjs`）：真实 `TaskRunner` + ZCode/Claude/AGY 静默仅标 `quiet/stalled`、零 `cancelBackgroundTask`、三适配器触顶与降级均不树杀真实后台子进程（ZCode 跳 `closeSession` 含批提交失败与委派回灌+读写 EIO 联合路径；Claude/AGY 走 `runner.detach()` 保孙进程存活）、含 `429` 标签零自动重试、在途 `setMode` 降级与同步 `dispose`/`totalMs=0` 同步 `capped`（含严格一次性 `onSettled` 与同 `runId` 同步重入）零死句柄释放运行槽、真实 `off` vs `shadow`（+三故障）全字段事件与等待快照零差分、`MonitorEnd`/`onCapped`/持久化 `kind:'monitor'` 共享同一份 `read()` 冻结快照（含 TTL 跨界竞态与验身 EIO 失效保守投影）与严格 `running` 枚举（`queued` 不算 `running`）、单任务 `livenessAt` 与 `runningVerifiedAt` 隔离、`ZcodeConnection` 超时与 `AbortSignal` 零 `pending` 泄漏、ZCode/Claude 幂等排水交权（含重复空列表）与单调+暂停冻结+墙钟跳变免疫的剩余总预算重挂、以及 `capped` → 重启 → I15 孤儿对账 → `dismiss-orphaned` 全链路 |
 | 内核层已覆盖（`smoke-monitor-invariants.mjs`） | I01–I08、I12、I14；复核后另补同一毫秒排列、指纹重放、证据门禁、采样 dead 之后的真实终态 |
 | 内核层无对应断言 | I09、I11、I13、I15、I16 |
 

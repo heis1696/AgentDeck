@@ -7,16 +7,17 @@
 // [3] bg-delegate      : 委派标记跨回合段累加（原回合的 <delegate> 不丢）
 // [4] bg-wait-send     : 等待期追问直发（不走 15 秒串行化），回调照常收尾
 // [5] bg-callback-active-send : 回调进行中追问 → 先 stop 再发；被中断回调段不发 final
-// [6] bg-wait-cap      : 等待总上限到点按正常收尾结束（ok=true + 超时状态行）
+// [6] bg-wait-cap      : 等待总上限到点按 capped（ok=false + 未确认状态行 + 零 cancelBackgroundTask + 零伪造 final）结束
 // [7] bg-then-exit     : 等待期进程退出 → ok=false 收尾一次
 // [8] keepalive        : 等待期 onHeartbeat 被持续调用（runner 空转看门狗续命）
 // [9] bg-timed-out           : timed_out 协议枚举按终态移除，回调正常收尾
 // [10] bg-pre-turn-end-race  : 回合终态前瞬间完成的任务 → 宽限窗接住稍后的回调回合
 // [11] bg-subagent-workflow  : SubagentSpawned/Stopped 与 DynamicWorkflowRunProgress 全程追踪
-// [12] bg-stale-orphan       : 静默孤儿到点自动 cancelBackgroundTask 并按已有回复收尾
-// [13] bg-stale-progress-refresh: 持续推进输出的任务不被静默兜底误杀，回调正常收尾
-// [14] bg-manual-complete    : completeBackgroundWait 跳过等待（取消残留 + 快照归 null + 立刻收尾）
+// [12] bg-stale-orphan       : 静默跨过静默阈值仅标 quiet/stalled（零取消/不收尾），仅总上限 capped 输出 ok=false
+// [13] bg-stale-progress-refresh: 持续推进输出的任务不被误判停滞，回调正常收尾
+// [14] bg-manual-complete    : completeBackgroundWait 跳过等待（显式人工裁决：取消残留 + 快照归 null + 立刻收尾）
 // [15] bg-cancelled-no-callback: 取消后 CLI 永不发回调 → 排水窗到点自动 ok:true 收尾
+// [16] bg-query-running-capped : 同实例 backgroundBashOutput 证实 running 时静默仍推进 stalled，capped 报仍在运行/被预算截断且零取消
 import { build } from 'esbuild'
 import { pathToFileURL } from 'node:url'
 import path from 'node:path'
@@ -124,6 +125,8 @@ async function runScenario({ scenario, env = {} }) {
       delete process.env.AGENTDECK_BG_WAIT_CAP_MS
       delete process.env.AGENTDECK_BG_KEEPALIVE_MS
       delete process.env.AGENTDECK_BG_STALE_CAP_MS
+      delete process.env.AGENTDECK_BG_QUIET_MS
+      delete process.env.AGENTDECK_BG_QUERY_POLL_MS
       delete process.env.AGENTDECK_BG_CALLBACK_GRACE_MS
       delete process.env.AGENTDECK_BG_DRAIN_GRACE_MS
       if (session) await session.close().catch(() => {})
@@ -212,7 +215,15 @@ console.log('[0] zcode-background 纯函数面...')
   process.env.AGENTDECK_BG_STALE_CAP_MS = '789'
   assert(bg.bgStaleCapMs() === 789, 'AGENTDECK_BG_STALE_CAP_MS 覆盖生效')
   delete process.env.AGENTDECK_BG_STALE_CAP_MS
-  assert(bg.bgStaleCapMs() === 20 * 60 * 1000, '静默孤儿上限默认 20 分钟')
+  assert(bg.bgStaleCapMs() === 20 * 60 * 1000, '静默停滞阈值默认 20 分钟')
+  process.env.AGENTDECK_BG_QUIET_MS = '321'
+  assert(bg.bgQuietMs() === 321, 'AGENTDECK_BG_QUIET_MS 覆盖生效')
+  delete process.env.AGENTDECK_BG_QUIET_MS
+  assert(bg.bgQuietMs() === 5 * 60 * 1000, '静默提醒阈值默认 5 分钟')
+  process.env.AGENTDECK_BG_QUERY_POLL_MS = '654'
+  assert(bg.bgQueryPollMs() === 654, 'AGENTDECK_BG_QUERY_POLL_MS 覆盖生效')
+  delete process.env.AGENTDECK_BG_QUERY_POLL_MS
+  assert(bg.bgQueryPollMs() === 60_000, '同实例主动查询周期默认 60s')
   process.env.AGENTDECK_BG_CALLBACK_GRACE_MS = '111'
   assert(bg.bgCallbackGraceMs() === 111, 'AGENTDECK_BG_CALLBACK_GRACE_MS 覆盖生效')
   delete process.env.AGENTDECK_BG_CALLBACK_GRACE_MS
@@ -312,15 +323,19 @@ await scenario('bg-callback-active-send', {}, async (run) => {
 })
 
 // ---- [6] bg-wait-cap ----
+// M4（I07 / §19.2）：总上限到期绝不按 ok=true 伪造成功，绝不发 cancelBackgroundTask，不把首回合半截回复发成 final
 await scenario('bg-wait-cap', { AGENTDECK_BG_WAIT_CAP_MS: '700' }, async (run) => {
   const r = await withTimeout(run.firstTurnEnd, 10000, '等待上限收尾')
-  assert(r.ok === true, '等待上限按正常收尾结束（ok=true）')
-  assert((r.response ?? '').includes('STARTED'), '收尾带最后一个回合段结果')
-  assert(run.events.some((e) => e.kind === 'status' && /等待后台任务超时/.test(e.text ?? '')), '有超时状态行')
+  assert(r.ok === false, `等待总上限以 ok=false 未确认收尾 (got ${JSON.stringify(r).slice(0, 120)})`)
+  assert(/达到总上限/.test(r.error ?? '') && /结果尚未确认/.test(r.error ?? ''), `错误文案明确未确认（got ${r.error}）`)
+  assert((r.response ?? '').includes('STARTED'), '保留首回合已流出文本供参考')
+  assert(run.events.some((e) => e.kind === 'status' && /达到总上限/.test(e.text ?? '')), '有总上限截断状态行')
   await wait(300)
+  assert(!run.events.some((e) => e.kind === 'status' && /cancelBackgroundTask/.test(e.text ?? '')), '总上限到期绝不取消仍在运行的后台任务')
   assert(run.turnEnds.length === 1, `onTurnEnd 恰好一次（got ${run.turnEnds.length}）`)
   const finals = run.events.filter((e) => e.kind === 'final')
-  assert(finals.length === 1, `final 恰好一次（got ${finals.length}）`)
+  assert(finals.length === 0, `总上限未确认不发伪造 final（got ${finals.length}）`)
+  assert(run.bgWaits[run.bgWaits.length - 1] === null, '收尾后等待快照归 null')
 })
 
 // ---- [7] bg-then-exit ----
@@ -386,18 +401,23 @@ await scenario('bg-subagent-workflow', {}, async (run) => {
 })
 
 // ---- [12] bg-stale-orphan ----
-await scenario('bg-stale-orphan', { AGENTDECK_BG_STALE_CAP_MS: '400' }, async (run) => {
+// M4（§14.4 有意识更新）：废止「静默到期发送 cancelBackgroundTask 并 ok=true 成功收尾」的旧行为（I06/I07/§19.2）；
+// 静默跨过静默阈值仅标 stalled 提醒（零取消、不收尾），仅总上限 capped 时以 ok=false 未确认收尾且仍零取消
+await scenario('bg-stale-orphan', { AGENTDECK_BG_QUIET_MS: '120', AGENTDECK_BG_STALE_CAP_MS: '260', AGENTDECK_BG_WAIT_CAP_MS: '800' }, async (run) => {
   await waitUntil(() => run.events.some(isWaitingStatus), 6000, '等待状态出现')
-  await waitUntil(() => run.bgWaits.some((w) => w !== null), 6000, '等待快照推送')
-  const r = await withTimeout(run.firstTurnEnd, 8000, '静默孤儿自动收尾')
-  assert(r.ok, `静默孤儿按已有回复 ok=true 收尾 (got ${JSON.stringify(r).slice(0, 120)})`)
-  assert((r.response ?? '').includes('STARTED'), '收尾带首回合回复')
-  assert(run.events.some((e) => e.kind === 'status' && /无新输出/.test(e.text ?? '') && /exec_orphan/.test(e.text ?? '')), '有静默孤儿状态行且点名任务')
+  await waitUntil(() => run.bgWaits.some((w) => w && w.progress === 'stalled'), 6000, '静默推进到 stalled 提醒')
+  assert(run.turnEnds.length === 0, '静默跨过 bgStaleCapMs 绝不提前结束等待（I06）')
+  assert(!run.events.some((e) => e.kind === 'status' && /cancelBackgroundTask/.test(e.text ?? '')), '静默期绝不发 cancelBackgroundTask 误杀任务（I06）')
+  assert(run.events.some((e) => e.kind === 'status' && /无新输出/.test(e.text ?? '') && /未自动取消/.test(e.text ?? '') && /exec_orphan/.test(e.text ?? '')), '有停滞提醒状态行且注明未自动取消并点名任务')
+  const r = await withTimeout(run.firstTurnEnd, 8000, '等待总上限 capped 收尾')
+  assert(r.ok === false, `总上限 capped 以 ok=false 未确认收尾 (got ${JSON.stringify(r).slice(0, 120)})`)
+  assert(/达到总上限/.test(r.error ?? '') && /结果尚未确认/.test(r.error ?? ''), `错误文案明确总上限未确认（got ${r.error}）`)
+  assert((r.response ?? '').includes('STARTED'), '保留首回合回复供排查')
   await wait(300)
-  assert(run.events.some((e) => e.kind === 'status' && /cancelBackgroundTask:exec_orphan/.test(e.text ?? '')), '对残留任务发出了取消请求')
+  assert(!run.events.some((e) => e.kind === 'status' && /cancelBackgroundTask/.test(e.text ?? '')), '总上限到期仍零 cancelBackgroundTask（§19.2）')
   assert(run.turnEnds.length === 1, `onTurnEnd 恰好一次（got ${run.turnEnds.length}）`)
   const finals = run.events.filter((e) => e.kind === 'final')
-  assert(finals.length === 1, `final 恰好一次（got ${finals.length}）`)
+  assert(finals.length === 0, `总上限未确认不发伪造 final（got ${finals.length}）`)
   assert(run.bgWaits[run.bgWaits.length - 1] === null, '收尾后等待快照归 null')
 })
 
@@ -444,6 +464,21 @@ await scenario('bg-cancelled-no-callback', { AGENTDECK_BG_DRAIN_GRACE_MS: '300' 
   const finals = run.events.filter((e) => e.kind === 'final')
   assert(finals.length === 1, `final 恰好一次（got ${finals.length}）`)
   assert(run.bgWaits[run.bgWaits.length - 1] === null, '收尾后等待快照归 null')
+})
+
+// ---- [16] bg-query-running-capped ----
+// §19.2 实测口径：同实例 backgroundBashOutput 证实任务仍在 running → 保持 liveness=alive 但静默照常推进 stalled，
+// 总上限到期结论写明「仍在运行、被预算截断」，绝不发 cancelBackgroundTask
+await scenario('bg-query-running-capped', { AGENTDECK_BG_QUIET_MS: '100', AGENTDECK_BG_STALE_CAP_MS: '220', AGENTDECK_BG_WAIT_CAP_MS: '680', AGENTDECK_BG_QUERY_POLL_MS: '70' }, async (run) => {
+  await waitUntil(() => run.bgWaits.some((w) => w && w.progress === 'stalled'), 6000, '静默主动查询下仍推进到 stalled')
+  const stalledWait = run.bgWaits.find((w) => w && w.progress === 'stalled')
+  assert(stalledWait?.tasks[0]?.liveness === 'alive', `同实例查询证实 running 保持 liveness=alive（got ${stalledWait?.tasks[0]?.liveness}）`)
+  assert(run.events.some((e) => e.kind === 'status' && /经主动查询确认仍在运行/.test(e.text ?? '')), '停滞状态行标注主动查询确认仍在运行')
+  const r = await withTimeout(run.firstTurnEnd, 8000, '主动查询总上限收尾')
+  assert(r.ok === false, '总上限 capped 以 ok=false 收尾')
+  assert(/仍在运行、被预算截断/.test(r.error ?? ''), `错误文案写明仍在运行被预算截断（got ${r.error}）`)
+  await wait(200)
+  assert(!run.events.some((e) => e.kind === 'status' && /cancelBackgroundTask/.test(e.text ?? '')), '仍在运行绝不取消后台任务')
 })
 
 if (failed) process.exit(1)

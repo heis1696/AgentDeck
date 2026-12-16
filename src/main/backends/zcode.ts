@@ -18,9 +18,10 @@
 //     档位理由拒绝时按回退序列重试（setModelWithLevelFallback）
 import fs from 'node:fs'
 import os from 'node:os'
-import type { BackgroundTaskKind, ContextUsagePatch, ContextBreakdownItem, TaskEvent, ThinkingLevel } from '../../shared/types'
-import type { AgentBackend, BackendBackgroundObservation, BackendSession, BackendSessionEvents, BackendTurnStamp } from './types'
+import type { BackgroundTaskKind, ContextUsagePatch, ContextBreakdownItem, MonitorEventLiveness, MonitorEventProgress, TaskEvent, ThinkingLevel } from '../../shared/types'
+import type { AgentBackend, BackendBackgroundObservation, BackendSession, BackendSessionEvents, BackendTurnEndReason, BackendTurnStamp, BackgroundTaskQueryResult, BackgroundWaitController, BackgroundWaitMonitorRequest } from './types'
 import { bindTurn } from './types'
+import { attachBackgroundWaitMonitor } from './background-tasks'
 import { isJsonObject, type JsonObject } from './cli-common'
 import { ZcodeConnection, type ZcodeWireMessage } from './zcode-transport'
 import { compactToolArgs, mergeTurnTexts as mergeTexts, runtimePreferences, sessionEvent, zcodeRecord, zcodeString } from './zcode-protocol'
@@ -561,7 +562,6 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
       /** 本次进入后台等待态的时间戳（等待快照 since 锚点） */
       let bgWaitSince = 0
       let bgKeepaliveTimer: NodeJS.Timeout | undefined
-      let bgWaitCapTimer: NodeJS.Timeout | undefined
       let callbackCapTimer: NodeJS.Timeout | undefined
       /** 后台回调回合的裁决计时续命句柄（同一时刻至多一个回调回合在飞） */
       let callbackCapRenew: (() => void) | undefined
@@ -570,19 +570,34 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
       let bgGraceEnded: { response: string; ok: boolean; error?: string; delegationText?: string } | null = null
       /** 竞态 2 排水定时器：等待态中最后一个任务已移除但 CLI 不发回调，到点自动收尾 */
       let bgDrainTimer: NodeJS.Timeout | undefined
-      /** 静默孤儿定时器：持续无进展到点自动取消残留任务并按已有回复收尾（防小时级卡死） */
-      let bgStaleTimer: NodeJS.Timeout | undefined
+      /** M4 唯一后台等待监测句柄（经宿主 MonitorManager 或独立单次实例裁决，绝不保留双定时器） */
+      let bgWaitController: BackgroundWaitController | undefined
+      let bgWaitProgress: MonitorEventProgress | undefined
+      let bgWaitTaskLiveness: Readonly<Record<string, MonitorEventLiveness>> | undefined
+      /** 本次逻辑等待周期的单调剩余总预算与排水窗起始锚点（严禁用墙钟 Date.now() 扣预算，§8 暂停冻结口径一致） */
+      let bgWaitRemainingBudgetMs: number | undefined
+      let bgWaitDrainStartedMono: number | undefined
+      let bgWaitDrainClock: (() => number) | undefined
 
-      /** 清掉等待态全部定时器（续命 interval、等待总上限、回调段超时、宽限/排水/静默） */
-      const clearBgWaitTimers = () => {
+      /** 清掉等待态全部定时器并收口唯一监测句柄（续命 interval、回调段超时、宽限/排水、监测器） */
+      const clearBgWaitTimers = (
+        outcome: 'settled' | 'manual-complete' | 'released' = 'released',
+        releaseReason: 'superseded' | 'user-stop' | 'shutdown' | 'disposed' = 'disposed'
+      ) => {
         waitingBg = false
         bgGraceEnded = null
+        bgWaitProgress = undefined
+        bgWaitTaskLiveness = undefined
+        bgWaitRemainingBudgetMs = undefined
+        bgWaitDrainStartedMono = undefined
+        bgWaitDrainClock = undefined
         if (bgKeepaliveTimer) { clearInterval(bgKeepaliveTimer); bgKeepaliveTimer = undefined }
-        if (bgWaitCapTimer) { clearTimeout(bgWaitCapTimer); bgWaitCapTimer = undefined }
         clearCallbackCap()
         if (bgGraceTimer) { clearTimeout(bgGraceTimer); bgGraceTimer = undefined }
         if (bgDrainTimer) { clearTimeout(bgDrainTimer); bgDrainTimer = undefined }
-        if (bgStaleTimer) { clearTimeout(bgStaleTimer); bgStaleTimer = undefined }
+        const ctrl = bgWaitController
+        bgWaitController = undefined
+        ctrl?.finish(outcome, releaseReason)
       }
 
       /** 尽最大努力取消残留后台任务（并发发出、1500ms 兜底，失败/超时不阻塞收尾） */
@@ -601,7 +616,46 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
 
       /** 推送当前等待快照（空台账 → null，UI 清空等待栏） */
       const pushBgWaitSnapshot = () => {
-        channel()?.onBackgroundWait?.(toZcodeBackgroundWait(bgWaitSince, bgLedger, true))
+        channel()?.onBackgroundWait?.(toZcodeBackgroundWait(bgWaitSince, bgLedger, true, {
+          ...(bgWaitProgress ? { progress: bgWaitProgress } : {}),
+          ...(bgWaitTaskLiveness ? { taskLiveness: bgWaitTaskLiveness } : {})
+        }))
+      }
+
+      /** ZCode 同实例主动查询 v4/conversation/backgroundBashOutput（仅 enforce 模式下由监测采样器调用，§5.4 / §19.2） */
+      const queryZcodeBackgroundTask = async (taskId: string, signal?: AbortSignal): Promise<BackgroundTaskQueryResult | null> => {
+        const entry = bgLedger.get(taskId)
+        const sessionId = sessionIdHolder.value
+        if (!entry || !sessionId || bgKindOf(entry) !== 'bash') return null
+        try {
+          const raw = await conn.request<JsonObject>(
+            'v4/conversation/backgroundBashOutput',
+            { sessionId, workId: taskId },
+            { timeoutMs: 3_000, ...(signal ? { signal } : {}) }
+          )
+          if (!isJsonObject(raw)) return null
+          // 严格校验回包 workId 归属与 output 字段：workId 缺失/不匹配或非预期载荷一律丢弃，绝不跨任务误判 running
+          const rawWorkId = asString(raw.workId)
+          if (!rawWorkId || rawWorkId !== taskId) return null
+          const kind = asString(raw.kind)
+          if (kind !== 'output' && kind !== 'unavailable' && kind !== 'unsupported' && kind !== 'read_failed') return null
+          if (kind !== 'output') return { kind }
+          const status = asString(raw.status)
+          if (!status || typeof raw.output !== 'string') return null
+          const output = raw.output
+          const outputPath = asString(raw.outputPath) || undefined
+          const outputBytes = Buffer.byteLength(output, 'utf8')
+          const outputSignature = `${outputBytes}|${output.slice(-256)}|${status}`
+          return {
+            kind: 'output',
+            status,
+            outputBytes,
+            outputSignature,
+            ...(outputPath ? { outputPath } : {})
+          }
+        } catch {
+          return null
+        }
       }
 
       // ── M3 观测信号（只增发可选 onMonitorSignal，调用方未提供时零开销）：
@@ -656,22 +710,6 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
         channel()?.onMonitorSignal?.({ type: 'background-task', observation })
       }
 
-      /** 重置静默孤儿计时（任一真实进展——登记或指纹变化——都会续命）。
-       *  持续 bgStaleCapMs 无进展：疑似残留/常驻进程（如死循环轮询），取消残留并按已有回复收尾 */
-      const resetBgStaleTimer = () => {
-        if (bgStaleTimer) { clearTimeout(bgStaleTimer); bgStaleTimer = undefined }
-        bgStaleTimer = setTimeout(() => {
-          bgStaleTimer = undefined
-          if (!waitingBg || bgLedger.size() === 0) return
-          const entries = bgLedger.list()
-          const names = entries.map(backgroundTaskLabel)
-          cancelResidualBackgroundTasks(entries.map((entry) => entry.taskId))
-          emit({ kind: 'status', text: `⚠ 后台任务持续 ${formatBgDuration(bgStaleCapMs())} 无新输出（疑似残留/常驻进程：${names.join('、')}），已自动结束等待并按已有回复收尾` })
-          bgLedger.clear()
-          finalizeLogicalTurn(lastTurnEnd ?? { response: currentText, ok: true })
-        }, bgStaleCapMs())
-      }
-
       /** 竞态 2 排水窗：等待态中最后一个后台任务被移除，短等 CLI 回调回合；被取消/通知被抑制
        *  而回调永不到来的任务到点即按已有回复收尾，避免空等数小时 */
       const startBgDrainTimer = () => {
@@ -680,7 +718,7 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
           bgDrainTimer = undefined
           if (!waitingBg || bgLedger.size() > 0 || turnInFlight) return
           emit({ kind: 'status', text: '后台任务已结束（无后续回调），本回合已完成' })
-          finalizeLogicalTurn(lastTurnEnd ?? { response: currentText, ok: true })
+          finalizeLogicalTurn(lastTurnEnd ?? { response: currentText, ok: true }, { waitOutcome: 'settled' })
         }, bgDrainGraceMs())
       }
 
@@ -703,9 +741,12 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
         }, bgCallbackGraceMs())
       }
 
-      /** 逻辑回合唯一收尾出口：发 final + onTurnEnd（正常终态/等待超时/回调超时/进程退出都汇到这里） */
-      const finalizeLogicalTurn = (ended: { response: string; ok: boolean; error?: string; delegationText?: string }) => {
-        clearBgWaitTimers()
+      /** 逻辑回合唯一收尾出口：发 final + onTurnEnd（正常终态/等待上限/回调超时/进程退出都汇到这里） */
+      const finalizeLogicalTurn = (
+        ended: { response: string; ok: boolean; error?: string; endReason?: BackendTurnEndReason; delegationText?: string },
+        opts?: { suppressFinal?: boolean; waitOutcome?: 'settled' | 'manual-complete' | 'released' }
+      ) => {
+        clearBgWaitTimers(opts?.waitOutcome ?? (ended.ok ? 'settled' : 'released'))
         logicalOpen = false
         turnInFlight = false
         turnActive = false
@@ -713,7 +754,9 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
         // 先清 UI 等待栏，再发终态（onTurnEnd）
         channel()?.onBackgroundWait?.(null)
         if (swallowingStaleTurnEnd) return
-        emit({ kind: 'final', text: ended.response || ended.error || '' })
+        if (!opts?.suppressFinal) {
+          emit({ kind: 'final', text: ended.response || ended.error || '' })
+        }
         channel()?.onTurnEnd(ended)
       }
 
@@ -723,50 +766,153 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
         // 续命句柄随定时器一起退订，不留只对失效定时器空转的句柄
         if (callbackCapRenew) { settleCapRenewers.delete(callbackCapRenew); callbackCapRenew = undefined }
       }
-      /** 进入后台等待：不发 final、不调 onTurnEnd、不 resolve runner 的等待。 */
+      /** 挂载唯一后台等待监测句柄（首次进入等待或排水窗期间新增后台任务时复用） */
+      const attachBgWaitController = () => {
+        if (bgWaitController) {
+          const oldCtrl = bgWaitController
+          bgWaitController = undefined
+          if (oldCtrl.remainingTotalMs) bgWaitRemainingBudgetMs = oldCtrl.remainingTotalMs()
+          oldCtrl.finish('released', 'superseded')
+        }
+        // M4 后台静默/总上限裁决交权：绝不保留适配器静默杀进程与总上限定时器（I06/I07）；
+        // 同一逻辑等待在排水窗重入时严格按单调时钟与 Monitor 暂停冻结后的剩余总预算扣减（§8，绝不用墙钟 Date.now()）
+        let remainingTotalMs = bgWaitRemainingBudgetMs ?? bgWaitCapMs()
+        if (bgWaitDrainStartedMono !== undefined) {
+          const nowMono = bgWaitDrainClock ? bgWaitDrainClock() : performance.now()
+          const drainElapsed = Math.max(0, nowMono - bgWaitDrainStartedMono)
+          remainingTotalMs = Math.max(0, remainingTotalMs - drainElapsed)
+          bgWaitRemainingBudgetMs = remainingTotalMs
+          bgWaitDrainStartedMono = undefined
+          bgWaitDrainClock = undefined
+        }
+        const monitorReq: BackgroundWaitMonitorRequest = {
+          since: bgWaitSince,
+          totalMs: remainingTotalMs,
+          tasks: () => bgLedger.list().map((entry) => ({
+            taskId: entry.taskId,
+            label: backgroundTaskLabel(entry),
+            kind: bgKindOf(entry),
+            startedAt: entry.startedAt ?? bgWaitSince,
+            lastActivityAt: entry.lastActivityAt ?? bgWaitSince,
+            ...(entry.outputPath ? { outputPath: entry.outputPath } : {}),
+            ...(entry.outputBytes !== undefined ? { outputBytes: entry.outputBytes } : {}),
+            ...(entry.outputSignature !== undefined ? { outputSignature: entry.outputSignature } : {})
+          })),
+          queryTask: queryZcodeBackgroundTask,
+          onStateChange: (update) => {
+            if (!waitingBg || bgLedger.size() === 0) return
+            const prevProgress = bgWaitProgress
+            bgWaitProgress = update.progress
+            bgWaitTaskLiveness = update.taskLiveness
+            pushBgWaitSnapshot()
+            if (update.progress === 'stalled' && prevProgress !== 'stalled') {
+              const currentNames = bgLedger.list().map(backgroundTaskLabel)
+              const aliveHint = update.runningTaskIds.length > 0 ? '经主动查询确认仍在运行' : '存活状态未知'
+              emit({ kind: 'status', text: `⏳ 后台任务持续 ${formatBgDuration(bgStaleCapMs())} 无新输出（${aliveHint}，未自动取消：${currentNames.join('、')}），继续等待或手动跳过` })
+            }
+          },
+          onCapped: (decision) => {
+            if (!waitingBg) return
+            const entries = bgLedger.list()
+            const currentNames = entries.map(backgroundTaskLabel)
+            const capLabel = formatBgDuration(bgWaitCapMs())
+            // §19.2 & I07：总上限到期绝不发 session/cancelBackgroundTask 取消任务，绝不按 ok:true 伪造成功，
+            // 并经结构化 endReason 告知运行器不得 closeSession 树杀 app-server 下的在跑后台子进程、不得自动重试
+            const capError = decision.targetOutcome === 'running'
+              ? `等待后台任务达到总上限（${capLabel}），任务仍在运行、被预算截断，结果尚未确认（未取消后台任务：${currentNames.join('、')}）`
+              : `等待后台任务达到总上限（${capLabel}），结果尚未确认（未取消后台任务：${currentNames.join('、')}）`
+            emit({ kind: 'status', text: `⚠ ${capError}` })
+            const prev = lastTurnEnd
+            bgLedger.clear()
+            finalizeLogicalTurn({
+              response: prev?.response ?? currentText,
+              ok: false,
+              error: capError,
+              endReason: 'background-wait-capped',
+              delegationText: delegationScanAccum || undefined
+            }, { suppressFinal: true, waitOutcome: 'released' })
+          },
+          onReleased: (reason) => {
+            if (!waitingBg) return
+            const entries = bgLedger.list()
+            const currentNames = entries.map(backgroundTaskLabel)
+            const degradedError = reason === 'caller-inactive'
+              ? `后台任务等待已随运行失活释放，结果尚未确认（未取消后台任务：${currentNames.join('、')}）`
+              : `后台任务监测已降级或释放，结果尚未确认（未取消后台任务：${currentNames.join('、')}）`
+            emit({ kind: 'status', text: `⚠ ${degradedError}` })
+            const prev = lastTurnEnd
+            bgLedger.clear()
+            finalizeLogicalTurn({
+              response: prev?.response ?? currentText,
+              ok: false,
+              error: degradedError,
+              endReason: 'background-wait-degraded',
+              delegationText: delegationScanAccum || undefined
+            }, { suppressFinal: true, waitOutcome: 'released' })
+          }
+        }
+        const hostStart = channel()?.onBackgroundWaitStart
+        const nextCtrl = hostStart ? hostStart(monitorReq) : attachBackgroundWaitMonitor(monitorReq)
+        // 若 remainingTotalMs===0 在 open() 内同步触发 capped 并收尾，绝不反写已终结句柄
+        if (waitingBg && logicalOpen) bgWaitController = nextCtrl
+      }
+      /** 统一处理等待态中台账重新登记/推进（session.updated 与 tool.updated/result 兜底共用）：
+       *  撤销排水窗、若已交权给排水窗则按剩余总预算重新挂载唯一监测器、并推送进展与快照 */
+      const onWaitingBgLedgerPopulated = (taskId: string, fp: string, progressed: boolean) => {
+        if (!waitingBg) return
+        if (bgDrainTimer) { clearTimeout(bgDrainTimer); bgDrainTimer = undefined }
+        if (!bgWaitController) {
+          attachBgWaitController()
+          if (waitingBg) pushBgWaitSnapshot()
+          return
+        }
+        if (progressed) {
+          bgWaitController.noteProgress(fp, 'target-status', taskId)
+          if (waitingBg) pushBgWaitSnapshot()
+        }
+      }
+      /** 进入后台等待：不发 final、不调 onTurnEnd、不 resolve runner 的等待；唯一裁决权交 MonitorManager（M4）。 */
       const enterBgWait = () => {
         clearCallbackCap()
         waitingBg = true
         turnInFlight = false
         bgWaitSince = Date.now()
+        bgWaitRemainingBudgetMs = bgWaitCapMs()
+        bgWaitDrainStartedMono = undefined
+        bgWaitDrainClock = undefined
+        bgWaitProgress = undefined
+        bgWaitTaskLiveness = undefined
         const names = bgLedger.list().map(backgroundTaskLabel)
         emit({ kind: 'status', text: `⏳ 后台任务还在跑（${names.length} 个：${names.join('、')}），跑完会自动继续` })
         pushBgWaitSnapshot()
-        resetBgStaleTimer()
         // 等待期服务端完全静默：定时心跳给 runner 空转看门狗续命（turn-events onHeartbeat → touchWatchdog），
-        // 否则 10 分钟无信号被判超时、回合被误杀
+        // 否则 10 分钟无信号被判超时、回合被误杀（M6 回合层再统一）
+        if (bgKeepaliveTimer) { clearInterval(bgKeepaliveTimer); bgKeepaliveTimer = undefined }
         bgKeepaliveTimer = setInterval(() => { channel()?.onHeartbeat?.() }, bgKeepaliveMs())
-        bgWaitCapTimer = setTimeout(() => {
-          if (!waitingBg) return
-          // 有进展总上限到点：先取消残留后台任务再收尾，别把孤儿进程留在 CLI 里继续跑
-          cancelResidualBackgroundTasks(bgLedger.list().map((entry) => entry.taskId))
-          emit({ kind: 'status', text: '⚠ 等待后台任务超时，本回合到此结束' })
-          bgLedger.clear()
-          finalizeLogicalTurn(lastTurnEnd ?? { response: currentText, ok: true })
-        }, bgWaitCapMs())
+        attachBgWaitController()
       }
 
       /**
        * 逃生舱：跳过后台任务等待（onLaunch 句柄与 BackendSession 双挂载，runner 一键收口）。
-       * 按当前已有回复正常完成本逻辑回合，并尽最大努力取消残留后台任务。
+       * 显式人工裁决（reasonCode:'manual-complete', endedBy:'caller'）：按当前已有回复完成本逻辑回合，并尝试取消残留后台任务。
        */
       const completeBackgroundWait = async (): Promise<{ ok: boolean; error?: string }> => {
         if (!waitingBg && !bgGraceTimer) return { ok: false, error: '当前不在后台任务等待中' }
         const names = bgLedger.list().map(backgroundTaskLabel)
         const residual = bgLedger.list().map((entry) => entry.taskId)
         const ended = lastTurnEnd ?? { response: currentText, ok: true }
-        clearBgWaitTimers()
+        clearBgWaitTimers('manual-complete')
         bgLedger.clear()
         channel()?.onBackgroundWait?.(null)
         cancelResidualBackgroundTasks(residual)
         emit({ kind: 'status', text: `✓ 已跳过后台任务等待${names.length ? `（${names.join('、')}）` : ''}，按当前回复完成本回合` })
-        finalizeLogicalTurn(ended)
+        finalizeLogicalTurn(ended, { waitOutcome: 'manual-complete' })
         return { ok: true }
       }
 
       /** CLI 自己发起的回调回合：重置回合段状态、按回合上限单独兜底（回调没有 send promise 可挂） */
       const startCallbackTurn = () => {
-        clearBgWaitTimers()
+        clearBgWaitTimers('settled')
         lastBgTerminalAt = 0
         lastTurnEnd = null
         currentText = ''
@@ -980,6 +1126,8 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
                 bgLedger.register({ taskId: bgId, toolCallId, toolName: toolName || 'Bash', ...(bgOutputPath ? { outputPath: bgOutputPath } : {}) })
                 const registered = bgLedger.get(bgId)
                 if (registered) emitBgMonitorSignal(bgObservation(registered, 'registered'))
+                // 若正在 post-turn 排水窗中由工具结果兜底登记了新后台任务，同样立即撤排水窗并重挂唯一监测器（防失控永久占槽）
+                onWaitingBgLedgerPopulated(bgId, `${bgId}:tool-result`, true)
               }
             }
             // scheduled 阶段静默
@@ -1046,9 +1194,31 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
                   // 竞态 1：回合还在飞时任务刚终态 → 记宽限锚点（回合结束前回调回合可能已在排队）
                   if (turnInFlight) lastBgTerminalAt = Date.now()
                   if (waitingBg) {
-                    // 竞态 2：最后一个任务已移除 → 排水窗短等 CLI 回调；还有任务在跑 → 刷新快照
-                    if (bgLedger.size() === 0) startBgDrainTimer()
-                    else { resetBgStaleTimer(); pushBgWaitSnapshot() }
+                    // 竞态 2：最后一个任务已移除 → 原子释放后台等待裁决句柄并交权给回调排水窗（防止 totalMs 抢跑把已完成任务判成 capped）；
+                    // 还有任务在跑 → 仅通知集合进展（不带 taskId，绝不把剩余任务的 liveness 传染为 alive）并刷新快照
+                    if (bgLedger.size() === 0) {
+                      const ctrl = bgWaitController
+                      bgWaitController = undefined
+                      if (ctrl) {
+                        if (ctrl.remainingTotalMs) {
+                          bgWaitRemainingBudgetMs = ctrl.remainingTotalMs()
+                          bgWaitDrainClock = ctrl.monotonicNow
+                          bgWaitDrainStartedMono = bgWaitDrainClock ? bgWaitDrainClock() : performance.now()
+                        } else if (bgWaitRemainingBudgetMs !== undefined && bgWaitDrainStartedMono === undefined) {
+                          bgWaitDrainClock = ctrl.monotonicNow
+                          bgWaitDrainStartedMono = bgWaitDrainClock ? bgWaitDrainClock() : performance.now()
+                        }
+                        ctrl.finish('settled')
+                      } else if (bgWaitRemainingBudgetMs !== undefined && bgWaitDrainStartedMono === undefined) {
+                        bgWaitDrainStartedMono = bgWaitDrainClock ? bgWaitDrainClock() : performance.now()
+                      }
+                      bgWaitProgress = undefined
+                      bgWaitTaskLiveness = undefined
+                      startBgDrainTimer()
+                    } else {
+                      bgWaitController?.noteProgress(`terminal:${removed.taskId}:${Date.now()}`, 'target-status')
+                      pushBgWaitSnapshot()
+                    }
                   }
                 }
               } else {
@@ -1072,10 +1242,8 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
                   }
                 }
                 if (waitingBg) {
-                  // 等待态里又有任务登记（回调回合外新起/子代理繁殖）：作废排水窗（台账非空了）
-                  if (bgDrainTimer) { clearTimeout(bgDrainTimer); bgDrainTimer = undefined }
-                  // 真实进展（新任务或指纹变化）：续命静默计时并推送更新后的等待快照
-                  if (progressed) { resetBgStaleTimer(); pushBgWaitSnapshot() }
+                  const fp = `${update.entry.taskId}:${update.entry.outputSignature ?? (known ? Date.now() : 'added')}`
+                  onWaitingBgLedgerPopulated(update.entry.taskId, fp, progressed)
                 }
               }
             }
@@ -1332,7 +1500,6 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
           if (bgGraceTimer) { clearTimeout(bgGraceTimer); bgGraceTimer = undefined }
           bgGraceEnded = null
           if (bgDrainTimer) { clearTimeout(bgDrainTimer); bgDrainTimer = undefined }
-          if (bgStaleTimer) { clearTimeout(bgStaleTimer); bgStaleTimer = undefined }
           // 串行化：上一回合仍在跑（调用方已放弃等待/被中断，含回调回合进行中）时，先停掉它
           // 并等终态，否则两个回合的流式事件与终态会互相错配——旧终态误 resolve 新等待、
           // 新终态又被 lastTurnEnd 去重守卫吞掉。回调回合进行中服务端会把直接 send 当
@@ -1358,9 +1525,9 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
               swallowingStaleTurnEnd = false
             }
           } else if (waitingBg) {
-            // 等待态（后台任务在跑、没有回合在飞）：不用 stop、不等终态，清掉等待定时器直接发；
+            // 等待态（后台任务在跑、没有回合在飞）：不用 stop、不等终态，清掉等待监测句柄直接发；
             // UI 等待栏同步清空（后台任务继续在 CLI 里跑，其回调回合若来按迟到回调处理）
-            clearBgWaitTimers()
+            clearBgWaitTimers('released', 'superseded')
             channel()?.onBackgroundWait?.(null)
           }
           // 同会话热切思考强度：仅档位真实变化时发 session/setModel；失败容错沿用原档，不炸回合

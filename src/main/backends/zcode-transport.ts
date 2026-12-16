@@ -22,7 +22,7 @@ function parseWireMessage(value: unknown): ZcodeWireMessage | null {
 export class ZcodeConnection {
   private readonly child: ChildProcess
   private nextId = 1
-  private pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void }>()
+  private pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void; cleanup?: () => void }>()
   private buffer = ''
   private stderrTail = ''
   private handlers = new Set<(message: ZcodeWireMessage) => void>()
@@ -60,7 +60,10 @@ export class ZcodeConnection {
       this.exited = true
       const detail = detailOverride ?? this.stderrTail.trim()
       const error = new Error(`zcode app-server 进程退出 (code ${code})${detail ? `: ${detail}` : ''}`)
-      for (const pending of this.pending.values()) pending.reject(error)
+      for (const pending of this.pending.values()) {
+        pending.cleanup?.()
+        pending.reject(error)
+      }
       this.pending.clear()
       for (const handler of [...this.handlers]) handler({ method: 'zcode.exit', params: { code, stderr: detail.slice(-400) } })
     }
@@ -73,6 +76,7 @@ export class ZcodeConnection {
       const pending = this.pending.get(message.id)
       if (pending) {
         this.pending.delete(message.id)
+        pending.cleanup?.()
         if (message.error) pending.reject(new Error(message.error.message))
         else pending.resolve(message.result)
         return
@@ -86,11 +90,42 @@ export class ZcodeConnection {
     return () => this.handlers.delete(handler)
   }
 
-  request<T = unknown>(method: string, params?: unknown): Promise<T> {
+  /** 当前在途 RPC 数量（供测试与诊断核查超时/取消后零泄漏） */
+  pendingCount(): number {
+    return this.pending.size
+  }
+
+  request<T = unknown>(
+    method: string,
+    params?: unknown,
+    opts?: { timeoutMs?: number; signal?: AbortSignal }
+  ): Promise<T> {
     if (this.exited) return Promise.reject(new Error('连接已关闭'))
+    if (opts?.signal?.aborted) return Promise.reject(new Error(`RPC 已取消: ${method}`))
     const id = this.nextId++
     return new Promise<T>((resolve, reject) => {
-      this.pending.set(id, { resolve: (value) => resolve(value as T), reject })
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const onAbort = () => {
+        if (!this.pending.delete(id)) return
+        cleanup()
+        reject(new Error(`RPC 已取消: ${method}`))
+      }
+      const cleanup = () => {
+        if (timer) { clearTimeout(timer); timer = undefined }
+        opts?.signal?.removeEventListener('abort', onAbort)
+      }
+      if (opts?.timeoutMs !== undefined && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (!this.pending.delete(id)) return
+          cleanup()
+          reject(new Error(`RPC 超时 (${opts.timeoutMs}ms): ${method}`))
+        }, opts.timeoutMs)
+        ;(timer as { unref?: () => void }).unref?.()
+      }
+      if (opts?.signal) {
+        opts.signal.addEventListener('abort', onAbort, { once: true })
+      }
+      this.pending.set(id, { resolve: (value) => resolve(value as T), reject, cleanup })
       this.child.stdin!.write(`${JSON.stringify({ id, method, params })}\n`)
     })
   }

@@ -11,15 +11,15 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import type { AgentBackend, BackendBackgroundObservation, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnResult, BackendTurnStamp } from './types'
-import { bindTurn } from './types'
-import type { BackgroundTaskKind, TaskEvent, ThinkingLevel, ToolEditMeta } from '../../shared/types'
+import type { AgentBackend, BackendBackgroundObservation, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnEndReason, BackendTurnResult, BackendTurnStamp, BackgroundWaitController, BackgroundWaitMonitorRequest } from './types'
+import { bindTurn, turnErrorWithReason } from './types'
+import type { BackgroundTaskKind, MonitorEventLiveness, MonitorEventProgress, TaskEvent, ThinkingLevel, ToolEditMeta } from '../../shared/types'
 import { explicitThinkingLadder, resolveThinkingLevel } from '../../shared/thinking'
 import { isJsonObject, jsonNumber, jsonObject, jsonString, runCliJsonl, toolEvent, type CliJsonlRunner } from './cli-common'
 import { parseEditMeta, stringifyToolArgs } from './edit-meta'
 import { resolveCli, type ResolvedCli } from './cli-locator'
 import { AGENTDECK_MCP_TOOLS } from '../mcp-delegation-server'
-import { bgDrainGraceMs, bgKeepaliveMs, bgStaleCapMs, bgWaitCapMs, buildBackgroundWaitSnapshot, formatBgDuration, type BackgroundTaskRecord } from './background-tasks'
+import { attachBackgroundWaitMonitor, bgKeepaliveMs, bgStaleCapMs, bgWaitCapMs, buildBackgroundWaitSnapshot, formatBgDuration, type BackgroundTaskRecord } from './background-tasks'
 import {
   agyHolPollMs,
   agyHolProbeDelayMs,
@@ -206,7 +206,7 @@ export function createAgyBackend(): AgentBackend {
     model?: string,
     thinking?: ThinkingLevel,
     /** 本会话当前进程句柄落点：stop/close 只杀自己会话的进程，多任务并发不再串杀/漏杀；escape 供会话透传 completeBackgroundWait 逃生舱 */
-    onSpawn?: (runner: Pick<CliJsonlRunner, 'kill'>, escape: () => Promise<{ ok: boolean; error?: string }>) => void,
+    onSpawn?: (runner: Pick<CliJsonlRunner, 'kill' | 'isDetached' | 'exited'>, escape: () => Promise<{ ok: boolean; error?: string }>) => void,
     systemPrompt?: string,
     mcpEndpoint?: BackendMcpEndpoint,
     overlayDir?: string,
@@ -303,8 +303,10 @@ export function createAgyBackend(): AgentBackend {
     let bgWaiting = false
     let bgWaitSince = 0
     let bgHeartbeat: NodeJS.Timeout | undefined
-    let bgStaleTimer: NodeJS.Timeout | undefined
-    let bgCapTimer: NodeJS.Timeout | undefined
+    /** M4 唯一后台等待监测句柄（经宿主 MonitorManager 或独立单次实例裁决，绝不保留双定时器） */
+    let bgWaitController: BackgroundWaitController | undefined
+    let bgWaitProgress: MonitorEventProgress | undefined
+    let bgWaitTaskLiveness: Readonly<Record<string, MonitorEventLiveness>> | undefined
     let holProbeTimer: NodeJS.Timeout | undefined
     let holPollTimer: NodeJS.Timeout | undefined
     let holActive = false
@@ -396,20 +398,31 @@ export function createAgyBackend(): AgentBackend {
       const oldest = bgTasks.keys().next().value
       if (oldest !== undefined) removeBgTask(oldest)
     }
-    const clearBgTimers = () => {
+    const clearBgTimers = (
+      outcome: 'settled' | 'manual-complete' | 'released' = 'released',
+      releaseReason: 'superseded' | 'user-stop' | 'shutdown' | 'disposed' = 'disposed'
+    ) => {
       if (bgHeartbeat) { clearInterval(bgHeartbeat); bgHeartbeat = undefined }
-      if (bgStaleTimer) { clearTimeout(bgStaleTimer); bgStaleTimer = undefined }
-      if (bgCapTimer) { clearTimeout(bgCapTimer); bgCapTimer = undefined }
+      bgWaitProgress = undefined
+      bgWaitTaskLiveness = undefined
+      const ctrl = bgWaitController
+      bgWaitController = undefined
+      ctrl?.finish(outcome, releaseReason)
     }
     const clearHolTimers = () => {
       if (holProbeTimer) { clearTimeout(holProbeTimer); holProbeTimer = undefined }
       if (holPollTimer) { clearInterval(holPollTimer); holPollTimer = undefined }
     }
     /** 退出等待态：清定时器并回传 null 快照；message 为唤醒状态行文案 */
-    const wakeBg = (message?: string) => {
+    const wakeBg = (
+      message?: string,
+      outcome: 'settled' | 'manual-complete' | 'released' = 'settled',
+      releaseReason: 'superseded' | 'user-stop' | 'shutdown' | 'disposed' = 'disposed'
+    ) => {
       if (!bgWaiting) return
       bgWaiting = false
-      clearBgTimers()
+      bgWaitGen++
+      clearBgTimers(outcome, releaseReason)
       if (message) emit({ kind: 'status', text: message })
       events.onBackgroundWait?.(null)
     }
@@ -440,8 +453,16 @@ export function createAgyBackend(): AgentBackend {
       return sumTotal
     }
     const bgSnapshot = () =>
-      buildBackgroundWaitSnapshot({ since: bgWaitSince, tasks: [...bgTasks.values()], canCompleteNow: streamedSteps().length > 0 })
-    /** 无 result 的后台等待期按最新已流出文本收尾（等待总上限 / 静默孤儿超时 / 逃生舱共用）：补发 usage + final 保持与正常收口一致 */
+      buildBackgroundWaitSnapshot({
+        since: bgWaitSince,
+        tasks: [...bgTasks.values()].map((t) => {
+          const liveness = bgWaitTaskLiveness?.[t.taskId]
+          return liveness ? { ...t, liveness } : t
+        }),
+        canCompleteNow: streamedSteps().length > 0,
+        ...(bgWaitProgress ? { progress: bgWaitProgress } : {})
+      })
+    /** 无 result 的后台等待期按最新已流出文本收尾（人工逃生舱用）：补发 usage + final 保持与正常收口一致 */
     const finishWithStreamed = () => {
       const streamed = streamedSteps()
       const response = streamed.length ? streamed[streamed.length - 1] : ''
@@ -451,22 +472,31 @@ export function createAgyBackend(): AgentBackend {
       finish(true, response, undefined, streamed.length ? streamed.join('\n') : undefined, totalTokens)
     }
 
+    let bgWaitGen = 0
     let settled = false
     let settle!: (v: { sessionId: string } & BackendTurnResult) => void
     const done = new Promise<{ sessionId: string } & BackendTurnResult>((r) => (settle = r))
-    const finish = (ok: boolean, response: string, error?: string, delegationText?: string, tokenCount?: number) => {
+    const finish = (
+      ok: boolean,
+      response: string,
+      error?: string,
+      delegationText?: string,
+      tokenCount?: number,
+      endReason?: BackendTurnEndReason
+    ) => {
       if (settled) return
       settled = true
       clearHolTimers()
       bgTasks.clear()
       bgTasksByStep.clear()
       bgLogPaths.clear()
-      wakeBg()
+      wakeBg(undefined, ok ? 'settled' : 'released')
       const durationMs = Math.max(0, Date.now() - turnStartedAt)
       const payload: BackendTurnResult = {
         response,
         ok,
         ...(error ? { error } : {}),
+        ...(endReason ? { endReason } : {}),
         ...(tokenCount !== undefined ? { tokenCount } : {}),
         durationMs,
         ...(delegationText ? { delegationText } : {})
@@ -474,52 +504,91 @@ export function createAgyBackend(): AgentBackend {
       events.onTurnEnd(payload)
       settle({ sessionId, ...payload })
     }
-    const armBgStaleTimer = () => {
-      if (bgStaleTimer) { clearTimeout(bgStaleTimer); bgStaleTimer = undefined }
-      if (settled || !bgWaiting || bgTasks.size === 0) return
-      const staleCapMs = bgStaleCapMs()
-      const latestActivity = [...bgTasks.values()].reduce((max, t) => Math.max(max, t.lastActivityAt), 0)
-      const elapsed = latestActivity > 0 ? Math.max(0, Date.now() - latestActivity) : 0
-      const graceFloor = Math.min(staleCapMs, bgDrainGraceMs())
-      const remaining = Math.max(graceFloor, staleCapMs - elapsed)
-      bgStaleTimer = setTimeout(() => {
-        if (settled || !bgWaiting) return
-        // 到点前复查一次 transcript 与后台日志，避免刚刚产生新输出的活跃任务被误判孤儿
-        pollTranscript(true)
-        if (settled || !bgWaiting || bgTasks.size === 0) return
-        const freshLatest = [...bgTasks.values()].reduce((max, t) => Math.max(max, t.lastActivityAt), 0)
-        if (freshLatest > 0 && Date.now() - freshLatest < staleCapMs) {
-          armBgStaleTimer()
-          return
-        }
-        if (streamedSteps().length === 0) return
-        emit({ kind: 'status', text: `⏱ Antigravity 后台任务持续无进展超过 ${formatBgDuration(staleCapMs)}（疑似孤儿后台进程），按当前已流出回复收尾并清理残留后台进程` })
-        finishWithStreamed()
-        void runner.kill().catch(() => {})
-      }, remaining)
-    }
     const enterBgWait = () => {
       if (bgWaiting) {
+        bgWaitController?.noteProgress(`agy:reenter:${[...bgTasks.keys()].sort().join(',')}:${Date.now()}`, 'target-status')
         events.onBackgroundWait?.(bgSnapshot())
-        armBgStaleTimer()
         return
       }
       bgWaiting = true
+      const myWaitGen = ++bgWaitGen
       bgWaitSince = Date.now()
+      bgWaitProgress = undefined
+      bgWaitTaskLiveness = undefined
       emit({ kind: 'status', text: `⏳ Antigravity 后台任务/子代理运行中（${bgTasks.size} 个：${[...bgTasks.values()].map((t) => t.label).join('、')}），跑完会自动继续` })
       events.onBackgroundWait?.(bgSnapshot())
       bgHeartbeat = setInterval(() => {
         events.onHeartbeat?.()
         runner.touchIdle()
       }, bgKeepaliveMs())
-      armBgStaleTimer()
-      const capMs = bgWaitCapMs()
-      bgCapTimer = setTimeout(() => {
-        if (settled) return
-        emit({ kind: 'status', text: `⏱ Antigravity 后台任务等待超过总上限 ${formatBgDuration(capMs)}，按当前已流出回复收尾并清理残留后台进程` })
-        finishWithStreamed()
-        void runner.kill().catch(() => {})
-      }, capMs)
+      const monitorReq: BackgroundWaitMonitorRequest = {
+        since: bgWaitSince,
+        tasks: () => [...bgTasks.values()].map((t) => ({
+          taskId: t.taskId,
+          label: t.label,
+          kind: t.kind,
+          startedAt: t.startedAt,
+          lastActivityAt: t.lastActivityAt,
+          outputPath: t.outputPath,
+          outputBytes: t.outputBytes,
+          outputSignature: t.outputSignature
+        })),
+        onStateChange: (update) => {
+          if (settled || !bgWaiting || bgWaitGen !== myWaitGen || bgTasks.size === 0) return
+          const prevProgress = bgWaitProgress
+          bgWaitProgress = update.progress
+          bgWaitTaskLiveness = update.taskLiveness
+          // 进入静默/停滞提醒时只读复查一次 transcript 与后台日志；按等待代次 myWaitGen 防重入覆盖新等待（I06）
+          if (update.progress === 'quiet' || update.progress === 'stalled') {
+            try { pollTranscript(true) } catch {}
+            if (settled || !bgWaiting || bgWaitGen !== myWaitGen || bgTasks.size === 0) return
+            if (bgWaitProgress !== update.progress) return
+          }
+          events.onBackgroundWait?.(bgSnapshot())
+          if (update.progress === 'stalled' && prevProgress !== 'stalled') {
+            const labels = [...bgTasks.values()].map((t) => t.label).join('、')
+            emit({ kind: 'status', text: `⏳ Antigravity 后台任务持续 ${formatBgDuration(bgStaleCapMs())} 无新输出（存活状态未知，未自动取消：${labels}），继续等待或手动跳过` })
+          }
+        },
+        onCapped: () => {
+          if (settled || !bgWaiting || bgWaitGen !== myWaitGen) return
+          // I06/I07：总上限到期绝不按 ok:true 伪造成功，绝不调用 runner.kill() 树杀后台子进程（改走 runner.detach() 释放逻辑回合与空闲看门狗），
+          // 不把半截回复发成 final，保留已累加步骤用量，并经结构化 endReason 禁止自动重试
+          const labels = [...bgTasks.values()].map((t) => t.label).join('、')
+          const capError = `等待 Antigravity 后台任务达到总上限（${formatBgDuration(bgWaitCapMs())}），结果尚未确认（未取消后台任务：${labels}）`
+          try {
+            emit({ kind: 'status', text: `⚠ ${capError}` })
+            const streamed = streamedSteps()
+            const response = streamed.length ? streamed[streamed.length - 1] : ''
+            const durationMs = Math.max(0, Date.now() - turnStartedAt)
+            const totalTokens = emitStepUsageSums(durationMs)
+            finish(false, response, capError, streamed.length ? streamed.join('\n') : undefined, totalTokens, 'background-wait-capped')
+          } finally {
+            runner.detach()
+          }
+        },
+        onReleased: (reason) => {
+          if (settled || !bgWaiting || bgWaitGen !== myWaitGen) return
+          const labels = [...bgTasks.values()].map((t) => t.label).join('、')
+          const degradedError = reason === 'caller-inactive'
+            ? `Antigravity 后台任务等待已随运行失活释放，结果尚未确认（未取消后台任务：${labels}）`
+            : `Antigravity 后台任务监测已降级或释放，结果尚未确认（未取消后台任务：${labels}）`
+          try {
+            emit({ kind: 'status', text: `⚠ ${degradedError}` })
+            const streamed = streamedSteps()
+            const response = streamed.length ? streamed[streamed.length - 1] : ''
+            const durationMs = Math.max(0, Date.now() - turnStartedAt)
+            const totalTokens = emitStepUsageSums(durationMs)
+            finish(false, response, degradedError, streamed.length ? streamed.join('\n') : undefined, totalTokens, 'background-wait-degraded')
+          } finally {
+            runner.detach()
+          }
+        }
+      }
+      const nextCtrl = events.onBackgroundWaitStart
+        ? events.onBackgroundWaitStart(monitorReq)
+        : attachBackgroundWaitMonitor(monitorReq)
+      if (bgWaiting && !settled && bgWaitGen === myWaitGen) bgWaitController = nextCtrl
       if (holActive || bgLogPaths.size > 0) startHolPolling()
     }
     const refreshBgLogActivity = (): boolean => {
@@ -551,7 +620,10 @@ export function createAgyBackend(): AgentBackend {
       if (anyProgress && bgWaiting && !settled) {
         events.onHeartbeat?.()
         runner.touchIdle()
-        armBgStaleTimer()
+        for (const taskId of progressedIds) {
+          const rec = bgTasks.get(taskId)
+          if (rec?.outputSignature) bgWaitController?.noteProgress(`agy:log:${taskId}:${rec.outputSignature}`, 'target-status', taskId)
+        }
         events.onBackgroundWait?.(bgSnapshot())
       }
       return anyProgress
@@ -629,7 +701,7 @@ export function createAgyBackend(): AgentBackend {
             logPath: parsedBg.logPath
           })
           if (bgWaiting) {
-            armBgStaleTimer()
+            bgWaitController?.noteProgress(`agy:reg:${parsedBg.taskId}:${r.stepIndex}`, 'target-status', parsedBg.taskId)
             events.onBackgroundWait?.(bgSnapshot())
           }
           continue
@@ -671,7 +743,7 @@ export function createAgyBackend(): AgentBackend {
             if (rec) {
               rec.lastActivityAt = Date.now()
               if (bgWaiting) {
-                armBgStaleTimer()
+                bgWaitController?.noteProgress(`agy:still:${sig.taskId}:${r.stepIndex}`, 'target-status', sig.taskId)
                 events.onBackgroundWait?.(bgSnapshot())
               }
             }
@@ -742,11 +814,11 @@ export function createAgyBackend(): AgentBackend {
         enterBgWait()
       }
     }
-    /** 逃生舱：跳过后台任务等待，按当前已流出回复正常完成本逻辑回合（onLaunch 与会话双挂载） */
+    /** 逃生舱：跳过后台任务等待（显式人工裁决 manual-complete），按当前已流出回复正常完成本逻辑回合 */
     const completeBackgroundWait = async (): Promise<{ ok: boolean; error?: string }> => {
       if (settled || !bgWaiting || streamedSteps().length === 0) return { ok: false, error: '当前不在后台任务等待中' }
       emit({ kind: 'status', text: `✓ 已跳过后台任务等待（已等 ${formatBgDuration(Date.now() - bgWaitSince)}，仍有 ${bgTasks.size} 个后台任务在跑），按当前回复完成本回合` })
-      wakeBg()
+      wakeBg(undefined, 'manual-complete')
       finishWithStreamed()
       void runner.kill().catch(() => {})
       return { ok: true }
@@ -941,12 +1013,21 @@ export function createAgyBackend(): AgentBackend {
     })
 
     onSpawn?.(runner, completeBackgroundWait)
-    events.onLaunch?.({ stop: () => runner.kill(), completeBackgroundWait })
+    events.onLaunch?.({ stop: () => (runner.isDetached() ? Promise.resolve({ ok: true }) : runner.kill()), completeBackgroundWait })
 
     void runner.exited.then((exitInfo) => {
       if (!settled) {
         const streamed = streamedSteps()
         const fallbackText = streamed.length ? streamed[streamed.length - 1] : ''
+        if (bgTasks.size > 0) {
+          // I06/I07：仍有未决后台任务时进程提前退出，绝不按 exit 0 + 已有文本伪造 ok:true 或发 final（保留步骤用量）
+          const labels = [...bgTasks.values()].map((t) => t.label).join('、')
+          const durationMs = Math.max(0, Date.now() - turnStartedAt)
+          const totalTokens = emitStepUsageSums(durationMs)
+          const exitErr = `agy 进程提前退出 (code=${exitInfo.code})，仍有 ${bgTasks.size} 个后台任务结果未确认（${labels}）${exitInfo.stderrTail ? ': ' + exitInfo.stderrTail.slice(0, 200) : ''}`
+          finish(false, fallbackText, exitErr, streamed.length ? streamed.join('\n') : undefined, totalTokens)
+          return
+        }
         const ok = exitInfo.code === 0 && !!fallbackText
         if (ok) emit({ kind: 'final', text: fallbackText })
         finish(
@@ -993,7 +1074,7 @@ export function createAgyBackend(): AgentBackend {
         overlayDir = undefined
         try { fs.rmSync(target, { recursive: true, force: true }) } catch {}
       }
-      let own: Pick<CliJsonlRunner, 'kill'> | null = null
+      let own: Pick<CliJsonlRunner, 'kill' | 'isDetached' | 'exited'> | null = null
       // 当前回合的逃生舱：会话级 completeBackgroundWait 透传给最近一个回合的进程句柄
       let bgEscape: (() => Promise<{ ok: boolean; error?: string }>) | null = null
       // 一次性 CLI：每个回合一个进程；回合身份随进程绑定，被杀旧进程的迟到回调带旧身份；
@@ -1008,8 +1089,11 @@ export function createAgyBackend(): AgentBackend {
         throw err
       }
       if (!r.ok && r.error) {
-        cleanupOverlay()
-        throw new Error(r.error)
+        const preserveDetached = r.endReason === 'background-wait-capped' || r.endReason === 'background-wait-degraded'
+        const activeOwn = own as Pick<CliJsonlRunner, 'kill' | 'isDetached' | 'exited'> | null
+        if (preserveDetached && activeOwn) void activeOwn.exited.then(cleanupOverlay)
+        else cleanupOverlay()
+        throw turnErrorWithReason(r.error, r.endReason)
       }
       const sid = r.sessionId
       const session: BackendSession = {
@@ -1019,12 +1103,17 @@ export function createAgyBackend(): AgentBackend {
         completeBackgroundWait: () => (bgEscape ? bgEscape() : Promise.resolve({ ok: false, error: '当前不在后台任务等待中' })),
         async send(content, turnStamp, opts) {
           const res = await runTurn(content, sid, turnStamp, opts?.thinking, opts?.idleTimeoutMs)
-          if (!res.ok) throw new Error(res.error || '回合失败')
+          if (!res.ok) throw turnErrorWithReason(res.error || '回合失败', res.endReason)
         },
         async stop() {
+          if (own?.isDetached()) return
           await Promise.resolve(own?.kill())
         },
         async close() {
+          if (own?.isDetached()) {
+            void own.exited.then(cleanupOverlay)
+            return
+          }
           try {
             const result = await own?.kill()
             if (result && !result.ok) throw new Error(result.error || 'Antigravity process cleanup failed')

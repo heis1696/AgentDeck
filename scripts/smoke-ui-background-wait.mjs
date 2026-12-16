@@ -140,6 +140,10 @@ assert.match(staleBanner.querySelector('.bg-wait-stale-note').textContent, /持�
 await render(createElement(BackgroundWaitBanner, { wait: wait({ lastActivityAt: NOW - STALE_MS }), staleWarnMs: 10 * 60_000 }))
 assert.equal(host.querySelector('.bg-wait-banner.is-stale'), null, 'staleWarnMs 覆写生效')
 
+// 3c) M4 progress='stalled' 投影：即使 silentMs < staleWarnMs，监测器停滞信号也立即激活 .is-stale 提醒
+await render(createElement(BackgroundWaitBanner, { wait: wait({ progress: 'stalled', lastActivityAt: NOW - 10_000 }), staleWarnMs: 10 * 60_000 }))
+assert.ok(host.querySelector('.bg-wait-banner.is-stale'), 'M4：wait.progress=stalled 立即激活静默停滞横幅提醒')
+
 // 4) 点击触发 onCompleteNow；busy=true 禁用并显示「正在收尾…」
 let completions = 0
 await render(createElement(BackgroundWaitBanner, { wait: wait(), onCompleteNow: () => { completions += 1 } }))

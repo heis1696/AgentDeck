@@ -133,6 +133,9 @@ export function normalizeTaskBackgroundWait(raw: unknown): TaskBackgroundWait | 
   const phase = raw.phase === 'in-turn' || raw.phase === 'post-turn' || raw.phase === 'orphaned'
     ? raw.phase
     : undefined
+  const progress = raw.progress === 'advancing' || raw.progress === 'quiet' || raw.progress === 'stalled'
+    ? raw.progress
+    : undefined
   const canCompleteNow = phase === 'in-turn' || phase === 'orphaned' ? false : raw.canCompleteNow
 
   const seenIds = new Set<string>()
@@ -176,7 +179,8 @@ export function normalizeTaskBackgroundWait(raw: unknown): TaskBackgroundWait | 
     tasks: cleaned,
     lastActivityAt: raw.lastActivityAt,
     canCompleteNow,
-    ...(phase ? { phase } : {})
+    ...(phase ? { phase } : {}),
+    ...(progress ? { progress } : {})
   }
 }
 

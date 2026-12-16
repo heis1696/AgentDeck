@@ -208,9 +208,9 @@ export class MonitorEventThrottle {
     const labelChanged = next.label !== last.label
     const fileClueChanged = !sameFileClue(next.fileClue, last.fileClue)
     if (livenessChanged || progressChanged || labelChanged || fileClueChanged) {
-      // 存活轴变化去重后立即持久；真实状态变化按节流窗放行；仅在真正落盘时刷新锚点，
-      // 避免被节流拦下的状态覆盖锚点导致后续窗口到期时误判为「无变化」
-      const due = livenessChanged || at - last.lastPersistedAt >= this.throttleMs
+      // 存活轴与进展轴的离散跃迁（如 advancing→quiet→stalled、alive→unknown）去重后立即持久；
+      // 字节/文件线索/标签等连续变化按节流窗放行；仅在真正落盘时刷新锚点，避免被节流拦下导致后续漏判
+      const due = livenessChanged || progressChanged || at - last.lastPersistedAt >= this.throttleMs
       if (due) {
         next.lastPersistedAt = at
         this.lastByMonitor.set(monitorId, next)

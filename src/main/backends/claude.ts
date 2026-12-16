@@ -16,14 +16,14 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { randomBytes } from 'node:crypto'
-import type { AgentBackend, BackendBackgroundObservation, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnResult, BackendTurnStamp } from './types'
-import { bindTurn } from './types'
-import type { BackgroundTaskKind, ContextUsagePatch, TaskEvent, ThinkingLevel, ToolEditMeta } from '../../shared/types'
+import type { AgentBackend, BackendBackgroundObservation, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnEndReason, BackendTurnResult, BackendTurnStamp, BackgroundWaitController, BackgroundWaitMonitorRequest } from './types'
+import { bindTurn, turnErrorWithReason } from './types'
+import type { BackgroundTaskKind, ContextUsagePatch, MonitorEventLiveness, MonitorEventProgress, TaskEvent, ThinkingLevel, ToolEditMeta } from '../../shared/types'
 import { ladderFor, resolveThinkingLevel } from '../../shared/thinking'
 import { isJsonObject, jsonNumber, jsonObject, jsonString, runCliJsonl, toolEvent, type CliJsonlRunner, type JsonObject } from './cli-common'
 import { parseEditMeta, stringifyToolArgs } from './edit-meta'
 import { resolveCli, probeCli } from './cli-locator'
-import { bgDrainGraceMs, bgKeepaliveMs, bgStaleCapMs, bgWaitCapMs, buildBackgroundWaitSnapshot, formatBgDuration, type BackgroundTaskRecord } from './background-tasks'
+import { attachBackgroundWaitMonitor, bgDrainGraceMs, bgKeepaliveMs, bgStaleCapMs, bgWaitCapMs, buildBackgroundWaitSnapshot, formatBgDuration, type BackgroundTaskRecord } from './background-tasks'
 
 /** 思考档位 → Claude Code 的思考预算 env（off 显式 0 关闭思考；max=31999 是协议上限；xhigh 介于 high 与 max 之间） */
 const MAX_THINKING_TOKENS: Record<ThinkingLevel, number> = { off: 0, low: 4000, medium: 10000, high: 20000, xhigh: 26000, max: 31999 }
@@ -107,7 +107,7 @@ export function createClaudeBackend(): AgentBackend {
     connection?: { name: string; baseURL: string; apiKey: string },
     thinking?: ThinkingLevel,
     /** 本会话当前进程句柄落点：stop/close 只杀自己会话的进程，多任务并发不再串杀/漏杀；escape 供会话透传 completeBackgroundWait 逃生舱 */
-    onSpawn?: (runner: Pick<CliJsonlRunner, 'kill'>, escape: () => Promise<{ ok: boolean; error?: string }>) => void,
+    onSpawn?: (runner: Pick<CliJsonlRunner, 'kill' | 'isDetached'>, escape: () => Promise<{ ok: boolean; error?: string }>) => void,
     systemPrompt?: string,
     mcpEndpoint?: BackendMcpEndpoint,
     forkSession?: boolean,
@@ -182,9 +182,17 @@ export function createClaudeBackend(): AgentBackend {
     let bgWaiting = false
     let bgWaitSince = 0
     let heartbeatTimer: NodeJS.Timeout | undefined
-    let staleTimer: NodeJS.Timeout | undefined
-    let waitCapTimer: NodeJS.Timeout | undefined
     let drainTimer: NodeJS.Timeout | undefined
+    /** 排水窗代次令牌：每次撤销或重新武装递增，防旧回调在台账重新非空后误收口 */
+    let drainGen = 0
+    /** M4 唯一后台等待监测句柄（经宿主 MonitorManager 或独立单次实例裁决，绝不保留双定时器） */
+    let bgWaitController: BackgroundWaitController | undefined
+    let bgWaitProgress: MonitorEventProgress | undefined
+    let bgWaitTaskLiveness: Readonly<Record<string, MonitorEventLiveness>> | undefined
+    /** 本次逻辑等待周期的单调剩余总预算与排水窗起始锚点（严禁用墙钟 Date.now() 扣预算，§8 暂停冻结口径一致） */
+    let bgWaitRemainingBudgetMs: number | undefined
+    let bgWaitDrainStartedMono: number | undefined
+    let bgWaitDrainClock: (() => number) | undefined
     /** 主会话（非子代理）发言与各段 result 回复：跨回调回合累加，保住 <delegate> 标记 */
     const delegationSegments: string[] = []
     const pushDelegation = (text: string) => {
@@ -208,22 +216,43 @@ export function createClaudeBackend(): AgentBackend {
     let sawAssistantUsage = false
 
     const clearDrainTimer = () => {
+      drainGen++
       if (drainTimer) { clearTimeout(drainTimer); drainTimer = undefined }
     }
-    const clearBgTimers = () => {
+    const clearBgTimers = (
+      outcome: 'settled' | 'manual-complete' | 'released' = 'released',
+      releaseReason: 'superseded' | 'user-stop' | 'shutdown' | 'disposed' = 'disposed'
+    ) => {
       if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = undefined }
-      if (staleTimer) { clearTimeout(staleTimer); staleTimer = undefined }
-      if (waitCapTimer) { clearTimeout(waitCapTimer); waitCapTimer = undefined }
       clearDrainTimer()
+      bgWaitProgress = undefined
+      bgWaitTaskLiveness = undefined
+      bgWaitRemainingBudgetMs = undefined
+      bgWaitDrainStartedMono = undefined
+      bgWaitDrainClock = undefined
+      const ctrl = bgWaitController
+      bgWaitController = undefined
+      ctrl?.finish(outcome, releaseReason)
     }
-    const exitBgWait = () => {
+    const exitBgWait = (
+      outcome: 'settled' | 'manual-complete' | 'released' = 'settled',
+      releaseReason: 'superseded' | 'user-stop' | 'shutdown' | 'disposed' = 'disposed'
+    ) => {
       if (!bgWaiting) return
       bgWaiting = false
-      clearBgTimers()
+      clearBgTimers(outcome, releaseReason)
       events.onBackgroundWait?.(null)
     }
     const bgSnapshot = () =>
-      buildBackgroundWaitSnapshot({ since: bgWaitSince, tasks: [...bgTasks.values()], canCompleteNow: true })
+      buildBackgroundWaitSnapshot({
+        since: bgWaitSince,
+        tasks: [...bgTasks.values()].map((t) => {
+          const liveness = bgWaitTaskLiveness?.[t.taskId]
+          return liveness ? { ...t, liveness } : t
+        }),
+        canCompleteNow: true,
+        ...(bgWaitProgress ? { progress: bgWaitProgress } : {})
+      })
     const bgLabels = () => [...bgTasks.values()].map((t) => t.label).join('、')
 
     // ---- M3 观测信号（只增发可选 onMonitorSignal；调用方未提供时零开销，不改任何静默/上限裁决）----
@@ -291,11 +320,16 @@ export function createClaudeBackend(): AgentBackend {
       bgTerminalEmitted.add(rec.taskId)
       emitBgSignal(rec, 'terminal', extra)
     }
-    const finish = (ok: boolean, response: string, error?: string) => {
+    const finish = (
+      ok: boolean,
+      response: string,
+      error?: string,
+      opts?: { suppressFinal?: boolean; waitOutcome?: 'settled' | 'manual-complete' | 'released'; endReason?: BackendTurnEndReason }
+    ) => {
       if (settled) return
       settled = true
-      exitBgWait()
-      if (usagePending) emitUsageAndFinal()
+      exitBgWait(opts?.waitOutcome ?? (ok ? 'settled' : 'released'))
+      if (usagePending) emitUsageAndFinal(opts?.suppressFinal)
       const delegationText = delegationSegments.map((s) => s.trim()).filter(Boolean).join('\n')
       const durationMs = Math.max(0, Date.now() - turnStartedAt)
       if (forkSession && ok && (!sessionId || sessionId === resumeSessionId)) {
@@ -306,17 +340,25 @@ export function createClaudeBackend(): AgentBackend {
         settle({ sessionId: '', response, ok: false, error: forkErr, durationMs, ...(delegationText ? { delegationText } : {}) })
         return
       }
-      events.onTurnEnd({ response, ok, error, durationMs, ...(delegationText ? { delegationText } : {}) })
-      settle({ sessionId, response, ok, error, durationMs, ...(delegationText ? { delegationText } : {}) })
+      const payload: BackendTurnResult = {
+        response,
+        ok,
+        ...(error ? { error } : {}),
+        ...(opts?.endReason ? { endReason: opts.endReason } : {}),
+        durationMs,
+        ...(delegationText ? { delegationText } : {})
+      }
+      events.onTurnEnd(payload)
+      settle({ sessionId, ...payload })
     }
-    /** 按「当前最新一段 result」收口（静默超时/总上限/逃生舱/收口宽限共用），并清理残余进程 */
+    /** 按「当前最新一段 result」收口（收口宽限用） */
     const finishWithLatest = (ok: boolean, force = false, note?: string) => {
       const r = latestResult
       if (note) emit({ kind: 'status', text: note })
       if (r) finish(force || r.ok, r.response, force ? undefined : r.error)
       else finish(false, '', '后台任务已收尾但无可用回复')
     }
-    const emitUsageAndFinal = () => {
+    const emitUsageAndFinal = (suppressFinal = false) => {
       if (!latestResult || !usagePending) return
       usagePending = false
       emit({
@@ -333,59 +375,122 @@ export function createClaudeBackend(): AgentBackend {
           usageSessionId: sessionId, claudeVersion: cliVersion, modelUsage: latestModelUsage
         }
       })
-      emit({ kind: 'final', text: latestResult.response })
+      if (!suppressFinal) emit({ kind: 'final', text: latestResult.response })
     }
-    /** 静默上限计时器（收到 task_updated / 新任务启动等进展信号时重置，避免长跑活跃任务被误判孤儿） */
-    const armStaleTimer = () => {
-      if (staleTimer) clearTimeout(staleTimer)
-      const staleMs = bgStaleCapMs()
-      staleTimer = setTimeout(() => {
-        staleTimer = undefined
-        finishWithLatest(true, true, `⏱ 后台任务 ${formatBgDuration(staleMs)} 无进展，按当前回复收尾并清理残留后台进程`)
-        void runner.kill().catch(() => {})
-      }, staleMs)
+    /** 挂载唯一后台等待监测句柄（首次进入等待或排水窗重现后台任务时复用，重入严格按单调剩余总预算扣减，§8） */
+    const attachBgWaitController = () => {
+      if (bgWaitController) {
+        const oldCtrl = bgWaitController
+        bgWaitController = undefined
+        if (oldCtrl.remainingTotalMs) bgWaitRemainingBudgetMs = oldCtrl.remainingTotalMs()
+        oldCtrl.finish('released', 'superseded')
+      }
+      let remainingTotalMs = bgWaitRemainingBudgetMs ?? bgWaitCapMs()
+      if (bgWaitDrainStartedMono !== undefined) {
+        const nowMono = bgWaitDrainClock ? bgWaitDrainClock() : performance.now()
+        const drainElapsed = Math.max(0, nowMono - bgWaitDrainStartedMono)
+        remainingTotalMs = Math.max(0, remainingTotalMs - drainElapsed)
+        bgWaitRemainingBudgetMs = remainingTotalMs
+        bgWaitDrainStartedMono = undefined
+        bgWaitDrainClock = undefined
+      }
+      const monitorReq: BackgroundWaitMonitorRequest = {
+        since: bgWaitSince,
+        totalMs: remainingTotalMs,
+        tasks: () => [...bgTasks.values()].map((t) => ({
+          taskId: t.taskId,
+          label: t.label,
+          kind: t.kind,
+          startedAt: t.startedAt,
+          lastActivityAt: t.lastActivityAt,
+          outputPath: t.outputPath,
+          outputBytes: t.outputBytes,
+          outputSignature: t.outputSignature
+        })),
+        onStateChange: (update) => {
+          if (settled || !bgWaiting || bgTasks.size === 0) return
+          const prevProgress = bgWaitProgress
+          bgWaitProgress = update.progress
+          bgWaitTaskLiveness = update.taskLiveness
+          events.onBackgroundWait?.(bgSnapshot())
+          if (update.progress === 'stalled' && prevProgress !== 'stalled') {
+            emit({ kind: 'status', text: `⏳ 后台任务持续 ${formatBgDuration(bgStaleCapMs())} 无新输出（存活状态未知，未自动取消：${bgLabels()}），继续等待或手动跳过` })
+          }
+        },
+        onCapped: () => {
+          if (settled || !bgWaiting || bgTasks.size === 0) return
+          // I06/I07：总上限到期绝不按 ok:true 成功收尾，绝不调用 runner.kill() 树杀后台子进程（改走 runner.detach() 释放逻辑回合与空闲看门狗），
+          // 不把首回合半截回复发成 final，保留已累加用量，并经结构化 endReason 禁止自动重试
+          const capError = `等待后台任务达到总上限（${formatBgDuration(bgWaitCapMs())}），结果尚未确认（未取消后台任务：${bgLabels()}）`
+          try {
+            emit({ kind: 'status', text: `⚠ ${capError}` })
+            finish(false, latestResult?.response ?? '', capError, { suppressFinal: true, waitOutcome: 'released', endReason: 'background-wait-capped' })
+          } finally {
+            runner.detach()
+          }
+        },
+        onReleased: (reason) => {
+          if (settled || !bgWaiting) return
+          const degradedError = reason === 'caller-inactive'
+            ? `后台任务等待已随运行失活释放，结果尚未确认（未取消后台任务：${bgLabels()}）`
+            : `后台任务监测已降级或释放，结果尚未确认（未取消后台任务：${bgLabels()}）`
+          try {
+            emit({ kind: 'status', text: `⚠ ${degradedError}` })
+            finish(false, latestResult?.response ?? '', degradedError, { suppressFinal: true, waitOutcome: 'released', endReason: 'background-wait-degraded' })
+          } finally {
+            runner.detach()
+          }
+        }
+      }
+      const nextCtrl = events.onBackgroundWaitStart
+        ? events.onBackgroundWaitStart(monitorReq)
+        : attachBackgroundWaitMonitor(monitorReq)
+      // 若 remainingTotalMs===0 在 open() 内同步触发 capped 并收尾，绝不反写已终结句柄
+      if (bgWaiting && !settled) bgWaitController = nextCtrl
     }
-    /** 进入后台等待态：状态行 + onBackgroundWait 快照 + 心跳续命 + 静默/总上限兜底 */
+    /** 进入后台等待态：状态行 + onBackgroundWait 快照 + 心跳续命 + MonitorManager 唯一裁决（M4） */
     const enterBgWait = () => {
       clearDrainTimer()
       if (bgWaiting) {
-        // 已在等待（回调回合又启动了新后台任务）：刷新快照并重置静默计时器
-        events.onBackgroundWait?.(bgSnapshot())
-        armStaleTimer()
+        // 已在等待（回调回合又启动了新后台任务）：若此前已交权给排水窗则重挂唯一监测器，否则通知集合进展
+        if (!bgWaitController) attachBgWaitController()
+        else bgWaitController.noteProgress(`claude:reenter:${[...bgTasks.keys()].sort().join(',')}:${Date.now()}`, 'target-status')
+        if (bgWaiting && !settled) events.onBackgroundWait?.(bgSnapshot())
         return
       }
       bgWaiting = true
       bgWaitSince = Date.now()
+      bgWaitRemainingBudgetMs = bgWaitCapMs()
+      bgWaitDrainStartedMono = undefined
+      bgWaitDrainClock = undefined
+      bgWaitProgress = undefined
+      bgWaitTaskLiveness = undefined
       emit({ kind: 'status', text: `⏳ 后台任务还在跑（${bgTasks.size} 个：${bgLabels()}），跑完会自动继续` })
       events.onBackgroundWait?.(bgSnapshot())
       heartbeatTimer = setInterval(() => {
         events.onHeartbeat?.()
         runner.touchIdle()
       }, bgKeepaliveMs())
-      armStaleTimer()
-      const capMs = bgWaitCapMs()
-      waitCapTimer = setTimeout(() => {
-        waitCapTimer = undefined
-        finishWithLatest(true, true, `⏱ 后台任务等待超过总上限 ${formatBgDuration(capMs)}，按当前回复收尾并清理残留后台进程`)
-        void runner.kill().catch(() => {})
-      }, capMs)
+      attachBgWaitController()
     }
-    /** 台账已清空但进程未退：等 runner.exited 收口；宽限兜底防异常挂死（收到回调新事件即取消） */
+    /** 台账已清空但进程未退：等 runner.exited 收口；宽限兜底防异常挂死（收到回调新事件或台账重非空即取消） */
     const armDrainGrace = (customMs?: number) => {
-      if (drainTimer) return
+      if (drainTimer || bgTasks.size > 0 || settled) return
       const ms = customMs ?? bgDrainGraceMs()
+      const myGen = ++drainGen
       drainTimer = setTimeout(() => {
         drainTimer = undefined
+        if (settled || bgTasks.size > 0 || myGen !== drainGen) return
         finishWithLatest(false)
         void runner.kill().catch(() => {})
       }, ms)
     }
-    /** 逃生舱：跳过后台任务等待，按当前已有回复正常完成本逻辑回合（onLaunch 与会话双挂载） */
+    /** 逃生舱：跳过后台任务等待（显式人工裁决 manual-complete），按当前已有回复正常完成本逻辑回合 */
     const completeBackgroundWait = async (): Promise<{ ok: boolean; error?: string }> => {
       if (settled || !bgWaiting || !latestResult) return { ok: false, error: '当前不在后台任务等待中' }
       emit({ kind: 'status', text: `✓ 已跳过后台任务等待（已等 ${formatBgDuration(Date.now() - bgWaitSince)}，仍有 ${bgTasks.size} 个后台任务在跑），按当前回复完成本回合` })
-      exitBgWait()
-      finish(true, latestResult.response)
+      exitBgWait('manual-complete')
+      finish(true, latestResult.response, undefined, { waitOutcome: 'manual-complete' })
       void runner.kill().catch(() => {})
       return { ok: true }
     }
@@ -485,12 +590,42 @@ export function createClaudeBackend(): AgentBackend {
               if (metaChanged) emitBgSignal(rec, 'updated', { status: curStatus })
             }
           }
+          // 权威列表重现活跃后台任务：立刻撤销任何排水窗定时器，绝不允许旧排水窗绕过唯一裁决者提前判成功
+          if (bgTasks.size > 0) {
+            clearDrainTimer()
+          }
           if (bgWaiting) {
             if (bgTasks.size > 0) {
-              events.onBackgroundWait?.(bgSnapshot())
-              if ([...bgTasks.keys()].sort().join(',') !== prevKey) armStaleTimer()
+              if (!bgWaitController) {
+                // 此前台账曾清空交权给排水窗，现在权威列表重新非空 → 按单调剩余总预算重挂唯一监测器
+                attachBgWaitController()
+              } else {
+                const nextKey = [...bgTasks.keys()].sort().join(',')
+                if (nextKey !== prevKey) {
+                  bgWaitController.noteProgress(`claude:set:${nextKey}:${now}`, 'target-status')
+                }
+              }
+              if (bgWaiting && !settled) events.onBackgroundWait?.(bgSnapshot())
             } else {
-              // 台账静默清空（若后续没有 task_notification 也不必等满 20 分钟；正常场景 1-5ms 后收到 task_notification 会立刻取消本定时器）
+              // 台账已清空：先按单调时钟记录剩余总预算再原子释放 owner 并交权给排水宽限窗，彻底消除与 totalMs 的双裁决竞速；
+              // 幂等守卫：重复收到空列表时绝不重置已有排水锚点与注入时钟，防止反复空列表延长原总预算截止点
+              const ctrl = bgWaitController
+              bgWaitController = undefined
+              if (ctrl) {
+                if (ctrl.remainingTotalMs) {
+                  bgWaitRemainingBudgetMs = ctrl.remainingTotalMs()
+                  bgWaitDrainClock = ctrl.monotonicNow
+                  bgWaitDrainStartedMono = bgWaitDrainClock ? bgWaitDrainClock() : performance.now()
+                } else if (bgWaitRemainingBudgetMs !== undefined && bgWaitDrainStartedMono === undefined) {
+                  bgWaitDrainClock = ctrl.monotonicNow
+                  bgWaitDrainStartedMono = bgWaitDrainClock ? bgWaitDrainClock() : performance.now()
+                }
+                ctrl.finish('settled')
+              } else if (bgWaitRemainingBudgetMs !== undefined && bgWaitDrainStartedMono === undefined) {
+                bgWaitDrainStartedMono = bgWaitDrainClock ? bgWaitDrainClock() : performance.now()
+              }
+              bgWaitProgress = undefined
+              bgWaitTaskLiveness = undefined
               armDrainGrace(process.env.AGENTDECK_BG_DRAIN_GRACE_MS ? bgDrainGraceMs() : Math.max(bgDrainGraceMs(), 30_000))
             }
           }
@@ -535,8 +670,9 @@ export function createClaudeBackend(): AgentBackend {
           }
           emit({ kind: 'status', text: `后台任务已启动: ${label}` })
           if (bgWaiting) {
-            armStaleTimer()
-            events.onBackgroundWait?.(bgSnapshot())
+            if (!bgWaitController) attachBgWaitController()
+            else if (taskId) bgWaitController.noteProgress(`claude:start:${taskId}:${now}`, 'target-status', taskId)
+            if (bgWaiting && !settled) events.onBackgroundWait?.(bgSnapshot())
           }
         } else if (j.type === 'system' && j.subtype === 'task_updated') {
           const taskId = jsonString(j.task_id)
@@ -556,17 +692,36 @@ export function createClaudeBackend(): AgentBackend {
             emitBgSignal(rec, 'updated', { status: status || bgStatusById.get(taskId) })
           }
           if (bgWaiting) {
-            armStaleTimer()
+            const patchStr = j.patch !== undefined ? JSON.stringify(j.patch).slice(0, 120) : ''
+            const fp = `claude:upd:${taskId}:${outputBytes ?? ''}:${outputPath ?? ''}:${patchStr}`
+            bgWaitController?.noteProgress(fp, 'target-status', taskId)
             events.onBackgroundWait?.(bgSnapshot())
           }
         } else if (j.type === 'system' && j.subtype === 'task_notification') {
           const taskId = jsonString(j.task_id)
           if (!taskId) return
-          clearDrainTimer()
           sawBackgroundTask = true
           const rec = bgTasks.get(taskId)
           const label = rec?.label ?? bgLabelsById.get(taskId) ?? taskId
           const rawStatus = jsonString(j.status)
+          // 非终态通知（running/in_progress/pending 等）不得提前发射 terminal 或锁死 bgTerminalEmitted，
+          // 否则后续真实 completed 通知会被去重吞掉
+          if (rawStatus && /^(?:running|in_progress|pending|queued|starting|started)$/i.test(rawStatus)) {
+            if (rec) {
+              rec.lastActivityAt = Date.now()
+              const prevStatus = bgStatusById.get(taskId)
+              bgStatusById.set(taskId, rawStatus)
+              if (!bgTerminalEmitted.has(taskId) && prevStatus !== rawStatus) {
+                emitBgSignal(rec, 'updated', { status: rawStatus })
+              }
+            }
+            if (bgWaiting) {
+              bgWaitController?.noteProgress(`claude:notif:${taskId}:${rawStatus}:${Date.now()}`, 'target-status', taskId)
+              events.onBackgroundWait?.(bgSnapshot())
+            }
+            return
+          }
+          clearDrainTimer()
           const status = rawStatus || 'completed'
           if (rec) rec.lastActivityAt = Date.now()
           if (rawStatus) bgStatusById.set(taskId, rawStatus)
@@ -584,7 +739,7 @@ export function createClaudeBackend(): AgentBackend {
           })
           if (status === 'failed') emit({ kind: 'status', text: `后台任务失败: ${label}` })
           else emit({ kind: 'status', text: `后台任务已完成: ${label}` })
-          if (status === 'completed' || status === 'failed') bgTasks.delete(taskId)
+          bgTasks.delete(taskId)
           if (bgWaiting) {
             if (bgTasks.size === 0) {
               // 最后一个后台任务收尾：回调回合即将开始
@@ -697,13 +852,20 @@ export function createClaudeBackend(): AgentBackend {
       }
     })
     onSpawn?.(runner, completeBackgroundWait)
-    events.onLaunch?.({ stop: () => runner.kill(), completeBackgroundWait })
+    events.onLaunch?.({ stop: () => (runner.isDetached() ? Promise.resolve({ ok: true }) : runner.kill()), completeBackgroundWait })
 
     void runner.exited.then((exitInfo) => {
       cleanupTempFiles()
       if (!settled) {
+        if (bgTasks.size > 0) {
+          // I06/I07：仍有未决后台任务时进程提前退出，绝不复用首段 result 伪造 ok:true 或发 final（保留用量）
+          const exitErr = `claude 进程提前退出 (code=${exitInfo.code})，仍有 ${bgTasks.size} 个后台任务结果未确认（${bgLabels()}）${exitInfo.stderrTail ? ': ' + exitInfo.stderrTail.slice(0, 200) : ''}`
+          if (latestResult) usagePending = true
+          finish(false, latestResult?.response ?? '', exitErr, { suppressFinal: true, waitOutcome: 'released' })
+          return
+        }
         if (latestResult) {
-          // 等待/收口路径：进程退出即用最后一段 result 收口（delegationText 含跨回调回合的全部主回复）
+          // 等待/收口路径：后台台账已全部清空且进程退出，用最后一段 result 收口（delegationText 含跨回调回合的全部主回复）
           usagePending = true
           finish(latestResult.ok, latestResult.response, latestResult.error)
           return
@@ -846,7 +1008,7 @@ export function createClaudeBackend(): AgentBackend {
     },
     async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, connection, thinking, thinkingProtocol, systemPrompt, mcpEndpoint, turn, idleTimeoutMs }) {
       const dir = workdir || process.cwd()
-      let own: Pick<CliJsonlRunner, 'kill'> | null = null
+      let own: Pick<CliJsonlRunner, 'kill' | 'isDetached'> | null = null
       // 当前回合的逃生舱：会话级 completeBackgroundWait 透传给最近一个回合的进程句柄
       let bgEscape: (() => Promise<{ ok: boolean; error?: string }>) | null = null
       // 每个回合都是独立进程：把它自己的回合身份绑到该进程的所有回调上，
@@ -859,7 +1021,7 @@ export function createClaudeBackend(): AgentBackend {
       // start() 在回合结束后才 resolve 与 zcode 语义不同——但接口允许：
       // session.send 的续聊发生在 start resolve 之后，天然串行。
       const r = await first
-      if (!r.ok && r.error) throw new Error(r.error)
+      if (!r.ok && r.error) throw turnErrorWithReason(r.error, r.endReason)
       const sid = r.sessionId
       const session: BackendSession = {
         sessionId: sid,
@@ -877,12 +1039,14 @@ export function createClaudeBackend(): AgentBackend {
         }),
         async send(content, turnStamp, opts) {
           const res = await runTurn(content, sid, turnStamp, opts?.thinking, false, opts?.idleTimeoutMs)
-          if (!res.ok) throw new Error(res.error || '回合失败')
+          if (!res.ok) throw turnErrorWithReason(res.error || '回合失败', res.endReason)
         },
         async stop() {
+          if (own?.isDetached()) return
           await Promise.resolve(own?.kill())
         },
         async close() {
+          if (own?.isDetached()) return
           const result = await own?.kill()
           if (result && !result.ok) throw new Error(result.error || 'Claude process cleanup failed')
         }

@@ -1,7 +1,7 @@
 import type { MonitorBudgets, MonitorSnapshot, StrategyEffect } from '../monitor'
 import type { MonitorKind, MonitorLiveness, MonitorSignal, MonitorTargetOutcome } from '../monitor-signal'
 
-export interface MonitorClassification { liveness: MonitorLiveness; targetOutcome?: MonitorTargetOutcome; terminal?: boolean; inactive?: boolean; wake?: 'wake-condition' | 'manual-complete'; targetRunId?: string }
+export interface MonitorClassification { liveness: MonitorLiveness; authoritativeState?: boolean; targetOutcome?: MonitorTargetOutcome; terminal?: boolean; inactive?: boolean; wake?: 'wake-condition' | 'manual-complete'; targetRunId?: string }
 export interface MonitorStrategy {
   readonly kind: MonitorKind
   accepts(signal: MonitorSignal): boolean
@@ -64,8 +64,34 @@ export const dispatchAckStrategy = base('dispatch-ack', (signal) => signal.kind 
 // same-instance protocol request and may only be sampled in enforce mode.
 export const backgroundTaskStrategy = base('background-task', (signal) => {
   if (signal.kind === 'terminal' || signal.evidence === 'target-result' || signal.evidence === 'exit') return terminal(signal)
-  if (signal.kind === 'evidence' && (signal.evidence === 'target-status' || signal.evidence === 'target-query')) return { evidence: signal.evidence }
+  if (signal.kind === 'progress' && signal.fingerprint !== undefined) {
+    const evidence = signal.evidence === 'target-status' || signal.evidence === 'target-query' ? signal.evidence : undefined
+    return {
+      progress: { fingerprint: signal.fingerprint },
+      ...(evidence ? { evidence } : {}),
+      ...(signal.outcome === 'running' && evidence ? { targetRunning: true } : {})
+    }
+  }
+  if (signal.kind === 'evidence' && signal.evidence === 'target-query' && signal.outcome === 'unknown') {
+    // 查询撤销历史 running 证据（如回报终态/非 running 状态）：只收敛聚合 liveness/targetOutcome，绝不刷新 lastEvidenceAt
+    return {
+      syncState: {
+        liveness: signal.detail === 'alive' ? 'alive' : 'unknown',
+        targetOutcome: 'unknown'
+      }
+    }
+  }
+  if (signal.kind === 'evidence' && (signal.evidence === 'target-status' || signal.evidence === 'target-query')) {
+    return {
+      evidence: signal.evidence,
+      ...(signal.outcome === 'running' ? { targetRunning: true } : {})
+    }
+  }
   return undefined
+}, (facts) => {
+  const baseResult = classify(facts)
+  const data = record(facts)
+  return data.authoritativeState === true ? { ...baseResult, authoritativeState: true } : baseResult
 })
 // Attributed messages and tool phases establish turn evidence; transport alone does not.
 export const turnStrategy = base('turn', (signal) => {

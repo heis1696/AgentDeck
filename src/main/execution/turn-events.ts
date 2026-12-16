@@ -16,7 +16,7 @@
 import type { ContextUsagePatch, Task, TaskBackgroundWait, TaskEvent } from '../../shared/types'
 import { mergeContextUsage, sameContextUsage } from '../../shared/context-usage'
 import type { TaskExpectation } from '../store'
-import type { BackendMonitorSignal, BackendSessionEvents, BackendTurnResult, BackendTurnStamp, PermissionRequest } from '../backends/types'
+import type { BackendMonitorSignal, BackendSessionEvents, BackendTurnEndReason, BackendTurnResult, BackendTurnStamp, BackgroundWaitController, BackgroundWaitMonitorRequest, PermissionRequest } from '../backends/types'
 import type { EventGateToken, TurnLifecycle } from '../turn-lifecycle'
 import { BoundedEventBatcher } from '../event-batcher'
 import { runCondition, type RunClaim } from './identity'
@@ -102,6 +102,8 @@ export interface TurnEventsPorts {
   //    onMonitorSignal 绝不续命看门狗、不触委派嗅探、不计工具（I05 硬红线）。
   onMonitorSignal?(taskId: string, signal: BackendMonitorSignal, claim: RunClaim, stamp: BackendTurnStamp): void
   onBackgroundWait?(taskId: string, wait: TaskBackgroundWait | null, claim: RunClaim, stamp: BackendTurnStamp): void
+  /** M4 后台等待裁决挂接：经宿主唯一 MonitorManager(background-task) 裁决，绝不续命看门狗（I05） */
+  onBackgroundWaitStart?(taskId: string, request: BackgroundWaitMonitorRequest, claim: RunClaim, stamp: BackendTurnStamp): BackgroundWaitController | undefined
   onTurnEndCleanup?(taskId: string, claim: RunClaim, stamp: BackendTurnStamp): void
   // ── 只读探针（取消/关机编排态，runner 持有；I2.2/I2.3 分支的裁决输入）
   isCancelling(taskId: string): boolean
@@ -141,6 +143,8 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
     let eventSequence = 0
     let terminalStarted = false
     let persistenceProblem = ''
+    /** 本回合已触发的后台等待结构化退场原因：即使紧随其后的事件落盘/批提交失败也必须独立保留，防止 runner 走 closeSession 树杀后台子进程或自动重试 */
+    let bgWaitEndReason: BackendTurnEndReason | undefined
     let stagedClean = false
     let stagedProtected = false
     const turnOpenedAt = Date.now()
@@ -261,7 +265,12 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
         if (!batcher.add(e) && !deps.isShuttingDown() && !terminalStarted && durableActive(e.kind)) {
           terminalStarted = true
           deps.revoke(batcher)
-          const failure: BackendTurnResult = { ok: false, response: '', error: persistenceProblem || '事件恢复副本写入失败或待写事件超过上限' }
+          const failure: BackendTurnResult = {
+            ok: false,
+            response: '',
+            error: persistenceProblem || '事件恢复副本写入失败或待写事件超过上限',
+            ...(bgWaitEndReason ? { endReason: bgWaitEndReason } : {})
+          }
           router.closeTurn(stamp.id)
           onTurnEnd?.(failure)
           life.resolveResume(token, failure)
@@ -296,7 +305,13 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
           if (!committed) {
             batcher.dispose()
             if (!deps.isShuttingDown() && !deps.isCancelling(taskId) && durableActive('final', true)) {
-              const failure: BackendTurnResult = { ok: false, response: '', error: persistenceProblem || '事件日志未能写入，待本地恢复' }
+              const effectiveEndReason = r.endReason ?? bgWaitEndReason
+              const failure: BackendTurnResult = {
+                ok: false,
+                response: '',
+                error: persistenceProblem || '事件日志未能写入，待本地恢复',
+                ...(effectiveEndReason ? { endReason: effectiveEndReason } : {})
+              }
               router.closeTurn(stamp.id)
               onTurnEnd?.(failure)
               life.resolveResume(token, failure)
@@ -345,6 +360,29 @@ export function createTurnEvents(deps: TurnEventsPorts): (req: TurnEventsRequest
         if (!active()) return
         deps.onMonitorSignal?.(taskId, signal, claim, stamp)
       },
+      // M4 后台等待唯一裁决入口：按回合身份校验（过期回合直接拒接返回 undefined，不武装任何定时器）；
+      // 同步记录后台等待结构化退场原因，确保即使紧随其后的日志写入/批提交失败也保留禁杀/禁重试语义
+      onBackgroundWaitStart: deps.onBackgroundWaitStart
+        ? (request: BackgroundWaitMonitorRequest) => {
+            if (!active()) return undefined
+            const wrappedRequest: BackgroundWaitMonitorRequest = {
+              ...request,
+              onCapped: (decision) => {
+                bgWaitEndReason = 'background-wait-capped'
+                request.onCapped(decision)
+              },
+              ...(request.onReleased
+                ? {
+                    onReleased: (reason) => {
+                      bgWaitEndReason = 'background-wait-degraded'
+                      request.onReleased?.(reason)
+                    }
+                  }
+                : {})
+            }
+            return deps.onBackgroundWaitStart?.(taskId, wrappedRequest, claim, stamp)
+          }
+        : undefined,
       onContextUsage: (patch: ContextUsagePatch) => {
         if (!active()) return
         const task = deps.taskOf(taskId)

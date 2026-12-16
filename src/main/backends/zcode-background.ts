@@ -18,12 +18,14 @@
 //   - 兜底登记源：tool.updated kind:"result" 的 result.content 四种文案
 //     "running in background with ID: x" / "moved to the background with ID: x" /
 //     "moved to the background (ID: x)" / "backgrounded by user with ID: x"
-import type { BackgroundTaskKind, TaskBackgroundWait } from '../../shared/types'
+import type { BackgroundTaskKind, MonitorEventLiveness, MonitorEventProgress, TaskBackgroundWait } from '../../shared/types'
 import type { JsonObject } from './cli-common'
 import {
   bgCallbackGraceMs,
   bgDrainGraceMs,
   bgKeepaliveMs,
+  bgQueryPollMs,
+  bgQuietMs,
   bgStaleCapMs,
   bgWaitCapMs,
   buildBackgroundWaitSnapshot,
@@ -32,7 +34,7 @@ import {
 import { zcodeString } from './zcode-protocol'
 
 // 等待时间预算统一走共享契约（background-tasks.ts）；旧导出名保持不变（smoke 直连固化）
-export { bgCallbackGraceMs, bgDrainGraceMs, bgKeepaliveMs, bgStaleCapMs, bgWaitCapMs, formatBgDuration }
+export { bgCallbackGraceMs, bgDrainGraceMs, bgKeepaliveMs, bgQueryPollMs, bgQuietMs, bgStaleCapMs, bgWaitCapMs, formatBgDuration }
 
 export interface ZcodeBackgroundEntry {
   taskId: string
@@ -253,22 +255,32 @@ export function zcodeBackgroundHasProgress(prev: ZcodeBackgroundEntry | undefine
 }
 
 /** 把当前活跃后台任务台账投影为推给 UI 的 TaskBackgroundWait 快照（空台账 → null） */
-export function toZcodeBackgroundWait(since: number, ledger: ZcodeBackgroundLedger, canCompleteNow: boolean): TaskBackgroundWait | null {
+export function toZcodeBackgroundWait(
+  since: number,
+  ledger: ZcodeBackgroundLedger,
+  canCompleteNow: boolean,
+  opts?: { progress?: MonitorEventProgress; taskLiveness?: Readonly<Record<string, MonitorEventLiveness>> }
+): TaskBackgroundWait | null {
   return buildBackgroundWaitSnapshot({
     since,
     canCompleteNow,
-    tasks: ledger.list().map((entry) => ({
-      taskId: entry.taskId,
-      label: backgroundTaskLabel(entry),
-      ...(entry.kind ? { kind: entry.kind } : {}),
-      ...(entry.toolName ? { toolName: entry.toolName } : {}),
-      ...(entry.command ? { command: entry.command } : {}),
-      startedAt: entry.startedAt ?? since,
-      lastActivityAt: entry.lastActivityAt ?? since,
-      ...(entry.outputBytes !== undefined ? { outputBytes: entry.outputBytes } : {}),
-      ...(entry.cancellable !== undefined ? { cancellable: entry.cancellable } : {}),
-      ...(entry.outputPath ? { outputPath: entry.outputPath } : {})
-    }))
+    ...(opts?.progress ? { progress: opts.progress } : {}),
+    tasks: ledger.list().map((entry) => {
+      const liveness = opts?.taskLiveness?.[entry.taskId]
+      return {
+        taskId: entry.taskId,
+        label: backgroundTaskLabel(entry),
+        ...(entry.kind ? { kind: entry.kind } : {}),
+        ...(entry.toolName ? { toolName: entry.toolName } : {}),
+        ...(entry.command ? { command: entry.command } : {}),
+        startedAt: entry.startedAt ?? since,
+        lastActivityAt: entry.lastActivityAt ?? since,
+        ...(entry.outputBytes !== undefined ? { outputBytes: entry.outputBytes } : {}),
+        ...(entry.cancellable !== undefined ? { cancellable: entry.cancellable } : {}),
+        ...(entry.outputPath ? { outputPath: entry.outputPath } : {}),
+        ...(liveness ? { liveness } : {})
+      }
+    })
   })
 }
 

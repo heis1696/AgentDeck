@@ -1,6 +1,6 @@
 import type { CancelHandle, MonitorClock } from './monitor-clock'
 import { Monitor, isTerminalOutcome, monitorDeadlines, normalizeBudgets, type MonitorDeliveryReceipt, type MonitorEnd, type MonitorSnapshot, type MonitorState, type StrategyEffect } from './monitor'
-import type { MonitorEvidenceKind, MonitorIdentity, MonitorKind, MonitorReasonCode, MonitorSignal, MonitorSignalKind, MonitorSignalPort, MonitorTargetOutcome, MonitorTargetRef } from './monitor-signal'
+import type { MonitorEvidenceKind, MonitorIdentity, MonitorKind, MonitorLiveness, MonitorProgress, MonitorReasonCode, MonitorSignal, MonitorSignalKind, MonitorSignalPort, MonitorTargetOutcome, MonitorTargetRef } from './monitor-signal'
 import { builtInStrategies, type MonitorClassification, type MonitorStrategy } from './strategies'
 
 export type MonitorMode = 'off' | 'shadow' | 'enforce'
@@ -8,7 +8,7 @@ export interface MonitorModeConfig { default: MonitorMode; kinds?: Partial<Recor
 export interface MonitorTraceEntry { seq: number; at: { monotonic: number; wall: number }; monitorId: string; kind: MonitorKind; type: 'opened' | 'signal' | 'liveness' | 'progress' | 'ended' | 'would-end' | 'verdict' | 'error'; detail?: string }
 export interface TraceSink { write(entry: MonitorTraceEntry): void }
 export interface MonitorHandle { monitorId: string; ended: Promise<MonitorEnd>; snapshot(): MonitorSnapshot; release(reasonCode: MonitorReasonCode): void; pause(): void; resume(): void }
-export interface MonitorOpenOptions { kind: MonitorKind; identity: MonitorIdentity; target: MonitorTargetRef; ownerToken?: string; authority?: 'owner' | 'observer'; waitsOn?: string; deliveryObligation?: boolean; deferInitialBudgets?: boolean; budgets?: MonitorBudgets; strategy?: MonitorStrategy; read?: () => unknown; onEnded?: (end: MonitorEnd, handle: MonitorHandle) => void; onHeartbeat?: (snap: MonitorSnapshot) => void }
+export interface MonitorOpenOptions { kind: MonitorKind; identity: MonitorIdentity; target: MonitorTargetRef; ownerToken?: string; authority?: 'owner' | 'observer'; waitsOn?: string; deliveryObligation?: boolean; deferInitialBudgets?: boolean; budgets?: MonitorBudgets; strategy?: MonitorStrategy; read?: () => unknown; onEnded?: (end: MonitorEnd, handle: MonitorHandle) => void; onHeartbeat?: (snap: MonitorSnapshot) => void; onStateChange?: (snap: MonitorSnapshot, prev: { liveness: MonitorLiveness; progress: MonitorProgress }) => void }
 /** 按身份与目标定位一条记录：目标终态、释放这类写操作必须给出完整目标键，不能只凭 taskId / runId 写给一次运行里的所有监测 */
 export interface MonitorTargetKey { identity: MonitorIdentity; target: MonitorTargetRef }
 export interface MonitorManagerOptions {
@@ -34,6 +34,7 @@ interface Entry {
   read?: MonitorOpenOptions['read']
   onEnded?: MonitorOpenOptions['onEnded']
   onHeartbeat?: MonitorOpenOptions['onHeartbeat']
+  onStateChange?: MonitorOpenOptions['onStateChange']
   resolve: (end: MonitorEnd) => void
   handle: MonitorHandle
   backgroundStatusFingerprint?: string
@@ -94,6 +95,8 @@ export class MonitorManager {
     this.port = { deliver: (signal) => { try { this.deliver(signal) } catch (error) { this.error(error) } } }
   }
   modeFor(kind: MonitorKind): MonitorMode { return this.mode.kinds?.[kind] ?? this.mode.default }
+  /** 暴露只读单调时钟供宿主协调器与内核共享单一单调时间域（R11 / §14.2） */
+  monotonicNow(): number { return this.clock.monotonicNow() }
   setMode(mode: MonitorModeConfig): void {
     const owners: TargetKey[] = []
     for (const entry of this.entries.values()) {
@@ -169,7 +172,7 @@ export class MonitorManager {
     const handle: MonitorHandle = { monitorId: id, ended, snapshot: () => monitor.snapshot(), release: (reason) => this.release(id, reason), pause: () => this.pause(id), resume: () => this.resume(id) }
     // H3-R：shadow 下创建的记录不保留任何业务回调/采样闭包，且永久锁定在纯观察态（openedMode='shadow'），绝不因后续升权执行业务副作用
     const isShadow = mode === 'shadow'
-    const entry: Entry = { monitor, mode, openedMode: mode, openedAuthoritative: mode === 'enforce' && authority === 'owner', deferInitialBudgets: options.deferInitialBudgets === true, strategy, read: isShadow ? undefined : options.read, onEnded: isShadow ? undefined : options.onEnded, onHeartbeat: isShadow ? undefined : options.onHeartbeat, resolve, handle, wouldEndKeys: new Set(), version: 0, evaluatedVersion: -1, evaluatedAt: -Infinity, evaluating: false }
+    const entry: Entry = { monitor, mode, openedMode: mode, openedAuthoritative: mode === 'enforce' && authority === 'owner', deferInitialBudgets: options.deferInitialBudgets === true, strategy, read: isShadow ? undefined : options.read, onEnded: isShadow ? undefined : options.onEnded, onHeartbeat: isShadow ? undefined : options.onHeartbeat, onStateChange: isShadow ? undefined : options.onStateChange, resolve, handle, wouldEndKeys: new Set(), version: 0, evaluatedVersion: -1, evaluatedAt: -Infinity, evaluating: false }
     this.entries.set(id, entry)
     this.write(entry, 'opened')
     if (mode === 'enforce') { this.runEvaluation(entry, { isEntry: true }); this.reschedule() }
@@ -233,7 +236,10 @@ export class MonitorManager {
       else if (signal.control === 'release' && signal.releaseReason && releaseReasons.includes(signal.releaseReason)) this.release(state.monitorId, signal.releaseReason)
       // 运行归属换手：本宿主不再是归属持有者，监测随调用方失活而结束（没有归属的宿主只能观察，不能裁决）
       else if (signal.control === 'owner-changed') this.finish(entry, 'inactive', 'caller-inactive', 'ownership')
-      else if (signal.control === 'wake' && !this.checkPriority(entry)) this.finish(entry, 'woken', 'wake-condition', 'caller')
+      else if (signal.control === 'wake' && !this.checkPriority(entry)) {
+        const wakeReason = signal.detail === 'manual-complete' ? 'manual-complete' : 'wake-condition'
+        this.finish(entry, 'woken', wakeReason, 'caller')
+      }
       return
     }
     if (signal.kind === 'verdict') {
@@ -253,11 +259,20 @@ export class MonitorManager {
     // 任何出口的终态与唤醒都过同一套优先级（调用方失活、采样到的终态优先），不只限 terminal 信号
     if (effect && signal.kind !== 'terminal' && (effect.terminal || effect.wake) && this.checkPriority(entry)) return
     const wasDead = state.liveness === 'dead'
+    const prevLiveness = state.liveness
+    const prevProgress = state.progress
     if (!effect || entry.monitor.apply(effect, now) === 'ignored') state.signalsIgnored++
     else {
       state.signalsAccepted++
       if (effect.terminal && isTerminalOutcome(effect.terminal.outcome)) this.finish(entry, 'settled', settledReason(effect.terminal.outcome, wasDead), 'target')
       else if (effect.wake) this.finish(entry, 'woken', effect.wake, 'caller')
+      else if (entry.mode === 'enforce' && (state.liveness !== prevLiveness || state.progress !== prevProgress)) {
+        if (state.liveness !== prevLiveness) this.write(entry, 'liveness', state.liveness)
+        if (state.progress !== prevProgress) this.write(entry, 'progress', state.progress)
+        if (entry.openedAuthoritative && state.authority === 'owner' && !this.disposed) {
+          try { entry.onStateChange?.(entry.monitor.snapshot(), { liveness: prevLiveness, progress: prevProgress }) } catch (error) { this.error(error) }
+        }
+      }
     }
     if (entry.mode === 'enforce') this.reschedule()
   }
@@ -284,6 +299,17 @@ export class MonitorManager {
     this.touch(entry)
     this.finish(entry, 'settled', settledReason(outcome, wasDead), 'target')
   }
+  /** 多任务后台等待等策略按独立任务 TTL/终态撤销产出当前权威聚合态时，在冻结 MonitorEnd 前同步收敛 state，绝不篡改 lastEvidenceAt */
+  private syncAuthoritativeState(state: MonitorState, classification: MonitorClassification): void {
+    if (!classification.authoritativeState) return
+    if (classification.targetOutcome === 'running') state.targetOutcome = 'running'
+    else if (classification.targetOutcome === 'unknown' && state.targetOutcome === 'running') state.targetOutcome = 'unknown'
+    if (state.liveness !== 'dead') {
+      if (classification.liveness === 'dead') state.liveness = 'dead'
+      else if (classification.liveness === 'unknown') state.liveness = 'unknown'
+      else if (classification.liveness === 'alive') state.liveness = 'alive'
+    }
+  }
   /** 同一次求值的优先级（R11 前两档）：调用方失活 → 目标终态；返回 true 表示已按更高优先级结束。
    *  绝不赋予通用 checkPriority 匿名终态归因能力（H1-R）：已绑定 target.runId 时非 lost 终态必须携带匹配的 targetRunId，否则按 superseded 收口 */
   private checkPriority(entry: Entry): boolean {
@@ -291,6 +317,7 @@ export class MonitorManager {
     try {
       const classification = entry.strategy.classify(entry.read?.(), entry.monitor.snapshot())
       if (this.disposed || entry.monitor.state.lifecycle !== 'open') return true
+      this.syncAuthoritativeState(entry.monitor.state, classification)
       if (classification.inactive) { this.finish(entry, 'inactive', 'caller-inactive', 'ownership'); return true }
       if (classification.terminal && classification.targetOutcome !== undefined && isTerminalOutcome(classification.targetOutcome)) {
         const boundRunId = entry.monitor.state.target.runId
@@ -333,7 +360,7 @@ export class MonitorManager {
       try { entry.onEnded?.(ended.end, entry.handle) } catch (error) { this.error(error) }
     }
     // 结束后不再持有业务闭包；迟到终态只落在记录上
-    entry.read = entry.onEnded = entry.onHeartbeat = undefined
+    entry.read = entry.onEnded = entry.onHeartbeat = entry.onStateChange = undefined
   }
   /** 管理器裁决（总上限 / 空转 / 未知预算）：没有运行归属的观察记录只记「本该裁决」的预测并继续观察，
    *  不被裁决结束（R9/I12：没有运行归属的宿主只能观察，不能裁决） */
@@ -401,13 +428,23 @@ export class MonitorManager {
       return
     }
     if (classification.wake) { this.finish(entry, 'woken', classification.wake, 'caller'); return }
-    if (classification.targetOutcome === 'running') state.targetOutcome = 'running'
+    const prevLiveness = state.liveness
+    const prevProgress = state.progress
+    if (classification.authoritativeState) {
+      this.syncAuthoritativeState(state, classification)
+    } else {
+      if (classification.targetOutcome === 'running') state.targetOutcome = 'running'
+      else if (classification.targetOutcome === 'unknown' && state.targetOutcome === 'running') state.targetOutcome = 'unknown'
+    }
     // 求值与调度用同一份有效预算（策略按存活状态筛选）；存活状态变化后立即刷新预算
     let budgets = entry.strategy.budgets(entry.monitor.snapshot())
-    if (state.liveness !== 'dead') {
+    if (!classification.authoritativeState && state.liveness !== 'dead') {
       if (classification.liveness === 'dead') state.liveness = 'dead'
       else if (classification.liveness === 'alive') { state.liveness = 'alive'; state.lastEvidenceAt = now }
-      else if (state.liveness === 'alive' && budgets.evidenceTtlMs !== undefined && now >= (state.lastEvidenceAt ?? state.startedAt) + Math.max(1, budgets.evidenceTtlMs)) state.liveness = 'unknown'
+      else if (state.liveness === 'alive' && budgets.evidenceTtlMs !== undefined && now >= (state.lastEvidenceAt ?? state.startedAt) + Math.max(1, budgets.evidenceTtlMs)) {
+        state.liveness = 'unknown'
+        if (state.targetOutcome === 'running') state.targetOutcome = 'unknown'
+      }
     }
     if (options?.isEntry && entry.deferInitialBudgets) {
       if (this.signature(entry) !== before) this.touch(entry)
@@ -422,6 +459,13 @@ export class MonitorManager {
     if (budgets.totalMs !== undefined && now >= state.startedAt + Math.max(0, budgets.totalMs)) { this.verdict(entry, 'capped', 'total-cap'); if (this.ended(entry)) return }
     if (state.liveness === 'dead' && budgets.idleMs !== undefined && now >= Math.max(state.idleDeadline ?? -Infinity, evidenceAt + Math.max(0, budgets.idleMs))) { this.verdict(entry, 'idle-expired', 'idle-budget'); if (this.ended(entry)) return }
     if (state.liveness === 'unknown' && budgets.unknownMs !== undefined && now >= Math.max(state.idleDeadline ?? -Infinity, evidenceAt + Math.max(0, budgets.unknownMs))) { this.verdict(entry, 'idle-expired', 'unknown-budget'); if (this.ended(entry)) return }
+    if (state.liveness !== prevLiveness || state.progress !== prevProgress) {
+      if (state.liveness !== prevLiveness) this.write(entry, 'liveness', state.liveness)
+      if (state.progress !== prevProgress) this.write(entry, 'progress', state.progress)
+      if (entry.openedAuthoritative && state.authority === 'owner' && entry.mode === 'enforce' && !this.disposed) {
+        try { entry.onStateChange?.(entry.monitor.snapshot(), { liveness: prevLiveness, progress: prevProgress }) } catch (error) { this.error(error) }
+      }
+    }
     if (budgets.heartbeatMs !== undefined && now >= Math.max(state.startedAt, state.lastReportedAt ?? state.startedAt) + Math.max(1, budgets.heartbeatMs)) {
       state.lastReportedAt = now
       if (entry.openedAuthoritative && state.authority === 'owner' && entry.mode === 'enforce' && !this.disposed) { try { entry.onHeartbeat?.(entry.monitor.snapshot()) } catch (error) { this.error(error) } }
