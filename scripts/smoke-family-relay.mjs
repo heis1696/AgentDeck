@@ -4,7 +4,7 @@
 //   2. FamilyNoteStore 全权限矩阵（用户锁、队长改删、队员只读、30 条上限、Fork 拷贝隔离、孤儿回收、
 //      跨进程双实例一致性、深层后代/会议家族回收保护）；
 //   3. 接力显式收官（MCP 工具动态裁剪+二次强校验、Prompt <relay-conclusion> 解析/防复述/剥离、
-//      接力优先忽略收官、followUp/retry 清旧收官、原始总任务坐标注入）；
+//      接力优先忽略收官、followUp 保留 all_done / 清非完工态 / 接力清除、retry 清旧收官、原始总任务坐标注入）；
 //   4. 家族备注注入与运行中版本热更新（首条全量注入、只读角色无写工具、followUp/sendTurn 增量、自写不回灌）。
 import fs from 'node:fs'
 import os from 'node:os'
@@ -420,7 +420,8 @@ function makeScriptedBackend(queues, firstPrompts, sends, promptRules) {
         async send(content, nextTurn) {
           if (!sends.has(taskId)) sends.set(taskId, [])
           sends.get(taskId).push(content)
-          const t = q.length > 1 ? q.shift() : q[0]
+          const activeQ = queues.get(taskId) ?? q
+          const t = activeQ.length > 1 ? activeQ.shift() : activeQ[0]
           setTimeout(() => {
             events.onEvent({ ts: Date.now(), kind: 'final', text: t }, nextTurn)
             events.onTurnEnd({ response: t, ok: true }, nextTurn)
@@ -508,23 +509,61 @@ runner.attachContinue(({ sourceTaskId, issueId, brief, start }) => {
   check(store.readEvents(successorOf2.id).some((e) => e.text?.startsWith('✅ 阶段接力收官：全部施工完成')), '时间线：✅ 全部施工完成事件')
   check(firstPrompts.get(successorOf2.id).includes('第 4 棒') && firstPrompts.get(successorOf2.id).includes('前序各棒：▶ 阶段2：主体'), '坐标块：第 4 棒前序各棒链')
 
-  // 6d. followUp 清旧收官 + 运行中备注热同步（增量块）
+  // 6d. followUp 保留已完工收官（all_done）+ 运行中备注热同步（增量块）+ 新收官覆盖 / 接力清除 / 非完工态清旧
   notes.add('iss_R', '新约定：验收报告统一落 docs/acceptance.md', user)
   const fu = await runner.followUp(successorOf2.id, '再复核一下验收清单', { collectFinal: true })
   check(fu.ok && fu.finalText?.includes('复核完成'), 'followUp：成功返回')
-  check(store.get(successorOf2.id).relayConclusion === undefined, 'followUp 新运行：清掉旧收官声明')
+  const afterFu = store.get(successorOf2.id).relayConclusion
+  check(
+    afterFu?.status === 'all_done'
+      && afterFu.summary === done3.relayConclusion?.summary
+      && afterFu.completedPhases?.length === 4
+      && afterFu.declaredAt === done3.relayConclusion?.declaredAt,
+    'followUp 新运行：已完工（all_done）追问完成后保留原收官报告'
+  )
   const fuSend = (sends.get(successorOf2.id) ?? []).at(-1) ?? ''
   check(fuSend.includes('【家族临时备注已更新') && fuSend.includes('验收报告统一落 docs/acceptance.md'), '热同步：followUp 消息附带备注增量块')
   const fu2 = await runner.followUp(successorOf2.id, '继续', { collectFinal: true })
   const fu2Send = (sends.get(successorOf2.id) ?? []).at(-1) ?? ''
   check(fu2.ok && !fu2Send.includes('家族临时备注已更新'), '版本未变：不再重复附带增量块')
+  check(store.get(successorOf2.id).relayConclusion?.status === 'all_done', '多次追问后仍保持 all_done 收官态')
 
-  // 6e. 启动清旧收官（重跑路径：带旧收官声明的任务重新入队）
-  const stale = store.create({ title: '重跑清旧', prompt: '重跑验收', workdir: '', backend: 'fake', agentId: 'L', issueId: 'iss_R', continuesFrom: successorOf2.id, trigger: 'handoff', relayConclusion: { status: 'paused', summary: '旧收官', declaredAt: Date.now(), source: 'prompt' } })
+  // 6d'. all_done 追问显式覆盖为 blocked → 再追问排障无收官时清旧（防残留旧受阻）
+  queues.set(successorOf2.id, [
+    '发现遗漏项，需排查。<relay-conclusion status="blocked" remaining="补测">发现回归阻塞，需先修复</relay-conclusion>',
+    '已修复完毕。'
+  ])
+  const fuBlock = await runner.followUp(successorOf2.id, '检查边界情况', { collectFinal: true })
+  check(fuBlock.ok && store.get(successorOf2.id).relayConclusion?.status === 'blocked', 'all_done 追问显式新收官：覆盖为 blocked')
+  const fuUnblock = await runner.followUp(successorOf2.id, '已补凭据请继续', { collectFinal: true })
+  check(fuUnblock.ok && store.get(successorOf2.id).relayConclusion === undefined, '非完工态（blocked）追问：清除旧受阻收官')
+
+  // 6d''. 非完工态（paused）追问清旧
+  queues.set(succ1.id, ['收到确认。'])
+  const fuPaused = await runner.followUp(succ1.id, '确认方案 A', { collectFinal: true })
+  check(fuPaused.ok && store.get(succ1.id).relayConclusion === undefined, '非完工态（paused）追问：清除旧暂止收官')
+
+  // 6d'''. all_done 后追问重新发起阶段接力 → 接力优先同步清除本棒旧 all_done 收官
+  promptRules.delete('阶段4：回归验收新增收尾项')
+  promptRules.set('阶段5：追问追加的扩展阶段', ['阶段5 全部完成。<relay-conclusion status="all_done" completed="阶段1;阶段2;阶段3;阶段4;阶段5">五阶段全部完工</relay-conclusion>'])
+  queues.set(successorOf2.id, [
+    '补齐验收。<relay-conclusion status="all_done" completed="阶段1;阶段2;阶段3;阶段4">四阶段重新收官</relay-conclusion>',
+    '需要扩出新阶段。<continue start="auto">阶段5：追问追加的扩展阶段（阶段1~4 已完成）</continue>'
+  ])
+  const fuReDone = await runner.followUp(successorOf2.id, '确认收官', { collectFinal: true })
+  check(fuReDone.ok && store.get(successorOf2.id).relayConclusion?.status === 'all_done', '前置：重新落盘 all_done')
+  const fuHandoff = await runner.followUp(successorOf2.id, '再加一个阶段 5 并接力', { collectFinal: true })
+  const stage5 = store.list().find((t) => t.continuesFrom === successorOf2.id)
+  check(fuHandoff.ok && !!stage5 && store.get(successorOf2.id).relayConclusion === undefined, 'all_done 追问重新接力：同步清除本棒旧 all_done 收官')
+  await waitForStatus(store, stage5.id, ['done'])
+  check(store.get(stage5.id).relayConclusion?.status === 'all_done', '新接力棒（阶段5）正常独立收官')
+
+  // 6e. 启动清旧收官（重跑路径：带旧收官声明的任务重新入队，含 all_done 亦须清除）
+  const stale = store.create({ title: '重跑清旧', prompt: '重跑验收', workdir: '', backend: 'fake', agentId: 'L', issueId: 'iss_R', continuesFrom: stage5.id, trigger: 'handoff', relayConclusion: { status: 'all_done', summary: '旧完工收官', declaredAt: Date.now(), source: 'prompt' } })
   queues.set(stale.id, ['重跑完成。'])
   runner.enqueue(store.get(stale.id))
   await waitForStatus(store, stale.id, ['done'])
-  check(store.get(stale.id).relayConclusion === undefined, 'launch 新运行：清掉带入的旧收官')
+  check(store.get(stale.id).relayConclusion === undefined, 'launch 新运行（重跑）：清掉带入的旧 all_done 收官')
 
   // 6f. 会议查表归族（attachMeetingsLookup → resolveTaskFamilyMeta）
   const council = store.create({ title: '会诊成员：红队', prompt: '只读研判', workdir: '', backend: 'fake', agentId: 'L', suppressIssue: true, meetingId: 'mt_9', council: { councilId: 'c_1', memberId: 'mem1', memberName: '红队', rolePrompt: '挑刺' } })
@@ -618,14 +657,16 @@ console.log('7. Runner 端到端（MCP 模式）：')
   check(!!selfNote && selfNote.authorType === 'leader' && selfNote.authorName === 'McpBoss' && selfNote.stageLabel === '第 2 棒' && selfNote.sourceTaskId === mSucc.id, 'MCP 备注写入：作者/棒次/来源任务元信息齐')
   check(mcpStore.readEvents(mSucc.id).some((e) => e.type === 'agentdeck.action' && e.data?.action?.kind === 'family_note' && e.data.action.op === 'add'), 'MCP 备注写入：family_note 协议动作留痕')
 
-  // 自写不回灌：followUp 的消息不得给自己回灌刚写入的备注；外部新增才触发增量
+  // 自写不回灌：followUp 的消息不得给自己回灌刚写入的备注；外部新增才触发增量；all_done 收官跨越追问保留
   const fuM = await mcpRunner.followUp(mSucc.id, 'MCP 追问一句', { collectFinal: true })
   const fuMSend = (captured.sends.get(mSucc.id) ?? []).at(-1) ?? ''
   check(fuM.ok && !fuMSend.includes('后继棒经 MCP 写入的临时约定'), '自写不回灌：MCP 刚写入的备注不进下轮增量')
+  check(mcpStore.get(mSucc.id).relayConclusion?.status === 'all_done' && mcpStore.get(mSucc.id).relayConclusion.source === 'mcp', 'MCP followUp：已完工（all_done）追问后仍保留收官报告')
   mcpNotes.add('iss_MR', '用户随后外部追加的备注', user)
   const fuM2 = await mcpRunner.followUp(mSucc.id, 'MCP 再问一句', { collectFinal: true })
   const fuM2Send = (captured.sends.get(mSucc.id) ?? []).at(-1) ?? ''
   check(fuM2.ok && fuM2Send.includes('用户随后外部追加的备注') && fuM2Send.includes('家族临时备注已更新'), '外部新增：下轮 followUp 附带增量块')
+  check(mcpStore.get(mSucc.id).relayConclusion?.status === 'all_done', 'MCP 再次 followUp：仍保留 all_done 收官报告')
   check(captured.prompts.get(mSucc.id)?.prompt.includes('MCP 家族既有备注：禁止直推 main'), 'MCP 首条消息：家族备注全量注入')
 
   // 委派子单：只读（角色权限矩阵在 runner 侧的真实计算）
