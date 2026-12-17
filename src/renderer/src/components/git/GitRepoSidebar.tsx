@@ -101,7 +101,7 @@ export function GitRepoSidebar({ status, items, active, onReview, onRequestDismi
     ]
     if (item.branch) menuItems.push({ label: '复制分支名', action: () => void navigator.clipboard.writeText(item.branch).catch(showError) })
     if (typeof api.dismissIntegration === 'function' && onRequestDismiss) {
-      const showDismiss = !archived || item.mode !== 'dismissed'
+      const showDismiss = !archived || (item.mode !== 'dismissed' && item.archiveReason !== 'orphan')
       const showCleanup = archived && canCleanup
       if (showDismiss || showCleanup) menuItems.push({ divider: true })
       if (showDismiss) {

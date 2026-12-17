@@ -22,14 +22,16 @@ export function GitDismissDialog({ item, status, defaultCleanup = false, onClose
   })
 
   const archived = isArchivedIntegrationItem(item)
+  const isOrphan = item.archiveReason === 'orphan'
   const hasWorktree = Boolean(item.worktreePath)
   const isAutoTaskBranch = Boolean(item.branch) && item.branch.startsWith('agentdeck/task-')
   const canCleanupTarget = hasWorktree || isAutoTaskBranch
   const isCurrentBranch = Boolean(item.branch) && !status?.detached && status?.branch === item.branch
   const branchOnlyBlocked = isCurrentBranch && !hasWorktree
 
-  const [cleanup, setCleanup] = useState(() => canCleanupTarget && !branchOnlyBlocked && Boolean(defaultCleanup))
+  const [cleanup, setCleanup] = useState(() => canCleanupTarget && !branchOnlyBlocked && (Boolean(defaultCleanup) || isOrphan))
   const effectiveCleanup = canCleanupTarget && !branchOnlyBlocked ? cleanup : false
+  const submitDisabled = isOrphan && !effectiveCleanup
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -93,7 +95,7 @@ export function GitDismissDialog({ item, status, defaultCleanup = false, onClose
           </div>
           <div className="gw-modal-foot">
             <button type="button" className="gw-btn gw-btn-ghost" onClick={onClose}>取消</button>
-            <button type="submit" className="gw-btn gw-btn-primary">{confirmText}</button>
+            <button type="submit" className="gw-btn gw-btn-primary" disabled={submitDisabled}>{confirmText}</button>
           </div>
         </form>
       </div>
