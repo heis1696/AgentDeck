@@ -1146,7 +1146,7 @@ function buildResponseGroups(
  * - 回合窗口化：只渲染最近 WINDOW_STEP 个回合；.turn 带 data-turn-idx（全局索引），
  *   宿主 activeNav 判定以它为准；跳到未渲染回合先扩窗再走宿主 onNavigate。
  */
-export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns, detachedMonitors, activeNav, following, onFollowLatest, onNavigate, onRewind, logRef, onScroll, dockRootId, snapshotOnly = false, contextLabel, childTasks, consults, pinnedSplitId, onFocusNode, onPinSplit, onPinConsultSplit }: { task: Task; agentName?: string; turns: Turn[]; detachedMonitors?: readonly DetachedMonitorGroup[]; activeNav: number; following: boolean; onFollowLatest: () => void; onNavigate: (index: number) => void; onRewind: (index: number) => void; logRef: RefObject<HTMLDivElement>; onScroll: () => void; dockRootId?: string; snapshotOnly?: boolean; contextLabel?: string; childTasks?: readonly Task[]; consults?: readonly ConsultRecord[]; pinnedSplitId?: string | null; onFocusNode?: (nodeId: string) => void; onPinSplit?: (taskId: string, title: string) => void; onPinConsultSplit?: (consultId: string, parentTaskId: string, title: string) => void }) {
+export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns, detachedMonitors, activeNav, following, onFollowLatest, onNavigate, onRewind, logRef, onScroll, dockRootId, snapshotOnly = false, snapshotStatus, contextLabel, childTasks, consults, pinnedSplitId, onFocusNode, onPinSplit, onPinConsultSplit }: { task: Task; agentName?: string; turns: Turn[]; detachedMonitors?: readonly DetachedMonitorGroup[]; activeNav: number; following: boolean; onFollowLatest: () => void; onNavigate: (index: number) => void; onRewind: (index: number) => void; logRef: RefObject<HTMLDivElement>; onScroll: () => void; dockRootId?: string; snapshotOnly?: boolean; snapshotStatus?: Task['status']; contextLabel?: string; childTasks?: readonly Task[]; consults?: readonly ConsultRecord[]; pinnedSplitId?: string | null; onFocusNode?: (nodeId: string) => void; onPinSplit?: (taskId: string, title: string) => void; onPinConsultSplit?: (consultId: string, parentTaskId: string, title: string) => void }) {
   const active = !snapshotOnly && task.status === 'running'
   const [visibleCount, setVisibleCount] = useState(WINDOW_STEP)
   const firstVisible = Math.max(0, turns.length - visibleCount)
@@ -1275,8 +1275,10 @@ export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns,
 
   const hasLiveBackgroundWait = !snapshotOnly && Boolean(task.backgroundWait?.tasks?.length && task.backgroundWait.phase !== 'orphaned')
   const hasPendingQuestion = !snapshotOnly && task.pendingQuestion?.status === 'pending'
-  const isTerminalFailure = !snapshotOnly && (task.status === 'failed' || task.status === 'cancelled')
-  const lastGroupCanSettle = !active && (snapshotOnly || task.status !== 'queued') && !hasLiveBackgroundWait && !hasPendingQuestion && !isTerminalFailure
+  const effectiveStatus = snapshotOnly ? snapshotStatus : task.status
+  const isTerminalFailure = effectiveStatus === 'failed' || effectiveStatus === 'cancelled'
+  const snapshotInFlight = snapshotOnly && (snapshotStatus === 'running' || snapshotStatus === 'queued')
+  const lastGroupCanSettle = !active && !snapshotInFlight && (snapshotOnly || task.status !== 'queued') && !hasLiveBackgroundWait && !hasPendingQuestion && !isTerminalFailure
 
   const renderedGroups = useMemo(() => {
     const bounds = buildResponseGroups(turns, firstVisible, postTurnDetached)
