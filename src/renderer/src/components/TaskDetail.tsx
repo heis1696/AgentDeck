@@ -421,13 +421,13 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   }, [focusedNode?.kind, focusedNode?.taskId, rootTask, tasks])
 
   // 接力链定位：activeRelayIndex = 当前根任务在链中的棒次；顶栏胶囊仅多棒时显示，
-  // 链尾收官横幅仅「最后一棒 + 根任务已完结」时显示（未申报收官也以兜底态呈现）。
+  // 链尾收官横幅仅「最后一棒 + 根任务已完结 + 非选项栏等待中」时显示（未申报收官也以兜底态呈现）。
   const activeRelayIndex = useMemo(() => relays.findIndex((entry) => entry.task.id === rootId), [relays, rootId])
   const relayStage = Math.max(activeRelayIndex + 1, 1)
   const isLastRelay = relays.length > 0 && activeRelayIndex === relays.length - 1
   const relayConclusion = rootTask.relayConclusion
   const showRelayPill = relays.length > 1 && focusedNodeId === rootId
-  const showRelayEndBanner = focusedNodeId === rootId && relays.length > 1 && isLastRelay && rootTask.status === 'done'
+  const showRelayEndBanner = focusedNodeId === rootId && relays.length > 1 && isLastRelay && rootTask.status === 'done' && rootTask.pendingQuestion?.status !== 'pending'
 
   const childTasksOfFocused = useMemo(
     () => tasks.filter((t) => t.parentTaskId === focusedTask.id),

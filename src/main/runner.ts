@@ -4423,6 +4423,11 @@ export class TaskRunner {
       if (discarded || promptTagSeen) {
         this.note(taskId, '同回合已登记阶段接力，收官申报以接力为准忽略', expected)
       }
+      // 本回合已通过阶段接力延续链路：若此前保留着已完工收官（如 all_done 后追问又扩出新阶段），同步清除旧收官
+      const current = this.store.get(taskId)
+      if (current?.relayConclusion) {
+        this.store.updateIf(taskId, expected, { relayConclusion: undefined })
+      }
       return stripPromptTag()
     }
     // 收官语义只存在于顶层接力后继棒：委派子单生命周期归委派循环，首棒没有「整单收官」可言
@@ -5496,6 +5501,10 @@ export class TaskRunner {
           return { ok: false, error: error instanceof Error ? error.message : String(error) }
         }
         this.recordUser(taskId, message)
+        if (task.relayConclusion) {
+          this.store.updateIf(taskId, { status: task.status, runId: task.runId, executionOwner: task.executionOwner }, { relayConclusion: undefined })
+          this.pushTask(taskId)
+        }
         const started = prepareManualTaskStart(this.store, existing.id)
         if (started) this.enqueue(started)
         return { ok: true, ...(opts?.collectFinal ? { finalText: '阶段接力后继已存在，未重复创建。' } : {}) }
@@ -5542,8 +5551,10 @@ export class TaskRunner {
         endedAt: undefined,
         error: undefined,
         failure: undefined,
-        // 新跑清旧收官：追问开启新运行前抹掉旧收官声明，防旧结论冒充本次交付
-        ...(task.relayConclusion ? { relayConclusion: undefined } : {}),
+        // 仅非完工收官（paused / blocked）在追问启动时清旧，避免排障或确认后残留旧暂止/受阻状态；
+        // 已声明全部完工（all_done）的最终阶段追问保留收官结论，防止追问完成后回退为「未声明是否完工」
+        //（若追问回合实际重新发起阶段接力，由 settleRelayConclusion 的 handedOff 分支清除；若重新申报收官则直接覆盖）。
+        ...(task.relayConclusion && task.relayConclusion.status !== 'all_done' ? { relayConclusion: undefined } : {}),
         // 防御性清残留后台等待态（配合 cancel 清理，避免立即发送后残留上一回合横幅）
         ...(task.backgroundWait ? { backgroundWait: undefined } : {}),
         // 防御性清残留挂起态（正常收尾 / 异常退出都不得带入新回合）
