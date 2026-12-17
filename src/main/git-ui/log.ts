@@ -172,7 +172,7 @@ export async function getLog(ctx: RepoContext, input: GitLogRequest): Promise<Gi
     while (matches.length <= limit) {
       const args = [
         '-c', 'core.quotePath=false',
-        'log', '--topo-order', '--decorate=full',
+        'log', '--date-order', '--decorate=full', // 按提交时间排序（各分支按时间交错），同时保证子先于父
         ...(followRenames ? ['--follow'] : []),
         ...(trackFile ? ['--name-status', '-z'] : []),
         `--format=${FORMAT}%x00${query ? '%b' : ''}%x00`,
