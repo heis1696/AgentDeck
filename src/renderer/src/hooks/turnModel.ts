@@ -13,8 +13,56 @@ import { codeRangeAt, collectCodeRanges } from '../utils/markdownCodeRanges'
 export type TurnItem =
   | { type: 'text'; text: string; closed: boolean }
   | { type: 'final'; text: string }
-  | { type: 'work'; work: TaskEvent[] }
+  | { type: 'work'; work: TaskEvent[]; monitors?: MonitorTimelineGroup[] }
   | { type: 'action'; action: ProtocolActionData; seq: number; ts: number }
+
+export type WorkLogEntry =
+  | { kind: 'event'; event: TaskEvent }
+  | { kind: 'monitor'; group: MonitorTimelineGroup }
+
+/** 将单个 work 块内的普通事件与监测组按真实发生顺序（event.seq vs group.firstSeq）稳定归并 */
+export function mergeWorkLogEntries(
+  work: readonly TaskEvent[],
+  monitors?: readonly MonitorTimelineGroup[]
+): WorkLogEntry[] {
+  if (!monitors || monitors.length === 0) {
+    return work.map((event) => ({ kind: 'event' as const, event }))
+  }
+  const result: WorkLogEntry[] = []
+  let workIndex = 0
+  let monitorIndex = 0
+  while (workIndex < work.length && monitorIndex < monitors.length) {
+    const event = work[workIndex]
+    const group = monitors[monitorIndex]
+    if (event.seq <= group.firstSeq) {
+      result.push({ kind: 'event', event })
+      workIndex++
+    } else {
+      result.push({ kind: 'monitor', group })
+      monitorIndex++
+    }
+  }
+  while (workIndex < work.length) {
+    result.push({ kind: 'event', event: work[workIndex] })
+    workIndex++
+  }
+  while (monitorIndex < monitors.length) {
+    result.push({ kind: 'monitor', group: monitors[monitorIndex] })
+    monitorIndex++
+  }
+  return result
+}
+
+/** 定位回合内最后一条非空汇报消息（final 或 text）的索引，不存在则返回 -1 */
+export function findLastReportItemIndex(items: readonly TurnItem[]): number {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i]
+    if (item.type === 'final' || item.type === 'text') {
+      if (squashText(item.text)) return i
+    }
+  }
+  return -1
+}
 
 export interface MonitorTimelineEntry {
   seq: number
@@ -241,6 +289,39 @@ function buildTurnsIndexed(
     }
     turn.items.push({ type: 'work', work: [event] })
   }
+  // 将首次归属本回合的监测组按时序挂入对应 work 块：
+  // 紧跟已有 work 块则并入；正在流式生成的开放 text 气泡绝不被监测事件关闭/撕裂，
+  // 优先并入紧邻其前的 work 块，否则在开放 text 正前方插入仅含 monitors 的 work 块；
+  // action 卡片后只有紧邻的「仍有在途工具」的 work 块可收纳，否则在末尾开启新块。
+  const attachMonitorGroup = (turn: Turn, group: MonitorTimelineGroup) => {
+    const last = turn.items[turn.items.length - 1]
+    if (last?.type === 'work') {
+      if (last.monitors) last.monitors.push(group)
+      else last.monitors = [group]
+      return
+    }
+    if (last?.type === 'text' && !last.closed) {
+      const prev = turn.items[turn.items.length - 2]
+      if (prev?.type === 'work') {
+        if (prev.monitors) prev.monitors.push(group)
+        else prev.monitors = [group]
+      } else {
+        turn.items.splice(turn.items.length - 1, 0, { type: 'work', work: [], monitors: [group] })
+      }
+      return
+    }
+    if (last?.type === 'action') {
+      let workIdx = turn.items.length - 1
+      while (workIdx >= 0 && turn.items[workIdx].type === 'action') workIdx--
+      const target = workIdx >= 0 ? turn.items[workIdx] : undefined
+      if (target?.type === 'work' && openToolCount(target.work) > 0) {
+        if (target.monitors) target.monitors.push(group)
+        else target.monitors = [group]
+        return
+      }
+    }
+    turn.items.push({ type: 'work', work: [], monitors: [group] })
+  }
   for (let eventIndex = 0; eventIndex < events.length; eventIndex++) {
     const event = events[eventIndex]
     if (event.kind === 'monitor') {
@@ -261,8 +342,7 @@ function buildTurnsIndexed(
         || detachedOwners.has(monitorId)
         || (ownerTurnIndex !== undefined && ownerTurnIndex !== currentTurnIndex)
 
-      if (current !== null && !current.done && data.reconciled !== true && !ownedByEarlierTurn) {
-        inTurnOwners.set(monitorId, currentTurnIndex)
+      if (current !== null && data.reconciled !== true && !ownedByEarlierTurn) {
         let groupMap = inTurnGroupsByTurn.get(current)
         if (!groupMap) {
           groupMap = new Map<string, MonitorTimelineGroup>()
@@ -270,12 +350,16 @@ function buildTurnsIndexed(
         }
         const existing = groupMap.get(monitorId)
         if (existing) {
+          inTurnOwners.set(monitorId, currentTurnIndex)
           appendMonitorEntry(existing, entry)
         } else {
+          const owner = current
           const group = createMonitorGroup(entry)
           groupMap.set(monitorId, group)
-          if (!current.monitors) current.monitors = [group]
-          else current.monitors.push(group)
+          inTurnOwners.set(monitorId, currentTurnIndex)
+          if (!owner.monitors) owner.monitors = [group]
+          else owner.monitors.push(group)
+          attachMonitorGroup(owner, group)
         }
       } else {
         detachedOwners.add(monitorId)
@@ -542,7 +626,7 @@ const ADDITIVE_USAGE_KEYS = new Set([
   'durationMs', 'duration_ms', 'elapsedMs'
 ])
 
-function mergeTurnUsage(prev: Record<string, unknown> | null, incoming: Record<string, unknown>): Record<string, unknown> {
+export function mergeTurnUsage(prev: Record<string, unknown> | null, incoming: Record<string, unknown>): Record<string, unknown> {
   if (!prev) return incoming
   const next: Record<string, unknown> = { ...prev }
   for (const [key, value] of Object.entries(incoming)) {

@@ -9,6 +9,21 @@ const outfile = path.join(root, 'out', 'smoke-turn-model.cjs')
 const mergeOutfile = path.join(root, 'out', 'smoke-event-merge.cjs')
 const typesOutfile = path.join(root, 'out', 'smoke-shared-types.cjs')
 const workerExecOutfile = path.join(root, 'out', 'smoke-turn-model-worker-exec.cjs')
+const reactStub = {
+  name: 'stub-react',
+  setup(builder) {
+    builder.onResolve({ filter: /^react$/ }, () => ({ path: 'react', namespace: 'react-stub' }))
+    builder.onLoad({ filter: /.*/, namespace: 'react-stub' }, () => ({
+      contents: [
+        'let slot = null;',
+        'export const useRef = (v) => { if (!slot) slot = { current: v }; return slot; };',
+        'export const useMemo = (fn) => fn();',
+        'globalThis.__resetTurnModelReactStub = () => { slot = null; };'
+      ].join('\n'),
+      loader: 'js'
+    }))
+  }
+}
 await build({
   entryPoints: [path.join(root, 'src/renderer/src/hooks/turnModel.ts')],
   outfile,
@@ -16,7 +31,7 @@ await build({
   platform: 'node',
   format: 'cjs',
   target: 'node18',
-  external: ['react']
+  plugins: [reactStub]
 })
 await build({
   entryPoints: [path.join(root, 'src/renderer/src/hooks/eventMerge.ts')],
@@ -42,7 +57,14 @@ await build({
   format: 'cjs',
   target: 'node18'
 })
-const { buildTurns, buildTurnTimeline } = await import(pathToFileURL(outfile).href)
+const {
+  buildTurns,
+  buildTurnTimeline,
+  useTurnTimeline,
+  mergeTurnUsage,
+  mergeWorkLogEntries,
+  findLastReportItemIndex
+} = await import(pathToFileURL(outfile).href)
 const { mergeTaskEvents } = await import(pathToFileURL(mergeOutfile).href)
 const { extractProtocolAction, extractMonitorEventData, PROTOCOL_ACTION_EVENT_TYPE, FEEDBACK_BOUNDARY_EVENT_TYPE, isFeedbackBoundaryEvent } = await import(pathToFileURL(typesOutfile).href)
 const { filterWorkerExecutionEvents, resolveWorkerExecution } = await import(pathToFileURL(workerExecOutfile).href)
@@ -375,8 +397,23 @@ const postDoneMonitor = buildTurnTimeline([
   monitorEvent(3, { monitorId: 'mon-post', phase: 'ended', liveness: 'dead', targetOutcome: 'succeeded', exit: 'settled', reasonCode: 'all-terminal', elapsedMs: 12_000 }, '后台任务已结束')
 ], 'fallback')
 ok(postDoneMonitor.turns.length === 1, 'monitor event after turn.done does not open a new turn')
-ok(postDoneMonitor.turns[0].monitors === undefined, 'post-done monitor event stays out of turn.monitors')
-ok(postDoneMonitor.detachedMonitors.length === 1 && postDoneMonitor.detachedMonitors[0].afterTurnIndex === 0, 'post-done monitor event lands in detachedMonitors after turn 0')
+ok(postDoneMonitor.turns[0].done === true, 'post-done same-turn monitor does not reopen turn.done')
+ok(
+  postDoneMonitor.turns[0].monitors?.length === 1
+  && postDoneMonitor.turns[0].monitors[0].monitorId === 'mon-post'
+  && postDoneMonitor.turns[0].monitors[0].entries.length === 1,
+  'post-done monitor event folds into turn 0 monitors'
+)
+const postDoneTail = postDoneMonitor.turns[0].items[postDoneMonitor.turns[0].items.length - 1]
+ok(
+  postDoneTail?.type === 'work'
+  && postDoneTail.work.length === 0
+  && postDoneTail.monitors?.length === 1
+  && postDoneTail.monitors[0] === postDoneMonitor.turns[0].monitors[0],
+  'post-done monitor lands in the trailing work.monitors sharing the same group reference as turn.monitors'
+)
+ok(postDoneMonitor.turns[0].items.some((item) => item.type === 'final' && item.text === '已完成'), 'post-done monitor keeps the final bubble intact')
+ok(postDoneMonitor.detachedMonitors.length === 0, 'post-done same-turn monitor stays out of detachedMonitors')
 
 // 2) monitor 插入流式 text 之间绝不切断流式文本气泡、不干扰 XML <delegate>、不进 work/usage/sysNotes/final
 const streamInterleaved = buildTurnTimeline([
@@ -384,14 +421,106 @@ const streamInterleaved = buildTurnTimeline([
   event(2, 'text', '准备派单 <delegate to="zcode"'),
   monitorEvent(3, { monitorId: 'mon-stream', phase: 'started' }, '登记进入观察'),
   monitorEvent(4, { monitorId: 'mon-stream', phase: 'changed', elapsedMs: 42_000 }, '持续推进中'),
-  event(5, 'text', ' reason="r">实现 A</delegate> 正在等待。')
+  event(5, 'text', ' reason="r">实现 A</delegate> 正在等待。'),
+  event(6, 'user', '复述同一派单'),
+  event(7, 'final', '复述 <delegate to="zcode" reason="r">实现 A</delegate>')
 ], 'x')
-ok(streamInterleaved.turns.length === 1, 'in-turn monitor events keep everything in the active turn')
-ok(streamInterleaved.turns[0].items.length === 1 && streamInterleaved.turns[0].items[0].type === 'text' && streamInterleaved.turns[0].items[0].closed === false, 'monitor events never close or split an open streaming text bubble')
-ok(streamInterleaved.turns[0].items[0].text === '准备派单 <delegate to="zcode" reason="r">实现 A</delegate> 正在等待。', 'streaming text segments across monitor events merge into one continuous text item')
-ok(streamInterleaved.turns[0].usage === null && streamInterleaved.turns[0].sysNotes.length === 0, 'monitor events do not touch usage or sysNotes')
-ok(streamInterleaved.turns[0].items.every((item) => item.type !== 'work' && item.type !== 'final'), 'monitor events do not enter work blocks or act as final reply')
-ok(streamInterleaved.turns[0].monitors?.length === 1 && streamInterleaved.turns[0].monitors[0].entries.length === 2, 'same monitorId collapses into 1 MonitorTimelineGroup inside turn.monitors')
+ok(streamInterleaved.turns.length === 2, 'in-turn monitor events keep everything in the active turn and later user still opens turn 2')
+const streamTurn0 = streamInterleaved.turns[0]
+const streamTextItems = streamTurn0.items.filter((item) => item.type === 'text')
+ok(
+  streamTextItems.length === 1 && streamTextItems[0].closed === false,
+  'monitor events never close or split an open streaming text bubble'
+)
+ok(
+  streamTextItems[0].text === '准备派单 <delegate to="zcode" reason="r">实现 A</delegate> 正在等待。',
+  'streaming text segments across monitor events merge into one continuous text item'
+)
+ok(streamTurn0.usage === null && streamTurn0.sysNotes.length === 0, 'monitor events do not touch usage or sysNotes')
+const streamWorkBlocks = streamTurn0.items.filter((item) => item.type === 'work')
+ok(
+  streamWorkBlocks.length === 1
+  && streamWorkBlocks[0].work.length === 0
+  && streamWorkBlocks[0].monitors?.length === 1
+  && streamWorkBlocks[0].monitors[0] === streamTurn0.monitors?.[0],
+  'monitor group lives in a monitors-only work block before the open streaming text, sharing the turn.monitors reference'
+)
+ok(
+  streamTurn0.items.findIndex((item) => item.type === 'work') === 0
+  && streamTurn0.items.findIndex((item) => item.type === 'text') === 1
+  && !streamTurn0.items.some((item) => item.type === 'final'),
+  'monitors-only work block is inserted in front of the open text bubble and is not a final reply'
+)
+ok(
+  streamTurn0.items.every((item) => item.type !== 'work' || item.work.every((workEvent) => workEvent.kind !== 'monitor')),
+  'monitor events never leak into work.work'
+)
+ok(
+  streamTurn0.monitors?.length === 1 && streamTurn0.monitors[0].entries.length === 2,
+  'same monitorId collapses into 1 MonitorTimelineGroup inside turn.monitors'
+)
+const streamDelegateCount = streamInterleaved.turns
+  .flatMap((turn) => turn.items)
+  .filter((item) => item.type === 'text' || item.type === 'final')
+  .reduce((n, item) => n + item.text.split('<delegate to="zcode"').length - 1, 0)
+ok(
+  streamDelegateCount === 1
+  && streamInterleaved.turns[1].items.some((item) => item.type === 'final' && item.text === '复述 '),
+  'monitors-only work block does not interfere with cross-turn XML <delegate> dedupe'
+)
+
+// 2b) 终态收敛（fullFinal.includes(fullStreamed) 整回合分支）不丢失仅含 monitors 的 work 块，且保留在 final 之前
+const streamFinalCollapse = buildTurnTimeline([
+  event(30, 'user', '流式并收尾'),
+  event(31, 'text', '任务开始 '),
+  monitorEvent(32, { monitorId: 'mon-collapse', phase: 'started' }, '观测开始'),
+  monitorEvent(33, { monitorId: 'mon-collapse', phase: 'ended', liveness: 'dead', targetOutcome: 'succeeded', exit: 'settled', reasonCode: 'all-terminal', elapsedMs: 100 }, '观测结束'),
+  event(34, 'text', '任务完成'),
+  event(35, 'final', '任务开始 任务完成')
+], 'x')
+const collapseItems = streamFinalCollapse.turns[0].items
+ok(
+  collapseItems.length === 2
+  && collapseItems[0].type === 'work'
+  && collapseItems[0].work.length === 0
+  && collapseItems[0].monitors?.length === 1
+  && collapseItems[0].monitors[0] === streamFinalCollapse.turns[0].monitors?.[0]
+  && collapseItems[1].type === 'final'
+  && collapseItems[1].text === '任务开始 任务完成',
+  'whole-turn final convergence preserves the monitors-only work block ahead of the final bubble'
+)
+
+// 2c) 碎片吸收分支（absorbFinalFragments）：仅含 monitors 的 work 块不是 tool 分界，被原样保留在 final 之前
+const fragmentMonitorWork = buildTurnTimeline([
+  event(40, 'user', '带队修 bug'),
+  event(41, 'text', '先看结构。'),
+  event(42, 'tool', 'Bash', { phase: 'started' }),
+  event(43, 'tool', 'Bash', { phase: 'result', ok: true }),
+  event(44, 'text', '准备处理'),
+  actionEvent(45, { kind: 'delegate', to: 'zcode', prompt: '实现补丁' }, '⚡ 委派 → zcode'),
+  event(46, 'text', '根因定位完毕，现在派发修复：'),
+  monitorEvent(47, { monitorId: 'mon-fragment', phase: 'started' }, '观测开始'),
+  event(48, 'text', '<delegate to="zcode">实现补丁</delegate>'),
+  event(49, 'final', '根因定位完毕，现在派发修复：<delegate to="zcode">实现补丁</delegate>')
+], 'x')
+const fragmentItems = fragmentMonitorWork.turns[0].items
+const fragmentMonitorWorkIdx = fragmentItems.findIndex((item) => item.type === 'work' && item.monitors?.length === 1)
+const fragmentFinalIdx = fragmentItems.findIndex((item) => item.type === 'final')
+ok(
+  fragmentMonitorWorkIdx >= 0
+  && fragmentFinalIdx > fragmentMonitorWorkIdx
+  && fragmentItems[fragmentMonitorWorkIdx].work.length === 0
+  && fragmentItems[fragmentMonitorWorkIdx].monitors[0] === fragmentMonitorWork.turns[0].monitors?.[0]
+  && fragmentMonitorWork.turns[0].monitors[0].entries.length === 1,
+  'absorbFinalFragments preserves the monitors-only work block before the final and never treats it as a tool boundary'
+)
+ok(
+  fragmentItems.filter((item) => item.type === 'text').length === 2
+  && fragmentItems.some((item) => item.type === 'text' && item.text === '先看结构。')
+  && fragmentItems.some((item) => item.type === 'text' && item.text === '准备处理')
+  && fragmentItems.some((item) => item.type === 'final' && item.text === '根因定位完毕，现在派发修复：<delegate to="zcode">实现补丁</delegate>'),
+  'earlier bubbles survive while later streamed fragments collapse into the final alongside the monitor work block'
+)
 
 // 3) monitor 不干扰跨回合 XML <delegate> 去重，且自身正文不被 dedupeDelegateCards 误删
 const foldedWithRestated = buildTurnTimeline([
@@ -424,13 +553,247 @@ const lateAndReconciled = buildTurnTimeline([
   monitorEvent(8, { monitorId: 'mon-late', phase: 'ended', liveness: 'dead', targetOutcome: 'succeeded', exit: 'settled', reasonCode: 'all-terminal', elapsedMs: 30_000 }, '旧监测迟到终态')
 ], 'x')
 ok(lateAndReconciled.turns.length === 2, 'late and reconciled monitor events do not create extra turns')
-ok(lateAndReconciled.turns[0].monitors?.length === 1 && lateAndReconciled.turns[0].monitors[0].entries.length === 1, 'turn 0 keeps only its own in-turn entry')
-ok(lateAndReconciled.turns[1].monitors === undefined, 'latest active turn 2 stays clean (no reconciled or prior-turn late monitor)')
-ok(lateAndReconciled.detachedMonitors.length === 3, 'post-done late event, reconciled event, and cross-turn late event all stay in detachedMonitors')
-ok(lateAndReconciled.detachedMonitors[0].afterTurnIndex === 0 && lateAndReconciled.detachedMonitors[0].group.monitorId === 'mon-late', 'post-done late event anchors after turn 0')
-ok(lateAndReconciled.detachedMonitors[1].afterTurnIndex === 1 && lateAndReconciled.detachedMonitors[1].group.reconciled === true && lateAndReconciled.detachedMonitors[1].group.orphaned === true, 'reconciled orphaned monitor stays detached and preserves flags')
-ok(lateAndReconciled.detachedMonitors[1].group.latest.data.fileClue?.tailPreview === 'PASS smoke:persistence', 'fileClue is preserved on detached monitor entry')
-ok(lateAndReconciled.detachedMonitors[2].afterTurnIndex === 1 && lateAndReconciled.detachedMonitors[2].group.monitorId === 'mon-late', 'cross-turn late terminal for earlier monitorId stays detached')
+ok(
+  lateAndReconciled.turns[0].monitors?.length === 1
+  && lateAndReconciled.turns[0].monitors[0].entries.length === 2
+  && lateAndReconciled.turns[0].monitors[0].entries.map((entry) => entry.seq).join(',') === '2,4'
+  && lateAndReconciled.turns[0].monitors[0].latest.data.phase === 'changed'
+  && lateAndReconciled.turns[0].monitors[0].lastSeq === 4,
+  'post-final same-turn monitor changed merges in place into turn 0 original group (zero tearing, zero detached)'
+)
+const lateTurn0Work = lateAndReconciled.turns[0].items.find((item) => item.type === 'work')
+ok(
+  lateTurn0Work?.type === 'work'
+  && lateTurn0Work.monitors?.length === 1
+  && lateTurn0Work.monitors[0] === lateAndReconciled.turns[0].monitors[0],
+  'turn 0 work block shares the same in-place merged monitor group reference'
+)
+ok(
+  lateAndReconciled.turns[1].monitors === undefined
+  && lateAndReconciled.turns[1].items.every((item) => item.type !== 'work' || item.monitors === undefined),
+  'latest active turn 2 stays clean (no reconciled or prior-turn late monitor)'
+)
+ok(lateAndReconciled.detachedMonitors.length === 2, 'only reconciled event and cross-turn late event stay in detachedMonitors')
+ok(
+  lateAndReconciled.detachedMonitors[0].afterTurnIndex === 1
+  && lateAndReconciled.detachedMonitors[0].group.reconciled === true
+  && lateAndReconciled.detachedMonitors[0].group.orphaned === true,
+  'reconciled orphaned monitor stays detached after turn 1 and preserves flags'
+)
+ok(lateAndReconciled.detachedMonitors[0].group.latest.data.fileClue?.tailPreview === 'PASS smoke:persistence', 'fileClue is preserved on detached monitor entry')
+ok(
+  lateAndReconciled.detachedMonitors[1].afterTurnIndex === 1
+  && lateAndReconciled.detachedMonitors[1].group.monitorId === 'mon-late'
+  && lateAndReconciled.detachedMonitors[1].group !== lateAndReconciled.turns[0].monitors[0],
+  'cross-turn late terminal for earlier monitorId stays detached and never mutates turn 0 group'
+)
+
+// 4.5) dispatch_worker 在途期间同步建工作树：worktree-build monitor 并入派单工具所在 work 块且位于 final 前
+const worktreeMonitorData = (over = {}) => ({
+  monitorId: 'mon-wt',
+  monitorKind: 'worktree-build',
+  target: { type: 'worktree-build', id: 'wt-1', label: 'Worker · wt_1' },
+  ...over
+})
+const dispatchWorktree = buildTurnTimeline([
+  event(1, 'user', '派单并建工作树'),
+  event(2, 'tool', 'mcp__agentdeck__agentdeck_dispatch_worker', { phase: 'started' }),
+  actionEvent(3, { kind: 'delegate', to: 'Claude', reason: '实现', prompt: '实现模块 A' }, '⚡ 委派 → Claude'),
+  monitorEvent(4, worktreeMonitorData({ phase: 'started' }), '建工作树开始'),
+  monitorEvent(5, worktreeMonitorData({ phase: 'ended', liveness: 'dead', targetOutcome: 'succeeded', exit: 'settled', reasonCode: 'all-terminal', elapsedMs: 1_200 }), '建工作树完成'),
+  event(6, 'tool', 'mcp__agentdeck__agentdeck_dispatch_worker', { phase: 'result', ok: true }),
+  event(7, 'final', '已派单')
+], 'x')
+ok(dispatchWorktree.turns.length === 1, 'dispatch worktree monitor stays in the active turn')
+const dispatchWorks = dispatchWorktree.turns[0].items.filter((item) => item.type === 'work')
+ok(
+  dispatchWorks.length === 1
+  && dispatchWorks[0].work.some((e) => e.kind === 'tool' && e.data?.phase === 'started')
+  && dispatchWorks[0].work.some((e) => e.kind === 'tool' && e.data?.phase === 'result')
+  && dispatchWorks[0].work.every((e) => e.kind !== 'monitor'),
+  'worktree-build monitor folds into the dispatch tool work block without leaking into work.work'
+)
+ok(
+  dispatchWorks[0].monitors?.length === 1
+  && dispatchWorks[0].monitors[0].monitorKind === 'worktree-build'
+  && dispatchWorks[0].monitors[0].entries.length === 2
+  && dispatchWorks[0].monitors[0] === dispatchWorktree.turns[0].monitors?.[0],
+  'worktree-build monitor group shares the same reference between work.monitors and turn.monitors'
+)
+ok(
+  dispatchWorktree.turns[0].items.findIndex((item) => item.type === 'work') < dispatchWorktree.turns[0].items.findIndex((item) => item.type === 'final'),
+  'dispatch worktree work block precedes the final bubble'
+)
+ok(dispatchWorktree.turns[0].items.some((item) => item.type === 'action' && item.action.kind === 'delegate'), 'delegate action card survives alongside the folded worktree monitor')
+
+// 4.6) 其余时序挂载规则：action 后无在途工具另起新块；开放文本前紧邻 work 块则并入前块
+const monitorAfterAction = buildTurnTimeline([
+  event(1, 'user', '卡片后监测'),
+  actionEvent(2, { kind: 'delegate', to: 'Claude', prompt: '实现' }, '⚡ 委派 → Claude'),
+  monitorEvent(3, { monitorId: 'mon-after-action', phase: 'started' }, '监测开始')
+], 'x')
+ok(
+  monitorAfterAction.turns[0].items.map((item) => item.type).join(',') === 'action,work'
+  && monitorAfterAction.turns[0].items[1].monitors?.length === 1
+  && monitorAfterAction.turns[0].items[1].work.length === 0,
+  'monitor after an action card without open tool starts a new trailing work block'
+)
+const monitorBeforeOpenTextWithPrevWork = buildTurnTimeline([
+  event(1, 'user', '先跑工具再说'),
+  event(2, 'tool', 'Bash', { phase: 'started' }),
+  event(3, 'text', '正在执行'),
+  monitorEvent(4, { monitorId: 'mon-prev-work', phase: 'started' }, '观测开始'),
+  event(5, 'text', '并等待结果')
+], 'x')
+ok(
+  monitorBeforeOpenTextWithPrevWork.turns[0].items.filter((item) => item.type === 'work').length === 1
+  && monitorBeforeOpenTextWithPrevWork.turns[0].items[0].type === 'work'
+  && monitorBeforeOpenTextWithPrevWork.turns[0].items[0].monitors?.length === 1,
+  'monitor adjacent to an open text bubble merges into the preceding work block instead of splitting'
+)
+const monitorBeforeOpenText = monitorBeforeOpenTextWithPrevWork.turns[0].items
+ok(
+  monitorBeforeOpenText.filter((item) => item.type === 'text').length === 1
+  && monitorBeforeOpenText.find((item) => item.type === 'text').text === '正在执行并等待结果',
+  'open streaming text stays continuous when monitor merges into the preceding work block'
+)
+
+// 4.7) mergeWorkLogEntries：event.seq 与 group.firstSeq 稳定归并（同 seq event 在前）
+const mergeWork = [
+  event(1, 'tool', 'call', { phase: 'started' }),
+  event(4, 'status', 'note-4'),
+  event(7, 'tool', 'call', { phase: 'result', ok: true })
+]
+const mergeGroups = [
+  { monitorId: 'm-1', firstSeq: 1 },
+  { monitorId: 'm-4', firstSeq: 4 },
+  { monitorId: 'm-9', firstSeq: 9 }
+]
+const mergedLog = mergeWorkLogEntries(mergeWork, mergeGroups)
+ok(
+  mergedLog.map((entry) => entry.kind === 'event' ? `e${entry.event.seq}` : `m${entry.group.firstSeq}`).join(',') === 'e1,m1,e4,m4,e7,m9',
+  'mergeWorkLogEntries interleaves events and monitor groups by seq/firstSeq with event first on ties'
+)
+const mergedNoMonitors = mergeWorkLogEntries(mergeWork)
+ok(
+  mergedNoMonitors.length === mergeWork.length
+  && mergedNoMonitors.every((entry, index) => entry.kind === 'event' && entry.event === mergeWork[index])
+  && mergedNoMonitors.every((entry) => !('group' in entry)),
+  'mergeWorkLogEntries without monitors maps work events directly'
+)
+ok(
+  mergeWorkLogEntries([], mergeGroups).map((entry) => entry.group.monitorId).join(',') === 'm-1,m-4,m-9',
+  'mergeWorkLogEntries handles monitors-only work blocks'
+)
+ok(
+  mergeTurnUsage({ inputTokens: 10, model: 'a' }, { inputTokens: 5, model: 'b' }).inputTokens === 15
+  && mergeTurnUsage({ inputTokens: 10, model: 'a' }, { inputTokens: 5, model: 'b' }).model === 'b'
+  && mergeTurnUsage(null, { inputTokens: 3 }).inputTokens === 3,
+  'mergeTurnUsage is exported and keeps additive token accounting'
+)
+
+// 4.8) findLastReportItemIndex：final / 非空 text / 忽略尾部空白 text / 纯工具动作返回 -1
+const reportItems = (items) => findLastReportItemIndex(items)
+ok(
+  reportItems([
+    { type: 'work', work: [] },
+    { type: 'final', text: '最终汇报' }
+  ]) === 1,
+  'findLastReportItemIndex locates a trailing final report'
+)
+ok(
+  reportItems([
+    { type: 'text', text: '中间问答', closed: true },
+    { type: 'work', work: [] },
+    { type: 'text', text: '尾部回复', closed: true }
+  ]) === 2,
+  'findLastReportItemIndex locates the last non-empty text report'
+)
+ok(
+  reportItems([
+    { type: 'text', text: '已有汇报', closed: true },
+    { type: 'text', text: '  \n\t ', closed: false }
+  ]) === 0,
+  'findLastReportItemIndex ignores trailing whitespace-only text bubbles'
+)
+ok(
+  reportItems([]) === -1
+  && reportItems([
+    { type: 'work', work: [event(2, 'tool', 'Bash', { phase: 'started' })] },
+    { type: 'action', action: { kind: 'delegate', to: 'X', prompt: 'p' }, seq: 3, ts: 3 }
+  ]) === -1,
+  'findLastReportItemIndex returns -1 for tool/action-only turns and empty items'
+)
+ok(
+  reportItems([
+    { type: 'text', text: '正文汇报', closed: true },
+    { type: 'final', text: '   ' }
+  ]) === 0,
+  'findLastReportItemIndex skips a whitespace-only final and finds the earlier text'
+)
+
+// 4.9) useTurnTimeline 增量切片与全量 buildTurnTimeline 100% deepEqual（同回合 final 后追加 monitor / 跨回合迟到 / 同 seq 替换 reconciled）
+globalThis.__resetTurnModelReactStub?.()
+const cacheBase = [
+  event(1, 'user', '首轮'),
+  event(2, 'final', '已完成')
+]
+const cacheFirst = useTurnTimeline(cacheBase, 'p')
+assert.deepEqual(cacheFirst, buildTurnTimeline(cacheBase, 'p'))
+const cachePostFinal = [...cacheBase, monitorEvent(3, { monitorId: 'mon-cache-post', phase: 'ended', liveness: 'dead', targetOutcome: 'succeeded', exit: 'settled', reasonCode: 'all-terminal', elapsedMs: 1000 }, '同回合 final 后收尾')]
+const cacheSecond = useTurnTimeline(cachePostFinal, 'p')
+assert.deepEqual(cacheSecond, buildTurnTimeline(cachePostFinal, 'p'))
+ok(
+  cacheSecond.turns.length === 1
+  && cacheSecond.turns[0].done === true
+  && cacheSecond.turns[0].monitors?.length === 1
+  && cacheSecond.detachedMonitors.length === 0,
+  'incremental cache keeps post-final same-turn monitor attached and equals full build'
+)
+const cacheCrossBase = [
+  event(10, 'user', '回合 1'),
+  monitorEvent(11, { monitorId: 'mon-cross', phase: 'started' }, '回合 1 内开始'),
+  event(12, 'final', '回合 1 结束')
+]
+const cacheCrossFirst = useTurnTimeline(cacheCrossBase, 'p')
+assert.deepEqual(cacheCrossFirst, buildTurnTimeline(cacheCrossBase, 'p'))
+const cacheCrossAppended = [
+  ...cacheCrossBase,
+  monitorEvent(13, { monitorId: 'mon-cross', phase: 'changed', elapsedMs: 500 }, '回合 1 final 后同回合收尾'),
+  event(14, 'user', '回合 2'),
+  event(15, 'text', '回合 2 正文'),
+  monitorEvent(16, { monitorId: 'mon-cross', phase: 'ended', liveness: 'dead', targetOutcome: 'succeeded', exit: 'settled', reasonCode: 'all-terminal', elapsedMs: 900 }, '跨回合迟到终态')
+]
+const cacheCrossSecond = useTurnTimeline(cacheCrossAppended, 'p')
+assert.deepEqual(cacheCrossSecond, buildTurnTimeline(cacheCrossAppended, 'p'))
+ok(
+  cacheCrossSecond.turns[0].monitors[0].entries.length === 2
+  && cacheCrossSecond.detachedMonitors.length === 1
+  && cacheCrossSecond.detachedMonitors[0].afterTurnIndex === 1,
+  'incremental cache keeps post-final same-turn monitor in turn 0 and cross-turn late monitor detached (parity with full build)'
+)
+globalThis.__resetTurnModelReactStub?.()
+const cacheReconcileBase = [
+  event(20, 'user', 'Q1'),
+  monitorEvent(21, { monitorId: 'mon-cache-rec', phase: 'started' }, '启动'),
+  event(22, 'text', '正文')
+]
+const cacheRecFirst = useTurnTimeline(cacheReconcileBase, 'p')
+assert.deepEqual(cacheRecFirst, buildTurnTimeline(cacheReconcileBase, 'p'))
+ok(cacheRecFirst.turns[0].monitors?.length === 1 && cacheRecFirst.detachedMonitors.length === 0, 'baseline in-turn monitor attaches to turn 0')
+const cacheReconcileReplaced = [
+  cacheReconcileBase[0],
+  monitorEvent(21, { monitorId: 'mon-cache-rec', phase: 'changed', liveness: 'unknown', progress: 'quiet', evidenceKind: 'process-identity', reconciled: true, orphaned: true }, '重启对账'),
+  cacheReconcileBase[2]
+]
+const cacheRecSecond = useTurnTimeline(cacheReconcileReplaced, 'p')
+assert.deepEqual(cacheRecSecond, buildTurnTimeline(cacheReconcileReplaced, 'p'))
+ok(
+  cacheRecSecond.turns[0].monitors === undefined
+  && cacheRecSecond.detachedMonitors.length === 1
+  && cacheRecSecond.detachedMonitors[0].group.reconciled === true,
+  'incremental cache parity when same-seq monitor is replaced with reconciled:true'
+)
 
 // 5) 损坏载荷的 monitor 事件安全忽略不报错
 const corrupted = buildTurnTimeline([
