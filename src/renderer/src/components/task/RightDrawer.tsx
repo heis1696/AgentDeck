@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from 'react'
 import { ArrowLeftRight, Clock, Copy, FileCode2, FolderTree, GitBranch, Pin, PinOff, StickyNote, X } from 'lucide-react'
+import { previewDirectory } from '../../ui/openWorkspacePreview'
 import type { Comment, Issue, IssuePriority, IssueStatus, Run, Task, ThinkingLevel, ThinkingSource } from '../../../../shared/types'
 import type { FamilyNote } from '../../../../shared/family'
 import { issueTransitionTargets } from '../../../../shared/taskflow'
@@ -269,7 +270,7 @@ export function RightDrawer({
     }
   }, [])
 
-  const workdir = focusedTask.worktree?.path?.trim() || focusedTask.workdir || rootTask.workdir
+  const workdir = previewDirectory(focusedTask) || rootTask.workdir
   const gitChanges = currentGitChanges(focusedTask)
   const hasInheritedIntegration = Boolean(
     focusedTask.continuesFrom
@@ -452,7 +453,7 @@ export function RightDrawer({
                   </div>
                 ) : fileSubTab === 'tree' && workdir ? (
                   <div className="wb-drawer-scroll">
-                    <FilesPane taskId={focusedTask.id} workdir={workdir} />
+                    <FilesPane key={`${focusedTask.id}:${workdir}`} taskId={focusedTask.id} workdir={workdir} dockRootId={rootId} onPreview={() => onTabChange('split')} />
                   </div>
                 ) : (
                   <GitSummary task={focusedTask} onBrowseFiles={() => setFileSubTab('tree')} />

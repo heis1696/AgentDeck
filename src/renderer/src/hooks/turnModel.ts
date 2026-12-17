@@ -2,8 +2,10 @@ import { useMemo, useRef } from 'react'
 import {
   extractMonitorEventData,
   extractProtocolAction,
+  isFeedbackBoundaryEvent,
   type MonitorEventData,
   type ProtocolActionData,
+  type Task,
   type TaskEvent
 } from '../../../shared/types'
 import { codeRangeAt, collectCodeRanges } from '../utils/markdownCodeRanges'
@@ -59,12 +61,13 @@ export interface Turn {
   monitors?: MonitorTimelineGroup[]
 }
 
-const SYS_NOTE_RE = /(第\s*\d+\s*轮|拒绝派给|未找到可驱使|自动重试|不再下派|回灌|集成|提前归池|脑内会议)/
+const SYS_NOTE_RE = /(第\s*\d+\s*轮|拒绝派给|未找到可驱使|自动重试|不再下派|回灌|集成|提前归池|脑内会议|调查尚未完成|调查未产出结果)/
 // 编排层把子单/拒单/调查/咨询结果回灌给领队开启新一轮时的边界状态：
 // 即使上一轮（例如 MCP 纯派单无多余正文）未发 final，也必须在此收口旧回合、另起新回合，
 // 避免回灌后的工具与审核回执续进上一轮已折叠的工作记录。
-const FEEDBACK_TURN_RE = /(结果已回灌|回灌最后一轮结果|原因回灌给领队改派|调查结果已回灌|咨询回复已回灌|脑内会议纪要已回灌)/
-const CLI_TURN_INIT_RE = /^(?:claude|codex|agy|zcode|opencode|dsh)\s+/i
+// 新事件优先识别结构化 type='agentdeck.feedback' + boundary='turn-start'，历史日志继续由正则兜底。
+const FEEDBACK_TURN_RE = /(结果已回灌|回灌最后一轮结果|已先行回灌领队|原因回灌给领队改派|原因回灌给领队|调查结果已回灌|调查尚未完成|调查未产出结果|咨询回复已回灌|脑内会议纪要已回灌)/
+const CLI_TURN_INIT_RE = /^(?:claude|codex|agy|zcode|opencode|dsh|pi|workbuddy)\s+/i
 const squashText = (value: string) => value.replace(/\s+/g, ' ').trim()
 
 /** 有限正数才可作为回合起始时间戳（历史/手造事件的 ts 可能缺省或无效） */
@@ -293,7 +296,7 @@ function buildTurnsIndexed(
       continue
     }
     const protocolAction = extractProtocolAction(event)
-    if (event.kind === 'status' && !protocolAction && FEEDBACK_TURN_RE.test(event.text ?? '')) {
+    if (event.kind === 'status' && !protocolAction && (isFeedbackBoundaryEvent(event) || FEEDBACK_TURN_RE.test(event.text ?? ''))) {
       if (current && (current.items.length > 0 || current.done)) {
         closeText(current)
         current.done = true

@@ -3,6 +3,8 @@ import { Fragment, createContext, memo, useCallback, useContext, useEffect, useL
 import { ContinueCard, CouncilCard, DelegateCard, FamilyNoteChip, FollowUpCard, InvestigateCard, Markdown, RelayConclusionCard, ReviewChip, RoundChip, renderStreamingMarkers } from '../Markdown'
 import { BackgroundFileClue } from './BackgroundWaitBanner'
 import { ConsultCard } from './ConsultCard'
+import { ChatResources, ChatText, OpenResource } from '../ChatResources'
+import { previewDirectory, worktreeReclaimed } from '../../ui/openWorkspacePreview'
 import type { ConsultRecord } from '../../../../shared/consult'
 import { bridge, fmtClockTime, fmtDuration, fmtFullTime, fmtTime } from '../../api'
 import { PARKED_QUEUED_LABEL } from '../../labels'
@@ -66,7 +68,7 @@ const ToolChips = memo(function ToolChips({ work }: { work: TaskEvent[] }) {
     counts[classifyTool(event.text || '')]++
   }
   const parts = Object.entries(counts)
-    .filter(([, count]) => count > 0)
+    .filter(([kind, count]) => count > 0 && (kind !== 'other' || counts.reads + counts.commands + counts.edits > 0))
     .map(([kind, count]) => ({
       key: kind,
       label: `${kind === 'reads' ? '读取' : kind === 'commands' ? '命令' : kind === 'edits' ? '编辑' : '调用'} ${count}`
@@ -136,7 +138,12 @@ function matchChildForAction(childTasks: readonly Task[] | undefined, prompt: st
     const byId = childTasks.find((item) => item.id === childId)
     if (byId) return byId
   }
-  const needle = prompt.trim().slice(0, 60)
+  const full = prompt.trim()
+  if (full) {
+    const byFull = childTasks.find((item) => item.prompt.includes(full))
+    if (byFull) return byFull
+  }
+  const needle = full.slice(0, 60)
   if (needle) {
     const byPrompt = childTasks.find((item) => item.prompt.includes(needle) || needle.includes(item.prompt.trim().slice(0, 60)))
     if (byPrompt) return byPrompt
@@ -242,7 +249,8 @@ const ProtocolActionCard = memo(function ProtocolActionCard({ action }: { action
       )
     }
     case 'investigate': {
-      const child = matchChildForAction(childTasks, action.prompt, action.to)
+      const invChildren = childTasks?.filter((item) => item.investigation)
+      const child = matchChildForAction(invChildren?.length ? invChildren : childTasks, action.prompt, action.to)
       return (
         <InvestigateCard
           to={action.to}
@@ -366,7 +374,7 @@ const TurnMinimap = memo(function TurnMinimap({ turns, activeNav, onNavigate }: 
   }
 
   if (!turns.length) return null
-  const preview = hovered >= 0 ? turnPreview(turns[hovered]) : null
+  const preview = hovered >= 0 && hovered < turns.length ? turnPreview(turns[hovered]) : null
   return (
     <div
       className="chat-minimap"
@@ -429,7 +437,7 @@ function LogLineComponent({ event }: { event: TaskEvent }) {
           <span className="ts" title={fmtFullTime(event.ts) || undefined}>{time}</span>
           <Terminal size={11} className="log-ico is-start" aria-hidden="true" />
           <b className="log-name">{event.text}</b>
-          {data.args ? <span className="mono dim log-arg">{firstLine(data.args)}</span> : null}
+          {data.args ? <span className="mono dim log-arg"><ChatText text={firstLine(data.args)} /></span> : null}
         </div>
       )
     }
@@ -440,7 +448,7 @@ function LogLineComponent({ event }: { event: TaskEvent }) {
           {data.ok === false ? <X size={11} className="log-ico err" aria-hidden="true" /> : <Check size={11} className="log-ico ok" aria-hidden="true" />}
           <b className="log-name">{event.text}</b>
           {data.durationMs != null && <span className="log-dur">{Math.round(data.durationMs)}ms</span>}
-          {data.preview ? <span className="mono dim preview">{firstLine(data.preview)}</span> : null}
+          {data.preview ? <span className="mono dim preview"><ChatText text={firstLine(data.preview)} /></span> : null}
           {data.edit && <EditBadge edit={data.edit} seq={event.seq} />}
         </div>
       )
@@ -460,6 +468,9 @@ const WORKLOG_HEAD = 12
 const WORKLOG_TAIL = 40
 const WorkLog = memo(function WorkLog({ work, autoOpen }: { work: TaskEvent[]; autoOpen: boolean }) {
   const [showAll, setShowAll] = useState(false)
+  const [open, setOpen] = useState(autoOpen)
+  const manuallyToggled = useRef(false)
+  useEffect(() => { if (!manuallyToggled.current) setOpen(autoOpen) }, [autoOpen])
   const total = work.length
   const capped = !showAll && total > WORKLOG_HEAD + WORKLOG_TAIL + 12
   const omitted = capped ? total - WORKLOG_HEAD - WORKLOG_TAIL : 0
@@ -467,8 +478,8 @@ const WorkLog = memo(function WorkLog({ work, autoOpen }: { work: TaskEvent[]; a
   const tail = capped ? work.slice(total - WORKLOG_TAIL) : work
   const startedTools = work.filter((event) => event.kind === 'tool' && (event.data as { phase?: string } | undefined)?.phase !== 'result').length
   const toolCallCount = startedTools || work.filter((event) => event.kind === 'tool').length
-  return <details className="worklog" open={autoOpen ? true : undefined}>
-    <summary>
+  return <details className="worklog" open={open}>
+    <summary onClick={(event) => { event.preventDefault(); manuallyToggled.current = true; setOpen((value) => !value) }}>
       <ChevronRight size={13} className="worklog-caret" aria-hidden="true" />
       <span className="worklog-title">工作过程</span>
       {toolCallCount > 0 && <span className="worklog-count">· {toolCallCount} 次调用</span>}
@@ -599,6 +610,7 @@ const DetachedMonitorStrip = memo(function DetachedMonitorStrip({ groups }: { gr
 
 const TurnRow = memo(function TurnRow({
   taskId,
+  agentLabel,
   turn,
   index,
   streaming,
@@ -612,6 +624,7 @@ const TurnRow = memo(function TurnRow({
   onRewind
 }: {
   taskId: string
+  agentLabel: string
   turn: Turn
   index: number
   streaming: boolean
@@ -635,9 +648,9 @@ const TurnRow = memo(function TurnRow({
     else if (item.type === 'text' || item.type === 'final') lastBubbleIndex = itemIndex
   })
   return (
-    <div className={`turn${isSearchHit ? ' is-search-hit' : ''}${isSearchCurrent ? ' is-search-current' : ''}`} id={`turn-${index}`} data-turn-idx={index}>
+    <section className={`turn${isSearchHit ? ' is-search-hit' : ''}${isSearchCurrent ? ' is-search-current' : ''}`} id={`turn-${index}`} data-turn-idx={index}>
       <div className="turn-head">
-        <span className="turn-index">{snapshotOnly && contextLabel ? contextLabel : `#${index + 1}`}</span>
+        <span className="turn-index">{snapshotOnly && contextLabel ? contextLabel : `回合 ${String(index + 1).padStart(2, '0')}`}</span>
         {startedAt > 0 && <time className="turn-time" title={fmtFullTime(startedAt) || fmtTime(startedAt)}>{fmtTime(startedAt)}</time>}
         <span className={`turn-state${turn.done ? ' is-done' : streaming ? ' is-live' : pending ? ' is-pending' : ''}`}>
           {turn.done ? '已完成' : streaming ? '回复中' : pending ? (parked ? PARKED_QUEUED_LABEL : '排队中') : '—'}
@@ -645,8 +658,9 @@ const TurnRow = memo(function TurnRow({
         <span className="turn-rule" aria-hidden="true" />
         {!snapshotOnly && index > 0 && <button className="turn-rewind-inline" type="button" title="回退到这里（删除本回合及其之后的记录）" onClick={() => onRewind(index)}><Undo2 size={12} aria-hidden="true" /> 回退</button>}
       </div>
-      {turn.userText != null && <div className="bubble user"><pre>{turn.userText}</pre><BubbleTools text={turn.userText} label="提问" /></div>}
+      {turn.userText != null && <div className="bubble user"><pre><ChatText text={turn.userText} /></pre><BubbleTools text={turn.userText} label="提问" /></div>}
       {turn.sysNotes.length > 0 && <div className="sys-strip">{turn.sysNotes.map((note, noteIndex) => <div key={noteIndex} className="sys-note"><Zap size={11} aria-hidden="true" /> {note}</div>)}</div>}
+      {(turn.items.length > 0 || streaming || pending) && <div className="chat-stream-identity"><span className="chat-stream-mark" aria-hidden="true">&#10022;</span><strong>{agentLabel}</strong>{startedAt > 0 && <time title={fmtFullTime(startedAt) || undefined}>{fmtClockTime(startedAt)}</time>}{turn.done && <Check size={13} aria-label="已完成" />}</div>}
       {turn.items.map((item, itemIndex) => {
         if (item.type === 'work') return <WorkLog key={itemIndex} work={item.work} autoOpen={streaming && itemIndex === lastWorkIndex} />
         if (item.type === 'action') return <div className="turn-action" key={`act-${item.seq}-${itemIndex}`}><ProtocolActionCard action={item.action} /></div>
@@ -659,7 +673,7 @@ const TurnRow = memo(function TurnRow({
       {turn.usage && finalIndex < 0 && lastBubbleIndex < 0 && <UsageBadge usage={turn.usage} />}
       {streaming && !endsWithOpenText && finalIndex < 0 && <div className="bubble agent"><div className="log-running"><span className="dots"><i /><i /><i /></span>回复中…</div></div>}
       {pending && <div className="bubble agent"><div className="log-running">{parked ? PARKED_QUEUED_LABEL : <><span className="dots"><i /><i /><i /></span>排队等待执行…</>}</div></div>}
-    </div>
+    </section>
   )
 })
 
@@ -671,11 +685,14 @@ const WINDOW_STEP = 30
 function turnSearchText(turn: Turn): string {
   const parts: string[] = []
   if (turn.userText != null) parts.push(turn.userText)
+  parts.push(...turn.sysNotes)
   for (const item of turn.items) {
     if (item.type === 'final' || item.type === 'text') parts.push(item.text)
     else if (item.type === 'action') {
       const a = item.action
-      if (a.kind === 'delegate' || a.kind === 'consult' || a.kind === 'investigate' || a.kind === 'followup') {
+      if (a.kind === 'ask_user') {
+        parts.push(a.title ?? '', a.description ?? '', ...a.questions.flatMap((q) => [q.question, ...q.options]))
+      } else if (a.kind === 'delegate' || a.kind === 'consult' || a.kind === 'investigate' || a.kind === 'followup') {
         parts.push(a.to, a.reason ?? '', a.prompt)
       } else if (a.kind === 'continue') {
         parts.push(a.start, a.brief)
@@ -690,7 +707,12 @@ function turnSearchText(turn: Turn): string {
       } else if (a.kind === 'council') {
         parts.push(a.topic, ...a.members.flatMap((m) => [m.name, m.backend, m.rolePrompt]))
       }
-    } else for (const event of item.work) if (event.text) parts.push(event.text)
+    } else for (const event of item.work) {
+      if (event.text) parts.push(event.text)
+      const data = event.data as { args?: unknown; preview?: unknown } | undefined
+      if (typeof data?.args === 'string') parts.push(data.args)
+      if (typeof data?.preview === 'string') parts.push(data.preview)
+    }
   }
   if (turn.monitors?.length) {
     for (const group of turn.monitors) {
@@ -711,28 +733,33 @@ function turnSearchText(turn: Turn): string {
  * - 回合窗口化：只渲染最近 WINDOW_STEP 个回合；.turn 带 data-turn-idx（全局索引），
  *   宿主 activeNav 判定以它为准；跳到未渲染回合先扩窗再走宿主 onNavigate。
  */
-export const TurnTimeline = memo(function TurnTimeline({ task, turns, detachedMonitors, activeNav, following, onFollowLatest, onNavigate, onRewind, logRef, onScroll, dockRootId, snapshotOnly = false, contextLabel, childTasks, consults, pinnedSplitId, onFocusNode, onPinSplit, onPinConsultSplit }: { task: Task; turns: Turn[]; detachedMonitors?: readonly DetachedMonitorGroup[]; activeNav: number; following: boolean; onFollowLatest: () => void; onNavigate: (index: number) => void; onRewind: (index: number) => void; logRef: RefObject<HTMLDivElement>; onScroll: () => void; dockRootId?: string; snapshotOnly?: boolean; contextLabel?: string; childTasks?: readonly Task[]; consults?: readonly ConsultRecord[]; pinnedSplitId?: string | null; onFocusNode?: (nodeId: string) => void; onPinSplit?: (taskId: string, title: string) => void; onPinConsultSplit?: (consultId: string, parentTaskId: string, title: string) => void }) {
+export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns, detachedMonitors, activeNav, following, onFollowLatest, onNavigate, onRewind, logRef, onScroll, dockRootId, snapshotOnly = false, contextLabel, childTasks, consults, pinnedSplitId, onFocusNode, onPinSplit, onPinConsultSplit }: { task: Task; agentName?: string; turns: Turn[]; detachedMonitors?: readonly DetachedMonitorGroup[]; activeNav: number; following: boolean; onFollowLatest: () => void; onNavigate: (index: number) => void; onRewind: (index: number) => void; logRef: RefObject<HTMLDivElement>; onScroll: () => void; dockRootId?: string; snapshotOnly?: boolean; contextLabel?: string; childTasks?: readonly Task[]; consults?: readonly ConsultRecord[]; pinnedSplitId?: string | null; onFocusNode?: (nodeId: string) => void; onPinSplit?: (taskId: string, title: string) => void; onPinConsultSplit?: (consultId: string, parentTaskId: string, title: string) => void }) {
   const active = !snapshotOnly && task.status === 'running'
   const [visibleCount, setVisibleCount] = useState(WINDOW_STEP)
-  // 切任务/换会话重置窗口：新会话从最近回合起步
-  useEffect(() => { setVisibleCount(WINDOW_STEP) }, [task.id])
   const firstVisible = Math.max(0, turns.length - visibleCount)
   const hiddenBefore = firstVisible
   const sentinelRef = useRef<HTMLDivElement>(null)
   // 跳到未渲染回合：先扩窗，等 DOM 出现后再把全局索引交给宿主滚动
   const pendingNavRef = useRef<number | null>(null)
+  const navigationTaskRef = useRef(task.id)
+  const expandAnchorRef = useRef<number | null>(null)
+  const expandLockRef = useRef(false)
   const onNavigateRef = useRef(onNavigate)
   onNavigateRef.current = onNavigate
   useLayoutEffect(() => {
+    if (navigationTaskRef.current !== task.id) return
     const index = pendingNavRef.current
     if (index == null) return
     if (logRef.current?.querySelector(`#turn-${index}`)) {
       pendingNavRef.current = null
       onNavigateRef.current(index)
     }
-  }, [visibleCount, turns.length])
+  }, [visibleCount, turns.length, task.id])
   const navigateTo = useCallback((index: number) => {
+    if (index < 0 || index >= turns.length) return
     if (index < firstVisible) {
+      expandAnchorRef.current = null
+      expandLockRef.current = false
       pendingNavRef.current = index
       setVisibleCount(turns.length - index + 4) // 目标回合上下各留余量
       return // 滚动交给上面的 layout effect（DOM 就位后）
@@ -754,16 +781,14 @@ export const TurnTimeline = memo(function TurnTimeline({ task, turns, detachedMo
   // 扩窗锚点恢复：按钮与观察器共用同一条路径——记录扩窗前内容高度，DOM 提交后把
   // 新增高度补回 scrollTop，阅读位置不动；哨兵随新增内容退到视口上方，观察器不会
   // 连环触发把历史一次全加载进来。锁保证一次扩窗未提交（锚点未恢复）前不再叠加触发。
-  const expandAnchorRef = useRef<number | null>(null)
-  const expandLockRef = useRef(false)
   useLayoutEffect(() => {
-    if (expandAnchorRef.current == null) return
+    if (navigationTaskRef.current !== task.id || expandAnchorRef.current == null) return
     const before = expandAnchorRef.current
     expandAnchorRef.current = null
     expandLockRef.current = false
     const el = logRef.current
     if (el) el.scrollTop += el.scrollHeight - before
-  }, [visibleCount])
+  }, [visibleCount, task.id])
   const expandWindow = () => {
     if (expandLockRef.current) return
     expandLockRef.current = true
@@ -773,9 +798,11 @@ export const TurnTimeline = memo(function TurnTimeline({ task, turns, detachedMo
 
   // 页内搜索（吸收 ZCode find 模式，回合级 MVP）：数据层匹配（不受窗口化影响），命中跳转走 navigateTo
   const [searchOpen, setSearchOpen] = useState(false)
+  const searchTriggerRef = useRef<HTMLButtonElement>(null)
+  const closeSearch = () => { setSearchOpen(false); requestAnimationFrame(() => searchTriggerRef.current?.focus()) }
   useInteractionLayer({
     open: searchOpen,
-    onClose: () => setSearchOpen(false),
+    onClose: closeSearch,
     kind: 'popover',
     name: 'chat-search',
     closeOnOutside: false,
@@ -784,6 +811,16 @@ export const TurnTimeline = memo(function TurnTimeline({ task, turns, detachedMo
   })
   const [searchQuery, setSearchQuery] = useState('')
   const [searchPos, setSearchPos] = useState(-1)
+  useLayoutEffect(() => {
+    navigationTaskRef.current = task.id
+    pendingNavRef.current = null
+    expandAnchorRef.current = null
+    expandLockRef.current = false
+    setVisibleCount(WINDOW_STEP)
+    setSearchOpen(false)
+    setSearchQuery('')
+    setSearchPos(-1)
+  }, [task.id])
   const searchMatches = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
     if (!q) return [] as number[]
@@ -826,14 +863,15 @@ export const TurnTimeline = memo(function TurnTimeline({ task, turns, detachedMo
   }, [detachedMonitors, turns.length])
   const gotoMatch = (delta: number) => {
     if (!searchMatches.length) return
-    const next = searchPos < 0 ? (delta > 0 ? 0 : searchMatches.length - 1) : (searchPos + delta + searchMatches.length) % searchMatches.length
+    const next = searchPos < 0 || searchPos >= searchMatches.length ? (delta > 0 ? 0 : searchMatches.length - 1) : (searchPos + delta + searchMatches.length) % searchMatches.length
     setSearchPos(next)
     navigateTo(searchMatches[next])
   }
 
   return (
-    <TimelineOptionsContext.Provider value={contextOptions}><div className={`chat-wrap${following ? ' is-following' : ' is-reading'}`}>
-      <TurnMinimap turns={turns} activeNav={activeNav} onNavigate={navigateTo} />
+    <ChatResources taskId={task.id} dockRootId={dockRootId} workdir={snapshotOnly ? undefined : previewDirectory(task)}>
+    <TimelineOptionsContext.Provider value={contextOptions}><div className={`chat-wrap chat-stream${following ? ' is-following' : ' is-reading'}`}>
+      <TurnMinimap key={task.id} turns={turns} activeNav={activeNav} onNavigate={navigateTo} />
       <div
         className="log chat"
         ref={logRef}
@@ -846,6 +884,7 @@ export const TurnTimeline = memo(function TurnTimeline({ task, turns, detachedMo
         </div>}
         {/* 页内搜索：吸顶不随内容滚动；命中按回合计数，↑↓/Enter 循环跳转（数据层匹配，含未渲染回合） */}
         <div className="chat-search">
+          {!searchOpen && <OpenResource key={task.id} />}
           {searchOpen && <div className="chat-search-bar" role="search">
             <Search size={12} className="chat-search-icon" aria-hidden="true" />
             <input
@@ -857,16 +896,17 @@ export const TurnTimeline = memo(function TurnTimeline({ task, turns, detachedMo
               onKeyDown={(event) => {
                 if (isComposingKey(event.nativeEvent)) return
                 if (event.key === 'Enter') { event.preventDefault(); gotoMatch(event.shiftKey ? -1 : 1) }
-                if (event.key === 'Escape') { event.preventDefault(); setSearchOpen(false) }
+                if (event.key === 'Escape') { event.preventDefault(); closeSearch() }
               }}
             />
             <span className="chat-search-count" aria-live="polite">{searchQuery.trim() ? (searchMatches.length ? `${searchPos < 0 ? '–' : searchPos + 1}/${searchMatches.length}` : '无匹配') : ''}</span>
             <button type="button" className="icon-btn" onClick={() => gotoMatch(-1)} disabled={!searchMatches.length} title="上一个匹配（Shift+Enter）" aria-label="上一个匹配"><ChevronUp size={12} aria-hidden="true" /></button>
             <button type="button" className="icon-btn" onClick={() => gotoMatch(1)} disabled={!searchMatches.length} title="下一个匹配（Enter）" aria-label="下一个匹配"><ChevronDown size={12} aria-hidden="true" /></button>
-            <button type="button" className="icon-btn" onClick={() => setSearchOpen(false)} title="关闭搜索（Esc）" aria-label="关闭搜索"><X size={12} aria-hidden="true" /></button>
+            <button type="button" className="icon-btn" onClick={closeSearch} title="关闭搜索（Esc）" aria-label="关闭搜索"><X size={12} aria-hidden="true" /></button>
           </div>}
-          {!searchOpen && <button type="button" className="icon-btn chat-search-trigger" onClick={() => setSearchOpen(true)} title="在执行记录中查找" aria-label="在执行记录中查找"><Search size={13} aria-hidden="true" /></button>}
+          {!searchOpen && <button type="button" className="icon-btn chat-search-trigger" ref={searchTriggerRef} onClick={() => setSearchOpen(true)} title="在执行记录中查找" aria-label="在执行记录中查找"><Search size={13} aria-hidden="true" /></button>}
         </div>
+        {!snapshotOnly && worktreeReclaimed(task) && <div className="chat-workspace-note">子任务目录已回收，文件预览显示主仓库当前内容。</div>}
         {firstVisible === 0 && preTurnDetached.length > 0 && <DetachedMonitorStrip groups={preTurnDetached} />}
         {turns.slice(firstVisible).map((turn, offset) => {
           const index = firstVisible + offset
@@ -881,6 +921,7 @@ export const TurnTimeline = memo(function TurnTimeline({ task, turns, detachedMo
             <Fragment key={`${task.id}:${index}`}>
               <TurnRow
                 taskId={task.id}
+                agentLabel={agentName || task.backend || '助手'}
                 turn={turn}
                 index={index}
                 streaming={streaming}
@@ -905,5 +946,6 @@ export const TurnTimeline = memo(function TurnTimeline({ task, turns, detachedMo
         <span className="chat-latest-hint"><ChevronDown size={11} aria-hidden="true" /></span>
       </button>}
     </div></TimelineOptionsContext.Provider>
+    </ChatResources>
   )
 })

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
-import { ArrowDownToLine, ArrowUpFromLine, ChevronDown, ChevronRight, GitBranch, GitCompareArrows, KeyRound, LayoutGrid, LoaderCircle, PanelLeftClose, PanelLeftOpen, RefreshCw, Terminal, X } from 'lucide-react'
+import { ArrowDownToLine, ArrowUpFromLine, ChevronDown, ChevronRight, GitBranch, GitCompareArrows, GitMerge, KeyRound, LayoutGrid, LoaderCircle, PanelLeftClose, PanelLeftOpen, RefreshCw, Terminal, X } from 'lucide-react'
 import type { GitAuthFailureHint, GitCompareMode, GitConflictKind, GitCredentialProvider, GitIntegrationWorktreeItem, GitIntegrationsData, GitOpenTarget, GitOutputEntry, GitPullMode,
   GitRepoSummaryItem, GitSyncData, GitSyncEphemeralCredential, GitSyncInput, GitUiBridge, GitUiDiffData, GitUiDiffRequest, GitWorkbenchStatus } from '../../../../shared/git-ui'
 import type { Task } from '../../../../shared/types'
@@ -297,7 +297,7 @@ function Workbench({ active = true, recentWorkspaces, tasks, onOpenTask, onAddWo
   </div>
   return <Repository key={location.dir} active={active} api={api} location={location} repos={repos} repoCache={repoCacheRef.current} refreshRepos={refreshRepos} reload={reload} addRepo={addRepo}
     failure={failure} dismiss={dismiss}
-    onRepo={dir => setLocation({ dir })} onOpenTask={onOpenTask}
+    onRepo={(dir, mode) => setLocation({ dir, mode })} onOpenTask={onOpenTask}
     choice={{ agents, agentId: agents.some(agent => agent.id === agentId) ? agentId : '', onAgent: setAgentId }} />
 }
 
@@ -342,7 +342,7 @@ function Preview({ actions, request, revision, onOpenBlame }: {
     }).catch(error => { if (id === sequence.current) setResult({ key, hint: String(error) }) })
     return () => { sequence.current++ }
   }, [api, key, revision])
-  const current = result?.key === key ? result : undefined
+  const current = result?.key === key && (!result.revision || result.revision === revision) ? result : undefined
   const hunkActionLabel = { stage: '正在暂存差异块…', unstage: '正在取消暂存差异块…', discard: '正在丢弃差异块…' } as const
   const lineActionLabel = { stage: '正在暂存选中行…', unstage: '正在取消暂存选中行…', discard: '正在丢弃选中行…' } as const
   const canApplyHunk = !!request && revision.ownership === 'writable-main' && !revision.conflictFiles.includes(request.file) && typeof api.applyHunk === 'function'
@@ -387,7 +387,7 @@ interface RepositoryProps {
   repos: GitRepoSummaryItem[]
   repoCache: Map<string, RepoSnapshotCache>
   choice: GitActions['choice']
-  onRepo: (dir: string) => void
+  onRepo: (dir: string, mode?: GitOpenTarget['mode']) => void
   onOpenTask: (id: string) => void
   refreshRepos: () => void
   reload: number
@@ -462,6 +462,18 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
   const [reviews, setReviews] = useState<GitIntegrationsData | undefined>(() => cached?.reviews)
   const [error, setError] = useState('')
   const [reviewError, setReviewError] = useState('')
+  const [checking, setChecking] = useState(true)
+  const shell = useRef<HTMLDivElement>(null)
+  const [compact, setCompact] = useState(false)
+  const [navigation, setNavigation] = useState<boolean>()
+  useLayoutEffect(() => {
+    const root = shell.current
+    if (!root || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(([entry]) => setCompact(entry.contentRect.width < 960))
+    observer.observe(root)
+    return () => observer.disconnect()
+  }, [])
+  useEffect(() => setNavigation(undefined), [compact])
   const [mode, setMode] = useState(() => location.mode ?? repoModes.get(dirKey))
   useLayoutEffect(() => {
     if (mode) repoModes.set(dirKey, mode)
@@ -474,6 +486,7 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
   const [compareFile, setCompareFile] = useState<GitUiDiffRequest>()
   const [blameTarget, setBlameTarget] = useState<{ file: string; refSha?: string; refLabel?: string } | null>(null)
   const [multiRepoOpen, setMultiRepoOpen] = useState(false)
+  const showNavigation = (navigation ?? (!compact && !sidebarCollapsed)) && !multiRepoOpen
   const [stashDiff, setStashDiff] = useState<GitUiDiffData>()
   const stashPreviewSeq = useRef(0)
   function invalidateStash() {
@@ -507,11 +520,15 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
   const entries = useOutput(api, repoDir)
 
   function toggleSidebar() {
-    setSidebarCollapsed(previous => {
-      const next = !previous
-      try { window.localStorage.setItem(sidebarCollapsedKey, next ? '1' : '0') } catch {}
-      return next
-    })
+    setMultiRepoOpen(false)
+    if (compact) {
+      setNavigation(!showNavigation)
+      return
+    }
+    const nextVisible = !showNavigation
+    setNavigation(undefined)
+    setSidebarCollapsed(!nextVisible)
+    try { window.localStorage.setItem(sidebarCollapsedKey, nextVisible ? '0' : '1') } catch {}
   }
 
   function updatePullMode(next: GitPullMode) {
@@ -528,6 +545,8 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
 
   const refresh = useCallback(async () => {
     const id = ++sequence.current
+    setChecking(true)
+    setReviewError('')
     lastRefresh.current = Date.now()
     staleWhileHidden.current = false
     try {
@@ -536,9 +555,19 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
       if (!snapshot.ok) { setStatus(undefined); setReviews(undefined); setError(snapshot.error); return }
       setError(''); setStatus(snapshot.data)
       repoCache.set(dirKey, { ...repoCache.get(dirKey), status: snapshot.data })
+      setReviews(previous => previous && snapshot.data.ownership !== 'readonly-managed' &&
+        (previous.currentHeadSha !== snapshot.data.headSha || previous.currentBranch !== snapshot.data.branch) ? undefined : previous)
       setMode(previous => previous ?? (changeCount(snapshot.data) ? 'working-tree' : 'log'))
       const list = await api.integrations(snapshot.data.repoDir).catch(reason => ({ ok: false as const, error: String(reason) }))
       if (id !== sequence.current) return
+      if (list.ok && snapshot.data.ownership !== 'readonly-managed' &&
+        ((list.data.currentHeadSha !== undefined && list.data.currentHeadSha !== snapshot.data.headSha) ||
+        (list.data.currentBranch !== undefined && list.data.currentBranch !== snapshot.data.branch))) {
+        setReviews(undefined)
+        repoCache.set(dirKey, { status: snapshot.data })
+        setReviewError('读取期间目标分支或提交已变化，请刷新后重新审查。')
+        return false
+      }
       const nextReviews = list.ok ? list.data : undefined
       setReviews(nextReviews)
       if (nextReviews) repoCache.set(dirKey, { status: snapshot.data, reviews: nextReviews })
@@ -546,6 +575,8 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
       return list.ok
     } catch (reason) {
       if (id === sequence.current) { setError(String(reason)); setStatus(undefined); setReviews(undefined) }
+    } finally {
+      if (id === sequence.current) setChecking(false)
     }
   }, [api, dir, dirKey, repoCache])
 
@@ -587,7 +618,12 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
     } catch (reason) { if (mounted.current) showError(reason) }
     finally {
       running.current = false
-      if (mounted.current) { setActiveOp(null); if (!readOnly) void refresh() }
+      if (mounted.current) {
+        setActiveOp(null)
+        if (!readOnly) {
+          void refresh()
+        }
+      }
     }
   }
   const dispatch: GitActions['dispatch'] = async input => {
@@ -692,11 +728,32 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
     return 'failed'
   }
 
+  async function readPushTarget() {
+    const fresh = await api.status(dir).catch(() => null)
+    if (!fresh?.ok || !mounted.current) return
+    const next = fresh.data
+    if (!status || next.branch !== status.branch || next.detached || next.unborn || next.conflictKind ||
+      next.ownership !== 'writable-main' || next.upstream !== status.upstream || next.remoteOrigin !== status.remoteOrigin ||
+      sharedPathKey(next.repoDir) !== sharedPathKey(status.repoDir)) {
+      ui.toast.error('拉取后分支、远端或工作区状态已变化，已停止自动推送。请刷新后核对。')
+      void refresh()
+      return
+    }
+    latestStatus.current = next
+    setStatus(next)
+    return next
+  }
+
   async function sync(
     op: GitSyncInput['op'],
     retry?: GitSyncInput,
     options?: SyncAuthOptions & { allowAutoPull?: boolean; expectedStatus?: GitWorkbenchStatus }
   ) {
+    if (retry && op !== 'fetch' && (retry.expectedHeadSha !== latestStatus.current?.headSha ||
+      retry.expectedBranch !== expectedRevision(latestStatus.current).expectedBranch)) {
+      ui.toast.error('登录期间分支或提交已变化，请核对后重新同步。')
+      return
+    }
     if (op === 'pull') {
       await pullAndMaybeResolve({
         retry,
@@ -715,11 +772,8 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
       ui.toast.info('检测到远端有新提交，先自动拉取合并后再推送…')
       const pulled = await pullAndMaybeResolve({ label: '远端有新提交，正在自动拉取合并…' })
       if (pulled !== 'ok' || !mounted.current) return
-      const fresh = await api.status(dir).catch(() => null)
-      if (!fresh?.ok || !mounted.current) return
-      latestStatus.current = fresh.data
-      setStatus(fresh.data)
-      await sync('push', undefined, { ...options, allowAutoPull: false, expectedStatus: fresh.data })
+      const fresh = await readPushTarget()
+      if (fresh) await sync('push', undefined, { ...options, allowAutoPull: false, expectedStatus: fresh })
       return
     }
     const opId = crypto.randomUUID()
@@ -784,23 +838,16 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
         saveCredentialOnSuccess: options?.saveCredentialOnSuccess
       })
       if (pulled !== 'ok' || !mounted.current) return
-      const fresh = await api.status(dir).catch(() => null)
-      if (!fresh?.ok || !mounted.current) return
-      latestStatus.current = fresh.data
-      setStatus(fresh.data)
-      await sync('push', undefined, { ...options, allowAutoPull: false, expectedStatus: fresh.data })
+      const fresh = await readPushTarget()
+      if (fresh) await sync('push', undefined, { ...options, allowAutoPull: false, expectedStatus: fresh })
     }
   }
 
   async function smartSyncAll() {
     const pulled = await pullAndMaybeResolve({ label: `一键同步：正在拉取更新（${PULL_STRATEGY_LABEL[pullMode]}）…` })
     if (pulled !== 'ok' || !mounted.current) return
-    const fresh = await api.status(dir).catch(() => null)
-    if (!fresh?.ok || !mounted.current) return
-    latestStatus.current = fresh.data
-    setStatus(fresh.data)
-    if (fresh.data.detached || fresh.data.unborn) return
-    await sync('push', undefined, { allowAutoPull: false, expectedStatus: fresh.data })
+    const fresh = await readPushTarget()
+    if (fresh) await sync('push', undefined, { allowAutoPull: false, expectedStatus: fresh })
   }
 
   async function openBackups() {
@@ -811,11 +858,15 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
   }
 
   const items = reviews?.items ?? []
+  const pending = items.filter(item => item.needsMerge)
+  const overviewRepos = useMemo(() => repos.map(repo => reviews && sharedPathKey(repo.repoDir) === sharedPathKey(repoDir)
+    ? { ...repo, pendingIntegrationCount: pending.length, pendingIntegrationUnknown: false } : repo), [repos, reviews, repoDir, pending.length])
   const review = reviewId ? items.find(item => reviewKey(item) === reviewId)
     : location.focusTaskId || location.focusBranch ? items.find(item => (!location.focusTaskId || item.taskId === location.focusTaskId) &&
       (!location.focusBranch || item.branch === location.focusBranch)) || items.find(item => item.taskId === location.focusTaskId)
       : items.find(item => item.needsMerge) || items[0]
   function selectReview(item: GitIntegrationWorktreeItem) {
+    if (compact) setNavigation(false)
     invalidateStash()
     setCompareState(null); setCompareFile(undefined); setBlameTarget(null); setMultiRepoOpen(false)
     setMode('integrations'); setReviewId(reviewKey(item)); setReviewFile(undefined)
@@ -827,7 +878,7 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
     setPathFilter(path)
     setMode('log')
   }
-  function openCompare(base?: string, target?: string) {
+  function openCompare(base?: string, target?: string, comparison: GitCompareMode = 'three-dot') {
     invalidateStash()
     setBlameTarget(null)
     setMultiRepoOpen(false)
@@ -835,7 +886,7 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
     const fallbackTarget = refs.localBranches.find(branch => branch.name !== fallbackBase)?.name
       || refs.remoteBranches[0]?.name || status?.headSha || ''
     setCompareFile(undefined)
-    setCompareState({ baseRef: base || fallbackBase, targetRef: target || fallbackTarget, mode: 'three-dot' })
+    setCompareState({ baseRef: base || fallbackBase, targetRef: target || fallbackTarget, mode: comparison })
   }
   function openBlame(filePath: string, refSha?: string, refLabel?: string) {
     invalidateStash()
@@ -872,7 +923,7 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
   const request: GitUiDiffRequest | undefined = compareState
     ? compareFile
     : reviewing
-      ? review?.sourceSha && review.targetSha && file ? { dir: repoDir, scope: 'range', file, baseRef: review.targetSha, targetRef: review.sourceSha } : undefined
+      ? review?.sourceSha && review.targetSha && file ? { dir: repoDir, scope: 'range', file, baseRef: review.mergeBaseSha || review.targetSha, targetRef: review.sourceSha } : undefined
       : mode === 'log' ? logFile : working && { dir, ...working }
   const disabled = busy || status?.ownership !== 'writable-main'
   const toggle = () => setOutput(value => !value)
@@ -880,7 +931,7 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
   const tabs = [
     ['log', '提交历史', undefined, '查看分支拓扑图、提交记录与历史文件差异'],
     ['working-tree', '工作区变更', status ? changeCount(status) : 0, '筛选待暂存与已暂存文件、编写说明并提交'],
-    ['integrations', '集成分支审查', items.length, '查看并合入 Agent 任务产出的集成分支改动']
+    ['integrations', '集成分支审查', reviews ? pending.length : undefined, '数字仅统计提交历史尚未合入的任务分支。代码可能已通过其他提交同步。']
   ] as const
 
   async function checkoutLocalBranch(name: string) {
@@ -915,26 +966,26 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
     ])
   }
 
-  return <div className="gw gw-shell" aria-label="Git 工作台">
+  return <div ref={shell} className="gw gw-shell" aria-label="Git 工作台" data-compact={compact}>
     <header className="gw-topbar">
-      <div className="gw-group">
-        <GitTooltip title={sidebarCollapsed ? '展开仓库侧栏' : '收起仓库侧栏'} desc="隐藏或显示左侧分支、标签与任务联动导航树">
-          <button type="button" className="gw-btn gw-btn-ghost gw-icon-only" aria-label={sidebarCollapsed ? '展开仓库侧栏' : '收起仓库侧栏'} aria-pressed={!sidebarCollapsed} disabled={busy} onClick={toggleSidebar}>
-            {sidebarCollapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
+      <div className="gw-group gw-repo-tools">
+        <GitTooltip title={showNavigation ? '收起仓库侧栏' : '展开仓库侧栏'} desc="隐藏或显示左侧分支、标签与任务联动导航树">
+          <button type="button" className="gw-btn gw-btn-ghost gw-icon-only" aria-label={showNavigation ? '收起仓库侧栏' : '展开仓库侧栏'} aria-expanded={showNavigation} aria-pressed={showNavigation} disabled={busy} onClick={toggleSidebar}>
+            {showNavigation ? <PanelLeftClose size={15} /> : <PanelLeftOpen size={15} />}
           </button>
         </GitTooltip>
         <GitTooltip title="切换仓库" desc="选择要管理的本地 Git 项目目录">
-          <select className="gw-select gw-repo-select" aria-label="选择仓库" disabled={busy} value={dir} onChange={event => onRepo(event.target.value)}>
+          <select className="gw-select gw-repo-select" aria-label="选择仓库" title={dir} disabled={busy} value={dir} onChange={event => onRepo(event.target.value)}>
             {!repos.some(repo => repo.repoDir === dir) && <option value={dir}>{dir}</option>}
-            {repos.map(repo => <option key={repo.repoDir} value={repo.repoDir} title={repo.repoDir}>{repo.name}{repo.branch && ` (${repo.branch})`}</option>)}
+            {repos.map(repo => <option key={repo.repoDir} value={repo.repoDir} title={repo.repoDir}>{repo.name}{repos.some(other => other !== repo && other.name === repo.name) && ` · ${repo.repoDir}`}</option>)}
           </select>
         </GitTooltip>
         <GitTooltip title="添加本地仓库" desc="选择本机已有 Git 目录并常驻保存到列表">
-          <button className="gw-btn gw-btn-ghost" disabled={busy} onClick={addRepo}>+ 添加仓库</button>
+          <button className="gw-btn gw-btn-ghost" aria-label="+ 添加仓库" disabled={busy} onClick={addRepo}>+<span className="gw-optional"> 添加仓库</span></button>
         </GitTooltip>
         <GitTooltip title="多仓库总览" desc="集中查看全部已知仓库的分支、改动、冲突与待合入状态，支持一键批量检查远端更新">
           <button type="button" className="gw-btn gw-btn-ghost" aria-pressed={multiRepoOpen} disabled={busy} onClick={() => setMultiRepoOpen(value => !value)}>
-            <LayoutGrid size={14} />多仓总览
+            <LayoutGrid size={14} /><span>多仓总览</span>
           </button>
         </GitTooltip>
       </div>
@@ -947,6 +998,11 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
             <span className="gw-sync-down">↓{status.behind}</span>
           </span>
           <ChevronDown size={12} aria-hidden="true" />
+        </button>
+      </GitTooltip>}
+      {!!pending.length && <GitTooltip title={`${pending.length} 个任务分支待合入`} desc={`目标 ${pending[0].targetBranch} 尚未包含这些提交。代码可能已另行同步，点击核对任务、文件与冲突。`}>
+        <button type="button" className="gw-btn gw-review-link" onClick={() => selectReview(pending[0])}>
+          <GitMerge size={14} />{pending.length} 待合入<ChevronRight size={13} />
         </button>
       </GitTooltip>}
       <div className="gw-sep" />
@@ -974,8 +1030,8 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
           ])}>{autoResolveConflict && <span className="gw-auto-resolve-badge" aria-label="已开启自动解冲突" />}<ChevronDown size={14} /></button>
         </GitTooltip>
       </div>
-      <div className="gw-spacer" />
-      <div className="gw-group">
+      <div className="gw-sep" />
+      <div className="gw-group gw-branch-tools">
         <GitTooltip title="新建分支" desc="基于当前提交创建一个新的本地分支">
           <button className="gw-btn gw-btn-ghost" disabled={disabled} onClick={() => commands.createBranch()}>+ 新建分支</button>
         </GitTooltip>
@@ -986,7 +1042,9 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
             { label: '弹出最新贮藏', title: '将最近一条贮藏应用回工作区并删除该记录', disabled: !refs.stashes.length, action: () => void commands.stash('pop', 'stash@{0}', refs.stashes[0]?.sha) }
           ])}>贮藏 ▾</button>
         </GitTooltip>
-        <div className="gw-sep" />
+      </div>
+      <div className="gw-spacer" />
+      <div className="gw-group gw-utility-tools">
         <GitTooltip title="凭据密码库" desc="使用系统加密管理各 Git 服务器的账号与访问令牌，拉取/推送免重复输入">
           <button className="gw-btn gw-btn-ghost" disabled={busy} onClick={() => setVaultOpen(true)}><KeyRound size={14} />凭据</button>
         </GitTooltip>
@@ -1014,7 +1072,7 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
       }} />}
     {status && <Protection status={status} />}
     <div className="gw-body">
-      {!sidebarCollapsed && <>
+      {showNavigation && <>
         <GitRepoSidebar width={sidebar.size} status={status} items={items} active={reviewing && !compareState && !multiRepoOpen ? review : undefined}
           onReview={selectReview}
           onCompareWithCurrent={targetRef => openCompare(status?.branch || status?.headSha, targetRef)}
@@ -1038,15 +1096,23 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
                 openCompare()
               }}><GitCompareArrows size={14} />对比分支/提交</button>
           </GitTooltip>
-          <span className="gw-spacer" /><span className="gw-faint gw-clip">提示：点击顶部分支快速切换 · 右侧可直接一键提交全部</span>
+          <span className="gw-spacer" />
+          {checking && <span role="status" className="gw-faint gw-clip">正在检查仓库…</span>}
+          {!checking && status && <code className="gw-head-id gw-clip" title={`${dir} · ${status.headSha}`}>{status.detached ? '分离 HEAD' : 'HEAD'} {status.headSha.slice(0, 8)}</code>}
         </div>
-        {reviewError && <div className="gw-notice">{reviewError}</div>}
+        {reviewError && !multiRepoOpen && <div className="gw-notice" role="alert">{reviewError}<button disabled={busy} onClick={() => void refresh()}>重试审查</button></div>}
         {multiRepoOpen ? <GitMultiRepoPane
-          repos={repos}
+          repos={overviewRepos}
           currentDir={dir}
           api={api}
           busy={busy}
           onSelectRepo={targetDir => { setMultiRepoOpen(false); onRepo(targetDir) }}
+          onReviewRepo={targetDir => {
+            if (sharedPathKey(targetDir) !== sharedPathKey(dir)) { onRepo(targetDir, 'integrations'); return }
+            if (pending.length) selectReview(pending[0])
+            else { setMultiRepoOpen(false); setCompareState(null); setBlameTarget(null); invalidateStash(); setReviewId(''); setMode('integrations') }
+            void refresh()
+          }}
           onAddRepo={addRepo}
           onClose={() => setMultiRepoOpen(false)}
           onReposUpdated={() => { refreshRepos(); void refresh() }}
@@ -1092,6 +1158,8 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
                 </div>
                 {reviewing && <IntegrationReviewPane key={review && `${reviewKey(review)}:${review.sourceSha}:${review.targetSha}:${reviews?.mainDirty}`}
                   status={status} actions={actions} item={review} mainDirty={!!reviews?.mainDirty} file={file}
+                  items={items} checking={checking} failed={!!reviewError} onReview={selectReview}
+                  onCompare={item => openCompare(item.targetSha, item.sourceSha, 'two-dot')}
                   onSelect={path => { invalidateStash(); setBlameTarget(null); setReviewFile(path) }} onWorkingTree={workingTree} />}
               </>}
             </section>
@@ -1114,7 +1182,7 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
               <GitDiffViewer data={stashDiff} />
             </div> : <Preview actions={actions} request={request} revision={status} onOpenBlame={openBlame} />}
           </div>
-        </> : <div className="gw-empty" role="status">{error || '正在读取仓库…'}</div>}
+        </> : <div className="gw-empty" role="status">{error || '正在读取仓库…'} {error && <button onClick={() => void refresh()}>重试</button>}</div>}
       </main>
     </div>
     <GitOutputDrawer entries={entries} open={output} onToggle={toggle} onBackups={() => void openBackups()} />

@@ -20,6 +20,7 @@ import {
   PanelLeftClose,
   Play,
   RotateCcw,
+  Search,
   SplitSquareHorizontal,
   Square,
   StickyNote,
@@ -44,7 +45,9 @@ import { isParkedQueued, isSuspendedRunning, suspendedDetailLabel, taskDisplaySt
 import { taskService } from '../task-service'
 import { ElapsedTime } from '../ui/ElapsedTime'
 import { isComposingKey, ui } from '../ui/interaction-center'
-import { scrollBehavior, scrollElementTo } from '../ui/motion'
+import { scrollElementTo } from '../ui/motion'
+import { ChatResources } from './ChatResources'
+import { previewDirectory } from '../ui/openWorkspacePreview'
 import { useInteractionSelector } from '../hooks/useInteraction'
 import { useInteractionLayer } from '../hooks/useInteractionLayer'
 import { useTaskEvents } from '../hooks/useTaskEvents'
@@ -657,26 +660,29 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   }, [updateActiveNav])
 
   useEffect(() => {
+    followingRef.current = true
     setFollowing(true)
     setActiveNav(Math.max(0, turns.length - 1))
-  }, [focusedTask.id])
+  }, [focusedNodeId, focusedTask.id])
 
   useEffect(() => {
     if (!followingRef.current) return
     const el = logRef.current
     if (el) el.scrollTop = el.scrollHeight
     scheduleUpdateActiveNav()
-  }, [turns.length, events.length, focusedTask.id, scheduleUpdateActiveNav])
+  }, [turns, focusedNodeId, focusedTask.id, scheduleUpdateActiveNav])
 
   const handleLogScroll = useCallback(() => {
     const el = logRef.current
     if (!el) return
     const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < FOLLOW_EPSILON
+    followingRef.current = nearBottom
     setFollowing(nearBottom)
     scheduleUpdateActiveNav()
   }, [scheduleUpdateActiveNav])
 
   const followLatest = useCallback(() => {
+    followingRef.current = true
     setFollowing(true)
     const el = logRef.current
     if (!el) return
@@ -685,10 +691,13 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   }, [turns.length])
 
   const navigateToTurn = useCallback((index: number) => {
+    const log = logRef.current
+    const target = log?.querySelector<HTMLElement>(`#turn-${index}`)
+    if (!log || !target) return
+    followingRef.current = false
     setActiveNav(index)
     setFollowing(false)
-    const el = logRef.current?.querySelector<HTMLElement>(`#turn-${index}`)
-    el?.scrollIntoView?.({ block: 'start', behavior: scrollBehavior() })
+    scrollElementTo(log, Math.max(0, log.scrollTop + target.getBoundingClientRect().top - log.getBoundingClientRect().top - 40))
   }, [])
 
   const handleRewind = useCallback(async (index: number) => {
@@ -711,7 +720,12 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     }
   }, [focusedTask.id, focusedTask.status, refreshEvents, turns])
 
-  const onSentFollowUp = useCallback(() => setFollowing(true), [])
+  const onSentFollowUp = useCallback(() => {
+    followingRef.current = true
+    setFollowing(true)
+    const log = logRef.current
+    if (log) log.scrollTop = log.scrollHeight
+  }, [])
 
   // 链尾收官横幅动作：标记 Issue 完成 / 接力下一阶段 / 继续追问排障 / 核对剩余阶段并收尾
   const [bannerBusy, setBannerBusy] = useState(false)
@@ -1028,7 +1042,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
       key: 'open-workdir',
       label: '在文件管理器打开目录',
       icon: <FolderOpen size={13} aria-hidden="true" />,
-      run: () => { void bridge.openPath(focusedTask.worktree?.path || rootTask.workdir) }
+      run: () => { void bridge.openPath(previewDirectory(focusedTask) || rootTask.workdir) }
     },
     {
       key: 'delete',
@@ -1134,6 +1148,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const showHandoffBrief = showTaskContext && (isChildView || isMemberView || Boolean(focusedTask.handoff) || Boolean(focusedTask.transfer) || turns.length > 2)
 
   return (
+    <ChatResources taskId={focusedTask.id} dockRootId={dockRootId} workdir={previewDirectory(focusedTask) || rootTask.workdir}>
     <div className="detail detail-page wb-shell">
       <MissionTree
         rootTask={rootTask}
@@ -1181,7 +1196,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
             {isMemberView ? (
               <span className="wb-stage-kind"><BrainCircuit size={13} aria-hidden="true" /> 会诊成员</span>
             ) : isChildView ? (
-              <span className="wb-stage-kind"><Zap size={13} aria-hidden="true" /> 派单{focusedTask.workerIndex != null ? ` #${focusedTask.workerIndex}` : ''}</span>
+              <span className="wb-stage-kind">{focusedTask.investigation ? <Search size={13} aria-hidden="true" /> : <Zap size={13} aria-hidden="true" />} {focusedTask.investigation ? '只读调查' : '派单'}{focusedTask.workerIndex != null ? ` #${focusedTask.workerIndex}` : ''}</span>
             ) : null}
 
             {focusedNodeId === rootId ? (
@@ -1548,11 +1563,11 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
                     {mergingToBase ? '合并中…' : `合并到 ${mergeTargetLabel}`}
                   </button>
                 )}
-                {currentIntegration.branch && (focusedTask.worktree?.path || rootTask.workdir) && (
+                {currentIntegration.branch && (previewDirectory(focusedTask) || rootTask.workdir) && (
                   <button
                     type="button"
                     className="mini link"
-                    onClick={() => void bridge.openPath(focusedTask.worktree?.path || rootTask.workdir)}
+                    onClick={() => void bridge.openPath(previewDirectory(focusedTask) || rootTask.workdir)}
                   >
                     打开仓库
                   </button>
@@ -1565,7 +1580,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
         {showHandoffBrief && (
           <details className="wb-handoff-brief">
             <summary className="wb-handoff-summary">
-              <span className="wb-handoff-tag">{isChildView ? '派单指令' : focusedTask.transfer ? '队长转接' : '交接摘要'}</span>
+              <span className="wb-handoff-tag">{isChildView ? (focusedTask.investigation ? '只读调查指令' : '派单指令') : focusedTask.transfer ? '队长转接' : '交接摘要'}</span>
               <span className="wb-handoff-meta">{focusedTask.transfer ? `${focusedTask.transfer.fromAgentName || focusedTask.transfer.fromBackend} → ${focusedTask.transfer.toAgentName || focusedTask.transfer.toBackend}` : focusedTask.backend}{focusedTask.thinking ? ` · 思考:${focusedTask.thinking}` : ''}</span>
               <span className="wb-handoff-preview">{focusedTask.prompt.replace(/\s+/g, ' ').slice(0, 120)}</span>
               <ChevronDown size={12} className="wb-handoff-caret" aria-hidden="true" />
@@ -1615,6 +1630,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
           ) : (
             <TurnTimeline
               task={focusedTask}
+              agentName={agents.find((agent) => agent.id === focusedTask.agentId)?.name}
               turns={turns}
               detachedMonitors={detachedMonitors}
               activeNav={activeNav}
@@ -1655,7 +1671,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
         {(isChildView || isMemberView) && (
           <footer className="wb-worker-monitor">
             <div className="wb-worker-monitor-info">
-              <span>{isMemberView ? '正在检视脑内会议专家发言实况' : '正在检视派单子任务对话'}</span>
+              <span>{isMemberView ? '正在检视脑内会议专家发言实况' : focusedTask.investigation ? '正在检视只读调查子任务对话（共享工作区 · 不改文件）' : '正在检视派单子任务对话'}</span>
               {focusedTask.worktree?.path && <span className="mono">{focusedTask.worktree.branch}</span>}
             </div>
             <div className="wb-worker-monitor-actions">
@@ -1788,5 +1804,6 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
         onMeeting={handleMeetingReport}
       />
     </div>
+    </ChatResources>
   )
 }

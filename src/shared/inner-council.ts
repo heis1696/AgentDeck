@@ -23,7 +23,7 @@ export interface InnerCouncilMemberInput {
   prompt: string
   /** 可选：借用现有 Agent 名册成员的 backend/model/preset（名称或 id），仅借模型配置不继承其人设与派单权 */
   from?: string
-  /** 可选：显式指定后端 id（如 claude / codex / zcode / agy） */
+  /** 可选：显式指定后端 id（如 claude / codex / zcode / agy / pi / workbuddy） */
   backend?: string
   /** 可选：覆盖本次参会思考强度 */
   thinking?: ThinkingLevel

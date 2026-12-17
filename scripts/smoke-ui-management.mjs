@@ -542,12 +542,13 @@ const realSettingsGet = api.settings.get
   await unmount()
   console.log('PASS SettingsView：保存期间编辑保留、探测结果归属、重复探测去重')
 
-  /* ------------- 7. AutomationView：创建在途时关闭 / 重开表单（deferred） ------------- */
-  console.log('[7] AutomationView：创建在途时关闭表单并重开，迟到结果不越界')
-  let lateRows = [{ id: 'late-1', name: '既有自动化', prompt: '保持列表非空', workdir: '', scheduleMinutes: 60, enabled: false, output: 'issue', createdAt: 1, updatedAt: 1 }]
+  /* ------------- 7. AutomationView：创建在途时关闭/重开竞态 + Automation Deck v2 交互契约 ------------- */
+  console.log('[7] AutomationView：创建在途时关闭表单并重开（迟到结果不越界）+ Automation Deck v2 全交互')
+  let lateRows = [{ id: 'late-1', kind: 'patrol', name: '既有自动化', prompt: '保持列表非空', workdir: '', scheduleMinutes: 60, enabled: false, output: 'issue', createdAt: 1, updatedAt: 1 }]
   const lateCreated = []
   let commitCreate = null
   api.automations.list = async () => lateRows.map((item) => ({ ...item }))
+  api.automations.runs = async () => []
   api.automations.create = (input) => new Promise((resolve) => {
     lateCreated.push(input)
     commitCreate = async () => {
@@ -558,6 +559,8 @@ const realSettingsGet = api.settings.get
   })
   await mount(AutomationView)
   const lateDialog = () => host.querySelector('.automation-dialog')
+  assert.equal(host.textContent.includes('待定'), false, '新版 Automation Deck 彻底移除「待定」徽标')
+  assert.equal(host.textContent.includes('暂不建议依赖'), false, '新版 Automation Deck 彻底移除劝退提示')
   assert.equal(host.querySelectorAll('.automation-row').length, 1, '列表已加载')
 
   await click(button('新建自动化'), '打开表单')
@@ -604,8 +607,182 @@ const realSettingsGet = api.settings.get
   assert.equal(lateDialog().querySelector('[data-automation-create-error]') === null, true, '迟到的失败不写进新表单')
   assert.equal(lastToast('error').text.includes('late create rejected'), true, '迟到失败仍有错误提示')
   assert.equal(field('名称', lateDialog()).querySelector('input').value, '', '新表单保持空表单复位')
+  await click(button('取消', lateDialog()), '关闭表单')
   await unmount()
-  console.log('PASS AutomationView：在途创建时关闭/重开表单，迟到的成功与失败都不越界')
+
+  // Automation Deck v2：剧本启动台句子式就地改参 + 5 节点管线 + 节点 Popover + 历史刻度回放 + Dry-Run 截断 + 编辑 + 抽屉
+  const deckOpenedTasks = []
+  const deckPlaybookRuns = []
+  const deckUpdates = []
+  let deckItems = [
+    {
+      id: 'pt-live',
+      kind: 'patrol',
+      name: '主分支巡检',
+      prompt: '检查最近提交',
+      workdir: 'D:\\repo-a',
+      agentId: 'review',
+      schedule: { mode: 'interval', minutes: 60 },
+      scheduleMinutes: 60,
+      changeGate: 'git_new_commit',
+      quotaGuard: 'tier3',
+      output: 'issue',
+      outputMode: 'issue_on_alert',
+      enabled: true,
+      lastStatus: 'alert',
+      createdAt: 200,
+      updatedAt: 200
+    },
+    {
+      id: 'pt-paused',
+      kind: 'patrol',
+      name: '夜间依赖检查',
+      prompt: '检查锁文件',
+      workdir: 'D:\\repo-a',
+      schedule: { mode: 'daily', hour: 22, minute: 0 },
+      scheduleMinutes: 1440,
+      changeGate: 'git_new_commit',
+      quotaGuard: 'tier2',
+      output: 'run_only',
+      outputMode: 'log_only',
+      enabled: false,
+      createdAt: 100,
+      updatedAt: 100
+    }
+  ]
+  const deckRuns = [
+    {
+      id: 'run-alert',
+      automationId: 'pt-live',
+      automationName: '主分支巡检',
+      startedAt: Date.now() - 60_000,
+      finishedAt: Date.now() - 40_000,
+      status: 'alert',
+      trigger: 'schedule',
+      workdir: 'D:\\repo-a',
+      taskId: 'task-alert-1',
+      issueId: 'iss-alert-1',
+      issueIdentifier: 'AD-99',
+      gitNote: '新增 2 提交',
+      quotaNote: '余量 66%',
+      summary: '发现硬编码色值，已自动建 Issue'
+    },
+    {
+      id: 'run-skip',
+      automationId: 'pt-live',
+      automationName: '主分支巡检',
+      startedAt: Date.now() - 120_000,
+      finishedAt: Date.now() - 119_000,
+      status: 'skipped_no_change',
+      trigger: 'schedule',
+      workdir: 'D:\\repo-a',
+      gitNote: 'HEAD 未变化',
+      summary: 'Git 无新变动，零消耗跳过'
+    }
+  ]
+  api.automations.list = async () => deckItems.map((item) => ({ ...item }))
+  api.automations.runs = async (automationId) => (automationId ? deckRuns.filter((r) => r.automationId === automationId) : deckRuns)
+  api.automations.create = async (input) => {
+    const item = { ...input, id: `pb-${deckItems.length + 1}`, createdAt: Date.now(), updatedAt: Date.now() }
+    deckItems = [...deckItems, item]
+    return item
+  }
+  api.automations.update = async (id, patch) => {
+    deckUpdates.push({ id, patch })
+    deckItems = deckItems.map((item) => (item.id === id ? { ...item, ...patch } : item))
+    return deckItems.find((item) => item.id === id) ?? null
+  }
+  api.automations.runPlaybook = async (id, input) => {
+    deckPlaybookRuns.push({ id, input })
+    return { ok: true }
+  }
+  api.automations.dryRun = async (id) => ({
+    ok: false,
+    automationId: id,
+    wouldRun: false,
+    stopAt: 'quota_guard',
+    gitNote: '新增 1 提交',
+    quotaNote: 'claude 最低剩余 8% ≤ tier3 阈值 15%，熔断跳过',
+    agentNote: '队员 审查工程师（claude）',
+    expectedOutput: 'issue_on_alert',
+    summary: '配额保护将熔断跳过（余量 8%）'
+  })
+
+  await mount(AutomationView, {
+    workspaceDir: 'D:\\repo-a',
+    recentWorkspaces: ['D:\\repo-a', 'D:\\repo-b'],
+    onOpenTask: (taskId) => deckOpenedTasks.push(taskId)
+  })
+  await settle()
+
+  // 启动台：内置 4 套剧本 + 句子内嵌参数 Popover 改参 + 发射 + 设为智能值班
+  assert.equal(host.querySelectorAll('.ad-lp-fav').length, 4, '无自建剧本时启动台展示 4 套内置高价值剧本')
+  await click(host.querySelector('[data-token-kind="var"][data-token-key="branch"]'), '点开剧本分支参数 Popover')
+  const pop = () => host.querySelector('.ad-popover')
+  assert(pop(), '句子参数轻量 Popover 打开')
+  await click(button('release/next', pop()), '切换分支参数')
+  assert.equal(pop(), null, '选完参数后 Popover 自动收起')
+  assert(host.querySelector('[data-token-kind="var"][data-token-key="branch"]').textContent.includes('release/next'), '句子参数就地更新')
+
+  await click(host.querySelector('[data-launch-playbook]'), '一步发射剧本')
+  await settle()
+  assert.equal(deckPlaybookRuns.length, 1, 'runPlaybook 被调用一次')
+  assert.equal(deckPlaybookRuns[0].input.workdir, 'D:\\repo-a', '携带当前工作区路径')
+  assert.equal(deckPlaybookRuns[0].input.variables.branch, 'release/next', '携带句子里修改后的变量')
+
+  await click(host.querySelector('[data-promote-patrol]'), '点击设为智能值班')
+  assert(lateDialog(), '设为智能值班打开弹窗')
+  assert(field('提示词', lateDialog()).querySelector('textarea').value.includes('release/next'), '值班草稿继承剧本与已改参数')
+  assert.equal(field('工作目录', lateDialog()).querySelector('input').value, 'D:\\repo-a', '值班草稿继承当前工作区')
+  await click(button('取消', lateDialog()), '关闭值班草稿弹窗')
+
+  // 智能值班：手风琴（1 展开 + 1 折叠微管线）+ 节点直操 + 刻度回放 + Dry-Run 截断 + 编辑 + 抽屉
+  assert.equal(host.querySelectorAll('.ad-patrol-expanded').length, 1, '默认手风琴展开 1 条智能值班')
+  assert.equal(host.querySelectorAll('.ad-patrol-compact.paused').length, 1, '暂停项折叠为微管线并归底')
+  assert(host.querySelector('.ad-pipeline-svg'), '展开态渲染真实 SVG 管线')
+
+  await click(host.querySelector('[data-pnode="gate"]'), '点击变动门控节点')
+  assert(pop(), '管线节点 Popover 打开')
+  await click(button('HEAD 或工作区改动', pop()), '切换门控策略')
+  assert(deckUpdates.some((u) => u.id === 'pt-live' && u.patch.changeGate === 'git_dirty_or_commit'), '节点点击直接调用 update 生效')
+
+  await click(host.querySelector('[data-replay-tick="run-skip"]'), '点击历史跳过刻度回放')
+  assert(host.querySelector('[data-replay-banner]'), '进入历史回放态并展示横幅')
+  assert(host.querySelector('[data-pnode="gate"].st-stop'), '回放跳过态门控节点呈拦截态')
+  assert(host.querySelector('[data-pnode="agent"].st-dead'), '回放跳过态执行者节点虚线截断')
+  assert(host.querySelector('.ad-pipe-line.is-dead'), '回放跳过态下游连线虚线截断')
+  await click(button('返回当前实时态', host.querySelector('[data-replay-banner]')), '退出回放')
+  assert.equal(host.querySelector('[data-replay-banner]'), null, '退出回放后恢复实时态')
+
+  await click(host.querySelector('[data-dry-run-btn]'), '点击预演下一次')
+  await settle()
+  assert(host.querySelector('[data-dryrun-banner]'), '显示 Dry-Run 预演横幅')
+  assert(host.querySelector('[data-pnode="quota"].st-warn'), 'Dry-Run 配额熔断高亮第 3 节点')
+  assert(host.querySelector('[data-pnode="agent"].st-dead'), 'Dry-Run 配额熔断截断后续节点')
+  await click(button('结束预演', host.querySelector('[data-dryrun-banner]')), '结束预演')
+
+  await click(button('查看 AD-99'), '点击跳转告警关联任务')
+  assert.deepEqual(deckOpenedTasks, ['task-alert-1'], '正确透传 onOpenTask(taskId)')
+
+  await click(host.querySelector('[data-edit-automation]'), '点击编辑值班')
+  assert(lateDialog(), '打开编辑弹窗')
+  assert.equal(field('名称', lateDialog()).querySelector('input').value, '主分支巡检', '编辑弹窗回填原值班名称')
+  await fill(field('名称', lateDialog()).querySelector('input'), '主分支质量门禁巡检')
+  await click(button('保存', lateDialog()), '保存编辑')
+  assert(deckUpdates.some((u) => u.id === 'pt-live' && u.patch.name === '主分支质量门禁巡检'), '编辑保存调用 update 落盘')
+  assert.equal(lateDialog(), null, '保存成功后关闭弹窗')
+
+  await click(host.querySelector('[data-open-runs-drawer]'), '打开运行记录抽屉')
+  assert(host.querySelector('.ad-drawer')?.textContent.includes('发现硬编码色值'), '运行记录抽屉展示完整记录')
+  await pressEscape()
+  assert.equal(host.querySelector('.ad-drawer'), null, 'Escape 关闭抽屉')
+
+  await click(host.querySelector('[data-open-all-playbooks]'), '打开全部剧本抽屉')
+  assert(host.querySelector('.ad-drawer')?.textContent.includes('重构前 3 视角脑内会诊'), '剧本库抽屉展示全部剧本')
+  await pressEscape()
+
+  await unmount()
+  console.log('PASS AutomationView：竞态安全契约 + Automation Deck v2（启动台/5节点管线/回放/预演/编辑/抽屉）')
 } finally {
   if (host.hasChildNodes()) await act(async () => reactRoot.render(null))
   process.off('unhandledRejection', onUnhandled)

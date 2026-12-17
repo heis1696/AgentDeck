@@ -143,6 +143,7 @@ await act(async () => {
   }))
 })
 assert.equal(renderedTurns().length, 30, '切任务后窗口重置回 30')
+assert.equal(logHost.querySelector('.chat-search-bar'), null, 'search closes on task change')
 const worklogAfterSwitch = logHost.querySelector('.worklog')
 assert.equal(worklogAfterSwitch.querySelectorAll('.log-line').length, 52, '切任务后 worklog 折叠状态重置（showAll 不跨任务继承）')
 
@@ -163,6 +164,29 @@ const turnTimeEl = logHost.querySelector('.turn-time')
 assert.ok(turnTimeEl, '纯文本回合（无 work）靠 startedAt 渲染页眉时间')
 assert.equal(turnTimeEl.textContent, expectedClock(startedAtTs).slice(0, 5), '.turn-time 正文为本地 HH:mm')
 assert.equal(turnTimeEl.getAttribute('title'), expectedFull(startedAtTs), '.turn-time title 为本地完整日期时间')
+
+// Manual collapse survives streaming and completion.
+const runningTurn = { ...startedTurn, done: false, items: [{ type: 'work', work: bigWork(1).slice(0, 2) }] }
+const renderRunning = (status, turn) => reactRoot.render(createElement(TurnTimeline, {
+  task: { ...task, id: 't4', status }, turns: [turn], activeNav: 0, following: true,
+  onFollowLatest: () => {}, onNavigate: () => {}, onRewind: () => {}, logRef: { current: null }, onScroll: () => {}
+}))
+await act(async () => { renderRunning('running', runningTurn) })
+const runningWorklog = logHost.querySelector('.worklog')
+assert.equal(runningWorklog.open, true, 'running worklog opens automatically')
+await act(async () => { runningWorklog.querySelector('summary').dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true })) })
+assert.equal(runningWorklog.open, false, 'running worklog can be collapsed')
+await act(async () => { renderRunning('running', { ...runningTurn, items: [{ type: 'work', work: bigWork(1).slice(0, 3) }] }) })
+assert.equal(runningWorklog.open, false, 'manual collapse persists')
+await act(async () => { renderRunning('done', { ...runningTurn, done: true }) })
+assert.equal(runningWorklog.open, false, 'manual collapse persists')
+await act(async () => { logHost.querySelector('.chat-search-trigger').dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
+const workSearch = logHost.querySelector('.chat-search-bar input')
+await act(async () => {
+  Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set.call(workSearch, 'x')
+  workSearch.dispatchEvent(new window.Event('input', { bubbles: true }))
+})
+assert.match(logHost.querySelector('.chat-search-count').textContent, /1$/, 'tool arguments are searchable')
 
 await act(async () => { reactRoot.unmount() })
 console.log('✅ TURN WINDOW SMOKE PASSED: 500 回合窗口化渲染 30、扩窗/跳转旧回合/长 worklog 折叠全过')

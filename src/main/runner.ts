@@ -1,8 +1,8 @@
 // 任务运行器：队列 + 生命周期 + 事件管道
 // 状态机：queued → running → done | failed | cancelled
-import { extractProtocolAction, isThinkingLevel, MAX_PENDING_FOLLOWUPS, MAX_PENDING_FOLLOWUP_CONTENT, PROTOCOL_ACTION_EVENT_TYPE, type ContextCompactResult, type ContextUsagePatch, type ExecutionOwner, type PendingFollowUp, type ProtocolActionData, type Task, type TaskEvent, type TaskSuspendedReason, type TaskSuspendedState, type ThinkingLevel, type ThinkingSource } from '../shared/types'
+import { extractProtocolAction, FEEDBACK_BOUNDARY_EVENT_TYPE, isThinkingLevel, MAX_PENDING_FOLLOWUPS, MAX_PENDING_FOLLOWUP_CONTENT, PROTOCOL_ACTION_EVENT_TYPE, type ContextCompactResult, type ContextUsagePatch, type ExecutionOwner, type FeedbackBoundaryChannel, type PendingFollowUp, type ProtocolActionData, type Task, type TaskEvent, type TaskSuspendedReason, type TaskSuspendedState, type ThinkingLevel, type ThinkingSource } from '../shared/types'
 import { mergeContextUsage, sameContextUsage } from '../shared/context-usage'
-import { nextEscalatedThinkingLevel, type TriageAssessInput, type TriageAssessResult } from '../shared/triage'
+import { isSystemAgent, nextEscalatedThinkingLevel, type TriageAssessInput, type TriageAssessResult } from '../shared/triage'
 import { deriveWorkspaceKeySync, isSubordinateActiveForLeader } from '../shared/team-evolution'
 import { DEFAULT_MAX_COUNCILS_PER_TASK } from '../shared/inner-council'
 import { DEFAULT_CONSULT_CONFIRM_SECONDS, DEFAULT_MAX_CONSULTS_PER_TASK, resolveConsultMode, type ConsultMode } from '../shared/consult'
@@ -13,9 +13,10 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import { sameExecutionOwner, type TaskExpectation, type TaskStore } from './store'
 import { createExecutionOwner } from './persistence'
-import { readTurnEndReason, turnErrorWithReason, type AgentBackend, type BackendMcpEndpoint, type BackendSession, type BackendSessionEvents, type BackendTurnEndReason, type BackendTurnStamp, type DelegationTransport, type PermissionRequest, type BackendTurnResult, type SystemPromptMode } from './backends/types'
-import { runDelegationLoop, parseContinueMerged, stripContinue, parseDelegates, stripDelegates, stripRoundNotes, stripReviews, parseConsultsMerged, stripConsults, parseInvestigatesMerged, stripInvestigates, ancestorBudget, escapeProtocolLiterals, findUnmatchedConsultOpens, findUnmatchedInvestigateOpens, unmatchedConsultOpenReason, unmatchedInvestigateOpenReason, MAX_DEPTH, MAX_TOTAL_ROUNDS, type AgentLike, type DelegateCall, type ConsultCall, type InvestigateCall, type IssueCommentLike } from './delegate'
-import { buildAgentPrompt, buildChildFollowUpPrompt, buildDelegationBlock, buildForkNativePrompt, buildForkSnapshotPrompt, buildHostFraming, buildFallbackMcpBrief, buildMcpDelegationBlock, buildTurnAnchor, buildWorkspaceMemoryIndexBlock, buildFamilyNotesBlock, buildFamilyNotesDeltaBlock, buildRelayOriginContextBlock, resolveConsultTargets, handoffNoteBlock, transferContextBlock, buildTransferReceiveCue, delegateRecoveryNotice, consultReplyFeedback, investigationFeedback, investigationNoticeFeedback, lateInvestigationNotice, CONTINUE_BLOCK, MCP_CONTINUE_BLOCK, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type HostRoleKind, type HostWorkspaceKind } from './prompts'
+import { readTurnEndReason, turnErrorWithReason, type AgentBackend, type BackendExtraMcpServer, type BackendMcpEndpoint, type BackendSession, type BackendSessionEvents, type BackendTurnEndReason, type BackendTurnStamp, type DelegationTransport, type PermissionRequest, type BackendTurnResult, type SystemPromptMode } from './backends/types'
+import { resolveAttachedMcpServers } from './backends/mcp-injection'
+import { createDelegationSession, parseContinueMerged, stripContinue, parseDelegates, stripDelegates, stripRoundNotes, stripReviews, parseConsultsMerged, stripConsults, parseInvestigatesMerged, stripInvestigates, ancestorBudget, escapeProtocolLiterals, findUnmatchedConsultOpens, findUnmatchedInvestigateOpens, unmatchedConsultOpenReason, unmatchedInvestigateOpenReason, MAX_DEPTH, MAX_TOTAL_ROUNDS, type AgentLike, type DelegateCall, type DelegationSession, type ConsultCall, type InvestigateCall, type IssueCommentLike } from './delegate'
+import { buildAgentPrompt, buildChildFollowUpPrompt, buildDelegationBlock, buildForkNativePrompt, buildForkSnapshotPrompt, buildHostFraming, buildFallbackMcpBrief, buildMcpDelegationBlock, buildTurnAnchor, buildWorkspaceMemoryIndexBlock, buildFamilyNotesBlock, buildFamilyNotesDeltaBlock, buildRelayOriginContextBlock, resolveConsultTargets, handoffNoteBlock, transferContextBlock, buildTransferReceiveCue, delegateRecoveryNotice, investigationNoticeFeedback, CONTINUE_BLOCK, buildMcpContinueBlock, MCP_HANDOFF_RECEIVE_CUE, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type HostRoleKind, type HostWorkspaceKind } from './prompts'
 import { parseRelayConclusionMerged, relayConclusionTimelineText, stripRelayConclusion } from './relay-conclusion'
 import { McpDelegationServer, isAgentDeckMcpToolName, readTextPage, type McpRunBinding } from './mcp-delegation-server'
 import {
@@ -35,7 +36,27 @@ import type { InnerCouncilService } from './inner-council'
 import type { ConsultService } from './consult-service'
 import { isOfficeTask } from './agent-sessions'
 import { findHandoffSuccessor, prepareManualTaskStart, repeatsHandoffPhase } from './handoff'
-import { branchExists, branchHead, createWorktreeAtBranch, inspectLargeRepoHint, reclaimWorktree, reopenWorktreeForBranch, resolveRepositoryRoot, sameWorktreePath, type GitRepositoryProbeResult, type LargeRepoHint } from './git'
+import { branchExists, branchHead, createWorktreeAtBranch, inspectLargeRepoHint, reclaimWorktree, reopenWorktreeForBranch, reportCopyRelPath, resolveRepositoryRoot, sameWorktreePath, writeReportCopy, type GitRepositoryProbeResult, type LargeRepoHint } from './git'
+import { capFamilyNotesDelta, countCodepoints } from './execution/feedback-budget'
+import {
+  buildFeedbackCopyMarkdown,
+  createRunFeedbackState,
+  formatReportTurnSuffix,
+  persistFeedbackReportCopy,
+  type FeedbackReport,
+  type PersistedReportCopyInfo,
+  type RunFeedbackState
+} from './execution/feedback-store'
+import {
+  buildConsultFeedbackPlan,
+  buildCouncilFeedbackPlan,
+  buildInvestigateFeedbackPlan,
+  FeedbackPipeline,
+  renderLateInvestigationAttachment,
+  type ConsultFeedbackEntry,
+  type CouncilFeedbackSectionSpec
+} from './execution/feedback-pipeline'
+import { TurnCoordinator, computeMaxFeedbackTurns } from './execution/turn-coordinator'
 import { runCondition, runIdentity, TURN_ISOLATION_REQUIRED, RESUME_UNSUPPORTED_MESSAGE } from './execution/identity'
 import type { RunClaim, TurnRecord } from './execution/identity'
 import { SessionTurnRouter } from './execution/session-turn-router'
@@ -113,8 +134,7 @@ export const MAX_CONSULT_ROUNDS = 2
 /** 同一 Issue 上 <continue> 自继链上限（防无限自我接力） */
 const MAX_HANDOFF_CHAIN = 8
 
-/** 迟到调查回灌随消息附带的篇幅上限：单篇字符数与条数（超出截断并注明，全文仍在子单里） */
-const LATE_INVESTIGATION_MAX_CHARS = 12_000
+/** 迟到调查回灌单次随消息附带的条数上限（单篇全文走统一无损落盘 + 预算节选，绝不硬截断） */
 const LATE_INVESTIGATION_MAX_REPORTS = 5
 import { classifyFailure } from './failure'
 import { canTransition } from '../shared/taskflow'
@@ -181,6 +201,8 @@ export class TaskRunner {
     maxGlobalClonesPerLeader?: number
     maxWorkspaceClonesPerLeader?: number
     maxCouncilsPerTask?: number
+    /** 可选：覆盖单 Run 全局回灌总回合数保险上限（默认由 computeMaxFeedbackTurns 计算，供测试/极端场景调参） */
+    maxFeedbackTurns?: number
   }
   /** 执行内核（批次 2）：会话/回合身份/句柄/失效/退出确认原语的状态唯一所有者，
    *  在构造函数最前装配（端口回调引用 runner 编排面，惰性生效）。 */
@@ -249,8 +271,10 @@ export class TaskRunner {
   private readonly compactingTasks = new Set<string>()
   /** 本地回环 Per-Run MCP Server（惰性拉起，服务支持 delegationTransport='mcp' 的后端） */
   private readonly mcpServer = new McpDelegationServer()
-  /** 运行中领队任务的当前委派轮数（供 MCP 上下文实时反映剩余轮数预算） */
-  private readonly runRoundCounters = new Map<string, number>()
+  /** Run 级回灌状态所有权（按 RunClaim 持有，与 McpDelegationServer 解耦；startIsolatedTurn 同 Run 复用，新 Run 新建，compare-and-delete 防误删） */
+  private readonly runFeedbackStates = new Map<string, RunFeedbackState>()
+  /** 非 Git / 只读 / 不可写工作区的托管报告副本兜底目录（由主进程注入 userData/reports） */
+  private fallbackReportsDir: string | null = null
   /** 单次运行期自动合入到当前分支的状态追踪器（跨 MCP submit_review 即时合入与委派收尾共享） */
   private readonly runMergeTrackers = new Map<string, RunBaseMergeTracker>()
   /** 单次运行期新建工作区记忆计数（按 taskId + claim.runId 绑定，防一次任务顺手刷多条，更新已有条目不占额度） */
@@ -556,7 +580,8 @@ export class TaskRunner {
       ancestorBudget: (taskId) => ancestorBudget(this.store, taskId),
       ledger: this.delegateLedger,
       monitorManager: this.monitorManager,
-      emitHostMonitorEvent: (taskId, event, expected) => this.emitHostMonitorEvent(taskId, event, expected)
+      emitHostMonitorEvent: (taskId, event, expected) => this.emitHostMonitorEvent(taskId, event, expected),
+      onInvestigationRound: (taskId, claim) => this.recordInvestigationRound(taskId, claim)
     })
     this.permissionBroker = new PermissionBroker((taskId, request) => {
       send('task:permission', { taskId, request })
@@ -590,7 +615,9 @@ export class TaskRunner {
     // （原 cancel() 内联语义；terminateTask 自带的全量子任务终止不受影响）
     this.pipeline.addSettleHook((task, outcome, context) => {
       if (context.source !== 'cancel' || outcome !== 'cancelled') return
-      for (const child of this.store.list().filter((t) => t.parentTaskId === task.id && (t.status === 'running' || t.status === 'queued'))) {
+      for (const child of this.store.list().filter((t) =>
+        t.parentTaskId === task.id && (t.status === 'running' || t.status === 'queued' || (t.status === 'failed' && this.hasPendingRetry(t.id)))
+      )) {
         void this.cancel(child.id)
       }
     })
@@ -702,9 +729,10 @@ export class TaskRunner {
     claim: RunClaim,
     generation: number,
     sessionOwner: string | undefined,
-    onTurnEnd?: (r: BackendTurnResult) => void
+    onTurnEnd?: (r: BackendTurnResult) => void,
+    onObservedEvent?: (event: RunnerEvent) => void
   ): TurnRecord {
-    return this.kernel.openTurn(taskId, router, claim, generation, sessionOwner, onTurnEnd)
+    return this.kernel.openTurn(taskId, router, claim, generation, sessionOwner, onTurnEnd, onObservedEvent)
   }
 
   /** facade：会话复用门禁已迁内核 */
@@ -854,7 +882,8 @@ export class TaskRunner {
     if (scope.delegationLedger) {
       this.mcpServer.unregisterTask(taskId)
       this.backgroundObserver.clearRun(taskId)
-      this.runRoundCounters.delete(taskId)
+      const state = this.runFeedbackStates.get(taskId)
+      if (state) this.closeRunFeedbackState(taskId, state, true)
       this.runMergeTrackers.delete(taskId)
       this.runMemoryCreates.delete(taskId)
       this.activeMeetingTurns.delete(taskId)
@@ -981,6 +1010,108 @@ export class TaskRunner {
     this.getSharedDir = getSharedDir
   }
 
+  /** 托管报告副本兜底目录（非 Git / 只读 / 不可写工作区落盘用，挂接 userData/reports 并纳入同生命周期清理） */
+  attachFallbackReportsDir(dir: string) {
+    this.fallbackReportsDir = dir.trim() || null
+  }
+
+  /** 统一无损报告副本落盘入口（Git 可写仓写 .agentdeck-reports/<realTaskId>[__tN].md，非 Git/只读/不可写自动兜底 userData） */
+  async persistFeedbackCopy(input: {
+    sourceTaskId: string
+    workdir?: string
+    readOnlyWorkspace?: boolean
+    markdown: string
+    turnSuffix?: string
+  }): Promise<PersistedReportCopyInfo | null> {
+    return persistFeedbackReportCopy({
+      resolveRepoRoot: (wd) => resolveRepositoryRoot(wd),
+      writeRepoCopy: (wd, id, md, suffix) => writeReportCopy(wd, id, md, suffix),
+      relPath: (wd, abs) => reportCopyRelPath(wd, abs),
+      fallbackReportsDir: this.fallbackReportsDir ?? undefined
+    }, input)
+  }
+
+  /** RunFeedbackState 生命周期 1：claimRun 后、registerRun 前创建当前 Run 的独立回灌状态 */
+  private openRunFeedbackState(claim: RunClaim): RunFeedbackState {
+    const prev = this.runFeedbackStates.get(claim.taskId)
+    if (prev && prev.runId !== claim.runId) {
+      prev.phase = 'closed'
+    }
+    const baseRoundsUsed = this.store.get(claim.taskId)?.roundsUsed ?? 0
+    const created = createRunFeedbackState(claim.taskId, claim.runId, baseRoundsUsed)
+    this.runFeedbackStates.set(claim.taskId, created)
+    return created
+  }
+
+  /** RunFeedbackState 生命周期 2：同 Run 内获取（startIsolatedTurn 复用同一状态，绝不重置可读索引与动作台账） */
+  private ensureRunFeedbackState(claim: RunClaim): RunFeedbackState {
+    const existing = this.runFeedbackStates.get(claim.taskId)
+    if (existing && existing.runId === claim.runId) return existing
+    return this.openRunFeedbackState(claim)
+  }
+
+  /** 读取当前 Run 已消耗的委派轮数（单点来源：RunFeedbackState.budget.delegateRounds，消除 runRoundCounters 漂移） */
+  private currentDelegateRounds(taskId: string, runId?: string): number {
+    const state = this.runFeedbackStates.get(taskId)
+    if (!state || (runId !== undefined && state.runId !== runId)) return 0
+    return state.budget.delegateRounds
+  }
+
+  /** 预算单写：将 RunFeedbackState.budget（delegateRounds + investigationCount）单点落库到 Task.roundsUsed */
+  private syncTaskRoundsUsed(taskId: string, claim: RunClaim, opts?: { includeDelegateRounds?: boolean }): void {
+    const state = this.runFeedbackStates.get(taskId)
+    if (!state || state.runId !== claim.runId || !this.isCurrentRun(claim)) return
+    const delegateCount = opts?.includeDelegateRounds === false ? 0 : state.budget.delegateRounds
+    const total = state.baseRoundsUsed + delegateCount + state.budget.investigationCount
+    if (total <= 0) return
+    const current = this.store.get(taskId)
+    if (!current || current.roundsUsed === total) return
+    this.store.updateIf(taskId, runCondition(claim), { roundsUsed: total })
+  }
+
+  /** 只读调查扣减父任务预算（单写入口：取代 child-spawner 直接改写 Task.roundsUsed；不提前发布未收尾的 delegateRounds） */
+  private recordInvestigationRound(taskId: string, claim: RunClaim): void {
+    const state = this.ensureRunFeedbackState(claim)
+    state.budget.investigationCount += 1
+    this.syncTaskRoundsUsed(taskId, claim, { includeDelegateRounds: false })
+  }
+
+  /** 查询当前 Run 是否存在尚未收编/在途的异步协作（供 ask_user 受理期双向互斥使用） */
+  private describePendingAsyncWork(taskId: string, claim: RunClaim): string[] {
+    const reasons: string[] = []
+    const state = this.runFeedbackStates.get(taskId)
+    if (state && state.runId === claim.runId) {
+      if (state.actions.investigates.length > 0) reasons.push(`只读调查(${state.actions.investigates.length})`)
+      if (state.actions.consults.length > 0) reasons.push(`专项咨询(${state.actions.consults.length})`)
+      if (state.actions.councils.length > 0) reasons.push(`脑内会议(${state.actions.councils.length})`)
+      if (state.actions.handoff) reasons.push('阶段接力')
+      if (state.pendingDelegateChildIds.size > 0) reasons.push(`在途派单子任务(${state.pendingDelegateChildIds.size})`)
+      if (state.inFlightAsyncAccepts > 0) reasons.push('受理中的异步协作')
+    }
+    if (this.delegateLedger.hasPendingSpawns(taskId)) reasons.push('在途派单/追问')
+    return reasons
+  }
+
+  /** RunFeedbackState 生命周期 4a：收尾前先置 closing 关闭新增动作入口 */
+  private beginClosingRunFeedbackState(taskId: string, claim: RunClaim): void {
+    const current = this.runFeedbackStates.get(taskId)
+    if (current && current.runId === claim.runId && current.phase === 'active') {
+      current.phase = 'closing'
+    }
+  }
+
+  /** RunFeedbackState 生命周期 5：compare-and-delete 释放，防旧 Run finally 误删新 Run 状态 */
+  private closeRunFeedbackState(taskId: string, expected: RunFeedbackState | string, abort = false): void {
+    const current = this.runFeedbackStates.get(taskId)
+    if (!current) return
+    const matches = typeof expected === 'string' ? current.runId === expected : current === expected
+    if (!matches) return
+    if (current.phase === 'active') current.phase = 'closing'
+    if (abort && !current.controller.signal.aborted) current.controller.abort()
+    current.phase = 'closed'
+    this.runFeedbackStates.delete(taskId)
+  }
+
   private teamEvolution: TeamEvolutionService | null = null
   /** 团队自进化服务（供领队自主查看战绩、Copy 派生、调优、退役与通用原型停用） */
   attachTeamEvolution(service: TeamEvolutionService) {
@@ -1046,6 +1177,8 @@ export class TaskRunner {
   private onContinue: ContinueHandler | null = null
   private onConsult: ConsultHandler | null = null
   private onInvestigate: InvestigateHandler | null = null
+  /** 标记由 createInvestigateHandler 构造的生产处理器，使同回合多项只读调查可批量建单并真正并行等待 */
+  private readonly investigateBatchWait = new WeakMap<InvestigateHandler, ChildWaitTuning>()
   /** 阶段接力处理器（主进程接 createTask：同 issue 新 run、新会话硬切） */
   attachContinue(handler: ContinueHandler) {
     this.onContinue = handler
@@ -1132,6 +1265,36 @@ export class TaskRunner {
   private note(taskId: string, text: string, expected: TaskExpectation = {}) {
     const full = this.store.appendEvent(taskId, { ts: Date.now(), kind: 'status' as const, text }, expected)
     if (full) this.pushEvent(taskId, full)
+  }
+
+  /** 结构化回灌回合边界留痕（持久化 status 事件 + type='agentdeck.feedback'，供 TurnTimeline 精准切分回合） */
+  private emitFeedbackBoundary(taskId: string, channel: FeedbackBoundaryChannel, text: string, expected: TaskExpectation = {}, feedbackId?: string) {
+    const full = this.store.appendEvent(
+      taskId,
+      { ts: Date.now(), kind: 'status' as const, type: FEEDBACK_BOUNDARY_EVENT_TYPE, text, data: { ...(feedbackId ? { feedbackId } : {}), channel, boundary: 'turn-start' as const } },
+      expected
+    )
+    if (full) this.pushEvent(taskId, full)
+  }
+
+  /** 联动取消父任务名下所有在途回灌源（咨询确认/子单 + 脑内会议 + RunFeedbackState.controller），单项失败记日志不阻断其余清理 */
+  private async cancelFeedbackForRun(taskId: string, runId?: string): Promise<void> {
+    const state = this.runFeedbackStates.get(taskId)
+    if (state && (!runId || state.runId === runId)) {
+      if (state.phase === 'active') state.phase = 'closing'
+      if (!state.controller.signal.aborted) state.controller.abort()
+    }
+    const ops: Array<{ label: string; run: Promise<unknown> }> = []
+    if (this.consultService) ops.push({ label: 'consultService', run: this.consultService.cancelForParent(taskId, runId) })
+    if (this.innerCouncil) ops.push({ label: 'innerCouncil', run: this.innerCouncil.cancelForParent(taskId, runId) })
+    if (!ops.length) return
+    const results = await Promise.allSettled(ops.map((item) => item.run))
+    for (let i = 0; i < results.length; i++) {
+      const r = results[i]
+      if (r.status === 'rejected') {
+        console.warn(`[TaskRunner] cancelFeedbackForRun(${ops[i].label}) failed for ${taskId}:`, r.reason)
+      }
+    }
   }
 
   /** MCP 结构化协作动作留痕（持久化 status 事件 + type='agentdeck.action'，供渲染层输出特殊卡片/芯片） */
@@ -1295,55 +1458,119 @@ export class TaskRunner {
 
   /** 生产调查处理器（index.ts 接线；smoke 经 wait 注入调参）：建只读调查子单 → 经统一子任务等待原语
    *  等其终态 → 带类型回执。不设固定时限：子单在推进就一直等；等待期间让出调度槽（挂起态 investigating）
-   *  并按心跳把「仍在等」落到领队时间线。触顶或子单失败一律如实回执，绝不伪装成调查报告。 */
+   *  并按心跳把「仍在等」落到领队时间线。触顶或子单失败一律如实回执，绝不伪装成调查报告。
+   *  同回合存在多项调查时，completeInvestigates 走 runInvestigateBatch 一次性建单并并行等待。 */
   createInvestigateHandler(wait: ChildWaitTuning = {}): InvestigateHandler {
-    return async ({ sourceTaskId, call, depth }) => {
-      if (depth >= 1) return { kind: 'failed', text: '调查深度已达上限；请基于已有信息判断。' }
-      // H1：建单前先冻结父运行归属，防止异步建单期间父任务换代后旧调查借新运行挂起/抢槽
-      const claim = this.kernel.claimOf(sourceTaskId)
-      if (!claim || !this.isCurrentRun(claim)) return null
+    const handler: InvestigateHandler = async ({ sourceTaskId, call, depth }) => {
+      const [receipt] = await this.runInvestigateBatch(sourceTaskId, [call], depth, wait)
+      return receipt ?? null
+    }
+    this.investigateBatchWait.set(handler, wait)
+    return handler
+  }
+
+  /** 同回合多项只读调查批量执行：一次性全部建单入队（避免第 2 单苦等第 1 单结束才创建与串行执行），
+   *  再经单次 waitForChildTasks 统一挂起让位（waitingCount 如实反映全部在途数）并按原序汇总回执；
+   *  同时完整保留 M2/B3/H1/H2 MonitorManager 归属绑定、重试换绑与版本期望核验。 */
+  private async runInvestigateBatch(
+    sourceTaskId: string,
+    calls: readonly InvestigateCall[],
+    depth: number,
+    wait: ChildWaitTuning = {}
+  ): Promise<Array<InvestigateReceipt | null>> {
+    const results: Array<InvestigateReceipt | null> = new Array(calls.length).fill(null)
+    // H1：建单前先冻结父运行归属，防止异步建单期间父任务换代后旧调查借新运行挂起/抢槽
+    const claim = this.kernel.claimOf(sourceTaskId)
+    if (!claim || !this.isCurrentRun(claim)) return results
+    const spawned: Array<{ index: number; call: InvestigateCall; child: Task }> = []
+    for (let i = 0; i < calls.length; i++) {
+      const call = calls[i]
+      if (depth >= 1) {
+        results[i] = { kind: 'failed', text: '调查深度已达上限；请基于已有信息判断。' }
+        continue
+      }
       const child = await this.spawnInvestigateChild(sourceTaskId, call)
-      if (!this.isCurrentRun(claim)) return null
-      if (!child) return { kind: 'failed', text: `调查未能接单：${call.to}` }
+      if (!this.isCurrentRun(claim)) return calls.map(() => null)
+      if (!child) {
+        results[i] = { kind: 'failed', text: `调查未能接单：${call.to}` }
+        continue
+      }
       const freshChild = this.store.get(child.id) ?? child
       const initialTargetRunId = freshChild.runId ?? child.runId
       if (!initialTargetRunId && freshChild.status === 'queued') {
         this.pendingInitialInvestigationRun.add(child.id)
       }
-      let monitorId: string | undefined
-      let settledSnapshot: Task | undefined
-      const exit = await waitForChildTasks({
-        ids: () => [child.id],
-        get: (id) => this.store.get(id),
-        isSettled: (task) => {
-          const settled = this.isInvestigationSettled(task)
-          if (settled) settledSnapshot = { ...task }
-          return settled
-        },
-        active: () => this.isCurrentRun(claim),
-        onWaiting: (live) => {
-          if (live > 0) this.suspendForWait(sourceTaskId, claim, { reason: 'investigating', waitingCount: live })
-          else this.resumeFromWait(sourceTaskId, claim)
-        },
-        onHeartbeat: ({ elapsedMs }) => {
-          const latest = this.store.get(child.id)
-          const waited = elapsedMs < 60_000 ? `${Math.max(1, Math.round(elapsedMs / 1000))} 秒` : `${Math.round(elapsedMs / 60_000)} 分钟`
-          this.note(sourceTaskId, `⏳ 等待只读调查（${call.to}）：已 ${waited}，子单${latest ? (latest.status === 'queued' ? '排队中' : '运行中') : '已消失'}`,
-            runCondition(claim))
+      spawned.push({ index: i, call, child })
+    }
+    if (!spawned.length) return results
+    const capMs = wait.totalCapMs ?? waitTotalCapMs()
+    const capLabel = capMs < 120_000 ? `${Math.max(1, Math.round(capMs / 1000))} 秒` : `${Math.round(capMs / 60_000)} 分钟`
+    const settledSnapshots = new Map<string, Task>()
+    let singleMonitorId: string | undefined
+    const singleTarget = spawned.length === 1 ? spawned[0] : undefined
+    const singleFresh = singleTarget ? (this.store.get(singleTarget.child.id) ?? singleTarget.child) : undefined
+    const singleInitialRunId = singleTarget ? (singleFresh?.runId ?? singleTarget.child.runId) : undefined
+    const exit = await waitForChildTasks({
+      ids: () => spawned.map((item) => item.child.id),
+      get: (id) => this.store.get(id),
+      isSettled: (task) => {
+        const settled = this.isInvestigationSettled(task)
+        if (settled && !settledSnapshots.has(task.id)) settledSnapshots.set(task.id, { ...task })
+        return settled
+      },
+      active: () => this.isCurrentRun(claim),
+      onWaiting: (live) => {
+        if (live > 0) this.suspendForWait(sourceTaskId, claim, { reason: 'investigating', waitingCount: live })
+        else this.resumeFromWait(sourceTaskId, claim)
+      },
+      onHeartbeat: ({ elapsedMs }) => {
+        const waited = elapsedMs < 60_000 ? `${Math.max(1, Math.round(elapsedMs / 1000))} 秒` : `${Math.round(elapsedMs / 60_000)} 分钟`
+        const liveItems = spawned.filter((item) => {
+          const latest = this.store.get(item.child.id)
+          return latest ? !this.isInvestigationSettled(latest) : false
+        })
+        if (liveItems.length <= 1) {
+          const target = liveItems[0] ?? spawned[0]
+          const latest = this.store.get(target.child.id)
+          this.note(
+            sourceTaskId,
+            `⏳ 等待只读调查（${target.call.to}）：已 ${waited}，子单${latest ? (latest.status === 'queued' ? '排队中' : '运行中') : '已消失'}`,
+            runCondition(claim)
+          )
+          return
         }
-      }, {
-        ...wait,
-        monitor: {
-          manager: this.monitorManager,
-          identity: { taskId: sourceTaskId, runId: claim.runId },
-          targetId: child.id,
-          ...(initialTargetRunId ? { targetRunId: initialTargetRunId } : {}),
-          ownerToken: claim.owner?.instance,
-          deliveryObligation: true,
-          onOpened: (id) => { monitorId = id }
-        }
-      })
-      if (exit === 'inactive' || !this.isCurrentRun(claim)) return null
+        const summary = liveItems.map((item) => {
+          const latest = this.store.get(item.child.id)
+          return `${item.call.to}(${latest?.status === 'queued' ? '排队中' : '运行中'})`
+        }).join('、')
+        this.note(
+          sourceTaskId,
+          `⏳ 等待 ${liveItems.length} 项只读调查（${summary}）：已 ${waited}`,
+          runCondition(claim)
+        )
+      }
+    }, {
+      ...wait,
+      monitor: singleTarget
+        ? {
+            manager: this.monitorManager,
+            identity: { taskId: sourceTaskId, runId: claim.runId },
+            targetId: singleTarget.child.id,
+            ...(singleInitialRunId ? { targetRunId: singleInitialRunId } : {}),
+            ownerToken: claim.owner?.instance,
+            deliveryObligation: true,
+            onOpened: (id) => { singleMonitorId = id }
+          }
+        : {
+            manager: this.monitorManager,
+            identity: { taskId: sourceTaskId, runId: claim.runId },
+            targetId: `investigate-batch:${sourceTaskId}`,
+            ownerToken: claim.owner?.instance
+          }
+    })
+    if (exit === 'inactive' || !this.isCurrentRun(claim)) return calls.map(() => null)
+    for (const { index, child } of spawned) {
+      const monitorId = singleTarget?.child.id === child.id ? singleMonitorId : undefined
       const boundRunId = monitorId ? this.monitorManager.get(monitorId)?.target.runId : undefined
       const receiptFromSettled = (snap: Task): InvestigateReceipt => {
         const expected = this.childVersionExpectation(snap)
@@ -1359,7 +1586,7 @@ export class TaskRunner {
         const cur = this.store.get(child.id)
         const retryCancelled = monitorId ? this.cancelledRetryLineage.get(monitorId) : undefined
         if (retryCancelled && cur && this.store.matches(child.id, retryCancelled.expected)) {
-          return {
+          results[index] = {
             kind: 'failed',
             childId: child.id,
             text: `调查任务 ${cur.status}：${cur.error ?? '无最终报告'}`,
@@ -1368,26 +1595,33 @@ export class TaskRunner {
             ...(monitorId ? { monitorId } : {}),
             retryQueuedCancel: true
           }
+          continue
         }
-        // 排队未启动即经 sealInvestigationTask 外部提前封口时，settledSnapshot 可能尚未在轮询采样中捕获，按当前已终局快照补采
-        const snap = settledSnapshot ?? (() => {
-          return cur && this.isInvestigationSettled(cur) && (boundRunId === undefined ? cur.runId === undefined : cur.runId === boundRunId)
+        const snap = settledSnapshots.get(child.id) ?? (() => {
+          return cur && this.isInvestigationSettled(cur) && (monitorId ? (boundRunId === undefined ? cur.runId === undefined : cur.runId === boundRunId) : true)
             ? { ...cur }
             : undefined
         })()
         if (!snap) {
-          // 若子单仍在库中（说明在恢复前已被移回排队或人工重跑，不再属于原取消快照），绝不带 childId/monitorId 回写新任务送达戳
-          if (cur) return { kind: 'failed', text: `调查任务已取消（子单 ${child.id} 已进入后续状态）` }
-          // H2：目标已从库中消失——作为独立事实通知告知领队，不附 childId/monitorId、不盖送达戳，保留目标消失拒签保护
-          return { kind: 'failed', text: `调查任务已消失：${child.id}` }
+          if (cur) {
+            results[index] = { kind: 'failed', text: `调查任务已取消（子单 ${child.id} 已进入后续状态）` }
+          } else {
+            results[index] = { kind: 'failed', text: `调查任务已消失：${child.id}` }
+          }
+          continue
         }
-        if (boundRunId !== undefined && snap.runId !== boundRunId) return null
-        return receiptFromSettled(snap)
+        if (monitorId && boundRunId !== undefined && snap.runId !== boundRunId) {
+          results[index] = null
+          continue
+        }
+        results[index] = receiptFromSettled(snap)
+        continue
       }
       const current = this.store.get(child.id)
       if (!current) {
         if (exit === 'capped' && monitorId) this.monitorManager.settleTarget(monitorId, 'lost', boundRunId)
-        return { kind: 'failed', text: `调查任务已消失：${child.id}` }
+        results[index] = { kind: 'failed', text: `调查任务已消失：${child.id}` }
+        continue
       }
       // B3：capped 边界补记严格核验目标子运行身份（仅已绑定的原运行或经自动重试显式换绑的运行可补记，绝不反填独立换代运行）
       const sameInvestigationRun = current.parentTaskId === sourceTaskId && current.investigation === true && !current.delegateDeliveredAt
@@ -1396,18 +1630,18 @@ export class TaskRunner {
         if (exit === 'capped' && monitorId) {
           this.monitorManager.settleTarget(monitorId, current.status === 'done' ? 'succeeded' : 'failed', current.runId)
         }
-        return receiptFromSettled(current)
+        results[index] = receiptFromSettled(current)
+        continue
       }
       // 走到这里只会是触顶（子单仍在运行，或 failed 后还在自动重试退避里）：子单未被取消，结果由 followUp 的迟到调查回灌整篇送达
-      const capMs = wait.totalCapMs ?? waitTotalCapMs()
-      const capLabel = capMs < 120_000 ? `${Math.max(1, Math.round(capMs / 1000))} 秒` : `${Math.round(capMs / 60_000)} 分钟`
-      return {
+      results[index] = {
         kind: 'pending',
         childId: child.id,
         text: `等待已超过上限（${capLabel}），子单 ${child.id} 仍在运行、未被取消。`,
         ...(monitorId ? { monitorId } : {})
       }
     }
+    return results
   }
   /** 调查子单是否已到终局：failed 但仍挂着自动重试（如 429 退避）的不算——与委派循环同一口径，
    *  否则会把「正在重试」报成失败，还会让重试成功后的报告被送达标记挡掉。 */
@@ -1519,7 +1753,7 @@ export class TaskRunner {
     const isConsult = !!task.consult
     const office = !isCouncil && !isConsult && isOfficeTask(task)
     const isWorker = !!task.parentTaskId
-    const isInvestigation = !isCouncil && !isConsult && !!task.suppressIssue && !!task.parentTaskId
+    const isInvestigation = !isCouncil && !isConsult && (task.investigation === true || (!!task.suppressIssue && !!task.parentTaskId))
     const workspaceKey = this.taskWorkspaceKeys.get(task.id) ?? deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir)
     const subs = (isCouncil || isConsult)
       ? []
@@ -1575,9 +1809,11 @@ export class TaskRunner {
     const maxRounds = this.opts().delegateMaxRounds ?? 6
     const maxTotalRounds = this.opts().delegateMaxTotalRounds ?? MAX_TOTAL_ROUNDS
     const maxDepth = this.opts().delegateMaxDepth ?? MAX_DEPTH
-    const canConveneCouncil = !!this.innerCouncil && (roleKind === 'leader' || roleKind === 'solo') && task.backend !== 'dsh' && (this.opts().maxCouncilsPerTask ?? DEFAULT_MAX_COUNCILS_PER_TASK) > 0
+    const canConsult = !!(this.consultService || this.onConsult) && peers.length > 0
+    const hasInvestigation = !!this.onInvestigate && subs.length > 0 && !isInvestigation
+    const canConveneCouncil = !!this.innerCouncil && !isWorker && (roleKind === 'leader' || roleKind === 'solo') && task.backend !== 'dsh' && (this.opts().maxCouncilsPerTask ?? DEFAULT_MAX_COUNCILS_PER_TASK) > 0
     const activeRules = (this.taskWorkspaceRules.get(task.id) ?? []).filter((r) => ruleMatchesRole(r.target, roleKind))
-    return { me, framingAgent, team, isCouncil, isConsult, office, isWorker, isInvestigation, isLeader, roleKind, workspaceKind, workspaceKey, consultEnabled, explicitConsultantsOnly, canConveneCouncil, activeRules, transport, sysMode, subs, peers, canHandoff, canConcludeRelay, familyNotePermission, parents, maxRounds, maxTotalRounds, maxDepth }
+    return { me, framingAgent, team, isCouncil, isConsult, office, isWorker, isInvestigation, isLeader, roleKind, workspaceKind, workspaceKey, consultEnabled, canConsult, hasInvestigation, explicitConsultantsOnly, canConveneCouncil, activeRules, transport, sysMode, subs, peers, canHandoff, canConcludeRelay, familyNotePermission, parents, maxRounds, maxTotalRounds, maxDepth }
   }
 
   /**
@@ -1613,17 +1849,63 @@ export class TaskRunner {
     return `第 ${this.resolveTaskFamilyMeta(task).stageIndex} 棒`
   }
 
-  /** 运行中家族备注热同步：备注版本递增后在消息末尾附增量同步块（绝不改 systemPrompt，保护 Prompt Cache）。
-   *  无论块是否为空都记账当前版本：空库记 0 后，运行中从 0→1 的首条新增照样能触发增量。 */
-  private appendFamilyNotesDeltaIfNeeded(taskId: string, text: string): string {
+  /** 运行中家族备注热同步只读快照（不提前推进版本）：仅返回高于已见版本的 4000 字封顶增量块 */
+  private peekFamilyNotesDelta(taskId: string): { version: number; deltaText: string } | null {
     const port = this.familyNotesPort
     const task = this.store.get(taskId)
-    if (!port || !task) return text
+    if (!port || !task) return null
     const snapshot = port.snapshot(this.resolveTaskFamilyMeta(task).familyId)
-    if (snapshot.version <= (this.injectedFamilyNoteVersion.get(taskId) ?? -1)) return text
-    this.injectedFamilyNoteVersion.set(taskId, snapshot.version)
-    const delta = buildFamilyNotesDeltaBlock(snapshot.notes, snapshot.version)
-    return delta ? `${text}\n\n${delta}` : text
+    if (snapshot.version <= (this.injectedFamilyNoteVersion.get(taskId) ?? -1)) return null
+    const deltaText = capFamilyNotesDelta(buildFamilyNotesDeltaBlock(snapshot.notes, snapshot.version))
+    return { version: snapshot.version, deltaText }
+  }
+
+  /** 仅在消息真实发送成功后推进该任务的家族备注已见版本（防发送失败吞掉未送达更新） */
+  private commitFamilyNotesVersion(taskId: string, version: number): void {
+    const prev = this.injectedFamilyNoteVersion.get(taskId) ?? -1
+    if (version > prev) this.injectedFamilyNoteVersion.set(taskId, version)
+  }
+
+  /** 构造当前 Run 的防自动压缩状态锚点（供 consult/council/investigate 统一回灌管线复用） */
+  private buildLiveTurnAnchor(taskId: string, activeReportSeqs?: number[]): string {
+    const task = this.store.get(taskId)
+    const liveBackend = task ? this.backends.get(task.backend) : undefined
+    if (!task || !liveBackend) return ''
+    const host = this.resolveHostContext(task, liveBackend)
+    if (host.office) return ''
+    return buildTurnAnchor({
+      agentName: host.me?.name,
+      roleLabel: host.me?.role || (host.roleKind === 'leader' ? '领队' : '独立执行者'),
+      transport: host.transport,
+      ...(host.roleKind === 'leader' ? {
+        remainingRounds: Math.max(0, host.maxRounds - this.currentDelegateRounds(taskId)),
+        subordinates: host.subs
+      } : {}),
+      ...(activeReportSeqs?.length ? { activeReportSeqs } : {})
+    })
+  }
+
+  /** 构造绑定当前 Run 与会话的统一回灌管线实例 */
+  private createFeedbackPipeline(taskId: string, session: BackendSession, claim: RunClaim): FeedbackPipeline {
+    const runState = this.ensureRunFeedbackState(claim)
+    const task = this.store.get(taskId)
+    const backend = task ? this.backends.get(task.backend) : undefined
+    const host = task && backend ? this.resolveHostContext(task, backend) : null
+    const transport: 'mcp' | 'prompt' = this.mcpServer.hasRun(taskId, claim.runId) ? 'mcp' : 'prompt'
+    const expected = runCondition(claim)
+    return new FeedbackPipeline({
+      runState,
+      transport,
+      workdir: task?.workdir,
+      readOnlyWorkspace: host?.workspaceKind === 'shared-readonly',
+      isStillActive: () => this.isCurrentRun(claim),
+      persistReportCopy: (input) => this.persistFeedbackCopy(input),
+      peekFamilyNotesDelta: () => this.peekFamilyNotesDelta(taskId),
+      commitFamilyNotesVersion: (version) => this.commitFamilyNotesVersion(taskId, version),
+      buildTurnAnchor: () => this.buildLiveTurnAnchor(taskId),
+      emitBoundary: ({ feedbackId, channel, text }) => this.emitFeedbackBoundary(taskId, channel, text, expected, feedbackId),
+      sendTurn: (prompt) => this.sendTurn(taskId, session, prompt, claim, { skipFamilyNotesDelta: true })
+    })
   }
 
   private autoMergePorts(): AutoMergeHostPorts {
@@ -1663,7 +1945,8 @@ export class TaskRunner {
       familyNotePermission: this.familyNotesPort ? ctx.familyNotePermission : 'none',
       maxRounds: ctx.maxRounds,
       workspaceKey: ctx.workspaceKey,
-      consultEnabled: ctx.consultEnabled,
+      consultEnabled: ctx.transport === 'mcp' ? ctx.canConsult : ctx.consultEnabled,
+      hasInvestigation: ctx.hasInvestigation,
       explicitConsultantsOnly: ctx.explicitConsultantsOnly,
       hasWorkspaceMemory: !!this.getSharedDir && !!task.workdir.trim(),
       hasTeamEvolution: !!this.teamEvolution,
@@ -1679,7 +1962,7 @@ export class TaskRunner {
   /** 子单追问资格闸（MCP 追问工具、回灌报告「可追问」标注与 followableChildren 三处共用）：
    *  只讲可行动事实——终态要求、后端续聊能力、会话存活与工作分支元数据，领队据此改派或等待。 */
   private childFollowUpGate(child: Task): { ok: boolean; reason?: string } {
-    if (child.suppressIssue) return { ok: false, reason: '只读调查子单不支持追问' }
+    if (child.investigation || child.suppressIssue) return { ok: false, reason: '只读调查子单不支持追问' }
     if (child.status === 'cancelled') return { ok: false, reason: '已取消子单保留现场，不支持追问' }
     if (child.status !== 'done' && child.status !== 'failed') return { ok: false, reason: '子单尚未终态（仍在执行中），等结果回灌后再追问' }
     const backend = this.backends.get(child.backend)
@@ -1723,14 +2006,15 @@ export class TaskRunner {
           : port.remove(live.family.familyId, noteId ?? '', actor)
       if (res.ok) {
         if (res.snapshot) this.injectedFamilyNoteVersion.set(taskId, res.snapshot.version)
-        const preview = (content ?? '').replace(/\s+/g, ' ').slice(0, 80)
+        const savedContent = res.note?.content ?? content
+        const preview = (savedContent ?? '').replace(/\s+/g, ' ').slice(0, 80)
         this.emitProtocolAction(
           taskId,
           {
             kind: 'family_note',
             op: op === 'remove' ? 'delete' : op,
             ...(res.note?.id ? { noteId: res.note.id } : (noteId ? { noteId } : {})),
-            ...(content ? { content } : {}),
+            ...(savedContent ? { content: savedContent } : {}),
             authorName: actor.name
           },
           op === 'add'
@@ -1746,13 +2030,22 @@ export class TaskRunner {
     return {
       taskId,
       runId: claim.runId,
+      feedbackState: this.ensureRunFeedbackState(claim),
       isActive: () => this.isCurrentRun(claim),
       onActivity: () => this.touchWatchdog(taskId),
+      describePendingAsyncWork: () => (this.delegateLedger.hasPendingSpawns(taskId) ? ['在途派单/追问'] : []),
       askUser: (req) => {
         if (!this.isCurrentRun(claim)) return { ok: false, error: '当前运行已结束' }
+        const state = this.ensureRunFeedbackState(claim)
+        if (state.awaitingUserQuestion) return { ok: false, error: '当前回合已向用户展示选项栏，请勿重复提问' }
+        const pendingReasons = this.describePendingAsyncWork(taskId, claim)
+        if (pendingReasons.length > 0) {
+          return { ok: false, error: `当前回合已有未完成的异步协作（${pendingReasons.join('、')}），不能同时向用户提问；请先结束回复等待结果回灌，再根据结果向用户提问。` }
+        }
         const questionId = 'uq_' + randomBytes(6).toString('hex')
         const pendingQuestion = { questionId, status: 'pending' as const, ...req, createdAt: Date.now() }
         if (!this.store.updateIf(taskId, expected, { pendingQuestion })) return { ok: false, error: '当前运行已结束' }
+        state.awaitingUserQuestion = true
         this.emitProtocolAction(taskId, { kind: 'ask_user', questionId, title: req.title, description: req.description, questions: req.questions.map(q => ({ question: q.question, options: q.options.map(o => o.label), multiSelect: q.multiSelect, allowCustom: q.allowCustom })) }, req.title || req.questions[0].question, expected)
         this.pushTask(taskId)
         const latestTask = this.store.get(taskId)
@@ -1779,7 +2072,8 @@ export class TaskRunner {
           familyNotePermission: this.familyNotesPort ? live.host.familyNotePermission : 'none',
           maxRounds: live.host.maxRounds,
           workspaceKey: live.host.workspaceKey,
-          consultEnabled: live.host.consultEnabled,
+          consultEnabled: live.host.canConsult,
+          hasInvestigation: live.host.hasInvestigation,
           explicitConsultantsOnly: live.host.explicitConsultantsOnly,
           hasWorkspaceMemory: !!this.getSharedDir && !!live.task.workdir.trim(),
           hasTeamEvolution: !!this.teamEvolution,
@@ -1817,7 +2111,7 @@ export class TaskRunner {
         const { task: current, host, family } = live
         const stageLabel = this.stageLabelOf(current)
         const { inherited, depth } = ancestorBudget(this.store, taskId)
-        const usedThisRun = this.runRoundCounters.get(taskId) ?? 0
+        const usedThisRun = this.currentDelegateRounds(taskId, claim.runId)
         const budget = Math.min(host.maxRounds, host.maxTotalRounds - inherited)
         const remainingRounds = depth >= host.maxDepth ? 0 : Math.max(0, budget - usedThisRun)
         const meetingTurn = this.activeMeetingTurns.get(taskId) === true
@@ -1850,13 +2144,13 @@ export class TaskRunner {
           currentDepth: depth,
           maxDepth: host.maxDepth,
           spawnsSuspended: this.delegateLedger.isSpawnsSuspended(taskId),
-          canConsult: (!!this.consultService || !!this.onConsult) && !host.office && !host.isCouncil && !host.isConsult && !host.isWorker && host.peers.length > 0,
+          canConsult: host.canConsult,
           ...(this.consultService ? {
             activeConsults,
             consultBudget: { used: consultUsed, limit: consultLimit, remaining: Math.max(0, consultLimit - consultUsed) }
           } : {}),
-          canInvestigate: !!this.onInvestigate && !host.isCouncil && !host.isConsult && investigateAllowed && host.subs.length > 0,
-          hasInvestigateTool: !!this.onInvestigate && !host.isCouncil && !host.isConsult && host.subs.length > 0,
+          canInvestigate: host.hasInvestigation && investigateAllowed,
+          hasInvestigateTool: host.hasInvestigation,
           canAskUser: host.transport === 'mcp' && backend.supportsResume && (host.roleKind === 'leader' || host.roleKind === 'solo') && !current.parentTaskId && !isOfficeTask(current) && !current.council && !current.consult,
           canHandoff: host.canHandoff,
           canConcludeRelay: host.canConcludeRelay,
@@ -1873,7 +2167,7 @@ export class TaskRunner {
           canConveneCouncil: host.canConveneCouncil,
           ...(host.roleKind === 'leader' ? {
             followableChildren: this.store.list()
-              .filter((c) => c.parentTaskId === taskId && c.delegateSourceRunId === claim.runId && !c.suppressIssue)
+              .filter((c) => c.parentTaskId === taskId && c.delegateSourceRunId === claim.runId && !c.suppressIssue && !c.investigation)
               .map((c) => {
                 const gate = this.childFollowUpGate(c)
                 const agent = host.team.find((a) => a.id === c.agentId)
@@ -1971,14 +2265,14 @@ export class TaskRunner {
         const live = getLiveContext()
         if (live) {
           const { inherited, depth } = ancestorBudget(this.store, taskId)
-          const usedThisRun = this.runRoundCounters.get(taskId) ?? 0
+          const usedThisRun = this.currentDelegateRounds(taskId, claim.runId)
           const budget = Math.min(live.host.maxRounds, live.host.maxTotalRounds - inherited)
           if (depth >= live.host.maxDepth || budget - usedThisRun <= 0) {
             return { ok: false, error: '委派轮数预算已耗尽，不再受理追问；请直接完成或输出最终总结' }
           }
         }
         const child = this.store.get(call.childTaskId)
-        if (!child || child.parentTaskId !== taskId || child.delegateSourceRunId !== claim.runId || child.suppressIssue) {
+        if (!child || child.parentTaskId !== taskId || child.delegateSourceRunId !== claim.runId || child.suppressIssue || child.investigation) {
           return { ok: false, error: `子单 ${call.childTaskId} 不属于本次运行的派发（或已废弃/归属已变化），不能追问` }
         }
         const team = this.getTeam?.() ?? []
@@ -2271,6 +2565,14 @@ export class TaskRunner {
         }
         const child = this.store.get(childId)
         if (!child || child.status !== 'done') return { ok: false, error: `子单 #${seq} 当前状态不可审核` }
+        const alreadyMergedBranch = child.worktree?.mergedIntoBranch
+          || (this.runMergeTrackers.get(taskId)?.mergedChildIds.has(childId) ? this.runMergeTrackers.get(taskId)?.baseBranch : undefined)
+        if (verdict === 'fail' && alreadyMergedBranch) {
+          return {
+            ok: false,
+            error: `子单 #${seq} 改动已合入 ${alreadyMergedBranch}，无法再改判为 fail 排除合入；如需修正请改派新单或直接修复提交`
+          }
+        }
         this.applyChildReview(childId, verdict, note)
         this.emitProtocolAction(
           taskId,
@@ -2598,206 +2900,504 @@ export class TaskRunner {
       : this.mcpServer.registerRun(binding)
   }
 
-  /** Finish one successful turn, including any delegation emitted before the final message. */
+  /** 同步解析 agent 挂载的会话级外部 MCP 服务器（零 await，保持 claimRun → backend.start 同 tick 启动时序） */
+  private resolveSessionExtraMcp(
+    taskId: string,
+    task: Task,
+    me: AgentLike | undefined,
+    backend: AgentBackend,
+    expected: TaskExpectation,
+    emitNotes: boolean
+  ): BackendExtraMcpServer[] | undefined {
+    if (task.council || !me || isSystemAgent(me) || !me.attachedMcpServers?.length) return undefined
+    const { servers, missing, reserved } = resolveAttachedMcpServers(this.getSharedDir?.(), me.attachedMcpServers)
+    if (emitNotes) {
+      if (reserved.length > 0) {
+        this.note(taskId, `⚠ 已跳过内置保留 MCP 名称（${reserved.join('、')}）：agentdeck 为平台内置协作端点保留名，不可覆写`, expected)
+      }
+      if (missing.length > 0) {
+        this.note(taskId, `⚠ 已跳过缺失或无效的 MCP 配置：${missing.join('、')}`, expected)
+      }
+      if (servers.length > 0 && backend.supportsSessionMcp !== true) {
+        this.note(taskId, `⚠ 当前后端（${backend.label}）不支持会话级 MCP 注入，已跳过 ${servers.map((s) => s.name).join('、')}；请在「扩展」矩阵改为全局同步`, expected)
+        return undefined
+      }
+      if (servers.length > 0 && backend.supportsSessionMcp === true) {
+        this.note(taskId, `🔌 会话级挂载 MCP：${servers.map((s) => s.name).join('、')}`, expected)
+        return servers
+      }
+      return undefined
+    }
+    return servers.length > 0 && backend.supportsSessionMcp === true ? servers : undefined
+  }
+
+  /** Finish one successful turn via TurnCoordinator unified outer action loop (investigate → consult → council → delegate → handoff/conclude_relay). */
   private async completeTurn(taskId: string, session: BackendSession, r: BackendTurnResult, claim: RunClaim, consultDepth = 0, meetingTurn = false, relayRequested = false): Promise<string> {
     const task = this.store.get(taskId)!
-      const isInvestigation = !!task.suppressIssue && !!task.parentTaskId
-      const team = this.getTeam?.() ?? []
-      const me = team.find((a) => a.id === task.agentId)
-      const isMcp = this.mcpServer.hasRun(taskId, claim.runId)
-      const subs = (me?.subordinates ?? []).map((id) => team.find((a) => a.id === id)).filter((a): a is AgentLike => !!a)
-      let finalText = r.response
-      /** <continue> 与 delegate 同源解析：领队用委派循环的全部回合文本，普通任务用首回合两源 */
-      let scanTexts: string[] = [r.delegationText ?? '', r.response]
-      if (isOfficeTask(task) || task.council || task.consult) {
-        // 办公室会话与脑内会议参会会话不受理派单与咨询：
-        // 越界输出的派单/评估/审核/咨询/接力标记一律只剥离展示并留痕，绝不建单、绝不发起咨询或接力。
-        if (!isMcp) {
-          const texts = [r.delegationText ?? '', r.response]
-          const ignoredDelegates = texts.reduce((max, text) => Math.max(max, parseDelegates(text).length), 0)
-          const ignoredConsults = texts.reduce((max, text) => Math.max(max, parseConsultsMerged(text).length), 0)
-          if (ignoredDelegates || ignoredConsults) {
-            const parts = [ignoredDelegates ? `派单 ${ignoredDelegates} 个` : '', ignoredConsults ? `咨询 ${ignoredConsults} 个` : ''].filter(Boolean)
-            const label = task.council ? '脑内会议参会会话' : task.consult ? '专项咨询会话' : '办公室会话'
-            this.note(taskId, `⚠ ${label}不受理${ignoredDelegates ? '派单' : ''}${ignoredDelegates && ignoredConsults ? '与' : ''}${ignoredConsults ? '咨询' : ''}标记（已忽略 ${parts.join('、')}）`, runCondition(claim))
-          }
-          finalText = stripContinue(stripConsults(stripReviews(stripRoundNotes(stripDelegates(finalText)))))
-        }
-      } else if ((me?.subordinates?.length || this.delegateLedger.seenKeyCount(taskId) || (!isMcp && task.agentId && (!me || (me.role && /队长|领队|captain|leader/i.test(me.role)))
-        && [r.delegationText, r.response].some((text) => text && parseDelegates(text).length)))
-        && task.backend !== 'dsh' && !isInvestigation) {
-        // The loop receives this Run's full execution expectation explicitly:
-        // it must never rediscover the identity from whatever record is latest
-        // by the time the turn's response is processed.
-        const outcome = await runDelegationLoop(taskId, session, r, runCondition(claim), {
-          canManageFamilyNotes: !!this.familyNotesPort && this.familyNotePermission(task) === 'manage',
-          store: this.store,
-          runner: this,
-          getTeam: () => this.getTeam?.() ?? [],
-          opts: () => ({
-            mode: this.opts().mode,
-            notify: this.opts().notify,
-            maxParallel: Math.max(1, this.opts().workerConcurrency ?? this.opts().concurrency),
-            maxRounds: this.opts().delegateMaxRounds,
-            maxTotalRounds: this.opts().delegateMaxTotalRounds,
-            maxDepth: this.opts().delegateMaxDepth,
-            autoMergeToBase: this.opts().autoMergeToBase === true
-          }),
-          ...(this.opts().autoMergeToBase === true ? {
-            mergeTracker: this.getOrCreateMergeTracker(taskId, claim.runId),
-            onReviewPassMerge: (childId: string, seq: number, expectedChild?: TaskExpectation) => {
-              const tracker = this.getOrCreateMergeTracker(taskId, claim.runId)
-              return mergeChildToBase(this.autoMergePorts(), tracker, {
-                leaderTaskId: taskId,
-                childId,
-                seq,
-                expectedLeader: runCondition(claim),
-                ...(expectedChild ? { expectedChild } : {}),
-                trigger: 'review_pass',
-                isActive: () => this.isCurrentRun(claim)
-              })
-            }
-          } : {}),
-          pushTask: (id) => this.pushTask(id),
-          pushEvent: (id, e) => this.pushEvent(id, e),
-          onWaitStart: (info) => this.suspendForWait(taskId, claim, info),
-          onWaitEnd: () => this.resumeFromWait(taskId, claim),
-          monitorManager: this.monitorManager,
-          emitHostMonitorEvent: (id, event, expected) => this.emitHostMonitorEvent(id, event, expected),
-          applyReview: (childId, verdict, note) => this.applyChildReview(childId, verdict, note),
-          addIssueComment: (issueId, text) => this.addIssueComment(issueId, text),
-          sendChildSummaryTurn: (childId, content) => this.sendChildSummaryTurn(childId, content),
-          // 回灌报告「可追问」标注与 MCP followableChildren 共用同一资格闸
-          canFollowUpChild: (child) => this.childFollowUpGate(child),
-          transport: isMcp ? 'mcp' : 'prompt',
-          ...(isMcp ? {
-            setMcpActiveReports: (reports) => this.mcpServer.setActiveReports(taskId, claim.runId, reports),
-            drainMcpRoundActions: () => this.mcpServer.drainRoundFeedbackActions(taskId, claim.runId),
-            ...(this.innerCouncil ? { resolvePendingCouncils: () => this.resolvePendingCouncilsTurn(taskId, session, claim) } : {}),
-            ...(this.consultService ? { resolvePendingConsults: () => this.resolvePendingConsultsTurn(taskId, session, claim) } : {})
-          } : {}),
-          onRoundChange: (round) => { this.runRoundCounters.set(taskId, round) },
-          buildTurnAnchor: ({ remainingRounds, activeReportSeqs }) => {
-            const latestTask = this.store.get(taskId) ?? task
-            const liveTeam = this.getTeam?.() ?? []
-            const liveMe = liveTeam.find((a) => a.id === latestTask.agentId)
-            const liveWsKey = this.taskWorkspaceKeys.get(taskId) ?? deriveWorkspaceKeySync(latestTask.workdir, latestTask.worktree?.repoDir)
-            const liveSubs = (liveMe?.subordinates ?? [])
-              .map((id) => liveTeam.find((a) => a.id === id))
-              .filter((a): a is AgentLike => !!a && isSubordinateActiveForLeader(liveMe, a, liveWsKey))
-            return buildTurnAnchor({
-              agentName: liveMe?.name ?? me?.name,
-              roleLabel: liveMe?.role || me?.role || '领队',
-              transport: isMcp ? 'mcp' : 'prompt',
-              remainingRounds,
-              subordinates: liveSubs,
-              activeReportSeqs
+    const expected = runCondition(claim)
+    const runState = this.ensureRunFeedbackState(claim)
+    const isInvestigation = task.investigation === true || (!!task.suppressIssue && !!task.parentTaskId)
+    const isRestrictedHost = isOfficeTask(task) || !!task.council || !!task.consult
+    const isMcp = this.mcpServer.hasRun(taskId, claim.runId)
+
+    let initialFinalText = r.response
+    const initialScanTexts: string[] = [r.delegationText ?? '', r.response]
+
+    if (isRestrictedHost && !isMcp) {
+      // 办公室会话、脑内会议参会会话与专项咨询会话不受理派单与咨询：
+      // 越界输出的派单/评估/审核/咨询/接力标记一律只剥离展示并留痕，绝不建单、绝不发起咨询或接力。
+      const ignoredDelegates = initialScanTexts.reduce((max, text) => Math.max(max, parseDelegates(text).length), 0)
+      const ignoredConsults = initialScanTexts.reduce((max, text) => Math.max(max, parseConsultsMerged(text).length), 0)
+      if (ignoredDelegates || ignoredConsults) {
+        const parts = [ignoredDelegates ? `派单 ${ignoredDelegates} 个` : '', ignoredConsults ? `咨询 ${ignoredConsults} 个` : ''].filter(Boolean)
+        const label = task.council ? '脑内会议参会会话' : task.consult ? '专项咨询会话' : '办公室会话'
+        this.note(taskId, `⚠ ${label}不受理${ignoredDelegates ? '派单' : ''}${ignoredDelegates && ignoredConsults ? '与' : ''}${ignoredConsults ? '咨询' : ''}标记（已忽略 ${parts.join('、')}）`, expected)
+      }
+      initialFinalText = stripContinue(stripConsults(stripReviews(stripRoundNotes(stripDelegates(initialFinalText)))))
+    }
+
+    const canCouncil = isMcp && !!this.innerCouncil && !isRestrictedHost && !task.parentTaskId
+    const canInvestigate = !!this.onInvestigate && !task.council && !task.consult && (!isOfficeTask(task) || meetingTurn)
+    const canConsult = !!(this.consultService || this.onConsult) && !isRestrictedHost
+
+    const investigateLoopCap = Math.max(1, (this.opts().delegateMaxTotalRounds ?? MAX_TOTAL_ROUNDS) + 1)
+    const councilLoopCap = Math.max(1, (this.opts().maxCouncilsPerTask ?? DEFAULT_MAX_COUNCILS_PER_TASK) + 1)
+    const maxConsultLoopRounds = this.consultService
+      ? Math.max(MAX_CONSULT_ROUNDS, (this.opts().maxConsultsPerTask ?? DEFAULT_MAX_CONSULTS_PER_TASK) + 1)
+      : MAX_CONSULT_ROUNDS
+
+    let investigateTurns = 0
+    let councilTurns = 0
+    let consultRounds = 0
+    let delegationSession: DelegationSession | null = null
+
+    const seenInvestigates = new Set<string>()
+    const notedBrokenInvestigates = new Set<string>()
+    const notedMcpInvestigateLiterals = new Set<string>()
+    const seenConsults = new Set<string>()
+    const notedBrokenConsults = new Set<string>()
+
+    const canDelegateFor = (scanTexts: readonly string[]): boolean => {
+      if (isRestrictedHost || isInvestigation || task.backend === 'dsh') return false
+      const liveTeam = this.getTeam?.() ?? []
+      const liveMe = liveTeam.find((a) => a.id === task.agentId)
+      const liveSubs = (liveMe?.subordinates ?? []).map((id) => liveTeam.find((a) => a.id === id)).filter((a): a is AgentLike => !!a)
+      if (liveSubs.length > 0 || this.delegateLedger.seenKeyCount(taskId) > 0) return true
+      if (!isMcp && task.agentId && (!liveMe || (liveMe.role && /队长|领队|captain|leader/i.test(liveMe.role)))
+        && scanTexts.some((text) => text && parseDelegates(text).length > 0)) {
+        return true
+      }
+      return false
+    }
+
+    const ensureDelegation = async (scanTexts: readonly string[]): Promise<boolean> => {
+      if (delegationSession) return true
+      if (!canDelegateFor(scanTexts)) return false
+      const liveTeam = this.getTeam?.() ?? []
+      const liveMe = liveTeam.find((a) => a.id === task.agentId)
+      delegationSession = await createDelegationSession(taskId, session, expected, {
+        canManageFamilyNotes: !!this.familyNotesPort && this.familyNotePermission(task) === 'manage',
+        store: this.store,
+        runner: this,
+        getTeam: () => this.getTeam?.() ?? [],
+        opts: () => ({
+          mode: this.opts().mode,
+          notify: this.opts().notify,
+          maxParallel: Math.max(1, this.opts().workerConcurrency ?? this.opts().concurrency),
+          maxRounds: this.opts().delegateMaxRounds,
+          maxTotalRounds: this.opts().delegateMaxTotalRounds,
+          maxDepth: this.opts().delegateMaxDepth,
+          autoMergeToBase: this.opts().autoMergeToBase === true
+        }),
+        ...(this.opts().autoMergeToBase === true ? {
+          mergeTracker: this.getOrCreateMergeTracker(taskId, claim.runId),
+          onReviewPassMerge: (childId: string, seq: number, expectedChild?: TaskExpectation) => {
+            const tracker = this.getOrCreateMergeTracker(taskId, claim.runId)
+            return mergeChildToBase(this.autoMergePorts(), tracker, {
+              leaderTaskId: taskId,
+              childId,
+              seq,
+              expectedLeader: expected,
+              ...(expectedChild ? { expectedChild } : {}),
+              trigger: 'review_pass',
+              isActive: () => this.isCurrentRun(claim)
             })
           }
-        })
-        finalText = outcome.finalText || r.response
-        scanTexts = outcome.scanTexts
-      }
-      if (!this.isCurrentRun(claim)) return finalText
-      // 只读调查的放行面：办公室会话只在自己的会议发言回合放行（发起侧显式标注，见
-      // meeting-controller 的 speak）——办公室身份同时承载「会议发言」与「咨询应答」，
-      // 拿身份当放行条件会让顾问把咨询当会议、真的发出调查。普通领队任务照旧（会议外的
-      // 调查是既有能力，有独立 smoke 与预算记账），不受此闸约束。
-      if (this.isCurrentRun(claim) && isMcp && this.innerCouncil && !isOfficeTask(task) && !task.council && !task.consult && !task.parentTaskId) {
-        const councilLoopCap = Math.max(1, (this.opts().maxCouncilsPerTask ?? DEFAULT_MAX_COUNCILS_PER_TASK) + 1)
-        for (let ci = 0; ci < councilLoopCap; ci++) {
-          const councilTurn = await this.resolvePendingCouncilsTurn(taskId, session, claim)
-          if (!councilTurn.handled || !this.isCurrentRun(claim)) break
-          finalText = councilTurn.response || finalText
-          scanTexts = [councilTurn.delegationText ?? '', councilTurn.response ?? '']
+        } : {}),
+        pushTask: (id) => this.pushTask(id),
+        pushEvent: (id, e) => this.pushEvent(id, e),
+        onWaitStart: (info) => this.suspendForWait(taskId, claim, info),
+        onWaitEnd: () => this.resumeFromWait(taskId, claim),
+        monitorManager: this.monitorManager,
+        emitHostMonitorEvent: (id, event, exp) => this.emitHostMonitorEvent(id, event, exp),
+        applyReview: (childId, verdict, note) => this.applyChildReview(childId, verdict, note),
+        addIssueComment: (issueId, text) => this.addIssueComment(issueId, text),
+        sendChildSummaryTurn: (childId, content) => this.sendChildSummaryTurn(childId, content),
+        canFollowUpChild: (child) => this.childFollowUpGate(child),
+        transport: isMcp ? 'mcp' : 'prompt',
+        persistReportCopy: (input) => this.persistFeedbackCopy(input),
+        peekFamilyNotesDelta: () => this.peekFamilyNotesDelta(taskId),
+        commitFamilyNotesVersion: (version) => this.commitFamilyNotesVersion(taskId, version),
+        manageRoundsExternally: true,
+        onRoundChange: (round) => {
+          // 仅更新内存预算，待闭环收尾（仍持有当前 Run 时）再单点落库 Task.roundsUsed，
+          // 避免被取消/替换的旧 Run 在等待子单前提前发布 roundsUsed。
+          runState.budget.delegateRounds = round
+        },
+        onFeedbackTurnSent: (count) => {
+          runState.budget.feedbackTurns += count
+        },
+        onPendingChildrenChange: (ids) => {
+          runState.pendingDelegateChildIds.clear()
+          for (const id of ids) runState.pendingDelegateChildIds.add(id)
+        },
+        ...(isMcp ? {
+          setMcpActiveReports: (reports) => {
+            runState.registry.registerDelegateBatch(reports, { replaceReviewWindow: true })
+            this.mcpServer.setActiveReports(taskId, claim.runId, reports)
+          },
+          drainMcpRoundActions: () => this.mcpServer.drainRoundFeedbackActions(taskId, claim.runId)
+        } : {}),
+        buildTurnAnchor: ({ remainingRounds, activeReportSeqs }) => {
+          const latestTask = this.store.get(taskId) ?? task
+          const curTeam = this.getTeam?.() ?? []
+          const curMe = curTeam.find((a) => a.id === latestTask.agentId)
+          const liveWsKey = this.taskWorkspaceKeys.get(taskId) ?? deriveWorkspaceKeySync(latestTask.workdir, latestTask.worktree?.repoDir)
+          const liveSubs = (curMe?.subordinates ?? [])
+            .map((id) => curTeam.find((a) => a.id === id))
+            .filter((a): a is AgentLike => !!a && isSubordinateActiveForLeader(curMe, a, liveWsKey))
+          return buildTurnAnchor({
+            agentName: curMe?.name ?? liveMe?.name,
+            roleLabel: curMe?.role || liveMe?.role || '领队',
+            transport: isMcp ? 'mcp' : 'prompt',
+            remainingRounds,
+            subordinates: liveSubs,
+            activeReportSeqs
+          })
         }
-      }
-      if (!this.isCurrentRun(claim)) return finalText
-      const investigateAllowed = !task.council && !task.consult && (!isOfficeTask(task) || meetingTurn)
-      if (this.onInvestigate && investigateAllowed) {
-        const investigation = await this.completeInvestigates(taskId, session, finalText, scanTexts, task.parentTaskId ? 1 : 0, claim)
-        finalText = investigation.finalText
-        scanTexts = investigation.scanTexts
-      } else if (this.onInvestigate) {
-        // 办公室会话的非会议回合（咨询应答/自由追问）：标记只剥离展示、不发起调查，
-        // 并具名留痕——静默丢弃与「模型没输出」无从区分，正是这类边界失效的盲区。
-        if (isMcp) {
-          this.mcpServer.drainInvestigates(taskId, claim.runId)
-        } else {
-          const dropped = scanTexts.flatMap((text) => parseInvestigatesMerged(text)).length
-          if (dropped) {
-            this.note(taskId, `⚠ 办公室会话只在会议发言回合受理只读调查；本回合是咨询应答，已忽略 ${dropped} 个调查标记`, runCondition(claim))
-            finalText = stripInvestigates(finalText)
-            scanTexts = scanTexts.map((text) => stripInvestigates(text))
+      })
+      return delegationSession !== null
+    }
+
+    const maxFeedbackTurns = computeMaxFeedbackTurns({
+      explicitMaxFeedbackTurns: this.opts().maxFeedbackTurns,
+      delegateMaxRounds: this.opts().delegateMaxRounds,
+      maxConsults: this.opts().maxConsultsPerTask ?? DEFAULT_MAX_CONSULTS_PER_TASK,
+      maxCouncils: this.opts().maxCouncilsPerTask ?? DEFAULT_MAX_COUNCILS_PER_TASK
+    })
+
+    const coordinator = new TurnCoordinator({
+      runState,
+      transport: isMcp ? 'mcp' : 'prompt',
+      maxFeedbackTurns,
+      isActive: () => this.isCurrentRun(claim),
+      isPendingQuestion: () => runState.awaitingUserQuestion || this.store.get(taskId)?.pendingQuestion?.status === 'pending',
+      note: (text) => this.note(taskId, text, expected),
+      syncTurnFeedback: (responseText) => {
+        delegationSession?.syncTurnFeedback(responseText)
+      },
+      ensureDelegation,
+      absorbPromptActions: (scanTexts, currentFinal) => {
+        let nextFinal = currentFinal
+        let nextScan = [...scanTexts]
+        if (this.onInvestigate && !canInvestigate) {
+          // 办公室会话的非会议回合（咨询应答/自由追问）：标记只剥离展示、不发起调查并具名留痕
+          if (isMcp) {
+            this.mcpServer.drainInvestigates(taskId, claim.runId)
+          } else {
+            const dropped = nextScan.flatMap((text) => parseInvestigatesMerged(text)).length
+            if (dropped) {
+              this.note(taskId, `⚠ 办公室会话只在会议发言回合受理只读调查；本回合是咨询应答，已忽略 ${dropped} 个调查标记`, expected)
+              nextFinal = stripInvestigates(nextFinal)
+              nextScan = nextScan.map((text) => stripInvestigates(text))
+            }
+          }
+        } else if (canInvestigate) {
+          if (isMcp) {
+            if (runState.actions.investigates.length === 0 && nextScan.some((text) => /<investigate\b/i.test(text))) {
+              const litKey = nextScan.join('\u0000')
+              if (!notedMcpInvestigateLiterals.has(litKey)) {
+                notedMcpInvestigateLiterals.add(litKey)
+                this.note(taskId, '⚠ 检测到正文中的 <investigate> 文本：当前后端使用 MCP 通道，只读调查请调用 agentdeck_investigate 工具，未自动派发调查', expected)
+              }
+            }
+          } else {
+            for (const broken of nextScan.flatMap((text) => findUnmatchedInvestigateOpens(text))) {
+              const key = `${broken.to}\n${broken.excerpt}`
+              if (notedBrokenInvestigates.has(key)) continue
+              notedBrokenInvestigates.add(key)
+              this.note(taskId, `⚠ ${unmatchedInvestigateOpenReason(broken)}`, expected)
+            }
+            for (const call of parseInvestigatesMerged(...nextScan)) {
+              const key = `${call.to}\n${call.prompt}`
+              if (seenInvestigates.has(key)) continue
+              seenInvestigates.add(key)
+              runState.actions.investigates.push(call)
+            }
           }
         }
+        if (canConsult && !isMcp) {
+          for (const broken of nextScan.flatMap((text) => findUnmatchedConsultOpens(text))) {
+            const key = `${broken.to}\n${broken.excerpt}`
+            if (notedBrokenConsults.has(key)) continue
+            notedBrokenConsults.add(key)
+            this.note(taskId, `⚠ ${unmatchedConsultOpenReason(broken)}`, expected)
+          }
+          for (const call of parseConsultsMerged(...nextScan)) {
+            const key = `${call.to}\n${call.consultId ?? ''}\n${call.prompt}`
+            if (seenConsults.has(key)) continue
+            seenConsults.add(key)
+            runState.actions.consults.push(call)
+          }
+        }
+        return { finalText: nextFinal, scanTexts: nextScan }
+      },
+      adoptDelegation: async (scanTexts, latestResponse) => {
+        if (!delegationSession) {
+          return { abandoned: false, bailed: false, budgetTailHandled: false, adoptedCount: 0, hadDelegateIntent: false, hasPendingChildren: false, hasRejections: false }
+        }
+        return delegationSession.adoptTurn(scanTexts, latestResponse)
+      },
+      hasPendingDelegationChildren: () => delegationSession?.hasPendingChildren() ?? false,
+      suspendDelegationSpawns: () => {
+        delegationSession?.suspendSpawns()
+        this.suspendDelegateSpawns(taskId)
+      },
+      finalizeDelegation: async (finalResp, scanTexts) => {
+        if (!delegationSession) return undefined
+        const outcome = await delegationSession.finalize(finalResp, scanTexts)
+        runState.pendingDelegateChildIds.clear()
+        if (this.isCurrentRun(claim)) this.syncTaskRoundsUsed(taskId, claim)
+        return outcome.finalText
+      },
+      dropDeferredActionsForAskUser: () => {
+        const dropped: string[] = []
+        if (runState.actions.investigates.length > 0) {
+          dropped.push(`只读调查(${runState.actions.investigates.length})`)
+          runState.actions.investigates = []
+        }
+        if (runState.actions.consults.length > 0) {
+          dropped.push(`专项咨询(${runState.actions.consults.length})`)
+          runState.actions.consults = []
+        }
+        if (runState.actions.councils.length > 0) {
+          dropped.push(`脑内会议(${runState.actions.councils.length})`)
+          runState.actions.councils = []
+        }
+        if (runState.actions.handoff) {
+          dropped.push('阶段接力')
+          runState.actions.handoff = null
+        }
+        if (runState.actions.relayConclusion) {
+          dropped.push('收官申报')
+          runState.actions.relayConclusion = null
+        }
+        return dropped
+      },
+      deliverDelegationRejections: async () => {
+        if (!delegationSession) return { handled: false }
+        return delegationSession.deliverRejections()
+      },
+      hasPendingInvestigate: () => canInvestigate && investigateTurns < investigateLoopCap && runState.actions.investigates.length > 0,
+      hasPendingConsult: () => canConsult && consultRounds < maxConsultLoopRounds && runState.actions.consults.length > 0,
+      hasPendingCouncil: () => canCouncil && councilTurns < councilLoopCap && runState.actions.councils.length > 0,
+      runInvestigateStep: async () => {
+        if (!canInvestigate || investigateTurns >= investigateLoopCap) return { handled: false }
+        const calls = runState.actions.investigates.splice(0)
+        if (!calls.length) return { handled: false }
+        try {
+          const outcome = await this.executeInvestigateCalls(taskId, session, calls, task.parentTaskId ? 1 : 0, claim)
+          if (!this.isCurrentRun(claim)) return { handled: false, abandoned: true }
+          if (!outcome.handled) return { handled: false }
+          investigateTurns++
+          return {
+            handled: true,
+            response: outcome.finalText,
+            delegationText: outcome.scanTexts[0] ?? '',
+            scanTexts: outcome.scanTexts
+          }
+        } catch (e) {
+          const endReason = readTurnEndReason(e)
+          if (!endReason && !this.isCurrentRun(claim)) return { handled: false, abandoned: true }
+          if (!endReason && delegationSession?.hasChildren()) {
+            delegationSession.syncTurnFeedback('')
+            this.note(taskId, `⚠ 调查结果回灌失败: ${e instanceof Error ? e.message : String(e)}`, expected)
+            return { handled: false, softFailed: true }
+          }
+          throw e
+        }
+      },
+      runConsultStep: async () => {
+        if (!canConsult || consultRounds >= maxConsultLoopRounds) return { handled: false }
+        const calls = runState.actions.consults.splice(0)
+        if (!calls.length) return { handled: false }
+        const consultMode = resolveConsultMode({
+          consultMode: this.opts().consultMode,
+          consultEnabled: this.opts().consultEnabled
+        })
+        if (consultMode === 'off') {
+          this.note(taskId, '⚠ 专项咨询已在设置中关闭', expected)
+          return { handled: false }
+        }
+        consultRounds++
+        try {
+          const outcome = await this.executeConsultCalls(taskId, session, calls, consultMode, consultDepth, claim)
+          if (!this.isCurrentRun(claim)) return { handled: false, abandoned: true }
+          if (!outcome.handled) return { handled: false }
+          return {
+            handled: true,
+            response: outcome.response,
+            delegationText: outcome.delegationText,
+            scanTexts: [outcome.delegationText, outcome.response]
+          }
+        } catch (e) {
+          const endReason = readTurnEndReason(e)
+          if (!endReason && !this.isCurrentRun(claim)) return { handled: false, abandoned: true }
+          if (!endReason && delegationSession?.hasChildren()) {
+            delegationSession.syncTurnFeedback('')
+            this.note(taskId, `⚠ 咨询回灌失败: ${e instanceof Error ? e.message : String(e)}`, expected)
+            return { handled: false, softFailed: true }
+          }
+          throw e
+        }
+      },
+      runCouncilStep: async () => {
+        if (!canCouncil || councilTurns >= councilLoopCap) return { handled: false }
+        try {
+          const councilTurn = await this.resolvePendingCouncilsTurn(taskId, session, claim)
+          if (!this.isCurrentRun(claim)) return { handled: false, abandoned: true }
+          if (!councilTurn.handled) return { handled: false }
+          councilTurns++
+          return {
+            handled: true,
+            response: councilTurn.response ?? '',
+            delegationText: councilTurn.delegationText ?? '',
+            scanTexts: [councilTurn.delegationText ?? '', councilTurn.response ?? '']
+          }
+        } catch (e) {
+          const endReason = readTurnEndReason(e)
+          if (!endReason && !this.isCurrentRun(claim)) return { handled: false, abandoned: true }
+          if (!endReason && delegationSession?.hasChildren()) {
+            delegationSession.syncTurnFeedback('')
+            this.note(taskId, `⚠ 脑内会议纪要回灌失败: ${e instanceof Error ? e.message : String(e)}`, expected)
+            return { handled: false, softFailed: true }
+          }
+          throw e
+        }
+      },
+      runDelegationWaitStep: async () => {
+        if (!delegationSession) return { handled: false }
+        return delegationSession.waitAndDeliver()
+      },
+      formatFinalText: (text) => {
+        if (isMcp) return delegationSession ? delegationSession.formatFinalText(text) : text
+        let out = text
+        if (isRestrictedHost) {
+          out = stripContinue(stripConsults(stripReviews(stripRoundNotes(stripDelegates(out)))))
+          if (this.onInvestigate) out = stripInvestigates(out)
+          return out
+        }
+        if (delegationSession) out = delegationSession.formatFinalText(out)
+        if (canInvestigate) out = stripInvestigates(out)
+        if (canConsult) out = stripConsults(out)
+        return out
       }
-      if (!this.isCurrentRun(claim)) return finalText
-      // 办公室会话与脑内会议参会会话不发起咨询
-      if ((this.consultService || this.onConsult) && !isOfficeTask(task) && !task.council && !task.consult) {
-        const consultation = await this.completeConsults(taskId, session, finalText, scanTexts, consultDepth, claim)
-        finalText = consultation.finalText
-        scanTexts = consultation.scanTexts
-      }
-      if (!this.isCurrentRun(claim)) return finalText
-      if (this.store.get(taskId)?.pendingQuestion?.status === 'pending') {
-        this.note(taskId, '📋 已向用户展示选项栏，等待选择提交后继续', runCondition(claim))
-      } else {
-        const latestTask = this.store.get(taskId) ?? task
-        const contResult = this.handleContinue(taskId, latestTask, scanTexts, finalText, claim, relayRequested)
-        // 阶段接力显式收官（接力优先）：handedOff 时丢弃残留收官申报，否则采集并条件落盘
-        finalText = this.settleRelayConclusion(taskId, latestTask, contResult.handedOff, scanTexts, contResult.text, claim)
-      }
-      await this.finalizeDone(taskId, finalText, claim)
+    })
+
+    const coordResult = await coordinator.run({
+      response: initialFinalText,
+      delegationText: r.delegationText ?? '',
+      scanTexts: initialScanTexts
+    })
+    let finalText = coordResult.finalText
+    const scanTexts = coordResult.scanTexts
+    if (coordResult.abandoned || !this.isCurrentRun(claim)) return finalText
+    this.syncTaskRoundsUsed(taskId, claim)
+    if (coordResult.parkedForUserQuestion || this.store.get(taskId)?.pendingQuestion?.status === 'pending') {
+      this.note(taskId, '📋 已向用户展示选项栏，等待选择提交后继续', expected)
+    } else {
+      const latestTask = this.store.get(taskId) ?? task
+      const contResult = this.handleContinue(taskId, latestTask, scanTexts, finalText, claim, relayRequested)
+      // 阶段接力显式收官（接力优先）：handedOff 时丢弃残留收官申报，否则采集并条件落盘
+      finalText = this.settleRelayConclusion(taskId, latestTask, contResult.handedOff, scanTexts, contResult.text, claim)
+    }
+    this.beginClosingRunFeedbackState(taskId, claim)
+    await this.finalizeDone(taskId, finalText, claim)
     return finalText
   }
 
-  private async resolvePendingConsultsTurn(
+  /** 统一咨询回灌投递：在 RunFeedbackState.registry 登记短别名 cns_<n>_r<round>，经 FeedbackPipeline 防爆窗/无损落盘/锚点送达 */
+  private async deliverConsultFeedback(
     taskId: string,
     session: BackendSession,
+    answers: Array<{
+      from: string
+      text: string
+      fullText?: string
+      childTaskId?: string
+      sourceRunId?: string
+      consultId?: string
+      round?: number
+      skipped?: boolean
+      copyPath?: string
+      copyAbsPath?: string
+      copyLocation?: 'repo' | 'userdata'
+    }>,
     claim: RunClaim
-  ): Promise<{ handled: boolean; response?: string; delegationText?: string }> {
-    if (!this.consultService || !this.mcpServer.hasRun(taskId, claim.runId)) {
-      return { handled: false }
-    }
-    const calls = this.mcpServer.drainConsults(taskId, claim.runId)
-    if (!calls.length) return { handled: false }
-    const expected = runCondition(claim)
-    const consultMode = resolveConsultMode({
-      consultMode: this.opts().consultMode,
-      consultEnabled: this.opts().consultEnabled
-    })
-    if (consultMode === 'off') {
-      this.note(taskId, '⚠ 专项咨询已在设置中关闭', expected)
-      return { handled: false }
-    }
-    const task = this.store.get(taskId)
-    let answers: Awaited<ReturnType<ConsultService['executeBatch']>> = []
-    try {
-      this.suspendForWait(taskId, claim, { reason: 'consult', waitingCount: calls.length })
-      answers = await this.consultService.executeBatch({
-        sourceTaskId: taskId,
-        sourceRunId: claim.runId,
-        sourceOwnerToken: claim.owner?.instance,
-        sourceAgentId: task?.agentId,
-        isCallerActive: () => this.isCurrentRun(claim),
-        calls,
-        consultMode,
-        confirmSeconds: this.opts().consultConfirmSeconds ?? DEFAULT_CONSULT_CONFIRM_SECONDS,
-        maxConsultsPerTask: this.opts().maxConsultsPerTask ?? DEFAULT_MAX_CONSULTS_PER_TASK
+  ): Promise<{ ok: boolean; response: string; delegationText: string; error?: string; endReason?: BackendTurnEndReason }> {
+    const runState = this.ensureRunFeedbackState(claim)
+    const transport: 'mcp' | 'prompt' = this.mcpServer.hasRun(taskId, claim.runId) ? 'mcp' : 'prompt'
+    const entries: ConsultFeedbackEntry[] = []
+    const registeredReports: FeedbackReport[] = []
+    for (const answer of answers) {
+      if (answer.skipped) {
+        entries.push({
+          from: answer.from,
+          consultId: answer.consultId,
+          round: answer.round,
+          skipped: true,
+          skippedText: answer.text
+        })
+        continue
+      }
+      const rawFullText = (answer.fullText ?? answer.text).trim()
+      const report = runState.registry.registerConsultReport({
+        sourceTaskId: answer.childTaskId ?? '',
+        ...(answer.sourceRunId ? { sourceRunId: answer.sourceRunId } : {}),
+        ...(answer.consultId ? { consultId: answer.consultId } : {}),
+        round: answer.round ?? 1,
+        title: `咨询 · ${answer.from}`,
+        worker: answer.from,
+        status: 'done',
+        fullText: rawFullText || '（对方未返回文字意见）',
+        ...(answer.copyPath ? { copyPath: answer.copyPath } : {}),
+        ...(answer.copyAbsPath ? { copyAbsPath: answer.copyAbsPath } : {}),
+        ...(answer.copyLocation ? { copyLocation: answer.copyLocation } : {})
       })
-    } finally {
-      this.resumeFromWait(taskId, claim)
+      registeredReports.push(report)
+      entries.push({
+        from: answer.from,
+        consultId: answer.consultId,
+        round: answer.round,
+        skipped: false,
+        report
+      })
     }
-    if (!this.isCurrentRun(claim) || !answers.length) return { handled: false }
-    this.note(taskId, '咨询回复已回灌，等待继续', expected)
-    const turn = await this.sendTurn(taskId, session, consultReplyFeedback(answers), claim)
-    if (!this.isCurrentRun(claim)) return { handled: false }
-    if (!turn.ok) throw turnErrorWithReason(turn.error || '咨询回灌回合失败', turn.endReason)
+    const pipeline = this.createFeedbackPipeline(taskId, session, claim)
+    const plan = buildConsultFeedbackPlan(entries, transport)
+    const result = await pipeline.deliver({
+      channel: 'consult',
+      boundaryText: '咨询回复已回灌，等待继续',
+      reports: registeredReports,
+      ...plan,
+      onAcknowledge: () => { runState.budget.consultRounds++ }
+    })
     return {
-      handled: true,
-      response: turn.response,
-      delegationText: turn.delegationText ?? ''
+      ok: result.ok,
+      response: result.response ?? '',
+      delegationText: result.delegationText ?? '',
+      ...(result.error ? { error: result.error } : {}),
+      ...(result.endReason ? { endReason: result.endReason } : {})
     }
   }
 
@@ -2813,7 +3413,7 @@ export class TaskRunner {
     if (!councilIds.length) return { handled: false }
     const expected = runCondition(claim)
     this.note(taskId, `🧠 等待 ${councilIds.length} 场脑内会议完成…`, expected)
-    const feedbacks: string[] = []
+    const settledCouncils: Array<NonNullable<Awaited<ReturnType<InnerCouncilService['awaitCouncil']>>>> = []
     for (let ci = 0; ci < councilIds.length; ci++) {
       const cid = councilIds[ci]
       const remaining = councilIds.length - ci
@@ -2825,222 +3425,429 @@ export class TaskRunner {
         this.resumeFromWait(taskId, claim)
       }
       if (!this.isCurrentRun(claim)) return { handled: false }
-      if (settled?.summaryText?.trim()) {
-        feedbacks.push(settled.summaryText.trim())
+      if (settled) {
+        settledCouncils.push(settled)
       } else {
         // 活跃父任务绝不静默跳过已召集的脑内会议（等待触顶或异常均须明确告知未确认）
-        feedbacks.push(`【系统·脑内会议未确认】脑内会议（${cid}）未能产出纪要（可能已达等待总上限或编排异常，仍在运行的参会任务未被取消），请基于现有信息自行判断。`)
+        const nowTs = Date.now()
+        const parentTask = this.store.get(taskId)
+        settledCouncils.push({
+          id: cid,
+          parentTaskId: taskId,
+          leaderName: (this.getTeam?.() ?? []).find((a) => a.id === parentTask?.agentId)?.name ?? '',
+          workdir: parentTask?.workdir ?? '',
+          topic: `脑内会议（${cid}）`,
+          context: '',
+          plannedRounds: 1,
+          currentRound: 1,
+          status: 'failed',
+          members: [],
+          createdAt: nowTs,
+          updatedAt: nowTs,
+          error: '脑内会议未能产出纪要（可能已达等待总上限或编排异常，仍在运行的参会任务未被取消），请基于现有信息自行判断。'
+        })
       }
     }
-    if (!feedbacks.length) return { handled: false }
+    if (!settledCouncils.length) return { handled: false }
     const task = this.store.get(taskId)
     const liveBackend = task ? this.backends.get(task.backend) : undefined
     const host = task && liveBackend ? this.resolveHostContext(task, liveBackend) : null
-    this.note(taskId, host?.roleKind === 'leader' ? '脑内会议纪要已回灌，等待领队继续' : '脑内会议纪要已回灌，等待继续', expected)
-    const anchor = host ? buildTurnAnchor({
-      agentName: host.me?.name,
-      roleLabel: host.me?.role || (host.roleKind === 'leader' ? '领队' : '独立执行者'),
-      transport: host.transport,
-      ...(host.roleKind === 'leader' ? {
-        remainingRounds: Math.max(0, host.maxRounds - (this.runRoundCounters.get(taskId) ?? 0)),
-        subordinates: host.subs
-      } : {})
-    }) : ''
-    const feedbackPrompt = anchor ? `${feedbacks.join('\n\n')}\n\n${anchor}` : feedbacks.join('\n\n')
-    const turn = await this.sendTurn(taskId, session, feedbackPrompt, claim)
+    const canDispatchWorker = host?.roleKind === 'leader' && (host.subs.length > 0)
+    const runState = this.ensureRunFeedbackState(claim)
+    const transport: 'mcp' | 'prompt' = this.mcpServer.hasRun(taskId, claim.runId) ? 'mcp' : 'prompt'
+    const allRegisteredReports: FeedbackReport[] = []
+    const councilSpecs: CouncilFeedbackSectionSpec[] = []
+
+    for (const settled of settledCouncils) {
+      const rawMembers = this.innerCouncil.getRawMemberOutputs(settled.id)
+      const memberSpecs: CouncilFeedbackSectionSpec['members'] = []
+      for (const m of rawMembers) {
+        let round1Report: FeedbackReport | undefined
+        let round2Report: FeedbackReport | undefined
+        if (m.round1?.fullText?.trim()) {
+          round1Report = runState.registry.registerCouncilReport({
+            sourceTaskId: m.taskId,
+            ...(m.round1.runId ? { sourceRunId: m.round1.runId } : {}),
+            councilId: settled.id,
+            memberIdx: m.memberIdx,
+            round: 1,
+            title: `脑内会议(${m.name}) · 第 1 轮：${settled.topic}`,
+            worker: m.name,
+            status: m.round1.status,
+            fullText: m.round1.fullText,
+            ...(m.round1.copyPath ? { copyPath: m.round1.copyPath } : {}),
+            ...(m.round1.copyAbsPath ? { copyAbsPath: m.round1.copyAbsPath } : {}),
+            ...(m.round1.copyLocation ? { copyLocation: m.round1.copyLocation } : {})
+          })
+          allRegisteredReports.push(round1Report)
+        }
+        if (m.round2?.fullText?.trim()) {
+          round2Report = runState.registry.registerCouncilReport({
+            sourceTaskId: m.taskId,
+            ...(m.round2.runId ? { sourceRunId: m.round2.runId } : {}),
+            councilId: settled.id,
+            memberIdx: m.memberIdx,
+            round: 2,
+            title: `脑内会议(${m.name}) · 第 2 轮：${settled.topic}`,
+            worker: m.name,
+            status: m.round2.status,
+            fullText: m.round2.fullText,
+            ...(m.round2.copyPath ? { copyPath: m.round2.copyPath } : {}),
+            ...(m.round2.copyAbsPath ? { copyAbsPath: m.round2.copyAbsPath } : {}),
+            ...(m.round2.copyLocation ? { copyLocation: m.round2.copyLocation } : {})
+          })
+          allRegisteredReports.push(round2Report)
+        }
+        const round2FailedNote = m.round2 && m.round2.status === 'failed'
+          ? (m.round2.error || m.error || '第 2 轮交叉质询失败，已保留第 1 轮独立观点')
+          : undefined
+        memberSpecs.push({
+          name: m.name,
+          backend: m.backend,
+          status: m.status,
+          ...(m.error ? { error: m.error } : {}),
+          ...(round1Report ? { round1Report } : {}),
+          ...(round2Report ? { round2Report } : {}),
+          ...(round2FailedNote ? { round2FailedNote } : {})
+        })
+      }
+      councilSpecs.push({
+        councilId: settled.id,
+        topic: settled.topic,
+        plannedRounds: settled.plannedRounds,
+        status: settled.status === 'done' || settled.status === 'cancelled' || settled.status === 'failed' ? settled.status : 'done',
+        canDispatchWorker,
+        members: memberSpecs
+      })
+    }
+
+    const pipeline = this.createFeedbackPipeline(taskId, session, claim)
+    const plan = buildCouncilFeedbackPlan(councilSpecs, transport)
+    const delivered = await pipeline.deliver({
+      channel: 'council',
+      boundaryText: host?.roleKind === 'leader' ? '脑内会议纪要已回灌，等待领队继续' : '脑内会议纪要已回灌，等待继续',
+      reports: allRegisteredReports,
+      ...plan,
+      onAcknowledge: () => { runState.budget.councilCount += settledCouncils.length }
+    })
     if (!this.isCurrentRun(claim)) return { handled: false }
-    if (!turn.ok) throw turnErrorWithReason(turn.error || '脑内会议纪要回灌回合失败', turn.endReason)
+    if (!delivered.ok) throw turnErrorWithReason(delivered.error || '脑内会议纪要回灌回合失败', delivered.endReason)
     return {
       handled: true,
-      response: turn.response,
-      delegationText: turn.delegationText ?? ''
+      response: delivered.response ?? '',
+      delegationText: delivered.delegationText ?? ''
     }
   }
 
-  private async completeInvestigates(
+  /** 执行单批只读调查（批次并发 + 统一回灌管线投递 + 单写预算防重复计数） */
+  private async executeInvestigateCalls(
     taskId: string,
     session: BackendSession,
-    initialText: string,
-    initialScanTexts: string[],
+    rawCalls: readonly InvestigateCall[],
     depth: number,
     claim: RunClaim
-  ): Promise<{ finalText: string; scanTexts: string[] }> {
-    let finalText = initialText
-    let scanTexts = initialScanTexts
-    const expected = runCondition(claim)
+  ): Promise<{ handled: boolean; finalText: string; scanTexts: string[] }> {
     const isMcp = this.mcpServer.hasRun(taskId, claim.runId)
-    // 残缺 investigate 开标记具名回执（仅 Prompt 模式；MCP 模式走结构化工具入参）
-    const notedBrokenInvestigates = new Set<string>()
-    const drainBrokenInvestigates = () => {
-      if (isMcp) return
-      for (const broken of scanTexts.flatMap((text) => findUnmatchedInvestigateOpens(text))) {
-        const key = `${broken.to}\n${broken.excerpt}`
-        if (notedBrokenInvestigates.has(key)) continue
-        notedBrokenInvestigates.add(key)
-        this.note(taskId, `⚠ ${unmatchedInvestigateOpenReason(broken)}`, expected)
-      }
-    }
-    drainBrokenInvestigates()
     const seen = new Set<string>()
-    const rawCalls = isMcp ? this.mcpServer.drainInvestigates(taskId, claim.runId) : parseInvestigatesMerged(...scanTexts)
     const calls = rawCalls.filter((call) => {
       const key = `${call.to}\n${call.prompt}`
       if (seen.has(key)) return false
       seen.add(key)
       return true
     })
-    if (!calls.length) {
-      if (isMcp && scanTexts.some((text) => /<investigate\b/i.test(text))) {
-        this.note(taskId, '⚠ 检测到正文中的 <investigate> 文本：当前后端使用 MCP 通道，只读调查请调用 agentdeck_investigate 工具，未自动派发调查', expected)
+    if (!calls.length) return { handled: false, finalText: '', scanTexts: [] }
+    const expected = runCondition(claim)
+    const runState = this.ensureRunFeedbackState(claim)
+    const invCountBefore = runState.budget.investigationCount
+    type RawReportItem = { to: string; rawText: string; childId?: string; runId?: string; expected?: TaskExpectation; monitorId?: string }
+    type RawNoticeItem = { to: string; text: string; pending?: boolean; childId?: string; runId?: string; expected?: TaskExpectation; monitorId?: string; retryQueuedCancel?: boolean }
+    const reports: RawReportItem[] = []
+    const notices: RawNoticeItem[] = []
+    const batchWait = this.onInvestigate ? this.investigateBatchWait.get(this.onInvestigate) : undefined
+    let receipts: Array<InvestigateReceipt | null>
+    if (batchWait !== undefined) {
+      if (!this.isCurrentRun(claim)) return { handled: false, finalText: '', scanTexts: [] }
+      receipts = await this.runInvestigateBatch(taskId, calls, depth, batchWait)
+      if (!this.isCurrentRun(claim)) return { handled: false, finalText: '', scanTexts: [] }
+    } else {
+      receipts = []
+      for (const call of calls) {
+        if (!this.isCurrentRun(claim)) return { handled: false, finalText: '', scanTexts: [] }
+        const receipt = await this.onInvestigate?.({ sourceTaskId: taskId, call, depth }) ?? null
+        if (!this.isCurrentRun(claim)) return { handled: false, finalText: '', scanTexts: [] }
+        receipts.push(receipt)
       }
-      return { finalText: isMcp ? finalText : stripInvestigates(finalText), scanTexts }
     }
-    const reports: Array<{ to: string; text: string; childId?: string; runId?: string; expected?: TaskExpectation; monitorId?: string }> = []
-    const notices: Array<{ to: string; text: string; pending?: boolean; childId?: string; runId?: string; expected?: TaskExpectation; monitorId?: string; retryQueuedCancel?: boolean }> = []
-    for (const call of calls) {
-      if (!this.isCurrentRun(claim)) return { finalText, scanTexts }
-      const receipt = await this.onInvestigate?.({ sourceTaskId: taskId, call, depth })
-      if (!this.isCurrentRun(claim)) return { finalText, scanTexts }
-      // 字符串回执 = 调查报告（既有接线与 smoke 桩的兼容形态）；结构化回执按类型分流。
-      // 正文来自队员可控的子单输出：与其它回灌同规，先破坏协议字面量再进领队提示词
-      const safe = (text: string) => escapeProtocolLiterals(text.trim())
+    const safe = (text: string) => escapeProtocolLiterals(text.trim())
+    for (let i = 0; i < calls.length; i++) {
+      const call = calls[i]
+      const receipt = receipts[i]
       if (typeof receipt === 'string') {
-        if (receipt.trim()) reports.push({ to: call.to, text: safe(receipt) })
+        if (receipt.trim()) reports.push({ to: call.to, rawText: receipt.trim() })
       } else if (receipt?.kind === 'report') {
-        if (receipt.text.trim()) reports.push({ to: call.to, text: safe(receipt.text), childId: receipt.childId, runId: receipt.runId, expected: receipt.expected, monitorId: receipt.monitorId })
+        if (receipt.text.trim()) reports.push({ to: call.to, rawText: receipt.text.trim(), childId: receipt.childId, runId: receipt.runId, expected: receipt.expected, monitorId: receipt.monitorId })
       } else if (receipt?.kind === 'pending' || receipt?.kind === 'failed') {
         notices.push({ to: call.to, text: safe(receipt.text), ...(receipt.kind === 'pending' ? { pending: true } : { childId: receipt.childId, runId: receipt.runId, expected: receipt.expected, monitorId: receipt.monitorId, retryQueuedCancel: receipt.retryQueuedCancel }) })
       }
     }
-    if (!reports.length && !notices.length) return { finalText: isMcp ? finalText : stripInvestigates(finalText), scanTexts }
-    // H2 送达凭据闭环（B1 / B4）：先按子单与版本期望（含无 runId 排队取消态）验身并领取送达凭据，再组装回灌正文；
-    // 经 prepareFeedback 延迟到 sendTurn（含 startIsolatedTurn 重建后）真正投递后端前零 await 同步执行；
-    // 有监测记录但拒领（已送达 / 并发已领 / 目标换代或消失）一律禁止发送与盖章；
-    // 发送失败或归属失效立即释放凭据且不写「已回灌」留痕，成功后核验版本与凭据确认盖章再落时间线口径。
-    type DeliverableReport = { to: string; text: string; childId?: string; runId?: string; expected?: TaskExpectation; monitorId?: string; receipt?: MonitorDeliveryReceipt }
-    type DeliverableNotice = { to: string; text: string; pending?: boolean; childId?: string; runId?: string; expected?: TaskExpectation; monitorId?: string; retryQueuedCancel?: boolean; receipt?: MonitorDeliveryReceipt }
-    const claimed: MonitorDeliveryReceipt[] = []
-    const releaseClaimed = () => {
-      for (const receipt of claimed) this.monitorManager.releaseDelivery(receipt)
-      claimed.length = 0
-    }
-    const admitItem = (item: { childId?: string; runId?: string; expected?: TaskExpectation; monitorId?: string; pending?: boolean }): { allowed: boolean; receipt?: MonitorDeliveryReceipt } => {
-      if (item.pending) return { allowed: true }
-      if (item.childId) {
-        const latest = this.store.get(item.childId)
-        if (item.expected) {
-          if (!latest || !this.isChildTerminalSettled(latest) || !this.store.matches(item.childId, item.expected)) return { allowed: false }
-        } else if (item.runId !== undefined) {
-          if (!latest || !this.isChildTerminalSettled(latest) || latest.runId !== item.runId) return { allowed: false }
-        } else if (latest && !this.isChildTerminalSettled(latest)) {
-          return { allowed: false }
-        }
-        if (latest?.delegateDeliveredAt) return { allowed: false }
+    if (!reports.length && !notices.length) return { handled: false, finalText: '', scanTexts: [] }
+    // H2 送达凭据闭环（B1 / B4）+ 统一回灌管线：
+    // 先按子单与版本期望（含无 runId 排队取消态）验身并经 wrapBatchPrompt 延迟到真正投递后端前零 await 领证；
+    // 发送失败、归属失效或 confirmDelivery 拒签立即释放凭据且绝不落「调查结果已回灌」留痕；
+    // 全部批次发送成功并双向核验版本与凭据后，才确认盖章并写入结构化边界事件。
+    const canAdmitSnapshot = (item: { childId?: string; runId?: string; expected?: TaskExpectation; pending?: boolean }): boolean => {
+      if (item.pending) return true
+      if (!item.childId) return true
+      const latest = this.store.get(item.childId)
+      if (item.expected) {
+        if (!latest || !this.isChildTerminalSettled(latest) || !this.store.matches(item.childId, item.expected)) return false
+      } else if (item.runId !== undefined) {
+        if (!latest || !this.isChildTerminalSettled(latest) || latest.runId !== item.runId) return false
+      } else if (latest && !this.isChildTerminalSettled(latest)) {
+        return false
       }
-      if (!item.monitorId) return { allowed: true }
+      if (latest?.delegateDeliveredAt) return false
+      return true
+    }
+    const eligibleReports = reports.filter(canAdmitSnapshot)
+    const eligibleNotices = notices.filter(canAdmitSnapshot)
+    if (!eligibleReports.length && !eligibleNotices.length) return { handled: false, finalText: '', scanTexts: [] }
+    const transport: 'mcp' | 'prompt' = isMcp ? 'mcp' : 'prompt'
+    const reportMetaById = new Map<string, RawReportItem>()
+    const registeredReports: FeedbackReport[] = eligibleReports.map((r) => {
+      const reg = runState.registry.registerInvestigateReport({
+        sourceTaskId: r.childId ?? '',
+        ...(r.runId ? { sourceRunId: r.runId } : {}),
+        title: `只读调查 · ${r.to}`,
+        worker: r.to,
+        status: 'done',
+        fullText: r.rawText
+      })
+      reportMetaById.set(reg.reportId, r)
+      return reg
+    })
+    type ClaimedReport = RawReportItem & { receipt?: MonitorDeliveryReceipt }
+    type ClaimedNotice = RawNoticeItem & { receipt?: MonitorDeliveryReceipt }
+    const claimedByBatch = new Map<number, MonitorDeliveryReceipt[]>()
+    const deliverableReportsByBatch = new Map<number, ClaimedReport[]>()
+    const deliverableNoticesByBatch = new Map<number, ClaimedNotice[]>()
+    const releaseBatchClaimed = (batchIndex: number) => {
+      const list = claimedByBatch.get(batchIndex)
+      if (list) {
+        for (const receipt of list) this.monitorManager.releaseDelivery(receipt)
+        claimedByBatch.delete(batchIndex)
+      }
+      deliverableReportsByBatch.delete(batchIndex)
+      deliverableNoticesByBatch.delete(batchIndex)
+    }
+    const releaseAllClaimed = () => {
+      for (const batchIndex of [...claimedByBatch.keys()]) releaseBatchClaimed(batchIndex)
+    }
+    const claimForBatch = (batchIndex: number, item: { childId?: string; runId?: string; expected?: TaskExpectation; monitorId?: string; pending?: boolean }): { allowed: boolean; receipt?: MonitorDeliveryReceipt } => {
+      if (!canAdmitSnapshot(item)) return { allowed: false }
+      if (item.pending || !item.monitorId) return { allowed: true }
       const receipt = this.monitorManager.claimDelivery(item.monitorId, item.runId)
       if (!receipt) return { allowed: false }
-      claimed.push(receipt)
+      const bucket = claimedByBatch.get(batchIndex) ?? []
+      bucket.push(receipt)
+      claimedByBatch.set(batchIndex, bucket)
       return { allowed: true, receipt }
     }
-    const deliverableReports: DeliverableReport[] = []
-    const deliverableNotices: DeliverableNotice[] = []
-    let skippedEmptySend = false
-    const prepareFeedback = (): string | null => {
-      releaseClaimed()
-      deliverableReports.length = 0
-      deliverableNotices.length = 0
-      for (const item of reports) {
-        const admitted = admitItem(item)
-        if (admitted.allowed) deliverableReports.push({ ...item, receipt: admitted.receipt })
-      }
-      for (const item of notices) {
-        const admitted = admitItem(item)
-        if (admitted.allowed) deliverableNotices.push({ ...item, receipt: admitted.receipt })
-      }
-      if (!deliverableReports.length && !deliverableNotices.length) {
-        releaseClaimed()
-        skippedEmptySend = true
-        return null
-      }
-      skippedEmptySend = false
-      return [
-        deliverableReports.length ? investigationFeedback(deliverableReports) : '',
-        deliverableNotices.length ? investigationNoticeFeedback(deliverableNotices, { lateDelivery: !!this.store.get(taskId) && this.supportsLateInvestigationDelivery(this.store.get(taskId)!) }) : ''
-      ].filter(Boolean).join('\n\n')
-    }
-    let turn: BackendTurnResult
+    const hasPending = eligibleNotices.some((notice) => notice.pending)
+    const noticeBlock = eligibleNotices.length
+      ? investigationNoticeFeedback(eligibleNotices, { lateDelivery: !!this.store.get(taskId) && this.supportsLateInvestigationDelivery(this.store.get(taskId)!) })
+      : ''
+    const pipeline = this.createFeedbackPipeline(taskId, session, claim)
+    const plan = buildInvestigateFeedbackPlan({ reports: registeredReports, noticeBlock, transport })
+    let delivered: Awaited<ReturnType<FeedbackPipeline['deliver']>>
     try {
-      turn = await this.sendTurn(taskId, session, prepareFeedback, claim)
+      delivered = await pipeline.deliver({
+        channel: registeredReports.length ? 'investigate' : 'investigate_notice',
+        boundaryText: registeredReports.length && !eligibleNotices.length ? '调查结果已回灌，等待继续'
+          : registeredReports.length ? '调查结果已回灌（另有调查未产出结果，原因一并告知），等待继续'
+            : hasPending ? '调查尚未完成：子单仍在运行，已如实告知领队'
+              : '调查未产出结果，原因已告知领队',
+        deferBoundary: true,
+        reports: registeredReports,
+        ...plan,
+        wrapBatchPrompt: (batch) => () => {
+          releaseBatchClaimed(batch.batchIndex)
+          const batchReports: ClaimedReport[] = []
+          for (const reportId of batch.reportIds) {
+            const meta = reportMetaById.get(reportId)
+            if (!meta) continue
+            const admitted = claimForBatch(batch.batchIndex, meta)
+            if (admitted.allowed) batchReports.push({ ...meta, receipt: admitted.receipt })
+          }
+          const batchNotices: ClaimedNotice[] = []
+          const isLastBatch = batch.batchIndex === batch.batchCount - 1
+          if (isLastBatch) {
+            for (const n of eligibleNotices) {
+              const admitted = claimForBatch(batch.batchIndex, n)
+              if (admitted.allowed) batchNotices.push({ ...n, receipt: admitted.receipt })
+            }
+          }
+          if (!batchReports.length && !batchNotices.length) {
+            releaseBatchClaimed(batch.batchIndex)
+            return null
+          }
+          deliverableReportsByBatch.set(batch.batchIndex, batchReports)
+          deliverableNoticesByBatch.set(batch.batchIndex, batchNotices)
+          return batch.prompt
+        },
+        onAcknowledge: (_deliveredReportIds, feedbackId) => {
+          if (runState.budget.investigationCount === invCountBefore) {
+            runState.budget.investigationCount += calls.length
+          }
+          let confirmedReports = 0
+          let confirmedTerminalNotices = 0
+          let pendingNotices = 0
+          for (const list of deliverableReportsByBatch.values()) {
+            for (const item of list) {
+              const latestRunId = item.childId ? this.store.get(item.childId)?.runId : undefined
+              const stillSameTarget = !item.childId || !item.expected || this.store.matches(item.childId, item.expected)
+              if (item.receipt) {
+                if (stillSameTarget && this.monitorManager.confirmDelivery(item.receipt, { currentTargetRunId: latestRunId })) {
+                  confirmedReports++
+                  if (item.childId) this.markChildReportDelivered(item.childId, item.runId, item.expected)
+                } else {
+                  this.monitorManager.releaseDelivery(item.receipt)
+                }
+              } else if (stillSameTarget) {
+                confirmedReports++
+                if (item.childId) this.markChildReportDelivered(item.childId, item.runId, item.expected)
+              }
+            }
+          }
+          for (const list of deliverableNoticesByBatch.values()) {
+            for (const item of list) {
+              if (item.pending) {
+                pendingNotices++
+                continue
+              }
+              const latestRunId = item.childId ? this.store.get(item.childId)?.runId : undefined
+              const stillSameTarget = !item.childId || !item.expected || this.store.matches(item.childId, item.expected)
+              if (item.receipt) {
+                const confirmRunId = item.retryQueuedCancel ? item.runId : latestRunId
+                if (stillSameTarget && this.monitorManager.confirmDelivery(item.receipt, { currentTargetRunId: confirmRunId })) {
+                  confirmedTerminalNotices++
+                  this.cancelledRetryLineage.delete(item.receipt.monitorId)
+                  if (item.childId) this.markChildReportDelivered(item.childId, item.retryQueuedCancel ? undefined : item.runId, item.expected)
+                } else {
+                  this.monitorManager.releaseDelivery(item.receipt)
+                }
+              } else if (stillSameTarget) {
+                confirmedTerminalNotices++
+                if (item.childId) this.markChildReportDelivered(item.childId, item.runId, item.expected)
+              }
+            }
+          }
+          claimedByBatch.clear()
+          deliverableReportsByBatch.clear()
+          deliverableNoticesByBatch.clear()
+          const hasNotice = confirmedTerminalNotices > 0 || pendingNotices > 0
+          if (confirmedReports > 0 || hasNotice) {
+            const finalBoundaryText = confirmedReports > 0 && !hasNotice ? '调查结果已回灌，等待继续'
+              : confirmedReports > 0 ? '调查结果已回灌（另有调查未产出结果，原因一并告知），等待继续'
+                : pendingNotices > 0 ? '调查尚未完成：子单仍在运行，已如实告知领队'
+                  : '调查未产出结果，原因已告知领队'
+            this.emitFeedbackBoundary(
+              taskId,
+              confirmedReports > 0 ? 'investigate' : 'investigate_notice',
+              finalBoundaryText,
+              expected,
+              feedbackId
+            )
+          }
+        }
+      })
     } catch (error) {
-      releaseClaimed()
+      releaseAllClaimed()
       throw error
     }
-    if (skippedEmptySend) {
-      releaseClaimed()
-      return { finalText: isMcp ? finalText : stripInvestigates(finalText), scanTexts }
+    if (delivered.skippedEmpty) {
+      releaseAllClaimed()
+      return { handled: false, finalText: '', scanTexts: [] }
     }
     if (!this.isCurrentRun(claim)) {
-      releaseClaimed()
-      return { finalText, scanTexts }
+      releaseAllClaimed()
+      return { handled: false, finalText: '', scanTexts: [] }
     }
-    if (!turn.ok) {
-      releaseClaimed()
-      throw turnErrorWithReason(turn.error || '调查结果回灌回合失败', turn.endReason)
+    if (!delivered.ok) {
+      releaseAllClaimed()
+      throw turnErrorWithReason(delivered.error || '调查结果回灌回合失败', delivered.endReason)
     }
-    // 报告与终局失败都已如实送达领队：经版本期望与送达凭据双向严格核验目标 runId 后落送达标记，此后不再进迟到调查回灌
-    // （pending 不盖戳——子单还在跑，结果出来后要补送）
-    let confirmedReports = 0
-    let confirmedTerminalNotices = 0
-    let pendingNotices = 0
-    for (const item of deliverableReports) {
-      const latestRunId = item.childId ? this.store.get(item.childId)?.runId : undefined
-      const stillSameTarget = !item.childId || !item.expected || this.store.matches(item.childId, item.expected)
-      if (item.receipt) {
-        if (stillSameTarget && this.monitorManager.confirmDelivery(item.receipt, { currentTargetRunId: latestRunId })) {
-          confirmedReports++
-          if (item.childId) this.markChildReportDelivered(item.childId, item.runId, item.expected)
-        } else {
-          this.monitorManager.releaseDelivery(item.receipt)
-        }
-      } else if (stillSameTarget) {
-        confirmedReports++
-        if (item.childId) this.markChildReportDelivered(item.childId, item.runId, item.expected)
+    const responseText = delivered.response ?? ''
+    return { handled: true, finalText: responseText, scanTexts: [delivered.delegationText ?? '', responseText] }
+  }
+
+  /** 执行单批 1v1 专项咨询（ConsultService 确认与子单 / 兼容旧 onConsult 钩子）并经统一管线回灌 */
+  private async executeConsultCalls(
+    taskId: string,
+    session: BackendSession,
+    rawCalls: readonly ConsultCall[],
+    consultMode: ConsultMode,
+    consultDepth: number,
+    claim: RunClaim
+  ): Promise<{ handled: boolean; response: string; delegationText: string }> {
+    const seen = new Set<string>()
+    const calls = rawCalls.filter((call) => {
+      const key = `${call.to}\n${call.consultId ?? ''}\n${call.prompt}`
+      if (seen.has(key)) return false
+      seen.add(key)
+      return true
+    })
+    if (!calls.length) return { handled: false, response: '', delegationText: '' }
+    let answers: Array<{
+      from: string
+      text: string
+      fullText?: string
+      childTaskId?: string
+      sourceRunId?: string
+      consultId?: string
+      round?: number
+      skipped?: boolean
+      copyPath?: string
+      copyAbsPath?: string
+      copyLocation?: 'repo' | 'userdata'
+    }> = []
+    if (this.consultService) {
+      const task = this.store.get(taskId)
+      try {
+        this.suspendForWait(taskId, claim, { reason: 'consult', waitingCount: calls.length })
+        answers = await this.consultService.executeBatch({
+          sourceTaskId: taskId,
+          sourceRunId: claim.runId,
+          sourceOwnerToken: claim.owner?.instance,
+          sourceAgentId: task?.agentId,
+          isCallerActive: () => this.isCurrentRun(claim),
+          calls,
+          consultMode,
+          confirmSeconds: this.opts().consultConfirmSeconds ?? DEFAULT_CONSULT_CONFIRM_SECONDS,
+          maxConsultsPerTask: this.opts().maxConsultsPerTask ?? DEFAULT_MAX_CONSULTS_PER_TASK,
+          isStillActive: () => this.isCurrentRun(claim)
+        })
+      } finally {
+        this.resumeFromWait(taskId, claim)
+      }
+      if (!this.isCurrentRun(claim)) return { handled: false, response: '', delegationText: '' }
+    } else {
+      for (const call of calls) {
+        if (!this.isCurrentRun(claim)) return { handled: false, response: '', delegationText: '' }
+        const answer = await this.onConsult?.({ sourceTaskId: taskId, call, depth: consultDepth })
+        if (!this.isCurrentRun(claim)) return { handled: false, response: '', delegationText: '' }
+        if (answer?.trim()) answers.push({ from: call.to, text: answer.trim(), fullText: answer.trim() })
       }
     }
-    for (const item of deliverableNotices) {
-      if (item.pending) {
-        pendingNotices++
-        continue
-      }
-      const latestRunId = item.childId ? this.store.get(item.childId)?.runId : undefined
-      const stillSameTarget = !item.childId || !item.expected || this.store.matches(item.childId, item.expected)
-      if (item.receipt) {
-        const confirmRunId = item.retryQueuedCancel ? item.runId : latestRunId
-        if (stillSameTarget && this.monitorManager.confirmDelivery(item.receipt, { currentTargetRunId: confirmRunId })) {
-          confirmedTerminalNotices++
-          this.cancelledRetryLineage.delete(item.receipt.monitorId)
-          if (item.childId) this.markChildReportDelivered(item.childId, item.retryQueuedCancel ? undefined : item.runId, item.expected)
-        } else {
-          this.monitorManager.releaseDelivery(item.receipt)
-        }
-      } else if (stillSameTarget) {
-        confirmedTerminalNotices++
-        if (item.childId) this.markChildReportDelivered(item.childId, item.runId, item.expected)
-      }
+    if (!answers.length) return { handled: false, response: '', delegationText: '' }
+    const delivered = await this.deliverConsultFeedback(taskId, session, answers, claim)
+    if (!this.isCurrentRun(claim)) return { handled: false, response: '', delegationText: '' }
+    if (!delivered.ok) throw turnErrorWithReason(delivered.error || '咨询回灌回合失败', delivered.endReason)
+    return {
+      handled: true,
+      response: delivered.response,
+      delegationText: delivered.delegationText
     }
-    // 时间线口径如实：只在发送并核验成功后才落「调查结果已回灌」，不因失败发送留假留痕
-    const hasNotice = confirmedTerminalNotices > 0 || pendingNotices > 0
-    if (confirmedReports > 0 || hasNotice) {
-      this.note(taskId, confirmedReports > 0 && !hasNotice ? '调查结果已回灌，等待继续'
-        : confirmedReports > 0 ? '调查结果已回灌（另有调查未产出结果，原因一并告知），等待继续'
-          : pendingNotices > 0 ? '调查尚未完成：子单仍在运行，已如实告知领队'
-            : '调查未产出结果，原因已告知领队', expected)
-    }
-    finalText = turn.response
-    scanTexts = [turn.delegationText ?? '', turn.response]
-    drainBrokenInvestigates()
-    return { finalText: isMcp ? finalText : stripInvestigates(finalText), scanTexts }
   }
 
   /** 子单是否已到真实终局（§11.2 / §17.2）：queued/running 以及挂着自动重试退避的 failed 均仍在途，严禁盖送达戳 */
@@ -3077,110 +3884,17 @@ export class TaskRunner {
       && this.isInvestigationSettled(child))
   }
 
-  /** 迟到调查回灌的单篇正文：结果整篇（超长截断并注明），失败/取消如实写原因 */
-  private lateInvestigationText(child: Task): string {
-    const text = child.status === 'done'
+  /** 迟到调查回灌的单篇原始正文（不做硬截断，由统一预算管线与无损副本承载全文） */
+  private lateInvestigationRawText(child: Task): string {
+    return child.status === 'done'
       ? (child.result?.trim() ? child.result : '（调查没有返回文字）')
       : `调查任务 ${child.status}：${child.error ?? '无最终报告'}`
-    return text.length > LATE_INVESTIGATION_MAX_CHARS
-      ? `${text.slice(0, LATE_INVESTIGATION_MAX_CHARS)}\n…（报告过长已截断，全文见该子单）`
-      : text
   }
 
   private workerNameOf(child: Task): string {
     return (this.getTeam?.() ?? []).find((agent) => agent.id === child.agentId)?.name
       || child.title.split(':')[0]?.trim()
       || child.backend
-  }
-
-  /**
-   * Resolve consultations emitted by the current session, then give the
-   * source agent a chance to continue with the answers. Consultation answers
-   * are deliberately sent through sendTurn so the source session remains
-   * single-flight and all resulting events keep their normal task timeline.
-   */
-  private async completeConsults(
-    taskId: string,
-    session: BackendSession,
-    initialText: string,
-    initialScanTexts: string[],
-    consultDepth: number,
-    claim: RunClaim
-  ): Promise<{ finalText: string; scanTexts: string[] }> {
-    let finalText = initialText
-    let scanTexts = initialScanTexts
-    const expected = runCondition(claim)
-    const isMcp = this.mcpServer.hasRun(taskId, claim.runId)
-    // 残缺 consult 开标记具名回执（仅 Prompt 模式；MCP 模式走结构化工具入参）
-    const notedBrokenConsults = new Set<string>()
-    const drainBrokenConsults = () => {
-      if (isMcp) return
-      for (const broken of scanTexts.flatMap((text) => findUnmatchedConsultOpens(text))) {
-        const key = `${broken.to}\n${broken.excerpt}`
-        if (notedBrokenConsults.has(key)) continue
-        notedBrokenConsults.add(key)
-        this.note(taskId, `⚠ ${unmatchedConsultOpenReason(broken)}`, expected)
-      }
-    }
-    drainBrokenConsults()
-    const seen = new Set<string>()
-    let rounds = 0
-    for (;;) {
-      const rawCalls = isMcp ? this.mcpServer.drainConsults(taskId, claim.runId) : parseConsultsMerged(...scanTexts)
-      const calls = rawCalls.filter((call) => {
-        const key = `${call.to}\n${call.consultId ?? ''}\n${call.prompt}`
-        if (seen.has(key)) return false
-        seen.add(key)
-        return true
-      })
-      if (!calls.length) return { finalText: isMcp ? finalText : stripConsults(finalText), scanTexts }
-      const consultMode = resolveConsultMode({
-        consultMode: this.opts().consultMode,
-        consultEnabled: this.opts().consultEnabled
-      })
-      if (consultMode === 'off') {
-        this.note(taskId, '⚠ 专项咨询已在设置中关闭', expected)
-        return { finalText: isMcp ? finalText : stripConsults(finalText), scanTexts }
-      }
-      if (rounds >= MAX_CONSULT_ROUNDS) return { finalText: isMcp ? finalText : stripConsults(finalText), scanTexts }
-      rounds++
-      let answers: Array<{ from: string; text: string; consultId?: string; round?: number; skipped?: boolean }> = []
-      if (this.consultService) {
-        const task = this.store.get(taskId)
-        try {
-          this.suspendForWait(taskId, claim, { reason: 'consult', waitingCount: calls.length })
-          answers = await this.consultService.executeBatch({
-            sourceTaskId: taskId,
-            sourceRunId: claim.runId,
-            sourceOwnerToken: claim.owner?.instance,
-            sourceAgentId: task?.agentId,
-            isCallerActive: () => this.isCurrentRun(claim),
-            calls,
-            consultMode,
-            confirmSeconds: this.opts().consultConfirmSeconds ?? DEFAULT_CONSULT_CONFIRM_SECONDS,
-            maxConsultsPerTask: this.opts().maxConsultsPerTask ?? DEFAULT_MAX_CONSULTS_PER_TASK
-          })
-        } finally {
-          this.resumeFromWait(taskId, claim)
-        }
-        if (!this.isCurrentRun(claim)) return { finalText, scanTexts }
-      } else {
-        for (const call of calls) {
-          if (!this.isCurrentRun(claim)) return { finalText, scanTexts }
-          const answer = await this.onConsult?.({ sourceTaskId: taskId, call, depth: consultDepth })
-          if (!this.isCurrentRun(claim)) return { finalText, scanTexts }
-          if (answer?.trim()) answers.push({ from: call.to, text: answer.trim() })
-        }
-      }
-      if (!answers.length) return { finalText: isMcp ? finalText : stripConsults(finalText), scanTexts }
-      this.note(taskId, '咨询回复已回灌，等待继续', expected)
-      const turn = await this.sendTurn(taskId, session, consultReplyFeedback(answers), claim)
-      if (!this.isCurrentRun(claim)) return { finalText, scanTexts }
-      if (!turn.ok) throw turnErrorWithReason(turn.error || '咨询回灌回合失败', turn.endReason)
-      finalText = turn.response
-      scanTexts = [turn.delegationText ?? '', turn.response]
-      drainBrokenConsults()
-    }
   }
 
   /**
@@ -3382,14 +4096,14 @@ export class TaskRunner {
         const mcpEndpoint = this.resolveDelegationTransport(backend) === 'mcp'
           ? await this.prepareMcpEndpoint(taskId, claim, backend, 'new')
           : undefined
+        const extraMcpServers = this.resolveSessionExtraMcp(taskId, task, me, backend, runCondition(claim), false)
         // B4：在异步清理/建连完成后、调用 backend.start 前零 await 同步复验并组装最终正文
-        const rawPrompt = typeof content === 'function' ? content() : content
-        if (rawPrompt === null) {
+        const prompt = typeof content === 'function' ? content() : content
+        if (prompt === null) {
           state.turnResult = { ok: true, response: '' }
           ctx.interrupted = { reason: 'empty-content' }
           return
         }
-        const prompt = this.appendFamilyNotesDeltaIfNeeded(taskId, rawPrompt)
         if (this.shuttingDown || !this.isCurrentRun(claim)) {
           throw new Error('Task execution was cancelled')
         }
@@ -3409,6 +4123,7 @@ export class TaskRunner {
             connection: this.resolveConnection(task.agentId, task.council ? { model: task.council.model, presetId: task.council.presetId } : undefined),
             ...(systemPrompt ? { systemPrompt } : {}),
             ...(mcpEndpoint ? { mcpEndpoint } : {}),
+            ...(extraMcpServers ? { extraMcpServers } : {}),
             taskId,
             resumeSessionId,
             turn: turn.stamp,
@@ -3458,7 +4173,13 @@ export class TaskRunner {
     }
   }
 
-  async sendTurn(taskId: string, session: BackendSession, content: string | (() => string | null), expected?: string | RunClaim, turnOpts?: { thinking?: ThinkingLevel; thinkingProtocol?: string }): Promise<BackendTurnResult> {
+  private async sendTurnInternal(
+    taskId: string,
+    session: BackendSession,
+    content: string | (() => string | null),
+    expected?: string | RunClaim,
+    turnOpts?: { thinking?: ThinkingLevel; thinkingProtocol?: string; skipFamilyNotesDelta?: boolean; allowDisconnectRecovery?: boolean }
+  ): Promise<BackendTurnResult & { hadSideEffects?: boolean }> {
     if (this.shuttingDown) {
       return { ok: false, response: '', error: '运行器正在关闭' }
     }
@@ -3486,19 +4207,43 @@ export class TaskRunner {
       const protocol = (this.getTeam?.() ?? []).find((agent) => agent.id === this.store.get(taskId)?.agentId)?.thinkingProtocol
       if (protocol) effectiveTurnOpts = { ...effectiveTurnOpts, thinkingProtocol: protocol }
     }
+    // 运行中家族备注热同步（仅在非统一管线直发时自动附带；仅发送成功后推进已见版本，同时兼容同步延迟工厂）
+    const familyDelta = effectiveTurnOpts?.skipFamilyNotesDelta ? null : this.peekFamilyNotesDelta(taskId)
+    const contentWithFamilyDelta: string | (() => string | null) = familyDelta?.deltaText
+      ? (typeof content === 'function'
+          ? () => {
+              const raw = content()
+              return raw === null ? null : `${raw}\n\n${familyDelta.deltaText}`
+            }
+          : `${content}\n\n${familyDelta.deltaText}`)
+      : content
     if (!this.sessionMayOpenNewTurn(session)) {
-      return this.startIsolatedTurn(taskId, content, claim, effectiveTurnOpts)
+      const isolatedRes = await this.startIsolatedTurn(taskId, contentWithFamilyDelta, claim, effectiveTurnOpts)
+      if (isolatedRes.ok && familyDelta !== null) this.commitFamilyNotesVersion(taskId, familyDelta.version)
+      return isolatedRes
     }
     // B4：在真正调用 session.send 前零 await 同步复验并组装最终正文；无内容可发时直接返回不启动回合
-    const rawPrompt = typeof content === 'function' ? content() : content
-    if (rawPrompt === null) {
+    const outbound = typeof contentWithFamilyDelta === 'function' ? contentWithFamilyDelta() : contentWithFamilyDelta
+    if (outbound === null) {
       return { ok: true, response: '' }
     }
-    // 运行中家族备注热同步：版本递增后本回合消息末尾附增量同步块（回灌/续轮统一入口；startIsolatedTurn 重建路同样覆盖）
-    const outbound = this.appendFamilyNotesDeltaIfNeeded(taskId, rawPrompt)
     // 换代先作废在飞回合（含"没有终态就被放弃"的判定），再开启已证明可复用的连接。
     const gen = this.bumpTurnGen(taskId)
-    const turn = this.openTurn(taskId, router, claim, gen, router.owner)
+    // 断链恢复副作用证据（在 abandonTurn 销毁事件批之前实时捕获）：
+    // 任何工具调用事件、非空正文/终态输出，或写/副作用类 MCP 工具调用，均判定本回合已产生副作用，禁止自动重发。
+    const runState = this.runFeedbackStates.get(taskId)
+    const mcpMutBefore = runState && runState.runId === claim.runId ? runState.mcpMutationSeq : 0
+    let observedOutputOrTool = false
+    const observeTurnEvent = (event: RunnerEvent) => {
+      if (
+        event.kind === 'tool'
+        || (event.kind === 'text' && Boolean(event.text?.trim()))
+        || (event.kind === 'final' && Boolean(event.text?.trim()))
+      ) {
+        observedOutputOrTool = true
+      }
+    }
+    const turn = this.openTurn(taskId, router, claim, gen, router.owner, undefined, observeTurnEvent)
     let settleTurn: (v: BackendTurnResult) => void = () => {}
     let unregisterResume: () => void = () => {}
     const settled = new Promise<BackendTurnResult>((resolve) => {
@@ -3507,6 +4252,7 @@ export class TaskRunner {
     })
     let idleFired: number | undefined
     const { timeout, cancel } = this.idleSentinel(taskId, (budget) => { idleFired = budget })
+    let primaryResult: BackendTurnResult
     try {
       // 零预算（budgetMs=0 / totalMs=0）在 idleSentinel 武装期同步到期或关机/失效时，
       // 严禁在 stop 之后继续调用 session.send（杜绝 stop → send 倒序）
@@ -3527,7 +4273,7 @@ export class TaskRunner {
         )
       })
       const result = await Promise.race([settled, timeout])
-      return result ?? { ok: false, response: '', error: '回合已失效' }
+      primaryResult = result ?? { ok: false, response: '', error: '回合已失效' }
     } finally {
       cancel()
       // 已放弃回合（预算超时后被护栏的）不得清理后继回合的等待句柄；
@@ -3539,6 +4285,43 @@ export class TaskRunner {
       // 立即收口本回合（含其事件批）。
       this.kernel.dropLaunchHandleForTurn(taskId, turn.stamp.id)
       router.abandonTurn(turn.stamp.id)
+    }
+
+    if (primaryResult.ok) {
+      if (familyDelta !== null) this.commitFamilyNotesVersion(taskId, familyDelta.version)
+      return primaryResult
+    }
+
+    const hadSideEffects = observedOutputOrTool
+      || (!!runState && runState.runId === claim.runId && runState.mcpMutationSeq > mcpMutBefore)
+    const errText = primaryResult.error ?? ''
+    const preserveBgEnd = primaryResult.endReason === 'background-wait-capped' || primaryResult.endReason === 'background-wait-degraded'
+    const isDisconnect = idleFired === undefined && !preserveBgEnd && (SESSION_DEAD_RE.test(errText) || errText === TURN_ISOLATION_REQUIRED)
+    const allowRecovery = effectiveTurnOpts?.allowDisconnectRecovery !== false
+    if (allowRecovery && isDisconnect && !hadSideEffects && this.isCurrentRun(claim)) {
+      const latestTask = this.store.get(taskId)
+      const backend = latestTask ? this.backends.get(latestTask.backend) : undefined
+      const resumeSessionId = latestTask?.sessionId || session.sessionId
+      if (backend?.supportsResume && resumeSessionId) {
+        // 安全单次断链自动恢复：同 Run 复用 RunFeedbackState（不重发 agentdeck.feedback 边界事件、不切重复回合）
+        this.note(taskId, '⟳ 会话连接中断（本回合无输出/工具副作用），自动重建隔离会话重试一次…', runCondition(claim))
+        const recovered = await this.startIsolatedTurn(taskId, contentWithFamilyDelta, claim, effectiveTurnOpts)
+        if (recovered.ok && familyDelta !== null) this.commitFamilyNotesVersion(taskId, familyDelta.version)
+        return recovered
+      }
+    }
+
+    return { ...primaryResult, hadSideEffects }
+  }
+
+  async sendTurn(taskId: string, session: BackendSession, content: string | (() => string | null), expected?: string | RunClaim, turnOpts?: { thinking?: ThinkingLevel; thinkingProtocol?: string; skipFamilyNotesDelta?: boolean }): Promise<BackendTurnResult> {
+    const res = await this.sendTurnInternal(taskId, session, content, expected, turnOpts)
+    return {
+      ok: res.ok,
+      response: res.response,
+      ...(res.delegationText !== undefined ? { delegationText: res.delegationText } : {}),
+      ...(res.error !== undefined ? { error: res.error } : {}),
+      ...(res.endReason !== undefined ? { endReason: res.endReason } : {})
     }
   }
 
@@ -3715,6 +4498,7 @@ export class TaskRunner {
         }
       }
     }
+    const runFeedbackState = this.openRunFeedbackState(claim)
     // 重新进入执行：终态收尾登记重置（重跑后再终态，收尾钩子照常执行）
     this.pipeline.reopen(taskId)
     this.pushTask(taskId)
@@ -3722,6 +4506,7 @@ export class TaskRunner {
       this.recordUser(taskId, task.prompt, runCondition(claim))
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
+      this.closeRunFeedbackState(taskId, runFeedbackState, true)
       try { this.failTask(taskId, `启动日志持久化失败：${message}`, claim) }
       catch (failure) { console.error('[TaskRunner] Could not persist launch failure', failure) }
       return
@@ -3790,6 +4575,8 @@ export class TaskRunner {
           workspaceKind: hostCtx.workspaceKind, transport: 'mcp', workspaceKey: hostCtx.workspaceKey,
           canReadParentTask: !!hostCtx.parents,
           hasWorkspaceMemory: !!this.getSharedDir && !!task.workdir.trim(), userRules: hostCtx.activeRules,
+          hasInvestigation: hostCtx.hasInvestigation,
+          autoMergeToBase: this.opts().autoMergeToBase === true,
           largeRepoHint: this.taskLargeRepoHints.get(taskId)
         })
         assembled = `${brief}\n\n${taskBody}`
@@ -3821,18 +4608,27 @@ export class TaskRunner {
           : `${fallbackFraming}\n\n${taskBody}`
       }
       if (task.handoff) assembled = `${assembled}\n\n${task.transfer ? transferContextBlock(task.handoff) : handoffNoteBlock(task.handoff)}`
-      if (!office && me?.subordinates?.length && task.backend !== 'dsh' && !(task.suppressIssue && task.parentTaskId)) {
+      if (isLeader && me && hostCtx.subs.length > 0) {
         const block = hostCtx.transport === 'mcp'
-          ? buildMcpDelegationBlock(me, team, { workspaceKey: hostCtx.workspaceKey, consultEnabled: hostCtx.consultEnabled, explicitConsultantsOnly: hostCtx.explicitConsultantsOnly })
+          ? buildMcpDelegationBlock(me, team, {
+              workspaceKey: hostCtx.workspaceKey,
+              consultEnabled: hostCtx.canConsult,
+              explicitConsultantsOnly: hostCtx.explicitConsultantsOnly,
+              hasInvestigation: hostCtx.hasInvestigation
+            })
           : buildDelegationBlock(me, team, { workspaceKey: hostCtx.workspaceKey, consultEnabled: hostCtx.consultEnabled, explicitConsultantsOnly: hostCtx.explicitConsultantsOnly })
         if (block) assembled = `${assembled}\n\n${block}`
       }
       // 阶段接力协议（仅支持接力的任务注入，即非子单、非办公室且关联了 Issue）
       if (hostCtx.canHandoff) {
-        assembled = `${assembled}\n\n${hostCtx.transport === 'mcp' ? MCP_CONTINUE_BLOCK : CONTINUE_BLOCK}`
+        const protocol = hostCtx.transport === 'mcp'
+          ? buildMcpContinueBlock(hostCtx.canConcludeRelay, !!this.familyNotesPort && hostCtx.familyNotePermission === 'manage')
+          : CONTINUE_BLOCK
+        assembled = `${assembled}\n\n${protocol}`
       }
       if (!isWorker && task.continuesFrom) {
-        assembled = `${assembled}\n\n${task.transfer ? buildTransferReceiveCue(task.transfer) : HANDOFF_RECEIVE_CUE}`
+        const receiveCue = hostCtx.transport === 'mcp' ? MCP_HANDOFF_RECEIVE_CUE : HANDOFF_RECEIVE_CUE
+        assembled = `${assembled}\n\n${task.transfer ? buildTransferReceiveCue(task.transfer) : receiveCue}`
         if (task.manualStartConfirmedAt && Number.isFinite(task.manualStartConfirmedAt)) assembled = `${assembled}\n\n${HANDOFF_START_CONFIRMED_CUE}`
         // 原始总任务坐标（跨棒全盘保真）：链头存在才注入，防止多次传话丢失首棒全貌
         if (familyMeta.originTask) {
@@ -3879,7 +4675,6 @@ export class TaskRunner {
     firstTurnState = openFirstTurn()
     // 领队会话武装台账：Prompt 模式启用流式正文 XML 嗅探，MCP 模式仅初始化台账、不扫正文 XML
     if (isLeader) this.armDelegateSniffer(taskId, { sniffText: hostCtx.transport !== 'mcp' })
-    this.runRoundCounters.set(taskId, 0)
     this.activeMeetingTurns.set(taskId, false)
 
     // 看门狗在 backend.start 之前武装：握手/建会话阶段挂死同样按空转判败并可硬杀，
@@ -3962,6 +4757,7 @@ export class TaskRunner {
         const mcpEndpoint = hostCtx.transport === 'mcp'
           ? await this.prepareMcpEndpoint(taskId, claim, backend, 'new')
           : undefined
+        const extraMcpServers = this.resolveSessionExtraMcp(taskId, task, me, backend, runCondition(claim), true)
         // 带 sessionId 的自动重试：仅当上一轮已有真实模型输出/工具进展时才改发精简续跑指令，
         // 若零进展即失败（如首调即 429）仍发完整 prompt 确保任务指令不丢失。
         const isResumingRetry = !!task.sessionId && (task.attempt ?? 0) >= 1 && backend.supportsResume
@@ -4003,6 +4799,7 @@ export class TaskRunner {
               connection: this.resolveConnection(task.agentId, task.council ? { model: task.council.model, presetId: task.council.presetId } : undefined),
               ...(nativeSystemPrompt ? { systemPrompt: nativeSystemPrompt } : {}),
               ...(mcpEndpoint ? { mcpEndpoint } : {}),
+              ...(extraMcpServers ? { extraMcpServers } : {}),
               taskId,
               // 自动重试第 1 次带会话续跑（maybeAutoRetry 故意保留 sessionId）：从失败处接着干，
               // 不再整任务从头重来；新建分叉任务首回合走 forkFromSessionId（与 resumeSessionId 互斥）
@@ -4107,6 +4904,7 @@ export class TaskRunner {
       // 停看门狗，再把任务落到终态并广播——绝不把任务滞留 running。
       const msg = error instanceof Error ? error.message : String(error)
       router.abandonOpen()
+      this.closeRunFeedbackState(taskId, runFeedbackState, true)
       this.kernel.dropLaunchHandleForClaim(taskId, claim)
       this.disarmWatchdog(taskId)
       try { this.failTask(taskId, msg, claim) }
@@ -4118,10 +4916,10 @@ export class TaskRunner {
       onFlowEnd: async (_ctx, error) => {
         if (error !== undefined) state.errorEndReason = readTurnEndReason(error)
         sentinel.cancel()
-        this.runRoundCounters.delete(taskId)
         this.runMergeTrackers.delete(taskId)
         this.activeMeetingTurns.delete(taskId)
         this.mcpServer.deactivateRun(taskId, claim.runId)
+        this.closeRunFeedbackState(taskId, runFeedbackState)
         this.store.flushEvents(taskId)
         // I2.2 时序不变量：回合仍归本运行且没收终态时，先提交待落盘事件再作废回合。
         // 否则启动失败路径（如自动重试前的 429）已接受的进展事件会随批次作废被丢弃，
@@ -4295,7 +5093,7 @@ export class TaskRunner {
     if (hostCtx.isLeader) this.armDelegateSniffer(taskId, { sniffText: hostCtx.transport !== 'mcp' })
 
     const runId = this.newRunId(taskId)
-    const beginRun = async (): Promise<RunClaim | null> => {
+    const beginRun = async (): Promise<{ claim: RunClaim; runFeedbackState: RunFeedbackState } | null> => {
       if (this.shuttingDown) return null
       this.doomWindows.forget(taskId)
       // Claim exactly the record this follow-up was built from. Only a
@@ -4337,11 +5135,13 @@ export class TaskRunner {
       this.sealInvestigationTask(taskId)
       const claim: RunClaim = { taskId, runId, owner }
       this.kernel.setClaim(taskId, claim)
+      const runFeedbackState = this.openRunFeedbackState(claim)
       this.pipeline.reopen(taskId)
       try {
         this.recordUser(taskId, message, runCondition(claim))
       } catch (error) {
         const failure = error instanceof Error ? error.message : String(error)
+        this.closeRunFeedbackState(taskId, runFeedbackState, true)
         try { await this.closeSession(taskId, runIdentity(claim)) }
         catch (closeError) { console.error('[TaskRunner] Could not close failed follow-up session', closeError) }
         try { this.failTask(taskId, `续聊日志持久化失败：${failure}`, claim) }
@@ -4349,24 +5149,28 @@ export class TaskRunner {
         throw error
       }
       this.pushTask(taskId)
-      return claim
+      return { claim, runFeedbackState }
     }
 
     // A dead live session may fall through to resume. Both paths belong to
     // this one follow-up Run, so initialize its identity exactly once.
-    let claim: RunClaim | null
-    try { claim = await beginRun() }
+    let opened: { claim: RunClaim; runFeedbackState: RunFeedbackState } | null
+    try { opened = await beginRun() }
     catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) } }
-    if (!claim) return { ok: false, error: '任务已开始新的执行，本次追问未生效' }
+    if (!opened) return { ok: false, error: '任务已开始新的执行，本次追问未生效' }
+    const { claim, runFeedbackState } = opened
     if (opts?.onExecution) this.kernel.registerTurnStartObserver(claim.runId, opts.onExecution)
-    // B3 / B4 迟到调查监测凭据对账：延迟到真正调用后端 send / start 前同步复验、领证并组装正文，
-    // 避免异步分诊 / 建树 / 建连期间目标换代或删除仍把旧正文发出；严格比对已绑定 target.runId（绝不反填历史身份）；
+    // B3 / B4 迟到调查监测凭据对账 + 统一无损落盘/预算附送：
+    // 异步预落盘无损副本（纯幂等，不提前盖戳/不提前推进家族备注版本），
+    // 延迟到真正调用后端 send / start 前零 await 同步复验、领证、导入本新 Run 的 FeedbackRegistry 并组装正文；
     // 发送失败在 live→resume 回落及 executeTurn.finally 统一释放凭据允许下次追问重试。
     const lateMonitorReceipts = new Map<string, MonitorDeliveryReceipt[]>()
+    const persistedLateCopies = new Map<string, PersistedReportCopyInfo>()
+    const registeredLateReports = new Map<string, FeedbackReport>()
     let deliverableLateBatch: Array<{ child: Task; expected: TaskExpectation; hasMonitor: boolean; confirmRunId?: string }> = []
     let recoveryChildrenToAck: Array<{ childId: string; runId?: string; delegateSourceRunId: string; expected: TaskExpectation }> = []
     let recoveryRejectsToAck: NonNullable<Task['delegateRejections']> = []
-    let familyNotesSuffix: string | undefined
+    let followUpFamilyDelta: { version: number; deltaText: string } | null = null
     const safeReceipt = (value: string, limit: number) => escapeProtocolLiterals(value.slice(0, limit).replace(/[\r\n]+/g, ' '))
     const releaseLateMonitorReceipts = () => {
       for (const receipts of lateMonitorReceipts.values()) {
@@ -4483,19 +5287,44 @@ export class TaskRunner {
         lateMonitorReceipts.set(latestChild.id, claimedForChild)
         deliverableLateBatch.push({ child: latestChild, expected: childExpected, hasMonitor: true, ...(batchConfirmRunId !== undefined ? { confirmRunId: batchConfirmRunId } : {}) })
       }
-      const lateNotice = deliverableLateBatch.length
-        ? lateInvestigationNotice(deliverableLateBatch.map(({ child }) => ({
-          to: escapeProtocolLiterals(this.workerNameOf(child)),
-          text: escapeProtocolLiterals(this.lateInvestigationText(child))
-        })), overflowEligible)
-        : ''
-      if (familyNotesSuffix === undefined) {
-        familyNotesSuffix = this.appendFamilyNotesDeltaIfNeeded(taskId, '')
+      // 运行中家族备注热同步：先预览（≤4000 字封顶），仅在发送成功后经 acknowledgeRecovery 推进已见版本
+      followUpFamilyDelta = this.peekFamilyNotesDelta(taskId)
+      const familyNotesSuffix = followUpFamilyDelta ? `\n\n${followUpFamilyDelta.deltaText}` : ''
+      let lateNotice = ''
+      if (deliverableLateBatch.length) {
+        const lateReports: FeedbackReport[] = deliverableLateBatch.map(({ child }) => {
+          const existing = registeredLateReports.get(child.id)
+          if (existing && existing.sourceRunId === child.runId) return existing
+          const worker = this.workerNameOf(child)
+          const rawText = this.lateInvestigationRawText(child)
+          const copy = persistedLateCopies.get(child.id)
+          const registered = runFeedbackState.registry.registerInvestigateReport({
+            sourceTaskId: child.id,
+            sourceRunId: child.runId,
+            title: child.title,
+            worker,
+            status: child.status,
+            fullText: rawText,
+            ...(copy ? { copyPath: copy.copyPath, copyAbsPath: copy.copyAbsPath, copyLocation: copy.copyLocation } : {})
+          })
+          registeredLateReports.set(child.id, registered)
+          return registered
+        })
+        lateNotice = renderLateInvestigationAttachment({
+          reports: lateReports,
+          remainingCount: overflowEligible,
+          transport: hostCtx.transport,
+          reservedInjectCp: countCodepoints(recoveryNotice) + countCodepoints(familyNotesSuffix)
+        })
       }
-      return baseFollowUpContent + recoveryNotice + lateNotice + familyNotesSuffix
+      return `${baseFollowUpContent}${recoveryNotice}${lateNotice}${familyNotesSuffix}`
     }
     const acknowledgeRecovery = () => {
       if (!this.isCurrentRun(claim)) return
+      if (followUpFamilyDelta !== null) {
+        this.commitFamilyNotesVersion(taskId, followUpFamilyDelta.version)
+        followUpFamilyDelta = null
+      }
       for (const { child, expected: childExpected, hasMonitor, confirmRunId } of deliverableLateBatch) {
         const latestRunId = this.store.get(child.id)?.runId
         const stillSameTarget = this.store.matches(child.id, childExpected)
@@ -4542,6 +5371,33 @@ export class TaskRunner {
         this.failTask(taskId, '会议执行已终止', claim)
         this.pushTask(taskId)
         return { ok: false, error: '会议执行已终止' }
+      }
+      // 预落盘候选迟到调查的无损副本（纯幂等，不提前盖戳/领证），供发送前零 await 同步装配使用
+      const latestTaskForCopies = this.store.get(taskId) ?? task
+      const candidateLate = this.undeliveredInvestigations(latestTaskForCopies).sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
+      if (candidateLate.length) {
+        const isReadOnlyHost = hostCtx.workspaceKind === 'shared-readonly'
+        for (const child of candidateLate) {
+          const worker = this.workerNameOf(child)
+          const rawText = this.lateInvestigationRawText(child)
+          const copy = await this.persistFeedbackCopy({
+            sourceTaskId: child.id,
+            workdir: child.workdir || latestTaskForCopies.workdir,
+            readOnlyWorkspace: isReadOnlyHost,
+            markdown: buildFeedbackCopyMarkdown({
+              kind: 'investigate',
+              sourceTaskId: child.id,
+              title: child.title,
+              worker,
+              status: child.status,
+              runId: child.runId,
+              finishedAt: child.endedAt ?? Date.now(),
+              body: rawText
+            })
+          })
+          if (copy) persistedLateCopies.set(child.id, copy)
+          if (!this.isCurrentRun(claim)) return { ok: false, error: '回合已失效' }
+        }
       }
       // 追问思考强度解析：显式传入 > doom-loop 待消费升档 > 后台静默分诊（auto + per-turn） > 沿用原档
       let resolvedFollowUpThinking: ThinkingLevel | undefined = opts?.thinking
@@ -4695,6 +5551,7 @@ export class TaskRunner {
         liveSession = undefined
       }
       if (liveSession) {
+        let initialTurnResult: BackendTurnResult | null = null
         try {
           // 同 runTurn 开头：归属与会议守卫拆开裁决（会议中途被停止必须显式收口）
           if (!this.isCurrentRun(claim)) return { ok: false, error: '回合已失效' }
@@ -4704,20 +5561,40 @@ export class TaskRunner {
             this.pushTask(taskId)
             return { ok: false, error: '会议执行已终止' }
           }
-          this.runRoundCounters.set(taskId, 0)
           this.activeMeetingTurns.set(taskId, opts?.meetingTurn === true)
           // 常驻会话（如 zcode）续聊复用既有 MCP Token 并重绑到本次新 Run
           if (hostCtx.transport === 'mcp') await this.prepareMcpEndpoint(taskId, claim, backend, 'rebind')
-          // B4：把同步复验/领证/组包延迟到 sendTurn（含 startIsolatedTurn 异步清理建连后）真正调用后端前零 await 执行
-          const r = await this.sendTurn(taskId, liveSession, prepareLateDeliveryAndOutbound, claim, resolvedFollowUpThinking ? { thinking: resolvedFollowUpThinking } : undefined)
-          if (this.shuttingDown || !this.isCurrentRun(claim)) return { ok: false, error: '回合已失效' }
-          if (!r.ok) throw turnErrorWithReason(r.error || '续聊回合失败', r.endReason)
-          acknowledgeRecovery()
-          const finalText = await this.completeTurn(taskId, liveSession, r, claim, opts?.consultDepth ?? 0, opts?.meetingTurn === true, wantsHandoff)
-          if (!this.store.matches(taskId, runIdentity(claim, { status: 'done' }))) return { ok: false, error: '回合已失效' }
-          if (this.opts().notify) this.notify(task, '完成', finalText)
-          return opts?.collectFinal ? { ok: true, finalText } : { ok: true }
+          // 收窄 SESSION_DEAD_RE 捕获边界：仅覆盖首条用户追问投递（且要求零副作用才允许降级 resume 重建）；
+          // B4：把同步复验/领证/组包延迟到 sendTurnInternal 真正调用后端前零 await 执行。
+          const r = await this.sendTurnInternal(taskId, liveSession, prepareLateDeliveryAndOutbound, claim, {
+            ...(resolvedFollowUpThinking ? { thinking: resolvedFollowUpThinking } : {}),
+            skipFamilyNotesDelta: true,
+            allowDisconnectRecovery: false
+          })
+          if (this.shuttingDown || !this.isCurrentRun(claim)) {
+            releaseLateMonitorReceipts()
+            return { ok: false, error: '回合已失效' }
+          }
+          if (!r.ok) {
+            releaseLateMonitorReceipts()
+            const msg = r.error || '续聊回合失败'
+            const preserveBg = r.endReason === 'background-wait-capped' || r.endReason === 'background-wait-degraded'
+            if (r.hadSideEffects) {
+              if (preserveBg) {
+                await this.eventPump.close(taskId)
+                this.kernel.clearRetry(taskId)
+              } else {
+                await this.closeSession(taskId, runIdentity(claim))
+              }
+              this.failTask(taskId, msg, claim, r.endReason ? { endReason: r.endReason } : undefined)
+              this.pushTask(taskId)
+              return { ok: false, error: msg }
+            }
+            throw turnErrorWithReason(msg, r.endReason)
+          }
+          initialTurnResult = r
         } catch (e) {
+          releaseLateMonitorReceipts()
           const msg = e instanceof Error ? e.message : String(e)
           if (this.shuttingDown || !this.isCurrentRun(claim)) return { ok: false, error: msg }
           const endReason = readTurnEndReason(e)
@@ -4735,11 +5612,34 @@ export class TaskRunner {
             this.pushTask(taskId)
             return { ok: false, error: msg }
           }
-          // 后端连接已死（进程退出/管道断开）：丢弃内存会话，走下面的 resume 重建——
-          // 以前这种情况只能重启应用，现在等价于把重启后的恢复路径内置
+          // 后端连接已死（进程退出/管道断开，且本回合未产生工具/输出副作用）：丢弃内存会话，走下方 resume 重建
           await this.closeSession(taskId, runIdentity(claim), true)
           if (this.shuttingDown || !this.isCurrentRun(claim)) return { ok: false, error: '回合已失效' }
           liveSession = undefined
+        }
+        if (initialTurnResult) {
+          try {
+            acknowledgeRecovery()
+            const activeSession = this.kernel.sessionOf(taskId) ?? liveSession!
+            const finalText = await this.completeTurn(taskId, activeSession, initialTurnResult, claim, opts?.consultDepth ?? 0, opts?.meetingTurn === true, wantsHandoff)
+            if (!this.store.matches(taskId, runIdentity(claim, { status: 'done' }))) return { ok: false, error: '回合已失效' }
+            if (this.opts().notify) this.notify(task, '完成', finalText)
+            return opts?.collectFinal ? { ok: true, finalText } : { ok: true }
+          } catch (e) {
+            const msg = e instanceof Error ? e.message : String(e)
+            if (this.shuttingDown || !this.isCurrentRun(claim)) return { ok: false, error: msg }
+            const endReason = readTurnEndReason(e)
+            const preserveBgSession = endReason === 'background-wait-capped' || endReason === 'background-wait-degraded'
+            if (preserveBgSession) {
+              await this.eventPump.close(taskId)
+              this.kernel.clearRetry(taskId)
+            } else {
+              await this.closeSession(taskId, runIdentity(claim))
+            }
+            this.failTask(taskId, msg, claim, endReason ? { endReason } : undefined)
+            this.pushTask(taskId)
+            return { ok: false, error: msg }
+          }
         }
       }
 
@@ -4788,12 +5688,12 @@ export class TaskRunner {
           state.generation = gen
           // 本回合 stamp 记入 state：流级收尾按它精确撤销回合记录（含其事件批）
           state.turnStampId = turnRecord.stamp.id
-          this.runRoundCounters.set(taskId, 0)
           this.activeMeetingTurns.set(taskId, opts?.meetingTurn === true)
           const resumeSystemPrompt = this.buildNativeSystemPrompt(activeTask, backend)
           const resumeMcpEndpoint = hostCtx.transport === 'mcp'
             ? await this.prepareMcpEndpoint(taskId, claim, backend, 'new')
             : undefined
+          const extraMcpServers = this.resolveSessionExtraMcp(taskId, activeTask, me, backend, runCondition(claim), false)
           // B4：在真正启动 resume 会话前同步复验迟到调查、领取 H2 凭据并组装最终消息
           const resumeOutboundContent = prepareLateDeliveryAndOutbound()
           if (this.shuttingDown || !this.isCurrentRun(claim)) {
@@ -4814,6 +5714,7 @@ export class TaskRunner {
               connection: this.resolveConnection(task.agentId, task.council ? { model: task.council.model, presetId: task.council.presetId } : undefined),
               ...(resumeSystemPrompt ? { systemPrompt: resumeSystemPrompt } : {}),
               ...(resumeMcpEndpoint ? { mcpEndpoint: resumeMcpEndpoint } : {}),
+              ...(extraMcpServers ? { extraMcpServers } : {}),
               taskId,
               resumeSessionId: task.sessionId,
               turn: turnRecord.stamp,
@@ -4937,10 +5838,10 @@ export class TaskRunner {
       } finally {
         releaseLateMonitorReceipts()
         this.kernel.dropTurnStartObserver(claim.runId)
-        this.runRoundCounters.delete(taskId)
         this.runMergeTrackers.delete(taskId)
         this.activeMeetingTurns.delete(taskId)
         this.mcpServer.deactivateRun(taskId, claim.runId)
+        this.closeRunFeedbackState(taskId, runFeedbackState)
         // liveSession 续聊与全部早退分支的启动句柄统一在此清账（followUp 从不清账的泄漏根因）
         this.kernel.dropLaunchHandleForClaim(taskId, claim)
       }
@@ -5462,8 +6363,7 @@ export class TaskRunner {
       return { ok: false, error: '执行归属不在当前运行器，未取消任务' }
     }
     const cascadeBusinessCancel = (parentRunId?: string) => {
-      void this.consultService?.cancelForParent(taskId, parentRunId).catch(() => {})
-      void this.innerCouncil?.cancelForParent(taskId, parentRunId).catch(() => {})
+      void this.cancelFeedbackForRun(taskId, parentRunId).catch(() => {})
     }
     const preserveProviderSession = note?.preserveProviderSession === true
     if (task.pendingQuestion?.status === 'pending') {
@@ -5580,6 +6480,8 @@ export class TaskRunner {
    *  retireExecutionState/terminateTaskExclusive 与 terminating/terminationTargets/
    *  retiredProviderSessions 三组状态）。公共 API 签名冻结（§3 第 2 条，smoke 直连）。 */
   async terminateTask(taskId: string): Promise<{ ok: boolean; error?: string; warning?: string }> {
+    const task = this.store.get(taskId)
+    void this.cancelFeedbackForRun(taskId, task?.runId)
     return this.termination.terminateTask(taskId)
   }
 
@@ -5603,8 +6505,10 @@ export class TaskRunner {
       if (task.status !== 'running') continue
       const tag = task.consult
         ? '（专项咨询）'
-        : task.parentTaskId
-          ? '（子任务）'
+        : task.investigation
+          ? '（只读调查）'
+          : task.parentTaskId
+            ? '（子任务）'
           : task.council
             ? '（脑内会议）'
           : task.meetingId
@@ -5663,7 +6567,10 @@ export class TaskRunner {
     this.permissionBroker.shutdown()
     this.doomWindows.clear()
     this.doomEscalatedTasks.clear()
-    this.runRoundCounters.clear()
+    for (const [tid, state] of this.runFeedbackStates) {
+      this.closeRunFeedbackState(tid, state, true)
+    }
+    this.runFeedbackStates.clear()
     this.runMergeTrackers.clear()
     this.activeMeetingTurns.clear()
     this.pendingFollowUpDrains.clear()

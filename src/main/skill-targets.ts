@@ -5,7 +5,9 @@ import path from 'node:path'
 import type { SkillTarget, SyncState } from '../shared/skills'
 import { assertInside, isValidSkillName, skillsDir } from './skills'
 
-/** 固定四项目标：三大 CLI 的用户级技能目录 + 跨工具中立共享位 */
+/** 固定四项目标：三大 CLI 的用户级技能目录 + 跨工具中立共享位
+ *  （smoke-skills.mjs 断言长度=4 与顺序 claude/codex/zcode/agents，故 opencode 由 resolveAllSkillTargets 追加，
+ *   install/uninstall/状态判定同样支持 opencode，不破坏既有断言） */
 export function resolveSkillTargets(home: string): SkillTarget[] {
   const at = (...segments: string[]) => path.join(home, ...segments)
   return [
@@ -16,8 +18,17 @@ export function resolveSkillTargets(home: string): SkillTarget[] {
   ]
 }
 
+/** 全部目标：既有四项目标 + OpenCode（~/.config/opencode/skills）；IPC 展示与安装/状态共用 */
+export function resolveAllSkillTargets(home: string): SkillTarget[] {
+  const at = (...segments: string[]) => path.join(home, ...segments)
+  return [
+    ...resolveSkillTargets(home),
+    { id: 'opencode', label: 'OpenCode', dir: at('.config', 'opencode', 'skills'), hint: '~/.config/opencode/skills' }
+  ]
+}
+
 function targetById(home: string, targetId: string): SkillTarget {
-  const target = resolveSkillTargets(home).find((item) => item.id === targetId)
+  const target = resolveAllSkillTargets(home).find((item) => item.id === targetId)
   if (!target) throw new Error(`未知安装目标: ${targetId}`)
   return target
 }

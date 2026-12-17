@@ -134,17 +134,24 @@ console.log('2. Host Framing 与 MCP 文案卫生：')
   const endpoint = await server.registerRun({
     taskId: 'dynamic-schema', runId: 'run', isActive: () => true,
     getInstructions: () => '', teamEvolution: {}, workspaceMemory: {},
-    getContextSnapshot: () => ({ roleKind: 'leader', subordinates: workers, consultPeers: [], canConsult: false, canInvestigate: false, canHandoff: false })
+    getContextSnapshot: () => ({ roleKind: 'leader', subordinates: workers, consultPeers: [], canConsult: false, canInvestigate: true, canHandoff: false })
   })
   const list = async () => (await mcpPost(endpoint, { jsonrpc: '2.0', id: 1, method: 'tools/list' })).json.result.tools
   const before = await list()
   const dispatch = before.find((tool) => tool.name === 'agentdeck_dispatch_worker')
+  const byName = new Map(before.map((tool) => [tool.name, tool]))
+  const investigation = byName.get('agentdeck_investigate')
+  check(!('enum' in investigation.inputSchema.properties.to) && investigation.description.includes('不可追问'), '动态名册对只读调查同样开放新队员且不引导追问')
+  check(['seq', 'reportId', '二选一', 'hasMore', 'nextOffset'].every((part) => byName.get('agentdeck_read_report').description.includes(part)), '报告标识二选一，分页使用返回的游标')
+  check(byName.get('agentdeck_followup_worker').description.includes('delegation.followableChildren') && byName.get('agentdeck_submit_review').description.includes('reviewable=true'), '追问与审核各自指向实际资格字段')
   check(dispatch.description.includes('初始队员') && dispatch.description.includes('擅长审查') && dispatch.description.includes('agentdeck_context')
     && dispatch.inputSchema.properties.to.description.includes('初始队员') && !('enum' in dispatch.inputSchema.properties.to),
     '动态名册 Schema 含初始队员摘要，且目标不设 enum')
   const memory = before.find((tool) => tool.name === 'agentdeck_memory_upsert')
   check(['默认不写', '3 类值得写 1 条', '不必过度保守', 'pitfall', 'decision', 'preference', '改动流水'].every((part) => memory.description.includes(part)), '记忆工具 Schema 体现二元准入')
   workers.push({ id: 'w2', name: '新分身', backend: 'zcode' })
+  const investigationResult = await mcpCall(endpoint, 'agentdeck_investigate', { to: '新分身', prompt: '核对工作区' }, 2)
+  check(!investigationResult.isError && investigationResult.payload.accepted && investigationResult.payload.to === '新分身', '动态新分身可立即接收只读调查')
   check(JSON.stringify(await list()) === JSON.stringify(before), '动态派生后工具列表保持初始名册和缓存稳定')
   await server.close()
 }
@@ -729,8 +736,52 @@ console.log('3. 端到端 MCP 委派闭环：')
       '5：delegateDeliveredAt 先标失败单（提前返回时），慢单晚于统一回灌（未被误标）')
     const leaderEvents5 = store5.readEvents(leaderTask5.id)
     check(leaderEvents5.some((e) => (e.text ?? '').includes('先行回灌领队')), '5：时间线留痕提前失败回灌注记')
+    check(leaderEvents5.some((e) => e.type === 'agentdeck.feedback' && e.data?.channel === 'delegate_early_fail' && e.data?.boundary === 'turn-start'), '5：提前失败回灌写入结构化 agentdeck.feedback 边界事件')
     await runner5.shutdown()
     fs.rmSync(tmpDir5, { recursive: true, force: true })
+  }
+
+  // ================= 6. Batch 1：rebindOrRegisterRun 清空旧 Run activeReports =================
+  console.log('6. rebindOrRegisterRun 跨 Run 清空 activeReports：')
+  {
+    const srv = new mcpMod.McpDelegationServer()
+    const makeBinding = (runId) => ({
+      taskId: 't_rebind_1',
+      runId,
+      isActive: () => true,
+      getInstructions: () => '',
+      getContextSnapshot: () => ({
+        taskId: 't_rebind_1',
+        title: 'rebind',
+        roleKind: 'leader',
+        workspaceKind: 'main-workspace',
+        workdir: '',
+        subordinates: [{ id: 'w1', name: 'Worker1', backend: 'dsh' }],
+        consultPeers: [],
+        remainingRounds: 3,
+        currentDepth: 0,
+        maxDepth: 3,
+        spawnsSuspended: false,
+        canConsult: false,
+        canInvestigate: false,
+        canHandoff: false
+      }),
+      dispatchWorker: async () => ({ ok: false, error: 'noop' }),
+      submitReview: async () => ({ ok: true }),
+      recordRound: () => {},
+      validateHandoff: () => ({ ok: false, error: 'noop' })
+    })
+    const ep1 = await srv.registerRun(makeBinding('run_1'))
+    srv.setActiveReports('t_rebind_1', 'run_1', [{
+      seq: 1, childId: 'c_old', worker: 'Worker1', title: '旧报告', status: 'done', fullText: 'old-report', reviewable: true
+    }])
+    const readOld = await mcpCall(ep1, 'agentdeck_read_report', { seq: 1 }, 601)
+    check(!readOld.isError && readOld.payload?.content === 'old-report', '6：旧 Run 可正常读取 seq #1 报告')
+    const ep2 = await srv.rebindOrRegisterRun(makeBinding('run_2'))
+    check(ep2.token === ep1.token, '6：rebindOrRegisterRun 复用原常驻 Token')
+    const readStale = await mcpCall(ep2, 'agentdeck_read_report', { seq: 1 }, 602)
+    check(readStale.isError, '6：rebindOrRegisterRun 后旧 Run activeReports 已清空，不再串号返回旧报告')
+    await srv.close()
   }
 
   if (failures > 0) {

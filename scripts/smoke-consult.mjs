@@ -530,6 +530,66 @@ try {
   const recovered = stRecReloaded.recoverRunning()
   check(recovered.length === 1 && stRecReloaded.get('cns_zombie_1')?.status === 'cancelled', 'ConsultStore.recoverRunning 重启收口 pending_confirm 为 cancelled')
 
+  // Batch 1：咨询子单 429 自动重试感知 + deleteForTasks 删后防复活
+  {
+    const b1Dir = path.join(tmpDir, 'data-batch1')
+    const b1Store = new TaskStore(b1Dir)
+    const b1ConsultStore = new consultMod.ConsultStore(b1Dir)
+    const retrying = new Set()
+    const b1Agents = [
+      { id: 'ag_b1_l', name: 'LeadB1', backend: 'codex', consultants: ['ag_b1_s'] },
+      { id: 'ag_b1_s', name: 'SpecB1', backend: 'codex', color: '#0ea5e9', sharedWorkspace: true }
+    ]
+    let createdChildId = ''
+    const b1Svc = new consultMod.ConsultService({
+      store: b1ConsultStore,
+      taskStore: b1Store,
+      getAgents: () => b1Agents,
+      createConsultTask: (input) => {
+        const t = b1Store.create(input)
+        createdChildId = t.id
+        return t
+      },
+      enqueueTask: () => {},
+      followUpTask: async () => ({ ok: true, finalText: '' }),
+      cancelTask: async (id) => { b1Store.updateIf(id, {}, { status: 'cancelled', endedAt: Date.now() }) },
+      hasPendingRetry: (id) => retrying.has(id),
+      supportsResume: () => true,
+      pollIntervalMs: 20
+    })
+    const parentB1 = b1Store.create({ title: 'b1-parent', prompt: 'p', workdir, backend: 'codex', agentId: 'ag_b1_l' })
+    const batchPromise = b1Svc.executeBatch({
+      sourceTaskId: parentB1.id,
+      sourceAgentId: 'ag_b1_l',
+      calls: [{ to: 'SpecB1', prompt: '检查重试退避' }],
+      consultMode: 'auto'
+    })
+    await wait(30)
+    retrying.add(createdChildId)
+    b1Store.update(createdChildId, { status: 'failed', error: 'HTTP 429' })
+    await wait(70)
+    check(b1Svc.list(parentB1.id)[0]?.status === 'running', 'Batch 1：咨询子单 429 重试退避期不被误判失败')
+    retrying.delete(createdChildId)
+    b1Store.update(createdChildId, { status: 'done', result: '重试后专员意见', error: undefined })
+    const b1Ans = await batchPromise
+    check(b1Ans.length === 1 && !b1Ans[0].skipped && b1Ans[0].text.includes('重试后专员意见'), 'Batch 1：咨询子单重试成功后正常回灌意见')
+
+    // 删除防复活
+    const parentDel = b1Store.create({ title: 'b1-del', prompt: 'p', workdir, backend: 'codex', agentId: 'ag_b1_l' })
+    const delPromise = b1Svc.executeBatch({
+      sourceTaskId: parentDel.id,
+      sourceAgentId: 'ag_b1_l',
+      calls: [{ to: 'SpecB1', prompt: '运行中删除' }],
+      consultMode: 'auto'
+    })
+    await wait(30)
+    const delChildId = createdChildId
+    b1Svc.deleteForTasks([parentDel.id])
+    b1Store.update(delChildId, { status: 'done', result: '晚到咨询意见' })
+    await delPromise
+    check(b1Svc.list(parentDel.id).length === 0, 'Batch 1：deleteForTasks 后异步回调不会将已删咨询记录重新写活')
+  }
+
   await runner.shutdown()
   await runner2.shutdown()
 } finally {

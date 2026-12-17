@@ -8,7 +8,7 @@
      their minimum widths before the below-app-minimum stacking fallback. */
   flex: 0 1 auto;
   min-width: 280px;
-  max-width: clamp(280px, calc(100% - 420px), 720px);
+  max-width: clamp(280px, calc(100% - 340px), 74vw);
   min-height: 0;
   margin-left: auto;
   border-left: 1px solid var(--border);
@@ -22,6 +22,22 @@
   max-width: none;
   margin-left: 0;
   border-left: 0;
+}
+.side-dock.is-fullscreen {
+  position: fixed;
+  inset: var(--space-3);
+  z-index: 950;
+  width: auto !important;
+  max-width: none !important;
+  min-width: 0;
+  margin-left: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-pop);
+  background: var(--app-shell);
+}
+.wb-right-drawer:has(.side-dock.is-fullscreen) {
+  z-index: 950;
 }
 .dock-splitter {
   flex: 0 0 7px;
@@ -203,11 +219,28 @@ html.light .code-token { color: var(--shiki-light); font-style: var(--shiki-ligh
   font: 600 var(--text-micro) var(--font-ui);
   text-align: center;
 }
-.dock-head-action {
+.dock-head-btn {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   margin-left: auto;
+  padding: 1px 7px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-faint);
+  font: var(--text-micro) var(--font-ui);
+  cursor: pointer;
+}
+.dock-head-btn:hover, .dock-head-btn[aria-pressed="true"] {
+  border-color: var(--border);
+  background: var(--bg-hover);
+  color: var(--accent);
+}
+.dock-head-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   padding: 1px 7px;
   border: 1px solid transparent;
   border-radius: var(--radius-pill);
@@ -256,7 +289,8 @@ html.light .code-token { color: var(--shiki-light); font-style: var(--shiki-ligh
 .code-change-bar i { display: block; height: 100%; min-width: 2px; }
 .code-change-bar i.is-add { background: var(--ok); }
 .code-change-bar i.is-del { background: var(--err); }
-.code-goto { display: inline-flex; align-items: center; gap: 4px; }
+.code-goto { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.code-goto input { flex: 0 0 64px; min-width: 0; }
 .code-goto input { width: 64px; padding: 5px 7px; border: 1px solid var(--border); border-radius: 4px; background: var(--bg-inset); color: var(--text); font: inherit; }
 .code-goto input:focus { outline: none; border-color: var(--focus-ring-color); box-shadow: var(--focus-halo); }
 /* diff 跳转的新/旧文件侧选择器：与行号输入框同一套外观（审查项 4） */
@@ -264,7 +298,6 @@ html.light .code-token { color: var(--shiki-light); font-style: var(--shiki-ligh
 .code-goto-side:focus { outline: none; border-color: var(--focus-ring-color); box-shadow: var(--focus-halo); }
 /* 行号/符号列横向吸附：横向滚动时始终知道读到第几行 */
 .code-viewer .code-line-number { position: sticky; z-index: 2; left: 0; background: var(--bg); }
-.code-viewer .code-line-number:not(.code-line-number-old) { left: 50px; }
 .code-viewer.is-diff .code-line-number:not(.code-line-number-old) { left: 42px; }
 .code-viewer .code-line-sign { position: sticky; z-index: 2; left: 50px; background: var(--bg); }
 .code-viewer.is-diff .code-line-sign { left: 84px; }

@@ -63,6 +63,17 @@ export function AgentTopologyRail({ draft, allAgents, preset }: AgentTopologyRai
               <span className="tm-eng-chip is-readonly">共享只读</span>
             </>
           )}
+          {!isSys && (draft.attachedMcpServers?.length ?? 0) > 0 && (
+            <>
+              <span className="tm-eng-sep">·</span>
+              <span
+                className="tm-eng-chip"
+                title={`会话级挂载 MCP：${draft.attachedMcpServers!.join('、')}`}
+              >
+                MCP <strong>{draft.attachedMcpServers!.length}</strong>
+              </span>
+            </>
+          )}
         </div>
 
         <p className="as-preview-note">{draft.note?.trim() || '（暂无列表简介）'}</p>
@@ -138,6 +149,18 @@ export function AgentTopologyRail({ draft, allAgents, preset }: AgentTopologyRai
                 )}
               </div>
             </div>
+            {(draft.attachedMcpServers?.length ?? 0) > 0 && (
+              <div className="as-topo-row">
+                <span className="as-topo-dir">🔌 挂载 MCP</span>
+                <div className="as-topo-nodes">
+                  {draft.attachedMcpServers!.map((name) => (
+                    <span key={name} className="as-topo-node as-mono">
+                      {name}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

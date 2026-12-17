@@ -20,6 +20,8 @@ import { createCodexBackend } from './backends/codex'
 import { createDshBackend } from './backends/dsh'
 import { resolveDshCredentialsBridge } from './backends/dsh-credentials'
 import { createOpencodeBackend } from './backends/opencode'
+import { createPiBackend } from './backends/pi'
+import { createWorkbuddyBackend } from './backends/workbuddy'
 import { createZcodeBackend } from './backends/zcode'
 
 type SidecarAgent = { id: string; name: string; backend: string; role?: string; systemPrompt?: string; subordinates?: string[]; model?: string; presetId?: string; thinking?: AgentThinking; color?: string }
@@ -89,6 +91,8 @@ export class SidecarRuntime {
         () => resolveDshCredentialsBridge({ dir: this.userDataDir })
       )],
       ['opencode', createOpencodeBackend()],
+      ['pi', createPiBackend()],
+      ['workbuddy', createWorkbuddyBackend()],
       ['zcode', createZcodeBackend(() => ({ nodePath: this.settings.nodePath, zcodePath: this.settings.zcodePath }))]
     ])
     this.taskService = new TaskService({ store: this.store, issueStore: this.issueStore, getAgent: (id) => this.agents.find((agent) => agent.id === id) })

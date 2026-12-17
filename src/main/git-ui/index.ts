@@ -110,7 +110,7 @@ export class GitWorkbenchService implements GitUiBridge {
   }
 
   private async context(dir: string) {
-    const ctx = await guardDirectory(this.ports, dir)
+    const ctx = await guardDirectory(this.ports, dir, undefined, false)
     if (ctx.ownership === 'not-a-repo') throw new GuardError('not-a-repo', '当前目录不是 Git 仓库')
     return ctx
   }

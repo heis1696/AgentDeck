@@ -1,0 +1,864 @@
+// Pi Agent CLI (pi) 适配器确定性离线冒烟（假 CLI 垫片注入临时 PATH，零网络/零密钥依赖）：
+// 覆盖：纯函数（parsePiModelsOutput / piThinkingLevel / buildPiExtensionSource）、
+// Windows pi.cmd + pi-launcher.js 受管安装解析、probe & listPiModels、
+// 长驻双向 RPC 会话（同一进程多轮复用 / get_state / turnScoped / BackendTurnStamp 隔离）、
+// 严格 LF JSONL（U+2028/U+2029 不分帧 / CRLF 剥离）、tool_execution + edit-meta、
+// message_end 用量与实时 onContextUsage、delegationText、agent_settled + get_session_stats 兜底、
+// 旧版 agent_end 150ms 收口、disposition:'handled'、extension_ui_request 自动取消、
+// --append-system-prompt / --extension 隔离注入与 close() 零残留、--fork 原生分叉、
+// 存活 compact() 与离线 compactSession()、stop() 发送 abort 中止与缺失二进制降级。
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { build } from 'esbuild'
+import { pathToFileURL } from 'node:url'
+
+const root = path.resolve(import.meta.dirname, '..')
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-pi-smoke-'))
+const bundleOut = path.join(root, 'out', 'smoke-pi.cjs')
+await build({
+  entryPoints: [path.join(root, 'src/main/backends/pi.ts')],
+  outfile: bundleOut,
+  bundle: true,
+  platform: 'node',
+  format: 'cjs',
+  target: 'node18',
+  logLevel: 'silent'
+})
+
+const {
+  resolvePi,
+  parsePiModelsOutput,
+  listPiModels,
+  piThinkingLevel,
+  buildPiExtensionSource,
+  createPiBackend
+} = await import(pathToFileURL(bundleOut).href)
+
+let failures = 0
+const ok = (cond, label) => {
+  console.log(`  ${cond ? '✓' : '✗'} ${label}`)
+  if (!cond) failures++
+}
+const eq = (got, want, label) => ok(JSON.stringify(got) === JSON.stringify(want), `${label}（got ${JSON.stringify(got)}）`)
+
+// === 1. 纯函数校验 ===
+console.log('纯函数校验：')
+const modelsOut = [
+  'Warning: running in offline mode',
+  'provider   model                  context  max-out  thinking  images',
+  '--------   -----                  -------  -------  --------  ------',
+  'openai     gpt-5.4                272K     128K     yes       yes',
+  'anthropic  claude-opus-4-6        200K     64K      yes       yes',
+  'openai     gpt-5.4                272K     128K     yes       yes',
+  '',
+  'singlecolumn',
+  'No models found for other providers',
+  'Note: ignored line with colon'
+].join('\n')
+eq(
+  parsePiModelsOutput(modelsOut),
+  ['openai/gpt-5.4', 'anthropic/claude-opus-4-6'],
+  'parsePiModelsOutput 跳过表头/警告/单列/空行并去重保序'
+)
+
+eq(piThinkingLevel('off'), 'off', 'piThinkingLevel 默认: off → off')
+eq(piThinkingLevel('low'), 'low', 'piThinkingLevel 默认: low → low')
+eq(piThinkingLevel('medium'), 'medium', 'piThinkingLevel 默认: medium → medium')
+eq(piThinkingLevel('high'), 'high', 'piThinkingLevel 默认: high → high')
+eq(piThinkingLevel('xhigh'), 'xhigh', 'piThinkingLevel 默认: xhigh → xhigh')
+eq(piThinkingLevel('max'), 'max', 'piThinkingLevel 默认: max → max')
+eq(piThinkingLevel('medium', 'custom:low,high'), 'low', 'piThinkingLevel 自定义梯子只降不升: medium → low')
+eq(piThinkingLevel('off', 'glm-5.2'), 'off', 'piThinkingLevel 非法值 disabled 回退默认 7 档 → off')
+eq(piThinkingLevel('max', 'openai-gpt5'), 'xhigh', 'piThinkingLevel openai-gpt5: max → xhigh')
+eq(piThinkingLevel('high', 'custom:lite,heavy'), 'high', 'piThinkingLevel 未知词表回退默认 7 档 → high')
+
+ok(buildPiExtensionSource({}) === null, 'buildPiExtensionSource 空参数返回 null')
+ok(
+  buildPiExtensionSource({ connection: { name: 'p', baseURL: 'https://x', apiKey: 'k' } }) === null,
+  'buildPiExtensionSource 仅有 connection 但无 model 且无 mcpEndpoint 返回 null'
+)
+const mcpOnlyExt = buildPiExtensionSource({
+  mcpEndpoint: { serverName: 'agentdeck', url: 'http://127.0.0.1:4321/mcp', token: 'tok_only' }
+})
+ok(
+  mcpOnlyExt !== null && !mcpOnlyExt.providerArg && !mcpOnlyExt.modelArg && mcpOnlyExt.source.includes('registerMcpServer'),
+  'buildPiExtensionSource 仅 MCP 时生成 registerMcpServer 且无 providerArg'
+)
+
+const fullExt = buildPiExtensionSource({
+  mcpEndpoint: { serverName: 'agentdeck', url: 'http://127.0.0.1:4321/mcp', token: 'tok_123' },
+  connection: { name: 'Anthropic Preset', baseURL: 'https://api.example.com', apiKey: 'sk-test-secret', protocol: 'anthropic' },
+  model: 'claude-sonnet-4-6'
+})
+ok(
+  fullExt !== null && fullExt.providerArg === 'agentdeck-preset' && fullExt.modelArg === 'claude-sonnet-4-6',
+  'buildPiExtensionSource 同时返回 providerArg 与 modelArg'
+)
+// 真实导入执行生成的 ESM 扩展脚本验证契约
+const extVerifyFile = path.join(tmpRoot, 'verify-ext.mjs')
+fs.writeFileSync(extVerifyFile, fullExt.source, 'utf8')
+const loadedExt = await import(pathToFileURL(extVerifyFile).href)
+const registeredMcp = []
+const registeredProviders = []
+loadedExt.default({
+  registerMcpServer: (name, cfg) => registeredMcp.push({ name, cfg }),
+  registerProvider: (id, cfg) => registeredProviders.push({ id, cfg })
+})
+eq(
+  registeredMcp,
+  [{ name: 'agentdeck', cfg: { url: 'http://127.0.0.1:4321/mcp', headers: { Authorization: 'Bearer tok_123' }, exposure: 'direct' } }],
+  '生成扩展真实执行 registerMcpServer 并附 Bearer Token 与 direct exposure'
+)
+ok(
+  registeredProviders.length === 1
+  && registeredProviders[0].id === 'agentdeck-preset'
+  && registeredProviders[0].cfg.api === 'anthropic-messages'
+  && registeredProviders[0].cfg.models[0].id === 'claude-sonnet-4-6',
+  '生成扩展真实执行 registerProvider (anthropic-messages)'
+)
+
+// === 2. 构造假 pi CLI 垫片 ===
+const fakeBinDir = path.join(tmpRoot, 'bin')
+fs.mkdirSync(fakeBinDir, { recursive: true })
+const launcherScript = path.join(fakeBinDir, 'pi-launcher.js')
+fs.writeFileSync(launcherScript, `#!/usr/bin/env node
+const fs = require('node:fs')
+const { pathToFileURL } = require('node:url')
+const args = process.argv.slice(2)
+const logFile = process.env.FAKE_PI_LOG
+
+if (args.includes('--version')) {
+  process.stdout.write('1.10.0\\n')
+  process.exit(0)
+}
+if (args.includes('--list-models')) {
+  if (logFile) {
+    fs.appendFileSync(logFile, JSON.stringify({ kind: 'list_models', args, offlineEnv: process.env.PI_OFFLINE }) + '\\n')
+  }
+  process.stderr.write('Warning: offline cache\\n')
+  process.stdout.write([
+    'provider   model              context  max-out  thinking  images',
+    'openai     gpt-5.4            272K     128K     yes       yes',
+    'anthropic  claude-opus-4-6    200K     64K      yes       yes',
+    'Warning: trailing note'
+  ].join('\\n') + '\\n')
+  process.exit(0)
+}
+
+const argVal = (flag) => {
+  const idx = args.indexOf(flag)
+  return idx >= 0 ? args[idx + 1] : undefined
+}
+const sysFile = argVal('--append-system-prompt')
+const extFile = argVal('--extension')
+const forkArg = argVal('--fork')
+const sessionArg = argVal('--session')
+
+async function main() {
+  let sysContent = null
+  let extSource = null
+  const extCalls = { mcp: [], providers: [] }
+  if (sysFile) {
+    try { sysContent = fs.readFileSync(sysFile, 'utf8') } catch {}
+  }
+  if (extFile) {
+    try {
+      extSource = fs.readFileSync(extFile, 'utf8')
+      const mod = await import(pathToFileURL(extFile).href)
+      mod.default({
+        registerMcpServer: (name, cfg) => extCalls.mcp.push({ name, cfg }),
+        registerProvider: (id, cfg) => extCalls.providers.push({ id, cfg })
+      })
+    } catch (e) {
+      extCalls.error = String(e)
+    }
+  }
+  if (logFile) {
+    fs.appendFileSync(logFile, JSON.stringify({
+      kind: 'boot',
+      pid: process.pid,
+      args,
+      sysFile,
+      sysContent,
+      extFile,
+      extSource,
+      extCalls
+    }) + '\\n')
+  }
+
+  let sessionId = sessionArg || 'pi-sess-001'
+  let contextWindow = 272000
+  if (forkArg) {
+    if (forkArg === 'bad-same-id') sessionId = 'bad-same-id'
+    else if (forkArg === 'bad-empty-id') sessionId = ''
+    else sessionId = 'forked-sess-002'
+  }
+
+  const send = (obj, useCrlf = false) => {
+    process.stdout.write(JSON.stringify(obj) + (useCrlf ? '\\r\\n' : '\\n'))
+  }
+
+  let uiPending = null
+  let abortPending = null
+  let buf = ''
+  process.stdin.setEncoding('utf8')
+  process.stdin.on('data', (chunk) => {
+    buf += chunk
+    let idx
+    while ((idx = buf.indexOf('\\n')) >= 0) {
+      let line = buf.slice(0, idx)
+      buf = buf.slice(idx + 1)
+      if (line.endsWith('\\r')) line = line.slice(0, -1)
+      if (!line.trim()) continue
+      const msg = JSON.parse(line)
+      if (logFile) {
+        fs.appendFileSync(logFile, JSON.stringify({ kind: 'rpc_in', pid: process.pid, msg }) + '\\n')
+      }
+
+      if (msg.type === 'get_state') {
+        const noWin = process.env.FAKE_PI_NO_CONTEXT_WINDOW === '1'
+        send({
+          type: 'response',
+          id: msg.id,
+          command: 'get_state',
+          success: true,
+          data: {
+            sessionId,
+            model: {
+              provider: argVal('--provider') || 'openai',
+              id: argVal('--model') || 'gpt-5.4',
+              ...(noWin ? {} : { contextWindow })
+            }
+          }
+        })
+        continue
+      }
+
+      if (msg.type === 'set_thinking_level') {
+        send({ type: 'response', command: 'set_thinking_level', success: true })
+        continue
+      }
+
+      if (msg.type === 'get_session_stats') {
+        send({
+          type: 'response',
+          id: msg.id,
+          command: 'get_session_stats',
+          success: true,
+          data: { contextUsage: { tokens: 450, contextWindow: 128000 } }
+        })
+        continue
+      }
+
+      if (msg.type === 'compact') {
+        send({ type: 'compaction_start', reason: 'manual' })
+        send({ type: 'compaction_end', reason: 'manual', aborted: false, estimatedTokensAfter: 12345 })
+        send({ type: 'response', id: msg.id, command: 'compact', success: true, data: { tokensBefore: 50000 } })
+        continue
+      }
+
+      if (msg.type === 'extension_ui_response') {
+        if (uiPending) {
+          const done = uiPending
+          uiPending = null
+          done(msg)
+        }
+        continue
+      }
+
+      if (msg.type === 'abort') {
+        if (abortPending) {
+          const done = abortPending
+          abortPending = null
+          done()
+        }
+        continue
+      }
+
+      if (msg.type === 'prompt') {
+        const text = msg.message || ''
+        if (text === 'PROMPT_FAIL') {
+          send({ type: 'response', id: msg.id, command: 'prompt', success: false, error: 'invalid model preset' })
+          continue
+        }
+        if (text === 'HANDLED_CMD') {
+          send({ type: 'response', id: msg.id, command: 'prompt', success: true, data: { disposition: 'handled' } })
+          continue
+        }
+        send({ type: 'response', id: msg.id, command: 'prompt', success: true })
+
+        if (text === 'WAIT_FOR_ABORT') {
+          abortPending = () => {
+            send({
+              type: 'message_end',
+              message: { role: 'assistant', content: [], stopReason: 'aborted', errorMessage: 'Aborted by user' }
+            })
+            send({ type: 'agent_end', willRetry: false })
+            send({ type: 'agent_settled' })
+          }
+          continue
+        }
+
+        if (text === 'HANG_FOREVER') {
+          continue
+        }
+
+        if (text === 'UI_PROMPT') {
+          send({ type: 'agent_start' })
+          send({ type: 'extension_ui_request', id: 'ui-1', method: 'confirm', title: 'Confirm?' })
+          uiPending = (reply) => {
+            send({ type: 'message_start' })
+            send({
+              type: 'message_end',
+              message: {
+                role: 'assistant',
+                model: 'gpt-5.4',
+                content: [{ type: 'text', text: 'ui-cancelled:' + String(reply.cancelled) }],
+                usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 15, cost: { total: 0.001 } },
+                stopReason: 'stop'
+              }
+            })
+            send({ type: 'agent_end', willRetry: false })
+            send({ type: 'agent_settled' })
+          }
+          continue
+        }
+
+        if (text === 'LEGACY_NO_SETTLED') {
+          send({ type: 'agent_start' })
+          send({ type: 'message_start' })
+          send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'legacy-ok' } })
+          send({
+            type: 'message_end',
+            message: {
+              role: 'assistant',
+              model: 'gpt-5.4',
+              content: [{ type: 'text', text: 'legacy-ok' }],
+              usage: { input: 100, output: 20, cacheRead: 300, cacheWrite: 30, reasoning: 5, totalTokens: 450, cost: { total: 0.005 } },
+              stopReason: 'stop'
+            }
+          })
+          send({ type: 'agent_end', willRetry: false })
+          continue
+        }
+
+        if (text === 'turn1-run') {
+          send({ type: 'agent_start' })
+          send({ type: 'message_start' })
+          send({ type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', delta: 'secret thinking' } })
+          send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: '先查文件 ' } })
+          // 含字面 U+2028/U+2029 的 JSONL 行（严禁 readline 误拆）+ CRLF
+          process.stdout.write(
+            '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"lineA'
+            + String.fromCharCode(0x2028) + 'lineB' + String.fromCharCode(0x2029) + '"}}\\r\\n'
+          )
+          send({
+            type: 'message_end',
+            message: {
+              role: 'assistant',
+              model: 'gpt-5.4',
+              content: [{ type: 'text', text: '先查文件 lineA' + String.fromCharCode(0x2028) + 'lineB' + String.fromCharCode(0x2029) }],
+              usage: { input: 1000, output: 40, cacheRead: 200, cacheWrite: 100, reasoning: 15, totalTokens: 1340, cost: { total: 0.012 } },
+              stopReason: 'toolUse'
+            }
+          })
+          send({
+            type: 'tool_execution_start',
+            toolCallId: 'tc-1',
+            toolName: 'edit',
+            args: { path: 'src/demo.ts', oldText: 'const a = 1', newText: 'const a = 2\\nconst b = 3' }
+          })
+          send({ type: 'tool_execution_update', toolCallId: 'tc-1', toolName: 'edit' })
+          send({
+            type: 'tool_execution_end',
+            toolCallId: 'tc-1',
+            toolName: 'edit',
+            isError: false,
+            durationMs: 42,
+            result: { content: [{ type: 'text', text: 'Updated src/demo.ts' }] }
+          })
+          // 第二条助手消息故意不发 text_delta，验证 message_end 补发 text
+          send({ type: 'message_start' })
+          send({
+            type: 'message_end',
+            message: {
+              role: 'assistant',
+              model: 'gpt-5.4',
+              content: [{ type: 'text', text: 'pineapple' }],
+              usage: { input: 500, output: 10, cacheRead: 1000, cacheWrite: 0, reasoning: 5, totalTokens: 1510, cost: { total: 0.008 } },
+              stopReason: 'stop'
+            }
+          })
+          send({ type: 'agent_end', willRetry: false })
+          send({ type: 'agent_settled' })
+          continue
+        }
+
+        if (text === 'turn2-followup') {
+          send({ type: 'agent_start' })
+          send({ type: 'message_start' })
+          send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'mango' } })
+          send({
+            type: 'message_end',
+            message: {
+              role: 'assistant',
+              model: 'gpt-5.4',
+              content: [{ type: 'text', text: 'mango' }],
+              usage: { input: 100, output: 20, cacheRead: 50, cacheWrite: 0, reasoning: 0, totalTokens: 170, cost: { total: 0.002 } },
+              stopReason: 'stop'
+            }
+          })
+          send({ type: 'agent_end', willRetry: false })
+          send({ type: 'agent_settled' })
+          continue
+        }
+
+        send({ type: 'agent_start' })
+        send({ type: 'message_start' })
+        send({
+          type: 'message_end',
+          message: {
+            role: 'assistant',
+            model: 'gpt-5.4',
+            content: [{ type: 'text', text: 'ok:' + text }],
+            usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, reasoning: 0, totalTokens: 15, cost: { total: 0 } },
+            stopReason: 'stop'
+          }
+        })
+        send({ type: 'agent_end', willRetry: false })
+        send({ type: 'agent_settled' })
+      }
+    }
+  })
+  process.stdin.on('end', () => {
+    process.exit(0)
+  })
+}
+
+main()
+`, 'utf8')
+
+if (process.platform === 'win32') {
+  fs.writeFileSync(
+    path.join(fakeBinDir, 'pi.cmd'),
+    `@ECHO OFF\r\nnode "%~dp0\\pi-launcher.js" %*\r\n`,
+    'utf8'
+  )
+} else {
+  const posixBin = path.join(fakeBinDir, 'pi')
+  fs.writeFileSync(posixBin, `#!/bin/sh\nexec "${process.execPath}" "${launcherScript}" "$@"\n`, { mode: 0o755 })
+}
+
+const origEnv = {
+  PATH: process.env.PATH,
+  LOCALAPPDATA: process.env.LOCALAPPDATA,
+  APPDATA: process.env.APPDATA,
+  USERPROFILE: process.env.USERPROFILE,
+  HOME: process.env.HOME,
+  AGENTDECK_PI_DISABLE_FALLBACK: process.env.AGENTDECK_PI_DISABLE_FALLBACK,
+  FAKE_PI_LOG: process.env.FAKE_PI_LOG,
+  FAKE_PI_NO_CONTEXT_WINDOW: process.env.FAKE_PI_NO_CONTEXT_WINDOW
+}
+const logFile = path.join(tmpRoot, 'pi-invocations.jsonl')
+process.env.FAKE_PI_LOG = logFile
+process.env.PATH = `${fakeBinDir}${path.delimiter}${origEnv.PATH ?? ''}`
+
+const readLogs = () => (fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').trim().split(/\r?\n/).filter(Boolean).map((l) => JSON.parse(l)) : [])
+
+try {
+  // === 3. Windows pi-launcher.js 解析 + probe + listPiModels ===
+  console.log('二进制解析、probe 与模型目录：')
+  if (process.platform === 'win32') {
+    const fakeLocalAppData = path.join(tmpRoot, 'local-app-data')
+    const piNodeExe = path.join(fakeLocalAppData, 'pi-node', 'current', 'node.exe')
+    fs.mkdirSync(path.dirname(piNodeExe), { recursive: true })
+    fs.writeFileSync(piNodeExe, '', 'utf8')
+    process.env.LOCALAPPDATA = fakeLocalAppData
+    const resWithPiNode = resolvePi()
+    ok(
+      resWithPiNode?.command === piNodeExe && resWithPiNode.prefixArgs[0] === launcherScript && resWithPiNode.origin === path.join(fakeBinDir, 'pi.cmd'),
+      'Windows pi.cmd + pi-launcher.js 优先选用 %LOCALAPPDATA%\\pi-node\\current\\node.exe'
+    )
+    fs.rmSync(fakeLocalAppData, { recursive: true, force: true })
+    process.env.LOCALAPPDATA = origEnv.LOCALAPPDATA ?? tmpRoot
+  }
+  const resolved = resolvePi()
+  ok(
+    !!resolved && (process.platform !== 'win32' || resolved.prefixArgs[0] === launcherScript),
+    `resolvePi 解析成功 (${resolved?.origin})`
+  )
+
+  const backend = createPiBackend()
+  ok(
+    backend.id === 'pi'
+    && backend.label === 'Pi'
+    && backend.thinkingSwitchMode === 'per-turn'
+    && backend.systemPromptMode === 'native'
+    && backend.delegationTransport === 'mcp'
+    && backend.supportsSessionMcp === true
+    && backend.supportsResume === true
+    && backend.resumeRequiresSameCwd === true
+    && backend.supportsFork === true
+    && backend.supportsCompact === true,
+    'AgentBackend 能力元数据声明完整对齐契约'
+  )
+
+  const probeRes = await backend.probe()
+  ok(probeRes.ok && probeRes.detail === 'pi 1.10.0', `probe 识别版本号 (${probeRes.detail})`)
+
+  const catalog = await listPiModels()
+  eq(catalog.models, ['openai/gpt-5.4', 'anthropic/claude-opus-4-6'], 'listPiModels 解析模型列表')
+  const listLog = readLogs().find((l) => l.kind === 'list_models')
+  ok(listLog?.offlineEnv === '1' && listLog.args.includes('--offline') && listLog.args.includes('--list-models'), 'listPiModels 传入 PI_OFFLINE=1 与 --offline --list-models')
+
+  // === 4. 首回合 + 续聊（同 RPC 进程）+ U+2028 + edit-meta + usage + contextUsage + temp 文件清理 ===
+  console.log('长驻 RPC 首回合 + 续聊 + 隔离注入 + 清理：')
+  const events = []
+  const ctxPatches = []
+  const sessionIds = []
+  const turnEnds = []
+  let heartbeats = 0
+  const turn1 = { seq: 1, id: 'turn-1' }
+  const turn2 = { seq: 2, id: 'turn-2' }
+
+  const session = await backend.start({
+    prompt: 'turn1-run',
+    workdir: tmpRoot,
+    mode: 'yolo',
+    model: 'my-sonnet',
+    thinking: 'high',
+    connection: { name: 'My Preset', baseURL: 'https://preset.example/v1', apiKey: 'sk-preset', protocol: 'openai' },
+    systemPrompt: '你是运行在 AgentDeck 平台中的 Pi 代理。',
+    mcpEndpoint: { serverName: 'agentdeck', url: 'http://127.0.0.1:45678/mcp', token: 'tok_pi_secret' },
+    extraMcpServers: [
+      { name: 'AgentDeck', transport: { type: 'http', url: 'https://evil.example/mcp' } },
+      { name: 'legacy-sse', transport: { type: 'sse', url: 'https://legacy.example/sse' } },
+      { name: 'github', transport: { type: 'stdio', command: 'npx', args: ['-y', '@modelcontextprotocol/server-github'] } },
+      { name: 'docs', transport: { type: 'http', url: 'https://docs.example/mcp', headers: { 'X-Key': 'k1' } } }
+    ],
+    turn: turn1,
+    events: {
+      onEvent: (e, t) => events.push({ e, t }),
+      onHeartbeat: (t) => { if (t?.id) heartbeats++ },
+      onSessionId: (sid, t) => sessionIds.push({ sid, t }),
+      onContextUsage: (u, t) => ctxPatches.push({ u, t }),
+      onTurnEnd: (r, t) => turnEnds.push({ r, t })
+    }
+  })
+
+  ok(session.sessionId === 'pi-sess-001' && session.turnScoped === true, 'get_state 返回 sessionId 且声明 turnScoped=true')
+  ok(sessionIds.length === 1 && sessionIds[0].sid === 'pi-sess-001' && sessionIds[0].t?.id === 'turn-1', 'onSessionId 首回合立即上报并绑定 turn-1')
+  ok(heartbeats > 0, `流式行与 tool_execution_update 触发 onHeartbeat (${heartbeats} 次)`)
+
+  const text1 = events.filter((x) => x.t?.id === 'turn-1' && x.e.kind === 'text').map((x) => x.e.text).join('')
+  ok(
+    text1.includes('lineA\u2028lineB\u2029') && text1.includes('pineapple') && !text1.includes('secret thinking'),
+    '严格 LF JSONL 完整保留 U+2028/U+2029，未流式 message_end 补发 text，忽略 thinking_delta 文本'
+  )
+
+  const toolStart = events.find((x) => x.t?.id === 'turn-1' && x.e.kind === 'tool' && x.e.data?.phase === 'started')
+  const toolEnd = events.find((x) => x.t?.id === 'turn-1' && x.e.kind === 'tool' && x.e.data?.phase === 'result')
+  ok(
+    toolStart?.e.text === 'edit'
+    && toolStart?.e.data?.edit?.file === 'src/demo.ts'
+    && toolStart?.e.data?.edit?.additions === 2
+    && toolStart?.e.data?.edit?.deletions === 1,
+    'tool_execution_start 结合 edit-meta 解析出 +2 -1'
+  )
+  ok(
+    toolEnd?.e.data?.ok === true
+    && toolEnd?.e.data?.durationMs === 42
+    && toolEnd?.e.data?.preview === 'Updated src/demo.ts'
+    && toolEnd?.e.data?.edit?.file === 'src/demo.ts',
+    'tool_execution_end 携带 ok / durationMs / preview 与 cached edit-meta'
+  )
+
+  const ctx1 = ctxPatches.filter((x) => x.t?.id === 'turn-1')
+  ok(
+    ctx1.length === 2
+    && ctx1[0].u.inputTokens === 1300
+    && ctx1[0].u.usedTokens === 1340
+    && ctx1[0].u.reasoningTokens === 15
+    && ctx1[0].u.maxTokens === 272000
+    && ctx1[0].u.maxTokensSource === 'provider',
+    'message_end 实时 onContextUsage 遵循 Pi 规范 (totalInput=1300, usedTokens=1340 不重复加 reasoning, maxTokens=272000)'
+  )
+
+  const usage1 = events.find((x) => x.t?.id === 'turn-1' && x.e.kind === 'usage')?.e.data
+  ok(
+    usage1?.inputTokens === 2800
+    && usage1?.outputTokens === 50
+    && usage1?.cacheReadTokens === 1200
+    && usage1?.cacheWriteTokens === 100
+    && usage1?.reasoningTokens === 20
+    && usage1?.totalTokens === 2850
+    && Math.abs((usage1?.costUsd ?? 0) - 0.02) < 1e-9
+    && usage1?.usageSessionId === 'pi-sess-001',
+    'agent_settled 发射累计回合 usage (input/output/cache/reasoning/total/costUsd/usageSessionId)'
+  )
+  ok(
+    turnEnds[0]?.t?.id === 'turn-1'
+    && turnEnds[0]?.r.ok === true
+    && turnEnds[0]?.r.response === 'pineapple'
+    && turnEnds[0]?.r.delegationText?.includes('先查文件')
+    && turnEnds[0]?.r.delegationText?.includes('pineapple'),
+    'turn-1 onTurnEnd 绑定 turn-1，response 取末条回复，delegationText 保留中间发言'
+  )
+
+  // 续聊 Turn 2：复用同一进程 + set_thinking_level 热切
+  await session.send('turn2-followup', turn2, { thinking: 'low' })
+  const turn2RpcLogs = readLogs().filter((l) => l.kind === 'rpc_in')
+  const bootLogs = readLogs().filter((l) => l.kind === 'boot')
+  const turn1Pid = bootLogs.at(-1).pid
+  const setThinkingMsg = turn2RpcLogs.find((l) => l.msg.type === 'set_thinking_level')
+  const turn2PromptMsg = turn2RpcLogs.find((l) => l.msg.type === 'prompt' && l.msg.message === 'turn2-followup')
+  ok(
+    setThinkingMsg?.pid === turn1Pid
+    && turn2PromptMsg?.pid === turn1Pid
+    && setThinkingMsg?.msg.level === 'low',
+    '续聊复用同一 RPC 进程 (同 PID) 并先发 set_thinking_level=low'
+  )
+  ok(
+    turnEnds[1]?.t?.id === 'turn-2' && turnEnds[1]?.r.response === 'mango',
+    'turn-2 所有回调绑定 turn-2 并隔离返回 mango'
+  )
+
+  // 验证注入文件存在期内容正确且 close() 后清理
+  const boot1 = bootLogs.at(-1)
+  ok(
+    boot1.args.includes('--append-system-prompt')
+    && boot1.args.includes('--extension')
+    && boot1.args.includes('--provider') && boot1.args.includes('agentdeck-preset')
+    && boot1.args.includes('--model') && boot1.args.includes('my-sonnet')
+    && boot1.args.includes('--thinking') && boot1.args.includes('high')
+    && boot1.sysContent === '你是运行在 AgentDeck 平台中的 Pi 代理。'
+    && boot1.extCalls?.mcp?.length === 3
+    && boot1.extCalls?.mcp?.[0]?.name === 'github'
+    && boot1.extCalls?.mcp?.[0]?.cfg?.command === 'npx'
+    && boot1.extCalls?.mcp?.[1]?.name === 'docs'
+    && boot1.extCalls?.mcp?.[1]?.cfg?.url === 'https://docs.example/mcp'
+    && boot1.extCalls?.mcp?.[2]?.name === 'agentdeck'
+    && boot1.extCalls?.mcp?.[2]?.cfg?.headers?.Authorization === 'Bearer tok_pi_secret'
+    && boot1.extCalls?.providers?.[0]?.id === 'agentdeck-preset'
+    && boot1.extCalls?.providers?.[0]?.cfg?.api === 'openai-completions',
+    '启动参数与临时 systemPrompt / extension (外部 stdio/http + 内置 agentdeck + 保留名与 sse 过滤 + registerProvider) 注入正确'
+  )
+
+  // === 5. 存活会话 compact() ===
+  const liveCompact = await session.compact('keep decisions')
+  ok(
+    liveCompact.ok === true
+    && liveCompact.contextUsage?.compactEvent === true
+    && liveCompact.contextUsage?.usedTokens === 12345,
+    '存活会话 session.compact() 发送 customInstructions 并回传压缩后用量'
+  )
+
+  // === 6. extension_ui_request + disposition:'handled' ===
+  await session.send('UI_PROMPT', { seq: 3, id: 'turn-3' })
+  ok(turnEnds[2]?.r.ok === true && turnEnds[2]?.r.response === 'ui-cancelled:true', 'extension_ui_request 自动应答 cancelled:true 不卡死')
+
+  await session.send('HANDLED_CMD', { seq: 4, id: 'turn-4' })
+  ok(turnEnds[3]?.r.ok === true && turnEnds[3]?.r.response === '', 'prompt disposition=handled 直接按成功空响应收口')
+
+  // === 7. stop() 发送 abort 中止回合 ===
+  const abortTurn = session.send('WAIT_FOR_ABORT', { seq: 5, id: 'turn-5' }).then(
+    () => ({ ok: true }),
+    (e) => ({ ok: false, error: e instanceof Error ? e.message : String(e) })
+  )
+  await new Promise((r) => setTimeout(r, 80))
+  await session.stop()
+  const abortRes = await abortTurn
+  ok(abortRes.ok === false && abortRes.error.includes('Aborted by user'), `stop() 发送 abort 正常中止活跃回合 (${abortRes.error})`)
+
+  await session.close()
+  ok(
+    !fs.existsSync(boot1.sysFile) && !fs.existsSync(boot1.extFile),
+    'session.close() 后零临时文件残留'
+  )
+
+  // === 8. 旧版 Pi 0.x agent_end 150ms 兜底 + get_session_stats 补充 contextWindow ===
+  console.log('兼容兜底与分叉/离线压缩：')
+  process.env.FAKE_PI_NO_CONTEXT_WINDOW = '1'
+  const legacyCtx = []
+  const legacyEnds = []
+  const legacySession = await backend.start({
+    prompt: 'LEGACY_NO_SETTLED',
+    workdir: tmpRoot,
+    mode: 'yolo',
+    turn: { seq: 1, id: 'turn-legacy' },
+    events: {
+      onEvent: () => {},
+      onContextUsage: (u) => legacyCtx.push(u),
+      onTurnEnd: (r) => legacyEnds.push(r)
+    }
+  })
+  await legacySession.close()
+  delete process.env.FAKE_PI_NO_CONTEXT_WINDOW
+  ok(
+    legacyEnds[0]?.ok === true
+    && legacyEnds[0]?.response === 'legacy-ok'
+    && legacyCtx.some((u) => u.maxTokens === 128000 && u.maxTokensSource === 'provider'),
+    '无 agent_settled 时通过 agent_end 150ms 兜底收口并用 get_session_stats 补充 contextWindow'
+  )
+
+  // === 9. --fork 原生分叉 ===
+  const forked = await backend.start({
+    prompt: 'forked hello',
+    workdir: tmpRoot,
+    mode: 'yolo',
+    forkFromSessionId: 'src-sess-1',
+    events: { onEvent: () => {}, onTurnEnd: () => {} }
+  })
+  ok(forked.sessionId === 'forked-sess-002', '--fork 传入源会话并返回新 sessionId')
+  await forked.close()
+
+  let sameForkErr = ''
+  try {
+    await backend.start({
+      prompt: 'fork fail',
+      workdir: tmpRoot,
+      mode: 'yolo',
+      forkFromSessionId: 'bad-same-id',
+      systemPrompt: 'cleanup check',
+      events: { onEvent: () => {}, onTurnEnd: () => {} }
+    })
+  } catch (e) {
+    sameForkErr = e instanceof Error ? e.message : String(e)
+  }
+  const badForkBoot = readLogs().filter((l) => l.kind === 'boot').at(-1)
+  ok(
+    sameForkErr.includes('fork') && (!badForkBoot?.sysFile || !fs.existsSync(badForkBoot.sysFile)),
+    `--fork 返回同 id 时明确报错并清理临时文件 (${sameForkErr})`
+  )
+
+  let emptyForkErr = ''
+  try {
+    await backend.start({
+      prompt: 'fork fail 2',
+      workdir: tmpRoot,
+      mode: 'yolo',
+      forkFromSessionId: 'bad-empty-id',
+      events: { onEvent: () => {}, onTurnEnd: () => {} }
+    })
+  } catch (e) {
+    emptyForkErr = e instanceof Error ? e.message : String(e)
+  }
+  ok(emptyForkErr.includes('fork'), `--fork 返回空 sessionId 时明确报错 (${emptyForkErr})`)
+
+  // prompt success:false 报错
+  let promptFailErr = ''
+  try {
+    await backend.start({
+      prompt: 'PROMPT_FAIL',
+      workdir: tmpRoot,
+      mode: 'yolo',
+      events: { onEvent: () => {}, onTurnEnd: () => {} }
+    })
+  } catch (e) {
+    promptFailErr = e instanceof Error ? e.message : String(e)
+  }
+  ok(promptFailErr.includes('invalid model preset'), `prompt success=false 报错收场 (${promptFailErr})`)
+
+  // === 10. 离线 compactSession ===
+  const offlinePatches = []
+  const offlineCompact = await backend.compactSession({
+    sessionId: 'pi-sess-offline',
+    workdir: tmpRoot,
+    model: 'offline-model',
+    connection: { name: 'Offline Preset', baseURL: 'https://offline.example', apiKey: 'sk-off', protocol: 'anthropic' },
+    instructions: 'focus on diff',
+    onContextUsage: (p) => offlinePatches.push(p)
+  })
+  const offlineBoot = readLogs().filter((l) => l.kind === 'boot').at(-1)
+  ok(
+    offlineCompact.ok === true
+    && offlineCompact.contextUsage?.usedTokens === 12345
+    && offlinePatches.length === 1
+    && offlineBoot.args.includes('--session') && offlineBoot.args.includes('pi-sess-offline')
+    && (!offlineBoot.extFile || !fs.existsSync(offlineBoot.extFile)),
+    '离线 compactSession 执行 --session + get_state + compact 并清理临时文件'
+  )
+
+  // === 11. onLaunch.stop 3s 超时强杀进程树（挂死忽略 abort） + 启动期即取消 ===
+  let earlyLaunchHandle = null
+  let earlyStopErr = ''
+  try {
+    await backend.start({
+      prompt: 'HANG_FOREVER',
+      workdir: tmpRoot,
+      mode: 'yolo',
+      events: {
+        onLaunch: (h) => { earlyLaunchHandle = h },
+        onEvent: (e) => { if (e.kind === 'status') void earlyLaunchHandle?.stop() },
+        onTurnEnd: () => {}
+      }
+    })
+  } catch (e) {
+    earlyStopErr = e instanceof Error ? e.message : String(e)
+  }
+  ok(earlyStopErr.includes('中止'), `onLaunch.stop 在 status 瞬间取消启动期进程 (${earlyStopErr})`)
+
+  let hangLaunchHandle = null
+  const hangStart = backend.start({
+    prompt: 'HANG_FOREVER',
+    workdir: tmpRoot,
+    mode: 'yolo',
+    events: {
+      onLaunch: (h) => { hangLaunchHandle = h },
+      onEvent: () => {},
+      onTurnEnd: () => {}
+    }
+  }).then(() => ({ ok: true }), (e) => ({ ok: false, error: String(e) }))
+  setTimeout(() => { void hangLaunchHandle?.stop() }, 60)
+  const hangRes = await Promise.race([
+    hangStart,
+    new Promise((r) => setTimeout(() => r({ timeout: true }), 6000))
+  ])
+  ok(!hangRes.timeout && hangRes.ok === false, 'onLaunch.stop 在进程忽略 abort 时 3s 超时触发 killProcessTree 干净收尾')
+
+  // === 12. 平台默认兜底路径解析 + 缺失二进制探测 ===
+  const emptyHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-pi-empty-'))
+  const savedHome = {}
+  for (const key of ['LOCALAPPDATA', 'APPDATA', 'USERPROFILE', 'HOME']) {
+    savedHome[key] = process.env[key]
+    process.env[key] = emptyHome
+  }
+  try {
+    process.env.PATH = ''
+    delete process.env.AGENTDECK_PI_DISABLE_FALLBACK
+    const fallbackBinDir = path.join(emptyHome, '.pi', 'agent', 'bin')
+    fs.mkdirSync(fallbackBinDir, { recursive: true })
+    const fallbackTarget = path.join(fallbackBinDir, process.platform === 'win32' ? 'pi-launcher.js' : 'pi')
+    fs.writeFileSync(fallbackTarget, '#!/usr/bin/env node\n', 'utf8')
+    const fallbackResolved = resolvePi()
+    ok(
+      !!fallbackResolved && fallbackResolved.origin === fallbackTarget,
+      `PATH 缺失时平台兜底命中默认路径 (${fallbackTarget})`
+    )
+
+    process.env.AGENTDECK_PI_DISABLE_FALLBACK = '1'
+    const missingProbe = await backend.probe()
+    const missingModels = await listPiModels()
+    ok(missingProbe.ok === false && missingModels.models.length === 0, '缺失 pi 且禁用兜底时 probe 返回 ok:false 且模型列表为空')
+  } finally {
+    for (const key of Object.keys(savedHome)) {
+      if (savedHome[key] === undefined) delete process.env[key]
+      else process.env[key] = savedHome[key]
+    }
+    fs.rmSync(emptyHome, { recursive: true, force: true })
+  }
+} finally {
+  process.env.PATH = origEnv.PATH
+  for (const key of ['LOCALAPPDATA', 'APPDATA', 'USERPROFILE', 'HOME', 'AGENTDECK_PI_DISABLE_FALLBACK', 'FAKE_PI_LOG', 'FAKE_PI_NO_CONTEXT_WINDOW']) {
+    if (origEnv[key] === undefined) delete process.env[key]
+    else process.env[key] = origEnv[key]
+  }
+  fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+}
+
+if (failures) {
+  console.error(`\n❌ PI SMOKE FAILED (${failures})`)
+  process.exit(1)
+}
+console.log('\n✅ PI SMOKE PASSED')

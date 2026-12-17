@@ -1,11 +1,14 @@
 // preload：向渲染层暴露类型安全的 IPC 桥
 import { contextBridge, ipcRenderer } from 'electron'
-import type { Task, TaskEvent, AppSettings, Issue, Run, Comment, ContextCompactResult, Automation, RuntimeSnapshot, AnalyticsSummary, IssuePriority, IssueStatus, RunTrigger, ThinkingLevel, ThinkingSource } from '../shared/types'
+import type { Task, TaskEvent, AppSettings, Issue, Run, Comment, ContextCompactResult, AgentThinking, Automation, AutomationDryRunResult, AutomationRunRecord, RuntimeSnapshot, AnalyticsSummary, IssuePriority, IssueStatus, RunTrigger, ThinkingLevel, ThinkingSource } from '../shared/types'
 import type { SkillDetail, SkillMeta, SkillTarget, SyncState } from '../shared/skills'
 import type { AgentDraft, DraftResult, ExportResult, ImproveResult, ImportResult, EvaluateResult } from '../shared/forge'
 import type { TriageAssessInput, TriageAssessResult } from '../shared/triage'
 import type {
   CatalogEntry,
+  CliImportItemInput,
+  CliImportResult,
+  CliScanResult,
   DiscoveredAsset,
   ExtSourceMeta,
   HookDetail,
@@ -15,7 +18,9 @@ import type {
   MarketplacePluginInfo,
   MarketplaceRegisterResult,
   MarketplaceStatus,
+  McpImportJsonResult,
   McpMeta,
+  McpProbeResult,
   McpTarget,
   McpTransport,
   PluginCliResult,
@@ -25,7 +30,7 @@ import type {
   SkillsFromUrlResult,
   SkillsShEntry
 } from '../shared/extensions'
-import type { AgentDeckApi, AgentInfo, AgentModelCatalog, AgentRevisionRecord, CompleteBackgroundWaitOptions, FamilyNoteAddInput, FamilyNoteDeleteInput, FamilyNoteMutationResult, FamilyNotesListResult, FamilyNotesSnapshot, FamilyNoteToggleLockInput, FamilyNoteUpdateInput, FileDiffResult, GoalCheckpointInput, GoalCreateInput, IpcResult, IssueForkInput, IssueForkResult, IssueTransferInput, IssueTransferPreview, IssueTransferResult, MeetingCreateInput, PendingFollowUpAddInput, PendingFollowUpAddResult, PermissionRequest, PresetInfo, RuleScope, SendFollowUpNowInput, SendFollowUpNowResult, SidecarSnapshot, TaskCreateInput, TaskMergeToBaseResult, UpdateChannel, UpdateStateSnapshot, WorkerReviewRecord, WorkerReviewSummary, WorktreePruneOptions, WorkspaceEntriesResult, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult } from '../shared/contracts'
+import type { AgentDeckApi, AgentInfo, AgentModelCatalog, AgentRevisionRecord, CompleteBackgroundWaitOptions, DevServerDetection, DevServerState, FamilyNoteAddInput, FamilyNoteDeleteInput, FamilyNoteMutationResult, FamilyNotesListResult, FamilyNotesSnapshot, FamilyNoteToggleLockInput, FamilyNoteUpdateInput, FileDiffResult, GoalCheckpointInput, GoalCreateInput, IpcResult, IssueForkInput, IssueForkResult, IssueTransferInput, IssueTransferPreview, IssueTransferResult, MeetingCreateInput, PendingFollowUpAddInput, PendingFollowUpAddResult, PermissionRequest, PresetInfo, RuleScope, SandboxRegisterInput, SandboxRegisterResult, SendFollowUpNowInput, SendFollowUpNowResult, SidecarSnapshot, TaskCreateInput, TaskMergeToBaseResult, UpdateChannel, UpdateStateSnapshot, WorkerReviewRecord, WorkerReviewSummary, WorktreePruneOptions, WorkspaceEntriesResult, WorkspaceFileChangedEvent, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput, WorkspacePreviewMeta, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult, WorkspaceWatchResult } from '../shared/contracts'
 import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, OAuthStatusResult, PresetProbeResult, QuotaWidgetState, SubscriptionAccountView, SubscriptionProvider } from '../shared/subscriptions'
 import type {
   GitAiCommitMsgInput,
@@ -269,7 +274,10 @@ const api: AgentDeckApi = {
     create: (input: Omit<Automation, 'id' | 'createdAt' | 'lastRunAt' | 'nextRunAt'>): Promise<Automation> => invoke('automations:create', input),
     update: (id: string, patch: Partial<Automation>): Promise<Automation | null> => invoke('automations:update', id, patch),
     delete: (id: string): Promise<{ ok: boolean }> => invoke('automations:delete', id),
-    runNow: (id: string): Promise<{ ok: boolean; error?: string; task?: Task }> => invoke('automations:run-now', id)
+    runNow: (id: string): Promise<{ ok: boolean; error?: string; task?: Task; run?: AutomationRunRecord }> => invoke('automations:run-now', id),
+    runs: (automationId?: string, limit?: number): Promise<AutomationRunRecord[]> => invoke('automations:runs', automationId, limit),
+    dryRun: (id: string): Promise<AutomationDryRunResult> => invoke('automations:dry-run', id),
+    runPlaybook: (id: string, input?: { workdir?: string; variables?: Record<string, string>; agentId?: string; thinking?: AgentThinking }): Promise<{ ok: boolean; error?: string; task?: Task; run?: AutomationRunRecord }> => invoke('automations:run-playbook', id, input)
   },
   settings: {
     get: (): Promise<AppSettings> => invoke('settings:get'),
@@ -283,10 +291,31 @@ const api: AgentDeckApi = {
   },
   pickDir: (): Promise<string> => invoke('dialog:pick-dir'),
   openPath: (target: string): Promise<void> => invoke('shell:open', target),
+  openWebPreview: (url: string): Promise<void> => invoke('web-preview:open', url),
   workspace: {
     gitSummary: (dir: string): Promise<WorkspaceGitSummary> => invoke('workspace:gitSummary', dir),
     listEntries: (dir: string, subdir: string): Promise<WorkspaceEntriesResult> => invoke('workspace:listEntries', dir, subdir),
     readFile: (dir: string, file: string): Promise<WorkspaceFileRead> => invoke('workspace:readFile', dir, file),
+    previewMeta: (dir: string, file: string): Promise<WorkspacePreviewMeta> => invoke('workspace:previewMeta', dir, file),
+    registerSandbox: (input: SandboxRegisterInput): Promise<SandboxRegisterResult> => invoke('workspace:registerSandbox', input),
+    revealFile: (dir: string, file: string): Promise<IpcResult> => invoke('workspace:revealFile', dir, file),
+    openExternalFile: (dir: string, file: string): Promise<IpcResult> => invoke('workspace:openExternalFile', dir, file),
+    previewWatch: (dir: string, file: string): Promise<WorkspaceWatchResult> => invoke('workspace:previewWatch', dir, file),
+    previewUnwatch: (watchId: string): Promise<IpcResult> => invoke('workspace:previewUnwatch', watchId),
+    onFileChanged: (cb: (event: WorkspaceFileChangedEvent) => void): (() => void) => {
+      const listener = (_e: unknown, event: WorkspaceFileChangedEvent) => cb(event)
+      ipcRenderer.on('workspace:file-changed', listener)
+      return () => ipcRenderer.removeListener('workspace:file-changed', listener)
+    },
+    devServerDetect: (dir: string): Promise<DevServerDetection> => invoke('workspace:devServerDetect', dir),
+    devServerStatus: (dir: string): Promise<DevServerState> => invoke('workspace:devServerStatus', dir),
+    devServerStart: (dir: string, script: string): Promise<DevServerState> => invoke('workspace:devServerStart', dir, script),
+    devServerStop: (dir: string): Promise<DevServerState> => invoke('workspace:devServerStop', dir),
+    onDevServerUpdated: (cb: (state: DevServerState) => void): (() => void) => {
+      const listener = (_e: unknown, state: DevServerState) => cb(state)
+      ipcRenderer.on('workspace:dev-server-updated', listener)
+      return () => ipcRenderer.removeListener('workspace:dev-server-updated', listener)
+    },
     memoryList: (dir: string): Promise<WorkspaceMemoryListResult> => invoke('workspace:memoryList', dir),
     memoryUpsert: (dir: string, input: WorkspaceMemoryUpsertInput): Promise<WorkspaceMemoryMutationResult> => invoke('workspace:memoryUpsert', dir, input),
     memoryDelete: (dir: string, id: string): Promise<WorkspaceMemoryMutationResult> => invoke('workspace:memoryDelete', dir, id),
@@ -446,7 +475,9 @@ const api: AgentDeckApi = {
     delete: (name: string): Promise<{ ok: boolean }> => invoke('mcp:delete', name),
     targets: (): Promise<{ targets: McpTarget[]; states: Record<string, Record<string, SyncState>> }> => invoke('mcp:targets'),
     install: (name: string, targetId: string): Promise<{ ok: boolean }> => invoke('mcp:install', name, targetId),
-    uninstall: (name: string, targetId: string): Promise<{ ok: boolean }> => invoke('mcp:uninstall', name, targetId)
+    uninstall: (name: string, targetId: string): Promise<{ ok: boolean }> => invoke('mcp:uninstall', name, targetId),
+    probe: (name: string): Promise<McpProbeResult> => invoke('mcp:probe', name),
+    importJson: (rawJson: string): Promise<McpImportJsonResult> => invoke('mcp:import-json', rawJson)
   },
   hooks: {
     list: (): Promise<{ hooks: HookMeta[] }> => invoke('hooks:list'),
@@ -486,7 +517,9 @@ const api: AgentDeckApi = {
     sync: (id: string): Promise<ExtSourceMeta> => invoke('sources:sync', id),
     browse: (id: string): Promise<{ assets: DiscoveredAsset[] }> => invoke('sources:browse', id),
     listSkills: (): Promise<{ groups: SkillDiscoveryGroup[] }> => invoke('sources:list-skills'),
-    importSkill: (id: string, relPath: string): Promise<{ name: string }> => invoke('sources:import-skill', id, relPath)
+    importSkill: (id: string, relPath: string): Promise<{ name: string }> => invoke('sources:import-skill', id, relPath),
+    scanLocal: (): Promise<CliScanResult> => invoke('extensions:scan-local'),
+    importLocal: (items: CliImportItemInput[]): Promise<CliImportResult> => invoke('extensions:import-local', items)
   },
   quotaWidget: {
     getState: (): Promise<QuotaWidgetState> => invoke('quota-widget:state'),

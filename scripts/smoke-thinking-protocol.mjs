@@ -14,6 +14,8 @@ for (const [src, out] of [
   ['src/main/backends/claude.ts', 'out/sm-thinking-claude.cjs'],
   ['src/main/backends/codex.ts', 'out/sm-thinking-codex.cjs'],
   ['src/main/backends/agy.ts', 'out/sm-thinking-agy.cjs'],
+  ['src/main/backends/pi.ts', 'out/sm-thinking-pi.cjs'],
+  ['src/main/backends/workbuddy.ts', 'out/sm-thinking-workbuddy.cjs'],
   ['src/main/backends/dsh-acp.ts', 'out/sm-thinking-dsh.cjs'],
   ['src/main/backends/zcode-config.ts', 'out/sm-thinking-zcode-config.cjs']
 ]) {
@@ -24,6 +26,8 @@ const thinking = await import(pathToFileURL(path.join(root, 'out/sm-thinking.cjs
 const claude = await import(pathToFileURL(path.join(root, 'out/sm-thinking-claude.cjs')).href)
 const codex = await import(pathToFileURL(path.join(root, 'out/sm-thinking-codex.cjs')).href)
 const agy = await import(pathToFileURL(path.join(root, 'out/sm-thinking-agy.cjs')).href)
+const pi = await import(pathToFileURL(path.join(root, 'out/sm-thinking-pi.cjs')).href)
+const workbuddy = await import(pathToFileURL(path.join(root, 'out/sm-thinking-workbuddy.cjs')).href)
 const dsh = await import(pathToFileURL(path.join(root, 'out/sm-thinking-dsh.cjs')).href)
 const zcodeConfig = await import(pathToFileURL(path.join(root, 'out/sm-thinking-zcode-config.cjs')).href)
 
@@ -106,6 +110,13 @@ expect('gemini', 'max', 'xhigh', 'Gemini')
 expect('agy-effort', 'off', 'low', 'Antigravity')
 expect('agy-effort', 'medium', 'medium', 'Antigravity')
 expect('agy-effort', 'max', 'xhigh', 'Antigravity')
+// pi-thinking & workbuddy-effort [off,minimal,low,medium,high,xhigh,max]
+expect('pi-thinking', 'off', 'off', 'Pi')
+expect('pi-thinking', 'xhigh', 'xhigh', 'Pi')
+expect('pi-thinking', 'max', 'max', 'Pi')
+expect('workbuddy-effort', 'off', 'off', 'WorkBuddy')
+expect('workbuddy-effort', 'xhigh', 'xhigh', 'WorkBuddy')
+expect('workbuddy-effort', 'max', 'max', 'WorkBuddy')
 // deepseek [off,high,max]
 expect('deepseek', 'off', 'off', 'DeepSeek')
 expect('deepseek', 'low', 'high', 'DeepSeek')
@@ -147,6 +158,8 @@ eq(inferId('gpt-5.4', 'codex'), 'openai-gpt5', 'gpt-5.4 → openai-gpt5')
 eq(inferId('claude-opus-4-7', 'claude'), 'claude-effort', 'claude-opus → claude-effort')
 eq(inferId('sonnet', 'claude'), 'claude-effort', '未命中模型名时按后端 defaultFor（claude）')
 eq(inferId('gemini-3.8-flash', 'agy'), 'agy-effort', 'agy 自带词表（transport）：跑 Gemini 模型也不套 Gemini API 的 minimal 档')
+eq(inferId('openai/gpt-5.4', 'pi'), 'pi-thinking', 'pi 自带词表（transport）优先于模型名')
+eq(inferId('glm-5.3', 'workbuddy'), 'workbuddy-effort', 'workbuddy 自带词表（transport）优先于模型名')
 eq(inferId('gpt-6.2-astra', 'claude'), 'claude-effort', 'claude 后端跑非 Claude 模型：仍按 Claude Code 的 effort 词表')
 eq(inferId('gpt-6.2-astra', 'dsh'), 'deepseek', 'dsh 自带词表优先于模型名')
 eq(inferId('gemini-4-neon-xhigh', 'zcode'), 'gemini', 'zcode 没有自带词表：按模型名推断')
@@ -228,6 +241,17 @@ eq(agy.agyEffortLevel('max'), 'xhigh', 'max → xhigh（旧行为一致）')
 eq(agy.agyEffortLevel('medium', 'custom:low,high'), 'low', '自定义梯子生效（只降不升）')
 eq(agy.agyEffortLevel('high', 'glm-5.4'), 'high', 'agent 显式协议 glm-5.4 在 agy 词表内直接用')
 eq(agy.agyEffortLevel('low', 'gemini'), 'low', 'agent 显式协议 gemini × low：minimal 超出 agy 词表 → 回默认梯子 low')
+
+// ============ 9b. pi & workbuddy 换算 ============
+console.log('piThinkingLevel / workbuddyThinkingConfig：')
+eq(pi.piThinkingLevel('off'), 'off', 'pi: off → off')
+eq(pi.piThinkingLevel('xhigh'), 'xhigh', 'pi: xhigh → xhigh')
+eq(pi.piThinkingLevel('max'), 'max', 'pi: max → max')
+eq(pi.piThinkingLevel('medium', 'custom:low,high'), 'low', 'pi: 自定义梯子只降不升')
+eq(workbuddy.workbuddyThinkingConfig('off'), { disableThinking: true }, 'workbuddy: off → disableThinking')
+eq(workbuddy.workbuddyThinkingConfig('high'), { effort: 'high' }, 'workbuddy: high → effort high')
+eq(workbuddy.workbuddyThinkingConfig('max'), { effort: 'max' }, 'workbuddy: max → effort max')
+eq(workbuddy.workbuddyThinkingConfig('medium', 'custom:low,high'), { effort: 'low' }, 'workbuddy: 自定义梯子只降不升')
 
 // ============ 10. dsh env（与旧映射逐档一致 + schema 钳制） ============
 console.log('dshThinkingEnv：')

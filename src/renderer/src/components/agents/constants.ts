@@ -1,22 +1,27 @@
 import type { AgentInfo } from '../../api'
 import { THINKING_PROTOCOLS } from '../../../../shared/thinking'
 
-/** v1 支持预设注入执行的后端面（Agent 表单的预设提示文案据此区分，非预设归属）：zcode（runtimeModel）/ claude（spawn env） */
-export const CONNECTION_BACKENDS = ['zcode', 'claude']
+/** v1 支持预设注入执行的后端面（Agent 表单的预设提示文案据此区分，非预设归属）：zcode（runtimeModel）/ claude（spawn env）/ pi（临时扩展 registerProvider） */
+export const CONNECTION_BACKENDS = ['zcode', 'claude', 'pi']
+
+/** 支持按会话零污染注入外部 MCP（Agent.attachedMcpServers）的后端面 */
+export const SESSION_MCP_BACKENDS = ['claude', 'agy', 'codex', 'pi', 'workbuddy']
 
 export interface BackendMeta {
   label: string
   sub: string
 }
 
-/** 6 大 CLI 平台卡片展示元数据（与 BACKEND_IDS 对齐） */
+/** 8 大 CLI 平台卡片展示元数据（与 BACKEND_IDS 对齐） */
 export const BACKEND_META: Record<string, BackendMeta> = {
   agy: { label: 'agy', sub: 'Antigravity' },
   codex: { label: 'codex', sub: 'OpenAI CLI' },
   claude: { label: 'claude', sub: 'Claude Code' },
   zcode: { label: 'zcode', sub: 'ZCode ACP' },
   opencode: { label: 'opencode', sub: 'OpenCode' },
-  dsh: { label: 'dsh', sub: 'DeepSeek' }
+  dsh: { label: 'dsh', sub: 'DeepSeek' },
+  pi: { label: 'pi', sub: 'Pi Agent' },
+  workbuddy: { label: 'workbuddy', sub: 'WorkBuddy' }
 }
 
 /** 思考强度档位（空 = 跟随平台默认；auto = 动态分诊师定档）；分段条用 shortLabel，提示用 label */
@@ -94,6 +99,7 @@ export function isAgentDirty(draft: AgentInfo, original: AgentInfo | null): bool
     Boolean(draft.sharedWorkspace) !== Boolean(original.sharedWorkspace) ||
     (draft.systemPrompt ?? '') !== (original.systemPrompt ?? '') ||
     !sameList(draft.subordinates, original.subordinates) ||
-    !sameList(draft.consultants, original.consultants)
+    !sameList(draft.consultants, original.consultants) ||
+    !sameList(draft.attachedMcpServers, original.attachedMcpServers)
   )
 }

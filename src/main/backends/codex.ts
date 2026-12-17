@@ -6,8 +6,9 @@
 // 32767 字符命令行上限，会议上下文随轮次膨胀后 spawn ENAMETOOLONG
 // 注意：Windows 下 workspace-write 沙箱会废掉命令执行，必须 bypass（实测 exit -1）
 import { spawn, type ChildProcess } from 'node:child_process'
-import type { AgentBackend, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnResult, BackendTurnStamp } from './types'
+import type { AgentBackend, BackendExtraMcpServer, BackendMcpEndpoint, BackendSession, BackendSessionEvents, BackendTurnResult, BackendTurnStamp } from './types'
 import { bindTurn } from './types'
+import { buildCodexMcpOverrides } from './mcp-injection'
 import type { TaskEvent, ThinkingLevel, ToolEditMeta } from '../../shared/types'
 import { ladderFor, resolveThinkingLevel } from '../../shared/thinking'
 import { isJsonObject, jsonObject, jsonString, runCliJsonl, toolEvent, type CliJsonlRunner } from './cli-common'
@@ -174,7 +175,8 @@ export function createCodexBackend(): AgentBackend {
     mcpEndpoint?: BackendMcpEndpoint,
     forkFromSessionId?: string,
     idleTimeoutMs?: number,
-    thinkingProtocol?: string
+    thinkingProtocol?: string,
+    extraMcpServers?: readonly BackendExtraMcpServer[]
   ): Promise<{ sessionId: string } & BackendTurnResult> => {
     const emit = (e: Omit<TaskEvent, 'seq' | 'ts'>) => events.onEvent({ ...e, ts: Date.now() })
     const resolved = resolveCli('codex')
@@ -188,13 +190,8 @@ export function createCodexBackend(): AgentBackend {
       ? `${trimmedSystem.slice(0, CODEX_DEV_INSTRUCTIONS_MAX)}…`
       : trimmedSystem
     const systemArgs = boundedSystem ? ['-c', `developer_instructions=${JSON.stringify(boundedSystem)}`] : []
-    const mcpArgs = mcpEndpoint
-      ? [
-          '-c', `mcp_servers.${mcpEndpoint.serverName}.url=${JSON.stringify(mcpEndpoint.url)}`,
-          '-c', `mcp_servers.${mcpEndpoint.serverName}.bearer_token_env_var="AGENTDECK_MCP_TOKEN"`
-        ]
-      : []
-    const configArgs = [...modelArgs, ...effortArgs, ...systemArgs, ...mcpArgs]
+    const mcpOverrides = buildCodexMcpOverrides(mcpEndpoint, extraMcpServers)
+    const configArgs = [...modelArgs, ...effortArgs, ...systemArgs, ...mcpOverrides.args]
     const args = resumeSessionId
       ? ['exec', 'resume', resumeSessionId, ...configArgs, ...common, '-']
       : forkFromSessionId
@@ -275,7 +272,7 @@ export function createCodexBackend(): AgentBackend {
       args,
       cwd: workdir,
       stdin: prompt,
-      ...(mcpEndpoint ? { env: { AGENTDECK_MCP_TOKEN: mcpEndpoint.token } } : {}),
+      ...(Object.keys(mcpOverrides.env).length ? { env: mcpOverrides.env } : {}),
       onLine: (obj) => {
         if (!isJsonObject(obj)) return
         const j = obj
@@ -359,6 +356,7 @@ export function createCodexBackend(): AgentBackend {
     thinkingSwitchMode: 'per-turn',
     systemPromptMode: 'native',
     delegationTransport: 'mcp',
+    supportsSessionMcp: true,
     // resumeSessionId 走 `codex exec resume <id>`：每回合独立进程恢复 provider 会话
     supportsResume: true,
     // forkFromSessionId 走 `codex exec fork <id>`：生成全新 thread_id，不改变源会话
@@ -367,12 +365,12 @@ export function createCodexBackend(): AgentBackend {
       const p = await probeCli('codex')
       return p.ok ? { ok: true, detail: `codex ${p.version}` } : { ok: false, detail: p.error ?? '未安装' }
     },
-    async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, thinking, thinkingProtocol, systemPrompt, mcpEndpoint, turn, idleTimeoutMs }) {
+    async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, thinking, thinkingProtocol, systemPrompt, mcpEndpoint, extraMcpServers, turn, idleTimeoutMs }) {
       const dir = workdir || process.cwd()
       let own: Pick<CliJsonlRunner, 'kill'> | null = null
       // 一次性 CLI：每个回合一个进程。回合身份随进程绑定，被杀旧进程的迟到回调带旧身份。
       const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, turnThinking?: ThinkingLevel, forkId?: string, turnIdleTimeoutMs = idleTimeoutMs) =>
-        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, turnThinking ?? thinking, (r) => { own = r }, systemPrompt, mcpEndpoint, forkId, turnIdleTimeoutMs, thinkingProtocol)
+        runOnce(turnPrompt, dir, resumeId, bindTurn(rawEvents, turnStamp), model, turnThinking ?? thinking, (r) => { own = r }, systemPrompt, mcpEndpoint, forkId, turnIdleTimeoutMs, thinkingProtocol, extraMcpServers)
       const r = await runTurn(prompt, resumeSessionId, turn, undefined, !resumeSessionId ? forkFromSessionId : undefined)
       if (!r.ok && r.error) throw new Error(r.error)
       const sid = r.sessionId

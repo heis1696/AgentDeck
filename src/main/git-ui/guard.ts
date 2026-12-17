@@ -5,7 +5,7 @@ import { sharedPathKey as key } from '../../shared/path-key'
 import type { Task } from '../../shared/types'
 import { isIntegrationBranch, WORKTREE_POOL_OWNER, worktreeInPool, worktreeOwnerTaskId } from '../git'
 import { runGitStream } from './exec'
-import type { IntegrationDeps } from './integration'
+import { countPendingIntegrations, type IntegrationDeps } from './integration'
 import type { ReadContext } from './status'
 
 export class GuardError extends Error {
@@ -47,7 +47,7 @@ export function validDirectoryPath(dir: string): boolean {
     && !dir.split(/[\\/]/).some(part => part === '..' || part.replace(/[. ]+$/, '').toLowerCase() === '.git')
 }
 
-export async function guardDirectory(deps: IntegrationDeps, requested: string, tasks = deps.store.list()): Promise<RepoContext> {
+export async function guardDirectory(deps: IntegrationDeps, requested: string, tasks = deps.store.list(), includePending = true): Promise<RepoContext> {
   if (!validDirectoryPath(requested)) denied()
   const target = path.resolve(requested)
   const real = await realpath(target).catch(denied)
@@ -84,19 +84,9 @@ export async function guardDirectory(deps: IntegrationDeps, requested: string, t
     ...(task.issueId ? { issueId: task.issueId, issueIdentifier: deps.issueStore.get(task.issueId)?.identifier } : {})
   })
   const activeTasks = []
-  const pendingBranches = new Set<string>()
   for (const task of tasks) {
     const workdir = task.worktree?.path || task.workdir
     const root = task.worktree?.repoDir || task.workdir
-    const integration = task.integration
-    if (integration && root && inside(repoDir, root) && !(integration.mode === 'merged_to_base' && !integration.pendingBranches?.length)) {
-      const candidates = integration.pendingBranches?.length
-        ? integration.pendingBranches
-        : integration.branch && isIntegrationBranch(integration.branch) ? [integration.branch] : []
-      for (const branch of candidates) {
-        if (branch) pendingBranches.add(branch)
-      }
-    }
     if (task.status === 'queued' || (task.status !== 'running' && !task.gitOperation)) continue
     const effective = workdir && await realpath(workdir).catch(() => workdir)
     const bound = task.gitOperation && root && await realpath(root).catch(() => root)
@@ -104,23 +94,11 @@ export async function guardDirectory(deps: IntegrationDeps, requested: string, t
       activeTasks.push(badge(task))
     }
   }
-  let pendingIntegrationCount = 0
-  if (pendingBranches.size > 0) {
-    let refs = await runGitStream(repoDir, ['for-each-ref', '--no-merged', 'HEAD', '--format=%(refname:strip=2)', 'refs/heads/'])
-    if (!refs.ok || refs.truncated) {
-      refs = await runGitStream(repoDir, ['for-each-ref', '--format=%(refname:strip=2)', 'refs/heads/'])
-    }
-    if (refs.ok && !refs.truncated) {
-      const liveBranches = new Set(refs.stdout.split(/\r?\n/).map(line => line.trim()).filter(Boolean))
-      for (const branch of pendingBranches) {
-        if (liveBranches.has(branch)) pendingIntegrationCount++
-      }
-    }
-  }
   const head = (await readFile(path.join(gitDir, 'HEAD'), 'utf8')).trim()
+  const pendingIntegrationCount = includePending ? await countPendingIntegrations(repoDir, common, tasks) : 0
   const readOnly = linked || managed(dir) || !!owner || isIntegrationBranch(head.replace(/^ref: refs\/heads\//, ''))
   return {
-    dir, repoDir, gitDir, pendingIntegrationCount, activeTasks,
+    dir, repoDir, gitDir, pendingIntegrationCount: pendingIntegrationCount ?? 0, pendingIntegrationUnknown: pendingIntegrationCount === undefined, activeTasks,
     ownership: readOnly ? 'readonly-managed' : activeTasks.some(task => task.gitOperation === true) ? 'locked-by-task' : 'writable-main',
     ...(owner ? { managedTask: { ...badge(owner), branch: owner.worktree?.branch } } : {}),
     conflictKind: await detectConflict(gitDir),

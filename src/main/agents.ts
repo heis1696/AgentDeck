@@ -10,12 +10,12 @@ import { GIT_AGENT_ID } from '../shared/git-ui'
 import { sharedPathKey } from '../shared/path-key'
 import { hasGlobalReplacement } from '../shared/team-evolution'
 import { isSystemAgent, TRIAGE_AGENT_ID } from '../shared/triage'
-import { LEAD_PERSONA, CLAUDE_PERSONA, CODEX_PERSONA, OPENCODE_PERSONA, DSH_PERSONA, AGY_PERSONA } from './prompts/personas'
+import { LEAD_PERSONA, CLAUDE_PERSONA, CODEX_PERSONA, OPENCODE_PERSONA, DSH_PERSONA, AGY_PERSONA, PI_PERSONA, WORKBUDDY_PERSONA } from './prompts/personas'
 
 export interface Agent {
   id: string
   name: string
-  /** 后端 id: zcode | claude | codex | opencode | dsh | agy */
+  /** 后端 id: zcode | claude | codex | opencode | dsh | agy | pi | workbuddy */
   backend: string
   /** 定位/头衔，如 领队、前端工程师 */
   role?: string
@@ -48,6 +48,8 @@ export interface Agent {
   locked?: boolean
   /** 领队已停用的通用原型 ID 列表（需存在全局替代者才允许停用） */
   mutedPrototypes?: string[]
+  /** 按需会话级挂载的 MCP 服务器名称列表（引用共享目录 mcp/<name>.mcp.json） */
+  attachedMcpServers?: string[]
 }
 
 const BACKEND_SET = new Set<string>(BACKEND_IDS)
@@ -83,6 +85,9 @@ export function normalizeAgent(value: unknown, fallback?: Agent): Agent | null {
   const mutedPrototypes = Array.isArray(raw.mutedPrototypes)
     ? [...new Set(raw.mutedPrototypes.filter((item): item is string => typeof item === 'string' && Boolean(item.trim()) && item.trim() !== id).map((item) => item.trim()))]
     : undefined
+  const attachedMcpServers = Array.isArray(raw.attachedMcpServers)
+    ? [...new Set(raw.attachedMcpServers.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())).map((item) => item.trim()))]
+    : undefined
   const derivedFrom = typeof raw.derivedFrom === 'string' && raw.derivedFrom.trim() && raw.derivedFrom.trim() !== id
     ? raw.derivedFrom.trim()
     : undefined
@@ -108,7 +113,8 @@ export function normalizeAgent(value: unknown, fallback?: Agent): Agent | null {
     ...(ownerLeaderId ? { ownerLeaderId } : {}),
     ...(workspaceKeys?.length ? { workspaceKeys } : {}),
     ...(raw.locked === true ? { locked: true } : {}),
-    ...(mutedPrototypes?.length ? { mutedPrototypes } : {})
+    ...(mutedPrototypes?.length ? { mutedPrototypes } : {}),
+    ...(attachedMcpServers?.length ? { attachedMcpServers } : {})
   }
 }
 
@@ -191,12 +197,14 @@ const file = () => path.join(app.getPath('userData'), 'agents.json')
 /** 预置队伍：每个可用后端一个默认队员 */
 export function defaultAgents(): Agent[] {
   return [
-    { id: 'ag_zcode', name: 'ZetCode', backend: 'zcode', color: '#4f8cff', role: '领队', systemPrompt: LEAD_PERSONA, subordinates: ['ag_claude', 'ag_codex', 'ag_opencode', 'ag_dsh', 'ag_agy'] },
+    { id: 'ag_zcode', name: 'ZetCode', backend: 'zcode', color: '#4f8cff', role: '领队', systemPrompt: LEAD_PERSONA, subordinates: ['ag_claude', 'ag_codex', 'ag_opencode', 'ag_dsh', 'ag_agy', 'ag_pi', 'ag_workbuddy'] },
     { id: 'ag_claude', name: 'Claude', backend: 'claude', color: '#d97757', role: '工程师', systemPrompt: CLAUDE_PERSONA },
     { id: 'ag_codex', name: 'Codex', backend: 'codex', color: '#8b95a5', role: '工程师', systemPrompt: CODEX_PERSONA },
     { id: 'ag_opencode', name: 'OpenCode', backend: 'opencode', color: '#c084fc', role: '工程师', systemPrompt: OPENCODE_PERSONA },
     { id: 'ag_dsh', name: 'DeepSeek', backend: 'dsh', color: '#4d6bfe', role: '分析员', systemPrompt: DSH_PERSONA },
     { id: 'ag_agy', name: 'Antigravity', backend: 'agy', color: '#34a853', role: '工程师', systemPrompt: AGY_PERSONA },
+    { id: 'ag_pi', name: 'Pi', backend: 'pi', color: '#14b8a6', role: '工程师', systemPrompt: PI_PERSONA },
+    { id: 'ag_workbuddy', name: 'WorkBuddy', backend: 'workbuddy', color: '#2563eb', role: '工程师', systemPrompt: WORKBUDDY_PERSONA },
     // 锻造师：agents:draft 的生成引擎；系统提示词由 agent-crafter 技能提供（agent-forge.ts），故不设 systemPrompt
     { id: FORGE_AGENT_ID, name: '锻造师', backend: 'zcode', color: '#f59e0b', role: '锻造', note: '专职生成其它 Agent——改我的平台/模型即换生成引擎；无需系统提示词（由 agent-crafter 技能提供）' },
     // 分诊师：动态思考强度（auto）的难度评估引擎；规则由 thinking-triage 技能提供（thinking-triage.ts）

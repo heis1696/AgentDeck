@@ -31,14 +31,32 @@ export function GitComparePane({
   const [mode, setMode] = useState<GitCompareMode>(initialMode)
   const [fileQuery, setFileQuery] = useState('')
   const [selectedFile, setSelectedFile] = useState('')
-  const [state, setState] = useState<{ loading: boolean; data?: GitCompareRefsData; error?: string }>({ loading: false })
+  const [state, setState] = useState<{ loading: boolean; data?: GitCompareRefsData; error?: string; retryable?: boolean }>({ loading: false })
+  const [retryNonce, setRetryNonce] = useState(0)
   const sequence = useRef(0)
   const previewRef = useRef(onPreview)
+  const openedDirRef = useRef(status.dir)
   previewRef.current = onPreview
 
   useEffect(() => { setBaseRef(initialBaseRef) }, [initialBaseRef])
   useEffect(() => { setTargetRef(initialTargetRef) }, [initialTargetRef])
   useEffect(() => { setMode(initialMode) }, [initialMode])
+
+  // 切换仓库后 initial 引用仍是旧仓库的分支/哈希，直接对比会拿旧引用请求新仓库，
+  // 产生过期预览甚至错误差异；重置为新仓库的当前分支并清掉旧结果与预览，让用户重新选择。
+  useEffect(() => {
+    if (openedDirRef.current === status.dir) return
+    openedDirRef.current = status.dir
+    const fallbackBase = status.branch || (status.headSha ? status.headSha.slice(0, 8) : '')
+    const fallbackTarget = refs.localBranches.find(branch => branch.name !== fallbackBase)?.name || ''
+    setState({ loading: false })
+    setSelectedFile('')
+    setFileQuery('')
+    previewRef.current(undefined)
+    setBaseRef(fallbackBase)
+    setTargetRef(fallbackTarget)
+    setMode('three-dot')
+  }, [status.dir, status.branch, status.headSha, refs.localBranches])
 
   const refOptions = useMemo(() => {
     const names = new Set<string>()
@@ -71,7 +89,7 @@ export function GitComparePane({
       void api.compareRefs!({ dir: status.dir, baseRef: left, targetRef: right, mode }).then(result => {
         if (id !== sequence.current) return
         if (!result.ok) {
-          setState({ loading: false, error: result.error })
+          setState({ loading: false, error: result.error, retryable: true })
           previewRef.current(undefined)
           return
         }
@@ -88,13 +106,13 @@ export function GitComparePane({
         } : undefined)
       }).catch(error => {
         if (id === sequence.current) {
-          setState({ loading: false, error: String(error) })
+          setState({ loading: false, error: String(error), retryable: true })
           previewRef.current(undefined)
         }
       })
     }, 120)
     return () => { window.clearTimeout(timer); sequence.current++ }
-  }, [api, status.dir, baseRef, targetRef, mode])
+  }, [api, status.dir, baseRef, targetRef, mode, retryNonce])
 
   const filteredFiles = useMemo(() => {
     const files = state.data?.files ?? []
@@ -158,17 +176,23 @@ export function GitComparePane({
   return <div className="gw-pane gw-compare-pane" aria-label="双引用对比">
     <div className="gw-compare-bar">
       <span className="gw-badge">对比</span>
-      <GitTooltip title="对比基准 (Base)" desc="选择或输入作为基准的分支名、标签或提交哈希">
-        <input className="gw-input gw-mono gw-compare-input" list={listId} aria-label="对比基准引用"
-          placeholder="基准分支 / Commit SHA…" value={baseRef} onChange={event => setBaseRef(event.target.value)} />
-      </GitTooltip>
+      <div className="gw-compare-ref">
+        <span className="gw-compare-tag">基准</span>
+        <GitTooltip title="对比基准 (Base)" desc="选择或输入作为基准的分支名、标签或提交哈希">
+          <input className="gw-input gw-mono gw-compare-input" list={listId} aria-label="对比基准引用"
+            placeholder="基准分支 / Commit SHA…" value={baseRef} onChange={event => setBaseRef(event.target.value)} />
+        </GitTooltip>
+      </div>
       <GitTooltip title="互换对比方向" desc="对调基准与目标引用，切换查看反向差异">
-        <button type="button" className="gw-btn gw-btn-sm gw-btn-ghost" aria-label="互换对比方向" onClick={swapRefs}><ArrowLeftRight size={14} /></button>
+        <button type="button" className="gw-btn gw-btn-sm gw-btn-ghost gw-compare-swap" aria-label="互换对比方向" onClick={swapRefs}><ArrowLeftRight size={14} /></button>
       </GitTooltip>
-      <GitTooltip title="对比目标 (Target)" desc="选择或输入要检视改动的目标分支名、标签或提交哈希">
-        <input className="gw-input gw-mono gw-compare-input" list={listId} aria-label="对比目标引用"
-          placeholder="目标分支 / Commit SHA…" value={targetRef} onChange={event => setTargetRef(event.target.value)} />
-      </GitTooltip>
+      <div className="gw-compare-ref">
+        <span className="gw-compare-tag">目标</span>
+        <GitTooltip title="对比目标 (Target)" desc="选择或输入要检视改动的目标分支名、标签或提交哈希">
+          <input className="gw-input gw-mono gw-compare-input" list={listId} aria-label="对比目标引用"
+            placeholder="目标分支 / Commit SHA…" value={targetRef} onChange={event => setTargetRef(event.target.value)} />
+        </GitTooltip>
+      </div>
       <datalist id={listId}>
         {refOptions.map(option => <option key={option} value={option} />)}
       </datalist>
@@ -199,14 +223,18 @@ export function GitComparePane({
           <span className="del">−{data.totalDeletions}</span>
         </span>
         <span className="gw-faint">目标领先 {data.aheadCount} · 基准领先 {data.behindCount}</span>
+        {data.mergeBaseSha && <span className="gw-faint">共同祖先 <code className="gw-mono">{data.mergeBaseSha.slice(0, 7)}</code></span>}
         {data.truncatedFiles && <span className="gw-faint">（仅展示前 1000 个文件）</span>}
       </>}
       <div className="gw-spacer" />
       <input className="gw-input gw-compare-filter" type="search" aria-label="筛选对比文件" placeholder="筛选文件路径…"
         value={fileQuery} onChange={event => setFileQuery(event.target.value)} />
     </div>
-    {state.loading ? <div className="gw-empty" role="status">正在计算差异文件清单…</div>
-      : state.error ? <div className="gw-empty" role="alert">{state.error}</div>
+    {state.loading ? <div className="gw-empty gw-log-state" role="status"><span className="gw-log-spin" aria-hidden="true" />正在计算差异文件清单…</div>
+      : state.error ? <div className="gw-empty gw-log-state is-error" role="alert">
+        {state.error}
+        {state.retryable && <button className="gw-btn gw-btn-sm" onClick={() => setRetryNonce(value => value + 1)}>重试</button>}
+      </div>
         : <GitFileList files={filteredFiles} label="对比改动文件" emptyText={fileQuery.trim() ? '没有匹配的改动文件' : '两处引用之间没有文件差异'}
           busy={actions.busy} selectedPaths={selectedFile ? [selectedFile] : []}
           onPreview={previewFile} menuItems={fileMenu} onCopy={paths => void copyGitText(paths.join('\n'), '相对路径')} />}

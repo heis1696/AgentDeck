@@ -11,17 +11,18 @@ export function reviewKey(item: GitIntegrationWorktreeItem) {
 }
 
 export function useRepoRefs(api: GitUiBridge, status?: GitWorkbenchStatus) {
-  const [refs, setRefs] = useState<GitRefsData>()
+  const [loaded, setLoaded] = useState<{ status: GitWorkbenchStatus; data: GitRefsData }>()
+  const refs = loaded?.status === status ? loaded?.data : undefined
   useEffect(() => {
-    if (!status || typeof api.refs !== 'function') { setRefs(undefined); return }
+    if (!status || typeof api.refs !== 'function') { setLoaded(undefined); return }
     let valid = true
-    async function load(dir: string) {
+    async function load(snapshot: GitWorkbenchStatus) {
       try {
-        const result = await api.refs(dir)
-        if (valid) setRefs(result.ok ? result.data : undefined)
-      } catch { if (valid) setRefs(undefined) }
+        const result = await api.refs(snapshot.repoDir)
+        if (valid) setLoaded(result.ok ? { status: snapshot, data: result.data } : undefined)
+      } catch { if (valid) setLoaded(undefined) }
     }
-    void load(status.repoDir)
+    void load(status)
     return () => { valid = false }
   }, [api, status])
   return {
@@ -61,7 +62,14 @@ export function GitRepoSidebar({ status, items, active, onReview, onCompareWithC
   const { api, run, confirm } = actions
   const disabled = actions.busy || status?.ownership !== 'writable-main'
   const head = { dir: status?.dir || '', ...expectedRevision(status) }
-  const { localBranches, remoteBranches, tags, stashes } = refs
+  const [query, setQuery] = useState('')
+  const keyword = query.trim().toLowerCase()
+  const matches = (value: string) => value.toLowerCase().includes(keyword)
+  const localBranches = refs.localBranches.filter(branch => matches(branch.name))
+  const remoteBranches = refs.remoteBranches.filter(branch => matches(branch.name))
+  const tags = refs.tags.filter(tag => matches(tag.name))
+  const stashes = refs.stashes.filter(stash => matches(`${stash.ref} ${stash.message}`))
+  const tasks = items.filter(item => matches(`${item.taskTitle} ${item.issueIdentifier ?? ''} ${item.taskId} ${item.branch}`))
   async function checkout(name: string, createLocal?: string) {
     if (disabled || !await confirm('切换分支？', createLocal ? `基于 ${name} 创建并切换到本地跟踪分支 ${createLocal}。` : `切换到 ${name}。`, '切换')) return
     await run(() => api.branchOp({ ...head, op: 'checkout', name, createLocal }), { label: `正在切换到分支 ${createLocal || name}…` })
@@ -144,15 +152,20 @@ export function GitRepoSidebar({ status, items, active, onReview, onCompareWithC
   }
 
   return <aside className="gw-sidebar" style={{ width }} aria-label="仓库导航">
-    <Group title="AgentDeck 联动" desc="当前仓库关联的 Agent 任务与待合入集成分支" count={items.length} icon={Layers} iconClass="cat-agent" empty="暂无关联任务" defaultOpen={hasUrgentIntegrations}>
-      {items.map(item => {
+    <input className="gw-input gw-nav-filter" type="search" aria-label="筛选仓库导航" placeholder="筛选任务、分支、标签…" value={query}
+      onChange={event => setQuery(event.target.value)} onKeyDown={event => { if (event.key === 'Escape' && query) { event.stopPropagation(); setQuery('') } }} />
+    {keyword && !(tasks.length || localBranches.length || remoteBranches.length || tags.length || stashes.length) &&
+      <button className="gw-btn gw-btn-ghost" onClick={() => setQuery('')}>无匹配结果 · 清空筛选</button>}
+    <Group title="AgentDeck 联动" desc="当前仓库关联的全部任务分支和工作树，包含只读项目" count={tasks.length} icon={Layers} iconClass="cat-agent" empty={keyword ? '无匹配任务' : '暂无关联任务'} defaultOpen={hasUrgentIntegrations || !!keyword}>
+      {tasks.map(item => {
         const running = item.taskStatus === 'running' || !!status?.activeTasks.some(task => task.taskId === item.taskId)
-        return <button key={reviewKey(item)} className={`gw-tree-item${active === item ? ' active' : ''}`} aria-pressed={active === item}
-          onClick={() => onReview(item)} onContextMenu={event => open(event, integrationMenu(item, running))} title={`${item.taskTitle} · ${item.branch}`}>
+        const conflict = item.preflight === 'conflict' || !!item.conflictFiles?.length
+        return <button key={reviewKey(item)} className={`gw-tree-item gw-task-branch${active === item ? ' active' : ''}`} aria-pressed={active === item}
+          onClick={() => onReview(item)} onContextMenu={event => open(event, integrationMenu(item, running))} title={`${item.taskTitle} · ${item.branch} → ${item.targetBranch} · ${item.aheadCount} 个独有提交`}>
           <span className="gw-clip">{item.issueIdentifier || item.issueId || item.taskId} {item.taskTitle}</span>
-          {item.needsMerge && <span className="gw-pill gw-pill-warn">待合入</span>}
-          {!!(item.conflictFiles?.length || item.mode === 'fallback_conflict') && <span className="gw-pill gw-pill-err">冲突</span>}
+          {conflict ? <span className="gw-pill gw-pill-err">冲突</span> : item.needsMerge && <span className="gw-pill gw-pill-warn">{item.preflight === 'identical' ? '历史待确认' : '待合入'}</span>}
           {running && <span className="gw-pill gw-pill-run">运行中</span>}
+          <span className="gw-task-route gw-clip">{item.branch || 'HEAD'} → {item.targetBranch || 'HEAD'}</span>
         </button>
       })}
     </Group>

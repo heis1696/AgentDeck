@@ -125,9 +125,9 @@ export interface TaskSuspendedState {
 }
 
 /** Backends shipped by the main process. Keep string compatibility at IPC boundaries. */
-export type BackendId = 'zcode' | 'claude' | 'codex' | 'opencode' | 'dsh' | 'agy'
-export const BACKEND_IDS: readonly BackendId[] = ['zcode', 'claude', 'codex', 'opencode', 'dsh', 'agy']
-export const NATIVE_FORK_BACKENDS: readonly BackendId[] = ['claude', 'codex', 'zcode', 'opencode']
+export type BackendId = 'zcode' | 'claude' | 'codex' | 'opencode' | 'dsh' | 'agy' | 'pi' | 'workbuddy'
+export const BACKEND_IDS: readonly BackendId[] = ['zcode', 'claude', 'codex', 'opencode', 'dsh', 'agy', 'pi', 'workbuddy']
+export const NATIVE_FORK_BACKENDS: readonly BackendId[] = ['claude', 'codex', 'zcode', 'opencode', 'pi', 'workbuddy']
 export function backendSupportsNativeFork(backend: string | undefined): boolean {
   return typeof backend === 'string' && (NATIVE_FORK_BACKENDS as readonly string[]).includes(backend)
 }
@@ -400,18 +400,104 @@ export interface Comment {
   createdAt: number
 }
 
+export type AutomationKind = 'playbook' | 'patrol'
+
+/** 工程剧本内嵌变量定义（提示词中用 {{key}} 占位，启动台句子式参数就地修改） */
+export interface PlaybookVariable {
+  key: string
+  label: string
+  defaultValue?: string
+  placeholder?: string
+  options?: string[]
+  required?: boolean
+}
+
+/** 智能值班调度规则 */
+export type PatrolSchedule =
+  | { mode: 'interval'; minutes: number }
+  | { mode: 'daily'; hour: number; minute: number }
+  | { mode: 'weekdays'; hour: number; minute: number }
+
+/** 智能值班变动门控：无变更零 Token 跳过 */
+export type PatrolChangeGate = 'always' | 'git_new_commit' | 'git_dirty_or_commit'
+
+/** 自动化产出降噪模式 */
+export type AutomationOutputMode = 'always_issue' | 'issue_on_alert' | 'log_only'
+
+/** 订阅配额熔断保护档位 */
+export type AutomationQuotaGuard = 'off' | 'tier2' | 'tier3'
+
+export type AutomationRunStatus =
+  | 'running'
+  | 'ok'
+  | 'alert'
+  | 'failed'
+  | 'skipped_no_change'
+  | 'skipped_quota_low'
+
+/** 自动化单次运行记录（落盘 automations/runs/<automationId>.jsonl，支撑历史刻度回放） */
+export interface AutomationRunRecord {
+  id: string
+  automationId: string
+  automationName?: string
+  startedAt: number
+  finishedAt?: number
+  status: AutomationRunStatus
+  trigger: 'schedule' | 'manual' | 'playbook'
+  workdir: string
+  taskId?: string
+  issueId?: string
+  issueIdentifier?: string
+  gitFingerprint?: string
+  gitNote?: string
+  quotaNote?: string
+  summary: string
+  error?: string
+}
+
+/** 智能值班「预演下一次（Dry-Run）」结果（零 Token 预检工作区/Git/配额） */
+export interface AutomationDryRunResult {
+  ok: boolean
+  automationId: string
+  wouldRun: boolean
+  stopAt: 'none' | 'disabled' | 'workdir' | 'git_gate' | 'quota_guard'
+  gitFingerprint?: string
+  gitNote: string
+  quotaNote: string
+  agentNote: string
+  expectedOutput: AutomationOutputMode
+  summary: string
+}
+
 export interface Automation {
   id: string
+  /** 自动化类型：playbook = 一键工程剧本；patrol = 智能后台值班（旧数据缺省视作 patrol） */
+  kind?: AutomationKind
   name: string
+  description?: string
   prompt: string
   workdir: string
   agentId?: string
+  thinking?: AgentThinking
+  /** 剧本变量定义与收藏固定标记 */
+  variables?: PlaybookVariable[]
+  pinned?: boolean
+  /** 智能值班结构化日程（缺省按 scheduleMinutes 间隔） */
+  schedule?: PatrolSchedule
   scheduleMinutes: number
+  missedPolicy?: 'skip' | 'run_once'
+  changeGate?: PatrolChangeGate
+  quotaGuard?: AutomationQuotaGuard
+  outputMode?: AutomationOutputMode
   output: 'issue' | 'run_only'
   enabled: boolean
   createdAt: number
+  updatedAt?: number
   lastRunAt?: number
   nextRunAt?: number
+  lastStatus?: AutomationRunStatus
+  lastGitFingerprint?: string
+  lastSummary?: string
 }
 
 /** Runtime health snapshot exposed by the main process. A runtime maps to one
@@ -624,6 +710,10 @@ export interface Task {
   issueId?: string
   /** Run-only automation executions stay in task logs without creating an Issue. */
   suppressIssue?: boolean
+  /** 归属的自动化条目 ID（剧本或智能值班） */
+  automationId?: string
+  /** 归属的自动化运行记录 ID（终态回写与异常升格 Issue 关联） */
+  automationRunId?: string
   meetingId?: string
   meetingTaskRole?: 'container' | 'member' | 'investigation'
   terminatedRunId?: string
@@ -879,6 +969,33 @@ export interface ToolEditMeta {
 
 /** AgentDeck MCP 协议动作事件的 `TaskEvent.type` 标识（附在 `kind: 'status'` 持久化事件上，供渲染层卡片化） */
 export const PROTOCOL_ACTION_EVENT_TYPE = 'agentdeck.action' as const
+
+/** 编排层向父会话回灌结果开启新逻辑回合的结构化边界事件标识（附在 `kind: 'status'` 持久化事件上，供 TurnTimeline 精准切分回合） */
+export const FEEDBACK_BOUNDARY_EVENT_TYPE = 'agentdeck.feedback' as const
+
+export type FeedbackBoundaryChannel =
+  | 'delegate'
+  | 'delegate_early_fail'
+  | 'delegate_budget_tail'
+  | 'delegate_reject'
+  | 'delegate_policy_reject'
+  | 'council'
+  | 'consult'
+  | 'investigate'
+  | 'investigate_notice'
+
+export interface FeedbackBoundaryEventData {
+  feedbackId?: string
+  channel: FeedbackBoundaryChannel
+  boundary: 'turn-start'
+}
+
+/** 判断一条任务事件是否为结构化回灌回合边界事件（与历史中文正则双轨兼容） */
+export function isFeedbackBoundaryEvent(event: Pick<TaskEvent, 'kind' | 'type' | 'data'>): boolean {
+  if (event.kind !== 'status' || event.type !== FEEDBACK_BOUNDARY_EVENT_TYPE) return false
+  const rec = taskEventDataRecord(event)
+  return rec?.boundary === 'turn-start'
+}
 
 /** MCP 结构化协作动作快照：主进程落盘于 `event.data.action`，渲染层按与 XML 相同的特殊卡片/芯片渲染 */
 export type ProtocolActionData =

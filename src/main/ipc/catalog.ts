@@ -2,6 +2,8 @@ import { ipcMain, dialog, app } from 'electron'
 import fs from 'node:fs'
 import { listZcodeModels } from '../backends/zcode-config'
 import { listAgyModels } from '../backends/agy'
+import { listPiModels } from '../backends/pi'
+import { listWorkbuddyModels } from '../backends/workbuddy'
 import { newAgentId, saveAgents } from '../agents'
 import { draftAgent, improveAgent, evaluateDraft } from '../agent-forge'
 import { parseAgentMarkdown, serializeAgentMarkdown } from '../agent-exchange'
@@ -11,7 +13,39 @@ import { isSystemAgent } from '../../shared/triage'
 import { TriageBroker } from '../thinking-triage'
 import { fetchPresetModels, newPresetId, savePresets } from '../presets'
 import { parseAgents, parseAutomationCreate, parseAutomationUpdate, parseBackendId, parseId, parsePresets, parseTriageAssess } from '../ipc-validation'
+import type { AgentThinking } from '../../shared/types'
 import type { IpcContext } from './context'
+
+type PlaybookRunInput = { workdir?: string; variables?: Record<string, string>; agentId?: string; thinking?: AgentThinking }
+
+function parsePlaybookRunInput(value: unknown): PlaybookRunInput | undefined {
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== 'object' || Array.isArray(value)) throw new Error('run-playbook 参数无效')
+  const rec = value as Record<string, unknown>
+  const result: PlaybookRunInput = {}
+  if (rec.workdir !== undefined) {
+    if (typeof rec.workdir !== 'string') throw new Error('workdir 必须是字符串')
+    result.workdir = rec.workdir
+  }
+  if (rec.variables !== undefined) {
+    if (!rec.variables || typeof rec.variables !== 'object' || Array.isArray(rec.variables)) throw new Error('variables 必须是对象')
+    const variables: Record<string, string> = {}
+    for (const [key, val] of Object.entries(rec.variables as Record<string, unknown>)) {
+      if (typeof val !== 'string') throw new Error(`variables.${key} 必须是字符串`)
+      variables[key] = val
+    }
+    result.variables = variables
+  }
+  if (rec.agentId !== undefined) {
+    if (typeof rec.agentId !== 'string') throw new Error('agentId 必须是字符串')
+    result.agentId = rec.agentId
+  }
+  if (rec.thinking !== undefined) {
+    if (typeof rec.thinking !== 'string' || !['off', 'low', 'medium', 'high', 'xhigh', 'max', 'auto'].includes(rec.thinking)) throw new Error('thinking 无效')
+    result.thinking = rec.thinking as AgentThinking
+  }
+  return result
+}
 
 export function registerCatalogIpc(ctx: IpcContext) {
   ipcMain.handle('automations:list', () => ctx.automationStore.list())
@@ -19,8 +53,38 @@ export function registerCatalogIpc(ctx: IpcContext) {
   ipcMain.handle('automations:update', (_e, id: unknown, patch: unknown) => ctx.automationStore.update(parseId(id, 'automationId'), parseAutomationUpdate(patch)))
   ipcMain.handle('automations:delete', (_e, id: unknown) => ({ ok: ctx.automationStore.remove(parseId(id, 'automationId')) }))
   ipcMain.handle('automations:run-now', (_e, id: unknown) => {
-    const task = ctx.runAutomation(parseId(id, 'automationId'))
-    return task ? { ok: true, task } : { ok: false, error: 'Automation is disabled or incomplete' }
+    const automationId = parseId(id, 'automationId')
+    const automation = ctx.automationStore.get(automationId)
+    if (automation?.kind === 'playbook' && ctx.runPlaybook) return ctx.runPlaybook(automationId, {})
+    const task = ctx.runAutomation(automationId)
+    const runs = ctx.listAutomationRuns?.(automationId, 10) ?? []
+    if (task) {
+      const run = runs.find((item) => item.taskId === task.id) ?? runs[0]
+      return run ? { ok: true, task, run } : { ok: true, task }
+    }
+    const latest = runs[0]
+    return latest
+      ? { ok: false, error: latest.summary || 'Automation is disabled or incomplete', run: latest }
+      : { ok: false, error: 'Automation is disabled or incomplete' }
+  })
+  ipcMain.handle('automations:runs', (_e, automationId: unknown, limit: unknown) => {
+    const id = automationId === undefined || automationId === null
+      ? undefined
+      : parseId(automationId, 'automationId')
+    const parsedLimit = typeof limit === 'number' && Number.isFinite(limit)
+      ? Math.max(1, Math.min(500, Math.round(limit)))
+      : 50
+    return ctx.listAutomationRuns ? ctx.listAutomationRuns(id, parsedLimit) : ctx.automationStore.listRuns(id, parsedLimit)
+  })
+  ipcMain.handle('automations:dry-run', async (_e, id: unknown) => {
+    const automationId = parseId(id, 'automationId')
+    if (!ctx.dryRunAutomation) throw new Error('自动化引擎未就绪')
+    return ctx.dryRunAutomation(automationId)
+  })
+  ipcMain.handle('automations:run-playbook', async (_e, id: unknown, input: unknown) => {
+    const automationId = parseId(id, 'automationId')
+    if (!ctx.runPlaybook) throw new Error('自动化引擎未就绪')
+    return ctx.runPlaybook(automationId, parsePlaybookRunInput(input))
   })
 
   ipcMain.handle('agents:list', () => ctx.agents)
@@ -85,7 +149,23 @@ export function registerCatalogIpc(ctx: IpcContext) {
       const catalog = await listAgyModels()
       if (catalog.models.length) return { backend: id, source: 'catalog', models: catalog.models }
     }
-    const common: Record<string, string[]> = { claude: ['sonnet', 'opus', 'haiku'], codex: ['gpt-5.5', 'gpt-5.2-codex'], opencode: [], dsh: [], agy: [] }
+    if (id === 'pi') {
+      const catalog = await listPiModels()
+      if (catalog.models.length) return { backend: id, source: 'catalog', models: catalog.models }
+    }
+    if (id === 'workbuddy') {
+      const catalog = await listWorkbuddyModels()
+      if (catalog.models.length) return { backend: id, source: 'catalog', models: catalog.models }
+    }
+    const common: Record<string, string[]> = {
+      claude: ['sonnet', 'opus', 'haiku'],
+      codex: ['gpt-5.5', 'gpt-5.2-codex'],
+      opencode: [],
+      dsh: [],
+      agy: [],
+      pi: [],
+      workbuddy: ['default-model', 'fast-model', 'balanced-model', 'primary-model', 'deep-model']
+    }
     return { backend: id, source: 'freeform', models: common[id] ?? [] }
   })
   // 锻造师·生成：一句描述 → 草稿或澄清问题（answers 提供即强制出稿；失败走 {ok:false,error}，不抛异常）

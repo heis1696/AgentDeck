@@ -9,7 +9,7 @@ import type { TaskRunner } from '../runner'
 import type { TaskStore } from '../store'
 import type { CreateTaskInput } from '../task-service'
 import type { AgentBackend } from '../backends/types'
-import type { AppSettings, RunTrigger, Task } from '../../shared/types'
+import type { AgentThinking, AppSettings, AutomationDryRunResult, AutomationRunRecord, RunTrigger, Task } from '../../shared/types'
 import type { SidecarManager } from '../sidecar'
 import type { HotUpdater } from '../hot/updater'
 import type { TriageBroker } from '../thinking-triage'
@@ -21,6 +21,8 @@ import type { InnerCouncilService } from '../inner-council'
 import type { ConsultService } from '../consult-service'
 import type { FamilyNoteStore } from '../family-notes'
 import type { GitWorkbenchService } from '../git-ui'
+import type { PreviewStaticServer } from '../preview-server'
+import type { DevServerManager } from '../dev-server-manager'
 
 export type { CreateTaskInput } from '../task-service'
 
@@ -60,10 +62,14 @@ export interface IpcContext {
   /** Optional family-notes store (family-notes:* IPC；轻量 IPC fixture 可省略) */
   readonly familyNoteStore?: FamilyNoteStore
   readonly gitWorkbench?: GitWorkbenchService
+  readonly previewServer?: PreviewStaticServer
+  readonly devServerManager?: DevServerManager
   /** 记录用户通过原生目录选择框（dialog:pick-dir）显式授权的工作区路径，供 Git 工作台免重复确认访问 */
   readonly rememberPickedWorkspace?: (dir: string) => void | Promise<void>
   /** 家族备注库物理回收后的删除广播（tasks:delete/retention 清空家族时触发） */
   readonly onFamilyNotesDeleted?: (familyId: string) => void
+  /** 非 Git / 只读 / 不可写工作区的托管报告副本兜底目录（userData/reports，供删单回收） */
+  readonly fallbackReportsDir?: string
   /** 免安装热更（updates:* IPC 背后的状态机） */
   readonly updates: HotUpdater
   get agents(): Agent[]
@@ -72,5 +78,8 @@ export interface IpcContext {
   set presets(value: ApiPreset[])
   createTask: (input: CreateTaskInput, trigger?: RunTrigger) => Task
   runAutomation: (id: string) => Task | null
+  listAutomationRuns?: (automationId?: string, limit?: number) => AutomationRunRecord[]
+  dryRunAutomation?: (id: string) => Promise<AutomationDryRunResult>
+  runPlaybook?: (id: string, input?: { workdir?: string; variables?: Record<string, string>; agentId?: string; thinking?: AgentThinking }) => Promise<{ ok: boolean; error?: string; task?: Task; run?: AutomationRunRecord }>
   publishIssueUpdate: (task: Task | null) => void
 }

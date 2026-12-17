@@ -4,6 +4,56 @@
 
 ## [Unreleased]
 
+## [0.44.0] - 2026-12-17
+
+### 新增
+
+- **桌面级全类型文件预览、离线沙箱编译与前端工程 Dev Server 托管**（`src/main/preview-server.ts`、`dev-server-manager.ts`、`workspace-listing.ts`、`ipc/workspace.ts`、`src/shared/preview.ts`、`src/renderer/src/ui/WorkspacePreview.tsx`、`SideDock.tsx`、`src/renderer/src/ui/preview/`）：
+  - **主进程隔离本地静态服务（`PreviewStaticServer`，零运行时 npm 依赖）**：绑定 `127.0.0.1:0`、按工作区分配 128-bit 令牌并经 `realpath` 双重 containment 防逃逸；支持 `HTTP Range (206 Partial Content)` 字节流分片直出大视频/音频/PDF，支持 HTML 运行期 console/error 桥接、内存 LRU 沙箱托管与离线 React 18 UMD 运行时分发。
+  - **全类型渲染面板与右侧分屏体验升级**：统一落位右侧分屏（拖拽宽度上限放宽至约 72%），新增一键全屏展开与独立窗弹出；覆盖静态网页（桌面/平板/手机视口 + 运行报错条）、独立 `.jsx`/`.tsx` 与聊天代码块离线沙箱编译运行（渲染层懒加载 `sucrase`）、Markdown 阅读/源码双切与目录大纲、Chromium 原生 PDF 与音视频流式播放、CSV/TSV 交互表与 JSON/JSONL 折叠树、Office `.docx`/`.xlsx` 应用内安全渲染（懒加载 `mammoth` DOM 白名单清洗 + `read-excel-file` 多表筛选排序）、桌面级图片灯箱（缩放/平移/旋转/底色切换/上下张）以及未知二进制文件信息卡。
+  - **前端工程 Dev Server 托管（`DevServerManager`）**：自动探测 `package.json` 脚本、显式确认后启动、实时日志流与 `localhost` 端口自动嗅探、应用退出自动清理进程树；新增 `smoke:preview-server` 与 `smoke:desktop-preview-ui` 回归并纳入 `smoke:chat`。
+
+### 变更
+
+- **三通道壳基座刷新（v0.34.0 → v0.44.0）**：同步重打并部署三通道全量产物（`renderer` + `payload` + `shell` 便携包 `agentdeck-0.44.0-portable-win-x64.zip`），基座内置 `0.35.0`–`0.44.0` 全部主进程与渲染层增量。
+
+## [0.43.0] - 2026-12-16
+
+### 新增
+
+- **Git 工作台与多仓审查**。从仓库工具栏或多仓总览直接定位待合入任务，查看源分支、目标分支、独有提交和文件差异。隔离预检区分冲突、内容相同但历史未合入，以及无法可靠判断的情况。
+- **变更与历史阅读**。支持按路径筛选文件、仅暂存筛选结果、键盘浏览提交历史和双引用比较。窄窗口可收起仓库导航，提交区和差异工具栏按可用宽度调整布局。
+
+### 修复
+
+- **Git 操作安全**。切换仓库后丢弃过期审查结果，登录重试和自动拉取后重新核对推送目标。统一待合入计数与详情，隐藏已删除的旧分支和已合入的干净分支。
+
+- **ZCode 的工具事件没有被回合看门狗按工具配对**（`src/main/execution/execution-kernel.ts`）：ZCode 适配器发出的工具事件带的是 `toolCallId`，其余后端是 `toolId`，而看门狗只认后者，于是 ZCode 的工具一律落入匿名计数——同一工具重复出现 started 只配到一个结果时，工具在途宽限就退不掉，回合之后的空转要等放宽后的上限才判停。现在两种字段都认。`smoke-long-running-timeout`（此前没有脚本入口，现挂进 `smoke:all`）新增 ZCode 形状的回归。
+
+## [0.42.0] - 2026-12-16
+
+### 新增
+
+- **接入 Pi 与 WorkBuddy Code CLI 后端全链路**（`src/main/backends/pi.ts`、`workbuddy.ts`、`mcp-injection.ts`、`src/shared/types.ts`、`thinking.ts`、`context-usage.ts`、`src/main/runtime.ts`、`agents.ts`、`ipc/catalog.ts`、`src/renderer/src/components/agents/`、`extensions/`）：
+  - **Pi Agent CLI（`@earendil-works/pi-coding-agent`）**：长驻 `--mode rpc` 双向 JSONL 适配器（严格 LF 分帧、Windows `pi.cmd` + `pi-launcher.js` 定位、逐回合思考深度切换、`--extension` 隔离注入 MCP 与 API 预设、原生 `resume`/`--fork`/`compact` 与上下文占用监测）。
+  - **腾讯 WorkBuddy Code（`@tencent-ai/codebuddy-code`）**：一次性 `stream-json` 适配器（支持 `codebuddy`/`workbuddy`/`cbc` 定位与多源模型目录、`--effort` / `--settings` 思考控制、`--mcp-config` 隔离注入、子代理流过滤与原生 `resume`/`--fork-session`/`/compact`）。
+  - 同步补齐能力资产矩阵 8 后端展示、Agent 设计工作台 2×4 网格，并新增确定性离线冒烟 `smoke:pi` / `smoke:workbuddy` 纳入 `smoke:all`。
+- **自动化 Deck v2、能力资产中心（Capability Hub v2）与 Agent 会话级 MCP 注入**（`src/main/automation-engine.ts`、`cli-scanner.ts`、`backends/mcp-injection.ts`、`src/renderer/src/components/automation/`、`extensions/`、`agents/AgentStudio.tsx`）：
+  - 自动化升级为单画布 Automation Deck v2（任务剧本启动台 + 可回放 5 节点智能值班管线），补齐 `AutomationEngine`（Cron/日程计算、`{{var}}` 模板插值、Git 变动门控、配额熔断、零消耗预演与 JSONL 运行史）。
+  - 扩展升级为能力资产中心 Capability Hub v2：跨 CLI 装配矩阵、按需详情抽屉、`skills.sh` 在线搜索与一键安装、本机 CLI 反向扫描纳管、MCP JSON 导入与脱敏连通性探测、独立扩展源抽屉与收拢式 CLI 高级管理。
+  - 打通 Phase 2 会话级 MCP 运行时注入（`Agent.attachedMcpServers` → `runner.ts` 同步解析 → `claude` / `agy` / `codex` / `pi` / `workbuddy` 按会话隔离注入，含保留名防护与 Bearer 环境变量隔离）及 `AgentStudio` 装配联动；新增 `smoke:session-mcp` 等全套回归。
+- **统一回灌管线、外层动作闭环与断链安全恢复**（`src/main/execution/feedback-budget.ts`、`feedback-store.ts`、`feedback-pipeline.ts`、`turn-coordinator.ts`、`src/main/delegate.ts`、`runner.ts`）：新增结构化 `agentdeck.feedback` 边界事件与四类回灌无损落盘（泛化 `agentdeck_read_report(seq | reportId)`、8k/12k 硬顶、公平升级与自动拆批）；引入纯 Node `turn-coordinator` 统一外层闭环（`investigate` → `consult` → `council` → `delegate` 零孤儿单）、`ask_user` 受理期双向互斥与 `sendTurn` 断链单次安全恢复，新增 4 套 `smoke-feedback-*` 专项回归。
+- **对话工作台升级与应用内网页、代码和图片预览**（`src/main/web-preview.ts`、`src/renderer/src/components/task/TaskComposer.tsx`、`TurnTimeline.tsx`、`FilesPane.tsx`、`ChatResources.tsx`、`src/renderer/src/ui/WorkspacePreview.tsx`）：全面换代任务详情聊天消息流与输入区，支持应用内网页浏览及文件/代码/图片分屏预览；新增 `smoke:chat` 回归集。
+- **普通领队只读调查子单公开展示与同回合多项并行**（`src/main/execution/child-wait.ts`、`delegate.ts`、`TurnTimeline.tsx`）：普通领队发起的只读调查自动投影 Issue 并在看板、子单列表、命令面板与执行拓扑透明展示（会议内部调查保持隔离）；支持同回合批量建单与单次并行等待（`runInvestigateBatch`）及审查回灌后继续派单。
+
+### 变更
+
+- **提示词与 MCP 工具指引精简**（`src/main/prompts/`、`src/main/mcp-delegation-server.ts`）：优化锻造师、分诊师与 Git 助手提示词并保留自定义技能；精简 MCP 工具说明并统一角色权限、追问与接力指引。
+
+### 修复
+
+- **家族备注上限升级与超长硬拒写**（`src/shared/family.ts`、`src/main/family-notes.ts`、`mcp-delegation-server.ts`、`prompts/host.ts`）：单条上限提升至 2000 字、总注入上限提升至 8000 字；`add`/`update` 超长返回 `invalid-input` 与实际/上限字数及拆条指引，杜绝静默截断。
+
 ## [0.41.0] - 2026-12-16
 
 ### 新增
@@ -15,7 +65,6 @@
 
 ### 修复
 
-- **ZCode 的工具事件没有被回合看门狗按工具配对**（`src/main/execution/execution-kernel.ts`）：ZCode 适配器发出的工具事件带的是 `toolCallId`，其余后端是 `toolId`，而看门狗只认后者，于是 ZCode 的工具一律落入匿名计数——同一工具重复出现 started 只配到一个结果时，工具在途宽限就退不掉，回合之后的空转要等放宽后的上限才判停。现在两种字段都认。`smoke-long-running-timeout`（此前没有脚本入口，现挂进 `smoke:all`）新增 ZCode 形状的回归。
 - **修复 Git 工作台分支胶囊计数重叠**（`GitWorkbenchView.tsx`、`git-workbench.css`）：优化分支胶囊同步计数排布，避免窄宽下计数重叠。
 - **只读调查/审码超过 10 分钟被静默丢弃**：`agentdeck_investigate` 的等待此前写死 10 分钟，到期把「调查任务超时」当报告回灌并让领队继续，调查子单却不取消、照常跑完，结果再无通道送回领队（现场：审码判官 13 分 46 秒出完整审查，领队已被唤醒并自查收场）。现在等子任务统一走 `src/main/execution/child-wait.ts`：不设固定时限，子单在推进就一直等；触顶（4 小时，与 CLI 后台任务等待同源）如实告知「尚未完成」且不取消子单。调查处理器回执带类型（`report` / `failed` / `pending`），时间线只有真拿到报告才写「调查结果已回灌」；等待期间领队挂起为「调查中」并让出调度槽，按心跳把「仍在等」落到时间线；等待结束后才出结果的调查随领队下一条消息整篇补送（迟到回灌，只送一次）。调查子单新增 `investigation` 标记用于识别，委派循环的两处等待同迁到该原语。新增 `smoke-meeting-investigate` 对生产调查处理器的直接覆盖。委派预算收尾只确认本轮真正回灌的子单（触顶时仍在跑的保留未送达标记）；重试退避中的失败不算终局；报告与队员名进入领队提示词前转义协议字面量。
 - **一直在出活的长回合被「等待回合结束超时（30 分钟）」掐断**：zcode 适配器的回合裁决上限按 send 起算的总时长计，一个持续产出事件超过 30 分钟的回合会被从中间掐断。现改为按「静默」判停——回合期间每条协议消息（含不发给界面的事件）都重置计时，静默满上限才裁决（后台回调回合同改），超时文案注明「无事件」；新回合起步时撤掉旧回合的静默计时，旧回合的迟到结果不再染指新回合。`smoke-zcode-protocol` 新增「持续吐事件的长回合」场景。

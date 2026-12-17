@@ -662,8 +662,8 @@ function RuntimeSection() {
       <section className="settings-card">
         <h3>执行后端 · ZCode / DeepSeek Harness 路径</h3>
         <p className="hint">
-          执行后端 = 实际执行任务的 CLI 程序（zcode、claude、codex、opencode、dsh）。zcode 与 dsh
-          不是标准 PATH 安装，需要在此指定路径；claude / codex / opencode 装在 PATH 上即可自动发现，无需配置，未安装也不影响 zcode 使用。
+          执行后端 = 实际执行任务的 CLI 程序（zcode、claude、codex、opencode、dsh、agy、pi、workbuddy）。zcode 与 dsh
+          不是标准 PATH 安装，需要在此指定路径；claude / codex / opencode / agy / pi / workbuddy 装在 PATH 或默认目录即可自动发现，无需配置，未安装也不影响其它后端使用。
         </p>
         <label className="field">
           <span>zcode.cjs 路径（留空 = 自动探测）</span>

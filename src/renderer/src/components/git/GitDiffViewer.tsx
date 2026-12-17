@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent } from 'react'
-import { ArrowDown, ArrowUp, ChevronDown, ChevronUp, Copy, History, WrapText } from 'lucide-react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent } from 'react'
+import { ArrowDown, ArrowUp, ChevronDown, ChevronUp, Copy, History, Search, WrapText } from 'lucide-react'
 import type { ThemedToken } from 'shiki'
 import { buildSideBySideDiff, splitDiffLines, type GitHunkAction, type GitUiDiffData, type SideBySideCellKind } from '../../../../shared/git-ui'
 import { ensureShikiLanguage, fileShikiLanguage, getSharedHighlighter } from '../../ui/shiki'
@@ -105,6 +105,7 @@ export function GitDiffViewer({
   const [block, setBlock] = useState(-1)
   const [selectedByHunk, setSelectedByHunk] = useState<Record<number, number[]>>({})
   const lastClicked = useRef<{ hunkIndex: number; lineIndex: number } | null>(null)
+  const pane = useRef<HTMLElement>(null)
   const input = useRef<HTMLInputElement>(null)
   const viewport = useRef<HTMLDivElement>(null)
   const diff = data?.diff || ''
@@ -142,29 +143,44 @@ export function GitDiffViewer({
 
   useEffect(() => {
     const focus = (event: KeyboardEvent) => {
-      if (event.key !== '/' || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented ||
-        (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable]'))) return
-      event.preventDefault(); input.current?.focus(); input.current?.select()
+      const section = pane.current
+      const target = event.target
+      const field = input.current
+      if (event.key !== '/' || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented ||
+        !section || !field || field.disabled || section.closest('[hidden]')) return
+      if (target instanceof Element && target !== document.body && (
+        !(section.closest('.gw') ?? section).contains(target) || target.closest('input, textarea, select, [contenteditable]')
+      )) return
+      event.preventDefault()
+      field.focus()
+      field.select()
     }
     window.addEventListener('keydown', focus)
     return () => window.removeEventListener('keydown', focus)
   }, [])
-  useEffect(() => {
-    setHit(0); setBlock(-1); setLimit(800)
+  useLayoutEffect(() => {
     setSelectedByHunk({})
     lastClicked.current = null
-    if (viewport.current) viewport.current.scrollTop = 0
+  }, [data])
+  useLayoutEffect(() => {
+    setHit(0); setBlock(-1); setLimit(800)
+    if (viewport.current) { viewport.current.scrollTop = 0; viewport.current.scrollLeft = 0 }
   }, [data, split])
   useEffect(() => {
     if (anchor === undefined) return
     if (anchor >= limit) { setLimit(anchor + 100); return }
-    viewport.current?.querySelector(`[data-line="${anchor}"]`)?.scrollIntoView?.({ block: 'center', inline: 'nearest' })
+    const scroll = viewport.current
+    const row = scroll?.querySelector(`[data-line="${anchor}"]`)
+    if (!scroll || !row) return
+    const rect = row.getBoundingClientRect()
+    scroll.scrollTop += rect.top - scroll.getBoundingClientRect().top - (scroll.clientHeight - rect.height) / 2
   }, [anchor, limit, rows])
 
   function move(step: number) {
     if (matches.length) { setBlock(-1); setHit((hit + step + matches.length) % matches.length) }
   }
   function jump(step: number) {
+    if (!hunks.length) return
     setBlock((block < 0 ? (step > 0 ? 0 : hunks.length - 1) : (block + step + hunks.length) % hunks.length))
   }
   function toggleLine(hunkIndex: number, lineIndex: number, event: MouseEvent<HTMLButtonElement>) {
@@ -200,6 +216,7 @@ export function GitDiffViewer({
     })
   }
   function clearHunkSelection(hunkIndex: number) {
+    if (lastClicked.current?.hunkIndex === hunkIndex) lastClicked.current = null
     setSelectedByHunk(previous => {
       if (!previous[hunkIndex]) return previous
       const copy = { ...previous }
@@ -232,43 +249,59 @@ export function GitDiffViewer({
     return <>{!split && cell.text[0]}{tokens.map((token, index) => <span className="code-token" style={token.htmlStyle as CSSProperties} key={index}>{token.content}</span>)}</>
   }
 
-  return <section className="gw-diff gw-diff-pane" aria-label="差异对比">
+  const path = data?.file || ''
+  const separator = path.lastIndexOf('/')
+  const name = path.slice(separator + 1) || path
+  const directory = separator >= 0 ? path.slice(0, separator) : ''
+
+  return <section ref={pane} className="gw-diff gw-diff-pane gw-changes-diff" aria-label="差异对比">
     <div className="gw-row gw-diffbar gw-diff-bar gw-wrap">
-      <strong className="gw-clip gw-mono" title={data?.file}>{data?.file || '差异对比'}</strong>
-      {data && <span className="gw-stat-mini"><span className="gw-good add">+{data.additions}</span><span className="gw-danger del">−{data.deletions}</span></span>}
-      <div className="gw-row gw-end gw-segmented" role="group" aria-label="差异展示模式">
-        <GitTooltip title="左右分栏对比" desc={combined ? '合并冲突的多父提交差异仅支持统一内联格式' : '左侧旧版本、右侧新版本并排对照查看'}>
-          <button className={`gw-btn gw-btn-sm${split ? '' : ' gw-btn-ghost'}`} aria-pressed={split} data-selected={split} disabled={combined} onClick={() => setPreferSplit(true)}>左右分栏</button>
-        </GitTooltip>
-        <GitTooltip title="统一内联视图" desc="在同一列中逐行展示删除与新增的代码行">
-          <button className={`gw-btn gw-btn-sm${split ? ' gw-btn-ghost' : ''}`} aria-pressed={!split} data-selected={!split} onClick={() => setPreferSplit(false)}>统一内联</button>
-        </GitTooltip>
+      <div className="gw-changes-diff-file">
+        <div className="gw-changes-diff-path">
+          <strong className="gw-clip gw-mono" title={data?.file}>{name || '差异对比'}</strong>
+          {directory && <span className="gw-clip" title={directory}>{directory}</span>}
+        </div>
+        {data && <span className="gw-stat-mini" aria-label={`新增 ${data.additions} 行，删除 ${data.deletions} 行`}><span className="add">+{data.additions}</span><span className="del">−{data.deletions}</span></span>}
       </div>
-      <div className="gw-row gw-find">
-        <input className="gw-input" type="search" ref={input} aria-label="查找差异" placeholder="查找差异 /" value={query}
-          onChange={event => { setQuery(event.target.value); setHit(0); setBlock(-1) }}
-          onKeyDown={event => {
-            if (event.key === 'Enter' || event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-              event.preventDefault(); move(event.shiftKey || event.key === 'ArrowUp' ? -1 : 1)
-            }
-          }} />
-        {query && <span>{matches.length ? hit + 1 : 0}/{matches.length}</span>}
-        <button className="gw-btn gw-btn-sm gw-btn-ghost" title="上一匹配" disabled={!matches.length} onClick={() => move(-1)}><ChevronUp size={14} /></button>
-        <button className="gw-btn gw-btn-sm gw-btn-ghost" title="下一匹配" disabled={!matches.length} onClick={() => move(1)}><ChevronDown size={14} /></button>
-      </div>
-      <div className="gw-row">
-        <GitTooltip title="上一改动块" desc="跳转到上一个代码变更区域"><button className="gw-btn gw-btn-sm gw-btn-ghost" aria-label="上一改动" disabled={!hunks.length} onClick={() => jump(-1)}><ArrowUp size={14} /></button></GitTooltip>
-        <GitTooltip title="下一改动块" desc="跳转到下一个代码变更区域"><button className="gw-btn gw-btn-sm gw-btn-ghost" aria-label="下一改动" disabled={!hunks.length} onClick={() => jump(1)}><ArrowDown size={14} /></button></GitTooltip>
-        <GitTooltip title="自动换行" desc="切换长代码行是否折行显示"><button className="gw-btn gw-btn-sm gw-btn-ghost" aria-label="自动换行" aria-pressed={wrap} onClick={() => setWrap(!wrap)}><WrapText size={14} /></button></GitTooltip>
-        <GitTooltip title="复制差异补丁" desc="复制当前文件的原始 Diff 文本到剪贴板"><button className="gw-btn gw-btn-sm gw-btn-ghost" disabled={!diff} onClick={() => void copy()}><Copy size={14} />复制差异</button></GitTooltip>
-        {showBlameButton && <GitTooltip title="查看逐行追溯 (Blame)" desc="查看此文件每一行的最后修改提交、作者与时间">
-          <button type="button" className="gw-btn gw-btn-sm gw-btn-ghost" onClick={() => onOpenBlame?.()}><History size={14} />追溯</button>
-        </GitTooltip>}
+      <div className="gw-changes-diff-controls">
+        <div className="gw-row gw-segmented" role="group" aria-label="差异展示模式">
+          <GitTooltip title="左右分栏对比" desc={combined ? '合并冲突的多父提交差异仅支持统一内联格式' : '左侧旧版本、右侧新版本并排对照查看'}>
+            <button className={`gw-btn gw-btn-sm${split ? '' : ' gw-btn-ghost'}`} aria-pressed={split} data-selected={split} disabled={combined} onClick={() => setPreferSplit(true)}>左右分栏</button>
+          </GitTooltip>
+          <GitTooltip title="统一内联视图" desc="在同一列中逐行展示删除与新增的代码行">
+            <button className={`gw-btn gw-btn-sm${split ? ' gw-btn-ghost' : ''}`} aria-pressed={!split} data-selected={!split} onClick={() => setPreferSplit(false)}>统一内联</button>
+          </GitTooltip>
+        </div>
+        <div className="gw-row gw-find" role="search">
+          <Search size={14} aria-hidden="true" />
+          <input className="gw-input" type="search" ref={input} aria-label="查找差异" placeholder="查找差异 /" value={query} disabled={!rows.length}
+            onChange={event => { setQuery(event.target.value); setHit(0); setBlock(-1) }}
+            onKeyDown={event => {
+              if (event.nativeEvent.isComposing) return
+              if (event.key === 'Escape' && query) {
+                event.preventDefault(); event.stopPropagation(); setQuery(''); setHit(0); setBlock(-1)
+              } else if (event.key === 'Enter' || event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+                event.preventDefault(); move(event.shiftKey || event.key === 'ArrowUp' ? -1 : 1)
+              }
+            }} />
+          {query && <span role="status" className="gw-changes-match-count">{matches.length ? hit + 1 : 0}/{matches.length}</span>}
+          <button className="gw-btn gw-btn-sm gw-btn-ghost" title="上一匹配" disabled={!matches.length} onClick={() => move(-1)}><ChevronUp size={14} /></button>
+          <button className="gw-btn gw-btn-sm gw-btn-ghost" title="下一匹配" disabled={!matches.length} onClick={() => move(1)}><ChevronDown size={14} /></button>
+        </div>
+        <div className="gw-row gw-changes-diff-actions" role="group" aria-label="差异操作">
+          <GitTooltip title="上一改动块" desc="跳转到上一个代码变更区域"><button className="gw-btn gw-btn-sm gw-btn-ghost" aria-label="上一改动" disabled={!hunks.length} onClick={() => jump(-1)}><ArrowUp size={14} /></button></GitTooltip>
+          <GitTooltip title="下一改动块" desc="跳转到下一个代码变更区域"><button className="gw-btn gw-btn-sm gw-btn-ghost" aria-label="下一改动" disabled={!hunks.length} onClick={() => jump(1)}><ArrowDown size={14} /></button></GitTooltip>
+          <GitTooltip title="自动换行" desc="切换长代码行是否折行显示"><button className="gw-btn gw-btn-sm gw-btn-ghost" aria-label="自动换行" aria-pressed={wrap} onClick={() => setWrap(!wrap)}><WrapText size={14} /></button></GitTooltip>
+          <GitTooltip title="复制差异补丁" desc="复制当前文件的原始 Diff 文本到剪贴板"><button className="gw-btn gw-btn-sm gw-btn-ghost" disabled={!diff} onClick={() => void copy()}><Copy size={14} />复制差异</button></GitTooltip>
+          {showBlameButton && <GitTooltip title="查看逐行追溯 (Blame)" desc="查看此文件每一行的最后修改提交、作者与时间">
+            <button type="button" className="gw-btn gw-btn-sm gw-btn-ghost" onClick={() => onOpenBlame?.()}><History size={14} />追溯</button>
+          </GitTooltip>}
+        </div>
       </div>
     </div>
     {data?.truncated && <div role="status" className="gw-notice">差异内容过长已截断，仅显示前 256 KB。</div>}
     {data?.note && <div className="gw-note">{data.note}</div>}
-    <div ref={viewport} className="gw-scroll gw-code gw-diff-scroll" data-wrap={wrap}>
+    <div ref={viewport} className="gw-scroll gw-code gw-diff-scroll" data-wrap={wrap} tabIndex={rows.length ? 0 : undefined} role="region" aria-label="差异内容">
       {!data || data.binary || data.empty || !rows.length ? <div className="gw-empty">
         {hint || (!data ? '选择任意文件即可在此查看差异对比' : data.binary ? '二进制文件，无法显示文本差异'
           : data.empty && data.scope === 'unstaged' ? '无文本内容差异（可能是换行符 CRLF/LF 或文件权限变更，可直接暂存或丢弃）'
@@ -319,7 +352,7 @@ export function GitDiffViewer({
             })}
           </tr>)}
         </tbody></table>}
-      {rows.length > limit && <button onClick={() => setLimit(limit + 800)}>显示更多（剩余 {rows.length - limit} 行）</button>}
+      {rows.length > limit && <button type="button" className="gw-btn gw-btn-ghost gw-changes-diff-more" onClick={() => setLimit(previous => previous + 800)}>显示更多（剩余 {rows.length - limit} 行）</button>}
     </div>
   </section>
 }

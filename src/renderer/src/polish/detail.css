@@ -1650,7 +1650,7 @@ html:root :is(.detail-body, .result, .git-pane, .issue-timeline, .float-window)
   pointer-events: none;
 }
 .chat-search > * { pointer-events: auto; }
-.chat-search-trigger {
+.chat-search-trigger, .chat-open-trigger {
   height: 26px;
   width: auto;
   min-width: 28px;
@@ -1662,7 +1662,7 @@ html:root :is(.detail-body, .result, .git-pane, .issue-timeline, .float-window)
   color: var(--text-faint);
   transition: border-color var(--duration-quick) var(--ease-in-out), background var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out);
 }
-.chat-search-trigger:hover {
+.chat-search-trigger:hover, .chat-open-trigger:hover {
   border-color: var(--border-strong);
   background: var(--bg-hover);
   color: var(--text);

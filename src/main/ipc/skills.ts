@@ -2,9 +2,18 @@
 import { ipcMain } from 'electron'
 import os from 'node:os'
 import { deleteSkill, ensureSharedDir, importSkill, listSkills, readSkill, saveSkill } from '../skills'
-import { installSkill, resolveSkillTargets, skillSyncState, uninstallSkill } from '../skill-targets'
+import { installSkill, resolveAllSkillTargets, skillSyncState, uninstallSkill } from '../skill-targets'
+import { installOnlineSkill, searchOnlineSkills } from '../sources'
 import { assertKeys, optionalRawString, parseContent, parseId, record } from '../ipc-validation'
 import type { IpcContext } from './context'
+
+function parseBoundedInt(value: unknown, label: string, fallback: number, min: number, max: number): number {
+  if (value === undefined) return fallback
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
+    throw new Error(`${label} 必须是 ${min}-${max} 的整数`)
+  }
+  return value
+}
 
 export function registerSkillsIpc(ctx: IpcContext) {
   ipcMain.handle('skills:list', () => {
@@ -35,9 +44,36 @@ export function registerSkillsIpc(ctx: IpcContext) {
     const source = parseContent(sourcePath, 'sourcePath')
     return importSkill(ctx.sharedDir, source)
   })
+  ipcMain.handle('skills:search-online', (_e, query: unknown, limit: unknown, offset: unknown) => {
+    const rawQuery = optionalRawString(query, 'query') ?? ''
+    const parsedLimit = parseBoundedInt(limit, 'limit', 20, 1, 100)
+    const parsedOffset = parseBoundedInt(offset, 'offset', 0, 0, 100_000)
+    return searchOnlineSkills(rawQuery.trim().slice(0, 200), parsedLimit, parsedOffset)
+  })
+  ipcMain.handle('skills:install-online', (_e, entry: unknown) => {
+    const body = record(entry, '在线技能条目')
+    assertKeys(body, ['skillId', 'owner', 'repo'], '在线技能条目')
+    return installOnlineSkill(ctx.sharedDir, {
+      skillId: parseId(body.skillId, 'skillId'),
+      owner: parseId(body.owner, 'owner'),
+      repo: parseId(body.repo, 'repo')
+    })
+  })
+  ipcMain.handle('skills:open-external', async (_e, url: unknown) => {
+    const raw = parseContent(url, 'url')
+    let parsed: URL
+    try {
+      parsed = new URL(raw)
+    } catch {
+      throw new Error(`URL 非法: ${raw}`)
+    }
+    if (parsed.protocol !== 'https:') throw new Error('仅允许打开 https 链接')
+    const { shell } = await import('electron')
+    await shell.openExternal(parsed.toString())
+  })
   ipcMain.handle('skills:targets', () => {
     ensureSharedDir(ctx.sharedDir)
-    const targets = resolveSkillTargets(os.homedir())
+    const targets = resolveAllSkillTargets(os.homedir())
     const states: Record<string, Record<string, string>> = {}
     for (const skill of listSkills(ctx.sharedDir)) {
       states[skill.name] = Object.fromEntries(

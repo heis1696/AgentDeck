@@ -130,6 +130,26 @@ export const THINKING_PROTOCOLS: readonly ThinkingProtocol[] = [
     source: 'https://antigravity.google/docs/models'
   },
   {
+    id: 'pi-thinking',
+    label: 'Pi Agent CLI',
+    levels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+    canDisable: true,
+    defaultFor: ['pi'],
+    transport: true,
+    note: 'pi --thinking 与 RPC set_thinking_level 支持 off/minimal/low/medium/high/xhigh/max，按模型能力自动钳制',
+    source: '@earendil-works/pi-coding-agent 1.10.0 docs/rpc-commands.md（2026-12 实测）'
+  },
+  {
+    id: 'workbuddy-effort',
+    label: 'WorkBuddy Code',
+    levels: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+    canDisable: true,
+    defaultFor: ['workbuddy'],
+    transport: true,
+    note: 'codebuddy --effort 支持 minimal|low|medium|high|xhigh|max，关思考走 --settings alwaysThinkingEnabled=false',
+    source: '@tencent-ai/codebuddy-code 2.191.3 --help 与 headless 实测（2026-12）'
+  },
+  {
     id: 'deepseek',
     label: 'DeepSeek',
     levels: ['off', 'high', 'max'],

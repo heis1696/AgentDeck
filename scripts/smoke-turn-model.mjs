@@ -44,7 +44,7 @@ await build({
 })
 const { buildTurns, buildTurnTimeline } = await import(pathToFileURL(outfile).href)
 const { mergeTaskEvents } = await import(pathToFileURL(mergeOutfile).href)
-const { extractProtocolAction, extractMonitorEventData, PROTOCOL_ACTION_EVENT_TYPE } = await import(pathToFileURL(typesOutfile).href)
+const { extractProtocolAction, extractMonitorEventData, PROTOCOL_ACTION_EVENT_TYPE, FEEDBACK_BOUNDARY_EVENT_TYPE, isFeedbackBoundaryEvent } = await import(pathToFileURL(typesOutfile).href)
 const { filterWorkerExecutionEvents, resolveWorkerExecution } = await import(pathToFileURL(workerExecOutfile).href)
 const ok = (condition, label) => {
   console.log(`  ${condition ? '✓' : '✗'} ${label}`)
@@ -456,5 +456,37 @@ const runOnlyMemberEvents = filterWorkerExecutionEvents(meetingEvents, { runId: 
 ok(runOnlyMemberEvents.length === 2 && !runOnlyMemberEvents.some((e) => e.kind === 'monitor'), 'meeting run-only execution also excludes monitor event missing turnId')
 const resolvedMember = resolveWorkerExecution(meetingEvents, { runId: 'run-meet', turnId: 'turn-meet' })
 ok(resolvedMember.events.length === 2 && resolvedMember.missingAssociationCount === 1, 'resolveWorkerExecution keeps un-turnId monitor event isolated and counted as unattributed')
+
+// Batch 1 回灌边界契约：结构化 type='agentdeck.feedback' + 历史提前失败/调查未完成正则双轨切回合
+const feedbackBoundaryEvent = (seq, text, channel) => ({
+  seq, ts: seq, kind: 'status', type: FEEDBACK_BOUNDARY_EVENT_TYPE, text,
+  data: { channel, boundary: 'turn-start' }
+})
+ok(isFeedbackBoundaryEvent(feedbackBoundaryEvent(1, '任意自定义回灌文案', 'delegate_early_fail')), 'isFeedbackBoundaryEvent recognizes structured turn-start status events')
+ok(!isFeedbackBoundaryEvent(actionEvent(2, { kind: 'delegate', to: 'A', prompt: 'x' }, '⚡ 委派')), 'protocol action is never misclassified as a feedback boundary')
+
+const structuredFeedbackTurns = buildTurns([
+  event(1, 'user', '并行派两单'),
+  event(2, 'tool', 'mcp_agentdeck_agentdeck_dispatch_worker', { phase: 'started' }),
+  actionEvent(3, { kind: 'delegate', to: 'Fast', prompt: '快速单' }, '⚡ 委派 → Fast'),
+  event(4, 'tool', 'mcp_agentdeck_agentdeck_dispatch_worker', { phase: 'result', ok: true }),
+  feedbackBoundaryEvent(5, '自定义结构化回灌横幅（无中文正则关键词）', 'delegate_early_fail'),
+  event(6, 'tool', 'mcp_agentdeck_agentdeck_dispatch_worker', { phase: 'started' }),
+  event(7, 'tool', 'mcp_agentdeck_agentdeck_dispatch_worker', { phase: 'result', ok: true }),
+  event(8, 'final', '已改派修复')
+], 'x')
+ok(structuredFeedbackTurns.length === 2 && structuredFeedbackTurns[0].done === true && structuredFeedbackTurns[1].startedAt === 5, 'structured feedback boundary splits a silent round without relying on Chinese regex')
+ok(structuredFeedbackTurns[1].sysNotes.includes('自定义结构化回灌横幅（无中文正则关键词）'), 'structured feedback boundary text lands in next turn sysNotes')
+
+const legacyEarlyFailTurns = buildTurns([
+  event(1, 'user', '并行派两单'),
+  event(2, 'tool', 'mcp_agentdeck_agentdeck_dispatch_worker', { phase: 'started' }),
+  event(3, 'tool', 'mcp_agentdeck_agentdeck_dispatch_worker', { phase: 'result', ok: true }),
+  event(4, 'status', '⚡ 检测到 1 个派单失败，已先行回灌领队（另有 1 个派单尚未完成，继续等待）'),
+  event(5, 'final', '已先行处置失败单'),
+  event(6, 'status', '调查尚未完成：子单仍在运行，已如实告知领队'),
+  event(7, 'final', '继续等待调查结果')
+], 'x')
+ok(legacyEarlyFailTurns.length === 3 && legacyEarlyFailTurns[0].done === true && legacyEarlyFailTurns[1].done === true, 'legacy early-failure and incomplete-investigation banners split turns cleanly')
 
 if (!process.exitCode) console.log('\n✅ TURN MODEL SMOKE PASSED')

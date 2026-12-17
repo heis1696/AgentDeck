@@ -18,6 +18,7 @@ import { ensureShikiLanguage, fileShikiLanguage, getSharedHighlighter } from './
 
 export interface CodeViewerProps {
   file: string
+  initialLine?: number
   content?: string
   oldString?: string
   newString?: string
@@ -108,22 +109,23 @@ export const CodeViewer = memo(function CodeViewer(props: CodeViewerProps) {
   return <CodeSnapshot key={revision} {...props} />
 })
 
-function CodeSnapshot({ file, content, oldString, newString, truncated, additions, deletions, diff, diffNote, binary }: CodeViewerProps) {
+function CodeSnapshot({ file, initialLine, content, oldString, newString, truncated, additions, deletions, diff, diffNote, binary }: CodeViewerProps) {
   const [wrap, setWrap] = useState(false)
   const [query, setQuery] = useState('')
   const [matchIndex, setMatchIndex] = useState(0)
-  const [limit, setLimit] = useState(PAGE_SIZE)
+  const [limit, setLimit] = useState(() => initialLine && initialLine > 0 ? Math.max(PAGE_SIZE, Math.ceil(initialLine / PAGE_SIZE) * PAGE_SIZE) : PAGE_SIZE)
   const [highlight, setHighlight] = useState<{ count: number; tokens: ThemedToken[][] } | null>(null)
   const [highlightError, setHighlightError] = useState(false)
   const [copyState, setCopyState] = useState('复制')
   const [gotoValue, setGotoValue] = useState('')
   const [gotoSide, setGotoSide] = useState<DiffSide>('new')
-  const [jumpLine, setJumpLine] = useState(-1)
+  const [jumpLine, setJumpLine] = useState(() => initialLine && initialLine > 0 ? Math.floor(initialLine) - 1 : -1)
   const [atTop, setAtTop] = useState(true)
   const scrollRef = useRef<HTMLDivElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const copyTimer = useRef<ReturnType<typeof setTimeout>>()
   const jumpTimer = useRef<ReturnType<typeof setTimeout>>()
+  const initialJumpDone = useRef(false)
   const isDiff = diff !== undefined && diff !== ''
   const isContent = !isDiff && content !== undefined
   const missing = !isDiff && !isContent && oldString === undefined && newString === undefined
@@ -190,6 +192,17 @@ function CodeSnapshot({ file, content, oldString, newString, truncated, addition
     const row = container?.querySelector<HTMLElement>(`[data-code-line="${selectedLine}"]`)
     if (container && row) scrollElementTo(container, Math.max(0, row.offsetTop - container.clientHeight / 2))
   }, [selectedLine, limit, highlight])
+  useEffect(() => {
+    if (!initialLine || initialJumpDone.current || (!highlight && !highlightError)) return
+    const container = scrollRef.current
+    const index = Math.min(rows.length, Math.floor(initialLine)) - 1
+    const row = container?.querySelector<HTMLElement>(`[data-code-line="${index}"]`)
+    if (container && row) {
+      initialJumpDone.current = true
+      setJumpLine(index)
+      scrollElementTo(container, Math.max(0, row.offsetTop - container.clientHeight / 3))
+    }
+  }, [initialLine, highlight, highlightError, rows.length])
   useEffect(() => () => { clearTimeout(copyTimer.current); clearTimeout(jumpTimer.current) }, [])
 
   const moveMatch = (direction: number) => {

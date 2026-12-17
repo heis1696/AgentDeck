@@ -21,6 +21,7 @@ export interface ReadContext {
   managedTask?: GitWorkbenchStatus['managedTask']
   conflictKind?: GitConflictKind
   pendingIntegrationCount: number
+  pendingIntegrationUnknown?: boolean
   git: (args: string[], opts?: { maxBytes?: number; captureBuffer?: boolean }) => Promise<{
     ok: boolean
     stdout: string
@@ -239,6 +240,7 @@ export async function listRepos(contexts: ReadContext[]): Promise<GitUiResult<Gi
           repoDir,
           name: path.basename(path.resolve(repoDir)) || repoDir,
           pendingIntegrationCount: ctx.pendingIntegrationCount,
+          ...(ctx.pendingIntegrationUnknown ? { pendingIntegrationUnknown: true } : {}),
           activeTaskCount: ctx.activeTasks.length,
           ...(ctx.conflictKind ? { conflictKind: ctx.conflictKind } : {})
         }

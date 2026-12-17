@@ -38,6 +38,8 @@ export interface TurnEventsRequest {
    *  TurnRecord.onRevoked 上——路由器任何 revoke（新回合顶替/放弃/退役）自动收口批，
    *  结构上杜绝遗留 BoundedEventBatcher 令 isIdle() 永久 false。 */
   onRevokeRegister?: (fn: () => void) => void
+  /** 可选同步事件观测钩子（在批缓冲与 abandonTurn 之前触发，供 sendTurn 断链恢复捕获本回合是否已有工具/输出副作用） */
+  onObservedEvent?: (event: Omit<import('../../shared/types').TaskEvent, 'seq'>) => void
 }
 
 /** closeSession 的退役会话暂存条目（批次 5 起台账归 execution/termination.ts 唯一所有，
@@ -410,7 +412,8 @@ export class ExecutionKernel {
     claim: RunClaim,
     generation: number,
     sessionOwner: string | undefined,
-    onTurnEnd?: (r: BackendTurnResult) => void
+    onTurnEnd?: (r: BackendTurnResult) => void,
+    onObservedEvent?: (event: Omit<import('../../shared/types').TaskEvent, 'seq'>) => void
   ): TurnRecord {
     const seq = router.nextSeq()
     const stamp: BackendTurnStamp = Object.freeze({
@@ -423,7 +426,8 @@ export class ExecutionKernel {
     const revokers: Array<() => void> = []
     const events = this.ports.composeTurnEvents({
       taskId, router, claim, token, stamp, onTurnEnd,
-      onRevokeRegister: (fn) => { revokers.push(fn) }
+      onRevokeRegister: (fn) => { revokers.push(fn) },
+      ...(onObservedEvent ? { onObservedEvent } : {})
     })
     const record: TurnRecord = {
       taskId, seq, stamp, generation, claim, token, events,

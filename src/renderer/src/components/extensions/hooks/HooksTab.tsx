@@ -14,6 +14,46 @@ import type { HookDetail, HookGroup, HookMeta, HookTarget } from '../../../../..
 /** 常用 hook 事件（事件名输入框的 datalist 预置项） */
 const HOOK_EVENTS = ['PreToolUse', 'PostToolUse', 'Notification', 'Stop', 'UserPromptSubmit']
 
+interface HookPreset {
+  id: string
+  label: string
+  name: string
+  description: string
+  body: string
+  groups: HookGroupDraft[]
+}
+
+const HOOK_PRESETS: readonly HookPreset[] = [
+  {
+    id: 'format-on-write',
+    label: '写入后格式化 (Prettier)',
+    name: 'format-on-write',
+    description: 'PostToolUse 编辑/写入文件后自动运行 Prettier 格式化',
+    body: '# Format on Write\n\n在 Edit 或 Write 工具执行后自动使用 Prettier 格式化目标文件。',
+    groups: [{ event: 'PostToolUse', matcher: 'Edit|Write', commands: 'npx prettier --write "$FILE"' }]
+  },
+  {
+    id: 'block-force-push',
+    label: '拦截强推 (git push -f)',
+    name: 'block-force-push',
+    description: 'PreToolUse 拦截包含 --force / -f 的 git push 命令',
+    body: '# Block Force Push\n\n防止 Bash 工具意外执行 `git push --force` 或 `git push -f`。',
+    groups: [{
+      event: 'PreToolUse',
+      matcher: 'Bash',
+      commands: 'node -e "const d=JSON.parse(require(\'fs\').readFileSync(0,\'utf8\'));if(/git\\s+push\\b.*(--force|-f\\b)/.test(d?.tool_input?.command||\'\')){console.error(\'Blocked force push\');process.exit(2)}"'
+    }]
+  },
+  {
+    id: 'notify-on-stop',
+    label: '回合结束提示 (Stop)',
+    name: 'notify-on-stop',
+    description: 'Agent 回合结束触发提示命令',
+    body: '# Notify on Stop\n\n当主会话回合结束时触发一次本地提示命令。',
+    groups: [{ event: 'Stop', matcher: '', commands: 'echo "Agent turn finished"' }]
+  }
+]
+
 interface HookGroupDraft {
   event: string
   matcher: string
@@ -128,6 +168,19 @@ export function HooksTab() {
     setDraft(emptyHookDraft())
   }
 
+  const applyPreset = (preset: HookPreset) => {
+    if (writesBlocked) { ui.toast.error('共享目录未知，暂时不能新建 Hook。'); return }
+    let nextName = preset.name
+    for (let i = 2; hooks.some((h) => h.name === nextName); i++) nextName = `${preset.name}-${i}`
+    setDraft({
+      name: draft && !draft.originName ? (draft.name.trim() || nextName) : nextName,
+      description: preset.description,
+      body: preset.body,
+      groups: preset.groups.map((g) => ({ ...g })),
+      originName: null
+    })
+  }
+
   const save = async () => {
     if (!draft || busy || writesBlocked) return
     const name = draft.name.trim()
@@ -206,7 +259,14 @@ export function HooksTab() {
       icon={Webhook}
       title="还没有 Hook 资产"
       description="Hook 以 HOOK.md（说明文档）+ hook.json（事件定义）存放在共享目录，可安装到 Claude Code / ZCode。"
-      action={<button className="btn primary" onClick={newHook} disabled={writesBlocked}><Plus size={14} /> 新建 Hook</button>}
+      action={<>
+        <button className="btn primary" onClick={newHook} disabled={writesBlocked}><Plus size={14} /> 新建 Hook</button>
+        {HOOK_PRESETS.map((preset) => (
+          <button key={preset.id} type="button" className="btn" disabled={writesBlocked} onClick={() => applyPreset(preset)}>
+            {preset.label}
+          </button>
+        ))}
+      </>}
     />
   }
 
@@ -254,6 +314,22 @@ export function HooksTab() {
           <EmptyState compact title="选择左侧 Hook 查看详情" description="或新建一个 Hook 资产。" />
         ) : (
           <>
+            {!draft.originName && (
+              <div className="ch-hook-presets" role="group" aria-label="常用 Hook 预设模板">
+                <span className="ch-hook-presets-label">预设模板快填：</span>
+                {HOOK_PRESETS.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    className="btn ch-btn-xs"
+                    disabled={writesBlocked}
+                    onClick={() => applyPreset(preset)}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            )}
             <div className="skills-editor">
               <div className="skills-editor-row">
                 <label className="field">

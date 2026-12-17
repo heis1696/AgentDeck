@@ -169,6 +169,13 @@ export class DelegateLedger {
     state.pending.push(Promise.resolve(execution).catch(() => undefined))
   }
 
+  /** 查询当前任务是否存在尚未收编的在途/已受理派单或追问（供 ask_user 受理期互斥查询） */
+  hasPendingSpawns(taskId: string): boolean {
+    const state = this.earlySpawns.get(taskId)
+    if (!state) return false
+    return state.pending.length > 0 || state.spawned.size > 0
+  }
+
   /** 查询当前任务是否已暂停新建委派子单（预算收尾/护栏早退） */
   isSpawnsSuspended(taskId: string): boolean {
     return this.earlySpawns.get(taskId)?.suspended === true

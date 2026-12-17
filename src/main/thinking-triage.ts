@@ -12,7 +12,6 @@ import {
   THINKING_RANK,
   TRIAGE_AGENT_ID,
   TRIAGE_SKILL_NAME,
-  TRIAGE_SKILL_VERSION,
   type TriageAssessInput,
   type TriageAssessResult,
   type TriageDecision
@@ -25,7 +24,7 @@ import {
   TRIAGE_SKILL_MD,
   type TriagePromptContext
 } from './prompts/triage'
-import { parseFrontmatter, skillsDir } from './skills'
+import { ensureBuiltinSkill, parseFrontmatter, skillsDir } from './skills'
 import { chatCompletion as defaultChatCompletion } from './llm-client'
 import type { ApiPreset } from './presets'
 import type { AgentBackend, BackendSession, BackendTurnResult } from './backends/types'
@@ -79,15 +78,7 @@ const DEFAULT_TRIAGE_AGENT: TriageAgentLike = {
  * 升级规则同 ensureForgeSkill：已是当前版或用户编辑过旧版 → 尊重现状；仅未编辑旧版自动升级。
  */
 export function ensureTriageSkill(sharedDir: string): void {
-  const file = path.join(skillsDir(sharedDir), TRIAGE_SKILL_NAME, 'SKILL.md')
-  try {
-    const { data, body } = parseFrontmatter(fs.readFileSync(file, 'utf8'))
-    if (Number(data.version) >= TRIAGE_SKILL_VERSION) return
-    const trimmed = body.trim()
-    if (!TRIAGE_SKILL_BODIES_PREVIOUS.some((prev) => prev.trim() === trimmed)) return
-  } catch {}
-  fs.mkdirSync(path.dirname(file), { recursive: true })
-  fs.writeFileSync(file, TRIAGE_SKILL_MD)
+  ensureBuiltinSkill(sharedDir, TRIAGE_SKILL_MD, TRIAGE_SKILL_BODIES_PREVIOUS)
 }
 
 /** 技能正文：共享目录里用户编辑过的版本优先；缺失或读不到退回内置正文 */

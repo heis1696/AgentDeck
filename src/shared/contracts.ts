@@ -1,4 +1,4 @@
-import type { AcceptanceCriterion, AgentThinking, Automation, AppSettings, AnalyticsSummary, Comment, ContextCompactResult, Goal, GoalApprovalSnapshot, GoalCheckpoint, GoalEvolutionPatch, GoalSpecDecision, GoalSpecSnapshot, GoalRun, GoalStatus, Issue, IssuePriority, IssueStatus, PendingFollowUp, Run, RunTrigger, RuntimeSnapshot, Task, TaskEvent, TaskForkMode, TaskStatus, TaskTransferMeta, ThinkingLevel, ThinkingSource } from './types'
+import type { AcceptanceCriterion, AgentThinking, Automation, AutomationDryRunResult, AutomationRunRecord, AppSettings, AnalyticsSummary, Comment, ContextCompactResult, Goal, GoalApprovalSnapshot, GoalCheckpoint, GoalEvolutionPatch, GoalSpecDecision, GoalSpecSnapshot, GoalRun, GoalStatus, Issue, IssuePriority, IssueStatus, PendingFollowUp, Run, RunTrigger, RuntimeSnapshot, Task, TaskEvent, TaskForkMode, TaskStatus, TaskTransferMeta, ThinkingLevel, ThinkingSource } from './types'
 import type { SkillDetail, SkillMeta, SkillTarget, SyncState } from './skills'
 import type { AgentDraft, DraftResult, ExportResult, ImproveResult, ImportResult, EvaluateResult } from './forge'
 import type { TriageAssessInput, TriageAssessResult } from './triage'
@@ -7,6 +7,15 @@ import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, OAuthSta
 import type { WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput } from './workspace-memory'
 import type { RuleScope, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult } from './workspace-rules'
 import type { AgentRevisionRecord, WorkerReviewRecord, WorkerReviewSummary } from './team-evolution'
+import type {
+  DevServerDetection,
+  DevServerState,
+  SandboxRegisterInput,
+  SandboxRegisterResult,
+  WorkspaceFileChangedEvent,
+  WorkspacePreviewMeta,
+  WorkspaceWatchResult
+} from './preview'
 import type { InnerCouncilRecord } from './inner-council'
 import type { ConsultConfirmResolution, ConsultRecord, PendingConsultBatch } from './consult'
 import type {
@@ -68,6 +77,17 @@ export type {
   WorkerReviewSummary
 } from './team-evolution'
 export type {
+  DevServerDetection,
+  DevServerScriptInfo,
+  DevServerState,
+  PreviewCategory,
+  SandboxRegisterInput,
+  SandboxRegisterResult,
+  WorkspaceFileChangedEvent,
+  WorkspacePreviewMeta,
+  WorkspaceWatchResult
+} from './preview'
+export type {
   MemoryActor,
   MemoryCategory,
   MemoryFreshnessState,
@@ -82,6 +102,9 @@ export type {
 } from './workspace-memory'
 import type {
   CatalogEntry,
+  CliImportItemInput,
+  CliImportResult,
+  CliScanResult,
   DiscoveredAsset,
   ExtSourceMeta,
   HookDetail,
@@ -91,7 +114,9 @@ import type {
   MarketplacePluginInfo,
   MarketplaceRegisterResult,
   MarketplaceStatus,
+  McpImportJsonResult,
   McpMeta,
+  McpProbeResult,
   McpTarget,
   McpTransport,
   PluginCliResult,
@@ -164,6 +189,8 @@ export interface AgentInfo {
   locked?: boolean
   /** 领队已停用的通用原型 ID 列表（需存在全局替代者才允许停用） */
   mutedPrototypes?: string[]
+  /** 按需会话级挂载的 MCP 服务器名称列表 */
+  attachedMcpServers?: string[]
 }
 
 export interface AgentModelCatalog {
@@ -464,6 +491,7 @@ export interface WorkspaceFileRead {
   content?: string
   truncated?: boolean
   size?: number
+  image?: { mime: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp'; base64: string }
 }
 
 /** Renderer-safe snapshot of the optional business-brain sidecar. */
@@ -658,7 +686,10 @@ export interface AgentDeckApi {
     create: (input: Omit<Automation, 'id' | 'createdAt' | 'lastRunAt' | 'nextRunAt'>) => Promise<Automation>
     update: (id: string, patch: Partial<Automation>) => Promise<Automation | null>
     delete: (id: string) => Promise<{ ok: boolean }>
-    runNow: (id: string) => Promise<{ ok: boolean; error?: string; task?: Task }>
+    runNow: (id: string) => Promise<{ ok: boolean; error?: string; task?: Task; run?: AutomationRunRecord }>
+    runs?: (automationId?: string, limit?: number) => Promise<AutomationRunRecord[]>
+    dryRun?: (id: string) => Promise<AutomationDryRunResult>
+    runPlaybook?: (id: string, input?: { workdir?: string; variables?: Record<string, string>; agentId?: string; thinking?: AgentThinking }) => Promise<{ ok: boolean; error?: string; task?: Task; run?: AutomationRunRecord }>
   }
   settings: {
     get: () => Promise<AppSettings>
@@ -668,6 +699,7 @@ export interface AgentDeckApi {
   }
   pickDir: () => Promise<string>
   openPath: (target: string) => Promise<void>
+  openWebPreview: (url: string) => Promise<void>
   workspace: {
     /** 目录 git 概览（分支/领先落后/未提交计数/最近提交）；非仓库返回 ok:false code:'not-a-repo' */
     gitSummary: (dir: string) => Promise<WorkspaceGitSummary>
@@ -675,6 +707,24 @@ export interface AgentDeckApi {
     listEntries: (dir: string, subdir: string) => Promise<WorkspaceEntriesResult>
     /** 读文件（文件浏览 tab）：相对路径、realpath 防越界、512KB 上限、二进制拒绝 */
     readFile: (dir: string, path: string) => Promise<WorkspaceFileRead>
+    /** 桌面级全类型文件预览元数据与本地 127.0.0.1 流式预览 URL */
+    previewMeta?: (dir: string, path: string) => Promise<WorkspacePreviewMeta>
+    /** 注册独立沙箱 HTML（HTML / JSX / TSX 单文件预览） */
+    registerSandbox?: (input: SandboxRegisterInput) => Promise<SandboxRegisterResult>
+    /** 在系统文件管理器中定位工作区文件 */
+    revealFile?: (dir: string, path: string) => Promise<IpcResult>
+    /** 用系统默认应用打开工作区文件（拦截可执行程序与脚本） */
+    openExternalFile?: (dir: string, path: string) => Promise<IpcResult>
+    /** 监听预览中文件的磁盘修改 */
+    previewWatch?: (dir: string, path: string) => Promise<WorkspaceWatchResult>
+    previewUnwatch?: (watchId: string) => Promise<IpcResult>
+    onFileChanged?: (cb: (event: WorkspaceFileChangedEvent) => void) => () => void
+    /** 前端工程 Dev Server 探测与受管启停 */
+    devServerDetect?: (dir: string) => Promise<DevServerDetection>
+    devServerStatus?: (dir: string) => Promise<DevServerState>
+    devServerStart?: (dir: string, script: string) => Promise<DevServerState>
+    devServerStop?: (dir: string) => Promise<DevServerState>
+    onDevServerUpdated?: (cb: (state: DevServerState) => void) => () => void
     /** 工作区避坑记忆：列表（含实时鲜度） */
     memoryList?: (dir: string) => Promise<WorkspaceMemoryListResult>
     /** 工作区避坑记忆：新建或更新 */
@@ -795,6 +845,8 @@ export interface AgentDeckApi {
     targets: () => Promise<{ targets: McpTarget[]; states: Record<string, Record<string, SyncState>> }>
     install: (name: string, targetId: string) => Promise<IpcResult>
     uninstall: (name: string, targetId: string) => Promise<IpcResult>
+    probe?: (name: string) => Promise<McpProbeResult>
+    importJson?: (rawJson: string) => Promise<McpImportJsonResult>
   }
   hooks: {
     list: () => Promise<{ hooks: HookMeta[] }>
@@ -834,6 +886,8 @@ export interface AgentDeckApi {
     /** 聚合所有已添加源的技能资产（技能 tab「发现」区，按源分组） */
     listSkills: () => Promise<{ groups: SkillDiscoveryGroup[] }>
     importSkill: (id: string, relPath: string) => Promise<{ name: string }>
+    scanLocal?: () => Promise<CliScanResult>
+    importLocal?: (items: CliImportItemInput[]) => Promise<CliImportResult>
   }
   updates: {
     getState: () => Promise<UpdateStateSnapshot>

@@ -77,8 +77,23 @@ export interface InnerCouncilServicePorts {
     opts?: { collectFinal?: boolean }
   ) => Promise<{ ok: boolean; error?: string; finalText?: string }>
   readonly cancelTask: (taskId: string) => Promise<unknown>
+  /** 子任务是否挂着自动重试退避（如 429 60s 退避）：重试期内的 failed 不算终局，防止误判参会者失败 */
+  readonly hasPendingRetry?: (taskId: string) => boolean
   readonly supportsResume: (backendId: string) => boolean
   readonly supportsMemoryTools?: (backendId: string, workdir: string) => boolean
+  /** 可选：在 clampForStore 之前落盘参会者每轮原始全文（R2 启动前先落 R1，沿用真实 member.taskId + __tN） */
+  readonly persistReportCopy?: (input: {
+    sourceTaskId: string
+    workdir: string
+    title: string
+    worker: string
+    status: string
+    runId?: string
+    councilId: string
+    round: 1 | 2
+    body: string
+    finishedAt: number
+  }) => Promise<{ copyPath?: string; copyAbsPath?: string; copyLocation?: 'repo' | 'userdata' } | null>
   readonly onUpdated?: (council: InnerCouncilRecord) => void
   readonly onDeleted?: (councilId: string) => void
   readonly pollIntervalMs?: number
@@ -86,13 +101,34 @@ export interface InnerCouncilServicePorts {
   readonly roundTimeoutMs?: number
   readonly monitorManager?: MonitorManager
   readonly clock?: MonitorClock
-  readonly hasPendingRetry?: (taskId: string) => boolean
   readonly emitMonitorEvent?: (taskId: string, event: Omit<TaskEvent, 'seq'>, expectedRunId?: string) => void
 }
 
 export type StartCouncilOutcome =
   | { ok: true; council: InnerCouncilRecord }
   | { ok: false; error: string; validAgents?: string[]; validBackends?: string[] }
+
+export interface CouncilMemberRawRound {
+  status: string
+  fullText: string
+  runId?: string
+  error?: string
+  copyPath?: string
+  copyAbsPath?: string
+  copyLocation?: 'repo' | 'userdata'
+}
+
+export interface CouncilMemberRawOutput {
+  memberId: string
+  memberIdx: number
+  taskId: string
+  name: string
+  backend: string
+  status: InnerCouncilMemberRecord['status']
+  error?: string
+  round1?: CouncilMemberRawRound
+  round2?: CouncilMemberRawRound
+}
 
 function newCouncilId(prefix: 'ccl' | 'cmem'): string {
   return `${prefix}_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`
@@ -244,6 +280,11 @@ export class InnerCouncilService {
   private readonly parentActiveChecks = new Map<string, () => boolean>()
   private readonly activeWaitAborts = new Map<string, Set<AbortController>>()
   private readonly activeAwaitAborts = new Set<AbortController>()
+  /** 在 clampForStore（24k UI 存储界限）之前捕获的各参会者 R1/R2 原始全文与无损副本信息 */
+  private readonly rawMemberRounds = new Map<string, Map<string, {
+    r1?: { fullText: string; runId?: string; copyPath?: string; copyAbsPath?: string; copyLocation?: 'repo' | 'userdata' }
+    r2?: { fullText: string; runId?: string; copyPath?: string; copyAbsPath?: string; copyLocation?: 'repo' | 'userdata' }
+  }>>()
   private readonly pollIntervalMs: number
   private readonly roundTimeoutMsOverride?: number
   private awaitSeq = 0
@@ -265,18 +306,103 @@ export class InnerCouncilService {
     return this.ports.store.get(councilId)
   }
 
+  /** 获取指定脑内会议各位参会者 R1/R2 的无损原始全文（在 clampForStore 之前捕获；缓存淘汰后平滑回退至存储值） */
+  getRawMemberOutputs(councilId: string): CouncilMemberRawOutput[] {
+    const rec = this.ports.store.get(councilId)
+    if (!rec) return []
+    const cache = this.rawMemberRounds.get(councilId)
+    return rec.members.map((m, idx): CouncilMemberRawOutput => {
+      const cached = cache?.get(m.id)
+      const r1Rec = m.rounds[0]
+      const r2Rec = m.rounds[1]
+      const r1Text = cached?.r1?.fullText ?? r1Rec?.response?.trim() ?? ''
+      const r2Text = cached?.r2?.fullText ?? r2Rec?.response?.trim() ?? ''
+      return {
+        memberId: m.id,
+        memberIdx: idx + 1,
+        taskId: m.taskId,
+        name: m.name,
+        backend: m.backend,
+        status: m.status,
+        ...(m.error ? { error: m.error } : {}),
+        ...(r1Rec ? {
+          round1: {
+            status: r1Rec.status,
+            fullText: r1Text,
+            ...(cached?.r1?.runId ? { runId: cached.r1.runId } : {}),
+            ...(r1Rec.error ? { error: r1Rec.error } : {}),
+            ...(cached?.r1?.copyPath ? { copyPath: cached.r1.copyPath } : {}),
+            ...(cached?.r1?.copyAbsPath ? { copyAbsPath: cached.r1.copyAbsPath } : {}),
+            ...(cached?.r1?.copyLocation ? { copyLocation: cached.r1.copyLocation } : {})
+          }
+        } : {}),
+        ...(r2Rec ? {
+          round2: {
+            status: r2Rec.status,
+            fullText: r2Text,
+            ...(cached?.r2?.runId ? { runId: cached.r2.runId } : {}),
+            ...(r2Rec.error ? { error: r2Rec.error } : {}),
+            ...(cached?.r2?.copyPath ? { copyPath: cached.r2.copyPath } : {}),
+            ...(cached?.r2?.copyAbsPath ? { copyAbsPath: cached.r2.copyAbsPath } : {}),
+            ...(cached?.r2?.copyLocation ? { copyLocation: cached.r2.copyLocation } : {})
+          }
+        } : {})
+      }
+    })
+  }
+
+  private rememberRawRound(
+    councilId: string,
+    memberId: string,
+    round: 1 | 2,
+    entry: { fullText: string; runId?: string; copyPath?: string; copyAbsPath?: string; copyLocation?: 'repo' | 'userdata' }
+  ): void {
+    let byMember = this.rawMemberRounds.get(councilId)
+    if (!byMember) {
+      byMember = new Map()
+      this.rawMemberRounds.set(councilId, byMember)
+      if (this.rawMemberRounds.size > INNER_COUNCIL_STORED_CAP) {
+        const oldestKey = this.rawMemberRounds.keys().next().value
+        if (oldestKey && oldestKey !== councilId) this.rawMemberRounds.delete(oldestKey)
+      }
+    }
+    const existing = byMember.get(memberId) ?? {}
+    if (round === 1) existing.r1 = { ...(existing.r1 ?? {}), ...entry }
+    else existing.r2 = { ...(existing.r2 ?? {}), ...entry }
+    byMember.set(memberId, existing)
+  }
+
   recover(): InnerCouncilRecord[] {
     return this.ports.store.recoverRunning()
   }
 
   deleteForTasks(taskIds: readonly string[]): string[] {
+    if (!taskIds.length) return []
+    const targets = new Set(taskIds)
+    const matching = this.ports.store.list().filter((c) => targets.has(c.parentTaskId))
+    for (const c of matching) {
+      this.deletedIds.add(c.id)
+      this.cancelledIds.add(c.id)
+      for (const m of c.members) {
+        const t = this.ports.taskStore.get(m.taskId)
+        if (t && (t.status === 'queued' || t.status === 'running')) {
+          void this.ports.cancelTask(m.taskId).catch(() => {})
+        }
+      }
+    }
     const deleted = this.ports.store.deleteByParentTasks(taskIds)
     for (const id of deleted) {
       this.deletedIds.add(id)
       this.cancelledIds.add(id)
       this.parentActiveChecks.delete(id)
       this.abortCouncilWaits(id)
+      this.rawMemberRounds.delete(id)
       this.ports.onDeleted?.(id)
+    }
+    if (this.deletedIds.size > INNER_COUNCIL_STORED_CAP * 4) {
+      const keep = [...this.deletedIds].slice(-INNER_COUNCIL_STORED_CAP * 2)
+      this.deletedIds.clear()
+      for (const id of keep) this.deletedIds.add(id)
     }
     return deleted
   }
@@ -291,11 +417,13 @@ export class InnerCouncilService {
     this.activeAwaitAborts.clear()
   }
 
+  /** 联动中止指定父任务（及可选指定 Run）名下全部在途脑内会议，防止父任务取消后会议继续推进第 2 轮 */
   async cancelForParent(parentTaskId: string, parentRunId?: string): Promise<void> {
     // I12：传入明确 parentRunId 时严格相等，未绑定 parentRunId 的记录绝不放行误杀；省略时为显式全量取消
     const active = this.ports.store.list(parentTaskId).filter((c) =>
       c.status === 'running' && (parentRunId === undefined || c.parentRunId === parentRunId)
     )
+    if (!active.length) return
     await Promise.allSettled(active.map((c) => this.cancelCouncil(c.id)))
   }
 
@@ -683,6 +811,15 @@ export class InnerCouncilService {
     return { ok: true }
   }
 
+  private isParentInvalidated(record: InnerCouncilRecord): boolean {
+    const parent = this.ports.taskStore.get(record.parentTaskId)
+    if (!parent) return true
+    if (record.parentRunId) {
+      return parent.status !== 'running' || parent.runId !== record.parentRunId
+    }
+    return parent.status === 'cancelled'
+  }
+
   private emitUpdate(council: InnerCouncilRecord): void {
     this.ports.onUpdated?.(council)
   }
@@ -821,9 +958,10 @@ export class InnerCouncilService {
     let round1Capped = false
     let round2Capped = false
     let waitInterrupted = false
-    const isParentAlive = () => !this.disposed && !(this.parentActiveChecks.get(councilId)?.() === false)
+    const isParentAlive = () => !this.disposed && !(this.parentActiveChecks.get(councilId)?.() === false) && !this.isParentInvalidated(record)
 
     const syncRound1Members = () => {
+      if (this.deletedIds.has(councilId)) return
       let dirty = false
       const now = Date.now()
       const updatedMembers = record.members.map((member) => {
@@ -849,11 +987,18 @@ export class InnerCouncilService {
         if (mappedStatus !== member.status) {
           dirty = true
           const r1 = member.rounds[0]
+          const rawR1 = task.status === 'done' ? (task.result?.trim() ?? '') : ''
+          if (!retrying && task.status === 'done') {
+            this.rememberRawRound(councilId, member.id, 1, {
+              fullText: rawR1,
+              ...(task.runId ? { runId: task.runId } : {})
+            })
+          }
           const nextR1 = (!retrying && (task.status === 'done' || task.status === 'failed' || task.status === 'cancelled'))
             ? {
                 ...r1,
                 status: task.status as InnerCouncilMemberRecord['rounds'][number]['status'],
-                ...(task.status === 'done' ? { response: clampForStore(task.result) ?? '' } : {}),
+                ...(task.status === 'done' ? { response: clampForStore(rawR1) ?? '' } : {}),
                 ...(task.error ? { error: task.error } : {}),
                 endedAt: task.endedAt ?? now
               }
@@ -964,6 +1109,40 @@ export class InnerCouncilService {
       this.persistExisting(record)
     }
 
+    if (this.deletedIds.has(councilId)) return record
+
+    // 关键时序：在任何成员启动第 2 轮 followUpTask（会覆盖 member.taskId 的 Task.result）之前，
+    // 先把第 1 轮已产出的完整原始全文无损落盘（<member.taskId>.md），避免被第 2 轮或 24k 存储界限截断丢失。
+    if (this.ports.persistReportCopy) {
+      await Promise.all(record.members.map(async (member) => {
+        const cachedR1 = this.rawMemberRounds.get(councilId)?.get(member.id)?.r1
+        const rawR1 = cachedR1?.fullText || member.rounds[0]?.response?.trim() || ''
+        if (!rawR1 || cachedR1?.copyAbsPath) return
+        const copy = await this.ports.persistReportCopy!({
+          sourceTaskId: member.taskId,
+          workdir: record.workdir,
+          title: `脑内会议(${member.name}) · 第 1 轮：${record.topic}`,
+          worker: member.name,
+          status: member.rounds[0]?.status ?? member.status,
+          ...(cachedR1?.runId ? { runId: cachedR1.runId } : {}),
+          councilId,
+          round: 1,
+          body: rawR1,
+          finishedAt: member.rounds[0]?.endedAt ?? Date.now()
+        }).catch(() => null)
+        if (copy) {
+          this.rememberRawRound(councilId, member.id, 1, {
+            fullText: rawR1,
+            ...(cachedR1?.runId ? { runId: cachedR1.runId } : {}),
+            ...(copy.copyPath ? { copyPath: copy.copyPath } : {}),
+            ...(copy.copyAbsPath ? { copyAbsPath: copy.copyAbsPath } : {}),
+            ...(copy.copyLocation ? { copyLocation: copy.copyLocation } : {})
+          })
+        }
+      }))
+    }
+    if (this.deletedIds.has(councilId)) return record
+
     if (this.cancelledIds.has(councilId) || this.disposed) {
       const now = Date.now()
       setRecord({
@@ -1015,7 +1194,7 @@ export class InnerCouncilService {
             }
           })
         })
-        this.persistExisting(record)
+        if (!this.persistExisting(record)) return record
 
         const targets = record.members.filter((m) => m.rounds[1]?.status === 'running')
         if (targets.length) {
@@ -1042,6 +1221,33 @@ export class InnerCouncilService {
               if (round2Closed || this.deletedIds.has(councilId) || !isParentAlive()) return
               const endAt = Date.now()
               const cancelled = this.cancelledIds.has(councilId) || this.disposed
+              const rawR2 = !cancelled && outcome.ok ? (outcome.finalText?.trim() ?? '') : ''
+              if (!cancelled && outcome.ok) {
+                const memberTaskNow = this.ports.taskStore.get(member.taskId)
+                let r2Copy: { copyPath?: string; copyAbsPath?: string; copyLocation?: 'repo' | 'userdata' } | null = null
+                if (this.ports.persistReportCopy && rawR2) {
+                  r2Copy = await this.ports.persistReportCopy({
+                    sourceTaskId: member.taskId,
+                    workdir: record.workdir,
+                    title: `脑内会议(${member.name}) · 第 2 轮：${record.topic}`,
+                    worker: member.name,
+                    status: 'done',
+                    ...(memberTaskNow?.runId ? { runId: memberTaskNow.runId } : {}),
+                    councilId,
+                    round: 2,
+                    body: rawR2,
+                    finishedAt: endAt
+                  }).catch(() => null)
+                }
+                this.rememberRawRound(councilId, member.id, 2, {
+                  fullText: rawR2,
+                  ...(memberTaskNow?.runId ? { runId: memberTaskNow.runId } : {}),
+                  ...(r2Copy?.copyPath ? { copyPath: r2Copy.copyPath } : {}),
+                  ...(r2Copy?.copyAbsPath ? { copyAbsPath: r2Copy.copyAbsPath } : {}),
+                  ...(r2Copy?.copyLocation ? { copyLocation: r2Copy.copyLocation } : {})
+                })
+              }
+              if (round2Closed || this.deletedIds.has(councilId) || !isParentAlive()) return
               setRecord({
                 ...record,
                 updatedAt: endAt,
@@ -1059,7 +1265,7 @@ export class InnerCouncilService {
                     return {
                       ...m,
                       status: 'done',
-                      rounds: [r1, { ...m.rounds[1], status: 'done', response: clampForStore(outcome.finalText) ?? '', endedAt: endAt }]
+                      rounds: [r1, { ...m.rounds[1], status: 'done', response: clampForStore(rawR2) ?? '', endedAt: endAt }]
                     }
                   }
                   // 第 1 轮已经完成时，第 2 轮失败只标记第 2 轮失败，不丢弃第 1 轮已有观点
@@ -1186,6 +1392,7 @@ export class InnerCouncilService {
       }
     }
 
+    if (this.deletedIds.has(councilId)) return record
     const finalAt = Date.now()
     const hasCancelled = this.cancelledIds.has(councilId) || this.disposed
     const cappedOrInterrupted = round1Capped || round2Capped || waitInterrupted

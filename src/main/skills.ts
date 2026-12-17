@@ -33,22 +33,61 @@ export function assertInside(parent: string, child: string): void {
   if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) throw new Error(`路径越界: ${child}`)
 }
 
-/** 按行解析 YAML frontmatter（--- 分隔、key: value），不引入 YAML 依赖；无 frontmatter 时 body 为原文 */
-export function parseFrontmatter(raw: string): { data: Record<string, string>; body: string } {
+function skillDocument(raw: string) {
   const lines = raw.split(/\r?\n/)
-  if ((lines[0] ?? '').trim() !== '---') return { data: {}, body: raw }
+  const close = lines[0]?.trim() === '---' ? lines.findIndex((line, index) => index > 0 && line.trim() === '---') : -1
+  const header = close < 0 ? [] : lines.slice(0, close)
   const data: Record<string, string> = {}
-  let close = -1
-  for (let i = 1; i < lines.length; i++) {
-    if (lines[i].trim() === '---') { close = i; break }
-    const match = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(lines[i])
+  for (const line of header) {
+    const match = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(line)
     if (match) {
       const value = match[2].trim().replace(/^"(.*)"$/, '$1').replace(/^'(.*)'$/, '$1')
       data[match[1]] = value
     }
   }
-  if (close === -1) return { data: {}, body: raw }
-  return { data, body: lines.slice(close + 1).join('\n').replace(/^\n+/, '') }
+  const body = close < 0 ? raw : lines.slice(close + 1).join('\n').replace(/^\n+/, '')
+  return { data, body, header }
+}
+
+/** 按行解析 YAML frontmatter（--- 分隔、key: value），不引入 YAML 依赖；无 frontmatter 时 body 为原文 */
+export function parseFrontmatter(raw: string): { data: Record<string, string>; body: string } {
+  const { data, body } = skillDocument(raw)
+  return { data, body }
+}
+
+function replaceSkillMarkdown(file: string, content: string): void {
+  const tmp = `${file}.tmp`
+  fs.writeFileSync(tmp, content)
+  fs.renameSync(tmp, file)
+}
+
+export function ensureBuiltinSkill(root: string, markdown: string, previousBodies: readonly string[]): void {
+  const builtin = parseFrontmatter(markdown)
+  const file = path.join(skillDir(root, builtin.data.name), 'SKILL.md')
+  let raw: string
+  try {
+    raw = fs.readFileSync(file, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, markdown, { flag: 'wx' })
+    return
+  }
+  const { data, body, header } = skillDocument(raw)
+  const installedVersion = Number(data.version ?? 0)
+  if (!Number.isFinite(installedVersion) || installedVersion >= Number(builtin.data.version)) return
+  const trimmed = body.trim()
+  if (!previousBodies.some((previous) => previous.trim() === trimmed)) return
+  if (!header.length) {
+    replaceSkillMarkdown(file, markdown)
+    return
+  }
+  const version = `version: ${builtin.data.version}`
+  const versionIndex = header.findIndex((line) => /^version\s*:/.test(line))
+  if (versionIndex < 0) header.push(version)
+  else header[versionIndex] = version
+  const newline = raw.includes('\r\n') ? '\r\n' : '\n'
+  replaceSkillMarkdown(file, [...header, '---', '', builtin.body].join('\n').replace(/\n/g, newline))
 }
 
 function serializeFrontmatter(name: string, description: string): string {
@@ -169,9 +208,7 @@ export function saveSkill(root: string, name: string, input: { description: stri
   fs.mkdirSync(target, { recursive: true })
   const file = path.join(target, 'SKILL.md')
   const content = `${serializeFrontmatter(name, input.description)}\n\n${input.body.replace(/^\n+/, '')}`
-  const tmp = `${file}.tmp`
-  fs.writeFileSync(tmp, content)
-  fs.renameSync(tmp, file)
+  replaceSkillMarkdown(file, content)
   const meta = toMeta(root, name)
   if (!meta) throw new Error(`技能保存后读取失败: ${name}`)
   return meta

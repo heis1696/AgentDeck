@@ -294,7 +294,14 @@ const api = {
     create: settle as unknown as AgentDeckApi['automations']['create'],
     update: () => settle(null),
     delete: () => settle({ ok: true }),
-    runNow: () => settle({ ok: true })
+    runNow: () => settle({ ok: true }),
+    runs: () => settle([]),
+    dryRun: (id: string) => settle({
+      ok: true, automationId: id, wouldRun: true, stopAt: 'none' as const,
+      gitNote: '未配置门控', quotaNote: '未检测', agentNote: '就绪',
+      expectedOutput: 'issue_on_alert' as const, summary: '将按当前配置执行'
+    }),
+    runPlaybook: () => settle({ ok: true })
   },
   settings: {
     get: () => settle({ theme: 'dark' }),
@@ -355,7 +362,9 @@ const api = {
     delete: () => settle({ ok: true }),
     targets: () => settle({ targets: [], states: {} }),
     install: () => settle({ ok: true }),
-    uninstall: () => settle({ ok: true })
+    uninstall: () => settle({ ok: true }),
+    probe: () => settle({ ok: true, latencyMs: 12, detail: 'fixture ok', tools: [] }),
+    importJson: () => settle({ imported: [], errors: [] })
   },
   hooks: {
     list: () => settle({ hooks: [] }),
@@ -388,7 +397,9 @@ const api = {
     sync: settle as unknown as AgentDeckApi['sources']['sync'],
     browse: () => settle({ assets: [] }),
     listSkills: () => settle({ groups: [] }),
-    importSkill: settle as unknown as AgentDeckApi['sources']['importSkill']
+    importSkill: settle as unknown as AgentDeckApi['sources']['importSkill'],
+    scanLocal: () => settle({ items: [], scannedClis: [] }),
+    importLocal: () => settle({ imported: [], skipped: [], errors: [] })
   },
   updates: {
     getState: settle as unknown as AgentDeckApi['updates']['getState'],

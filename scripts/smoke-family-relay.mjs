@@ -61,9 +61,13 @@ async function mcpPost(endpoint, body, tokenOverride) {
   return { status: res.status, headers: res.headers, json: text ? JSON.parse(text) : null }
 }
 
-async function mcpList(endpoint, id = 1) {
+async function mcpListDefs(endpoint, id = 1) {
   const res = await mcpPost(endpoint, { jsonrpc: '2.0', id, method: 'tools/list' })
-  return (res.json?.result?.tools ?? []).map((t) => t.name)
+  return res.json?.result?.tools ?? []
+}
+
+async function mcpList(endpoint, id = 1) {
+  return (await mcpListDefs(endpoint, id)).map((t) => t.name)
 }
 
 async function mcpCall(endpoint, name, args = {}, id = 10) {
@@ -155,6 +159,26 @@ console.log('2. FamilyNoteStore 全权限矩阵：')
   check(updAfterUnlock.ok, '解锁后队长可修改')
   const lockAgain = notes.toggleLock('fam_1', n1.note.id, true, leader)
   check(!lockAgain.ok && lockAgain.code === 'forbidden', '锁定/解锁仅用户可调（队长 forbidden）')
+
+  // 单条字数上限与超长硬拒写（绝不静默截断）
+  check(family.FAMILY_NOTE_MAX_CHARS === 2000 && family.FAMILY_NOTES_INJECT_MAX_CHARS === 8000, '共享契约：单条 2000 字 / 注入预算 8000 字')
+  const exactPlan = '计'.repeat(family.FAMILY_NOTE_MAX_CHARS)
+  const addExact = notes.add('fam_len', exactPlan, leader)
+  check(addExact.ok && addExact.note?.content.length === family.FAMILY_NOTE_MAX_CHARS, '单条边界：恰为 2000 字完整写入不截断')
+  const crlfExact = `${'a'.repeat(family.FAMILY_NOTE_MAX_CHARS - 2)}\r\nb\r\n`
+  const addCrlf = notes.add('fam_len', crlfExact, leader)
+  check(addCrlf.ok && addCrlf.note?.content.length === family.FAMILY_NOTE_MAX_CHARS, '换行归一：\\r\\n 归一后恰 2000 字正常写入')
+  const overPlan = '计'.repeat(family.FAMILY_NOTE_MAX_CHARS + 1)
+  const addOver = notes.add('fam_len', overPlan, leader)
+  check(!addOver.ok && addOver.code === 'invalid-input' && addOver.actualLength === family.FAMILY_NOTE_MAX_CHARS + 1 && addOver.maxLength === family.FAMILY_NOTE_MAX_CHARS && addOver.error?.includes('静默截断'),
+    '超长拒写（add）：2001 字返回 invalid-input 与字数提示，绝不静默截断')
+  check(notes.snapshot('fam_len').notes.length === 2, '超长拒写（add）：不产生脏数据落盘')
+  const updOver = notes.update('fam_len', addExact.note.id, overPlan, leader)
+  check(!updOver.ok && updOver.code === 'invalid-input' && updOver.actualLength === family.FAMILY_NOTE_MAX_CHARS + 1 && updOver.maxLength === family.FAMILY_NOTE_MAX_CHARS,
+    '超长拒写（update）：2001 字返回 invalid-input')
+  check(notes.snapshot('fam_len').notes.find((n) => n.id === addExact.note.id)?.content === exactPlan, '超长拒写（update）：原备注正文保持完整不变')
+  const updExact = notes.update('fam_len', addExact.note.id, '改'.repeat(family.FAMILY_NOTE_MAX_CHARS), leader)
+  check(updExact.ok && updExact.note?.content.length === family.FAMILY_NOTE_MAX_CHARS, '更新边界：恰 2000 字完整更新不截断')
 
   // 30 条上限（fam_limit 从零开始灌满）
   for (let i = 0; i < 30; i++) {
@@ -279,13 +303,16 @@ console.log('4. 提示词契约：')
   check(nb.includes('只读'), '备注块：readonly 权限说明')
   const manageBlock = p.buildFamilyNotesBlock([note], 'manage')
   check(manageBlock.includes('agentdeck_family_note_add') === false && manageBlock.includes('可新增/修改/删除'), '备注块：manage 权限说明')
-  const bigNotes = Array.from({ length: 60 }, (_, i) => ({ id: 'fn_' + i, familyId: 'f', content: 'x'.repeat(150), authorType: 'leader', authorName: 'B', createdAt: now + i, updatedAt: now + i }))
+  const bigNotes = Array.from({ length: 60 }, (_, i) => ({ id: 'fn_' + i, familyId: 'f', content: 'x'.repeat(200), authorType: 'leader', authorName: 'B', createdAt: now + i, updatedAt: now + i }))
   const capped = p.buildFamilyNotesBlock(bigNotes, 'readonly')
-  check(capped.length < 5000 && capped.includes('已省略最早'), `备注块：注入预算封顶 + 省略标注（${capped.length} 字符）`)
+  check(capped.length < family.FAMILY_NOTES_INJECT_MAX_CHARS + 600 && capped.includes('已省略最早'), `备注块：注入预算封顶 + 省略标注（${capped.length} 字符）`)
   check(capped.includes('fn_59') && !capped.includes('fn_0'), '备注块：优先保留最新条目')
   check(p.buildFamilyNotesDeltaBlock([], 3) === '', '增量块：空家族返回空串')
   const delta = p.buildFamilyNotesDeltaBlock([note], 7)
   check(delta.includes('家族临时备注已更新') && delta.includes('版本 7') && delta.includes('fn_a'), '增量块：版本 + 全量快照')
+  const cappedDelta = p.buildFamilyNotesDeltaBlock(bigNotes, 9)
+  check(cappedDelta.length < family.FAMILY_NOTES_INJECT_MAX_CHARS + 600 && cappedDelta.includes('已省略最早') && cappedDelta.includes('fn_59') && !cappedDelta.includes('fn_0'),
+    `增量块：同源 8000 字预算封顶 + 优先保留最新（${cappedDelta.length} 字符）`)
 
   const framingBase = { roleKind: 'leader', workspaceKind: 'main-workspace', transport: 'mcp', canHandoff: true }
   check(p.buildHostFraming({ ...framingBase, canConcludeRelay: true }).includes('agentdeck_conclude_relay'), 'Host Framing：后继棒收官工具说明')
@@ -332,8 +359,23 @@ console.log('5. MCP 工具动态注册与二次强校验：')
   const roUpdate = await mcpCall(epReadonly, 'agentdeck_family_note_update', { noteId: 'fn_x', content: 'y' }, 24)
   check(roUpdate.isError && roUpdate.payload.code === 'forbidden', 'readonly 权限调 update：拒绝')
 
+  const defsSucc = await mcpListDefs(epSucc)
+  const addDef = defsSucc.find((t) => t.name === 'agentdeck_family_note_add')
+  const updDef = defsSucc.find((t) => t.name === 'agentdeck_family_note_update')
+  check(addDef?.inputSchema?.properties?.content?.maxLength === family.FAMILY_NOTE_MAX_CHARS && addDef?.description?.includes(`${family.FAMILY_NOTE_MAX_CHARS}`) && addDef?.description?.includes('拒写'),
+    'MCP schema（add）：声明 maxLength=2000 且描述同源提示拒写不截断')
+  check(updDef?.inputSchema?.properties?.content?.maxLength === family.FAMILY_NOTE_MAX_CHARS && updDef?.description?.includes(`${family.FAMILY_NOTE_MAX_CHARS}`) && updDef?.description?.includes('拒写'),
+    'MCP schema（update）：声明 maxLength=2000 且描述同源提示拒写不截断')
+
   const okAdd = await mcpCall(epSucc, 'agentdeck_family_note_add', { content: '后继棒追加的接口发现' }, 25)
   check(!okAdd.isError && okAdd.payload.ok === true && notes.snapshot('fam_mcp').notes.some((n) => n.content.includes('接口发现')), 'add 工具：写入成功落到 FamilyNoteStore')
+  const mcpCountBeforeOver = notes.snapshot('fam_mcp').notes.length
+  const overMcpAdd = await mcpCall(epSucc, 'agentdeck_family_note_add', { content: '计'.repeat(family.FAMILY_NOTE_MAX_CHARS + 5) }, 251)
+  check(overMcpAdd.isError && overMcpAdd.payload.code === 'invalid-input' && overMcpAdd.payload.actualLength === family.FAMILY_NOTE_MAX_CHARS + 5 && overMcpAdd.payload.maxLength === family.FAMILY_NOTE_MAX_CHARS && notes.snapshot('fam_mcp').notes.length === mcpCountBeforeOver,
+    'MCP add 超长硬拒写：返回 isError + invalid-input + 精确字数且不落盘')
+  const overMcpUpd = await mcpCall(epSucc, 'agentdeck_family_note_update', { noteId: okAdd.payload.noteId, content: '改'.repeat(family.FAMILY_NOTE_MAX_CHARS + 3) }, 252)
+  check(overMcpUpd.isError && overMcpUpd.payload.code === 'invalid-input' && overMcpUpd.payload.actualLength === family.FAMILY_NOTE_MAX_CHARS + 3 && overMcpUpd.payload.maxLength === family.FAMILY_NOTE_MAX_CHARS && notes.snapshot('fam_mcp').notes.find((n) => n.id === okAdd.payload.noteId)?.content === '后继棒追加的接口发现',
+    'MCP update 超长硬拒写：返回 isError + invalid-input + 精确字数且原条未损')
   const okConclude = await mcpCall(epSucc, 'agentdeck_conclude_relay', { status: 'all_done', summary: 'MCP 收官：三阶段全绿', completedPhases: ['阶段1', '阶段2'], remainingPhases: [] }, 26)
   check(!okConclude.isError && okConclude.payload.accepted === true, '后继棒收官申报：受理')
   const drained = server.drainRelayConclusion('succ')

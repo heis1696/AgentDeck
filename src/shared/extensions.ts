@@ -23,7 +23,7 @@ export interface McpMeta extends McpDef {
 
 /** MCP 安装目标（各 CLI 的用户级 MCP 配置位） */
 export interface McpTarget {
-  id: 'claude' | 'zcode' | 'codex'
+  id: 'claude' | 'zcode' | 'codex' | 'opencode'
   label: string
   hint: string
 }
@@ -195,6 +195,61 @@ export interface SkillsShEntry {
   owner: string
   repo: string
   description?: string
+  installs?: number
+}
+
+/** 本机 CLI 反向扫描发现的未纳管技能或 MCP 条目 */
+export interface CliScanSkillItem {
+  kind: 'skill'
+  name: string
+  description: string
+  sourceCli: string
+  sourcePath: string
+  alreadyManaged: boolean
+}
+
+export interface CliScanMcpItem {
+  kind: 'mcp'
+  name: string
+  description: string
+  sourceCli: string
+  transport: McpTransport
+  alreadyManaged: boolean
+}
+
+export type CliScanItem = CliScanSkillItem | CliScanMcpItem
+
+export interface CliScanResult {
+  items: CliScanItem[]
+  scannedClis: string[]
+}
+
+export interface CliImportItemInput {
+  kind: 'skill' | 'mcp'
+  name: string
+  sourcePath?: string
+  description?: string
+  transport?: McpTransport
+}
+
+export interface CliImportResult {
+  imported: Array<{ kind: 'skill' | 'mcp'; name: string }>
+  skipped: string[]
+  errors: string[]
+}
+
+/** MCP 连通性快速探测结果（脱敏，绝不回传 env/headers 密钥） */
+export interface McpProbeResult {
+  ok: boolean
+  latencyMs: number
+  detail: string
+  tools?: string[]
+}
+
+/** 粘贴标准 MCP JSON 片段批量导入结果 */
+export interface McpImportJsonResult {
+  imported: McpMeta[]
+  errors: string[]
 }
 
 /** 各资产安装目标的通用同步状态（与 skills 的 SyncState 同义） */

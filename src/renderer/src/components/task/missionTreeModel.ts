@@ -225,11 +225,12 @@ export function buildMissionTree(
     }
 
     const suspended = isSuspendedRunning(task)
+    const backendLabel = task.investigation ? `${task.backend} · 只读调查` : task.backend
     const subtitle = task.parked && task.status === 'queued'
-      ? `${task.backend} · 等你启动`
+      ? `${backendLabel} · 等你启动`
       : suspended
-        ? `${task.backend} · ${SUSPENDED_RUNNING_LABEL}`
-        : task.backend
+        ? `${backendLabel} · ${SUSPENDED_RUNNING_LABEL}`
+        : backendLabel
 
     return {
       id: task.id,

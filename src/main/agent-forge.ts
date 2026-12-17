@@ -5,11 +5,11 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { app } from 'electron'
-import { FORGE_SKILL_NAME, FORGE_SKILL_VERSION, isForgeAgent, type AgentDraft, type DraftResult, type EvaluateResult, type ImproveResult } from '../shared/forge'
+import { FORGE_SKILL_NAME, isForgeAgent, type AgentDraft, type DraftResult, type EvaluateResult, type ImproveResult } from '../shared/forge'
 import { isSystemAgent } from '../shared/triage'
 // 技能正文与三模式 prompt 组装集中在 src/main/prompts/forge.ts
 import { FORGE_SKILL_MD, FORGE_SKILL_BODIES_PREVIOUS, FORGE_SKILL_BODY, buildDraftPrompt, buildImprovePrompt, buildEvaluatePrompt } from './prompts/forge'
-import { parseFrontmatter, skillsDir } from './skills'
+import { ensureBuiltinSkill, parseFrontmatter, skillsDir } from './skills'
 import { defaultAgents, type Agent } from './agents'
 import type { BackendSession, BackendTurnResult } from './backends/types'
 import type { IpcContext } from './ipc/context'
@@ -27,20 +27,14 @@ const FALLBACK_COLOR = '#4f8cff'
  * 只有"未经编辑的旧版"才升级到当前内置版。
  */
 export function ensureForgeSkill(sharedDir: string): void {
-  const file = path.join(skillsDir(sharedDir), FORGE_SKILL_NAME, 'SKILL.md')
-  try {
-    const { data, body } = parseFrontmatter(fs.readFileSync(file, 'utf8'))
-    // 已是当前版本，或正文与任何一代内置都不同（用户编辑过）→ 尊重现状；只有未经编辑的旧版才升级
-    if (Number(data.version) >= FORGE_SKILL_VERSION) return
-    const trimmed = body.trim()
-    if (!FORGE_SKILL_BODIES_PREVIOUS.some((prev) => prev.trim() === trimmed)) return
-  } catch {}
-  fs.mkdirSync(path.dirname(file), { recursive: true })
-  fs.writeFileSync(file, FORGE_SKILL_MD)
+  ensureBuiltinSkill(sharedDir, FORGE_SKILL_MD, FORGE_SKILL_BODIES_PREVIOUS)
 }
 
 /** 技能正文：共享目录里用户编辑过的版本优先；缺失或读不到退回内置正文 */
 export function resolveForgeSkillBody(sharedDir: string): string {
+  try {
+    ensureForgeSkill(sharedDir)
+  } catch {}
   try {
     const raw = fs.readFileSync(path.join(skillsDir(sharedDir), FORGE_SKILL_NAME, 'SKILL.md'), 'utf8')
     const { body } = parseFrontmatter(raw)
@@ -59,14 +53,13 @@ function cleanField(value: unknown, maxLen: number): string {
   return typeof value === 'string' ? value.replace(DISPATCH_TAG_RE, '').trim().slice(0, maxLen) : ''
 }
 
-/** 从回复提取 JSON 对象：剥代码围栏、截取首个 { 到末个 } 做 JSON.parse */
+/** 从首个 { 到末个 } 提取回复，保留 JSON 字符串内的代码围栏 */
 function extractJsonObject(response: string): { ok: true; value: Record<string, unknown> } | { ok: false; error: string } {
   try {
-    const stripped = response.replace(/```(?:json)?/gi, '')
-    const start = stripped.indexOf('{')
-    const end = stripped.lastIndexOf('}')
+    const start = response.indexOf('{')
+    const end = response.lastIndexOf('}')
     if (start === -1 || end <= start) throw new Error('未找到 JSON 对象')
-    const parsed = JSON.parse(stripped.slice(start, end + 1))
+    const parsed = JSON.parse(response.slice(start, end + 1))
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('内容不是 JSON 对象')
     return { ok: true, value: parsed as Record<string, unknown> }
   } catch (err) {
@@ -98,11 +91,12 @@ function toDraft(raw: Record<string, unknown>): { ok: true; draft: AgentDraft } 
 }
 
 /** 解析生成回复 → 草稿或澄清问题（先判 questions 形态，再按草稿清洗） */
-export function parseDraftResponse(response: string): DraftResult {
+export function parseDraftResponse(response: string, allowClarification = true): DraftResult {
   const obj = extractJsonObject(response)
   if (!obj.ok) return { ok: false, error: obj.error }
   const raw = obj.value
   if (Array.isArray(raw.questions)) {
+    if (!allowClarification) return { ok: false, error: '澄清已结束，锻造师仍返回问题，未生成草稿。请重试。' }
     const questions = raw.questions
       .filter((q): q is string => typeof q === 'string' && Boolean(q.trim()))
       .map((q) => q.trim().slice(0, 200))
@@ -138,11 +132,14 @@ export function parseEvaluateResponse(response: string): EvaluateResult {
   if (!obj.ok) return obj
   const raw = obj.value
   if (!Array.isArray(raw.verdicts)) return { ok: false, error: '评测回复缺少 verdicts 数组' }
-  const verdicts = raw.verdicts
-    .filter((v): v is Record<string, unknown> => Boolean(v) && typeof v === 'object' && !Array.isArray(v))
-    .map((v) => ({ input: cleanField(v.input, 200), shouldMatch: v.shouldMatch === true, matched: v.matched === true }))
-    .filter((v) => Boolean(v.input))
-    .slice(0, 5)
+  const verdicts = []
+  for (const item of raw.verdicts.slice(0, 5)) {
+    if (typeof item?.shouldMatch !== 'boolean' || typeof item?.matched !== 'boolean') {
+      return { ok: false, error: '评测判定无效，shouldMatch 和 matched 都必须是布尔值。' }
+    }
+    const input = cleanField(item.input, 200)
+    if (input) verdicts.push({ input, shouldMatch: item.shouldMatch, matched: item.matched })
+  }
   if (verdicts.length < 3) return { ok: false, error: `评测判定过少（${verdicts.length}/5 条），无法给出可信结论` }
   const hit = verdicts.filter((v) => v.matched === v.shouldMatch).length
   const suggestion = cleanField(raw.suggestion, 300)
@@ -159,11 +156,6 @@ async function runForgeTurn(ctx: IpcContext, prompt: string): Promise<{ ok: true
   if (!forge) return { ok: false, error: '锻造师缺失：请重启应用恢复默认队伍' }
   const backend = ctx.backends.get(forge.backend)
   if (!backend) return { ok: false, error: `锻造师平台 ${forge.backend} 不可用，请在 Agent 页为它换已安装平台` }
-  // best-effort 落地/升级内置技能：共享目录不可写不阻断，读不到时 resolveForgeSkillBody 自然退回内置正文
-  try {
-    ensureForgeSkill(ctx.sharedDir)
-  } catch {}
-
   // 镜像 runner.resolveConnection：预设与模型同时具备才注入连接覆盖
   const preset = forge.presetId ? ctx.presets.find((p) => p.id === forge.presetId) : undefined
   const connection = forge.model && preset ? { name: preset.name, baseURL: preset.baseURL, apiKey: preset.apiKey } : undefined
@@ -228,7 +220,7 @@ async function runForgeTurn(ctx: IpcContext, prompt: string): Promise<{ ok: true
 export async function draftAgent(ctx: IpcContext, description: string, answers?: string[]): Promise<DraftResult> {
   const turn = await runForgeTurn(ctx, buildDraftPrompt(resolveForgeSkillBody(ctx.sharedDir), description, answers))
   if (!turn.ok) return turn
-  return parseDraftResponse(turn.response)
+  return parseDraftResponse(turn.response, answers === undefined)
 }
 
 /** 主进程编排·改进：既有队员定义 + 反馈 → 最小改动修订（渲染层经 agents:improve 调用；锻造师自身不可改进） */

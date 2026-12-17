@@ -88,6 +88,85 @@ export function workspaceReadFile(dir: string, file: string): Promise<import('..
   return bridge.workspace.readFile(dir, file)
 }
 
+export type {
+  DevServerDetection,
+  DevServerState,
+  SandboxRegisterInput,
+  SandboxRegisterResult,
+  WorkspaceFileChangedEvent,
+  WorkspacePreviewMeta,
+  WorkspaceWatchResult
+} from '../../shared/contracts'
+
+export function workspacePreviewMeta(dir: string, file: string): Promise<import('../../shared/contracts').WorkspacePreviewMeta | null> {
+  const fn = bridge?.workspace?.previewMeta
+  return typeof fn === 'function' ? fn(dir, file) : Promise.resolve(null)
+}
+
+export function workspaceRegisterSandbox(input: import('../../shared/contracts').SandboxRegisterInput): Promise<import('../../shared/contracts').SandboxRegisterResult> {
+  const fn = bridge?.workspace?.registerSandbox
+  return typeof fn === 'function'
+    ? fn(input)
+    : Promise.resolve({ ok: false, error: '当前环境不支持沙箱预览（请重启加载新版 preload）' })
+}
+
+export function workspaceRevealFile(dir: string, file: string): Promise<import('../../shared/contracts').IpcResult> {
+  const fn = bridge?.workspace?.revealFile
+  return typeof fn === 'function' ? fn(dir, file) : Promise.resolve({ ok: false, error: '不支持定位文件' })
+}
+
+export function workspaceOpenExternalFile(dir: string, file: string): Promise<import('../../shared/contracts').IpcResult> {
+  const fn = bridge?.workspace?.openExternalFile
+  return typeof fn === 'function' ? fn(dir, file) : Promise.resolve({ ok: false, error: '不支持外部打开文件' })
+}
+
+export function workspacePreviewWatch(dir: string, file: string): Promise<import('../../shared/contracts').WorkspaceWatchResult> {
+  const fn = bridge?.workspace?.previewWatch
+  return typeof fn === 'function' ? fn(dir, file) : Promise.resolve({ ok: false })
+}
+
+export function workspacePreviewUnwatch(watchId: string): Promise<import('../../shared/contracts').IpcResult> {
+  const fn = bridge?.workspace?.previewUnwatch
+  return typeof fn === 'function' ? fn(watchId) : Promise.resolve({ ok: true })
+}
+
+export function onWorkspaceFileChanged(cb: (event: import('../../shared/contracts').WorkspaceFileChangedEvent) => void): () => void {
+  const fn = bridge?.workspace?.onFileChanged
+  return typeof fn === 'function' ? fn(cb) : () => {}
+}
+
+export function workspaceDevServerDetect(dir: string): Promise<import('../../shared/contracts').DevServerDetection> {
+  const fn = bridge?.workspace?.devServerDetect
+  return typeof fn === 'function'
+    ? fn(dir)
+    : Promise.resolve({ ok: false, hasPackageJson: false, packageManager: 'npm', scripts: [] })
+}
+
+export function workspaceDevServerStatus(dir: string): Promise<import('../../shared/contracts').DevServerState> {
+  const fn = bridge?.workspace?.devServerStatus
+  return typeof fn === 'function'
+    ? fn(dir)
+    : Promise.resolve({ workdir: dir, status: 'idle', logs: [] })
+}
+
+export function workspaceDevServerStart(dir: string, script: string): Promise<import('../../shared/contracts').DevServerState> {
+  const fn = bridge?.workspace?.devServerStart
+  if (typeof fn !== 'function') return Promise.reject(new Error('当前环境不支持启动预览服务'))
+  return fn(dir, script)
+}
+
+export function workspaceDevServerStop(dir: string): Promise<import('../../shared/contracts').DevServerState> {
+  const fn = bridge?.workspace?.devServerStop
+  return typeof fn === 'function'
+    ? fn(dir)
+    : Promise.resolve({ workdir: dir, status: 'idle', logs: [] })
+}
+
+export function onWorkspaceDevServerUpdated(cb: (state: import('../../shared/contracts').DevServerState) => void): () => void {
+  const fn = bridge?.workspace?.onDevServerUpdated
+  return typeof fn === 'function' ? fn(cb) : () => {}
+}
+
 export type { IssueForkInput, IssueForkResult, TaskForkMode } from '../../shared/contracts'
 export function issueFork(input: import('../../shared/contracts').IssueForkInput): Promise<import('../../shared/contracts').IssueForkResult> {
   const fn = bridge?.issues?.fork

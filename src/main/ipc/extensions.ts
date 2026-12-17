@@ -12,15 +12,18 @@ import {
   installHookToZcode,
   installMcpToClaude,
   installMcpToCodex,
+  installMcpToOpencode,
   installMcpToZcode,
   setClaudePluginEnabled,
   uninstallHookFromClaude,
   uninstallHookFromZcode,
   uninstallMcpFromCodex,
   uninstallMcpFromJson,
+  uninstallMcpFromOpencode,
   zcodeConfigFile,
   zcodeMcpContainer
 } from '../config-editor'
+import { importLocalCliAssets, parseMcpJsonSnippet, probeMcpServer, scanLocalCliAssets } from '../cli-scanner'
 import { assertMcpTransport, deleteMcp, listMcp, readMcp, saveMcp } from '../mcp-store'
 import { assertHookEvents, deleteHook, listHooks, readHook, saveHook } from '../hook-store'
 import { marketplaceStatus, pluginInventory, registeredMarketplaces } from '../plugin-inventory'
@@ -29,15 +32,16 @@ import { EXTENSION_CATALOG } from '../extension-catalog'
 import { addSourceAsync, browseSource, importSkillFromSource, installSkillsFromUrlAsync, listMarketplacePlugins, listSkillGroups, listSources, quickAddSourceAsync, registerMarketplaceAsset, removeSource, syncSourceAsync } from '../sources'
 import { ensureSharedDir } from '../skills'
 import { assertKeys, optionalRawString, parseContent, parseId, record } from '../ipc-validation'
-import type { HookTarget, McpTarget } from '../../shared/extensions'
+import type { CliImportItemInput, HookTarget, McpMeta, McpTarget } from '../../shared/extensions'
 import type { IpcContext } from './context'
 
-/** MCP 目标注册表（§3.8：claude/zcode/codex） */
-const MCP_TARGET_IDS = ['claude', 'zcode', 'codex'] as const
+/** MCP 目标注册表（§3.8：claude/zcode/codex + 扩展 v2 opencode） */
+const MCP_TARGET_IDS = ['claude', 'zcode', 'codex', 'opencode'] as const
 const MCP_TARGET_META: Record<(typeof MCP_TARGET_IDS)[number], { label: string; hint: string }> = {
   claude: { label: 'Claude Code', hint: '~/.claude.json' },
   zcode: { label: 'ZCode', hint: '~/.zcode/cli/config.json' },
-  codex: { label: 'Codex', hint: '~/.codex/config.toml' }
+  codex: { label: 'Codex', hint: '~/.codex/config.toml' },
+  opencode: { label: 'OpenCode', hint: '~/.config/opencode/opencode.json' }
 }
 
 function mcpTargetById(targetId: string): McpTarget {
@@ -96,6 +100,7 @@ export function registerExtensionsIpc(ctx: IpcContext) {
     if (!def) throw new Error(`MCP 服务器不存在: ${String(name)}`)
     if (target.id === 'claude') installMcpToClaude(home(), def.name, def.transport)
     else if (target.id === 'zcode') installMcpToZcode(home(), def.name, def.transport)
+    else if (target.id === 'opencode') installMcpToOpencode(home(), def.name, def.transport)
     else {
       const result = installMcpToCodex(home(), def.name, def.transport)
       if (result.skipped) return { ok: false, error: result.reason }
@@ -108,8 +113,34 @@ export function registerExtensionsIpc(ctx: IpcContext) {
     if (!def) throw new Error(`MCP 服务器不存在: ${String(name)}`)
     if (target.id === 'claude') uninstallMcpFromJson(claudeConfigFile(home()), claudeMcpContainer, def.name)
     else if (target.id === 'zcode') uninstallMcpFromJson(zcodeConfigFile(home()), zcodeMcpContainer, def.name)
+    else if (target.id === 'opencode') uninstallMcpFromOpencode(home(), def.name)
     else uninstallMcpFromCodex(home(), def.name)
     return { ok: true }
+  })
+  ipcMain.handle('mcp:probe', (_e, name: unknown) => {
+    const def = readMcp(ctx.sharedDir, parseId(name, 'name'))
+    if (!def) throw new Error(`MCP 服务器不存在: ${String(name)}`)
+    return probeMcpServer(def)
+  })
+  ipcMain.handle('mcp:import-json', (_e, rawJson: unknown) => {
+    const raw = optionalRawString(rawJson, 'rawJson')
+    if (raw === undefined) throw new Error('rawJson 不能缺省')
+    const { defs, errors } = parseMcpJsonSnippet(raw)
+    const imported: McpMeta[] = []
+    const existing = new Set(listMcp(ctx.sharedDir).map((item) => item.name))
+    for (const def of defs) {
+      if (existing.has(def.name)) {
+        errors.push(`${def.name}: 已存在同名 MCP 服务器，已跳过`)
+        continue
+      }
+      try {
+        imported.push(saveMcp(ctx.sharedDir, def))
+        existing.add(def.name)
+      } catch (error) {
+        errors.push(`${def.name}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    return { imported, errors }
   })
 
   // === Hooks ===
@@ -232,5 +263,37 @@ export function registerExtensionsIpc(ctx: IpcContext) {
   ipcMain.handle('sources:browse', (_e, id: unknown) => ({ assets: browseSource(ctx.sharedDir, parseId(id, 'id')) }))
   ipcMain.handle('sources:import-skill', (_e, id: unknown, relPath: unknown) => {
     return importSkillFromSource(ctx.sharedDir, parseId(id, 'id'), parseContent(relPath, 'relPath'))
+  })
+
+  // === 本机 CLI 反向扫描纳管（扩展 v2） ===
+  ipcMain.handle('extensions:scan-local', () => {
+    ensureSharedDir(ctx.sharedDir)
+    return scanLocalCliAssets(ctx.sharedDir, home())
+  })
+  ipcMain.handle('extensions:import-local', (_e, items: unknown) => {
+    if (!Array.isArray(items)) throw new Error('items 必须是数组')
+    if (items.length > 500) throw new Error('items 数量过多')
+    const parsed: CliImportItemInput[] = items.map((raw, index) => {
+      const label = `items[${index}]`
+      const body = record(raw, label)
+      assertKeys(body, ['kind', 'name', 'sourcePath', 'description', 'transport'], label)
+      if (body.kind !== 'skill' && body.kind !== 'mcp') throw new Error(`${label}.kind 必须是 skill/mcp`)
+      const name = parseId(body.name, `${label}.name`)
+      const sourcePath = optionalRawString(body.sourcePath, `${label}.sourcePath`)
+      if (sourcePath !== undefined && !sourcePath.trim()) throw new Error(`${label}.sourcePath 不能为空`)
+      const description = optionalRawString(body.description, `${label}.description`)
+      if (body.kind === 'skill') {
+        if (sourcePath === undefined) throw new Error(`${label}.sourcePath 不能缺省`)
+        return { kind: 'skill', name, sourcePath: sourcePath.trim(), ...(description !== undefined ? { description } : {}) }
+      }
+      if (body.transport === undefined) throw new Error(`${label}.transport 不能缺省`)
+      return {
+        kind: 'mcp',
+        name,
+        ...(description !== undefined ? { description } : {}),
+        transport: assertMcpTransport(body.transport)
+      }
+    })
+    return importLocalCliAssets(ctx.sharedDir, parsed)
   })
 }

@@ -2,6 +2,7 @@
 // 新增后端（claude / codex …）时实现此接口并在 registry 注册即可。
 import type { BackgroundTaskKind, ContextUsagePatch, TaskBackgroundWait, TaskEvent, ThinkingLevel } from '../../shared/types'
 import type { PermissionRequest } from '../../shared/contracts'
+import type { McpTransport } from '../../shared/extensions'
 export type { PermissionRequest } from '../../shared/contracts'
 
 /**
@@ -248,6 +249,12 @@ export interface BackendMcpEndpoint {
   toolNames?: string[]
 }
 
+/** 按会话动态注入的外部 MCP 服务器（来源于共享目录 mcp/<name>.mcp.json，不改写用户全局配置） */
+export interface BackendExtraMcpServer {
+  name: string
+  transport: McpTransport
+}
+
 export interface BackendTurnOptions {
   idleTimeoutMs?: number
   /** 本回合覆盖的思考强度（缺省沿用会话建立时的档位） */
@@ -265,6 +272,8 @@ export interface AgentBackend {
   systemPromptMode?: SystemPromptMode
   /** 委派协作协议通道能力（缺省按 'prompt' 处理，兼容旧测试桩） */
   delegationTransport?: DelegationTransport
+  /** 声明本后端支持按会话动态注入外部 MCP 服务器（不改写用户全局配置） */
+  supportsSessionMcp?: boolean
   /**
    * 声明 `start` 的 resumeSessionId 通路会真实恢复该 provider 会话（跨进程续聊）。
    *
@@ -321,6 +330,8 @@ export interface AgentBackend {
     systemPrompt?: string
     /** 按会话隔离注入的 AgentDeck MCP 端点：仅 delegationTransport='mcp' 的后端挂入本会话 */
     mcpEndpoint?: BackendMcpEndpoint
+    /** 按会话动态注入的外部 MCP 服务器（仅 supportsSessionMcp=true 的后端生效） */
+    extraMcpServers?: BackendExtraMcpServer[]
     /** 宿主任务标识：供 CLI overlay 等需要跨回合/跨恢复保持确定性目录路径的后端生成稳定前缀 */
     taskId?: string
     resumeSessionId?: string

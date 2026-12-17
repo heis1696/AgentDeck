@@ -1142,6 +1142,52 @@ assert.equal(worktreeDelete.disabled, true, '托管工作树检出时删除分�
 assert.match(worktreeDelete.title, /工作树/)
 delete integration.worktreePath
 
+{
+  const originalReviews = api.integrations
+  const synced = { ...integration, preflight: 'identical', mergeBaseSha: base, preflightReason: '两端快照相同' }
+  const managed = { ...integration, kind: 'worktree', taskId: 'viewer', taskTitle: '只读任务', branch: 'viewer', needsMerge: false }
+  const result = { currentBranch: 'main', currentHeadSha: head, items: [managed, synced], mainDirty: false }
+  api.integrations = async () => ok(result)
+  await open({ dir, mode: 'working-tree' })
+  await input(query('.gw-nav-filter'), '只读任务')
+  assert.equal(all('.gw-task-branch').length, 1)
+  await key(query('.gw-nav-filter'), 'Escape')
+  assert.equal(all('.gw-task-branch').length, 2)
+  assert.equal(query('.gw-review-link').textContent.trim(), '1 待合入')
+  assert.equal(query('.badge', tab(/集成分支审查/)).textContent, '1')
+  await click(query('.gw-review-link'))
+  assert.match(query('.gw-review').textContent, /内容相同.*历史待确认/)
+  assert.match(query('.gw-review').textContent, /两端快照相同/)
+  assert.equal(last('diff').baseRef, base)
+  const beforeMerge = count('merge')
+  await click(button(/合入当前分支/))
+  assert.match(ui.getState().confirm.body, /topic.*→ main.*\n.*常规 Git 合入/)
+  await act(async () => ui.confirmHost.respond(false))
+  assert.equal(count('merge'), beforeMerge)
+  await click(button(/比较两端快照/))
+  await waitFor(() => last('compareRefs')?.mode === 'two-dot', '按两端提交比较文件快照')
+  assert.equal(last('compareRefs').baseRef, head)
+  assert.equal(last('compareRefs').targetRef, firstParent)
+  await click(button(/关闭对比/, query('.gw-compare-pane')))
+  api.integrations = async () => ok({ ...result, mainDirty: true, items: [{ ...synced, preflight: 'conflict', preflightConflicts: ['src/conflict.ts'] }] })
+  await refresh()
+  assert.equal(button(/合入当前分支/).disabled, true)
+  assert.match(query('.gw-review').textContent, /未提交改动/)
+  assert.match(query('.gw-review').textContent, /src\/conflict.ts/)
+  api.integrations = async () => ok({ ...result, currentHeadSha: secondParent })
+  await refresh()
+  assert.ok(!query('.gw-review-link') && !query('.gw-review'))
+  assert.match(host.textContent, /目标分支或提交已变化/)
+  let releaseReviews
+  api.integrations = () => new Promise(resolve => { releaseReviews = resolve })
+  await click(button(/重试审查/))
+  api.integrations = async () => ok({ ...result, items: [] })
+  await open({ dir: '/review-replacement', mode: 'integrations' })
+  await act(async () => releaseReviews(ok(result)))
+  assert.ok(!query('.gw-review-link') && !query('.gw-review'), '切仓后不得展示上个仓库的审查')
+  api.integrations = originalReviews
+}
+
 status = { ...dirty, conflictKind: 'merge', conflictFiles: ['src/a.txt'] }
 await open({ dir, mode: 'working-tree', focusFile: 'src/a.txt' })
 assert.match(query('.gw-conflict').textContent, /merge.*a\.txt/)
@@ -1695,6 +1741,17 @@ assert.deepEqual(added, ['/picked-repo'])
   await waitFor(() => count('sync') === syncStart + 3, '推送遇 non-fast-forward 应自动拉取并重试推送')
   assert.deepEqual(calls.filter(([name]) => name === 'sync').slice(-3).map(([, req]) => req.op), ['push', 'pull', 'push'])
   assert.equal(last('sync').expectedHeadSha, mergedHead, '自动拉取后重试推送应携带最新 HEAD SHA')
+  status = { ...dirty, behind: 2 }
+  await refresh()
+  const beforeDrift = count('sync')
+  api.sync = async request => {
+    remember('sync', request)
+    status = { ...dirty, branch: 'changed-elsewhere' }
+    return ok({ op: request.op, summary: '拉取完成' })
+  }
+  await click(button(/首次推送|推送/, query('.gw-topbar')))
+  assert.equal(count('sync'), beforeDrift + 1, '自动拉取后分支发生变化，不得继续推送')
+  assert.equal(last('sync').op, 'pull')
   status = dirty
   await refresh()
 

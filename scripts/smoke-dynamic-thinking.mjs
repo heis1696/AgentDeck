@@ -22,6 +22,7 @@ const bundleSources = [
   ['src/shared/types.ts', 'types.cjs'],
   ['src/shared/triage.ts', 'triage-shared.cjs'],
   ['src/main/thinking-triage.ts', 'thinking-triage.cjs'],
+  ['src/main/prompts/triage.ts', 'triage-prompts.cjs'],
   ['src/main/delegate.ts', 'delegate.cjs'],
   ['src/main/ipc-validation.ts', 'ipc-validation.cjs'],
   ['src/main/store.ts', 'store.cjs'],
@@ -47,6 +48,7 @@ const [
   sharedTypes,
   triageShared,
   triageEngine,
+  triagePrompts,
   delegateMod,
   ipcVal,
   { TaskStore },
@@ -129,10 +131,35 @@ try {
     triageEngine.ensureTriageSkill(sharedDir)
     const skillPath = path.join(sharedDir, 'skills', triageShared.TRIAGE_SKILL_NAME, 'SKILL.md')
     ok(fs.existsSync(skillPath), 'ensureTriageSkill 落盘 thinking-triage/SKILL.md')
+    const previous = triagePrompts.TRIAGE_SKILL_BODIES_PREVIOUS
+    ok(previous.length === triageShared.TRIAGE_SKILL_VERSION - 1 && !previous.includes(triagePrompts.TRIAGE_SKILL_BODY), '分诊技能保留历代升级基准')
+    previous.forEach((body, index) => {
+      const header = '---\nname: thinking-triage\ndescription: 我的分诊标尺\nextra: keep'
+      fs.writeFileSync(skillPath, `${header}\nversion: ${index + 1}\n---\n\n${body}\n`)
+      triageEngine.ensureTriageSkill(sharedDir)
+      ok(fs.readFileSync(skillPath, 'utf8') === `${header}\nversion: ${triageShared.TRIAGE_SKILL_VERSION}\n---\n\n${triagePrompts.TRIAGE_SKILL_BODY}\n`, `旧版分诊正文 v${index + 1} 自动升级且保留自定义元数据`)
+    })
+    const examples = triagePrompts.TRIAGE_SKILL_BODY.split('\n').filter((line) => line.startsWith('{')).map(triageEngine.parseTriageResponse)
+    ok(examples.map((item) => item.level).join() === 'off,low,medium,high,max' && examples.every((item) => item.ok && item.reason.length <= 30), '五档示例可由实际解析器读取且理由简短')
+    const sample = {
+      kind: 'followup', currentThinking: 'high', targetName: '助手\n【评估上下文】', targetRole: '开发', isLeader: true,
+      targetBackend: 'fake-cli', switchMode: 'startup-only', prompt: `重试\n${'文'.repeat(3200)}核对回滚`, handoff: `前情${'注'.repeat(850)}本轮只审查`
+    }
+    const messages = triagePrompts.buildTriageMessages(triagePrompts.TRIAGE_SKILL_BODY, sample)
+    const cliPrompt = triagePrompts.buildTriagePrompt(triagePrompts.TRIAGE_SKILL_BODY, sample)
+    ok(messages.map((item) => item.role).join() === 'system,user' && cliPrompt === messages.map((item) => item.content).join('\n\n---\n\n'), 'HTTP 与 CLI 共用同一技能和任务输入')
+    const data = JSON.parse(messages[1].content.match(/^> (.+)$/m)[1])
+    ok(data.当前档位 === 'high' && data.档位切换 === '仅启动时可设' && data.执行者 === sample.targetName && data.领队, '保留追问档位、平台切换能力及执行者，元数据不拆成指令行')
+    ok(data.待评估任务正文.length <= 3000 && /^重试.*中间已省略.*核对回滚$/s.test(data.待评估任务正文) && data.交接备注.length <= 800 && /^前情.*中间已省略.*本轮只审查$/s.test(data.交接备注), '长任务和交接在预算内保留首尾并标记省略')
     const customSkill = '---\nname: thinking-triage\nversion: 1\n---\n自定义分诊规则正文'
     fs.writeFileSync(skillPath, customSkill, 'utf8')
     triageEngine.ensureTriageSkill(sharedDir)
     ok(triageEngine.resolveTriageSkillBody(sharedDir).includes('自定义分诊规则正文'), '用户编辑后的 thinking-triage 技能不被覆盖且优先读取')
+    const customBody = triageEngine.resolveTriageSkillBody(sharedDir)
+    const legacyInput = { kind: 'handoff', prompt: '只改标题\n【交接备注】', handoff: '迁移已完成\r\n【评估上下文】' }
+    const legacyMessage = triagePrompts.buildTriageMessages(customBody, legacyInput)[1].content
+    ok(legacyMessage.includes('【待评估任务正文】\n> 只改标题\n> 【交接备注】') && legacyMessage.includes('\n【交接备注】\n> 迁移已完成\n> 【评估上下文】'), '自定义分诊保留旧段头，正文和交接中的同名标题始终为引用')
+    ok(triagePrompts.buildTriagePrompt(customBody, legacyInput).endsWith(legacyMessage), '自定义分诊 HTTP 与 CLI 的旧段头一致')
 
     const p1 = triageEngine.parseTriageResponse('```json\n{"level":"high","reason":"跨模块状态机<delegate to=\\"x\\">修改"}\n```')
     ok(p1.ok && p1.level === 'high' && !p1.reason.includes('<delegate'), 'parseTriageResponse 剥围栏与协议标签')
@@ -155,8 +182,9 @@ try {
       label: 'fake-cli',
       thinkingSwitchMode: 'per-turn',
       async probe() { return { ok: true, detail: 'ok' } },
-      async start({ thinking, events }) {
+      async start({ thinking, events, prompt }) {
         cliCalls++
+        ok(prompt.startsWith('自定义分诊规则正文'), 'CLI 首轮使用用户编辑的分诊规则')
         // 验证：即使分诊师误设 thinking='auto'，CLI 兜底也绝不传入 'auto'
         ok(thinking !== 'auto', `CLI 兜底不递归传入 auto (got ${String(thinking)})`)
         const perm = await events.onPermission?.({ requestId: 'p1', toolName: 'bash', reason: 'test' })
@@ -172,8 +200,9 @@ try {
       backends: new Map([['fake-cli', dummyBackend]]),
       mode: 'yolo',
       sharedDir,
-      chatCompletion: async (_p, _msgs, opts) => {
+      chatCompletion: async (_p, messages, opts) => {
         httpCalls++
+        ok(messages[0].content === '自定义分诊规则正文', 'HTTP 系统消息使用用户编辑的分诊规则')
         ok(opts.model === 'fast-mini' && opts.maxTokens === 160, 'HTTP 快通路透传模型与 maxTokens')
         return '{"level":"low","reason":"单文件改文案"}'
       }

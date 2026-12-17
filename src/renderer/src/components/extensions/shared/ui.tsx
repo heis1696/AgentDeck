@@ -68,7 +68,7 @@ export function filterAssets(list: DiscoveredAsset[], query: string, kind: 'all'
 
 /** 安装目标 chip 行：点击安装 / 卸载；outdated 显示重新同步（MCP / Hooks 共用） */
 export function TargetChips({ targets, states, busy, onToggle }: {
-  targets: Array<{ id: string; label: string; hint: string }>
+  targets: readonly { id: string; label: string; hint: string }[]
   states: Record<string, SyncState> | undefined
   busy: boolean
   onToggle: (targetId: string) => void

@@ -14,10 +14,11 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | `handoff.ts` | 阶段接力协议 `CONTINUE_BLOCK`、接力按钮指令、接手/手动启动确认、标题重命名 | `runner.ts` |
 | `fork.ts` | 会话分叉（Fork）首轮边界提示词：`buildForkNativePrompt`（防继续推进原任务未完事项）与 `buildForkSnapshotPrompt`（逐行引用参考摘要） | `runner.ts` |
 | `meeting.ts` | 会议优先规则、汇报/质疑/答辩/综合/强制综合五类发言、纪要 schema、主席插话、办公室会话引导、只读调查的派单与回灌 | `meeting-controller.ts`、`agent-sessions.ts`、`runner.ts` |
-| `forge.ts` | 锻造师技能正文（v5 现行 + V1–V4 升级比对基准）、SKILL.md、生成/改进/评测三模式 prompt | `agent-forge.ts` |
-| `triage.ts` | 分诊师技能正文（`thinking-triage`，v1 现行 + 升级比对基准）、SKILL.md、任务/追问分诊上下文与 HTTP/CLI 双通路 prompt | `thinking-triage.ts` |
+| `forge.ts` | 锻造师技能 `agent-crafter`（v6，保留 v1–v5 升级基准）、SKILL.md、生成/改进/评测三种模式 | `agent-forge.ts` |
+| `triage.ts` | 分诊师技能 `thinking-triage`（v2，保留 v1 升级基准）、SKILL.md、HTTP/CLI 共用的分诊上下文 | `thinking-triage.ts` |
 | `council.ts` | 脑内会议（Inner Council）首轮开题（`councilRound1Prompt`）、次轮交叉质询（`councilRound2Prompt`）与回灌纪要（`innerCouncilFeedback`） | `inner-council.ts` |
-| `git.ts` | 内置 Git 工作台 AI Commit Message 起草提示词（`buildGitCommitMessages`）与 4 类派单任务提示词（`buildGitTaskPrompt`：解冲突 / 审查改动 / 解释提交 / 拆提交） | `git-ui/ai.ts` |
+| `git.ts` | Git 助手起草提交信息（`buildGitCommitMessages`）与工作台交给执行 Agent 的五类任务（`buildGitTaskPrompt`，涵盖解冲突、审查改动、解释提交、拆提交、总结对比） | `git-ui/ai.ts` |
+| `quoted-data.ts` | 用 `> ` 逐行引用输入，转义特殊行分隔符。锻造师和分诊师的内置模板使用单行 JSON，自定义技能保留分段标题，Git 助手保留 Diff 行结构 | `forge.ts`、`triage.ts`、`git.ts` |
 | `personas.ts` | 预置队伍的默认人设（只影响新装/迁移补缺） | `agents.ts` |
 
 本目录只放纯字符串与纯模板函数：不 import electron、不放解析器与业务逻辑。解析器在 `delegate.ts`（委派/咨询/调查/接力/评估/审核）、`meeting-controller.ts`（表态/反对/纪要）、`goal-controller.ts`（checkpoint）。
@@ -30,9 +31,9 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 
 1. 普通正文使用 `【任务】` 标头。仅当有 `parentTaskId` 且正文以 `【只读协作约定】` 或 `【子任务指令】` 加换行开头时，沿用已有标头，不再套 `【任务】`。原生系统提示后端直接发送正文，fallback + MCP 前置 `buildFallbackMcpBrief`，fallback + Prompt 通过 `buildAgentPrompt` 注入身份。`buildUserRulesSection` 按角色注入用户定义的全局与工作区开发规则。
 2. `handoffNoteBlock`：有指派交接备注时
-3. `buildDelegationBlock`：该 agent 有队员、非 dsh、不是调查子任务、**不是办公室会话**时
-4. `CONTINUE_BLOCK`：不是委派子任务、**不是办公室会话**时
-5. `HANDOFF_RECEIVE_CUE`（+ `HANDOFF_START_CONFIRMED_CUE`）：接力后继任务
+3. 具备领队资格且有可用队员时，MCP 使用 `buildMcpDelegationBlock`，文本协议使用 `buildDelegationBlock`。
+4. 关联 Issue 的顶层任务可接力。MCP 用 `buildMcpContinueBlock` 按后继身份与备注权限组装，文本协议用 `CONTINUE_BLOCK`。
+5. 后继任务按通道追加 `MCP_HANDOFF_RECEIVE_CUE` 或 `HANDOFF_RECEIVE_CUE`，用户手动确认时追加 `HANDOFF_START_CONFIRMED_CUE`。转交任务保留自己的接收提示。
 6. `buildWorkspaceMemoryIndexBlock`：当任务工作区存在避坑记忆时，在首条用户消息末尾追加紧凑标题目录（不写入 `systemPrompt`，保护 Prompt Cache）；Host Framing 内明确「**默认不写**」保守记忆纪律（常规小任务写 0 条，`context` 背景类仅用户手动维护，单次任务最多新建 2 条，同类优先传旧 `id` 更新）；`buildHostFraming` 与 `buildMcpDelegationBlock` / `buildDelegationBlock` 同时明示「同一队员支持同回合并行派发多张不同指令的子单」，并按 `workspaceKey`（工作区专属分身 / 已停用通用原型）、`resolveConsultMode`（兼容旧 `consultEnabled`）与 `explicitConsultantsOnly`（新版 `ConsultService` 挂载时仅认显式 `Agent.consultants`）过滤活跃名单与咨询说明；挂载自进化服务时注入建队/调优静态纪律
 
 `task.prompt` 按任务来源不同：
@@ -52,7 +53,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 
 **派单上下文**：两种协议都不再自动附带上级任务原文，指令应自包含目标、约束和验收要点。MCP 派单可额外传 `background`（队长提炼的精简背景），指令和背景分别清理工作区路径。直属上级存在、非办公室且原文非空时，MCP 子单可用 `agentdeck_read_parent_task` 按需只读查阅。`scope` 默认 `parent`，`root` 沿 `parentTaskId` 防环上溯至顶层非办公室任务；`offset` 默认 0，`limit` 默认 8000，范围 200–32000，按 `nextOffset` 翻页。`agentdeck_context` 只提供元信息；查询结果带参考警示，不改变子任务指令优先级。
 
-**家族临时备注**：顶层负责人可管理，委派子单（含有下属的子单）、办公室、脑内会议和 1v1 专项咨询子单只读，未挂端口时不提供工具。子单仍接收备注，需共享的发现写入交付报告。队长默认不写、常规推进不写；分阶段/接力任务初期定好施工步骤与阶段边界后，可按需锚定完整施工路线和关键施工细节，防止各棒偏离主线，阶段推进后可更新；也可在回灌中按需提炼跨阶段或跨派单必须遵守的新约定、关键契约或接口发现。常规及预算收尾的 `buildMcpReportFeedback` 只对具有管理权限且已挂端口的会话在自评步骤提示此选项，严禁写执行流水账。
+**家族临时备注**：顶层负责人可管理，委派子单（含有下属的子单）、办公室、脑内会议和 1v1 专项咨询子单只读，未挂端口时不提供工具。子单仍接收备注，需共享的发现写入交付报告。队长默认不写、常规推进不写；分阶段/接力任务初期定好施工步骤与阶段边界后，可按需锚定完整施工路线和关键施工细节，防止各棒偏离主线，阶段推进后可更新；也可在回灌中按需提炼跨阶段或跨派单必须遵守的新约定、关键契约或接口发现。常规及预算收尾的 `buildMcpReportFeedback` 只对具有管理权限且已挂端口的会话在自评步骤提示此选项，严禁写执行流水账。单条上限由 `FAMILY_NOTE_MAX_CHARS`（2000 字）同源声明在 Host Framing、`MCP_CONTINUE_BLOCK` 与 MCP 工具 schema（含 `maxLength`），写入口超长直接硬拒写（返回 `invalid-input` 与实际/上限字数，绝不静默截断），引导详尽长方案落仓库文档或在备注按阶段拆条；首条注入块与运行中增量块共用 `FAMILY_NOTES_INJECT_MAX_CHARS`（8000 字）总预算。
 
 ### 2.2 后续回合（`sendTurn` / `followUp`）
 
@@ -72,9 +73,24 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 目标模式同会话续轮 | `goalRoundRecap` |
 | 会议发言 | `reportPrompt` / `challengePrompt` / `defensePrompt` / `reviewPrompt` / `synthPrompt` / `forcedSynthesisPrompt`（都以 `meetingPriority` 开头） |
 | 用户点「接力下一阶段」 | `HANDOFF_CUE` +（重启后有未确认派单时）`delegateRecoveryNotice` |
-| MCP 委派回灌的追问引导 | `buildMcpReportFeedback` 非 final 档的【下一步】第 3 步：审核 fail 优先 `agentdeck_followup_worker({ childTaskId, prompt })` 原单返工（pass 后才合入），废弃重做才改派新单（fail 废弃单集成时自动跳过） |
+| MCP 委派回灌的追问引导 | `buildMcpReportFeedback` 仅在非 final 档提示追问。原单返工前核对 `canFollowUp`，新交付重新审核。保留 fail 的废弃单集成时自动跳过。 |
 
-**MCP 追问的定位边界**（`buildHostFraming` / `buildMcpDelegationBlock` / 追问工具 description 三处同口径）：`agentdeck_followup_worker` 只用于**同一子单的延续工作**——同单返工、审核 fail 后补改、追问报告细节或只读审码复核，复用原会话与原分支线性追加；独立新需求或可并行的新模块必须用 `agentdeck_dispatch_worker` 派新单（追问会把工作串行化并污染原单上下文）。回灌报告条目在 MCP 模式带 `[子单标识] childTaskId=…` 行标注可追问/不可追问与追问轮次（`childReportEntry` 第 5 参数，仅 MCP 模式传入）；标题行格式被 smoke-delegate 整行正则钉住，追加标识只出现在标题下一行。审核 fail 且未翻盘为 pass 的废弃单，集成时自动跳过合入、工作分支保留待查。
+**MCP 工具选择与回执**
+
+参照 MCP 2025-11-25 规范的 Server Features / Tools 章节，`description` 说明用途、易混淆的操作与关键副作用，`inputSchema` 声明参数类型、枚举和上限。宿主提示保留角色、权限和执行顺序。工具返回 `isError` 时按拒因和可选项纠正。动态资格由 `agentdeck_context` 和实际调用校验，避免逐轮改写 `tools/list`。
+
+| 需求 | 工具与标识 | 处理结果 |
+|---|---|---|
+| 独立交付 | `agentdeck_dispatch_worker` 用队员名称 | `pending` 已受理，提交完本批结束回复。仅处置先行回灌的失败单，其余继续执行。 |
+| 查验当前现场 | `agentdeck_investigate` 共享只读工作区 | 调查单不审核、不可追问。办公室仅会议发言回合可用。 |
+| 原单补改或复核 | `agentdeck_followup_worker` 用 `[子单标识]` 的 `childTaskId` | 只选 `delegation.followableChildren` 中 `canFollowUp=true` 的原单。独立需求另派。 |
+| 读完整报告 | `agentdeck_read_report` 传委派数字 `seq` 或 `readableReports` 的 `reportId`，二选一 | `hasMore=true` 时保留标识，用 `nextOffset` 继续读。 |
+| 审核交付 | `agentdeck_submit_review` 用 `activeReports` 中 `reviewable=true` 的 `seq` | 审核与合入分开判断。检查 `merge.status` 后再报告是否合入当前分支。 |
+| 专项咨询 | `agentdeck_consult_captain` 续聊核对 `consult.activeConsults` 的对象、`consultId` 与 `canContinue` | 默认等待确认，auto 模式直接执行。同一咨询的追问合并提交。 |
+
+`childReportEntry` 在报告标题下一行写 `[子单标识]`，保留原有标题格式。动态编制下派单与调查共用初始名册，`to` 不设静态枚举，运行时用最新名册校验。`canInvestigate` 和 `canConcludeRelay` 可从 `agentdeck_context` 获取。`agentdeck_ask_user` 一次提交相关问题，受理后结束回复，避免再登记接力或收官。
+
+回归重点见 `scripts/smoke-prompts.mjs` 和 `scripts/smoke-mcp-delegation.mjs`。比较提示长度时固定角色、能力和名册，分别计量宿主、派发约定、接力块及工具列表序列化后的字符串长度。字符数只能用于比较文案体量，实际 token 成本与选工具准确率需按后端实测。
 
 ### 2.3 办公室会话（会议发言 / 咨询应答）
 
@@ -157,9 +173,19 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 - 专项咨询（Consult 2.0）：`【系统·专项咨询】`、`【系统·专项咨询追问（第`、`【系统·咨询回复】`、`### 队长 `、`agentdeck_consult_captain`、`consultId`（`HostRoleKind='consult'` 与 `workspaceKind='shared-readonly'` 组合文案）
 - 回灌消息结构：队员可控段在 `\n\n【下一步】` 之前结束（smoke-delegate 以此截取黑盒断言范围）
 
-## 7. 锻造师技能的升级规则
+## 7. 系统 Agent 提示词与技能升级
 
-共享目录的 `skills/agent-crafter/SKILL.md` 可以被用户编辑。`ensureForgeSkill` 只升级「未经编辑的旧版」：文件版本低于 `FORGE_SKILL_VERSION`，且正文与 `FORGE_SKILL_BODIES_PREVIOUS` 中某一代逐字相同。所以改内置正文必须：
+三个系统 Agent 的提示词由专用入口组装。修改普通队员的默认人设不会改变这些入口。
+
+- **锻造师**在首次读取技能前检查升级。仅首次生成且核心职责不明时允许澄清。跳过或留空后应直接返回六字段草稿，重复提问会提示重试。改进只传六个可编辑字段与反馈。内置评测仅传 `role` 和 `systemPrompt`，自定义评测额外保留 `name`、`note` 和 `model`。用三条应接、两条不应接的任务检验分工。应用按实际判定复算命中率，判定缺失或类型错误时拒绝计分。
+- **分诊师**按本轮待交付内容从 `off / low / medium / high / max` 选档。任务和交接分别保留最多 3000、800 个字符，超长时保留首尾并标记省略。HTTP 和 CLI 共用同一份输入，追问的缓存取舍仍由 `applyFollowUpHysteresis` 处理。
+- **Git 助手**只起草一条提交信息。优先使用暂存区，空时回退到未暂存改动。最近提交仅供参考写法，统计与裁剪片段只支持有限结论。工作台另行派发的审查、解释和对比任务保持只读，解冲突与拆提交各有独立的写入范围。
+
+修改后运行 `npm run smoke:prompts`、`npm run smoke:dynamic-thinking` 和 `npm run smoke:git-ui-ai`，分别覆盖锻造模式与升级、分诊双通路与技能保护、Git 取材和操作边界。
+
+`ensureForgeSkill` 和 `ensureTriageSkill` 共用 `skills.ts` 的 `ensureBuiltinSkill`。仅当版本较旧或未标版本，且正文与某一版内置旧正文匹配时，才更新正文和版本号。保留用户的描述、注释和其他 frontmatter 字段。用户改过的正文继续生效。自定义锻造技能保留 `【澄清回答】` 段头，自定义分诊技能保留 `【待评估任务正文】` 和 `【交接备注】` 段头。
+
+更新 `skills/agent-crafter/SKILL.md` 内置正文时须完成两步。
 
 1. `src/shared/forge.ts` 的 `FORGE_SKILL_VERSION` +1；
 2. 把当前正文逐字追加进 `FORGE_SKILL_BODIES_PREVIOUS`。
