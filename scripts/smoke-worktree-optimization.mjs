@@ -400,6 +400,121 @@ try {
     assert.deepEqual(reclaimedCalls, ['t-ret-1'], '⑥ retention.sweepExpiredIssues invokes reclaimWorktrees for expired deleted tasks')
     console.log('PASS ⑥ retention sweep triggers worktree reclaim')
   }
+  // ⑦ 陈旧孤立 .metadata/*.json 忽略/回收 + 残留注册安全不变量 + dismissed 集成不钉树
+  {
+    const repo = initRepo('repo-stale-metadata')
+    const mainSha = runGit(repo, ['rev-parse', 'main'])
+    const wtRoot = path.join(repo, '.agentdeck-worktrees')
+    const metaRoot = path.join(wtRoot, '.metadata')
+    fs.mkdirSync(metaRoot, { recursive: true })
+
+    const staleCases = [
+      { name: 'stale_active_c1', branch: 'agentdeck/stale_active_c1', cleanupStatus: 'active' },
+      { name: 'stale_retained_c1', branch: 'agentdeck/stale_retained_c1', cleanupStatus: 'retained' }
+    ]
+    for (const item of staleCases) {
+      runGit(repo, ['branch', item.branch, 'main'])
+      fs.writeFileSync(path.join(metaRoot, `${item.name}.json`), JSON.stringify({
+        ownerTaskId: `${item.name}_owner`,
+        generationId: `gen-${item.name}`,
+        repoDir: repo,
+        path: path.join(wtRoot, item.name),
+        branch: item.branch,
+        baseSha: mainSha,
+        createdAt: Date.now(),
+        cleanupStatus: item.cleanupStatus
+      }))
+    }
+    const corruptName = 'stale_corrupt_c1'
+    const corruptBranch = 'agentdeck/stale_corrupt_c1'
+    runGit(repo, ['branch', corruptBranch, 'main'])
+    const corruptFile = path.join(metaRoot, `${corruptName}.json`)
+    fs.writeFileSync(corruptFile, '{ this is not valid json')
+    const allStaleNames = [...staleCases.map((item) => item.name), corruptName]
+
+    // 只读巡检（默认 recycleStaleMetadata=false）：目录与注册都不存在的侧车一律忽略，不产出幽灵条目
+    const ignored = await inspectWorktrees(repo, [])
+    for (const name of allStaleNames) {
+      assert.equal(ignored.some((item) => item.name === name), false, `⑦ stale isolated metadata ${name} is ignored by read-only inspect`)
+    }
+    for (const name of allStaleNames) {
+      assert.equal(fs.existsSync(path.join(metaRoot, `${name}.json`)), true, `⑦ read-only inspect keeps stale sidecar ${name}.json`)
+    }
+
+    // 打开 recycleStaleMetadata：物理回收侧车文件本身，且绝不删除同名本地分支（I16）
+    const recycled = await inspectWorktrees(repo, [], { maxAgeMs: 0, recycleStaleMetadata: true })
+    for (const name of allStaleNames) {
+      assert.equal(recycled.some((item) => item.name === name), false, `⑦ recycled stale metadata ${name} stays hidden from inspect items`)
+      assert.equal(fs.existsSync(path.join(metaRoot, `${name}.json`)), false, `⑦ recycleStaleMetadata removes stale sidecar ${name}.json`)
+    }
+    for (const branch of [...staleCases.map((item) => item.branch), corruptBranch]) {
+      assert.equal(await branchExists(repo, branch), true, `⑦ recycling stale metadata never deletes local branch ${branch}`)
+    }
+
+    // 活跃任务持有者的孤立侧车绝不回收（running / queued / gitOperation）
+    const activeName = 'stale_owner_running_c1'
+    const activeBranch = 'agentdeck/stale_owner_running_c1'
+    runGit(repo, ['branch', activeBranch, 'main'])
+    fs.writeFileSync(path.join(metaRoot, `${activeName}.json`), JSON.stringify({
+      ownerTaskId: 'task_running_owner',
+      generationId: 'gen-active-owner',
+      repoDir: repo,
+      path: path.join(wtRoot, activeName),
+      branch: activeBranch,
+      baseSha: mainSha,
+      createdAt: Date.now(),
+      cleanupStatus: 'active'
+    }))
+    await inspectWorktrees(repo, [{ id: 'task_running_owner', status: 'running' }], { maxAgeMs: 0, recycleStaleMetadata: true })
+    assert.equal(fs.existsSync(path.join(metaRoot, `${activeName}.json`)), true, '⑦ stale sidecar owned by a running task is protected from recycling')
+
+    // 目录消失但 .git/worktrees 注册残留：绝不忽略/回收，仍上报 failed + reclaimable:false（无论分支是否还在）
+    const residual = await createWorktree(repo, 'stale_reg_residual_c1', 'main', 'residual_owner')
+    assert.ok(residual, '⑦ residual registration fixture worktree created')
+    const residualMetaFile = path.join(metaRoot, 'stale_reg_residual_c1.json')
+    fs.rmSync(residual.path, { recursive: true, force: true })
+    const residualWithBranch = await inspectWorktrees(repo, [], { maxAgeMs: 0, recycleStaleMetadata: true })
+    const residualItem = residualWithBranch.find((item) => item.name === 'stale_reg_residual_c1')
+    assert.ok(residualItem, '⑦ residual Git registration is never ignored')
+    assert.equal(residualItem.kind, 'failed', '⑦ residual Git registration reports kind failed')
+    assert.equal(residualItem.reclaimable, false, '⑦ residual Git registration is not reclaimable')
+    assert.equal(fs.existsSync(residualMetaFile), true, '⑦ residual registration sidecar is not recycled')
+    runGit(repo, ['update-ref', '-d', `refs/heads/${residual.branch}`])
+    const residualNoBranch = await inspectWorktrees(repo, [], { maxAgeMs: 0, recycleStaleMetadata: true })
+    const residualItemNoBranch = residualNoBranch.find((item) => item.name === 'stale_reg_residual_c1')
+    assert.ok(residualItemNoBranch && residualItemNoBranch.kind === 'failed' && residualItemNoBranch.reclaimable === false,
+      '⑦ residual Git registration still reports failed without branch')
+
+    // shouldKeepTaskWorktree 对 integration.mode === 'dismissed' 的终态任务不再钉住集成 worktree
+    const integBranch = 'agentdeck/task-dismissed'
+    runGit(repo, ['branch', integBranch, 'main'])
+    const dismissedWt = {
+      ownerTaskId: 'task_dismissed',
+      generationId: 'gen-dismissed',
+      repoDir: repo,
+      path: path.join(wtRoot, 'task-dismissed-integrated'),
+      branch: integBranch,
+      baseSha: mainSha,
+      createdAt: Date.now(),
+      cleanupStatus: 'active'
+    }
+    const now = Date.now()
+    const dismissedTask = {
+      id: 'task_dismissed',
+      status: 'done',
+      workdir: dismissedWt.path,
+      createdAt: now - 1000,
+      endedAt: now - 1000,
+      integration: { branch: integBranch, mode: 'dismissed' },
+      worktree: dismissedWt
+    }
+    assert.equal(shouldKeepTaskWorktree([dismissedTask], repo, 'task_dismissed', dismissedWt), false,
+      '⑦ shouldKeepTaskWorktree releases a dismissed terminal integration worktree')
+    const keptTask = { ...dismissedTask, integration: { branch: integBranch, mode: 'integration_branch' } }
+    assert.equal(shouldKeepTaskWorktree([keptTask], repo, 'task_dismissed', dismissedWt), true,
+      '⑦ non-dismissed integration still keeps its worktree by default')
+    console.log('PASS ⑦ stale isolated metadata ignore/recycle, residual registration invariant, dismissed integration release')
+  }
 } finally {
   try { clearWorktreePool() } catch {}
   fs.rmSync(temp, { recursive: true, force: true })

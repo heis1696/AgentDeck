@@ -65,7 +65,7 @@ export function registerSystemIpc(ctx: IpcContext) {
     }
     const items = []
     for (const repoDir of dirs) {
-      const repoItems = await inspectWorktrees(repoDir, tasks, { maxAgeMs })
+      const repoItems = await inspectWorktrees(repoDir, tasks, { maxAgeMs, recycleStaleMetadata: true })
       items.push(...repoItems)
     }
     let totalBytes = 0

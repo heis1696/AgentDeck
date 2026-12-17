@@ -931,6 +931,8 @@ export interface WorktreePruneLease { release(): void }
  *  看板上就不算遗留目录——只按 owner.integration.branch 认归属，不要求 task.workdir 仍指向
  *  它（放弃窗口/用户改绑工作目录都不构成丢弃集成分支的理由；删除任务仍走连带回收）。
  *  owner 任务在册且终态 cancelled 的 worktree 同样保留（现场原样留待人工排查/删任务统一回收）。 */
+const isDismissedIntegration = (mode: string | undefined) => mode === 'dismissed'
+
 export function shouldKeepTaskWorktree(
   tasks: readonly Task[],
   repoDir: string,
@@ -969,8 +971,8 @@ export function shouldKeepTaskWorktree(
   //（tasks:delete → removeWorktree 连目录带分支），清扫不得代替它。
   if (owner?.status === 'cancelled') return true
   const integratedHolders = [
-    ...(owner && worktree && owner.integration?.branch && owner.integration.branch === worktree.branch ? [owner] : []),
-    ...sharedIntegratedHolders.filter((holder) => holder.integration?.branch === worktree?.branch)
+    ...(owner && worktree && owner.integration?.branch && owner.integration.branch === worktree.branch && !isDismissedIntegration(owner.integration?.mode) ? [owner] : []),
+    ...sharedIntegratedHolders.filter((holder) => holder.integration?.branch === worktree?.branch && !isDismissedIntegration(holder.integration?.mode))
   ]
   if (integratedHolders.length) {
     if (options?.maxIntegratedIdleMs === undefined) return true
@@ -1341,6 +1343,19 @@ function readMetadataFile(file: string): WorktreeInfo | null {
     return value as WorktreeInfo
   } catch {
     return null
+  }
+}
+
+/** 枚举 `.metadata/*.json` 的原始文件名（不校验 JSON 内容）：损坏/错位的陈旧侧车也要能被清扫/巡检看见。 */
+function listMetadataFileNames(repoDir: string): string[] {
+  const root = metadataRoot(repoDir)
+  try {
+    return fs.readdirSync(root, { withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.endsWith('.json'))
+      .map((entry) => entry.name.slice(0, -'.json'.length))
+      .filter((name) => name.length > 0)
+  } catch {
+    return []
   }
 }
 
@@ -5529,6 +5544,7 @@ export async function pruneWorktrees(
   try { entries = fs.readdirSync(worktreeDir, { withFileTypes: true }) } catch {}
   const names = new Set(entries.filter((entry) => entry.isDirectory() && entry.name !== WORKTREE_METADATA_DIR).map((entry) => entry.name))
   for (const metadata of listWorktreeMetadata(root)) names.add(path.basename(metadata.path))
+  for (const name of listMetadataFileNames(root)) names.add(name)
   const common = await runGit(root, ['rev-parse', '--git-common-dir'])
   const gitDir = common.ok && common.stdout.trim() ? commonGitDir(root, common.stdout.trim()) : ''
   const registrations = gitDir ? listManagedWorktreeRegistrations(root, gitDir) : new Map<string, RegisteredWorktree>()
@@ -5572,6 +5588,12 @@ export async function pruneWorktrees(
           name,
           reason: `merge 脚手架缺少可靠 owner 元数据，现场保留且未尝试清理${evidence ? `：${evidence}` : ''}`
         })
+        continue
+      }
+      // 磁盘目录与 Git 注册都已彻底不存在的坏/陈旧 sidecar：安全回收侧车文件本身（不删分支），
+      // 不再作为无主残留误报进 failed 清单。
+      if (!fs.existsSync(wtPath) && !registration) {
+        removeMetadata(root, name)
         continue
       }
       const isInitializingCorpse = !metadata
@@ -5828,6 +5850,7 @@ export async function inspectWorktrees(
     maxIntegratedIdleMs?: number
     initializingCorpseMinAgeMs?: number
     now?: number
+    recycleStaleMetadata?: boolean
   } = {}
 ): Promise<WorktreeInspectItem[]> {
   const root = await repositoryRoot(repoDir)
@@ -5837,6 +5860,7 @@ export async function inspectWorktrees(
   try { entries = fs.readdirSync(worktreeDir, { withFileTypes: true }) } catch {}
   const names = new Set(entries.filter((entry) => entry.isDirectory() && entry.name !== WORKTREE_METADATA_DIR).map((entry) => entry.name))
   for (const metadata of listWorktreeMetadata(root)) names.add(path.basename(metadata.path))
+  for (const name of listMetadataFileNames(root)) names.add(name)
   const common = await runGit(root, ['rev-parse', '--git-common-dir'], 15000, readOnlyGitEnv())
   const gitDir = common.ok && common.stdout.trim() ? commonGitDir(root, common.stdout.trim()) : ''
   const registrations = gitDir ? listManagedWorktreeRegistrations(root, gitDir) : new Map<string, RegisteredWorktree>()
@@ -5866,6 +5890,22 @@ export async function inspectWorktrees(
       && sameWorktreePath(metadata.path, wtPath)
       && !!metadata.ownerTaskId.trim()
 
+    // 磁盘目录与 Git 注册都不存在的孤立侧车：无论 cleanupStatus 或元数据是否有效/错位，
+    // 巡检一律忽略（不再产出幽灵条目）。仅在 recycleStaleMetadata 开关打开时回收侧车文件本身；
+    // 严禁触碰任何 Git 分支（I16：审计侧车绝不授权删枝）。
+    if (!existsOnDisk && !registration) {
+      if (options.recycleStaleMetadata === true) {
+        const metadataOwnerId = metadata?.ownerTaskId
+        const activeHolder = !!metadataOwnerId
+          && tasks.some((task) => task.id === metadataOwnerId
+            && (task.status === 'running' || task.status === 'queued' || task.gitOperation !== undefined))
+        const staleAgeMs = metadata ? Math.max(0, now - metadata.createdAt) : undefined
+        if (!activeHolder && (!metadata || !reliableMetadata || metadata.cleanupStatus !== 'removed' || (staleAgeMs !== undefined && staleAgeMs >= maxAgeMs))) {
+          removeMetadata(root, name)
+        }
+      }
+      continue
+    }
     if (!existsOnDisk && reliableMetadata && metadata?.cleanupStatus === 'removed') {
       const hasLiveBranch = Boolean(metadata.branch
         && metadata.branch.startsWith(MANAGED_BRANCH_PREFIX)
@@ -5906,6 +5946,25 @@ export async function inspectWorktrees(
           : (isIntegrationBranch(metadata.branch)
             ? 'integration branch is only deletable via explicit task deletion'
             : 'worktree already removed; branch retained (audit sidecar cannot authorize branch deletion)')
+      })
+      continue
+    }
+    // 安全不变量（M1 / 14b-ii）：目录消失但 Git 注册残留时绝不能忽略。
+    // 可靠 removed 侧车已在上一分支上报 failed；其余元数据状态在这里兜底为不可回收 failed。
+    if (!existsOnDisk && registration && !(reliableMetadata && metadata?.cleanupStatus === 'removed')) {
+      const branch = metadata?.branch || registration.branch
+      items.push({
+        repoDir: root,
+        name,
+        path: wtPath,
+        ...(branch ? { branch } : {}),
+        ...(metadata?.ownerTaskId && metadata.ownerTaskId !== WORKTREE_POOL_OWNER ? { ownerTaskId: metadata.ownerTaskId } : {}),
+        kind: 'failed',
+        ...(metadata?.createdAt !== undefined ? { createdAt: metadata.createdAt, ageMs: Math.max(0, now - metadata.createdAt) } : {}),
+        sizeBytes: 0,
+        sizeEstimated: false,
+        reclaimable: false,
+        reason: `worktree directory is gone but Git registration remains: ${registration.registrationPath}`
       })
       continue
     }
@@ -6026,8 +6085,8 @@ export async function inspectWorktrees(
       reclaimable = !shouldKeepTaskWorktree(tasks, root, metadata.ownerTaskId, metadata, { maxIntegratedIdleMs: options.maxIntegratedIdleMs, now }) && (maxAgeMs === 0 || (ageMs !== undefined && ageMs >= maxAgeMs))
       reason = metadata.cleanupReason ?? 'previous cleanup failed'
     } else if (
-      (owner && owner.integration?.branch && owner.integration.branch === metadata.branch && owner.status !== 'cancelled')
-      || tasks.some((t) => t.id !== metadata.ownerTaskId && t.integration?.branch === metadata.branch && sameWorktreePath(t.worktree?.path || t.workdir, metadata.path) && t.status !== 'cancelled')
+      (owner && owner.integration?.branch && owner.integration.branch === metadata.branch && owner.status !== 'cancelled' && !isDismissedIntegration(owner.integration?.mode))
+      || tasks.some((t) => t.id !== metadata.ownerTaskId && t.integration?.branch === metadata.branch && sameWorktreePath(t.worktree?.path || t.workdir, metadata.path) && t.status !== 'cancelled' && !isDismissedIntegration(t.integration?.mode))
     ) {
       const kept = shouldKeepTaskWorktree(tasks, root, metadata.ownerTaskId, metadata, { maxIntegratedIdleMs: options.maxIntegratedIdleMs, now })
       const anyActiveHolder = (owner && (owner.status === 'running' || owner.status === 'queued'))
