@@ -352,7 +352,7 @@ src/
 
 - **B. 阶段 2 核心 SmartGit 主力功能**：
   1. **Log Graph 提交拓扑图（`src/main/git-ui/log.ts` + `src/shared/git-ui.ts` + `LogGraphPane.tsx`）**：
-     - 分页拉取 `git log --topo-order`（`200` 条/页，支持「全部分支 / 仅当前分支」、按消息/作者/Hash/分支实时搜索过滤）；
+     - 分页拉取 `git log --date-order`（按提交时间排序，各分支按时间交错且子先于父；`200` 条/页，支持「全部分支 / 仅当前分支」、按消息/作者/Hash/分支实时搜索过滤）；
      - 纯函数 `computeCommitLanes` 计算多轨泳道与连线，`tokens.css` 增补 `--git-lane-0..7`（暗/浅双主题）；手写定高虚拟滚动 + SVG 泳道连线 + Ref 胶囊（HEAD/本地分支/远端分支/Tag/集成分支）；右侧展示提交详情、改动文件表（含 `+/-` 统计）与点击预览左右分栏 Diff。
   2. **完整分支 / Tag / Stash 管理（`src/main/git-ui/refs.ts`）**：
      - 左侧折叠树展示本地分支、远端分支、Tags、Stashes 与 AgentDeck 联动；

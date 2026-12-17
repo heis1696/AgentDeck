@@ -32,7 +32,7 @@ export function useGitFeedback(bridge: GitUiBridge, dir?: string) {
       ...bridge,
       repos: dirs => observe('列出仓库', () => bridge.repos(dirs), true),
       status: path => observe('读取仓库状态', () => bridge.status(path), true),
-      integrations: path => observe('读取集成分支', () => bridge.integrations(path), true),
+      integrations: (path, mode) => observe('读取集成分支', () => bridge.integrations(path, mode), true),
       outputList: path => observe('读取命令日志', () => bridge.outputList(path), true),
       refs: path => observe('读取分支与标签', () => bridge.refs(path), true),
       log: input => observe('读取提交历史', () => bridge.log(input), true),

@@ -149,6 +149,8 @@ try {
   assert.equal(invokes.length, 37)
   assert.deepEqual([...handlers.keys()].sort(), invokes.sort())
   for (const handle of handlers.values()) code(await handle({}, null), 'bad-request')
+  code(await handlers.get('git-ui:integrations')({}, { repoDir: dir, mode: 'invalid' }), 'bad-request')
+  code(await handlers.get('git-ui:integrations')({}, { repoDir: dir, mode: 'summary', extra: true }), 'bad-request')
   code(await handlers.get('git-ui:stage')({}, { dir, files: ['../outside'] }), 'bad-request')
   code(await handlers.get('git-ui:sync')({}, { dir, op: 'push', force: true }), 'bad-request')
   code(await handlers.get('git-ui:sync')({}, { dir, op: 'fetch', allowInteractiveAuth: 'true' }), 'bad-request')
@@ -1103,6 +1105,13 @@ try {
     const taskList = [task, duplicate, missing, orphanTask]
     const deps = { store: { list: () => taskList, get: id => taskList.find(item => item.id === id) }, issueStore: { get: () => undefined }, runner: {}, output: new GitOutput(temp) }
     const detail = data(await getIntegrations(deps, repo))
+    const summary = data(await getIntegrations(deps, repo, 'summary'))
+    assert.equal(summary.summaryOnly, true)
+    assert.equal(detail.summaryOnly, undefined)
+    const badges = list => list.items.map(({ branch, aheadCount, needsMerge }) => ({ branch, aheadCount, needsMerge }))
+    assert.deepEqual(badges(summary), badges(detail))
+    assert.ok(summary.items.every(item => !item.preflight && !item.changedFiles.length))
+    assert.equal(data(await handlers.get('git-ui:integrations')({}, { repoDir: repo, mode: 'summary' })).summaryOnly, true)
     const guarded = await guardDirectory(deps, repo)
     assert.equal(detail.items.filter(item => item.needsMerge).length, 2)
     assert.equal(guarded.pendingIntegrationCount, 2)

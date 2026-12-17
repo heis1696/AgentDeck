@@ -132,7 +132,9 @@ export class GitWorkbenchService implements GitUiBridge {
 
   status(dir: string) { return this.run(async () => getStatus(await this.context(dir))) }
   diff(input: GitUiDiffRequest) { return this.run(async () => getDiff(await this.context(input.dir), input)) }
-  integrations(dir: string) { return this.run(async () => getIntegrations(this.ports, (await this.context(dir)).repoDir)) }
+  integrations(dir: string, mode?: 'summary') {
+    return this.run(async () => getIntegrations(this.ports, (await this.context(dir)).repoDir, mode))
+  }
 
   private async authorize(ctx: RepoContext, fetch = false) {
     if (!fetch) requireWritable(ctx)

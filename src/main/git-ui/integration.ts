@@ -452,7 +452,7 @@ export async function countPendingIntegrations(root: string, common: string, tas
   return preflights.filter((p) => p.preflight !== 'merged' && p.preflight !== 'equivalent' && p.preflight !== 'identical').length
 }
 
-export async function getIntegrations(deps: IntegrationDeps, repoDir: string): Promise<GitUiResult<GitIntegrationsData>> {
+export async function getIntegrations(deps: IntegrationDeps, repoDir: string, mode?: 'summary'): Promise<GitUiResult<GitIntegrationsData>> {
   if (typeof repoDir !== 'string' || !repoDir.trim()) {
     return { ok: false, code: 'bad-request', error: '仓库目录不能为空' }
   }
@@ -460,7 +460,7 @@ export async function getIntegrations(deps: IntegrationDeps, repoDir: string): P
     const tasks = deps.store.list()
     const root = path.resolve(repoDir)
     const reads = [
-      gitRead(deps, root, root, ['status', '--porcelain=v2', '--branch', '-z', '--untracked-files=all']),
+      gitRead(deps, root, root, ['status', '--porcelain=v2', '--branch', '-z', mode === 'summary' ? '--untracked-files=normal' : '--untracked-files=all']),
       gitRead(deps, root, root, ['for-each-ref', '--format=%(refname:strip=2)%00%(objectname)', 'refs/heads/']),
       gitRead(deps, root, root, ['rev-parse', '--git-common-dir']),
       inspectWorktrees(root, tasks),
@@ -502,6 +502,7 @@ export async function getIntegrations(deps: IntegrationDeps, repoDir: string): P
           if (!/^\d+\s*$/.test(count)) throw new ReadError('无法解析领先提交数', 'git-failed')
           const aheadCount = Number(count.trim())
           if (!Number.isSafeInteger(aheadCount)) throw new ReadError('领先提交数超出安全范围', 'git-failed')
+          if (mode === 'summary') return { aheadCount, changedFiles: [] }
           const diffArgs = ['diff', '--name-status', '-z', '--no-ext-diff', '--no-textconv', '--no-color', '--ignore-submodules=none', '--find-renames']
           let diff: string
           let note: string | undefined
@@ -571,14 +572,13 @@ export async function getIntegrations(deps: IntegrationDeps, repoDir: string): P
       const activeTask = isActiveTask(candidate.task) || (matchingTree?.ownerTaskId ? isActiveTask(repoTasks.get(matchingTree.ownerTaskId)) : false)
       const hasWorktreeDirty = Boolean(treeStatus && (isDirty(treeStatus) || treeStatus.conflictFiles.length > 0))
       if ((!sourceSha || (targetSha && summary.aheadCount === 0)) && !hasWorktreeDirty && !activeTask) return undefined
-
       let preflight: Preflight = {}
       let needsMerge = false
       let archived = false
       let archiveReason: GitIntegrationWorktreeItem['archiveReason']
 
       if (candidate.dismissed) {
-        if (sourceSha && targetSha && summary.aheadCount === 0) {
+        if (mode !== 'summary' && sourceSha && targetSha && summary.aheadCount === 0) {
           preflight = { preflight: 'merged' }
         }
         needsMerge = false
@@ -587,14 +587,18 @@ export async function getIntegrations(deps: IntegrationDeps, repoDir: string): P
           archiveReason = 'dismissed'
         }
       } else if (sourceSha && targetSha && summary.aheadCount === 0) {
-        preflight = { preflight: 'merged' }
+        if (mode !== 'summary') {
+          preflight = { preflight: 'merged' }
+        }
         needsMerge = false
         if (!activeTask && !hasWorktreeDirty) {
           archived = true
           archiveReason = 'merged'
         }
       } else if (candidate.pending) {
-        preflight = await inspectIntegrationHistory(root, targetSha, sourceSha)
+        if (mode !== 'summary') {
+          preflight = await inspectIntegrationHistory(root, targetSha, sourceSha)
+        }
         const synced = preflight.preflight === 'equivalent' || preflight.preflight === 'identical' || preflight.preflight === 'merged'
         needsMerge = !synced && !!sourceSha && !!targetSha && !!status.branch && !isIntegrationBranch(status.branch) && summary.aheadCount > 0
         if (synced && !activeTask && !hasWorktreeDirty) {
@@ -605,7 +609,7 @@ export async function getIntegrations(deps: IntegrationDeps, repoDir: string): P
         needsMerge = false
         if (summary.aheadCount > 0 && !activeTask && !hasWorktreeDirty && isIntegrationBranch(candidate.branch)) {
           let orphanEquivalent = false
-          if (targetSha && sourceSha) {
+          if (mode !== 'summary' && targetSha && sourceSha) {
             const baseProbe = await runGitStream(root, ['merge-base', '--all', targetSha, sourceSha], {
               timeoutMs: PREFLIGHT_TIMEOUT_MS,
               maxBytes: PREFLIGHT_MAX_BYTES
@@ -624,7 +628,6 @@ export async function getIntegrations(deps: IntegrationDeps, repoDir: string): P
           archiveReason = orphanEquivalent ? 'equivalent' : 'orphan'
         }
       }
-
       const changedFiles = treeStatus ? withWorktreeChanges(summary.changedFiles, treeStatus) : summary.changedFiles
       const note = appendNote(
         candidate.task?.integration?.note,
@@ -719,7 +722,10 @@ export async function getIntegrations(deps: IntegrationDeps, repoDir: string): P
         const { worktreePath: _worktreePath, ...item } = entry.item
         return item
       })
-    return { ok: true, data: { repoDir: root, currentBranch: status.branch, currentHeadSha: targetSha, mainDirty: mergeInProgress || isDirty(status), items } }
+    return { ok: true, data: {
+      repoDir: root, currentBranch: status.branch, currentHeadSha: targetSha, mainDirty: mergeInProgress || isDirty(status),
+      ...(mode === 'summary' ? { summaryOnly: true, items: items.map(item => ({ ...item, changedFiles: [] })) } : { items })
+    } }
   } catch (error) {
     if (error instanceof ReadError) {
       return { ok: false, code: error.code, error: error.message, ...(error.outputId ? { outputId: error.outputId } : {}) }

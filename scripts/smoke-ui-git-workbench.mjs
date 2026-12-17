@@ -335,7 +335,10 @@ const api = window.agentdeck.gitUi = {
     })))
   },
   status: async repo => { reads++; remember('status', repo); return ok({ ...status, dir: repo, repoDir: repo }) },
-  integrations: command('integrations', { items: [integration], mainDirty: false }),
+  integrations: async (repo, mode) => {
+    remember('integrations', { repo, mode })
+    return ok({ items: [integration], mainDirty: false, summaryOnly: mode === 'summary' })
+  },
   refs: command('refs', refs),
   log: async request => {
     remember('log', request)
@@ -512,6 +515,26 @@ assert.deepEqual(last('repos'), [dir, '/task'])
 assert.deepEqual(all('.gw-tab').map(node => node.textContent.trim().replace(/\s+/g, ' ')).map(text => text.match(/提交历史|工作区变更|集成分支审查/)?.[0]),
   ['提交历史', '工作区变更', '集成分支审查'])
 assert.ok(selectedTab(tab(/提交历史/)))
+assert.deepEqual(last('integrations'), { repo: dir, mode: 'summary' })
+{
+  const before = reads
+  await act(async () => {
+    for (let index = 0; index < 5; index++) emit('changed', { repoDir: dir, reason: 'burst', ts: Date.now() })
+  })
+  assert.equal(reads, before + 1)
+  const originalStatus = api.status
+  let releaseStatus
+  api.status = repo => new Promise(resolve => { releaseStatus = () => resolve(originalStatus(repo)) })
+  const integrationsBefore = count('integrations')
+  await refresh()
+  assert.equal(count('integrations'), integrationsBefore + 1, '摘要无需等待状态读取完成')
+  await refresh()
+  await refresh()
+  assert.equal(count('integrations'), integrationsBefore + 1, '刷新期间变更不应启动并发刷新')
+  api.status = originalStatus
+  await act(async () => releaseStatus())
+  assert.equal(count('integrations'), integrationsBefore + 2, '收到新变更后补读一次最新状态')
+}
 assert.equal(last('refs'), dir)
 for (const label of [/AgentDeck 联动/, /本地分支/, /远端分支/, /标签/, /贮藏/]) assert.match(host.textContent, label)
 assert.ok(all('.gw-commit-row svg').length >= 2)
@@ -1155,7 +1178,11 @@ delete integration.worktreePath
   const synced = { ...integration, preflight: 'identical', mergeBaseSha: base, preflightReason: '两端快照相同' }
   const managed = { ...integration, kind: 'worktree', taskId: 'viewer', taskTitle: '只读任务', branch: 'viewer', needsMerge: false }
   const result = { currentBranch: 'main', currentHeadSha: head, items: [managed, synced], mainDirty: false }
-  api.integrations = async () => ok(result)
+  const reviewModes = []
+  api.integrations = async (_repo, mode) => {
+    reviewModes.push(mode)
+    return ok(mode === 'summary' ? { ...result, summaryOnly: true, items: result.items.map(item => ({ ...item, changedFiles: [], preflight: undefined })) } : result)
+  }
   await open({ dir, mode: 'working-tree' })
   await input(query('.gw-nav-filter'), '只读任务')
   assert.equal(all('.gw-task-branch').length, 1)
@@ -1164,6 +1191,7 @@ delete integration.worktreePath
   assert.equal(query('.gw-review-link').textContent.trim(), '1 待合入')
   assert.equal(query('.badge', tab(/集成分支审查/)).textContent, '1')
   await click(query('.gw-review-link'))
+  assert.deepEqual(reviewModes, ['summary', undefined])
   assert.match(query('.gw-review').textContent, /内容相同.*历史待确认/)
   assert.match(query('.gw-review').textContent, /两端快照相同/)
   assert.equal(last('diff').baseRef, base)

@@ -79,7 +79,7 @@ type RemoteGitFn = (args: string[], opts?: { signal?: AbortSignal; maxBytes?: nu
 /** 解析当前仓库的目标远端：既拿到 remoteName 又拿到原始 URL 与规范化 Origin（供凭据匹配与 ls-remote 验证使用） */
 export async function resolveRemoteTarget(
   git: RemoteGitFn,
-  options: { op?: GitSyncInput['op']; signal?: AbortSignal; preferredRemote?: string } = {}
+  options: { op?: GitSyncInput['op']; signal?: AbortSignal; preferredRemote?: string; currentBranch?: string } = {}
 ): Promise<GitRemoteTarget | undefined> {
   try {
     let remote = options.preferredRemote || ''
@@ -88,8 +88,11 @@ export async function resolveRemoteTarget(
       if (!remotes.ok || remotes.truncated || remotes.cancelled) return undefined
       const names = remotes.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
       if (!names.length) return undefined
-      const branch = await git(['symbolic-ref', '--quiet', '--short', 'HEAD'], { signal: options.signal, maxBytes: 4096 })
-      const branchName = branch.ok && !branch.truncated ? branch.stdout.trim() : ''
+      let branchName = options.currentBranch
+      if (branchName === undefined) {
+        const branch = await git(['symbolic-ref', '--quiet', '--short', 'HEAD'], { signal: options.signal, maxBytes: 4096 })
+        branchName = branch.ok && !branch.truncated ? branch.stdout.trim() : ''
+      }
       let configured = ''
       if (branchName) {
         const cfg = await git(['config', '--get', `branch.${branchName}.remote`], { signal: options.signal, maxBytes: 4096 })
@@ -125,7 +128,7 @@ export async function resolveRemoteTarget(
 
 export async function resolveRemoteOrigin(
   git: RemoteGitFn,
-  options: { op?: GitSyncInput['op']; signal?: AbortSignal; preferredRemote?: string } = {}
+  options: Parameters<typeof resolveRemoteTarget>[1] = {}
 ): Promise<string | undefined> {
   return (await resolveRemoteTarget(git, options))?.origin
 }

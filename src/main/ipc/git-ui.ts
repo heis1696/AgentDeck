@@ -315,7 +315,10 @@ export function registerGitUiIpc(ctx: IpcContext): void {
   handle('git-ui:repos', (value) => list(value, directory, 200, true), (service, input) => service.repos(input))
   handle('git-ui:status', directory, (service, input) => service.status(input))
   handle('git-ui:diff', diff, (service, input) => service.diff(input))
-  handle('git-ui:integrations', directory, (service, input) => service.integrations(input))
+  handle('git-ui:integrations', value => typeof value === 'string'
+    ? { repoDir: directory(value), mode: undefined }
+    : object<{ repoDir: string; mode: 'summary' }>(value, { repoDir: directory, mode: oneOf(['summary'] as const) }),
+  (service, input) => service.integrations(input.repoDir, input.mode))
   handle('git-ui:merge-integration', (value) => object<GitMergeIntegrationInput>(value, {
     taskId: id, expectedSourceSha: sha, expectedTargetSha: sha,
     expectedSourceBranch: optional(ref), expectedTargetBranch: optional(ref), conflictAgentId: optional(id),
