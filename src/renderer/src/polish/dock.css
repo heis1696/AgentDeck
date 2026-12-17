@@ -155,7 +155,8 @@ html.light .code-token { color: var(--shiki-light); font-style: var(--shiki-ligh
 .worker-pane .bubble pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .worker-pane .log.chat .worklog,
 .worker-pane .log.chat .turn-action,
-.worker-pane .log.chat .monitor-group { max-width: 100%; }
+.worker-pane .log.chat .monitor-group,
+.worker-pane .log.chat .turn-process-fold { max-width: 100%; }
 .worker-pane .worklog { max-width: 100%; }
 .worker-pane .turn-action { max-width: 100%; }
 .worker-pane .worklog-body { overflow-wrap: anywhere; }
@@ -366,7 +367,7 @@ html.light .code-token { color: var(--shiki-light); font-style: var(--shiki-ligh
 
 /* Worker 面板保持只读：回退控件一律不出现（含回合页眉与多轮折叠里的回退） */
 .worker-pane .turn-rewind-inline,
-.worker-pane .worklog-round-rewind { display: none !important; }
+.worker-pane .turn-process-round-rewind { display: none !important; }
 .worker-pane .chat-latest { right: 12px; bottom: 10px; }
 .worker-pane .bubble-tools { display: none; }
 
@@ -459,6 +460,11 @@ html.light .code-token { color: var(--shiki-light); font-style: var(--shiki-ligh
 .worker-pane .worklog-body .monitor-target-label {
   max-width: 140px;
 }
-.worker-pane .log.chat .worklog-step-text {
-  padding: 5px 8px;
+.worker-pane .log.chat .turn-process-fold > summary {
+  gap: 5px;
+  padding: 6px 10px;
+}
+.worker-pane .log.chat .turn-process-fold-body {
+  padding: 9px 10px;
+  gap: 8px;
 }

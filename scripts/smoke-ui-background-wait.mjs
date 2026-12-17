@@ -551,7 +551,7 @@ assert.ok(interleavedRows[1].classList.contains('monitor-group'), '第 2 项为 
 assert.ok(interleavedRows[1].querySelector('.monitor-ts')?.textContent.length > 0, '嵌套监测行首含对齐时间戳')
 assert.ok(interleavedRows[2].classList.contains('tool-result'), '第 3 项为 tool(result)')
 
-// 12d) 同回合异步收尾：final 后才落盘/结束的后台任务，running 实时可见，done 收敛进消息上方的 .worklog.is-process-fold
+// 12d) 同回合异步收尾：final 后才落盘/结束的后台任务，running 实时可见，done 收敛进消息上方的折叠块；双 work 块套外层 .turn-process-fold
 await unmount()
 const asyncTailStartEvents = [
   { seq: 1, ts: NOW - 30_000, kind: 'user', text: '启动后台验证' },
@@ -589,6 +589,7 @@ await render(createElement(TurnTimeline, {
   onScroll: () => {}
 }))
 assert.equal(host.querySelector('.monitor-detached-strip'), null, 'running 异步收尾零误弹 detached-strip')
+assert.equal(host.querySelector('.turn-process-fold'), null, 'running 异步收尾不套外层折叠')
 const liveTailWorklog = host.querySelector('#turn-0 .worklog')
 assert.ok(liveTailWorklog && liveTailWorklog.hasAttribute('open'), 'running 同回合异步收尾 worklog 实时展开')
 assert.ok(liveTailWorklog.querySelector('.tool-chip.is-monitor.is-live')?.textContent.includes('后台任务 1'), '存活监测芯片带 .is-live')
@@ -629,20 +630,105 @@ await render(createElement(TurnTimeline, {
   onScroll: () => {}
 }))
 assert.equal(host.querySelector('.monitor-detached-strip'), null, 'done 后零误弹 detached-strip')
-const foldedTailWorklog = host.querySelector('#turn-0 .worklog.is-process-fold')
+assert.equal(host.querySelector('#turn-0 .turn-process-fold'), null, '仅 1 个 work 块 + 1 条最终回复时不套无意义外层 .turn-process-fold')
+const foldedTailWorklog = host.querySelector('#turn-0 .worklog')
 const foldedTailFinal = host.querySelector('#turn-0 .bubble.agent.is-final')
-assert.ok(foldedTailWorklog && foldedTailFinal, 'done 后收敛进 .worklog.is-process-fold 与最终回复')
+assert.ok(foldedTailWorklog && foldedTailFinal, 'done 后直接以单个 .worklog 渲染在最终回复上方')
 assert.equal(foldedTailWorklog.hasAttribute('open'), false, '收拢后默认折叠')
 assert.ok(
   (foldedTailWorklog.compareDocumentPosition(foldedTailFinal) & window.Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
-  '异步收尾收敛的 .worklog.is-process-fold 严格位于最终回复之前'
+  '异步收尾收敛的 .worklog 严格位于最终回复之前'
 )
 assert.ok(
   [...host.querySelectorAll('#turn-0 .monitor-group')].every((el) => Boolean(el.closest('.worklog'))),
   'done 后消息下方零尾巴监测'
 )
 
-// 12e) 单回合多过程真实完成收拢与守卫（pendingQuestion / failed 不提前折叠）
+// 12d-2) [work(前置), final, work(异步建树)] 双 work 块在 done 后套外层 .turn-process-fold，展开保留 2 个各自折叠的 .worklog
+await unmount()
+const dualWorkAsyncEvents = [
+  { seq: 1, ts: NOW - 20_000, kind: 'user', text: '前置读取并异步建树' },
+  { seq: 2, ts: NOW - 19_000, kind: 'tool', text: 'Read', data: { phase: 'started', args: 'src/main.ts' } },
+  { seq: 3, ts: NOW - 18_500, kind: 'tool', text: 'Read', data: { phase: 'result', ok: true, durationMs: 12 } },
+  { seq: 4, ts: NOW - 18_000, kind: 'final', text: '主体答复完成，后台已触发异步建树。' },
+  {
+    seq: 5,
+    ts: NOW - 17_500,
+    kind: 'monitor',
+    text: '开始建工作树',
+    data: {
+      schema: 1,
+      monitorId: 'mon-async-wt',
+      monitorKind: 'worktree-build',
+      phase: 'started',
+      target: { type: 'worktree-build', id: 'wt-async', label: 'agentdeck/t_async_wt' },
+      liveness: 'alive',
+      progress: 'advancing',
+      evidenceKind: 'target-status',
+      elapsedMs: 0
+    }
+  },
+  {
+    seq: 6,
+    ts: NOW - 16_000,
+    kind: 'monitor',
+    text: '建工作树完成',
+    data: {
+      schema: 1,
+      monitorId: 'mon-async-wt',
+      monitorKind: 'worktree-build',
+      phase: 'ended',
+      target: { type: 'worktree-build', id: 'wt-async', label: 'agentdeck/t_async_wt' },
+      liveness: 'dead',
+      progress: 'advancing',
+      evidenceKind: 'target-result',
+      elapsedMs: 1500,
+      exit: 'settled',
+      reasonCode: 'all-terminal',
+      targetOutcome: 'succeeded'
+    }
+  }
+]
+const dualWorkAsyncModel = buildTurnTimeline(dualWorkAsyncEvents, '')
+assert.equal(dualWorkAsyncModel.detachedMonitors.length, 0, '双 work 异步建树不进入 detachedMonitors')
+await render(createElement(TurnTimeline, {
+  task: { id: 'tl-dual-async', title: '双work异步建树', status: 'done', prompt: '', workdir: '', backend: 'zcode' },
+  turns: dualWorkAsyncModel.turns,
+  detachedMonitors: dualWorkAsyncModel.detachedMonitors,
+  activeNav: 0,
+  following: true,
+  onFollowLatest: () => {},
+  onNavigate: () => {},
+  onRewind: () => {},
+  logRef: { current: null },
+  onScroll: () => {}
+}))
+assert.equal(host.querySelector('.monitor-detached-strip'), null)
+const dualFold = host.querySelector('#turn-0 .turn-process-fold')
+const dualFinal = host.querySelector('#turn-0 .bubble.agent.is-final')
+assert.ok(dualFold && dualFinal, '双 work 块 done 后套外层 .turn-process-fold 位于 final 正上方')
+assert.equal(dualFold.hasAttribute('open'), false, '外层 .turn-process-fold 默认收起')
+assert.ok((dualFold.compareDocumentPosition(dualFinal) & window.Node.DOCUMENT_POSITION_FOLLOWING) !== 0)
+assert.ok(
+  dualFold.querySelector('summary').textContent.includes('2 段工作过程')
+  && dualFold.querySelector('summary').textContent.includes('1 次调用')
+  && dualFold.querySelector('summary').textContent.includes('建工作树 1')
+)
+assert.equal(host.querySelector('#turn-0 .worklog'), null, '外层折叠态不挂载内层 .worklog')
+await click(dualFold.querySelector('summary'))
+assert.equal(dualFold.hasAttribute('open'), true)
+const dualWorklogs = [...dualFold.querySelectorAll('.turn-process-fold-body > details.worklog')]
+assert.equal(dualWorklogs.length, 2, '展开后内部原样保留 2 个折叠的 .worklog')
+assert.equal(dualWorklogs[0].hasAttribute('open'), false, '前置 .worklog 默认折叠')
+assert.equal(dualWorklogs[1].hasAttribute('open'), false, '异步建树 .worklog 默认折叠')
+assert.ok(dualWorklogs[0].querySelector('.log-line.tool') && dualWorklogs[0].textContent.includes('Read'))
+const dualWtMonitor = dualWorklogs[1].querySelector('.monitor-group')
+assert.ok(
+  dualWtMonitor && dualWtMonitor.textContent.includes('建工作树') && dualWtMonitor.textContent.includes('agentdeck/t_async_wt'),
+  '第 2 个 .worklog 内含 worktree-build .monitor-group'
+)
+
+// 12e) 单回合多过程外层叠加折叠与守卫（pendingQuestion / failed 不提前折叠）
 await unmount()
 const multiProcEvents = [
   { seq: 1, ts: NOW - 40_000, kind: 'user', text: '排查并改造时间线' },
@@ -707,50 +793,65 @@ const renderMultiProc = (taskPatch) => render(createElement(TurnTimeline, {
 }))
 
 await renderMultiProc({ status: 'running' })
-assert.equal(host.querySelector('.worklog.is-process-fold'), null, 'running 时单回合多过程平铺展开，不提前收拢')
+assert.equal(host.querySelector('.turn-process-fold'), null, 'running 时单回合多过程无外层 .turn-process-fold，平铺展开')
 assert.ok(host.textContent.includes('中间1：先读取源码定位问题。'))
 assert.ok(host.textContent.includes('中间2：定位完成，开始修改并运行后台验证。'))
 assert.ok(host.querySelector('.turn-action .delegate-card'), 'running 时协作卡直接展开')
 
 await renderMultiProc({ status: 'done' })
-const singleFold = host.querySelector('#turn-0 .worklog.is-process-fold')
+const singleFold = host.querySelector('#turn-0 .turn-process-fold')
 const singleFinal = host.querySelector('#turn-0 .bubble.agent.is-final')
-assert.ok(singleFold && singleFinal, 'done 时单回合多过程收拢为唯一 .worklog.is-process-fold')
-assert.equal(singleFold.hasAttribute('open'), false, '单回合收拢块默认关闭')
-assert.equal(host.querySelectorAll('#turn-0 > .bubble.agent').length, 1, '主画布仅保留最后一条汇报消息')
+assert.ok(singleFold && singleFinal, 'done 时单回合多过程收拢为唯一外层 .turn-process-fold')
+assert.equal(singleFold.hasAttribute('open'), false, '外层折叠默认关闭')
+assert.equal(host.querySelector('#turn-0 .turn-process-fold-body'), null, '折叠态不挂载 .turn-process-fold-body')
+assert.equal(host.querySelectorAll('#turn-0 .worklog').length, 0, '折叠态主画布零内层 .worklog')
+assert.equal(host.querySelectorAll('#turn-0 .bubble.agent').length, 1, '折叠态主画布仅露最后一条汇报消息')
+assert.equal(host.querySelectorAll('#turn-0 > .bubble.agent').length, 1, '主画布直接子级仅保留最后一条汇报消息')
 assert.ok(singleFinal.textContent.includes('最终汇报：全部改造与验证已完成。'))
 assert.ok(
   (singleFold.compareDocumentPosition(singleFinal) & window.Node.DOCUMENT_POSITION_FOLLOWING) !== 0,
-  '单回合折叠块位于最终汇报消息正上方'
+  '外层折叠块位于最终汇报消息正上方'
 )
 const foldSummaryText = singleFold.querySelector('summary').textContent
-assert.ok(foldSummaryText.includes('2 条过程消息') && foldSummaryText.includes('1 项协作') && foldSummaryText.includes('后台任务 1'))
+assert.ok(
+  foldSummaryText.includes('执行过程')
+  && foldSummaryText.includes('2 条回复')
+  && foldSummaryText.includes('2 段工作过程')
+  && foldSummaryText.includes('2 次调用')
+  && foldSummaryText.includes('1 项协作')
+  && foldSummaryText.includes('后台任务 1')
+  && foldSummaryText.includes('展开')
+)
 await click(singleFold.querySelector('summary'))
-assert.equal(singleFold.hasAttribute('open'), true, '点击摘要展开单回合折叠块')
-assert.equal(singleFold.querySelectorAll('.worklog-body .worklog').length, 0, '展开后内部严禁二级 .worklog 套娃')
-const foldSteps = [...singleFold.querySelector('.worklog-body').children]
-assert.equal(foldSteps.length, 8, '展开后按真实时序平铺 2 条中间消息 + 4 条工具行 + 1 条监测 + 1 张委派卡')
-assert.ok(foldSteps[0].classList.contains('worklog-step-text') && foldSteps[0].textContent.includes('中间1'))
-assert.ok(foldSteps[1].classList.contains('tool') && foldSteps[2].classList.contains('tool-result'))
-assert.ok(foldSteps[3].classList.contains('worklog-step-text') && foldSteps[3].textContent.includes('中间2'))
-assert.ok(foldSteps[4].classList.contains('tool') && foldSteps[5].classList.contains('tool-result'))
-assert.ok(foldSteps[6].classList.contains('monitor-group') && foldSteps[6].textContent.includes('smoke:ui'))
-assert.ok(foldSteps[7].classList.contains('worklog-step-action') && foldSteps[7].textContent.includes('Codex'))
+assert.equal(singleFold.hasAttribute('open'), true, '点击摘要展开外层折叠块')
+assert.ok(singleFold.querySelector('.turn-process-toggle-hint')?.textContent.includes('收起'))
+const foldChildren = [...singleFold.querySelector('.turn-process-fold-body').children]
+assert.equal(foldChildren.length, 5, '展开后按原序保留 2 条模型回复 + 2 个 .worklog + 1 张委派卡')
+assert.ok(foldChildren[0].classList.contains('bubble') && foldChildren[0].classList.contains('agent') && foldChildren[0].textContent.includes('中间1'))
+assert.ok(foldChildren[1].tagName === 'DETAILS' && foldChildren[1].classList.contains('worklog') && !foldChildren[1].hasAttribute('open'), '第 1 个内层 .worklog 原样保留且默认收起')
+assert.ok(foldChildren[1].textContent.includes('Read'))
+assert.ok(foldChildren[2].classList.contains('bubble') && foldChildren[2].classList.contains('agent') && foldChildren[2].textContent.includes('中间2'))
+assert.ok(foldChildren[3].tagName === 'DETAILS' && foldChildren[3].classList.contains('worklog') && !foldChildren[3].hasAttribute('open'), '第 2 个内层 .worklog 原样保留且默认收起')
+assert.ok(foldChildren[3].querySelector('.monitor-group') && foldChildren[3].textContent.includes('smoke:ui'), '第 2 个内层 .worklog 内含后台任务 .monitor-group')
+assert.ok(foldChildren[4].classList.contains('turn-action') && foldChildren[4].querySelector('.delegate-card') && foldChildren[4].textContent.includes('Codex'))
+await click(foldChildren[3].querySelector('summary'))
+assert.equal(foldChildren[3].hasAttribute('open'), true, '按需可继续点开第 2 个内层 .worklog 查看工具与监测明细')
+assert.equal(singleFold.hasAttribute('open'), true, '点开内层 .worklog 不影响外层折叠保持展开')
 
 // 守卫：done + pendingQuestion.status === 'pending' 不提前折叠
 await renderMultiProc({
   status: 'done',
   pendingQuestion: { questionId: 'q-1', status: 'pending', questions: [{ question: '选方案', options: ['A', 'B'] }] }
 })
-assert.equal(host.querySelector('.worklog.is-process-fold'), null, 'pendingQuestion=pending 时不提前折叠')
+assert.equal(host.querySelector('.turn-process-fold'), null, 'pendingQuestion=pending 时不提前折叠')
 assert.ok(host.querySelector('.turn-action .delegate-card'), 'pendingQuestion=pending 时保留平铺过程项')
 
 // 守卫：failed 失败态不强制折叠中间过程
 await renderMultiProc({ status: 'failed' })
-assert.equal(host.querySelector('.worklog.is-process-fold'), null, 'failed 失败态不强制折叠中间过程')
+assert.equal(host.querySelector('.turn-process-fold'), null, 'failed 失败态不强制折叠中间过程')
 assert.ok(host.textContent.includes('中间1：先读取源码定位问题。'))
 
-// 12f) 多轮自动回灌响应组收拢、TurnMinimap / 搜索联动自动展开与 detached 隔离守卫
+// 12f) 多轮自动回灌外层叠加折叠、TurnMinimap / 搜索联动自动展开与 detached 隔离守卫
 await unmount()
 const multiRoundEvents = [
   { seq: 1, ts: NOW - 90_000, kind: 'user', text: '重构' },
@@ -787,10 +888,10 @@ assert.equal(host.querySelectorAll('.turn').length, 3, 'running 时 3 个 .turn 
 await renderMultiRound('done')
 assert.equal(host.querySelectorAll('.turn').length, 1, 'done 时多轮自动回灌响应组收拢为 1 个可见 .turn')
 assert.ok(host.querySelector('.turn-index').textContent.includes('回合 01–03'), '页眉展示跨轮范围 回合 01–03')
-const mrFold = host.querySelector('.worklog.is-process-fold')
+const mrFold = host.querySelector('.turn-process-fold')
 const mrFinal = host.querySelector('.bubble.agent.is-final')
 assert.ok(mrFold && mrFinal)
-assert.equal(mrFold.hasAttribute('open'), false, '多轮折叠默认收起')
+assert.equal(mrFold.hasAttribute('open'), false, '多轮外层折叠默认收起')
 assert.ok(mrFold.querySelector('summary').textContent.includes('共 3 轮'), 'summary 显示共 3 轮')
 assert.ok(mrFinal.textContent.includes('全部重构完成'), '主画布直接展示最后一轮最终汇报')
 assert.ok(mrFinal.querySelector('.bubble-usage')?.textContent.includes('690 tokens'), '多轮组合并统计全部 turn.usage')
@@ -801,13 +902,16 @@ assert.equal(host.querySelector('#turn-2'), null, '未展开时 DOM 中零隐藏
 const minimapItems = host.querySelectorAll('.chat-minimap-item')
 assert.equal(minimapItems.length, 3, 'TurnMinimap 仍保留 3 个逻辑回合刻度')
 await click(minimapItems[1])
-assert.equal(mrFold.hasAttribute('open'), true, '导航跳入子轮时自动展开工作过程折叠块')
+assert.equal(mrFold.hasAttribute('open'), true, '导航跳入子轮时自动展开外层 .turn-process-fold')
+const mountedTurn0 = mrFold.querySelector('.turn-process-fold-body > .turn-process-round')
 const mountedTurn1 = host.querySelector('#turn-1')
 const mountedTurn2 = host.querySelector('#turn-2')
-assert.ok(mountedTurn1 && mountedTurn1.classList.contains('worklog-round'), '#turn-1 就位为 .worklog-round')
-assert.ok(mountedTurn1.textContent.includes('回合 02') && mountedTurn1.textContent.includes('第 1 轮结果已回灌') && mountedTurn1.textContent.includes('第一单通过'))
+assert.ok(mountedTurn0 && mountedTurn0.querySelector('details.worklog') && !mountedTurn0.querySelector('details.worklog').hasAttribute('open'), '第 1 轮保留原本的默认收起 .worklog')
+assert.ok(mountedTurn0.querySelector('.bubble.agent')?.textContent.includes('已派单'), '第 1 轮保留原本的模型回复 .bubble.agent')
+assert.ok(mountedTurn1 && mountedTurn1.classList.contains('turn-process-round'), '#turn-1 就位为 .turn-process-round')
+assert.ok(mountedTurn1.textContent.includes('回合 02') && mountedTurn1.textContent.includes('第 1 轮结果已回灌'))
+assert.ok(mountedTurn1.querySelector('.bubble.agent')?.textContent.includes('第一单通过'), '#turn-1 内部原样保留模型回复 .bubble.agent')
 assert.ok(mountedTurn2 && mountedTurn2.textContent.includes('回合 03') && mountedTurn2.textContent.includes('第 2 轮结果已回灌'))
-assert.equal(mrFold.querySelectorAll('.worklog').length, 0, '多轮展开内部无二级 .worklog 套娃')
 assert.deepEqual(multiRoundNavCalls, [1], '子轮就位后回调 onNavigate(1)')
 
 // 手动关闭不被锁定 + 页内搜索 gotoMatch 跳入子轮同样自动展开
@@ -824,7 +928,7 @@ await act(async () => {
   mrSearchInput.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
   await Promise.resolve()
 })
-assert.equal(mrFold.hasAttribute('open'), true, '页内搜索跳入子轮时同样自动展开')
+assert.equal(mrFold.hasAttribute('open'), true, '页内搜索跳入子轮时同样自动展开外层 .turn-process-fold')
 assert.ok(host.querySelector('#turn-1'), '搜索跳转后 #turn-1 就位')
 assert.equal(multiRoundNavCalls.at(-1), 1, '搜索跳转子轮后触发 onNavigate(1)')
 

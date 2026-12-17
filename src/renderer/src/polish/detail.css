@@ -42,7 +42,7 @@
   overflow: visible;
 }
 /* 用户消息与后续工作过程/回复之间留出明确呼吸间距与浅分隔线 */
-.log.chat .turn > .bubble.user + :is(.sys-strip, .worklog, .turn-action, .monitor-group, .bubble.agent) {
+.log.chat .turn > .bubble.user + :is(.sys-strip, .worklog, .turn-action, .monitor-group, .turn-process-fold, .bubble.agent) {
   margin-top: 10px;
   padding-top: 14px;
   border-top: 1px solid color-mix(in srgb, var(--border-subtle) 85%, transparent);
@@ -1791,7 +1791,7 @@ html:root :is(.detail-body, .result, .git-pane, .issue-timeline, .float-window)
   overflow: visible;
 }
 /* 用户消息与后续工作过程/回复之间留出明确呼吸间距与浅分隔线 */
-.log.chat .turn > .bubble.user + :is(.sys-strip, .worklog, .turn-action, .monitor-group, .bubble.agent) {
+.log.chat .turn > .bubble.user + :is(.sys-strip, .worklog, .turn-action, .monitor-group, .turn-process-fold, .bubble.agent) {
   margin-top: 10px;
   padding-top: 14px;
   border-top: 1px solid color-mix(in srgb, var(--border-subtle) 85%, transparent);
@@ -1892,11 +1892,6 @@ html:root :is(.detail-body, .result, .git-pane, .issue-timeline, .float-window)
   display: flex;
   flex-direction: column;
   gap: 3px;
-}
-.log.chat .worklog.is-process-fold > .worklog-body {
-  max-height: none;
-  overflow-y: visible;
-  gap: 6px;
 }
 .log.chat .log-line {
   display: flex;
@@ -2109,76 +2104,128 @@ html:root :is(.detail-body, .result, .git-pane, .issue-timeline, .float-window)
   padding: 1px 6px;
 }
 
-/* 统一收拢工作过程内的中间消息块与协作动作卡 */
-.log.chat .worklog-step-text {
-  position: relative;
-  padding: 6px 10px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
+/* 外层执行过程总折叠：包在原本的 .worklog + .bubble.agent + .turn-action 之上 */
+.log.chat .turn-process-fold {
+  width: 100%;
+  max-width: 100%;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
   background: var(--chat-card-bg);
+  transition: border-color var(--duration-quick) var(--ease-in-out), background var(--duration-quick) var(--ease-in-out);
+}
+.log.chat .turn-process-fold:hover {
+  border-color: var(--border-strong);
+}
+.log.chat .turn-process-fold > summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  background: transparent;
   color: var(--text-dim);
   font-size: var(--text-caption);
-  line-height: var(--leading-relaxed);
-  overflow-wrap: anywhere;
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+  transition: background var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out);
 }
-.log.chat .worklog-step-text .md {
+.log.chat .turn-process-fold > summary::-webkit-details-marker { display: none; }
+.log.chat .turn-process-fold > summary:hover {
+  background: var(--chat-card-hover-bg);
+  color: var(--text);
+}
+.log.chat .turn-process-fold[open] > summary {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.log.chat .turn-process-caret {
+  flex: 0 0 auto;
+  color: var(--text-faint);
+  transition: transform var(--duration-quick) var(--ease-out), color var(--duration-quick) var(--ease-in-out);
+}
+.log.chat .turn-process-fold[open] > summary .turn-process-caret {
+  transform: rotate(90deg);
   color: var(--text-dim);
-  font-size: var(--text-caption);
-  line-height: var(--leading-relaxed);
 }
-.log.chat .worklog-step-text .bubble-tools {
-  top: 5px;
-  right: 6px;
+.log.chat .turn-process-title {
+  color: var(--text);
+  font-weight: var(--weight-medium);
 }
-.log.chat .worklog-step-text:hover .bubble-tools,
-.log.chat .worklog-step-text:focus-within .bubble-tools {
-  opacity: 1;
-  transform: translateY(0);
+.log.chat .turn-process-meta {
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+  font-variant-numeric: tabular-nums;
 }
-.log.chat .worklog-step-action {
-  padding: 2px 0;
+.log.chat .turn-process-fold > summary .tool-chips {
+  margin-left: 0;
+}
+.log.chat .turn-process-toggle-hint {
+  margin-left: auto;
+  color: var(--text-faint);
+  font-size: var(--text-micro);
+}
+.log.chat .turn-process-fold > summary:hover .turn-process-toggle-hint {
+  color: var(--text-dim);
+}
+.log.chat .turn-process-fold-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
   min-width: 0;
+  padding: 12px 14px;
+  border-top: 1px solid var(--border-subtle);
 }
-.log.chat .worklog-step-action > :is(.delegate-card, .continue-card, .round-chip, .review-chip, .relay-conclusion-card) {
+.log.chat .turn-process-fold-body :is(.bubble.agent, .worklog, .turn-action) {
+  width: 100%;
+  max-width: 100%;
+  margin: 0;
+}
+.log.chat .turn-process-fold-body .bubble.agent {
+  color: var(--text);
+  font-size: var(--text-body);
+  line-height: var(--leading-relaxed);
+}
+.log.chat .turn-process-fold-body .turn-action > :is(.delegate-card, .continue-card, .round-chip, .review-chip, .relay-conclusion-card) {
   margin: 0;
 }
 
-/* 多轮自动回灌展开态：子轮分隔条与回退控件 */
-.log.chat .worklog-round {
+/* 多轮自动回灌展开态：轮次分节与回退控件 */
+.log.chat .turn-process-round {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 8px;
   min-width: 0;
 }
-.log.chat .worklog-round + .worklog-round {
+.log.chat .turn-process-round + .turn-process-round {
   margin-top: 4px;
-  padding-top: 8px;
+  padding-top: 12px;
   border-top: 1px solid var(--border-subtle);
 }
-.log.chat .worklog-round.is-search-current {
+.log.chat .turn-process-round.is-search-current {
   border-left: 2px solid var(--accent);
-  padding-left: 6px;
+  padding-left: 8px;
 }
-.log.chat .worklog-round-head {
+.log.chat .turn-process-round-head {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  padding: 0 4px;
   color: var(--text-faint);
   font-size: var(--text-micro);
 }
-.log.chat .worklog-round-head time {
+.log.chat .turn-process-round-head time {
   font-family: var(--mono);
   font-variant-numeric: tabular-nums;
 }
-.log.chat .worklog-round-label {
+.log.chat .turn-process-round-label {
   color: var(--text-dim);
   font-family: var(--mono);
   font-weight: var(--weight-medium);
   font-variant-numeric: tabular-nums;
 }
-.log.chat .worklog-round-note {
+.log.chat .turn-process-round-note {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -2186,7 +2233,7 @@ html:root :is(.detail-body, .result, .git-pane, .issue-timeline, .float-window)
   color: var(--text-faint);
   overflow-wrap: anywhere;
 }
-.log.chat .worklog-round-rewind {
+.log.chat .turn-process-round-rewind {
   display: inline-flex;
   align-items: center;
   gap: 3px;
@@ -2200,7 +2247,7 @@ html:root :is(.detail-body, .result, .git-pane, .issue-timeline, .float-window)
   cursor: pointer;
   transition: color var(--duration-quick) var(--ease-in-out), border-color var(--duration-quick) var(--ease-in-out), background var(--duration-quick) var(--ease-in-out);
 }
-.log.chat .worklog-round-rewind:hover {
+.log.chat .turn-process-round-rewind:hover {
   border-color: var(--border-strong);
   background: var(--bg-hover);
   color: var(--text);

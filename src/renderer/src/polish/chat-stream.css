@@ -36,13 +36,13 @@
   background: var(--accent);
   color: var(--bg-raised);
 }
-.chat-stream .log.chat .turn > :is(.bubble.agent, .worklog, .turn-action, .monitor-group) {
+.chat-stream .log.chat .turn > :is(.bubble.agent, .worklog, .turn-action, .monitor-group, .turn-process-fold) {
   width: calc(100% - 34px);
   max-width: calc(100% - 34px);
   margin-left: 34px;
   overflow-wrap: anywhere;
 }
-.chat-stream .log.chat .turn > .bubble.user + :is(.sys-strip, .worklog, .turn-action, .monitor-group, .bubble.agent) {
+.chat-stream .log.chat .turn > .bubble.user + :is(.sys-strip, .worklog, .turn-action, .monitor-group, .turn-process-fold, .bubble.agent) {
   margin-top: 0;
   padding-top: 0;
   border-top: 0;
@@ -52,7 +52,6 @@
   border-left: 2px solid var(--border-subtle);
 }
 .chat-stream .log.chat .worklog-body { max-height: 280px; }
-.chat-stream .log.chat .worklog.is-process-fold > .worklog-body { max-height: none; }
 .chat-stream .log.chat .tool-chips { margin-left: 0; }
 .chat-stream .log.chat .tool-chip { background: transparent; padding: 0 2px; }
 .chat-stream .log.chat .bubble.agent .md { line-height: var(--leading-relaxed); overflow-wrap: anywhere; }
@@ -112,6 +111,6 @@
   .chat-stream .log.chat .turn-head { gap: 5px; flex-wrap: wrap; }
   .chat-stream .log.chat { padding: 14px 14px 32px 26px; }
   .chat-stream .log.chat .bubble.user { max-width: 90%; }
-  .chat-stream .log.chat .turn > :is(.bubble.agent, .worklog, .turn-action, .monitor-group) { width: 100%; max-width: 100%; margin-left: 0; }
+  .chat-stream .log.chat .turn > :is(.bubble.agent, .worklog, .turn-action, .monitor-group, .turn-process-fold) { width: 100%; max-width: 100%; margin-left: 0; }
   .chat-stream .chat-search-bar input { width: 110px; }
 }
