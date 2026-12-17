@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { Archive, ChevronRight, GitBranch, Globe, Layers, Tag, type LucideIcon } from 'lucide-react'
-import type { GitIntegrationWorktreeItem, GitRefsData, GitUiBridge, GitWorkbenchStatus } from '../../../../shared/git-ui'
+import { isArchivedIntegrationItem, type GitIntegrationWorktreeItem, type GitRefsData, type GitUiBridge, type GitWorkbenchStatus } from '../../../../shared/git-ui'
 import { expectedRevision, showError, type GitActions } from './controls'
 import { useGitMenu, type GitMenuItem } from './GitContextMenu'
 import { GitTooltip } from './GitTooltip'
@@ -31,8 +31,8 @@ export function useRepoRefs(api: GitUiBridge, status?: GitWorkbenchStatus) {
   }
 }
 
-function Group({ title, desc, count, icon: Icon, iconClass, empty, defaultOpen = false, children }: {
-  title: string; desc: string; count: number; icon: LucideIcon; iconClass: string; empty: string; defaultOpen?: boolean; children: ReactNode
+function Group({ title, desc, count, hasContent = count > 0, icon: Icon, iconClass, empty, defaultOpen = false, children }: {
+  title: string; desc: string; count: number; hasContent?: boolean; icon: LucideIcon; iconClass: string; empty: string; defaultOpen?: boolean; children: ReactNode
 }) {
   return <details open={defaultOpen || undefined} className="gw-tree-section">
     <summary className="gw-tree-head" title={desc}>
@@ -41,7 +41,7 @@ function Group({ title, desc, count, icon: Icon, iconClass, empty, defaultOpen =
       <GitTooltip title={title} desc={desc} className="gw-tree-tip"><span className="gw-tree-title">{title}</span></GitTooltip>
       <span className="cnt">{count}</span>
     </summary>
-    <div className="gw-tree-items">{count ? children : <div className="gw-tree-empty">{empty}</div>}</div>
+    <div className="gw-tree-items">{hasContent ? children : <div className="gw-tree-empty">{empty}</div>}</div>
   </details>
 }
 
@@ -50,6 +50,7 @@ interface Props {
   items: GitIntegrationWorktreeItem[]
   active?: GitIntegrationWorktreeItem
   onReview: (item: GitIntegrationWorktreeItem) => void
+  onRequestDismiss?: (item: GitIntegrationWorktreeItem, defaultCleanup?: boolean) => void
   onCompareWithCurrent?: (targetRef: string) => void
   actions: GitActions
   commands: ReturnType<typeof useRepoCommands>
@@ -57,7 +58,7 @@ interface Props {
   width: number
 }
 
-export function GitRepoSidebar({ status, items, active, onReview, onCompareWithCurrent, actions, refs, commands, width }: Props) {
+export function GitRepoSidebar({ status, items, active, onReview, onRequestDismiss, onCompareWithCurrent, actions, refs, commands, width }: Props) {
   const { open, menu } = useGitMenu(actions.busy)
   const { api, run, confirm } = actions
   const disabled = actions.busy || status?.ownership !== 'writable-main'
@@ -70,6 +71,8 @@ export function GitRepoSidebar({ status, items, active, onReview, onCompareWithC
   const tags = refs.tags.filter(tag => matches(tag.name))
   const stashes = refs.stashes.filter(stash => matches(`${stash.ref} ${stash.message}`))
   const tasks = items.filter(item => matches(`${item.taskTitle} ${item.issueIdentifier ?? ''} ${item.taskId} ${item.branch}`))
+  const activeTasks = tasks.filter(item => !isArchivedIntegrationItem(item))
+  const archivedTasks = tasks.filter(item => isArchivedIntegrationItem(item))
   async function checkout(name: string, createLocal?: string) {
     if (disabled || !await confirm('切换分支？', createLocal ? `基于 ${name} 创建并切换到本地跟踪分支 ${createLocal}。` : `切换到 ${name}。`, '切换')) return
     await run(() => api.branchOp({ ...head, op: 'checkout', name, createLocal }), { label: `正在切换到分支 ${createLocal || name}…` })
@@ -90,18 +93,40 @@ export function GitRepoSidebar({ status, items, active, onReview, onCompareWithC
     await run(() => api.branchOp({ ...head, op: 'delete', name: branch, force: item.aheadCount > 0 }), { label: `正在删除分支 ${branch}…` })
   }
   function integrationMenu(item: GitIntegrationWorktreeItem, running: boolean): GitMenuItem[] {
-    const items: GitMenuItem[] = [
+    const archived = isArchivedIntegrationItem(item)
+    const canCleanup = Boolean(item.worktreePath) || (Boolean(item.branch) && item.branch.startsWith('agentdeck/task-'))
+    const dismissDisabled = disabled || running || item.taskStatus === 'queued'
+    const menuItems: GitMenuItem[] = [
       { label: '打开原任务', action: () => actions.onOpenTask(item.taskId) }
     ]
-    if (item.branch) items.push({ label: '复制分支名', action: () => void navigator.clipboard.writeText(item.branch).catch(showError) })
+    if (item.branch) menuItems.push({ label: '复制分支名', action: () => void navigator.clipboard.writeText(item.branch).catch(showError) })
+    if (typeof api.dismissIntegration === 'function' && onRequestDismiss) {
+      const showDismiss = !archived || item.mode !== 'dismissed'
+      const showCleanup = archived && canCleanup
+      if (showDismiss || showCleanup) menuItems.push({ divider: true })
+      if (showDismiss) {
+        menuItems.push({
+          label: '标记已人工同步 / 弃用…',
+          disabled: dismissDisabled,
+          action: () => onRequestDismiss(item, false)
+        })
+      }
+      if (showCleanup) {
+        menuItems.push({
+          label: '清理分支与工作树…',
+          disabled: dismissDisabled,
+          action: () => onRequestDismiss(item, true)
+        })
+      }
+    }
     if (item.kind === 'integration' && item.branch && item.sourceSha) {
-      items.push({ divider: true }, {
+      menuItems.push({ divider: true }, {
         label: `删除分支 ${item.branch}`, danger: true,
         disabled: disabled || running || item.taskStatus === 'queued' || !!item.worktreePath || (!status?.detached && status?.branch === item.branch),
         action: () => void removeIntegrationBranch(item)
       })
     }
-    return items
+    return menuItems
   }
   async function removeBranch(name: string) {
     if (!await confirm('删除本地分支？', `删除 ${name}。`, '删除')) return
@@ -123,7 +148,37 @@ export function GitRepoSidebar({ status, items, active, onReview, onCompareWithC
   const isAutoBranch = (name: string) => name.startsWith('agentdeck/')
   const regularBranches = localBranches.filter(branch => !isAutoBranch(branch.name))
   const autoBranches = localBranches.filter(branch => isAutoBranch(branch.name))
-  const hasUrgentIntegrations = items.some(item => item.needsMerge || item.taskStatus === 'running' || !!(item.conflictFiles?.length || item.mode === 'fallback_conflict'))
+  const hasUrgentIntegrations = items.some(item => !isArchivedIntegrationItem(item)
+    && (item.needsMerge || item.taskStatus === 'running' || !!(item.conflictFiles?.length || item.mode === 'fallback_conflict')))
+
+  function renderArchivedPill(item: GitIntegrationWorktreeItem) {
+    if (item.archiveReason === 'equivalent' || item.preflight === 'equivalent' || item.preflight === 'identical') {
+      return <span className="gw-pill gw-pill-ok">已等价同步</span>
+    }
+    if (item.archiveReason === 'merged' || item.preflight === 'merged') {
+      return <span className="gw-pill gw-pill-ok">已合入</span>
+    }
+    if (item.archiveReason === 'dismissed' || item.mode === 'dismissed') {
+      return <span className="gw-pill gw-pill-muted">已弃用</span>
+    }
+    return <span className="gw-pill gw-pill-muted">历史残留</span>
+  }
+
+  function renderTaskItem(item: GitIntegrationWorktreeItem, archived: boolean) {
+    const running = item.taskStatus === 'running' || !!status?.activeTasks.some(task => task.taskId === item.taskId)
+    const conflict = !archived && (item.preflight === 'conflict' || !!item.conflictFiles?.length)
+    return <button key={reviewKey(item)} className={`gw-tree-item gw-task-branch${archived ? ' is-archived' : ''}${active === item ? ' active' : ''}`} aria-pressed={active === item}
+      onClick={() => onReview(item)} onContextMenu={event => open(event, integrationMenu(item, running))} title={`${item.taskTitle} · ${item.branch} → ${item.targetBranch} · ${item.aheadCount} 个独有提交`}>
+      <span className="gw-clip">{item.issueIdentifier || item.issueId || item.taskId} {item.taskTitle}</span>
+      {archived
+        ? renderArchivedPill(item)
+        : <>
+          {conflict ? <span className="gw-pill gw-pill-err">冲突</span> : item.needsMerge && <span className="gw-pill gw-pill-warn">{item.preflight === 'identical' ? '历史待确认' : '待合入'}</span>}
+          {running && <span className="gw-pill gw-pill-run">运行中</span>}
+        </>}
+      <span className="gw-task-route gw-clip">{item.branch || 'HEAD'} → {item.targetBranch || 'HEAD'}</span>
+    </button>
+  }
 
   function localBranchMenu(name: string, current: boolean, checkedOutWorktree?: string): GitMenuItem[] {
     const occupiedHint = checkedOutWorktree ? `正被其他工作树占用 (${checkedOutWorktree})，暂不可切换或删除` : undefined
@@ -156,18 +211,20 @@ export function GitRepoSidebar({ status, items, active, onReview, onCompareWithC
       onChange={event => setQuery(event.target.value)} onKeyDown={event => { if (event.key === 'Escape' && query) { event.stopPropagation(); setQuery('') } }} />
     {keyword && !(tasks.length || localBranches.length || remoteBranches.length || tags.length || stashes.length) &&
       <button className="gw-btn gw-btn-ghost" onClick={() => setQuery('')}>无匹配结果 · 清空筛选</button>}
-    <Group title="AgentDeck 联动" desc="当前仓库关联的全部任务分支和工作树，包含只读项目" count={tasks.length} icon={Layers} iconClass="cat-agent" empty={keyword ? '无匹配任务' : '暂无关联任务'} defaultOpen={hasUrgentIntegrations || !!keyword}>
-      {tasks.map(item => {
-        const running = item.taskStatus === 'running' || !!status?.activeTasks.some(task => task.taskId === item.taskId)
-        const conflict = item.preflight === 'conflict' || !!item.conflictFiles?.length
-        return <button key={reviewKey(item)} className={`gw-tree-item gw-task-branch${active === item ? ' active' : ''}`} aria-pressed={active === item}
-          onClick={() => onReview(item)} onContextMenu={event => open(event, integrationMenu(item, running))} title={`${item.taskTitle} · ${item.branch} → ${item.targetBranch} · ${item.aheadCount} 个独有提交`}>
-          <span className="gw-clip">{item.issueIdentifier || item.issueId || item.taskId} {item.taskTitle}</span>
-          {conflict ? <span className="gw-pill gw-pill-err">冲突</span> : item.needsMerge && <span className="gw-pill gw-pill-warn">{item.preflight === 'identical' ? '历史待确认' : '待合入'}</span>}
-          {running && <span className="gw-pill gw-pill-run">运行中</span>}
-          <span className="gw-task-route gw-clip">{item.branch || 'HEAD'} → {item.targetBranch || 'HEAD'}</span>
-        </button>
-      })}
+    <Group title="AgentDeck 联动" desc="当前仓库关联的全部任务分支和工作树，包含只读项目" count={activeTasks.length} hasContent={tasks.length > 0} icon={Layers} iconClass="cat-agent" empty={keyword ? '无匹配任务' : '暂无关联任务'} defaultOpen={hasUrgentIntegrations || !!keyword}>
+      {activeTasks.length > 0
+        ? activeTasks.map(item => renderTaskItem(item, false))
+        : archivedTasks.length > 0 && <div className="gw-tree-empty">{keyword ? '无活跃匹配任务' : '暂无活跃待合入任务分支'}</div>}
+      {archivedTasks.length > 0 && (
+        <details className="gw-sub-tree gw-archived-tree" open={Boolean(keyword) || undefined}>
+          <summary className="gw-sub-tree-head" title="已等价同步、历史已合入、已弃用或历史残留任务分支，默认折叠以免干扰当前开发">
+            <ChevronRight className="gw-tree-chev" size={11} aria-hidden="true" />
+            <span>历史 / 已归档</span>
+            <span className="cnt">{archivedTasks.length}</span>
+          </summary>
+          <div className="gw-tree-items">{archivedTasks.map(item => renderTaskItem(item, true))}</div>
+        </details>
+      )}
     </Group>
     <Group title="本地分支" desc="本机已有的分支，单击打开操作菜单，双击快速切换" count={localBranches.length} icon={GitBranch} iconClass="cat-local" empty="暂无本地分支" defaultOpen>
       {regularBranches.map(renderLocalBranch)}

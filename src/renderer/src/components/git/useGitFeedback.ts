@@ -39,6 +39,7 @@ export function useGitFeedback(bridge: GitUiBridge, dir?: string) {
       commitDetail: input => observe('读取提交详情', () => bridge.commitDetail(input), true),
       diff: input => observe('读取差异', () => bridge.diff(input), true),
       mergeIntegration: input => observe('合入集成分支', () => bridge.mergeIntegration(input)),
+      dismissIntegration: input => observe('弃用集成分支', () => bridge.dismissIntegration!(input)),
       stage: input => observe('暂存', () => bridge.stage(input)),
       unstage: input => observe('取消暂存', () => bridge.unstage(input)),
       discard: input => observe('丢弃改动', () => bridge.discard(input)),
