@@ -4,6 +4,22 @@
 
 ## [Unreleased]
 
+## [0.46.0] - 2026-12-17
+
+### 新增
+
+- **Git 工作台集成分支等价同步识别、状态分层与人工弃用/清理**（`src/shared/git-ui.ts`、`src/shared/types.ts`、`src/preload/index.ts`、`src/main/git-ui/integration.ts`、`index.ts`、`src/main/ipc/git-ui.ts`、`src/main/auto-merge.ts`、`src/renderer/src/components/git/GitDismissDialog.tsx`、`GitRepoSidebar.tsx`、`GitWorkbenchView.tsx`、`IntegrationReviewPane.tsx`）：
+  - 预检新增 cherry-patch 与 squash 等价同步识别（`preflight: 'equivalent'`），已合入、等价或内容相同的任务分支自动移出待合入计数与冲突告警；审查列表引入状态分层标记 `archived`（区分 `equivalent`、`merged`、`dismissed`、`orphan`），侧栏折叠收起为「历史 / 已归档」分组以免干扰当前开发。
+  - 新增「弃用 / 标记已人工同步」操作与 IPC 通道（`git-ui:dismiss-integration`、`GitDismissDialog`），可将不再需要合入的任务分支持久化记为 `mode: 'dismissed'`，并按需安全清理关联非活跃托管 `.agentdeck-worktrees` 目录与本地 `agentdeck/task-*` 分支（含当前检出分支保护与脏工作树风险提示）。
+- **聊天时间线过程折叠与监测事件原生融合**（`src/renderer/src/hooks/turnModel.ts`、`src/renderer/src/components/task/TurnTimeline.tsx`、`src/renderer/src/polish/detail.css`、`chat-stream.css`、`dock.css`）：
+  - 回合模型支持将监测组（`MonitorTimelineGroup`）按事件序列 `seq` 稳定归并进对应 `work` 块（`mergeWorkLogEntries`、`attachMonitorGroup`），流式开放文本气泡不被监测事件拆分或打断。
+  - 新增单轮与多轮连贯回合的「工作过程」折叠分组（`ProcessFoldTurnGroup` / `ProcessStepRows`），汇总展示工具调用、监测摘要胶囊（`MonitorChips`）、协作卡片与过程消息，外露最终汇报气泡与合并用量角标。
+
+### 修复
+
+- **底层 Worktree 巡检与孤立侧车安全清理**（`src/main/git.ts`、`src/main/ipc/system.ts`）：`pruneWorktrees` 与 `inspectWorktrees` 枚举 `.metadata/*.json` 原始文件名并在目录与 Git 注册均已消失时回收陈旧/损坏侧车；`shouldKeepTaskWorktree` 与巡检逻辑忽略 `mode === 'dismissed'` 的集成记录，避免已弃用分支或残留目录滞留与误报。
+- **接力最终阶段收官后追问状态保留**（`src/main/runner.ts`、`src/renderer/src/components/TaskDetail.tsx`）：最终阶段已声明 `all_done` 收官后发起追问保留原收官完成态，仅非完工收官（`paused` / `blocked`）或重新发起阶段接力时清除旧收官；追问选项栏（`pendingQuestion`）等待期间暂不显示链尾收官横幅。
+
 ## [0.45.0] - 2026-12-17
 
 ### 新增
