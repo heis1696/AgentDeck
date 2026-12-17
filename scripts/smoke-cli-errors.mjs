@@ -19,7 +19,14 @@ const malformed = await run("process.stdout.write('{bad-json}\\n')")
 if (malformed.result.parseErrors !== 1 || malformed.raw.length !== 1) throw new Error('JSON parse failure was not surfaced')
 const empty = await run('process.exit(0)')
 if (empty.result.code !== 0 || empty.result.stdoutBytes !== 0 || empty.result.lineCount !== 0) throw new Error('empty output result is incorrect')
-console.log('✓ non-zero exit, JSON parse failure and empty output')
+// Windows 命名管道排空回归：子进程写完多行 JSONL 后立刻 process.exit(0)，exited 兑现前必须收齐最后一行
+for (let i = 0; i < 10; i++) {
+  const burst = await run("process.stdout.write(JSON.stringify({event:'init',i:" + i + "})+'\\n'); process.stdout.write(JSON.stringify({event:'result',ok:true,i:" + i + "})+'\\n'); process.exit(0)")
+  if (burst.result.code !== 0 || burst.lines.length !== 2 || burst.lines[1]?.event !== 'result') {
+    throw new Error(`stdout was truncated before exited resolved on burst #${i}: got ${burst.lines.length} lines`)
+  }
+}
+console.log('✓ non-zero exit, JSON parse failure, empty output and rapid-exit stdout drain')
 
 // stdin 投喂：超长 prompt 不再走 argv（Windows CreateProcess 32767 字符命令行上限，
 // 会议上下文随轮次膨胀到 46K 时 claude/codex spawn ENAMETOOLONG 实战）。含一例

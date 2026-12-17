@@ -301,10 +301,24 @@ export function runCliJsonl(opts: {
   })
 
   const exited = new Promise<CliJsonlRunner['exited'] extends Promise<infer T> ? T : never>((resolve) => {
-    child.on('exit', (code, signal) => {
-      finishIdleMonitor('settled')
-      const trailing = detached ? '' : buffer.trim()
+    let settledExit = false
+    let exitCode: number | null = null
+    let exitSignal: NodeJS.Signals | null = null
+    let drainTimer: ReturnType<typeof setTimeout> | undefined
+    const clearDrainTimer = () => {
+      if (drainTimer) {
+        clearTimeout(drainTimer)
+        drainTimer = undefined
+      }
+    }
+    const settle = (code: number | null, signal: NodeJS.Signals | null, errText?: string) => {
+      if (settledExit) return
+      settledExit = true
+      clearDrainTimer()
+      finishIdleMonitor(errText ? 'released' : 'settled')
+      const trailing = detached || errText ? '' : buffer.trim()
       if (trailing) {
+        buffer = ''
         lineCount++
         try {
           opts.onLine(JSON.parse(trailing), trailing)
@@ -313,11 +327,37 @@ export function runCliJsonl(opts: {
           opts.onRaw?.(trailing)
         }
       }
-      resolve({ code, signal, stderrTail: timedOut ? `CLI idle timeout (${idleTimeoutMs}ms)${stderrTail.trim() ? ': ' + stderrTail.trim() : ''}` : stderrTail.trim(), timedOut, stdoutBytes: total, lineCount, parseErrors })
+      resolve({
+        code,
+        signal,
+        stderrTail: errText ?? (timedOut ? `CLI idle timeout (${idleTimeoutMs}ms)${stderrTail.trim() ? ': ' + stderrTail.trim() : ''}` : stderrTail.trim()),
+        ...(errText ? {} : { timedOut }),
+        stdoutBytes: total,
+        lineCount,
+        parseErrors
+      })
+    }
+    // Windows 命名管道下 'exit' 可能早于最后一批 stdout chunk 到达：等 'close' 确认 stdio
+    // 排空后再兑现 exited，避免提前判定无文本输出；同时以有界排空兜底，防止继承了 stdio
+    // 句柄的孤儿孙进程导致 exited 永不兑现。
+    child.on('exit', (code, signal) => {
+      exitCode = code
+      exitSignal = signal
+      finishIdleMonitor('settled')
+      if (detached) {
+        settle(code, signal)
+        return
+      }
+      if (!settledExit && !drainTimer) {
+        drainTimer = setTimeout(() => settle(exitCode, exitSignal), 1000)
+        drainTimer.unref?.()
+      }
+    })
+    child.on('close', (code, signal) => {
+      settle(code ?? exitCode, signal ?? exitSignal)
     })
     child.on('error', (err) => {
-      finishIdleMonitor('released', 'disposed')
-      resolve({ code: -1, signal: null, stderrTail: String(err), stdoutBytes: total, lineCount, parseErrors })
+      settle(-1, null, String(err))
     })
   })
 

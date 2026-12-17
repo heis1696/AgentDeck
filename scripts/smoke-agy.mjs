@@ -185,7 +185,7 @@ try {
   const recorded = []
   const turnEnds = []
   const sessionIds = []
-  let heartbeats = 0
+  let turnActivities = 0
   const turn1 = { seq: 1, id: 'turn-1' }
   const turn2 = { seq: 2, id: 'turn-2' }
   const hugePrompt = 'HEAD_' + 'x'.repeat(46_100)
@@ -198,7 +198,7 @@ try {
     turn: turn1,
     events: {
       onEvent: (e, t) => recorded.push({ e, t }),
-      onHeartbeat: (t) => { if (t?.id) heartbeats++ },
+      onTurnActivity: (_detail, t) => { if (t?.id) turnActivities++ },
       onSessionId: (sid, t) => sessionIds.push({ sid, t }),
       onTurnEnd: (r, t) => turnEnds.push({ r, t })
     }
@@ -206,7 +206,7 @@ try {
 
   ok(session.sessionId === 'conv-smoke-001' && session.turnScoped === true, '返回 conversation_id 且声明 turnScoped=true')
   ok(sessionIds.length === 1 && sessionIds[0].sid === 'conv-smoke-001' && sessionIds[0].t?.id === 'turn-1', 'onSessionId 首帧上报且绑定 turn-1')
-  ok(heartbeats > 0, `onHeartbeat 持续续命 (${heartbeats} 次)`)
+  ok(turnActivities > 0, `onTurnActivity 持续续命 (${turnActivities} 次)`)
 
   const toolStarts = recorded.filter((x) => x.e.kind === 'tool' && x.e.data?.phase === 'started')
   const toolResults = recorded.filter((x) => x.e.kind === 'tool' && x.e.data?.phase === 'result')
