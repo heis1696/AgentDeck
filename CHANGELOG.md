@@ -4,6 +4,19 @@
 
 ## [Unreleased]
 
+## [0.44.0] - 2026-12-17
+
+### 新增
+
+- **桌面级全类型文件预览、离线沙箱编译与前端工程 Dev Server 托管**（`src/main/preview-server.ts`、`dev-server-manager.ts`、`workspace-listing.ts`、`ipc/workspace.ts`、`src/shared/preview.ts`、`src/renderer/src/ui/WorkspacePreview.tsx`、`SideDock.tsx`、`src/renderer/src/ui/preview/`）：
+  - **主进程隔离本地静态服务（`PreviewStaticServer`，零运行时 npm 依赖）**：绑定 `127.0.0.1:0`、按工作区分配 128-bit 令牌并经 `realpath` 双重 containment 防逃逸；支持 `HTTP Range (206 Partial Content)` 字节流分片直出大视频/音频/PDF，支持 HTML 运行期 console/error 桥接、内存 LRU 沙箱托管与离线 React 18 UMD 运行时分发。
+  - **全类型渲染面板与右侧分屏体验升级**：统一落位右侧分屏（拖拽宽度上限放宽至约 72%），新增一键全屏展开与独立窗弹出；覆盖静态网页（桌面/平板/手机视口 + 运行报错条）、独立 `.jsx`/`.tsx` 与聊天代码块离线沙箱编译运行（渲染层懒加载 `sucrase`）、Markdown 阅读/源码双切与目录大纲、Chromium 原生 PDF 与音视频流式播放、CSV/TSV 交互表与 JSON/JSONL 折叠树、Office `.docx`/`.xlsx` 应用内安全渲染（懒加载 `mammoth` DOM 白名单清洗 + `read-excel-file` 多表筛选排序）、桌面级图片灯箱（缩放/平移/旋转/底色切换/上下张）以及未知二进制文件信息卡。
+  - **前端工程 Dev Server 托管（`DevServerManager`）**：自动探测 `package.json` 脚本、显式确认后启动、实时日志流与 `localhost` 端口自动嗅探、应用退出自动清理进程树；新增 `smoke:preview-server` 与 `smoke:desktop-preview-ui` 回归并纳入 `smoke:chat`。
+
+### 变更
+
+- **三通道壳基座刷新（v0.34.0 → v0.44.0）**：同步重打并部署三通道全量产物（`renderer` + `payload` + `shell` 便携包 `agentdeck-0.44.0-portable-win-x64.zip`），基座内置 `0.35.0`–`0.44.0` 全部主进程与渲染层增量。
+
 ## [0.43.0] - 2026-12-16
 
 ### 新增
