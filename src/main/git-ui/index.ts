@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
-import { sanitizeGitOutput } from '../../shared/git-ui'
+import { normalizeGitCredentialHost, sanitizeGitOutput } from '../../shared/git-ui'
 import type {
   GitAiCommitMsgInput, GitApplyHunkInput, GitApplyLinesInput, GitBlameRequest, GitBranchOpInput,
   GitChangedEvent, GitCommitDetailRequest, GitCommitInput, GitCommitOpInput, GitCompareRefsRequest,
   GitConflictActionInput, GitConflictResolveSideInput, GitCredentialDeleteInput, GitCredentialEntry,
-  GitCredentialListData, GitCredentialSaveInput, GitDiscardInput, GitDispatchAgentInput,
+  GitCredentialListData, GitCredentialSaveInput, GitCredentialSystemLoginData, GitCredentialSystemLoginInput,
+  GitDiscardInput, GitDispatchAgentInput,
   GitFetchAllData, GitFetchAllInput, GitFetchAllItemResult, GitFetchAllProgressEvent, GitIgnoreInput,
   GitLogRequest, GitMergeIntegrationData, GitMergeIntegrationInput, GitOutputEntry, GitRevealFileInput,
   GitStageInput, GitStashOpInput, GitSyncInput, GitTagOpInput, GitUiBridge, GitUiDiffRequest, GitUiResult
@@ -24,7 +25,7 @@ import { GitOutput } from './output'
 import { applyHunk, applyLines } from './patch'
 import { getRefs, branchOp, tagOp, stashOp, ignoreFiles, revealFile } from './refs'
 import { getStatus, listRepos } from './status'
-import { sync } from './sync'
+import { sync, resolveRemoteTarget } from './sync'
 
 export interface GitWorkbenchDeps extends Omit<IntegrationDeps, 'output'> {
   userData: string
@@ -407,5 +408,24 @@ export class GitWorkbenchService implements GitUiBridge {
   }
   credentialDelete(input: GitCredentialDeleteInput): Promise<GitUiResult<{ deleted: boolean }>> {
     return this.run(() => this.credentials.delete(input))
+  }
+  credentialSystemLogin(input: GitCredentialSystemLoginInput): Promise<GitUiResult<GitCredentialSystemLoginData>> {
+    return this.operation(input.opId, async signal => {
+      // 若传入仓库目录：校验仓库合法性后解析远端；远端 Origin 与目标 host 匹配才走只读 ls-remote 真实验证
+      let verifyRepo: { dir: string; remoteTarget: string } | undefined
+      const host = normalizeGitCredentialHost(input.host)
+      if (input.dir) {
+        const ctx = await this.context(input.dir)
+        await this.authorize(ctx, true)
+        const target = await resolveRemoteTarget(
+          (args, opts) => runGitStream(ctx.dir, args, { ...opts, repoDir: ctx.repoDir }),
+          { signal }
+        )
+        if (target && host && target.origin === host) {
+          verifyRepo = { dir: ctx.dir, remoteTarget: target.remoteName }
+        }
+      }
+      return this.credentials.interactiveSystemLogin(input, { signal, ...(verifyRepo ? { verifyRepo } : {}) })
+    })
   }
 }

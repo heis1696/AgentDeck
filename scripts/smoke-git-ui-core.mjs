@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
@@ -26,6 +26,10 @@ let service
 try {
   const emptyHome = path.join(temp, 'empty-home')
   fs.mkdirSync(emptyHome, { recursive: true })
+  // 受控「系统」凭据管理器：exec.ts 会剥离 GIT_CONFIG_GLOBAL 但保留 HOME，
+  // 因此在隔离 HOME 放一个惰性 helper（不输出、不落盘），保证 detectSystemHelper 与
+  // 系统登录路径在任意宿主机上都确定性可用，真机 GCM 绝不参与
+  fs.writeFileSync(path.join(emptyHome, '.gitconfig'), '[credential]\n\thelper = !exit 0\n')
   for (const name of Object.keys(process.env)) if (/^GIT_/i.test(name)) delete process.env[name]
   // exec.ts 刻意剥离 GIT_CONFIG_GLOBAL/SYSTEM，须同时隔离 HOME/USERPROFILE/XDG_CONFIG_HOME
   // 才能防止无身份提交用例泄漏宿主机 ~/.gitconfig
@@ -51,8 +55,8 @@ try {
     } }],
     bundle: true, platform: 'node', format: 'cjs', outfile
   })
-  const { GitWorkbenchService, GitOutput, parsePorcelainV2Z, runGitStream, withRepoWriteLock, registerGitUiIpc, handlers } = createRequire(import.meta.url)(outfile)
-  const { sanitizeGitOutput, sync, formatSyncSummary, normalizeGitCredentialHost } = createRequire(import.meta.url)(outfile)
+  const { GitWorkbenchService, GitOutput, GitCredentialVault, parsePorcelainV2Z, runGitStream, withRepoWriteLock, registerGitUiIpc, handlers } = createRequire(import.meta.url)(outfile)
+  const { sanitizeGitOutput, sync, formatSyncSummary, normalizeGitCredentialHost, detectGitCredentialProvider, defaultGitPatUsername, buildGitPatCreateUrl, looksLikeGitPat, classifyGitAuthFailure, detectSystemHelper, parseSystemHelperValues } = createRequire(import.meta.url)(outfile)
   assert.equal(sanitizeGitOutput('https://abc@host http://user:pass@host'), 'https://***@host http://***@host')
   assert.equal(sanitizeGitOutput('Authorization: Bearer partial'), 'Authorization: Bearer ***')
   assert.equal(sanitizeGitOutput('Authorization: xyz\nnext'), 'Authorization: ***\nnext')
@@ -63,6 +67,53 @@ try {
   assert.equal(formatSyncSummary('pull', 'Already up to date.\n', ''), '拉取完成 · 已是最新，无需更新')
   assert.equal(formatSyncSummary('pull', 'Updating a..b\nFast-forward\n a | 1 +\n 14 files changed, 787142 insertions(+), 386 deletions(-)\n', ''), '拉取完成 · 更新 14 个文件（+787142 / -386）')
   assert.equal(formatSyncSummary('push', '', 'Everything up-to-date\n'), '推送完成 · 远端已是最新')
+  // ===== 2FA 底座纯函数回归（平台识别 / 默认用户名 / PAT 直达链接 / 令牌形态 / 认证失败分类 / 系统 helper 解析） =====
+  assert.equal(detectGitCredentialProvider('https://gitlab.com/org/repo.git'), 'gitlab')
+  assert.equal(detectGitCredentialProvider('https://gitlab.mycompany.com:8443/org/repo'), 'gitlab')
+  assert.equal(detectGitCredentialProvider('http://192.168.70.253:9080', 'remote: HTTP Basic: Access Denied. The provided password or token is incorrect for read_repository'), 'gitlab')
+  assert.equal(detectGitCredentialProvider('https://github.com/org/repo.git'), 'github')
+  assert.equal(detectGitCredentialProvider('https://git.mycompany.com/org/repo.git', 'x-access-token required'), 'github')
+  assert.equal(detectGitCredentialProvider('https://gitea.internal:3000/a/b'), 'gitea')
+  assert.equal(detectGitCredentialProvider('https://gitee.com/a/b'), 'gitee')
+  assert.equal(detectGitCredentialProvider('https://bitbucket.org/a/b'), 'bitbucket')
+  assert.equal(detectGitCredentialProvider('https://dev.azure.com/org/proj'), 'azure')
+  assert.equal(detectGitCredentialProvider('https://example.com/a/b'), 'generic')
+  assert.equal(defaultGitPatUsername('gitlab'), 'oauth2')
+  assert.equal(defaultGitPatUsername('github'), 'x-access-token')
+  assert.equal(defaultGitPatUsername('gitea'), 'token')
+  assert.equal(defaultGitPatUsername('gitee'), '')
+  assert.equal(defaultGitPatUsername('bitbucket'), '')
+  assert.ok(buildGitPatCreateUrl('https://gitlab.com', 'gitlab')?.includes('/-/user_settings/personal_access_tokens'))
+  assert.equal(buildGitPatCreateUrl('https://gitlab.com', 'generic'), null)
+  assert.equal(buildGitPatCreateUrl('not a url', 'gitlab'), null)
+  assert.equal(looksLikeGitPat(' glpat-AbC123 '), true)
+  assert.equal(looksLikeGitPat('ghp_0123456789abcdef'), true)
+  assert.equal(looksLikeGitPat('github_pat_XXXX'), true)
+  assert.equal(looksLikeGitPat('password123'), false)
+  assert.equal(looksLikeGitPat(''), false)
+  assert.deepEqual(
+    classifyGitAuthFailure('remote: HTTP Basic: Access Denied\nremote: You must use a GitLab personal access token with 2FA enabled\nfatal: Authentication failed'),
+    { authRequired: true, hint: 'two-factor-required', providerHint: 'gitlab' })
+  assert.deepEqual(
+    classifyGitAuthFailure('fatal: could not read Username for \'https://git.corp.example\': terminal prompts disabled\nerror: missing OAuth configuration for git.corp.example\nsee https://aka.ms/gcm/gitlab for more information'),
+    { authRequired: true, hint: 'gcm-oauth-unconfigured', providerHint: 'gitlab' })
+  assert.deepEqual(
+    classifyGitAuthFailure('remote: HTTP 403: insufficient scope\nremote: The provided token does not contain the read_repository scope or has expired'),
+    { authRequired: true, hint: 'token-scope', providerHint: 'gitlab' })
+  assert.deepEqual(
+    classifyGitAuthFailure('fatal: your account is marked as requiring 2FA, token revoked and expired'),
+    { authRequired: true, hint: 'two-factor-required' })
+  assert.deepEqual(classifyGitAuthFailure('fatal: authentication canceled by user'), { authRequired: true, hint: 'interactive-cancelled' })
+  assert.deepEqual(classifyGitAuthFailure('fatal: cannot prompt because user interactivity has been disabled.'), { authRequired: true, hint: 'gcm-unavailable' })
+  assert.deepEqual(classifyGitAuthFailure('fatal: Authentication failed for \'https://host/repo\''), { authRequired: true, hint: 'invalid-credentials' })
+  assert.deepEqual(classifyGitAuthFailure(''), { authRequired: false })
+  // git 语义：空字符串 helper（credential.helper=）重置之前的全部定义，只取最后一段生效列表
+  assert.deepEqual(parseSystemHelperValues('manager\n\nstore'), ['store'])
+  assert.deepEqual(parseSystemHelperValues('a\nb'), ['a', 'b'])
+  assert.deepEqual(parseSystemHelperValues(''), [])
+  const helperInfo = await detectSystemHelper()
+  assert.equal(typeof helperInfo.available, 'boolean')
+  if (helperInfo.available) assert.equal(typeof helperInfo.name, 'string')
   const events = []
   const trashed = []
   const dispatched = []
@@ -93,7 +144,7 @@ try {
   registerGitUiIpc({ gitWorkbench: service })
   const preload = fs.readFileSync(path.join(root, 'src/preload/index.ts'), 'utf8')
   const invokes = [...preload.matchAll(/invoke\('(git-ui:[^']+)'/g)].map(match => match[1])
-  assert.equal(invokes.length, 35)
+  assert.equal(invokes.length, 36)
   assert.deepEqual([...handlers.keys()].sort(), invokes.sort())
   for (const handle of handlers.values()) code(await handle({}, null), 'bad-request')
   code(await handlers.get('git-ui:stage')({}, { dir, files: ['../outside'] }), 'bad-request')
@@ -419,6 +470,11 @@ try {
     assert.match(authResult.error, /Authentication failed for https:\/\/\*\*\*@host\/repo/)
     assert.doesNotMatch(authResult.error, /secret/)
   }
+  // 交互模式显式设置 GCM_GUI_PROMPT=true（Windows/macOS 无 TTY 下可靠弹出 GCM GUI / 浏览器 2FA 窗口），非交互不强设
+  const probeGui = await runGitStream(dir, ['-c', 'alias.probegui=!echo "$GCM_INTERACTIVE:$GCM_GUI_PROMPT"', 'probegui'], { env: { GCM_INTERACTIVE: 'always' } })
+  assert.equal(probeGui.stdout.trim(), 'always:true')
+  const probeNoGui = await runGitStream(dir, ['-c', 'alias.probenogui=!echo "$GCM_INTERACTIVE:${GCM_GUI_PROMPT:-unset}"', 'probenogui'], { env: { GCM_INTERACTIVE: 'never' } })
+  assert.equal(probeNoGui.stdout.trim(), 'never:unset')
 
   // 回归：Windows core.fscache=false 写命令修复（checkout.workers=16 同目录 40 文件并发恢复不得报 unable to stat just-written file）
   git('config', 'checkout.workers', '16')
@@ -453,6 +509,56 @@ try {
   })
   let authMode = 'require-alice'
   const seenAuthHeaders = []
+  // 最小 smart-HTTP 服务端：认证闸门通过后以 CGI 方式转发给本机 git http-backend，
+  // 让「正确凭据 → 同步真正成功」走完整协议握手（v0/v2 自动协商），而非仅发送认证头的假响应。
+  const parseCgi = (raw, res) => {
+    const split = raw.indexOf('\r\n\r\n')
+    const headText = raw.subarray(0, split < 0 ? raw.length : split).toString('utf8')
+    const body = split < 0 ? Buffer.alloc(0) : raw.subarray(split + 4)
+    let status = 200
+    let contentType
+    for (const line of headText.split('\r\n')) {
+      const colon = line.indexOf(':')
+      if (colon <= 0) continue
+      const name = line.slice(0, colon).trim().toLowerCase()
+      const value = line.slice(colon + 1).trim()
+      if (name === 'status') status = Number((value.match(/\d{3}/) || ['200'])[0])
+      else if (name === 'content-type') contentType = value
+    }
+    res.statusCode = status
+    if (contentType) res.setHeader('Content-Type', contentType)
+    return body
+  }
+  const serveUploadPack = (req, res, body) => {
+    const url = new URL(req.url, 'http://localhost')
+    const input = Buffer.concat(body)
+    const child = spawn('git', ['http-backend'], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        GIT_PROJECT_ROOT: temp,
+        GIT_HTTP_EXPORT_ALL: '1',
+        PATH_INFO: decodeURIComponent(url.pathname),
+        QUERY_STRING: url.search.startsWith('?') ? url.search.slice(1) : url.search,
+        REQUEST_METHOD: req.method,
+        CONTENT_TYPE: String(req.headers['content-type'] || ''),
+        CONTENT_LENGTH: String(input.length),
+        ...(req.headers['git-protocol'] ? { GIT_PROTOCOL: String(req.headers['git-protocol']) } : {})
+      }
+    })
+    const out = []
+    child.stdout.on('data', chunk => out.push(chunk))
+    child.on('close', code => {
+      if (code !== 0 && !out.length) {
+        res.statusCode = 500
+        res.end('http-backend failed')
+        return
+      }
+      res.end(parseCgi(Buffer.concat(out), res))
+    })
+    child.stderr.resume()
+    child.stdin.end(input)
+  }
   const authServer = http.createServer((req, res) => {
     if (authMode === 'redirect-evil') {
       const evilPort = evilServer.address().port
@@ -461,17 +567,24 @@ try {
       res.end()
       return
     }
-    const auth = req.headers.authorization || ''
-    if (auth) seenAuthHeaders.push(auth)
-    const expected = 'Basic ' + Buffer.from('alice:s3cr3t-pass!').toString('base64')
-    if (authMode === 'require-alice' && auth === expected) {
-      res.statusCode = 404
-      res.end('authed-ok')
-      return
+    const expectedByMode = {
+      'require-alice': 'Basic ' + Buffer.from('alice:s3cr3t-pass!').toString('base64'),
+      'require-pat': 'Basic ' + Buffer.from('oauth2:glpat-e2e-token').toString('base64')
     }
-    res.statusCode = 401
-    res.setHeader('WWW-Authenticate', 'Basic realm="nxii"')
-    res.end('unauthorized')
+    if (authMode !== 'open') {
+      const auth = req.headers.authorization || ''
+      if (auth) seenAuthHeaders.push(auth)
+      const expected = expectedByMode[authMode]
+      if (!expected || auth !== expected) {
+        res.statusCode = 401
+        res.setHeader('WWW-Authenticate', 'Basic realm="nxii"')
+        res.end('unauthorized')
+        return
+      }
+    }
+    const body = []
+    req.on('data', chunk => body.push(chunk))
+    req.on('end', () => serveUploadPack(req, res, body))
   })
   await new Promise(resolve => evilServer.listen(0, '127.0.0.1', resolve))
   await new Promise(resolve => authServer.listen(0, '127.0.0.1', resolve))
@@ -480,7 +593,7 @@ try {
   try {
     git('config', `http.${authOrigin}.proxy`, '')
     git('config', `http.${evilOrigin}.proxy`, '')
-    git('remote', 'set-url', 'origin', `${authOrigin}/org/repo.git`)
+    git('remote', 'set-url', 'origin', `${authOrigin}/local.git`)
     assert.equal(data(await service.status(dir)).remoteOrigin, authOrigin)
     // 无凭据时返回 auth-required + authHost
     const unauth = await service.sync({ dir, op: 'fetch' })
@@ -522,6 +635,218 @@ try {
     await service.sync({ dir, op: 'fetch', ephemeralCredential: { username: 'alice', secret: 's3cr3t-pass!' } })
     assert.ok(seenAuthHeaders.includes('Basic ' + Buffer.from('alice:s3cr3t-pass!').toString('base64')))
     assert.equal(data(await handlers.get('git-ui:credential-list')({})).entries.length, 0)
+
+    // ===== 2FA 回归：先验再存不变量 / PAT 归类 / 系统托管彻底解除 GCM 冲突 =====
+    const adoptVault = new GitCredentialVault(temp, credentialCrypto)
+    authMode = 'require-pat'
+    // 错误令牌：返回 auth-required 且密码库绝不新增任何条目（先验再存不变量）
+    const badPat = await service.sync({ dir, op: 'fetch', ephemeralCredential: { username: 'oauth2', secret: 'glpat-wrong-token', mode: 'pat' }, saveCredentialOnSuccess: true })
+    code(badPat, 'auth-required')
+    assert.equal(badPat.authRequired, true)
+    assert.equal(badPat.authHost, authOrigin)
+    assert.equal(data(await handlers.get('git-ui:credential-list')({})).entries.length, 0)
+    // GitLab 2FA 报错 → 结构化 authHint: 'two-factor-required' + 平台提示，且同样不落盘
+    const twoFa = await sync({
+      git: async (args, options) => {
+        if (args[0] === 'remote') return { ok: true, stdout: 'origin\n', stderr: '', truncated: false, cancelled: false, code: 0 }
+        if (args[0] === 'symbolic-ref') return { ok: true, stdout: 'main\n', stderr: '', truncated: false, cancelled: false, code: 0 }
+        if (args[0] === 'config') return { ok: true, stdout: 'https://gitlab.com/org/repo.git\n', stderr: '', truncated: false, cancelled: false, code: 0 }
+        assert.equal(options?.env?.GCM_INTERACTIVE, 'never')
+        return { ok: false, code: 128, stdout: '', stderr: 'remote: HTTP Basic: Access Denied. The provided password or token is incorrect or you do not have access to this repository. Use a GitLab personal access token instead of a password.', truncated: false, cancelled: false }
+      },
+      conflictKind: async () => undefined
+    }, { dir, op: 'fetch', ephemeralCredential: { username: 'oauth2', secret: 'glpat-wrong-2fa', mode: 'pat' }, saveCredentialOnSuccess: true }, undefined, 'writable-main', adoptVault)
+    code(twoFa, 'auth-required')
+    assert.equal(twoFa.authHint, 'two-factor-required')
+    assert.equal(twoFa.authProviderHint, 'gitlab')
+    assert.equal(twoFa.authHost, 'https://gitlab.com')
+    assert.equal(data(await handlers.get('git-ui:credential-list')({})).entries.length, 0)
+    // 正确令牌：先验通过后才加密写入密码库并返回 credentialSaved: true
+    seenAuthHeaders.length = 0
+    const patSync = await service.sync({ dir, op: 'fetch', ephemeralCredential: { username: 'oauth2', secret: 'glpat-e2e-token', mode: 'pat' }, saveCredentialOnSuccess: true })
+    data(patSync)
+    assert.equal(patSync.data.credentialSaved, true)
+    assert.ok(seenAuthHeaders.includes('Basic ' + Buffer.from('oauth2:glpat-e2e-token').toString('base64')), '真实 git 进程应携带 PAT Basic 凭据')
+    const patEntry = data(await handlers.get('git-ui:credential-list')({})).entries.find(entry => entry.host === authOrigin)
+    assert.equal(patEntry?.username, 'oauth2')
+    assert.equal(patEntry?.mode, 'pat')
+    assert.equal(fs.readFileSync(path.join(temp, 'git-credentials.json'), 'utf8').includes('glpat-e2e-token'), false)
+    // PAT 自动归类（glpat- 前缀）+ GitLab 留空用户名自动补 oauth2，落盘无明文
+    const autoPat = data(await service.credentialSave({ host: 'https://gitlab.company.test/org/repo.git', username: 'someone', secret: 'glpat-auto-classified' }))
+    assert.equal(autoPat.host, 'https://gitlab.company.test')
+    const autoPatListed = data(await handlers.get('git-ui:credential-list')({})).entries.find(entry => entry.host === 'https://gitlab.company.test')
+    assert.equal(autoPatListed?.mode, 'pat')
+    assert.equal(autoPatListed?.username, 'someone')
+    assert.equal(autoPatListed?.provider, 'gitlab')
+    const oauthAuto = data(await service.credentialSave({ host: 'https://gitlab.company.test/org/repo.git', username: '', secret: 'whatever-secret', mode: 'pat' }))
+    assert.equal(oauthAuto.username, 'oauth2')
+    assert.equal(data(await handlers.get('git-ui:credential-list')({})).entries.find(entry => entry.host === 'https://gitlab.company.test')?.username, 'oauth2')
+    assert.equal(fs.readFileSync(path.join(temp, 'git-credentials.json'), 'utf8').includes('glpat-auto-classified'), false)
+
+    // 系统托管模式彻底解除与系统 GCM 的冲突
+    data(await handlers.get('git-ui:credential-save')({}, { host: authOrigin, username: 'alice', secret: 's3cr3t-pass!' }))
+    assert.equal(data(await handlers.get('git-ui:credential-list')({})).entries.find(entry => entry.host === authOrigin)?.mode, 'password')
+    // allowInteractiveAuth 同步成功 → 采纳为系统托管：旧密文彻底清除、resolve 返回 null
+    let adoptFetchSeen = false
+    const adopted = await sync({
+      git: async (args, options) => {
+        if (args[0] === 'remote') return { ok: true, stdout: 'origin\n', stderr: '', truncated: false, cancelled: false, code: 0 }
+        if (args[0] === 'symbolic-ref') return { ok: true, stdout: 'main\n', stderr: '', truncated: false, cancelled: false, code: 0 }
+        if (args[0] === 'config') return { ok: true, stdout: `${authOrigin}/org/repo.git\n`, stderr: '', truncated: false, cancelled: false, code: 0 }
+        adoptFetchSeen = true
+        assert.equal(options?.env?.GCM_INTERACTIVE, 'always')
+        assert.equal(options?.env?.GCM_GUI_PROMPT, 'true')
+        assert.equal(options?.internalArgs, undefined)
+        return { ok: true, stdout: '', stderr: '', truncated: false, cancelled: false, code: 0 }
+      },
+      conflictKind: async () => undefined
+    }, { dir, op: 'fetch', allowInteractiveAuth: true }, undefined, 'writable-main', adoptVault)
+    data(adopted)
+    assert.ok(adoptFetchSeen)
+    assert.equal(adopted.data.systemCredentialAdopted, true)
+    assert.equal(data(await handlers.get('git-ui:credential-list')({})).entries.find(entry => entry.host === authOrigin)?.mode, 'system')
+    assert.equal(await adoptVault.resolve(authOrigin), null)
+    const adoptRecords = JSON.parse(fs.readFileSync(path.join(temp, 'git-credentials.json'), 'utf8'))
+    const adoptRecord = adoptRecords.find(record => record.host === authOrigin)
+    assert.equal(adoptRecord.mode, 'system')
+    assert.equal('secret' in adoptRecord, false, '采纳系统托管后旧密文必须被彻底清除')
+    assert.ok(!fs.readFileSync(path.join(temp, 'git-credentials.json'), 'utf8').includes('s3cr3t-pass!'))
+    // 常规 sync 不再注入本地 helper（resolve 为 null），系统托管下仍要求认证 → auth-required
+    const afterAdopt = await service.sync({ dir, op: 'fetch' })
+    code(afterAdopt, 'auth-required')
+    assert.ok(data(await service.outputList(dir)).every(entry => !entry.cmd.includes('credential.helper') && !entry.stderr.includes('s3cr3t-pass!')))
+    // mode:'system' 保存无需加密可用（不含秘钥）；PAT 仍严格拒绝明文落盘
+    cryptoAvailable = false
+    const sysSave = data(await handlers.get('git-ui:credential-save')({}, { host: authOrigin, mode: 'system' }))
+    assert.equal(sysSave.mode, 'system')
+    assert.equal(sysSave.username, '')
+    code(await handlers.get('git-ui:credential-save')({}, { host: authOrigin, username: 'alice', secret: 'x', mode: 'pat' }), 'unsupported')
+    cryptoAvailable = true
+    // mode:'system' + provider → 常规 sync 注入 -c credential.<origin>.provider=<p> 唤醒 GCM 对应协议
+    data(await handlers.get('git-ui:credential-save')({}, { host: 'https://gitlab.company.test', mode: 'system', provider: 'gitlab' }))
+    let policyInternalArgs
+    const policySync = await sync({
+      git: async (args, options) => {
+        if (args[0] === 'remote') return { ok: true, stdout: 'origin\n', stderr: '', truncated: false, cancelled: false, code: 0 }
+        if (args[0] === 'symbolic-ref') return { ok: true, stdout: 'main\n', stderr: '', truncated: false, cancelled: false, code: 0 }
+        if (args[0] === 'config') return { ok: true, stdout: 'https://gitlab.company.test/org/repo.git\n', stderr: '', truncated: false, cancelled: false, code: 0 }
+        policyInternalArgs = options?.internalArgs
+        assert.equal(options?.env?.GCM_INTERACTIVE, 'never')
+        return { ok: true, stdout: '', stderr: '', truncated: false, cancelled: false, code: 0 }
+      },
+      conflictKind: async () => undefined
+    }, { dir, op: 'fetch' }, undefined, 'writable-main', adoptVault)
+    data(policySync)
+    assert.deepEqual(policyInternalArgs, ['-c', 'credential.https://gitlab.company.test.provider=gitlab'])
+    assert.ok(!policySync.data.systemCredentialAdopted)
+
+    // ===== credential-system-login：IPC 参数验证 + 隔离注入行为测试（绝不污染宿主真实凭据） =====
+    code(await handlers.get('git-ui:credential-system-login')({}, { host: 'ssh://git@example.com/a' }), 'bad-request')
+    code(await handlers.get('git-ui:credential-system-login')({}, { host: authOrigin, dir: 'relative/path' }), 'bad-request')
+    code(await handlers.get('git-ui:credential-system-login')({}, { host: authOrigin, unknown: 1 }), 'bad-request')
+    code(await handlers.get('git-ui:credential-system-login')({}, { host: authOrigin, dir: other }), 'dir-not-allowed')
+    const isolatedVault = new GitCredentialVault(path.join(temp, 'isolated-cred'), credentialCrypto)
+    const helperAlways = async () => ({ available: true, name: 'manager' })
+    const unsupported = await isolatedVault.interactiveSystemLogin({ host: 'https://gitlab.example.test', provider: 'gitlab' }, { detectHelper: async () => ({ available: false }) })
+    code(unsupported, 'unsupported')
+    assert.equal(unsupported.authHint, 'gcm-unavailable')
+    assert.equal(unsupported.authProviderHint, 'gitlab')
+    assert.match(unsupported.error, /访问令牌 \(PAT\)/)
+    code(await isolatedVault.interactiveSystemLogin({ host: 'not-a-url' }), 'bad-request')
+    const isolatedCalls = []
+    const isolatedRunner = async options => {
+      isolatedCalls.push(options)
+      const op = options.args[0] === 'ls-remote' ? 'ls-remote' : options.args.at(-1)
+      if (op === 'ls-remote') return { ok: true, code: 0, stdout: '1234abcd\trefs/heads/main\n', stderr: '', cancelled: false }
+      if (op === 'reject') return { ok: true, code: 0, stdout: '', stderr: '', cancelled: false }
+      if (op === 'approve') return { ok: true, code: 0, stdout: '', stderr: '', cancelled: false }
+      if (op === 'fill') {
+        if (options.env.GCM_INTERACTIVE === 'never') {
+          return { ok: true, code: 0, stdout: 'protocol=https\nhost=gitlab.example.test\nusername=probe-user\n', stderr: '', cancelled: false }
+        }
+        return { ok: true, code: 0, stdout: 'protocol=https\nhost=gitlab.example.test\nusername=bob\npassword=SUPER-SECRET-PW\n', stderr: '', cancelled: false }
+      }
+      return { ok: false, code: 1, stdout: '', stderr: 'unexpected command', cancelled: false }
+    }
+    // 路径 A：匹配仓库只读 ls-remote 验证 → 系统托管 + 静默探测用户名
+    const loginA = data(await isolatedVault.interactiveSystemLogin({ host: 'https://gitlab.example.test', provider: 'gitlab' }, {
+      detectHelper: helperAlways,
+      runCommand: isolatedRunner,
+      verifyRepo: { dir, remoteTarget: 'origin' }
+    }))
+    assert.equal(loginA.verified, true)
+    assert.equal(loginA.entry.mode, 'system')
+    assert.equal(loginA.entry.username, 'probe-user')
+    assert.deepEqual(isolatedCalls[0].args, ['ls-remote', '--heads', '--', 'origin'])
+    assert.equal(isolatedCalls[0].env.GCM_INTERACTIVE, 'always')
+    assert.equal(isolatedCalls[0].env.GCM_GUI_PROMPT, 'true')
+    assert.deepEqual(isolatedCalls[0].internalArgs, ['-c', 'credential.https://gitlab.example.test.provider=gitlab'])
+    assert.equal('output' in isolatedCalls[0], false, '系统登录命令绝不携带 output，防止明文入日志')
+    assert.equal(await isolatedVault.resolve('https://gitlab.example.test'), null)
+    assert.ok(!fs.readFileSync(path.join(temp, 'isolated-cred', 'git-credentials.json'), 'utf8').includes('SUPER-SECRET-PW'))
+    // 路径 B：credential fill 弹窗 → approve 持久化 → 明文即刻丢弃，密码库只留 system 记录
+    isolatedCalls.length = 0
+    const loginB = data(await isolatedVault.interactiveSystemLogin({ host: 'https://gitlab.example.test' }, {
+      detectHelper: helperAlways,
+      runCommand: isolatedRunner
+    }))
+    assert.equal(loginB.verified, false)
+    assert.equal(loginB.entry.mode, 'system')
+    assert.equal(loginB.entry.username, 'bob')
+    const bFill = isolatedCalls.find(call => call.args.at(-1) === 'fill' && call.env.GCM_INTERACTIVE === 'always')
+    assert.ok(bFill.input.startsWith('protocol=https\nhost=gitlab.example.test\n\n'))
+    assert.equal(bFill.internalArgs, undefined)
+    assert.equal('output' in bFill, false)
+    const bApprove = isolatedCalls.find(call => call.args.at(-1) === 'approve')
+    assert.ok(bApprove.input.includes('username=bob'))
+    assert.ok(bApprove.input.includes('password=SUPER-SECRET-PW'))
+    assert.equal(bApprove.env.GCM_INTERACTIVE, 'never')
+    assert.ok(!JSON.stringify(loginB).includes('SUPER-SECRET-PW'))
+    assert.ok(!fs.readFileSync(path.join(temp, 'isolated-cred', 'git-credentials.json'), 'utf8').includes('SUPER-SECRET-PW'))
+    // resetExisting：先 reject 清缓存（generic + 特定 provider 各一次），全程非交互
+    isolatedCalls.length = 0
+    await isolatedVault.interactiveSystemLogin({ host: 'https://gitlab.example.test', provider: 'gitlab', resetExisting: true }, {
+      detectHelper: helperAlways,
+      runCommand: isolatedRunner
+    })
+    const rejectCalls = isolatedCalls.filter(call => call.args.at(-1) === 'reject')
+    assert.equal(rejectCalls.length, 2, 'reset 应同时清除 generic 与特定 provider 的系统缓存')
+    assert.ok(rejectCalls.every(call => call.env.GCM_INTERACTIVE === 'never' && call.env.GIT_TERMINAL_PROMPT === '0'))
+    assert.ok(rejectCalls.every(call => call.input.includes('host=gitlab.example.test')))
+    assert.ok(rejectCalls.some(call => (call.internalArgs ?? []).includes('credential.https://gitlab.example.test.provider=gitlab')))
+    // 失败分类：自建 GitLab missing OAuth → gcm-oauth-unconfigured + gitlab
+    const oauthFail = await isolatedVault.interactiveSystemLogin({ host: 'https://gitlab.example.test', provider: 'gitlab' }, {
+      detectHelper: helperAlways,
+      runCommand: async options => options.args.at(-1) === 'fill'
+        ? { ok: false, code: 1, stdout: '', stderr: 'fatal: could not read Username\ngitlab: missing OAuth configuration\nsee https://aka.ms/gcm/gitlab', cancelled: false }
+        : { ok: false, code: 1, stdout: '', stderr: '', cancelled: false }
+    })
+    code(oauthFail, 'auth-required')
+    assert.equal(oauthFail.authHint, 'gcm-oauth-unconfigured')
+    assert.equal(oauthFail.authProviderHint, 'gitlab')
+    // 用户在弹窗取消 → cancelled
+    const cancelledLogin = await isolatedVault.interactiveSystemLogin({ host: 'https://gitlab.example.test' }, {
+      detectHelper: helperAlways,
+      runCommand: async () => ({ ok: false, code: null, stdout: '', stderr: '', cancelled: true })
+    })
+    code(cancelledLogin, 'cancelled')
+    assert.equal(cancelledLogin.cancelled, true)
+    // fill 成功但无密码 → auth-required，绝不写密码库
+    const noSecret = await isolatedVault.interactiveSystemLogin({ host: 'https://gitlab.example.test' }, {
+      detectHelper: helperAlways,
+      runCommand: async options => options.args.at(-1) === 'fill'
+        ? { ok: true, code: 0, stdout: 'protocol=https\nhost=gitlab.example.test\nusername=bob\n', stderr: '', cancelled: false }
+        : { ok: true, code: 0, stdout: '', stderr: '', cancelled: false }
+    })
+    code(noSecret, 'auth-required')
+    assert.equal(noSecret.authHint, 'invalid-credentials')
+    // 服务层真实路径 A（authorize → 远端匹配 → verifyRepo → 只读 ls-remote）：开放模式无认证挑战，
+    // 绝不触发系统凭据弹窗，验证通过后该 host 采纳为系统托管
+    authMode = 'open'
+    const loginOpen = data(await service.credentialSystemLogin({ host: authOrigin, dir }))
+    assert.equal(loginOpen.verified, true)
+    assert.equal(loginOpen.entry.mode, 'system')
+    assert.equal(loginOpen.entry.host, authOrigin)
   } finally {
     git('remote', 'set-url', 'origin', remote)
     await new Promise(resolve => authServer.close(resolve))

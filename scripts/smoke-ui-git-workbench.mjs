@@ -26,9 +26,11 @@ const agents = [
 ]
 let pickedDir = ''
 let pickCount = 0
+const openedUrls = []
 window.agentdeck = {
   agents: { list: async () => agents },
-  pickDir: async () => { pickCount++; return pickedDir }
+  pickDir: async () => { pickCount++; return pickedDir },
+  openPath: async target => { openedUrls.push(target) }
 }
 await build({
   stdin: { resolveDir: root, contents: `
@@ -312,6 +314,18 @@ let releaseFetchAll
 let pendingStashPreview
 let reads = 0
 let savedCredentials = []
+let systemHelperAvailable = true
+let systemHelperName = 'manager'
+let systemLoginMode = 'success'
+let releaseSystemLogin
+const normalizeOrigin = raw => {
+  try {
+    const parsed = new URL(raw.trim())
+    const def = parsed.protocol === 'https:' ? '443' : '80'
+    const port = parsed.port && parsed.port !== def ? `:${parsed.port}` : ''
+    return `${parsed.protocol}//${parsed.hostname.toLowerCase()}${port}`
+  } catch { return raw.trim() }
+}
 const api = window.agentdeck.gitUi = {
   repos: async dirs => {
     remember('repos', dirs)
@@ -414,12 +428,27 @@ const api = window.agentdeck.gitUi = {
   outputList: command('outputList', []), openBackupsDir: command('backups', { dir: '/backup' }),
   credentialList: async () => {
     remember('credentialList', undefined)
-    return ok({ entries: savedCredentials.map(({ id, host, username, updatedAt }) => ({ id, host, username, updatedAt })), encryptionAvailable: true })
+    return ok({
+      entries: savedCredentials.map(({ id, host, username, mode, provider, updatedAt }) => ({
+        id, host, username, ...(mode ? { mode } : {}), ...(provider ? { provider } : {}), updatedAt
+      })),
+      encryptionAvailable: true,
+      systemHelperAvailable,
+      systemHelperName
+    })
   },
   credentialSave: async input => {
     remember('credentialSave', input)
-    const existing = savedCredentials.find(item => item.host === input.host)
-    const entry = { id: existing?.id || `cred_${savedCredentials.length + 1}`, host: input.host, username: input.username, updatedAt: Date.now() }
+    const normalized = normalizeOrigin(input.host)
+    const existing = savedCredentials.find(item => item.host === normalized)
+    const entry = {
+      id: existing?.id || `cred_${savedCredentials.length + 1}`,
+      host: normalized,
+      username: input.username || 'oauth2',
+      ...(input.mode ? { mode: input.mode } : {}),
+      ...(input.provider ? { provider: input.provider } : {}),
+      updatedAt: Date.now()
+    }
     savedCredentials = existing ? savedCredentials.map(item => item.id === entry.id ? entry : item) : [entry, ...savedCredentials]
     return ok(entry)
   },
@@ -428,6 +457,33 @@ const api = window.agentdeck.gitUi = {
     const before = savedCredentials.length
     savedCredentials = savedCredentials.filter(item => item.id !== input.id)
     return ok({ deleted: savedCredentials.length !== before })
+  },
+  credentialSystemLogin: async input => {
+    remember('credentialSystemLogin', input)
+    if (systemLoginMode === 'pending') return new Promise(resolve => { releaseSystemLogin = resolve })
+    if (systemLoginMode === 'oauth-missing') {
+      return {
+        ok: false,
+        code: 'auth-required',
+        error: 'fatal: Missing OAuth configuration for https://aka.ms/gcm/gitlab',
+        authRequired: true,
+        authHost: normalizeOrigin(input.host),
+        authHint: 'gcm-oauth-unconfigured',
+        authProviderHint: input.provider || 'gitlab'
+      }
+    }
+    const normalized = normalizeOrigin(input.host)
+    const existing = savedCredentials.find(item => item.host === normalized)
+    const entry = {
+      id: existing?.id || `cred_${savedCredentials.length + 1}`,
+      host: normalized,
+      username: 'alice',
+      mode: 'system',
+      provider: input.provider || 'gitlab',
+      updatedAt: Date.now()
+    }
+    savedCredentials = existing ? savedCredentials.map(item => item.id === entry.id ? entry : item) : [entry, ...savedCredentials]
+    return ok({ entry, verified: true, summary: `已完成 ${normalized} 系统 2FA 授权` })
   },
   onOutput: subscribe('output'), onChanged: subscribe('changed'), onFetchAllProgress: subscribe('fetchAllProgress')
 }
@@ -1257,50 +1313,188 @@ assert.deepEqual(added, ['/picked-repo'])
   window.HTMLElement.prototype.getBoundingClientRect = originalRect
 
   const originalSync = api.sync
-  const authError = 'fatal: could not read Username\nAuthorization: Bearer secret'
+  const authError = 'remote: HTTP Basic: Access denied. You must use a personal access token with read_repository or write_repository scope.\nAuthorization: Bearer secret'
   let syncResult = 'auth-required'
+  let syncAuthHost = 'https://gitlab.company.com'
+  let syncAuthHint = 'two-factor-required'
+  let syncAuthProviderHint = 'gitlab'
+  let interactiveAuthOutcome = 'success'
+  let failEvenWithSaved = false
   api.sync = async request => {
     remember('sync', request)
-    if (request.allowInteractiveAuth || request.ephemeralCredential || savedCredentials.some(item => item.host === 'http://192.168.70.253:9080')) {
+    if (request.allowInteractiveAuth) {
+      if (interactiveAuthOutcome === 'oauth-missing') {
+        return {
+          ok: false,
+          code: 'auth-required',
+          error: 'fatal: Missing OAuth configuration for https://gitlab.company.com (aka.ms/gcm/gitlab)',
+          authRequired: true,
+          authHost: syncAuthHost,
+          authHint: 'gcm-oauth-unconfigured',
+          authProviderHint: 'gitlab'
+        }
+      }
+      if (interactiveAuthOutcome === 'interactive-cancelled') {
+        return {
+          ok: false,
+          code: 'auth-required',
+          error: 'User cancelled interactive authentication dialog',
+          authRequired: true,
+          authHost: syncAuthHost,
+          authHint: 'interactive-cancelled',
+          authProviderHint: 'gitlab'
+        }
+      }
+      return ok({ op: request.op, summary: '同步完成', systemCredentialAdopted: true })
+    }
+    if (request.ephemeralCredential) {
+      if (request.saveCredentialOnSuccess) {
+        const entry = {
+          id: `cred_${savedCredentials.length + 1}`,
+          host: syncAuthHost,
+          username: request.ephemeralCredential.username,
+          mode: request.ephemeralCredential.mode || 'pat',
+          provider: request.ephemeralCredential.provider || 'gitlab',
+          updatedAt: Date.now()
+        }
+        savedCredentials = [entry, ...savedCredentials.filter(item => item.host !== syncAuthHost)]
+      }
+      return ok({
+        op: request.op,
+        summary: '同步完成',
+        ...(request.saveCredentialOnSuccess ? { credentialSaved: true } : {})
+      })
+    }
+    if (!failEvenWithSaved && savedCredentials.some(item => item.host === syncAuthHost)) {
       return ok({ op: request.op, summary: '同步完成' })
     }
     if (syncResult === 'throw') throw new Error('同步连接异常')
     if (syncResult === 'cancelled') return { ok: false, code: 'cancelled', error: 'cancelled' }
-    return { ok: false, code: syncResult, error: authError, ...(syncResult === 'auth-required' ? { authRequired: true, authHost: 'http://192.168.70.253:9080' } : {}) }
+    return {
+      ok: false,
+      code: syncResult,
+      error: authError,
+      ...(syncResult === 'auth-required' ? {
+        authRequired: true,
+        authHost: syncAuthHost,
+        ...(syncAuthHint ? { authHint: syncAuthHint } : {}),
+        ...(syncAuthProviderHint ? { authProviderHint: syncAuthProviderHint } : {})
+      } : {})
+    }
   }
-  // 1) 认证失败时直接自动弹出远端登录窗，输入账号密码保存密码库后立即自动重跑同步
+  const credTab = (pattern, dialog) => findText('.gw-auth-tab[role=tab]', pattern, dialog)
+  // 1) GitLab 2FA 报错弹出诊断横幅与 PAT Tab，用户名留空自动补 oauth2，先验再存绝不提前调 credentialSave
   savedCredentials = []
+  openedUrls.length = 0
   await act(async () => { ui.toast.clear() })
   await triggerFetch()
-  await waitFor(() => !!query('.gw-cred-dialog[role=dialog]', document), '认证失败应直接自动弹出登录窗')
+  await waitFor(() => !!query('.gw-cred-dialog[role=dialog]', document), '2FA 认证失败应自动弹出登录窗')
   const loginDialog = query('.gw-cred-dialog[role=dialog]', document)
-  assert.equal(query('input[aria-label="远端服务器地址"]', loginDialog).value, 'http://192.168.70.253:9080')
+  assert.equal(query('input[aria-label="远端服务器地址"]', loginDialog).value, 'https://gitlab.company.com')
+  assert.equal(query('select[aria-label="平台类型"]', loginDialog).value, 'gitlab')
+  assert.ok(query('.gw-auth-callout.gw-auth-callout-warn', loginDialog), '2FA 场景应展示琥珀诊断横幅')
+  assert.match(query('.gw-auth-callout', loginDialog).textContent, /双重验证|2FA/)
+  assert.equal(credTab(/访问令牌/, loginDialog).getAttribute('aria-selected'), 'true', '2FA 默认应选中 PAT Tab')
+  assert.match(query('.gw-pat-guide', loginDialog).textContent, /read_repository.*write_repository/)
+  assert.equal(query('input[aria-label="用户名"]', loginDialog).required, false, 'GitLab PAT 用户名应为可选')
+  assert.match(loginDialog.textContent, /oauth2/)
   assert.equal(ui.getState().toasts.filter(t => t.kind === 'error').length, 0, '已被横幅/登录窗承接的失败不应同时弹巨型错误 Toast')
-  await input(query('input[aria-label="用户名"]', loginDialog), 'xbm')
-  await input(query('input[aria-label="密码或访问令牌"]', loginDialog), 'top-secret')
-  const syncBeforeCred = count('sync')
+  await click(button(/去平台生成令牌/, loginDialog))
+  assert.equal(
+    openedUrls.at(-1),
+    'https://gitlab.company.com/-/user_settings/personal_access_tokens?name=AgentDeck&scopes=read_repository,write_repository',
+    '点击去平台生成令牌应正确构造 GitLab PAT URL'
+  )
+  await input(query('input[aria-label="个人访问令牌"]', loginDialog), 'glpat-2fa-token')
+  const savesBeforePat = count('credentialSave')
+  const syncBeforePat = count('sync')
   await click(query('button[type=submit]', loginDialog))
-  await waitFor(() => count('sync') > syncBeforeCred && !query('.gw-cred-dialog', document), '保存凭据并自动重试获取')
-  assert.equal(last('credentialSave').host, 'http://192.168.70.253:9080')
-  assert.equal(last('credentialSave').username, 'xbm')
-  assert.equal(last('sync').op, 'fetch')
+  await waitFor(() => count('sync') > syncBeforePat && !query('.gw-cred-dialog', document), 'PAT 先验再存提交重试获取')
+  assert.equal(count('credentialSave'), savesBeforePat, '先验再存核心：验证通过前绝不提前调用 credentialSave')
+  assert.deepEqual(last('sync').ephemeralCredential, { username: 'oauth2', secret: 'glpat-2fa-token', mode: 'pat', provider: 'gitlab' })
+  assert.equal(last('sync').saveCredentialOnSuccess, true)
   assert.ok(!query('.gw-error-banner[role=alert]'), '重试成功后清除错误横幅')
+  assert.ok(ui.getState().toasts.some(t => t.kind === 'success' && /已加密保存/.test(t.text)), 'credentialSaved=true 时应提示已加密保存')
 
-  // 2) 取消勾选记住密码时走 ephemeralCredential 不落盘
+  // 2) 取消勾选记住密码时 saveCredentialOnSuccess 为 falsy 且走一次性 ephemeralCredential（覆盖账号密码 Tab）
   savedCredentials = []
+  await act(async () => { ui.toast.clear() })
   const savesBeforeEphemeral = count('credentialSave')
   await click(button(/^拉取$/, query('.gw-topbar')))
   await waitFor(() => !!query('.gw-cred-dialog[role=dialog]', document), '拉取认证失败自动弹登录窗')
   const ephDialog = query('.gw-cred-dialog[role=dialog]', document)
+  await click(credTab(/账号密码/, ephDialog))
   await input(query('input[aria-label="用户名"]', ephDialog), 'temp-user')
-  await input(query('input[aria-label="密码或访问令牌"]', ephDialog), 'once-pass')
+  await input(query('input[aria-label="密码"]', ephDialog), 'once-pass')
   await click(query('input[type=checkbox]', ephDialog))
   await click(query('button[type=submit]', ephDialog))
   await waitFor(() => !query('.gw-cred-dialog', document) && !!last('sync')?.ephemeralCredential, '一次性凭据重试拉取')
-  assert.deepEqual(last('sync').ephemeralCredential, { username: 'temp-user', secret: 'once-pass' })
+  assert.deepEqual(last('sync').ephemeralCredential, { username: 'temp-user', secret: 'once-pass', mode: 'password', provider: 'gitlab' })
+  assert.ok(!last('sync').saveCredentialOnSuccess, '取消勾选记住时 saveCredentialOnSuccess 必须为 falsy')
   assert.equal(count('credentialSave'), savesBeforeEphemeral, '未勾选记住时不应写入密码库')
 
-  // 3) 登录窗取消后，紧凑错误横幅默认折叠，展开可查看并划选复制完整脱敏报错，且支持从横幅再次打开登录窗或改用系统弹窗
+  // 3) 浏览器 / 系统登录 Tab：勾选清除旧缓存与 provider 透传，以及 gcm-oauth-unconfigured 自动降级重开弹窗切回 PAT
+  interactiveAuthOutcome = 'oauth-missing'
+  await triggerFetch()
+  await waitFor(() => !!query('.gw-cred-dialog[role=dialog]', document), '系统登录前弹出登录窗')
+  let sysDialog = query('.gw-cred-dialog[role=dialog]', document)
+  await click(credTab(/浏览器.*系统登录/, sysDialog))
+  assert.match(query('.gw-sys-card', sysDialog).textContent, /manager/, '应展示系统凭据助手名称')
+  await click(query('input[type=checkbox]', sysDialog))
+  await click(query('button[type=submit]', sysDialog))
+  await waitFor(() => last('sync')?.allowInteractiveAuth === true && !!query('.gw-cred-dialog[role=dialog]', document), '自建 GitLab 未配 OAuth 时自动重开登录窗切回 PAT')
+  assert.equal(last('sync').resetSystemCredential, true)
+  assert.equal(last('sync').authProviderHint, 'gitlab')
+  sysDialog = query('.gw-cred-dialog[role=dialog]', document)
+  assert.equal(credTab(/访问令牌/, sysDialog).getAttribute('aria-selected'), 'true', 'gcm-oauth-unconfigured 必须自动切回 PAT Tab')
+  assert.match(query('.gw-auth-callout', sysDialog).textContent, /OAuth/)
+
+  // 交互取消（interactive-cancelled）不重复弹窗，保留错误横幅
+  interactiveAuthOutcome = 'interactive-cancelled'
+  await click(credTab(/浏览器.*系统登录/, sysDialog))
+  await click(query('button[type=submit]', sysDialog))
+  await waitFor(() => !query('.gw-cred-dialog', document) && !!query('.gw-error-banner[role=alert]'), '取消系统登录后不重复弹窗而保留错误横幅')
+  await click(button(/展开详情/, query('.gw-error-banner[role=alert]')))
+  assert.match(query('.gw-auth-hint', query('.gw-error-banner[role=alert]')).textContent, /已取消/)
+  await click(button(/关闭|×|✕|✖/, query('.gw-error-banner[role=alert]')))
+  interactiveAuthOutcome = 'success'
+
+  // 3.5) 诊断横幅与智能默认 Tab 规则边界校验（token-scope / gcm-unavailable / systemHelperAvailable=false / matched.mode=system|password）
+  systemHelperAvailable = false
+  syncAuthHint = 'token-scope'
+  await triggerFetch()
+  await waitFor(() => !!query('.gw-cred-dialog[role=dialog]', document), 'token-scope 弹登录窗')
+  let diagDialog = query('.gw-cred-dialog[role=dialog]', document)
+  assert.match(query('.gw-auth-callout', diagDialog).textContent, /过期|权限不足/)
+  await click(credTab(/浏览器.*系统登录/, diagDialog))
+  assert.match(query('.gw-sys-card', diagDialog).textContent, /未检测到系统凭据管理器/)
+  await click(button(/切回访问令牌/, diagDialog))
+  assert.equal(credTab(/访问令牌/, diagDialog).getAttribute('aria-selected'), 'true', '应可一键切回 PAT Tab')
+  await click(button(/^取消$/, diagDialog))
+
+  failEvenWithSaved = true
+  syncAuthHost = 'http://intranet.git.local:8080'
+  syncAuthHint = 'invalid-credentials'
+  syncAuthProviderHint = ''
+  savedCredentials = [{ id: 'c_match_sys', host: 'http://intranet.git.local:8080', username: 'alice', mode: 'system', provider: 'generic', updatedAt: 1 }]
+  await triggerFetch()
+  await waitFor(() => !!query('.gw-cred-dialog[role=dialog]', document) && credTab(/浏览器.*系统登录/, query('.gw-cred-dialog[role=dialog]', document)).getAttribute('aria-selected') === 'true', '已有 system 凭据时默认激活系统登录 Tab')
+  await click(button(/^取消$/, query('.gw-cred-dialog[role=dialog]', document)))
+
+  savedCredentials = [{ id: 'c_match_pwd', host: 'http://intranet.git.local:8080', username: 'xbm', mode: 'password', provider: 'generic', updatedAt: 1 }]
+  await triggerFetch()
+  await waitFor(() => !!query('.gw-cred-dialog[role=dialog]', document) && credTab(/账号密码/, query('.gw-cred-dialog[role=dialog]', document)).getAttribute('aria-selected') === 'true', '已有 password 凭据时默认激活账号密码 Tab')
+  await click(button(/^取消$/, query('.gw-cred-dialog[role=dialog]', document)))
+
+  failEvenWithSaved = false
+  savedCredentials = []
+  systemHelperAvailable = true
+  syncAuthHost = 'https://gitlab.company.com'
+  syncAuthHint = 'two-factor-required'
+  syncAuthProviderHint = 'gitlab'
+  await click(button(/关闭|×|✕|✖/, query('.gw-error-banner[role=alert]')))
+
+  // 4) 登录窗取消后，紧凑错误横幅默认折叠，展开可查看并划选复制完整脱敏报错，且支持命令日志联动与从横幅重开登录窗
   await triggerFetch()
   await waitFor(() => !!query('.gw-cred-dialog[role=dialog]', document), '再次弹登录窗')
   await click(button(/^取消$/, query('.gw-cred-dialog', document)))
@@ -1311,6 +1505,8 @@ assert.deepEqual(added, ['/picked-repo'])
   await waitFor(() => !!query('.gw-error-banner-text', errorBanner), '点击展开查看完整错误详情')
   const errorText = query('.gw-error-banner-text', errorBanner)
   assert.equal(query('.gw-error-code', errorBanner)?.textContent.trim(), 'auth-required')
+  assert.match(query('.gw-auth-hint', errorBanner)?.textContent || '', /双重验证|2FA/)
+  assert.doesNotMatch(query('.gw-auth-hint', errorBanner)?.textContent || '', /SmartGit/)
   assert.equal(errorText?.textContent, sanitizeGitOutput(authError), '显示完整脱敏错误')
   assert.equal(window.getComputedStyle(errorText).userSelect, 'text', '错误正文样式应允许用户选中')
   assert.match(errorBanner.textContent, /获取失败/, '错误横幅应展示中文失败操作')
@@ -1350,21 +1546,30 @@ assert.deepEqual(added, ['/picked-repo'])
   await assertOutputCopy(button(/复制/, outputDetail))
   await assertOutputCopy(button(/复制/, query('.gw-output-bar')))
   const syncBeforeRetry = count('sync')
+  await act(async () => { ui.toast.clear() })
   await click(button(/凭据登录/, errorBanner))
   await waitFor(() => !!query('.gw-cred-dialog[role=dialog]', document), '从错误横幅重新打开登录窗')
-  await click(button(/改用系统凭据弹窗/, query('.gw-cred-dialog', document)))
-  await waitFor(() => count('sync') > syncBeforeRetry, '改用系统凭据弹窗重试同步')
+  const reopenedDialog = query('.gw-cred-dialog[role=dialog]', document)
+  assert.match(query('.gw-auth-callout', reopenedDialog).textContent, /双重验证|2FA/, '从错误横幅重开登录窗应保留 authHint 诊断提示')
+  await click(credTab(/浏览器.*系统登录/, reopenedDialog))
+  await click(query('button[type=submit]', reopenedDialog))
+  await waitFor(() => count('sync') > syncBeforeRetry, '从登录窗切换系统登录重试同步')
   assert.equal(last('sync').op, 'fetch')
   assert.equal(last('sync').dir, dir)
   assert.equal(last('sync').allowInteractiveAuth, true)
+  assert.equal(last('sync').authProviderHint, 'gitlab')
   await waitFor(() => !query('.gw-error-banner[role=alert]'), '成功后清除错误横幅')
+  assert.ok(ui.getState().toasts.some(t => t.kind === 'success' && /系统凭据管理器托管/.test(t.text)), 'systemCredentialAdopted=true 时应提示已系统托管')
+
   await click(syncMoreBtn())
   await click(menuItem(/变基更新/))
   for (const [operation, label] of [['pull', /^拉取$/], ['push', /首次推送|推送/]]) {
     await click(button(label, query('.gw-topbar')))
     await waitFor(() => !!query('.gw-cred-dialog[role=dialog]', document), `${operation} 认证失败直弹登录窗`)
     const originalRequest = last('sync')
-    await click(button(/改用系统凭据弹窗/, query('.gw-cred-dialog', document)))
+    const opDialog = query('.gw-cred-dialog[role=dialog]', document)
+    await click(credTab(/浏览器.*系统登录/, opDialog))
+    await click(query('button[type=submit]', opDialog))
     assert.equal(last('sync').op, operation)
     assert.equal(last('sync').allowInteractiveAuth, true)
     if (operation === 'pull') assert.equal(last('sync').pullMode, originalRequest.pullMode)
@@ -1373,19 +1578,70 @@ assert.deepEqual(added, ['/picked-repo'])
   }
   await click(syncMoreBtn())
   await click(menuItem(/智能合并/))
-  // 4) 密码库管理弹窗（顶栏 🔑 凭据：新增、展示、删除）
+
+  // 5) 密码库管理弹窗（PAT 令牌 / 系统托管 · 2FA / 账号密码三态展示、新增 PAT、系统 2FA 登录、重登与删除）
+  savedCredentials = [
+    { id: 'c_pat', host: 'https://gitlab.company.com', username: 'oauth2', mode: 'pat', provider: 'gitlab', updatedAt: 300 },
+    { id: 'c_sys', host: 'https://gitlab.com', username: 'alice', mode: 'system', provider: 'gitlab', updatedAt: 200 },
+    { id: 'c_pwd', host: 'http://192.168.70.253:9080', username: 'xbm', mode: 'password', provider: 'generic', updatedAt: 100 }
+  ]
   await click(button(/^凭据$/, query('.gw-topbar')))
-  await waitFor(() => !!query('.gw-vault-dialog[role=dialog]', document), '打开密码库管理弹窗')
+  await waitFor(() => !!query('.gw-vault-dialog[role=dialog]', document) && all('.gw-vault-item', document).length === 3, '打开密码库管理弹窗并展示三态条目')
   const vaultDialog = query('.gw-vault-dialog[role=dialog]', document)
-  await input(query('input[aria-label="服务器地址"]', vaultDialog), 'http://192.168.70.253:9080/GaryQK/nxii.git')
-  await input(query('input[aria-label="用户名"]', vaultDialog), 'vault-user')
-  await input(query('input[aria-label="密码或访问令牌"]', vaultDialog), 'vault-pass')
-  await click(button(/加密保存/, vaultDialog))
-  await waitFor(() => !!query('.gw-vault-item', vaultDialog), '密码库保存后展示条目')
-  assert.match(query('.gw-vault-item', vaultDialog).textContent, /192\.168\.70\.253:9080/)
-  assert.doesNotMatch(vaultDialog.textContent, /vault-pass/, '密码库界面绝不可回显明文密码')
+  assert.match(vaultDialog.textContent, /系统加密已启用/)
+  assert.match(vaultDialog.textContent, /GCM 可用/)
+  assert.ok(query('.gw-pill-violet', vaultDialog), '应展示 PAT 令牌紫色徽章')
+  assert.ok(query('.gw-pill-run', vaultDialog), '应展示系统托管青绿徽章')
+  assert.ok(query('.gw-pill-muted', vaultDialog), '应展示账号密码中性徽章')
+  const sysItem = all('.gw-vault-item', vaultDialog).find(node => /https:\/\/gitlab\.com\b/.test(node.textContent))
+  assert.ok(sysItem && button(/^重登$/, sysItem), '系统托管条目应提供重登按钮')
+
+  // 新增 PAT（用户名留空自动补 oauth2）
+  await input(query('input[aria-label="服务器地址"]', vaultDialog), 'https://git.corp.local/team/app.git')
+  await input(query('select[aria-label="平台类型"]', vaultDialog), 'gitlab')
+  assert.match(vaultDialog.textContent, /将规范化保存为：https:\/\/git\.corp\.local/)
+  await input(query('input[aria-label="用户名"]', vaultDialog), '')
+  await input(query('input[aria-label="个人访问令牌"]', vaultDialog), 'glpat-vault-secret')
+  await click(button(/加密保存令牌/, vaultDialog))
+  await waitFor(() => all('.gw-vault-item', vaultDialog).length === 4, '密码库保存 PAT 后刷新条目')
+  assert.deepEqual(last('credentialSave'), { host: 'https://git.corp.local', username: 'oauth2', secret: 'glpat-vault-secret', mode: 'pat', provider: 'gitlab' })
+  assert.doesNotMatch(vaultDialog.textContent, /glpat-vault-secret/, '密码库界面绝不可回显明文令牌')
+
+  // 系统 2FA 登录：未配 OAuth 自动切回 PAT，取消登录调 cancelOp，成功后刷新列表
+  await click(credTab(/浏览器.*系统登录/, vaultDialog))
+  await input(query('input[aria-label="服务器地址"]', vaultDialog), 'https://gitlab.internal.test')
+  systemLoginMode = 'oauth-missing'
+  await click(button(/立即启动浏览器.*系统登录/, vaultDialog))
+  await waitFor(() => credTab(/访问令牌/, vaultDialog).getAttribute('aria-selected') === 'true', '密码库系统登录遇 OAuth 未配置自动切回 PAT')
+  assert.match(query('.gw-auth-callout', vaultDialog).textContent, /OAuth/)
+
+  await click(credTab(/浏览器.*系统登录/, vaultDialog))
+  systemLoginMode = 'pending'
+  await click(button(/立即启动浏览器.*系统登录/, vaultDialog))
+  await waitFor(() => !!all('button', vaultDialog).find(n => /取消登录/.test(textOf(n))), '系统登录中应显示取消登录按钮')
+  await click(button(/取消登录/, vaultDialog))
+  assert.equal(last('cancel'), last('credentialSystemLogin').opId, '取消系统登录应调用 cancelOp')
+  await act(async () => { releaseSystemLogin({ ok: false, code: 'cancelled', cancelled: true, error: 'cancelled' }) })
+  systemLoginMode = 'success'
+
+  const sysLoginBefore = count('credentialSystemLogin')
+  await click(button(/立即启动浏览器.*系统登录/, vaultDialog))
+  await waitFor(() => count('credentialSystemLogin') === sysLoginBefore + 1 && all('.gw-vault-item', vaultDialog).length === 5, '系统 2FA 登录成功并刷新列表')
+  assert.equal(last('credentialSystemLogin').host, 'https://gitlab.internal.test')
+  assert.equal(last('credentialSystemLogin').dir, dir)
+  assert.equal(last('credentialSystemLogin').provider, 'gitlab')
+  assert.equal(last('credentialSystemLogin').resetExisting, true)
+
+  // 点击已有系统托管条目的「重登」与删除条目
+  const reloginBefore = count('credentialSystemLogin')
+  const sysItemNow = all('.gw-vault-item', vaultDialog).find(node => /https:\/\/gitlab\.com\b/.test(node.textContent))
+  await click(button(/^重登$/, sysItemNow))
+  await waitFor(() => count('credentialSystemLogin') === reloginBefore + 1, '点击系统托管条目重登')
+  assert.equal(last('credentialSystemLogin').host, 'https://gitlab.com')
+  const countBeforeDel = all('.gw-vault-item', vaultDialog).length
   await click(button(/删除/, query('.gw-vault-item', vaultDialog)))
-  await waitFor(() => !query('.gw-vault-item', vaultDialog), '密码库删除条目')
+  await waitFor(() => all('.gw-vault-item', vaultDialog).length === countBeforeDel - 1, '密码库删除条目')
+  savedCredentials = []
   await click(button(/^关闭$/, vaultDialog))
 
   syncResult = 'git-failed'

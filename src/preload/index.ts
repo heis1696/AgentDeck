@@ -42,6 +42,7 @@ import type {
   GitConflictResolveSideInput,
   GitCredentialDeleteInput,
   GitCredentialSaveInput,
+  GitCredentialSystemLoginInput,
   GitDiscardInput,
   GitDispatchAgentInput,
   GitFetchAllInput,
@@ -536,6 +537,7 @@ const api: AgentDeckApi = {
     credentialList: () => invoke('git-ui:credential-list'),
     credentialSave: (input: GitCredentialSaveInput) => invoke('git-ui:credential-save', input),
     credentialDelete: (input: GitCredentialDeleteInput) => invoke('git-ui:credential-delete', input),
+    credentialSystemLogin: (input: GitCredentialSystemLoginInput) => invoke('git-ui:credential-system-login', input),
     onOutput: (cb: (entry: GitOutputEntry) => void) => {
       const handler = (_event: Electron.IpcRendererEvent, entry: GitOutputEntry) => cb(entry)
       ipcRenderer.on('git-ui:output', handler)

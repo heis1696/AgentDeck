@@ -82,6 +82,14 @@ function gitEnv(options: GitStreamOptions): NodeJS.ProcessEnv {
   env.GIT_TERMINAL_PROMPT = '0'
   if (options.temporaryIndex) env.GIT_INDEX_FILE = options.temporaryIndex
   env.GCM_INTERACTIVE = options.env?.GCM_INTERACTIVE === 'always' ? 'always' : 'never'
+  // 交互模式（系统 GCM 浏览器 2FA/OAuth 登录）显式要求 GUI 提示：Windows/macOS 无 TTY (stdio[0]='ignore')
+  // 下 GCM 依赖该变量决定弹窗；同时清理大小写冲突的同名变量，防止继承环境干扰。
+  if (options.env?.GCM_INTERACTIVE === 'always') {
+    for (const key of Object.keys(env)) {
+      if (key !== 'GCM_GUI_PROMPT' && key.toUpperCase() === 'GCM_GUI_PROMPT') delete env[key]
+    }
+    env.GCM_GUI_PROMPT = 'true'
+  }
   env.LC_ALL = 'C'
   if (options.readOnly !== false) env.GIT_OPTIONAL_LOCKS = '0'
   return env

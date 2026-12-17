@@ -1,6 +1,7 @@
-import { normalizeGitCredentialHost, sanitizeGitOutput } from '../../shared/git-ui'
-import type { GitConflictKind, GitDirOwnership, GitSyncData, GitSyncInput, GitUiResult } from '../../shared/git-ui'
+import { classifyGitAuthFailure, defaultGitPatUsername, detectGitCredentialProvider, looksLikeGitPat, normalizeGitCredentialHost, sanitizeGitOutput } from '../../shared/git-ui'
+import type { GitConflictKind, GitCredentialProvider, GitDirOwnership, GitSyncData, GitSyncInput, GitSyncEphemeralCredential, GitUiResult } from '../../shared/git-ui'
 import type { WriteContext } from './commit'
+import { gitAuthHintMessage, isGcmBuiltinProvider } from './credentials'
 import type { CredentialSession, GitCredentialVault } from './credentials'
 
 type GitResult = Awaited<ReturnType<WriteContext['git']>>
@@ -15,13 +16,17 @@ const OP_LABEL: Record<GitSyncInput['op'], string> = { fetch: '获取', pull: '�
 function commandFailure(result: GitResult, signal?: AbortSignal, authHost?: string): Failure {
   if (result.cancelled || signal?.aborted) return cancelled(result.outputId)
   const text = sanitizeGitOutput(result.stderr.trim() || result.stdout.trim() || 'Git 同步失败')
-  const authRequired = /authentication failed|authorization failed|access denied|permission denied \(publickey|could not read (?:username|password)|terminal prompts? disabled|(?:http|status|error|returned error)[^\r\n]*\b(?:401|403)\b|invalid (?:username|password|credentials)|repository not found.*authentication/i.test(text)
-  if (authRequired) {
+  const classified = classifyGitAuthFailure(text)
+  if (classified.authRequired) {
+    const hint = classified.hint ?? 'invalid-credentials'
+    const providerHint = classified.providerHint ?? (authHost ? detectGitCredentialProvider(authHost, text) : undefined)
     return {
       ok: false,
       code: 'auth-required',
-      error: `远端认证失败，请检查凭据和仓库访问权限。\n${text}`,
+      error: `${gitAuthHintMessage(hint)}\n${text}`,
       authRequired: true,
+      authHint: hint,
+      ...(providerHint && providerHint !== 'generic' ? { authProviderHint: providerHint } : {}),
       ...(authHost ? { authHost } : {}),
       ...(result.outputId ? { outputId: result.outputId } : {})
     }
@@ -61,10 +66,21 @@ export function formatSyncSummary(op: GitSyncInput['op'], stdout: string, stderr
   return picked ? `${label}完成 · ${picked.replace(/\s+/g, ' ').slice(0, 120)}` : `${label}完成`
 }
 
-export async function resolveRemoteOrigin(
-  git: (args: string[], opts?: { signal?: AbortSignal; maxBytes?: number }) => Promise<Pick<GitResult, 'ok' | 'stdout' | 'truncated' | 'cancelled' | 'code'>>,
+export interface GitRemoteTarget {
+  remoteName: string
+  /** 远端原始 URL（未规范化） */
+  url: string
+  /** 规范化 Origin（protocol://host[:port]，脱敏无凭据/路径） */
+  origin: string
+}
+
+type RemoteGitFn = (args: string[], opts?: { signal?: AbortSignal; maxBytes?: number }) => Promise<Pick<GitResult, 'ok' | 'stdout' | 'truncated' | 'cancelled' | 'code'>>
+
+/** 解析当前仓库的目标远端：既拿到 remoteName 又拿到原始 URL 与规范化 Origin（供凭据匹配与 ls-remote 验证使用） */
+export async function resolveRemoteTarget(
+  git: RemoteGitFn,
   options: { op?: GitSyncInput['op']; signal?: AbortSignal; preferredRemote?: string } = {}
-): Promise<string | undefined> {
+): Promise<GitRemoteTarget | undefined> {
   try {
     let remote = options.preferredRemote || ''
     if (!remote) {
@@ -99,10 +115,19 @@ export async function resolveRemoteOrigin(
       const fetchUrl = await git(['config', '--get', `remote.${remote}.url`], { signal: options.signal, maxBytes: 4096 })
       if (fetchUrl.ok && !fetchUrl.truncated) url = fetchUrl.stdout.trim()
     }
-    return normalizeGitCredentialHost(url) ?? undefined
+    const origin = normalizeGitCredentialHost(url)
+    if (!origin) return undefined
+    return { remoteName: remote, url, origin }
   } catch {
     return undefined
   }
+}
+
+export async function resolveRemoteOrigin(
+  git: RemoteGitFn,
+  options: { op?: GitSyncInput['op']; signal?: AbortSignal; preferredRemote?: string } = {}
+): Promise<string | undefined> {
+  return (await resolveRemoteTarget(git, options))?.origin
 }
 
 async function pushArgs(ctx: WriteContext, input: GitSyncInput, signal?: AbortSignal): Promise<string[] | Failure> {
@@ -197,34 +222,103 @@ export async function sync(
       if (!Array.isArray(result)) return result
       args = result
     }
-    const remoteOrigin = await resolveRemoteOrigin(ctx.git, { op: input.op, signal, preferredRemote })
+    const target = await resolveRemoteTarget(ctx.git, { op: input.op, signal, preferredRemote })
+    const remoteOrigin = target?.origin
     if (signal?.aborted) return cancelled()
-    if (vault && remoteOrigin) {
-      const activeCredential = input.ephemeralCredential
-        ?? (input.allowInteractiveAuth === true ? null : await vault.resolve(remoteOrigin))
-      if (activeCredential) {
-        credSession = await vault.createSession(remoteOrigin, activeCredential)
+    let effectiveEphemeral: GitSyncEphemeralCredential | undefined
+    let effectiveProvider: GitCredentialProvider | undefined
+    let internalArgs: readonly string[] | undefined
+    const interactive = !input.ephemeralCredential && input.allowInteractiveAuth === true
+    if (input.ephemeralCredential && vault && remoteOrigin) {
+      // 分支 1：仅本次使用的临时凭据（先验再存，失败绝不写密码库）
+      const raw = input.ephemeralCredential
+      const mode = raw.mode ?? (looksLikeGitPat(raw.secret) ? 'pat' : 'password')
+      const provider = raw.provider ?? detectGitCredentialProvider(remoteOrigin)
+      let username = raw.username.trim()
+      if (mode === 'pat' && !username) username = defaultGitPatUsername(provider)
+      if (!username || username.length > 512 || /[\x00-\x1f\x7f]/.test(username)) {
+        return { ok: false, code: 'bad-request', error: '临时凭据缺少有效用户名，无法完成认证' }
+      }
+      effectiveEphemeral = { username, secret: raw.secret, mode, ...(provider ? { provider } : {}) }
+      credSession = await vault.createSession(remoteOrigin, effectiveEphemeral)
+    } else if (interactive) {
+      // 分支 2：系统凭据管理器交互登录（浏览器 2FA / OAuth），绝不走密码库
+      effectiveProvider = input.authProviderHint
+        ?? (vault && remoteOrigin ? (await vault.getPolicy(remoteOrigin))?.provider : undefined)
+      if (input.resetSystemCredential === true && vault && remoteOrigin) {
+        await vault.rejectSystemCredential(remoteOrigin, {
+          ...(effectiveProvider ? { provider: effectiveProvider } : {}),
+          ...(signal ? { signal } : {})
+        })
+        if (signal?.aborted) return cancelled()
+      }
+      if (effectiveProvider && isGcmBuiltinProvider(effectiveProvider) && remoteOrigin) {
+        internalArgs = ['-c', `credential.${remoteOrigin}.provider=${effectiveProvider}`]
+      }
+    } else if (vault && remoteOrigin) {
+      // 分支 3：常规同步——密码库有合法密文则用 helper；mode='system' 交由系统 GCM 静默拉取
+      const resolved = await vault.resolve(remoteOrigin)
+      if (resolved) {
+        credSession = await vault.createSession(remoteOrigin, resolved)
+      } else {
+        const policy = await vault.getPolicy(remoteOrigin)
+        if (policy?.mode === 'system' && policy.provider && isGcmBuiltinProvider(policy.provider)) {
+          internalArgs = ['-c', `credential.${remoteOrigin}.provider=${policy.provider}`]
+        }
       }
     }
     if (signal?.aborted) return cancelled()
-    const interactive = !credSession && input.allowInteractiveAuth === true
     const result = await ctx.git(args, {
       readOnly: false,
       signal,
-      internalArgs: credSession?.internalArgs,
+      ...(credSession?.internalArgs?.length
+        ? { internalArgs: credSession.internalArgs }
+        : internalArgs?.length ? { internalArgs } : {}),
       redactSecrets: credSession?.redactSecrets,
       env: {
         ...(credSession?.env ?? {}),
         GIT_TERMINAL_PROMPT: '0',
         GCM_INTERACTIVE: interactive ? 'always' : 'never',
+        ...(interactive ? { GCM_GUI_PROMPT: 'true' } : {}),
         GIT_EDITOR: 'true',
         GIT_SEQUENCE_EDITOR: 'true'
-      }
+      },
+      ...(interactive ? { timeoutMs: 300_000 } : {})
     })
     if (result.ok && !result.cancelled) {
+      let credentialSaved = false
+      let systemCredentialAdopted = false
+      // 仅本次认证真正成功后才把临时凭据加密写入密码库（失败绝不污染）
+      if (input.saveCredentialOnSuccess && effectiveEphemeral && vault && remoteOrigin) {
+        const saved = await vault.save({
+          host: remoteOrigin,
+          username: effectiveEphemeral.username,
+          secret: effectiveEphemeral.secret,
+          mode: effectiveEphemeral.mode,
+          ...(effectiveEphemeral.provider ? { provider: effectiveEphemeral.provider } : {})
+        })
+        if (saved.ok) credentialSaved = true
+      }
+      // 交互式系统登录成功后：静默探测用户名并将该 host 标记为系统托管（确保下次不再被旧密码库记录屏蔽）
+      if (interactive && vault && remoteOrigin) {
+        const username = await vault.probeSystemUsername(remoteOrigin, {
+          ...(effectiveProvider ? { provider: effectiveProvider } : {}),
+          ...(signal ? { signal } : {})
+        }).catch(() => undefined)
+        const adopted = await vault.markSystemManaged(remoteOrigin, {
+          ...(username ? { username } : {}),
+          ...(effectiveProvider ? { provider: effectiveProvider } : {})
+        })
+        if (adopted.ok) systemCredentialAdopted = true
+      }
       return {
         ok: true,
-        data: { op: input.op, summary: formatSyncSummary(input.op, result.stdout, result.stderr) },
+        data: {
+          op: input.op,
+          summary: formatSyncSummary(input.op, result.stdout, result.stderr),
+          ...(credentialSaved ? { credentialSaved } : {}),
+          ...(systemCredentialAdopted ? { systemCredentialAdopted } : {})
+        },
         ...(result.outputId ? { outputId: result.outputId } : {})
       }
     }

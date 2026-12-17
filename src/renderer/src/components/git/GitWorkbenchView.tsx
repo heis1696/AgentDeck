@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { ArrowDownToLine, ArrowUpFromLine, ChevronDown, ChevronRight, GitBranch, GitCompareArrows, KeyRound, LayoutGrid, LoaderCircle, PanelLeftClose, PanelLeftOpen, RefreshCw, Terminal, X } from 'lucide-react'
-import type { GitCompareMode, GitConflictKind, GitIntegrationWorktreeItem, GitIntegrationsData, GitOpenTarget, GitOutputEntry, GitPullMode,
-  GitRepoSummaryItem, GitSyncEphemeralCredential, GitSyncInput, GitUiBridge, GitUiDiffData, GitUiDiffRequest, GitWorkbenchStatus } from '../../../../shared/git-ui'
+import type { GitAuthFailureHint, GitCompareMode, GitConflictKind, GitCredentialProvider, GitIntegrationWorktreeItem, GitIntegrationsData, GitOpenTarget, GitOutputEntry, GitPullMode,
+  GitRepoSummaryItem, GitSyncData, GitSyncEphemeralCredential, GitSyncInput, GitUiBridge, GitUiDiffData, GitUiDiffRequest, GitWorkbenchStatus } from '../../../../shared/git-ui'
 import type { Task } from '../../../../shared/types'
 import { sharedPathKey } from '../../../../shared/path-key'
 import { bridge, getGitUiBridge, gitUiUnsupported, subscribeAgentsUpdated, type AgentInfo } from '../../api'
 import { ui } from '../../ui/interaction-center'
-import { cancel, expectedRevision, Protection, sameRevision, showError, type GitActions } from './controls'
+import { cancel, expectedRevision, Protection, sameRevision, showError, type GitActions, type GitFailure } from './controls'
 import { ConflictBanner } from './ConflictBanner'
 import { GitBlameView } from './GitBlameView'
 import { GitComparePane } from './GitComparePane'
@@ -42,6 +42,55 @@ interface ActiveOperation {
 interface AuthPromptState {
   retry: GitSyncInput
   host: string
+  authHint?: GitAuthFailureHint
+  authProviderHint?: GitCredentialProvider
+  authError?: string
+}
+
+interface SyncAuthOptions {
+  allowInteractiveAuth?: boolean
+  resetSystemCredential?: boolean
+  authProviderHint?: GitCredentialProvider
+  ephemeralCredential?: GitSyncEphemeralCredential
+  saveCredentialOnSuccess?: boolean
+}
+
+function authBannerHint(authHint?: GitAuthFailureHint): string {
+  switch (authHint) {
+    case 'two-factor-required':
+      return '远端已开启双重验证（2FA）或禁用密码登录 — 请点击「凭据登录」，使用「访问令牌 (PAT)」或「浏览器 / 系统登录」'
+    case 'gcm-oauth-unconfigured':
+      return '企业自建服务器未配置系统 GCM OAuth 应用 — 请点击「凭据登录」，改用「访问令牌 (PAT)」登录并加密保存'
+    case 'token-scope':
+      return '访问令牌已过期或权限不足 — 请点击「凭据登录」重新生成令牌（GitLab 需勾选 read_repository 与 write_repository）'
+    case 'gcm-unavailable':
+      return '本机未检测到可用系统凭据管理器（GCM） — 请点击「凭据登录」，使用「访问令牌 (PAT)」完成认证'
+    case 'interactive-cancelled':
+      return '上次浏览器 / 系统登录已取消 — 可点击「凭据登录」重新发起或改用「访问令牌 (PAT)」'
+    default:
+      return '凭据缺失或已失效 — 可点击「凭据登录」，使用「访问令牌 (PAT)」、「浏览器 / 系统登录」或账号密码完成认证'
+  }
+}
+
+function buildSyncInput(base: GitSyncInput, options?: SyncAuthOptions): GitSyncInput {
+  return {
+    ...base,
+    ...(options?.allowInteractiveAuth ? { allowInteractiveAuth: true } : {}),
+    ...(options?.resetSystemCredential ? { resetSystemCredential: true } : {}),
+    ...(options?.authProviderHint ? { authProviderHint: options.authProviderHint } : {}),
+    ...(options?.ephemeralCredential ? { ephemeralCredential: options.ephemeralCredential } : {}),
+    ...(options?.saveCredentialOnSuccess ? { saveCredentialOnSuccess: true } : {})
+  }
+}
+
+function shouldOpenAuthPrompt(failed: GitFailure, allowInteractiveAuth?: boolean, targetHost?: string): boolean {
+  if (failed.code !== 'auth-required' || !targetHost) return false
+  if (!allowInteractiveAuth) return true
+  return (
+    failed.authHint === 'gcm-oauth-unconfigured'
+    || failed.authHint === 'gcm-unavailable'
+    || failed.authHint === 'two-factor-required'
+  )
 }
 
 const targetSequence = () => ui.getState().gitTargetSeq
@@ -145,7 +194,7 @@ function ErrorBanner({ failure, dismiss, onOutput, onAuthLogin }: {
   const [expanded, setExpanded] = useState(false)
   useEffect(() => { setExpanded(false) }, [failure])
   const lines = useMemo(() => error.split(/\r?\n/).filter(line => line.trim()), [error])
-  const canExpand = lines.length > 1 || error.length > 100
+  const canExpand = lines.length > 1 || error.length > 100 || (auth && !!failure.authHint)
   const summary = useMemo(() => summarizeGitMessage(error, 120), [error])
 
   return <div className="gw-error-banner" role="alert">
@@ -165,7 +214,7 @@ function ErrorBanner({ failure, dismiss, onOutput, onAuthLogin }: {
     {expanded && <div className="gw-error-detail-box">
       <div className="gw-error-detail-meta">
         <span className="gw-error-code">{code}</span>
-        {auth && <span className="gw-auth-hint">凭据缺失或已失效（SmartGit 密码库不共享），可点击「凭据登录」输入账号密码并加密保存</span>}
+        {auth && <span className="gw-auth-hint">{authBannerHint(failure.authHint)}</span>}
       </div>
       <pre className="gw-error-banner-text">{error}</pre>
     </div>}
@@ -557,11 +606,19 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
   })
   const actions: GitActions = { ...commands, api, busy, busyLabel: activeOp?.label, choice, run, dispatch, onOpenTask }
 
+  function notifySyncSuccess(fallbackLabel: string, result: GitSyncData) {
+    setAuthPrompt(null)
+    ui.toast.success(summarizeGitMessage(result.summary, 140) || fallbackLabel)
+    if (result.credentialSaved) {
+      ui.toast.success('远端凭据验证通过，已加密保存到 AgentDeck 密码库')
+    } else if (result.systemCredentialAdopted) {
+      ui.toast.success('已切换为系统凭据管理器托管（支持 2FA）')
+    }
+  }
+
   async function pullAndMaybeResolve(
-    options?: {
+    options?: SyncAuthOptions & {
       retry?: GitSyncInput
-      allowInteractiveAuth?: boolean
-      ephemeralCredential?: GitSyncEphemeralCredential
       label?: string
       expectedStatus?: GitWorkbenchStatus
       skipConfirm?: boolean
@@ -586,11 +643,7 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
         pullMode: strategy
       }
       : { dir, op: 'pull', opId, ...writeGuard, pullMode: strategy }
-    const input: GitSyncInput = {
-      ...baseInput,
-      ...(options?.allowInteractiveAuth ? { allowInteractiveAuth: true } : {}),
-      ...(options?.ephemeralCredential ? { ephemeralCredential: options.ephemeralCredential } : {})
-    }
+    const input = buildSyncInput(baseInput, options)
     let conflictFound: { files?: string[]; kind?: GitConflictKind } | undefined
     const result = await run(() => api.sync(input), {
       readOnly: false,
@@ -599,16 +652,21 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
       expectedStatus: options?.expectedStatus,
       onFailure: failed => {
         const targetHost = failed.authHost || latestStatus.current?.remoteOrigin || ''
-        if (failed.code === 'auth-required' && targetHost && !options?.allowInteractiveAuth) {
-          setAuthPrompt({ retry: baseInput, host: targetHost })
+        if (shouldOpenAuthPrompt(failed, options?.allowInteractiveAuth, targetHost)) {
+          setAuthPrompt({
+            retry: baseInput,
+            host: targetHost,
+            authHint: failed.authHint,
+            authProviderHint: failed.authProviderHint,
+            authError: failed.error
+          })
         } else if (failed.code === 'conflict') {
           conflictFound = { files: failed.conflictFiles, kind: failed.conflictKind }
         }
       }
     })
     if (result) {
-      setAuthPrompt(null)
-      ui.toast.success(summarizeGitMessage(result.summary, 140) || '拉取完成')
+      notifySyncSuccess('拉取完成', result)
       return 'ok'
     }
     if (conflictFound && mounted.current) {
@@ -637,13 +695,16 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
   async function sync(
     op: GitSyncInput['op'],
     retry?: GitSyncInput,
-    options?: { allowInteractiveAuth?: boolean; ephemeralCredential?: GitSyncEphemeralCredential; allowAutoPull?: boolean; expectedStatus?: GitWorkbenchStatus }
+    options?: SyncAuthOptions & { allowAutoPull?: boolean; expectedStatus?: GitWorkbenchStatus }
   ) {
     if (op === 'pull') {
       await pullAndMaybeResolve({
         retry,
         allowInteractiveAuth: options?.allowInteractiveAuth,
+        resetSystemCredential: options?.resetSystemCredential,
+        authProviderHint: options?.authProviderHint,
         ephemeralCredential: options?.ephemeralCredential,
+        saveCredentialOnSuccess: options?.saveCredentialOnSuccess,
         expectedStatus: options?.expectedStatus
       })
       return
@@ -682,11 +743,7 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
         ...writeGuard,
         ...(op === 'push' ? { setUpstream: !snapshot?.upstream } : {})
       }
-    const input: GitSyncInput = {
-      ...baseInput,
-      ...(options?.allowInteractiveAuth ? { allowInteractiveAuth: true } : {}),
-      ...(options?.ephemeralCredential ? { ephemeralCredential: options.ephemeralCredential } : {})
-    }
+    const input = buildSyncInput(baseInput, options)
     const opLabel = op === 'fetch' ? '正在检查远端更新…' : '正在推送提交到远端…'
     let pushRejectedBehind = false
     const result = await run(() => api.sync(input), {
@@ -696,8 +753,14 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
       expectedStatus: options?.expectedStatus,
       onFailure: failed => {
         const targetHost = failed.authHost || latestStatus.current?.remoteOrigin || ''
-        if (failed.code === 'auth-required' && targetHost && !options?.allowInteractiveAuth) {
-          setAuthPrompt({ retry: baseInput, host: targetHost })
+        if (shouldOpenAuthPrompt(failed, options?.allowInteractiveAuth, targetHost)) {
+          setAuthPrompt({
+            retry: baseInput,
+            host: targetHost,
+            authHint: failed.authHint,
+            authProviderHint: failed.authProviderHint,
+            authError: failed.error
+          })
         } else if (op === 'push' && allowAutoPull && failed.code === 'git-failed' && PUSH_BEHIND_PATTERN.test(failed.error)) {
           pushRejectedBehind = true
         }
@@ -705,8 +768,7 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
     })
     if (op === 'fetch' && mounted.current) void refresh()
     if (result) {
-      setAuthPrompt(null)
-      ui.toast.success(summarizeGitMessage(result.summary, 140) || '同步完成')
+      notifySyncSuccess('同步完成', result)
       return
     }
     // 推送被远端拒绝（non-fast-forward / fetch first）时，自动拉取合并并重试推送一次
@@ -716,7 +778,10 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
       const pulled = await pullAndMaybeResolve({
         label: '远端有新提交，正在自动拉取合并…',
         allowInteractiveAuth: options?.allowInteractiveAuth,
-        ephemeralCredential: options?.ephemeralCredential
+        resetSystemCredential: options?.resetSystemCredential,
+        authProviderHint: options?.authProviderHint,
+        ephemeralCredential: options?.ephemeralCredential,
+        saveCredentialOnSuccess: options?.saveCredentialOnSuccess
       })
       if (pulled !== 'ok' || !mounted.current) return
       const fresh = await api.status(dir).catch(() => null)
@@ -939,7 +1004,13 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
       onCancel={activeOp.opId ? () => void cancel(api, activeOp.opId!) : undefined} />}
     {failure && <ErrorBanner failure={failure} dismiss={dismiss} onOutput={() => setOutput(true)}
       onAuthLogin={busy || !status || !(failure.authHost || status.remoteOrigin) || (failure.sync?.op !== 'fetch' && disabled) ? undefined : input => {
-        setAuthPrompt({ retry: input, host: failure.authHost || status.remoteOrigin || '' })
+        setAuthPrompt({
+          retry: input,
+          host: failure.authHost || status.remoteOrigin || '',
+          authHint: failure.authHint,
+          authProviderHint: failure.authProviderHint,
+          authError: failure.error
+        })
       }} />}
     {status && <Protection status={status} />}
     <div className="gw-body">
@@ -1050,25 +1121,30 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
     {authPrompt && <GitCredentialLoginDialog
       op={authPrompt.retry.op}
       initialHost={authPrompt.host}
+      authHint={authPrompt.authHint}
+      authProviderHint={authPrompt.authProviderHint}
+      authError={authPrompt.authError}
       api={api}
       onClose={() => setAuthPrompt(null)}
-      onRetrySaved={() => {
+      onRetryCredential={({ credential, saveOnSuccess }) => {
         const retry = authPrompt.retry
         setAuthPrompt(null)
-        void sync(retry.op, retry)
+        void sync(retry.op, retry, {
+          ephemeralCredential: credential,
+          saveCredentialOnSuccess: saveOnSuccess
+        })
       }}
-      onRetryEphemeral={credential => {
+      onFallbackSystemAuth={options => {
         const retry = authPrompt.retry
         setAuthPrompt(null)
-        void sync(retry.op, retry, { ephemeralCredential: credential })
-      }}
-      onFallbackSystemAuth={() => {
-        const retry = authPrompt.retry
-        setAuthPrompt(null)
-        void sync(retry.op, retry, { allowInteractiveAuth: true })
+        void sync(retry.op, retry, {
+          allowInteractiveAuth: true,
+          ...(options?.resetSystemCredential ? { resetSystemCredential: true } : {}),
+          ...(options?.authProviderHint ? { authProviderHint: options.authProviderHint } : {})
+        })
       }}
     />}
-    {vaultOpen && <GitCredentialVaultDialog defaultHost={status?.remoteOrigin || ''} api={api} onClose={() => setVaultOpen(false)} />}
+    {vaultOpen && <GitCredentialVaultDialog defaultHost={status?.remoteOrigin || ''} currentDir={dir} api={api} onClose={() => setVaultOpen(false)} />}
     {menu}{commands.dialog}
   </div>
 }

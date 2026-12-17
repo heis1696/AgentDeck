@@ -4,7 +4,8 @@ import { validDirectoryPath } from '../git-ui/guard'
 import { normalizeGitCredentialHost } from '../../shared/git-ui'
 import type {
   GitApplyHunkInput, GitApplyLinesInput, GitBlameRequest, GitBranchOpInput, GitCommitDetailRequest, GitCommitOpInput,
-  GitCompareRefsRequest, GitCredentialDeleteInput, GitCredentialSaveInput, GitFetchAllInput, GitIgnoreInput,
+  GitCompareRefsRequest, GitCredentialDeleteInput, GitCredentialSaveInput, GitCredentialSystemLoginInput,
+  GitFetchAllInput, GitIgnoreInput,
   GitLogRequest, GitRevealFileInput, GitStashOpInput, GitSyncEphemeralCredential, GitTagOpInput,
   GitAiCommitMsgInput, GitCommitInput, GitConflictActionInput, GitConflictResolveSideInput,
   GitDiscardInput, GitDispatchAgentInput, GitMergeIntegrationInput, GitStageInput,
@@ -139,6 +140,9 @@ function content(max: number, allowEmpty = false): Validator<string> {
 const conflictKind = oneOf(['merge', 'rebase', 'cherry-pick', 'revert'] as const)
 const branchRefKind = oneOf(['local', 'remote'] as const)
 const compareMode = oneOf(['three-dot', 'two-dot'] as const)
+const credentialMode = oneOf(['pat', 'password', 'system'] as const)
+const credentialSecretMode = oneOf(['pat', 'password'] as const)
+const credentialProvider = oneOf(['gitlab', 'github', 'gitea', 'gitee', 'bitbucket', 'azure', 'generic'] as const)
 function branchOrEmpty(value: unknown): string {
   return value === '' ? '' : ref(value)
 }
@@ -196,11 +200,41 @@ function credentialField(max: number): Validator<string> {
   }
 }
 
+function credentialOptionalField(max: number): Validator<string> {
+  return (value) => {
+    const parsed = text(value, max, true)
+    if (/[\x00-\x1f\x7f]/.test(parsed)) invalid()
+    return parsed
+  }
+}
+
 function ephemeralCredential(value: unknown): GitSyncEphemeralCredential {
-  return object<GitSyncEphemeralCredential>(value, {
-    username: credentialField(512),
-    secret: credentialField(4096)
+  const input = object<GitSyncEphemeralCredential>(value, {
+    username: credentialOptionalField(512),
+    secret: credentialField(4096),
+    mode: optional(credentialSecretMode),
+    provider: optional(credentialProvider)
   })
+  if (input.mode !== 'pat' && !input.username.trim()) invalid()
+  return input
+}
+
+function credentialSaveInput(value: unknown): GitCredentialSaveInput {
+  const input = object<GitCredentialSaveInput>(value, {
+    host: credentialHost,
+    username: optional(credentialOptionalField(512)),
+    secret: optional(credentialOptionalField(4096)),
+    mode: optional(credentialMode),
+    provider: optional(credentialProvider)
+  })
+  if (input.mode === 'system') {
+    if (input.secret && input.secret.trim()) invalid()
+  } else if (input.mode === 'pat') {
+    if (!input.secret || !input.secret.trim()) invalid()
+  } else {
+    if (!input.username || !input.username.trim() || !input.secret || !input.secret.trim()) invalid()
+  }
+  return input
 }
 
 function variants<T extends { op: string }>(schemas: {
@@ -286,7 +320,10 @@ export function registerGitUiIpc(ctx: IpcContext): void {
     ...writeFields, op: oneOf(['fetch', 'pull', 'push'] as const),
     pullMode: optional(oneOf(['ff-only', 'merge', 'rebase'] as const)), setUpstream: optional(boolean), opId: optional(id),
     allowInteractiveAuth: optional(boolean),
-    ephemeralCredential: optional(ephemeralCredential)
+    resetSystemCredential: optional(boolean),
+    authProviderHint: optional(credentialProvider),
+    ephemeralCredential: optional(ephemeralCredential),
+    saveCredentialOnSuccess: optional(boolean)
   }), (service, input) => service.sync(input))
   ipcMain.handle('git-ui:cancel-op', async (_event, ...args: unknown[]) => {
     let opId: string
@@ -392,11 +429,7 @@ export function registerGitUiIpc(ctx: IpcContext): void {
       return { ok: false, code: 'git-failed', error: 'Git 工作台操作失败' }
     }
   })
-  handle('git-ui:credential-save', value => object<GitCredentialSaveInput>(value, {
-    host: credentialHost,
-    username: credentialField(512),
-    secret: credentialField(4096)
-  }), (service, input) => service.credentialSave
+  handle('git-ui:credential-save', credentialSaveInput, (service, input) => service.credentialSave
     ? service.credentialSave(input)
     : Promise.resolve({ ok: false, code: 'unsupported', error: 'Git 凭据库服务不可用' }))
   handle('git-ui:credential-delete', value => object<GitCredentialDeleteInput>(value, {
@@ -404,4 +437,13 @@ export function registerGitUiIpc(ctx: IpcContext): void {
   }), (service, input) => service.credentialDelete
     ? service.credentialDelete(input)
     : Promise.resolve({ ok: false, code: 'unsupported', error: 'Git 凭据库服务不可用' }))
+  handle('git-ui:credential-system-login', value => object<GitCredentialSystemLoginInput>(value, {
+    host: credentialHost,
+    dir: optional(directory),
+    provider: optional(credentialProvider),
+    resetExisting: optional(boolean),
+    opId: optional(id)
+  }), (service, input) => service.credentialSystemLogin
+    ? service.credentialSystemLogin(input)
+    : Promise.resolve({ ok: false, code: 'unsupported', error: 'Git 系统凭据交互登录服务不可用' }))
 }
