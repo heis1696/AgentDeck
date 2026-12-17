@@ -48,7 +48,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 只读调查子单 | `buildChildPrompt(investigationTaskPrompt(问题))`；保留 `只读调查：` 前缀及只读限制，不附领队原文。 |
 | 办公室会话 | `officeSessionPrompt`（只说会话用途；人设由第 1 步注入一次） |
 | 脑内会议成员 | `councilRound1Prompt`（议题与材料逐行 `> ` 引用包裹防注入 + 共享只读红线；严格继承召集人自身的 `backend/model/presetId`，不支持 `from`/`backend` 跨模型借用，单场人数上限由 `AppSettings.maxCouncilMembers` 配置 1–10、默认 4；成员专属人设来自 `Task.council.rolePrompt`，经 `roleKind='council'` 的 Host Framing 注入一次；次轮走 `councilRound2Prompt` 交叉质询） |
-| 编外借调子单（Borrow） | `readonly` 模式走 `buildReadonlyBorrowPrompt`（`Task.borrow.mode='readonly'`，共享只读工作区零 worktree，完整继承目标原人设与模型，完成后登记 `brw_<n>` 回灌）；`edit` 模式走 `ChildSpawner` 创建隔离 worktree（`Task.borrow.mode='edit'`，`sharedWorkspace: true` 目标禁走 `edit`；领队宿主纳入 `DelegationSession` 照常审核/合入，单兵宿主在借调步直接等待、提交与按配置合入后回灌） |
+| 编外借调子单（Borrow） | `readonly` 模式走 `buildReadonlyBorrowPrompt`（`Task.borrow.mode='readonly'`，共享只读工作区零 worktree，完整继承目标原人设与模型，完成后登记 `brw_<n>` 回灌）；`edit` 模式走 `ChildSpawner` 创建隔离 worktree（`Task.borrow.mode='edit'`，`sharedWorkspace: true` 目标禁走 `edit`；领队宿主纳入 `DelegationSession` 照常审核/合入，单兵宿主在借调步直接等待、提交与按配置合入后回灌）。**一次批准后，目标即持久化为当前 Issue 家族（含阶段接力）下该队长的临时队员**：后续可直接通过 `agentdeck_dispatch_worker` / `agentdeck_investigate` 或免审批复用调用（只读临时队员强制叠加 `sharedWorkspace: true` 防越权改代码，若需升级为 `edit` 则走一次权限升级审批） |
 | 1v1 专项咨询子单（Consult 2.0） | `consultTaskPrompt(sourceName, question, { reason?, previousSummary? })`（逐行 `> ` 引用问题防注入 + 绑定主任务 `workdir` 的共享只读红线；完整继承目标专员人设/模型，经 `roleKind='consult'` + `workspaceKind='shared-readonly'` 的 Host Framing 注入，严禁改文件/派单/再咨询/接力；MCP 仅开放 `agentdeck_context` 与只读工作区记忆，禁用 `canReadParentTask`，家族备注为 `readonly`） |
 | 会议行动项 | `actionItemTaskPrompt`（标题 + 验收条件清单） |
 
@@ -89,7 +89,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 读完整报告 | `agentdeck_read_report` 传委派数字 `seq` 或 `readableReports` 的 `reportId`，二选一 | `hasMore=true` 时保留标识，用 `nextOffset` 继续读。 |
 | 审核交付 | `agentdeck_submit_review` 用 `activeReports` 中 `reviewable=true` 的 `seq` | 审核与合入分开判断。检查 `merge.status` 后再报告是否合入当前分支。 |
 | 专项咨询/专业复核 | `agentdeck_consult_captain` 续聊核对 `consult.activeConsults` 的对象、`consultId` 与 `canContinue` | 默认等待确认，auto 模式直接执行；当任务具备编外借调能力时 `to` 不设静态 `enum`，批准借调并加为顾问后同会话可立即调用。同一咨询的追问合并提交。 |
-| 编外借调（跨编制协助） | `agentdeck_borrow_worker` 传 `to`、`mode`（`readonly`\|`edit`）、`prompt` 及可选 `reason`/`background`/`sparse`/`thinking` | 仅可借调未分配给自己的编外团队成员；**必须弹出人工审批条**（零倒计时自动放行，无 UI 客户端时 fail-closed 拒绝）；审批时可选择「仅本次 / 同时加入可咨询专员 / 同时加入名下队员」。 |
+| 编外借调（跨编制协助） | `agentdeck_borrow_worker` 传 `to`、`mode`（`readonly`\|`edit`）、`prompt` 及可选 `reason`/`background`/`sparse`/`thinking` | 仅可借调未分配给自己的编外团队成员；**首次借调必须弹出人工审批条**（零倒计时自动放行，无 UI 客户端时 fail-closed 拒绝）；一次批准后该成员在整个本 Issue（含阶段接力）内均成为队长的临时队员免重复审批（跨 Issue 严格隔离；由只读升级为 `edit` 须一次升级审批）；审批时可选「仅本 Issue 临时队员 / 同时加入可咨询专员 / 同时加入名下队员」。 |
 
 `childReportEntry` 在报告标题下一行写 `[子单标识]`，保留原有标题格式。动态编制下派单与调查共用初始名册，`to` 不设静态枚举，运行时用最新名册校验。`canInvestigate` 和 `canConcludeRelay` 可从 `agentdeck_context` 获取。`agentdeck_ask_user` 一次提交相关问题，受理后结束回复，避免再登记接力或收官。
 

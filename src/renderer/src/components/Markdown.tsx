@@ -313,8 +313,8 @@ export function BorrowCard({ to, mode, reason, prompt, status, grant, onEnter, o
       ? grant === 'add_subordinate'
         ? '已批准并加入队员'
         : grant === 'add_consultant'
-          ? '已批准并加入顾问'
-          : '已批准（仅本次）'
+          ? '已批准（临时队员 + 顾问）'
+          : '已批准（本 Issue 临时队员）'
       : '待人工审批'
   return (
     <div className={`delegate-card delegate-card-borrow${isEdit ? ' is-edit' : ''}${isRejected ? ' is-rejected' : ''}`}>

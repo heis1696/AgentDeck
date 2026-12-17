@@ -252,6 +252,14 @@
   color: var(--text-dim);
 }
 
+.bc-upgrade-tag {
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-xs);
+  background: var(--tint-amber-bg);
+  color: var(--tint-amber-fg);
+  font-weight: var(--weight-medium);
+}
+
 .bc-sparse-tag {
   padding: 0 var(--space-1);
   border-radius: var(--radius-xs);

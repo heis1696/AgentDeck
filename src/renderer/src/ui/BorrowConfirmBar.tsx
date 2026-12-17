@@ -18,7 +18,7 @@ function isLongPrompt(text: string): boolean {
  * - 与 TriageBar、ConsultConfirmBar 同级挂入 .floating-confirm-stack 纵向堆叠；
  * - 绝不设倒计时自动放行，必须人工点击批准或拒绝；
  * - 醒目区分 readonly（只读不改文件）与 edit（隔离 worktree 可改代码）两档权限；
- * - 支持「仅本次批准」「批准并加为可咨询专员」「批准并加为名下队员」三档授权效力。
+ * - 支持「仅本 Issue 生效（临时队员）」「批准并加为可咨询专员」「批准并加为名下队员」三档授权效力。
  */
 export function BorrowConfirmBar() {
   const controllerRef = useRef<BorrowConfirmFlowController | null>(null)
@@ -186,6 +186,9 @@ export function BorrowConfirmBar() {
 
                 <div className="bc-item-meta">
                   <span className="bc-owner-tag">{ownerText}</span>
+                  {item.upgradeFromReadonly && (
+                    <span className="bc-upgrade-tag">权限升级 · 原为本 Issue 只读临时队员</span>
+                  )}
                   {item.sparse && (
                     <span className="bc-sparse-tag" title={`稀疏检出目录：${item.sparse}`}>
                       sparse: {item.sparse}
@@ -227,7 +230,7 @@ export function BorrowConfirmBar() {
                     onChange={(e) => controller.setGrant(item.itemId, e.target.value as BorrowGrant)}
                   >
                     <option value="once">
-                      {isEdit ? '仅本次借调（完成后经审核合入）' : '仅本次借调（不改团队编制）'}
+                      {isEdit ? '仅本 Issue 生效（临时队员 · 本 Issue 内免再审批）' : '仅本 Issue 生效（临时只读队员 · 本 Issue 内免再审批）'}
                     </option>
                     {!isEdit && !item.alreadyConsultant && (
                       <option value="add_consultant">批准并加为「可咨询专员」</option>
@@ -243,8 +246,8 @@ export function BorrowConfirmBar() {
         <div className="bc-foot">
           <span className="bc-hint">
             {checkedHasEdit
-              ? '绝不自动放行；批准后将在隔离 worktree 执行改动并纳入审核'
-              : '绝不自动放行；点击批准后才启动只读借调会话'}
+              ? '绝不自动放行；批准后本 Issue 内均为临时队员，改代码将在隔离 worktree 执行并纳入审核'
+              : '绝不自动放行；批准后本 Issue 内（含阶段接力）均为临时队员，无需重复审批'}
           </span>
           <div className="bc-actions">
             <button

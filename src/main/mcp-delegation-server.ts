@@ -228,7 +228,7 @@ export interface McpContextSnapshot {
   innerCouncilMaxMembers?: number
   canBorrow?: boolean
   borrowBudget?: { used: number; limit: number; remaining: number }
-  borrowableAgents?: Array<{ name: string; backend: string; model?: string; role?: string; sharedWorkspace: boolean; note?: string; alreadyConsultant?: boolean }>
+  borrowableAgents?: Array<{ name: string; backend: string; model?: string; role?: string; sharedWorkspace: boolean; note?: string; alreadyConsultant?: boolean; alreadyBorrowedMode?: BorrowMode }>
   userRules?: Array<{ id: string; scope: 'global' | 'workspace'; title: string; content: string }>
   largeRepoHint?: LargeRepoHint
 }
@@ -285,8 +285,8 @@ export interface McpRunBinding {
   onConsult?(call: ConsultCall): void
   /** 只读调查登记后的即时留痕钩子（供渲染层输出调查卡片） */
   onInvestigate?(call: InvestigateCall): void
-  /** 编外借调申请登记后的即时留痕钩子（供渲染层输出借调申请卡片） */
-  onBorrow?(call: BorrowCall): void
+  /** 编外借调申请登记后的即时留痕钩子（供渲染层输出借调申请卡片；reusedIssueGrant=true 时免审批复用） */
+  onBorrow?(call: BorrowCall, meta?: { reusedIssueGrant?: boolean }): void
   /** 工作区避坑记忆读写端口（全员可读；仅 leader/solo/office 可写删） */
   workspaceMemory?: {
     getIndex(): Promise<WorkspaceMemoryIndexItem[]>
@@ -400,12 +400,12 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
     }, required: ['questions'], additionalProperties: false }
   })
 
-  const dynamicRoster = !!entry.binding.teamEvolution && snap.roleKind === 'leader'
+  const dynamicRoster = (!!entry.binding.teamEvolution || snap.canBorrow === true) && snap.roleKind === 'leader'
   const roster = dynamicRoster ? entry.initialSubordinates : snap.subordinates
   const workerNames = roster.map((worker) => worker.name)
   const hasInvestigation = (snap.hasInvestigateTool ?? snap.canInvestigate) && roster.length > 0
   const workerTarget = dynamicRoster
-    ? { type: 'string', description: `填队员名称。初始队员有${workerNames.join('、')}。调整编制后查 agentdeck_context 的 delegation.subordinates` }
+    ? { type: 'string', description: `填队员名称。初始队员有${workerNames.join('、')}。调整编制或借调临时队员后查 agentdeck_context 的 delegation.subordinates` }
     : { type: 'string', enum: workerNames, description: '从名单选择队员名称' }
   if (snap.roleKind === 'leader' && roster.length > 0) {
     const rosterDesc = roster
@@ -805,7 +805,7 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
   if ((snap.roleKind === 'leader' || snap.roleKind === 'solo') && snap.canBorrow === true) {
     tools.push({
       name: AGENTDECK_MCP_TOOLS.borrowWorker,
-      description: '申请借用未分配给你的团队成员（编外队员），每次均须用户人工审批放行（不自动通过）。可借调名单与剩余次数查 agentdeck_context.borrow。mode="readonly"（默认）共享工作区只读审码/核查，不改文件；mode="edit" 建隔离 worktree 改代码（仅限非只读共享成员）。可同回合批量申请，受理后结束回复等待用户审批与结果回灌。',
+      description: '申请借用未分配给你的团队成员（编外队员），首次须用户人工审批放行（不自动通过）；一次批准后，该成员在整个本 Issue（含阶段接力）内均成为你的临时队员，后续可直接用 agentdeck_dispatch_worker / agentdeck_investigate 调用而无需重复审批。可借调名单、本 Issue 临时队员与剩余次数查 agentdeck_context.borrow。mode="readonly"（默认）共享工作区只读审码/核查，不改文件；mode="edit" 建隔离 worktree 改代码（仅限非只读共享成员；已获只读临时资格的可写成员申请 edit 时需一次权限升级审批）。受理后结束回复等待审批与结果回灌。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -979,7 +979,11 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
               backend: s.backend,
               role: s.role ?? '',
               sharedWorkspace: !!s.sharedWorkspace,
-              note: s.note ?? ''
+              note: s.note ?? '',
+              ...(s.temporaryForIssue ? {
+                temporaryForIssue: true,
+                borrowMode: s.borrowMode ?? (s.sharedWorkspace ? 'readonly' : 'edit')
+              } : {})
             })),
             consultPeers: snap.consultPeers.map((p) => ({
               name: p.name,
@@ -1037,6 +1041,15 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
                 maxBorrowsPerTask: snap.borrowBudget.limit,
                 remainingBorrows: snap.borrowBudget.remaining
               } : {}),
+              temporaryMembers: snap.subordinates
+                .filter((s) => s.temporaryForIssue === true)
+                .map((s) => ({
+                  name: s.name,
+                  backend: s.backend,
+                  role: s.role ?? '',
+                  mode: s.borrowMode ?? (s.sharedWorkspace ? 'readonly' : 'edit'),
+                  sharedWorkspace: !!s.sharedWorkspace
+                })),
               availableAgents: snap.borrowableAgents ?? []
             }
           } : {})
@@ -1972,9 +1985,6 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
       if ((snap.roleKind !== 'leader' && snap.roleKind !== 'solo') || snap.canBorrow !== true) {
         return { isError: true, payload: { accepted: false, error: '当前任务未启用编外借调通道（子任务、办公室会话、会议/咨询会话或设置禁用时不可借调）。' } }
       }
-      if (snap.borrowBudget && snap.borrowBudget.remaining <= 0) {
-        return { isError: true, payload: { accepted: false, error: `本任务编外借调次数已达上限（${snap.borrowBudget.limit} 次），无法继续申请借调。` } }
-      }
       const to = typeof args.to === 'string' ? args.to.trim() : ''
       const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : ''
       if (!to || !prompt) {
@@ -1994,10 +2004,73 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
         }
         mode = args.mode
       }
+
+      const reason = typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : undefined
+      const background = typeof args.background === 'string' && args.background.trim() ? args.background.trim() : undefined
+      const sparse = mode === 'edit' ? parseSparseArg(args.sparse) : undefined
+      const summary = args.summary === true
+      const { thinking, invalidThinking } = parseThinkingArg(args.thinking)
+
+      // 检查是否已是本 Issue 获批的临时队员：已覆盖本次权限模式时免二次审批、不扣借调审批配额直接执行
+      const tempSub = snap.subordinates.find((s) =>
+        s.temporaryForIssue === true && (s.name.toLowerCase() === to.toLowerCase() || s.id === to)
+      )
       const borrowPool = snap.borrowableAgents ?? []
+      if (tempSub) {
+        const grantedMode: BorrowMode = tempSub.borrowMode ?? (tempSub.sharedWorkspace ? 'readonly' : 'edit')
+        if (grantedMode === 'edit' || mode === 'readonly') {
+          const key = `${tempSub.name}\n${mode}\n${prompt}`
+          const duplicate = runState.actions.borrows.some((b) => `${b.to}\n${b.mode}\n${b.prompt}` === key)
+          if (!duplicate) {
+            const call: BorrowCall = {
+              to: tempSub.name,
+              mode,
+              prompt,
+              ...(background ? { background } : {}),
+              ...(reason ? { reason } : {}),
+              ...(sparse ? { sparse } : {}),
+              ...(summary ? { summary: true } : {}),
+              ...(thinking ? { thinking } : {}),
+              ...(invalidThinking ? { invalidThinking } : {})
+            }
+            runState.actions.borrows.push(call)
+            runState.mcpMutationSeq++
+            entry.binding.onBorrow?.(call, { reusedIssueGrant: true })
+          }
+          return {
+            isError: false,
+            payload: {
+              accepted: true,
+              ...(duplicate ? { deduplicated: true } : {}),
+              to: tempSub.name,
+              mode,
+              requiresApproval: false,
+              reusedIssueMember: true,
+              nextStep: snap.roleKind === 'leader'
+                ? `「${tempSub.name}」已是本 Issue 临时队员，本次免审批直接执行；后续在本 Issue 内也可直接调用 agentdeck_dispatch_worker / agentdeck_investigate。请结束当前回复等待结果回灌。`
+                : `「${tempSub.name}」已是本 Issue 临时队员，本次免审批直接执行。请结束当前回复等待结果回灌。`
+            }
+          }
+        }
+        // grantedMode === 'readonly' 且请求升级 mode === 'edit'：若对方本身只读共享则直接拒绝
+        const upgradeCandidate = borrowPool.find((a) => a.name.toLowerCase() === tempSub.name.toLowerCase())
+        if (!upgradeCandidate || upgradeCandidate.sharedWorkspace) {
+          return {
+            isError: true,
+            payload: {
+              accepted: false,
+              error: `「${tempSub.name}」被配置为只读共享协作，不允许升级为 edit（改代码）模式；请使用 mode: "readonly" 或直接调用 agentdeck_investigate / agentdeck_dispatch_worker。`
+            }
+          }
+        }
+      }
+
+      if (snap.borrowBudget && snap.borrowBudget.remaining <= 0) {
+        return { isError: true, payload: { accepted: false, error: `本任务编外借调次数已达上限（${snap.borrowBudget.limit} 次），无法继续申请借调。` } }
+      }
       const target = borrowPool.find((a) => a.name.toLowerCase() === to.toLowerCase())
       if (!target) {
-        const isOwnSub = snap.subordinates.some((s) => s.name.toLowerCase() === to.toLowerCase())
+        const isOwnSub = snap.subordinates.some((s) => !s.temporaryForIssue && (s.name.toLowerCase() === to.toLowerCase() || s.id === to))
         return {
           isError: true,
           payload: {
@@ -2018,11 +2091,6 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
           }
         }
       }
-      const reason = typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim() : undefined
-      const background = typeof args.background === 'string' && args.background.trim() ? args.background.trim() : undefined
-      const sparse = mode === 'edit' ? parseSparseArg(args.sparse) : undefined
-      const summary = args.summary === true
-      const { thinking, invalidThinking } = parseThinkingArg(args.thinking)
       const key = `${target.name}\n${mode}\n${prompt}`
       const duplicate = runState.actions.borrows.some((b) => `${b.to}\n${b.mode}\n${b.prompt}` === key)
       if (!duplicate) {
@@ -2049,7 +2117,8 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
           to: target.name,
           mode,
           requiresApproval: true,
-          nextStep: '编外借调申请已登记，将向用户弹出人工审批条（绝不自动放行）。请继续提交同回合其余借调（如有），然后立即结束当前回复等待用户审批与结果回灌。'
+          ...(target.alreadyBorrowedMode === 'readonly' && mode === 'edit' ? { upgradeFromReadonly: true } : {}),
+          nextStep: '编外借调申请已登记，将向用户弹出人工审批条（绝不自动放行；批准后该成员将在整个本 Issue 内成为你的临时队员，无需重复审批）。请继续提交同回合其余借调（如有），然后立即结束当前回复等待用户审批与结果回灌。'
         }
       }
     }

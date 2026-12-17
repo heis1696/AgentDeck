@@ -620,6 +620,278 @@ try {
     )
   }
 
+  console.log('\n7. Issue 级临时队员（一次审批、本 Issue 免再批、跨阶段接力沿用、跨 Issue 隔离、只读防越权与权限升级）：')
+  {
+    const dir = path.join(tmpDir, 'issue-temp-member')
+    const repo = path.join(dir, 'repo')
+    fs.mkdirSync(repo, { recursive: true })
+    git(repo, 'init', '-b', 'main')
+    git(repo, 'config', 'user.email', 'smoke@agentdeck.local')
+    git(repo, 'config', 'user.name', 'AgentDeck Smoke')
+    fs.writeFileSync(path.join(repo, 'README.md'), 'init\n')
+    git(repo, 'add', '.')
+    git(repo, 'commit', '-m', 'init')
+
+    const store = new TaskStore(dir)
+    const bStore = new borrowMod.BorrowStore(dir)
+    const agents = [
+      { id: 'ag_lead', name: 'N基米', backend: 'agy', role: '领队', subordinates: ['ag_sub'] },
+      { id: 'ag_sub', name: 'H基米', backend: 'agy' },
+      { id: 'ag_kernel', name: '内核工程师', backend: 'codex', role: '内核' },
+      { id: 'ag_arch', name: '架构师', backend: 'codex', role: '架构' }
+    ]
+
+    const obs = {
+      approvalBatches: [],
+      stage2SystemPrompt: '',
+      archDispatchedChildren: [],
+      otherIssueDispatchError: '',
+      reuseBorrowResp: null,
+      ctxAfterEditBorrow: null
+    }
+    let svcRef = null
+
+    const agyBackend = {
+      id: 'agy', label: 'MockAgy', supportsResume: true, systemPromptMode: 'native', delegationTransport: 'mcp',
+      probe: async () => ({ ok: true, detail: 'ok' }),
+      async start({ taskId, systemPrompt, mcpEndpoint, turn, events }) {
+        const cur = store.get(taskId)
+        let activeTurn = turn
+        events.onSessionId?.(`sess_${taskId}`, turn)
+
+        if (cur?.title === 'Issue1-阶段1') {
+          // 1) 申请借调内核工程师（edit），同时申请借调架构师（readonly）
+          const r1 = await mcpCall(mcpEndpoint, 'agentdeck_borrow_worker', { to: '内核工程师', mode: 'edit', prompt: '写 file1.txt' }, 1)
+          const r2 = await mcpCall(mcpEndpoint, 'agentdeck_borrow_worker', { to: '架构师', mode: 'readonly', prompt: '初次只读核查' }, 2)
+          check(!r1.isError && r1.payload?.requiresApproval === true && !r2.isError && r2.payload?.requiresApproval === true, '首次借调内核工程师(edit)与架构师(readonly)均须审批')
+          queueMicrotask(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: '已申请首次借调' }, turn)
+            events.onTurnEnd({ ok: true, response: '已申请首次借调' }, turn)
+          })
+          let step = 0
+          return {
+            sessionId: `sess_${taskId}`,
+            turnScoped: true,
+            async send(content, nextTurn) {
+              activeTurn = nextTurn
+              step++
+              if (content.includes('【系统·编外借调结果】') && step === 1) {
+                // 收到架构师只读结果 + 内核工程师在途提醒；此时验证 context 已把两人列为本 Issue 临时队员
+                const ctx = await mcpCall(mcpEndpoint, 'agentdeck_context', {}, 10)
+                obs.ctxAfterEditBorrow = ctx.payload
+                // 复用架构师只读临时资格再调一次 borrow_worker(readonly) → 应免审批直接执行
+                obs.reuseBorrowResp = await mcpCall(mcpEndpoint, 'agentdeck_borrow_worker', { to: '架构师', mode: 'readonly', prompt: '再次只读复核' }, 11)
+                queueMicrotask(() => {
+                  events.onEvent({ ts: Date.now(), kind: 'final', text: '等待 edit 子单并复用只读临时队员' }, activeTurn)
+                  events.onTurnEnd({ ok: true, response: '等待 edit 子单并复用只读临时队员' }, activeTurn)
+                })
+                return
+              }
+              if (content.includes('【系统】队员执行结果汇报') && content.includes('file1.txt')) {
+                // 审核 pass #1，并直接用 agentdeck_dispatch_worker 派发内核工程师（改代码）和架构师（只读防越权），均应免审批！
+                await mcpCall(mcpEndpoint, 'agentdeck_submit_review', { seq: 1, verdict: 'pass', note: 'file1 ok' }, 20)
+                const d1 = await mcpCall(mcpEndpoint, 'agentdeck_dispatch_worker', { to: '内核工程师', prompt: '写 file2.txt' }, 21)
+                const d2 = await mcpCall(mcpEndpoint, 'agentdeck_dispatch_worker', { to: '架构师', prompt: '只读核查 file2' }, 22)
+                check(!d1.isError && d1.payload?.accepted === true, '同会话无需再次审批即可直接 dispatch_worker 给本 Issue 临时队员（内核工程师）')
+                check(!d2.isError && d2.payload?.accepted === true && d2.payload?.isolatedWorktree === false, '只读临时队员直接 dispatch_worker 自动落共享只读（isolatedWorktree=false），绝不静默越权建树')
+                queueMicrotask(() => {
+                  events.onEvent({ ts: Date.now(), kind: 'final', text: '已直接派发临时队员' }, activeTurn)
+                  events.onTurnEnd({ ok: true, response: '已直接派发临时队员' }, activeTurn)
+                })
+                return
+              }
+              if (content.includes('【系统】队员执行结果汇报') && content.includes('file2.txt')) {
+                await mcpCall(mcpEndpoint, 'agentdeck_submit_review', { seq: 2, verdict: 'pass', note: 'file2 ok' }, 30)
+                await mcpCall(mcpEndpoint, 'agentdeck_submit_review', { seq: 3, verdict: 'pass', note: 'arch ro ok' }, 31)
+                // 测试只读临时队员升级为 edit：必须触发一次升级审批（upgradeFromReadonly=true）
+                const upg = await mcpCall(mcpEndpoint, 'agentdeck_borrow_worker', { to: '架构师', mode: 'edit', prompt: '升级后写 arch-edit.txt' }, 32)
+                check(!upg.isError && upg.payload?.requiresApproval === true && upg.payload?.upgradeFromReadonly === true, '只读临时队员申请升级 edit 须走人工升级审批')
+                queueMicrotask(() => {
+                  events.onEvent({ ts: Date.now(), kind: 'final', text: '申请架构师升级 edit' }, activeTurn)
+                  events.onTurnEnd({ ok: true, response: '申请架构师升级 edit' }, activeTurn)
+                })
+                return
+              }
+              if (content.includes('【系统】队员执行结果汇报') && content.includes('arch-edit.txt')) {
+                await mcpCall(mcpEndpoint, 'agentdeck_submit_review', { seq: 4, verdict: 'pass', note: 'arch edit ok' }, 40)
+                queueMicrotask(() => {
+                  events.onEvent({ ts: Date.now(), kind: 'final', text: '阶段1全闭环完成' }, activeTurn)
+                  events.onTurnEnd({ ok: true, response: '阶段1全闭环完成' }, activeTurn)
+                })
+                return
+              }
+              queueMicrotask(() => {
+                events.onEvent({ ts: Date.now(), kind: 'final', text: '继续' }, activeTurn)
+                events.onTurnEnd({ ok: true, response: '继续' }, activeTurn)
+              })
+            },
+            async stop() {},
+            async close() {}
+          }
+        }
+
+        if (cur?.title === 'Issue1-阶段2') {
+          obs.stage2SystemPrompt = systemPrompt || ''
+          // 同 Issue 阶段2 首回合免审批直接派给内核工程师
+          const dStage2 = await mcpCall(mcpEndpoint, 'agentdeck_dispatch_worker', { to: '内核工程师', prompt: '写 stage2.txt' }, 1)
+          check(!dStage2.isError && dStage2.payload?.accepted === true, '同 Issue 跨阶段接力首回合即可免审批直接 dispatch_worker 给临时队员')
+          queueMicrotask(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: '阶段2已派单' }, turn)
+            events.onTurnEnd({ ok: true, response: '阶段2已派单' }, turn)
+          })
+          return {
+            sessionId: `sess_${taskId}`,
+            turnScoped: true,
+            async send(_c, nextTurn) {
+              await mcpCall(mcpEndpoint, 'agentdeck_submit_review', { seq: 1, verdict: 'pass', note: 'stage2 ok' }, 2)
+              queueMicrotask(() => {
+                events.onEvent({ ts: Date.now(), kind: 'final', text: '阶段2完成' }, nextTurn)
+                events.onTurnEnd({ ok: true, response: '阶段2完成' }, nextTurn)
+              })
+            },
+            async stop() {},
+            async close() {}
+          }
+        }
+
+        // 另一个独立 Issue：不应继承 Issue1 的临时队员
+        const otherCtx = await mcpCall(mcpEndpoint, 'agentdeck_context', {}, 1)
+        const hasKernelInSubs = otherCtx.payload?.delegation?.subordinates?.some((s) => s.name === '内核工程师')
+        const hasKernelInBorrow = otherCtx.payload?.borrow?.availableAgents?.some((a) => a.name === '内核工程师')
+        check(!hasKernelInSubs && hasKernelInBorrow, '跨 Issue 严格隔离：新 Issue 不继承旧 Issue 的临时队员')
+        const badDisp = await mcpCall(mcpEndpoint, 'agentdeck_dispatch_worker', { to: '内核工程师', prompt: '跨 issue 偷派' }, 2)
+        obs.otherIssueDispatchError = badDisp.isError ? String(badDisp.payload?.error ?? 'rejected') : ''
+        queueMicrotask(() => {
+          events.onEvent({ ts: Date.now(), kind: 'final', text: '新 Issue 检查完毕' }, turn)
+          events.onTurnEnd({ ok: true, response: '新 Issue 检查完毕' }, turn)
+        })
+        return { sessionId: `sess_${taskId}`, turnScoped: true, async send() {}, async stop() {}, async close() {} }
+      }
+    }
+
+    const codexBackend = {
+      id: 'codex', label: 'MockCodex', supportsResume: true, systemPromptMode: 'native', delegationTransport: 'mcp',
+      probe: async () => ({ ok: true, detail: 'ok' }),
+      async start({ taskId, workdir: childDir, systemPrompt, prompt, turn, events }) {
+        const t = store.get(taskId)
+        if (t?.agentId === 'ag_arch' && prompt.includes('只读核查 file2')) {
+          obs.archDispatchedChildren.push({ worktree: t.worktree, systemPrompt: systemPrompt || '', borrowMode: t.borrow?.mode })
+          queueMicrotask(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: '架构师只读复核完成' }, turn)
+            events.onTurnEnd({ ok: true, response: '架构师只读复核完成' }, turn)
+          })
+          return { sessionId: `s_arch_${taskId}`, turnScoped: true, async send() {}, async stop() {}, async close() {} }
+        }
+        const matchFile = prompt.match(/写\s+([a-z0-9._-]+\.txt)/i)
+        if (matchFile && t?.worktree?.path) {
+          fs.writeFileSync(path.join(childDir, matchFile[1]), `written-by-${t.agentId}\n`)
+          const msg = `已写入 ${matchFile[1]}`
+          queueMicrotask(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: msg }, turn)
+            events.onTurnEnd({ ok: true, response: msg }, turn)
+          })
+          return { sessionId: `s_ed_${taskId}`, turnScoped: true, async send() {}, async stop() {}, async close() {} }
+        }
+        queueMicrotask(() => {
+          events.onEvent({ ts: Date.now(), kind: 'final', text: '只读核查完成' }, turn)
+          events.onTurnEnd({ ok: true, response: '只读核查完成' }, turn)
+        })
+        return { sessionId: `s_ro_${taskId}`, turnScoped: true, async send() {}, async stop() {}, async close() {} }
+      }
+    }
+
+    const runner = new TaskRunner(store, new Map([['agy', agyBackend], ['codex', codexBackend]]), () => ({
+      concurrency: 3, workerConcurrency: 3, mode: 'yolo', notify: false, autoMergeToBase: true, borrowEnabled: true, maxBorrowsPerTask: 3
+    }))
+    runner.attachTeam(() => agents)
+    const svc = new borrowMod.BorrowService({
+      store: bStore,
+      taskStore: store,
+      getAgents: () => agents,
+      listBackends: () => ['agy', 'codex'],
+      createReadonlyTask: (input) => store.create(input),
+      enqueueTask: (t) => runner.enqueue(t),
+      cancelTask: (id) => runner.cancel(id),
+      hasUiClient: () => true,
+      onApprovalRequest: (batch) => {
+        obs.approvalBatches.push(batch)
+        // 统一仅用 grant='once'（仅本 Issue 临时队员，不改全局编制）
+        setTimeout(() => {
+          svcRef.resolveApprovalBatch({
+            batchId: batch.batchId,
+            decisions: batch.items.map((item) => ({ itemId: item.itemId, approved: true, grant: 'once' })),
+            reason: 'manual'
+          })
+        }, 25)
+      },
+      pollIntervalMs: 20
+    })
+    svcRef = svc
+    runner.attachBorrowService(svc)
+
+    // 跑 Issue 1 阶段 1
+    const stage1 = store.create({ title: 'Issue1-阶段1', prompt: '阶段1', workdir: repo, backend: 'agy', agentId: 'ag_lead', issueId: 'iss_temp_1' })
+    runner.enqueue(stage1)
+    const done1 = await waitForStatus(store, stage1.id, ['done', 'failed', 'cancelled'], 25_000)
+    check(done1.status === 'done', 'Issue1 阶段1（首次批准 + 免批派单 + 只读复核 + 升级审批）全流程 done')
+    check(!agents.find((a) => a.id === 'ag_lead')?.subordinates?.includes('ag_kernel'), 'grant=once 不修改全局永久编制')
+    check(obs.approvalBatches.length === 2, `全程仅触发 2 次审批（首次借调 1 批 + 架构师升级 edit 1 批，实际 ${obs.approvalBatches.length} 批）`)
+    check(obs.approvalBatches[1]?.items?.[0]?.upgradeFromReadonly === true, '第 2 批升级审批条携带 upgradeFromReadonly=true 标识')
+    check(obs.reuseBorrowResp && !obs.reuseBorrowResp.isError && obs.reuseBorrowResp.payload?.requiresApproval === false && obs.reuseBorrowResp.payload?.reusedIssueMember === true, '对已获批只读临时队员再调 borrow_worker(readonly) 免审批复用')
+    check(
+      obs.ctxAfterEditBorrow?.delegation?.subordinates?.some((s) => s.name === '内核工程师' && s.temporaryForIssue === true && s.borrowMode === 'edit')
+      && obs.ctxAfterEditBorrow?.borrow?.temporaryMembers?.length === 2
+      && !obs.ctxAfterEditBorrow?.borrow?.availableAgents?.some((a) => a.name === '内核工程师')
+      && obs.ctxAfterEditBorrow?.borrow?.availableAgents?.some((a) => a.name === '架构师' && a.alreadyBorrowedMode === 'readonly'),
+      'agentdeck_context 准确将已批准成员纳入 delegation.subordinates 与 temporaryMembers，且仅留可升级成员在 availableAgents'
+    )
+    check(
+      obs.archDispatchedChildren.length === 1
+      && !obs.archDispatchedChildren[0].worktree
+      && obs.archDispatchedChildren[0].borrowMode === 'readonly'
+      && obs.archDispatchedChildren[0].systemPrompt.includes('共享只读协作工作区'),
+      '只读临时队员经 dispatch_worker 派发时强制保持共享只读契约、零 worktree'
+    )
+    check(
+      fs.existsSync(path.join(repo, 'file1.txt'))
+      && fs.existsSync(path.join(repo, 'file2.txt'))
+      && fs.existsSync(path.join(repo, 'arch-edit.txt')),
+      'file1.txt、免审批的 file2.txt 与升级后的 arch-edit.txt 全部合入主分支'
+    )
+
+    // 校验 borrows.json 重载后 Issue 临时队员台账持久化完整（且架构师已升级为 edit）
+    const reloadedStore = new borrowMod.BorrowStore(dir)
+    const reloadedMembers = reloadedStore.listIssueMembers('iss_temp_1', 'ag_lead')
+    check(
+      reloadedMembers.some((m) => m.targetAgentId === 'ag_kernel' && m.mode === 'edit')
+      && reloadedMembers.some((m) => m.targetAgentId === 'ag_arch' && m.mode === 'edit'),
+      'borrows.json 重载后完整保留 Issue 临时队员台账且架构师已升级为 edit'
+    )
+
+    // 跑同 Issue 阶段 2（continuesFrom stage1）
+    const stage2 = store.create({ title: 'Issue1-阶段2', prompt: '阶段2', workdir: repo, backend: 'agy', agentId: 'ag_lead', issueId: 'iss_temp_1', continuesFrom: stage1.id })
+    runner.enqueue(stage2)
+    const done2 = await waitForStatus(store, stage2.id, ['done', 'failed', 'cancelled'], 20_000)
+    check(done2.status === 'done' && fs.existsSync(path.join(repo, 'stage2.txt')), '同 Issue 阶段 2 免审批派发临时队员并成功合入 stage2.txt')
+    check(obs.approvalBatches.length === 2, '阶段 2 全程零新增审批弹窗')
+    check(obs.stage2SystemPrompt.includes('内核工程师') && obs.stage2SystemPrompt.includes('本 Issue 临时队员'), '阶段 2 原生 Host Framing 自动列出本 Issue 临时队员')
+
+    // 跑独立新 Issue 2（验证严格隔离）
+    const otherIssue = store.create({ title: 'Issue2-独立任务', prompt: '新任务', workdir: repo, backend: 'agy', agentId: 'ag_lead', issueId: 'iss_other_2' })
+    runner.enqueue(otherIssue)
+    const doneOther = await waitForStatus(store, otherIssue.id, ['done', 'failed', 'cancelled'], 15_000)
+    check(doneOther.status === 'done' && Boolean(obs.otherIssueDispatchError), '新 Issue 直接派单给旧 Issue 临时队员被拒绝（严格按 Issue 隔离）')
+
+    // 删单生命周期：删 stage1 时因 stage2 仍存活不清空 Issue1 临时队员；删完所有 Issue1 任务后清理
+    store.delete(stage1.id)
+    svc.deleteForTasks([stage1.id])
+    check(svc.listIssueMembers('iss_temp_1', 'ag_lead').length === 2, '仅删除同 Issue 旧阶段时保留仍在使用的 Issue 临时队员')
+    const allIssue1Ids = store.list().filter((t) => t.issueId === 'iss_temp_1' || t.parentTaskId === stage1.id || t.parentTaskId === stage2.id).map((t) => t.id)
+    for (const id of allIssue1Ids) store.delete(id)
+    svc.deleteForTasks(allIssue1Ids)
+    check(svc.listIssueMembers('iss_temp_1', 'ag_lead').length === 0, '删空整个 Issue 家族后自动清理关联临时队员台账')
+  }
+
   console.log(failures === 0 ? '\n✅ BORROW SMOKE PASSED' : `\n❌ BORROW SMOKE FAILED (${failures} failures)`)
   process.exitCode = failures === 0 ? 0 : 1
 } finally {

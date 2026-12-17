@@ -35,7 +35,7 @@ import { getActiveWorkspaceRules } from './workspace-rules'
 import type { TeamEvolutionService } from './team-evolution'
 import type { InnerCouncilService } from './inner-council'
 import type { ConsultService } from './consult-service'
-import { resolveBorrowableAgents, type BorrowService } from './borrow-service'
+import { mergeIssueBorrowedSubordinates, resolveBorrowableAgents, type BorrowService } from './borrow-service'
 import { isOfficeTask } from './agent-sessions'
 import { findHandoffSuccessor, prepareManualTaskStart, repeatsHandoffPhase } from './handoff'
 import { branchExists, branchHead, commitAllDetailed, createWorktreeAtBranch, inspectLargeRepoHint, reclaimWorktree, reopenWorktreeForBranch, reportCopyRelPath, resolveRepositoryRoot, sameWorktreePath, writeReportCopy, type GitRepositoryProbeResult, type LargeRepoHint } from './git'
@@ -435,6 +435,17 @@ export class TaskRunner {
       pushTask: (taskId) => this.pushTask(taskId),
       enqueue: (task) => this.enqueue(task),
       getTeam: () => this.getTeam?.() ?? [],
+      getExtraSubordinates: (task, me, baseSubs) => {
+        if (!this.borrowService || task.parentTaskId || task.council || task.consult || task.borrow?.mode === 'readonly' || isOfficeTask(task)) return []
+        const familyId = this.resolveTaskFamilyMeta(task).familyId
+        const issueMembers = this.borrowService.listIssueMembers(familyId, me?.id)
+        if (!issueMembers.length) return []
+        const merged = mergeIssueBorrowedSubordinates(baseSubs, this.getTeam?.() ?? [], issueMembers, {
+          availableBackends: new Set(this.backends.keys())
+        })
+        const baseIds = new Set(baseSubs.map((s) => s.id))
+        return merged.filter((s) => !baseIds.has(s.id))
+      },
       opts: () => ({
         delegateMaxDepth: this.opts().delegateMaxDepth,
         delegateMaxTotalRounds: this.opts().delegateMaxTotalRounds,
@@ -1463,11 +1474,19 @@ export class TaskRunner {
     const isBorrowReadonly = task.borrow?.mode === 'readonly'
     const isInvestigation = !isCouncil && !isConsult && (task.investigation === true || (!!task.suppressIssue && !!task.parentTaskId))
     const workspaceKey = this.taskWorkspaceKeys.get(task.id) ?? deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir)
-    const subs = (isCouncil || isConsult || isBorrowReadonly)
+    const baseSubs = (isCouncil || isConsult || isBorrowReadonly)
       ? []
       : (me?.subordinates ?? [])
         .map((id) => team.find((a) => a.id === id))
         .filter((a): a is AgentLike => !!a && isSubordinateActiveForLeader(me, a, workspaceKey))
+    const canUseIssueBorrows = !!this.borrowService && !isWorker && !office && !isCouncil && !isConsult && !isBorrowReadonly && task.backend !== 'dsh'
+    const issueMembers = canUseIssueBorrows
+      ? this.borrowService!.listIssueMembers(this.resolveTaskFamilyMeta(task).familyId, me?.id)
+      : []
+    const subs = issueMembers.length > 0
+      ? mergeIssueBorrowedSubordinates(baseSubs, team, issueMembers, { availableBackends: new Set(this.backends.keys()) })
+      : baseSubs
+    const extraSubs = subs.filter((s) => s.temporaryForIssue === true)
     const consultMode = resolveConsultMode({
       consultMode: this.opts().consultMode,
       consultEnabled: this.opts().consultEnabled
@@ -1521,11 +1540,11 @@ export class TaskRunner {
     const hasInvestigation = !!this.onInvestigate && subs.length > 0 && !isInvestigation
     const canConveneCouncil = !!this.innerCouncil && !isWorker && (roleKind === 'leader' || roleKind === 'solo') && task.backend !== 'dsh' && (this.opts().maxCouncilsPerTask ?? DEFAULT_MAX_COUNCILS_PER_TASK) > 0
     const borrowable = (!!this.borrowService && !isWorker && !office && !isCouncil && !isConsult && (roleKind === 'leader' || roleKind === 'solo') && task.backend !== 'dsh')
-      ? resolveBorrowableAgents(me, team, { workspaceKey, availableBackends: new Set(this.backends.keys()) })
+      ? resolveBorrowableAgents(me, team, { workspaceKey, availableBackends: new Set(this.backends.keys()), issueMembers })
       : []
-    const canBorrow = !!this.borrowService && !isWorker && !office && !isCouncil && !isConsult && (roleKind === 'leader' || roleKind === 'solo') && task.backend !== 'dsh' && this.opts().borrowEnabled !== false && (this.opts().maxBorrowsPerTask ?? DEFAULT_MAX_BORROWS_PER_TASK) > 0 && borrowable.length > 0
+    const canBorrow = !!this.borrowService && !isWorker && !office && !isCouncil && !isConsult && (roleKind === 'leader' || roleKind === 'solo') && task.backend !== 'dsh' && this.opts().borrowEnabled !== false && (this.opts().maxBorrowsPerTask ?? DEFAULT_MAX_BORROWS_PER_TASK) > 0 && (borrowable.length > 0 || issueMembers.length > 0)
     const activeRules = (this.taskWorkspaceRules.get(task.id) ?? []).filter((r) => ruleMatchesRole(r.target, roleKind))
-    return { me, framingAgent, team, isCouncil, isConsult, office, isWorker, isInvestigation, isLeader, roleKind, workspaceKind, workspaceKey, consultEnabled, canConsult, hasInvestigation, explicitConsultantsOnly, canConveneCouncil, borrowable, canBorrow, activeRules, transport, sysMode, subs, peers, canHandoff, canConcludeRelay, familyNotePermission, parents, maxRounds, maxTotalRounds, maxDepth }
+    return { me, framingAgent, team, isCouncil, isConsult, office, isWorker, isInvestigation, isLeader, roleKind, workspaceKind, workspaceKey, consultEnabled, canConsult, hasInvestigation, explicitConsultantsOnly, canConveneCouncil, borrowable, issueMembers, canBorrow, activeRules, transport, sysMode, subs, extraSubs, peers, canHandoff, canConcludeRelay, familyNotePermission, parents, maxRounds, maxTotalRounds, maxDepth }
   }
 
   /**
@@ -1665,6 +1684,7 @@ export class TaskRunner {
       hasAskUser: ctx.transport === 'mcp' && backend.supportsResume && (ctx.roleKind === 'leader' || ctx.roleKind === 'solo') && !task.parentTaskId && !isOfficeTask(task) && !task.council && !task.consult,
       hasInnerCouncil: ctx.canConveneCouncil,
       hasBorrow: ctx.canBorrow,
+      ...(ctx.extraSubs.length ? { extraSubordinates: ctx.extraSubs } : {}),
       userRules: ctx.activeRules,
       includePersona: true,
       largeRepoHint: this.taskLargeRepoHints.get(task.id),
@@ -1676,7 +1696,7 @@ export class TaskRunner {
    *  只讲可行动事实——终态要求、后端续聊能力、会话存活与工作分支元数据，领队据此改派或等待。 */
   private childFollowUpGate(child: Task): { ok: boolean; reason?: string } {
     if (child.investigation || child.suppressIssue) return { ok: false, reason: '只读调查子单不支持追问' }
-    if (child.borrow?.mode === 'readonly') return { ok: false, reason: '只读编外借调子单不支持追问' }
+    if (child.borrow?.mode === 'readonly' && !child.delegateSourceRunId) return { ok: false, reason: '只读编外借调子单不支持追问' }
     if (child.status === 'cancelled') return { ok: false, reason: '已取消子单保留现场，不支持追问' }
     if (child.status !== 'done' && child.status !== 'failed') return { ok: false, reason: '子单尚未终态（仍在执行中），等结果回灌后再追问' }
     const backend = this.backends.get(child.backend)
@@ -1794,6 +1814,7 @@ export class TaskRunner {
           hasAskUser: live.host.transport === 'mcp' && backend.supportsResume && (live.host.roleKind === 'leader' || live.host.roleKind === 'solo') && !live.task.parentTaskId && !isOfficeTask(live.task) && !live.task.council && !live.task.consult,
           hasInnerCouncil: live.host.canConveneCouncil,
           hasBorrow: live.host.canBorrow,
+          ...(live.host.extraSubs.length ? { extraSubordinates: live.host.extraSubs } : {}),
           userRules: live.host.activeRules,
           includePersona: true,
           largeRepoHint: this.taskLargeRepoHints.get(taskId),
@@ -1932,7 +1953,8 @@ export class TaskRunner {
               ...(b.agent.role ? { role: b.agent.role } : {}),
               sharedWorkspace: b.agent.sharedWorkspace === true,
               ...(b.agent.note ? { note: b.agent.note } : {}),
-              ...(b.alreadyConsultant ? { alreadyConsultant: true } : {})
+              ...(b.alreadyConsultant ? { alreadyConsultant: true } : {}),
+              ...(b.alreadyBorrowedMode ? { alreadyBorrowedMode: b.alreadyBorrowedMode } : {})
             }))
           } : {})
         }
@@ -2527,8 +2549,10 @@ export class TaskRunner {
           }
         }
       } : {}),
-      onBorrow: (call) => {
+      onBorrow: (call, meta) => {
         if (!this.isCurrentRun(claim)) return
+        // 已是本 Issue 临时队员的免审批复用不发「待人工审批」卡（executeBatch 会直接落已批准留痕）
+        if (meta?.reusedIssueGrant) return
         const modeLabel = call.mode === 'edit' ? '可改代码' : '只读'
         const reasonPart = call.reason ? `（${call.reason}）` : ''
         this.emitProtocolAction(
@@ -2620,7 +2644,7 @@ export class TaskRunner {
     const canConsult = !!(this.consultService || this.onConsult) && !isRestrictedHost
 
     const investigateLoopCap = Math.max(1, (this.opts().delegateMaxTotalRounds ?? MAX_TOTAL_ROUNDS) + 1)
-    const borrowLoopCap = Math.max(1, (this.opts().maxBorrowsPerTask ?? DEFAULT_MAX_BORROWS_PER_TASK) + 2)
+    const borrowLoopCap = Math.max(investigateLoopCap, (this.opts().maxBorrowsPerTask ?? DEFAULT_MAX_BORROWS_PER_TASK) + 2)
     const councilLoopCap = Math.max(1, (this.opts().maxCouncilsPerTask ?? DEFAULT_MAX_COUNCILS_PER_TASK) + 1)
     const maxConsultLoopRounds = this.consultService
       ? Math.max(MAX_CONSULT_ROUNDS, (this.opts().maxConsultsPerTask ?? DEFAULT_MAX_CONSULTS_PER_TASK) + 1)
@@ -2643,7 +2667,9 @@ export class TaskRunner {
       const liveTeam = this.getTeam?.() ?? []
       const liveMe = liveTeam.find((a) => a.id === task.agentId)
       const liveSubs = (liveMe?.subordinates ?? []).map((id) => liveTeam.find((a) => a.id === id)).filter((a): a is AgentLike => !!a)
-      if (liveSubs.length > 0 || this.delegateLedger.seenKeyCount(taskId) > 0) return true
+      const hasIssueTempSubs = !!this.borrowService && !task.parentTaskId
+        && this.borrowService.listIssueMembers(this.resolveTaskFamilyMeta(task).familyId, liveMe?.id).length > 0
+      if (liveSubs.length > 0 || hasIssueTempSubs || this.delegateLedger.seenKeyCount(taskId) > 0) return true
       if (!isMcp && task.agentId && (!liveMe || (liveMe.role && /队长|领队|captain|leader/i.test(liveMe.role)))
         && scanTexts.some((text) => text && parseDelegates(text).length > 0)) {
         return true
@@ -2661,6 +2687,17 @@ export class TaskRunner {
         store: this.store,
         runner: this,
         getTeam: () => this.getTeam?.() ?? [],
+      getExtraSubordinates: (task, me, baseSubs) => {
+        if (!this.borrowService || task.parentTaskId || task.council || task.consult || task.borrow?.mode === 'readonly' || isOfficeTask(task)) return []
+        const familyId = this.resolveTaskFamilyMeta(task).familyId
+        const issueMembers = this.borrowService.listIssueMembers(familyId, me?.id)
+        if (!issueMembers.length) return []
+        const merged = mergeIssueBorrowedSubordinates(baseSubs, this.getTeam?.() ?? [], issueMembers, {
+          availableBackends: new Set(this.backends.keys())
+        })
+        const baseIds = new Set(baseSubs.map((s) => s.id))
+        return merged.filter((s) => !baseIds.has(s.id))
+      },
         opts: () => ({
           mode: this.opts().mode,
           notify: this.opts().notify,
@@ -3317,11 +3354,13 @@ export class TaskRunner {
     const workspaceKey = this.taskWorkspaceKeys.get(taskId) ?? deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir)
     const limit = this.opts().borrowEnabled === false ? 0 : (this.opts().maxBorrowsPerTask ?? DEFAULT_MAX_BORROWS_PER_TASK)
 
+    const familyId = this.resolveTaskFamilyMeta(task).familyId
     let batchOutcome: Awaited<ReturnType<BorrowService['executeBatch']>>
     try {
       this.suspendForWait(taskId, claim, { reason: 'borrowing', waitingCount: rawCalls.length })
       batchOutcome = await this.borrowService.executeBatch({
         parentTaskId: taskId,
+        familyId,
         parentRunId: claim.runId,
         calls: rawCalls,
         workspaceKey,
@@ -3331,11 +3370,13 @@ export class TaskRunner {
         onApprovalDecided: (item) => {
           if (!this.isCurrentRun(claim)) return
           const modeLabel = item.mode === 'edit' ? '可改代码' : '只读'
-          const grantLabel = item.grant === 'add_subordinate'
-            ? '并加入名下队员'
-            : item.grant === 'add_consultant'
-              ? '并加入可咨询专员'
-              : '仅本次'
+          const grantLabel = item.reusedIssueGrant
+            ? '本 Issue 临时队员 · 免再审批'
+            : item.grant === 'add_subordinate'
+              ? '并加入名下队员'
+              : item.grant === 'add_consultant'
+                ? '本 Issue 临时队员 · 并加入可咨询专员'
+                : '本 Issue 临时队员'
           this.emitProtocolAction(
             taskId,
             {
@@ -3351,7 +3392,7 @@ export class TaskRunner {
               ...(item.grant ? { grant: item.grant } : {})
             },
             item.approved
-              ? `✅ 已批准编外借调 → ${item.to} [${modeLabel} · ${grantLabel}]`
+              ? `✅ ${item.reusedIssueGrant ? '复用' : '已批准'}编外借调 → ${item.to} [${modeLabel} · ${grantLabel}]`
               : `❌ 已拒绝编外借调 → ${item.to} [${modeLabel}]${item.rejectNote ? `：${item.rejectNote}` : ''}`,
             expected
           )
@@ -3370,22 +3411,33 @@ export class TaskRunner {
     const delegatedEdits: Array<{ name: string; childId: string; borrowId: string }> = []
     const soloEditTasks: Array<{ item: (typeof batchOutcome.approvedEdits)[number]; child: Task }> = []
 
-    const formatGrantNote = (name: string, applied?: 'subordinate' | 'consultant', err?: string) => {
+    const formatGrantNote = (
+      name: string,
+      mode: 'readonly' | 'edit',
+      reusedIssueGrant: boolean | undefined,
+      applied?: 'subordinate' | 'consultant',
+      err?: string
+    ) => {
+      if (reusedIssueGrant) return
       if (applied === 'subordinate') {
         grantNotes.push(`- 用户已同时将「${name}」正式加入你的名下队员（后续可直接调用 \`agentdeck_dispatch_worker\` / \`agentdeck_investigate\`，无需再次借调）。`)
       } else if (applied === 'consultant') {
-        grantNotes.push(`- 用户已同时将「${name}」正式加入你的可咨询专员（后续可直接调用 \`agentdeck_consult_captain\`）。`)
+        grantNotes.push(`- 用户已同时将「${name}」正式加入你的可咨询专员（可直接调用 \`agentdeck_consult_captain\`），且在本 Issue 内已自动成为你的只读临时队员（后续可直接调用 \`agentdeck_investigate\` / \`agentdeck_dispatch_worker\`，无需再次审批）。`)
       } else if (err) {
-        grantNotes.push(`- 「${name}」借调已批准，但同步加入编制失败：${err}。`)
+        grantNotes.push(`- 「${name}」已获批成为你在本 Issue 的临时队员（后续本 Issue 内无需再次审批），但同步加入永久编制失败：${err}。`)
+      } else if (mode === 'edit') {
+        grantNotes.push(`- 「${name}」已获批成为你在本 Issue 的临时队员（可改代码 + 只读调查）；后续在本 Issue 内（含阶段接力）可直接通过 \`agentdeck_dispatch_worker\` / \`agentdeck_investigate\` 调用，无需再次审批。`)
+      } else {
+        grantNotes.push(`- 「${name}」已获批成为你在本 Issue 的临时队员（仅限只读）；后续在本 Issue 内（含阶段接力）可直接通过 \`agentdeck_investigate\` 或 \`agentdeck_dispatch_worker\`（自动以共享只读运行）调用，无需再次审批。`)
       }
     }
 
     for (const ro of batchOutcome.readonlyResults) {
-      formatGrantNote(ro.targetName, ro.grantApplied, ro.grantError)
+      formatGrantNote(ro.targetName, 'readonly', ro.reusedIssueGrant, ro.grantApplied, ro.grantError)
     }
 
     for (const editItem of batchOutcome.approvedEdits) {
-      formatGrantNote(editItem.targetName, editItem.grantApplied, editItem.grantError)
+      formatGrantNote(editItem.targetName, 'edit', editItem.reusedIssueGrant, editItem.grantApplied, editItem.grantError)
       const delegateCall: DelegateCall = {
         to: editItem.targetName,
         prompt: editItem.call.prompt,
@@ -3513,11 +3565,16 @@ export class TaskRunner {
       )
     }
 
+    const freshApprovalCount =
+      batchOutcome.readonlyResults.filter((r) => !r.reusedIssueGrant).length +
+      batchOutcome.approvedEdits.filter((e) => !e.reusedIssueGrant).length +
+      batchOutcome.rejected.length
+
     // 全部都是已批准且成功挂入 DelegationSession 的 edit 子单，且无只读报告/拒绝/失败要立刻告知：
     // 编制更新直接记入时间线留痕，返回 recheck=true 让 TurnCoordinator 立刻收编并等待 edit 子单完成审核。
     if (!registeredReports.length && !batchOutcome.rejected.length && !editFailedNotes.length && delegatedEdits.length > 0) {
       for (const note of grantNotes) this.note(taskId, note.replace(/^- /, '✅ '), expected)
-      runState.budget.borrowCount += rawCalls.length
+      runState.budget.borrowCount += freshApprovalCount
       return { handled: false, recheck: true }
     }
     if (!registeredReports.length && !noticeSections.length) {
@@ -3541,7 +3598,7 @@ export class TaskRunner {
       reports: registeredReports,
       ...plan,
       onAcknowledge: () => {
-        runState.budget.borrowCount += rawCalls.length
+        runState.budget.borrowCount += freshApprovalCount
       }
     })
     if (!this.isCurrentRun(claim)) return { handled: false, abandoned: true }
@@ -4230,6 +4287,7 @@ export class TaskRunner {
           canReadParentTask: !!hostCtx.parents,
           hasWorkspaceMemory: !!this.getSharedDir && !!task.workdir.trim(), userRules: hostCtx.activeRules,
           hasInvestigation: hostCtx.hasInvestigation,
+          ...(hostCtx.extraSubs.length ? { extraSubordinates: hostCtx.extraSubs } : {}),
           autoMergeToBase: this.opts().autoMergeToBase === true,
           largeRepoHint: this.taskLargeRepoHints.get(taskId)
         })
@@ -4253,6 +4311,7 @@ export class TaskRunner {
           hasTeamEvolution: !!this.teamEvolution,
           hasInnerCouncil: hostCtx.canConveneCouncil,
           hasBorrow: hostCtx.canBorrow,
+          ...(hostCtx.extraSubs.length ? { extraSubordinates: hostCtx.extraSubs } : {}),
           userRules: hostCtx.activeRules,
           includePersona: false,
           largeRepoHint: this.taskLargeRepoHints.get(taskId),
@@ -4269,9 +4328,10 @@ export class TaskRunner {
               workspaceKey: hostCtx.workspaceKey,
               consultEnabled: hostCtx.canConsult,
               explicitConsultantsOnly: hostCtx.explicitConsultantsOnly,
-              hasInvestigation: hostCtx.hasInvestigation
+              hasInvestigation: hostCtx.hasInvestigation,
+              ...(hostCtx.extraSubs.length ? { extraSubordinates: hostCtx.extraSubs } : {})
             })
-          : buildDelegationBlock(me, team, { workspaceKey: hostCtx.workspaceKey, consultEnabled: hostCtx.consultEnabled, explicitConsultantsOnly: hostCtx.explicitConsultantsOnly })
+          : buildDelegationBlock(me, team, { workspaceKey: hostCtx.workspaceKey, consultEnabled: hostCtx.consultEnabled, explicitConsultantsOnly: hostCtx.explicitConsultantsOnly, ...(hostCtx.extraSubs.length ? { extraSubordinates: hostCtx.extraSubs } : {}) })
         if (block) assembled = `${assembled}\n\n${block}`
       }
       // 阶段接力协议（仅支持接力的任务注入，即非子单、非办公室且关联了 Issue）

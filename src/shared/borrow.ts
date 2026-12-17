@@ -52,6 +52,8 @@ export interface BorrowCall {
 export interface BorrowRecord {
   id: string
   parentTaskId: string
+  /** 所属 Issue 家族 ID（同 Issue / 阶段接力共享临时队员资格） */
+  familyId?: string
   parentRunId?: string
   leaderAgentId?: string
   leaderName: string
@@ -70,8 +72,10 @@ export interface BorrowRecord {
   summary?: boolean
   thinking?: ThinkingLevel
   status: BorrowStatus
-  /** 用户审批通过时选择的授权效力（仅本次 / 同时加为队员 / 同时加为顾问） */
+  /** 用户审批通过时选择的授权效力（仅本 Issue 临时队员 / 同时加为队员 / 同时加为顾问） */
   grant?: BorrowGrant
+  /** true 表示复用了本 Issue 既有的临时队员授权（免二次审批，不重复扣减借调审批次数） */
+  reusedIssueGrant?: boolean
   /** 审批通过后创建的执行子单 ID（readonly 只读子单或 edit 隔离 worktree 子单） */
   childTaskId?: string
   response?: string
@@ -81,6 +85,20 @@ export interface BorrowRecord {
   updatedAt: number
   resolvedAt?: number
   endedAt?: number
+}
+
+/** 经用户批准后，在当前 Issue 家族内持续生效的临时队员记录（持久化于 borrows.json，不因历史记录上限裁掉） */
+export interface IssueBorrowedMember {
+  familyId: string
+  leaderAgentId?: string
+  targetAgentId: string
+  targetName: string
+  /** 已批准的权限上限：readonly 仅共享只读；edit 允许隔离 worktree 改代码与只读调查 */
+  mode: BorrowMode
+  grant: BorrowGrant
+  sourceBorrowId: string
+  approvedAt: number
+  updatedAt: number
 }
 
 /** 推送到前端审批条（BorrowConfirmBar）的单条待批项 */
@@ -98,6 +116,8 @@ export interface PendingBorrowItem {
   currentOwners?: string[]
   /** 目标是否已是发起方的可咨询专员（用于裁剪授权下拉项） */
   alreadyConsultant?: boolean
+  /** true 表示该成员已获批为本 Issue 只读临时队员，本次申请的是升级为可改代码（edit）权限 */
+  upgradeFromReadonly?: boolean
   mode: BorrowMode
   prompt: string
   reason?: string

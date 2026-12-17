@@ -80,16 +80,25 @@ export function resolveConsultTargets(
 export function buildDelegationBlock(
   agent: AgentLike,
   team: AgentLike[],
-  opts: { workspaceKey?: string; consultEnabled?: boolean; explicitConsultantsOnly?: boolean } = {}
+  opts: { workspaceKey?: string; consultEnabled?: boolean; explicitConsultantsOnly?: boolean; extraSubordinates?: AgentLike[] } = {}
 ): string {
   const subs = (agent.subordinates ?? [])
     .map((id) => team.find((a) => a.id === id))
     .filter((a): a is AgentLike => !!a && isSubordinateActiveForLeader(agent, a, opts.workspaceKey))
+  if (opts.extraSubordinates?.length) {
+    const seen = new Set(subs.map((a) => a.id))
+    for (const extra of opts.extraSubordinates) {
+      if (extra.id && !seen.has(extra.id)) {
+        seen.add(extra.id)
+        subs.push(extra)
+      }
+    }
+  }
   if (!subs.length) return ''
   // 名单标注只读协作队员：这类队员在领队自己的目录里只读干活、不改文件，
   // 不标注的话领队会把「改文件」的活派给它，只换回一份只读报告（丢活）
   const roster = subs
-    .map((a) => `- ${a.name}（${a.backend}${a.role ? '，' + a.role : ''}${a.sharedWorkspace ? '，只读协作：只检查汇报，不改动文件' : ''}${a.note ? '，' + a.note : '，专长未说明'}）`)
+    .map((a) => `- ${a.name}（${a.backend}${a.temporaryForIssue ? '，本 Issue 临时队员' : ''}${a.role ? '，' + a.role : ''}${a.sharedWorkspace ? '，只读协作：只检查汇报，不改动文件' : ''}${a.note ? '，' + a.note : '，专长未说明'}）`)
     .join('\n')
   const peers = opts.consultEnabled === false
     ? []

@@ -465,7 +465,7 @@ function AdvancedSection() {
             checked={settings.borrowEnabled !== false}
             onChange={(e) => save({ borrowEnabled: e.target.checked })}
           />
-          <span>允许领队申请借用编外队员（每次均须你人工审批放行，绝不自动通过；支持只读与隔离 worktree 改代码双模式）</span>
+          <span>允许领队申请借用编外队员（首次借调须人工审批放行，绝不自动通过；批准后在本 Issue 内成为临时队员免再审批，支持只读与隔离 worktree 改代码双模式）</span>
         </label>
         <TuningNumber
           label="单任务编外借调次数上限"
@@ -473,7 +473,7 @@ function AdvancedSection() {
           max={MAX_BORROWS_PER_TASK_LIMIT}
           value={num(settings.maxBorrowsPerTask, DEFAULT_MAX_BORROWS_PER_TASK)}
           disabled={settings.borrowEnabled === false}
-          hint={`单个任务内最多可提交几次编外借调审批（0 = 禁用，默认 ${DEFAULT_MAX_BORROWS_PER_TASK} 次）`}
+          hint={`单个任务内最多可提交几次新增编外借调审批（0 = 禁用，默认 ${DEFAULT_MAX_BORROWS_PER_TASK} 次；复用已批准的本 Issue 临时队员不扣次数）`}
           onCommit={(v) => save({ maxBorrowsPerTask: v })}
         />
         <label className="field row-field toggle-field">

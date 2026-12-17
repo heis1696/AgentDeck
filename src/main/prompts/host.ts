@@ -43,6 +43,8 @@ export interface HostFramingInput {
   hasInvestigation?: boolean
   hasInnerCouncil?: boolean
   hasBorrow?: boolean
+  /** 可选：当前 Issue 家族内已获批的临时借调队员（并入领队可用队员列表展示） */
+  extraSubordinates?: AgentLike[]
   userRules?: ReadonlyArray<Pick<EffectiveWorkspaceRule, 'scope' | 'title' | 'content'>>
   /** true（默认）时把【你的身份】人设并入本块（适合原生 systemPrompt 层与 MCP initialize.instructions）；
    *  false 时跳过人设，由 buildAgentPrompt 在首条消息注入，避免双份人设。 */
@@ -52,11 +54,26 @@ export interface HostFramingInput {
   autoMergeToBase?: boolean
 }
 
-function resolveSubordinates(agent: AgentLike | undefined, team: AgentLike[] | undefined, workspaceKey?: string): AgentLike[] {
-  if (!agent?.subordinates?.length || !team?.length) return []
-  return agent.subordinates
-    .map((id) => team.find((candidate) => candidate.id === id))
-    .filter((candidate): candidate is AgentLike => !!candidate && isSubordinateActiveForLeader(agent, candidate, workspaceKey))
+function resolveSubordinates(
+  agent: AgentLike | undefined,
+  team: AgentLike[] | undefined,
+  workspaceKey?: string,
+  extraSubordinates?: AgentLike[]
+): AgentLike[] {
+  const base = (!agent?.subordinates?.length || !team?.length)
+    ? []
+    : agent.subordinates
+      .map((id) => team.find((candidate) => candidate.id === id))
+      .filter((candidate): candidate is AgentLike => !!candidate && isSubordinateActiveForLeader(agent, candidate, workspaceKey))
+  if (!extraSubordinates?.length) return base
+  const seen = new Set(base.map((s) => s.id))
+  const out = [...base]
+  for (const extra of extraSubordinates) {
+    if (!extra.id || seen.has(extra.id)) continue
+    seen.add(extra.id)
+    out.push(extra)
+  }
+  return out
 }
 
 function resolveConsultPeers(
@@ -166,7 +183,7 @@ export function buildFallbackMcpBrief(input: HostFramingInput): string {
   }
   const rules = buildUserRulesSection(userRules)
   if (rules) sections.push(rules)
-  if (roleKind === 'leader' && resolveSubordinates(agent, team, workspaceKey).length) {
+  if (roleKind === 'leader' && resolveSubordinates(agent, team, workspaceKey, input.extraSubordinates).length) {
     sections.push('分工红线：多模块、可并行或适合队员专长与代码审查时，优先拆单调用 `agentdeck_dispatch_worker` 并行推进，不要单兵串行包揽；身份设定排除的派发动作不做。')
   }
   if (input.hasWorkspaceMemory && roleKind !== 'worker' && roleKind !== 'council' && roleKind !== 'consult') {
@@ -186,7 +203,7 @@ export function buildFallbackMcpBrief(input: HostFramingInput): string {
  */
 export function buildHostFraming(input: HostFramingInput): string {
   const { agent, team, roleKind, workspaceKind, transport, canHandoff, canConcludeRelay, familyNotePermission, maxRounds, workspaceKey, consultEnabled = true, explicitConsultantsOnly = false, hasWorkspaceMemory = true, hasTeamEvolution = false, hasInnerCouncil = false, userRules = [], includePersona = true, autoMergeToBase = false } = input
-  const subs = roleKind === 'leader' ? resolveSubordinates(agent, team, workspaceKey) : []
+  const subs = roleKind === 'leader' ? resolveSubordinates(agent, team, workspaceKey, input.extraSubordinates) : []
   const peers = ((roleKind === 'leader' || roleKind === 'solo') && consultEnabled)
     ? resolveConsultPeers(agent, team, subs, explicitConsultantsOnly)
     : []
@@ -237,7 +254,13 @@ export function buildHostFraming(input: HostFramingInput): string {
     ]
     if (input.hasAskUser) toolLines.push('- 需要用户决策时，将问题合并调用一次 `agentdeck_ask_user`，受理后立即结束回复等答案回灌。无头模式禁用 CLI 原生提问（AskUserQuestion / request_user_input）。')
     if (roleKind === 'leader' && subs.length > 0) {
-      const rosterBrief = subs.map((sub) => `${sub.name}${sub.sharedWorkspace ? '（只读共享）' : ''}`).join('、')
+      const rosterBrief = subs.map((sub) => {
+        const tags = [
+          sub.temporaryForIssue ? '本 Issue 临时队员' : '',
+          sub.sharedWorkspace ? '只读共享' : ''
+        ].filter(Boolean)
+        return `${sub.name}${tags.length ? `（${tags.join(' · ')}）` : ''}`
+      }).join('、')
       toolLines.push(`- 初始队员有${rosterBrief}。${maxRounds ? `委派上限 ${maxRounds} 轮。` : ''}名单变化后查 \`agentdeck_context\`。`)
       toolLines.push('- 独立交付用 `agentdeck_dispatch_worker`，可向同一队员并行派发不同子单。pending 已受理。本批派完结束回复，不轮询。失败单会先行回灌，其余在途单继续执行。')
       if (input.hasInvestigation !== false) toolLines.push('- 只读核查或代码审查现场用 `agentdeck_investigate`，不修改文件、不审核、不追问。')
@@ -271,7 +294,7 @@ export function buildHostFraming(input: HostFramingInput): string {
       toolLines.push('- 需要自己分裂为多个独立立场进行只读多视角研判或自我红队挑刺时调用 `agentdeck_convene_council`（仅继承你自身的模型，不借编外人员；单场人数上限查 `agentdeck_context`）。分身看不到原任务，写清待决问题、约束和文件路径。同回合不派单，受理后结束回复等纪要。')
     }
     if ((roleKind === 'leader' || roleKind === 'solo') && input.hasBorrow) {
-      toolLines.push('- 名下队员缺少所需专长时，可调用 `agentdeck_borrow_worker` 申请借用编外团队成员（可借调名单与剩余次数查 `agentdeck_context.borrow`）；支持 `readonly`（只读审码/调研）与 `edit`（隔离 worktree 改代码），每次均须用户人工审批放行，受理后结束回复等待审批与回灌。')
+      toolLines.push('- 名下队员缺少所需专长时，可调用 `agentdeck_borrow_worker` 申请借用编外团队成员（可借调名单与剩余次数查 `agentdeck_context.borrow`）；支持 `readonly`（只读审码/调研）与 `edit`（隔离 worktree 改代码），首次申请须用户人工审批放行，批准后在整个本 Issue（含阶段接力）内均成为你的临时队员，后续可直接派单或调查而无需重复审批。')
     }
     if (roleKind === 'leader' && hasTeamEvolution) {
       toolLines.push('- 用 `agentdeck_worker_reviews` 复盘，`agentdeck_clone_worker` 派生专职队员。仅可用 `agentdeck_tune_worker` / `agentdeck_retire_worker` 调整或退役未锁定分身。通用原型须有全局替代者才可用 `agentdeck_toggle_prototype` 停用。')
@@ -326,12 +349,12 @@ export function buildWorkspaceMemoryIndexBlock(
 export function buildMcpDelegationBlock(
   agent: AgentLike,
   team: AgentLike[],
-  opts: { workspaceKey?: string; consultEnabled?: boolean; explicitConsultantsOnly?: boolean; hasInvestigation?: boolean } = {}
+  opts: { workspaceKey?: string; consultEnabled?: boolean; explicitConsultantsOnly?: boolean; hasInvestigation?: boolean; extraSubordinates?: AgentLike[] } = {}
 ): string {
-  const subs = resolveSubordinates(agent, team, opts.workspaceKey)
+  const subs = resolveSubordinates(agent, team, opts.workspaceKey, opts.extraSubordinates)
   if (!subs.length) return ''
   const roster = subs
-    .map((a) => `- ${a.name}（${a.backend}${a.role ? '，' + a.role : ''}${a.sharedWorkspace ? '，只读协作：只检查汇报，不改动文件' : ''}${a.note ? '，' + a.note : '，专长未说明'}）`)
+    .map((a) => `- ${a.name}（${a.backend}${a.temporaryForIssue ? '，本 Issue 临时队员' : ''}${a.role ? '，' + a.role : ''}${a.sharedWorkspace ? '，只读协作：只检查汇报，不改动文件' : ''}${a.note ? '，' + a.note : '，专长未说明'}）`)
     .join('\n')
   const peers = opts.consultEnabled === false ? [] : resolveConsultPeers(agent, team, subs, opts.explicitConsultantsOnly)
   const consultSection = peers.length
