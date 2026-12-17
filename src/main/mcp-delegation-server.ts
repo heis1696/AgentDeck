@@ -1340,7 +1340,8 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
             }
           }
         }
-        if (target.expected && entry.binding.matchesChildVersion && !entry.binding.matchesChildVersion(target.sourceTaskId, target.expected)) {
+        const isCurrentBatch = runState.registry.isInCurrentDelegateBatch(seq)
+        if (isCurrentBatch && target.expected && entry.binding.matchesChildVersion && !entry.binding.matchesChildVersion(target.sourceTaskId, target.expected)) {
           return {
             isError: true,
             payload: {
@@ -1377,7 +1378,8 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
           }
         }
       }
-      if (target.expected && target.sourceTaskId && entry.binding.matchesChildVersion && !entry.binding.matchesChildVersion(target.sourceTaskId, target.expected)) {
+      const isCurrentBatch = target.kind === 'delegate' && target.seq !== undefined && runState.registry.isInCurrentDelegateBatch(target.seq)
+      if (isCurrentBatch && target.expected && target.sourceTaskId && entry.binding.matchesChildVersion && !entry.binding.matchesChildVersion(target.sourceTaskId, target.expected)) {
         return {
           isError: true,
           payload: {

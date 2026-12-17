@@ -768,15 +768,6 @@ export class InnerCouncilService {
     return { ok: true }
   }
 
-  private isParentInvalidated(record: InnerCouncilRecord): boolean {
-    const parent = this.ports.taskStore.get(record.parentTaskId)
-    if (!parent) return true
-    if (record.parentRunId) {
-      return parent.status !== 'running' || parent.runId !== record.parentRunId
-    }
-    return parent.status === 'cancelled'
-  }
-
   private emitUpdate(council: InnerCouncilRecord): void {
     this.ports.onUpdated?.(council)
   }
@@ -915,10 +906,9 @@ export class InnerCouncilService {
     let round1Capped = false
     let round2Capped = false
     let waitInterrupted = false
-    const isParentAlive = () => !this.disposed && !(this.parentActiveChecks.get(councilId)?.() === false) && !this.isParentInvalidated(record)
+    const isParentAlive = () => !this.disposed && !(this.parentActiveChecks.get(councilId)?.() === false)
 
     const syncRound1Members = () => {
-      if (this.deletedIds.has(councilId)) return
       let dirty = false
       const now = Date.now()
       const updatedMembers = record.members.map((member) => {
@@ -1066,11 +1056,9 @@ export class InnerCouncilService {
       this.persistExisting(record)
     }
 
-    if (this.deletedIds.has(councilId)) return record
-
     // 关键时序：在任何成员启动第 2 轮 followUpTask（会覆盖 member.taskId 的 Task.result）之前，
     // 先把第 1 轮已产出的完整原始全文无损落盘（<member.taskId>.md），避免被第 2 轮或 24k 存储界限截断丢失。
-    if (this.ports.persistReportCopy) {
+    if (this.ports.persistReportCopy && !this.deletedIds.has(councilId)) {
       await Promise.all(record.members.map(async (member) => {
         const cachedR1 = this.rawMemberRounds.get(councilId)?.get(member.id)?.r1
         const rawR1 = cachedR1?.fullText || member.rounds[0]?.response?.trim() || ''
@@ -1098,7 +1086,6 @@ export class InnerCouncilService {
         }
       }))
     }
-    if (this.deletedIds.has(councilId)) return record
 
     if (this.cancelledIds.has(councilId) || this.disposed) {
       const now = Date.now()
@@ -1195,6 +1182,7 @@ export class InnerCouncilService {
                     body: rawR2,
                     finishedAt: endAt
                   }).catch(() => null)
+                  if (this.deletedIds.has(councilId) || round2Closed || !isParentAlive()) return
                 }
                 this.rememberRawRound(councilId, member.id, 2, {
                   fullText: rawR2,
@@ -1204,7 +1192,6 @@ export class InnerCouncilService {
                   ...(r2Copy?.copyLocation ? { copyLocation: r2Copy.copyLocation } : {})
                 })
               }
-              if (round2Closed || this.deletedIds.has(councilId) || !isParentAlive()) return
               setRecord({
                 ...record,
                 updatedAt: endAt,
@@ -1349,7 +1336,6 @@ export class InnerCouncilService {
       }
     }
 
-    if (this.deletedIds.has(councilId)) return record
     const finalAt = Date.now()
     const hasCancelled = this.cancelledIds.has(councilId) || this.disposed
     const cappedOrInterrupted = round1Capped || round2Capped || waitInterrupted

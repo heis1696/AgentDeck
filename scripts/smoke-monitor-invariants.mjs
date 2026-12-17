@@ -5226,8 +5226,8 @@ try {
           plugins: [makeSingleFileMutator(
             'm4-delegate-swallows-capped',
             'delegate.ts',
-            "      // 后台等待触顶/监测降级必须原样重抛（读写 EIO 绝不得覆盖 endReason），禁止 break 回退旧回复进而 finalizeDone 伪造整单成功\n      if (endReason) throw e",
-            "      // 后台等待触顶/监测降级必须原样重抛（读写 EIO 绝不得覆盖 endReason），禁止 break 回退旧回复进而 finalizeDone 伪造整单成功\n      void endReason"
+            "      // 后台等待触顶/监测降级必须原样重抛（读写 EIO 绝不得覆盖 endReason），禁止回退旧回复进而 finalizeDone 伪造整单成功\n      if (endReason) throw e",
+            "      // 后台等待触顶/监测降级必须原样重抛（读写 EIO 绝不得覆盖 endReason），禁止回退旧回复进而 finalizeDone 伪造整单成功\n      void endReason"
           )]
         })
         const { TaskRunner: MutRunner } = (await import(pathToFileURL(out).href)).default
@@ -5296,8 +5296,8 @@ try {
           plugins: [makeSingleFileMutator(
             'm4-delegate-note-eio-clobbers-endreason',
             'delegate.ts',
-            "      if (!checkActive(endReason ? e : undefined)) return abandoned()\n      safeNote(`⚠ 回灌失败: ${e instanceof Error ? e.message : String(e)}`)",
-            "      if (!checkActive(endReason ? e : undefined)) return abandoned()\n      note(`⚠ 回灌失败: ${e instanceof Error ? e.message : String(e)}`)"
+            "      if (!checkActive(endReason ? e : undefined)) { state.abandoned = true; return { handled: false, abandoned: true } }\n      safeNote(`⚠ 回灌失败: ${e instanceof Error ? e.message : String(e)}`)",
+            "      if (!checkActive(endReason ? e : undefined)) { state.abandoned = true; return { handled: false, abandoned: true } }\n      note(`⚠ 回灌失败: ${e instanceof Error ? e.message : String(e)}`)"
           )]
         })
         const { TaskRunner: MutRunner } = (await import(pathToFileURL(out).href)).default
@@ -8079,7 +8079,7 @@ try {
           id: 'm5-rt-consult-confirm-hangs-inactive',
           entry: 'src/main/consult-service.ts',
           file: 'consult-service.ts',
-          find: '      const stopConfirmWatch = this.watchConfirmCallerActive(batch.batchId, input.isCallerActive)',
+          find: '      const stopConfirmWatch = this.watchConfirmCallerActive(batch.batchId, checkCallerActive)',
           replacement: '      const stopConfirmWatch = () => {}',
           expect: 'M5-RT-M2-ConfirmInactive 违例',
           suite: 'm5-redteam-closure',
@@ -8099,7 +8099,7 @@ try {
           id: 'm5-r2-presend-keeps-old-body',
           entry: 'src/main/delegate.ts',
           file: 'delegate.ts',
-          find: '            reportEntries[idxInfo.entryIdx] = childReportEntry(idxInfo.workerLabel, liveStatus, idxInfo.seq, driftNote)',
+          find: `            roundRenderSpecs[idxInfo.entryIdx] = {\n              seq: idxInfo.seq,\n              childId: id,\n              workerLabel: idxInfo.workerLabel,\n              title: liveTitle,\n              status: liveStatus,\n              bodyInput: { status: liveStatus },\n              overrideBody: driftNote\n            }`,
           replacement: '            void liveStatus',
           expect: 'M5-R2-H1b-PreSendBody 违例',
           suite: 'm5-redteam-r2-closure',
@@ -8119,8 +8119,8 @@ try {
           id: 'm5-r2-mcp-readreport-stale',
           entry: 'src/main/mcp-delegation-server.ts',
           file: 'mcp-delegation-server.ts',
-          find: "      if (target.expected && entry.binding.matchesChildVersion && !entry.binding.matchesChildVersion(target.childId, target.expected)) {\n        return {\n          isError: true,\n          payload: {\n            ok: false,\n            error: `单号 #${seq} 在报告发出后已进入新运行，旧版报告全文已作废，请等待最新结果对账。`\n          }\n        }\n      }",
-          replacement: '      if (false) return { isError: true, payload: { ok: false } }',
+          find: "        if (isCurrentBatch && target.expected && entry.binding.matchesChildVersion && !entry.binding.matchesChildVersion(target.sourceTaskId, target.expected)) {\n          return {\n            isError: true,\n            payload: {\n              ok: false,\n              error: `单号 #${seq} 在报告发出后已进入新运行，旧版报告全文已作废，请等待最新结果对账。`\n            }\n          }\n        }",
+          replacement: '        if (false) return { isError: true, payload: { ok: false } }',
           expect: 'M5-R2-H1b-McpStaleReport 违例',
           suite: 'm5-redteam-r2-closure',
           run: (mod) => runM5RedteamR2Closure({ McpServerMod: mod })
@@ -8129,7 +8129,7 @@ try {
           id: 'm5-r2-tail-presend-old-body',
           entry: 'src/main/delegate.ts',
           file: 'delegate.ts',
-          find: '            tailEntries[idxInfo.entryIdx] = childReportEntry(idxInfo.workerLabel, liveStatus, idxInfo.seq, driftNote)',
+          find: `            tailRenderSpecs[idxInfo.entryIdx] = {\n              seq: idxInfo.seq,\n              childId: id,\n              workerLabel: idxInfo.workerLabel,\n              title: liveTitle,\n              status: liveStatus,\n              bodyInput: { status: liveStatus },\n              overrideBody: driftNote\n            }`,
           replacement: '            void liveStatus',
           expect: 'M5-R2-H1b-TailPreSend 违例',
           suite: 'm5-redteam-r2-closure',
@@ -11566,8 +11566,8 @@ try {
               "  async followUp(taskId: string, content: string, opts?: { relay?: boolean; collectFinal?: boolean; consultDepth?: number; wait?: boolean; meetingTurn?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean; onExecution?: (identity: { taskId: string; runId: string; turnId: string }) => void }): Promise<{ ok: boolean; error?: string; finalText?: string }> {"
             ],
             [
-              '    const beginRun = async (): Promise<RunClaim | null> => {\n      if (this.shuttingDown) return null',
-              '    const beginRun = async (): Promise<RunClaim | null> => {'
+              '    const beginRun = async (): Promise<{ claim: RunClaim; runFeedbackState: RunFeedbackState } | null> => {\n      if (this.shuttingDown) return null',
+              '    const beginRun = async (): Promise<{ claim: RunClaim; runFeedbackState: RunFeedbackState } | null> => {'
             ]
           ])],
           expect: 'M6-RT-ShutdownGate 违例',

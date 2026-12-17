@@ -403,6 +403,11 @@ export class FeedbackRegistry {
     return id ? this.reportsById.get(id) : undefined
   }
 
+  /** 是否属于当前最新派单批次（用于 H1b 活跃报告换代拦截，追问前归档的历史版本持续可读） */
+  isInCurrentDelegateBatch(seq: number): boolean {
+    return this.currentDelegateBatchSeqs.includes(seq)
+  }
+
   /** 审核专用查询：严格校验 kind === 'delegate' 且处于当前审核窗口且 reviewable === true */
   getReviewableDelegate(seq: number): FeedbackReport | undefined {
     if (!this.reviewWindowSeqs.has(seq)) return undefined
