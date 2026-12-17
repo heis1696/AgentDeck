@@ -6,7 +6,7 @@ import type {
   GitChangedEvent, GitCommitDetailRequest, GitCommitInput, GitCommitOpInput, GitCompareRefsRequest,
   GitConflictActionInput, GitConflictResolveSideInput, GitCredentialDeleteInput, GitCredentialEntry,
   GitCredentialListData, GitCredentialSaveInput, GitCredentialSystemLoginData, GitCredentialSystemLoginInput,
-  GitDiscardInput, GitDispatchAgentInput,
+  GitDiscardInput, GitDismissIntegrationInput, GitDispatchAgentInput,
   GitFetchAllData, GitFetchAllInput, GitFetchAllItemResult, GitFetchAllProgressEvent, GitIgnoreInput,
   GitLogRequest, GitMergeIntegrationData, GitMergeIntegrationInput, GitOutputEntry, GitRevealFileInput,
   GitStageInput, GitStashOpInput, GitSyncInput, GitTagOpInput, GitUiBridge, GitUiDiffRequest, GitUiResult
@@ -18,7 +18,7 @@ import { GitCredentialVault, type GitCredentialCrypto } from './credentials'
 import { getDiff } from './diff'
 import { runGitStream } from './exec'
 import { detectConflict, guardDirectory, GuardError, requireKnownRepo, requireWritable, type RepoContext } from './guard'
-import { getIntegrations, mergeIntegration, type IntegrationDeps } from './integration'
+import { dismissIntegration, getIntegrations, mergeIntegration, type IntegrationDeps } from './integration'
 import { withRepoWriteLock } from './lock'
 import { getLog, getCommitDetail, commitOp, compareRefs, getBlame } from './log'
 import { GitOutput } from './output'
@@ -176,6 +176,10 @@ export class GitWorkbenchService implements GitUiBridge {
       this.notifyRepoChanged(repoDir, 'merge-integration')
       return result
     })
+  }
+
+  dismissIntegration(input: GitDismissIntegrationInput) {
+    return this.write(input, 'dismiss-integration', (_write, ctx) => dismissIntegration(this.ports, ctx.repoDir, input))
   }
 
   private write<T>(input: { dir: string; expectedHeadSha?: string; expectedBranch?: string }, reason: string,

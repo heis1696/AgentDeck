@@ -580,7 +580,9 @@ export interface IntegrationInfo {
   /** 集成结果说明（已合入分支 / 降级原因 / 冲突等） */
   note?: string
   /** 合并落点模式（缺省按既有集成分支语义处理） */
-  mode?: 'merged_to_base' | 'integration_branch' | 'fallback_dirty' | 'fallback_conflict' | 'failed'
+  mode?: 'merged_to_base' | 'integration_branch' | 'fallback_dirty' | 'fallback_conflict' | 'failed' | 'dismissed'
+  /** 标记弃用 / 已人工同步的时间戳 */
+  dismissedAt?: number
   /** 原计划合入的目标基线分支（如 main），供降级后 UI「一键重试合并到 <targetBranch>」使用 */
   targetBranch?: string
   /** 尚未合入目标基线的待合入分支列表（降级到集成分支时为 [agentdeck/task-<id>]，或保留的子单工作分支） */

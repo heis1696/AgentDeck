@@ -8,7 +8,7 @@ import type {
   GitFetchAllInput, GitIgnoreInput,
   GitLogRequest, GitRevealFileInput, GitStashOpInput, GitSyncEphemeralCredential, GitTagOpInput,
   GitAiCommitMsgInput, GitCommitInput, GitConflictActionInput, GitConflictResolveSideInput,
-  GitDiscardInput, GitDispatchAgentInput, GitMergeIntegrationInput, GitStageInput,
+  GitDiscardInput, GitDismissIntegrationInput, GitDispatchAgentInput, GitMergeIntegrationInput, GitStageInput,
   GitSyncInput, GitUiDiffRequest, GitUiResult
 } from '../../shared/git-ui'
 import { assertKeys, record } from '../ipc-validation'
@@ -279,6 +279,19 @@ function applyLinesInput(value: unknown): GitApplyLinesInput {
   return input
 }
 
+function dismissIntegrationInput(value: unknown): GitDismissIntegrationInput {
+  const input = object<GitDismissIntegrationInput>(value, {
+    ...writeFields,
+    taskId: optional(id),
+    branch: optional(ref),
+    worktreePath: optional(directory),
+    cleanup: optional(boolean),
+    note: optional(content(2048, true))
+  })
+  if (!input.taskId && !input.branch && !input.worktreePath) invalid()
+  return input
+}
+
 export function registerGitUiIpc(ctx: IpcContext): void {
   function handle<T>(channel: string, validate: Validator<T>, call: (service: Workbench, input: T) => Promise<GitUiResult<unknown>>): void {
     ipcMain.handle(channel, async (_event, ...args: unknown[]) => {
@@ -308,6 +321,9 @@ export function registerGitUiIpc(ctx: IpcContext): void {
     expectedSourceBranch: optional(ref), expectedTargetBranch: optional(ref), conflictAgentId: optional(id),
     strategy: optional(oneOf(['abort-on-conflict', 'keep-conflict-for-agent'] as const))
   }), (service, input) => service.mergeIntegration(input))
+  handle('git-ui:dismiss-integration', dismissIntegrationInput, (service, input) => service.dismissIntegration
+    ? service.dismissIntegration(input)
+    : Promise.resolve({ ok: false, code: 'unsupported', error: '集成分支弃用服务不可用' }))
   handle('git-ui:stage', (value) => object(value, stageFields), (service, input) => service.stage(input))
   handle('git-ui:unstage', (value) => object(value, stageFields), (service, input) => service.unstage(input))
   handle('git-ui:discard', (value) => object<GitDiscardInput>(value, {
