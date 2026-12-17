@@ -4,7 +4,8 @@ import { extractProtocolAction, FEEDBACK_BOUNDARY_EVENT_TYPE, isThinkingLevel, M
 import { mergeContextUsage, sameContextUsage } from '../shared/context-usage'
 import { isSystemAgent, nextEscalatedThinkingLevel, type TriageAssessInput, type TriageAssessResult } from '../shared/triage'
 import { deriveWorkspaceKeySync, isSubordinateActiveForLeader } from '../shared/team-evolution'
-import { DEFAULT_MAX_COUNCILS_PER_TASK } from '../shared/inner-council'
+import { clampMaxCouncilMembers, DEFAULT_MAX_COUNCILS_PER_TASK } from '../shared/inner-council'
+import { DEFAULT_MAX_BORROWS_PER_TASK, type BorrowCall } from '../shared/borrow'
 import { DEFAULT_CONSULT_CONFIRM_SECONDS, DEFAULT_MAX_CONSULTS_PER_TASK, resolveConsultMode, type ConsultMode } from '../shared/consult'
 import { WORKSPACE_MEMORY_MAX_CREATES_PER_RUN } from '../shared/workspace-memory'
 import { ruleMatchesRole, type EffectiveWorkspaceRule } from '../shared/workspace-rules'
@@ -34,9 +35,10 @@ import { getActiveWorkspaceRules } from './workspace-rules'
 import type { TeamEvolutionService } from './team-evolution'
 import type { InnerCouncilService } from './inner-council'
 import type { ConsultService } from './consult-service'
+import { mergeIssueBorrowedSubordinates, resolveBorrowableAgents, type BorrowService } from './borrow-service'
 import { isOfficeTask } from './agent-sessions'
 import { findHandoffSuccessor, prepareManualTaskStart, repeatsHandoffPhase } from './handoff'
-import { branchExists, branchHead, createWorktreeAtBranch, inspectLargeRepoHint, reclaimWorktree, reopenWorktreeForBranch, reportCopyRelPath, resolveRepositoryRoot, sameWorktreePath, writeReportCopy, type GitRepositoryProbeResult, type LargeRepoHint } from './git'
+import { branchExists, branchHead, commitAllDetailed, createWorktreeAtBranch, inspectLargeRepoHint, reclaimWorktree, reopenWorktreeForBranch, reportCopyRelPath, resolveRepositoryRoot, sameWorktreePath, writeReportCopy, type GitRepositoryProbeResult, type LargeRepoHint } from './git'
 import { capFamilyNotesDelta, countCodepoints } from './execution/feedback-budget'
 import {
   buildFeedbackCopyMarkdown,
@@ -48,6 +50,7 @@ import {
   type RunFeedbackState
 } from './execution/feedback-store'
 import {
+  buildBorrowFeedbackPlan,
   buildConsultFeedbackPlan,
   buildCouncilFeedbackPlan,
   buildInvestigateFeedbackPlan,
@@ -201,6 +204,9 @@ export class TaskRunner {
     maxGlobalClonesPerLeader?: number
     maxWorkspaceClonesPerLeader?: number
     maxCouncilsPerTask?: number
+    maxCouncilMembers?: number
+    borrowEnabled?: boolean
+    maxBorrowsPerTask?: number
     /** 可选：覆盖单 Run 全局回灌总回合数保险上限（默认由 computeMaxFeedbackTurns 计算，供测试/极端场景调参） */
     maxFeedbackTurns?: number
   }
@@ -569,6 +575,17 @@ export class TaskRunner {
       pushTask: (taskId) => this.pushTask(taskId),
       enqueue: (task) => this.enqueue(task),
       getTeam: () => this.getTeam?.() ?? [],
+      getExtraSubordinates: (task, me, baseSubs) => {
+        if (!this.borrowService || task.parentTaskId || task.council || task.consult || task.borrow?.mode === 'readonly' || isOfficeTask(task)) return []
+        const familyId = this.resolveTaskFamilyMeta(task).familyId
+        const issueMembers = this.borrowService.listIssueMembers(familyId, me?.id)
+        if (!issueMembers.length) return []
+        const merged = mergeIssueBorrowedSubordinates(baseSubs, this.getTeam?.() ?? [], issueMembers, {
+          availableBackends: new Set(this.backends.keys())
+        })
+        const baseIds = new Set(baseSubs.map((s) => s.id))
+        return merged.filter((s) => !baseIds.has(s.id))
+      },
       opts: () => ({
         delegateMaxDepth: this.opts().delegateMaxDepth,
         delegateMaxTotalRounds: this.opts().delegateMaxTotalRounds,
@@ -677,6 +694,15 @@ export class TaskRunner {
     }
     // Keep projections in step with every runner lifecycle transition before
     // notifying renderer consumers. The callback is optional for CLI/smoke use.
+    if (task.borrow?.mode === 'edit' && (task.status === 'done' || task.status === 'failed' || task.status === 'cancelled')) {
+      const rec = this.borrowService?.get(task.borrow.borrowId)
+      if (rec && rec.status === 'running') {
+        this.borrowService?.markEditRecordSettled(task.borrow.borrowId, task.status, {
+          ...(task.result ? { response: task.result } : {}),
+          ...(task.error ? { error: task.error } : {})
+        })
+      }
+    }
     this.onTaskChanged?.(task)
     this.ports.send('task:updated', task)
   }
@@ -1130,6 +1156,12 @@ export class TaskRunner {
     this.consultService = service
   }
 
+  private borrowService: BorrowService | null = null
+  /** 编外借调人工审批服务（未分配给自己的团队成员，支持 readonly/edit 双模式 + 人工审批） */
+  attachBorrowService(service: BorrowService) {
+    this.borrowService = service
+  }
+
   /** 供 ConsultService 在创建/续聊咨询记录后记录带 consultId 的时间线协议卡片 */
   recordConsultAction(input: {
     parentTaskId: string
@@ -1287,6 +1319,7 @@ export class TaskRunner {
     const ops: Array<{ label: string; run: Promise<unknown> }> = []
     if (this.consultService) ops.push({ label: 'consultService', run: this.consultService.cancelForParent(taskId, runId) })
     if (this.innerCouncil) ops.push({ label: 'innerCouncil', run: this.innerCouncil.cancelForParent(taskId, runId) })
+    if (this.borrowService) ops.push({ label: 'borrowService', run: this.borrowService.cancelForParent(taskId) })
     if (!ops.length) return
     const results = await Promise.allSettled(ops.map((item) => item.run))
     for (let i = 0; i < results.length; i++) {
@@ -1753,13 +1786,22 @@ export class TaskRunner {
     const isConsult = !!task.consult
     const office = !isCouncil && !isConsult && isOfficeTask(task)
     const isWorker = !!task.parentTaskId
+    const isBorrowReadonly = task.borrow?.mode === 'readonly'
     const isInvestigation = !isCouncil && !isConsult && (task.investigation === true || (!!task.suppressIssue && !!task.parentTaskId))
     const workspaceKey = this.taskWorkspaceKeys.get(task.id) ?? deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir)
-    const subs = (isCouncil || isConsult)
+    const baseSubs = (isCouncil || isConsult || isBorrowReadonly)
       ? []
       : (me?.subordinates ?? [])
         .map((id) => team.find((a) => a.id === id))
         .filter((a): a is AgentLike => !!a && isSubordinateActiveForLeader(me, a, workspaceKey))
+    const canUseIssueBorrows = !!this.borrowService && !isWorker && !office && !isCouncil && !isConsult && !isBorrowReadonly && task.backend !== 'dsh'
+    const issueMembers = canUseIssueBorrows
+      ? this.borrowService!.listIssueMembers(this.resolveTaskFamilyMeta(task).familyId, me?.id)
+      : []
+    const subs = issueMembers.length > 0
+      ? mergeIssueBorrowedSubordinates(baseSubs, team, issueMembers, { availableBackends: new Set(this.backends.keys()) })
+      : baseSubs
+    const extraSubs = subs.filter((s) => s.temporaryForIssue === true)
     const consultMode = resolveConsultMode({
       consultMode: this.opts().consultMode,
       consultEnabled: this.opts().consultEnabled
@@ -1770,7 +1812,7 @@ export class TaskRunner {
     const peers = (me && consultEnabled && !office && !isWorker)
       ? resolveConsultTargets(me, team, { subs, explicitOnly: explicitConsultantsOnly })
       : []
-    const isLeader = !isCouncil && !isConsult && !office && !isInvestigation && task.backend !== 'dsh'
+    const isLeader = !isCouncil && !isConsult && !isBorrowReadonly && !office && !isInvestigation && task.backend !== 'dsh'
       && (subs.length > 0 || (!!task.agentId && (!me || (!!me.role && /队长|领队|captain|leader/i.test(me.role)))))
     const roleKind: HostRoleKind = isCouncil
       ? 'council'
@@ -1778,12 +1820,12 @@ export class TaskRunner {
         ? 'consult'
         : office
         ? 'office'
-        : (subs.length > 0 && !isInvestigation && task.backend !== 'dsh')
+        : (subs.length > 0 && !isInvestigation && !isBorrowReadonly && task.backend !== 'dsh')
           ? 'leader'
           : isWorker
             ? 'worker'
             : 'solo'
-    const workspaceKind: HostWorkspaceKind = (isCouncil || isConsult || me?.sharedWorkspace || isInvestigation)
+    const workspaceKind: HostWorkspaceKind = (isCouncil || isConsult || isBorrowReadonly || me?.sharedWorkspace || isInvestigation)
       ? 'shared-readonly'
       : task.worktree
         ? 'isolated-worktree'
@@ -1812,8 +1854,12 @@ export class TaskRunner {
     const canConsult = !!(this.consultService || this.onConsult) && peers.length > 0
     const hasInvestigation = !!this.onInvestigate && subs.length > 0 && !isInvestigation
     const canConveneCouncil = !!this.innerCouncil && !isWorker && (roleKind === 'leader' || roleKind === 'solo') && task.backend !== 'dsh' && (this.opts().maxCouncilsPerTask ?? DEFAULT_MAX_COUNCILS_PER_TASK) > 0
+    const borrowable = (!!this.borrowService && !isWorker && !office && !isCouncil && !isConsult && (roleKind === 'leader' || roleKind === 'solo') && task.backend !== 'dsh')
+      ? resolveBorrowableAgents(me, team, { workspaceKey, availableBackends: new Set(this.backends.keys()), issueMembers })
+      : []
+    const canBorrow = !!this.borrowService && !isWorker && !office && !isCouncil && !isConsult && (roleKind === 'leader' || roleKind === 'solo') && task.backend !== 'dsh' && this.opts().borrowEnabled !== false && (this.opts().maxBorrowsPerTask ?? DEFAULT_MAX_BORROWS_PER_TASK) > 0 && (borrowable.length > 0 || issueMembers.length > 0)
     const activeRules = (this.taskWorkspaceRules.get(task.id) ?? []).filter((r) => ruleMatchesRole(r.target, roleKind))
-    return { me, framingAgent, team, isCouncil, isConsult, office, isWorker, isInvestigation, isLeader, roleKind, workspaceKind, workspaceKey, consultEnabled, canConsult, hasInvestigation, explicitConsultantsOnly, canConveneCouncil, activeRules, transport, sysMode, subs, peers, canHandoff, canConcludeRelay, familyNotePermission, parents, maxRounds, maxTotalRounds, maxDepth }
+    return { me, framingAgent, team, isCouncil, isConsult, office, isWorker, isInvestigation, isLeader, roleKind, workspaceKind, workspaceKey, consultEnabled, canConsult, hasInvestigation, explicitConsultantsOnly, canConveneCouncil, borrowable, issueMembers, canBorrow, activeRules, transport, sysMode, subs, extraSubs, peers, canHandoff, canConcludeRelay, familyNotePermission, parents, maxRounds, maxTotalRounds, maxDepth }
   }
 
   /**
@@ -1952,6 +1998,8 @@ export class TaskRunner {
       hasTeamEvolution: !!this.teamEvolution,
       hasAskUser: ctx.transport === 'mcp' && backend.supportsResume && (ctx.roleKind === 'leader' || ctx.roleKind === 'solo') && !task.parentTaskId && !isOfficeTask(task) && !task.council && !task.consult,
       hasInnerCouncil: ctx.canConveneCouncil,
+      hasBorrow: ctx.canBorrow,
+      ...(ctx.extraSubs.length ? { extraSubordinates: ctx.extraSubs } : {}),
       userRules: ctx.activeRules,
       includePersona: true,
       largeRepoHint: this.taskLargeRepoHints.get(task.id),
@@ -1963,6 +2011,7 @@ export class TaskRunner {
    *  只讲可行动事实——终态要求、后端续聊能力、会话存活与工作分支元数据，领队据此改派或等待。 */
   private childFollowUpGate(child: Task): { ok: boolean; reason?: string } {
     if (child.investigation || child.suppressIssue) return { ok: false, reason: '只读调查子单不支持追问' }
+    if (child.borrow?.mode === 'readonly' && !child.delegateSourceRunId) return { ok: false, reason: '只读编外借调子单不支持追问' }
     if (child.status === 'cancelled') return { ok: false, reason: '已取消子单保留现场，不支持追问' }
     if (child.status !== 'done' && child.status !== 'failed') return { ok: false, reason: '子单尚未终态（仍在执行中），等结果回灌后再追问' }
     const backend = this.backends.get(child.backend)
@@ -2079,6 +2128,8 @@ export class TaskRunner {
           hasTeamEvolution: !!this.teamEvolution,
           hasAskUser: live.host.transport === 'mcp' && backend.supportsResume && (live.host.roleKind === 'leader' || live.host.roleKind === 'solo') && !live.task.parentTaskId && !isOfficeTask(live.task) && !live.task.council && !live.task.consult,
           hasInnerCouncil: live.host.canConveneCouncil,
+          hasBorrow: live.host.canBorrow,
+          ...(live.host.extraSubs.length ? { extraSubordinates: live.host.extraSubs } : {}),
           userRules: live.host.activeRules,
           includePersona: true,
           largeRepoHint: this.taskLargeRepoHints.get(taskId),
@@ -2117,6 +2168,9 @@ export class TaskRunner {
         const meetingTurn = this.activeMeetingTurns.get(taskId) === true
         const investigateAllowed = !host.office || meetingTurn
         const councilLimit = Math.max(0, this.opts().maxCouncilsPerTask ?? DEFAULT_MAX_COUNCILS_PER_TASK)
+        const councilMaxMembers = clampMaxCouncilMembers(this.opts().maxCouncilMembers)
+        const borrowLimit = Math.max(0, this.opts().maxBorrowsPerTask ?? DEFAULT_MAX_BORROWS_PER_TASK)
+        const borrowUsed = this.borrowService ? this.borrowService.usedCountForParent(taskId) : 0
         const consultLimit = Math.max(0, this.opts().maxConsultsPerTask ?? DEFAULT_MAX_CONSULTS_PER_TASK)
         const consultUsed = this.consultService ? this.consultService.usedRoundsForParent(taskId) : 0
         const activeConsults = this.consultService ? this.consultService.listActiveForParent(taskId) : undefined
@@ -2198,15 +2252,25 @@ export class TaskRunner {
               limit: councilLimit,
               remaining: Math.max(0, councilLimit - councilUsed)
             },
-            availableBackends: [...this.backends.keys()].filter((b) => b.toLowerCase() !== 'dsh'),
-            availableAgentRuntimes: host.team
-              .filter((a) => a.backend.toLowerCase() !== 'dsh' && this.backends.has(a.backend))
-              .map((a) => ({
-                name: a.name,
-                backend: a.backend,
-                ...(a.model ? { model: a.model } : {}),
-                ...(a.role ? { role: a.role } : {})
-              }))
+            innerCouncilMaxMembers: councilMaxMembers
+          } : {}),
+          ...((host.roleKind === 'leader' || host.roleKind === 'solo') && this.borrowService ? {
+            canBorrow: host.canBorrow,
+            borrowBudget: {
+              used: borrowUsed,
+              limit: borrowLimit,
+              remaining: Math.max(0, borrowLimit - borrowUsed)
+            },
+            borrowableAgents: host.borrowable.map((b) => ({
+              name: b.agent.name,
+              backend: b.agent.backend,
+              ...(b.agent.model ? { model: b.agent.model } : {}),
+              ...(b.agent.role ? { role: b.agent.role } : {}),
+              sharedWorkspace: b.agent.sharedWorkspace === true,
+              ...(b.agent.note ? { note: b.agent.note } : {}),
+              ...(b.alreadyConsultant ? { alreadyConsultant: true } : {}),
+              ...(b.alreadyBorrowedMode ? { alreadyBorrowedMode: b.alreadyBorrowedMode } : {})
+            }))
           } : {})
         }
       },
@@ -2863,7 +2927,8 @@ export class TaskRunner {
               parentRunId: claim.runId,
               isParentActive: () => this.isCurrentRun(claim),
               request,
-              maxCouncilsPerTask: this.opts().maxCouncilsPerTask
+              maxCouncilsPerTask: this.opts().maxCouncilsPerTask,
+              maxMembersPerCouncil: this.opts().maxCouncilMembers
             })
             if (res.ok) {
               const c = res.council
@@ -2888,7 +2953,29 @@ export class TaskRunner {
             return res
           }
         }
-      } : {})
+      } : {}),
+      onBorrow: (call, meta) => {
+        if (!this.isCurrentRun(claim)) return
+        // 已是本 Issue 临时队员的免审批复用不发「待人工审批」卡（executeBatch 会直接落已批准留痕）
+        if (meta?.reusedIssueGrant) return
+        const modeLabel = call.mode === 'edit' ? '可改代码' : '只读'
+        const reasonPart = call.reason ? `（${call.reason}）` : ''
+        this.emitProtocolAction(
+          taskId,
+          {
+            kind: 'borrow',
+            to: call.to,
+            mode: call.mode,
+            prompt: call.prompt,
+            ...(call.reason ? { reason: call.reason } : {}),
+            ...(call.sparse ? { sparse: call.sparse } : {}),
+            ...(call.thinking ? { thinking: call.thinking } : {}),
+            status: 'pending_approval'
+          },
+          `🛂 申请编外借调 → ${call.to} [${modeLabel}]${reasonPart}（待人工审批）`,
+          expected
+        )
+      }
     }
   }
 
@@ -2957,16 +3044,19 @@ export class TaskRunner {
     }
 
     const canCouncil = isMcp && !!this.innerCouncil && !isRestrictedHost && !task.parentTaskId
+    const canBorrow = isMcp && !!this.borrowService && !isRestrictedHost && !task.parentTaskId && task.backend !== 'dsh'
     const canInvestigate = !!this.onInvestigate && !task.council && !task.consult && (!isOfficeTask(task) || meetingTurn)
     const canConsult = !!(this.consultService || this.onConsult) && !isRestrictedHost
 
     const investigateLoopCap = Math.max(1, (this.opts().delegateMaxTotalRounds ?? MAX_TOTAL_ROUNDS) + 1)
+    const borrowLoopCap = Math.max(investigateLoopCap, (this.opts().maxBorrowsPerTask ?? DEFAULT_MAX_BORROWS_PER_TASK) + 2)
     const councilLoopCap = Math.max(1, (this.opts().maxCouncilsPerTask ?? DEFAULT_MAX_COUNCILS_PER_TASK) + 1)
     const maxConsultLoopRounds = this.consultService
       ? Math.max(MAX_CONSULT_ROUNDS, (this.opts().maxConsultsPerTask ?? DEFAULT_MAX_CONSULTS_PER_TASK) + 1)
       : MAX_CONSULT_ROUNDS
 
     let investigateTurns = 0
+    let borrowTurns = 0
     let councilTurns = 0
     let consultRounds = 0
     let delegationSession: DelegationSession | null = null
@@ -2982,7 +3072,9 @@ export class TaskRunner {
       const liveTeam = this.getTeam?.() ?? []
       const liveMe = liveTeam.find((a) => a.id === task.agentId)
       const liveSubs = (liveMe?.subordinates ?? []).map((id) => liveTeam.find((a) => a.id === id)).filter((a): a is AgentLike => !!a)
-      if (liveSubs.length > 0 || this.delegateLedger.seenKeyCount(taskId) > 0) return true
+      const hasIssueTempSubs = !!this.borrowService && !task.parentTaskId
+        && this.borrowService.listIssueMembers(this.resolveTaskFamilyMeta(task).familyId, liveMe?.id).length > 0
+      if (liveSubs.length > 0 || hasIssueTempSubs || this.delegateLedger.seenKeyCount(taskId) > 0) return true
       if (!isMcp && task.agentId && (!liveMe || (liveMe.role && /队长|领队|captain|leader/i.test(liveMe.role)))
         && scanTexts.some((text) => text && parseDelegates(text).length > 0)) {
         return true
@@ -3000,6 +3092,17 @@ export class TaskRunner {
         store: this.store,
         runner: this,
         getTeam: () => this.getTeam?.() ?? [],
+      getExtraSubordinates: (task, me, baseSubs) => {
+        if (!this.borrowService || task.parentTaskId || task.council || task.consult || task.borrow?.mode === 'readonly' || isOfficeTask(task)) return []
+        const familyId = this.resolveTaskFamilyMeta(task).familyId
+        const issueMembers = this.borrowService.listIssueMembers(familyId, me?.id)
+        if (!issueMembers.length) return []
+        const merged = mergeIssueBorrowedSubordinates(baseSubs, this.getTeam?.() ?? [], issueMembers, {
+          availableBackends: new Set(this.backends.keys())
+        })
+        const baseIds = new Set(baseSubs.map((s) => s.id))
+        return merged.filter((s) => !baseIds.has(s.id))
+      },
         opts: () => ({
           mode: this.opts().mode,
           notify: this.opts().notify,
@@ -3176,6 +3279,10 @@ export class TaskRunner {
           dropped.push(`只读调查(${runState.actions.investigates.length})`)
           runState.actions.investigates = []
         }
+        if (runState.actions.borrows.length > 0) {
+          dropped.push(`编外借调(${runState.actions.borrows.length})`)
+          runState.actions.borrows = []
+        }
         if (runState.actions.consults.length > 0) {
           dropped.push(`专项咨询(${runState.actions.consults.length})`)
           runState.actions.consults = []
@@ -3199,6 +3306,7 @@ export class TaskRunner {
         return delegationSession.deliverRejections()
       },
       hasPendingInvestigate: () => canInvestigate && investigateTurns < investigateLoopCap && runState.actions.investigates.length > 0,
+      hasPendingBorrow: () => canBorrow && borrowTurns < borrowLoopCap && runState.actions.borrows.length > 0,
       hasPendingConsult: () => canConsult && consultRounds < maxConsultLoopRounds && runState.actions.consults.length > 0,
       hasPendingCouncil: () => canCouncil && councilTurns < councilLoopCap && runState.actions.councils.length > 0,
       runInvestigateStep: async () => {
@@ -3222,6 +3330,33 @@ export class TaskRunner {
           if (!endReason && delegationSession?.hasChildren()) {
             delegationSession.syncTurnFeedback('')
             this.note(taskId, `⚠ 调查结果回灌失败: ${e instanceof Error ? e.message : String(e)}`, expected)
+            return { handled: false, softFailed: true }
+          }
+          throw e
+        }
+      },
+      runBorrowStep: async () => {
+        if (!canBorrow || borrowTurns >= borrowLoopCap) return { handled: false }
+        const calls = runState.actions.borrows.splice(0)
+        if (!calls.length) return { handled: false }
+        try {
+          const outcome = await this.executeBorrowCalls(taskId, session, calls, claim, delegationSession !== null || canDelegateFor([]))
+          if (!this.isCurrentRun(claim)) return { handled: false, abandoned: true }
+          borrowTurns++
+          if (outcome.abandoned) return { handled: false, abandoned: true }
+          if (outcome.recheck) return { handled: false, recheck: true }
+          if (!outcome.handled) return { handled: false }
+          return {
+            handled: true,
+            response: outcome.response ?? '',
+            delegationText: outcome.delegationText ?? '',
+            scanTexts: [outcome.delegationText ?? '', outcome.response ?? '']
+          }
+        } catch (e) {
+          if (!this.isCurrentRun(claim)) return { handled: false, abandoned: true }
+          if (delegationSession?.hasChildren()) {
+            delegationSession.syncTurnFeedback('')
+            this.note(taskId, `⚠ 编外借调回灌失败: ${e instanceof Error ? e.message : String(e)}`, expected)
             return { handled: false, softFailed: true }
           }
           throw e
@@ -3779,6 +3914,285 @@ export class TaskRunner {
     }
     const responseText = delivered.response ?? ''
     return { handled: true, finalText: responseText, scanTexts: [delivered.delegationText ?? '', responseText] }
+  }
+
+  /**
+   * 执行单批编外借调审批与落地：
+   * - 必须经 BorrowService 弹出人工审批条（绝不倒计时自动通过）；
+   * - 批准的 readonly 项并发执行共享只读子单并登记 brw_<n> 回灌；
+   * - 批准的 edit 项走 ChildSpawner 隔离 worktree 建单：
+   *   - 宿主具备 leader 审核通道时纳入 DelegationSession，照常审核 pass/fail 与自动合入；
+   *   - 宿主为 solo（无 submit_review 工具）时在此等待完成、自动提交并按配置合入后回灌报告与 diff 摘录。
+   */
+  private async executeBorrowCalls(
+    taskId: string,
+    session: BackendSession,
+    rawCalls: readonly BorrowCall[],
+    claim: RunClaim,
+    canRouteEditToDelegation: boolean
+  ): Promise<{ handled: boolean; recheck?: boolean; abandoned?: boolean; response?: string; delegationText?: string }> {
+    if (!this.borrowService) return { handled: false }
+    const task = this.store.get(taskId)
+    if (!task) return { handled: false }
+    const expected = runCondition(claim)
+    const runState = this.ensureRunFeedbackState(claim)
+    const workspaceKey = this.taskWorkspaceKeys.get(taskId) ?? deriveWorkspaceKeySync(task.workdir, task.worktree?.repoDir)
+    const limit = this.opts().borrowEnabled === false ? 0 : (this.opts().maxBorrowsPerTask ?? DEFAULT_MAX_BORROWS_PER_TASK)
+
+    const familyId = this.resolveTaskFamilyMeta(task).familyId
+    let batchOutcome: Awaited<ReturnType<BorrowService['executeBatch']>>
+    try {
+      this.suspendForWait(taskId, claim, { reason: 'borrowing', waitingCount: rawCalls.length })
+      batchOutcome = await this.borrowService.executeBatch({
+        parentTaskId: taskId,
+        familyId,
+        parentRunId: claim.runId,
+        calls: rawCalls,
+        workspaceKey,
+        maxBorrowsPerTask: limit,
+        isActive: () => this.isCurrentRun(claim),
+        onStatus: (text) => this.note(taskId, text, expected),
+        onApprovalDecided: (item) => {
+          if (!this.isCurrentRun(claim)) return
+          const modeLabel = item.mode === 'edit' ? '可改代码' : '只读'
+          const grantLabel = item.reusedIssueGrant
+            ? '本 Issue 临时队员 · 免再审批'
+            : item.grant === 'add_subordinate'
+              ? '并加入名下队员'
+              : item.grant === 'add_consultant'
+                ? '本 Issue 临时队员 · 并加入可咨询专员'
+                : '本 Issue 临时队员'
+          this.emitProtocolAction(
+            taskId,
+            {
+              kind: 'borrow',
+              borrowId: item.borrowId,
+              to: item.to,
+              mode: item.mode,
+              prompt: item.prompt,
+              ...(item.reason ? { reason: item.reason } : {}),
+              ...(item.sparse ? { sparse: item.sparse } : {}),
+              ...(item.thinking ? { thinking: item.thinking } : {}),
+              status: item.approved ? 'approved' : 'rejected',
+              ...(item.grant ? { grant: item.grant } : {})
+            },
+            item.approved
+              ? `✅ ${item.reusedIssueGrant ? '复用' : '已批准'}编外借调 → ${item.to} [${modeLabel} · ${grantLabel}]`
+              : `❌ 已拒绝编外借调 → ${item.to} [${modeLabel}]${item.rejectNote ? `：${item.rejectNote}` : ''}`,
+            expected
+          )
+        }
+      })
+    } finally {
+      this.resumeFromWait(taskId, claim)
+    }
+
+    if (!this.isCurrentRun(claim) || batchOutcome.abandoned) {
+      return { handled: false, abandoned: true }
+    }
+
+    const grantNotes: string[] = []
+    const editFailedNotes: string[] = []
+    const delegatedEdits: Array<{ name: string; childId: string; borrowId: string }> = []
+    const soloEditTasks: Array<{ item: (typeof batchOutcome.approvedEdits)[number]; child: Task }> = []
+
+    const formatGrantNote = (
+      name: string,
+      mode: 'readonly' | 'edit',
+      reusedIssueGrant: boolean | undefined,
+      applied?: 'subordinate' | 'consultant',
+      err?: string
+    ) => {
+      if (reusedIssueGrant) return
+      if (applied === 'subordinate') {
+        grantNotes.push(`- 用户已同时将「${name}」正式加入你的名下队员（后续可直接调用 \`agentdeck_dispatch_worker\` / \`agentdeck_investigate\`，无需再次借调）。`)
+      } else if (applied === 'consultant') {
+        grantNotes.push(`- 用户已同时将「${name}」正式加入你的可咨询专员（可直接调用 \`agentdeck_consult_captain\`），且在本 Issue 内已自动成为你的只读临时队员（后续可直接调用 \`agentdeck_investigate\` / \`agentdeck_dispatch_worker\`，无需再次审批）。`)
+      } else if (err) {
+        grantNotes.push(`- 「${name}」已获批成为你在本 Issue 的临时队员（后续本 Issue 内无需再次审批），但同步加入永久编制失败：${err}。`)
+      } else if (mode === 'edit') {
+        grantNotes.push(`- 「${name}」已获批成为你在本 Issue 的临时队员（可改代码 + 只读调查）；后续在本 Issue 内（含阶段接力）可直接通过 \`agentdeck_dispatch_worker\` / \`agentdeck_investigate\` 调用，无需再次审批。`)
+      } else {
+        grantNotes.push(`- 「${name}」已获批成为你在本 Issue 的临时队员（仅限只读）；后续在本 Issue 内（含阶段接力）可直接通过 \`agentdeck_investigate\` 或 \`agentdeck_dispatch_worker\`（自动以共享只读运行）调用，无需再次审批。`)
+      }
+    }
+
+    for (const ro of batchOutcome.readonlyResults) {
+      formatGrantNote(ro.targetName, 'readonly', ro.reusedIssueGrant, ro.grantApplied, ro.grantError)
+    }
+
+    for (const editItem of batchOutcome.approvedEdits) {
+      formatGrantNote(editItem.targetName, 'edit', editItem.reusedIssueGrant, editItem.grantApplied, editItem.grantError)
+      const delegateCall: DelegateCall = {
+        to: editItem.targetName,
+        prompt: editItem.call.prompt,
+        ...(editItem.call.background ? { background: editItem.call.background } : {}),
+        ...(editItem.call.reason ? { reason: editItem.call.reason } : {}),
+        ...(editItem.call.sparse ? { sparse: editItem.call.sparse } : {}),
+        ...(editItem.call.summary ? { summary: true } : {}),
+        ...(editItem.call.thinking ? { thinking: editItem.call.thinking } : {}),
+        ...(editItem.call.invalidThinking ? { invalidThinking: editItem.call.invalidThinking } : {})
+      }
+      const child = await this.childSpawner
+        .spawnDelegateChild(taskId, delegateCall, claim.runId, { allowBorrowedTarget: true, borrow: editItem.meta })
+        .catch((err) => {
+          this.note(taskId, `⚠ 编外改代码借调建单异常（${editItem.targetName}）：${err instanceof Error ? err.message : String(err)}`, expected)
+          return null
+        })
+      if (!this.isCurrentRun(claim)) return { handled: false, abandoned: true }
+      if (!child) {
+        this.borrowService.markEditRecordSettled(editItem.borrowId, 'failed', { error: '建立隔离 worktree 借调子单失败' })
+        editFailedNotes.push(`- 借调「${editItem.targetName}」（可改代码）已获用户批准，但建立隔离 worktree 子单失败，请改由其他方式处理。`)
+        continue
+      }
+      this.borrowService.markEditRecordRunning(editItem.borrowId, child.id)
+      if (canRouteEditToDelegation) {
+        this.registerExternalSpawn(taskId, delegateCall, child, expected)
+        delegatedEdits.push({ name: editItem.targetName, childId: child.id, borrowId: editItem.borrowId })
+      } else {
+        soloEditTasks.push({ item: editItem, child })
+      }
+    }
+
+    // solo 宿主无 submit_review 工具：直接在此等待已批准的 edit 子单完成、自动提交并按配置合入后一并回灌
+    const soloEditReports: FeedbackReport[] = []
+    if (soloEditTasks.length > 0) {
+      try {
+        this.suspendForWait(taskId, claim, { reason: 'borrowing', waitingCount: soloEditTasks.length })
+        const exit = await waitForChildTasks(
+          {
+            ids: () => soloEditTasks.map((s) => s.child.id),
+            get: (id) => this.store.get(id),
+            isSettled: (t) => t.status === 'done' || t.status === 'cancelled' || (t.status === 'failed' && !this.hasPendingRetry(t.id)),
+            active: () => this.isCurrentRun(claim),
+            onHeartbeat: ({ elapsedMs, live }) => {
+              this.note(taskId, `⏳ 仍有 ${live.length} 个改代码借调子单执行中（已等待 ${Math.round(elapsedMs / 1000)}s）…`, expected)
+            }
+          },
+          { pollMs: 300, totalCapMs: waitTotalCapMs(), heartbeatMs: 30_000 }
+        )
+        if (!this.isCurrentRun(claim) || exit === 'inactive') return { handled: false, abandoned: true }
+      } finally {
+        this.resumeFromWait(taskId, claim)
+      }
+
+      const tracker = this.opts().autoMergeToBase === true ? this.getOrCreateMergeTracker(taskId, claim.runId) : null
+      for (const { item, child } of soloEditTasks) {
+        const latest = this.store.get(child.id) ?? child
+        let mergeNote = ''
+        if (latest.status === 'done' && latest.worktree) {
+          await commitAllDetailed(latest.worktree.path, `agentdeck: borrow ${item.targetName}: ${latest.title.slice(0, 60)}`).catch(() => {})
+          if (tracker) {
+            const mergeRes = await mergeChildToBase(this.autoMergePorts(), tracker, {
+              leaderTaskId: taskId,
+              childId: latest.id,
+              seq: 0,
+              expectedLeader: expected,
+              trigger: 'loop_end',
+              isActive: () => this.isCurrentRun(claim)
+            }).catch(() => null)
+            if (mergeRes?.status === 'merged') {
+              mergeNote = `\n\n> 改动已自动合入当前分支 ${mergeRes.targetBranch ?? ''}。`
+            } else if (mergeRes?.status === 'fallback_conflict' || mergeRes?.status === 'fallback_dirty') {
+              mergeNote = `\n\n> 子分支 \`${latest.worktree.branch}\` 已保留（未自动合入主分支：${mergeRes.status}）。`
+            }
+          } else {
+            mergeNote = `\n\n> 改动已保留在隔离分支 \`${latest.worktree.branch}\`。`
+          }
+        }
+        const statBlock = latest.gitStat?.trim() ? `\n\n\`\`\`\n${latest.gitStat.trim()}\n\`\`\`` : ''
+        const body = `${latest.result?.trim() || (latest.error ? `（失败：${latest.error}）` : '（未返回文字内容）')}${statBlock}${mergeNote}`
+        soloEditReports.push(runState.registry.registerBorrowReport({
+          sourceTaskId: latest.id,
+          ...(latest.runId ? { sourceRunId: latest.runId } : {}),
+          borrowId: item.borrowId,
+          title: latest.title,
+          worker: item.targetName,
+          status: latest.status,
+          fullText: body
+        }))
+      }
+    }
+
+    const registeredReports: FeedbackReport[] = [
+      ...batchOutcome.readonlyResults.map((r) => runState.registry.registerBorrowReport({
+        sourceTaskId: r.childTaskId,
+        ...(r.sourceRunId ? { sourceRunId: r.sourceRunId } : {}),
+        borrowId: r.borrowId,
+        title: r.title,
+        worker: r.targetName,
+        status: r.status,
+        fullText: r.fullText,
+        ...(r.copyPath ? { copyPath: r.copyPath } : {}),
+        ...(r.copyAbsPath ? { copyAbsPath: r.copyAbsPath } : {}),
+        ...(r.copyLocation ? { copyLocation: r.copyLocation } : {})
+      })),
+      ...soloEditReports
+    ]
+
+    const noticeSections: string[] = []
+    if (batchOutcome.rejected.length > 0) {
+      noticeSections.push(
+        '【系统·编外借调未批准】\n' +
+        batchOutcome.rejected.map((r) => `- 借调「${r.targetName}」（${r.mode === 'edit' ? '可改代码' : '只读'}）未通过：${r.reason}`).join('\n') +
+        '\n请改由名下现有队员、可咨询专员或自行推进（勿原样重复申请被拒绝的借调）。'
+      )
+    }
+    if (grantNotes.length > 0) {
+      noticeSections.push(`【系统·团队编制已更新】\n${grantNotes.join('\n')}`)
+    }
+    if (editFailedNotes.length > 0) {
+      noticeSections.push(`【系统·借调建单失败】\n${editFailedNotes.join('\n')}`)
+    }
+    if (delegatedEdits.length > 0 && (registeredReports.length > 0 || noticeSections.length > 0)) {
+      noticeSections.push(
+        `【系统·已批准改代码借调在途】\n以下改代码借调子单已获批准并正在隔离 worktree 执行：${delegatedEdits.map((e) => `「${e.name}」`).join('、')}。完成后将照常进入派单回灌供你审核与合入；请勿现在输出最终总结。`
+      )
+    }
+
+    const freshApprovalCount =
+      batchOutcome.readonlyResults.filter((r) => !r.reusedIssueGrant).length +
+      batchOutcome.approvedEdits.filter((e) => !e.reusedIssueGrant).length +
+      batchOutcome.rejected.length
+
+    // 全部都是已批准且成功挂入 DelegationSession 的 edit 子单，且无只读报告/拒绝/失败要立刻告知：
+    // 编制更新直接记入时间线留痕，返回 recheck=true 让 TurnCoordinator 立刻收编并等待 edit 子单完成审核。
+    if (!registeredReports.length && !batchOutcome.rejected.length && !editFailedNotes.length && delegatedEdits.length > 0) {
+      for (const note of grantNotes) this.note(taskId, note.replace(/^- /, '✅ '), expected)
+      runState.budget.borrowCount += freshApprovalCount
+      return { handled: false, recheck: true }
+    }
+    if (!registeredReports.length && !noticeSections.length) {
+      return { handled: false }
+    }
+
+    const boundaryText = registeredReports.length > 0
+      ? '编外借调结果已回灌，等待继续'
+      : batchOutcome.rejected.length > 0
+        ? '编外借调审批未通过，原因已告知领队'
+        : '编外借调状态已回灌，等待继续'
+    const pipeline = this.createFeedbackPipeline(taskId, session, claim)
+    const plan = buildBorrowFeedbackPlan({
+      reports: registeredReports,
+      noticeBlock: noticeSections.join('\n\n'),
+      transport: 'mcp'
+    })
+    const delivered = await pipeline.deliver({
+      channel: 'borrow',
+      boundaryText,
+      reports: registeredReports,
+      ...plan,
+      onAcknowledge: () => {
+        runState.budget.borrowCount += freshApprovalCount
+      }
+    })
+    if (!this.isCurrentRun(claim)) return { handled: false, abandoned: true }
+    if (!delivered.ok) throw new Error(delivered.error || '编外借调回灌回合失败')
+    return {
+      handled: true,
+      response: delivered.response ?? '',
+      delegationText: delivered.delegationText ?? ''
+    }
   }
 
   /** 执行单批 1v1 专项咨询（ConsultService 确认与子单 / 兼容旧 onConsult 钩子）并经统一管线回灌 */
@@ -4576,6 +4990,7 @@ export class TaskRunner {
           canReadParentTask: !!hostCtx.parents,
           hasWorkspaceMemory: !!this.getSharedDir && !!task.workdir.trim(), userRules: hostCtx.activeRules,
           hasInvestigation: hostCtx.hasInvestigation,
+          ...(hostCtx.extraSubs.length ? { extraSubordinates: hostCtx.extraSubs } : {}),
           autoMergeToBase: this.opts().autoMergeToBase === true,
           largeRepoHint: this.taskLargeRepoHints.get(taskId)
         })
@@ -4598,6 +5013,8 @@ export class TaskRunner {
           hasWorkspaceMemory: !!this.getSharedDir && !!task.workdir.trim(),
           hasTeamEvolution: !!this.teamEvolution,
           hasInnerCouncil: hostCtx.canConveneCouncil,
+          hasBorrow: hostCtx.canBorrow,
+          ...(hostCtx.extraSubs.length ? { extraSubordinates: hostCtx.extraSubs } : {}),
           userRules: hostCtx.activeRules,
           includePersona: false,
           largeRepoHint: this.taskLargeRepoHints.get(taskId),
@@ -4614,9 +5031,10 @@ export class TaskRunner {
               workspaceKey: hostCtx.workspaceKey,
               consultEnabled: hostCtx.canConsult,
               explicitConsultantsOnly: hostCtx.explicitConsultantsOnly,
-              hasInvestigation: hostCtx.hasInvestigation
+              hasInvestigation: hostCtx.hasInvestigation,
+              ...(hostCtx.extraSubs.length ? { extraSubordinates: hostCtx.extraSubs } : {})
             })
-          : buildDelegationBlock(me, team, { workspaceKey: hostCtx.workspaceKey, consultEnabled: hostCtx.consultEnabled, explicitConsultantsOnly: hostCtx.explicitConsultantsOnly })
+          : buildDelegationBlock(me, team, { workspaceKey: hostCtx.workspaceKey, consultEnabled: hostCtx.consultEnabled, explicitConsultantsOnly: hostCtx.explicitConsultantsOnly, ...(hostCtx.extraSubs.length ? { extraSubordinates: hostCtx.extraSubs } : {}) })
         if (block) assembled = `${assembled}\n\n${block}`
       }
       // 阶段接力协议（仅支持接力的任务注入，即非子单、非办公室且关联了 Issue）
@@ -6505,6 +6923,8 @@ export class TaskRunner {
       if (task.status !== 'running') continue
       const tag = task.consult
         ? '（专项咨询）'
+        : task.borrow
+          ? '（编外借调）'
         : task.investigation
           ? '（只读调查）'
           : task.parentTaskId

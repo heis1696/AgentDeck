@@ -532,11 +532,19 @@ export interface AgentLike {
   thinkingProtocol?: string
   /** 只读协作标记：true 时派单直接共享领队工作区、不建隔离 worktree（审码/咨询类零建树开销） */
   sharedWorkspace?: boolean
+  /** 可选头像强调色（用于审批条/卡片展示） */
+  color?: string
   note?: string
   derivedFrom?: string
   ownerLeaderId?: string
   workspaceKeys?: string[]
   locked?: boolean
+  /** 运行期临时叠加：true 表示该成员经人工批准成为当前 Issue 内的临时借调队员（非全局永久编制） */
+  temporaryForIssue?: boolean
+  /** 运行期临时叠加：本 Issue 获批的临时借调权限上限（readonly / edit） */
+  borrowMode?: 'readonly' | 'edit'
+  /** 运行期临时叠加：首次批准该临时队员的借调记录 ID */
+  sourceBorrowId?: string
   mutedPrototypes?: string[]
   /** 按需会话级挂载的外部 MCP 服务器名称清单 */
   attachedMcpServers?: string[]
@@ -612,6 +620,8 @@ export interface DelegationContext {
   store: TaskStore
   runner: TaskRunner
   getTeam: () => AgentLike[]
+  /** 可选：解析当前任务所属 Issue 家族下已获批的临时借调队员（含只读上限叠加） */
+  getExtraSubordinates?: (task: Task, me: AgentLike | undefined, baseSubs: AgentLike[]) => AgentLike[]
   opts: () => {
     mode: string; notify: boolean; maxParallel: number
     /** 委派预算（缺省回落到模块常量）：单领队轮数 / 全链轮数 / 层级上限 */
@@ -2135,7 +2145,7 @@ export async function createDelegationSession(
   // 回收归属随之出错（共享目录误回收/自有树漏回收）
   const sharesLeaderWorkspace = (child: Task) => {
     const agent = team.find((candidate) => candidate.id === child.agentId)
-    return agent?.sharedWorkspace === true && !!task.workdir && !!child.workdir
+    return (agent?.sharedWorkspace === true || child.borrow?.mode === 'readonly') && !!task.workdir && !!child.workdir
       && sameWorktreePath(child.workdir, task.workdir)
   }
   const childOwnsWorktree = (child: Task) => !!child.worktree && !!child.workdir
@@ -2144,6 +2154,8 @@ export async function createDelegationSession(
     && sameWorktreePath(child.worktree.path, child.workdir)
   const me = team.find((a) => a.id === task.agentId)
   const subs = (me?.subordinates ?? []).map((id) => team.find((a) => a.id === id)).filter(Boolean) as AgentLike[]
+  const extraSubs = ctx.getExtraSubordinates?.(task, me, subs) ?? []
+  if (extraSubs.length) subs.push(...extraSubs)
 
   const note = (text: string) => {
     if (!active()) return

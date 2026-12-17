@@ -38,6 +38,7 @@ import { deriveWorkspaceKeySync } from '../shared/team-evolution'
 import { AgentRevisionStore, TeamEvolutionService, WorkerReviewStore } from './team-evolution'
 import { InnerCouncilService, InnerCouncilStore } from './inner-council'
 import { ConsultService, ConsultStore } from './consult-service'
+import { BorrowService, BorrowStore } from './borrow-service'
 import { FamilyNoteStore, pruneOrphanFamilyNotes } from './family-notes'
 import { createZcodeBackend } from './backends/zcode'
 import { createClaudeBackend } from './backends/claude'
@@ -92,6 +93,7 @@ let agentSessions!: AgentSessionRegistry
 let meetingController!: MeetingController
 let innerCouncil: InnerCouncilService | null = null
 let consultService: ConsultService | null = null
+let borrowService: BorrowService | null = null
 let familyNoteStore: FamilyNoteStore | null = null
 let sidecarManager: SidecarManager
 let triageBroker: TriageBroker | null = null
@@ -577,7 +579,10 @@ const initMain = async (): Promise<void> => {
       consultEnabled: settings.consultEnabled,
       maxGlobalClonesPerLeader: settings.maxGlobalClonesPerLeader,
       maxWorkspaceClonesPerLeader: settings.maxWorkspaceClonesPerLeader,
-      maxCouncilsPerTask: settings.maxCouncilsPerTask
+      maxCouncilsPerTask: settings.maxCouncilsPerTask,
+      maxCouncilMembers: settings.maxCouncilMembers,
+      borrowEnabled: settings.borrowEnabled,
+      maxBorrowsPerTask: settings.maxBorrowsPerTask
     }), (task) => notifyTaskChanged(task), {
       monitorManager,
       backgroundTaskStore,
@@ -746,6 +751,59 @@ const initMain = async (): Promise<void> => {
     })
     consultService.recover()
     runner.attachConsultService(consultService)
+    const borrowStore = new BorrowStore(app.getPath('userData'))
+    borrowService = new BorrowService({
+      store: borrowStore,
+      taskStore: store,
+      getAgents: () => agents,
+      listBackends: () => [...backends.keys()],
+      createReadonlyTask: (input) => taskService.createTask({
+        title: input.title,
+        prompt: input.prompt,
+        workdir: input.workdir,
+        backend: input.backend,
+        agentId: input.agentId,
+        ...(input.thinking ? { thinking: input.thinking } : {}),
+        ...(input.thinkingSource ? { thinkingSource: input.thinkingSource } : {}),
+        ...(input.thinkingReason ? { thinkingReason: input.thinkingReason } : {}),
+        parentTaskId: input.parentTaskId,
+        ...(input.familyId ? { familyId: input.familyId } : {}),
+        suppressIssue: input.suppressIssue,
+        trigger: input.trigger,
+        unavailableReason: input.unavailableReason,
+        borrow: input.borrow
+      }, 'assignment'),
+      enqueueTask: (task) => runner.enqueue(task),
+      cancelTask: (taskId) => runner.cancel(taskId),
+      hasPendingRetry: (taskId) => runner.hasPendingRetry(taskId),
+      hasUiClient: () => Boolean(mainWindow && !mainWindow.isDestroyed()),
+      grantRelation: async ({ leaderId, targetId, relation }) => {
+        const res = await teamEvolution.grantRelation(leaderId, targetId, relation)
+        return res.ok ? { ok: true } : { ok: false, error: res.error }
+      },
+      persistReportCopy: (input) => runner.persistFeedbackCopy({
+        sourceTaskId: input.sourceTaskId,
+        workdir: input.workdir,
+        readOnlyWorkspace: isReadOnlyParentOf(input.sourceTaskId),
+        markdown: buildFeedbackCopyMarkdown({
+          kind: 'borrow',
+          sourceTaskId: input.sourceTaskId,
+          title: input.title,
+          worker: input.worker,
+          status: input.status,
+          runId: input.runId,
+          groupId: input.borrowId,
+          finishedAt: input.finishedAt,
+          body: input.body
+        })
+      }),
+      onUpdated: (record) => mainWindow?.webContents.send('borrows:updated', record),
+      onDeleted: (borrowId) => mainWindow?.webContents.send('borrows:deleted', borrowId),
+      onApprovalRequest: (batch) => mainWindow?.webContents.send('borrows:approval-request', batch),
+      onApprovalClosed: (batchId) => mainWindow?.webContents.send('borrows:approval-closed', batchId)
+    })
+    borrowService.recover()
+    runner.attachBorrowService(borrowService)
     agentSessions = new AgentSessionRegistry({
       store,
       taskService,
@@ -1331,6 +1389,7 @@ const initMain = async (): Promise<void> => {
       broadcastAgents,
       innerCouncil: innerCouncil ?? undefined,
       consultService: consultService ?? undefined,
+      borrowService: borrowService ?? undefined,
       familyNoteStore: familyNoteStore ?? undefined,
       onFamilyNotesDeleted: (familyId) => mainWindow?.webContents.send('family-notes:deleted', familyId),
       fallbackReportsDir,
@@ -1375,6 +1434,7 @@ const initMain = async (): Promise<void> => {
     onTaskDeleted: (id) => {
       innerCouncil?.deleteForTasks([id])
       consultService?.deleteForTasks([id])
+      borrowService?.deleteForTasks([id])
       mainWindow?.webContents.send('task:deleted', id)
     }
   })
@@ -1422,6 +1482,7 @@ app.on('before-quit', (event) => {
     // 空闲门控挂起的载荷在退出时补应用（§5.1 autoInstallOnAppQuit 语义；翻转指针 + relaunch 已排程）
     if (hotUpdater?.hasStagedPayload()) await hotUpdater.applyStagedOnQuit()
     consultService?.shutdown()
+    borrowService?.broker.cancelAll()
     consultService = null
     innerCouncil?.shutdown()
     innerCouncil = null

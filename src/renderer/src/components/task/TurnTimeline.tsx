@@ -1,6 +1,6 @@
 import { AlertCircle, ArrowDown, Check, ChevronDown, ChevronRight, ChevronUp, Copy, Search, Terminal, Undo2, X, Zap } from 'lucide-react'
 import { Fragment, createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react'
-import { ContinueCard, CouncilCard, DelegateCard, FamilyNoteChip, FollowUpCard, InvestigateCard, Markdown, RelayConclusionCard, ReviewChip, RoundChip, renderStreamingMarkers } from '../Markdown'
+import { BorrowCard, ContinueCard, CouncilCard, DelegateCard, FamilyNoteChip, FollowUpCard, InvestigateCard, Markdown, RelayConclusionCard, ReviewChip, RoundChip, renderStreamingMarkers } from '../Markdown'
 import { BackgroundFileClue } from './BackgroundWaitBanner'
 import { ConsultCard } from './ConsultCard'
 import { ChatResources, ChatText, OpenResource } from '../ChatResources'
@@ -284,6 +284,25 @@ const ProtocolActionCard = memo(function ProtocolActionCard({ action }: { action
           }}
         />
       )
+    case 'borrow': {
+      const borrowChild = action.childTaskId
+        ? childTasks?.find((item) => item.id === action.childTaskId)
+        : action.borrowId
+          ? childTasks?.find((item) => item.borrow?.borrowId === action.borrowId)
+          : undefined
+      return (
+        <BorrowCard
+          to={action.to}
+          mode={action.mode}
+          reason={action.reason}
+          prompt={action.prompt}
+          status={action.status}
+          grant={action.grant}
+          onEnter={borrowChild && onFocusNode ? () => onFocusNode(borrowChild.id) : undefined}
+          onSplit={borrowChild && onPinSplit ? () => onPinSplit(borrowChild.id, borrowChild.title) : undefined}
+        />
+      )
+    }
   }
 })
 
@@ -692,7 +711,7 @@ function turnSearchText(turn: Turn): string {
       const a = item.action
       if (a.kind === 'ask_user') {
         parts.push(a.title ?? '', a.description ?? '', ...a.questions.flatMap((q) => [q.question, ...q.options]))
-      } else if (a.kind === 'delegate' || a.kind === 'consult' || a.kind === 'investigate' || a.kind === 'followup') {
+      } else if (a.kind === 'delegate' || a.kind === 'consult' || a.kind === 'investigate' || a.kind === 'followup' || a.kind === 'borrow') {
         parts.push(a.to, a.reason ?? '', a.prompt)
       } else if (a.kind === 'continue') {
         parts.push(a.start, a.brief)

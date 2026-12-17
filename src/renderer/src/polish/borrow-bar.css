@@ -1,0 +1,444 @@
+/* ============================================================
+   编外借调人工审批条（BorrowConfirmBar）与时间线 BorrowCard 样式
+   挂入 .floating-confirm-stack，与 TriageBar / ConsultConfirmBar 纵向栈排；
+   严格取自 tokens.css，零硬编码色值与裸 px 字号。
+   ============================================================ */
+
+.floating-confirm-stack > .borrow-confirm-bar {
+  position: static;
+  top: auto;
+  right: auto;
+  pointer-events: auto;
+}
+
+.borrow-confirm-bar {
+  position: fixed;
+  top: calc(var(--titlebar-h) + var(--space-3));
+  right: var(--space-4);
+  z-index: 70;
+  width: min(480px, calc(100vw - var(--space-8)));
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--consult-fg);
+  border-radius: var(--radius-md);
+  background: var(--bg-overlay);
+  box-shadow: var(--shadow-panel);
+  color: var(--text);
+  overflow: hidden;
+  animation: consult-bar-in var(--duration-base) var(--ease-out);
+}
+
+.borrow-confirm-bar.has-edit {
+  border-color: color-mix(in srgb, var(--status-queued) 42%, var(--border));
+  border-left: 3px solid var(--status-queued);
+  box-shadow: var(--shadow-panel), 0 0 0 1px var(--status-queued-bg);
+}
+
+.bc-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3);
+}
+
+.bc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.bc-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  flex: 1;
+}
+
+.bc-icon {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-sm);
+  background: var(--consult-soft);
+  color: var(--consult-fg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.borrow-confirm-bar.has-edit .bc-icon {
+  background: var(--tint-amber-bg);
+  color: var(--tint-amber-fg);
+}
+
+.bc-title {
+  font-size: var(--text-label);
+  font-weight: var(--weight-bold);
+  color: var(--text);
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bc-queue-badge {
+  flex: none;
+  padding: 1px var(--space-1);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-raised);
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+}
+
+.bc-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex: none;
+}
+
+.bc-manual-pill {
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  padding: 2px var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--bg-hover);
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.borrow-confirm-bar.has-edit .bc-manual-pill {
+  background: var(--tint-amber-bg);
+  color: var(--tint-amber-fg);
+}
+
+.bc-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: background var(--duration-quick) var(--ease-in-out), color var(--duration-quick) var(--ease-in-out);
+}
+
+.bc-close:hover {
+  background: var(--status-failed-bg);
+  color: var(--status-failed);
+}
+
+.bc-task-source {
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bc-item-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.bc-item {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  padding: var(--space-2) var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  transition: opacity var(--duration-quick) var(--ease-in-out), border-color var(--duration-quick) var(--ease-in-out);
+}
+
+.bc-item.is-edit {
+  border-color: color-mix(in srgb, var(--status-queued) 38%, var(--border));
+}
+
+.bc-item.is-unchecked {
+  opacity: var(--disabled-opacity);
+}
+
+.bc-item-top {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.bc-item-check {
+  accent-color: var(--accent);
+  cursor: pointer;
+  flex: none;
+}
+
+.bc-avatar {
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-xs);
+  color: var(--avatar-ink);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-bold);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.bc-item-name {
+  font-size: var(--text-caption);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+  flex: none;
+}
+
+.bc-item-model {
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+  flex: none;
+}
+
+.bc-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  padding: 1px var(--space-2);
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  margin-left: auto;
+  flex: none;
+}
+
+.bc-mode-badge.is-readonly {
+  background: var(--tint-teal-bg);
+  color: var(--tint-teal-fg);
+  border: 1px solid color-mix(in srgb, var(--tint-teal-fg) 30%, transparent);
+}
+
+.bc-mode-badge.is-edit {
+  background: var(--tint-amber-bg);
+  color: var(--tint-amber-fg);
+  border: 1px solid color-mix(in srgb, var(--status-queued) 45%, transparent);
+}
+
+.bc-item-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+}
+
+.bc-owner-tag {
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-xs);
+  background: var(--bg-raised);
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+}
+
+.bc-upgrade-tag {
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-xs);
+  background: var(--tint-amber-bg);
+  color: var(--tint-amber-fg);
+  font-weight: var(--weight-medium);
+}
+
+.bc-sparse-tag {
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-xs);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-family: var(--font-mono);
+}
+
+.bc-item-reason {
+  color: var(--text-dim);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bc-item-prompt {
+  margin: 0;
+  font-size: var(--text-caption);
+  line-height: var(--leading-tight);
+  color: var(--text-dim);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.bc-item-prompt.is-expanded {
+  display: block;
+  -webkit-line-clamp: unset;
+}
+
+.bc-expand-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--consult-fg);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+}
+
+.bc-expand-btn:hover {
+  text-decoration: underline;
+}
+
+.bc-grant-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-top: var(--space-1);
+  border-top: 1px dashed var(--border);
+}
+
+.bc-grant-label {
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+
+.bc-grant-select {
+  height: 26px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-xs);
+  background: var(--bg-raised);
+  color: var(--text);
+  font-size: var(--text-micro);
+  max-width: 240px;
+}
+
+.bc-grant-select:disabled {
+  opacity: var(--disabled-opacity);
+  cursor: not-allowed;
+}
+
+.bc-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.bc-hint {
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+}
+
+.bc-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-left: auto;
+}
+
+.bc-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  height: 28px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-raised);
+  color: var(--text);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--duration-quick) var(--ease-in-out), border-color var(--duration-quick) var(--ease-in-out);
+}
+
+.bc-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.bc-btn.danger:hover:not(:disabled) {
+  border-color: var(--status-failed);
+  background: var(--status-failed-bg);
+  color: var(--status-failed-fg);
+}
+
+.bc-btn.primary {
+  border-color: var(--consult-border);
+  background: var(--consult-soft);
+  color: var(--consult-fg);
+  font-weight: var(--weight-semibold);
+}
+
+.bc-btn.primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--consult-fg) 20%, transparent);
+}
+
+.borrow-confirm-bar.has-edit .bc-btn.primary {
+  border-color: color-mix(in srgb, var(--status-queued) 48%, transparent);
+  background: var(--tint-amber-bg);
+  color: var(--tint-amber-fg);
+}
+
+.borrow-confirm-bar.has-edit .bc-btn.primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--status-queued) 26%, transparent);
+}
+
+.bc-btn:disabled {
+  opacity: var(--disabled-opacity);
+  cursor: not-allowed;
+}
+
+/* 时间线 BorrowCard 强调色变体 */
+.delegate-card-borrow {
+  border-left: 3px solid var(--tint-teal-fg);
+}
+
+.delegate-card-borrow.is-edit {
+  border-left-color: var(--status-queued);
+}
+
+.delegate-card-borrow.is-rejected {
+  border-left-color: var(--status-failed);
+}
+
+.borrow-card-mode-pill {
+  padding: 1px var(--space-2);
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  background: var(--tint-teal-bg);
+  color: var(--tint-teal-fg);
+}
+
+.delegate-card-borrow.is-edit .borrow-card-mode-pill {
+  background: var(--tint-amber-bg);
+  color: var(--tint-amber-fg);
+}

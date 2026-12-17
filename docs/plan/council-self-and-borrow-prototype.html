@@ -1,0 +1,740 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AgentDeck 视觉原型 · 编外借调审批条 &amp; 脑内会议人数设置</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0b0e;
+      --bg-raised: #111115;
+      --bg-hover: #1b1b22;
+      --bg-inset: #09090c;
+      --bg-overlay: #16161b;
+      --border: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.155);
+      --text: #f3f4f7;
+      --text-dim: #9ca3b3;
+      --text-faint: #6b7282;
+      --accent: #748ffc;
+      --accent-soft: rgba(116, 143, 252, 0.15);
+      --consult-soft: rgba(56, 189, 248, 0.14);
+      --consult-border: rgba(56, 189, 248, 0.32);
+      --consult-fg: #7dd3fc;
+      --tint-teal-bg: rgba(45, 212, 191, 0.16);
+      --tint-teal-fg: #5eead4;
+      --tint-amber-bg: rgba(245, 158, 11, 0.16);
+      --tint-amber-fg: #fcd34d;
+      --status-queued: #f59e0b;
+      --status-queued-bg: rgba(245, 158, 11, 0.14);
+      --status-queued-fg: #fcd34d;
+      --status-done: #34d399;
+      --status-done-bg: rgba(52, 211, 153, 0.13);
+      --status-done-fg: #6ee7b7;
+      --status-failed: #f87171;
+      --status-failed-bg: rgba(248, 113, 113, 0.15);
+      --status-failed-fg: #fca5a5;
+      --violet: #a78bfa;
+      --violet-soft: rgba(167, 139, 250, 0.15);
+      --violet-line: rgba(167, 139, 250, 0.36);
+      --avatar-ink: #ffffff;
+      --shadow-panel: 0 14px 34px rgba(0, 0, 0, 0.46), 0 3px 10px rgba(0, 0, 0, 0.28);
+      --radius-xs: 5px;
+      --radius-sm: 7px;
+      --radius-md: 10px;
+      --radius-pill: 999px;
+      --space-1: 4px;
+      --space-2: 8px;
+      --space-3: 12px;
+      --space-4: 16px;
+      --space-6: 24px;
+      --text-micro: 11px;
+      --text-caption: 12px;
+      --text-label: 13px;
+      --text-body: 14px;
+      --font-ui: 'Segoe UI', 'Microsoft YaHei UI', system-ui, sans-serif;
+      --font-mono: 'Cascadia Code', Consolas, monospace;
+      --disabled-opacity: 0.45;
+    }
+
+    body.light {
+      color-scheme: light;
+      --bg: #f6f7fb;
+      --bg-raised: #ffffff;
+      --bg-hover: #eef1f7;
+      --bg-inset: #f0f2f7;
+      --bg-overlay: #ffffff;
+      --border: rgba(15, 23, 42, 0.1);
+      --border-strong: rgba(15, 23, 42, 0.2);
+      --text: #0f172a;
+      --text-dim: #475569;
+      --text-faint: #64748b;
+      --consult-soft: rgba(2, 132, 199, 0.1);
+      --consult-border: rgba(2, 132, 199, 0.3);
+      --consult-fg: #0369a1;
+      --tint-teal-bg: rgba(13, 148, 136, 0.12);
+      --tint-teal-fg: #0f766e;
+      --tint-amber-bg: rgba(217, 119, 6, 0.13);
+      --tint-amber-fg: #b45309;
+      --status-queued: #d97706;
+      --status-queued-bg: rgba(217, 119, 6, 0.12);
+      --status-queued-fg: #b45309;
+      --status-done: #059669;
+      --status-done-bg: rgba(5, 150, 105, 0.11);
+      --status-done-fg: #047857;
+      --status-failed: #dc2626;
+      --status-failed-bg: rgba(220, 38, 38, 0.1);
+      --status-failed-fg: #b91c1c;
+      --shadow-panel: 0 14px 34px rgba(15, 23, 42, 0.12), 0 3px 10px rgba(15, 23, 42, 0.06);
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: var(--space-6);
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-ui);
+      font-size: var(--text-body);
+      line-height: 1.5;
+    }
+
+    .proto-header {
+      max-width: 1120px;
+      margin: 0 auto var(--space-6);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-4);
+      padding-bottom: var(--space-4);
+      border-bottom: 1px solid var(--border);
+    }
+    .proto-header h1 { margin: 0; font-size: 18px; font-weight: 700; }
+    .proto-header p { margin: 4px 0 0; font-size: var(--text-caption); color: var(--text-dim); }
+    .theme-btn {
+      height: 30px;
+      padding: 0 var(--space-3);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      background: var(--bg-raised);
+      color: var(--text);
+      font-size: var(--text-caption);
+      cursor: pointer;
+    }
+
+    .proto-grid {
+      max-width: 1120px;
+      margin: 0 auto;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+      gap: var(--space-6);
+      align-items: start;
+    }
+    .scene {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-2);
+    }
+    .scene-title {
+      font-size: var(--text-caption);
+      font-weight: 600;
+      color: var(--text-dim);
+      letter-spacing: 0.02em;
+      text-transform: uppercase;
+    }
+
+    /* ======== BorrowConfirmBar 核心视觉基准 ======== */
+    .borrow-confirm-bar {
+      width: min(480px, 100%);
+      border: 1px solid var(--border-strong);
+      border-left: 3px solid var(--consult-fg);
+      border-radius: var(--radius-md);
+      background: var(--bg-overlay);
+      box-shadow: var(--shadow-panel);
+      color: var(--text);
+      overflow: hidden;
+    }
+    .borrow-confirm-bar.has-edit {
+      border-color: rgba(245, 158, 11, 0.36);
+      border-left: 3px solid var(--status-queued);
+      box-shadow: var(--shadow-panel), 0 0 0 1px var(--status-queued-bg);
+    }
+
+    .bc-body {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-2);
+      padding: var(--space-3);
+    }
+    .bc-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-2);
+    }
+    .bc-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: var(--space-2);
+      min-width: 0;
+      flex: 1;
+    }
+    .bc-icon {
+      width: 24px;
+      height: 24px;
+      border-radius: var(--radius-sm);
+      background: var(--consult-soft);
+      color: var(--consult-fg);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: none;
+      font-size: 13px;
+    }
+    .borrow-confirm-bar.has-edit .bc-icon {
+      background: var(--tint-amber-bg);
+      color: var(--tint-amber-fg);
+    }
+    .bc-title {
+      font-size: var(--text-label);
+      font-weight: 700;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .bc-queue-badge {
+      flex: none;
+      padding: 1px 6px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border-strong);
+      background: var(--bg-raised);
+      color: var(--text-dim);
+      font-family: var(--font-mono);
+      font-size: var(--text-micro);
+      font-weight: 600;
+    }
+    .bc-manual-pill {
+      flex: none;
+      padding: 2px 8px;
+      border-radius: var(--radius-pill);
+      background: var(--bg-hover);
+      color: var(--text-dim);
+      font-size: var(--text-micro);
+      font-weight: 600;
+    }
+    .borrow-confirm-bar.has-edit .bc-manual-pill {
+      background: var(--tint-amber-bg);
+      color: var(--tint-amber-fg);
+    }
+    .bc-close {
+      width: 24px;
+      height: 24px;
+      border: 0;
+      border-radius: var(--radius-sm);
+      background: transparent;
+      color: var(--text-dim);
+      cursor: pointer;
+    }
+    .bc-close:hover { background: var(--status-failed-bg); color: var(--status-failed); }
+
+    .bc-task-source {
+      font-size: var(--text-micro);
+      color: var(--text-faint);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .bc-item-list {
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-2);
+      max-height: 320px;
+      overflow-y: auto;
+    }
+    .bc-item {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: var(--bg-inset);
+      padding: var(--space-2) var(--space-3);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .bc-item.is-edit {
+      border-color: rgba(245, 158, 11, 0.34);
+    }
+    .bc-item.is-unchecked { opacity: var(--disabled-opacity); }
+
+    .bc-item-top {
+      display: flex;
+      align-items: center;
+      gap: var(--space-2);
+      flex-wrap: wrap;
+    }
+    .bc-avatar {
+      width: 18px;
+      height: 18px;
+      border-radius: var(--radius-xs);
+      color: var(--avatar-ink);
+      font-size: var(--text-micro);
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: none;
+    }
+    .bc-item-name { font-size: var(--text-caption); font-weight: 600; }
+    .bc-item-model { font-family: var(--font-mono); font-size: var(--text-micro); color: var(--text-faint); }
+
+    .bc-mode-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1px 7px;
+      border-radius: var(--radius-pill);
+      font-size: var(--text-micro);
+      font-weight: 600;
+      margin-left: auto;
+    }
+    .bc-mode-badge.is-readonly {
+      background: var(--tint-teal-bg);
+      color: var(--tint-teal-fg);
+      border: 1px solid rgba(45, 212, 191, 0.3);
+    }
+    .bc-mode-badge.is-edit {
+      background: var(--tint-amber-bg);
+      color: var(--tint-amber-fg);
+      border: 1px solid rgba(245, 158, 11, 0.42);
+    }
+
+    .bc-item-meta {
+      display: flex;
+      align-items: center;
+      gap: var(--space-2);
+      flex-wrap: wrap;
+      font-size: var(--text-micro);
+      color: var(--text-faint);
+    }
+    .bc-owner-tag {
+      padding: 0 6px;
+      border-radius: var(--radius-xs);
+      background: var(--bg-raised);
+      border: 1px solid var(--border);
+      color: var(--text-dim);
+    }
+    .bc-sparse-tag {
+      padding: 0 6px;
+      border-radius: var(--radius-xs);
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-family: var(--font-mono);
+    }
+
+    .bc-item-prompt {
+      margin: 0;
+      font-size: var(--text-caption);
+      line-height: 1.45;
+      color: var(--text-dim);
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      white-space: pre-wrap;
+    }
+    .bc-item-prompt.is-expanded { display: block; -webkit-line-clamp: unset; }
+    .bc-expand-btn {
+      align-self: flex-start;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      color: var(--consult-fg);
+      font-size: var(--text-micro);
+      cursor: pointer;
+    }
+
+    .bc-grant-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-2);
+      padding-top: 4px;
+      border-top: 1px dashed var(--border);
+    }
+    .bc-grant-label { font-size: var(--text-micro); color: var(--text-faint); }
+    .bc-grant-select {
+      height: 24px;
+      padding: 0 8px;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-xs);
+      background: var(--bg-raised);
+      color: var(--text);
+      font-size: var(--text-micro);
+    }
+
+    .bc-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-2);
+      flex-wrap: wrap;
+      padding-top: 2px;
+    }
+    .bc-hint { font-size: var(--text-micro); color: var(--text-faint); }
+    .bc-actions { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; flex-wrap: wrap; }
+    .bc-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 28px;
+      padding: 0 10px;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      background: var(--bg-raised);
+      color: var(--text);
+      font-size: var(--text-caption);
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .bc-btn:hover { background: var(--bg-hover); }
+    .bc-btn.danger:hover { border-color: var(--status-failed); background: var(--status-failed-bg); color: var(--status-failed-fg); }
+    .bc-btn.primary {
+      border-color: var(--consult-border);
+      background: var(--consult-soft);
+      color: var(--consult-fg);
+      font-weight: 600;
+    }
+    .borrow-confirm-bar.has-edit .bc-btn.primary {
+      border-color: rgba(245, 158, 11, 0.45);
+      background: var(--tint-amber-bg);
+      color: var(--tint-amber-fg);
+    }
+
+    /* ======== 设置页预览 ======== */
+    .settings-card {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      background: var(--bg-raised);
+      padding: var(--space-4);
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-3);
+    }
+    .settings-card h3 { margin: 0; font-size: 14px; font-weight: 700; }
+    .setting-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-3);
+      padding: var(--space-2) 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .setting-row:last-child { border-bottom: 0; padding-bottom: 0; }
+    .setting-text strong { display: block; font-size: var(--text-label); font-weight: 600; }
+    .setting-text span { display: block; font-size: var(--text-micro); color: var(--text-dim); margin-top: 2px; }
+    .setting-num {
+      width: 72px;
+      height: 30px;
+      padding: 0 8px;
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      background: var(--bg-inset);
+      color: var(--text);
+      font-family: var(--font-mono);
+      text-align: right;
+    }
+
+    /* ======== 时间线 BorrowCard 预览 ======== */
+    .borrow-timeline-stack { display: flex; flex-direction: column; gap: var(--space-2); }
+    .borrow-card {
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--tint-teal-fg);
+      border-radius: var(--radius-sm);
+      background: var(--bg-raised);
+      padding: 8px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .borrow-card.is-edit { border-left-color: var(--status-queued); }
+    .borrow-card.is-rejected { border-left-color: var(--status-failed); opacity: 0.85; }
+    .borrow-card-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: var(--text-caption);
+    }
+    .borrow-tag {
+      padding: 1px 6px;
+      border-radius: var(--radius-xs);
+      background: var(--tint-teal-bg);
+      color: var(--tint-teal-fg);
+      font-size: var(--text-micro);
+      font-weight: 600;
+    }
+    .borrow-card.is-edit .borrow-tag { background: var(--tint-amber-bg); color: var(--tint-amber-fg); }
+    .borrow-card.is-rejected .borrow-tag { background: var(--status-failed-bg); color: var(--status-failed-fg); }
+    .borrow-status-pill {
+      margin-left: auto;
+      padding: 1px 7px;
+      border-radius: var(--radius-pill);
+      font-size: var(--text-micro);
+      font-weight: 600;
+      background: var(--status-done-bg);
+      color: var(--status-done-fg);
+    }
+    .borrow-card.is-rejected .borrow-status-pill { background: var(--status-failed-bg); color: var(--status-failed-fg); }
+    .borrow-card-excerpt { font-size: var(--text-caption); color: var(--text-dim); }
+  </style>
+</head>
+<body>
+  <header class="proto-header">
+    <div>
+      <h1>编外借调审批条（BorrowConfirmBar）&amp; 脑内会议人数设置 · 视觉基准原型</h1>
+      <p>与 ConsultConfirmBar 同栈挂入右上角 .floating-confirm-stack；纯人工审批、零倒计时自动放行；醒目区分只读与可改代码权限等级。</p>
+    </div>
+    <button class="theme-btn" id="themeToggle" type="button">切换浅色 / 暗色</button>
+  </header>
+
+  <main class="proto-grid">
+    <!-- 场景 1：单条只读审批 -->
+    <section class="scene">
+      <div class="scene-title">场景 1 · 单条只读借调（低风险 · 青蓝徽标）</div>
+      <div class="borrow-confirm-bar">
+        <div class="bc-body">
+          <div class="bc-head">
+            <div class="bc-title-wrap">
+              <span class="bc-icon">🛂</span>
+              <span class="bc-title">N基米 申请借调 审码判官</span>
+            </div>
+            <span class="bc-manual-pill">需人工审批</span>
+            <button class="bc-close" type="button" title="拒绝（Esc）">✕</button>
+          </div>
+          <div class="bc-task-source">来源任务：统一监测器 M2 交权收口与五项验收门复核</div>
+          <div class="bc-item-list">
+            <div class="bc-item">
+              <div class="bc-item-top">
+                <span class="bc-avatar" style="background:#38bdf8">审</span>
+                <strong class="bc-item-name">审码判官</strong>
+                <span class="bc-item-model">codex / gpt-6.2-sol</span>
+                <span class="bc-mode-badge is-readonly">🔒 只读 · 不改文件</span>
+              </div>
+              <div class="bc-item-meta">
+                <span class="bc-owner-tag">编外成员 · 未分配给 N基米</span>
+                <span>原因：需要异构模型做 M2 五项强制验收门独立红队审码</span>
+              </div>
+              <p class="bc-item-prompt" data-expandable>请以最严格的红队代码审查标准，逐行核查 M2 改动的 13 个文件，对照 docs/plan/unified-monitor.md §13 逐门给出通过/不通过裁决与反例路径。</p>
+              <button class="bc-expand-btn" type="button" onclick="togglePrompt(this)">展开完整指令 ▾</button>
+              <div class="bc-grant-row">
+                <span class="bc-grant-label">批准后权限效力</span>
+                <select class="bc-grant-select">
+                  <option value="once">仅本次借调（不改团队编制）</option>
+                  <option value="add_consultant">批准并加为「可咨询专员」</option>
+                  <option value="add_subordinate">批准并加为「名下队员」</option>
+                </select>
+              </div>
+            </div>
+          </div>
+          <div class="bc-foot">
+            <span class="bc-hint">不会自动放行，点击批准后才启动只读会话</span>
+            <div class="bc-actions">
+              <button class="bc-btn danger" type="button">拒绝</button>
+              <button class="bc-btn primary" type="button">✓ 批准借调</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 场景 2：单条可改代码审批 -->
+    <section class="scene">
+      <div class="scene-title">场景 2 · 单条可改代码借调（高风险 · 琥珀警戒边）</div>
+      <div class="borrow-confirm-bar has-edit">
+        <div class="bc-body">
+          <div class="bc-head">
+            <div class="bc-title-wrap">
+              <span class="bc-icon">⚠</span>
+              <span class="bc-title">N基米 申请借调 监测器内核工程师</span>
+            </div>
+            <span class="bc-manual-pill">含改代码权限</span>
+            <button class="bc-close" type="button" title="拒绝（Esc）">✕</button>
+          </div>
+          <div class="bc-task-source">来源任务：统一监测器 M3 事件投影与并发不变量回归</div>
+          <div class="bc-item-list">
+            <div class="bc-item is-edit">
+              <div class="bc-item-top">
+                <span class="bc-avatar" style="background:#f59e0b">监</span>
+                <strong class="bc-item-name">监测器内核工程师</strong>
+                <span class="bc-item-model">codex / gpt-6.1-terra</span>
+                <span class="bc-mode-badge is-edit">✏ 可改代码 · 隔离 worktree</span>
+              </div>
+              <div class="bc-item-meta">
+                <span class="bc-owner-tag">编外成员 · 归属 嘎啦玛</span>
+                <span class="bc-sparse-tag">sparse: src/main/execution, scripts</span>
+              </div>
+              <p class="bc-item-prompt" data-expandable>在隔离 worktree 中补齐 MonitorManager 的 M3 投影事件接口与 5 项源码变异红证，跑通 smoke:monitor-invariants 后提交审核。</p>
+              <button class="bc-expand-btn" type="button" onclick="togglePrompt(this)">展开完整指令 ▾</button>
+              <div class="bc-grant-row">
+                <span class="bc-grant-label">批准后权限效力</span>
+                <select class="bc-grant-select">
+                  <option value="once">仅本次借调（完成后经领队审核合入）</option>
+                  <option value="add_subordinate">批准并正式加为「名下队员」</option>
+                </select>
+              </div>
+            </div>
+          </div>
+          <div class="bc-foot">
+            <span class="bc-hint">批准后将在隔离 worktree 执行改动并纳入审核合入</span>
+            <div class="bc-actions">
+              <button class="bc-btn danger" type="button">拒绝</button>
+              <button class="bc-btn primary" type="button">✓ 批准改代码借调</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 场景 3：同回合多条混合批次 -->
+    <section class="scene">
+      <div class="scene-title">场景 3 · 多条混合批次（1 只读 + 1 改代码 · 独立勾选与效力）</div>
+      <div class="borrow-confirm-bar has-edit">
+        <div class="bc-body">
+          <div class="bc-head">
+            <div class="bc-title-wrap">
+              <span class="bc-icon">⚠</span>
+              <span class="bc-title">N基米 申请借调 2 位编外成员</span>
+              <span class="bc-queue-badge">+1</span>
+            </div>
+            <span class="bc-manual-pill">含改代码权限</span>
+            <button class="bc-close" type="button" title="全部拒绝（Esc）">✕</button>
+          </div>
+          <div class="bc-item-list">
+            <div class="bc-item">
+              <div class="bc-item-top">
+                <input type="checkbox" checked />
+                <span class="bc-avatar" style="background:#38bdf8">审</span>
+                <strong class="bc-item-name">审码判官</strong>
+                <span class="bc-item-model">codex</span>
+                <span class="bc-mode-badge is-readonly">🔒 只读</span>
+              </div>
+              <p class="bc-item-prompt">核查回灌管线边界并给出只读审码报告。</p>
+              <div class="bc-grant-row">
+                <span class="bc-grant-label">效力</span>
+                <select class="bc-grant-select">
+                  <option value="once">仅本次</option>
+                  <option value="add_consultant">加为顾问</option>
+                  <option value="add_subordinate">加为队员</option>
+                </select>
+              </div>
+            </div>
+            <div class="bc-item is-edit">
+              <div class="bc-item-top">
+                <input type="checkbox" checked />
+                <span class="bc-avatar" style="background:#f59e0b">确</span>
+                <strong class="bc-item-name">确定性测试夹具工程师</strong>
+                <span class="bc-item-model">codex</span>
+                <span class="bc-mode-badge is-edit">✏ 可改代码 · worktree</span>
+              </div>
+              <p class="bc-item-prompt">在独立 worktree 中补齐故障差分脚本。</p>
+              <div class="bc-grant-row">
+                <span class="bc-grant-label">效力</span>
+                <select class="bc-grant-select">
+                  <option value="once">仅本次</option>
+                  <option value="add_subordinate">加为队员</option>
+                </select>
+              </div>
+            </div>
+          </div>
+          <div class="bc-foot">
+            <span class="bc-hint">未勾选的条目将按拒绝回灌给领队</span>
+            <div class="bc-actions">
+              <button class="bc-btn danger" type="button">全部拒绝</button>
+              <button class="bc-btn primary" type="button">✓ 确认审批 (2)</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 场景 4 & 5：设置页新增项 + 时间线 BorrowCard -->
+    <section class="scene">
+      <div class="scene-title">场景 4 · 设置页新增控件 &amp; 时间线借调卡三态</div>
+      <div class="settings-card">
+        <h3>委派预算（增量预览）</h3>
+        <div class="setting-row">
+          <div class="setting-text">
+            <strong>单任务脑内会议次数上限</strong>
+            <span>单个任务内最多发起几场自己分身脑内会议（0 = 禁用，默认 3）</span>
+          </div>
+          <input class="setting-num" type="number" min="0" max="10" value="3" />
+        </div>
+        <div class="setting-row">
+          <div class="setting-text">
+            <strong>单场脑内会议分身人数上限</strong>
+            <span>单场脑内会议最多可分裂几位自己的分身参会（不限最少人数，默认 4，范围 1–10）</span>
+          </div>
+          <input class="setting-num" type="number" min="1" max="10" value="4" />
+        </div>
+        <div class="setting-row">
+          <div class="setting-text">
+            <strong>允许编外借调审批</strong>
+            <span>允许领队申请借用未分配给自己的团队成员，每次必须由你人工审批放行</span>
+          </div>
+          <input type="checkbox" checked />
+        </div>
+        <div class="setting-row">
+          <div class="setting-text">
+            <strong>单任务编外借调上限</strong>
+            <span>单个任务内最多可提交几次编外借调审批（0 = 禁用，默认 3）</span>
+          </div>
+          <input class="setting-num" type="number" min="0" max="10" value="3" />
+        </div>
+      </div>
+
+      <div class="borrow-timeline-stack" style="margin-top: 8px;">
+        <div class="borrow-card">
+          <div class="borrow-card-head">
+            <span class="borrow-tag">借调 · 只读</span>
+            <strong>审码判官</strong>
+            <span style="color:var(--text-dim)">· M2 五门红队复核</span>
+            <span class="borrow-status-pill">已批准（仅本次）</span>
+          </div>
+          <div class="borrow-card-excerpt">逐行核查 M2 改动的 13 个文件并给出五门放行裁决。</div>
+        </div>
+        <div class="borrow-card is-edit">
+          <div class="borrow-card-head">
+            <span class="borrow-tag">借调 · 可改代码</span>
+            <strong>监测器内核工程师</strong>
+            <span style="color:var(--text-dim)">· 补齐 M3 投影变异测试</span>
+            <span class="borrow-status-pill">已批准并加入名下队员</span>
+          </div>
+          <div class="borrow-card-excerpt">隔离 worktree 修改 src/main/execution 与 scripts 回归脚本。</div>
+        </div>
+        <div class="borrow-card is-rejected">
+          <div class="borrow-card-head">
+            <span class="borrow-tag">借调 · 已拒绝</span>
+            <strong>确定性测试夹具工程师</strong>
+            <span style="color:var(--text-dim)">· 改写全局构建脚本</span>
+            <span class="borrow-status-pill">用户已拒绝</span>
+          </div>
+          <div class="borrow-card-excerpt">审批未通过，未启动子任务，已回灌领队改由自有队员处理。</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    document.getElementById('themeToggle').addEventListener('click', () => {
+      document.body.classList.toggle('light');
+    });
+    function togglePrompt(btn) {
+      const p = btn.previousElementSibling;
+      const expanded = p.classList.toggle('is-expanded');
+      btn.textContent = expanded ? '收起指令 ▴' : '展开完整指令 ▾';
+    }
+  </script>
+</body>
+</html>

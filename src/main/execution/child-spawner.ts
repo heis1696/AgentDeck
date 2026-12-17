@@ -9,7 +9,8 @@
 //   I4.3 互斥键 = `delegate:sha256(taskId, expectedRunId, to, prompt)`，与落盘 dedupeKey 同格式；
 //   I4.4 dispatchHold 三步 = 登记 holding → setWorktreeOwner 磁盘绑定 → updateIf(出生身份+holding) 翻面 → 入队前复核；
 //   closeSpawnedChild 条件撤销/让位 = updateIf 落空给具名让位拒单并返回 claimed ?? null。
-import type { Task, TaskEvent, ThinkingLevel, ThinkingSource, WorktreeInfo } from '../../shared/types'
+import type { Task, TaskBorrowMeta, TaskEvent, ThinkingLevel, ThinkingSource, WorktreeInfo } from '../../shared/types'
+import { isSystemAgent } from '../../shared/triage'
 import type { TaskExpectation, TaskStore } from '../store'
 import { parseSparseAttr, sanitizeChildPrompt, MAX_DEPTH, MAX_TOTAL_ROUNDS, type AgentLike, type DelegateCall, type InvestigateCall } from '../delegate'
 import { deriveWorkspaceKeySync, isSubordinateActiveForLeader } from '../../shared/team-evolution'
@@ -43,6 +44,7 @@ export interface ChildTaskCreator {
     worktree?: WorktreeInfo
     dispatchHold?: boolean
     suppressIssue?: boolean
+    borrow?: TaskBorrowMeta
     investigation?: boolean
     trigger?: import('../../shared/types').RunTrigger
   }): Task
@@ -77,6 +79,8 @@ export interface ChildSpawnerPorts {
   readonly enqueue: (task: Task) => void
   /** 队伍提供者（agent 身份与委派名单） */
   readonly getTeam: () => AgentLike[]
+  /** 可选：解析当前任务所属 Issue 家族下已获批的临时借调队员（含只读上限叠加） */
+  readonly getExtraSubordinates?: (task: Task, me: AgentLike | undefined, baseSubs: AgentLike[]) => AgentLike[]
   /** 委派预算与咨询开关窄面（缺省回落 MAX_DEPTH / MAX_TOTAL_ROUNDS / consultEnabled 默认开） */
   readonly opts: () => { delegateMaxDepth?: number; delegateMaxTotalRounds?: number; consultEnabled?: boolean }
   /** 建单通道（主进程 TaskService；惰性读取——attachTaskCreator 在 runner 构造之后才挂接） */
@@ -234,13 +238,18 @@ export class ChildSpawner {
    * 目标解析、防环、层级闸、轮数预算闸都在互斥体内（两条建单路径同一套护栏）；
    * 回灌不在本方法（仍归委派循环回合末处理）。返回 null = 被护栏拒绝（原因已留痕事件）。
    */
-  spawnDelegateChild(taskId: string, call: DelegateCall, expectedRunId = this.store.get(taskId)?.runId): Promise<Task | null> {
-    const mutexKey = expectedRunId
+  spawnDelegateChild(
+    taskId: string,
+    call: DelegateCall,
+    expectedRunId = this.store.get(taskId)?.runId,
+    opts?: { allowBorrowedTarget?: boolean; borrow?: TaskBorrowMeta }
+  ): Promise<Task | null> {
+    const mutexKey = opts?.borrow ? `borrow:${opts.borrow.borrowId}` : expectedRunId
       ? `delegate:${createHash('sha256').update(JSON.stringify([taskId, expectedRunId, call.to, call.prompt])).digest('hex')}`
       : `${taskId}\n${call.to}\n${call.prompt}`
     const inFlight = this.ledger.spawnInFlightOf(mutexKey)
     if (inFlight) return inFlight
-    const execution = this.spawnDelegateChildExclusive(taskId, call, expectedRunId)
+    const execution = this.spawnDelegateChildExclusive(taskId, call, expectedRunId, opts)
     this.ledger.registerSpawnInFlight(mutexKey, execution)
     // 结算即撤登记（后续同键调用改走既有落盘查册短路）；登记副本自身吞掉
     // rejection 防 unhandledRejection，结果仍原样返回给调用方（两条调用路径
@@ -251,7 +260,12 @@ export class ChildSpawner {
     return execution
   }
 
-  private async spawnDelegateChildExclusive(taskId: string, call: DelegateCall, expectedRunId: string | undefined): Promise<Task | null> {
+  private async spawnDelegateChildExclusive(
+    taskId: string,
+    call: DelegateCall,
+    expectedRunId: string | undefined,
+    opts?: { allowBorrowedTarget?: boolean; borrow?: TaskBorrowMeta }
+  ): Promise<Task | null> {
     const task = this.store.get(taskId)
     if (!task) return null
     if (!this.enforceMeetingGuard(task)) return null
@@ -272,9 +286,17 @@ export class ChildSpawner {
     const subs = (me?.subordinates ?? [])
       .map((id) => team.find((a) => a.id === id))
       .filter((a): a is AgentLike => !!a && isSubordinateActiveForLeader(me, a, workspaceKey))
-    const target =
+    const extraSubs = this.ports.getExtraSubordinates?.(task, me, subs) ?? []
+    if (extraSubs.length) subs.push(...extraSubs)
+    let target =
       subs.find((a) => a.name.toLowerCase() === call.to.toLowerCase()) ??
       subs.find((a) => a.backend.toLowerCase() === call.to.toLowerCase())
+    if (!target && opts?.allowBorrowedTarget) {
+      const borrowPool = team.filter((a) => a.id !== me?.id && !isSystemAgent(a))
+      target =
+        (opts.borrow?.targetAgentId ? borrowPool.find((a) => a.id === opts.borrow!.targetAgentId) : undefined) ??
+        borrowPool.find((a) => a.name.toLowerCase() === call.to.toLowerCase())
+    }
     if (!target) {
       // 名单回填 + 队长提示：模型常把「可咨询的队长」当成可派单对象，说清有效名单它才改派得动
       const rosterText = subs.map((a) => `${a.name}（${a.backend}）`).join('、') || '当前为空'
@@ -312,7 +334,9 @@ export class ChildSpawner {
       this.recordDelegateRejection(taskId, `to="${call.to}"：全链委派轮数预算已耗尽；不要原样重派`, { to: call.to, prompt: call.prompt })
       return null
     }
-    const dedupeKey = expectedRunId ? `delegate:${createHash('sha256').update(JSON.stringify([taskId, expectedRunId, call.to, call.prompt])).digest('hex')}` : undefined
+    const dedupeKey = opts?.borrow
+      ? `borrow:${opts.borrow.borrowId}`
+      : expectedRunId ? `delegate:${createHash('sha256').update(JSON.stringify([taskId, expectedRunId, call.to, call.prompt])).digest('hex')}` : undefined
     const alreadyCreated = dedupeKey && this.store.list().find((candidate) => candidate.dedupeKey === dedupeKey && candidate.parentTaskId === taskId)
     if (alreadyCreated) {
       // 撤键重试命中已落盘的子单（复核③）：前次建单可能在翻面之前中断（创建器落盘后抛 /
@@ -619,6 +643,15 @@ export class ChildSpawner {
     if (call.invalidThinking) {
       guardedNote(`⚠ thinking 属性值无效（${call.invalidThinking}），仅接受 off/low/medium/high/max，已按队员默认处理`)
     }
+    const effectiveBorrow: TaskBorrowMeta | undefined = opts?.borrow ?? (target.temporaryForIssue ? {
+      borrowId: target.sourceBorrowId || `brw_issue_${target.id}`,
+      parentTaskId: taskId,
+      mode: target.borrowMode ?? (target.sharedWorkspace ? 'readonly' : 'edit'),
+      targetAgentId: target.id,
+      targetName: target.name,
+      ...(me?.name ? { sourceAgentName: me.name } : {}),
+      grant: 'once'
+    } : undefined)
     const childInput = {
       title,
       prompt: childPrompt,
@@ -635,6 +668,7 @@ export class ChildSpawner {
       ...(dedupeKey ? { dedupeKey, delegateSourceRunId: expectedRunId } : {}),
       ...(unavailableReason ? { unavailableReason } : {}),
       ...(worktree ? { worktree } : {}),
+      ...(effectiveBorrow ? { borrow: effectiveBorrow } : {}),
       // 建单门禁：子单自创建起对调度器不可见（holding），归属绑定+登记核实三步全过才翻面入队
       dispatchHold: true
     }
@@ -686,6 +720,7 @@ export class ChildSpawner {
     // 翻面同时绑定 worktree 元数据与释放 holding（同一个原子提交，无中间可领取态）
     const persisted = this.store.updateIf(child.id, { status: 'queued', runId: child.runId, executionOwner: child.executionOwner, dispatchHold: true }, {
       ...(worktree ? { worktree } : {}),
+      ...(effectiveBorrow ? { borrow: effectiveBorrow } : {}),
       dispatchHold: undefined
     })
     if (!persisted) {
@@ -791,7 +826,9 @@ export class ChildSpawner {
     const team = this.getTeam?.() ?? []
     const me = team.find((agent) => agent.id === task.agentId)
     const subs = (me?.subordinates ?? []).map((id) => team.find((agent) => agent.id === id)).filter(Boolean) as AgentLike[]
-    const target = subs.find((agent) => agent.name.toLowerCase() === call.to.toLowerCase())
+    const extraSubs = this.ports.getExtraSubordinates?.(task, me, subs) ?? []
+    if (extraSubs.length) subs.push(...extraSubs)
+    let target = subs.find((agent) => agent.name.toLowerCase() === call.to.toLowerCase())
       ?? subs.find((agent) => agent.backend.toLowerCase() === call.to.toLowerCase())
     if (!target) { this.note(taskId, `⚠ 未找到可调查队员 "${call.to}"，跳过`, expected); return null }
     const { inherited } = this.ports.ancestorBudget(taskId)
@@ -807,7 +844,7 @@ export class ChildSpawner {
     const baseTitle = `${target.name}: 调查 ${call.prompt.slice(0, 40).replace(/\n/g, ' ')}`
     const siblings = this.store.list().filter((t) => t.parentTaskId === taskId)
     const title = siblings.some((s) => s.title === baseTitle) ? `${baseTitle} #${workerIndex}` : baseTitle
-    const childInput = {
+const childInput = {
       title,
       prompt: buildChildPrompt(investigationTaskPrompt(call.prompt)),
       workdir: task.workdir,

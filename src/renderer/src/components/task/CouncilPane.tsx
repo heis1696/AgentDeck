@@ -303,7 +303,7 @@ export function CouncilPane({ councilId, taskId, tasks, onOpen, dockRootId, vari
                         <span className={`dot dot-${dotKind}`} aria-hidden="true" />
                         <strong>{member.name}</strong>
                         <span className="council-backend-badge">{member.backend}{member.model ? ` · ${member.model}` : ''}</span>
-                        {member.sourceAgentName && <span className="council-source-tag">借用 {member.sourceAgentName}</span>}
+                        {member.sourceAgentName && member.sourceAgentName !== council.leaderName && <span className="council-source-tag">借用 {member.sourceAgentName}</span>}
                         <span className="council-member-state">{MEMBER_STATUS_LABEL[member.status]}</span>
                         <button
                           type="button"

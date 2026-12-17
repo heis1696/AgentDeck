@@ -8,6 +8,12 @@ import {
   resolveConsultMode,
   type ConsultMode
 } from '../../../shared/consult'
+import {
+  DEFAULT_INNER_COUNCIL_MAX_MEMBERS,
+  INNER_COUNCIL_MAX_MEMBERS_MAX,
+  INNER_COUNCIL_MAX_MEMBERS_MIN
+} from '../../../shared/inner-council'
+import { DEFAULT_MAX_BORROWS_PER_TASK, MAX_BORROWS_PER_TASK_LIMIT } from '../../../shared/borrow'
 import { bridge, useSettings, worktreesInspect, worktreesPrune, type WorktreeInspectReport } from '../api'
 import { FolderCog, FolderOpen, LoaderCircle, PlugZap, RefreshCw, Save, Settings } from 'lucide-react'
 import { Menu, type MenuItem } from '../ui/Menu'
@@ -442,8 +448,33 @@ function AdvancedSection() {
         <TuningNumber
           label="单任务脑内会议次数上限" min={0} max={10}
           value={num(settings.maxCouncilsPerTask, 3)}
-          hint="单个任务内领队最多可发起几场可见脑内会议（0 = 禁用，默认 3）"
+          hint="单个任务内最多可发起几场自己分身脑内会议（0 = 禁用，默认 3）"
           onCommit={(v) => save({ maxCouncilsPerTask: v })}
+        />
+        <TuningNumber
+          label="单场脑内会议分身人数上限"
+          min={INNER_COUNCIL_MAX_MEMBERS_MIN}
+          max={INNER_COUNCIL_MAX_MEMBERS_MAX}
+          value={num(settings.maxCouncilMembers, DEFAULT_INNER_COUNCIL_MAX_MEMBERS)}
+          hint={`单场脑内会议最多可分裂几位自己的分身参会（不限最少人数，默认 ${DEFAULT_INNER_COUNCIL_MAX_MEMBERS}，范围 ${INNER_COUNCIL_MAX_MEMBERS_MIN}–${INNER_COUNCIL_MAX_MEMBERS_MAX}）`}
+          onCommit={(v) => save({ maxCouncilMembers: v })}
+        />
+        <label className="field row-field toggle-field">
+          <input
+            type="checkbox"
+            checked={settings.borrowEnabled !== false}
+            onChange={(e) => save({ borrowEnabled: e.target.checked })}
+          />
+          <span>允许领队申请借用编外队员（首次借调须人工审批放行，绝不自动通过；批准后在本 Issue 内成为临时队员免再审批，支持只读与隔离 worktree 改代码双模式）</span>
+        </label>
+        <TuningNumber
+          label="单任务编外借调次数上限"
+          min={0}
+          max={MAX_BORROWS_PER_TASK_LIMIT}
+          value={num(settings.maxBorrowsPerTask, DEFAULT_MAX_BORROWS_PER_TASK)}
+          disabled={settings.borrowEnabled === false}
+          hint={`单个任务内最多可提交几次新增编外借调审批（0 = 禁用，默认 ${DEFAULT_MAX_BORROWS_PER_TASK} 次；复用已批准的本 Issue 临时队员不扣次数）`}
+          onCommit={(v) => save({ maxBorrowsPerTask: v })}
         />
         <label className="field row-field toggle-field">
           <input

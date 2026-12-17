@@ -7,10 +7,10 @@ import { randomBytes } from 'node:crypto'
 import { isThinkingLevel, type Task, type TaskEvent, type ThinkingLevel, type ThinkingSource } from '../shared/types'
 import { resolveFamilyId } from '../shared/family'
 import {
+  clampMaxCouncilMembers,
   DEFAULT_MAX_COUNCILS_PER_TASK,
   INNER_COUNCIL_CONTEXT_MAX_CHARS,
   INNER_COUNCIL_DEFAULT_ROUNDS,
-  INNER_COUNCIL_MAX_MEMBERS,
   INNER_COUNCIL_MAX_ROUNDS,
   INNER_COUNCIL_MEMBER_NAME_MAX_CHARS,
   INNER_COUNCIL_MEMBER_PROMPT_MAX_CHARS,
@@ -19,6 +19,7 @@ import {
   INNER_COUNCIL_STORED_CAP,
   INNER_COUNCIL_TOPIC_MAX_CHARS,
   sanitizeCouncilText,
+  type InnerCouncilMemberInput,
   type InnerCouncilMemberRecord,
   type InnerCouncilRecord,
   type InnerCouncilRequest,
@@ -106,7 +107,7 @@ export interface InnerCouncilServicePorts {
 
 export type StartCouncilOutcome =
   | { ok: true; council: InnerCouncilRecord }
-  | { ok: false; error: string; validAgents?: string[]; validBackends?: string[] }
+  | { ok: false; error: string; maxMembers?: number }
 
 export interface CouncilMemberRawRound {
   status: string
@@ -433,12 +434,15 @@ export class InnerCouncilService {
     isParentActive?: () => boolean
     request: InnerCouncilRequest
     maxCouncilsPerTask?: number
+    maxMembersPerCouncil?: number
   }): StartCouncilOutcome {
     const parent = this.ports.taskStore.get(input.parentTaskId)
     if (!parent) return { ok: false, error: '宿主任务不存在，无法召集脑内会议' }
     if (parent.parentTaskId) return { ok: false, error: '委派子任务不能再召集脑内会议' }
     if (parent.officeAgentId) return { ok: false, error: '办公室会话不支持发起脑内会议' }
     if (parent.council) return { ok: false, error: '脑内会议参会者禁止递归召集新会议' }
+    if (parent.consult) return { ok: false, error: '专项咨询会话禁止发起脑内会议' }
+    if (parent.borrow) return { ok: false, error: '借调子任务禁止发起脑内会议' }
     if (parent.backend.toLowerCase() === 'dsh') {
       return { ok: false, error: '当前后端不支持脑内会议' }
     }
@@ -461,9 +465,14 @@ export class InnerCouncilService {
       : ''
     const context = rawContext || undefined
 
+    const maxMembers = clampMaxCouncilMembers(input.maxMembersPerCouncil)
     const rawMembers = Array.isArray(input.request.members) ? input.request.members : []
-    if (rawMembers.length < INNER_COUNCIL_MIN_MEMBERS || rawMembers.length > INNER_COUNCIL_MAX_MEMBERS) {
-      return { ok: false, error: `参会成员数量须为 ${INNER_COUNCIL_MIN_MEMBERS}–${INNER_COUNCIL_MAX_MEMBERS} 位（当前 ${rawMembers.length} 位）` }
+    if (rawMembers.length < INNER_COUNCIL_MIN_MEMBERS || rawMembers.length > maxMembers) {
+      return {
+        ok: false,
+        error: `参会分身数量须为 ${INNER_COUNCIL_MIN_MEMBERS}–${maxMembers} 位（当前 ${rawMembers.length} 位）`,
+        maxMembers
+      }
     }
 
     const team = this.ports.getAgents()
@@ -471,89 +480,38 @@ export class InnerCouncilService {
     const leaderName = leader?.name || parent.backend
     const isHostLeader = !!leader?.subordinates?.length && parent.backend.toLowerCase() !== 'dsh'
     const availableBackends = this.ports.listBackends().filter((b) => b.toLowerCase() !== 'dsh')
-    const validAgents = team.filter((a) => a.backend.toLowerCase() !== 'dsh' && availableBackends.includes(a.backend)).map((a) => a.name)
+    const leaderBackend = leader?.backend || parent.backend
+    if (leaderBackend.toLowerCase() === 'dsh' || !availableBackends.includes(leaderBackend)) {
+      return {
+        ok: false,
+        error: `宿主默认后端「${leaderBackend}」当前不可用于脑内会议`
+      }
+    }
+    const defaultThinking: ThinkingLevel | undefined = isThinkingLevel(leader?.thinking) ? leader!.thinking : undefined
 
     const seenNames = new Set<string>()
     const plans: ResolvedMemberPlan[] = []
     for (let i = 0; i < rawMembers.length; i++) {
-      const m = rawMembers[i]
+      const m = rawMembers[i] as InnerCouncilMemberInput & { from?: unknown; backend?: unknown }
+      if ((typeof m?.from === 'string' && m.from.trim()) || (typeof m?.backend === 'string' && m.backend.trim())) {
+        return {
+          ok: false,
+          error: '脑内会议仅支持自己分裂分身（一律继承召集人自身的后端与模型，不支持指定 from 或 backend 借用其他成员）。如需借用编外队员，请调用 agentdeck_borrow_worker 发起人工借调审批。'
+        }
+      }
       const name = sanitizeCouncilText(String(m?.name ?? ''), INNER_COUNCIL_MEMBER_NAME_MAX_CHARS, true)
-      if (!name) return { ok: false, error: `第 ${i + 1} 位成员名称不能为空` }
+      if (!name) return { ok: false, error: `第 ${i + 1} 位分身名称不能为空` }
       const lower = name.toLowerCase()
-      if (seenNames.has(lower)) return { ok: false, error: `参会成员名称重复：${name}（每位参会者必须有唯一名称）` }
+      if (seenNames.has(lower)) return { ok: false, error: `分身名称重复：${name}（每位分身必须有唯一名称）` }
       seenNames.add(lower)
 
       const rolePrompt = escapeProtocolLiterals(sanitizeCouncilText(String(m?.prompt ?? ''), INNER_COUNCIL_MEMBER_PROMPT_MAX_CHARS))
-      if (!rolePrompt) return { ok: false, error: `成员「${name}」的提示词 prompt 不能为空` }
-
-      let backend = ''
-      let model: string | undefined
-      let presetId: string | undefined
-      let sourceAgentName: string | undefined
-      let defaultThinking: ThinkingLevel | undefined
-
-      const fromQuery = typeof m.from === 'string' ? m.from.trim() : ''
-      const backendQuery = typeof m.backend === 'string' ? m.backend.trim() : ''
-      if (fromQuery) {
-        const src = team.find((a) => a.id === fromQuery)
-          ?? team.find((a) => a.name.toLowerCase() === fromQuery.toLowerCase())
-        if (!src) {
-          return {
-            ok: false,
-            error: `未找到要借用模型的成员「${fromQuery}」；可用 Agent：${validAgents.join('、') || '无'}`,
-            validAgents,
-            validBackends: availableBackends
-          }
-        }
-        if (src.backend.toLowerCase() === 'dsh' || !availableBackends.includes(src.backend)) {
-          return {
-            ok: false,
-            error: `成员「${src.name}」的后端 ${src.backend} 不可用于脑内会议；可用后端：${availableBackends.join('、')}`,
-            validAgents,
-            validBackends: availableBackends
-          }
-        }
-        backend = src.backend
-        model = src.model
-        presetId = src.presetId
-        sourceAgentName = src.name
-        if (isThinkingLevel(src.thinking)) defaultThinking = src.thinking
-      } else if (backendQuery) {
-        const matchedBackend = availableBackends.find((b) => b.toLowerCase() === backendQuery.toLowerCase())
-        if (!matchedBackend) {
-          return {
-            ok: false,
-            error: `指定的后端「${backendQuery}」不可用；可用后端：${availableBackends.join('、')}`,
-            validAgents,
-            validBackends: availableBackends
-          }
-        }
-        backend = matchedBackend
-        if (leader && leader.backend === matchedBackend) {
-          model = leader.model
-          presetId = leader.presetId
-        }
-      } else {
-        const leaderBackend = leader?.backend || parent.backend
-        if (!availableBackends.includes(leaderBackend)) {
-          return {
-            ok: false,
-            error: `宿主默认后端「${leaderBackend}」当前不可用；可用后端：${availableBackends.join('、')}`,
-            validAgents,
-            validBackends: availableBackends
-          }
-        }
-        backend = leaderBackend
-        model = leader?.model
-        presetId = leader?.presetId
-        sourceAgentName = leader?.name
-        if (isThinkingLevel(leader?.thinking)) defaultThinking = leader!.thinking
-      }
+      if (!rolePrompt) return { ok: false, error: `分身「${name}」的提示词 prompt 不能为空` }
 
       let thinking: ThinkingLevel | undefined = defaultThinking
       if (m.thinking !== undefined) {
         if (!isThinkingLevel(m.thinking)) {
-          return { ok: false, error: `成员「${name}」的 thinking 无效（仅支持 off/low/medium/high/max）` }
+          return { ok: false, error: `分身「${name}」的 thinking 无效（仅支持 off/low/medium/high/xhigh/max）` }
         }
         thinking = m.thinking
       }
@@ -562,10 +520,9 @@ export class InnerCouncilService {
         id: newCouncilId('cmem'),
         name,
         rolePrompt,
-        backend,
-        ...(model ? { model } : {}),
-        ...(presetId ? { presetId } : {}),
-        ...(sourceAgentName ? { sourceAgentName } : {}),
+        backend: leaderBackend,
+        ...(leader?.model ? { model: leader.model } : {}),
+        ...(leader?.presetId ? { presetId: leader.presetId } : {}),
         ...(thinking ? { thinking } : {})
       })
     }

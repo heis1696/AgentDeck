@@ -33,6 +33,9 @@ export function suspendedDetailLabel(task: Pick<Task, 'status' | 'suspended'>): 
   if (task.suspended.reason === 'investigating') {
     return count > 1 ? `等待 ${count} 项只读调查 · 已让出并发槽` : '等待只读调查结果 · 已让出并发槽'
   }
+  if (task.suspended.reason === 'borrowing') {
+    return count > 1 ? `等待 ${count} 项编外借调审批/执行 · 已让出并发槽` : '等待编外借调审批/执行 · 已让出并发槽'
+  }
   return ''
 }
 
