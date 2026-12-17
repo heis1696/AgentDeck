@@ -4,6 +4,19 @@
 
 ## [Unreleased]
 
+## [0.46.2] - 2026-12-18
+
+### 变更
+
+- **聊天时间线过程外层折叠层次优化**（`src/renderer/src/components/task/TurnTimeline.tsx`、`src/renderer/src/polish/detail.css`、`chat-stream.css`、`dock.css`）：
+  - 调整外层过程折叠容器 `.turn-process-fold` 与多轮分节 `.turn-process-round` 结构，展开后经 `ProcessRoundItems` 原样保留各段折叠 `.worklog`、中间模型回复气泡与 `.turn-action` 协作卡片；折叠态按需延迟挂载 `.turn-process-fold-body`，并同步更新对话流与 Worker 停靠面板样式。
+  - 仅单轮且只有单一 `work` 工作过程块与最终回复时不套外层 `.turn-process-fold`，直接渲染单个 `.worklog` 与最终汇报气泡。
+
+### 修复
+
+- **修复单轮仅含结构化协议卡片的回合被外层折叠隐藏问题**（`src/renderer/src/components/task/TurnTimeline.tsx`、`scripts/smoke-ui-background-wait.mjs`）：当单轮无中间回复文本且至多含有一段 `work` 过程时跳过外层 `.turn-process-fold`，确保 `ContinueCard` 等独立协议卡片直接外露展示；同步补齐 `smoke:ui` 单轮接力卡片外露守卫。
+- **修复只读历史执行快照忽略运行状态导致失败过程被误折叠**（`src/renderer/src/components/task/WorkerPane.tsx`、`src/renderer/src/components/task/TurnTimeline.tsx`）：`WorkerPane` 只读模式透传 `snapshotStatus`，使 `TurnTimeline` 按历史执行自身的 `failed` / `cancelled` / `running` / `queued` 状态生效折叠守卫，确保失败日志与工具编辑快照保持可见可查。
+
 ## [0.46.1] - 2026-12-17
 
 ### 变更
