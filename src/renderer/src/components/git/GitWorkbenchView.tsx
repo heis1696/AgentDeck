@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { ArrowDownToLine, ArrowUpFromLine, ChevronDown, ChevronRight, GitBranch, GitCompareArrows, GitMerge, KeyRound, LayoutGrid, LoaderCircle, PanelLeftClose, PanelLeftOpen, RefreshCw, Terminal, X } from 'lucide-react'
-import type { GitAuthFailureHint, GitCompareMode, GitConflictKind, GitCredentialProvider, GitIntegrationWorktreeItem, GitIntegrationsData, GitOpenTarget, GitOutputEntry, GitPullMode,
+import { isArchivedIntegrationItem, type GitAuthFailureHint, type GitCompareMode, type GitConflictKind, type GitCredentialProvider, type GitIntegrationWorktreeItem, type GitIntegrationsData, type GitOpenTarget, type GitOutputEntry, type GitPullMode,
   GitRepoSummaryItem, GitSyncData, GitSyncEphemeralCredential, GitSyncInput, GitUiBridge, GitUiDiffData, GitUiDiffRequest, GitWorkbenchStatus } from '../../../../shared/git-ui'
 import type { Task } from '../../../../shared/types'
 import { sharedPathKey } from '../../../../shared/path-key'
@@ -12,6 +12,7 @@ import { GitBlameView } from './GitBlameView'
 import { GitComparePane } from './GitComparePane'
 import { GitCredentialLoginDialog, GitCredentialVaultDialog } from './GitCredentialDialog'
 import { GitDiffViewer } from './GitDiffViewer'
+import { GitDismissDialog } from './GitDismissDialog'
 import { GitMultiRepoPane } from './GitMultiRepoPane'
 import { GitOutputDrawer } from './GitOutputDrawer'
 import { GitRepoSidebar, reviewKey, useRepoRefs } from './GitRepoSidebar'
@@ -512,6 +513,7 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
   const [output, setOutput] = useState(false)
   const [authPrompt, setAuthPrompt] = useState<AuthPromptState | null>(null)
   const [vaultOpen, setVaultOpen] = useState(false)
+  const [dismissTarget, setDismissTarget] = useState<{ item: GitIntegrationWorktreeItem; defaultCleanup: boolean } | null>(null)
   const running = useRef(false)
   const mounted = useRef(false)
   const sequence = useRef(0)
@@ -858,13 +860,14 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
   }
 
   const items = reviews?.items ?? []
-  const pending = items.filter(item => item.needsMerge)
+  const activeItems = items.filter(item => !isArchivedIntegrationItem(item))
+  const pending = activeItems.filter(item => item.needsMerge)
   const overviewRepos = useMemo(() => repos.map(repo => reviews && sharedPathKey(repo.repoDir) === sharedPathKey(repoDir)
     ? { ...repo, pendingIntegrationCount: pending.length, pendingIntegrationUnknown: false } : repo), [repos, reviews, repoDir, pending.length])
   const review = reviewId ? items.find(item => reviewKey(item) === reviewId)
     : location.focusTaskId || location.focusBranch ? items.find(item => (!location.focusTaskId || item.taskId === location.focusTaskId) &&
       (!location.focusBranch || item.branch === location.focusBranch)) || items.find(item => item.taskId === location.focusTaskId)
-      : items.find(item => item.needsMerge) || items[0]
+      : pending[0] || activeItems[0]
   function selectReview(item: GitIntegrationWorktreeItem) {
     if (compact) setNavigation(false)
     invalidateStash()
@@ -927,12 +930,45 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
       : mode === 'log' ? logFile : working && { dir, ...working }
   const disabled = busy || status?.ownership !== 'writable-main'
   const toggle = () => setOutput(value => !value)
-  const pendingIntegrationCount = items.filter(item => item.needsMerge).length
+  const pendingIntegrationCount = pending.length
   const tabs = [
     ['log', '提交历史', undefined, '查看分支拓扑图、提交记录与历史文件差异'],
     ['working-tree', '工作区变更', status ? changeCount(status) : 0, '筛选待暂存与已暂存文件、编写说明并提交'],
-    ['integrations', '集成分支审查', reviews ? pending.length : undefined, '数字仅统计提交历史尚未合入的任务分支。代码可能已通过其他提交同步。']
+    ['integrations', '集成分支审查', reviews ? pendingIntegrationCount : undefined, '数字仅统计提交历史尚未合入的任务分支。代码可能已通过其他提交同步。']
   ] as const
+
+  async function handleDismissConfirm(cleanup: boolean) {
+    const target = dismissTarget
+    const snapshot = latestStatus.current
+    if (!target || !snapshot || typeof api.dismissIntegration !== 'function') {
+      setDismissTarget(null)
+      return
+    }
+    const { item } = target
+    const dismissedKey = reviewKey(item)
+    setDismissTarget(null)
+    const data = await run(
+      () => api.dismissIntegration!({
+        dir: snapshot.dir,
+        taskId: item.taskId,
+        ...(item.branch ? { branch: item.branch } : {}),
+        ...(item.worktreePath ? { worktreePath: item.worktreePath } : {}),
+        cleanup,
+        ...expectedRevision(snapshot)
+      }),
+      {
+        expectedStatus: snapshot,
+        label: cleanup ? '正在弃用并清理分支与工作树…' : '正在标记集成分支已弃用…'
+      }
+    )
+    if (!data) return
+    ui.toast.success(data.message)
+    if (cleanup && reviewId === dismissedKey) {
+      setReviewId('')
+      setReviewFile(undefined)
+    }
+    refreshRepos()
+  }
 
   async function checkoutLocalBranch(name: string) {
     if (disabled || !status) return
@@ -1075,6 +1111,7 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
       {showNavigation && <>
         <GitRepoSidebar width={sidebar.size} status={status} items={items} active={reviewing && !compareState && !multiRepoOpen ? review : undefined}
           onReview={selectReview}
+          onRequestDismiss={(item, defaultCleanup = false) => setDismissTarget({ item, defaultCleanup })}
           onCompareWithCurrent={targetRef => openCompare(status?.branch || status?.headSha, targetRef)}
           actions={actions} commands={commands} refs={refs} />
         <div {...sidebar.splitter} />
@@ -1085,7 +1122,7 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
             {tabs.map(([key, title, count, desc]) => <GitTooltip key={key} title={title} desc={desc}>
               <button className={`gw-tab${!multiRepoOpen && !compareState && mode === key ? ' active' : ''}`}
                 aria-pressed={!multiRepoOpen && !compareState && mode === key}
-                onClick={() => { invalidateStash(); setCompareState(null); setCompareFile(undefined); setMultiRepoOpen(false); setBlameTarget(null); setMode(key) }}>{title}{count !== undefined && <span className="badge">{count}</span>}</button>
+                onClick={() => { invalidateStash(); setCompareState(null); setCompareFile(undefined); setMultiRepoOpen(false); setBlameTarget(null); setMode(key) }}>{title}{count !== undefined && <span className={`badge${key === 'integrations' && count > 0 ? ' has-pending' : ''}`}>{count}</span>}</button>
             </GitTooltip>)}
           </div>
           <GitTooltip title="对比分支或提交" desc="任意对比两个分支、标签或提交哈希之间的全部文件改动，并可让 Agent 一键总结">
@@ -1159,6 +1196,7 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
                 {reviewing && <IntegrationReviewPane key={review && `${reviewKey(review)}:${review.sourceSha}:${review.targetSha}:${reviews?.mainDirty}`}
                   status={status} actions={actions} item={review} mainDirty={!!reviews?.mainDirty} file={file}
                   items={items} checking={checking} failed={!!reviewError} onReview={selectReview}
+                  onRequestDismiss={(item, defaultCleanup = false) => setDismissTarget({ item, defaultCleanup })}
                   onCompare={item => openCompare(item.targetSha, item.sourceSha, 'two-dot')}
                   onSelect={path => { invalidateStash(); setBlameTarget(null); setReviewFile(path) }} onWorkingTree={workingTree} />}
               </>}
@@ -1213,6 +1251,13 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
       }}
     />}
     {vaultOpen && <GitCredentialVaultDialog defaultHost={status?.remoteOrigin || ''} currentDir={dir} api={api} onClose={() => setVaultOpen(false)} />}
+    {dismissTarget && <GitDismissDialog
+      item={dismissTarget.item}
+      status={status}
+      defaultCleanup={dismissTarget.defaultCleanup}
+      onClose={() => setDismissTarget(null)}
+      onConfirm={cleanup => void handleDismissConfirm(cleanup)}
+    />}
     {menu}{commands.dialog}
   </div>
 }

@@ -933,6 +933,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
   const hasMergeableBranch = Boolean(
     currentIntegration
     && currentIntegration.mode !== 'merged_to_base'
+    && currentIntegration.mode !== 'dismissed'
     && (
       (currentIntegration.pendingBranches && currentIntegration.pendingBranches.length > 0)
       || (currentIntegration.branch && currentIntegration.branch.startsWith('agentdeck/task-'))

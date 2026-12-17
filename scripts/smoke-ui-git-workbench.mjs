@@ -423,6 +423,14 @@ const api = window.agentdeck.gitUi = {
   cancelOp: async opId => { remember('cancel', opId); return { ok: true } },
   dispatchAgent: command('dispatch', { taskId: 'new-task', title: '智能审查' }),
   mergeIntegration: command('merge', { merged: true, message: '完成' }),
+  dismissIntegration: command('dismissIntegration', request => ({
+    taskId: request.taskId,
+    branch: request.branch,
+    updatedTaskIds: request.taskId ? [request.taskId] : [],
+    removedWorktree: Boolean(request.cleanup && request.worktreePath),
+    deletedBranch: Boolean(request.cleanup && request.branch),
+    message: request.cleanup ? '已弃用并清理分支与工作树' : '已标记为已人工同步 / 弃用'
+  })),
   conflictResolveSide: command('adopt', { file: 'src/a.txt', side: 'ours', staged: true }),
   conflictAbort: command('abort', { kind: 'merge', completed: true, message: '恢复' }),
   outputList: command('outputList', []), openBackupsDir: command('backups', { dir: '/backup' }),
@@ -2217,6 +2225,200 @@ assert.deepEqual(added, ['/picked-repo'])
   await click(button(/取消/, query('.gw-input-dialog')))
   refs.localBranches = branches
   status = dirty
+
+  // ===== 集成分支状态分层静音与一键「弃用 / 标记已人工同步（可选清理）」 =====
+  {
+    const originalReviews = api.integrations
+    const archivedEquivalent = {
+      kind: 'integration',
+      taskId: 'arch-eq',
+      issueIdentifier: 'AD-108',
+      taskTitle: '等价同步任务',
+      taskStatus: 'done',
+      branch: 'agentdeck/task-t_108',
+      sourceSha: firstParent,
+      targetBranch: 'main',
+      targetSha: head,
+      aheadCount: 2,
+      needsMerge: true,
+      preflight: 'conflict',
+      mode: 'fallback_conflict',
+      conflictFiles: ['src/fake-conflict.ts'],
+      archived: true,
+      archiveReason: 'equivalent',
+      changedFiles: [{ status: 'M', path: 'review.txt' }]
+    }
+    const archivedDismissed = {
+      kind: 'integration',
+      taskId: 'arch-dis',
+      issueIdentifier: 'AD-094',
+      taskTitle: '已弃用草稿实验',
+      taskStatus: 'done',
+      branch: 'agentdeck/task-t_094',
+      sourceSha: firstParent,
+      targetBranch: 'main',
+      targetSha: head,
+      aheadCount: 1,
+      needsMerge: false,
+      mode: 'dismissed',
+      archived: true,
+      archiveReason: 'dismissed',
+      changedFiles: []
+    }
+    const archivedOrphan = {
+      kind: 'integration',
+      taskId: 'arch-orp',
+      taskTitle: '历史分支残留',
+      taskStatus: 'done',
+      branch: 'agentdeck/task-t_old',
+      sourceSha: firstParent,
+      targetBranch: 'main',
+      targetSha: head,
+      aheadCount: 1,
+      needsMerge: false,
+      archived: true,
+      archiveReason: 'orphan',
+      changedFiles: []
+    }
+    const activeConflict = {
+      kind: 'integration',
+      taskId: 'act-1',
+      issueIdentifier: 'AD-112',
+      taskTitle: '活跃冲突分支',
+      taskStatus: 'done',
+      branch: 'agentdeck/task-t_112',
+      sourceSha: firstParent,
+      targetBranch: 'main',
+      targetSha: head,
+      aheadCount: 3,
+      worktreePath: '/wt/t_112',
+      worktreeDirty: true,
+      needsMerge: true,
+      preflight: 'conflict',
+      preflightConflicts: ['src/conflict.ts'],
+      changedFiles: [{ status: 'M', path: 'src/conflict.ts' }]
+    }
+
+    // 1) 全归档静音场景（含故意混入 preflight:'conflict' + mode:'fallback_conflict' 伴随 archived:true 验证前端防线）
+    const syncedClean = { ...clean, ahead: 0, behind: 0, upstream: 'origin/main' }
+    status = syncedClean
+    api.integrations = async () => ok({
+      repoDir: dir,
+      currentBranch: 'main',
+      currentHeadSha: head,
+      mainDirty: false,
+      items: [archivedEquivalent, archivedDismissed, archivedOrphan]
+    })
+    await open({ dir, mode: 'log' })
+    await waitFor(() => !!query('.gw-archived-tree'), '全归档静音分组就绪')
+    assert.ok(!query('.gw-review-link'), '全归档时顶部不应显示待合入按钮')
+    assert.ok(query('.gw-guide-bar.is-ok'), '全归档且工作区干净时引导条应为绿色干净态')
+    assert.match(query('.gw-guide-bar').textContent, /工作区干净/)
+    assert.equal(query('.badge', tab(/集成分支审查/)).textContent.trim(), '0', 'Tab 徽标应为 0')
+    const agentSectionQuiet = findText('.gw-sidebar .gw-tree-section', /AgentDeck 联动/, host)
+    assert.equal(query('.gw-tree-head .cnt', agentSectionQuiet).textContent.trim(), '0', '侧栏 AgentDeck 联动头部计数应为 0')
+    assert.match(agentSectionQuiet.textContent, /暂无活跃待合入任务分支/)
+    const archivedTreeQuiet = query('.gw-archived-tree', agentSectionQuiet)
+    assert.equal(archivedTreeQuiet.open, false, '历史 / 已归档分组默认应折叠')
+    assert.equal(query('.gw-sub-tree-head .cnt', archivedTreeQuiet).textContent.trim(), '3', '归档子分组计数应为 3')
+    assert.equal(all('.gw-pill-err', query('.gw-sidebar')).length, 0, '全归档侧栏绝不可渲染红色冲突胶囊')
+    assert.equal(all('.gw-task-branch.is-archived', archivedTreeQuiet).length, 3)
+    assert.match(archivedTreeQuiet.textContent, /已等价同步/)
+    assert.match(archivedTreeQuiet.textContent, /已弃用/)
+    assert.match(archivedTreeQuiet.textContent, /历史残留/)
+    await click(tab(/集成分支审查/))
+    await waitFor(() => !!query('.gw-review-empty'), '全归档默认不强选归档项而展示清爽空态')
+    assert.match(query('.gw-review-empty').textContent, /当前没有待合入的活跃任务分支/)
+    // 展开归档分组查看等价同步项，验证审查页不标红色冲突
+    await click(query('.gw-sub-tree-head', archivedTreeQuiet))
+    assert.equal(archivedTreeQuiet.open, true)
+    await click(treeItem(/AD-108/))
+    await waitFor(() => !!query('.gw-review'), '点击侧栏归档项进入审查视图')
+    assert.equal(all('.gw-pill-err', query('.gw-review')).length, 0, '归档项在审查页绝不可标红色冲突')
+    assert.ok(!query('.gw-notice', query('.gw-review')), '归档项不可展示冲突处理告警框')
+    assert.ok(!all('button', query('.gw-review')).some(n => /合入当前分支/.test(textOf(n))), '归档项不应展示合入当前分支主按钮')
+    assert.match(query('.gw-review').textContent, /已等价同步/)
+    assert.ok(query('.gw-review-explain.is-ok', query('.gw-review')), '等价同步说明框应带 .is-ok')
+
+    // 2) 混合场景（1 个活跃 conflict + needsMerge:true + 2 个归档项）
+    api.integrations = async () => ok({
+      repoDir: dir,
+      currentBranch: 'main',
+      currentHeadSha: head,
+      mainDirty: false,
+      items: [archivedEquivalent, activeConflict, archivedDismissed]
+    })
+    await open({ dir, mode: 'log' })
+    await waitFor(() => !!query('.gw-review-link'), '混合场景顶栏待合入按钮就绪')
+    assert.equal(query('.gw-review-link').textContent.trim(), '1 待合入')
+    assert.equal(query('.badge', tab(/集成分支审查/)).textContent.trim(), '1')
+    const agentSectionMixed = findText('.gw-sidebar .gw-tree-section', /AgentDeck 联动/, host)
+    assert.equal(query('.gw-tree-head .cnt', agentSectionMixed).textContent.trim(), '1')
+    assert.ok(query('.gw-task-branch:not(.is-archived) .gw-pill-err', agentSectionMixed), '活跃冲突项应保留红色冲突胶囊')
+    assert.match(query('.gw-pill-err', agentSectionMixed).textContent, /冲突/)
+    assert.match(query('.gw-guide-bar').textContent, /有 1 个 Agent 任务分支待审查合入/)
+
+    // 3a) 侧栏右键菜单触发「标记已人工同步 / 弃用…」弹窗，勾选清理提交
+    const dismissBeforeSidebar = count('dismissIntegration')
+    await context(treeItem(/AD-112/))
+    await click(menuItem(/标记已人工同步 \/ 弃用/))
+    await waitFor(() => !!query('.gw-modal[role=dialog]', document), '侧栏右键应打开弃用确认弹窗')
+    let dismissModal = query('.gw-modal[role=dialog]', document)
+    const cleanupCheckbox = query('input[type=checkbox]', dismissModal)
+    assert.ok(cleanupCheckbox && !cleanupCheckbox.checked, '默认不应勾选清理')
+    assert.match(button(/确认弃用/, dismissModal).textContent, /确认弃用 \/ 标记已同步/)
+    await click(cleanupCheckbox)
+    assert.equal(cleanupCheckbox.checked, true)
+    await waitFor(() => !!query('.gw-modal-warn', dismissModal), '脏工作树且勾选清理时应显示警告')
+    assert.match(query('.gw-modal-warn', dismissModal).textContent, /未提交改动/)
+    await click(button(/^弃用并清理$/, dismissModal))
+    await waitFor(() => count('dismissIntegration') === dismissBeforeSidebar + 1 && !query('.gw-modal', document), '提交弃用并清理')
+    assert.deepEqual(last('dismissIntegration'), {
+      dir,
+      taskId: 'act-1',
+      branch: 'agentdeck/task-t_112',
+      worktreePath: '/wt/t_112',
+      cleanup: true,
+      expectedHeadSha: head,
+      expectedBranch: 'main'
+    })
+
+    // 3b) 审查页顶部「弃用 / 已同步」按钮打开弹窗不勾选清理提交
+    await click(query('.gw-review-link'))
+    await waitFor(() => !!query('.gw-review') && all('.gw-review-picker optgroup').length === 2, '进入审查页并按活跃/归档分组渲染选择器')
+    const optgroups = all('.gw-review-picker optgroup')
+    assert.deepEqual(optgroups.map(group => group.label), ['活跃 / 待合入', '历史 / 已归档'])
+    const dismissBeforeReview = count('dismissIntegration')
+    await click(button(/弃用 \/ 已同步/, query('.gw-review')))
+    await waitFor(() => !!query('.gw-modal[role=dialog]', document), '审查页顶部按钮应打开弃用确认弹窗')
+    dismissModal = query('.gw-modal[role=dialog]', document)
+    assert.equal(query('input[type=checkbox]', dismissModal).checked, false)
+    await click(button(/确认弃用 \/ 标记已同步/, dismissModal))
+    await waitFor(() => count('dismissIntegration') === dismissBeforeReview + 1 && !query('.gw-modal', document), '提交仅标记弃用')
+    assert.deepEqual(last('dismissIntegration'), {
+      dir,
+      taskId: 'act-1',
+      branch: 'agentdeck/task-t_112',
+      worktreePath: '/wt/t_112',
+      cleanup: false,
+      expectedHeadSha: head,
+      expectedBranch: 'main'
+    })
+
+    // 3c) 归档项清理入口与 Esc 关闭弹窗测试
+    const archivedTreeMixed = query('.gw-archived-tree', findText('.gw-sidebar .gw-tree-section', /AgentDeck 联动/, host))
+    await click(query('.gw-sub-tree-head', archivedTreeMixed))
+    await click(treeItem(/AD-108/))
+    await waitFor(() => !!button(/清理分支与工作树/, query('.gw-review')), '等价同步归档项应显示清理分支与工作树按钮')
+    await click(button(/清理分支与工作树/, query('.gw-review')))
+    await waitFor(() => !!query('.gw-modal[role=dialog]', document), '点击清理分支与工作树打开弹窗')
+    assert.equal(query('.gw-modal input[type=checkbox]', document).checked, true, '归档清理弹窗应默认勾选清理')
+    await key(query('.gw-modal[role=dialog]', document), 'Escape')
+    await waitFor(() => !query('.gw-modal', document), 'Esc 应能关闭弃用/清理弹窗')
+
+    api.integrations = originalReviews
+    status = dirty
+  }
 }
 await act(async () => { app.unmount() })
 assert.equal(listeners.output.size, 0)

@@ -743,7 +743,7 @@
 .gw-pill-run { background: var(--status-running-bg); color: var(--status-running-fg); }
 .gw-pill-accent { background: var(--accent-soft); color: var(--accent); }
 .gw-pill-violet { background: var(--violet-soft); color: var(--tint-violet-fg); }
-.gw-pill-muted { background: var(--bg-hover); color: var(--text-dim); }
+.gw-pill-muted { background: var(--status-cancelled-bg); color: var(--status-cancelled-fg); }
 
 .gw-workspace { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
 .gw-modebar {
@@ -1375,3 +1375,77 @@
   font-weight: 600;
   flex: none;
 }
+
+/* ============================================================
+   集成分支状态分层与弃用 / 等价同步
+   ============================================================ */
+.gw-task-branch.is-archived { color: var(--text-faint); }
+.gw-task-branch.is-archived:hover { color: var(--text-dim); }
+.gw-task-branch.is-archived.active { color: var(--accent); }
+.gw-shell .gw-task-branch.is-archived > .gw-task-route { color: var(--text-faint); }
+
+details.gw-archived-tree { margin-top: 6px; padding-top: 6px; }
+details.gw-archived-tree .gw-tree-items { margin-left: 8px; padding: 4px 2px 2px 8px; }
+
+.gw-tab .badge.has-pending {
+  background: var(--status-queued-bg);
+  color: var(--status-queued-fg);
+  font-weight: var(--weight-semibold);
+}
+.gw-tab.active .badge.has-pending {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.gw-review-explain.is-ok:not(:empty) {
+  background: var(--status-done-bg);
+  border: 1px solid color-mix(in srgb, var(--status-done-fg) 22%, transparent);
+  color: var(--text);
+}
+.gw-review-explain.is-muted:not(:empty) {
+  background: var(--status-cancelled-bg);
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+}
+
+.gw-modal-target {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+}
+.gw-modal-target strong { color: var(--text); font-size: var(--text-label); }
+.gw-modal-target code {
+  font-family: var(--font-mono);
+  color: var(--accent);
+  font-size: var(--text-micro);
+  overflow-wrap: anywhere;
+}
+.gw-check-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 11px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  color: var(--text);
+  font-size: var(--text-caption);
+  line-height: 1.45;
+}
+.gw-check-card:hover { border-color: var(--border-strong); }
+.gw-check-card input { margin-top: 2px; flex: none; }
+.gw-check-sub { display: block; margin-top: 2px; font-size: var(--text-micro); color: var(--text-dim); }
+.gw-modal-warn {
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--status-queued-bg);
+  color: var(--status-queued-fg);
+  font-size: var(--text-micro);
+  line-height: 1.5;
+}
+.gw-modal-warn code { font-family: var(--font-mono); }
