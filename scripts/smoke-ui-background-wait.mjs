@@ -851,6 +851,31 @@ await renderMultiProc({ status: 'failed' })
 assert.equal(host.querySelector('.turn-process-fold'), null, 'failed 失败态不强制折叠中间过程')
 assert.ok(host.textContent.includes('中间1：先读取源码定位问题。'))
 
+// 守卫：无中间回复且最多 1 段 work + 结构化协议卡片时，不套外层 .turn-process-fold，直接外露协议卡片
+await unmount()
+const singleActionTurn = buildTurnTimeline([
+  { seq: 1, ts: NOW - 15_000, kind: 'user', text: '进入下一阶段' },
+  { seq: 2, ts: NOW - 14_000, kind: 'tool', text: 'Read', data: { phase: 'started', args: 'docs/plan.md' } },
+  { seq: 3, ts: NOW - 13_500, kind: 'tool', text: 'Read', data: { phase: 'result', ok: true, durationMs: 10 } },
+  { seq: 4, ts: NOW - 13_000, kind: 'status', type: 'agentdeck.action', text: '阶段接力', data: { action: { kind: 'continue', start: 'auto', brief: '阶段 2 简报' } } },
+  { seq: 5, ts: NOW - 12_000, kind: 'final', text: '已完成阶段 1 交接。' }
+], '')
+await render(createElement(TurnTimeline, {
+  task: { id: 'tl-single-action', title: '单轮接力', status: 'done', prompt: '', workdir: '', backend: 'claude' },
+  turns: singleActionTurn.turns,
+  detachedMonitors: singleActionTurn.detachedMonitors,
+  activeNav: 0,
+  following: true,
+  onFollowLatest: () => {},
+  onNavigate: () => {},
+  onRewind: () => {},
+  logRef: { current: null },
+  onScroll: () => {}
+}))
+assert.equal(host.querySelector('.turn-process-fold'), null, '单 work + action + final 不套外层 .turn-process-fold')
+assert.ok(host.querySelector('#turn-0 .worklog'), '保留内层折叠 .worklog')
+assert.ok(host.querySelector('#turn-0 .continue-card')?.textContent.includes('阶段 2 简报'), '外露 .continue-card 供直接阅读')
+
 // 12f) 多轮自动回灌外层叠加折叠、TurnMinimap / 搜索联动自动展开与 detached 隔离守卫
 await unmount()
 const multiRoundEvents = [

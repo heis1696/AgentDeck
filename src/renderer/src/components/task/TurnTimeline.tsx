@@ -1300,11 +1300,12 @@ export const TurnTimeline = memo(function TurnTimeline({ task, agentName, turns,
         const nonEmptyWorks = restItems.filter((item): item is Extract<TurnItem, { type: 'work' }> => item.type === 'work' && isNonEmptyWorkItem(item))
         const hasAction = restItems.some((item) => item.type === 'action')
         const hasMiddleText = restItems.some((item) => (item.type === 'text' || item.type === 'final') && item.text.trim().length > 0)
-        if (!hasAction && !hasMiddleText && nonEmptyWorks.length === 0) {
+        // 无中间回复且最多只有一段工作过程时，不包无意义的外层折叠，避免吞掉单独的接力/协作卡片或单块 worklog
+        if (!hasMiddleText && nonEmptyWorks.length === 0) {
           return { startIndex, endIndex, turnsSlice, resolvedByRound, reportIdx, folded: false, isMultiRound, turnOverride: undefined as Turn | undefined }
         }
-        if (!hasAction && !hasMiddleText && nonEmptyWorks.length === 1) {
-          if (lastItems.length === 2 && lastItems[0].type === 'work' && reportIdx === 1) {
+        if (!hasMiddleText && nonEmptyWorks.length === 1) {
+          if (hasAction || (lastItems.length === 2 && lastItems[0].type === 'work' && reportIdx === 1)) {
             return { startIndex, endIndex, turnsSlice, resolvedByRound, reportIdx, folded: false, isMultiRound, turnOverride: undefined as Turn | undefined }
           }
           const reportItem = lastItems[reportIdx] as Extract<TurnItem, { type: 'text' | 'final' }>
