@@ -146,22 +146,25 @@ async function fillNumstat(ctx: ReadContext, entries: ParsedPorcelainV2['staged'
 
 export async function getStatus(ctx: ReadContext): Promise<GitUiResult<GitWorkbenchStatus>> {
   try {
-    const status = await readStatus(ctx)
+    if (ctx.ownership === 'not-a-repo') return { ok: false, code: 'not-a-repo', error: '当前目录不是 Git 仓库' }
+    const [status, branchResult] = await Promise.all([
+      readStatus(ctx),
+      runRead(ctx, ['for-each-ref', '--format=%(refname:lstrip=2)%00%(HEAD)%00%(upstream:short)%00%(upstream:track)%00%(upstream:trackshort)%00', 'refs/heads/'], { maxBytes: BRANCH_MAX_BYTES })
+    ])
     if (!status.ok) return status
     const { parsed } = status.data
-    const [branchResult, commitResult, remoteOrigin] = await Promise.all([
-      runRead(ctx, ['for-each-ref', '--format=%(refname:lstrip=2)%00%(HEAD)%00%(upstream:short)%00%(upstream:track)%00%(upstream:trackshort)%00', 'refs/heads/'], { maxBytes: BRANCH_MAX_BYTES }),
-      parsed.unborn ? Promise.resolve(null) : runRead(ctx, ['log', '-1', '--format=%H%x00%h%x00%s%x00%an%x00%aI'], { maxBytes: 64 * 1024 }),
-      resolveRemoteOrigin((args, opts) => runRead(ctx, args, { maxBytes: opts?.maxBytes ?? 16 * 1024 }).then((r) => ({ ...r, cancelled: false })))
-    ])
     if (!branchResult.ok && !branchResult.truncated) return { ok: false, code: 'git-failed', error: gitError(branchResult) }
+    const numstat = !parsed.unborn && !parsed.truncated && !branchResult.truncated && parsed.staged.length + parsed.unstaged.length <= 200
+    const [commitResult, remoteOrigin] = await Promise.all([
+      parsed.unborn ? Promise.resolve(null) : runRead(ctx, ['log', '-1', '--format=%H%x00%h%x00%s%x00%an%x00%aI'], { maxBytes: 64 * 1024 }),
+      resolveRemoteOrigin((args, opts) => runRead(ctx, args, { maxBytes: opts?.maxBytes ?? 16 * 1024 }).then((r) => ({ ...r, cancelled: false })), { currentBranch: parsed.branch }),
+      numstat && fillNumstat(ctx, parsed.unstaged, false),
+      numstat && fillNumstat(ctx, parsed.staged, true)
+    ])
     if (commitResult && (!commitResult.ok || commitResult.truncated)) return { ok: false, code: 'git-failed', error: gitError(commitResult) }
     const commitFields = commitResult?.stdout.replace(/\r?\n$/, '').split('\0')
     if (commitResult && (!commitFields || commitFields.length < 5 || !commitFields[0])) {
       return { ok: false, code: 'git-failed', error: '无法读取最近提交' }
-    }
-    if (!parsed.unborn && !parsed.truncated && !branchResult.truncated && parsed.staged.length + parsed.unstaged.length <= 200) {
-      await Promise.all([fillNumstat(ctx, parsed.unstaged, false), fillNumstat(ctx, parsed.staged, true)])
     }
     const readOnlyReason = ctx.ownership === 'readonly-managed'
       ? '托管工作树只读'

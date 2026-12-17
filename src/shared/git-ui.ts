@@ -217,6 +217,7 @@ export interface GitIntegrationWorktreeItem {
 
 export interface GitIntegrationsData {
   repoDir: string
+  summaryOnly?: true
   currentBranch: string
   currentHeadSha: string
   mainDirty: boolean
@@ -952,7 +953,7 @@ export interface GitUiBridge {
   repos: (recentDirs: string[]) => Promise<GitUiResult<GitRepoSummaryItem[]>>
   status: (dir: string) => Promise<GitUiResult<GitWorkbenchStatus>>
   diff: (input: GitUiDiffRequest) => Promise<GitUiResult<GitUiDiffData>>
-  integrations: (repoDir: string) => Promise<GitUiResult<GitIntegrationsData>>
+  integrations: (repoDir: string, mode?: 'summary') => Promise<GitUiResult<GitIntegrationsData>>
   mergeIntegration: (input: GitMergeIntegrationInput) => Promise<GitUiResult<GitMergeIntegrationData>>
   stage: (input: GitStageInput) => Promise<GitUiResult<GitStageData>>
   unstage: (input: GitStageInput) => Promise<GitUiResult<GitStageData>>

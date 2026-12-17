@@ -475,6 +475,9 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
   }, [])
   useEffect(() => setNavigation(undefined), [compact])
   const [mode, setMode] = useState(() => location.mode ?? repoModes.get(dirKey))
+  const reviewing = mode === 'integrations'
+  const reviewingRef = useRef(reviewing)
+  reviewingRef.current = reviewing
   useLayoutEffect(() => {
     if (mode) repoModes.set(dirKey, mode)
   }, [dirKey, mode])
@@ -503,7 +506,6 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
   latestStatus.current = status
   const activeRef = useRef(active)
   activeRef.current = active
-  const staleWhileHidden = useRef(false)
   const [selected, setSelected] = useState<WorkingFile>()
   const [reviewId, setReviewId] = useState('')
   const [reviewFile, setReviewFile] = useState(location.focusFile)
@@ -515,6 +517,8 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
   const running = useRef(false)
   const mounted = useRef(false)
   const sequence = useRef(0)
+  const refreshing = useRef(false)
+  const refreshQueued = useRef(false)
   const lastRefresh = useRef(0)
   const repoDir = status?.repoDir || dir
   const entries = useOutput(api, repoDir)
@@ -543,14 +547,18 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
     ui.toast.info(next ? '已开启：遇合并冲突时自动派 Agent 智能解决' : '已关闭：遇冲突时改由手动确认或一键派发')
   }
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async function readRepository() {
     const id = ++sequence.current
+    refreshing.current = true
+    refreshQueued.current = false
     setChecking(true)
     setReviewError('')
     lastRefresh.current = Date.now()
-    staleWhileHidden.current = false
     try {
-      const snapshot = await api.status(dir)
+      const statusRequest = api.status(dir)
+      const reviewsRequest = api.integrations(dir, reviewingRef.current ? undefined : 'summary')
+        .catch(reason => ({ ok: false as const, error: String(reason) }))
+      const snapshot = await statusRequest
       if (id !== sequence.current) return
       if (!snapshot.ok) { setStatus(undefined); setReviews(undefined); setError(snapshot.error); return }
       setError(''); setStatus(snapshot.data)
@@ -558,11 +566,12 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
       setReviews(previous => previous && snapshot.data.ownership !== 'readonly-managed' &&
         (previous.currentHeadSha !== snapshot.data.headSha || previous.currentBranch !== snapshot.data.branch) ? undefined : previous)
       setMode(previous => previous ?? (changeCount(snapshot.data) ? 'working-tree' : 'log'))
-      const list = await api.integrations(snapshot.data.repoDir).catch(reason => ({ ok: false as const, error: String(reason) }))
+      const list = await reviewsRequest
       if (id !== sequence.current) return
-      if (list.ok && snapshot.data.ownership !== 'readonly-managed' &&
-        ((list.data.currentHeadSha !== undefined && list.data.currentHeadSha !== snapshot.data.headSha) ||
-        (list.data.currentBranch !== undefined && list.data.currentBranch !== snapshot.data.branch))) {
+      if (list.ok && ((list.data.repoDir && sharedPathKey(list.data.repoDir) !== sharedPathKey(snapshot.data.repoDir)) ||
+        (snapshot.data.ownership !== 'readonly-managed' &&
+          ((list.data.currentHeadSha !== undefined && list.data.currentHeadSha !== snapshot.data.headSha) ||
+          (list.data.currentBranch !== undefined && list.data.currentBranch !== snapshot.data.branch))))) {
         setReviews(undefined)
         repoCache.set(dirKey, { status: snapshot.data })
         setReviewError('读取期间目标分支或提交已变化，请刷新后重新审查。')
@@ -576,27 +585,34 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
     } catch (reason) {
       if (id === sequence.current) { setError(String(reason)); setStatus(undefined); setReviews(undefined) }
     } finally {
-      if (id === sequence.current) setChecking(false)
+      if (id === sequence.current) {
+        refreshing.current = false
+        if (refreshQueued.current && activeRef.current && !running.current) void readRepository()
+        else setChecking(false)
+      }
     }
   }, [api, dir, dirKey, repoCache])
 
   useEffect(() => {
+    if (active && !busy && !refreshing.current && (refreshQueued.current || (reviewing && reviews?.summaryOnly && !checking))) void refresh()
+  }, [active, busy, reviewing, reviews, checking, refresh])
+
+  useEffect(() => {
     mounted.current = true
     void refresh()
-    const focus = () => { if (activeRef.current && !running.current && Date.now() - lastRefresh.current >= 3000) void refresh() }
+    const focus = () => { if (activeRef.current && !running.current && !refreshing.current && Date.now() - lastRefresh.current >= 3000) void refresh() }
     window.addEventListener('focus', focus)
     return () => { mounted.current = false; sequence.current++; stashPreviewSeq.current++; window.removeEventListener('focus', focus) }
   }, [refresh])
-  useEffect(() => {
-    if (active && staleWhileHidden.current && !running.current) {
-      staleWhileHidden.current = false
-      void refresh()
-    }
-  }, [active, refresh])
   useEffect(() => api.onChanged(event => {
     if (running.current || sharedPathKey(event.repoDir) !== sharedPathKey(repoDir)) return
-    if (!activeRef.current) { staleWhileHidden.current = true; return }
-    void refresh()
+    if (refreshQueued.current) return
+    refreshQueued.current = true
+    if (!activeRef.current || refreshing.current) return
+    const id = sequence.current
+    queueMicrotask(() => {
+      if (id === sequence.current && activeRef.current && !running.current) void refresh()
+    })
   }), [api, repoDir, refresh])
 
   const run: GitActions['run'] = async (call, { readOnly, label = '正在执行 Git 操作…', opId, expectedStatus, onFailure } = {}) => {
@@ -861,7 +877,7 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
   const pending = items.filter(item => item.needsMerge)
   const overviewRepos = useMemo(() => repos.map(repo => reviews && sharedPathKey(repo.repoDir) === sharedPathKey(repoDir)
     ? { ...repo, pendingIntegrationCount: pending.length, pendingIntegrationUnknown: false } : repo), [repos, reviews, repoDir, pending.length])
-  const review = reviewId ? items.find(item => reviewKey(item) === reviewId)
+  const review = reviews?.summaryOnly ? undefined : reviewId ? items.find(item => reviewKey(item) === reviewId)
     : location.focusTaskId || location.focusBranch ? items.find(item => (!location.focusTaskId || item.taskId === location.focusTaskId) &&
       (!location.focusBranch || item.branch === location.focusBranch)) || items.find(item => item.taskId === location.focusTaskId)
       : items.find(item => item.needsMerge) || items[0]
@@ -909,7 +925,6 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
     if (status?.ownership === 'readonly-managed' && !file) { onRepo(repoDir); return }
     setMode('working-tree'); setSelected(file ? { file, scope: 'unstaged' } : undefined)
   }
-  const reviewing = mode === 'integrations'
   const preferredFile = selected?.file ?? location.focusFile
   const workingFiles: WorkingFile[] = status ? [
     ...status.unstaged.map(entry => ({ file: entry.path, scope: 'unstaged' as const })),
@@ -1158,7 +1173,7 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
                 </div>
                 {reviewing && <IntegrationReviewPane key={review && `${reviewKey(review)}:${review.sourceSha}:${review.targetSha}:${reviews?.mainDirty}`}
                   status={status} actions={actions} item={review} mainDirty={!!reviews?.mainDirty} file={file}
-                  items={items} checking={checking} failed={!!reviewError} onReview={selectReview}
+                  items={items} checking={checking || !!reviews?.summaryOnly} failed={!!reviewError} onReview={selectReview}
                   onCompare={item => openCompare(item.targetSha, item.sourceSha, 'two-dot')}
                   onSelect={path => { invalidateStash(); setBlameTarget(null); setReviewFile(path) }} onWorkingTree={workingTree} />}
               </>}
