@@ -4,6 +4,18 @@
 
 ## [Unreleased]
 
+## [0.46.1] - 2026-12-17
+
+### 变更
+
+- **Git 工作台并行刷新与按需执行合并预检（YOU-514）**（`src/shared/git-ui.ts`、`src/preload/index.ts`、`src/main/git-ui/index.ts`、`integration.ts`、`status.ts`、`sync.ts`、`src/main/ipc/git-ui.ts`、`src/renderer/src/components/git/GitWorkbenchView.tsx`、`useGitFeedback.ts`）：
+  - `integrations` 新增 `mode?: 'summary'` 摘要模式（返回 `summaryOnly: true`）：非审查视图先行跳过逐分支 `diff`、历史预检（`inspectIntegrationHistory`）与等价同步探测，切换至「集成分支审查」页签时再自动补拉完整预检；兼容已弃用/归档分支的状态分层规则。
+  - `getStatus` 并行执行 `readStatus` 与分支引用查询，`resolveRemoteTarget` 支持复用 `currentBranch` 减少重复 `symbolic-ref` 调用；工作台合并突发变更刷新并禁止刷新期间并发重入。
+
+### 修复
+
+- **Git 提交历史改用 `--date-order` 按时间排序**（`src/main/git-ui/log.ts`）：将 `getLog` 排序参数由 `--topo-order` 改为 `--date-order`，确保多分支提交按时间交错排列且保持子先于父。
+
 ## [0.46.0] - 2026-12-17
 
 ### 新增
