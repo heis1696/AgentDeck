@@ -207,12 +207,42 @@ export interface GitIntegrationWorktreeItem {
   changedFiles: GitChangedFileSummary[]
   /** 是否需要用户手动点击合入主分支 */
   needsMerge: boolean
-  preflight?: 'clean' | 'conflict' | 'identical' | 'merged' | 'unknown'
+  preflight?: 'clean' | 'conflict' | 'identical' | 'equivalent' | 'merged' | 'unknown'
   preflightConflicts?: string[]
   mergeBaseSha?: string
   preflightReason?: string
   worktreeDirty?: boolean
+  /** 状态分层归档标记：true 表示已同步/已弃用/孤立历史项，应在主待合入队列中折叠收起 */
+  archived?: boolean
+  archiveReason?: 'equivalent' | 'merged' | 'dismissed' | 'orphan'
   readOnly: true
+}
+
+/** 判定集成分支/工作树条目是否应归档折叠 */
+export function isArchivedIntegrationItem(item: Pick<GitIntegrationWorktreeItem, 'archived' | 'mode' | 'preflight'>): boolean {
+  if (item.archived !== undefined) return item.archived
+  return item.mode === 'dismissed' || item.preflight === 'equivalent' || item.preflight === 'merged'
+}
+
+export interface GitDismissIntegrationInput {
+  dir: string
+  taskId?: string
+  branch?: string
+  worktreePath?: string
+  cleanup?: boolean
+  note?: string
+  expectedHeadSha?: string
+  expectedBranch?: string
+}
+
+export interface GitDismissIntegrationData {
+  taskId?: string
+  branch?: string
+  updatedTaskIds: string[]
+  removedWorktree?: boolean
+  deletedBranch?: boolean
+  warnings?: string[]
+  message: string
 }
 
 export interface GitIntegrationsData {
@@ -954,6 +984,7 @@ export interface GitUiBridge {
   diff: (input: GitUiDiffRequest) => Promise<GitUiResult<GitUiDiffData>>
   integrations: (repoDir: string) => Promise<GitUiResult<GitIntegrationsData>>
   mergeIntegration: (input: GitMergeIntegrationInput) => Promise<GitUiResult<GitMergeIntegrationData>>
+  dismissIntegration?: (input: GitDismissIntegrationInput) => Promise<GitUiResult<GitDismissIntegrationData>>
   stage: (input: GitStageInput) => Promise<GitUiResult<GitStageData>>
   unstage: (input: GitStageInput) => Promise<GitUiResult<GitStageData>>
   discard: (input: GitDiscardInput) => Promise<GitUiResult<GitDiscardData>>

@@ -682,6 +682,9 @@ async function mergeTaskIntegrationToBaseLocked(
   }
   const integration = task.integration
   if (!integration) return { ok: false, stale: options.expectedSourceSha !== undefined, error: '该任务没有可合并的集成分支记录' }
+  if (integration.mode === 'dismissed') {
+    return { ok: false, error: '该任务的集成分支已标记为弃用 / 已人工同步，无需再次合入' }
+  }
   if ((options.expectedSourceBranch !== undefined || options.expectedTargetBranch !== undefined)
     && (!options.expectedSourceSha || !options.expectedTargetSha)) {
     return { ok: false, stale: true, error: '审查合入需要源和目标的完整提交，请刷新后重试' }

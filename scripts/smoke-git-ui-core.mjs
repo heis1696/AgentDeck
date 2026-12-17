@@ -46,6 +46,8 @@ try {
     stdin: { contents: ['index', 'lock', 'exec', 'output', 'sync', 'credentials', 'integration', 'guard'].map(name => `export * from './src/main/git-ui/${name}'`).join('\n') + `
       export * from './src/shared/git-ui'
       export * from './src/main/ipc/git-ui'
+      export { createWorktreeAtBranch } from './src/main/git'
+      export { mergeTaskIntegrationToBase } from './src/main/auto-merge'
       export { handlers } from 'electron'`, resolveDir: root },
     plugins: [{ name: 'ipc-stub', setup(builder) {
       builder.onResolve({ filter: /^electron$/ }, () => ({ path: 'electron', namespace: 'stub' }))
@@ -56,7 +58,7 @@ try {
     bundle: true, platform: 'node', format: 'cjs', outfile
   })
   const { GitWorkbenchService, GitOutput, GitCredentialVault, parsePorcelainV2Z, runGitStream, withRepoWriteLock, registerGitUiIpc, handlers } = createRequire(import.meta.url)(outfile)
-  const { sanitizeGitOutput, sync, formatSyncSummary, normalizeGitCredentialHost, detectGitCredentialProvider, defaultGitPatUsername, buildGitPatCreateUrl, looksLikeGitPat, classifyGitAuthFailure, detectSystemHelper, parseSystemHelperValues } = createRequire(import.meta.url)(outfile)
+  const { sanitizeGitOutput, sync, formatSyncSummary, normalizeGitCredentialHost, detectGitCredentialProvider, defaultGitPatUsername, buildGitPatCreateUrl, looksLikeGitPat, classifyGitAuthFailure, detectSystemHelper, parseSystemHelperValues, isArchivedIntegrationItem } = createRequire(import.meta.url)(outfile)
   assert.equal(sanitizeGitOutput('https://abc@host http://user:pass@host'), 'https://***@host http://***@host')
   assert.equal(sanitizeGitOutput('Authorization: Bearer partial'), 'Authorization: Bearer ***')
   assert.equal(sanitizeGitOutput('Authorization: xyz\nnext'), 'Authorization: ***\nnext')
@@ -144,7 +146,7 @@ try {
   registerGitUiIpc({ gitWorkbench: service })
   const preload = fs.readFileSync(path.join(root, 'src/preload/index.ts'), 'utf8')
   const invokes = [...preload.matchAll(/invoke\('(git-ui:[^']+)'/g)].map(match => match[1])
-  assert.equal(invokes.length, 36)
+  assert.equal(invokes.length, 37)
   assert.deepEqual([...handlers.keys()].sort(), invokes.sort())
   for (const handle of handlers.values()) code(await handle({}, null), 'bad-request')
   code(await handlers.get('git-ui:stage')({}, { dir, files: ['../outside'] }), 'bad-request')
@@ -186,6 +188,17 @@ try {
   for (const field of ['expectedSourceBranch', 'expectedTargetBranch', 'conflictAgentId']) {
     code(await submit({}, { ...review, [field]: 'bad\nvalue' }), 'bad-request')
   }
+  const dismissIpc = handlers.get('git-ui:dismiss-integration')
+  for (const badDismiss of [
+    { dir },
+    { dir, taskId: 'task', unknownKey: true },
+    { dir, taskId: '../bad' },
+    { dir, branch: '--bad' },
+    { dir, branch: 'a..b' },
+    { dir, worktreePath: 'relative/wt' },
+    { dir, taskId: 'task', cleanup: 'yes' },
+    { dir, taskId: 'task', note: 'bad\x01note' }
+  ]) code(await dismissIpc({}, badDismiss), 'bad-request')
   fs.mkdirSync(dir)
   git('init', '-b', 'main')
   git('config', 'core.autocrlf', 'false')
@@ -1023,7 +1036,15 @@ try {
 
   // Verify integration preflight and pending counts in a disposable repository.
   {
-    const { inspectIntegrationHistory, getIntegrations, guardDirectory } = createRequire(import.meta.url)(outfile)
+    const { inspectIntegrationHistory, getIntegrations, guardDirectory, dismissIntegration, createWorktreeAtBranch, mergeTaskIntegrationToBase } = createRequire(import.meta.url)(outfile)
+    // Pure helper checks for isArchivedIntegrationItem
+    assert.equal(isArchivedIntegrationItem({ archived: true, mode: 'fallback_dirty', preflight: 'conflict' }), true)
+    assert.equal(isArchivedIntegrationItem({ archived: false, mode: 'dismissed', preflight: 'equivalent' }), false)
+    assert.equal(isArchivedIntegrationItem({ mode: 'dismissed' }), true)
+    assert.equal(isArchivedIntegrationItem({ preflight: 'equivalent' }), true)
+    assert.equal(isArchivedIntegrationItem({ preflight: 'merged' }), true)
+    assert.equal(isArchivedIntegrationItem({ mode: 'fallback_dirty', preflight: 'conflict' }), false)
+
     const repo = path.join(temp, 'preflight-repo')
     fs.mkdirSync(repo)
     const g = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', stdio: 'pipe' }).trimEnd()
@@ -1042,16 +1063,26 @@ try {
     const clean = await inspectIntegrationHistory(repo, target, source)
     assert.equal(clean.preflight, 'clean', JSON.stringify(clean))
     assert.equal((await inspectIntegrationHistory(repo, source, base)).preflight, 'merged')
+    // Single-commit cherry-equivalent matches git cherry before trees/merge-tree.
     g('checkout', '-b', 'identical', base); put('source', 'source\n'); g('add', 'source'); g('commit', '-m', 'same tree different commit')
     const identical = g('rev-parse', 'HEAD')
-    assert.equal((await inspectIntegrationHistory(repo, source, identical)).preflight, 'identical')
+    assert.equal((await inspectIntegrationHistory(repo, source, identical)).preflight, 'equivalent')
+    // Multi-commit source vs single-commit same tree (different patch-ids) still hits direct 'identical'.
+    g('checkout', '-b', 'identical-multi', base)
+    put('source', 'step1\n'); g('add', 'source'); g('commit', '-m', 'step1')
+    put('source', 'source\n'); g('add', 'source'); g('commit', '-m', 'step2')
+    const identicalMulti = g('rev-parse', 'HEAD')
+    assert.equal((await inspectIntegrationHistory(repo, source, identicalMulti)).preflight, 'identical')
     g('checkout', '-b', 'conflicting', base); put('shared', 'source change\n'); g('add', 'shared'); g('commit', '-m', 'conflict source')
     const conflictSource = g('rev-parse', 'HEAD')
     g('checkout', 'main'); put('shared', 'target change\n'); g('add', 'shared'); g('commit', '-m', 'conflict target')
     const conflictTarget = g('rev-parse', 'HEAD')
     g('checkout', '-b', 'equivalent', conflictTarget); put('source', 'source\n'); g('add', 'source'); g('commit', '-m', 'same change')
     const equivalent = g('rev-parse', 'HEAD')
-    const simulatedIdentical = await inspectIntegrationHistory(repo, equivalent, source)
+    const cherryEquiv = await inspectIntegrationHistory(repo, equivalent, source)
+    assert.equal(cherryEquiv.preflight, 'equivalent')
+    // Simulated merge-tree identical (two commits vs one equivalent result + unrelated shared change) returns 'identical' with simulation reason.
+    const simulatedIdentical = await inspectIntegrationHistory(repo, equivalent, identicalMulti)
     assert.equal(simulatedIdentical.preflight, 'identical')
     assert.match(simulatedIdentical.preflightReason, /\u6a21\u62df/)
     g('checkout', 'main')
@@ -1085,6 +1116,253 @@ try {
     assert.ok(beforeStatus.includes('uncommitted'))
     assert.ok(beforeRefs.includes('agentdeck/task-one'))
     assert.ok(beforeIndex.length > 0)
+  }
+
+  // ===== 等价同步识别 + 状态分层 + 弃用/清理闭环（git cherry / squash / tiering / dismissIntegration） =====
+  {
+    const { inspectIntegrationHistory, getIntegrations, guardDirectory, dismissIntegration, createWorktreeAtBranch, mergeTaskIntegrationToBase } = createRequire(import.meta.url)(outfile)
+    const repo = path.join(temp, 'equivalent-dismiss-repo')
+    fs.mkdirSync(repo)
+    const g = (...args) => execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', stdio: 'pipe' }).trimEnd()
+    const put = (name, value) => fs.writeFileSync(path.join(repo, name), value)
+    g('init', '-b', 'main'); g('config', 'user.name', 'Test'); g('config', 'user.email', 'test@example.com')
+    put('app.txt', 'v0\n'); g('add', '.'); g('commit', '-m', 'base')
+
+    // 1) 多提交 cherry-pick 等价同步 + main 后续修改同一文件（原本 merge-tree 会报 conflict）
+    g('checkout', '-b', 'agentdeck/task-cherry')
+    put('cherry1.txt', 'c1\n'); g('add', '.'); g('commit', '-m', 'cherry commit 1')
+    const c1 = g('rev-parse', 'HEAD')
+    put('cherry2.txt', 'c2\n'); g('add', '.'); g('commit', '-m', 'cherry commit 2')
+    const c2 = g('rev-parse', 'HEAD')
+    g('checkout', 'main')
+    put('main-ahead.txt', 'ahead\n'); g('add', '.'); g('commit', '-m', 'main moves before cherry-pick')
+    const cherryBaseMain = g('rev-parse', 'HEAD')
+    g('cherry-pick', c1, c2)
+    put('cherry1.txt', 'c1-edited-on-main\n'); g('add', '.'); g('commit', '-m', 'main diverges on same file')
+
+    // 2) 多提交 squash 合并到 main + main 后续修改同一文件（原本 merge-tree 会报 conflict）
+    g('checkout', '-b', 'agentdeck/task-squash')
+    put('sq.txt', 'sq-step1\n'); g('add', '.'); g('commit', '-m', 'squash step 1')
+    put('sq.txt', 'sq-final\n'); put('sq2.txt', 'sq2\n'); g('add', '.'); g('commit', '-m', 'squash step 2')
+    g('checkout', 'main')
+    g('merge', '--squash', 'agentdeck/task-squash'); g('commit', '-m', 'squashed task-squash')
+    put('sq.txt', 'sq-edited-on-main\n'); g('add', '.'); g('commit', '-m', 'main modifies squashed file')
+
+    // 3) 真正未同步且有冲突的分支
+    g('checkout', '-b', 'agentdeck/task-conflict')
+    put('app.txt', 'task-conflict-change\n'); g('add', '.'); g('commit', '-m', 'real conflict')
+    g('checkout', 'main')
+    put('app.txt', 'main-conflict-change\n'); g('add', '.'); g('commit', '-m', 'main conflict')
+
+    // 4) 非 pending 孤立 agentdeck/task-* 分支（未合入且无任务记录）
+    g('checkout', '-b', 'agentdeck/task-orphan-unmerged')
+    put('orphan-file.txt', 'orphan\n'); g('add', '.'); g('commit', '-m', 'orphan commit')
+    g('checkout', 'main')
+
+    // 5) 含 merge commit 的分支不应被 git cherry 误判为 equivalent
+    g('checkout', '-b', 'agentdeck/task-has-merge', cherryBaseMain)
+    g('merge', '--no-ff', '-m', 'merge into task', 'agentdeck/task-cherry')
+    g('checkout', 'main')
+    assert.notEqual((await inspectIntegrationHistory(repo, g('rev-parse', 'HEAD'), g('rev-parse', 'agentdeck/task-has-merge'))).preflight, 'equivalent')
+    g('branch', '-D', 'agentdeck/task-has-merge')
+
+    const cherryPreflight = await inspectIntegrationHistory(repo, g('rev-parse', 'HEAD'), g('rev-parse', 'agentdeck/task-cherry'))
+    assert.equal(cherryPreflight.preflight, 'equivalent')
+    assert.match(cherryPreflight.preflightReason || '', /等价补丁/)
+
+    const squashPreflight = await inspectIntegrationHistory(repo, g('rev-parse', 'HEAD'), g('rev-parse', 'agentdeck/task-squash'))
+    assert.equal(squashPreflight.preflight, 'equivalent')
+    assert.match(squashPreflight.preflightReason || '', /累计变更.*等价提交/)
+
+    const storeTasks = [
+      { id: 'cherry', title: 'cherry synced', status: 'done', workdir: repo, createdAt: 100, integration: { branch: 'agentdeck/task-cherry', mode: 'fallback_conflict' } },
+      { id: 'squash', title: 'squash synced', status: 'done', workdir: repo, createdAt: 200, integration: { branch: 'agentdeck/task-squash', mode: 'fallback_conflict' } },
+      { id: 'conflict', title: 'real conflict', status: 'done', workdir: repo, createdAt: 300, integration: { branch: 'agentdeck/task-conflict', mode: 'fallback_conflict', pendingBranches: ['agentdeck/task-conflict'] } }
+    ]
+    const pushedIds = []
+    const releasedDirs = []
+    const store = {
+      list: () => storeTasks,
+      get: id => storeTasks.find(t => t.id === id),
+      update: (id, patch) => {
+        const t = storeTasks.find(item => item.id === id)
+        if (!t) return undefined
+        Object.assign(t, patch)
+        return t
+      },
+      claimGitOperation: () => ({ token: 'tok', owner: { pid: process.pid, instance: 'smoke', token: 'tok' }, createdAt: Date.now() }),
+      releaseGitOperation: () => {}
+    }
+    const runner = {
+      mergeTaskToBase: (id, opts) => mergeTaskIntegrationToBase({ store, pushTask: id => pushedIds.push(id), note: () => {}, releaseWorktreeSessions: async d => { releasedDirs.push(d); return true } }, id, opts),
+      pushTask: id => pushedIds.push(id),
+      releaseWorktreeSessions: async d => { releasedDirs.push(d); return true }
+    }
+    const deps = { store, issueStore: { get: () => undefined }, runner, output: new GitOutput(temp) }
+    const tierSvc = new GitWorkbenchService({
+      userData: temp,
+      recentDirs: () => [repo],
+      openPath: async () => '',
+      credentialCrypto,
+      trashItem: async target => fs.unlinkSync(target),
+      showItemInFolder: () => {},
+      store,
+      issueStore: deps.issueStore,
+      runner,
+      ai: { agents: [], presets: [], createTask: input => input, enqueueTask: async () => {} }
+    })
+    registerGitUiIpc({ gitWorkbench: tierSvc })
+    try {
+      const listed1 = data(await tierSvc.integrations(repo))
+      const guard1 = await guardDirectory(deps, repo)
+      assert.equal(guard1.pendingIntegrationCount, 1, '仅真正未同步冲突分支计入待合入计数')
+      const cherryItem = listed1.items.find(i => i.taskId === 'cherry')
+      const squashItem = listed1.items.find(i => i.taskId === 'squash')
+      const conflictItem = listed1.items.find(i => i.taskId === 'conflict')
+      const orphanItem = listed1.items.find(i => i.branch === 'agentdeck/task-orphan-unmerged')
+      assert.equal(cherryItem?.preflight, 'equivalent')
+      assert.equal(cherryItem?.needsMerge, false)
+      assert.equal(cherryItem?.archived, true)
+      assert.equal(cherryItem?.archiveReason, 'equivalent')
+      assert.equal(isArchivedIntegrationItem(cherryItem), true)
+      assert.equal(squashItem?.preflight, 'equivalent')
+      assert.equal(squashItem?.needsMerge, false)
+      assert.equal(squashItem?.archived, true)
+      assert.equal(squashItem?.archiveReason, 'equivalent')
+      assert.equal(conflictItem?.preflight, 'conflict')
+      assert.equal(conflictItem?.needsMerge, true)
+      assert.equal(conflictItem?.archived, false)
+      assert.equal(isArchivedIntegrationItem(conflictItem), false)
+      assert.equal(orphanItem?.needsMerge, false)
+      assert.equal(orphanItem?.archived, true)
+      assert.equal(orphanItem?.archiveReason, 'orphan')
+      assert.notEqual(orphanItem?.preflight, 'conflict')
+      // 非归档待合入排最前，已归档排在末尾
+      assert.equal(listed1.items[0].taskId, 'conflict')
+      assert.ok(listed1.items.slice(1).every(item => item.archived === true))
+
+      // 多阶段接力任务：仅标记弃用（不清理分支），联动更新同分支所有阶段，计数立刻归 0
+      storeTasks.push(
+        { id: 'conflict-s1', title: 'stage 1', status: 'done', workdir: repo, phaseIndex: 0, createdAt: 310, integration: { branch: 'agentdeck/task-conflict', mode: 'integration_branch' } },
+        { id: 'conflict-s2', title: 'stage 2', status: 'done', workdir: repo, phaseIndex: 1, continuesFrom: 'conflict-s1', createdAt: 320, integration: { branch: 'agentdeck/task-conflict', mode: 'fallback_conflict', pendingBranches: ['agentdeck/task-conflict'] } }
+      )
+      const dismissedOnly = data(await handlers.get('git-ui:dismiss-integration')({}, {
+        dir: repo,
+        taskId: 'conflict-s2',
+        branch: 'agentdeck/task-conflict',
+        cleanup: false,
+        note: '已人工cherry-pick同步',
+        expectedHeadSha: g('rev-parse', 'HEAD'),
+        expectedBranch: 'main'
+      }))
+      assert.deepEqual(dismissedOnly.updatedTaskIds.sort(), ['conflict', 'conflict-s1', 'conflict-s2'].sort())
+      assert.equal(store.get('conflict-s1').integration.mode, 'dismissed')
+      assert.equal(store.get('conflict-s2').integration.mode, 'dismissed')
+      assert.equal(store.get('conflict').integration.mode, 'dismissed')
+      assert.equal(store.get('conflict-s2').integration.pendingBranches, undefined)
+      assert.ok(typeof store.get('conflict-s2').integration.dismissedAt === 'number')
+      assert.equal(store.get('conflict-s2').integration.note, '已人工cherry-pick同步')
+      assert.ok(pushedIds.includes('conflict-s2'))
+      assert.equal(await guardDirectory(deps, repo).then(r => r.pendingIntegrationCount), 0)
+      const listed2 = data(await tierSvc.integrations(repo))
+      const dismissedConflictItem = listed2.items.find(i => i.branch === 'agentdeck/task-conflict')
+      assert.equal(dismissedConflictItem?.mode, 'dismissed')
+      assert.equal(dismissedConflictItem?.needsMerge, false)
+      assert.equal(dismissedConflictItem?.archived, true)
+      assert.equal(dismissedConflictItem?.archiveReason, 'dismissed')
+      assert.notEqual(dismissedConflictItem?.preflight, 'conflict')
+      // 已弃用任务再调用合入应被拒绝
+      const rejectedMerge = await mergeTaskIntegrationToBase({ store, pushTask: () => {}, note: () => {} }, 'conflict-s2')
+      assert.equal(rejectedMerge.ok, false)
+      assert.match(rejectedMerge.error, /已标记为弃用/)
+      // 审计日志已记录
+      assert.ok(data(await tierSvc.outputList(repo)).some(entry => entry.cmd.includes('dismiss-integration')))
+
+      // 同分支旧任务未更新时（旧任务仍挂 pending），首选任务已 dismissed 绝不复活待合入计数
+      storeTasks.push(
+        { id: 'revive-old', title: 'old', status: 'done', workdir: repo, phaseIndex: 0, createdAt: 100, integration: { branch: 'agentdeck/task-revive', mode: 'integration_branch' } },
+        { id: 'revive-new', title: 'new', status: 'done', workdir: repo, phaseIndex: 1, continuesFrom: 'revive-old', createdAt: 200, integration: { branch: 'agentdeck/task-revive', mode: 'dismissed', dismissedAt: Date.now() } }
+      )
+      g('branch', 'agentdeck/task-revive', 'agentdeck/task-orphan-unmerged')
+      assert.equal((await guardDirectory(deps, repo)).pendingIntegrationCount, 0)
+
+      // 弃用并清理：移除非活跃托管 worktree + 删除 agentdeck/task-* 分支；拒绝删普通分支；拒绝弃用运行中任务
+      g('checkout', '-b', 'agentdeck/task-cleanwt')
+      put('wt-file.txt', 'wt work\n'); g('add', '.'); g('commit', '-m', 'wt commit')
+      g('checkout', 'main')
+      const cleanWt = await createWorktreeAtBranch(repo, 'task-cleanwt-wt', 'agentdeck/task-cleanwt', 'cleanwt')
+      assert.ok(cleanWt)
+      fs.writeFileSync(path.join(cleanWt.path, 'dirty-leftover.txt'), 'wip\n')
+      storeTasks.push({
+        id: 'cleanwt', title: 'cleanup target', status: 'done', workdir: cleanWt.path, worktree: cleanWt.metadata,
+        integration: { branch: 'agentdeck/task-cleanwt', mode: 'fallback_dirty' }
+      })
+      const cleaned = data(await tierSvc.dismissIntegration({
+        dir: repo, taskId: 'cleanwt', branch: 'agentdeck/task-cleanwt', worktreePath: cleanWt.path, cleanup: true
+      }))
+      assert.equal(cleaned.removedWorktree, true)
+      assert.equal(cleaned.deletedBranch, true)
+      assert.equal(fs.existsSync(cleanWt.path), false)
+      assert.equal(g('branch', '--list', 'agentdeck/task-cleanwt'), '')
+      assert.equal(store.get('cleanwt').worktree.cleanupStatus, 'removed')
+      assert.ok(releasedDirs.includes(cleanWt.path))
+
+      // 拒绝删除普通分支（cleanup: true 且非 agentdeck/task-*）
+      g('branch', 'feature/keep-me')
+      code(await tierSvc.dismissIntegration({ dir: repo, taskId: 'cherry', branch: 'feature/keep-me', cleanup: true }), 'bad-request')
+      assert.equal(g('branch', '--list', 'feature/keep-me').trim(), 'feature/keep-me')
+
+      // 孤立无主且干净的 worktree 项与非活跃已弃用 worktree 项归档分层
+      g('checkout', '-b', 'orphan-wt-branch')
+      put('orphan-wt.txt', 'orphan wt\n'); g('add', '.'); g('commit', '-m', 'orphan wt')
+      g('checkout', 'main')
+      const orphanWt = await createWorktreeAtBranch(repo, 'orphan-wt-dir', 'orphan-wt-branch', 'missing-owner')
+      assert.ok(orphanWt)
+      const listedOrphanWt = data(await tierSvc.integrations(repo)).items.find(i => i.kind === 'worktree' && i.worktreePath === orphanWt.path)
+      assert.equal(listedOrphanWt?.archived, true)
+      assert.equal(listedOrphanWt?.archiveReason, 'orphan')
+      assert.equal(listedOrphanWt?.needsMerge, false)
+      // 绑定非活跃已弃用任务 -> archiveReason: 'dismissed'
+      storeTasks.push({ id: 'missing-owner', title: 'dismissed wt', status: 'done', workdir: orphanWt.path, worktree: orphanWt.metadata, integration: { mode: 'dismissed', dismissedAt: Date.now() } })
+      const listedDismissedWt = data(await tierSvc.integrations(repo)).items.find(i => i.kind === 'worktree' && i.worktreePath === orphanWt.path)
+      assert.equal(listedDismissedWt?.archived, true)
+      assert.equal(listedDismissedWt?.archiveReason, 'dismissed')
+      // 清理托管目录但不删普通分支 orphan-wt-branch
+      const cleanedOrphanWt = data(await tierSvc.dismissIntegration({ dir: repo, worktreePath: orphanWt.path, cleanup: true }))
+      assert.equal(cleanedOrphanWt.removedWorktree, true)
+      assert.equal(cleanedOrphanWt.deletedBranch, false)
+      assert.equal(g('branch', '--list', 'orphan-wt-branch').trim(), 'orphan-wt-branch')
+
+      // 乐观锁校验（stale-ref）
+      code(await tierSvc.dismissIntegration({ dir: repo, taskId: 'cherry', expectedHeadSha: '0'.repeat(40) }), 'stale-ref')
+      code(await tierSvc.dismissIntegration({ dir: repo, taskId: 'cherry', expectedBranch: 'other-branch' }), 'stale-ref')
+
+      // 多分支 pendingBranches 部分弃用：仅移除指定分支并保留其余待合入分支，全部移除后才转 dismissed
+      storeTasks.push({
+        id: 'multi-pending', title: 'multi pending', status: 'done', workdir: repo,
+        integration: { branch: 'agentdeck/task-m1', mode: 'fallback_conflict', pendingBranches: ['agentdeck/task-m1', 'agentdeck/task-m2'] }
+      })
+      data(await tierSvc.dismissIntegration({ dir: repo, taskId: 'multi-pending', branch: 'agentdeck/task-m1' }))
+      assert.equal(store.get('multi-pending').integration.mode, 'fallback_conflict')
+      assert.deepEqual(store.get('multi-pending').integration.pendingBranches, ['agentdeck/task-m2'])
+      assert.equal(store.get('multi-pending').integration.branch, 'agentdeck/task-m2')
+      data(await tierSvc.dismissIntegration({ dir: repo, taskId: 'multi-pending', branch: 'agentdeck/task-m2' }))
+      assert.equal(store.get('multi-pending').integration.mode, 'dismissed')
+      assert.equal(store.get('multi-pending').integration.pendingBranches, undefined)
+
+      // 拒绝弃用运行中 / 执行 Git 操作中的任务（locked-by-task）
+      storeTasks.push({ id: 'running-task', title: 'running', status: 'running', workdir: repo, integration: { branch: 'agentdeck/task-running-task', mode: 'integration_branch' } })
+      code(await tierSvc.dismissIntegration({ dir: repo, taskId: 'running-task' }), 'locked-by-task')
+      code(await dismissIntegration(deps, repo, { dir: repo, taskId: 'running-task' }), 'locked-by-task')
+      storeTasks.pop()
+      storeTasks.push({ id: 'gitop-task', title: 'gitop', status: 'done', workdir: repo, gitOperation: { token: 'op' }, integration: { branch: 'agentdeck/task-gitop-task', mode: 'integration_branch' } })
+      code(await dismissIntegration(deps, repo, { dir: repo, taskId: 'gitop-task' }), 'locked-by-task')
+      storeTasks.pop()
+    } finally {
+      tierSvc.dispose()
+      // 恢复之前由 registerGitUiIpc 注册的默认 service handler（虽然本脚本已到末尾）
+      registerGitUiIpc({ gitWorkbench: service })
+    }
   }
 
   console.log('Git UI core smoke passed')
