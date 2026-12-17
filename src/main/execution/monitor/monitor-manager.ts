@@ -103,6 +103,8 @@ export class MonitorManager {
   monotonicNow(): number { return this.clock.monotonicNow() }
   /** 暴露当前唯一物理定时器句柄（只读兼容投影用，绝不建第二套定时器） */
   activeTimerHandle(): unknown { return this.timer?.timer }
+  /** 宿主管理器是否已关停（disposed 后禁止新开受控操作与补发正式事件） */
+  isDisposed(): boolean { return this.disposed }
   setMode(mode: MonitorModeConfig): void {
     const owners: TargetKey[] = []
     for (const entry of this.entries.values()) {

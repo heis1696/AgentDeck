@@ -1632,8 +1632,8 @@ const MUTATIONS = [
     mutations: [
       {
         file: 'src/main/git.ts',
-        find: 'await reclaimWorktreeUnlocked(wtPath, { force: true, expectedGenerationId: generationId }).catch(() => {})',
-        replace: 'await reclaimWorktreeUnlocked(wtPath, { force: true, deleteBranch: true, expectedGenerationId: generationId }).catch(() => {})'
+        find: 'const rec = await reclaimWorktreeUnlocked(wtPath, { force: forceEvict, expectedOwnerTaskId: WORKTREE_POOL_OWNER, expectedGenerationId: generationId })',
+        replace: 'const rec = await reclaimWorktreeUnlocked(wtPath, { force: forceEvict, deleteBranch: true, expectedOwnerTaskId: WORKTREE_POOL_OWNER, expectedGenerationId: generationId })'
       }
     ],
     bundles: [{ src: 'src/main/git.ts', var: 'GIT' }],

@@ -9,15 +9,17 @@
 //   I4.3 互斥键 = `delegate:sha256(taskId, expectedRunId, to, prompt)`，与落盘 dedupeKey 同格式；
 //   I4.4 dispatchHold 三步 = 登记 holding → setWorktreeOwner 磁盘绑定 → updateIf(出生身份+holding) 翻面 → 入队前复核；
 //   closeSpawnedChild 条件撤销/让位 = updateIf 落空给具名让位拒单并返回 claimed ?? null。
-import type { Task, ThinkingLevel, ThinkingSource, WorktreeInfo } from '../../shared/types'
+import type { Task, TaskEvent, ThinkingLevel, ThinkingSource, WorktreeInfo } from '../../shared/types'
 import type { TaskExpectation, TaskStore } from '../store'
 import { parseSparseAttr, sanitizeChildPrompt, MAX_DEPTH, MAX_TOTAL_ROUNDS, type AgentLike, type DelegateCall, type InvestigateCall } from '../delegate'
 import { deriveWorkspaceKeySync, isSubordinateActiveForLeader } from '../../shared/team-evolution'
 import { buildChildPrompt, investigationTaskPrompt } from '../prompts'
 import { probeCurrentBranch, createWorktree, setWorktreeOwner, reclaimWorktree, replayLeaderBaseline, type WorktreeSparseOutcome } from '../git'
-import { runCondition, type RunClaim } from './identity'
+import { runCondition, runIdentity, type RunClaim } from './identity'
 import { gitRepositoryProbe } from './git-probe-cache'
 import type { DelegateLedger } from './delegate-ledger'
+import type { MonitorManager } from './monitor'
+import { emitWorktreeCleanupVerificationEvent, type WorktreeBuildMonitorEventMeta, type WorktreeCleanupAuditCause } from './worktree-build-monitor'
 import { createHash } from 'node:crypto'
 import path from 'node:path'
 
@@ -85,6 +87,10 @@ export interface ChildSpawnerPorts {
   readonly ancestorBudget: (taskId: string) => { inherited: number; depth: number; ancestors: Set<string> }
   /** 委派台账（批次 4a）：同键互斥窄面 + seenKeys 登记 + 具名拒单落账 + worker 编号预留 */
   readonly ledger: DelegateLedger
+  /** 宿主统一监测器（M7：建工作树 worktree-build 交权，enforce 模式零双裁决者） */
+  readonly monitorManager?: MonitorManager
+  /** 独立宿主监测事件写入口（I05：严禁经 onEvent，不续命看门狗、不触委派嗅探） */
+  readonly emitHostMonitorEvent?: (taskId: string, event: Omit<TaskEvent, 'seq'>, expected?: TaskExpectation) => void
 }
 
 export class ChildSpawner {
@@ -93,6 +99,14 @@ export class ChildSpawner {
   private readonly store: ChildSpawnerPorts['store']
   /** 委派台账（批次 4a 窄方法面）：互斥登记 / seenKeys / 具名拒单 / worker 编号 */
   private readonly ledger: DelegateLedger
+  /** holding 子单收口审计上下文（按 childId 暂存，保持 closeSpawnedChild 签名与既有变异锚文不变） */
+  private readonly handoverAudits = new Map<string, {
+    monitorId?: string
+    targetName: string
+    wtRunId?: string
+    terminalExpected: TaskExpectation
+    emitMonitorEvent?: (event: Omit<TaskEvent, 'seq'>, meta?: WorktreeBuildMonitorEventMeta) => void
+  }>()
 
   constructor(ports: ChildSpawnerPorts) {
     this.ports = ports
@@ -112,6 +126,97 @@ export class ChildSpawner {
   private enforceMeetingGuard(task: Task): boolean { return this.ports.enforceMeetingGuard(task) }
   private reserveWorkerIndex(taskId: string) { return this.ledger.reserveWorkerIndex(taskId) }
   private recordDelegateRejection(taskId: string, reason: string, dispatch?: { to: string; prompt: string }) { this.ledger.recordDelegateRejection(taskId, reason, dispatch) }
+
+  /**
+   * 统一建单交接失败回滚出口（I16）：覆盖建树后失活、回放拒单、绑定失败与 holding 撤销四条交接失败路径。
+   * - 仅在持有可信 expectedTipSha 时启用 deleteBranch:true + expectedBranchTipSha 原子条件删枝；
+   * - 缺失可信 expectedTipSha 时一律设置 deleteBranch:false（严禁省略参数回落到无条件 branch -D）；
+   * - 若上游已标记 preserveScene（如回放期间检测到并发新提交 B），直接 fail-closed 保留目录与分支；
+   * - 统一发出阶段 4 关联清理与残留核验审计（emitWorktreeCleanupVerificationEvent）。
+   */
+  private async reclaimHandoverWorktree(input: {
+    taskId: string
+    leaderDir: string
+    wtPath: string
+    worktree: WorktreeInfo
+    expectedOwnerTaskId: string
+    expectedTipSha?: string
+    phaseLabel: string
+    cause: WorktreeCleanupAuditCause
+    targetName: string
+    monitorId?: string
+    wtRunId?: string
+    emitMonitorEvent?: (event: Omit<TaskEvent, 'seq'>, meta?: WorktreeBuildMonitorEventMeta) => void
+    preserveSceneReason?: string
+  }): Promise<{ ok: boolean; failureReason?: string; residue: string[] }> {
+    const name = path.basename(input.wtPath)
+    const tipSha = input.expectedTipSha?.trim() || ''
+    if (input.preserveSceneReason) {
+      const residue = [`目录 ${input.wtPath}`, ...(input.worktree.branch ? [`分支 ${input.worktree.branch}（检测到并发新提交，禁止覆盖或删除）`] : [])]
+      emitWorktreeCleanupVerificationEvent({
+        manager: this.ports.monitorManager,
+        onMonitorEvent: input.emitMonitorEvent,
+        sourceMonitorId: input.monitorId,
+        targetId: name,
+        targetLabel: `${input.targetName} · ${name}`,
+        runId: input.wtRunId,
+        cause: input.cause,
+        report: {
+          cleaned: false,
+          ownership: 'foreign',
+          residue,
+          summary: `${input.phaseLabel}检测到非预期提交或归属变化，保留目录与分支现场（${input.preserveSceneReason}）`
+        }
+      })
+      return { ok: false, failureReason: input.preserveSceneReason, residue }
+    }
+    let failureReason = ''
+    let cleanupResult: Awaited<ReturnType<typeof reclaimWorktree>> | undefined
+    try {
+      cleanupResult = await reclaimWorktree(input.wtPath, {
+        force: true,
+        deleteBranch: Boolean(tipSha),
+        expectedOwnerTaskId: input.expectedOwnerTaskId,
+        ...(input.worktree.generationId ? { expectedGenerationId: input.worktree.generationId } : {}),
+        ...(tipSha ? { expectedBranchTipSha: tipSha } : {})
+      })
+      if (!cleanupResult.ok) {
+        failureReason = `回收结果 ${cleanupResult.status}：${cleanupResult.reason ?? '未知原因'}`
+      } else if (!tipSha && input.worktree.branch) {
+        failureReason = `缺少可信预期基线 SHA，已保守保留分支 ${input.worktree.branch}`
+      }
+    } catch (error) {
+      failureReason = `回收异常：${error instanceof Error ? error.message : String(error)}`
+    }
+    const residue = cleanupResult?.residue?.length
+      ? [...cleanupResult.residue]
+      : (!tipSha && input.worktree.branch
+        ? [`分支 ${input.worktree.branch}（缺少可信预期基线 SHA，保守保留）`]
+        : (failureReason ? [`目录 ${input.wtPath}`] : []))
+    const ownership = failureReason && /owner|generation|pointer|not owned|mismatch|偏离预期基线/i.test(failureReason)
+      ? 'foreign' as const
+      : 'owned' as const
+    emitWorktreeCleanupVerificationEvent({
+      manager: this.ports.monitorManager,
+      onMonitorEvent: input.emitMonitorEvent,
+      sourceMonitorId: input.monitorId,
+      targetId: name,
+      targetLabel: `${input.targetName} · ${name}`,
+      runId: input.wtRunId,
+      cause: input.cause,
+      report: {
+        cleaned: !failureReason,
+        ownership,
+        residue,
+        summary: !failureReason
+          ? `${input.phaseLabel}已核验本人归属并清理工作树（${name}），残留核验：无残留`
+          : (ownership === 'foreign'
+            ? `${input.phaseLabel}归属或分支基线核验不符，拒绝清理并保留现场（${failureReason}）`
+            : `${input.phaseLabel}工作树回收存在残留（${failureReason}），现场保留并已记录`)
+      }
+    })
+    return { ok: !failureReason, ...(failureReason ? { failureReason } : {}), residue }
+  }
   /** 仅变异红测触达（红1/红5 把收口回退为旧代码的直接撤销），常态零调用 */
   private cancel(taskId: string): Promise<unknown> { return this.ports.cancel(taskId) }
   private workerCount(taskId: string) {
@@ -256,6 +361,7 @@ export class ChildSpawner {
     let workdir = task.workdir
     let unavailableReason: string | undefined
     let worktree: WorktreeInfo | undefined
+    let createdMonitorId: string | undefined
     // 稀疏检出属性（docs/WORKTREE-BIG-REPO-PERF.md §6.1/§7.3）：缺省=未声明，全量行为零变化；
     // 格式非法回落全量只注记；共享工作区队员不建 worktree，sparse 无处生效同样注记——协议
     // 层错误容忍与既有约定一致：不拒单、不静默
@@ -293,30 +399,55 @@ export class ChildSpawner {
       // worktree 创建与领队/其他子任务的 git 操作可能撞 index.lock：重试两次再放弃。
       // lastWtError 只记首次失败——后续重试撞上的是首次失败留下的残肢（branch already
       // exists 等），属余波而非原因；报余波会掩盖真凶（如 Filename too long 被顶掉）
-      let wt: { path: string; metadata: WorktreeInfo; sparse?: WorktreeSparseOutcome; pooled?: boolean } | null = null
+      let wt: { path: string; metadata: WorktreeInfo; sparse?: WorktreeSparseOutcome; pooled?: boolean; monitorId?: string } | null = null
       let lastWtError = ''
       const leaderDir = task.workdir
-      const reclaimCancelledWorktree = async (candidate: { path: string; metadata: WorktreeInfo }, phase: string) => {
-        let reason = ''
-        try {
-          const cleanup = await reclaimWorktree(candidate.path, { force: true, deleteBranch: true, expectedOwnerTaskId: taskId, expectedGenerationId: candidate.metadata.generationId })
-          if (!cleanup.ok) reason = `回收结果 ${cleanup.status}：${cleanup.reason ?? '未知原因'}`
-        } catch (error) {
-          reason = `回收异常：${error instanceof Error ? error.message : String(error)}`
-        }
-        if (!reason) return
+      const wtRunId = claim?.runId ?? expectedRunId
+      // 终态/清理审计仅放宽 status:'running'，仍严格保留 runId + executionOwner（防同 runId 换主或换代串写）
+      const terminalExpected: TaskExpectation = claim ? runIdentity(claim) : expected
+      const emitWorktreeMonitorEvent = (event: Omit<TaskEvent, 'seq'>, meta?: WorktreeBuildMonitorEventMeta) => {
+        if (!this.ports.emitHostMonitorEvent) return
+        const isTerminalOrCleanup = meta?.phase === 'ended' || meta?.stage === 'cleanup-verification'
+        this.ports.emitHostMonitorEvent(taskId, event, isTerminalOrCleanup ? terminalExpected : expected)
+      }
+      const reclaimCancelledWorktree = async (
+        candidate: { path: string; metadata: WorktreeInfo; monitorId?: string },
+        phase: string,
+        expectedTipSha: string = candidate.metadata.baseSha,
+        preserveSceneReason?: string
+      ) => {
+        const currentTask = this.store.get(taskId)
+        const cause = currentTask?.status === 'cancelled' ? 'user-stop' as const : 'caller-inactive' as const
+        const rec = await this.reclaimHandoverWorktree({
+          taskId,
+          leaderDir,
+          wtPath: candidate.path,
+          worktree: candidate.metadata,
+          expectedOwnerTaskId: taskId,
+          expectedTipSha,
+          phaseLabel: `取消后${phase}`,
+          cause,
+          targetName: target.name,
+          monitorId: candidate.monitorId,
+          wtRunId,
+          emitMonitorEvent: this.ports.emitHostMonitorEvent ? emitWorktreeMonitorEvent : undefined,
+          ...(preserveSceneReason ? { preserveSceneReason } : {})
+        })
+        if (rec.ok) return
         const name = path.basename(candidate.path)
-        const detail = `取消后${phase} worktree 回收失败（${reason}）；现场保留并已记录`
+        const detail = `取消后${phase} worktree 回收失败（${rec.failureReason ?? '未知原因'}）；现场保留并已记录`
         this.store.noteWorktreeCleanupFailure(leaderDir, { name, reason: detail, ownerTaskId: taskId })
         this.note(taskId, `⚠ ${detail}`)
       }
       let lastProgressPercent = -1
       let lastProgressNoteAt = 0
       const addStartedAt = Date.now()
+      const wtName = `${taskId}_c${workerIndex}`
+      let buildAborted = false
       for (let attempt = 0; attempt < 3 && !wt; attempt++) {
         if (attempt) await new Promise((r) => setTimeout(r, 500))
-        if (!active()) return null
-        wt = await createWorktree(leaderDir, `${taskId}_c${workerIndex}`, base, taskId, (m) => { if (!lastWtError) lastWtError = m }, {
+        if (!active() || buildAborted) return null
+        wt = await createWorktree(leaderDir, wtName, base, taskId, (m) => { if (!lastWtError) lastWtError = m }, {
           // 超时残肢清理部分失败（分支/注册残留）→ owner 时间线可见，重派撞
           // already exists 时现场与原因都查得到，不再静默
           onCleanupResidue: (failure) => { this.store.noteWorktreeCleanupFailure(leaderDir, failure) },
@@ -333,6 +464,22 @@ export class ChildSpawner {
             lastProgressNoteAt = now
             guardedNote(`↘ 隔离工作树检出中（${target.name}）：${percent}%（${done}/${total}）`)
           },
+          // 监测器中止（取消/失活/在途降级/宿主关停）立即阻断外层重试，绝不触发后续重建
+          onAborted: () => { buildAborted = true },
+          // M7：建树统一接入宿主 MonitorManager('worktree-build') 与四阶段 kind:'monitor' 可见状态
+          ...(this.ports.monitorManager || this.ports.emitHostMonitorEvent
+            ? {
+                monitor: {
+                  manager: this.ports.monitorManager,
+                  identity: { taskId, ...(wtRunId ? { runId: wtRunId } : {}) },
+                  targetId: wtName,
+                  targetLabel: `${target.name} · ${wtName}`,
+                  attempt: attempt + 1,
+                  isCallerActive: active,
+                  ...(this.ports.emitHostMonitorEvent ? { onMonitorEvent: emitWorktreeMonitorEvent } : {})
+                }
+              }
+            : {}),
           // 稀疏检出（声明 sparse 属性时）：建树侧目录校验/设置失败自行回落全量，
           // 结果带 sparse 观测面——成功/回落都在下方落时间线注记
           ...(sparseDirs.length ? { sparseDirs } : {})
@@ -341,6 +488,7 @@ export class ChildSpawner {
           if (wt) await reclaimCancelledWorktree(wt, '建树后')
           return null
         }
+        if (buildAborted) break
       }
       if (wt) {
         // 取池命中上时间线（归池可观测性）：秒级换基线复用，语义与全量建树无差别
@@ -351,6 +499,7 @@ export class ChildSpawner {
         }
         workdir = wt.path
         worktree = wt.metadata
+        createdMonitorId = wt.monitorId
         // 子单基线回放（multica「工作区即状态」不变量）：领队的未提交增量此刻只存在于
         // 领队工作区，子单的隔离 worktree 看不见就等于白派单。在子 agent 拿到 cwd 之前，
         // 用私有 index 把增量采集成一个提交回放进子 worktree（不修改领队工作区与用户 index；
@@ -359,20 +508,37 @@ export class ChildSpawner {
         // 稀疏生效的单带范围（§6.3 回放并集）：回落全量/池化全量树整树物化，无并集必要（零变化）；
         // 池化稀疏复用（二期）结果同样带 applied 范围，并集照常生效
         const replay = await replayLeaderBaseline(task.workdir, wt.path, wt.metadata.baseSha, undefined, {
-          ...(wt.sparse?.status === 'applied' && wt.sparse.dirs?.length ? { sparseDirs: wt.sparse.dirs } : {})
+          ...(wt.sparse?.status === 'applied' && wt.sparse.dirs?.length ? { sparseDirs: wt.sparse.dirs } : {}),
+          expectedWorktree: {
+            repoDir: wt.metadata.repoDir,
+            branch: wt.metadata.branch,
+            generationId: wt.metadata.generationId ?? '',
+            ownerTaskId: wt.metadata.ownerTaskId
+          }
         })
         if (!active()) {
-          await reclaimCancelledWorktree(wt, '基线回放后')
+          const expectedTip = replay.status === 'applied' && replay.commitSha ? replay.commitSha : wt.metadata.baseSha
+          // H1（I16）：回放已要求保留现场（并发提交 B / 异分支切换 / 代际变化）优先级高于领队取消或失活，绝不得 force 强删目录
+          await reclaimCancelledWorktree(wt, '基线回放后', expectedTip, replay.scenePreserved ? replay.reason : undefined)
           return null
         }
         if (replay.status === 'refused') {
-          let cleanupFailure: string | undefined
-          try {
-            const reclaimed = await reclaimWorktree(wt.path, { force: true, deleteBranch: true, expectedOwnerTaskId: taskId, expectedGenerationId: wt.metadata.generationId })
-            if (!reclaimed.ok) cleanupFailure = `拒单后的 worktree 回收失败（${reclaimed.status}）：${reclaimed.reason ?? '未知原因'}`
-          } catch (error) {
-            cleanupFailure = `拒单后的 worktree 回收异常：${String(error)}`
-          }
+          const rec = await this.reclaimHandoverWorktree({
+            taskId,
+            leaderDir,
+            wtPath: wt.path,
+            worktree: wt.metadata,
+            expectedOwnerTaskId: taskId,
+            expectedTipSha: wt.metadata.baseSha,
+            phaseLabel: '基线回放拒单后',
+            cause: 'replay-refused',
+            targetName: target.name,
+            monitorId: wt.monitorId,
+            wtRunId,
+            emitMonitorEvent: this.ports.emitHostMonitorEvent ? emitWorktreeMonitorEvent : undefined,
+            ...(replay.scenePreserved ? { preserveSceneReason: replay.reason } : {})
+          })
+          const cleanupFailure = rec.ok ? undefined : `拒单后的 worktree 回收未完成（${rec.failureReason ?? '未知原因'}）`
           if (cleanupFailure) {
             this.store.noteWorktreeCleanupFailure(leaderDir, {
               name: path.basename(wt.path),
@@ -408,7 +574,32 @@ export class ChildSpawner {
     } else if (task.workdir) {
       unavailableReason = 'Workspace is not a Git worktree; using the shared workspace'
     }
-    if (!active()) return null
+    if (!active()) {
+      if (worktree && workdir) {
+        await this.reclaimHandoverWorktree({
+          taskId,
+          leaderDir: task.workdir ?? '',
+          wtPath: workdir,
+          worktree,
+          expectedOwnerTaskId: taskId,
+          expectedTipSha: worktree.baseSha,
+          phaseLabel: '登记前失活',
+          cause: this.store.get(taskId)?.status === 'cancelled' ? 'user-stop' : 'caller-inactive',
+          targetName: target.name,
+          monitorId: createdMonitorId,
+          wtRunId: claim?.runId ?? expectedRunId,
+          ...(this.ports.emitHostMonitorEvent
+            ? {
+                emitMonitorEvent: (event: Omit<TaskEvent, 'seq'>, meta?: WorktreeBuildMonitorEventMeta) => {
+                  const isTerminalOrCleanup = meta?.phase === 'ended' || meta?.stage === 'cleanup-verification'
+                  this.ports.emitHostMonitorEvent!(taskId, event, isTerminalOrCleanup ? (claim ? runIdentity(claim) : expected) : expected)
+                }
+              }
+            : {})
+        })
+      }
+      return null
+    }
     const childInstruction = sanitizeChildPrompt(call.prompt, task.workdir ?? '')
     const childPrompt = buildChildPrompt(childInstruction, {
       sharedWorkspace: !!target.sharedWorkspace,
@@ -452,6 +643,22 @@ export class ChildSpawner {
         ...(task.meetingId ? { meetingId: task.meetingId, meetingTaskRole: 'investigation' as const, suppressIssue: true } : {})
       })
     if (worktree) {
+      const terminalExpectedForAudit: TaskExpectation = claim ? runIdentity(claim) : expected
+      const wtRunIdForAudit = claim?.runId ?? expectedRunId
+      this.handoverAudits.set(child.id, {
+        monitorId: createdMonitorId,
+        targetName: target.name,
+        wtRunId: wtRunIdForAudit,
+        terminalExpected: terminalExpectedForAudit,
+        ...(this.ports.emitHostMonitorEvent
+          ? {
+              emitMonitorEvent: (event: Omit<TaskEvent, 'seq'>, meta?: WorktreeBuildMonitorEventMeta) => {
+                const isTerminalOrCleanup = meta?.phase === 'ended' || meta?.stage === 'cleanup-verification'
+                this.ports.emitHostMonitorEvent!(taskId, event, isTerminalOrCleanup ? terminalExpectedForAudit : expected)
+              }
+            }
+          : {})
+      })
       // 归属交接三步（原建单路径，与恢复路径同一修法）：①登记（已成立，含 holding）
       // ②磁盘归属绑定 ③登记核实+翻面。setWorktreeOwner 以 false 报失败（git.ts 不抛错，
       // try/catch 接不住）——证据整体取自建树返回的元数据（世代/出生 owner/出生分支）；
@@ -465,6 +672,7 @@ export class ChildSpawner {
         // 仍 holding（无人能领取）：领队归属在绑定期间丢失 → 撤销 + 按子单归属尽力回收 + 具名拒单
         return this.closeSpawnedChild(taskId, child, call, expected, '领队归属已变化', child.id)
       }
+      this.handoverAudits.delete(child.id)
       worktree = { ...worktree, ownerTaskId: child.id }
     } else if (!active()) {
       // 无树子单同样尚在 holding：领队归属丢失 → 撤销 + 具名拒单（无现场可回收）
@@ -509,6 +717,9 @@ export class ChildSpawner {
    * 返回 null = 已按具名拒单收口；返回 Task = 让位（调用方原样交回，由在跑方驱动）。
    */
   private async closeSpawnedChild(taskId: string, child: Task, call: DelegateCall, expected: TaskExpectation, why: string, reclaimOwnerTaskId: string): Promise<Task | null> {
+    // M1：入口即取出并删除审计上下文，确保并发领取/记录消失/条件撤销落空等提前返回路径均零 Map 泄漏
+    const audit = this.handoverAudits.get(child.id)
+    this.handoverAudits.delete(child.id)
     const latest = this.store.get(child.id)
     if (!latest) return null
     if (latest.dispatchHold !== true || latest.status !== 'queued') {
@@ -525,20 +736,30 @@ export class ChildSpawner {
       return claimed ?? null
     }
     this.pushTask(latest.id)
-    // 撤销成立（提交时点仍未被领取）才走到这里：force 回收现场是安全的
+    // 撤销成立（提交时点仍未被领取）才走到这里：经统一交接回滚入口按预期基线 SHA 原子条件删枝并落阶段 4 清理审计
     let cleanup = ''
     if (latest.worktree && latest.workdir) {
-      try {
-        const reclaimed = await reclaimWorktree(latest.workdir, {
-          force: true, deleteBranch: true, expectedOwnerTaskId: reclaimOwnerTaskId,
-          ...(latest.worktree.generationId ? { expectedGenerationId: latest.worktree.generationId } : {})
-        })
-        if (!reclaimed.ok) cleanup = `；worktree 回收未完成（${reclaimed.status}：${reclaimed.reason ?? '未知原因'}），现场保留并已记录`
-      } catch (error) {
-        cleanup = `；worktree 回收异常（${error instanceof Error ? error.message : String(error)}），现场保留`
-      }
-      if (cleanup) {
-        const leaderDir = this.store.get(taskId)?.workdir ?? ''
+      const leaderDir = this.store.get(taskId)?.workdir ?? ''
+      const currentLeader = this.store.get(taskId)
+      const cause: WorktreeCleanupAuditCause = why.includes('归属绑定失败')
+        ? 'bind-failed'
+        : (currentLeader?.status === 'cancelled' ? 'user-stop' : 'caller-inactive')
+      const rec = await this.reclaimHandoverWorktree({
+        taskId,
+        leaderDir,
+        wtPath: latest.workdir,
+        worktree: latest.worktree,
+        expectedOwnerTaskId: reclaimOwnerTaskId,
+        expectedTipSha: latest.worktree.baseSha,
+        phaseLabel: `${why}后`,
+        cause,
+        targetName: audit?.targetName ?? call.to,
+        monitorId: audit?.monitorId,
+        wtRunId: audit?.wtRunId,
+        emitMonitorEvent: audit?.emitMonitorEvent
+      })
+      if (!rec.ok) {
+        cleanup = `；worktree 回收未完成（${rec.failureReason ?? '未知原因'}），现场保留并已记录`
         if (leaderDir) {
           this.store.noteWorktreeCleanupFailure(leaderDir, { name: path.basename(latest.worktree.path), reason: `${why}后回收：${cleanup}`, ownerTaskId: taskId })
         }

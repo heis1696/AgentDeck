@@ -157,14 +157,33 @@ try {
   check(completeHeadSweep.removed.includes('missing_head_c1'), 'worktree becomes sweepable after its complete registration is restored')
 
   const mergeName = '.agentdeck-merge-smoke'
+  const mergeBranch = 'agentdeck/task-merge-smoke'
   const mergePath = path.join(dir, '.agentdeck-worktrees', mergeName)
-  execFileSync('git', ['-C', dir, 'worktree', 'add', '--detach', mergePath, 'main'], { stdio: 'ignore' })
+  git('branch', mergeBranch, 'main')
+  execFileSync('git', ['-C', dir, 'worktree', 'add', mergePath, mergeBranch], { stdio: 'ignore' })
   const mergeGitdirPointer = fs.readFileSync(path.join(mergePath, '.git'), 'utf8')
   const mergeGitdir = path.resolve(mergePath, /^gitdir:\s*(.+?)\s*$/im.exec(mergeGitdirPointer)[1])
   fs.writeFileSync(path.join(mergeGitdir, 'agentdeck-generation'), 'smoke-merge-generation\n')
+  // I16 反归属自证：缺独立 owner sidecar 的 merge 目录绝不能靠读取现场 generation 自证强删，必须保留并报 failed
+  const noSidecarMergeSweep = await pruneWorktrees(dir, () => false, { maxAgeMs: 0, claimWorktree: testClaim })
+  check(noSidecarMergeSweep.failed.some((item) => item.name === mergeName), 'merge worktree without independent owner sidecar cannot self-attest and is reported failed')
+  check(fs.existsSync(mergePath), 'merge worktree without independent sidecar is preserved fail-closed')
+  // 写入独立可信 sidecar 凭据后，带租约启动清扫方可核验代际并回收（且保留集成分支）
+  fs.writeFileSync(path.join(dir, '.agentdeck-worktrees', '.metadata', `${mergeName}.json`), JSON.stringify({
+    ownerTaskId: mergeName,
+    generationId: 'smoke-merge-generation',
+    repoDir: dir,
+    path: mergePath,
+    branch: mergeBranch,
+    baseSha: git('rev-parse', mergeBranch),
+    createdAt: Date.now(),
+    cleanupStatus: 'active'
+  }))
   const mergeSweep = await pruneWorktrees(dir, () => false, { maxAgeMs: 0, claimWorktree: testClaim })
-  check(mergeSweep.removed.includes(mergeName), 'verified interrupted merge worktree is swept without an owner sidecar')
+  check(mergeSweep.removed.includes(mergeName), 'verified interrupted merge worktree with independent owner sidecar is swept')
   check(!fs.existsSync(mergePath), 'merge cleanup removes the registered temporary tree')
+  check(await branchExists(dir, mergeBranch), 'merge cleanup preserves the integration branch')
+  git('branch', '-D', mergeBranch)
 
   const detachedName = '.agentdeck-merge-detach-smoke'
   const detachedBranch = 'agentdeck/task-merge-detach-smoke'
@@ -364,6 +383,14 @@ try {
 
   const repooled = await reclaimWorktree(reused.path, { repool: true, expectedOwnerTaskId: reused.metadata.ownerTaskId })
   check(repooled.ok && repooled.status === 'pooled', 'new owner can return its tree to the pool')
+  // B2（I16）：归池已 detach，旧分支正常删后被外部以同名重建并提交 B；死亡池启动清扫只回收目录/注册，绝不得删除重建分支
+  git('-C', dir, 'branch', '-D', 'agentdeck/pool_task_b_c1')
+  git('-C', dir, 'checkout', '-b', 'agentdeck/pool_task_b_c1')
+  fs.writeFileSync(path.join(dir, 'recreated-after-pool.txt'), 'precious recreated commit B\n')
+  git('-C', dir, 'add', 'recreated-after-pool.txt')
+  git('-C', dir, 'commit', '-m', 'recreated branch B after pool')
+  const recreatedTipB = git('-C', dir, 'rev-parse', 'agentdeck/pool_task_b_c1')
+  git('-C', dir, 'checkout', 'main')
   clearWorktreePool()
   const livePool = await pruneWorktrees(dir, () => false, { maxAgeMs: 0, claimWorktree: () => undefined })
   check(livePool.retained.some((item) => item.name === 'pool_task_a_c1'), 'another process cannot sweep a live pool owner')
@@ -373,6 +400,8 @@ try {
   const sweepPooled = await pruneWorktrees(dir, () => false, { maxAgeMs: 0, claimWorktree: () => undefined })
   check(sweepPooled.removed.includes('pool_task_a_c1'), 'startup sweep reclaims stale pool entries without a task claim')
   check(!fs.existsSync(reused.path), 'startup pool cleanup removes the stale worktree directory')
+  check(await branchExists(dir, 'agentdeck/pool_task_b_c1'), 'dead pool startup sweep preserves recreated branch with the same name (I16)')
+  check(git('-C', dir, 'rev-parse', 'agentdeck/pool_task_b_c1') === recreatedTipB, 'dead pool startup sweep preserves recreated branch commit B intact')
 
   // —— 池损坏条目脱池留痕：代际校验失败不再静默出池 ——
   // 元数据挂 failed+待人工处置、时间线出口即时通知派单方、目录保留现场（fail-closed），

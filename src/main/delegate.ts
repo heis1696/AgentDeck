@@ -72,6 +72,7 @@ import {
 import { clampIssueCommentBytes } from './issue-relay'
 import { waitForChildTasks } from './execution/child-wait'
 import type { MonitorManager } from './execution/monitor'
+import { emitWorktreeCleanupVerificationEvent, type WorktreeBuildMonitorEventMeta } from './execution/worktree-build-monitor'
 import { waitTotalCapMs } from './execution/wait-policy'
 import { currentGitChanges } from '../shared/git-snapshot'
 import type { McpActiveReportEntry } from './mcp-delegation-server'
@@ -642,8 +643,10 @@ export interface DelegationContext {
   onWaitStart?: (info: { reason: 'delegating'; waitingCount: number }) => void
   /** 领队等待结束：唤回调度槽并清除 Task.suspended */
   onWaitEnd?: () => void
-  /** 宿主统一监测器（M2：委派子单等待交权，enforce 模式） */
+  /** 宿主统一监测器（M2/M7：委派子单等待与集成工作树构建交权，enforce 模式） */
   monitorManager?: MonitorManager
+  /** 独立宿主监测事件写入口（I05：严禁经 onEvent，不续命看门狗、不触委派嗅探） */
+  emitHostMonitorEvent?: (taskId: string, event: Omit<TaskEvent, 'seq'>, expected?: TaskExpectation) => void
 }
 
 export interface DelegationOutcome {
@@ -2450,7 +2453,31 @@ export async function runDelegationLoop(
             const deferredLarge = await isLargeRepo(task.workdir)
             if (!active()) return abandoned()
             if (deferredLarge) note(`大仓按需延迟检出：集成结果已保存在分支 ${integrationBranch}，后续追问时将自动按需检出（并优先复用工作树池）`)
-            const wt = deferredLarge ? null : await createWorktreeAtBranch(task.workdir, `task-${taskId}-integrated`, integrationBranch, taskId)
+            const terminalExpected: TaskExpectation = (expected.runId !== undefined || 'executionOwner' in expected)
+              ? {
+                  ...(expected.runId !== undefined ? { runId: expected.runId } : {}),
+                  ...('executionOwner' in expected ? { executionOwner: expected.executionOwner } : {})
+                }
+              : expected
+            const emitIntegrationMonitorEvent = (event: Omit<TaskEvent, 'seq'>, meta?: WorktreeBuildMonitorEventMeta) => {
+              if (!ctx.emitHostMonitorEvent) return
+              const isTerminalOrCleanup = meta?.phase === 'ended' || meta?.stage === 'cleanup-verification'
+              ctx.emitHostMonitorEvent(taskId, event, isTerminalOrCleanup ? terminalExpected : expected)
+            }
+            const wt = deferredLarge ? null : await createWorktreeAtBranch(task.workdir, `task-${taskId}-integrated`, integrationBranch, taskId, {
+              ...(ctx.monitorManager || ctx.emitHostMonitorEvent
+                ? {
+                    monitor: {
+                      manager: ctx.monitorManager,
+                      identity: { taskId, ...(runId ? { runId } : {}) },
+                      targetId: `task-${taskId}-integrated`,
+                      targetLabel: `集成工作树 ${integrationBranch}`,
+                      isCallerActive: active,
+                      ...(ctx.emitHostMonitorEvent ? { onMonitorEvent: emitIntegrationMonitorEvent } : {})
+                    }
+                  }
+                : {})
+            })
             if (!deferredLarge && !wt) {
               note(`⚠ 续链基线切换失败：集成分支 ${integrationBranch} 已可用，但领队工作目录保持原位`)
             } else {
@@ -2498,9 +2525,43 @@ export async function runDelegationLoop(
           pushTask(taskId)
           note(`续链基线已切换：领队工作区 → 集成 worktree（检出 ${integrationBranch}），后续追问/续聊/派单以集成结果为基线`)
         } else {
-          await reclaimWorktree(pendingFollow.path, {
-            expectedOwnerTaskId: taskId,
-            expectedGenerationId: pendingFollow.metadata.generationId
+          let cleanupFailure = ''
+          let reclaimed: Awaited<ReturnType<typeof reclaimWorktree>> | undefined
+          try {
+            reclaimed = await reclaimWorktree(pendingFollow.path, {
+              expectedOwnerTaskId: taskId,
+              expectedGenerationId: pendingFollow.metadata.generationId
+            })
+            if (!reclaimed.ok) cleanupFailure = `回收结果 ${reclaimed.status}：${reclaimed.reason ?? '未知原因'}`
+          } catch (error) {
+            cleanupFailure = `回收异常：${error instanceof Error ? error.message : String(error)}`
+          }
+          const ownership = cleanupFailure && /owner|generation|pointer|not owned|mismatch/i.test(cleanupFailure) ? 'foreign' as const : 'owned' as const
+          const residue = reclaimed?.residue?.length ? reclaimed.residue : (cleanupFailure ? [`目录 ${pendingFollow.path}`] : [])
+          const terminalExpected: TaskExpectation = (expected.runId !== undefined || 'executionOwner' in expected)
+            ? {
+                ...(expected.runId !== undefined ? { runId: expected.runId } : {}),
+                ...('executionOwner' in expected ? { executionOwner: expected.executionOwner } : {})
+              }
+            : expected
+          emitWorktreeCleanupVerificationEvent({
+            manager: ctx.monitorManager,
+            onMonitorEvent: ctx.emitHostMonitorEvent
+              ? (event) => ctx.emitHostMonitorEvent!(taskId, event, terminalExpected)
+              : undefined,
+            sourceMonitorId: pendingFollow.monitorId,
+            targetId: path.basename(pendingFollow.path),
+            targetLabel: `集成工作树 ${integrationBranch}`,
+            runId,
+            cause: 'persist-failed',
+            report: {
+              cleaned: !cleanupFailure,
+              ownership,
+              residue,
+              summary: !cleanupFailure
+                ? `续链基线切换未落盘，已核验本人归属并回收集成工作树（集成分支 ${integrationBranch} 保留），无残留`
+                : `续链基线切换未落盘，集成工作树回收存在残留（${cleanupFailure}），集成分支保留`
+            }
           })
           note('⚠ 续链基线切换未落盘（任务归属已变化），集成结果保留在集成分支上')
         }

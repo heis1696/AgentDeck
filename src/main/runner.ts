@@ -45,6 +45,7 @@ import { ExecutionKernel, turnTimeoutError, toolIdleBudgetMs, type WatchdogRelea
 import { MonitorManager, createSystemMonitorClock, isTerminalOutcome, type MonitorDeliveryReceipt, type MonitorSignalPort } from './execution/monitor'
 import { projectMonitorSnapshotToEvent } from './execution/monitor-events'
 import { openTurnSettleMonitor } from './execution/turn-settle-monitor'
+import { emitWorktreeCleanupVerificationEvent, type WorktreeBuildMonitorEventMeta } from './execution/worktree-build-monitor'
 import { aggregateUsage, fmtTokens } from './usage'
 import { EventPump } from './execution/event-pump'
 import { DelegateLedger } from './execution/delegate-ledger'
@@ -288,7 +289,7 @@ export class TaskRunner {
     this.monitorManager = ports.monitorManager ?? new MonitorManager({
       clock: createSystemMonitorClock(),
       hostInstanceId: 'runner',
-      mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'enforce', 'tool-call': 'enforce' } }
+      mode: { default: 'off', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'enforce', 'tool-call': 'enforce', 'worktree-build': 'enforce' } }
     })
     this.backgroundObserver = new BackgroundTaskObserver({
       backgroundStore: ports.backgroundTaskStore,
@@ -553,7 +554,9 @@ export class TaskRunner {
       // 变异红测红1/红5 的「旧代码直接撤销」经 spawner 的 this.cancel 触达此端口
       cancel: (childId) => this.cancel(childId),
       ancestorBudget: (taskId) => ancestorBudget(this.store, taskId),
-      ledger: this.delegateLedger
+      ledger: this.delegateLedger,
+      monitorManager: this.monitorManager,
+      emitHostMonitorEvent: (taskId, event, expected) => this.emitHostMonitorEvent(taskId, event, expected)
     })
     this.permissionBroker = new PermissionBroker((taskId, request) => {
       send('task:permission', { taskId, request })
@@ -2020,7 +2023,7 @@ export class TaskRunner {
           | { ok: false; error: string }
         > = (async () => {
           let preFollowUpSha = ''
-          let reopened: { path: string; metadata: Task['worktree']; reusedSamePath: boolean } | null = null
+          let reopened: { path: string; metadata: Task['worktree']; reusedSamePath: boolean; monitorId?: string } | null = null
           if (isolated && childNow.worktree) {
             const worktree = childNow.worktree
             const repoDir = worktree.repoDir || leaderTask.workdir
@@ -2051,7 +2054,18 @@ export class TaskRunner {
               const r = await reopenWorktreeForBranch(repoDir, worktree.path, branch, worktree.baseSha, child.id, {
                 sparseDirs: worktree.sparseDirs,
                 replay: worktree.replay,
-                requireSamePath: childBackend?.resumeRequiresSameCwd === true
+                requireSamePath: childBackend?.resumeRequiresSameCwd === true,
+                monitor: {
+                  manager: this.monitorManager,
+                  identity: { taskId, runId: claim.runId },
+                  targetId: `reopen:${child.id}`,
+                  targetLabel: `追问重开工作树 · ${workerName}`,
+                  isCallerActive: () => this.isCurrentRun(claim),
+                  onMonitorEvent: (event, meta?: WorktreeBuildMonitorEventMeta) => {
+                    const isTerminalOrCleanup = meta?.phase === 'ended' || meta?.stage === 'cleanup-verification'
+                    this.emitHostMonitorEvent(taskId, event, isTerminalOrCleanup ? runIdentity(claim) : expected)
+                  }
+                }
               })
               if (!r.ok) {
                 release()
@@ -2061,12 +2075,42 @@ export class TaskRunner {
             } finally {
               this.store.releaseGitOperation(operation)
             }
+            const auditReopenReclaim = async (cause: 'user-stop' | 'caller-inactive' | 'persist-failed', label: string) => {
+              let reason = ''
+              let rec: Awaited<ReturnType<typeof reclaimWorktree>> | undefined
+              try {
+                rec = await reclaimWorktree(tree.path, {
+                  repool: true,
+                  expectedOwnerTaskId: child.id,
+                  ...(tree.metadata.generationId ? { expectedGenerationId: tree.metadata.generationId } : {})
+                })
+                if (!rec.ok) reason = `回收结果 ${rec.status}：${rec.reason ?? '未知原因'}`
+              } catch (error) {
+                reason = `回收异常：${error instanceof Error ? error.message : String(error)}`
+              }
+              const ownership = reason && /owner|generation|pointer|not owned|mismatch/i.test(reason) ? 'foreign' as const : 'owned' as const
+              const residue = rec?.residue?.length ? rec.residue : (reason ? [`目录 ${tree.path}`] : [])
+              emitWorktreeCleanupVerificationEvent({
+                manager: this.monitorManager,
+                onMonitorEvent: (event) => this.emitHostMonitorEvent(taskId, event, runIdentity(claim)),
+                sourceMonitorId: tree.monitorId,
+                targetId: `reopen:${child.id}`,
+                targetLabel: `追问重开工作树 · ${workerName}`,
+                runId: claim.runId,
+                cause,
+                report: {
+                  cleaned: !reason,
+                  ownership,
+                  residue,
+                  summary: !reason
+                    ? `${label}，已核验归属并回收重开工作树（子分支保留），无残留`
+                    : `${label}，重开工作树回收存在残留（${reason}），现场保留`
+                }
+              })
+            }
             if (!this.isCurrentRun(claim)) {
-              await reclaimWorktree(tree.path, {
-                repool: true,
-                expectedOwnerTaskId: child.id,
-                ...(tree.metadata.generationId ? { expectedGenerationId: tree.metadata.generationId } : {})
-              }).catch(() => {})
+              const cause = this.store.get(taskId)?.status === 'cancelled' ? 'user-stop' as const : 'caller-inactive' as const
+              await auditReopenReclaim(cause, '追问重开后当前运行已失效')
               release()
               return { ok: false, error: '当前运行已失效，追问未受理' }
             }
@@ -2078,15 +2122,11 @@ export class TaskRunner {
               worktree: tree.metadata
             })
             if (!persisted) {
-              await reclaimWorktree(tree.path, {
-                repool: true,
-                expectedOwnerTaskId: child.id,
-                ...(tree.metadata.generationId ? { expectedGenerationId: tree.metadata.generationId } : {})
-              }).catch(() => {})
+              await auditReopenReclaim('persist-failed', '追问重开后子单状态已变化未落盘')
               release()
               return { ok: false, error: '子单状态已变化，追问未受理（重开的工作树已归池回收，子分支保留）' }
             }
-            reopened = { path: tree.path, metadata: tree.metadata, reusedSamePath: tree.reusedSamePath }
+            reopened = { path: tree.path, metadata: tree.metadata, reusedSamePath: tree.reusedSamePath, monitorId: tree.monitorId }
             this.note(taskId, tree.reusedSamePath
               ? `追问重开工作树：原路径${tree.pooled ? '从复用池秒级检回' : '就地复用'}（${workerName}，检出 ${branch}）`
               : `追问另开备用工作树检出原分支 ${branch}（原路径不可用；${workerName}）`, expected)
@@ -2108,12 +2148,48 @@ export class TaskRunner {
               await this.cancel(child.id).catch(() => {})
             }
             if (reopened) {
-              await reclaimWorktree(reopened.path, {
-                repool: true,
-                expectedOwnerTaskId: child.id,
-                beforeReclaim: (w) => this.releaseWorktreeSessions(w),
-                ...(reopened.metadata?.generationId ? { expectedGenerationId: reopened.metadata.generationId } : {})
-              }).catch(() => {})
+              const cause = !fu.ok
+                ? 'followup-failed' as const
+                : this.store.get(taskId)?.status === 'cancelled'
+                  ? 'user-stop' as const
+                  : 'caller-inactive' as const
+              const label = !fu.ok
+                ? `追问启动失败（${fu.error ?? '未知原因'}）`
+                : cause === 'user-stop'
+                  ? '追问启动后领队已取消'
+                  : '追问启动后当前运行已失效'
+              let reason = ''
+              let rec: Awaited<ReturnType<typeof reclaimWorktree>> | undefined
+              try {
+                rec = await reclaimWorktree(reopened.path, {
+                  repool: true,
+                  expectedOwnerTaskId: child.id,
+                  beforeReclaim: (w) => this.releaseWorktreeSessions(w),
+                  ...(reopened.metadata?.generationId ? { expectedGenerationId: reopened.metadata.generationId } : {})
+                })
+                if (!rec.ok) reason = `回收结果 ${rec.status}：${rec.reason ?? '未知原因'}`
+              } catch (error) {
+                reason = `回收异常：${error instanceof Error ? error.message : String(error)}`
+              }
+              const ownership = reason && /owner|generation|pointer|not owned|mismatch/i.test(reason) ? 'foreign' as const : 'owned' as const
+              const residue = rec?.residue?.length ? rec.residue : (reason ? [`目录 ${reopened.path}`] : [])
+              emitWorktreeCleanupVerificationEvent({
+                manager: this.monitorManager,
+                onMonitorEvent: (event) => this.emitHostMonitorEvent(taskId, event, runIdentity(claim)),
+                sourceMonitorId: reopened.monitorId,
+                targetId: `reopen:${child.id}`,
+                targetLabel: `追问重开工作树 · ${workerName}`,
+                runId: claim.runId,
+                cause,
+                report: {
+                  cleaned: !reason,
+                  ownership,
+                  residue,
+                  summary: !reason
+                    ? `${label}，已核验归属并回收重开工作树（子分支保留），无残留`
+                    : `${label}，重开工作树回收存在残留（${reason}），现场保留`
+                }
+              })
             }
             release()
             return !fu.ok
@@ -2587,6 +2663,7 @@ export class TaskRunner {
           onWaitStart: (info) => this.suspendForWait(taskId, claim, info),
           onWaitEnd: () => this.resumeFromWait(taskId, claim),
           monitorManager: this.monitorManager,
+          emitHostMonitorEvent: (id, event, expected) => this.emitHostMonitorEvent(id, event, expected),
           applyReview: (childId, verdict, note) => this.applyChildReview(childId, verdict, note),
           addIssueComment: (issueId, text) => this.addIssueComment(issueId, text),
           sendChildSummaryTurn: (childId, content) => this.sendChildSummaryTurn(childId, content),
@@ -4528,10 +4605,53 @@ export class TaskRunner {
         if (!this.isCurrentRun(claim)) return { ok: false, error: '回合已失效' }
         if (repoDir && (await branchExists(repoDir, integrationBranch))) {
           if (!this.isCurrentRun(claim)) return { ok: false, error: '回合已失效' }
-          const wt = await createWorktreeAtBranch(repoDir, `task-${taskId}-integrated`, integrationBranch, taskId, { allowPoolReuse: true })
+          const wt = await createWorktreeAtBranch(repoDir, `task-${taskId}-integrated`, integrationBranch, taskId, {
+            allowPoolReuse: true,
+            monitor: {
+              manager: this.monitorManager,
+              identity: { taskId, runId: claim.runId },
+              targetId: `task-${taskId}-integrated`,
+              targetLabel: `按需集成工作树 ${integrationBranch}`,
+              isCallerActive: () => this.isCurrentRun(claim),
+              onMonitorEvent: (event, meta?: WorktreeBuildMonitorEventMeta) => {
+                const isTerminalOrCleanup = meta?.phase === 'ended' || meta?.stage === 'cleanup-verification'
+                this.emitHostMonitorEvent(taskId, event, isTerminalOrCleanup ? runIdentity(claim) : runCondition(claim))
+              }
+            }
+          })
           if (wt) {
+            const auditIntegrationReclaim = async (cause: 'user-stop' | 'caller-inactive' | 'persist-failed', label: string) => {
+              let reason = ''
+              let rec: Awaited<ReturnType<typeof reclaimWorktree>> | undefined
+              try {
+                rec = await reclaimWorktree(wt.path, { expectedOwnerTaskId: taskId, expectedGenerationId: wt.metadata.generationId })
+                if (!rec.ok) reason = `回收结果 ${rec.status}：${rec.reason ?? '未知原因'}`
+              } catch (error) {
+                reason = `回收异常：${error instanceof Error ? error.message : String(error)}`
+              }
+              const ownership = reason && /owner|generation|pointer|not owned|mismatch/i.test(reason) ? 'foreign' as const : 'owned' as const
+              const residue = rec?.residue?.length ? rec.residue : (reason ? [`目录 ${wt.path}`] : [])
+              emitWorktreeCleanupVerificationEvent({
+                manager: this.monitorManager,
+                onMonitorEvent: (event) => this.emitHostMonitorEvent(taskId, event, runIdentity(claim)),
+                sourceMonitorId: wt.monitorId,
+                targetId: `task-${taskId}-integrated`,
+                targetLabel: `按需集成工作树 ${integrationBranch}`,
+                runId: claim.runId,
+                cause,
+                report: {
+                  cleaned: !reason,
+                  ownership,
+                  residue,
+                  summary: !reason
+                    ? `${label}，已核验归属并回收按需集成工作树（集成分支 ${integrationBranch} 保留），无残留`
+                    : `${label}，按需集成工作树回收存在残留（${reason}），现场保留`
+                }
+              })
+            }
             if (!this.isCurrentRun(claim)) {
-              await reclaimWorktree(wt.path, { expectedOwnerTaskId: taskId, expectedGenerationId: wt.metadata.generationId }).catch(() => {})
+              const cause = this.store.get(taskId)?.status === 'cancelled' ? 'user-stop' as const : 'caller-inactive' as const
+              await auditIntegrationReclaim(cause, '按需检出集成工作树后回合已失效')
               return { ok: false, error: '回合已失效' }
             }
             const persisted = this.store.updateIf(taskId, runCondition(claim), {
@@ -4544,7 +4664,7 @@ export class TaskRunner {
               this.pushTask(taskId)
               this.note(taskId, `按需检出集成 worktree：领队工作区 → ${wt.path}（检出 ${integrationBranch}${wt.pooled ? '，复用池命中' : ''}）`, runCondition(claim))
             } else {
-              await reclaimWorktree(wt.path, { expectedOwnerTaskId: taskId, expectedGenerationId: wt.metadata.generationId }).catch(() => {})
+              await auditIntegrationReclaim('persist-failed', '按需检出集成工作树未落盘')
               activeTask = this.store.get(taskId) ?? activeTask
             }
           }
@@ -5184,7 +5304,21 @@ export class TaskRunner {
       if (expected.runId !== undefined && task.runId !== expected.runId) {
         return { ok: false, error: '任务运行身份已变化，本次跳过未生效' }
       }
-      if (expected.since !== undefined && wait && wait.since !== expected.since) {
+      if ((expected.runId !== undefined || expected.since !== undefined) && !wait) {
+        return { ok: false, error: '当前任务无后台任务等待快照，本次跳过未生效' }
+      }
+      if (expected.since !== undefined && wait!.since !== expected.since) {
+        return { ok: false, error: '后台任务等待快照已更新，请重试' }
+      }
+    } else if (expected && expected.action === undefined) {
+      // 省略 action（兼容旧调用方）时绝不绕过乐观身份守卫：传入 runId / since 一律核验且缺快照直接拒绝
+      if (expected.runId !== undefined && task.runId !== expected.runId) {
+        return { ok: false, error: '任务运行身份已变化，本次后台等待操作未生效' }
+      }
+      if ((expected.runId !== undefined || expected.since !== undefined) && !wait) {
+        return { ok: false, error: '当前任务无后台任务等待快照，本次后台等待操作未生效' }
+      }
+      if (expected.since !== undefined && wait!.since !== expected.since) {
         return { ok: false, error: '后台任务等待快照已更新，请重试' }
       }
     }

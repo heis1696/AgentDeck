@@ -50,7 +50,7 @@ export function createMonitorRuntime(MonitorManager, fault) {
       hostManager = new MonitorManager({
         clock: hostClock,
         hostInstanceId: 'monitor-baseline-host',
-        mode: { default: 'shadow', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'enforce', 'tool-call': 'enforce' } },
+        mode: { default: 'shadow', kinds: { 'child-task': 'enforce', 'dispatch-ack': 'enforce', 'background-task': 'enforce', turn: 'enforce', 'tool-call': 'enforce', 'worktree-build': 'enforce' } },
         ...(fault === 'ring-full' ? { ringCapacity: 4, endedRetentionLimit: 1 } : {}),
         traceSink: { write() { hostWrites++; if (fault === 'sink-throw') throw new Error('injected host sink failure') } }
       })

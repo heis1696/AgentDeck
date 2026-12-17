@@ -808,15 +808,20 @@ usage、`session.error`、compaction/fork 状态是 durable 事件。若 server 
 - preload：`bridge.tasks.sendFollowUpNow`。
 - 守卫与竞态：`queued` 任务拒绝（请先加入待发送队列）；后端不支持 `resume` 或会话尚未建立时**绝不误杀**在跑回合，直接返回拒因；中断失败且任务仍处不可续聊态时，`itemId` 条目按原队位回滚并记 `lastError`；「前置检查 → cancel」之间原回合恰好自然结束（TOCTOU）不报错，直接落入续聊。
 
-### 10.6 一键跳过后台等待 `tasks:complete-bg-wait`
+### 10.6 后台等待控制 `tasks:complete-bg-wait`
 
 | 通道 | 入参 | 返回 | 说明 |
 |---|---|---|---|
-| `tasks:complete-bg-wait` | `id: string` | `{ ok: boolean, error?: string }` | 处于后台任务等待态时跳过等待：按当前已有回复正常收尾本回合（任务**不判 cancelled**）并尝试取消残留后台任务，随后重投影任务 |
+| `tasks:complete-bg-wait` | `id: string, opts?: CompleteBackgroundWaitOptions` | `{ ok: boolean, error?: string }` | 后台等待态统一控制入口：支持显式跳过等待按已有回复收尾（`action:'skip'`）、显式人工确认收起重启后孤儿未知态（`action:'dismiss-orphaned'`），或兼容旧调用方省略 `action`（按当前阶段分派，仍受乐观身份守卫约束） |
 
-- 拒因：`任务不存在` / `任务不在运行中` / `执行归属不在当前运行器` / `当前任务不在后台任务等待中，或该后端不支持跳过等待`（后端未暴露 `completeBackgroundWait` 逃生舱时）。
-- 逃生舱按「会话 `completeBackgroundWait` → 启动句柄 `completeBackgroundWait`」顺序取用；目前由 `backends/{zcode,claude,agy}.ts` 注册（`codex` / `opencode-server` / `dsh` 无此能力，调用返回上述最后一条拒因）。
-- 取消、失败落库、终态收口与新回合开工都会清掉 `backgroundWait`，等待横幅不会挂在前一回合的残留快照上。
+- `CompleteBackgroundWaitOptions`（`src/shared/contracts.ts`，由 `parseCompleteBackgroundWaitOptions` 白名单校验）：`{ action?: 'skip' | 'dismiss-orphaned', runId?: string, since?: number }`。
+  - **乐观身份守卫（全分支强制）**：无论 `action` 为 `'skip'`、`'dismiss-orphaned'` 还是省略，只要传入 `runId` / `since` 即校验当前 `task.runId` 与 `backgroundWait.since` 一致，不一致（或当前无 `backgroundWait`）直接拒绝，防止陈旧横幅误触新运行的跳过或收起；
+  - **`action: 'dismiss-orphaned'`**：仅允许在 `backgroundWait.phase === 'orphaned'` 时收起孤儿横幅并经独立台账 `BackgroundTaskStore` CAS 确认（不触碰正在运行的 `in-turn`/`post-turn` 逃生舱）；
+  - **`action: 'skip'`**：仅允许在 `post-turn` 阶段（`canCompleteNow === true`）按当前已有回复正常收尾本回合（任务**不判 cancelled**）并尝试取消残留后台任务；明确拒绝 `orphaned` 与 `in-turn` 回合内提前跳过（`canCompleteNow === false`）；
+  - **省略 `action`（向后兼容）**：先执行上方乐观身份守卫，随后在 `orphaned` 阶段执行收起，在运行态 `post-turn` 阶段执行跳过（同样禁止 `in-turn` 跳过）。
+- 拒因：`任务不存在` / `任务不在运行中` / `执行归属不在当前运行器` / `当前任务不在后台任务等待中，或该后端不支持跳过等待` / `后台等待状态已变更，请刷新后重试`（乐观守卫或 CAS 冲突）。
+- 逃生舱按「会话 `completeBackgroundWait` → 启动句柄 `completeBackgroundWait`」顺序取用；目前由 `backends/{zcode,claude,agy}.ts` 注册（`codex` / `opencode-server` / `dsh` 无此能力）。
+- 取消、失败落库、终态收口与新回合开工都会清掉非孤儿态 `backgroundWait`，等待横幅不会挂在前一回合的残留快照上。
 
 ---
 
@@ -887,3 +892,94 @@ interface PendingConsultBatch {
 
 - `agentdeck_consult_captain`（保持工具名向下兼容）：参数 `{ to, prompt, reason?, consultId?, thinking? }`（`to` / `prompt` 必填；`to` 限当前 Agent 显式配置的 `consultants` 范围；传本任务既有 `consultId` 可复用原只读子单会话多轮续聊，不支持 `resume` 的后端自动降级新开只读子单并附前两轮精简摘要）。
 - `agentdeck_context` 返回增补 `consult` 块：`{ enabled, peers: [{ name, backend, role }], usedConsults?, maxConsultsPerTask?, remainingConsults?, activeConsults?: [{ consultId, targetName, targetBackend, status, rounds, canContinue }] }`。
+
+---
+
+## 12. 统一监测器结构化事件与等待控制契约（M0–M7）
+
+> 2026-12-17 增补：统一监测器不新增独立 IPC 通道，复用既有任务事件流（`tasks:event` + `events.jsonl`）、任务投影（`Task.backgroundWait`）与 `tasks:complete-bg-wait` 控制入口。类型真相源位于 `src/shared/types.ts`、`src/shared/contracts.ts`、`src/main/backends/types.ts` 与 `src/main/execution/worktree-build-monitor.ts`。
+
+### 12.1 结构化监测事件 `TaskEvent(kind: 'monitor')`
+
+`TASK_EVENT_KINDS` 增补 `'monitor'`（`MONITOR_EVENT_SCHEMA_VERSION = 1`）。所有监测生命周期事件由主进程独立宿主写入口 `TaskRunner.emitHostMonitorEvent` 落盘并广播（绝不经过 `onEvent` / `touchWatchdog` / 协议嗅探，确保 I05 零自我续命），前端经 `extractMonitorEventData(event)` 严格解析后由 `buildTurnTimeline` 按 `monitorId` 折叠渲染，不切断流式文本或回合边界：
+
+```ts
+export const MONITOR_EVENT_SCHEMA_VERSION = 1 as const
+export type MonitorEventKind =
+  | 'child-task' | 'dispatch-ack' | 'background-task'
+  | 'turn' | 'tool-call' | 'worktree-build' | 'external-process'
+export type MonitorEventPhase = 'started' | 'changed' | 'ended'
+export type MonitorEventLiveness = 'alive' | 'dead' | 'unknown'
+export type MonitorEventProgress = 'advancing' | 'quiet' | 'stalled'
+export type MonitorEventTargetOutcome = 'unknown' | 'running' | 'succeeded' | 'failed' | 'lost'
+export type MonitorEventExit = 'settled' | 'woken' | 'capped' | 'inactive' | 'idle-expired' | 'released'
+export type MonitorEventReasonCode =
+  | 'all-terminal' | 'target-lost' | 'target-dead' | 'wake-condition' | 'manual-complete'
+  | 'total-cap' | 'idle-budget' | 'unknown-budget' | 'caller-inactive'
+  | 'superseded' | 'user-stop' | 'shutdown' | 'disposed'
+
+export interface MonitorEventData {
+  schema: 1
+  monitorId: string
+  monitorKind: MonitorEventKind
+  phase: MonitorEventPhase
+  target: {
+    type: MonitorEventKind
+    id: string
+    attempt?: number
+    runId?: string
+    label?: string
+    kind?: BackgroundTaskKind
+  }
+  liveness: MonitorEventLiveness
+  progress: MonitorEventProgress
+  evidenceKind: string
+  elapsedMs: number
+  // 以下仅在 phase === 'ended' 时允许返回（extractMonitorEventData 严格按 phase 过滤）
+  exit?: MonitorEventExit
+  reasonCode?: MonitorEventReasonCode
+  endedBy?: 'target' | 'caller' | 'manager' | 'ownership'
+  targetOutcome?: MonitorEventTargetOutcome
+  reconciled?: boolean
+  orphaned?: boolean
+  fileClue?: {
+    outputPath: string
+    exists: boolean
+    bytes?: number
+    mtimeMs?: number
+    tailPreview?: string
+    hasNewOutput?: boolean
+  }
+}
+```
+
+### 12.2 后台等待投影 `Task.backgroundWait` 与三态语义
+
+`TaskBackgroundWait`（`src/shared/types.ts`）随任务投影经 `tasks:updated` 推送至渲染层 `BackgroundWaitBanner`：
+
+- `phase?: 'in-turn' | 'post-turn' | 'orphaned'`：
+  - `'in-turn'`：回合内已登记后台任务运行中（`canCompleteNow: false`，仅可见提示、禁止提前跳过）；
+  - `'post-turn'`：主回合正文已落、进入回调等待态（支持 `tasks:complete-bg-wait` 跳过）；
+  - `'orphaned'`：Electron / Sidecar 重启对账发现原宿主失联且台账未终结的孤儿后台任务（`liveness: 'unknown'`、`orphaned: true`、支持 `action: 'dismiss-orphaned'` 人工收起，绝不伪造 `failed/dead`）。
+- `progress?: 'advancing' | 'quiet' | 'stalled'`：由 `background-task` 监测器投影；静默仅推进 `quiet → stalled` 提醒，绝不自动取消或按成功收尾；总上限触发 `capped` 时保留后台子进程存活并按 `ok: false` 明确报未确认。
+- `tasks[i]` 增补 `kind?: BackgroundTaskKind`、`liveness?: MonitorEventLiveness`、`orphaned?: boolean`、`outputPath?: string` 与只读 `fileClue?: MonitorEventFileClue`（文件尾线索与监测存活轴物理分离）。
+
+### 12.3 建工作树四阶段可见状态契约（`worktree-build`）
+
+`createWorktree` / `createWorktreeAtBranch` / `reopenWorktreeForBranch` 支持注入 `WorktreeBuildMonitorContext`（含宿主 `MonitorManager`、身份、取消 `AbortSignal`、`isCallerActive` 与独立写入口 `onMonitorEvent(event, meta?)`；`createWorktree` 另提供 `onAborted` 通知外层阻断重试）：
+
+- 建树生命周期内全部四阶段复用同一 `monitorId` 经 `kind: 'monitor'`（`monitorKind: 'worktree-build'`）落时间线，`onMonitorEvent` 附带结构化第二参数 `WorktreeBuildMonitorEventMeta = { stage, phase, auditKind? }`（调用方严禁靠中文文案识别终态/清理，终态写入经 `runIdentity` 保留 `runId + executionOwner`）：
+  1. `'initial-no-progress'`（`phase: 'started'` / 周期 `'changed'`）：建树已启动但尚未收到 git 进度帧时，按 `heartbeatMs`（默认 15s，环境变量 `AGENTDECK_WORKTREE_HEARTBEAT_MS` 可覆写）周期汇报耗时，消除盲等；
+  2. `'checking-out'`（`phase: 'changed'`）：收到 git 检出阶段输出或首个合法进度帧前切入（同包首帧亦保证先于阶段 3 发射）；
+  3. `'monotonic-progress'`（`phase: 'changed'`）：仅当 `total > 0`、`percent ∈ [0,100]`、`done ∈ [0,total]` 且按阶段高水位严格单调推进时接收并按 `progressThrottleMs`（默认 5s）节流汇报（跨阶段回退、重复与 `0/0` 帧一律拒收不续期）；
+  4. `'cleanup-verification'`（`phase: 'changed'`，严格先于该建树唯一 `phase: 'ended'` 落盘）：由 Git 层汇报归属核验结果（`ownership: 'owned' | 'foreign' | 'unverifiable'`、`cleaned: boolean`、`residue: string[]`、`summary: string`）；代际写失败、归属不符或进程树未确认终止（`treeKillConfirmed === false`）时严格 fail-closed 保留现场不删。
+- **建树前既存拒单与交接后回收审计**（`emitWorktreeCleanupVerificationEvent`）：始终签发独立关联审计 ID（`${sourceMonitorId}:cleanup:${seq}` 或 `worktree-cleanup:${targetId}:${seq}`），绝不向已终结建树 `monitorId` 追加第二条 `ended`；严格按 `changed → ended` 成对发射，并按显式 `cause: WorktreeCleanupAuditCause`（`'user-stop' | 'caller-inactive' | 'replay-refused' | 'bind-failed' | 'persist-failed' | 'followup-failed' | 'preexisting-foreign'`）准确映射 `exit` / `reasonCode` / `endedBy` / `targetOutcome`（覆盖 `ChildSpawner` 交接失败/绑定失败/holding 撤销回收及 `runner.ts` 追问重开后启动失败/失活回收）。
+- **宿主关停与降级语义**：宿主 `MonitorManager` 已 `disposed` 时，不论模式为 `enforce` / `shadow` / `off`，公开入口与驱动器均直接硬拒绝（零任何 Git 子进程探测/spawn、零伪 `started`、零原地刷新落盘）；在途 `setMode('off'/'shadow')` 降级按释放并安全中止资源执行处理并永久撤权锁存（同事件循环 `enforce→off→enforce` 往返绝不复权落盘，每次异步核验返回后与 `writeMetadata` 前均复检撤权禁止交接成功）。
+
+### 12.4 后端回合监测与无损降级端口（主进程内部契约）
+
+`src/main/backends/types.ts` 统一主进程与适配器之间的监测协作接口（非 IPC 暴露）：
+
+- `BackendSessionEvents` 增补：`onMonitorSignal`（后台任务回合内登记/进展/终态观测）、`onTurnActivity`（归属有效活动续命，取代旧 `onHeartbeat` 续命）、`onTurnMonitorStart`（托管回合直连宿主看门狗，确保零双裁决者）与 `onBackgroundWaitMonitor`（后台静默监测接入）。
+- `BackendSession.detachDegradedTurn?: () => Promise<void> | void`：专用逻辑回合无损释放端口（与传输断连/树杀 `BackendSession.detach` 解耦），供托管回合在途降级与后台触顶释放等待而不杀死 ZCode / Claude / AGY 后台子进程。
+- `BackendTurnEndReason`：`turnErrorWithReason` / `readTurnEndReason` 透传 `'background-wait-capped' | 'background-wait-degraded'`，确保编排与运行器不误判重试或覆盖终因。

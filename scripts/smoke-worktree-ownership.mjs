@@ -157,12 +157,24 @@ try {
       registerTaskIpc({ store: f.peer, runner: { pushTask() {}, async releaseWorktreeSessions() { return true } }, issueStore: { sync() {}, syncEventually() {} }, getWindow: () => null })
       assert.equal(globalThis.__worktreeHandlers.get('tasks:rename')(null, parent.id, 'IPC rename during Git'), null, 'IPC rename reports the Git reservation conflict')
       assert.ok(fs.existsSync(f.worktree.path), 'the reserved worktree is still present at the operation boundary')
-      const mergeName = `.agentdeck-merge-protected-${stage}`
+      const mergeName = `.agentdeck-merge-detach-protected-${stage}`
       const mergePath = path.join(f.repo, '.agentdeck-worktrees', mergeName)
       runGit(f.repo, 'worktree', 'add', '--detach', mergePath, 'main')
       const mergePointer = fs.readFileSync(path.join(mergePath, '.git'), 'utf8')
       const mergeGitdir = path.resolve(mergePath, /^gitdir:\s*(.+?)\s*$/im.exec(mergePointer)[1])
-      fs.writeFileSync(path.join(mergeGitdir, 'agentdeck-generation'), `smoke-${mergeName}\n`)
+      const mergeGen = `smoke-${mergeName}`
+      fs.writeFileSync(path.join(mergeGitdir, 'agentdeck-generation'), `${mergeGen}\n`)
+      fs.mkdirSync(path.join(f.repo, '.agentdeck-worktrees', '.metadata'), { recursive: true })
+      fs.writeFileSync(path.join(f.repo, '.agentdeck-worktrees', '.metadata', `${mergeName}.json`), JSON.stringify({
+        ownerTaskId: mergeName,
+        generationId: mergeGen,
+        repoDir: f.repo,
+        path: mergePath,
+        branch: 'main',
+        baseSha: runGit(f.repo, 'rev-parse', 'main'),
+        createdAt: Date.now(),
+        cleanupStatus: 'active'
+      }))
       const pruned = await git.pruneWorktrees(f.repo, (owner) => git.shouldKeepTaskWorktree(f.peer.list(), f.repo, owner), { maxAgeMs: 0 })
       assert.ok(fs.existsSync(mergePath) && pruned.retained.some((item) => item.name === mergeName), 'cleanup preserves merge worktrees while an operation is reserved')
       f.mergePath = mergePath

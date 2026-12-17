@@ -3,7 +3,8 @@ import type { MonitorEvidenceKind, MonitorExit, MonitorIdentity, MonitorKind, Mo
 export interface MonitorBudgets { totalMs?: number; idleMs?: number; unknownMs?: number; evidenceTtlMs?: number; quietMs?: number; stallMs?: number; heartbeatMs?: number; pollMs?: number }
 /** detail 保留结束来源的结构化说明（如看门狗借道到期的 sweep 与真超时的 timer），只读快照不必回查 trace */
 export interface MonitorEnd { exit: MonitorExit; reasonCode: MonitorReasonCode; endedBy: 'target' | 'caller' | 'manager' | 'ownership'; liveness: MonitorLiveness; progress: MonitorProgress; targetOutcome: MonitorTargetOutcome; elapsedMs: number; atWall: number; evidenceKind: MonitorEvidenceKind; detail?: string }
-export interface StrategyEffect { evidence?: MonitorEvidenceKind; progress?: { fingerprint: string }; terminal?: { outcome: MonitorTargetOutcome; evidence: MonitorEvidenceKind; targetRunId?: string }; wake?: 'wake-condition' | 'manual-complete'; lease?: boolean; targetRunning?: boolean; syncState?: { liveness?: MonitorLiveness; targetOutcome?: 'running' | 'unknown' } }
+export interface WorktreePhaseWatermark { readonly percent: number; readonly done: number }
+export interface StrategyEffect { evidence?: MonitorEvidenceKind; progress?: { fingerprint: string; phaseWatermark?: { phase: string; percent: number; done: number } }; terminal?: { outcome: MonitorTargetOutcome; evidence: MonitorEvidenceKind; targetRunId?: string }; wake?: 'wake-condition' | 'manual-complete'; lease?: boolean; targetRunning?: boolean; syncState?: { liveness?: MonitorLiveness; targetOutcome?: 'running' | 'unknown' } }
 /** H2 送达凭据：由内核在存在真实终态时签发，业务层发完回灌后凭此确认送达；发送失败可 release 重试，防止绕过实际送达或失败丢结果 */
 export interface MonitorDeliveryReceipt {
   readonly monitorId: string
@@ -17,10 +18,10 @@ export interface MonitorState {
   lifecycle: 'open' | 'paused' | 'ended'; liveness: MonitorLiveness; progress: MonitorProgress
   startedAt: number; lastProgressAt?: number; lastEvidenceAt?: number; lastTransportAt?: number; lastReportedAt?: number; lastLeaseAt?: number; lastPollAt?: number; pausedAt?: number; pausedTotalMs: number
   monitorId: string; kind: MonitorKind; hostInstanceId: string; identity: MonitorIdentity; target: MonitorTargetRef; ownerToken?: string; authority: 'owner' | 'observer'; waitsOn?: string
-  budgets: MonitorBudgets; revision: number; transitionSeq: number; progressFingerprint?: string; end?: MonitorEnd; targetOutcome: MonitorTargetOutcome; evidenceKind: MonitorEvidenceKind; idleDeadline?: number
+  budgets: MonitorBudgets; revision: number; transitionSeq: number; progressFingerprint?: string; progressWatermarks?: Record<string, WorktreePhaseWatermark>; end?: MonitorEnd; targetOutcome: MonitorTargetOutcome; evidenceKind: MonitorEvidenceKind; idleDeadline?: number
   deliveryObligation: boolean; delivered: boolean; deliveryClaimed: boolean; settledTargetRunId?: string; lateTargetOutcome?: MonitorTargetOutcome; lateTargetRunId?: string; signalsAccepted: number; signalsIgnored: number; heartbeatCount: number; traceDropped: number
 }
-export type MonitorSnapshot = Readonly<Omit<MonitorState, 'identity' | 'target' | 'budgets' | 'end'>> & { readonly identity: Readonly<MonitorIdentity>; readonly target: Readonly<MonitorTargetRef>; readonly budgets: Readonly<MonitorBudgets>; readonly end?: Readonly<MonitorEnd> }
+export type MonitorSnapshot = Readonly<Omit<MonitorState, 'identity' | 'target' | 'budgets' | 'end' | 'progressWatermarks'>> & { readonly identity: Readonly<MonitorIdentity>; readonly target: Readonly<MonitorTargetRef>; readonly budgets: Readonly<MonitorBudgets>; readonly progressWatermarks?: Readonly<Record<string, WorktreePhaseWatermark>>; readonly end?: Readonly<MonitorEnd> }
 export const isTerminalOutcome = (outcome: MonitorTargetOutcome | undefined): boolean => outcome === 'succeeded' || outcome === 'failed' || outcome === 'lost'
 
 // 进展指纹去重保留的条数上限：防重放（A → B → 重放 A）同时不让集合无限增长
@@ -47,7 +48,14 @@ export class Monitor {
   }
   snapshot(): MonitorSnapshot {
     const state = this.state
-    return Object.freeze({ ...state, identity: Object.freeze({ ...state.identity }), target: Object.freeze({ ...state.target }), budgets: Object.freeze({ ...state.budgets }), end: state.end ? Object.freeze({ ...state.end }) : undefined })
+    return Object.freeze({
+      ...state,
+      identity: Object.freeze({ ...state.identity }),
+      target: Object.freeze({ ...state.target }),
+      budgets: Object.freeze({ ...state.budgets }),
+      ...(state.progressWatermarks ? { progressWatermarks: Object.freeze({ ...state.progressWatermarks }) } : {}),
+      end: state.end ? Object.freeze({ ...state.end }) : undefined
+    })
   }
   apply(effect: StrategyEffect, now: number): 'accepted' | 'ignored' {
     const state = this.state
@@ -65,6 +73,17 @@ export class Monitor {
       this.seenFingerprints.add(fingerprint)
       this.fingerprintOrder.push(fingerprint)
       state.progressFingerprint = fingerprint
+      if (effect.progress.phaseWatermark) {
+        const { phase, percent, done } = effect.progress.phaseWatermark
+        const prev = state.progressWatermarks?.[phase]
+        state.progressWatermarks = {
+          ...(state.progressWatermarks ?? {}),
+          [phase]: Object.freeze({
+            percent: Math.max(prev?.percent ?? -1, percent),
+            done: Math.max(prev?.done ?? -1, done)
+          })
+        }
+      }
       state.lastProgressAt = at
       state.lastEvidenceAt = at
       state.progress = 'advancing'

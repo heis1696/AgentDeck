@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -11863,6 +11863,4373 @@ try {
         assert.equal(msg.includes(mut.expect), true, `${mut.id} expected "${mut.expect}", got: ${msg}`)
         console.log(`MUTATION ${mut.id} -> ${mut.suite}`)
       }
+      }
+
+      // ---- M7 资源层交权（worktree-build）与 I16 运行路径回归 + 红队一审闭环（9 组回归 + 26 项真实源码变异红证） ----
+      {
+        const m7Load = async (entryFile, tag, plugins = [], extraExternal = []) => {
+          const out = path.join(temp, `m7-${tag}.cjs`)
+          await build({
+            entryPoints: [path.resolve(entryFile)],
+            bundle: true,
+            platform: 'node',
+            format: 'cjs',
+            target: 'node18',
+            external: ['electron', ...extraExternal],
+            outfile: out,
+            plugins,
+            logLevel: 'silent'
+          })
+          return (await import(pathToFileURL(out).href)).default
+        }
+
+        const makeM7CpShimPlugin = () => ({
+          name: 'm7-cp-shim',
+          setup(builder) {
+            builder.onResolve({ filter: /^node:child_process$/ }, () => ({ path: 'm7-cp-shim', namespace: 'm7-cp-shim' }))
+            builder.onLoad({ filter: /.*/, namespace: 'm7-cp-shim' }, () => ({
+              loader: 'js',
+              contents: `
+                const real = require('child_process')
+                const { EventEmitter } = require('events')
+                const fakes = new Map()
+                let nextFakePid = 5151
+                const isWorktreeAdd = (file, args) => file === 'git' && args[0] === '-C' && args.includes('worktree') && args.includes('add')
+                const realKill = process.kill.bind(process)
+                process.kill = (pid, sig) => {
+                  const key = Math.abs(Number(pid))
+                  const fake = fakes.get(key)
+                  if (fake) {
+                    if (sig === 0) {
+                      if (globalThis.__m7CpState?.unconfirmedKill) return 0
+                      const err = new Error('ESRCH'); err.code = 'ESRCH'; throw err
+                    }
+                    globalThis.__m7CpState?.kills?.push({ method: 'posix', pid: Number(pid), sig })
+                    if (!globalThis.__m7CpState?.unconfirmedKill) {
+                      fakes.delete(key)
+                      if (!fake.__closed) { fake.__closed = true; setTimeout(() => fake.emit('close', null, 'SIGKILL'), 5) }
+                    }
+                    return 0
+                  }
+                  return realKill(pid, sig)
+                }
+                const shimSpawn = (file, args, opts) => {
+                  if (file === 'git' && globalThis.__m7CpState?.spawnedGit) {
+                    globalThis.__m7CpState.spawnedGit.push([...args])
+                  }
+                  if (file === 'taskkill') {
+                    globalThis.__m7CpState?.kills?.push({ method: 'taskkill', args })
+                    const killer = new EventEmitter()
+                    killer.pid = 999_888
+                    const exitCode = globalThis.__m7CpState?.taskkillExitCode ?? 0
+                    const delayMs = globalThis.__m7CpState?.taskkillDelayMs ?? 0
+                    const parentEarlyClose = globalThis.__m7CpState?.parentEarlyClose === true
+                    const victim = fakes.get(Number(args[1]))
+                    if (parentEarlyClose && victim && !victim.__closed) {
+                      victim.__closed = true
+                      setImmediate(() => victim.emit('close', 1, null))
+                    }
+                    const finishKiller = () => {
+                      if (exitCode === 0 && victim) {
+                        fakes.delete(Number(args[1]))
+                        if (!victim.__closed) { victim.__closed = true; setTimeout(() => victim.emit('close', null, 'SIGTERM'), 5) }
+                      }
+                      try { globalThis.__m7CpState?.onTaskkillDone?.(exitCode) } catch {}
+                      killer.emit('close', exitCode)
+                    }
+                    if (delayMs > 0) setTimeout(finishKiller, delayMs)
+                    else setImmediate(finishKiller)
+                    return killer
+                  }
+                  if (file === 'git' && typeof globalThis.__m7CpState?.onBeforeGitExec === 'function') {
+                    try { globalThis.__m7CpState.onBeforeGitExec(file, args) } catch {}
+                  }
+                  const shouldIntercept = file === 'git' && (
+                    (isWorktreeAdd(file, args) && globalThis.__m7CpState?.interceptAdd)
+                    || (typeof globalThis.__m7CpState?.interceptCmd === 'function' && globalThis.__m7CpState.interceptCmd(args))
+                  )
+                  if (shouldIntercept) {
+                    if (globalThis.__m7CpState.materializeBeforeHang && isWorktreeAdd(file, args)) {
+                      real.execFileSync(file, args, { stdio: 'ignore' })
+                    }
+                    const slow = new EventEmitter()
+                    slow.pid = nextFakePid++
+                    slow.stdout = new EventEmitter()
+                    slow.stderr = new EventEmitter()
+                    slow.stdout.setEncoding = () => {}
+                    slow.stderr.setEncoding = () => {}
+                    slow.kill = () => {
+                      if (!slow.__closed) { slow.__closed = true; setTimeout(() => slow.emit('close', null, 'SIGKILL'), 5) }
+                    }
+                    fakes.set(slow.pid, slow)
+                    globalThis.__m7CpState.activeChildren?.push(slow)
+                    globalThis.__m7CpState.onAdd?.(slow, { args, opts })
+                    globalThis.__m7CpState.onSpawn?.(slow, { file, args, opts })
+                    return slow
+                  }
+                  return real.spawn(file, args, opts)
+                }
+                const shimExecFile = (file, args, opts, cb) => {
+                  const realCb = typeof opts === 'function' ? opts : cb
+                  const realOpts = typeof opts === 'function' ? undefined : opts
+                  if (file === 'git' && globalThis.__m7CpState?.spawnedGit) {
+                    globalThis.__m7CpState.spawnedGit.push([...(args ?? [])])
+                  }
+                  if (file === 'git' && typeof globalThis.__m7CpState?.onBeforeGitExec === 'function') {
+                    try { globalThis.__m7CpState.onBeforeGitExec(file, args ?? []) } catch {}
+                  }
+                  if (file === 'git' && typeof globalThis.__m7CpState?.interceptExecFile === 'function') {
+                    const handled = globalThis.__m7CpState.interceptExecFile(args ?? [], realCb)
+                    if (handled) return handled
+                  }
+                  return realOpts !== undefined ? real.execFile(file, args, realOpts, realCb) : real.execFile(file, args, realCb)
+                }
+                module.exports = { ...real, spawn: shimSpawn, execFile: shimExecFile }
+              `
+            }))
+          }
+        })
+
+        const m7MonitorMod = await m7Load('src/main/execution/monitor/index.ts', 'monitor-index')
+        const m7DriverMod = await m7Load('src/main/execution/worktree-build-monitor.ts', 'wb-driver')
+        const m7GitMod = await m7Load('src/main/git.ts', 'git-real')
+        const m7GitShimMod = await m7Load('src/main/git.ts', 'git-shim', [makeM7CpShimPlugin()], ['child_process', 'node:child_process'])
+        const m7RunnerShimMod = await m7Load('src/main/runner.ts', 'runner-shim', [makeM7CpShimPlugin()], ['child_process', 'node:child_process'])
+
+        const makeM7Repo = async (tag) => {
+          const dir = path.join(temp, `m7-repo-${tag}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`)
+          await mkdir(dir, { recursive: true })
+          const g = (...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8', windowsHide: true }).trim()
+          g('init', '-q', '-b', 'main')
+          g('config', 'user.email', 'm7@example.com')
+          g('config', 'user.name', 'M7 Smoke')
+          await writeFile(path.join(dir, 'base.txt'), 'base\n')
+          await mkdir(path.join(dir, 'src'), { recursive: true })
+          await writeFile(path.join(dir, 'src', 'app.ts'), 'export const x = 1\n')
+          g('add', '.')
+          g('commit', '-qm', 'base')
+          return { dir, g }
+        }
+
+        // 1) M7 策略纯内核不变量：I03（进展不缩短基础预算 / 单调延至 totalMs / 心跳与重复 PID 不续命）、I04（重复/回退/跨阶段回退/0/0 拒收）、暂停冻结
+        async function runM7StrategySuite(MonMod = m7MonitorMod, DriverMod = m7DriverMod) {
+          assert.ok(MonMod.builtInStrategies['worktree-build'], 'M7-StrategyRegistered 违例：builtInStrategies 缺少 worktree-build')
+          assert.ok(MonMod.builtInStrategies['external-process'], 'M7-StrategyRegistered 违例：builtInStrategies 缺少 external-process')
+
+          // 1a. I03：大仓 baseTimeoutMs(780s) > stallMs(180s) 时，早期单调进展绝不得缩短基础预算
+          {
+            const clock = MonMod.createManualMonitorClock()
+            const mgr = new MonMod.MonitorManager({ clock, hostInstanceId: 'm7-s1', mode: { default: 'enforce' } })
+            let ended
+            const h = mgr.open({
+              kind: 'worktree-build',
+              identity: { taskId: 't_big', runId: 'r_big' },
+              target: { type: 'worktree-build', id: 'wt_big', attempt: 1 },
+              authority: 'owner',
+              budgets: { totalMs: 3_600_000, unknownMs: 780_000, stallMs: 180_000 },
+              onEnded: (e) => { ended = e }
+            })
+            mgr.port.deliver({
+              kind: 'evidence',
+              identity: { taskId: 't_big', runId: 'r_big' },
+              monitorId: h.monitorId,
+              target: { type: 'worktree-build', id: 'wt_big', attempt: 1 },
+              evidence: 'process-identity',
+              outcome: 'running'
+            })
+            clock.advance(10_000)
+            mgr.port.deliver({
+              kind: 'progress',
+              identity: { taskId: 't_big', runId: 'r_big' },
+              monitorId: h.monitorId,
+              target: { type: 'worktree-build', id: 'wt_big', attempt: 1 },
+              evidence: 'checkout-progress',
+              fingerprint: 'checkout:Updating files:1:100/10000',
+              outcome: 'running'
+            })
+            clock.advance(180_000)
+            assert.equal(ended, undefined, 'M7-I03-ProgressNeverShortensBase 违例：早期单调进展不得将 780s 基础预算缩短为 190s')
+            assert.equal(h.snapshot().liveness, 'alive', 'M7-I03-ProgressNeverShortensBase 违例：190s 仍在 780s 基础预算内，进展不得提前缩短存活预算')
+            assert.equal(h.snapshot().progress, 'stalled', 'M7-I03-ProgressNeverShortensBase 违例：180s 无新进展应可见为 stalled')
+            const midBudgets = MonMod.worktreeBuildApplicableBudgets({ ...h.snapshot(), liveness: 'unknown' })
+            assert.equal(midBudgets.unknownMs, 770_000, `M7-I03-ProgressNeverShortensBase 违例：策略预算不得被进展缩短（期望 770000，实际 ${midBudgets.unknownMs}）`)
+            clock.advance(589_999)
+            assert.equal(ended, undefined, 'M7-I03-ProgressNeverShortensBase 违例：779.999s 时仍须在基础预算内')
+            clock.advance(1)
+            assert.equal(ended?.exit, 'idle-expired', 'M7-I03-ProgressNeverShortensBase 违例：780s 到期应按 idle-expired 结束')
+            assert.equal(ended?.reasonCode, 'unknown-budget')
+            mgr.dispose('disposed')
+          }
+
+          // 1b. I03 + I04：单调进展可顺延至 totalMs，重复/回退/重放指纹拒收，普通心跳与重复 PID 绝不续命
+          {
+            const clock = MonMod.createManualMonitorClock()
+            const mgr = new MonMod.MonitorManager({ clock, hostInstanceId: 'm7-s2', mode: { default: 'enforce' } })
+            let ended
+            const target = { type: 'worktree-build', id: 'wt_mono', attempt: 1 }
+            const identity = { taskId: 't_mono', runId: 'r_mono' }
+            const h = mgr.open({
+              kind: 'worktree-build',
+              identity,
+              target,
+              authority: 'owner',
+              budgets: { totalMs: 500, unknownMs: 160, stallMs: 220 },
+              onEnded: (e) => { ended = e }
+            })
+            mgr.port.deliver({ kind: 'evidence', identity, monitorId: h.monitorId, target, evidence: 'process-identity', outcome: 'running' })
+            clock.advance(100)
+            const beforeRepeatPid = h.snapshot().signalsAccepted
+            mgr.port.deliver({ kind: 'evidence', identity, monitorId: h.monitorId, target, evidence: 'process-identity', outcome: 'running' })
+            assert.equal(h.snapshot().signalsAccepted, beforeRepeatPid, 'M7-I03-RepeatPidNeverExtends 违例：重复 process-identity 不得再次被接受续命')
+            mgr.port.deliver({ kind: 'heartbeat', identity, monitorId: h.monitorId, target, evidence: 'platform-heartbeat' })
+            mgr.port.deliver({ kind: 'progress', identity, monitorId: h.monitorId, target, evidence: 'checkout-progress', fingerprint: 'checkout:Updating files:20:200/1000', outcome: 'running' })
+            const after20 = h.snapshot().signalsAccepted
+            clock.advance(50)
+            mgr.port.deliver({ kind: 'progress', identity, monitorId: h.monitorId, target, evidence: 'checkout-progress', fingerprint: 'checkout:Updating files:10:100/1000', outcome: 'running' })
+            assert.equal(h.snapshot().signalsAccepted, after20, 'M7-I04-MonotonicRejectsRegression 违例：回退检出进度不得被接受')
+            mgr.port.deliver({ kind: 'progress', identity, monitorId: h.monitorId, target, evidence: 'checkout-progress', fingerprint: 'checkout:Updating files:20:200/1000', outcome: 'running' })
+            assert.equal(h.snapshot().signalsAccepted, after20, 'M7-I04-MonotonicRejectsRegression 违例：重复检出进度指纹不得被接受')
+            clock.advance(130)
+            assert.equal(ended, undefined)
+            mgr.port.deliver({ kind: 'progress', identity, monitorId: h.monitorId, target, evidence: 'checkout-progress', fingerprint: 'checkout:Updating files:60:600/1000', outcome: 'running' })
+            clock.advance(170)
+            mgr.port.deliver({ kind: 'progress', identity, monitorId: h.monitorId, target, evidence: 'checkout-progress', fingerprint: 'checkout:Updating files:80:800/1000', outcome: 'running' })
+            clock.advance(49)
+            assert.equal(ended, undefined)
+            clock.advance(1)
+            assert.equal(ended?.exit, 'capped', 'M7-I03-TotalCapHardBound 违例：持续单调进展仍须受 totalMs 硬封顶')
+            assert.equal(ended?.reasonCode, 'total-cap')
+            mgr.dispose('disposed')
+          }
+
+          // 1c. 暂停冻结 totalMs 与不活动预算，恢复后顺延
+          {
+            const clock = MonMod.createManualMonitorClock()
+            const mgr = new MonMod.MonitorManager({ clock, hostInstanceId: 'm7-s3', mode: { default: 'enforce' } })
+            let ended
+            const h = mgr.open({
+              kind: 'worktree-build',
+              identity: { taskId: 't_pause', runId: 'r_pause' },
+              target: { type: 'worktree-build', id: 'wt_pause', attempt: 1 },
+              authority: 'owner',
+              budgets: { totalMs: 300, unknownMs: 100, stallMs: 100 },
+              onEnded: (e) => { ended = e }
+            })
+            clock.advance(40)
+            h.pause()
+            clock.advance(500)
+            assert.equal(ended, undefined, 'M7-PauseFreezesBudget 违例：暂停期间预算必须冻结')
+            h.resume()
+            clock.advance(59)
+            assert.equal(ended, undefined, 'M7-PauseFreezesBudget 违例：恢复后应顺延暂停时长')
+            clock.advance(1)
+            assert.equal(ended?.exit, 'idle-expired')
+            assert.equal(ended?.elapsedMs, 100, 'M7-PauseFreezesBudget 违例：结束耗时不应计入暂停时长')
+            mgr.dispose('disposed')
+          }
+
+          // 1d. 红队闭环：策略与驱动两层进度门禁一致——跨阶段切回旧阶段回退（Updating 90 → Filtering 5 → Updating 80）与 0/0 越界帧一律拒收
+          {
+            const clock = MonMod.createManualMonitorClock()
+            const mgr = new MonMod.MonitorManager({ clock, hostInstanceId: 'm7-s4', mode: { default: 'enforce' } })
+            const target = { type: 'worktree-build', id: 'wt_xphase', attempt: 1 }
+            const identity = { taskId: 't_xp', runId: 'r_xp' }
+            const h = mgr.open({
+              kind: 'worktree-build',
+              identity,
+              target,
+              authority: 'owner',
+              budgets: { totalMs: 5_000, unknownMs: 1_000, stallMs: 1_000 }
+            })
+            // 0/0 与越界值在策略层与驱动层均拒收
+            mgr.port.deliver({ kind: 'progress', identity, monitorId: h.monitorId, target, evidence: 'checkout-progress', fingerprint: 'checkout:Updating files:0:0/0', outcome: 'running' })
+            mgr.port.deliver({ kind: 'progress', identity, monitorId: h.monitorId, target, evidence: 'checkout-progress', fingerprint: 'checkout:Updating files:150:10/5', outcome: 'running' })
+            assert.equal(h.snapshot().signalsAccepted, 0, 'M7-RT-CrossPhaseNoRegress 违例：策略层不得接受 0/0 或越界进度帧')
+            const driverMap = new Map()
+            assert.equal(DriverMod.isMonotonicCheckoutProgress({ percent: 0, done: 0, total: 0, phase: 'Updating files' }, driverMap), false, '驱动层必须拒绝 0/0')
+            assert.equal(DriverMod.isMonotonicCheckoutProgress({ percent: 101, done: 10, total: 10, phase: 'Updating files' }, driverMap), false, '驱动层必须拒绝 >100%')
+            assert.equal(DriverMod.isMonotonicCheckoutProgress({ percent: 50, done: 12, total: 10, phase: 'Updating files' }, driverMap), false, '驱动层必须拒绝 done > total')
+
+            // Updating 90 → Filtering 5（新阶段允许）→ Updating 80（旧阶段回退，策略直投必须拒收！）
+            mgr.port.deliver({ kind: 'progress', identity, monitorId: h.monitorId, target, evidence: 'checkout-progress', fingerprint: 'checkout:Updating files:90:900/1000', outcome: 'running' })
+            assert.equal(h.snapshot().signalsAccepted, 1)
+            mgr.port.deliver({ kind: 'progress', identity, monitorId: h.monitorId, target, evidence: 'checkout-progress', fingerprint: 'checkout:Filtering content:5:5/100', outcome: 'running' })
+            assert.equal(h.snapshot().signalsAccepted, 2)
+            mgr.port.deliver({ kind: 'progress', identity, monitorId: h.monitorId, target, evidence: 'checkout-progress', fingerprint: 'checkout:Updating files:80:800/1000', outcome: 'running' })
+            assert.equal(h.snapshot().signalsAccepted, 2, 'M7-RT-CrossPhaseNoRegress 违例：策略层直投 Updating 90 → Filtering 5 → Updating 80 必须按阶段高水位拒收')
+            mgr.port.deliver({ kind: 'progress', identity, monitorId: h.monitorId, target, evidence: 'checkout-progress', fingerprint: 'checkout:Updating files:95:950/1000', outcome: 'running' })
+            assert.equal(h.snapshot().signalsAccepted, 3, '跨阶段后回到旧阶段且严格高于历史水位（95 > 90）应被接受')
+            mgr.dispose('disposed')
+          }
+
+          // 1d. 记录级高水位生命周期：260 条并发活跃监测绝不淘汰第 1 条的每阶段水位（纯策略零全局 Map）
+          {
+            const clock = MonMod.createManualMonitorClock()
+            const mgr = new MonMod.MonitorManager({ clock, hostInstanceId: 'm7-wm260', mode: { default: 'enforce' } })
+            const firstId = { taskId: 't_wm_0', runId: 'r_wm_0' }
+            const firstTarget = { type: 'worktree-build', id: 'wt_wm_0', attempt: 1 }
+            const h0 = mgr.open({
+              kind: 'worktree-build', identity: firstId, target: firstTarget, authority: 'owner',
+              budgets: { totalMs: 60_000, unknownMs: 10_000, stallMs: 10_000 }
+            })
+            mgr.port.deliver({ kind: 'progress', identity: firstId, monitorId: h0.monitorId, target: firstTarget, evidence: 'checkout-progress', fingerprint: 'checkout:Updating files:90:900/1000', outcome: 'running' })
+            mgr.port.deliver({ kind: 'progress', identity: firstId, monitorId: h0.monitorId, target: firstTarget, evidence: 'checkout-progress', fingerprint: 'checkout:Filtering content:10:10/100', outcome: 'running' })
+            for (let i = 1; i <= 260; i++) {
+              const id = { taskId: `t_wm_${i}`, runId: `r_wm_${i}` }
+              const t = { type: 'worktree-build', id: `wt_wm_${i}`, attempt: 1 }
+              const hi = mgr.open({ kind: 'worktree-build', identity: id, target: t, authority: 'owner', budgets: { totalMs: 60_000, unknownMs: 10_000 } })
+              mgr.port.deliver({ kind: 'progress', identity: id, monitorId: hi.monitorId, target: t, evidence: 'checkout-progress', fingerprint: 'checkout:Updating files:10:10/100', outcome: 'running' })
+            }
+            const beforeRegress = h0.snapshot().signalsAccepted
+            mgr.port.deliver({ kind: 'progress', identity: firstId, monitorId: h0.monitorId, target: firstTarget, evidence: 'checkout-progress', fingerprint: 'checkout:Updating files:80:800/1000', outcome: 'running' })
+            assert.equal(h0.snapshot().signalsAccepted, beforeRegress, 'M7-R2-WatermarkNoEviction 违例：260 条并发活跃记录不得淘汰第 1 条记录的每阶段水位')
+            mgr.dispose('disposed')
+          }
+        }
+
+        // 2) M7 四阶段可见状态 + 初始零进度周期可见（I16）+ 持久去重不吞周期事件 + TurnTimeline 折叠
+        async function runM7FourStagesSuite(DriverMod = m7DriverMod, MonMod = m7MonitorMod) {
+          // 2a. 零进度 16 分钟场景：启动即发阶段 1，每 heartbeatMs 周期可见且 EventLog 全部落盘（无 eventId 撞车）
+          {
+            const dataDir = path.join(temp, `m7-zero-prog-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`)
+            await mkdir(dataDir, { recursive: true })
+            const store = new TaskStore(dataDir)
+            const task = store.create({ title: 'm7-zero', prompt: 'p', workdir: temp, backend: 'fake' })
+            const clock = MonMod.createManualMonitorClock()
+            const mgr = new MonMod.MonitorManager({ clock, hostInstanceId: 'm7-z', mode: { default: 'enforce' } })
+            const stages = []
+            let abortedDecision
+            const ctrl = DriverMod.openWorktreeBuildMonitor({
+              baseTimeoutMs: 960_000,
+              allowProgressExtension: true,
+              maxTimeoutMs: 3_600_000,
+              stallTimeoutMs: 180_000,
+              deferEndEvent: true,
+              onAbort: (d) => { abortedDecision = d }
+            }, {
+              manager: mgr,
+              identity: { taskId: task.id, runId: 'run_z1' },
+              targetId: 'wt_zero_c1',
+              targetLabel: 'Worker · wt_zero_c1',
+              heartbeatMs: 15_000,
+              onMonitorEvent: (ev) => { store.appendEvent(task.id, ev) },
+              onStage: (u) => stages.push(u)
+            })
+            ctrl.noteProcessStarted(7777)
+            clock.advance(15_000)
+            clock.advance(15_000)
+            clock.advance(15_000)
+            assert.equal(abortedDecision, undefined, '45s 时远未到 960s 超时')
+            const periodicStages = stages.filter((s) => s.stage === 'initial-no-progress' && s.phase === 'changed')
+            assert.equal(periodicStages.length, 3, `M7-I16-ZeroProgressPeriodicVisible 违例：零进度 45s 应产生 3 次周期可见状态（实际 ${periodicStages.length}）`)
+            const persistedNow = store.readEvents(task.id).filter((e) => e.kind === 'monitor')
+            assert.equal(persistedNow.length, 4, `M7-I16-ZeroProgressPeriodicPersisted 违例：started + 3 次周期可见事件均须独立落盘不被去重吞掉（实际 ${persistedNow.length}）`)
+            clock.advance(960_000 - 45_000)
+            assert.equal(abortedDecision?.timedOut, true, 'M7-I05-HeartbeatNoSelfRenew 违例：零进度周期可见事件绝不得自我续命')
+            assert.equal(abortedDecision?.exit, 'idle-expired')
+            // 模拟异步清理后再报阶段 4（验证正常 onEnded 后的 handle.ended 微任务绝不会误触发 revoked 静默阶段 4！）
+            await Promise.resolve()
+            await Promise.resolve()
+            ctrl.reportCleanupVerification({
+              cleaned: false,
+              ownership: 'unverifiable',
+              residue: ['目录 /tmp/wt_zero_c1'],
+              summary: '建树超时后归属无法核验，保留现场未执行清理'
+            })
+            ctrl.finish('aborted')
+            const allEvs = store.readEvents(task.id).filter((e) => e.kind === 'monitor')
+            const cleanupIdx = allEvs.findIndex((e) => (e.text ?? '').includes('清理与残留核验'))
+            const endedIdx = allEvs.findIndex((e) => e.data?.phase === 'ended')
+            assert.ok(cleanupIdx > 0 && endedIdx > cleanupIdx, `M7-I16-Stage4PrecedesEnded 违例：阶段 4 清理核验(${cleanupIdx})必须严格先于 ended(${endedIdx})`)
+            assert.equal(allEvs[endedIdx].data.targetOutcome !== 'succeeded', true, '超时建树绝不得标记 succeeded')
+            assert.equal(mgr.activeOwnerCount(), 0)
+            store.flush()
+            mgr.dispose('disposed')
+          }
+
+          // 2b. 四阶段全流（初始无进展 → 检出中 → 最近单调进度 → 清理与残留核验 → ended）+ TurnTimeline 折叠验证
+          {
+            const clock = MonMod.createManualMonitorClock()
+            const mgr = new MonMod.MonitorManager({ clock, hostInstanceId: 'm7-4s', mode: { default: 'enforce' } })
+            const emitted = []
+            const stages = []
+            const ctrl = DriverMod.openWorktreeBuildMonitor({
+              baseTimeoutMs: 1_000,
+              allowProgressExtension: true,
+              maxTimeoutMs: 5_000,
+              stallTimeoutMs: 500,
+              deferEndEvent: true
+            }, {
+              manager: mgr,
+              identity: { taskId: 't_4s', runId: 'r_4s' },
+              targetId: 'wt_4s',
+              targetLabel: 'Worker · wt_4s',
+              heartbeatMs: 200,
+              progressThrottleMs: 100,
+              onMonitorEvent: (ev) => emitted.push({ ...ev, seq: emitted.length + 1 }),
+              onStage: (u) => stages.push(u)
+            })
+            ctrl.noteProcessStarted(8888)
+            clock.advance(200)
+            ctrl.noteCheckingOut('Preparing worktree')
+            assert.equal(ctrl.noteProgress({ percent: 25, done: 250, total: 1000, phase: 'Updating files' }), true)
+            assert.equal(ctrl.noteProgress({ percent: 25, done: 250, total: 1000, phase: 'Updating files' }), false, '重复进度指纹应拒收')
+            assert.equal(ctrl.noteProgress({ percent: 15, done: 150, total: 1000, phase: 'Updating files' }), false, '回退进度应拒收')
+            clock.advance(150)
+            assert.equal(ctrl.noteProgress({ percent: 75, done: 750, total: 1000, phase: 'Updating files' }), true)
+            ctrl.reportCleanupVerification({
+              cleaned: true,
+              ownership: 'owned',
+              residue: [],
+              summary: '已核验本人归属并清理工作树，无残留'
+            })
+            ctrl.finish('aborted')
+
+            const stageNames = new Set(stages.map((s) => s.stage))
+            for (const required of ['initial-no-progress', 'checking-out', 'monotonic-progress', 'cleanup-verification']) {
+              assert.ok(stageNames.has(required), `四阶段缺失：${required}`)
+            }
+            const timeline = turnModelMod.buildTurnTimeline([
+              { seq: 1, ts: 1000, kind: 'user', text: '派发队员' },
+              { seq: 2, ts: 1001, kind: 'text', text: '正在准备' },
+              ...emitted.map((e, i) => ({ ...e, seq: 3 + i })),
+              { seq: 3 + emitted.length, ts: 2000, kind: 'text', text: '继续流式输出' }
+            ])
+            assert.equal(timeline.turns.length, 1, 'monitor 事件不得开启新回合')
+            const textItems = timeline.turns[0].items.filter((it) => it.type === 'text')
+            assert.equal(textItems.length, 1, 'worktree-build monitor 事件不得切断流式文本')
+            assert.equal(timeline.turns[0].monitors?.length, 1, '同一 monitorId 全部四阶段事件必须折叠为单条 MonitorGroupRow')
+            assert.equal(timeline.turns[0].monitors[0].latest.data.phase, 'ended', '折叠组末尾必须为 ended')
+            assert.equal(mgr.activeOwnerCount(), 0)
+            mgr.dispose('disposed')
+          }
+
+          // 2c. 暂停期调用方活性轮询清理：resume / 降级撤权 / finish 后零残留定时器、零双触发
+          {
+            const clock = MonMod.createManualMonitorClock()
+            const mgr = new MonMod.MonitorManager({ clock, hostInstanceId: 'm7-pp', mode: { default: 'enforce' } })
+            let active = true
+            let pollChecks = 0
+            let abortCount = 0
+            const ctrl = DriverMod.openWorktreeBuildMonitor({
+              baseTimeoutMs: 5_000, allowProgressExtension: false, deferEndEvent: true,
+              onAbort: () => { abortCount++ }
+            }, {
+              manager: mgr, clock,
+              identity: { taskId: 't_pp', runId: 'r_pp' }, targetId: 'wt_pp',
+              callerPollMs: 50,
+              isCallerActive: () => { pollChecks++; return active }
+            })
+            ctrl.pause()
+            clock.advance(100)
+            const checksAtPause = pollChecks
+            assert.ok(checksAtPause >= 2, '暂停期间应按 callerPollMs 轮询调用方活性')
+            ctrl.resume()
+            ctrl.finish('succeeded')
+            const checksAfterFinish = pollChecks
+            clock.advance(500)
+            assert.equal(pollChecks, checksAfterFinish, 'M7-R2-PausePollZeroLeak 违例：resume/finish 后不得残留暂停轮询定时器')
+            assert.equal(abortCount, 0, '正常 finish 不得触发二次中止')
+            // 再测暂停中降级撤权：不得残留轮询且只中止一次
+            let poll2 = 0
+            let abort2 = 0
+            const ctrl2 = DriverMod.openWorktreeBuildMonitor({
+              baseTimeoutMs: 5_000, allowProgressExtension: false, deferEndEvent: true,
+              onAbort: () => { abort2++ }
+            }, {
+              manager: mgr, clock,
+              identity: { taskId: 't_pp2', runId: 'r_pp2' }, targetId: 'wt_pp2',
+              callerPollMs: 50,
+              isCallerActive: () => { poll2++; return true }
+            })
+            ctrl2.pause()
+            mgr.setMode({ default: 'off' })
+            await Promise.resolve()
+            const poll2AtRevoke = poll2
+            clock.advance(500)
+            assert.equal(poll2, poll2AtRevoke, 'M7-R2-PausePollZeroLeak 违例：撤权后不得残留暂停轮询定时器')
+            assert.equal(abort2, 1, '撤权中止应恰好触发一次')
+            mgr.dispose('disposed')
+          }
+        }
+
+        // 3) M7 模式隔离（off / shadow / enforce / 降级零泄漏 / 同 tick 往返永久撤权 / disposed 硬拒绝）
+        async function runM7ModesSuite(DriverMod = m7DriverMod, MonMod = m7MonitorMod) {
+          // 3a. shadow：宿主零定时、零正式事件、记录 observer trace 与 verdict
+          {
+            let hostSchedules = 0
+            const hostClock = {
+              monotonicNow: () => 0,
+              wallNow: () => 1_700_000_000_000,
+              schedule() { hostSchedules++; throw new Error('Shadow scheduled a timer') }
+            }
+            const localClock = MonMod.createManualMonitorClock()
+            const hostMgr = new MonMod.MonitorManager({ clock: hostClock, hostInstanceId: 'm7-sh', mode: { default: 'shadow' } })
+            const formalEvents = []
+            let aborted = false
+            const ctrl = DriverMod.openWorktreeBuildMonitor({
+              baseTimeoutMs: 100,
+              allowProgressExtension: false,
+              onAbort: () => { aborted = true }
+            }, {
+              manager: hostMgr,
+              clock: localClock,
+              identity: { taskId: 't_sh', runId: 'r_sh' },
+              targetId: 'wt_sh',
+              heartbeatMs: 25,
+              onMonitorEvent: (ev) => formalEvents.push(ev)
+            })
+            ctrl.noteProcessStarted(1234)
+            localClock.advance(100)
+            assert.equal(aborted, true, 'shadow 下局部兜底超时仍正常触发')
+            assert.equal(hostSchedules, 0, 'M7-ShadowZeroTimers 违例：shadow 模式宿主绝不得调度定时器')
+            assert.equal(formalEvents.length, 0, `M7-ShadowZeroFormalEvents 违例：shadow 模式绝不得发射正式 kind:'monitor' 事件（实际 ${formalEvents.length}）`)
+            assert.equal(hostMgr.activeOwnerCount(), 0)
+            assert.ok(hostMgr.drainTrace().some((t) => t.type === 'verdict'), 'shadow 应记录真实 verdict trace')
+            hostMgr.dispose('disposed')
+          }
+
+          // 3b. off：宿主零记录、零定时、零正式事件
+          {
+            let hostSchedules = 0
+            const hostClock = { monotonicNow: () => 0, wallNow: () => 1_700_000_000_000, schedule() { hostSchedules++; throw new Error('Off scheduled') } }
+            const localClock = MonMod.createManualMonitorClock()
+            const hostMgr = new MonMod.MonitorManager({ clock: hostClock, hostInstanceId: 'm7-off', mode: { default: 'off' } })
+            const formalEvents = []
+            let aborted = false
+            DriverMod.openWorktreeBuildMonitor({
+              baseTimeoutMs: 50,
+              allowProgressExtension: false,
+              onAbort: () => { aborted = true }
+            }, {
+              manager: hostMgr,
+              clock: localClock,
+              identity: { taskId: 't_off', runId: 'r_off' },
+              targetId: 'wt_off',
+              heartbeatMs: 10,
+              onMonitorEvent: (ev) => formalEvents.push(ev)
+            })
+            localClock.advance(50)
+            assert.equal(aborted, true)
+            assert.equal(hostSchedules, 0)
+            assert.equal(formalEvents.length, 0)
+            assert.equal(hostMgr.list().length, 0)
+            hostMgr.dispose('disposed')
+          }
+
+          // 3c. enforce 在途 setMode 降级：立即通知中止、降级后零正式事件泄漏、activeOwnerCount 归零
+          {
+            const clock = MonMod.createManualMonitorClock()
+            const hostMgr = new MonMod.MonitorManager({ clock, hostInstanceId: 'm7-dg', mode: { default: 'off', kinds: { 'worktree-build': 'enforce' } } })
+            const formalEvents = []
+            let abortDecision
+            const ctrl = DriverMod.openWorktreeBuildMonitor({
+              baseTimeoutMs: 1_000,
+              allowProgressExtension: true,
+              maxTimeoutMs: 5_000,
+              stallTimeoutMs: 500,
+              deferEndEvent: true,
+              onAbort: (d) => { abortDecision = d }
+            }, {
+              manager: hostMgr,
+              identity: { taskId: 't_dg', runId: 'r_dg' },
+              targetId: 'wt_dg',
+              heartbeatMs: 100,
+              onMonitorEvent: (ev) => formalEvents.push(ev)
+            })
+            assert.equal(hostMgr.activeOwnerCount(), 1, 'enforce 在途应恰好 1 个 owner')
+            const countBeforeDowngrade = formalEvents.length
+            hostMgr.setMode({ default: 'off' })
+            await Promise.resolve()
+            await Promise.resolve()
+            assert.equal(hostMgr.activeOwnerCount(), 0, '降级后 activeOwnerCount 必须立即归零')
+            assert.equal(abortDecision?.exit, 'released', '在途降级应触发 released 退场')
+            ctrl.reportCleanupVerification({ cleaned: false, ownership: 'unverifiable', residue: [], summary: '降级退场' })
+            ctrl.finish('aborted')
+            assert.equal(formalEvents.length, countBeforeDowngrade, `M7-DowngradeNoLeak 违例：降级为 off 后绝不得继续发射正式事件（新增 ${formalEvents.length - countBeforeDowngrade}）`)
+            hostMgr.dispose('disposed')
+          }
+
+          // 3d. 红队闭环：同事件循环 enforce → off → enforce 快速往返，旧建树记录永久撤权不得复权落盘
+          {
+            const clock = MonMod.createManualMonitorClock()
+            const hostMgr = new MonMod.MonitorManager({ clock, hostInstanceId: 'm7-rt-trip', mode: { default: 'off', kinds: { 'worktree-build': 'enforce' } } })
+            const formalEvents = []
+            const ctrl = DriverMod.openWorktreeBuildMonitor({
+              baseTimeoutMs: 1_000,
+              allowProgressExtension: true,
+              maxTimeoutMs: 5_000,
+              stallTimeoutMs: 500,
+              deferEndEvent: true
+            }, {
+              manager: hostMgr,
+              identity: { taskId: 't_trip', runId: 'r_trip' },
+              targetId: 'wt_trip',
+              heartbeatMs: 100,
+              onMonitorEvent: (ev) => formalEvents.push(ev)
+            })
+            const before = formalEvents.length
+            // 同一同步 tick 内先降级再恢复 enforce（在 handle.ended.then 微任务之前）
+            hostMgr.setMode({ default: 'off' })
+            hostMgr.setMode({ default: 'off', kinds: { 'worktree-build': 'enforce' } })
+            ctrl.noteCheckingOut('should-not-emit')
+            ctrl.reportCleanupVerification({ cleaned: false, ownership: 'unverifiable', residue: [], summary: 'should-not-emit' })
+            ctrl.finish('aborted')
+            assert.equal(ctrl.aborted, true, 'M7-RT-RoundtripPermanentRevoke 违例：同 tick 降级往返后旧控制器必须同步标记 aborted')
+            assert.equal(formalEvents.length, before, `M7-RT-RoundtripPermanentRevoke 违例：同 tick enforce→off→enforce 往返后旧记录绝不得复权落盘（新增 ${formalEvents.length - before}）`)
+            hostMgr.dispose('disposed')
+          }
+
+          // 3e. 红队闭环：宿主 MonitorManager 已 dispose 时空句柄是硬拒绝——零伪 started、aborted=true、零局部回退
+          {
+            const clock = MonMod.createManualMonitorClock()
+            const hostMgr = new MonMod.MonitorManager({ clock, hostInstanceId: 'm7-disp', mode: { default: 'off', kinds: { 'worktree-build': 'enforce' } } })
+            hostMgr.dispose('shutdown')
+            const formalEvents = []
+            let abortDecision
+            const ctrl = DriverMod.openWorktreeBuildMonitor({
+              baseTimeoutMs: 1_000,
+              allowProgressExtension: true,
+              onAbort: (d) => { abortDecision = d }
+            }, {
+              manager: hostMgr,
+              identity: { taskId: 't_disp', runId: 'r_disp' },
+              targetId: 'wt_disp',
+              heartbeatMs: 50,
+              onMonitorEvent: (ev) => formalEvents.push(ev)
+            })
+            assert.equal(ctrl.aborted, true, 'M7-RT-DisposedRejectsSpawn 违例：宿主已 dispose 时 openWorktreeBuildMonitor 必须立即硬拒绝（aborted=true）')
+            assert.equal(abortDecision?.reasonCode, 'disposed')
+            assert.equal(formalEvents.length, 0, `M7-RT-DisposedRejectsSpawn 违例：宿主已 dispose 时绝不得发射伪 started/ended 事件（实际 ${formalEvents.length}）`)
+          }
+        }
+
+        // 4) M7 I16 真实 Git 建树运行路径（cpShim + 真实 TaskStore + 真实 MonitorManager）
+        async function runM7GitRunPathSuite(GitShim = m7GitShimMod, MonMod = m7MonitorMod, only = 'all') {
+          // 4a. 零进度周期可见 + 超时树杀 + 并发外部目录不被误删（unverified fail-closed）
+          if (only === 'all' || only === '4a') {
+            const repo = await makeM7Repo('zero-timeout')
+            const storeDir = path.join(temp, `m7-store-4a-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`)
+            await mkdir(storeDir, { recursive: true })
+            const store = new TaskStore(storeDir)
+            const owner = store.create({ title: 'wt-owner', prompt: 'p', workdir: repo.dir, backend: 'fake' })
+            const mgr = new MonMod.MonitorManager({
+              clock: MonMod.createSystemMonitorClock(),
+              hostInstanceId: 'm7-4a',
+              mode: { default: 'off', kinds: { 'worktree-build': 'enforce' } }
+            })
+            const wtPath = path.join(repo.dir, '.agentdeck-worktrees', 'm7_unverified_c1')
+            let errMsg = ''
+            globalThis.__m7CpState = { interceptAdd: true, materializeBeforeHang: true, kills: [], activeChildren: [] }
+            try {
+              const res = await GitShim.createWorktree(repo.dir, 'm7_unverified_c1', 'main', owner.id, (m) => { errMsg = m }, {
+                addTimeoutMs: 650,
+                monitor: {
+                  manager: mgr,
+                  identity: { taskId: owner.id, runId: 'run_4a' },
+                  targetId: 'm7_unverified_c1',
+                  targetLabel: 'Worker · m7_unverified_c1',
+                  heartbeatMs: 60,
+                  onMonitorEvent: (ev) => store.appendEvent(owner.id, ev)
+                }
+              })
+              assert.equal(res, null, '超时建树必须返回 null')
+            } finally {
+              globalThis.__m7CpState = undefined
+            }
+            assert.match(errMsg, /超时/, `应报告超时：${errMsg}`)
+            assert.ok(existsSync(wtPath), 'M7-I16-UnverifiedResiduePreserved 违例：超时后归属无法核验的目录绝不得被误删')
+            const monEvs = store.readEvents(owner.id).filter((e) => e.kind === 'monitor' && e.data?.monitorKind === 'worktree-build')
+            const periodicZero = monEvs.filter((e) => e.data?.phase === 'changed' && (e.text ?? '').includes('初始无进展'))
+            assert.ok(periodicZero.length >= 2, `M7-I16-ZeroProgressPeriodicVisible 违例：真实建树零进度期间须有周期可见事件（实际 ${periodicZero.length}）`)
+            assert.ok(monEvs.some((e) => (e.text ?? '').includes('清理与残留核验')), '须落盘阶段 4 清理与残留核验')
+            assert.equal(monEvs[monEvs.length - 1]?.data?.phase, 'ended', '末条须为 ended')
+            assert.equal(mgr.activeOwnerCount(), 0)
+            store.flush()
+            mgr.dispose('disposed')
+          }
+
+          // 4b. 既存非本人资源（foreign worktree + branch）绝不清理、原样保留；且前置门禁必须在消耗复用池前拒单（证明真实副作用防线而非仅靠 Git 报错）
+          if (only === 'all' || only === '4b') {
+            const repo = await makeM7Repo('foreign-keep')
+            GitShim.clearWorktreePool()
+            // 先在池内放入一棵热树：若前置既存检查被绕过，acquirePooledWorktree 会消耗并逐出池内热树
+            const seed = await GitShim.createWorktree(repo.dir, 'm7_foreign_pool_seed', 'main', 'task_seed')
+            assert.ok(seed)
+            await GitShim.reclaimWorktree(seed.path, { repool: true, expectedOwnerTaskId: 'task_seed', expectedGenerationId: seed.metadata.generationId })
+            assert.equal(GitShim.worktreePoolEntriesForTest(repo.dir).length, 1)
+            const foreignPath = path.join(repo.dir, '.agentdeck-worktrees', 'm7_foreign_c1')
+            await mkdir(path.dirname(foreignPath), { recursive: true })
+            repo.g('worktree', 'add', '-b', 'agentdeck/m7_foreign_c1', foreignPath, 'main')
+            await writeFile(path.join(foreignPath, 'foreign-secret.txt'), 'do-not-delete\n')
+            const originalSha = repo.g('rev-parse', 'agentdeck/m7_foreign_c1')
+            const mgr = new MonMod.MonitorManager({
+              clock: MonMod.createSystemMonitorClock(),
+              hostInstanceId: 'm7-4b',
+              mode: { default: 'off', kinds: { 'worktree-build': 'enforce' } }
+            })
+            const evs = []
+            let errMsg = ''
+            const res = await GitShim.createWorktree(repo.dir, 'm7_foreign_c1', 'main', 'task_me', (m) => { errMsg = m }, {
+              addTimeoutMs: 400,
+              monitor: {
+                manager: mgr,
+                identity: { taskId: 'task_me', runId: 'run_4b' },
+                onMonitorEvent: (ev) => evs.push(ev)
+              }
+            })
+            assert.equal(res, null, 'M7-I16-ForeignResourcePreserved 违例：既存非本人 worktree 必须拒建')
+            assert.equal(GitShim.worktreePoolEntriesForTest(repo.dir).length, 1, 'M7-I16-ForeignResourcePreserved 违例：既存非本人资产必须在前置门禁即拒单，不得消耗或逐出复用池热树')
+            assert.ok(existsSync(path.join(foreignPath, 'foreign-secret.txt')), 'M7-I16-ForeignResourcePreserved 违例：非本人目录文件必须完好保留')
+            assert.equal(repo.g('rev-parse', 'agentdeck/m7_foreign_c1'), originalSha, 'M7-I16-ForeignResourcePreserved 违例：非本人分支必须完好保留')
+            assert.ok(/已存在/.test(errMsg), `M7-I16-ForeignResourcePreserved 违例：应说明既存资产冲突（实际：${errMsg}）`)
+            assert.equal(evs.length, 2, 'M7-I16-ForeignResourcePreserved 违例：既存非本人拒单应成对发射 changed + ended')
+            assert.equal(evs[0]?.data?.phase, 'changed', '既存非本人拒单阶段 4 changed 必须先于 ended')
+            assert.equal(evs[1]?.data?.phase, 'ended')
+            assert.equal(evs[1]?.data?.reasonCode, 'target-dead', '既存非本人拒单不得误标为 user-stop')
+            assert.equal(mgr.activeOwnerCount(), 0)
+            GitShim.clearWorktreePool()
+            mgr.dispose('disposed')
+          }
+
+          // 4c. 建树中途取消（AbortSignal）立即整树击杀中止，不等 10s 基础超时
+          if (only === 'all' || only === '4c') {
+            const repo = await makeM7Repo('mid-cancel')
+            const mgr = new MonMod.MonitorManager({
+              clock: MonMod.createSystemMonitorClock(),
+              hostInstanceId: 'm7-4c',
+              mode: { default: 'off', kinds: { 'worktree-build': 'enforce' } }
+            })
+            const ac = new AbortController()
+            const evs = []
+            globalThis.__m7CpState = {
+              interceptAdd: true,
+              materializeBeforeHang: false,
+              kills: [],
+              activeChildren: [],
+              onAdd() {
+                setTimeout(() => ac.abort(), 45)
+              }
+            }
+            let timedOutGuard = false
+            try {
+              const p = GitShim.createWorktree(repo.dir, 'm7_cancel_c1', 'main', 'task_cancel', undefined, {
+                addTimeoutMs: 10_000,
+                monitor: {
+                  manager: mgr,
+                  identity: { taskId: 'task_cancel', runId: 'run_4c' },
+                  signal: ac.signal,
+                  heartbeatMs: 30,
+                  onMonitorEvent: (ev) => evs.push(ev)
+                }
+              })
+              const raced = await Promise.race([
+                p,
+                new Promise((resolve) => setTimeout(() => { timedOutGuard = true; resolve('HUNG') }, 1200))
+              ])
+              assert.equal(timedOutGuard, false, 'M7-I16-MidBuildCancelAborts 违例：建树中途 AbortSignal 取消必须在 1200ms 内中止而非继续挂等')
+              assert.equal(raced, null)
+              assert.ok(globalThis.__m7CpState.kills.length >= 1, 'M7-I16-MidBuildCancelAborts 违例：取消后 Git 层必须执行进程树击杀')
+            } finally {
+              for (const c of globalThis.__m7CpState?.activeChildren ?? []) { try { c.kill?.() } catch {} }
+              globalThis.__m7CpState = undefined
+            }
+            assert.ok(evs.some((e) => (e.text ?? '').includes('清理与残留核验')), '中途取消应记录阶段 4 清理与残留核验')
+            assert.equal(evs[evs.length - 1]?.data?.exit, 'released')
+            assert.equal(evs[evs.length - 1]?.data?.reasonCode, 'user-stop')
+            assert.equal(mgr.activeOwnerCount(), 0)
+            mgr.dispose('disposed')
+          }
+
+          // 4d. 真实 stderr 流经 git.ts 驱动四阶段前三种：同包 Preparing+进度 / 跨阶段回退 / 0/0 过滤
+          if (only === 'all' || only === '4d') {
+            const repo = await makeM7Repo('stderr-stages')
+            const mgr = new MonMod.MonitorManager({
+              clock: MonMod.createSystemMonitorClock(),
+              hostInstanceId: 'm7-4d',
+              mode: { default: 'off', kinds: { 'worktree-build': 'enforce' } }
+            })
+            const stages = []
+            const progressSeen = []
+            globalThis.__m7CpState = {
+              interceptAdd: true,
+              materializeBeforeHang: true,
+              kills: [],
+              activeChildren: [],
+              onAdd(child) {
+                // 同包同时包含 Preparing worktree 与首个进度帧 + 0/0 非法帧 + 跨阶段回退
+                setTimeout(() => {
+                  if (!child.__closed) {
+                    child.stderr.emit('data', 'Preparing worktree (new branch)\nUpdating files:   0% (0/0)\rUpdating files:  30% (300/1000)\r')
+                  }
+                }, 60)
+                setTimeout(() => {
+                  if (!child.__closed) {
+                    child.stderr.emit('data', 'Updating files:  30% (300/1000)\rFiltering content:  10% (10/100)\rUpdating files:  20% (200/1000)\r')
+                  }
+                }, 100)
+                setTimeout(() => {
+                  if (!child.__closed) {
+                    child.stderr.emit('data', 'Updating files: 100% (1000/1000), done.\n')
+                    child.__closed = true
+                    child.emit('close', 0, null)
+                  }
+                }, 140)
+              }
+            }
+            let created
+            try {
+              created = await GitShim.createWorktree(repo.dir, 'm7_stages_c1', 'main', 'task_stages', undefined, {
+                onCheckoutProgress: (p) => progressSeen.push(`${p.phase}:${p.percent}`),
+                monitor: {
+                  manager: mgr,
+                  identity: { taskId: 'task_stages', runId: 'run_4d' },
+                  heartbeatMs: 35,
+                  onStage: (u) => stages.push(u)
+                }
+              })
+            } finally {
+              globalThis.__m7CpState = undefined
+            }
+            assert.ok(created, '真实 stderr 进度流应成功建树')
+            assert.deepEqual(progressSeen, ['Updating files:30', 'Filtering content:10', 'Updating files:100'], '0/0 帧、重复帧与跨阶段回退（Updating 20 < 30）均须被过滤')
+            const idxCheckingOut = stages.findIndex((s) => s.stage === 'checking-out')
+            const idxMono = stages.findIndex((s) => s.stage === 'monotonic-progress')
+            assert.ok(idxCheckingOut >= 0 && idxMono > idxCheckingOut, '同包首帧必须先报阶段 2 检出中再报阶段 3 单调进度')
+            assert.equal(stages[stages.length - 1]?.phase, 'ended')
+            assert.equal(stages[stages.length - 1]?.end?.targetOutcome, 'succeeded')
+            assert.equal(mgr.activeOwnerCount(), 0)
+            mgr.dispose('disposed')
+          }
+        }
+
+        // 5) M7 本人归属清理 vs 非本人替换归属保护 + 真实 TaskRunner 建树接入与 I05 零续命验证
+        async function runM7OwnedAndRunnerSuite(RunnerCtor = TaskRunner, GitMod = m7GitMod) {
+          // 5a. 真实 Git：本人归属清理成功 + 异主/异代资源绝不清理
+          {
+            const repo = await makeM7Repo('owned-vs-foreign')
+            const owned = await GitMod.createWorktree(repo.dir, 'm7_owned_c1', 'main', 'task_a')
+            assert.ok(owned, '本人 worktree 建树成功')
+            const wrongOwner = await GitMod.reclaimWorktree(owned.path, {
+              force: true, deleteBranch: true, expectedOwnerTaskId: 'task_other', expectedGenerationId: owned.metadata.generationId
+            })
+            assert.equal(wrongOwner.ok, false, '异主请求不得清理本人工作树')
+            assert.equal(existsSync(owned.path), true, '异主拒绝后目录完整保留')
+            const rightOwner = await GitMod.reclaimWorktree(owned.path, {
+              force: true, deleteBranch: true, expectedOwnerTaskId: 'task_a', expectedGenerationId: owned.metadata.generationId
+            })
+            assert.equal(rightOwner.ok, true, '本人核验通过后成功清理')
+            assert.equal(existsSync(owned.path), false, '本人目录已清理')
+            assert.equal(await GitMod.branchExists(repo.dir, owned.branch), false, '本人临时分支已清理')
+          }
+
+          // 5b. 真实 TaskRunner + ChildSpawner：建树写入 worktree-build kind:'monitor' 且严守 I05 绝不续命领队看门狗
+          {
+            const repo = await makeM7Repo('runner-i05')
+            const dataDir = path.join(temp, `m7-runner-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`)
+            await mkdir(dataDir, { recursive: true })
+            const store = new TaskStore(dataDir)
+            const team = [
+              { id: 'lead', name: 'Lead', backend: 'fake', role: '领队', subordinates: ['worker'] },
+              { id: 'worker', name: 'Worker', backend: 'fake', role: '队员' }
+            ]
+            let leaderFinish
+            let leaderTurnReady
+            const leaderTurnPromise = new Promise((r) => { leaderTurnReady = r })
+            const backend = {
+              id: 'fake', label: 'fake', supportsResume: false,
+              async start(input) {
+                if (input.taskId === leader.id) {
+                  leaderTurnReady()
+                  const done = new Promise((r) => { leaderFinish = r })
+                  return {
+                    stop: () => leaderFinish?.({ ok: false, response: '', error: 'stopped' }),
+                    done
+                  }
+                }
+                return { stop: () => {}, done: Promise.resolve({ ok: true, response: 'worker done' }) }
+              }
+            }
+            const runner = new RunnerCtor(store, new Map([['fake', backend]]), () => ({
+              concurrency: 2, mode: 'yolo', notify: false, workerConcurrency: 2, turnIdleTimeoutMs: 60_000
+            }), () => {})
+            runner.attachTeam(() => team)
+            const leader = store.create({ title: 'm7-lead', prompt: 'go', workdir: repo.dir, backend: 'fake', agentId: 'lead' })
+            runner.enqueue(leader)
+            await leaderTurnPromise
+            const wdBefore = runner.turnWatchdogs.get(leader.id)
+            assert.ok(wdBefore && typeof wdBefore.lastActivity === 'number', '领队回合看门狗应已武装')
+            const prevActivity = wdBefore.lastActivity
+            const prevActivitySeq = wdBefore.activitySeq
+            await new Promise((r) => setTimeout(r, 20))
+            const child = await runner.spawnDelegateChild(leader.id, { to: 'Worker', prompt: 'inspect m7' }, store.get(leader.id).runId)
+            assert.ok(child, '真实 ChildSpawner 建树并建单成功')
+            const wdAfter = runner.turnWatchdogs.get(leader.id)
+            assert.equal(wdAfter?.lastActivity, prevActivity, `M7-I05-MonitorNeverRenewsWatchdog 违例：worktree-build monitor 事件不得刷新领队看门狗 lastActivity（before=${prevActivity}, after=${wdAfter?.lastActivity}）`)
+            assert.equal(wdAfter?.activitySeq, prevActivitySeq, `M7-I05-MonitorNeverRenewsWatchdog 违例：worktree-build monitor 事件不得递增领队看门狗 activitySeq（before=${prevActivitySeq}, after=${wdAfter?.activitySeq}）`)
+            const wtMonEvs = store.readEvents(leader.id).filter((e) => e.kind === 'monitor' && e.data?.monitorKind === 'worktree-build')
+            assert.ok(wtMonEvs.some((e) => e.data?.phase === 'started'), '领队时间线须落盘 worktree-build started')
+            assert.ok(wtMonEvs.some((e) => e.data?.phase === 'ended' && e.data?.targetOutcome === 'succeeded'), '领队时间线须落盘 worktree-build ended(succeeded)')
+            leaderFinish?.({ ok: true, response: 'done' })
+            await runner.shutdown()
+            store.flush()
+          }
+        }
+
+        // 6) M7 全链收口审计回归：三组合根 6 类全 enforce、git.ts 零独立超时定时器、7 类内置策略齐备、稀疏写命令全带 gitPerfArgs(false)
+        async function runM7AuditSuite() {
+          for (const rel of ['src/main/index.ts', 'src/main/sidecar-runtime.ts', 'src/main/runner.ts']) {
+            const src = await readFile(path.resolve(rel), 'utf8')
+            for (const kind of ["'child-task': 'enforce'", "'dispatch-ack': 'enforce'", "'background-task': 'enforce'", "turn: 'enforce'", "'tool-call': 'enforce'", "'worktree-build': 'enforce'"]) {
+              assert.ok(src.includes(kind), `M7-Audit-CompositionRoot 违例：${rel} 缺少 ${kind}`)
+            }
+          }
+          const gitSrc = await readFile(path.resolve('src/main/git.ts'), 'utf8')
+          assert.equal(gitSrc.includes('onTimeoutCheck'), false, 'M7-Audit-NoDualTimer 违例：git.ts 不得残留旧手写 onTimeoutCheck 定时器')
+          for (const kind of ['child-task', 'dispatch-ack', 'background-task', 'turn', 'tool-call', 'worktree-build', 'external-process']) {
+            assert.ok(m7MonitorMod.builtInStrategies[kind], `M7-Audit-Strategies 违例：builtInStrategies 缺少 ${kind}`)
+          }
+          // 验证两处稀疏 worktree add --no-checkout 均携带 gitPerfArgs(false)
+          const sparseAddLines = gitSrc.split(/\r?\n/).filter((l) => l.includes("'worktree', 'add', '--no-checkout'"))
+          assert.equal(sparseAddLines.length, 2, `应有两处稀疏 worktree add --no-checkout（实际 ${sparseAddLines.length}）`)
+          for (const line of sparseAddLines) {
+            assert.ok(line.includes('gitPerfArgs(false)'), `M7-RT-SparseFscacheFalse 违例：稀疏 add --no-checkout 漏传 gitPerfArgs(false)：${line.trim()}`)
+          }
+        }
+
+        // 7) M7 红队闭环：I16 代际写失败绝不强删（全三入口）+ 稀疏单裁决与骨架归属核验 + 树杀未确认禁逐出/父先退等树杀 + 池复用单裁决禁回落
+        async function runM7RedTeamOwnershipAndKillSuite(GitShim = m7GitShimMod, MonMod = m7MonitorMod, only = 'all') {
+          // 7a. Blocker：代际标记写失败（wx EEXIST，模拟现场已有不同代际标记）绝不强删目录/注册/分支（createWorktree / createWorktreeAtBranch / reopenWorktreeForBranch）
+          if (only === 'all' || only === '7a') {
+            const repo = await makeM7Repo('rt-gen-fail')
+            const mgr = new MonMod.MonitorManager({
+              clock: MonMod.createSystemMonitorClock(),
+              hostInstanceId: 'm7-7a',
+              mode: { default: 'off', kinds: { 'worktree-build': 'enforce' } }
+            })
+            // 7a-i: createWorktree
+            {
+              const wtPath = path.join(repo.dir, '.agentdeck-worktrees', 'm7_genfail_c1')
+              const stages = []
+              const created = await GitShim.createWorktree(repo.dir, 'm7_genfail_c1', 'main', 'task_gf', undefined, {
+                runAddForTest: async (run) => {
+                  const res = await run()
+                  assert.equal(res.ok, true)
+                  const adminDir = path.join(repo.dir, '.git', 'worktrees', 'm7_genfail_c1')
+                  await writeFile(path.join(adminDir, 'agentdeck-generation'), 'foreign-existing-gen\n')
+                  await writeFile(path.join(wtPath, 'foreign-keep.txt'), 'must-survive\n')
+                  return res
+                },
+                monitor: { manager: mgr, identity: { taskId: 'task_gf', runId: 'r_7a1' }, onStage: (u) => stages.push(u) }
+              })
+              assert.equal(created, null, 'M7-RT-GenFailPreservesScene 违例：代际写失败不得返回成功')
+              assert.equal(existsSync(path.join(wtPath, 'foreign-keep.txt')), true, 'M7-RT-GenFailPreservesScene 违例：createWorktree 代际写失败绝不得强删目录')
+              assert.equal(await GitShim.branchExists(repo.dir, 'agentdeck/m7_genfail_c1'), true, 'M7-RT-GenFailPreservesScene 违例：createWorktree 代际写失败绝不得删除分支')
+              assert.equal(existsSync(path.join(repo.dir, '.git', 'worktrees', 'm7_genfail_c1')), true, 'M7-RT-GenFailPreservesScene 违例：createWorktree 代际写失败绝不得删注册')
+              const s4 = stages.find((s) => s.stage === 'cleanup-verification')
+              assert.equal(s4?.cleanup?.ownership, 'foreign', 'EEXIST 已有代际标记应报 foreign')
+              assert.equal(s4?.cleanup?.cleaned, false)
+            }
+            // 7a-ii: createWorktreeAtBranch
+            {
+              repo.g('branch', 'agentdeck/task-int-7a', 'main')
+              const intPath = path.join(repo.dir, '.agentdeck-worktrees', 'task-int-7a')
+              const stages = []
+              globalThis.__m7CpState = {
+                interceptAdd: true,
+                materializeBeforeHang: true,
+                kills: [],
+                activeChildren: [],
+                onAdd(child) {
+                  const adminDir = path.join(repo.dir, '.git', 'worktrees', 'task-int-7a')
+                  writeFileSync(path.join(adminDir, 'agentdeck-generation'), 'foreign-int-gen\n')
+                  writeFileSync(path.join(intPath, 'int-keep.txt'), 'must-survive\n')
+                  setImmediate(() => { if (!child.__closed) { child.__closed = true; child.emit('close', 0, null) } })
+                }
+              }
+              try {
+                const res = await GitShim.createWorktreeAtBranch(repo.dir, 'task-int-7a', 'agentdeck/task-int-7a', 'task_int', {
+                  monitor: { manager: mgr, identity: { taskId: 'task_int', runId: 'r_7a2' }, onStage: (u) => stages.push(u) }
+                })
+                assert.equal(res, null)
+              } finally {
+                globalThis.__m7CpState = undefined
+              }
+              assert.equal(existsSync(path.join(intPath, 'int-keep.txt')), true, 'M7-RT-GenFailPreservesScene 违例：createWorktreeAtBranch 代际写失败绝不得强删目录')
+              assert.equal(stages.find((s) => s.stage === 'cleanup-verification')?.cleanup?.ownership, 'foreign')
+            }
+            // 7a-iii: reopenWorktreeForBranch (Path 2 addWorktreeAtExistingBranch)
+            {
+              repo.g('branch', 'agentdeck/reopen_7a', 'main')
+              const reopenPath = path.join(repo.dir, '.agentdeck-worktrees', 'reopen_7a')
+              const baseSha = repo.g('rev-parse', 'main')
+              const stages = []
+              globalThis.__m7CpState = {
+                interceptAdd: true,
+                materializeBeforeHang: true,
+                kills: [],
+                activeChildren: [],
+                onAdd(child) {
+                  const adminDir = path.join(repo.dir, '.git', 'worktrees', 'reopen_7a')
+                  writeFileSync(path.join(adminDir, 'agentdeck-generation'), 'foreign-reopen-gen\n')
+                  writeFileSync(path.join(reopenPath, 'reopen-keep.txt'), 'must-survive\n')
+                  setImmediate(() => { if (!child.__closed) { child.__closed = true; child.emit('close', 0, null) } })
+                }
+              }
+              try {
+                const res = await GitShim.reopenWorktreeForBranch(repo.dir, reopenPath, 'agentdeck/reopen_7a', baseSha, 'task_reopen', {
+                  monitor: { manager: mgr, identity: { taskId: 'task_reopen', runId: 'r_7a3' }, onStage: (u) => stages.push(u) }
+                })
+                assert.equal(res.ok, false)
+              } finally {
+                globalThis.__m7CpState = undefined
+              }
+              assert.equal(existsSync(path.join(reopenPath, 'reopen-keep.txt')), true, 'M7-RT-GenFailPreservesScene 违例：reopenWorktreeForBranch 代际写失败绝不得强删目录')
+              assert.equal(stages.find((s) => s.stage === 'cleanup-verification')?.cleanup?.ownership, 'foreign')
+            }
+            assert.equal(mgr.activeOwnerCount(), 0)
+            mgr.dispose('disposed')
+          }
+
+          // 7b. Blocker + Sparse High：稀疏骨架成功即落代际标记；阻塞 sparse-checkout set 取消单裁决、单次树杀、核验本人归属后清理；被篡改代际则保留
+          if (only === 'all' || only === '7b') {
+            const repo = await makeM7Repo('rt-sparse-single')
+            const mgr = new MonMod.MonitorManager({
+              clock: MonMod.createSystemMonitorClock(),
+              hostInstanceId: 'm7-7b',
+              mode: { default: 'off', kinds: { 'worktree-build': 'enforce' } }
+            })
+            // 7b-i: 正面——骨架成功、set 阻塞、取消 → 单 owner 立即中止，仅杀一次，凭骨架代际证据清理本人目录与新建分支，零回落 disable/reset
+            {
+              const ac = new AbortController()
+              const stages = []
+              const wtPath = path.join(repo.dir, '.agentdeck-worktrees', 'm7_sparse_cancel_c1')
+              let maxOwners = 0
+              globalThis.__m7CpState = {
+                interceptAdd: false,
+                interceptCmd: (args) => args.includes('sparse-checkout') && args.includes('set'),
+                kills: [],
+                activeChildren: [],
+                spawnedGit: [],
+                onSpawn() {
+                  maxOwners = Math.max(maxOwners, mgr.activeOwnerCount())
+                  setTimeout(() => ac.abort(), 35)
+                }
+              }
+              try {
+                const raced = await Promise.race([
+                  GitShim.createWorktree(repo.dir, 'm7_sparse_cancel_c1', 'main', 'task_sp', undefined, {
+                    addTimeoutMs: 10_000,
+                    sparseDirs: ['src'],
+                    monitor: {
+                      manager: mgr,
+                      identity: { taskId: 'task_sp', runId: 'r_7b1' },
+                      signal: ac.signal,
+                      onStage: (u) => stages.push(u)
+                    }
+                  }),
+                  new Promise((resolve) => setTimeout(() => resolve('SPARSE_HUNG'), 3500))
+                ])
+                assert.notEqual(raced, 'SPARSE_HUNG', 'M7-RT-SparseSingleControllerCancel 违例：稀疏 set 取消必须在 3500ms 内经唯一父控制器立即中止，不得脱离父控制器继续挂等')
+                assert.equal(raced, null, '稀疏 set 中取消应返回 null')
+                assert.equal(maxOwners, 1, `M7-RT-SparseSingleControllerCancel 违例：稀疏多步建树全程仅允许 1 个宿主 owner（实际 ${maxOwners}）`)
+                assert.equal(globalThis.__m7CpState.kills.length, 1, `M7-RT-SparseSingleControllerCancel 违例：稀疏 set 取消应恰好树杀 1 次（实际 ${globalThis.__m7CpState.kills.length}）`)
+                assert.equal(globalThis.__m7CpState.spawnedGit.some((a) => a.includes('disable') || a.includes('reset')), false, 'M7-RT-SparseSingleControllerCancel 违例：稀疏 set 取消后严禁继续执行 disable/reset 写回落')
+                if (process.platform === 'win32') {
+                  const addCmd = globalThis.__m7CpState.spawnedGit.find((a) => a.includes('worktree') && a.includes('add') && a.includes('--no-checkout'))
+                  assert.ok(addCmd?.includes('core.fscache=false'), 'M7-RT-SparseFscacheFalse 违例：Windows 稀疏 add --no-checkout 必须携带 -c core.fscache=false')
+                }
+              } finally {
+                for (const c of globalThis.__m7CpState?.activeChildren ?? []) { try { c.kill?.() } catch {} }
+                globalThis.__m7CpState = undefined
+              }
+              assert.equal(existsSync(wtPath), false, 'M7-RT-SparseOwnedCleanup 违例：稀疏骨架已写本人代际，取消后应凭证据清理本人目录')
+              assert.equal(await GitShim.branchExists(repo.dir, 'agentdeck/m7_sparse_cancel_c1'), false, 'M7-RT-SparseOwnedCleanup 违例：稀疏取消后应清理本人未偏离的新建分支')
+              const s4 = stages.find((s) => s.stage === 'cleanup-verification')
+              assert.equal(s4?.cleanup?.ownership, 'owned')
+              assert.equal(s4?.cleanup?.cleaned, true)
+            }
+            // 7b-ii: 反面——骨架成功后代际被并发替换为异代，再遇稀疏检出失败 → 绝不删目录或分支
+            {
+              const wtPath = path.join(repo.dir, '.agentdeck-worktrees', 'm7_sparse_tamper_c1')
+              const stages = []
+              globalThis.__m7CpState = {
+                interceptAdd: false,
+                interceptCmd: (args) => args.includes('sparse-checkout') && (args.includes('set') || args.includes('disable')),
+                kills: [],
+                activeChildren: [],
+                onSpawn(child, { args }) {
+                  if (args.includes('set')) {
+                    const adminDir = path.join(repo.dir, '.git', 'worktrees', 'm7_sparse_tamper_c1')
+                    writeFileSync(path.join(adminDir, 'agentdeck-generation'), 'hijacked-by-foreign\n')
+                    writeFileSync(path.join(wtPath, 'hijacked.txt'), 'keep\n')
+                  }
+                  setImmediate(() => { if (!child.__closed) { child.__closed = true; child.emit('close', 1, null) } })
+                }
+              }
+              try {
+                const res = await GitShim.createWorktree(repo.dir, 'm7_sparse_tamper_c1', 'main', 'task_sp2', undefined, {
+                  addTimeoutMs: 5_000,
+                  sparseDirs: ['src'],
+                  monitor: { manager: mgr, identity: { taskId: 'task_sp2', runId: 'r_7b2' }, onStage: (u) => stages.push(u) }
+                })
+                assert.equal(res, null)
+              } finally {
+                globalThis.__m7CpState = undefined
+              }
+              assert.equal(existsSync(path.join(wtPath, 'hijacked.txt')), true, '稀疏骨架代际被替换后绝不得删除目录')
+              assert.equal(await GitShim.branchExists(repo.dir, 'agentdeck/m7_sparse_tamper_c1'), true, '稀疏骨架代际被替换后绝不得删除分支')
+              assert.equal(stages.find((s) => s.stage === 'cleanup-verification')?.cleanup?.ownership, 'foreign')
+            }
+            assert.equal(mgr.activeOwnerCount(), 0)
+            mgr.dispose('disposed')
+          }
+
+          // 7c. High：父进程先退/后代可能仍持锁（taskkill 非零退出且延迟）→ runGit 必须等有界树杀并标 treeKillConfirmed=false，严禁逐出池树或回落写
+          if (only === 'all' || only === '7c') {
+            const repo = await makeM7Repo('rt-treekill-race')
+            // 7c-i: runGit 等待有界树杀，不被 parentEarlyClose 抢先结算
+            {
+              const ac = new AbortController()
+              let taskkillFinished = false
+              globalThis.__m7CpState = {
+                interceptAdd: true,
+                taskkillExitCode: 128,
+                taskkillDelayMs: 70,
+                parentEarlyClose: true,
+                unconfirmedKill: true,
+                kills: [],
+                activeChildren: [],
+                onTaskkillDone() { taskkillFinished = true },
+                onAdd() {
+                  setTimeout(() => { ac.abort() }, 20)
+                }
+              }
+              let res
+              try {
+                res = await GitShim.runGit(repo.dir, ['worktree', 'add', '-b', 'agentdeck/tk_test', path.join(repo.dir, '.agentdeck-worktrees', 'tk_test')], 10_000, undefined, true, {
+                  maxTimeoutMs: 10_000,
+                  stallTimeoutMs: 10_000,
+                  monitor: { signal: ac.signal }
+                })
+              } finally {
+                globalThis.__m7CpState = undefined
+              }
+              assert.equal(res.aborted, true)
+              assert.equal(res.treeKillConfirmed, false, 'M7-RT-WaitTreeKillBeforeFinish 违例：taskkill 非零退出必须标 treeKillConfirmed=false')
+              if (process.platform === 'win32') {
+                assert.equal(taskkillFinished, true, 'M7-RT-WaitTreeKillBeforeFinish 违例：父进程先 close 不得抢在 taskkill 显式完成信号前结算')
+              }
+            }
+            // 7c-ii: 池复用 reset 中止且 treeKillConfirmed=false → 严禁 evict 删除热树目录，严禁回落全量 worktree add
+            {
+              GitShim.clearWorktreePool()
+              const seed = await GitShim.createWorktree(repo.dir, 'm7_pool_tk_seed', 'main', 'task_seed')
+              assert.ok(seed)
+              const pooled = await GitShim.reclaimWorktree(seed.path, { repool: true, expectedOwnerTaskId: 'task_seed', expectedGenerationId: seed.metadata.generationId })
+              assert.equal(pooled.status, 'pooled')
+              const mgr = new MonMod.MonitorManager({
+                clock: MonMod.createSystemMonitorClock(),
+                hostInstanceId: 'm7-7c',
+                mode: { default: 'off', kinds: { 'worktree-build': 'enforce' } }
+              })
+              const ac = new AbortController()
+              const stages = []
+              globalThis.__m7CpState = {
+                interceptAdd: false,
+                interceptCmd: (args) => args.includes('switch') && args.includes('-c'),
+                taskkillExitCode: 128,
+                taskkillDelayMs: 40,
+                parentEarlyClose: true,
+                unconfirmedKill: true,
+                kills: [],
+                activeChildren: [],
+                spawnedGit: [],
+                onSpawn() {
+                  setTimeout(() => ac.abort(), 25)
+                }
+              }
+              try {
+                const res = await GitShim.createWorktree(repo.dir, 'm7_pool_tk_next', 'main', 'task_next', undefined, {
+                  addTimeoutMs: 10_000,
+                  monitor: { manager: mgr, identity: { taskId: 'task_next', runId: 'r_7c2' }, signal: ac.signal, onStage: (u) => stages.push(u) }
+                })
+                assert.equal(res, null)
+                assert.equal(globalThis.__m7CpState.spawnedGit.some((a) => a.includes('worktree') && a.includes('add')), false, 'M7-RT-UnconfirmedKillPreservesPool 违例：树杀未确认严禁回落全量 worktree add')
+              } finally {
+                globalThis.__m7CpState = undefined
+              }
+              assert.equal(existsSync(seed.path), true, 'M7-RT-UnconfirmedKillPreservesPool 违例：树杀未确认严禁 evict 删除热树目录')
+              assert.equal(stages.find((s) => s.stage === 'cleanup-verification')?.cleanup?.ownership, 'unverifiable')
+              GitShim.clearWorktreePool()
+              mgr.dispose('disposed')
+            }
+          }
+
+          // 7d. High：池复用（createWorktree + reopenWorktreeForBranch）全程单裁决，预取消/mid-reset 中止绝不回落全量或被干净 status 掩盖
+          if (only === 'all' || only === '7d') {
+            const repo = await makeM7Repo('rt-pool-abort')
+            GitShim.clearWorktreePool()
+            const mgr = new MonMod.MonitorManager({
+              clock: MonMod.createSystemMonitorClock(),
+              hostInstanceId: 'm7-7d',
+              mode: { default: 'off', kinds: { 'worktree-build': 'enforce' } }
+            })
+            // 7d-i: 预取消时池内热树原封不动，零 clean/switch/add
+            {
+              const seed = await GitShim.createWorktree(repo.dir, 'm7_pool_pre_seed', 'main', 'task_s1')
+              assert.ok(seed)
+              await GitShim.reclaimWorktree(seed.path, { repool: true, expectedOwnerTaskId: 'task_s1', expectedGenerationId: seed.metadata.generationId })
+              const ac = new AbortController()
+              ac.abort()
+              globalThis.__m7CpState = { spawnedGit: [], kills: [], activeChildren: [] }
+              try {
+                const res = await GitShim.createWorktree(repo.dir, 'm7_pool_pre_cancel', 'main', 'task_c1', undefined, {
+                  monitor: { manager: mgr, identity: { taskId: 'task_c1', runId: 'r_7d1' }, signal: ac.signal }
+                })
+                assert.equal(res, null)
+                assert.equal(globalThis.__m7CpState.spawnedGit.some((a) => a.includes('clean') || a.includes('switch') || a.includes('add')), false, '预取消命中池不得执行 clean/switch/add')
+              } finally {
+                globalThis.__m7CpState = undefined
+              }
+              assert.equal(GitShim.worktreePoolEntriesForTest(repo.dir).length, 1, '预取消不得消费或逐出热树')
+            }
+            // 7d-ii: reset --hard 中止，但后续 status 干净 → 绝不得假报成功或回落全量 add
+            {
+              const poolEntries = GitShim.worktreePoolEntriesForTest(repo.dir)
+              assert.equal(poolEntries.length, 1)
+              const hotPath = poolEntries[0]
+              const ac = new AbortController()
+              let maxOwners = 0
+              globalThis.__m7CpState = {
+                interceptAdd: false,
+                // 让 switch 完成后往工作树写脏文件触发 reset --hard，再拦截 reset --hard 并取消
+                interceptCmd: (args) => args.includes('reset') && args.includes('--hard'),
+                kills: [],
+                activeChildren: [],
+                spawnedGit: [],
+                onSpawn() {
+                  maxOwners = Math.max(maxOwners, mgr.activeOwnerCount())
+                  // 把脏文件删掉，模拟 reset 中止后 status --porcelain 意外变干净！
+                  try { rmSync(path.join(hotPath, 'dirty-trigger.txt'), { force: true }) } catch {}
+                  setTimeout(() => ac.abort(), 20)
+                }
+              }
+              // 用 clean 后的 reports/ 外的 hook 不好插，直接通过让 clean 之后无法写脏文件？用非忽略文件？
+              // 改用拦截 switch 执行真实 switch 再写脏文件再退出 0，从而确定性进入 reset --hard！
+              const origIntercept = globalThis.__m7CpState.interceptCmd
+              globalThis.__m7CpState.interceptCmd = (args) => (args.includes('switch') && args.includes('-c')) || origIntercept(args)
+              globalThis.__m7CpState.onSpawn = (child, { args }) => {
+                maxOwners = Math.max(maxOwners, mgr.activeOwnerCount())
+                if (args.includes('switch') && args.includes('-c')) {
+                  execFileSync('git', ['-C', hotPath, ...args.slice(2)], { stdio: 'ignore', windowsHide: true })
+                  writeFileSync(path.join(hotPath, 'dirty-trigger.txt'), 'dirty\n')
+                  setImmediate(() => { if (!child.__closed) { child.__closed = true; child.emit('close', 0, null) } })
+                  return
+                }
+                // 进入 reset --hard：清掉脏文件制造「后续 status 干净」陷阱并立即取消
+                try { rmSync(path.join(hotPath, 'dirty-trigger.txt'), { force: true }) } catch {}
+                setTimeout(() => ac.abort(), 20)
+              }
+              try {
+                const res = await GitShim.createWorktree(repo.dir, 'm7_pool_reset_abort', 'main', 'task_ra', undefined, {
+                  addTimeoutMs: 10_000,
+                  monitor: { manager: mgr, identity: { taskId: 'task_ra', runId: 'r_7d2' }, signal: ac.signal }
+                })
+                assert.equal(res, null, 'M7-RT-PoolAbortNoFallback 违例：池复用 reset 中止绝不得被后续干净 status 掩盖为成功')
+                assert.equal(maxOwners, 1, 'M7-RT-PoolAbortNoFallback 违例：池复用多步全程仅允许 1 个宿主 owner')
+                assert.equal(globalThis.__m7CpState.spawnedGit.some((a) => a.includes('worktree') && a.includes('add')), false, 'M7-RT-PoolAbortNoFallback 违例：池复用中止后严禁回落全量 worktree add')
+              } finally {
+                for (const c of globalThis.__m7CpState?.activeChildren ?? []) { try { c.kill?.() } catch {} }
+                globalThis.__m7CpState = undefined
+              }
+            }
+            // 7d-iii: reopenWorktreeForBranch Path 1（池命中）switch 中止 → 零回落 Path 2 worktree add
+            {
+              GitShim.clearWorktreePool()
+              const seed = await GitShim.createWorktree(repo.dir, 'm7_reopen_p1', 'main', 'task_ro1')
+              assert.ok(seed)
+              await GitShim.reclaimWorktree(seed.path, { repool: true, expectedOwnerTaskId: 'task_ro1', expectedGenerationId: seed.metadata.generationId })
+              const ac = new AbortController()
+              let maxOwners = 0
+              globalThis.__m7CpState = {
+                interceptAdd: false,
+                interceptCmd: (args) => args.includes('switch') && args.includes(seed.branch),
+                kills: [],
+                activeChildren: [],
+                spawnedGit: [],
+                onSpawn() {
+                  maxOwners = Math.max(maxOwners, mgr.activeOwnerCount())
+                  setTimeout(() => ac.abort(), 25)
+                }
+              }
+              try {
+                const reopened = await GitShim.reopenWorktreeForBranch(repo.dir, seed.path, seed.branch, seed.metadata.baseSha, 'task_ro1', {
+                  monitor: { manager: mgr, identity: { taskId: 'task_ro1', runId: 'r_7d3' }, signal: ac.signal }
+                })
+                assert.equal(reopened.ok, false)
+                assert.equal(maxOwners, 1, 'reopen Path 1 全程仅 1 个宿主 owner')
+                assert.equal(globalThis.__m7CpState.spawnedGit.some((a) => a.includes('worktree') && a.includes('add')), false, 'reopen Path 1 中止严禁回落 Path 2 worktree add')
+              } finally {
+                for (const c of globalThis.__m7CpState?.activeChildren ?? []) { try { c.kill?.() } catch {} }
+                globalThis.__m7CpState = undefined
+              }
+            }
+            GitShim.clearWorktreePool()
+            assert.equal(mgr.activeOwnerCount(), 0)
+            mgr.dispose('disposed')
+          }
+        }
+
+        // 8) M7 红队闭环：宿主 disposed 异步竞态禁 spawn + 同 tick 降级往返禁重试 + 大仓门闩取消保串行性
+        async function runM7RedTeamDisposedAndGateSuite(GitShim = m7GitShimMod, MonMod = m7MonitorMod, RunnerCtor = TaskRunner, only = 'all') {
+          // 8a. 宿主 dispose 硬拒绝：8a-i 异步探测竞态（零 worktree add、零伪 started）；8a-ii 三模式（enforce/shadow/off）入口与 Path 0 原地重开零任何 git spawn 与零元数据落盘
+          if (only === 'all' || only === '8a') {
+            const repo = await makeM7Repo('rt-disposed-probe')
+            // 8a-i: 异步 estimateFileCount 期间宿主 dispose
+            {
+              const mgr = new MonMod.MonitorManager({
+                clock: MonMod.createSystemMonitorClock(),
+                hostInstanceId: 'm7-8a-i',
+                mode: { default: 'off', kinds: { 'worktree-build': 'enforce' } }
+              })
+              const evs = []
+              globalThis.__m7CpState = { spawnedGit: [], kills: [], activeChildren: [] }
+              try {
+                GitShim.clearWorktreeFileCountCache()
+                const res = await GitShim.createWorktree(repo.dir, 'm7_disp_c1', 'main', 'task_disp', undefined, {
+                  estimateFileCount: async () => {
+                    await new Promise((r) => setTimeout(r, 15))
+                    mgr.dispose('shutdown')
+                    return 100
+                  },
+                  monitor: { manager: mgr, identity: { taskId: 'task_disp', runId: 'r_8a' }, onMonitorEvent: (ev) => evs.push(ev) }
+                })
+                assert.equal(res, null, 'M7-RT-DisposedRejectsSpawn 违例：宿主关停后建树必须返回 null')
+                assert.equal(globalThis.__m7CpState.spawnedGit.some((a) => a.includes('worktree') && a.includes('add')), false, 'M7-RT-DisposedRejectsSpawn 违例：宿主已 dispose 时严禁 spawn git worktree add')
+                assert.equal(evs.length, 0, 'M7-RT-DisposedRejectsSpawn 违例：宿主已 dispose 时严禁发射伪 started 事件')
+              } finally {
+                globalThis.__m7CpState = undefined
+              }
+              // shadow 模式 mid-probe dispose 同样不得回落局部管理器放行 worktree add
+              const shadowMgr = new MonMod.MonitorManager({
+                clock: MonMod.createSystemMonitorClock(),
+                hostInstanceId: 'm7-8a-shadow-mid',
+                mode: { default: 'off', kinds: { 'worktree-build': 'shadow' } }
+              })
+              globalThis.__m7CpState = { spawnedGit: [], kills: [], activeChildren: [] }
+              try {
+                GitShim.clearWorktreeFileCountCache()
+                const sres = await GitShim.createWorktree(repo.dir, 'm7_disp_s1', 'main', 'task_ds', undefined, {
+                  estimateFileCount: async () => {
+                    await new Promise((r) => setTimeout(r, 10))
+                    shadowMgr.dispose('shutdown')
+                    return 100
+                  },
+                  monitor: { manager: shadowMgr, identity: { taskId: 'task_ds', runId: 'r_8as' } }
+                })
+                assert.equal(sres, null, 'M7-RT-DisposedRejectsSpawn 违例：shadow 模式宿主异步关停后严禁回落局部管理器建树')
+                assert.equal(globalThis.__m7CpState.spawnedGit.some((a) => a.includes('worktree') && a.includes('add')), false, 'M7-RT-DisposedRejectsSpawn 违例：shadow 模式宿主关停后严禁 spawn git worktree add')
+              } finally {
+                globalThis.__m7CpState = undefined
+              }
+            }
+            // 8a-ii: 三模式（enforce / shadow / off）已 disposed 宿主入口硬拒绝——literally 0 git spawns/probes，且 reopen Path 0 绝不刷写元数据
+            {
+              const path0Tree = await GitShim.createWorktree(repo.dir, 'm7_disp_path0', 'main', 'task_p0')
+              assert.ok(path0Tree)
+              const metaPath0 = path.join(repo.dir, '.agentdeck-worktrees', '.metadata', 'm7_disp_path0.json')
+              const beforeMetaRaw = await readFile(metaPath0, 'utf8')
+              repo.g('branch', 'agentdeck/task-disp-integ', 'main')
+              for (const mode of ['enforce', 'shadow', 'off']) {
+                const mgr = new MonMod.MonitorManager({
+                  clock: MonMod.createSystemMonitorClock(),
+                  hostInstanceId: `m7-8a-${mode}`,
+                  mode: { default: 'off', kinds: { 'worktree-build': mode } }
+                })
+                mgr.dispose('shutdown')
+                const evs = []
+                let abortedCalled = false
+                globalThis.__m7CpState = { spawnedGit: [], kills: [], activeChildren: [] }
+                try {
+                  const r1 = await GitShim.createWorktree(repo.dir, `m7_disp_${mode}`, 'main', 'task_dm', undefined, {
+                    onAborted: () => { abortedCalled = true },
+                    monitor: { manager: mgr, identity: { taskId: 'task_dm', runId: `r_${mode}` }, onMonitorEvent: (ev) => evs.push(ev) }
+                  })
+                  const r2 = await GitShim.createWorktreeAtBranch(repo.dir, `m7_disp_at_${mode}`, 'agentdeck/task-disp-integ', 'task_dm', {
+                    monitor: { manager: mgr, identity: { taskId: 'task_dm', runId: `r_${mode}` }, onMonitorEvent: (ev) => evs.push(ev) }
+                  })
+                  const r3 = await GitShim.reopenWorktreeForBranch(repo.dir, path0Tree.path, path0Tree.branch, path0Tree.metadata.baseSha, 'task_p0', {
+                    monitor: { manager: mgr, identity: { taskId: 'task_p0', runId: `r_${mode}` }, onMonitorEvent: (ev) => evs.push(ev) }
+                  })
+                  assert.equal(r1, null, `M7-R2-DisposedEntryZeroGitSpawn 违例：${mode} 模式 disposed 宿主 createWorktree 必须返回 null`)
+                  assert.equal(r2, null, `M7-R2-DisposedEntryZeroGitSpawn 违例：${mode} 模式 disposed 宿主 createWorktreeAtBranch 必须返回 null`)
+                  assert.equal(r3.ok, false, `M7-R2-DisposedEntryZeroGitSpawn 违例：${mode} 模式 disposed 宿主 reopen Path 0 必须拒绝`)
+                  assert.equal(abortedCalled, true, `${mode} 模式 disposed 宿主应通知 onAborted`)
+                  assert.equal(globalThis.__m7CpState.spawnedGit.length, 0, `M7-R2-DisposedEntryZeroGitSpawn 违例：${mode} 模式 disposed 宿主严禁发起任何 git 子进程（实际 ${globalThis.__m7CpState.spawnedGit.length} 次）`)
+                  assert.equal(evs.length, 0, `${mode} 模式 disposed 宿主严禁发射伪事件`)
+                } finally {
+                  globalThis.__m7CpState = undefined
+                }
+              }
+              assert.equal(await readFile(metaPath0, 'utf8'), beforeMetaRaw, 'M7-R2-DisposedEntryZeroGitSpawn 违例：disposed 宿主 reopen Path 0 绝不得改写原 sidecar 元数据')
+            }
+          }
+
+          // 8b. 真实 Git 同 tick enforce→off→enforce 往返永久撤权 + ChildSpawner onAborted 阻断 3 次重试循环
+          if (only === 'all' || only === '8b') {
+            const repo = await makeM7Repo('rt-roundtrip-git')
+            const mgr = new MonMod.MonitorManager({
+              clock: MonMod.createSystemMonitorClock(),
+              hostInstanceId: 'm7-8b',
+              mode: { default: 'off', kinds: { 'worktree-build': 'enforce' } }
+            })
+            const evs = []
+            let countAtRoundtrip = -1
+            let abortNotified = false
+            globalThis.__m7CpState = {
+              interceptAdd: true,
+              materializeBeforeHang: false,
+              kills: [],
+              activeChildren: [],
+              onAdd(child) {
+                setTimeout(() => {
+                  countAtRoundtrip = evs.length
+                  mgr.setMode({ default: 'off' })
+                  mgr.setMode({ default: 'off', kinds: { 'worktree-build': 'enforce' } })
+                  // 在微任务前立刻喂检出 stderr：旧记录已永久撤权，绝不得继续发正式事件
+                  child.stderr.emit('data', 'Preparing worktree\nUpdating files: 50% (50/100)\r')
+                }, 30)
+              }
+            }
+            try {
+              const res = await GitShim.createWorktree(repo.dir, 'm7_rtrip_c1', 'main', 'task_rt', undefined, {
+                addTimeoutMs: 5_000,
+                onAborted: () => { abortNotified = true },
+                monitor: { manager: mgr, identity: { taskId: 'task_rt', runId: 'r_8b' }, heartbeatMs: 25, onMonitorEvent: (ev) => evs.push(ev) }
+              })
+              assert.equal(res, null)
+              assert.equal(abortNotified, true, '降级中止应通知 onAborted')
+              assert.ok(countAtRoundtrip >= 1)
+              assert.equal(evs.length, countAtRoundtrip, `M7-RT-RoundtripPermanentRevoke 违例：真实 Git 路径同 tick 降级往返后旧记录不得继续落盘（新增 ${evs.length - countAtRoundtrip}）`)
+            } finally {
+              for (const c of globalThis.__m7CpState?.activeChildren ?? []) { try { c.kill?.() } catch {} }
+              globalThis.__m7CpState = undefined
+            }
+            mgr.dispose('disposed')
+
+            // ChildSpawner：首轮建树因监测器中止（如宿主 dispose），尽管领队任务仍 active，外层重试循环必须立即停止（仅尝试 1 次而非 3 次）
+            const dataDir = path.join(temp, `m7-8b-sp-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`)
+            await mkdir(dataDir, { recursive: true })
+            const store = new TaskStore(dataDir)
+            const team = [
+              { id: 'lead', name: 'Lead', backend: 'fake', role: '领队', subordinates: ['worker'] },
+              { id: 'worker', name: 'Worker', backend: 'fake', role: '队员' }
+            ]
+            let leaderFinish
+            let leaderReady
+            const readyP = new Promise((r) => { leaderReady = r })
+            const backend = {
+              id: 'fake', label: 'fake', supportsResume: false,
+              async start(input) {
+                if (input.taskId === leader.id) {
+                  leaderReady()
+                  const done = new Promise((r) => { leaderFinish = r })
+                  return { stop: () => leaderFinish?.({ ok: false, response: '', error: 'stopped' }), done }
+                }
+                return { stop: () => {}, done: Promise.resolve({ ok: true, response: 'ok' }) }
+              }
+            }
+            const runner = new RunnerCtor(store, new Map([['fake', backend]]), () => ({
+              concurrency: 2, mode: 'yolo', notify: false, workerConcurrency: 2, turnIdleTimeoutMs: 60_000
+            }), () => {})
+            runner.attachTeam(() => team)
+            const leader = store.create({ title: 'm7-8b-lead', prompt: 'go', workdir: repo.dir, backend: 'fake', agentId: 'lead' })
+            runner.enqueue(leader)
+            await readyP
+            // 提前 dispose 宿主 monitorManager（此时 leader 任务本身仍 running/active），精确计数 createWorktree 入口尝试次数与 open 次数（零时钟抖动）
+            let openCalls = 0
+            let disposedChecks = 0
+            const origOpen = runner.monitorManager.open.bind(runner.monitorManager)
+            const origIsDisposed = runner.monitorManager.isDisposed.bind(runner.monitorManager)
+            runner.monitorManager.open = (...args) => { openCalls++; return origOpen(...args) }
+            runner.monitorManager.isDisposed = () => { disposedChecks++; return origIsDisposed() }
+            runner.monitorManager.dispose('shutdown')
+            const spawned = await runner.spawnDelegateChild(leader.id, { to: 'Worker', prompt: 'no-retry-on-abort' }, store.get(leader.id).runId)
+            assert.equal(spawned, null, 'disposed 后建单必须失败返回 null')
+            assert.equal(openCalls, 0, 'disposed 宿主入口硬拒绝时不得调用 monitorManager.open')
+            assert.equal(disposedChecks, 1, `M7-RT-AbortStopsRetry 违例：监测器中止后 ChildSpawner 不得继续 3 次重试循环（实际尝试 ${disposedChecks} 次）`)
+            leaderFinish?.({ ok: true, response: 'done' })
+            await runner.shutdown()
+            store.flush()
+          }
+
+          // 8c. Medium：大仓检出门闩排队期间取消 B——B 立即退出且零 spawn，C 严守串行性绝不越过仍在执行的 A
+          if (only === 'all' || only === '8c') {
+            const repo = await makeM7Repo('rt-gate-serial')
+            GitShim.clearWorktreeFileCountCache()
+            const mgr = new MonMod.MonitorManager({
+              clock: MonMod.createSystemMonitorClock(),
+              hostInstanceId: 'm7-8c',
+              mode: { default: 'off', kinds: { 'worktree-build': 'enforce' } }
+            })
+            let releaseA
+            let aStartedResolve
+            const aStarted = new Promise((r) => { aStartedResolve = r })
+            let aFinished = false
+            let cStartedWhileARunning = false
+            const startedNames = []
+            globalThis.__m7CpState = {
+              interceptAdd: true,
+              materializeBeforeHang: true,
+              kills: [],
+              activeChildren: [],
+              onAdd(child, { args }) {
+                const targetPath = args[args.length - 2] ?? ''
+                const base = path.basename(targetPath)
+                startedNames.push(base)
+                if (base === 'm7_gate_a') {
+                  aStartedResolve()
+                  releaseA = () => {
+                    aFinished = true
+                    if (!child.__closed) { child.__closed = true; child.emit('close', 0, null) }
+                  }
+                } else {
+                  if (!aFinished) cStartedWhileARunning = true
+                  setImmediate(() => { if (!child.__closed) { child.__closed = true; child.emit('close', 0, null) } })
+                }
+              }
+            }
+            const bigEstimate = async () => 50_000
+            const acB = new AbortController()
+            try {
+              const waitUntilPaused = async (targetId) => {
+                for (let i = 0; i < 200; i++) {
+                  if (mgr.list().some((s) => s.target.id === targetId && s.lifecycle === 'paused')) return
+                  await new Promise((r) => setTimeout(r, 15))
+                }
+                throw new Error('waitUntilPaused timeout for ' + targetId)
+              }
+              const pA = GitShim.createWorktree(repo.dir, 'm7_gate_a', 'main', 't_a', undefined, {
+                estimateFileCount: bigEstimate,
+                monitor: { manager: mgr, identity: { taskId: 't_a', runId: 'r_a' } }
+              })
+              await aStarted
+              const pB = GitShim.createWorktree(repo.dir, 'm7_gate_b', 'main', 't_b', undefined, {
+                estimateFileCount: bigEstimate,
+                monitor: { manager: mgr, identity: { taskId: 't_b', runId: 'r_b' }, signal: acB.signal }
+              })
+              await waitUntilPaused('m7_gate_b')
+              const pC = GitShim.createWorktree(repo.dir, 'm7_gate_c', 'main', 't_c', undefined, {
+                estimateFileCount: bigEstimate,
+                monitor: { manager: mgr, identity: { taskId: 't_c', runId: 'r_c' } }
+              })
+              await waitUntilPaused('m7_gate_c')
+              // 此时确定 A 持锁、B 排在 A 后（paused）、C 排在 B 后（paused）：取消 B 后 B 立即退场，但 C 绝不能越过 A！
+              acB.abort()
+              const resB = await Promise.race([pB, new Promise((r) => setTimeout(() => r('B_HUNG'), 800))])
+              assert.equal(resB, null, '排队取消的 B 必须迅速退出返回 null')
+              await new Promise((r) => setTimeout(r, 100))
+              assert.equal(cStartedWhileARunning, false, 'M7-RT-GateSerialPreserved 违例：B 在门闩队列取消后，后继 C 绝不得越过仍在执行的前驱 A')
+              assert.equal(startedNames.includes('m7_gate_b'), false, '取消的 B 绝不得启动 git worktree add')
+              releaseA()
+              const [resA, resC] = await Promise.all([pA, pC])
+              assert.ok(resA && resC, '前驱 A 释放后后继 C 应正常建树完成')
+            } finally {
+              try { releaseA?.() } catch {}
+              for (const c of globalThis.__m7CpState?.activeChildren ?? []) { try { c.kill?.() } catch {} }
+              globalThis.__m7CpState = undefined
+            }
+            assert.equal(mgr.activeOwnerCount(), 0)
+            mgr.dispose('disposed')
+          }
+        }
+
+        // 9) M7 红队闭环：阶段 4 独立关联审计 ID（零重复 ended 污染原建树）+ 准确 cause + runIdentity 保留 executionOwner 隔离同 runId 换主
+        async function runM7RedTeamStage4AuditAndOwnerSuite(DriverMod = m7DriverMod, RunnerCtor = TaskRunner, only = 'all') {
+          // 9a. 独立审计 ID 与 changed→ended 顺序 + TurnTimeline 隔离验证
+          if (only === 'all' || only === '9a') {
+            const emitted = []
+            const buildId = 'host:build-1'
+            // 先模拟原建树已成功终结（单条 ended）
+            emitted.push({
+              seq: 1, ts: 1000, kind: 'monitor', text: '建工作树完成',
+              data: {
+                schema: 1, monitorId: buildId, monitorKind: 'worktree-build', phase: 'ended',
+                target: { type: 'worktree-build', id: 'wt_9a' },
+                liveness: 'alive', progress: 'advancing', evidenceKind: 'exit', elapsedMs: 100,
+                exit: 'settled', reasonCode: 'all-terminal', endedBy: 'target', targetOutcome: 'succeeded'
+              }
+            })
+            const auditMetas = []
+            DriverMod.emitWorktreeCleanupVerificationEvent({
+              onMonitorEvent: (ev, meta) => {
+                emitted.push({ ...ev, seq: emitted.length + 1 })
+                auditMetas.push(meta)
+              },
+              sourceMonitorId: buildId,
+              targetId: 'wt_9a',
+              targetLabel: 'Worker · wt_9a',
+              runId: 'run_9a',
+              cause: 'replay-refused',
+              report: { cleaned: true, ownership: 'owned', residue: [], summary: '基线回放拒单后已核验本人归属并清理工作树' }
+            })
+            assert.equal(emitted.length, 3, '独立回收审计应发射 changed + ended 两条事件')
+            const auditChanged = emitted[1]
+            const auditEnded = emitted[2]
+            assert.notEqual(auditChanged.data.monitorId, buildId, 'M7-RT-SeparateCleanupAuditId 违例：交接后回收审计必须使用独立关联 ID，绝不得向原建树 monitorId 追加第二条 ended')
+            assert.ok(auditChanged.data.monitorId.startsWith(`${buildId}:cleanup:`), '独立审计 ID 应显式关联原建树 monitorId')
+            assert.equal(auditChanged.data.phase, 'changed')
+            assert.equal(auditEnded.data.phase, 'ended')
+            assert.equal(auditEnded.data.reasonCode, 'target-dead', 'replay-refused 必须准确映射为 target-dead，不得统一写成 user-stop')
+            assert.equal(auditMetas[0]?.stage, 'cleanup-verification', '必须通过结构化 meta 传递阶段 4 标识，不依赖中文文本嗅探')
+
+            const timeline = turnModelMod.buildTurnTimeline([
+              { seq: 0, ts: 900, kind: 'user', text: '派单' },
+              ...emitted
+            ])
+            const groups = timeline.turns[0].monitors ?? []
+            assert.equal(groups.length, 2, 'M7-RT-SeparateCleanupAuditId 违例：原建树组与交接后回收审计组在时间线中应独立呈现')
+            const buildGroup = groups.find((g) => g.monitorId === buildId)
+            assert.equal(buildGroup?.latest?.data?.targetOutcome, 'succeeded', 'M7-RT-SeparateCleanupAuditId 违例：交接后回收审计绝不得篡改原建树组的终态')
+          }
+
+          // 9b. 真实 TaskRunner + ChildSpawner：取消后同 runId+同 owner 留痕放行；同 runId 但 executionOwner 变更（换主）或新 runId 一律拒绝串写！
+          if (only === 'all' || only === '9b') {
+            const repo = await makeM7Repo('rt-owner-gate')
+            const dataDir = path.join(temp, `m7-9b-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`)
+            await mkdir(dataDir, { recursive: true })
+            const store = new TaskStore(dataDir)
+            const team = [
+              { id: 'lead', name: 'Lead', backend: 'fake', role: '领队', subordinates: ['worker'] },
+              { id: 'worker', name: 'Worker', backend: 'fake', role: '队员' }
+            ]
+            let leaderFinish
+            let leaderReady
+            const readyP = new Promise((r) => { leaderReady = r })
+            const backend = {
+              id: 'fake', label: 'fake', supportsResume: false,
+              async start(input) {
+                if (input.taskId === leader.id) {
+                  leaderReady()
+                  const done = new Promise((r) => { leaderFinish = r })
+                  return { stop: () => leaderFinish?.({ ok: false, response: '', error: 'stopped' }), done }
+                }
+                return { stop: () => {}, done: Promise.resolve({ ok: true, response: 'ok' }) }
+              }
+            }
+            const runner = new RunnerCtor(store, new Map([['fake', backend]]), () => ({
+              concurrency: 2, mode: 'yolo', notify: false, workerConcurrency: 2, turnIdleTimeoutMs: 60_000
+            }), () => {})
+            runner.attachTeam(() => team)
+            const leader = store.create({ title: 'm7-9b-lead', prompt: 'go', workdir: repo.dir, backend: 'fake', agentId: 'lead' })
+            runner.enqueue(leader)
+            await readyP
+            const claimedRunId = store.get(leader.id).runId
+            const claimedOwner = store.get(leader.id).executionOwner
+            assert.ok(claimedRunId && claimedOwner, '前置：运行中领队应持完整 runId 与 executionOwner')
+
+            // 场景 1：同 runId 同 owner 在建树中途被取消（status='cancelled'），阶段 4 与 ended 仍允许写入本 runId
+            // 通过在 spawnDelegateChild 内部监听首次 monitor 事件后把任务置 cancelled（保留同一 runId + executionOwner）
+            const origAppend = store.appendEvent.bind(store)
+            let hijackedForCase2 = false
+            let case1Cancelled = false
+            store.appendEvent = (id, ev, exp) => {
+              const res = origAppend(id, ev, exp)
+              if (id === leader.id && ev.kind === 'monitor' && ev.data?.monitorKind === 'worktree-build' && ev.data?.phase === 'started') {
+                if (!case1Cancelled) {
+                  case1Cancelled = true
+                  store.update(leader.id, { status: 'cancelled' })
+                }
+              }
+              return res
+            }
+            const c1 = await runner.spawnDelegateChild(leader.id, { to: 'Worker', prompt: 'case1-same-owner-cancel' }, claimedRunId)
+            assert.equal(c1, null, '取消后不建子单并回收工作树')
+            const evsAfterCase1 = store.readEvents(leader.id).filter((e) => e.kind === 'monitor' && e.data?.monitorKind === 'worktree-build')
+            assert.ok(evsAfterCase1.some((e) => e.data?.phase === 'ended'), '同 runId + 同 owner 取消后阶段 4 与 ended 应正常留痕')
+
+            // 场景 2：同 runId 但 executionOwner 被篡改为不同宿主（模拟换主），建树终态/阶段 4 必须被拒绝写入！
+            store.update(leader.id, { status: 'running', runId: claimedRunId, executionOwner: claimedOwner })
+            const countBeforeCase2 = store.readEvents(leader.id).filter((e) => e.kind === 'monitor').length
+            store.appendEvent = (id, ev, exp) => {
+              const res = origAppend(id, ev, exp)
+              if (!hijackedForCase2 && id === leader.id && ev.kind === 'monitor' && ev.data?.monitorKind === 'worktree-build' && ev.data?.phase === 'started') {
+                hijackedForCase2 = true
+                // 保持相同 runId，仅把 executionOwner 换成另一个宿主！
+                store.update(leader.id, {
+                  status: 'cancelled',
+                  runId: claimedRunId,
+                  executionOwner: { pid: 999_999, instance: 'foreign-host-takeover', token: 'foreign-token' }
+                })
+              }
+              return res
+            }
+            const c2 = await runner.spawnDelegateChild(leader.id, { to: 'Worker', prompt: 'case2-different-owner-same-runid' }, claimedRunId)
+            assert.equal(c2, null)
+            store.appendEvent = origAppend
+            const newEvsCase2 = store.readEvents(leader.id).filter((e) => e.kind === 'monitor').slice(countBeforeCase2)
+            // started 在换主前写入（1 条）；换主后的任何阶段 4 changed 与 ended 事件都必须被 executionOwner 门禁拒绝！
+            assert.equal(newEvsCase2.filter((e) => e.data?.phase === 'changed').length, 0, `M7-RT-OwnerGatePreserved 违例：同 runId 换主后阶段 4 changed 必须被 executionOwner 门禁拒绝（实际写入 ${newEvsCase2.length} 条）`)
+            assert.equal(newEvsCase2.filter((e) => e.data?.phase === 'ended').length, 0, `M7-RT-OwnerGatePreserved 违例：同 runId 换主后阶段 4 / ended 必须被 executionOwner 门禁拒绝（实际写入 ${newEvsCase2.length} 条）`)
+            leaderFinish?.({ ok: true, response: 'done' })
+            await runner.shutdown()
+            store.flush()
+          }
+        }
+
+        await runM7StrategySuite()
+        console.log('PASS m7-worktree-strategy-i03-i04-i16')
+        await runM7FourStagesSuite()
+        console.log('PASS m7-worktree-four-stages-zero-progress-i16')
+        await runM7ModesSuite()
+        console.log('PASS m7-worktree-modes-and-single-adjudicator')
+        await runM7GitRunPathSuite()
+        console.log('PASS m7-git-run-path-zero-progress-and-cancel-i16')
+        await runM7OwnedAndRunnerSuite()
+        console.log('PASS m7-git-owned-cleanup-vs-foreign-preservation-i16')
+        await runM7AuditSuite()
+        console.log('PASS m7-composition-roots-enforce-audit')
+        await runM7RedTeamOwnershipAndKillSuite()
+        console.log('PASS m7-rt-i16-ownership-generation-and-kill-safety')
+        await runM7RedTeamDisposedAndGateSuite()
+        console.log('PASS m7-rt-disposed-downgrade-and-gate-serialization')
+
+        // 10) M7 红队二审 Blocker 闭环：同基线并发建枝不误删 + evict 归属拒收即停 + 原子条件删枝 + 合并 finally 验代际/停写 + 启动清扫反自证
+        async function runM7RedTeamBranchAndMergeOwnershipSuite(GitShim = m7GitShimMod, MonMod = m7MonitorMod, only = 'all') {
+          // 10a. Blocker 1a：池复用 switch -c 失败时，并发方在同基线创建的同名分支绝不得凭 branchExists 被误删
+          if (only === 'all' || only === '10a') {
+            const repo = await makeM7Repo('r2-concurrent-branch')
+            GitShim.clearWorktreePool()
+            const seed = await GitShim.createWorktree(repo.dir, 'r2_cb_seed', 'main', 't_cb_seed')
+            assert.ok(seed)
+            const pooled = await GitShim.reclaimWorktree(seed.path, { repool: true, expectedOwnerTaskId: 't_cb_seed', expectedGenerationId: seed.metadata.generationId })
+            assert.equal(pooled.status, 'pooled')
+            const targetBranch = 'agentdeck/r2_cb_race'
+            const baseSha = repo.g('rev-parse', 'main')
+            let injectedForeign = false
+            globalThis.__m7CpState = {
+              interceptCmd: (args) => args.includes('switch') && args.includes('-c') && args.includes(targetBranch),
+              kills: [],
+              activeChildren: [],
+              onSpawn(child) {
+                if (!injectedForeign) {
+                  injectedForeign = true
+                  // 模拟并发方在 pre-check 后、switch -c 前在同一 baseSha 上创建了同名分支！
+                  repo.g('branch', targetBranch, baseSha)
+                }
+                setImmediate(() => {
+                  child.stderr.emit('data', `fatal: a branch named '${targetBranch}' already exists\n`)
+                  if (!child.__closed) { child.__closed = true; child.emit('close', 128, null) }
+                })
+              }
+            }
+            try {
+              const res = await GitShim.createWorktree(repo.dir, 'r2_cb_race', 'main', 't_cb_race')
+              assert.equal(res, null, 'M7-R2-ConcurrentSameBaseBranchPreserved 违例：并发建枝冲突后建树必须失败返回 null，绝不得误删非本人分支后回落建树成功')
+            } finally {
+              globalThis.__m7CpState = undefined
+            }
+            assert.equal(await GitShim.branchExists(repo.dir, targetBranch), true, 'M7-R2-ConcurrentSameBaseBranchPreserved 违例：switch -c 失败时绝不得凭 branchExists 误删并发方在同基线创建的分支')
+            assert.equal(repo.g('rev-parse', targetBranch), baseSha)
+            GitShim.clearWorktreePool()
+
+            // H2 反例：并发方在同一热树内创建并检出同基线目标分支，随后本次 switch -c 失败（exit 128）→ 绝不得凭事后同树检出推断创建权而删掉该分支
+            {
+              const seed2 = await GitShim.createWorktree(repo.dir, 'r3_cb_seed2', 'main', 't_cb_seed2')
+              assert.ok(seed2)
+              await GitShim.reclaimWorktree(seed2.path, { repool: true, expectedOwnerTaskId: 't_cb_seed2', expectedGenerationId: seed2.metadata.generationId })
+              const sameTreeBranch = 'agentdeck/r3_cb_same_tree'
+              let injectedSameTree = false
+              globalThis.__m7CpState = {
+                interceptCmd: (args) => args.includes('switch') && args.includes('-c') && args.includes(sameTreeBranch),
+                kills: [],
+                activeChildren: [],
+                onSpawn(child) {
+                  if (!injectedSameTree) {
+                    injectedSameTree = true
+                    // 并发方在同一热树 seed2.path 内创建并检出目标分支且写入未提交哨兵文件，随后本次 switch -c 报 already exists 失败！
+                    execFileSync('git', ['-C', seed2.path, 'switch', '-c', sameTreeBranch, baseSha], { stdio: 'ignore', windowsHide: true })
+                    writeFileSync(path.join(seed2.path, 'concurrent-wip-sentinel.txt'), 'do not force evict this tree\n')
+                  }
+                  setImmediate(() => {
+                    child.stderr.emit('data', `fatal: a branch named '${sameTreeBranch}' already exists\n`)
+                    if (!child.__closed) { child.__closed = true; child.emit('close', 128, null) }
+                  })
+                }
+              }
+              try {
+                const res2 = await GitShim.createWorktree(repo.dir, 'r3_cb_same_tree', 'main', 't_cb_st')
+                assert.equal(res2, null, 'M7-R3-PoolFailedSwitchNeverInfersBranch 违例：同树并发检出冲突后绝不得误删非本人分支并回落建树成功')
+              } finally {
+                globalThis.__m7CpState = undefined
+              }
+              assert.equal(await GitShim.branchExists(repo.dir, sameTreeBranch), true, 'M7-R3-PoolFailedSwitchNeverInfersBranch 违例：switch -c 失败时即使同树当前已检出该分支，也绝不得凭事后状态推定创建权并删枝')
+              assert.equal(repo.g('rev-parse', sameTreeBranch), baseSha)
+              assert.equal(existsSync(path.join(seed2.path, 'concurrent-wip-sentinel.txt')), true, 'M7-R4-PoolFailedSwitchPreservesSentinel 违例：同树并发检出后写入的未提交哨兵文件绝不得被 force 逐出强删')
+              GitShim.clearWorktreePool()
+            }
+          }
+
+          // 10b. Blocker 1b：evict 归属拒收即停绝不补删分支 + 原子 update-ref -d <expectedSha> 杜绝读后删 TOCTOU 误删推进后的新提交
+          if (only === 'all' || only === '10b') {
+            // 10b-i: 池复用 switch -c 成功后现场代际被篡改 → 中止 evict 归属拒收，目录与请求分支双保留
+            {
+              const repo = await makeM7Repo('r2-evict-stop')
+              GitShim.clearWorktreePool()
+              const seed = await GitShim.createWorktree(repo.dir, 'r2_ev_seed', 'main', 't_ev_seed')
+              assert.ok(seed)
+              await GitShim.reclaimWorktree(seed.path, { repool: true, expectedOwnerTaskId: 't_ev_seed', expectedGenerationId: seed.metadata.generationId })
+              const ptr = await readFile(path.join(seed.path, '.git'), 'utf8')
+              const adminDir = path.resolve(seed.path, /^gitdir:\s*(.+?)\s*$/im.exec(ptr)[1])
+              const ac = new AbortController()
+              const targetBranch = 'agentdeck/r2_ev_next'
+              let tamperedAtStatus = false
+              globalThis.__m7CpState = {
+                kills: [],
+                activeChildren: [],
+                interceptExecFile(args, cb) {
+                  if (!tamperedAtStatus && args.includes('status') && args.includes('--porcelain')) {
+                    tamperedAtStatus = true
+                    // switch -c 已成功后，模拟现场被替换为异代且切回 detached（分支未检出），再触发中止 → 逼出 evict(true) 的 !rec.ok 停手闸
+                    execFileSync('git', ['-C', seed.path, 'switch', '--detach'], { stdio: 'ignore', windowsHide: true })
+                    writeFileSync(path.join(adminDir, 'agentdeck-generation'), 'foreign-replaced-gen\n')
+                    ac.abort()
+                    setImmediate(() => cb(null, '', ''))
+                    return {}
+                  }
+                  return null
+                }
+              }
+              try {
+                const res = await GitShim.createWorktree(repo.dir, 'r2_ev_next', 'main', 't_ev_next', undefined, {
+                  monitor: { signal: ac.signal }
+                })
+                assert.equal(res, null)
+              } finally {
+                globalThis.__m7CpState = undefined
+              }
+              assert.equal(tamperedAtStatus, true, '前置：应在 switch -c 后的 status 阶段命中换代与撤权')
+              assert.equal(existsSync(seed.path), true, 'M7-R2-EvictOwnershipRefusalStopsBranchDelete 违例：代际不符时目录必须保留')
+              assert.equal(await GitShim.branchExists(repo.dir, targetBranch), true, 'M7-R2-EvictOwnershipRefusalStopsBranchDelete 违例：目录归属拒收后必须立即停止，绝不得继续补删请求分支')
+              GitShim.clearWorktreePool()
+            }
+            // 10b-ii: safeVerifiedWorktreeRollback 删分支瞬间（TOCTOU）并发方推进分支 tip 到新提交 B → 原子 update-ref -d <baseSha> 拒删，提交 B 完好
+            {
+              const repo = await makeM7Repo('r2-atomic-refdel')
+              const targetBranch = 'agentdeck/r2_atomic_b'
+              // 准备一个独立提交 B（在 main 之上）用于模拟分支在核验与删除之间前进
+              repo.g('checkout', '-b', 'tmp_advance_src')
+              await writeFile(path.join(repo.dir, 'advanced.txt'), 'precious commit B\n')
+              repo.g('add', 'advanced.txt')
+              repo.g('commit', '-qm', 'commit B')
+              const commitB = repo.g('rev-parse', 'HEAD')
+              repo.g('checkout', 'main')
+              repo.g('branch', '-D', 'tmp_advance_src')
+              let advancedInWindow = false
+              globalThis.__m7CpState = {
+                interceptCmd: (args) => args.includes('sparse-checkout') && args.includes('set'),
+                kills: [],
+                activeChildren: [],
+                onSpawn(child) {
+                  setImmediate(() => {
+                    child.stderr.emit('data', 'fatal: injected sparse failure\n')
+                    if (!child.__closed) { child.__closed = true; child.emit('close', 1, null) }
+                  })
+                },
+                onBeforeGitExec(_file, args) {
+                  // 在安全回滚的删分支命令（update-ref -d 或变异后的 branch -D）执行前最后一微秒推进分支到 commitB！
+                  const isDel = (args.includes('update-ref') && args.includes('-d') && args.includes(`refs/heads/${targetBranch}`))
+                    || (args.includes('branch') && args.includes('-D') && args.includes(targetBranch))
+                  if (isDel && !advancedInWindow) {
+                    advancedInWindow = true
+                    repo.g('update-ref', `refs/heads/${targetBranch}`, commitB)
+                  }
+                }
+              }
+              // 同时让回落 reset --hard 也失败以进入 safeVerifiedWorktreeRollback
+              const origIntercept = globalThis.__m7CpState.interceptCmd
+              globalThis.__m7CpState.interceptCmd = (args) => origIntercept(args) || (args.includes('reset') && args.includes('--hard'))
+              try {
+                const res = await GitShim.createWorktree(repo.dir, 'r2_atomic_b', 'main', 't_atomic', undefined, {
+                  sparseDirs: ['src']
+                })
+                assert.equal(res, null)
+              } finally {
+                globalThis.__m7CpState = undefined
+              }
+              assert.equal(advancedInWindow, true, '前置：应精准命中删分支前的 TOCTOU 窗口')
+              assert.equal(await GitShim.branchExists(repo.dir, targetBranch), true, 'M7-R2-AtomicExpectedShaBranchDelete 违例：tip 在核验后推进到新提交 B，必须原子拒删并保留提交 B')
+              assert.equal(repo.g('rev-parse', targetBranch), commitB, 'M7-R2-AtomicExpectedShaBranchDelete 违例：提交 B 内容必须完整保留')
+            }
+          }
+
+          // 10c. Blocker 2a：mergeBranchInto finally 必须重验代际与树杀确认——换代或树杀未确认均禁止 merge --abort 或强删目录
+          if (only === 'all' || only === '10c') {
+            // 10c-i: 合并期间脚手架被换代 → finally 禁止强删目录并返回 cleanupWarning
+            {
+              const repo = await makeM7Repo('r2-merge-gen')
+              repo.g('branch', 'agentdeck/task-mg1', 'main')
+              repo.g('checkout', '-b', 'agentdeck/src-mg1', 'main')
+              await writeFile(path.join(repo.dir, 'mg1.txt'), 'from src\n')
+              repo.g('add', 'mg1.txt')
+              repo.g('commit', '-qm', 'src commit')
+              repo.g('checkout', 'main')
+              let capturedMergeWt = ''
+              globalThis.__m7CpState = {
+                interceptCmd: (args) => args.includes('merge-tree') || (args.includes('merge') && args.includes('--no-ff')),
+                kills: [],
+                activeChildren: [],
+                onSpawn(child, { args }) {
+                  if (args.includes('merge-tree')) {
+                    setImmediate(() => {
+                      child.stderr.emit('data', 'error: unknown option `write-tree`\n')
+                      if (!child.__closed) { child.__closed = true; child.emit('close', 129, null) }
+                    })
+                    return
+                  }
+                  capturedMergeWt = args[1]
+                  const ptr = readFileSync(path.join(capturedMergeWt, '.git'), 'utf8')
+                  const adminDir = path.resolve(capturedMergeWt, /^gitdir:\s*(.+?)\s*$/im.exec(ptr)[1])
+                  // 合并期间把现场替换为外部代际标记
+                  writeFileSync(path.join(adminDir, 'agentdeck-generation'), 'foreign-merge-gen\n')
+                  setImmediate(() => { if (!child.__closed) { child.__closed = true; child.emit('close', 0, null) } })
+                }
+              }
+              let mergeRes
+              try {
+                mergeRes = await GitShim.mergeBranchInto(repo.dir, 'agentdeck/task-mg1', 'agentdeck/src-mg1')
+              } finally {
+                globalThis.__m7CpState = undefined
+              }
+              assert.ok(capturedMergeWt && capturedMergeWt.includes('.agentdeck-merge-'), '前置：应进入临时 merge worktree 路径')
+              assert.equal(existsSync(capturedMergeWt), true, 'M7-R2-MergeFinallyVerifiesGen 违例：合并脚手架被换代后 finally 绝不得强删目录')
+              assert.ok((mergeRes.cleanupWarning ?? '').includes('generation'), '合并 finally 拒删应带 generation cleanupWarning')
+            }
+            // 10c-ii: 合并进程树击杀未确认（且 stderr 含 CONFLICT）→ 严禁发 merge --abort、严禁强删目录
+            {
+              const repo = await makeM7Repo('r2-merge-unkill')
+              repo.g('branch', 'agentdeck/task-mg2', 'main')
+              repo.g('checkout', '-b', 'agentdeck/src-mg2', 'main')
+              await writeFile(path.join(repo.dir, 'mg2.txt'), 'from src2\n')
+              repo.g('add', 'mg2.txt')
+              repo.g('commit', '-qm', 'src2 commit')
+              repo.g('checkout', 'main')
+              let capturedMergeWt = ''
+              let mergeAbortSpawned = false
+              const prevMergeTimeout = process.env.AGENTDECK_GIT_MERGE_TIMEOUT_MS
+              // 缩短单次测试的 merge 超时？merge 超时由 planGitOpTimeout 计算，改为拦截 merge 并立即由外部超时/模拟：
+              // 直接给 runGitTreeKilled 的 merge 设置小超时太慢，改用 planGitOpTimeout 仍为 60s；不如用 mergeIntoManagedWorktreeDetached？它也是 planGitOpTimeout。
+              // 等等：在 10c-ii 专门用轻量时间覆写：通过 m7CpShim 直接把 merge 的 stdout/stderr 与 child 交给真实 runGitTreeKilled？不行，timeout=60s。
+              // 检查 git.ts 中 planGitOpTimeout 是否读环境变量？让我们用不等待 60s 的方式：在 10c-ii 用 m7Load 局部把 merge timeout 常量覆写为 40ms！
+              const FastMergeGit = await m7Load(
+                'src/main/git.ts',
+                'git-r2-fast-merge',
+                [
+                  makeSingleFileMutator('r2-fast-merge-timeout', 'git.ts', "const mergeTimeout = await planGitOpTimeout(root, 'merge')", 'const mergeTimeout = 40'),
+                  makeM7CpShimPlugin()
+                ],
+                ['child_process', 'node:child_process']
+              )
+              globalThis.__m7CpState = {
+                interceptCmd: (args) => args.includes('merge-tree') || (args.includes('merge') && (args.includes('--no-ff') || args.includes('--abort'))),
+                taskkillExitCode: 128,
+                taskkillDelayMs: 30,
+                parentEarlyClose: true,
+                unconfirmedKill: true,
+                kills: [],
+                activeChildren: [],
+                onSpawn(child, { args }) {
+                  if (args.includes('merge-tree')) {
+                    setImmediate(() => {
+                      child.stderr.emit('data', 'error: unknown option `write-tree`\n')
+                      if (!child.__closed) { child.__closed = true; child.emit('close', 129, null) }
+                    })
+                    return
+                  }
+                  if (args.includes('--abort')) {
+                    mergeAbortSpawned = true
+                    setImmediate(() => { if (!child.__closed) { child.__closed = true; child.emit('close', 0, null) } })
+                    return
+                  }
+                  capturedMergeWt = args[1]
+                  setImmediate(() => child.stderr.emit('data', 'CONFLICT (content): Merge conflict in base.txt\n'))
+                }
+              }
+              let mergeRes
+              try {
+                mergeRes = await FastMergeGit.mergeBranchInto(repo.dir, 'agentdeck/task-mg2', 'agentdeck/src-mg2')
+              } finally {
+                globalThis.__m7CpState = undefined
+              }
+              assert.ok(capturedMergeWt)
+              assert.equal(mergeRes.ok, false)
+              assert.equal(mergeAbortSpawned, false, 'M7-R2-MergeUnconfirmedKillNoAbortOrDelete 违例：树杀未确认时严禁再发 merge --abort')
+              assert.equal(existsSync(capturedMergeWt), true, 'M7-R2-MergeUnconfirmedKillNoAbortOrDelete 违例：树杀未确认时 finally 严禁强删合并目录')
+              assert.ok((mergeRes.cleanupWarning ?? '').includes('unconfirmed'), '应报告树杀未确认 cleanupWarning')
+              void prevMergeTimeout
+            }
+          }
+
+          // 10d. Blocker 2b：无独立 sidecar 的 .agentdeck-merge-*（含 EEXIST 保留现场）绝不得被 inspectWorktrees 或 pruneWorktrees 靠读取现场 generation 自证清理
+          if (only === 'all' || only === '10d') {
+            const repo = await makeM7Repo('r2-sweep-noselfattest')
+            const wtRoot = path.join(repo.dir, '.agentdeck-worktrees')
+            await mkdir(wtRoot, { recursive: true })
+            const foreignName = '.agentdeck-merge-eexist-foreign'
+            const foreignPath = path.join(wtRoot, foreignName)
+            repo.g('branch', 'agentdeck/task-foreign-m', 'main')
+            repo.g('worktree', 'add', foreignPath, 'agentdeck/task-foreign-m')
+            const ptr = await readFile(path.join(foreignPath, '.git'), 'utf8')
+            const adminDir = path.resolve(foreignPath, /^gitdir:\s*(.+?)\s*$/im.exec(ptr)[1])
+            await writeFile(path.join(adminDir, 'agentdeck-generation'), 'foreign-eexist-gen\n')
+            await writeFile(path.join(foreignPath, 'foreign-precious.txt'), 'must survive sweep\n')
+
+            const inspected = await GitShim.inspectWorktrees(repo.dir, [])
+            const item = inspected.find((it) => it.name === foreignName)
+            assert.ok(item, 'inspectWorktrees 应列出无 sidecar 的 merge 目录')
+            assert.equal(item.reclaimable, false, 'M7-R2-InspectNoSelfAttest 违例：无独立 sidecar 的 merge 目录绝不得在预览中标为 reclaimable:true')
+            assert.equal(item.kind, 'orphan', '无独立 sidecar 的 merge 目录应归类为 orphan')
+
+            const swept = await GitShim.pruneWorktrees(repo.dir, () => false, { maxAgeMs: 0, claimWorktree: () => ({ release() {} }) })
+            assert.equal(swept.removed.includes(foreignName), false, 'M7-R2-SweepNoSelfAttest 违例：清扫绝不得靠现场 generation 自证强删无 sidecar 的 merge 目录')
+            assert.equal(swept.failed.some((f) => f.name === foreignName), true, 'M7-R2-SweepNoSelfAttest 违例：无 sidecar 的 merge 目录应进 failed 报告')
+            assert.equal(existsSync(path.join(foreignPath, 'foreign-precious.txt')), true, 'M7-R2-SweepNoSelfAttest 违例：非本人现场文件必须完好保留')
+          }
+        }
+
+        // 11) M7 红队二审 High 1 & High 2 闭环：error 共享树杀屏障 + 未确认禁重试 + 归池未确认禁回落删树 + 落盘前/二次 status 撤权禁交接
+        async function runM7RedTeamKillErrorAndRevocationSuite(GitShim = m7GitShimMod, MonMod = m7MonitorMod, only = 'all') {
+          // 11a. High 1a：击杀期间 child.on('error') 不清标志、共等 killPromise；锁重试与 removeWorktreeDir 遇未确认立即停写
+          if (only === 'all' || only === '11a') {
+            const repo = await makeM7Repo('r2-error-kill')
+            // 11a-i: child.on('error') fires while taskkill is in flight
+            {
+              const ac = new AbortController()
+              let taskkillFinished = false
+              globalThis.__m7CpState = {
+                interceptAdd: true,
+                taskkillExitCode: 128,
+                taskkillDelayMs: 60,
+                unconfirmedKill: true,
+                kills: [],
+                activeChildren: [],
+                onTaskkillDone() { taskkillFinished = true },
+                onAdd(child) {
+                  setTimeout(() => {
+                    ac.abort()
+                    setTimeout(() => child.emit('error', new Error('EPIPE during kill')), 10)
+                  }, 15)
+                }
+              }
+              let res
+              try {
+                res = await GitShim.runGit(repo.dir, ['worktree', 'add', '-b', 'agentdeck/err_kill', path.join(repo.dir, '.agentdeck-worktrees', 'err_kill')], 10_000, undefined, true, {
+                  maxTimeoutMs: 10_000, stallTimeoutMs: 10_000, monitor: { signal: ac.signal }
+                })
+              } finally {
+                globalThis.__m7CpState = undefined
+              }
+              assert.equal(res.aborted, true, 'M7-R2-ErrorRespectsKillBarrier 违例：树杀期间 error 绝不得清除 aborted 标志')
+              assert.equal(res.treeKillConfirmed, false, 'M7-R2-ErrorRespectsKillBarrier 违例：树杀期间 error 绝不得丢失 treeKillConfirmed=false')
+              if (process.platform === 'win32') {
+                assert.equal(taskkillFinished, true, 'M7-R2-ErrorRespectsKillBarrier 违例：树杀期间 error 绝不得抢在 taskkill 完成前结算')
+              }
+            }
+            // 11a-ii: removeWorktreeDir 遇 index.lock + treeKillConfirmed=false 立即停写，零重试且绝不删分支
+            {
+              const tree = await GitShim.createWorktree(repo.dir, 'r2_rm_retry', 'main', 't_rm_retry')
+              assert.ok(tree)
+              const FastRmGit = await m7Load(
+                'src/main/git.ts',
+                'git-r2-fast-rm',
+                [
+                  makeSingleFileMutator('r2-fast-rm-timeout', 'git.ts', "const timeout = await planGitOpTimeout(repoDir, 'remove')", 'const timeout = 40'),
+                  makeM7CpShimPlugin()
+                ],
+                ['child_process', 'node:child_process']
+              )
+              let removeSpawns = 0
+              globalThis.__m7CpState = {
+                interceptCmd: (args) => args.includes('worktree') && args.includes('remove'),
+                taskkillExitCode: 128,
+                taskkillDelayMs: 25,
+                parentEarlyClose: true,
+                unconfirmedKill: true,
+                kills: [],
+                activeChildren: [],
+                onSpawn(child) {
+                  removeSpawns++
+                  child.stderr.emit('data', 'fatal: Unable to create index.lock: File exists\n')
+                }
+              }
+              let rec
+              try {
+                rec = await FastRmGit.reclaimWorktree(tree.path, {
+                  force: true, deleteBranch: true,
+                  expectedOwnerTaskId: 't_rm_retry', expectedGenerationId: tree.metadata.generationId
+                })
+              } finally {
+                globalThis.__m7CpState = undefined
+              }
+              assert.equal(rec.ok, false, 'M7-R2-UnconfirmedKillStopsRetry 违例：未确认停写后绝不得返回 ok:true')
+              assert.equal(removeSpawns, 1, `M7-R2-UnconfirmedKillStopsRetry 违例：treeKillConfirmed=false 后必须立刻停写，严禁锁重试或延迟删除重试（实际 spawn ${removeSpawns} 次）`)
+              assert.equal(await GitShim.branchExists(repo.dir, tree.branch), true, 'M7-R2-UnconfirmedKillStopsRetry 违例：未确认停写绝不得继续删分支')
+            }
+          }
+
+          // 11b. High 1b：归池 switch --detach 树杀未确认 → 禁止回落 removeWorktreeDir 或 deleteBranch，目录与分支完好保留
+          if (only === 'all' || only === '11b') {
+            const repo = await makeM7Repo('r2-repool-unkill')
+            GitShim.clearWorktreePool()
+            const tree = await GitShim.createWorktree(repo.dir, 'r2_rp_unk', 'main', 't_rp_unk')
+            assert.ok(tree)
+            let removeSpawned = false
+            globalThis.__m7CpState = {
+              interceptCmd: (args) => (args.includes('switch') && args.includes('--detach')) || (args.includes('worktree') && args.includes('remove')),
+              taskkillExitCode: 128,
+              taskkillDelayMs: 25,
+              parentEarlyClose: true,
+              unconfirmedKill: true,
+              kills: [],
+              activeChildren: [],
+              onSpawn(_child, { args }) {
+                if (args.includes('worktree') && args.includes('remove')) removeSpawned = true
+              }
+            }
+            let rec
+            try {
+              rec = await GitShim.reclaimWorktree(tree.path, {
+                repool: true, deleteBranch: true, repoolTimeoutMs: 40,
+                expectedOwnerTaskId: 't_rp_unk', expectedGenerationId: tree.metadata.generationId
+              })
+            } finally {
+              globalThis.__m7CpState = undefined
+            }
+            assert.equal(rec.ok, false, 'M7-R2-RepoolUnconfirmedKillNoFallback 违例：归池树杀未确认必须返回 ok:false')
+            assert.equal(rec.status, 'failed')
+            assert.equal(removeSpawned, false, 'M7-R2-RepoolUnconfirmedKillNoFallback 违例：归池树杀未确认严禁回落 worktree remove')
+            assert.equal(existsSync(tree.path), true, 'M7-R2-RepoolUnconfirmedKillNoFallback 违例：目录必须保留现场')
+            assert.equal(await GitShim.branchExists(repo.dir, tree.branch), true, 'M7-R2-RepoolUnconfirmedKillNoFallback 违例：分支必须保留现场')
+            GitShim.clearWorktreePool()
+          }
+
+          // 11c. High 2：异步收尾/二次 status 后撤权绝不落盘元数据或交接成功（finalizeCreatedWorktree + reopenWorktreeForBranch Path 1）
+          if (only === 'all' || only === '11c') {
+            // 11c-i: 稀疏建树收尾 verifyWorktreeGeneration 期间撤权 → 不写 sidecar、回滚本人资源、且 onAborted 通知恰好一次
+            {
+              const repo = await makeM7Repo('r2-finalize-revoke')
+              const ac = new AbortController()
+              let checkoutDone = false
+              let abortedCount = 0
+              globalThis.__m7CpState = {
+                kills: [],
+                activeChildren: [],
+                onBeforeGitExec(_file, args) {
+                  if (args.includes('checkout') && args.includes('--progress')) checkoutDone = true
+                  if (checkoutDone && args.includes('rev-parse') && args.includes('--git-common-dir') && !ac.signal.aborted) {
+                    ac.abort()
+                  }
+                }
+              }
+              let res
+              try {
+                res = await GitShim.createWorktree(repo.dir, 'r2_fin_rev', 'main', 't_fin_rev', undefined, {
+                  sparseDirs: ['src'],
+                  onAborted: () => { abortedCount++ },
+                  monitor: { signal: ac.signal }
+                })
+              } finally {
+                globalThis.__m7CpState = undefined
+              }
+              assert.equal(res, null, 'M7-R2-FinalizeRevocationNoHandover 违例：收尾代际核验期间撤权绝不得交接成功')
+              assert.equal(abortedCount, 1, 'M7-R2-FinalizeRevocationNoHandover 违例：收尾撤权必须恰好通知一次 onAborted')
+              assert.equal(existsSync(path.join(repo.dir, '.agentdeck-worktrees', '.metadata', 'r2_fin_rev.json')), false, 'M7-R2-FinalizeRevocationNoHandover 违例：撤权后绝不得落盘 sidecar 元数据')
+              assert.equal(existsSync(path.join(repo.dir, '.agentdeck-worktrees', 'r2_fin_rev')), false, '撤权回滚应清理本人已验代际的稀疏工作树')
+            }
+            // 11c-ii: reopenWorktreeForBranch Path 1 在 reset --hard 后的第二次 status --porcelain 返回干净期间撤权 → 绝不得写元数据交接成功
+            {
+              const repo = await makeM7Repo('r2-reopen-status2-revoke')
+              GitShim.clearWorktreePool()
+              const seed = await GitShim.createWorktree(repo.dir, 'r2_ro_s2', 'main', 't_ro_s2')
+              assert.ok(seed)
+              const repooled = await GitShim.reclaimWorktree(seed.path, { repool: true, expectedOwnerTaskId: 't_ro_s2', expectedGenerationId: seed.metadata.generationId })
+              assert.equal(repooled.status, 'pooled')
+              const ac = new AbortController()
+              let statusCalls = 0
+              globalThis.__m7CpState = {
+                interceptCmd: (args) => args.includes('switch') && args.includes(seed.branch),
+                kills: [],
+                activeChildren: [],
+                onSpawn(child, { args }) {
+                  // 执行真实 switch 后写脏文件迫使 Path 1 进入 reset --hard + 第二次 status --porcelain
+                  execFileSync('git', ['-C', seed.path, ...args.slice(2)], { stdio: 'ignore', windowsHide: true })
+                  writeFileSync(path.join(seed.path, 'trigger-reset.txt'), 'dirty\n')
+                  setImmediate(() => { if (!child.__closed) { child.__closed = true; child.emit('close', 0, null) } })
+                },
+                interceptExecFile(args, cb) {
+                  if (args.includes('status') && args.includes('--porcelain')) {
+                    statusCalls++
+                    if (statusCalls === 2) {
+                      // 第二次 status 返回干净瞬间撤权！
+                      ac.abort()
+                      setImmediate(() => cb(null, '', ''))
+                      return {}
+                    }
+                  }
+                  return null
+                }
+              }
+              let reopened
+              try {
+                reopened = await GitShim.reopenWorktreeForBranch(repo.dir, seed.path, seed.branch, seed.metadata.baseSha, 't_ro_s2', {
+                  monitor: { signal: ac.signal }
+                })
+              } finally {
+                globalThis.__m7CpState = undefined
+              }
+              assert.equal(statusCalls, 2, '前置：应命中 reset --hard 后的第二次 status --porcelain')
+              assert.equal(reopened.ok, false, 'M7-R2-ReopenPath1SecondStatusRevocation 违例：第二次 status 期间撤权绝不得在返回干净后写元数据交接成功')
+              const metaAfterRevoke = JSON.parse(await readFile(path.join(repo.dir, '.agentdeck-worktrees', '.metadata', 'r2_ro_s2.json'), 'utf8'))
+              assert.notEqual(metaAfterRevoke.cleanupStatus, 'active', 'M7-R2-ReopenPath1SecondStatusRevocation 违例：撤权后侧车元数据绝不得被改写为 active 交接状态')
+              assert.notEqual(metaAfterRevoke.ownerTaskId, 't_ro_s2', 'M7-R2-ReopenPath1SecondStatusRevocation 违例：撤权后侧车 ownerTaskId 绝不得交接给新任务')
+              GitShim.clearWorktreePool()
+            }
+          }
+        }
+
+        // 12) M7 红队二审 High 4 & 契约收口：追问启动失败阶段 4 审计（保 sourceMonitorId/beforeReclaim/runIdentity）+ completeBackgroundWait 省略 action 仍守身份
+        async function runM7RedTeamFollowUpAuditAndBgWaitContractSuite(RunnerCtor = TaskRunner, GitMod = m7GitMod, only = 'all') {
+          // 12a. High 4：追问重开成功但 runner.followUp 失败 → 发射关联独立阶段 4 审计（changed→ended, cause=followup-failed）；换主后零泄漏
+          if (only === 'all' || only === '12a') {
+            const repo = await makeM7Repo('r2-followup-audit')
+            GitMod.clearWorktreePool()
+            const dataDir = path.join(temp, `m7-12a-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`)
+            await mkdir(dataDir, { recursive: true })
+            const store = new TaskStore(dataDir)
+            const team = [
+              { id: 'lead', name: 'Lead', backend: 'fake', role: '领队', subordinates: ['worker'] },
+              { id: 'worker', name: 'Worker', backend: 'fake', role: '队员' }
+            ]
+            let leaderFinish
+            let leaderReady
+            const readyP = new Promise((r) => { leaderReady = r })
+            const backend = {
+              id: 'fake', label: 'fake', supportsResume: true,
+              async start(input) {
+                if (input.taskId === leader.id) {
+                  leaderReady()
+                  const done = new Promise((r) => { leaderFinish = r })
+                  return { stop: () => leaderFinish?.({ ok: false, response: '', error: 'stopped' }), done }
+                }
+                return { stop: () => {}, done: Promise.resolve({ ok: true, response: 'ok' }) }
+              }
+            }
+            const runner = new RunnerCtor(store, new Map([['fake', backend]]), () => ({
+              concurrency: 2, mode: 'yolo', notify: false, workerConcurrency: 2, turnIdleTimeoutMs: 60_000
+            }), () => {})
+            runner.attachTeam(() => team)
+            const leader = store.create({ title: 'm7-12a-lead', prompt: 'go', workdir: repo.dir, backend: 'fake', agentId: 'lead' })
+            runner.enqueue(leader)
+            await readyP
+            const claim = runner.kernel.claimOf(leader.id)
+            assert.ok(claim)
+
+            // 造一棵已归池的子单工作树（确保 reopenWorktreeForBranch 走池复用生成 monitorId）
+            const wt = await GitMod.createWorktree(repo.dir, 'r2_fu_child', 'main', 'placeholder_owner')
+            assert.ok(wt)
+            const child = store.create({
+              title: 'r2-fu-child', prompt: 'p', workdir: wt.path, backend: 'fake', agentId: 'worker',
+              parentTaskId: leader.id, delegateSourceRunId: claim.runId, worktree: wt.metadata
+            })
+            await GitMod.setWorktreeOwner(wt.path, child.id, { generationId: wt.metadata.generationId, ownerTaskId: 'placeholder_owner', branch: wt.branch })
+            const rep = await GitMod.reclaimWorktree(wt.path, { repool: true, expectedOwnerTaskId: child.id, expectedGenerationId: wt.metadata.generationId })
+            assert.equal(rep.status, 'pooled')
+            store.update(child.id, { status: 'done', result: 'done once', sessionId: 'sess_fu_1', worktree: { ...wt.metadata, ownerTaskId: child.id, cleanupStatus: 'pooled' } })
+
+            // 场景 1：followUp 启动失败 → 归池回收且带 releaseWorktreeSessions + 发射关联阶段 4 审计（changed → ended）
+            let releaseSessionsCalled = 0
+            runner.releaseWorktreeSessions = async () => { releaseSessionsCalled++; return true }
+            runner.followUp = async () => ({ ok: false, error: 'injected followup launch failure' })
+            const binding = runner.buildMcpRunBinding(leader.id, claim, backend)
+            const fuRes = await binding.followupWorker({ childTaskId: child.id, prompt: 'second round' })
+            assert.equal(fuRes.ok, false)
+            assert.ok(releaseSessionsCalled >= 1, 'M7-R2-FollowUpFailedEmitsStage4Audit 违例：追问启动失败回收必须经过 beforeReclaim(releaseWorktreeSessions)')
+            assert.equal(GitMod.worktreeInPool(repo.dir, wt.path), true, '追问启动失败后应把重开树安全归池')
+            const monEvs = store.readEvents(leader.id).filter((e) => e.kind === 'monitor' && e.data?.monitorKind === 'worktree-build')
+            const reopenEnded = monEvs.find((e) => e.data?.phase === 'ended' && e.data?.target?.id === `reopen:${child.id}` && !String(e.data?.monitorId).includes(':cleanup:'))
+            const cleanupEvs = monEvs.filter((e) => String(e.data?.monitorId).includes(':cleanup:'))
+            assert.ok(reopenEnded, '前置：应有原重开建树的 monitorId')
+            assert.equal(cleanupEvs.length, 2, `M7-R2-FollowUpFailedEmitsStage4Audit 违例：追问启动失败必须发射阶段 4 独立关联审计（changed + ended，实际 ${cleanupEvs.length} 条）`)
+            assert.ok(String(cleanupEvs[0].data.monitorId).startsWith(`${reopenEnded.data.monitorId}:cleanup:`), 'M7-R2-FollowUpFailedEmitsStage4Audit 违例：独立审计 ID 必须关联原重开 monitorId')
+            assert.equal(cleanupEvs[0].data.phase, 'changed')
+            assert.equal(cleanupEvs[1].data.phase, 'ended')
+            assert.equal(cleanupEvs[1].data.reasonCode, 'target-dead')
+            assert.equal(cleanupEvs[1].data.targetOutcome, 'failed')
+
+            // 场景 2：追问启动失败前领队同 runId 换主（executionOwner 改变）→ 零阶段 4 changed/ended 泄漏
+            const countBeforeHijack = store.readEvents(leader.id).filter((e) => e.kind === 'monitor').length
+            runner.followUp = async () => {
+              store.update(leader.id, {
+                status: 'cancelled',
+                runId: claim.runId,
+                executionOwner: { pid: 888_888, instance: 'foreign-fu-takeover', token: 'foreign-fu-tok' }
+              })
+              return { ok: false, error: 'hijacked followup failure' }
+            }
+            const fuRes2 = await binding.followupWorker({ childTaskId: child.id, prompt: 'third round hijack' })
+            assert.equal(fuRes2.ok, false)
+            const newCleanups = store.readEvents(leader.id).filter((e) => e.kind === 'monitor').slice(countBeforeHijack).filter((e) => String(e.data?.monitorId).includes(':cleanup:'))
+            assert.equal(newCleanups.length, 0, `M7-R2-FollowUpFailedOwnerGuard 违例：同 runId 换主后追问失败的阶段 4 changed/ended 绝不得泄漏写入（实际 ${newCleanups.length} 条）`)
+
+            leaderFinish?.({ ok: true, response: 'done' })
+            await runner.shutdown()
+            store.flush()
+            GitMod.clearWorktreePool()
+          }
+
+          // 12b. 契约收口：completeBackgroundWait 省略 action 时若传入陈旧 runId 或 since，一律拒绝（绝不绕过乐观身份守卫）
+          if (only === 'all' || only === '12b') {
+            const dir = path.join(temp, `m7-12b-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`)
+            await mkdir(dir, { recursive: true })
+            const store = new TaskStore(dir, { recoverRunning: false })
+            const bgStore = new bgStoreMod.BackgroundTaskStore(dir)
+            let escapeCalls = 0
+            let finishTurn
+            const backend = {
+              id: 'zcode', label: 'zcode', supportsResume: true,
+              async probe() { return { ok: true, detail: '' } },
+              async start({ events: raw, turn }) {
+                const startedAt = Date.now()
+                setTimeout(() => {
+                  raw.onBackgroundWait?.({
+                    since: startedAt, lastActivityAt: startedAt, canCompleteNow: true,
+                    tasks: [{ taskId: 'bg_12b', label: 'long task', kind: 'bash', startedAt, lastActivityAt: startedAt }]
+                  }, turn)
+                }, 5)
+                finishTurn = () => {
+                  raw.onBackgroundWait?.(null, turn)
+                  raw.onEvent({ ts: Date.now(), kind: 'final', text: 'OK' }, turn)
+                  raw.onTurnEnd({ ok: true, response: 'OK' }, turn)
+                }
+                return {
+                  sessionId: 'sess_12b', turnScoped: true,
+                  async send() {}, async stop() {}, async close() {},
+                  async completeBackgroundWait() { escapeCalls++; return { ok: true } }
+                }
+              }
+            }
+            const runner = new RunnerCtor(store, new Map([['zcode', backend]]), () => ({ concurrency: 1, mode: 'yolo', notify: false }), undefined, { backgroundTaskStore: bgStore })
+            try {
+              // Case A: orphaned 任务 + 省略 action + 陈旧 runId/since → 必须拒收且保留 orphaned
+              const tOrph = store.create({ title: 'orph-12b', prompt: 'p', workdir: dir, backend: 'zcode' })
+              const deadOwner = { pid: 999991, instance: validInstance(9), token: 'tok-12b', host: 'h' }
+              store.update(tOrph.id, { status: 'failed', runId: 'run_orph_12b', executionOwner: deadOwner })
+              bgStore.register({ backend: 'zcode', taskId: tOrph.id, runId: 'run_orph_12b', executionOwner: deadOwner, providerTaskId: 'bg_o12', kind: 'bash', label: 'orph' })
+              bgStoreMod.reconcileBackgroundTasksOnStartup({ store, backgroundStore: bgStore, hostInstanceId: 'boot-12b', probe: () => ({ state: 'dead' }) })
+              const orphSince = store.get(tOrph.id)?.backgroundWait?.since
+              assert.equal(store.get(tOrph.id)?.backgroundWait?.phase, 'orphaned')
+              const staleOrphRun = await runner.completeBackgroundWait(tOrph.id, { runId: 'run_stale_other' })
+              assert.equal(staleOrphRun.ok, false, 'M7-R2-CompleteBgWaitOmittedActionGuard 违例：省略 action 传陈旧 runId 不得收起 orphaned')
+              const staleOrphSince = await runner.completeBackgroundWait(tOrph.id, { runId: 'run_orph_12b', since: (orphSince ?? 0) + 999 })
+              assert.equal(staleOrphSince.ok, false, 'M7-R2-CompleteBgWaitOmittedActionGuard 违例：省略 action 传陈旧 since 不得收起 orphaned')
+              assert.equal(store.get(tOrph.id)?.backgroundWait?.phase, 'orphaned')
+
+              // Case B: 运行中 post-turn + 省略 action + 陈旧 runId/since → 必须拒收且逃生舱调用次数为 0
+              const tRun = store.create({ title: 'run-12b', prompt: 'p', workdir: dir, backend: 'zcode' })
+              runner.enqueue(tRun)
+              await waitUntil('12b post-turn wait', () => store.get(tRun.id)?.backgroundWait?.phase === 'post-turn')
+              const cur = store.get(tRun.id)
+              const staleRunId = await runner.completeBackgroundWait(tRun.id, { runId: 'run_stale_12b', since: cur.backgroundWait.since })
+              assert.equal(staleRunId.ok, false, 'M7-R2-CompleteBgWaitOmittedActionGuard 违例：省略 action 传陈旧 runId 不得触发 post-turn 跳过')
+              const staleSince = await runner.completeBackgroundWait(tRun.id, { runId: cur.runId, since: cur.backgroundWait.since - 1 })
+              assert.equal(staleSince.ok, false, 'M7-R2-CompleteBgWaitOmittedActionGuard 违例：省略 action 传陈旧 since 不得触发 post-turn 跳过')
+              assert.equal(escapeCalls, 0, 'M7-R2-CompleteBgWaitOmittedActionGuard 违例：陈旧身份请求严禁触达后端逃生舱')
+              const okSkip = await runner.completeBackgroundWait(tRun.id, { runId: cur.runId, since: cur.backgroundWait.since })
+              assert.equal(okSkip.ok, true)
+              assert.equal(escapeCalls, 1)
+              finishTurn?.()
+              await waitUntil('12b done', () => store.get(tRun.id)?.status === 'done')
+            } finally {
+              await runner.shutdown()
+              bgStore.dispose()
+            }
+          }
+        }
+
+        await runM7RedTeamStage4AuditAndOwnerSuite()
+        console.log('PASS m7-rt-stage4-audit-and-owner-identity')
+        await runM7RedTeamBranchAndMergeOwnershipSuite()
+        console.log('PASS m7-r2-branch-and-merge-ownership-i16')
+        await runM7RedTeamKillErrorAndRevocationSuite()
+        console.log('PASS m7-r2-kill-error-barrier-and-post-async-revocation')
+
+        // 13) M7 红队三审终审闭环：B1 交接回滚条件删枝+旧 removed 侧车不删重建枝、B2 无侧车 merge 优先拒收(含 initializing/空目录)、H1 每次重试重验检出、H3 合并冲突先验权+detached 回指未确认停写、H4 同步调用方失活、Medium 缺快照拒收
+        async function runM7RedTeamR3ClosureSuite(GitShim = m7GitShimMod, MonMod = m7MonitorMod, RunnerCtor = TaskRunner, only = 'all') {
+          // 13a. B1：交接失败回滚携 expectedBranchTipSha 保护已推进分支 + 旧 removed 侧车绝不删同名重建分支
+          if (only === 'all' || only === '13a') {
+            const repo = await makeM7Repo('r3-b1-branch-lifecycle')
+            // 13a-i: 建树后并发方将分支 tip 推进到新提交 B，交接失败回滚传 expectedBranchTipSha=baseSha → 目录回收、分支 B 完好保留并上报残留
+            {
+              const wt = await GitShim.createWorktree(repo.dir, 'r3_handover_adv', 'main', 't_ho_owner')
+              assert.ok(wt)
+              const baseSha = wt.metadata.baseSha
+              await writeFile(path.join(wt.path, 'precious-concurrent.txt'), 'commit B on branch\n')
+              execFileSync('git', ['-C', wt.path, 'add', 'precious-concurrent.txt'], { stdio: 'ignore', windowsHide: true })
+              execFileSync('git', ['-C', wt.path, 'commit', '-qm', 'concurrent commit B'], { stdio: 'ignore', windowsHide: true })
+              const commitB = repo.g('rev-parse', wt.branch)
+              assert.notEqual(commitB, baseSha)
+              const rec = await GitShim.reclaimWorktree(wt.path, {
+                force: true,
+                deleteBranch: true,
+                expectedOwnerTaskId: 't_ho_owner',
+                expectedGenerationId: wt.metadata.generationId,
+                expectedBranchTipSha: baseSha
+              })
+              assert.equal(rec.ok, false, 'M7-R3-HandoverRollbackPreservesAdvancedBranch 违例：分支已偏离预期基线时必须拒绝删枝并上报残留')
+              assert.equal(await GitShim.branchExists(repo.dir, wt.branch), true, 'M7-R3-HandoverRollbackPreservesAdvancedBranch 违例：交接回滚绝不得误删已推进到新提交 B 的分支')
+              assert.equal(repo.g('rev-parse', wt.branch), commitB, 'M7-R3-HandoverRollbackPreservesAdvancedBranch 违例：分支提交 B 必须完整保留')
+              assert.ok((rec.residue ?? []).some((r) => r.includes(wt.branch)), '拒删分支必须记入残留清单')
+            }
+            // 13a-ii: 旧树已回收（cleanupStatus='removed'）后，外部重建同名分支并提交新内容 P → inspectWorktrees 与 pruneWorktrees 均绝不删该分支
+            {
+              const wt = await GitShim.createWorktree(repo.dir, 'r3_old_removed', 'main', 't_old_rm')
+              assert.ok(wt)
+              const cleaned = await GitShim.reclaimWorktree(wt.path, {
+                deleteBranch: true,
+                expectedOwnerTaskId: 't_old_rm',
+                expectedGenerationId: wt.metadata.generationId
+              })
+              assert.equal(cleaned.ok, true)
+              assert.equal(await GitShim.branchExists(repo.dir, wt.branch), false)
+              // 外部新建同名分支并提交新资产 P
+              repo.g('checkout', '-b', wt.branch, 'main')
+              await writeFile(path.join(repo.dir, 'recreated-asset.txt'), 'new recreated branch P\n')
+              repo.g('add', 'recreated-asset.txt')
+              repo.g('commit', '-qm', 'recreated asset P')
+              const commitP = repo.g('rev-parse', 'HEAD')
+              repo.g('checkout', 'main')
+
+              const inspected = await GitShim.inspectWorktrees(repo.dir, [])
+              const inspectItem = inspected.find((it) => it.name === 'r3_old_removed')
+              if (inspectItem) {
+                assert.equal(inspectItem.reclaimable, false, 'M7-R3-RemovedSidecarNeverDeletesRecreatedBranch 违例：旧 removed 审计侧车预览绝不得标 reclaimable:true')
+              }
+              const swept = await GitShim.pruneWorktrees(repo.dir, () => false, { maxAgeMs: 0, claimWorktree: () => ({ release() {} }) })
+              assert.equal(swept.removed.includes('r3_old_removed'), false, 'M7-R3-RemovedSidecarNeverDeletesRecreatedBranch 违例：旧 removed 审计侧车绝不得在清扫中删除同名重建分支')
+              assert.equal(await GitShim.branchExists(repo.dir, wt.branch), true, 'M7-R3-RemovedSidecarNeverDeletesRecreatedBranch 违例：同名重建分支必须完好保留')
+              assert.equal(repo.g('rev-parse', wt.branch), commitP)
+            }
+          }
+
+          // 13b. B2：无可靠 sidecar 的 .agentdeck-merge-* 即使带超龄 locked=initializing 或为空目录，也必须优先拒收保留
+          if (only === 'all' || only === '13b') {
+            const repo = await makeM7Repo('r3-b2-merge-init-corpse')
+            const wtRoot = path.join(repo.dir, '.agentdeck-worktrees')
+            await mkdir(wtRoot, { recursive: true })
+            // 13b-i: 超龄 locked=initializing 的无 sidecar merge 目录（内有珍贵文件）
+            const initName = '.agentdeck-merge-init-corpse'
+            const initPath = path.join(wtRoot, initName)
+            repo.g('worktree', 'add', '--detach', initPath, 'main')
+            const ptr = await readFile(path.join(initPath, '.git'), 'utf8')
+            const adminDir = path.resolve(initPath, /^gitdir:\s*(.+?)\s*$/im.exec(ptr)[1])
+            const lockFile = path.join(adminDir, 'locked')
+            await writeFile(lockFile, 'initializing\n')
+            const past = new Date(Date.now() - 2 * 60 * 60 * 1000)
+            utimesSync(lockFile, past, past)
+            await writeFile(path.join(initPath, 'precious-init.txt'), 'do not force delete\n')
+            // 13b-ii: 空目录形态的无 sidecar merge 目录
+            const emptyName = '.agentdeck-merge-empty-orphan'
+            const emptyPath = path.join(wtRoot, emptyName)
+            await mkdir(emptyPath, { recursive: true })
+
+            const inspected = await GitShim.inspectWorktrees(repo.dir, [], { maxAgeMs: 0, initializingCorpseMinAgeMs: 1 })
+            const initItem = inspected.find((it) => it.name === initName)
+            const emptyItem = inspected.find((it) => it.name === emptyName)
+            assert.equal(initItem?.kind, 'orphan', 'M7-R3-SidecarlessMergeBlocksInitCorpse 违例：无 sidecar 超龄 initializing merge 预览必须为 orphan')
+            assert.equal(initItem?.reclaimable, false, 'M7-R3-SidecarlessMergeBlocksInitCorpse 违例：无 sidecar 超龄 initializing merge 预览绝不得 reclaimable:true')
+            assert.equal(emptyItem?.kind, 'orphan', 'M7-R3-SidecarlessMergeBlocksEmptyDir 违例：无 sidecar 空 merge 目录预览必须为 orphan')
+            assert.equal(emptyItem?.reclaimable, false, 'M7-R3-SidecarlessMergeBlocksEmptyDir 违例：无 sidecar 空 merge 目录预览绝不得 reclaimable:true')
+
+            const swept = await GitShim.pruneWorktrees(repo.dir, () => false, {
+              maxAgeMs: 0,
+              initializingCorpseMinAgeMs: 1,
+              claimWorktree: () => ({ release() {} })
+            })
+            assert.equal(swept.removed.includes(initName), false, 'M7-R3-SidecarlessMergeBlocksInitCorpse 违例：无 sidecar 超龄 initializing merge 绝不得强删')
+            assert.equal(swept.failed.some((f) => f.name === initName), true, 'M7-R3-SidecarlessMergeBlocksInitCorpse 违例：必须记入 failed 清单')
+            assert.equal(existsSync(path.join(initPath, 'precious-init.txt')), true, 'M7-R3-SidecarlessMergeBlocksInitCorpse 违例：目录内珍贵文件必须完整保留')
+            assert.equal(swept.removed.includes(emptyName), false, 'M7-R3-SidecarlessMergeBlocksEmptyDir 违例：无 sidecar 空 merge 目录绝不得经空目录例外删除')
+            assert.equal(existsSync(emptyPath), true, 'M7-R3-SidecarlessMergeBlocksEmptyDir 违例：无 sidecar 空 merge 目录必须保留')
+          }
+
+          // 13c. H1：条件删枝首次撞 index.lock 后、退避重试期间另一工作树检出同 SHA 目标分支 → 第二次尝试前必须重验检出并拒绝删枝
+          if (only === 'all' || only === '13c') {
+            const repo = await makeM7Repo('r3-h1-cond-delete-retry')
+            const wt = await GitShim.createWorktree(repo.dir, 'r3_cd_retry', 'main', 't_cd_owner')
+            assert.ok(wt)
+            const baseSha = wt.metadata.baseSha
+            const otherWtPath = path.join(repo.dir, '.agentdeck-worktrees', 'r3_cd_other_holder')
+            let updateRefCalls = 0
+            globalThis.__m7CpState = {
+              interceptCmd: (args) => args.includes('update-ref') && args.includes('-d') && args.includes(`refs/heads/${wt.branch}`),
+              kills: [],
+              activeChildren: [],
+              onSpawn(child) {
+                updateRefCalls++
+                if (updateRefCalls === 1) {
+                  // 首次 update-ref 撞 index.lock，紧接着退避窗口内另一棵工作树检出了同一个分支（同一 baseSha）！
+                  execFileSync('git', ['-C', repo.dir, 'worktree', 'add', otherWtPath, wt.branch], { stdio: 'ignore', windowsHide: true })
+                  setImmediate(() => {
+                    child.stderr.emit('data', 'fatal: Unable to create index.lock: File exists\n')
+                    if (!child.__closed) { child.__closed = true; child.emit('close', 128, null) }
+                  })
+                  return
+                }
+                // 若第二次 update-ref 绕过检出守卫仍被发进来，真实执行以暴露误删副作用
+                execFileSync('git', ['-C', repo.dir, 'update-ref', '-d', `refs/heads/${wt.branch}`, baseSha], { stdio: 'ignore', windowsHide: true })
+                setImmediate(() => { if (!child.__closed) { child.__closed = true; child.emit('close', 0, null) } })
+              }
+            }
+            let rec
+            try {
+              rec = await GitShim.reclaimWorktree(wt.path, {
+                force: true,
+                deleteBranch: true,
+                expectedOwnerTaskId: 't_cd_owner',
+                expectedGenerationId: wt.metadata.generationId,
+                expectedBranchTipSha: baseSha
+              })
+            } finally {
+              globalThis.__m7CpState = undefined
+            }
+            assert.equal(rec.ok, false, 'M7-R3-CondDeleteReverifiesCheckoutEveryAttempt 违例：锁错退避期间分支已被另一工作树检出，绝不得在重试中绕过检出守卫误删并返回 ok:true')
+            assert.equal(updateRefCalls, 1, `M7-R3-CondDeleteReverifiesCheckoutEveryAttempt 违例：首次锁错后另一工作树检出该分支，第二次重试前必须重验检出并停手（实际发起 ${updateRefCalls} 次 update-ref）`)
+            assert.equal(await GitShim.branchExists(repo.dir, wt.branch), true, 'M7-R3-CondDeleteReverifiesCheckoutEveryAttempt 违例：已被另一工作树检出的分支必须完整保留')
+          }
+
+          // 13d. H3：合并冲突先验代际再 merge --abort + detached 合并回指 update-ref 树杀未确认阻断 finally 强删
+          if (only === 'all' || only === '13d') {
+            // 13d-i: mergeBranchInto 冲突且合并期间脚手架被换代 → 绝不得对新树执行 merge --abort 或 finally 强删
+            {
+              const repo = await makeM7Repo('r3-h3-conflict-preabort')
+              repo.g('branch', 'agentdeck/task-cf1', 'main')
+              repo.g('checkout', '-b', 'agentdeck/src-cf1', 'main')
+              await writeFile(path.join(repo.dir, 'cf1.txt'), 'src\n')
+              repo.g('add', 'cf1.txt')
+              repo.g('commit', '-qm', 'src')
+              repo.g('checkout', 'main')
+              let capturedWt = ''
+              let abortSpawned = false
+              globalThis.__m7CpState = {
+                interceptCmd: (args) => args.includes('merge-tree') || (args.includes('merge') && (args.includes('--no-ff') || args.includes('--abort'))),
+                kills: [],
+                activeChildren: [],
+                onSpawn(child, { args }) {
+                  if (args.includes('merge-tree')) {
+                    setImmediate(() => { child.stderr.emit('data', 'error: unknown option `write-tree`\n'); if (!child.__closed) { child.__closed = true; child.emit('close', 129, null) } })
+                    return
+                  }
+                  if (args.includes('--abort')) {
+                    abortSpawned = true
+                    setImmediate(() => { if (!child.__closed) { child.__closed = true; child.emit('close', 0, null) } })
+                    return
+                  }
+                  capturedWt = args[1]
+                  const ptr = readFileSync(path.join(capturedWt, '.git'), 'utf8')
+                  const adminDir = path.resolve(capturedWt, /^gitdir:\s*(.+?)\s*$/im.exec(ptr)[1])
+                  // 模拟冲突返回前脚手架被替换为外部世代！
+                  writeFileSync(path.join(adminDir, 'agentdeck-generation'), 'foreign-conflict-gen\n')
+                  setImmediate(() => {
+                    child.stderr.emit('data', 'CONFLICT (content): Merge conflict in base.txt\nAutomatic merge failed\n')
+                    if (!child.__closed) { child.__closed = true; child.emit('close', 1, null) }
+                  })
+                }
+              }
+              let mergeRes
+              try {
+                mergeRes = await GitShim.mergeBranchInto(repo.dir, 'agentdeck/task-cf1', 'agentdeck/src-cf1')
+              } finally {
+                globalThis.__m7CpState = undefined
+              }
+              assert.equal(mergeRes.conflict, true)
+              assert.equal(abortSpawned, false, 'M7-R3-MergeConflictVerifiesGenBeforeAbort 违例：冲突返回前脚手架已换代，严禁对替换树执行 merge --abort')
+              assert.equal(existsSync(capturedWt), true, 'M7-R3-MergeConflictVerifiesGenBeforeAbort 违例：替换树目录必须完好保留')
+            }
+            // 13d-ii: mergeIntoManagedWorktreeDetached 回指 update-ref 遇 treeKillConfirmed=false → finally 严禁强删临时目录
+            {
+              const repo = await makeM7Repo('r3-h3-detached-updateref-unkill')
+              repo.g('branch', 'agentdeck/task-dt1', 'main')
+              const managed = await GitShim.createWorktreeAtBranch(repo.dir, 'r3_dt_leader', 'agentdeck/task-dt1', 't_dt_lead')
+              assert.ok(managed)
+              repo.g('checkout', '-b', 'agentdeck/src-dt1', 'main')
+              await writeFile(path.join(repo.dir, 'dt1.txt'), 'detached src\n')
+              repo.g('add', 'dt1.txt')
+              repo.g('commit', '-qm', 'detached src')
+              repo.g('checkout', 'main')
+              const FastDetachedGit = await m7Load(
+                'src/main/git.ts',
+                'git-r3-fast-detached-updateref',
+                [
+                  makeSingleFileMutator('r3-fast-updateref-timeout', 'git.ts', "const moved = await runGitWithLockRetry(repoDir, ['update-ref', `refs/heads/${branch}`, mergedHead, head], 15000, undefined, true, verifyDetachedGen)", "const moved = await runGitWithLockRetry(repoDir, ['update-ref', `refs/heads/${branch}`, mergedHead, head], 40, undefined, true, verifyDetachedGen)"),
+                  makeM7CpShimPlugin()
+                ],
+                ['child_process', 'node:child_process']
+              )
+              let capturedDetachedWt = ''
+              globalThis.__m7CpState = {
+                interceptCmd: (args) => args.includes('merge-tree') || (args.includes('update-ref') && args.includes('refs/heads/agentdeck/task-dt1')),
+                taskkillExitCode: 128,
+                taskkillDelayMs: 25,
+                parentEarlyClose: true,
+                unconfirmedKill: true,
+                kills: [],
+                activeChildren: [],
+                onBeforeGitExec(_file, args) {
+                  if (args.includes('merge') && args.includes('--no-ff') && args[1]?.includes('.agentdeck-merge-detach-')) {
+                    capturedDetachedWt = args[1]
+                  }
+                },
+                onSpawn(child, { args }) {
+                  if (args.includes('merge-tree')) {
+                    setImmediate(() => { child.stderr.emit('data', 'error: unknown option `write-tree`\n'); if (!child.__closed) { child.__closed = true; child.emit('close', 129, null) } })
+                    return
+                  }
+                  // update-ref 挂起直至 40ms 超时且 taskkill 失败返回 treeKillConfirmed=false
+                }
+              }
+              let dtRes
+              try {
+                dtRes = await FastDetachedGit.mergeIntoManagedWorktreeDetached(managed.path, 'agentdeck/src-dt1', 't_dt_lead')
+              } finally {
+                globalThis.__m7CpState = undefined
+              }
+              assert.ok(capturedDetachedWt && capturedDetachedWt.includes('.agentdeck-merge-detach-'), '前置：应进入 detached 临时 merge worktree 路径')
+              assert.equal(dtRes.ok, false)
+              assert.equal(existsSync(capturedDetachedWt), true, 'M7-R3-DetachedUpdateRefUnconfirmedKillPreservesDir 违例：detached 回指 update-ref 树杀未确认时 finally 严禁强删目录')
+              assert.ok((dtRes.cleanupWarning ?? '').includes('unconfirmed'), 'M7-R3-DetachedUpdateRefUnconfirmedKillPreservesDir 违例：必须上报树杀未确认 cleanupWarning')
+            }
+          }
+
+          // 13e. H4：调用方在两次轮询间隙（callerPollMs=60s）失活 → 落盘前同步复核 isCallerActive 必须阻止交接、零侧车写入并回滚工作树
+          if (only === 'all' || only === '13e') {
+            const repo = await makeM7Repo('r3-h4-sync-caller-inactive')
+            let callerActive = true
+            let checkoutDone = false
+            let abortDecision = null
+            globalThis.__m7CpState = {
+              kills: [],
+              activeChildren: [],
+              onBeforeGitExec(_file, args) {
+                if (args.includes('checkout') && args.includes('--progress')) checkoutDone = true
+                // 在稀疏检出完成后、finalizeCreatedWorktree 代际核验期间翻转为失活（60s 轮询远未到期！）
+                if (checkoutDone && args.includes('rev-parse') && args.includes('--git-common-dir')) {
+                  callerActive = false
+                }
+              }
+            }
+            let res
+            try {
+              res = await GitShim.createWorktree(repo.dir, 'r3_sync_inactive', 'main', 't_sync_inact', undefined, {
+                sparseDirs: ['src'],
+                onAborted: (d) => { abortDecision = d },
+                monitor: {
+                  callerPollMs: 60_000,
+                  isCallerActive: () => callerActive
+                }
+              })
+            } finally {
+              globalThis.__m7CpState = undefined
+            }
+            assert.equal(res, null, 'M7-R3-SyncCallerInactiveBlocksHandover 违例：轮询间隙内调用方失活绝不得交接成功')
+            assert.equal(abortDecision?.reasonCode, 'caller-inactive', 'M7-R3-SyncCallerInactiveBlocksHandover 违例：同步复核失活必须触发 caller-inactive 撤权')
+            assert.equal(existsSync(path.join(repo.dir, '.agentdeck-worktrees', '.metadata', 'r3_sync_inactive.json')), false, 'M7-R3-SyncCallerInactiveBlocksHandover 违例：调用方已失活严禁落盘 sidecar 元数据')
+            assert.equal(existsSync(path.join(repo.dir, '.agentdeck-worktrees', 'r3_sync_inactive')), false, '本人已验代际工作树应随同步撤权干净回滚')
+          }
+
+          // 13f. Medium：completeBackgroundWait 传匹配 runId 但省略 since、且任务无 backgroundWait 快照时，skip 与省略 action 均必须拒收（零后端逃生舱调用）
+          if (only === 'all' || only === '13f') {
+            const dir = path.join(temp, `m7-13f-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`)
+            await mkdir(dir, { recursive: true })
+            const store = new TaskStore(dir, { recoverRunning: false })
+            const bgStore = new bgStoreMod.BackgroundTaskStore(dir)
+            let escapeCalls = 0
+            let finishTurn
+            const backend = {
+              id: 'zcode', label: 'zcode', supportsResume: true,
+              async probe() { return { ok: true, detail: '' } },
+              async start({ events: raw, turn }) {
+                finishTurn = () => {
+                  raw.onEvent({ ts: Date.now(), kind: 'final', text: 'OK' }, turn)
+                  raw.onTurnEnd({ ok: true, response: 'OK' }, turn)
+                }
+                return {
+                  sessionId: 'sess_13f', turnScoped: true,
+                  async send() {}, async stop() {}, async close() {},
+                  async completeBackgroundWait() { escapeCalls++; return { ok: true } }
+                }
+              }
+            }
+            const runner = new RunnerCtor(store, new Map([['zcode', backend]]), () => ({ concurrency: 1, mode: 'yolo', notify: false }), undefined, { backgroundTaskStore: bgStore })
+            try {
+              const tRun = store.create({ title: 'no-wait-13f', prompt: 'p', workdir: dir, backend: 'zcode' })
+              runner.enqueue(tRun)
+              await waitUntil('13f running', () => !!finishTurn && !!runner.kernel.sessionOf(tRun.id) && store.get(tRun.id)?.status === 'running' && !!store.get(tRun.id)?.runId)
+              const cur = store.get(tRun.id)
+              assert.equal(cur.backgroundWait, undefined, '前置：运行中任务此时无 backgroundWait 快照')
+              const skipNoWait = await runner.completeBackgroundWait(tRun.id, { action: 'skip', runId: cur.runId })
+              assert.equal(skipNoWait.ok, false, 'M7-R3-MissingWaitRejectsGuardedCall 违例：无等待快照时带匹配 runId 的 skip 必须拒收')
+              const omitNoWait = await runner.completeBackgroundWait(tRun.id, { runId: cur.runId })
+              assert.equal(omitNoWait.ok, false, 'M7-R3-MissingWaitRejectsGuardedCall 违例：无等待快照时带匹配 runId 且省略 action 必须拒收')
+              assert.equal(escapeCalls, 0, 'M7-R3-MissingWaitRejectsGuardedCall 违例：无等待快照拒收时绝不得触达后端逃生舱')
+              finishTurn()
+              await waitUntil('13f done', () => store.get(tRun.id)?.status === 'done')
+            } finally {
+              await runner.shutdown()
+              bgStore.dispose()
+            }
+          }
+        }
+
+        // 14. 红队四审（Astra大人 cns_mxqtk9bl_f1584f）全生命周期收口回归（14a–14e）：
+        // 14a: B1 真实 ChildSpawner holding 撤销（绑定失败 + 绑定后领队失活）保并发提交 B + 阶段 4 审计；
+        // 14b: B2 死亡复用池启动清扫保同名重建分支 + M1 inspectWorktrees 残留注册统一口径；
+        // 14c: H1 池取用原地换代保 G2（零 clean/覆写）+ 失败 switch -c 保同树未提交哨兵；
+        // 14d: H2 合并冲突 abort 重试换代零二次调用 + removeWorktreeDir 重试换代零二次调用 + legacy 缺 generationId 拒写；
+        // 14e: H3 真实 ChildSpawner 回放失败并发推进保提交 B + M2 isCallerActive() 抛异常 fail-closed 拒交接。
+        async function runM7RedTeamR4FinalSignoffSuite(
+          GitShim = m7GitShimMod,
+          MonMod = m7MonitorMod,
+          RunnerCtor = m7RunnerShimMod.TaskRunner,
+          only = 'all'
+        ) {
+          // 14a. B1：真实 ChildSpawner holding 撤销（绑定失败 & 绑定后领队失活）均须保留并发推进提交 B 并落阶段 4 清理审计
+          if (only === 'all' || only === '14a') {
+            const runHoldingScenario = async (mode) => {
+              const repo = await makeM7Repo(`r4-b1-holding-${mode}`)
+              const dir = await mkdtemp(path.join(temp, `r4-b1-store-${mode}-`))
+              const store = new TaskStore(dir)
+              const workerAgent = { id: 'ag_w14a', name: 'R4Worker', backend: 'fake', role: 'dev', sharedWorkspace: false }
+              const leaderAgent = { id: 'ag_l14a', name: 'R4Leader', backend: 'fake', role: 'lead', subordinates: ['ag_w14a'] }
+              let leaderFinish
+              let leaderReady
+              const readyP = new Promise((r) => { leaderReady = r })
+              const backend = {
+                id: 'fake', label: 'fake', supportsResume: false,
+                async start(input) {
+                  if (input.taskId === leader.id) {
+                    leaderReady()
+                    const done = new Promise((r) => { leaderFinish = r })
+                    return { stop: () => leaderFinish?.({ ok: false, response: '', error: 'stopped' }), done }
+                  }
+                  return { stop: () => {}, done: Promise.resolve({ ok: true, response: 'ok' }) }
+                }
+              }
+              const runner = new RunnerCtor(store, new Map([['fake', backend]]), () => ({
+                concurrency: 2, mode: 'yolo', notify: false, workerConcurrency: 2, turnIdleTimeoutMs: 60_000
+              }), () => {})
+              runner.attachTeam(() => [leaderAgent, workerAgent])
+              const leader = store.create({ title: `leader-14a-${mode}`, prompt: 'p', workdir: repo.dir, backend: 'fake', agentId: leaderAgent.id })
+              runner.enqueue(leader)
+              await readyP
+              const runId = store.get(leader.id).runId
+              assert.ok(runId)
+
+              let capturedChild = null
+              let commitB = ''
+              let injectedB = false
+              const realCreate = store.create.bind(store)
+              store.create = (input) => {
+                const created = realCreate(input)
+                if (created.parentTaskId === leader.id && created.worktree) {
+                  capturedChild = created
+                  // 在 holding 建单登记完成、进入 setWorktreeOwner 之前把子分支推进到并发新提交 B！
+                  if (!injectedB) {
+                    injectedB = true
+                    writeFileSync(path.join(created.workdir, `concurrent-b-${mode}.txt`), `precious B (${mode})\n`)
+                    execFileSync('git', ['-C', created.workdir, 'add', `concurrent-b-${mode}.txt`], { stdio: 'ignore', windowsHide: true })
+                    execFileSync('git', ['-C', created.workdir, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', `concurrent B ${mode}`], { stdio: 'ignore', windowsHide: true })
+                    commitB = execFileSync('git', ['-C', created.workdir, 'rev-parse', 'HEAD'], { encoding: 'utf8', windowsHide: true }).trim()
+                    if (mode === 'bind-fail') {
+                      // 篡改 sidecar owner 为其他占位让 setWorktreeOwner 失败，
+                      // 随后在 closeSpawnedChild 条件撤销前恢复 leader.id 以便 reclaimWorktree 目录+owner+gen 全通过，直考 expectedBranchTipSha！
+                      const metaPath = path.join(repo.dir, '.agentdeck-worktrees', '.metadata', `${path.basename(created.workdir)}.json`)
+                      const origMeta = JSON.parse(readFileSync(metaPath, 'utf8'))
+                      writeFileSync(metaPath, JSON.stringify({ ...origMeta, ownerTaskId: 'transient_bind_blocker' }))
+                      const realUpdateIf = store.updateIf.bind(store)
+                      store.updateIf = (...uArgs) => {
+                        writeFileSync(metaPath, JSON.stringify(origMeta))
+                        store.updateIf = realUpdateIf
+                        return realUpdateIf(...uArgs)
+                      }
+                    } else {
+                      // bind-then-inactive：setWorktreeOwner 绑定 child.id 成功后，在紧随其后的 active()（store.matches）瞬间撤销领队！
+                      const realMatches = store.matches.bind(store)
+                      let armed = false
+                      store.matches = (id, cond) => {
+                        if (!armed && id === leader.id) {
+                          const metaPath = path.join(repo.dir, '.agentdeck-worktrees', '.metadata', `${path.basename(created.workdir)}.json`)
+                          const curMeta = JSON.parse(readFileSync(metaPath, 'utf8'))
+                          if (curMeta.ownerTaskId === created.id) {
+                            armed = true
+                            store.update(leader.id, { status: 'cancelled', endedAt: Date.now() })
+                          }
+                        }
+                        return realMatches(id, cond)
+                      }
+                    }
+                  }
+                }
+                return created
+              }
+
+              let spawned
+              try {
+                spawned = await runner.spawnDelegateChild(leader.id, { to: 'R4Worker', prompt: `do ${mode}` }, runId)
+              } finally {
+                leaderFinish?.({ ok: true, response: 'done' })
+                await runner.shutdown()
+              }
+              assert.equal(spawned, null, `M7-R4-HoldingRevokePreservesConcurrentB 违例：${mode} 路径必须收口拒单返回 null`)
+              assert.ok(capturedChild && commitB, `前置：${mode} 必须已建 holding 子单并注入并发提交 B`)
+              const childAfter = store.get(capturedChild.id)
+              assert.equal(childAfter?.status, 'cancelled', `${mode}：holding 子单必须条件撤销为 cancelled`)
+              assert.equal(await GitShim.branchExists(repo.dir, capturedChild.worktree.branch), true, `M7-R4-HoldingRevokePreservesConcurrentB 违例（${mode}）：holding 撤销回收绝不得无条件删掉已被并发推进到 B 的分支`)
+              assert.equal(repo.g('rev-parse', capturedChild.worktree.branch), commitB, `M7-R4-HoldingRevokePreservesConcurrentB 违例（${mode}）：并发新提交 B 必须完好保留`)
+              const monEvents = store.readEvents(leader.id).filter((e) => e.kind === 'monitor' && e.data?.monitorKind === 'worktree-build')
+              const cleanupAudit = monEvents.filter((e) => String(e.data?.monitorId ?? '').includes(':cleanup:'))
+              assert.equal(cleanupAudit.some((e) => e.data?.phase === 'changed') && cleanupAudit.some((e) => e.data?.phase === 'ended'), true, `M7-R4-HoldingRevokePreservesConcurrentB 违例（${mode}）：closeSpawnedChild 必须发出独立关联阶段 4 清理审计 changed→ended`)
+            }
+            await runHoldingScenario('bind-fail')
+            await runHoldingScenario('bind-inactive')
+          }
+
+          // 14b. B2（死亡复用池清扫保同名重建分支）+ M1（inspectWorktrees 旧 removed 侧车残留注册不标 reclaimable:true）
+          if (only === 'all' || only === '14b') {
+            // 14b-i: B2 死亡池清扫
+            {
+              const repo = await makeM7Repo('r4-b2-dead-pool')
+              GitShim.clearWorktreePool()
+              const wt = await GitShim.createWorktree(repo.dir, 'r4_dp_c1', 'main', 't_r4_dp')
+              assert.ok(wt)
+              const repooled = await GitShim.reclaimWorktree(wt.path, { repool: true, expectedOwnerTaskId: 't_r4_dp', expectedGenerationId: wt.metadata.generationId })
+              assert.equal(repooled.status, 'pooled')
+              repo.g('branch', '-D', wt.branch)
+              repo.g('checkout', '-b', wt.branch)
+              writeFileSync(path.join(repo.dir, 'reborn-pool-branch.txt'), 'recreated B\n')
+              repo.g('add', 'reborn-pool-branch.txt')
+              repo.g('commit', '-qm', 'reborn commit B')
+              const tipB = repo.g('rev-parse', wt.branch)
+              repo.g('checkout', 'main')
+              GitShim.clearWorktreePool()
+              const metaFile = path.join(repo.dir, '.agentdeck-worktrees', '.metadata', 'r4_dp_c1.json')
+              const meta = JSON.parse(readFileSync(metaFile, 'utf8'))
+              writeFileSync(metaFile, JSON.stringify({ ...meta, poolProcess: { ...meta.poolProcess, pid: 2147483647 } }))
+              const swept = await GitShim.pruneWorktrees(repo.dir, () => false, { maxAgeMs: 0 })
+              assert.equal(swept.removed.includes('r4_dp_c1'), true, '前置：死亡池目录应正常回收')
+              assert.equal(existsSync(wt.path), false)
+              assert.equal(await GitShim.branchExists(repo.dir, wt.branch), true, 'M7-R4-DeadPoolSweepPreservesRecreatedBranch 违例：死亡复用池启动清扫绝不得删除已分离并同名重建的分支')
+              assert.equal(repo.g('rev-parse', wt.branch), tipB, 'M7-R4-DeadPoolSweepPreservesRecreatedBranch 违例：同名重建分支提交 B 必须完好保留')
+            }
+            // 14b-ii: M1 inspectWorktrees 与 pruneWorktrees 对旧 removed 侧车残留 Git 注册口径统一
+            {
+              const repo = await makeM7Repo('r4-m1-inspect-removed-reg')
+              const wt = await GitShim.createWorktree(repo.dir, 'r4_m1_c1', 'main', 't_r4_m1')
+              assert.ok(wt)
+              // 删目录但保留 .git/worktrees/r4_m1_c1 注册，同时把 sidecar 标为 removed
+              rmSync(wt.path, { recursive: true, force: true })
+              const metaFile = path.join(repo.dir, '.agentdeck-worktrees', '.metadata', 'r4_m1_c1.json')
+              const meta = JSON.parse(readFileSync(metaFile, 'utf8'))
+              writeFileSync(metaFile, JSON.stringify({ ...meta, cleanupStatus: 'removed', cleanedAt: Date.now() - 60_000 }))
+              const inspectedWithBranch = await GitShim.inspectWorktrees(repo.dir, [], { maxAgeMs: 0 })
+              const itemWithBranch = inspectedWithBranch.find((i) => i.name === 'r4_m1_c1')
+              assert.ok(itemWithBranch, 'M7-R4-InspectRemovedResidualRegNotReclaimable 违例：残留注册条目必须可见上报')
+              assert.equal(itemWithBranch.reclaimable, false, 'M7-R4-InspectRemovedResidualRegNotReclaimable 违例：旧 removed 侧车带残留注册绝不得标 reclaimable:true')
+              assert.equal(itemWithBranch.kind, 'failed', 'M7-R4-InspectRemovedResidualRegNotReclaimable 违例：残留注册应以 failed 单独报告')
+              repo.g('update-ref', '-d', `refs/heads/${wt.branch}`)
+              const inspectedNoBranch = await GitShim.inspectWorktrees(repo.dir, [], { maxAgeMs: 0 })
+              const itemNoBranch = inspectedNoBranch.find((i) => i.name === 'r4_m1_c1')
+              assert.ok(itemNoBranch && itemNoBranch.kind === 'failed' && itemNoBranch.reclaimable === false, 'M7-R4-InspectRemovedResidualRegNotReclaimable 违例：目录与分支均已消失但残留注册时 inspect 也必须报 failed 且 reclaimable:false')
+            }
+          }
+
+          // 14c. H1：池取用原地换代保 G2（零 clean / 零覆写 sidecar）+ 失败 switch -c 保未提交哨兵
+          if (only === 'all' || only === '14c') {
+            // 14c-i: 入池后同路径被 G2 原地替换，新树含未跟踪珍贵文件 → 取池必须凭内存 generationId 拒用，绝不对 G2 执行 clean -ffdx 或覆写 sidecar
+            {
+              const repo = await makeM7Repo('r4-h1-pool-inplace-g2')
+              GitShim.clearWorktreePool()
+              const g1 = await GitShim.createWorktree(repo.dir, 'r4_g1_c1', 'main', 't_r4_g1')
+              assert.ok(g1)
+              const repooled = await GitShim.reclaimWorktree(g1.path, { repool: true, expectedOwnerTaskId: 't_r4_g1', expectedGenerationId: g1.metadata.generationId })
+              assert.equal(repooled.status, 'pooled')
+              // 原地把 g1.path 替换为全新 G2 工作树（保留池内存里指向 g1.path 的旧 entry！）
+              repo.g('worktree', 'remove', '--force', g1.path)
+              repo.g('worktree', 'add', '-b', 'agentdeck/r4_foreign_g2', g1.path, 'main')
+              const g2AdminDir = path.join(repo.dir, '.git', 'worktrees', 'r4_g1_c1')
+              const g2GenId = 'gen-r4-foreign-g2-replacement'
+              writeFileSync(path.join(g2AdminDir, 'agentdeck-generation'), `${g2GenId}\n`)
+              const g2Meta = {
+                ownerTaskId: 'foreign_owner_g2',
+                generationId: g2GenId,
+                repoDir: repo.dir,
+                path: g1.path,
+                branch: 'agentdeck/r4_foreign_g2',
+                baseSha: repo.g('rev-parse', 'main'),
+                createdAt: Date.now(),
+                cleanupStatus: 'active'
+              }
+              const metaFile = path.join(repo.dir, '.agentdeck-worktrees', '.metadata', 'r4_g1_c1.json')
+              writeFileSync(metaFile, JSON.stringify(g2Meta))
+              const preciousFile = path.join(g1.path, 'g2-untracked-precious.txt')
+              writeFileSync(preciousFile, 'G2 untracked precious work\n')
+              const taken = await GitShim.createWorktree(repo.dir, 'r4_new_caller', 'main', 't_r4_new')
+              assert.ok(taken && taken.pooled !== true, 'M7-R4-PoolInPlaceReplacePreservesG2 违例：原地换代池条目必须拒用并回落新路径全量建树')
+              assert.equal(existsSync(preciousFile), true, 'M7-R4-PoolInPlaceReplacePreservesG2 违例：绝不得对原地换代后的 G2 工作树执行 clean -ffdx 清除未跟踪文件')
+              const metaAfter = JSON.parse(readFileSync(metaFile, 'utf8'))
+              assert.equal(metaAfter.ownerTaskId, 'foreign_owner_g2', 'M7-R4-PoolInPlaceReplacePreservesG2 违例：绝不得覆写 G2 的 owner sidecar')
+              assert.equal(metaAfter.cleanupStatus, 'active', 'M7-R4-PoolInPlaceReplacePreservesG2 违例：绝不得把 G2 的 sidecar 改标 failed')
+              assert.equal(metaAfter.generationId, g2GenId)
+              GitShim.clearWorktreePool()
+            }
+            // 14c-ii: 失败 switch -c 时热树已附着并发分支并写入未提交哨兵 → 严禁 force 逐出删目录
+            {
+              const repo = await makeM7Repo('r4-h1-failed-switch-sentinel')
+              GitShim.clearWorktreePool()
+              const seed = await GitShim.createWorktree(repo.dir, 'r4_sw_seed', 'main', 't_r4_sw')
+              assert.ok(seed)
+              const baseSha = repo.g('rev-parse', 'main')
+              await GitShim.reclaimWorktree(seed.path, { repool: true, expectedOwnerTaskId: 't_r4_sw', expectedGenerationId: seed.metadata.generationId })
+              const targetBranch = 'agentdeck/r4_sw_race'
+              const sentinelPath = path.join(seed.path, 'uncommitted-sentinel.txt')
+              let injected = false
+              globalThis.__m7CpState = {
+                interceptCmd: (args) => args.includes('switch') && args.includes('-c') && args.includes(targetBranch),
+                kills: [],
+                activeChildren: [],
+                onSpawn(child) {
+                  if (!injected) {
+                    injected = true
+                    execFileSync('git', ['-C', seed.path, 'switch', '-c', targetBranch, baseSha], { stdio: 'ignore', windowsHide: true })
+                    writeFileSync(sentinelPath, 'precious uncommitted sentinel\n')
+                  }
+                  setImmediate(() => {
+                    child.stderr.emit('data', `fatal: a branch named '${targetBranch}' already exists\n`)
+                    if (!child.__closed) { child.__closed = true; child.emit('close', 128, null) }
+                  })
+                }
+              }
+              let res
+              try {
+                res = await GitShim.createWorktree(repo.dir, 'r4_sw_race', 'main', 't_r4_sw2')
+              } finally {
+                globalThis.__m7CpState = undefined
+              }
+              assert.equal(res, null)
+              assert.equal(existsSync(seed.path), true, 'M7-R4-PoolFailedSwitchPreservesSentinel 违例：失败 switch 后热树已附着并发分支，严禁 force 逐出强删目录')
+              assert.equal(existsSync(sentinelPath), true, 'M7-R4-PoolFailedSwitchPreservesSentinel 违例：热树内未提交哨兵文件必须完整保留')
+              assert.equal(readFileSync(sentinelPath, 'utf8'), 'precious uncommitted sentinel\n')
+              assert.equal(await GitShim.branchExists(repo.dir, targetBranch), true)
+              GitShim.clearWorktreePool()
+            }
+          }
+
+          // 14d. H2：合并写重试（merge --abort）与 removeWorktreeDir 重试退避期间换代 → 零二次破坏性 Git 调用 + legacy 缺 generationId 拒写
+          if (only === 'all' || only === '14d') {
+            // 14d-i: mergeBranchInto 冲突后首次 merge --abort 撞 index.lock，退避期间换代 G2 → 第二次 abort 调用必须为零
+            {
+              const repo = await makeM7Repo('r4-h2-abort-retry-gen')
+              repo.g('branch', 'agentdeck/task-r4ab', 'main')
+              repo.g('checkout', '-b', 'agentdeck/src-r4ab', 'main')
+              await writeFile(path.join(repo.dir, 'base.txt'), 'src conflict r4\n')
+              repo.g('add', 'base.txt')
+              repo.g('commit', '-qm', 'src conflict r4')
+              repo.g('checkout', 'agentdeck/task-r4ab')
+              await writeFile(path.join(repo.dir, 'base.txt'), 'target conflict r4\n')
+              repo.g('add', 'base.txt')
+              repo.g('commit', '-qm', 'target conflict r4')
+              repo.g('checkout', 'main')
+              let abortSpawns = 0
+              let capturedWt = ''
+              globalThis.__m7CpState = {
+                interceptCmd: (args) => args.includes('merge-tree') || (args.includes('merge') && args.includes('--abort')),
+                kills: [],
+                activeChildren: [],
+                onBeforeGitExec(_file, args) {
+                  if (args.includes('merge') && args.includes('--no-ff') && args[1]?.includes('.agentdeck-merge-')) capturedWt = args[1]
+                },
+                onSpawn(child, { args }) {
+                  if (args.includes('merge-tree')) {
+                    setImmediate(() => { child.stderr.emit('data', 'error: unknown option `write-tree`\n'); if (!child.__closed) { child.__closed = true; child.emit('close', 129, null) } })
+                    return
+                  }
+                  abortSpawns++
+                  if (abortSpawns === 1 && capturedWt) {
+                    // 首次 abort 撞锁，并在退避期间把脚手架换代为 G2！
+                    const ptr = readFileSync(path.join(capturedWt, '.git'), 'utf8')
+                    const m = /^gitdir:\s*(.+?)\s*$/im.exec(ptr)
+                    if (m) writeFileSync(path.resolve(capturedWt, m[1], 'agentdeck-generation'), 'replaced-g2-during-abort-backoff\n')
+                    setImmediate(() => {
+                      child.stderr.emit('data', 'fatal: Unable to create index.lock: File exists\n')
+                      if (!child.__closed) { child.__closed = true; child.emit('close', 128, null) }
+                    })
+                  } else {
+                    setImmediate(() => { if (!child.__closed) { child.__closed = true; child.emit('close', 0, null) } })
+                  }
+                }
+              }
+              let mergeRes
+              try {
+                mergeRes = await GitShim.mergeBranchInto(repo.dir, 'agentdeck/task-r4ab', 'agentdeck/src-r4ab')
+              } finally {
+                globalThis.__m7CpState = undefined
+              }
+              assert.equal(mergeRes.conflict, true)
+              assert.equal(abortSpawns, 1, `M7-R4-RetryReverifiesGenBeforeAttempt 违例：merge --abort 首次撞锁后退避期间已换代，绝不得发起第二次 abort（实际 ${abortSpawns} 次）`)
+              assert.equal(existsSync(capturedWt), true, 'M7-R4-RetryReverifiesGenBeforeAttempt 违例：换代后的目录必须完好保留')
+            }
+            // 14d-ii: removeWorktreeDir 首次撞锁，退避期间换代 G2 → 绝不得发起第二次 worktree remove
+            {
+              const repo = await makeM7Repo('r4-h2-rm-retry-gen')
+              const wt = await GitShim.createWorktree(repo.dir, 'r4_rm_g1', 'main', 't_r4_rm')
+              assert.ok(wt)
+              let rmSpawns = 0
+              globalThis.__m7CpState = {
+                interceptCmd: (args) => args.includes('worktree') && args.includes('remove'),
+                kills: [],
+                activeChildren: [],
+                onSpawn(child) {
+                  rmSpawns++
+                  if (rmSpawns === 1) {
+                    const ptr = readFileSync(path.join(wt.path, '.git'), 'utf8')
+                    const m = /^gitdir:\s*(.+?)\s*$/im.exec(ptr)
+                    if (m) writeFileSync(path.resolve(wt.path, m[1], 'agentdeck-generation'), 'replaced-g2-during-rm-backoff\n')
+                    setImmediate(() => {
+                      child.stderr.emit('data', 'fatal: Unable to create index.lock: File exists\n')
+                      if (!child.__closed) { child.__closed = true; child.emit('close', 128, null) }
+                    })
+                  } else {
+                    setImmediate(() => { if (!child.__closed) { child.__closed = true; child.emit('close', 0, null) } })
+                  }
+                }
+              }
+              let rec
+              try {
+                rec = await GitShim.reclaimWorktree(wt.path, { force: true, deleteBranch: true, expectedOwnerTaskId: 't_r4_rm', expectedGenerationId: wt.metadata.generationId })
+              } finally {
+                globalThis.__m7CpState = undefined
+              }
+              assert.equal(rec.ok, false)
+              assert.equal(rec.status, 'retained')
+              assert.equal(rmSpawns, 1, `M7-R4-RetryReverifiesGenBeforeAttempt 违例：removeWorktreeDir 退避期间已换代，绝不得发起第二次 worktree remove（实际 ${rmSpawns} 次）`)
+              assert.equal(existsSync(wt.path), true, 'M7-R4-RetryReverifiesGenBeforeAttempt 违例：换代后的目录必须完整保留')
+            }
+            // 14d-iii: mergeIntoManagedWorktree 对缺 generationId 的 legacy 元数据必须 fail-closed 拒写（零 merge / abort spawn）
+            {
+              const repo = await makeM7Repo('r4-h2-legacy-managed-merge')
+              repo.g('branch', 'agentdeck/task-r4leg', 'main')
+              const managed = await GitShim.createWorktreeAtBranch(repo.dir, 'r4_leg_wt', 'agentdeck/task-r4leg', 't_r4_leg')
+              assert.ok(managed)
+              repo.g('checkout', '-b', 'agentdeck/src-r4leg', 'main')
+              await writeFile(path.join(repo.dir, 'leg.txt'), 'legacy src\n')
+              repo.g('add', 'leg.txt')
+              repo.g('commit', '-qm', 'legacy src')
+              repo.g('checkout', 'main')
+              const metaFile = path.join(repo.dir, '.agentdeck-worktrees', '.metadata', 'r4_leg_wt.json')
+              const meta = JSON.parse(readFileSync(metaFile, 'utf8'))
+              writeFileSync(metaFile, JSON.stringify({ ...meta, generationId: '' }))
+              let mergeSpawns = 0
+              globalThis.__m7CpState = {
+                kills: [],
+                activeChildren: [],
+                onBeforeGitExec(_file, args) { if (args.includes('merge')) mergeSpawns++ }
+              }
+              let res
+              try {
+                res = await GitShim.mergeIntoManagedWorktree(managed.path, 'agentdeck/src-r4leg', 't_r4_leg')
+              } finally {
+                globalThis.__m7CpState = undefined
+              }
+              assert.equal(res.ok, false, 'M7-R4-ManagedMergeBlocksLegacyMissingGen 违例：缺 generationId 的 legacy 元数据绝不得放行就地合并或冲突 abort')
+              assert.equal(mergeSpawns, 0, 'M7-R4-ManagedMergeBlocksLegacyMissingGen 违例：缺 generationId 时 merge 调用次数必须为零')
+              assert.ok((res.cleanupWarning ?? res.message).includes('generation'), 'M7-R4-ManagedMergeBlocksLegacyMissingGen 违例：必须明示缺少 generation identity')
+            }
+          }
+
+          // 14e. H3（真实 ChildSpawner 基线回放失败并发推进保提交 B）+ M2（isCallerActive() 抛异常 fail-closed 拒交接）
+          if (only === 'all' || only === '14e') {
+            // 14e-i: H3 真实 ChildSpawner + replayLeaderBaseline：回放提交 R 落地后并发方推进提交 B，随后状态核验失败 → 回滚绝不 reset 覆盖 B，ChildSpawner 绝不删 B
+            {
+              const repo = await makeM7Repo('r4-h3-replay-concurrent-b')
+              // 给领队工作区制造未提交改动，触发真实基线回放
+              writeFileSync(path.join(repo.dir, 'leader-uncommitted.txt'), 'leader dirty delta\n')
+              const dir = await mkdtemp(path.join(temp, 'r4-h3-store-'))
+              const store = new TaskStore(dir)
+              const workerAgent = { id: 'ag_w14e', name: 'R4ReplayW', backend: 'fake', role: 'dev', sharedWorkspace: false }
+              const leaderAgent = { id: 'ag_l14e', name: 'R4ReplayL', backend: 'fake', role: 'lead', subordinates: ['ag_w14e'] }
+              let leaderFinish
+              let leaderReady
+              const readyP = new Promise((r) => { leaderReady = r })
+              const backend = {
+                id: 'fake', label: 'fake', supportsResume: false,
+                async start(input) {
+                  if (input.taskId === leader.id) {
+                    leaderReady()
+                    const done = new Promise((r) => { leaderFinish = r })
+                    return { stop: () => leaderFinish?.({ ok: false, response: '', error: 'stopped' }), done }
+                  }
+                  return { stop: () => {}, done: Promise.resolve({ ok: true, response: 'ok' }) }
+                }
+              }
+              const runner = new RunnerCtor(store, new Map([['fake', backend]]), () => ({
+                concurrency: 2, mode: 'yolo', notify: false, workerConcurrency: 2, turnIdleTimeoutMs: 60_000
+              }), () => {})
+              runner.attachTeam(() => [leaderAgent, workerAgent])
+              const leader = store.create({ title: 'leader-14e', prompt: 'p', workdir: repo.dir, backend: 'fake', agentId: leaderAgent.id })
+              runner.enqueue(leader)
+              await readyP
+              const runId = store.get(leader.id).runId
+              assert.ok(runId)
+              const expectedBranch = `agentdeck/${leader.id}_c1`
+              const expectedWtPath = path.join(repo.dir, '.agentdeck-worktrees', `${leader.id}_c1`)
+              let sawReplayAdvance = false
+              let commitB = ''
+              globalThis.__m7CpState = {
+                kills: [],
+                activeChildren: [],
+                onBeforeGitExec(_file, args) {
+                  if (args.includes('update-ref') && args.includes(`refs/heads/${expectedBranch}`)) {
+                    sawReplayAdvance = true
+                    return
+                  }
+                  if (sawReplayAdvance && !commitB && args.includes('status') && args.includes('--porcelain') && !args.includes('--untracked-files=all') && args[1]?.includes(`${leader.id}_c1`)) {
+                    // 在回放推进到 R 后、真实 status --porcelain 执行前注入并发新提交 B 并留脏文件触发 status 不自洽 → rollbackChildReplay！
+                    writeFileSync(path.join(expectedWtPath, 'concurrent-after-replay-b.txt'), 'precious B after replay\n')
+                    execFileSync('git', ['-C', expectedWtPath, 'add', 'concurrent-after-replay-b.txt'], { stdio: 'ignore', windowsHide: true })
+                    execFileSync('git', ['-C', expectedWtPath, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'concurrent commit B after replay'], { stdio: 'ignore', windowsHide: true })
+                    commitB = execFileSync('git', ['-C', expectedWtPath, 'rev-parse', 'HEAD'], { encoding: 'utf8', windowsHide: true }).trim()
+                    writeFileSync(path.join(expectedWtPath, 'dirty-trigger-status.txt'), 'uncommitted trigger for replay status check\n')
+                  }
+                }
+              }
+              let spawned
+              try {
+                spawned = await runner.spawnDelegateChild(leader.id, { to: 'R4ReplayW', prompt: 'replay work' }, runId)
+              } finally {
+                globalThis.__m7CpState = undefined
+                leaderFinish?.({ ok: true, response: 'done' })
+                await runner.shutdown()
+              }
+              assert.equal(spawned, null, '前置：回放状态核验失败必须拒建单')
+              assert.ok(commitB, '前置：必须已在回放后注入真实并发提交 B')
+              assert.equal(await GitShim.branchExists(repo.dir, expectedBranch), true, 'M7-R4-ReplayRollbackPreservesConcurrentB 违例：回放失败回滚与下游回收绝不得删除已推进到 B 的分支')
+              assert.equal(repo.g('rev-parse', expectedBranch), commitB, 'M7-R4-ReplayRollbackPreservesConcurrentB 违例：回放回滚绝不得 reset --hard 覆盖并发新提交 B')
+              assert.equal(existsSync(path.join(expectedWtPath, 'concurrent-after-replay-b.txt')), true, 'M7-R4-ReplayRollbackPreservesConcurrentB 违例：并发提交 B 的工作树现场必须完好保留')
+            }
+            // 14e-ii: M2 isCallerActive() 抛异常 → fail-closed 经唯一 manager 撤权拒交接、零侧车写入
+            {
+              const repo = await makeM7Repo('r4-m2-caller-probe-throw')
+              let shouldThrow = false
+              let checkoutDone = false
+              let abortDecision = null
+              globalThis.__m7CpState = {
+                kills: [],
+                activeChildren: [],
+                onBeforeGitExec(_file, args) {
+                  if (args.includes('checkout') && args.includes('--progress')) checkoutDone = true
+                  if (checkoutDone && args.includes('rev-parse') && args.includes('--git-common-dir')) {
+                    shouldThrow = true
+                  }
+                }
+              }
+              let res
+              try {
+                res = await GitShim.createWorktree(repo.dir, 'r4_m2_throw', 'main', 't_r4_m2', undefined, {
+                  sparseDirs: ['src'],
+                  onAborted: (d) => { abortDecision = d },
+                  monitor: {
+                    callerPollMs: 60_000,
+                    isCallerActive: () => {
+                      if (shouldThrow) throw new Error('store temporarily unavailable')
+                      return true
+                    }
+                  }
+                })
+              } finally {
+                globalThis.__m7CpState = undefined
+              }
+              assert.equal(res, null, 'M7-R4-CallerProbeThrowFailClosed 违例：isCallerActive() 抛异常无法证明活性时绝不得放行交接成功')
+              assert.equal(abortDecision?.reasonCode, 'caller-inactive', 'M7-R4-CallerProbeThrowFailClosed 违例：活性探针异常必须经 manager 走 caller-inactive 撤权')
+              assert.equal(existsSync(path.join(repo.dir, '.agentdeck-worktrees', '.metadata', 'r4_m2_throw.json')), false, 'M7-R4-CallerProbeThrowFailClosed 违例：探针异常拒交接时严禁落盘 sidecar 元数据')
+            }
+          }
+
+          // 14f. R5 B1：回放前同 SHA 异分支切换 Y（覆盖未改 sidecar 与篡改 sidecar 双场景）→ Y 必须保持原基线 A，严禁写入回放提交且稀疏零写入
+          if (only === 'all' || only === '14f') {
+            const runForeignBranchSwitchCase = async (tamperSidecar) => {
+              const repo = await makeM7Repo(`r5-b1-switch-${tamperSidecar ? 'tamper' : 'plain'}`)
+              const baseSha = repo.g('rev-parse', 'main')
+              const foreignBranch = `agentdeck/foreign_y_${tamperSidecar ? 't' : 'p'}`
+              repo.g('branch', foreignBranch, baseSha)
+              writeFileSync(path.join(repo.dir, 'leader-dirty-14f.txt'), 'leader uncommitted delta for 14f\n')
+              const dir = await mkdtemp(path.join(temp, `r5-b1-store-${tamperSidecar ? 't' : 'p'}-`))
+              const store = new TaskStore(dir)
+              const workerAgent = { id: 'ag_w14f', name: 'R5ReplayW', backend: 'fake', role: 'dev', sharedWorkspace: false }
+              const leaderAgent = { id: 'ag_l14f', name: 'R5ReplayL', backend: 'fake', role: 'lead', subordinates: ['ag_w14f'] }
+              let leaderFinish
+              let leaderReady
+              const readyP = new Promise((r) => { leaderReady = r })
+              const backend = {
+                id: 'fake', label: 'fake', supportsResume: false,
+                async start(input) {
+                  if (input.taskId === leader.id) {
+                    leaderReady()
+                    const done = new Promise((r) => { leaderFinish = r })
+                    return { stop: () => leaderFinish?.({ ok: false, response: '', error: 'stopped' }), done }
+                  }
+                  return { stop: () => {}, done: Promise.resolve({ ok: true, response: 'ok' }) }
+                }
+              }
+              const runner = new RunnerCtor(store, new Map([['fake', backend]]), () => ({
+                concurrency: 2, mode: 'yolo', notify: false, workerConcurrency: 2, turnIdleTimeoutMs: 60_000
+              }), () => {})
+              runner.attachTeam(() => [leaderAgent, workerAgent])
+              const leader = store.create({ title: `leader-14f-${tamperSidecar}`, prompt: 'p', workdir: repo.dir, backend: 'fake', agentId: leaderAgent.id })
+              runner.enqueue(leader)
+              await readyP
+              const runId = store.get(leader.id).runId
+              const wtName = `${leader.id}_c1`
+              const expectedWtPath = path.join(repo.dir, '.agentdeck-worktrees', wtName)
+              const metaFile = path.join(repo.dir, '.agentdeck-worktrees', '.metadata', `${wtName}.json`)
+              let switchedToY = false
+              let sparseWriteAfterSwitch = false
+              globalThis.__m7CpState = {
+                kills: [],
+                activeChildren: [],
+                onBeforeGitExec(_file, args) {
+                  if (switchedToY && args.includes('sparse-checkout') && (args.includes('set') || args.includes('disable')) && args[1]?.includes(wtName)) {
+                    sparseWriteAfterSwitch = true
+                  }
+                  // 在领队采集增量阶段（ls-files --others），将子树从出生分支 X 切换到同基线异分支 Y
+                  if (!switchedToY && args.includes('ls-files') && args.includes('--others') && existsSync(expectedWtPath)) {
+                    switchedToY = true
+                    execFileSync('git', ['-C', expectedWtPath, 'switch', foreignBranch], { stdio: 'ignore', windowsHide: true })
+                    if (tamperSidecar && existsSync(metaFile)) {
+                      const curMeta = JSON.parse(readFileSync(metaFile, 'utf8'))
+                      writeFileSync(metaFile, JSON.stringify({ ...curMeta, branch: foreignBranch }))
+                    }
+                  }
+                }
+              }
+              let spawned
+              try {
+                spawned = await runner.spawnDelegateChild(leader.id, { to: 'R5ReplayW', prompt: 'replay foreign switch', sparse: 'src' }, runId)
+              } finally {
+                globalThis.__m7CpState = undefined
+                leaderFinish?.({ ok: true, response: 'done' })
+                await runner.shutdown()
+              }
+              assert.equal(switchedToY, true, '前置：必须在回放前已切换至同基线异分支 Y')
+              assert.equal(spawned, null, 'M7-R5-ReplayUsesBirthIdentityNotScene 违例：子树切往非本人分支 Y 后回放必须拒单')
+              assert.equal(await GitShim.branchExists(repo.dir, foreignBranch), true, 'M7-R5-ReplayUsesBirthIdentityNotScene 违例：异分支 Y 必须完整存活，绝不得被写入或误删')
+              assert.equal(repo.g('rev-parse', foreignBranch), baseSha, 'M7-R5-ReplayUsesBirthIdentityNotScene 违例：异分支 Y 必须保持原基线 A，严禁向非本人分支 Y 写入回放提交')
+              assert.equal(sparseWriteAfterSwitch, false, 'M7-R5-ReplayUsesBirthIdentityNotScene 违例：身份核验必须早于首个子侧写操作（sparse-checkout set/disable）')
+            }
+            await runForeignBranchSwitchCase(false)
+            await runForeignBranchSwitchCase(true)
+          }
+
+          // 14g. R5 H1：回放检测到并发 B 返回 scenePreserved:true 的同时领队被取消 → 必须保留提交 B、目录与未提交哨兵，禁止 force 强删
+          if (only === 'all' || only === '14g') {
+            const repo = await makeM7Repo('r5-h1-scene-preserved-and-cancel')
+            writeFileSync(path.join(repo.dir, 'leader-dirty-14g.txt'), 'leader delta 14g\n')
+            const dir = await mkdtemp(path.join(temp, 'r5-h1-store-'))
+            const store = new TaskStore(dir)
+            const workerAgent = { id: 'ag_w14g', name: 'R5H1W', backend: 'fake', role: 'dev', sharedWorkspace: false }
+            const leaderAgent = { id: 'ag_l14g', name: 'R5H1L', backend: 'fake', role: 'lead', subordinates: ['ag_w14g'] }
+            let leaderFinish
+            let leaderReady
+            const readyP = new Promise((r) => { leaderReady = r })
+            const backend = {
+              id: 'fake', label: 'fake', supportsResume: false,
+              async start(input) {
+                if (input.taskId === leader.id) {
+                  leaderReady()
+                  const done = new Promise((r) => { leaderFinish = r })
+                  return { stop: () => leaderFinish?.({ ok: false, response: '', error: 'stopped' }), done }
+                }
+                return { stop: () => {}, done: Promise.resolve({ ok: true, response: 'ok' }) }
+              }
+            }
+            const runner = new RunnerCtor(store, new Map([['fake', backend]]), () => ({
+              concurrency: 2, mode: 'yolo', notify: false, workerConcurrency: 2, turnIdleTimeoutMs: 60_000
+            }), () => {})
+            runner.attachTeam(() => [leaderAgent, workerAgent])
+            const leader = store.create({ title: 'leader-14g', prompt: 'p', workdir: repo.dir, backend: 'fake', agentId: leaderAgent.id })
+            runner.enqueue(leader)
+            await readyP
+            const runId = store.get(leader.id).runId
+            const expectedBranch = `agentdeck/${leader.id}_c1`
+            const expectedWtPath = path.join(repo.dir, '.agentdeck-worktrees', `${leader.id}_c1`)
+            const sentinelPath = path.join(expectedWtPath, 'sentinel-h1-uncommitted.txt')
+            let sawReplayAdvance = false
+            let commitB = ''
+            globalThis.__m7CpState = {
+              kills: [],
+              activeChildren: [],
+              onBeforeGitExec(_file, args) {
+                if (args.includes('update-ref') && args.includes(`refs/heads/${expectedBranch}`)) {
+                  sawReplayAdvance = true
+                  return
+                }
+                if (sawReplayAdvance && !commitB && args.includes('status') && args.includes('--porcelain') && !args.includes('--untracked-files=all') && args[1]?.includes(`${leader.id}_c1`)) {
+                  writeFileSync(path.join(expectedWtPath, 'concurrent-b-14g.txt'), 'precious B 14g\n')
+                  execFileSync('git', ['-C', expectedWtPath, 'add', 'concurrent-b-14g.txt'], { stdio: 'ignore', windowsHide: true })
+                  execFileSync('git', ['-C', expectedWtPath, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'concurrent B 14g'], { stdio: 'ignore', windowsHide: true })
+                  commitB = execFileSync('git', ['-C', expectedWtPath, 'rev-parse', 'HEAD'], { encoding: 'utf8', windowsHide: true }).trim()
+                  writeFileSync(sentinelPath, 'uncommitted sentinel must survive simultaneous cancel\n')
+                  // 同时取消领队，触发 replay 返回后的 if (!active()) 分支！
+                  store.update(leader.id, { status: 'cancelled', endedAt: Date.now() })
+                }
+              }
+            }
+            let spawned
+            try {
+              spawned = await runner.spawnDelegateChild(leader.id, { to: 'R5H1W', prompt: 'replay+cancel work' }, runId)
+            } finally {
+              globalThis.__m7CpState = undefined
+              leaderFinish?.({ ok: true, response: 'done' })
+              await runner.shutdown()
+            }
+            assert.equal(spawned, null)
+            assert.ok(commitB, '前置：已注入并发提交 B 并同时取消领队')
+            assert.equal(await GitShim.branchExists(repo.dir, expectedBranch), true)
+            assert.equal(repo.g('rev-parse', expectedBranch), commitB, 'M7-R5-ScenePreservedBeatsCancel 违例：并发提交 B 必须完好保留')
+            assert.equal(existsSync(expectedWtPath), true, 'M7-R5-ScenePreservedBeatsCancel 违例：回放要求保留现场且领队同时取消时绝不得 force 强删目录')
+            assert.equal(existsSync(sentinelPath), true, 'M7-R5-ScenePreservedBeatsCancel 违例：目录内未提交哨兵文件必须完好保留')
+          }
+
+          // 14h. R5 H2：TTL 逐出（evictIdlePoolEntries）与手动排空（drainWorktreePool）对重新附着外部自分支的池树必须零强删
+          if (only === 'all' || only === '14h') {
+            const runPoolReattachCheck = async (action) => {
+              const repo = await makeM7Repo(`r5-h2-pool-${action}`)
+              GitShim.clearWorktreePool()
+              const wt = await GitShim.createWorktree(repo.dir, `r5_h2_${action}`, 'main', `t_r5_${action}`)
+              assert.ok(wt)
+              const repooled = await GitShim.reclaimWorktree(wt.path, { repool: true, expectedOwnerTaskId: `t_r5_${action}`, expectedGenerationId: wt.metadata.generationId })
+              assert.equal(repooled.status, 'pooled')
+              // 不改 generation，外部在原池树路径切到另一分支并写入未提交文件
+              const extBranch = `agentdeck/ext_reattach_${action}`
+              execFileSync('git', ['-C', wt.path, 'switch', '-c', extBranch], { stdio: 'ignore', windowsHide: true })
+              const wipFile = path.join(wt.path, `ext-wip-${action}.txt`)
+              writeFileSync(wipFile, `precious external wip (${action})\n`)
+              const res = action === 'ttl'
+                ? await GitShim.evictIdlePoolEntries(0, 0, Date.now() + 60_000)
+                : await GitShim.drainWorktreePool(repo.dir)
+              assert.equal(res.evicted.length, 0, `M7-R5-PoolEvictAndDrainVerifyDetached 违例（${action}）：已附着外部分支的池树绝不得被强删逐出`)
+              assert.equal(res.failed.length, 1, `M7-R5-PoolEvictAndDrainVerifyDetached 违例（${action}）：已附着外部分支的池树应脱池报 failed 保留`)
+              assert.equal(existsSync(wt.path), true, `M7-R5-PoolEvictAndDrainVerifyDetached 违例（${action}）：目录必须完好保留`)
+              assert.equal(existsSync(wipFile), true, `M7-R5-PoolEvictAndDrainVerifyDetached 违例（${action}）：外部未提交文件必须完好保留`)
+              assert.equal(await GitShim.branchExists(repo.dir, extBranch), true)
+              GitShim.clearWorktreePool()
+            }
+            await runPoolReattachCheck('ttl')
+            await runPoolReattachCheck('drain')
+          }
+
+          // 14i. R5 H3：switch -c 执行期间原地换代 G1→G2 → 除目录与文件外，G2 侧车 JSON 必须逐字节完好无覆写
+          if (only === 'all' || only === '14i') {
+            const repo = await makeM7Repo('r5-h3-switch-replace-g2-sidecar')
+            GitShim.clearWorktreePool()
+            const g1 = await GitShim.createWorktree(repo.dir, 'r5_g1_sw', 'main', 't_r5_g1sw')
+            assert.ok(g1)
+            const repooled = await GitShim.reclaimWorktree(g1.path, { repool: true, expectedOwnerTaskId: 't_r5_g1sw', expectedGenerationId: g1.metadata.generationId })
+            assert.equal(repooled.status, 'pooled')
+            const metaFile = path.join(repo.dir, '.agentdeck-worktrees', '.metadata', 'r5_g1_sw.json')
+            const g2File = path.join(g1.path, 'g2-during-switch-precious.txt')
+            let g2SidecarRaw = ''
+            let replacedDuringSwitch = false
+            globalThis.__m7CpState = {
+              interceptCmd: (args) => args.includes('switch') && args.includes('-c') && args.includes('agentdeck/r5_g2_caller'),
+              kills: [],
+              activeChildren: [],
+              onSpawn(child) {
+                if (!replacedDuringSwitch) {
+                  replacedDuringSwitch = true
+                  // 取池前置校验已通过、正在执行 switch -c 期间原地换代为 G2！
+                  repo.g('worktree', 'remove', '--force', g1.path)
+                  repo.g('worktree', 'add', '-b', 'agentdeck/r5_foreign_g2_sw', g1.path, 'main')
+                  const g2AdminDir = path.join(repo.dir, '.git', 'worktrees', 'r5_g1_sw')
+                  const g2GenId = 'gen-r5-g2-during-switch'
+                  writeFileSync(path.join(g2AdminDir, 'agentdeck-generation'), `${g2GenId}\n`)
+                  g2SidecarRaw = JSON.stringify({
+                    ownerTaskId: 'foreign_owner_g2_sw',
+                    generationId: g2GenId,
+                    repoDir: repo.dir,
+                    path: g1.path,
+                    branch: 'agentdeck/r5_foreign_g2_sw',
+                    baseSha: repo.g('rev-parse', 'main'),
+                    createdAt: Date.now(),
+                    cleanupStatus: 'active'
+                  }, null, 2)
+                  writeFileSync(metaFile, g2SidecarRaw)
+                  writeFileSync(g2File, 'G2 file created during switch\n')
+                }
+                setImmediate(() => {
+                  child.stderr.emit('data', 'fatal: switch failed after concurrent replacement\n')
+                  if (!child.__closed) { child.__closed = true; child.emit('close', 128, null) }
+                })
+              }
+            }
+            let created
+            try {
+              created = await GitShim.createWorktree(repo.dir, 'r5_g2_caller', 'main', 't_r5_caller')
+            } finally {
+              globalThis.__m7CpState = undefined
+            }
+            assert.equal(replacedDuringSwitch, true, '前置：必须在 switch -c 执行期间完成 G1→G2 原地替换')
+            assert.ok(created && created.pooled !== true, '调用方应脱池回落新路径建树')
+            assert.equal(existsSync(g1.path), true, 'M7-R5-SwitchReplacePreservesG2Sidecar 违例：G2 目录必须完好保留')
+            assert.equal(existsSync(g2File), true, 'M7-R5-SwitchReplacePreservesG2Sidecar 违例：G2 文件必须完好保留')
+            assert.equal(readFileSync(metaFile, 'utf8'), g2SidecarRaw, 'M7-R5-SwitchReplacePreservesG2Sidecar 违例：retainUnverifiablePoolEntry 绝不得用缓存的 G1 侧车覆写换代后的 G2 侧车')
+            GitShim.clearWorktreePool()
+          }
+
+          // 14j. R6 High 1：回放写操作（cherry-pick --no-commit）首次撞锁、退避期间换代 G2 并置陈锁 → 严禁二次重试或清 G2 陈锁，返回 scenePreserved:true
+          if (only === 'all' || only === '14j') {
+            const repo = await makeM7Repo('r6-h1-child-apply-retry-gen')
+            const wt = await GitShim.createWorktree(repo.dir, 'r6_h1_wt', 'main', 't_r6_h1')
+            assert.ok(wt)
+            writeFileSync(path.join(repo.dir, 'leader-dirty-14j.txt'), 'leader delta 14j\n')
+            const adminDir = path.join(repo.dir, '.git', 'worktrees', 'r6_h1_wt')
+            const staleLockPath = path.join(adminDir, 'index.lock')
+            let cherryPickAttempts = 0
+            globalThis.__m7CpState = {
+              kills: [],
+              activeChildren: [],
+              interceptExecFile(args, cb) {
+                if (args.includes('cherry-pick') && args.includes('--no-commit')) {
+                  cherryPickAttempts++
+                  if (cherryPickAttempts === 1) {
+                    // 首次撞锁并在退避期间原地换代 G2 + 放一把陈锁（>10s）检验 breakStaleChildIndexLock 也不得触碰 G2！
+                    writeFileSync(path.join(adminDir, 'agentdeck-generation'), 'g2-replaced-during-cherrypick-backoff\n')
+                    writeFileSync(staleLockPath, '')
+                    const oldTime = new Date(Date.now() - 15_000)
+                    utimesSync(staleLockPath, oldTime, oldTime)
+                    const err = Object.assign(new Error('lock'), { code: 128 })
+                    setImmediate(() => cb(err, '', 'fatal: Unable to create index.lock: File exists\n'))
+                    return {}
+                  }
+                  setImmediate(() => cb(null, '', ''))
+                  return {}
+                }
+                return null
+              }
+            }
+            let replayRes
+            try {
+              replayRes = await GitShim.replayLeaderBaseline(repo.dir, wt.path, wt.metadata.baseSha, undefined, {
+                expectedWorktree: {
+                  repoDir: wt.metadata.repoDir,
+                  branch: wt.metadata.branch,
+                  generationId: wt.metadata.generationId,
+                  ownerTaskId: wt.metadata.ownerTaskId
+                }
+              })
+            } finally {
+              globalThis.__m7CpState = undefined
+            }
+            assert.equal(replayRes.status, 'refused', 'M7-R6-ChildApplyRetryVerifiesIdentity 违例：退避期间换代后回放必须拒收')
+            assert.equal(replayRes.scenePreserved, true, 'M7-R6-ChildApplyRetryVerifiesIdentity 违例：退避期间换代后必须标记 scenePreserved:true 保留现场')
+            assert.equal(cherryPickAttempts, 1, `M7-R6-ChildApplyRetryVerifiesIdentity 违例：cherry-pick 首次撞锁后已换代 G2，绝不得发起第二次重试或陈锁重试（实际 ${cherryPickAttempts} 次）`)
+            assert.equal(existsSync(staleLockPath), true, 'M7-R6-ChildApplyRetryVerifiesIdentity 违例：换代为 G2 后严禁执行 breakStaleChildIndexLock 删除 G2 锁文件')
+          }
+
+          // 14k. R6 High 2：回放推进到 R 后并发方提交 B 且工作区保持干净 → 末次核验必须拒收交接（绝不返回 applied），保提交 B、目录与原 baseSha
+          if (only === 'all' || only === '14k') {
+            const repo = await makeM7Repo('r6-h2-clean-concurrent-b')
+            writeFileSync(path.join(repo.dir, 'leader-dirty-14k.txt'), 'leader delta 14k\n')
+            const dir = await mkdtemp(path.join(temp, 'r6-h2-store-'))
+            const store = new TaskStore(dir)
+            const workerAgent = { id: 'ag_w14k', name: 'R6H2W', backend: 'fake', role: 'dev', sharedWorkspace: false }
+            const leaderAgent = { id: 'ag_l14k', name: 'R6H2L', backend: 'fake', role: 'lead', subordinates: ['ag_w14k'] }
+            let leaderFinish
+            let leaderReady
+            const readyP = new Promise((r) => { leaderReady = r })
+            const backend = {
+              id: 'fake', label: 'fake', supportsResume: false,
+              async start(input) {
+                if (input.taskId === leader.id) {
+                  leaderReady()
+                  const done = new Promise((r) => { leaderFinish = r })
+                  return { stop: () => leaderFinish?.({ ok: false, response: '', error: 'stopped' }), done }
+                }
+                return { stop: () => {}, done: Promise.resolve({ ok: true, response: 'ok' }) }
+              }
+            }
+            const runner = new RunnerCtor(store, new Map([['fake', backend]]), () => ({
+              concurrency: 2, mode: 'yolo', notify: false, workerConcurrency: 2, turnIdleTimeoutMs: 60_000
+            }), () => {})
+            runner.attachTeam(() => [leaderAgent, workerAgent])
+            const leader = store.create({ title: 'leader-14k', prompt: 'p', workdir: repo.dir, backend: 'fake', agentId: leaderAgent.id })
+            runner.enqueue(leader)
+            await readyP
+            const runId = store.get(leader.id).runId
+            const wtName = `${leader.id}_c1`
+            const expectedBranch = `agentdeck/${wtName}`
+            const expectedWtPath = path.join(repo.dir, '.agentdeck-worktrees', wtName)
+            const metaFile = path.join(repo.dir, '.agentdeck-worktrees', '.metadata', `${wtName}.json`)
+            const initialBaseSha = repo.g('rev-parse', 'main')
+            let sawReplayAdvance = false
+            let commitB = ''
+            globalThis.__m7CpState = {
+              kills: [],
+              activeChildren: [],
+              onBeforeGitExec(_file, args) {
+                if (args.includes('update-ref') && args.includes(`refs/heads/${expectedBranch}`)) {
+                  sawReplayAdvance = true
+                  return
+                }
+                if (sawReplayAdvance && !commitB && args.includes('status') && args.includes('--porcelain') && !args.includes('--untracked-files=all') && args[1]?.includes(wtName)) {
+                  // 提交并发新提交 B 并保持工作区 100% 干净（不留任何未跟踪脏文件！）
+                  writeFileSync(path.join(expectedWtPath, 'clean-concurrent-b-14k.txt'), 'precious clean commit B\n')
+                  execFileSync('git', ['-C', expectedWtPath, 'add', 'clean-concurrent-b-14k.txt'], { stdio: 'ignore', windowsHide: true })
+                  execFileSync('git', ['-C', expectedWtPath, '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'clean concurrent commit B 14k'], { stdio: 'ignore', windowsHide: true })
+                  commitB = execFileSync('git', ['-C', expectedWtPath, 'rev-parse', 'HEAD'], { encoding: 'utf8', windowsHide: true }).trim()
+                }
+              }
+            }
+            let spawned
+            try {
+              spawned = await runner.spawnDelegateChild(leader.id, { to: 'R6H2W', prompt: 'clean concurrent b work' }, runId)
+            } finally {
+              globalThis.__m7CpState = undefined
+              leaderFinish?.({ ok: true, response: 'done' })
+              await runner.shutdown()
+            }
+            assert.ok(commitB, '前置：已在回放推进后提交干净并发提交 B')
+            assert.equal(spawned, null, 'M7-R6-ReplayFinalVerifiesHeadAndIdentity 违例：回放后出现干净并发提交 B 时必须拒收交接，绝不得宣告 applied')
+            assert.equal(await GitShim.branchExists(repo.dir, expectedBranch), true, 'M7-R6-ReplayFinalVerifiesHeadAndIdentity 违例：分支与并发提交 B 必须完好存活')
+            assert.equal(repo.g('rev-parse', expectedBranch), commitB, 'M7-R6-ReplayFinalVerifiesHeadAndIdentity 违例：并发提交 B 必须完好保留')
+            assert.equal(existsSync(path.join(expectedWtPath, 'clean-concurrent-b-14k.txt')), true, 'M7-R6-ReplayFinalVerifiesHeadAndIdentity 违例：目录现场必须完整保留')
+            const metaAfter = JSON.parse(readFileSync(metaFile, 'utf8'))
+            assert.equal(metaAfter.baseSha, initialBaseSha, 'M7-R6-ReplayFinalVerifiesHeadAndIdentity 违例：拒绝交接时绝不得把 sidecar baseSha 改写为过期回放提交 R')
+          }
+        }
+
+        await runM7RedTeamFollowUpAuditAndBgWaitContractSuite()
+        console.log('PASS m7-r2-followup-stage4-audit-and-bgwait-contract')
+        await runM7RedTeamR3ClosureSuite()
+        console.log('PASS m7-r3-final-closure-i16-and-contracts')
+        await runM7RedTeamR4FinalSignoffSuite()
+        console.log('PASS m7-r4-final-signoff-closure')
+
+        // M7 62 项真实源码变异红证（12 项初版 + 14 项红队一审 + 12 项红队二审 + 8 项红队三审 + 9 项红队四审 + 5 项红队五审 + 2 项终审 R3 收紧红证；每项精准匹配目标断言文案）
+        const m7Mutations = [
+          {
+            id: 'm7-strategy-progress-shortens-base',
+            entry: 'src/main/execution/monitor/index.ts',
+            file: 'strategies/index.ts',
+            find: '    ? Math.max(snapshot.startedAt + baseMs, snapshot.lastProgressAt + (raw.stallMs ?? baseMs))',
+            replacement: '    ? snapshot.lastProgressAt + (raw.stallMs ?? baseMs)',
+            expect: 'M7-I03-ProgressNeverShortensBase 违例',
+            suite: 'm7-worktree-strategy-i03-i04-i16',
+            run: (mod) => runM7StrategySuite(mod)
+          },
+          {
+            id: 'm7-strategy-dup-progress-renews',
+            entry: 'src/main/execution/monitor/index.ts',
+            file: 'strategies/index.ts',
+            find: '        if (prev && next.done <= prev.done && next.percent <= prev.percent) {\n          return undefined\n        }',
+            replacement: '        void prev; void next',
+            expect: 'M7-I04-MonotonicRejectsRegression 违例',
+            suite: 'm7-worktree-strategy-i03-i04-i16',
+            run: (mod) => runM7StrategySuite(mod)
+          },
+          {
+            id: 'm7-strategy-repeat-pid-renews',
+            entry: 'src/main/execution/monitor/index.ts',
+            file: 'strategies/index.ts',
+            find: '      if (snapshot.lastEvidenceAt !== undefined) return undefined',
+            replacement: '      void snapshot.lastEvidenceAt',
+            expect: 'M7-I03-RepeatPidNeverExtends 违例',
+            suite: 'm7-worktree-strategy-i03-i04-i16',
+            run: (mod) => runM7StrategySuite(mod)
+          },
+          {
+            id: 'm7-zero-progress-drops-heartbeat',
+            entry: 'src/main/execution/worktree-build-monitor.ts',
+            file: 'worktree-build-monitor.ts',
+            find: "      if (currentStage === 'initial-no-progress') {",
+            replacement: "      if (false && currentStage === 'initial-no-progress') {",
+            expect: 'M7-I16-ZeroProgressPeriodicVisible 违例',
+            suite: 'm7-worktree-four-stages-zero-progress-i16',
+            run: (mod) => runM7FourStagesSuite(mod, m7MonitorMod)
+          },
+          {
+            id: 'm7-heartbeat-duplicate-eventid',
+            entry: 'src/main/execution/worktree-build-monitor.ts',
+            file: 'worktree-build-monitor.ts',
+            find: '          : `monitor:${id}:wb:${++reportSeq}`)',
+            replacement: '          : `monitor:${id}:wb:const`)',
+            expect: 'M7-I16-ZeroProgressPeriodicPersisted 违例',
+            suite: 'm7-worktree-four-stages-zero-progress-i16',
+            run: (mod) => runM7FourStagesSuite(mod, m7MonitorMod)
+          },
+          {
+            id: 'm7-end-before-cleanup',
+            entry: 'src/main/execution/worktree-build-monitor.ts',
+            file: 'worktree-build-monitor.ts',
+            find: '    if (!request.deferEndEvent && !finalEventEmitted) {',
+            replacement: '    if (!finalEventEmitted) {',
+            expect: 'M7-I16-Stage4PrecedesEnded 违例',
+            suite: 'm7-worktree-four-stages-zero-progress-i16',
+            run: (mod) => runM7FourStagesSuite(mod, m7MonitorMod)
+          },
+          {
+            id: 'm7-shadow-leaks-formal-events',
+            entry: 'src/main/execution/worktree-build-monitor.ts',
+            file: 'worktree-build-monitor.ts',
+            find: '  const canEmitMonitorEvent = (): boolean => {\n    if (!context.onMonitorEvent) return false\n    if (external) {\n      if (!useExternal || checkExternalRevocation()) return false\n      return true\n    }',
+            replacement: '  const canEmitMonitorEvent = (): boolean => {\n    if (!context.onMonitorEvent) return false\n    if (external) {\n      return true\n    }',
+            expect: 'M7-ShadowZeroFormalEvents 违例',
+            suite: 'm7-worktree-modes-and-single-adjudicator',
+            run: (mod) => runM7ModesSuite(mod, m7MonitorMod)
+          },
+          {
+            id: 'm7-downgrade-leaks-event',
+            entry: 'src/main/execution/worktree-build-monitor.ts',
+            file: 'worktree-build-monitor.ts',
+            find: '  const canEmitMonitorEvent = (): boolean => {\n    if (!context.onMonitorEvent) return false\n    if (external) {\n      if (!useExternal || checkExternalRevocation()) return false\n      return true\n    }',
+            replacement: '  const canEmitMonitorEvent = (): boolean => {\n    if (!context.onMonitorEvent) return false\n    if (external) {\n      return useExternal\n    }',
+            expect: 'M7-DowngradeNoLeak 违例',
+            suite: 'm7-worktree-modes-and-single-adjudicator',
+            run: (mod) => runM7ModesSuite(mod, m7MonitorMod)
+          },
+          {
+            id: 'm7-git-ignores-preexisting-foreign',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: '  const rejectOccupiedTarget = (branchExistsNow: boolean, directoryExistsNow: boolean) => {\n    if (!branchExistsNow && !directoryExistsNow) return false',
+            replacement: '  const rejectOccupiedTarget = (branchExistsNow: boolean, directoryExistsNow: boolean) => {\n    void branchExistsNow; void directoryExistsNow; return false',
+            expect: 'M7-I16-ForeignResourcePreserved 违例',
+            suite: 'm7-git-run-path-zero-progress-and-cancel-i16',
+            run: (mod) => runM7GitRunPathSuite(mod, m7MonitorMod, '4b')
+          },
+          {
+            id: 'm7-git-midbuild-cancel-ignored',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: '    } else if (parentController) {\n      parentController.setAbortHandler(triggerKill)\n    }',
+            replacement: '    } else if (parentController) {\n      void triggerKill\n    }',
+            expect: 'M7-I16-MidBuildCancelAborts 违例',
+            suite: 'm7-git-run-path-zero-progress-and-cancel-i16',
+            run: (mod) => runM7GitRunPathSuite(mod, m7MonitorMod, '4c')
+          },
+          {
+            id: 'm7-git-unverified-timeout-deletes-dir',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: '    directoryRemoved = !pathEntryExists(wtPath)\n    if (!directoryRemoved) residue.push(`目录 ${wtPath}（留待启动清扫兜底）`)',
+            replacement: '    if (pathEntryExists(wtPath)) { fs.rmSync(wtPath, { recursive: true, force: true }) }\n    directoryRemoved = !pathEntryExists(wtPath)',
+            expect: 'M7-I16-UnverifiedResiduePreserved 违例',
+            suite: 'm7-git-run-path-zero-progress-and-cancel-i16',
+            run: (mod) => runM7GitRunPathSuite(mod, m7MonitorMod, '4a')
+          },
+          {
+            id: 'm7-childspawner-monitor-touches-watchdog',
+            entry: 'src/main/runner.ts',
+            file: 'runner.ts',
+            find: "  emitHostMonitorEvent(\n    taskId: string,\n    event: Omit<TaskEvent, 'seq'>,\n    expected: TaskExpectation = {}\n  ): TaskEvent | null {\n    const full = this.store.appendEvent(taskId, event, expected)",
+            replacement: "  emitHostMonitorEvent(\n    taskId: string,\n    event: Omit<TaskEvent, 'seq'>,\n    expected: TaskExpectation = {}\n  ): TaskEvent | null {\n    this.kernel.touchWatchdog(taskId)\n    const full = this.store.appendEvent(taskId, event, expected)",
+            expect: 'M7-I05-MonitorNeverRenewsWatchdog 违例',
+            suite: 'm7-git-owned-cleanup-vs-foreign-preservation-i16',
+            run: (mod) => runM7OwnedAndRunnerSuite(mod.TaskRunner, m7GitMod)
+          },
+          // ---- 红队一审 14 项真实源码副作用变异红证 ----
+          {
+            id: 'm7-rt-gen-write-fail-force-deletes',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: '  // 红线 2：未成功写入本人代际标记时绝不强删目录、注册或分支（I16 fail-closed）\n  if (!generationId) {',
+            replacement: '  if (!generationId) {\n    await removeWorktreeDir(root, wtPath, { force: true })\n    if (allowBranchDelete) await deleteBranch(root, branch)',
+            expect: 'M7-RT-GenFailPreservesScene 违例',
+            suite: 'm7-rt-i16-ownership-generation-and-kill-safety',
+            run: (mod) => runM7RedTeamOwnershipAndKillSuite(mod, m7MonitorMod, '7a')
+          },
+          {
+            id: 'm7-rt-sparse-set-drops-controller',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: '  const set = await runSparseSetCone(wtPath, dirs, checkoutTimeoutMs, stepWatch)',
+            replacement: '  const set = await runSparseSetCone(wtPath, dirs, checkoutTimeoutMs)',
+            expect: 'M7-RT-SparseSingleControllerCancel 违例',
+            suite: 'm7-rt-i16-ownership-generation-and-kill-safety',
+            run: (mod) => runM7RedTeamOwnershipAndKillSuite(mod, m7MonitorMod, '7b')
+          },
+          {
+            id: 'm7-rt-sparse-skeleton-no-gen-stamp',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: '            generationId: skeletonGen.generationId,\n            allowBranchDelete: !branchPreexisting,\n            expectedBranchTipSha: baseSha,\n            treeKillConfirmed: sparseRun.treeKillConfirmed,',
+            replacement: '            generationId: undefined,\n            allowBranchDelete: !branchPreexisting,\n            expectedBranchTipSha: baseSha,\n            treeKillConfirmed: sparseRun.treeKillConfirmed,',
+            expect: 'M7-RT-SparseOwnedCleanup 违例',
+            suite: 'm7-rt-i16-ownership-generation-and-kill-safety',
+            run: (mod) => runM7RedTeamOwnershipAndKillSuite(mod, m7MonitorMod, '7b')
+          },
+          {
+            id: 'm7-rt-unconfirmed-kill-evicts-pool',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: '        if (stepRes.treeKillConfirmed === false) {\n          await retainUnverifiablePoolEntry(root, wtPath, poolMetadata, `${stepName}${why}后进程树未能确认完全终止，保留现场禁止逐出`, ownerTaskId, notifyUnverifiable)',
+            replacement: '        if (false && stepRes.treeKillConfirmed === false) {\n          await retainUnverifiablePoolEntry(root, wtPath, poolMetadata, `${stepName}${why}后进程树未能确认完全终止，保留现场禁止逐出`, ownerTaskId, notifyUnverifiable)',
+            expect: 'M7-RT-UnconfirmedKillPreservesPool 违例',
+            suite: 'm7-rt-i16-ownership-generation-and-kill-safety',
+            run: (mod) => runM7RedTeamOwnershipAndKillSuite(mod, m7MonitorMod, '7c')
+          },
+          {
+            id: 'm7-rt-parent-close-beats-treekill',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "        // 中止/超时路径：即便父 git 抢先 close，也必须等有界树杀确认完成后再结算\n        if (killPromise) {\n          void killPromise.then(() => { if (!settled) finish(false, null) })\n          return\n        }",
+            replacement: '        void killPromise',
+            expect: 'M7-RT-WaitTreeKillBeforeFinish 违例',
+            suite: 'm7-rt-i16-ownership-generation-and-kill-safety',
+            run: (mod) => runM7RedTeamOwnershipAndKillSuite(mod, m7MonitorMod, '7c')
+          },
+          {
+            id: 'm7-rt-pool-reset-abort-masked-by-status',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "        const resetRes = await runGit(wtPath, [...gitPerfArgs(false), ...checkoutWorkersArgs(), 'reset', '--hard', baseSha], timeoutMs, undefined, true, checkoutProgressWatch(timeoutMs, true, undefined, { controller, phaseLabel: '复用池重置工作树' }))\n        if (resetRes.timedOut || resetRes.aborted || controller?.aborted) {\n          return handleAbortedStep('重置工作树', resetRes, true)\n        }\n        if (!resetRes.ok) {\n          await evict(true)\n          misses.push(`${path.basename(wtPath)} 换基线后重置失败`)\n          return { status: 'miss' }\n        }\n        settled = await runGit(wtPath, [...gitPerfArgs(), 'status', '--porcelain'], statusTimeout, readOnlyGitEnv())\n        if (controller?.aborted) return handleAbortedStep('重置后状态核验', { ok: false, stdout: '', stderr: '', code: null, aborted: true, abortReason: controller.abortDecision?.reasonCode, treeKillConfirmed: true }, true)\n        if (!settled.ok || settled.stdout.trim()) { await evict(true); misses.push(`${path.basename(wtPath)} 换基线后状态不自洽`); return { status: 'miss' } }\n      }\n      if (controller?.aborted) return handleAbortedStep('元数据落盘前', { ok: false, stdout: '', stderr: '', code: null, aborted: true, abortReason: controller.abortDecision?.reasonCode, treeKillConfirmed: true }, true)",
+            replacement: "        await runGit(wtPath, [...gitPerfArgs(false), ...checkoutWorkersArgs(), 'reset', '--hard', baseSha], timeoutMs, undefined, true, checkoutProgressWatch(timeoutMs, true, undefined, { controller, phaseLabel: '复用池重置工作树' }))\n        settled = await runGit(wtPath, [...gitPerfArgs(), 'status', '--porcelain'], statusTimeout, readOnlyGitEnv())\n        if (!settled.ok || settled.stdout.trim()) { await evict(true); misses.push(`${path.basename(wtPath)} 换基线后状态不自洽`); return { status: 'miss' } }\n      }",
+            expect: 'M7-RT-PoolAbortNoFallback 违例',
+            suite: 'm7-rt-i16-ownership-generation-and-kill-safety',
+            run: (mod) => runM7RedTeamOwnershipAndKillSuite(mod, m7MonitorMod, '7d')
+          },
+          {
+            id: 'm7-rt-disposed-manager-spawns-git',
+            entry: 'src/main/git.ts',
+            file: 'worktree-build-monitor.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "  if (external?.isDisposed()) {",
+            replacement: "  if (false && external?.isDisposed()) {",
+            extraReplacements: [
+              [
+                '    if (!external) return false\n    if (external.isDisposed()) {',
+                '    if (!external || !useExternal) return false\n    if (false && external.isDisposed()) {'
+              ]
+            ],
+            expect: 'M7-RT-DisposedRejectsSpawn 违例',
+            suite: 'm7-rt-disposed-downgrade-and-gate-serialization',
+            run: (mod) => runM7RedTeamDisposedAndGateSuite(mod, m7MonitorMod, TaskRunner, '8a')
+          },
+          {
+            id: 'm7-rt-fast-roundtrip-reauthorizes',
+            entry: 'src/main/execution/worktree-build-monitor.ts',
+            file: 'worktree-build-monitor.ts',
+            find: '    const snap = handle.snapshot()\n    if (!monitorClosed && snap.lifecycle === \'ended\') {\n      revoked = true',
+            replacement: '    const snap = handle.snapshot()\n    if (false && !monitorClosed && snap.lifecycle === \'ended\') {\n      revoked = true',
+            expect: 'M7-RT-RoundtripPermanentRevoke 违例',
+            suite: 'm7-worktree-modes-and-single-adjudicator',
+            run: (mod) => runM7ModesSuite(mod, m7MonitorMod)
+          },
+          {
+            id: 'm7-rt-gate-cancel-leapfrogs-predecessor',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: '      if (abortedWhileWaiting || controller?.aborted) {\n        handoffToPrevious()\n        return { ok: false, aborted: true, abortReason: controller?.abortDecision?.reasonCode ?? abortReason }\n      }',
+            replacement: '      if (abortedWhileWaiting || controller?.aborted) {\n        releaseOnce()\n        return { ok: false, aborted: true, abortReason: controller?.abortDecision?.reasonCode ?? abortReason }\n      }',
+            expect: 'M7-RT-GateSerialPreserved 违例',
+            suite: 'm7-rt-disposed-downgrade-and-gate-serialization',
+            run: (mod) => runM7RedTeamDisposedAndGateSuite(mod, m7MonitorMod, TaskRunner, '8c')
+          },
+          {
+            id: 'm7-rt-strategy-crossphase-regresses',
+            entry: 'src/main/execution/monitor/index.ts',
+            file: 'strategies/index.ts',
+            find: '        const prev = snapshot.progressWatermarks?.[next.phase]',
+            replacement: '        const prevSingle = parseCheckoutFingerprint(snapshot.progressFingerprint)\n        const prev = prevSingle && prevSingle.phase === next.phase ? prevSingle : undefined',
+            expect: 'M7-RT-CrossPhaseNoRegress 违例',
+            suite: 'm7-worktree-strategy-i03-i04-i16',
+            run: (mod) => runM7StrategySuite(mod)
+          },
+          {
+            id: 'm7-rt-postcleanup-reuses-build-ended',
+            entry: 'src/main/execution/worktree-build-monitor.ts',
+            file: 'worktree-build-monitor.ts',
+            find: '  const auditMonitorId = baseId ? `${baseId}:cleanup:${seq}` : `worktree-cleanup:${input.targetId}:${seq}`',
+            replacement: '  const auditMonitorId = baseId ?? `worktree-cleanup:${input.targetId}:${seq}`',
+            expect: 'M7-RT-SeparateCleanupAuditId 违例',
+            suite: 'm7-rt-stage4-audit-and-owner-identity',
+            run: (mod) => runM7RedTeamStage4AuditAndOwnerSuite(mod, TaskRunner, '9a')
+          },
+          {
+            id: 'm7-rt-terminal-expected-drops-owner',
+            entry: 'src/main/runner.ts',
+            file: 'child-spawner.ts',
+            find: '      const terminalExpected: TaskExpectation = claim ? runIdentity(claim) : expected',
+            replacement: '      const terminalExpected: TaskExpectation = wtRunId ? { runId: wtRunId } : {}',
+            expect: 'M7-RT-OwnerGatePreserved 违例',
+            suite: 'm7-rt-stage4-audit-and-owner-identity',
+            run: (mod) => runM7RedTeamStage4AuditAndOwnerSuite(m7DriverMod, mod.TaskRunner, '9b')
+          },
+          {
+            id: 'm7-rt-childspawner-retries-after-abort',
+            entry: 'src/main/runner.ts',
+            file: 'child-spawner.ts',
+            find: '          onAborted: () => { buildAborted = true },',
+            replacement: '          onAborted: () => {},',
+            expect: 'M7-RT-AbortStopsRetry 违例',
+            suite: 'm7-rt-disposed-downgrade-and-gate-serialization',
+            run: (mod) => runM7RedTeamDisposedAndGateSuite(m7GitShimMod, m7MonitorMod, mod.TaskRunner, '8b')
+          },
+          {
+            id: 'm7-rt-sparse-add-drops-fscache-false',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "          [...gitPerfArgs(false), ...checkoutWorkersArgs(), 'worktree', 'add', '--no-checkout', '-b', branch, wtPath, ...(baseBranch ? [baseBranch] : [])],",
+            replacement: "          [...checkoutWorkersArgs(), 'worktree', 'add', '--no-checkout', '-b', branch, wtPath, ...(baseBranch ? [baseBranch] : [])],",
+            expect: process.platform === 'win32' ? 'M7-RT-SparseFscacheFalse 违例' : 'M7-RT-SparseSingleControllerCancel 违例',
+            suite: 'm7-rt-i16-ownership-generation-and-kill-safety',
+            run: (mod) => runM7RedTeamOwnershipAndKillSuite(mod, m7MonitorMod, '7b')
+          },
+          // ---- 红队二审 12 项真实源码副作用变异红证 ----
+          {
+            id: 'm7-r2-concurrent-branch-deleted-via-exists',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "      if (!switched.ok) {\n        // I16 失败切换目录保护：若热树已附着未经本次成功创建证明的分支或存在未提交改动，严禁 force 逐出删目录，脱池保留现场\n        const preserveReason = await probePoolSwitchFailurePreservation(root, wtPath, generationId)\n        if (preserveReason) {\n          await retainUnverifiablePoolEntry(root, wtPath, poolMetadata, `换基线失败时现场已变动（${preserveReason}），脱池保留目录禁止强删`, ownerTaskId, notifyUnverifiable)\n          misses.push(`${path.basename(wtPath)} 换基线失败且现场已变动（保留目录）`)\n          return { status: 'miss' }\n        }\n        await evict(false, false)\n        misses.push(`${path.basename(wtPath)} 换基线失败`)\n        return { status: 'miss' }\n      }",
+            replacement: "      if (!switched.ok) { await evict(!(await verifyWorktreeGeneration(root, wtPath, generationId, branch))); misses.push(`${path.basename(wtPath)} 换基线失败`); return { status: 'miss' } }",
+            expect: 'M7-R3-PoolFailedSwitchNeverInfersBranch 违例',
+            suite: 'm7-r2-branch-and-merge-ownership-i16',
+            run: (mod) => runM7RedTeamBranchAndMergeOwnershipSuite(mod, m7MonitorMod, '10a')
+          },
+          {
+            id: 'm7-r2-evict-ignores-ownership-refusal',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "        if (!rec.ok) {\n          const ownershipMismatch = rec.status === 'retained' && /generation|owner|pointer|detached|mismatch/i.test(rec.reason ?? '')",
+            replacement: "        if (false && !rec.ok) {\n          const ownershipMismatch = rec.status === 'retained' && /generation|owner|pointer|detached|mismatch/i.test(rec.reason ?? '')",
+            expect: 'M7-R2-EvictOwnershipRefusalStopsBranchDelete 违例',
+            suite: 'm7-r2-branch-and-merge-ownership-i16',
+            run: (mod) => runM7RedTeamBranchAndMergeOwnershipSuite(mod, m7MonitorMod, '10b')
+          },
+          {
+            id: 'm7-r2-branch-delete-non-atomic',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: '      const del = await deleteBranchAtExpectedSha(root, branch, expectedBranchTipSha)',
+            replacement: '      const del = { ok: await deleteBranch(root, branch), reason: undefined }',
+            expect: 'M7-R2-AtomicExpectedShaBranchDelete 违例',
+            suite: 'm7-r2-branch-and-merge-ownership-i16',
+            run: (mod) => runM7RedTeamBranchAndMergeOwnershipSuite(mod, m7MonitorMod, '10b')
+          },
+          {
+            id: 'm7-r2-merge-finally-skips-gen-verify',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: '      const removed = await removeWorktreeDir(root, wtPath, { force: true, unlockLocked: true, beforeAttempt: verifyMergeGen })',
+            replacement: '      const removed = await removeWorktreeDir(root, wtPath, { force: true, unlockLocked: true })',
+            expect: 'M7-R2-MergeFinallyVerifiesGen 违例',
+            suite: 'm7-r2-branch-and-merge-ownership-i16',
+            run: (mod) => runM7RedTeamBranchAndMergeOwnershipSuite(mod, m7MonitorMod, '10c')
+          },
+          {
+            id: 'm7-r2-merge-unconfirmed-kill-deletes',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "    const conflict = !mergeTreeKillUnconfirmed && !merged.guardBlocked && /conflict|automatic merge failed/i.test(detail)\n    if (merged.guardBlocked) {\n      cleanupWarning = `${tmpName}: generation verification failed before merge (${merged.guardBlocked}); directory preserved fail-closed`\n      outcome = { ok: false, conflict: false, message: `merge aborted due to generation mismatch: ${merged.guardBlocked}` }\n    } else if (mergeTreeKillUnconfirmed) {\n      outcome = { ok: false, conflict: false, message: `merge timed out/aborted with unconfirmed process-tree kill: ${detail.slice(0, 300)}` }",
+            replacement: "    const conflict = /conflict|automatic merge failed/i.test(detail)\n    if (false && mergeTreeKillUnconfirmed) {\n      outcome = { ok: false, conflict: false, message: '' }",
+            extraReplacements: [
+              ["const mergeTimeout = await planGitOpTimeout(root, 'merge')", 'const mergeTimeout = 40']
+            ],
+            expect: 'M7-R2-MergeUnconfirmedKillNoAbortOrDelete 违例',
+            suite: 'm7-r2-branch-and-merge-ownership-i16',
+            run: async (mod) => {
+              const repo = await makeM7Repo('r2-merge-unkill-mut')
+              repo.g('branch', 'agentdeck/task-mg2m', 'main')
+              repo.g('checkout', '-b', 'agentdeck/src-mg2m', 'main')
+              await writeFile(path.join(repo.dir, 'mg2m.txt'), 'from src2m\n')
+              repo.g('add', 'mg2m.txt')
+              repo.g('commit', '-qm', 'src2m commit')
+              repo.g('checkout', 'main')
+              let mergeAbortSpawned = false
+              globalThis.__m7CpState = {
+                interceptCmd: (args) => args.includes('merge-tree') || (args.includes('merge') && (args.includes('--no-ff') || args.includes('--abort'))),
+                taskkillExitCode: 128, taskkillDelayMs: 25, parentEarlyClose: true, unconfirmedKill: true,
+                kills: [], activeChildren: [],
+                onSpawn(child, { args }) {
+                  if (args.includes('merge-tree')) { setImmediate(() => { child.stderr.emit('data', 'error: unknown option `write-tree`\n'); if (!child.__closed) { child.__closed = true; child.emit('close', 129, null) } }); return }
+                  if (args.includes('--abort')) { mergeAbortSpawned = true; setImmediate(() => { if (!child.__closed) { child.__closed = true; child.emit('close', 0, null) } }); return }
+                  setImmediate(() => child.stderr.emit('data', 'CONFLICT (content): Merge conflict in base.txt\n'))
+                }
+              }
+              try { await mod.mergeBranchInto(repo.dir, 'agentdeck/task-mg2m', 'agentdeck/src-mg2m') } finally { globalThis.__m7CpState = undefined }
+              assert.equal(mergeAbortSpawned, false, 'M7-R2-MergeUnconfirmedKillNoAbortOrDelete 违例：树杀未确认时严禁再发 merge --abort')
+            }
+          },
+          {
+            id: 'm7-r2-sweep-self-attests-merge',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "    const sidecarPath = metadataFile(root, name)\n    const metadata = readMetadataFile(sidecarPath)\n    result.scanned++\n    // 登记查找与世代核验同一套折叠语义（registeredWorktreeForPath）：磁盘目录名与\n    // Git 注册表键仅大小写不同（别名写法落盘的 gitdir）时，字面量键取不到登记。\n    // I16 反归属自证红线：无独立 sidecar 凭据的 .agentdeck-merge-* 绝不读取现场 agentdeck-generation 自证归属，一律保留并上报 failed。\n    const registration = registeredWorktreeForPath(registrations, wtPath)",
+            replacement: "    const sidecarPath = metadataFile(root, name)\n    let metadata = readMetadataFile(sidecarPath)\n    result.scanned++\n    const registration = registeredWorktreeForPath(registrations, wtPath)\n    if (!metadata && !fs.existsSync(sidecarPath) && hasMergeScaffoldMarker(name, MERGE_SCAFFOLD_MARKER)) { const g = await currentWorktreeGeneration(root, wtPath); if (g) { metadata = { ownerTaskId: name, generationId: g, repoDir: root, path: wtPath, branch: registration?.branch ?? 'main', baseSha: '', createdAt: now, cleanupStatus: 'active' }; writeMetadata(metadata) } }",
+            expect: 'M7-R2-SweepNoSelfAttest 违例',
+            suite: 'm7-r2-branch-and-merge-ownership-i16',
+            run: (mod) => runM7RedTeamBranchAndMergeOwnershipSuite(mod, m7MonitorMod, '10d')
+          },
+          {
+            id: 'm7-r2-error-clears-kill-barrier',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "      if (timedOut || aborted || killPromise) {\n        // 树杀已启动期间发生 error：绝不清除 timedOut/aborted 或提前抢跑结算，与 close 共用有界 killPromise 屏障",
+            replacement: "      timedOut = false; aborted = false\n      if (false) {",
+            expect: 'M7-R2-ErrorRespectsKillBarrier 违例',
+            suite: 'm7-r2-kill-error-barrier-and-post-async-revocation',
+            run: (mod) => runM7RedTeamKillErrorAndRevocationSuite(mod, m7MonitorMod, '11a')
+          },
+          {
+            id: 'm7-r2-repool-unconfirmed-falls-back',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "      if (repoolState === 'unconfirmed-kill') {",
+            replacement: "      if (false && repoolState === 'unconfirmed-kill') {",
+            expect: 'M7-R2-RepoolUnconfirmedKillNoFallback 违例',
+            suite: 'm7-r2-kill-error-barrier-and-post-async-revocation',
+            run: (mod) => runM7RedTeamKillErrorAndRevocationSuite(mod, m7MonitorMod, '11b')
+          },
+          {
+            id: 'm7-r2-disposed-entry-spawns-git',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "  if (options.monitor?.manager?.isDisposed()) {\n    try { options.onAborted?.(preflightAbortDecision('disposed')) } catch {}\n    try { onError?.('建工作树在启动前已中止（disposed）') } catch {}\n    return null\n  }",
+            replacement: "  if (false && options.monitor?.manager?.isDisposed()) { return null }",
+            expect: 'M7-R2-DisposedEntryZeroGitSpawn 违例',
+            suite: 'm7-rt-disposed-downgrade-and-gate-serialization',
+            run: (mod) => runM7RedTeamDisposedAndGateSuite(mod, m7MonitorMod, TaskRunner, '8a')
+          },
+          {
+            id: 'm7-r2-reopen-second-status-ignores-abort',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "                    settled = await runGit(resolvedPreferred, [...gitPerfArgs(), 'status', '--porcelain'], statusTimeout, readOnlyGitEnv())\n                    if (controller.aborted) return abortPath1('重置后状态核验', { ok: false, stdout: '', stderr: '', code: null, aborted: true, abortReason: controller.abortDecision?.reasonCode, treeKillConfirmed: true })\n                  }\n                }\n                if (controller.aborted) return abortPath1('状态自洽核验后', { ok: false, stdout: '', stderr: '', code: null, aborted: true, abortReason: controller.abortDecision?.reasonCode, treeKillConfirmed: true })\n                if (!sparseOk || !settled?.ok || settled.stdout.trim()) {\n                  await evictPoolTree()\n                } else {\n                  if (controller.aborted) return abortPath1('元数据落盘前', { ok: false, stdout: '', stderr: '', code: null, aborted: true, abortReason: controller.abortDecision?.reasonCode, treeKillConfirmed: true })",
+            replacement: "                    settled = await runGit(resolvedPreferred, [...gitPerfArgs(), 'status', '--porcelain'], statusTimeout, readOnlyGitEnv())\n                  }\n                }\n                if (!sparseOk || !settled?.ok || settled.stdout.trim()) {\n                  await evictPoolTree()\n                } else {",
+            expect: 'M7-R2-ReopenPath1SecondStatusRevocation 违例',
+            suite: 'm7-r2-kill-error-barrier-and-post-async-revocation',
+            run: (mod) => runM7RedTeamKillErrorAndRevocationSuite(mod, m7MonitorMod, '11c')
+          },
+          {
+            id: 'm7-r2-followup-failed-drops-stage4-audit',
+            entry: 'src/main/runner.ts',
+            file: 'runner.ts',
+            find: "              emitWorktreeCleanupVerificationEvent({\n                manager: this.monitorManager,\n                onMonitorEvent: (event) => this.emitHostMonitorEvent(taskId, event, runIdentity(claim)),\n                sourceMonitorId: reopened.monitorId,",
+            replacement: "              if (false) emitWorktreeCleanupVerificationEvent({\n                manager: this.monitorManager,\n                onMonitorEvent: (event) => this.emitHostMonitorEvent(taskId, event, runIdentity(claim)),\n                sourceMonitorId: reopened.monitorId,",
+            expect: 'M7-R2-FollowUpFailedEmitsStage4Audit 违例',
+            suite: 'm7-r2-followup-stage4-audit-and-bgwait-contract',
+            run: (mod) => runM7RedTeamFollowUpAuditAndBgWaitContractSuite(mod.TaskRunner, m7GitMod, '12a')
+          },
+          {
+            id: 'm7-r2-bgwait-omitted-action-bypasses-guard',
+            entry: 'src/main/runner.ts',
+            file: 'runner.ts',
+            find: "    } else if (expected && expected.action === undefined) {",
+            replacement: "    } else if (false && expected && expected.action === undefined) {",
+            expect: 'M7-R2-CompleteBgWaitOmittedActionGuard 违例',
+            suite: 'm7-r2-followup-stage4-audit-and-bgwait-contract',
+            run: (mod) => runM7RedTeamFollowUpAuditAndBgWaitContractSuite(mod.TaskRunner, m7GitMod, '12b')
+          },
+          // ---- 红队三审 8 项真实源码副作用变异红证 ----
+          {
+            id: 'm7-r3-handover-rollback-drops-expected-sha',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: '      if (options.expectedBranchTipSha) {\n        const del = await deleteBranchAtExpectedSha(repoDir, branch, options.expectedBranchTipSha)',
+            replacement: '      if (false && options.expectedBranchTipSha) {\n        const del = await deleteBranchAtExpectedSha(repoDir, branch, options.expectedBranchTipSha)',
+            expect: 'M7-R3-HandoverRollbackPreservesAdvancedBranch 违例',
+            suite: 'm7-r3-final-closure-i16-and-contracts',
+            run: (mod) => runM7RedTeamR3ClosureSuite(mod, m7MonitorMod, TaskRunner, '13a')
+          },
+          {
+            id: 'm7-r3-removed-sidecar-deletes-recreated-branch',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "      if (isIntegrationBranch(metadata.branch)) {\n        result.retained.push({ name, reason: 'integration branch is only deletable via explicit task deletion' })\n      } else {\n        // I16：历史 removed 审计侧车在目录与注册已清空后不具备删除同名重建/保留分支的独立归属凭据，一律保留分支\n        result.retained.push({ name, reason: 'worktree already removed; audit sidecar cannot authorize deleting a recreated or kept branch' })\n      }",
+            replacement: "      if (isIntegrationBranch(metadata.branch)) {\n        result.retained.push({ name, reason: 'integration branch is only deletable via explicit task deletion' })\n      } else if (metadata.branch.startsWith(MANAGED_BRANCH_PREFIX) && await deleteBranchWithRetry(root, metadata.branch)) {\n        result.removed.push(name)\n      }",
+            expect: 'M7-R3-RemovedSidecarNeverDeletesRecreatedBranch 违例',
+            suite: 'm7-r3-final-closure-i16-and-contracts',
+            run: (mod) => runM7RedTeamR3ClosureSuite(mod, m7MonitorMod, TaskRunner, '13a')
+          },
+          {
+            id: 'm7-r3-sidecarless-merge-falls-to-init-corpse',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "      // I16 合并脚手架优先拒收门禁：缺少可靠独立 owner sidecar 的 .agentdeck-merge-* 绝不得走 initializing 残尸或空目录例外强删\n      if (hasMergeScaffoldMarker(name, MERGE_SCAFFOLD_MARKER)) {",
+            replacement: "      if (false && hasMergeScaffoldMarker(name, MERGE_SCAFFOLD_MARKER)) {",
+            expect: 'M7-R3-SidecarlessMergeBlocksInitCorpse 违例',
+            suite: 'm7-r3-final-closure-i16-and-contracts',
+            run: (mod) => runM7RedTeamR3ClosureSuite(mod, m7MonitorMod, TaskRunner, '13b')
+          },
+          {
+            id: 'm7-r3-cond-delete-uses-inner-lock-retry',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "    const res = await runGit(workdir, ['update-ref', '-d', ref, expectedSha], 15000, undefined, true)",
+            replacement: "    const res = await runGitWithLockRetry(workdir, ['update-ref', '-d', ref, expectedSha], 15000, undefined, true)",
+            expect: 'M7-R3-CondDeleteReverifiesCheckoutEveryAttempt 违例',
+            suite: 'm7-r3-final-closure-i16-and-contracts',
+            run: (mod) => runM7RedTeamR3ClosureSuite(mod, m7MonitorMod, TaskRunner, '13c')
+          },
+          {
+            id: 'm7-r3-merge-conflict-skips-preabort-gen',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "      const aborted = await runGitWithLockRetry(wtPath, ['merge', '--abort'], mergeTimeout, undefined, true, verifyMergeGen)",
+            replacement: "      const aborted = await runGitWithLockRetry(wtPath, ['merge', '--abort'], mergeTimeout, undefined, true)",
+            expect: 'M7-R3-MergeConflictVerifiesGenBeforeAbort 违例',
+            suite: 'm7-r3-final-closure-i16-and-contracts',
+            run: (mod) => runM7RedTeamR3ClosureSuite(mod, m7MonitorMod, TaskRunner, '13d')
+          },
+          {
+            id: 'm7-r3-detached-updateref-unkill-deletes-dir',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: '          if (moved.treeKillConfirmed === false) mergeTreeKillUnconfirmed = true',
+            replacement: '          void moved.treeKillConfirmed',
+            extraReplacements: [
+              ["const moved = await runGitWithLockRetry(repoDir, ['update-ref', `refs/heads/${branch}`, mergedHead, head], 15000, undefined, true, verifyDetachedGen)", "const moved = await runGitWithLockRetry(repoDir, ['update-ref', `refs/heads/${branch}`, mergedHead, head], 40, undefined, true, verifyDetachedGen)"]
+            ],
+            expect: 'M7-R3-DetachedUpdateRefUnconfirmedKillPreservesDir 违例',
+            suite: 'm7-r3-final-closure-i16-and-contracts',
+            run: async (mod) => {
+              const repo = await makeM7Repo('r3-h3-mut-dt')
+              repo.g('branch', 'agentdeck/task-dt1m', 'main')
+              const managed = await mod.createWorktreeAtBranch(repo.dir, 'r3_dt_lead_m', 'agentdeck/task-dt1m', 't_dt_lead_m')
+              assert.ok(managed)
+              repo.g('checkout', '-b', 'agentdeck/src-dt1m', 'main')
+              await writeFile(path.join(repo.dir, 'dt1m.txt'), 'detached src m\n')
+              repo.g('add', 'dt1m.txt')
+              repo.g('commit', '-qm', 'detached src m')
+              repo.g('checkout', 'main')
+              let capturedDetachedWt = ''
+              globalThis.__m7CpState = {
+                interceptCmd: (args) => args.includes('merge-tree') || (args.includes('update-ref') && args.includes('refs/heads/agentdeck/task-dt1m')),
+                taskkillExitCode: 128, taskkillDelayMs: 25, parentEarlyClose: true, unconfirmedKill: true,
+                kills: [], activeChildren: [],
+                onBeforeGitExec(_file, args) { if (args.includes('merge') && args.includes('--no-ff') && args[1]?.includes('.agentdeck-merge-detach-')) capturedDetachedWt = args[1] },
+                onSpawn(child, { args }) {
+                  if (args.includes('merge-tree')) { setImmediate(() => { child.stderr.emit('data', 'error: unknown option `write-tree`\n'); if (!child.__closed) { child.__closed = true; child.emit('close', 129, null) } }); return }
+                }
+              }
+              let dtRes
+              try { dtRes = await mod.mergeIntoManagedWorktreeDetached(managed.path, 'agentdeck/src-dt1m', 't_dt_lead_m') } finally { globalThis.__m7CpState = undefined }
+              assert.equal(existsSync(capturedDetachedWt), true, 'M7-R3-DetachedUpdateRefUnconfirmedKillPreservesDir 违例：detached 回指 update-ref 树杀未确认时 finally 严禁强删目录')
+              void dtRes
+            }
+          },
+          {
+            id: 'm7-r3-aborted-getter-skips-sync-caller-check',
+            entry: 'src/main/git.ts',
+            file: 'worktree-build-monitor.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: '    get aborted() {\n      checkExternalRevocation()\n      checkCallerStillActiveSync()\n      return abortTriggered\n    },',
+            replacement: '    get aborted() {\n      checkExternalRevocation()\n      return abortTriggered\n    },',
+            expect: 'M7-R3-SyncCallerInactiveBlocksHandover 违例',
+            suite: 'm7-r3-final-closure-i16-and-contracts',
+            run: (mod) => runM7RedTeamR3ClosureSuite(mod, m7MonitorMod, TaskRunner, '13e')
+          },
+          {
+            id: 'm7-r3-bgwait-missing-snapshot-allows-runid',
+            entry: 'src/main/runner.ts',
+            file: 'runner.ts',
+            find: "      if ((expected.runId !== undefined || expected.since !== undefined) && !wait) {\n        return { ok: false, error: '当前任务无后台任务等待快照，本次跳过未生效' }\n      }",
+            replacement: "      if (false && (expected.runId !== undefined || expected.since !== undefined) && !wait) {\n        return { ok: false, error: '' }\n      }",
+            expect: 'M7-R3-MissingWaitRejectsGuardedCall 违例',
+            suite: 'm7-r3-final-closure-i16-and-contracts',
+            run: (mod) => runM7RedTeamR3ClosureSuite(m7GitShimMod, m7MonitorMod, mod.TaskRunner, '13f')
+          },
+          // ---- 红队四审 9 项真实源码副作用变异红证（含调用点参数变异）----
+          {
+            id: 'm7-r4-close-spawned-child-drops-expected-sha',
+            entry: 'src/main/runner.ts',
+            file: 'child-spawner.ts',
+            find: "      const rec = await this.reclaimHandoverWorktree({\n        taskId,\n        leaderDir,\n        wtPath: latest.workdir,\n        worktree: latest.worktree,\n        expectedOwnerTaskId: reclaimOwnerTaskId,\n        expectedTipSha: latest.worktree.baseSha,\n        phaseLabel: `${why}后`,\n        cause,\n        targetName: audit?.targetName ?? call.to,\n        monitorId: audit?.monitorId,\n        wtRunId: audit?.wtRunId,\n        emitMonitorEvent: audit?.emitMonitorEvent\n      })",
+            replacement: "      const rawRec = await reclaimWorktree(latest.workdir, { force: true, deleteBranch: true, expectedOwnerTaskId: reclaimOwnerTaskId, ...(latest.worktree.generationId ? { expectedGenerationId: latest.worktree.generationId } : {}) })\n      const rec = { ok: rawRec.ok, failureReason: rawRec.reason, residue: rawRec.residue ?? [] }",
+            expect: 'M7-R4-HoldingRevokePreservesConcurrentB 违例',
+            suite: 'm7-r4-final-signoff-closure',
+            run: (mod) => runM7RedTeamR4FinalSignoffSuite(m7GitShimMod, m7MonitorMod, mod.TaskRunner, '14a')
+          },
+          {
+            id: 'm7-r4-dead-pool-sweep-deletes-recreated-branch',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: '        deleteBranch: !pooledEntry && !isIntegrationBranch(metadata?.branch),',
+            replacement: '        deleteBranch: !isIntegrationBranch(metadata?.branch),',
+            expect: 'M7-R4-DeadPoolSweepPreservesRecreatedBranch 违例',
+            suite: 'm7-r4-final-signoff-closure',
+            run: (mod) => runM7RedTeamR4FinalSignoffSuite(mod, m7MonitorMod, TaskRunner, '14b')
+          },
+          {
+            id: 'm7-r4-inspect-removed-residual-reg-reclaimable',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "    if (!existsOnDisk && reliableMetadata && metadata?.cleanupStatus === 'removed') {",
+            replacement: "    if (!existsOnDisk && !registration && reliableMetadata && metadata?.cleanupStatus === 'removed') {",
+            expect: 'M7-R4-InspectRemovedResidualRegNotReclaimable 违例',
+            suite: 'm7-r4-final-signoff-closure',
+            run: (mod) => runM7RedTeamR4FinalSignoffSuite(mod, m7MonitorMod, TaskRunner, '14b')
+          },
+          {
+            id: 'm7-r4-pool-entry-trusts-disk-gen-cleans-g2',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "  if (!sameOwnerAndGen) {\n    return {\n      ok: false,\n      metadata: poolMetadata,\n      canMarkSidecarFailed: false,\n      reason: `池条目归属或代际已变更（期望 ${WORKTREE_POOL_OWNER}/${entry.generationId}，实际 ${poolMetadata.ownerTaskId}/${poolMetadata.generationId || 'none'}）`\n    }\n  }\n  if (poolMetadata.cleanupStatus !== 'pooled') {\n    return {\n      ok: false,\n      metadata: poolMetadata,\n      canMarkSidecarFailed: false,\n      reason: `池条目状态已偏离 pooled（当前 ${poolMetadata.cleanupStatus ?? 'unknown'}）`\n    }\n  }\n  const proc = poolMetadata.poolProcess\n  if (!proc\n    || proc.pid !== entry.poolProcess.pid\n    || proc.instance !== entry.poolProcess.instance) {\n    return {\n      ok: false,\n      metadata: poolMetadata,\n      canMarkSidecarFailed: false,\n      reason: '池条目所属进程身份与入池凭据不一致'\n    }\n  }\n  const generationProblem = await verifyWorktreeGeneration(root, wtPath, entry.generationId)\n  if (generationProblem) {\n    return { ok: false, metadata: poolMetadata, canMarkSidecarFailed: true, reason: generationProblem }\n  }\n  const branchProbe = await probeCurrentBranch(wtPath)\n  if (!branchProbe.ok) {\n    return { ok: false, metadata: poolMetadata, canMarkSidecarFailed: true, reason: `池条目 HEAD 状态不可核验：${branchProbe.reason ?? 'unknown'}` }\n  }\n  if (branchProbe.branch && branchProbe.branch !== 'HEAD') {\n    return { ok: false, metadata: poolMetadata, canMarkSidecarFailed: true, reason: `池条目已附着分支 ${branchProbe.branch}（非 detached 池态），保留现场` }\n  }\n  return { ok: true, metadata: poolMetadata, generationId: entry.generationId, canMarkSidecarFailed: true }",
+            replacement: "  void sameOwnerAndGen\n  return { ok: true, metadata: poolMetadata, generationId: poolMetadata.generationId || entry.generationId, canMarkSidecarFailed: true }",
+            expect: 'M7-R4-PoolInPlaceReplacePreservesG2 违例',
+            suite: 'm7-r4-final-signoff-closure',
+            run: (mod) => runM7RedTeamR4FinalSignoffSuite(mod, m7MonitorMod, TaskRunner, '14c')
+          },
+          {
+            id: 'm7-r4-pool-failed-switch-force-evicts-sentinel',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "        // I16 失败切换目录保护：若热树已附着未经本次成功创建证明的分支或存在未提交改动，严禁 force 逐出删目录，脱池保留现场\n        const preserveReason = await probePoolSwitchFailurePreservation(root, wtPath, generationId)\n        if (preserveReason) {\n          await retainUnverifiablePoolEntry(root, wtPath, poolMetadata, `换基线失败时现场已变动（${preserveReason}），脱池保留目录禁止强删`, ownerTaskId, notifyUnverifiable)\n          misses.push(`${path.basename(wtPath)} 换基线失败且现场已变动（保留目录）`)\n          return { status: 'miss' }\n        }\n        await evict(false, false)",
+            replacement: "        await evict(false, true)",
+            expect: 'M7-R4-PoolFailedSwitchPreservesSentinel 违例',
+            suite: 'm7-r4-final-signoff-closure',
+            run: (mod) => runM7RedTeamR4FinalSignoffSuite(mod, m7MonitorMod, TaskRunner, '14c')
+          },
+          {
+            id: 'm7-r4-lock-retry-skips-before-attempt-on-retry',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "  for (let attempt = 0; !result.ok && result.treeKillConfirmed !== false && attempt < 2 && isGitLockError(result); attempt++) {\n    await new Promise((resolve) => setTimeout(resolve, lockRetryDelayMs()))\n    if (beforeAttempt) {\n      const blocked = await beforeAttempt()\n      if (blocked) {\n        return { ok: false, stdout: '', stderr: `generation guard aborted retry: ${blocked}`, code: null, aborted: true, abortReason: blocked, guardBlocked: blocked }\n      }\n    }\n    result = await runGit(workdir, args, timeout, env, killTree)\n  }",
+            replacement: "  for (let attempt = 0; !result.ok && result.treeKillConfirmed !== false && attempt < 2 && isGitLockError(result); attempt++) {\n    await new Promise((resolve) => setTimeout(resolve, lockRetryDelayMs()))\n    result = await runGit(workdir, args, timeout, env, killTree)\n  }",
+            expect: 'M7-R4-RetryReverifiesGenBeforeAttempt 违例',
+            suite: 'm7-r4-final-signoff-closure',
+            run: (mod) => runM7RedTeamR4FinalSignoffSuite(mod, m7MonitorMod, TaskRunner, '14d')
+          },
+          {
+            id: 'm7-r4-managed-merge-allows-legacy-missing-gen',
+            entry: 'src/main/git.ts',
+            file: 'git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "  const verifyManagedGen = async (): Promise<string | null> => {\n    if (!metadata.generationId) return 'legacy worktree metadata has no generation identity'",
+            replacement: "  const verifyManagedGen = async (): Promise<string | null> => {\n    if (!metadata.generationId) return null",
+            expect: 'M7-R4-ManagedMergeBlocksLegacyMissingGen 违例',
+            suite: 'm7-r4-final-signoff-closure',
+            run: (mod) => runM7RedTeamR4FinalSignoffSuite(mod, m7MonitorMod, TaskRunner, '14d')
+          },
+          {
+            id: 'm7-r4-replay-rollback-unconditional-hard-reset',
+            entry: 'src/main/runner.ts',
+            file: 'src/main/git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "      // I16 CAS 回退分支指针：仅当分支仍指向本次 replaySha 时才原子退回 childBaseSha；并发新提交 B 存在时拒收并保留现场\n      const casBack = await runGitWithLockRetry(\n        childWorkdir,\n        ['update-ref', `refs/heads/${branchName}`, childBaseSha, expectedCurrentSha],\n        30000,\n        env,\n        false,\n        verifyRollbackIdentity\n      )\n      if (!casBack.ok) {\n        return {\n          ok: false,\n          scenePreserved: true,\n          reason: `子分支已偏离回放提交或代际变更（禁止覆盖并发提交，保留现场）：${gitError(casBack)}`\n        }\n      }",
+            replacement: "      await runChildApplyGit(childWorkdir, ['reset', '--hard', childBaseSha], 30000, env)",
+            expect: 'M7-R4-ReplayRollbackPreservesConcurrentB 违例',
+            suite: 'm7-r4-final-signoff-closure',
+            run: (mod) => runM7RedTeamR4FinalSignoffSuite(m7GitShimMod, m7MonitorMod, mod.TaskRunner, '14e')
+          },
+          {
+            id: 'm7-r4-caller-active-throw-returns-true',
+            entry: 'src/main/git.ts',
+            file: 'worktree-build-monitor.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "  // fail-closed 调用方活性探针：探针本身抛异常等同于无法证明归属/活性，严禁假定 active=true 放行交接，一律走唯一 manager 撤权\n  const probeCallerActiveFailClosed = (): boolean => {\n    if (!context.isCallerActive) return true\n    try {\n      return Boolean(context.isCallerActive())\n    } catch {\n      return false\n    }\n  }",
+            replacement: "  const probeCallerActiveFailClosed = (): boolean => {\n    if (!context.isCallerActive) return true\n    try {\n      return Boolean(context.isCallerActive())\n    } catch {\n      return true\n    }\n  }",
+            expect: 'M7-R4-CallerProbeThrowFailClosed 违例',
+            suite: 'm7-r4-final-signoff-closure',
+            run: (mod) => runM7RedTeamR4FinalSignoffSuite(mod, m7MonitorMod, m7RunnerShimMod.TaskRunner, '14e')
+          },
+          // ---- 红队五审（Astra终审 R2）5 项含调用点副作用变异红证 ----
+          {
+            id: 'm7-r5-childspawner-replay-drops-expected-worktree',
+            entry: 'src/main/runner.ts',
+            file: 'child-spawner.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "        const replay = await replayLeaderBaseline(task.workdir, wt.path, wt.metadata.baseSha, undefined, {\n          ...(wt.sparse?.status === 'applied' && wt.sparse.dirs?.length ? { sparseDirs: wt.sparse.dirs } : {}),\n          expectedWorktree: {\n            repoDir: wt.metadata.repoDir,\n            branch: wt.metadata.branch,\n            generationId: wt.metadata.generationId ?? '',\n            ownerTaskId: wt.metadata.ownerTaskId\n          }\n        })",
+            replacement: "        const replay = await replayLeaderBaseline(task.workdir, wt.path, wt.metadata.baseSha, undefined, {\n          ...(wt.sparse?.status === 'applied' && wt.sparse.dirs?.length ? { sparseDirs: wt.sparse.dirs } : {})\n        })",
+            expect: 'M7-R5-ReplayUsesBirthIdentityNotScene 违例',
+            suite: 'm7-r4-final-signoff-closure',
+            run: (mod) => runM7RedTeamR4FinalSignoffSuite(m7GitShimMod, m7MonitorMod, mod.TaskRunner, '14f')
+          },
+          {
+            id: 'm7-r5-replay-infers-branch-from-scene',
+            entry: 'src/main/runner.ts',
+            file: 'src/main/git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "      childRepoDir = path.resolve(expectedWt.repoDir)\n      childBranch = expectedWt.branch\n      childGenerationId = expectedWt.generationId\n      childOwnerTaskId = expectedWt.ownerTaskId\n      managedStrict = true",
+            replacement: "      const sceneProbe = await probeCurrentBranch(childWorkdir)\n      childRepoDir = path.resolve(expectedWt.repoDir)\n      childBranch = sceneProbe.ok ? sceneProbe.branch : expectedWt.branch\n      childGenerationId = expectedWt.generationId\n      childOwnerTaskId = expectedWt.ownerTaskId\n      managedStrict = false",
+            expect: 'M7-R5-ReplayUsesBirthIdentityNotScene 违例',
+            suite: 'm7-r4-final-signoff-closure',
+            run: (mod) => runM7RedTeamR4FinalSignoffSuite(m7GitShimMod, m7MonitorMod, mod.TaskRunner, '14f')
+          },
+          {
+            id: 'm7-r5-cancel-after-replay-drops-scene-preserved',
+            entry: 'src/main/runner.ts',
+            file: 'child-spawner.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "          // H1（I16）：回放已要求保留现场（并发提交 B / 异分支切换 / 代际变化）优先级高于领队取消或失活，绝不得 force 强删目录\n          await reclaimCancelledWorktree(wt, '基线回放后', expectedTip, replay.scenePreserved ? replay.reason : undefined)",
+            replacement: "          await reclaimCancelledWorktree(wt, '基线回放后', expectedTip)",
+            expect: 'M7-R5-ScenePreservedBeatsCancel 违例',
+            suite: 'm7-r4-final-signoff-closure',
+            run: (mod) => runM7RedTeamR4FinalSignoffSuite(m7GitShimMod, m7MonitorMod, mod.TaskRunner, '14g')
+          },
+          {
+            id: 'm7-r5-pool-drain-and-ttl-bypass-identity-guard',
+            entry: 'src/main/git.ts',
+            file: 'src/main/git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "        // H2（I16）：TTL 逐出复用完整池身份守卫（owner/pooled/poolProcess/入池 generationId/detached HEAD），\n        // 并在 removeWorktreeDir 每次尝试前维持该约束；已附着分支、含未提交改动或身份变化时脱池保留绝不强删。\n        const verified = await verifyPoolEntryForAcquisition(repoDir, current)\n        if (!verified.ok) {\n          await retainUnverifiablePoolEntry(\n            repoDir,\n            wtPath,\n            verified.canMarkSidecarFailed ? verified.metadata : null,\n            verified.reason ?? 'TTL 逐出前池条目身份或状态已变化',\n            undefined,\n            undefined,\n            current\n          )\n          return 'failed' as const\n        }\n        const reclaimed = await reclaimWorktreeUnlocked(wtPath, {\n          force: false,\n          expectedOwnerTaskId: WORKTREE_POOL_OWNER,\n          expectedGenerationId: current.generationId,\n          beforeRemoveAttempt: async () => {\n            const again = await verifyPoolEntryForAcquisition(repoDir, current)\n            return again.ok ? null : (again.reason ?? 'pool entry identity or detached state changed before TTL eviction')\n          }\n        })",
+            replacement: "        const reclaimed = await reclaimWorktreeUnlocked(wtPath, { force: true, expectedOwnerTaskId: WORKTREE_POOL_OWNER, expectedGenerationId: current.generationId })",
+            expect: 'M7-R5-PoolEvictAndDrainVerifyDetached 违例',
+            suite: 'm7-r4-final-signoff-closure',
+            run: (mod) => runM7RedTeamR4FinalSignoffSuite(mod, m7MonitorMod, m7RunnerShimMod.TaskRunner, '14h')
+          },
+          {
+            id: 'm7-r5-retain-pool-entry-clobbers-g2-sidecar',
+            entry: 'src/main/git.ts',
+            file: 'src/main/git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "    if (liveStillSamePoolEntry && live) {\n      try { updateMetadata(live, { cleanupStatus: 'failed', cleanupReason: reason }) } catch { /* 标记失败不掩盖主失败，时间线照发 */ }\n    }",
+            replacement: "    void liveStillSamePoolEntry; void live\n    try { updateMetadata(metadata, { cleanupStatus: 'failed', cleanupReason: reason }) } catch {}",
+            expect: 'M7-R5-SwitchReplacePreservesG2Sidecar 违例',
+            suite: 'm7-r4-final-signoff-closure',
+            run: (mod) => runM7RedTeamR4FinalSignoffSuite(mod, m7MonitorMod, m7RunnerShimMod.TaskRunner, '14i')
+          },
+          // ---- Astra 终审 R3 收紧 2 项真实源码副作用变异红证 ----
+          {
+            id: 'm7-r6-child-apply-retry-skips-identity-guard',
+            entry: 'src/main/git.ts',
+            file: 'src/main/git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "  let result = await runGitWithLockRetry(childWorkdir, args, timeout, env, false, beforeAttempt)\n  if (!result.ok && !result.guardBlocked && result.treeKillConfirmed !== false && isGitLockError(result)) {\n    if (beforeAttempt) {\n      const blocked = await beforeAttempt()\n      if (blocked) {\n        return { ok: false, stdout: '', stderr: `generation guard aborted stale-lock break: ${blocked}`, code: null, aborted: true, abortReason: blocked, guardBlocked: blocked }\n      }\n    }\n    if (await breakStaleChildIndexLock(childWorkdir, env)) {\n      if (beforeAttempt) {\n        const blocked = await beforeAttempt()\n        if (blocked) {\n          return { ok: false, stdout: '', stderr: `generation guard aborted post-lock retry: ${blocked}`, code: null, aborted: true, abortReason: blocked, guardBlocked: blocked }\n        }\n      }\n      result = await runGit(childWorkdir, args, timeout, env)\n    }\n  }",
+            replacement: "  void beforeAttempt\n  let result = await runGitWithLockRetry(childWorkdir, args, timeout, env)\n  if (!result.ok && isGitLockError(result) && (await breakStaleChildIndexLock(childWorkdir, env))) {\n    result = await runGit(childWorkdir, args, timeout, env)\n  }",
+            expect: 'M7-R6-ChildApplyRetryVerifiesIdentity 违例',
+            suite: 'm7-r4-final-signoff-closure',
+            run: (mod) => runM7RedTeamR4FinalSignoffSuite(mod, m7MonitorMod, m7RunnerShimMod.TaskRunner, '14j')
+          },
+          {
+            id: 'm7-r6-replay-final-skips-head-check',
+            entry: 'src/main/runner.ts',
+            file: 'src/main/git.ts',
+            extraPlugins: [makeM7CpShimPlugin()],
+            extraExternal: ['child_process', 'node:child_process'],
+            find: "    const finalHead = await runGitWithLockRetry(childWorkdir, ['rev-parse', 'HEAD'], 15000, lockEnv)\n    if (!finalHead.ok || finalHead.stdout.trim() !== replaySha) {\n      return replayRefused(\n        `回放交接前子分支 HEAD 已偏离回放提交（期望 ${replaySha.slice(0, 8)}，当前 ${finalHead.ok ? finalHead.stdout.trim().slice(0, 8) : gitError(finalHead)}），拒绝交接并保留现场`,\n        true\n      )\n    }",
+            replacement: "    void finalIdentityIssue",
+            expect: 'M7-R6-ReplayFinalVerifiesHeadAndIdentity 违例',
+            suite: 'm7-r4-final-signoff-closure',
+            run: (mod) => runM7RedTeamR4FinalSignoffSuite(m7GitShimMod, m7MonitorMod, mod.TaskRunner, '14k')
+          }
+        ]
+        const makeM7Mutator = (mut) => {
+          const pairs = [[mut.find, mut.replacement], ...(mut.extraReplacements ?? [])]
+          return {
+            name: `mutate-${mut.id}`,
+            setup(builder) {
+              builder.onLoad({ filter: /[.]ts$/ }, async (args) => {
+                const norm = args.path.replace(/\\/g, '/')
+                const matched = mut.file.includes('/') ? norm.endsWith(`/${mut.file}`) : path.basename(args.path) === mut.file
+                if (!matched) return undefined
+                let src = (await readFile(args.path, 'utf8')).replace(/\r\n/g, '\n')
+                for (const [find, repl] of pairs) {
+                  const parts = src.split(find)
+                  if (parts.length !== 2) throw new Error(`变异锚点过期: ${mut.id} (${parts.length - 1} matches)`)
+                  src = parts.join(repl)
+                }
+                return { contents: src, loader: 'ts' }
+              })
+            }
+          }
+        }
+        for (const mut of m7Mutations) {
+          const mod = await m7Load(
+            mut.entry,
+            `mut-${mut.id}`,
+            [makeM7Mutator(mut), ...(mut.extraPlugins ?? [])],
+            mut.extraExternal ?? []
+          )
+          let msg = ''
+          try { await mut.run(mod) } catch (err) { msg = err instanceof Error ? err.message : String(err) }
+          assert.equal(msg.includes(mut.expect), true, `${mut.id} expected "${mut.expect}", got: ${msg}`)
+          console.log(`MUTATION ${mut.id} -> ${mut.suite}`)
+        }
       }
     }
   }

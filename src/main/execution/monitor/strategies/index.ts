@@ -112,4 +112,124 @@ export const toolCallStrategy = base('tool-call', (signal, snapshot) => {
   if (phase === 'result' || phase === 'completed' || phase === 'failed') return { terminal: { outcome: phase === 'failed' ? 'failed' : 'succeeded', evidence: 'tool-phase' } }
   return { evidence: 'tool-phase', progress: { fingerprint: signal.detail } }
 })
-export const builtInStrategies: Partial<Record<MonitorKind, MonitorStrategy>> = { 'child-task': childTaskStrategy, 'dispatch-ack': dispatchAckStrategy, 'background-task': backgroundTaskStrategy, turn: turnStrategy, 'tool-call': toolCallStrategy }
+
+// Structured checkout progress fingerprint: `checkout:<phase>:<percent>:<done>/<total>`
+const CHECKOUT_FINGERPRINT_RE = /^checkout:([^:]*):(\d+):(\d+)\/(\d+)$/
+
+function parseCheckoutFingerprint(fingerprint: string | undefined): { phase: string; percent: number; done: number; total: number } | undefined {
+  if (!fingerprint) return undefined
+  const match = CHECKOUT_FINGERPRINT_RE.exec(fingerprint)
+  if (!match) return undefined
+  const percent = Number.parseInt(match[2], 10)
+  const done = Number.parseInt(match[3], 10)
+  const total = Number.parseInt(match[4], 10)
+  if (!Number.isFinite(percent) || !Number.isFinite(done) || !Number.isFinite(total)) return undefined
+  if (total <= 0 || percent < 0 || percent > 100 || done < 0 || done > total) return undefined
+  return { phase: match[1].trim() || 'Updating files', percent, done, total }
+}
+
+/**
+ * 建工作树适用预算（I03/I04/I16）：
+ * - 零单调进展前：不活动截止固定为 startedAt + unknownMs（初始 process-identity 只建立存活，不顺延截止）；
+ * - 收到单调进展后：不活动截止 = max(startedAt + unknownMs, lastProgressAt + (stallMs ?? unknownMs))，
+ *   绝不缩短初始基础预算（I03），且始终受 totalMs 绝对硬上限约束；
+ * - 暂停期间 startedAt / lastProgressAt / lastEvidenceAt 整体顺延，差值保持暂停冻结语义。
+ */
+export function worktreeBuildApplicableBudgets(snapshot: MonitorSnapshot): MonitorBudgets {
+  const raw = snapshot.budgets
+  const baseMs = raw.unknownMs
+  if (baseMs === undefined) return applicableBudgets(snapshot)
+  const evidenceAt = Math.max(snapshot.startedAt, snapshot.lastEvidenceAt ?? snapshot.startedAt)
+  const desiredAt = snapshot.lastProgressAt !== undefined
+    ? Math.max(snapshot.startedAt + baseMs, snapshot.lastProgressAt + (raw.stallMs ?? baseMs))
+    : snapshot.startedAt + baseMs
+  const effectiveWindow = Math.max(0, desiredAt - evidenceAt)
+  if (snapshot.liveness === 'alive') {
+    const ttlMs = raw.evidenceTtlMs !== undefined
+      ? Math.min(Math.max(1, raw.evidenceTtlMs), Math.max(1, effectiveWindow))
+      : Math.max(1, effectiveWindow)
+    return {
+      totalMs: raw.totalMs,
+      evidenceTtlMs: ttlMs,
+      quietMs: raw.quietMs,
+      stallMs: raw.stallMs,
+      heartbeatMs: raw.heartbeatMs,
+      pollMs: raw.pollMs
+    }
+  }
+  if (snapshot.liveness === 'dead') {
+    return { totalMs: raw.totalMs, idleMs: raw.idleMs, heartbeatMs: raw.heartbeatMs, pollMs: raw.pollMs }
+  }
+  return {
+    totalMs: raw.totalMs,
+    unknownMs: effectiveWindow,
+    quietMs: raw.quietMs,
+    stallMs: raw.stallMs,
+    heartbeatMs: raw.heartbeatMs,
+    pollMs: raw.pollMs
+  }
+}
+
+// Worktree build: initial process-identity establishes liveness without extending the base deadline;
+// only strictly monotonic checkout-progress fingerprints advance progress and extend up to totalMs.
+// Repeated/regressive progress text and heartbeats never extend the budget (I03/I04/I05/I16).
+export const worktreeBuildStrategy: MonitorStrategy = {
+  kind: 'worktree-build',
+  accepts: (signal) => !signal.target || signal.target.type === 'worktree-build',
+  interpret(signal, snapshot) {
+    if (signal.kind === 'terminal' || signal.evidence === 'exit') {
+      return terminal(signal)
+    }
+    if ((signal.kind === 'progress' || (signal.kind === 'evidence' && signal.evidence === 'checkout-progress')) && signal.fingerprint !== undefined) {
+      let phaseWatermark: { phase: string; percent: number; done: number } | undefined
+      if (signal.fingerprint.startsWith('checkout:')) {
+        const next = parseCheckoutFingerprint(signal.fingerprint)
+        if (!next) return undefined
+        // 纯记录级每阶段高水位（存于 Monitor.state.progressWatermarks，随记录生命周期自然回收，零全局表淘汰/泄漏）
+        const prev = snapshot.progressWatermarks?.[next.phase]
+        if (prev && next.done <= prev.done && next.percent <= prev.percent) {
+          return undefined
+        }
+        phaseWatermark = { phase: next.phase, percent: next.percent, done: next.done }
+      }
+      const evidence = signal.evidence === 'progress' ? 'progress' : 'checkout-progress'
+      return {
+        progress: { fingerprint: signal.fingerprint, ...(phaseWatermark ? { phaseWatermark } : {}) },
+        evidence,
+        targetRunning: true
+      }
+    }
+    if (signal.kind === 'evidence' && signal.evidence === 'process-identity') {
+      // 仅首次子进程身份建立初始存活（liveness:'alive'）；重复 PID 存在绝不反复刷新 lastEvidenceAt 续命（§5.4）
+      if (snapshot.lastEvidenceAt !== undefined) return undefined
+      return { evidence: 'process-identity', targetRunning: true }
+    }
+    return undefined
+  },
+  classify: (facts) => {
+    const baseResult = classify(facts)
+    const data = record(facts)
+    return data.authoritativeState === true ? { ...baseResult, authoritativeState: true } : baseResult
+  },
+  budgets: worktreeBuildApplicableBudgets
+}
+
+// External process (read-only identity/exit classification, no extra polling — §5.4 / §6).
+export const externalProcessStrategy = base('external-process', (signal) => {
+  if (signal.kind === 'terminal' || signal.evidence === 'exit') return terminal(signal)
+  if (signal.kind === 'evidence' && signal.evidence === 'process-identity') {
+    return { evidence: 'process-identity', ...(signal.outcome === 'running' ? { targetRunning: true } : {}) }
+  }
+  if (signal.kind === 'progress' && signal.fingerprint !== undefined) return { progress: { fingerprint: signal.fingerprint } }
+  return undefined
+})
+
+export const builtInStrategies: Partial<Record<MonitorKind, MonitorStrategy>> = {
+  'child-task': childTaskStrategy,
+  'dispatch-ack': dispatchAckStrategy,
+  'background-task': backgroundTaskStrategy,
+  turn: turnStrategy,
+  'tool-call': toolCallStrategy,
+  'worktree-build': worktreeBuildStrategy,
+  'external-process': externalProcessStrategy
+}

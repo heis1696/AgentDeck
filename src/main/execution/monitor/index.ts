@@ -4,7 +4,7 @@ export * from './monitor'
 export * from './monitor-manager'
 export * from './strategies'
 
-// Worktree-build and external-process strategies are reserved for M7.
+// All built-in monitor strategies (including worktree-build and external-process) are exported via ./strategies.
 
 import type { MonitorSignal, MonitorSignalPort } from './monitor-signal'
 
