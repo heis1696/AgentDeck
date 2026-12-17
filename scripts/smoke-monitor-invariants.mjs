@@ -9608,8 +9608,10 @@ try {
               `import readline from 'node:readline';`,
               `const emit = (o) => process.stdout.write(JSON.stringify(o) + '\\n');`,
               `const rl = readline.createInterface({ input: process.stdin });`,
+              `let handled = false;`,
               `rl.on('line', (line) => {`,
-              `  if (!line.trim()) return;`,
+              `  if (handled || !line.trim()) return;`,
+              `  handled = true;`,
               `  emit({ type: 'system', subtype: 'init', session_id: 'sess_m6_drain', claude_code_version: '2.1.286', model: 'fake-drain' });`,
               `  emit({ type: 'system', subtype: 'task_started', task_id: 'bg_d1', task_type: 'local_bash', description: 'short bg', is_backgrounded: true });`,
               `  emit({ type: 'result', result: 'STARTED', is_error: false, duration_ms: 10, num_turns: 1, total_cost_usd: 0.01, usage: { input_tokens: 10, output_tokens: 5 } });`,
@@ -9624,7 +9626,9 @@ try {
               await writeFile(path.join(fakeBinDir, 'claude'), `#!/bin/sh\nexec node "${claudeJs}" "$@"\n`, { mode: 0o755 })
             }
             process.env.PATH = `${fakeBinDir}${path.delimiter}${prevPath}`
-            process.env.AGENTDECK_TURN_IDLE_MS = '220'
+            // Windows 首次 spawn 新写入临时脚本可能受系统实时扫描耗时 ~0.7–1s，预算需高于冷启动耗时，
+            // 并先确认已收到排水窗后的 MAIN_ASSISTANT_RESUMED，避免未进入排水窗就在冷启动期误判超时。
+            process.env.AGENTDECK_TURN_IDLE_MS = '1500'
             process.env.AGENTDECK_BG_DRAIN_GRACE_MS = '60000'
             process.env.AGENTDECK_BG_WAIT_CAP_MS = '60000'
             const cDir = await mkdtemp(path.join(dir, 'store-'))
@@ -9639,9 +9643,15 @@ try {
             try {
               const t = store.create({ title: 'claude-drain-freeze', prompt: 'go', workdir: cDir, backend: 'claude' })
               runner.enqueue(t)
+              await waitUntil(
+                'claude drain main assistant resumed',
+                () => store.readEvents(t.id).some((e) => e.kind === 'text' && typeof e.text === 'string' && e.text.includes('MAIN_ASSISTANT_RESUMED')),
+                5000,
+                () => `status=${store.get(t.id)?.status} err=${store.get(t.id)?.error}`
+              )
               const finished = await Promise.race([
-                waitUntil('claude drain resume timeout', () => store.get(t.id)?.status === 'failed' && runner.isIdle(), 2500).then(() => true, () => false),
-                sleep(2200).then(() => false)
+                waitUntil('claude drain resume timeout', () => store.get(t.id)?.status === 'failed' && runner.isIdle(), 3500).then(() => true, () => false),
+                sleep(3200).then(() => false)
               ])
               assert.equal(finished, true, 'M6-RT-ClaudeDrainAssistantResumes 违例：排水窗后主 assistant 到达未退出后台等待导致看门狗永久冻结')
               assert.equal(store.get(t.id)?.error?.includes('回合超时'), true, `M6-RT-ClaudeDrainAssistantResumes 违例：预期恢复看门狗后回合超时 (got ${store.get(t.id)?.error})`)

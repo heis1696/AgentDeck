@@ -4,6 +4,27 @@
 
 ## [Unreleased]
 
+## [0.45.0] - 2026-12-17
+
+### 新增
+
+- **统一监测器内核与全 6 类等待监测交权（M0–M7）**（`src/main/execution/monitor/`、`background-observer.ts`、`background-wait-monitor.ts`、`worktree-build-monitor.ts`、`turn-settle-monitor.ts`、`monitor-events.ts`、`execution-kernel.ts`、`child-wait.ts`、`git.ts`、`runner.ts`）：
+  - 在 Electron / Sidecar / `TaskRunner` 组合根统一由 `MonitorManager` 承接 `child-task`、`dispatch-ack`、`background-task`、`turn`、`tool-call` 与 `worktree-build` 全 6 类监测的创建、调度与单一裁决，并输出结构化 `kind: 'monitor'` 时间线事件。
+  - 修复回合内干等后台任务、后台静默误杀、多裁决者竞速与建 worktree 盲等超时问题：确认存活只受总上限约束、静默仅标记不树杀、建树四阶段周期可见且按单调进展在总上限内顺延；新增 `smoke:monitor-invariants`（86 组不变量 + 214 项源码变异红证）纳入 `smoke:all`。
+- **脑内会议回归自身分身与编外借调审批机制**（`src/main/borrow-service.ts`、`src/shared/borrow.ts`、`src/main/inner-council.ts`、`team-evolution.ts`、`mcp-delegation-server.ts`、`src/renderer/src/ui/BorrowConfirmBar.tsx`、`borrow-confirm-flow.ts`）：
+  - 脑内会议收紧为召集人自身多视角分身，移除异源借用参数，单场最大分身数移入设置（`maxCouncilMembers`，1–10）。
+  - 新增 `agentdeck_borrow_worker` 编外借调工具，支持 `readonly`（共享工作区只读复核）与 `edit`（隔离 worktree 改动并走标准审核合入）双模式；一律走右上角人工审批条（无倒计时自动放行、无 UI 严格 fail-closed），批准一次即可成为本 Issue 临时队员免重复审批，并支持按需永久加为可咨询专员或名下队员。
+- **Git 工作台 2FA 账号凭据支持**（`src/main/git-ui/credentials.ts`、`sync.ts`、`src/main/ipc/git-ui.ts`、`src/renderer/src/components/git/GitCredentialDialog.tsx`、`GitWorkbenchView.tsx`）：支持 PAT 引导、系统 GCM 托管与先验再存流程，完善 2FA 仓库鉴权体验。
+
+### 变更
+
+- **三通道壳基座同步刷新（v0.44.0 → v0.45.0）**：同步重打并部署 `renderer` + `payload` + `shell` 便携包 `agentdeck-0.45.0-portable-win-x64.zip`。
+
+### 修复
+
+- **一次性 CLI 退出期 stdout 排空竞态**（`src/main/backends/cli-common.ts`）：`runCliJsonl` 改为等待 `close` 确认 `stdout`/`stderr` 排空后再兑现 `exited`（`exit` 时立即收口空转监测并设 1000ms 有界排空兜底），杜绝 Windows 命名管道下子进程写完最终 `result` 立即退出时被提前误判「无文本输出」；同步补齐 `smoke:cli-errors` 排空回归并更新 `smoke:agy` 断言对齐 `onTurnActivity`。
+- **报告版本读取闸与脑内会议运行归属隔离**（`src/main/execution/feedback-store.ts`、`src/main/inner-council.ts`、`src/main/mcp-delegation-server.ts`）。
+
 ## [0.44.0] - 2026-12-17
 
 ### 新增
