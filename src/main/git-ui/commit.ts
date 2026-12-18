@@ -344,6 +344,15 @@ export async function commitChanges(ctx: WriteContext, input: GitCommitInput): P
         requireGit(upstream, '检查上游分支')
       }
     }
+    const kind = await ctx.conflictKind()
+    if (input.expectedMergeHeadSha || kind === 'merge') {
+      if (!input.expectedMergeHeadSha || kind !== 'merge' || input.amend) throw new OperationError('合并状态已变化，请刷新后重试', 'stale-ref')
+      const merge = await ctx.git(['rev-parse', '--verify', 'MERGE_HEAD'])
+      if (!merge.ok || merge.truncated || merge.stdout.trim() !== input.expectedMergeHeadSha) throw new OperationError('合并来源已变化，请刷新后重试', 'stale-ref')
+      const unresolved = await ctx.git(['ls-files', '--unmerged', '-z'])
+      requireGit(unresolved, '检查合并冲突')
+      if (unresolved.stdout) throw new OperationError('请先解决并暂存全部冲突文件', 'conflict')
+    }
     const result = await ctx.git(['commit', ...(input.amend ? ['--amend'] : []), '-m', input.message], { readOnly: false, env })
     requireGit(result, '提交')
     const details = await ctx.git(['log', '-1', '--format=%H%x00%h%x00%s'])

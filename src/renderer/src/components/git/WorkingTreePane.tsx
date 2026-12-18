@@ -38,7 +38,11 @@ function WorkingTreeEditor({ status, actions, selected, onSelect, onFileHistory,
   const { api, run, dispatch, choice } = actions
   const { size, splitter } = useSplitSize('commit')
   const stagedSplit = useSplitSize('staged')
-  const [message, setMessage] = useState('')
+  const merging = status.pendingMerge
+  const [ordinaryMessage, setOrdinaryMessage] = useState('')
+  const [mergeMessage, setMergeMessage] = useState<string>()
+  const message = merging ? mergeMessage ?? merging.message : ordinaryMessage
+  const setMessage = merging ? setMergeMessage : setOrdinaryMessage
   const [amendHead, setAmendHead] = useState<string>()
   const [draft, setDraft] = useState('')
   const [configFailure, setConfigFailure] = useState(false)
@@ -54,13 +58,15 @@ function WorkingTreeEditor({ status, actions, selected, onSelect, onFileHistory,
   const previousStatus = useRef(status)
   const live = useRef<{ status: GitWorkbenchStatus; query: string; disabled: boolean } | null>(null)
   const disabled = actions.busy || status.ownership !== 'writable-main'
-  const amend = !status.unborn && amendHead === status.headSha
+  const amend = !status.conflictKind && !status.unborn && amendHead === status.headSha
   const pending = useMemo(() => [...status.unstaged, ...status.untracked], [status.unstaged, status.untracked])
   const visiblePending = useMemo(() => pending.filter(entry => matchesPath(entry, query)), [pending, query])
   const visibleStaged = useMemo(() => status.staged.filter(entry => matchesPath(entry, query)), [status.staged, query])
   const hasChanges = !!(pending.length || status.staged.length)
-  const autoStageMode = status.staged.length === 0 && pending.length > 0 && !amend && !status.truncated && !status.conflictFiles.length
-  const canCommit = !disabled && !draft && !!message.trim() && (!!status.staged.length || amend || autoStageMode) && !status.conflictKind && !status.conflictFiles.length
+  const autoStageMode = !status.conflictKind && status.staged.length === 0 && pending.length > 0 && !amend && !status.truncated && !status.conflictFiles.length
+  const canCommit = !disabled && !draft && !!message.trim() && !status.conflictFiles.length && (merging
+    ? !status.truncated
+    : !status.conflictKind && (!!status.staged.length || amend || autoStageMode))
   const head = { dir: status.dir, ...expectedRevision(status) }
   const gitAgent = choice.agents.find(agent => agent.id === 'ag_git') as AgentInfo | undefined
   const needsConfig = configFailure || !!(gitAgent?.backend && gitAgent.backend !== 'zcode' && !gitAgent.presetId?.trim())
@@ -73,7 +79,13 @@ function WorkingTreeEditor({ status, actions, selected, onSelect, onFileHistory,
   useLayoutEffect(() => () => {
     if (activeDraft.current) void api.cancelOp(activeDraft.current).catch(() => {})
     activeDraft.current = ''
-  }, [api, status.dir, status.headSha])
+  }, [api, status.dir, status.headSha, merging?.headSha])
+
+  useLayoutEffect(() => {
+    setMergeMessage(undefined)
+    setAmendHead(undefined)
+    setDraft('')
+  }, [merging?.headSha])
 
   useEffect(() => { setConfigFailure(false) }, [gitAgent?.backend, gitAgent?.presetId])
 
@@ -155,9 +167,11 @@ function WorkingTreeEditor({ status, actions, selected, onSelect, onFileHistory,
       }
       return
     }
-    const result = await run(() => api.commit({ ...head, message, amend }), { expectedStatus: status, label: amend ? '正在修正上次提交…' : '正在提交改动…' })
+    const result = await run(() => api.commit({ ...head, message, amend, ...(merging ? { expectedMergeHeadSha: merging.headSha } : {}) }),
+      { expectedStatus: status, label: merging ? '正在提交合并…' : amend ? '正在修正上次提交…' : '正在提交改动…' })
     if (result && live.current) {
-      setMessage(''); setAmendHead(undefined)
+      if (!merging) setOrdinaryMessage('')
+      setAmendHead(undefined)
       ui.toast.success(`已提交 ${result.shortSha} · ${result.summary}`)
     }
   }
@@ -387,19 +401,21 @@ function WorkingTreeEditor({ status, actions, selected, onSelect, onFileHistory,
         {hiddenStaged > 0 && <p className="gw-changes-commit-note" role="status">提交包含全部暂存改动，其中 {hiddenStaged} 项被筛选隐藏。</p>}
         <div className="gw-row gw-changes-commit-footer">
           <GitTooltip title="修正上次提交 (Amend)" desc="把已暂存改动合并进最近一次本地提交，而非新建提交">
-            <label title="将已暂存改动合并进最近一次本地提交"><input type="checkbox" disabled={disabled || status.unborn} checked={amend} onChange={event => setAmendHead(event.target.checked ? status.headSha : undefined)} /> 修正上次提交</label>
+            <label title="将已暂存改动合并进最近一次本地提交"><input type="checkbox" disabled={disabled || status.unborn || !!status.conflictKind} checked={amend} onChange={event => setAmendHead(event.target.checked ? status.headSha : undefined)} /> 修正上次提交</label>
           </GitTooltip>
           <div className="gw-row gw-changes-submit">
             <kbd aria-hidden="true">Ctrl + Enter</kbd>
             <GitTooltip title={amend ? '修正上次提交' : autoStageMode ? '暂存全部改动并提交' : '提交到本地仓库'} desc={autoStageMode ? `自动暂存全部 ${pending.length} 个改动文件并写入本地提交历史` : '将已暂存的文件变更写入本地提交历史'}>
               <button className="gw-btn gw-btn-primary" aria-keyshortcuts="Control+Enter Meta+Enter" disabled={!canCommit} onClick={() => void submit()}>
-                {amend ? '修正提交' : status.staged.length > 0 ? `提交 (${status.staged.length} 个已暂存)` : autoStageMode ? `提交全部改动 (${pending.length})` : '暂无改动可提交'}
+                {merging ? '提交合并' : amend ? '修正提交' : status.staged.length > 0 ? `提交 (${status.staged.length} 个已暂存)` : autoStageMode ? `提交全部改动 (${pending.length})` : '暂无改动可提交'}
               </button>
             </GitTooltip>
           </div>
         </div>
         <div className="gw-commit-hint" role="note">
-          {status.conflictKind || status.conflictFiles.length
+          {merging && !status.conflictFiles.length
+            ? (status.truncated ? '状态列表已截断，请在 Git 中核对合并结果。' : '可修改合并说明。提交时只使用暂存区内容，不会自动推送。')
+            : status.conflictKind || status.conflictFiles.length
             ? '当前存在未解决冲突，请先按上方指引处理冲突后再提交。'
             : !hasChanges && !amend
               ? '工作区暂无未提交改动。修改文件后，直接在此填写说明即可提交。'

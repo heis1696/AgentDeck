@@ -106,6 +106,7 @@ let lastConsumedTargetSeq = 0
 
 const PULL_STRATEGY_LABEL: Record<GitPullMode, string> = {
   merge: '智能合并',
+  'manual-merge': '手动合并',
   rebase: '变基更新',
   'ff-only': '仅快进'
 }
@@ -135,7 +136,7 @@ async function confirmPush(preview: GitSyncData, snapshot: GitWorkbenchStatus, c
 function readPullMode(): GitPullMode {
   try {
     const saved = window.localStorage.getItem(pullModeKey)
-    if (saved === 'merge' || saved === 'rebase' || saved === 'ff-only') return saved
+    if (saved === 'merge' || saved === 'manual-merge' || saved === 'rebase' || saved === 'ff-only') return saved
   } catch {}
   return 'merge'
 }
@@ -700,7 +701,7 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
       expectedStatus?: GitWorkbenchStatus
       skipConfirm?: boolean
     }
-  ): Promise<'ok' | 'failed'> {
+  ): Promise<'ok' | 'failed' | 'pending'> {
     const strategy = options?.retry?.pullMode ?? pullMode
     if (!options?.retry && !options?.skipConfirm && !await commands.confirmIfActive('拉取远端改动？', `拉取（${PULL_STRATEGY_LABEL[strategy]}）将更新当前分支和工作区。`, '拉取')) {
       return 'failed'
@@ -746,11 +747,15 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
     })
     if (result) {
       notifySyncSuccess('拉取完成', result)
+      if (result.mergePending) {
+        if (mounted.current) workingTree()
+        return 'pending'
+      }
       return 'ok'
     }
     if (conflictFound && mounted.current) {
-      setMode('working-tree')
-      if (autoResolveConflict) {
+      workingTree()
+      if (autoResolveConflict && strategy !== 'manual-merge') {
         const files = conflictFound.files?.length ? conflictFound.files : undefined
         ui.toast.info(`检测到合并冲突${files ? `（${files.length} 个文件）` : ''}，正在自动派发 Agent 智能解决…`)
         const latest = await api.status(dir).catch(() => null)
@@ -825,7 +830,7 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
     }
     // 傻瓜式推送：已知远端领先时直接先拉取合并再推送，无需用户手动点 Fetch / Pull
     if (op === 'push' && !retry && allowAutoPull && (latestStatus.current?.behind ?? 0) > 0) {
-      ui.toast.info('检测到远端有新提交，先自动拉取合并后再推送…')
+      ui.toast.info('检测到远端有新提交，正在拉取…')
       const pulled = await pullAndMaybeResolve({ label: '远端有新提交，正在自动拉取合并…', pushToken, expectedStatus: snapshot })
       if (pulled !== 'ok' || !mounted.current) return
       const fresh = await readPushTarget()
@@ -884,7 +889,7 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
     // 推送被远端拒绝（non-fast-forward / fetch first）时，自动拉取合并并重试推送一次
     if (pushRejectedBehind && mounted.current) {
       dismiss()
-      ui.toast.info('远端有新提交，正在自动拉取合并并重新推送…')
+      ui.toast.info('远端有新提交，正在拉取…')
       const pulled = await pullAndMaybeResolve({
         label: '远端有新提交，正在自动拉取合并…',
         pushToken,
@@ -1098,13 +1103,13 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
       </GitTooltip>}
       <div className="gw-sep" />
       <div className="gw-segmented" role="group" aria-label="远端同步">
-        <GitTooltip title="拉取最新代码" desc={`一步拉取远端更新并自动合并到本地（当前策略：${PULL_STRATEGY_LABEL[pullMode]}）${autoResolveConflict ? ' · 已开启冲突自动派 Agent 解决' : ''}`}>
+        <GitTooltip title="拉取最新代码" desc={pullMode === 'manual-merge' ? '手动合并 · 能快进时直接更新，分叉时由你处理冲突、检查并提交合并结果' : `一步拉取远端更新（当前策略：${PULL_STRATEGY_LABEL[pullMode]}）${autoResolveConflict ? ' · 已开启冲突自动派 Agent 解决' : ''}`}>
           <button className={`gw-btn${status && status.behind > 0 ? ' gw-btn-accent-soft' : ''}`} disabled={disabled || !!status?.conflictKind} onClick={() => void sync('pull')}>
             <ArrowDownToLine size={14} />{status && status.behind > 0 ? <>拉取<span className="gw-sync-badge">↓{status.behind}</span></> : '拉取'}
           </button>
         </GitTooltip>
-        <GitTooltip title="推送到远端" desc="把本地提交上传到远端；若远端有新提交，会自动先拉取合并再推送">
-          <button className={`gw-btn${status && status.ahead > 0 ? ' gw-btn-accent-soft' : ''}`} disabled={disabled || status?.detached || status?.unborn} onClick={() => void sync('push')}>
+        <GitTooltip title="推送到远端" desc={pullMode === 'manual-merge' ? '如需合并，推送会暂停。请手动提交合并结果后再推送。' : '把本地提交上传到远端；若远端有新提交，会自动先拉取合并再推送'}>
+          <button className={`gw-btn${status && status.ahead > 0 ? ' gw-btn-accent-soft' : ''}`} disabled={disabled || !!status?.conflictKind || status?.detached || status?.unborn} onClick={() => void sync('push')}>
             <ArrowUpFromLine size={14} />{status && !status.upstream ? '首次推送' : status && status.ahead > 0 ? <>推送<span className="gw-sync-badge">↑{status.ahead}</span></> : '推送'}
           </button>
         </GitTooltip>
@@ -1113,12 +1118,13 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
             { label: '一键同步（先拉取再推送）', title: '一步拉取远端更新并推送本地提交', disabled: disabled || !!status?.conflictKind || status?.detached || status?.unborn, action: () => void smartSyncAll() },
             { label: '仅检查远端更新（不改本地代码）', title: '仅查询服务器有没有新提交并刷新 ↑↓ 计数，不改动你本地任何文件 (Fetch)', disabled: busy || !status || status.ownership === 'not-a-repo', action: () => void sync('fetch') },
             { divider: true },
-            { label: `${autoResolveConflict ? '✓ ' : ''}遇冲突时自动派 Agent 智能解决`, title: '开启后，拉取或推送合并发生冲突时会自动派发 Agent 智能处理', ai: true, action: () => updateAutoResolve(!autoResolveConflict) },
+            { label: pullMode === 'manual-merge' ? '手动合并期间暂停自动派 Agent' : `${autoResolveConflict ? '✓ ' : ''}遇冲突时自动派 Agent 智能解决`, disabled: pullMode === 'manual-merge', title: pullMode === 'manual-merge' ? '手动合并时可按需派发 Agent' : '开启后，拉取或推送合并发生冲突时会自动派发 Agent 智能处理', ai: true, action: () => updateAutoResolve(!autoResolveConflict) },
             { divider: true },
-            { label: `${pullMode === 'merge' ? '● ' : '○ '}拉取方式：智能合并（推荐）`, title: '能快进就快进，有分叉时自动合并，避免误报无法快进', action: () => updatePullMode('merge') },
-            { label: `${pullMode === 'rebase' ? '● ' : '○ '}拉取方式：变基更新（线性历史）`, title: '将本地提交重放到远端最新提交之后 (Rebase)', action: () => updatePullMode('rebase') },
+            { label: `${pullMode === 'merge' ? '● ' : '○ '}拉取方式：智能合并（自动提交）`, title: '能快进就快进，分叉且无冲突时自动创建合并提交', action: () => updatePullMode('merge') },
+            { label: `${pullMode === 'manual-merge' ? '● ' : '○ '}拉取方式：手动合并（自己提交）`, title: '能快进就快进，分叉时暂存合并结果并预填提交说明，由你解决冲突并提交', action: () => updatePullMode('manual-merge') },
+            { label: `${pullMode === 'rebase' ? '● ' : '○ '}拉取方式：变基更新（线性历史）`, title: '把本地提交逐个重放到远端最新提交之后，重放的提交会获得新的 ID', action: () => updatePullMode('rebase') },
             { label: `${pullMode === 'ff-only' ? '● ' : '○ '}拉取方式：仅快进（分叉时中止）`, title: '仅当本地未分叉时更新，分叉时报错中止 (ff-only)', action: () => updatePullMode('ff-only') }
-          ])}>{autoResolveConflict && <span className="gw-auto-resolve-badge" aria-label="已开启自动解冲突" />}<ChevronDown size={14} /></button>
+          ])}>{autoResolveConflict && pullMode !== 'manual-merge' && <span className="gw-auto-resolve-badge" aria-label="已开启自动解冲突" />}<ChevronDown size={14} /></button>
         </GitTooltip>
       </div>
       <div className="gw-sep" />
@@ -1219,7 +1225,7 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
           onReposUpdated={() => { refreshRepos(); void refresh() }}
         /> : status ? <>
           <ConflictBanner status={status} actions={actions} onPreview={workingTree}
-            autoResolveConflict={autoResolveConflict} onToggleAutoResolve={updateAutoResolve} />
+            autoResolveConflict={autoResolveConflict} onToggleAutoResolve={pullMode === 'manual-merge' ? undefined : updateAutoResolve} />
           {!compareState && <SmartGuideBar
             status={status}
             mode={mode}

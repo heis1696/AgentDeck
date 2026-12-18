@@ -1858,6 +1858,56 @@ assert.deepEqual(added, ['/picked-repo'])
   assert.deepEqual(last('dispatch').files, ['src/a.txt'])
   assert.equal(last('dispatch').conflictKind, 'merge')
   await click(syncMoreBtn())
+  await click(menuItem(/拉取方式：手动合并/))
+  assert.equal(window.localStorage.getItem('agentdeck:git-workbench:pull-mode'), 'manual-merge')
+  assert.ok(!query('.gw-auto-resolve-badge'))
+  const pendingMerge = { headSha: '8'.repeat(40), message: 'Merge origin/main into main' }
+  const pendingStatus = { ...clean, conflictKind: 'merge', pendingMerge, staged: dirty.staged, totalEntries: dirty.staged.length }
+  const manualSyncStart = count('sync')
+  const manualCommitStart = count('commit')
+  api.sync = async request => {
+    remember('sync', request)
+    status = pendingStatus
+    return ok({ op: 'pull', mergePending: true, summary: '合并待提交' })
+  }
+  await click(syncMoreBtn())
+  await click(menuItem(/一键同步/))
+  await waitFor(() => !!query('.gw-conflict') && /合并待提交/.test(query('.gw-conflict').textContent), '手动拉取应在提交前暂停')
+  assert.equal(last('sync').pullMode, 'manual-merge')
+  assert.equal(count('sync'), manualSyncStart + 1, '待提交时一键同步不得继续推送')
+  assert.equal(count('commit'), manualCommitStart)
+  assert.equal(button(/首次推送|推送/, query('.gw-topbar')).disabled, true)
+  assert.doesNotMatch(query('.gw-conflict').textContent, /冲突已全部解决|完成并继续/)
+  const mergeEditor = () => query('.gw-wt-commit textarea')
+  assert.equal(mergeEditor().value, pendingMerge.message)
+  await input(mergeEditor(), 'reviewed merge')
+  status = { ...pendingStatus, conflictFiles: ['src/a.txt'] }
+  await refresh()
+  assert.equal(button(/^提交合并$/).disabled, true)
+  status = { ...pendingStatus, staged: [], untracked: dirty.untracked }
+  await refresh()
+  assert.equal(mergeEditor().value, 'reviewed merge')
+  const beforeMergeStage = count('stage')
+  await click(button(/^提交合并$/))
+  assert.equal(count('stage'), beforeMergeStage, '合并不得自动加入未跟踪文件')
+  assert.equal(count('commit'), manualCommitStart + 1)
+  assert.equal(last('commit').message, 'reviewed merge')
+  assert.equal(last('commit').expectedMergeHeadSha, pendingMerge.headSha)
+  status = dirty
+  await refresh()
+  api.sync = async request => {
+    remember('sync', request)
+    status = { ...pendingStatus, conflictFiles: ['src/a.txt'] }
+    return { ok: false, code: 'conflict', error: 'merge conflict', conflictKind: 'merge', conflictFiles: ['src/a.txt'] }
+  }
+  await click(button(/^拉取$/, query('.gw-topbar')))
+  await waitFor(() => !!query('.gw-conflict'), '手动拉取冲突显示解决入口')
+  assert.equal(count('dispatch'), dispatchBeforeConflict + 1, '手动合并模式下禁止自动派发')
+  status = dirty
+  await refresh()
+  await click(syncMoreBtn())
+  await click(menuItem(/拉取方式：智能合并/))
+  await click(syncMoreBtn())
   await click(menuItem(/遇冲突时自动派 Agent 智能解决/))
   api.sync = originalSync
 

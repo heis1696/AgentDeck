@@ -36,7 +36,7 @@ function commandFailure(result: GitResult, signal?: AbortSignal, authHost?: stri
     return { ok: false, code: 'git-failed', error: `拉取失败：本地有未提交改动与远端改动冲突，请先提交或点击「贮藏」暂存后再拉取。\n${text}`, ...(result.outputId ? { outputId: result.outputId } : {}) }
   }
   if (/not possible to fast-forward/i.test(text)) {
-    return { ok: false, code: 'git-failed', error: `拉取失败：本地分支与远端已分叉，当前策略为「仅快进」。可在拉取右侧 ▾ 切换为「智能合并」后重试。\n${text}`, ...(result.outputId ? { outputId: result.outputId } : {}) }
+    return { ok: false, code: 'git-failed', error: `本地和远端各有新提交，无法仅快进。可在同步选项中选择「手动合并」后重新拉取。\n${text}`, ...(result.outputId ? { outputId: result.outputId } : {}) }
   }
   return { ok: false, code: /\btimed?\s*out\b|\btimeout\b/i.test(text) ? 'timeout' : 'git-failed', error: text, ...(result.outputId ? { outputId: result.outputId } : {}) }
 }
@@ -223,7 +223,7 @@ export async function sync(
   try {
     if (signal?.aborted) return cancelled()
     if (!input || !['fetch', 'pull', 'push'].includes(input.op)) return { ok: false, code: 'bad-request', error: '无效的同步操作' }
-    if (input.pullMode && !['ff-only', 'merge', 'rebase'].includes(input.pullMode)) return { ok: false, code: 'bad-request', error: '无效的拉取模式' }
+    if (input.pullMode && !['ff-only', 'merge', 'manual-merge', 'rebase'].includes(input.pullMode)) return { ok: false, code: 'bad-request', error: '无效的拉取模式' }
     let args: string[]
     let push: Exclude<Awaited<ReturnType<typeof pushArgs>>, Failure> | undefined
     let preferredRemote: string | undefined
@@ -258,6 +258,12 @@ export async function sync(
         preferredRemote = remote
         args.push('--no-tags', '--no-prune-tags', '--', remote, ...byRemote.get(remote)!)
       }
+    } else if (input.op === 'pull' && input.pullMode === 'manual-merge') {
+      const staged = await ctx.git(['diff', '--cached', '--quiet', '--'], { signal })
+      if (staged.cancelled || signal?.aborted) return cancelled(staged.outputId)
+      if (staged.code === 1) return { ok: false, code: 'dirty-worktree', error: '请先提交或贮藏已暂存的改动，避免混入合并提交。' }
+      if (!staged.ok || staged.truncated) return commandFailure(staged, signal)
+      args = ['pull', '--progress', '--no-rebase', '--ff', '--no-squash', '--no-commit', '--no-autostash']
     } else if (input.op === 'pull') args = input.pullMode === 'rebase'
       ? ['pull', '--progress', '--rebase', '--autostash']
       : input.pullMode === 'merge'
@@ -355,6 +361,7 @@ export async function sync(
       ...(interactive ? { timeoutMs: 300_000 } : {})
     })
     if (result.ok && !result.cancelled) {
+      const mergePending = input.op === 'pull' && await ctx.conflictKind() === 'merge'
       let upstreamWarning = ''
       if (input.op === 'push' && push?.setUpstream) {
         const existing = await ctx.git(['config', '--get', `branch.${push.branchName}.merge`])
@@ -390,7 +397,8 @@ export async function sync(
         ok: true,
         data: {
           op: input.op,
-          summary: formatSyncSummary(input.op, result.stdout, result.stderr) + upstreamWarning,
+          summary: mergePending ? '合并结果已暂存，请检查提交说明和改动后点击「提交合并」。' : formatSyncSummary(input.op, result.stdout, result.stderr) + upstreamWarning,
+          ...(mergePending ? { mergePending: true } : {}),
           ...(credentialSaved ? { credentialSaved } : {}),
           ...(systemCredentialAdopted ? { systemCredentialAdopted } : {})
         },

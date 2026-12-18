@@ -144,6 +144,16 @@ async function fillNumstat(ctx: ReadContext, entries: ParsedPorcelainV2['staged'
   }
 }
 
+async function readPendingMerge(ctx: ReadContext, parsed: ParsedPorcelainV2): Promise<GitWorkbenchStatus['pendingMerge']> {
+  if (ctx.conflictKind !== 'merge') return
+  const merge = await runRead(ctx, ['rev-parse', '--verify', 'MERGE_HEAD'], { maxBytes: 128 })
+  const headSha = merge.stdout.trim()
+  if (!merge.ok || merge.truncated || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(headSha)) return
+  const upstream = parsed.upstream && await runRead(ctx, ['rev-parse', '--verify', '@{upstream}'], { maxBytes: 128 })
+  const source = upstream && upstream.ok && upstream.stdout.trim() === headSha ? parsed.upstream : headSha.slice(0, 12)
+  return { headSha, message: `Merge ${source} into ${parsed.branch || 'HEAD'}` }
+}
+
 export async function getStatus(ctx: ReadContext): Promise<GitUiResult<GitWorkbenchStatus>> {
   try {
     if (ctx.ownership === 'not-a-repo') return { ok: false, code: 'not-a-repo', error: '当前目录不是 Git 仓库' }
@@ -155,9 +165,10 @@ export async function getStatus(ctx: ReadContext): Promise<GitUiResult<GitWorkbe
     const { parsed } = status.data
     if (!branchResult.ok && !branchResult.truncated) return { ok: false, code: 'git-failed', error: gitError(branchResult) }
     const numstat = !parsed.unborn && !parsed.truncated && !branchResult.truncated && parsed.staged.length + parsed.unstaged.length <= 200
-    const [commitResult, remoteOrigin] = await Promise.all([
+    const [commitResult, remoteOrigin, pendingMerge] = await Promise.all([
       parsed.unborn ? Promise.resolve(null) : runRead(ctx, ['log', '-1', '--format=%H%x00%h%x00%s%x00%an%x00%aI'], { maxBytes: 64 * 1024 }),
       resolveRemoteOrigin((args, opts) => runRead(ctx, args, { maxBytes: opts?.maxBytes ?? 16 * 1024 }).then((r) => ({ ...r, cancelled: false })), { currentBranch: parsed.branch }),
+      readPendingMerge(ctx, parsed),
       numstat && fillNumstat(ctx, parsed.unstaged, false),
       numstat && fillNumstat(ctx, parsed.staged, true)
     ])
@@ -181,6 +192,7 @@ export async function getStatus(ctx: ReadContext): Promise<GitUiResult<GitWorkbe
         ...(remoteOrigin ? { remoteOrigin } : {}),
         truncated: parsed.truncated || branchResult.truncated,
         ...(ctx.conflictKind ? { conflictKind: ctx.conflictKind } : {}),
+        ...(pendingMerge ? { pendingMerge } : {}),
         branches: parseBranches(branchResult.stdout, parsed, branchResult.truncated),
         ...(commitFields ? { lastCommit: { hash: commitFields[0], shortHash: commitFields[1], subject: commitFields[2], author: commitFields[3], when: commitFields[4] } } : {}),
         ...(ctx.managedTask ? { managedTask: ctx.managedTask } : {})

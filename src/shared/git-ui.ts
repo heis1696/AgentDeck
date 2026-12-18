@@ -135,6 +135,7 @@ export interface GitWorkbenchStatus {
   behind: number
   conflictKind?: GitConflictKind
   conflictFiles: string[]
+  pendingMerge?: { headSha: string; message: string }
   staged: GitStatusEntry[]
   unstaged: GitStatusEntry[]
   untracked: GitStatusEntry[]
@@ -313,6 +314,7 @@ export interface GitCommitInput {
   dir: string
   message: string
   amend?: boolean
+  expectedMergeHeadSha?: string
   expectedHeadSha?: string
   expectedBranch?: string
 }
@@ -324,7 +326,7 @@ export interface GitCommitData {
   summary: string
 }
 
-export type GitPullMode = 'ff-only' | 'merge' | 'rebase'
+export type GitPullMode = 'ff-only' | 'merge' | 'manual-merge' | 'rebase'
 
 /** 凭据认证方式：pat = 个人访问令牌（2FA 推荐）；password = 账号密码；system = 交给系统凭据管理器 (GCM / 浏览器 2FA/OAuth) 托管 */
 export type GitCredentialMode = 'pat' | 'password' | 'system'
@@ -371,6 +373,7 @@ export interface GitSyncInput {
 }
 
 export interface GitSyncData {
+  mergePending?: boolean
   canAutoPull?: boolean
   pushToken?: string
   pushTargetKey?: string

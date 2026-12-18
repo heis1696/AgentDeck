@@ -333,12 +333,12 @@ export function registerGitUiIpc(ctx: IpcContext): void {
     ...stageFields, includeUntracked: optional(boolean), includeStaged: optional(boolean)
   }), (service, input) => service.discard(input))
   handle('git-ui:commit', (value) => object<GitCommitInput>(value, {
-    ...writeFields, message: content(16 * 1024), amend: optional(boolean)
+    ...writeFields, message: content(16 * 1024), amend: optional(boolean), expectedMergeHeadSha: optional(sha)
   }), (service, input) => service.commit(input))
   handle('git-ui:sync', (value) => object<GitSyncInput>(value, {
     ...writeFields, op: oneOf(['fetch', 'pull', 'push'] as const),
     previewPush: optional(boolean), pushToken: optional(id),
-    pullMode: optional(oneOf(['ff-only', 'merge', 'rebase'] as const)), setUpstream: optional(boolean), opId: optional(id),
+    pullMode: optional(oneOf(['ff-only', 'merge', 'manual-merge', 'rebase'] as const)), setUpstream: optional(boolean), opId: optional(id),
     allowInteractiveAuth: optional(boolean),
     resetSystemCredential: optional(boolean),
     authProviderHint: optional(credentialProvider),

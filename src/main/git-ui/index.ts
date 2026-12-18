@@ -225,7 +225,7 @@ export class GitWorkbenchService implements GitUiBridge {
   conflictAbort(input: GitConflictActionInput) { return this.write(input, 'abort', ctx => conflictAbort(ctx, input)) }
   sync(input: GitSyncInput) {
     return this.operation(input.opId, signal => this.write(input, input.op, (write, ctx) => {
-      if (ctx.conflictKind && input.op === 'pull') throw new GuardError('conflict', '请先处理当前冲突')
+      if (ctx.conflictKind && input.op !== 'fetch') throw new GuardError('conflict', '请先完成或中止当前 Git 操作')
       return sync(write, input, signal, ctx.ownership, this.credentials)
     }))
   }
