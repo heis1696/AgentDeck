@@ -117,14 +117,24 @@ export function WorkspacesView({
                         <span title={activeDir}>{activeDir}</span>
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => void bridge.openPath(activeDir)}
-                      title="在文件管理器中打开该工作区"
-                    >
-                      <ExternalLink size={13} aria-hidden="true" /> 打开目录
-                    </button>
+                    <div className="ws-hub-repo-actions">
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => onChoose('')}
+                        title="取消默认工作区，新建任务默认不分配工作区"
+                      >
+                        取消默认
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => void bridge.openPath(activeDir)}
+                        title="在文件管理器中打开该工作区"
+                      >
+                        <ExternalLink size={13} aria-hidden="true" /> 打开目录
+                      </button>
+                    </div>
                   </div>
                   <WorkspaceGitCard dir={activeDir} />
                 </div>
@@ -142,7 +152,11 @@ export function WorkspacesView({
               </>
             ) : (
               <div className="ws-hub-repo ws-hub-empty">
-                <p>添加工作区后，即可管理项目专属规则、避坑记忆与 Git 状态。</p>
+                <p>
+                  {items.length > 0
+                    ? '当前默认不分配工作区（新建任务不会绑定本地目录）；点击左侧目录可设为默认工作区并管理其规则与记忆。'
+                    : '添加工作区后，即可管理项目专属规则、避坑记忆与 Git 状态。'}
+                </p>
                 <button type="button" className="btn" onClick={onPick}>
                   <Plus size={13} aria-hidden="true" /> 添加工作区
                 </button>

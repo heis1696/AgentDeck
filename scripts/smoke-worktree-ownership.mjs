@@ -210,7 +210,7 @@ try {
   await f.execute()
   // M1 终态即落盘：已交付改动在终态解析时即提交（先于任何替换写），替换写永远不会被收编
   assert.notEqual(runGit(f.worktree.path, 'rev-parse', 'HEAD'), base, 'the terminal delivery is committed at terminal time')
-  assert.equal(runGit(f.worktree.path, 'log', '-1', '--format=%s'), 'agentdeck: child', 'the terminal commit is the child delivery commit')
+  assert.match(runGit(f.worktree.path, 'log', '-1', '--format=%s'), /^agentdeck: snapshot(?: t_[a-z0-9]+_[a-f0-9]{12})?$/, 'the terminal snapshot excludes the child title')
   assert.equal(runGit(f.worktree.path, 'show', 'HEAD:result.txt'), 'delivered', 'the terminal commit captured the delivered content')
   assert.equal(fs.readFileSync(path.join(f.worktree.path, 'result.txt'), 'utf8'), 'replacement in progress\n')
   assert.equal(await git.branchExists(f.repo, 'agentdeck/task-' + f.parent.id), false, 'the old report cannot merge the replacement work')

@@ -11,7 +11,7 @@ import { bindTurn } from './types'
 import { buildCodexMcpOverrides } from './mcp-injection'
 import type { TaskEvent, ThinkingLevel, ToolEditMeta } from '../../shared/types'
 import { ladderFor, resolveThinkingLevel } from '../../shared/thinking'
-import { isJsonObject, jsonObject, jsonString, runCliJsonl, toolEvent, type CliJsonlRunner } from './cli-common'
+import { isJsonObject, jsonObject, jsonString, resolveBackendCwd, runCliJsonl, toolEvent, type CliJsonlRunner } from './cli-common'
 import { parseEditMeta } from './edit-meta'
 import { resolveCli, probeCli, type ResolvedCli } from './cli-locator'
 import { readCodexContextUsage } from './codex-session-reader'
@@ -366,7 +366,7 @@ export function createCodexBackend(): AgentBackend {
       return p.ok ? { ok: true, detail: `codex ${p.version}` } : { ok: false, detail: p.error ?? '未安装' }
     },
     async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, thinking, thinkingProtocol, systemPrompt, mcpEndpoint, extraMcpServers, turn, idleTimeoutMs }) {
-      const dir = workdir || process.cwd()
+      const dir = resolveBackendCwd(workdir)
       let own: Pick<CliJsonlRunner, 'kill'> | null = null
       // 一次性 CLI：每个回合一个进程。回合身份随进程绑定，被杀旧进程的迟到回调带旧身份。
       const runTurn = (turnPrompt: string, resumeId?: string, turnStamp?: BackendTurnStamp, turnThinking?: ThinkingLevel, forkId?: string, turnIdleTimeoutMs = idleTimeoutMs) =>

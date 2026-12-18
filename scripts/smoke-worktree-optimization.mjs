@@ -515,6 +515,426 @@ try {
       '⑦ non-dismissed integration still keeps its worktree by default')
     console.log('PASS ⑦ stale isolated metadata ignore/recycle, residual registration invariant, dismissed integration release')
   }
+
+  // ⑧ 复用池分支占用防御：preflight 零消耗 + 并发抢占最多损失当前一棵热树且跳过注定失败的冷建
+  {
+    const repo = initRepo('repo-pool-occupied-defense')
+    clearWorktreePool()
+    const warm1 = await createWorktree(repo, 'warm-occ-1', 'main', 'child-occ-1')
+    const warm2 = await createWorktree(repo, 'warm-occ-2', 'main', 'child-occ-2')
+    assert.ok(warm1 && warm2)
+    assert.equal((await reclaimWorktree(warm1.path, { repool: true, expectedOwnerTaskId: 'child-occ-1', expectedGenerationId: warm1.metadata.generationId })).status, 'pooled')
+    assert.equal((await reclaimWorktree(warm2.path, { repool: true, expectedOwnerTaskId: 'child-occ-2', expectedGenerationId: warm2.metadata.generationId })).status, 'pooled')
+    const poolBefore = [...worktreePoolEntriesForTest(repo)].sort()
+    assert.equal(poolBefore.length, 2, '⑧a two warm pool entries prepared')
+
+    // ⑧a. preflight 拦下已被主仓库检出的 main：两棵热树路径与磁盘目录均完好，监测以 failed（非 aborted）收口
+    const monitorEventsA = []
+    const occMain = await createWorktreeAtBranch(repo, 'task-occ-main-integrated', 'main', 'leader-occ-main', {
+      allowPoolReuse: true,
+      monitor: {
+        targetId: 'task-occ-main-integrated',
+        targetLabel: '按需集成工作树 main',
+        onMonitorEvent: (ev) => monitorEventsA.push(ev)
+      }
+    })
+    assert.equal(occMain, null, '⑧a already-checked-out branch returns null')
+    assert.deepEqual([...worktreePoolEntriesForTest(repo)].sort(), poolBefore, '⑧a preflight preserves all warm pool entries')
+    assert.equal(fs.existsSync(warm1.path) && fs.existsSync(warm2.path), true, '⑧a preflight leaves both warm pool dirs intact on disk')
+    const endedA = monitorEventsA.filter((e) => e.data?.phase === 'ended')
+    assert.equal(endedA.length, 1, '⑧a emits single terminal monitor event')
+    assert.equal(endedA[0].data?.targetOutcome, 'failed', '⑧a reports branch occupancy as failed (never aborted)')
+
+    // ⑧b. 模拟并发抢占（preflight 后、git switch 前被外部 worktree 抢先检出）：最多逐出当前一棵，其余池条目不动，且跳过冷建 worktree add
+    const raceBranch = 'agentdeck/task-race-occ'
+    runGit(repo, ['branch', raceBranch, 'main'])
+    const racerPath = path.join(temp, 'racer-checkout')
+    let racedOnce = false
+    let coldAddAttempted = false
+    const raceBundle = path.join(temp, 'git-race.mjs')
+    await build({
+      entryPoints: [path.join(root, 'src/main/git.ts')],
+      bundle: true,
+      platform: 'node',
+      format: 'esm',
+      outfile: raceBundle,
+      external: ['electron', 'node:child_process'],
+      plugins: [{
+        name: 'race-cp-shim',
+        setup(b) {
+          b.onResolve({ filter: /^(node:)?child_process$/ }, (args) => {
+            if (args.namespace === 'shim') return { path: 'node:child_process', external: true }
+            return { path: 'race-cp-shim', namespace: 'shim' }
+          })
+          b.onLoad({ filter: /.*/, namespace: 'shim' }, () => ({
+            contents: `
+              import * as real from 'node:child_process';
+              export const execFileSync = real.execFileSync;
+              export const spawnSync = real.spawnSync;
+              export function execFile(cmd, args, opts, cb) {
+                const hook = globalThis.__agentdeckPoolRaceHook;
+                const res = hook ? hook(cmd, args, opts) : undefined;
+                const wrappedCb = (typeof cb === 'function' && res && typeof res.after === 'function')
+                  ? (err, stdout, stderr) => { res.after(err, stdout, stderr); cb(err, stdout, stderr); }
+                  : cb;
+                if (res && Array.isArray(res.args)) {
+                  return real.execFile(res.cmd ?? cmd, res.args, res.opts ?? opts, wrappedCb);
+                }
+                return real.execFile(cmd, args, opts, wrappedCb);
+              }
+              export function spawn(cmd, args, opts) {
+                const hook = globalThis.__agentdeckPoolRaceHook;
+                if (hook) {
+                  const override = hook(cmd, args, opts);
+                  if (override && Array.isArray(override.args)) {
+                    return real.spawn(override.cmd ?? cmd, override.args, override.opts ?? opts);
+                  }
+                }
+                return real.spawn(cmd, args, opts);
+              }
+            `,
+            loader: 'js'
+          }))
+        }
+      }]
+    })
+    const raceGit = await import(pathToFileURL(raceBundle).href)
+    const rWarm1 = await raceGit.createWorktree(repo, 'race-warm-1', 'main', 'race-c1')
+    const rWarm2 = await raceGit.createWorktree(repo, 'race-warm-2', 'main', 'race-c2')
+    assert.ok(rWarm1 && rWarm2)
+    assert.equal((await raceGit.reclaimWorktree(rWarm1.path, { repool: true, expectedOwnerTaskId: 'race-c1', expectedGenerationId: rWarm1.metadata.generationId })).status, 'pooled')
+    assert.equal((await raceGit.reclaimWorktree(rWarm2.path, { repool: true, expectedOwnerTaskId: 'race-c2', expectedGenerationId: rWarm2.metadata.generationId })).status, 'pooled')
+    assert.equal(raceGit.worktreePoolEntriesForTest(repo).length, 2, '⑧b race repo has 2 warm pool entries')
+
+    const monitorEventsB = []
+    const stagesB = []
+    globalThis.__agentdeckPoolRaceHook = (cmd, args) => {
+      if (cmd !== 'git' || !Array.isArray(args)) return
+      if (!racedOnce && args.includes('switch') && args.includes(raceBranch)) {
+        racedOnce = true
+        runGit(repo, ['worktree', 'add', racerPath, raceBranch])
+      }
+      if (args.includes('worktree') && args.includes('add') && args.includes(raceBranch)) {
+        coldAddAttempted = true
+      }
+    }
+    try {
+      const raced = await raceGit.createWorktreeAtBranch(repo, 'task-race-occ-integrated', raceBranch, 'leader-race', {
+        allowPoolReuse: true,
+        monitor: {
+          targetId: 'task-race-occ-integrated',
+          targetLabel: `按需集成工作树 ${raceBranch}`,
+          onMonitorEvent: (ev, meta) => monitorEventsB.push({ ...ev, meta }),
+          onStage: (u) => stagesB.push(u)
+        }
+      })
+      assert.equal(raced, null, '⑧b raced checkout returns null')
+    } finally {
+      delete globalThis.__agentdeckPoolRaceHook
+    }
+    assert.equal(racedOnce, true, '⑧b race hook fired before git switch')
+    assert.equal(coldAddAttempted, false, '⑧b skips doomed cold git worktree add after occupied detection')
+    const remainingPool = raceGit.worktreePoolEntriesForTest(repo)
+    assert.equal(remainingPool.length, 1, `⑧b at most 1 warm entry evicted on race (remaining=${remainingPool.length})`)
+    assert.equal(fs.existsSync(remainingPool[0]), true, '⑧b surviving warm pool tree directory stays intact on disk')
+    const endedB = monitorEventsB.filter((e) => e.data?.phase === 'ended')
+    assert.equal(endedB.length, 1 && endedB[0]?.data?.targetOutcome === 'failed' ? 1 : 0, '⑧b race ends with failed (never aborted)')
+    const stage4B = stagesB.find((u) => u.stage === 'cleanup-verification')
+    assert.ok(
+      stage4B && stage4B.cleanup?.cleaned === true && stage4B.cleanup?.ownership === 'owned' && Array.isArray(stage4B.cleanup?.residue) && stage4B.cleanup.residue.length === 0,
+      `⑧b stage-4 cleanup-verification reports owned clean zero-residue (got ${JSON.stringify(stage4B?.cleanup)})`
+    )
+
+    // ⑧c. detached rebase 占用（无视非英文 locale）：isBranchCheckedOut 识别 rebase-merge/head-name，零损耗保护复用池
+    const rebaseBranch = 'agentdeck/task-rebase-occ'
+    runGit(repo, ['branch', rebaseBranch, 'main'])
+    const detachedWtPath = path.join(temp, 'detached-rebase-wt')
+    runGit(repo, ['worktree', 'add', '--detach', detachedWtPath, 'main'])
+    const dotGitRaw = fs.readFileSync(path.join(detachedWtPath, '.git'), 'utf8')
+    const detachedGitDir = path.resolve(detachedWtPath, /^gitdir:\s*(.+)$/m.exec(dotGitRaw)[1].trim())
+    fs.mkdirSync(path.join(detachedGitDir, 'rebase-merge'), { recursive: true })
+    fs.writeFileSync(path.join(detachedGitDir, 'rebase-merge', 'head-name'), `refs/heads/${rebaseBranch}\n`)
+    const poolBeforeRebase = [...raceGit.worktreePoolEntriesForTest(repo)].sort()
+    const rebaseOcc = await raceGit.createWorktreeAtBranch(repo, 'task-rebase-occ-integrated', rebaseBranch, 'leader-rebase', { allowPoolReuse: true })
+    assert.equal(rebaseOcc, null, '⑧c detached rebase branch occupancy returns null')
+    assert.deepEqual([...raceGit.worktreePoolEntriesForTest(repo)].sort(), poolBeforeRebase, '⑧c detached rebase occupancy leaves warm pool untouched')
+
+    // ⑧d. reopenWorktreeForBranch Path 1 在最后一次 probeCurrentBranch（HEAD 探测）期间原地 G1 -> detached G2 换代：
+    //     零 await 同步磁盘终检必须在 git clean 前截断，禁止清理 G2 未跟踪文件且不覆写 G2 侧车
+    const reopenBranch = 'agentdeck/child-reopen-toctou'
+    const reopenWt = await raceGit.createWorktree(repo, 'reopen-toctou-wt', 'main', 'child-toctou')
+    assert.ok(reopenWt)
+    assert.equal((await raceGit.reclaimWorktree(reopenWt.path, { repool: true, expectedOwnerTaskId: 'child-toctou', expectedGenerationId: reopenWt.metadata.generationId })).status, 'pooled')
+    runGit(repo, ['branch', reopenBranch, 'main'])
+    let cleanSpawnedOnG2 = false
+    let swappedToG2 = false
+    let sparseSeen = false
+    const g2MarkerFile = path.join(reopenWt.path, 'g2-untracked.txt')
+    const reopenDotGit = fs.readFileSync(path.join(reopenWt.path, '.git'), 'utf8')
+    const reopenGitDir = path.resolve(reopenWt.path, /^gitdir:\s*(.+)$/m.exec(reopenDotGit)[1].trim())
+    const targetCwdOf = (args, opts) => opts?.cwd || (Array.isArray(args) && args[0] === '-C' ? args[1] : undefined)
+    globalThis.__agentdeckPoolRaceHook = (cmd, args, opts) => {
+      if (cmd !== 'git' || !Array.isArray(args)) return
+      const cwd = targetCwdOf(args, opts)
+      if (args.includes('config') && args.includes('core.sparseCheckout')) {
+        sparseSeen = true
+      }
+      // 在稀疏检查之后、最后一次 verifyPoolEntryForAcquisition 内部 probeCurrentBranch（rev-parse --abbrev-ref HEAD）
+      // 成功读到 detached HEAD 之后、结果返回调用方之前注入 G1 -> detached G2 换代，确保只有零 await 同步终检能拦截
+      if (sparseSeen && !swappedToG2 && args.includes('rev-parse') && args.includes('--abbrev-ref') && cwd && path.resolve(cwd) === path.resolve(reopenWt.path)) {
+        return {
+          after: (err, stdout) => {
+            assert.equal(!err && String(stdout).trim() === 'HEAD', true, '⑧d async probeCurrentBranch must observe detached HEAD before late swap')
+            swappedToG2 = true
+            fs.writeFileSync(path.join(reopenGitDir, 'agentdeck-generation'), 'gen-external-g2\n')
+            fs.writeFileSync(g2MarkerFile, 'external untracked data\n')
+          }
+        }
+      }
+      if (args.includes('clean') && cwd && path.resolve(cwd) === path.resolve(reopenWt.path)) {
+        cleanSpawnedOnG2 = true
+      }
+    }
+    let reopenedD
+    try {
+      reopenedD = await raceGit.reopenWorktreeForBranch(repo, reopenWt.path, reopenBranch, runGit(repo, ['rev-parse', 'HEAD']), 'child-toctou')
+      assert.equal(reopenedD.ok, false, '⑧d Path 1 late probeCurrentBranch G1->detached G2 swap fails closed')
+    } finally {
+      delete globalThis.__agentdeckPoolRaceHook
+    }
+    assert.equal(swappedToG2, true, '⑧d generation swap fired after final probeCurrentBranch succeeded')
+    assert.equal(String(reopenedD?.reason ?? '').includes('磁盘代际已变更'), true, `⑧d must be caught by sync disk check (got ${reopenedD?.reason})`)
+    assert.equal(cleanSpawnedOnG2, false, '⑧d Path 1 MUST NOT run git clean after late generation swap G1->detached G2')
+    assert.equal(fs.readFileSync(g2MarkerFile, 'utf8'), 'external untracked data\n', '⑧d external G2 untracked file preserved')
+
+    // ⑧d2. 同步终检严格校验 commondir 实盘存在与 detached HEAD 合法 OID 格式：
+    //      在异步 probeCurrentBranch 成功读到 HEAD 返回调用方之前注入损坏（异步检验已放行），确保仅同步终检阻断 git clean
+    for (const variant of ['missing-commondir', 'malformed-head']) {
+      const vBranch = `agentdeck/child-reopen-${variant}`
+      const vWt = await raceGit.createWorktree(repo, `reopen-${variant}-wt`, 'main', `child-${variant}`)
+      assert.ok(vWt)
+      assert.equal((await raceGit.reclaimWorktree(vWt.path, { repool: true, expectedOwnerTaskId: `child-${variant}`, expectedGenerationId: vWt.metadata.generationId })).status, 'pooled')
+      runGit(repo, ['branch', vBranch, 'main'])
+      const vDotGit = fs.readFileSync(path.join(vWt.path, '.git'), 'utf8')
+      const vGitDir = path.resolve(vWt.path, /^gitdir:\s*(.+)$/m.exec(vDotGit)[1].trim())
+      const vMarker = path.join(vWt.path, `${variant}-keep.txt`)
+      let vSparseSeen = false
+      let vCorrupted = false
+      let vCleanSpawned = false
+      globalThis.__agentdeckPoolRaceHook = (cmd, args, opts) => {
+        if (cmd !== 'git' || !Array.isArray(args)) return
+        const cwd = targetCwdOf(args, opts)
+        if (args.includes('config') && args.includes('core.sparseCheckout')) vSparseSeen = true
+        if (vSparseSeen && !vCorrupted && args.includes('rev-parse') && args.includes('--abbrev-ref') && cwd && path.resolve(cwd) === path.resolve(vWt.path)) {
+          return {
+            after: (err, stdout) => {
+              assert.equal(!err && String(stdout).trim() === 'HEAD', true, `⑧d2 ${variant} async probeCurrentBranch succeeded on detached HEAD`)
+              vCorrupted = true
+              fs.writeFileSync(vMarker, `preserve-${variant}\n`)
+              if (variant === 'missing-commondir') {
+                fs.rmSync(path.join(vGitDir, 'commondir'), { force: true })
+              } else {
+                fs.writeFileSync(path.join(vGitDir, 'HEAD'), 'corrupted-not-a-sha-oid\n')
+              }
+            }
+          }
+        }
+        if (args.includes('clean') && cwd && path.resolve(cwd) === path.resolve(vWt.path)) {
+          vCleanSpawned = true
+        }
+      }
+      let vRes
+      try {
+        vRes = await raceGit.reopenWorktreeForBranch(repo, vWt.path, vBranch, runGit(repo, ['rev-parse', 'HEAD']), `child-${variant}`)
+        assert.equal(vRes.ok, false, `⑧d2 ${variant} fails closed`)
+      } finally {
+        delete globalThis.__agentdeckPoolRaceHook
+      }
+      assert.equal(vCorrupted, true, `⑧d2 ${variant} corruption injected after async probeCurrentBranch succeeded`)
+      const expectedToken = variant === 'missing-commondir' ? 'commondir' : 'OID'
+      assert.equal(String(vRes?.reason ?? '').includes(expectedToken), true, `⑧d2 ${variant} must be caught specifically by verifyPoolEntryDiskSync (${expectedToken}, got ${vRes?.reason})`)
+      assert.equal(vCleanSpawned, false, `⑧d2 ${variant} MUST NOT spawn git clean`)
+      assert.equal(fs.readFileSync(vMarker, 'utf8'), `preserve-${variant}\n`, `⑧d2 ${variant} untracked file preserved`)
+    }
+
+    // ⑧e. switch 失败（非英文 stderr）且随后 isBranchCheckedOut 复查失败（!rechecked.ok）：立即停止消耗剩余热树
+    raceGit.clearWorktreePool()
+    const uWarm1 = await raceGit.createWorktree(repo, 'unk-warm-1', 'main', 'unk-c1')
+    const uWarm2 = await raceGit.createWorktree(repo, 'unk-warm-2', 'main', 'unk-c2')
+    assert.ok(uWarm1 && uWarm2)
+    assert.equal((await raceGit.reclaimWorktree(uWarm1.path, { repool: true, expectedOwnerTaskId: 'unk-c1', expectedGenerationId: uWarm1.metadata.generationId })).status, 'pooled')
+    assert.equal((await raceGit.reclaimWorktree(uWarm2.path, { repool: true, expectedOwnerTaskId: 'unk-c2', expectedGenerationId: uWarm2.metadata.generationId })).status, 'pooled')
+    const unkBranch = 'agentdeck/task-unk-recheck'
+    runGit(repo, ['branch', unkBranch, 'main'])
+    let switchFailedOnce = false
+    let recheckListForcedFail = false
+    globalThis.__agentdeckPoolRaceHook = (cmd, args) => {
+      if (cmd !== 'git' || !Array.isArray(args)) return
+      if (!switchFailedOnce && args.includes('switch') && args.includes(unkBranch)) {
+        switchFailedOnce = true
+        // 模拟非英文 Git 错误（不含英文 already used by worktree）
+        return { cmd: process.execPath, args: ['-e', 'process.stderr.write("fatal: branch besetzt durch anderen Arbeitsbaum\\n"); process.exit(128)'] }
+      }
+      if (switchFailedOnce && args.includes('worktree') && args.includes('list') && args.includes('-z')) {
+        recheckListForcedFail = true
+        // 模拟 switch 失败后的 isBranchCheckedOut 复查命令本身失败（!rechecked.ok）
+        return { cmd: process.execPath, args: ['-e', 'process.stderr.write("fatal: worktree list unavailable\\n"); process.exit(128)'] }
+      }
+      if (switchFailedOnce && args.includes('worktree') && args.includes('add')) {
+        // 阻止冷建把测试跑偏（本用例只验证复用池扫描在 !rechecked.ok 后立刻止损）
+        return { cmd: process.execPath, args: ['-e', 'process.exit(128)'] }
+      }
+    }
+    try {
+      const unkRes = await raceGit.createWorktreeAtBranch(repo, 'task-unk-integrated', unkBranch, 'leader-unk', { allowPoolReuse: true })
+      assert.equal(unkRes, null, '⑧e returns null')
+    } finally {
+      delete globalThis.__agentdeckPoolRaceHook
+    }
+    assert.equal(switchFailedOnce && recheckListForcedFail, true, '⑧e simulated non-English switch error + failed recheck')
+    assert.equal(raceGit.worktreePoolEntriesForTest(repo).length, 1, '⑧e stops draining remaining pool entries on !rechecked.ok')
+
+    // ⑧f. reopenWorktreeForBranch Path 1 并发抢占：输出阶段 4 cleanup-verification，返回失败且不落入 Path 2 冷建
+    const p1RaceBranch = 'agentdeck/child-p1-race'
+    const p1Wt = await raceGit.createWorktree(repo, 'p1-race-wt', 'main', 'child-p1-race')
+    assert.ok(p1Wt)
+    assert.equal((await raceGit.reclaimWorktree(p1Wt.path, { repool: true, expectedOwnerTaskId: 'child-p1-race', expectedGenerationId: p1Wt.metadata.generationId })).status, 'pooled')
+    runGit(repo, ['branch', p1RaceBranch, 'main'])
+    let p1Raced = false
+    let p1ColdAddAttempted = false
+    const p1Events = []
+    const p1Stages = []
+    const p1RacerDir = path.join(temp, 'p1-racer-checkout')
+    globalThis.__agentdeckPoolRaceHook = (cmd, args) => {
+      if (cmd !== 'git' || !Array.isArray(args)) return
+      if (!p1Raced && args.includes('switch') && args.includes(p1RaceBranch)) {
+        p1Raced = true
+        runGit(repo, ['worktree', 'add', p1RacerDir, p1RaceBranch])
+      }
+      if (args.includes('worktree') && args.includes('add') && args.includes(p1RaceBranch)) {
+        p1ColdAddAttempted = true
+      }
+    }
+    try {
+      const p1Res = await raceGit.reopenWorktreeForBranch(repo, p1Wt.path, p1RaceBranch, runGit(repo, ['rev-parse', 'HEAD']), 'child-p1-race', {
+        monitor: {
+          targetId: 'p1-race-wt',
+          targetLabel: `重开工作树 ${p1RaceBranch}`,
+          onMonitorEvent: (ev, meta) => p1Events.push({ ...ev, meta }),
+          onStage: (u) => p1Stages.push(u)
+        }
+      })
+      assert.equal(p1Res.ok, false, '⑧f Path 1 concurrent race returns ok:false')
+    } finally {
+      delete globalThis.__agentdeckPoolRaceHook
+    }
+    assert.equal(p1Raced, true, '⑧f Path 1 race fired before switch')
+    assert.equal(p1ColdAddAttempted, false, '⑧f Path 1 occupied branch MUST NOT fall through to Path 2 cold worktree add')
+    const p1Stage4 = p1Stages.find((u) => u.stage === 'cleanup-verification')
+    assert.ok(
+      p1Stage4 && p1Stage4.cleanup?.cleaned === true && p1Stage4.cleanup?.ownership === 'owned' && Array.isArray(p1Stage4.cleanup?.residue) && p1Stage4.cleanup.residue.length === 0,
+      `⑧f Path 1 stage-4 cleanup-verification reports owned clean zero-residue (got ${JSON.stringify(p1Stage4?.cleanup)})`
+    )
+    const p1Ended = p1Events.filter((e) => e.data?.phase === 'ended')
+    assert.equal(p1Ended.length === 1 && p1Ended[0].data?.targetOutcome === 'failed', true, '⑧f Path 1 ends with failed')
+
+    // ⑧g. reopenWorktreeForBranch Path 1 在复查阶段调用方失活/取消：立即按 aborted 收口，不进入 Path 2
+    const p1AbortBranch = 'agentdeck/child-p1-abort'
+    const p1AbortWt = await raceGit.createWorktree(repo, 'p1-abort-wt', 'main', 'child-p1-abort')
+    assert.ok(p1AbortWt)
+    assert.equal((await raceGit.reclaimWorktree(p1AbortWt.path, { repool: true, expectedOwnerTaskId: 'child-p1-abort', expectedGenerationId: p1AbortWt.metadata.generationId })).status, 'pooled')
+    runGit(repo, ['branch', p1AbortBranch, 'main'])
+    let callerActive = true
+    let p1AbortColdAdd = false
+    let p1AbortSwitched = false
+    const p1AbortEvents = []
+    const p1AbortStages = []
+    globalThis.__agentdeckPoolRaceHook = (cmd, args) => {
+      if (cmd !== 'git' || !Array.isArray(args)) return
+      if (!p1AbortSwitched && args.includes('switch') && args.includes(p1AbortBranch)) {
+        p1AbortSwitched = true
+        return { cmd: process.execPath, args: ['-e', 'process.stderr.write("fatal: non-english switch failure\\n"); process.exit(128)'] }
+      }
+      if (p1AbortSwitched && args.includes('worktree') && args.includes('list') && args.includes('-z')) {
+        // 在复查期间模拟调用方被取消/失活
+        callerActive = false
+      }
+      if (p1AbortSwitched && args.includes('worktree') && args.includes('add')) {
+        p1AbortColdAdd = true
+      }
+    }
+    try {
+      const p1AbortRes = await raceGit.reopenWorktreeForBranch(repo, p1AbortWt.path, p1AbortBranch, runGit(repo, ['rev-parse', 'HEAD']), 'child-p1-abort', {
+        monitor: {
+          targetId: 'p1-abort-wt',
+          targetLabel: `重开工作树 ${p1AbortBranch}`,
+          isCallerActive: () => callerActive,
+          onMonitorEvent: (ev, meta) => p1AbortEvents.push({ ...ev, meta }),
+          onStage: (u) => p1AbortStages.push(u)
+        }
+      })
+      assert.equal(p1AbortRes.ok, false, '⑧g Path 1 abort during recheck returns ok:false')
+    } finally {
+      delete globalThis.__agentdeckPoolRaceHook
+    }
+    assert.equal(p1AbortColdAdd, false, '⑧g Path 1 abort during recheck does NOT fall through to Path 2')
+    const p1AbortStage4 = p1AbortStages.find((u) => u.stage === 'cleanup-verification')
+    assert.ok(
+      p1AbortStage4 && p1AbortStage4.cleanup?.cleaned === true && p1AbortStage4.cleanup?.ownership === 'owned' && Array.isArray(p1AbortStage4.cleanup?.residue) && p1AbortStage4.cleanup.residue.length === 0,
+      `⑧g Path 1 abort stage-4 cleanup-verification reports owned clean zero-residue (got ${JSON.stringify(p1AbortStage4?.cleanup)})`
+    )
+    const p1AbortEnded = p1AbortEvents.filter((e) => e.data?.phase === 'ended')
+    assert.equal(p1AbortEnded.length === 1 && p1AbortEnded[0].data?.exit === 'inactive' && p1AbortEnded[0].data?.reasonCode === 'caller-inactive', true, `⑧g Path 1 abort ends with inactive/caller-inactive (got ${JSON.stringify(p1AbortEnded[0]?.data)})`)
+
+    // ⑧h. 交接前最终 verifyWorktreeGeneration 期间调用方取消：禁止写入新 owner 侧车并返回中止，绝不返回 reused
+    raceGit.clearWorktreePool()
+    const hWarm = await raceGit.createWorktree(repo, 'handover-cancel-wt', 'main', 'hc-c1')
+    assert.ok(hWarm)
+    assert.equal((await raceGit.reclaimWorktree(hWarm.path, { repool: true, expectedOwnerTaskId: 'hc-c1', expectedGenerationId: hWarm.metadata.generationId })).status, 'pooled')
+    const hcBranch = 'agentdeck/task-handover-cancel'
+    runGit(repo, ['branch', hcBranch, 'main'])
+    let hcActive = true
+    let hcStatusDone = false
+    let hcRevokedDuringFinalGen = false
+    const hcEvents = []
+    globalThis.__agentdeckPoolRaceHook = (cmd, args, opts) => {
+      if (cmd !== 'git' || !Array.isArray(args)) return
+      const cwd = targetCwdOf(args, opts)
+      if (args.includes('status') && args.includes('--porcelain') && cwd && path.resolve(cwd) === path.resolve(hWarm.path)) {
+        hcStatusDone = true
+      }
+      if (hcStatusDone && !hcRevokedDuringFinalGen && args.includes('rev-parse') && args.includes('--git-common-dir')) {
+        hcRevokedDuringFinalGen = true
+        hcActive = false
+      }
+    }
+    try {
+      const hcRes = await raceGit.createWorktreeAtBranch(repo, 'task-hc-integrated', hcBranch, 'leader-hc', {
+        allowPoolReuse: true,
+        monitor: {
+          targetId: 'task-hc-integrated',
+          targetLabel: `按需集成工作树 ${hcBranch}`,
+          isCallerActive: () => hcActive,
+          onMonitorEvent: (ev, meta) => hcEvents.push({ ...ev, meta })
+        }
+      })
+      assert.equal(hcRes, null, '⑧h cancel during final verifyWorktreeGeneration must NOT return reused')
+    } finally {
+      delete globalThis.__agentdeckPoolRaceHook
+    }
+    assert.equal(hcRevokedDuringFinalGen, true, '⑧h revocation injected during final verifyWorktreeGeneration')
+    const hcEnded = hcEvents.filter((e) => e.data?.phase === 'ended')
+    assert.equal(hcEnded.length === 1 && hcEnded[0].data?.exit === 'inactive' && hcEnded[0].data?.reasonCode === 'caller-inactive', true, `⑧h ends with inactive/caller-inactive (got ${JSON.stringify(hcEnded[0]?.data)})`)
+    const hcSidecar = path.join(repo, '.agentdeck-worktrees', '.metadata', 'handover-cancel-wt.json')
+    if (fs.existsSync(hcSidecar)) {
+      const parsed = JSON.parse(fs.readFileSync(hcSidecar, 'utf8'))
+      assert.notEqual(parsed.ownerTaskId, 'leader-hc', '⑧h must NOT write active ownerTaskId sidecar after cancellation during final generation check')
+    }
+
+    raceGit.clearWorktreePool()
+    clearWorktreePool()
+    console.log('PASS ⑧ pool branch-occupied defense (preflight + race + stage-4 + detached rebase + Path 1 late-TOCTOU/race/abort + !rechecked.ok + handover-cancel)')
+  }
 } finally {
   try { clearWorktreePool() } catch {}
   fs.rmSync(temp, { recursive: true, force: true })

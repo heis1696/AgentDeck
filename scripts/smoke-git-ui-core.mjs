@@ -46,7 +46,9 @@ try {
     stdin: { contents: ['index', 'lock', 'exec', 'output', 'sync', 'credentials', 'integration', 'guard'].map(name => `export * from './src/main/git-ui/${name}'`).join('\n') + `
       export * from './src/shared/git-ui'
       export * from './src/main/ipc/git-ui'
-      export { createWorktreeAtBranch } from './src/main/git'
+      export { createWorktreeAtBranch, resolveInheritedIntegrationState } from './src/main/git'
+      export { TaskStore } from './src/main/store'
+      export { createExecutionOwner } from './src/main/persistence'
       export { mergeTaskIntegrationToBase } from './src/main/auto-merge'
       export { handlers } from 'electron'`, resolveDir: root },
     plugins: [{ name: 'ipc-stub', setup(builder) {
@@ -464,8 +466,46 @@ try {
   git('remote', 'add', 'origin', remote)
   code(await service.sync({ dir, op: 'push', setUpstream: true, expectedHeadSha: '0'.repeat(40) }), 'stale-ref')
   code(await service.sync({ dir, op: 'push', setUpstream: true, expectedBranch: 'other' }), 'stale-ref')
-  data(await service.sync({ dir, op: 'push', setUpstream: true, expectedHeadSha: git('rev-parse', 'HEAD'), expectedBranch: 'main' }))
+  const previewPush = () => service.sync({ dir, op: 'push', previewPush: true })
+  git('config', 'remote.origin.mirror', 'true')
+  code(await previewPush(), 'bad-request')
+  git('config', '--unset', 'remote.origin.mirror')
+  git('config', 'push.default', 'matching')
+  git('config', 'push.followTags', 'true')
+  git('config', 'remote.origin.push', 'refs/heads/*:refs/heads/*')
+  git('branch', 'agentdeck/private')
+  git('tag', '-a', 'private-test', '-m', 'local')
+  code(await service.branchOp({ dir, op: 'merge', name: 'agentdeck/private', refKind: 'local' }), 'bad-request')
+  const preview = data(await previewPush())
+  assert.match(preview.summary, /main → origin\/main/)
+  code(await service.sync({ dir, op: 'push', pushToken: 'stale' }), 'stale-ref')
+  data(await service.sync({ dir, op: 'push', pushToken: preview.pushToken, setUpstream: true, expectedHeadSha: git('rev-parse', 'HEAD'), expectedBranch: 'main' }))
+  data(await service.sync({ dir, op: 'push', pushToken: data(await previewPush()).pushToken }))
+  assert.deepEqual(git('ls-remote', '--refs', 'origin').split(/\r?\n/).map(line => line.split('\t')[1]), ['refs/heads/main', 'refs/tags/remote-only'])
+  git('config', '--unset', 'remote.origin.push')
+  git('switch', 'agentdeck/private')
+  code(await previewPush(), 'bad-request')
+  git('switch', '-c', 'legacy-worker-test')
+  git('commit', '--allow-empty', '--author=AgentDeck Worker <agentdeck@local>', '-m', 'legacy')
+  assert.match(data(await previewPush()).summary, /AgentDeck Worker/)
+  git('switch', 'main')
   assert.equal(git('rev-parse', '@{upstream}'), git('rev-parse', 'HEAD'))
+  const confirmedPush = data(await previewPush())
+  assert.equal(confirmedPush.canAutoPull, true)
+  git('remote', 'add', 'fork', remote)
+  git('config', 'branch.main.pushRemote', 'fork')
+  assert.equal(data(await previewPush()).canAutoPull, false)
+  code(await service.sync({ dir, op: 'pull', pushToken: confirmedPush.pushToken }), 'stale-ref')
+  git('config', '--unset', 'branch.main.pushRemote')
+  git('remote', 'remove', 'fork')
+  const mergeMain = git('rev-parse', 'HEAD')
+  git('switch', '-c', 'manual-target')
+  git('config', 'branch.manual-target.mergeOptions', '--no-commit')
+  const mergeInput = { dir, op: 'merge', name: 'legacy-worker-test', refKind: 'local', noFf: true, expectedHeadSha: mergeMain, expectedBranch: 'manual-target' }
+  code(await service.branchOp({ ...mergeInput, expectedSourceSha: mergeMain }), 'stale-ref')
+  data(await service.branchOp({ ...mergeInput, expectedSourceSha: git('rev-parse', 'legacy-worker-test') }))
+  assert.equal(git('rev-list', '--parents', '-1', 'HEAD').split(' ').length, 3)
+  git('switch', 'main')
   data(await service.sync({ dir, op: 'fetch' }))
   for (const allowInteractiveAuth of [false, true]) {
     data(await handlers.get('git-ui:sync')({}, { dir, op: 'fetch', allowInteractiveAuth }))
@@ -1357,6 +1397,171 @@ try {
       assert.equal(store.get('multi-pending').integration.branch, 'agentdeck/task-m2')
       data(await tierSvc.dismissIntegration({ dir: repo, taskId: 'multi-pending', branch: 'agentdeck/task-m2' }))
       assert.equal(store.get('multi-pending').integration.mode, 'dismissed')
+
+      // Blocker 回归：源任务 pendingBranches=[B, A] 且托管目录 P 检出 A（接力后继共享 P）；
+      // 仅对 B 请求 cleanup:true 时，绝不可误标后继 dismissed 或强删检出 A 的托管目录 P！
+      g('checkout', '-b', 'agentdeck/task-branch-a')
+      put('branch-a.txt', 'branch a\n'); g('add', '.'); g('commit', '-m', 'branch a')
+      g('checkout', 'main')
+      g('checkout', '-b', 'agentdeck/task-branch-b')
+      put('branch-b.txt', 'branch b\n'); g('add', '.'); g('commit', '-m', 'branch b')
+      g('checkout', 'main')
+      const wtA = await createWorktreeAtBranch(repo, 'task-branch-a-integrated', 'agentdeck/task-branch-a', 'src-ab')
+      assert.ok(wtA)
+      fs.writeFileSync(path.join(wtA.path, 'uncommitted-a.txt'), 'must survive\n')
+      storeTasks.push(
+        {
+          id: 'src-ab', title: 'src AB', status: 'done', workdir: wtA.path, worktree: wtA.metadata,
+          createdAt: Date.now() - 10_000,
+          integration: { branch: 'agentdeck/task-branch-b', mode: 'fallback_dirty', pendingBranches: ['agentdeck/task-branch-b', 'agentdeck/task-branch-a'] }
+        },
+        {
+          id: 'succ-a', title: 'successor on A', status: 'done', continuesFrom: 'src-ab', workdir: wtA.path, worktree: { ...wtA.metadata },
+          createdAt: Date.now() - 5_000
+        }
+      )
+      const dismissB = data(await tierSvc.dismissIntegration({ dir: repo, taskId: 'src-ab', branch: 'agentdeck/task-branch-b', cleanup: true }))
+      assert.equal(dismissB.deletedBranch, true, 'target branch B deleted')
+      assert.equal(dismissB.removedWorktree, false, 'worktree P checked out on A must NOT be deleted when dismissing B')
+      assert.equal(fs.existsSync(wtA.path), true, 'directory P survives')
+      assert.equal(fs.readFileSync(path.join(wtA.path, 'uncommitted-a.txt'), 'utf8'), 'must survive\n', 'uncommitted changes on A survive')
+      assert.deepEqual(store.get('src-ab').integration.pendingBranches, ['agentdeck/task-branch-a'])
+      assert.equal(store.get('succ-a').integration, undefined, 'successor holding P(A) must NOT be marked dismissed when dismissing B')
+
+      // Medium 回归：共享 P(A) 的后继记录了无关降级分支 C 时，工作台仍必须把 A 判作待合入（归属源任务 src-ab）
+      g('checkout', '-b', 'agentdeck/task-branch-c')
+      put('branch-c.txt', 'branch c\n'); g('add', '.'); g('commit', '-m', 'branch c')
+      g('checkout', 'main')
+      store.update('succ-a', {
+        integration: { branch: 'agentdeck/task-branch-c', mode: 'fallback_dirty', pendingBranches: ['agentdeck/task-branch-c'] }
+      })
+      const itemsAfterC = data(await tierSvc.integrations(repo)).items
+      const itemA = itemsAfterC.find((i) => i.branch === 'agentdeck/task-branch-a')
+      assert.ok(itemA && itemA.needsMerge === true && itemA.taskId === 'src-ab', `branch A must stay pending under src-ab despite successor fallback C (got ${JSON.stringify(itemA)})`)
+
+      // Medium 回归 2：弃用后继上的无关分支 C 后，工作台绝不可仅凭后继共享 worktree(A) 把源任务的 A 判作 dismissed/archived
+      data(await tierSvc.dismissIntegration({ dir: repo, taskId: 'succ-a', branch: 'agentdeck/task-branch-c', cleanup: false }))
+      const itemsAfterDismissC = data(await tierSvc.integrations(repo)).items
+      const itemAAfterDismissC = itemsAfterDismissC.find((i) => i.branch === 'agentdeck/task-branch-a')
+      assert.ok(
+        itemAAfterDismissC && itemAAfterDismissC.needsMerge === true && !itemAAfterDismissC.archived && itemAAfterDismissC.taskId === 'src-ab',
+        `dismissing unrelated branch C on successor must NOT archive or dismiss A (got ${JSON.stringify(itemAAfterDismissC)})`
+      )
+
+      // Medium 回归 3：后继在共享树 P(A) 上记录 { branch:'main', mode:'merged_to_base', pendingBranches:[C2] } 时，
+      // 弃用 C2 必须落 branch:C2（而非保留 branch:'main'），否则工作台会把源任务的 A 误判 dismissed/archived
+      g('checkout', '-b', 'agentdeck/task-branch-c2')
+      put('branch-c2.txt', 'branch c2\n'); g('add', '.'); g('commit', '-m', 'branch c2')
+      g('checkout', 'main')
+      store.update('succ-a', {
+        integration: { branch: 'main', targetBranch: 'main', mode: 'merged_to_base', pendingBranches: ['agentdeck/task-branch-c2'] }
+      })
+      data(await tierSvc.dismissIntegration({ dir: repo, taskId: 'succ-a', branch: 'agentdeck/task-branch-c2', cleanup: false }))
+      assert.equal(store.get('succ-a').integration.branch, 'agentdeck/task-branch-c2', 'dismissing last pending C2 from merged_to_base/main records branch=C2')
+      assert.equal(store.get('succ-a').integration.mode, 'dismissed')
+      const itemsAfterDismissC2 = data(await tierSvc.integrations(repo)).items
+      const itemAAfterDismissC2 = itemsAfterDismissC2.find((i) => i.branch === 'agentdeck/task-branch-a')
+      assert.ok(
+        itemAAfterDismissC2 && itemAAfterDismissC2.needsMerge === true && !itemAAfterDismissC2.archived && itemAAfterDismissC2.taskId === 'src-ab',
+        `dismissing C2 from merged_to_base/main+pendingBranches on shared-tree successor must NOT archive A (got ${JSON.stringify(itemAAfterDismissC2)})`
+      )
+
+      // Blocker 并发回归 1：会话释放期间持有者任务进入 running → 锁内复验与 remove 前守卫必须阻止 force:true 删工作树
+      const raceDeps = {
+        ...deps,
+        runner: {
+          ...deps.runner,
+          releaseWorktreeSessions: async () => {
+            store.update('succ-a', { status: 'running' })
+            return true
+          }
+        }
+      }
+      const dismissARace = data(await dismissIntegration(raceDeps, repo, { dir: repo, taskId: 'src-ab', branch: 'agentdeck/task-branch-a', cleanup: true }))
+      assert.equal(dismissARace.removedWorktree, false, 'dismissIntegration must NOT force-delete worktree when holder enters running during releaseWorktreeSessions')
+      assert.equal(fs.existsSync(wtA.path), true, 'worktree P survives mid-cleanup running holder race')
+      assert.equal(fs.readFileSync(path.join(wtA.path, 'uncommitted-a.txt'), 'utf8'), 'must survive\n', 'uncommitted file survives mid-cleanup running holder race')
+      store.update('succ-a', { status: 'done' })
+
+      // Blocker 并发回归 2（真实 TaskStore 互斥）：清理开始且已取样持有者之后，新增持有者在删除窗口内尝试 claimRun 或继承绑定该目录，
+      // 均必须被共享目录删除锁原子拒绝，彻底闭合新增持有者与 worktree remove 的竞态窗口
+      const { TaskStore, createExecutionOwner, resolveInheritedIntegrationState } = createRequire(import.meta.url)(outfile)
+      const lockStoreDir = fs.mkdtempSync(path.join(temp, 'dismiss-lock-store-'))
+      const realStore = new TaskStore(lockStoreDir)
+      g('checkout', '-b', 'agentdeck/task-lock-del')
+      put('lock-del.txt', 'lock del\n'); g('add', '.'); g('commit', '-m', 'lock del')
+      g('checkout', 'main')
+      const wtLock = await createWorktreeAtBranch(repo, 'task-lock-del-integrated', 'agentdeck/task-lock-del', 'lock-seed')
+      assert.ok(wtLock)
+      const lockTask = realStore.create({ title: 'lock-src', prompt: 'p', workdir: wtLock.path, backend: 'zcode', worktree: wtLock.metadata })
+      const lockMeta = { ...wtLock.metadata, ownerTaskId: lockTask.id }
+      fs.writeFileSync(path.join(repo, '.agentdeck-worktrees', '.metadata', 'task-lock-del-integrated.json'), JSON.stringify(lockMeta))
+      realStore.update(lockTask.id, {
+        status: 'done',
+        workdir: wtLock.path,
+        worktree: lockMeta,
+        integration: { branch: 'agentdeck/task-lock-del', targetBranch: 'main', mode: 'integration_branch' }
+      })
+      let lateClaimResult = 'not-called'
+      let lateInheritResult = null
+      let existingClaimResult = 'not-called'
+      const lockDeps = {
+        store: realStore,
+        issueStore: { get: () => undefined },
+        runner: {
+          mergeTaskToBase: async () => ({ ok: false, error: 'unused' }),
+          releaseWorktreeSessions: async () => {
+            const owner = createExecutionOwner()
+            // 1. 已有持有者尝试 claimRun → 拒绝
+            existingClaimResult = realStore.claimRun(lockTask.id, { status: 'done' }, 'run_existing', owner)
+            // 2. 在初始取样之后新加入的持有者尝试绑定并 claimRun → 同样被共享删除锁拒绝！
+            lateInheritResult = resolveInheritedIntegrationState(
+              { workdir: wtLock.path, worktree: lockMeta, integration: { branch: 'agentdeck/task-lock-del', mode: 'integration_branch' } },
+              wtLock.path,
+              '沿用'
+            )
+            const brandNewHolder = realStore.create({ title: 'late-holder', prompt: 'p', workdir: wtLock.path, backend: 'zcode', worktree: lockMeta })
+            lateClaimResult = realStore.claimRun(brandNewHolder.id, { status: 'queued' }, 'run_late_new', owner)
+            return true
+          }
+        },
+        output: deps.output
+      }
+      const lockDismiss = data(await dismissIntegration(lockDeps, repo, { dir: repo, taskId: lockTask.id, branch: 'agentdeck/task-lock-del', cleanup: true }))
+      assert.equal(existingClaimResult, undefined, 'existing holder claimRun must be rejected during dismiss cleanup')
+      assert.equal(lateClaimResult, undefined, 'newly added holder claimRun must ALSO be rejected during dismiss cleanup via shared delete lock')
+      assert.equal(lateInheritResult?.worktree, undefined, 'resolveInheritedIntegrationState must NOT bind worktree while delete lock is held')
+      assert.equal(lateInheritResult?.workdir, repo, 'resolveInheritedIntegrationState falls back to repoDir while delete lock is held')
+      // 且由于 brandNewHolder 处于 queued 活跃持有状态，会话释放后的同步复验同样保住了目录未强删
+      assert.equal(lockDismiss.removedWorktree, false, 'newly added queued holder also blocks force-delete after session release')
+      assert.equal(fs.existsSync(wtLock.path), true, 'worktree survives when late queued holder exists')
+      for (const t of realStore.list()) {
+        if (t.status === 'queued') realStore.update(t.id, { status: 'done', workdir: repo, worktree: undefined })
+      }
+      const lockDismissAfterDone = data(await dismissIntegration(
+        { ...lockDeps, runner: { mergeTaskToBase: async () => ({ ok: false, error: 'unused' }) } },
+        repo,
+        { dir: repo, taskId: lockTask.id, branch: 'agentdeck/task-lock-del', cleanup: true }
+      ))
+      assert.equal(lockDismissAfterDone.removedWorktree, true, 'cleanup completes cleanly once no active holder remains')
+      await realStore.flush()
+
+      // Low 回归：带显式 pendingBranches 的 merged_to_base/main 记录在工作台仍必须保持待处理可见（与手动应用入口口径一致）
+      g('checkout', '-b', 'agentdeck/task-pending-m2b')
+      put('pending-m2b.txt', 'pending m2b\n'); g('add', '.'); g('commit', '-m', 'pending m2b')
+      g('checkout', 'main')
+      storeTasks.push({
+        id: 'm2b-with-pending',
+        title: 'm2b with pending',
+        status: 'done',
+        workdir: repo,
+        integration: { branch: 'main', targetBranch: 'main', mode: 'merged_to_base', pendingBranches: ['agentdeck/task-pending-m2b'] }
+      })
+      const itemsWithM2bPending = data(await tierSvc.integrations(repo)).items
+      const m2bPendingItem = itemsWithM2bPending.find((i) => i.branch === 'agentdeck/task-pending-m2b')
+      assert.ok(m2bPendingItem && m2bPendingItem.needsMerge === true, `merged_to_base/main with explicit pendingBranches must remain pending in workbench (got ${JSON.stringify(m2bPendingItem)})`)
+      storeTasks.pop()
+
       assert.equal(store.get('multi-pending').integration.pendingBranches, undefined)
 
       // 拒绝弃用运行中 / 执行 Git 操作中的任务（locked-by-task）

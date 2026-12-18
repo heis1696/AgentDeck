@@ -80,7 +80,8 @@ export function GitRepoSidebar({ status, items, active, onReview, onRequestDismi
   async function integrate(op: 'merge' | 'rebase', name: string, refKind: 'local' | 'remote') {
     const label = op === 'merge' ? '合并' : '变基'
     if (!await confirm(`${label}分支？`, op === 'merge' ? `将 ${name} 合并到 ${status?.branch}。` : `将 ${status?.branch} 变基到 ${name}，将重写提交历史。`, label)) return
-    await run(() => api.branchOp({ ...head, op, name, refKind }), { label: `正在${label}分支 ${name}…` })
+    const expectedSourceSha = (refKind === 'local' ? refs.localBranches : refs.remoteBranches).find(branch => branch.name === name)?.sha
+    await run(() => api.branchOp({ ...head, op, name, refKind, ...(op === 'merge' ? { expectedSourceSha } : {}) }), { label: `正在${label}分支 ${name}…` })
   }
   async function removeIntegrationBranch(item: GitIntegrationWorktreeItem) {
     const branch = item.branch

@@ -59,7 +59,10 @@ export function registerIssueIpc(ctx: IpcContext) {
         ? ctx.agents.find((item) => item.id === sourceTask.agentId && !isSystemAgent(item))
         : undefined
     const targetBackend = parsed.backend ?? chosenAgent?.backend ?? sourceTask.backend
-    const forkMode = resolveForkMode(sourceTask, targetBackend, ctx.backends.get(targetBackend))
+    const backend = ctx.backends.get(targetBackend)
+    const forkMode = !sourceTask.workdir?.trim() && backend?.resumeRequiresSameCwd
+      ? 'snapshot'
+      : resolveForkMode(sourceTask, targetBackend, backend)
     let updatedSourceIssue: ReturnType<typeof ctx.issueStore.update> | undefined
     if (parsed.pinSource && sourceIssue) {
       updatedSourceIssue = ctx.issueStore.update(sourceIssue.id, {
@@ -134,7 +137,9 @@ export function registerIssueIpc(ctx: IpcContext) {
   }
   const contextFor = async (task: Task) => {
     let gitSummary: Awaited<ReturnType<typeof workspaceGitSummary>> | undefined
-    try { gitSummary = await workspaceGitSummary(task.workdir) } catch { /* non-repository or inaccessible workspace */ }
+    if (task.workdir?.trim()) {
+      try { gitSummary = await workspaceGitSummary(task.workdir) } catch { /* non-repository or inaccessible workspace */ }
+    }
     return buildTransferContext({ sourceTask: task, sourceIssue: sourceIssueFor(task), allTasks: ctx.store.list(), readEvents: (id) => ctx.store.readEvents(id, 0, Number.MAX_SAFE_INTEGER), gitSummary, agents: ctx.agents })
   }
   ipcMain.handle('issues:transfer-preview', async (_e, id: unknown) => {

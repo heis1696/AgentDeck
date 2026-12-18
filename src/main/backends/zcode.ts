@@ -17,13 +17,12 @@
 //     环境变量显式传入（zcodeProviderRuntimeEnv）；模型档位词表无法查询，setModel 被注册表以
 //     档位理由拒绝时按回退序列重试（setModelWithLevelFallback）
 import fs from 'node:fs'
-import os from 'node:os'
 import type { BackgroundTaskKind, ContextUsagePatch, ContextBreakdownItem, MonitorEventLiveness, MonitorEventProgress, TaskEvent, ThinkingLevel } from '../../shared/types'
 import type { AgentBackend, BackendBackgroundObservation, BackendSession, BackendSessionEvents, BackendTurnEndReason, BackendTurnStamp, BackgroundTaskQueryResult, BackgroundWaitController, BackgroundWaitMonitorRequest, TurnMonitorController, TurnMonitorRequest } from './types'
 import { bindTurn, turnErrorWithReason } from './types'
 import { attachBackgroundWaitMonitor } from './background-tasks'
 import { openTurnSettleMonitor } from '../execution/turn-settle-monitor'
-import { isJsonObject, type JsonObject } from './cli-common'
+import { isJsonObject, resolveBackendCwd, type JsonObject } from './cli-common'
 import { ZcodeConnection, type ZcodeWireMessage } from './zcode-transport'
 import { compactToolArgs, mergeTurnTexts as mergeTexts, runtimePreferences, sessionEvent, zcodeRecord, zcodeString } from './zcode-protocol'
 import { parseEditMeta } from './edit-meta'
@@ -287,7 +286,8 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
     if (!provider.ok) return { ok: false, error: provider.detail }
     const cfgCheck = ensureCliConfig()
     if (!cfgCheck.ok) return { ok: false, error: cfgCheck.detail }
-    const cwd = workdir && fs.existsSync(workdir) ? workdir : os.tmpdir()
+    const cwd = resolveBackendCwd(workdir)
+    if (!fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`工作目录不存在或不是目录：${cwd}`)
     const node = resolveNode(nodePath || undefined)
     const modelSelection = model?.trim()
       ? buildModelSelection(model, connection, undefined, bundle)
@@ -422,7 +422,8 @@ export function createZcodeBackend(getPaths: () => { nodePath: string; zcodePath
       const cfgCheck = ensureCliConfig()
       if (!cfgCheck.ok) throw new Error(cfgCheck.detail)
 
-      const cwd = workdir && fs.existsSync(workdir) ? workdir : os.tmpdir()
+      const cwd = resolveBackendCwd(workdir)
+      if (!fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`工作目录不存在或不是目录：${cwd}`)
       const node = resolveNode(nodePath || undefined)
       // 模型解析（预设连接此时 upsert 进 v2 注册表）必须先于 spawn：app-server 启动时
       // 加载注册表快照，拉起后再写文件它看不到（setModel 报 provider-not-found）

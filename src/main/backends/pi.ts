@@ -28,6 +28,7 @@ import {
   jsonObject,
   jsonString,
   killProcessTree,
+  resolveBackendCwd,
   sameExecutablePath,
   toolEvent,
   type KillProcessResult
@@ -590,7 +591,7 @@ export function createPiBackend(): AgentBackend {
               : []),
           '--session', sid
         ]
-        conn = new PiRpcConnection(resolved.command, resolved.prefixArgs, args, workdir || process.cwd())
+        conn = new PiRpcConnection(resolved.command, resolved.prefixArgs, args, resolveBackendCwd(workdir))
         let activeModel = model?.trim() || ''
         let knownContextWindow: number | undefined
         let estimatedTokensAfter: number | undefined
@@ -688,7 +689,7 @@ export function createPiBackend(): AgentBackend {
       const resolved = resolvePi()
       if (!resolved) throw new Error('PATH 或默认安装路径上找不到 pi')
 
-      const dir = workdir || process.cwd()
+      const dir = resolveBackendCwd(workdir)
       const isForkStart = !resumeSessionId && !!forkFromSessionId
       const { sysFile, extFile, ext, tempFiles } = createTempFiles({
         systemPrompt,

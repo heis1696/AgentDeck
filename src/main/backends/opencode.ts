@@ -7,7 +7,7 @@
 import type { AgentBackend, BackendSession, BackendSessionEvents, BackendTurnStamp } from './types'
 import { bindTurn } from './types'
 import type { TaskEvent, ToolEditMeta } from '../../shared/types'
-import { isJsonObject, jsonNumber, jsonObject, jsonString, runCliJsonl, toolEvent, killProcessTree, type CliJsonlRunner } from './cli-common'
+import { isJsonObject, jsonNumber, jsonObject, jsonString, resolveBackendCwd, runCliJsonl, toolEvent, killProcessTree, type CliJsonlRunner } from './cli-common'
 import { parseEditMeta, stringifyToolArgs } from './edit-meta'
 import { resolveCli, probeCli, type ResolvedCli } from './cli-locator'
 import { createOpencodeServerBackend, findUnconfirmedOpencodeAbort, OpencodeServerClient, OpencodeServerVersionError, OpencodeServerUnavailableError, type FetchLike } from './opencode-server'
@@ -100,7 +100,7 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
       command: resolved.command,
       prefixArgs: resolved.prefixArgs,
       args,
-      cwd: workdir || process.cwd(),
+      cwd: resolveBackendCwd(workdir),
       stdin: prompt,
       onLine: (obj) => {
         if (!isJsonObject(obj)) return
@@ -334,7 +334,7 @@ export function createOpencodeBackend(config: OpencodeBackendOptions = {}): Agen
     async compactSession({ sessionId, workdir, model, onContextUsage }) {
       if (disabled) return { ok: false, error: 'OpenCode CLI 回退模式不支持原生上下文压缩' }
       if (!sessionId?.trim()) return { ok: false, error: '缺少可恢复的会话 ID' }
-      const directory = workdir || process.cwd()
+      const directory = resolveBackendCwd(workdir)
       let state: SidecarState | { url: string; child?: undefined; users: number } | undefined
       let ownsLease = false
       try {

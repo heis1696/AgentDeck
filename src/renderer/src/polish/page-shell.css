@@ -129,6 +129,7 @@ main.main { background: var(--bg); }
 /* ---- 工作区切换器 ---- */
 .ws-switch { position: relative; margin: var(--space-3) var(--sidebar-gutter) var(--space-2); }
 .workspace-switcher {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -147,6 +148,11 @@ main.main { background: var(--bg); }
 }
 .workspace-switcher:hover { background: var(--bg-hover); border-color: var(--border-strong); }
 .workspace-switcher[aria-expanded='true'] { background: var(--bg-hover); border-color: var(--accent); }
+.workspace-switcher.has-clear { padding-right: 54px; }
+.workspace-switcher.has-clear .workspace-caret { position: absolute; right: 10px; top: 50%; transform: translateY(-50%); }
+.workspace-switcher.has-clear .workspace-caret.flip { transform: translateY(-50%) rotate(180deg); }
+.workspace-switcher.is-unbound { border-style: dashed; }
+.workspace-switcher.is-unbound b { color: var(--text-dim); }
 .workspace-switcher > span:nth-child(2) { display: flex; flex: 1; flex-direction: column; gap: 1px; min-width: 0; }
 .workspace-switcher b {
   min-width: 0;
@@ -178,6 +184,31 @@ main.main { background: var(--bg); }
   color: var(--accent);
   font: var(--weight-bold) var(--text-micro) var(--font-mono);
 }
+.workspace-glyph.is-unbound {
+  border-color: var(--border);
+  background: var(--bg-inset);
+  color: var(--text-faint);
+}
+.ws-clear-btn {
+  position: absolute;
+  right: 28px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-faint);
+  cursor: pointer;
+  transition: background var(--duration-quick) var(--ease-out), color var(--duration-quick) var(--ease-out);
+}
+.ws-clear-btn:hover { background: var(--bg-inset); color: var(--text); }
+.ws-clear-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .workspace-caret {
   flex: 0 0 auto;
   color: var(--text-faint);
@@ -240,6 +271,7 @@ main.main { background: var(--bg); }
 /* 当前项：色块 + 左缘条 + 强调图标，不靠单一颜色 */
 .ws-menu-item.current { background: var(--accent-soft); box-shadow: inset 2px 0 0 var(--accent); }
 .ws-menu-item.current svg { color: var(--accent); }
+.ws-menu-none .ws-menu-path { font-family: inherit; }
 .ws-menu-sep { height: 1px; margin: var(--space-1); background: var(--border-subtle); }
 
 /* 个人工作区选择已迁出侧栏，Issue 页内联工作区条复用 .ws-switch / .ws-menu */

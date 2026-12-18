@@ -158,20 +158,20 @@ export class GitWorkbenchService implements GitUiBridge {
         try {
           const ctx = await this.context(repoDir)
           await this.authorize(ctx)
-          const mergeHead = await ctx.git(['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'])
-          if (!mergeHead.ok || mergeHead.truncated || mergeHead.stdout.trim() !== input.expectedSourceSha.toLowerCase()) {
-            throw new Error('MERGE_HEAD 已变化')
+          const heads = await ctx.git(['rev-parse', 'HEAD', `refs/heads/${input.expectedSourceBranch}`])
+          if (!heads.ok || heads.truncated || heads.stdout.trim().split(/\s+/).join(' ') !== `${input.expectedTargetSha} ${input.expectedSourceSha}` || ctx.conflictKind) {
+            throw new Error('冲突来源或目标已变化')
           }
           const sent = await dispatchGitAgent(this.ai(ctx), {
             dir: ctx.dir, action: 'resolve-conflict', agentId: input.conflictAgentId,
             relatedTaskId: input.taskId, files: conflict.conflictFiles, conflictKind: 'merge',
             sourceBranch: input.expectedSourceBranch, targetBranch: conflict.targetBranch
-          })
+          }, undefined, undefined, true)
           if (!sent.ok) throw new Error(sent.error)
           dispatch.dispatchedTaskId = sent.data.taskId
           dispatch.dispatchedTaskTitle = sent.data.title
         } catch {
-          dispatch.dispatchError = '冲突现场已保留，但解冲突任务未创建，可在工作区冲突横幅中重试派发'
+          dispatch.dispatchError = '冲突现场已保留，但解冲突任务未创建，请核对工作区后重试派发'
         }
       })
       if (result.ok && result.data.keptConflictForAgent) Object.assign(result.data, dispatch)

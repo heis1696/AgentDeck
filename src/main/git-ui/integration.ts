@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
+import { realpathSync } from 'node:fs'
 import { mkdtemp, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import { promisify } from 'node:util'
@@ -21,13 +22,18 @@ import {
 import { sharedPathKey } from '../../shared/path-key'
 import type { IntegrationInfo, Task } from '../../shared/types'
 import {
+  acquireWorktreeDeleteLock,
   deleteBranch,
   inspectWorktrees,
   isIntegrationBranch,
+  isLegacyMislabeledIntegrationBranch,
+  listWorktreeMetadata,
+  matchesWorkspaceDelivery,
   reclaimWorktree,
   WORKTREE_POOL_OWNER,
   worktreeInPool,
-  worktreeOwnerTaskId
+  worktreeOwnerTaskId,
+  worktreePathKey
 } from '../git'
 import type { TaskMergeToBaseOptions } from '../auto-merge'
 import type { IssueStore } from '../issue-store'
@@ -182,7 +188,7 @@ export async function inspectIntegrationHistory(root: string, target: string, so
 }
 
 export interface IntegrationDeps {
-  store: Pick<TaskStore, 'list' | 'get'> & Partial<Pick<TaskStore, 'update'>>
+  store: Pick<TaskStore, 'list' | 'get'> & Partial<Pick<TaskStore, 'update' | 'claimGitOperation' | 'releaseGitOperation'>>
   issueStore: Pick<IssueStore, 'get'>
   runner: Pick<TaskRunner, 'mergeTaskToBase'> & Partial<Pick<TaskRunner, 'pushTask' | 'releaseWorktreeSessions'>>
   output: GitOutput
@@ -348,9 +354,24 @@ function isPreferredIntegrationTask(candidate: Task, current: Task): boolean {
 
 function pendingSources(task: Task): string[] {
   const record = task.integration
-  if (!record || record.mode === 'merged_to_base' || record.mode === 'dismissed') return []
+  if (!record || record.mode === 'dismissed') return []
+  if (record.mode === 'merged_to_base' && !isLegacyMislabeledIntegrationBranch(record) && !record.pendingBranches?.length) return []
   if (record.pendingBranches?.length) return record.pendingBranches.filter(Boolean)
   return record.branch && isIntegrationBranch(record.branch) ? [record.branch] : []
+}
+
+function integrationRecordCoversBranch(task: Task, branch: string): boolean {
+  const rec = task.integration
+  if (!rec) return false
+  if (rec.branch === branch) return true
+  if (rec.pendingBranches?.includes(branch)) return true
+  const sameBranchContext = task.worktree?.branch === branch
+    || (isIntegrationBranch(branch) && branch === `agentdeck/task-${task.id}`)
+  if (!sameBranchContext) return false
+  // 若该任务记录指向另一条独立托管分支（如在共享树 A 上后继降级或弃用了分支 C），不得越界覆盖 A
+  if (rec.branch && rec.branch !== branch && rec.branch.startsWith('agentdeck/')) return false
+  if (rec.mode === 'dismissed') return true
+  return rec.mode === 'merged_to_base' && !isIntegrationBranch(rec.branch)
 }
 
 function taskReferencesBranch(task: Task, branch: string): boolean {
@@ -378,7 +399,7 @@ interface BranchCandidateResolution {
 function resolveBranchCandidate(branch: string, repoTasks: readonly Task[]): BranchCandidateResolution | undefined {
   const associated = repoTasks.filter((task) => taskReferencesBranch(task, branch))
   if (!associated.length) return undefined
-  const integrationTasks = associated.filter((task) => Boolean(task.integration))
+  const integrationTasks = associated.filter((task) => integrationRecordCoversBranch(task, branch))
   const pendingTasks = associated.filter((task) => pendingSources(task).includes(branch))
   const preferredIntegration = pickPreferredTask(integrationTasks)
   const preferredPending = pickPreferredTask(pendingTasks)
@@ -552,6 +573,7 @@ export async function getIntegrations(deps: IntegrationDeps, repoDir: string, mo
     }
 
     const consumedTreeKeys = new Set<string>()
+    const workspaceMatches = new Map<string, Promise<boolean>>()
     const integrationItems = await mapLimited(integrationCandidates, async (candidate) => {
       const sourceSha = branches.get(candidate.branch) || ''
       const summary = await summarize(sourceSha)
@@ -636,8 +658,13 @@ export async function getIntegrations(deps: IntegrationDeps, repoDir: string, mo
         targetSha && summary.aheadCount === 0 && hasWorktreeDirty ? '分支提交已合入当前分支，但托管工作树仍有未提交改动' : undefined,
         !targetSha ? '当前仓库没有可审查的目标提交' : undefined
       )
+      const scope = candidate.task?.issueId || candidate.taskId
+      if (scope && needsMerge && status.branch && isDirty(status) && !mergeInProgress && !status.staged.length && !status.conflictFiles.length && !workspaceMatches.has(scope)) {
+        workspaceMatches.set(scope, matchesWorkspaceDelivery(root, status.branch, targetSha, scope).catch(() => false))
+      }
       const item: GitIntegrationWorktreeItem = {
         kind: 'integration',
+        ...(scope && await workspaceMatches.get(scope) ? { matchesDelivery: true } : {}),
         ...taskDetails(deps, candidate.task, candidate.taskId),
         branch: candidate.branch,
         sourceSha,
@@ -838,8 +865,9 @@ export async function dismissIntegration(
       matchBranch = seedTask.worktree.branch
     }
   }
+  const effectiveTargetBranch = branch || matchBranch
   let matchWtKey = worktreePath ? await resolvePathKey(worktreePath) : undefined
-  if (!matchWtKey && seedTask?.worktree?.path) {
+  if (!matchWtKey && seedTask?.worktree?.path && (!branch || seedTask.worktree.branch === branch)) {
     matchWtKey = await resolvePathKey(seedTask.worktree.path)
   }
 
@@ -847,6 +875,12 @@ export async function dismissIntegration(
   for (const task of repoTasks) {
     if (taskId && task.id === taskId) {
       matchedTasks.push(task)
+      continue
+    }
+    if (branch) {
+      if (taskReferencesBranch(task, branch)) {
+        matchedTasks.push(task)
+      }
       continue
     }
     if (matchBranch && taskReferencesBranch(task, matchBranch)) {
@@ -864,26 +898,66 @@ export async function dismissIntegration(
     return { ok: false, code: 'locked-by-task', error, outputId }
   }
 
-  const candidateWtPaths = new Map<string, string>()
+  interface CandidateWorktreeCleanup {
+    path: string
+    expectedOwnerTaskId?: string
+    expectedGenerationId?: string
+    expectedBranch?: string
+  }
+  const candidateWorktrees = new Map<string, CandidateWorktreeCleanup>()
+  const registerCandidate = async (wtPath: string, expected: Omit<CandidateWorktreeCleanup, 'path'>) => {
+    const key = await resolvePathKey(wtPath)
+    const prev = candidateWorktrees.get(key)
+    candidateWorktrees.set(key, {
+      path: prev?.path ?? wtPath,
+      expectedOwnerTaskId: prev?.expectedOwnerTaskId ?? expected.expectedOwnerTaskId,
+      expectedGenerationId: prev?.expectedGenerationId ?? expected.expectedGenerationId,
+      expectedBranch: prev?.expectedBranch ?? expected.expectedBranch
+    })
+  }
   if (cleanup) {
     if (worktreePath) {
-      candidateWtPaths.set(await resolvePathKey(worktreePath), worktreePath)
+      const explicitKey = await resolvePathKey(worktreePath)
+      let explicitHolder: Task | undefined
+      for (const task of matchedTasks) {
+        if (task.worktree?.path && (await resolvePathKey(task.worktree.path)) === explicitKey) {
+          explicitHolder = task
+          break
+        }
+      }
+      await registerCandidate(worktreePath, {
+        expectedOwnerTaskId: explicitHolder?.worktree?.ownerTaskId || explicitHolder?.id,
+        expectedGenerationId: explicitHolder?.worktree?.generationId,
+        expectedBranch: branch ?? explicitHolder?.worktree?.branch
+      })
     }
     for (const task of matchedTasks) {
-      if (task.worktree?.path && task.worktree.cleanupStatus !== 'removed' && task.worktree.cleanupStatus !== 'pooled') {
-        candidateWtPaths.set(await resolvePathKey(task.worktree.path), task.worktree.path)
+      if (
+        task.worktree?.path
+        && task.worktree.cleanupStatus !== 'removed'
+        && task.worktree.cleanupStatus !== 'pooled'
+        && (!effectiveTargetBranch || task.worktree.branch === effectiveTargetBranch)
+      ) {
+        await registerCandidate(task.worktree.path, {
+          expectedOwnerTaskId: task.worktree.ownerTaskId || task.id,
+          expectedGenerationId: task.worktree.generationId,
+          expectedBranch: task.worktree.branch
+        })
       }
     }
-    if (!candidateWtPaths.size && matchBranch && isIntegrationBranch(matchBranch)) {
+    if (!candidateWorktrees.size && matchBranch && isIntegrationBranch(matchBranch)) {
       const inspected = await inspectWorktrees(canonicalRoot, allTasks)
       for (const item of inspected) {
         if (item.branch === matchBranch && item.kind !== 'pooled' && !worktreeInPool(canonicalRoot, item.path)) {
-          candidateWtPaths.set(await resolvePathKey(item.path), item.path)
+          await registerCandidate(item.path, {
+            expectedOwnerTaskId: item.ownerTaskId,
+            expectedBranch: item.branch
+          })
         }
       }
     }
-    for (const wtCandidate of candidateWtPaths.values()) {
-      const check = await isValidManagedWorktreeChild(wtCandidate)
+    for (const cand of candidateWorktrees.values()) {
+      const check = await isValidManagedWorktreeChild(cand.path)
       if (!check.valid) continue
       const diskOwner = await worktreeOwnerTaskId(check.resolvedPath)
       if (diskOwner && diskOwner !== WORKTREE_POOL_OWNER) {
@@ -914,9 +988,11 @@ export async function dismissIntegration(
       }
     } else {
       const { pendingBranches: _dropped, ...rest } = existing ?? {}
+      // 清空最后一个待处理来源时，显式记录实际弃用的分支，避免保留 branch:'main' 误覆盖共享树上的其他分支
+      const dismissedBranch = branch || rest.branch || matchBranch
       nextIntegration = {
         ...rest,
-        ...(rest.branch ? {} : matchBranch ? { branch: matchBranch } : {}),
+        ...(dismissedBranch ? { branch: dismissedBranch } : {}),
         mode: 'dismissed',
         dismissedAt: now,
         note: dismissNote
@@ -937,11 +1013,12 @@ export async function dismissIntegration(
   if (cleanup) {
     removedWorktree = false
     deletedBranch = false
+    const matchedIdSet = new Set(matchedTasks.map((t) => t.id))
 
-    for (const [wtKey, wtCandidate] of candidateWtPaths) {
-      const check = await isValidManagedWorktreeChild(wtCandidate)
+    for (const [wtKey, cand] of candidateWorktrees) {
+      const check = await isValidManagedWorktreeChild(cand.path)
       if (!check.valid) {
-        warnings.push(`跳过非托管工作树路径：${wtCandidate}`)
+        warnings.push(`跳过非托管工作树路径：${cand.path}`)
         continue
       }
       const wtResolved = check.resolvedPath
@@ -949,16 +1026,120 @@ export async function dismissIntegration(
         warnings.push(`工作树已进入复用池，跳过清理：${path.basename(wtResolved)}`)
         continue
       }
-      const diskOwner = await worktreeOwnerTaskId(wtResolved)
+      const diskMetas = listWorktreeMetadata(canonicalRoot)
+      const diskMeta = diskMetas.find((m) => sharedPathKey(path.resolve(m.path)) === wtKey)
+      const diskOwner = diskMeta?.ownerTaskId || (await worktreeOwnerTaskId(wtResolved))
       if (diskOwner === WORKTREE_POOL_OWNER) {
         warnings.push(`工作树已进入复用池，跳过清理：${path.basename(wtResolved)}`)
         continue
       }
-      const reclaimed = await reclaimWorktree(wtResolved, {
-        force: true,
-        deleteBranch: false,
-        beforeReclaim: (w) => deps.runner.releaseWorktreeSessions ? deps.runner.releaseWorktreeSessions(w) : Promise.resolve(true)
-      })
+      if (cand.expectedOwnerTaskId && diskOwner && diskOwner !== cand.expectedOwnerTaskId) {
+        warnings.push(`工作树归属已变化，跳过清理：${path.basename(wtResolved)}`)
+        continue
+      }
+      if (!cand.expectedOwnerTaskId && diskOwner) {
+        const diskOwnerTask = deps.store.get(diskOwner)
+        if (diskOwnerTask && !matchedIdSet.has(diskOwnerTask.id)) {
+          warnings.push(`工作树正归属其他任务，跳过清理：${path.basename(wtResolved)}`)
+          continue
+        }
+      }
+      const expectedBranch = cand.expectedBranch ?? effectiveTargetBranch
+      if (expectedBranch && diskMeta?.branch && diskMeta.branch !== expectedBranch) {
+        warnings.push(`工作树检出分支 ${diskMeta.branch} 与待清理分支 ${expectedBranch} 不符，跳过清理：${path.basename(wtResolved)}`)
+        continue
+      }
+      const expectedOwnerTaskId = cand.expectedOwnerTaskId ?? diskMeta?.ownerTaskId
+      const expectedGenerationId = cand.expectedGenerationId ?? diskMeta?.generationId
+      const branchForHolderCheck = expectedBranch ?? diskMeta?.branch
+      const wtTargetKeys = new Set<string>([wtKey, worktreePathKey(wtResolved), worktreePathKey(cand.path)])
+      try { wtTargetKeys.add(sharedPathKey(realpathSync(wtResolved))) } catch {}
+      try { wtTargetKeys.add(worktreePathKey(realpathSync(wtResolved))) } catch {}
+      const matchesTargetDirSync = (candidate?: string): boolean => {
+        if (!candidate) return false
+        if (wtTargetKeys.has(sharedPathKey(path.resolve(candidate))) || wtTargetKeys.has(worktreePathKey(candidate))) return true
+        try {
+          const rp = realpathSync(candidate)
+          return wtTargetKeys.has(sharedPathKey(rp)) || wtTargetKeys.has(worktreePathKey(rp))
+        } catch {
+          return false
+        }
+      }
+      const collectDirHoldersSync = (): Task[] => {
+        const holders: Task[] = []
+        for (const liveTask of deps.store.list()) {
+          const holdsDir = Boolean(
+            matchesTargetDirSync(liveTask.worktree?.path)
+            || matchesTargetDirSync(liveTask.workdir)
+            || (diskOwner && liveTask.id === diskOwner)
+          )
+          if (holdsDir) holders.push(liveTask)
+        }
+        return holders
+      }
+      const hasBlockingHolderSync = (ownGitOpToken?: string): boolean => {
+        for (const liveTask of collectDirHoldersSync()) {
+          if (isActiveTask(liveTask)) return true
+          if (liveTask.gitOperation !== undefined && liveTask.gitOperation.token !== ownGitOpToken) return true
+          if (branchForHolderCheck && pendingSources(liveTask).includes(branchForHolderCheck)) return true
+          if (!matchedIdSet.has(liveTask.id) && liveTask.worktree?.ownerTaskId && liveTask.worktree.ownerTaskId === diskOwner && liveTask.integration?.mode !== 'dismissed' && liveTask.integration?.mode !== 'merged_to_base') {
+            if (!branchForHolderCheck || liveTask.worktree.branch !== branchForHolderCheck) return true
+          }
+        }
+        return false
+      }
+      // 先占住跨模块共享的目录删除互斥锁：此后任意已有/新增持有者的 claimRun 与目录继承绑定均被原子拒绝
+      const releaseDeleteLock = acquireWorktreeDeleteLock(wtResolved, cand.path)
+      let reclaimed: Awaited<ReturnType<typeof reclaimWorktree>> | undefined
+      try {
+        if (hasBlockingHolderSync()) {
+          warnings.push(`工作树仍有未处置或活跃持有者，跳过清理：${path.basename(wtResolved)}`)
+          continue
+        }
+        // 与任务运行权（TaskStore.claimRun）双重互斥：占住已知持有者的持久 gitOperation 锁后再异步释放会话并回收目录
+        const holderTargets = collectDirHoldersSync()
+        let wtGitOp: ReturnType<NonNullable<TaskStore['claimGitOperation']>> | undefined
+        if (holderTargets.length > 0 && deps.store.claimGitOperation && deps.store.releaseGitOperation) {
+          wtGitOp = deps.store.claimGitOperation(holderTargets.map((t) => ({
+            id: t.id,
+            expected: {
+              status: t.status,
+              runId: t.runId,
+              executionOwner: t.executionOwner,
+              workdir: t.workdir,
+              workVersion: t.workVersion
+            }
+          })))
+          if (!wtGitOp) {
+            warnings.push(`工作树关联任务状态已变化或进入运行，跳过清理：${path.basename(wtResolved)}`)
+            continue
+          }
+        }
+        try {
+          reclaimed = await reclaimWorktree(wtResolved, {
+            force: true,
+            deleteBranch: false,
+            ...(expectedOwnerTaskId ? { expectedOwnerTaskId } : {}),
+            ...(expectedGenerationId ? { expectedGenerationId } : {}),
+            ...(expectedBranch ? { expectedBranch } : {}),
+            beforeReclaim: async (w) => {
+              if (hasBlockingHolderSync(wtGitOp?.token)) return false
+              if (deps.runner.releaseWorktreeSessions) {
+                const released = await deps.runner.releaseWorktreeSessions(w)
+                if (!released) return false
+              }
+              if (hasBlockingHolderSync(wtGitOp?.token)) return false
+              return true
+            },
+            beforeRemoveAttempt: async () => hasBlockingHolderSync(wtGitOp?.token) ? 'worktree has active or pending holder' : null
+          })
+        } finally {
+          if (wtGitOp) deps.store.releaseGitOperation?.(wtGitOp)
+        }
+      } finally {
+        releaseDeleteLock()
+      }
+      if (!reclaimed) continue
       if (reclaimed.ok) {
         removedWorktree = true
         if (!effectiveBranch && reclaimed.branch && isIntegrationBranch(reclaimed.branch)) {

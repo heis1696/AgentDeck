@@ -10,17 +10,19 @@ export interface GitInputValue {
 }
 
 export interface GitInputDialogProps {
-  kind: 'branch' | 'rename' | 'tag' | 'stash' | 'reset'
+  kind: 'branch' | 'rename' | 'tag' | 'stash' | 'reset' | 'merge'
+  sources?: string[]
+  destination?: string
   initial?: string
   defaultIncludeUntracked?: boolean
   onClose: () => void
   onSubmit: (value: GitInputValue) => void
 }
 
-const titles = { branch: '新建分支', rename: '重命名分支', tag: '创建标签', stash: '保存贮藏', reset: '重置当前分支' } as const
-const submitLabels = { branch: '创建分支', rename: '重命名', tag: '创建标签', stash: '保存贮藏', reset: '重置' } as const
+const titles = { merge: '合并分支', branch: '新建分支', rename: '重命名分支', tag: '创建标签', stash: '保存贮藏', reset: '重置当前分支' } as const
+const submitLabels = { merge: '确认合并', branch: '创建分支', rename: '重命名', tag: '创建标签', stash: '保存贮藏', reset: '重置' } as const
 
-export function GitInputDialog({ kind, initial = '', defaultIncludeUntracked = false, onClose, onSubmit }: GitInputDialogProps) {
+export function GitInputDialog({ kind, sources, destination, initial = '', defaultIncludeUntracked = false, onClose, onSubmit }: GitInputDialogProps) {
   const [name, setName] = useState(kind === 'stash' ? '' : initial)
   const [message, setMessage] = useState(kind === 'stash' ? initial : '')
   const [includeUntracked, setIncludeUntracked] = useState(kind === 'stash' && defaultIncludeUntracked)
@@ -29,7 +31,7 @@ export function GitInputDialog({ kind, initial = '', defaultIncludeUntracked = f
   const titleId = useId()
   const layerRef = useInteractionLayer<HTMLDivElement>({ open: true, onClose, kind: 'modal', name: 'git-input', trap: true })
   const needsName = kind === 'branch' || kind === 'rename' || kind === 'tag'
-  const valid = !needsName || name.trim().length > 0
+  const valid = kind === 'merge' ? sources?.includes(name) : !needsName || name.trim().length > 0
 
   useEffect(() => {
     setName(kind === 'stash' ? '' : initial)
@@ -49,6 +51,22 @@ export function GitInputDialog({ kind, initial = '', defaultIncludeUntracked = f
     <div className="dialog gw-input-dialog" role="dialog" aria-modal="true" aria-labelledby={titleId}>
       <h2 id={titleId}>{titles[kind]}</h2>
       <form onSubmit={submit}>
+        {kind === 'merge' && <>
+          <label className="field"><span>合并到当前分支 {destination}</span>
+            <select className="gw-select" value={name} onChange={event => setName(event.target.value)} autoFocus required>
+              <option value="">{sources?.length ? '请选择来源分支' : '没有可合并的分支'}</option>
+              {sources?.map(source => <option key={source} value={source}>{source.replace('refs/heads/', '本地 · ').replace('refs/remotes/', '远端 · ')}</option>)}
+            </select>
+          </label>
+          <label className="field"><span>合并方式</span>
+            <select className="gw-select" value={message} onChange={event => setMessage(event.target.value)}>
+              <option value="">仅快进，分叉时停止，不创建合并提交</option>
+              <option value="ff">优先快进，分叉时创建合并提交</option>
+              <option value="no-ff">即使可快进也创建合并提交</option>
+            </select>
+          </label>
+          <p className="hint">将更新当前分支和工作区，保留来源历史。远端分支使用本地跟踪记录。不会自动推送。</p>
+        </>}
         {needsName && <label className="field">
           <span>{kind === 'tag' ? '标签名称' : kind === 'rename' ? '新分支名称' : '分支名称'} *</span>
           <input className="gw-input" type="text" value={name} onChange={(event) => setName(event.target.value)} required autoFocus />

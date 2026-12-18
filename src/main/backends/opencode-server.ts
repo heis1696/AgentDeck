@@ -3,7 +3,7 @@ import type { TaskEvent } from '../../shared/types'
 import type { AgentBackend, BackendSession, BackendSessionEvents, BackendTurnStamp, TurnMonitorController } from './types'
 import { bindTurn } from './types'
 import { openTurnSettleMonitor } from '../execution/turn-settle-monitor'
-import { jsonObject } from './cli-common'
+import { jsonObject, resolveBackendCwd } from './cli-common'
 import { parseEditMeta, stringifyToolArgs } from './edit-meta'
 
 type RecordValue = Record<string, unknown>
@@ -116,7 +116,7 @@ export class OpencodeServerClient {
     const headers = new Headers(init.headers)
     if (!headers.has('accept')) headers.set('accept', 'application/json')
     if (init.body && !headers.has('content-type')) headers.set('content-type', 'application/json')
-    if (this.directory) headers.set('x-opencode-directory', this.directory)
+    if (this.directory) headers.set('x-opencode-directory', encodeURIComponent(this.directory))
     // Health/command calls must not leave a TaskRunner blocked forever while
     // a sidecar is half-started. SSE is intentionally excluded because its
     // response remains open until the caller aborts it.
@@ -255,7 +255,7 @@ export class OpencodeServerClient {
       const timer = setTimeout(() => { try { controller.abort() } catch {} }, PROVIDER_LIMITS_TIMEOUT_MS)
       try {
         const headers = new Headers({ accept: 'application/json' })
-        if (this.directory) headers.set('x-opencode-directory', this.directory)
+        if (this.directory) headers.set('x-opencode-directory', encodeURIComponent(this.directory))
         return await this.fetchFn(new URL(this.query(path, directory), this.baseUrl), { headers, signal: controller.signal })
       } catch {
         return null
@@ -483,7 +483,7 @@ export function createOpencodeServerBackend(options: OpencodeServerBackendOption
       } catch (error) { return { ok: false, detail: error instanceof Error ? error.message : String(error) } }
     },
     async start({ prompt, workdir, mode, events: rawEvents, resumeSessionId, forkFromSessionId, model, turn, idleTimeoutMs }) {
-      const directory = workdir || options.directory || process.cwd()
+      const directory = resolveBackendCwd(workdir?.trim() || options.directory)
       const client = new OpencodeServerClient({ ...options, directory, requestTimeoutMs: options.requestTimeoutMs ?? 5_000 })
       if (!options.skipVersionProbe) {
         const result = await client.version()

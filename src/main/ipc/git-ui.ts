@@ -337,6 +337,7 @@ export function registerGitUiIpc(ctx: IpcContext): void {
   }), (service, input) => service.commit(input))
   handle('git-ui:sync', (value) => object<GitSyncInput>(value, {
     ...writeFields, op: oneOf(['fetch', 'pull', 'push'] as const),
+    previewPush: optional(boolean), pushToken: optional(id),
     pullMode: optional(oneOf(['ff-only', 'merge', 'rebase'] as const)), setUpstream: optional(boolean), opId: optional(id),
     allowInteractiveAuth: optional(boolean),
     resetSystemCredential: optional(boolean),
@@ -390,7 +391,7 @@ export function registerGitUiIpc(ctx: IpcContext): void {
     checkout: { ...branchFields, createLocal: optional(ref) },
     rename: { ...branchFields, newName: ref },
     delete: { ...branchFields, force: optional(boolean) },
-    merge: { ...branchFields, refKind: optional(branchRefKind), noFf: optional(boolean) },
+    merge: { ...branchFields, refKind: optional(branchRefKind), noFf: optional(boolean), ffOnly: optional(boolean), expectedSourceSha: sha },
     rebase: { ...branchFields, refKind: optional(branchRefKind) }
   }), (service, input) => service.branchOp(input))
   handle('git-ui:tag-op', variants<GitTagOpInput>({

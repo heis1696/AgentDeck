@@ -430,7 +430,7 @@ export function RightDrawer({
                   <button type="button" role="tab" aria-selected={fileSubTab === 'changes'} className={`wb-subseg-btn${fileSubTab === 'changes' ? ' is-active' : ''}`} onClick={() => setFileSubTab('changes')}>
                     <GitBranch size={12} aria-hidden="true" /> Git 改动
                   </button>
-                  <button type="button" role="tab" aria-selected={fileSubTab === 'tree'} className={`wb-subseg-btn${fileSubTab === 'tree' ? ' is-active' : ''}`} onClick={() => setFileSubTab('tree')}>
+                  <button type="button" role="tab" aria-selected={fileSubTab === 'tree'} className={`wb-subseg-btn${fileSubTab === 'tree' ? ' is-active' : ''}`} disabled={!workdir} title={workdir ? undefined : '此任务未分配工作区'} onClick={() => setFileSubTab('tree')}>
                     <FolderTree size={12} aria-hidden="true" /> 工作区文件
                   </button>
                   {activeFileEntry && (
@@ -451,10 +451,14 @@ export function RightDrawer({
                     </div>
                     <CodeViewer key={activeFileEntry.id} {...activeFileEntry.payload} />
                   </div>
-                ) : fileSubTab === 'tree' && workdir ? (
-                  <div className="wb-drawer-scroll">
-                    <FilesPane key={`${focusedTask.id}:${workdir}`} taskId={focusedTask.id} workdir={workdir} dockRootId={rootId} onPreview={() => onTabChange('split')} />
-                  </div>
+                ) : fileSubTab === 'tree' ? (
+                  workdir ? (
+                    <div className="wb-drawer-scroll">
+                      <FilesPane key={`${focusedTask.id}:${workdir}`} taskId={focusedTask.id} workdir={workdir} dockRootId={rootId} onPreview={() => onTabChange('split')} />
+                    </div>
+                  ) : (
+                    <div className="list-empty">此任务未分配工作区，无本地文件目录</div>
+                  )
                 ) : (
                   <GitSummary task={focusedTask} onBrowseFiles={() => setFileSubTab('tree')} />
                 )}
@@ -665,12 +669,14 @@ export function RightDrawer({
                     {integration?.branch && (
                       <div className="wb-prop-row"><span>集成分支</span><span className="mono">{integration.branch}</span></div>
                     )}
-                    {workdir && (
-                      <div className="wb-prop-row">
-                        <span>工作目录</span>
+                    <div className="wb-prop-row">
+                      <span>工作目录</span>
+                      {workdir ? (
                         <button type="button" className="mini link mono" title={workdir} onClick={() => void bridge.openPath(workdir)}>{workdir}</button>
-                      </div>
-                    )}
+                      ) : (
+                        <span className="dim">未分配工作区</span>
+                      )}
+                    </div>
                     {focusedTask.sessionId && (
                       <div className="wb-prop-row"><span>会话 ID</span><code className="mono">{focusedTask.sessionId.slice(0, 18)}…</code></div>
                     )}

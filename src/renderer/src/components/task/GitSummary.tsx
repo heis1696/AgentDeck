@@ -50,6 +50,15 @@ export const GitSummary = memo(function GitSummary({ task, onBrowseFiles }: { ta
   const dir = previewDirectory(task)
   const hasWorkdir = Boolean(dir)
   const hasSummary = state === 'available' || state === 'historical' || historical
+  const pendingFocusBranch = (task.integration?.pendingBranches ?? []).find((b) => Boolean(b?.trim()))
+    || (task.integration?.branch && /^agentdeck\/task-[^/]+$/.test(task.integration.branch) ? task.integration.branch : undefined)
+  const isLegacyMislabeledIntegration = Boolean(task.integration?.mode === 'merged_to_base' && task.integration.branch && /^agentdeck\/task-[^/]+$/.test(task.integration.branch))
+  const hasPendingIntegration = Boolean(
+    task.integration
+    && task.integration.mode !== 'dismissed'
+    && (task.integration.mode !== 'merged_to_base' || isLegacyMislabeledIntegration || Boolean(pendingFocusBranch && task.integration.pendingBranches?.length))
+    && Boolean(pendingFocusBranch)
+  )
   return (
     <div className="git-pane" tabIndex={0} aria-label="Git 改动" data-snapshot-state={state}>
       {(hasWorkdir || hasSummary) && (
@@ -61,8 +70,9 @@ export const GitSummary = memo(function GitSummary({ task, onBrowseFiles }: { ta
               <span className="git-pane-live-label">{worktreeReclaimed(task) ? '主仓库当前内容' : '当前工作区'}</span>
               <WorkspaceGitCard dir={dir} />
               <button type="button" className="btn detail-btn-ghost git-pane-browse" onClick={() => ui.openGit({
-                dir: task.integration ? task.worktree?.repoDir || dir : dir,
-                mode: task.integration ? 'integrations' : 'working-tree', focusTaskId: task.id, focusBranch: task.integration?.branch
+                dir: hasPendingIntegration ? task.worktree?.repoDir || dir : dir,
+                mode: hasPendingIntegration ? 'integrations' : 'working-tree',
+                ...(hasPendingIntegration ? { focusTaskId: task.id, focusBranch: pendingFocusBranch } : {})
               })}><GitBranch size={13} aria-hidden="true" /> Git 工作台</button>
               <button type="button" className="btn detail-btn-ghost git-pane-browse" title={onBrowseFiles ? '切换到工作区文件树' : '在侧栏分页里浏览工作区文件树（任务产物不出应用）'} onClick={() => {
                 if (onBrowseFiles) {
@@ -79,7 +89,7 @@ export const GitSummary = memo(function GitSummary({ task, onBrowseFiles }: { ta
             <span className="badge">{historical ? '历史快照' : snapshot?.scope === 'integration' ? '集成分支快照' : '工作区快照'}</span>
             {(adds > 0 || dels > 0) && <span className="git-summary-counts"><span className="edit-added">+{adds}</span><span className="edit-deleted">-{dels}</span></span>}
             {binaries > 0 && <span className="mini dim">{binaries} 个二进制</span>}
-            {(snapshot?.scope === 'integration' || (task.continuesFrom && task.worktree?.branch === task.integration?.branch)) && task.integration?.branch && <span className="meta-chip mono" title={`集成分支 ${task.integration.branch}`}>⎇ {task.integration.branch.replace('agentdeck/task-', '#')}</span>}
+            {(snapshot?.scope === 'integration' || (task.continuesFrom && task.worktree?.branch === task.integration?.branch)) && pendingFocusBranch && (task.integration?.mode !== 'merged_to_base' || isLegacyMislabeledIntegration) && <span className="meta-chip mono" title={`集成分支 ${pendingFocusBranch}`}>⎇ {pendingFocusBranch.replace('agentdeck/task-', '#')}</span>}
             <button type="button" className="btn detail-btn-ghost git-copy" disabled={!changes?.diff.trim()} onClick={() => void copyDiff()}><Copy size={12} aria-hidden="true" /> 复制 diff</button>
           </div>}
         </div>

@@ -17,7 +17,7 @@ import { explicitThinkingLadder, normalizeAtom, resolveThinkingLevel } from '../
 import type { PermissionRequest } from '../../shared/contracts'
 import type { BackendSession, BackendSessionEvents, BackendTurnStamp } from './types'
 import { bindTurn } from './types'
-import { killProcessTree } from './cli-common'
+import { killProcessTree, resolveBackendCwd } from './cli-common'
 import { findSystemNode } from './cli-locator'
 import { dshCredentialsRedirectYaml, resolveDshCredentialsBridge, type DshCredentialsBridge } from './dsh-credentials'
 import { readDshContextUsageAsync } from './dsh-session-reader'
@@ -414,7 +414,8 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
   // 思考强度：模板经 !!js 读这两个 env（未设 = 模板默认 enabled/max）
   Object.assign(env, dshThinkingEnv(thinking, thinkingProtocol))
 
-  const conn = new AcpConnection(acp.node, [acp.bin, '--config', configPath], workdir || process.cwd(), env)
+  const effectiveCwd = resolveBackendCwd(workdir)
+  const conn = new AcpConnection(acp.node, [acp.bin, '--config', configPath], effectiveCwd, env)
 
   // spawn 后立刻注册停止句柄：启动窗口期（握手最长 30s+30s）的取消/看门狗
   // 硬杀靠它，等会话建好再注册就会留杀不掉的孤儿进程
@@ -502,7 +503,7 @@ export async function startDshAcpSession(opts: DshAcpSessionOptions): Promise<Ba
     }, 30_000)
     if (init.error) throw new AcpBootError(`dsh ACP initialize 失败: ${init.error.message}`)
     const created = await conn.request('session/new', {
-      cwd: path.resolve(workdir || process.cwd()),
+      cwd: path.resolve(effectiveCwd),
       mcpServers: []
     }, 30_000)
     if (created.error) throw new AcpBootError(`dsh ACP session/new 失败: ${created.error.message}`)

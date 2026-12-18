@@ -1,12 +1,12 @@
 // git 快照与委派 worktree 支持
 import { execFile, spawn } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import type { FileDiffErrorCode, FileDiffResult, WorkspaceGitSummary, WorktreeInspectItem, WorktreeInspectKind } from '../shared/contracts'
-import type { Task, TaskGitSnapshot, WorktreeCleanupStatus, WorktreeInfo } from '../shared/types'
+import type { IntegrationInfo, Task, TaskGitSnapshot, WorktreeCleanupStatus, WorktreeInfo } from '../shared/types'
 import { currentProcessIdentity, processOwnerState } from './persistence'
 import {
   emitWorktreeCleanupVerificationEvent,
@@ -113,7 +113,7 @@ export interface WorktreePruneResult {
 const DEFAULT_WORKTREE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000
 const WORKTREE_METADATA_DIR = '.metadata'
 const MANAGED_BRANCH_PREFIX = 'agentdeck/'
-const AGENT_GIT_IDENTITY = ['-c', 'user.email=agentdeck@local', '-c', 'user.name=AgentDeck Worker'] as const
+const AGENT_GIT_IDENTITY = ['-c', 'user.useConfigOnly=true'] as const
 
 /** 大仓阈值（HEAD 追踪+未跟踪文件总数 ≥ 此值）：启用延迟检出集成树、重检出串行门与更短空闲池 TTL */
 export const WORKTREE_LARGE_REPO_FILE_THRESHOLD = 10_000
@@ -150,6 +150,213 @@ function appendGitExcludes(gitDir: string, entries: readonly string[]) {
  *  启动清扫一律不得删除，只有删任务的显式回收路径（tasks:delete → removeWorktree）可以带走它。 */
 export function isIntegrationBranch(name: string | undefined | null): boolean {
   return !!name && /^agentdeck\/task-[^/]+$/.test(name)
+}
+
+/** 识别历史版本 delegate.ts 无改动兜底在集成树上误标的记录：
+ *  合法的直合落盘只会指向主/业务分支（如 main），绝不会出现 `mode === 'merged_to_base'` 且 `branch` 为 `agentdeck/task-*`。 */
+export function isLegacyMislabeledIntegrationBranch(
+  integration?: Pick<IntegrationInfo, 'branch' | 'mode'> | null
+): boolean {
+  return Boolean(integration?.mode === 'merged_to_base' && isIntegrationBranch(integration.branch))
+}
+
+/** 返回可按需物化/可跨阶段继承的活跃独立集成分支：
+ *  仅放行符合 `agentdeck/task-<id>` 命名且 mode 为 `integration_branch`、历史缺省（严格 `=== undefined`）
+ *  或历史误标（`mode === 'merged_to_base'` 且指向 `agentdeck/task-*`）的记录；
+ *  显式排除普通 `merged_to_base`（如 `main`）、`fallback_dirty`、`fallback_conflict`、`failed`、`dismissed` 与空字符串。 */
+export function getResumableIntegrationBranch(
+  integration?: Pick<IntegrationInfo, 'branch' | 'mode'> | null
+): string | undefined {
+  const branch = integration?.branch
+  if (!branch || !isIntegrationBranch(branch)) return undefined
+  if (
+    integration.mode !== undefined
+    && integration.mode !== 'integration_branch'
+    && !isLegacyMislabeledIntegrationBranch(integration)
+  ) {
+    return undefined
+  }
+  return branch
+}
+
+function resolveWorktreeGitDirSync(wtPath: string): string | null {
+  try {
+    const dotGit = path.join(wtPath, '.git')
+    const stat = fs.statSync(dotGit)
+    if (stat.isDirectory()) return dotGit
+    if (!stat.isFile()) return null
+    const raw = fs.readFileSync(dotGit, 'utf8')
+    const match = /^gitdir:\s*(.+)$/m.exec(raw)
+    if (!match?.[1]) return null
+    return path.resolve(wtPath, match[1].trim())
+  } catch {
+    return null
+  }
+}
+
+const WORKTREE_DELETE_LOCKS_KEY = Symbol.for('agentdeck.worktreeDeleteLocks')
+
+function worktreeDeleteLockMap(): Map<string, number> {
+  const g = globalThis as Record<PropertyKey, unknown>
+  let map = g[WORKTREE_DELETE_LOCKS_KEY] as Map<string, number> | undefined
+  if (!map) {
+    map = new Map<string, number>()
+    g[WORKTREE_DELETE_LOCKS_KEY] = map
+  }
+  return map
+}
+
+function canonicalWorktreeLockKeys(candidate?: string): string[] {
+  if (!candidate || !candidate.trim()) return []
+  const keys = new Set<string>([worktreePathKey(candidate)])
+  try {
+    keys.add(worktreePathKey(fs.realpathSync(candidate)))
+  } catch { /* 目录可能不存在或已移除 */ }
+  return [...keys]
+}
+
+/** 同步登记正在删除/回收的托管工作树路径锁（跨模块/跨 bundle 共享同一 globalThis 锁表）：
+ *  与目录继承绑定（verifyManagedIntegrationWorktreeSync）、运行领取（TaskStore.claimRun）
+ *  和目录删除（dismissIntegration / reclaimWorktree）共享同一互斥约束，闭合新旧持有者并发窗口。 */
+export function acquireWorktreeDeleteLock(...wtPaths: Array<string | undefined>): () => void {
+  const map = worktreeDeleteLockMap()
+  const keys = new Set<string>()
+  for (const wtPath of wtPaths) {
+    for (const key of canonicalWorktreeLockKeys(wtPath)) keys.add(key)
+  }
+  const lockedKeys = [...keys]
+  for (const key of lockedKeys) {
+    map.set(key, (map.get(key) ?? 0) + 1)
+  }
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    for (const key of lockedKeys) {
+      const next = (map.get(key) ?? 0) - 1
+      if (next <= 0) map.delete(key)
+      else map.set(key, next)
+    }
+  }
+}
+
+export function isWorktreeLockedForDelete(candidate?: string): boolean {
+  const map = worktreeDeleteLockMap()
+  if (!map.size || !candidate || !candidate.trim()) return false
+  for (const key of canonicalWorktreeLockKeys(candidate)) {
+    if ((map.get(key) ?? 0) > 0) return true
+  }
+  return false
+}
+
+/** 同步核验托管集成工作树在磁盘上是否仍归属原任务、未入池、未被删除锁占用、代际一致且实际检出目标分支。 */
+export function verifyManagedIntegrationWorktreeSync(wt: WorktreeInfo): boolean {
+  if (!wt.repoDir || !wt.path || !wt.branch || !wt.ownerTaskId || !wt.generationId) return false
+  if (wt.cleanupStatus === 'removed' || wt.cleanupStatus === 'pooled') return false
+  if (!isWithin(managedRoot(wt.repoDir), wt.path)) return false
+  if (worktreeInPool(wt.repoDir, wt.path)) return false
+  if (isWorktreeLockedForDelete(wt.path)) return false
+  if (!fs.existsSync(wt.path)) return false
+  const expectedRepoGitDir = resolveWorktreeGitDirSync(wt.repoDir)
+  if (!expectedRepoGitDir) return false
+  const live = readMetadataFile(metadataFile(wt.repoDir, path.basename(wt.path)))
+  if (
+    !live
+    || live.ownerTaskId !== wt.ownerTaskId
+    || live.cleanupStatus === 'pooled'
+    || live.cleanupStatus === 'removed'
+    || live.branch !== wt.branch
+    || !sameWorktreePath(live.path, wt.path)
+    || !sameWorktreePath(live.repoDir, wt.repoDir)
+    || live.generationId !== wt.generationId
+  ) {
+    return false
+  }
+  const wtGitDir = resolveWorktreeGitDirSync(wt.path)
+  if (!wtGitDir) return false
+  if (!isWithin(path.join(expectedRepoGitDir, 'worktrees'), wtGitDir)) return false
+  try {
+    const commonRaw = fs.readFileSync(path.join(wtGitDir, 'commondir'), 'utf8').trim()
+    if (!commonRaw) return false
+    const resolvedCommon = path.resolve(wtGitDir, commonRaw)
+    if (!sameWorktreePath(resolvedCommon, expectedRepoGitDir)) return false
+  } catch {
+    return false
+  }
+  try {
+    const head = fs.readFileSync(path.join(wtGitDir, 'HEAD'), 'utf8').trim()
+    if (head !== `ref: refs/heads/${wt.branch}`) return false
+  } catch {
+    return false
+  }
+  try {
+    const actualGen = fs.readFileSync(path.join(wtGitDir, WORKTREE_GENERATION_FILE), 'utf8').trim()
+    if (actualGen !== wt.generationId) return false
+  } catch {
+    return false
+  }
+  return true
+}
+
+export interface InheritedIntegrationState {
+  workdir: string
+  integration?: IntegrationInfo
+  worktree?: WorktreeInfo
+}
+
+/** 阶段接力 / 队长转接继承源任务的集成记录与托管工作树引用：
+ *  1. 集成语义继承（integration）：严格走 getResumableIntegrationBranch 白名单，保留 mode 与 targetBranch，不复制旧 runId；
+ *     普通直合（merged_to_base）、降级（fallback_*）、失败与弃用记录不复制到后继（保留在原任务供工作台操作）。
+ *  2. 托管目录继承（worktree / workdir）：独立按实际托管目录、分支、sidecar 归属/代际与当前检出状态判定——
+ *     若源任务在托管集成树上手动合回失败转为 fallback_*，目录仍有效且归属未变时保留共享 worktree 引用；
+ *     若托管目录已被回收、归池、丢失或源仓库 .git 损坏/缺失，自动回退 workdir 至 repoDir，绝不把陈旧目录交给后继启动。 */
+export function resolveInheritedIntegrationState(
+  source: Pick<Task, 'workdir' | 'integration' | 'worktree'>,
+  requestedWorkdir: string,
+  fallbackNoteLabel: string
+): InheritedIntegrationState {
+  const resumableBranch = getResumableIntegrationBranch(source.integration)
+  const inheritedTargetBranch = source.integration?.targetBranch && !isIntegrationBranch(source.integration.targetBranch)
+    ? source.integration.targetBranch
+    : undefined
+  const integration: IntegrationInfo | undefined = resumableBranch
+    ? {
+        branch: resumableBranch,
+        ...(inheritedTargetBranch ? { targetBranch: inheritedTargetBranch } : {}),
+        mode: 'integration_branch',
+        note: source.integration?.note || `${fallbackNoteLabel} ${resumableBranch}，确认后可应用到工作区，由用户自行提交`
+      }
+    : undefined
+
+  const wt = source.worktree
+  if (!wt || !sameWorktreePath(requestedWorkdir, wt.path)) {
+    return { workdir: requestedWorkdir, ...(integration ? { integration } : {}) }
+  }
+
+  const mode = source.integration?.mode
+  const isAppliedBase = mode === 'merged_to_base' && !isLegacyMislabeledIntegrationBranch(source.integration)
+  const reclaimed = wt.cleanupStatus === 'removed' || wt.cleanupStatus === 'pooled'
+  const liveTreeValid = verifyManagedIntegrationWorktreeSync(wt)
+  const canShareManagedTree = Boolean(
+    !reclaimed
+    && liveTreeValid
+    && isIntegrationBranch(wt.branch)
+    && mode !== 'dismissed'
+    && !isAppliedBase
+  )
+
+  if (canShareManagedTree) {
+    return {
+      workdir: requestedWorkdir,
+      ...(integration ? { integration } : {}),
+      worktree: { ...wt }
+    }
+  }
+
+  return {
+    workdir: wt.repoDir || requestedWorkdir,
+    ...(integration ? { integration } : {})
+  }
 }
 
 /** 树杀通道自身的二次 deadline：taskkill 挂死/事件不齐时强制收口——超时路径已判败，
@@ -893,6 +1100,19 @@ export async function branchExists(workdir: string, name: string): Promise<boole
   return (await git(workdir, ['rev-parse', '--verify', '--quiet', name], 15000, readOnlyGitEnv())).trim() !== ''
 }
 
+/** 严格区分「本地分支不存在（exit 1）」与「Git 探测失败（exit 128/超时/异常）」，供启动基线门 fail-closed 裁决。 */
+export async function probeBranchExists(
+  workdir: string,
+  name: string
+): Promise<{ ok: true; exists: boolean } | { ok: false; reason: string }> {
+  if (!workdir || !name) return { ok: false, reason: '缺少仓库路径或分支名' }
+  const ref = name.startsWith('refs/') ? name : `refs/heads/${name}`
+  const res = await runGit(workdir, ['show-ref', '--verify', '--quiet', ref], 15000, readOnlyGitEnv())
+  if (res.ok) return { ok: true, exists: true }
+  if (!res.timedOut && !res.aborted && res.code === 1) return { ok: true, exists: false }
+  return { ok: false, reason: gitError(res) }
+}
+
 async function listLocalBranches(root: string): Promise<Set<string> | null> {
   const res = await runGit(root, ['for-each-ref', '--format=%(refname:short)', 'refs/heads/'], 15000, readOnlyGitEnv())
   if (!res.ok) return null
@@ -933,6 +1153,22 @@ export interface WorktreePruneLease { release(): void }
  *  owner 任务在册且终态 cancelled 的 worktree 同样保留（现场原样留待人工排查/删任务统一回收）。 */
 const isDismissedIntegration = (mode: string | undefined) => mode === 'dismissed'
 
+/** 判定共享托管集成目录的后继持有者：既覆盖继承了同集成分支记录的后继，
+ *  也覆盖前序手动合回失败转为 fallback_* 后仅继承托管 worktree 引用的 continuesFrom 后继。 */
+function isSharedManagedTreeHolder(
+  holder: Task,
+  branch: string | undefined,
+  wtPath: string | undefined
+): boolean {
+  if (!branch || isDismissedIntegration(holder.integration?.mode)) return false
+  if (holder.integration?.branch === branch) return true
+  return Boolean(
+    holder.continuesFrom
+    && holder.worktree?.branch === branch
+    && (!wtPath || sameWorktreePath(holder.worktree.path, wtPath))
+  )
+}
+
 export function shouldKeepTaskWorktree(
   tasks: readonly Task[],
   repoDir: string,
@@ -942,6 +1178,8 @@ export function shouldKeepTaskWorktree(
 ): boolean {
   const byId = new Map(tasks.map((task) => [task.id, task]))
   const owner = tasks.find((task) => task.id === ownerTaskId)
+  if (worktree?.branch && tasks.some(task => task.integration?.pendingBranches?.includes(worktree.branch)
+    && task.integration.mode !== 'dismissed' && task.integration.mode !== 'merged_to_base')) return true
   let related = owner
   const seen = new Set<string>()
   while (related && !seen.has(related.id)) {
@@ -972,7 +1210,7 @@ export function shouldKeepTaskWorktree(
   if (owner?.status === 'cancelled') return true
   const integratedHolders = [
     ...(owner && worktree && owner.integration?.branch && owner.integration.branch === worktree.branch && !isDismissedIntegration(owner.integration?.mode) ? [owner] : []),
-    ...sharedIntegratedHolders.filter((holder) => holder.integration?.branch === worktree?.branch && !isDismissedIntegration(holder.integration?.mode))
+    ...sharedIntegratedHolders.filter((holder) => isSharedManagedTreeHolder(holder, worktree?.branch, worktree?.path))
   ]
   if (integratedHolders.length) {
     if (options?.maxIntegratedIdleMs === undefined) return true
@@ -2353,6 +2591,80 @@ async function verifyPoolEntryForAcquisition(
   return { ok: true, metadata: poolMetadata, generationId: entry.generationId, canMarkSidecarFailed: true }
 }
 
+/** 零 await 同步终检：在出池与首次写操作（git clean）之间零异步窗口复核磁盘 sidecar、代际标记、HEAD detached 状态与仓库归属，
+ *  彻底封堵异步探测（probeCurrentBranch / isSparseWorktree）期间原地 G1→detached G2 换代导致的误清未跟踪文件。 */
+function verifyPoolEntryDiskSync(
+  root: string,
+  entry: WorktreePoolEntry
+): { ok: boolean; metadata: WorktreeInfo | null; generationId?: string; canMarkSidecarFailed: boolean; reason?: string } {
+  const wtPath = entry.path
+  const poolMetadata = readMetadataFile(metadataFile(root, path.basename(wtPath)))
+  if (!poolMetadata) {
+    return { ok: false, metadata: null, canMarkSidecarFailed: false, reason: '池条目元数据缺失' }
+  }
+  const sameOwnerAndGen = poolMetadata.ownerTaskId === WORKTREE_POOL_OWNER
+    && poolMetadata.generationId === entry.generationId
+    && sameWorktreePath(poolMetadata.repoDir, root)
+    && sameWorktreePath(poolMetadata.path, wtPath)
+  if (!sameOwnerAndGen) {
+    return {
+      ok: false,
+      metadata: poolMetadata,
+      canMarkSidecarFailed: false,
+      reason: `池条目归属或代际已变更（期望 ${WORKTREE_POOL_OWNER}/${entry.generationId}，实际 ${poolMetadata.ownerTaskId}/${poolMetadata.generationId || 'none'}）`
+    }
+  }
+  if (poolMetadata.cleanupStatus !== 'pooled') {
+    return {
+      ok: false,
+      metadata: poolMetadata,
+      canMarkSidecarFailed: false,
+      reason: `池条目状态已偏离 pooled（当前 ${poolMetadata.cleanupStatus ?? 'unknown'}）`
+    }
+  }
+  const proc = poolMetadata.poolProcess
+  if (!proc || proc.pid !== entry.poolProcess.pid || proc.instance !== entry.poolProcess.instance) {
+    return { ok: false, metadata: poolMetadata, canMarkSidecarFailed: false, reason: '池条目所属进程身份与入池凭据不一致' }
+  }
+  const expectedRepoGitDir = resolveWorktreeGitDirSync(root)
+  const wtGitDir = resolveWorktreeGitDirSync(wtPath)
+  if (!expectedRepoGitDir || !wtGitDir) {
+    return { ok: false, metadata: poolMetadata, canMarkSidecarFailed: true, reason: '池条目缺少有效 .git 指针' }
+  }
+  if (!isWithin(path.join(expectedRepoGitDir, 'worktrees'), wtGitDir)) {
+    return { ok: false, metadata: poolMetadata, canMarkSidecarFailed: false, reason: '池条目 .git 管理目录超出当前仓库范围' }
+  }
+  try {
+    const commonRaw = fs.readFileSync(path.join(wtGitDir, 'commondir'), 'utf8').trim()
+    if (!commonRaw) {
+      return { ok: false, metadata: poolMetadata, canMarkSidecarFailed: true, reason: '池条目缺少有效 commondir 实盘证据' }
+    }
+    const resolvedCommon = path.resolve(wtGitDir, commonRaw)
+    if (!sameWorktreePath(resolvedCommon, expectedRepoGitDir)) {
+      return { ok: false, metadata: poolMetadata, canMarkSidecarFailed: false, reason: '池条目 .git 指向已偏离当前仓库' }
+    }
+  } catch {
+    return { ok: false, metadata: poolMetadata, canMarkSidecarFailed: true, reason: '池条目 commondir 不可核验' }
+  }
+  try {
+    const actualGen = fs.readFileSync(path.join(wtGitDir, WORKTREE_GENERATION_FILE), 'utf8').trim()
+    if (!actualGen || actualGen !== entry.generationId) {
+      return { ok: false, metadata: poolMetadata, canMarkSidecarFailed: false, reason: `池条目磁盘代际已变更（期望 ${entry.generationId}，实际 ${actualGen || 'none'}）` }
+    }
+  } catch {
+    return { ok: false, metadata: poolMetadata, canMarkSidecarFailed: true, reason: '池条目磁盘代际文件不可读' }
+  }
+  try {
+    const headRaw = fs.readFileSync(path.join(wtGitDir, 'HEAD'), 'utf8').trim()
+    if (!/^[0-9a-f]{40,64}$/i.test(headRaw)) {
+      return { ok: false, metadata: poolMetadata, canMarkSidecarFailed: true, reason: `池条目 HEAD 非有效 detached OID（${headRaw || 'empty'}），保留现场` }
+    }
+  } catch {
+    return { ok: false, metadata: poolMetadata, canMarkSidecarFailed: true, reason: '池条目 HEAD 不可读' }
+  }
+  return { ok: true, metadata: poolMetadata, generationId: entry.generationId, canMarkSidecarFailed: true }
+}
+
 /** 池条目换基线/切分支未成功时的现场保护检查：
  *  若热树已附着未经本次成功创建证明的分支、存在未提交改动或代际变化，严禁 force 逐出删目录，必须脱池保留现场。 */
 async function probePoolSwitchFailurePreservation(root: string, wtPath: string, generationId: string): Promise<string | null> {
@@ -2466,6 +2778,14 @@ type PoolAcquireOutcome =
   | { status: 'reused'; result: WorktreeCreateResult }
   | { status: 'miss'; tried?: boolean }
   | { status: 'aborted'; reason: string }
+
+type PoolBranchAcquireOutcome =
+  | { status: 'reused'; result: WorktreeCreateResult }
+  | { status: 'miss'; tried?: boolean; stopScanning?: boolean }
+  | { status: 'occupied'; reason: string }
+  | { status: 'aborted'; reason: string }
+
+const BRANCH_CHECKED_OUT_ERR_RE = /already used by worktree|already checked out/i
 
 async function acquirePooledWorktree(
   repoDir: string,
@@ -2811,10 +3131,18 @@ async function acquirePooledTreeForBranch(
   ownerTaskId: string,
   timeoutMs: number,
   controller?: WorktreeBuildController
-): Promise<PoolAcquireOutcome> {
+): Promise<PoolBranchAcquireOutcome> {
   if (controller?.aborted) {
     return { status: 'aborted', reason: `池复用前已中止（${controller.abortDecision?.reasonCode ?? 'user-stop'}）` }
   }
+  const checked = await isBranchCheckedOut(root, branch)
+  if (controller?.aborted) {
+    return { status: 'aborted', reason: `池复用前已中止（${controller.abortDecision?.reasonCode ?? 'user-stop'}）` }
+  }
+  if (checked.ok && checked.checkedOut) {
+    return { status: 'occupied', reason: `分支 ${branch} 已被其他工作树检出` }
+  }
+  if (!checked.ok) return { status: 'miss' }
   const pool = worktreePoolByRepo.get(worktreePathKey(root))
   if (!pool || !pool.size) return { status: 'miss' }
   const removeTimeout = await planGitOpTimeout(root, 'remove')
@@ -2828,7 +3156,7 @@ async function acquirePooledTreeForBranch(
     }
     const wtPath = entry.path
     const entryKey = worktreePathKey(wtPath)
-    const outcome = await withWorktreePathLock<PoolAcquireOutcome>(wtPath, async () => {
+    const outcome = await withWorktreePathLock<PoolBranchAcquireOutcome>(wtPath, async () => {
       if (controller?.aborted) {
         return { status: 'aborted', reason: `池复用前已中止（${controller.abortDecision?.reasonCode ?? 'user-stop'}）` }
       }
@@ -2846,13 +3174,27 @@ async function acquirePooledTreeForBranch(
       if (controller?.aborted) {
         return { status: 'aborted', reason: `池复用前已中止（${controller.abortDecision?.reasonCode ?? 'user-stop'}）` }
       }
+      const preWriteVerified = pool.has(entryKey)
+        ? await verifyPoolEntryForAcquisition(root, entry)
+        : { ok: false, metadata: null, canMarkSidecarFailed: false, reason: '池条目已在写前移出' }
+      if (controller?.aborted) {
+        return { status: 'aborted', reason: `池复用前已中止（${controller.abortDecision?.reasonCode ?? 'user-stop'}）` }
+      }
+      const syncVerified = preWriteVerified.ok && pool.has(entryKey)
+        ? verifyPoolEntryDiskSync(root, entry)
+        : preWriteVerified
+      if (!syncVerified.ok || !syncVerified.generationId || !syncVerified.metadata) {
+        pool.delete(entryKey)
+        await retainUnverifiablePoolEntry(root, wtPath, syncVerified.canMarkSidecarFailed ? syncVerified.metadata : null, syncVerified.reason ?? '写前池代际复验失败', ownerTaskId)
+        return { status: 'miss' }
+      }
       pool.delete(entryKey)
       const evict = async (forceEvict = true): Promise<{ cleaned: boolean; residue: string[] }> => {
         const rec = await reclaimWorktreeUnlocked(wtPath, { force: forceEvict, expectedOwnerTaskId: WORKTREE_POOL_OWNER, expectedGenerationId: generationId }).catch(() => ({ ok: false, residue: [`目录 ${wtPath}`] }))
         const residue = [...(rec.residue ?? (!rec.ok ? [`目录 ${wtPath}`] : []))]
         return { cleaned: residue.length === 0, residue }
       }
-      const handleAbortedStep = async (stepName: string, stepRes: GitCommandResult, preserveCheckOnFailedSwitch = false): Promise<PoolAcquireOutcome> => {
+      const handleAbortedStep = async (stepName: string, stepRes: GitCommandResult, preserveCheckOnFailedSwitch = false): Promise<PoolBranchAcquireOutcome> => {
         const why = stepRes.timedOut ? '超时' : `中止（${stepRes.abortReason ?? controller?.abortDecision?.reasonCode ?? 'user-stop'}）`
         if (stepRes.treeKillConfirmed === false) {
           await retainUnverifiablePoolEntry(root, wtPath, poolMetadata, `${stepName}${why}后进程树未能确认完全终止，保留现场禁止逐出`, ownerTaskId)
@@ -2902,9 +3244,37 @@ async function acquirePooledTreeForBranch(
         const preserveReason = await probePoolSwitchFailurePreservation(root, wtPath, generationId)
         if (preserveReason) {
           await retainUnverifiablePoolEntry(root, wtPath, poolMetadata, `切换分支失败时现场已变动（${preserveReason}），脱池保留目录禁止强删`, ownerTaskId)
-          return { status: 'miss' }
+          controller?.reportCleanupVerification({
+            cleaned: false,
+            ownership: 'foreign',
+            residue: [`目录 ${wtPath}`],
+            summary: `复用池切换分支失败时现场已变动（${preserveReason}），保留目录`
+          })
+        } else {
+          const ev = await evict(false)
+          controller?.reportCleanupVerification({
+            cleaned: ev.cleaned,
+            ownership: 'owned',
+            residue: ev.residue,
+            summary: ev.cleaned
+              ? '复用池切换分支失败后已核验本人归属并回收工作树，无残留'
+              : `复用池切换分支失败后已尝试回收，仍有残留：${ev.residue.join('、')}`
+          })
         }
-        await evict(false)
+        if (controller?.aborted) {
+          return { status: 'aborted', reason: `复用池切换分支后已中止（${controller.abortDecision?.reasonCode ?? 'user-stop'}）` }
+        }
+        const rechecked = await isBranchCheckedOut(root, branch)
+        if (controller?.aborted) {
+          return { status: 'aborted', reason: `复用池切换分支复查后已中止（${controller.abortDecision?.reasonCode ?? 'user-stop'}）` }
+        }
+        const stderrOccupied = BRANCH_CHECKED_OUT_ERR_RE.test(`${switched.stderr}\n${switched.stdout}`)
+        if ((rechecked.ok && rechecked.checkedOut) || stderrOccupied) {
+          return { status: 'occupied', reason: `分支 ${branch} 已被其他工作树检出` }
+        }
+        if (!rechecked.ok) {
+          return { status: 'miss', stopScanning: true }
+        }
         return { status: 'miss' }
       }
       let settled = await runGit(wtPath, [...gitPerfArgs(), 'status', '--porcelain'], statusTimeout, readOnlyGitEnv())
@@ -2918,6 +3288,12 @@ async function acquirePooledTreeForBranch(
         if (!settled.ok || settled.stdout.trim()) { await evict(); return { status: 'miss' } }
       }
       if (controller?.aborted) return handleAbortedStep('元数据落盘前', { ok: false, stdout: '', stderr: '', code: null, aborted: true, abortReason: controller.abortDecision?.reasonCode, treeKillConfirmed: true })
+      const finalGenProblem = await verifyWorktreeGeneration(root, wtPath, generationId, branch)
+      if (finalGenProblem) {
+        await retainUnverifiablePoolEntry(root, wtPath, poolMetadata, `复用池交接前代际校验失败（${finalGenProblem}），脱池保留目录禁止强删`, ownerTaskId)
+        return { status: 'miss', stopScanning: true }
+      }
+      if (controller?.aborted) return handleAbortedStep('交接前代际核验后', { ok: false, stdout: '', stderr: '', code: null, aborted: true, abortReason: controller.abortDecision?.reasonCode, treeKillConfirmed: true })
       const metadata: WorktreeInfo = {
         ownerTaskId,
         generationId,
@@ -2934,7 +3310,7 @@ async function acquirePooledTreeForBranch(
         result: { path: wtPath, branch, metadata, pooled: true, ...(controller ? { monitorId: controller.monitorId } : {}) }
       }
     })
-    if (outcome.status === 'reused' || outcome.status === 'aborted') return outcome
+    if (outcome.status === 'reused' || outcome.status === 'aborted' || outcome.status === 'occupied' || (outcome.status === 'miss' && outcome.stopScanning)) return outcome
   }
   return { status: 'miss' }
 }
@@ -3581,6 +3957,11 @@ export async function createWorktreeAtBranch(
         outcome = 'succeeded'
         return pooled.result
       }
+      if (pooled.status === 'occupied') {
+        outcome = 'failed'
+        detail = pooled.reason
+        return null
+      }
       if (pooled.status === 'aborted') {
         outcome = 'aborted'
         detail = pooled.reason
@@ -4049,6 +4430,22 @@ export async function reopenWorktreeForBranch(
           preferredBuildDetail = controller.abortDecision?.reasonCode ?? 'disposed'
           return { ok: false, reason: `重开子单工作树在启动前已中止（${preferredBuildDetail}）` }
         }
+        const branchOccupied = await isBranchCheckedOut(root, branch)
+        if (controller.aborted) {
+          preferredBuildOutcome = 'aborted'
+          preferredBuildDetail = controller.abortDecision?.reasonCode ?? 'user-stop'
+          return { ok: false, reason: `重开子单工作树已中止（${preferredBuildDetail}）` }
+        }
+        if (branchOccupied.ok && branchOccupied.checkedOut) {
+          preferredBuildOutcome = 'failed'
+          preferredBuildDetail = `分支 ${branch} 已被其他工作树检出`
+          return { ok: false, reason: `重开子单工作树失败：${preferredBuildDetail}` }
+        }
+        if (!branchOccupied.ok) {
+          preferredBuildOutcome = 'failed'
+          preferredBuildDetail = `无法核验分支 ${branch} 检出状态`
+          return { ok: false, reason: `重开子单工作树失败：${preferredBuildDetail}` }
+        }
         const poolEntry = pool.get(entryKey)
         const verified = poolEntry ? await verifyPoolEntryForAcquisition(root, poolEntry) : { ok: false, metadata: null, canMarkSidecarFailed: false, reason: '池条目已移出' }
         const validRepo = verified.ok && !!verified.generationId && !!verified.metadata && (await isGitRepo(resolvedPreferred))
@@ -4058,14 +4455,33 @@ export async function reopenWorktreeForBranch(
             await retainUnverifiablePoolEntry(root, resolvedPreferred, verified.canMarkSidecarFailed ? verified.metadata : null, verified.reason || '非 Git 仓库', ownerTaskId)
           }
         } else {
-          const poolMetadata = verified.metadata
-          const generationId = verified.generationId
           const entrySparse = await isSparseWorktree(resolvedPreferred)
           if (controller.aborted) {
             preferredBuildOutcome = 'aborted'
             preferredBuildDetail = controller.abortDecision?.reasonCode ?? 'user-stop'
             return { ok: false, reason: `重开子单工作树已中止（${preferredBuildDetail}）` }
           }
+          // 首次写操作（git clean）前零额外异步窗口复验入池凭据（含零 await 磁盘同步终检），阻断探测期代际换手误清他人未跟踪文件
+          const preWriteVerified = pool.has(entryKey)
+            ? await verifyPoolEntryForAcquisition(root, poolEntry!)
+            : { ok: false, metadata: null, canMarkSidecarFailed: false, reason: '池条目已在写前移出' }
+          if (controller.aborted) {
+            preferredBuildOutcome = 'aborted'
+            preferredBuildDetail = controller.abortDecision?.reasonCode ?? 'user-stop'
+            return { ok: false, reason: `重开子单工作树已中止（${preferredBuildDetail}）` }
+          }
+          const syncVerified = preWriteVerified.ok && pool.has(entryKey)
+            ? verifyPoolEntryDiskSync(root, poolEntry!)
+            : preWriteVerified
+          if (!syncVerified.ok || !syncVerified.generationId || !syncVerified.metadata) {
+            pool.delete(entryKey)
+            await retainUnverifiablePoolEntry(root, resolvedPreferred, syncVerified.canMarkSidecarFailed ? syncVerified.metadata : null, syncVerified.reason || '写前池代际复验失败', ownerTaskId)
+            preferredBuildOutcome = 'failed'
+            preferredBuildDetail = syncVerified.reason || '写前池代际复验失败'
+            return { ok: false, reason: `重开子单工作树失败：${preferredBuildDetail}` }
+          }
+          const poolMetadata = syncVerified.metadata
+          const generationId = syncVerified.generationId
           pool.delete(entryKey)
           const evictPoolTree = async (forceEvict = true): Promise<{ cleaned: boolean; residue: string[] }> => {
             const rec = await reclaimWorktreeUnlocked(resolvedPreferred, { force: forceEvict, expectedOwnerTaskId: WORKTREE_POOL_OWNER, expectedGenerationId: generationId }).catch(() => ({ ok: false, residue: [`目录 ${resolvedPreferred}`] }))
@@ -4129,8 +4545,44 @@ export async function reopenWorktreeForBranch(
                 const preserveReason = await probePoolSwitchFailurePreservation(root, resolvedPreferred, generationId)
                 if (preserveReason) {
                   await retainUnverifiablePoolEntry(root, resolvedPreferred, poolMetadata, `重开池检回原分支失败时现场已变动（${preserveReason}），脱池保留目录禁止强删`, ownerTaskId)
+                  controller.reportCleanupVerification({
+                    cleaned: false,
+                    ownership: 'foreign',
+                    residue: [`目录 ${resolvedPreferred}`],
+                    summary: `重开工作树检回原分支失败时现场已变动（${preserveReason}），保留目录`
+                  })
                 } else {
-                  await evictPoolTree(false)
+                  const ev = await evictPoolTree(false)
+                  controller.reportCleanupVerification({
+                    cleaned: ev.cleaned,
+                    ownership: 'owned',
+                    residue: ev.residue,
+                    summary: ev.cleaned
+                      ? '重开工作树检回原分支失败后已核验本人归属并回收目录，无残留'
+                      : `重开工作树检回原分支失败后仍有残留：${ev.residue.join('、')}`
+                  })
+                }
+                if (controller.aborted) {
+                  preferredBuildOutcome = 'aborted'
+                  preferredBuildDetail = controller.abortDecision?.reasonCode ?? 'user-stop'
+                  return { ok: false, reason: `重开子单工作树已中止（${preferredBuildDetail}）` }
+                }
+                const rechecked = await isBranchCheckedOut(root, branch)
+                if (controller.aborted) {
+                  preferredBuildOutcome = 'aborted'
+                  preferredBuildDetail = controller.abortDecision?.reasonCode ?? 'user-stop'
+                  return { ok: false, reason: `重开子单工作树已中止（${preferredBuildDetail}）` }
+                }
+                const stderrOccupied = BRANCH_CHECKED_OUT_ERR_RE.test(`${switched.stderr}\n${switched.stdout}`)
+                if ((rechecked.ok && rechecked.checkedOut) || stderrOccupied) {
+                  preferredBuildOutcome = 'failed'
+                  preferredBuildDetail = `分支 ${branch} 已被其他工作树检出`
+                  return { ok: false, reason: `重开子单工作树失败：${preferredBuildDetail}` }
+                }
+                if (!rechecked.ok) {
+                  preferredBuildOutcome = 'failed'
+                  preferredBuildDetail = `无法核验分支 ${branch} 检出状态`
+                  return { ok: false, reason: `重开子单工作树失败：${preferredBuildDetail}` }
                 }
               } else {
                 let sparseOk = true
@@ -4162,6 +4614,14 @@ export async function reopenWorktreeForBranch(
                   await evictPoolTree()
                 } else {
                   if (controller.aborted) return abortPath1('元数据落盘前', { ok: false, stdout: '', stderr: '', code: null, aborted: true, abortReason: controller.abortDecision?.reasonCode, treeKillConfirmed: true })
+                  const finalGenProblem = await verifyWorktreeGeneration(root, resolvedPreferred, generationId, branch)
+                  if (finalGenProblem) {
+                    await retainUnverifiablePoolEntry(root, resolvedPreferred, poolMetadata, `重开池交接前代际校验失败（${finalGenProblem}），脱池保留目录禁止强删`, ownerTaskId)
+                    preferredBuildOutcome = 'failed'
+                    preferredBuildDetail = finalGenProblem
+                    return { ok: false, reason: `重开子单工作树失败：${finalGenProblem}` }
+                  }
+                  if (controller.aborted) return abortPath1('交接前代际核验后', { ok: false, stdout: '', stderr: '', code: null, aborted: true, abortReason: controller.abortDecision?.reasonCode, treeKillConfirmed: true })
                   const metadata: WorktreeInfo = {
                     ownerTaskId,
                     generationId,
@@ -4250,6 +4710,11 @@ export async function reopenWorktreeForBranch(
     }
     if (!sparseRequest) {
       const pooledAlt = await acquirePooledTreeForBranch(root, branch, branchTipSha, ownerTaskId, planned.timeoutMs, altController)
+      if (pooledAlt.status === 'occupied') {
+        altOutcome = 'failed'
+        altDetail = pooledAlt.reason
+        return { ok: false, reason: `重开备用工作树失败：${pooledAlt.reason}` }
+      }
       if (pooledAlt.status === 'aborted') {
         altOutcome = 'aborted'
         altDetail = pooledAlt.reason
@@ -4432,8 +4897,25 @@ export interface CommitAllResult {
  *  实测不带该旗标整个 add 以 exit 1 拒收（范围内改动也一起进不了提交，调用方再无视
  *  返回值就是「队员写出 scope 外文件 → 成果全丢」）；`--sparse` 全收且不扩 cone
  *  （sparse-checkout list 复验不变）。非稀疏树不加旗标，行为与旧版逐字节一致。 */
-export async function commitAllDetailed(workdir: string, message: string): Promise<CommitAllResult> {
+export async function commitAllDetailed(workdir: string, taskId: string, expected?: WorktreeInfo): Promise<CommitAllResult> {
+  return withWorktreePathLock(workdir, () => commitManagedChanges(workdir, taskId, expected))
+}
+
+async function commitManagedChanges(workdir: string, taskId: string, expected?: WorktreeInfo): Promise<CommitAllResult> {
   if (!(await isGitRepo(workdir))) return { committed: false, failed: true, reason: 'not a git repository' }
+  const managed = await resolveManagedWorktree(workdir)
+  const metadata = managed?.metadata
+  const branch = await probeCurrentBranch(workdir)
+  if (!metadata || !sameWorktreePath(metadata.path, workdir) || !branch.ok || !branch.branch?.startsWith(MANAGED_BRANCH_PREFIX) || branch.branch !== metadata.branch) {
+    return { committed: false, failed: true, reason: '拒绝在非托管工作分支自动提交' }
+  }
+  const ref = `refs/heads/${metadata.branch}`
+  if (expected && (metadata.ownerTaskId !== (expected.ownerTaskId || taskId) || expected.branch !== metadata.branch
+    || !sameWorktreePath(expected.path, workdir) || (expected.generationId && expected.generationId !== metadata.generationId))) {
+    return { committed: false, failed: true, reason: '工作树归属或代际已变化，拒绝自动提交' }
+  }
+  const before = await branchHead(workdir, ref)
+  if (!before) return { committed: false, failed: true, reason: '无法确认隔离分支基线' }
   const statusTimeout = await planGitOpTimeout(workdir, 'status')
   const perf = gitPerfArgs()
   // 三态彻底化：status 盘点走可检查退出状态的结果通道——git() 失败返空串在旧写法里
@@ -4454,7 +4936,12 @@ export async function commitAllDetailed(workdir: string, message: string): Promi
   if (!staged.ok) return { committed: false, failed: true, reason: gitError(staged) }
   if (!staged.stdout.trim()) return { committed: false, failed: false, reason: '' }
   const commitTimeout = await planGitOpTimeout(workdir, 'merge')
-  const committed = await runGitWithLockRetry(workdir, [...AGENT_GIT_IDENTITY, 'commit', '-m', message], commitTimeout, undefined, true)
+  const tree = await runGitWithLockRetry(workdir, ['write-tree'], commitTimeout, undefined, true)
+  if (!tree.ok) return { committed: false, failed: true, reason: gitError(tree) }
+  const message = /^t_[a-z0-9]+_[a-f0-9]{12}$/.test(taskId) ? `agentdeck: snapshot ${taskId}` : 'agentdeck: snapshot'
+  const snapshot = await runGitWithLockRetry(workdir, [...AGENT_GIT_IDENTITY, 'commit-tree', tree.stdout.trim(), '-p', before, '-m', message], commitTimeout, undefined, true)
+  if (!snapshot.ok) return { committed: false, failed: true, reason: gitError(snapshot) }
+  const committed = await runGitWithLockRetry(workdir, ['update-ref', '--no-deref', ref, snapshot.stdout.trim(), before], commitTimeout, undefined, true)
   if (!committed.ok) return { committed: false, failed: true, reason: gitError(committed) }
   return { committed: true, failed: false, reason: '' }
 }
@@ -4887,7 +5374,7 @@ export async function replayLeaderBaseline(leaderWorkdir: string, childWorkdir: 
     const treeResult = await runGitWithLockRetry(leaderWorkdir, ['write-tree'], 60000, env)
     const tree = treeResult.stdout.trim()
     if (!treeResult.ok || !tree) return replayRefused(`write-tree 未产出树对象：${gitError(treeResult)}${lockConflictSuffix(treeResult)}`)
-    const committed = await runGitWithLockRetry(leaderWorkdir, [...AGENT_GIT_IDENTITY, 'commit-tree', tree, '-p', childBaseSha, '-m', 'agentdeck: 领队未提交基线回放（子单以本提交为基线）'], 30000, env)
+    const committed = await runGitWithLockRetry(leaderWorkdir, [...AGENT_GIT_IDENTITY, 'commit-tree', tree, '-p', childBaseSha, '-m', 'agentdeck: baseline'], 30000, env)
     if (!committed.ok) return replayRefused(`commit-tree 失败：${gitError(committed)}${lockConflictSuffix(committed)}`)
     const replaySha = committed.stdout.trim()
     if (!replaySha) return replayRefused('commit-tree 未产出提交')
@@ -5196,11 +5683,21 @@ async function removeWorktreeDir(
   const timeout = await planGitOpTimeout(repoDir, 'remove')
   const forceFlags = options.unlockLocked ? ['--force', '--force'] : options.force ? ['--force'] : []
   const args = ['worktree', 'remove', ...forceFlags, wtDir]
-  let result = await runGitWithLockRetry(repoDir, args, timeout, undefined, true, options.beforeAttempt)
+  const attempt = async (): Promise<GitCommandResult> => {
+    const removed = await runGitWithLockRetry(repoDir, args, timeout, undefined, true, options.beforeAttempt)
+    if (!removed.ok || process.platform !== 'win32') return removed
+    const listing = await runGit(repoDir, ['worktree', 'list', '--porcelain', '-z'], 15000, readOnlyGitEnv())
+    if (!listing.ok) return { ...removed, ok: false, guardBlocked: '无法核验工作树移除结果，保留现场' }
+    const registered = listing.stdout.split('\0').some(line => line.startsWith('worktree ') && sameWorktreePath(line.slice(9), wtDir))
+    if (!registered && !fs.existsSync(wtDir)) return removed
+    const reason = '工作树移除后仍有目录或 Git 注册，保留现场等待清理'
+    return { ...removed, ok: false, stderr: reason, ...(!registered || !options.beforeAttempt ? { guardBlocked: reason } : {}) }
+  }
+  let result = await attempt()
   if (result.ok || result.treeKillConfirmed === false || result.guardBlocked) return result
   for (const delay of [500, 1500]) {
     await new Promise((resolve) => setTimeout(resolve, delay))
-    result = await runGitWithLockRetry(repoDir, args, timeout, undefined, true, options.beforeAttempt)
+    result = await attempt()
     if (result.ok || result.treeKillConfirmed === false || result.guardBlocked) return result
   }
   return result
@@ -5234,7 +5731,9 @@ async function deleteBranchAtExpectedSha(workdir: string, name: string, expected
     if (!checked.ok || checked.checkedOut) {
       return { ok: false, reason: checked.ok ? `branch ${name} is checked out by a worktree` : `could not verify checkout status of ${name}` }
     }
-    const res = await runGit(workdir, ['update-ref', '-d', ref, expectedSha], 15000, undefined, true)
+    const symbolic = await runGit(workdir, ['symbolic-ref', '--quiet', ref], 15000, readOnlyGitEnv())
+    if (symbolic.code !== 1) return { ok: false, reason: 'cannot safely delete symbolic or unknown branch' }
+    const res = await runGit(workdir, ['update-ref', '--no-deref', '-d', ref, expectedSha], 15000, undefined, true)
     lastResult = res
     if (res.ok) return { ok: true }
     if (res.treeKillConfirmed === false) return { ok: false, reason: 'process-tree termination unconfirmed during branch delete' }
@@ -5248,7 +5747,7 @@ async function deleteBranchAtExpectedSha(workdir: string, name: string, expected
  *  目录与 git 注册保留、HEAD detach 解绑分支占用（分支生命周期由调用方决定）、元数据挂池标记，下一次派单换基线秒级复用。 */
 export async function reclaimWorktree(
   wtDir: string,
-  options: { force?: boolean; deleteBranch?: boolean; expectedBranchTipSha?: string; repool?: boolean; repoolTimeoutMs?: number; unlockLocked?: boolean; expectedOwnerTaskId?: string; expectedGenerationId?: string; beforeReclaim?: (wtDir: string) => Promise<boolean> } = {}
+  options: { force?: boolean; deleteBranch?: boolean; expectedBranchTipSha?: string; repool?: boolean; repoolTimeoutMs?: number; unlockLocked?: boolean; expectedOwnerTaskId?: string; expectedGenerationId?: string; expectedBranch?: string; beforeReclaim?: (wtDir: string) => Promise<boolean>; beforeRemoveAttempt?: () => Promise<string | null> } = {}
 ): Promise<WorktreeCleanupResult> {
   return withWorktreePathLock(wtDir, () => reclaimWorktreeUnlocked(wtDir, options))
 }
@@ -5264,6 +5763,7 @@ async function reclaimWorktreeUnlocked(
     unlockLocked?: boolean
     expectedOwnerTaskId?: string
     expectedGenerationId?: string
+    expectedBranch?: string
     beforeReclaim?: (wtDir: string) => Promise<boolean>
     beforeRemoveAttempt?: () => Promise<string | null>
   } = {}
@@ -5289,6 +5789,9 @@ async function reclaimWorktreeUnlocked(
   }
   if (options.expectedGenerationId && metadata?.generationId && options.expectedGenerationId !== metadata.generationId) {
     return { ok: false, status: 'retained', path: wtDir, reason: 'worktree generation metadata changed' }
+  }
+  if (options.expectedBranch && metadata?.branch !== options.expectedBranch) {
+    return { ok: false, status: 'retained', path: wtDir, reason: 'worktree branch metadata changed' }
   }
   const expectedGenerationId = options.expectedGenerationId ?? metadata?.generationId
   // 项4：目录已被外力清掉（崩溃竞态/手工删除）时不因代际核验失败跳过分支处理——
@@ -5391,7 +5894,13 @@ async function reclaimWorktreeUnlocked(
           return null
         }
       : undefined
-    const removed = await removeWorktreeDir(repoDir, wtDir, { force: forceRemove, unlockLocked: options.unlockLocked, beforeAttempt: removeGuard })
+    const releaseDeleteLock = acquireWorktreeDeleteLock(wtDir)
+    let removed: GitCommandResult
+    try {
+      removed = await removeWorktreeDir(repoDir, wtDir, { force: forceRemove, unlockLocked: options.unlockLocked, beforeAttempt: removeGuard })
+    } finally {
+      releaseDeleteLock()
+    }
     if (removed.guardBlocked) {
       return { ok: false, status: 'retained', path: wtDir, branch, reason: removed.guardBlocked }
     }
@@ -5800,10 +6309,12 @@ export async function sweepWorktrees(
   } = {}
 ): Promise<WorktreePruneResult> {
   // Ownerless worktrees remain fail-closed even when clean; callers receive them in failed.
-  return pruneWorktrees(repoDir, keepTask, {
+  const report = await pruneWorktrees(repoDir, keepTask, {
     ...options,
     maxAgeMs: options.maxAgeMs ?? 0
   })
+  await retireDeliveredSnapshots(repoDir, options.now ?? Date.now()).catch(() => {})
+  return report
 }
 
 const DIR_SIZE_MAX_DEPTH = 32
@@ -6086,7 +6597,7 @@ export async function inspectWorktrees(
       reason = metadata.cleanupReason ?? 'previous cleanup failed'
     } else if (
       (owner && owner.integration?.branch && owner.integration.branch === metadata.branch && owner.status !== 'cancelled' && !isDismissedIntegration(owner.integration?.mode))
-      || tasks.some((t) => t.id !== metadata.ownerTaskId && t.integration?.branch === metadata.branch && sameWorktreePath(t.worktree?.path || t.workdir, metadata.path) && t.status !== 'cancelled' && !isDismissedIntegration(t.integration?.mode))
+      || tasks.some((t) => t.id !== metadata.ownerTaskId && isSharedManagedTreeHolder(t, metadata.branch, metadata.path) && sameWorktreePath(t.worktree?.path || t.workdir, metadata.path) && t.status !== 'cancelled')
     ) {
       const kept = shouldKeepTaskWorktree(tasks, root, metadata.ownerTaskId, metadata, { maxIntegratedIdleMs: options.maxIntegratedIdleMs, now })
       const anyActiveHolder = (owner && (owner.status === 'running' || owner.status === 'queued'))
@@ -6132,13 +6643,51 @@ export async function inspectWorktrees(
   return items
 }
 
-async function isBranchCheckedOut(repoDir: string, branch: string): Promise<{ ok: boolean; checkedOut: boolean }> {
-  const probe = await runGitWithLockRetry(repoDir, ['worktree', 'list', '--porcelain'], 30000, readOnlyGitEnv(), true)
+function isBranchOccupiedByDetachedStateSync(wtPath: string, branch: string): boolean {
+  const wtGitDir = resolveWorktreeGitDirSync(wtPath)
+  if (!wtGitDir) return false
+  const fullRef = `refs/heads/${branch}`
+  // Git rebase（merge/apply）与 bisect 在 detached HEAD 期间仍锁定目标分支（无视本地化语言）
+  for (const rel of ['rebase-merge/head-name', 'rebase-apply/head-name']) {
+    try {
+      const val = fs.readFileSync(path.join(wtGitDir, rel), 'utf8').trim()
+      if (val === fullRef || val === branch) return true
+    } catch {}
+  }
+  try {
+    const bisect = fs.readFileSync(path.join(wtGitDir, 'BISECT_START'), 'utf8').trim()
+    if (bisect === branch || bisect === fullRef) return true
+  } catch {}
+  return false
+}
+
+export async function isBranchCheckedOut(repoDir: string, branch: string): Promise<{ ok: boolean; checkedOut: boolean }> {
+  const probe = await runGitWithLockRetry(repoDir, ['worktree', 'list', '--porcelain', '-z'], 30000, readOnlyGitEnv(), true)
   if (!probe.ok) return { ok: false, checkedOut: true }
   const needle = `branch refs/heads/${branch}`
-  for (const line of probe.stdout.split(/\r?\n/)) {
-    if (line.trim() === needle) return { ok: true, checkedOut: true }
+  let currentWtPath = ''
+  let currentDetached = false
+  const flushEntry = (): boolean => {
+    const occupied = Boolean(currentWtPath && currentDetached && isBranchOccupiedByDetachedStateSync(currentWtPath, branch))
+    currentWtPath = ''
+    currentDetached = false
+    return occupied
   }
+  for (const token of probe.stdout.split('\0')) {
+    if (!token) {
+      if (flushEntry()) return { ok: true, checkedOut: true }
+      continue
+    }
+    if (token.startsWith('worktree ')) {
+      if (flushEntry()) return { ok: true, checkedOut: true }
+      currentWtPath = token.slice('worktree '.length)
+    } else if (token === needle) {
+      return { ok: true, checkedOut: true }
+    } else if (token === 'detached') {
+      currentDetached = true
+    }
+  }
+  if (flushEntry()) return { ok: true, checkedOut: true }
   return { ok: true, checkedOut: false }
 }
 
@@ -6146,7 +6695,6 @@ async function mergeBranchesObjectDb(
   repoDir: string,
   targetBranch: string,
   sourceBranch: string,
-  message: string,
   expectedTargetHead?: string
 ): Promise<{ ok: boolean; conflict: boolean; unsupported: boolean; advanced: boolean; head?: string; message: string }> {
   const targetHead = await branchHead(repoDir, targetBranch)
@@ -6187,7 +6735,7 @@ async function mergeBranchesObjectDb(
   }
   const committed = await runGitWithLockRetry(
     repoDir,
-    [...AGENT_GIT_IDENTITY, 'commit-tree', treeOid, '-p', targetHead, '-p', sourceHead, '-m', message],
+    [...AGENT_GIT_IDENTITY, 'commit-tree', treeOid, '-p', targetHead, '-p', sourceHead, '-m', 'agentdeck: integration'],
     30000,
     undefined,
     true
@@ -6199,7 +6747,7 @@ async function mergeBranchesObjectDb(
   if (!/^[0-9a-f]{40,64}$/i.test(newCommitOid)) {
     return { ok: false, conflict: false, unsupported: false, advanced: false, message: `unexpected commit-tree output: ${committed.stdout.slice(0, 200)}` }
   }
-  const moved = await runGitWithLockRetry(repoDir, ['update-ref', `refs/heads/${targetBranch}`, newCommitOid, targetHead], 15000, undefined, true)
+  const moved = await runGitWithLockRetry(repoDir, ['update-ref', '--no-deref', `refs/heads/${targetBranch}`, newCommitOid, targetHead], 15000, undefined, true)
   if (!moved.ok) {
     return { ok: false, conflict: false, unsupported: false, advanced: false, message: `update-ref failed: ${gitError(moved)}` }
   }
@@ -6213,6 +6761,7 @@ export async function mergeBranchInto(
   targetBranch: string,
   sourceBranch: string
 ): Promise<{ ok: boolean; conflict: boolean; message: string; cleanupWarning?: string }> {
+  if (!isIntegrationBranch(targetBranch)) return { ok: false, conflict: false, message: '拒绝向业务分支写入内部集成提交' }
   const root = await repositoryRoot(repoDir)
   if (!root) return { ok: false, conflict: false, message: 'cannot resolve merge repository root' }
   const exists = await runGitWithLockRetry(root, ['rev-parse', '--verify', targetBranch], 15000, readOnlyGitEnv())
@@ -6222,7 +6771,7 @@ export async function mergeBranchInto(
   }
   const checkedOut = await isBranchCheckedOut(root, targetBranch)
   if (checkedOut.ok && !checkedOut.checkedOut) {
-    const objRes = await mergeBranchesObjectDb(root, targetBranch, sourceBranch, `merge ${sourceBranch} into ${targetBranch}`)
+    const objRes = await mergeBranchesObjectDb(root, targetBranch, sourceBranch)
     if (!objRes.unsupported) {
       return { ok: objRes.ok, conflict: objRes.conflict, message: objRes.message }
     }
@@ -6273,7 +6822,7 @@ export async function mergeBranchInto(
   let mergeTreeKillUnconfirmed = false
   const mergeTimeout = await planGitOpTimeout(root, 'merge')
   try {
-    const merged = await runGitWithLockRetry(wtPath, [...gitPerfArgs(false), ...AGENT_GIT_IDENTITY, 'merge', '--no-ff', '-m', `merge ${sourceBranch} into ${targetBranch}`, sourceBranch], mergeTimeout, undefined, true, verifyMergeGen)
+    const merged = await runGitWithLockRetry(wtPath, [...gitPerfArgs(false), ...AGENT_GIT_IDENTITY, 'merge', '--no-ff', '-m', 'agentdeck: integration', sourceBranch], mergeTimeout, undefined, true, verifyMergeGen)
     if (merged.treeKillConfirmed === false) mergeTreeKillUnconfirmed = true
     const detail = `${merged.stderr}\n${merged.stdout}`.trim()
     const conflict = !mergeTreeKillUnconfirmed && !merged.guardBlocked && /conflict|automatic merge failed/i.test(detail)
@@ -6334,6 +6883,8 @@ export async function mergeIntoManagedWorktree(
   if (!resolved) return refuse('refusing in-place merge outside .agentdeck-worktrees')
   const { repoDir, metadata } = resolved
   if (!metadata) return refuse('refusing in-place merge: worktree has no owner metadata')
+  const activeBranch = await probeCurrentBranch(wtDir)
+  if (!metadata.branch.startsWith(MANAGED_BRANCH_PREFIX) || !activeBranch.ok || activeBranch.branch !== metadata.branch) return refuse('managed branch changed')
   if (expectedOwner && metadata.ownerTaskId !== expectedOwner) {
     return refuse(`refusing in-place merge: worktree owner ${metadata.ownerTaskId} does not match ${expectedOwner}`)
   }
@@ -6359,7 +6910,7 @@ export async function mergeIntoManagedWorktree(
     return verifyWorktreeGeneration(repoDir, wtDir, metadata.generationId, metadata.branch || undefined)
   }
   const mergeTimeout = await planGitOpTimeout(repoDir, 'merge')
-  const merged = await runGitWithLockRetry(wtDir, [...gitPerfArgs(false), ...AGENT_GIT_IDENTITY, 'merge', '--no-ff', '-m', `merge ${sourceBranch} (chain continuation)`, sourceBranch], mergeTimeout, undefined, true, verifyManagedGen)
+  const merged = await runGitWithLockRetry(wtDir, [...gitPerfArgs(false), ...AGENT_GIT_IDENTITY, 'merge', '--no-ff', '-m', 'agentdeck: integration', sourceBranch], mergeTimeout, undefined, true, verifyManagedGen)
   if (merged.guardBlocked) {
     return {
       ok: false,
@@ -6421,8 +6972,7 @@ function classifyPorcelainDirt(stdout: string, nulSeparated = false): { stagedOn
   return { stagedOnly, realDirty }
 }
 
-async function hasUnsafeCheckoutOverlap(wtDir: string, fromTree: string, toTree: string, timeout: number): Promise<boolean> {
-  const env = readOnlyGitEnv()
+async function hasUnsafeCheckoutOverlap(wtDir: string, fromTree: string, toTree: string, timeout: number, env = readOnlyGitEnv()): Promise<boolean> {
   const others = (...flags: string[]) => runGitWithLockRetry(wtDir,
     ['ls-files', '--others', '--exclude-standard', '--full-name', '-z', ...flags, '--', ':/'], timeout, env, true)
   const results = await Promise.all([
@@ -6532,7 +7082,7 @@ export async function mergeIntoManagedWorktreeDetached(
     return refuse(`refusing detached merge: worktree owner ${metadata.ownerTaskId} does not match ${expectedOwner}`)
   }
   const branch = metadata.branch
-  if (!branch) return refuse('refusing detached merge: no branch in owner metadata')
+  if (!branch?.startsWith(MANAGED_BRANCH_PREFIX)) return refuse('refusing detached merge: no managed branch in owner metadata')
   const head = await branchHead(repoDir, branch)
   if (!head) return refuse(`refusing detached merge: branch ${branch} has no head`)
   const managedBranch = await probeCurrentBranch(wtDir)
@@ -6545,7 +7095,7 @@ export async function mergeIntoManagedWorktreeDetached(
     return refuse('managed copy realignment failed: worktree has uncommitted changes or status is unavailable (fail-closed); scene preserved')
   }
 
-  const objRes = await mergeBranchesObjectDb(repoDir, branch, sourceBranch, `merge ${sourceBranch} into ${branch} (detached)`, head)
+  const objRes = await mergeBranchesObjectDb(repoDir, branch, sourceBranch, head)
   if (!objRes.unsupported) {
     if (!objRes.ok) return { ok: false, conflict: objRes.conflict, message: objRes.message }
     const realignBranch = await probeCurrentBranch(wtDir)
@@ -6603,7 +7153,7 @@ export async function mergeIntoManagedWorktreeDetached(
   let mergeTreeKillUnconfirmed = false
   const mergeTimeout = await planGitOpTimeout(repoDir, 'merge')
   try {
-    const merged = await runGitWithLockRetry(wtPath, [...gitPerfArgs(false), ...AGENT_GIT_IDENTITY, 'merge', '--no-ff', '-m', `merge ${sourceBranch} into ${branch} (detached)`, sourceBranch], mergeTimeout, undefined, true, verifyDetachedGen)
+    const merged = await runGitWithLockRetry(wtPath, [...gitPerfArgs(false), ...AGENT_GIT_IDENTITY, 'merge', '--no-ff', '-m', 'agentdeck: integration', sourceBranch], mergeTimeout, undefined, true, verifyDetachedGen)
     if (merged.treeKillConfirmed === false) mergeTreeKillUnconfirmed = true
     const detail = `${merged.stderr}\n${merged.stdout}`.trim()
     const conflict = !mergeTreeKillUnconfirmed && !merged.guardBlocked && /conflict|automatic merge failed/i.test(detail)
@@ -6674,15 +7224,8 @@ export async function mergeIntoManagedWorktreeDetached(
   return withWarning({ ok: true, conflict: false, message: '' })
 }
 
-/** 直接把源分支合入目标工作目录当前检出的分支（如用户主工作区的 main）。
- *  fail-closed 守卫：
- *  ① per-path 串行锁防止同工作目录并发 merge 踩 index.lock；
- *  ② 必须处于已检出分支（拒绝 detached HEAD）且与 expectedBranch 一致（如指定）；
- *  ③ 源分支已是 HEAD 祖先时零操作短路返回 ok:true, advanced:false；
- *  ④ 目标工作区脏（排除 __pycache__/node_modules/dist/build）或存在未结束 MERGE_HEAD 时拒绝并标 dirty:true，
- *     绝不覆盖或私自提交用户未提交改动；
- *  ⑤ 合并冲突时采集冲突文件清单；默认中止并核验，按需保留冲突现场供 Agent 处理。 */
 export interface WorkdirMergeResult {
+  deliverySha?: string
   ok: boolean
   advanced: boolean
   conflict: boolean
@@ -6696,10 +7239,125 @@ export interface WorkdirMergeResult {
   message: string
 }
 
+async function publishDelivery(root: string, raw: string, patch: string, env: NodeJS.ProcessEnv, timeout: number, validate: () => Promise<WorkdirMergeResult | undefined>): Promise<string | undefined> {
+  const gitDir = (await git(root, ['rev-parse', '--absolute-git-dir'], 15000, readOnlyGitEnv())).trim()
+  if (!gitDir || !raw.endsWith('\0') || raw.includes('\ufffd')) return '无法核对工作树文件清单'
+  const journal = await fs.promises.mkdtemp(path.join(gitDir, 'agentdeck-recovery-'))
+  const staging = path.join(journal, 'next')
+  const entries: Array<{ name: string; file: string; backup: string; next: string; existed: boolean; deleted: boolean; digest?: string; moved?: boolean; published?: boolean }> = []
+  const digest = async (file: string) => {
+    const hash = createHash('sha256')
+    for await (const chunk of fs.createReadStream(file)) hash.update(chunk)
+    return hash.digest('hex')
+  }
+  let retain = false
+  try {
+    await fs.promises.mkdir(staging)
+    const records = raw.split('\0')
+    for (let index = 0; index < records.length - 1; index += 2) {
+      const name = records[index + 1]
+      const modes = /^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ [AMD]$/.exec(records[index])
+      if (!modes || !name || normalizeRepoFilePath(name) !== name || /(^|\/)\.git(\/|$)/i.test(name)
+        || ![modes[1], modes[2]].every(mode => ['000000', '100644', '100755'].includes(mode))) return '文件类型或路径无法安全写入，已保留来源'
+      const file = path.join(root, name)
+      const next = path.join(staging, name)
+      const backup = path.join(journal, 'original', name)
+      const existed = modes[1] !== '000000'
+      const deleted = modes[2] === '000000'
+      let parent = path.dirname(file)
+      while (parent !== root && !sameWorktreePath(parent, root)) {
+        if (!isWithin(root, parent) || parent === path.dirname(parent)) throw new Error('文件路径越界')
+        const info = await fs.promises.lstat(parent).catch(error => { if (error.code !== 'ENOENT') throw error })
+        if (info && !info.isDirectory()) throw new Error('文件父目录已变化')
+        parent = path.dirname(parent)
+      }
+      if (existed) {
+        if (!(await fs.promises.lstat(file)).isFile()) throw new Error('来源文件类型已变化')
+        await fs.promises.mkdir(path.dirname(next), { recursive: true })
+        await fs.promises.mkdir(path.dirname(backup), { recursive: true })
+        await fs.promises.copyFile(file, next, fs.constants.COPYFILE_EXCL)
+      }
+      entries.push({ name, file, backup, next, existed, deleted, digest: existed ? await digest(next) : undefined })
+    }
+    const stagingEnv = { ...env, GIT_DIR: gitDir, GIT_WORK_TREE: staging }
+    const refreshed = await runGit(staging, ['update-index', '--ignore-missing', '--refresh'], timeout, stagingEnv, true)
+    if (!refreshed.ok) return gitError(refreshed)
+    const applied = await runGit(staging, [...gitPerfArgs(false), 'apply', '--index', '--whitespace=nowarn', '--', patch], timeout, stagingEnv, true)
+    if (!applied.ok) return gitError(applied)
+    await fs.promises.writeFile(path.join(journal, 'files.json'), JSON.stringify(entries), { flag: 'wx' })
+    const invalid = await validate()
+    if (invalid) return invalid.message
+    for (const entry of entries) {
+      if (entry.existed) {
+        await fs.promises.rename(entry.file, entry.backup)
+        entry.moved = true
+        if (!(await fs.promises.lstat(entry.backup)).isFile() || await digest(entry.backup) !== entry.digest) throw new Error(`文件已被修改 ${entry.name}`)
+      }
+      if (!entry.deleted) {
+        await fs.promises.mkdir(path.dirname(entry.file), { recursive: true })
+        await fs.promises.link(entry.next, entry.file)
+        entry.published = true
+      }
+    }
+    return undefined
+  } catch (error) {
+    for (const entry of entries.reverse()) {
+      try {
+        if (entry.published) {
+          const [live, expected] = await Promise.all([fs.promises.lstat(entry.file), fs.promises.lstat(entry.next)])
+          if (live.ino !== expected.ino || live.dev !== expected.dev) throw new Error('文件已变化')
+          await fs.promises.rename(entry.file, path.join(journal, `interrupted-${crypto.randomUUID()}`))
+          retain = true
+        }
+        if (entry.moved) await fs.promises.link(entry.backup, entry.file)
+      } catch { retain = true }
+    }
+    return `交付中止，来源已保留。${String(error)}${retain ? `。恢复目录 ${journal}` : ''}`
+  } finally {
+    if (!retain) await fs.promises.rm(journal, { recursive: true, force: true, maxRetries: 3 }).catch(() => {})
+  }
+}
+
+async function retireDeliveredSnapshots(root: string, now: number): Promise<void> {
+  const env = readOnlyGitEnv()
+  const snapshots = await runGit(root, ['for-each-ref', '--format=%(refname)%00%(objectname)%00%(tree)%00%(committerdate:unix)%00%(subject)%00%(symref)', 'refs/agentdeck/staging/'], 15000, env)
+  if (!snapshots.ok || !snapshots.stdout.trim()) return
+  const history = await runGit(root, ['log', '--first-parent', '-256', '--format=%T', 'HEAD', '--'], 15000, env)
+  if (!history.ok) return
+  const committed = new Set(history.stdout.trim().split(/\r?\n/))
+  for (const record of snapshots.stdout.split(/\r?\n/)) {
+    const [ref, oid, tree, timestamp, subject, symbolic] = record.split('\0')
+    if (!/^refs\/agentdeck\/staging\/[a-f0-9]{64}$/.test(ref) || symbolic !== '' || subject !== 'agentdeck: workspace snapshot') continue
+    if (!committed.has(tree) || !/^\d+$/.test(timestamp) || now - Number(timestamp) * 1000 < 30 * 86400000) continue
+    await runGit(root, ['update-ref', '--no-deref', '-d', ref, oid], 15000, env)
+  }
+}
+
+function deliveryRef(root: string, branch: string, head: string, taskId: string): string {
+  const key = createHash('sha256').update(JSON.stringify([root, branch, head, taskId])).digest('hex')
+  return `refs/agentdeck/staging/${key}`
+}
+
+export async function matchesWorkspaceDelivery(dir: string, branch: string, head: string, taskId: string): Promise<boolean> {
+  const root = (await git(dir, ['rev-parse', '--show-toplevel'], 15000, readOnlyGitEnv())).trim()
+  if (!root || !branch || !head || !taskId) return false
+  const saved = await branchHead(root, deliveryRef(root, branch, head, taskId))
+  if (!saved) return false
+  const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'agentdeck-preview-'))
+  const env = { ...readOnlyGitEnv(), GIT_INDEX_FILE: path.join(directory, 'index') }
+  try {
+    if (!(await runGit(root, ['read-tree', saved], 30000, env)).ok || !(await runGit(root, ['update-index', '--refresh'], 30000, env)).ok) return false
+    const extra = await runGit(root, ['ls-files', '--others', '--exclude-standard', '-z'], 30000, env)
+    return extra.ok && !extra.stdout.split('\0').some(name => name && !isExcludedUntrackedArtifact(name))
+  } finally {
+    await fs.promises.rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => {})
+  }
+}
+
 export async function mergeBranchIntoWorkdir(
   targetDir: string,
   sourceBranch: string,
-  options: { expectedBranch?: string; expectedSourceSha?: string; expectedTargetSha?: string; keepConflict?: boolean; message?: string } = {}
+  options: { expectedBranch?: string; expectedSourceSha?: string; expectedTargetSha?: string; keepConflict?: boolean; taskId?: string; replayBaseSha?: string; managedTarget?: WorktreeInfo } = {}
 ): Promise<WorkdirMergeResult> {
   const refuse = (
     message: string,
@@ -6723,7 +7381,7 @@ export async function mergeBranchIntoWorkdir(
     if (options.expectedBranch && targetBranch !== options.expectedBranch) {
       return refuse(`当前分支已切换为 ${targetBranch}（期望 ${options.expectedBranch}），停止合入避免合错分支`, { targetBranch, ...(options.expectedTargetSha !== undefined ? { stale: true } : {}) })
     }
-    const sourceRef = options.expectedSourceSha !== undefined ? `refs/heads/${sourceBranch}` : sourceBranch
+    const sourceRef = `refs/heads/${sourceBranch}`
     const sourceHead = await branchHead(targetDir, sourceRef)
     if (!sourceHead) {
       return refuse(`源分支不存在：${sourceBranch}`, { targetBranch, ...(options.expectedSourceSha !== undefined ? { stale: true } : {}) })
@@ -6751,73 +7409,106 @@ export async function mergeBranchIntoWorkdir(
       if (!(await refsStillCurrent())) return refuse('源分支或目标分支已变化，请刷新后重新审查', { targetBranch, stale: true })
       return { ok: true, advanced: false, conflict: false, dirty: false, targetBranch, headSha: headBefore, message: '' }
     }
-    const cleanliness = await worktreeDirty(targetDir)
-    if (!cleanliness.ok) {
-      return refuse(`无法判定目标工作区（${targetBranch}）状态，为安全起见停止直接合入`, { targetBranch, dirty: true })
+    const root = (await git(targetDir, ['rev-parse', '--show-toplevel'], 15000, readOnlyGitEnv())).trim()
+    if (!root) return refuse('无法定位目标工作树', { targetBranch })
+    const timeout = await planGitOpTimeout(root, 'merge')
+    const ref = deliveryRef(root, targetBranch, headBefore, options.taskId ?? '')
+    const saved = await branchHead(root, ref)
+    let previous = saved || headBefore
+    const managed = options.managedTarget
+    const ownsTarget = async () => {
+      if (!managed) return !isIntegrationBranch(targetBranch)
+      const metadata = (await resolveManagedWorktree(root))?.metadata
+      return isIntegrationBranch(targetBranch) && managed.branch === targetBranch && sameWorktreePath(managed.path, root)
+        && !!metadata && metadata.branch === targetBranch && metadata.ownerTaskId === managed.ownerTaskId
+        && !!managed.generationId && metadata.generationId === managed.generationId
     }
-    if (cleanliness.dirty) {
-      return refuse(`目标工作区（${targetBranch}）存在未提交改动，为避免覆盖未保存内容已停止直接合入`, { targetBranch, dirty: true })
-    }
-    const mergeTimeout = await planGitOpTimeout(targetDir, 'merge')
-    const commitMsg = options.message?.trim() || `merge ${sourceBranch} into ${targetBranch}`
-    if (await hasUnsafeCheckoutOverlap(targetDir, headBefore, sourceHead, mergeTimeout)) {
-      return refuse('合入路径与本地文件冲突或无法安全核验', { targetBranch, dirty: true })
-    }
-    if (!(await refsStillCurrent())) {
-      return refuse('源分支或目标分支已变化，请刷新后重新审查', { targetBranch, stale: true })
-    }
-    const merged = await runGitWithLockRetry(
-      targetDir,
-      [...gitPerfArgs(false), ...AGENT_GIT_IDENTITY, 'merge', '--no-ff', '--no-overwrite-ignore', '-m', commitMsg, sourceHead],
-      mergeTimeout,
-      undefined,
-      true
-    )
-    const detail = `${merged.stderr}\n${merged.stdout}`.trim()
-    const inMergeAfter = await runGitWithLockRetry(targetDir, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], 15000, readOnlyGitEnv())
-    if (!inMergeAfter.ok && inMergeAfter.code !== 1) {
-      return refuse('无法核验合并状态，请检查工作区和 MERGE_HEAD', { targetBranch, abortFailed: true })
-    }
-    const hasMergeHead = inMergeAfter.ok && Boolean(inMergeAfter.stdout.trim())
-    const conflict = /conflict|automatic merge failed/i.test(detail) || hasMergeHead
-    if (conflict && (!merged.ok || hasMergeHead)) {
-      const unmerged = await runGitWithLockRetry(targetDir, [...gitPerfArgs(), 'diff', '--name-only', '--diff-filter=U', '-z'], 15000, readOnlyGitEnv())
-      const conflictFiles = unmerged.ok
-        ? unmerged.stdout.split('\0').filter(Boolean)
-        : []
-      if (options.keepConflict && hasMergeHead) {
-        return refuse(`合入 ${targetBranch} 冲突，已保留冲突工作区供 Agent 处理`, { targetBranch, conflict: true, keptConflict: true, conflictFiles })
+    if (!await ownsTarget()) return refuse('无法确认集成工作树归属，已保留来源', { targetBranch, stale: true })
+    const directory = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'agentdeck-apply-'))
+    const env = { ...readOnlyGitEnv(), GIT_INDEX_FILE: path.join(directory, 'index') }
+    const privateGit = (args: string[]) => runGit(root, [...gitPerfArgs(false), ...args], timeout, env, true)
+    const dirty = () => refuse('工作区或暂存区有其他改动，已停止应用', { targetBranch, dirty: true })
+    try {
+      const current = async () => {
+        const [staged, merge, unchanged] = await Promise.all([
+          runGit(root, ['diff', '--quiet', '--cached', '--no-ext-diff', headBefore, '--'], timeout, readOnlyGitEnv()),
+          runGit(root, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], 15000, readOnlyGitEnv()),
+          refsStillCurrent()
+        ])
+        if (!unchanged || !await ownsTarget() || (await branchHead(root, ref)) !== saved) {
+          return refuse('来源、目标或交付快照已变化，请重新审查', { targetBranch, stale: true })
+        }
+        if (merge.code !== 1) return refuse('检测到其他合并操作，请检查工作区', { targetBranch, stale: true })
+        return staged.ok ? undefined : dirty()
       }
-      const ownedMerge = await runGitWithLockRetry(targetDir, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], 15000, readOnlyGitEnv())
-      const aborted = ownedMerge.ok && ownedMerge.stdout.trim() === sourceHead
-        ? await runGitWithLockRetry(targetDir, ['merge', '--abort'], mergeTimeout, undefined, true)
-        : undefined
-      const afterAbort = await runGitWithLockRetry(targetDir, ['rev-parse', '--verify', '-q', 'MERGE_HEAD'], 15000, readOnlyGitEnv())
-      const cleanAfterAbort = await runGitWithLockRetry(targetDir, [...gitPerfArgs(), 'status', '--porcelain', '--untracked-files=all', '-z'], mergeTimeout, readOnlyGitEnv(), true)
-      const [branchAfterAbort, headAfterAbort] = await Promise.all([probeCurrentBranch(targetDir), branchHead(targetDir, 'HEAD')])
-      const abortFailed = !aborted?.ok || afterAbort.ok || afterAbort.code !== 1 || !cleanAfterAbort.ok || cleanAfterAbort.stdout !== ''
-        || !branchAfterAbort.ok || branchAfterAbort.branch !== targetBranch || headAfterAbort !== headBefore
-      return refuse(
-        (conflictFiles.length
-          ? `合入 ${targetBranch} 冲突（${conflictFiles.join('、')}）`
-          : `合入 ${targetBranch} 冲突：${detail.slice(0, 300)}`)
-          + (abortFailed ? '；合并中止失败或工作区未恢复，请立即检查 MERGE_HEAD 和工作区' : ''),
-        { targetBranch, conflict: true, ...(conflictFiles.length ? { conflictFiles } : {}), ...(abortFailed ? { abortFailed: true } : {}) }
-      )
-    }
-    if (!merged.ok) {
-      const dirtyErr = /would be overwritten by merge|untracked working tree files would be overwritten/i.test(detail)
-      return refuse(detail.slice(0, 400) || `git merge exit ${merged.code ?? 'unknown'}`, { targetBranch, dirty: dirtyErr })
-    }
-    const headAfter = await branchHead(targetDir, 'HEAD')
-    return {
-      ok: true,
-      advanced: Boolean(headAfter && headAfter !== headBefore),
-      conflict: false,
-      dirty: false,
-      targetBranch,
-      ...(headAfter ? { headSha: headAfter } : {}),
-      message: ''
+      const initialFailure = await current()
+      if (initialFailure) return initialFailure
+      if (!(await privateGit(['read-tree', previous])).ok) return dirty()
+      if (!(await privateGit(['update-index', '--refresh'])).ok) {
+        const clean = saved && await worktreeDirty(root)
+        if (!clean || !clean.ok || clean.dirty) return dirty()
+        previous = headBefore
+        if (!(await privateGit(['read-tree', previous])).ok || !(await privateGit(['update-index', '--refresh'])).ok) return dirty()
+      }
+      const untracked = await privateGit(['ls-files', '--others', '--exclude-standard', '-z'])
+      if (!untracked.ok || untracked.stdout.split('\0').some(name => name && !isExcludedUntrackedArtifact(name))) return dirty()
+      if (await isBranchAncestor(root, sourceHead, previous)) {
+        return { ok: true, advanced: false, conflict: false, dirty: false, targetBranch, headSha: headBefore, deliverySha: previous, message: '' }
+      }
+      const replay = options.replayBaseSha
+      if (replay && (!/^[0-9a-f]{40,64}$/.test(replay) || !await isBranchAncestor(root, replay, sourceHead))) return refuse('子单回放基线已变化', { stale: true })
+      const resolvedAgainstSnapshot = replay && saved && previous === saved && await isBranchAncestor(root, previous, sourceHead)
+      const merged = await privateGit(['merge-tree', '--write-tree', '--name-only', '-z', ...(replay && !resolvedAgainstSnapshot ? [`--merge-base=${replay}`] : []), previous, sourceHead])
+      const [tree, ...records] = merged.stdout.split('\0')
+      const conflictFiles = records.slice(0, records.indexOf('')).filter(Boolean)
+      const conflict = merged.code === 1
+      const mergeFailure = await current()
+      if (mergeFailure) return mergeFailure
+      if (conflict && !options.keepConflict) return refuse(`应用冲突：${conflictFiles.join('、')}`, { targetBranch, conflict, conflictFiles })
+      if ((!merged.ok && !conflict) || !/^[0-9a-f]{40,64}$/.test(tree)) return refuse(gitError(merged), { targetBranch })
+      if (conflict) {
+        const markers = await privateGit(['grep', '-I', '-l', '-z', '-e', '^<<<<<<< ', tree, '--'])
+        const paths = new Set(markers.stdout.split('\0').map(name => name.slice(tree.length + 1)))
+        if (!markers.ok || !conflictFiles.length || conflictFiles.some(name => !paths.has(name))) {
+          return refuse('冲突无法完整表示为文本标记，已保留来源', { targetBranch, conflict, conflictFiles })
+        }
+      }
+      const beforeTree = await branchHead(root, `${previous}^{tree}`)
+      const modes = await privateGit(['diff-tree', '--raw', '--no-renames', '--ignore-submodules=none', '-r', '-z', beforeTree, tree, '--'])
+      if (!modes.ok || /(?:^|\0):(?:160000 |\d{6} 160000 )/.test(modes.stdout)) {
+        return refuse('无法安全应用子模块指针或核对文件类型，已保留来源', { targetBranch, stale: true })
+      }
+      if (!beforeTree || await hasUnsafeCheckoutOverlap(root, beforeTree, tree, timeout, env)) return dirty()
+      const changed = tree !== beforeTree
+      const patch = path.join(directory, 'delivery.patch')
+      if (changed) {
+        const diff = await privateGit(['diff', '--binary', '--full-index', '--no-renames', '--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/', `--output=${patch}`, beforeTree, tree, '--'])
+        if (!diff.ok) return refuse(gitError(diff), { targetBranch })
+      }
+      const snapshot = await privateGit([...AGENT_GIT_IDENTITY, 'commit-tree', tree, '-p', previous, '-p', sourceHead, '-m', 'agentdeck: workspace snapshot'])
+      if (!snapshot.ok) return refuse(gitError(snapshot), { targetBranch })
+      const deliverySha = snapshot.stdout.trim()
+      const writeFailure = await current()
+      if (writeFailure) return writeFailure
+      if (managed && !conflict) {
+        const updated = await runGit(root, ['read-tree', '-m', '-u', headBefore, tree], timeout, undefined, true)
+        if (!updated.ok || !await ownsTarget() || !await refsStillCurrent()) return refuse('集成工作树更新失败，已保留来源', { targetBranch, stale: true })
+        const moved = await privateGit(['update-ref', '--no-deref', `refs/heads/${targetBranch}`, deliverySha, headBefore])
+        if (!moved.ok) return refuse('集成分支已变化，已保留来源', { targetBranch, stale: true })
+        return { ok: true, advanced: changed, conflict: false, dirty: false, targetBranch, headSha: deliverySha, deliverySha, message: '' }
+      }
+      if (changed) {
+        const failure = await publishDelivery(root, modes.stdout, patch, env, timeout, current)
+        if (failure) return refuse(failure, { targetBranch, stale: true })
+      }
+      if (conflict) return refuse('已按请求将冲突内容写入工作区，未提交', { targetBranch, conflict, conflictFiles, keptConflict: true })
+      const result = await privateGit(['write-tree'])
+      if (!result.ok || result.stdout.trim() !== tree || await current()) return refuse('应用后校验失败，请检查工作区，来源已保留', { targetBranch, stale: true })
+      const recorded = await privateGit(['update-ref', '--no-deref', ref, deliverySha, saved || '0'.repeat(headBefore.length)])
+      if (!recorded.ok) return refuse('工作区已应用，但恢复记录写入失败，来源已保留', { targetBranch, stale: true })
+      return { ok: true, advanced: changed, conflict: false, dirty: false, targetBranch, headSha: headBefore, deliverySha, message: '' }
+    } finally {
+      await fs.promises.rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(() => {})
     }
   })
 }

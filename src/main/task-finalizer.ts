@@ -70,7 +70,9 @@ export class TaskFinalizer {
       && current.gitSnapshot?.scope === 'integration' && (current.gitDiff ?? '').trim())
       ? { ...current.gitSnapshot, runId: current.runId, phaseIndex: current.phaseIndex, startedAt: current.startedAt }
       : undefined)
-    const keepIntegration = !!observedHead
+    const appliedThisRun = previous?.scope === 'integration' && current.integration?.mode === 'merged_to_base'
+      && current.integration.runId === current.runId && !!previous.headSha
+    const keepIntegration = appliedThisRun || !!observedHead
       && priorIntegration?.scope === 'integration'
       && priorIntegration.headSha === observedHead
     const gitFields: Pick<Task, 'gitDiff' | 'gitStat' | 'gitSnapshot'> = keepIntegration

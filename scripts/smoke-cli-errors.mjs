@@ -1,11 +1,13 @@
 import { build } from 'esbuild'
 import { pathToFileURL } from 'node:url'
+import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 
 const root = path.resolve(import.meta.dirname, '..')
 const outfile = path.join(root, 'out', 'smoke-cli-common.cjs')
 await build({ entryPoints: [path.join(root, 'src/main/backends/cli-common.ts')], outfile, bundle: true, platform: 'node', format: 'cjs', target: 'node18' })
-const { runCliJsonl, sameExecutablePath } = await import(pathToFileURL(outfile).href)
+const { resolveBackendCwd, runCliJsonl, sameExecutablePath } = await import(pathToFileURL(outfile).href)
 
 const run = (code) => new Promise((resolve) => {
   const lines = []; const raw = []
@@ -96,4 +98,14 @@ if (platformAware('win32', () => sameExecutablePath(path.join(path.dirname(proce
 if (platformAware('linux', () => sameExecutablePath(aliasExecPath, process.execPath)) !== false) throw new Error('case-sensitive platform must compare alias spellings exactly (a case alias is a different file)')
 if (platformAware('linux', () => sameExecutablePath(process.execPath, process.execPath)) !== true) throw new Error('identical spellings must compare equal on a case-sensitive platform')
 console.log('✓ executable path equality folds alias spellings on win32 and compares exactly on case-sensitive platforms')
+
+const neutralCwd = resolveBackendCwd('')
+const blankCwd = resolveBackendCwd('   ')
+if (neutralCwd === blankCwd || neutralCwd === os.tmpdir()) throw new Error('unbound launches must have distinct directories')
+fs.rmdirSync(blankCwd)
+if (path.resolve(neutralCwd) === path.resolve(process.cwd())) throw new Error('empty workdir must not fall back to process.cwd()')
+if (!fs.existsSync(neutralCwd) || !fs.statSync(neutralCwd).isDirectory()) throw new Error('neutral no-workspace directory must exist on disk')
+if (resolveBackendCwd('  C:\\repo\\alpha  ') !== 'C:\\repo\\alpha') throw new Error('explicit workdir must be preserved trimmed')
+fs.rmdirSync(neutralCwd)
+console.log('✓ resolveBackendCwd isolates unbound launches')
 console.log('✅ CLI ERROR SMOKE PASSED')

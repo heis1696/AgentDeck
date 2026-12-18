@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -43,7 +44,8 @@ try {
     { GoalController },
     { TaskRunner },
     { registerIssueIpc },
-    validation
+    validation,
+    gitMod
   ] = await Promise.all([
     load('src/main/transfer.ts', 'transfer'),
     load('src/main/prompts/handoff.ts', 'prompts'),
@@ -54,7 +56,8 @@ try {
     load('src/main/goal-controller.ts', 'controller'),
     load('src/main/runner.ts', 'runner'),
     load('src/main/ipc/issues.ts', 'ipc'),
-    load('src/main/ipc-validation.ts', 'validation')
+    load('src/main/ipc-validation.ts', 'validation'),
+    load('src/main/git.ts', 'git')
   ])
 
   const store = new TaskStore(dir)
@@ -310,6 +313,250 @@ try {
     assert.equal(rStore.get(transferred.taskId).status, 'done')
   } finally {
     fs.rmSync(realDir, { recursive: true, force: true })
+  }
+
+  // 5. Integration & managed worktree inheritance invariants across handoff and transfer
+  {
+    const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'transfer-integ-repo-'))
+    const storeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'transfer-integ-store-'))
+    try {
+      const runGit = (args, cwd = repoDir) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim()
+      runGit(['init', '-q', '-b', 'main'])
+      runGit(['config', 'user.email', 'smoke@agentdeck.local'])
+      runGit(['config', 'user.name', 'Smoke'])
+      fs.writeFileSync(path.join(repoDir, 'a.txt'), 'init\n')
+      runGit(['add', '-A'])
+      runGit(['commit', '-qm', 'init'])
+
+      const iStore = new TaskStore(storeDir)
+      const iIssues = new IssueStore(storeDir)
+      const iService = new TaskService({ store: iStore, issueStore: iIssues })
+
+      // 5a. merged_to_base: summary/stats do NOT label main as integrationBranch; handoff & transfer do NOT inherit integration
+      const mergedSrc = iService.create({ title: '直合源任务', prompt: '直合任务', workdir: repoDir, backend: 'zcode', agentId: 'old' })
+      iStore.update(mergedSrc.id, {
+        status: 'done',
+        runId: 'run_merged_src',
+        endedAt: Date.now(),
+        integration: { branch: 'main', targetBranch: 'main', mode: 'merged_to_base', runId: 'run_merged_src', note: '改动已应用到 main 工作区，未提交' }
+      })
+      const ctxMerged = transfer.buildTransferContext({
+        sourceTask: iStore.get(mergedSrc.id),
+        allTasks: iStore.list(),
+        readEvents: () => [],
+        agents: [{ id: 'old', name: 'Old', backend: 'zcode' }],
+        gitSummary: { ok: true, branch: 'main', ahead: 0, behind: 0, staged: 0, unstaged: 0, untracked: 0 }
+      })
+      assert.equal(ctxMerged.stats.integrationBranch, undefined, '5a merged_to_base must not expose main as stats.integrationBranch')
+      assert.equal(ctxMerged.summary.includes('集成分支：main'), false, '5a merged_to_base summary must not label main as 集成分支')
+      const mergedHandoff = iService.createHandoffTask({ sourceTaskId: mergedSrc.id, issueId: mergedSrc.issueId, brief: '阶段2：直合后继', start: 'parked' })
+      assert.ok(mergedHandoff)
+      assert.equal(mergedHandoff.integration, undefined, '5a handoff must not inherit merged_to_base integration')
+      assert.equal(mergedHandoff.worktree, undefined, '5a handoff has no worktree')
+
+      const mergedSrc2 = iService.create({ title: '直合转接源', prompt: '直合转接', workdir: repoDir, backend: 'zcode', agentId: 'old' })
+      iStore.update(mergedSrc2.id, {
+        status: 'done',
+        runId: 'run_merged_src2',
+        endedAt: Date.now(),
+        integration: { branch: 'main', targetBranch: 'main', mode: 'merged_to_base', runId: 'run_merged_src2', note: '已应用' }
+      })
+      const mergedXfer = transfer.resolveTransferTask(iStore, {
+        sourceTaskId: mergedSrc2.id,
+        issueId: mergedSrc2.issueId,
+        expectedRunId: 'run_merged_src2',
+        expectedExecutionOwner: undefined,
+        title: '转接后继',
+        prompt: '继续',
+        workdir: repoDir,
+        agentId: 'new',
+        backend: 'agy',
+        handoff: 'ctx',
+        transfer: { fromTaskId: mergedSrc2.id, fromBackend: 'zcode', toAgentId: 'new', toBackend: 'agy', transferredAt: Date.now() }
+      })
+      assert.equal(mergedXfer.ok, true)
+      assert.equal(mergedXfer.task.integration, undefined, '5a transfer must not inherit merged_to_base integration')
+
+      // 5a-ii. branch='main' with valid pendingBranches=['agentdeck/task-pending-only'] prefers pendingBranches over main
+      const pendingOnlySrc = iService.create({ title: '待应用优先源', prompt: '待应用优先', workdir: repoDir, backend: 'zcode', agentId: 'old' })
+      iStore.update(pendingOnlySrc.id, {
+        status: 'done',
+        runId: 'run_pending_only',
+        endedAt: Date.now(),
+        integration: { branch: 'main', targetBranch: 'main', mode: 'fallback_dirty', pendingBranches: ['agentdeck/task-pending-only'], note: '待应用' }
+      })
+      const ctxPendingOnly = transfer.buildTransferContext({
+        sourceTask: iStore.get(pendingOnlySrc.id),
+        allTasks: iStore.list(),
+        readEvents: () => [],
+        agents: [{ id: 'old', name: 'Old', backend: 'zcode' }],
+        gitSummary: { ok: true, branch: 'main', ahead: 0, behind: 0, staged: 0, unstaged: 0, untracked: 0 }
+      })
+      assert.equal(ctxPendingOnly.stats.integrationBranch, 'agentdeck/task-pending-only', '5a-ii transfer stats must prefer pendingBranches over branch=main')
+      assert.equal(ctxPendingOnly.summary.includes('agentdeck/task-pending-only'), true, '5a-ii transfer summary must reference pendingBranches entry')
+
+      // 5b. Isolated integration worktree where manual merge FAILED (fallback_dirty):
+      //     successor does NOT copy integration/pendingBranches, DOES inherit live worktree, TTL + inspectWorktrees honor successor;
+      //     once the managed worktree is repooled, a subsequent transfer from the successor must NOT inherit stale/pooled directory.
+      const fbBranch = 'agentdeck/task-fb-managed'
+      runGit(['branch', fbBranch, 'main'])
+      const fbWt = await gitMod.createWorktreeAtBranch(repoDir, 'task-fb-managed-integrated', fbBranch, 'fb_owner_seed')
+      assert.ok(fbWt)
+      const oldTime = Date.now() - 48 * 60 * 60 * 1000
+      const recentTime = Date.now() - 60 * 1000
+      const fbSrc = iService.create({ title: '隔离合回失败源', prompt: '隔离开发', workdir: fbWt.path, backend: 'zcode', agentId: 'old' })
+      const fbMeta = { ...fbWt.metadata, ownerTaskId: fbSrc.id }
+      const fbMetaPath = path.join(repoDir, '.agentdeck-worktrees', '.metadata', 'task-fb-managed-integrated.json')
+      fs.writeFileSync(fbMetaPath, JSON.stringify(fbMeta))
+      iStore.update(fbSrc.id, {
+        status: 'done',
+        runId: 'run_fb_src',
+        createdAt: oldTime - 10_000,
+        endedAt: oldTime,
+        workdir: fbWt.path,
+        worktree: fbMeta,
+        integration: {
+          branch: fbBranch,
+          targetBranch: 'main',
+          mode: 'fallback_dirty',
+          pendingBranches: [fbBranch],
+          runId: 'run_fb_src',
+          note: '手动合并失败：主工作区脏'
+        }
+      })
+      const fbHandoff = iService.createHandoffTask({ sourceTaskId: fbSrc.id, issueId: fbSrc.issueId, brief: '阶段2：托管树降级后继', start: 'parked' })
+      assert.ok(fbHandoff)
+      assert.equal(fbHandoff.integration, undefined, '5b fallback_dirty handoff must NOT duplicate integration/pendingBranches onto successor')
+      assert.equal(fbHandoff.workdir, fbWt.path, '5b fallback_dirty handoff keeps live managed worktree workdir')
+      assert.equal(fbHandoff.worktree?.ownerTaskId, fbSrc.id, '5b fallback_dirty handoff inherits shared worktree metadata with original ownerTaskId')
+      assert.equal(fbHandoff.worktree?.generationId, fbMeta.generationId, '5b fallback_dirty handoff preserves generationId')
+      // Update successor to done with recent endedAt; source ended 48h ago, TTL=24h → MUST still be kept because successor recently used it!
+      iStore.update(fbHandoff.id, { status: 'done', runId: 'run_fb_handoff', createdAt: recentTime - 10_000, endedAt: recentTime })
+      const keepBySuccessorTtl = gitMod.shouldKeepTaskWorktree(iStore.list(), repoDir, fbSrc.id, fbMeta, { maxIntegratedIdleMs: 24 * 60 * 60 * 1000 })
+      assert.equal(keepBySuccessorTtl, true, '5b shared managed worktree TTL must honor continuesFrom successor endedAt even without duplicated integration')
+      const inspectedFb = await gitMod.inspectWorktrees(repoDir, iStore.list(), { maxIntegratedIdleMs: 24 * 60 * 60 * 1000 })
+      const fbEntry = inspectedFb.find((item) => item.name === 'task-fb-managed-integrated')
+      assert.ok(fbEntry && fbEntry.kind === 'integrated' && fbEntry.reclaimable === false, `5b inspectWorktrees must classify shared fallback worktree as protected integrated (got ${JSON.stringify(fbEntry)})`)
+      // Now repool fbWt (simulating source retry-merge succeeding and repooling the shared dir), then transfer from fbHandoff → MUST recover to repoDir & drop stale worktree!
+      const repooledFb = await gitMod.reclaimWorktree(fbWt.path, { repool: true, expectedOwnerTaskId: fbSrc.id, expectedGenerationId: fbMeta.generationId })
+      assert.equal(repooledFb.status, 'pooled', '5b repool shared worktree succeeded')
+      const staleXfer = transfer.resolveTransferTask(iStore, {
+        sourceTaskId: fbHandoff.id,
+        issueId: fbHandoff.issueId,
+        expectedRunId: 'run_fb_handoff',
+        expectedExecutionOwner: undefined,
+        title: '归池后转接后继',
+        prompt: '继续',
+        workdir: fbHandoff.workdir,
+        agentId: 'new',
+        backend: 'agy',
+        handoff: 'ctx',
+        transfer: { fromTaskId: fbHandoff.id, fromBackend: 'zcode', toAgentId: 'new', toBackend: 'agy', transferredAt: Date.now() }
+      })
+      assert.equal(staleXfer.ok, true)
+      assert.equal(staleXfer.task.workdir, repoDir, '5b transfer after managed worktree repool must fall back workdir to repoDir')
+      assert.equal(staleXfer.task.worktree, undefined, '5b transfer after managed worktree repool must drop stale worktree metadata')
+
+      // 5c. Active integration_branch preserves mode & targetBranch without runId; reclaimed managed dir recovers workdir to repoDir,
+      //     AND real TaskRunner launch materializes activeBranch (never starts backend on main) — and fails closed when activeBranch is occupied!
+      const activeBranch = 'agentdeck/task-reclaimed-wt'
+      runGit(['branch', activeBranch, 'main'])
+      const ghostPath = path.join(repoDir, '.agentdeck-worktrees', 'task-reclaimed-wt-integrated')
+      const reclaimedSrc = iService.create({ title: '已回收目录集成源', prompt: '集成任务', workdir: ghostPath, backend: 'zcode', agentId: 'old' })
+      iStore.update(reclaimedSrc.id, {
+        status: 'done',
+        runId: 'run_reclaimed_src',
+        endedAt: Date.now(),
+        workdir: ghostPath,
+        worktree: {
+          ownerTaskId: reclaimedSrc.id,
+          generationId: 'gen-ghost',
+          repoDir,
+          path: ghostPath,
+          branch: activeBranch,
+          baseSha: runGit(['rev-parse', 'HEAD']),
+          createdAt: Date.now(),
+          cleanupStatus: 'active'
+        },
+        integration: { branch: activeBranch, targetBranch: 'main', mode: 'integration_branch', runId: 'run_reclaimed_src' }
+      })
+      const recoveredHandoff = iService.createHandoffTask({ sourceTaskId: reclaimedSrc.id, issueId: reclaimedSrc.issueId, brief: '阶段2：目录已回收恢复', start: 'parked' })
+      assert.ok(recoveredHandoff)
+      assert.equal(recoveredHandoff.workdir, repoDir, '5c reclaimed managed worktree dir must fall back workdir to repoDir')
+      assert.equal(recoveredHandoff.worktree, undefined, '5c reclaimed managed worktree dir must not inherit stale worktree metadata')
+      assert.equal(recoveredHandoff.integration?.branch, activeBranch, '5c active integration_branch still inherited')
+      assert.equal(recoveredHandoff.integration?.mode, 'integration_branch', '5c inherited integration preserves mode')
+      assert.equal(recoveredHandoff.integration?.targetBranch, 'main', '5c inherited integration preserves targetBranch')
+      assert.equal(recoveredHandoff.integration?.runId, undefined, '5c inherited integration does not copy old runId')
+
+      // Real TaskRunner launch on recoveredHandoff: must materialize a real worktree on activeBranch before backend.start
+      const launchWorkdirs = []
+      const fakeBackend = {
+        id: 'zcode',
+        label: 'FakeZcode',
+        supportsResume: true,
+        async probe() { return { ok: true } },
+        async start(opts) {
+          launchWorkdirs.push(opts.workdir)
+          queueMicrotask(() => {
+            opts.events.onEvent({ kind: 'final', text: 'launched ok' }, opts.turn)
+            opts.events.onTurnEnd({ ok: true, response: 'launched ok' }, opts.turn)
+          })
+          return {
+            sessionId: `sid_${Date.now()}`,
+            async send() {},
+            async close() {}
+          }
+        }
+      }
+      const runner = new TaskRunner(
+        iStore,
+        new Map([['zcode', fakeBackend]]),
+        () => ({
+          mode: 'direct',
+          concurrency: 2,
+          notify: false,
+          autoMergeToBase: false,
+          agents: [{ id: 'old', name: 'Old', backend: 'zcode', role: 'leader' }]
+        }),
+        () => {}
+      )
+      runner.attachTeam(() => [{ id: 'old', name: 'Old', backend: 'zcode' }])
+      iStore.update(recoveredHandoff.id, { parked: undefined })
+      runner.enqueue(iStore.get(recoveredHandoff.id))
+      for (let i = 0; i < 200; i++) {
+        const cur = iStore.get(recoveredHandoff.id)
+        if (cur && (cur.status === 'done' || cur.status === 'failed')) break
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      const launchedTask = iStore.get(recoveredHandoff.id)
+      assert.equal(launchedTask?.status, 'done', `5c recoveredHandoff finished cleanly (status=${launchedTask?.status}, error=${launchedTask?.error ?? ''})`)
+      assert.equal(launchWorkdirs.length, 1, '5c backend.start invoked once')
+      assert.notEqual(path.resolve(launchWorkdirs[0]), path.resolve(repoDir), '5c backend.start must NOT run on main repoDir')
+      assert.equal(runGit(['branch', '--show-current'], launchWorkdirs[0]), activeBranch, '5c backend.start workdir is checked out on activeBranch')
+
+      // 5c-ii. If activeBranch is ALREADY occupied by another worktree, launching another handoff on activeBranch must fail closed (never start on main)
+      const otherSource = iService.create({ title: '独立集成任务', prompt: '占用检查', workdir: repoDir, backend: 'zcode', agentId: 'old' })
+      iStore.update(otherSource.id, { status: 'done', integration: { branch: activeBranch, targetBranch: 'main', mode: 'integration_branch' } })
+      const occHandoff = iService.createHandoffTask({ sourceTaskId: otherSource.id, issueId: otherSource.issueId, brief: '阶段3：占用 fail-closed', start: 'parked' })
+      assert.ok(occHandoff)
+      const beforeOccCount = launchWorkdirs.length
+      iStore.update(occHandoff.id, { parked: undefined })
+      runner.enqueue(iStore.get(occHandoff.id))
+      for (let i = 0; i < 200; i++) {
+        const cur = iStore.get(occHandoff.id)
+        if (cur && (cur.status === 'done' || cur.status === 'failed')) break
+        await new Promise((r) => setTimeout(r, 25))
+      }
+      const occTask = iStore.get(occHandoff.id)
+      assert.equal(occTask?.status, 'failed', `5c-ii occupied activeBranch handoff must fail closed (status=${occTask?.status})`)
+      assert.equal(launchWorkdirs.length, beforeOccCount, '5c-ii backend.start must NEVER be invoked when activeBranch is occupied')
+      await runner.shutdown()
+    } finally {
+      gitMod.clearWorktreePool()
+      fs.rmSync(repoDir, { recursive: true, force: true })
+      fs.rmSync(storeDir, { recursive: true, force: true })
+    }
   }
 
   console.log('issue transfer smoke passed')

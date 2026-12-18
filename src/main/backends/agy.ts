@@ -16,7 +16,7 @@ import { bindTurn, turnErrorWithReason } from './types'
 import { buildAgyMcpConfig } from './mcp-injection'
 import type { BackgroundTaskKind, MonitorEventLiveness, MonitorEventProgress, TaskEvent, ThinkingLevel, ToolEditMeta } from '../../shared/types'
 import { explicitThinkingLadder, resolveThinkingLevel } from '../../shared/thinking'
-import { isJsonObject, jsonNumber, jsonObject, jsonString, runCliJsonl, toolEvent, type CliJsonlRunner } from './cli-common'
+import { isJsonObject, jsonNumber, jsonObject, jsonString, resolveBackendCwd, runCliJsonl, toolEvent, type CliJsonlRunner } from './cli-common'
 import { parseEditMeta, stringifyToolArgs } from './edit-meta'
 import { resolveCli, type ResolvedCli } from './cli-locator'
 import { attachBackgroundWaitMonitor, bgStaleCapMs, bgWaitCapMs, buildBackgroundWaitSnapshot, formatBgDuration, type BackgroundTaskRecord } from './background-tasks'
@@ -1069,7 +1069,7 @@ export function createAgyBackend(): AgentBackend {
       })
     },
     async start({ prompt, workdir, events: rawEvents, resumeSessionId, model, thinking, thinkingProtocol, systemPrompt, mcpEndpoint, extraMcpServers, taskId, turn, idleTimeoutMs }) {
-      const dir = workdir || process.cwd()
+      const dir = resolveBackendCwd(workdir)
       const hasOverlay = !!systemPrompt?.trim() || !!mcpEndpoint || (extraMcpServers?.length ?? 0) > 0
       let overlayDir = hasOverlay ? resolveAgyOverlayDir(taskId || resumeSessionId) : undefined
       const cleanupOverlay = () => {

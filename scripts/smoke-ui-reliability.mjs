@@ -218,6 +218,42 @@ try {
   await unmount()
   console.log('PASS real Workspace: directory retry, completion requirements and captain validation')
 
+  // Workspace: unbinding workspace submits workdir: '' end-to-end.
+  const origIssuesCreate = api.issues.create
+  const origTasksGet = api.tasks.get
+  let createdPayload = null
+  let chosenWorkspace = 'SENTINEL'
+  api.issues.create = async (input) => {
+    createdPayload = input
+    return { id: 'iss_unbound', identifier: 'AD-99', title: input.title, description: input.description, status: 'todo', priority: 'none', labels: [], position: 0, createdBy: 'user', createdAt: 1, updatedAt: 1, taskId: 't_unbound' }
+  }
+  api.tasks.get = async (id) => id === 't_unbound'
+    ? { id: 't_unbound', title: createdPayload?.title ?? '', prompt: createdPayload?.description ?? '', workdir: createdPayload?.workdir ?? '', backend: 'zcode', status: 'queued', createdAt: 1, eventCount: 0 }
+    : null
+  let createdTask = null
+  try {
+    await mount(WorkspaceView, {
+      onCreated(task) { createdTask = task },
+      workspaceDir: 'C:\\fixture',
+      recentWorkspaces: ['C:\\fixture'],
+      onPickWorkspace() {},
+      onChooseWorkspace(dir) { chosenWorkspace = dir }
+    })
+    await click(host.querySelectorAll('.workspace-types button')[0])
+    await click(host.querySelector('.ws-clear-btn'))
+    assert.equal(chosenWorkspace, '', 'clearing workspace notifies parent with empty string')
+    assert(host.querySelector('.workspace-switcher').classList.contains('is-unbound'), 'workspace switcher enters unbound state')
+    await fill(host.querySelector('.workspace-prompt'), 'No-workspace brainstorm task')
+    await click(host.querySelector('.workspace-actions .primary'))
+    assert.equal(createdPayload?.workdir, '', 'submitting unbound task sends empty workdir')
+    assert.equal(createdTask?.id, 't_unbound', 'unbound task creation completes and reports task')
+  } finally {
+    api.issues.create = origIssuesCreate
+    api.tasks.get = origTasksGet
+    await unmount()
+  }
+  console.log('PASS real Workspace: creating a task without assigning a workspace')
+
   // —— 确认框提交中阻断取消（审查阻塞 B2 回归）：onConfirm 在途时取消/遮罩不得把 Promise 结成 false ——
   let rejectConfirm
   const confirmResult = ui.confirm({

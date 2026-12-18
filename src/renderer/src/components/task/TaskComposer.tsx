@@ -547,7 +547,7 @@ function TaskComposerInput({
                 className="btn ghost"
                 onClick={toggleFiles}
                 disabled={!rootWorkdir.trim()}
-                title="插入工作区文件引用"
+                title={rootWorkdir.trim() ? '插入工作区文件引用' : '此任务未分配工作区，无法引用本地文件'}
                 aria-haspopup="listbox"
                 aria-expanded={fileMenu.open}
                 aria-controls={fileMenu.open ? FILE_MENU_LISTBOX_ID : undefined}

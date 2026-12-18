@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
-import { ChevronDown, FolderOpen, Plus } from 'lucide-react'
+import { ChevronDown, FolderOpen, FolderX, Plus, X } from 'lucide-react'
 import { sharedPathKey } from '../../../shared/path-key'
 import { useInteractionLayer } from '../hooks/useInteractionLayer'
 
@@ -47,6 +47,7 @@ export function WorkspaceSwitcher({ dir, recent, onChoose, onPick }: { dir: stri
       })
     }
     updateLayout()
+    rootRef.current?.querySelector<HTMLButtonElement>('[role=menuitem]')?.focus()
     window.addEventListener('resize', updateLayout)
     document.addEventListener('scroll', updateLayout, true)
     return () => {
@@ -56,16 +57,60 @@ export function WorkspaceSwitcher({ dir, recent, onChoose, onPick }: { dir: stri
   }, [open])
 
   const name = (d: string) => d.split(/[\\/]/).filter(Boolean).pop() ?? d
-  const isCurrent = (candidate: string) => !!dir && sharedPathKey(candidate) === sharedPathKey(dir)
+  const trimmedDir = (dir ?? '').trim()
+  const isCurrent = (candidate: string) => !!trimmedDir && sharedPathKey(candidate) === sharedPathKey(trimmedDir)
   return (
-    <div className="ws-switch" ref={rootRef}>
-      <button ref={triggerRef} className="workspace-switcher" type="button" aria-haspopup="menu" aria-expanded={open} title={dir || '选择工作区'} onClick={() => setOpen((value) => !value)}>
-        <span className="workspace-glyph"><FolderOpen size={14} /></span>
-        <span><b>{dir ? name(dir) : '选择工作区'}</b><small>{dir || '新任务将默认在此目录执行'}</small></span>
+    <div className="ws-switch" ref={rootRef} onKeyDown={(event) => {
+      if (!open || !['ArrowDown', 'ArrowUp'].includes(event.key)) return
+      const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role=menuitem]'))
+      const index = items.indexOf(document.activeElement as HTMLButtonElement)
+      event.preventDefault()
+      items[(index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus()
+    }}>
+      <button
+        ref={triggerRef}
+        className={`workspace-switcher${!trimmedDir ? ' is-unbound' : ' has-clear'}`}
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        title={trimmedDir || '不分配工作区（点击可选择本地目录）'}
+        onClick={() => setOpen((value) => !value)}
+      >
+        <span className={`workspace-glyph${!trimmedDir ? ' is-unbound' : ''}`}>
+          {trimmedDir ? <FolderOpen size={14} /> : <FolderX size={14} />}
+        </span>
+        <span>
+          <b>{trimmedDir ? name(trimmedDir) : '不分配工作区'}</b>
+          <small>{trimmedDir || '不绑定本地目录 · 点击可选择工作区'}</small>
+        </span>
         <ChevronDown size={14} className={`workspace-caret ${open ? 'flip' : ''}`} />
       </button>
+      {trimmedDir && (
+        <button
+          type="button"
+          className="ws-clear-btn"
+          title="不分配工作区"
+          aria-label="不分配工作区"
+          onClick={() => { triggerRef.current?.focus(); onChoose(''); setOpen(false) }}
+        >
+          <X size={13} aria-hidden="true" />
+        </button>
+      )}
       {open && (
         <div className="ws-menu" role="menu" aria-label="切换工作区" style={menuLayout ?? undefined}>
+          <button
+            className={`ws-menu-item ws-menu-none ${!trimmedDir ? 'current' : ''}`}
+            role="menuitem"
+            type="button"
+            aria-current={!trimmedDir ? 'true' : undefined}
+            title="不分配工作区"
+            onClick={() => { onChoose(''); setOpen(false) }}
+          >
+            <FolderX size={13} />
+            <span className="ws-menu-name">不分配工作区</span>
+            <small className="ws-menu-path">不绑定本地目录</small>
+          </button>
+          <div className="ws-menu-sep" />
           <div className="ws-menu-label">最近工作区</div>
           {recent.length === 0 && <div className="ws-menu-empty">还没有记录，先选一个目录</div>}
           {recent.map((d) => (

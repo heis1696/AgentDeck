@@ -247,6 +247,47 @@ if (process.platform === 'win32') {
   console.log('  SKIP WorkspaceSwitcher 当前项折叠用例（非 win32 平台，路径等价判定退化为字面量比较；注入分支语义已在上方专测）')
 }
 
+section('WorkspaceSwitcher：不分配工作区（空 dir 与一键清空）')
+{
+  const host = document.getElementById('app')
+  let reactRoot
+  const mount = async (props) => {
+    await act(async () => {
+      reactRoot = createRoot(host)
+      reactRoot.render(createElement(WorkspaceSwitcher, props))
+    })
+  }
+  const unmount = async () => {
+    await act(async () => { reactRoot.render(null); reactRoot.unmount() })
+  }
+  try {
+    const recent = ['C:\\repos\\alpha', 'C:\\repos\\beta']
+    let chosen = 'SENTINEL'
+    await mount({ dir: '', recent, onChoose: (dir) => { chosen = dir }, onPick: () => {} })
+    const trigger = host.querySelector('.workspace-switcher')
+    ok(trigger.classList.contains('is-unbound') && trigger.textContent.includes('不分配工作区'), '空 dir 触发器展示「不分配工作区」未绑定态')
+    ok(host.querySelector('.ws-clear-btn') === null, '空 dir 不渲染冗余清空按钮')
+    await act(async () => { trigger.dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
+    const marked = [...host.querySelectorAll('.ws-menu-item')].filter((node) => node.classList.contains('current'))
+    ok(marked.length === 1 && marked[0].classList.contains('ws-menu-none') && marked[0].getAttribute('aria-current') === 'true', '空 dir 打开菜单时唯一高亮「不分配工作区」')
+    await unmount()
+
+    chosen = 'SENTINEL'
+    await mount({ dir: recent[0], recent, onChoose: (dir) => { chosen = dir }, onPick: () => {} })
+    const clearBtn = host.querySelector('.ws-clear-btn')
+    ok(Boolean(clearBtn), '已绑定工作区时渲染一键取消按钮')
+    await act(async () => { clearBtn.dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
+    ok(chosen === '', '点击一键取消按钮回调 onChoose("")')
+    chosen = 'SENTINEL'
+    await act(async () => { host.querySelector('.workspace-switcher').dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
+    await act(async () => { host.querySelector('.ws-menu-none').dispatchEvent(new window.MouseEvent('click', { bubbles: true })) })
+    ok(chosen === '', '下拉菜单点击「不分配工作区」回调 onChoose("")')
+    await unmount()
+  } finally {
+    host.innerHTML = ''
+  }
+}
+
 if (failures) {
   console.error(`\n${failures} 项未过`)
   process.exit(1)

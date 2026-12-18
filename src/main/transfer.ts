@@ -4,7 +4,7 @@ import { resolveFamilyId } from '../shared/family'
 import type { Agent } from './agents'
 import type { IssueTransferPreviewStats, WorkspaceGitSummary } from '../shared/contracts'
 import { findHandoffSuccessor } from './handoff'
-import { sameWorktreePath } from './git'
+import { isIntegrationBranch, isLegacyMislabeledIntegrationBranch, resolveInheritedIntegrationState } from './git'
 import { goalLaunchPrompt } from './prompts/goal'
 import { sanitizeTransferText } from './prompts/handoff'
 import { sameExecutionOwner, type TaskStore } from './store'
@@ -161,8 +161,20 @@ export function buildTransferContext(input: {
   } else {
     gitLines.push('Git 状态不可用或非 Git 仓库')
   }
-  if (task.integration?.branch || task.integration?.note) {
-    gitLines.push(`集成分支：${[task.integration.branch, task.integration.note].filter(Boolean).join(' · ')}`)
+  const firstPendingBranch = (task.integration?.pendingBranches ?? []).find((b) => Boolean(b?.trim()))
+  const effectiveIntegrationBranch = firstPendingBranch
+    || (task.integration?.branch && isIntegrationBranch(task.integration.branch) ? task.integration.branch : undefined)
+  if (task.integration && (task.integration.branch || task.integration.note || firstPendingBranch)) {
+    const mode = task.integration.mode
+    if (mode === 'merged_to_base' && !isLegacyMislabeledIntegrationBranch(task.integration) && !firstPendingBranch) {
+      gitLines.push(`集成状态：${task.integration.note || `改动已应用到 ${task.integration.branch || '当前分支'}`}`)
+    } else if (mode === 'dismissed') {
+      gitLines.push(`集成状态：${task.integration.note || '集成分支已弃用 / 已人工同步'}`)
+    } else if (mode === 'fallback_dirty' || mode === 'fallback_conflict' || mode === 'failed') {
+      gitLines.push(`待处理集成分支：${[effectiveIntegrationBranch || task.integration.branch, task.integration.note].filter(Boolean).join(' · ')}`)
+    } else {
+      gitLines.push(`集成分支：${[effectiveIntegrationBranch || task.integration.branch, task.integration.note].filter(Boolean).join(' · ')}`)
+    }
   }
   const fileList = [...files].slice(0, MAX_TOUCHED_FILES)
   gitLines.push(`涉及/改动文件（共 ${files.size} 个）：${fileList.length ? fileList.join('、').slice(0, 1000) : '无记录'}`)
@@ -197,6 +209,12 @@ export function buildTransferContext(input: {
   ].filter(Boolean).join('\n\n')
   const summary = clipText(sanitizeTransferText(rawSummary), TRANSFER_SUMMARY_MAX_CHARS)
 
+  const statsIntegrationBranch = task.integration
+    && task.integration.mode !== 'dismissed'
+    && !(task.integration.mode === 'merged_to_base' && !isLegacyMislabeledIntegrationBranch(task.integration) && !firstPendingBranch)
+    ? effectiveIntegrationBranch
+    : undefined
+
   return {
     summary,
     stats: {
@@ -206,7 +224,7 @@ export function buildTransferContext(input: {
       touchedFilesCount: files.size,
       ...(git?.ok && git.branch ? { gitBranch: git.branch } : {}),
       ...(git?.ok ? { gitDirtyCount: (git.staged ?? 0) + (git.unstaged ?? 0) + (git.untracked ?? 0) } : {}),
-      ...(task.integration?.branch ? { integrationBranch: task.integration.branch } : {}),
+      ...(statsIntegrationBranch ? { integrationBranch: statsIntegrationBranch } : {}),
       ...(task.failure?.code ? { failureCode: task.failure.code } : {})
     }
   }
@@ -295,30 +313,19 @@ export function resolveTransferTask(
     }
     // 转接后继与源任务同一 familyId（家族身份跨队长延续）
     const familyId = resolveFamilyId(source, new Map(all.map((task) => [task.id, task])))
-    const inheritedIntegration = source.integration?.branch
-      ? {
-          branch: source.integration.branch,
-          note: source.integration.note || `沿用上一任队长集成分支 ${source.integration.branch}，确认后可自行 merge`
-        }
-      : undefined
-    const inheritedWorktree = source.worktree
-      && inheritedIntegration
-      && source.worktree.branch === inheritedIntegration.branch
-      && sameWorktreePath(input.workdir, source.worktree.path)
-      ? { ...source.worktree }
-      : undefined
+    const inherited = resolveInheritedIntegrationState(source, input.workdir, '沿用上一任队长集成分支')
     const created = tx.create({
       title: input.title,
       prompt: input.prompt,
-      workdir: input.workdir,
+      workdir: inherited.workdir,
       issueId: input.issueId,
       continuesFrom: source.id,
       trigger: 'handoff',
       ...(familyId.trim() ? { familyId: familyId.trim() } : {}),
       agentId: input.agentId,
       backend: input.backend,
-      ...(inheritedIntegration ? { integration: inheritedIntegration } : {}),
-      ...(inheritedWorktree ? { worktree: inheritedWorktree } : {}),
+      ...(inherited.integration ? { integration: inherited.integration } : {}),
+      ...(inherited.worktree ? { worktree: inherited.worktree } : {}),
       ...(input.handoff.trim() ? { handoff: input.handoff.trim() } : {}),
       transfer: input.transfer,
       ...(input.goalId ? { goalId: input.goalId } : {}),

@@ -262,7 +262,7 @@ await render(GitWorkbenchView, props)
 assert.match(host.textContent, /重启/)
 const branches = [
   { name: 'main', current: true, ahead: 1, behind: 0, isIntegration: false },
-  { name: 'feature/search', current: false, ahead: 2, behind: 1, isIntegration: false }
+  { name: 'feature/search', sha: firstParent, current: false, ahead: 2, behind: 1, isIntegration: false }
 ]
 const dirty = {
   dir, repoDir: dir, branch: 'main', headSha: head, ownership: 'writable-main', activeTasks: [],
@@ -414,6 +414,7 @@ const api = window.agentdeck.gitUi = {
   ignoreFile: command('ignoreFile', { added: ['src/a.txt'], skipped: [] }),
   revealFile: command('revealFile', request => ({ path: `${request.dir}/${request.file}` })),
   sync: request => {
+    if (request.previewPush) return Promise.resolve(ok({ op: 'push', summary: 'main → origin/main', pushToken: 'confirmed', canAutoPull: true }))
     remember('sync', request)
     return syncMode === 'pending' ? new Promise(resolve => { releaseSync = resolve }) : Promise.resolve(ok({ op: request.op, summary: '同步完成' }))
   },
@@ -613,6 +614,16 @@ assert.equal(last('commitOp').commitSha, firstParent)
 assert.equal(last('commitOp').expectedBranch, 'main')
 
 const submitDialog = () => click(query('.gw-input-dialog button[type=submit]'))
+await click(button(/^合并$/, query('.gw-topbar')))
+const [mergeSource, mergeStrategy] = all('.gw-input-dialog select')
+assert.ok(!Array.from(mergeSource.options).some(option => option.value === 'refs/heads/main'))
+await input(mergeSource, 'refs/heads/feature/search')
+await input(mergeStrategy, 'no-ff')
+await submitDialog()
+assert.equal(last('branchOp').op, 'merge')
+assert.equal(last('branchOp').noFf, true)
+assert.equal(last('branchOp').expectedSourceSha, firstParent)
+assert.equal(last('branchOp').expectedBranch, 'main')
 await context(commitRow(/搜索/))
 await click(menuItem(/重置|Reset/i))
 await input(query('.gw-input-dialog select'), 'hard')
@@ -781,6 +792,7 @@ async function triggerFetch() {
   await click(menuItem(/仅检查远端更新/))
 }
 await click(button(/首次推送|推送/, query('.gw-topbar')))
+await confirm()
 assert.equal(last('sync').op, 'push')
 assert.equal(last('sync').setUpstream, true)
 assert.equal(last('sync').expectedHeadSha, head)
@@ -891,7 +903,7 @@ for (const [name, refKind, pattern] of [
     await context(treeItem(pattern))
     await click(menuItem(label))
     await confirmActiveTask('branchOp', before, `${refKind} ${op}`)
-    assert.deepEqual(last('branchOp'), { dir, op, name, refKind, expectedHeadSha: head, expectedBranch: 'main' })
+    assert.deepEqual(last('branchOp'), { dir, op, name, refKind, expectedHeadSha: head, expectedBranch: 'main', ...(op === 'merge' ? { expectedSourceSha: refKind === 'local' ? firstParent : head } : {}) })
   }
 }
 
@@ -1144,7 +1156,7 @@ assert.ok(selectedTab(tab(/集成分支审查/)))
 await waitFor(() => last('diff')?.scope === 'range', '集成分支 Diff')
 assert.deepEqual(last('diff'), { dir, scope: 'range', baseRef: head, targetRef: firstParent, file: 'review.txt' })
 assert.match(host.textContent, /AD-42/)
-await click(button(/合入当前分支/))
+await click(button(/应用到工作区/))
 if (ui.getState().confirm) await confirm(false)
 assert.deepEqual(last('merge'), { taskId: 'source', expectedSourceBranch: 'topic', expectedTargetBranch: 'main',
   expectedSourceSha: firstParent, expectedTargetSha: head, strategy: 'abort-on-conflict' })
@@ -1196,8 +1208,8 @@ delete integration.worktreePath
   assert.match(query('.gw-review').textContent, /两端快照相同/)
   assert.equal(last('diff').baseRef, base)
   const beforeMerge = count('merge')
-  await click(button(/合入当前分支/))
-  assert.match(ui.getState().confirm.body, /topic.*→ main.*\n.*常规 Git 合入/)
+  await click(button(/应用到工作区/))
+  assert.match(ui.getState().confirm.body, /topic.*→ main.*\n.*仅写入工作区，不暂存、不提交/)
   await act(async () => ui.confirmHost.respond(false))
   assert.equal(count('merge'), beforeMerge)
   await click(button(/比较两端快照/))
@@ -1207,7 +1219,7 @@ delete integration.worktreePath
   await click(button(/关闭对比/, query('.gw-compare-pane')))
   api.integrations = async () => ok({ ...result, mainDirty: true, items: [{ ...synced, preflight: 'conflict', preflightConflicts: ['src/conflict.ts'] }] })
   await refresh()
-  assert.equal(button(/合入当前分支/).disabled, true)
+  assert.equal(button(/应用到工作区/).disabled, true)
   assert.match(query('.gw-review').textContent, /未提交改动/)
   assert.match(query('.gw-review').textContent, /src\/conflict.ts/)
   api.integrations = async () => ok({ ...result, currentHeadSha: secondParent })
@@ -1403,6 +1415,7 @@ assert.deepEqual(added, ['/picked-repo'])
   let interactiveAuthOutcome = 'success'
   let failEvenWithSaved = false
   api.sync = async request => {
+    if (request.previewPush) return Promise.resolve(ok({ op: 'push', summary: 'main → origin/main', pushToken: 'confirmed', canAutoPull: true }))
     remember('sync', request)
     if (request.allowInteractiveAuth) {
       if (interactiveAuthOutcome === 'oauth-missing') {
@@ -1647,6 +1660,7 @@ assert.deepEqual(added, ['/picked-repo'])
   await click(menuItem(/变基更新/))
   for (const [operation, label] of [['pull', /^拉取$/], ['push', /首次推送|推送/]]) {
     await click(button(label, query('.gw-topbar')))
+    if (operation === 'push') await confirm()
     await waitFor(() => !!query('.gw-cred-dialog[role=dialog]', document), `${operation} 认证失败直弹登录窗`)
     const originalRequest = last('sync')
     const opDialog = query('.gw-cred-dialog[role=dialog]', document)
@@ -1761,6 +1775,7 @@ assert.deepEqual(added, ['/picked-repo'])
   const mergedHead = 'f'.repeat(40)
   let pushAttempt = 0
   api.sync = async request => {
+    if (request.previewPush) return Promise.resolve(ok({ op: 'push', summary: 'main → origin/main', pushToken: 'confirmed', canAutoPull: true }))
     remember('sync', request)
     if (request.op === 'push' && pushAttempt === 0) {
       pushAttempt++
@@ -1774,6 +1789,8 @@ assert.deepEqual(added, ['/picked-repo'])
   }
   const syncStart = count('sync')
   await click(button(/首次推送|推送/, query('.gw-topbar')))
+  await confirm()
+  await confirm()
   await waitFor(() => count('sync') === syncStart + 3, '推送遇 non-fast-forward 应自动拉取并重试推送')
   assert.deepEqual(calls.filter(([name]) => name === 'sync').slice(-3).map(([, req]) => req.op), ['push', 'pull', 'push'])
   assert.equal(last('sync').expectedHeadSha, mergedHead, '自动拉取后重试推送应携带最新 HEAD SHA')
@@ -1781,11 +1798,13 @@ assert.deepEqual(added, ['/picked-repo'])
   await refresh()
   const beforeDrift = count('sync')
   api.sync = async request => {
+    if (request.previewPush) return Promise.resolve(ok({ op: 'push', summary: 'main → origin/main', pushToken: 'confirmed', canAutoPull: true }))
     remember('sync', request)
     status = { ...dirty, branch: 'changed-elsewhere' }
     return ok({ op: request.op, summary: '拉取完成' })
   }
   await click(button(/首次推送|推送/, query('.gw-topbar')))
+  await confirm()
   assert.equal(count('sync'), beforeDrift + 1, '自动拉取后分支发生变化，不得继续推送')
   assert.equal(last('sync').op, 'pull')
   status = dirty
@@ -1793,6 +1812,7 @@ assert.deepEqual(added, ['/picked-repo'])
 
   // 冲突自动派 Agent 解决开关：默认关闭不自动派单；开启后拉取遇冲突自动派发 resolve-conflict
   api.sync = async request => {
+    if (request.previewPush) return Promise.resolve(ok({ op: 'push', summary: 'main → origin/main', pushToken: 'confirmed', canAutoPull: true }))
     remember('sync', request)
     return { ok: false, code: 'conflict', error: 'CONFLICT in src/a.txt', conflictKind: 'merge', conflictFiles: ['src/a.txt'] }
   }
@@ -2364,7 +2384,7 @@ assert.deepEqual(added, ['/picked-repo'])
     await waitFor(() => !!query('.gw-review'), '点击侧栏归档项进入审查视图')
     assert.equal(all('.gw-pill-err', query('.gw-review')).length, 0, '归档项在审查页绝不可标红色冲突')
     assert.ok(!query('.gw-notice', query('.gw-review')), '归档项不可展示冲突处理告警框')
-    assert.ok(!all('button', query('.gw-review')).some(n => /合入当前分支/.test(textOf(n))), '归档项不应展示合入当前分支主按钮')
+    assert.ok(!all('button', query('.gw-review')).some(n => /应用到工作区/.test(textOf(n))), '归档项不应展示应用到工作区主按钮')
     assert.match(query('.gw-review').textContent, /已等价同步/)
     assert.ok(query('.gw-review-explain.is-ok', query('.gw-review')), '等价同步说明框应带 .is-ok')
 

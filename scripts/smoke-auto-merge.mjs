@@ -33,13 +33,14 @@ const bundle = async (source, name) => {
   return import(pathToFileURL(outfile).href)
 }
 
-const [{ TaskStore }, { TaskRunner }, gitMod, sharedTypes, ipcVal, councilMod] = await Promise.all([
+const [{ TaskStore }, { TaskRunner }, gitMod, sharedTypes, ipcVal, councilMod, autoMergeMod] = await Promise.all([
   bundle('src/main/store.ts', 'store.cjs'),
   bundle('src/main/runner.ts', 'runner.cjs'),
   bundle('src/main/git.ts', 'git.cjs'),
   bundle('src/shared/types.ts', 'types.cjs'),
   bundle('src/main/ipc-validation.ts', 'ipc-validation.cjs'),
-  bundle('src/main/inner-council.ts', 'inner-council.cjs')
+  bundle('src/main/inner-council.ts', 'inner-council.cjs'),
+  bundle('src/main/auto-merge.ts', 'auto-merge.cjs')
 ])
 
 let failures = 0
@@ -323,13 +324,25 @@ try {
       ]
     })
     cleanupDirs.push(env.tmpRoot)
+    const original = gitRun(['rev-parse', 'HEAD'], env.repo)
     const leader = await runLeader(env, '即时合入与接力基线')
+    check(gitRun(['rev-parse', 'HEAD'], env.repo) === original, '两次审核和收尾后业务分支 HEAD 均未移动')
+    check(!gitRun(['diff', '--cached', '--name-only'], env.repo), '用户暂存区未写入交付内容')
+    check(!gitRun(['branch', '--list', 'agentdeck/*'], env.repo), '已应用工作分支不再暴露给 push --all')
+    const commits = gitRun(['log', '--all', '--format=%an %s', `^${original}`], env.repo)
+    check(commits.includes('AgentDeck Smoke agentdeck: snapshot') && !/WorkerA|WorkerB|AgentDeck Worker|实现 feature/.test(commits), '内部快照使用仓库身份且不含队员和提示词')
     check(leader.status === 'done', `领队 done（status=${leader.status}）`)
     check(worker2SawFeatureA, '第 2 轮 WorkerB 建树自动基于最新 main，直接看到第 1 轮已合入的 feature-a.txt')
     check(fs.readFileSync(path.join(env.repo, 'feature-b.txt'), 'utf8').includes('Built on A=true'), 'main 含 feature-b.txt')
     check(leader.workdir === env.repo, '直合模式领队 workdir 留在原仓库，不切走')
     check(leader.integration?.mode === 'merged_to_base' && leader.integration?.branch === 'main', `integration 元数据标注 merged_to_base（mode=${leader.integration?.mode}, branch=${leader.integration?.branch}）`)
     check(Boolean(leader.gitDiff && leader.gitDiff.includes('Feature A v1') && leader.gitDiff.includes('Built on A=true')), 'TaskFinalizer 保留本轮合入 main 的完整 gitDiff 证据')
+    const remote = path.join(env.tmpRoot, 'remote.git')
+    gitRun(['init', '--bare', '-q', remote], env.repo)
+    gitRun(['add', 'feature-a.txt', 'feature-b.txt'], env.repo)
+    gitRun(['commit', '-qm', 'feat: user delivery'], env.repo)
+    gitRun(['push', '--all', remote], env.repo)
+    check(gitRun(['log', '--all', '--format=%s', `^${original}`], remote) === 'feat: user delivery', '模拟用户统一提交并 push --all，远端仅新增用户提交')
     await env.runner.shutdown()
   }
 
@@ -538,8 +551,8 @@ try {
           id: 'c2', agentId: 'ag_c2', name: 'Coder2',
           onWork: async ({ prompt, workdir }) => {
             if (prompt.includes('解决冲突')) {
-              // 模拟队员拉最新 main 并手工融合两方改动
-              try { gitRun(['merge', 'main'], workdir) } catch {}
+              const snapshot = gitRun(['for-each-ref', '--format=%(objectname)', 'refs/agentdeck/staging'], workdir)
+              try { gitRun(['merge', snapshot], workdir) } catch {}
               fs.writeFileSync(path.join(workdir, 'shared.txt'), 'line1=from-coder1+coder2\n')
               gitRun(['add', 'shared.txt'], workdir)
               gitRun(['commit', '-qm', 'resolve conflict with main'], workdir)
@@ -567,7 +580,7 @@ try {
           const rev2 = await callTool(cap, 'agentdeck_submit_review', { seq: k2.seq, verdict: 'pass' })
           check(!rev2.isError && rev2.payload.merge?.status === 'fallback_conflict', `Coder2 冲突触发 fallback_conflict（实际 ${rev2.payload.merge?.status}）`)
           check(Array.isArray(rev2.payload.merge?.conflictFiles) && rev2.payload.merge.conflictFiles.includes('shared.txt'), `返回冲突文件清单含 shared.txt（${JSON.stringify(rev2.payload.merge?.conflictFiles)}）`)
-          check(gitRun(['status', '--porcelain'], cap.repo) === '', '冲突后已 merge --abort，main 保持完全干净')
+          check(fs.readFileSync(path.join(cap.repo, 'shared.txt'), 'utf8').trim() === 'line1=from-coder1' && !gitRun(['diff', '--cached', '--name-only'], cap.repo), '冲突不改变先前交付与暂存区')
           // 追问 Coder2 解决冲突
           const fu = await callTool(cap, 'agentdeck_followup_worker', { childTaskId: cap.c2, prompt: '与 main 发生冲突，请解决冲突保留两方改动' })
           check(!fu.isError && fu.payload.accepted === true, '冲突子单分支未删，可正常 followup_worker 追问解决冲突')
@@ -776,6 +789,508 @@ try {
     const leader = await runLeader(env, '会议回灌故障收口')
     check(leader.status === 'done', `会议回灌异常后领队仍正常收口 done（实际 ${leader.status}）`)
     check(fs.existsSync(path.join(env.repo, 'surviving-feature.txt')), '既有 done 子单成果未因会议回灌抛错而丢失，仍成功合入 main')
+    await env.runner.shutdown()
+  }
+
+  const listPooledDirsOnDisk = (repoDir) => {
+    const metaDir = path.join(repoDir, '.agentdeck-worktrees', '.metadata')
+    if (!fs.existsSync(metaDir)) return []
+    return fs.readdirSync(metaDir)
+      .filter((f) => f.endsWith('.json'))
+      .map((f) => {
+        try { return JSON.parse(fs.readFileSync(path.join(metaDir, f), 'utf8')) } catch { return null }
+      })
+      .filter((m) => m && m.cleanupStatus === 'pooled' && m.path && fs.existsSync(m.path))
+      .map((m) => path.resolve(m.path))
+      .sort()
+  }
+  const countWorktreeBuildEvents = (store, taskId) =>
+    store.readEvents(taskId).filter((e) => e.kind === 'monitor' && e.data?.monitorKind === 'worktree-build').length
+  const runFollowUp = async (env, taskId, msg, label) => {
+    const res = await env.runner.followUp(taskId, msg)
+    check(res?.ok === true, `${label} followUp 受理成功（error=${res?.error ?? ''}）`)
+    return waitForStore(env.store, taskId, (t) => t.status === 'done' || t.status === 'failed', label)
+  }
+
+  // 12. 直合成功 / 无改动 / 手动合回后连续追问两次：零按需建树监测、复用池路径与目录保持不变、mergeTaskToBase 拒绝 merged_to_base
+  console.log('\n场景 12：merged_to_base（直合/无改动/手动合回）连续追问两次不触发按需建树且不清空复用池：')
+  {
+    // 12a. 直合成功
+    const env = makeEnv({
+      autoMergeToBase: true,
+      workers: [{
+        id: 'fu1', agentId: 'ag_fu1', name: 'DirectFollowWorker',
+        onWork: async ({ workdir }) => {
+          fs.writeFileSync(path.join(workdir, 'direct-fu.txt'), 'direct follow\n')
+          return '已完成'
+        }
+      }],
+      leaderScripts: [
+        async (cap) => {
+          await callTool(cap, 'agentdeck_dispatch_worker', { to: 'DirectFollowWorker', prompt: '写 direct-fu.txt' })
+          return '已派发。'
+        },
+        async (cap) => {
+          await callTool(cap, 'agentdeck_submit_review', { seq: 1, verdict: 'pass' })
+          return '首轮完成。'
+        },
+        async () => '追问 1 完成。',
+        async () => '追问 2 完成。'
+      ]
+    })
+    cleanupDirs.push(env.tmpRoot)
+    const leader = await runLeader(env, '直合后连续追问')
+    check(leader.status === 'done' && leader.integration?.mode === 'merged_to_base', '12a 直合首轮完成且 mode=merged_to_base')
+    const poolBefore = listPooledDirsOnDisk(env.repo)
+    check(poolBefore.length >= 1, `12a 首轮后复用池含热树（${poolBefore.length}）`)
+    const wtEventsBefore = countWorktreeBuildEvents(env.store, leader.id)
+    const afterFu1 = await runFollowUp(env, leader.id, '第一次追问', '12a-追问1')
+    const afterFu2 = await runFollowUp(env, leader.id, '第二次追问', '12a-追问2')
+    const wtEventsAfter = countWorktreeBuildEvents(env.store, leader.id)
+    const poolAfter = listPooledDirsOnDisk(env.repo)
+    check(wtEventsAfter === wtEventsBefore, `12a 连续两次追问零新增 worktree-build 监测（before=${wtEventsBefore}, after=${wtEventsAfter}）`)
+    check(JSON.stringify(poolAfter) === JSON.stringify(poolBefore), `12a 复用池路径与目录完整保留（before=${poolBefore.length}, after=${poolAfter.length}）`)
+    check(afterFu1.workdir === env.repo && afterFu2.workdir === env.repo && !afterFu2.worktree, '12a 领队始终保持在主工作区')
+    const retryMerged = await env.runner.mergeTaskToBase(leader.id)
+    check(!retryMerged.ok && String(retryMerged.error ?? '').includes('已应用'), `12a mergeTaskToBase 明确拒绝 merged_to_base（error=${retryMerged.error ?? ''}）`)
+    await env.runner.shutdown()
+  }
+  {
+    // 12b. 无改动直合
+    const env = makeEnv({
+      autoMergeToBase: true,
+      workers: [{
+        id: 'fu2', agentId: 'ag_fu2', name: 'NoopWorker',
+        onWork: async () => '只检查了代码，无需修改'
+      }],
+      leaderScripts: [
+        async (cap) => {
+          await callTool(cap, 'agentdeck_dispatch_worker', { to: 'NoopWorker', prompt: '只读核查' })
+          return '已派发。'
+        },
+        async (cap) => {
+          await callTool(cap, 'agentdeck_submit_review', { seq: 1, verdict: 'pass' })
+          return '无改动完成。'
+        },
+        async () => '无改动追问 1。',
+        async () => '无改动追问 2。'
+      ]
+    })
+    cleanupDirs.push(env.tmpRoot)
+    const leader = await runLeader(env, '无改动后连续追问')
+    check(leader.status === 'done' && leader.integration?.mode === 'merged_to_base', '12b 无改动收尾 mode=merged_to_base')
+    const poolBefore = listPooledDirsOnDisk(env.repo)
+    check(poolBefore.length >= 1, `12b 首轮后复用池非空（${poolBefore.length}）`)
+    const wtEventsBefore = countWorktreeBuildEvents(env.store, leader.id)
+    await runFollowUp(env, leader.id, '无改动追问 1', '12b-追问1')
+    const afterFu2 = await runFollowUp(env, leader.id, '无改动追问 2', '12b-追问2')
+    check(countWorktreeBuildEvents(env.store, leader.id) === wtEventsBefore, '12b 无改动连续两次追问零新增 worktree-build 监测')
+    check(JSON.stringify(listPooledDirsOnDisk(env.repo)) === JSON.stringify(poolBefore), '12b 无改动追问不消耗复用池')
+    check(afterFu2.workdir === env.repo && !afterFu2.worktree, '12b 领队保持在主工作区')
+    await env.runner.shutdown()
+  }
+  {
+    // 12c. 隔离模式手动合回 main 后连续追问两次
+    const env = makeEnv({
+      autoMergeToBase: false,
+      workers: [{
+        id: 'fu3', agentId: 'ag_fu3', name: 'IsoThenMergeWorker',
+        onWork: async ({ workdir }) => {
+          fs.writeFileSync(path.join(workdir, 'iso-merged-fu.txt'), 'iso then merge\n')
+          return '完成'
+        }
+      }],
+      leaderScripts: [
+        async (cap) => {
+          await callTool(cap, 'agentdeck_dispatch_worker', { to: 'IsoThenMergeWorker', prompt: '写 iso-merged-fu.txt' })
+          return '已派发。'
+        },
+        async (cap) => {
+          await callTool(cap, 'agentdeck_submit_review', { seq: 1, verdict: 'pass' })
+          return '隔离集成完成。'
+        },
+        async () => '合回后追问 1。',
+        async () => '合回后追问 2。'
+      ]
+    })
+    cleanupDirs.push(env.tmpRoot)
+    const leader = await runLeader(env, '隔离合回后追问')
+    const merged = await env.runner.mergeTaskToBase(leader.id)
+    check(merged.ok === true, `12c 手动合回 main 成功（error=${merged.error ?? ''}）`)
+    const poolBefore = listPooledDirsOnDisk(env.repo)
+    check(poolBefore.length >= 1, `12c 手动合回后复用池非空（${poolBefore.length}）`)
+    const wtEventsBefore = countWorktreeBuildEvents(env.store, leader.id)
+    await runFollowUp(env, leader.id, '合回后追问 1', '12c-追问1')
+    const afterFu2 = await runFollowUp(env, leader.id, '合回后追问 2', '12c-追问2')
+    check(countWorktreeBuildEvents(env.store, leader.id) === wtEventsBefore, '12c 手动合回后连续两次追问零新增 worktree-build 监测')
+    check(JSON.stringify(listPooledDirsOnDisk(env.repo)) === JSON.stringify(poolBefore), '12c 手动合回后追问不消耗复用池')
+    check(afterFu2.workdir === env.repo && !afterFu2.worktree, '12c 领队保持在主工作区')
+    await env.runner.shutdown()
+  }
+
+  // 13. fallback_dirty / fallback_conflict 追问保持原工作区，且原任务仍可重试合入
+  console.log('\n场景 13：fallback_dirty / fallback_conflict 追问不切树且保留重试合入能力：')
+  {
+    const env = makeEnv({
+      autoMergeToBase: true,
+      initFiles: { 'shared.txt': 'line1\n' },
+      workers: [{
+        id: 'fb1', agentId: 'ag_fb1', name: 'DirtyFallbackWorker',
+        onWork: async ({ workdir }) => {
+          fs.writeFileSync(path.join(workdir, 'fb-dirty-feature.txt'), 'fallback dirty ok\n')
+          return '完成'
+        }
+      }],
+      leaderScripts: [
+        async (cap) => {
+          await callTool(cap, 'agentdeck_dispatch_worker', { to: 'DirtyFallbackWorker', prompt: '写 fb-dirty-feature.txt' })
+          return '已派发。'
+        },
+        async (cap) => {
+          // 制造主工作区脏状态（改动已追踪文件），迫使收尾严格走 fallback_dirty
+          fs.writeFileSync(path.join(cap.repo, 'shared.txt'), 'line1\nuser local edit\n')
+          await callTool(cap, 'agentdeck_submit_review', { seq: 1, verdict: 'pass' })
+          return '已触发降级。'
+        },
+        async () => '降级状态追问回复。'
+      ]
+    })
+    cleanupDirs.push(env.tmpRoot)
+    const leader = await runLeader(env, 'fallback_dirty 追问测试')
+    check(leader.integration?.mode === 'fallback_dirty', `13a 首轮严格落入 fallback_dirty（mode=${leader.integration?.mode}）`)
+    const wtEventsBefore = countWorktreeBuildEvents(env.store, leader.id)
+    const afterFu = await runFollowUp(env, leader.id, '帮我看看主工作区改动', '13a-降级追问')
+    check(countWorktreeBuildEvents(env.store, leader.id) === wtEventsBefore, '13a fallback_dirty 追问零新增 worktree-build 监测')
+    check(afterFu.workdir === env.repo && !afterFu.worktree, '13a fallback_dirty 追问保持主仓库工作区不切树')
+    gitRun(['checkout', '--', 'shared.txt'], env.repo)
+    const retried = await env.runner.mergeTaskToBase(leader.id)
+    const appliedBody = fs.existsSync(path.join(env.repo, 'fb-dirty-feature.txt'))
+      ? fs.readFileSync(path.join(env.repo, 'fb-dirty-feature.txt'), 'utf8')
+      : ''
+    check(retried.ok === true && appliedBody === 'fallback dirty ok\n', `13a 清理主工作区后原任务重试成功且内容正确（error=${retried.error ?? ''}, body=${JSON.stringify(appliedBody)}）`)
+    await env.runner.shutdown()
+  }
+  {
+    const env = makeEnv({
+      autoMergeToBase: true,
+      initFiles: { 'conflict-fu.txt': 'base\n' },
+      workers: [{
+        id: 'fb2', agentId: 'ag_fb2', name: 'ConflictFallbackWorker',
+        onWork: async ({ workdir }) => {
+          fs.writeFileSync(path.join(workdir, 'conflict-fu.txt'), 'worker-side\n')
+          return '完成'
+        }
+      }],
+      leaderScripts: [
+        async (cap) => {
+          await callTool(cap, 'agentdeck_dispatch_worker', { to: 'ConflictFallbackWorker', prompt: '改 conflict-fu.txt' })
+          return '已派发。'
+        },
+        async (cap) => {
+          fs.writeFileSync(path.join(cap.repo, 'conflict-fu.txt'), 'main-side\n')
+          gitRun(['add', 'conflict-fu.txt'], cap.repo)
+          gitRun(['commit', '-qm', 'main diverge'], cap.repo)
+          await callTool(cap, 'agentdeck_submit_review', { seq: 1, verdict: 'pass' })
+          return '已保留冲突分支。'
+        },
+        async () => '冲突降级追问回复。'
+      ]
+    })
+    cleanupDirs.push(env.tmpRoot)
+    const leader = await runLeader(env, 'fallback_conflict 追问测试')
+    check(leader.integration?.mode === 'fallback_conflict' && (leader.integration?.pendingBranches?.length ?? 0) > 0, `13b 首轮落入 fallback_conflict（mode=${leader.integration?.mode}）`)
+    const wtEventsBefore = countWorktreeBuildEvents(env.store, leader.id)
+    const afterFu = await runFollowUp(env, leader.id, '分析一下冲突文件', '13b-冲突追问')
+    check(countWorktreeBuildEvents(env.store, leader.id) === wtEventsBefore, '13b fallback_conflict 追问零新增 worktree-build 监测')
+    check(afterFu.workdir === env.repo && !afterFu.worktree, '13b fallback_conflict 追问保持主工作区')
+    check((afterFu.integration?.pendingBranches?.length ?? 0) > 0, '13b 原任务 pendingBranches 完好保留')
+    // 解除冲突（回到分叉前基线）后验证原任务确实可成功重试应用
+    gitRun(['reset', '--hard', 'HEAD~1'], env.repo)
+    const retriedConflict = await env.runner.mergeTaskToBase(leader.id)
+    const resolvedBody = fs.readFileSync(path.join(env.repo, 'conflict-fu.txt'), 'utf8')
+    check(retriedConflict.ok === true && resolvedBody === 'worker-side\n', `13b 解除冲突后原任务重试应用成功（error=${retriedConflict.error ?? ''}, body=${JSON.stringify(resolvedBody)}）`)
+    await env.runner.shutdown()
+  }
+
+  // 14. 历史缺省/误标 mode 兼容 + 集成分支无改动保留 pendingBranches + 集成分支被占用时追问 fail-closed
+  console.log('\n场景 14：历史缺省/误标 mode 边界兼容、pendingBranches 保留与占用 fail-closed：')
+  {
+    const env = makeEnv({
+      autoMergeToBase: true,
+      workers: [{
+        id: 'lg1', agentId: 'ag_lg1', name: 'LegacyWorker',
+        onWork: async () => '无改动核查完成'
+      }],
+      leaderScripts: [
+        async () => '首轮完成。',
+        async () => '历史 main 追问完成。',
+        async () => '历史合法集成分支追问完成。',
+        async (cap) => {
+          await callTool(cap, 'agentdeck_dispatch_worker', { to: 'LegacyWorker', prompt: '无改动检查' })
+          return '已派发。'
+        },
+        async (cap) => {
+          await callTool(cap, 'agentdeck_submit_review', { seq: 1, verdict: 'pass' })
+          return '集成分支无改动完成。'
+        },
+        async (cap) => {
+          await callTool(cap, 'agentdeck_dispatch_worker', { to: 'LegacyWorker', prompt: '再做一次无改动核查' })
+          return '已派发第二次无改动。'
+        },
+        async (cap) => {
+          await callTool(cap, 'agentdeck_submit_review', { seq: 1, verdict: 'pass' })
+          return '第二次无改动完成。'
+        }
+      ]
+    })
+    cleanupDirs.push(env.tmpRoot)
+    const leader = await runLeader(env, '历史兼容测试')
+    // 14a. 历史无 mode 的 main 记录 → 拦截，不建树、零监测
+    env.store.update(leader.id, { integration: { branch: 'main', note: 'legacy main' }, worktree: undefined, workdir: env.repo })
+    const wtBeforeMain = countWorktreeBuildEvents(env.store, leader.id)
+    const afterLegacyMain = await runFollowUp(env, leader.id, '追问历史 main', '14a-历史main')
+    check(countWorktreeBuildEvents(env.store, leader.id) === wtBeforeMain, '14a 历史缺省 mode 的 main 被拦截，零 worktree-build 监测')
+    check(afterLegacyMain.workdir === env.repo && !afterLegacyMain.worktree, '14a 历史 main 保持主目录')
+
+    // 14b. 历史无 mode 的合法集成分支 → 仍按需物化集成工作树
+    const legacyInteg = `agentdeck/task-${leader.id}`
+    gitRun(['branch', legacyInteg, 'main'], env.repo)
+    env.store.update(leader.id, { integration: { branch: legacyInteg, note: 'legacy integ' }, worktree: undefined, workdir: env.repo })
+    const afterLegacyInteg = await runFollowUp(env, leader.id, '追问历史集成分支', '14b-历史集成分支')
+    check(afterLegacyInteg.worktree?.branch === legacyInteg && afterLegacyInteg.workdir === afterLegacyInteg.worktree?.path, `14b 历史缺省 mode 的合法集成分支成功按需物化（workdir=${afterLegacyInteg.workdir}）`)
+
+    // 14c. 领队已在集成分支上、autoMergeToBase=true 且子单无改动 → 保留 integration_branch，不覆盖为 merged_to_base
+    const afterNoopOnInteg = await runFollowUp(env, leader.id, '在集成分支上派无改动子单', '14c-集成分支无改动')
+    check(afterNoopOnInteg.integration?.mode === 'integration_branch' && afterNoopOnInteg.integration?.branch === legacyInteg, `14c 集成分支无改动保持 mode=integration_branch（实际 mode=${afterNoopOnInteg.integration?.mode}, branch=${afterNoopOnInteg.integration?.branch}）`)
+
+    // 14d. 集成分支上有未处置 pendingBranches=[extraPending, legacyInteg] 时派无改动子单 → 严禁清空旧 pendingBranches
+    const extraPending = `agentdeck/task-${leader.id}-extra`
+    gitRun(['branch', extraPending, 'main'], env.repo)
+    env.store.update(leader.id, {
+      integration: {
+        branch: extraPending,
+        targetBranch: 'main',
+        mode: 'fallback_dirty',
+        pendingBranches: [extraPending, legacyInteg],
+        note: '原有待应用来源'
+      }
+    })
+    const afterNoopPreservePending = await runFollowUp(env, leader.id, '再核查但不修改代码', '14d-保留pendingBranches')
+    check(
+      afterNoopPreservePending.integration?.mode === 'fallback_dirty'
+      && Array.isArray(afterNoopPreservePending.integration?.pendingBranches)
+      && afterNoopPreservePending.integration.pendingBranches.includes(extraPending)
+      && afterNoopPreservePending.integration.pendingBranches.includes(legacyInteg),
+      `14d 集成分支无改动轮保留既有 pendingBranches（实际=${JSON.stringify(afterNoopPreservePending.integration)}）`
+    )
+
+    // 14e. 历史误标 { mode: 'merged_to_base', branch: 'agentdeck/task-*' } 仍允许受控应用到主分支（不被误拒）
+    const mislabeledBranch = `agentdeck/task-${leader.id}-mislabeled`
+    const mislabeledWt = path.join(env.tmpRoot, 'mislabeled-seed')
+    gitRun(['worktree', 'add', '-b', mislabeledBranch, mislabeledWt, 'main'], env.repo)
+    fs.writeFileSync(path.join(mislabeledWt, 'mislabeled-ok.txt'), 'mislabeled rescued\n')
+    gitRun(['add', 'mislabeled-ok.txt'], mislabeledWt)
+    gitRun(['commit', '-qm', 'mislabeled commit'], mislabeledWt)
+    gitRun(['worktree', 'remove', '--force', mislabeledWt], env.repo)
+    env.store.update(leader.id, {
+      workdir: env.repo,
+      worktree: undefined,
+      integration: { branch: mislabeledBranch, targetBranch: mislabeledBranch, mode: 'merged_to_base', note: 'legacy mislabeled' }
+    })
+    const mergedMislabeled = await env.runner.mergeTaskToBase(leader.id)
+    check(
+      mergedMislabeled.ok === true && fs.readFileSync(path.join(env.repo, 'mislabeled-ok.txt'), 'utf8') === 'mislabeled rescued\n',
+      `14e 历史误标 merged_to_base 的合法集成分支仍可受控应用（error=${mergedMislabeled.error ?? ''}）`
+    )
+    fs.rmSync(path.join(env.repo, 'mislabeled-ok.txt'), { force: true })
+
+    // 14f. 活跃集成分支被外部工作树占用且领队绑在 main → 追问 fail-closed 报错落败，绝不在 main 上静默执行
+    const occBranch = `agentdeck/task-${leader.id}-occupied`
+    const occHolder = path.join(env.tmpRoot, 'occ-external-wt')
+    gitRun(['worktree', 'add', '-b', occBranch, occHolder, 'main'], env.repo)
+    env.store.update(leader.id, {
+      status: 'done',
+      workdir: env.repo,
+      worktree: undefined,
+      integration: { branch: occBranch, targetBranch: 'main', mode: 'integration_branch', note: 'active integ' }
+    })
+    const occFu = await env.runner.followUp(leader.id, '占用分支时追问', { wait: true })
+    const afterOccTask = env.store.get(leader.id)
+    check(occFu.ok === false && String(occFu.error ?? '').includes('占用'), `14f 集成分支被占用时追问 fail-closed 阻止在 main 执行（res=${JSON.stringify(occFu)}）`)
+    check(afterOccTask?.status === 'failed' && afterOccTask?.workdir === env.repo, `14f 阻塞后任务明确进入 failed 且未滞留 running（status=${afterOccTask?.status}）`)
+    gitRun(['worktree', 'remove', '--force', occHolder], env.repo)
+
+    // 14g. probeBranchExists 严格区分 exit 1 与 exit 128；且仓库 .git 丢失（not-repo）时，带可恢复集成分支的任务在追问/启动门必须 fail-closed 报错
+    const badRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-bad-repo-'))
+    cleanupDirs.push(badRepo)
+    const missingProbe = await gitMod.probeBranchExists(env.repo, 'agentdeck/task-definitely-absent')
+    const corruptProbe = await gitMod.probeBranchExists(badRepo, 'agentdeck/task-corrupt-check')
+    check(missingProbe.ok === true && missingProbe.exists === false, `14g 正常仓库不存在分支返回 ok:true,exists:false（got=${JSON.stringify(missingProbe)}）`)
+    check(corruptProbe.ok === false, `14g 非仓库/exit 128 必须返回 ok:false 而非折叠为 false（got=${JSON.stringify(corruptProbe)}）`)
+    env.store.update(leader.id, {
+      status: 'done',
+      workdir: badRepo,
+      worktree: undefined,
+      integration: { branch: `agentdeck/task-${leader.id}-lost-repo`, targetBranch: 'main', mode: 'integration_branch', note: 'repo lost' }
+    })
+    const lostRepoFu = await env.runner.followUp(leader.id, '仓库丢失后追问', { wait: true })
+    const afterLostRepo = env.store.get(leader.id)
+    check(lostRepoFu.ok === false && String(lostRepoFu.error ?? '').includes('无法定位'), `14g 仓库 .git 丢失时追问启动门必须 fail-closed 拒跑（res=${JSON.stringify(lostRepoFu)}）`)
+    check(afterLostRepo?.status === 'failed', `14g 仓库丢失阻断后任务进入 failed（status=${afterLostRepo?.status}）`)
+    env.store.update(leader.id, { status: 'done', workdir: env.repo })
+
+    // 14h. 多来源应用时：前一个来源 A 已归池、后续来源 B 失败 → A 对应的任务与共享持有者仍必须重置 workdir/worktree
+    const partialA = `agentdeck/task-${leader.id}-partial-a`
+    const partialB = `agentdeck/task-${leader.id}-partial-b`
+    const seedA = path.join(env.tmpRoot, 'seed-partial-a')
+    gitRun(['worktree', 'add', '-b', partialA, seedA, 'main'], env.repo)
+    fs.writeFileSync(path.join(seedA, 'partial-a.txt'), 'a ok\n')
+    gitRun(['add', 'partial-a.txt'], seedA)
+    gitRun(['commit', '-qm', 'partial a'], seedA)
+    gitRun(['worktree', 'remove', '--force', seedA], env.repo)
+    const wtPartialA = await gitMod.createWorktreeAtBranch(env.repo, `task-${leader.id}-partial-a`, partialA, leader.id)
+    check(!!wtPartialA, '14h 创建 A 托管集成树成功')
+    const childB = env.store.create({ title: '子单B', prompt: 'p', workdir: env.repo, backend: 'mock', agentId: 'w1', parentTaskId: leader.id })
+    const wtPartialB = await gitMod.createWorktree(env.repo, `child-${leader.id}-partial-b`, 'main', childB.id)
+    check(!!wtPartialB, '14h 创建 B 子单工作树成功')
+    fs.writeFileSync(path.join(wtPartialB.path, 'partial-b.txt'), 'b committed\n')
+    gitRun(['add', 'partial-b.txt'], wtPartialB.path)
+    gitRun(['commit', '-qm', 'partial b'], wtPartialB.path)
+    // 在 B 的工作树留未提交文件，迫使 A 归池后 B 预检报脏并触发部分失败退出路径
+    fs.writeFileSync(path.join(wtPartialB.path, 'partial-b-dirty.txt'), 'dirty uncommitted\n')
+    const peerHolder = env.store.create({ title: '共享持有者', prompt: 'p', workdir: wtPartialA.path, backend: 'mock', agentId: 'lead', continuesFrom: leader.id })
+    env.store.update(peerHolder.id, { status: 'done', workdir: wtPartialA.path, worktree: { ...wtPartialA.metadata } })
+    env.store.update(childB.id, { status: 'done', workdir: wtPartialB.path, worktree: { ...wtPartialB.metadata, branch: wtPartialB.branch } })
+    env.store.update(leader.id, {
+      status: 'done',
+      workdir: wtPartialA.path,
+      worktree: wtPartialA.metadata,
+      integration: { branch: partialA, targetBranch: 'main', mode: 'fallback_dirty', pendingBranches: [partialA, wtPartialB.branch], note: 'partial test' }
+    })
+    const partialRes = await env.runner.mergeTaskToBase(leader.id)
+    const leaderAfterPartial = env.store.get(leader.id)
+    const peerAfterPartial = env.store.get(peerHolder.id)
+    check(partialRes.ok === false && partialRes.dirty === true, `14h A 归池后 B 报脏返回 ok:false,dirty:true（got=${JSON.stringify(partialRes)}）`)
+    check(leaderAfterPartial?.workdir === env.repo && !leaderAfterPartial?.worktree, `14h 部分失败路径仍重置源任务已归池的 workdir/worktree（workdir=${leaderAfterPartial?.workdir}）`)
+    check(peerAfterPartial?.workdir === env.repo && !peerAfterPartial?.worktree, `14h 部分失败路径仍重置共享持有者已归池的 workdir/worktree（workdir=${peerAfterPartial?.workdir}）`)
+    fs.rmSync(path.join(env.repo, 'partial-a.txt'), { force: true })
+    fs.rmSync(path.join(wtPartialB.path, 'partial-b-dirty.txt'), { force: true })
+
+    // 14i. 干净预检通过后、回收阶段真实 Promise 拒绝或失败（自有树 & 子单树双路径）：
+    //      均须由外层 .catch 结构化收口为 ok:false + fallback_dirty 并保留待处理来源，绝不抛未捕获异常或误标 merged_to_base
+    const reclaimThrowBundle = path.join(bundleDir, 'auto-merge-reclaim-throw.cjs')
+    await build({
+      entryPoints: [path.join(root, 'src/main/auto-merge.ts')],
+      outfile: reclaimThrowBundle,
+      bundle: true,
+      platform: 'node',
+      format: 'cjs',
+      target: 'node18',
+      external: ['electron'],
+      logLevel: 'silent',
+      plugins: [{
+        name: 'reclaim-reject-shim',
+        setup(b) {
+          b.onResolve({ filter: /^\.\/git$/ }, (args) => {
+            if (args.namespace === 'reclaim-shim') return { path: path.join(root, 'src/main/git.ts') }
+            if (args.importer.endsWith('auto-merge.ts')) return { path: 'reclaim-git-shim', namespace: 'reclaim-shim' }
+            return null
+          })
+          b.onLoad({ filter: /.*/, namespace: 'reclaim-shim' }, () => ({
+            contents: `
+              export * from './git';
+              import { reclaimWorktree as realReclaimWorktree } from './git';
+              export async function reclaimWorktree(wtDir, options) {
+                if (globalThis.__agentdeckRejectReclaimOnce) {
+                  globalThis.__agentdeckRejectReclaimOnce = false;
+                  throw new Error('injected reclaimWorktree outer rejection');
+                }
+                return realReclaimWorktree(wtDir, options);
+              }
+            `,
+            loader: 'js',
+            resolveDir: path.join(root, 'src/main')
+          }))
+        }
+      }]
+    })
+    const autoMergeRejectMod = await import(pathToFileURL(reclaimThrowBundle).href)
+
+    const recOwnBranch = `agentdeck/task-${leader.id}-reclaim-throw`
+    const seedOwn = path.join(env.tmpRoot, 'seed-reclaim-own')
+    gitRun(['worktree', 'add', '-b', recOwnBranch, seedOwn, 'main'], env.repo)
+    fs.writeFileSync(path.join(seedOwn, 'reclaim-own.txt'), 'own ok\n')
+    gitRun(['add', 'reclaim-own.txt'], seedOwn)
+    gitRun(['commit', '-qm', 'reclaim own'], seedOwn)
+    gitRun(['worktree', 'remove', '--force', seedOwn], env.repo)
+    const wtOwn = await gitMod.createWorktreeAtBranch(env.repo, `task-${leader.id}-reclaim-own`, recOwnBranch, leader.id)
+    check(!!wtOwn, '14i-own 创建自有托管集成树成功')
+    env.store.update(leader.id, {
+      status: 'done',
+      workdir: wtOwn.path,
+      worktree: wtOwn.metadata,
+      integration: { branch: recOwnBranch, targetBranch: 'main', mode: 'integration_branch', pendingBranches: [recOwnBranch], note: 'own reclaim throw test' }
+    })
+    globalThis.__agentdeckRejectReclaimOnce = true
+    let ownThrowRes
+    try {
+      ownThrowRes = await autoMergeRejectMod.mergeTaskIntegrationToBase(
+        {
+          store: env.store,
+          pushTask: () => {},
+          note: () => {}
+        },
+        leader.id
+      )
+    } finally {
+      globalThis.__agentdeckRejectReclaimOnce = false
+    }
+    const afterOwnThrow = env.store.get(leader.id)
+    check(
+      ownThrowRes?.ok === false
+      && ownThrowRes?.dirty === true
+      && String(ownThrowRes?.error ?? '').includes('injected reclaimWorktree outer rejection')
+      && afterOwnThrow?.gitOperation === undefined
+      && afterOwnThrow?.integration?.mode === 'fallback_dirty'
+      && afterOwnThrow?.integration?.pendingBranches?.includes(recOwnBranch),
+      `14i-own 自有树干净预检后 reclaimWorktree 直接拒绝必须由外层 .catch 转为结构化 fallback_dirty 且释放锁保留来源（res=${JSON.stringify(ownThrowRes)}, integ=${JSON.stringify(afterOwnThrow?.integration)}）`
+    )
+    fs.rmSync(path.join(env.repo, 'reclaim-own.txt'), { force: true })
+
+    // 14i-child：子单树预检时干净，释放会话回调期间产生未提交改动导致回收失败 → 必须返回 ok:false + fallback_dirty 保留分支
+    const recChild = env.store.create({ title: '子单回收失败', prompt: 'p', workdir: env.repo, backend: 'mock', agentId: 'w1', parentTaskId: leader.id })
+    const wtRecChild = await gitMod.createWorktree(env.repo, `child-${leader.id}-reclaim-dirty`, 'main', recChild.id)
+    check(!!wtRecChild, '14i-child 创建子单树成功')
+    fs.writeFileSync(path.join(wtRecChild.path, 'reclaim-child.txt'), 'child committed\n')
+    gitRun(['add', 'reclaim-child.txt'], wtRecChild.path)
+    gitRun(['commit', '-qm', 'reclaim child'], wtRecChild.path)
+    env.store.update(recChild.id, { status: 'done', workdir: wtRecChild.path, worktree: { ...wtRecChild.metadata, branch: wtRecChild.branch } })
+    env.store.update(leader.id, {
+      status: 'done',
+      workdir: env.repo,
+      worktree: undefined,
+      integration: { branch: wtRecChild.branch, targetBranch: 'main', mode: 'fallback_dirty', pendingBranches: [wtRecChild.branch], note: 'child reclaim dirty test' }
+    })
+    const childLateDirtyRes = await autoMergeMod.mergeTaskIntegrationToBase(
+      {
+        store: env.store,
+        pushTask: () => {},
+        note: () => {},
+        releaseWorktreeSessions: async (wd) => {
+          fs.writeFileSync(path.join(wd, 'late-uncommitted.txt'), 'dirty after preflight\n')
+          return true
+        }
+      },
+      leader.id
+    )
+    const afterChildLateDirty = env.store.get(leader.id)
+    check(
+      childLateDirtyRes.ok === false && childLateDirtyRes.dirty === true && afterChildLateDirty?.integration?.mode === 'fallback_dirty' && afterChildLateDirty?.integration?.pendingBranches?.includes(wtRecChild.branch),
+      `14i-child 子单树干净预检后回收变脏返回 fallback_dirty 且保留来源（res=${JSON.stringify(childLateDirtyRes)}, integ=${JSON.stringify(afterChildLateDirty?.integration)}）`
+    )
+    fs.rmSync(path.join(env.repo, 'reclaim-child.txt'), { force: true })
+    fs.rmSync(path.join(wtRecChild.path, 'late-uncommitted.txt'), { force: true })
+
     await env.runner.shutdown()
   }
 

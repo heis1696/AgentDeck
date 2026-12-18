@@ -564,7 +564,8 @@ export async function dispatchGitAgent(
   deps: GitAiDeps,
   input: GitDispatchAgentInput,
   readonlyRoot?: string,
-  shouldIsolate?: () => Promise<boolean>
+  shouldIsolate?: () => Promise<boolean>,
+  workspaceConflict = false
 ): Promise<GitUiResult<GitDispatchAgentData>> {
   let createdId = ''
   try {
@@ -590,7 +591,8 @@ export async function dispatchGitAgent(
     if (input.action === 'resolve-conflict') {
       const conflict = await readGit(deps, input.dir, ['diff', ...DIFF_FLAGS, '--name-only', '--diff-filter=U', '-z'], LIST_BUDGET)
       if (conflict.truncated) throw new GitAiError('git-failed', '冲突文件清单过长，无法完整派发')
-      const conflictFiles = conflict.stdout.split('\0').filter(Boolean)
+      const conflictFiles = workspaceConflict ? files : conflict.stdout.split('\0').filter(Boolean)
+      context.workspaceConflict = workspaceConflict
       if (!conflictFiles.length) throw new GitAiError('conflict', '当前没有未解决的冲突文件')
       context.quotedFiles = quoteGitPromptData(conflictFiles.map((file) => JSON.stringify(file)).join('\n'))
       const actualKind = await detectConflictKind(deps, input.dir)

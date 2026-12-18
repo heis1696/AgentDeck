@@ -697,6 +697,7 @@ export interface PendingFollowUp {
 }
 
 export interface Task {
+  privateCwd?: boolean
   id: string
   title: string
   prompt: string

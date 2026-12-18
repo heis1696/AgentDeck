@@ -85,6 +85,7 @@ export interface GitLastCommitInfo {
 }
 
 export interface GitBranchSummary {
+  sha?: string
   name: string
   current: boolean
   upstream?: string
@@ -188,6 +189,7 @@ export interface GitChangedFileSummary {
 }
 
 export interface GitIntegrationWorktreeItem {
+  matchesDelivery?: boolean
   kind: 'integration' | 'worktree'
   taskId: string
   issueId?: string
@@ -347,6 +349,8 @@ export interface GitSyncEphemeralCredential {
 }
 
 export interface GitSyncInput {
+  previewPush?: boolean
+  pushToken?: string
   dir: string
   op: 'fetch' | 'pull' | 'push'
   pullMode?: GitPullMode
@@ -367,6 +371,8 @@ export interface GitSyncInput {
 }
 
 export interface GitSyncData {
+  canAutoPull?: boolean
+  pushToken?: string
   op: 'fetch' | 'pull' | 'push'
   summary: string
   conflictFiles?: string[]
@@ -584,7 +590,7 @@ export type GitBranchOpInput =
   | { dir: string; op: 'checkout'; name: string; createLocal?: string; expectedHeadSha?: string; expectedBranch?: string }
   | { dir: string; op: 'rename'; name: string; newName: string; expectedHeadSha?: string; expectedBranch?: string }
   | { dir: string; op: 'delete'; name: string; force?: boolean; expectedHeadSha?: string; expectedBranch?: string }
-  | { dir: string; op: 'merge'; name: string; refKind?: 'local' | 'remote'; noFf?: boolean; expectedHeadSha?: string; expectedBranch?: string }
+  | { dir: string; op: 'merge'; name: string; refKind?: 'local' | 'remote'; noFf?: boolean; ffOnly?: boolean; expectedSourceSha?: string; expectedHeadSha?: string; expectedBranch?: string }
   | { dir: string; op: 'rebase'; name: string; refKind?: 'local' | 'remote'; expectedHeadSha?: string; expectedBranch?: string }
 
 export interface GitBranchOpData {

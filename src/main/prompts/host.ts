@@ -18,13 +18,14 @@ import {
 } from './delegation'
 
 export type HostRoleKind = 'leader' | 'worker' | 'solo' | 'office' | 'council' | 'consult'
-export type HostWorkspaceKind = 'isolated-worktree' | 'shared-readonly' | 'main-workspace' | 'non-git'
+export type HostWorkspaceKind = 'isolated-worktree' | 'shared-readonly' | 'main-workspace' | 'non-git' | 'no-workspace'
 
 export interface HostFramingInput {
   agent?: AgentLike
   team?: AgentLike[]
   roleKind: HostRoleKind
   workspaceKind: HostWorkspaceKind
+  readOnlyWorkspace?: boolean
   transport: 'mcp' | 'prompt'
   canHandoff?: boolean
   /** 接力后继棒（canHandoff 且有 continuesFrom）才暴露收官申报工具说明；首棒/子单/会议不暴露 */
@@ -85,18 +86,21 @@ function resolveConsultPeers(
   return resolveConsultTargets(agent, team, { subs, explicitOnly })
 }
 
-function workspaceContractText(kind: HostWorkspaceKind, autoMergeToBase = false): string {
+function workspaceContractText(kind: HostWorkspaceKind, autoMergeToBase = false, readOnly = false): string {
   switch (kind) {
     case 'isolated-worktree':
-      return '你运行在 AgentDeck 分配的独占 git worktree 中：你的文件改动由平台在终态自动提交并合入集成分支，不会直接改写用户主工作区；引用代码位置一律使用仓库相对路径。'
+      return '你运行在 AgentDeck 分配的独占 git worktree 中。平台在终态保存本地交付快照。未经用户明确授权，不要自行提交或推送。引用代码位置一律使用仓库相对路径。'
     case 'shared-readonly':
       return '你运行在共享只读协作工作区中：只做代码检索、审阅与汇报，不要修改、创建或删除文件，也不要执行会改变工作区或 Git 状态的操作。'
     case 'main-workspace':
       return autoMergeToBase
-        ? '你运行在任务指定的仓库工作区中；若派发写代码子单，平台会为队员创建独立隔离 worktree，并在你审核 pass 后立即将其改动合入当前工作分支（若主工作区脏或冲突则安全中止并降级保留分支），收尾时也会兜底合入未标 fail 的 done 子单。'
-        : '你运行在任务指定的仓库工作区中；若派发写代码子单，平台会为队员创建独立隔离 worktree，并在全部完成后合入集成分支。'
+        ? '队员在隔离 worktree 开发。审核 pass 或收尾兜底未标 fail 的 done 子单时，改动应用到当前工作分支的工作区，保持未暂存、未提交。存在其他改动或冲突时保留隔离成果。未经用户明确授权，不要提交或推送。'
+        : '队员在隔离 worktree 开发，全部完成后保存到本地集成分支。未经用户明确授权，不要提交或推送。'
     case 'non-git':
       return '当前工作目录不是 Git 仓库，任务直接在指定目录中执行。'
+    case 'no-workspace':
+      if (readOnly) return '本任务未分配本地工作区目录，仅限只读调研和汇报。严禁修改、创建或删除文件，严禁改变 Git 状态。'
+      return '本任务未分配本地工作区目录（无绑定项目或 Git 仓库）。请聚焦问答、调研、分析、方案设计或内容起草；不要把当前进程目录当作用户项目，也不要在未获明确绝对路径时随意扫描或修改本地文件。'
   }
 }
 
@@ -176,7 +180,7 @@ function buildLargeRepoHintSection(hint: LargeRepoHint, transport: 'mcp' | 'prom
 /** 无原生系统提示词的 MCP 后端首条消息所需的紧凑约束。 */
 export function buildFallbackMcpBrief(input: HostFramingInput): string {
   const { agent, team, roleKind, workspaceKind, workspaceKey, userRules = [] } = input
-  const sections = [`【AgentDeck 角色与工作区】\n${roleSummaryText(roleKind, agent)}\n${workspaceContractText(workspaceKind, input.autoMergeToBase)}`]
+  const sections = [`【AgentDeck 角色与工作区】\n${roleSummaryText(roleKind, agent)}\n${workspaceContractText(workspaceKind, input.autoMergeToBase, input.readOnlyWorkspace)}`]
   if (agent) {
     const persona = [agent.role ? `你的定位：${agent.role}` : '', agent.systemPrompt?.trim() || ''].filter(Boolean)
     if (persona.length) sections.push(`【你的身份】\n${persona.join('\n')}`)
@@ -212,10 +216,12 @@ export function buildHostFraming(input: HostFramingInput): string {
   const envLines = [
     '【运行环境：AgentDeck 本地多 Agent 协作派单平台】',
     '你当前不是在终端里与用户单机闲聊，而是运行在 AgentDeck 平台托管的一个独立任务（Task / Issue）中。',
-    '- 平台外层负责任务看板、隔离 worktree、跨后端队员调度、结果汇总回灌、分支集成与跨重启持久留痕。',
+    workspaceKind === 'no-workspace'
+      ? '- 平台外层负责任务看板、跨后端队员调度、结果汇总回灌与跨重启持久留痕。'
+      : '- 平台外层负责任务看板、隔离 worktree、跨后端队员调度、结果汇总回灌、分支集成与跨重启持久留痕。',
     '- 你的最终回复会作为本轮交付物进入 AgentDeck 看板与上游（用户或领队），结束回复即表示本轮交付完成。',
     `- 当前角色：${roleSummaryText(roleKind, agent)}`,
-    `- 工作区契约：${workspaceContractText(workspaceKind, autoMergeToBase)}`
+    `- 工作区契约：${workspaceContractText(workspaceKind, autoMergeToBase, input.readOnlyWorkspace)}`
   ]
   sections.push(envLines.join('\n'))
 
@@ -234,14 +240,19 @@ export function buildHostFraming(input: HostFramingInput): string {
     sections.push(userRulesSection)
   }
 
-  const isReadOnlyWorkspace = workspaceKind === 'shared-readonly'
+  const isReadOnlyWorkspace = input.readOnlyWorkspace || workspaceKind === 'shared-readonly'
+  const isNoWorkspace = workspaceKind === 'no-workspace'
   const boundaryLines = [
     '【原生能力与 AgentDeck 协作的分工】',
     isReadOnlyWorkspace
       ? '- 你所属 CLI 的只读类原生工具（读文件、代码搜索、只读 git 查询等）可全力用于检索与核实事实；严禁调用写文件、改配置或变更 Git 状态的命令/工具。'
-      : '- 你所属 CLI 自带的全部原生工具与内置子代理（本地文件读写、终端命令、检索工具、内置 subagent/Agent/Task 等）照常全力使用：适合在你自己的工作区内做代码探索、资料分析与单兵深挖。',
+      : isNoWorkspace
+        ? '- 你所属 CLI 自带的通用原生工具与内置子代理照常使用；由于本任务未分配工作区目录，默认不针对本地项目执行文件读写或 Git 操作（除非用户在提示词中明确指定路径）。'
+        : '- 你所属 CLI 自带的全部原生工具与内置子代理（本地文件读写、终端命令、检索工具、内置 subagent/Agent/Task 等）照常全力使用：适合在你自己的工作区内做代码探索、资料分析与单兵深挖。',
     ...(roleKind === 'leader'
-      ? ['- 涉及调用 AgentDeck 团队里的其他成员（不同模型/不同 CLI 后端、各自独立隔离 worktree、结果落入看板并经审核合入集成分支）时，使用 AgentDeck 协作通道，不要用内置子代理替代团队派单。']
+      ? [isNoWorkspace
+        ? '- 涉及调用 AgentDeck 团队里的其他成员（不同模型/不同 CLI 后端、结果落入看板并由你审核汇总）时，使用 AgentDeck 协作通道，不要用内置子代理替代团队派单。'
+        : '- 涉及调用 AgentDeck 团队里的其他成员（不同模型/不同 CLI 后端、各自独立隔离 worktree、结果落入看板并经审核合入集成分支）时，使用 AgentDeck 协作通道，不要用内置子代理替代团队派单。']
       : [])
   ]
   sections.push(boundaryLines.join('\n'))

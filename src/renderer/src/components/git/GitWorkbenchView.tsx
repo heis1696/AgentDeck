@@ -16,6 +16,7 @@ import { GitDismissDialog } from './GitDismissDialog'
 import { GitMultiRepoPane } from './GitMultiRepoPane'
 import { GitOutputDrawer } from './GitOutputDrawer'
 import { GitRepoSidebar, reviewKey, useRepoRefs } from './GitRepoSidebar'
+import { GitInputDialog } from './GitInputDialog'
 import { GitTooltip } from './GitTooltip'
 import { LogGraphPane } from './LogGraphPane'
 import { useGitMenu } from './GitContextMenu'
@@ -498,6 +499,7 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
     return ++stashPreviewSeq.current
   }
   const refs = useRepoRefs(api, status)
+  const [mergeTarget, setMergeTarget] = useState<{ status: GitWorkbenchStatus; sources: Map<string, string | undefined> }>()
   const sidebar = useSplitSize('sidebar')
   const upper = useSplitSize('upper')
   const [activeOp, setActiveOp] = useState<ActiveOperation | null>(null)
@@ -674,6 +676,7 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
     options?: SyncAuthOptions & {
       retry?: GitSyncInput
       label?: string
+      pushToken?: string
       expectedStatus?: GitWorkbenchStatus
       skipConfirm?: boolean
     }
@@ -697,6 +700,8 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
         pullMode: strategy
       }
       : { dir, op: 'pull', opId, ...writeGuard, pullMode: strategy }
+    const pullToken = options?.retry?.pushToken ?? options?.pushToken
+    if (pullToken) baseInput.pushToken = pullToken
     const input = buildSyncInput(baseInput, options)
     let conflictFound: { files?: string[]; kind?: GitConflictKind } | undefined
     const result = await run(() => api.sync(input), {
@@ -784,18 +789,31 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
       })
       return
     }
-    const allowAutoPull = options?.allowAutoPull !== false
+    let allowAutoPull = options?.allowAutoPull !== false && !retry
+    const snapshot = options?.expectedStatus ?? latestStatus.current
+    let pushToken = retry?.pushToken
+    if (op === 'push' && !pushToken) {
+      if (!snapshot) return
+      try {
+        const preview = await api.sync({ dir, op, previewPush: true, ...expectedRevision(snapshot) })
+        if (!preview.ok) return ui.toast.error(preview.error)
+        if (!mounted.current || !preview.data.pushToken) return
+        allowAutoPull = allowAutoPull && preview.data.canAutoPull === true
+        if (!await commands.confirm('确认推送？', preview.data.summary + (allowAutoPull ? '远端领先时会先拉取，更新后需再次确认推送。' : ''), '推送')) return
+        if (!mounted.current || !latestStatus.current || !sameRevision(snapshot, latestStatus.current)) return
+        pushToken = preview.data.pushToken
+      } catch (reason) { showError(reason); return }
+    }
     // 傻瓜式推送：已知远端领先时直接先拉取合并再推送，无需用户手动点 Fetch / Pull
     if (op === 'push' && !retry && allowAutoPull && (latestStatus.current?.behind ?? 0) > 0) {
       ui.toast.info('检测到远端有新提交，先自动拉取合并后再推送…')
-      const pulled = await pullAndMaybeResolve({ label: '远端有新提交，正在自动拉取合并…' })
+      const pulled = await pullAndMaybeResolve({ label: '远端有新提交，正在自动拉取合并…', pushToken, expectedStatus: snapshot })
       if (pulled !== 'ok' || !mounted.current) return
       const fresh = await readPushTarget()
       if (fresh) await sync('push', undefined, { ...options, allowAutoPull: false, expectedStatus: fresh })
       return
     }
     const opId = crypto.randomUUID()
-    const snapshot = options?.expectedStatus ?? latestStatus.current
     const writeGuard = op === 'fetch' || !snapshot ? {} : {
       expectedHeadSha: snapshot.headSha,
       expectedBranch: snapshot.detached ? '' : snapshot.branch
@@ -815,6 +833,7 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
         ...writeGuard,
         ...(op === 'push' ? { setUpstream: !snapshot?.upstream } : {})
       }
+    if (pushToken) baseInput.pushToken = pushToken
     const input = buildSyncInput(baseInput, options)
     const opLabel = op === 'fetch' ? '正在检查远端更新…' : '正在推送提交到远端…'
     let pushRejectedBehind = false
@@ -849,6 +868,8 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
       ui.toast.info('远端有新提交，正在自动拉取合并并重新推送…')
       const pulled = await pullAndMaybeResolve({
         label: '远端有新提交，正在自动拉取合并…',
+        pushToken,
+        expectedStatus: snapshot,
         allowInteractiveAuth: options?.allowInteractiveAuth,
         resetSystemCredential: options?.resetSystemCredential,
         authProviderHint: options?.authProviderHint,
@@ -1083,6 +1104,15 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
       </div>
       <div className="gw-sep" />
       <div className="gw-group gw-branch-tools">
+        <GitTooltip title="合并分支" desc="选择本地或远端跟踪分支，合并到当前分支">
+          <button className="gw-btn gw-btn-ghost" disabled={disabled || !status?.branch || status.detached || !!status.conflictKind} onClick={() => {
+            if (!status) return
+            const sources = new Map<string, string | undefined>()
+            for (const branch of refs.localBranches) if (branch.name !== status.branch && !/^agentdeck\//i.test(branch.name)) sources.set(`refs/heads/${branch.name}`, branch.sha)
+            for (const branch of refs.remoteBranches) if (!/^agentdeck\//i.test(branch.shortName)) sources.set(`refs/remotes/${branch.name}`, branch.sha)
+            setMergeTarget({ status, sources })
+          }}><GitMerge size={14} />合并</button>
+        </GitTooltip>
         <GitTooltip title="新建分支" desc="基于当前提交创建一个新的本地分支">
           <button className="gw-btn gw-btn-ghost" disabled={disabled} onClick={() => commands.createBranch()}>+ 新建分支</button>
         </GitTooltip>
@@ -1274,5 +1304,12 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
       onConfirm={cleanup => void handleDismissConfirm(cleanup)}
     />}
     {menu}{commands.dialog}
+    {mergeTarget && <GitInputDialog kind="merge" destination={mergeTarget.status.branch} sources={[...mergeTarget.sources.keys()]} onClose={() => setMergeTarget(undefined)} onSubmit={({ name: source, message }) => {
+      setMergeTarget(undefined)
+      const refKind = source.startsWith('refs/heads/') ? 'local' : 'remote'
+      const name = source.replace(/^refs\/(heads|remotes)\//, '')
+      const target = mergeTarget.status
+      void run(() => api.branchOp({ dir: target.dir, ...expectedRevision(target), op: 'merge', name, refKind, expectedSourceSha: mergeTarget.sources.get(source), noFf: message === 'no-ff', ffOnly: !message }), { label: `正在合并分支 ${name}…`, expectedStatus: target })
+    }} />}
   </div>
 }

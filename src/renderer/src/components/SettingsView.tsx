@@ -482,7 +482,7 @@ function AdvancedSection() {
             checked={settings.autoMergeToBase !== false}
             onChange={(e) => save({ autoMergeToBase: e.target.checked })}
           />
-          <span>队员审核 pass 后自动合入当前分支（默认开启；收尾兜底未标 fail 的 done 子单；关闭时仅合入隔离集成分支）</span>
+          <span>审核通过后自动应用到工作区（未暂存、未提交）。收尾时也应用未标为 fail 的已完成子单。关闭后仅保存在隔离集成分支。</span>
         </label>
         <div className="field">
           <span className="field-label" id={consultModeLabelId}>1v1 专项咨询触发模式</span>

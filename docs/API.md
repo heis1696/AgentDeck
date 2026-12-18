@@ -609,7 +609,8 @@ const scoped = bindTurn(events, turn)
   ├─ 领队对报告里每个 done 单输出 <review> 审核结论
   │      pass → 看板归档 done / fail → blocked / 无结论 → 不动状态留人工审核
   └─ 领队继续输出 → 再解析（单领队最多 6 轮，全链共享 8 轮预算）
-结束 → 子任务分支 commitAll + 依序 merge 进 agentdeck/task-<领队id> 集成分支
+默认 → 审核 pass 与收尾交付应用到工作区，保留业务分支 HEAD 和用户暂存区，冲突保留来源
+关闭 autoMergeToBase → 子任务分支 commitAll + 依序 merge 进 agentdeck/task-<领队id> 集成分支
        （只计集成分支 HEAD 真实前进，Already-up-to-date 不计入；本轮无净新增时省略
          证据键，上一轮 gitDiff/gitStat/gitSnapshot 保留——finalizer 跨轮保留同样直接
          观测集成分支 HEAD 与快照记录的采集时点 headSha 一致才重盖时间戳，部分失败

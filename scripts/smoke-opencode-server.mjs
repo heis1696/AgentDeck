@@ -47,6 +47,13 @@ const fakeFetch = async (input, init = {}) => {
 }
 
 const backend = createOpencodeServerBackend({ baseUrl: 'http://fake', fetch: fakeFetch })
+const unicodeDir = 'D:/用户/任务 %20'
+const unicodeClient = new OpencodeServerClient({ baseUrl: 'http://fake', directory: unicodeDir, fetch: async (url, init) => {
+  assert.equal(decodeURIComponent(init.headers.get('x-opencode-directory')), unicodeDir)
+  assert.equal(new URL(url).searchParams.get('directory'), unicodeDir)
+  return new Response('true')
+} })
+await unicodeClient.summarize('ses-unicode', unicodeDir, 'provider/model')
 let versionRejected = false
 try {
   await createOpencodeServerBackend({ baseUrl: 'http://fake', fetch: async () => new Response(JSON.stringify({ version: '2.0.0' })) }).start({ prompt: 'x', workdir: 'D:/smoke', mode: 'build', events: { onEvent: () => {}, onTurnEnd: () => {} } })
@@ -55,7 +62,7 @@ if (!versionRejected) throw new Error('incompatible server version did not fail 
 const events = []
 let ended
 const session = await backend.start({
-  prompt: 'hello', workdir: 'D:/smoke', mode: 'build',
+  prompt: 'hello', workdir: unicodeDir, mode: 'build',
   events: {
     onEvent: (event) => events.push(event),
     onPermission: async () => ({ decision: 'allow' }),

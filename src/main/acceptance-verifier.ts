@@ -31,12 +31,16 @@ export function isInsidePathKey(target: string, root: string): boolean {
  */
 export function verifyAcceptance(goal: Goal, task: Task): GoalAcceptanceVerifierResult {
   const criteria = goal.acceptanceCriteria ?? []
-  const root = task.workdir || goal.workdir || process.cwd()
+  const root = (task.workdir || goal.workdir || '').trim()
   const evidence: GoalAcceptanceEvidence[] = []
   for (const criterion of criteria) {
     const fileMatch = criterion.text.match(/^\s*(?:file|path)\s+exists\s*:\s*(.+?)\s*$/i)
     const diffMatch = criterion.text.match(/^\s*git\s+diff\s+contains\s*:\s*(.+?)\s*$/i)
     if (fileMatch) {
+      if (!root) {
+        evidence.push({ criterionId: criterion.id, passed: false, evidence: `no workspace configured for file check: ${fileMatch[1].trim()}` })
+        continue
+      }
       const target = path.resolve(root, fileMatch[1].trim())
       const inside = isInsidePathKey(target, root)
       const passed = inside && fs.existsSync(target)

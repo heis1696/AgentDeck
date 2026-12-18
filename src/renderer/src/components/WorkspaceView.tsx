@@ -49,12 +49,17 @@ function lines(text: string): string[] {
   return text.split('\n').map((line) => line.trim()).filter(Boolean)
 }
 
-// 快捷示例：点击填入输入框（不直接发送），按类型切换
+// 快捷示例：点击填入输入框（不直接发送），按类型切换；未绑定工作区时换用通用示例
 const SUGGESTIONS: Record<IssueKind, string[]> = {
   task: ['审查当前仓库的代码结构，给出重构建议', '给这个项目补一份 README', '找出现有的潜在 bug 并修复'],
   goal: ['把 docs/ 下的 API 文档全部对齐当前代码', '持续修复 CI 失败用例直到全绿', '把核心模块的测试覆盖率提到 80%'],
   meeting: ['评审本迭代的技术方案取舍', '复盘上一轮迭代的阻塞与流程问题', '评审搜索排序方案的技术选型']
 }
+const NO_WORKSPACE_TASK_SUGGESTIONS = [
+  '梳理并对比某个技术方案的优缺点与取舍',
+  '帮我起草一份需求规格或接口设计文档',
+  '把下面这段零散想法整理成可执行的行动清单'
+]
 
 const COMPOSER_LABEL: Record<IssueKind, string> = {
   task: '描述目标、约束和验收标准',
@@ -97,7 +102,8 @@ export function WorkspaceView({
 }) {
   const [kind, setKind] = useState<IssueKind>(draft.kind)
   const [prompt, setPrompt] = useState(draft.prompt)
-  const [workdir, setWorkdir] = useState(workspaceDir || draft.workdir)
+  const [workdir, setWorkdir] = useState(workspaceDir)
+  const prevWorkspaceDirRef = useRef(workspaceDir)
   const [agentId, setAgentId] = useState(draft.agentId)
   const [handoff, setHandoff] = useState(draft.handoff)
   const [handoffOpen, setHandoffOpen] = useState(false)
@@ -212,7 +218,12 @@ export function WorkspaceView({
   useEffect(() => { draft.kind = kind }, [kind])
   useEffect(() => { draft.prompt = prompt }, [prompt])
   useEffect(() => { draft.workdir = workdir }, [workdir])
-  useEffect(() => { if (workspaceDir && workspaceDir !== workdir) setWorkdir(workspaceDir) }, [workspaceDir])
+  useEffect(() => {
+    if (prevWorkspaceDirRef.current !== workspaceDir) {
+      prevWorkspaceDirRef.current = workspaceDir
+      setWorkdir(workspaceDir)
+    }
+  }, [workspaceDir])
   useEffect(() => {
     const dir = workdir.trim()
     let alive = true
@@ -379,6 +390,8 @@ export function WorkspaceView({
   }
 
   const canSubmit = !!prompt.trim() && kindValid && !busy
+  const hasWorkdir = Boolean(workdir.trim())
+  const activeSuggestions = kind === 'task' && !hasWorkdir ? NO_WORKSPACE_TASK_SUGGESTIONS : SUGGESTIONS[kind]
   const selectedAgent = availableAgents.find((a) => a.id === agentId)
   const isLeader = !!selectedAgent?.subordinates?.length && selectedAgent.backend !== 'dsh'
   /** 队长下拉排除另外两个角色已选的人，从源头杜绝重复 */
@@ -526,7 +539,7 @@ export function WorkspaceView({
             {fileMenuOpen && fileMenuItems.length === 0 && <div className="file-menu-empty hint" aria-hidden="true">工作区没有匹配的条目</div>}
             {!prompt.trim() && (
               <div className="suggest-row qc-suggest-row">
-                {SUGGESTIONS[kind].map((sg) => (
+                {activeSuggestions.map((sg) => (
                   <button key={sg} type="button" className="suggest-chip" onClick={() => { setPrompt(sg); promptRef.current?.focus() }}>
                     {sg}
                   </button>
@@ -626,6 +639,7 @@ export function WorkspaceView({
                 将唤醒 <b>{selectedAgent.name}</b>（{selectedAgent.role || selectedAgent.backend}
                 {isLeader ? ` · 可派工 ${selectedAgent.subordinates?.length} 名队员` : ''}
                 {selectedAgent.thinking === 'auto' && selectedAgent.backend !== 'opencode' ? ' · 动态思考' : ''}
+                {!hasWorkdir ? ' · 不分配工作区' : ''}
                 {handoff.trim() ? ' · 含交接备注' : ''}）
               </span>
             </p>
@@ -636,7 +650,7 @@ export function WorkspaceView({
           <div className="qc-foot-hint">
             <kbd>Enter</kbd><span>发送</span>
             <kbd>Shift+Enter</kbd><span>换行</span>
-            <kbd>@</kbd><span>文件</span>
+            {hasWorkdir && <><kbd>@</kbd><span>文件</span></>}
           </div>
           <div className="workspace-row workspace-actions qc-actions">
             <button
@@ -670,7 +684,7 @@ export function WorkspaceView({
           ))}
         </div>
         <div className="suggest-row">
-          {SUGGESTIONS[kind].map((sg) => (
+          {activeSuggestions.map((sg) => (
             <button key={sg} className="suggest-chip" onClick={() => { setPrompt(sg); promptRef.current?.focus() }}>
               {sg}
             </button>
@@ -780,6 +794,7 @@ export function WorkspaceView({
             <Zap size={13} aria-hidden="true" /> 将唤醒：<b>{selectedAgent.name}</b>（{selectedAgent.role || selectedAgent.backend}
             {isLeader ? ` · 领队，可自行派工给 ${selectedAgent.subordinates?.length} 名队员` : ''}
             {selectedAgent.thinking === 'auto' && selectedAgent.backend !== 'opencode' ? ' · 动态思考' : ''}
+            {!hasWorkdir ? ' · 不分配工作区' : ''}
             {handoff.trim() ? ' · 含交接备注' : ''}）
           </p>
         )}

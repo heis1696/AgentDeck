@@ -72,7 +72,7 @@ export function IntegrationReviewPane({ status, actions, item, items, checking, 
   const { branch, sourceSha, targetSha, targetBranch, taskId, needsMerge, aheadCount } = item
   const archived = isArchivedIntegrationItem(item)
   const archiveMeta = archived ? getArchiveMeta(item) : undefined
-  const dirty = mainDirty || failure?.code === 'dirty-worktree'
+  const dirty = (mainDirty && !item.matchesDelivery) || failure?.code === 'dirty-worktree'
   const conflicts = failure?.conflictFiles ?? item.preflightConflicts ?? []
   const predicted = !archived && (item.preflight === 'conflict' || failure?.code === 'conflict')
   const identical = !archived && item.preflight === 'identical'
@@ -116,7 +116,7 @@ export function IntegrationReviewPane({ status, actions, item, items, checking, 
   async function merge(keep: boolean) {
     if (disabled) return
     const strategy = keep ? '若发生冲突，将在主工作区保留冲突现场并派发给 Agent。' : '若发生冲突，将中止合入。'
-    const evidence = identical ? '预检显示内容相同，但目标尚未包含源提交。继续将执行常规 Git 合入，记录提交历史。' : ''
+    const evidence = '仅写入工作区，不暂存、不提交，不引入源分支提交历史。'
     if (!await actions.confirm(keep ? '合入并派发冲突处理？' : '合入任务分支？',
       [`${branch} (${sourceSha.slice(0, 8)}) → ${targetBranch} (${targetSha.slice(0, 8)})`, `${aheadCount} 个源分支独有提交。${evidence}`, strategy].join('\n'), keep ? '合入并派发' : '确认合入')) return
     const data = await run(() => api.mergeIntegration({ taskId, expectedSourceSha: sourceSha, expectedTargetSha: targetSha,
@@ -163,7 +163,7 @@ export function IntegrationReviewPane({ status, actions, item, items, checking, 
           清理分支与工作树
         </button>
       )}
-      {!archived && needsMerge && <button className="gw-btn gw-btn-primary" title={reason || '确认后执行常规合入，冲突时中止'} disabled={disabled} onClick={() => void merge(false)}><GitMerge size={14} />合入当前分支</button>}
+      {!archived && needsMerge && <button className="gw-btn gw-btn-primary" title={reason || '仅写入工作区，不提交，冲突时中止'} disabled={disabled} onClick={() => void merge(false)}><GitMerge size={14} />应用到工作区</button>}
     </div>
     <div className="gw-row gw-wrap gw-review-route">
       <code title={sourceSha}>{branch || '分离 HEAD'} <small>{sourceSha.slice(0, 8) || '缺失'}</small></code>

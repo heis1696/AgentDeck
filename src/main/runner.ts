@@ -1,6 +1,7 @@
 // 任务运行器：队列 + 生命周期 + 事件管道
 // 状态机：queued → running → done | failed | cancelled
 import { extractProtocolAction, FEEDBACK_BOUNDARY_EVENT_TYPE, isThinkingLevel, MAX_PENDING_FOLLOWUPS, MAX_PENDING_FOLLOWUP_CONTENT, PROTOCOL_ACTION_EVENT_TYPE, type ContextCompactResult, type ContextUsagePatch, type ExecutionOwner, type FeedbackBoundaryChannel, type PendingFollowUp, type ProtocolActionData, type Task, type TaskEvent, type TaskSuspendedReason, type TaskSuspendedState, type ThinkingLevel, type ThinkingSource } from '../shared/types'
+import path from 'node:path'
 import { mergeContextUsage, sameContextUsage } from '../shared/context-usage'
 import { isSystemAgent, nextEscalatedThinkingLevel, type TriageAssessInput, type TriageAssessResult } from '../shared/triage'
 import { deriveWorkspaceKeySync, isSubordinateActiveForLeader } from '../shared/team-evolution'
@@ -38,7 +39,7 @@ import type { ConsultService } from './consult-service'
 import { mergeIssueBorrowedSubordinates, resolveBorrowableAgents, type BorrowService } from './borrow-service'
 import { isOfficeTask } from './agent-sessions'
 import { findHandoffSuccessor, prepareManualTaskStart, repeatsHandoffPhase } from './handoff'
-import { branchExists, branchHead, commitAllDetailed, createWorktreeAtBranch, inspectLargeRepoHint, reclaimWorktree, reopenWorktreeForBranch, reportCopyRelPath, resolveRepositoryRoot, sameWorktreePath, writeReportCopy, type GitRepositoryProbeResult, type LargeRepoHint } from './git'
+import { branchHead, commitAllDetailed, createWorktreeAtBranch, getResumableIntegrationBranch, inspectLargeRepoHint, isBranchCheckedOut, isIntegrationBranch, probeBranchExists, probeCurrentBranch, reclaimWorktree, reopenWorktreeForBranch, reportCopyRelPath, resolveRepositoryRoot, sameWorktreePath, verifyManagedIntegrationWorktreeSync, writeReportCopy, type GitRepositoryProbeResult, type LargeRepoHint } from './git'
 import { capFamilyNotesDelta, countCodepoints } from './execution/feedback-budget'
 import {
   buildFeedbackCopyMarkdown,
@@ -650,7 +651,7 @@ export class TaskRunner {
       this.kernel.dropLaunchHandleIfStale(task.id)
     })
     this.scheduler = new Scheduler(
-      () => this.store.list().filter((task) => this.meetingGuardAllows(task)),
+      () => this.shuttingDown ? [] : this.store.list().filter((task) => this.meetingGuardAllows(task)),
       () => ({ concurrency: this.opts().concurrency, workerConcurrency: this.opts().workerConcurrency }),
       (taskId) => this.trackMap(this.activeRunsMap, taskId, this.run(taskId).catch((error) => {
         console.error('[Scheduler] Task launch failed', error)
@@ -1825,13 +1826,16 @@ export class TaskRunner {
           : isWorker
             ? 'worker'
             : 'solo'
-    const workspaceKind: HostWorkspaceKind = (isCouncil || isConsult || isBorrowReadonly || me?.sharedWorkspace || isInvestigation)
-      ? 'shared-readonly'
-      : task.worktree
-        ? 'isolated-worktree'
-        : task.unavailableReason?.includes('not a Git')
-          ? 'non-git'
-          : 'main-workspace'
+    const readOnlyWorkspace = Boolean(isCouncil || isConsult || isBorrowReadonly || me?.sharedWorkspace || isInvestigation)
+    const workspaceKind: HostWorkspaceKind = !task.workdir?.trim()
+      ? 'no-workspace'
+      : readOnlyWorkspace
+        ? 'shared-readonly'
+        : task.worktree
+          ? 'isolated-worktree'
+          : task.unavailableReason?.includes('not a Git')
+            ? 'non-git'
+            : 'main-workspace'
     const framingAgent: AgentLike | undefined = isCouncil
       ? {
           id: task.council!.memberId,
@@ -1859,7 +1863,7 @@ export class TaskRunner {
       : []
     const canBorrow = !!this.borrowService && !isWorker && !office && !isCouncil && !isConsult && (roleKind === 'leader' || roleKind === 'solo') && task.backend !== 'dsh' && this.opts().borrowEnabled !== false && (this.opts().maxBorrowsPerTask ?? DEFAULT_MAX_BORROWS_PER_TASK) > 0 && (borrowable.length > 0 || issueMembers.length > 0)
     const activeRules = (this.taskWorkspaceRules.get(task.id) ?? []).filter((r) => ruleMatchesRole(r.target, roleKind))
-    return { me, framingAgent, team, isCouncil, isConsult, office, isWorker, isInvestigation, isLeader, roleKind, workspaceKind, workspaceKey, consultEnabled, canConsult, hasInvestigation, explicitConsultantsOnly, canConveneCouncil, borrowable, issueMembers, canBorrow, activeRules, transport, sysMode, subs, extraSubs, peers, canHandoff, canConcludeRelay, familyNotePermission, parents, maxRounds, maxTotalRounds, maxDepth }
+    return { me, framingAgent, team, isCouncil, isConsult, office, isWorker, isInvestigation, isLeader, roleKind, workspaceKind, readOnlyWorkspace, workspaceKey, consultEnabled, canConsult, hasInvestigation, explicitConsultantsOnly, canConveneCouncil, borrowable, issueMembers, canBorrow, activeRules, transport, sysMode, subs, extraSubs, peers, canHandoff, canConcludeRelay, familyNotePermission, parents, maxRounds, maxTotalRounds, maxDepth }
   }
 
   /**
@@ -1943,7 +1947,7 @@ export class TaskRunner {
       runState,
       transport,
       workdir: task?.workdir,
-      readOnlyWorkspace: host?.workspaceKind === 'shared-readonly',
+      readOnlyWorkspace: !!host?.readOnlyWorkspace,
       isStillActive: () => this.isCurrentRun(claim),
       persistReportCopy: (input) => this.persistFeedbackCopy(input),
       peekFamilyNotesDelta: () => this.peekFamilyNotesDelta(taskId),
@@ -1984,6 +1988,7 @@ export class TaskRunner {
       team: ctx.team,
       roleKind: ctx.roleKind,
       workspaceKind: ctx.workspaceKind,
+      readOnlyWorkspace: ctx.readOnlyWorkspace,
       transport: ctx.transport,
       canHandoff: ctx.canHandoff,
       canConcludeRelay: ctx.canConcludeRelay,
@@ -2114,6 +2119,7 @@ export class TaskRunner {
           team: live.host.team,
           roleKind: live.host.roleKind,
           workspaceKind: live.host.workspaceKind,
+          readOnlyWorkspace: live.host.readOnlyWorkspace,
           transport: 'mcp',
           canHandoff: live.host.canHandoff,
           canConcludeRelay: live.host.canConcludeRelay,
@@ -2143,7 +2149,7 @@ export class TaskRunner {
             taskId,
             title: '',
             roleKind: 'solo',
-            workspaceKind: 'main-workspace',
+            workspaceKind: 'no-workspace',
             workdir: '',
             subordinates: [],
             consultPeers: [],
@@ -2191,6 +2197,7 @@ export class TaskRunner {
             }
           } : {}),
           workspaceKind: host.workspaceKind,
+          readOnlyWorkspace: host.readOnlyWorkspace,
           workdir: current.workdir,
           subordinates: host.subs,
           consultPeers: host.peers,
@@ -2787,7 +2794,7 @@ export class TaskRunner {
           remove: (noteId) => runFamilyNoteMutation('remove', noteId, undefined)
         }
       } : {}),
-      ...(this.getSharedDir ? {
+      ...(this.getSharedDir && Boolean(this.store.get(taskId)?.workdir?.trim()) ? {
         workspaceMemory: {
           getIndex: async () => {
             const live = getLiveContext()
@@ -4081,8 +4088,10 @@ export class TaskRunner {
         const latest = this.store.get(child.id) ?? child
         let mergeNote = ''
         if (latest.status === 'done' && latest.worktree) {
-          await commitAllDetailed(latest.worktree.path, `agentdeck: borrow ${item.targetName}: ${latest.title.slice(0, 60)}`).catch(() => {})
-          if (tracker) {
+          const landed = await commitAllDetailed(latest.worktree.path, latest.id, latest.worktree).catch(error => ({ failed: true, reason: String(error) }))
+          if (landed.failed) {
+            mergeNote = `\n\n> 隔离工作树落盘失败，已保留现场。${landed.reason}`
+          } else if (tracker) {
             const mergeRes = await mergeChildToBase(this.autoMergePorts(), tracker, {
               leaderTaskId: taskId,
               childId: latest.id,
@@ -4092,8 +4101,10 @@ export class TaskRunner {
               isActive: () => this.isCurrentRun(claim)
             }).catch(() => null)
             if (mergeRes?.status === 'merged') {
-              mergeNote = `\n\n> 改动已自动合入当前分支 ${mergeRes.targetBranch ?? ''}。`
-            } else if (mergeRes?.status === 'fallback_conflict' || mergeRes?.status === 'fallback_dirty') {
+              mergeNote = `\n\n> 改动已应用到 ${mergeRes.targetBranch ?? ''} 工作区，未提交。`
+            } else if (!mergeRes || mergeRes.status === 'failed') {
+              mergeNote = `\n\n> 应用失败，已保留来源。${mergeRes?.message || '请检查工作树状态'}`
+            } else if (mergeRes.status === 'fallback_conflict' || mergeRes.status === 'fallback_dirty') {
               mergeNote = `\n\n> 子分支 \`${latest.worktree.branch}\` 已保留（未自动合入主分支：${mergeRes.status}）。`
             }
           } else {
@@ -4534,7 +4545,7 @@ export class TaskRunner {
           () => backend.start({
             idleTimeoutMs: this.backendIdleBudgetMs(taskId),
             prompt,
-            workdir: task.workdir,
+            workdir: this.store.backendCwd(task, backend.resumeRequiresSameCwd),
             mode: this.opts().mode,
             model: task.council?.model ?? me?.model,
             thinking: effectiveThinking,
@@ -4992,6 +5003,7 @@ export class TaskRunner {
         const brief = buildFallbackMcpBrief({
           agent: hostCtx.framingAgent, team, roleKind: hostCtx.roleKind,
           workspaceKind: hostCtx.workspaceKind, transport: 'mcp', workspaceKey: hostCtx.workspaceKey,
+          readOnlyWorkspace: hostCtx.readOnlyWorkspace,
           canReadParentTask: !!hostCtx.parents,
           hasWorkspaceMemory: !!this.getSharedDir && !!task.workdir.trim(), userRules: hostCtx.activeRules,
           hasInvestigation: hostCtx.hasInvestigation,
@@ -5006,6 +5018,7 @@ export class TaskRunner {
           team,
           roleKind: hostCtx.roleKind,
           workspaceKind: hostCtx.workspaceKind,
+          readOnlyWorkspace: hostCtx.readOnlyWorkspace,
           transport: 'prompt',
           canHandoff: hostCtx.canHandoff,
           canConcludeRelay: hostCtx.canConcludeRelay,
@@ -5175,12 +5188,39 @@ export class TaskRunner {
         }
       },
       start: async (ctx) => {
-        const effectiveThinking = state.resolvedThinking ?? resolveStaticThinking(this.store.get(taskId) ?? task, me)
+        let launchTask = this.store.get(taskId) ?? task
+        let effectiveNativeSystemPrompt = nativeSystemPrompt
+        const needsBaselineCheck = Boolean(
+          getResumableIntegrationBranch(launchTask.integration)
+          || (launchTask.worktree && isIntegrationBranch(launchTask.worktree.branch))
+        )
+        if (needsBaselineCheck && !launchTask.council && !isOfficeTask(launchTask)) {
+          const baseline = await this.ensureTaskIntegrationBaseline(taskId, launchTask, claim)
+          if (!baseline.ok) {
+            if (baseline.staleRun || !this.isCurrentRun(claim)) {
+              state.benign = true
+              ctx.interrupted = { reason: baseline.error }
+              return
+            }
+            throw new Error(baseline.error)
+          }
+          launchTask = baseline.task
+          if (baseline.materialized) {
+            if (this.getSharedDir) await this.refreshTaskWorkspaceContext(taskId, launchTask.workdir)
+            if (!this.isCurrentRun(claim)) {
+              state.benign = true
+              ctx.interrupted = { reason: '集成分支就绪后执行已换手' }
+              return
+            }
+            effectiveNativeSystemPrompt = this.buildNativeSystemPrompt(launchTask, backend)
+          }
+        }
+        const effectiveThinking = state.resolvedThinking ?? resolveStaticThinking(launchTask, me)
         // 非 MCP 后端零额外 microtask 让出，保持 claimRun 后立即同步进入 backend.start
         const mcpEndpoint = hostCtx.transport === 'mcp'
           ? await this.prepareMcpEndpoint(taskId, claim, backend, 'new')
           : undefined
-        const extraMcpServers = this.resolveSessionExtraMcp(taskId, task, me, backend, runCondition(claim), true)
+        const extraMcpServers = this.resolveSessionExtraMcp(taskId, launchTask, me, backend, runCondition(claim), true)
         // 带 sessionId 的自动重试：仅当上一轮已有真实模型输出/工具进展时才改发精简续跑指令，
         // 若零进展即失败（如首调即 429）仍发完整 prompt 确保任务指令不丢失。
         const isResumingRetry = !!task.sessionId && (task.attempt ?? 0) >= 1 && backend.supportsResume
@@ -5214,13 +5254,13 @@ export class TaskRunner {
             () => backend.start({
               idleTimeoutMs: this.backendIdleBudgetMs(taskId),
               prompt: promptText,
-              workdir: task.workdir,
+              workdir: this.store.backendCwd(launchTask, backend.resumeRequiresSameCwd),
               mode: this.opts().mode,
               model: task.council?.model ?? me?.model,
               thinking: effectiveThinking,
               thinkingProtocol: me?.thinkingProtocol,
               connection: this.resolveConnection(task.agentId, task.council ? { model: task.council.model, presetId: task.council.presetId } : undefined),
-              ...(nativeSystemPrompt ? { systemPrompt: nativeSystemPrompt } : {}),
+              ...(effectiveNativeSystemPrompt ? { systemPrompt: effectiveNativeSystemPrompt } : {}),
               ...(mcpEndpoint ? { mcpEndpoint } : {}),
               ...(extraMcpServers ? { extraMcpServers } : {}),
               taskId,
@@ -5279,7 +5319,7 @@ export class TaskRunner {
           throw new Error('会话绑定失败：执行归属已变化')
         }
         // 会话安装唯一入口（六步序列；I1.1：持久绑定成功后才允许进内存表）
-        this.kernel.installSession({ taskId, session, router, generation: runGen, workdir: task.workdir })
+        this.kernel.installSession({ taskId, session, router, generation: runGen, workdir: launchTask.workdir })
         state.session = session
       },
       runTurn: async (ctx) => {
@@ -5468,6 +5508,152 @@ export class TaskRunner {
   private notifyFailure(taskId: string, snapshot: Task, msg: string) {
     if (this.store.get(taskId)?.status === 'cancelled') return
     this.notify(snapshot, '失败', msg)
+  }
+
+  /** 首回合启动与追问共用的集成基线核验/按需物化守卫：
+   *  1. 若任务仍挂着已归池/被复用/丢失的托管集成 worktree，先安全回退到 repoDir 并摘除陈旧引用；
+   *  2. 若存在活跃的独立集成分支（含接力继承与大仓延迟检出），区分「当前目录已检出目标分支」「可安全物化」「被占用或无法核验」；
+   *     最后一种 fail-closed 明确报错，阻止在错误基线（如 main）上静默继续执行。 */
+  private async ensureTaskIntegrationBaseline(
+    taskId: string,
+    initialTask: Task,
+    claim: RunClaim
+  ): Promise<{ ok: true; task: Task; materialized: boolean } | { ok: false; error: string; staleRun?: boolean }> {
+    let activeTask = initialTask
+    let materialized = false
+
+    if (
+      activeTask.worktree
+      && isIntegrationBranch(activeTask.worktree.branch)
+      && sameWorktreePath(activeTask.workdir, activeTask.worktree.path)
+      && activeTask.worktree.repoDir
+      && !verifyManagedIntegrationWorktreeSync(activeTask.worktree)
+    ) {
+      const recovered = this.store.updateIf(taskId, runCondition(claim), {
+        workdir: activeTask.worktree.repoDir,
+        worktree: undefined
+      })
+      if (!this.isCurrentRun(claim)) return { ok: false, error: '回合已失效', staleRun: true }
+      if (recovered) {
+        activeTask = recovered
+        materialized = true
+        this.pushTask(taskId)
+      }
+    }
+
+    const integrationBranch = getResumableIntegrationBranch(activeTask.integration)
+    if (!integrationBranch || activeTask.council || isOfficeTask(activeTask)) {
+      return { ok: true, task: activeTask, materialized }
+    }
+
+    const worktreeAligned = Boolean(
+      activeTask.worktree
+      && activeTask.worktree.branch === integrationBranch
+      && fs.existsSync(activeTask.worktree.path)
+      && sameWorktreePath(activeTask.workdir, activeTask.worktree.path)
+    )
+    if (worktreeAligned) {
+      return { ok: true, task: activeTask, materialized }
+    }
+
+    if (activeTask.workdir && fs.existsSync(activeTask.workdir)) {
+      const cur = await probeCurrentBranch(activeTask.workdir)
+      if (!this.isCurrentRun(claim)) return { ok: false, error: '回合已失效', staleRun: true }
+      if (cur.ok && cur.branch === integrationBranch) {
+        return { ok: true, task: activeTask, materialized }
+      }
+    }
+
+    const repoDir = activeTask.worktree?.repoDir || (await resolveRepositoryRoot(activeTask.workdir))
+    if (!this.isCurrentRun(claim)) return { ok: false, error: '回合已失效', staleRun: true }
+    if (!repoDir) {
+      return { ok: false, error: `无法定位集成分支 ${integrationBranch} 所属仓库，已阻止在错误基线上执行` }
+    }
+    const branchProbe = await probeBranchExists(repoDir, integrationBranch)
+    if (!this.isCurrentRun(claim)) return { ok: false, error: '回合已失效', staleRun: true }
+    if (!branchProbe.ok) {
+      return { ok: false, error: `无法核验集成分支 ${integrationBranch} 是否存在（${branchProbe.reason}），已阻止在错误基线上执行，请重试` }
+    }
+    if (!branchProbe.exists) {
+      return { ok: true, task: activeTask, materialized }
+    }
+    if (!this.isCurrentRun(claim)) return { ok: false, error: '回合已失效', staleRun: true }
+
+    const checked = await isBranchCheckedOut(repoDir, integrationBranch)
+    if (!this.isCurrentRun(claim)) return { ok: false, error: '回合已失效', staleRun: true }
+    if (!checked.ok) {
+      return { ok: false, error: `无法核验集成分支 ${integrationBranch} 的检出状态，已阻止在错误基线上执行，请重试` }
+    }
+    if (checked.checkedOut) {
+      return { ok: false, error: `集成分支 ${integrationBranch} 正被其他工作树占用，已阻止在错误基线上执行；请先释放占用工作树后再重试` }
+    }
+
+    const wt = await createWorktreeAtBranch(repoDir, `task-${taskId}-integrated`, integrationBranch, taskId, {
+      allowPoolReuse: true,
+      monitor: {
+        manager: this.monitorManager,
+        identity: { taskId, runId: claim.runId },
+        targetId: `task-${taskId}-integrated`,
+        targetLabel: `按需集成工作树 ${integrationBranch}`,
+        isCallerActive: () => this.isCurrentRun(claim),
+        onMonitorEvent: (event, meta?: WorktreeBuildMonitorEventMeta) => {
+          const isTerminalOrCleanup = meta?.phase === 'ended' || meta?.stage === 'cleanup-verification'
+          this.emitHostMonitorEvent(taskId, event, isTerminalOrCleanup ? runIdentity(claim) : runCondition(claim))
+        }
+      }
+    })
+    if (!wt) {
+      if (!this.isCurrentRun(claim)) return { ok: false, error: '回合已失效', staleRun: true }
+      return { ok: false, error: `无法按需检出集成分支 ${integrationBranch} 的工作树，已阻止在错误基线上执行` }
+    }
+
+    const auditIntegrationReclaim = async (cause: 'user-stop' | 'caller-inactive' | 'persist-failed', label: string) => {
+      let reason = ''
+      let rec: Awaited<ReturnType<typeof reclaimWorktree>> | undefined
+      try {
+        rec = await reclaimWorktree(wt.path, { expectedOwnerTaskId: taskId, expectedGenerationId: wt.metadata.generationId })
+        if (!rec.ok) reason = `回收结果 ${rec.status}：${rec.reason ?? '未知原因'}`
+      } catch (error) {
+        reason = `回收异常：${error instanceof Error ? error.message : String(error)}`
+      }
+      const ownership = reason && /owner|generation|pointer|not owned|mismatch/i.test(reason) ? 'foreign' as const : 'owned' as const
+      const residue = rec?.residue?.length ? rec.residue : (reason ? [`目录 ${wt.path}`] : [])
+      emitWorktreeCleanupVerificationEvent({
+        manager: this.monitorManager,
+        onMonitorEvent: (event) => this.emitHostMonitorEvent(taskId, event, runIdentity(claim)),
+        sourceMonitorId: wt.monitorId,
+        targetId: `task-${taskId}-integrated`,
+        targetLabel: `按需集成工作树 ${integrationBranch}`,
+        runId: claim.runId,
+        cause,
+        report: {
+          cleaned: !reason,
+          ownership,
+          residue,
+          summary: !reason
+            ? `${label}，已核验归属并回收按需集成工作树（集成分支 ${integrationBranch} 保留），无残留`
+            : `${label}，按需集成工作树回收存在残留（${reason}），现场保留`
+        }
+      })
+    }
+
+    if (!this.isCurrentRun(claim)) {
+      const cause = this.store.get(taskId)?.status === 'cancelled' ? 'user-stop' as const : 'caller-inactive' as const
+      await auditIntegrationReclaim(cause, '按需检出集成工作树后回合已失效')
+      return { ok: false, error: '回合已失效', staleRun: true }
+    }
+
+    const persisted = this.store.updateIf(taskId, runCondition(claim), {
+      workdir: wt.path,
+      worktree: wt.metadata
+    })
+    if (!persisted) {
+      await auditIntegrationReclaim('persist-failed', '按需检出集成工作树未落盘')
+      return { ok: false, error: this.isCurrentRun(claim) ? `按需检出集成分支 ${integrationBranch} 的工作树落盘失败` : '回合已失效', staleRun: !this.isCurrentRun(claim) }
+    }
+    this.pushTask(taskId)
+    this.note(taskId, `按需检出集成 worktree：领队工作区 → ${wt.path}（检出 ${integrationBranch}${wt.pooled ? '，复用池命中' : ''}）`, runCondition(claim))
+    return { ok: true, task: persisted, materialized: true }
   }
 
   /** 续聊：在已完成任务的会话上追加消息，任务回到 running。
@@ -5805,7 +5991,7 @@ export class TaskRunner {
       const latestTaskForCopies = this.store.get(taskId) ?? task
       const candidateLate = this.undeliveredInvestigations(latestTaskForCopies).sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0))
       if (candidateLate.length) {
-        const isReadOnlyHost = hostCtx.workspaceKind === 'shared-readonly'
+        const isReadOnlyHost = hostCtx.readOnlyWorkspace
         for (const child of candidateLate) {
           const worker = this.workerNameOf(child)
           const rawText = this.lateInvestigationRawText(child)
@@ -5873,88 +6059,16 @@ export class TaskRunner {
       } else {
         resolvedFollowUpThinking = resolveStaticThinking(this.store.get(taskId) ?? task, me)
       }
-      // 1) 内存会话健在：直接续聊（若为大仓延迟检出的集成分支，先按需物化/复用 worktree）
-      let activeTask = this.store.get(taskId) ?? task
-      let materializedIntegrationTree = false
-      const integrationBranch = activeTask.integration?.branch
-      if (
-        integrationBranch
-        && !activeTask.council
-        && !isOfficeTask(activeTask)
-        && (!activeTask.worktree
-          || activeTask.worktree.branch !== integrationBranch
-          || !fs.existsSync(activeTask.worktree.path)
-          || !sameWorktreePath(activeTask.workdir, activeTask.worktree.path))
-      ) {
-        const repoDir = activeTask.worktree?.repoDir || (await resolveRepositoryRoot(activeTask.workdir))
-        if (!this.isCurrentRun(claim)) return { ok: false, error: '回合已失效' }
-        if (repoDir && (await branchExists(repoDir, integrationBranch))) {
-          if (!this.isCurrentRun(claim)) return { ok: false, error: '回合已失效' }
-          const wt = await createWorktreeAtBranch(repoDir, `task-${taskId}-integrated`, integrationBranch, taskId, {
-            allowPoolReuse: true,
-            monitor: {
-              manager: this.monitorManager,
-              identity: { taskId, runId: claim.runId },
-              targetId: `task-${taskId}-integrated`,
-              targetLabel: `按需集成工作树 ${integrationBranch}`,
-              isCallerActive: () => this.isCurrentRun(claim),
-              onMonitorEvent: (event, meta?: WorktreeBuildMonitorEventMeta) => {
-                const isTerminalOrCleanup = meta?.phase === 'ended' || meta?.stage === 'cleanup-verification'
-                this.emitHostMonitorEvent(taskId, event, isTerminalOrCleanup ? runIdentity(claim) : runCondition(claim))
-              }
-            }
-          })
-          if (wt) {
-            const auditIntegrationReclaim = async (cause: 'user-stop' | 'caller-inactive' | 'persist-failed', label: string) => {
-              let reason = ''
-              let rec: Awaited<ReturnType<typeof reclaimWorktree>> | undefined
-              try {
-                rec = await reclaimWorktree(wt.path, { expectedOwnerTaskId: taskId, expectedGenerationId: wt.metadata.generationId })
-                if (!rec.ok) reason = `回收结果 ${rec.status}：${rec.reason ?? '未知原因'}`
-              } catch (error) {
-                reason = `回收异常：${error instanceof Error ? error.message : String(error)}`
-              }
-              const ownership = reason && /owner|generation|pointer|not owned|mismatch/i.test(reason) ? 'foreign' as const : 'owned' as const
-              const residue = rec?.residue?.length ? rec.residue : (reason ? [`目录 ${wt.path}`] : [])
-              emitWorktreeCleanupVerificationEvent({
-                manager: this.monitorManager,
-                onMonitorEvent: (event) => this.emitHostMonitorEvent(taskId, event, runIdentity(claim)),
-                sourceMonitorId: wt.monitorId,
-                targetId: `task-${taskId}-integrated`,
-                targetLabel: `按需集成工作树 ${integrationBranch}`,
-                runId: claim.runId,
-                cause,
-                report: {
-                  cleaned: !reason,
-                  ownership,
-                  residue,
-                  summary: !reason
-                    ? `${label}，已核验归属并回收按需集成工作树（集成分支 ${integrationBranch} 保留），无残留`
-                    : `${label}，按需集成工作树回收存在残留（${reason}），现场保留`
-                }
-              })
-            }
-            if (!this.isCurrentRun(claim)) {
-              const cause = this.store.get(taskId)?.status === 'cancelled' ? 'user-stop' as const : 'caller-inactive' as const
-              await auditIntegrationReclaim(cause, '按需检出集成工作树后回合已失效')
-              return { ok: false, error: '回合已失效' }
-            }
-            const persisted = this.store.updateIf(taskId, runCondition(claim), {
-              workdir: wt.path,
-              worktree: wt.metadata
-            })
-            if (persisted) {
-              activeTask = persisted
-              materializedIntegrationTree = true
-              this.pushTask(taskId)
-              this.note(taskId, `按需检出集成 worktree：领队工作区 → ${wt.path}（检出 ${integrationBranch}${wt.pooled ? '，复用池命中' : ''}）`, runCondition(claim))
-            } else {
-              await auditIntegrationReclaim('persist-failed', '按需检出集成工作树未落盘')
-              activeTask = this.store.get(taskId) ?? activeTask
-            }
-          }
-        }
+      // 1) 内存会话健在：直接续聊（核验既有托管集成树并在需要时按需物化独立集成分支，无法物化时 fail-closed 绝不在错误基线上执行）
+      const baseline = await this.ensureTaskIntegrationBaseline(taskId, this.store.get(taskId) ?? task, claim)
+      if (!baseline.ok) {
+        if (baseline.staleRun || !this.isCurrentRun(claim)) return { ok: false, error: '回合已失效' }
+        this.failTask(taskId, baseline.error, claim)
+        this.pushTask(taskId)
+        return { ok: false, error: baseline.error }
       }
+      const activeTask = baseline.task
+      const materializedIntegrationTree = baseline.materialized
       if (this.getSharedDir) await this.refreshTaskWorkspaceContext(taskId, activeTask.workdir)
       if ((activeTask.workdir ?? '').trim() && !activeTask.parentTaskId && !activeTask.council && !activeTask.consult && !isOfficeTask(activeTask) && !activeTask.worktree?.sparseDirs?.length) {
         await this.refreshTaskLargeRepoHint(activeTask)
@@ -6136,7 +6250,7 @@ export class TaskRunner {
             () => backend.start({
               idleTimeoutMs: this.backendIdleBudgetMs(taskId),
               prompt: resumeOutboundContent,
-              workdir: activeTask.workdir,
+              workdir: this.store.backendCwd(activeTask, backend.resumeRequiresSameCwd),
               mode: this.opts().mode,
               model: task.council?.model ?? me?.model,
               thinking: resolvedFollowUpThinking,
@@ -6729,7 +6843,7 @@ export class TaskRunner {
           if (canOfflineCompact && backend.compactSession && task.sessionId) {
             res = await backend.compactSession({
               sessionId: task.sessionId,
-              workdir: task.worktree?.path?.trim() || task.workdir,
+              workdir: task.worktree?.path?.trim() || this.store.backendCwd(task, backend.resumeRequiresSameCwd),
               model,
               connection,
               instructions,
@@ -6742,7 +6856,7 @@ export class TaskRunner {
       } else {
         res = await backend.compactSession!({
           sessionId: task.sessionId!,
-          workdir: task.worktree?.path?.trim() || task.workdir,
+          workdir: task.worktree?.path?.trim() || this.store.backendCwd(task, backend.resumeRequiresSameCwd),
           model,
           connection,
           instructions,

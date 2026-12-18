@@ -25,6 +25,11 @@ const ok = (condition, label) => {
 const verifierFixtureGoal = { workdir: root, acceptanceCriteria: [{ id: 'file', text: 'file exists: package.json', status: 'pending' }, { id: 'natural', text: 'release is excellent', status: 'pending' }] }
 const verifierEvidence = verifyAcceptance(verifierFixtureGoal, { workdir: root, gitDiff: '' })
 ok(verifierEvidence?.find((item) => item.criterionId === 'file')?.passed === true && verifierEvidence?.find((item) => item.criterionId === 'natural') === undefined, 'host verifier checks explicit machine rules and leaves natural language unverified instead of force-failing')
+const noWorkdirEvidence = verifyAcceptance(
+  { workdir: '', acceptanceCriteria: [{ id: 'file_unbound', text: 'file exists: package.json', status: 'pending' }] },
+  { workdir: '', gitDiff: '' }
+)
+ok(noWorkdirEvidence?.[0]?.passed === false && /no workspace/i.test(noWorkdirEvidence?.[0]?.evidence ?? ''), 'host verifier does not fall back to process.cwd() when task and goal have no workdir')
 ok(verifyAcceptance({ workdir: root, acceptanceCriteria: [{ id: 'natural', text: 'release is excellent', status: 'pending' }] }, { workdir: root, gitDiff: '' }) === null, 'host verifier returns null when all criteria are natural language')
 
 // 根目录归属按别名折叠判定（与 git.ts 路径键同源）：判据里的绝对路径按另一套别名

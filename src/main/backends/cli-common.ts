@@ -2,6 +2,8 @@
 // 适用于 claude / codex / opencode（zcode 是常驻服务，单独实现）
 import { spawn, type ChildProcess } from 'node:child_process'
 import { EventEmitter } from 'node:events'
+import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import type { TaskEvent, ToolEditMeta } from '../../shared/types'
 import { openTurnSettleMonitor, type TurnSettleController } from '../execution/turn-settle-monitor'
@@ -15,6 +17,17 @@ export type JsonObject = { [key: string]: JsonValue }
 
 export function isJsonObject(value: unknown): value is JsonObject {
   return !!value && typeof value === 'object' && !Array.isArray(value)
+}
+
+/**
+ * 解析后端子进程的真实工作目录：
+ * - 有显式 workdir 时原样返回；
+ * - TaskStore 提供跨重启稳定的任务目录。直接调用后端未指定目录时单独创建临时目录。
+ */
+export function resolveBackendCwd(workdir?: string): string {
+  const trimmed = workdir?.trim() ?? ''
+  if (trimmed) return trimmed
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-no-workspace-'))
 }
 
 export interface KillProcessResult {

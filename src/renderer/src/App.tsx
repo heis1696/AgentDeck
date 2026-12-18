@@ -247,14 +247,16 @@ export function App() {
     if (view === 'issues') ui.focusComposer()
     else ui.quickCreate.open()
   }
-  /** 切到某个最近用过的工作区：新任务默认目录随之变化。最近列表按路径键上浮去重：
-   *  别名写法（大小写/分隔符差异）是同一目录，不重复展示与持久化 */
+  /** 切到某个最近用过的工作区（或传空串切为「不分配工作区」）：新任务默认目录随之变化。
+   *  最近列表按路径键上浮去重：别名写法（大小写/分隔符差异）是同一目录，不重复展示与持久化；
+   *  切为不分配工作区时保留最近列表，方便随时一键切回。 */
   const chooseWorkspace = (dir: string) => {
-    if (!dir) return
-    setWorkspaceDir(dir)
-    localStorage.setItem('agentdeck:workspace-dir', dir)
+    const trimmed = dir.trim()
+    setWorkspaceDir(trimmed)
+    localStorage.setItem('agentdeck:workspace-dir', trimmed)
+    if (!trimmed) return
     setRecentWorkspaces((current) => {
-      const next = pushRecentWorkspace(current, dir, MAX_RECENT_WORKSPACES)
+      const next = pushRecentWorkspace(current, trimmed, MAX_RECENT_WORKSPACES)
       localStorage.setItem('agentdeck:recent-workspaces', JSON.stringify(next))
       return next
     })

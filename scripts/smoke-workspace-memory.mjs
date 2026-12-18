@@ -440,6 +440,24 @@ try {
     await waitForStatus(store, soloTask.id, ['done', 'failed'])
     check(observed.solo.soloDeleteOk, '单兵角色支持调用 agentdeck_memory_delete 清理过期记忆')
 
+    // 5e. 不分配工作区任务：workspaceKind='no-workspace'，不暴露记忆工具且不返回 workspaceMemory
+    const unboundTask = store.create({ title: '无工作区任务', prompt: '纯问答调研', workdir: '', backend: 'mcpmem', agentId: 'ag_solo' })
+    roleByTaskId.set(unboundTask.id, 'unbound')
+    runner.enqueue(unboundTask)
+    await waitForStatus(store, unboundTask.id, ['done', 'failed'])
+    const uObs = observed.unbound
+    check(
+      uObs.ctxPayload?.workspace?.kind === 'no-workspace'
+      && uObs.ctxPayload?.workspace?.workdir === ''
+      && uObs.ctxPayload?.workspaceMemory === undefined,
+      '无工作区任务：agentdeck_context 声明 no-workspace 且不返回 workspaceMemory'
+    )
+    check(
+      !uObs.toolNames.some((n) => n.startsWith('agentdeck_memory_'))
+      && uObs.systemPrompt.includes('未分配本地工作区目录'),
+      '无工作区任务：tools/list 不暴露记忆工具，systemPrompt 明确未分配本地工作区'
+    )
+
     await runner.shutdown()
   }
 } finally {

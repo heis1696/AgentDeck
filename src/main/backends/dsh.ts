@@ -10,7 +10,7 @@ import path from 'node:path'
 import os from 'node:os'
 import type { AgentBackend, BackendSession, BackendSessionEvents } from './types'
 import { bindTurn } from './types'
-import { runCliJsonl, type CliJsonlRunner } from './cli-common'
+import { resolveBackendCwd, runCliJsonl, type CliJsonlRunner } from './cli-common'
 import { resolveCli, findOnPath, findSystemNode } from './cli-locator'
 import { findDshAcpBin, startDshAcpSession, AcpBootError } from './dsh-acp'
 import { readDshCredentialsDocument, resolveDshCredentialsBridge, type DshCredentialsBridge } from './dsh-credentials'
@@ -102,7 +102,7 @@ export function createDshBackend(
       command: dsh.node,
       prefixArgs: [dsh.bin],
       args: ['--profile', 'headless', ...(credentials ? ['--patch', credentials.patchPath] : []), prompt],
-      cwd: workdir || process.cwd(),
+      cwd: resolveBackendCwd(workdir),
       // node 可能是 electron 充当（findSystemNode 找不到时的回退）：
       // 不加此标记会按 GUI 应用启动、不退出，子任务只能等看门狗超时
       env: { ELECTRON_RUN_AS_NODE: '1' },

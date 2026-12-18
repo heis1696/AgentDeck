@@ -73,6 +73,13 @@ check([p.buildHostFraming(restricted), p.buildFallbackMcpBrief(restricted), p.bu
   .every((text) => !text.includes('agentdeck_investigate') && !text.includes('agentdeck_consult_captain')), 'MCP 未挂调查或咨询时，各入口均不引导调用')
 const autoMerge = { ...hostInput, autoMergeToBase: true }
 check([p.buildHostFraming(autoMerge), p.buildFallbackMcpBrief(autoMerge)].every((text) => text.includes('审核 pass') && text.includes('当前工作分支')), 'MCP 原生和 fallback 使用相同即时合入契约')
+const noWorkspaceInput = { ...hostInput, workspaceKind: 'no-workspace', hasWorkspaceMemory: false }
+const readOnlyInput = { ...noWorkspaceInput, roleKind: 'consult', readOnlyWorkspace: true }
+check([p.buildHostFraming(readOnlyInput), p.buildFallbackMcpBrief(readOnlyInput)].every(text => text.includes('未分配本地工作区目录') && text.includes('仅限只读')), '无工作区咨询保留只读约束')
+check(
+  [p.buildHostFraming(noWorkspaceInput), p.buildFallbackMcpBrief(noWorkspaceInput)].every((text) => text.includes('未分配本地工作区目录') && !text.includes('隔离 worktree')),
+  '无工作区任务：Host Framing 与 fallback 简报均显式声明未分配本地工作区，不误导 worktree 语义'
+)
 const firstRelay = p.buildMcpContinueBlock(false, false)
 check(firstRelay.includes('agentdeck_handoff_phase') && !firstRelay.includes('agentdeck_conclude_relay') && !firstRelay.includes('agentdeck_family_note_'), 'MCP 首棒只提示具备的接力能力')
 check(p.buildMcpContinueBlock(true, false).includes('agentdeck_conclude_relay') && p.MCP_HANDOFF_RECEIVE_CUE.includes('历史记录') && !p.MCP_HANDOFF_RECEIVE_CUE.includes('relay-conclusion'), 'MCP 后继棒保留历史边界，接收提示不混入文本收官协议')

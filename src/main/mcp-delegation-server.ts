@@ -199,6 +199,7 @@ export interface McpContextSnapshot {
   roleKind: HostRoleKind
   agent?: { id: string; name: string; backend: string; role?: string; systemPrompt?: string }
   workspaceKind: HostWorkspaceKind
+  readOnlyWorkspace?: boolean
   workdir: string
   subordinates: AgentLike[]
   consultPeers: AgentLike[]
@@ -963,7 +964,7 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
           ...(snap.canReadParentTask && entry.binding.readParentTask ? { canReadParentTask: true, parentTask: snap.parentTask } : {}),
           roleKind: snap.roleKind,
           agent: snap.agent ?? null,
-          workspace: { kind: snap.workspaceKind, workdir: snap.workdir },
+          workspace: { kind: snap.workspaceKind, workdir: snap.workdir, ...(snap.readOnlyWorkspace ? { readOnly: true } : {}) },
           ...(memoryIndex !== null ? {
             workspaceMemory: memoryIndex.map((m) => ({
               id: m.id,
@@ -1262,11 +1263,11 @@ async function executeToolCall(entry: ActiveRunEntry, name: string, rawArgs: unk
         : undefined
       const mergeHint = verdict === 'pass' && res.merge
         ? res.merge.status === 'fallback_conflict'
-          ? `该子单与 ${res.merge.targetBranch ?? '当前分支'} 存在合并冲突，目标分支保持干净未受影响，子单分支 ${res.merge.sourceBranch ?? ''} 已保留。建议调用 agentdeck_followup_worker 让队员基于最新 ${res.merge.targetBranch ?? '当前分支'} 解决冲突后重新提交审核。`
+          ? `${res.merge.message}。可调用 agentdeck_followup_worker 让队员在隔离工作树处理冲突后重新提交审核。`
           : res.merge.status === 'fallback_dirty'
             ? `当前工作区（${res.merge.targetBranch ?? '当前分支'}）有未提交改动，已安全降级合入集成分支 ${res.merge.fallbackBranch ?? ''}（未改动主工作区）；提交或清理工作区后系统收尾或用户可一键合入。`
             : res.merge.status === 'merged'
-              ? `改动已即时合入 ${res.merge.targetBranch ?? '当前分支'}，你现在可直接在当前工作区验证或基于最新代码继续派发下一轮子单。`
+              ? `改动已应用到 ${res.merge.targetBranch ?? '当前分支'} 工作区，未暂存、未提交。可直接验证或继续派单。`
               : undefined
         : undefined
       const hint = highFailureHint ?? mergeHint

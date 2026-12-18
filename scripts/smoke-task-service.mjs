@@ -52,6 +52,11 @@ try {
     check(user.issueId === `iss_${user.id}`, 'user creation assigns a stable Issue id')
     check(issueStore.get(user.issueId)?.taskId === user.id, 'user creation immediately projects an Issue')
     const runOnly = service.create({ title: 'run only', prompt: 'background', workdir: '', suppressIssue: true })
+    const cwd = store.backendCwd(user, true)
+    check(cwd !== store.backendCwd(runOnly) && cwd !== process.cwd() && fs.statSync(cwd).isDirectory(), 'unbound tasks have private directories')
+    const reopened = new TaskStore(data)
+    check(reopened.backendCwd({ ...reopened.get(user.id), sessionId: 'resume' }, true) === cwd, 'unbound resume and compact retain the directory after restart')
+    check(store.backendCwd({ ...user, privateCwd: undefined, sessionId: 'old' }, true) === process.cwd(), 'legacy cwd-bound sessions keep their original launch convention')
     check(!runOnly.issueId && !issueStore.get(`iss_${runOnly.id}`), 'suppressIssue stays out of the Issue projection')
 
     const team = [

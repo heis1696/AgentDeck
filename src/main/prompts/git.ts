@@ -11,6 +11,7 @@ export interface GitCommitPromptContext {
 }
 
 export interface GitTaskPromptContext {
+  workspaceConflict?: boolean
   action: GitDispatchAgentAction
   quotedStatus?: string
   quotedFiles?: string
@@ -49,7 +50,9 @@ export function buildGitTaskPrompt(context: GitTaskPromptContext): { title: stri
   const actions: Record<GitDispatchAgentAction, { title: string; instructions: string }> = {
     'resolve-conflict': {
       title: '解决 Git 冲突',
-      instructions: '在当前主检出核对冲突类型、分支和未合并路径，不得转交到看不到冲突现场的隔离 worktree。现场已变时停止并报告。只处理清单内仍冲突的文件，对照共同基础和双方意图逐处合并，保留无关改动。遇到需要业务取舍的冲突，保留该处现场并说明分歧。已解决的文件不得残留冲突标记。Git 写操作只允许 git add 已解决的冲突文件。按仓库 AGENTS.md 执行适用的验证门，复查未合并路径，报告解决方式、遗留项和验证结果。不要自行 commit、continue、abort、reset 或 push。'
+      instructions: context.workspaceConflict
+        ? '任务应用在当前工作区留下了未暂存的冲突标记，没有启动 Git 合并。只编辑清单内仍有标记的文件，核对双方意图，保留其他改动。现场变化或存在业务取舍时停止并报告。不要暂存、提交、推送或执行任何 Git 写操作。'
+        : '在当前主检出核对冲突类型、分支和未合并路径，不得转交到看不到冲突现场的隔离 worktree。现场已变时停止并报告。只处理清单内仍冲突的文件，对照共同基础和双方意图逐处合并，保留无关改动。遇到需要业务取舍的冲突，保留该处现场并说明分歧。已解决的文件不得残留冲突标记。Git 写操作只允许 git add 已解决的冲突文件。按仓库 AGENTS.md 执行适用的验证门，复查未合并路径，报告解决方式、遗留项和验证结果。不要自行 commit、continue、abort、reset 或 push。'
     },
     'review-changes': {
       title: '审查 Git 改动',

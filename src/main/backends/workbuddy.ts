@@ -15,7 +15,7 @@ import { bindTurn } from './types'
 import { buildClaudeMcpConfig } from './mcp-injection'
 import type { ContextUsagePatch, TaskEvent, ThinkingLevel, ToolEditMeta } from '../../shared/types'
 import { explicitThinkingLadder, resolveThinkingLevel } from '../../shared/thinking'
-import { isJsonObject, jsonNumber, jsonObject, jsonString, runCliJsonl, sameExecutablePath, toolEvent, type CliJsonlRunner } from './cli-common'
+import { isJsonObject, jsonNumber, jsonObject, jsonString, resolveBackendCwd, runCliJsonl, sameExecutablePath, toolEvent, type CliJsonlRunner } from './cli-common'
 import { parseEditMeta, stringifyToolArgs } from './edit-meta'
 import { resolveCli, type ResolvedCli } from './cli-locator'
 
@@ -509,7 +509,7 @@ export function createWorkbuddyBackend(): AgentBackend {
         '--resume', sessionId,
         ...(compactModel ? ['--model', compactModel] : [])
       ],
-      cwd: opts.workdir || process.cwd(),
+      cwd: resolveBackendCwd(opts.workdir),
       stdin: opts.instructions?.trim() ? `/compact ${opts.instructions.trim()}` : '/compact',
       onLine: (obj) => {
         if (!isJsonObject(obj)) return
@@ -601,7 +601,7 @@ export function createWorkbuddyBackend(): AgentBackend {
       })
     },
     async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, thinking, thinkingProtocol, systemPrompt, mcpEndpoint, extraMcpServers, turn, idleTimeoutMs }) {
-      const dir = workdir || process.cwd()
+      const dir = resolveBackendCwd(workdir)
       let own: Pick<CliJsonlRunner, 'kill'> | null = null
       // 每个回合都是独立进程：把它自己的回合身份绑到该进程的所有回调上，
       // 被杀掉的旧进程再吐终态也只会带着旧身份，被运行器丢弃。

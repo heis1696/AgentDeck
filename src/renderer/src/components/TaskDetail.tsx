@@ -910,7 +910,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
     setMergingToBase(true)
     try {
       const res = await bridge.tasks.mergeToBase(focusedTask.id)
-      if (res.ok) ui.toast.success(res.note || `已合并到 ${res.targetBranch || '当前分支'}`)
+      if (res.ok) ui.toast.success(res.note || `已应用到 ${res.targetBranch || '当前分支'} 工作区，未提交`)
       else ui.toast.error(`合并失败：${res.error ?? '未知错误'}`)
     } catch (error) {
       ui.toast.error(`合并失败：${error instanceof Error ? error.message : String(error)}`)
@@ -1039,12 +1039,12 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
         }
       }
     },
-    {
+    ...((previewDirectory(focusedTask) || rootTask.workdir) ? [{
       key: 'open-workdir',
       label: '在文件管理器打开目录',
       icon: <FolderOpen size={13} aria-hidden="true" />,
       run: () => { void bridge.openPath(previewDirectory(focusedTask) || rootTask.workdir) }
-    },
+    }] : []),
     {
       key: 'delete',
       label: '删除此 Issue',
@@ -1270,7 +1270,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
 
             {showTaskContext && (
               <span className="wb-meta-inline mono" title={`执行后端 ${focusedTask.backend}`}>
-                {focusedTask.backend}{focusedTask.thinking ? ` · 思考:${focusedTask.thinking}` : ''}
+                {focusedTask.backend}{focusedTask.thinking ? ` · 思考:${focusedTask.thinking}` : ''}{!(previewDirectory(focusedTask) || rootTask.workdir) ? ' · 无工作区' : ''}
               </span>
             )}
 
@@ -1561,7 +1561,7 @@ export function TaskDetail({ task, tasks, onSelect }: { task: Task; tasks: Task[
                     disabled={mergingToBase}
                     onClick={() => void handleMergeToBase()}
                   >
-                    {mergingToBase ? '合并中…' : `合并到 ${mergeTargetLabel}`}
+                    {mergingToBase ? '应用中…' : `应用到 ${mergeTargetLabel} 工作区`}
                   </button>
                 )}
                 {currentIntegration.branch && (previewDirectory(focusedTask) || rootTask.workdir) && (

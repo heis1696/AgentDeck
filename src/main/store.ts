@@ -28,7 +28,7 @@ import { isTaskConsultMeta } from '../shared/consult'
 import { isTaskBorrowMeta } from '../shared/borrow'
 import { normalizeUserQuestionRequest } from '../shared/user-question'
 import { executionRecordFromTask } from '../shared/taskflow'
-import { worktreePathKey } from './git'
+import { isWorktreeLockedForDelete, worktreePathKey } from './git'
 import { EventLog } from './event-log'
 import { atomicWriteJson, readJsonFile, withStorageTransaction, assertSynchronousAction, assertTransactionToken, processOwnerState, createExecutionOwner, isJsonObject, type SynchronousAction, type TransactionToken } from './persistence'
 
@@ -54,7 +54,7 @@ type LegacyTask = Partial<Task> & {
 const TASK_INDEX_FIELDS = [
   'id', 'title', 'prompt', 'workdir', 'backend', 'delegationTransport', 'agentId', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'trigger', 'issueId',
   'suppressIssue', 'runId', 'executionOwner', 'gitOperation', 'goalId', 'phaseIndex', 'parentTaskId', 'workerIndex', 'integration', 'status',
-  'createdAt', 'startedAt', 'endedAt', 'result', 'error', 'failure', 'attempt',
+  'createdAt', 'startedAt', 'endedAt', 'result', 'error', 'failure', 'attempt', 'privateCwd',
   'roundsUsed', 'handoff', 'transfer', 'continuesFrom', 'familyId', 'relayConclusion', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked', 'dispatchHold', 'manualStartConfirmedAt', 'backgroundRunning', 'backgroundWait', 'sessionId',
   'gitDiff', 'gitStat', 'gitSnapshot', 'usage', 'eventCount', 'unavailableReason', 'worktree', 'workVersion', 'dedupeKey',
   'delegateSourceRunId', 'delegateDeliveredAt', 'delegateRejections', 'officeAgentId', 'meetingId', 'meetingTaskRole', 'council', 'consult', 'borrow', 'investigation', 'terminatedRunId', 'pendingQuestion', 'pendingFollowUps'
@@ -235,9 +235,20 @@ export function migrateTaskRecord(raw: unknown, sourceVersion = 0, now = Date.no
     delete out.squad
   }
 
+  // 历史版本在集成树无改动收尾时会误把独立集成分支标为 merged_to_base，加载时归一化回 integration_branch
+  if (
+    isJsonObject(out.integration)
+    && out.integration.mode === 'merged_to_base'
+    && typeof out.integration.branch === 'string'
+    && /^agentdeck\/task-[^/]+$/.test(out.integration.branch)
+  ) {
+    out.integration = { ...out.integration, mode: 'integration_branch' }
+  }
+
   // Older indexes may omit fields introduced after the initial schema.
   if (typeof out.eventCount !== 'number' || !Number.isFinite(out.eventCount) || out.eventCount < 0) out.eventCount = 0
   if (typeof out.workdir !== 'string') out.workdir = ''
+  if (!String(out.workdir).trim() && !out.sessionId && !out.forkFromSessionId) out.privateCwd = true
   if (typeof out.backend !== 'string' || !out.backend) out.backend = 'zcode'
   if (out.delegationTransport !== 'mcp' && out.delegationTransport !== 'prompt') delete out.delegationTransport
   if (!isThinkingLevel(out.thinking)) delete out.thinking
@@ -518,6 +529,21 @@ export class TaskStore {
     return path.join(this.dir, id)
   }
 
+  backendCwd(task: Task, requiresSameCwd = false): string {
+    if (task.workdir?.trim()) return task.workdir.trim()
+    if (requiresSameCwd && !task.privateCwd && (task.sessionId || task.forkFromSessionId)) return process.cwd()
+    const parent = path.resolve(this.taskDir(task.id))
+    const cwd = path.join(parent, 'cwd')
+    for (const dir of [parent, cwd]) {
+      if (dir === cwd) fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+      const info = fs.lstatSync(dir)
+      if (!info.isDirectory() || info.isSymbolicLink() || (process.getuid && info.uid !== process.getuid())) {
+        throw new Error(`Invalid task directory: ${dir}`)
+      }
+    }
+    return cwd
+  }
+
   private eventLog(id: string) {
     let log = this.logs.get(id)
     if (log) {
@@ -773,6 +799,7 @@ export class TaskStore {
           const task: Task = {
             id: 't_' + Date.now().toString(36) + '_' + randomUUID().replace(/-/g, '').slice(0, 12),
             title: input.title, prompt: input.prompt, workdir: input.workdir, backend: input.backend,
+            ...(!input.workdir?.trim() ? { privateCwd: true } : {}),
             status: 'queued', createdAt: Date.now(), eventCount: 0
           }
           const fields = ['parentTaskId', 'workerIndex', 'integration', 'agentId', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'handoff', 'transfer', 'continuesFrom', 'familyId', 'relayConclusion', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked',
@@ -1062,8 +1089,20 @@ export class TaskStore {
     if (!owner.token || owner.pid !== process.pid || processOwnerState(owner) !== 'live') throw new Error('Invalid execution owner')
     return this.transaction((tx) => {
       const task = tx.get(id)
-      // dispatchHold 是建单门禁的硬闸：归属绑定+登记核实未完成的子单，任何执行领取一律拒绝
-      if (!task || task.gitOperation !== undefined || task.dispatchHold === true || task.status === 'running' || (task.status === 'queued' && task.parked) || !matchesTask(task, expected)) return undefined
+      // dispatchHold 是建单门禁的硬闸：归属绑定+登记核实未完成的子单，任何执行领取一律拒绝；
+      // 若任务绑定目录正处于工作树删除窗口（worktreeDeleteLocks），同样互斥拒绝领取运行权。
+      if (
+        !task
+        || task.gitOperation !== undefined
+        || task.dispatchHold === true
+        || task.status === 'running'
+        || (task.status === 'queued' && task.parked)
+        || !matchesTask(task, expected)
+        || isWorktreeLockedForDelete(task.workdir)
+        || isWorktreeLockedForDelete(task.worktree?.path)
+        || isWorktreeLockedForDelete(patch.workdir)
+        || isWorktreeLockedForDelete(patch.worktree?.path)
+      ) return undefined
       return tx.update(id, { ...patch, status: 'running', runId, executionOwner: { ...owner, leaseExpiresAt: Date.now() + 30000 } }, expected)
     })
   }

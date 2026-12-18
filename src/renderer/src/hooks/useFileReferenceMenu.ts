@@ -21,15 +21,21 @@ export function useFileReferenceMenu(options: {
   const [active, setActive] = useState(0)
   const cacheRef = useRef(new Map<string, WorkspaceEntry[]>())
   const seqRef = useRef(0)
-  useEffect(() => { cacheRef.current.clear() }, [workdir])
+  useEffect(() => {
+    seqRef.current++
+    cacheRef.current.clear()
+    setOpen(false)
+    setItems([])
+    setActive(0)
+  }, [workdir])
 
   const run = useCallback((token: string) => {
     const base = workdir.trim()
     if (!base) { setOpen(false); return }
     const { subdir, filter } = splitToken(token)
+    const seq = ++seqRef.current
     const cached = cacheRef.current.get(subdir)
     if (cached) { setItems(filterEntries(cached, filter, subdir)); setActive(0); setOpen(true); return }
-    const seq = ++seqRef.current
     setItems([])
     setActive(0)
     setOpen(true)
@@ -77,7 +83,7 @@ export function useFileReferenceMenu(options: {
 
   /** 键盘导航：菜单有候选时消费 ↑↓/Enter/Tab/Esc；返回 true 表示已消费（宿主不再处理） */
   const handleKeyDown = useCallback((event: KeyboardEvent, value: string, onPicked: (next: { value: string; caret: number }) => void): boolean => {
-    if (!open) return false
+    if (!workdir.trim() || !open) return false
     if (event.key === 'ArrowDown' && items.length) { event.preventDefault(); setActive((i) => Math.min(items.length - 1, i + 1)); return true }
     if (event.key === 'ArrowUp' && items.length) { event.preventDefault(); setActive((i) => Math.max(0, i - 1)); return true }
     if ((event.key === 'Enter' || event.key === 'Tab') && items.length) {
@@ -88,7 +94,7 @@ export function useFileReferenceMenu(options: {
     }
     if (event.key === 'Escape' && items.length) { event.preventDefault(); clear(); return true }
     return false
-  }, [open, items, active, pick, clear])
+  }, [workdir, open, items, active, pick, clear])
 
   return { open, items, active, setActive, onTextChange, handleKeyDown, pick, clear }
 }

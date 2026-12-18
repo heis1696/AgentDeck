@@ -46,7 +46,6 @@ import {
   branchExists,
   branchDiffSummary,
   branchHead,
-  commitAll,
   commitAllDetailed,
   createWorktreeAtBranch,
   currentBranch,
@@ -54,6 +53,7 @@ import {
   gitRangeStat,
   isBranchAncestor,
   isGitRepo,
+  isIntegrationBranch,
   isLargeRepo,
   markWorktreeCleanup,
   mergeBranchInto,
@@ -1098,7 +1098,7 @@ async function runDelegationWaitStep(rt: DelegationSessionRuntime): Promise<Dele
     for (const id of deliverIds) {
       const c = store.get(id)
       if (!c?.worktree || !c.workdir || (c.status !== 'done' && c.status !== 'failed')) continue
-      const landed = await commitAllDetailed(c.workdir, `agentdeck: ${c.title}`)
+      const landed = await commitAllDetailed(c.workdir, c.id, c.worktree)
       if (!active()) { state.abandoned = true; return { handled: false, abandoned: true } }
       if (landed.failed) commitLosses.set(id, landed.reason)
     }
@@ -1640,7 +1640,7 @@ async function finalizeDelegationSession(
       idx++
       const c = reportedChildren.get(cid) ?? store.get(cid)
       if (!c || !c.workdir) continue
-      if (mergeTracker.mergedChildIds.has(cid) || mergeTracker.fallbackDirtyChildIds.has(cid)) continue
+      if (mergeTracker.mergedChildIds.has(cid) || mergeTracker.aggregatedChildIds.has(cid)) continue
       if (c.status === 'cancelled') continue
       const priorVerdict = reviewVerdicts.get(cid)
       if (priorVerdict?.verdict === 'fail') {
@@ -1684,7 +1684,7 @@ async function finalizeDelegationSession(
     integrationRecord = buildAutoMergeIntegrationInfo(mergeTracker, { skippedFailCount, skippedFailedCount, replayedFiles })
     const fallbackIntegBranch = `agentdeck/task-${taskId}`
     if (mergeTracker.advancedChildIds.size > 0 && mergeTracker.runBaseSha) {
-      const sum = await branchDiffSummary(task.workdir, mergeTracker.runBaseSha, baseBranch)
+      const sum = await branchDiffSummary(task.workdir, mergeTracker.runBaseSha, mergeTracker.deliverySha || baseBranch)
       if (!active()) return abandoned()
       gitDiff = sum.diff
       gitStat = sum.stat
@@ -1704,12 +1704,25 @@ async function finalizeDelegationSession(
         gitSnapshot = dirty.snapshot
       }
       if (!integrationRecord) {
-        integrationRecord = {
-          branch: baseBranch,
-          targetBranch: baseBranch,
-          mode: 'merged_to_base',
-          ...(runId ? { runId } : {}),
-          note: skippedFailCount || skippedFailedCount ? `无合格子任务改动需合入 ${baseBranch}${skippedFailCount ? `（${skippedFailCount} 个 fail 废弃单未合入）` : ''}${skippedFailedCount ? `（${skippedFailedCount} 个失败子单未合入）` : ''}` : '子任务无独立分支改动；领队若自己改了文件，改动保留在主目录工作区（未提交）'
+        const existingPending = (task.integration?.pendingBranches ?? []).filter(Boolean)
+        const existingFallbackMode = task.integration?.mode === 'fallback_dirty'
+          || task.integration?.mode === 'fallback_conflict'
+          || task.integration?.mode === 'failed'
+        if (existingPending.length > 0 && existingFallbackMode && task.integration) {
+          // 保留既有未处置的降级待合入列表，避免本轮无改动覆盖丢失其他待处理分支
+          integrationRecord = { ...task.integration }
+        } else {
+          const isInteg = isIntegrationBranch(baseBranch)
+          const preservedTarget = isInteg && task.integration?.targetBranch && !isIntegrationBranch(task.integration.targetBranch)
+            ? task.integration.targetBranch
+            : baseBranch
+          integrationRecord = {
+            branch: baseBranch,
+            targetBranch: preservedTarget,
+            mode: isInteg ? 'integration_branch' : 'merged_to_base',
+            ...(runId ? { runId } : {}),
+            note: skippedFailCount || skippedFailedCount ? `无合格子任务改动需合入 ${baseBranch}${skippedFailCount ? `（${skippedFailCount} 个 fail 废弃单未合入）` : ''}${skippedFailedCount ? `（${skippedFailedCount} 个失败子单未合入）` : ''}` : '子任务无独立分支改动；领队若自己改了文件，改动保留在主目录工作区（未提交）'
+          }
         }
       }
     }
@@ -1746,7 +1759,9 @@ async function finalizeDelegationSession(
         if (leaderOnIntegration) {
           const headBeforeDelivery = await branchHead(task.workdir, integrationBranch)
           if (!active()) return abandoned()
-          const delivered = await commitAll(task.workdir, `agentdeck: 领队续链交付（${task.title}）`)
+          const delivery = await commitAllDetailed(task.workdir, task.id, task.worktree)
+          if (delivery.failed) throw new Error(`集成工作树落盘失败，已保留现场。${delivery.reason}`)
+          const delivered = delivery.committed
           if (!active()) return abandoned()
           roundBaseSha = await branchHead(task.workdir, integrationBranch)
           if (!active()) return abandoned()
@@ -1833,7 +1848,7 @@ async function finalizeDelegationSession(
           const treeStillOurs = !earlyPooled && !terminalReclaimed
             && !!c.workdir && (await worktreeOwnerTaskId(c.workdir)) === c.id
           if (ownBranch && treeStillOurs) {
-            const landed = await commitAllDetailed(c.workdir, `agentdeck: ${c.title}`)
+            const landed = await commitAllDetailed(c.workdir, c.id, c.worktree)
             if (!active()) return abandoned()
             if (landed.failed) {
               deliveryLost = true
@@ -1953,7 +1968,7 @@ async function finalizeDelegationSession(
           // 未提交改动（跨线合并是人/后续流程的事）——集成证据与 UI 说明必须亮明这一点
           const replayedFiles = [...reportedChildren.values()]
             .reduce((total, child) => total + (child.worktree?.replay?.files ?? 0), 0)
-          integrationNote = `改动已合入集成分支 ${integrationBranch}（基线 ${baseBranch}，${mergedCount} 个子任务${skippedFailCount ? `；${skippedFailCount} 个 fail 废弃单未合入（工作分支保留待查）` : ''}${replayedFiles ? `；含领队回放基线 ${replayedFiles} 文件` : ''}${leaderDeliveryNote}），确认后可自行 merge`
+          integrationNote = `改动已合入集成分支 ${integrationBranch}（基线 ${baseBranch}，${mergedCount} 个子任务${skippedFailCount ? `；${skippedFailCount} 个 fail 废弃单未合入（工作分支保留待查）` : ''}${replayedFiles ? `；含领队回放基线 ${replayedFiles} 文件` : ''}${leaderDeliveryNote}），确认后可应用到工作区，由用户自行提交`
           note(`集成完成 → ${integrationBranch}${replayedFiles ? `（含领队回放基线 ${replayedFiles} 文件）` : ''}`)
           // ---- 续链换基线：领队工作目录切到集成分支的托管 worktree ----
           // 只在首次集成成功（本轮基线还不是集成分支）时切换；用户当前分支/仓库根副本绝不改——
@@ -2626,7 +2641,7 @@ export async function createDelegationSession(
       tailIdx++
       const c = store.get(id)
       if (!c?.worktree || !c.workdir || (c.status !== 'done' && c.status !== 'failed')) continue
-      const landed = await commitAllDetailed(c.workdir, `agentdeck: ${c.title}`)
+      const landed = await commitAllDetailed(c.workdir, c.id, c.worktree)
       if (!active()) return false
       if (landed.failed) {
         tailCommitLosses.set(id, landed.reason)

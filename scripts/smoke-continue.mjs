@@ -442,39 +442,114 @@ for (const fault of ['event', 'terminal']) {
   assert(h2Events.includes('本轮未触发阶段接力') && h2Events.includes('agentdeck_handoff_phase'), '场景 H2：MCP 模式未调接力工具时显式留痕告知原因')
   await h2Runner.shutdown()
 
-  // H3：resolveHandoffTask 继承源任务的集成分支与匹配集成 worktree（保留原 ownerTaskId）
-  const integPath = path.join(os.tmpdir(), 'sc-h3-integrated-' + Math.random().toString(36).slice(2, 7))
-  const h3Src = runtime.taskService.createTask({
-    title: '阶段1 集成源',
-    prompt: '阶段1：实现核心',
-    workdir: integPath,
-    backend: 'lead',
-    agentId: 'L',
-    issueId: 'iss_H3',
-    worktree: {
-      ownerTaskId: 'placeholder',
-      generationId: 'gen-h3',
-      repoDir: os.tmpdir(),
-      path: integPath,
-      branch: 'agentdeck/task-h3',
-      baseSha: 'abc1234',
-      createdAt: Date.now(),
-      cleanupStatus: 'active'
-    }
-  })
-  runtime.store.update(h3Src.id, {
-    integration: { branch: 'agentdeck/task-h3', note: '改动已合入集成分支 agentdeck/task-h3' },
-    worktree: { ...h3Src.worktree, ownerTaskId: h3Src.id }
-  })
-  const h3Next = runtime.taskService.resolveHandoffTask({
-    sourceTaskId: h3Src.id,
-    issueId: 'iss_H3',
-    brief: '阶段2：在集成工作树继续加固',
-    start: 'parked'
-  })
-  assert(h3Next?.created === true, '场景 H3：后继建单成功')
-  assert(h3Next.task.integration?.branch === 'agentdeck/task-h3', '场景 H3：后继继承 integration.branch')
-  assert(h3Next.task.worktree?.branch === 'agentdeck/task-h3' && h3Next.task.worktree?.ownerTaskId === h3Src.id, '场景 H3：后继继承集成 worktree 且保留源 ownerTaskId 对齐磁盘 sidecar')
+  // H3：resolveHandoffTask 继承源任务的集成分支与匹配集成 worktree（保留原 ownerTaskId），且真实校验磁盘 sidecar/代际/HEAD
+  const h3Repo = fs.mkdtempSync(path.join(os.tmpdir(), 'sc-h3-repo-'))
+  try {
+    const wtName = 'sc-h3-integrated'
+    const integPath = path.join(h3Repo, '.agentdeck-worktrees', wtName)
+    const wtGitDir = path.join(h3Repo, '.git', 'worktrees', wtName)
+    fs.mkdirSync(wtGitDir, { recursive: true })
+    fs.mkdirSync(integPath, { recursive: true })
+    fs.mkdirSync(path.join(h3Repo, '.agentdeck-worktrees', '.metadata'), { recursive: true })
+    fs.writeFileSync(path.join(h3Repo, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+    fs.writeFileSync(path.join(wtGitDir, 'HEAD'), 'ref: refs/heads/agentdeck/task-h3\n')
+    fs.writeFileSync(path.join(wtGitDir, 'commondir'), '../..\n')
+    fs.writeFileSync(path.join(wtGitDir, 'agentdeck-generation'), 'gen-h3\n')
+    fs.writeFileSync(path.join(integPath, '.git'), `gitdir: ${wtGitDir}\n`)
+    const h3Src = runtime.taskService.createTask({
+      title: '阶段1 集成源',
+      prompt: '阶段1：实现核心',
+      workdir: integPath,
+      backend: 'lead',
+      agentId: 'L',
+      issueId: 'iss_H3',
+      worktree: {
+        ownerTaskId: 'placeholder',
+        generationId: 'gen-h3',
+        repoDir: h3Repo,
+        path: integPath,
+        branch: 'agentdeck/task-h3',
+        baseSha: 'abc1234',
+        createdAt: Date.now(),
+        cleanupStatus: 'active'
+      }
+    })
+    const h3Worktree = { ...h3Src.worktree, ownerTaskId: h3Src.id }
+    fs.writeFileSync(path.join(h3Repo, '.agentdeck-worktrees', '.metadata', `${wtName}.json`), JSON.stringify(h3Worktree))
+    runtime.store.update(h3Src.id, {
+      integration: { branch: 'agentdeck/task-h3', note: '改动已合入集成分支 agentdeck/task-h3' },
+      worktree: h3Worktree
+    })
+    const h3Next = runtime.taskService.resolveHandoffTask({
+      sourceTaskId: h3Src.id,
+      issueId: 'iss_H3',
+      brief: '阶段2：在集成工作树继续加固',
+      start: 'parked'
+    })
+    assert(h3Next?.created === true, '场景 H3：后继建单成功')
+    assert(h3Next.task.integration?.branch === 'agentdeck/task-h3', '场景 H3：后继继承 integration.branch')
+    assert(h3Next.task.worktree?.branch === 'agentdeck/task-h3' && h3Next.task.worktree?.ownerTaskId === h3Src.id, '场景 H3：后继继承集成 worktree 且保留源 ownerTaskId 对齐磁盘 sidecar')
+
+    // H3b：commondir 缺失、worktree 缺 generationId 或源仓库 .git 丢失时均必须 fail-closed 回退到 repoDir、不继承陈旧 worktree
+    fs.rmSync(path.join(wtGitDir, 'commondir'), { force: true })
+    const h3NoCommon = runtime.taskService.resolveHandoffTask({
+      sourceTaskId: h3Next.task.id,
+      issueId: 'iss_H3',
+      brief: '阶段3a：commondir 缺失回退验证',
+      start: 'parked'
+    })
+    assert(h3NoCommon?.created === true, '场景 H3b：commondir 缺失后继建单成功')
+    assert(h3NoCommon.task.workdir === h3Repo && !h3NoCommon.task.worktree, '场景 H3b：commondir 缺失时严禁推算归属继承工作树，自动回退 repoDir')
+    fs.writeFileSync(path.join(wtGitDir, 'commondir'), '../..\n')
+
+    const noGenSrc = runtime.taskService.createTask({
+      title: '阶段1 无代际源',
+      prompt: 'p',
+      workdir: integPath,
+      backend: 'lead',
+      agentId: 'L',
+      issueId: 'iss_H3_nogen',
+      worktree: {
+        ownerTaskId: h3Src.id,
+        repoDir: h3Repo,
+        path: integPath,
+        branch: 'agentdeck/task-h3',
+        baseSha: 'abc1234',
+        createdAt: Date.now(),
+        cleanupStatus: 'active'
+      }
+    })
+    runtime.store.update(noGenSrc.id, { integration: { branch: 'agentdeck/task-h3', mode: 'integration_branch' } })
+    const h3NoGen = runtime.taskService.resolveHandoffTask({
+      sourceTaskId: noGenSrc.id,
+      issueId: 'iss_H3_nogen',
+      brief: '阶段2：无代际回退验证',
+      start: 'parked'
+    })
+    assert(h3NoGen?.created === true && h3NoGen.task.workdir === h3Repo && !h3NoGen.task.worktree, '场景 H3b：缺 generationId 时严禁继承工作树，自动回退 repoDir')
+
+    fs.rmSync(path.join(h3Repo, '.git'), { recursive: true, force: true })
+    const gitMissingSrc = runtime.taskService.createTask({
+      title: '阶段1 缺失.git源',
+      prompt: 'p',
+      workdir: integPath,
+      backend: 'lead',
+      agentId: 'L',
+      issueId: 'iss_H3_nogit',
+      worktree: h3Worktree
+    })
+    runtime.store.update(gitMissingSrc.id, { integration: { branch: 'agentdeck/task-h3', mode: 'integration_branch' } })
+    const h3CorruptNext = runtime.taskService.resolveHandoffTask({
+      sourceTaskId: gitMissingSrc.id,
+      issueId: 'iss_H3_nogit',
+      brief: '阶段2：源仓库 .git 缺失回退验证',
+      start: 'parked'
+    })
+    assert(h3CorruptNext?.created === true, '场景 H3b：.git 缺失后继建单成功')
+    assert(h3CorruptNext.task.workdir === h3Repo && !h3CorruptNext.task.worktree, '场景 H3b：源仓库 .git 缺失时严禁继承陈旧 worktree，自动回退 repoDir')
+  } finally {
+    fs.rmSync(h3Repo, { recursive: true, force: true })
+  }
 }
 await runtime.close()
 console.log('\n✅ CONTINUE SMOKE PASSED')

@@ -21,7 +21,7 @@ import { bindTurn, turnErrorWithReason } from './types'
 import { buildClaudeMcpConfig } from './mcp-injection'
 import type { BackgroundTaskKind, ContextUsagePatch, MonitorEventLiveness, MonitorEventProgress, TaskEvent, ThinkingLevel, ToolEditMeta } from '../../shared/types'
 import { ladderFor, resolveThinkingLevel } from '../../shared/thinking'
-import { isJsonObject, jsonNumber, jsonObject, jsonString, runCliJsonl, toolEvent, type CliJsonlRunner, type JsonObject } from './cli-common'
+import { isJsonObject, jsonNumber, jsonObject, jsonString, resolveBackendCwd, runCliJsonl, toolEvent, type CliJsonlRunner, type JsonObject } from './cli-common'
 import { parseEditMeta, stringifyToolArgs } from './edit-meta'
 import { resolveCli, probeCli } from './cli-locator'
 import { attachBackgroundWaitMonitor, bgDrainGraceMs, bgStaleCapMs, bgWaitCapMs, buildBackgroundWaitSnapshot, formatBgDuration, type BackgroundTaskRecord } from './background-tasks'
@@ -945,7 +945,7 @@ export function createClaudeBackend(): AgentBackend {
         '--resume', sessionId,
         ...(compactModel ? ['--model', compactModel] : [])
       ],
-      cwd: opts.workdir || process.cwd(),
+      cwd: resolveBackendCwd(opts.workdir),
       stdin: opts.instructions?.trim() ? `/compact ${opts.instructions.trim()}` : '/compact',
       ...(opts.connection
         ? { env: { ANTHROPIC_BASE_URL: opts.connection.baseURL, ANTHROPIC_AUTH_TOKEN: opts.connection.apiKey } }
@@ -1031,7 +1031,7 @@ export function createClaudeBackend(): AgentBackend {
       return p.ok ? { ok: true, detail: `claude ${p.version}` } : { ok: false, detail: p.error ?? '未安装' }
     },
     async start({ prompt, workdir, events: rawEvents, resumeSessionId, forkFromSessionId, model, connection, thinking, thinkingProtocol, systemPrompt, mcpEndpoint, extraMcpServers, turn, idleTimeoutMs }) {
-      const dir = workdir || process.cwd()
+      const dir = resolveBackendCwd(workdir)
       let own: Pick<CliJsonlRunner, 'kill' | 'isDetached'> | null = null
       // 当前回合的逃生舱：会话级 completeBackgroundWait 透传给最近一个回合的进程句柄
       let bgEscape: (() => Promise<{ ok: boolean; error?: string }>) | null = null

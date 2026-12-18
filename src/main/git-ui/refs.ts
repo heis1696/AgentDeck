@@ -78,7 +78,7 @@ function parseWorktreeBranches(raw: string, currentDir: string): Map<string, str
 export async function getRefs(ctx: RepoContext): Promise<GitUiResult<GitRefsData>> {
   try {
     const [branches, remotes, tags, stashes, worktrees] = await Promise.all([
-      ctx.git(['for-each-ref', '--format=%(refname:strip=2)%00%(HEAD)%00%(upstream:short)%00%(upstream:track)%00%(upstream:trackshort)', 'refs/heads']),
+      ctx.git(['for-each-ref', '--format=%(refname:strip=2)%00%(HEAD)%00%(upstream:short)%00%(upstream:track)%00%(upstream:trackshort)%00%(objectname)', 'refs/heads']),
       ctx.git(['for-each-ref', '--format=%(refname:strip=3)%00%(refname:strip=2)%00%(objectname)%00%(symref)', 'refs/remotes']),
       ctx.git(['for-each-ref', '--sort=-creatordate', '--format=%(refname:strip=2)%00%(objectname)%00%(objectname:short)%00%(creatordate:iso-strict)%00%(subject)', 'refs/tags']),
       ctx.git(['stash', 'list', '--format=%gd%x00%gs%x00%aI%x00%H']),
@@ -87,12 +87,13 @@ export async function getRefs(ctx: RepoContext): Promise<GitUiResult<GitRefsData
     for (const result of [branches, remotes, tags, stashes]) check(result, '读取引用')
     const occupied = worktrees?.ok && !worktrees.truncated ? parseWorktreeBranches(worktrees.stdout, ctx.dir) : new Map<string, string>()
     const localBranches: GitRefsData['localBranches'] = branches.stdout.split('\n').filter(Boolean).map(line => {
-      const [name, head, upstream, track, direction] = line.split('\0')
+      const [name, head, upstream, track, direction, sha] = line.split('\0')
       const nums = (track?.match(/\d+/g) ?? []).map(Number)
       const checkedOutWorktree = occupied.get(name)
       return {
         name,
         current: head === '*',
+        sha: sha?.trim(),
         ...(upstream ? { upstream } : {}),
         ahead: direction === '>' || direction === '<>' ? nums[0] || 0 : 0,
         behind: direction === '<' ? nums[0] || 0 : direction === '<>' ? nums[1] || 0 : 0,
@@ -144,8 +145,14 @@ export async function branchOp(write: WriteContext, input: GitBranchOpInput): Pr
       if (input.refKind) await exactRef(git, targetRef)
       const current = await git(['symbolic-ref', '--quiet', '--short', 'HEAD'])
       if (targetRef.startsWith('refs/heads/') && current.ok && current.stdout.trim() === input.name) throw new RefError('不能对当前分支执行此操作', 'bad-request')
-      if (input.op === 'merge') args = ['merge', '--no-edit', ...(input.noFf ? ['--no-ff'] : []), '--', targetRef]
-      else args = ['rebase', '--', targetRef]
+      if (input.op === 'merge') {
+        if (!current.ok || current.truncated) throw new RefError('请先切换到本地分支', 'bad-request')
+        if (/^refs\/(heads|remotes\/[^/]+)\/agentdeck\//i.test(targetRef)) throw new RefError('内部工作分支请通过任务审查应用到工作区', 'bad-request')
+        if (input.noFf && input.ffOnly) throw new RefError('合并方式互斥', 'bad-request')
+        const source = await commitRef(git, targetRef)
+        if (source !== input.expectedSourceSha) throw new RefError('合并来源已变化，请刷新后重新选择', 'stale-ref')
+        args = ['-c', `branch.${current.stdout.trim()}.mergeOptions=`, 'merge', '--no-edit', '--commit', input.ffOnly ? '--ff-only' : input.noFf ? '--no-ff' : '--ff', '--', source]
+      } else args = ['rebase', '--', targetRef]
     }
     const result = await git(args, { readOnly: false, ...(input.op === 'merge' || input.op === 'rebase' ? { env: { GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true' } } : {}) })
     if (!result.ok && (input.op === 'merge' || input.op === 'rebase')) return conflict(git, result, input.op)
