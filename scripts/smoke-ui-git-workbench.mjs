@@ -326,6 +326,7 @@ const normalizeOrigin = raw => {
     return `${parsed.protocol}//${parsed.hostname.toLowerCase()}${port}`
   } catch { return raw.trim() }
 }
+const pushPreview = { op: 'push', summary: 'main → origin/main', pushToken: 'confirmed', pushTargetKey: 'main-origin', canAutoPull: true }
 const api = window.agentdeck.gitUi = {
   repos: async dirs => {
     remember('repos', dirs)
@@ -414,7 +415,7 @@ const api = window.agentdeck.gitUi = {
   ignoreFile: command('ignoreFile', { added: ['src/a.txt'], skipped: [] }),
   revealFile: command('revealFile', request => ({ path: `${request.dir}/${request.file}` })),
   sync: request => {
-    if (request.previewPush) return Promise.resolve(ok({ op: 'push', summary: 'main → origin/main', pushToken: 'confirmed', canAutoPull: true }))
+    if (request.previewPush) return Promise.resolve(ok(pushPreview))
     remember('sync', request)
     return syncMode === 'pending' ? new Promise(resolve => { releaseSync = resolve }) : Promise.resolve(ok({ op: request.op, summary: '同步完成' }))
   },
@@ -791,12 +792,39 @@ async function triggerFetch() {
   await click(syncMoreBtn())
   await click(menuItem(/仅检查远端更新/))
 }
-await click(button(/首次推送|推送/, query('.gw-topbar')))
-await confirm()
+const clickPush = () => click(button(/首次推送|推送/, query('.gw-topbar')))
+const beforeFirstPush = count('sync')
+await clickPush()
+assert.equal(ui.getState().confirm?.danger, false, '首次普通推送使用常规确认')
+await act(async () => { ui.confirmHost.respond(false) })
+assert.equal(count('sync'), beforeFirstPush)
+await clickPush()
+await confirm(false)
 assert.equal(last('sync').op, 'push')
 assert.equal(last('sync').setUpstream, true)
 assert.equal(last('sync').expectedHeadSha, head)
 assert.equal(last('sync').expectedBranch, 'main')
+pushPreview.pushToken = 'new-preview'
+await clickPush()
+assert.ok(!ui.getState().confirm, '相同目标普通推送无需再次确认')
+assert.equal(last('sync').pushToken, 'new-preview')
+pushPreview.pushWorkerKey = 'legacy'
+await clickPush()
+await confirm()
+pushPreview.pushToken = 'new-head'
+await clickPush()
+assert.ok(!ui.getState().confirm, '同一批已确认的 Worker 历史不重复提醒')
+assert.equal(last('sync').pushToken, 'new-head')
+pushPreview.pushWorkerKey = 'more-workers'
+await clickPush()
+assert.equal(ui.getState().confirm?.danger, true)
+await act(async () => { ui.confirmHost.respond(false) })
+delete pushPreview.pushWorkerKey
+pushPreview.pushTargetKey = 'another-remote'
+await clickPush()
+assert.equal(ui.getState().confirm?.danger, false, '切换目标应重新确认')
+await act(async () => { ui.confirmHost.respond(false) })
+pushPreview.pushTargetKey = 'main-origin'
 // 默认拉取模式必须是智能合并 (merge)，无需手动选模式
 await click(button(/^拉取$/, query('.gw-topbar')))
 assert.equal(last('sync').op, 'pull')
@@ -1415,7 +1443,7 @@ assert.deepEqual(added, ['/picked-repo'])
   let interactiveAuthOutcome = 'success'
   let failEvenWithSaved = false
   api.sync = async request => {
-    if (request.previewPush) return Promise.resolve(ok({ op: 'push', summary: 'main → origin/main', pushToken: 'confirmed', canAutoPull: true }))
+    if (request.previewPush) return ok(pushPreview)
     remember('sync', request)
     if (request.allowInteractiveAuth) {
       if (interactiveAuthOutcome === 'oauth-missing') {
@@ -1660,7 +1688,7 @@ assert.deepEqual(added, ['/picked-repo'])
   await click(menuItem(/变基更新/))
   for (const [operation, label] of [['pull', /^拉取$/], ['push', /首次推送|推送/]]) {
     await click(button(label, query('.gw-topbar')))
-    if (operation === 'push') await confirm()
+    if (operation === 'push') assert.ok(!ui.getState().confirm)
     await waitFor(() => !!query('.gw-cred-dialog[role=dialog]', document), `${operation} 认证失败直弹登录窗`)
     const originalRequest = last('sync')
     const opDialog = query('.gw-cred-dialog[role=dialog]', document)
@@ -1775,7 +1803,7 @@ assert.deepEqual(added, ['/picked-repo'])
   const mergedHead = 'f'.repeat(40)
   let pushAttempt = 0
   api.sync = async request => {
-    if (request.previewPush) return Promise.resolve(ok({ op: 'push', summary: 'main → origin/main', pushToken: 'confirmed', canAutoPull: true }))
+    if (request.previewPush) return ok({ ...pushPreview, pushTargetKey: 'auto-pull', pushToken: request.expectedHeadSha })
     remember('sync', request)
     if (request.op === 'push' && pushAttempt === 0) {
       pushAttempt++
@@ -1789,22 +1817,22 @@ assert.deepEqual(added, ['/picked-repo'])
   }
   const syncStart = count('sync')
   await click(button(/首次推送|推送/, query('.gw-topbar')))
-  await confirm()
-  await confirm()
+  await confirm(false)
+  assert.ok(!ui.getState().confirm, '自动拉取后同一目标不重复确认')
   await waitFor(() => count('sync') === syncStart + 3, '推送遇 non-fast-forward 应自动拉取并重试推送')
   assert.deepEqual(calls.filter(([name]) => name === 'sync').slice(-3).map(([, req]) => req.op), ['push', 'pull', 'push'])
   assert.equal(last('sync').expectedHeadSha, mergedHead, '自动拉取后重试推送应携带最新 HEAD SHA')
+  assert.equal(last('sync').pushToken, mergedHead, '自动拉取后应重新预览')
   status = { ...dirty, behind: 2 }
   await refresh()
   const beforeDrift = count('sync')
   api.sync = async request => {
-    if (request.previewPush) return Promise.resolve(ok({ op: 'push', summary: 'main → origin/main', pushToken: 'confirmed', canAutoPull: true }))
+    if (request.previewPush) return ok(pushPreview)
     remember('sync', request)
     status = { ...dirty, branch: 'changed-elsewhere' }
     return ok({ op: request.op, summary: '拉取完成' })
   }
   await click(button(/首次推送|推送/, query('.gw-topbar')))
-  await confirm()
   assert.equal(count('sync'), beforeDrift + 1, '自动拉取后分支发生变化，不得继续推送')
   assert.equal(last('sync').op, 'pull')
   status = dirty
@@ -1812,7 +1840,7 @@ assert.deepEqual(added, ['/picked-repo'])
 
   // 冲突自动派 Agent 解决开关：默认关闭不自动派单；开启后拉取遇冲突自动派发 resolve-conflict
   api.sync = async request => {
-    if (request.previewPush) return Promise.resolve(ok({ op: 'push', summary: 'main → origin/main', pushToken: 'confirmed', canAutoPull: true }))
+    if (request.previewPush) return ok(pushPreview)
     remember('sync', request)
     return { ok: false, code: 'conflict', error: 'CONFLICT in src/a.txt', conflictKind: 'merge', conflictFiles: ['src/a.txt'] }
   }

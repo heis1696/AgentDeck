@@ -186,16 +186,23 @@ async function pushArgs(ctx: WriteContext, signal?: AbortSignal) {
   const range = [...(known ? [`^${remoteSha}`] : []), head.stdout.trim(), '--']
   const count = await ctx.git(['rev-list', '--count', ...range], { signal })
   if (!count.ok || count.truncated || count.cancelled) return commandFailure(count, signal)
-  let workers = await ctx.git(['rev-list', '-1', '--author=AgentDeck Worker', ...range], { signal })
-  if (workers.ok && !workers.truncated && !workers.cancelled && !workers.stdout.trim()) {
-    workers = await ctx.git(['rev-list', '-1', '--committer=AgentDeck Worker', ...range], { signal })
+  const workers = new Set<string>()
+  for (const field of ['author', 'committer']) {
+    const matches = await ctx.git(['rev-list', `--${field}=AgentDeck Worker`, ...range], { signal })
+    if (!matches.ok || matches.truncated || matches.cancelled) return commandFailure(matches, signal)
+    for (const sha of matches.stdout.split(/\r?\n/)) if (sha) workers.add(sha)
   }
-  if (!workers.ok || workers.truncated || workers.cancelled) return commandFailure(workers, signal)
-  const summary = `${branchName} → ${destination}，${known ? '按远端当前记录' : '远端基线未知，按全部可达历史'}估算 ${count.stdout.trim()} 条提交。${workers.stdout.trim() ? '警告！包含 AgentDeck Worker 提交，可能泄露内部信息，建议取消并检查历史。' : ''}`
-  const pushToken = createHash('sha256').update(JSON.stringify([source, remote, target, urls.stdout, head.stdout, remoteSha, canAutoPull, configuredName, merge.stdout, summary])).digest('hex')
+  const pushTargetKey = createHash('sha256').update(JSON.stringify([ctx.gitDir, source, remote, target, urls.stdout])).digest('hex')
+  const pushWorkerKey = workers.size ? createHash('sha256').update(JSON.stringify([known, ...[...workers].sort()])).digest('hex') : undefined
+  const scope = known ? `预计推送 ${count.stdout.trim()} 条提交。` : '暂时无法核实远端已有的提交。'
+  const warning = !workers.size ? '' : known
+    ? `待推送记录中包含 ${workers.size} 条 AgentDeck Worker 提交，可能泄露内部信息，建议取消并检查历史。`
+    : `本地历史中有 ${workers.size} 条 AgentDeck Worker 提交，可能已在远端。请先检查是否会发布内部信息。`
+  const summary = `${branchName} → ${destination}。${scope}${warning}`
+  const pushToken = createHash('sha256').update(JSON.stringify([pushTargetKey, pushWorkerKey, head.stdout, remoteSha, canAutoPull, configuredName, merge.stdout, summary])).digest('hex')
   const setUpstream = !merge.stdout.trim() && (!configuredName || configuredName === remote)
   const args = ['push', '--progress', '--no-follow-tags', '--recurse-submodules=no', '--', remote, `${head.stdout.trim()}:${target}`]
-  return { args, remote, target, summary, pushToken, canAutoPull, url: urls.stdout.trim(), branchName, destination, setUpstream }
+  return { args, remote, target, summary, pushToken, pushTargetKey, pushWorkerKey, canAutoPull, url: urls.stdout.trim(), branchName, destination, setUpstream }
 }
 
 async function conflictDetails(ctx: WriteContext): Promise<{ conflictKind?: GitConflictKind; conflictFiles?: string[] }> {
@@ -259,7 +266,10 @@ export async function sync(
     else {
       const result = await pushArgs(ctx, signal)
       if ('ok' in result) return result
-      if (input.previewPush) return { ok: true, data: { op: 'push', summary: result.summary, pushToken: result.pushToken, canAutoPull: result.canAutoPull } }
+      if (input.previewPush) {
+        const { summary, pushToken, pushTargetKey, pushWorkerKey, canAutoPull } = result
+        return { ok: true, data: { op: 'push', summary, pushToken, pushTargetKey, pushWorkerKey, canAutoPull } }
+      }
       if (input.pushToken !== result.pushToken) return { ok: false, code: 'stale-ref', error: '请重新确认推送目标和提交记录' }
       args = result.args
       push = result

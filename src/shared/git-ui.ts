@@ -373,6 +373,8 @@ export interface GitSyncInput {
 export interface GitSyncData {
   canAutoPull?: boolean
   pushToken?: string
+  pushTargetKey?: string
+  pushWorkerKey?: string
   op: 'fetch' | 'pull' | 'push'
   summary: string
   conflictFiles?: string[]

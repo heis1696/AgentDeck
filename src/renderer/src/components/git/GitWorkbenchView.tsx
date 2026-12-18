@@ -112,6 +112,26 @@ const PULL_STRATEGY_LABEL: Record<GitPullMode, string> = {
 
 const PUSH_BEHIND_PATTERN = /non-fast-forward|fetch first|contains work that you do not have locally|tip of your current branch is behind|\[rejected\]/i
 
+async function confirmPush(preview: GitSyncData, snapshot: GitWorkbenchStatus, current: () => GitWorkbenchStatus | undefined) {
+  const key = preview.pushTargetKey && `agentdeck:git-workbench:push:${preview.pushTargetKey}`
+  let previous: string | null = null
+  try { if (key) previous = window.localStorage.getItem(key) } catch {}
+  const risk = preview.pushWorkerKey
+  const ask = !previous || (risk && previous !== risk)
+  if (ask && !await ui.confirm({
+    title: risk ? '检查 AgentDeck Worker 提交' : '首次推送到此目标？',
+    body: `${preview.summary}\n确认后，向同一目标正常推送时不再询问。`,
+    confirmText: risk ? '仍然推送' : '推送',
+    danger: !!risk
+  })) return false
+  const latest = current()
+  if (!latest || !sameRevision(snapshot, latest)) return false
+  if (ask && key) {
+    try { window.localStorage.setItem(key, risk || 'confirmed') } catch {}
+  }
+  return true
+}
+
 function readPullMode(): GitPullMode {
   try {
     const saved = window.localStorage.getItem(pullModeKey)
@@ -799,8 +819,7 @@ function Repository({ active, api, location, repos, repoCache, choice, onRepo, o
         if (!preview.ok) return ui.toast.error(preview.error)
         if (!mounted.current || !preview.data.pushToken) return
         allowAutoPull = allowAutoPull && preview.data.canAutoPull === true
-        if (!await commands.confirm('确认推送？', preview.data.summary + (allowAutoPull ? '远端领先时会先拉取，更新后需再次确认推送。' : ''), '推送')) return
-        if (!mounted.current || !latestStatus.current || !sameRevision(snapshot, latestStatus.current)) return
+        if (!await confirmPush(preview.data, snapshot, () => mounted.current ? latestStatus.current : undefined)) return
         pushToken = preview.data.pushToken
       } catch (reason) { showError(reason); return }
     }
