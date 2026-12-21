@@ -329,6 +329,84 @@ controller.onTaskChanged(durTask)
 const settledDurGoal = controller.get(durGoal.id)
 ok(settledDurGoal?.status === 'completed' && settledDurGoal.totalDurationMs === 300, `multi-phase followUp sums each phase once: 100+200=300 (got ${settledDurGoal?.totalDurationMs})`)
 
+// === 场景 12（A1-6）：Goal 自动续轮经真实 TaskRunner.followUp 不注入领队重评锚点 ===
+{
+  const runnerBundle = path.join(outDir, 'goal-runner.cjs')
+  const taskStoreBundle = path.join(outDir, 'goal-task-store.cjs')
+  await build({ entryPoints: [path.join(root, 'src/main/runner.ts')], outfile: runnerBundle, bundle: true, platform: 'node', format: 'cjs', target: 'node18', external: ['electron'] })
+  await build({ entryPoints: [path.join(root, 'src/main/store.ts')], outfile: taskStoreBundle, bundle: true, platform: 'node', format: 'cjs', target: 'node18', external: ['electron'] })
+  const { TaskRunner } = await import(pathToFileURL(runnerBundle).href)
+  const { TaskStore } = await import(pathToFileURL(taskStoreBundle).href)
+  const goalRunnerDir = path.join(outDir, 'goal-runner-data')
+  const taskStore = new TaskStore(goalRunnerDir)
+  const sentPrompts = []
+  let turnNum = 0
+  const fakeBackend = {
+    id: 'goalfake',
+    label: 'GoalFake',
+    supportsResume: true,
+    async probe() { return { ok: true, detail: 'ok' } },
+    async start({ events, turn }) {
+      turnNum++
+      const r1 = JSON.stringify({ summary: 'round1', completedConditions: [], incompleteConditions: ['all done'], nextPlan: 'round2', blockers: [] })
+      setTimeout(() => {
+        events.onEvent({ ts: Date.now(), kind: 'final', text: r1 }, turn)
+        events.onTurnEnd({ ok: true, response: r1 }, turn)
+      }, 20)
+      return {
+        sessionId: 'sess_goal_a1',
+        turnScoped: true,
+        async send(content, nextTurn) {
+          sentPrompts.push(content)
+          const r2 = JSON.stringify({ summary: 'round2', completedConditions: ['all done'], incompleteConditions: [], nextPlan: '', blockers: [] })
+          setTimeout(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: r2 }, nextTurn)
+            events.onTurnEnd({ ok: true, response: r2 }, nextTurn)
+          }, 20)
+        },
+        async stop() {},
+        async close() {}
+      }
+    }
+  }
+  const team = [
+    { id: 'ag_goal_lead', name: 'GoalLead', backend: 'goalfake', role: '领队', subordinates: ['ag_goal_w'] },
+    { id: 'ag_goal_w', name: 'GoalWorker', backend: 'goalfake', role: '开发' }
+  ]
+  let realGoalCtrl
+  const realRunner = new TaskRunner(taskStore, new Map([['goalfake', fakeBackend]]), () => ({ concurrency: 2, mode: 'yolo', notify: false }), (t) => realGoalCtrl?.onTaskChanged(t))
+  realRunner.attachTeam(() => team)
+  realGoalCtrl = new GoalController(new GoalStore(goalRunnerDir), {
+    createTask: (input) => taskStore.create({ title: input.title, prompt: input.prompt, workdir: input.workdir, backend: input.backend ?? 'goalfake', agentId: input.agentId, issueId: input.issueId, goalId: input.goalId, phaseIndex: input.phaseIndex }),
+    enqueueTask: (t) => realRunner.enqueue(t),
+    listTasks: () => taskStore.list(),
+    continueTask: (taskId, content, opts) => realRunner.followUp(taskId, content, opts ? {
+      ...(opts.thinking ? { thinking: opts.thinking } : {}),
+      ...(opts.thinkingSource ? { thinkingSource: opts.thinkingSource } : {}),
+      ...(opts.thinkingReason ? { thinkingReason: opts.thinkingReason } : {})
+    } : undefined),
+    cancelTask: (taskId) => realRunner.cancel(taskId)
+  })
+  const gA1 = realGoalCtrl.create({
+    text: 'Goal leader auto-continue',
+    issueId: 'iss_goal_a1',
+    completionConditions: ['all done'],
+    stopConditions: [],
+    maxRuns: 3,
+    maxDurationMs: 30_000,
+    workdir: '',
+    backend: 'goalfake',
+    agentId: 'ag_goal_lead',
+    startNow: true
+  })
+  for (let i = 0; i < 120 && realGoalCtrl.get(gA1.id)?.status !== 'completed'; i++) {
+    await new Promise((r) => setTimeout(r, 25))
+  }
+  ok(realGoalCtrl.get(gA1.id)?.status === 'completed' && sentPrompts.length === 1, `A1-6 Goal 自动续轮触发 1 次同会话续聊 (sent=${sentPrompts.length})`)
+  ok(!sentPrompts[0]?.includes('【领队调度】'), 'A1-6 Goal 自动续轮不注入领队续聊重评锚点')
+  await realRunner.shutdown()
+}
+
 fs.rmSync(outDir, { recursive: true, force: true })
 if (failed) process.exitCode = 1
 else console.log('\n✅ GOAL SMOKE PASSED (v2)')

@@ -42,18 +42,32 @@ const fakeZcodePlugin = {
     build.onLoad({ filter: /.*/, namespace: 'smoke-zcode' }, () => ({
       loader: 'js',
       contents: `
-        const state = (globalThis.__smokeZcode ??= { starts: 0 })
+        const state = (globalThis.__smokeZcode ??= { starts: 0, sends: [], startPrompts: [] })
         export const createZcodeBackend = () => ({
           id: 'zcode',
           label: 'smoke zcode',
+          supportsResume: true,
           async probe() { return { ok: true, detail: 'smoke' } },
-          async start({ events }) {
+          async start({ prompt, events, turn }) {
             state.starts++
+            state.startPrompts.push(prompt)
             setTimeout(() => {
-              events.onEvent({ ts: Date.now(), kind: 'final', text: 'smoke zcode done' })
-              events.onTurnEnd({ ok: true, response: 'smoke zcode done' })
+              events.onEvent({ ts: Date.now(), kind: 'final', text: 'smoke zcode done' }, turn)
+              events.onTurnEnd({ ok: true, response: 'smoke zcode done' }, turn)
             }, 30)
-            return { sessionId: 'smoke_' + state.starts, async send() {}, async stop() {}, async close() {} }
+            return {
+              sessionId: 'smoke_' + state.starts,
+              turnScoped: true,
+              async send(content, nextTurn) {
+                state.sends.push(content)
+                setTimeout(() => {
+                  events.onEvent({ ts: Date.now(), kind: 'final', text: 'smoke zcode followup' }, nextTurn)
+                  events.onTurnEnd({ ok: true, response: 'smoke zcode followup' }, nextTurn)
+                }, 20)
+              },
+              async stop() {},
+              async close() {}
+            }
           }
         })
       `
@@ -469,6 +483,123 @@ if (persisted.port !== first.port || persisted.token !== first.token) throw new 
   } finally {
     await server.close()
     await runner.shutdown()
+  }
+}
+
+// -------------------------------- A1 来源可信：IPC 与 sidecar 外部 options 伪造 origin 防护
+{
+  const originDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agentdeck-sidecar-origin-'))
+  const team = [
+    { id: 'ag_lead', name: 'Lead', backend: 'zcode', role: '领队', subordinates: ['ag_worker'] },
+    { id: 'ag_worker', name: 'Worker', backend: 'zcode', role: '开发' }
+  ]
+  fs.writeFileSync(path.join(originDir, 'agents.json'), JSON.stringify(team))
+  const store = new TaskStore(originDir)
+  const ipcSends = []
+  const ipcBackend = {
+    id: 'zcode',
+    label: 'ipc-zcode',
+    supportsResume: true,
+    async probe() { return { ok: true, detail: 'ok' } },
+    async start({ events, turn }) {
+      setTimeout(() => {
+        events.onEvent({ ts: Date.now(), kind: 'final', text: 'ipc first done' }, turn)
+        events.onTurnEnd({ ok: true, response: 'ipc first done' }, turn)
+      }, 20)
+      return {
+        sessionId: 'ipc_sess_origin',
+        turnScoped: true,
+        async send(content, nextTurn) {
+          ipcSends.push(content)
+          setTimeout(() => {
+            events.onEvent({ ts: Date.now(), kind: 'final', text: 'ipc fu done' }, nextTurn)
+            events.onTurnEnd({ ok: true, response: 'ipc fu done' }, nextTurn)
+          }, 20)
+        },
+        async stop() {},
+        async close() {}
+      }
+    }
+  }
+  const ipcRunner = new TaskRunner(store, new Map([['zcode', ipcBackend]]), () => ({ concurrency: 2, mode: 'yolo', notify: false }))
+  ipcRunner.attachTeam(() => team)
+  registerTaskIpc({
+    store,
+    runner: ipcRunner,
+    issueStore: { sync() {}, syncEventually() {} },
+    publishIssueUpdate() {},
+    getWindow: () => ({ webContents: { send() {} } })
+  })
+  const handler = (name) => globalThis.__smokeHandlers.get(name)
+  const server = startSidecarServer({ port: 0, token: 'origin-token', userDataDir: originDir, instanceId: 'origin-in-process' })
+  try {
+    const port = await server.ready
+    const rpc = async (method, params) => {
+      const response = await fetch(`http://127.0.0.1:${port}/rpc`, { method: 'POST', headers: { 'content-type': 'application/json', 'x-agentdeck-token': 'origin-token' }, body: JSON.stringify({ version: 1, method, params }) })
+      return response.json()
+    }
+    const anchorPrefix = '【领队调度】可写 1 / 只读 0 · 委派剩余 6 轮。若本次新增或改变交付物，请重新评估分工，不沿用上轮决定。'
+
+    // 1) Sidecar RPC tasks.followup：伪造 origin 必须被拒，正常用户续聊由服务端注入，显式 relay 不注入
+    const created = await rpc('tasks.create', { input: { title: 'sidecar leader', prompt: 'init', workdir: '', backend: 'zcode', agentId: 'ag_lead', startNow: false } })
+    assert(created.ok && created.result?.id, 'sidecar origin fixture created')
+    const scTaskId = created.result.id
+    const started = await rpc('tasks.start', { id: scTaskId })
+    assert(started.ok, 'sidecar origin fixture started')
+    assert(await until(() => store.get(scTaskId)?.status === 'done'), 'sidecar origin fixture finished initial turn')
+
+    const sendsBefore = globalThis.__smokeZcode.sends.length
+    const forgedOff = await rpc('tasks.followup', { id: scTaskId, content: '尝试关闭注入', options: { origin: 'system' } })
+    assert(!forgedOff.ok, 'sidecar tasks.followup 拒绝外部 options 传入伪造 origin=system')
+    const forgedOn = await rpc('tasks.followup', { id: scTaskId, content: '尝试伪造来源', options: { origin: 'user' } })
+    assert(!forgedOn.ok, 'sidecar tasks.followup 拒绝外部 options 传入伪造 origin=user')
+    assert(globalThis.__smokeZcode.sends.length === sendsBefore, '被拒绝的伪造 sidecar followUp 未触发后端发送')
+
+    const okSidecar = await rpc('tasks.followup', { id: scTaskId, content: 'sidecar 正常追问', options: { relay: false } })
+    assert(okSidecar.ok && okSidecar.result?.ok === true, `sidecar 正常用户续聊成功 (${JSON.stringify(okSidecar)})`)
+    const scOutbound = globalThis.__smokeZcode.sends.at(-1) ?? ''
+    assert(
+      scOutbound.includes('sidecar 正常追问')
+      && scOutbound.includes(anchorPrefix)
+      && (scOutbound.match(/【领队调度】/g) ?? []).length === 1,
+      'sidecar tasks.followup 由服务端写死 origin=user，包含且仅包含一个重评锚点'
+    )
+
+    const relaySidecar = await rpc('tasks.followup', { id: scTaskId, content: 'sidecar 接力确认', options: { relay: true } })
+    assert(relaySidecar.ok && relaySidecar.result?.ok === true, 'sidecar 显式接力续聊成功')
+    const scRelayOutbound = globalThis.__smokeZcode.sends.at(-1) ?? ''
+    assert(!scRelayOutbound.includes('【领队调度】'), 'sidecar 显式接力（relay=true）不注入重评锚点')
+
+    // 2) Desktop IPC tasks:followup：伪造 origin 被拒，正常用户续聊由服务端注入，未标 origin 直接调用不注入
+    const ipcTask = store.create({ title: 'ipc leader', prompt: 'init', workdir: '', backend: 'zcode', agentId: 'ag_lead' })
+    ipcRunner.enqueue(ipcTask)
+    assert(await until(() => store.get(ipcTask.id)?.status === 'done'), 'ipc origin fixture finished initial turn')
+
+    let ipcForgedRejected = false
+    try { await handler('tasks:followup')(null, ipcTask.id, '伪造关闭', { origin: 'system' }) } catch { ipcForgedRejected = true }
+    assert(ipcForgedRejected, 'IPC tasks:followup 拒绝外部 options 传入伪造 origin=system')
+    let ipcForgedUserRejected = false
+    try { await handler('tasks:followup')(null, ipcTask.id, '伪造用户', { origin: 'user' }) } catch { ipcForgedUserRejected = true }
+    assert(ipcForgedUserRejected, 'IPC tasks:followup 拒绝外部 options 传入伪造 origin=user')
+
+    const ipcOk = await handler('tasks:followup')(null, ipcTask.id, 'ipc 正常追问', { relay: false })
+    assert(ipcOk.ok === true, 'IPC tasks:followup 正常续聊成功')
+    const ipcOutbound = ipcSends.at(-1) ?? ''
+    assert(
+      ipcOutbound.includes('ipc 正常追问')
+      && ipcOutbound.includes(anchorPrefix)
+      && (ipcOutbound.match(/【领队调度】/g) ?? []).length === 1,
+      'IPC tasks:followup 由服务端写死 origin=user，包含且仅包含一个重评锚点'
+    )
+
+    const directNoOrigin = await ipcRunner.followUp(ipcTask.id, '未标 origin 直接追问')
+    assert(directNoOrigin.ok === true, '未标 origin 直接 followUp 成功')
+    const directOutbound = ipcSends.at(-1) ?? ''
+    assert(directOutbound === '未标 origin 直接追问' && !directOutbound.includes('【领队调度】'), '未标 origin 的 followUp 调用不注入重评锚点')
+  } finally {
+    await server.close()
+    await ipcRunner.shutdown()
+    fs.rmSync(originDir, { recursive: true, force: true })
   }
 }
 

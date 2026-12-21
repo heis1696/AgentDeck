@@ -336,7 +336,7 @@ export class AgentSessionRegistry {
       throwIfAborted(signal, `排队等待期间已取消（${agent.name}）`)
       const task = await this.ensure(agent.id, { meetingId, workdir: opts?.workdir, signal })
       throwIfAborted(signal, `会话回合已取消（${task.id}）：收到中止信号，不得恢复会话`)
-      // 只传回合协议开关：meetingId/workdir/signal 是注册表内部范围，不进入 runner 协议
+      // 只传回合协议开关：meetingId/workdir/signal 是注册表内部范围，不进入 runner 协议（且绝不传递 origin）
       const result = await this.runner.followUp(task.id, content, {
         collectFinal: opts?.collectFinal ?? true,
         consultDepth: opts?.consultDepth ?? 0,

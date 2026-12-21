@@ -664,7 +664,7 @@ const initMain = async (): Promise<void> => {
         council: input.council
       }, 'meeting'),
       enqueueTask: (task) => runner.enqueue(task),
-      followUpTask: (taskId, content, opts) => runner.followUp(taskId, content, opts),
+      followUpTask: (taskId, content, opts) => runner.followUp(taskId, content, opts ? { collectFinal: opts.collectFinal } : undefined),
       cancelTask: (taskId) => runner.cancel(taskId),
       hasPendingRetry: (taskId) => runner.hasPendingRetry(taskId),
       supportsResume: (backendId) => backends.get(backendId)?.supportsResume === true,
@@ -722,7 +722,7 @@ const initMain = async (): Promise<void> => {
         consult: input.consult
       }, 'meeting'),
       enqueueTask: (task) => runner.enqueue(task),
-      followUpTask: (taskId, content, opts) => runner.followUp(taskId, content, opts),
+      followUpTask: (taskId, content, opts) => runner.followUp(taskId, content, opts ? { collectFinal: opts.collectFinal, ...(opts.thinking ? { thinking: opts.thinking } : {}) } : undefined),
       cancelTask: (taskId) => runner.cancel(taskId),
       hasPendingRetry: (taskId) => runner.hasPendingRetry(taskId),
       supportsResume: (backendId) => backends.get(backendId)?.supportsResume === true,
@@ -1104,7 +1104,11 @@ const initMain = async (): Promise<void> => {
       },
       cancelTask: (taskId) => runner.cancel(taskId),
       listTasks: () => store.list(),
-      continueTask: (taskId, content, opts) => runner.followUp(taskId, content, opts),
+      continueTask: (taskId, content, opts) => runner.followUp(taskId, content, opts ? {
+        ...(opts.thinking ? { thinking: opts.thinking } : {}),
+        ...(opts.thinkingSource ? { thinkingSource: opts.thinkingSource } : {}),
+        ...(opts.thinkingReason ? { thinkingReason: opts.thinkingReason } : {})
+      } : undefined),
       isAutoThinking: (agentId) => !!agentId && agents.find((agent) => agent.id === agentId)?.thinking === 'auto',
       resolveTransport: resolveBackendTransport,
       onGuard: (goal, reason, detail) => {

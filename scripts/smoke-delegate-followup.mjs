@@ -266,7 +266,10 @@ console.log('场景 1+7：写代码子单 fail→追问→pass 全链路（池�
       id: 'wf1', agentId: 'ag_w1', name: 'Coder', resumeRequiresSameCwd: true,
       onWork: async ({ prompt, workdir }) => {
         if (prompt.includes('文件A')) { fs.writeFileSync(path.join(workdir, 'a.txt'), 'a A 版\n'); return '已完成文件A' }
-        if (prompt.includes('文件B')) { fs.writeFileSync(path.join(workdir, 'b.txt'), 'b B 版\n'); return '追问轮已完成文件B' }
+        if (prompt.includes('文件B')) {
+          check(!prompt.includes('【领队调度】'), 'A1-6 领队原单追问（agentdeck_followup_worker）不向子单注入领队续聊重评锚点')
+          fs.writeFileSync(path.join(workdir, 'b.txt'), 'b B 版\n'); return '追问轮已完成文件B'
+        }
         return '无操作'
       }
     }],

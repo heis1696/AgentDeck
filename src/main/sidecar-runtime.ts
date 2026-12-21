@@ -134,7 +134,11 @@ export class SidecarRuntime {
       startTask: (task) => prepareManualTaskStart(this.store, task.id) ?? this.store.get(task.id) ?? task,
       cancelTask: (taskId) => this.runner.cancel(taskId),
       listTasks: () => this.store.list(),
-      continueTask: (taskId, content, opts) => this.runner.followUp(taskId, content, opts),
+      continueTask: (taskId, content, opts) => this.runner.followUp(taskId, content, opts ? {
+        ...(opts.thinking ? { thinking: opts.thinking } : {}),
+        ...(opts.thinkingSource ? { thinkingSource: opts.thinkingSource } : {}),
+        ...(opts.thinkingReason ? { thinkingReason: opts.thinkingReason } : {})
+      } : undefined),
       isAutoThinking: (agentId) => !!agentId && this.agents.find((agent) => agent.id === agentId)?.thinking === 'auto',
       maxRetryAttempts: () => this.settings.maxRetryAttempts
     })

@@ -4,6 +4,7 @@
 // agentdeck_submit_review / agentdeck_record_round / agentdeck_handoff_phase、
 // 常驻会话 followUp Token 闲置拒绝与重绑、逃生开关 AGENTDECK_DELEGATION_TRANSPORT=prompt、
 // 权限自动放行与 Host Framing 渲染卫生。
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -782,6 +783,490 @@ console.log('3. 端到端 MCP 委派闭环：')
     const readStale = await mcpCall(ep2, 'agentdeck_read_report', { seq: 1 }, 602)
     check(readStale.isError, '6：rebindOrRegisterRun 后旧 Run activeReports 已清空，不再串号返回旧报告')
     await srv.close()
+  }
+
+  // ================= 7. E 工具描述体积计量、基线缩减与硬预算（验收 18 / 19） =================
+  console.log('7. 工具描述体积计量、基线缩减与硬预算：')
+  {
+    const utf8Bytes = (str) => Buffer.byteLength(str, 'utf8')
+    const sha256Hex = (str) => createHash('sha256').update(str, 'utf8').digest('hex')
+    const measureTools = (tools) => ({
+      toolsCount: tools.length,
+      toolsJsonBytes: utf8Bytes(JSON.stringify(tools)),
+      inputSchemasJsonBytes: tools.reduce((sum, tool) => sum + utf8Bytes(JSON.stringify(tool.inputSchema)), 0),
+      topLevelDescriptionBytes: tools.reduce((sum, tool) => sum + utf8Bytes(tool.description ?? ''), 0)
+    })
+    const fetchTools = async (endpoint, id = 700) => {
+      const res = await mcpPost(endpoint, { jsonrpc: '2.0', id, method: 'tools/list' })
+      return res.json.result.tools
+    }
+    const makeWorker = (index) => ({
+      id: `w_${index}`,
+      name: `队员${String(index).padStart(2, '0')}`,
+      backend: index % 2 ? 'codex' : 'zcode',
+      role: index % 3 === 0 ? '审码员' : '工程师',
+      ...(index % 3 === 0 ? { sharedWorkspace: true } : {}),
+      note: `专长模块${index}`
+    })
+    const makeWorkers = (count) => Array.from({ length: count }, (_, idx) => makeWorker(idx + 1))
+    const stubPorts = {
+      askUser: () => ({ ok: true, questionId: 'q_metric' }),
+      readParentTask: () => ({ ok: false, error: 'noop' }),
+      workspaceMemory: {
+        getIndex: async () => [],
+        read: async () => ({ ok: true, entries: [], missingIds: [] }),
+        search: async () => ({ ok: true, entries: [] }),
+        upsert: async () => ({ ok: true }),
+        delete: async () => ({ ok: true })
+      },
+      teamEvolution: {
+        getReviews: () => ({ ok: true, workers: [] }),
+        cloneWorker: async () => ({ ok: false, error: 'noop' }),
+        tuneWorker: async () => ({ ok: false, error: 'noop' }),
+        retireWorker: async () => ({ ok: false, error: 'noop' }),
+        togglePrototype: async () => ({ ok: false, error: 'noop' })
+      },
+      innerCouncil: { convene: async () => ({ ok: false, error: 'noop' }) },
+      familyNotes: {
+        add: () => ({ ok: true }),
+        update: () => ({ ok: true }),
+        remove: () => ({ ok: true })
+      }
+    }
+    const makeProfileBinding = (taskId, snap, extraPorts = {}) => ({
+      taskId,
+      runId: `run_${taskId}`,
+      isActive: () => true,
+      getInstructions: () => '',
+      getContextSnapshot: () => ({
+        taskId,
+        title: `profile:${taskId}`,
+        workspaceKind: 'main-workspace',
+        workdir: '/repo',
+        subordinates: [],
+        consultPeers: [],
+        remainingRounds: 6,
+        currentDepth: 0,
+        maxDepth: 3,
+        spawnsSuspended: false,
+        canConsult: false,
+        canInvestigate: false,
+        canHandoff: false,
+        ...snap
+      }),
+      dispatchWorker: async () => ({ ok: false, error: 'noop' }),
+      submitReview: async () => ({ ok: true }),
+      recordRound: () => {},
+      validateHandoff: () => ({ ok: false, error: 'noop' }),
+      ...extraPorts
+    })
+
+    // 压缩前基线，HEAD f36992a
+    const PRE_COMPRESSION_BASELINE = {
+      borrowDescBytes: 694,
+      councilDescBytes: 454,
+      borrowSchemaBytes: 1270,
+      borrowSchemaSha256: '7a23d9fc8ba7086f1efc8371076d436653fdc1216f5e8ca7506b06849fc4376c',
+      councilSchemaBytes: 1242,
+      councilSchemaSha256: '4123bc9ed0235ccd463494b9d73999742afa445a7d3f1440f71430268bb60bf1',
+      profiles: {
+        'leader-basic': { toolsCount: 6, toolsJsonBytes: 5214, inputSchemasJsonBytes: 3256, topLevelDescriptionBytes: 1560 },
+        'leader-full': { toolsCount: 25, toolsJsonBytes: 22100, inputSchemasJsonBytes: 14718, topLevelDescriptionBytes: 5698 },
+        'leader-roster-1': { toolsCount: 7, toolsJsonBytes: 5944, inputSchemasJsonBytes: 3729, topLevelDescriptionBytes: 1752 },
+        'leader-roster-5': { toolsCount: 7, toolsJsonBytes: 6259, inputSchemasJsonBytes: 3817, topLevelDescriptionBytes: 1979 },
+        'leader-roster-20': { toolsCount: 7, toolsJsonBytes: 7485, inputSchemasJsonBytes: 4147, topLevelDescriptionBytes: 2875 },
+        worker: { toolsCount: 4, toolsJsonBytes: 1887, inputSchemasJsonBytes: 1020, topLevelDescriptionBytes: 603 },
+        solo: { toolsCount: 14, toolsJsonBytes: 12310, inputSchemasJsonBytes: 8034, topLevelDescriptionBytes: 3332 },
+        office: { toolsCount: 7, toolsJsonBytes: 4768, inputSchemasJsonBytes: 2906, topLevelDescriptionBytes: 1404 },
+        consult: { toolsCount: 3, toolsJsonBytes: 1253, inputSchemasJsonBytes: 615, topLevelDescriptionBytes: 444 },
+        council: { toolsCount: 3, toolsJsonBytes: 1253, inputSchemasJsonBytes: 615, topLevelDescriptionBytes: 444 }
+      }
+    }
+
+    // 硬编码字节预算上限（严禁运行时由实测值自动推导或刷新；余量控制在实测值 105% 以内）
+    const DESCRIPTION_BUDGETS = {
+      borrowDescMaxBytes: 510,
+      councilDescMaxBytes: 388
+    }
+    const PROFILE_BUDGETS = {
+      'leader-basic': { toolsCount: 6, maxToolsJsonBytes: 5450, maxInputSchemasJsonBytes: 3410, maxTopLevelDescriptionBytes: 1630 },
+      'leader-full': { toolsCount: 25, maxToolsJsonBytes: 22050, maxInputSchemasJsonBytes: 15450, maxTopLevelDescriptionBytes: 5650 },
+      'leader-roster-1': { toolsCount: 7, maxToolsJsonBytes: 6200, maxInputSchemasJsonBytes: 3910, maxTopLevelDescriptionBytes: 1835 },
+      'leader-roster-5': { toolsCount: 7, maxToolsJsonBytes: 6550, maxInputSchemasJsonBytes: 4000, maxTopLevelDescriptionBytes: 2075 },
+      'leader-roster-20': { toolsCount: 7, maxToolsJsonBytes: 7850, maxInputSchemasJsonBytes: 4350, maxTopLevelDescriptionBytes: 3015 },
+      worker: { toolsCount: 4, maxToolsJsonBytes: 1980, maxInputSchemasJsonBytes: 1070, maxTopLevelDescriptionBytes: 630 },
+      solo: { toolsCount: 14, maxToolsJsonBytes: 12250, maxInputSchemasJsonBytes: 8430, maxTopLevelDescriptionBytes: 3190 },
+      office: { toolsCount: 7, maxToolsJsonBytes: 5000, maxInputSchemasJsonBytes: 3050, maxTopLevelDescriptionBytes: 1470 },
+      consult: { toolsCount: 3, maxToolsJsonBytes: 1315, maxInputSchemasJsonBytes: 645, maxTopLevelDescriptionBytes: 465 },
+      council: { toolsCount: 3, maxToolsJsonBytes: 1315, maxInputSchemasJsonBytes: 645, maxTopLevelDescriptionBytes: 465 }
+    }
+
+    const profileSpecs = [
+      ['leader-basic', makeProfileBinding('p_leader_basic', { roleKind: 'leader', subordinates: makeWorkers(3) })],
+      ['leader-full', makeProfileBinding('p_leader_full', {
+        roleKind: 'leader',
+        subordinates: makeWorkers(3),
+        consultPeers: [
+          { id: 'p1', name: '顾问甲', backend: 'claude', role: '架构顾问' },
+          { id: 'p2', name: '顾问乙', backend: 'codex', role: '安全顾问' }
+        ],
+        canConsult: true,
+        canInvestigate: true,
+        hasInvestigateTool: true,
+        canAskUser: true,
+        canHandoff: true,
+        canConcludeRelay: true,
+        familyNotePermission: 'manage',
+        canBorrow: true,
+        canConveneCouncil: true
+      }, stubPorts)],
+      ['leader-roster-1', makeProfileBinding('p_roster_1', { roleKind: 'leader', subordinates: makeWorkers(1), canInvestigate: true, hasInvestigateTool: true })],
+      ['leader-roster-5', makeProfileBinding('p_roster_5', { roleKind: 'leader', subordinates: makeWorkers(5), canInvestigate: true, hasInvestigateTool: true })],
+      ['leader-roster-20', makeProfileBinding('p_roster_20', { roleKind: 'leader', subordinates: makeWorkers(20), canInvestigate: true, hasInvestigateTool: true })],
+      ['worker', makeProfileBinding('p_worker', { roleKind: 'worker', canReadParentTask: true }, { readParentTask: stubPorts.readParentTask, workspaceMemory: stubPorts.workspaceMemory })],
+      ['solo', makeProfileBinding('p_solo', {
+        roleKind: 'solo',
+        consultPeers: [{ id: 'p1', name: '顾问甲', backend: 'claude', role: '架构顾问' }],
+        canConsult: true,
+        canAskUser: true,
+        canHandoff: true,
+        familyNotePermission: 'manage',
+        canBorrow: true,
+        canConveneCouncil: true
+      }, stubPorts)],
+      ['office', makeProfileBinding('p_office', { roleKind: 'office', subordinates: makeWorkers(2), hasInvestigateTool: true, canInvestigate: false }, { workspaceMemory: stubPorts.workspaceMemory })],
+      ['consult', makeProfileBinding('p_consult', { roleKind: 'consult', readOnlyWorkspace: true, workspaceKind: 'shared-readonly' }, { workspaceMemory: stubPorts.workspaceMemory })],
+      ['council', makeProfileBinding('p_council', { roleKind: 'council', readOnlyWorkspace: true, workspaceKind: 'shared-readonly' }, { workspaceMemory: stubPorts.workspaceMemory })]
+    ]
+
+    const srv7 = new mcpMod.McpDelegationServer()
+    const measuredByProfile = new Map()
+    const toolsByProfile = new Map()
+    for (const [profileName, binding] of profileSpecs) {
+      const ep = await srv7.registerRun(binding)
+      const tools = await fetchTools(ep, 701)
+      const m = measureTools(tools)
+      const cap = PROFILE_BUDGETS[profileName]
+      measuredByProfile.set(profileName, m)
+      toolsByProfile.set(profileName, tools)
+      console.log(`  [metric] ${profileName.padEnd(16)} toolsCount=${m.toolsCount} toolsJsonBytes=${m.toolsJsonBytes} inputSchemasJsonBytes=${m.inputSchemasJsonBytes} topLevelDescriptionBytes=${m.topLevelDescriptionBytes} (budget=${cap.maxToolsJsonBytes}/${cap.maxInputSchemasJsonBytes}/${cap.maxTopLevelDescriptionBytes})`)
+      check(
+        m.toolsCount === cap.toolsCount
+        && m.toolsJsonBytes <= cap.maxToolsJsonBytes
+        && m.inputSchemasJsonBytes <= cap.maxInputSchemasJsonBytes
+        && m.topLevelDescriptionBytes <= cap.maxTopLevelDescriptionBytes
+        && m.toolsJsonBytes > m.inputSchemasJsonBytes + m.topLevelDescriptionBytes,
+        `7：画像 ${profileName} 工具数与三类字节指标在硬预算内`
+      )
+    }
+
+    const r1 = measuredByProfile.get('leader-roster-1')
+    const r5 = measuredByProfile.get('leader-roster-5')
+    const r20 = measuredByProfile.get('leader-roster-20')
+    check(
+      r1.toolsJsonBytes < r5.toolsJsonBytes && r5.toolsJsonBytes < r20.toolsJsonBytes
+      && r1.topLevelDescriptionBytes < r5.topLevelDescriptionBytes && r5.topLevelDescriptionBytes < r20.topLevelDescriptionBytes,
+      '7：不同规模名册（1 / 5 / 20 人）体积随名册单调增长'
+    )
+
+    const leaderFullTools = toolsByProfile.get('leader-full')
+    const soloTools = toolsByProfile.get('solo')
+    const borrowTool = leaderFullTools.find((t) => t.name === 'agentdeck_borrow_worker')
+    const councilTool = leaderFullTools.find((t) => t.name === 'agentdeck_convene_council')
+    const soloBorrowTool = soloTools.find((t) => t.name === 'agentdeck_borrow_worker')
+    const soloCouncilTool = soloTools.find((t) => t.name === 'agentdeck_convene_council')
+    const borrowDescBytes = utf8Bytes(borrowTool?.description ?? '')
+    const councilDescBytes = utf8Bytes(councilTool?.description ?? '')
+    const leaderFullM = measuredByProfile.get('leader-full')
+    const soloM = measuredByProfile.get('solo')
+
+    check(
+      borrowDescBytes > 0
+      && borrowDescBytes < PRE_COMPRESSION_BASELINE.borrowDescBytes
+      && borrowDescBytes <= DESCRIPTION_BUDGETS.borrowDescMaxBytes,
+      `7：borrow_worker 描述体积严格小于压缩前基线且不超上限（${borrowDescBytes}B < 基线 ${PRE_COMPRESSION_BASELINE.borrowDescBytes}B，上限 ${DESCRIPTION_BUDGETS.borrowDescMaxBytes}B）`
+    )
+    check(
+      councilDescBytes > 0
+      && councilDescBytes < PRE_COMPRESSION_BASELINE.councilDescBytes
+      && councilDescBytes <= DESCRIPTION_BUDGETS.councilDescMaxBytes,
+      `7：convene_council 描述体积严格小于压缩前基线且不超上限（${councilDescBytes}B < 基线 ${PRE_COMPRESSION_BASELINE.councilDescBytes}B，上限 ${DESCRIPTION_BUDGETS.councilDescMaxBytes}B）`
+    )
+    check(
+      leaderFullM.topLevelDescriptionBytes < PRE_COMPRESSION_BASELINE.profiles['leader-full'].topLevelDescriptionBytes
+      && leaderFullM.toolsJsonBytes < PRE_COMPRESSION_BASELINE.profiles['leader-full'].toolsJsonBytes,
+      `7：leader-full 全能力画像描述与总 JSON 体积均严格小于压缩前基线（desc ${leaderFullM.topLevelDescriptionBytes}B < ${PRE_COMPRESSION_BASELINE.profiles['leader-full'].topLevelDescriptionBytes}B；json ${leaderFullM.toolsJsonBytes}B < ${PRE_COMPRESSION_BASELINE.profiles['leader-full'].toolsJsonBytes}B）`
+    )
+    check(
+      soloM.topLevelDescriptionBytes < PRE_COMPRESSION_BASELINE.profiles.solo.topLevelDescriptionBytes
+      && soloM.toolsJsonBytes < PRE_COMPRESSION_BASELINE.profiles.solo.toolsJsonBytes,
+      `7：solo 画像描述与总 JSON 体积均严格小于压缩前基线（desc ${soloM.topLevelDescriptionBytes}B < ${PRE_COMPRESSION_BASELINE.profiles.solo.topLevelDescriptionBytes}B；json ${soloM.toolsJsonBytes}B < ${PRE_COMPRESSION_BASELINE.profiles.solo.toolsJsonBytes}B）`
+    )
+
+    // ================= 8. 压缩后语义保留断言（验收 22） =================
+    console.log('8. borrow_worker / convene_council 语义保留断言：')
+    const borrowDesc = borrowTool?.description ?? ''
+    const councilDesc = councilTool?.description ?? ''
+    check(borrowDesc === (soloBorrowTool?.description ?? '') && councilDesc === (soloCouncilTool?.description ?? ''), '8：leader 与 solo 暴露的借调/会议描述为同一静态字符串')
+
+    // borrow_worker 全部必需语义保留项
+    check(/编外/.test(borrowDesc) && /未分配给你/.test(borrowDesc), '8：borrow_worker 保留「借用编外（未分配给你的）成员」语义')
+    check(/首次.*人工审批/.test(borrowDesc) && /不自动通过/.test(borrowDesc), '8：borrow_worker 保留「首次须用户人工审批、不自动通过」语义')
+    check(/本\s*Issue/.test(borrowDesc) && /阶段接力/.test(borrowDesc) && /临时队员/.test(borrowDesc) && /派单/.test(borrowDesc) && /调查/.test(borrowDesc) && /(免|无需)重复审批/.test(borrowDesc), '8：borrow_worker 保留「批准后本 Issue（含阶段接力）内临时队员、后续派单/调查免重复审批」语义')
+    check(/默认\s*readonly/.test(borrowDesc) && /共享工作区.*只读/.test(borrowDesc), '8：borrow_worker 保留「默认 readonly 共享工作区只读」语义')
+    check(/edit.*隔离\s*worktree.*改代码/.test(borrowDesc) && /仅限非只读共享成员/.test(borrowDesc) && /只读.*edit.*权限升级审批/.test(borrowDesc), '8：borrow_worker 保留「edit 隔离 worktree 改代码、仅限非只读共享成员、只读升 edit 须一次权限升级审批」语义')
+    check(/名单/.test(borrowDesc) && /剩余次数/.test(borrowDesc) && /agentdeck_context\.borrow/.test(borrowDesc), '8：borrow_worker 保留「可借调名单与剩余次数查 agentdeck_context.borrow」语义')
+    check(/受理后结束回复等待审批与结果回灌/.test(borrowDesc) && !/可继续工作|继续执行自有|边等边做/.test(borrowDesc), '8：borrow_worker 原样保留「受理后结束回复等待审批与结果回灌」且无松绑表述')
+
+    // convene_council 全部必需语义保留项
+    check(/自己分裂为.*分身/.test(councilDesc), '8：convene_council 保留「自己分裂为分身」语义')
+    check(/全部分身.*继承自身后端与模型/.test(councilDesc), '8：convene_council 保留「全部分身继承自身后端与模型」语义')
+    check(/全部分身.*只读|全部只读/.test(councilDesc), '8：convene_council 保留「全部只读」语义')
+    check(/自我红队/.test(councilDesc) && /多视角.*研判/.test(councilDesc), '8：convene_council 保留「用途是自我红队/多视角研判」语义')
+    check(/人数上限/.test(councilDesc) && /剩余次数/.test(councilDesc) && /agentdeck_context\.innerCouncil/.test(councilDesc), '8：convene_council 保留「人数上限与剩余次数查 agentdeck_context.innerCouncil」语义')
+    check(/编外/.test(councilDesc) && /agentdeck_borrow_worker/.test(councilDesc), '8：convene_council 保留「借编外成员改用 agentdeck_borrow_worker」与借调区分语义')
+    check(/看不到原任务/.test(councilDesc) && /topic/.test(councilDesc) && /context/.test(councilDesc) && /自包含/.test(councilDesc), '8：convene_council 保留「分身看不到原任务、topic 与 context 须自包含」语义')
+    check(/常规改动直接执行/.test(councilDesc) && /不必开会/.test(councilDesc), '8：convene_council 保留「常规改动直接执行不必开会」语义')
+    check(/同回合不派单/.test(councilDesc), '8：convene_council 保留「同回合不派单」同回合互斥语义')
+    check(/受理后结束回复等纪要/.test(councilDesc) && !/可继续工作|继续执行自有|边等边做/.test(councilDesc), '8：convene_council 原样保留「受理后结束回复等纪要」且无松绑表述')
+
+    // ================= 9. 暴露条件与 inputSchema 不变断言（验收 20） =================
+    console.log('9. 工具暴露条件与 inputSchema 逐字节不变断言：')
+    const borrowSchemaJson = JSON.stringify(borrowTool.inputSchema)
+    const councilSchemaJson = JSON.stringify(councilTool.inputSchema)
+    check(
+      utf8Bytes(borrowSchemaJson) === PRE_COMPRESSION_BASELINE.borrowSchemaBytes
+      && sha256Hex(borrowSchemaJson) === PRE_COMPRESSION_BASELINE.borrowSchemaSha256,
+      '9：borrow_worker inputSchema JSON 字节数与 sha256 与压缩前逐字节一致'
+    )
+    check(
+      utf8Bytes(councilSchemaJson) === PRE_COMPRESSION_BASELINE.councilSchemaBytes
+      && sha256Hex(councilSchemaJson) === PRE_COMPRESSION_BASELINE.councilSchemaSha256,
+      '9：convene_council inputSchema JSON 字节数与 sha256 与压缩前逐字节一致'
+    )
+    check(
+      leaderFullM.inputSchemasJsonBytes === PRE_COMPRESSION_BASELINE.profiles['leader-full'].inputSchemasJsonBytes,
+      '9：leader-full 全部 25 个工具的 inputSchema 总字节数与压缩前逐字节一致'
+    )
+
+    const listNamesFor = async (taskId, snap, extraPorts = {}) => {
+      const ep = await srv7.registerRun(makeProfileBinding(taskId, snap, extraPorts))
+      const tools = await fetchTools(ep, 901)
+      return new Set(tools.map((t) => t.name))
+    }
+    const baseSubs = makeWorkers(2)
+    // 借调能力开关与角色隔离
+    const borrowLeaderOn = await listNamesFor('exp_b_lon', { roleKind: 'leader', subordinates: baseSubs, canBorrow: true })
+    const borrowLeaderOff = await listNamesFor('exp_b_loff', { roleKind: 'leader', subordinates: baseSubs, canBorrow: false })
+    const borrowSoloOn = await listNamesFor('exp_b_son', { roleKind: 'solo', canBorrow: true })
+    const borrowSoloOff = await listNamesFor('exp_b_soff', { roleKind: 'solo', canBorrow: false })
+    const borrowWorkerDeny = await listNamesFor('exp_b_w', { roleKind: 'worker', canBorrow: true })
+    const borrowOfficeDeny = await listNamesFor('exp_b_o', { roleKind: 'office', subordinates: baseSubs, canBorrow: true })
+    const borrowConsultDeny = await listNamesFor('exp_b_cn', { roleKind: 'consult', canBorrow: true })
+    const borrowCouncilDeny = await listNamesFor('exp_b_cl', { roleKind: 'council', canBorrow: true })
+    check(
+      borrowLeaderOn.has('agentdeck_borrow_worker')
+      && !borrowLeaderOff.has('agentdeck_borrow_worker')
+      && borrowSoloOn.has('agentdeck_borrow_worker') && borrowSoloOn.has('agentdeck_read_report')
+      && !borrowSoloOff.has('agentdeck_borrow_worker') && !borrowSoloOff.has('agentdeck_read_report')
+      && !borrowWorkerDeny.has('agentdeck_borrow_worker')
+      && !borrowOfficeDeny.has('agentdeck_borrow_worker')
+      && !borrowConsultDeny.has('agentdeck_borrow_worker')
+      && !borrowCouncilDeny.has('agentdeck_borrow_worker'),
+      '9：借调能力暴露条件不变（仅 leader/solo 且 canBorrow=true 暴露，其他角色一律隐藏）'
+    )
+
+    // 会议能力开关与角色隔离
+    const councilLeaderOn = await listNamesFor('exp_c_lon', { roleKind: 'leader', subordinates: baseSubs, canConveneCouncil: true }, { innerCouncil: stubPorts.innerCouncil })
+    const councilLeaderNoPort = await listNamesFor('exp_c_lnp', { roleKind: 'leader', subordinates: baseSubs, canConveneCouncil: true })
+    const councilLeaderOff = await listNamesFor('exp_c_loff', { roleKind: 'leader', subordinates: baseSubs, canConveneCouncil: false }, { innerCouncil: stubPorts.innerCouncil })
+    const councilSoloOn = await listNamesFor('exp_c_son', { roleKind: 'solo', canConveneCouncil: true }, { innerCouncil: stubPorts.innerCouncil })
+    const councilWorkerDeny = await listNamesFor('exp_c_w', { roleKind: 'worker', canConveneCouncil: true }, { innerCouncil: stubPorts.innerCouncil })
+    const councilOfficeDeny = await listNamesFor('exp_c_o', { roleKind: 'office', subordinates: baseSubs, canConveneCouncil: true }, { innerCouncil: stubPorts.innerCouncil })
+    const councilConsultDeny = await listNamesFor('exp_c_cn', { roleKind: 'consult', canConveneCouncil: true }, { innerCouncil: stubPorts.innerCouncil })
+    const councilCouncilDeny = await listNamesFor('exp_c_cl', { roleKind: 'council', canConveneCouncil: true }, { innerCouncil: stubPorts.innerCouncil })
+    check(
+      councilLeaderOn.has('agentdeck_convene_council')
+      && !councilLeaderNoPort.has('agentdeck_convene_council')
+      && !councilLeaderOff.has('agentdeck_convene_council')
+      && councilSoloOn.has('agentdeck_convene_council') && councilSoloOn.has('agentdeck_read_report')
+      && !councilWorkerDeny.has('agentdeck_convene_council')
+      && !councilOfficeDeny.has('agentdeck_convene_council')
+      && !councilConsultDeny.has('agentdeck_convene_council')
+      && !councilCouncilDeny.has('agentdeck_convene_council'),
+      '9：会议能力暴露条件不变（仅 leader/solo 且 canConveneCouncil+innerCouncil 齐备时暴露）'
+    )
+
+    // 调查能力开关
+    const invLeaderOn = await listNamesFor('exp_i_lon', { roleKind: 'leader', subordinates: baseSubs, canInvestigate: true })
+    const invLeaderOff = await listNamesFor('exp_i_loff', { roleKind: 'leader', subordinates: baseSubs, canInvestigate: false })
+    const invOfficeStatic = await listNamesFor('exp_i_off', { roleKind: 'office', subordinates: baseSubs, hasInvestigateTool: true, canInvestigate: false })
+    const invSoloEmpty = await listNamesFor('exp_i_solo', { roleKind: 'solo', subordinates: [], canInvestigate: true })
+    check(
+      invLeaderOn.has('agentdeck_investigate')
+      && !invLeaderOff.has('agentdeck_investigate')
+      && invOfficeStatic.has('agentdeck_investigate')
+      && !invSoloEmpty.has('agentdeck_investigate'),
+      '9：调查能力暴露条件不变（按 hasInvestigateTool/canInvestigate 与非空名册控制）'
+    )
+
+    // 编制管理能力开关
+    const evoToolNames = ['agentdeck_worker_reviews', 'agentdeck_clone_worker', 'agentdeck_tune_worker', 'agentdeck_retire_worker', 'agentdeck_toggle_prototype']
+    const evoLeaderOn = await listNamesFor('exp_e_lon', { roleKind: 'leader', subordinates: baseSubs }, { teamEvolution: stubPorts.teamEvolution })
+    const evoLeaderOff = await listNamesFor('exp_e_loff', { roleKind: 'leader', subordinates: baseSubs })
+    const evoSoloDeny = await listNamesFor('exp_e_solo', { roleKind: 'solo' }, { teamEvolution: stubPorts.teamEvolution })
+    check(
+      evoToolNames.every((n) => evoLeaderOn.has(n))
+      && evoToolNames.every((n) => !evoLeaderOff.has(n))
+      && evoToolNames.every((n) => !evoSoloDeny.has(n)),
+      '9：编制能力暴露条件不变（仅 leader 且挂载 teamEvolution 时暴露 5 个编制工具）'
+    )
+
+    // ================= 10. tools/list 会话内全维度逐字节稳定性断言（验收 21） =================
+    console.log('10. tools/list 全维度逐字节稳定性断言：')
+    const mutableSubs = makeWorkers(3)
+    const mutableState = {
+      remainingRounds: 6,
+      spawnsSuspended: false,
+      borrowRemaining: 3,
+      councilRemaining: 3,
+      followableChildren: []
+    }
+    const makeStableBinding = (runId) => ({
+      taskId: 't_stability_matrix',
+      runId,
+      isActive: () => true,
+      getInstructions: () => '',
+      getContextSnapshot: () => ({
+        taskId: 't_stability_matrix',
+        title: 'stability-matrix',
+        roleKind: 'leader',
+        workspaceKind: 'main-workspace',
+        workdir: '/repo',
+        subordinates: mutableSubs,
+        consultPeers: [{ id: 'p1', name: '顾问甲', backend: 'claude', role: '架构顾问' }],
+        remainingRounds: mutableState.remainingRounds,
+        currentDepth: 0,
+        maxDepth: 3,
+        spawnsSuspended: mutableState.spawnsSuspended,
+        canConsult: true,
+        canInvestigate: true,
+        hasInvestigateTool: true,
+        canAskUser: true,
+        canHandoff: true,
+        canConcludeRelay: true,
+        familyNotePermission: 'manage',
+        canBorrow: true,
+        borrowBudget: { used: 3 - mutableState.borrowRemaining, limit: 3, remaining: mutableState.borrowRemaining },
+        borrowableAgents: [{ name: '编外专家', backend: 'codex', role: '架构师', sharedWorkspace: false }],
+        canConveneCouncil: true,
+        innerCouncilBudget: { used: 3 - mutableState.councilRemaining, limit: 3, remaining: mutableState.councilRemaining },
+        followableChildren: mutableState.followableChildren
+      }),
+      dispatchWorker: async () => ({ ok: false, error: 'noop' }),
+      submitReview: async () => ({ ok: true }),
+      recordRound: () => {},
+      validateHandoff: () => ({ ok: false, error: 'noop' }),
+      ...stubPorts
+    })
+    const stableEp = await srv7.registerRun(makeStableBinding('run_s1'))
+    const baselineJson = JSON.stringify(await fetchTools(stableEp, 1001))
+
+    // 维度 1：同会话重复 tools/list
+    const repeat1 = JSON.stringify(await fetchTools(stableEp, 1002))
+    const repeat2 = JSON.stringify(await fetchTools(stableEp, 1003))
+    check(repeat1 === baselineJson && repeat2 === baselineJson, '10：同会话连续重复调用 tools/list 逐字节一致')
+
+    // 维度 2：审核窗口变化（activeReports 增、替、清）
+    srv7.setActiveReports('t_stability_matrix', 'run_s1', [
+      { seq: 1, childId: 'c_s1', worker: '队员01', title: '子单1', status: 'done', fullText: '报告1', reviewable: true, canFollowUp: true }
+    ])
+    const ctxAfterRep1 = await mcpCall(stableEp, 'agentdeck_context', {}, 1004)
+    const afterRep1Json = JSON.stringify(await fetchTools(stableEp, 1005))
+    srv7.setActiveReports('t_stability_matrix', 'run_s1', [
+      { seq: 2, childId: 'c_s2', worker: '队员02', title: '子单2', status: 'done', fullText: '报告2', reviewable: true, canFollowUp: true },
+      { seq: 3, childId: 'c_s3', worker: '队员03', title: '子单3', status: 'failed', fullText: '失败3', reviewable: false, canFollowUp: false }
+    ])
+    const ctxAfterRep2 = await mcpCall(stableEp, 'agentdeck_context', {}, 1006)
+    const afterRep2Json = JSON.stringify(await fetchTools(stableEp, 1007))
+    srv7.setActiveReports('t_stability_matrix', 'run_s1', [])
+    const ctxAfterRep0 = await mcpCall(stableEp, 'agentdeck_context', {}, 1008)
+    const afterRep0Json = JSON.stringify(await fetchTools(stableEp, 1009))
+    check(
+      ctxAfterRep1.payload.activeReports.length === 1
+      && ctxAfterRep2.payload.activeReports.length === 2
+      && ctxAfterRep0.payload.activeReports.length === 0
+      && afterRep1Json === baselineJson
+      && afterRep2Json === baselineJson
+      && afterRep0Json === baselineJson,
+      '10：审核窗口变化（activeReports 1 → 2 → 0）后 tools/list 逐字节一致'
+    )
+
+    // 维度 3：委派预算变化（remainingRounds 递减至 0、暂停建单、借调/会议余次归零）
+    mutableState.remainingRounds = 2
+    mutableState.borrowRemaining = 1
+    mutableState.councilRemaining = 1
+    const afterBudgetMidJson = JSON.stringify(await fetchTools(stableEp, 1010))
+    mutableState.remainingRounds = 0
+    mutableState.spawnsSuspended = true
+    mutableState.borrowRemaining = 0
+    mutableState.councilRemaining = 0
+    const ctxAfterBudgetZero = await mcpCall(stableEp, 'agentdeck_context', {}, 1011)
+    const afterBudgetZeroJson = JSON.stringify(await fetchTools(stableEp, 1012))
+    check(
+      ctxAfterBudgetZero.payload.delegation.remainingRounds === 0
+      && ctxAfterBudgetZero.payload.delegation.spawnsSuspended === true
+      && ctxAfterBudgetZero.payload.borrow.remainingBorrows === 0
+      && ctxAfterBudgetZero.payload.innerCouncil.remainingCouncils === 0
+      && afterBudgetMidJson === baselineJson
+      && afterBudgetZeroJson === baselineJson,
+      '10：委派预算变化（remainingRounds 6 → 2 → 0 及暂停建单/借调与会议余次变化）后 tools/list 逐字节一致'
+    )
+
+    // 维度 4：动态成员加入（临时借调成员加入名册；含全能力领队与仅开 borrow 无 teamEvolution 领队）
+    mutableSubs.push({ id: 'w_borrowed_tmp', name: '编外专家', backend: 'codex', role: '架构师', temporaryForIssue: true, borrowMode: 'edit' })
+    mutableState.followableChildren = [{ childTaskId: 'c_s2', worker: '队员02', backend: 'zcode', title: '子单2', status: 'done', sharedWorkspace: false, canFollowUp: true }]
+    const ctxAfterBorrowJoin = await mcpCall(stableEp, 'agentdeck_context', {}, 1013)
+    const afterBorrowJoinJson = JSON.stringify(await fetchTools(stableEp, 1014))
+    check(
+      ctxAfterBorrowJoin.payload.borrow.temporaryMembers.some((m) => m.name === '编外专家' && m.mode === 'edit')
+      && ctxAfterBorrowJoin.payload.delegation.subordinates.some((s) => s.name === '编外专家' && s.temporaryForIssue === true)
+      && afterBorrowJoinJson === baselineJson,
+      '10：临时借调成员加入全能力领队名册后 context 实时可见且 tools/list 逐字节一致'
+    )
+
+    const borrowOnlySubs = makeWorkers(2)
+    const borrowOnlyEp = await srv7.registerRun(makeProfileBinding('t_borrow_only_stable', {
+      roleKind: 'leader',
+      subordinates: borrowOnlySubs,
+      canBorrow: true,
+      canInvestigate: true,
+      hasInvestigateTool: true
+    }))
+    const borrowOnlyBefore = JSON.stringify(await fetchTools(borrowOnlyEp, 1015))
+    borrowOnlySubs.push({ id: 'w_tmp_ro', name: '临时只读专家', backend: 'agy', role: '审码员', sharedWorkspace: true, temporaryForIssue: true, borrowMode: 'readonly' })
+    const borrowOnlyAfter = JSON.stringify(await fetchTools(borrowOnlyEp, 1016))
+    check(borrowOnlyAfter === borrowOnlyBefore, '10：仅开 canBorrow（无 teamEvolution）领队加入临时借调成员后 tools/list 仍逐字节一致')
+
+    // 维度 5：回灌轮切换（注册新批报告 → 审核 → drainRoundFeedbackActions/drainTurnActions → 常驻会话重绑下一轮）
+    srv7.setActiveReports('t_stability_matrix', 'run_s1', [
+      { seq: 4, childId: 'c_s4', worker: '编外专家', title: '借调交付', status: 'done', fullText: '借调完成', reviewable: true, canFollowUp: true }
+    ])
+    const revFeedback = await mcpCall(stableEp, 'agentdeck_submit_review', { seq: 4, verdict: 'pass', note: '通过' }, 1017)
+    srv7.drainRoundFeedbackActions('t_stability_matrix', 'run_s1')
+    srv7.drainTurnActions('t_stability_matrix', 'run_s1')
+    const afterDrainJson = JSON.stringify(await fetchTools(stableEp, 1018))
+    const reboundEp = await srv7.rebindOrRegisterRun(makeStableBinding('run_s2'))
+    const afterRebindJson = JSON.stringify(await fetchTools(reboundEp, 1019))
+    check(
+      !revFeedback.isError
+      && reboundEp.token === stableEp.token
+      && afterDrainJson === baselineJson
+      && afterRebindJson === baselineJson,
+      '10：回灌轮切换（审核 + 排空动作 + 同会话重绑下轮）后 tools/list 逐字节一致'
+    )
+
+    await srv7.close()
   }
 
   if (failures > 0) {

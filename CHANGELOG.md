@@ -4,6 +4,21 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **领队续聊重评锚点**（`src/main/runner.ts`、`src/main/prompts/host.ts`、`src/main/ipc/tasks.ts`、`src/main/sidecar-server.ts`）：用户普通续聊发给有队员的领队时，在消息尾部追加一行 `【领队调度】可写 N / 只读 M · 委派剩余 K 轮。若本次新增或改变交付物，请重新评估分工，不沿用上轮决定。`。
+  - 只对服务端标记为用户来源的续聊注入（桌面续聊、sidecar 续聊、待发送队列的三条发送路径）；选项回答、原单追问、会议、咨询、Goal 自动续轮、办公室会话、显式接力不注入。
+  - 剩余轮数与 `agentdeck_context` 同一算法（新增 runner 私有 `resolveDelegationBudget`，MCP 上下文快照、原单追问闸与锚点共用）；暂停建单、层级上限、额度用完、无资格队员、仅只读成员时只陈述原因。
+  - 时间线用户原文与待发送队列正文不含该文本；环境变量 `AGENTDECK_FOLLOWUP_DISPATCH_ANCHOR=0` 可关闭。
+- **领队分工原则**（`src/main/prompts/host.ts`、`src/main/prompts/delegation.ts`）：Host Framing 对有队员的领队新增 `【领队分工原则】`（交付物变化时重判并行价值、独立交付默认考虑分工、共享文件先指定负责人、可拆却自行处理时简述原因）与「接口先行」工作流；兜底 MCP 简报的「分工红线」与文本协议的「何时派单」同步收敛。派完结束回复的现行约束不变。
+- **工具列表体积预算**（`scripts/smoke-mcp-delegation.mjs`）：对 10 类角色画像计量工具数与三类 UTF-8 字节指标并设写死上限；补齐审核窗口、委派预算、临时借调成员加入、回灌轮切换下 `tools/list` 逐字节稳定的断言。
+
+### 变更
+
+- **压缩借调与脑内会议的工具描述**（`src/main/mcp-delegation-server.ts`）：`agentdeck_borrow_worker` 顶层描述 694 → 489 字节，`agentdeck_convene_council` 454 → 371 字节，领队全能力画像的工具列表 22100 → 21808 字节；审批、只读与 edit 边界、Issue 内复用、分身继承、自包含、同回合不派单、受理后结束回复等语义逐条保留并加断言，`inputSchema` 未改。
+- **sidecar 续聊入口改为严格校验**（`src/main/sidecar-server.ts`）：`tasks.followup` 的 `options` 改用与桌面 IPC 相同的 `parseFollowUpOptions` 白名单，未知字段（含 `origin`）会被拒绝；此前为原样透传。
+- 脑内会议、1v1 咨询、Goal 自动续轮到 `TaskRunner.followUp` 的透传点改为只挑选各自声明的字段（`src/main/index.ts`、`src/main/sidecar-runtime.ts`），行为不变。
+
 ## [0.49.0] - 2026-12-21
 
 ### 新增

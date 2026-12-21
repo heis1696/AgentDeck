@@ -159,7 +159,7 @@ export function registerTaskIpc(ctx: IpcContext) {
       if (meeting.containerTaskId !== taskId) return { ok: false, error: '请通过会议主 Issue 插话' }
       return ctx.meetingController.interject(meeting.id, text)
     }
-    return ctx.runner.followUp(taskId, text, parsedOptions)
+    return ctx.runner.followUp(taskId, text, { ...parsedOptions, origin: 'user' })
   })
   // 待发送追问四通道：入队（完成后自动发）/ 编辑 / 移除 / 立即发送（安全中断续聊）。
   // 会议任务一律拒绝走队列——会议插话有自己的控制器协议。

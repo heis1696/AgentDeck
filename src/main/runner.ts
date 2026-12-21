@@ -18,7 +18,7 @@ import { createExecutionOwner } from './persistence'
 import { readTurnEndReason, turnErrorWithReason, type AgentBackend, type BackendExtraMcpServer, type BackendMcpEndpoint, type BackendSession, type BackendSessionEvents, type BackendTurnEndReason, type BackendTurnStamp, type DelegationTransport, type PermissionRequest, type BackendTurnResult, type SystemPromptMode } from './backends/types'
 import { resolveAttachedMcpServers } from './backends/mcp-injection'
 import { createDelegationSession, parseContinueMerged, stripContinue, parseDelegates, stripDelegates, stripRoundNotes, stripReviews, parseConsultsMerged, stripConsults, parseInvestigatesMerged, stripInvestigates, ancestorBudget, escapeProtocolLiterals, findUnmatchedConsultOpens, findUnmatchedInvestigateOpens, unmatchedConsultOpenReason, unmatchedInvestigateOpenReason, MAX_DEPTH, MAX_TOTAL_ROUNDS, type AgentLike, type DelegateCall, type DelegationSession, type ConsultCall, type InvestigateCall, type IssueCommentLike } from './delegate'
-import { buildAgentPrompt, buildChildFollowUpPrompt, buildDelegationBlock, buildForkNativePrompt, buildForkSnapshotPrompt, buildHostFraming, buildFallbackMcpBrief, buildMcpDelegationBlock, buildTurnAnchor, buildWorkspaceMemoryIndexBlock, buildFamilyNotesBlock, buildFamilyNotesDeltaBlock, buildRelayOriginContextBlock, resolveConsultTargets, handoffNoteBlock, transferContextBlock, buildTransferReceiveCue, delegateRecoveryNotice, investigationNoticeFeedback, CONTINUE_BLOCK, buildMcpContinueBlock, MCP_HANDOFF_RECEIVE_CUE, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type HostRoleKind, type HostWorkspaceKind } from './prompts'
+import { buildAgentPrompt, buildChildFollowUpPrompt, buildDelegationBlock, buildFollowUpDispatchAnchor, buildForkNativePrompt, buildForkSnapshotPrompt, buildHostFraming, buildFallbackMcpBrief, buildMcpDelegationBlock, buildTurnAnchor, buildWorkspaceMemoryIndexBlock, buildFamilyNotesBlock, buildFamilyNotesDeltaBlock, buildRelayOriginContextBlock, resolveConsultTargets, handoffNoteBlock, transferContextBlock, buildTransferReceiveCue, delegateRecoveryNotice, investigationNoticeFeedback, CONTINUE_BLOCK, buildMcpContinueBlock, MCP_HANDOFF_RECEIVE_CUE, MCP_HANDOFF_CUE, HANDOFF_CUE, HANDOFF_RECEIVE_CUE, HANDOFF_START_CONFIRMED_CUE, type HostRoleKind, type HostWorkspaceKind } from './prompts'
 import { parseRelayConclusionMerged, relayConclusionTimelineText, stripRelayConclusion } from './relay-conclusion'
 import { McpDelegationServer, isAgentDeckMcpToolName, readTextPage, type McpRunBinding } from './mcp-delegation-server'
 import {
@@ -1721,6 +1721,86 @@ export class TaskRunner {
     return backend.delegationTransport ?? 'prompt'
   }
 
+  /** A1 续聊重评锚点宿主内部回退开关（默认开启；设为 0 / false / off 关闭注入，不暴露为用户设置） */
+  private isFollowUpDispatchAnchorEnabled(): boolean {
+    const raw = process.env.AGENTDECK_FOLLOWUP_DISPATCH_ANCHOR?.trim().toLowerCase()
+    if (!raw) return true
+    return raw !== '0' && raw !== 'false' && raw !== 'off'
+  }
+
+  /**
+   * 委派预算与防环祖先集同一事实源（同步零 await）：
+   * 供 MCP 上下文快照（getContextSnapshot）、原单追问闸（followupWorker）与 A1 续聊重评锚点共同调用。
+   * 防环键口径与 ChildSpawner 受理闸完全一致（ancestorBudget + 自身 me?.id ?? `@${backend}`）。
+   */
+  private resolveDelegationBudget(
+    taskId: string,
+    runId: string,
+    host: { maxRounds: number; maxTotalRounds: number; maxDepth: number; me?: AgentLike },
+    task?: Task
+  ): {
+    inherited: number
+    depth: number
+    ancestors: Set<string>
+    usedThisRun: number
+    budget: number
+    remainingRounds: number
+    maxDepth: number
+    spawnsSuspended: boolean
+  } {
+    const { inherited, depth, ancestors } = ancestorBudget(this.store, taskId)
+    const currentTask = task ?? this.store.get(taskId)
+    if (currentTask) ancestors.add(host.me?.id ?? `@${currentTask.backend}`)
+    const usedThisRun = this.currentDelegateRounds(taskId, runId)
+    const budget = Math.min(host.maxRounds, host.maxTotalRounds - inherited)
+    const remainingRounds = depth >= host.maxDepth ? 0 : Math.max(0, budget - usedThisRun)
+    const spawnsSuspended = this.delegateLedger.isSpawnsSuspended(taskId)
+    return {
+      inherited,
+      depth,
+      ancestors,
+      usedThisRun,
+      budget,
+      remainingRounds,
+      maxDepth: host.maxDepth,
+      spawnsSuspended
+    }
+  }
+
+  /** A1 领队续聊重评锚点组装（同步零 await；仅显式 origin='user' 且非显式接力、且按协议角色具备领队与队员能力时注入） */
+  private buildUserFollowUpDispatchAnchor(
+    taskId: string,
+    runId: string,
+    liveParent: Task,
+    backend: AgentBackend,
+    opts: { origin?: 'user'; relay?: boolean }
+  ): string {
+    if (!this.isFollowUpDispatchAnchorEnabled()) return ''
+    if (opts.origin !== 'user') return ''
+    if (opts.relay === true) return ''
+    const liveHost = this.resolveHostContext(liveParent, backend)
+    if (liveHost.office || liveHost.isCouncil || liveHost.isConsult || liveHost.isInvestigation) return ''
+    if (liveHost.roleKind !== 'leader' || liveHost.subs.length === 0) return ''
+    const delegationBudget = this.resolveDelegationBudget(taskId, runId, liveHost, liveParent)
+    let writableCount = 0
+    let readonlyCount = 0
+    for (const sub of liveHost.subs) {
+      const targetKey = sub.id || `@${sub.backend}`
+      if (delegationBudget.ancestors.has(targetKey)) continue
+      if (sub.sharedWorkspace) readonlyCount++
+      else writableCount++
+    }
+    return buildFollowUpDispatchAnchor({
+      totalSubordinates: liveHost.subs.length,
+      writableCount,
+      readonlyCount,
+      remainingRounds: delegationBudget.remainingRounds,
+      currentDepth: delegationBudget.depth,
+      maxDepth: delegationBudget.maxDepth,
+      spawnsSuspended: delegationBudget.spawnsSuspended
+    })
+  }
+
   /** 解析当前后端生效的宿主系统提示通道 */
   private resolveSystemPromptMode(backend: AgentBackend): SystemPromptMode {
     return backend.systemPromptMode ?? 'fallback'
@@ -2171,10 +2251,7 @@ export class TaskRunner {
         }
         const { task: current, host, family } = live
         const stageLabel = this.stageLabelOf(current)
-        const { inherited, depth } = ancestorBudget(this.store, taskId)
-        const usedThisRun = this.currentDelegateRounds(taskId, claim.runId)
-        const budget = Math.min(host.maxRounds, host.maxTotalRounds - inherited)
-        const remainingRounds = depth >= host.maxDepth ? 0 : Math.max(0, budget - usedThisRun)
+        const delegationBudget = this.resolveDelegationBudget(taskId, claim.runId, host, current)
         const meetingTurn = this.activeMeetingTurns.get(taskId) === true
         const investigateAllowed = !host.office || meetingTurn
         const councilLimit = Math.max(0, this.opts().maxCouncilsPerTask ?? DEFAULT_MAX_COUNCILS_PER_TASK)
@@ -2205,10 +2282,10 @@ export class TaskRunner {
           workdir: current.workdir,
           subordinates: host.subs,
           consultPeers: host.peers,
-          remainingRounds,
-          currentDepth: depth,
-          maxDepth: host.maxDepth,
-          spawnsSuspended: this.delegateLedger.isSpawnsSuspended(taskId),
+          remainingRounds: delegationBudget.remainingRounds,
+          currentDepth: delegationBudget.depth,
+          maxDepth: delegationBudget.maxDepth,
+          spawnsSuspended: delegationBudget.spawnsSuspended,
           canConsult: host.canConsult,
           ...(this.consultService ? {
             activeConsults,
@@ -2335,16 +2412,14 @@ export class TaskRunner {
         if (!this.isCurrentRun(claim)) return { ok: false, error: '当前运行已失效，追问未受理' }
         const leaderTask = this.store.get(taskId)
         if (!leaderTask) return { ok: false, error: '当前任务不存在，追问未受理' }
-        if (this.delegateLedger.isSpawnsSuspended(taskId)) return { ok: false, error: '委派已进入收尾阶段，不再受理追问' }
-        // 剩余轮数预算（兼查全链总轮数闸）：与 getContextSnapshot 同口径，双保险
+        // 剩余轮数预算与暂停态（兼查全链总轮数闸）：与 getContextSnapshot 共用 resolveDelegationBudget 同一事实源
         const live = getLiveContext()
-        if (live) {
-          const { inherited, depth } = ancestorBudget(this.store, taskId)
-          const usedThisRun = this.currentDelegateRounds(taskId, claim.runId)
-          const budget = Math.min(live.host.maxRounds, live.host.maxTotalRounds - inherited)
-          if (depth >= live.host.maxDepth || budget - usedThisRun <= 0) {
-            return { ok: false, error: '委派轮数预算已耗尽，不再受理追问；请直接完成或输出最终总结' }
-          }
+        const delegationBudget = live ? this.resolveDelegationBudget(taskId, claim.runId, live.host, live.task) : null
+        if (delegationBudget ? delegationBudget.spawnsSuspended : this.delegateLedger.isSpawnsSuspended(taskId)) {
+          return { ok: false, error: '委派已进入收尾阶段，不再受理追问' }
+        }
+        if (delegationBudget && (delegationBudget.depth >= delegationBudget.maxDepth || delegationBudget.remainingRounds <= 0)) {
+          return { ok: false, error: '委派轮数预算已耗尽，不再受理追问；请直接完成或输出最终总结' }
         }
         const child = this.store.get(call.childTaskId)
         if (!child || child.parentTaskId !== taskId || child.delegateSourceRunId !== claim.runId || child.suppressIssue || child.investigation) {
@@ -5661,8 +5736,9 @@ export class TaskRunner {
   }
 
   /** 续聊：在已完成任务的会话上追加消息，任务回到 running。
-   *  opts.relay 仅由「⇥ 接力下一阶段」按钮传入（显式人工入口）；自由追问不再按关键词猜测接力意图。 */
-  async followUp(taskId: string, content: string, opts?: { relay?: boolean; collectFinal?: boolean; consultDepth?: number; wait?: boolean; meetingTurn?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean; onExecution?: (identity: { taskId: string; runId: string; turnId: string }) => void }): Promise<{ ok: boolean; error?: string; finalText?: string }> {
+   *  opts.relay 仅由「⇥ 接力下一阶段」按钮传入（显式人工入口）；自由追问不再按关键词猜测接力意图。
+   *  opts.origin 为宿主内部显式来源字段（仅服务端可信调用点写死 'user'，不接受外部参数覆盖；未标默认不注入 A1 锚点）。 */
+  async followUp(taskId: string, content: string, opts?: { relay?: boolean; origin?: 'user'; collectFinal?: boolean; consultDepth?: number; wait?: boolean; meetingTurn?: boolean; thinking?: ThinkingLevel; thinkingSource?: ThinkingSource; thinkingReason?: string; skipTriage?: boolean; onExecution?: (identity: { taskId: string; runId: string; turnId: string }) => void }): Promise<{ ok: boolean; error?: string; finalText?: string }> {
     if (this.shuttingDown) return { ok: false, error: '运行器正在关闭' }
     const task = this.store.get(taskId)
     if (!task) return { ok: false, error: '任务不存在' }
@@ -5909,6 +5985,13 @@ export class TaskRunner {
       // 运行中家族备注热同步：先预览（≤4000 字封顶），仅在发送成功后经 acknowledgeRecovery 推进已见版本
       followUpFamilyDelta = this.peekFamilyNotesDelta(taskId)
       const familyNotesSuffix = followUpFamilyDelta ? `\n\n${followUpFamilyDelta.deltaText}` : ''
+      // A1 领队续聊重评锚点：发送前零 await 现算，仅普通用户续聊且非显式接力时附于消息尾部；
+      // 不改写 baseFollowUpContent（live→resume 多次调用恒仅包含一个锚点），字符数计入迟到调查附加预算。
+      const dispatchAnchorText = this.buildUserFollowUpDispatchAnchor(taskId, claim.runId, liveParent, backend, {
+        origin: opts?.origin,
+        relay: opts?.relay
+      })
+      const dispatchAnchorSuffix = dispatchAnchorText ? `\n\n${dispatchAnchorText}` : ''
       let lateNotice = ''
       if (deliverableLateBatch.length) {
         const lateReports: FeedbackReport[] = deliverableLateBatch.map(({ child }) => {
@@ -5933,10 +6016,10 @@ export class TaskRunner {
           reports: lateReports,
           remainingCount: overflowEligible,
           transport: hostCtx.transport,
-          reservedInjectCp: countCodepoints(recoveryNotice) + countCodepoints(familyNotesSuffix)
+          reservedInjectCp: countCodepoints(recoveryNotice) + countCodepoints(familyNotesSuffix) + countCodepoints(dispatchAnchorSuffix)
         })
       }
-      return `${baseFollowUpContent}${recoveryNotice}${lateNotice}${familyNotesSuffix}`
+      return `${baseFollowUpContent}${recoveryNotice}${lateNotice}${familyNotesSuffix}${dispatchAnchorSuffix}`
     }
     const acknowledgeRecovery = () => {
       if (!this.isCurrentRun(claim)) return
@@ -6468,7 +6551,7 @@ export class TaskRunner {
     })
     if (directDispatch) {
       let res: { ok: boolean; error?: string }
-      try { res = await this.followUp(taskId, text, { wait: false, relay: opts?.relay }) }
+      try { res = await this.followUp(taskId, text, { wait: false, relay: opts?.relay, origin: 'user' }) }
       catch (error) { res = { ok: false, error: error instanceof Error ? error.message : String(error) } }
       if (!res.ok) {
         // TOCTOU 兜底：事务判定 done 到 followUp 认领之间，若任务恰好已被其他通道拉起为 running/queued，
@@ -6632,6 +6715,7 @@ export class TaskRunner {
         res = await this.followUp(taskId, targetContent, {
           wait: false,
           relay: targetRelay,
+          origin: 'user',
           ...(input.thinking !== undefined ? { thinking: input.thinking } : {}),
           ...(input.thinkingSource !== undefined ? { thinkingSource: input.thinkingSource } : {}),
           ...(input.thinkingReason !== undefined ? { thinkingReason: input.thinkingReason } : {}),
@@ -6687,7 +6771,7 @@ export class TaskRunner {
         head = popped
         this.pushTask(taskId)
         let res: { ok: boolean; error?: string }
-        try { res = await this.followUp(taskId, head.content, { wait: false, relay: head.relay }) }
+        try { res = await this.followUp(taskId, head.content, { wait: false, relay: head.relay, origin: 'user' }) }
         catch (error) { res = { ok: false, error: error instanceof Error ? error.message : String(error) } }
         if (!res.ok) {
           // 放回队头并留时间线提示：自动发送失败 ≠ 丢弃，用户可立即发送/编辑/删除

@@ -811,7 +811,7 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
   if ((snap.roleKind === 'leader' || snap.roleKind === 'solo') && snap.canBorrow === true) {
     tools.push({
       name: AGENTDECK_MCP_TOOLS.borrowWorker,
-      description: '申请借用未分配给你的团队成员（编外队员），首次须用户人工审批放行（不自动通过）；一次批准后，该成员在整个本 Issue（含阶段接力）内均成为你的临时队员，后续可直接用 agentdeck_dispatch_worker / agentdeck_investigate 调用而无需重复审批。可借调名单、本 Issue 临时队员与剩余次数查 agentdeck_context.borrow。mode="readonly"（默认）共享工作区只读审码/核查，不改文件；mode="edit" 建隔离 worktree 改代码（仅限非只读共享成员；已获只读临时资格的可写成员申请 edit 时需一次权限升级审批）。受理后结束回复等待审批与结果回灌。',
+      description: '借用编外（未分配给你的）成员；首次须用户人工审批、不自动通过，批准后在本 Issue（含阶段接力）内成为临时队员，后续可直接派单/调查免重复审批。可借调名单与剩余次数查 agentdeck_context.borrow。默认 readonly 共享工作区只读；edit 建隔离 worktree 改代码（仅限非只读共享成员；已获只读资格再申请 edit 须一次权限升级审批）。受理后结束回复等待审批与结果回灌。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -833,7 +833,7 @@ function buildToolDefinitions(entry: ActiveRunEntry): McpToolDefinition[] {
   if ((snap.roleKind === 'leader' || snap.roleKind === 'solo') && snap.canConveneCouncil && entry.binding.innerCouncil) {
     tools.push({
       name: AGENTDECK_MCP_TOOLS.conveneCouncil,
-      description: '自己分裂为 1 至多角色分身进行只读脑内会诊（全部分身一律继承你自身的后端与模型配置，用于自我红队挑刺或多视角交叉研判；单场人数上限与剩余次数查 agentdeck_context.innerCouncil）。如需借用编外团队成员请改用 agentdeck_borrow_worker。分身看不到原任务，topic 和 context 须自包含。常规改动直接执行。同回合不派单，受理后结束回复等纪要。',
+      description: '自己分裂为分身做自我红队/多视角研判，全部分身只读且继承自身后端与模型；人数上限与剩余次数查 agentdeck_context.innerCouncil，借编外成员改用 agentdeck_borrow_worker。分身看不到原任务，topic 与 context 须自包含；常规改动直接执行不必开会。同回合不派单，受理后结束回复等纪要。',
       inputSchema: {
         type: 'object',
         properties: {

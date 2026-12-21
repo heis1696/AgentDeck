@@ -613,6 +613,109 @@ writeSkill(prev.length, editedSkill)
 check(forge.resolveForgeSkillBody(shared).trim() === editedSkill && fs.readFileSync(skillFile, 'utf8').includes('（用户自己加的一行）'), '升级链：用户编辑过的旧版继续使用且不覆盖')
 fs.rmSync(shared, { recursive: true, force: true })
 
+// ================= A2 宿主原则与 A1 纯函数锚点 =================
+console.log('A2 宿主原则与 A1 锚点：')
+{
+  const promptHostFraming = r(p.buildHostFraming({ ...hostInput, transport: 'prompt' }))
+  const mcpHostFraming = r(p.buildHostFraming({ ...hostInput, transport: 'mcp' }))
+  const fallbackBrief = r(p.buildFallbackMcpBrief(hostInput))
+  // 13. 领队 Host Framing 包含重判分工、独立交付、公共负责人、合理自行处理四项语义
+  for (const [label, text] of [['MCP Host Framing', mcpHostFraming], ['Prompt Host Framing', promptHostFraming]]) {
+    check(
+      ['【领队分工原则】', '交付物发生变化时重新判断并行价值', '多个可独立验收的交付默认考虑分工', '有共享文件时先指定负责人', '明显可拆却自行处理时简述业务原因', '单点小改不要求说明'].every((s) => text.includes(s)),
+      `A2-13 ${label}：包含重判分工、独立交付、公共负责人与合理自行处理四项语义`
+    )
+    check(
+      text.indexOf('【原生能力与 AgentDeck 协作的分工】') < text.indexOf('【领队分工原则】')
+      && (label.startsWith('Prompt') || text.indexOf('【领队分工原则】') < text.indexOf('【AgentDeck MCP 工具通道】')),
+      `A2-13 ${label}：落点位于边界说明之后、MCP 通道之前`
+    )
+  }
+  // 14. 原生 MCP、兜底 MCP、Prompt 协议下规则均可达；无资格角色不出现领队重评要求
+  check(
+    ['分工红线', '重新判断并行价值', '多个可独立验收的交付', '有共享文件先指定负责人', '明显可拆却自行处理时简述业务原因', '单点小改直接完成', '身份设定优先于本协议', 'agentdeck_dispatch_worker'].every((s) => fallbackBrief.includes(s)),
+    'A2-14 兜底 MCP 简报：包含分工红线、四项语义、接口先行与身份设定优先'
+  )
+  check(
+    ['何时派单：', '按领队分工原则判断', '多模块/多文件', '并行派发', '有共享文件先指定负责人', '你的身份设定优先于本协议'].every((s) => block.includes(s)),
+    'A2-14 Prompt 派发协议：精炼何时派单且保留身份设定优先与关键词'
+  )
+  const ineligibleCases = [
+    ['队员', { ...hostInput, roleKind: 'worker' }],
+    ['单兵', { ...hostInput, roleKind: 'solo' }],
+    ['办公室', { ...hostInput, roleKind: 'office' }],
+    ['咨询', { ...hostInput, roleKind: 'consult' }],
+    ['会议', { ...hostInput, roleKind: 'council' }],
+    ['无队员领队', { ...hostInput, agent: { ...leader, subordinates: [] }, roleKind: 'leader' }]
+  ]
+  for (const [roleName, cfg] of ineligibleCases) {
+    const fMcp = p.buildHostFraming({ ...cfg, transport: 'mcp' })
+    const fPrompt = p.buildHostFraming({ ...cfg, transport: 'prompt' })
+    const bFallback = p.buildFallbackMcpBrief(cfg)
+    check(
+      [fMcp, fPrompt, bFallback].every((t) => !t.includes('【领队分工原则】') && !t.includes('重新判断并行价值') && !t.includes('分工红线')),
+      `A2-14 无资格角色（${roleName}）：不出现领队重评要求或分工红线`
+    )
+  }
+  // 15. 无工作区和只读工作区不要求领队修改公共接口
+  const writableFraming = p.buildHostFraming({ ...hostInput, workspaceKind: 'main-workspace' })
+  const noWsFraming = r(p.buildHostFraming({ ...hostInput, workspaceKind: 'no-workspace', hasWorkspaceMemory: false }))
+  const noWsBrief = r(p.buildFallbackMcpBrief({ ...hostInput, workspaceKind: 'no-workspace', hasWorkspaceMemory: false }))
+  const roLeaderFraming = r(p.buildHostFraming({ ...hostInput, workspaceKind: 'shared-readonly', readOnlyWorkspace: true }))
+  const roLeaderBrief = r(p.buildFallbackMcpBrief({ ...hostInput, workspaceKind: 'shared-readonly', readOnlyWorkspace: true }))
+  check(
+    writableFraming.includes('先完成最小公共接口与验收设计，再派发独立实现') && fallbackBrief.includes('先完成最小公共接口与验收设计'),
+    'A2-15 可写工作区：保留先完成最小公共接口与验收设计指引'
+  )
+  check(
+    [noWsFraming, noWsBrief, roLeaderFraming, roLeaderBrief].every((t) => t.includes('在派单指令中写明最小公共接口与验收约定') && !t.includes('先完成最小公共接口与验收设计')),
+    'A2-15 无工作区与只读工作区：改为派单指令写明接口与验收约定，不要求领队改文件'
+  )
+  // 16. 明确保留现行派完结束回复约束；接口先行文案不宣称 P-0 已允许派后继续工作
+  const forbiddenB1Phrases = ['派发后可继续', '派后继续', '派后转入只读', '只读准备', '派完后继续']
+  check(
+    mcpHostFraming.includes('本批派完结束回复，不轮询')
+    && mcpDelegation.includes('本批派完结束回复')
+    && p.buildMcpReportFeedback('报告', '').includes('派完后直接结束回复')
+    && p.buildMcpReportFeedback('报告', '拒单').includes('派完本批直接结束回复')
+    && block.includes('输出完派单标记就结束这条回复'),
+    'A2-16 现行派完结束回复约束在 Host Framing / MCP 派发块 / 回灌 / Prompt 派发协议均原样保留'
+  )
+  check(
+    [mcpHostFraming, promptHostFraming, fallbackBrief, noWsFraming, roLeaderFraming].every((t) =>
+      t.includes('派发后按现行协议结束回复，汇合后执行验收') && forbiddenB1Phrases.every((bad) => !t.includes(bad))
+    ),
+    'A2-16 接口先行明示派发后按现行协议结束回复，不宣称 P-0 允许派后继续工作'
+  )
+  // 17. 用户人设、工作区规则、既有派单语法、审核及拒单指导不被覆盖
+  check(
+    mcpHostFraming.includes('【你的身份】') && mcpHostFraming.includes('你是开发领队')
+    && mcpHostFraming.includes('【项目开发规则（用户定义 · 最高优先级硬约束）】') && mcpHostFraming.includes('硬规则')
+    && mcpHostFraming.includes('agentdeck_submit_review')
+    && block.includes('<delegate to="队员名"') && normal.includes('<review of="#1"') && notMine.includes('按拒因处理'),
+    'A2-17 用户人设、工作区规则、既有派单语法、审核及拒单指导完整保留'
+  )
+
+  // A1 纯函数文案（buildFollowUpDispatchAnchor）：各情形精确断言 + 协议中立
+  const aNormal = r(p.buildFollowUpDispatchAnchor({ totalSubordinates: 5, writableCount: 4, readonlyCount: 1, remainingRounds: 6, currentDepth: 0, maxDepth: 3, spawnsSuspended: false }))
+  check(aNormal === '【领队调度】可写 4 / 只读 1 · 委派剩余 6 轮。若本次新增或改变交付物，请重新评估分工，不沿用上轮决定。', 'A1 正常情形：逐字匹配约定文案')
+  check(p.buildFollowUpDispatchAnchor({ totalSubordinates: 0, writableCount: 0, readonlyCount: 0, remainingRounds: 6, currentDepth: 0, maxDepth: 3, spawnsSuspended: false }) === '', 'A1 无队员：返回空串不注入')
+  const aIneligible = r(p.buildFollowUpDispatchAnchor({ totalSubordinates: 2, writableCount: 0, readonlyCount: 0, remainingRounds: 6, currentDepth: 1, maxDepth: 3, spawnsSuspended: false }))
+  check(aIneligible === '【领队调度】当前无符合派单资格的队员。' && !aIneligible.includes('重新评估分工'), 'A1 全部因防环不可派：只陈述原因不催促')
+  const aSuspended = r(p.buildFollowUpDispatchAnchor({ totalSubordinates: 2, writableCount: 2, readonlyCount: 0, remainingRounds: 4, currentDepth: 0, maxDepth: 3, spawnsSuspended: true }))
+  check(aSuspended === '【领队调度】本轮已进入委派收尾，不再受理新派单。' && !aSuspended.includes('重新评估分工'), 'A1 派单暂停：陈述收尾不催促')
+  const aMaxDepth = r(p.buildFollowUpDispatchAnchor({ totalSubordinates: 2, writableCount: 2, readonlyCount: 0, remainingRounds: 0, currentDepth: 3, maxDepth: 3, spawnsSuspended: false }))
+  check(aMaxDepth === '【领队调度】已达委派层级上限。' && !aMaxDepth.includes('重新评估分工'), 'A1 层级触顶：陈述上限不催促（优先于额度耗尽）')
+  const aExhausted = r(p.buildFollowUpDispatchAnchor({ totalSubordinates: 2, writableCount: 2, readonlyCount: 0, remainingRounds: 0, currentDepth: 1, maxDepth: 3, spawnsSuspended: false }))
+  check(aExhausted === '【领队调度】本链委派额度已用完。' && !aExhausted.includes('重新评估分工'), 'A1 预算耗尽：陈述额度用完不催促')
+  const aReadOnly = r(p.buildFollowUpDispatchAnchor({ totalSubordinates: 2, writableCount: 0, readonlyCount: 2, remainingRounds: 5, currentDepth: 0, maxDepth: 3, spawnsSuspended: false }))
+  check(aReadOnly.startsWith('【领队调度】可写 0 / 只读 2 · 委派剩余 5 轮。') && !aReadOnly.includes('重新评估分工') && !aReadOnly.includes('派开发单'), 'A1 仅有只读成员：如实显示可写 0 / 只读 N，不引导派开发单')
+  check(
+    [aNormal, aIneligible, aSuspended, aMaxDepth, aExhausted, aReadOnly].every((t) => !t.includes('agentdeck_') && !/<[a-z]/i.test(t)),
+    'A1 全部情形文案协议中立：不含工具名与 XML 标签'
+  )
+}
+
 // ================= 人设与渲染卫生 =================
 console.log('人设与渲染卫生：')
 check(!p.OPENCODE_PERSONA.includes('先问清') && p.OPENCODE_PERSONA.includes('交给领队'), 'OpenCode 人设：不再要求执行中追问')

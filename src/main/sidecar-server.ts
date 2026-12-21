@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import { prepareManualTaskStart, taskIdentity } from './handoff'
 import { atomicWriteJson } from './persistence'
-import { parsePendingFollowUpAdd, parsePendingFollowUpRemove, parsePendingFollowUpUpdate, parseSendFollowUpNow } from './ipc-validation'
+import { parseCompleteBackgroundWaitOptions, parseFollowUpOptions, parsePendingFollowUpAdd, parsePendingFollowUpRemove, parsePendingFollowUpUpdate, parseSendFollowUpNow } from './ipc-validation'
 import path from 'node:path'
 import http from 'node:http'
 import crypto from 'node:crypto'
@@ -10,7 +10,6 @@ import { SIDECAR_PROTOCOL } from './sidecar/protocol'
 import { EventLog } from './event-log'
 import type { ExecutionOwner, TaskEvent, TaskStatus } from '../shared/types'
 import type { TaskExpectation } from './store'
-import { parseCompleteBackgroundWaitOptions } from './ipc-validation'
 import { SidecarRuntime } from './sidecar-runtime'
 import { jsonObject } from './backends/cli-common'
 
@@ -257,7 +256,8 @@ export function startSidecarServer(options: SidecarServerOptions): SidecarServer
         result = { ok: true }
       } else if (method === 'tasks.followup') {
         if (typeof params.id !== 'string' || typeof params.content !== 'string') throw new Error('task id and content are required')
-        result = await runtime.runner.followUp(params.id, params.content, params.options as { relay?: boolean } | undefined)
+        const followUpOptions = parseFollowUpOptions(params.options === null ? undefined : params.options)
+        result = await runtime.runner.followUp(params.id, params.content, { ...followUpOptions, origin: 'user' })
       } else if (method === 'tasks.followupQueueAdd') {
         if (typeof params.id !== 'string') throw new Error('task id is required')
         const input = parsePendingFollowUpAdd(jsonObject(params.input))

@@ -484,6 +484,94 @@ console.log('\n== 7. IPC 校验函数白名单与异常输入 ==')
   throws(() => validation.parseSendFollowUpNow({ content: 'a', bogus: 1 }), 'parseSendFollowUpNow：未知字段拒绝')
   throws(() => validation.parseSendFollowUpNow({ content: 'a', thinking: 'bogus' }), 'parseSendFollowUpNow：非法思考档位拒绝')
   throws(() => validation.parseSendFollowUpNow([]), 'parseSendFollowUpNow：非对象拒绝')
+  // A1 来源可信：parseFollowUpOptions 拒绝外部伪造 origin
+  throws(() => validation.parseFollowUpOptions({ origin: 'user' }), 'parseFollowUpOptions：拒绝外部伪造 origin=user')
+  throws(() => validation.parseFollowUpOptions({ origin: 'system' }), 'parseFollowUpOptions：拒绝外部伪造 origin=system')
+  assert(!Object.hasOwn(validation.parseFollowUpOptions({ relay: false }), 'origin'), 'parseFollowUpOptions：合法选项不含 origin')
+}
+
+// =====================================================================
+console.log('\n== 8. A1 续聊重评锚点：立即发送 / 队列自动发送 / 入队即转续聊 + 原文与队列纯净 ==')
+{
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pfu-a1-'))
+  const store = new TaskStore(dir)
+  const b = makeBackend('b_a1', { holdFirstTurn: true })
+  const runner = makeRunner(store, [b])
+  const lead = { id: 'ag_lead', name: 'Lead', backend: 'b_a1', role: '领队', subordinates: ['ag_w', 'ag_ro'] }
+  const team = [
+    lead,
+    { id: 'ag_w', name: 'Coder', backend: 'b_a1', role: '开发' },
+    { id: 'ag_ro', name: 'Reviewer', backend: 'b_a1', role: '审校', sharedWorkspace: true }
+  ]
+  runner.attachTeam(() => team)
+  const countAnchor = (text) => (text.match(/【领队调度】/g) ?? []).length
+  const expectedAnchor = '【领队调度】可写 1 / 只读 1 · 委派剩余 6 轮。若本次新增或改变交付物，请重新评估分工，不沿用上轮决定。'
+
+  const task = store.create({ title: '领队队列测试', prompt: '初始任务', workdir: '', backend: 'b_a1', agentId: 'ag_lead' })
+  runner.enqueue(store.get(task.id))
+  await waitFor('a1 running', () => store.get(task.id)?.status === 'running')
+  await waitFor('a1 session bound', () => !!store.get(task.id)?.sessionId)
+
+  // 入队两条：先检查待发送队列正文纯净（断言 4），再验证立即发送与队列自动发送（断言 5）
+  const q1 = await runner.enqueuePendingFollowUp(task.id, '队列自动发送消息')
+  const q2 = await runner.enqueuePendingFollowUp(task.id, '立即中断发送消息')
+  assert(q1.ok && q1.queued && q2.ok && q2.queued, 'A1 两条待发送消息成功入队')
+  const storedQueue = store.get(task.id)?.pendingFollowUps ?? []
+  assert(
+    storedQueue.length === 2
+    && storedQueue[0].content === '队列自动发送消息' && !storedQueue[0].content.includes('【领队调度】')
+    && storedQueue[1].content === '立即中断发送消息' && !storedQueue[1].content.includes('【领队调度】'),
+    'A1-4 待发送队列正文保持用户原文，不含宿主追加调度文本'
+  )
+
+  // 路径 1：立即发送（sendFollowUpNow 中断当前回合经 resume 重建发送）
+  const sendNowRes = await runner.sendFollowUpNow(task.id, { itemId: q2.item.id })
+  assert(sendNowRes.ok === true && sendNowRes.interrupted === true, 'A1-5 立即发送中断当前回合成功')
+  const resumeStart = b.log.starts.at(-1)
+  assert(
+    resumeStart?.prompt?.includes('立即中断发送消息')
+    && resumeStart?.prompt?.includes(expectedAnchor)
+    && countAnchor(resumeStart.prompt) === 1,
+    'A1-5 普通立即发送（sendFollowUpNow）包含且仅包含一个重评锚点'
+  )
+
+  // 等待立即发送完成，并自动排空剩余队列（路径 2：队列自动发送）
+  await waitFor('a1 queue drained', () => store.get(task.id)?.status === 'done' && (store.get(task.id)?.pendingFollowUps?.length ?? 0) === 0 && runner.isIdle() === true)
+  const drainedSend = b.log.sends.find((s) => s.content.includes('队列自动发送消息'))
+  assert(
+    !!drainedSend && drainedSend.content.includes(expectedAnchor) && countAnchor(drainedSend.content) === 1,
+    'A1-5 队列自动发送（maybeSchedulePendingFollowUpDrain）包含且仅包含一个重评锚点'
+  )
+
+  // 路径 3：任务已 done 时入队即转续聊（enqueuePendingFollowUp done 快路径）
+  const directRes = await runner.enqueuePendingFollowUp(task.id, '入队即转续聊消息')
+  assert(directRes.ok === true && directRes.dispatched === true, 'A1-5 done 态入队立即转续聊')
+  await waitFor('a1 direct done', () => userTexts(store, task.id).includes('入队即转续聊消息') && store.get(task.id)?.status === 'done' && runner.isIdle() === true)
+  const directSend = b.log.sends.find((s) => s.content.includes('入队即转续聊消息'))
+  assert(
+    !!directSend && directSend.content.includes(expectedAnchor) && countAnchor(directSend.content) === 1,
+    'A1-5 入队即转续聊（enqueuePendingFollowUp directDispatch）包含且仅包含一个重评锚点'
+  )
+
+  // 对照：显式接力（relay: true）经立即发送/快路径均不注入锚点
+  const relayRes = await runner.enqueuePendingFollowUp(task.id, '人工接力确认', { relay: true })
+  assert(relayRes.ok === true && relayRes.dispatched === true, 'A1-6 显式接力快路径成功')
+  await waitFor('a1 relay done', () => userTexts(store, task.id).includes('人工接力确认') && store.get(task.id)?.status === 'done' && runner.isIdle() === true)
+  const relaySend = b.log.sends.find((s) => s.content.includes('人工接力确认'))
+  assert(!!relaySend && !relaySend.content.includes('【领队调度】'), 'A1-6 显式接力（relay=true）即便来自用户队列也不注入锚点')
+
+  // 时间线全部 user 事件纯净（断言 4）
+  const allUserEvents = userTexts(store, task.id)
+  assert(
+    allUserEvents.includes('立即中断发送消息')
+    && allUserEvents.includes('队列自动发送消息')
+    && allUserEvents.includes('入队即转续聊消息')
+    && allUserEvents.every((t) => !t.includes('【领队调度】')),
+    'A1-4 时间线用户原文事件不含宿主追加的调度文本'
+  )
+
+  await runner.shutdown()
+  fs.rmSync(dir, { recursive: true, force: true })
 }
 
 console.log(`\n✅ smoke-pending-followup 全部通过（${passed} 项断言）`)

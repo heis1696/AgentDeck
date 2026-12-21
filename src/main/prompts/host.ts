@@ -188,7 +188,11 @@ export function buildFallbackMcpBrief(input: HostFramingInput): string {
   const rules = buildUserRulesSection(userRules)
   if (rules) sections.push(rules)
   if (roleKind === 'leader' && resolveSubordinates(agent, team, workspaceKey, input.extraSubordinates).length) {
-    sections.push('分工红线：多模块、可并行或适合队员专长与代码审查时，优先拆单调用 `agentdeck_dispatch_worker` 并行推进，不要单兵串行包揽；身份设定排除的派发动作不做。')
+    const isReadOnlyOrNoWs = input.readOnlyWorkspace || workspaceKind === 'shared-readonly' || workspaceKind === 'no-workspace'
+    const interfaceClause = isReadOnlyOrNoWs
+      ? '先在派单指令中写明最小公共接口与验收约定，再派发独立实现；派发后按现行协议结束回复，汇合后执行验收。'
+      : '先完成最小公共接口与验收设计，再派发独立实现；派发后按现行协议结束回复，汇合后执行验收。'
+    sections.push(`分工红线：交付物变化时重新判断并行价值；多个可独立验收的交付优先调用 \`agentdeck_dispatch_worker\` 并行分工，有共享文件先指定负责人；明显可拆却自行处理时简述业务原因，单点小改直接完成。${interfaceClause}身份设定优先于本协议。`)
   }
   if (input.hasWorkspaceMemory && roleKind !== 'worker' && roleKind !== 'council' && roleKind !== 'consult') {
     sections.push('记忆红线：默认不写，常规任务写 0 条；真实排查出的踩坑/返工、源码推断不出的外部硬约束、用户明确纠正或强调的偏好值得写 1 条，不必过度保守；严禁写架构概述、模块职责或改动流水。')
@@ -256,6 +260,19 @@ export function buildHostFraming(input: HostFramingInput): string {
       : [])
   ]
   sections.push(boundaryLines.join('\n'))
+
+  if (roleKind === 'leader' && subs.length > 0) {
+    const interfaceFirstLine = isNoWorkspace || isReadOnlyWorkspace
+      ? '- 接口先行：在派单指令中写明最小公共接口与验收约定，再派发独立实现；派发后按现行协议结束回复，汇合后执行验收。'
+      : '- 接口先行：先完成最小公共接口与验收设计，再派发独立实现；派发后按现行协议结束回复，汇合后执行验收。'
+    sections.push([
+      '【领队分工原则】',
+      '- 交付物发生变化时重新判断并行价值。',
+      '- 多个可独立验收的交付默认考虑分工；有共享文件时先指定负责人。',
+      '- 明显可拆却自行处理时简述业务原因；单点小改不要求说明。',
+      interfaceFirstLine
+    ].join('\n'))
+  }
 
   if (transport === 'mcp') {
     const toolLines = [
@@ -502,6 +519,51 @@ export function buildTurnAnchor(input: TurnAnchorInput): string {
     ? '\n（若对话发生过自动压缩，可调用 `agentdeck_context` 获取完整平台角色与团队详情。）'
     : ''
   return `【AgentDeck 状态锚点】${parts.join(' ｜ ')}${tail}`
+}
+
+export interface FollowUpDispatchAnchorInput {
+  /** 已解析出的领队队员总数（排除防环前）；<= 0 时不注入 */
+  totalSubordinates: number
+  /** 排除防环祖先与自身后的可写队员数 */
+  writableCount: number
+  /** 排除防环祖先与自身后的只读共享队员数 */
+  readonlyCount: number
+  /** 当前链剩余委派轮数（与 MCP 上下文快照同源） */
+  remainingRounds: number
+  /** 当前委派深度 */
+  currentDepth: number
+  /** 委派最大深度 */
+  maxDepth: number
+  /** 本轮是否已暂停新建派单（预算收尾/护栏早退） */
+  spawnsSuspended: boolean
+}
+
+/**
+ * A1 领队续聊重评锚点（纯函数，MCP 与 Prompt 协议共用中立单套文案，不带工具名与 XML 标签）：
+ * 仅在普通用户续聊且具备领队资格并存在队员时附于用户消息尾部；不可用与仅只读情形只陈述事实，不催促派单。
+ */
+export function buildFollowUpDispatchAnchor(input: FollowUpDispatchAnchorInput): string {
+  const total = Math.max(0, Math.floor(input.totalSubordinates))
+  if (total <= 0) return ''
+  if (input.spawnsSuspended) {
+    return '【领队调度】本轮已进入委派收尾，不再受理新派单。'
+  }
+  if (input.currentDepth >= input.maxDepth) {
+    return '【领队调度】已达委派层级上限。'
+  }
+  const remaining = Math.max(0, Math.floor(input.remainingRounds))
+  if (remaining <= 0) {
+    return '【领队调度】本链委派额度已用完。'
+  }
+  const writable = Math.max(0, Math.floor(input.writableCount))
+  const readonly = Math.max(0, Math.floor(input.readonlyCount))
+  if (writable + readonly <= 0) {
+    return '【领队调度】当前无符合派单资格的队员。'
+  }
+  if (writable === 0) {
+    return `【领队调度】可写 0 / 只读 ${readonly} · 委派剩余 ${remaining} 轮。当前仅有只读成员，仅适用于只读核查与审查。`
+  }
+  return `【领队调度】可写 ${writable} / 只读 ${readonly} · 委派剩余 ${remaining} 轮。若本次新增或改变交付物，请重新评估分工，不沿用上轮决定。`
 }
 
 /** MCP 模式下的委派结果回灌（零 XML 语法，引导调用 agentdeck_submit_review / agentdeck_read_report / agentdeck_dispatch_worker） */

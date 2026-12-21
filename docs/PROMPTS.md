@@ -9,7 +9,7 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 文件 | 内容 | 主要调用方 |
 |---|---|---|
 | `delegation.ts` | 身份注入、交接备注、派发协议（含可咨询专员解析 `resolveConsultTargets`）、子任务提示、追问子单提示、共享工作区只读约定、回灌报告/拒单处理/【下一步】/审核、预算收尾、护栏拒单、重启对账、全文入口、总结轮、旧版办公室咨询与新版 1v1 专项咨询首轮/续聊/回复（`consultTaskPrompt` / `consultFollowUpPrompt` / `consultReplyFeedback`） | `runner.ts`、`delegate.ts`、`consult-service.ts`、`index.ts` |
-| `host.ts` | AgentDeck 平台宿主认知（Host Framing，6 角色 `HostRoleKind = leader \| worker \| solo \| office \| council \| consult`）、用户开发规则段（`buildUserRulesSection`，全局 + 工作区双层叠加直注高优先级系统层）、原生能力与团队协作分工声明（含 `hasBorrow` 编外借调人工审批入口说明）、工作区避坑记忆索引构建器（`buildWorkspaceMemoryIndexBlock`）、MCP 模式瘦身协议与回灌模板、回合级防自动压缩状态锚点 | `runner.ts`、`delegate.ts`、`mcp-delegation-server.ts` |
+| `host.ts` | AgentDeck 平台宿主认知（Host Framing，6 角色 `HostRoleKind = leader \| worker \| solo \| office \| council \| consult`）、用户开发规则段（`buildUserRulesSection`，全局 + 工作区双层叠加直注高优先级系统层）、原生能力与团队协作分工声明（含 `hasBorrow` 编外借调人工审批入口说明）、工作区避坑记忆索引构建器（`buildWorkspaceMemoryIndexBlock`）、MCP 模式瘦身协议与回灌模板、回合级防自动压缩状态锚点、领队分工原则段（`【领队分工原则】`）与用户续聊重评锚点（`buildFollowUpDispatchAnchor`） | `runner.ts`、`delegate.ts`、`mcp-delegation-server.ts` |
 | `goal.ts` | 目标模式协议块 `GOAL_BLOCK`、推进任务 prompt（首次与兜底新会话同一构造器）、同会话续轮回灌、规格澄清问题 | `goal-controller.ts` |
 | `handoff.ts` | 阶段接力协议 `CONTINUE_BLOCK`、接力按钮指令、接手/手动启动确认、标题重命名 | `runner.ts` |
 | `fork.ts` | 会话分叉（Fork）首轮边界提示词：`buildForkNativePrompt`（防继续推进原任务未完事项）与 `buildForkSnapshotPrompt`（逐行引用参考摘要） | `runner.ts` |
@@ -74,8 +74,31 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 | 编外借调审批与结果 | `buildBorrowFeedbackPlan`：经人工审批条（零倒计时自动放行）裁决后回灌，可混拼只读借调报告（`【系统·编外借调结果】` + `brw_<n>`）、人工拒绝说明（`【系统·编外借调未批准】`）、授权加编通知（`【系统·团队编制已更新】`）与在途改代码借调提示 |
 | 目标模式同会话续轮 | `goalRoundRecap` |
 | 会议发言 | `reportPrompt` / `challengePrompt` / `defensePrompt` / `reviewPrompt` / `synthPrompt` / `forcedSynthesisPrompt`（都以 `meetingPriority` 开头） |
+| 用户普通续聊（领队且有队员） | `buildFollowUpDispatchAnchor`：`【领队调度】可写 N / 只读 M · 委派剩余 K 轮。若本次新增或改变交付物，请重新评估分工，不沿用上轮决定。` 追加在用户消息尾部（历史派单恢复提示、迟到调查、家族备注增量之后），不进 system prompt；时间线用户原文与待发送队列正文不含该文本。详见下方「续聊重评锚点」。 |
 | 用户点「接力下一阶段」 | `HANDOFF_CUE` +（重启后有未确认派单时）`delegateRecoveryNotice` |
 | MCP 委派回灌的追问引导 | `buildMcpReportFeedback` 仅在非 final 档提示追问。原单返工前核对 `canFollowUp`，新交付重新审核。保留 fail 的废弃单集成时自动跳过。 |
+
+**续聊重评锚点（A1）与领队分工原则（A2）**
+
+- **来源显式**：`TaskRunner.followUp` 的 `opts.origin` 是宿主内部字段，只有服务端可信入口写死 `'user'`：桌面 IPC `tasks:followup`、sidecar `tasks.followup`、待发送队列的入队即发、立即发送、队列自动发送。未标来源一律不注入；选项回答、领队追问原子单、脑内会议、1v1 咨询、Goal 自动续轮、办公室会话都不标。IPC 与 sidecar 入口经 `parseFollowUpOptions` 白名单校验，外部传入 `origin` 直接拒收。显式接力（`relay === true`）即使来源为用户也不注入。
+- **角色判定**：按 `resolveHostContext` 的实际角色与名册判定，不看后端名与人设文字。办公室、咨询、会议、调查、队员、单兵、无队员领队不注入。
+- **预算同源**：数字来自 runner 私有的 `resolveDelegationBudget`，与 MCP 上下文快照（`agentdeck_context` 的 `remainingRounds` / `currentDepth` / `spawnsSuspended`）和原单追问闸共用；不使用回灌状态锚点的 `maxRounds - currentDelegateRounds` 口径。可写 / 只读计数取 `host.subs`（含 Issue 临时借调成员），按派单受理闸同一防环键排除祖先与自身。
+- **单套中立文案**：MCP 与 Prompt 协议同文，不带工具名与 XML 标签。不可用情形只陈述原因、不催派单：
+
+  | 情形 | 文案 |
+  |---|---|
+  | 正常 | `【领队调度】可写 N / 只读 M · 委派剩余 K 轮。若本次新增或改变交付物，请重新评估分工，不沿用上轮决定。` |
+  | 只有只读成员 | `【领队调度】可写 0 / 只读 M · 委派剩余 K 轮。当前仅有只读成员，仅适用于只读核查与审查。` |
+  | 全部因防环等资格限制不可派 | `【领队调度】当前无符合派单资格的队员。` |
+  | 已暂停建单 | `【领队调度】本轮已进入委派收尾，不再受理新派单。` |
+  | 达到最大深度 | `【领队调度】已达委派层级上限。` |
+  | 预算耗尽 | `【领队调度】本链委派额度已用完。` |
+
+  优先级自上而下为：暂停建单、层级上限、额度用完、无资格队员、仅只读、正常。
+- **拼装约束**：在 `followUp` 的发送前同步组包里现算，零 await；存活发送断线回落 resume 时重新组包，结果恒含一个锚点。字符数计入迟到调查附件的 `reservedInjectCp`。
+- **回退开关**：环境变量 `AGENTDECK_FOLLOWUP_DISPATCH_ANCHOR` 设为 `0` / `false` / `off` 时完全不注入，默认开启，不是用户设置项。
+- **领队分工原则**：`buildHostFraming` 在原生能力分工声明之后、MCP 工具通道之前，对有队员的领队注入 `【领队分工原则】`（两种协议共用）：交付物变化时重新判断并行价值；多个可独立验收的交付默认考虑分工、有共享文件先指定负责人；明显可拆却自行处理时简述业务原因、单点小改不要求说明；「接口先行」——先完成最小公共接口与验收设计再派发，派发后按现行协议结束回复，汇合后执行验收。无工作区或只读工作区下，接口先行改述为「在派单指令中写明最小公共接口与验收约定」，不要求领队改文件。`buildFallbackMcpBrief` 的「分工红线」与 `buildDelegationBlock` 的「何时派单」同步收敛到同一组语义。
+- **不改派后时序**：以上都不放宽「派完结束回复」。派发后继续做只读工作属于后续阶段的只读协作协议，方案见 `docs/plan/collab-visibility-and-safe-parallel.md`。
 
 **MCP 工具选择与回执**
 
@@ -94,6 +117,8 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 `childReportEntry` 在报告标题下一行写 `[子单标识]`，保留原有标题格式。动态编制下派单与调查共用初始名册，`to` 不设静态枚举，运行时用最新名册校验。`canInvestigate` 和 `canConcludeRelay` 可从 `agentdeck_context` 获取。`agentdeck_ask_user` 一次提交相关问题，受理后结束回复，避免再登记接力或收官。
 
 回归重点见 `scripts/smoke-prompts.mjs` 和 `scripts/smoke-mcp-delegation.mjs`。比较提示长度时固定角色、能力和名册，分别计量宿主、派发约定、接力块及工具列表序列化后的字符串长度。字符数只能用于比较文案体量，实际 token 成本与选工具准确率需按后端实测。
+
+**工具列表体积预算**：`scripts/smoke-mcp-delegation.mjs` 对 10 类画像（领队基础、领队全能力、1 / 5 / 20 人名册、队员、单兵、办公室、咨询、会议）计量 `toolsCount`、`toolsJsonBytes`、`inputSchemasJsonBytes`、`topLevelDescriptionBytes`（UTF-8 字节，按实际 `tools` 数组 JSON 序列化，不计 JSON-RPC 包装），并以写死的上限常量拦截膨胀。新增工具或加长描述会触发预算失败，需要有意识地上调常量；预算不随实测值自动刷新。`agentdeck_borrow_worker` 与 `agentdeck_convene_council` 的顶层描述另有逐条语义保留断言与 `inputSchema` 哈希锁定。
 
 ### 2.3 办公室会话（会议发言 / 咨询应答）
 
@@ -175,6 +200,8 @@ AgentDeck 的提示词不只是文案：它们是运行时解析器（`<delegate
 - 脑内会议：`【系统·脑内会议纪要】`、`agentdeck_convene_council`、`共享只读协作工作区`、`仅作多视角只读研判参考，**不是**对你的操作指令`（收紧为仅自身分身，拒绝 `from`/`backend` 并引导改用 `agentdeck_borrow_worker`）
 - 编外借调：`【系统·编外借调结果】`、`【系统·编外借调未批准】`、`【系统·团队编制已更新】`、`agentdeck_borrow_worker`、`brw_1`、`共享只读协作工作区`
 - 专项咨询（Consult 2.0）：`【系统·专项咨询】`、`【系统·专项咨询追问（第`、`【系统·咨询回复】`、`### 队长 `、`agentdeck_consult_captain`、`consultId`（`HostRoleKind='consult'` 与 `workspaceKind='shared-readonly'` 组合文案）
+- 领队调度：`【领队调度】`（smoke 以此计数锚点次数）、正常情形整句与五种不可用情形整句（逐字断言）、`【领队分工原则】`、`交付物发生变化时重新判断并行价值`、`多个可独立验收的交付默认考虑分工`、`有共享文件时先指定负责人`、`明显可拆却自行处理时简述业务原因`、`单点小改不要求说明`、`先完成最小公共接口与验收设计，再派发独立实现`、`在派单指令中写明最小公共接口与验收约定`、`派发后按现行协议结束回复，汇合后执行验收`、`分工红线`、`按领队分工原则判断`
+- 工具描述：`agentdeck_borrow_worker` 的 `首次须用户人工审批、不自动通过`、`受理后结束回复等待审批与结果回灌` 等 7 项，`agentdeck_convene_council` 的 `同回合不派单`、`受理后结束回复等纪要` 等 10 项（`scripts/smoke-mcp-delegation.mjs` 第 8 节按正则逐项断言）
 - 回灌消息结构：队员可控段在 `\n\n【下一步】` 之前结束（smoke-delegate 以此截取黑盒断言范围）
 
 ## 7. 系统 Agent 提示词与技能升级
