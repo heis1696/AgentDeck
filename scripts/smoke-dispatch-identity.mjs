@@ -64,6 +64,7 @@ try {
     DISPATCH_TASK_TYPES,
     DISPATCH_REJECT_CODES,
     DISPATCH_REJECT_CODE_LABELS,
+    DISPATCH_SUMMARY_VARIANTS,
     REQUEST_SPAN_ID_PREFIX,
     DISPATCH_BATCH_ID_PREFIX,
     DISPATCH_ID_PREFIX,
@@ -166,7 +167,111 @@ try {
     requestSpanId: '  rsp_m1  ', segmentId: '   ', dispatchId: 123, dispatchLedger: partialCorrupt
   }, TASK_INDEX_SCHEMA_VERSION)
   ok(migratedPartial !== null && migratedPartial.requestSpanId === 'rsp_m1' && !('segmentId' in migratedPartial) && !('dispatchId' in migratedPartial), '身份字符串合法保留 trim，空串/非字符串删除')
-  ok(migratedPartial.dispatchLedger?.spans.length === 1 && migratedPartial.dispatchLedger?.records.length === 1 && migratedPartial.dispatchLedger?.sanitized === true, '部分损坏派单账剔除非法条目、保留合法条目并标记 sanitized')
+  ok(
+    migratedPartial.dispatchLedger?.spans.length === 1
+    && migratedPartial.dispatchLedger?.records.length === 1
+    && migratedPartial.dispatchLedger?.spans[0]?.degraded === true
+    && !('sanitized' in migratedPartial.dispatchLedger),
+    '部分损坏派单账剔除非法条目、保留合法条目、按跨度标 degraded 且不含 sanitized 键'
+  )
+
+  // 清洗作用域细化：仅单个跨度记录损坏时只降级该跨度，其他跨度照常聚合
+  let twoSpanLedger = openRequestSpan(undefined, { id: 'rsp_scope_1', segmentId: 'seg_s', origin: 'create', openedAt: 100, leaderCapable: true })
+  twoSpanLedger = recordDispatchAccepted(twoSpanLedger, { dispatchId: 'dsp_sc1', requestSpanId: 'rsp_scope_1', batchId: 'bat_s', originRunId: 'run_s', requestKey: 'rk_sc1', channel: 'mcp', to: 'W1', promptDigest: digest, promptExcerpt: '跨度一', acceptedAt: 101 })
+  twoSpanLedger = recordDispatchLinked(twoSpanLedger, { dispatchId: 'dsp_sc1', childTaskId: 't_sc1', linkedAt: 102 })
+  twoSpanLedger = openRequestSpan(twoSpanLedger, { id: 'rsp_scope_2', segmentId: 'seg_s', origin: 'followup', openedAt: 200, leaderCapable: true })
+  twoSpanLedger = recordDispatchAccepted(twoSpanLedger, { dispatchId: 'dsp_sc2', requestSpanId: 'rsp_scope_2', batchId: 'bat_s2', originRunId: 'run_s2', requestKey: 'rk_sc2', channel: 'mcp', to: 'W2', promptDigest: digest, promptExcerpt: '跨度二', acceptedAt: 201 })
+  twoSpanLedger = recordDispatchLinked(twoSpanLedger, { dispatchId: 'dsp_sc2', childTaskId: 't_sc2', linkedAt: 202 })
+
+  const oneBadRecRaw = {
+    ...twoSpanLedger,
+    records: [
+      ...twoSpanLedger.records,
+      { dispatchId: 'dsp_bad_only_span1', requestSpanId: 'rsp_scope_1', state: 'bogus' }
+    ]
+  }
+  const oneBadRecClean = normalizeDispatchLedger(oneBadRecRaw)
+  ok(
+    oneBadRecClean?.spans.find((s) => s.id === 'rsp_scope_1')?.degraded === true
+    && oneBadRecClean?.spans.find((s) => s.id === 'rsp_scope_2')?.degraded === undefined
+    && !('sanitized' in oneBadRecClean)
+    && summarizeDispatchSpan(oneBadRecClean, 'rsp_scope_1', { leaderCapable: true, isActive: false })?.variant === 'unavailable'
+    && summarizeDispatchSpan(oneBadRecClean, 'rsp_scope_2', { leaderCapable: true, isActive: false })?.variant === 'created',
+    '单条带可读 requestSpanId 的非法记录仅把所属跨度标 degraded，其他跨度照常聚合'
+  )
+
+  // 可修复字段损坏的记录同样只把所属跨度标 degraded
+  const oneRepairedRecRaw = {
+    ...twoSpanLedger,
+    records: [
+      { ...twoSpanLedger.records[0], taskType: 'not_a_type' },
+      twoSpanLedger.records[1]
+    ]
+  }
+  const oneRepairedRecClean = normalizeDispatchLedger(oneRepairedRecRaw)
+  ok(
+    oneRepairedRecClean?.spans.find((s) => s.id === 'rsp_scope_1')?.degraded === true
+    && oneRepairedRecClean?.spans.find((s) => s.id === 'rsp_scope_2')?.degraded === undefined
+    && summarizeDispatchSpan(oneRepairedRecClean, 'rsp_scope_2', { leaderCapable: true, isActive: false })?.variant === 'created',
+    '带可读 requestSpanId 的记录可选字段被修复时仅降级所属跨度'
+  )
+
+  // 不可解析记录 / 跨度缺失归属 / 重复 id / pruned 损坏：全部在账跨度标 degraded
+  const unparseableRecClean = normalizeDispatchLedger({ ...twoSpanLedger, records: [...twoSpanLedger.records, 'not-a-record'] })
+  const dupIdClean = normalizeDispatchLedger({ ...twoSpanLedger, records: [...twoSpanLedger.records, twoSpanLedger.records[0]] })
+  const badPrunedClean = normalizeDispatchLedger({ ...twoSpanLedger, pruned: { spans: -1, records: 0 } })
+  const orphanBadRecClean = normalizeDispatchLedger({
+    ...twoSpanLedger,
+    records: [...twoSpanLedger.records, { dispatchId: 'dsp_bad_orphan', requestSpanId: 'rsp_not_in_ledger', state: 'bogus' }]
+  })
+  ok(
+    unparseableRecClean?.spans.every((s) => s.degraded === true)
+    && dupIdClean?.spans.every((s) => s.degraded === true)
+    && badPrunedClean?.spans.every((s) => s.degraded === true)
+    && orphanBadRecClean?.spans.every((s) => s.degraded === true)
+    && !('sanitized' in unparseableRecClean),
+    '不可解析记录、重复 id、pruned 损坏或未知归属记录均使在账全部跨度标 degraded'
+  )
+
+  // 清洗后新开跨度并受理一单，新跨度照常聚合不受旧清洗影响
+  let afterCleanNewSpan = openRequestSpan(unparseableRecClean, { id: 'rsp_scope_new', segmentId: 'seg_s', origin: 'followup', openedAt: 300, leaderCapable: true })
+  afterCleanNewSpan = recordDispatchAccepted(afterCleanNewSpan, {
+    dispatchId: 'dsp_sc_new', requestSpanId: 'rsp_scope_new', batchId: 'bat_s3', originRunId: 'run_s3',
+    requestKey: 'rk_sc_new', channel: 'mcp', to: 'W3', promptDigest: digest, promptExcerpt: '清洗后新跨度', acceptedAt: 301
+  })
+  const sAfterCleanNew = summarizeDispatchSpan(afterCleanNewSpan, 'rsp_scope_new', { leaderCapable: true, isActive: true })
+  ok(
+    afterCleanNewSpan.spans.find((s) => s.id === 'rsp_scope_new')?.degraded === undefined
+    && sAfterCleanNew?.variant === 'preparing' && sAfterCleanNew.headline === '已受理 1' && sAfterCleanNew.sub === '建单中'
+    && summarizeDispatchSpan(afterCleanNewSpan, 'rsp_scope_1', { leaderCapable: true, isActive: false })?.variant === 'unavailable',
+    '清洗后新开跨度并受理一单不受历史清洗影响，正常聚合为 preparing'
+  )
+
+  // normalize 对已清洗结果重复执行幂等（深比较相等且 JSON 逐字节稳定）
+  const reNormalizedOne = normalizeDispatchLedger(oneBadRecClean)
+  const reNormalizedAll = normalizeDispatchLedger(unparseableRecClean)
+  let normalizeIdempotent = true
+  try {
+    assert.deepStrictEqual(reNormalizedOne, oneBadRecClean)
+    assert.deepStrictEqual(reNormalizedAll, unparseableRecClean)
+    assert.strictEqual(JSON.stringify(reNormalizedOne), JSON.stringify(oneBadRecClean))
+    assert.strictEqual(JSON.stringify(reNormalizedAll), JSON.stringify(unparseableRecClean))
+  } catch {
+    normalizeIdempotent = false
+  }
+  ok(normalizeIdempotent, '对清洗结果再次 normalizeDispatchLedger 深比较相等且无新变化')
+
+  // 旧数据带 sanitized: true 时全部在账跨度标 degraded 且输出不含 sanitized 键
+  const legacySanitizedClean = normalizeDispatchLedger({ ...twoSpanLedger, sanitized: true })
+  ok(
+    legacySanitizedClean !== undefined
+    && legacySanitizedClean.spans.length === 2
+    && legacySanitizedClean.spans.every((s) => s.degraded === true)
+    && !('sanitized' in legacySanitizedClean)
+    && summarizeDispatchSpan(legacySanitizedClean, 'rsp_scope_1', { leaderCapable: true, isActive: false })?.detail.unavailableReason === 'degraded'
+    && summarizeDispatchSpan(legacySanitizedClean, 'rsp_scope_2', { leaderCapable: true, isActive: false })?.detail.unavailableReason === 'degraded',
+    '旧数据带 sanitized: true 时在账跨度全部标 degraded 且输出不含 sanitized 键'
+  )
 
   const migratedWholeCorrupt = migrateTaskRecord({
     id: 't_corrupt_ledger', title: 'c', prompt: 'p', workdir: '', backend: 'zcode', status: 'done', createdAt: 100, eventCount: 0,
@@ -583,23 +688,34 @@ try {
   )
 
   // =========================================================================
-  // 10. 聚合纯函数 summarizeDispatchSpan（十个变体 + 全部边界情形）
+  // 10. 聚合纯函数 summarizeDispatchSpan（十一个变体 + 全部边界情形）
   // =========================================================================
   console.log('10. A3 聚合纯函数 summarizeDispatchSpan：')
+  ok(
+    DISPATCH_SUMMARY_VARIANTS.length === 11
+    && DISPATCH_SUMMARY_VARIANTS.indexOf('aborted') === DISPATCH_SUMMARY_VARIANTS.indexOf('preparing') + 1
+    && DISPATCH_SUMMARY_VARIANTS.indexOf('rejected') === DISPATCH_SUMMARY_VARIANTS.indexOf('aborted') + 1,
+    'DISPATCH_SUMMARY_VARIANTS 共 11 个变体，aborted 位于 preparing 之后、rejected 之前'
+  )
+  const seenVariants = new Set()
+  const trackSummary = (summary) => {
+    if (summary) seenVariants.add(summary.variant)
+    return summary
+  }
   const makeBase = (id, leaderCapable = true) =>
     openRequestSpan(undefined, { id, segmentId: 'seg_sum', origin: 'create', openedAt: 1000, leaderCapable })
 
-  // 变体 1: unavailable（账缺失、跨度 degraded、全部记录被裁、账被清洗、身份冲突）
-  const sMissing = summarizeDispatchSpan(undefined, 'rsp_missing', { leaderCapable: true, isActive: false })
+  // 变体 1: unavailable（账缺失、跨度 degraded、内存 degraded、旧 sanitized 清洗降级、全部记录被裁、身份冲突）
+  const sMissing = trackSummary(summarizeDispatchSpan(undefined, 'rsp_missing', { leaderCapable: true, isActive: false }))
   ok(sMissing?.variant === 'unavailable' && sMissing.headline === '调度记录暂不可查' && sMissing.tone === 'unknown' && sMissing.detail.unavailableReason === 'missing_span', '变体1 unavailable：账缺失（leaderCapable=true）')
   ok(summarizeDispatchSpan(undefined, 'rsp_missing', { leaderCapable: false, isActive: false }) === null, '非 leader 且账缺失返回 null')
 
   const lDeg = markSpanDegraded(makeBase('rsp_deg'), 'rsp_deg')
   ok(summarizeDispatchSpan(lDeg, 'rsp_deg', { leaderCapable: true, isActive: false })?.variant === 'unavailable', '变体1 unavailable：span degraded')
+  ok(summarizeDispatchSpan(makeBase('rsp_deg_mem'), 'rsp_deg_mem', { leaderCapable: true, isActive: false, degraded: true })?.detail.unavailableReason === 'degraded', '变体1 unavailable：ctx.degraded')
 
-  const lSan = { ...makeBase('rsp_san'), sanitized: true }
-  ok(summarizeDispatchSpan(lSan, 'rsp_san', { leaderCapable: true, isActive: false })?.variant === 'unavailable', '变体1 unavailable：ledger.sanitized')
-  ok(summarizeDispatchSpan(makeBase('rsp_san2'), 'rsp_san2', { leaderCapable: true, isActive: false, ledgerSanitized: true })?.variant === 'unavailable', '变体1 unavailable：ctx.ledgerSanitized')
+  const lLegacySan = normalizeDispatchLedger({ ...makeBase('rsp_san'), sanitized: true })
+  ok(summarizeDispatchSpan(lLegacySan, 'rsp_san', { leaderCapable: true, isActive: false })?.detail.unavailableReason === 'degraded', '变体1 unavailable：旧数据 sanitized 经清洗按跨度 degraded 降级')
 
   const lAllPruned = { v: 1, spans: [{ ...makeBase('rsp_ap').spans[0], recordsPruned: 5 }], records: [] }
   ok(summarizeDispatchSpan(lAllPruned, 'rsp_ap', { leaderCapable: true, isActive: false })?.detail.unavailableReason === 'all_records_pruned', '变体1 unavailable：跨度记录全被裁掉不出未派单')
@@ -607,8 +723,23 @@ try {
   let lConflict = makeBase('rsp_cf')
   lConflict = recordDispatchAccepted(lConflict, { dispatchId: 'dsp_cf1', requestSpanId: 'rsp_cf', batchId: 'bat_1', originRunId: 'run_1', requestKey: 'rk_cf', channel: 'mcp', to: 'W1', promptDigest: digest, promptExcerpt: 'x', acceptedAt: 1001 })
   lConflict = recordDispatchLinked(lConflict, { dispatchId: 'dsp_cf1', childTaskId: 't_cf_child', linkedAt: 1002 })
-  const sConflict = summarizeDispatchSpan(lConflict, 'rsp_cf', { leaderCapable: true, isActive: false, getChildTask: () => ({ status: 'done', dispatchId: 'dsp_OTHER' }) })
-  ok(sConflict?.variant === 'unavailable' && sConflict.detail.unavailableReason === 'identity_conflict', '变体1 unavailable：记录与子单身份冲突')
+  const sChildNewSpan = summarizeDispatchSpan(lConflict, 'rsp_cf', {
+    leaderCapable: true,
+    isActive: false,
+    getChildTask: () => ({ status: 'done', dispatchId: 'dsp_cf1', requestSpanId: 'rsp_child_user_followup' })
+  })
+  ok(sChildNewSpan?.variant === 'created' && sChildNewSpan.headline === '已建单 1', '子单 requestSpanId 与记录不同（用户追问子单另开跨度）照常输出 created，不误判身份冲突')
+  const sConflict = summarizeDispatchSpan(lConflict, 'rsp_cf', { leaderCapable: true, isActive: false, getChildTask: () => ({ status: 'done', dispatchId: 'dsp_OTHER', requestSpanId: 'rsp_cf' }) })
+  ok(sConflict?.variant === 'unavailable' && sConflict.detail.unavailableReason === 'identity_conflict', '变体1 unavailable：子单回指 dispatchId 不符判为身份冲突')
+  const lDupLinked = {
+    ...lConflict,
+    records: [
+      lConflict.records[0],
+      { ...lConflict.records[0], dispatchId: 'dsp_cf2', requestKey: 'rk_cf2' }
+    ]
+  }
+  const sDupLinked = summarizeDispatchSpan(lDupLinked, 'rsp_cf', { leaderCapable: true, isActive: false })
+  ok(sDupLinked?.variant === 'unavailable' && sDupLinked.detail.unavailableReason === 'identity_conflict', '变体1 unavailable：两条 linked 记录指向同一子单判为身份冲突')
 
   // 变体 2: mixed（含同时有拒绝）
   let lMixed = makeBase('rsp_mix')
@@ -619,16 +750,23 @@ try {
   lMixed = recordDispatchAccepted(lMixed, { dispatchId: 'dsp_mf', requestSpanId: 'rsp_mix', batchId: 'bat_m', originRunId: 'run_m', requestKey: 'rk_mf', channel: 'mcp', to: 'W4', promptDigest: digest, promptExcerpt: '失败单', acceptedAt: 1005 })
   lMixed = recordDispatchBuildFailed(lMixed, { dispatchId: 'dsp_mf', failReason: 'worktree 失败' })
   lMixed = recordDispatchRejection(lMixed, { requestSpanId: 'rsp_mix', code: 'guard', reason: '不在名单', at: 1020 })
-  const sMixed = summarizeDispatchSpan(lMixed, 'rsp_mix', { leaderCapable: true, isActive: false, getChildTask: (id) => ({ status: id === 't_m1' ? 'running' : 'done' }) })
+  const sMixed = trackSummary(summarizeDispatchSpan(lMixed, 'rsp_mix', { leaderCapable: true, isActive: false, getChildTask: (id) => ({ status: id === 't_m1' ? 'running' : 'done' }) }))
   ok(sMixed?.variant === 'mixed' && sMixed.headline === '已建单 3 · 建单失败 1' && sMixed.sub === '未受理 1' && sMixed.tone === 'warn', '变体2 mixed：已建单 3 · 建单失败 1 + 未受理 1')
+  let lMixedAb = recordDispatchAccepted(lMixed, { dispatchId: 'dsp_mab1', requestSpanId: 'rsp_mix', batchId: 'bat_m', originRunId: 'run_m', requestKey: 'rk_mab1', channel: 'mcp', to: 'W5', promptDigest: digest, promptExcerpt: '中止1', acceptedAt: 1006 })
+  lMixedAb = recordDispatchAbandoned(lMixedAb, { dispatchId: 'dsp_mab1' })
+  lMixedAb = recordDispatchAccepted(lMixedAb, { dispatchId: 'dsp_mab2', requestSpanId: 'rsp_mix', batchId: 'bat_m', originRunId: 'run_m', requestKey: 'rk_mab2', channel: 'mcp', to: 'W6', promptDigest: digest, promptExcerpt: '中止2', acceptedAt: 1007 })
+  lMixedAb = recordDispatchAbandoned(lMixedAb, { dispatchId: 'dsp_mab2' })
+  const lMixedAbPruned = { ...lMixedAb, spans: [{ ...lMixedAb.spans[0], recordsPruned: 2 }] }
+  const sMixedAb = summarizeDispatchSpan(lMixedAbPruned, 'rsp_mix', { leaderCapable: true, isActive: false })
+  ok(sMixedAb?.variant === 'mixed' && sMixedAb.sub === '未受理 1 · 已中止 2 · 部分记录已归档', 'mixed 同时含拒绝/已中止/归档时副句次序正确')
 
-  // 变体 3: created（普通、加拒绝、部分裁剪、非 leader 也显示）
+  // 变体 3: created（普通、加拒绝、部分裁剪、加已中止、非 leader 也显示）
   let lCreated = makeBase('rsp_cr', false)
   for (let i = 1; i <= 3; i++) {
     lCreated = recordDispatchAccepted(lCreated, { dispatchId: `dsp_cr${i}`, requestSpanId: 'rsp_cr', batchId: 'bat_c', originRunId: 'run_c', requestKey: `rk_c${i}`, channel: 'mcp', to: 'W1', promptDigest: digest, promptExcerpt: `c${i}`, acceptedAt: 1000 + i })
     lCreated = recordDispatchLinked(lCreated, { dispatchId: `dsp_cr${i}`, childTaskId: `t_cr${i}`, linkedAt: 1010 + i })
   }
-  const sCreated = summarizeDispatchSpan(lCreated, 'rsp_cr', { leaderCapable: false, isActive: true })
+  const sCreated = trackSummary(summarizeDispatchSpan(lCreated, 'rsp_cr', { leaderCapable: false, isActive: true }))
   ok(sCreated?.variant === 'created' && sCreated.headline === '已建单 3' && sCreated.sub === undefined && sCreated.tone === 'ok', '变体3 created：已建单 3（非 leader 活跃时照常显示）')
   const lCreatedRej = recordDispatchRejection(lCreated, { requestSpanId: 'rsp_cr', code: 'budget', at: 1050 })
   const sCreatedRej = summarizeDispatchSpan(lCreatedRej, 'rsp_cr', { leaderCapable: true, isActive: false })
@@ -636,37 +774,79 @@ try {
   const lPartialPruned = { ...lCreated, spans: [{ ...lCreated.spans[0], recordsPruned: 4 }] }
   const sPartial = summarizeDispatchSpan(lPartialPruned, 'rsp_cr', { leaderCapable: true, isActive: false })
   ok(sPartial?.variant === 'created' && sPartial.headline === '已建单 3' && sPartial.sub === '部分记录已归档', '部分裁剪：照常显示并追加部分记录已归档')
+  let lCreatedAb = recordDispatchAccepted(lCreatedRej, { dispatchId: 'dsp_crab', requestSpanId: 'rsp_cr', batchId: 'bat_c', originRunId: 'run_c', requestKey: 'rk_crab', channel: 'mcp', to: 'W2', promptDigest: digest, promptExcerpt: '中止', acceptedAt: 1060 })
+  lCreatedAb = recordDispatchAbandoned(lCreatedAb, { dispatchId: 'dsp_crab' })
+  const lCreatedAbPruned = { ...lCreatedAb, spans: [{ ...lCreatedAb.spans[0], recordsPruned: 1 }] }
+  const sCreatedAb = summarizeDispatchSpan(lCreatedAbPruned, 'rsp_cr', { leaderCapable: true, isActive: false })
+  ok(sCreatedAb?.variant === 'created' && sCreatedAb.sub === '未受理 1 · 已中止 1 · 部分记录已归档', 'created 同时含拒绝/已中止/归档时副句次序正确')
 
   // 变体 4: build_failed
   let lFail = makeBase('rsp_bf')
   lFail = recordDispatchAccepted(lFail, { dispatchId: 'dsp_bf', requestSpanId: 'rsp_bf', batchId: 'bat_bf', originRunId: 'run_bf', requestKey: 'rk_bf', channel: 'mcp', to: 'W1', promptDigest: digest, promptExcerpt: 'f', acceptedAt: 1001 })
   lFail = recordDispatchBuildFailed(lFail, { dispatchId: 'dsp_bf', failReason: 'boom' })
-  const sFail = summarizeDispatchSpan(lFail, 'rsp_bf', { leaderCapable: true, isActive: false })
+  const sFail = trackSummary(summarizeDispatchSpan(lFail, 'rsp_bf', { leaderCapable: true, isActive: false }))
   ok(sFail?.variant === 'build_failed' && sFail.headline === '已受理，建单失败' && sFail.sub === '查看原因' && sFail.tone === 'fail', '变体4 build_failed：已受理，建单失败 · 查看原因')
+  let lFailAb = recordDispatchRejection(lFail, { requestSpanId: 'rsp_bf', code: 'guard', at: 1005 })
+  lFailAb = recordDispatchAccepted(lFailAb, { dispatchId: 'dsp_bfab', requestSpanId: 'rsp_bf', batchId: 'bat_bf', originRunId: 'run_bf', requestKey: 'rk_bfab', channel: 'mcp', to: 'W2', promptDigest: digest, promptExcerpt: '中止', acceptedAt: 1006 })
+  lFailAb = recordDispatchAbandoned(lFailAb, { dispatchId: 'dsp_bfab' })
+  const lFailAbPruned = { ...lFailAb, spans: [{ ...lFailAb.spans[0], recordsPruned: 2 }] }
+  const sFailAb = summarizeDispatchSpan(lFailAbPruned, 'rsp_bf', { leaderCapable: true, isActive: false })
+  ok(sFailAb?.variant === 'build_failed' && sFailAb.sub === '查看原因 · 未受理 1 · 已中止 1 · 部分记录已归档', 'build_failed 同时含拒绝/已中止/归档时副句次序正确')
 
-  // 变体 5: preparing（仅 accepted + accepted 加拒绝）
+  // 变体 5: preparing（仅 accepted + accepted 加拒绝/已中止/归档）
   let lPrep = makeBase('rsp_pr')
   lPrep = recordDispatchAccepted(lPrep, { dispatchId: 'dsp_p1', requestSpanId: 'rsp_pr', batchId: 'bat_p', originRunId: 'run_p', requestKey: 'rk_p1', channel: 'mcp', to: 'W1', promptDigest: digest, promptExcerpt: 'p1', acceptedAt: 1001 })
   lPrep = recordDispatchAccepted(lPrep, { dispatchId: 'dsp_p2', requestSpanId: 'rsp_pr', batchId: 'bat_p', originRunId: 'run_p', requestKey: 'rk_p2', channel: 'mcp', to: 'W2', promptDigest: digest, promptExcerpt: 'p2', acceptedAt: 1002 })
-  const sPrep = summarizeDispatchSpan(lPrep, 'rsp_pr', { leaderCapable: true, isActive: true })
+  const sPrep = trackSummary(summarizeDispatchSpan(lPrep, 'rsp_pr', { leaderCapable: true, isActive: true }))
   ok(sPrep?.variant === 'preparing' && sPrep.headline === '已受理 2' && sPrep.sub === '建单中' && sPrep.tone === 'progress', '变体5 preparing（仅 accepted）：已受理 2 · 建单中')
   const lPrepRej = recordDispatchRejection(lPrep, { requestSpanId: 'rsp_pr', code: 'no_roster', at: 1005 })
   const sPrepRej = summarizeDispatchSpan(lPrepRej, 'rsp_pr', { leaderCapable: true, isActive: true })
   ok(sPrepRej?.variant === 'preparing' && sPrepRej.headline === '已受理 2' && sPrepRej.sub === '建单中 · 未受理 1', 'accepted 加拒绝：仍为 preparing 且追加未受理 1')
+  let lPrepAb = recordDispatchAccepted(lPrepRej, { dispatchId: 'dsp_pab', requestSpanId: 'rsp_pr', batchId: 'bat_p', originRunId: 'run_p', requestKey: 'rk_pab', channel: 'mcp', to: 'W3', promptDigest: digest, promptExcerpt: '中止', acceptedAt: 1006 })
+  lPrepAb = recordDispatchAbandoned(lPrepAb, { dispatchId: 'dsp_pab' })
+  const lPrepAbPruned = { ...lPrepAb, spans: [{ ...lPrepAb.spans[0], recordsPruned: 1 }] }
+  const sPrepAb = summarizeDispatchSpan(lPrepAbPruned, 'rsp_pr', { leaderCapable: true, isActive: true })
+  ok(sPrepAb?.variant === 'preparing' && sPrepAb.sub === '建单中 · 未受理 1 · 已中止 1 · 部分记录已归档', 'preparing 同时含拒绝/已中止/归档时副句次序正确')
 
-  // 变体 6: rejected
+  // 变体 6: aborted（仅有 abandoned 记录，不受 leaderCapable 与活跃状态限制，含拒绝与部分裁剪）
+  let lAbOnly = makeBase('rsp_ab', false)
+  lAbOnly = recordDispatchAccepted(lAbOnly, { dispatchId: 'dsp_ab1', requestSpanId: 'rsp_ab', batchId: 'bat_ab', originRunId: 'run_ab', requestKey: 'rk_ab1', channel: 'mcp', to: 'W1', promptDigest: digest, promptExcerpt: '中止单1', acceptedAt: 1001 })
+  lAbOnly = recordDispatchAbandoned(lAbOnly, { dispatchId: 'dsp_ab1' })
+  const sAb = trackSummary(summarizeDispatchSpan(lAbOnly, 'rsp_ab', { leaderCapable: true, isActive: false }))
+  ok(
+    sAb?.variant === 'aborted' && sAb.headline === '已受理 1' && sAb.sub === '已中止' && sAb.tone === 'neutral'
+    && sAb.counts.abandoned === 1 && sAb.detail.records[0]?.statusLabel === '已中止',
+    '变体6 aborted：仅有 abandoned 时输出已受理 1 · 已中止（tone=neutral，明细标已中止）'
+  )
+  const sAbNonLeader = summarizeDispatchSpan(lAbOnly, 'rsp_ab', { leaderCapable: false, isActive: false })
+  const sAbActive = summarizeDispatchSpan(lAbOnly, 'rsp_ab', { leaderCapable: false, isActive: true })
+  ok(
+    sAbNonLeader?.variant === 'aborted' && sAbNonLeader.headline === '已受理 1'
+    && sAbActive?.variant === 'aborted' && sAbActive.headline === '已受理 1',
+    'aborted 不受 leaderCapable=false 与 isActive=true 限制'
+  )
+  let lAbRej = recordDispatchAccepted(lAbOnly, { dispatchId: 'dsp_ab2', requestSpanId: 'rsp_ab', batchId: 'bat_ab', originRunId: 'run_ab', requestKey: 'rk_ab2', channel: 'mcp', to: 'W2', promptDigest: digest, promptExcerpt: '中止单2', acceptedAt: 1002 })
+  lAbRej = recordDispatchAbandoned(lAbRej, { dispatchId: 'dsp_ab2' })
+  lAbRej = recordDispatchRejection(lAbRej, { requestSpanId: 'rsp_ab', code: 'budget', at: 1005 })
+  const sAbRej = summarizeDispatchSpan(lAbRej, 'rsp_ab', { leaderCapable: false, isActive: false })
+  ok(sAbRej?.variant === 'aborted' && sAbRej.headline === '已受理 2' && sAbRej.sub === '已中止 · 未受理 1' && sAbRej.tone === 'neutral', 'aborted 带受理前拒绝时副句追加未受理 M')
+  const lAbPruned = { ...lAbRej, spans: [{ ...lAbRej.spans[0], recordsPruned: 3 }] }
+  const sAbPruned = summarizeDispatchSpan(lAbPruned, 'rsp_ab', { leaderCapable: true, isActive: false })
+  ok(sAbPruned?.variant === 'aborted' && sAbPruned.headline === '已受理 2' && sAbPruned.sub === '已中止 · 未受理 1 · 部分记录已归档', 'recordsPruned>0 但仍有 abandoned 时视为仍有剩余事实，不判 all_records_pruned')
+
+  // 变体 7: rejected
   const lRej = recordDispatchRejection(makeBase('rsp_rej'), { requestSpanId: 'rsp_rej', code: 'budget', at: 1005 })
-  const sRej = summarizeDispatchSpan(lRej, 'rsp_rej', { leaderCapable: false, isActive: true })
-  ok(sRej?.variant === 'rejected' && sRej.headline === '派单未受理' && sRej.sub === '额度不足' && sRej.tone === 'warn', '变体6 rejected：派单未受理 · 额度不足')
+  const sRej = trackSummary(summarizeDispatchSpan(lRej, 'rsp_rej', { leaderCapable: false, isActive: true }))
+  ok(sRej?.variant === 'rejected' && sRej.headline === '派单未受理' && sRej.sub === '额度不足' && sRej.tone === 'warn', '变体7 rejected：派单未受理 · 额度不足')
 
-  // 变体 7: investigate_only（活跃 vs 不再活跃）
+  // 变体 8: investigate_only（活跃 vs 不再活跃）
   const lInv = recordDispatchInvestigation(makeBase('rsp_inv', false), { requestSpanId: 'rsp_inv' })
-  const sInvActive = summarizeDispatchSpan(lInv, 'rsp_inv', { leaderCapable: false, isActive: true })
+  const sInvActive = trackSummary(summarizeDispatchSpan(lInv, 'rsp_inv', { leaderCapable: false, isActive: true }))
   const sInvDone = summarizeDispatchSpan(lInv, 'rsp_inv', { leaderCapable: false, isActive: false })
-  ok(sInvActive?.variant === 'investigate_only' && sInvActive.headline === '已发起只读调查 1 单' && sInvActive.sub === undefined, '变体7 investigate_only（活跃）：已发起只读调查 1 单')
-  ok(sInvDone?.variant === 'investigate_only' && sInvDone.headline === '只读调查 1 单' && sInvDone.sub === '未派开发单', '变体7 investigate_only（非活跃）：只读调查 1 单 · 未派开发单')
+  ok(sInvActive?.variant === 'investigate_only' && sInvActive.headline === '已发起只读调查 1 单' && sInvActive.sub === undefined, '变体8 investigate_only（活跃）：已发起只读调查 1 单')
+  ok(sInvDone?.variant === 'investigate_only' && sInvDone.headline === '只读调查 1 单' && sInvDone.sub === '未派开发单', '变体8 investigate_only（非活跃）：只读调查 1 单 · 未派开发单')
 
-  // 变体 8: explained（self / defer / delegate；活跃或非 leader 时返回 null）
+  // 变体 9: explained（self / defer / delegate；活跃或非 leader 时返回 null）
   const lExpSelf = recordDispatchDecision(makeBase('rsp_e1'), { requestSpanId: 'rsp_e1', value: 'self', reason: '只改一个冷却参数', at: 1010 })
   const lExpDefer = recordDispatchDecision(makeBase('rsp_e2'), { requestSpanId: 'rsp_e2', value: 'defer', reason: '等确认', at: 1010 })
   const lExpDel = recordDispatchDecision(makeBase('rsp_e3'), { requestSpanId: 'rsp_e3', value: 'delegate', at: 1010 })
@@ -674,40 +854,35 @@ try {
   ok(summarizeDispatchSpan(lExpSelf, 'rsp_e1', { leaderCapable: false, isActive: false })?.variant === 'explained', 'span 自带 leaderCapable 时生效')
   const lExpNonLeader = recordDispatchDecision(makeBase('rsp_e4', false), { requestSpanId: 'rsp_e4', value: 'self', reason: '单兵', at: 1010 })
   ok(summarizeDispatchSpan(lExpNonLeader, 'rsp_e4', { leaderCapable: false, isActive: false }) === null, '未派单类在 leaderCapable=false 时返回 null')
-  const sSelf = summarizeDispatchSpan(lExpSelf, 'rsp_e1', { leaderCapable: true, isActive: false })
+  const sSelf = trackSummary(summarizeDispatchSpan(lExpSelf, 'rsp_e1', { leaderCapable: true, isActive: false }))
   const sDefer = summarizeDispatchSpan(lExpDefer, 'rsp_e2', { leaderCapable: true, isActive: false })
   const sDel = summarizeDispatchSpan(lExpDel, 'rsp_e3', { leaderCapable: true, isActive: false })
-  ok(sSelf?.variant === 'explained' && sSelf.headline === '自行处理' && sSelf.sub === '只改一个冷却参数', '变体8 explained(self)：自行处理 · 只改一个冷却参数')
-  ok(sDefer?.variant === 'explained' && sDefer.headline === '暂缓派单' && sDefer.sub === '等确认', '变体8 explained(defer)：暂缓派单 · 等确认')
-  ok(sDel?.variant === 'explained' && sDel.headline === '计划派单' && sDel.sub === '尚无受理记录', '变体8 explained(delegate)：计划派单 · 尚无受理记录')
+  ok(sSelf?.variant === 'explained' && sSelf.headline === '自行处理' && sSelf.sub === '只改一个冷却参数', '变体9 explained(self)：自行处理 · 只改一个冷却参数')
+  ok(sDefer?.variant === 'explained' && sDefer.headline === '暂缓派单' && sDefer.sub === '等确认', '变体9 explained(defer)：暂缓派单 · 等确认')
+  ok(sDel?.variant === 'explained' && sDel.headline === '计划派单' && sDel.sub === '尚无受理记录', '变体9 explained(delegate)：计划派单 · 尚无受理记录')
 
-  // 变体 9: history vs 历史只有失败单（不得出 history）
+  // 变体 10: history vs 历史只有失败单（不得出 history）
   let lHist = makeBase('rsp_h1')
   lHist = recordDispatchAccepted(lHist, { dispatchId: 'dsp_h1', requestSpanId: 'rsp_h1', batchId: 'bat_h1', originRunId: 'run_h1', requestKey: 'rk_h1', channel: 'mcp', to: 'W1', promptDigest: digest, promptExcerpt: '历史单', acceptedAt: 1001 })
   lHist = recordDispatchLinked(lHist, { dispatchId: 'dsp_h1', childTaskId: 't_h1', linkedAt: 1002 })
   lHist = closeRequestSpan(lHist, { requestSpanId: 'rsp_h1', closedAt: 1010, closeState: 'settled' })
   lHist = openRequestSpan(lHist, { id: 'rsp_h2', segmentId: 'seg_sum', origin: 'followup', openedAt: 2000, leaderCapable: true })
-  const sHist = summarizeDispatchSpan(lHist, 'rsp_h2', { leaderCapable: true, isActive: false })
-  ok(sHist?.variant === 'history' && sHist.headline === '本次未派' && sHist.sub === '查看历史交付' && sHist.counts.historyCreated === 1 && sHist.detail.history?.latestSpanId === 'rsp_h1', '变体9 history：本次未派 · 查看历史交付')
+  const sHist = trackSummary(summarizeDispatchSpan(lHist, 'rsp_h2', { leaderCapable: true, isActive: false }))
+  ok(sHist?.variant === 'history' && sHist.headline === '本次未派' && sHist.sub === '查看历史交付' && sHist.counts.historyCreated === 1 && sHist.detail.history?.latestSpanId === 'rsp_h1', '变体10 history：本次未派 · 查看历史交付')
   ok(summarizeDispatchSpan(lHist, 'rsp_h2', { leaderCapable: true, isActive: true }) === null, 'history 在当前跨度活跃时返回 null')
   // 旧跨度已关闭而当前新跨度在运行：旧跨度结论（isActive=false）照常输出
   const sOldWhileNewActive = summarizeDispatchSpan(lHist, 'rsp_h1', { leaderCapable: true, isActive: false })
   ok(sOldWhileNewActive?.variant === 'created' && sOldWhileNewActive.headline === '已建单 1', '旧跨度已关闭而当前跨度在运行时旧跨度结论照常输出')
 
-  // 历史只有失败单（build_failed + abandoned）：不得出 history，应落到 none
+  // 历史只有失败单（build_failed）：不得出 history，应落到 none
   let lHistFailOnly = makeBase('rsp_hf1')
   lHistFailOnly = recordDispatchAccepted(lHistFailOnly, { dispatchId: 'dsp_hf1', requestSpanId: 'rsp_hf1', batchId: 'bat_hf1', originRunId: 'run_hf1', requestKey: 'rk_hf1', channel: 'mcp', to: 'W1', promptDigest: digest, promptExcerpt: '失败', acceptedAt: 1001 })
   lHistFailOnly = recordDispatchBuildFailed(lHistFailOnly, { dispatchId: 'dsp_hf1', failReason: 'err' })
   lHistFailOnly = closeRequestSpan(lHistFailOnly, { requestSpanId: 'rsp_hf1', closedAt: 1010, closeState: 'settled' })
   lHistFailOnly = openRequestSpan(lHistFailOnly, { id: 'rsp_hf2', segmentId: 'seg_sum', origin: 'followup', openedAt: 2000, leaderCapable: true })
-  const sNone = summarizeDispatchSpan(lHistFailOnly, 'rsp_hf2', { leaderCapable: true, isActive: false })
-  ok(sNone?.variant === 'none' && sNone.headline === '本次未发起开发派单' && sNone.sub === '未记录原因' && sNone.counts.historyCreated === 0, '变体10 none 且历史只有失败单时不得出 history')
-  // 跨度内仅有 abandoned 记录也不算失败，明细标「已中止」
-  let lAbOnly = makeBase('rsp_ab')
-  lAbOnly = recordDispatchAccepted(lAbOnly, { dispatchId: 'dsp_ab', requestSpanId: 'rsp_ab', batchId: 'bat_ab', originRunId: 'run_ab', requestKey: 'rk_ab', channel: 'mcp', to: 'W1', promptDigest: digest, promptExcerpt: '中止单', acceptedAt: 1001 })
-  lAbOnly = recordDispatchAbandoned(lAbOnly, { dispatchId: 'dsp_ab' })
-  const sAb = summarizeDispatchSpan(lAbOnly, 'rsp_ab', { leaderCapable: true, isActive: false })
-  ok(sAb?.variant === 'none' && sAb.counts.abandoned === 1 && sAb.detail.records[0]?.statusLabel === '已中止', 'abandoned 不计入建单失败，明细标「已中止」')
+  const sNone = trackSummary(summarizeDispatchSpan(lHistFailOnly, 'rsp_hf2', { leaderCapable: true, isActive: false }))
+  ok(sNone?.variant === 'none' && sNone.headline === '本次未发起开发派单' && sNone.sub === '未记录原因' && sNone.counts.historyCreated === 0, '变体11 none 且历史只有失败单时不得出 history')
+  ok(DISPATCH_SUMMARY_VARIANTS.every((v) => seenVariants.has(v)) && seenVariants.size === 11, '十一个变体各至少覆盖一例')
 
   storeA.flush()
   issueStore.close()

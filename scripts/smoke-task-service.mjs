@@ -184,6 +184,45 @@ try {
     const p1Meeting = service.create({ title: 'M', prompt: 'm', workdir: '', meetingId: 'mtg_p1', meetingTaskRole: 'container', goalId: 'goal_p1_id' })
     check(!p1Office.requestSpanId && !p1Office.segmentId && !p1Meeting.requestSpanId && !p1Meeting.segmentId, 'office and meeting tasks are never stamped')
 
+    // 按需读取 tx.list()：普通建单不触发全量列表；同时带 dedupeKey 与 goalId 时事务内只取一次并复用
+    let txListCalls = 0
+    const countedStore = new Proxy(store, {
+      get(target, prop) {
+        if (prop === 'transaction') {
+          return (fn) => target.transaction((tx) => fn(new Proxy(tx, {
+            get(txTarget, txProp) {
+              if (txProp === 'list') {
+                return () => {
+                  txListCalls += 1
+                  return txTarget.list()
+                }
+              }
+              const txVal = txTarget[txProp]
+              return typeof txVal === 'function' ? txVal.bind(txTarget) : txVal
+            }
+          })))
+        }
+        const val = target[prop]
+        return typeof val === 'function' ? val.bind(target) : val
+      }
+    })
+    const countedService = new TaskService({ store: countedStore, issueStore })
+    txListCalls = 0
+    countedService.create({ title: 'plain no-list', prompt: 'work', workdir: '' })
+    check(txListCalls === 0, 'ordinary create without dedupeKey or goalId does not call tx.list()')
+    txListCalls = 0
+    const goalWithDedupe = countedService.create({
+      title: 'goal with dedupe', prompt: 'g2', workdir: '',
+      goalId: 'goal_p1_id', phaseIndex: 2, dedupeKey: 'goal_p1_id:phase2_once'
+    })
+    check(txListCalls === 1 && goalWithDedupe.requestSpanId === 'rsp_g_1', 'create with both dedupeKey and goalId reuses one tx.list() call inside the transaction')
+    txListCalls = 0
+    const goalNoDedupe = countedService.create({
+      title: 'goal no dedupe', prompt: 'g3', workdir: '',
+      goalId: 'goal_p1_id', phaseIndex: 3
+    })
+    check(txListCalls === 1 && goalNoDedupe.requestSpanId === 'rsp_g_1', 'Goal fallback create without dedupeKey calls tx.list() once')
+
     // Runner notes append asynchronously flushed snapshots; drain them before
     // removing the temporary directory so no timer can write after cleanup.
     store.flush()

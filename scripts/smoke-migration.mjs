@@ -123,7 +123,7 @@ const p1Clean = p1Migrated.tasks.find((t) => t.id === 't_p1_clean')
 const p1Partial = p1Migrated.tasks.find((t) => t.id === 't_p1_partial')
 const p1BadVer = p1Migrated.tasks.find((t) => t.id === 't_p1_bad_ver')
 ok(p1Clean?.requestSpanId === 'rsp_1' && p1Clean.segmentId === 'seg_t_p1_clean' && p1Clean.dispatchId === 'dsp_1' && p1Clean.dispatchLedger?.v === 1 && !('unknownP1Extra' in p1Clean), '合法 P-1 字段完整保留并剔除未知键')
-ok(p1Partial && !('requestSpanId' in p1Partial) && !('segmentId' in p1Partial) && p1Partial.dispatchLedger?.spans.length === 1 && p1Partial.dispatchLedger?.records.length === 0 && p1Partial.dispatchLedger?.sanitized === true, '非法身份字符串被删、部分损坏派单账被清洗并标记 sanitized')
+ok(p1Partial && !('requestSpanId' in p1Partial) && !('segmentId' in p1Partial) && p1Partial.dispatchLedger?.spans.length === 1 && p1Partial.dispatchLedger?.records.length === 0 && p1Partial.dispatchLedger?.spans[0]?.degraded === true && !('sanitized' in p1Partial.dispatchLedger), '非法身份字符串被删、部分损坏派单账对应跨度标 degraded 且账上无 sanitized 键')
 ok(p1BadVer && !('dispatchLedger' in p1BadVer), '未知版本派单账仅删账字段不丢弃任务')
 
 if (failed) {

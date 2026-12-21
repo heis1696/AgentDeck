@@ -74,6 +74,7 @@ export const DISPATCH_SUMMARY_VARIANTS = [
   'created',
   'build_failed',
   'preparing',
+  'aborted',
   'rejected',
   'investigate_only',
   'explained',
@@ -143,12 +144,6 @@ export interface DispatchLedger {
   spans: RequestSpanRecord[]
   records: DispatchRecord[]
   pruned?: { spans: number; records: number }
-  /**
-   * 迁移清洗标记：当 `normalizeDispatchLedger` 在读取/迁移阶段剔除了非法跨度、非法记录
-   * 或非法结构字段时置为 `true`（干净账不落此键）。跨重启保留，供 `summarizeDispatchSpan`
-   * 判定记录不完整并输出「调度记录暂不可查」，避免把清洗后缺失的记录误报成「未派单」。
-   */
-  sanitized?: true
 }
 
 export interface RequestSpanRejectionLast {
@@ -441,8 +436,7 @@ function buildLedgerWithPruned(
     v: DISPATCH_LEDGER_VERSION,
     spans,
     records,
-    ...(hasPruned ? { pruned: { spans: totalPrunedSpans, records: totalPrunedRecords } } : {}),
-    ...(base.sanitized ? { sanitized: true as const } : {})
+    ...(hasPruned ? { pruned: { spans: totalPrunedSpans, records: totalPrunedRecords } } : {})
   }
 }
 
@@ -800,7 +794,7 @@ function normalizeSpanRecord(raw: unknown): { span?: RequestSpanRecord; sanitize
   return { span, sanitized }
 }
 
-function normalizeDispatchRecord(raw: unknown): { record?: DispatchRecord; sanitized: boolean } {
+function normalizeDispatchRecord(raw: unknown): { record?: DispatchRecord; sanitized: boolean; requestSpanId?: string } {
   if (!isPlainObject(raw)) return { sanitized: true }
   const dispatchId = nonEmptyString(raw.dispatchId)
   const requestSpanId = nonEmptyString(raw.requestSpanId)
@@ -823,7 +817,7 @@ function normalizeDispatchRecord(raw: unknown): { record?: DispatchRecord; sanit
     || !isNonNegativeFinite(raw.acceptedAt)
     || !isDispatchRecordState(raw.state)
   ) {
-    return { sanitized: true }
+    return { sanitized: true, ...(requestSpanId ? { requestSpanId } : {}) }
   }
 
   let sanitized = false
@@ -938,37 +932,43 @@ function normalizeDispatchRecord(raw: unknown): { record?: DispatchRecord; sanit
     }
   }
 
-  return { record, sanitized }
+  return { record, sanitized, requestSpanId }
 }
 
 /**
  * 迁移与落盘形状清洗：
  * - 整体不是对象、版本不为 1、或 `spans`/`records` 非数组时返回 `undefined`；
  * - 单条跨度或记录形状非法时剔除该条并保留其余合法条目；
- * - 若清洗过程中剔除了任何条目或非法字段（或原账已携带 `sanitized: true`），
- *   返回对象上设置 `sanitized: true`，供持久化与 `summarizeDispatchSpan` 识别「账曾被清洗」；
- *   完全干净的账不携带 `sanitized` 键。
- * - 重建为确定键序，保证重复迁移输出逐字节一致。
+ * - 清洗降级按跨度作用域标记（不在账上持久化整账级 `sanitized` 标记）：
+ *   - 能确定所属跨度的（被保留跨度自身字段被修复，或被剔除/修复的记录带有可读 `requestSpanId` 且该跨度在账里）：
+ *     仅把该跨度标 `degraded: true`；
+ *   - 确定不了所属跨度的（记录不可解析或其跨度不在账里、跨度本身被剔除、重复 id、`pruned` 计数损坏、
+ *     或读到旧数据中的 `sanitized: true`）：把清洗时在账的全部跨度标 `degraded: true`（并丢弃旧 `sanitized` 键）。
+ * - 清洗之后新开的跨度不受影响；对已清洗结果重复执行幂等；重建为确定键序，保证重复迁移输出逐字节一致。
  */
 export function normalizeDispatchLedger(raw: unknown): DispatchLedger | undefined {
   if (!isPlainObject(raw)) return undefined
   if (raw.v !== DISPATCH_LEDGER_VERSION) return undefined
   if (!Array.isArray(raw.spans) || !Array.isArray(raw.records)) return undefined
 
-  let sanitized = raw.sanitized === true
-  if (raw.sanitized !== undefined && typeof raw.sanitized !== 'boolean') sanitized = true
+  let degradeAllSpans = raw.sanitized === true
+  if (raw.sanitized !== undefined && typeof raw.sanitized !== 'boolean') degradeAllSpans = true
+  const degradedSpanIds = new Set<string>()
 
   const spans: RequestSpanRecord[] = []
   const seenSpanIds = new Set<string>()
   for (const entry of raw.spans) {
     const res = normalizeSpanRecord(entry)
-    if (res.sanitized) sanitized = true
-    if (!res.span) continue
+    if (!res.span) {
+      degradeAllSpans = true
+      continue
+    }
     if (seenSpanIds.has(res.span.id)) {
-      sanitized = true
+      degradeAllSpans = true
       continue
     }
     seenSpanIds.add(res.span.id)
+    if (res.sanitized) degradedSpanIds.add(res.span.id)
     spans.push(res.span)
   }
 
@@ -976,13 +976,26 @@ export function normalizeDispatchLedger(raw: unknown): DispatchLedger | undefine
   const seenDispatchIds = new Set<string>()
   for (const entry of raw.records) {
     const res = normalizeDispatchRecord(entry)
-    if (res.sanitized) sanitized = true
-    if (!res.record) continue
+    if (!res.record) {
+      if (res.requestSpanId && seenSpanIds.has(res.requestSpanId)) {
+        degradedSpanIds.add(res.requestSpanId)
+      } else {
+        degradeAllSpans = true
+      }
+      continue
+    }
     if (seenDispatchIds.has(res.record.dispatchId)) {
-      sanitized = true
+      degradeAllSpans = true
       continue
     }
     seenDispatchIds.add(res.record.dispatchId)
+    if (res.sanitized) {
+      if (seenSpanIds.has(res.record.requestSpanId)) {
+        degradedSpanIds.add(res.record.requestSpanId)
+      } else {
+        degradeAllSpans = true
+      }
+    }
     records.push(res.record)
   }
 
@@ -991,7 +1004,15 @@ export function normalizeDispatchLedger(raw: unknown): DispatchLedger | undefine
     if (isPlainObject(raw.pruned) && isNonNegativeInt(raw.pruned.spans) && isNonNegativeInt(raw.pruned.records)) {
       pruned = { spans: raw.pruned.spans, records: raw.pruned.records }
     } else {
-      sanitized = true
+      degradeAllSpans = true
+    }
+  }
+
+  if (degradeAllSpans) {
+    for (const span of spans) span.degraded = true
+  } else if (degradedSpanIds.size > 0) {
+    for (const span of spans) {
+      if (degradedSpanIds.has(span.id)) span.degraded = true
     }
   }
 
@@ -999,8 +1020,7 @@ export function normalizeDispatchLedger(raw: unknown): DispatchLedger | undefine
     v: DISPATCH_LEDGER_VERSION,
     spans,
     records,
-    ...(pruned ? { pruned } : {}),
-    ...(sanitized ? { sanitized: true as const } : {})
+    ...(pruned ? { pruned } : {})
   }
 }
 
@@ -1535,13 +1555,13 @@ export type DispatchSummaryTone = 'ok' | 'progress' | 'warn' | 'fail' | 'neutral
 export type DispatchUnavailableReason =
   | 'missing_span'
   | 'degraded'
-  | 'sanitized'
   | 'all_records_pruned'
   | 'identity_conflict'
 
 export interface DispatchChildTaskLookup {
   status?: TaskStatus
   dispatchId?: string
+  /** 子单当前的跨度指针（用户直接追问子单后会更新；保留作可选信息，不再参与身份冲突判定） */
   requestSpanId?: string
   title?: string
 }
@@ -1553,8 +1573,6 @@ export interface SummarizeDispatchSpanContext {
   isActive: boolean
   /** 按 childTaskId 查询子单现行状态与身份（四轴不落副本，统一由此读取） */
   getChildTask?: (childTaskId: string) => DispatchChildTaskLookup | undefined
-  /** 账是否在迁移/读盘阶段被清洗过；同时会自动检查 `ledger?.sanitized` */
-  ledgerSanitized?: boolean
   /** 内存降级标记（持续写失败时连 span.degraded 也写不进磁盘） */
   degraded?: boolean
 }
@@ -1715,7 +1733,6 @@ export function summarizeDispatchSpan(
   const spanIdx = ledger ? ledger.spans.findIndex((s) => s.id === cleanSpanId) : -1
   const span = ledger && spanIdx >= 0 ? ledger.spans[spanIdx] : undefined
   const effectiveLeaderCapable = Boolean(ctx.leaderCapable || span?.leaderCapable)
-  const wasSanitized = ctx.ledgerSanitized === true || ledger?.sanitized === true
   const isDegraded = ctx.degraded === true || span?.degraded === true
 
   const emptyCounts: DispatchSpanCounts = {
@@ -1751,16 +1768,13 @@ export function summarizeDispatchSpan(
     if (isDegraded) {
       return makeUnavailable('degraded', emptyCounts, { records: [], investigations: 0, recordsPruned: 0 })
     }
-    if (wasSanitized) {
-      return makeUnavailable('sanitized', emptyCounts, { records: [], investigations: 0, recordsPruned: 0 })
-    }
     if (!effectiveLeaderCapable) return null
     return makeUnavailable('missing_span', emptyCounts, { records: [], investigations: 0, recordsPruned: 0 })
   }
 
   const spanRecords = ledger.records.filter((r) => r.requestSpanId === cleanSpanId)
 
-  // 检测跨度内记录与子单身份冲突（含同一 childTaskId 被多条 linked 记录占用、linked 缺 childTaskId、或子单回指不一致）
+  // 检测身份冲突：两条 linked 记录指向同一子单，或子单回指的 dispatchId 与记录不符（不比对子单 requestSpanId）
   const linkedChildCounts = new Map<string, number>()
   for (const rec of ledger.records) {
     if (rec.state === 'linked' && rec.childTaskId) {
@@ -1787,9 +1801,8 @@ export function summarizeDispatchSpan(
         hasIdentityConflict = true
       } else if ((linkedChildCounts.get(rec.childTaskId) ?? 0) > 1) {
         hasIdentityConflict = true
-      } else if (childInfo) {
-        if (childInfo.dispatchId && childInfo.dispatchId !== rec.dispatchId) hasIdentityConflict = true
-        if (childInfo.requestSpanId && childInfo.requestSpanId !== rec.requestSpanId) hasIdentityConflict = true
+      } else if (childInfo && childInfo.dispatchId && childInfo.dispatchId !== rec.dispatchId) {
+        hasIdentityConflict = true
       }
     }
 
@@ -1926,21 +1939,21 @@ export function summarizeDispatchSpan(
     recordsPruned
   }
 
-  // 规则 1：不可查（降级 / 迁移清洗 / 身份冲突 / 该跨度记录全被裁掉）
+  // 规则 1：不可查（降级 / 身份冲突 / 该跨度记录全被裁掉）
   if (isDegraded) return makeUnavailable('degraded', counts, baseDetail)
-  if (wasSanitized) return makeUnavailable('sanitized', counts, baseDetail)
   if (hasIdentityConflict) return makeUnavailable('identity_conflict', counts, baseDetail)
-  if (recordsPruned > 0 && created === 0 && buildFailed === 0 && preparing === 0) {
+  if (recordsPruned > 0 && created === 0 && buildFailed === 0 && preparing === 0 && abandoned === 0) {
     return makeUnavailable('all_records_pruned', counts, baseDetail)
   }
 
   const formatSub = (parts: string[]): string | undefined => (parts.length ? parts.join(' · ') : undefined)
   const partialArchiveTag = recordsPruned > 0 ? ['部分记录已归档'] : []
 
-  // 规则 2：已建单 >= 1 且建单失败 >= 1（第 2–7 行有事实即显示，不受 leaderCapable 限制）
+  // 规则 2：已建单 >= 1 且建单失败 >= 1（有事实变体均不受 leaderCapable 与活跃状态限制）
   if (created >= 1 && buildFailed >= 1) {
     const subParts: string[] = []
     if (rejected > 0) subParts.push(`未受理 ${rejected}`)
+    if (abandoned > 0) subParts.push(`已中止 ${abandoned}`)
     subParts.push(...partialArchiveTag)
     const sub = formatSub(subParts)
     return {
@@ -1958,6 +1971,7 @@ export function summarizeDispatchSpan(
   if (created >= 1) {
     const subParts: string[] = []
     if (rejected > 0) subParts.push(`未受理 ${rejected}`)
+    if (abandoned > 0) subParts.push(`已中止 ${abandoned}`)
     subParts.push(...partialArchiveTag)
     const sub = formatSub(subParts)
     return {
@@ -1975,6 +1989,7 @@ export function summarizeDispatchSpan(
   if (buildFailed >= 1) {
     const subParts: string[] = ['查看原因']
     if (rejected > 0) subParts.push(`未受理 ${rejected}`)
+    if (abandoned > 0) subParts.push(`已中止 ${abandoned}`)
     subParts.push(...partialArchiveTag)
     return {
       spanId: cleanSpanId,
@@ -1991,6 +2006,7 @@ export function summarizeDispatchSpan(
   if (preparing >= 1) {
     const subParts: string[] = ['建单中']
     if (rejected > 0) subParts.push(`未受理 ${rejected}`)
+    if (abandoned > 0) subParts.push(`已中止 ${abandoned}`)
     subParts.push(...partialArchiveTag)
     return {
       spanId: cleanSpanId,
@@ -2003,7 +2019,23 @@ export function summarizeDispatchSpan(
     }
   }
 
-  // 规则 6：受理前被拒 >= 1
+  // 规则 6：仅有已中止的受理（abandoned >= 1，且 created/buildFailed/preparing 均为 0）
+  if (abandoned >= 1) {
+    const subParts: string[] = ['已中止']
+    if (rejected > 0) subParts.push(`未受理 ${rejected}`)
+    subParts.push(...partialArchiveTag)
+    return {
+      spanId: cleanSpanId,
+      variant: 'aborted',
+      headline: `已受理 ${abandoned}`,
+      sub: formatSub(subParts),
+      tone: 'neutral',
+      counts,
+      detail: baseDetail
+    }
+  }
+
+  // 规则 7：受理前被拒 >= 1
   if (rejected >= 1) {
     const subParts: string[] = [primaryRejectLabel(span.rejections), ...partialArchiveTag]
     return {
@@ -2017,7 +2049,7 @@ export function summarizeDispatchSpan(
     }
   }
 
-  // 规则 7：只读调查 >= 1
+  // 规则 8：只读调查 >= 1
   if (investigations >= 1) {
     if (ctx.isActive) {
       const sub = formatSub(partialArchiveTag)
@@ -2043,10 +2075,10 @@ export function summarizeDispatchSpan(
     }
   }
 
-  // 规则 8–10（未派单类）：仅在开跨度时具备开发派单能力且跨度不再活跃后显示
+  // 规则 9–11（未派单类）：仅在开跨度时具备开发派单能力且跨度不再活跃后显示
   if (!effectiveLeaderCapable || ctx.isActive) return null
 
-  // 规则 8：有调度说明
+  // 规则 9：有调度说明
   if (span.decision) {
     const prefix = DISPATCH_DECISION_LABELS[span.decision.value]
     const subParts: string[] = []
@@ -2068,7 +2100,7 @@ export function summarizeDispatchSpan(
     }
   }
 
-  // 规则 9：本任务更早的跨度有已建出的交付
+  // 规则 10：本任务更早的跨度有已建出的交付
   if (historyCreated >= 1) {
     return {
       spanId: cleanSpanId,
@@ -2081,7 +2113,7 @@ export function summarizeDispatchSpan(
     }
   }
 
-  // 规则 10：其余
+  // 规则 11：其余
   return {
     spanId: cleanSpanId,
     variant: 'none',

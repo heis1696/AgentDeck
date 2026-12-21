@@ -254,8 +254,9 @@ export class TaskService {
     const title = input.title.trim() || '未命名任务'
     const prompt = input.prompt.trim()
     const task = this.store.transaction((tx) => {
-      const all = tx.list()
-      const existing = dedupeKey ? all.find((item) => item.dedupeKey === dedupeKey) : undefined
+      let cachedTasks: Task[] | undefined
+      const listTasks = () => (cachedTasks ??= tx.list())
+      const existing = dedupeKey ? listTasks().find((item) => item.dedupeKey === dedupeKey) : undefined
       if (existing) assertOrdinaryTaskAgent(existing.agentId)
       let resolvedDispatchId: string | undefined
       let resolvedRequestSpanId: string | undefined
@@ -285,7 +286,7 @@ export class TaskService {
           } else if (input.goalId) {
             // d. Goal 兜底新建阶段 Task：同一 goalId 下已有带跨度的顶层 Task 时继承最近一个的 requestSpanId
             let latestGoalTask: Task | undefined
-            for (const candidate of all) {
+            for (const candidate of listTasks()) {
               if (candidate.goalId !== input.goalId) continue
               if (candidate.parentTaskId || candidate.officeAgentId || candidate.meetingId) continue
               if (!cleanIdentityField(candidate.requestSpanId)) continue
