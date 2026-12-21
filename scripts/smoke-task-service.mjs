@@ -156,6 +156,34 @@ try {
 
     const reloaded = new TaskStore(data).get(handoff.id)
     check(reloaded?.goalId === goal.id && reloaded.phaseIndex === 1 && reloaded.continuesFrom === phase0.id, 'tasks.json reload preserves handoff metadata')
+
+    // P-1 防伪与创建期身份解析：外部伪造字段无效；子单/停放接力/Goal 兜底按可信来源冻结；办公室与会议不盖戳
+    const forged = service.create({
+      title: 'forged', prompt: 'forged', workdir: '',
+      dispatchId: 'dsp_fake', requestSpanId: 'rsp_fake', segmentId: 'seg_fake', dispatchLedger: { v: 1, spans: [], records: [] }
+    })
+    check(!forged.dispatchId && !forged.requestSpanId && !forged.segmentId && !forged.dispatchLedger, 'ordinary create ignores forged P-1 identity fields')
+    const p1Leader = service.create({ title: 'p1 leader', prompt: 'work', workdir: '' })
+    store.update(p1Leader.id, { requestSpanId: 'rsp_ts_1', segmentId: `seg_${p1Leader.id}` })
+    const p1DevChild = service.createChildTask({
+      parentTaskId: p1Leader.id, title: 'p1 child', prompt: 'sub', backend: 'zcode',
+      dispatchId: 'dsp_ts_1', requestSpanId: 'rsp_ts_1', segmentId: `seg_${p1Leader.id}`
+    })
+    check(p1DevChild.dispatchId === 'dsp_ts_1' && p1DevChild.requestSpanId === 'rsp_ts_1' && p1DevChild.segmentId === `seg_${p1Leader.id}`, 'createChildTask persists trusted dispatch identity')
+    const p1InvChild = service.createChildTask({ parentTaskId: p1Leader.id, title: 'p1 inv', prompt: 'read', backend: 'zcode', investigation: true, suppressIssue: true })
+    check(p1InvChild.requestSpanId === 'rsp_ts_1' && p1InvChild.segmentId === `seg_${p1Leader.id}` && !p1InvChild.dispatchId, 'investigation child inherits parent span and segment')
+    const p1ParkedHandoff = service.createHandoffTask({ sourceTaskId: p1Leader.id, issueId: p1Leader.issueId, brief: 'p1 next stage', start: 'parked' })
+    store.update(p1Leader.id, { requestSpanId: 'rsp_ts_2' })
+    check(store.get(p1ParkedHandoff.id)?.requestSpanId === 'rsp_ts_1' && store.get(p1ParkedHandoff.id)?.segmentId === `seg_${p1ParkedHandoff.id}`, 'parked handoff keeps creation-time span even after source opens a new span')
+    const p1Goal0 = service.create({ title: 'p1 g0', prompt: 'g0', workdir: '', goalId: 'goal_p1_id', phaseIndex: 0 })
+    check(!p1Goal0.requestSpanId, 'Goal phase 0 is not stamped at creation')
+    store.update(p1Goal0.id, { requestSpanId: 'rsp_g_1', segmentId: `seg_${p1Goal0.id}` })
+    const p1Goal1 = service.create({ title: 'p1 g1', prompt: 'g1', workdir: '', goalId: 'goal_p1_id', phaseIndex: 1 })
+    check(p1Goal1.requestSpanId === 'rsp_g_1' && p1Goal1.segmentId === `seg_${p1Goal1.id}`, 'Goal fallback phase inherits latest stamped span under same goalId')
+    const p1Office = service.create({ title: 'L·办公室', prompt: 'o', workdir: '', suppressIssue: true, officeAgentId: 'lead' })
+    const p1Meeting = service.create({ title: 'M', prompt: 'm', workdir: '', meetingId: 'mtg_p1', meetingTaskRole: 'container', goalId: 'goal_p1_id' })
+    check(!p1Office.requestSpanId && !p1Office.segmentId && !p1Meeting.requestSpanId && !p1Meeting.segmentId, 'office and meeting tasks are never stamped')
+
     // Runner notes append asynchronously flushed snapshots; drain them before
     // removing the temporary directory so no timer can write after cleanup.
     store.flush()

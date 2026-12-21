@@ -47,6 +47,12 @@ export interface ChildTaskCreator {
     borrow?: TaskBorrowMeta
     investigation?: boolean
     trigger?: import('../../shared/types').RunTrigger
+    /** 逻辑交付标识（dsp_ 前缀；仅受理点通过内部通道传入） */
+    dispatchId?: string
+    /** 受理时冻结的跨度标识（rsp_ 前缀） */
+    requestSpanId?: string
+    /** 受理时冻结的阶段标识（seg_ 前缀） */
+    segmentId?: string
   }): Task
 }
 export type TaskCreationRequest = Parameters<ChildTaskCreator['createChildTask']>[0]

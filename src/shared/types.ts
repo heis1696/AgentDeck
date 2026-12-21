@@ -21,6 +21,7 @@ export type { ConsultMode, TaskConsultMeta } from './consult'
 import type { PendingUserQuestion } from './user-question'
 import type { RelayConclusion, RelayConclusionStatus } from './family'
 import type { TaskContextUsage } from './context-usage'
+import { isDispatchDecision, type DispatchDecision, type DispatchLedger } from './dispatch-identity'
 export type { ContextAlertTier, ContextBreakdownItem, ContextCompactResult, ContextUsagePatch, ContextWindowSource, TaskContextUsage } from './context-usage'
 export { NATIVE_COMPACT_BACKENDS, backendSupportsNativeCompact } from './context-usage'
 
@@ -818,6 +819,14 @@ export interface Task {
   delegateDeliveredAt?: number
   /** Dispatch identity `${to}\n${prompt}`; legacy records without a key dedupe by reason. */
   delegateRejections?: Array<{ runId: string; reason: string; key?: string; deliveredAt?: number }>
+  /** 当前用户输入跨度标识（rsp_ 前缀；用户普通输入新建，其余继承） */
+  requestSpanId?: string
+  /** 当前阶段标识（确定性派生 seg_<本阶段顶层 Task id>；子单继承父单，接力后继取自身） */
+  segmentId?: string
+  /** 委派子单回指领队派单账受理记录的逻辑交付标识（dsp_ 前缀；仅子单写入） */
+  dispatchId?: string
+  /** 领队任务的持久化旁路派单账（按 requestSpanId 记录跨度与受理事实，不替代运行语义） */
+  dispatchLedger?: DispatchLedger
   /** 完成时抓取的 git 改动 */
   gitDiff?: string
   gitStat?: string
@@ -1058,6 +1067,8 @@ export type ProtocolActionData =
       kind: 'round'
       outcome: 'action' | 'no_action' | 'failed'
       reason?: string
+      dispatchDecision?: DispatchDecision
+      dispatchReason?: string
     }
   | {
       kind: 'review'
@@ -1185,10 +1196,15 @@ export function extractProtocolAction(event: Pick<TaskEvent, 'type' | 'data'>): 
     }
     case 'round': {
       if (a.outcome !== 'action' && a.outcome !== 'no_action' && a.outcome !== 'failed') return null
+      const dispatchDecision = isDispatchDecision(a.dispatchDecision) ? a.dispatchDecision : undefined
+      const rawDispatchReason = typeof a.dispatchReason === 'string' ? a.dispatchReason.trim() : ''
+      const dispatchReason = rawDispatchReason ? rawDispatchReason.slice(0, 120) : undefined
       return {
         kind: 'round',
         outcome: a.outcome,
-        ...(optStr(a.reason) ? { reason: optStr(a.reason) } : {})
+        ...(optStr(a.reason) ? { reason: optStr(a.reason) } : {}),
+        ...(dispatchDecision ? { dispatchDecision } : {}),
+        ...(dispatchReason ? { dispatchReason } : {})
       }
     }
     case 'review': {

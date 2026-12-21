@@ -90,6 +90,42 @@ try {
 }
 ok(futureRejected, '未来 schema version 明确拒绝而不降级')
 
+console.log('P-1 派单身份与派单账迁移清洗：')
+const p1Migrated = migrateTaskIndex({
+  schemaVersion: TASK_INDEX_SCHEMA_VERSION,
+  tasks: [
+    {
+      id: 't_p1_clean', title: 'clean', prompt: 'p', workdir: '', backend: 'zcode', status: 'done', createdAt: 10, eventCount: 0,
+      requestSpanId: 'rsp_1', segmentId: 'seg_t_p1_clean', dispatchId: 'dsp_1',
+      dispatchLedger: {
+        v: 1,
+        spans: [{ id: 'rsp_1', segmentId: 'seg_t_p1_clean', origin: 'create', openedAt: 10, leaderCapable: true }],
+        records: []
+      },
+      unknownP1Extra: 'drop-me'
+    },
+    {
+      id: 't_p1_partial', title: 'partial', prompt: 'p', workdir: '', backend: 'zcode', status: 'done', createdAt: 11, eventCount: 0,
+      requestSpanId: '   ', segmentId: 999,
+      dispatchLedger: {
+        v: 1,
+        spans: [{ id: 'rsp_ok', segmentId: 'seg_ok', origin: 'create', openedAt: 11 }, { id: '', origin: 'bad' }],
+        records: [{ dispatchId: 'bad_rec' }]
+      }
+    },
+    {
+      id: 't_p1_bad_ver', title: 'badver', prompt: 'p', workdir: '', backend: 'zcode', status: 'done', createdAt: 12, eventCount: 0,
+      dispatchLedger: { v: 2, spans: [], records: [] }
+    }
+  ]
+}, 500)
+const p1Clean = p1Migrated.tasks.find((t) => t.id === 't_p1_clean')
+const p1Partial = p1Migrated.tasks.find((t) => t.id === 't_p1_partial')
+const p1BadVer = p1Migrated.tasks.find((t) => t.id === 't_p1_bad_ver')
+ok(p1Clean?.requestSpanId === 'rsp_1' && p1Clean.segmentId === 'seg_t_p1_clean' && p1Clean.dispatchId === 'dsp_1' && p1Clean.dispatchLedger?.v === 1 && !('unknownP1Extra' in p1Clean), '合法 P-1 字段完整保留并剔除未知键')
+ok(p1Partial && !('requestSpanId' in p1Partial) && !('segmentId' in p1Partial) && p1Partial.dispatchLedger?.spans.length === 1 && p1Partial.dispatchLedger?.records.length === 0 && p1Partial.dispatchLedger?.sanitized === true, '非法身份字符串被删、部分损坏派单账被清洗并标记 sanitized')
+ok(p1BadVer && !('dispatchLedger' in p1BadVer), '未知版本派单账仅删账字段不丢弃任务')
+
 if (failed) {
   console.error(`\n❌ MIGRATION SMOKE FAILED (${failed})`)
   process.exit(1)

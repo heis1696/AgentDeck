@@ -1,6 +1,7 @@
 // 任务运行器：队列 + 生命周期 + 事件管道
 // 状态机：queued → running → done | failed | cancelled
 import { extractProtocolAction, FEEDBACK_BOUNDARY_EVENT_TYPE, isThinkingLevel, MAX_PENDING_FOLLOWUPS, MAX_PENDING_FOLLOWUP_CONTENT, PROTOCOL_ACTION_EVENT_TYPE, type ContextCompactResult, type ContextUsagePatch, type ExecutionOwner, type FeedbackBoundaryChannel, type PendingFollowUp, type ProtocolActionData, type Task, type TaskEvent, type TaskSuspendedReason, type TaskSuspendedState, type ThinkingLevel, type ThinkingSource } from '../shared/types'
+import type { ReviewActionMeta } from '../shared/dispatch-identity'
 import path from 'node:path'
 import { mergeContextUsage, sameContextUsage } from '../shared/context-usage'
 import { isSystemAgent, nextEscalatedThinkingLevel, type TriageAssessInput, type TriageAssessResult } from '../shared/triage'
@@ -1277,10 +1278,10 @@ export class TaskRunner {
     this.attachTaskCreator(creator)
   }
 
-  private issueOps: { reviewStatus: (childId: string, verdict: 'pass' | 'fail', note?: string) => void; addIssueComment?: (issueId: string, text: string) => IssueCommentLike | null } | null = null
+  private issueOps: { reviewStatus: (childId: string, verdict: 'pass' | 'fail', note?: string, meta?: ReviewActionMeta) => void; addIssueComment?: (issueId: string, text: string) => IssueCommentLike | null } | null = null
   /** Issue 操作接口（委派审核流用；addIssueComment 供全文/兜底落评论，返回 null = Issue 不存在，
    *  调用方必须降级任务证据/事件通道，绝不静默丢弃） */
-  attachIssueOps(ops: { reviewStatus: (childId: string, verdict: 'pass' | 'fail', note?: string) => void; addIssueComment?: (issueId: string, text: string) => IssueCommentLike | null }) {
+  attachIssueOps(ops: { reviewStatus: (childId: string, verdict: 'pass' | 'fail', note?: string, meta?: ReviewActionMeta) => void; addIssueComment?: (issueId: string, text: string) => IssueCommentLike | null }) {
     this.issueOps = ops
   }
 

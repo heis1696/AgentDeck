@@ -21,6 +21,7 @@ import {
   type RelayConclusionInput
 } from '../shared/family'
 import { AGENT_THINKING_VALUES, THINKING_LEVELS, isThinkingLevel, type AgentThinking, type ThinkingLevel } from '../shared/types'
+import type { DispatchFactInput } from '../shared/dispatch-identity'
 import {
   EVOLUTION_NAME_MAX_CHARS,
   EVOLUTION_NOTE_MAX_CHARS,
@@ -283,6 +284,8 @@ export interface McpRunBinding {
   matchesChildVersion?(childId: string, expected: TaskExpectation): boolean
   /** 记录领队本轮评估 */
   recordRound(note: RoundNote): void
+  /** 可选旁路端口：上报 MCP 层受理前拒绝等调度事实（写入失败不得阻断工具返回） */
+  recordDispatchFact?(fact: DispatchFactInput): void
   /** 校验阶段接力是否允许（防重复阶段或超接力链上限） */
   validateHandoff(call: ContinueCall): { ok: true } | { ok: false; error: string }
   /** 阶段接力通过校验后的即时留痕钩子（供渲染层输出特殊接力卡片） */

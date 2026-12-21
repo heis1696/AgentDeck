@@ -23,6 +23,7 @@ import {
   type TaskGitOperation
 } from '../shared/types'
 import { normalizeRelayConclusion } from '../shared/family'
+import { normalizeDispatchLedger, type DispatchLedger } from '../shared/dispatch-identity'
 import { isTaskCouncilMeta } from '../shared/inner-council'
 import { isTaskConsultMeta } from '../shared/consult'
 import { isTaskBorrowMeta } from '../shared/borrow'
@@ -57,7 +58,7 @@ const TASK_INDEX_FIELDS = [
   'createdAt', 'startedAt', 'endedAt', 'result', 'error', 'failure', 'attempt', 'privateCwd',
   'roundsUsed', 'handoff', 'transfer', 'continuesFrom', 'familyId', 'relayConclusion', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked', 'dispatchHold', 'manualStartConfirmedAt', 'backgroundRunning', 'backgroundWait', 'sessionId',
   'gitDiff', 'gitStat', 'gitSnapshot', 'usage', 'eventCount', 'unavailableReason', 'worktree', 'workVersion', 'dedupeKey',
-  'delegateSourceRunId', 'delegateDeliveredAt', 'delegateRejections', 'officeAgentId', 'meetingId', 'meetingTaskRole', 'council', 'consult', 'borrow', 'investigation', 'terminatedRunId', 'pendingQuestion', 'pendingFollowUps'
+  'delegateSourceRunId', 'delegateDeliveredAt', 'delegateRejections', 'requestSpanId', 'segmentId', 'dispatchId', 'dispatchLedger', 'officeAgentId', 'meetingId', 'meetingTaskRole', 'council', 'consult', 'borrow', 'investigation', 'terminatedRunId', 'pendingQuestion', 'pendingFollowUps'
 ] as const
 
 const MAX_BACKGROUND_WAIT_TASKS = 32
@@ -273,6 +274,19 @@ export function migrateTaskRecord(raw: unknown, sourceVersion = 0, now = Date.no
   if (out.borrow !== undefined && !isTaskBorrowMeta(out.borrow)) delete out.borrow
   if (out.investigation !== true) delete out.investigation
 
+  // P-1 协作调度身份与派单账清洗：三个标识字段必须是非空字符串否则删除；
+  // 派单账走 normalizeDispatchLedger 剔除非法跨度/记录，整体无效或版本未知时删字段而非丢弃任务。
+  for (const field of ['requestSpanId', 'segmentId', 'dispatchId'] as const) {
+    const value = out[field]
+    if (typeof value === 'string' && value.trim()) out[field] = value.trim()
+    else delete out[field]
+  }
+  if (Object.prototype.hasOwnProperty.call(out, 'dispatchLedger')) {
+    const normalizedLedger = normalizeDispatchLedger(out.dispatchLedger)
+    if (normalizedLedger) out.dispatchLedger = normalizedLedger
+    else delete out.dispatchLedger
+  }
+
   // 统一家族 ID：只保留合法非空字符串（trim 后仍非空、钳制 160 字符），无效一律删除，
   // 不让伪造/损坏值成为隐式 schema。
   if (typeof out.familyId === 'string' && out.familyId.trim()) out.familyId = out.familyId.trim().slice(0, 160)
@@ -442,7 +456,18 @@ export type TaskCreateRecord = Pick<Task, 'title' | 'prompt' | 'workdir' | 'back
   'parentTaskId' | 'workerIndex' | 'integration' | 'agentId' | 'thinking' | 'thinkingSource' | 'thinkingReason' | 'skipTriage' | 'handoff' | 'transfer' | 'continuesFrom' | 'forkedFromTaskId' | 'forkedFromIssueId' | 'forkFromSessionId' | 'forkMode' | 'parked' |
   'backgroundRunning' | 'suppressIssue' | 'trigger' | 'issueId' | 'goalId' | 'phaseIndex' |
   'unavailableReason' | 'worktree' | 'workVersion' | 'dedupeKey' | 'delegateSourceRunId' | 'dispatchHold' | 'officeAgentId' |
+  'requestSpanId' | 'segmentId' | 'dispatchId' | 'dispatchLedger' |
   'meetingId' | 'meetingTaskRole' | 'council' | 'consult' | 'borrow' | 'investigation' | 'familyId' | 'relayConclusion'>>
+
+export type DispatchLedgerMutator = (current: DispatchLedger | undefined, task: Task) => DispatchLedger | undefined
+
+export interface DispatchLedgerMutationResult {
+  ok: boolean
+  changed: boolean
+  task?: Task
+  ledger?: DispatchLedger
+  error?: string
+}
 
 export interface TaskExpectation {
   status?: TaskStatus | readonly TaskStatus[]
@@ -805,6 +830,7 @@ export class TaskStore {
           const fields = ['parentTaskId', 'workerIndex', 'integration', 'agentId', 'thinking', 'thinkingSource', 'thinkingReason', 'skipTriage', 'handoff', 'transfer', 'continuesFrom', 'familyId', 'relayConclusion', 'forkedFromTaskId', 'forkedFromIssueId', 'forkFromSessionId', 'forkMode', 'parked',
             'backgroundRunning', 'suppressIssue', 'trigger', 'issueId', 'goalId', 'phaseIndex',
             'unavailableReason', 'worktree', 'workVersion', 'dedupeKey', 'delegateSourceRunId', 'dispatchHold',
+            'requestSpanId', 'segmentId', 'dispatchId', 'dispatchLedger',
             'officeAgentId', 'meetingId', 'meetingTaskRole', 'council', 'consult', 'borrow', 'investigation'] as const
           for (const field of fields) {
             const value = input[field]
@@ -846,9 +872,11 @@ export class TaskStore {
           const nextStatus = hasKey('status') ? patch.status : current.status
           const nextHold = hasKey('dispatchHold') ? patch.dispatchHold : current.dispatchHold
           if (nextStatus === 'queued' && nextHold === true && !(current.status === 'queued' && current.dispatchHold === true)) return undefined
+          const patchKeys = Object.keys(patch) as Array<keyof Task>
+          const isDispatchLedgerOnlyPatch = patchKeys.length > 0 && patchKeys.every((key) => key === 'dispatchLedger')
           const task = mutableTask(id)!
           Object.assign(task, patch)
-          if (['done', 'failed', 'cancelled'].includes(task.status)) projections.set(projectionKey(task), structuredClone(task))
+          if (!isDispatchLedgerOnlyPatch && ['done', 'failed', 'cancelled'].includes(task.status)) projections.set(projectionKey(task), structuredClone(task))
           touched.add(id)
           changed = true
           return task
@@ -965,6 +993,51 @@ export class TaskStore {
 
   updateIf(id: string, expected: TaskExpectation, patch: Partial<Task>): Task | undefined {
     return this.transaction((tx) => tx.update(id, patch, expected))
+  }
+
+  /**
+   * 在单个存储事务内原子完成「读当前派单账 → 纯归约 → 有变化才落盘」。
+   * - 任务不存在或未命中可选 expected 时静默返回 `{ changed: false }`，不写盘、不抛错；
+   * - reducer 返回与原账同一引用（`next === current`）时视为无变化，不写盘；
+   * - 仅变更 `dispatchLedger` 的更新不触发终态 Issue 投影，也不调用 `noteIndexWrittenExternally`。
+   */
+  mutateDispatchLedger(
+    taskId: string,
+    reducer: DispatchLedgerMutator,
+    expected?: TaskExpectation
+  ): { changed: boolean; task?: Task; ledger?: DispatchLedger } {
+    return this.transaction((tx) => {
+      const task = tx.get(taskId)
+      if (!task) return { changed: false }
+      if (expected && !matchesTask(task, expected)) return { changed: false, task, ledger: task.dispatchLedger }
+      const current = task.dispatchLedger
+      const next = reducer(current, task)
+      if (next === current) return { changed: false, task, ledger: current }
+      const updated = tx.update(taskId, { dispatchLedger: next }, expected)
+      if (!updated) return { changed: false, task, ledger: current }
+      return { changed: true, task: updated, ledger: updated.dispatchLedger }
+    })
+  }
+
+  /**
+   * 旁路派单账不抛错写入包装：捕获事务或 I/O 异常并返回结构化结果，
+   * 保证派单账写入失败绝不阻断建单、认领、审核、合入主流程。
+   */
+  tryMutateDispatchLedger(
+    taskId: string,
+    reducer: DispatchLedgerMutator,
+    expected?: TaskExpectation
+  ): DispatchLedgerMutationResult {
+    try {
+      const res = this.mutateDispatchLedger(taskId, reducer, expected)
+      return { ok: true, ...res }
+    } catch (error) {
+      return {
+        ok: false,
+        changed: false,
+        error: error instanceof Error ? error.message : String(error)
+      }
+    }
   }
 
   matches(id: string, expected: TaskExpectation): boolean {

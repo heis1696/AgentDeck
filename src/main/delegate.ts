@@ -5,6 +5,7 @@
 import path from 'node:path'
 import fs from 'node:fs'
 import { FEEDBACK_BOUNDARY_EVENT_TYPE, isThinkingLevel, type AgentThinking, type FeedbackBoundaryChannel, type IntegrationInfo, type Task, type TaskEvent, type ThinkingLevel } from '../shared/types'
+import type { DispatchDecision, DispatchTaskType } from '../shared/dispatch-identity'
 import {
   RunBaseMergeTracker,
   buildAutoMergeIntegrationInfo,
@@ -115,6 +116,8 @@ export interface DelegateCall {
   thinking?: ThinkingLevel
   /** 非法 thinking 属性原文（仅留痕注记，绝不拒单） */
   invalidThinking?: string
+  /** 可选任务类型标注（仅 MCP 通道透传用于统计，不改变派单与运行语义） */
+  taskType?: DispatchTaskType
   /** 追问轮标记（MCP agentdeck_followup_worker 专用）：本条 call 是对既有子单的追问而非新派单 */
   followUpChildId?: string
   /** 追问前子单工作分支的 HEAD（隔离 worktree 单）：回灌据此算本轮增量 stat（gitRangeStat） */
@@ -565,6 +568,10 @@ export function sanitizeChildPrompt(prompt: string, repoDir: string): string {
 export interface RoundNote {
   outcome: string
   reason?: string
+  /** 可选：本次需求的分工决定（与 outcome 正交） */
+  dispatchDecision?: DispatchDecision
+  /** 可选：一句业务原因（显示在时间线，限 120 字） */
+  dispatchReason?: string
 }
 
 /** 解析自闭合的 <round outcome="..." reason="..."/> 标记（与 delegate 标记不冲突） */

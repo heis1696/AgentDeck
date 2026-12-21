@@ -3,6 +3,7 @@
  * 纯 TypeScript：严禁 import node:*、electron、main 或 renderer。
  */
 import type { AgentThinking } from './types'
+import type { ReviewActionMeta } from './dispatch-identity'
 import { sharedPathKey } from './path-key'
 
 export const DEFAULT_MAX_GLOBAL_CLONES = 6
@@ -18,6 +19,12 @@ export const EVOLUTION_PROMPT_MAX_CHARS = 4000
 export const EVOLUTION_NOTE_MAX_CHARS = 200
 export const EVOLUTION_REASON_MAX_CHARS = 200
 
+export type WorkerReviewAction = {
+  ts: number
+  verdict: 'pass' | 'fail'
+  note?: string
+} & ReviewActionMeta
+
 export interface WorkerReviewRecord {
   id: string
   ts: number
@@ -31,6 +38,8 @@ export interface WorkerReviewRecord {
   note?: string
   thinking?: string
   isolatedWorktree?: boolean
+  /** 同一子单多次审核的动作历史（封顶 8，由第二轮写入侧维护；汇总战绩仍按本主记录计一条） */
+  reviewActions?: WorkerReviewAction[]
 }
 
 export interface WorkerReviewSummary {

@@ -1,4 +1,5 @@
 import type { Task, RunTrigger, WorktreeInfo, ThinkingLevel, ThinkingSource, TaskForkMode, TaskTransferMeta } from '../shared/types'
+import { deriveSegmentId } from '../shared/dispatch-identity'
 import { resolveFamilyId } from '../shared/family'
 import type { TaskCouncilMeta } from '../shared/inner-council'
 import type { TaskConsultMeta } from '../shared/consult'
@@ -90,6 +91,24 @@ export interface ChildTaskCreateInput {
   borrow?: TaskBorrowMeta
   investigation?: boolean
   trigger?: RunTrigger
+  /** 逻辑交付标识（dsp_ 前缀；仅 ChildSpawner 受理点通过内部通道传入） */
+  dispatchId?: string
+  /** 受理时冻结的跨度标识（rsp_ 前缀；仅内部通道传入，缺省时沿父单继承） */
+  requestSpanId?: string
+  /** 受理时冻结的阶段标识（seg_ 前缀；仅内部通道传入，缺省时沿父单继承） */
+  segmentId?: string
+}
+
+interface TrustedChildDispatchIdentity {
+  dispatchId?: string
+  requestSpanId?: string
+  segmentId?: string
+}
+
+function cleanIdentityField(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed || undefined
 }
 
 export interface HandoffTaskCreateInput {
@@ -216,6 +235,17 @@ export class TaskService {
   }
 
   createTask(input: TaskCreateInput, trigger: RunTrigger = input.trigger ?? 'assignment', delegateSourceRunId?: string): Task {
+    // 公开建单入口绝不接收外部传入的 dispatchId / requestSpanId / segmentId / dispatchLedger：
+    // 仅经内部 createTaskInternal 的可信身份参数或事务内可信来源解析生成。
+    return this.createTaskInternal(input, trigger, delegateSourceRunId)
+  }
+
+  private createTaskInternal(
+    input: TaskCreateInput,
+    trigger: RunTrigger = input.trigger ?? 'assignment',
+    delegateSourceRunId?: string,
+    trustedChildIdentity?: TrustedChildDispatchIdentity
+  ): Task {
     assertOrdinaryTaskAgent(input.agentId)
     const dedupeKey = this.normalizeDedupeKey(input)
     const agent = input.agentId ? this.getAgent?.(input.agentId) : undefined
@@ -224,8 +254,58 @@ export class TaskService {
     const title = input.title.trim() || '未命名任务'
     const prompt = input.prompt.trim()
     const task = this.store.transaction((tx) => {
-      const existing = dedupeKey ? tx.list().find((item) => item.dedupeKey === dedupeKey) : undefined
+      const all = tx.list()
+      const existing = dedupeKey ? all.find((item) => item.dedupeKey === dedupeKey) : undefined
       if (existing) assertOrdinaryTaskAgent(existing.agentId)
+      let resolvedDispatchId: string | undefined
+      let resolvedRequestSpanId: string | undefined
+      let resolvedSegmentId: string | undefined
+      let deriveOwnSegmentId = false
+
+      if (!existing) {
+        const parent = input.parentTaskId ? tx.get(input.parentTaskId) : undefined
+        const source = input.continuesFrom ? tx.get(input.continuesFrom) : undefined
+        // 办公室会话、会议容器与会议专属会话（含会议下属调查单）一律不盖调度跨度戳
+        const exemptFromDispatchIdentity = Boolean(
+          input.officeAgentId
+          || input.meetingId
+          || parent?.officeAgentId
+          || parent?.meetingId
+        )
+        if (!exemptFromDispatchIdentity) {
+          if (input.parentTaskId) {
+            // a. 开发子单（内部通道传入）优先；b. 其他带 parentTaskId 子单沿父单继承
+            resolvedDispatchId = cleanIdentityField(trustedChildIdentity?.dispatchId)
+            resolvedRequestSpanId = cleanIdentityField(trustedChildIdentity?.requestSpanId) ?? cleanIdentityField(parent?.requestSpanId)
+            resolvedSegmentId = cleanIdentityField(trustedChildIdentity?.segmentId) ?? cleanIdentityField(parent?.segmentId)
+          } else if (input.continuesFrom) {
+            // c. 接力后继 / 经 TaskService 建单的转接后继：继承来源任务当时的 requestSpanId，segmentId 取自身
+            resolvedRequestSpanId = cleanIdentityField(source?.requestSpanId)
+            deriveOwnSegmentId = true
+          } else if (input.goalId) {
+            // d. Goal 兜底新建阶段 Task：同一 goalId 下已有带跨度的顶层 Task 时继承最近一个的 requestSpanId
+            let latestGoalTask: Task | undefined
+            for (const candidate of all) {
+              if (candidate.goalId !== input.goalId) continue
+              if (candidate.parentTaskId || candidate.officeAgentId || candidate.meetingId) continue
+              if (!cleanIdentityField(candidate.requestSpanId)) continue
+              if (
+                !latestGoalTask
+                || candidate.createdAt > latestGoalTask.createdAt
+                || (candidate.createdAt === latestGoalTask.createdAt && (candidate.phaseIndex ?? -1) > (latestGoalTask.phaseIndex ?? -1))
+              ) {
+                latestGoalTask = candidate
+              }
+            }
+            if (latestGoalTask) {
+              resolvedRequestSpanId = cleanIdentityField(latestGoalTask.requestSpanId)
+              deriveOwnSegmentId = true
+            }
+          }
+          // f. 其余顶层任务（含 Goal 首阶段、分叉任务）：创建时不写，留待首次启动新建跨度
+        }
+      }
+
       const created = existing ?? tx.create({
         title, prompt, workdir: input.workdir?.trim() ?? '', backend, trigger,
         ...(agent ? { agentId: agent.id } : (!this.getAgent && input.agentId) ? { agentId: input.agentId } : {}),
@@ -260,6 +340,9 @@ export class TaskService {
         ...(input.investigation ? { investigation: true } : {}),
         ...(dedupeKey ? { dedupeKey } : {}),
         ...(delegateSourceRunId ? { delegateSourceRunId } : {}),
+        ...(resolvedDispatchId ? { dispatchId: resolvedDispatchId } : {}),
+        ...(resolvedRequestSpanId ? { requestSpanId: resolvedRequestSpanId } : {}),
+        ...(resolvedSegmentId ? { segmentId: resolvedSegmentId } : {}),
         ...(input.familyId?.trim() ? { familyId: input.familyId.trim() } : {})
       })
       if (!existing) {
@@ -275,7 +358,10 @@ export class TaskService {
             patches.familyId = patches.issueId ?? created.issueId ?? 'iss_' + created.id
           }
         }
-        if (patches.issueId !== undefined || patches.familyId !== undefined) tx.update(created.id, patches)
+        if (deriveOwnSegmentId) {
+          patches.segmentId = deriveSegmentId(created.id)
+        }
+        if (patches.issueId !== undefined || patches.familyId !== undefined || patches.segmentId !== undefined) tx.update(created.id, patches)
       }
       return tx.get(created.id)!
     })
@@ -290,7 +376,7 @@ export class TaskService {
     const familyId = parent
       ? resolveFamilyId(parent, new Map(this.store.list().map((item) => [item.id, item])))
       : undefined
-    return this.createTask({
+    return this.createTaskInternal({
       title: input.title,
       prompt: input.prompt,
       workdir: input.workdir?.trim() ?? '',
@@ -312,7 +398,11 @@ export class TaskService {
       ...(input.borrow ? { borrow: input.borrow } : {}),
       ...(input.investigation ? { investigation: true } : {}),
       ...(parent?.meetingId ? { meetingId: parent.meetingId, meetingTaskRole: 'investigation' as const } : {})
-    }, input.trigger ?? 'assignment', input.delegateSourceRunId)
+    }, input.trigger ?? 'assignment', input.delegateSourceRunId, {
+      dispatchId: input.dispatchId,
+      requestSpanId: input.requestSpanId,
+      segmentId: input.segmentId
+    })
   }
 
   /**
@@ -347,6 +437,8 @@ export class TaskService {
       // 保留原 ownerTaskId 对齐磁盘 sidecar，避免阶段 2 退化成「无集成分支标识、被误判主工作区」
       // 或后续追问尝试二次检出同一集成分支撞 Git 互斥；删除/清扫侧按共享引用保护该目录。
       const inherited = resolveInheritedIntegrationState(source, source.workdir, '沿用上一阶段集成分支')
+      const exemptFromDispatchIdentity = Boolean(source.officeAgentId || source.meetingId)
+      const inheritedRequestSpanId = exemptFromDispatchIdentity ? undefined : cleanIdentityField(source.requestSpanId)
       const task = tx.create({
         title: '▶ ' + (firstLine?.slice(0, 40) ?? source.title + ' (next phase)'),
         prompt: brief, workdir: inherited.workdir, agentId: source.agentId, backend: source.backend,
@@ -359,9 +451,13 @@ export class TaskService {
         ...(input.thinkingReason?.trim() ? { thinkingReason: input.thinkingReason.trim().slice(0, 120) } : {}),
         ...(source.goalId ? { goalId: source.goalId } : {}),
         ...(phaseIndex !== undefined ? { phaseIndex } : {}),
-        ...(input.start === 'parked' ? { parked: true } : {})
+        ...(input.start === 'parked' ? { parked: true } : {}),
+        ...(inheritedRequestSpanId ? { requestSpanId: inheritedRequestSpanId } : {})
       })
-      return { task, created: true }
+      if (!exemptFromDispatchIdentity) {
+        tx.update(task.id, { segmentId: deriveSegmentId(task.id) })
+      }
+      return { task: tx.get(task.id)!, created: true }
     })
     if (resolved) this.issueStore?.syncEventually(this.store.list())
     return resolved

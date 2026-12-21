@@ -214,6 +214,35 @@ try {
   assert.equal(await c2.exited, 0)
   assert.equal(fs.existsSync(abaLock), false)
   console.log('PASS paused stale reaper cannot remove a successor owner (real processes)')
+
+  // P-1 派单账双实例交错写入无丢失：同一数据目录的两个 TaskStore 实例在单事务内交替追加受理、尝试、拒因
+  const storeBundle = path.join(tmp, 'store.cjs')
+  const identityBundle = path.join(tmp, 'dispatch-identity.cjs')
+  await build({ entryPoints: [path.join(root, 'src/main/store.ts')], outfile: storeBundle, bundle: true, platform: 'node', format: 'cjs', target: 'node18', external: ['electron'] })
+  await build({ entryPoints: [path.join(root, 'src/shared/dispatch-identity.ts')], outfile: identityBundle, bundle: true, platform: 'node', format: 'cjs', target: 'node18' })
+  const { TaskStore } = await import(pathToFileURL(storeBundle).href)
+  const { openRequestSpan, recordDispatchAccepted, recordDispatchAttempt, recordDispatchRejection } = await import(pathToFileURL(identityBundle).href)
+  const ledgerDir = path.join(tmp, 'ledger-lock-data')
+  const store1 = new TaskStore(ledgerDir)
+  const store2 = new TaskStore(ledgerDir)
+  const task = store1.create({ title: 'dual-ledger', prompt: 'p', workdir: '', backend: 'zcode' })
+  store1.mutateDispatchLedger(task.id, (cur) => openRequestSpan(cur, { id: 'rsp_lock_1', segmentId: `seg_${task.id}`, origin: 'create', openedAt: 100, leaderCapable: true }))
+  store2.mutateDispatchLedger(task.id, (cur) => recordDispatchAccepted(cur, {
+    dispatchId: 'dsp_lock_1', requestSpanId: 'rsp_lock_1', batchId: 'bat_1', originRunId: 'run_1',
+    requestKey: 'rk_1', channel: 'mcp', to: 'W1', promptDigest: '0123456789abcdef', promptExcerpt: 'a', acceptedAt: 101
+  }))
+  store1.mutateDispatchLedger(task.id, (cur) => recordDispatchRejection(cur, { requestSpanId: 'rsp_lock_1', code: 'guard', reason: 'r1', at: 102 }))
+  store2.mutateDispatchLedger(task.id, (cur) => recordDispatchAttempt(cur, { dispatchId: 'dsp_lock_1', childTaskId: 't_child_1', childRunId: 'crun_1', kind: 'initial', startedAt: 103 }))
+  store1.mutateDispatchLedger(task.id, (cur) => recordDispatchAccepted(cur, {
+    dispatchId: 'dsp_lock_2', requestSpanId: 'rsp_lock_1', batchId: 'bat_1', originRunId: 'run_1',
+    requestKey: 'rk_2', channel: 'mcp', to: 'W2', promptDigest: 'fedcba9876543210', promptExcerpt: 'b', acceptedAt: 104
+  }))
+  const verified = new TaskStore(ledgerDir).get(task.id)?.dispatchLedger
+  assert.equal(verified?.records.length, 2)
+  assert.equal(verified?.records.find((r) => r.dispatchId === 'dsp_lock_1')?.attempts?.first?.childRunId, 'crun_1')
+  assert.equal(verified?.spans[0]?.rejections?.count, 1)
+  console.log('PASS two TaskStore instances interleave dispatchLedger mutations without lost updates')
+
   console.log('PERSISTENCE LOCK SMOKE PASSED')
 } finally {
   for (const { proc } of children) if (proc.exitCode === null && proc.signalCode === null) proc.kill()
