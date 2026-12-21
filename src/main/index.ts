@@ -33,6 +33,7 @@ import {
   type WindowWorkArea
 } from './window-state'
 import { loadAgents, newAgentId, saveAgents, type Agent } from './agents'
+import { loadAgentGroups } from './agent-groups'
 import { loadPresets, type ApiPreset } from './presets'
 import { deriveWorkspaceKeySync } from '../shared/team-evolution'
 import { AgentRevisionStore, TeamEvolutionService, WorkerReviewStore } from './team-evolution'
@@ -51,6 +52,7 @@ import { createPiBackend } from './backends/pi'
 import { createWorkbuddyBackend } from './backends/workbuddy'
 import type { AgentBackend } from './backends/types'
 import { DEFAULT_SETTINGS, type AgentThinking, type AppSettings, type Task, type RunTrigger } from '../shared/types'
+import type { AgentGroup } from '../shared/contracts'
 import { ensureSharedDir } from './skills'
 import { deleteReportCopies, evictIdlePoolEntries, listWorktreeMetadata, reclaimWorktree, removeWorktree, resolveRepositoryRoot, sameWorktreePath, shouldKeepTaskWorktree, setWorktreeOwner, sweepReportCopies, sweepWorktrees, uniquePathsByKey, worktreePathKey } from './git'
 import { buildFeedbackCopyMarkdown, deleteFallbackReportCopies, FALLBACK_REPORTS_SUBDIR, formatReportTurnSuffix, sweepFallbackReportCopies } from './execution/feedback-store'
@@ -112,6 +114,7 @@ let quitInProgress = false
 let quitReady = false
 let agents: Agent[]
 let presets: ApiPreset[]
+let agentGroups: AgentGroup[] = []
 const backends = new Map<string, AgentBackend>()
 
 // —— dev 数据目录隔离：dev 与打包版共用 userData 会互踩同一份数据（任一侧启动恢复都把对方
@@ -137,7 +140,7 @@ function seedDevDataSnapshot(): void {
       fs.cpSync(path.join(prod, name), path.join(dev, name), recursive ? { recursive: true } : {})
     } catch { /* 单项失败跳过，不阻断启动 */ }
   }
-  for (const name of ['settings.json', 'agents.json', 'api-presets.json']) if (fs.existsSync(path.join(prod, name))) cp(name, false)
+  for (const name of ['settings.json', 'agents.json', 'api-presets.json', 'agent-groups.json']) if (fs.existsSync(path.join(prod, name))) cp(name, false)
   for (const name of ['tasks', 'issues', 'goals', 'meetings', 'automations']) if (fs.existsSync(path.join(prod, name))) cp(name, true)
 }
 
@@ -544,6 +547,7 @@ const initMain = async (): Promise<void> => {
     backends.set('pi', createPiBackend())
     backends.set('workbuddy', createWorkbuddyBackend())
     agents = loadAgents()
+    agentGroups = loadAgentGroups()
 
     taskService = new TaskService({
       store,
@@ -609,6 +613,9 @@ const initMain = async (): Promise<void> => {
     })
     const broadcastAgents = (list: Agent[]) => {
       mainWindow?.webContents.send('agents:updated', list)
+    }
+    const broadcastAgentGroups = (list: AgentGroup[]) => {
+      mainWindow?.webContents.send('agents:groups-updated', list)
     }
     const workerReviewStore = new WorkerReviewStore(app.getPath('userData'))
     const agentRevisionStore = new AgentRevisionStore(app.getPath('userData'))
@@ -1397,6 +1404,9 @@ const initMain = async (): Promise<void> => {
       set agents(value) { agents = value },
       get presets() { return presets },
       set presets(value) { presets = value },
+      get agentGroups() { return agentGroups },
+      set agentGroups(value) { agentGroups = value },
+      broadcastAgentGroups,
       createTask,
       runAutomation,
       listAutomationRuns,

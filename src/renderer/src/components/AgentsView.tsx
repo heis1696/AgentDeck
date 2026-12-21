@@ -1,13 +1,19 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Users, Upload } from 'lucide-react'
 import {
+  agentGroupsSupported,
   bridge,
+  fetchAgentGroups,
   fetchAgentReviews,
+  newAgentGroupIdApi,
   rollbackAgentRevision,
+  saveAgentGroupsApi,
+  subscribeAgentGroupsUpdated,
   subscribeAgentsUpdated,
   toggleAgentLock,
   toggleLeaderPrototype,
   workspaceMemoryUpsert,
+  type AgentGroup,
   type AgentInfo as Agent,
   type AgentModelCatalog,
   type ApiPresetInfo as Preset,
@@ -21,6 +27,8 @@ import { DEFAULT_AGENT_COLOR } from '../../../shared/forge'
 import { isSystemAgent } from '../../../shared/triage'
 import type { McpMeta } from '../../../shared/extensions'
 import { AgentListPanel } from './agents/AgentListPanel'
+import { AgentGroupManagerModal } from './agents/AgentGroupManagerModal'
+import type { AgentGroupFilterValue, AgentViewMode } from './agents/AgentGroupFilterBar'
 import { AgentStudio } from './agents/AgentStudio'
 import { DraftWizardModal } from './agents/DraftWizardModal'
 import { PresetsPanel, PresetEditorModal } from './agents/PresetsPanel'
@@ -38,18 +46,46 @@ export function canPersistList<T>(state: ListLoadState, list: T[] | null, refres
   return state === 'ready' && !refreshing && list !== null
 }
 
+const AGENTS_VIEW_MODE_STORAGE_KEY = 'agentdeck:agents-view-mode'
+const AGENTS_COLLAPSED_GROUPS_STORAGE_KEY = 'agentdeck:agents-collapsed-groups'
+
+function readStoredViewMode(): AgentViewMode {
+  try {
+    const raw = localStorage.getItem(AGENTS_VIEW_MODE_STORAGE_KEY)
+    if (raw === 'flat' || raw === 'grouped') return raw
+  } catch {}
+  return 'grouped'
+}
+
+function readStoredCollapsedGroups(): Set<string> {
+  try {
+    const raw = localStorage.getItem(AGENTS_COLLAPSED_GROUPS_STORAGE_KEY)
+    if (!raw) return new Set()
+    const parsed = JSON.parse(raw)
+    if (Array.isArray(parsed)) {
+      return new Set(parsed.filter((item): item is string => typeof item === 'string'))
+    }
+  } catch {}
+  return new Set()
+}
+
 /** Agent 管理页（顶级 tab）：分段导航主页（团队编制 / 系统引擎 / API 预设）+ 全页双栏 AgentStudio 设计工作台。 */
 export function AgentsView() {
   const [agents, setAgents] = useState<Agent[]>([])
+  const [groups, setGroups] = useState<AgentGroup[]>([])
   const [presets, setPresets] = useState<Preset[]>([])
   const [mcpServers, setMcpServers] = useState<McpMeta[]>([])
   const [agentsLoadState, setAgentsLoadState] = useState<ListLoadState>('loading')
+  const [groupsLoadState, setGroupsLoadState] = useState<ListLoadState>('loading')
   const [presetsLoadState, setPresetsLoadState] = useState<ListLoadState>('loading')
   const [agentsError, setAgentsError] = useState<string | null>(null)
+  const [groupsError, setGroupsError] = useState<string | null>(null)
   const [presetsError, setPresetsError] = useState<string | null>(null)
   const [agentsRefreshing, setAgentsRefreshing] = useState(true)
+  const [groupsRefreshing, setGroupsRefreshing] = useState(true)
   const [presetsRefreshing, setPresetsRefreshing] = useState(true)
   const [agentsSaving, setAgentsSaving] = useState(false)
+  const [groupsSaving, setGroupsSaving] = useState(false)
   const [presetsSaving, setPresetsSaving] = useState(false)
 
   // 主页分段 Tab 与筛选状态
@@ -57,6 +93,11 @@ export function AgentsView() {
   const [roleFilter, setRoleFilter] = useState<AgentRoleFilter>('all')
   const [backendFilter, setBackendFilter] = useState('')
   const [agentQuery, setAgentQuery] = useState('')
+  const [groupFilter, setGroupFilter] = useState<AgentGroupFilterValue>('all')
+  const [viewMode, setViewMode] = useState<AgentViewMode>(() => readStoredViewMode())
+  const [collapsedGroupIds, setCollapsedGroupIds] = useState<Set<string>>(() => readStoredCollapsedGroups())
+  const [groupManagerOpen, setGroupManagerOpen] = useState(false)
+  const [groupManagerEditId, setGroupManagerEditId] = useState<string | null>(null)
 
   // 预设操作状态
   const [creatingPreset, setCreatingPreset] = useState(false)
@@ -66,14 +107,17 @@ export function AgentsView() {
 
   // 并发/重入保护 refs
   const agentsSavingRef = useRef(false)
+  const groupsSavingRef = useRef(false)
   const presetsSavingRef = useRef(false)
   const deletingAgentRef = useRef(new Set<string>())
   const deletingPresetRef = useRef(new Set<string>())
   const [deletingAgentIds, setDeletingAgentIds] = useState<Set<string>>(() => new Set())
   const [deletingPresetIds, setDeletingPresetIds] = useState<Set<string>>(() => new Set())
   const agentsSnapshotRef = useRef<Agent[] | null>(null)
+  const groupsSnapshotRef = useRef<AgentGroup[] | null>(null)
   const presetsSnapshotRef = useRef<Preset[] | null>(null)
   const agentsRequestRef = useRef(0)
+  const groupsRequestRef = useRef(0)
   const presetsRequestRef = useRef(0)
   const mcpRequestRef = useRef(0)
   const modelRequestRef = useRef(0)
@@ -133,6 +177,26 @@ export function AgentsView() {
     }
   }
 
+  const loadGroups = async () => {
+    const request = ++groupsRequestRef.current
+    setGroupsRefreshing(true)
+    setGroupsError(null)
+    if (groupsSnapshotRef.current === null) setGroupsLoadState('loading')
+    try {
+      const next = await fetchAgentGroups()
+      if (request !== groupsRequestRef.current) return
+      groupsSnapshotRef.current = next
+      setGroups(next)
+      setGroupsLoadState('ready')
+    } catch (cause) {
+      if (request !== groupsRequestRef.current) return
+      setGroupsLoadState(groupsSnapshotRef.current === null ? 'error' : 'ready')
+      setGroupsError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      if (request === groupsRequestRef.current) setGroupsRefreshing(false)
+    }
+  }
+
   const loadPresets = async () => {
     const request = ++presetsRequestRef.current
     setPresetsRefreshing(true)
@@ -165,20 +229,31 @@ export function AgentsView() {
 
   useEffect(() => {
     void loadAgents()
+    void loadGroups()
     void loadPresets()
     void loadMcpServers()
-    const unsub = subscribeAgentsUpdated((next) => {
+    const unsubAgents = subscribeAgentsUpdated((next) => {
       agentsSnapshotRef.current = next
       setAgents(next)
       setAgentsLoadState('ready')
       setAgentsError(null)
       void loadReviews()
     })
+    const unsubGroups = subscribeAgentGroupsUpdated((next) => {
+      groupsSnapshotRef.current = next
+      setGroups(next)
+      setGroupsLoadState('ready')
+      setGroupsError(null)
+      const validIds = new Set(next.map((g) => g.id))
+      setGroupFilter((prev) => (prev === 'all' || prev === 'ungrouped' || validIds.has(prev) ? prev : 'all'))
+    })
     return () => {
       agentsRequestRef.current++
+      groupsRequestRef.current++
       presetsRequestRef.current++
       mcpRequestRef.current++
-      unsub()
+      unsubAgents()
+      unsubGroups()
     }
   }, [])
 
@@ -230,6 +305,12 @@ export function AgentsView() {
   }
 
   const canWriteAgents = canPersistList(agentsLoadState, agentsSnapshotRef.current, agentsRefreshing) && !agentsError && !agentsSaving
+  const canWriteGroups =
+    canPersistList(groupsLoadState, groupsSnapshotRef.current, groupsRefreshing) &&
+    !groupsError &&
+    !groupsSaving &&
+    agentGroupsSupported()
+  const canManageGroups = canWriteAgents && canWriteGroups
   const canWritePresets = canPersistList(presetsLoadState, presetsSnapshotRef.current, presetsRefreshing) && !presetsError && !presetsSaving
 
   const saveAgents_ = async (change: (current: Agent[]) => Agent[]) => {
@@ -255,6 +336,127 @@ export function AgentsView() {
       setAgentsSaving(false)
     }
   }
+
+  const saveGroups_ = async (nextGroups: AgentGroup[]): Promise<boolean> => {
+    if (!canWriteGroups || groupsSavingRef.current) {
+      ui.toast.error('自定义分组尚未就绪，暂不能保存')
+      return false
+    }
+    groupsSavingRef.current = true
+    setGroupsSaving(true)
+    try {
+      const saved = await saveAgentGroupsApi(nextGroups)
+      groupsSnapshotRef.current = saved
+      setGroups(saved)
+      setGroupsLoadState('ready')
+      setGroupsError(null)
+      const validIds = new Set(saved.map((g) => g.id))
+      setGroupFilter((prev) => (prev === 'all' || prev === 'ungrouped' || validIds.has(prev) ? prev : 'all'))
+      // 同步本地快照里指向已删分组的 Agent.groupId（主进程已级联清理并广播，本地提前对齐防止旧 mock/竞态闪烁）
+      if (agentsSnapshotRef.current?.some((a) => a.groupId && !validIds.has(a.groupId))) {
+        const cleaned = agentsSnapshotRef.current.map((a) => {
+          if (!a.groupId || validIds.has(a.groupId)) return a
+          const { groupId: _drop, ...rest } = a
+          return rest
+        })
+        agentsSnapshotRef.current = cleaned
+        setAgents(cleaned)
+      }
+      setEditing((prev) => {
+        if (!prev?.groupId || validIds.has(prev.groupId)) return prev
+        const { groupId: _drop, ...rest } = prev
+        return rest
+      })
+      setEditingOriginal((prev) => {
+        if (!prev?.groupId || validIds.has(prev.groupId)) return prev
+        const { groupId: _drop, ...rest } = prev
+        return rest
+      })
+      return true
+    } catch (cause) {
+      ui.toast.error('分组保存失败：' + (cause instanceof Error ? cause.message : String(cause)))
+      return false
+    } finally {
+      groupsSavingRef.current = false
+      setGroupsSaving(false)
+    }
+  }
+
+  const handleViewModeChange = (mode: AgentViewMode) => {
+    setViewMode(mode)
+    try {
+      localStorage.setItem(AGENTS_VIEW_MODE_STORAGE_KEY, mode)
+    } catch {}
+  }
+
+  const persistCollapsedGroups = (next: Set<string>) => {
+    try {
+      localStorage.setItem(AGENTS_COLLAPSED_GROUPS_STORAGE_KEY, JSON.stringify([...next]))
+    } catch {}
+  }
+
+  const handleToggleGroupCollapsed = (sectionKey: string) => {
+    setCollapsedGroupIds((prev) => {
+      const next = new Set(prev)
+      if (next.has(sectionKey)) next.delete(sectionKey)
+      else next.add(sectionKey)
+      persistCollapsedGroups(next)
+      return next
+    })
+  }
+
+  const handleToggleCollapseAllGroups = (sectionKeys: string[]) => {
+    setCollapsedGroupIds((prev) => {
+      const allCollapsedNow = sectionKeys.length > 0 && sectionKeys.every((k) => prev.has(k))
+      const next = new Set(prev)
+      if (allCollapsedNow) {
+        for (const k of sectionKeys) next.delete(k)
+      } else {
+        for (const k of sectionKeys) next.add(k)
+      }
+      persistCollapsedGroups(next)
+      return next
+    })
+  }
+
+  const openGroupManager = (editGroupId?: string) => {
+    setGroupManagerEditId(editGroupId ?? null)
+    setGroupManagerOpen(true)
+  }
+
+  const handleMoveAgentToGroup = async (agentId: string, targetGroupId: string | undefined) => {
+    const current = agentsSnapshotRef.current
+    if (!canWriteAgents || !current) return
+    const targetAgent = current.find((a) => a.id === agentId)
+    if (!targetAgent || isSystemAgent(targetAgent)) return
+    const currentGroupId = targetAgent.groupId || undefined
+    if (currentGroupId === targetGroupId) return
+    const saved = await saveAgents_((list) =>
+      list.map((a) => {
+        if (a.id !== agentId) return a
+        if (targetGroupId) return { ...a, groupId: targetGroupId }
+        const { groupId: _drop, ...rest } = a
+        return rest
+      })
+    )
+    if (!saved) return
+    const targetGroup = targetGroupId ? groups.find((g) => g.id === targetGroupId) : undefined
+    ui.toast.success(
+      targetGroup
+        ? `已将「${targetAgent.name}」移至「${targetGroup.name}」`
+        : `已将「${targetAgent.name}」移出分组（未分组）`
+    )
+  }
+
+  const groupMemberCounts = useMemo(() => {
+    const counts: Record<string, number> = {}
+    for (const g of groups) counts[g.id] = 0
+    for (const a of agents) {
+      if (isSystemAgent(a) || !a.groupId) continue
+      if (a.groupId in counts) counts[a.groupId]++
+    }
+    return counts
+  }, [agents, groups])
 
   const savePresets_ = async (change: (current: Preset[]) => Preset[]) => {
     const current = presetsSnapshotRef.current
@@ -288,7 +490,7 @@ export function AgentsView() {
     void loadMcpServers()
   }
 
-  const addAgent = () => {
+  const addAgent = (presetGroupId?: string) => {
     if (!canWriteAgents) return
     const next: Agent = {
       id: `ag_${Date.now().toString(36)}`,
@@ -302,7 +504,8 @@ export function AgentsView() {
       consultants: [],
       sharedWorkspace: false,
       model: '',
-      presetId: ''
+      presetId: '',
+      ...(presetGroupId ? { groupId: presetGroupId } : {})
     }
     setEditing(next)
     setEditingOriginal(null)
@@ -711,7 +914,7 @@ export function AgentsView() {
       <button className="btn" type="button" onClick={openDraft} disabled={!canWriteAgents}>
         ✦ 从描述生成
       </button>
-      <button className="btn primary" type="button" onClick={addAgent} disabled={!canWriteAgents}>
+      <button className="btn primary" type="button" onClick={() => addAgent()} disabled={!canWriteAgents}>
         ＋ 新建 Agent
       </button>
     </>
@@ -725,6 +928,7 @@ export function AgentsView() {
           original={editingOriginal}
           isNew={!agents.some((a) => a.id === editing.id)}
           allAgents={agents}
+          groups={groups}
           presets={presets}
           mcpServers={mcpServers}
           catalog={catalog}
@@ -732,11 +936,13 @@ export function AgentsView() {
           review={reviewSummaries[editing.id]}
           activeWorkspaceDir={activeWorkspaceDir}
           canWriteAgents={canWriteAgents}
+          canManageGroups={canManageGroups}
           saving={agentsSaving}
           railTab={studioRailTab}
           revisionsVersion={revisionsVersion}
           onRailTabChange={setStudioRailTab}
           onChange={patchEditing}
+          onOpenGroupManager={() => openGroupManager()}
           onRefetchCatalog={refetchCatalog}
           onBack={() => void handleBackFromStudio()}
           onReset={resetEditing}
@@ -771,6 +977,14 @@ export function AgentsView() {
               onBackendFilterChange={setBackendFilter}
               agentQuery={agentQuery}
               onAgentQueryChange={setAgentQuery}
+              groups={groups}
+              groupFilter={groupFilter}
+              onGroupFilterChange={setGroupFilter}
+              viewMode={viewMode}
+              onViewModeChange={handleViewModeChange}
+              collapsedGroupIds={collapsedGroupIds}
+              onToggleGroupCollapsed={handleToggleGroupCollapsed}
+              onToggleCollapseAllGroups={handleToggleCollapseAllGroups}
               agents={agents}
               presets={presets}
               reviewSummaries={reviewSummaries}
@@ -780,6 +994,7 @@ export function AgentsView() {
               hasAgentsSnapshot={agentsSnapshotRef.current !== null}
               presetsLoadState={presetsLoadState}
               canWriteAgents={canWriteAgents}
+              canManageGroups={canManageGroups}
               deletingAgentIds={deletingAgentIds}
               onReloadAgents={() => void loadAgents()}
               onOpenStudio={openStudio}
@@ -787,6 +1002,9 @@ export function AgentsView() {
               onRestorePrototype={(lid, pid) => void handleRestorePrototype(lid, pid)}
               onExportMd={(a) => void exportMd(a)}
               onDeleteAgent={(id) => void removeAgent(id)}
+              onOpenGroupManager={openGroupManager}
+              onAddAgentInGroup={(gid) => addAgent(gid)}
+              onMoveAgentToGroup={(aid, gid) => void handleMoveAgentToGroup(aid, gid)}
             />
             <PresetsPanel
               visible={activeTab === 'presets'}
@@ -813,6 +1031,21 @@ export function AgentsView() {
       )}
 
       {/* 弹窗层：挂在 .psh-body 之外、.psh-page 直下，防止 container containment 裁切 position:fixed 遮罩 */}
+      <AgentGroupManagerModal
+        open={groupManagerOpen}
+        groups={groups}
+        memberCounts={groupMemberCounts}
+        saving={groupsSaving}
+        canWrite={canWriteGroups}
+        initialEditGroupId={groupManagerEditId}
+        onClose={() => {
+          setGroupManagerOpen(false)
+          setGroupManagerEditId(null)
+        }}
+        onSaveGroups={saveGroups_}
+        onCreateGroupId={newAgentGroupIdApi}
+      />
+
       <PresetEditorModal
         preset={editingPreset}
         isExisting={Boolean(editingPreset && presets.some((p) => p.id === editingPreset.id))}

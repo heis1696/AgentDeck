@@ -30,7 +30,7 @@ import type {
   SkillsFromUrlResult,
   SkillsShEntry
 } from '../shared/extensions'
-import type { AgentDeckApi, AgentInfo, AgentModelCatalog, AgentRevisionRecord, CompleteBackgroundWaitOptions, DevServerDetection, DevServerState, FamilyNoteAddInput, FamilyNoteDeleteInput, FamilyNoteMutationResult, FamilyNotesListResult, FamilyNotesSnapshot, FamilyNoteToggleLockInput, FamilyNoteUpdateInput, FileDiffResult, GoalCheckpointInput, GoalCreateInput, IpcResult, IssueForkInput, IssueForkResult, IssueTransferInput, IssueTransferPreview, IssueTransferResult, MeetingCreateInput, PendingFollowUpAddInput, PendingFollowUpAddResult, PermissionRequest, PresetInfo, RuleScope, SandboxRegisterInput, SandboxRegisterResult, SendFollowUpNowInput, SendFollowUpNowResult, SidecarSnapshot, TaskCreateInput, TaskMergeToBaseResult, UpdateChannel, UpdateStateSnapshot, WorkerReviewRecord, WorkerReviewSummary, WorktreePruneOptions, WorkspaceEntriesResult, WorkspaceFileChangedEvent, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput, WorkspacePreviewMeta, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult, WorkspaceWatchResult } from '../shared/contracts'
+import type { AgentDeckApi, AgentGroup, AgentInfo, AgentModelCatalog, AgentRevisionRecord, CompleteBackgroundWaitOptions, DevServerDetection, DevServerState, FamilyNoteAddInput, FamilyNoteDeleteInput, FamilyNoteMutationResult, FamilyNotesListResult, FamilyNotesSnapshot, FamilyNoteToggleLockInput, FamilyNoteUpdateInput, FileDiffResult, GoalCheckpointInput, GoalCreateInput, IpcResult, IssueForkInput, IssueForkResult, IssueTransferInput, IssueTransferPreview, IssueTransferResult, MeetingCreateInput, PendingFollowUpAddInput, PendingFollowUpAddResult, PermissionRequest, PresetInfo, RuleScope, SandboxRegisterInput, SandboxRegisterResult, SendFollowUpNowInput, SendFollowUpNowResult, SidecarSnapshot, TaskCreateInput, TaskMergeToBaseResult, UpdateChannel, UpdateStateSnapshot, WorkerReviewRecord, WorkerReviewSummary, WorktreePruneOptions, WorkspaceEntriesResult, WorkspaceFileChangedEvent, WorkspaceFileRead, WorkspaceGitSummary, WorkspaceMemoryListResult, WorkspaceMemoryMutationResult, WorkspaceMemoryUpsertInput, WorkspacePreviewMeta, WorkspaceRuleUpsertInput, WorkspaceRulesListResult, WorkspaceRulesMutationResult, WorkspaceWatchResult } from '../shared/contracts'
 import type { AgyAccountStatus, AgySwitchSessionView, OAuthStartResult, OAuthStatusResult, PresetProbeResult, QuotaWidgetState, SubscriptionAccountView, SubscriptionProvider } from '../shared/subscriptions'
 import type {
   GitAiCommitMsgInput,
@@ -382,7 +382,15 @@ const api: AgentDeckApi = {
     toggleLock: (agentId: string, locked: boolean): Promise<{ ok: boolean; agents?: AgentInfo[]; error?: string }> =>
       invoke('agents:toggle-lock', agentId, locked),
     togglePrototype: (leaderId: string, prototypeId: string, active: boolean): Promise<{ ok: boolean; agents?: AgentInfo[]; error?: string }> =>
-      invoke('agents:toggle-prototype', leaderId, prototypeId, active)
+      invoke('agents:toggle-prototype', leaderId, prototypeId, active),
+    groupsList: (): Promise<AgentGroup[]> => invoke('agents:groups-list'),
+    groupsSave: (list: AgentGroup[]): Promise<AgentGroup[]> => invoke('agents:groups-save', list) as Promise<AgentGroup[]>,
+    groupsNewId: (): Promise<string> => invoke('agents:groups-new-id'),
+    onGroupsUpdated: (cb: (groups: AgentGroup[]) => void): (() => void) => {
+      const listener = (_e: unknown, groups: AgentGroup[]) => cb(groups)
+      ipcRenderer.on('agents:groups-updated', listener)
+      return () => ipcRenderer.removeListener('agents:groups-updated', listener)
+    }
   },
   triage: {
     assess: (input: TriageAssessInput): Promise<TriageAssessResult> => invoke('triage:assess', input),

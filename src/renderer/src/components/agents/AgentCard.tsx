@@ -1,3 +1,4 @@
+import { useState, type DragEvent } from 'react'
 import {
   Download,
   History,
@@ -7,11 +8,13 @@ import {
   Unlock,
   X
 } from 'lucide-react'
-import type { AgentInfo, ApiPresetInfo, WorkerReviewSummary } from '../../api'
+import type { AgentGroup, AgentInfo, ApiPresetInfo, WorkerReviewSummary } from '../../api'
 import { isComposingKey } from '../../ui/interaction-center'
 import { isForgeAgent } from '../../../../shared/forge'
 import { isGitAgent } from '../../../../shared/git-ui'
 import { isSystemAgent, isTriageAgent } from '../../../../shared/triage'
+import { AGENT_DRAG_MIME } from './AgentGroupFilterBar'
+import { AgentGroupMoveMenu } from './AgentGroupMoveMenu'
 import { THINKING_LABELS, type StudioRailTab } from './constants'
 
 export interface AgentCardProps {
@@ -19,6 +22,10 @@ export interface AgentCardProps {
   allAgents: AgentInfo[]
   preset?: ApiPresetInfo
   review?: WorkerReviewSummary
+  group?: AgentGroup
+  groups?: AgentGroup[]
+  showGroupBadge?: boolean
+  draggableEnabled?: boolean
   canWrite: boolean
   deleting: boolean
   onOpenStudio: (agent: AgentInfo, initialRailTab?: StudioRailTab) => void
@@ -26,6 +33,8 @@ export interface AgentCardProps {
   onRestorePrototype: (leaderId: string, protoId: string) => void
   onExportMd: (agent: AgentInfo) => void
   onDelete: (id: string) => void
+  onMoveToGroup?: (agentId: string, targetGroupId: string | undefined) => void
+  onOpenGroupManager?: () => void
 }
 
 const MAX_REL_PILLS = 4
@@ -64,14 +73,21 @@ export function AgentCard({
   allAgents,
   preset,
   review,
+  group,
+  groups,
+  showGroupBadge = false,
+  draggableEnabled = false,
   canWrite,
   deleting,
   onOpenStudio,
   onToggleLock,
   onRestorePrototype,
   onExportMd,
-  onDelete
+  onDelete,
+  onMoveToGroup,
+  onOpenGroupManager
 }: AgentCardProps) {
+  const [dragging, setDragging] = useState(false)
   const isSys = isSystemAgent(agent)
   const isLead = !isSys && (agent.subordinates?.length ?? 0) > 0
   const proto = agent.derivedFrom ? allAgents.find((x) => x.id === agent.derivedFrom) : undefined
@@ -162,13 +178,27 @@ export function AgentCard({
         : { cls: 'is-proto', text: '通用原型' }
 
   const passPct = review && review.total > 0 ? Math.round((review.passRate ?? 0) * 100) : null
+  const canDrag = draggableEnabled && canWrite
+
+  const handleDragStart = (e: DragEvent<HTMLDivElement>) => {
+    if (!canDrag) return
+    setDragging(true)
+    if (e.dataTransfer) {
+      e.dataTransfer.setData(AGENT_DRAG_MIME, agent.id)
+      e.dataTransfer.setData('text/plain', agent.id)
+      e.dataTransfer.effectAllowed = 'move'
+    }
+  }
 
   return (
     <div
-      className={`tm-card ${isLead ? 'is-leader' : ''}`}
+      className={`tm-card ${isLead ? 'is-leader' : ''} ${dragging ? 'is-dragging' : ''}`}
       role="button"
       aria-disabled={!canWrite}
       tabIndex={canWrite ? 0 : -1}
+      draggable={canDrag}
+      onDragStart={canDrag ? handleDragStart : undefined}
+      onDragEnd={canDrag ? () => setDragging(false) : undefined}
       onClick={handleOpen}
       onKeyDown={(e) => {
         if (isComposingKey(e.nativeEvent) || !canWrite) return
@@ -188,6 +218,12 @@ export function AgentCard({
             <span className={`tm-role-tag ${roleTag.cls}`} title={roleTag.title}>
               {roleTag.text}
             </span>
+            {showGroupBadge && group && (
+              <span className="tm-group-badge" title={`分组：${group.name}`}>
+                <span className="tm-group-dot" style={{ background: group.color }} aria-hidden="true" />
+                {group.name}
+              </span>
+            )}
             {agent.locked && (
               <span className="tm-lock-flag" title="已锁定（领队不可自动调优或退役）">
                 <Lock size={11} />
@@ -199,6 +235,16 @@ export function AgentCard({
           </span>
         </div>
         <div className="tm-acts" onClick={(e) => e.stopPropagation()}>
+          {groups && groups.length > 0 && onMoveToGroup && onOpenGroupManager && (
+            <AgentGroupMoveMenu
+              agentName={agent.name}
+              currentGroupId={group?.id}
+              groups={groups}
+              disabled={!canWrite}
+              onMoveToGroup={(targetGroupId) => onMoveToGroup(agent.id, targetGroupId)}
+              onOpenManager={onOpenGroupManager}
+            />
+          )}
           {agent.derivedFrom && (
             <button
               type="button"

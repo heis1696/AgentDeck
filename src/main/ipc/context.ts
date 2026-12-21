@@ -1,6 +1,7 @@
 import type { BrowserWindow } from 'electron'
 import type { Agent } from '../agents'
 import type { ApiPreset } from '../presets'
+import type { AgentGroup } from '../../shared/contracts'
 import type { AutomationStore } from '../automation-store'
 import type { GoalController } from '../goal-controller'
 import type { MeetingController } from '../meeting-controller'
@@ -79,6 +80,10 @@ export interface IpcContext {
   set agents(value: Agent[])
   get presets(): ApiPreset[]
   set presets(value: ApiPreset[])
+  /** Agent 自定义分组（agents:groups-* IPC；缺省 = 分组能力未启用，现有测试 fixture 可省略） */
+  agentGroups?: AgentGroup[]
+  /** 分组保存/级联清理后的渲染层广播（'agents:groups-updated'） */
+  readonly broadcastAgentGroups?: (groups: AgentGroup[]) => void
   createTask: (input: CreateTaskInput, trigger?: RunTrigger) => Task
   runAutomation: (id: string) => Task | null
   listAutomationRuns?: (automationId?: string, limit?: number) => AutomationRunRecord[]

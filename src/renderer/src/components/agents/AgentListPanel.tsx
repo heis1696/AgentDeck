@@ -1,9 +1,18 @@
-import { RefreshCw, Search, Users, X } from 'lucide-react'
-import type { AgentInfo, ApiPresetInfo, WorkerReviewSummary } from '../../api'
+import { useMemo, useState, type DragEvent } from 'react'
+import { ChevronDown, FolderPlus, Pencil, Plus, RefreshCw, Search, Users, X } from 'lucide-react'
+import type { AgentGroup, AgentInfo, ApiPresetInfo, WorkerReviewSummary } from '../../api'
 import { EmptyState } from '../../ui/EmptyState'
 import { isSystemAgent } from '../../../../shared/triage'
 import { AgentCard } from './AgentCard'
+import {
+  AGENT_DRAG_MIME,
+  AgentGroupFilterBar,
+  type AgentGroupFilterValue,
+  type AgentViewMode
+} from './AgentGroupFilterBar'
 import type { AgentMainTab, AgentRoleFilter, StudioRailTab } from './constants'
+
+export const UNGROUPED_SECTION_KEY = '__ungrouped__'
 
 export interface AgentListPanelProps {
   activeTab: AgentMainTab
@@ -14,6 +23,14 @@ export interface AgentListPanelProps {
   onBackendFilterChange: (backend: string) => void
   agentQuery: string
   onAgentQueryChange: (query: string) => void
+  groups: AgentGroup[]
+  groupFilter: AgentGroupFilterValue
+  onGroupFilterChange: (filter: AgentGroupFilterValue) => void
+  viewMode: AgentViewMode
+  onViewModeChange: (mode: AgentViewMode) => void
+  collapsedGroupIds: ReadonlySet<string>
+  onToggleGroupCollapsed: (sectionKey: string) => void
+  onToggleCollapseAllGroups: (sectionKeys: string[]) => void
   agents: AgentInfo[]
   presets: ApiPresetInfo[]
   reviewSummaries: Record<string, WorkerReviewSummary>
@@ -23,6 +40,7 @@ export interface AgentListPanelProps {
   hasAgentsSnapshot: boolean
   presetsLoadState: 'loading' | 'ready' | 'error'
   canWriteAgents: boolean
+  canManageGroups: boolean
   deletingAgentIds: ReadonlySet<string>
   onReloadAgents: () => void
   onOpenStudio: (agent: AgentInfo, initialRailTab?: StudioRailTab) => void
@@ -30,6 +48,9 @@ export interface AgentListPanelProps {
   onRestorePrototype: (leaderId: string, protoId: string) => void
   onExportMd: (agent: AgentInfo) => void
   onDeleteAgent: (id: string) => void
+  onOpenGroupManager: (editGroupId?: string) => void
+  onAddAgentInGroup: (groupId?: string) => void
+  onMoveAgentToGroup: (agentId: string, targetGroupId: string | undefined) => void
 }
 
 export function AgentListPanel({
@@ -41,6 +62,14 @@ export function AgentListPanel({
   onBackendFilterChange,
   agentQuery,
   onAgentQueryChange,
+  groups,
+  groupFilter,
+  onGroupFilterChange,
+  viewMode,
+  onViewModeChange,
+  collapsedGroupIds,
+  onToggleGroupCollapsed,
+  onToggleCollapseAllGroups,
   agents,
   presets,
   reviewSummaries,
@@ -50,16 +79,48 @@ export function AgentListPanel({
   hasAgentsSnapshot,
   presetsLoadState,
   canWriteAgents,
+  canManageGroups,
   deletingAgentIds,
   onReloadAgents,
   onOpenStudio,
   onToggleLock,
   onRestorePrototype,
   onExportMd,
-  onDeleteAgent
+  onDeleteAgent,
+  onOpenGroupManager,
+  onAddAgentInGroup,
+  onMoveAgentToGroup
 }: AgentListPanelProps) {
+  const [dropSectionKey, setDropSectionKey] = useState<string | null>(null)
+
   const allExecutionAgents = agents.filter((a) => !isSystemAgent(a))
   const allSystemAgents = agents.filter(isSystemAgent)
+
+  const sortedGroups = useMemo(
+    () => [...groups].sort((a, b) => a.order - b.order || a.createdAt - b.createdAt),
+    [groups]
+  )
+  const groupById = useMemo(
+    () => new Map(sortedGroups.map((g) => [g.id, g])),
+    [sortedGroups]
+  )
+  const resolveGroup = (a: AgentInfo): AgentGroup | undefined =>
+    a.groupId ? groupById.get(a.groupId) : undefined
+
+  // 按自定义分组统计执行 Agent 数量
+  const { countsByGroupId, ungroupedCount } = useMemo(() => {
+    const counts: Record<string, number> = {}
+    let ungrouped = 0
+    for (const g of sortedGroups) counts[g.id] = 0
+    for (const a of allExecutionAgents) {
+      if (a.groupId && groupById.has(a.groupId)) {
+        counts[a.groupId] = (counts[a.groupId] ?? 0) + 1
+      } else {
+        ungrouped++
+      }
+    }
+    return { countsByGroupId: counts, ungroupedCount: ungrouped }
+  }, [allExecutionAgents, sortedGroups, groupById])
 
   // KPI 计数
   const leaderCount = allExecutionAgents.filter((a) => (a.subordinates?.length ?? 0) > 0).length
@@ -74,14 +135,15 @@ export function AgentListPanel({
   const normalizedQuery = agentQuery.trim().toLowerCase()
   const matchesQuery = (a: AgentInfo) => {
     if (!normalizedQuery) return true
-    return [a.name, a.role, a.backend, a.model, a.note]
+    const grp = resolveGroup(a)
+    return [a.name, a.role, a.backend, a.model, a.note, grp?.name]
       .filter(Boolean)
       .join(' ')
       .toLowerCase()
       .includes(normalizedQuery)
   }
 
-  const filteredExecutionAgents = allExecutionAgents.filter((a) => {
+  const baseFilteredExecutionAgents = allExecutionAgents.filter((a) => {
     if (roleFilter === 'leader' && !(a.subordinates?.length)) return false
     if (roleFilter === 'consult' && !(a.consultants?.length)) return false
     if (roleFilter === 'readonly' && !a.sharedWorkspace) return false
@@ -90,11 +152,25 @@ export function AgentListPanel({
     return matchesQuery(a)
   })
 
-  const hasActiveFilters = Boolean(normalizedQuery) || roleFilter !== 'all' || Boolean(backendFilter)
+  const effectiveGroupFilter: AgentGroupFilterValue =
+    groupFilter === 'all' || groupFilter === 'ungrouped' || groupById.has(groupFilter)
+      ? groupFilter
+      : 'all'
+
+  const filteredExecutionAgents = baseFilteredExecutionAgents.filter((a) => {
+    if (effectiveGroupFilter === 'all') return true
+    const grp = resolveGroup(a)
+    if (effectiveGroupFilter === 'ungrouped') return !grp
+    return grp?.id === effectiveGroupFilter
+  })
+
+  const hasNonGroupFilters = Boolean(normalizedQuery) || roleFilter !== 'all' || Boolean(backendFilter)
+  const hasActiveFilters = hasNonGroupFilters || effectiveGroupFilter !== 'all'
   const resetFilters = () => {
     onAgentQueryChange('')
     onRoleFilterChange('all')
     onBackendFilterChange('')
+    onGroupFilterChange('all')
   }
 
   const toggleKpiFilter = (target: AgentRoleFilter) => {
@@ -102,6 +178,106 @@ export function AgentListPanel({
   }
 
   const presetById = new Map(presets.map((p) => [p.id, p]))
+  const showGroupedSections =
+    sortedGroups.length > 0 &&
+    viewMode === 'grouped' &&
+    effectiveGroupFilter === 'all' &&
+    agentsLoadState === 'ready'
+
+  // 分组视图下组装展示区块：先按 order 放自定义分组，再放未分组（有成员时展示）
+  const groupedSections = useMemo(() => {
+    if (!showGroupedSections) return []
+    const byGroup = new Map<string, AgentInfo[]>()
+    for (const g of sortedGroups) byGroup.set(g.id, [])
+    const ungroupedAgents: AgentInfo[] = []
+    for (const a of filteredExecutionAgents) {
+      const grp = resolveGroup(a)
+      if (grp) byGroup.get(grp.id)!.push(a)
+      else ungroupedAgents.push(a)
+    }
+    const sections: Array<{
+      key: string
+      group?: AgentGroup
+      title: string
+      description?: string
+      agents: AgentInfo[]
+    }> = []
+    for (const g of sortedGroups) {
+      const members = byGroup.get(g.id) ?? []
+      if (hasNonGroupFilters && members.length === 0) continue
+      sections.push({
+        key: g.id,
+        group: g,
+        title: g.name,
+        description: g.description,
+        agents: members
+      })
+    }
+    if (ungroupedAgents.length > 0) {
+      sections.push({
+        key: UNGROUPED_SECTION_KEY,
+        title: '未分组',
+        description: '尚未归入自定义分组的执行 Agent',
+        agents: ungroupedAgents
+      })
+    }
+    return sections
+  }, [showGroupedSections, sortedGroups, filteredExecutionAgents, hasNonGroupFilters, groupById])
+
+  const visibleSectionKeys = groupedSections.map((s) => s.key)
+  const allCollapsed =
+    visibleSectionKeys.length > 0 && visibleSectionKeys.every((k) => collapsedGroupIds.has(k))
+
+  const makeSectionDropHandlers = (sectionKey: string, targetGroupId: string | undefined) => {
+    if (!canWriteAgents) return {}
+    return {
+      onDragEnter: (e: DragEvent<HTMLDivElement>) => {
+        e.preventDefault()
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
+        setDropSectionKey(sectionKey)
+      },
+      onDragOver: (e: DragEvent<HTMLDivElement>) => {
+        e.preventDefault()
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'move'
+        if (dropSectionKey !== sectionKey) setDropSectionKey(sectionKey)
+      },
+      onDragLeave: (e: DragEvent<HTMLDivElement>) => {
+        const related = e.relatedTarget as Node | null
+        if (related && e.currentTarget.contains(related)) return
+        setDropSectionKey((prev) => (prev === sectionKey ? null : prev))
+      },
+      onDrop: (e: DragEvent<HTMLDivElement>) => {
+        e.preventDefault()
+        setDropSectionKey(null)
+        const agentId =
+          e.dataTransfer?.getData(AGENT_DRAG_MIME) || e.dataTransfer?.getData('text/plain')
+        if (agentId) onMoveAgentToGroup(agentId, targetGroupId)
+      }
+    }
+  }
+
+  const renderExecutionCard = (a: AgentInfo, showGroupBadge: boolean) => (
+    <AgentCard
+      key={a.id}
+      agent={a}
+      allAgents={agents}
+      preset={a.presetId ? presetById.get(a.presetId) : undefined}
+      review={reviewSummaries[a.id]}
+      group={resolveGroup(a)}
+      groups={sortedGroups}
+      showGroupBadge={showGroupBadge}
+      draggableEnabled={sortedGroups.length > 0}
+      canWrite={canWriteAgents}
+      deleting={deletingAgentIds.has(a.id)}
+      onOpenStudio={onOpenStudio}
+      onToggleLock={onToggleLock}
+      onRestorePrototype={onRestorePrototype}
+      onExportMd={onExportMd}
+      onDelete={onDeleteAgent}
+      onMoveToGroup={onMoveAgentToGroup}
+      onOpenGroupManager={() => onOpenGroupManager()}
+    />
+  )
 
   return (
     <>
@@ -272,65 +448,193 @@ export function AgentListPanel({
                 </button>
               )}
             </label>
+            {sortedGroups.length === 0 && (
+              <button
+                type="button"
+                className="btn sm"
+                disabled={!canManageGroups}
+                onClick={() => onOpenGroupManager()}
+                title="创建与管理 Agent 自定义分组"
+              >
+                <FolderPlus size={13} aria-hidden="true" />
+                自定义分组
+              </button>
+            )}
           </div>
         </div>
 
-        <div className="tm-grid">
-          {agentsLoadState === 'loading' && (
-            <EmptyState compact icon={Users} title="Agent 加载中" description="正在读取队伍列表。" />
-          )}
-          {agentsLoadState === 'error' && !hasAgentsSnapshot && (
-            <EmptyState
-              compact
-              icon={Users}
-              title="Agent 加载失败"
-              description={agentsError ?? '无法读取 Agent 列表。'}
-              action={
-                <button className="btn" type="button" onClick={onReloadAgents}>
-                  <RefreshCw size={13} /> 重试
+        {/* 自定义分组快捷栏（创建至少 1 个分组后展开） */}
+        <AgentGroupFilterBar
+          groups={sortedGroups}
+          selectedGroup={effectiveGroupFilter}
+          onSelectGroup={onGroupFilterChange}
+          totalExecutionCount={allExecutionAgents.length}
+          countsByGroupId={countsByGroupId}
+          ungroupedCount={ungroupedCount}
+          viewMode={viewMode}
+          onViewModeChange={onViewModeChange}
+          allCollapsed={allCollapsed}
+          onToggleCollapseAll={() => onToggleCollapseAllGroups(visibleSectionKeys)}
+          canManage={canManageGroups}
+          canDropAgents={canWriteAgents}
+          onOpenManager={() => onOpenGroupManager()}
+          onDropAgentToGroup={onMoveAgentToGroup}
+        />
+
+        {showGroupedSections ? (
+          <div className="tm-group-stack">
+            {agentsError && hasAgentsSnapshot && (
+              <div className="data-state-banner data-state-stale" role="status">
+                <RefreshCw size={13} />
+                <span>Agent 列表显示上次成功快照：{agentsError}</span>
+                <button className="btn" type="button" onClick={onReloadAgents} disabled={agentsRefreshing}>
+                  <RefreshCw size={12} className={agentsRefreshing ? 'spin' : ''} /> 重试
                 </button>
-              }
-            />
-          )}
-          {agentsError && hasAgentsSnapshot && (
-            <div className="data-state-banner data-state-stale tm-full-span" role="status">
-              <RefreshCw size={13} />
-              <span>Agent 列表显示上次成功快照：{agentsError}</span>
-              <button className="btn" type="button" onClick={onReloadAgents} disabled={agentsRefreshing}>
-                <RefreshCw size={12} className={agentsRefreshing ? 'spin' : ''} /> 重试
-              </button>
-            </div>
-          )}
-          {filteredExecutionAgents.map((a) => (
-            <AgentCard
-              key={a.id}
-              agent={a}
-              allAgents={agents}
-              preset={a.presetId ? presetById.get(a.presetId) : undefined}
-              review={reviewSummaries[a.id]}
-              canWrite={canWriteAgents}
-              deleting={deletingAgentIds.has(a.id)}
-              onOpenStudio={onOpenStudio}
-              onToggleLock={onToggleLock}
-              onRestorePrototype={onRestorePrototype}
-              onExportMd={onExportMd}
-              onDelete={onDeleteAgent}
-            />
-          ))}
-          {agentsLoadState === 'ready' && hasActiveFilters && filteredExecutionAgents.length === 0 && (
-            <div className="tm-empty tm-empty-filtered">
-              <Users size={20} />
-              <span>没有匹配的执行 Agent。</span>
-              <button className="btn" type="button" onClick={resetFilters}>清除筛选</button>
-            </div>
-          )}
-          {agentsLoadState === 'ready' && !hasActiveFilters && allExecutionAgents.length === 0 && (
-            <div className="tm-empty">
-              <Users size={20} />
-              <span>还没有 Agent——从描述生成一个，或手动新建。</span>
-            </div>
-          )}
-        </div>
+              </div>
+            )}
+
+            {groupedSections.map((sec) => {
+              const collapsed = collapsedGroupIds.has(sec.key)
+              const isDropTarget = canWriteAgents && dropSectionKey === sec.key
+              const targetGroupId = sec.group?.id
+              return (
+                <div
+                  key={sec.key}
+                  data-group-id={sec.group ? sec.group.id : 'ungrouped'}
+                  className={`tm-group-section ${collapsed ? 'is-collapsed' : ''} ${isDropTarget ? 'is-drop-target' : ''}`}
+                  {...makeSectionDropHandlers(sec.key, targetGroupId)}
+                >
+                  <div className="tm-group-head">
+                    <button
+                      type="button"
+                      className="tm-group-toggle"
+                      aria-expanded={!collapsed}
+                      onClick={() => onToggleGroupCollapsed(sec.key)}
+                    >
+                      <span className="tm-group-chevron" aria-hidden="true">
+                        <ChevronDown size={14} />
+                      </span>
+                      {sec.group ? (
+                        <span
+                          className="tm-group-accent-bar"
+                          style={{ background: sec.group.color }}
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <span className="tm-group-accent-bar is-ungrouped" aria-hidden="true" />
+                      )}
+                      <span className="tm-group-title">{sec.title}</span>
+                      <span className="tm-group-count">{sec.agents.length}</span>
+                      {sec.description && (
+                        <span className="tm-group-desc" title={sec.description}>
+                          {sec.description}
+                        </span>
+                      )}
+                    </button>
+
+                    {sec.group && (
+                      <div className="tm-group-head-acts">
+                        <button
+                          type="button"
+                          className="btn sm"
+                          disabled={!canWriteAgents}
+                          onClick={() => onAddAgentInGroup(sec.group!.id)}
+                          title={`在「${sec.group.name}」中新建 Agent`}
+                        >
+                          <Plus size={12} aria-hidden="true" />
+                          新建到此组
+                        </button>
+                        <button
+                          type="button"
+                          className="tm-act"
+                          disabled={!canManageGroups}
+                          onClick={() => onOpenGroupManager(sec.group!.id)}
+                          title={`编辑分组「${sec.group.name}」`}
+                          aria-label={`编辑分组 ${sec.group.name}`}
+                        >
+                          <Pencil size={13} aria-hidden="true" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="tm-group-body">
+                    {sec.agents.length > 0 ? (
+                      <div className="tm-grid">
+                        {sec.agents.map((a) => renderExecutionCard(a, false))}
+                      </div>
+                    ) : (
+                      <div className="tm-group-empty">
+                        <span>暂无 Agent — 将任意 Agent 卡片拖到此处，或通过卡片「移动到分组」按钮归入。</span>
+                        {sec.group && (
+                          <button
+                            type="button"
+                            className="btn sm"
+                            disabled={!canWriteAgents}
+                            onClick={() => onAddAgentInGroup(sec.group!.id)}
+                          >
+                            <Plus size={12} aria-hidden="true" />
+                            新建 Agent
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )
+            })}
+
+            {hasNonGroupFilters && groupedSections.length === 0 && (
+              <div className="tm-empty tm-empty-filtered">
+                <Users size={20} />
+                <span>没有匹配的执行 Agent。</span>
+                <button className="btn" type="button" onClick={resetFilters}>清除筛选</button>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="tm-grid">
+            {agentsLoadState === 'loading' && (
+              <EmptyState compact icon={Users} title="Agent 加载中" description="正在读取队伍列表。" />
+            )}
+            {agentsLoadState === 'error' && !hasAgentsSnapshot && (
+              <EmptyState
+                compact
+                icon={Users}
+                title="Agent 加载失败"
+                description={agentsError ?? '无法读取 Agent 列表。'}
+                action={
+                  <button className="btn" type="button" onClick={onReloadAgents}>
+                    <RefreshCw size={13} /> 重试
+                  </button>
+                }
+              />
+            )}
+            {agentsError && hasAgentsSnapshot && (
+              <div className="data-state-banner data-state-stale tm-full-span" role="status">
+                <RefreshCw size={13} />
+                <span>Agent 列表显示上次成功快照：{agentsError}</span>
+                <button className="btn" type="button" onClick={onReloadAgents} disabled={agentsRefreshing}>
+                  <RefreshCw size={12} className={agentsRefreshing ? 'spin' : ''} /> 重试
+                </button>
+              </div>
+            )}
+            {filteredExecutionAgents.map((a) => renderExecutionCard(a, sortedGroups.length > 0))}
+            {agentsLoadState === 'ready' && hasActiveFilters && filteredExecutionAgents.length === 0 && (
+              <div className="tm-empty tm-empty-filtered">
+                <Users size={20} />
+                <span>没有匹配的执行 Agent。</span>
+                <button className="btn" type="button" onClick={resetFilters}>清除筛选</button>
+              </div>
+            )}
+            {agentsLoadState === 'ready' && !hasActiveFilters && allExecutionAgents.length === 0 && (
+              <div className="tm-empty">
+                <Users size={20} />
+                <span>还没有 Agent——从描述生成一个，或手动新建。</span>
+              </div>
+            )}
+          </div>
+        )}
       </section>
 
       {/* Tab 2：系统引擎 */}

@@ -1,6 +1,6 @@
 // 渲染层 API 封装：window.agentdeck 的类型 + 常用 hooks
 import { useEffect, useState, useCallback, useRef, useMemo } from 'react'
-import type { AgentDeckApi, AgentInfo, AgentModelCatalog, FileDiffResult, InnerCouncilRecord, PresetInfo, PermissionRequest } from '../../shared/contracts'
+import type { AgentDeckApi, AgentGroup, AgentInfo, AgentModelCatalog, FileDiffResult, InnerCouncilRecord, PresetInfo, PermissionRequest } from '../../shared/contracts'
 import type { Task, TaskEvent, AppSettings, Issue, Run, Comment, Automation, RuntimeSnapshot, AnalyticsSummary, IssuePriority, IssueStatus, RunTrigger } from '../../shared/types'
 import { DEFAULT_QUOTA_WIDGET_SHORTCUT, type QuotaWidgetState } from '../../shared/subscriptions'
 import { createDeltaList } from './data-store'
@@ -8,7 +8,7 @@ import type { DeltaList } from './data-store'
 import { useDeltaCatalog, type DeltaCatalogSources } from './hooks/useDeltaCatalog'
 
 /** 队员（agent 身份）——与主进程 agents.ts 的 Agent 对齐 */
-export type { AgentInfo, AgentModelCatalog, InnerCouncilRecord }
+export type { AgentGroup, AgentInfo, AgentModelCatalog, InnerCouncilRecord }
 
 /** 锻造师（agent 生成器）草稿契约——与 src/shared/forge.ts 对齐 */
 export type { AgentDraft, DraftResult, ImproveOutcome, ImproveResult, ImportResult, ExportResult, EvaluateVerdict, EvaluateOutcome, EvaluateResult } from '../../shared/forge'
@@ -341,6 +341,31 @@ export type {
 
 export function subscribeAgentsUpdated(cb: (agents: AgentInfo[]) => void): () => void {
   const fn = bridge?.agents?.onUpdated
+  return typeof fn === 'function' ? fn(cb) : () => {}
+}
+
+/** Agent 自定义分组（agents:groups-*）：兼容热更期旧 preload（缺失时降级为空且提示重启） */
+export function agentGroupsSupported(): boolean {
+  return typeof bridge?.agents?.groupsList === 'function' && typeof bridge?.agents?.groupsSave === 'function'
+}
+export function fetchAgentGroups(): Promise<AgentGroup[]> {
+  const fn = bridge?.agents?.groupsList
+  return typeof fn === 'function' ? fn() : Promise.resolve([])
+}
+export function saveAgentGroupsApi(list: AgentGroup[]): Promise<AgentGroup[]> {
+  const fn = bridge?.agents?.groupsSave
+  if (typeof fn !== 'function') {
+    return Promise.reject(new Error('当前运行环境暂不支持自定义分组保存（请重启应用以加载新版 preload）'))
+  }
+  return fn(list)
+}
+export function newAgentGroupIdApi(): Promise<string> {
+  const fn = bridge?.agents?.groupsNewId
+  if (typeof fn === 'function') return fn()
+  return Promise.resolve(`grp_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`)
+}
+export function subscribeAgentGroupsUpdated(cb: (groups: AgentGroup[]) => void): () => void {
+  const fn = bridge?.agents?.onGroupsUpdated
   return typeof fn === 'function' ? fn(cb) : () => {}
 }
 

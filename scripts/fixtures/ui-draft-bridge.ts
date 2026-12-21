@@ -9,7 +9,7 @@
  * 本模块必须先于渲染层模块执行（ui-draft-harness.tsx 里排第一个 import）：
  * api.ts 的 bridge 常量在模块初始化时读 window.agentdeck。
  */
-import type { AgentDeckApi, AgentInfo, PresetInfo } from '../../src/shared/contracts'
+import type { AgentDeckApi, AgentGroup, AgentInfo, PresetInfo } from '../../src/shared/contracts'
 import type { Goal, Issue, Meeting, Task, TaskEvent } from '../../src/shared/types'
 
 export interface DraftBridgeTaskSeed {
@@ -31,9 +31,10 @@ export interface DraftIssueCreateInput {
 interface TaskListener { (task: Task): void }
 interface IdListener { (id: string): void }
 interface IssueListener { (payload: { taskId: string; issueId: string; issue: Issue | null; run: null }): void }
+interface AgentGroupsListener { (groups: AgentGroup[]): void }
 
 export interface DraftBridge {
-  store: { tasks: Task[]; issues: Issue[]; agents: AgentInfo[]; presets: PresetInfo[] }
+  store: { tasks: Task[]; issues: Issue[]; agents: AgentInfo[]; presets: PresetInfo[]; agentGroups: AgentGroup[] }
   calls: { list: number; get: number; start: number; agentSave: number; presetSave: number }
   /** tasks.list 全局延迟（ms）；listScript 优先 */
   listDelayMs: number
@@ -56,7 +57,8 @@ const listeners = {
   taskUpdated: new Set<TaskListener>(),
   taskDeleted: new Set<IdListener>(),
   taskFocus: new Set<IdListener>(),
-  issuesUpdated: new Set<IssueListener>()
+  issuesUpdated: new Set<IssueListener>(),
+  agentGroupsUpdated: new Set<AgentGroupsListener>()
 }
 
 const store = {
@@ -68,7 +70,8 @@ const store = {
     { id: 'agent_c2', name: '乙队长', backend: 'zcode', color: '#b8860b', role: '队长' },
     { id: 'agent_c3', name: '丙队长', backend: 'zcode', color: '#9467bd', role: '队长' }
   ] as AgentInfo[],
-  presets: [] as PresetInfo[]
+  presets: [] as PresetInfo[],
+  agentGroups: [] as AgentGroup[]
 }
 
 const calls = { list: 0, get: 0, start: 0, agentSave: 0, presetSave: 0 }
@@ -159,6 +162,7 @@ const bridgeMock: DraftBridge = {
     meetingRows.length = 0
     store.tasks = []
     store.issues = []
+    store.agentGroups = []
     seq = 0
     calls.list = 0
     calls.get = 0
@@ -171,6 +175,7 @@ const bridgeMock: DraftBridge = {
     listeners.taskDeleted.clear()
     listeners.taskFocus.clear()
     listeners.issuesUpdated.clear()
+    listeners.agentGroupsUpdated.clear()
   }
 }
 
@@ -330,7 +335,24 @@ const api = {
     improve: settle as unknown as AgentDeckApi['agents']['improve'],
     evaluate: settle as unknown as AgentDeckApi['agents']['evaluate'],
     importMd: settle as unknown as AgentDeckApi['agents']['importMd'],
-    exportMd: settle as unknown as AgentDeckApi['agents']['exportMd']
+    exportMd: settle as unknown as AgentDeckApi['agents']['exportMd'],
+    groupsList: () => settle(store.agentGroups.map((group) => ({ ...group }))),
+    groupsSave: (list: AgentGroup[]) => {
+      store.agentGroups = list.map((group) => ({ ...group }))
+      // 与主进程一致：保存分组后同步清理指向已删分组的 agent.groupId（成员保留），并广播最新分组
+      const validIds = new Set(store.agentGroups.map((group) => group.id))
+      store.agents = store.agents.map((agent) => {
+        if (!agent.groupId || validIds.has(agent.groupId)) return { ...agent }
+        const next = { ...agent }
+        delete next.groupId
+        return next
+      })
+      const snapshot = store.agentGroups.map((group) => ({ ...group }))
+      for (const listener of listeners.agentGroupsUpdated) listener(snapshot)
+      return settle(snapshot)
+    },
+    groupsNewId: () => settle(nextId('grp')),
+    onGroupsUpdated: (listener: AgentGroupsListener) => subscribe(listeners.agentGroupsUpdated, listener)
   },
   presets: {
     list: () => settle(store.presets.map((preset) => ({ ...preset }))),

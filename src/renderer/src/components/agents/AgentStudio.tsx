@@ -16,6 +16,7 @@ import {
   Unlock
 } from 'lucide-react'
 import type {
+  AgentGroup,
   AgentInfo,
   AgentModelCatalog,
   ApiPresetInfo,
@@ -45,6 +46,7 @@ export interface AgentStudioProps {
   original: AgentInfo | null
   isNew: boolean
   allAgents: AgentInfo[]
+  groups?: AgentGroup[]
   presets: ApiPresetInfo[]
   mcpServers?: McpMeta[]
   catalog: AgentModelCatalog | null
@@ -52,11 +54,13 @@ export interface AgentStudioProps {
   review?: WorkerReviewSummary
   activeWorkspaceDir: string
   canWriteAgents: boolean
+  canManageGroups?: boolean
   saving: boolean
   railTab: StudioRailTab
   revisionsVersion: number
   onRailTabChange: (tab: StudioRailTab) => void
   onChange: (patch: Partial<AgentInfo>) => void
+  onOpenGroupManager?: () => void
   onRefetchCatalog: () => void
   onBack: () => void
   onReset: () => void
@@ -74,6 +78,7 @@ export function AgentStudio({
   original,
   isNew,
   allAgents,
+  groups = [],
   presets,
   mcpServers = [],
   catalog,
@@ -81,11 +86,13 @@ export function AgentStudio({
   review,
   activeWorkspaceDir,
   canWriteAgents,
+  canManageGroups = false,
   saving,
   railTab,
   revisionsVersion,
   onRailTabChange,
   onChange,
+  onOpenGroupManager,
   onRefetchCatalog,
   onBack,
   onReset,
@@ -113,6 +120,8 @@ export function AgentStudio({
   const isSys = isSystemAgent(draft)
   const dirty = isAgentDirty(draft, original)
   const selectedPreset = draft.presetId ? presets.find((p) => p.id === draft.presetId) : undefined
+  const sortedGroups = [...groups].sort((a, b) => a.order - b.order || a.createdAt - b.createdAt)
+  const selectedGroup = !isSys && draft.groupId ? sortedGroups.find((g) => g.id === draft.groupId) : undefined
   const proto = draft.derivedFrom ? allAgents.find((p) => p.id === draft.derivedFrom) : undefined
   const promptText = draft.systemPrompt ?? ''
   const promptLines = promptText ? promptText.split('\n').length : 0
@@ -247,6 +256,43 @@ export function AgentStudio({
                   placeholder="如：擅长需求拆解、方案规划与并行统筹，把控整体交付质量"
                 />
               </label>
+
+              {!isSys && (
+                <div className="as-field">
+                  <span className="as-field-label">
+                    <span>自定义分组</span>
+                    <span className="as-field-hint">
+                      仅用于 Agent 管理页归类展示
+                      {onOpenGroupManager && (
+                        <>
+                          {' · '}
+                          <button
+                            type="button"
+                            className="as-link-btn"
+                            disabled={!canManageGroups}
+                            onClick={onOpenGroupManager}
+                          >
+                            管理分组
+                          </button>
+                        </>
+                      )}
+                    </span>
+                  </span>
+                  <select
+                    className="as-select"
+                    aria-label="自定义分组"
+                    value={selectedGroup ? selectedGroup.id : ''}
+                    onChange={(e) => onChange({ groupId: e.target.value || undefined })}
+                  >
+                    <option value="">未分组</option>
+                    {sortedGroups.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               <div className="as-field">
                 <span className="as-field-label">
@@ -696,7 +742,12 @@ export function AgentStudio({
 
           {/* 右侧：368px 常驻预览 & AI 辅助栏 */}
           <aside className="as-rail">
-            <AgentTopologyRail draft={draft} allAgents={allAgents} preset={selectedPreset} />
+            <AgentTopologyRail
+              draft={draft}
+              allAgents={allAgents}
+              preset={selectedPreset}
+              group={selectedGroup}
+            />
             {!isSys && (
               <div ref={assistRailRef}>
                 <ForgeAssistRail

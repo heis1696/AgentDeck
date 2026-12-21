@@ -128,6 +128,8 @@ const seedAgents = () => [
 ]
 
 let currentAgents = seedAgents()
+let currentGroups = []
+let groupSeq = 0
 const savedSnapshots = []
 let revisionCalls = 0
 let rollbackCalled = false
@@ -137,6 +139,19 @@ api.agents.save = async (list) => {
   savedSnapshots.push(list)
   currentAgents = list.map((a) => ({ ...a }))
   return currentAgents
+}
+api.agents.groupsList = async () => currentGroups.map((g) => ({ ...g }))
+api.agents.groupsNewId = async () => `grp_smoke_${++groupSeq}`
+api.agents.groupsSave = async (list) => {
+  currentGroups = list.map((g, idx) => ({ ...g, order: idx }))
+  const validIds = new Set(currentGroups.map((g) => g.id))
+  currentAgents = currentAgents.map((a) => {
+    if (!a.groupId || validIds.has(a.groupId)) return { ...a }
+    const next = { ...a }
+    delete next.groupId
+    return next
+  })
+  return currentGroups.map((g) => ({ ...g }))
 }
 api.agents.models = async () => ({ source: 'catalog', default: 'gemini-2.5-pro', models: ['gemini-2.5-pro', 'gemini-2.5-flash'] })
 api.agents.reviews = async () => ({
@@ -311,6 +326,84 @@ try {
   await click(host.querySelector('.confirm-dialog .btn.danger'))
   const leadAfterDelete = savedSnapshots.at(-1).find((a) => a.id === 'ag_lead')
   assert.deepEqual(leadAfterDelete.consultants, ['ag_worker'], '删除审码判官后级联清理了领队的 consultants 引用')
+
+  // 7. 自定义分组完整 UI 联调：创建/防重名/分组视图/快捷移组/平铺徽标/工作台切组/删组级联归入未分组
+  assert.equal(host.querySelector('.tm-group-bar'), null, '无分组时不渲染分组工具栏，保持简洁平铺')
+  const openGroupBtn = [...host.querySelectorAll('button')].find((b) => b.textContent.includes('自定义分组'))
+  assert(openGroupBtn, '无分组时在筛选条提供「自定义分组」入口')
+  await click(openGroupBtn)
+  assert(host.querySelector('.agm-dialog'), '打开自定义分组管理弹窗')
+
+  const groupNameInput = host.querySelector('.agm-dialog input[aria-label="新分组名称"]')
+  const createGroupBtn = [...host.querySelectorAll('.agm-dialog button')].find((b) => b.textContent.includes('创建分组'))
+  await fill(groupNameInput, '核心研发')
+  await click(createGroupBtn)
+  assert.equal(currentGroups.length, 1, '成功创建第 1 个自定义分组')
+
+  // 防重名校验（不区分大小写）
+  await fill(groupNameInput, '核心研发')
+  await click(createGroupBtn)
+  assert(host.querySelector('.agm-error')?.textContent.includes('同名分组'), '重名分组给出内联错误提示并拦截保存')
+  assert.equal(currentGroups.length, 1, '重名拦截不落盘')
+
+  await fill(groupNameInput, '质量保障')
+  await click(createGroupBtn)
+  assert.equal(currentGroups.length, 2, '成功创建第 2 个自定义分组')
+
+  const doneGroupBtn = [...host.querySelectorAll('.agm-dialog .dialog-footer button')].find((b) => b.textContent.trim() === '完成')
+  await click(doneGroupBtn)
+  assert.equal(host.querySelector('.agm-dialog'), null, '关闭分组管理弹窗')
+
+  // 有分组后自动展示分组快捷栏与折叠分组区块
+  assert(host.querySelector('.tm-group-bar'), '有分组后显示自定义分组快捷栏')
+  assert(host.querySelector('.tm-group-stack'), '默认进入分组折叠视图')
+  assert.equal(host.querySelectorAll('.tm-group-section').length, 3, '展示 2 个自定义分组（空组保留拖放槽）+ 1 个未分组区块')
+
+  // 通过卡片快捷移组菜单把 Antigravity 移入「核心研发」
+  const leadCardForMove = [...host.querySelectorAll('.tm-section:first-of-type .tm-card')].find((c) => c.querySelector('.tm-name')?.textContent === 'Antigravity')
+  const moveTrigger = leadCardForMove.querySelector('button[aria-label*="移动到分组"], button[title="移动到分组"]')
+  assert(moveTrigger, '执行 Agent 卡片显示快捷移组按钮')
+  await click(moveTrigger)
+  const moveToCore = [...host.querySelectorAll('.tm-move-item')].find((b) => b.textContent.includes('核心研发'))
+  assert(moveToCore, '快捷移组菜单列出目标分组')
+  await click(moveToCore)
+  const coreGroupId = currentGroups.find((g) => g.name === '核心研发').id
+  const qaGroupId = currentGroups.find((g) => g.name === '质量保障').id
+  assert.equal(currentAgents.find((a) => a.id === 'ag_lead')?.groupId, coreGroupId, '快捷移组正确落盘 groupId')
+
+  // 切换到平铺视图：验证展示分组归属徽标
+  const flatBtn = [...host.querySelectorAll('.tm-view-btn')].find((b) => b.textContent.includes('平铺'))
+  await click(flatBtn)
+  assert.equal(host.querySelector('.tm-group-stack'), null, '切到平铺视图后隐藏分组折叠区块')
+  const leadCardFlat = [...host.querySelectorAll('.tm-section:first-of-type .tm-card')].find((c) => c.querySelector('.tm-name')?.textContent === 'Antigravity')
+  assert(leadCardFlat.querySelector('.tm-group-badge')?.textContent.includes('核心研发'), '平铺视图卡片展示所属分组徽标')
+
+  // 进入 AgentStudio 修改分组到「质量保障」并验证右侧名片实时预览同步更新
+  await click(leadCardFlat)
+  const groupSelect = host.querySelector('select[aria-label="自定义分组"]')
+  assert(groupSelect, 'AgentStudio 01 卡中展示自定义分组下拉框')
+  assert.equal(host.querySelectorAll('.as-card').length, 4, '保持 4 张结构化设计卡不增卡')
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value').set.call(groupSelect, qaGroupId)
+    groupSelect.dispatchEvent(new window.Event('change', { bubbles: true }))
+    await sleep(10)
+  })
+  assert(host.querySelector('.as-preview-id .tm-group-badge')?.textContent.includes('质量保障'), '右侧名片实时预览同步显示新分组徽标')
+  await click(host.querySelector('.as-topbar-actions .primary'))
+  assert.equal(currentAgents.find((a) => a.id === 'ag_lead')?.groupId, qaGroupId, 'AgentStudio 保存后透传新 groupId')
+
+  // 切回分组视图并删除「质量保障」分组：二次确认提示成员数，删除后成员保留且归入未分组
+  const groupedBtn = [...host.querySelectorAll('.tm-view-btn')].find((b) => b.textContent.includes('分组'))
+  await click(groupedBtn)
+  const manageBtn = [...host.querySelectorAll('.tm-group-bar button')].find((b) => b.textContent.includes('管理分组'))
+  await click(manageBtn)
+  const deleteQaBtn = host.querySelector('button[aria-label="删除分组 质量保障"]')
+  assert(deleteQaBtn, '分组管理器展示删除分组按钮')
+  await click(deleteQaBtn)
+  assert(host.querySelector('.confirm-dialog')?.textContent.includes('1 个 Agent'), '删组确认弹窗明确提示受影响成员数并告知不删成员')
+  await click(host.querySelector('.confirm-dialog .btn.danger'))
+  assert.equal(currentGroups.length, 1, '已删除目标分组')
+  assert.equal(currentAgents.find((a) => a.id === 'ag_lead')?.groupId, undefined, '删组后原成员保留且自动清空 groupId 归入未分组')
 
   console.log('AGENT STUDIO UI SMOKE PASSED')
 } finally {

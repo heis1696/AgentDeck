@@ -192,6 +192,18 @@ export interface AgentInfo {
   mutedPrototypes?: string[]
   /** 按需会话级挂载的 MCP 服务器名称列表 */
   attachedMcpServers?: string[]
+  /** 所属自定义分组 ID（仅执行 Agent 可选；未设或指向已删分组时自动归入「未分组」） */
+  groupId?: string
+}
+
+/** Agent 自定义分组（文件夹式单选）：执行 Agent 可选归属 1 组，未指定归入「未分组」；系统内置引擎不参与 */
+export interface AgentGroup {
+  id: string
+  name: string
+  color: string
+  description?: string
+  order: number
+  createdAt: number
 }
 
 export interface AgentModelCatalog {
@@ -785,6 +797,14 @@ export interface AgentDeckApi {
     toggleLock?: (agentId: string, locked: boolean) => Promise<{ ok: boolean; agents?: AgentInfo[]; error?: string }>
     /** 恢复或停用领队名下的通用原型 */
     togglePrototype?: (leaderId: string, prototypeId: string, active: boolean) => Promise<{ ok: boolean; agents?: AgentInfo[]; error?: string }>
+    /** 自定义分组：列表（Optional for compatibility with an older preload during renderer hot updates.） */
+    groupsList?: () => Promise<AgentGroup[]>
+    /** 自定义分组：整体保存（返回规范化后的列表；失效 groupId 引用已级联清理） */
+    groupsSave?: (list: AgentGroup[]) => Promise<AgentGroup[]>
+    /** 自定义分组：生成新分组 id */
+    groupsNewId?: () => Promise<string>
+    /** 订阅自定义分组变更（保存/级联清理后广播） */
+    onGroupsUpdated?: (cb: (groups: AgentGroup[]) => void) => () => void
   }
   triage?: {
     assess: (input: TriageAssessInput) => Promise<TriageAssessResult>

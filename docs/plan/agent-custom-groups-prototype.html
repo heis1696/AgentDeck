@@ -1,0 +1,1214 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>AgentDeck 视觉基准原型 · Agent 管理自定义分组</title>
+<style>
+  /* ==========================================================================
+     AgentDeck 视觉基准原型 · Agent 自定义分组
+     严格对齐 src/renderer/src/tokens.css 令牌体系。
+     实现组件 CSS 时严禁硬编码色值与裸 px 字号，必须全部引用对应 CSS 变量！
+     ========================================================================== */
+  :root,
+  [data-theme="dark"] {
+    color-scheme: dark;
+    --app-shell: #070709;
+    --bg: #0b0b0e;
+    --bg-raised: #111115;
+    --bg-hover: #1b1b22;
+    --bg-inset: #09090c;
+    --bg-selected: #1d2030;
+    --bg-overlay: #16161b;
+
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.155);
+    --border-subtle: rgba(255, 255, 255, 0.048);
+
+    --text: #f3f4f7;
+    --text-dim: #9ca3b3;
+    --text-faint: #6b7282;
+
+    --accent: #748ffc;
+    --accent-ink: #070b1d;
+    --accent-soft: rgba(116, 143, 252, 0.15);
+    --nav-active-border: rgba(116, 143, 252, 0.28);
+    --cta-bg: linear-gradient(180deg, #5c72f5 0%, #4a5ee6 100%);
+    --cta-ink: #ffffff;
+    --cta-border: rgba(255, 255, 255, 0.16);
+
+    --status-done: #34d399;
+    --status-done-bg: rgba(52, 211, 153, 0.13);
+    --status-done-fg: #6ee7b7;
+    --status-queued: #f59e0b;
+    --status-queued-bg: rgba(245, 158, 11, 0.14);
+    --status-queued-fg: #fcd34d;
+    --status-failed: #f87171;
+    --status-failed-bg: rgba(248, 113, 113, 0.15);
+
+    --consult-soft: rgba(56, 189, 248, 0.14);
+    --consult-border: rgba(56, 189, 248, 0.32);
+    --consult-fg: #7dd3fc;
+
+    --tint-indigo-bg: rgba(128, 152, 255, 0.18);
+    --tint-indigo-fg: #9bb0ff;
+    --tint-teal-bg: rgba(45, 212, 191, 0.18);
+    --tint-teal-fg: #5eead4;
+    --tint-violet-bg: rgba(167, 139, 250, 0.18);
+    --tint-violet-fg: #c4b5fd;
+
+    --card-bg: linear-gradient(180deg, rgba(22, 22, 27, 0.98) 0%, rgba(17, 17, 21, 0.98) 100%);
+    --leader-card-bg: radial-gradient(ellipse 65% 90% at 0% 0%, rgba(116, 143, 252, 0.09), transparent 68%), linear-gradient(180deg, #16161b 0%, #111115 100%);
+    --card-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 2px 10px rgba(0, 0, 0, 0.28);
+    --card-shadow-hover: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 8px 22px rgba(0, 0, 0, 0.38), 0 0 0 1px rgba(116, 143, 252, 0.22);
+    --seg-active-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 2px 6px rgba(0, 0, 0, 0.34);
+    --menu-shadow: 0 20px 48px rgba(0, 0, 0, 0.56), 0 4px 12px rgba(0, 0, 0, 0.34);
+    --shadow-pop: 0 28px 68px rgba(0, 0, 0, 0.62), 0 6px 18px rgba(0, 0, 0, 0.38);
+    --focus-halo: 0 0 0 2px rgba(116, 143, 252, 0.35);
+    --scrim: rgba(4, 6, 14, 0.72);
+    --avatar-ink: #ffffff;
+
+    --radius-xs: 5px;
+    --radius-sm: 7px;
+    --radius-md: 10px;
+    --radius-lg: 12px;
+    --radius-pill: 999px;
+
+    --space-1: 4px;
+    --space-2: 8px;
+    --space-3: 12px;
+    --space-4: 16px;
+    --space-5: 20px;
+    --space-6: 24px;
+
+    --ui-font-size: 14px;
+    --text-micro: calc(var(--ui-font-size) - 3px);
+    --text-caption: calc(var(--ui-font-size) - 2px);
+    --text-label: calc(var(--ui-font-size) - 1px);
+    --text-body: var(--ui-font-size);
+    --text-title-sm: calc(var(--ui-font-size) + 2px);
+    --text-page-title: calc(var(--ui-font-size) + 6px);
+    --font-ui: 'Segoe UI', 'Microsoft YaHei UI', system-ui, sans-serif;
+    --font-mono: 'Cascadia Code', Consolas, monospace;
+  }
+
+  [data-theme="light"] {
+    color-scheme: light;
+    --app-shell: #efefe9;
+    --bg: #fafaf7;
+    --bg-raised: #ffffff;
+    --bg-hover: #f0f0ea;
+    --bg-inset: #f2f2ed;
+    --bg-selected: #ebeef9;
+    --bg-overlay: #ffffff;
+
+    --border: rgba(22, 22, 26, 0.09);
+    --border-strong: rgba(22, 22, 26, 0.18);
+    --border-subtle: rgba(22, 22, 26, 0.05);
+
+    --text: #16161a;
+    --text-dim: #52535e;
+    --text-faint: #7d7f8b;
+
+    --accent: #4c62e8;
+    --accent-ink: #ffffff;
+    --accent-soft: rgba(67, 83, 229, 0.11);
+    --nav-active-border: rgba(67, 83, 229, 0.28);
+    --cta-bg: linear-gradient(180deg, #4b5ef0 0%, #3d4fe0 100%);
+    --cta-ink: #ffffff;
+    --cta-border: rgba(255, 255, 255, 0.16);
+
+    --status-done: #10b981;
+    --status-done-bg: rgba(16, 185, 129, 0.12);
+    --status-done-fg: #047857;
+    --status-queued: #d97706;
+    --status-queued-bg: rgba(217, 119, 6, 0.12);
+    --status-queued-fg: #b45309;
+    --status-failed: #dc2626;
+    --status-failed-bg: rgba(220, 38, 38, 0.12);
+
+    --consult-soft: rgba(14, 165, 233, 0.11);
+    --consult-border: rgba(14, 165, 233, 0.28);
+    --consult-fg: #0369a1;
+
+    --tint-indigo-bg: rgba(76, 98, 232, 0.12);
+    --tint-indigo-fg: #3b4fd6;
+    --tint-teal-bg: rgba(13, 148, 136, 0.12);
+    --tint-teal-fg: #0f766e;
+    --tint-violet-bg: rgba(124, 58, 237, 0.12);
+    --tint-violet-fg: #6d28d9;
+
+    --card-bg: #ffffff;
+    --leader-card-bg: radial-gradient(ellipse 65% 90% at 0% 0%, rgba(76, 98, 232, 0.08), transparent 68%), #ffffff;
+    --card-shadow: 0 1px 2px rgba(20, 20, 30, 0.05), 0 4px 12px rgba(20, 20, 30, 0.04);
+    --card-shadow-hover: 0 6px 18px rgba(20, 20, 30, 0.09), 0 0 0 1px rgba(76, 98, 232, 0.22);
+    --seg-active-shadow: 0 1px 3px rgba(20, 20, 30, 0.12);
+    --menu-shadow: 0 14px 34px rgba(20, 20, 30, 0.14), 0 3px 10px rgba(20, 20, 30, 0.08);
+    --shadow-pop: 0 22px 54px rgba(20, 20, 30, 0.22), 0 6px 18px rgba(20, 20, 30, 0.1);
+    --focus-halo: 0 0 0 2px rgba(76, 98, 232, 0.25);
+    --scrim: rgba(15, 18, 28, 0.45);
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: var(--font-ui);
+    font-size: var(--text-body);
+    color: var(--text);
+    background: var(--app-shell);
+    line-height: 1.5;
+  }
+
+  /* 顶部原型演示栏 */
+  .proto-banner {
+    position: sticky;
+    top: 0;
+    z-index: 60;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 10px 24px;
+    background: var(--bg-raised);
+    border-bottom: 1px solid var(--border-strong);
+  }
+  .proto-banner-left { display: flex; align-items: center; gap: 10px; }
+  .proto-tag {
+    padding: 2px 8px;
+    border-radius: var(--radius-pill);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: var(--text-micro);
+    font-weight: 600;
+  }
+  .proto-title { font-size: var(--text-label); font-weight: 700; }
+  .proto-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  .shell {
+    max-width: 1280px;
+    margin: 24px auto 64px;
+    padding: 0 24px;
+  }
+  .stage-card {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 22px 26px 28px;
+    margin-bottom: 28px;
+  }
+  .stage-caption {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 16px;
+    padding-bottom: 12px;
+    border-bottom: 1px dashed var(--border);
+  }
+  .stage-caption h2 {
+    margin: 0;
+    font-size: var(--text-title-sm);
+    font-weight: 700;
+  }
+  .stage-caption span {
+    font-size: var(--text-caption);
+    color: var(--text-faint);
+  }
+
+  /* 通用按钮 */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 11px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-raised);
+    color: var(--text-dim);
+    font-size: var(--text-caption);
+    font-weight: 500;
+    cursor: pointer;
+    transition: background .14s, color .14s, border-color .14s;
+  }
+  .btn:hover { background: var(--bg-hover); color: var(--text); border-color: var(--border-strong); }
+  .btn.primary { background: var(--cta-bg); color: var(--cta-ink); border-color: var(--cta-border); font-weight: 600; }
+  .btn.sm { height: 26px; padding: 0 9px; font-size: var(--text-micro); }
+  .btn.danger:hover { background: var(--status-failed-bg); color: var(--status-failed); border-color: transparent; }
+
+  /* 既有导航栏 / 筛选条 */
+  .tm-nav-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-4);
+    padding-bottom: var(--space-3);
+    margin-bottom: var(--space-4);
+    border-bottom: 1px solid var(--border);
+  }
+  .tm-seg-tabs {
+    display: inline-flex;
+    gap: 4px;
+    padding: 3px;
+    background: var(--bg-inset);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+  }
+  .tm-seg-tab {
+    border: 0;
+    background: transparent;
+    color: var(--text-dim);
+    padding: 6px 14px;
+    border-radius: var(--radius-sm);
+    font-size: var(--text-label);
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    cursor: pointer;
+  }
+  .tm-seg-tab.is-active {
+    background: var(--bg-raised);
+    color: var(--text);
+    font-weight: 600;
+    box-shadow: var(--seg-active-shadow);
+  }
+  .tm-seg-count {
+    padding: 1px 6px;
+    border-radius: var(--radius-pill);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-family: var(--font-mono);
+    font-size: var(--text-micro);
+  }
+
+  .tm-filter-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    margin-bottom: var(--space-3);
+    flex-wrap: wrap;
+  }
+  .tm-filter-pills { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .tm-filter-pill {
+    border: 1px solid var(--border);
+    background: var(--bg-raised);
+    color: var(--text-dim);
+    padding: 5px 11px;
+    border-radius: var(--radius-pill);
+    font-size: var(--text-caption);
+    cursor: pointer;
+  }
+  .tm-filter-pill.is-active {
+    background: var(--accent-soft);
+    border-color: var(--nav-active-border);
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .tm-filter-right { display: flex; align-items: center; gap: var(--space-2); }
+  .tm-search {
+    height: 32px;
+    width: 220px;
+    padding: 0 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-inset);
+    color: var(--text);
+    font-size: var(--text-caption);
+  }
+
+  /* ==========================================================================
+     新增 1：自定义分组工具栏（.tm-group-bar）
+     视觉原则：紧凑单行（必要时折行），与上方筛选条保持 12px 节奏，底色用 bg-inset/border-subtle 做轻层区分
+     ========================================================================== */
+  .tm-group-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    flex-wrap: wrap;
+    padding: 8px 12px;
+    margin-bottom: var(--space-4);
+    border-radius: var(--radius-md);
+    background: var(--bg-inset);
+    border: 1px solid var(--border);
+  }
+  .tm-group-chips {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+    flex: 1;
+  }
+  .tm-group-bar-label {
+    font-size: var(--text-micro);
+    font-weight: 600;
+    color: var(--text-faint);
+    margin-right: 4px;
+    white-space: nowrap;
+  }
+  .tm-group-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--border);
+    background: var(--bg-raised);
+    color: var(--text-dim);
+    font-size: var(--text-caption);
+    font-weight: 500;
+    cursor: pointer;
+    transition: border-color .14s, background .14s, color .14s, box-shadow .14s;
+  }
+  .tm-group-chip:hover {
+    border-color: var(--border-strong);
+    color: var(--text);
+  }
+  .tm-group-chip.is-active {
+    background: var(--accent-soft);
+    border-color: var(--nav-active-border);
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .tm-group-chip.is-drop-target {
+    border-color: var(--accent);
+    border-style: dashed;
+    background: var(--accent-soft);
+    color: var(--accent);
+    box-shadow: var(--focus-halo);
+  }
+  .tm-group-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: var(--radius-pill);
+    flex: none;
+  }
+  .tm-group-dot.is-ungrouped {
+    background: transparent;
+    border: 1.5px dashed var(--text-faint);
+  }
+  .tm-group-chip-count {
+    font-family: var(--font-mono);
+    font-size: var(--text-micro);
+    color: var(--text-faint);
+    font-variant-numeric: tabular-nums;
+  }
+  .tm-group-chip.is-active .tm-group-chip-count { color: var(--accent); }
+
+  .tm-group-bar-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+  }
+  .tm-view-toggle {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    gap: 2px;
+  }
+  .tm-view-btn {
+    border: 0;
+    background: transparent;
+    color: var(--text-faint);
+    padding: 3px 8px;
+    border-radius: var(--radius-xs);
+    font-size: var(--text-micro);
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .tm-view-btn:hover { color: var(--text); }
+  .tm-view-btn.is-active {
+    background: var(--bg-raised);
+    color: var(--text);
+    font-weight: 600;
+    box-shadow: var(--seg-active-shadow);
+  }
+
+  /* ==========================================================================
+     新增 2：分组折叠区块（.tm-group-stack / .tm-group-section）
+     ========================================================================== */
+  .tm-group-stack {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-4);
+  }
+  .tm-group-section {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--bg-inset);
+    overflow: hidden;
+    transition: border-color .16s, box-shadow .16s, background .16s;
+  }
+  .tm-group-section.is-drop-target {
+    border-color: var(--accent);
+    border-style: dashed;
+    background: color-mix(in srgb, var(--accent-soft) 40%, var(--bg-inset));
+    box-shadow: var(--focus-halo);
+  }
+  .tm-group-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    padding: 10px 14px;
+    background: var(--bg-raised);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .tm-group-section.is-collapsed .tm-group-head {
+    border-bottom-color: transparent;
+  }
+  .tm-group-toggle {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+    flex: 1;
+    border: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--text);
+    text-align: left;
+    cursor: pointer;
+  }
+  .tm-group-chevron {
+    color: var(--text-faint);
+    font-size: var(--text-caption);
+    transition: transform .16s;
+    flex: none;
+  }
+  .tm-group-section.is-collapsed .tm-group-chevron {
+    transform: rotate(-90deg);
+  }
+  .tm-group-accent-bar {
+    width: 4px;
+    height: 16px;
+    border-radius: var(--radius-pill);
+    flex: none;
+  }
+  .tm-group-accent-bar.is-ungrouped {
+    background: var(--border-strong);
+  }
+  .tm-group-title {
+    font-size: var(--text-label);
+    font-weight: 700;
+    color: var(--text);
+    white-space: nowrap;
+  }
+  .tm-group-count {
+    padding: 1px 7px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-hover);
+    color: var(--text-dim);
+    font-family: var(--font-mono);
+    font-size: var(--text-micro);
+    font-variant-numeric: tabular-nums;
+    flex: none;
+  }
+  .tm-group-desc {
+    font-size: var(--text-caption);
+    color: var(--text-faint);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
+  .tm-group-head-acts {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex: none;
+  }
+  .tm-group-body {
+    padding: 14px;
+  }
+  .tm-group-section.is-collapsed .tm-group-body {
+    display: none;
+  }
+  .tm-group-empty {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 14px 16px;
+    border: 1px dashed var(--border-strong);
+    border-radius: var(--radius-md);
+    background: var(--bg);
+    color: var(--text-faint);
+    font-size: var(--text-caption);
+  }
+
+  /* 卡片与网格 */
+  .tm-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+    gap: 14px;
+  }
+  .tm-card {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 14px 16px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    background: var(--card-bg);
+    box-shadow: var(--card-shadow);
+    cursor: pointer;
+    transition: border-color .15s, box-shadow .15s, transform .14s;
+  }
+  .tm-card.is-leader {
+    border-color: var(--nav-active-border);
+    background: var(--leader-card-bg);
+  }
+  .tm-card:hover {
+    border-color: color-mix(in srgb, var(--accent) 46%, var(--border));
+    box-shadow: var(--card-shadow-hover);
+    transform: translateY(-1px);
+  }
+  .tm-card.is-dragging {
+    opacity: 0.48;
+  }
+  .tm-card-top { display: flex; align-items: center; gap: 11px; }
+  .agent-avatar {
+    width: 38px;
+    height: 38px;
+    border-radius: var(--radius-md);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--avatar-ink);
+    font-size: var(--text-title-sm);
+    font-weight: 700;
+    flex: none;
+  }
+  .tm-id { min-width: 0; flex: 1; }
+  .tm-name-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .tm-name { font-weight: 700; font-size: var(--text-body); }
+  .tm-role-tag {
+    padding: 1px 7px;
+    border-radius: var(--radius-pill);
+    font-size: var(--text-micro);
+    font-weight: 600;
+  }
+  .tm-role-tag.is-lead { background: var(--tint-indigo-bg); color: var(--tint-indigo-fg); }
+  .tm-role-tag.is-proto { background: var(--bg-hover); color: var(--text-dim); }
+  .tm-role-tag.is-specialist { background: var(--consult-soft); color: var(--consult-fg); }
+  .tm-role { font-size: var(--text-caption); color: var(--text-faint); }
+
+  /* 新增 3：卡片分组归属徽标（平铺视图展示）与移组弹层 */
+  .tm-group-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 1px 7px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--border);
+    background: var(--bg-inset);
+    color: var(--text-dim);
+    font-size: var(--text-micro);
+    font-weight: 500;
+    max-width: 120px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .tm-acts { display: flex; align-items: center; gap: 2px; margin-left: auto; position: relative; }
+  .tm-act {
+    width: 28px;
+    height: 28px;
+    border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-faint);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+  .tm-act:hover, .tm-act.is-open {
+    background: var(--bg-hover);
+    color: var(--text);
+    border-color: var(--border);
+  }
+  .tm-engine-strip {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 6px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-inset);
+    border: 1px solid var(--border-subtle);
+    font-size: var(--text-micro);
+    color: var(--text-dim);
+  }
+  .tm-engine-strip strong { color: var(--text); }
+
+  /* 移组浮层菜单（.tm-move-menu） */
+  .tm-move-menu {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 40;
+    width: 214px;
+    padding: 6px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-overlay);
+    box-shadow: var(--menu-shadow);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .tm-move-menu-title {
+    padding: 4px 8px 6px;
+    font-size: var(--text-micro);
+    font-weight: 600;
+    color: var(--text-faint);
+    border-bottom: 1px solid var(--border-subtle);
+    margin-bottom: 2px;
+  }
+  .tm-move-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    width: 100%;
+    padding: 6px 8px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-dim);
+    font-size: var(--text-caption);
+    cursor: pointer;
+    text-align: left;
+  }
+  .tm-move-item:hover { background: var(--bg-hover); color: var(--text); }
+  .tm-move-item.is-selected { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .tm-move-item-left { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
+  .tm-move-item-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tm-move-divider { height: 1px; background: var(--border-subtle); margin: 4px 2px; }
+
+  /* ==========================================================================
+     新增 4：分组管理弹窗（.agm-dialog）
+     ========================================================================== */
+  .agm-demo-wrap {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 380px);
+    gap: 20px;
+    align-items: start;
+  }
+  .dialog-panel {
+    background: var(--bg-raised);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-lg);
+    padding: 20px;
+    box-shadow: var(--shadow-pop);
+  }
+  .agm-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  .agm-head h3 { margin: 0; font-size: var(--text-title-sm); }
+  .agm-create-box {
+    padding: 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-inset);
+    border: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-bottom: 16px;
+  }
+  .agm-create-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .agm-input {
+    flex: 1;
+    min-width: 160px;
+    height: 32px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-raised);
+    color: var(--text);
+    font-size: var(--text-caption);
+    outline: none;
+  }
+  .agm-input:focus { border-color: var(--accent); box-shadow: var(--focus-halo); }
+  .agm-swatches { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .agm-swatch {
+    width: 20px;
+    height: 20px;
+    border-radius: var(--radius-pill);
+    border: 2px solid transparent;
+    cursor: pointer;
+    padding: 0;
+  }
+  .agm-swatch.is-active {
+    box-shadow: 0 0 0 2px var(--bg-raised), 0 0 0 4px var(--accent);
+  }
+  .agm-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .agm-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border);
+    background: var(--bg);
+  }
+  .agm-row-main {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+    flex: 1;
+  }
+  .agm-row-text { min-width: 0; flex: 1; }
+  .agm-row-name { font-size: var(--text-label); font-weight: 600; display: flex; align-items: center; gap: 6px; }
+  .agm-row-desc { font-size: var(--text-micro); color: var(--text-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .agm-row-acts { display: flex; align-items: center; gap: 4px; flex: none; }
+
+  /* AgentStudio 卡片预览 */
+  .studio-card {
+    background: var(--card-bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 18px;
+  }
+  .as-field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+  .as-field-label { font-size: var(--text-caption); color: var(--text-dim); font-weight: 600; display: flex; justify-content: space-between; }
+  .as-select {
+    height: 34px;
+    padding: 0 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-inset);
+    color: var(--text);
+    font-size: var(--text-caption);
+  }
+
+  @media (max-width: 860px) {
+    .agm-demo-wrap { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+  <div class="proto-banner">
+    <div class="proto-banner-left">
+      <span class="proto-tag">视觉基准原型</span>
+      <span class="proto-title">AgentDeck · Agent 管理自定义分组（单分组折叠 + 平铺切换 + 拖拽改组）</span>
+    </div>
+    <div class="proto-controls">
+      <button class="btn sm" id="themeBtn" type="button">切换浅色/暗色主题</button>
+      <button class="btn sm" id="viewBtn" type="button">切换分组/平铺视图</button>
+    </div>
+  </div>
+
+  <div class="shell">
+    <!-- 场景 1 & 2：团队编制 · 自定义分组栏 + 分组折叠区块 / 平铺视图 -->
+    <section class="stage-card">
+      <div class="stage-caption">
+        <h2>场景 1 · 「团队编制」分组工具栏、可折叠分组区块与拖拽改组</h2>
+        <span>无分组时自动隐藏分组区块、仅保留轻量「管理分组」入口；有分组时默认分组折叠展示</span>
+      </div>
+
+      <div class="tm-nav-bar">
+        <div class="tm-seg-tabs">
+          <button class="tm-seg-tab is-active" type="button">团队编制 <span class="tm-seg-count">5</span></button>
+          <button class="tm-seg-tab" type="button">系统引擎 <span class="tm-seg-count">3</span></button>
+          <button class="tm-seg-tab" type="button">API 预设 <span class="tm-seg-count">2</span></button>
+        </div>
+        <span style="font-size: var(--text-caption); color: var(--text-faint);">点击任意卡片进入全页「Agent 设计工作台」编辑</span>
+      </div>
+
+      <div class="tm-filter-bar">
+        <div class="tm-filter-pills">
+          <button class="tm-filter-pill is-active" type="button">全部 (5)</button>
+          <button class="tm-filter-pill" type="button">⚡ 领队 (2)</button>
+          <button class="tm-filter-pill" type="button">💬 已配咨询 (2)</button>
+          <button class="tm-filter-pill" type="button">只读专员 (1)</button>
+          <button class="tm-filter-pill" type="button">派生分身 (1)</button>
+        </div>
+        <div class="tm-filter-right">
+          <input class="tm-search" placeholder="搜索名称、角色、模型、后端…" />
+        </div>
+      </div>
+
+      <!-- 自定义分组快捷栏 -->
+      <div class="tm-group-bar">
+        <div class="tm-group-chips">
+          <span class="tm-group-bar-label">分组</span>
+          <button class="tm-group-chip is-active" type="button">
+            <span>全部分组</span>
+            <span class="tm-group-chip-count">5</span>
+          </button>
+          <button class="tm-group-chip" type="button">
+            <span class="tm-group-dot" style="background:#5c72f5;"></span>
+            <span>核心研发组</span>
+            <span class="tm-group-chip-count">2</span>
+          </button>
+          <button class="tm-group-chip" type="button">
+            <span class="tm-group-dot" style="background:#10b981;"></span>
+            <span>质量与审码</span>
+            <span class="tm-group-chip-count">1</span>
+          </button>
+          <button class="tm-group-chip is-drop-target" type="button" title="拖拽悬停示意">
+            <span class="tm-group-dot" style="background:#f59e0b;"></span>
+            <span>实验探索（拖放高亮态）</span>
+            <span class="tm-group-chip-count">0</span>
+          </button>
+          <button class="tm-group-chip" type="button">
+            <span class="tm-group-dot is-ungrouped"></span>
+            <span>未分组</span>
+            <span class="tm-group-chip-count">2</span>
+          </button>
+        </div>
+
+        <div class="tm-group-bar-actions">
+          <div class="tm-view-toggle" role="group" aria-label="视图切换">
+            <button class="tm-view-btn is-active" id="modeGroupedBtn" type="button">▤ 分组</button>
+            <button class="tm-view-btn" id="modeFlatBtn" type="button">⊞ 平铺</button>
+          </div>
+          <button class="btn sm" id="collapseAllBtn" type="button">全部折叠</button>
+          <button class="btn sm" type="button">⚙ 管理分组</button>
+        </div>
+      </div>
+
+      <!-- 分组折叠视图 -->
+      <div class="tm-group-stack" id="groupedView">
+        <!-- 分组 1：核心研发组 -->
+        <div class="tm-group-section" data-group-section>
+          <div class="tm-group-head">
+            <button class="tm-group-toggle" type="button" onclick="this.closest('.tm-group-section').classList.toggle('is-collapsed')">
+              <span class="tm-group-chevron">▾</span>
+              <span class="tm-group-accent-bar" style="background:#5c72f5;"></span>
+              <span class="tm-group-title">核心研发组</span>
+              <span class="tm-group-count">2</span>
+              <span class="tm-group-desc">主力架构拆解与前后端核心功能开发</span>
+            </button>
+            <div class="tm-group-head-acts">
+              <button class="btn sm" type="button">＋ 新建到此组</button>
+              <button class="tm-act" type="button" title="编辑分组">✎</button>
+            </div>
+          </div>
+          <div class="tm-group-body">
+            <div class="tm-grid">
+              <div class="tm-card is-leader" draggable="true">
+                <div class="tm-card-top">
+                  <div class="agent-avatar" style="background:#5c72f5;">N</div>
+                  <div class="tm-id">
+                    <div class="tm-name-row">
+                      <span class="tm-name">N基米</span>
+                      <span class="tm-role-tag is-lead">⚡ 领队</span>
+                    </div>
+                    <div class="tm-role">开发领队 · 架构统筹与拆解</div>
+                  </div>
+                  <div class="tm-acts">
+                    <button class="tm-act is-open" id="moveMenuTrigger" type="button" title="移动到分组">⇄</button>
+                    <button class="tm-act" type="button" title="编辑">✎</button>
+                    <div class="tm-move-menu" id="demoMoveMenu">
+                      <div class="tm-move-menu-title">移动到自定义分组</div>
+                      <button class="tm-move-item is-selected" type="button">
+                        <span class="tm-move-item-left"><span class="tm-group-dot" style="background:#5c72f5;"></span><span class="tm-move-item-name">核心研发组</span></span>
+                        <span>✓</span>
+                      </button>
+                      <button class="tm-move-item" type="button">
+                        <span class="tm-move-item-left"><span class="tm-group-dot" style="background:#10b981;"></span><span class="tm-move-item-name">质量与审码</span></span>
+                      </button>
+                      <button class="tm-move-item" type="button">
+                        <span class="tm-move-item-left"><span class="tm-group-dot" style="background:#f59e0b;"></span><span class="tm-move-item-name">实验探索</span></span>
+                      </button>
+                      <div class="tm-move-divider"></div>
+                      <button class="tm-move-item" type="button">
+                        <span class="tm-move-item-left"><span class="tm-group-dot is-ungrouped"></span><span class="tm-move-item-name">移出分组（未分组）</span></span>
+                      </button>
+                      <button class="tm-move-item" type="button">
+                        <span class="tm-move-item-left"><span>＋ 新建或管理分组…</span></span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <div class="tm-engine-strip">
+                  <span>平台 <strong>agy</strong></span><span>·</span><span>gemini-neon</span><span>·</span><span>思考 <strong>超高</strong></span>
+                </div>
+              </div>
+
+              <div class="tm-card" draggable="true">
+                <div class="tm-card-top">
+                  <div class="agent-avatar" style="background:#0ea5e9;">Z</div>
+                  <div class="tm-id">
+                    <div class="tm-name-row">
+                      <span class="tm-name">ZCode-flash</span>
+                      <span class="tm-role-tag is-proto">通用原型</span>
+                    </div>
+                    <div class="tm-role">快速编程工程师</div>
+                  </div>
+                  <div class="tm-acts">
+                    <button class="tm-act" type="button" title="移动到分组">⇄</button>
+                    <button class="tm-act" type="button" title="编辑">✎</button>
+                  </div>
+                </div>
+                <div class="tm-engine-strip">
+                  <span>平台 <strong>zcode</strong></span><span>·</span><span>平台默认</span><span>·</span><span>思考 <strong>默认</strong></span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 分组 2：空分组拖拽槽示意 -->
+        <div class="tm-group-section is-drop-target" data-group-section>
+          <div class="tm-group-head">
+            <button class="tm-group-toggle" type="button" onclick="this.closest('.tm-group-section').classList.toggle('is-collapsed')">
+              <span class="tm-group-chevron">▾</span>
+              <span class="tm-group-accent-bar" style="background:#f59e0b;"></span>
+              <span class="tm-group-title">实验探索</span>
+              <span class="tm-group-count">0</span>
+              <span class="tm-group-desc">空分组与拖放目标高亮示意</span>
+            </button>
+            <div class="tm-group-head-acts">
+              <button class="btn sm" type="button">＋ 新建到此组</button>
+              <button class="tm-act" type="button" title="编辑分组">✎</button>
+            </div>
+          </div>
+          <div class="tm-group-body">
+            <div class="tm-group-empty">
+              <span>暂无 Agent — 将任意 Agent 卡片拖到此处，或通过卡片「移动分组」按钮归入。</span>
+              <button class="btn sm" type="button">＋ 新建 Agent</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 未分组 -->
+        <div class="tm-group-section" data-group-section>
+          <div class="tm-group-head">
+            <button class="tm-group-toggle" type="button" onclick="this.closest('.tm-group-section').classList.toggle('is-collapsed')">
+              <span class="tm-group-chevron">▾</span>
+              <span class="tm-group-accent-bar is-ungrouped"></span>
+              <span class="tm-group-title">未分组</span>
+              <span class="tm-group-count">2</span>
+              <span class="tm-group-desc">尚未归入自定义分组的执行 Agent</span>
+            </button>
+          </div>
+          <div class="tm-group-body">
+            <div class="tm-grid">
+              <div class="tm-card" draggable="true">
+                <div class="tm-card-top">
+                  <div class="agent-avatar" style="background:#8b5cf6;">D</div>
+                  <div class="tm-id">
+                    <div class="tm-name-row">
+                      <span class="tm-name">大D老师</span>
+                      <span class="tm-role-tag is-proto">通用原型</span>
+                    </div>
+                    <div class="tm-role">通用快速执行助手</div>
+                  </div>
+                  <div class="tm-acts">
+                    <button class="tm-act" type="button" title="移动到分组">⇄</button>
+                    <button class="tm-act" type="button" title="编辑">✎</button>
+                  </div>
+                </div>
+                <div class="tm-engine-strip">
+                  <span>平台 <strong>dsh</strong></span><span>·</span><span>deepseek-chat</span><span>·</span><span>思考 <strong>默认</strong></span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 平铺视图（切到平铺时展示分组徽标） -->
+      <div class="tm-grid" id="flatView" style="display:none;">
+        <div class="tm-card is-leader" draggable="true">
+          <div class="tm-card-top">
+            <div class="agent-avatar" style="background:#5c72f5;">N</div>
+            <div class="tm-id">
+              <div class="tm-name-row">
+                <span class="tm-name">N基米</span>
+                <span class="tm-role-tag is-lead">⚡ 领队</span>
+                <span class="tm-group-badge"><span class="tm-group-dot" style="background:#5c72f5;"></span>核心研发组</span>
+              </div>
+              <div class="tm-role">开发领队 · 架构统筹与拆解</div>
+            </div>
+            <div class="tm-acts">
+              <button class="tm-act" type="button" title="移动到分组">⇄</button>
+              <button class="tm-act" type="button" title="编辑">✎</button>
+            </div>
+          </div>
+          <div class="tm-engine-strip">
+            <span>平台 <strong>agy</strong></span><span>·</span><span>gemini-neon</span><span>·</span><span>思考 <strong>超高</strong></span>
+          </div>
+        </div>
+        <div class="tm-card" draggable="true">
+          <div class="tm-card-top">
+            <div class="agent-avatar" style="background:#10b981;">审</div>
+            <div class="tm-id">
+              <div class="tm-name-row">
+                <span class="tm-name">审码判官</span>
+                <span class="tm-role-tag is-specialist">只读专员</span>
+                <span class="tm-group-badge"><span class="tm-group-dot" style="background:#10b981;"></span>质量与审码</span>
+              </div>
+              <div class="tm-role">只读代码审查工程师</div>
+            </div>
+            <div class="tm-acts">
+              <button class="tm-act" type="button" title="移动到分组">⇄</button>
+              <button class="tm-act" type="button" title="编辑">✎</button>
+            </div>
+          </div>
+          <div class="tm-engine-strip">
+            <span>平台 <strong>codex</strong></span><span>·</span><span>gpt-5.4</span><span>·</span><span>只读共享</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 场景 3 & 4：分组管理弹窗 & AgentStudio 01 卡内分组选择器 -->
+    <section class="stage-card">
+      <div class="stage-caption">
+        <h2>场景 2 · 「管理自定义分组」弹窗 & AgentStudio「01 身份与外观」分组字段</h2>
+        <span>沿用全局 .overlay / .dialog 规范与 AGENT_SWATCH_COLORS 8 色色盘</span>
+      </div>
+
+      <div class="agm-demo-wrap">
+        <div class="dialog-panel">
+          <div class="agm-head">
+            <h3>管理自定义分组</h3>
+            <span style="font-size: var(--text-micro); color: var(--text-faint);">仅作用于「团队编制」执行 Agent；删除分组不会删除成员</span>
+          </div>
+
+          <div class="agm-create-box">
+            <div class="agm-create-row">
+              <input class="agm-input" placeholder="新分组名称（如：主力开发、代码审查…）" />
+              <button class="btn primary" type="button">＋ 创建分组</button>
+            </div>
+            <div class="agm-create-row">
+              <input class="agm-input" placeholder="可选说明（如：负责核心架构与前后端实现）" />
+            </div>
+            <div class="agm-swatches" aria-label="分组色标">
+              <button class="agm-swatch is-active" style="background:#5c72f5;" type="button"></button>
+              <button class="agm-swatch" style="background:#0ea5e9;" type="button"></button>
+              <button class="agm-swatch" style="background:#10b981;" type="button"></button>
+              <button class="agm-swatch" style="background:#f59e0b;" type="button"></button>
+              <button class="agm-swatch" style="background:#ec4899;" type="button"></button>
+              <button class="agm-swatch" style="background:#8b5cf6;" type="button"></button>
+              <button class="agm-swatch" style="background:#ef4444;" type="button"></button>
+              <button class="agm-swatch" style="background:#14b8a6;" type="button"></button>
+            </div>
+          </div>
+
+          <div class="agm-list">
+            <div class="agm-row">
+              <div class="agm-row-main">
+                <span class="tm-group-dot" style="background:#5c72f5; width:10px; height:10px;"></span>
+                <div class="agm-row-text">
+                  <div class="agm-row-name">核心研发组 <span class="tm-group-count">2 成员</span></div>
+                  <div class="agm-row-desc">主力架构拆解与前后端核心功能开发</div>
+                </div>
+              </div>
+              <div class="agm-row-acts">
+                <button class="tm-act" type="button" title="上移">↑</button>
+                <button class="tm-act" type="button" title="下移">↓</button>
+                <button class="tm-act" type="button" title="编辑">✎</button>
+                <button class="tm-act" type="button" title="删除">✕</button>
+              </div>
+            </div>
+
+            <div class="agm-row">
+              <div class="agm-row-main">
+                <span class="tm-group-dot" style="background:#10b981; width:10px; height:10px;"></span>
+                <div class="agm-row-text">
+                  <div class="agm-row-name">质量与审码 <span class="tm-group-count">1 成员</span></div>
+                  <div class="agm-row-desc">只读审码、回归验证与设计规范把关</div>
+                </div>
+              </div>
+              <div class="agm-row-acts">
+                <button class="tm-act" type="button" title="上移">↑</button>
+                <button class="tm-act" type="button" title="下移">↓</button>
+                <button class="tm-act" type="button" title="编辑">✎</button>
+                <button class="tm-act" type="button" title="删除">✕</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="studio-card">
+          <div style="font-size: var(--text-body); font-weight: 700; margin-bottom: 12px;">01 身份与外观（AgentStudio 内嵌片段）</div>
+          <label class="as-field">
+            <span class="as-field-label">Agent 名称 *</span>
+            <input class="agm-input" value="N基米" />
+          </label>
+          <label class="as-field">
+            <span class="as-field-label">自定义分组 <span style="font-weight:400; color:var(--text-faint);">仅影响管理页归类展示</span></span>
+            <select class="as-select">
+              <option value="">未分组</option>
+              <option value="g1" selected>核心研发组</option>
+              <option value="g2">质量与审码</option>
+              <option value="g3">实验探索</option>
+            </select>
+          </label>
+          <div style="margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--border-subtle); display:flex; align-items:center; justify-content:space-between;">
+            <span style="font-size: var(--text-micro); color: var(--text-faint);">右侧名片实时预览同步展示：</span>
+            <span class="tm-group-badge"><span class="tm-group-dot" style="background:#5c72f5;"></span>核心研发组</span>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    const root = document.documentElement;
+    document.getElementById('themeBtn').addEventListener('click', () => {
+      root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
+    });
+    let grouped = true;
+    const groupedView = document.getElementById('groupedView');
+    const flatView = document.getElementById('flatView');
+    const modeGroupedBtn = document.getElementById('modeGroupedBtn');
+    const modeFlatBtn = document.getElementById('modeFlatBtn');
+    const applyView = () => {
+      groupedView.style.display = grouped ? '' : 'none';
+      flatView.style.display = grouped ? 'none' : '';
+      modeGroupedBtn.classList.toggle('is-active', grouped);
+      modeFlatBtn.classList.toggle('is-active', !grouped);
+    };
+    document.getElementById('viewBtn').addEventListener('click', () => { grouped = !grouped; applyView(); });
+    modeGroupedBtn.addEventListener('click', () => { grouped = true; applyView(); });
+    modeFlatBtn.addEventListener('click', () => { grouped = false; applyView(); });
+    document.getElementById('collapseAllBtn').addEventListener('click', (e) => {
+      const sections = [...document.querySelectorAll('[data-group-section]')];
+      const allCollapsed = sections.every((s) => s.classList.contains('is-collapsed'));
+      sections.forEach((s) => s.classList.toggle('is-collapsed', !allCollapsed));
+      e.target.textContent = allCollapsed ? '全部折叠' : '全部展开';
+    });
+    const moveTrigger = document.getElementById('moveMenuTrigger');
+    const moveMenu = document.getElementById('demoMoveMenu');
+    moveTrigger.addEventListener('click', () => {
+      const open = moveMenu.style.display !== 'none';
+      moveMenu.style.display = open ? 'none' : 'flex';
+      moveTrigger.classList.toggle('is-open', !open);
+    });
+  </script>
+</body>
+</html>

@@ -5,6 +5,7 @@ import { listAgyModels } from '../backends/agy'
 import { listPiModels } from '../backends/pi'
 import { listWorkbuddyModels } from '../backends/workbuddy'
 import { newAgentId, saveAgents } from '../agents'
+import { newAgentGroupId, saveAgentGroups } from '../agent-groups'
 import { draftAgent, improveAgent, evaluateDraft } from '../agent-forge'
 import { parseAgentMarkdown, serializeAgentMarkdown } from '../agent-exchange'
 import type { AgentDraft } from '../../shared/forge'
@@ -12,7 +13,7 @@ import { deriveWorkspaceKeySync } from '../../shared/team-evolution'
 import { isSystemAgent } from '../../shared/triage'
 import { TriageBroker } from '../thinking-triage'
 import { fetchPresetModels, newPresetId, savePresets } from '../presets'
-import { parseAgents, parseAutomationCreate, parseAutomationUpdate, parseBackendId, parseId, parsePresets, parseTriageAssess } from '../ipc-validation'
+import { parseAgentGroups, parseAgents, parseAutomationCreate, parseAutomationUpdate, parseBackendId, parseId, parsePresets, parseTriageAssess } from '../ipc-validation'
 import type { AgentThinking } from '../../shared/types'
 import type { IpcContext } from './context'
 
@@ -89,7 +90,17 @@ export function registerCatalogIpc(ctx: IpcContext) {
 
   ipcMain.handle('agents:list', () => ctx.agents)
   ipcMain.handle('agents:save', (_e, list: unknown) => {
-    const parsed = parseAgents(list).filter((agent) => ctx.backends.has(agent.backend))
+    let parsed = parseAgents(list).filter((agent) => ctx.backends.has(agent.backend))
+    // 分组能力启用时清理指向已删分组的 groupId（引用一致性；纯 groupId 变动不计入修订记录——changed 判断不含 groupId）
+    if (ctx.agentGroups !== undefined) {
+      const validGroupIds = new Set(ctx.agentGroups.map((group) => group.id))
+      parsed = parsed.map((agent) => {
+        if (!agent.groupId || validGroupIds.has(agent.groupId)) return agent
+        const next = { ...agent }
+        delete next.groupId
+        return next
+      })
+    }
     if (ctx.agentRevisionStore) {
       const prevById = new Map(ctx.agents.map((a) => [a.id, a]))
       for (const nextAgent of parsed) {
@@ -139,6 +150,26 @@ export function registerCatalogIpc(ctx: IpcContext) {
     return ctx.teamEvolution.togglePrototype(parseId(leaderId, 'leaderId'), parseId(prototypeId, 'prototypeId'), active)
   })
   ipcMain.handle('agents:new-id', () => newAgentId())
+  // Agent 自定义分组（agents:groups-*）：列表 / 新 id / 整体保存（保存后级联清理失效归属并广播）
+  ipcMain.handle('agents:groups-list', () => ctx.agentGroups ?? [])
+  ipcMain.handle('agents:groups-new-id', () => newAgentGroupId())
+  ipcMain.handle('agents:groups-save', (_e, list: unknown) => {
+    const saved = saveAgentGroups(parseAgentGroups(list))
+    ctx.agentGroups = saved
+    // 级联清理一致性：删除分组后，隶属该分组的 Agent.groupId 自动清空（成员保留，渲染层归入「未分组」）
+    const validIds = new Set(saved.map((group) => group.id))
+    if (ctx.agents.some((agent) => agent.groupId && !validIds.has(agent.groupId))) {
+      ctx.agents = saveAgents(ctx.agents.map((agent) => {
+        if (!agent.groupId || validIds.has(agent.groupId)) return agent
+        const next = { ...agent }
+        delete next.groupId
+        return next
+      }))
+      ctx.broadcastAgents?.(ctx.agents)
+    }
+    ctx.broadcastAgentGroups?.(saved)
+    return saved
+  })
   ipcMain.handle('agents:models', async (_e, backendId: unknown) => {
     const id = parseBackendId(backendId)
     if (id === 'zcode') {

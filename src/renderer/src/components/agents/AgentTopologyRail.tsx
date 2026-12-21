@@ -1,4 +1,4 @@
-import type { AgentInfo, ApiPresetInfo } from '../../api'
+import type { AgentGroup, AgentInfo, ApiPresetInfo } from '../../api'
 import { isSystemAgent } from '../../../../shared/triage'
 import { THINKING_LABELS } from './constants'
 
@@ -6,9 +6,10 @@ export interface AgentTopologyRailProps {
   draft: AgentInfo
   allAgents: AgentInfo[]
   preset?: ApiPresetInfo
+  group?: AgentGroup
 }
 
-export function AgentTopologyRail({ draft, allAgents, preset }: AgentTopologyRailProps) {
+export function AgentTopologyRail({ draft, allAgents, preset, group }: AgentTopologyRailProps) {
   const isSys = isSystemAgent(draft)
   const thinkLabel = draft.thinking ? (THINKING_LABELS[draft.thinking] ?? draft.thinking) : '默认'
   const byId = new Map(allAgents.map((a) => [a.id, a]))
@@ -42,6 +43,12 @@ export function AgentTopologyRail({ draft, allAgents, preset }: AgentTopologyRai
           <div className="as-preview-id">
             <div className="as-preview-name">{draft.name.trim() || '未命名 Agent'}</div>
             <div className="as-preview-role">{draft.role?.trim() || '未设定位'}</div>
+            {!isSys && group && (
+              <span className="tm-group-badge" title={`分组：${group.name}`}>
+                <span className="tm-group-dot" style={{ background: group.color }} aria-hidden="true" />
+                {group.name}
+              </span>
+            )}
           </div>
         </div>
 

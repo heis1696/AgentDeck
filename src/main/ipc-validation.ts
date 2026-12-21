@@ -1,5 +1,5 @@
 import { AGENT_THINKING_VALUES, BACKEND_IDS, CHAT_PALETTES, CONCURRENCY_MAX, CONCURRENCY_MIN, MAX_PENDING_FOLLOWUP_CONTENT, THINKING_LEVELS, THINKING_SOURCES, type AgentThinking, type AppSettings, type Automation, type GoalAcceptancePatch, type GoalEvolutionPatch, type GoalPatchProvenance, type IssuePriority, type IssueStatus, type RunTrigger, type TaskStatus, type ThinkingLevel, type ThinkingSource } from '../shared/types'
-import type { CompleteBackgroundWaitOptions, GoalCheckpointInput, GoalCreateInput, GoalEvolveInput, IssueCreateInput, IssueForkInput, IssueTransferInput, IssueUpdatePatch, PendingFollowUpAddInput, SendFollowUpNowInput, TaskCreateInput } from '../shared/contracts'
+import type { AgentGroup, CompleteBackgroundWaitOptions, GoalCheckpointInput, GoalCreateInput, GoalEvolveInput, IssueCreateInput, IssueForkInput, IssueTransferInput, IssueUpdatePatch, PendingFollowUpAddInput, SendFollowUpNowInput, TaskCreateInput } from '../shared/contracts'
 import type { FamilyNoteAddInput, FamilyNoteDeleteInput, FamilyNoteToggleLockInput, FamilyNoteUpdateInput } from '../shared/family'
 import { CONSULT_MODES, MAX_CONSULT_CONFIRM_SECONDS, MIN_CONSULT_CONFIRM_SECONDS } from '../shared/consult'
 import { INNER_COUNCIL_MAX_MEMBERS_MAX, INNER_COUNCIL_MAX_MEMBERS_MIN } from '../shared/inner-council'
@@ -566,7 +566,7 @@ export function parseAgents(value: unknown): Agent[] {
   const ids = new Set<string>()
   return value.map((item, index) => {
     const input = record(item, `agent[${index}]`)
-    assertKeys(input, ['id', 'name', 'backend', 'role', 'systemPrompt', 'subordinates', 'consultants', 'model', 'presetId', 'thinking', 'thinkingProtocol', 'sharedWorkspace', 'note', 'color', 'derivedFrom', 'ownerLeaderId', 'workspaceKeys', 'locked', 'mutedPrototypes', 'attachedMcpServers'], `agent[${index}]`)
+    assertKeys(input, ['id', 'name', 'backend', 'role', 'systemPrompt', 'subordinates', 'consultants', 'model', 'presetId', 'thinking', 'thinkingProtocol', 'sharedWorkspace', 'note', 'color', 'derivedFrom', 'ownerLeaderId', 'workspaceKeys', 'locked', 'mutedPrototypes', 'attachedMcpServers', 'groupId'], `agent[${index}]`)
     const id = stringValue(input.id, `agent[${index}].id`)!
     const backend = stringValue(input.backend, `agent[${index}].backend`)!
     if (ids.has(id)) throw new Error(`agent id 重复: ${id}`)
@@ -579,6 +579,9 @@ export function parseAgents(value: unknown): Agent[] {
     const attachedMcpServers = input.attachedMcpServers === undefined ? undefined : stringArrayValue(input.attachedMcpServers, `agent[${index}].attachedMcpServers`)
     if (input.locked !== undefined && typeof input.locked !== 'boolean') throw new Error(`agent[${index}].locked 必须是布尔值`)
     if (input.sharedWorkspace !== undefined && typeof input.sharedWorkspace !== 'boolean') throw new Error(`agent[${index}].sharedWorkspace 必须是布尔值`)
+    // groupId：可选字符串，trim 后 ≤64 字符；非空透传（指向已删分组的清理归 agents:save / groups-save 级联）
+    const groupId = optionalString(input.groupId, `agent[${index}].groupId`)
+    if (groupId && groupId.length > 64) throw new Error('groupId 过长（最多 64 字符）')
     const thinkingProtocol = optionalString(input.thinkingProtocol, `agent[${index}].thinkingProtocol`)
     const derivedFrom = optionalString(input.derivedFrom, `agent[${index}].derivedFrom`)
     const ownerLeaderId = optionalString(input.ownerLeaderId, `agent[${index}].ownerLeaderId`)
@@ -602,7 +605,42 @@ export function parseAgents(value: unknown): Agent[] {
       ...(workspaceKeys?.length ? { workspaceKeys } : {}),
       ...(input.locked === true ? { locked: true } : {}),
       ...(mutedPrototypes?.length ? { mutedPrototypes } : {}),
-      ...(attachedMcpServers?.length ? { attachedMcpServers } : {})
+      ...(attachedMcpServers?.length ? { attachedMcpServers } : {}),
+      ...(groupId ? { groupId } : {})
+    }
+  })
+}
+
+/** agents:groups-save 的分组白名单校验（IPC 边界抛错版；手改文件的宽容清洗归 agent-groups.normalizeAgentGroups） */
+export function parseAgentGroups(value: unknown): AgentGroup[] {
+  if (!Array.isArray(value)) throw new Error('groups 必须是数组')
+  if (value.length > 50) throw new Error('groups 最多 50 项')
+  const ids = new Set<string>()
+  const names = new Set<string>()
+  return value.map((item, index) => {
+    const input = record(item, `group[${index}]`)
+    assertKeys(input, ['id', 'name', 'color', 'description', 'order', 'createdAt'], `group[${index}]`)
+    const id = stringValue(input.id, `group[${index}].id`)!
+    if (ids.has(id)) throw new Error(`group id 重复: ${id}`)
+    ids.add(id)
+    const name = stringValue(input.name, `group[${index}].name`)!
+    if (name.length > 32) throw new Error(`group[${index}].name 超长（最多 32 字符）`)
+    const nameKey = name.toLowerCase()
+    if (names.has(nameKey)) throw new Error(`分组名称重复: ${name}`)
+    names.add(nameKey)
+    if (typeof input.color !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(input.color)) throw new Error(`group[${index}].color 必须是 #RRGGBB 颜色`)
+    const description = optionalString(input.description, `group[${index}].description`)
+    if (description && description.length > 120) throw new Error(`group[${index}].description 超长（最多 120 字符）`)
+    const order = input.order
+    if (typeof order !== 'number' || !Number.isFinite(order) || !Number.isInteger(order) || order < 0) throw new Error(`group[${index}].order 必须是非负整数`)
+    const createdAt = finiteNumber(input.createdAt, `group[${index}].createdAt`)!
+    return {
+      id,
+      name,
+      color: input.color,
+      ...(description ? { description } : {}),
+      order,
+      createdAt
     }
   })
 }

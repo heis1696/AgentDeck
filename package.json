@@ -74,6 +74,7 @@
     "smoke:borrow-ui": "node scripts/smoke-borrow-ui.mjs",
     "smoke:consult": "node scripts/smoke-consult.mjs",
     "smoke:consult-ui": "node scripts/smoke-consult-ui.mjs",
+    "smoke:agent-groups": "node scripts/smoke-agent-groups.mjs",
     "smoke:agent-studio": "node scripts/smoke-ui-agent-studio.mjs",
     "e2e:delegate": "node scripts/e2e-delegate-real.mjs",
     "smoke:migration": "node scripts/smoke-migration.mjs",

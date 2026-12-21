@@ -50,6 +50,8 @@ export interface Agent {
   mutedPrototypes?: string[]
   /** 按需会话级挂载的 MCP 服务器名称列表（引用共享目录 mcp/<name>.mcp.json） */
   attachedMcpServers?: string[]
+  /** 所属自定义分组 ID（仅执行 Agent 可选；未设或指向已删分组时自动归入「未分组」；系统 Agent 强制剥离） */
+  groupId?: string
 }
 
 const BACKEND_SET = new Set<string>(BACKEND_IDS)
@@ -114,7 +116,8 @@ export function normalizeAgent(value: unknown, fallback?: Agent): Agent | null {
     ...(workspaceKeys?.length ? { workspaceKeys } : {}),
     ...(raw.locked === true ? { locked: true } : {}),
     ...(mutedPrototypes?.length ? { mutedPrototypes } : {}),
-    ...(attachedMcpServers?.length ? { attachedMcpServers } : {})
+    ...(attachedMcpServers?.length ? { attachedMcpServers } : {}),
+    ...(typeof raw.groupId === 'string' && raw.groupId.trim() ? { groupId: raw.groupId.trim().slice(0, 64) } : {})
   }
 }
 
@@ -165,6 +168,8 @@ export function normalizeAgents(values: unknown): Agent[] {
     else delete next.derivedFrom
     if (ownerLeaderId) next.ownerLeaderId = ownerLeaderId
     else delete next.ownerLeaderId
+    // 系统内置引擎（锻造师/分诊师/Git 助手）不参与自定义分组： groupId 一律剥离
+    if (isSystemAgent(agent)) delete next.groupId
     if (!derivedFrom) {
       delete next.workspaceKeys
       delete next.locked
