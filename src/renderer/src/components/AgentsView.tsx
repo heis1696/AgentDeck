@@ -26,8 +26,9 @@ import { PageHeader } from '../ui/PageHeader'
 import { DEFAULT_AGENT_COLOR } from '../../../shared/forge'
 import { isSystemAgent } from '../../../shared/triage'
 import type { McpMeta } from '../../../shared/extensions'
-import { AgentListPanel } from './agents/AgentListPanel'
+import { AgentListPanel, UNGROUPED_SECTION_KEY } from './agents/AgentListPanel'
 import { AgentGroupManagerModal } from './agents/AgentGroupManagerModal'
+import { AgentGroupMembersModal } from './agents/AgentGroupMembersModal'
 import type { AgentGroupFilterValue, AgentViewMode } from './agents/AgentGroupFilterBar'
 import { AgentStudio } from './agents/AgentStudio'
 import { DraftWizardModal } from './agents/DraftWizardModal'
@@ -98,6 +99,21 @@ export function AgentsView() {
   const [collapsedGroupIds, setCollapsedGroupIds] = useState<Set<string>>(() => readStoredCollapsedGroups())
   const [groupManagerOpen, setGroupManagerOpen] = useState(false)
   const [groupManagerEditId, setGroupManagerEditId] = useState<string | null>(null)
+  const [membersModalGroupId, setMembersModalGroupId] = useState<string | null>(null)
+
+  // Pointer 拖拽改组态（替代原生 HTML5 draggable，彻底解决 Windows 拖拽期间滚轮无法滚动页面的问题）
+  const [pointerDrag, setPointerDrag] = useState<{
+    agent: Agent
+    x: number
+    y: number
+    targetKey: string | null
+  } | null>(null)
+  const scrollBodyRef = useRef<HTMLDivElement | null>(null)
+  const suppressCardClickUntilRef = useRef(0)
+  const dragCleanupRef = useRef<(() => void) | null>(null)
+  const moveAgentRef = useRef<(agentId: string, targetGroupId: string | undefined) => Promise<void>>(
+    async () => {}
+  )
 
   // 预设操作状态
   const [creatingPreset, setCreatingPreset] = useState(false)
@@ -424,6 +440,44 @@ export function AgentsView() {
     setGroupManagerOpen(true)
   }
 
+  const openGroupMembers = (groupId: string) => {
+    setMembersModalGroupId(groupId)
+  }
+
+  const handleSaveGroupMembers = async (
+    groupId: string,
+    selectedAgentIds: Set<string>
+  ): Promise<boolean> => {
+    const current = agentsSnapshotRef.current
+    const targetGroup = groups.find((g) => g.id === groupId)
+    if (!canWriteAgents || !current || !targetGroup) return false
+    let added = 0
+    let removed = 0
+    const nextList = current.map((a) => {
+      if (isSystemAgent(a)) return a
+      const shouldBeIn = selectedAgentIds.has(a.id)
+      const currentlyIn = a.groupId === groupId
+      if (shouldBeIn && !currentlyIn) {
+        added++
+        return { ...a, groupId }
+      }
+      if (!shouldBeIn && currentlyIn) {
+        removed++
+        const { groupId: _drop, ...rest } = a
+        return rest
+      }
+      return a
+    })
+    if (added === 0 && removed === 0) return true
+    const saved = await saveAgents_(() => nextList)
+    if (!saved) return false
+    const parts: string[] = []
+    if (added > 0) parts.push(`+${added}`)
+    if (removed > 0) parts.push(`-${removed}`)
+    ui.toast.success(`已更新「${targetGroup.name}」成员（${parts.join(' / ')}）`)
+    return true
+  }
+
   const handleMoveAgentToGroup = async (agentId: string, targetGroupId: string | undefined) => {
     const current = agentsSnapshotRef.current
     if (!canWriteAgents || !current) return
@@ -447,6 +501,172 @@ export function AgentsView() {
         : `已将「${targetAgent.name}」移出分组（未分组）`
     )
   }
+
+  moveAgentRef.current = handleMoveAgentToGroup
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.()
+    }
+  }, [])
+
+  const resolveDropTargetAtPoint = (x: number, y: number): string | null => {
+    const elements: Element[] =
+      typeof document.elementsFromPoint === 'function'
+        ? document.elementsFromPoint(x, y)
+        : typeof document.elementFromPoint === 'function'
+          ? [document.elementFromPoint(x, y)].filter((el): el is Element => el !== null)
+          : []
+    for (const el of elements) {
+      const target = (el as HTMLElement).closest?.('[data-drop-group-id]') as HTMLElement | null
+      if (target) {
+        const key = target.getAttribute('data-drop-group-id')
+        if (key) return key
+      }
+    }
+    return null
+  }
+
+  const startPointerDrag = (agent: Agent, startX: number, startY: number) => {
+    dragCleanupRef.current?.()
+    const DRAG_THRESHOLD_PX = 6
+    const EDGE_SCROLL_ZONE_PX = 76
+    const MAX_EDGE_SCROLL_STEP = 16
+    let active = false
+    let curX = startX
+    let curY = startY
+    let curTarget: string | null = null
+    let autoScrollRaf = 0
+
+    const syncTarget = () => {
+      const nextTarget = resolveDropTargetAtPoint(curX, curY)
+      if (nextTarget !== curTarget) {
+        curTarget = nextTarget
+        setPointerDrag((prev) => (prev ? { ...prev, targetKey: nextTarget } : prev))
+      }
+    }
+
+    const stopAutoScroll = () => {
+      if (autoScrollRaf) {
+        cancelAnimationFrame(autoScrollRaf)
+        autoScrollRaf = 0
+      }
+    }
+
+    const runAutoScroll = () => {
+      autoScrollRaf = 0
+      if (!active) return
+      const scroller = scrollBodyRef.current
+      if (scroller) {
+        const rect = scroller.getBoundingClientRect()
+        let delta = 0
+        if (curY < rect.top + EDGE_SCROLL_ZONE_PX) {
+          const ratio = Math.min(1, Math.max(0, (rect.top + EDGE_SCROLL_ZONE_PX - curY) / EDGE_SCROLL_ZONE_PX))
+          delta = -Math.max(4, Math.round(ratio * MAX_EDGE_SCROLL_STEP))
+        } else if (curY > rect.bottom - EDGE_SCROLL_ZONE_PX) {
+          const ratio = Math.min(1, Math.max(0, (curY - (rect.bottom - EDGE_SCROLL_ZONE_PX)) / EDGE_SCROLL_ZONE_PX))
+          delta = Math.max(4, Math.round(ratio * MAX_EDGE_SCROLL_STEP))
+        }
+        if (delta !== 0) {
+          const before = scroller.scrollTop
+          scroller.scrollTop += delta
+          if (scroller.scrollTop !== before) syncTarget()
+        }
+      }
+      autoScrollRaf = requestAnimationFrame(runAutoScroll)
+    }
+
+    const cleanup = () => {
+      stopAutoScroll()
+      window.removeEventListener('pointermove', onPointerMove)
+      window.removeEventListener('pointerup', onPointerUp)
+      window.removeEventListener('pointercancel', onPointerCancel)
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('wheel', onWheel)
+      dragCleanupRef.current = null
+      setPointerDrag(null)
+    }
+
+    const onPointerMove = (ev: PointerEvent) => {
+      curX = ev.clientX
+      curY = ev.clientY
+      if (!active) {
+        if (Math.hypot(curX - startX, curY - startY) < DRAG_THRESHOLD_PX) return
+        active = true
+        curTarget = resolveDropTargetAtPoint(curX, curY)
+        setPointerDrag({ agent, x: curX, y: curY, targetKey: curTarget })
+        autoScrollRaf = requestAnimationFrame(runAutoScroll)
+        return
+      }
+      curTarget = resolveDropTargetAtPoint(curX, curY)
+      setPointerDrag({ agent, x: curX, y: curY, targetKey: curTarget })
+    }
+
+    const onWheel = (ev: WheelEvent) => {
+      if (!active) return
+      const scroller = scrollBodyRef.current
+      if (!scroller) return
+      // 拖拽期间由滚轮事件显式驱动 .psh-body 滚动（同时兼容像素/行/页三种 deltaMode），
+      // 避免按住左键拖拽或指针离开滚动容器时滚轮不生效，并用 preventDefault 防止双重滚动。
+      const pixelDeltaY =
+        ev.deltaMode === 1
+          ? ev.deltaY * 32
+          : ev.deltaMode === 2
+            ? ev.deltaY * Math.max(scroller.clientHeight, 240)
+            : ev.deltaY
+      if (pixelDeltaY !== 0) {
+        scroller.scrollTop += pixelDeltaY
+        ev.preventDefault()
+        requestAnimationFrame(syncTarget)
+      }
+    }
+
+    const onPointerUp = () => {
+      const wasActive = active
+      const dropKey = curTarget
+      cleanup()
+      if (!wasActive) return
+      // 刚完成拖拽松手时，抑制紧随其后的合成 click 事件，避免误触发打开 AgentStudio
+      suppressCardClickUntilRef.current = Date.now() + 250
+      if (dropKey) {
+        const targetGroupId = dropKey === UNGROUPED_SECTION_KEY ? undefined : dropKey
+        void moveAgentRef.current(agent.id, targetGroupId)
+      }
+    }
+
+    const onPointerCancel = () => {
+      if (active) suppressCardClickUntilRef.current = Date.now() + 250
+      cleanup()
+    }
+
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape' && active) {
+        ev.preventDefault()
+        suppressCardClickUntilRef.current = Date.now() + 250
+        cleanup()
+      }
+    }
+
+    window.addEventListener('pointermove', onPointerMove)
+    window.addEventListener('pointerup', onPointerUp)
+    window.addEventListener('pointercancel', onPointerCancel)
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('wheel', onWheel, { passive: false })
+    dragCleanupRef.current = cleanup
+  }
+
+  const shouldSuppressCardClick = () => Date.now() < suppressCardClickUntilRef.current
+
+  const membersModalGroup = useMemo(
+    () => (membersModalGroupId ? groups.find((g) => g.id === membersModalGroupId) ?? null : null),
+    [groups, membersModalGroupId]
+  )
+
+  const pointerDragTargetLabel = useMemo(() => {
+    if (!pointerDrag?.targetKey) return null
+    if (pointerDrag.targetKey === UNGROUPED_SECTION_KEY) return '未分组'
+    return groups.find((g) => g.id === pointerDrag.targetKey)?.name ?? null
+  }, [pointerDrag, groups])
 
   const groupMemberCounts = useMemo(() => {
     const counts: Record<string, number> = {}
@@ -921,7 +1141,7 @@ export function AgentsView() {
   )
 
   return (
-    <div className="psh-page">
+    <div className={`psh-page ${pointerDrag ? 'is-agent-dragging' : ''}`}>
       {editing ? (
         <AgentStudio
           draft={editing}
@@ -967,7 +1187,7 @@ export function AgentsView() {
               </span>
             }
           />
-          <div className="psh-body">
+          <div className="psh-body" ref={scrollBodyRef}>
             <AgentListPanel
               activeTab={activeTab}
               onTabChange={setActiveTab}
@@ -996,6 +1216,8 @@ export function AgentsView() {
               canWriteAgents={canWriteAgents}
               canManageGroups={canManageGroups}
               deletingAgentIds={deletingAgentIds}
+              draggingAgentId={pointerDrag?.agent.id ?? null}
+              activeDropGroupId={pointerDrag?.targetKey ?? null}
               onReloadAgents={() => void loadAgents()}
               onOpenStudio={openStudio}
               onToggleLock={(a) => void handleToggleLock(a)}
@@ -1003,8 +1225,11 @@ export function AgentsView() {
               onExportMd={(a) => void exportMd(a)}
               onDeleteAgent={(id) => void removeAgent(id)}
               onOpenGroupManager={openGroupManager}
+              onOpenGroupMembers={openGroupMembers}
               onAddAgentInGroup={(gid) => addAgent(gid)}
               onMoveAgentToGroup={(aid, gid) => void handleMoveAgentToGroup(aid, gid)}
+              onStartPointerDrag={startPointerDrag}
+              shouldSuppressCardClick={shouldSuppressCardClick}
             />
             <PresetsPanel
               visible={activeTab === 'presets'}
@@ -1030,6 +1255,28 @@ export function AgentsView() {
         </>
       )}
 
+      {/* 拖拽改组跟随指针的悬浮预览卡（pointer-events: none 不阻挡滚轮与落点探测） */}
+      {pointerDrag && (
+        <div
+          className="tm-drag-ghost"
+          role="status"
+          aria-live="polite"
+          style={{ left: pointerDrag.x + 14, top: pointerDrag.y + 14 }}
+        >
+          <span className="agent-avatar sm" style={{ background: pointerDrag.agent.color }}>
+            {pointerDrag.agent.name.slice(0, 1)}
+          </span>
+          <span className="tm-drag-ghost-text">
+            <strong>{pointerDrag.agent.name}</strong>
+            <span>
+              {pointerDragTargetLabel
+                ? `松手移至「${pointerDragTargetLabel}」`
+                : '拖到目标分组松手 · 可滚轮滚动'}
+            </span>
+          </span>
+        </div>
+      )}
+
       {/* 弹窗层：挂在 .psh-body 之外、.psh-page 直下，防止 container containment 裁切 position:fixed 遮罩 */}
       <AgentGroupManagerModal
         open={groupManagerOpen}
@@ -1044,6 +1291,21 @@ export function AgentsView() {
         }}
         onSaveGroups={saveGroups_}
         onCreateGroupId={newAgentGroupIdApi}
+        onManageMembers={(gid) => {
+          setGroupManagerOpen(false)
+          setGroupManagerEditId(null)
+          openGroupMembers(gid)
+        }}
+      />
+
+      <AgentGroupMembersModal
+        group={membersModalGroup}
+        allGroups={groups}
+        agents={agents}
+        saving={agentsSaving}
+        canWrite={canWriteAgents}
+        onClose={() => setMembersModalGroupId(null)}
+        onSaveMembers={handleSaveGroupMembers}
       />
 
       <PresetEditorModal

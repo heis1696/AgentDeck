@@ -34,11 +34,13 @@ export interface AgentGroupFilterBarProps {
   onToggleCollapseAll: () => void
   canManage: boolean
   canDropAgents: boolean
+  isDraggingAgent?: boolean
+  activeDropGroupId?: string | null
   onOpenManager: () => void
   onDropAgentToGroup: (agentId: string, targetGroupId: string | undefined) => void
 }
 
-const UNGROUPED_DROP_KEY = '__ungrouped__'
+export const UNGROUPED_DROP_KEY = '__ungrouped__'
 
 export function AgentGroupFilterBar({
   groups,
@@ -53,6 +55,8 @@ export function AgentGroupFilterBar({
   onToggleCollapseAll,
   canManage,
   canDropAgents,
+  isDraggingAgent = false,
+  activeDropGroupId = null,
   onOpenManager,
   onDropAgentToGroup
 }: AgentGroupFilterBarProps) {
@@ -94,12 +98,19 @@ export function AgentGroupFilterBar({
   }
 
   const ungroupedActive = selectedGroup === 'ungrouped'
-  const ungroupedDropping = canDropAgents && dropTargetKey === UNGROUPED_DROP_KEY
+  const ungroupedDropping =
+    canDropAgents && (dropTargetKey === UNGROUPED_DROP_KEY || activeDropGroupId === UNGROUPED_DROP_KEY)
 
   return (
-    <div className="tm-group-bar" role="region" aria-label="Agent 自定义分组筛选与视图工具栏">
+    <div
+      className={`tm-group-bar ${isDraggingAgent ? 'is-drag-active' : ''}`}
+      role="region"
+      aria-label="Agent 自定义分组筛选与视图工具栏"
+    >
       <div className="tm-group-chips" role="group" aria-label="按自定义分组筛选">
-        <span className="tm-group-bar-label">分组</span>
+        <span className="tm-group-bar-label">
+          {isDraggingAgent ? '拖到目标分组' : '分组'}
+        </span>
         <button
           type="button"
           className={`tm-group-chip ${selectedGroup === 'all' ? 'is-active' : ''}`}
@@ -112,11 +123,12 @@ export function AgentGroupFilterBar({
 
         {sortedGroups.map((g) => {
           const active = selectedGroup === g.id
-          const isDropTarget = canDropAgents && dropTargetKey === g.id
+          const isDropTarget = canDropAgents && (dropTargetKey === g.id || activeDropGroupId === g.id)
           return (
             <button
               key={g.id}
               type="button"
+              data-drop-group-id={g.id}
               className={`tm-group-chip ${active ? 'is-active' : ''} ${isDropTarget ? 'is-drop-target' : ''}`}
               title={g.description || g.name}
               aria-pressed={active}
@@ -132,6 +144,7 @@ export function AgentGroupFilterBar({
 
         <button
           type="button"
+          data-drop-group-id={UNGROUPED_DROP_KEY}
           className={`tm-group-chip ${ungroupedActive ? 'is-active' : ''} ${ungroupedDropping ? 'is-drop-target' : ''}`}
           title="查看未归类到自定义分组的 Agent（可拖入卡片以移出分组）"
           aria-pressed={ungroupedActive}

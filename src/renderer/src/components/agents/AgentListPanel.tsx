@@ -1,5 +1,5 @@
 import { useMemo, useState, type DragEvent } from 'react'
-import { ChevronDown, FolderPlus, Pencil, Plus, RefreshCw, Search, Users, X } from 'lucide-react'
+import { ChevronDown, FolderPlus, Pencil, Plus, RefreshCw, Search, UserPlus, Users, X } from 'lucide-react'
 import type { AgentGroup, AgentInfo, ApiPresetInfo, WorkerReviewSummary } from '../../api'
 import { EmptyState } from '../../ui/EmptyState'
 import { isSystemAgent } from '../../../../shared/triage'
@@ -7,12 +7,13 @@ import { AgentCard } from './AgentCard'
 import {
   AGENT_DRAG_MIME,
   AgentGroupFilterBar,
+  UNGROUPED_DROP_KEY,
   type AgentGroupFilterValue,
   type AgentViewMode
 } from './AgentGroupFilterBar'
 import type { AgentMainTab, AgentRoleFilter, StudioRailTab } from './constants'
 
-export const UNGROUPED_SECTION_KEY = '__ungrouped__'
+export const UNGROUPED_SECTION_KEY = UNGROUPED_DROP_KEY
 
 export interface AgentListPanelProps {
   activeTab: AgentMainTab
@@ -42,6 +43,8 @@ export interface AgentListPanelProps {
   canWriteAgents: boolean
   canManageGroups: boolean
   deletingAgentIds: ReadonlySet<string>
+  draggingAgentId?: string | null
+  activeDropGroupId?: string | null
   onReloadAgents: () => void
   onOpenStudio: (agent: AgentInfo, initialRailTab?: StudioRailTab) => void
   onToggleLock: (agent: AgentInfo) => void
@@ -49,8 +52,11 @@ export interface AgentListPanelProps {
   onExportMd: (agent: AgentInfo) => void
   onDeleteAgent: (id: string) => void
   onOpenGroupManager: (editGroupId?: string) => void
+  onOpenGroupMembers: (groupId: string) => void
   onAddAgentInGroup: (groupId?: string) => void
   onMoveAgentToGroup: (agentId: string, targetGroupId: string | undefined) => void
+  onStartPointerDrag?: (agent: AgentInfo, clientX: number, clientY: number) => void
+  shouldSuppressCardClick?: () => boolean
 }
 
 export function AgentListPanel({
@@ -81,6 +87,8 @@ export function AgentListPanel({
   canWriteAgents,
   canManageGroups,
   deletingAgentIds,
+  draggingAgentId = null,
+  activeDropGroupId = null,
   onReloadAgents,
   onOpenStudio,
   onToggleLock,
@@ -88,8 +96,11 @@ export function AgentListPanel({
   onExportMd,
   onDeleteAgent,
   onOpenGroupManager,
+  onOpenGroupMembers,
   onAddAgentInGroup,
-  onMoveAgentToGroup
+  onMoveAgentToGroup,
+  onStartPointerDrag,
+  shouldSuppressCardClick
 }: AgentListPanelProps) {
   const [dropSectionKey, setDropSectionKey] = useState<string | null>(null)
 
@@ -267,6 +278,7 @@ export function AgentListPanel({
       groups={sortedGroups}
       showGroupBadge={showGroupBadge}
       draggableEnabled={sortedGroups.length > 0}
+      isDragging={draggingAgentId === a.id}
       canWrite={canWriteAgents}
       deleting={deletingAgentIds.has(a.id)}
       onOpenStudio={onOpenStudio}
@@ -276,6 +288,8 @@ export function AgentListPanel({
       onDelete={onDeleteAgent}
       onMoveToGroup={onMoveAgentToGroup}
       onOpenGroupManager={() => onOpenGroupManager()}
+      onPointerDragStart={onStartPointerDrag}
+      shouldSuppressClick={shouldSuppressCardClick}
     />
   )
 
@@ -477,6 +491,8 @@ export function AgentListPanel({
           onToggleCollapseAll={() => onToggleCollapseAllGroups(visibleSectionKeys)}
           canManage={canManageGroups}
           canDropAgents={canWriteAgents}
+          isDraggingAgent={Boolean(draggingAgentId)}
+          activeDropGroupId={activeDropGroupId}
           onOpenManager={() => onOpenGroupManager()}
           onDropAgentToGroup={onMoveAgentToGroup}
         />
@@ -495,12 +511,14 @@ export function AgentListPanel({
 
             {groupedSections.map((sec) => {
               const collapsed = collapsedGroupIds.has(sec.key)
-              const isDropTarget = canWriteAgents && dropSectionKey === sec.key
+              const isDropTarget =
+                canWriteAgents && (dropSectionKey === sec.key || activeDropGroupId === sec.key)
               const targetGroupId = sec.group?.id
               return (
                 <div
                   key={sec.key}
                   data-group-id={sec.group ? sec.group.id : 'ungrouped'}
+                  data-drop-group-id={sec.key}
                   className={`tm-group-section ${collapsed ? 'is-collapsed' : ''} ${isDropTarget ? 'is-drop-target' : ''}`}
                   {...makeSectionDropHandlers(sec.key, targetGroupId)}
                 >
@@ -538,11 +556,21 @@ export function AgentListPanel({
                           type="button"
                           className="btn sm"
                           disabled={!canWriteAgents}
+                          onClick={() => onOpenGroupMembers(sec.group!.id)}
+                          title={`选择已有 Agent 添加到「${sec.group.name}」`}
+                        >
+                          <UserPlus size={12} aria-hidden="true" />
+                          添加成员
+                        </button>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          disabled={!canWriteAgents}
                           onClick={() => onAddAgentInGroup(sec.group!.id)}
-                          title={`在「${sec.group.name}」中新建 Agent`}
+                          title={`在「${sec.group.name}」中新建一个全新 Agent`}
                         >
                           <Plus size={12} aria-hidden="true" />
-                          新建到此组
+                          新建 Agent
                         </button>
                         <button
                           type="button"
@@ -565,17 +593,28 @@ export function AgentListPanel({
                       </div>
                     ) : (
                       <div className="tm-group-empty">
-                        <span>暂无 Agent — 将任意 Agent 卡片拖到此处，或通过卡片「移动到分组」按钮归入。</span>
+                        <span>暂无 Agent — 点击「添加成员」勾选已有 Agent，或将卡片拖入此处。</span>
                         {sec.group && (
-                          <button
-                            type="button"
-                            className="btn sm"
-                            disabled={!canWriteAgents}
-                            onClick={() => onAddAgentInGroup(sec.group!.id)}
-                          >
-                            <Plus size={12} aria-hidden="true" />
-                            新建 Agent
-                          </button>
+                          <div className="tm-group-empty-acts">
+                            <button
+                              type="button"
+                              className="btn primary sm"
+                              disabled={!canWriteAgents}
+                              onClick={() => onOpenGroupMembers(sec.group!.id)}
+                            >
+                              <UserPlus size={12} aria-hidden="true" />
+                              添加成员
+                            </button>
+                            <button
+                              type="button"
+                              className="btn sm"
+                              disabled={!canWriteAgents}
+                              onClick={() => onAddAgentInGroup(sec.group!.id)}
+                            >
+                              <Plus size={12} aria-hidden="true" />
+                              新建 Agent
+                            </button>
+                          </div>
                         )}
                       </div>
                     )}

@@ -1,4 +1,4 @@
-import { useState, type DragEvent } from 'react'
+import type { PointerEvent as ReactPointerEvent } from 'react'
 import {
   Download,
   History,
@@ -13,7 +13,6 @@ import { isComposingKey } from '../../ui/interaction-center'
 import { isForgeAgent } from '../../../../shared/forge'
 import { isGitAgent } from '../../../../shared/git-ui'
 import { isSystemAgent, isTriageAgent } from '../../../../shared/triage'
-import { AGENT_DRAG_MIME } from './AgentGroupFilterBar'
 import { AgentGroupMoveMenu } from './AgentGroupMoveMenu'
 import { THINKING_LABELS, type StudioRailTab } from './constants'
 
@@ -26,6 +25,7 @@ export interface AgentCardProps {
   groups?: AgentGroup[]
   showGroupBadge?: boolean
   draggableEnabled?: boolean
+  isDragging?: boolean
   canWrite: boolean
   deleting: boolean
   onOpenStudio: (agent: AgentInfo, initialRailTab?: StudioRailTab) => void
@@ -35,6 +35,8 @@ export interface AgentCardProps {
   onDelete: (id: string) => void
   onMoveToGroup?: (agentId: string, targetGroupId: string | undefined) => void
   onOpenGroupManager?: () => void
+  onPointerDragStart?: (agent: AgentInfo, clientX: number, clientY: number) => void
+  shouldSuppressClick?: () => boolean
 }
 
 const MAX_REL_PILLS = 4
@@ -77,6 +79,7 @@ export function AgentCard({
   groups,
   showGroupBadge = false,
   draggableEnabled = false,
+  isDragging = false,
   canWrite,
   deleting,
   onOpenStudio,
@@ -85,9 +88,10 @@ export function AgentCard({
   onExportMd,
   onDelete,
   onMoveToGroup,
-  onOpenGroupManager
+  onOpenGroupManager,
+  onPointerDragStart,
+  shouldSuppressClick
 }: AgentCardProps) {
-  const [dragging, setDragging] = useState(false)
   const isSys = isSystemAgent(agent)
   const isLead = !isSys && (agent.subordinates?.length ?? 0) > 0
   const proto = agent.derivedFrom ? allAgents.find((x) => x.id === agent.derivedFrom) : undefined
@@ -98,6 +102,7 @@ export function AgentCard({
   const conAgents = (agent.consultants ?? []).map(byId).filter((x): x is AgentInfo => Boolean(x))
 
   const handleOpen = () => {
+    if (shouldSuppressClick?.()) return
     if (canWrite) onOpenStudio(agent, 'forge')
   }
 
@@ -178,27 +183,24 @@ export function AgentCard({
         : { cls: 'is-proto', text: '通用原型' }
 
   const passPct = review && review.total > 0 ? Math.round((review.passRate ?? 0) * 100) : null
-  const canDrag = draggableEnabled && canWrite
+  const canDrag = draggableEnabled && canWrite && Boolean(onPointerDragStart)
 
-  const handleDragStart = (e: DragEvent<HTMLDivElement>) => {
-    if (!canDrag) return
-    setDragging(true)
-    if (e.dataTransfer) {
-      e.dataTransfer.setData(AGENT_DRAG_MIME, agent.id)
-      e.dataTransfer.setData('text/plain', agent.id)
-      e.dataTransfer.effectAllowed = 'move'
+  const handlePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!canDrag || e.button !== 0) return
+    const target = e.target as HTMLElement | null
+    if (target?.closest('button, a, input, select, textarea, .tm-acts, .tm-muted-protos, .tm-health-btn, .tm-move-wrap')) {
+      return
     }
+    onPointerDragStart?.(agent, e.clientX, e.clientY)
   }
 
   return (
     <div
-      className={`tm-card ${isLead ? 'is-leader' : ''} ${dragging ? 'is-dragging' : ''}`}
+      className={`tm-card ${isLead ? 'is-leader' : ''} ${canDrag ? 'is-draggable' : ''} ${isDragging ? 'is-dragging' : ''}`}
       role="button"
       aria-disabled={!canWrite}
       tabIndex={canWrite ? 0 : -1}
-      draggable={canDrag}
-      onDragStart={canDrag ? handleDragStart : undefined}
-      onDragEnd={canDrag ? () => setDragging(false) : undefined}
+      onPointerDown={canDrag ? handlePointerDown : undefined}
       onClick={handleOpen}
       onKeyDown={(e) => {
         if (isComposingKey(e.nativeEvent) || !canWrite) return

@@ -16,6 +16,19 @@
   border-radius: var(--radius-md);
   background: var(--bg-inset);
   border: 1px solid var(--border);
+  transition:
+    border-color var(--duration-quick) var(--ease-in-out),
+    box-shadow var(--duration-quick) var(--ease-in-out),
+    background var(--duration-quick) var(--ease-in-out);
+}
+
+.tm-group-bar.is-drag-active {
+  position: sticky;
+  top: 0;
+  z-index: 25;
+  background: var(--bg-raised);
+  border-color: var(--nav-active-border);
+  box-shadow: var(--shadow-panel);
 }
 
 .tm-group-chips {
@@ -287,6 +300,13 @@
   font-size: var(--text-caption);
 }
 
+.tm-group-empty-acts {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
 /* ---- 3. 卡片分组归属徽标、拖拽态与移组浮层菜单 ---- */
 .tm-group-badge {
   display: inline-flex;
@@ -305,8 +325,58 @@
   text-overflow: ellipsis;
 }
 
+.tm-card.is-draggable {
+  cursor: grab;
+}
+
 .tm-card.is-dragging {
-  opacity: 0.55;
+  opacity: 0.45;
+  cursor: grabbing;
+}
+
+.psh-page.is-agent-dragging,
+.psh-page.is-agent-dragging * {
+  user-select: none;
+  cursor: grabbing;
+}
+
+.tm-drag-ghost {
+  position: fixed;
+  z-index: 90;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 280px;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--accent);
+  background: var(--bg-overlay);
+  box-shadow: var(--menu-shadow);
+}
+
+.tm-drag-ghost-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.tm-drag-ghost-text strong {
+  font-size: var(--text-label);
+  font-weight: var(--weight-bold);
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tm-drag-ghost-text span {
+  font-size: var(--text-micro);
+  color: var(--accent);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .tm-card:has(.tm-move-menu) {
@@ -620,6 +690,177 @@
 .agm-dialog .dialog-footer .hint {
   flex: 1 1 220px;
   min-width: 0;
+}
+
+/* ---- 4b. 批量添加/管理分组成员弹窗（.agm-members-*） ---- */
+.agm-members-dialog {
+  width: min(600px, calc(100vw - 32px));
+}
+
+.agm-members-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.agm-members-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  margin-bottom: var(--space-3);
+}
+
+.agm-members-search {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.agm-members-quick-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.agm-members-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding: 2px;
+}
+
+.agm-member-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 11px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--duration-quick) var(--ease-in-out),
+    background var(--duration-quick) var(--ease-in-out);
+}
+
+.agm-member-item:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.agm-member-item.is-checked {
+  border-color: var(--nav-active-border);
+  background: color-mix(in srgb, var(--accent-soft) 55%, var(--bg));
+}
+
+.agm-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-xs);
+  border: 1.5px solid var(--border-strong);
+  background: var(--bg-raised);
+  color: var(--accent-ink);
+  flex: none;
+  transition:
+    border-color var(--duration-quick) var(--ease-in-out),
+    background var(--duration-quick) var(--ease-in-out);
+}
+
+.agm-check.is-checked {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.agm-member-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.agm-member-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.agm-member-name {
+  font-size: var(--text-label);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.agm-member-backend {
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-hover);
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  flex: none;
+}
+
+.agm-member-role {
+  font-size: var(--text-micro);
+  color: var(--text-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.agm-member-status {
+  flex: none;
+}
+
+.agm-member-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+  color: var(--text-dim);
+  font-size: var(--text-micro);
+  white-space: nowrap;
+}
+
+.agm-member-tag.is-current {
+  background: var(--status-done-bg);
+  border-color: transparent;
+  color: var(--status-done-fg);
+  font-weight: var(--weight-semibold);
+}
+
+.agm-member-tag.is-leaving {
+  background: var(--status-queued-bg);
+  border-color: transparent;
+  color: var(--status-queued-fg);
+  font-weight: var(--weight-semibold);
+}
+
+.agm-member-tag.is-ungrouped {
+  color: var(--text-faint);
+}
+
+.agm-member-transfer {
+  color: var(--accent);
+  font-weight: var(--weight-semibold);
 }
 
 /* ---- 5. 响应式（基于 .psh-body 容器宽度） ---- */

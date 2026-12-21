@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
-import { ArrowDown, ArrowUp, Pencil, Trash2 } from 'lucide-react'
+import { ArrowDown, ArrowUp, Pencil, Trash2, UserPlus } from 'lucide-react'
 import { AGENT_SWATCH_COLORS } from '../../../../shared/forge'
 import { useInteractionLayer } from '../../hooks/useInteractionLayer'
 import { isComposingKey, ui } from '../../ui/interaction-center'
@@ -15,6 +15,7 @@ export interface AgentGroupManagerModalProps {
   onClose: () => void
   onSaveGroups: (nextGroups: AgentGroupItem[]) => Promise<boolean>
   onCreateGroupId: () => Promise<string>
+  onManageMembers?: (groupId: string) => void
 }
 
 function reindexGroups(list: AgentGroupItem[]): AgentGroupItem[] {
@@ -43,7 +44,8 @@ export function AgentGroupManagerModal({
   initialEditGroupId,
   onClose,
   onSaveGroups,
-  onCreateGroupId
+  onCreateGroupId,
+  onManageMembers
 }: AgentGroupManagerModalProps) {
   const [localBusy, setLocalBusy] = useState(false)
   const [newName, setNewName] = useState('')
@@ -477,6 +479,18 @@ export function AgentGroupManagerModal({
                   </div>
 
                   <div className="agm-row-acts">
+                    {onManageMembers && (
+                      <button
+                        type="button"
+                        className="tm-act"
+                        title={`添加或管理「${g.name}」成员`}
+                        aria-label={`添加成员到分组 ${g.name}`}
+                        disabled={!canWrite || isBusy}
+                        onClick={() => onManageMembers(g.id)}
+                      >
+                        <UserPlus size={13} aria-hidden="true" />
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="tm-act"

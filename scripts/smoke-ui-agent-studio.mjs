@@ -405,6 +405,77 @@ try {
   assert.equal(currentGroups.length, 1, '已删除目标分组')
   assert.equal(currentAgents.find((a) => a.id === 'ag_lead')?.groupId, undefined, '删组后原成员保留且自动清空 groupId 归入未分组')
 
+  // 关闭分组管理弹窗，进入场景 8
+  const closeAfterDelBtn = [...host.querySelectorAll('.agm-dialog .dialog-footer button')].find((b) => b.textContent.trim() === '完成')
+  await click(closeAfterDelBtn)
+
+  // 8. 批量「添加成员」弹窗 + Pointer 拖拽改组（拖拽期间滚轮可滚、松手不误开工作台）
+  const coreSection = host.querySelector(`.tm-group-section[data-drop-group-id="${coreGroupId}"]`)
+  assert(coreSection, '空分组「核心研发」存在且带 data-drop-group-id')
+  const addMembersBtn = [...coreSection.querySelectorAll('button')].find((b) => b.textContent.includes('添加成员'))
+  assert(addMembersBtn, '分组提供明确的「添加成员」按钮')
+  await click(addMembersBtn)
+  assert(host.querySelector('.agm-members-dialog'), '点击「添加成员」打开批量成员管理弹窗')
+
+  // 点击「全选未分组」一键勾选所有未分组执行 Agent 并保存
+  const selectAllUngroupedBtn = [...host.querySelectorAll('.agm-members-dialog button')].find((b) => b.textContent.includes('全选未分组'))
+  assert(selectAllUngroupedBtn, '成员弹窗提供「全选未分组」快捷按钮')
+  await click(selectAllUngroupedBtn)
+  const saveMembersBtn = host.querySelector('.agm-members-dialog .dialog-footer .primary')
+  await click(saveMembersBtn)
+  assert.equal(host.querySelector('.agm-members-dialog'), null, '保存后自动关闭成员弹窗')
+  assert.equal(currentAgents.find((a) => a.id === 'ag_lead')?.groupId, coreGroupId, 'Antigravity 已批量加入「核心研发」')
+  assert.equal(currentAgents.find((a) => a.id === 'ag_worker')?.groupId, coreGroupId, 'Codex 已批量加入「核心研发」')
+
+  // 取消勾选 Codex 将其移出至未分组
+  const coreHeadAddBtn = [...host.querySelector(`.tm-group-section[data-drop-group-id="${coreGroupId}"] .tm-group-head-acts`).querySelectorAll('button')].find((b) => b.textContent.includes('添加成员'))
+  await click(coreHeadAddBtn)
+  const codexMemberItem = [...host.querySelectorAll('.agm-member-item')].find((b) => b.textContent.includes('Codex'))
+  assert(codexMemberItem, '成员弹窗列出已有成员 Codex')
+  await click(codexMemberItem)
+  await click(host.querySelector('.agm-members-dialog .dialog-footer .primary'))
+  assert.equal(currentAgents.find((a) => a.id === 'ag_worker')?.groupId, undefined, '取消勾选 Codex 后已移出至未分组')
+
+  // Pointer 拖拽改组 + 拖拽期间滚轮滚动验证
+  const codexCard = [...host.querySelectorAll('.tm-section:first-of-type .tm-card')].find((c) => c.querySelector('.tm-name')?.textContent === 'Codex')
+  assert(codexCard, '找到待拖拽的 Codex 卡片')
+  assert.notEqual(codexCard.getAttribute('draggable'), 'true', '卡片不再使用原生 HTML5 draggable（避免 Windows 拖拽锁死滚轮）')
+
+  const PtrEvent = window.PointerEvent ?? window.MouseEvent
+  const scrollBody = host.querySelector('.psh-body')
+  const coreDropEl = host.querySelector(`.tm-group-section[data-drop-group-id="${coreGroupId}"]`)
+  const origElementsFromPoint = document.elementsFromPoint
+  document.elementsFromPoint = () => (coreDropEl ? [coreDropEl] : [])
+  try {
+    await act(async () => {
+      codexCard.dispatchEvent(new PtrEvent('pointerdown', { bubbles: true, button: 0, clientX: 100, clientY: 100 }))
+      window.dispatchEvent(new PtrEvent('pointermove', { bubbles: true, button: 0, clientX: 120, clientY: 140 }))
+      await sleep(10)
+    })
+    assert(host.querySelector('.tm-drag-ghost'), '移动超阈值后展示跟随指针的拖拽预览卡')
+    assert(host.querySelector('.tm-group-bar.is-drag-active'), '拖拽期间分组筛选条吸顶高亮')
+    assert(coreDropEl.classList.contains('is-drop-target'), '悬停目标分组区块高亮 .is-drop-target')
+
+    // 拖拽期间触发滚轮事件（模拟鼠标移出滚动区或在页头滚轮）：.psh-body.scrollTop 真实增加
+    scrollBody.scrollTop = 0
+    await act(async () => {
+      window.dispatchEvent(new window.WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 180 }))
+      await sleep(10)
+    })
+    assert(scrollBody.scrollTop >= 180, '拖拽期间滚轮事件真实滚动 .psh-body 容器')
+
+    // 松手完成改组，且紧随的合成 click 不误打开 AgentStudio
+    await act(async () => {
+      window.dispatchEvent(new PtrEvent('pointerup', { bubbles: true, button: 0, clientX: 120, clientY: 140 }))
+      codexCard.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }))
+      await sleep(20)
+    })
+    assert.equal(host.querySelector('.as-studio'), null, '拖拽松手后的合成 click 不误打开设计工作台')
+    assert.equal(currentAgents.find((a) => a.id === 'ag_worker')?.groupId, coreGroupId, 'Pointer 拖拽松手成功将 Codex 移入「核心研发」分组')
+  } finally {
+    document.elementsFromPoint = origElementsFromPoint
+  }
+
   console.log('AGENT STUDIO UI SMOKE PASSED')
 } finally {
   if (host.hasChildNodes()) await act(async () => reactRoot?.unmount())
